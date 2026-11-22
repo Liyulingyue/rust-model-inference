@@ -80,6 +80,8 @@ const IQ3_XXS_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/iq3_xxs_m
 const IQ3_S_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/iq3_s_matmul.spv");
 const IQ1_S_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/iq1_s_matmul.spv");
 const IQ1_M_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/iq1_m_matmul.spv");
+const Q2_K_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/q2_k_matmul.spv");
+const Q3_K_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/q3_k_matmul.spv");
 const Q4_K_MATMUL_COOPERATIVE_SHADER: &[u8] =
     include_bytes!("../../shaders/bin/q4_k_matmul_cooperative.spv");
 /// Q5_0 grouped matmul. The 30B-A3B's attention, SSM and expert
@@ -291,6 +293,8 @@ const IQ3_XXS_MATMUL: usize = 79;
 const IQ3_S_MATMUL: usize = 80;
 const IQ1_S_MATMUL: usize = 81;
 const IQ1_M_MATMUL: usize = 82;
+const Q2_K_MATMUL: usize = 83;
+const Q3_K_MATMUL: usize = 84;
 
 fn silu_exp_mode(approximate: bool) -> u32 {
     if !approximate {
@@ -453,6 +457,8 @@ const OPERATOR_SHADER_NAMES: [&str; OPERATOR_SHADERS.len()] = [
     "iq3_s_matmul",
     "iq1_s_matmul",
     "iq1_m_matmul",
+    "q2_k_matmul",
+    "q3_k_matmul",
 ];
 
 /// True when the ordered dispatch log is being collected.
@@ -578,7 +584,7 @@ pub fn dump_dispatch_trace() {
     }
 }
 
-const OPERATOR_SHADERS: [&[u8]; 83] = [
+const OPERATOR_SHADERS: [&[u8]; 85] = [
     QUANTIZE_Q8_0_SHADER,
     QUANTIZE_Q8_K_SHADER,
     Q8_MATMUL_GROUPED_SHADER,
@@ -662,6 +668,8 @@ const OPERATOR_SHADERS: [&[u8]; 83] = [
     IQ3_S_MATMUL_SHADER,
     IQ1_S_MATMUL_SHADER,
     IQ1_M_MATMUL_SHADER,
+    Q2_K_MATMUL_SHADER,
+    Q3_K_MATMUL_SHADER,
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -675,6 +683,8 @@ pub(crate) enum GpuWeightFormat {
     IQ3_S,
     IQ1_S,
     IQ1_M,
+    Q2_K,
+    Q3_K,
     Q4_0,
     Q4_1,
     Q5_0,
@@ -836,6 +846,8 @@ impl GpuWeightFormat {
             crate::core::tensor::GGMLType::IQ3_S => Ok(Self::IQ3_S),
             crate::core::tensor::GGMLType::IQ1_S => Ok(Self::IQ1_S),
             crate::core::tensor::GGMLType::IQ1_M => Ok(Self::IQ1_M),
+            crate::core::tensor::GGMLType::Q2K => Ok(Self::Q2_K),
+            crate::core::tensor::GGMLType::Q3K => Ok(Self::Q3_K),
             crate::core::tensor::GGMLType::F16 => Ok(Self::F16),
             crate::core::tensor::GGMLType::BF16 => Ok(Self::BF16),
             crate::core::tensor::GGMLType::F32 => Ok(Self::F32),
@@ -863,6 +875,8 @@ impl GpuWeightFormat {
             Self::IQ3_S => (256, 110, IQ3_S_MATMUL),
             Self::IQ1_S => (256, 50, IQ1_S_MATMUL),
             Self::IQ1_M => (256, 56, IQ1_M_MATMUL),
+            Self::Q2_K => (256, 84, Q2_K_MATMUL),
+            Self::Q3_K => (256, 110, Q3_K_MATMUL),
             Self::F16 => (1, 2, F16_MATMUL),
             Self::BF16 => (1, 2, BF16_MATMUL),
             Self::F32 => (1, 4, F32_MATMUL),
@@ -904,6 +918,8 @@ pub(crate) fn required_activation_contracts(
             GpuWeightFormat::Q4_K
             | GpuWeightFormat::Q5_K
             | GpuWeightFormat::Q6_K
+            | GpuWeightFormat::Q2_K
+            | GpuWeightFormat::Q3_K
             | GpuWeightFormat::IQ4_XS
             | GpuWeightFormat::IQ2_XXS
             | GpuWeightFormat::IQ2_XS
@@ -4706,6 +4722,8 @@ impl<'a> Qwen3Ops<'a> {
             GpuWeightFormat::Q4_K
             | GpuWeightFormat::Q5_K
             | GpuWeightFormat::Q6_K
+            | GpuWeightFormat::Q2_K
+            | GpuWeightFormat::Q3_K
             | GpuWeightFormat::IQ4_XS
             | GpuWeightFormat::IQ2_XXS
             | GpuWeightFormat::IQ2_XS
@@ -9323,6 +9341,8 @@ fn check_weight_format(context: &VulkanContext, name: &str) -> Result<(), String
         GpuWeightFormat::IQ3_S => 1024,
         GpuWeightFormat::IQ1_S => 1024,
         GpuWeightFormat::IQ1_M => 1024,
+        GpuWeightFormat::Q2_K => 1024,
+        GpuWeightFormat::Q3_K => 1024,
         GpuWeightFormat::F16 => 1024,
         GpuWeightFormat::BF16 => 1024,
         GpuWeightFormat::F32 => 1024,
@@ -9824,6 +9844,51 @@ fn synthetic_weight(format: GpuWeightFormat, n_in: usize, n_out: usize) -> Vec<u
                         *value = ((row * 11 + block * 7 + index * 3 + 1) & 255) as u8;
                     }
                 }
+                GpuWeightFormat::Q2_K => {
+                    // GGUF Q2_K block: scales[16] (low nibble = sub-block
+                    // scale, high nibble = min), qs[64] interleaved 2-bit
+                    // codes, d (f16) at 80, dmin (f16) at 82. Scales stay in
+                    // the ~1e-3 range real Q2_K tensors use.
+                    for (index, value) in data[offset..offset + 16].iter_mut().enumerate() {
+                        let scale_nibble = ((row * 7 + block * 5 + index * 3 + 1) & 15) as u8;
+                        let min_nibble = ((row * 13 + block * 11 + index * 7 + 4) & 15) as u8;
+                        *value = scale_nibble | (min_nibble << 4);
+                    }
+                    for (index, value) in data[offset + 16..offset + 80].iter_mut().enumerate() {
+                        *value = ((row * 11 + block * 7 + index * 3 + 1) & 255) as u8;
+                    }
+                    let scale = if row == 0 && block == 0 {
+                        0.0
+                    } else {
+                        0.002 + ((row + block) % 9) as f32 * 0.0004
+                    };
+                    data[offset + 80..offset + 82]
+                        .copy_from_slice(&crate::ops::f32_to_f16(scale).to_le_bytes());
+                    let dmin = 0.0002 + ((row + block) % 5) as f32 * 0.0001;
+                    data[offset + 82..offset + 84]
+                        .copy_from_slice(&crate::ops::f32_to_f16(dmin).to_le_bytes());
+                }
+                GpuWeightFormat::Q3_K => {
+                    // GGUF Q3_K block: qh[32] high bits at 0, qs[64]
+                    // interleaved 3-bit low parts at 32, 12-byte packed 6-bit
+                    // signed scales at 96, d (f16) at 108.
+                    for (index, value) in data[offset..offset + 32].iter_mut().enumerate() {
+                        *value = ((row * 3 + block * 13 + index * 5 + 2) & 255) as u8;
+                    }
+                    for (index, value) in data[offset + 32..offset + 96].iter_mut().enumerate() {
+                        *value = ((row * 11 + block * 7 + index * 3 + 1) & 255) as u8;
+                    }
+                    for (index, value) in data[offset + 96..offset + 108].iter_mut().enumerate() {
+                        *value = ((row * 5 + block * 3 + index * 11 + 9) & 255) as u8;
+                    }
+                    let scale = if row == 0 && block == 0 {
+                        0.0
+                    } else {
+                        0.002 + ((row + block) % 9) as f32 * 0.0004
+                    };
+                    data[offset + 108..offset + 110]
+                        .copy_from_slice(&crate::ops::f32_to_f16(scale).to_le_bytes());
+                }
                 GpuWeightFormat::MlxAffine4 | GpuWeightFormat::MlxAffine8 => unreachable!(),
             }
         }
@@ -10027,6 +10092,26 @@ fn cpu_weight_matvec(
                         &q8k,
                     );
                 }
+            }
+        }
+        GpuWeightFormat::Q2_K => {
+            let q8k = crate::ops::quant::quantize_row_q8_k(input);
+            for (row, output) in output.iter_mut().enumerate() {
+                let row_bytes = n_in / crate::ops::quant::QK_K * crate::ops::quant::BLOCK_Q2K_SIZE;
+                *output = crate::ops::quant::vec_dot_q2k_q8k(
+                    &weight[row * row_bytes..(row + 1) * row_bytes],
+                    &q8k,
+                );
+            }
+        }
+        GpuWeightFormat::Q3_K => {
+            let q8k = crate::ops::quant::quantize_row_q8_k(input);
+            for (row, output) in output.iter_mut().enumerate() {
+                let row_bytes = n_in / crate::ops::quant::QK_K * crate::ops::quant::BLOCK_Q3K_SIZE;
+                *output = crate::ops::quant::vec_dot_q3k_q8k(
+                    &weight[row * row_bytes..(row + 1) * row_bytes],
+                    &q8k,
+                );
             }
         }
         GpuWeightFormat::Q5_K => {
@@ -12967,7 +13052,8 @@ mod tests {
         };
         let layout = BatchedLinearLayout::new(3, 513, 65).unwrap();
         for format in [
-            F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q4_K, Q5_K, Q6_K, MlxAffine4, MlxAffine8,
+            F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q5_0, Q5_1, Q4_K, Q5_K, Q6_K, Q2_K, Q3_K, MlxAffine4,
+            MlxAffine8,
         ] {
             let (block, bytes, _) = format.layout();
             let weight_len = 512 / block * bytes * 65;
@@ -13825,7 +13911,8 @@ mod tests {
         };
         for rows in [1, 2, 3] {
             for format in [
-                F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q4_K, Q5_K, Q6_K, MlxAffine4, MlxAffine8,
+                F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q4_K, Q5_K, Q6_K, Q2_K, Q3_K, MlxAffine4,
+                MlxAffine8,
             ] {
                 let (block, bytes, _) = format.layout();
                 let is_float = format.uses_f32_input();
@@ -14132,7 +14219,7 @@ mod tests {
     fn wide_quantized_matvec_runs_on_vulkan() {
         use super::GpuWeightFormat::*;
         let context = super::VulkanContext::new().unwrap();
-        for format in [Q4_0, Q4_1, Q5_0, Q5_1, Q4_K, Q5_K, Q6_K] {
+        for format in [Q4_0, Q4_1, Q5_0, Q5_1, Q4_K, Q5_K, Q6_K, Q2_K, Q3_K] {
             super::check_weight_matvec(
                 &context,
                 &format!("{format:?} width=17408"),

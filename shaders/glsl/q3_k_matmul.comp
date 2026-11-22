@@ -1,0 +1,73 @@
+#version 450
+
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer Arena { uint data[]; } arena;
+layout(std430, binding = 1) readonly buffer W0 { uint data[]; } w0;
+layout(std430, binding = 2) readonly buffer W1 { uint data[]; } w1;
+layout(std430, binding = 3) readonly buffer W2 { uint data[]; } w2;
+layout(push_constant) uniform PC { uint q8_word; uint scales_word; uint n_in; uint blocks_per_row; uint output0_word; uint rows0; uint output0_stride; uint output1_word; uint rows1; uint output1_stride; uint output2_word; uint rows2; uint output2_stride; uint group_count; uint input_sum_word; uint input_stride; uint q8_stride; uint scales_stride; uint input_sum_stride; uint q8k_stride; uint q8k_scales_stride; uint token_rows; } pc;
+
+float f16_decode(uint bits) { uint sign = (bits >> 15u) & 1u; int exponent = int((bits >> 10u) & 0x1fu); uint mantissa = bits & 0x3ffu; float value = exponent == 0 ? float(mantissa) * exp2(-24.0) : (exponent == 31 ? 0.0 : (1.0 + float(mantissa) / 1024.0) * exp2(float(exponent - 15))); return sign == 0u ? value : -value; }
+uint weight_word(uint slot, uint index) { return slot == 0u ? w0.data[index] : (slot == 1u ? w1.data[index] : w2.data[index]); }
+uint wbyte(uint slot, uint abs_byte) { return (weight_word(slot, abs_byte >> 2u) >> ((abs_byte & 3u) * 8u)) & 0xffu; }
+uint wshort(uint slot, uint abs_byte) { return wbyte(slot, abs_byte) | (wbyte(slot, abs_byte + 1u) << 8u); }
+uint wword4(uint slot, uint abs_byte) { return wbyte(slot, abs_byte) | (wbyte(slot, abs_byte + 1u) << 8u) | (wbyte(slot, abs_byte + 2u) << 16u) | (wbyte(slot, abs_byte + 3u) << 24u); }
+int q8(uint index) { uint value = (arena.data[pc.q8_word + (gl_WorkGroupID.z / pc.group_count) * pc.q8_stride + (index >> 2u)] >> ((index & 3u) * 8u)) & 0xffu; return value >= 128u ? int(value) - 256 : int(value); }
+int i8v(uint b) { return b >= 128u ? int(b) - 256 : int(b); }
+
+shared int input_q8[256];
+
+void main() {
+    uint token_row = gl_WorkGroupID.z / pc.group_count; uint slot = gl_WorkGroupID.z % pc.group_count;
+    uint row = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * 64u + gl_LocalInvocationID.x;
+    uint rows = slot == 0u ? pc.rows0 : (slot == 1u ? pc.rows1 : pc.rows2);
+    bool valid_row = slot < pc.group_count && row < rows;
+    precise float acc_lane[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    
+    for (uint block = 0u; block < pc.blocks_per_row; ++block) {
+        for (uint local = gl_LocalInvocationID.x; local < 256u; local += 64u) {
+            input_q8[local] = q8(block * 256u + local);
+        }
+        barrier();
+        if (valid_row) {
+            uint rb = row * pc.blocks_per_row * 110u + block * 110u;
+
+            uint aux0 = wword4(slot, rb + 96u);
+            uint aux1 = wword4(slot, rb + 100u);
+            uint aux2 = wword4(slot, rb + 104u);
+            precise float q8_scale = uintBitsToFloat(arena.data[pc.scales_word + token_row * pc.scales_stride + block]);
+            precise float d = f16_decode(wshort(slot, rb + 108u) & 0xffffu) * q8_scale;
+            int lane[8] = int[8](0, 0, 0, 0, 0, 0, 0, 0);
+            for (uint k = 0u; k < 8u; ++k) {
+                uint ks = k / 4u;
+                for (uint j = 0u; j < 2u; ++j) {
+                    for (uint x = 0u; x < 4u; ++x) {
+                        uint t = 8u * j + 2u * x + ks;
+                        uint shift_a = 8u * (t % 4u) + 4u * (t / 8u);
+                        uint shift_2 = 8u * (t % 4u) + 2u * (t / 4u);
+                        uint auxA = (t / 4u) % 2u == 0u ? aux0 : aux1;
+                        int sc = int(((auxA >> shift_a) & 0xfu) | (((aux2 >> shift_2) & 0x3u) << 4u)) - 32;
+                        int dot = 0;
+                        for (uint m = 0u; m < 4u; ++m) {
+                            uint e = 128u * j + 32u * x + 4u * k + m;
+                            uint r = e % 128u;
+                            uint q3l = (wbyte(slot, rb + 32u + 32u * j + r % 32u) >> (2u * (r / 32u))) & 3u;
+                            uint hbit = (wbyte(slot, rb + r % 32u) >> (4u * j + x)) & 1u;
+                            dot += (int(q3l) - int((1u - hbit) * 4u)) * input_q8[e];
+                        }
+                        lane[k] += dot * sc;
+                    }
+                }
+            }
+            for (uint k = 0u; k < 8u; ++k) {
+                acc_lane[k] = fma(d, float(lane[k]), acc_lane[k]);
+            }
+
+        }
+        barrier();
+    }
+    if (!valid_row) return;
+    uint output_word = slot == 0u ? pc.output0_word : (slot == 1u ? pc.output1_word : pc.output2_word);
+    uint out_stride = slot == 0u ? pc.output0_stride : (slot == 1u ? pc.output1_stride : pc.output2_stride);
+    arena.data[output_word + token_row * out_stride + row] = floatBitsToUint(((acc_lane[4] + acc_lane[0]) + (acc_lane[6] + acc_lane[2])) + ((acc_lane[5] + acc_lane[1]) + (acc_lane[7] + acc_lane[3])));
+}

@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
-"""Generate the IQ2/IQ3/IQ1 matmul shaders (GLSL compute) from the grid
-tables in src/ops/quant/iq_tables_data.rs. Run from the repo root:
+"""Generate the IQ2/IQ3/IQ1 + Q2_K/Q3_K matmul shaders (GLSL compute) from the
+grid tables in src/ops/quant/iq_tables_data.rs. Run from the repo root:
     python3 shaders/gen_iq_shaders.py
 then compile each emitted shader and refresh shaders/manifest.sha256.
 
-Decode/accumulation semantics mirror vec_dot_iq*_q8k_avx2 exactly:
+Decode/accumulation semantics mirror the AVX2 q8_K kernels exactly
+(vec_dot_iq*_q8k_avx2, vec_dot_q2k_q8k_avx2, vec_dot_q3k_q8k_avx2):
 8 i32 lane accumulators (lane k = values 4k..4k+3 via madd pairing),
 per-lane f32 accumulation via acc_lane[k] = fma(d, float(lane[k]), acc_lane[k]),
-final reduction = hsum_float_8's add tree, and the IQ1 delta terms in a
-separate f32 accumulator matching the CPU's 0.125-weighted epilogue.
+final reduction = hsum_float_8's add tree (= hsum256_ps's tree up to
+commutativity), and the IQ1 delta terms in a separate f32 accumulator
+matching the CPU's 0.125-weighted epilogue. Q2_K additionally carries the
+dmin term (min-nibble × q8 bsums) folded into the same 8 lanes before the
+scale term, matching the CPU's fma order.
 """
 import re
 
@@ -371,6 +375,89 @@ _def("iq1_m", 56, ["IQ1S_GRID"], """\
             }""", "1.0",
     extra_acc="    precise float acc2_lane[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);",
     extra_term="0.125f * (" + _tree("acc2_lane") + ")")
+
+# q2_k
+# CPU lane structure (vec_dot_q2k_q8k_avx2): 8 i32 lanes, lane k = the
+# 4-value slice 4k..4k+3 of every 32-element group scaled by that group's
+# sub-block scale (low nibble of scales byte 8j+2x+k/4). The dmin term
+# (min nibble × q8 bsum, paired sub-blocks into i32 lane k) accumulates in
+# the same f32 lanes with an fma BEFORE the scale term per block, matching
+# the CPU's fma order. Block: scales[16] + qs[64] (interleaved 2-bit:
+# byte m bits 2x..2x+1 = element 32x+m of the 128-chunk) + d + dmin.
+_def("q2_k", 84, [], """\
+            precise float q8_scale = uintBitsToFloat(arena.data[pc.scales_word + token_row * pc.scales_stride + block]);
+            precise float d = f16_decode(wshort(slot, rb + 80u) & 0xffffu) * q8_scale;
+            precise float dmin = -f16_decode(wshort(slot, rb + 82u) & 0xffffu) * q8_scale;
+            int lane[8] = int[8](0, 0, 0, 0, 0, 0, 0, 0);
+            int lane_min[8] = int[8](0, 0, 0, 0, 0, 0, 0, 0);
+            for (uint t = 0u; t < 16u; ++t) {
+                int bsum = 0;
+                for (uint v = 0u; v < 16u; ++v) {
+                    bsum += input_q8[16u * t + v];
+                }
+                uint mn = (wbyte(slot, rb + t) >> 4u) & 0xfu;
+                lane_min[t / 2u] += int(mn) * bsum;
+            }
+            for (uint k = 0u; k < 8u; ++k) {
+                uint ks = k / 4u;
+                for (uint j = 0u; j < 2u; ++j) {
+                    for (uint x = 0u; x < 4u; ++x) {
+                        uint sc = wbyte(slot, rb + 8u * j + 2u * x + ks) & 0xfu;
+                        int dot = 0;
+                        for (uint m = 0u; m < 4u; ++m) {
+                            uint e = 128u * j + 32u * x + 4u * k + m;
+                            uint r = e % 128u;
+                            uint q2v = (wbyte(slot, rb + 16u + 32u * j + r % 32u) >> (2u * (r / 32u))) & 3u;
+                            dot += int(q2v) * input_q8[e];
+                        }
+                        lane[k] += dot * int(sc);
+                    }
+                }
+            }
+            for (uint k = 0u; k < 8u; ++k) {
+                acc_lane[k] = fma(dmin, float(lane_min[k]), acc_lane[k]);
+            }
+            for (uint k = 0u; k < 8u; ++k) {
+                acc_lane[k] = fma(d, float(lane[k]), acc_lane[k]);
+            }""", "1.0")
+
+# q3_k
+# CPU lane structure (vec_dot_q3k_q8k_avx2): same 8 i32 lanes / 4-value
+# slices, value = low 2 bits − 4·(high bit clear). The 16 signed 6-bit
+# sub-block scales unpack from 12 bytes (aux0..aux2 at rb+96..108) exactly
+# as the CPU's _mm_set_epi32 assembly (shift_a = 8*(t%4)+4*(t/8) from
+# aux0/aux1, plus a 2-bit piece from aux2 at 8*(t%4)+2*(t/4)), then −32.
+# Element e's high bit lives in qh byte e%32, bit 4*(e/128)+(e%128)/32.
+# No dmin term; a single fma(d, sumi, acc) per block.
+_def("q3_k", 110, [], """\
+            uint aux0 = wword4(slot, rb + 96u);
+            uint aux1 = wword4(slot, rb + 100u);
+            uint aux2 = wword4(slot, rb + 104u);
+            precise float q8_scale = uintBitsToFloat(arena.data[pc.scales_word + token_row * pc.scales_stride + block]);
+            precise float d = f16_decode(wshort(slot, rb + 108u) & 0xffffu) * q8_scale;
+            int lane[8] = int[8](0, 0, 0, 0, 0, 0, 0, 0);
+            for (uint k = 0u; k < 8u; ++k) {
+                uint ks = k / 4u;
+                for (uint j = 0u; j < 2u; ++j) {
+                    for (uint x = 0u; x < 4u; ++x) {
+                        uint t = 8u * j + 2u * x + ks;
+                        uint shift_a = 8u * (t % 4u) + 4u * (t / 8u);
+                        uint shift_2 = 8u * (t % 4u) + 2u * (t / 4u);
+                        uint auxA = (t / 4u) % 2u == 0u ? aux0 : aux1;
+                        int sc = int(((auxA >> shift_a) & 0xfu) | (((aux2 >> shift_2) & 0x3u) << 4u)) - 32;
+                        int dot = 0;
+                        for (uint m = 0u; m < 4u; ++m) {
+                            uint e = 128u * j + 32u * x + 4u * k + m;
+                            uint r = e % 128u;
+                            uint q3l = (wbyte(slot, rb + 32u + 32u * j + r % 32u) >> (2u * (r / 32u))) & 3u;
+                            uint hbit = (wbyte(slot, rb + r % 32u) >> (4u * j + x)) & 1u;
+                            dot += (int(q3l) - int((1u - hbit) * 4u)) * input_q8[e];
+                        }
+                        lane[k] += dot * sc;
+                    }
+                }
+            }
+""" + LANE_ACC, "1.0")
 
 
 def main():

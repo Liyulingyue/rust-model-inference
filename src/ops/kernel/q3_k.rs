@@ -67,6 +67,35 @@ impl<'a> Kernel for Q3_KKernel<'a> {
         ith: usize,
         nth: usize,
     ) {
+        #[cfg(feature = "vulkan")]
+        {
+            use std::sync::atomic::Ordering;
+            static GPU_DISABLED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !GPU_DISABLED.load(Ordering::Relaxed)
+                && crate::ops::gpu_matmul_active()
+                && ith == 0
+            {
+                if let Some(ctx) = crate::ops::get_vulkan_context() {
+                    match crate::vulkan::matmul_iq::matmul_iq(
+                        ctx,
+                        crate::vulkan::ops::GpuWeightFormat::Q3_K,
+                        self.weight,
+                        &input_f32[..n_in],
+                        1,
+                        n_in,
+                        n_out,
+                        output,
+                    ) {
+                        Ok(()) => return,
+                        Err(crate::vulkan::VulkanError::UnsupportedShape(_)) => {
+                            GPU_DISABLED.store(true, Ordering::Relaxed);
+                        }
+                        Err(_) => return,
+                    }
+                }
+            }
+        }
         let per_thread = n_out.div_ceil(nth);
         let start = ith * per_thread;
         let end = (start + per_thread).min(n_out);

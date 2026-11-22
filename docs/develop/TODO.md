@@ -106,22 +106,25 @@ NEON on aarch64; no AVX-512).
       即可闭环,无需 `amd-cloud-gpu-test`。已知边界：IQ4_XS 模型的**整模型 GPU 常驻
       解码**还需文件内其它格式（如 Q6_K token_embd）也有 GPU kernel——Qwen3-0.6B-IQ4_XS
       的 `--compute auto --kv-cache f16` 目前按设计落回 CPU（单投影 GPU 路径已通）。
-- [ ] **Q2_K / Q3_K 的 GPU matmul shader（IQ 模型整模型常驻的最后一缺口）** —
-      IQ 单投影验证已 7/7 闭环（上一条），但 UD 混合量化文件里挡住"整模型
-      GPU 常驻解码"的是混布的 k-quant 张量。以 UD-IQ1_S 为例（GGUF 头部实测）：
-      `blk.8-25.attn_v.weight` 是 **Q2_K ×18**，`token_embd.weight` 是 Q5_K（已有
-      `q5_k_matmul.comp`）；UD-IQ3_XXS / UD-Q3_K_XL 同理含 Q3_K 张量。Q4_K / Q5_K /
-      Q6_K 的 shader 都在，**唯独 Q2_K / Q3_K 没写**，这两个格式的投影按设计逐 op
-      落回 CPU，整模型常驻建不起来。
-      **待做**：按 `q4_k_matmul.comp` 模板补 `q2_k_matmul.comp` / `q3_k_matmul.comp`
-      （块布局见 `tensor.rs`：Q2K = 84B/256（d+dmin+scales[16]+qs[64]），
-      Q3K = 110B/256（d+hmask[32]+qs[64]+scales[12]），对齐本仓 CPU kernel 的
-      8-lane 结构），
-      `GpuWeightFormat` 注册 + kernel hook + `matmul_iq` 同款 per-format runtime。
-      验证：`q2_k` / `q3_k` 权重的 GPU vs CPU 位级对拍（照抄
-      `iq_gpu_matches_cpu_avx2_bitwise_on_real_weights` 的按 `ggml_type` 选张量模板，
-      UD-IQ1_S 的 blk.8.attn_v 即真 Q2_K 张量）+ UD-IQ1_S `--compute auto` 全链路。
-      无新硬件需求，本机 iGPU 可闭环。
+- [x] **Q2_K / Q3_K 的 GPU matmul shader（IQ 模型整模型常驻的最后一缺口）** —
+      **已完成**（2026-11-22，Intel iGPU，与 CPU AVX2 逐位一致）。`gen_iq_shaders.py`
+      扩展出 `q2_k_matmul.comp` / `q3_k_matmul.comp`：8-lane 4 值切片结构与 IQ 系列
+      同款（对齐 `98ae741b` 重写的 CPU kernel），Q2_K 的 dmin 项（min nibble × q8
+      bsum 按子块对折）与 scale 项先后各一 fma（CPU fma 顺序），Q3_K 的 16 个
+      signed 6-bit scale 从 12 字节按 CPU `_mm_set_epi32` 同款位手术解出再 −32、
+      值 = 低 2 位 − 4×(qh 清零)。接线：管线 83/84（追加数组末尾）、
+      `GpuWeightFormat::Q2_K/Q3_K`、q2_k.rs/q3_k.rs 的 forward_prepared GPU hook、
+      `matmul_iq` 通用入口扩为 q8_K 全家 9 格式。
+      **实现中抓到的两个 bug**：① `record_weight_matmul_rows` 的量化分派 match
+      逐个列出 q8_k 家族并带 `_` 兜底，Q2_K/Q3_K 掉进兜底被当 Q8_0（32 元素块）
+      量化——activation 区域与 `row_dispatch(n_in/32)` 全错（该 match 非穷尽，
+      编译器抓不到；**教训：新格式接入要 grep 所有逐格式列表**）；
+      ② q2_k shader 的 d 项 fma 因误拼 `LANE_ACC` 被写了**两遍**、dmin 夹在中间
+      ——q3_k（无 dmin）一次位级通过而 q2_k 全行偏大，一步定位。
+      验证：`iq_gpu_matches_cpu_avx2_bitwise_on_real_weights` 扩到 **9/9**（q2_k 用
+      Q2_K.gguf、q3_k 用 Q3_K_S.gguf，按 ggml_type 选张量）；诊断用
+      `q2_k_gpu_row_shift_diagnose`（行移位 vs 数值损坏判别）与
+      `q2_k_sim_vs_cpu`（shader 数学的 CPU 仿真）保留作回归工具。
 - [ ] **AVX2 的 `exp_approx` clamp 与 shader 的 ±80、与上游的无 clamp 结构三者不一致** —
       x86 CPU 路径用 clamp（`src/ops/math/exp.rs` 的 `FAST_EXP_CLAMP`，现为 ±88.0），
       ARM NEON 路径用的是上游 llama.cpp 的结构（`|n| > 126` 走慢路径，**没有 clamp**），
