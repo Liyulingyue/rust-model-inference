@@ -125,6 +125,24 @@ NEON on aarch64; no AVX-512).
       Q2_K.gguf、q3_k 用 Q3_K_S.gguf，按 ggml_type 选张量）；诊断用
       `q2_k_gpu_row_shift_diagnose`（行移位 vs 数值损坏判别）与
       `q2_k_sim_vs_cpu`（shader 数学的 CPU 仿真）保留作回归工具。
+      **边界**：这关闭的是"逐格式 kernel"缺口——Qwen3 **resident 整模型常驻**仍被
+      `qwen3.rs` 的 eligibility gate 挡住（k-quant 只有标量 kernel，见下一条）。
+- [ ] **k-quant 的向量化 GPU matmul kernel（Qwen3 resident 整模型常驻的最后门禁）** —
+      `src/vulkan/qwen3.rs` 的 `check_eligibility` 拒绝 Q4_K/Q5_K/Q6_K 权重：
+      resident 路径只能用单投影标量 kernel，Qwen3-8B-Q4_K_M 实测比 CPU 慢
+      **17.6×**（45.8s vs 2.6s wall），所以门禁故意把整个模型按设计落回 CPU。
+      UD 混合量化文件必含 Q5_K（token_embd）→ UD-IQ1_S/UD-IQ1_M `--compute auto
+      --kv-cache f16` 实测打出 "Q5K weights have no vectorised Vulkan matmul
+      kernel" 整体落回 CPU（2026-11-22 E2E 实证）。正确性已不是问题——
+      Q4_K/Q5_K/Q6_K/Q2_K/Q3_K 全部与 CPU 位级一致——**纯粹是性能维度**。
+      **待做**：为这 5 个 k-quant 补向量化/分块 kernel（现成模板：Q8_0 的
+      `q8_matmul_tiled_dp4a` 系列与 `q4_k_matmul_cooperative`；k-quant 的
+      8-lane 结构与 IQ shader 同源），或评估 resident 路径改走
+      `BatchedLinearRuntime` 的 per-op 自动分发。完成后放宽 gate，
+      UD-IQ1_S/UD-IQ1_M E2E 验证（贪心输出 vs CPU `--kv-cache f16` 一致 +
+      dispatch 表全落设备 + 提速比）。E2E 附注：UD-IQ1_S 的贪心输出本身是
+      严重乱码（Q8_0 对照输出 "**Paris**." 正常）——0.6B 压到 1.5bpw 的固有
+      质量，不是本仓 bug；E2E 对比以 CPU↔GPU 一致性为准，不以文本质量为准。
 - [ ] **AVX2 的 `exp_approx` clamp 与 shader 的 ±80、与上游的无 clamp 结构三者不一致** —
       x86 CPU 路径用 clamp（`src/ops/math/exp.rs` 的 `FAST_EXP_CLAMP`，现为 ±88.0），
       ARM NEON 路径用的是上游 llama.cpp 的结构（`|n| > 126` 走慢路径，**没有 clamp**），
