@@ -143,6 +143,15 @@ NEON on aarch64; no AVX-512).
       dispatch 表全落设备 + 提速比）。E2E 附注：UD-IQ1_S 的贪心输出本身是
       严重乱码（Q8_0 对照输出 "**Paris**." 正常）——0.6B 压到 1.5bpw 的固有
       质量，不是本仓 bug；E2E 对比以 CPU↔GPU 一致性为准，不以文本质量为准。
+      **2026-11-22 实验①（cooperative 实测，`RMI_GPU_RESIDENT_KQUANT=1` 门禁
+      override）**：UD-IQ1_S resident 全链路**首次跑通**（128 token 无 fallback；
+      attention score/value 归约 `max_abs=0.000e0`/`exact=true`、quantize_q8_k
+      `bytes_exact=true`——GPU resident 数值位级精确），但性能不够：
+      Generation **2.0 t/s**（dev CPU 0.9 t/s 的 2.2×，release CPU 预计 15-30 t/s）、
+      Prefill **0.3 t/s**（cooperative 单行 kernel 对 prefill 批处理是灾难）。
+      结论：cooperative 变体（为单 token matvec 设计）撑不起 resident 路径，
+      需要真正的 tiled DP4A kernel；门禁保守暂时合理。override 开关保留作
+      测量工具（默认关）。
 - [ ] **AVX2 的 `exp_approx` clamp 与 shader 的 ±80、与上游的无 clamp 结构三者不一致** —
       x86 CPU 路径用 clamp（`src/ops/math/exp.rs` 的 `FAST_EXP_CLAMP`，现为 ±88.0），
       ARM NEON 路径用的是上游 llama.cpp 的结构（`|n| > 126` 走慢路径，**没有 clamp**），

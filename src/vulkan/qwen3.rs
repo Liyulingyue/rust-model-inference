@@ -48,10 +48,16 @@ pub(crate) fn check_eligibility(facts: &EligibilityFacts) -> Result<(), String> 
         // slower than the CPU (45.8s vs 2.6s wall, prefill 0.4 vs 13.0 t/s)
         // because every projection falls to that scalar kernel. Until those
         // families get a vectorised kernel they must stay on the CPU.
+        //
+        // `RMI_GPU_RESIDENT_KQUANT=1` overrides the gate for measurement: the
+        // cooperative variants (8-lane split reduction, token_rows == 1) were
+        // added after that measurement and the resident path has never been
+        // re-measured with them.
         if matches!(
             gpu,
             GpuWeightFormat::Q4_K | GpuWeightFormat::Q5_K | GpuWeightFormat::Q6_K
-        ) {
+        ) && !kquant_resident_gate_override()
+        {
             return Err(format!(
                 "{format:?} weights have no vectorised Vulkan matmul kernel; \
                  the resident decoder is far slower than the CPU for this model"
@@ -72,6 +78,16 @@ fn check_device_eligibility(shader_float16: bool) -> Result<(), String> {
     shader_float16
         .then_some(())
         .ok_or_else(|| "selected Vulkan device does not support shaderFloat16".into())
+}
+
+fn kquant_resident_gate_override() -> bool {
+    static OVERRIDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        std::env::var("RMI_GPU_RESIDENT_KQUANT")
+            .ok()
+            .map(|value| value != "0")
+            .unwrap_or(false)
+    })
 }
 
 pub(crate) fn commit_shadow_kv(
