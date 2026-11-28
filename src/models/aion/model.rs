@@ -526,7 +526,7 @@ impl<'m, 'w> AionSession<'m, 'w> {
                     for head in values.chunks_exact_mut(dim) {
                         rms_norm_inplace(head, norm, cfg.norm_eps);
                     }
-                    crate::ops::rope::neox::rope_neox_f32_with_table(values, dim, &cos, &sin);
+                    crate::ops::rope::neox::rope_neox_apply_coefficients(values, dim, &cos, &sin);
                 }
             }
             let backend = match &mut self.cache {
