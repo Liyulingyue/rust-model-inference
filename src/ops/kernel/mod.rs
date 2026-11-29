@@ -38,12 +38,14 @@ pub mod q5_k;
 pub mod q6_k;
 pub mod q8_0;
 pub mod simd_avx2;
+pub mod simd_avx512;
 
 mod qtensor_owned;
 mod quantized_tensor;
 mod trait_;
 #[cfg(feature = "vulkan")]
 pub(crate) mod vulkan;
+mod weight_only;
 
 pub(crate) struct PreparedRows {
     max_rows: usize,

@@ -5,10 +5,12 @@ mod auk;
 mod decision;
 mod diffusion;
 mod forecast;
+mod geometry;
 mod image_generation;
 mod prediction;
 mod rerank;
 mod speech;
+mod video_generation;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -42,7 +44,7 @@ use crate::models::qwen3::tts::speaker::{reference_wav_to_mel, Qwen3TtsSpeakerEn
 use crate::models::qwen3::tts::{predictor_top_k, Qwen3TtsTalker, TtsPrompt, TtsSession};
 use crate::models::qwen3::Qwen3Model;
 
-const USAGE: &str = "Usage: rust-model-server --model <path.gguf-or-ggufrs> [--mmproj ...] [--audio ...] [--image ...] [--tts] [--enhance (RE-USE safetensors; POST /v1/audio/enhancements)] [--embedding] [--host 0.0.0.0] [--port 8080] [--threads 4] [--compute cpu|auto|vulkan (default cpu); --gpu aliases auto] [--kv-cache f16|f32] [--prefill-batch-size N (default 64)] [--allow-remote-images] [--vae ... --text-encoder ... selects the AuK audio backend: /v1/audio/speech and /v1/audio/generations] [--model <dit.gguf> --text-encoder <text.gguf> --vae <vae.gguf> selects the image-generation backend (P-JiT, Z-Image, ERNIE-Image): POST /v1/images/generations]\nTHX-02: --model <thx02.gguf> [--decision-thinker thinker.gguf] [--max-context N] selects /v1/decide, /v1/decide/batch and applicable /v1/jev/* routes; generation options are unsupported";
+const USAGE: &str = "Usage: rust-model-server --model <path.gguf-or-ggufrs> [--mmproj ...] [--audio ...] [--image ...] [--tts] [--enhance (RE-USE safetensors; POST /v1/audio/enhancements)] [--embedding] [--host 0.0.0.0] [--port 8080] [--threads 4] [--compute cpu|auto|vulkan (default cpu); --gpu aliases auto] [--kv-cache f16|f32] [--prefill-batch-size N (default 64)] [--allow-remote-images] [--vae ... --text-encoder ... selects the AuK audio backend: /v1/audio/speech and /v1/audio/generations] [--model <dit.gguf> --text-encoder <text.gguf> --vae <vae.gguf> selects the image-generation backend (P-JiT, Z-Image, ERNIE-Image): POST /v1/images/generations] [--components <models root> with --model <Idol directory> selects the image-to-3D backend: POST /v1/3d/generations with {\"image\":\"object.png\",\"options\":{...}} returns a binary Gaussian PLY and an x-camera header]\nTHX-02: --model <thx02.gguf> [--decision-thinker thinker.gguf] [--max-context N] selects /v1/decide, /v1/decide/batch and applicable /v1/jev/* routes; generation options are unsupported";
 
 // =============================================================================
 // Backend types
@@ -83,16 +85,17 @@ fn hy_transcription_task<T: Send + 'static>(
 enum Backend {
     Text(TextBackend),
     Pjit(image_generation::PjitBackend),
+    Video(video_generation::VideoBackend),
     /// The text-to-image diffusion models: Z-Image and ERNIE-Image. They
     /// share the image-generation route with P-JiT and differ only in the
     /// pipeline behind it.
     Diffusion(diffusion::DiffusionBackend),
-
     /// A WeVisOne text model: a Qwen3-VL release with a coordinate
     /// vocabulary and a separate pixel decoder. It serves the ordinary
     /// text routes and adds the image prediction route.
     WeVisOne(WeVisOneBackend),
     UnlimitedOcr(UnlimitedOcrBackend),
+    Idol(IdolBackend),
     Embedding(EmbeddingBackend),
     Asr(AsrBackend),
     HySimulMt(HySimulMtBackend),
@@ -132,12 +135,14 @@ impl Backend {
             Self::ArkTts(_) => "arktts",
             Self::Auk(_) => "auk",
             Self::Pjit(_) => "pjit",
+            Self::Video(_) => "video-generation",
             Self::Diffusion(backend) => backend.label(),
             Self::Rerank(_) => "rerank",
             Self::Clm(_) => "clm",
             Self::Gliner2(_) => "gliner2",
             Self::Gliner2Boundary(_) => "gliner2-boundary",
             Self::Timestral(_) => "timestral",
+            Self::Idol(_) => "idol",
             Self::Decision(_) => "decision",
         }
     }
@@ -162,6 +167,10 @@ struct WeVisOneBackend {
     decoder: Option<Arc<dyn TensorSource>>,
     /// Generation options for the prediction route.
     options: crate::models::wevisone_vl::PredictionOptions,
+}
+
+struct IdolBackend {
+    model: Arc<crate::models::idol::Model>,
 }
 
 struct UnlimitedOcrBackend {
@@ -255,7 +264,7 @@ struct TextBackend {
     arch: String,
     pool: Arc<ComputePool>,
     tokenizer: Arc<BPETokenizer>,
-    /// `--jinja` / `--chat-template-file` for `/v1/chat/completions`.
+    /// `--jinja` / `--chat-template-file` for chat and template-aware JEV scorers.
     /// `Options` is `Send + Sync` (bool + PathBuf), so it can live here.
     chat_template: std::sync::Arc<crate::prompt::jinja::Options>,
     /// The template `chat_template` resolves to, compiled once at load time.
@@ -1169,6 +1178,11 @@ fn build_backend(
     options: &CliOptions,
     auk_source: Option<Arc<dyn TensorSource>>,
 ) -> Result<Arc<Backend>, String> {
+    if crate::app::geometry::selected(options) {
+        return Ok(Arc::new(Backend::Idol(IdolBackend {
+            model: Arc::new(crate::app::geometry::load(options)?),
+        })));
+    }
     if options.enhance {
         return Ok(Arc::new(Backend::AudioEnhancement(Arc::new(
             crate::models::nemotron_reuse::Model::load(&options.model, options.compute_policy())?,
@@ -1189,6 +1203,15 @@ fn build_backend(
                 ),
             )?,
         )));
+    }
+    if let Ok(source) = crate::format::ggufrs::open_model_source(&options.model, ComponentRole::Llm)
+    {
+        if crate::models::diffusion::fastframes_l::matches_model(source.as_ref()) {
+            return Ok(Arc::new(Backend::Video(video_generation::build(
+                options,
+                Arc::from(source),
+            )?)));
+        }
     }
     let decision_source =
         crate::format::ggufrs::open_model_source(&options.model, ComponentRole::Llm)
@@ -1831,7 +1854,10 @@ fn build_text(options: &CliOptions) -> Result<(TextBackend, Option<WeVisOneExtra
             }
             Err(error)
                 if options.compute_policy() == crate::compute::ComputePolicy::Vulkan
-                    || arch == crate::models::sensenova_loop::ARCH
+                    || matches!(
+                        arch.as_str(),
+                        crate::models::sensenova_loop::ARCH | "aion_instruct"
+                    )
                     || dspark_requested
                     || ngram_requested =>
             {
@@ -1851,12 +1877,18 @@ fn build_text(options: &CliOptions) -> Result<(TextBackend, Option<WeVisOneExtra
     // user explicitly asked for a template, and a config error should surface
     // at startup rather than on the first request.
     let chat_template = std::sync::Arc::new(crate::prompt::jinja::Options {
-        jinja: options.jinja || arch == "mage_vl",
+        jinja: options.jinja || matches!(arch.as_str(), "mage_vl" | "aion_instruct"),
         file: options.chat_template_file.clone(),
     });
-    let compiled_chat_template =
-        std::sync::Arc::new(chat_template.resolve(&|k| source.metadata(k).cloned())?);
-    let wevisone_options = if source.metadata("wevisone_vl.source_revision").is_some() {
+    let compiled_chat_template = std::sync::Arc::new(if arch == "aion_instruct" {
+        Some(crate::models::aion::prompt::load_template(
+            source.as_ref(),
+            &chat_template,
+        )?)
+    } else {
+        chat_template.resolve(&|k| source.metadata(k).cloned())?
+    });
+    let wevisone_options = if crate::models::qwen3::is_wevisone(source.as_ref()) {
         Some(crate::models::wevisone_vl::PredictionOptions::from_cli(
             options,
         )?)
@@ -2140,6 +2172,7 @@ pub fn run_server() {
             std::process::exit(2);
         }
     };
+    // The standalone server binary enters here without a literal --serve flag.
     options.serve = true;
     if let Err(error) = reject_unsupported_server_modes(&options) {
         eprintln!("{error}");
@@ -2148,10 +2181,6 @@ pub fn run_server() {
     // `--tts` validation requires non-empty `--prompt` and `--out`, but the
     // server receives both over HTTP. Inject placeholders so validation
     // passes; the real values come from `/v1/audio/speech` requests.
-    let mut options = options;
-    if options.enhance {
-        options.serve = true;
-    }
     if options.tts {
         if options.prompt.as_deref().is_none_or(str::is_empty) {
             options.prompt = Some("placeholder".to_string());
@@ -2176,6 +2205,10 @@ pub fn run_server() {
         crate::format::ggufrs::open_model_source(&options.model, ComponentRole::Llm)
             .ok()
             .is_some_and(|s| crate::app::arch_of(s.as_ref()) == "pjit");
+    let video_invocation =
+        crate::format::ggufrs::open_model_source(&options.model, ComponentRole::Llm)
+            .ok()
+            .is_some_and(|s| crate::models::diffusion::fastframes_l::matches_model(s.as_ref()));
     // The text-to-image diffusion models are recognized by their weights.
     // Their CLI validator wants --out and --prompt, both of which the
     // server takes from the request instead.
@@ -2183,7 +2216,12 @@ pub fn run_server() {
         crate::format::ggufrs::open_model_source(&options.model, ComponentRole::Llm)
             .ok()
             .is_some_and(|source| diffusion::DiffusionKind::detect(source.as_ref()).is_some());
-    if pjit_invocation {
+    if video_invocation {
+        if let Err(error) = crate::app::video_generation::options(&options, true) {
+            eprintln!("{error}");
+            std::process::exit(2);
+        }
+    } else if pjit_invocation {
         if let Err(error) = crate::app::diffusion::pjit_options(&options) {
             eprintln!("{error}");
             std::process::exit(2);
@@ -2268,6 +2306,14 @@ pub fn run_server() {
         .route("/v1/models", get(list_models));
     router = match state.model.as_ref() {
         Backend::Text(_) => router.merge(api::routes()),
+        Backend::Video(_) => router.route(
+            // 256 KiB covers the documented 65,536-byte prompt limit even in
+            // its worst JSON encoding (a prompt of all 4-byte characters
+            // escapes to ~12 bytes per character, ~196 KiB); 128 KiB would
+            // have rejected such prompts with 413 before validation ran.
+            "/v1/videos/generations",
+            post(video_generation::generate).layer(DefaultBodyLimit::max(256 * 1024)),
+        ),
         Backend::Pjit(_) | Backend::Diffusion(_) => {
             router.route("/v1/images/generations", post(image_generation::generate))
         }
@@ -2320,6 +2366,10 @@ pub fn run_server() {
         // "this server does not do that".
         Backend::Gliner2Boundary(_) => router.route("/v1/jev/boundary", post(api::jev_boundary)),
         Backend::Timestral(_) => router.route("/v1/forecast", post(forecast::forecast)),
+        Backend::Idol(_) => router.route(
+            "/v1/3d/generations",
+            post(geometry::generate).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        ),
         Backend::Decision(_) => router.merge(decision::routes()),
     };
     if options.compute_policy() == crate::compute::ComputePolicy::Vulkan
