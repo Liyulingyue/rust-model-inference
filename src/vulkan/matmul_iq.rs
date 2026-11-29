@@ -442,7 +442,10 @@ mod gpu_cpu_parity {
         let mut cpu_output = vec![0.0f32; rows * n_out];
         for r in 0..rows {
             let q8k = crate::ops::quant::quantize_row_q8_k(&input[r * n_in..(r + 1) * n_in]);
-            for (row, out) in cpu_output[r * n_out..(r + 1) * n_out].iter_mut().enumerate() {
+            for (row, out) in cpu_output[r * n_out..(r + 1) * n_out]
+                .iter_mut()
+                .enumerate()
+            {
                 *out = crate::ops::quant::vec_dot_q4k_q8k(
                     &weight[row * row_bytes..(row + 1) * row_bytes],
                     &q8k,
@@ -481,13 +484,16 @@ mod gpu_cpu_parity {
             }
         }
         assert_eq!(
-            mismatches, 0,
+            mismatches,
+            0,
             "q4_k tiled: GPU vs CPU {mismatches}/{} values differ",
             rows * n_out
         );
-        eprintln!("[iq-gpu] q4_k tiled: {} values bit-identical to CPU AVX2", rows * n_out);
+        eprintln!(
+            "[iq-gpu] q4_k tiled: {} values bit-identical to CPU AVX2",
+            rows * n_out
+        );
     }
-
 
     /// The Q5_K tiled DP4A kernel. Same shape as the Q4_K test: the tiled
     /// path needs more than one row to be taken.
@@ -531,7 +537,10 @@ mod gpu_cpu_parity {
         let mut cpu_output = vec![0.0f32; rows * n_out];
         for r in 0..rows {
             let q8k = crate::ops::quant::quantize_row_q8_k(&input[r * n_in..(r + 1) * n_in]);
-            for (row, out) in cpu_output[r * n_out..(r + 1) * n_out].iter_mut().enumerate() {
+            for (row, out) in cpu_output[r * n_out..(r + 1) * n_out]
+                .iter_mut()
+                .enumerate()
+            {
                 *out = crate::ops::quant::vec_dot_q5k_q8k(
                     &weight[row * row_bytes..(row + 1) * row_bytes],
                     &q8k,
@@ -570,13 +579,16 @@ mod gpu_cpu_parity {
             }
         }
         assert_eq!(
-            mismatches, 0,
+            mismatches,
+            0,
             "q5_k tiled: GPU vs CPU {mismatches}/{} values differ",
             rows * n_out
         );
-        eprintln!("[iq-gpu] q5_k tiled: {} values bit-identical to CPU AVX2", rows * n_out);
+        eprintln!(
+            "[iq-gpu] q5_k tiled: {} values bit-identical to CPU AVX2",
+            rows * n_out
+        );
     }
-
 
     /// Every Q4_K tensor shape of the Q4_K_M model: the tiled kernel must be
     /// bit-exact on all of them, not just on the 1024x1024 attention shape.
@@ -627,7 +639,8 @@ mod gpu_cpu_parity {
                 }
                 let mut cpu = vec![0.0f32; rows * n_out];
                 for r in 0..rows {
-                    let q8k = crate::ops::quant::quantize_row_q8_k(&input[r * n_in..(r + 1) * n_in]);
+                    let q8k =
+                        crate::ops::quant::quantize_row_q8_k(&input[r * n_in..(r + 1) * n_in]);
                     for (row, out) in cpu[r * n_out..(r + 1) * n_out].iter_mut().enumerate() {
                         *out = crate::ops::quant::vec_dot_q4k_q8k(
                             &weight[row * row_bytes..(row + 1) * row_bytes],
@@ -666,7 +679,6 @@ mod gpu_cpu_parity {
         }
     }
 
-
     /// The tail chunk: a super-block row of 12 blocks (n_in = 3072) splits
     /// into one full 8-block chunk and one 4-block chunk. The synthetic
     /// weights are valid blocks (real f16 scales), so the comparison is
@@ -681,11 +693,46 @@ mod gpu_cpu_parity {
             return;
         }
         for (label, format, n_in, n_out, block_bytes, rows) in [
-            ("q4_k n_in=1024 control", GpuWeightFormat::Q4_K, 1024usize, 512usize, 144usize, 4usize),
-            ("q4_k n_in=3072 tail", GpuWeightFormat::Q4_K, 3072, 512, 144, 4),
-            ("q4_k n_in=3072 tail rows=253", GpuWeightFormat::Q4_K, 3072, 64, 144, 253),
-            ("q5_k n_in=3072 tail", GpuWeightFormat::Q5_K, 3072, 512, 176, 4),
-            ("q5_k n_in=3072 tail rows=253", GpuWeightFormat::Q5_K, 3072, 64, 176, 253),
+            (
+                "q4_k n_in=1024 control",
+                GpuWeightFormat::Q4_K,
+                1024usize,
+                512usize,
+                144usize,
+                4usize,
+            ),
+            (
+                "q4_k n_in=3072 tail",
+                GpuWeightFormat::Q4_K,
+                3072,
+                512,
+                144,
+                4,
+            ),
+            (
+                "q4_k n_in=3072 tail rows=253",
+                GpuWeightFormat::Q4_K,
+                3072,
+                64,
+                144,
+                253,
+            ),
+            (
+                "q5_k n_in=3072 tail",
+                GpuWeightFormat::Q5_K,
+                3072,
+                512,
+                176,
+                4,
+            ),
+            (
+                "q5_k n_in=3072 tail rows=253",
+                GpuWeightFormat::Q5_K,
+                3072,
+                64,
+                176,
+                253,
+            ),
         ] {
             let blocks = n_in / 256;
             let row_bytes = blocks * block_bytes;
@@ -694,7 +741,8 @@ mod gpu_cpu_parity {
                 for blk in 0..blocks {
                     let o = (row * blocks + blk) * block_bytes;
                     weight[o..o + 2].copy_from_slice(&crate::ops::f32_to_f16(0.01).to_le_bytes());
-                    weight[o + 2..o + 4].copy_from_slice(&crate::ops::f32_to_f16(0.02).to_le_bytes());
+                    weight[o + 2..o + 4]
+                        .copy_from_slice(&crate::ops::f32_to_f16(0.02).to_le_bytes());
                     for b in 0..12 {
                         weight[o + 4 + b] = ((row * 7 + blk * 5 + b * 3 + 1) & 15) as u8
                             | (((row * 13 + blk * 11 + b * 7 + 4) & 15) as u8) << 4;
@@ -728,8 +776,10 @@ mod gpu_cpu_parity {
                 }
             }
             let mut gpu = vec![0.0f32; rows * n_out];
-            matmul_iq(&context, format, &weight, &input, rows, n_in, n_out, &mut gpu)
-                .expect("tiled matmul");
+            matmul_iq(
+                &context, format, &weight, &input, rows, n_in, n_out, &mut gpu,
+            )
+            .expect("tiled matmul");
             let first = gpu
                 .iter()
                 .zip(cpu.iter())
