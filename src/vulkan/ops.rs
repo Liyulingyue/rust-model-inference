@@ -4724,9 +4724,11 @@ impl<'a> Qwen3Ops<'a> {
         let tiled = match format {
             GpuWeightFormat::Q8_0 | GpuWeightFormat::Q4_0 => token_rows > 1,
             // The k-quant tiled kernel gives every column a DP4A dot product
-            // and shares one weight load across the tokens of its tile. A
-            // single row still uses it: the tile then holds one token, and
-            // the packed dot is what makes the decode step fast.
+            // and shares one weight load across the tokens of its tile. The
+            // resident decoder submits one token per call, so the tile never
+            // holds more than one token and the sharing never happens; it
+            // measured 15-20% slower than the row kernel and is off by
+            // default. See `kquant_tiled_enabled`.
             GpuWeightFormat::Q4_K | GpuWeightFormat::Q5_K => kquant_tiled_enabled(),
             _ => false,
         };
@@ -8066,17 +8068,30 @@ fn row_word(
 /// Whether the k-quant projections use the tiled DP4A kernel.
 ///
 /// The tiled kernel gives every column a packed dot product and shares one
-/// weight load across the tokens of its tile. It wins on prefill (a tile of
-/// tokens amortises the weight traffic) and is neutral on a single-token
-/// decode, where the weight reads dominate. `RMI_GPU_KQUANT_TILED=0` forces
-/// the per-row kernel for A/B measurement.
+/// weight load across the tokens of its tile. That only pays off when a
+/// submit carries more than one token, and the resident decoder does not:
+/// `forward_token` submits one token per call, so the tile holds a single
+/// token and the sharing never happens. Measured on Qwen3-0.6B (Intel iGPU,
+/// `--compute auto --kv-cache f16`), the tiled kernel is 15-20% slower than
+/// the u32-word row kernel in both prefill and generation:
+///
+/// | Model | Phase | Row kernel | Tiled DP4A |
+/// | --- | --- | ---: | ---: |
+/// | Q4_K_S | prefill | 7.3-8.0 t/s | 6.9-7.3 t/s |
+/// | Q4_K_S | generation | 20.0-20.3 t/s | 17.4 t/s |
+/// | Q5_K_M | prefill | 6.9-7.4 t/s | 5.9-6.1 t/s |
+/// | Q5_K_M | generation | 19.1-19.3 t/s | 15.3-15.4 t/s |
+///
+/// The row kernel therefore stays the default. `RMI_GPU_KQUANT_TILED=1`
+/// opts into the tiled kernel for measurement; the shaders are bit-exact
+/// against the CPU AVX2 kernels either way.
 fn kquant_tiled_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
         std::env::var("RMI_GPU_KQUANT_TILED")
             .ok()
             .map(|value| value != "0")
-            .unwrap_or(true)
+            .unwrap_or(false)
     })
 }
 
