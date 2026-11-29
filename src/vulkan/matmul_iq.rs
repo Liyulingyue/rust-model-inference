@@ -62,6 +62,8 @@ pub fn cpu_iq_vec_dot(format: GpuWeightFormat) -> fn(&[u8], &[crate::ops::quant:
         GpuWeightFormat::IQ1_M => crate::ops::quant::vec_dot_iq1_m_q8k,
         GpuWeightFormat::Q2_K => crate::ops::quant::vec_dot_q2k_q8k,
         GpuWeightFormat::Q3_K => crate::ops::quant::vec_dot_q3k_q8k,
+        GpuWeightFormat::Q4_K => crate::ops::quant::vec_dot_q4k_q8k,
+        GpuWeightFormat::Q5_K => crate::ops::quant::vec_dot_q5k_q8k,
         _ => unreachable!("cpu_iq_vec_dot is only valid for q8_K-activation formats"),
     }
 }
@@ -323,6 +325,732 @@ mod gpu_cpu_parity {
                 "{label}: GPU vs CPU {mismatches}/{n_out} rows differ"
             );
             eprintln!("[iq-gpu] {label}: {n_out} rows bit-identical to CPU AVX2");
+        }
+    }
+
+    /// The Q4_K tiled DP4A kernel (four tokens per column, weights reused
+    /// across the tile). The tiled path is only taken for more than one row,
+    /// so the comparison runs four rows at once and compares every row.
+    #[test]
+    fn q4_k_tiled_gpu_matches_cpu_avx2_bitwise() {
+        let context = match VulkanContext::new() {
+            Ok(ctx) => ctx,
+            Err(_) => return,
+        };
+        if context.is_software_icd() {
+            eprintln!("[skip] software ICD detected");
+            return;
+        }
+        use crate::core::tensor::GGMLType;
+        let path = "models/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q4_K_M.gguf";
+        let loader = match GGUFLoader::from_file(path) {
+            Ok(l) => l,
+            Err(_) => {
+                eprintln!("[skip] {path} not present");
+                return;
+            }
+        };
+        let (tensor_name, n_in, n_out) = loader
+            .tensors()
+            .iter()
+            .find(|t| t.ggml_type == GGMLType::Q4K && t.dims.len() == 2 && t.dims[0] % 256 == 0)
+            .map(|t| (t.name.clone(), t.dims[0] as usize, t.dims[1] as usize))
+            .unwrap();
+        let weight = loader.tensor_slice(&tensor_name).unwrap();
+        let rows = 4usize;
+        let row_bytes = n_in / 256 * 144;
+        assert_eq!(weight.len(), n_out * row_bytes);
+
+        let mut input = vec![0.0f32; rows * n_in];
+        for (r, chunk) in input.chunks_mut(n_in).enumerate() {
+            for (i, value) in chunk.iter_mut().enumerate() {
+                *value = (((i * 31 + r * 7 + 7) % 97) as f32 - 48.0) / 32.0;
+            }
+        }
+
+        // CPU reference: the AVX2 kernel, row by row.
+        let mut cpu_output = vec![0.0f32; rows * n_out];
+        for r in 0..rows {
+            let q8k = crate::ops::quant::quantize_row_q8_k(&input[r * n_in..(r + 1) * n_in]);
+            for (row, out) in cpu_output[r * n_out..(r + 1) * n_out].iter_mut().enumerate() {
+                *out = crate::ops::quant::vec_dot_q4k_q8k(
+                    &weight[row * row_bytes..(row + 1) * row_bytes],
+                    &q8k,
+                );
+            }
+        }
+
+        let mut gpu_output = vec![0.0f32; rows * n_out];
+        matmul_iq(
+            &context,
+            GpuWeightFormat::Q4_K,
+            weight,
+            &input,
+            rows,
+            n_in,
+            n_out,
+            &mut gpu_output,
+        )
+        .expect("Q4_K tiled matmul");
+
+        let mut mismatches = 0usize;
+        for (i, (g, c)) in gpu_output.iter().zip(cpu_output.iter()).enumerate() {
+            if g.to_bits() != c.to_bits() {
+                mismatches += 1;
+                if mismatches <= 4 {
+                    eprintln!(
+                        "q4_k_tiled row {} col {}: gpu={:e} ({:08x}) cpu={:e} ({:08x})",
+                        i / n_out,
+                        i % n_out,
+                        g,
+                        g.to_bits(),
+                        c,
+                        c.to_bits()
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            mismatches, 0,
+            "q4_k tiled: GPU vs CPU {mismatches}/{} values differ",
+            rows * n_out
+        );
+        eprintln!("[iq-gpu] q4_k tiled: {} values bit-identical to CPU AVX2", rows * n_out);
+    }
+
+
+    /// The Q5_K tiled DP4A kernel. Same shape as the Q4_K test: the tiled
+    /// path needs more than one row to be taken.
+    #[test]
+    fn q5_k_tiled_gpu_matches_cpu_avx2_bitwise() {
+        let context = match VulkanContext::new() {
+            Ok(ctx) => ctx,
+            Err(_) => return,
+        };
+        if context.is_software_icd() {
+            eprintln!("[skip] software ICD detected");
+            return;
+        }
+        use crate::core::tensor::GGMLType;
+        let path = "models/Qwen3-0.6B-GGUF/Qwen3-0.6B-UD-IQ1_S.gguf";
+        let loader = match GGUFLoader::from_file(path) {
+            Ok(l) => l,
+            Err(_) => {
+                eprintln!("[skip] {path} not present");
+                return;
+            }
+        };
+        let (tensor_name, n_in, n_out) = loader
+            .tensors()
+            .iter()
+            .find(|t| t.ggml_type == GGMLType::Q5K && t.dims.len() == 2 && t.dims[0] % 256 == 0)
+            .map(|t| (t.name.clone(), t.dims[0] as usize, t.dims[1] as usize))
+            .unwrap();
+        let weight = loader.tensor_slice(&tensor_name).unwrap();
+        let rows = 4usize;
+        let row_bytes = n_in / 256 * 176;
+        assert_eq!(weight.len(), n_out * row_bytes);
+
+        let mut input = vec![0.0f32; rows * n_in];
+        for (r, chunk) in input.chunks_mut(n_in).enumerate() {
+            for (i, value) in chunk.iter_mut().enumerate() {
+                *value = (((i * 31 + r * 7 + 7) % 97) as f32 - 48.0) / 32.0;
+            }
+        }
+
+        let mut cpu_output = vec![0.0f32; rows * n_out];
+        for r in 0..rows {
+            let q8k = crate::ops::quant::quantize_row_q8_k(&input[r * n_in..(r + 1) * n_in]);
+            for (row, out) in cpu_output[r * n_out..(r + 1) * n_out].iter_mut().enumerate() {
+                *out = crate::ops::quant::vec_dot_q5k_q8k(
+                    &weight[row * row_bytes..(row + 1) * row_bytes],
+                    &q8k,
+                );
+            }
+        }
+
+        let mut gpu_output = vec![0.0f32; rows * n_out];
+        matmul_iq(
+            &context,
+            GpuWeightFormat::Q5_K,
+            weight,
+            &input,
+            rows,
+            n_in,
+            n_out,
+            &mut gpu_output,
+        )
+        .expect("Q5_K tiled matmul");
+
+        let mut mismatches = 0usize;
+        for (i, (g, c)) in gpu_output.iter().zip(cpu_output.iter()).enumerate() {
+            if g.to_bits() != c.to_bits() {
+                mismatches += 1;
+                if mismatches <= 4 {
+                    eprintln!(
+                        "q5_k_tiled row {} col {}: gpu={:e} ({:08x}) cpu={:e} ({:08x})",
+                        i / n_out,
+                        i % n_out,
+                        g,
+                        g.to_bits(),
+                        c,
+                        c.to_bits()
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            mismatches, 0,
+            "q5_k tiled: GPU vs CPU {mismatches}/{} values differ",
+            rows * n_out
+        );
+        eprintln!("[iq-gpu] q5_k tiled: {} values bit-identical to CPU AVX2", rows * n_out);
+    }
+
+
+    /// Which axis breaks the Q5_K tiled kernel: the token index, the column
+    /// count, or the decode itself?
+    #[test]
+    fn q5_k_tiled_axis_diagnose() {
+        let context = match VulkanContext::new() {
+            Ok(ctx) => ctx,
+            Err(_) => return,
+        };
+        if context.is_software_icd() {
+            return;
+        }
+        use crate::core::tensor::GGMLType;
+        let path = "models/Qwen3-0.6B-GGUF/Qwen3-0.6B-UD-IQ1_S.gguf";
+        let loader = GGUFLoader::from_file(path).unwrap();
+        let (tensor_name, n_in, n_out) = loader
+            .tensors()
+            .iter()
+            .find(|t| t.ggml_type == GGMLType::Q5K && t.dims.len() == 2 && t.dims[0] % 256 == 0)
+            .map(|t| (t.name.clone(), t.dims[0] as usize, t.dims[1] as usize))
+            .unwrap();
+        eprintln!("[diag] tensor={tensor_name} n_in={n_in} n_out={n_out}");
+        let weight = loader.tensor_slice(&tensor_name).unwrap();
+        let row_bytes = n_in / 256 * 176;
+
+        for (label, rows, cols) in [
+            ("rows=2 full cols", 2usize, n_out),
+            ("rows=4 first 1024 cols", 4, 1024),
+            ("rows=4 first 2048 cols", 4, 2048),
+            ("rows=4 full cols", 4, n_out),
+        ] {
+            let w = &weight[..cols * row_bytes];
+            let mut input = vec![0.0f32; rows * n_in];
+            for (r, chunk) in input.chunks_mut(n_in).enumerate() {
+                for (i, value) in chunk.iter_mut().enumerate() {
+                    *value = (((i * 31 + r * 7 + 7) % 97) as f32 - 48.0) / 32.0;
+                }
+            }
+            let mut cpu = vec![0.0f32; rows * cols];
+            for r in 0..rows {
+                let q8k = crate::ops::quant::quantize_row_q8_k(&input[r * n_in..(r + 1) * n_in]);
+                for (row, out) in cpu[r * cols..(r + 1) * cols].iter_mut().enumerate() {
+                    *out = crate::ops::quant::vec_dot_q5k_q8k(
+                        &w[row * row_bytes..(row + 1) * row_bytes],
+                        &q8k,
+                    );
+                }
+            }
+            let mut gpu = vec![0.0f32; rows * cols];
+            matmul_iq(&context, GpuWeightFormat::Q5_K, w, &input, rows, n_in, cols, &mut gpu)
+                .unwrap();
+            let first = gpu
+                .iter()
+                .zip(cpu.iter())
+                .position(|(g, c)| g.to_bits() != c.to_bits());
+            let bad = gpu
+                .iter()
+                .zip(cpu.iter())
+                .filter(|(g, c)| g.to_bits() != c.to_bits())
+                .count();
+            match first {
+                None => eprintln!("[diag] {label}: OK"),
+                Some(i) => {
+                    let r = i / cols;
+                    let c = i % cols;
+                    eprintln!(
+                        "[diag] {label}: {bad}/{} differ, first at row {} col {}",
+                        rows * cols,
+                        r,
+                        c
+                    );
+                    // Does the GPU value match some other CPU cell?
+                    let g = gpu[i];
+                    let hits: Vec<usize> = cpu
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, v)| v.to_bits() == g.to_bits())
+                        .map(|(j, _)| j)
+                        .take(6)
+                        .collect();
+                    eprintln!(
+                        "[diag]   gpu[{},{}]={:e} cpu={:e} matches_cpu_at={:?}",
+                        r,
+                        c,
+                        g,
+                        cpu[i],
+                        hits.iter()
+                            .map(|j| format!("({},{})", j / cols, j % cols))
+                            .collect::<Vec<_>>()
+                    );
+                    // Neighbouring columns/rows for reference.
+                    for dc in [-2i64, -1, 1, 2] {
+                        let cc = c as i64 + dc;
+                        if cc >= 0 && cc < cols as i64 {
+                            eprintln!(
+                                "[diag]   cpu[{},{}]={:e} gpu={:e}",
+                                r,
+                                cc,
+                                cpu[r * cols + cc as usize],
+                                gpu[r * cols + cc as usize]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+
+    /// Is the Q5_K tiled failure about the format or about the size?
+    /// 1. Q5_K on small real tensors (Q5_K_S file).
+    /// 2. Q4_K on a synthetic tensor with a large column count.
+    #[test]
+    fn q5_k_tiled_size_vs_format_diagnose() {
+        let context = match VulkanContext::new() {
+            Ok(ctx) => ctx,
+            Err(_) => return,
+        };
+        if context.is_software_icd() {
+            return;
+        }
+        use crate::core::tensor::GGMLType;
+
+        // 1. Real Q5_K, small n_out.
+        for path in [
+            "models/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q5_K_S.gguf",
+            "models/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q5_K_M.gguf",
+        ] {
+            let loader = match GGUFLoader::from_file(path) {
+                Ok(l) => l,
+                Err(_) => continue,
+            };
+            let Some((tensor_name, n_in, n_out)) = loader
+                .tensors()
+                .iter()
+                .find(|t| t.ggml_type == GGMLType::Q5K && t.dims.len() == 2 && t.dims[0] % 256 == 0)
+                .map(|t| (t.name.clone(), t.dims[0] as usize, t.dims[1] as usize))
+            else {
+                eprintln!("[diag] {path}: no Q5_K tensor");
+                continue;
+            };
+            let weight = loader.tensor_slice(&tensor_name).unwrap();
+            let row_bytes = n_in / 256 * 176;
+            let rows = 4usize;
+            let mut input = vec![0.0f32; rows * n_in];
+            for (r, chunk) in input.chunks_mut(n_in).enumerate() {
+                for (i, value) in chunk.iter_mut().enumerate() {
+                    *value = (((i * 31 + r * 7 + 7) % 97) as f32 - 48.0) / 32.0;
+                }
+            }
+            let mut cpu = vec![0.0f32; rows * n_out];
+            for r in 0..rows {
+                let q8k = crate::ops::quant::quantize_row_q8_k(&input[r * n_in..(r + 1) * n_in]);
+                for (row, out) in cpu[r * n_out..(r + 1) * n_out].iter_mut().enumerate() {
+                    *out = crate::ops::quant::vec_dot_q5k_q8k(
+                        &weight[row * row_bytes..(row + 1) * row_bytes],
+                        &q8k,
+                    );
+                }
+            }
+            let mut gpu = vec![0.0f32; rows * n_out];
+            matmul_iq(
+                &context,
+                GpuWeightFormat::Q5_K,
+                weight,
+                &input,
+                rows,
+                n_in,
+                n_out,
+                &mut gpu,
+            )
+            .unwrap();
+            let bad = gpu
+                .iter()
+                .zip(cpu.iter())
+                .filter(|(g, c)| g.to_bits() != c.to_bits())
+                .count();
+            eprintln!(
+                "[diag] q5_k {path} {tensor_name} n_in={n_in} n_out={n_out}: {bad}/{} differ",
+                rows * n_out
+            );
+        }
+
+        // 2. Synthetic Q4_K with a large column count: is the tiled kernel
+        //    broken by the size alone?
+        for n_out in [1024usize, 4096, 151936] {
+            let n_in = 1024usize;
+            let rows = 4usize;
+            let row_bytes = n_in / 256 * 144;
+            let weight: Vec<u8> = (0..n_out * row_bytes)
+                .map(|i| ((i * 37 + i / 19 + 3) & 255) as u8)
+                .collect();
+            let mut input = vec![0.0f32; rows * n_in];
+            for (r, chunk) in input.chunks_mut(n_in).enumerate() {
+                for (i, value) in chunk.iter_mut().enumerate() {
+                    *value = (((i * 31 + r * 7 + 7) % 97) as f32 - 48.0) / 32.0;
+                }
+            }
+            let mut cpu = vec![0.0f32; rows * n_out];
+            for r in 0..rows {
+                let q8k = crate::ops::quant::quantize_row_q8_k(&input[r * n_in..(r + 1) * n_in]);
+                for (row, out) in cpu[r * n_out..(r + 1) * n_out].iter_mut().enumerate() {
+                    *out = crate::ops::quant::vec_dot_q4k_q8k(
+                        &weight[row * row_bytes..(row + 1) * row_bytes],
+                        &q8k,
+                    );
+                }
+            }
+            let mut gpu = vec![0.0f32; rows * n_out];
+            matmul_iq(
+                &context,
+                GpuWeightFormat::Q4_K,
+                &weight,
+                &input,
+                rows,
+                n_in,
+                n_out,
+                &mut gpu,
+            )
+            .unwrap();
+            let first = gpu
+                .iter()
+                .zip(cpu.iter())
+                .position(|(g, c)| g.to_bits() != c.to_bits());
+            let bad = gpu
+                .iter()
+                .zip(cpu.iter())
+                .filter(|(g, c)| g.to_bits() != c.to_bits())
+                .count();
+            eprintln!(
+                "[diag] q4_k synthetic n_out={n_out}: {bad}/{} differ, first={:?}",
+                rows * n_out,
+                first.map(|i| (i / n_out, i % n_out))
+            );
+        }
+    }
+
+
+    /// Is the large-n_out failure in the tiled kernel, in the row kernel, or
+    /// in the shared path (weight upload / arena / readback)?
+    #[test]
+    fn large_nout_failure_scope() {
+        let context = match VulkanContext::new() {
+            Ok(ctx) => ctx,
+            Err(_) => return,
+        };
+        if context.is_software_icd() {
+            return;
+        }
+        use crate::core::tensor::GGMLType;
+
+        // Real Q5_K with a huge n_out: token_embd.
+        let path = "models/Qwen3-0.6B-GGUF/Qwen3-0.6B-UD-IQ1_S.gguf";
+        let loader = GGUFLoader::from_file(path).unwrap();
+        let (tensor_name, n_in, n_out) = loader
+            .tensors()
+            .iter()
+            .find(|t| t.ggml_type == GGMLType::Q5K && t.dims.len() == 2 && t.dims[0] % 256 == 0)
+            .map(|t| (t.name.clone(), t.dims[0] as usize, t.dims[1] as usize))
+            .unwrap();
+        let weight = loader.tensor_slice(&tensor_name).unwrap();
+        let row_bytes = n_in / 256 * 176;
+        for rows in [1usize, 4] {
+            let mut input = vec![0.0f32; rows * n_in];
+            for (r, chunk) in input.chunks_mut(n_in).enumerate() {
+                for (i, value) in chunk.iter_mut().enumerate() {
+                    *value = (((i * 31 + r * 7 + 7) % 97) as f32 - 48.0) / 32.0;
+                }
+            }
+            let mut cpu = vec![0.0f32; rows * n_out];
+            for r in 0..rows {
+                let q8k = crate::ops::quant::quantize_row_q8_k(&input[r * n_in..(r + 1) * n_in]);
+                for (row, out) in cpu[r * n_out..(r + 1) * n_out].iter_mut().enumerate() {
+                    *out = crate::ops::quant::vec_dot_q5k_q8k(
+                        &weight[row * row_bytes..(row + 1) * row_bytes],
+                        &q8k,
+                    );
+                }
+            }
+            let mut gpu = vec![0.0f32; rows * n_out];
+            matmul_iq(
+                &context,
+                GpuWeightFormat::Q5_K,
+                weight,
+                &input,
+                rows,
+                n_in,
+                n_out,
+                &mut gpu,
+            )
+            .unwrap();
+            let first = gpu
+                .iter()
+                .zip(cpu.iter())
+                .position(|(g, c)| g.to_bits() != c.to_bits());
+            let bad = gpu
+                .iter()
+                .zip(cpu.iter())
+                .filter(|(g, c)| g.to_bits() != c.to_bits())
+                .count();
+            eprintln!(
+                "[diag] q5_k real token_embd rows={rows} n_out={n_out}: {bad}/{} differ, first={:?}",
+                rows * n_out,
+                first.map(|i| (i / n_out, i % n_out))
+            );
+        }
+
+        // Synthetic but VALID Q5_K blocks at the same scale: separates "the
+        // data" from "the size".
+        for (label, n_in, n_out) in [("synthetic small", 1024usize, 1024usize), ("synthetic big", 1024, 151936)] {
+            let rows = 4usize;
+            let row_bytes = n_in / 256 * 176;
+            let mut weight = vec![0u8; n_out * row_bytes];
+            for row in 0..n_out {
+                for blk in 0..(n_in / 256) {
+                    let o = (row * (n_in / 256) + blk) * 176;
+                    // d = 0.01, dmin = 0.02 as f16; scales/mins small.
+                    weight[o..o + 2].copy_from_slice(&crate::ops::f32_to_f16(0.01).to_le_bytes());
+                    weight[o + 2..o + 4].copy_from_slice(&crate::ops::f32_to_f16(0.02).to_le_bytes());
+                    for b in 0..12 {
+                        weight[o + 4 + b] = ((row * 7 + blk * 5 + b * 3 + 1) & 15) as u8
+                            | (((row * 13 + blk * 11 + b * 7 + 4) & 15) as u8) << 4;
+                    }
+                    for b in 0..32 {
+                        weight[o + 16 + b] = ((row * 3 + blk * 13 + b * 5 + 2) & 255) as u8;
+                    }
+                    for b in 0..128 {
+                        weight[o + 48 + b] = ((row * 11 + blk * 7 + b * 3 + 1) & 255) as u8;
+                    }
+                }
+            }
+            let mut input = vec![0.0f32; rows * n_in];
+            for (r, chunk) in input.chunks_mut(n_in).enumerate() {
+                for (i, value) in chunk.iter_mut().enumerate() {
+                    *value = (((i * 31 + r * 7 + 7) % 97) as f32 - 48.0) / 32.0;
+                }
+            }
+            let mut cpu = vec![0.0f32; rows * n_out];
+            for r in 0..rows {
+                let q8k = crate::ops::quant::quantize_row_q8_k(&input[r * n_in..(r + 1) * n_in]);
+                for (row, out) in cpu[r * n_out..(r + 1) * n_out].iter_mut().enumerate() {
+                    *out = crate::ops::quant::vec_dot_q5k_q8k(
+                        &weight[row * row_bytes..(row + 1) * row_bytes],
+                        &q8k,
+                    );
+                }
+            }
+            let mut gpu = vec![0.0f32; rows * n_out];
+            matmul_iq(
+                &context,
+                GpuWeightFormat::Q5_K,
+                &weight,
+                &input,
+                rows,
+                n_in,
+                n_out,
+                &mut gpu,
+            )
+            .unwrap();
+            let first = gpu
+                .iter()
+                .zip(cpu.iter())
+                .position(|(g, c)| g.to_bits() != c.to_bits());
+            let bad = gpu
+                .iter()
+                .zip(cpu.iter())
+                .filter(|(g, c)| g.to_bits() != c.to_bits())
+                .count();
+            eprintln!(
+                "[diag] q5_k {label} n_out={n_out}: {bad}/{} differ, first={:?}",
+                rows * n_out,
+                first.map(|i| (i / n_out, i % n_out))
+            );
+        }
+    }
+
+
+    /// Every Q4_K tensor shape of the Q4_K_M model: the tiled kernel must be
+    /// bit-exact on all of them, not just on the 1024x1024 attention shape.
+    /// `ffn_down` has n_in = 3072, which is the only shape with a partial
+    /// (tail) chunk.
+    #[test]
+    fn q4_k_tiled_all_shapes_bitwise() {
+        let context = match VulkanContext::new() {
+            Ok(ctx) => ctx,
+            Err(_) => return,
+        };
+        if context.is_software_icd() {
+            return;
+        }
+        use crate::core::tensor::GGMLType;
+        let path = "models/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q4_K_M.gguf";
+        let loader = match GGUFLoader::from_file(path) {
+            Ok(l) => l,
+            Err(_) => {
+                eprintln!("[skip] {path} not present");
+                return;
+            }
+        };
+        let names = [
+            "blk.0.attn_q.weight",
+            "blk.0.attn_k.weight",
+            "blk.0.ffn_gate.weight",
+            "blk.0.ffn_up.weight",
+            "blk.0.ffn_down.weight",
+        ];
+        for name in names {
+            let Some(tensor) = loader.tensors().iter().find(|t| t.name == name) else {
+                continue;
+            };
+            if tensor.ggml_type != GGMLType::Q4K {
+                continue;
+            }
+            let n_in = tensor.dims[0] as usize;
+            let n_out = tensor.dims[1] as usize;
+            let weight = loader.tensor_slice(name).unwrap();
+            let row_bytes = n_in / 256 * 144;
+            for rows in [1usize, 4] {
+                let mut input = vec![0.0f32; rows * n_in];
+                for (r, chunk) in input.chunks_mut(n_in).enumerate() {
+                    for (i, value) in chunk.iter_mut().enumerate() {
+                        *value = (((i * 31 + r * 7 + 7) % 97) as f32 - 48.0) / 32.0;
+                    }
+                }
+                let mut cpu = vec![0.0f32; rows * n_out];
+                for r in 0..rows {
+                    let q8k = crate::ops::quant::quantize_row_q8_k(&input[r * n_in..(r + 1) * n_in]);
+                    for (row, out) in cpu[r * n_out..(r + 1) * n_out].iter_mut().enumerate() {
+                        *out = crate::ops::quant::vec_dot_q4k_q8k(
+                            &weight[row * row_bytes..(row + 1) * row_bytes],
+                            &q8k,
+                        );
+                    }
+                }
+                let mut gpu = vec![0.0f32; rows * n_out];
+                matmul_iq(
+                    &context,
+                    GpuWeightFormat::Q4_K,
+                    weight,
+                    &input,
+                    rows,
+                    n_in,
+                    n_out,
+                    &mut gpu,
+                )
+                .expect("Q4_K tiled matmul");
+                let first = gpu
+                    .iter()
+                    .zip(cpu.iter())
+                    .position(|(g, c)| g.to_bits() != c.to_bits());
+                let bad = gpu
+                    .iter()
+                    .zip(cpu.iter())
+                    .filter(|(g, c)| g.to_bits() != c.to_bits())
+                    .count();
+                eprintln!(
+                    "[shape] {name} n_in={n_in} n_out={n_out} rows={rows}: {bad}/{} differ, first={:?}",
+                    rows * n_out,
+                    first.map(|i| (i / n_out, i % n_out))
+                );
+                assert_eq!(bad, 0, "{name} rows={rows} not bit-exact");
+            }
+        }
+    }
+
+
+    /// The tail chunk: a super-block row of 12 blocks (n_in = 3072) splits
+    /// into one full 8-block chunk and one 4-block chunk. The synthetic
+    /// weights are valid blocks (real f16 scales), so the comparison is
+    /// meaningful.
+    #[test]
+    fn q4_k_tiled_tail_chunk_bitwise() {
+        let context = match VulkanContext::new() {
+            Ok(ctx) => ctx,
+            Err(_) => return,
+        };
+        if context.is_software_icd() {
+            return;
+        }
+        for (label, format, n_in, n_out, block_bytes, rows) in [
+            ("q4_k n_in=1024 control", GpuWeightFormat::Q4_K, 1024usize, 512usize, 144usize, 4usize),
+            ("q4_k n_in=3072 tail", GpuWeightFormat::Q4_K, 3072, 512, 144, 4),
+            ("q4_k n_in=3072 tail rows=253", GpuWeightFormat::Q4_K, 3072, 64, 144, 253),
+            ("q5_k n_in=3072 tail", GpuWeightFormat::Q5_K, 3072, 512, 176, 4),
+            ("q5_k n_in=3072 tail rows=253", GpuWeightFormat::Q5_K, 3072, 64, 176, 253),
+        ] {
+            let blocks = n_in / 256;
+            let row_bytes = blocks * block_bytes;
+            let mut weight = vec![0u8; n_out * row_bytes];
+            for row in 0..n_out {
+                for blk in 0..blocks {
+                    let o = (row * blocks + blk) * block_bytes;
+                    weight[o..o + 2].copy_from_slice(&crate::ops::f32_to_f16(0.01).to_le_bytes());
+                    weight[o + 2..o + 4].copy_from_slice(&crate::ops::f32_to_f16(0.02).to_le_bytes());
+                    for b in 0..12 {
+                        weight[o + 4 + b] = ((row * 7 + blk * 5 + b * 3 + 1) & 15) as u8
+                            | (((row * 13 + blk * 11 + b * 7 + 4) & 15) as u8) << 4;
+                    }
+                    if block_bytes == 176 {
+                        for b in 0..32 {
+                            weight[o + 16 + b] = ((row * 3 + blk * 13 + b * 5 + 2) & 255) as u8;
+                        }
+                        for b in 0..128 {
+                            weight[o + 48 + b] = ((row * 11 + blk * 7 + b * 3 + 1) & 255) as u8;
+                        }
+                    } else {
+                        for b in 0..128 {
+                            weight[o + 16 + b] = ((row * 11 + blk * 7 + b * 3 + 1) & 255) as u8;
+                        }
+                    }
+                }
+            }
+            let mut input = vec![0.0f32; rows * n_in];
+            for (r, chunk) in input.chunks_mut(n_in).enumerate() {
+                for (i, value) in chunk.iter_mut().enumerate() {
+                    *value = (((i * 31 + r * 7 + 7) % 97) as f32 - 48.0) / 32.0;
+                }
+            }
+            let cpu_fn = cpu_iq_vec_dot(format);
+            let mut cpu = vec![0.0f32; rows * n_out];
+            for r in 0..rows {
+                let q8k = crate::ops::quant::quantize_row_q8_k(&input[r * n_in..(r + 1) * n_in]);
+                for (row, out) in cpu[r * n_out..(r + 1) * n_out].iter_mut().enumerate() {
+                    *out = cpu_fn(&weight[row * row_bytes..(row + 1) * row_bytes], &q8k);
+                }
+            }
+            let mut gpu = vec![0.0f32; rows * n_out];
+            matmul_iq(&context, format, &weight, &input, rows, n_in, n_out, &mut gpu)
+                .expect("tiled matmul");
+            let first = gpu
+                .iter()
+                .zip(cpu.iter())
+                .position(|(g, c)| g.to_bits() != c.to_bits());
+            let bad = gpu
+                .iter()
+                .zip(cpu.iter())
+                .filter(|(g, c)| g.to_bits() != c.to_bits())
+                .count();
+            eprintln!(
+                "[tail] {label}: {bad}/{} differ, first={:?}",
+                rows * n_out,
+                first.map(|i| (i / n_out, i % n_out))
+            );
+            assert_eq!(bad, 0, "{label} not bit-exact");
         }
     }
 

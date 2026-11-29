@@ -82,6 +82,10 @@ const IQ1_S_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/iq1_s_matmu
 const IQ1_M_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/iq1_m_matmul.spv");
 const Q2_K_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/q2_k_matmul.spv");
 const Q3_K_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/q3_k_matmul.spv");
+const Q4_K_MATMUL_TILED_DP4A_SHADER: &[u8] =
+    include_bytes!("../../shaders/bin/q4_k_matmul_tiled_dp4a.spv");
+const Q5_K_MATMUL_TILED_DP4A_SHADER: &[u8] =
+    include_bytes!("../../shaders/bin/q5_k_matmul_tiled_dp4a.spv");
 const Q4_K_MATMUL_COOPERATIVE_SHADER: &[u8] =
     include_bytes!("../../shaders/bin/q4_k_matmul_cooperative.spv");
 /// Q5_0 grouped matmul. The 30B-A3B's attention, SSM and expert
@@ -295,6 +299,8 @@ const IQ1_S_MATMUL: usize = 81;
 const IQ1_M_MATMUL: usize = 82;
 const Q2_K_MATMUL: usize = 83;
 const Q3_K_MATMUL: usize = 84;
+const Q4_K_MATMUL_TILED_DP4A: usize = 85;
+const Q5_K_MATMUL_TILED_DP4A: usize = 86;
 
 fn silu_exp_mode(approximate: bool) -> u32 {
     if !approximate {
@@ -459,6 +465,8 @@ const OPERATOR_SHADER_NAMES: [&str; OPERATOR_SHADERS.len()] = [
     "iq1_m_matmul",
     "q2_k_matmul",
     "q3_k_matmul",
+    "q4_k_matmul_tiled_dp4a",
+    "q5_k_matmul_tiled_dp4a",
 ];
 
 /// True when the ordered dispatch log is being collected.
@@ -584,7 +592,7 @@ pub fn dump_dispatch_trace() {
     }
 }
 
-const OPERATOR_SHADERS: [&[u8]; 85] = [
+const OPERATOR_SHADERS: [&[u8]; 87] = [
     QUANTIZE_Q8_0_SHADER,
     QUANTIZE_Q8_K_SHADER,
     Q8_MATMUL_GROUPED_SHADER,
@@ -670,6 +678,8 @@ const OPERATOR_SHADERS: [&[u8]; 85] = [
     IQ1_M_MATMUL_SHADER,
     Q2_K_MATMUL_SHADER,
     Q3_K_MATMUL_SHADER,
+    Q4_K_MATMUL_TILED_DP4A_SHADER,
+    Q5_K_MATMUL_TILED_DP4A_SHADER,
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -4627,6 +4637,11 @@ impl<'a> Qwen3Ops<'a> {
         // kernel's: the tile's staging is then pure overhead.
         let tiled = match format {
             GpuWeightFormat::Q8_0 | GpuWeightFormat::Q4_0 => token_rows > 1,
+            // The k-quant tiled kernel gives every column a DP4A dot product
+            // and shares one weight load across the tokens of its tile. A
+            // single row still uses it: the tile then holds one token, and
+            // the packed dot is what makes the decode step fast.
+            GpuWeightFormat::Q4_K | GpuWeightFormat::Q5_K => kquant_tiled_enabled(),
             _ => false,
         };
         if tiled && self.q8_tiled && tiled_matmul_enabled() {
@@ -4977,7 +4992,14 @@ impl<'a> Qwen3Ops<'a> {
             self.record_linear_dispatch(commands, F16_MATMUL_TILED, bindings, &push, dispatch);
             return Ok(());
         }
-        if !matches!(format, GpuWeightFormat::Q8_0 | GpuWeightFormat::Q4_0) || !self.q8_tiled {
+        if !matches!(
+            format,
+            GpuWeightFormat::Q8_0
+                | GpuWeightFormat::Q4_0
+                | GpuWeightFormat::Q4_K
+                | GpuWeightFormat::Q5_K
+        ) || !self.q8_tiled
+        {
             return self.record_weight_matmul_ordinary_rows(
                 commands,
                 bindings,
@@ -4992,6 +5014,60 @@ impl<'a> Qwen3Ops<'a> {
                 token_rows,
                 input_stride,
             );
+        }
+        // The k-quants need the Q8_K activation layout (256 i8 per super-block
+        // plus the per-block scales), so they quantize with the K shader and
+        // read their activations from the q8_K region, not the Q8_0 one.
+        if matches!(format, GpuWeightFormat::Q4_K | GpuWeightFormat::Q5_K) {
+            let quantize_push = quantize_rows_push(
+                self.arena.size as usize,
+                activation,
+                q8k,
+                q8k_scales,
+                None,
+                n_in,
+                token_rows,
+                input_stride,
+                256,
+            )?;
+            let quantize_dispatch = row_dispatch(n_in / 256, token_rows, &self.context.limits)?;
+            let (push, _) = matmul_rows_push(
+                self.arena.size as usize,
+                &self.context.limits,
+                bindings,
+                q8k,
+                q8k_scales,
+                None,
+                outputs,
+                n_in,
+                token_rows,
+                input_stride,
+            )?;
+            // The shader's token tile is 4 (four tokens per column), so the
+            // dispatch must cover ceil(token_rows / 4) tiles per output group.
+            let columns = outputs.iter().map(|(_, n_out, _)| *n_out).max().ok_or(
+                VulkanError::UnsupportedShape("tiled matmul has no output".into()),
+            )?;
+            let tiles = token_rows.div_ceil(4);
+            let dispatch = row_dispatch(
+                columns.div_ceil(64),
+                tiles * outputs.len(),
+                &self.context.limits,
+            )?;
+            self.record_linear_dispatch(
+                commands,
+                QUANTIZE_K,
+                self.arena_bindings,
+                &quantize_push,
+                quantize_dispatch,
+            );
+            let pipeline = if format == GpuWeightFormat::Q4_K {
+                Q4_K_MATMUL_TILED_DP4A
+            } else {
+                Q5_K_MATMUL_TILED_DP4A
+            };
+            self.record_linear_dispatch(commands, pipeline, bindings, &push, dispatch);
+            return Ok(());
         }
         let quantize_push = quantize_rows_push(
             self.arena.size as usize,
@@ -7897,6 +7973,24 @@ fn row_word(
     // Shader addressing uses uint words, including the final word of the last row.
     as_u32((end - 1) / 4, label)?;
     as_u32(region.offset / 4, label)
+}
+
+
+/// Whether the k-quant projections use the tiled DP4A kernel.
+///
+/// The tiled kernel gives every column a packed dot product and shares one
+/// weight load across the tokens of its tile. It wins on prefill (a tile of
+/// tokens amortises the weight traffic) and is neutral on a single-token
+/// decode, where the weight reads dominate. `RMI_GPU_KQUANT_TILED=0` forces
+/// the per-row kernel for A/B measurement.
+fn kquant_tiled_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("RMI_GPU_KQUANT_TILED")
+            .ok()
+            .map(|value| value != "0")
+            .unwrap_or(true)
+    })
 }
 
 pub(crate) fn row_dispatch(
