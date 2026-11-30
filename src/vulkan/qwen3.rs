@@ -1,5 +1,5 @@
 use super::dense::{DenseLayer, DenseShape, DenseWeight, DenseWeights};
-use super::ops::{required_activation_contracts, GpuWeightFormat};
+use super::ops::{required_activation_contracts, GpuPrecision, GpuWeightFormat};
 use super::{VulkanContext, VulkanError};
 use crate::core::scratchpad::{KvCache, KvState};
 use crate::core::tensor::GGMLType;
@@ -116,6 +116,7 @@ impl Qwen3VulkanSession {
         model: &Qwen3Model,
         capacity: usize,
         context: &'static VulkanContext,
+        precision: GpuPrecision,
     ) -> Result<Option<Self>, VulkanError> {
         let facts = match eligibility_facts(model) {
             Ok(facts) => facts,
@@ -148,12 +149,13 @@ impl Qwen3VulkanSession {
                 .map_err(VulkanError::UnsupportedShape)?;
         }
         let shape = dense_shape(model);
-        Self::new(
+        Self::new_with_precision(
             shape,
             &dense_weights(model)?,
             capacity,
             capacity.min(crate::core::prefill::DEFAULT_PREFILL_BATCH_SIZE),
             context,
+            precision,
         )
         .map(Some)
     }
