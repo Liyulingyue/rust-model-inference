@@ -1903,13 +1903,13 @@ impl TorchMt19937 {
         radius * theta.cos()
     }
 
-    fn normal_fill_16(values: &mut [f32], sd_cpp: bool) {
+    fn normal_fill_16(values: &mut [f32], f32_angle: bool) {
         debug_assert_eq!(values.len(), 16);
         for index in 0..8 {
             let u1 = 1.0 - values[index];
             let u2 = values[index + 8];
             let radius = (-2.0 * u1.ln()).sqrt();
-            let theta = if sd_cpp {
+            let theta = if f32_angle {
                 (2.0 * std::f32::consts::PI) * u2
             } else {
                 (2.0 * std::f64::consts::PI * f64::from(u2)) as f32
@@ -1924,12 +1924,23 @@ impl TorchMt19937 {
         self.fill_normal_impl(output, false);
     }
 
+    pub(crate) fn fill_normal_torch_cpu(&mut self, output: &mut [f32]) {
+        // ATen's AVX2 kernel rounds 2*pi before multiplication. The generic
+        // kernel rounds after it. Keep this choice independent of RMI_SCALAR.
+        #[cfg(target_arch = "x86_64")]
+        let f32_angle = std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma");
+        #[cfg(not(target_arch = "x86_64"))]
+        let f32_angle = false;
+        self.fill_normal_impl(output, f32_angle);
+    }
+
     /// stable-diffusion.cpp's CPU RNG rounds 2*pi to F32 before multiplication.
     pub(crate) fn fill_normal_sd_cpp(&mut self, output: &mut [f32]) {
         self.fill_normal_impl(output, true);
     }
 
-    fn fill_normal_impl(&mut self, output: &mut [f32], sd_cpp: bool) {
+    fn fill_normal_impl(&mut self, output: &mut [f32], f32_angle: bool) {
         if output.len() < 16 {
             for value in output {
                 *value = self.normal_double() as f32;
@@ -1941,14 +1952,14 @@ impl TorchMt19937 {
             *value = Self::uniform_f32(self.rand_u32());
         }
         for start in (0..output.len() - 15).step_by(16) {
-            Self::normal_fill_16(&mut output[start..start + 16], sd_cpp);
+            Self::normal_fill_16(&mut output[start..start + 16], f32_angle);
         }
         if output.len() % 16 != 0 {
             let tail = output.len() - 16;
             for value in &mut output[tail..] {
                 *value = Self::uniform_f32(self.rand_u32());
             }
-            Self::normal_fill_16(&mut output[tail..], sd_cpp);
+            Self::normal_fill_16(&mut output[tail..], f32_angle);
         }
     }
 }

@@ -237,7 +237,7 @@ impl Pipeline {
             require_finite(noise, "Ming Image initial noise")?;
             latent.copy_from_slice(noise);
         } else {
-            TorchMt19937::new(options.seed).fill_normal(&mut latent);
+            TorchMt19937::new(options.seed).fill_normal_torch_cpu(&mut latent);
         }
         let schedule = sigmas(options.steps);
         trace("sigmas", &schedule, &[schedule.len()])?;

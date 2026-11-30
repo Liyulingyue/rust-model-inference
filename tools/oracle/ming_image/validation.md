@@ -95,6 +95,15 @@ The published tokenizer was verified by SHA-256 and streamed into the
 generation and edit token fixture. Full-checkpoint text and image gates
 still need a run with the fix.
 
+On the next Linux session, a same-host probe against the pinned PyTorch
+confirmed the seeded-noise error came from the Box–Muller angle. ATen's
+AVX2 kernel rounds the `2π` constant to F32 before multiplying. The generic
+kernel rounds after multiplication. The scalar diagnostic with the AVX2
+angle had maximum absolute error `4.7684e-7` on four full latent arrays,
+against the unchanged `1e-6` gate. Ming now chooses the matching angle
+with its existing Rust RNG. Its tolerance fixture covers the default and
+AVX2 forms. The Rust CLI and HTTP renders remain separate runtime gates.
+
 ## Coverage
 
 The initial real CLI trace reached text conditioning and DiT on CPU and

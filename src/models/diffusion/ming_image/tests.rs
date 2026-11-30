@@ -38,6 +38,30 @@ fn scheduler_matches_pinned_diffusers() {
 }
 
 #[test]
+fn seeded_noise_matches_torch_cpu_within_tolerance() {
+    let mut noise = vec![0.0; 16 * 128 * 128];
+    TorchMt19937::new(42).fill_normal_torch_cpu(&mut noise);
+    // PyTorch 2.10.0 CPU randn for [1, 16, 128, 128], seed 42.
+    #[cfg(target_arch = "x86_64")]
+    let avx2 =
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma");
+    #[cfg(not(target_arch = "x86_64"))]
+    let avx2 = false;
+    for (index, default, vector) in [
+        (0, 1.926_915, 1.926_915_3),
+        (8, -0.752_136_2, -0.752_135_3),
+        (85_210, -0.243_761_72, -0.243_759_51),
+        (251_758, -0.906_418_4, -0.906_416_3),
+        (209_580, -0.207_016_94, -0.207_014_92),
+        (119_955, 1.172_2, 1.172_201_9),
+        (262_143, -2.329_417_2, -2.329_417_2),
+    ] {
+        let expected = if avx2 { vector } else { default };
+        assert!((noise[index] - expected).abs() <= 1e-6, "noise[{index}]");
+    }
+}
+
+#[test]
 fn rgba_quantization_keeps_alpha_and_rounds_ties_even() {
     let image = rgba(&[-1.0, 1.0, 0.0, -1.0], [1, 1]).unwrap();
     assert_eq!(image.as_raw(), &[0, 255, 128, 0]);
