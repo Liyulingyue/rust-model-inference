@@ -260,6 +260,55 @@ pub struct DreamXTextEncoder {
 }
 
 impl DreamXTextEncoder {
+    /// Load a bundle using the released Wan UMT5-XXL tensor layout.
+    pub(in crate::models::diffusion) fn load_wan_component(
+        source: Arc<dyn TensorSource>,
+        tokenizer_json: &str,
+        pool: Arc<ComputePool>,
+    ) -> Result<Self, String> {
+        // The encoder retains the Arc for the lifetime of its mmap-backed weights.
+        let source_ref = unsafe { &*Arc::as_ptr(&source) };
+        Self::load_with_dimensions(
+            Some(source),
+            source_ref,
+            tokenizer_json,
+            pool,
+            TextDimensions::RELEASED,
+        )
+    }
+
+    pub(in crate::models::diffusion) fn encode_with_budget(
+        &self,
+        text: &str,
+        budget: usize,
+    ) -> Result<(Vec<u32>, Vec<f32>), String> {
+        if budget == 0 || budget > self.dimensions.context {
+            return Err("UMT5 token budget exceeds the configured context".into());
+        }
+        let mut tokenizer = self.tokenizer.clone();
+        tokenizer.with_padding(None);
+        tokenizer
+            .with_truncation(Some(TruncationParams {
+                max_length: budget,
+                ..TruncationParams::default()
+            }))
+            .map_err(|error| error.to_string())?;
+        let encoded = tokenizer
+            .encode(text, true)
+            .map_err(|error| error.to_string())?;
+        let ids = encoded.get_ids().to_vec();
+        if ids.last() != Some(&1) {
+            return Err("UMT5 tokenizer output must end in EOS".into());
+        }
+        let tokens = TokenizedText {
+            real_len: ids.len(),
+            ids,
+        };
+        let mut output = self.encode_tokens(&tokens)?;
+        output.truncate(budget * self.dimensions.dim);
+        Ok((tokens.ids, output))
+    }
+
     pub fn load(source: Arc<dyn TensorSource>, pool: Arc<ComputePool>) -> Result<Self, String> {
         let tokenizer_json = source
             .metadata("dreamx.tokenizer.json")

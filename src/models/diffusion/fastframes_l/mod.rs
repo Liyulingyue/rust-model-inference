@@ -117,6 +117,7 @@ mod dit;
 mod math;
 mod refiner;
 mod text;
+pub(super) use text::clean as clean_wan_prompt;
 mod weights;
 
 use crate::compute::ComputePolicy;

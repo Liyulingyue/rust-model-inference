@@ -88,6 +88,7 @@ enum Backend {
     Text(TextBackend),
     Pjit(image_generation::PjitBackend),
     Video(video_generation::VideoBackend),
+    Iris(video_generation::IrisBackend),
     /// The text-to-image diffusion models: Z-Image and ERNIE-Image. They
     /// share the image-generation route with P-JiT and differ only in the
     /// pipeline behind it.
@@ -140,7 +141,7 @@ impl Backend {
             Self::ArkTts(_) => "arktts",
             Self::Auk(_) => "auk",
             Self::Pjit(_) => "pjit",
-            Self::Video(_) => "video-generation",
+            Self::Video(_) | Self::Iris(_) => "video-generation",
             Self::Diffusion(backend) => backend.label(),
             Self::Rerank(_) => "rerank",
             Self::Clm(_) => "clm",
@@ -1211,6 +1212,12 @@ fn build_backend(
     }
     if let Ok(source) = crate::format::ggufrs::open_model_source(&options.model, ComponentRole::Llm)
     {
+        if crate::models::diffusion::abot_world_iris::matches_model(source.as_ref()) {
+            return Ok(Arc::new(Backend::Iris(video_generation::build_iris(
+                options,
+                Arc::from(source),
+            )?)));
+        }
         if crate::models::diffusion::fastframes_l::matches_model(source.as_ref()) {
             return Ok(Arc::new(Backend::Video(video_generation::build(
                 options,
@@ -2229,10 +2236,15 @@ pub fn run_server() {
         crate::format::ggufrs::open_model_source(&options.model, ComponentRole::Llm)
             .ok()
             .is_some_and(|s| crate::app::arch_of(s.as_ref()) == "pjit");
-    let video_invocation =
-        crate::format::ggufrs::open_model_source(&options.model, ComponentRole::Llm)
-            .ok()
-            .is_some_and(|s| crate::models::diffusion::fastframes_l::matches_model(s.as_ref()));
+    let video_source =
+        crate::format::ggufrs::open_model_source(&options.model, ComponentRole::Llm).ok();
+    let iris_invocation = video_source
+        .as_deref()
+        .is_some_and(crate::models::diffusion::abot_world_iris::matches_model);
+    let video_invocation = video_source
+        .as_deref()
+        .is_some_and(crate::models::diffusion::fastframes_l::matches_model);
+    drop(video_source);
     // The text-to-image diffusion models are recognized by their weights.
     // Their CLI validator wants --out and --prompt, both of which the
     // server takes from the request instead.
@@ -2240,7 +2252,12 @@ pub fn run_server() {
         crate::format::ggufrs::open_model_source(&options.model, ComponentRole::Llm)
             .ok()
             .is_some_and(|source| diffusion::DiffusionKind::detect(source.as_ref()).is_some());
-    if video_invocation {
+    if iris_invocation {
+        if let Err(error) = crate::app::video_generation::validate_iris_flags(&options, true) {
+            eprintln!("{error}");
+            std::process::exit(2);
+        }
+    } else if video_invocation {
         if let Err(error) = crate::app::video_generation::options(&options, true) {
             eprintln!("{error}");
             std::process::exit(2);
@@ -2337,6 +2354,10 @@ pub fn run_server() {
             // have rejected such prompts with 413 before validation ran.
             "/v1/videos/generations",
             post(video_generation::generate).layer(DefaultBodyLimit::max(256 * 1024)),
+        ),
+        Backend::Iris(_) => router.route(
+            "/v1/videos/generations",
+            post(video_generation::generate_iris).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
         ),
         Backend::Pjit(_) | Backend::Diffusion(_) => {
             router.route("/v1/images/generations", post(image_generation::generate))
