@@ -13,7 +13,7 @@ use crate::compute::ComputePolicy;
 use crate::core::thread_pool::ComputePool;
 use crate::models::diffusion::common::require_finite;
 use crate::models::diffusion::z_image::dit::TorchMt19937;
-use image::{DynamicImage, RgbaImage};
+use image::{imageops::FilterType, DynamicImage, RgbaImage};
 use std::path::Path;
 use std::sync::Arc;
 use tokenizers::Tokenizer;
@@ -340,26 +340,36 @@ impl Pipeline {
             "Ming Image RGBA decode took {:.3}s",
             start.elapsed().as_secs_f64()
         );
-        Ok(if geometry.internal == geometry.output {
-            image
-        } else {
-            image::imageops::resize(
-                &image,
-                geometry.output[1] as u32,
-                geometry.output[0] as u32,
-                image::imageops::FilterType::Lanczos3,
-            )
-        })
+        Ok(resize_rgba(image, geometry.output, FilterType::Lanczos3))
     }
 }
 
+fn resize_rgba(mut image: RgbaImage, [height, width]: [usize; 2], filter: FilterType) -> RgbaImage {
+    let (width, height) = (width as u32, height as u32);
+    if image.dimensions() == (width, height) {
+        return image;
+    }
+    // Pillow resamples RGBA in premultiplied form so hidden RGB cannot bleed into edges.
+    for pixel in image.pixels_mut() {
+        let alpha = u16::from(pixel[3]);
+        for channel in &mut pixel.0[..3] {
+            *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
+        }
+    }
+    let mut resized = image::imageops::resize(&image, width, height, filter);
+    for pixel in resized.pixels_mut() {
+        let alpha = u16::from(pixel[3]);
+        if alpha != 0 {
+            for channel in &mut pixel.0[..3] {
+                *channel = ((u16::from(*channel) * 255) / alpha).min(255) as u8;
+            }
+        }
+    }
+    resized
+}
+
 fn resize_reference(image: &DynamicImage, [height, width]: [usize; 2]) -> Vec<f32> {
-    let resized = image::imageops::resize(
-        &image.to_rgba8(),
-        width as u32,
-        height as u32,
-        image::imageops::FilterType::Triangle,
-    );
+    let resized = resize_rgba(image.to_rgba8(), [height, width], FilterType::Triangle);
     let mut planar = Vec::with_capacity(height * width * 4);
     for channel in 0..4 {
         planar.extend(
