@@ -734,5 +734,30 @@
     },
     "scope": "Measured CLI wall time includes startup. Same-host independent end-to-end timing uncollected. Q8_0 Vulkan connected waveform gate failed.",
     "evidence": "vulkan-repair-results.json: radv_32844"
+  },
+  "m3_max_vulkan_packed_flow_retest": {
+    "source_commit": "ce931ff09c66cbb8398cea8cdce8f3c5faa6f2ed",
+    "host": "Apple M3 Max / MoltenVK",
+    "profile": "release-fast",
+    "threads": 4,
+    "cli_wall_seconds": {
+      "Q4_0 TTS": {
+        "cpu": 26.231505042000208,
+        "auto": 69.44474654099758,
+        "vulkan": 69.80750612499833
+      },
+      "Q4_1 TTS": {
+        "cpu": 22.775177249997796,
+        "auto": 36.39022379200469,
+        "vulkan": 37.11823854200338
+      },
+      "Q4_0 serial speech": {
+        "cpu": 114.12831841599836,
+        "auto": 116.85289924999961,
+        "vulkan": 117.09374362500239
+      }
+    },
+    "scope": "Overlapping CLI/HTTP validation jobs, including model setup. Times measure the individual requests under load. Independent same-GGUF numerical references cover Talker and Flow/HiFT separately.",
+    "evidence": "precision-results.json: vulkan_packed_flow_retest; entrypoint-results.json: q4_0_serial_speech_packed_flow_retest"
   }
 }

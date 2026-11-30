@@ -4600,5 +4600,178 @@
       "failed_names_match_previous_head": true
     },
     "artifacts": "target/sophon-32844/s2s-q4_0"
+  },
+  "q4_0_serial_speech_packed_flow_retest": {
+    "source_commit": "ce931ff09c66cbb8398cea8cdce8f3c5faa6f2ed",
+    "host": "Apple M3 Max / MoltenVK",
+    "date": "2026-12-01",
+    "profile": "release-fast (vulkan,parity-trace)",
+    "binary_sha256": {
+      "rust-model-inference": "b06b35494b6c064a75f8595e1509915bf97c5dea8c239f18dfaa054651721557",
+      "rust-model-server": "2a7701813dec61ea86632a9806d1812915af122048098658fb9f7abfb8d4ef09"
+    },
+    "test_binary_sha256": "719398ce82676ea70d28755144982069ba4d9eb461df501935e0d4a1816cb0f9",
+    "local_evidence": "target/sophon-32844/sophon-flow-precision/self-review",
+    "request": {
+      "format": "Q4_0 (HiFT payload F32)",
+      "input_samples": 20480,
+      "input_sample_rate": 16000,
+      "input": "synthetic two-tone fixture from the audio component comparison",
+      "prompt": "请简短回答。",
+      "voice": "brand_zh",
+      "seed": 0,
+      "temperature": 0,
+      "thinker_kv": "F16",
+      "talker_kv": "F32",
+      "max_context": 128,
+      "prefill_batch_size": 64,
+      "threads": 4,
+      "max_text_tokens": 18,
+      "max_speech_tokens": 128,
+      "auto_gpu_precision": "fast"
+    },
+    "artifacts_sha256": {
+      "thinker-Q4_0.gguf": "7149d9db0dc60aaecdf41152f8b882e7a4f72af1ee8d575486e45f7fae7b4bac",
+      "audio-Q4_0.gguf": "06180f920cfb43812fd050178c4f89d46df6873ae5665611f32e3dedf5a9a79b",
+      "talker-Q4_0.gguf": "d5728c740d9ee1344b69a43a9ecd4e94d9c39724f6d76fb38f6b158e08e77cf4",
+      "flow-Q4_0.gguf": "b8af7c1f2b582dd53b549b363a56a27b544a1d32a868070a9016d7b79b572549",
+      "hift-Q4_0.gguf": "d9a4a2e55931976053564903b58b1b22801d2770444a5b6bd31ed5a91ccdf355",
+      "code2wav-Q4_0.gguf": "01af02947f36aa4c9a54482fc031bb6fa13fb7504375e62903f34f30c66cc636",
+      "input.wav": "e39f6114d8366463f503d929691606516ca90d8c6872105649305d5695ee4517"
+    },
+    "rows": {
+      "cpu": {
+        "cli_http_batch_sse_match": true,
+        "http_sse_text_chunks": 3,
+        "http_sse_pcm16_chunks": 2,
+        "cli_device_calls": {},
+        "http_device_calls": {},
+        "batch_pcm16_vs_cpu": [
+          0.0,
+          1.0,
+          0.0
+        ],
+        "stream_pcm16_vs_cpu": [
+          0.0,
+          1.0000000000000002,
+          0.0
+        ]
+      },
+      "auto": {
+        "cli_http_batch_sse_match": true,
+        "http_sse_text_chunks": 3,
+        "http_sse_pcm16_chunks": 2,
+        "cli_device_calls": {
+          "sophon_frontend": 1,
+          "sophon_projection": 885,
+          "sophon_attention": 106,
+          "resident_decoder": 4,
+          "host_linear": 24,
+          "sophon_convolution": 95,
+          "sophon_hift_stft": 1,
+          "sophon_hift_istft": 1
+        },
+        "http_device_calls": {
+          "sophon_frontend": 2,
+          "sophon_projection": 2409,
+          "sophon_attention": 1708,
+          "resident_decoder": 8,
+          "host_linear": 48,
+          "sophon_convolution": 285,
+          "sophon_hift_stft": 3,
+          "sophon_hift_istft": 3
+        },
+        "batch_pcm16_vs_cpu": [
+          4.425226046465619e-05,
+          0.9999999990213505,
+          3.0517578125e-05
+        ],
+        "stream_pcm16_vs_cpu": [
+          3.142316411121058e-05,
+          0.9999999995067659,
+          3.0517578125e-05
+        ]
+      },
+      "vulkan": {
+        "cli_http_batch_sse_match": true,
+        "http_sse_text_chunks": 3,
+        "http_sse_pcm16_chunks": 2,
+        "cli_device_calls": {
+          "sophon_frontend": 1,
+          "sophon_projection": 885,
+          "sophon_attention": 106,
+          "resident_decoder": 4,
+          "host_linear": 1248,
+          "sophon_convolution": 95,
+          "sophon_hift_stft": 1,
+          "sophon_hift_istft": 1
+        },
+        "http_device_calls": {
+          "sophon_frontend": 2,
+          "sophon_projection": 2409,
+          "sophon_attention": 1708,
+          "resident_decoder": 8,
+          "host_linear": 2496,
+          "sophon_convolution": 285,
+          "sophon_hift_stft": 3,
+          "sophon_hift_istft": 3
+        },
+        "batch_pcm16_vs_cpu": [
+          4.425226046465619e-05,
+          0.9999999990213505,
+          3.0517578125e-05
+        ],
+        "stream_pcm16_vs_cpu": [
+          3.142316411121058e-05,
+          0.9999999995067659,
+          3.0517578125e-05
+        ]
+      }
+    },
+    "cpu_same_gguf_talker": {
+      "talker_gguf_sha256": "d5728c740d9ee1344b69a43a9ecd4e94d9c39724f6d76fb38f6b158e08e77cf4",
+      "reference_activation": "f32",
+      "reference_rows": 13,
+      "passing_logits": 13,
+      "matching_greedy": 13,
+      "sampled_ids_match": true,
+      "sampled_ids": [
+        6564,
+        4876,
+        491,
+        274,
+        28,
+        2187,
+        4549,
+        2672,
+        2590,
+        2347,
+        2347,
+        2347,
+        6562
+      ],
+      "worst_logit_rrmse": 9.202673103233572e-06,
+      "minimum_cosine": 0.999999999958354
+    },
+    "output": {
+      "text": "((noise))",
+      "token_ids": [
+        1188,
+        52218,
+        593
+      ],
+      "speech_tokens": 11,
+      "samples": 10560
+    },
+    "waveform_columns": [
+      "relative_rmse",
+      "cosine",
+      "max_absolute_error"
+    ],
+    "waveform_gate": {
+      "max_relative_rmse": 0.01,
+      "min_cosine": 0.9999,
+      "max_absolute_error": 0.01
+    }
   }
 }

@@ -120,4 +120,6 @@ Q4_0 thinker 配 F16 KV 和 lossless F32 视觉组件的图像聊天已通过 CP
 
 图像 CLI 与 HTTP 共用推理时的 KV 和上下文限制。Q4_0 图像请求使用 F32 KV 时，CPU 和 Auto 均走 CPU 解码，三步 logits 与独立参考的最大 rRMSE 为 `2.56e-5`。严格 Vulkan 要求 F16 KV。[F32 KV 图像验证](../../tools/oracle/sophon_realtime/validation.md#2026-12-01-q4_0-image-cli-context-and-f32-kv)
 
-串行语音转语音可用 `--tts-model`、`--tts-mmproj` 和 `--voice` 指定组件与声音。M3 Max 上的 Q4_0 组件配 F16 Thinker KV，通过 CPU、Auto 和严格 Vulkan 的 CLI、HTTP WAV 和 SSE 短样例。Auto 和严格 Vulkan 对 CPU 的波形 rRMSE 分别为批量 `5.22e-5`、流式 `0.00380`。这段合成音对应的 Q4_0 Talker 仍有 4 步 logits 超出同文件容差，15 步 greedy ID 一致。[串行语音转语音实测](../../tools/oracle/sophon_realtime/validation.md#2026-12-01-q4_0-serial-speech-entrypoints)
+串行语音转语音可用 `--tts-model`、`--tts-mmproj` 和 `--voice` 指定组件与声音。M3 Max 上的 Q4_0 组件配 F16 Thinker KV，通过 CPU、Auto 和严格 Vulkan 的 CLI、HTTP WAV 和 SSE 短样例。Auto 和严格 Vulkan 对 CPU 的波形 rRMSE 分别为批量 `5.22e-5`、流式 `0.00380`。该构建使用 Q8 激活，4 步 Talker logits 超出同文件容差，15 步 greedy ID 一致。[串行语音转语音实测](../../tools/oracle/sophon_realtime/validation.md#2026-12-01-q4_0-serial-speech-entrypoints)
+
+Q4_0 Talker 现在使用 F32 激活。Flow 的打包 Vulkan 投影保留累加残差。在 M3 Max 上，Q4_0 串行样例通过三种策略的 CLI、HTTP WAV 和 SSE，返回 10,560 个采样点。CPU Talker 通过 13 步独立参考，设备对 CPU 的 PCM16 rRMSE 为批量 `4.43e-5`、流式 `3.14e-5`，低于原 `0.01` 门槛。32844 的 RADV 实机验收待复测。[投影修复和语音复测](../../tools/oracle/sophon_realtime/validation.md#2026-12-01-packed-vulkan-flow-projections)
