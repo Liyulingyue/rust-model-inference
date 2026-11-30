@@ -39,6 +39,18 @@ class MetricsTests(unittest.TestCase):
         self.assertEqual(actual.shape, (8, 64))
         np.testing.assert_allclose(actual, rows, rtol=3e-6, atol=3e-6)
 
+        tensors = {
+            name: SimpleNamespace(data=weight.detach().numpy(), tensor_type=0, shape=tuple(reversed(weight.shape)))
+            for name, weight in model.state_dict().items()
+        }
+        with torch.device("meta"):
+            streamed = Qwen3VLTextModel(config).eval()
+        streamed.rotary_emb = type(streamed.rotary_emb)(config=config, device="cpu")
+        with torch.no_grad(), oracle.stream_reference_weights(streamed, tensors, lambda data, _kind: data):
+            streamed_rows, _seconds = full_prefix(streamed, head, prompt, teacher, 8)
+        self.assertTrue(all(parameter.is_meta for parameter in streamed.parameters()))
+        np.testing.assert_allclose(streamed_rows, actual, rtol=3e-6, atol=3e-6)
+
     def test_thinker_runtime_qdq_maps_linears_and_functional_head(self):
         import torch
         from tools.oracle.sophon_realtime.audio_oracle import runtime_activation_roundtrip

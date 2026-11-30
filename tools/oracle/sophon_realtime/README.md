@@ -35,7 +35,7 @@ The reference uses upstream `gguf` to decode the actual exported file and the Tr
   --output target/sophon/oracle-f32 --steps 8 --threads 8 --kv f32
 ```
 
-For a Rust `parity-trace`, pass `--rust-trace target/sophon/cpu.jsonl`. Prompt IDs must match the official tokenizer/template exactly. Eight steps compare the prompt-end prediction and seven teacher-forced continuation predictions. With `--reference-execution full-prefix`, one 22-token causal forward supplies those eight rows for the retained 15-token prompt; it does not recompute eight prefixes. Use the predeclared gates in `validation.md`, retain greedy margins, and locate the first checkpoint divergence if they fail. Output directories must be new so old and new evidence cannot be mixed.
+For a Rust `parity-trace`, pass `--rust-trace target/sophon/cpu.jsonl`. Prompt IDs must match the official tokenizer/template exactly. Eight steps compare the prompt-end prediction and seven teacher-forced continuation predictions. With `--reference-execution full-prefix`, one 22-token causal forward supplies those eight rows for the retained 15-token prompt. This mode decodes each layer on demand, releases it after the forward, and reports zero decoded-weight scratch bytes. Its forward timer includes the streamed layer decode. Use the predeclared gates in `validation.md`, retain greedy margins, and locate the first checkpoint divergence if they fail. Output directories must be new so old and new evidence cannot be mixed.
 
 ## Independent F32 vision oracle
 

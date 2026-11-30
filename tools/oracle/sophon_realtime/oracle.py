@@ -11,6 +11,7 @@ import inspect
 import json
 import tempfile
 import time
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -74,18 +75,53 @@ def sha256(path):
     return digest.hexdigest()
 
 
-def reference_weight(tensor, dequantize, scratch):
+def decoded_weight(tensor, dequantize):
     shape = tuple(reversed(tensor.shape))
-    values = np.asarray(dequantize(tensor.data, tensor.tensor_type), dtype=np.float32).reshape(shape)
+    return np.asarray(dequantize(tensor.data, tensor.tensor_type), dtype=np.float32).reshape(shape)
+
+
+def reference_weight(tensor, dequantize, scratch):
+    values = decoded_weight(tensor, dequantize)
     if int(tensor.tensor_type) == 0:  # F32 already borrows the GGUF mmap.
         return values
     # A widened 32B model exceeds the host's memory limit; retain decoded weights on remote disk.
     offset = scratch.seek(0, 2)
     values.tofile(scratch)
     scratch.flush()
-    mapped = np.memmap(scratch, dtype=np.float32, mode="r+", shape=shape, offset=offset)
+    mapped = np.memmap(scratch, dtype=np.float32, mode="r+", shape=values.shape, offset=offset)
     scratch.seek(offset + values.nbytes)
     return mapped
+
+
+@contextmanager
+def stream_reference_weights(model, tensors, dequantize):
+    """Decode each full-prefix decoder layer on demand and release it after use."""
+    import torch
+
+    expected = set(model.state_dict())
+    if tensors.keys() != expected:
+        raise ValueError("GGUF tensor inventory does not match the reference decoder")
+    modules = {
+        model.embed_tokens: "embed_tokens",
+        **{layer: f"layers.{index}" for index, layer in enumerate(model.layers)},
+        model.norm: "norm",
+    }
+
+    def load(module, _inputs):
+        prefix = modules[module]
+        module.load_state_dict({
+            name: torch.from_numpy(decoded_weight(tensors[f"{prefix}.{name}"], dequantize))
+            for name in module.state_dict()
+        }, strict=True, assign=True)
+
+    def release(module, _inputs, _output):
+        module.to("meta")
+
+    with ExitStack() as hooks:
+        for module in modules:
+            hooks.callback(module.register_forward_pre_hook(load).remove)
+            hooks.callback(module.register_forward_hook(release, always_call=True).remove)
+        yield
 
 
 def thinker_activations(model, kinds):
@@ -159,23 +195,32 @@ def run(args):
         return bytes(field.parts[field.data[0]]).decode("utf-8") if field else None
     if field_string("general.architecture") != "sophon_realtime" or field_string("sophon_realtime.component") != "thinker" or field_string("sophon_realtime.source_revision") != "990d6a74bbf15c1765a6f7736fa839f423fd5b59":
         raise ValueError("GGUF is not the pinned Sophon thinker")
-    state = {}
-    with tempfile.TemporaryFile(prefix="reference-weights-", dir=args.output) as scratch:
-        for tensor in reader.tensors:
-            name = tensor_name(tensor.name)
-            state[name] = torch.from_numpy(reference_weight(tensor, dequantize, scratch))
-        scratch_bytes = scratch.tell()
-    print(json.dumps({"reference_scratch_bytes": scratch_bytes}), flush=True)
-    head = state.pop("lm_head.weight")
     with torch.device("meta"):
-        model = Qwen3VLTextModel(config)
-    model.load_state_dict(state, strict=True, assign=True)
-    del state
+        model = Qwen3VLTextModel(config).eval()
     if any(buffer.is_meta for buffer in model.rotary_emb.buffers()):
         model.rotary_emb = type(model.rotary_emb)(config=config, device="cpu")
-    model.eval()
+    tensors = {tensor_name(tensor.name): tensor for tensor in reader.tensors}
+    head_tensor = tensors.pop("lm_head.weight")
     kinds = {tensor.name: int(tensor.tensor_type) for tensor in reader.tensors}
     activation = thinker_activations(model, kinds) if args.activation == "runtime" else None
+    prefix_logits, forward_seconds = None, 0.0
+    if args.reference_execution == "full-prefix":
+        scratch_bytes = 0
+        print(json.dumps({"reference_scratch_bytes": scratch_bytes}), flush=True)
+        head = torch.from_numpy(decoded_weight(head_tensor, dequantize))
+        with stream_reference_weights(model, tensors, dequantize):
+            prefix_logits, forward_seconds = full_prefix_logits(model, head, ids, teacher, args.steps, activation)
+    else:
+        with tempfile.TemporaryFile(prefix="reference-weights-", dir=args.output) as scratch:
+            state = {
+                name: torch.from_numpy(reference_weight(tensor, dequantize, scratch))
+                for name, tensor in tensors.items()
+            }
+            head = torch.from_numpy(reference_weight(head_tensor, dequantize, scratch))
+            scratch_bytes = scratch.tell()
+        print(json.dumps({"reference_scratch_bytes": scratch_bytes}), flush=True)
+        model.load_state_dict(state, strict=True, assign=True)
+        del state
 
     class ReferenceCache(DynamicCache):
         def update(self, key_states, value_states, layer_idx, cache_kwargs=None):
@@ -190,10 +235,6 @@ def run(args):
     records = []
     generated = []
     checkpoints = [r for r in trace if r["name"] == "result_output"]
-    prefix_logits, forward_seconds = (
-        full_prefix_logits(model, head, ids, teacher, args.steps, activation)
-        if args.reference_execution == "full-prefix" else (None, 0.0)
-    )
     for step in range(args.steps):
         if prefix_logits is None:
             positions = torch.arange(next_position, next_position + current.shape[1])[None, None, :].expand(3, 1, -1)
