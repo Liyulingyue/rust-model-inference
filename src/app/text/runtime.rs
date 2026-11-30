@@ -700,10 +700,21 @@ impl TextRuntime for Qwen3TextRuntime {
             if rows > MAX_VISION_TOKENS {
                 return Err(format!("image(s) expand to {rows} vision tokens, over the {MAX_VISION_TOKENS} token budget; downscale the image before sending"));
             }
-            prompt_len = prompt_len
-                .checked_add(rows)
-                .and_then(|n| n.checked_add(2))
-                .ok_or("context length overflow")?;
+            let placeholders = self
+                .tokenizer
+                .special_token_id("image_pad")
+                .map_or(0, |pad| token_ids.iter().filter(|&&id| id == pad).count());
+            prompt_len = if placeholders == 0 {
+                prompt_len
+                    .checked_add(2)
+                    .and_then(|len| len.checked_add(rows))
+            } else {
+                if placeholders != images.len() {
+                    return Err("Image placeholder count does not match attached images".into());
+                }
+                (prompt_len - placeholders).checked_add(rows)
+            }
+            .ok_or("context length overflow")?;
         }
         let capacity = prompt_len
             .checked_add(max_new_tokens)
@@ -1088,21 +1099,28 @@ impl Qwen3TextRuntime {
         base_ids.extend_from_slice(prompt_ids);
         let prompt_ids = &base_ids[..];
 
-        // Splice `[vision_start][image_pad x rows][vision_end]` right after the
-        // user turn's role tokens.
-        let mut user_prefix = vec![im_start];
-        user_prefix.extend(self.tokenizer.encode("user\n", Default::default()));
-        let insert_at = prompt_ids
-            .windows(user_prefix.len())
-            .rposition(|window| window == user_prefix)
-            .map(|start| start + user_prefix.len())
-            .ok_or("Image prompt requires a user turn")?;
-        let mut token_ids = Vec::with_capacity(prompt_ids.len() + rows_total + 2);
-        token_ids.extend_from_slice(&prompt_ids[..insert_at]);
-        token_ids.push(vision_start);
-        token_ids.extend(std::iter::repeat(image_pad).take(rows_total));
-        token_ids.push(vision_end);
-        token_ids.extend_from_slice(&prompt_ids[insert_at..]);
+        let token_ids = if crate::models::sophon_realtime::is_thinker(self.options.source.as_ref())
+            && prompt_ids.contains(&image_pad)
+        {
+            let counts: Vec<_> = grid_shapes.iter().map(|(h, w)| h * w).collect();
+            crate::prompt::jinja::expand_vision_placeholders(prompt_ids, image_pad, &counts)?
+        } else {
+            // With ChatML, insert the vision span inside the last user turn.
+            let mut user_prefix = vec![im_start];
+            user_prefix.extend(self.tokenizer.encode("user\n", Default::default()));
+            let insert_at = prompt_ids
+                .windows(user_prefix.len())
+                .rposition(|window| window == user_prefix)
+                .map(|start| start + user_prefix.len())
+                .ok_or("Image prompt requires a user turn")?;
+            let mut ids = Vec::with_capacity(prompt_ids.len() + rows_total + 2);
+            ids.extend_from_slice(&prompt_ids[..insert_at]);
+            ids.push(vision_start);
+            ids.extend(std::iter::repeat(image_pad).take(rows_total));
+            ids.push(vision_end);
+            ids.extend_from_slice(&prompt_ids[insert_at..]);
+            ids
+        };
 
         // Embedding lookup + media injection + media positions, in that order.
         let mut embeddings = self.model.embed_tokens(&token_ids)?;
@@ -2152,6 +2170,12 @@ mod tests {
             runtime.validate_request(&[0; 14], &images, 2).unwrap_err(),
             "request needs 82 tokens, exceeds context limit 64"
         );
+        let marker = runtime.tokenizer.special_token_id("image_pad").unwrap();
+        runtime.validate_request(&[marker], &images, 0).unwrap();
+        assert!(runtime
+            .validate_request(&[marker, marker], &images, 0)
+            .unwrap_err()
+            .contains("placeholder count"));
         let mut request = GenerationRequest::new(vec![0; 14], 2);
         request.images = images;
         assert!(runtime
