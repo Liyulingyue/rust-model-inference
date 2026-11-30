@@ -5570,13 +5570,27 @@ error: couldn't read `src/models/ocria/layout/../../../../tools/oracle/ocria/fix
 **编译期**嵌了其中一张 PNG ⇒ **新克隆的仓库里这个路径不存在，编译必失败**。
 （`tools/oracle/ocria/fixtures/pages/*.png` 是入库的，所以问题不是「PNG 不能入库」。）
 
-**两条修法**（都在 ocria 那侧，本 PR 不动）：
+**两条修法**：
 
 1. **把 `table.png` 入库**：删掉那条 `.gitignore` 规则，提交由
    `tools/oracle/ocria/fixtures/layout/make_table.py` 生成的 PNG（脚本是确定性的，
-   只差字体：Linux 上是 DejaVu）。代价是这个 PNG 的字节依赖生成时的字体。
-2. **不要在编译期嵌**：改成运行时按路径读（那么「不入库」的前提就成立），
-   代价是 layout 那条路径上多一次文件 I/O，并且要处理「文件不在」的分支。
+   只差字体：Linux 上是 DejaVu）。代价是这个 PNG 的字节依赖生成时的字体，而且
+   它本来的定位就是「不入库的生成物」。
+2. **不要在编译期嵌**（**已做**）：改成运行时按路径读，没渲染过就跳过 ——
+   「不入库」的前提就成立了。
+
+**已做的修法 2 在 [PR #282](https://github.com/Liyulingyue/rust-model-inference/pull/282)
+里**（从本 PR 拆出去的小 PR）：`src/models/ocria/layout/features.rs` 改用
+`image::open` 运行时读那张图，没有就 `skipped:` 返回；同模块的
+`layout_finds_the_ruled_table` **本来就是运行时读**这张图（而且 `#[ignore]`d，
+注释写着「not committed: regenerate it before this test」）—— 只有
+`features.rs` 这一处用了 `include_bytes!`，是它把整个 crate 的编译卡住了。
+`.gitignore` 一行没动，那张 PNG 也不入库。
+
+验证（PR #282）：没有那张 PNG（即新克隆的状态）时 `cargo check --locked
+--all-targets` 通过、`cargo test --locked --lib ocria` 82 passed / 0 failed；
+渲染过 PNG 之后 `the_recorded_table_fixture_keeps_its_grid_rules` 真的在跑并
+通过（不是空测）。
 
 **影响面**：`5b528e52` 之前的 main（`5214caef`）**编得过**，所以这是
 ocria 那个 PR 引入的；在它修好之前，任何 PR 的 CI 都会红在与本 PR 无关的地方。
