@@ -18,7 +18,8 @@
 
 > 共用前置：`cargo build --release --bin rust-model-inference`。
 > 30B-A3B Q8_0 约 32.8 GB，建议 `--threads` 取物理核数；1.8B/7B 用小得多的线程数即可。
-> 三个模型当前都是 **CPU 路径**；`hy_v3` 没有 Vulkan 算子，严格 `--compute vulkan` 会明确报错而不是静默回退。
+> 三个模型都推荐 **CPU 路径**（默认）。30B-A3B 的 `hy_v3` 另有部分 Vulkan 路径
+> （`--compute vulkan` 显式 opt-in，需以 `--features vulkan` 构建），准确边界见 §6。
 
 ## 1. 翻译任务（主用途）
 
@@ -130,11 +131,17 @@ curl -s localhost:8080/v1/chat/completions -H 'content-type: application/json' -
 
 ## 6. 限制
 
-- **只有 CPU 路径**。`hy_v3` 没有 Vulkan 算子，`--compute vulkan` 明确报错；
-  `auto` 在无设备机器上就是 CPU。性能与数值证据见
+- **推荐 CPU 路径**（默认）。30B-A3B 的 `--compute vulkan` 是**部分设备路径**：
+  线性投影（q/k/v/o、dense FFN、专家 gate/up/down、shared expert、输出投影）
+  上设备，attention/KV 读写、RoPE、RMSNorm、SiLU·mul、MoE 路由与加权求和留在
+  CPU，启动时明确告知；同输入 CPU↔设备 logits cos 0.9995 / rel 0.46%（oracle
+  §3.6）。`auto` 主动退回 CPU 解码器（`reason=no_validated_performance_bucket`，
+  MI300X 实测设备路径慢 1.55–2.20×）。1.8B/7B（`hunyuan-dense`）没有设备路径。
+  性能与数值证据见
   [`tools/oracle/hy_mt3/`](../../tools/oracle/hy_mt3/README.md)。
 - **JEV 不支持**。`hy_v3` 文本运行时只暴露 `generate()`，没有 logits 入口，
   `--jev` 会明确拒绝而不是给出无意义的分数。
 - 30B-A3B 的 MTP/NextN 头**不在**这几个 GGUF 里（766 个张量中没有 `nextn.*`），
   投机解码不适用。
-- 完整 262144 上下文、其他量化档（IQ2）与 30B 的 GPU 路径未验证。
+- 完整 262144 上下文、其他量化档（IQ2）与完整设备图（attention/KV/RoPE/MoE 等
+  剩余算子上设备）未验证。
