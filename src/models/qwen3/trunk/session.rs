@@ -15,9 +15,94 @@ use crate::core::scratchpad::{
 #[cfg(feature = "parity-trace")]
 use crate::parity_trace;
 #[cfg(feature = "vulkan")]
+use crate::vulkan::ops::GpuPrecision;
+#[cfg(feature = "vulkan")]
 use crate::vulkan::qwen3::Qwen3VulkanSession;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// Qwen3 GPU 路径的**档位声明**。
+///
+/// Qwen3 的 CPU 参考用 F64 累加器（`sum_sq_f32_reference_order`），对齐档的
+/// shader 转录的正是这个顺序，所以两边逐位一致。⇒ 声明为 `Exact`。
+///
+/// 档位是**静态**的：它在模型加入时就定下来，运行时不会再评估、更不会为了
+/// 「哪个快」在运行时改主意。设备没有 `shaderFloat64` 时对齐档跑不了，那时
+/// 只有快速档可选 —— 那是设备能力的回落，不是运行时的一次评估。
+#[cfg(feature = "vulkan")]
+const QWEN3_GPU_PRECISION: GpuPrecision = GpuPrecision::Exact;
+
+/// 档位的**显式覆盖**（诊断与 A/B 测量用）。
+///
+/// 默认取模型自己的声明；`RMI_GPU_PRECISION=exact|fast` 可以把档位钉死。
+/// 这**不是运行时评估**：它不比较快慢、不测量任何东西，只是把「用哪个档位」
+/// 变成一个显式配置 —— 与仓库已有的 `RUST_GPU_DP4A=0` 同一性质。
+#[cfg(feature = "vulkan")]
+fn declared_precision() -> GpuPrecision {
+    match std::env::var("RMI_GPU_PRECISION").as_deref() {
+        Ok("exact") => GpuPrecision::Exact,
+        Ok("fast") => GpuPrecision::Fast,
+        Ok(other) => {
+            eprintln!(
+                "[GPU] unknown RMI_GPU_PRECISION={other:?}; using the model's declaration \
+                 (aligned tier)."
+            );
+            QWEN3_GPU_PRECISION
+        }
+        Err(_) => QWEN3_GPU_PRECISION,
+    }
+}
+
+/// 解析 Qwen3 GPU 路径实际能跑的档位。
+///
+/// 返回 `None` 表示这条 GPU 路径在当前模式下**不启用**：
+///
+/// * 设备支持 `shaderFloat64` ⇒ 对齐档（声明的档位），始终可用。
+/// * 设备不支持 ⇒ 只能回落到快速档。快速档对 Qwen3 **没有被验证过**
+///   （4B Q8_0 实测 relative L2 2.6e-2，92% 的 logits 超出逐元素容差），
+///   所以默认不启用它；`explicit_gpu`（显式 `--compute vulkan`）是用户明确
+///   要 GPU，那时启用并把偏差说清楚。
+///
+/// 整个判断只看「声明」和「设备有没有 `shaderFloat64`」，没有测量。
+#[cfg(feature = "vulkan")]
+pub(super) fn resolve_gpu_precision(
+    context: &crate::vulkan::VulkanContext,
+    explicit_gpu: bool,
+) -> Option<GpuPrecision> {
+    let declared = declared_precision();
+    let resolved = GpuPrecision::resolve(declared, context.supports_shader_float64());
+    match resolved {
+        GpuPrecision::Exact => {
+            eprintln!("[GPU] Qwen3 Vulkan: aligned (F64) tier.");
+            Some(GpuPrecision::Exact)
+        }
+        GpuPrecision::Fast if declared == GpuPrecision::Fast => {
+            eprintln!(
+                "[GPU] Qwen3 Vulkan: fast (F32) tier (explicitly selected). It differs from \
+                 the CPU reference in the last bits of the reductions."
+            );
+            Some(GpuPrecision::Fast)
+        }
+        GpuPrecision::Fast => {
+            // The declared (aligned) tier cannot run on this device.
+            if explicit_gpu {
+                eprintln!(
+                    "[GPU] Qwen3 Vulkan: the device has no shaderFloat64, so the aligned tier \
+                     cannot run; using the fast (F32) tier instead. It differs from the CPU \
+                     reference in the last bits of the reductions."
+                );
+                Some(GpuPrecision::Fast)
+            } else {
+                eprintln!(
+                    "[GPU] Qwen3 Vulkan: the device has no shaderFloat64 and the fast (F32) \
+                     tier is not verified for Qwen3, so the GPU path stays off. Pass \
+                     --compute vulkan to run the fast tier anyway."
+                );
+                None
+            }
+        }
+    }
+}
 
 const MODEL_LOGIT_ABS_TOLERANCE: f32 = 2e-3;
 const MODEL_LOGIT_REL_TOLERANCE: f32 = 2e-3;
@@ -289,22 +374,44 @@ impl<'model> Qwen3Session<'model> {
         };
         #[cfg(feature = "vulkan")]
         let (gpu, full_model_gpu_failed) = match context {
-            Some(context) => match Qwen3VulkanSession::try_new(model, capacity, context) {
-                Ok(None) if compute_policy == ComputePolicy::Vulkan => {
-                    return Err("Qwen3 configuration is unsupported for full-model Vulkan".into());
+            Some(context) => {
+                // The tier is resolved once, here: the model's declaration
+                // against the device's capabilities. Nothing is measured.
+                let precision =
+                    resolve_gpu_precision(context, compute_policy == ComputePolicy::Vulkan);
+                match precision {
+                    None => {
+                        if compute_policy == ComputePolicy::Vulkan {
+                            return Err(
+                                "Qwen3 Vulkan has no usable numeric tier on this device".into()
+                            );
+                        }
+                        (None, false)
+                    }
+                    Some(precision) => {
+                        match Qwen3VulkanSession::try_new(model, capacity, context, precision) {
+                            Ok(None) if compute_policy == ComputePolicy::Vulkan => {
+                                return Err(
+                                    "Qwen3 configuration is unsupported for full-model Vulkan"
+                                        .into(),
+                                );
+                            }
+                            Ok(Some(gpu)) => (Some(gpu), false),
+                            Ok(None) => (None, false),
+                            Err(error) if compute_policy == ComputePolicy::Vulkan => {
+                                return Err(error.to_string())
+                            }
+                            Err(error) => {
+                                eprintln!(
+                                    "[GPU] Qwen3 Vulkan session unavailable: {error}. \
+                                     Falling back to CPU."
+                                );
+                                (None, true)
+                            }
+                        }
+                    }
                 }
-                Ok(Some(gpu)) => (Some(gpu), false),
-                Ok(None) => (None, false),
-                Err(error) if compute_policy == ComputePolicy::Vulkan => {
-                    return Err(error.to_string())
-                }
-                Err(error) => {
-                    eprintln!(
-                        "[GPU] Qwen3 Vulkan session unavailable: {error}. Falling back to CPU."
-                    );
-                    (None, true)
-                }
-            },
+            }
             None => (None, false),
         };
 
@@ -964,9 +1071,10 @@ mod vulkan_tests {
         if let Some(row) = failure {
             let context: &'static VulkanContext =
                 Box::leak(Box::new(VulkanContext::new().unwrap()));
-            let mut gpu = Qwen3VulkanSession::try_new(&model, session.capacity, context)
-                .unwrap()
-                .unwrap();
+            let mut gpu =
+                Qwen3VulkanSession::try_new(&model, session.capacity, context, GpuPrecision::Exact)
+                    .unwrap()
+                    .unwrap();
             gpu.fail_after_row = Some(row);
             session.gpu = Some(gpu);
             session.full_model_gpu_failed = false;
@@ -1069,7 +1177,7 @@ mod vulkan_tests {
         let model = fixture_model();
         let context = Box::leak(Box::new(VulkanContext::new().unwrap()));
         let mut actual = Qwen3Session::new(&model, 9).unwrap();
-        actual.gpu = Qwen3VulkanSession::try_new(&model, 9, context).unwrap();
+        actual.gpu = Qwen3VulkanSession::try_new(&model, 9, context, GpuPrecision::Exact).unwrap();
         // These assertions count one queue submission per prefill chunk. Two
         // one-time probes submit on their own: the operator contracts that
         // `try_new` validates and the model contract that the first prefill
@@ -1161,7 +1269,8 @@ mod vulkan_tests {
         let tokens = [0, 1, 2, 3, 4, 5, 6, 0];
         let positions: Vec<_> = (0..8).map(|row| [row, 0, 0, 0]).collect();
         let mut expected = Qwen3Session::new(&model, 11).unwrap();
-        expected.gpu = Qwen3VulkanSession::try_new(&model, 11, context).unwrap();
+        expected.gpu =
+            Qwen3VulkanSession::try_new(&model, 11, context, GpuPrecision::Exact).unwrap();
         // Skip the one-time model contract replay so the submission count is
         // the steady-state cost of one prefill chunk.
         expected.gpu_contract_validated = true;
@@ -1199,7 +1308,7 @@ mod vulkan_tests {
             .unwrap()
             .token_ids;
         let mut actual = Qwen3Session::new(&model, 11).unwrap();
-        actual.gpu = Qwen3VulkanSession::try_new(&model, 11, context).unwrap();
+        actual.gpu = Qwen3VulkanSession::try_new(&model, 11, context, GpuPrecision::Exact).unwrap();
         actual.gpu_contract_validated = true;
         actual.gpu.as_mut().unwrap().fail_after_row = Some(5);
         let before = context.submission_count();
@@ -1248,7 +1357,8 @@ mod vulkan_tests {
         let mut baseline = None;
         for batch in [1, 4, 64, 128] {
             let mut session = Qwen3Session::new(&model, 68).unwrap();
-            session.gpu = Qwen3VulkanSession::try_new(&model, 68, context).unwrap();
+            session.gpu =
+                Qwen3VulkanSession::try_new(&model, 68, context, GpuPrecision::Exact).unwrap();
             // The first prefill also replays the chunk through
             // `validate_gpu_prefill`, which submits once per replay chunk and
             // once per decode probe. This test counts the steady-state cost of
