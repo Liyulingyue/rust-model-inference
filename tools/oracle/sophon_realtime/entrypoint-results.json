@@ -4575,7 +4575,23 @@
           "cosine": 0.9998985767148654
         }
       ],
-      "same_spectrum_device_istft_rrmse": 1.2052361008813535e-06
+      "same_spectrum_device_istft_rrmse": 1.2052361008813535e-06,
+      "nonstream_hift_same_input_rrmse": 3.2428641949190183e-06,
+      "nonstream_flow_projection_replay": {
+        "euler_index": 2,
+        "block_index": 6,
+        "tensor": "decoder.estimator.transformer_blocks.6.ff.ff.2.weight",
+        "input_shape": [442, 2048],
+        "inputs_match": true,
+        "different_outputs": 1,
+        "changed_frame": 333,
+        "changed_channel": 540,
+        "max_absolute_error": 2.384185791015625e-07,
+        "projection_rrmse": 1.2010918252823673e-10,
+        "f64_rounded_product_sum": -2.3255025148391755,
+        "f32_rounding_midpoint": -2.3255025148391724,
+        "distance_to_midpoint": 3.1086244689504383e-15
+      }
     },
     "full_library": {
       "passed": 2067,

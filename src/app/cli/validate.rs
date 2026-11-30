@@ -133,11 +133,12 @@ pub fn validate_cli_options(options: &CliOptions) -> Result<(), String> {
     if !options.tts && crate::models::pivo::matches_model(&options.model) {
         return Err("PiVo requires --tts; it is an English speech synthesis model".into());
     }
-    if options.voice.is_some() && !options.tts && options.tts_model.is_none() {
-        return Err("--voice requires --tts or --tts-model".into());
-    }
-    if !options.tts && (options.speed.is_some() || options.pronunciations.is_some()) {
-        return Err("--speed and --pronunciations require --tts".into());
+    if !options.tts
+        && (options.speed.is_some()
+            || options.pronunciations.is_some()
+            || (options.voice.is_some() && options.tts_model.is_none()))
+    {
+        return Err("--voice/--speed require --tts (as does --pronunciations)".into());
     }
     if options
         .speed
