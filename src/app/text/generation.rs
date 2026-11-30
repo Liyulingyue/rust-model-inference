@@ -178,6 +178,57 @@ pub fn run_inference(
         AionTextRuntime::new(options)?.generate_text(&request, &mut StdoutSink, bench, profile)?;
         println!();
         Ok(())
+    } else if crate::models::inkling2::is_arch(&arch) {
+        use crate::core::tokenizer::{BPETokenizer, EncodeOptions};
+        use crate::models::inkling2::runtime::{load_template, render_prompt, InklingTextRuntime};
+        use crate::ops::generation_runtime::{GenerationRequest, StdoutSink, TextRuntime};
+
+        if chat_template.is_some() {
+            return Err("Inkling 2 uses its GGUF template or --chat-template-file".into());
+        }
+        let tokenizer = Arc::new(BPETokenizer::from_gguf_metadata(|key| {
+            source.metadata(key).cloned()
+        })?);
+        let tokens = if bench {
+            tokenizer.encode(prompt, EncodeOptions::default())
+        } else {
+            let template = load_template(source.as_ref(), jinja)?;
+            render_prompt(
+                &tokenizer,
+                &template,
+                &[crate::prompt::jinja::ChatMessage::text("user", prompt)],
+                Some(thinking),
+                false,
+            )?
+        };
+        let threads = crate::app::cli::resolve_thread_count(
+            n_threads_arg,
+            std::thread::available_parallelism().map_or(1, usize::from),
+        );
+        let options = super::RuntimeOptions::from_model(
+            source,
+            Arc::new(crate::core::thread_pool::ComputePool::new(threads)),
+            tokenizer,
+        )
+        .with_compute(crate::compute::ComputePolicy::legacy())
+        .with_kv_format(kv_format)
+        .with_prefill_batch_size(prefill_batch_size)
+        .with_max_context(max_context);
+        let mut request = GenerationRequest::new(tokens, max_tokens);
+        request.sampling.temperature = temperature;
+        request.sampling.repetition_penalty = repetition_penalty;
+        let started = std::time::Instant::now();
+        let generated = InklingTextRuntime::new(options)?.generate(&request, &mut StdoutSink)?;
+        println!();
+        if bench || profile {
+            eprintln!(
+                "Inkling 2: {} prompt, {} generated tokens in {:.3}s",
+                request.token_ids.len(),
+                generated.token_ids.len(),
+                started.elapsed().as_secs_f64()
+            );
+        }
+        Ok(())
     } else if arch == "lfm3" {
         crate::models::lfm3::run_inference(
             source.as_ref(),

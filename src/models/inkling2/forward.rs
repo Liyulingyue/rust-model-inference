@@ -1,0 +1,666 @@
+use super::{device::OutputProjection, AttentionInput, Config, Control, Layer, Model};
+use crate::core::scratchpad::{KvCache, KvFormat};
+use crate::ops::kernel::{PreparedRows, Weight};
+use crate::ops::{
+    dot_f32, f16_slice_to_f32, f32_slice_to_f16, math::sigmoid_inplace, rms_norm_inplace,
+    rms_unit_inplace, softmax_inplace,
+};
+use crate::GGMLType;
+
+struct LayerState {
+    kv: KvCache,
+    slots: usize,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    attention: Vec<f32>,
+    ffn: Vec<f32>,
+}
+
+pub(crate) struct Session<'m, 'a> {
+    model: &'m Model<'a>,
+    states: Vec<LayerState>,
+    position: usize,
+    capacity: usize,
+    prepared: PreparedRows,
+    q8: Vec<u8>,
+    scales: Vec<f32>,
+}
+
+fn convolve(
+    x: &mut [f32],
+    history: &mut [f32],
+    kernel: &[f32],
+    taps: usize,
+    dynamic: Option<(&[f32], usize)>,
+) {
+    let width = x.len();
+    let scale = (1.0 + (if dynamic.is_some() { 2 } else { 1 } * taps) as f32)
+        .sqrt()
+        .recip();
+    for (channel, value) in x.iter_mut().enumerate() {
+        let weights = &kernel[channel * taps..(channel + 1) * taps];
+        let past = &mut history[channel * (taps - 1)..(channel + 1) * (taps - 1)];
+        let mut total = dot_f32(weights, past, taps - 1) + weights[taps - 1] * *value;
+        if let Some((weights, head_dim)) = dynamic {
+            let offset = channel / head_dim * taps;
+            total += weights[offset] * *value;
+            for (lag, previous) in past.iter().rev().enumerate() {
+                total += weights[offset + lag + 1] * previous;
+            }
+        }
+        past.rotate_left(1);
+        past[taps - 2] = *value;
+        *value = (*value + total) * scale;
+    }
+    debug_assert_eq!(history.len(), width * (taps - 1));
+}
+
+fn mix(blocks: &[Vec<f32>], cur: &[f32], queries: &[f32]) -> Vec<Vec<f32>> {
+    let width = cur.len();
+    let states: Vec<_> = blocks
+        .iter()
+        .rev()
+        .map(Vec::as_slice)
+        .chain([cur])
+        .map(|x| {
+            let mut x = x.to_vec();
+            rms_unit_inplace(&mut x, 1e-6);
+            x
+        })
+        .collect();
+    queries
+        .chunks_exact(width)
+        .map(|q| {
+            let factor = (width as f32).sqrt().recip();
+            let mut scores: Vec<_> = states
+                .iter()
+                .map(|x| dot_f32(x, q, width) * factor)
+                .collect();
+            softmax_inplace(&mut scores);
+            let mut out = vec![0.0; width];
+            for (row, score) in states.iter().zip(scores) {
+                for (v, x) in out.iter_mut().zip(row) {
+                    *v += score * x;
+                }
+            }
+            out
+        })
+        .collect()
+}
+
+fn clip(x: &mut [f32], scale: Option<&[f32]>, limit: f32) {
+    if let Some(scale) = scale {
+        for (v, s) in x.iter_mut().zip(scale) {
+            *v *= s;
+        }
+    }
+    let gain = (limit / (dot_f32(x, x, x.len()).sqrt() + 1e-6)).min(1.0);
+    for v in x {
+        *v *= gain;
+    }
+}
+
+fn trace(name: &str, layer: Option<usize>, values: &[f32]) {
+    #[cfg(feature = "parity-trace")]
+    if crate::parity_trace::enabled(name) {
+        crate::parity_trace::report(crate::parity_trace::checkpoint(
+            name,
+            layer,
+            &[values.len()],
+            values,
+        ));
+    }
+    #[cfg(not(feature = "parity-trace"))]
+    let _ = (name, layer, values);
+}
+
+impl<'m, 'a> Session<'m, 'a> {
+    pub(crate) fn new(
+        model: &'m Model<'a>,
+        format: KvFormat,
+        capacity: usize,
+    ) -> Result<Self, String> {
+        let cfg = &model.cfg;
+        if capacity == 0 || capacity > cfg.context {
+            return Err("Invalid Inkling 2 context capacity".into());
+        }
+        let mut states = Vec::new();
+        let physical = model.layers.len();
+        let core = cfg.end - cfg.start;
+        for slot in 0..physical + (cfg.passes - 1) * core {
+            let layer = &model.layers[if slot < physical {
+                slot
+            } else {
+                cfg.start + (slot - physical) % core
+            }];
+            let kv_width = cfg.head_dim * layer.kv_heads;
+            let slots = match layer.input {
+                AttentionInput::Sliding(_) => capacity.min(cfg.window),
+                AttentionInput::Full { .. } => capacity,
+            };
+            if slots
+                .checked_mul(kv_width)
+                .and_then(|n| n.checked_mul(4))
+                .is_none_or(|size| size > isize::MAX as usize)
+            {
+                return Err("Inkling 2 KV capacity overflows".into());
+            }
+            let kv = match format {
+                KvFormat::F32 => KvCache::new_f32(1, slots, kv_width),
+                KvFormat::F16 => KvCache::new_f16(1, slots, kv_width),
+            };
+            let history = |width| vec![0.0; width * (cfg.taps - 1)];
+            states.push(LayerState {
+                kv,
+                slots,
+                k: history(kv_width),
+                v: history(kv_width),
+                attention: history(cfg.width),
+                ffn: history(cfg.width),
+            });
+        }
+        let max_in = model
+            .layers
+            .iter()
+            .map(|l| l.o.n_in)
+            .max()
+            .unwrap_or(0)
+            .max(cfg.inner)
+            .max(cfg.width * 2);
+        Ok(Self {
+            model,
+            states,
+            capacity,
+            position: 0,
+            prepared: PreparedRows::new(1, max_in),
+            q8: vec![0; max_in],
+            scales: vec![0.0; max_in.div_ceil(32)],
+        })
+    }
+
+    fn project(&mut self, weight: &Weight<'_>, x: &[f32]) -> Result<Vec<f32>, String> {
+        let mut out = vec![0.0; weight.n_out];
+        if weight.ggml_type == GGMLType::IQ4_NL {
+            // GGUF IQ4_NL uses 32-value activation blocks. Expert down
+            // projections are 1152 wide, which cannot use Q8_K blocks.
+            crate::ops::kernel::iq4_nl::matmul_q8_0(
+                weight,
+                x,
+                &mut self.q8,
+                &mut self.scales,
+                &mut out,
+                &self.model.pool,
+            );
+        } else {
+            self.prepared.prepare(
+                x,
+                1,
+                weight.n_in,
+                weight.needs_q8_0_activation(),
+                weight.uses_q8_k(),
+            )?;
+            self.prepared
+                .matmul(weight, x, &mut out, &self.model.pool)?;
+        }
+        Ok(out)
+    }
+
+    fn control(&mut self, gate: &Control<'_>, x: &mut [f32], msg: &[f32]) -> Result<(), String> {
+        let mut input = x.to_vec();
+        rms_unit_inplace(&mut input, 1e-6);
+        let hidden = input.len();
+        input.extend_from_slice(msg);
+        rms_unit_inplace(&mut input[hidden..], 1e-6);
+        let low = self.project(&gate.down, &input)?;
+        let gain = self.project(&gate.gain, &low)?;
+        let forget = self.project(&gate.forget, &low)?;
+        for (i, x) in x.iter_mut().enumerate() {
+            *x = (*x - forget[i].tanh() * *x) + gain[i].tanh() * msg[i];
+        }
+        Ok(())
+    }
+
+    fn layer(
+        &mut self,
+        physical: usize,
+        slot: usize,
+        mut cur: Vec<f32>,
+        blocks: &mut Vec<Vec<f32>>,
+        messages: Option<&[Vec<f32>]>,
+    ) -> Result<Vec<f32>, String> {
+        let model = self.model;
+        let cfg = &model.cfg;
+        let layer = &model.layers[physical];
+        let sliding = matches!(layer.input, AttentionInput::Sliding(_));
+        let mut inputs = if physical == 0 {
+            vec![cur.clone(); 3]
+        } else {
+            let mut x = mix(blocks, &cur, &layer.attn_query);
+            if sliding {
+                x.resize(3, x[0].clone());
+            }
+            x
+        };
+        if let Some(msg) = messages {
+            let ctrls = &layer
+                .repeat
+                .as_ref()
+                .expect("core layer has loop controls")
+                .controls;
+            for i in 0..3 {
+                self.control(&ctrls[i], &mut inputs[i], &msg[i])?;
+            }
+        }
+        let dynamic = match &layer.input {
+            AttentionInput::Sliding(norm) => {
+                for x in &mut inputs {
+                    rms_norm_inplace(x, norm, cfg.eps);
+                }
+                None
+            }
+            AttentionInput::Full {
+                norms,
+                k_dynamic,
+                v_dynamic,
+            } => {
+                for (x, norm) in inputs.iter_mut().zip(norms) {
+                    rms_norm_inplace(x, norm, cfg.eps);
+                }
+                Some((
+                    self.project(k_dynamic, &inputs[1])?,
+                    self.project(v_dynamic, &inputs[2])?,
+                ))
+            }
+        };
+        let mut q = self.project(&layer.q, &inputs[0])?;
+        let mut k = self.project(&layer.k, &inputs[1])?;
+        let mut v = self.project(&layer.v, &inputs[2])?;
+        let mut r = self.project(&layer.relative, &inputs[0])?;
+        let sink = self.project(&layer.sink, &inputs[0])?;
+        let state = &mut self.states[slot];
+        convolve(
+            &mut k,
+            &mut state.k,
+            &layer.k_conv,
+            cfg.taps,
+            dynamic.as_ref().map(|d| (d.0.as_slice(), cfg.head_dim)),
+        );
+        convolve(
+            &mut v,
+            &mut state.v,
+            &layer.v_conv,
+            cfg.taps,
+            dynamic.as_ref().map(|d| (d.1.as_slice(), cfg.head_dim)),
+        );
+        let tau = if sliding {
+            1.0
+        } else {
+            1.0 + cfg.log_alpha
+                * (((self.position + 1) as f32 / cfg.log_floor as f32).max(1.0)).ln()
+        };
+        for (head, scale) in q
+            .chunks_exact_mut(cfg.head_dim)
+            .zip(layer.q_scale.chunks_exact(cfg.head_dim))
+        {
+            clip(head, Some(scale), cfg.qk_clip);
+            head.iter_mut().for_each(|x| *x *= tau);
+        }
+        for head in k.chunks_exact_mut(cfg.head_dim) {
+            clip(head, None, cfg.qk_clip);
+        }
+        for head in v.chunks_exact_mut(cfg.head_dim) {
+            rms_unit_inplace(head, cfg.eps);
+        }
+        for (head, scale) in r
+            .chunks_exact_mut(cfg.relative)
+            .zip(layer.r_scale.chunks_exact(cfg.relative))
+        {
+            clip(head, Some(scale), cfg.rel_clip);
+            head.iter_mut().for_each(|x| *x *= tau);
+        }
+        trace("inkling2.q", Some(slot), &q);
+        trace("inkling2.k", Some(slot), &k);
+        trace("inkling2.v", Some(slot), &v);
+        trace("inkling2.relative", Some(slot), &r);
+        let mut attn = attention(cfg, layer, state, self.position, &q, &k, &v, &r, &sink);
+        let mut gate = self.project(&layer.gate, &inputs[0])?;
+        sigmoid_inplace(&mut gate);
+        for (x, g) in attn.iter_mut().zip(gate) {
+            *x *= g;
+        }
+        let mut attn = self.project(&layer.o, &attn)?;
+        convolve(
+            &mut attn,
+            &mut self.states[slot].attention,
+            &layer.attn_conv,
+            cfg.taps,
+            None,
+        );
+        trace("inkling2.attn_out", Some(slot), &attn);
+        if physical.is_multiple_of(cfg.block) {
+            blocks.push(cur);
+            cur = attn;
+        } else {
+            for (x, a) in cur.iter_mut().zip(attn) {
+                *x += a;
+            }
+        }
+        let mut ff = mix(blocks, &cur, &layer.ffn_query).remove(0);
+        if let Some(msg) = messages {
+            self.control(
+                &layer
+                    .repeat
+                    .as_ref()
+                    .expect("core layer has loop controls")
+                    .controls[3],
+                &mut ff,
+                &msg[3],
+            )?;
+        }
+        rms_norm_inplace(&mut ff, &layer.ffn_norm, cfg.eps);
+        let mut scores = self.project(&layer.router, &ff)?;
+        sigmoid_inplace(&mut scores);
+        let mut experts: Vec<_> = (0..cfg.experts)
+            .map(|i| (i, scores[i] + layer.route_bias[i]))
+            .collect();
+        experts.sort_unstable_by(|(i, x), (j, y)| y.total_cmp(x).then_with(|| i.cmp(j)));
+        let chosen = &experts[..cfg.routes];
+        let total = chosen.iter().map(|(i, _)| scores[*i]).sum::<f32>() + 1e-20;
+        let mut ffn = vec![0.0; cfg.width];
+        for &(i, _) in chosen {
+            let mut gate_up = self.project(&layer.gate_up[i], &ff)?;
+            gate_up
+                .iter_mut()
+                .for_each(|value| *value *= layer.gate_up_scale[i]);
+            let (gate, up) = gate_up.split_at_mut(cfg.inner);
+            for (g, u) in gate.iter_mut().zip(up) {
+                let sigmoid = 1.0 / (1.0 + (-*g).exp());
+                *g = cfg.beta
+                    * (*g / cfg.beta).tanh()
+                    * sigmoid
+                    * (cfg.up_beta * (*u / cfg.up_beta).tanh());
+            }
+            let down = self.project(&layer.down[i], gate)?;
+            let weight = (scores[i] / total) * cfg.route_scale * layer.down_scale[i];
+            for (out, v) in ffn.iter_mut().zip(down) {
+                *out += weight * v;
+            }
+        }
+        convolve(
+            &mut ffn,
+            &mut self.states[slot].ffn,
+            &layer.ffn_conv,
+            cfg.taps,
+            None,
+        );
+        trace("inkling2.ffn_out", Some(slot), &ffn);
+        for (x, y) in cur.iter_mut().zip(ffn) {
+            *x += y;
+        }
+        trace("inkling2.layer_out", Some(slot), &cur);
+        Ok(cur)
+    }
+
+    pub(super) fn forward(
+        &mut self,
+        tokens: &[u32],
+        projection: &mut OutputProjection,
+    ) -> Result<Vec<f32>, String> {
+        if tokens.is_empty()
+            || tokens.len() > self.capacity - self.position
+            || tokens.iter().any(|&id| id as usize >= self.model.cfg.vocab)
+        {
+            return Err(
+                "Empty Inkling 2 input, invalid token ID or context capacity exceeded".into(),
+            );
+        }
+        let mut output = Vec::new();
+        for (index, &id) in tokens.iter().enumerate() {
+            let model = self.model;
+            let cfg = &model.cfg;
+            let mut cur = vec![0.0; cfg.width];
+            model.embedding.embedding_lookup(id, &mut cur);
+            rms_norm_inplace(&mut cur, &model.embedding_norm, cfg.eps);
+            let mut blocks = Vec::new();
+            for i in 0..cfg.start {
+                cur = self.layer(i, i, cur, &mut blocks, None)?;
+            }
+            let prelude = cur.clone();
+            let prefix = blocks.len();
+            let mut bank = Vec::new();
+            let mut previous = Vec::new();
+            for pass in 0..cfg.passes {
+                if pass > 0 {
+                    bank = blocks.split_off(prefix + 1);
+                    blocks.truncate(prefix);
+                    previous = std::mem::replace(&mut cur, prelude.clone());
+                }
+                for i in cfg.start..cfg.end {
+                    let (slot, msg) = if pass == 0 {
+                        (i, None)
+                    } else {
+                        let ctrl = model.layers[i]
+                            .repeat
+                            .as_ref()
+                            .expect("core layer has loop controls");
+                        let slot =
+                            model.layers.len() + (pass - 1) * (cfg.end - cfg.start) + i - cfg.start;
+                        (slot, Some(mix(&bank, &previous, &ctrl.queries)))
+                    };
+                    cur = self.layer(i, slot, cur, &mut blocks, msg.as_deref())?;
+                }
+            }
+            for i in cfg.end..model.layers.len() {
+                cur = self.layer(i, i, cur, &mut blocks, None)?;
+            }
+            if index + 1 == tokens.len() {
+                let mut x = mix(&blocks, &cur, &model.output_query).remove(0);
+                rms_norm_inplace(&mut x, &model.output_norm, cfg.eps);
+                trace("inkling2.result_norm", None, &x);
+                output = match projection.try_forward(&model.output, &x)? {
+                    Some(logits) => logits,
+                    None => self.project(&model.output, &x)?,
+                };
+                output.truncate(cfg.vocab);
+                if cfg.softcap > 0.0 {
+                    output
+                        .iter_mut()
+                        .for_each(|x| *x = cfg.softcap * (*x / cfg.softcap).tanh());
+                }
+                if output.iter().any(|x| !x.is_finite()) {
+                    return Err("Inkling 2 produced non-finite logits".into());
+                }
+                trace("inkling2.logits", None, &output);
+            }
+            self.position += 1;
+        }
+        Ok(output)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attention(
+    cfg: &Config,
+    layer: &Layer<'_>,
+    state: &mut LayerState,
+    position: usize,
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    relative: &[f32],
+    sink: &[f32],
+) -> Vec<f32> {
+    let width = k.len();
+    let offset = position % state.slots * width;
+    match &mut state.kv {
+        KvCache::F32(cache) => {
+            cache.k[offset..offset + width].copy_from_slice(k);
+            cache.v[offset..offset + width].copy_from_slice(v);
+        }
+        KvCache::F16(cache) => {
+            f32_slice_to_f16(k, &mut cache.k[offset..offset + width]);
+            f32_slice_to_f16(v, &mut cache.v[offset..offset + width]);
+        }
+    }
+    let count = (position + 1).min(state.slots);
+    let mut result = vec![0.0; q.len()];
+    let mut scores = vec![0.0; count + 1];
+    let mut scratch = vec![0.0; cfg.head_dim];
+    let extent = layer.bias.len() / cfg.relative;
+    let scale = (cfg.head_dim as f32).sqrt().recip();
+    for (head, query) in q.chunks_exact(cfg.head_dim).enumerate() {
+        let kv_head = head / (layer.heads / layer.kv_heads);
+        let r = &relative[head * cfg.relative..(head + 1) * cfg.relative];
+        let out = &mut result[head * cfg.head_dim..(head + 1) * cfg.head_dim];
+        let kv_range = |lag| {
+            let base = ((position - lag) % state.slots) * width + kv_head * cfg.head_dim;
+            base..base + cfg.head_dim
+        };
+        for (lag, score) in scores[..count].iter_mut().enumerate() {
+            let key = match &state.kv {
+                KvCache::F32(cache) => &cache.k[kv_range(lag)],
+                KvCache::F16(cache) => {
+                    f16_slice_to_f32(&cache.k[kv_range(lag)], &mut scratch);
+                    &scratch
+                }
+            };
+            let bias = if lag < extent {
+                dot_f32(
+                    r,
+                    &layer.bias[lag * cfg.relative..(lag + 1) * cfg.relative],
+                    cfg.relative,
+                )
+            } else {
+                0.0
+            };
+            *score = dot_f32(query, key, cfg.head_dim) * scale + (bias - sink[head]);
+        }
+        scores[count] = 0.0;
+        softmax_inplace(&mut scores);
+        for (lag, &score) in scores[..count].iter().enumerate() {
+            let value = match &state.kv {
+                KvCache::F32(cache) => &cache.v[kv_range(lag)],
+                KvCache::F16(cache) => {
+                    f16_slice_to_f32(&cache.v[kv_range(lag)], &mut scratch);
+                    &scratch
+                }
+            };
+            for (x, v) in out.iter_mut().zip(value) {
+                *x += score * v;
+            }
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dynamic_convolution_uses_newest_first_but_fixed_taps_are_oldest_first() {
+        let mut history = vec![2.0, 3.0];
+        let mut x = [5.0];
+        convolve(
+            &mut x,
+            &mut history,
+            &[1.0, 2.0, 3.0],
+            3,
+            Some((&[4.0, 5.0, 6.0], 1)),
+        );
+        assert_eq!(history, [3.0, 5.0]);
+        assert!((x[0] - 75.0 / 7.0f32.sqrt()).abs() < 1e-5);
+    }
+
+    #[test]
+    fn depth_mix_returns_normalized_values() {
+        let x = mix(&[vec![3.0, 0.0]], &[0.0, 4.0], &[0.0, 0.0]);
+        assert!((x[0][0] - 0.5 * 2.0f32.sqrt()).abs() < 1e-6);
+        assert!((x[0][1] - x[0][0]).abs() < 1e-6);
+    }
+}
+
+#[cfg(all(test, feature = "parity-trace"))]
+#[test]
+#[ignore = "requires the published GGUF and a pinned llama.cpp capture"]
+fn real_weight_oracle() {
+    use crate::core::loader::GGUFLoader;
+    use crate::core::thread_pool::ComputePool;
+    use crate::core::tokenizer::{BPETokenizer, EncodeOptions};
+    use std::{env, fs, sync::Arc, time::Instant};
+
+    let env = |key| env::var(key).unwrap_or_else(|_| panic!("Set {key}"));
+    let source = GGUFLoader::from_file(env("RMI_INKLING_MODEL")).unwrap();
+    let tokenizer = BPETokenizer::from_gguf_metadata(|key| source.metadata(key).cloned()).unwrap();
+    let prompt = fs::read_to_string(env("RMI_INKLING_PROMPT")).unwrap();
+    let tokens = tokenizer.encode(
+        &prompt,
+        EncodeOptions {
+            add_special: false,
+            parse_special: true,
+        },
+    );
+    if let (Ok(path), Ok(ids)) = (
+        env::var("RMI_INKLING_TOKENIZER_PROBE"),
+        env::var("RMI_INKLING_TOKENIZER_IDS"),
+    ) {
+        let text = fs::read_to_string(path).unwrap();
+        let expected = fs::read_to_string(ids).unwrap();
+        let expected = expected
+            .split_whitespace()
+            .skip(1)
+            .map(|id| id.parse::<u32>().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            tokenizer.encode(
+                &text,
+                EncodeOptions {
+                    add_special: false,
+                    parse_special: true
+                }
+            ),
+            expected
+        );
+    }
+    let oracle = fs::read_to_string(env("RMI_INKLING_ORACLE_IDS")).unwrap();
+    let mut oracle = oracle.lines();
+    let parse_id = |s: &str| s.parse::<u32>().unwrap();
+    assert_eq!(
+        tokens,
+        oracle
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .skip(1)
+            .map(parse_id)
+            .collect::<Vec<_>>()
+    );
+    let expected: Vec<_> = oracle
+        .map(|line| parse_id(line.split_whitespace().nth(2).unwrap()))
+        .collect();
+    assert!(!expected.is_empty());
+    let threads = env("RMI_INKLING_THREADS").parse().unwrap();
+    let pool = Arc::new(ComputePool::new(threads));
+    let model = Model::load(&source, pool, tokenizer.vocab_size()).unwrap();
+    let format = match env("RMI_INKLING_KV").as_str() {
+        "f16" => KvFormat::F16,
+        "f32" => KvFormat::F32,
+        other => panic!("Unexpected KV format {other}"),
+    };
+    let policy = match std::env::var("RMI_INKLING_COMPUTE").as_deref() {
+        Ok("auto") => crate::compute::ComputePolicy::Auto,
+        Ok("vulkan") => crate::compute::ComputePolicy::Vulkan,
+        _ => crate::compute::ComputePolicy::Cpu,
+    };
+    let _scope = policy.configure_cli().unwrap();
+    let mut session = Session::new(&model, format, tokens.len() + expected.len()).unwrap();
+    let mut projection = OutputProjection::new(policy, &model.output).unwrap();
+    let mut input = tokens;
+    for (step, id) in expected.into_iter().enumerate() {
+        let start = Instant::now();
+        let logits = session.forward(&input, &mut projection).unwrap();
+        let actual = crate::ops::sampling::sample_greedy_or_temperature(&logits, 0.0).unwrap();
+        println!("step {step} {actual} {:.6}", start.elapsed().as_secs_f64());
+        input = vec![id];
+    }
+}

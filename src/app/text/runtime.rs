@@ -305,6 +305,10 @@ pub fn build_text_runtime(
         Box::new(Lfm2MoeTextRuntime::new(options)?)
     } else if arch == "aion_instruct" {
         Box::new(crate::models::aion::runtime::AionTextRuntime::new(options)?)
+    } else if crate::models::inkling2::is_arch(arch) {
+        Box::new(crate::models::inkling2::runtime::InklingTextRuntime::new(
+            options,
+        )?)
     } else if arch == "lfm3" {
         Box::new(crate::models::lfm3::runtime::Lfm3TextRuntime::new(options)?)
     } else if arch == "falcon-h1" {

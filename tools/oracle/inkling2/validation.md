@@ -1,0 +1,35 @@
+# LuceLoop 26B Fast validation
+
+Status on 2026-11-30 is **experimental**. The weight hashes, reference commits, and reproduction commands are in [README.md](README.md).
+
+## Remote results
+
+The AMD EPYC 9334 Linux host downloaded and SHA-256 verified all three GGUFs and the separate `mtp.safetensors`. The model files were stored under `/root/rmi-inkling/models` on the host. The host reported AMD RADV NAVI31. The initial builds and CPU captures used rust-model-inference base `be97d4795`, F32 KV, greedy decoding, and the raw prompt `The capital of France is`. The pinned references both tokenized it as `[371, 151451, 149879, 151194, 149884]`. The Rust CLI reported five input tokens and generated six tokens per file.
+
+| GGUF | Initial CPU CLI | Greedy ID agreement | Logit steps within the 2% relative L2 and 0.01 KL gates | Peak relative L2 | Peak KL | Peak max abs |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| IQ4_NL | ` Paris.\n\nA. Simple` | 6/6 | 2/6 | 0.03852 | 0.003415 | 1.028 |
+| IQ4_NL-16GB | ` Paris.\n\nA. ` | 5/6 | 2/6 | 0.05520 | 0.03648 | 1.862 |
+| UD-Q8_K_XL | ` Paris.\n\nA. ` | 6/6 | 2/6 | 0.03383 | 0.004010 | 0.9883 |
+
+The first row uses the no-repack reference capture, with a batched prefill. The 16GB row uses the reference with extra CPU buffer types enabled. The legacy row uses the Unsloth reference built with CPU repacking disabled. The 16GB discrepancy is at decode step 5. The reference chooses token `161721` with a 0.312 logit margin over its runner-up, and Rust chooses `220`. The steps share the same input history up to that prediction. These are **initial implementation results**, preceding the final review edits.
+
+In a no-repack, one-token-microbatch capture for IQ4_NL, the first prompt's full final logit vector had relative L2 0.01859 and max abs 0.38731. On the first input token, the first four layer output checkpoints had peak absolute error (1.5 × 10⁻⁵). The layer-4 FFN output then reached relative L2 0.000324 and max abs 0.004503. This localizes the first measured jump to the quantized MoE path. The final capture protocol uses one-token microbatches, checks the extra Unicode/special-token probe, and forces the same decode history. The SSH connection closed during authentication setup before the final remote results could be read.
+
+The first Rust CLI runs took 24.5 s (IQ4_NL), 25.9 s (IQ4_NL-16GB) and 40.7 s (legacy) for five prompt tokens and six samples, including model initialization. The initial llama.cpp captures took 10.9 s, 4.2 s, and 5.0 s respectively for prefill plus five decode calls, excluding initialization. The machine was shared and the initial captures used different threading and prefill schedules. Comparable steady-state CPU/Vulkan throughput remains unmeasured.
+
+## Coverage and remaining work
+
+| Capability | Weight / KV | CPU | Auto | Strict Vulkan |
+| --- | --- | --- | --- | --- |
+| Generation and independent same-weight logits | IQ4_NL / F32 | Initial CLI passed, numeric gate failed | Integrated, final run unavailable | Output projection integrated, final run unavailable |
+| Generation and independent same-weight logits | IQ4_NL-16GB / F32 | Initial CLI passed, numeric and greedy gates failed | Integrated, final run unavailable | Output projection integrated, final run unavailable |
+| Generation and independent same-weight logits | Legacy BF16/NVFP4 / F32 | Initial CLI passed, numeric gate failed | Integrated, final run unavailable | Output projection integrated, final run unavailable |
+| Generation | All three / F16 | Implemented, validation unavailable | Implemented, validation unavailable | Implemented, validation unavailable |
+| JSON HTTP, SSE and text JEV | All three / F32 generation and JEV | Integrated, final run unavailable | Integrated, final run unavailable | Output projection integrated, final run unavailable |
+| Batched prompt, full-model Vulkan | All three | Prefill currently visits one token at a time | CPU layer visits | CPU layer visits |
+| Optional DSpark draft | BF16 `mtp.safetensors` | Downloaded and verified, runtime pending | Runtime pending | Runtime pending |
+
+The Vulkan path uses the shared output linear kernel. For an IQ4_NL head, it widens codebook values to signed bytes while preserving the original FP16 block scales. The CPU executes relative-position attention, short convolution, loop state, routing and expert projections. Reusing the existing Qwen35 DSpark verifier requires a different state interface. Inkling 2 will need draft inputs from its target-layer taps and rollback of per-visit KV and convolution state. Tool calls, external vision projectors, and long-context accuracy are also pending.
+
+The review checked the legacy visit-to-layer fold, separated the replay caches, corrected the Q8_0 activation block contract for 1,152-wide IQ4_NL experts, and handled output reasoning and stop tokens. The remote pre-change library baseline was 1,848 passed, 9 failed and 132 ignored. A remote Vulkan/parity-trace all-targets check passed before the last review edits. The final remote regression comparison was unavailable. The macOS ARM64 release-fast library run completed with 1,865 passed, 0 failed, and 129 ignored. This included the synthetic IQ4_NL tail-block, NVFP4 scale, depth mix, short convolution, and reasoning tests. The final source passed the Vulkan/parity-trace all-targets compile check on macOS.

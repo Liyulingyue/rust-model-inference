@@ -1407,7 +1407,9 @@ fn main() {
                 max_tokens,
                 temperature,
                 options.threads,
-                options.thinking.unwrap_or(false),
+                options
+                    .thinking
+                    .unwrap_or_else(|| rust_model_inference::models::inkling2::is_arch(&arch)),
                 options.bench,
                 options.profile,
                 options.kv_format,
@@ -1424,7 +1426,9 @@ fn main() {
                 max_tokens,
                 temperature,
                 options.threads,
-                options.thinking.unwrap_or(false),
+                options
+                    .thinking
+                    .unwrap_or_else(|| rust_model_inference::models::inkling2::is_arch(&arch)),
                 options.bench,
                 options.profile,
                 options.kv_format,

@@ -178,6 +178,16 @@ fn run_jev_decision_data_with_image(
             )?;
             run_jev_decision_core(context, &prepared, false, &mut scorer)
         }
+        crate::models::inkling2::ARCH | crate::models::inkling2::LEGACY_ARCH => {
+            let mut scorer = super::inkling2::InklingScorer::new(
+                source.clone(),
+                n_threads_arg,
+                prefill_batch_size,
+                max_context,
+                &jinja,
+            )?;
+            run_jev_decision_core(context, &prepared, false, &mut scorer)
+        }
         "lfm3" => lfm3::run_jev_decision_lfm3(
             source.clone(),
             context,

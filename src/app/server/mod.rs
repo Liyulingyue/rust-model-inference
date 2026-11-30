@@ -1882,6 +1882,7 @@ fn build_text(options: &CliOptions) -> Result<(TextBackend, Option<WeVisOneExtra
                         arch.as_str(),
                         crate::models::sensenova_loop::ARCH | "aion_instruct"
                     )
+                    || crate::models::inkling2::is_arch(&arch)
                     || dspark_requested
                     || ngram_requested =>
             {
@@ -1901,11 +1902,18 @@ fn build_text(options: &CliOptions) -> Result<(TextBackend, Option<WeVisOneExtra
     // user explicitly asked for a template, and a config error should surface
     // at startup rather than on the first request.
     let chat_template = std::sync::Arc::new(crate::prompt::jinja::Options {
-        jinja: options.jinja || matches!(arch.as_str(), "mage_vl" | "aion_instruct"),
+        jinja: options.jinja
+            || matches!(arch.as_str(), "mage_vl" | "aion_instruct")
+            || crate::models::inkling2::is_arch(&arch),
         file: options.chat_template_file.clone(),
     });
     let compiled_chat_template = std::sync::Arc::new(if arch == "aion_instruct" {
         Some(crate::models::aion::prompt::load_template(
+            source.as_ref(),
+            &chat_template,
+        )?)
+    } else if crate::models::inkling2::is_arch(&arch) {
+        Some(crate::models::inkling2::runtime::load_template(
             source.as_ref(),
             &chat_template,
         )?)

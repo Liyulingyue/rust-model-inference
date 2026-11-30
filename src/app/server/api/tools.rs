@@ -50,7 +50,9 @@ fn is_qwen35(arch: &str) -> Result<bool, String> {
         // <|im_end|>\n`) as the Qwen family, so it rides the same renderer.
         // LFM3 has its own Jinja input template and the same plain-text
         // output parser. Neither architecture has a tool-call or vision path.
-        "dory" | "lfm3" => Ok(false),
+        "dory" | "lfm3" | crate::models::inkling2::ARCH | crate::models::inkling2::LEGACY_ARCH => {
+            Ok(false)
+        }
         "aion_instruct" => Ok(false),
         // Nemotron-3 Nano is ChatML too, but it has its own renderer: the
         // CLI encodes the built-in ChatML text with `add_special: true` and
@@ -292,6 +294,43 @@ pub fn build_prompt(
             images,
         ));
     }
+    if crate::models::inkling2::is_arch(arch) {
+        use crate::models::inkling2::runtime::{load_template, render_prompt};
+        use crate::prompt::jinja::ChatMessage;
+        if messages.is_empty()
+            || !tools.is_empty()
+            || !matches!(choice, ToolChoice::Auto | ToolChoice::None)
+        {
+            return Err("Inkling 2 requires a text conversation without function tools".into());
+        }
+        let turns = messages
+            .iter()
+            .map(|m| {
+                if !m.images.is_empty() || !m.calls.is_empty() || m.call_id.is_some() {
+                    return Err("Inkling 2 supports plain text conversations only".into());
+                }
+                let role = match m.role.as_str() {
+                    role @ ("user" | "assistant" | "system") => role,
+                    "developer" => "system",
+                    role => return Err(format!("Unsupported Inkling 2 role: {role}")),
+                };
+                Ok(ChatMessage::text(role, &m.text))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let owned;
+        let template = match compiled_jinja {
+            Some(template) => template,
+            None => {
+                owned = load_template(source, jinja)?;
+                &owned
+            }
+        };
+        return Ok((
+            render_prompt(tokenizer, template, &turns, enable_thinking, false)?,
+            Vec::new(),
+        ));
+    }
+
     let lfm3_jinja;
     let jinja = if arch == "lfm3" {
         if !tools.is_empty()
