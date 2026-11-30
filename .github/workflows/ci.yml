@@ -132,6 +132,16 @@ jobs:
       # filter never matched it under `vulkan::ops::tests::`.
       - name: Shader index constants match the shader table
         run: cargo test --locked --features vulkan --lib vulkan::ops::tests::operator_indices_match_shader_modules
+      # The numeric tier is resolved from the model's declaration and the
+      # device's capabilities -- a capability check, never a measurement. It
+      # needs no device.
+      - name: GPU precision resolution is a capability check
+        run: cargo test --locked --features vulkan --lib gpu_precision_resolution_is_a_capability_check
+      # The model contract has two layers: the quality gate (relative L2) and
+      # the alignment layer (reported, not enforced). The gate decides whether
+      # the device path stays usable, so its bounds need a test.
+      - name: Model contract bounds
+        run: cargo test --locked --features vulkan --lib model_contract_tests
       # The weight-only linear path ran the wrong SPIR-V since the DP4A
       # kernels were added; this device test is what catches that.
       - name: Weight-only linear device path on Lavapipe
@@ -150,6 +160,15 @@ jobs:
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
           test -n "$VK_DRIVER_FILES"
           cargo test --locked --features vulkan --lib rms_norm_agrees_with_the_cpu_on_the_device -- --ignored --test-threads=1
+      # The fast tier is the F32 reduction tree: it is *not* bit-exact with the
+      # CPU, and it is the tier that keeps the device path alive on a device
+      # without `shaderFloat64`. It has to run, and it has to stay inside the
+      # contract's quality bound (relative L2).
+      - name: RMS norm fast tier stays close to the CPU on Lavapipe
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_DRIVER_FILES"
+          cargo test --locked --features vulkan --lib rms_norm_fast_tier_stays_close_to_the_cpu -- --ignored --test-threads=1
       - run: cargo test --locked --features vulkan --lib raw_hidden_
       - run: 'cargo test --locked --features vulkan --lib qwen_image_2_1::gpu::tests::'
       - run: cargo test --locked --features vulkan --test qwen_image_2_1_unit --test qwen_image_2_1_pipeline

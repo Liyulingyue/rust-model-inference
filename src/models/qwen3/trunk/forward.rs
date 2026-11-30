@@ -774,7 +774,15 @@ fn text_encode_vulkan(
     n_tokens: usize,
     context: &'static crate::vulkan::VulkanContext,
 ) -> Result<Option<Vec<f32>>, crate::vulkan::VulkanError> {
-    let Some(mut session) = Qwen3VulkanSession::try_new(model, n_tokens, context)? else {
+    // The tier is the model's declaration against the device's capabilities,
+    // resolved once. This path has no CPU/GPU switch of its own, so the
+    // unverified fast tier stays off and a device without `shaderFloat64`
+    // falls back to the CPU encoder.
+    let Some(precision) = super::session::resolve_gpu_precision(context, false) else {
+        return Ok(None);
+    };
+    let Some(mut session) = Qwen3VulkanSession::try_new(model, n_tokens, context, precision)?
+    else {
         return Ok(None);
     };
     let width = model.config.n_embd;

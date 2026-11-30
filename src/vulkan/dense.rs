@@ -1,5 +1,5 @@
 //! Dense command recording shared by model adapters. No step submits or reads back.
-use super::ops::{fill_rope_coefficients, GpuWeightFormat, RopeLayout};
+use super::ops::{fill_rope_coefficients, GpuPrecision, GpuWeightFormat, RopeLayout};
 use super::ops::{ArenaLayout, ArenaRegion, OperatorBindings, Qwen3Ops, TokenCommands};
 use super::{GpuBuffer, VulkanContext, VulkanError};
 use crate::compute::dense::{run_dense_layer, DenseMatrix, DenseNorm, DenseOp, DenseTensor};
@@ -620,6 +620,29 @@ impl DenseVulkanSession {
         max_rows: usize,
         context: &'static VulkanContext,
     ) -> Result<Self, VulkanError> {
+        Self::new_with_precision(
+            config,
+            weights,
+            capacity,
+            max_rows,
+            context,
+            GpuPrecision::Exact,
+        )
+    }
+
+    /// Build a session whose reduction kernels run in the given tier.
+    ///
+    /// The tier is chosen by the model (see [`GpuPrecision`]) and resolved
+    /// against the device before the session is built, so nothing here
+    /// measures or benchmarks anything.
+    pub(crate) fn new_with_precision(
+        config: DenseShape,
+        weights: &DenseWeights<'_>,
+        capacity: usize,
+        max_rows: usize,
+        context: &'static VulkanContext,
+        precision: GpuPrecision,
+    ) -> Result<Self, VulkanError> {
         weights.validate(&config)?;
         if !context.supports_shader_float16() {
             return Err(VulkanError::UnsupportedShape(
@@ -643,7 +666,8 @@ impl DenseVulkanSession {
             .checked_mul(9)
             .and_then(|count| count.checked_add(3))
             .ok_or(VulkanError::OutOfMemory)?;
-        let mut ops = Qwen3Ops::new(context, layout, descriptor_capacity)?;
+        let mut ops =
+            Qwen3Ops::new_with_precision(context, layout, descriptor_capacity, precision)?;
         let mut buffers = UploadedBuffers::new(context);
         let mut layers = Vec::with_capacity(config.n_layer);
 

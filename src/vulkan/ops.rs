@@ -106,6 +106,11 @@ const BF16_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/bf16_matmul.
 const F32_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/f32_matmul.spv");
 const MLX_AFFINE_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/mlx_affine_matmul.spv");
 const RMS_NORM_SHADER: &[u8] = include_bytes!("../../shaders/bin/rms_norm.spv");
+/// 快速档（F32 归约 / 近似 expf）：设备没有 `shaderFloat64` 时用，或模型明确
+/// 选择快速档时用。它与 CPU 的 F64 参考有 ulp 量级差异，见 shader 头注释。
+const RMS_NORM_FAST_SHADER: &[u8] = include_bytes!("../../shaders/bin/rms_norm_fast.spv");
+const SOFTMAX_FAST_SHADER: &[u8] = include_bytes!("../../shaders/bin/softmax_fast.spv");
+const SOFTMAX_F32_FAST_SHADER: &[u8] = include_bytes!("../../shaders/bin/softmax_f32_fast.spv");
 const QK_NORM_ROPE_SHADER: &[u8] = include_bytes!("../../shaders/bin/qk_norm_rope.spv");
 const QK_NORM_ROPE_INTERLEAVED_SHADER: &[u8] =
     include_bytes!("../../shaders/bin/qk_norm_rope_interleaved.spv");
@@ -176,6 +181,52 @@ const NEMOTRON_H_SSM_GATE_SHADER: &[u8] =
 /// Nemotron-3 Nano Mamba-2 group RMSNorm.
 const NEMOTRON_H_SSM_NORM_SHADER: &[u8] =
     include_bytes!("../../shaders/bin/nemotron_h_ssm_norm.spv");
+
+/// Which numeric tier the reduction kernels run in.
+///
+/// The tier is **static**: it is decided when a model is added (the model
+/// declares the tier it was verified against) and resolved once against the
+/// device's capabilities. Nothing is measured or benchmarked at runtime, and
+/// the runtime never picks a tier by itself.
+///
+/// * [`GpuPrecision::Exact`] — the F64 transcription of the CPU kernels. The
+///   GPU reproduces the CPU's reduction order, so the two agree bit for bit.
+///   It needs `shaderFloat64`, which not every device has.
+/// * [`GpuPrecision::Fast`] — the F32 kernels. They are faster, and they run
+///   on devices without `shaderFloat64`, but they differ from the CPU
+///   reference in the last bits of the reductions (Qwen3-4B Q8_0 measured:
+///   relative L2 2.6e-2, 92% of the logits differ by more than the
+///   element-wise tolerance).
+///
+/// Both tiers are supported: the aligned tier is the goal, the fast tier
+/// keeps the device path alive where the aligned one cannot run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GpuPrecision {
+    Exact,
+    Fast,
+}
+
+impl GpuPrecision {
+    /// Whether this tier needs `shaderFloat64` on the device.
+    pub(crate) fn needs_float64(self) -> bool {
+        matches!(self, GpuPrecision::Exact)
+    }
+
+    /// Resolve a model's declared tier against the device.
+    ///
+    /// The declared tier wins when the device can run it. When it cannot, the
+    /// fast tier is the fallback: it keeps the GPU path alive, at the price of
+    /// the last-bit difference documented on [`GpuPrecision::Fast`].
+    ///
+    /// This is a capability check, not a measurement: the result depends only
+    /// on the declaration and on `shaderFloat64`.
+    pub(crate) fn resolve(declared: GpuPrecision, shader_float64: bool) -> GpuPrecision {
+        match declared {
+            GpuPrecision::Exact if shader_float64 => GpuPrecision::Exact,
+            _ => GpuPrecision::Fast,
+        }
+    }
+}
 
 const QUANTIZE: usize = 0;
 const QUANTIZE_K: usize = 1;
@@ -318,6 +369,12 @@ const Q5_K_MATMUL_TILED_DP4A: usize = 86;
 // another operator's kernel.
 const WEIGHT_ONLY_MATMUL: usize = 87;
 const CACHED_ATTENTION: usize = 88;
+// 快速档的三个算子。追加在数组末尾：中间的插入会移动后面所有算子的索引
+// （#281 就那样把 `WEIGHT_ONLY_MATMUL` 和 `CACHED_ATTENTION` 撞到了 DP4A 的
+// 索引上，让那两条路径跑起别人的 kernel）。
+const RMS_NORM_FAST: usize = 89;
+const SOFTMAX_FAST: usize = 90;
+const SOFTMAX_F32_FAST: usize = 91;
 
 fn silu_exp_mode(approximate: bool) -> u32 {
     if !approximate {
@@ -486,6 +543,9 @@ const OPERATOR_SHADER_NAMES: [&str; OPERATOR_SHADERS.len()] = [
     "q5_k_matmul_tiled_dp4a",
     "weight_only_matmul",
     "cached_attention",
+    "rms_norm_fast",
+    "softmax_fast",
+    "softmax_f32_fast",
 ];
 
 /// True when the ordered dispatch log is being collected.
@@ -611,7 +671,7 @@ pub fn dump_dispatch_trace() {
     }
 }
 
-const OPERATOR_SHADERS: [&[u8]; 89] = [
+const OPERATOR_SHADERS: [&[u8]; 92] = [
     QUANTIZE_Q8_0_SHADER,
     QUANTIZE_Q8_K_SHADER,
     Q8_MATMUL_GROUPED_SHADER,
@@ -701,6 +761,9 @@ const OPERATOR_SHADERS: [&[u8]; 89] = [
     Q5_K_MATMUL_TILED_DP4A_SHADER,
     WEIGHT_ONLY_MATMUL_SHADER,
     CACHED_ATTENTION_SHADER,
+    RMS_NORM_FAST_SHADER,
+    SOFTMAX_FAST_SHADER,
+    SOFTMAX_F32_FAST_SHADER,
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -3908,6 +3971,11 @@ pub(crate) struct Qwen3Ops<'a> {
     arena_bindings: OperatorBindings,
     pipelines: Vec<vk::Pipeline>,
     q8_tiled: bool,
+    /// The numeric tier this arena's reduction kernels run in.
+    ///
+    /// Decided when the model was added and resolved against the device once,
+    /// when the arena was created. It is never re-evaluated at runtime.
+    precision: GpuPrecision,
     recorded_dispatches: std::sync::atomic::AtomicUsize,
 }
 
@@ -4027,12 +4095,42 @@ impl<'a> Qwen3Ops<'a> {
         Self::new_with_size(context, layout.total_size(), descriptor_capacity)
     }
 
+    /// Arena over the given layout whose reduction kernels run in the given
+    /// tier.
+    pub(crate) fn new_with_precision(
+        context: &'a VulkanContext,
+        layout: ArenaLayout,
+        descriptor_capacity: usize,
+        precision: GpuPrecision,
+    ) -> Result<Self, VulkanError> {
+        Self::new_with_size_precision(context, layout.total_size(), descriptor_capacity, precision)
+    }
+
     pub(crate) fn new_with_size(
         context: &'a VulkanContext,
         arena_size: usize,
         descriptor_capacity: usize,
     ) -> Result<Self, VulkanError> {
-        Self::new_with_arena(context, arena_size, descriptor_capacity, false)
+        Self::new_with_size_precision(
+            context,
+            arena_size,
+            descriptor_capacity,
+            GpuPrecision::Exact,
+        )
+    }
+
+    /// Arena whose reduction kernels run in the given tier.
+    ///
+    /// The tier is part of the arena, not of the device: one device can host
+    /// both tiers (the pipelines for both are compiled once), and each model
+    /// session picks the tier it declared. See [`GpuPrecision`].
+    pub(crate) fn new_with_size_precision(
+        context: &'a VulkanContext,
+        arena_size: usize,
+        descriptor_capacity: usize,
+        precision: GpuPrecision,
+    ) -> Result<Self, VulkanError> {
+        Self::new_with_arena(context, arena_size, descriptor_capacity, false, precision)
     }
 
     /// Discrete GPU arena with explicit transfers; mapped memory on UMA.
@@ -4041,12 +4139,27 @@ impl<'a> Qwen3Ops<'a> {
         arena_size: usize,
         descriptor_capacity: usize,
     ) -> Result<Self, VulkanError> {
+        Self::new_device_local_with_size_precision(
+            context,
+            arena_size,
+            descriptor_capacity,
+            GpuPrecision::Exact,
+        )
+    }
+
+    /// Discrete GPU arena whose reduction kernels run in the given tier.
+    pub(crate) fn new_device_local_with_size_precision(
+        context: &'a VulkanContext,
+        arena_size: usize,
+        descriptor_capacity: usize,
+        precision: GpuPrecision,
+    ) -> Result<Self, VulkanError> {
         if arena_size % 4 != 0 {
             return Err(VulkanError::UnsupportedShape(
                 "device arena size must be word aligned".into(),
             ));
         }
-        Self::new_with_arena(context, arena_size, descriptor_capacity, true)
+        Self::new_with_arena(context, arena_size, descriptor_capacity, true, precision)
     }
 
     fn new_with_arena(
@@ -4054,6 +4167,7 @@ impl<'a> Qwen3Ops<'a> {
         arena_size: usize,
         descriptor_capacity: usize,
         device_local: bool,
+        precision: GpuPrecision,
     ) -> Result<Self, VulkanError> {
         DISPATCH_TRACE_ENABLED.store(
             std::env::var("RUST_GPU_DISPATCH_TRACE").is_ok(),
@@ -4149,6 +4263,7 @@ impl<'a> Qwen3Ops<'a> {
                 .unwrap_or(context.supports_integer_dot_product())
                 && context.supports_integer_dot_product()
                 && context.limits.max_compute_shared_memory_size >= 18_432,
+            precision,
             recorded_dispatches: std::sync::atomic::AtomicUsize::new(0),
         })
     }
@@ -4618,7 +4733,7 @@ impl<'a> Qwen3Ops<'a> {
         input_stride: usize,
         output_stride: usize,
     ) -> Result<(), VulkanError> {
-        if !self.context.shader_float64 {
+        if self.precision.needs_float64() && !self.context.shader_float64 {
             return Err(VulkanError::UnsupportedShape(
                 "rms_norm requires shaderFloat64 (CPU double accumulator parity)".into(),
             ));
@@ -4635,9 +4750,16 @@ impl<'a> Qwen3Ops<'a> {
             as_u32(output_stride, "RMS output stride")?,
         ];
         let (x, y) = super::dispatch_grid(rows, &self.context.limits)?;
+        // The aligned tier transcribes the CPU's F64 reduction; the fast tier
+        // is the F32 tree. Both are compiled into the same pipeline table, so
+        // the tier only picks the slot.
+        let pipeline = match self.precision {
+            GpuPrecision::Exact => RMS_NORM,
+            GpuPrecision::Fast => RMS_NORM_FAST,
+        };
         unsafe {
             commands.bind(
-                self.pipelines[RMS_NORM],
+                self.pipelines[pipeline],
                 self.context.pipeline_layout,
                 &[bindings.descriptor_set],
                 bytemuck::cast_slice(&push),
@@ -6061,7 +6183,7 @@ impl<'a> Qwen3Ops<'a> {
         rows: usize,
         full_attention: bool,
     ) -> Result<(), VulkanError> {
-        if !self.context.shader_float64 {
+        if self.precision.needs_float64() && !self.context.shader_float64 {
             return Err(VulkanError::UnsupportedShape(
                 "softmax requires shaderFloat64 (glibc expf parity)".into(),
             ));
@@ -6086,9 +6208,15 @@ impl<'a> Qwen3Ops<'a> {
             u32::from(full_attention),
         ];
         let [x, y, z] = row_dispatch(heads, rows, &self.context.limits)?;
+        // The aligned tier transcribes glibc's `expf` in F64; the fast tier
+        // uses the approximate `exp_accurate`. The tier only picks the slot.
+        let pipeline = match self.precision {
+            GpuPrecision::Exact => SOFTMAX,
+            GpuPrecision::Fast => SOFTMAX_FAST,
+        };
         unsafe {
             commands.bind(
-                self.pipelines[SOFTMAX],
+                self.pipelines[pipeline],
                 self.context.pipeline_layout,
                 &[self.arena_bindings.descriptor_set],
                 bytemuck::cast_slice(&push),
@@ -6113,7 +6241,7 @@ impl<'a> Qwen3Ops<'a> {
         rows: usize,
         full_attention: bool,
     ) -> Result<(), VulkanError> {
-        if !self.context.shader_float64 {
+        if self.precision.needs_float64() && !self.context.shader_float64 {
             return Err(VulkanError::UnsupportedShape(
                 "softmax requires shaderFloat64 (glibc expf parity)".into(),
             ));
@@ -6138,9 +6266,13 @@ impl<'a> Qwen3Ops<'a> {
             u32::from(full_attention),
         ];
         let [x, y, z] = row_dispatch(heads, rows, &self.context.limits)?;
+        let pipeline = match self.precision {
+            GpuPrecision::Exact => SOFTMAX_F32,
+            GpuPrecision::Fast => SOFTMAX_F32_FAST,
+        };
         unsafe {
             commands.bind(
-                self.pipelines[SOFTMAX_F32],
+                self.pipelines[pipeline],
                 self.context.pipeline_layout,
                 &[self.arena_bindings.descriptor_set],
                 bytemuck::cast_slice(&push),
@@ -12377,6 +12509,13 @@ mod tests {
                 "cached_attention",
                 CACHED_ATTENTION_SHADER,
             ),
+            (RMS_NORM_FAST, "rms_norm_fast", RMS_NORM_FAST_SHADER),
+            (SOFTMAX_FAST, "softmax_fast", SOFTMAX_FAST_SHADER),
+            (
+                SOFTMAX_F32_FAST,
+                "softmax_f32_fast",
+                SOFTMAX_F32_FAST_SHADER,
+            ),
         ];
         for (index, name, shader) in operators {
             assert_eq!(OPERATOR_SHADER_NAMES[*index], *name);
@@ -12905,6 +13044,98 @@ mod tests {
             "operator=rms_norm device_check exact={} mismatched={mismatched}",
             !software
         );
+    }
+
+    /// The fast tier has to run and to stay close to the CPU reference.
+    ///
+    /// The fast tier is the F32 64-lane tree, so it is **not** bit-exact with
+    /// the CPU's F64 reference -- that is the whole point of having two
+    /// tiers. What it has to satisfy is the contract's quality gate: the
+    /// relative L2 stays far below the limit, so the GPU path remains usable
+    /// where the aligned tier cannot run (a device without `shaderFloat64`).
+    ///
+    /// The bound is the same kind of bound the model contract uses, scaled
+    /// down: the contract allows 0.05 on the logits, this is one reduction
+    /// on one row.
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn rms_norm_fast_tier_stays_close_to_the_cpu() {
+        use super::*;
+        const WIDTH: usize = 2560;
+        const ROWS: usize = 33;
+        let context = Box::leak(Box::new(VulkanContext::new().unwrap()));
+        let layout = ArenaLayout::build_rows(WIDTH, WIDTH, 1, 1, 32, 1, 1, 1, ROWS, 0).unwrap();
+        let input = rms_norm_probe_input(WIDTH, ROWS);
+        let weight: Vec<_> = (0..WIDTH).map(|i| 0.75 + (i % 31) as f32 / 32.0).collect();
+        let mut expected = vec![0.0f32; input.len()];
+        for (row, output) in input
+            .chunks_exact(WIDTH)
+            .zip(expected.chunks_exact_mut(WIDTH))
+        {
+            crate::ops::rms_norm(row, &weight, output, 1e-6);
+        }
+        let buffer = unsafe { context.upload_static(bytemuck::cast_slice(&weight)) }.unwrap();
+        let mut ops =
+            Qwen3Ops::new_with_size_precision(context, layout.total_size(), 2, GpuPrecision::Fast)
+                .unwrap();
+        let binding = ops.bind_buffers(&[buffer]).unwrap();
+        ops.write_f32(layout.x, &input).unwrap();
+        let commands = TokenCommands::begin(context).unwrap();
+        ops.record_rms_norm_rows(
+            &commands,
+            binding,
+            layout.x,
+            layout.normed,
+            WIDTH,
+            1e-6,
+            ROWS,
+            WIDTH,
+            WIDTH,
+        )
+        .unwrap();
+        commands.submit_and_wait().unwrap();
+        let actual = ops.read_f32(layout.normed, input.len()).unwrap();
+        let mut difference = 0.0f64;
+        let mut reference = 0.0f64;
+        for (actual, expected) in actual.iter().zip(&expected) {
+            let delta = f64::from(*actual - *expected);
+            difference += delta * delta;
+            let value = f64::from(*expected);
+            reference += value * value;
+        }
+        let relative_l2 = (difference / reference).sqrt();
+        assert!(
+            relative_l2 <= 1e-3,
+            "the fast tier's rms_norm drifts too far from the CPU: relative_l2={relative_l2:e}"
+        );
+        println!("operator=rms_norm tier=fast relative_l2={relative_l2:e}");
+    }
+
+    /// The tier is resolved from the model's declaration and the device's
+    /// capabilities -- never measured.
+    #[test]
+    fn gpu_precision_resolution_is_a_capability_check() {
+        use super::*;
+        assert_eq!(
+            GpuPrecision::resolve(GpuPrecision::Exact, true),
+            GpuPrecision::Exact
+        );
+        // No `shaderFloat64`: the aligned tier cannot run.
+        assert_eq!(
+            GpuPrecision::resolve(GpuPrecision::Exact, false),
+            GpuPrecision::Fast
+        );
+        // The fast tier never needs the device feature.
+        assert_eq!(
+            GpuPrecision::resolve(GpuPrecision::Fast, true),
+            GpuPrecision::Fast
+        );
+        assert_eq!(
+            GpuPrecision::resolve(GpuPrecision::Fast, false),
+            GpuPrecision::Fast
+        );
+        assert!(GpuPrecision::Exact.needs_float64());
+        assert!(!GpuPrecision::Fast.needs_float64());
     }
 
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
