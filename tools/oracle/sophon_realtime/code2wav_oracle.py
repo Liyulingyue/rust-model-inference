@@ -1,8 +1,8 @@
-"""Independent F32 flow / HiFT Oracle with serialized, shared explicit noise.
+"""Independent Flow / HiFT Oracle with serialized, shared explicit noise.
 
 Pinned official CosyVoice3 modules execute independently decoded component
-GGUFs. HiFT calls its F32 public submodules, avoiding vendored inference's F64
-F0 cast. This validates same-file implementation error, not speech quality.
+GGUFs. HiFT can use an all-F32 reference or the release's F64 F0 predictor.
+This validates same-file implementation error, not speech quality.
 """
 
 from __future__ import annotations
@@ -391,13 +391,14 @@ def flow_reference(model, inputs):
     }
 
 
-def hift_reference(model, inputs):
+def hift_reference(model, inputs, *, f0_precision="f32"):
     import torch
 
     mel = torch.from_numpy(inputs["mel"])[None]
     final = inputs["finalize"]
-    # Intentionally call the F32 module, not inference()'s vendored F64 policy.
-    f0 = model.f0_predictor(mel, finalize=final)
+    # The released inference path computes F0 in F64 before casting back to mel dtype.
+    dtype = torch.float64 if f0_precision == "f64" else mel.dtype
+    f0 = model.f0_predictor.to(dtype=dtype)(mel.to(dtype), finalize=final).to(mel)
     noise = torch.from_numpy(inputs["excitation_noise"])[None]
     if noise.shape != (1, f0.shape[1] * 480, 9):
         raise ValueError("HiFT excitation noise does not match F0 duration")
@@ -520,7 +521,7 @@ def run(args):
     started = time.perf_counter()
     arrays = {
         **flow_reference(models["flow"], inputs),
-        **hift_reference(models["hift"], inputs),
+        **hift_reference(models["hift"], inputs, f0_precision=args.hift_f0_precision),
     }
     elapsed = time.perf_counter() - started
     for name, value in arrays.items():
@@ -528,13 +529,14 @@ def run(args):
             raise ValueError(f"nonfinite reference output: {name}")
         value.astype("<f4", copy=False).tofile(args.output / f"{name}.f32")
     result = {
-        "semantics": "same-GGUF F32 compute; four-step cosine Euler CFG=0; independent F32 HiFT input mel",
+        "semantics": "same-GGUF reference; four-step cosine Euler CFG=0; independent F32 HiFT input mel",
         "seed": args.seed,
         "threads": args.threads,
         "torch": torch.__version__,
         "seconds": elapsed,
         "precision": args.precision,
         "activation": args.activation,
+        "hift_f0_precision": args.hift_f0_precision,
         "activation_projections": {
             name: activation.description for name, activation in activations.items()
         },
@@ -556,7 +558,7 @@ def run(args):
         torch.set_num_threads(args.calibrate_threads)
         repeated = {
             **flow_reference(models["flow"], inputs),
-            **hift_reference(models["hift"], inputs),
+            **hift_reference(models["hift"], inputs, f0_precision=args.hift_f0_precision),
         }
         result["reference_thread_calibration"] = {
             name: comparison(name, repeated[name], values)
@@ -601,6 +603,12 @@ def main():
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--precision", choices=list(GATES), default="f32")
     parser.add_argument("--activation", choices=["f32", "runtime"], default="f32")
+    parser.add_argument(
+        "--hift-f0-precision",
+        choices=["f32", "f64"],
+        default="f32",
+        help="use F64 to reproduce the released HiFT inference F0 predictor",
+    )
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--calibrate-threads", type=int)
     run(parser.parse_args())

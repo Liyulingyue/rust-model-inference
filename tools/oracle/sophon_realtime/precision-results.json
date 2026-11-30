@@ -1678,5 +1678,20 @@
       ["longer", "vulkan", 14, "hift.stage.0", 0.001304625308146082, 0.9999991493718876, 0.00426014015431994, 0.99999093131719, 0.0008598063141107559, 639]
     ],
     "local_artifacts": "target/sophon-31774/extended-code2wav"
+  },
+  "extended_f32_official_f0": {
+    "rust_traces": "extended_f32_follow_up, longer fixture",
+    "reference": "Pinned PyTorch 2.9.1 components with F64 HiFT F0 and cast back to F32",
+    "input_sha256": "0349db235423a7681c30c1bb949375bdcb3b56a88af9f22753bf7ea11cdd99f9",
+    "stage_0_rrmse_with_rust_f0": 1.7753791956513954e-06,
+    "stage_0_rrmse_limit": 0.001,
+    "waveform_rrmse_limit": 0.01,
+    "columns": ["backend", "passed_checkpoints", "stage_0_rrmse", "stage_0_cosine", "waveform_rrmse", "waveform_cosine", "waveform_max_abs"],
+    "rows": [
+      ["cpu", 15, 0.00038024605049228965, 0.9999999277402395, 0.0012410699257730821, 0.9999992302369063, 0.0002493634819984436],
+      ["auto", 15, 0.00037988802584787174, 0.9999999278763082, 0.0012394364264659455, 0.9999992322709795, 0.0002488810569047928],
+      ["vulkan", 15, 0.00037988802584787174, 0.9999999278763082, 0.0012394364264659455, 0.9999992322709795, 0.0002488810569047928]
+    ],
+    "local_artifacts": "target/sophon-32844/official-f0"
   }
 }
