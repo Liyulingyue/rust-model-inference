@@ -226,6 +226,17 @@ compute requested=Auto scope=hy_v3_decoder backend=Cpu reason=no_validated_perfo
 设备路径改为显式 opt-in（`--compute vulkan`）。这样 `auto` 不会悄悄挑一条实测更慢的
 路，而想验证设备路径的人仍然能跑。
 
+**跨产品影响（Hy-SimulMT 音频路径）**：`HySession::new` 是两个 `hy_v3` 产品共用的
+会话入口，这次 Auto→CPU 降级对 **Hy-SimulMT Standard** 同样生效：Standard Auto 的
+解码器原先走 hybrid 线性 offload（`tools/oracle/hy_simulmt/README.md` 记录的三轮
+10/10 ID、6.64% relRMS、1004 次真实 Vulkan 提交），现在同样由会话层退回 CPU 解码器；
+音频塔的 hybrid offload 不变，Interleave 原本就在 `runtime.rs` 里把解码器压在 CPU，
+行为不变。降级理由（batch-1 瘦 GEMM、逐层 host↔device 往返、同机实测更慢）测的
+就是这同一个 `HyDecoder`，对音频解码器同样成立；CPU 参考路径（oracle 对拍所钉住的）
+不受影响，变化仅在 Auto 的设备选择。本 PR 没有重跑音频路径的数值验收，
+`hy_simulmt` 的 Auto 记录是改动前的历史证据，其 README 的 Latest 行 / 行为描述 /
+Scope 段已同步加 2026-11-30 状态注记。
+
 ### 另一个发现：30B 的设备路径被「一次性权重上传」主导
 
 在共享机（load ≈ 50，计时噪声大）上按解码步数拆开 30B-A3B Q4_K_M：
