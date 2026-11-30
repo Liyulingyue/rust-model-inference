@@ -16,6 +16,7 @@ shader_names=(
     q2_k_matmul
     q3_k_matmul
     weight_only_matmul
+    weight_only_matmul_extended
     cached_attention
     q4_0_matmul
     q4_0_matmul_tiled_dp4a

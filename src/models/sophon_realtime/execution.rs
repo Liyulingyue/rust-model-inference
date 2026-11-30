@@ -137,7 +137,9 @@ impl Execution {
         rows: usize,
     ) -> Result<Option<Vec<f32>>, String> {
         #[cfg(feature = "vulkan")]
-        return self.run("sophon_projection", |gpu| gpu.project(binding, input, rows));
+        return self.run("sophon_projection", |gpu| {
+            gpu.project(binding, input, rows, self.weight_only_projections)
+        });
         #[cfg(not(feature = "vulkan"))]
         {
             let _ = (binding, input, rows, self.policy);
@@ -235,6 +237,51 @@ mod tests {
     #[ignore = "requires a hardware Vulkan device"]
     fn packed_flow_projection_keeps_f32_activations_on_vulkan() {
         check_weight_only_projection(Execution::new(ComputePolicy::Vulkan).unwrap());
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan; also run on Lavapipe in CI"]
+    fn packed_flow_projection_retains_the_rounding_residual() {
+        let width = 320;
+        let mut block = [0x88; 18];
+        block[..2].copy_from_slice(&crate::ops::f32_to_f16(1.0).to_le_bytes());
+        block[2] = 0x89;
+        let bytes = block.repeat(width / 32);
+        let weight = Weight::from_quantized(QuantizedTensor::from_bytes(
+            &bytes,
+            crate::GGMLType::Q4_0,
+            width,
+            1,
+        ));
+        let linear = Linear::from_weight(weight, None).unwrap();
+        // Each row accumulates in one lane. The residual matters after
+        // cancellation and when the sum falls just past an F32 midpoint.
+        let half_ulp = f32::EPSILON * 0.5;
+        let large = 33_554_432.0;
+        let terms = [
+            [1.0, half_ulp, half_ulp * half_ulp * 0.5, 0.0, 0.0],
+            [large, 1.0, half_ulp * 0.5, -large, half_ulp - 1.0],
+            [large, 1.0, half_ulp, -large, -0.125 - half_ulp * 0.25],
+        ];
+        let mut input = vec![0.0; terms.len() * width];
+        for (row, terms) in input.chunks_exact_mut(width).zip(terms) {
+            for (lane, term) in row.iter_mut().step_by(64).zip(terms) {
+                *lane = term;
+            }
+        }
+        let output = Execution::new(ComputePolicy::Vulkan)
+            .unwrap()
+            .with_weight_only_projections()
+            .linear(&linear, &ComputePool::new(1), &input, terms.len())
+            .unwrap();
+        assert_eq!(output.len(), terms.len());
+        for (terms, value) in terms.into_iter().zip(output) {
+            let expected: f64 = terms.into_iter().map(f64::from).sum();
+            let rounded = expected as f32;
+            let tolerance = f64::from(rounded.next_up() - rounded) * 0.5;
+            let error = (f64::from(value) - expected).abs();
+            assert!(error <= tolerance, "error {error}, expected {expected}");
+        }
     }
 
     #[test]

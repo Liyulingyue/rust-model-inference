@@ -95,6 +95,8 @@ const Q5_K_MATMUL_COOPERATIVE_SHADER: &[u8] =
 const Q6_K_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/q6_k_matmul.spv");
 const Q2_K_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/q2_k_matmul.spv");
 const WEIGHT_ONLY_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/weight_only_matmul.spv");
+const EXTENDED_WEIGHT_ONLY_MATMUL_SHADER: &[u8] =
+    include_bytes!("../../shaders/bin/weight_only_matmul_extended.spv");
 const CACHED_ATTENTION_SHADER: &[u8] = include_bytes!("../../shaders/bin/cached_attention.spv");
 const Q3_K_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/q3_k_matmul.spv");
 const Q4_K_MATMUL_TILED_DP4A_SHADER: &[u8] =
@@ -1829,6 +1831,14 @@ pub(crate) struct BatchedLinearRuntime {
 }
 
 impl BatchedLinearRuntime {
+    pub(crate) fn extend_weight_only_accumulation(&mut self) -> Result<(), VulkanError> {
+        if self.ops.weight_only_pipeline == WEIGHT_ONLY_MATMUL {
+            self.ops.weight_only_pipeline =
+                self.ops.add_shader(EXTENDED_WEIGHT_ONLY_MATMUL_SHADER)?;
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn validate(
         &self,
@@ -3973,6 +3983,7 @@ pub(crate) struct Qwen3Ops<'a> {
     descriptor_pool: vk::DescriptorPool,
     arena_bindings: OperatorBindings,
     pipelines: Vec<vk::Pipeline>,
+    weight_only_pipeline: usize,
     q8_tiled: bool,
     /// The numeric tier this arena's reduction kernels run in.
     ///
@@ -4252,6 +4263,7 @@ impl<'a> Qwen3Ops<'a> {
             descriptor_pool,
             arena_bindings,
             pipelines,
+            weight_only_pipeline: WEIGHT_ONLY_MATMUL,
             q8_tiled: std::env::var("RUST_GPU_DP4A")
                 .map(|value| value != "0")
                 .unwrap_or(context.supports_integer_dot_product())
@@ -4667,9 +4679,14 @@ impl<'a> Qwen3Ops<'a> {
                 }
             }
         }
+        let shader = if pipeline == WEIGHT_ONLY_MATMUL {
+            self.weight_only_pipeline
+        } else {
+            pipeline
+        };
         unsafe {
             commands.bind(
-                self.pipelines[pipeline],
+                self.pipelines[shader],
                 self.context.pipeline_layout,
                 &[bindings.descriptor_set],
                 bytemuck::cast_slice(push),

@@ -25,6 +25,7 @@ impl Device {
         binding: LinearBinding<'_, '_>,
         input: &[f32],
         rows: usize,
+        extend_accumulation: bool,
     ) -> Result<Vec<f32>, String> {
         let weight = binding.weight;
         if rows == 0
@@ -74,6 +75,11 @@ impl Device {
             .ok_or("projection output overflow")?;
         let mut output = vec![0.0; length];
         let runtime = &mut self.linear.as_mut().unwrap().0;
+        if extend_accumulation && spec.mode == GpuMatmulMode::WeightOnly {
+            runtime
+                .extend_weight_only_accumulation()
+                .map_err(|e| e.to_string())?;
+        }
         for start in (0..rows).step_by(32) {
             let end = (start + 32).min(rows);
             runtime
