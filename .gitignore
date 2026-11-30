@@ -33,3 +33,4 @@ out/
 /tools/oracle/ocria/fixtures/*.f32
 /tools/oracle/ocria/fixtures/*.i64
 /tools/oracle/ocria/layout_fixtures/*/
+/tools/oracle/ocria/fixtures/layout/table.png

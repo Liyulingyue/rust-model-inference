@@ -374,7 +374,7 @@ Numerical checks against the pinned reference:
 | `process_raster` / `ImgInput.canvas` | 4 pages | bytes identical / 0.0 |
 | decode: `avg_link`, `reading_order`, `decode_tables`, `decode_grid`, classes, blocks, the three keep/drop predicates | 213 cases (200 random + 13 synthetic/degenerate) | **2585 checks, 0 failures** |
 | network against ONNX Runtime, per stage | 3 cases (`page`, `clip` with `valid=(0.78,1.0)`, `blank`), gate 1e-4 | `unit_mlp` 9.5e-7, `embed` 9.5e-6, `enc_layer0` 9.5e-6, `enc_layer5` 1.1e-5, `hidden_final` 1.5e-5, `node` 6.7e-6, `pair` 7.6e-6, `cls` 8.1e-6; per-unit and per-pair argmax 8/8 and 64/64 |
-| end to end on `fixtures/layout/table.png` | one ruled 3-column table | 1 table, **4x3 grid, `head_rows [0]`, 10 cells**, matching the reference's Markdown table |
+| end to end on the ruled-table page (`fixtures/layout/make_table.py`) | one ruled 3-column table | 1 table, **4x3 grid, `head_rows [0]`, 10 cells**, matching the reference's Markdown table |
 
 The end-to-end run is the test `layout_finds_the_ruled_table`; the decode and feature
 comparisons were run with throwaway harnesses that compile the pinned reference code beside

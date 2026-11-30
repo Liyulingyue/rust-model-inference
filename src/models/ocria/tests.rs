@@ -771,13 +771,15 @@ fn layout_network_matches_onnx() {
 
 /// Layer 2: the table model finds the ruled table the reference finds.
 ///
-/// `fixtures/layout/table.png` is a 3-column ruled table whose reference
+/// The page is the ruled 3-column table `fixtures/layout/make_table.py`
+/// renders (not committed: regenerate it before this test). Its reference
 /// Markdown (`fixtures/layout/table.reference.md`, recorded with the pinned
 /// LiteParse engine) is four rows with a header row. The assertion is on the
-/// structure — the recognizer reads `2` as `N` on this synthetic page, so the
-/// cell text is checked for the words that are unambiguous, not for equality.
+/// structure — the cell text the recognizer reads depends on the font the
+/// page was rendered with, so the cells are checked for the words that are
+/// unambiguous, not for equality.
 #[test]
-#[ignore = "requires OCRIA_GGUF, OCRIA_LAYOUT and the recorded layout fixture"]
+#[ignore = "requires OCRIA_GGUF, OCRIA_LAYOUT and the ruled-table page (render it with make_table.py)"]
 fn layout_finds_the_ruled_table() {
     let Some((model, _)) = packed_model() else {
         panic!("set OCRIA_GGUF");
@@ -791,7 +793,7 @@ fn layout_finds_the_ruled_table() {
     let model = model.with_layout(source.as_ref()).expect("attach layout");
     assert!(model.has_layout());
 
-    let page = PathBuf::from("tools/oracle/ocria/fixtures/layout/table.png");
+    let page = fixture_dir().join("layout/table.png");
     let image = image::open(&page).unwrap().to_rgb8();
     let read = model
         .run(image.as_raw(), image.width(), image.height())
