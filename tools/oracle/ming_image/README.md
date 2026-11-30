@@ -15,23 +15,27 @@ prompt='小熊 holding a "WELCOME" sign.'
 python tools/oracle/ming_image/reference.py text --oracle "$MING_ORACLE" \
   --model "$MING_MODEL_DIR" --prompt "$prompt" --resolution 1024 --out oracle-text
 python tools/oracle/ming_image/reference.py diffusion --oracle "$MING_ORACLE" \
-  --model "$MING_MODEL_DIR" --condition-dir oracle-text --steps 3 --dtype bf16 \
+  --model "$MING_MODEL_DIR" --condition-dir oracle-text --steps 3 --dtype f32 \
   --out oracle-sample --trace-dit
 
 cargo build --locked --profile release-fast --features parity-trace,vulkan \
   --bin rust-model-inference --bin rust-model-server
 RMI_MING_TRACE_DIR=native-sample target/release-fast/rust-model-inference \
   --model "$MING_MODEL_DIR" --prompt "$prompt" --resolution 1024 --steps 3 \
-  --seed 42 --compute cpu --out native-sample/output.png
+  --noise oracle-sample/initial_noise.f32 --compute cpu --out native-sample/output.png
 
 python tools/oracle/ming_image/compare.py --actual native-sample \
   --text oracle-text --diffusion oracle-sample --dit
 ```
 
-Use `--noise oracle-sample/initial_noise.f32` to isolate the diffusion math
-from Box–Muller floating-point differences. To isolate DiT and decoder math
-from the text model as well, make a reference with `--dtype f32 --steps 1
---trace-dit` and reuse its saved tensors in the ignored contract test:
+The shared initial latent isolates diffusion and decoder math from the seeded
+noise implementation. Use `--seed 42` without `--noise` to compare noise
+generation as well. Pass `--stable-router` to the official text command to
+diagnose the effect of tied experts on text parity.
+
+To isolate DiT and decoder math from text conditioning as well, make a
+reference with `--dtype f32 --steps 1 --trace-dit` and reuse its saved tensors
+in the ignored contract test:
 
 ```sh
 RMI_MING_MODEL="$MING_MODEL_DIR" RMI_MING_ORACLE_TEXT=oracle-text \

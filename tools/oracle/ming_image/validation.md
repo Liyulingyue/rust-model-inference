@@ -56,6 +56,34 @@ corrected. Other review fixes cover directory names with dots in the HTTP
 model ID, validation before weights are loaded, the edit decoder's allocation
 bounds, and tracing raw VAE outputs before clamping.
 
+## Repeat on the replacement Linux session
+
+On 2026-11-30, the replacement instance fetched the pinned 52,881,462,331-byte
+package directly from ModelScope. All 16 weight shards passed their published
+size and SHA-256 checks. The Q8_0 converter reproduced the original GGUF hash
+and its exact 26,947,367,424-byte size.
+
+The fixed lower-index and stock top-k runs used the same official BF16
+text model, prompt, and GPU. Token IDs, M-RoPE positions, input embeddings,
+and layer 1 activations matched. Changing the tie-break alone moved the final
+normalized hidden state by 0.42403 relative RMSE and the direct condition by
+0.09090. The connector output stayed within tolerance at 0.00835. A comparison
+of Rust against the deterministic official text run remains pending.
+
+The stable-router reference generated a 1024 × 1024 RGBA PNG in one and
+three F32 diffusion steps. The stock router reference also generated a
+1024 × 1024 RGBA PNG in three BF16 diffusion steps. The stable-router edit
+text stage ran with a transparent RGBA reference. The first F32 edit attempt
+ran out of shared GPU memory in a 3D convolution. The replacement SSH endpoint
+disconnected during the retry and before a Rust release binary could be run.
+
+The self-review found that Pillow resamples RGBA in premultiplied form. The
+Rust edit preprocessor and output resize now follow that alpha handling.
+A Pillow fixture caught transparent RGB bleeding into the neighboring pixel
+before the fix and passed afterward. On macOS, the reviewed branch had
+1,867 passing library tests against 1,850 on the base. Both runs had the
+same 12 failures in Qwen Drive, NEON block quantization, and RoPE.
+
 ## Coverage
 
 The initial real CLI trace reached text conditioning and DiT on CPU and
@@ -92,12 +120,13 @@ in this checkpoint, so JEV and streaming checks are inapplicable.
 ## Reproduction and gaps
 
 See the [commands](README.md) and [CLI and HTTP usage](../../../docs/develop/MING_IMAGE.md).
-The requested target started closing SSH before key exchange while the Rust
-renders and stable-router Oracle were still live. Their terminal results could
-not be confirmed from the client. Resume on the same host and pin the exact
-build for each result. Run the official stable-router comparison and repeat
-the original router with the same prompt to measure the natural image variance.
+Both designated SSH endpoints closed before key exchange. The original
+session stopped during the Rust renders. The replacement session completed
+the official reference runs above and the Q8_0 export. The isolated DiT and
+VAE test, deterministic Rust text comparison, and Rust PNG results are still
+pending. Compare the stock and stable routers with the same diffusion dtype
+to quantify their effect on the generated image.
 Run native and mixed quantized formats under CPU, Auto, and strict Vulkan
 through both entry points, compare the exact stage ordering and numerical
 gates, and record actual backend counters and same-host performance. The
-reference 1024 × 1024 three-step warm timings are in [performance.json](performance.json).
+reference 1024 × 1024 timings are in [performance.json](performance.json).

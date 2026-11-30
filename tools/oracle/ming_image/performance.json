@@ -20,10 +20,19 @@
       "denoise_s": [39.601, 4.100, 4.099],
       "first_step_includes_reference_encode": true,
       "vae_and_postprocess_s": 1.503
+    },
+    "stable_router_text_to_image_1024_seed42_steps3_f32_repeat": {
+      "text_load_s": 76.771,
+      "text_s": 4.285,
+      "diffusion_load_s": 22.076,
+      "denoise_s": [7.132, 6.626, 5.643],
+      "vae_and_postprocess_s": 1.823,
+      "diffusion_and_postprocess_s": 21.643,
+      "peak_diffusion_vram_bytes": 26380599296
     }
   },
   "rust": {
     "end_to_end": null,
-    "reason": "SSH closed before verification of the running renders"
+    "reason": "The original SSH session closed during the renders and the replacement closed before a release binary could be run"
   }
 }
