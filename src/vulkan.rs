@@ -2433,7 +2433,7 @@ impl From<VulkanError> for String {
 mod tests {
     use super::{
         dispatch_grid, gpu_broken, rank_supported, rejection_reason, DeviceCandidate, GpuBuffer,
-        PipelineVariant, VulkanContext, GPU_BROKEN,
+        PipelineVariant, VulkanContext,
     };
     use ash::vk;
     use std::sync::atomic::Ordering;
@@ -2669,7 +2669,26 @@ mod tests {
 
     #[test]
     fn prebroken_legacy_q8_uses_every_cpu_worker_partition() {
-        GPU_BROKEN.store(false, Ordering::Relaxed);
+        const CHILD: &str = "RMI_PREBROKEN_LEGACY_Q8_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // The breaker is process-wide, including for parallel tests.
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "vulkan::tests::prebroken_legacy_q8_uses_every_cpu_worker_partition",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
         crate::ops::mark_gpu_broken("test pre-broken legacy Q8 state");
         assert!(
             gpu_broken(),
@@ -2696,8 +2715,6 @@ mod tests {
                 2,
             );
         }
-        GPU_BROKEN.store(false, Ordering::Relaxed);
-
         assert_eq!(output, [32.0, 64.0, 96.0, 128.0]);
     }
 
