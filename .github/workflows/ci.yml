@@ -144,6 +144,11 @@ jobs:
       # needs no device.
       - name: GPU precision resolution is a capability check
         run: cargo test --locked --features vulkan --lib vulkan::ops::tests::gpu_precision_resolution_is_a_capability_check
+      # The model contract has two layers: the quality gate (relative L2) and
+      # the alignment layer (reported, not enforced). The gate decides whether
+      # the device path stays usable, so its bounds need a test.
+      - name: Model contract bounds
+        run: cargo test --locked --features vulkan --lib model_contract_tests
       # The aligned tier reproduces the CPU's reduction order, and the probe
       # that checks it lives in the `vk_ops_check` example, which CI only
       # compiles. A software Vulkan device is not bit-exact with the CPU (its
