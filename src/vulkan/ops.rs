@@ -11171,12 +11171,39 @@ fn check_rms_norm_exact_width(
 ) -> Result<(), String> {
     let layout = ArenaLayout::build_rows(WIDTH, WIDTH, 1, 1, 32, 1, 1, 1, ROWS, 0)
         .map_err(|error| error.to_string())?;
+    // 数据幅度跨 ~21 个 binade：这种数据的 f64 和**不可精确表示**，因此两侧的
+    // 归约顺序会给出不同的 f64 和（`order_sensitive_rows` 就是这种行数）。
+    // 原来用的 `[0.5, 1.5)` 幅度数据让 f64 和可精确表示，于是任何归约顺序都给出
+    // 同一个结果 —— 那条检查与顺序无关（空测）。
+    //
+    // 注意：这条检查**不是**归约顺序的守卫。可观测量是 normed 输出，f64 的
+    // 顺序差在 `(sum/n) as f32` 这一步被 f32 舍入吸收（实测 6 万行零翻转），
+    // 所以顺序不同的两侧仍会逐位一致。顺序的守卫在 CPU 侧：
+    // `ops::matmul_tests::sum_sq_f32_matches_the_shared_reduction_order`。
+    // 这条检查的价值是：证明**在 f64 和确实对顺序敏感的数据上**，GPU 与 CPU
+    // 依然逐位一致。
     let input: Vec<_> = (0..WIDTH * ROWS)
         .map(|index| {
-            let bits = 0x3f00_0000 + ((index as u32).wrapping_mul(2654435761) % 0x0400_0000);
-            f32::from_bits(bits) * if index % 3 == 0 { -1.0 } else { 1.0 }
+            let exponent = ((index * 37) % 21) as f32 - 10.0;
+            let sign = if index % 2 == 0 { 1.0 } else { -1.0 };
+            sign * (1.0 + (index as f32 * 0.013).sin().abs()) * 2.0f32.powf(exponent)
         })
         .collect();
+    // 敏感度统计：顺序不同必须给出不同的 f64 和，否则这条检查是空测。
+    let sensitive_rows = input
+        .chunks_exact(WIDTH)
+        .filter(|row| {
+            let sequential: f64 = row.iter().map(|&value| f64::from(value * value)).sum();
+            let shared = crate::ops::sum_sq_f32_reference_order(row);
+            sequential.to_bits() != shared.to_bits()
+        })
+        .count();
+    if sensitive_rows == 0 {
+        return Err(format!(
+            "rms_norm probe data at width={WIDTH} is order-insensitive: the bitwise \
+             check would not test the reduction order"
+        ));
+    }
     let weight: Vec<_> = (0..WIDTH)
         .map(|index| 0.75 + (index % 31) as f32 / 32.0)
         .collect();
@@ -11218,7 +11245,10 @@ fn check_rms_norm_exact_width(
                 expected[index].to_bits()
             )));
         }
-        println!("operator=rms_norm exact_bits=true width={WIDTH} rows={ROWS}");
+        println!(
+            "operator=rms_norm exact_bits=true width={WIDTH} rows={ROWS} \
+             order_sensitive_rows={sensitive_rows}"
+        );
         Ok(())
     })();
     let cleanup = unsafe { context.destroy_completed_buffers(&[buffer]) };
