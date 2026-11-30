@@ -1,0 +1,291 @@
+use super::math::{bf16, floats, round, Attention, Projection};
+use super::{trace, LATENT, LATENT_CHANNELS, TIMESTEPS};
+use crate::compute::linear::{LinearBinding, LinearExecutor};
+use crate::core::tensor::TensorSource;
+use crate::ops::{dot_f32, gelu_erf_inplace, rms_norm_inplace, sum_f32, sum_sq_centered_f32};
+
+pub(super) const WIDTH: usize = 2560;
+const FF: usize = 10240;
+const HEADS: usize = 20;
+const HEAD_DIM: usize = 128;
+const TIME_WIDTH: usize = 512;
+const GRID: usize = LATENT / 2;
+pub(super) const TOKENS: usize = GRID * GRID;
+const PATCH_WIDTH: usize = LATENT_CHANNELS * 4;
+
+struct Block<'a> {
+    q: Projection<'a>,
+    k: Projection<'a>,
+    v: Projection<'a>,
+    attention_out: Projection<'a>,
+    up: Projection<'a>,
+    down: Projection<'a>,
+    query_norm: Vec<f32>,
+    key_norm: Vec<f32>,
+    modulation: Vec<f32>,
+    xattn_bias: Vec<f32>,
+}
+
+pub(super) struct Dit<'a> {
+    input: Projection<'a>,
+    blocks: Vec<Block<'a>>,
+    time: Vec<f32>,
+    out_mod_weights: Vec<f32>,
+    out_mod_bias: Vec<f32>,
+    output: Projection<'a>,
+}
+
+impl<'a> Dit<'a> {
+    pub(super) fn load(source: &'a dyn TensorSource) -> Result<Self, String> {
+        let linear = |name: &str, input, output, bias| {
+            Projection::load(source, name, &[input], output, bias)
+        };
+        let mut blocks = Vec::with_capacity(50);
+        for i in 0..50 {
+            let prefix = format!("visual_transformer_blocks.{i}");
+            let attn = |name| format!("{prefix}.self_attention.{name}");
+            let project = |name| linear(&attn(name), WIDTH as u64, WIDTH, true);
+            blocks.push(Block {
+                q: project("to_query")?,
+                k: project("to_key")?,
+                v: project("to_value")?,
+                attention_out: project("out_layer")?,
+                up: linear(
+                    &format!("{prefix}.feed_forward.in_layer"),
+                    WIDTH as u64,
+                    FF,
+                    false,
+                )?,
+                down: linear(
+                    &format!("{prefix}.feed_forward.out_layer"),
+                    FF as u64,
+                    WIDTH,
+                    false,
+                )?,
+                query_norm: floats(source, &attn("query_norm.weight"), &[HEAD_DIM as u64])?,
+                key_norm: floats(source, &attn("key_norm.weight"), &[HEAD_DIM as u64])?,
+                modulation: floats(
+                    source,
+                    &format!("{prefix}.visual_modulation_table"),
+                    &[(6 * WIDTH) as u64, TIMESTEPS.len() as u64],
+                )?,
+                xattn_bias: floats(
+                    source,
+                    &format!("{prefix}.xattn_bias_table"),
+                    &[WIDTH as u64, TIMESTEPS.len() as u64],
+                )?,
+            });
+        }
+        let mut out_mod_weights = floats(
+            source,
+            "out_layer.modulation.out_layer.weight",
+            &[TIME_WIDTH as u64, (2 * WIDTH) as u64],
+        )?;
+        let mut out_mod_bias = floats(
+            source,
+            "out_layer.modulation.out_layer.bias",
+            &[(2 * WIDTH) as u64],
+        )?;
+        // The final modulation linear runs under BF16 autocast in Diffusers.
+        round(&mut out_mod_weights);
+        round(&mut out_mod_bias);
+        Ok(Self {
+            input: linear(
+                "visual_embeddings.in_layer",
+                PATCH_WIDTH as u64,
+                WIDTH,
+                true,
+            )?,
+            blocks,
+            time: floats(
+                source,
+                "time_embed_table",
+                &[TIME_WIDTH as u64, TIMESTEPS.len() as u64],
+            )?,
+            out_mod_weights,
+            out_mod_bias,
+            output: linear("out_layer.out_layer", WIDTH as u64, PATCH_WIDTH, true)?,
+        })
+    }
+
+    pub(super) fn bindings(&self) -> Vec<LinearBinding<'_, 'a>> {
+        let mut out = vec![self.input.binding(), self.output.binding()];
+        for block in &self.blocks {
+            out.extend(
+                [
+                    &block.q,
+                    &block.k,
+                    &block.v,
+                    &block.attention_out,
+                    &block.up,
+                    &block.down,
+                ]
+                .map(Projection::binding),
+            );
+        }
+        out
+    }
+
+    pub(super) fn forward(
+        &self,
+        latent: &[f32],
+        step: usize,
+        exec: &mut LinearExecutor<'_, 'a>,
+        attention: &mut Attention<'_>,
+    ) -> Result<Vec<f32>, String> {
+        let rope = rotary_table();
+        let mut patches = pack(latent, LATENT);
+        round(&mut patches);
+        trace("dit.patches", None, &[TOKENS, PATCH_WIDTH], &patches);
+        let mut x = self.input.forward(exec, &patches)?;
+        trace("dit.embed", None, &[TOKENS, WIDTH], &x);
+        let mut norm = vec![0.0; x.len()];
+        for (index, block) in self.blocks.iter().enumerate() {
+            let m = &block.modulation[step * 6 * WIDTH..(step + 1) * 6 * WIDTH];
+            modulate(&x, &mut norm, &m[..WIDTH], &m[WIDTH..2 * WIDTH]);
+            let mut q = block.q.forward(exec, &norm)?;
+            let mut k = block.k.forward(exec, &norm)?;
+            let v = block.v.forward(exec, &norm)?;
+            rotate_heads(&mut q, &block.query_norm, &rope);
+            rotate_heads(&mut k, &block.key_norm, &rope);
+            if index == 0 {
+                trace("dit.q", Some(index), &[TOKENS, HEADS, HEAD_DIM], &q);
+            }
+            let attended = attention.run(&q, &k, &v, HEADS, HEAD_DIM)?;
+            drop((q, k, v));
+            let projected = block.attention_out.forward(exec, &attended)?;
+            gated_add(&mut x, &projected, &m[2 * WIDTH..3 * WIDTH]);
+            let bias = &block.xattn_bias[step * WIDTH..(step + 1) * WIDTH];
+            for row in x.chunks_exact_mut(WIDTH) {
+                for (value, &b) in row.iter_mut().zip(bias) {
+                    *value = bf16(*value + b);
+                }
+            }
+            modulate(
+                &x,
+                &mut norm,
+                &m[3 * WIDTH..4 * WIDTH],
+                &m[4 * WIDTH..5 * WIDTH],
+            );
+            let mut hidden = block.up.forward(exec, &norm)?;
+            gelu_erf_inplace(&mut hidden);
+            round(&mut hidden);
+            let projected = block.down.forward(exec, &hidden)?;
+            gated_add(&mut x, &projected, &m[5 * WIDTH..]);
+            if matches!(index, 0 | 24 | 49) {
+                trace("dit.block", Some(index), &[TOKENS, WIDTH], &x);
+            }
+        }
+        let mut time = self.time[step * TIME_WIDTH..(step + 1) * TIME_WIDTH].to_vec();
+        crate::ops::silu_inplace(&mut time);
+        round(&mut time);
+        let modulation: Vec<_> = self
+            .out_mod_weights
+            .chunks_exact(TIME_WIDTH)
+            .zip(&self.out_mod_bias)
+            .map(|(row, &bias)| bf16(dot_f32(row, &time, TIME_WIDTH) + bias))
+            .collect();
+        modulate(&x, &mut norm, &modulation[..WIDTH], &modulation[WIDTH..]);
+        Ok(unpack(&self.output.forward(exec, &norm)?, LATENT))
+    }
+}
+
+fn modulate(input: &[f32], out: &mut [f32], shift: &[f32], scale: &[f32]) {
+    for (x, y) in input.chunks_exact(WIDTH).zip(out.chunks_exact_mut(WIDTH)) {
+        let mean = (sum_f32(x) / WIDTH as f64) as f32;
+        let var = (sum_sq_centered_f32(x, mean) / WIDTH as f64) as f32;
+        let inv = (var + 1e-5).sqrt().recip();
+        for i in 0..WIDTH {
+            y[i] = bf16((x[i] - mean) * inv * (1.0 + scale[i]) + shift[i]);
+        }
+    }
+}
+
+fn gated_add(target: &mut [f32], branch: &[f32], gate: &[f32]) {
+    for (a, b) in target
+        .chunks_exact_mut(WIDTH)
+        .zip(branch.chunks_exact(WIDTH))
+    {
+        for i in 0..WIDTH {
+            a[i] = bf16(a[i] + gate[i] * b[i]);
+        }
+    }
+}
+
+fn rotary_table() -> Vec<[(f32, f32); HEAD_DIM / 2]> {
+    let axes: Vec<[(f32, f32); 24]> = (0..GRID)
+        .map(|position| {
+            std::array::from_fn(|i| {
+                let frequency = (-10000.0f32.ln() * i as f32 / 24.0).exp();
+                (position as f32 * frequency).sin_cos()
+            })
+        })
+        .collect();
+    (0..TOKENS)
+        .map(|token| {
+            let (y, x) = (token / GRID, token % GRID);
+            let mut angles = [(0.0, 1.0); HEAD_DIM / 2];
+            angles[16..40].copy_from_slice(&axes[y]);
+            angles[40..].copy_from_slice(&axes[x]);
+            angles
+        })
+        .collect()
+}
+
+fn rotate_heads(input: &mut [f32], norm: &[f32], rope: &[[(f32, f32); HEAD_DIM / 2]]) {
+    for (token, angles) in input.chunks_exact_mut(WIDTH).zip(rope) {
+        for head in token.chunks_exact_mut(HEAD_DIM) {
+            rms_norm_inplace(head, norm, f32::EPSILON);
+            round(head);
+            for (pair, &(sin, cos)) in head.chunks_exact_mut(2).zip(angles) {
+                let (a, b) = (pair[0], pair[1]);
+                pair[0] = bf16(cos * a - sin * b);
+                pair[1] = bf16(sin * a + cos * b);
+            }
+        }
+    }
+}
+
+fn pack(latent: &[f32], side: usize) -> Vec<f32> {
+    let grid = side / 2;
+    let mut out = vec![0.0; latent.len()];
+    for (token, patch) in out.chunks_exact_mut(PATCH_WIDTH).enumerate() {
+        let (y, x) = (2 * (token / grid), 2 * (token % grid));
+        for (i, value) in patch.iter_mut().enumerate() {
+            let (sub, c) = (i / LATENT_CHANNELS, i % LATENT_CHANNELS);
+            *value = latent[(c * side + y + sub / 2) * side + x + sub % 2];
+        }
+    }
+    out
+}
+
+fn unpack(patches: &[f32], side: usize) -> Vec<f32> {
+    let grid = side / 2;
+    let mut out = vec![0.0; patches.len()];
+    for (token, patch) in patches.chunks_exact(PATCH_WIDTH).enumerate() {
+        let (y, x) = (2 * (token / grid), 2 * (token % grid));
+        for (i, &value) in patch.iter().enumerate() {
+            let (c, sub) = (i / 4, i % 4);
+            out[(c * side + y + sub / 2) * side + x + sub % 2] = value;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedding_and_output_use_different_patch_orders() {
+        let latent: Vec<_> = (0..LATENT_CHANNELS * 16)
+            .map(|index| index as f32)
+            .collect();
+        let patches = pack(&latent, 4);
+        assert_eq!(&patches[..4], &[0.0, 16.0, 32.0, 48.0]);
+        assert_eq!(patches[LATENT_CHANNELS], 1.0);
+        assert_eq!(patches[PATCH_WIDTH], 2.0);
+        let unpacked = unpack(&patches, 4);
+        assert_eq!(&unpacked[..6], &[0.0, 16.0, 2.0, 18.0, 32.0, 48.0]);
+    }
+}

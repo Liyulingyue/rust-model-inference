@@ -15,6 +15,10 @@ pub enum EmbeddingOutput {
 
 #[derive(Debug, Default)]
 pub struct CliOptions {
+    pub image_upscale: bool,
+    pub upscale_factor: Option<usize>,
+    pub creativity: Option<usize>,
+    pub one_step_t: Option<f64>,
     pub image_to_3d: bool,
     pub geometry_mode: Option<String>,
     pub num_gaussians: Option<usize>,

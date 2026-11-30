@@ -1,0 +1,39 @@
+# Kandinsky ImageSR 2.0 validation
+
+Validation host on 2026-11-30 was Linux x86_64 with AMD EPYC 9334 and AMD Radeon Graphics (RADV NAVI31, Mesa 25.2.8). The fixed PyTorch reference ran on the same GPU with ROCm 7.2.4. Model weights and trace blobs were stored on the validation host. See [weights and reproduction](README.md).
+
+## Calibration and review fixes
+
+The first ×2 BF16 run matched bicubic tile preprocessing to `1.79e-7` max abs. VAE encoder stage 0 relative RMSE was `0.00602` on CPU and Vulkan. The error grew to `0.06437` CPU and `0.06590` Vulkan at the encoded latent. The first Vulkan output scored `52.78 dB` PSNR while the three internal stage gates failed.
+
+The oracle's first Conv2d was identical to a BF16 convolution followed by the bias add. Fusing the bias before the BF16 conversion gave a relative RMSE of `0.00318` at that operation. The VAE convolution epilogue now stores the intermediate in BF16 before adding bias, matching the CUDA and ROCm execution order. The projection test covers this rounding boundary. The acceptance gates stay fixed.
+
+Matching the convolution epilogue reduced the Vulkan encoder error to `0.04125`. A probe on the same GroupNorm inputs found `0.00285–0.00304` relative RMSE when the statistics stayed in F32. The BF16 encoder stores the group mean and inverse standard deviation in BF16 before applying the affine transform. A dtype hook confirmed that decoder GroupNorm and SiLU produce F32 under autocast and the decoder convolutions produce BF16. The reviewed implementation preserves these cast points.
+
+The pre-GroupNorm-fix Q8_0 Auto HTTP smoke returned a 314 × 226 PNG at `53.55 dB` against the same-weight reference. It also returned 400 for an unsupported factor and a file URI, 422 for an unknown option, and 404 on the text-to-image route. These results establish the transport and output shape for that build.
+
+## Artifact contract
+
+The BF16 transformer has 707 tensors (654 BF16, 53 F32). The released GGUF declares `general.architecture=kandinsky-imagesr` with 300 Q8_0, 354 F16 and 53 F32 tensors. Example dimensions in GGUF order are `[64, 2560]` for `visual_embeddings.in_layer.weight`, `[2560, 10240]` for each FFN up projection and `[15360, 26]` for each visual modulation table. The separate FLUX.1 VAE has 244 BF16 tensors. There is no tokenizer or JEV path, since this pipeline consumes an image and returns an image.
+
+## Coverage
+
+CPU, Auto, and strict Vulkan are implemented for the format rows below. All rows use BF16 activation boundaries and F32 accumulation. The HTTP and CLI entry points run the same model. Measurements for the reviewed build are recorded as the corresponding real requests finish.
+
+| Transformer | CPU CLI / HTTP | Auto CLI / HTTP | Vulkan CLI / HTTP |
+| --- | --- | --- | --- |
+| Released BF16 safetensors | Pending / Pending | Pending / Pending | Pending / Pending |
+| Released Q8_0 GGUF | Pending / Pending | Pending / Pending | Pending / Pending |
+| Converted F32 GGUF | Pending / Pending | Pending / Pending | Pending / Pending |
+| Converted F16 GGUF | Pending / Pending | Pending / Pending | Pending / Pending |
+| Converted BF16 GGUF | Pending / Pending | Pending / Pending | Pending / Pending |
+| Converted Q8_0 GGUF | Pending / Pending | Pending / Pending | Pending / Pending |
+| Converted Q4_0 GGUF | Pending / Pending | Pending / Pending | Pending / Pending |
+| Converted Q4_1 GGUF | Pending / Pending | Pending / Pending | Pending / Pending |
+| Converted Q4_K GGUF | Pending / Pending | Pending / Pending | Pending / Pending |
+| Converted Q5_K GGUF | Pending / Pending | Pending / Pending | Pending / Pending |
+| Converted Q6_K GGUF | Pending / Pending | Pending / Pending | Pending / Pending |
+
+## Engineering checks
+
+The reviewed macOS arm64 build passed 1,866 library tests with 129 ignored. The Vulkan and parity-trace all-targets check, Rustfmt, and the nine-format converter fixture passed. Cargo retained the same nine binary targets. The new model uses shared linear, attention, activation and reduction operators without editing their implementations. The only existing code paths changed are model registration and mode dispatch.

@@ -1,0 +1,46 @@
+# Kandinsky ImageSR 2.0 oracle
+
+Use the ModelScope Diffusers snapshot at revision `23a9c52e046dfe495a61b5f6807a54b757685949` and its companion GGUF snapshot at `3362fefd99609396082cb72b6262524058d70919`. The reference is Kandinsky ImageSR 1.1.1, source commit `2f1c5b2202d4e8381a6a12e1c5fa1f8601924d20`, with Diffusers 0.41.0. Download the weights on the validation host.
+
+| File | Bytes | SHA-256 |
+| --- | ---: | --- |
+| Diffusers transformer | 7,929,931,224 | `ec04f8d456b197bb0281d0ea7bb263f096d4ba3899233fa5c2ff8aceea8796af` |
+| FLUX.1 VAE | 167,666,902 | `f5b59a26851551b67ae1fe58d32e76486e1e812def4696a4bea97f16604d40a3` |
+| Official Q8_0 GGUF | 4,243,504,000 | `4e56a9da4e37f0114283d2a62bdcf240a7047a3e2252d9fd73568b8f4aff5ac7` |
+| Reference wheel | 21,024 | `a2612f105f81d3eda5b1b1de3550bc2862e07a51309a6ab9e2043339757eb18d` |
+
+The fixed contract has a 16-channel FLUX VAE, 4096 DiT tokens per tile, 50 visual blocks of width 2560 and 20 heads of width 128. There is no tokenizer, KV cache, or scoring interface. The first projection reads patches in spatial-major order and the last emits them in channel-major order. The model uses the VAE posterior mode, latent scale 0.3611, and a single `latent - t * prediction` step with baked text conditioning. Output pixels are truncated only after the overlapped tiles have been blended.
+
+### Acceptance gates
+
+Tile indices, replication, patch permutations, baked row selection and output dimensions are exact. Bicubic and Hann values use absolute tolerance `2e-6`. For finite stage arrays, use relative RMSE at most `0.025` at VAE encode, `0.06` at the DiT prediction, and `0.04` at the corrected latent. Compare decoded RGB images at PSNR ≥ 32 dB, including the seam when a fixture takes more than one tile. Use the same gates for each storage format against that format's reference. Report its change from BF16 separately. These bands allow BF16 rounding at cut points, different dot-product reductions and clamping to 8-bit output. CLI and HTTP on the same backend and weights must decode to identical RGB bytes for the same input.
+
+### Reproduce
+
+Install the reference wheel and Diffusers in a local virtual environment with a ROCm or CUDA PyTorch. The scripts below use the published reference without changing its inference operators. Set `bundle` to the Diffusers snapshot directory and `tool` to `tools/oracle/kandinsky-imagesr`.
+
+```sh
+tool=tools/oracle/kandinsky-imagesr
+bundle=models/Kandinsky-ImageSR-2.0
+oracle=target/imagesr-reference
+native=target/imagesr-native
+mkdir -p "$native"
+python "$tool/reference.py" --bundle "$bundle" --scale 2 --out "$oracle" --trace
+cargo build --locked --profile release-fast --features vulkan,parity-trace \
+  --bin rust-model-inference --bin rust-model-server
+RMI_COMPUTE_TRACE=1 RMI_PARITY_TRACE="$PWD/$native/trace.jsonl" \
+  target/release-fast/rust-model-inference --image-upscale --model "$bundle" \
+  --image "$oracle/input.png" --out "$native/cli.png" --upscale-factor 2 \
+  --threads 8 --compute vulkan
+python "$tool/compare.py" --oracle "$oracle" --png "$native/cli.png" \
+  --trace "$native/trace.jsonl" --scale 2
+```
+
+For the published quantized checkpoint, pass `--gguf <file>` to `reference.py` and `--model <file> --vae "$bundle/vae"` to Rust. For HTTP, start `rust-model-server` on localhost with the same weights, policy and thread count, then run the probe.
+
+```sh
+python "$tool/probe_http.py" --image "$oracle/input.png" --scale 2 \
+  --cli-png "$native/cli.png" --out "$native/http.png"
+```
+
+Use `--scale 1` to reproduce the lossless tile extraction check and `--scale 4` for two overlapped tiles on the 257 × 113 fixture. The [validation matrix](validation.md) records which real-weight runs were exercised.

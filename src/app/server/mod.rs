@@ -8,6 +8,7 @@ mod encoding;
 mod forecast;
 mod geometry;
 mod image_generation;
+mod image_upscale;
 mod page_ocr;
 mod prediction;
 mod rerank;
@@ -87,6 +88,7 @@ fn hy_transcription_task<T: Send + 'static>(
 enum Backend {
     Text(TextBackend),
     Pjit(image_generation::PjitBackend),
+    ImageUpscale(Arc<crate::models::diffusion::kandinsky_imagesr::Model>),
     Video(video_generation::VideoBackend),
     /// The text-to-image diffusion models: Z-Image and ERNIE-Image. They
     /// share the image-generation route with P-JiT and differ only in the
@@ -149,6 +151,7 @@ impl Backend {
             Self::Timestral(_) => "timestral",
             Self::Ocria(_) => "ocria",
             Self::Idol(_) => "idol",
+            Self::ImageUpscale(_) => "image-upscale",
             Self::Decision(_) => "decision",
         }
     }
@@ -1183,6 +1186,11 @@ fn build_backend(
     options: &CliOptions,
     auk_source: Option<Arc<dyn TensorSource>>,
 ) -> Result<Arc<Backend>, String> {
+    if options.image_upscale {
+        return Ok(Arc::new(Backend::ImageUpscale(Arc::new(
+            crate::app::image_upscale::load(options)?,
+        ))));
+    }
     if crate::app::geometry::selected(options) {
         return Ok(Arc::new(Backend::Idol(IdolBackend {
             model: Arc::new(crate::app::geometry::load(options)?),
@@ -2143,6 +2151,7 @@ pub fn run_server() {
         .any(|argument| argument == "--help" || argument == "-h")
     {
         println!("{USAGE}");
+        println!("\nImage super-resolution: --image-upscale --model <ImageSR directory|GGUF> [--vae <VAE directory>] serves POST /v1/images/upscale with an inline base64 image");
         return;
     }
 
@@ -2240,7 +2249,12 @@ pub fn run_server() {
         crate::format::ggufrs::open_model_source(&options.model, ComponentRole::Llm)
             .ok()
             .is_some_and(|source| diffusion::DiffusionKind::detect(source.as_ref()).is_some());
-    if video_invocation {
+    if options.image_upscale {
+        if let Err(error) = crate::app::image_upscale::validate(&options) {
+            eprintln!("{error}");
+            std::process::exit(2);
+        }
+    } else if video_invocation {
         if let Err(error) = crate::app::video_generation::options(&options, true) {
             eprintln!("{error}");
             std::process::exit(2);
@@ -2341,6 +2355,12 @@ pub fn run_server() {
         Backend::Pjit(_) | Backend::Diffusion(_) => {
             router.route("/v1/images/generations", post(image_generation::generate))
         }
+        Backend::ImageUpscale(_) => router.route(
+            "/v1/images/upscale",
+            post(image_upscale::upscale).layer(DefaultBodyLimit::max(
+                crate::app::image_upscale::IMAGE_BYTES * 4 / 3 + 4096,
+            )),
+        ),
         Backend::WeVisOne(_) => router.merge(api::routes()).route(
             "/v1/prediction",
             post(prediction::prediction).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
