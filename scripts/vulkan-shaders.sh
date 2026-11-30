@@ -35,11 +35,13 @@ shader_names=(
     f32_matmul
     mlx_affine_matmul
     rms_norm
+    rms_norm_exact
     qk_norm_rope
     qk_norm_rope_interleaved
     kv_write
     attention_scores
     softmax
+    softmax_exact
     attention_values
     attention_values_f32
     timestral
@@ -78,6 +80,7 @@ shader_names=(
     attention_scores_f32
     attention_values_f32_kv
     softmax_f32
+    softmax_f32_exact
     nemotron_h_ssm_conv
     nemotron_h_ssm_dt
     nemotron_h_ssm_scan

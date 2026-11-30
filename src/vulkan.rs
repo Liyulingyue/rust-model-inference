@@ -538,6 +538,14 @@ impl VulkanContext {
         self.shader_float16
     }
 
+    /// Whether the device can run the aligned (F64) kernels.
+    ///
+    /// The aligned tier transcribes the CPU's F64 reductions, so it needs
+    /// `shaderFloat64`. Devices without it run the fast (F32) tier instead.
+    pub(crate) fn supports_shader_float64(&self) -> bool {
+        self.shader_float64
+    }
+
     pub(crate) fn validate_qwen3_core_contract(&self) -> Result<(), String> {
         self.qwen3_core_contract
             .get_or_init(|| ops::check_qwen3_core_contract(self))
