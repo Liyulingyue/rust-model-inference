@@ -720,5 +720,19 @@
     "threads": 4,
     "scope": "Connected short speech CLI elapsed time including load, and separate independent Talker teacher-forced forward/schedule time",
     "evidence": "precision-results.json: talker_speech_k_follow_up"
+  },
+  "radv_32844_speech_q8_0": {
+    "host": "AMD EPYC 9334 / RADV NAVI31, Mesa 25.2.8",
+    "source_commit": "4bb407da0d4c3feef02f07a7fde349fb8966a34d",
+    "profile": "release-fast with LTO and debug info disabled",
+    "fixture": "Q8_0 Talker and code2wav, brand_zh, 18 speech tokens, 17280 samples, four threads",
+    "wall_seconds": {
+      "cpu": 139.631,
+      "auto": 71.193,
+      "vulkan": 65.358,
+      "vulkan_repeat": 57.289
+    },
+    "scope": "Measured CLI wall time includes startup. Same-host independent end-to-end timing uncollected. Q8_0 Vulkan connected waveform gate failed.",
+    "evidence": "vulkan-repair-results.json: radv_32844"
   }
 }

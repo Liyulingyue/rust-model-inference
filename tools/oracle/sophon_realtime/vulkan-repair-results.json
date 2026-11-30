@@ -1592,5 +1592,74 @@
     "First Qwen3.5 driver used unsupported --seed; no inference occurred; corrected r2 runs pass.",
     "Superseded component driver stopped; accepted records are the complete 81-case repair-final run.",
     "Desktop update interrupted diagnostic Flow tracing; bounded first-attention capture explicitly stopped after complete arrays, not counted as end-to-end pass."
-  ]
+  ],
+  "radv_32844": {
+    "source_commit": "4bb407da0d4c3feef02f07a7fde349fb8966a34d",
+    "cpu": "AMD EPYC 9334",
+    "gpu": "AMD Radeon Graphics (RADV NAVI31), Mesa 25.2.8",
+    "profile": "release-fast, LTO disabled, debug info disabled",
+    "features": [
+      "vulkan",
+      "parity-trace"
+    ],
+    "binary_sha256": {
+      "rust-model-inference": "bcd94e3826e1a9e72f891a2c022d409d388e03aa4b83f226cc40d4627d4dba30",
+      "rust-model-server": "f962f7dda03b18bef7b8daad6a488f2d1e7fc82d44dcf3dcdff14c91373f81b6",
+      "sophon_logits_probe": "86e55b7106759e53c35c96d3943326d0fbc89ac5344d6390422b60a2fa62f73b"
+    },
+    "download": {
+      "revision": "990d6a74bbf15c1765a6f7736fa839f423fd5b59",
+      "verified_files": 57,
+      "verified_bytes": 40332620227,
+      "manifest_sha256": "08c299bb9e518d5520cf63c0c0c7126773992df94c3dbb7fc428ea10e9d7a4e5"
+    },
+    "request": {
+      "text": "你好。",
+      "voice": "brand_zh",
+      "seed": 0,
+      "temperature": 0,
+      "max_tokens": 18,
+      "threads": 4,
+      "speech_tokens": 18,
+      "samples": 17280,
+      "terminated": false
+    },
+    "q8_0_waveform_gate": {
+      "max_relative_rmse": 0.01,
+      "min_cosine": 0.9999,
+      "max_absolute_error": 0.01
+    },
+    "q8_0_columns": ["policy", "wall_seconds", "vulkan_component_events", "wav_sha256"],
+    "q8_0": [
+      ["cpu", 139.631, 0, "ab83bd539f870f185f17e9a55ea3b07d6a7ba0bb6e7fe80524bba5942b4f84c3"],
+      ["vulkan", 65.358, 824, "f4c4e71a2035e8bfc3b46e34b89bbbf76ac771dcd2550289ab7027eae22604ea"],
+      ["auto", 71.193, 824, "f4c4e71a2035e8bfc3b46e34b89bbbf76ac771dcd2550289ab7027eae22604ea"],
+      ["vulkan-repeat", 57.289, 824, "f4c4e71a2035e8bfc3b46e34b89bbbf76ac771dcd2550289ab7027eae22604ea"]
+    ],
+    "q8_0_sampled_ids_equal": true,
+    "q8_0_float_checkpoint_rrmse": {
+      "sophon.flow.mu": 0.0,
+      "sophon.flow.cond": 0.0,
+      "sophon.flow.velocity.0": 3.7103465899639436e-06,
+      "sophon.flow.mel": 2.9627264368370788e-05,
+      "sophon.hift.f0": 0.00020654504969605872,
+      "sophon.hift.stage.0": 0.003324382202435189,
+      "sophon.hift.stage.1": 0.0064145192047470505,
+      "sophon.hift.waveform": 0.01041830075814682
+    },
+    "q8_0_f0_diagnostic": {
+      "rust_cpu_vs_independent_f64_at_cpu_mel_rrmse": 2.3688818088726263e-07,
+      "rust_vulkan_vs_independent_f64_at_vulkan_mel_rrmse": 4.504621528548384e-07,
+      "independent_f64_between_cpu_and_vulkan_mels_rrmse": 0.00020631091728722837
+    },
+    "validation_limit": "SSH closed after the Q8_0 CLI repeatability results were retrieved. F32 had completed CPU and strict Vulkan inference; comparison metrics, Q4_0 Thinker and HTTP results were uncollected.",
+    "local_receipts": "target/sophon-32844/receipts",
+    "q8_0_device_cpu_waveform": {
+      "max_abs": 0.003143310546875,
+      "rmse": 0.0003094706491348384,
+      "relative_rmse": 0.010421963352256387,
+      "cosine": 0.9999456937817942,
+      "pass": false
+    }
+  }
 }

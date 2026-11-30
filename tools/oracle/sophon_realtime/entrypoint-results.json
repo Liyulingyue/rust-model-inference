@@ -3504,5 +3504,51 @@
     },
     "scope": "Functional entrypoint comparison only: Q6_K thinker + F32 audio, CPU/F32 KV; not an all-Q6 component setup or numerical Oracle/GPU acceptance. Synthetic 250ms 440Hz tone checks protocol and deterministic probability equality, not transcription/speech quality.",
     "source_matches_local_checkout_and_remote_after_run": true
+  },
+  "q4_0_image_template_alignment": {
+    "source_commit": "4bb407da0d4c3feef02f07a7fde349fb8966a34d",
+    "host": "Apple M3 Max / MoltenVK",
+    "profile": "release-fast / vulkan,parity-trace / 4 threads",
+    "auto_override": "RMI_GPU_PRECISION=fast",
+    "binary_sha256": {
+      "rust-model-inference": "a64d2dc7bc22cbd0016f545c65dc106fbd234b3756227ef83acf67d2dcb0628e",
+      "rust-model-server": "491dbf5d4af772f63529c24b69fd69e2dc98baec168840027dfef21b796a8480"
+    },
+    "model": {
+      "thinker_q4_0_sha256": "7149d9db0dc60aaecdf41152f8b882e7a4f72af1ee8d575486e45f7fae7b4bac",
+      "kv": "F16",
+      "vision_f32_sha256": "38c73644e80b490e5d2ab1669cb0202d97f570f14f9bd8d70166145f411400a0"
+    },
+    "image_sha256": "becf0cf30d6978325d9ccdea315923e2dbbf7e591c2857b92b5f82e41957bb98",
+    "prompt": "Describe this image in one short sentence.",
+    "effective_prompt_tokens": 82,
+    "cpu_prompt_ids_match": "CLI, HTTP and Transformers reference match exactly. See thinker-results.json: q4_0_image_follow_up.reference.prompt_ids",
+    "generation": {
+      "max_tokens": 3,
+      "temperature": 0,
+      "context": 256
+    },
+    "jev": {
+      "context": "Answer from the image.",
+      "question": "What color is the square?",
+      "options": [
+        "Red",
+        "Blue"
+      ],
+      "group": "color",
+      "mode": "block_choice"
+    },
+    "checks": [
+      "CLI, HTTP batch and SSE text match each other",
+      "Single and grouped JEV match between CLI and HTTP at 1e-7",
+      "HTTP returns 400 before SSE when expanded context needs 257 tokens"
+    ],
+    "columns": ["backend", "chat_text", "single_choice", "single_cli_http_max_abs", "grouped_choice", "grouped_cli_http_max_abs", "single_probability_a", "grouped_probability_a", "vulkan_resident_trace_counts"],
+    "rows": [
+      ["cpu", "A solid,", "A", 0.0, "A", 0.0, 0.9999735355377197, 0.999972939491272, {"chat.log": 0, "single.log": 0, "grouped.log": 0, "server.log": 0}],
+      ["auto", "A solid,", "A", 0.0, "A", 0.0, 0.9999735355377197, 0.9999728202819824, {"chat.log": 4, "single.log": 3, "grouped.log": 3, "server.log": 14}],
+      ["vulkan", "A solid,", "A", 0.0, "A", 0.0, 0.9999735355377197, 0.9999728202819824, {"chat.log": 4, "single.log": 3, "grouped.log": 3, "server.log": 14}]
+    ],
+    "local_artifacts": "target/sophon-31856/image-entrypoints"
   }
 }
