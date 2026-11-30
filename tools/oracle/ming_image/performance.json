@@ -33,6 +33,6 @@
   },
   "rust": {
     "end_to_end": null,
-    "reason": "The original SSH session closed during the renders and the replacement closed before a release binary could be run"
+    "reason": "The latest session started release-fast CPU and strict Vulkan renders, then lost SSH access before completed render timings were collected"
   }
 }

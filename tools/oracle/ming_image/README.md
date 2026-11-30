@@ -13,7 +13,8 @@ model placement at the text/DiT boundary so the whole checkpoint fits on one
 ```sh
 prompt='小熊 holding a "WELCOME" sign.'
 python tools/oracle/ming_image/reference.py text --oracle "$MING_ORACLE" \
-  --model "$MING_MODEL_DIR" --prompt "$prompt" --resolution 1024 --out oracle-text
+  --model "$MING_MODEL_DIR" --prompt "$prompt" --resolution 1024 \
+  --stable-router --out oracle-text
 python tools/oracle/ming_image/reference.py diffusion --oracle "$MING_ORACLE" \
   --model "$MING_MODEL_DIR" --condition-dir oracle-text --steps 3 --dtype f32 \
   --out oracle-sample --trace-dit
@@ -30,8 +31,9 @@ python tools/oracle/ming_image/compare.py --actual native-sample \
 
 The shared initial latent isolates diffusion and decoder math from the seeded
 noise implementation. Use `--seed 42` without `--noise` to compare noise
-generation as well. Pass `--stable-router` to the official text command to
-diagnose the effect of tied experts on text parity.
+generation as well. The command above fixes ties by expert index for the
+cross-runtime comparison. Repeat the official text stage without
+`--stable-router` to measure the effect of stock routing.
 
 To isolate DiT and decoder math from text conditioning as well, make a
 reference with `--dtype f32 --steps 1 --trace-dit` and reuse its saved tensors

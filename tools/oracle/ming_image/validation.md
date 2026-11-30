@@ -98,11 +98,21 @@ still need a run with the fix.
 On the next Linux session, a same-host probe against the pinned PyTorch
 confirmed the seeded-noise error came from the Box–Muller angle. ATen's
 AVX2 kernel rounds the `2π` constant to F32 before multiplying. The generic
-kernel rounds after multiplication. The scalar diagnostic with the AVX2
-angle had maximum absolute error `4.7684e-7` on four full latent arrays,
-against the unchanged `1e-6` gate. Ming now chooses the matching angle
-with its existing Rust RNG. Its tolerance fixture covers the default and
-AVX2 forms. The Rust CLI and HTTP renders remain separate runtime gates.
+kernel rounds after multiplication. The updated Rust RNG passed the
+unchanged `1e-6` gate on four complete latent arrays, with maximum absolute
+error `4.7684e-7`. Its tolerance fixture covers the default and AVX2 forms.
+The Rust CLI and HTTP renders remain separate runtime gates.
+
+The same host built both release-fast binaries from `9e7ec46f0` with Vulkan
+and parity tracing enabled. At the last log snapshot, one-step CPU and
+strict Vulkan renders had started with the original checkpoint. Vulkan
+identified RADV NAVI31 and completed warmup. The HTTP run was queued behind
+the CPU render. The SSH tunnel closed before a completed PNG, generation
+submission count, or Q4_K export hash could be collected.
+
+The macOS library run for `9e7ec46f0` reported 1,869 passing tests against
+1,850 at the base. The same 12 tests failed in both runs. Rustfmt, x86
+dispatch regressions, and the Vulkan build and shader checks passed in CI.
 
 ## Coverage
 
@@ -140,12 +150,10 @@ in this checkpoint, so JEV and streaming checks are inapplicable.
 ## Reproduction and gaps
 
 See the [commands](README.md) and [CLI and HTTP usage](../../../docs/develop/MING_IMAGE.md).
-Both designated SSH endpoints closed before key exchange. The original
-session stopped during the Rust renders. The replacement session completed
-the official reference runs above and the Q8_0 export. The isolated DiT and
-VAE test, deterministic Rust text comparison, and Rust PNG results are still
-pending. Compare the stock and stable routers with the same diffusion dtype
-to quantify their effect on the generated image.
+The designated SSH tunnels closed before key exchange during follow-up.
+The isolated DiT and VAE test, deterministic Rust text comparison, and Rust
+PNG results remain pending. Compare the stock and stable routers with the
+same diffusion dtype to quantify their effect on the generated image.
 Run native and mixed quantized formats under CPU, Auto, and strict Vulkan
 through both entry points, compare the exact stage ordering and numerical
 gates, and record actual backend counters and same-host performance. The
