@@ -5,11 +5,14 @@ Recorded from the pinned `tablenet.onnx` with ONNX Runtime, for the Rust port in
 the shape, dtype, byte count, sha256 and where the value comes from, plus the
 graph's SHA256 and its `liteparse.tablenet` config.
 
-**Size budget: 2.4 MB for all three cases, committed.** The page raster is stored as
-8-bit ink (1 MB per case, the one blob worth its size) and the three big
-intermediates are opt-in, because everything here is regenerable from the pinned
-graph in seconds. If this set ever grows past ~3 MB, something that should be
-opt-in has been committed.
+**The blobs are not committed; only this README, `make_fixtures.py` and
+`manifest.json` (the index of shapes and digests) are.** Everything here is
+regenerable from the pinned graph in seconds, byte-identically — the page is
+synthetic and the recording is deterministic — so `.gitignore` keeps the blobs
+out of the tree. Run `make_fixtures.py <model_dir> <out_dir>` into this
+directory (or anywhere, and point `OCRIA_LAYOUT_FIXTURES` at it) before the
+oracle test. The page raster is stored as 8-bit ink (1 MB per case, the one
+blob worth its size) and the three big intermediates stay opt-in.
 
 Three cases, one synthetic ruled table (N = 8 units, 2 columns x 4 rows, 1024²
 canvas):

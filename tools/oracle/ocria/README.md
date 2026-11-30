@@ -118,6 +118,24 @@ cargo test --locked --profile release-fast --lib models::ocria::tests \
   -- --ignored --nocapture
 ```
 
+The two tensor fixture sets are not committed — only their generators and
+`manifest.json` indexes are (the same policy as `unlimited_ocr`'s fixtures):
+regenerate them from the pinned release first. The layout set comes back
+byte-identically; `trace.py`'s graph outputs can drift at the 1e-6 level on
+another machine (ONNX Runtime's GEMM reduction order), well inside the gates.
+
+```sh
+python -m tools.oracle.ocria.trace models/OCRia-nano-1 tools/oracle/ocria/fixtures
+python tools/oracle/ocria/layout_fixtures/make_fixtures.py \
+  models/OCRia-nano-1 tools/oracle/ocria/layout_fixtures
+```
+
+`OCRIA_LAYOUT_FIXTURES` points the layout network test at a regenerated set in
+another location, the way `OCRIA_FIXTURES` does for `fixtures/`. The page
+fixtures below are committed: they are the matched pair of page and oracle
+answer, and a re-render with a different font changes the glyphs and so the
+answer.
+
 The page images are rendered by `make_pages.py` and are byte-identical when
 regenerated; the oracle JSON next to each was recorded with a small example
 added to a temporary copy of the pinned LiteParse checkout (`ocria_dump.rs`),

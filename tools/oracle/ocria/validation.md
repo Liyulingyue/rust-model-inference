@@ -181,7 +181,7 @@ pipeline is affected.
 ## 7. Rust parity against these fixtures
 
 `src/models/ocria/tests.rs` (the `nets` teammate) reads this fixture set and compares
-the crate's own operators against it. Measured on the committed files, 1064
+the crate's own operators against it. Measured on the recorded fixture set, 1064
 recognizer timesteps over four groups and four widths:
 
 | comparison | result |
@@ -245,7 +245,7 @@ hundredths, while the page mean stays within 2.0e-3).
 identical on all three pages; worst line confidence delta 6.96e-2, page means 0.986791 /
 0.986888 / 0.985523. The quantized file's per-graph drift against the F32 file is measured
 by `q8_0_weights_stay_within_the_measured_quantization_bounds`, which asserts the drift the
-committed fixtures measure: detector `prob` max abs 1.85e-2 (gate 3e-2), router logits
+recorded fixtures measure: detector `prob` max abs 1.85e-2 (gate 3e-2), router logits
 6.08e-2 (gate 1e-1), recognizer `ids` 16/1064 timesteps = 1.5 % (gate 5 %) and a per-timestep
 `conf` delta of 2.08e-1 (gate 3e-1, a sanity bound: a timestep's softmax maximum moves a lot
 when two classes are nearly tied, while `ids` is what reaches the text). The F32 fixture gates
@@ -322,7 +322,7 @@ hundredths, while the page mean stays within 2.0e-3).
 identical on all three pages; worst line confidence delta 6.96e-2, page means 0.986791 /
 0.986888 / 0.985523. The quantized file's per-graph drift against the F32 file is measured
 by `q8_0_weights_stay_within_the_measured_quantization_bounds`, which asserts the drift the
-committed fixtures measure: detector `prob` max abs 1.85e-2 (gate 3e-2), router logits
+recorded fixtures measure: detector `prob` max abs 1.85e-2 (gate 3e-2), router logits
 6.08e-2 (gate 1e-1), recognizer `ids` 16/1064 timesteps = 1.5 % (gate 5 %) and a per-timestep
 `conf` delta of 2.08e-1 (gate 3e-1, a sanity bound: a timestep's softmax maximum moves a lot
 when two classes are nearly tied, while `ids` is what reaches the text). The F32 fixture gates
@@ -378,13 +378,13 @@ Numerical checks against the pinned reference:
 
 The end-to-end run is the test `layout_finds_the_ruled_table`; the decode and feature
 comparisons were run with throwaway harnesses that compile the pinned reference code beside
-ours (not checked in — the committed evidence is the fixture below).
+ours (not checked in — the evidence is the recorded fixture set below).
 
 `layout_fixtures/` (2.27 MB) holds two pages' graph inputs, the three outputs and eleven
 intermediates recorded from the pinned graph, so a network change can be localised to a stage
 (`embed` → `enc_layer0` → `enc_layer5` → `hidden_final` → logits, with `grid`, `unit_samples`
-and `unit_mlp` on the image side). The raster is committed as 8-bit ink plus the exact
-`ink/255` decode, which keeps the set inside its budget; `--with-intermediates` regenerates
+and `unit_mlp` on the image side). The raster is stored as 8-bit ink plus the exact
+`ink/255` decode, which keeps the set small; `--with-intermediates` regenerates
 the three large tensors.
 
 ### The one bug the fixtures caught

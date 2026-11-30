@@ -5,7 +5,10 @@
 //! pieces that need no weights.
 //!
 //! The parity tests need a packed GGUF and the fixtures `tools/oracle/ocria`
-//! records, so they are `#[ignore]`d. Run them with
+//! records, so they are `#[ignore]`d. The tensor fixtures are not committed:
+//! `python -m tools.oracle.ocria.trace` and
+//! `layout_fixtures/make_fixtures.py` regenerate them from the pinned release
+//! first. Run them with
 //!
 //! ```sh
 //! OCRIA_GGUF=models/OCRia-nano-1/ocria-f32.gguf \
@@ -509,7 +512,7 @@ fn page_read_matches_liteparse() {
 ///
 /// The F32 gates above are not applied here: 85 of the 342 tensors are stored
 /// in 8-bit blocks, so the numbers move. The gates below are the drift measured
-/// on the committed fixtures plus headroom (see `tools/oracle/ocria/validation.md`):
+/// on the recorded fixtures plus headroom (see `tools/oracle/ocria/validation.md`):
 /// detector 1.85e-2, router logits 6.08e-2, 16 of 1064 recognizer timesteps
 /// (1.5 %) and a 0.208 per-timestep confidence delta. The confidence gate is a
 /// sanity bound rather than a precision claim -- a timestep's softmax maximum
@@ -603,15 +606,17 @@ fn q8_0_weights_stay_within_the_measured_quantization_bounds() {
     );
 }
 
-/// Layer 2: the network against ONNX Runtime, on the committed fixtures.
+/// Layer 2: the network against ONNX Runtime, on the recorded fixtures.
 ///
 /// `tools/oracle/ocria/layout_fixtures` holds two pages' graph inputs, three
-/// outputs and eleven intermediates, recorded from the pinned graph. The gate is
+/// outputs and eleven intermediates, recorded from the pinned graph (not
+/// committed: `layout_fixtures/make_fixtures.py` regenerates the set
+/// byte-identically). The gate is
 /// 1e-4 on the logits: the transformer runs six layers of f32 matmuls in a
 /// different reduction order than ONNX Runtime, and the fixtures were recorded
 /// with that in mind.
 #[test]
-#[ignore = "requires OCRIA_LAYOUT and the committed layout fixtures"]
+#[ignore = "requires OCRIA_LAYOUT and the recorded layout fixtures (regenerate with make_fixtures.py)"]
 fn layout_network_matches_onnx() {
     let layout_path = std::env::var_os("OCRIA_LAYOUT").expect("set OCRIA_LAYOUT");
     let source = crate::format::ggufrs::open_model_source(
@@ -621,7 +626,9 @@ fn layout_network_matches_onnx() {
     .expect("open the layout GGUF");
     let model = layout::LayoutNet::from_source(source.as_ref()).expect("load layout");
 
-    let root = PathBuf::from("tools/oracle/ocria/layout_fixtures");
+    let root = std::env::var_os("OCRIA_LAYOUT_FIXTURES")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("tools/oracle/ocria/layout_fixtures"));
     let manifest: serde_json::Value =
         serde_json::from_slice(&std::fs::read(root.join("manifest.json")).unwrap()).unwrap();
     let blob = |case: &serde_json::Value, name: &str| -> (Vec<usize>, PathBuf) {
