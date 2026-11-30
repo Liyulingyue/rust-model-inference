@@ -45,6 +45,7 @@ mod quantized_tensor;
 mod trait_;
 #[cfg(feature = "vulkan")]
 pub(crate) mod vulkan;
+mod weight_only;
 
 /// Whether `RMI_F32_ACTIVATIONS` asks for f32 (unquantised) activations.
 ///
