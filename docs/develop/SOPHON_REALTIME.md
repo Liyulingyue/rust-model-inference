@@ -119,3 +119,5 @@ RADV 的历史 Q8_0 Auto 与两次严格 Vulkan 输出同一 WAV，和 CPU 对�
 Q4_0 thinker 配 F16 KV 和 lossless F32 视觉组件的图像聊天已通过 CPU、Auto 和严格 Vulkan 验证。CLI、HTTP 非流式和 SSE 输出一致，各策略内的单项与分组 JEV 概率也一致。CPU 下两条入口的 82 个 prompt token ID 与 Transformers 参考完全一致。[图像入口验证](../../tools/oracle/sophon_realtime/validation.md#2026-12-01-image-chat-template-and-http-preflight)
 
 图像 CLI 与 HTTP 共用推理时的 KV 和上下文限制。Q4_0 图像请求使用 F32 KV 时，CPU 和 Auto 均走 CPU 解码，三步 logits 与独立参考的最大 rRMSE 为 `2.56e-5`。严格 Vulkan 要求 F16 KV。[F32 KV 图像验证](../../tools/oracle/sophon_realtime/validation.md#2026-12-01-q4_0-image-cli-context-and-f32-kv)
+
+串行语音转语音可用 `--tts-model`、`--tts-mmproj` 和 `--voice` 指定组件与声音。M3 Max 上的 Q4_0 组件配 F16 Thinker KV，通过 CPU、Auto 和严格 Vulkan 的 CLI、HTTP WAV 和 SSE 短样例。Auto 和严格 Vulkan 对 CPU 的波形 rRMSE 分别为批量 `5.22e-5`、流式 `0.00380`。这段合成音对应的 Q4_0 Talker 仍有 4 步 logits 超出同文件容差，15 步 greedy ID 一致。[串行语音转语音实测](../../tools/oracle/sophon_realtime/validation.md#2026-12-01-q4_0-serial-speech-entrypoints)

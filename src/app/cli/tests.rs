@@ -28,6 +28,31 @@ fn speech_postprocessor_requires_a_component_pair_and_rejects_scoring() {
 }
 
 #[test]
+fn speech_postprocessor_accepts_an_explicit_voice() {
+    for mode in [
+        ["--audio", "input.wav", "--out", "answer.wav"].as_slice(),
+        ["--serve"].as_slice(),
+    ] {
+        let mut flags = vec![
+            "rmi",
+            "--model",
+            "thinker.gguf",
+            "--mmproj",
+            "audio.gguf",
+            "--tts-model",
+            "talker.gguf",
+            "--tts-mmproj",
+            "code2wav.gguf",
+            "--voice",
+            "brand_zh",
+        ];
+        flags.extend_from_slice(mode);
+        let options = parse_cli_options(&args(&flags)).unwrap();
+        validate_cli_options(&options).unwrap();
+    }
+}
+
+#[test]
 fn compute_policy_options_are_shared_and_unambiguous() {
     use crate::compute::ComputePolicy::{Auto, Cpu, Vulkan};
     for (flags, expected) in [

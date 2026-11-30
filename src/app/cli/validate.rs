@@ -133,16 +133,17 @@ pub fn validate_cli_options(options: &CliOptions) -> Result<(), String> {
     if !options.tts && crate::models::pivo::matches_model(&options.model) {
         return Err("PiVo requires --tts; it is an English speech synthesis model".into());
     }
-    if options.voice.is_some() || options.speed.is_some() || options.pronunciations.is_some() {
-        if !options.tts {
-            return Err("--voice/--speed require --tts (as does --pronunciations)".into());
-        }
-        if options
-            .speed
-            .is_some_and(|v| !v.is_finite() || !(0.5..=2.0).contains(&v))
-        {
-            return Err("--speed must be finite and between 0.5 and 2.0".into());
-        }
+    if options.voice.is_some() && !options.tts && options.tts_model.is_none() {
+        return Err("--voice requires --tts or --tts-model".into());
+    }
+    if !options.tts && (options.speed.is_some() || options.pronunciations.is_some()) {
+        return Err("--speed and --pronunciations require --tts".into());
+    }
+    if options
+        .speed
+        .is_some_and(|v| !v.is_finite() || !(0.5..=2.0).contains(&v))
+    {
+        return Err("--speed must be finite and between 0.5 and 2.0".into());
     }
     if options.adapter.is_some() && options.system_one_request.is_none() {
         return Err("--adapter requires --system-one-request".into());
@@ -404,9 +405,6 @@ pub fn validate_cli_options(options: &CliOptions) -> Result<(), String> {
     }
     if options.edit && !options.tts {
         return Err("--edit requires --tts".into());
-    }
-    if options.voice.is_some() && !options.tts && options.tts_model.is_none() {
-        return Err("--voice requires --tts or --tts-model".into());
     }
     if options.tts_model.is_some() != options.tts_mmproj.is_some() {
         return Err("--tts-model and --tts-mmproj must be supplied together".into());

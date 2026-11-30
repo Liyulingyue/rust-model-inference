@@ -3861,5 +3861,728 @@
         "error": "Inference error: Qwen3 Vulkan currently requires F16 KV"
       }
     }
+  },
+  "q4_0_speech_to_speech": {
+    "source_base_commit": "63fcee831e78438bc3a84794e77c20001e0c9c82",
+    "production_and_regression_patch_sha256": "f6d2aacb32fcf3f5673040b22cd65dbccd8047724862922fb47e407c03e0e633",
+    "host": "Apple M3 Max / MoltenVK",
+    "profile": "release-fast / vulkan,parity-trace",
+    "binaries": {
+      "rust-model-inference": "6e7e20a667176337523f4144edf5fafc813046ee67773a0adbfef8cac795a4c6",
+      "rust-model-server": "5d3f45abaf0ef6c6d2f340b01f4bcca6a40f9af55c17c44c1dc467d641734afe"
+    },
+    "artifacts_sha256": {
+      "thinker-Q4_0.gguf": "7149d9db0dc60aaecdf41152f8b882e7a4f72af1ee8d575486e45f7fae7b4bac",
+      "audio-Q4_0.gguf": "06180f920cfb43812fd050178c4f89d46df6873ae5665611f32e3dedf5a9a79b",
+      "talker-Q4_0.gguf": "d5728c740d9ee1344b69a43a9ecd4e94d9c39724f6d76fb38f6b158e08e77cf4",
+      "flow-Q4_0.gguf": "b8af7c1f2b582dd53b549b363a56a27b544a1d32a868070a9016d7b79b572549",
+      "hift-Q4_0.gguf": "d9a4a2e55931976053564903b58b1b22801d2770444a5b6bd31ed5a91ccdf355",
+      "code2wav-Q4_0.gguf": "01af02947f36aa4c9a54482fc031bb6fa13fb7504375e62903f34f30c66cc636",
+      "input.wav": "e39f6114d8366463f503d929691606516ca90d8c6872105649305d5695ee4517"
+    },
+    "request": {
+      "format": "Q4_0 (HiFT payload F32)",
+      "input_samples": 20480,
+      "input_sample_rate": 16000,
+      "input": "synthetic two-tone fixture from the audio component comparison",
+      "prompt": "请简短回答。",
+      "voice": "brand_zh",
+      "seed": 0,
+      "temperature": 0,
+      "thinker_kv": "F16",
+      "talker_kv": "F32",
+      "max_context": 128,
+      "prefill_batch_size": 64,
+      "threads": 4,
+      "max_text_tokens": 18,
+      "max_speech_tokens": 128,
+      "auto_gpu_precision": "fast"
+    },
+    "cli_voice_error_before": {
+      "exit": 2,
+      "stderr": "--voice/--speed require --tts (as does --pronunciations)"
+    },
+    "rows": [
+      {
+        "policy": "cpu",
+        "cli_text": "((noise))",
+        "cli_samples": 12480,
+        "cli_seconds": 79.16277787499712,
+        "batch_seconds": 66.42263566700422,
+        "stream_seconds": 73.07190508300118,
+        "batch": {
+          "text": "((noise))",
+          "token_ids": [
+            1188,
+            52218,
+            593
+          ],
+          "speech_tokens": 13,
+          "samples": 12480
+        },
+        "stream": {
+          "text": "((noise))",
+          "token_ids": [
+            1188,
+            52218,
+            593
+          ],
+          "speech_tokens": 13,
+          "samples": 12480
+        },
+        "stream_text_chunks": 3,
+        "stream_audio_chunks": 2,
+        "batch_pcm_vs_cli": {
+          "max_abs": 0.0,
+          "rmse": 0.0,
+          "relative_rmse": 0.0,
+          "cosine": 1.0000000000000002,
+          "gate": {
+            "maximum_relative_rmse": 0.01,
+            "minimum_cosine": 0.9999,
+            "maximum_absolute_error": 0.01
+          },
+          "pass": true
+        },
+        "cli_device_calls": {},
+        "http_device_calls": {},
+        "batch_pcm_vs_cpu": {
+          "max_abs": 0.0,
+          "rmse": 0.0,
+          "relative_rmse": 0.0,
+          "cosine": 1.0000000000000002,
+          "gate": {
+            "maximum_relative_rmse": 0.01,
+            "minimum_cosine": 0.9999,
+            "maximum_absolute_error": 0.01
+          },
+          "pass": true
+        },
+        "stream_pcm_vs_cpu": {
+          "max_abs": 0.0,
+          "rmse": 0.0,
+          "relative_rmse": 0.0,
+          "cosine": 0.9999999999999999,
+          "gate": {
+            "maximum_relative_rmse": 0.01,
+            "minimum_cosine": 0.9999,
+            "maximum_absolute_error": 0.01
+          },
+          "pass": true
+        }
+      },
+      {
+        "policy": "auto",
+        "cli_text": "((noise))",
+        "cli_samples": 12480,
+        "cli_seconds": 34.22131487500155,
+        "batch_seconds": 46.05529604199546,
+        "stream_seconds": 67.14618016600434,
+        "batch": {
+          "text": "((noise))",
+          "token_ids": [
+            1188,
+            52218,
+            593
+          ],
+          "speech_tokens": 13,
+          "samples": 12480
+        },
+        "stream": {
+          "text": "((noise))",
+          "token_ids": [
+            1188,
+            52218,
+            593
+          ],
+          "speech_tokens": 13,
+          "samples": 12480
+        },
+        "stream_text_chunks": 3,
+        "stream_audio_chunks": 2,
+        "batch_pcm_vs_cli": {
+          "max_abs": 0.0,
+          "rmse": 0.0,
+          "relative_rmse": 0.0,
+          "cosine": 1.0,
+          "gate": {
+            "maximum_relative_rmse": 0.01,
+            "minimum_cosine": 0.9999,
+            "maximum_absolute_error": 0.01
+          },
+          "pass": true
+        },
+        "cli_device_calls": {
+          "sophon_frontend": 1,
+          "sophon_projection": 885,
+          "sophon_attention": 106,
+          "resident_decoder": 4,
+          "host_linear": 24,
+          "sophon_convolution": 95,
+          "sophon_hift_stft": 1,
+          "sophon_hift_istft": 1
+        },
+        "http_device_calls": {
+          "sophon_frontend": 2,
+          "sophon_projection": 2409,
+          "sophon_attention": 1708,
+          "resident_decoder": 8,
+          "host_linear": 48,
+          "sophon_convolution": 285,
+          "sophon_hift_stft": 3,
+          "sophon_hift_istft": 3
+        },
+        "batch_pcm_vs_cpu": {
+          "max_abs": 3.0517578125e-05,
+          "rmse": 1.2216808609396906e-06,
+          "relative_rmse": 5.224955421949662e-05,
+          "cosine": 0.9999999986350033,
+          "gate": {
+            "maximum_relative_rmse": 0.01,
+            "minimum_cosine": 0.9999,
+            "maximum_absolute_error": 0.01
+          },
+          "pass": true
+        },
+        "stream_pcm_vs_cpu": {
+          "max_abs": 0.0009765625,
+          "rmse": 0.00011616765387294056,
+          "relative_rmse": 0.0037983466962182985,
+          "cosine": 0.9999927863052077,
+          "gate": {
+            "maximum_relative_rmse": 0.01,
+            "minimum_cosine": 0.9999,
+            "maximum_absolute_error": 0.01
+          },
+          "pass": true
+        }
+      },
+      {
+        "policy": "vulkan",
+        "cli_text": "((noise))",
+        "cli_samples": 12480,
+        "cli_seconds": 43.27031800000259,
+        "batch_seconds": 33.50415241700102,
+        "stream_seconds": 44.15897404100542,
+        "batch": {
+          "text": "((noise))",
+          "token_ids": [
+            1188,
+            52218,
+            593
+          ],
+          "speech_tokens": 13,
+          "samples": 12480
+        },
+        "stream": {
+          "text": "((noise))",
+          "token_ids": [
+            1188,
+            52218,
+            593
+          ],
+          "speech_tokens": 13,
+          "samples": 12480
+        },
+        "stream_text_chunks": 3,
+        "stream_audio_chunks": 2,
+        "batch_pcm_vs_cli": {
+          "max_abs": 0.0,
+          "rmse": 0.0,
+          "relative_rmse": 0.0,
+          "cosine": 1.0,
+          "gate": {
+            "maximum_relative_rmse": 0.01,
+            "minimum_cosine": 0.9999,
+            "maximum_absolute_error": 0.01
+          },
+          "pass": true
+        },
+        "cli_device_calls": {
+          "sophon_frontend": 1,
+          "sophon_projection": 885,
+          "sophon_attention": 106,
+          "resident_decoder": 4,
+          "host_linear": 1440,
+          "sophon_convolution": 95,
+          "sophon_hift_stft": 1,
+          "sophon_hift_istft": 1
+        },
+        "http_device_calls": {
+          "sophon_frontend": 2,
+          "sophon_projection": 2409,
+          "sophon_attention": 1708,
+          "resident_decoder": 8,
+          "host_linear": 2880,
+          "sophon_convolution": 285,
+          "sophon_hift_stft": 3,
+          "sophon_hift_istft": 3
+        },
+        "batch_pcm_vs_cpu": {
+          "max_abs": 3.0517578125e-05,
+          "rmse": 1.2216808609396906e-06,
+          "relative_rmse": 5.224955421949662e-05,
+          "cosine": 0.9999999986350033,
+          "gate": {
+            "maximum_relative_rmse": 0.01,
+            "minimum_cosine": 0.9999,
+            "maximum_absolute_error": 0.01
+          },
+          "pass": true
+        },
+        "stream_pcm_vs_cpu": {
+          "max_abs": 0.0009765625,
+          "rmse": 0.00011616765387294056,
+          "relative_rmse": 0.0037983466962182985,
+          "cosine": 0.9999927863052077,
+          "gate": {
+            "maximum_relative_rmse": 0.01,
+            "minimum_cosine": 0.9999,
+            "maximum_absolute_error": 0.01
+          },
+          "pass": true
+        }
+      }
+    ],
+    "talker_same_file_cpu": {
+      "text": "((noise))",
+      "gate": {
+        "maximum_relative_rmse": 0.03,
+        "minimum_cosine": 0.999
+      },
+      "release_projected_q8_0": {
+        "activation": "runtime",
+        "logit_rows": 15,
+        "numerical_rows_passing": 11,
+        "greedy_ids_matching": 15,
+        "max_rrmse": 0.04604885758397507,
+        "min_cosine": 0.9990201765650948,
+        "failed_steps": [
+          1,
+          2,
+          4,
+          6
+        ]
+      },
+      "first_layer_output_projection_activation_code_changes": [
+        0,
+        1,
+        0,
+        1,
+        2,
+        1,
+        0,
+        0
+      ],
+      "step_1_independent": {
+        "hidden_rrmse": 0.04792729979522176,
+        "same_hidden_head_rrmse": 9.920905220391921e-08
+      },
+      "step_1_with_rust_first_layer_attention_input": {
+        "hidden_rrmse": 0.03767675367909412,
+        "same_hidden_head_rrmse": 9.920905220391921e-08
+      }
+    },
+    "f32_activation_trial": {
+      "binaries": {
+        "rust-model-inference": "a1f79493e6ad0f5da2917cdf424125a166773aaf6c88a8c43d4a7961aa8dbe82",
+        "rust-model-server": "ad261fc4089a9bdddf16f4fb756ec0e245b9d2d41bcad6a5122de443135fd0c8"
+      },
+      "s2s_talker_cpu": {
+        "activation": "f32",
+        "logit_rows": 13,
+        "numerical_rows_passing": 13,
+        "greedy_ids_matching": 13,
+        "max_rrmse": 9.202673103233572e-06,
+        "min_cosine": 0.999999999958354,
+        "failed_steps": []
+      },
+      "s2s_batch_pcm_rrmse_vs_cpu": 0.05510397450407721,
+      "s2s_stream_pcm_rrmse_vs_cpu": 0.002665657611762875,
+      "s2s_trials": {
+        "auto": {
+          "batch_pcm_vs_cpu": {
+            "max_abs": 0.028411865234375,
+            "rmse": 0.0017345104108611134,
+            "relative_rmse": 0.05510397450407721,
+            "cosine": 0.9984825124204091,
+            "gate": {
+              "maximum_relative_rmse": 0.01,
+              "minimum_cosine": 0.9999,
+              "maximum_absolute_error": 0.01
+            },
+            "pass": false
+          },
+          "stream_pcm_vs_cpu": {
+            "max_abs": 0.000701904296875,
+            "rmse": 0.00010387164729061027,
+            "relative_rmse": 0.002665657611762875,
+            "cosine": 0.9999964472670998,
+            "gate": {
+              "maximum_relative_rmse": 0.01,
+              "minimum_cosine": 0.9999,
+              "maximum_absolute_error": 0.01
+            },
+            "pass": true
+          }
+        },
+        "vulkan": {
+          "batch_pcm_vs_cpu": {
+            "max_abs": 0.028411865234375,
+            "rmse": 0.0017345104108611134,
+            "relative_rmse": 0.05510397450407721,
+            "cosine": 0.9984825124204091,
+            "gate": {
+              "maximum_relative_rmse": 0.01,
+              "minimum_cosine": 0.9999,
+              "maximum_absolute_error": 0.01
+            },
+            "pass": false
+          },
+          "stream_pcm_vs_cpu": {
+            "max_abs": 0.000701904296875,
+            "rmse": 0.00010387164729061027,
+            "relative_rmse": 0.002665657611762875,
+            "cosine": 0.9999964472670998,
+            "gate": {
+              "maximum_relative_rmse": 0.01,
+              "minimum_cosine": 0.9999,
+              "maximum_absolute_error": 0.01
+            },
+            "pass": true
+          }
+        }
+      },
+      "standalone_prompt": "你好。",
+      "standalone_rows": [
+        {
+          "policy": "cpu",
+          "lo_rows": 19,
+          "passing_logits": 19,
+          "matching_greedy": 19,
+          "worst_logit_rrmse": 6.646546148066263e-06,
+          "sampled_ids_match": true,
+          "waveform_vs_cpu": {
+            "f32": {
+              "max_abs": 0.0,
+              "rmse": 0.0,
+              "relative_rmse": 0.0,
+              "cosine": 1.0000000000000002,
+              "gate": {
+                "maximum_relative_rmse": 0.01,
+                "minimum_cosine": 0.9999,
+                "maximum_absolute_error": 0.01
+              },
+              "pass": true
+            },
+            "batch_pcm16": {
+              "max_abs": 0.0,
+              "rmse": 0.0,
+              "relative_rmse": 0.0,
+              "cosine": 1.0000000000000002,
+              "gate": {
+                "maximum_relative_rmse": 0.01,
+                "minimum_cosine": 0.9999,
+                "maximum_absolute_error": 0.01
+              },
+              "pass": true
+            },
+            "stream_pcm16": {
+              "max_abs": 0.0,
+              "rmse": 0.0,
+              "relative_rmse": 0.0,
+              "cosine": 0.9999999999999998,
+              "gate": {
+                "maximum_relative_rmse": 0.01,
+                "minimum_cosine": 0.9999,
+                "maximum_absolute_error": 0.01
+              },
+              "pass": true
+            }
+          }
+        },
+        {
+          "policy": "auto",
+          "lo_rows": 19,
+          "passing_logits": 19,
+          "matching_greedy": 19,
+          "worst_logit_rrmse": 6.646546148066263e-06,
+          "sampled_ids_match": true,
+          "waveform_vs_cpu": {
+            "f32": {
+              "max_abs": 0.00018359534442424774,
+              "rmse": 1.6391652110008526e-05,
+              "relative_rmse": 0.0005660596217477145,
+              "cosine": 0.9999998397951313,
+              "gate": {
+                "maximum_relative_rmse": 0.01,
+                "minimum_cosine": 0.9999,
+                "maximum_absolute_error": 0.01
+              },
+              "pass": true
+            },
+            "batch_pcm16": {
+              "max_abs": 0.00018310546875,
+              "rmse": 1.7656000730092143e-05,
+              "relative_rmse": 0.0006099568503673888,
+              "cosine": 0.9999998139777041,
+              "gate": {
+                "maximum_relative_rmse": 0.01,
+                "minimum_cosine": 0.9999,
+                "maximum_absolute_error": 0.01
+              },
+              "pass": true
+            },
+            "stream_pcm16": {
+              "max_abs": 0.003448486328125,
+              "rmse": 0.00043453062833150084,
+              "relative_rmse": 0.01424189268854266,
+              "cosine": 0.9998985806720511,
+              "gate": {
+                "maximum_relative_rmse": 0.01,
+                "minimum_cosine": 0.9999,
+                "maximum_absolute_error": 0.01
+              },
+              "pass": false
+            }
+          }
+        },
+        {
+          "policy": "vulkan",
+          "lo_rows": 19,
+          "passing_logits": 19,
+          "matching_greedy": 19,
+          "worst_logit_rrmse": 6.646546148066263e-06,
+          "sampled_ids_match": true,
+          "waveform_vs_cpu": {
+            "f32": {
+              "max_abs": 0.00018359534442424774,
+              "rmse": 1.6391652110008526e-05,
+              "relative_rmse": 0.0005660596217477145,
+              "cosine": 0.9999998397951313,
+              "gate": {
+                "maximum_relative_rmse": 0.01,
+                "minimum_cosine": 0.9999,
+                "maximum_absolute_error": 0.01
+              },
+              "pass": true
+            },
+            "batch_pcm16": {
+              "max_abs": 0.00018310546875,
+              "rmse": 1.7656000730092143e-05,
+              "relative_rmse": 0.0006099568503673888,
+              "cosine": 0.9999998139777041,
+              "gate": {
+                "maximum_relative_rmse": 0.01,
+                "minimum_cosine": 0.9999,
+                "maximum_absolute_error": 0.01
+              },
+              "pass": true
+            },
+            "stream_pcm16": {
+              "max_abs": 0.003448486328125,
+              "rmse": 0.00043453062833150084,
+              "relative_rmse": 0.01424189268854266,
+              "cosine": 0.9998985806720511,
+              "gate": {
+                "maximum_relative_rmse": 0.01,
+                "minimum_cosine": 0.9999,
+                "maximum_absolute_error": 0.01
+              },
+              "pass": false
+            }
+          }
+        }
+      ],
+      "standalone_second_stream_chunk_stages": [
+        {
+          "name": "sophon.flow.mu",
+          "index": 1,
+          "shape": [
+            80,
+            456
+          ],
+          "different_values": 0,
+          "max_abs": 0.0,
+          "rmse": 0.0,
+          "relative_rmse": 0.0,
+          "cosine": 0.9999999999999998
+        },
+        {
+          "name": "sophon.flow.cond",
+          "index": 1,
+          "shape": [
+            80,
+            456
+          ],
+          "different_values": 0,
+          "max_abs": 0.0,
+          "rmse": 0.0,
+          "relative_rmse": 0.0,
+          "cosine": 0.9999999999999999
+        },
+        {
+          "name": "sophon.flow.velocity.0",
+          "index": 1,
+          "shape": [
+            80,
+            456
+          ],
+          "different_values": 0,
+          "max_abs": 0.0,
+          "rmse": 0.0,
+          "relative_rmse": 0.0,
+          "cosine": 1.0000000000000002
+        },
+        {
+          "name": "sophon.flow.velocity.1",
+          "index": 1,
+          "shape": [
+            80,
+            456
+          ],
+          "different_values": 4071,
+          "max_abs": 1.3113021850585938e-06,
+          "rmse": 1.5424041986722457e-07,
+          "relative_rmse": 2.124813983687269e-08,
+          "cosine": 0.9999999999999998
+        },
+        {
+          "name": "sophon.flow.velocity.2",
+          "index": 1,
+          "shape": [
+            80,
+            456
+          ],
+          "different_values": 32268,
+          "max_abs": 0.024898529052734375,
+          "rmse": 0.00033569284115468807,
+          "relative_rmse": 4.505337832379363e-05,
+          "cosine": 0.9999999989852367
+        },
+        {
+          "name": "sophon.flow.velocity.3",
+          "index": 1,
+          "shape": [
+            80,
+            456
+          ],
+          "different_values": 32262,
+          "max_abs": 0.007549981586635113,
+          "rmse": 0.00018986838776209125,
+          "relative_rmse": 2.4092048751869914e-05,
+          "cosine": 0.9999999997097881
+        },
+        {
+          "name": "sophon.flow.mel",
+          "index": 1,
+          "shape": [
+            80,
+            36
+          ],
+          "different_values": 2848,
+          "max_abs": 0.0001983642578125,
+          "rmse": 2.0966733888606826e-05,
+          "relative_rmse": 3.484155595116696e-06,
+          "cosine": 0.999999999993987
+        },
+        {
+          "name": "sophon.hift.f0",
+          "index": 1,
+          "shape": [
+            36
+          ],
+          "different_values": 36,
+          "max_abs": 0.02850341796875,
+          "rmse": 0.00499713419967383,
+          "relative_rmse": 1.715275441397938e-05,
+          "cosine": 0.9999999998618847
+        },
+        {
+          "name": "sophon.hift.source",
+          "index": 1,
+          "shape": [
+            17280
+          ],
+          "different_values": 15360,
+          "max_abs": 0.0003345552831888199,
+          "rmse": 8.699141391253459e-05,
+          "relative_rmse": 0.003961442785671096,
+          "cosine": 0.9999921534615775
+        },
+        {
+          "name": "sophon.hift.stage.0",
+          "index": 1,
+          "shape": [
+            256,
+            288
+          ],
+          "different_values": 73602,
+          "max_abs": 0.21538448333740234,
+          "rmse": 0.004121588994081367,
+          "relative_rmse": 0.0005411294324372153,
+          "cosine": 0.9999998537227957
+        },
+        {
+          "name": "sophon.hift.stage.1",
+          "index": 1,
+          "shape": [
+            128,
+            1440
+          ],
+          "different_values": 184088,
+          "max_abs": 2.369487762451172,
+          "rmse": 0.10727670558184224,
+          "relative_rmse": 0.011259745811352846,
+          "cosine": 0.9999366094604552
+        },
+        {
+          "name": "sophon.hift.stage.2",
+          "index": 1,
+          "shape": [
+            64,
+            4321
+          ],
+          "different_values": 276164,
+          "max_abs": 0.8775253295898438,
+          "rmse": 0.04277888275278759,
+          "relative_rmse": 0.0022469313962476226,
+          "cosine": 0.9999974767470793
+        },
+        {
+          "name": "sophon.hift.spectrum",
+          "index": 1,
+          "shape": [
+            18,
+            4321
+          ],
+          "different_values": 77629,
+          "max_abs": 0.04274725914001465,
+          "rmse": 0.003639206349271915,
+          "relative_rmse": 0.0012075304996349318,
+          "cosine": 0.9999992719015656
+        },
+        {
+          "name": "sophon.hift.waveform",
+          "index": 1,
+          "shape": [
+            17280
+          ],
+          "different_values": 17272,
+          "max_abs": 0.0034595541656017303,
+          "rmse": 0.00043469847947347353,
+          "relative_rmse": 0.01424216226187239,
+          "cosine": 0.9998985767148654
+        }
+      ],
+      "same_spectrum_device_istft_rrmse": 1.2052361008813535e-06
+    },
+    "full_library": {
+      "passed": 2067,
+      "failed": 9,
+      "ignored": 308,
+      "failed_names_match_previous_head": true
+    },
+    "artifacts": "target/sophon-32844/s2s-q4_0"
   }
 }

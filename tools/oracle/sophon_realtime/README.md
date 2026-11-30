@@ -75,7 +75,7 @@ Replacement host 31344 passes real CPU single, block-choice and default multi-se
 - The Q4_1 short speech retest passes 19/19 Talker logit and greedy comparisons per policy on M3 Max, plus CLI and HTTP WAV/PCM/SSE. The connected F32 waveform rRMSE is `4.17585e-4` against `0.01` on both device policies. [Q4_1 retest](validation.md#2026-12-01-q4_1-talker-and-connected-waveform-retest)
 - [flow-activation-results.json](flow-activation-results.json): nine formats across CPU, Auto and strict Vulkan for short Flow/HiFT component comparisons.
 - [thinker-results.json](thinker-results.json): eight-step thinker metrics and subsequent format results.
-- [entrypoint-results.json](entrypoint-results.json): artifact-bound CPU text/image/JEV, mixed-format audio/S2S, F32 TTS and strict device failures.
+- [entrypoint-results.json](entrypoint-results.json): artifact-bound text/image/JEV, Q4_0 serial speech CLI/HTTP on CPU/Auto/Vulkan, mixed-format audio, F32 TTS and strict device failures.
 - [performance.json](performance.json): same-host validation timings and paging/profile limitations.
 
 The audio, talker and code2wav references use pinned official component code with independent GGUF decoders. All floating-point/quantized comparisons use declared numerical gates; exact checks are reserved for discrete contracts. Commands and component contracts are in [the converter guide](../../converter/sophon_realtime/README.md). CLI and HTTP compose the same model-local encoder/talker/flow/HiFT implementations.
