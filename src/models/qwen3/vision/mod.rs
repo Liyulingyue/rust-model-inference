@@ -2465,14 +2465,14 @@ mod tests {
             metadata: std::collections::HashMap<&'static str, MetaValue>,
             matrix: Vec<u8>,
             patch: Vec<u8>,
-            info: TensorInfo,
+            info: [TensorInfo; 3],
         }
         impl TensorSource for Source {
             fn metadata(&self, key: &str) -> Option<&MetaValue> {
                 self.metadata.get(key)
             }
             fn tensor_info(&self, name: &str) -> Option<&TensorInfo> {
-                (name == "mm.2.weight").then_some(&self.info)
+                self.info.iter().find(|info| info.name == name)
             }
             fn tensor_slice(&self, name: &str) -> Option<&[u8]> {
                 match name {
@@ -2503,12 +2503,17 @@ mod tests {
                 .flat_map(|i| if i / 32 == i % 32 { 1.0003f32 } else { 0.0 }.to_le_bytes())
                 .collect(),
             patch: vec![0; 32 * 3 * 4],
-            info: TensorInfo {
-                name: "mm.2.weight".into(),
-                dims: vec![32, 32],
+            info: [
+                ("v.patch_embd.weight", vec![1, 1, 3, 32]),
+                ("mm.0.weight", vec![32, 32]),
+                ("mm.2.weight", vec![32, 32]),
+            ]
+            .map(|(name, dims)| TensorInfo {
+                name: name.into(),
+                dims,
                 ggml_type: GGMLType::F32,
                 offset: 0,
-            },
+            }),
         };
         let pool = std::sync::Arc::new(crate::core::thread_pool::ComputePool::new(1));
         let linear = |encoder: &super::VisionEncoder<'_>| {
@@ -2546,7 +2551,7 @@ mod tests {
         }
         source.metadata.remove("clip.vision.preserve_f32");
         source.metadata.insert(
-            "wevisone_vl.source_revision",
+            crate::models::qwen3::WEVISONE_SOURCE_REVISION_KEY,
             MetaValue::String("legacy".into()),
         );
         let mut encoder = super::VisionEncoder::from_source(&source, pool.clone()).unwrap();
