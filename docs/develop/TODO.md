@@ -147,6 +147,24 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       L20 per-token 提交开销主导，非本格式问题；IQ1_S 输出本身为乱码级，两路径同
       质）。边界：UD-Q2_K_XL / UD-Q3_K_XL 仍按设计落回 CPU（dense 层含 Q4K/Q5K/
       Q6K，黑名单正确拦截），待 Q4/5/6_K 向量化 kernel（另一 TODO）后解锁。
+- [x] **Q4_K / Q5_K 的 tiled DP4A matmul kernel（k-quant 投影的第二条实现，默认关闭）** —
+      在 #272 的 u32 word 向量化之外再加一条路：tiled DP4A kernel 让每列拿到一个
+      打包点积，并在同一 tile 的多个 token 间共享一次权重读取。接线：
+      `q4_k_matmul_tiled_dp4a.comp` / `q5_k_matmul_tiled_dp4a.comp`（管线 85/86）、
+      `RMI_GPU_KQUANT_TILED=1` 开启（**默认关**）。
+      验证（Intel iGPU，与 CPU AVX2 逐位一致）：`q4_k_tiled_gpu_matches_cpu_avx2_bitwise`、
+      `q5_k_tiled_gpu_matches_cpu_avx2_bitwise`、`q4_k_tiled_all_shapes_bitwise`
+      （Q4_K_M 模型的全部张量形状，含唯一 n_in=3072 的 `ffn_down`）、
+      `q4_k_tiled_tail_chunk_bitwise`（8 块满块 + 4 块尾块）。
+      **实测比 #272 的 row kernel 慢 15–20%，故默认关闭**：resident decode 走
+      `forward_token`，每步只提交 1 个 token（`forward_chunk(rows=1)`），tile 永远
+      只有 1 个 token，「多 token 共享权重读取」从不发生，只剩 staging 开销。
+      Qwen3-0.6B / Intel iGPU / `--compute auto --kv-cache f16`：
+      Q4_K_S prefill 7.3–8.0 vs 6.9–7.3 t/s、generation 20.0–20.3 vs 17.4 t/s；
+      Q5_K_M prefill 6.9–7.4 vs 5.9–6.1 t/s、generation 19.1–19.3 vs 15.3–15.4 t/s。
+      两条路径输出文本完全一致。**边界**：只覆盖 Q4_K/Q5_K；Q6_K 未做；这是性能
+      路线，不改变 #272 已确立的「k-quant 逐位等于 CPU AVX2」结论。若将来 resident
+      路径支持真正的多 token 批处理，再把它转回默认。
 - [ ] **AVX2 的 `exp_approx` clamp 与 shader 的 ±80、与上游的无 clamp 结构三者不一致** —
       x86 CPU 路径用 clamp（`src/ops/math/exp.rs` 的 `FAST_EXP_CLAMP`，现为 ±88.0），
       ARM NEON 路径用的是上游 llama.cpp 的结构（`|n| > 126` 走慢路径，**没有 clamp**），
