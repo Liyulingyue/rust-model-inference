@@ -269,8 +269,14 @@ mod tests {
                 *lane = term;
             }
         }
-        let output = Execution::new(ComputePolicy::Vulkan)
-            .unwrap()
+        // Exercise the shader on Lavapipe as well as hardware Vulkan.
+        let context = Box::leak(Box::new(crate::vulkan::VulkanContext::new().unwrap()));
+        let execution = Execution {
+            policy: ComputePolicy::Vulkan,
+            weight_only_projections: false,
+            gpu: std::sync::Mutex::new(Some(super::super::device::Device::new(context))),
+        };
+        let output = execution
             .with_weight_only_projections()
             .linear(&linear, &ComputePool::new(1), &input, terms.len())
             .unwrap();

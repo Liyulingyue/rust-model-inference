@@ -2676,9 +2676,26 @@
         "worst_relative_rmse": 6.130758701829807e-05
       }
     },
+    "tagged_q4_1_cli": {
+      "samples": 115200,
+      "sampled_ids_matching_between_cpu_and_vulkan": 123,
+      "speech_token_cap": 120,
+      "float_waveform_vs_cpu": {
+        "max_abs": 1.0654330253601074e-06,
+        "rmse": 6.199909009838987e-08,
+        "relative_rmse": 2.2860035194667634e-06,
+        "cosine": 0.9999999999973883,
+        "gate": {
+          "maximum_relative_rmse": 0.001,
+          "minimum_cosine": 0.999999
+        },
+        "pass": true
+      }
+    },
     "shader_sha256": "134fe36027d33547b55984313a29d7b1a2dbd2a3b38da8f082a3c89ed86cf758",
     "standard_packed_projection_shader_sha256": "f7520575baa0c6e9fcbeba0973a23fded7ab0fbe8e7525fa2652b3bf098d2f8f",
     "regression": {
+      "portable_rounding_test_sha256": "f36a54317338b524ce986b83f5ff648b24ad314438415afaeefc303fd134dba1",
       "cancellation_before": {
         "error": 2.9802322387695312e-08,
         "reference": 8.940696716308594e-08
