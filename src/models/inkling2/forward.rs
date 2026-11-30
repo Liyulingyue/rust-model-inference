@@ -179,6 +179,29 @@ impl<'m, 'a> Session<'m, 'a> {
     }
 
     fn project(&mut self, weight: &Weight<'_>, x: &[f32]) -> Result<Vec<f32>, String> {
+        self.project_with_output(weight, x, None)
+    }
+
+    fn project_with_output(
+        &mut self,
+        weight: &Weight<'_>,
+        x: &[f32],
+        projection: Option<&mut OutputProjection>,
+    ) -> Result<Vec<f32>, String> {
+        let mut rounded;
+        let x = if weight.ggml_type == GGMLType::BF16 {
+            // The legacy BF16 projections consume BF16 activations on both backends.
+            rounded = x.to_vec();
+            crate::ops::bf16_round_inplace(&mut rounded);
+            &rounded[..]
+        } else {
+            x
+        };
+        if let Some(projection) = projection {
+            if let Some(logits) = projection.try_forward(weight, x)? {
+                return Ok(logits);
+            }
+        }
         let mut out = vec![0.0; weight.n_out];
         if weight.ggml_type == GGMLType::IQ4_NL {
             // GGUF IQ4_NL uses 32-value activation blocks. Expert down
@@ -457,10 +480,7 @@ impl<'m, 'a> Session<'m, 'a> {
                 let mut x = mix(&blocks, &cur, &model.output_query).remove(0);
                 rms_norm_inplace(&mut x, &model.output_norm, cfg.eps);
                 trace("inkling2.result_norm", None, &x);
-                output = match projection.try_forward(&model.output, &x)? {
-                    Some(logits) => logits,
-                    None => self.project(&model.output, &x)?,
-                };
+                output = self.project_with_output(&model.output, &x, Some(projection))?;
                 output.truncate(cfg.vocab);
                 if cfg.softcap > 0.0 {
                     output
