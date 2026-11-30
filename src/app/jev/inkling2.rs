@@ -60,7 +60,6 @@ impl InklingScorer {
                 ChatMessage::text("user", user),
             ],
             Some(false),
-            true,
         )
     }
 }

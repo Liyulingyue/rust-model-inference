@@ -160,6 +160,8 @@ def main():
                 streamed = generated_text(response).strip()
             if not answer or cli != answer or answer != streamed:
                 raise ValueError(f"CLI / JSON / SSE mismatch: {cli!r}, {answer!r}, {streamed!r}")
+            if cli.casefold().rstrip(".!?") != "blue":
+                raise ValueError(f"Expected a direct color answer with thinking disabled: {cli!r}")
             invalid = dict(request, max_tokens=1024, stream=True)
             try:
                 with post(base, endpoint, invalid):

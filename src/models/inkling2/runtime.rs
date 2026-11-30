@@ -26,7 +26,6 @@ pub(crate) fn render_prompt(
     template: &JinjaChatTemplate,
     messages: &[ChatMessage],
     enable_thinking: Option<bool>,
-    answer_prefix: bool,
 ) -> Result<Vec<u32>, String> {
     let special = crate::prompt::jinja::special_token_literals(tokenizer);
     let mut context = json!({
@@ -41,8 +40,12 @@ pub(crate) fn render_prompt(
         context["reasoning_effort"] = json!(if enable { "high" } else { "none" });
     }
     let mut text = template.render_context(&context)?;
-    if answer_prefix {
-        text.push_str("<|message_model|><|content_text|>");
+    // The effort hint alone still lets the model open a thinking message.
+    if enable_thinking == Some(false) && !text.ends_with("<|message_model|><|content_text|>") {
+        if !text.ends_with("<|message_model|>") {
+            text.push_str("<|message_model|>");
+        }
+        text.push_str("<|content_text|>");
     }
     Ok(tokenizer.encode(
         &text,

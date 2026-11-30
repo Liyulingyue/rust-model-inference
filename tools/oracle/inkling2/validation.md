@@ -24,6 +24,16 @@ On the replacement SSH endpoint at port 33138, the four publisher files passed S
 
 Rust commit `539bb13a8` built both production binaries with Rust 1.99.1, Vulkan and parity tracing, using release-fast with LTO and debug information disabled. The first IQ4_NL-16GB F32 CLI and HTTP logs both showed CPU output projections. The SSH endpoint then closed the connection before key exchange. Reconnect attempts could not read back transport exit status, Rust oracle comparisons, long-context replay or device-execution results. Those rows remain unverified.
 
+### Port 33312
+
+All four publisher files passed SHA-256 on this host. The checked GGUF headers report 24 mainline layers or 48 legacy visits, a 2,304-wide embedding and a 1,024-token sliding window. The host reported discrete RADV NAVI31 with Mesa 25.2.8. Rust commit `cc6c7ab64` built both production binaries and the test executable with Rust 1.99.1, Vulkan and parity tracing. Both pinned llama.cpp references built on the same host.
+
+The IQ4_NL-16GB F32 CLI, JSON HTTP and SSE case exposed the same disabled-thinking mismatch with CPU, Auto and strict Vulkan. CLI printed `<think>The user asks to say blue` and both HTTP paths returned the reasoning text as the answer. Auto recorded Vulkan output projection with ten device submissions in its CLI capture. A probe on the same binary used the publisher's Jinja template with the native text-answer prefix appended and returned `Blue.`. The shared Inkling prompt renderer now opens a model text message when thinking is disabled, and the interface verifier requires a direct answer to this fixture.
+
+The published tokenizer's Unicode fixture also failed before the logits comparison. For `中文`, Rust emitted `[14798, 18004]` and the pinned llama.cpp emitted `[114903]`. The Inkling pre-tokenizer now uses the reference's Unicode word rules, with a regression covering uncased letters, combining marks, leading spaces and digit groups. A macOS metadata-only check streamed the same three pinned GGUF headers through the corrected Rust tokenizer and exactly matched both reference fixtures, with 5 and 16 token IDs per file.
+
+SSH closed before key exchange while the follow-up tests were running. Final same-weight logits, long-context replay, and the full CLI/HTTP/SSE/JEV matrix on the corrected revision still need readback or a rerun.
+
 ## Coverage and remaining work
 
 | Capability | Weight / KV | CPU | Auto | Strict Vulkan |

@@ -198,7 +198,6 @@ pub fn run_inference(
                 &template,
                 &[crate::prompt::jinja::ChatMessage::text("user", prompt)],
                 Some(thinking),
-                false,
             )?
         };
         let threads = crate::app::cli::resolve_thread_count(

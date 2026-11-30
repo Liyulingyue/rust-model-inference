@@ -326,7 +326,7 @@ pub fn build_prompt(
             }
         };
         return Ok((
-            render_prompt(tokenizer, template, &turns, enable_thinking, false)?,
+            render_prompt(tokenizer, template, &turns, enable_thinking)?,
             Vec::new(),
         ));
     }
