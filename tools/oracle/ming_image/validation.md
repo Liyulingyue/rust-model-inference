@@ -145,6 +145,13 @@ The single-layer replay uses the official input tensor, token IDs, and
 positions for the selected block. Synthetic dense and MoE fixtures verified
 the replay entry and its failure gate. Full-weight replay remains pending.
 
+The official block replay also accepts a Rust text trace. A two-layer
+Safetensors fixture covered a dense block, a routed block, and the final
+normalization using the pinned PyTorch implementation. Both output
+checkpoints passed. Perturbing the expected routed output gave relative
+RMSE 1.59958 and exit status 1. The published Safetensors headers list all
+57 MoE router biases as BF16, matching the reference runtime dtype.
+
 The official F32 one-step reference produced a 1024 × 1024 RGBA PNG
 with SHA-256
 `ec373eb68e8be7604a1a487f9be36e2df73eaa891b06450bf2e656d718c766ef`.
@@ -152,6 +159,15 @@ Rust CPU reached the DiT transformer with the original weights. RADV
 25.2.8 reported an accelerated device, and the strict Vulkan render was
 queued behind the official runs. SSH refused the connection before Rust
 PNGs or further numerical results could be collected.
+
+On the next Linux instance, prebuilt x86-64 CLI, server, and test executables
+from `a567521bd` were transferred and verified by SHA-256. All 16 model shards
+were downloaded and verified on the instance. The focused checks reported
+17 passing Ming model tests, 4 passing HTTP tests, and 7 passing Python
+converter and oracle tests. The CPU CLI completed text conditioning in
+256.346 seconds with eight threads and reached DiT. Strict Vulkan identified
+RADV NAVI31. The SSH endpoint closed before the final PNG and complete
+device-dispatch trace could be collected.
 
 ## Coverage
 

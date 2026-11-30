@@ -52,6 +52,17 @@ RMI_MING_MODEL="$MING_MODEL_DIR" RMI_MING_ORACLE_TEXT=oracle-text \
   --lib same_input_bailing_layer_matches_the_oracle -- --ignored --nocapture
 ```
 
+Once Rust has written the text trace, the official replay can read the same
+input directly from that trace and load the selected block's weights. It
+writes the official hidden output, MoE routing traces and a `bailing.json`
+report with cosine and relative RMSE under the same text gates.
+
+```sh
+python tools/oracle/ming_image/reference.py bailing --oracle "$MING_ORACLE" \
+  --model "$MING_MODEL_DIR" --input-trace native-sample --layer 13 20 \
+  --stable-router --out oracle-same-input
+```
+
 To isolate DiT and decoder math from text conditioning as well, make a
 reference with `--dtype f32 --steps 1 --trace-dit` and reuse its saved tensors
 in the ignored contract test:

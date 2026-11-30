@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Run the official Ming-Image-0.2-Design code in two GPU memory stages."""
+"""Run the official Ming-Image-0.2-Design stages or replay a Bailing block."""
 
 import argparse
 import hashlib
 import json
 import sys
 import time
+from collections import defaultdict
 from pathlib import Path
 
 import torch
@@ -19,6 +20,119 @@ def dump(directory, name, values, kind="f32"):
     array.astype(encoding, copy=False).tofile(directory / f"{name}.{kind}")
     shape = " ".join(map(str, array.shape))
     (directory / f"{name}.shape").write_text(shape + "\n")
+
+
+def trace_bailing_router(out, block, index, stable, dtypes=None):
+    mlp = block.mlp
+    if stable:
+        from router_probe import stable_experts
+
+        config = mlp.config
+
+        def stable_topk(scores):
+            groups = scores.view(len(scores), config.n_group, -1).topk(2, dim=-1)[0].sum(dim=-1)
+            ids, _ = stable_experts(groups, scores, config)
+            return scores.gather(-1, ids), ids
+
+        for gate in (mlp.gate, mlp.image_gate, mlp.audio_gate):
+            gate.group_limited_topk = stable_topk
+
+    def capture(gate, inputs, result, name):
+        indices, weights, logits = result
+        prefix = f"text_mllm_layer{index}.{name}"
+        dump(out, f"{prefix}_logits", logits)
+        dump(out, f"{prefix}_indices", indices, "u32")
+        dump(out, f"{prefix}_weights", weights)
+        if name == "image_gate":
+            dump(out, f"text_mllm_layer{index}.router_input", inputs[0][0])
+        if dtypes is not None:
+            scores = logits.sigmoid()
+            adjusted = scores + gate.expert_bias
+            group_scores = adjusted.view(len(logits), gate.n_group, -1).topk(2, dim=-1)[0].sum(dim=-1)
+            dtypes[name] = {
+                "input": str(inputs[0].dtype), "bias": str(gate.expert_bias.dtype), "logits": str(logits.dtype),
+                "scores": str(scores.dtype), "adjusted": str(adjusted.dtype), "group_scores": str(group_scores.dtype),
+                "weights": str(weights.dtype),
+            }
+
+    for name, gate in (("gate", mlp.gate), ("image_gate", mlp.image_gate)):
+        gate.register_forward_hook(
+            lambda module, inputs, result, name=name: capture(module, inputs, result, name)
+        )
+
+
+def run_bailing(args):
+    from compare import TEXT, check, load
+    from configuration_bailing_moe_v2 import BailingMoeV2Config
+    from modeling_bailing_moe_v2 import (
+        BailingMoeV2DecoderLayer,
+        BailingMoeV2RMSNorm,
+        BailingMoeV2RotaryEmbedding3D,
+    )
+    from safetensors import safe_open
+    from transformers.modeling_attn_mask_utils import _prepare_4d_causal_attention_mask
+
+    model = args.model / "mllm"
+    config = BailingMoeV2Config.from_dict(json.loads((model / "config.json").read_text())["llm_config"])
+    config._attn_implementation = "eager"
+    if any(not 1 <= layer <= config.num_hidden_layers for layer in args.layer):
+        raise ValueError(f"Bailing layer numbers must be in 1..={config.num_hidden_layers}")
+    index = json.loads((model / "model.safetensors.index.json").read_text())["weight_map"]
+    device = torch.device(args.device)
+
+    def read(name, kind="f32"):
+        shape, values = load(args.input_trace, name, kind)
+        return torch.from_numpy(values.copy().reshape(shape)).to(device)
+
+    def load_weights(module, prefix):
+        shards = defaultdict(list)
+        for name in module.state_dict():
+            shards[index[prefix + name]].append(name)
+        weights = {}
+        for shard, names in shards.items():
+            with safe_open(model / shard, framework="pt") as tensors:
+                for name in names:
+                    weights[name] = tensors.get_tensor(prefix + name).to(device, dtype=torch.bfloat16)
+        module.load_state_dict(weights, strict=True, assign=True)
+        return module.eval()
+
+    ids = read("text_token_ids", "u32").long()
+    positions = read("text_position_ids")
+    if ids.ndim != 1 or positions.shape != (ids.numel(), 3) or not torch.equal(positions, positions.long().float()):
+        raise ValueError("Expected one token sequence and three integer coordinates per token")
+    positions = positions.long().T.unsqueeze(1)
+    image_mask = (ids == config.image_patch_token)[None, :, None]
+    rotary = BailingMoeV2RotaryEmbedding3D(config, device=device)
+    layers = []
+    for layer in args.layer:
+        block_index = layer - 1
+        input_name = f"text_mllm_h{block_index}" if block_index else "text_mllm_embeddings"
+        output_name = f"text_mllm_h{layer}"
+        hidden = read(input_name).to(torch.bfloat16).unsqueeze(0)
+        if hidden.shape != (1, ids.numel(), config.hidden_size):
+            raise ValueError(f"{input_name} does not match the Bailing input shape")
+        causal = _prepare_4d_causal_attention_mask(None, (1, ids.numel()), hidden, 0)
+        start = time.perf_counter()
+        with torch.device("meta"):
+            block = BailingMoeV2DecoderLayer(config, block_index)
+        load_weights(block, f"model.model.layers.{block_index}.")
+        if block_index >= config.first_k_dense_replace:
+            trace_bailing_router(args.out, block, block_index, args.stable_router)
+        with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
+            hidden, = block(
+                hidden, attention_mask=causal, position_embeddings=rotary(hidden, positions),
+                image_mask=image_mask,
+            )
+            if layer == config.num_hidden_layers:
+                with torch.device("meta"):
+                    norm = BailingMoeV2RMSNorm(config.hidden_size, config.rms_norm_eps)
+                hidden = load_weights(norm, "model.model.norm.")(hidden)
+        dump(args.out, output_name, hidden[0])
+        comparison = check(args.out, args.input_trace, output_name, limits=TEXT)
+        layers.append(dict(comparison, layer=layer, input=input_name, seconds=time.perf_counter() - start))
+        del block
+    return {"dtype": "bf16", "router": "stable-lower-index" if args.stable_router else "torch-topk",
+            "layers": layers, "passed": all(layer["passed"] for layer in layers)}
 
 
 def run_text(args):
@@ -91,46 +205,11 @@ def run_text(args):
     mllm.register_forward_pre_hook(mllm_input, with_kwargs=True)
     mllm.register_forward_hook(mllm_output)
     mllm.rotary_emb.register_forward_pre_hook(rotary_input)
-    config = mllm.config
-    first_moe = config.first_k_dense_replace
-    if args.stable_router:
-        from router_probe import stable_experts
-
-        def stable_topk(scores):
-            groups = scores.view(len(scores), config.n_group, -1).topk(2, dim=-1)[0].sum(dim=-1)
-            ids, _ = stable_experts(groups, scores, config)
-            return scores.gather(-1, ids), ids
-
-        for layer in mllm.layers[first_moe:]:
-            for gate in (layer.mlp.gate, layer.mlp.image_gate, layer.mlp.audio_gate):
-                gate.group_limited_topk = stable_topk
-
+    first_moe = mllm.config.first_k_dense_replace
     router_dtypes = {}
-
-    def capture_router(gate, inputs, result, layer, name):
-        indices, weights, logits = result
-        prefix = f"text_mllm_layer{layer}.{name}"
-        dump(args.out, f"{prefix}_logits", logits)
-        dump(args.out, f"{prefix}_indices", indices, "u32")
-        dump(args.out, f"{prefix}_weights", weights)
-        if layer != first_moe:
-            return
-        scores = logits.sigmoid()
-        adjusted = scores + gate.expert_bias
-        group_scores = adjusted.view(logits.shape[0], gate.n_group, -1).topk(2, dim=-1)[0].sum(dim=-1)
-        router_dtypes[name] = {
-            "input": str(inputs[0].dtype), "bias": str(gate.expert_bias.dtype), "logits": str(logits.dtype),
-            "scores": str(scores.dtype), "adjusted": str(adjusted.dtype), "group_scores": str(group_scores.dtype),
-            "weights": str(weights.dtype),
-        }
-
     for layer, block in enumerate(mllm.layers[first_moe:], start=first_moe):
-        for name in ("gate", "image_gate"):
-            getattr(block.mlp, name).register_forward_hook(
-                lambda gate, inputs, result, layer=layer, name=name: capture_router(gate, inputs, result, layer, name)
-            )
-        block.mlp.image_gate.register_forward_pre_hook(
-            lambda _, inputs, layer=layer: dump(args.out, f"text_mllm_layer{layer}.router_input", inputs[0][0])
+        trace_bailing_router(
+            args.out, block, layer, args.stable_router, router_dtypes if layer == first_moe else None,
         )
     model.proj_in.register_forward_hook(lambda _, inputs, result: dump(args.out, "text_connector_in", result[0]))
     model.proj_out.register_forward_pre_hook(lambda _, inputs: dump(args.out, "text_connector_hidden", inputs[0][0]))
@@ -309,7 +388,7 @@ def run_diffusion(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("text", "diffusion"))
+    parser.add_argument("stage", choices=("text", "diffusion", "bailing"))
     parser.add_argument("--oracle", type=Path, required=True)
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
@@ -326,19 +405,29 @@ def main():
     parser.add_argument("--steps", type=int, default=3)
     parser.add_argument("--cfg", type=float, default=1.0)
     parser.add_argument("--trace-dit", action="store_true", help="Save all final-step transformer sidecars")
+    parser.add_argument("--input-trace", type=Path, help="Rust text trace for the bailing stage")
+    parser.add_argument("--layer", type=int, nargs="+", help="One-based Bailing layer numbers to replay")
     args = parser.parse_args()
+    if args.stage == "bailing":
+        if args.input_trace is None or args.layer is None:
+            parser.error("The bailing stage requires --input-trace and --layer.")
+        if args.input_trace.resolve() == args.out.resolve():
+            parser.error("--out must be different from --input-trace.")
+    elif args.input_trace is not None or args.layer is not None:
+        parser.error("--input-trace and --layer apply to the bailing stage.")
     sys.path.insert(0, str(args.oracle.resolve()))
     args.out.mkdir(parents=True, exist_ok=True)
     torch.set_float32_matmul_precision("highest")
     print(f"PyTorch {torch.__version__} on {args.device}", flush=True)
     with torch.inference_mode():
-        result = run_text(args) if args.stage == "text" else run_diffusion(args)
+        result = {"text": run_text, "diffusion": run_diffusion, "bailing": run_bailing}[args.stage](args)
     if torch.device(args.device).type == "cuda":
         result["peak_vram_allocated_bytes"] = torch.cuda.max_memory_allocated(args.device)
     result["torch"] = torch.__version__
-    (args.out / f"{args.stage}.json").write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n")
-    print(json.dumps(result, ensure_ascii=False), flush=True)
+    (args.out / f"{args.stage}.json").write_text(json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False) + "\n")
+    print(json.dumps(result, ensure_ascii=False, allow_nan=False), flush=True)
+    return 0 if result.get("passed", True) else 1
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
