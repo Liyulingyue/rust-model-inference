@@ -38,9 +38,29 @@ CPU, Auto, and strict Vulkan are implemented for the format rows below. All rows
 | Converted Q5_K GGUF | Pending / Pending | Pending / Pending | Pending / Pending |
 | Converted Q6_K GGUF | Pending / Pending | Pending / Pending | Pending / Pending |
 
-Full F32, F16, BF16, Q8_0, Q4_0 and Q4_1 exports finished on the target. Q4_K was still exporting at the last successful observation. The nine-format unit fixture covers the format selection and preserves the unquantized modulation payload. The [performance log](performance.json) contains same-host reference and calibration timings.
+The first host completed F32, F16, BF16, Q8_0, Q4_0 and Q4_1 exports. The nine-format unit fixture covers the format selection and preserves the unquantized modulation payload. The [performance log](performance.json) contains same-host reference and calibration timings.
 
 Diffusers 0.41.0 presented the converter's BF16 bias as a packed parameter, which the official ImageSR loader rejected. The reference script now materializes BF16 tensors while reading the GGUF. A synthetic checkpoint verified native BF16 bias, projection and modulation tensors, the F32 time table, and retention of the Q8_0 projection bytes through the pinned loader.
+
+## References on the replacement host
+
+On 2026-11-30 a replacement Ubuntu 24.04.4 host with AMD EPYC 9334 and Radeon Graphics downloaded and verified all three weight SHA-256 hashes directly from ModelScope. The official reference ran on ROCm 7.2.4 with Diffusers 0.41.0. The replacement wheel was built from the same pinned source commit. Its SHA-256 was `aec91a4207ca9abb399e8f45bac5f7e6406a27949c9244e3fbf2abcc0dd4b6b6`.
+
+The BF16 reference returned 157 × 113 at ×1, 314 × 226 at ×2 and 1028 × 452 at ×4. The ×4 fixture crosses a tile seam. The ×2 reference comparisons below measure the effect of weight storage. Native comparisons use each row's own reference PNG and checkpoints.
+
+| Reference transformer | ×2 PSNR versus released BF16 | Pixel max abs |
+| --- | ---: | ---: |
+| Released Q8_0 | 55.96 dB | 4 |
+| Converted F32 | Identical RGB | 0 |
+| Converted F16 | 57.06 dB | 2 |
+| Converted BF16 | Identical RGB | 0 |
+| Converted Q8_0 | 55.90 dB | 3 |
+| Converted Q4_0 | 44.17 dB | 22 |
+| Converted Q4_1 | 46.38 dB | 21 |
+
+Weight files, reference checkpoints and results are under `/workspace/rmi-kandinsky-imagesr` on the replacement host. The converted weight files are under `/root/rmi-kandinsky-imagesr-derived`.
+
+The replacement host completed the six exports above and Q6_K. Q4_K and Q5_K were still exporting at the last observation. The Linux `release-fast` build of `ce7aa6a18b3f0b276fe17b8f7efed556faf5793d` reached compilation of the main crate. SSH closed before key exchange again, so the final build and queued native CLI and HTTP results are pending readback.
 
 ## Engineering checks
 

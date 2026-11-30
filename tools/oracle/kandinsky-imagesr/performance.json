@@ -17,5 +17,15 @@
     {"weights": "BF16", "factor": 2, "entry": "CLI", "backend": "Vulkan", "threads": 8, "seconds": 906.60},
     {"weights": "Q8_0", "factor": 2, "entry": "HTTP", "backend": "Auto (Vulkan and CPU)", "threads": 8, "seconds": 596.8449}
   ],
-  "note": "Before the GroupNorm fix, the BF16 Vulkan run recorded 12,449 device submissions and about 146 GB of host writes. The portable backend transfers intermediate activations between dispatches, including VAE convolution patches. Final CPU and Vulkan throughput remained pending at the last successful SSH read."
+  "note": "Before the GroupNorm fix, the BF16 Vulkan run recorded 12,449 device submissions and about 146 GB of host writes. The portable backend transfers intermediate activations between dispatches, including VAE convolution patches.",
+  "replacement_host": {
+    "os": "Ubuntu 24.04.4 x86_64",
+    "cpu": "AMD EPYC 9334, 16 logical CPUs of container quota",
+    "gpu": "AMD Radeon Graphics, ROCm 7.2.4",
+    "reference_conditions": "Shared host, 4 PyTorch CPU threads, batch 1, 157 × 113 fixture upscaled by 2, one tile and no traces. Each repeat reuses the loaded pipeline. Both PNGs matched their corresponding traced reference.",
+    "reference_untraced": [
+      {"weights": "BF16", "load_s": 31.9160, "inference_s": [4.9827, 2.0597, 1.8021]},
+      {"weights": "Q8_0", "load_s": 14.9983, "inference_s": [4.2232, 1.8693, 1.8217]}
+    ]
+  }
 }
