@@ -131,6 +131,14 @@ jobs:
           test -n "$VK_DRIVER_FILES"
           cargo test --locked --features vulkan --lib models::idol::gpu::tests::device_attention_agrees_with_the_cpu_kernel_on_the_idol_shapes -- --ignored --test-threads=1
           cargo test --locked --features vulkan --lib models::idol::gpu::tests::a_stale_device_attention_is_not_used -- --ignored --test-threads=1
+      # The shader index constants are what bind an operator to its SPIR-V, and
+      # two of them were left pointing at another operator's shader when the
+      # DP4A kernels were added: the weight-only linear path and the cached
+      # attention path then built their pipeline from the wrong kernel. The
+      # guard test needs no device, so it belongs here -- CI's `vulkan::tests::`
+      # filter never matched it under `vulkan::ops::tests::`.
+      - name: Shader index constants match the shader table
+        run: cargo test --locked --features vulkan --lib vulkan::ops::tests::operator_indices_match_shader_modules
       - run: cargo test --locked --features vulkan --lib raw_hidden_
       - run: 'cargo test --locked --features vulkan --lib qwen_image_2_1::gpu::tests::'
       - run: cargo test --locked --features vulkan --test qwen_image_2_1_unit --test qwen_image_2_1_pipeline
