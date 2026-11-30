@@ -47,3 +47,83 @@ fn rgba_quantization_keeps_alpha_and_rounds_ties_even() {
     );
     assert!(rgba(&[0.0, 1.0, f32::NAN, 1.0], [1, 1]).is_err());
 }
+
+#[cfg(feature = "parity-trace")]
+#[test]
+#[ignore = "requires the released Ming Image weights and same-input official F32 stage traces"]
+fn same_input_dit_and_vae_match_the_f32_oracle() {
+    let env_path = |name| std::path::PathBuf::from(std::env::var_os(name).unwrap());
+    let model = env_path("RMI_MING_MODEL");
+    let text = env_path("RMI_MING_ORACLE_TEXT");
+    let sample = env_path("RMI_MING_ORACLE_DIFFUSION");
+    let read =
+        |root: &Path, name| crate::app::read_f32_file(&root.join(format!("{name}.f32"))).unwrap();
+    let shape: Vec<usize> = std::fs::read_to_string(sample.join("initial_noise.shape"))
+        .unwrap()
+        .split_whitespace()
+        .map(|dimension| dimension.parse().unwrap())
+        .collect();
+    let &[LATENT_CHANNELS, height, width] = shape.as_slice() else {
+        panic!("expected an official CHW noise trace, got {shape:?}");
+    };
+
+    let (sources, _) = Sources::open(&model).unwrap();
+    let pool = Arc::new(ComputePool::new(
+        std::env::var("RMI_MING_THREADS")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|&threads| threads > 0)
+            .unwrap_or(8),
+    ));
+    let condition = Condition {
+        connector: read(&text, "text_connector"),
+        direct: read(&text, "text_direct"),
+    };
+    let policy = match std::env::var("RMI_MING_COMPUTE")
+        .as_deref()
+        .unwrap_or("cpu")
+    {
+        "cpu" => ComputePolicy::Cpu,
+        "auto" => ComputePolicy::Auto,
+        "vulkan" => ComputePolicy::Vulkan,
+        other => panic!("unknown compute mode {other}"),
+    };
+    let _scope = policy.configure_cli().unwrap();
+    let noise = read(&sample, "initial_noise");
+    let weights = sources.transformer();
+    let dit = dit::Dit::load(&weights).unwrap();
+    let velocity = dit
+        .predict(
+            &pool,
+            policy,
+            &noise,
+            None,
+            [height, width],
+            &condition,
+            0.0,
+        )
+        .unwrap();
+    let vae_weights = sources.vae();
+    let vae = vae::Vae::load(&vae_weights).unwrap();
+    let decoded = vae
+        .decode(&pool, &read(&sample, "latent_0"), [height, width])
+        .unwrap();
+    assert_tensor_close(&velocity, &read(&sample, "dit_velocity"), 0.9995, 0.03);
+    assert_tensor_close(&decoded, &read(&sample, "vae.decoder.output"), 0.997, 0.08);
+}
+
+#[cfg(feature = "parity-trace")]
+fn assert_tensor_close(actual: &[f32], expected: &[f32], min_cos: f64, max_rel_rmse: f64) {
+    assert_eq!(actual.len(), expected.len());
+    let (aa, bb, ab, err) =
+        actual
+            .iter()
+            .zip(expected)
+            .fold((0.0, 0.0, 0.0, 0.0), |(aa, bb, ab, err), (&a, &b)| {
+                let (a, b) = (f64::from(a), f64::from(b));
+                (aa + a * a, bb + b * b, ab + a * b, err + (a - b).powi(2))
+            });
+    let (cosine, relative_rmse) = (ab / (aa * bb).sqrt(), (err / bb).sqrt());
+    eprintln!("cosine={cosine:.8}, relative_rmse={relative_rmse:.8}");
+    assert!(cosine >= min_cos && relative_rmse <= max_rel_rmse);
+}

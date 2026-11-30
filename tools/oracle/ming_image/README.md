@@ -29,7 +29,18 @@ python tools/oracle/ming_image/compare.py --actual native-sample \
 ```
 
 Use `--noise oracle-sample/initial_noise.f32` to isolate the diffusion math
-from Box–Muller floating-point differences. For editing, pass the same
+from Box–Muller floating-point differences. To isolate DiT and decoder math
+from the text model as well, make a reference with `--dtype f32 --steps 1
+--trace-dit` and reuse its saved tensors in the ignored contract test:
+
+```sh
+RMI_MING_MODEL="$MING_MODEL_DIR" RMI_MING_ORACLE_TEXT=oracle-text \
+  RMI_MING_ORACLE_DIFFUSION=oracle-f32-one-step RMI_MING_COMPUTE=cpu \
+  cargo test --locked --profile release-fast --features vulkan,parity-trace \
+  --lib same_input_dit_and_vae_match_the_f32_oracle -- --ignored --nocapture
+```
+
+For editing, pass the same
 `--reference` to the official text-stage script and `--image` to Rust.
 See the [usage](../../../docs/develop/MING_IMAGE.md) for the HTTP routes.
 

@@ -36,9 +36,9 @@ def load(directory, name, kind):
     return shape, np.memmap(path, dtype={"u32": "<u4", "f32": "<f4"}[kind], mode="r")
 
 
-def check(reference, actual, name, *, kind="f32", exact=False, max_abs=None, limits=None):
+def check(reference, actual, name, *, kind="f32", exact=False, max_abs=None, limits=None, actual_name=None):
     expected_shape, expected = load(reference, name, kind)
-    actual_shape, observed = load(actual, name, kind)
+    actual_shape, observed = load(actual, actual_name or name, kind)
     if expected_shape != actual_shape:
         raise ValueError(f"{name} shape differs: {actual_shape} vs {expected_shape}")
     row = {"name": name, "shape": expected_shape}
@@ -101,6 +101,9 @@ def main():
         rows.append(check(args.text, args.actual, "text_token_ids", kind="u32", exact=True))
         rows.append(check(args.text, args.actual, "text_position_ids", exact=True))
         rows.extend(check(args.text, args.actual, name, limits=TEXT) for name in TEXT_NAMES)
+        if (args.text / "text_reference_embeddings.shape").is_file():
+            rows.append(check(args.text, args.actual, "text_reference_embeddings",
+                              actual_name="vision_embeddings", limits=TEXT))
     if args.diffusion:
         manifest = json.loads((args.diffusion / "diffusion.json").read_text())
         dit_limits = DIT[manifest["dtype"]]
