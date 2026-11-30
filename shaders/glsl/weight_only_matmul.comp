@@ -1,4 +1,6 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
+#include "f32_dot.glsl"
 
 // Each workgroup decodes one GGUF weight row against up to four F32 tokens.
 // Keep weights packed across the upload, cache and dispatch.
@@ -76,6 +78,7 @@ float decode(uint slot, uint base, uint i) {
 }
 
 shared vec4 partial[64];
+shared vec4 residual[64];
 
 void main() {
     uint slot = gl_WorkGroupID.z % pc.group_count;
@@ -87,24 +90,36 @@ void main() {
     uint inputs = min(4u, pc.token_rows - token);
     uint width = pc.block_bytes <= 34u ? 32u : 256u;
     vec4 sum = vec4(0.0);
+    vec4 low = vec4(0.0);
     for (uint k = lane; k < pc.n_in; k += 64u) {
         uint base = (row * pc.blocks_per_row + k / width) * pc.block_bytes;
         float w = decode(slot, base, k % width);
         for (uint t = 0u; t < inputs; ++t) {
             float x = uintBitsToFloat(arena.data[pc.input_word + (token + t) * pc.input_stride + k]);
-            sum[t] = fma(w, x, sum[t]);
+            precise float product = w * x;
+            vec2 wide = add_f32_wide(vec2(sum[t], low[t]), product);
+            sum[t] = wide.x;
+            low[t] = wide.y;
         }
     }
     partial[lane] = sum;
+    residual[lane] = low;
     barrier();
     for (uint step = 32u; step > 0u; step /= 2u) {
-        if (lane < step) partial[lane] += partial[lane + step];
+        if (lane < step) {
+            for (uint t = 0u; t < inputs; ++t) {
+                vec2 wide = add_f32_wide(
+                    vec2(partial[lane][t], residual[lane][t]), partial[lane + step][t]);
+                partial[lane][t] = wide.x;
+                residual[lane][t] = wide.y + residual[lane + step][t];
+            }
+        }
         barrier();
     }
     if (lane == 0u) {
         uint output_word = slot == 0u ? pc.output0_word : (slot == 1u ? pc.output1_word : pc.output2_word);
         uint stride = slot == 0u ? pc.stride0 : (slot == 1u ? pc.stride1 : pc.stride2);
         for (uint t = 0u; t < inputs; ++t)
-            arena.data[output_word + (token + t) * stride + row] = floatBitsToUint(partial[0][t]);
+            arena.data[output_word + (token + t) * stride + row] = floatBitsToUint(partial[0][t] + residual[0][t]);
     }
 }

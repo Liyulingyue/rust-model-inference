@@ -355,5 +355,171 @@
         "pass": false
       }
     }
+  },
+  "packed_accumulation_follow_up": {
+    "base_commit": "d629ce8d4ee2ebfe78feb0099f30de9d7c4ae39a",
+    "source_sha256": {
+      "src/ops/kernel/weight_only.rs": "bae44a47cbdad1d1c3d63286f7e792515df92e8c9ccbead3a4a51e58568845a9",
+      "shaders/glsl/weight_only_matmul.comp": "6ad5044a9d75a77e67e9a7792a8e0cbe3e78932e40c7d4484ad01cc3f732beb1",
+      "shaders/bin/weight_only_matmul.spv": "f7520575baa0c6e9fcbeba0973a23fded7ab0fbe8e7525fa2652b3bf098d2f8f"
+    },
+    "binaries": {
+      "cli": "68243bde4b90bb0f4294eb630c52da9aa9f07beb86dcdd59d5d874052933931a",
+      "server": "dc9d82adbe9061b62f34caee19bbcbfad75cef28ae09fd6f23484012d1815a9e",
+      "lib_test": "0529e64b6cd2e7e420b5f5b35468727c797bd6c72805361e7fed4b5371760ddf"
+    },
+    "cancellation_fixture": {
+      "columns": 192,
+      "rows": 33,
+      "last_output_expected": 3.25,
+      "baseline_output_cpu_and_vulkan": 0.25,
+      "cpu_and_vulkan_pass_with_wide_accumulation": true
+    },
+    "component_columns": [
+      "format",
+      "compute",
+      "checkpoints",
+      "pass",
+      "worst_flow_rrmse",
+      "device_projections"
+    ],
+    "component_rows": [
+      ["BF16", "auto", 15, true, 1.08004542652658e-05, 639],
+      ["BF16", "cpu", 15, true, 1.9127606512177973e-05, 0],
+      ["BF16", "vulkan", 15, true, 1.08004542652658e-05, 639],
+      ["F16", "auto", 15, true, 2.260101800231575e-05, 639],
+      ["F16", "cpu", 15, true, 2.260101800231575e-05, 0],
+      ["F16", "vulkan", 15, true, 2.260101800231575e-05, 639],
+      ["F32", "auto", 15, true, 1.2271870849415315e-05, 639],
+      ["F32", "cpu", 15, true, 1.2271870849415315e-05, 0],
+      ["F32", "vulkan", 15, true, 1.2271870849415315e-05, 639],
+      ["Q4_0", "auto", 15, true, 0.00046527866805650645, 639],
+      ["Q4_0", "cpu", 15, true, 0.00046527866805650645, 0],
+      ["Q4_0", "vulkan", 15, true, 0.00046527866805650645, 639],
+      ["Q4_1", "auto", 15, true, 2.5770600349973885e-05, 639],
+      ["Q4_1", "cpu", 15, true, 2.5770600349973885e-05, 0],
+      ["Q4_1", "vulkan", 15, true, 2.5770600349973885e-05, 639],
+      ["Q4_K", "auto", 15, true, 3.611612631155237e-05, 639],
+      ["Q4_K", "cpu", 15, true, 3.611612631155237e-05, 0],
+      ["Q4_K", "vulkan", 15, true, 3.611612631155237e-05, 639],
+      ["Q5_K", "auto", 15, true, 2.366314659064577e-05, 639],
+      ["Q5_K", "cpu", 15, true, 2.366314659064577e-05, 0],
+      ["Q5_K", "vulkan", 15, true, 2.366314659064577e-05, 639],
+      ["Q6_K", "auto", 15, true, 3.681862211727041e-05, 639],
+      ["Q6_K", "cpu", 15, true, 3.681862211727041e-05, 0],
+      ["Q6_K", "vulkan", 15, true, 3.681862211727041e-05, 639],
+      ["Q8_0", "auto", 15, true, 3.276705122755746e-05, 639],
+      ["Q8_0", "cpu", 15, true, 3.276705122755746e-05, 0],
+      ["Q8_0", "vulkan", 15, true, 3.276705122755746e-05, 639]
+    ],
+    "q4_0_connected_waveforms": {
+      "auto": {
+        "greedy_ids_match_cpu": true,
+        "f32": {
+          "max_abs": 0.00018359534442424774,
+          "rmse": 1.6391652110008526e-05,
+          "relative_rmse": 0.0005660596217477145,
+          "cosine": 0.9999998397951313,
+          "gate": {
+            "maximum_relative_rmse": 0.01,
+            "minimum_cosine": 0.9999,
+            "maximum_absolute_error": 0.01
+          },
+          "pass": true
+        },
+        "pcm16": {
+          "max_abs": 0.00018310546875,
+          "rmse": 1.7656000730092143e-05,
+          "relative_rmse": 0.0006099568503673888,
+          "cosine": 0.9999998139777041,
+          "gate": {
+            "maximum_relative_rmse": 0.01,
+            "minimum_cosine": 0.9999,
+            "maximum_absolute_error": 0.01
+          },
+          "pass": true
+        }
+      },
+      "vulkan": {
+        "greedy_ids_match_cpu": true,
+        "f32": {
+          "max_abs": 0.00018359534442424774,
+          "rmse": 1.6391652110008526e-05,
+          "relative_rmse": 0.0005660596217477145,
+          "cosine": 0.9999998397951313,
+          "gate": {
+            "maximum_relative_rmse": 0.01,
+            "minimum_cosine": 0.9999,
+            "maximum_absolute_error": 0.01
+          },
+          "pass": true
+        },
+        "pcm16": {
+          "max_abs": 0.00018310546875,
+          "rmse": 1.7656000730092143e-05,
+          "relative_rmse": 0.0006099568503673888,
+          "cosine": 0.9999998139777041,
+          "gate": {
+            "maximum_relative_rmse": 0.01,
+            "minimum_cosine": 0.9999,
+            "maximum_absolute_error": 0.01
+          },
+          "pass": true
+        }
+      }
+    },
+    "q4_0_connected_seconds": {
+      "cpu": 22.969,
+      "auto": 18.231,
+      "vulkan": 24.514
+    },
+    "q4_0_entrypoints": [
+      ["cpu", true, 21.973024500002794, 17280, 0, 200, 0.0, 200, 0.0, 200, 2, 0],
+      ["auto", true, 21.104978625000513, 17280, 639, 200, 0.0, 200, 0.0, 200, 2, 2556],
+      ["vulkan", true, 18.45147045900012, 17280, 639, 200, 0.0, 200, 0.0, 200, 2, 2556]
+    ],
+    "d629ce8d4_block_format_cli_http_sse_passed": 18,
+    "aion_projection_regression": {
+      "prompt": "Reply exactly with OK.",
+      "kv": "f32",
+      "threads": 8,
+      "reference": "Aion with the same GGUF, policy and backend before the shared packed-projection change",
+      "rows": [
+        ["Q4_0-cpu", 2, 5.35171009211745e-07, 9.492039680480957e-06, true],
+        ["Q4_0-vulkan", 2, 4.200743353913068e-07, 7.3909759521484375e-06, true],
+        ["Q4_1-cpu", 2, 6.614392575715367e-07, 9.059906005859375e-06, true],
+        ["Q4_1-vulkan", 2, 4.0609944599827334e-07, 8.106231689453125e-06, true],
+        ["Q4_K-cpu", 2, 6.504648181489154e-07, 9.5367431640625e-06, true],
+        ["Q4_K-vulkan", 2, 4.3410285782157176e-07, 7.987022399902344e-06, true],
+        ["Q5_K-cpu", 2, 5.679158097928458e-07, 8.106231689453125e-06, true],
+        ["Q5_K-vulkan", 2, 5.55657005733663e-07, 9.059906005859375e-06, true],
+        ["Q6_K-cpu", 2, 5.001580361655827e-07, 8.106231689453125e-06, true],
+        ["Q6_K-vulkan", 2, 4.790620203536544e-07, 8.58306884765625e-06, true],
+        ["Q8_0-cpu", 2, 5.98327947117927e-07, 9.775161743164062e-06, true],
+        ["Q8_0-vulkan", 2, 4.1447540706652285e-07, 8.881092071533203e-06, true]
+      ],
+      "columns": [
+        "case",
+        "checkpoints",
+        "worst_rrmse",
+        "worst_max_abs",
+        "exact_greedy"
+      ]
+    },
+    "q4_0_bundle_sha256": "01af02947f36aa4c9a54482fc031bb6fa13fb7504375e62903f34f30c66cc636",
+    "entrypoint_columns": [
+      "compute",
+      "pass",
+      "cli_seconds",
+      "cli_samples",
+      "cli_device_projections",
+      "http_wav_status",
+      "http_wav_rrmse",
+      "http_pcm_status",
+      "http_pcm_rrmse",
+      "http_sse_status",
+      "http_sse_chunks",
+      "http_device_projections"
+    ]
   }
 }

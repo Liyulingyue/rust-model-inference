@@ -188,25 +188,36 @@ impl Execution {
 fn check_weight_only_projection(execution: Execution) {
     use crate::ops::kernel::{QuantizedTensor, Weight};
 
+    let width = 192;
     let mut block = [0u8; 34];
     block[..2].copy_from_slice(&crate::ops::f32_to_f16(1.0).to_le_bytes());
     block[2] = 3;
+    let bytes = block.repeat(width / 32);
     let weight = Weight::from_quantized(QuantizedTensor::from_bytes(
-        &block,
+        &bytes,
         crate::GGMLType::Q8_0,
-        32,
+        width,
         1,
     ));
     let linear = Linear::from_weight(weight, Some(vec![0.25])).unwrap();
-    let mut row = [0.0; 32];
+    let mut row = vec![0.0; width];
     row[0] = 0.002;
     row[31] = 8.0;
+    let mut input = row.repeat(33);
+    let tail = &mut input[32 * width..];
+    tail.fill(0.0);
+    tail[0] = 1e8;
+    tail[64] = 1.0;
+    tail[128] = -1e8;
     let output = execution
         .with_weight_only_projections()
-        .linear(&linear, &ComputePool::new(2), &row.repeat(33), 33)
+        .linear(&linear, &ComputePool::new(2), &input, 33)
         .unwrap();
     assert_eq!(output.len(), 33);
-    assert!(output.iter().all(|value| (value - 0.256).abs() < 1e-6));
+    assert!(output[..32]
+        .iter()
+        .all(|value| (value - 0.256).abs() < 1e-6));
+    assert!((output[32] - 3.25).abs() < 1e-6, "{}", output[32]);
 }
 
 #[test]

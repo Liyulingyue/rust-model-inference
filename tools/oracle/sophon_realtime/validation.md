@@ -289,3 +289,15 @@ On M3 Max, the six block formats pass the conditioning checks with runtime QDQ a
 All 27 format/backend runs, including the nine F32/F16/BF16 controls, pass all 15 checkpoints against the same-GGUF pinned PyTorch reference. The Flow gate is rRMSE at most 0.001 and cosine at least 0.999999. The comparison uses four speech tokens, two prompt tokens, 12 Flow frames and a separate eight-frame HiFT input. Each Auto and strict Vulkan component run reports 639 device projections. [Binary, input and per-format timing evidence](flow-activation-results.json)
 
 Standalone Q4_0 TTS with `你好。`, `brand_zh`, greedy sampling and seed 0 produces 18 speech tokens and 17,280 mono 24 kHz samples. For CPU, Auto and strict Vulkan, CLI and HTTP WAV/PCM agree within the waveform gate and SSE emits two audio chunks followed by a done event. In the connected waveform comparison against CPU, Auto and strict Vulkan both record rRMSE 0.01441872 and cosine 0.99989605, outside the original 0.01 and 0.9999 limits.
+
+### Packed projection accumulation
+
+On the Q4_0 connected fixture, replaying the device mel with the CPU excitation gives waveform rRMSE `2.19e-4`. Replaying the device excitation with the CPU mel gives `1.44e-2`. The F0 predictors agree with identical mel, and the excitation amplifies differences propagated through Flow. Replaying 636 packed projections with the same input gives a maximum CPU/device rRMSE of `6.38e-7`. Using host-style packed projection reductions on the device gives waveform rRMSE `4.42e-2`. A separate replay with CPU packed projections locates a remaining difference in the fourth Flow attention step.
+
+Packed projections now retain small terms during reduction. The CPU uses independent F64 accumulators for F32 products and Vulkan compensates both the lane sums and the workgroup reduction. The 33-row cancellation fixture previously produced `0.25` in the affected row on both backends. Both now return `3.25` within the test tolerance.
+
+On M3 Max the Q4_0 connected sample keeps the same 18 speech tokens across all three policies. Auto and strict Vulkan both reach rRMSE `5.66e-4` on the F32 waveform and `6.10e-4` on PCM16 against CPU, within the original `0.01` gate. CPU, Auto and strict Vulkan each pass CLI and HTTP WAV/PCM/SSE. Both GPU policies execute 639 device projections for the CLI sample. The same-host CLI measurements are 22.97, 18.23 and 24.51 seconds including load time.
+
+The same 27 short component runs pass all 15 checkpoints under the independent PyTorch gates. The worst Flow rRMSE is `4.66e-4`. For the shared packed projection caller Aion, a real two-prediction fixture retains the same greedy IDs across the six block formats on CPU and Vulkan, with maximum before/after logit rRMSE `6.62e-7`. [Build hashes, entrypoints and numerical evidence](flow-activation-results.json)
+
+On the preceding `d629ce8d4` build, all 18 block-format CLI and HTTP WAV/PCM/SSE combinations pass within their own backend. The cross-backend comparisons still differ in length for Q4_K Auto and exceed the waveform gate for Q5_K Auto and strict Vulkan.
