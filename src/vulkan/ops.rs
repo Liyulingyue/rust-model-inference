@@ -311,8 +311,13 @@ const Q2_K_MATMUL: usize = 83;
 const Q3_K_MATMUL: usize = 84;
 const Q4_K_MATMUL_TILED_DP4A: usize = 85;
 const Q5_K_MATMUL_TILED_DP4A: usize = 86;
-const WEIGHT_ONLY_MATMUL: usize = 85;
-const CACHED_ATTENTION: usize = 86;
+// The two DP4A shaders above were inserted into `OPERATOR_SHADERS` at 85 and
+// 86, so these two indices have to move with them: they used to be 85 and 86
+// and now point at the DP4A shaders instead of their own. The wrong SPIR-V
+// means the weight-only linear path and the cached-attention path run
+// another operator's kernel.
+const WEIGHT_ONLY_MATMUL: usize = 87;
+const CACHED_ATTENTION: usize = 88;
 
 fn silu_exp_mode(approximate: bool) -> u32 {
     if !approximate {
@@ -11629,14 +11634,24 @@ mod tests {
             (Q2_K_MATMUL, "q2_k_matmul", Q2_K_MATMUL_SHADER),
             (Q3_K_MATMUL, "q3_k_matmul", Q3_K_MATMUL_SHADER),
             (
-                CACHED_ATTENTION,
-                "cached_attention",
-                CACHED_ATTENTION_SHADER,
+                Q4_K_MATMUL_TILED_DP4A,
+                "q4_k_matmul_tiled_dp4a",
+                Q4_K_MATMUL_TILED_DP4A_SHADER,
+            ),
+            (
+                Q5_K_MATMUL_TILED_DP4A,
+                "q5_k_matmul_tiled_dp4a",
+                Q5_K_MATMUL_TILED_DP4A_SHADER,
             ),
             (
                 WEIGHT_ONLY_MATMUL,
                 "weight_only_matmul",
                 WEIGHT_ONLY_MATMUL_SHADER,
+            ),
+            (
+                CACHED_ATTENTION,
+                "cached_attention",
+                CACHED_ATTENTION_SHADER,
             ),
         ];
         for (index, name, shader) in operators {
