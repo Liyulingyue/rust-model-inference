@@ -39,6 +39,20 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       把每层的多个投影合成一次提交（共享 linear executor 已有 `run_group`），以及把
       NAR 的 prefix+velocity 两次前向的合成一次提交；设备侧 GEMV 的效率也需要单独看
       （每 workgroup 64 输出通道 × 32 帧的 tiling 对 rows=1 是否合适）。
+- [ ] **aarch64 的 Q4_K 有两套互不相同的实现，GPU 落在中间** —
+      2026-11-30 在 aarch64（GB10）实测：合成权重下 GPU 输出与 CPU 的
+      `vec_dot_q4k_q8k` **872/2048 不同，最大 416 ULP**（绝对差 1.14e-5）。
+      根因是 aarch64 上 `vec_dot_q4k_q8k` 派发到 **NEON 内核**，而标量/AVX2
+      是另一套归约，两者本身差 1586/2048（最大 3680 ULP）——基线里
+      `neon_k::q4k_neon_matches_scalar_*` 两条失败说的就是这件事。GPU 的
+      Q4_K 路径用 `push[14]=1` 切「每块先整数归约」本是为了跟 NEON 内核对齐，
+      但结构仍不同；`#281` 的 tiled DP4A shader 则明确转录的是 **x86 AVX2**
+      内核（注释：「must match `vec_dot_q4k_q8k_avx2` bit for bit」），
+      在 aarch64 上与本机 CPU **结构上**不可能一致。
+      ⇒ **aarch64 上任何「Q4_K GPU 与 CPU 逐位一致」的说法都不成立**，
+      而 `ops.rs` 里 `kquant_tiled_enabled` 的注释写的是「bit-exact against
+      the CPU AVX2 kernels either way」，对的是 AVX2 内核、不是本机内核。
+      详见 [TODO-080](#todo-080-aarch64-的-q4_k-有两套互不相同的实现gpu-落在中间)。
 - [ ] **HTTP 带图对话的端到端验证（需要可配对的文本塔 + mmproj）** —
       2026-11-20：HTTP 多模态图片输入的实现已齐，但**真模型带图对话**还没在本机跑通——本地只有
       MiniCPM-V 4.7 的 mmproj（1B 文本塔缺失）和 Qwen3.5-2B 的文本塔（mmproj 缺失），
@@ -2547,6 +2561,91 @@ TODO-036 收口前的两条待办（2026-11-27 记）：
    但破坏位对齐）。每行约 320 个 double 加法，理论相对层内 matmul
    可忽略，但 4B 的 generation t/s 前后对比没有实测。顺带可复核
    0.6B 的数字没回退。
+
+### TODO-036 的 aarch64 结论（2026-11-30 在 aarch64 / NVIDIA GB10 实测）
+
+上面两条待办都已收口，结论与作者的预期**不完全一致**，逐条更正。
+
+**（1）合同在 aarch64 上确实会失败，转录确实修好了它** —— main（`5214caef`）
+在本机跑 Qwen3-4B Q8_0（`--gpu --kv-cache f16`）时**两条合同都失败**：
+
+- `model logit mismatch at 0: gpu=8.6251 cpu=8.500559 abs=0.12454128
+  rel=0.014650952`（容差 abs 2e-3 + rel 2e-3）
+- `model KV mismatch at layer 0 K index 2049: gpu=16737 cpu=16736`
+
+转录后的分支两条都过，输出 `The capital of France is **Paris**`。所以作者
+担心的「ULP 漂移会在那台机器重现」**成立**，而这个修法有效。
+
+**但「两侧 CPU 归约是同一个求和」在 aarch64 上原本并不成立**：
+`sum_sq_f32_neon`（16 元素批 → 8 条 f64 lane 累加 → 末尾横向归约）与
+shader 转录的 AVX2 顺序（每 8 元组一棵树 → 组贡献顺序累进单一 acc）不是
+同一个求和。实测（每宽度 20 000 行 × 三种数据分布）：
+
+| 宽度 | f64 和不同的行 | 最大 f64 ULP | f32 `mean_sq` 翻转 | normed 输出不同的元素 |
+|---|---|---|---|---|
+| 1024（0.6B） | 661（3.31%） | 2 | **0** | **0** |
+| 2560（4B） | 3 077（15.38%） | 3 | **0** | **0** |
+| 4096（8B） | 5 117（25.59%） | 3 | **0** | **0** |
+
+用 massive activation 形状（少数维度大很多，LLM 里真实存在）时更极端：
+67% / 82% / 90% 的行不同，最大 17 ULP。
+
+**这个差不会传导**：唯一的耦合点是 `mean_sq = (sum/n) as f32` 的 f32 舍入，
+6 万行（三种分布 × 三个宽度 × 20 000 行）实测**零翻转**，最终 normed 输出
+逐元素相同 —— 这正是转录后 ARM 合同能过的原因。但那是概率（f64 相对差
+~3e-16 vs f32 粒度 6e-8 ⇒ 每行 ~5e-9），不是保证。
+
+**已修（把统计成立变成结构成立）**：`sum_sq_f32` 现在在 AVX2 / NEON / 标量
+fallback 三条路径上是**同一个顺序**（`sum_sq_f32_reference_order`，
+`src/ops/dot.rs`），NEON 内核照抄 shader 的每 8 元组树。于是 GPU 与 CPU 的
+`mean_sq` 是**同一个 f64**，位对齐不再依赖 f32 舍入吸收。附带收益：NEON 的
+累加链从 n/4 缩到 n/8，微基准（宽度 1024 / 2560 / 4096）**快 34% / 40% /
+41%**（77.2 vs 117.7、189.1 vs 315.4、301.4 vs 514.9 ns/行）。
+
+**顺带发现一处「验证空测」并修掉**：`check_rms_norm_exact` 原来的输入幅度
+只有 [0.5, 1.5)，f64 的和可精确表示 ⇒ 任何归约顺序都给出同一个结果，那条
+「GPU 与 CPU 逐位一致」**根本没测顺序**（aarch64 上通过与顺序无关）。已换成
+跨 ~21 个 binade 的幅度分布（116/129 与 121/129 行的 f64 和对顺序敏感）并
+加敏感度自检。**但要注意这条 GPU 探针在原理上仍不是顺序守卫**：可观测量
+是 normed 输出，f64 的顺序差在 `mean_sq` 的 f32 舍入处被吸收。顺序的守卫
+放在 CPU 侧：`ops::matmul_tests::sum_sq_f32_matches_the_shared_reduction_order`
+（把旧 NEON 顺序换回去它会失败，已实测）。
+
+**（2）perf 不是「可忽略」，是 20–25%** —— aarch64 GB10，`--gpu --kv-cache
+f16`，greedy 64 token，generation t/s 中位数：
+
+| 变体 | rms_norm | softmax | 0.6B Q8_0 | 4B Q8_0 |
+|---|---|---|---|---|
+| main `5214caef` | 64-lane Kahan 树 | main | **78.9** | **20.3** |
+| 分支（lane 0 串行） | 分支 | 分支 | **59.3** | **16.2** |
+| 变体 A | **main** | 分支 | **78.2** | — |
+| 变体 B | 分支 | **main** | **58.8** | — |
+
+（main 的 4B 需要一个**只用于测量**的构建关掉合同检查才能留在 GPU 路径上；
+它本身两条合同都失败，跑的是 CPU 回退路径，数字不可直接比。）
+
+⇒ 代价 **100% 来自 `rms_norm.comp` 的 lane 0 串行归约**：变体 A 换回 main
+的 rms_norm 就回到 78.2 t/s，变体 B 换回 main 的 softmax 仍是 58.8 t/s。
+softmax 的 glibc expf 转录只占 0.9%（78.2 vs 78.9）。作者的「每行约 320 个
+double 加法，理论相对层内 matmul 可忽略」判断**不成立**：代价不是加法次数，
+而是**整行归约被压到单个 lane**（64 个 lane 里 63 个空转，行读不合并）。
+
+**已修（两阶段，顺序不变）**：phase 1 让 64 个 lane 并行算各组的树（读合并，
+表达式与串行版逐字相同）并把 f64 的组值放进 shared memory；phase 2 只让
+lane 0 按 CPU 的顺序把组值累进单一 acc —— 唯一必须串行的是每 8 元素一次
+的加法。结果与串行版**逐位相同**（`operator=rms_norm exact_bits=true`，在
+顺序敏感数据上），而 0.6B 回到 **76.7 t/s**、4B 回到 **19.9 t/s**
+（分别收回 95% / 97%）。宽度超过 `MAX_GROUPS * 8`（>4096 元素）的行退回
+串行路径。
+
+**（3）顺带发现 main 上一个与架构无关的真 bug（已修）**：`#281` 往
+`OPERATOR_SHADERS` 里插了两个 DP4A shader（索引 85 / 86），但没把
+`WEIGHT_ONLY_MATMUL`（85）与 `CACHED_ATTENTION`（86）后移 ⇒ **weight-only
+linear 路径与 cached-attention 路径在任何设备上都会拿错 SPIR-V**（跑的是
+Q4_K / Q5_K tiled DP4A 的 kernel）。守卫测试
+`vulkan::ops::tests::operator_indices_match_shader_modules` 能抓到，但它
+需要 Vulkan 设备，CI 无 GPU 时不跑 ⇒ #281 的 CI 是绿的。已修（常量改 87 /
+88，守卫测试表补上两个新 shader）。
 
 ### TODO-037: `--threads` 等于核数时 CPU 吞吐塌 29 倍
 
@@ -5255,3 +5354,50 @@ let host_writes_early = self.ops.staging.is_none();
 `src/models/idol/conditioning_vae.rs`、
 `src/vulkan/ops.rs`（`BatchedLinearRuntime::matmul_rows`）、
 [SUPPORTED_MODELS.md](SUPPORTED_MODELS.md)（Idol 行）。
+
+### TODO-080: aarch64 的 Q4_K 有两套互不相同的实现，GPU 落在中间
+
+2026-11-30 在 aarch64（NVIDIA GB10）上跑全量 lib 套件时发现，与 #281 的
+Q4_K/Q5_K tiled DP4A 路径相关。**这是 main 上已存在的问题，不是 TODO-036
+引入的**：在 `5214caef` 上单独跑同一个测试，失败数字完全一样。
+
+**现象**：合成权重（Q4_K，n_in=1024，rows=4）下，GPU 输出与 CPU 的
+`vec_dot_q4k_q8k` **872/2048 不同**，最大差 **416 ULP**（绝对差 1.14e-5）——
+不是舍入差，是算法不同。
+
+**三方的关系**（同一批数据）：
+
+| 比较 | 不同数 | 最大 ULP |
+|---|---|---|
+| GPU vs aarch64 的 NEON 参考 | 872/2048 | 416 |
+| GPU vs 标量参考 | 1566/2048 | 4096 |
+| **aarch64 的 NEON 内核 vs 标量参考** | **1586/2048** | **3680** |
+
+⇒ 根因是 **aarch64 上有两套互不相同的 Q4_K 实现**：
+`vec_dot_q4k_q8k` 在 aarch64 上派发到 `neon_k::vec_dot_q4k_q8k_neon`
+（`src/ops/quant/mod.rs`），而标量/AVX2 版本是另一套归约；基线里
+`ops::quant::neon_k::tests::q4k_neon_matches_scalar_multi_block` /
+`_single_block` 两条失败说的就是这件事。GPU 的 Q4_K 路径用
+`push[14] = 1`（`src/vulkan/ops.rs` 的 aarch64 分支）切到「每块先整数归约」
+模式，本来是为了跟 NEON 内核对齐，但两边的**结构**仍不同。
+
+**为什么它现在才炸**：`#281` 的 `q4_k_matmul_tiled_dp4a.comp` 注释里明写
+「must match `vec_dot_q4k_q8k_avx2` bit for bit」，即它转录的是 **x86 AVX2**
+的 CPU 内核（8 lane f32 fma + `hsum_ps` 宽对树）。在 aarch64 上 CPU 内核是
+NEON 版 ⇒ 新的 tiled 路径与 CPU **结构上**就不可能一致。该路径默认关闭
+（`RMI_GPU_KQUANT_TILED=1` 才开），但 `ops.rs` 里那句注释「the shaders are
+bit-exact against the CPU AVX2 kernels either way」在 aarch64 上是错的
+（对的是 AVX2 内核，不是本机内核）。
+
+**需要做的**：
+
+1. 定一个 aarch64 的 Q4_K **权威顺序**：要么让 NEON 内核与标量/AVX2 逐位
+   一致（先解决基线里那两条 `q4k_neon_matches_scalar_*`），要么让 GPU 的
+   Q4_K shader 按 NEON 内核的结构转录。现状是「两套实现 + GPU 落在中间」，
+   任何「Q4_K GPU 与 CPU 逐位一致」的说法在 aarch64 上都不成立。
+2. `#281` 的 tiled DP4A shader 若要支持 aarch64，需要按本机 CPU 内核再转录
+   一次，或者显式 gate 掉 aarch64。
+3. `ops.rs` 里 `kquant_tiled_enabled` 的那段注释要更正（aarch64 上不成立）。
+
+**与 TODO-036 的关系**：无。本条目属 K-quant 的 GPU↔CPU 位对齐，与
+rms_norm / softmax 的归约顺序无关；TODO-036 的结论不依赖它。

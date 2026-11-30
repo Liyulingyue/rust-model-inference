@@ -11,28 +11,25 @@
 //   rstd    = 1 / sqrt(mean_sq + eps)
 //   out[j]  = group[j] * rstd * norm[j]
 //
-// This is `rms_norm_grouped`, and the shared `rms_norm.comp` kernel already
-// reproduces the CPU's `rms_norm` bit for bit -- including the compensated
-// sum of squares, the Newton-refined square root and the correctly rounded
+// This is `rms_norm_grouped`, and the shared `rms_norm.comp` kernel
+// reproduces the CPU's `rms_norm` bit for bit -- including the sum of
+// squares, the Newton-refined square root and the correctly rounded
 // reciprocal. This kernel is the same computation with one difference: the
 // group weights are **per group**, so the weight index carries the group's
 // offset (`group * group_len + j`) where the shared kernel reuses one
 // weight vector for every row.
 //
-// The shared kernel cannot be reused as is (its weight buffer has no row
-// stride), and the shared shader is left untouched so llama, qwen3 and
-// qwen35 keep their own path.
-//
-// The sum of squares is accumulated in F64, like the CPU's `sum_sq_f32`
-// (the NEON path widens the F32 products into two F64 accumulators). The
-// shared kernel accumulates in F32 with a compensated chain, which is
-// accurate to about one ulp of the total -- and one ulp of the total is
-// exactly the granularity of the F32 `mean_sq` the CPU rounds to, so the
-// two can disagree on the last bit of `mean_sq` and hence on the last bit
-// of `rstd`. Accumulating in F64 makes the sum accurate to about 1e-16
-// relative, so the F32 `mean_sq` is the correctly rounded value of the
-// same sum on both sides. The squares themselves stay F32, because the CPU
-// computes `value * value` in F32 before widening.
+// The sum of squares is accumulated in F64, like the CPU's `sum_sq_f32`.
+// This kernel reduces with a 64-lane F64 tree, which is a *different*
+// summation order than the CPU's shared order (the CPU folds each group of
+// 8 into one sequential accumulator; see
+// `sum_sq_f32_reference_order` in `src/ops/dot.rs`). The tree is accurate
+// to about 1e-16 relative, so the F32 `mean_sq` -- the granularity at
+// which the CPU rounds -- is the correctly rounded value of the same sum on
+// both sides, and the F32 `rstd` therefore agrees. That is a statistical
+// argument, not a bit-exact one: the shared `rms_norm.comp` avoids it by
+// transcribing the CPU order exactly. The squares themselves stay F32,
+// because the CPU computes `value * value` in F32 before widening.
 //
 // The shared kernel cannot be reused as is (its weight buffer has no row
 // stride), and the shared shader is left untouched so llama, qwen3 and
