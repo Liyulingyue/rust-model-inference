@@ -17,7 +17,7 @@ NOISE_SIGMA_MAX_ABS = 1e-6
 PIXEL_MAE = 6.0
 PIXEL_CHANNEL_MAE = 10.0
 TEXT_NAMES = (
-    "text_mllm_embeddings", "text_mllm_h1", "text_mllm_h5", "text_mllm_h12", "text_mllm_h20",
+    "text_mllm_embeddings", "text_mllm_h1", "text_mllm_h2", "text_mllm_h5", "text_mllm_h12", "text_mllm_h20",
     "text_direct", "text_connector_in", "text_connector_hidden", "text_connector",
 )
 DIT_NAMES = (

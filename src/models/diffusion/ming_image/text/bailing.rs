@@ -91,7 +91,7 @@ impl<'a> Bailing<'a> {
                 super::super::trace(name, hidden, &[tokens.ids.len(), HIDDEN])?;
             }
         }
-        normalize(hidden, &self.norm, RMS_EPS, true);
+        normalize(hidden, &self.norm, RMS_EPS);
         copy_direct_hidden(&mut direct, hidden, 2);
         #[cfg(feature = "parity-trace")]
         super::super::trace("text_mllm_h20", hidden, &[tokens.ids.len(), HIDDEN])?;
@@ -169,15 +169,15 @@ impl<'a> Layer<'a> {
         first_moe: bool,
     ) -> Result<(), String> {
         let mut norm = hidden.to_vec();
-        normalize(&mut norm, &self.input_norm, RMS_EPS, true);
+        normalize(&mut norm, &self.input_norm, RMS_EPS);
         let [mut qkv] = project(pool, scratch, [&self.qkv], &norm)?;
         round_bf16(&mut qkv);
         let scale = (HEAD_DIM as f32).sqrt().recip();
         for (row, angles) in qkv.chunks_exact_mut(QKV_WIDTH).zip(rope) {
             let (query, kv) = row.split_at_mut(QUERY_WIDTH);
             let key = &mut kv[..KV_WIDTH];
-            normalize(query, &self.query_norm, RMS_EPS, true);
-            normalize(key, &self.key_norm, RMS_EPS, true);
+            normalize(query, &self.query_norm, RMS_EPS);
+            normalize(key, &self.key_norm, RMS_EPS);
             for head in query
                 .chunks_exact_mut(HEAD_DIM)
                 .chain(key.chunks_exact_mut(HEAD_DIM))
@@ -195,7 +195,7 @@ impl<'a> Layer<'a> {
         round_bf16(hidden);
 
         norm.copy_from_slice(hidden);
-        normalize(&mut norm, &self.post_norm, RMS_EPS, true);
+        normalize(&mut norm, &self.post_norm, RMS_EPS);
         let feed_forward = match &self.mlp {
             FeedForward::Dense(mlp) => mlp.forward(pool, scratch, &norm)?,
             FeedForward::Mixture(mlp) => mlp.forward(pool, scratch, &norm, ids, first_moe)?,

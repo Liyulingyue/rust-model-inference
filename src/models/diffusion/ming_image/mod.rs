@@ -255,7 +255,7 @@ impl Pipeline {
             let vision = reference
                 .map(|input| vision::Vision::load(&mllm)?.encode(&self.pool, input))
                 .transpose()?;
-            let condition = text::TextConditioner::with_native_connector(
+            let condition = text::TextConditioner::with_bf16_conditioning(
                 &mllm,
                 &connector,
                 &mlp,

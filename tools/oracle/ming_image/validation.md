@@ -81,8 +81,19 @@ The self-review found that Pillow resamples RGBA in premultiplied form. The
 Rust edit preprocessor and output resize now follow that alpha handling.
 A Pillow fixture caught transparent RGB bleeding into the neighboring pixel
 before the fix and passed afterward. On macOS, the reviewed branch had
-1,867 passing library tests against 1,850 on the base. Both runs had the
+1,868 passing library tests against 1,850 on the base. Both runs had the
 same 12 failures in Qwen Drive, NEON block quantization, and RoPE.
+
+The official BF16 loader casts the Qwen2 connector and conditioning
+projections, including norms and biases. Rust now casts those F32 parameters
+and keeps BF16 boundaries for the direct RMSNorm and projection, with F32
+accumulation. The projection matched a two-row PyTorch 2.9.1 CPU
+fixture within 0.002 absolute error on the default and scalar paths. The
+old F32 path produced 2.277493 where PyTorch produced 2.28125. The text
+comparison includes the output of the first MoE layer as a checkpoint.
+The published tokenizer was verified by SHA-256 and streamed into the
+generation and edit token fixture. Full-checkpoint text and image gates
+still need a run with the fix.
 
 ## Coverage
 

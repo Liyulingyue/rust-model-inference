@@ -4,16 +4,16 @@ mod bailing;
 
 use super::source::linear;
 use super::Condition;
-use crate::core::tensor::TensorSource;
+use crate::core::tensor::{GGMLType, MetaValue, TensorInfo, TensorSource};
 use crate::ops::kernel::PreparedRows;
 use crate::ops::nn::{attention_online, load_float_values, AttentionSpec, Linear};
 use crate::ops::{
-    bf16_round_inplace, bf16_to_f32, f32_to_bf16, rms_norm_inplace, rms_unit_inplace,
-    rope_neox_inplace, silu_inplace, vec_add_into, vec_mul_inplace,
+    bf16_round_inplace, bf16_to_f32, f32_to_bf16, rms_unit_inplace, rope_neox_inplace,
+    silu_inplace, vec_add_into, vec_mul_inplace,
 };
 use crate::ComputePool;
 use bailing::Bailing;
-use std::ops::Range;
+use std::{collections::HashMap, ops::Range};
 use tokenizers::Tokenizer;
 
 const HIDDEN: usize = 2048;
@@ -36,58 +36,87 @@ const IMAGE_PATCH: u32 = 157157;
 const IMAGE_END: u32 = 157159;
 const VIDEO_PATCH: u32 = 157175;
 
-// The published F32 connector tensors are rounded by the official BF16 loader.
-struct ConnectorSource<'a> {
+// The official BF16 loader casts the published F32 connector and projection parameters.
+struct Bf16Source<'a> {
     inner: &'a dyn TensorSource,
-    packed: std::collections::HashMap<String, (crate::core::tensor::TensorInfo, Vec<u16>)>,
+    packed: HashMap<String, (TensorInfo, Vec<u16>)>,
 }
 
-impl<'a> ConnectorSource<'a> {
-    fn new(inner: &'a dyn TensorSource) -> Result<Self, String> {
-        use crate::core::tensor::GGMLType;
-        let mut packed = std::collections::HashMap::new();
-        for i in 0..CONNECTOR_LAYERS {
-            for suffix in [
-                "self_attn.q_proj",
-                "self_attn.k_proj",
-                "self_attn.v_proj",
-                "self_attn.o_proj",
-                "mlp.gate_proj",
-                "mlp.up_proj",
-                "mlp.down_proj",
-            ] {
-                let name = format!("model.layers.{i}.{suffix}.weight");
-                let Some(info) = inner
-                    .tensor_info(&name)
-                    .filter(|info| info.ggml_type == GGMLType::F32)
-                else {
-                    continue;
-                };
-                let bytes = inner
-                    .tensor_slice(&name)
-                    .ok_or_else(|| format!("Missing {name} data"))?;
-                if Some(bytes.len() as u64) != info.checked_nbytes() {
-                    return Err(format!("Invalid {name} byte size"));
-                }
-                let values = bytes
-                    .chunks_exact(4)
-                    .map(|word| f32_to_bf16(f32::from_le_bytes(word.try_into().unwrap())).to_le())
-                    .collect();
-                let mut info = info.clone();
-                info.ggml_type = GGMLType::BF16;
-                packed.insert(name, (info, values));
+impl<'a> Bf16Source<'a> {
+    fn new(
+        inner: &'a dyn TensorSource,
+        names: impl IntoIterator<Item = String>,
+    ) -> Result<Self, String> {
+        let mut packed = HashMap::new();
+        for name in names {
+            let Some(info) = inner
+                .tensor_info(&name)
+                .filter(|info| info.ggml_type == GGMLType::F32)
+            else {
+                continue;
+            };
+            let bytes = inner
+                .tensor_slice(&name)
+                .ok_or_else(|| format!("Missing {name} data"))?;
+            if Some(bytes.len() as u64) != info.checked_nbytes() {
+                return Err(format!("Invalid {name} byte size"));
             }
+            let values = bytes
+                .chunks_exact(4)
+                .map(|word| f32_to_bf16(f32::from_le_bytes(word.try_into().unwrap())).to_le())
+                .collect();
+            let mut info = info.clone();
+            info.ggml_type = GGMLType::BF16;
+            packed.insert(name, (info, values));
         }
         Ok(Self { inner, packed })
     }
+
+    fn connector(inner: &'a dyn TensorSource) -> Result<Self, String> {
+        let layers = (0..CONNECTOR_LAYERS).flat_map(|i| {
+            [
+                "input_layernorm.weight",
+                "self_attn.q_proj.weight",
+                "self_attn.q_proj.bias",
+                "self_attn.k_proj.weight",
+                "self_attn.k_proj.bias",
+                "self_attn.v_proj.weight",
+                "self_attn.v_proj.bias",
+                "self_attn.o_proj.weight",
+                "post_attention_layernorm.weight",
+                "mlp.gate_proj.weight",
+                "mlp.up_proj.weight",
+                "mlp.down_proj.weight",
+            ]
+            .into_iter()
+            .map(move |suffix| format!("model.layers.{i}.{suffix}"))
+        });
+        Self::new(inner, layers.chain(["model.norm.weight".into()]))
+    }
+
+    fn conditioning(inner: &'a dyn TensorSource) -> Result<Self, String> {
+        Self::new(
+            inner,
+            [
+                "proj_directvlm.0.weight",
+                "proj_directvlm.1.weight",
+                "proj_directvlm.1.bias",
+                "proj_in.weight",
+                "proj_in.bias",
+                "proj_out.weight",
+                "proj_out.bias",
+            ]
+            .map(String::from),
+        )
+    }
 }
 
-impl TensorSource for ConnectorSource<'_> {
-    fn metadata(&self, key: &str) -> Option<&crate::core::tensor::MetaValue> {
+impl TensorSource for Bf16Source<'_> {
+    fn metadata(&self, key: &str) -> Option<&MetaValue> {
         self.inner.metadata(key)
     }
 
-    fn tensor_info(&self, name: &str) -> Option<&crate::core::tensor::TensorInfo> {
+    fn tensor_info(&self, name: &str) -> Option<&TensorInfo> {
         self.packed
             .get(name)
             .map(|(info, _)| info)
@@ -151,15 +180,16 @@ impl<'a> TextConditioner<'a> {
         })
     }
 
-    pub(super) fn with_native_connector<T>(
+    pub(super) fn with_bf16_conditioning<T>(
         mllm: &'a dyn TensorSource,
         connector: &dyn TensorSource,
-        mlp: &'a dyn TensorSource,
+        mlp: &dyn TensorSource,
         tokenizer: &Tokenizer,
         run: impl FnOnce(&TextConditioner<'_>) -> Result<T, String>,
     ) -> Result<T, String> {
-        let connector = ConnectorSource::new(connector)?;
-        let text = TextConditioner::load(mllm, &connector, mlp, tokenizer)?;
+        let connector = Bf16Source::connector(connector)?;
+        let mlp = Bf16Source::conditioning(mlp)?;
+        let text = TextConditioner::load(mllm, &connector, &mlp, tokenizer)?;
         run(&text)
     }
 
@@ -200,10 +230,13 @@ impl<'a> TextConditioner<'a> {
         let mut direct = self
             .bailing
             .encode(pool, &mut scratch, &tokens, &mut hidden)?;
-        let [direct] = {
-            normalize(&mut direct, &self.direct_norm, 1e-5, false);
-            project(pool, &mut scratch, [&self.direct_projection], &direct)?
-        };
+        let direct = project_direct(
+            pool,
+            &mut scratch,
+            &self.direct_norm,
+            &self.direct_projection,
+            &mut direct,
+        )?;
         #[cfg(feature = "parity-trace")]
         super::trace("text_direct", &direct, &[tokens.direct_rows, DIRECT_OUT])?;
 
@@ -219,7 +252,7 @@ impl<'a> TextConditioner<'a> {
         for layer in &self.connector {
             layer.forward(pool, &mut scratch, &mut connector)?;
         }
-        normalize(&mut connector, &self.connector_norm, RMS_EPS, true);
+        normalize(&mut connector, &self.connector_norm, RMS_EPS);
         #[cfg(feature = "parity-trace")]
         super::trace(
             "text_connector_hidden",
@@ -232,6 +265,19 @@ impl<'a> TextConditioner<'a> {
         super::trace("text_connector", &connector, &[QUERY_ROWS, CONNECTOR_OUT])?;
         Ok(Condition { connector, direct })
     }
+}
+
+fn project_direct(
+    pool: &ComputePool,
+    scratch: &mut PreparedRows,
+    norm: &[f32],
+    projection: &Linear<'_>,
+    input: &mut [f32],
+) -> Result<Vec<f32>, String> {
+    normalize(input, norm, 1e-5);
+    let [mut output] = project(pool, scratch, [projection], input)?;
+    round_bf16(&mut output);
+    Ok(output)
 }
 
 struct PromptTokens {
@@ -396,7 +442,7 @@ impl<'a> ConnectorLayer<'a> {
         hidden: &mut [f32],
     ) -> Result<(), String> {
         let mut norm = hidden.to_vec();
-        normalize(&mut norm, &self.input_norm, RMS_EPS, true);
+        normalize(&mut norm, &self.input_norm, RMS_EPS);
         let [mut query, mut key, mut value] =
             project(pool, scratch, [&self.query, &self.key, &self.value], &norm)?;
         for branch in [&mut query, &mut key, &mut value] {
@@ -436,7 +482,7 @@ impl<'a> ConnectorLayer<'a> {
         vec_add_into(&attention, hidden);
         round_bf16(hidden);
         norm.copy_from_slice(hidden);
-        normalize(&mut norm, &self.post_norm, RMS_EPS, true);
+        normalize(&mut norm, &self.post_norm, RMS_EPS);
         vec_add_into(&self.mlp.forward(pool, scratch, &norm)?, hidden);
         round_bf16(hidden);
         Ok(())
@@ -527,16 +573,12 @@ fn round_bf16(values: &mut [f32]) {
     bf16_round_inplace(values);
 }
 
-fn normalize(values: &mut [f32], weight: &[f32], eps: f32, bf16: bool) {
+fn normalize(values: &mut [f32], weight: &[f32], eps: f32) {
     for row in values.chunks_exact_mut(weight.len()) {
-        if bf16 {
-            rms_unit_inplace(row, eps);
-            round_bf16(row);
-            vec_mul_inplace(weight, row);
-            round_bf16(row);
-        } else {
-            rms_norm_inplace(row, weight, eps);
-        }
+        rms_unit_inplace(row, eps);
+        round_bf16(row);
+        vec_mul_inplace(weight, row);
+        round_bf16(row);
     }
 }
 

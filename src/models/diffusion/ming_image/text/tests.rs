@@ -39,6 +39,91 @@ fn router_ranks_groups_by_two_experts_and_weights_without_bias() {
 }
 
 #[test]
+fn direct_projection_matches_pytorch_bf16_fixture() {
+    struct Source(Vec<(TensorInfo, Vec<u8>)>);
+
+    impl TensorSource for Source {
+        fn metadata(&self, _: &str) -> Option<&MetaValue> {
+            None
+        }
+
+        fn tensor_info(&self, name: &str) -> Option<&TensorInfo> {
+            self.0
+                .iter()
+                .map(|(info, _)| info)
+                .find(|info| info.name == name)
+        }
+
+        fn tensor_slice(&self, name: &str) -> Option<&[u8]> {
+            self.0
+                .iter()
+                .find(|(info, _)| info.name == name)
+                .map(|(_, bytes)| bytes.as_slice())
+        }
+    }
+
+    let f32_tensor = |name: &str, dims, values: &[f32]| {
+        (
+            TensorInfo {
+                name: name.into(),
+                dims,
+                ggml_type: GGMLType::F32,
+                offset: 0,
+            },
+            values
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect(),
+        )
+    };
+    let source = Source(vec![
+        f32_tensor(
+            "proj_directvlm.0.weight",
+            vec![4],
+            &[1.0064, 0.9168, 1.1226, 0.6817],
+        ),
+        f32_tensor(
+            "proj_directvlm.1.weight",
+            vec![4, 3],
+            &[
+                0.509, 0.962, -0.176, 0.862, -0.188, 0.146, -0.286, 0.161, 1.0176, -0.6823,
+                -0.1872, 0.4165,
+            ],
+        ),
+        f32_tensor("proj_directvlm.1.bias", vec![3], &[0.219, 0.0235, -0.1735]),
+    ]);
+    let source = Bf16Source::conditioning(&source).unwrap();
+    let norm = norm_weight(&source, "proj_directvlm.0", 4).unwrap();
+    let projection = linear(&source, "proj_directvlm.1", 4, 3, true).unwrap();
+    let mut hidden = [
+        0.1875,
+        2.125,
+        -0.9609375,
+        0.5234375,
+        -0.48828125,
+        0.7578125,
+        0.9140625,
+        1.03125,
+    ];
+    let pool = ComputePool::new(1);
+    let mut scratch = PreparedRows::new(2, 4);
+    let actual = project_direct(&pool, &mut scratch, &norm, &projection, &mut hidden).unwrap();
+    // PyTorch 2.9.1 CPU, RMSNorm(eps=1e-5) and Linear in the official BF16 load dtype.
+    let expected = [
+        2.28125,
+        0.5390625,
+        -0.83203125,
+        1.25,
+        0.041_748_047,
+        -1.2421875,
+    ];
+    assert_eq!(actual.len(), expected.len());
+    for (actual, expected) in actual.into_iter().zip(expected) {
+        assert!((actual - expected).abs() <= 0.002, "{actual} vs {expected}");
+    }
+}
+
+#[test]
 #[ignore = "requires the released tokenizer.json in RMI_MING_TOKENIZER"]
 fn ming_prompt_tokens_match_the_released_processor() {
     let tokenizer = Tokenizer::from_file(std::env::var_os("RMI_MING_TOKENIZER").unwrap()).unwrap();
