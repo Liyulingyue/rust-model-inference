@@ -14,6 +14,16 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
 
 ## High Priority
 
+- [ ] **main 编不过：ocria 把一个不入库的 PNG 用 `include_bytes!` 编进 crate** —
+      2026-11-30：main 的 push run（`5b528e52`）与**每个**开着的 PR 的 CI 都在
+      同一行挂掉 ——
+      `error: couldn't read src/models/ocria/layout/../../../../tools/oracle/ocria/fixtures/layout/table.png`
+      （`src/models/ocria/layout/features.rs:1113`）。PR #278 把该 fixture 判为
+      「不入库」（`.gitignore` 明写），代码却用 `include_bytes!` 在**编译期**嵌它
+      ⇒ 新克隆编译必失败。修法两条：把 `make_table.py` 生成的 PNG 入库，或改成
+      运行时读。**在它修好之前，任何 PR 的 CI 都会红在与本 PR 无关的地方。**
+      详见 [TODO-081](#todo-081-main-的-ocria-适配把一个不入库的-png-用-include_bytes-编进-crate--新克隆编译不过)。
+
 - [ ] **Idol 设备路径的投影 CPU 复核把校验成本全压在 CPU 上** —
       2026-11-27 实测：一步 / 32768 高斯 / seed 42，设备路径比无复核的旧 head
       **慢 47%**（148.8 s → 218.5 s），全部落在 conditioning（73.6 s → 138.4 s）。
@@ -5524,3 +5534,52 @@ bit-exact against the CPU AVX2 kernels either way」在 aarch64 上是错的
 
 **与 TODO-036 的关系**：无。本条目属 K-quant 的 GPU↔CPU 位对齐，与
 rms_norm / softmax 的归约顺序无关；TODO-036 的结论不依赖它。
+
+### TODO-081: main 的 ocria 适配把一个不入库的 PNG 用 `include_bytes!` 编进 crate —— 新克隆编译不过
+
+2026-11-30 在 PR #280 上跑 CI 时发现：**main 的 CI 现在是红的，而且所有开着的
+PR 的 CI 都会跟着红**（PR 的 CI 跑的是「本分支 + main」的合并结果）。
+
+**现象**（main 的 push run `46342322257`、PR #280 的 run `46350971927`，两条
+日志里是同一行）：
+
+```
+error: couldn't read `src/models/ocria/layout/../../../../tools/oracle/ocria/fixtures/layout/table.png`:
+       No such file or directory (os error 2)
+  --> src/models/ocria/layout/features.rs:1113:21
+   |
+1113 |         let bytes = include_bytes!("../../../../tools/oracle/ocria/fixtures/layout/table.png");
+```
+
+⇒ **crate 编不出来**，所以 `cargo check --all-targets` 与
+`cargo test --lib` 这两步直接失败（x86 那条 job 的
+`ops::softmax::tests::softmax_approx_avx2_` 也是这么挂的，不是它自己坏了）。
+
+**根因**：PR #278（`5b528e52`）把 oracle 的 fixture 判为「不入库」，
+`.gitignore` 里明写：
+
+```
+/tools/oracle/ocria/fixtures/*.f32
+/tools/oracle/ocria/fixtures/*.i64
+/tools/oracle/ocria/layout_fixtures/*/
+/tools/oracle/ocria/fixtures/layout/table.png
+```
+
+注释说这些 fixture 由 `trace.py` / `make_fixtures.py` 从 pin 住的 release
+再生、不入库。但 `src/models/ocria/layout/features.rs` 又用 `include_bytes!`
+**编译期**嵌了其中一张 PNG ⇒ **新克隆的仓库里这个路径不存在，编译必失败**。
+（`tools/oracle/ocria/fixtures/pages/*.png` 是入库的，所以问题不是「PNG 不能入库」。）
+
+**两条修法**（都在 ocria 那侧，本 PR 不动）：
+
+1. **把 `table.png` 入库**：删掉那条 `.gitignore` 规则，提交由
+   `tools/oracle/ocria/fixtures/layout/make_table.py` 生成的 PNG（脚本是确定性的，
+   只差字体：Linux 上是 DejaVu）。代价是这个 PNG 的字节依赖生成时的字体。
+2. **不要在编译期嵌**：改成运行时按路径读（那么「不入库」的前提就成立），
+   代价是 layout 那条路径上多一次文件 I/O，并且要处理「文件不在」的分支。
+
+**影响面**：`5b528e52` 之前的 main（`5214caef`）**编得过**，所以这是
+ocria 那个 PR 引入的；在它修好之前，任何 PR 的 CI 都会红在与本 PR 无关的地方。
+
+**与 TODO-036 的关系**：无。本条目是 main 的构建问题，与合同模型、档位、
+归约顺序都无关；TODO-036 的结论不依赖它。
