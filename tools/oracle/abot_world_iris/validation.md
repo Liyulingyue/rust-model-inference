@@ -77,12 +77,31 @@ residuals, and its RGB RMSE peaked at 0.03640. Both executables again rejected
 absent and mismatched components and rejected strict Vulkan when the ICD was
 unavailable.
 
+### Matrix restart
+
+The restarted matrix reused the Linux binaries built from
+`580bc0c909c4e359bf63a70405b33abe8570a89b`. Both binary digests and all seven
+ModelScope source digests were verified. The BF16 DiT and both decoder bundles
+were exported on the host. The FP32 CPU reference generated 25 frames with
+both decoders.
+
+| DiT | Decoder | Backend | CLI checks | Max relative RMSE | Max RGB RMSE | CLI seconds | Vulkan projections / submissions |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| BF16 | TAEW2.2 | CPU | 86/86 | 2.96e-5 | 7.19e-6 | 302.76 | 0 / 0 |
+| BF16 | TAEW2.2 | Auto | 86/86 | 4.25e-5 | 1.45e-5 | 386.10 | 2,719 / 4,627 |
+| BF16 | TAEW2.2 | Strict Vulkan | 86/86 | 7.97e-5 | 1.25e-5 | 646.66 | 2,801 / 4,713 |
+
+The CPU HTTP MP4 decoded to 25 frames and the three invalid requests produced
+400, 400 and 422. All six startup checks across CLI and server passed for
+absent components, mismatched components and an unavailable Vulkan device.
+The SSH endpoint closed before key exchange during the matrix run. These
+results were read before the connection closed.
+
 ### Remaining coverage
 
 All nine DiT export formats and both decoders have an implementation in the
-existing CLI and HTTP paths. This table lists the verified TAEW2.2 results
-from both hosts. The follow-up host's SSH connection closed while the full
-matrix was running, so pending results still require readback.
+existing CLI and HTTP paths. This table combines the verified TAEW2.2 results
+across hosts.
 
 | DiT storage | TAEW2.2 CPU CLI | CPU HTTP MP4/SSE | Auto CLI | Auto HTTP | Strict Vulkan CLI | Strict Vulkan HTTP |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -94,10 +113,12 @@ matrix was running, so pending results still require readback.
 | Q4_1 | Export verified | Unverified | Unverified | Unverified | Unverified | Unverified |
 | Q4_K | Export verified | Unverified | Unverified | Unverified | Unverified | Unverified |
 | Q5_K | Unverified | Unverified | Unverified | Unverified | Unverified | Unverified |
-| Q6_K | Unverified | Unverified | Unverified | Unverified | Unverified |
+| Q6_K | Export verified | Unverified | Unverified | Unverified | Unverified | Unverified |
 
 FantasyDecoder BF16 CPU CLI passed. Its HTTP results and the remaining
-precision and backend combinations still require verification.
+precision and backend combinations still require verification. The F16
+row records the comparison against F32 activations. The F16 export still
+needs a full run with the corrected rounded-input reference.
 
 ## Timing
 
@@ -105,7 +126,7 @@ See [measured wall times, device counters and GGUF digests](performance.json).
 The same-host, trace-enabled TAEW2.2 samples were 331.915 s for Rust CPU,
 526.003 s for Rust Auto and 123.573 s for the PyTorch FP32 reference on ROCm.
 These are shared-host observations with model loading and I/O included.
-Strict Vulkan had an unfinished sample before the verification change.
+The matrix restart measured all three Rust backends on the same host.
 
 ## Engineering review
 
@@ -123,6 +144,10 @@ Strict Vulkan had an unfinished sample before the verification change.
   when the whole tensor fits in the sample budget. Larger tensors retain
   the existing sampling path. This avoids repeatedly scanning the same
   elements at small rollout sizes.
+- The F16 reference now rounds the patch convolution input along with linear
+  inputs, matching the input precision of the flattened Rust projection.
+  A local PyTorch check verified both hooks with values that change under
+  F16 rounding.
 - Existing entry points remain the two standard binaries. Cargo metadata lists
   the same nine binary targets. Direct video generation checks architecture,
   matching components, image bounds and control changes before running.
@@ -135,8 +160,8 @@ Strict Vulkan had an unfinished sample before the verification change.
 ## Boundaries
 
 The fixed input validates short rollout numerical parity, request handling,
-and transport on the test host. The 720p default and a long-running interactive
-session have separate performance and memory behavior. The Vulkan path uses
-the shared host-driven projection and offload interfaces. Conditioning and
-cache management remain host-driven, with convolution and attention placement
-following the shared operators' capability checks.
+and transport on the test host. The 1280 × 704 default and a long-running
+interactive session have separate performance and memory behavior. The Vulkan
+path uses the shared host-driven projection and offload interfaces. Conditioning
+and cache management remain host-driven, with convolution and attention
+placement following the shared operators' capability checks.

@@ -70,6 +70,42 @@
       }
     }
   },
+  "matrix_restart": {
+    "source_head": "580bc0c909c4e359bf63a70405b33abe8570a89b",
+    "rust_profile": "release-fast, x86-64-v3, vulkan and parity-trace, no LTO",
+    "cpu_fp32_reference": {
+      "fantasy_process_seconds": 141.67,
+      "tae_replay_process_seconds": 14.24
+    },
+    "cli": {
+      "bf16-tae-cpu": {
+        "process_seconds": 302.76,
+        "vulkan_host_linear_dispatches": 0,
+        "device_submissions": 0,
+        "checks": [86, 86]
+      },
+      "bf16-tae-auto": {
+        "process_seconds": 386.10,
+        "vulkan_host_linear_dispatches": 2719,
+        "device_submissions": 4627,
+        "peak_tracked_device_bytes": 19865582992,
+        "checks": [86, 86]
+      },
+      "bf16-tae-vulkan": {
+        "process_seconds": 646.66,
+        "vulkan_host_linear_dispatches": 2801,
+        "device_submissions": 4713,
+        "peak_tracked_device_bytes": 20156562880,
+        "checks": [86, 86]
+      }
+    },
+    "http": {
+      "bf16-tae-cpu": {
+        "mp4_seconds": 296.6585362087935,
+        "mp4_frames": 25
+      }
+    }
+  },
   "exports": {
     "iris-bf16.gguf": {
       "bytes": 10540715424,
@@ -99,9 +135,17 @@
       "bytes": 3669314976,
       "sha256": "00b767579bbb5eecf825e623a71bfd78299479443729c252d2a672be8eb489e5"
     },
+    "iris-q6_k.gguf": {
+      "bytes": 4646061984,
+      "sha256": "aa32e57c7c7f7fba9935ad214c8e15753ca7c54aa123a0b0573c3ce8464f88cc"
+    },
     "iris-q8_0.gguf": {
       "bytes": 5855669664,
       "sha256": "6a6922730b6366fe346a68623ae6617bf6405a23cb6b4ba254a6e02368bfc105"
+    },
+    "iris-tae.gguf": {
+      "bytes": 14217304960,
+      "sha256": "2920ac76f4b17f44849948bb2c56b810fd200b1dcdbfc9148d4a15238291831c"
     }
   }
 }

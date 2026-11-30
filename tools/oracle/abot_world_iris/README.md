@@ -16,9 +16,9 @@ video decoder. Native BF16 follows the published precision with the official
 ROCm SDPA fallback. For the F32 comparison, keep that SDPA computation in F32
 and use F32 image normalization. `--gguf` reads a converted DiT with the independent
 `gguf` Python reader and replaces its weight values before running the same graph.
-For an F16 GGUF, add `--match-f16-inputs` to reproduce the Rust F16 projection
-input rounding with F32 computation. The plain `--gguf` run measures the
-difference from using F32 inputs with those same weights.
+For an F16 GGUF, add `--match-f16-inputs` to reproduce F16 input rounding for
+the linear layers and the patch convolution stored as a matrix. The plain
+`--gguf` run measures the difference from using F32 inputs with the same weights.
 
 ```sh
 python tools/oracle/abot_world_iris/run_reference.py --oracle "$ORACLE" \

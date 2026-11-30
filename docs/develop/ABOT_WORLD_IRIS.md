@@ -81,3 +81,10 @@ produces an `error` event. The server runs one Iris generation at a time.
 See the [validation record](../../tools/oracle/abot_world_iris/validation.md) for
 measured quality and backend coverage. Even at small resolutions, CPU generation
 can take substantially longer than real time.
+
+## Attribution
+
+The Iris port follows ABot-World, copyright 2026 AMAP CV LAB, and the Wan2.2
+components, copyright 2024–2025 The Alibaba Wan Team Authors. The upstream
+release retains the [ABot-World notice](https://github.com/amap-cvlab/ABot-World/blob/bb5303ebf3b4a85c80ce471a66072f4a7ff41ba9/NOTICE)
+and [third-party attributions](https://github.com/amap-cvlab/ABot-World/blob/bb5303ebf3b4a85c80ce471a66072f4a7ff41ba9/THIRD_PARTY_NOTICES.md).

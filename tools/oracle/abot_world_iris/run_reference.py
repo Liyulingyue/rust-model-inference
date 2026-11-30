@@ -123,7 +123,9 @@ def restore_gguf(state, path):
             continue
         decoded = dequantize(tensor.data, tensor.tensor_type)
         state[key] = torch.from_numpy(np.array(decoded, copy=True)).reshape(original.shape)
-        if tensor.tensor_type.name == "F16" and original.ndim == 2 and key.endswith(".weight"):
+        if tensor.tensor_type.name == "F16" and key.endswith(".weight") and (
+            original.ndim == 2 or key == "patch_embedding.weight"
+        ):
             f16_projections.add(key.removesuffix(".weight"))
     return f16_projections
 
@@ -138,8 +140,10 @@ def match_f16_inputs(model, projections):
 
     for name in sorted(projections):
         module = model.get_submodule(name)
-        if not isinstance(module, torch.nn.Linear):
-            raise ValueError(f"{name}: expected a linear F16 projection")
+        # Iris exports the unfused Wan patch convolution as a matrix.
+        projection = torch.nn.Conv3d if name == "patch_embedding" else torch.nn.Linear
+        if not isinstance(module, projection):
+            raise ValueError(f"{name}: expected an F16 {projection.__name__} projection")
         module.register_forward_pre_hook(round_input)
 
 
