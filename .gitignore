@@ -26,3 +26,11 @@ out/
 # Unlimited-OCR-2 页面 fixture：由 tools/oracle/unlimited_ocr/make_pages.py 生成，
 # 不入库（仓库只保留合成脚本）。
 /tools/oracle/unlimited_ocr/fixtures/*.png
+
+# OCRia oracle 张量 fixture：由 trace.py / layout_fixtures/make_fixtures.py 从 pin 住的
+# release 再生（layout 集逐字节一致，det/rec 输出跨机仅 1e-6 级浮点噪声），不入库；
+# 仓库只保留脚本、manifest 与 pages 证据对。
+/tools/oracle/ocria/fixtures/*.f32
+/tools/oracle/ocria/fixtures/*.i64
+/tools/oracle/ocria/layout_fixtures/*/
+/tools/oracle/ocria/fixtures/layout/table.png

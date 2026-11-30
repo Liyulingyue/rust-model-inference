@@ -4,9 +4,11 @@ mod audio_speech;
 mod auk;
 mod decision;
 mod diffusion;
+mod encoding;
 mod forecast;
 mod geometry;
 mod image_generation;
+mod page_ocr;
 mod prediction;
 mod rerank;
 mod speech;
@@ -116,6 +118,9 @@ enum Backend {
     Gliner2(Gliner2Backend),
     Gliner2Boundary(Gliner2BoundaryBackend),
     Timestral(TimestralBackend),
+    /// OCRia-nano-1: a page-image OCR pipeline in one GGUF (line detector,
+    /// script router, four CTC recognizers). Serves `/v1/ocr`.
+    Ocria(Arc<crate::models::ocria::Model>),
     Decision(crate::models::decision::Engine),
 }
 
@@ -142,6 +147,7 @@ impl Backend {
             Self::Gliner2(_) => "gliner2",
             Self::Gliner2Boundary(_) => "gliner2-boundary",
             Self::Timestral(_) => "timestral",
+            Self::Ocria(_) => "ocria",
             Self::Idol(_) => "idol",
             Self::Decision(_) => "decision",
         }
@@ -1048,9 +1054,8 @@ async fn speech(
                     }
                 }
             } else if voice.starts_with("data:") {
-                let payload = voice.splitn(2, ',').nth(1).unwrap_or("");
-                match base64::engine::general_purpose::STANDARD.decode(payload) {
-                    Ok(bytes) => Some(bytes),
+                match encoding::decode_data_url(voice) {
+                    Ok(decoded) => Some(decoded.bytes),
                     Err(error) => {
                         return (
                             StatusCode::BAD_REQUEST,
@@ -1264,6 +1269,25 @@ fn build_backend(
     }
     if options.decision_thinker.is_some() {
         return Err("--decision-thinker requires a THX-02 decision model".into());
+    }
+    if crate::models::ocria::matches_model(&options.model) {
+        let available = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1);
+        let source = crate::format::ggufrs::open_model_source(&options.model, ComponentRole::Llm)
+            .map_err(|error| error.to_string())?;
+        let mut model = crate::models::ocria::Model::from_source(
+            source.as_ref(),
+            options.compute_policy(),
+            resolve_thread_count(options.threads, available),
+            None,
+        )?;
+        if let Some(path) = options.ocr_layout.as_ref() {
+            let layout = crate::format::ggufrs::open_model_source(path, ComponentRole::Llm)
+                .map_err(|error| error.to_string())?;
+            model = model.with_layout(layout.as_ref())?;
+        }
+        return Ok(Arc::new(Backend::Ocria(Arc::new(model))));
     }
     if crate::models::unlimited_ocr::matches_model(&options.model) {
         crate::models::unlimited_ocr::validate_options(options)?;
@@ -2366,6 +2390,10 @@ pub fn run_server() {
         // "this server does not do that".
         Backend::Gliner2Boundary(_) => router.route("/v1/jev/boundary", post(api::jev_boundary)),
         Backend::Timestral(_) => router.route("/v1/forecast", post(forecast::forecast)),
+        Backend::Ocria(_) => router.route(
+            page_ocr::ROUTE,
+            post(page_ocr::ocr).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        ),
         Backend::Idol(_) => router.route(
             "/v1/3d/generations",
             post(geometry::generate).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
