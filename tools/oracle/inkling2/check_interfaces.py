@@ -2,6 +2,7 @@
 """Exercise the same chat turn through the CLI, JSON HTTP and SSE."""
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -46,6 +47,19 @@ def generated_text(sse):
     return "".join(chunks)
 
 
+def jev_matches(cli, http):
+    if type(cli) is not type(http):
+        return False
+    if isinstance(cli, dict):
+        return cli.keys() == http.keys() and all(jev_matches(cli[k], http[k]) for k in cli)
+    if isinstance(cli, list):
+        return len(cli) == len(http) and all(jev_matches(a, b) for a, b in zip(cli, http))
+    if isinstance(cli, float):
+        # CLI prints shortest f32 decimals, while HTTP can serialize via a JSON f64 value.
+        return math.isclose(cli, http, rel_tol=1e-6, abs_tol=1e-12)
+    return cli == http
+
+
 def score_jev(cli_bin, args, base, log_dir, env):
     context = "The sky is blue."
     question = "What color is the sky?"
@@ -72,7 +86,7 @@ def score_jev(cli_bin, args, base, log_dir, env):
         cli = json.loads(raw)
         cli.pop("prefill_ms", None)
         server.pop("prefill_ms", None)
-        if server != cli:
+        if not jev_matches(cli, server):
             raise ValueError(f"JEV CLI and HTTP differ: {cli!r}, {server!r}")
         result = server if endpoint == "score" else server["groups"][0]
         if result["choice"] != "A":

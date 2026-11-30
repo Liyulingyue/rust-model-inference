@@ -34,15 +34,40 @@ The published tokenizer's Unicode fixture also failed before the logits comparis
 
 SSH closed before key exchange while the follow-up tests were running. Final same-weight logits, long-context replay, and the full CLI/HTTP/SSE/JEV matrix on the corrected revision still need readback or a rerun.
 
+### Port 31856
+
+On 2026-11-30 UTC, the EPYC 9334 host downloaded the three GGUFs and `mtp.safetensors` directly from the pinned ModelScope revision and verified all four SHA-256 hashes. The sidecar header contains 54 BF16 tensors with contiguous data ranges. The host ran the hash-checked Linux binaries for `55f8c8ed1` with Rust 1.99.1 and AMD RADV NAVI31 with Mesa 25.2.8. Both pinned llama.cpp builds completed the six short references with eight threads, one-token microbatches and weight repacking disabled. They also captured two decode steps after 1,281 tokens on IQ4_NL-16GB with F32 KV.
+
+The Rust runs below matched the exact prompt and Unicode tokenizer IDs before comparing all 200,058 logits per step. Passing a step requires relative L2 ≤ 2%, KL ≤ 0.01, and the same greedy token.
+
+| GGUF | KV | Requested backend | Greedy agreement | Steps passed | Peak relative L2 | Peak KL | Observed output backend |
+| --- | --- | --- | ---: | ---: | ---: | ---: | --- |
+| IQ4_NL | F32 | CPU | 5/6 | 2/6 | 4.495% | 0.008736 | CPU |
+| IQ4_NL | F16 | CPU | 5/6 | 4/6 | 2.314% | 0.003862 | CPU |
+| IQ4_NL-16GB | F32 | CPU | 5/6 | 2/6 | 4.527% | 0.010642 | CPU |
+| IQ4_NL-16GB | F32 | Auto | 5/6 | 2/6 | 4.527% | 0.010642 | Vulkan, 8 cumulative submissions |
+| IQ4_NL-16GB | F32 | Vulkan | 5/6 | 2/6 | 4.527% | 0.010642 | Vulkan, 8 cumulative submissions |
+| IQ4_NL-16GB | F16 | CPU | 6/6 | 2/6 | 6.816% | 0.011750 | CPU |
+| UD-Q8_K_XL | F32 | CPU | 6/6 | 2/6 | 2.557% | 0.004332 | CPU |
+
+The mainline F32 greedy differences occur at step 5 with margins of 0.1510 and 0.0244 on IQ4_NL and IQ4_NL-16GB respectively. Auto and strict Vulkan reproduce the same 16GB disagreement on the same prefix. In an independent one-token probe, the 16GB layer-1 attention output had relative error below 2 × 10⁻⁷ and the layer-1 FFN output reached 0.1324%. For IQ4_NL, the earliest recorded increase was at the layer-1 Q projection, with 0.0294% relative error after the previous layer output agreed to about 10⁻⁷. Dequantizing the first two reference layers' IQ4_NL weights and multiplying by their Q8_0 activations reproduced the sampled reference projections within 2 × 10⁻⁷ relative error. Inspection of the corresponding Rust activation and expert traces remains pending.
+
+For CPU with F16 KV, both IQ4_NL files returned `Blue.` through the CLI, JSON HTTP and SSE with thinking disabled. The server returned HTTP 400 for context overflow and both entry points recorded CPU output projections. Generation and overflow also reached the JEV stage on IQ4_NL F32 CPU and IQ4_NL-16GB F32 CPU and Auto. In those three runs, single JEV scored the same label and probabilities in both entry points. Exact JSON comparison rejected differences such as entropy `1.1331644e-10` versus `1.1331643956502546e-10`. The verifier now applies relative tolerance 10⁻⁶ and absolute tolerance 10⁻¹² to floats and keeps exact checks for labels and response structure. The single and grouped JEV rerun was in progress when SSH closed.
+
+With the ICD hidden, strict Vulkan returned code 2 in both the CLI and server startup checks. The Auto fallback check had started. For IQ4_NL-16GB F32, the six Rust inference steps took 6.67 s on CPU, 11.29 s on Auto and 29.41 s on strict Vulkan. The reference capture took 12.73 s including model loading. The captures ran under different concurrent loads. A controlled comparison still requires matching the run schedule and timing scope. The device path offloads the output projection while the CPU performs every layer visit.
+
+SSH closed before key exchange while the remaining short matrix, the 1,281-token Rust replay and the Linux regression build were in flight. The remaining eleven short parity rows and the unfinished transport and regression results require readback or a rerun.
+
 ## Coverage and remaining work
 
 | Capability | Weight / KV | CPU | Auto | Strict Vulkan |
 | --- | --- | --- | --- | --- |
-| Generation and independent same-weight logits | IQ4_NL / F32 | Initial CLI passed, numeric gate failed | Integrated, final run unavailable | Output projection integrated, final run unavailable |
-| Generation and independent same-weight logits | IQ4_NL-16GB / F32 | Initial CLI passed, numeric and greedy gates failed | Integrated, final run unavailable | Output projection integrated, final run unavailable |
-| Generation and independent same-weight logits | Legacy BF16/NVFP4 / F32 | Initial CLI passed, numeric gate failed | Integrated, final run unavailable | Output projection integrated, final run unavailable |
-| Generation | All three / F16 | Implemented, validation unavailable | Implemented, validation unavailable | Implemented, validation unavailable |
-| JSON HTTP, SSE and text JEV | All three / F32 generation and JEV | Integrated, final run unavailable | Integrated, final run unavailable | Output projection integrated, final run unavailable |
+| Generation and independent same-weight logits | IQ4_NL / F32 | CLI, JSON and SSE passed. Numeric and greedy gates failed. | Integrated, results pending | Output projection integrated, results pending |
+| Generation and independent same-weight logits | IQ4_NL-16GB / F32 | CLI, JSON and SSE passed. Numeric and greedy gates failed. | CLI, JSON and SSE passed. Vulkan submissions observed in parity. Numeric and greedy gates failed. | Vulkan submissions observed in parity. Numeric and greedy gates failed. Transport results pending. |
+| Generation and independent same-weight logits | Legacy BF16/NVFP4 / F32 | Numeric gate failed. Final transport result pending. | Integrated, results pending | Output projection integrated, results pending |
+| Generation and independent same-weight logits | Mainline IQ4_NL files / F16 | CLI, JSON and SSE passed. Numeric gate failed for both. | Integrated, results pending | Output projection integrated, results pending |
+| Generation and independent same-weight logits | Legacy BF16/NVFP4 / F16 | Integrated, results pending | Integrated, results pending | Output projection integrated, results pending |
+| Single and grouped text JEV | All three / F32 | Single choice and probabilities matched on the two IQ4_NL files. Full verifier rerun pending. | Single choice and probabilities matched on IQ4_NL-16GB. Full verifier rerun pending. | Integrated, results pending |
 | Batched prompt, full-model Vulkan | All three | Prefill currently visits one token at a time | CPU layer visits | CPU layer visits |
 | Optional DSpark draft | BF16 `mtp.safetensors` | Downloaded and verified, runtime pending | Runtime pending | Runtime pending |
 
