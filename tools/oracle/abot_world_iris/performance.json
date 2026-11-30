@@ -43,6 +43,33 @@
       "sse_frames": 25
     }
   },
+  "follow_up_host": {
+    "date": "2026-11-30",
+    "source_head": "c3ad87455b0cd8950328974e4216f302178f417f",
+    "cpu": "AMD EPYC 9334",
+    "gpu": "RADV NAVI31 (48 GiB), Mesa 25.2.8-0ubuntu0.24.04.5",
+    "oracle": "PyTorch 2.10.0 CPU",
+    "tae_fp32_cpu_reference_seconds": 57.242289806948975,
+    "cli": {
+      "bf16-tae-cpu": {
+        "process_seconds": 76.6,
+        "vulkan_host_linear_dispatches": 0,
+        "checks": [86, 86]
+      },
+      "bf16-fantasy-cpu": {
+        "process_seconds": 77.71,
+        "vulkan_host_linear_dispatches": 0,
+        "checks": [86, 86]
+      },
+      "bf16-tae-vulkan": {
+        "elapsed_seconds_including_mp4_readback": 249,
+        "vulkan_host_linear_dispatches": 2801,
+        "device_submissions": 4713,
+        "peak_tracked_device_bytes": 20156562880,
+        "checks": [86, 86]
+      }
+    }
+  },
   "exports": {
     "iris-bf16.gguf": {
       "bytes": 10540715424,

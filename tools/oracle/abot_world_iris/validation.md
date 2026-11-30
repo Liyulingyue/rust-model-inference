@@ -55,29 +55,49 @@ component GGUF. Forcing strict Vulkan with an invalid ICD returned a device
 error before generation in both executables. The HTTP smoke rejected a local
 path and an invalid canvas with 400 and returned 422 for an unknown field.
 
+### Follow-up Linux host
+
+On 2026-11-30 a second AMD EPYC 9334 host with a 48 GiB RADV NAVI31 card and
+Mesa 25.2.8 ran the same fixture against the production source at
+`c3ad87455b0cd8950328974e4216f302178f417f`. The source weights were downloaded
+and verified on that host. The same-weight reference used PyTorch 2.10 on CPU
+because the shared GPU lacked free memory for the official FP32 rollout.
+
+| DiT | Decoder | Backend | CLI checks | Max relative RMSE | Max RGB RMSE |
+| --- | --- | --- | ---: | ---: | ---: |
+| BF16 | TAEW2.2 | CPU | 86/86 | 2.96e-5 | 7.19e-6 |
+| BF16 | FantasyDecoder | CPU | 86/86 | 2.96e-5 | 5.64e-6 |
+| BF16 | TAEW2.2 | Strict Vulkan | 86/86 | 7.97e-5 | 1.25e-5 |
+
+Each CLI run decoded to 25 frames. The strict Vulkan run recorded 2,801
+Vulkan host-linear dispatches, 4,713 device submissions and a 20.16 GB peak
+tracked device allocation. The official native BF16 CPU recipe passed 83/86
+against the Rust F32-compute run. Its three failed checks were DiT intermediate
+residuals, and its RGB RMSE peaked at 0.03640. Both executables again rejected
+absent and mismatched components and rejected strict Vulkan when the ICD was
+unavailable.
+
 ### Remaining coverage
 
 All nine DiT export formats and both decoders have an implementation in the
-existing CLI and HTTP paths. The supplied host closed SSH before the final
-strict Vulkan, FantasyDecoder and additional precision runs could be read
-back. Those rows remain unverified.
+existing CLI and HTTP paths. This table lists the verified TAEW2.2 results
+from both hosts. The follow-up host's SSH connection closed while the full
+matrix was running, so pending results still require readback.
 
-| DiT storage | TAEW2.2 CPU CLI | CPU HTTP MP4/SSE | Auto CLI | Auto HTTP | Strict Vulkan CLI/HTTP |
-| --- | --- | --- | --- | --- | --- |
-| F32 | Pass | Unverified | Unverified | Unverified | Unverified |
-| BF16 | Pass | Pass | Pass | Unverified | Unverified |
-| F16 | 84/86 | Unverified | Unverified | Unverified | Unverified |
-| Q8_0 | Pass | Unverified | Unverified | Unverified | Unverified |
-| Q4_0 | Pass | Unverified | Unverified | Unverified | Unverified |
-| Q4_1 | Export verified | Unverified | Unverified | Unverified | Unverified |
-| Q4_K | Unverified | Unverified | Unverified | Unverified | Unverified |
-| Q5_K | Unverified | Unverified | Unverified | Unverified | Unverified |
+| DiT storage | TAEW2.2 CPU CLI | CPU HTTP MP4/SSE | Auto CLI | Auto HTTP | Strict Vulkan CLI | Strict Vulkan HTTP |
+| --- | --- | --- | --- | --- | --- | --- |
+| F32 | Pass | Unverified | Unverified | Unverified | Unverified | Unverified |
+| BF16 | Pass | Pass | Pass | Unverified | Pass | Unverified |
+| F16 | 84/86 | Unverified | Unverified | Unverified | Unverified | Unverified |
+| Q8_0 | Pass | Unverified | Unverified | Unverified | Unverified | Unverified |
+| Q4_0 | Pass | Unverified | Unverified | Unverified | Unverified | Unverified |
+| Q4_1 | Export verified | Unverified | Unverified | Unverified | Unverified | Unverified |
+| Q4_K | Export verified | Unverified | Unverified | Unverified | Unverified | Unverified |
+| Q5_K | Unverified | Unverified | Unverified | Unverified | Unverified | Unverified |
 | Q6_K | Unverified | Unverified | Unverified | Unverified | Unverified |
 
-The FantasyDecoder bundle exported successfully. The official two-block run
-returned 9 frames, 12 frames and a 4-frame tail. Rust unit and build checks
-passed. Its real-weight CLI, MP4 and SSE results are still unverified across
-the backend matrix.
+FantasyDecoder BF16 CPU CLI passed. Its HTTP results and the remaining
+precision and backend combinations still require verification.
 
 ## Timing
 

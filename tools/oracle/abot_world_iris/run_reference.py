@@ -115,6 +115,7 @@ def restore_gguf(state, path):
     from gguf import GGUFReader, dequantize
 
     reader = GGUFReader(path, "r")
+    f16_projections = set()
     for tensor in reader.tensors:
         key = tensor.name.removeprefix("iris.")
         original = state[key]
@@ -122,9 +123,27 @@ def restore_gguf(state, path):
             continue
         decoded = dequantize(tensor.data, tensor.tensor_type)
         state[key] = torch.from_numpy(np.array(decoded, copy=True)).reshape(original.shape)
+        if tensor.tensor_type.name == "F16" and original.ndim == 2 and key.endswith(".weight"):
+            f16_projections.add(key.removesuffix(".weight"))
+    return f16_projections
 
 
-def official_generator(root, device, dtype, gguf):
+def match_f16_inputs(model, projections):
+    if not projections:
+        raise ValueError("expected F16 linear weights in the DiT GGUF")
+
+    def round_input(_module, inputs):
+        values, = inputs
+        return (values.to(torch.float16).to(values.dtype),)
+
+    for name in sorted(projections):
+        module = model.get_submodule(name)
+        if not isinstance(module, torch.nn.Linear):
+            raise ValueError(f"{name}: expected a linear F16 projection")
+        module.register_forward_pre_hook(round_input)
+
+
+def official_generator(root, device, dtype, gguf, rounded_f16_inputs):
     from abot_world.iris.utils.scheduler import FlowMatchScheduler
     from abot_world.iris.utils.wan_wrapper import WanDiffusionWrapper
     from abot_world.iris.wan.modules import causal_model
@@ -133,14 +152,15 @@ def official_generator(root, device, dtype, gguf):
     config = json.loads((root / "config.json").read_text())
     config.pop("_class_name")
     state = load_file(root / "diffusion_pytorch_model.safetensors", device="cpu")
-    if gguf:
-        restore_gguf(state, gguf)
+    f16_projections = restore_gguf(state, gguf) if gguf else set()
     with torch.device("meta"):
         model = causal_model.CausalWanModel(**config)
     model.freqs = torch.cat([rope_params(1024, n) for n in (44, 42, 42)], dim=1)
     model.load_state_dict(state, strict=True, assign=True)
     del state
     model = model.to(device=device, dtype=dtype).eval()
+    if rounded_f16_inputs:
+        match_f16_inputs(model, f16_projections)
 
     if dtype == torch.float32:
         def fp32_attention(q, k, v, **kwargs):
@@ -181,7 +201,7 @@ def run(args):
     started = time.perf_counter()
     texts = official_text(args.weights, device, dtype, trace)
     first, refs = official_images(args.weights, args.inputs, device, dtype, trace)
-    generator = official_generator(args.weights, device, dtype, args.gguf)
+    generator = official_generator(args.weights, device, dtype, args.gguf, args.match_f16_inputs)
     pipeline = CausalInferencePipeline.__new__(CausalInferencePipeline)
     torch.nn.Module.__init__(pipeline)
     from omegaconf import OmegaConf
@@ -291,8 +311,13 @@ def main():
     parser.add_argument("--native-bf16", action="store_true")
     parser.add_argument("--decoder", choices=("tae", "fantasy"), default="tae")
     parser.add_argument("--gguf", type=Path)
+    parser.add_argument("--match-f16-inputs", action="store_true",
+                        help="round inputs to F16-stored DiT projections before F32 computation")
     parser.add_argument("--device", default="cuda:0")
-    run(parser.parse_args())
+    args = parser.parse_args()
+    if args.match_f16_inputs and (args.gguf is None or args.native_bf16):
+        parser.error("--match-f16-inputs requires --gguf with F32 computation")
+    run(args)
 
 
 if __name__ == "__main__":
