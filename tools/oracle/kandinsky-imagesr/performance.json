@@ -59,5 +59,17 @@
     "cli_auto_host_write_bytes": 141161398308,
     "cli_auto_host_read_bytes": 35109470336,
     "conditions": "Shared Linux x86_64 validation host. Auto used CPU and Vulkan operators. CLI wall time includes model load, trace output, and PNG encoding."
+  },
+  "reference_on_fused_bicubic_validation_host": {
+    "native_source": "0cbee385aff9332ec9286b00e565adb0a4950efc",
+    "weights": "released BF16",
+    "factor": 2,
+    "input": [157, 113],
+    "tiles": 1,
+    "reference_torch": "2.10.0+rocm7.2.4.git3d3aa833",
+    "reference_cpu_threads": 4,
+    "reference_load_s": 9.8913,
+    "reference_inference_s": 309.4375,
+    "conditions": "Shared Ubuntu 24.04.4 x86_64 validation host. The first reference inference includes initialization and checkpoint dumps. Native end-to-end timings are pending readback."
   }
 }
