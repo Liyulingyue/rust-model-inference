@@ -11164,6 +11164,21 @@ fn check_rms_norm_exact(context: &VulkanContext) -> Result<(), String> {
     Ok(())
 }
 
+/// The rms_norm probe's input: magnitudes spread over ~21 binades, which
+/// makes the f64 sum of squares inexact, so the reduction order decides the
+/// result. Smooth input (the old `[0.5, 1.5)` range) has exactly
+/// representable sums and every order gives the same bits, which is why the
+/// probe used to pass no matter what order the two sides used.
+fn rms_norm_probe_input(width: usize, rows: usize) -> Vec<f32> {
+    (0..width * rows)
+        .map(|index| {
+            let exponent = ((index * 37) % 21) as f32 - 10.0;
+            let sign = if index % 2 == 0 { 1.0 } else { -1.0 };
+            sign * (1.0 + (index as f32 * 0.013).sin().abs()) * 2.0f32.powf(exponent)
+        })
+        .collect()
+}
+
 fn check_rms_norm_exact_width(
     context: &VulkanContext,
     WIDTH: usize,
@@ -11182,13 +11197,7 @@ fn check_rms_norm_exact_width(
     // `ops::matmul_tests::sum_sq_f32_matches_the_shared_reduction_order`。
     // 这条检查的价值是：证明**在 f64 和确实对顺序敏感的数据上**，GPU 与 CPU
     // 依然逐位一致。
-    let input: Vec<_> = (0..WIDTH * ROWS)
-        .map(|index| {
-            let exponent = ((index * 37) % 21) as f32 - 10.0;
-            let sign = if index % 2 == 0 { 1.0 } else { -1.0 };
-            sign * (1.0 + (index as f32 * 0.013).sin().abs()) * 2.0f32.powf(exponent)
-        })
-        .collect();
+    let input = rms_norm_probe_input(WIDTH, ROWS);
     // 敏感度统计：顺序不同必须给出不同的 f64 和，否则这条检查是空测。
     let sensitive_rows = input
         .chunks_exact(WIDTH)
@@ -12818,6 +12827,83 @@ mod tests {
             first.iter().collect::<Vec<_>>(),
             second.iter().collect::<Vec<_>>(),
             "the second call must hand out the same pipelines"
+        );
+    }
+
+    /// The rms_norm shader has to reproduce the CPU's reduction order, and no
+    /// test covers it: the probe that checks it lives in the `vk_ops_check`
+    /// example, which CI only compiles. This test runs the same comparison on
+    /// a device.
+    ///
+    /// A software Vulkan device is not bit-exact with the CPU -- its inverse
+    /// square root differs by an ulp -- and the serial walk shows the same
+    /// difference, so there the comparison is a tolerance. A wrong reduction
+    /// order differs by far more than that: the order decides the f64 sum of
+    /// squares, and the probe's input is order-sensitive on purpose.
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn rms_norm_agrees_with_the_cpu_on_the_device() {
+        use super::*;
+        const WIDTH: usize = 2560;
+        const ROWS: usize = 33;
+        let context = Box::leak(Box::new(VulkanContext::new().unwrap()));
+        let software = context.is_software_icd();
+        let layout = ArenaLayout::build_rows(WIDTH, WIDTH, 1, 1, 32, 1, 1, 1, ROWS, 0).unwrap();
+        let input = rms_norm_probe_input(WIDTH, ROWS);
+        let weight: Vec<_> = (0..WIDTH).map(|i| 0.75 + (i % 31) as f32 / 32.0).collect();
+        let mut expected = vec![0.0f32; input.len()];
+        for (row, output) in input
+            .chunks_exact(WIDTH)
+            .zip(expected.chunks_exact_mut(WIDTH))
+        {
+            crate::ops::rms_norm(row, &weight, output, 1e-6);
+        }
+        let buffer = unsafe { context.upload_static(bytemuck::cast_slice(&weight)) }.unwrap();
+        let mut ops = Qwen3Ops::new(context, layout, 2).unwrap();
+        let binding = ops.bind_buffers(&[buffer]).unwrap();
+        ops.write_f32(layout.x, &input).unwrap();
+        let commands = TokenCommands::begin(context).unwrap();
+        ops.record_rms_norm_rows(
+            &commands,
+            binding,
+            layout.x,
+            layout.normed,
+            WIDTH,
+            1e-6,
+            ROWS,
+            WIDTH,
+            WIDTH,
+        )
+        .unwrap();
+        commands.submit_and_wait().unwrap();
+        let actual = ops.read_f32(layout.normed, input.len()).unwrap();
+        let mut max_abs = 0.0f32;
+        let mut mismatched = 0usize;
+        for (actual, expected) in actual.iter().zip(&expected) {
+            let difference = (actual - expected).abs();
+            if difference > 0.0 {
+                mismatched += 1;
+            }
+            max_abs = max_abs.max(difference);
+        }
+        if software {
+            // 8 ulp of f32: the inverse square root is the only source of the
+            // difference on a software device.
+            assert!(
+                max_abs <= 1e-6,
+                "rms_norm differs from the CPU by {max_abs:e} on a software device"
+            );
+        } else {
+            assert_eq!(
+                actual.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "rms_norm is not bit-exact with the CPU ({mismatched} of {} values differ)",
+                actual.len()
+            );
+        }
+        println!(
+            "operator=rms_norm device_check exact={} mismatched={mismatched}",
+            !software
         );
     }
 
