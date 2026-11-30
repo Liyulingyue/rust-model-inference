@@ -1,0 +1,80 @@
+{
+  "date": "2026-11-30",
+  "host": {
+    "cpu": "AMD EPYC 9334",
+    "gpu": "AMD Radeon gfx1100 (48 GiB)",
+    "oracle": "PyTorch 2.10.0 / ROCm 7.2.4"
+  },
+  "fixture": {
+    "width": 64,
+    "height": 32,
+    "blocks": 2,
+    "decoded_frames": 25
+  },
+  "notes": "Wall times include model loading and trace instrumentation on a shared host. The samples are a reproducibility reference.",
+  "reference_seconds": {
+    "fantasy": 117.46439763600938,
+    "fp32": 123.57291606400395,
+    "native-bf16": 162.05357827799162
+  },
+  "cli": {
+    "bf16-auto-review": {
+      "seconds": 526.003,
+      "vulkan_projections": 2719,
+      "cpu_projections": 82,
+      "submissions": 4627
+    },
+    "bf16-cpu-review": {
+      "seconds": 331.915,
+      "vulkan_projections": 0,
+      "cpu_projections": 2799
+    },
+    "q8_0-cpu-review": {
+      "seconds": 296.709,
+      "vulkan_projections": 0,
+      "cpu_projections": 2800
+    }
+  },
+  "http": {
+    "bf16-cpu": {
+      "mp4_seconds": 76.2064604809857,
+      "sse_first_seconds": 61.89783447299851,
+      "sse_seconds": 137.66383508901345,
+      "sse_frames": 25
+    }
+  },
+  "exports": {
+    "iris-bf16.gguf": {
+      "bytes": 10540715424,
+      "sha256": "217805546532b3424318ae14225725c4d0c624e1a30f66b7700a925c2db1824a"
+    },
+    "iris-components.gguf": {
+      "bytes": 14217304928,
+      "sha256": "5f87f81c72937da65aaa4351fa7a14a6300687b99905a511190be956a5e93ce0"
+    },
+    "iris-f16.gguf": {
+      "bytes": 10540715424,
+      "sha256": "334c8e4b98c663a823d1dcebd6009bd188ba746ff7333a291d00ef7eaf694892"
+    },
+    "iris-f32.gguf": {
+      "bytes": 20535479712,
+      "sha256": "50d28cef6a4c41af084d4f0268773047eed0cce0e2713d1f5f8c30c6ad9911f8"
+    },
+    "iris-fantasy.gguf": {
+      "bytes": 17251033376,
+      "sha256": "cd79b9468ded5e0da3fe82d283353b9df9a150786706018a79ea3106c7e19dbb"
+    },
+    "iris-q4_0.gguf": {
+      "bytes": 3356978592,
+      "sha256": "e0d8744c589e15ee2375c07f2fa1c0ac9b3e0be3056b8bce818b115a69be7960"
+    },
+    "iris-q4_1.gguf": {
+      "bytes": 3669314976,
+      "sha256": "00b767579bbb5eecf825e623a71bfd78299479443729c252d2a672be8eb489e5"
+    },
+    "iris-q8_0.gguf": {
+      "bytes": 5855669664,
+      "sha256": "6a6922730b6366fe346a68623ae6617bf6405a23cb6b4ba254a6e02368bfc105"
+    }
+  }
+}

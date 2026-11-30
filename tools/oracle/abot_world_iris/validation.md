@@ -39,10 +39,11 @@ weight coefficients and are the primary implementation comparison.
 | DiT | Decoder | Backend | CLI checks | Max relative RMSE | Max RGB RMSE | HTTP |
 | --- | --- | --- | ---: | ---: | ---: | --- |
 | BF16 | TAEW2.2 | CPU | 86/86 | 8.47e-5 | 4.76e-5 | MP4 and SSE sent 25 frames |
-| BF16 | TAEW2.2 | Auto | 86/86 | 5.75e-5 | 2.67e-5 | Pending |
-| F32 | TAEW2.2 | CPU | 86/86 | 8.47e-5 | 4.76e-5 | Pending |
-| F16 | TAEW2.2 | CPU | 84/86 | 0.01634 | 0.00882 | Pending |
-| Q8_0 | TAEW2.2 | CPU weight-only | 86/86 | 1.19e-4 | 3.36e-5 | Pending |
+| BF16 | TAEW2.2 | Auto | 86/86 | 5.75e-5 | 2.67e-5 | Unverified |
+| F32 | TAEW2.2 | CPU | 86/86 | 8.47e-5 | 4.76e-5 | Unverified |
+| F16 | TAEW2.2 | CPU | 84/86 | 0.01634 | 0.00882 | Unverified |
+| Q8_0 | TAEW2.2 | CPU weight-only | 86/86 | 1.19e-4 | 3.36e-5 | Unverified |
+| Q4_0 | TAEW2.2 | CPU weight-only | 86/86 | 6.24e-5 | 1.63e-5 | Unverified |
 
 The Auto run recorded 2,719 Vulkan DiT projection calls. The F16 storage path
 uses a shared kernel that also rounds activations to F16. Two intermediate
@@ -53,6 +54,38 @@ With a missing pair, both executables returned an error that names the
 component GGUF. Forcing strict Vulkan with an invalid ICD returned a device
 error before generation in both executables. The HTTP smoke rejected a local
 path and an invalid canvas with 400 and returned 422 for an unknown field.
+
+### Remaining coverage
+
+All nine DiT export formats and both decoders have an implementation in the
+existing CLI and HTTP paths. The supplied host closed SSH before the final
+strict Vulkan, FantasyDecoder and additional precision runs could be read
+back. Those rows remain unverified.
+
+| DiT storage | TAEW2.2 CPU CLI | CPU HTTP MP4/SSE | Auto CLI | Auto HTTP | Strict Vulkan CLI/HTTP |
+| --- | --- | --- | --- | --- | --- |
+| F32 | Pass | Unverified | Unverified | Unverified | Unverified |
+| BF16 | Pass | Pass | Pass | Unverified | Unverified |
+| F16 | 84/86 | Unverified | Unverified | Unverified | Unverified |
+| Q8_0 | Pass | Unverified | Unverified | Unverified | Unverified |
+| Q4_0 | Pass | Unverified | Unverified | Unverified | Unverified |
+| Q4_1 | Export verified | Unverified | Unverified | Unverified | Unverified |
+| Q4_K | Unverified | Unverified | Unverified | Unverified | Unverified |
+| Q5_K | Unverified | Unverified | Unverified | Unverified | Unverified |
+| Q6_K | Unverified | Unverified | Unverified | Unverified | Unverified |
+
+The FantasyDecoder bundle exported successfully. The official two-block run
+returned 9 frames, 12 frames and a 4-frame tail. Rust unit and build checks
+passed. Its real-weight CLI, MP4 and SSE results are still unverified across
+the backend matrix.
+
+## Timing
+
+See [measured wall times, device counters and GGUF digests](performance.json).
+The same-host, trace-enabled TAEW2.2 samples were 331.915 s for Rust CPU,
+526.003 s for Rust Auto and 123.573 s for the PyTorch FP32 reference on ROCm.
+These are shared-host observations with model loading and I/O included.
+Strict Vulkan had an unfinished sample before the verification change.
 
 ## Engineering review
 
