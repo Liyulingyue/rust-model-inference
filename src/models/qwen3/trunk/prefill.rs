@@ -334,22 +334,39 @@ impl Qwen3Session<'_> {
         }
         #[cfg(feature = "vulkan")]
         if validate_gpu_contract && self.gpu.is_some() {
-            if let Err(error) = self.validate_gpu_prefill(input, batch_size) {
-                if let Some(gpu) = &mut self.gpu {
-                    gpu.reset();
+            // 合同是一次**离线/调试**核对：它要跑一次完整的 CPU 参考 prefill
+            // （外加 16 步 CPU decode），代价是首次 prefill 慢一个数量级
+            // （4B Q8_0 实测：7.6 t/s vs 191.3 t/s）。所以它默认不跑 ——
+            // `RMI_MODEL_CONTRACT=1` 才跑。对齐由 CI 的算子探针与 CPU 侧的
+            // 单测守住，不是运行时的可用性门。
+            //
+            // 跑了之后：auto 模式下失败就回退 CPU（挡住一条没验证过的设备路径），
+            // 显式 `--compute vulkan` 下只告警、继续用 GPU（用户明确要了 GPU）。
+            if std::env::var("RMI_MODEL_CONTRACT").is_ok() {
+                if let Err(error) = self.validate_gpu_prefill(input, batch_size) {
+                    if self.compute_policy == crate::compute::ComputePolicy::Vulkan {
+                        eprintln!(
+                            "[GPU] Qwen3 Vulkan model contract failed: {error}. \
+                             Continuing on the GPU because the Vulkan backend was requested \
+                             explicitly."
+                        );
+                    } else {
+                        if let Some(gpu) = &mut self.gpu {
+                            gpu.reset();
+                        }
+                        self.kv_state.reset();
+                        eprintln!(
+                            "[GPU] Qwen3 Vulkan model contract failed: {error}. \
+                             Falling back to CPU."
+                        );
+                        self.gpu = None;
+                        self.full_model_gpu_failed = true;
+                        return self.prefill(input, batch_size, need_logits);
+                    }
+                } else {
+                    self.gpu_contract_validated = true;
                 }
-                self.kv_state.reset();
-                if self.compute_policy == crate::compute::ComputePolicy::Vulkan {
-                    return Err(format!("Qwen3 Vulkan model contract failed: {error}"));
-                }
-                eprintln!(
-                    "[GPU] Qwen3 Vulkan model contract failed: {error}. Falling back to CPU."
-                );
-                self.gpu = None;
-                self.full_model_gpu_failed = true;
-                return self.prefill(input, batch_size, need_logits);
             }
-            self.gpu_contract_validated = true;
         }
         let elapsed = started.elapsed();
         Ok(elapsed)

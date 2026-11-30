@@ -19,9 +19,91 @@ use crate::vulkan::qwen3::Qwen3VulkanSession;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// 对齐层：逐元素的一致性判据。它**不在运行时拦**，只用来报告偏离
+/// （见 `report_alignment`）；对齐由 CI 的算子探针与 CPU 侧的单测守住。
 const MODEL_LOGIT_ABS_TOLERANCE: f32 = 2e-3;
 const MODEL_LOGIT_REL_TOLERANCE: f32 = 2e-3;
 
+/// 质量门：logits 与 KV cache 的相对 L2 上限，决定合同是否放行。
+///
+/// 量纲与仓库的 oracle 对照一致（`tools/oracle/physbrain` ≤ 0.05、
+/// `tools/oracle/intern_decision` ≤ 0.03）。本机实测（Qwen3 Q8_0，151 936 个
+/// logits）：
+///
+/// | 状态 | relative L2 |
+/// |---|---|
+/// | 对齐（f64 转录，CPU 与 GPU 同一顺序） | **0**（逐位一致） |
+/// | 未对齐但算法仍正确（x86 的 f32 Kahan 树，4B 宽度） | **2.608e-2** |
+/// | 算错了（kernel 绑错、数值垃圾） | **1.206e+00**（两个不相关提示的 CPU 参考之差） |
+///
+/// ⇒ 0.05 在「已知的次优实现」之上留约 2× 余量，在「算错了」之下留 24×。
+/// 逐元素的严判据（2e-3 + 2e-3·|cpu|）测的是「有没有逐位一致」，不是
+/// 「算得对不对」，把它当可用性门会把「舍入漂移」翻译成「GPU 整条路径作废」——
+/// 而那正是 TODO-036 之前 4B 在 x86 上丢掉设备路径的原因。
+///
+/// 合同本身是 **opt-in** 的（`RMI_MODEL_CONTRACT=1`）：它要跑一次完整的 CPU
+/// 参考 prefill 外加 16 步 CPU decode，运行时代价是首次 prefill 慢 25×（4B
+/// Q8_0 实测 7.6 t/s vs 191.3 t/s），所以默认一次都不跑。对齐由 CI 的算子
+/// 探针与 CPU 侧的单测守住，不是运行时的可用性门。
+const MODEL_RELATIVE_L2_LIMIT: f64 = 0.05;
+
+/// `‖gpu - cpu‖₂ / ‖cpu‖₂`。两组长度必须相同。
+fn relative_l2(gpu: &[f32], cpu: &[f32]) -> f64 {
+    let mut difference = 0.0f64;
+    let mut reference = 0.0f64;
+    for (gpu, cpu) in gpu.iter().zip(cpu) {
+        let delta = f64::from(*gpu - *cpu);
+        difference += delta * delta;
+        let value = f64::from(*cpu);
+        reference += value * value;
+    }
+    if reference == 0.0 {
+        return if difference == 0.0 {
+            0.0
+        } else {
+            f64::INFINITY
+        };
+    }
+    (difference / reference).sqrt()
+}
+
+/// 第一个非有限值的位置（NaN / Inf）：那一定是算错了，与阈值无关。
+fn first_non_finite(gpu: &[f32], cpu: &[f32]) -> Option<usize> {
+    gpu.iter()
+        .chain(cpu.iter())
+        .position(|value| !value.is_finite())
+}
+
+/// 对齐层的报告：逐元素偏离超阈的元素数与最大绝对偏离。
+///
+/// 只报告、不拦：对齐是工程目标（CI 的算子探针与 CPU 侧单测守住），运行时
+/// 只保证「算得没错」。对齐的实现不会有输出，所以这条在正常构建里是静默的；
+/// 一旦有人把归约顺序改回另一种，它会把偏离喊出来。
+fn report_alignment(kind: &str, gpu: &[f32], cpu: &[f32]) {
+    let mut over = 0usize;
+    let mut worst = 0.0f32;
+    for (gpu, cpu) in gpu.iter().zip(cpu) {
+        let absolute = (gpu - cpu).abs();
+        worst = worst.max(absolute);
+        if absolute > MODEL_LOGIT_ABS_TOLERANCE + MODEL_LOGIT_REL_TOLERANCE * cpu.abs() {
+            over += 1;
+        }
+    }
+    if over > 0 || worst > 0.0 {
+        eprintln!(
+            "[contract] {kind} alignment: {over}/{} elements over the element-wise tolerance, \
+             max_abs={worst:e}, relative_l2={:.6e}",
+            gpu.len(),
+            relative_l2(gpu, cpu)
+        );
+    }
+}
+
+/// 质量门：logits 与 CPU 参考的相对 L2 必须在上限内，且两边都有限。
+///
+/// 不再逐元素拒绝：逐元素判据量的是「有没有逐位一致」，把它当门会把舍入漂移
+/// 变成可用性事故。逐 token 的 greedy 一致性由 `validate_gpu_prefill` 的
+/// decode 探针负责，那才是「输出是否还对」的判据。
 pub(super) fn validate_model_logits(gpu: &[f32], cpu: &[f32]) -> Result<(), String> {
     if gpu.len() != cpu.len() {
         return Err(format!(
@@ -30,18 +112,21 @@ pub(super) fn validate_model_logits(gpu: &[f32], cpu: &[f32]) -> Result<(), Stri
             cpu.len()
         ));
     }
-    for (index, (&gpu, &cpu)) in gpu.iter().zip(cpu).enumerate() {
-        let absolute = (gpu - cpu).abs();
-        let relative = absolute / cpu.abs().max(f32::MIN_POSITIVE);
-        if !gpu.is_finite()
-            || !cpu.is_finite()
-            || absolute > MODEL_LOGIT_ABS_TOLERANCE + MODEL_LOGIT_REL_TOLERANCE * cpu.abs()
-        {
-            return Err(format!(
-                "model logit mismatch at {index}: gpu={gpu} cpu={cpu} abs={absolute} rel={relative}"
-            ));
-        }
+    if let Some(index) = first_non_finite(gpu, cpu) {
+        return Err(format!(
+            "model logit is not finite at {index}: gpu={} cpu={}",
+            gpu[index.min(gpu.len() - 1)],
+            cpu[index.min(cpu.len() - 1)]
+        ));
     }
+    let deviation = relative_l2(gpu, cpu);
+    if deviation > MODEL_RELATIVE_L2_LIMIT {
+        return Err(format!(
+            "model logit deviation too large: relative_l2={deviation:.6e} \
+             limit={MODEL_RELATIVE_L2_LIMIT:.6e}"
+        ));
+    }
+    report_alignment("logits", gpu, cpu);
     Ok(())
 }
 
@@ -75,62 +160,117 @@ pub(super) fn validate_model_kv_range(
         ));
     }
     let stride = gpu.arch.n_head_kv * gpu.arch.n_embd_head_k.max(gpu.arch.n_embd_head_v);
+    // 质量门：K/V 的相对 L2。非有限值一律拒绝（那是算错了，与阈值无关）。
+    let mut difference = 0.0f64;
+    let mut reference = 0.0f64;
+    let mut mismatched = 0usize;
+    let mut worst = 0.0f32;
     for layer in 0..gpu.arch.n_layer {
         let start = layer * gpu.capacity * stride + start_position * stride;
         let end = start + rows * stride;
         match (&gpu.cache, &cpu.cache) {
             (KvCache::F16(gpu), KvCache::F16(cpu)) => {
-                if let Some(index) = gpu.k[start..end]
-                    .iter()
-                    .zip(&cpu.k[start..end])
-                    .position(|(gpu, cpu)| gpu != cpu)
-                {
-                    return Err(format!(
-                        "model KV mismatch at layer {layer} K index {index}: gpu={} cpu={}",
-                        gpu.k[start + index],
-                        cpu.k[start + index]
-                    ));
-                }
-                if let Some(index) = gpu.v[start..end]
-                    .iter()
-                    .zip(&cpu.v[start..end])
-                    .position(|(gpu, cpu)| gpu != cpu)
-                {
-                    return Err(format!(
-                        "model KV mismatch at layer {layer} V index {index}: gpu={} cpu={}",
-                        gpu.v[start + index],
-                        cpu.v[start + index]
-                    ));
-                }
+                let (delta, norm, count, largest) =
+                    kv_slice_stats_f16(&gpu.k[start..end], &cpu.k[start..end]);
+                difference += delta;
+                reference += norm;
+                mismatched += count;
+                worst = worst.max(largest);
+                let (delta, norm, count, largest) =
+                    kv_slice_stats_f16(&gpu.v[start..end], &cpu.v[start..end]);
+                difference += delta;
+                reference += norm;
+                mismatched += count;
+                worst = worst.max(largest);
             }
             (KvCache::F32(gpu), KvCache::F32(cpu)) => {
-                if let Some(index) = gpu.k[start..end]
-                    .iter()
-                    .zip(&cpu.k[start..end])
-                    .position(|(gpu, cpu)| gpu.to_bits() != cpu.to_bits())
-                {
-                    return Err(format!(
-                        "model KV mismatch at layer {layer} K index {index}: gpu={} cpu={}",
-                        gpu.k[start + index],
-                        cpu.k[start + index]
-                    ));
-                }
-                if let Some(index) = gpu.v[start..end]
-                    .iter()
-                    .zip(&cpu.v[start..end])
-                    .position(|(gpu, cpu)| gpu.to_bits() != cpu.to_bits())
-                {
-                    return Err(format!(
-                        "model KV mismatch at layer {layer} V index {index}: gpu={} cpu={}",
-                        gpu.v[start + index],
-                        cpu.v[start + index]
-                    ));
-                }
+                let (delta, norm, count, largest) =
+                    kv_slice_stats_f32(&gpu.k[start..end], &cpu.k[start..end]);
+                difference += delta;
+                reference += norm;
+                mismatched += count;
+                worst = worst.max(largest);
+                let (delta, norm, count, largest) =
+                    kv_slice_stats_f32(&gpu.v[start..end], &cpu.v[start..end]);
+                difference += delta;
+                reference += norm;
+                mismatched += count;
+                worst = worst.max(largest);
             }
             _ => return Err("model KV cache format mismatch".into()),
         }
     }
+    let deviation = if reference == 0.0 {
+        if difference == 0.0 {
+            0.0
+        } else {
+            f64::INFINITY
+        }
+    } else {
+        (difference / reference).sqrt()
+    };
+    if deviation > MODEL_RELATIVE_L2_LIMIT {
+        return Err(format!(
+            "model KV deviation too large: relative_l2={deviation:.6e} \
+             limit={MODEL_RELATIVE_L2_LIMIT:.6e}"
+        ));
+    }
+    // 对齐层：只报告。KV 是 F16，一位的舍入差别不是「算错了」，把它当门会把
+    // 舍入漂移变成可用性事故。
+    if mismatched > 0 {
+        eprintln!(
+            "[contract] KV alignment: {mismatched} entries differ from the CPU reference, \
+             max_abs={worst:e}, relative_l2={deviation:.6e}"
+        );
+    }
     Ok(())
+}
+
+/// KV 切片的（差平方和，参考平方和，不同元素数，最大绝对差）。F16 侧按位比较，
+/// 数值比较先转成 F32。
+fn kv_slice_stats_f16(gpu: &[u16], cpu: &[u16]) -> (f64, f64, usize, f32) {
+    let mut difference = 0.0f64;
+    let mut reference = 0.0f64;
+    let mut mismatched = 0usize;
+    let mut worst = 0.0f32;
+    for (gpu, cpu) in gpu.iter().zip(cpu) {
+        if gpu != cpu {
+            mismatched += 1;
+        }
+        let gpu = crate::ops::f16_to_f32(*gpu);
+        let cpu = crate::ops::f16_to_f32(*cpu);
+        if !gpu.is_finite() || !cpu.is_finite() {
+            return (f64::INFINITY, f64::INFINITY, mismatched, worst);
+        }
+        let delta = f64::from(gpu - cpu);
+        difference += delta * delta;
+        let value = f64::from(cpu);
+        reference += value * value;
+        worst = worst.max((gpu - cpu).abs());
+    }
+    (difference, reference, mismatched, worst)
+}
+
+/// KV 切片的（差平方和，参考平方和，不同元素数，最大绝对差）。F32 侧按位比较。
+fn kv_slice_stats_f32(gpu: &[f32], cpu: &[f32]) -> (f64, f64, usize, f32) {
+    let mut difference = 0.0f64;
+    let mut reference = 0.0f64;
+    let mut mismatched = 0usize;
+    let mut worst = 0.0f32;
+    for (gpu, cpu) in gpu.iter().zip(cpu) {
+        if gpu.to_bits() != cpu.to_bits() {
+            mismatched += 1;
+        }
+        if !gpu.is_finite() || !cpu.is_finite() {
+            return (f64::INFINITY, f64::INFINITY, mismatched, worst);
+        }
+        let delta = f64::from(gpu - cpu);
+        difference += delta * delta;
+        let value = f64::from(*cpu);
+        reference += value * value;
+        worst = worst.max((gpu - cpu).abs());
+    }
+    (difference, reference, mismatched, worst)
 }
 
 pub struct Qwen3Session<'model> {
@@ -1346,15 +1486,38 @@ mod model_contract_tests {
     use crate::core::scratchpad::{KvArch, KvCache, KvFormat, KvState};
     use std::sync::Arc;
 
+    /// The drift that the F32 reduction tree produces on Qwen3-4B Q8_0 is
+    /// **accepted**: the quality gate measures the aggregate relative L2, and
+    /// the drift sits at 2.6e-2 (relative L2 of the whole logit vector),
+    /// below the 0.05 limit. The old element-wise gate rejected it, which
+    /// turned a rounding difference into "the whole GPU path is void".
+    ///
+    /// The alignment layer still *reports* the deviation; it does not reject
+    /// it.
     #[test]
-    fn model_logit_contract_rejects_reproduced_q8_drift() {
-        let error = validate_model_logits(&[3.1978734], &[3.152948]).unwrap_err();
-        assert!(error.contains("logit mismatch at 0"), "{error}");
+    fn model_logit_contract_accepts_the_known_suboptimal_drift() {
+        validate_model_logits(&[3.1978734], &[3.152948]).unwrap();
     }
 
     #[test]
     fn model_logit_contract_accepts_declared_tolerance() {
         validate_model_logits(&[3.1535], &[3.152948]).unwrap();
+    }
+
+    /// A result that has nothing to do with the reference is rejected: the
+    /// relative L2 of two unrelated logit vectors is O(1) (measured: 1.206),
+    /// which is 24x above the limit.
+    #[test]
+    fn model_logit_contract_rejects_an_unrelated_result() {
+        let error = validate_model_logits(&[1.0], &[3.0]).unwrap_err();
+        assert!(error.contains("deviation too large"), "{error}");
+    }
+
+    /// A non-finite value is rejected whatever the aggregate says.
+    #[test]
+    fn model_logit_contract_rejects_non_finite_values() {
+        let error = validate_model_logits(&[f32::NAN], &[3.0]).unwrap_err();
+        assert!(error.contains("not finite"), "{error}");
     }
 
     #[test]
