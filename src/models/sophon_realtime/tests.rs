@@ -276,7 +276,7 @@ fn thinker_template_matches_transformers_final_block_whitespace() {
         .unwrap()
         .unwrap();
     let rendered = template
-        .render(&[], true, false, &Default::default())
+        .render(&[], true, Some(false), &Default::default())
         .unwrap();
     assert_eq!(rendered, "<|im_start|>assistant\n");
 }

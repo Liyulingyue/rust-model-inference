@@ -15,6 +15,9 @@ pub enum EmbeddingOutput {
 
 #[derive(Debug, Default)]
 pub struct CliOptions {
+    pub image_to_3d: bool,
+    pub geometry_mode: Option<String>,
+    pub num_gaussians: Option<usize>,
     /// Parsed option names, excluding their values, for capability-specific validation.
     pub supplied_flags: Vec<String>,
     pub yue2: bool,
@@ -128,7 +131,12 @@ pub struct CliOptions {
     pub top_k: Option<usize>,
     pub top_p: Option<f32>,
     pub threads: usize,
-    pub thinking: bool,
+    /// Tri-state: `--thinking` / `--no-thinking`, `None` when neither was
+    /// passed. `None` reaches the chat template as an *undefined* variable,
+    /// so the model's own training default applies there. The hand-written
+    /// builders keep their historical `false` default: the *closed* empty
+    /// think block is what makes a thinking model answer directly.
+    pub thinking: Option<bool>,
     pub embedding: bool,
     pub embedding_output: EmbeddingOutput,
     pub dump_logits: bool,
@@ -151,6 +159,10 @@ pub struct CliOptions {
     pub voice: Option<String>,
     pub speed: Option<f32>,
     pub pronunciations: Option<String>,
+    /// `--ocr-options`: JSON overrides for the OCRia page pipeline.
+    pub ocr_options: Option<String>,
+    /// `--ocr-layout`: the LayoutNet GGUF that adds tables and layout blocks.
+    pub ocr_layout: Option<PathBuf>,
     pub edit: bool,
     pub source_audio: Option<PathBuf>,
     pub source_text: Option<String>,

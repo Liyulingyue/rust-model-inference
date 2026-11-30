@@ -17,7 +17,7 @@ fn media_prompt(
         template,
         Some(system),
         &crate::models::sophon_realtime::audio::prompt_text(payload, audios),
-        false,
+        Some(false),
     )
 }
 
@@ -247,7 +247,7 @@ pub(crate) fn request(
         template,
         &|key| source.metadata(key).cloned(),
         &user,
-        false,
+        Some(false),
     )?
     .ok_or("audio conversation requires a chat template")?;
     let mut request = GenerationRequest::new(ids, max_tokens);

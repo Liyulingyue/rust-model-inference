@@ -848,7 +848,13 @@ fn generate(
     if cancelled() {
         return Err("Client disconnected".into());
     }
-    for delta in parser.push(&stop.push(&think.finish()))? {
+    // A reasoning block that never closed is not an answer, but dropping it
+    // silently leaves the client with an empty completion. Keep it and hand
+    // it over as the visible text when the model produced no answer at all;
+    // `finish_reason: length` already tells the client that the turn was
+    // cut short.
+    let (tail, reasoning) = think.finish_with_reasoning();
+    for delta in parser.push(&stop.push(&tail))? {
         if !emit(delta) {
             return Err("Client disconnected".into());
         }
@@ -863,6 +869,15 @@ fn generate(
             return Err("Client disconnected".into());
         }
     }
+    let text: String = parser.text().into();
+    let text = match (&text, &reasoning) {
+        (text, Some(reasoning)) if text.is_empty() => {
+            // Streaming clients get the same text as the non-streaming ones.
+            emit(Delta::Text(reasoning.clone()));
+            reasoning.clone()
+        }
+        (text, _) => text.clone(),
+    };
     let finish = if let Some(sequence) = stop.hit {
         Finish::Sequence(sequence)
     } else if completion_tokens >= request.max_tokens {
@@ -873,7 +888,7 @@ fn generate(
         Finish::Stop
     };
     Ok(Generation {
-        text: parser.text().into(),
+        text,
         calls: parser.calls().to_vec(),
         usage: Usage {
             input: prompt.input_tokens,
@@ -2365,7 +2380,6 @@ pub async fn jev_score(
         state
             .model
             .text_backend()
-            .filter(|text| crate::models::sophon_realtime::is_thinker(text.source.as_ref()))
             .map(|text| text.chat_template.as_ref().clone())
             .unwrap_or_default(),
         state
@@ -2432,7 +2446,11 @@ async fn jev_grouped(
         mode,
         threads,
         prefill_batch_size,
-        crate::prompt::jinja::Options::default(),
+        state
+            .model
+            .text_backend()
+            .map(|text| text.chat_template.as_ref().clone())
+            .unwrap_or_default(),
         state
             .model
             .text_backend()
@@ -2567,21 +2585,9 @@ fn jev_error(status: StatusCode, message: String) -> Response {
 // ============================================================================
 // Multimodal JEV endpoints (`/v1/jev/image`, `/v1/jev/image_grouped`)
 //
-// Pragmatic implementation: Qwen3.5 + CLIP/Qwen2.5-Omni multimodal does
-// not yet have a logits-only forward pass (only `model.generate()`),
-// so true argmax-over-labels scoring is unavailable. We approximate
-// it with `max_new_tokens=1` generation: the model sees a `<image>` +
-// "Question: ... A. opt1 B. opt2 ... Answer:" prompt and produces
-// the most-likely label token as the first generated token. The
-// returned `score` / `probs` are derived from the post-generation
-// char-matches, not from logits — so the JSON mirrors the text JEV
-// shape but the underlying inference is autoregressive.
-//
-// For grouped (`/v1/jev/image_grouped`), each group is its own
-// forward pass with a separate prompt (`Should camera move left?
-// yes/no`), so N groups = N forward passes per request. The 0.8B
-// model on this 5-second machine takes ~1.4s per pass, so a 4-axis
-// request is ~5-6s end-to-end.
+// Both modes read final-position logits from the shared multimodal forward.
+// Single mode normalizes over A..Z candidates; grouped mode normalizes each
+// group independently after one forward per question, sharing CLI payloads.
 //
 // Both endpoints require `--mmproj` at server startup; without it
 // they return 400 with a clear error message.
@@ -3198,7 +3204,7 @@ async fn run_multimodal_text_only(
                 &template,
                 Some(&system_prompt),
                 &prompt,
-                false,
+                Some(false),
             )?;
             let mut request = GenerationRequest::new(ids, 1);
             request
@@ -3229,6 +3235,13 @@ async fn run_multimodal_text_only(
     let max_context = state_for_max_ctx(&state)?;
     let threads = jev_threads(&state);
     let prefill_batch_size = jev_prefill_batch_size(&state);
+    let chat_template = Arc::clone(
+        &state
+            .model
+            .text_backend()
+            .ok_or("image JEV requires a text backend")?
+            .compiled_chat_template,
+    );
 
     super::compute_task(state.compute, move || match arch.as_str() {
         // Same arch set the CLI `--jev --image` gate accepts; see
@@ -3267,8 +3280,7 @@ async fn run_multimodal_text_only(
                 prefill_batch_size,
                 max_context,
                 Some(system_prompt.as_str()),
-                // This endpoint has no chat-template switch, so no template.
-                None,
+                chat_template.as_ref().as_ref(),
             )
         }
         other => Err(format!(
@@ -3295,26 +3307,19 @@ fn state_for_max_ctx(state: &AppState) -> Result<usize, String> {
 /// responsible for cleanup (typically `std::fs::remove_file`).
 fn decode_image_to_tempfile(image_url: &str) -> Result<std::path::PathBuf, String> {
     use std::io::Write;
-    let bytes = if let Some(rest) = image_url.strip_prefix("data:") {
-        // data:[<mediatype>];base64,<data>
-        let comma = rest.find(',').ok_or("malformed data URL: missing comma")?;
-        let (header, b64) = rest.split_at(comma);
-        if !header.contains(";base64") {
-            return Err("only base64 data URLs are supported (data:<mime>;base64,<data>)".into());
+    let bytes = match super::encoding::decode_data_url(image_url) {
+        Ok(decoded) => decoded.bytes,
+        // Keep this endpoint's own wording for a non-base64 input: the value
+        // is an `image_url`, and the hint names the field.
+        Err(error) => {
+            if image_url.starts_with("http://") || image_url.starts_with("https://") {
+                return Err(
+                    "http(s) image URLs are not supported; send base64 (data:image/png;base64,...)"
+                        .into(),
+                );
+            }
+            return Err(format!("image_url must be a base64 data URL: {error}"));
         }
-        // strip leading ',' from b64
-        base64_decode(&b64[1..])?
-    } else if image_url.starts_with("http://") || image_url.starts_with("https://") {
-        // For HTTP URLs we'd need a runtime fetch — punt for now since
-        // test payloads use base64 data URLs.
-        return Err(
-            "http(s) image URLs are not supported; send base64 (data:image/png;base64,...)".into(),
-        );
-    } else if let Ok(rest) = base64_decode(image_url) {
-        // Bare base64 (no data: prefix).
-        rest
-    } else {
-        return Err("image_url must be a base64 data URL (data:image/png;base64,...)".into());
     };
 
     let suffix = detect_image_suffix(&bytes);
@@ -3330,25 +3335,6 @@ fn decode_image_to_tempfile(image_url: &str) -> Result<std::path::PathBuf, Strin
         .map_err(|e| format!("write tmp file: {e}"))?;
     drop(f);
     Ok(tmp)
-}
-
-fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
-    use base64::Engine as _;
-    let cleaned: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    base64::engine::general_purpose::STANDARD
-        .decode(&cleaned)
-        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(&cleaned))
-        .map_err(|e| format!("invalid base64 image: {e}"))
-}
-
-#[test]
-fn jev_base64_accepts_padding_and_rejects_truncated_bytes() {
-    for input in ["TQ==", "TQ", " TQ==\n"] {
-        assert_eq!(base64_decode(input).unwrap(), b"M");
-    }
-    for input in ["T", "TQ=garbage", "@@@"] {
-        assert!(base64_decode(input).is_err());
-    }
 }
 
 fn detect_image_suffix(bytes: &[u8]) -> &'static str {

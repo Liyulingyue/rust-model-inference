@@ -581,7 +581,7 @@ mod tests {
 
     /// A stereo upload is refused with a message that names the reason.
     #[test]
-    fn stereo_uploads_are_refused() {
+    fn pure_rust_stereo_uploads_are_refused() {
         let wav = pcm16_wav(&[0; 16], 2);
         let error =
             decode_audio_bytes_pure_rust(&wav).expect_err("stereo must be refused without ffmpeg");
@@ -690,6 +690,26 @@ mod tests {
                 .unwrap(),
             ProjectorFamily::Qwen3VlMerger
         );
+        for hash in [
+            crate::models::sensenova_loop::SOURCE_CONFIG_SHA256,
+            crate::models::sensenova_loop::RELEASE_CONFIG_SHA256,
+        ] {
+            let decoder = Stub::with(
+                vec![(
+                    "sensenova_loop.source_config_sha256",
+                    MetaValue::String(hash.into()),
+                )],
+                &[],
+            );
+            assert_eq!(
+                crate::models::sensenova_loop::validate_components(
+                    decoder.as_ref(),
+                    matching.as_ref()
+                )
+                .is_ok(),
+                hash == crate::models::sensenova_loop::SOURCE_CONFIG_SHA256
+            );
+        }
         assert!(validate_mmproj_capabilities(
             "sensenova_loop",
             matching.as_ref(),

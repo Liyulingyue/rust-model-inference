@@ -17,6 +17,9 @@ const MARKERS: &[&str] = &[
     "<parameter=",
     "</parameter>",
 ];
+const AION_OPEN: &str = "<|tool_call|>";
+const AION_CLOSE: &str = "<|/tool_call|>";
+const AION_MARKERS: &[&str] = &["<|tool_call", "<|/tool_call"];
 const MAX_CALL_BYTES: usize = 1024 * 1024;
 
 // Text-only portions of the official Qwen/Qwen3-0.6B and Qwen/Qwen3.5-0.8B
@@ -31,7 +34,8 @@ fn is_qwen35(arch: &str) -> Result<bool, String> {
     match arch {
         // qwen2vl / qwen3vlmoe ride the same Qwen3 ChatML prompt as qwen3;
         // their projector differs, which the runtime's image path handles.
-        "qwen3" | "qwen3vl" | "lfm2moe" | "qwen2vl" | "qwen3vlmoe" | "mage_vl" => Ok(false),
+        "qwen3" | "qwen3moe" | "minimind2moe" | "qwen3vl" | "lfm2moe" | "qwen2vl"
+        | "qwen3vlmoe" | "mage_vl" => Ok(false),
         // Mellum 2.1 ships ChatML (`<|im_start|>role\n … <|im_end|>\n`) with
         // the same `# Tools` preamble as Qwen3, so it rides the Qwen3
         // renderer.
@@ -47,6 +51,7 @@ fn is_qwen35(arch: &str) -> Result<bool, String> {
         // LFM3 has its own Jinja input template and the same plain-text
         // output parser. Neither architecture has a tool-call or vision path.
         "dory" | "lfm3" => Ok(false),
+        "aion_instruct" => Ok(false),
         // Nemotron-3 Nano is ChatML too, but it has its own renderer: the
         // CLI encodes the built-in ChatML text with `add_special: true` and
         // without the empty think block, so the qwen renderer would give
@@ -115,6 +120,80 @@ pub fn build_prompt(
     // re-resolving keeps a server request from recompiling the template.
     compiled_jinja: Option<&crate::prompt::jinja::JinjaChatTemplate>,
 ) -> Result<(Vec<u32>, Vec<Vec<u8>>), String> {
+    if arch == "aion_instruct" {
+        validate_tools(tools, choice)?;
+        if messages.is_empty() {
+            return Err("No messages provided".into());
+        }
+        let mut turns = Vec::with_capacity(messages.len() + 1);
+        for message in messages {
+            if !message.images.is_empty() {
+                return Err("Aion supports text input only".into());
+            }
+            let role = match message.role.as_str() {
+                "developer" => "system",
+                role @ ("system" | "user" | "assistant" | "tool") => role,
+                other => return Err(format!("Unsupported message role: {other}")),
+            };
+            if (role == "tool") != message.call_id.is_some() {
+                return Err("Only tool result messages must carry a call ID".into());
+            }
+            if role != "assistant" && !message.calls.is_empty() {
+                return Err("Only assistant messages may contain tool calls".into());
+            }
+            let calls = message.calls.iter().map(|call| {
+                tag_name(&call.name)?;
+                if !call.arguments.is_object() {
+                    return Err("Tool call arguments must be a JSON object".into());
+                }
+                Ok(json!({"type":"function","function":{"name":call.name,"arguments":call.arguments}}))
+            }).collect::<Result<Vec<_>, String>>()?;
+            turns.push(json!({"role":role,"content":message.text,"tool_calls":calls}));
+        }
+        if matches!(choice, ToolChoice::Required | ToolChoice::Named(_)) {
+            let instruction = "You must call at least one of the provided tools.";
+            if turns[0]["role"] == "system" {
+                let content = turns[0]["content"].as_str().unwrap_or_default();
+                turns[0]["content"] = json!(format!("{content}\n\n{instruction}"));
+            } else {
+                turns.insert(0, json!({"role":"system","content":instruction}));
+            }
+        }
+        let tools: Vec<_> = tools
+            .iter()
+            .filter(|tool| match choice {
+                ToolChoice::None => false,
+                ToolChoice::Named(name) => &tool.name == name,
+                _ => true,
+            })
+            .map(|tool| {
+                let mut function = json!({"name":tool.name});
+                if let Some(description) = &tool.description {
+                    function["description"] = json!(description);
+                }
+                function["parameters"] = tool.parameters.clone();
+                json!({"type":"function","function":function})
+            })
+            .collect();
+        let owned;
+        let template = if let Some(template) = compiled_jinja {
+            template
+        } else {
+            owned = crate::models::aion::prompt::load_template(source, jinja)?;
+            &owned
+        };
+        let text = template.render_context(&json!({
+            "messages":turns, "tools":tools, "add_generation_prompt":true
+        }))?;
+        let ids = tokenizer.encode(
+            &text,
+            crate::core::tokenizer::EncodeOptions {
+                add_special: false,
+                parse_special: true,
+            },
+        );
+        return Ok((ids, Vec::new()));
+    }
     if arch == "mage_vl" {
         validate_tools(tools, choice)?;
         if messages.is_empty() {
@@ -230,50 +309,90 @@ pub fn build_prompt(
     } else {
         jinja
     };
-    // `--jinja` renders the model's own chat template for a multi-turn
-    // conversation. Deliberately gated to plain text turns with no tools:
-    //
-    //  * `tools` is not plumbed through the Jinja context yet, so a
-    //    tool-bearing request must keep the hand-written renderer.
-    //  * image turns need `<|vision_start|>` markers and image slicing that
-    //    the template does not describe; dropping the `attached_images`
-    //    return would silently feed the model text only.
-    //
-    // Both are fallbacks, never silent behaviour changes.
-    if tools.is_empty() && !messages.iter().any(|m| !m.images.is_empty()) {
+    let last_user = messages.iter().rposition(|m| m.role == "user");
+    if matches!(arch, "qwen35" | "qwen35moe" | "sensenova_loop")
+        && messages
+            .iter()
+            .enumerate()
+            .any(|(index, message)| !message.images.is_empty() && Some(index) != last_user)
+    {
+        return Err("Image input is supported only in the final user message".into());
+    }
+    // SenseNova's template emits one image marker; the runtime expands it after resize.
+    // Tool-bearing requests retain the existing renderer until Jinja supports tools.
+    let has_images = messages.iter().any(|m| !m.images.is_empty());
+    if tools.is_empty() && (!has_images || arch == crate::models::sensenova_loop::ARCH) {
+        let attached_images: Vec<Vec<u8>> = messages
+            .iter()
+            .flat_map(|m| m.images.iter().map(|i| i.bytes.clone()))
+            .collect();
         let messages: Vec<crate::prompt::jinja::ChatMessage> = messages
             .iter()
-            .map(|m| crate::prompt::jinja::ChatMessage {
-                role: m.role.clone(),
-                content: serde_json::Value::String(m.text.clone()),
+            .map(|m| {
+                let content = if m.images.is_empty() {
+                    serde_json::Value::String(m.text.clone())
+                } else {
+                    let mut parts = Vec::new();
+                    let mut offset = 0;
+                    for image in &m.images {
+                        let end = image.text_offset.unwrap_or(0);
+                        let text = m
+                            .text
+                            .get(offset..end)
+                            .ok_or("invalid image/text content ordering")?;
+                        if !text.is_empty() {
+                            parts.push(json!({"type":"text", "text":text}));
+                        }
+                        parts.push(json!({"type":"image"}));
+                        offset = end;
+                    }
+                    if offset < m.text.len() {
+                        parts.push(json!({"type":"text", "text":&m.text[offset..]}));
+                    }
+                    Value::Array(parts)
+                };
+                Ok(crate::prompt::jinja::ChatMessage {
+                    role: m.role.clone(),
+                    content,
+                })
             })
-            .collect();
+            .collect::<Result<_, String>>()?;
         let ids = crate::prompt::jinja::conversation_tokens_with(
             tokenizer,
             compiled_jinja,
             &messages,
             true,
-            enable_thinking.unwrap_or(false),
+            enable_thinking,
         )?;
         // Return the cached result before resolving anything. `Option::or`
         // takes its argument by value, so folding the fallback into it ran
         // the compile on every request even on a cache hit -- defeating the
         // cache -- and made a `--chat-template-file` request fail after
         // startup if the file was removed.
+        let ids = if ids.is_some() {
+            ids
+        } else {
+            crate::prompt::jinja::conversation_tokens(
+                tokenizer,
+                jinja,
+                &|k| source.metadata(k).cloned(),
+                &messages,
+                true,
+                enable_thinking,
+            )?
+        };
         if let Some(ids) = ids {
-            return Ok((ids, Vec::new()));
-        }
-        // Fallback for callers that did not pre-resolve (the JEV HTTP
-        // endpoints pass no compiled template).
-        if let Some(ids) = crate::prompt::jinja::conversation_tokens(
-            tokenizer,
-            jinja,
-            &|k| source.metadata(k).cloned(),
-            &messages,
-            true,
-            enable_thinking.unwrap_or(false),
-        )? {
-            return Ok((ids, Vec::new()));
+            if has_images {
+                let marker = tokenizer
+                    .special_token_id("image_pad")
+                    .ok_or("Required token missing: <|image_pad|>")?;
+                if ids.iter().filter(|&&id| id == marker).count() != attached_images.len() {
+                    return Err(
+                        "Chat template must emit one image placeholder per attached image".into(),
+                    );
+                }
+            }
+            return Ok((ids, attached_images));
         }
     }
 
@@ -296,7 +415,10 @@ pub fn build_prompt(
             .find(|m| m.role == "user")
             .map(|m| m.text.as_str())
             .unwrap_or("");
-        let enable_thinking = enable_thinking.unwrap_or(false);
+        // The Spark template reads the tri-state itself; the hand-written
+        // fallback below has no "undefined" branch, so it keeps the
+        // historical direct-answer default.
+        let thinking = enable_thinking.unwrap_or(false);
         let sos = "<｜start▁of▁sentence｜>";
         let eos = "<｜end▁of▁sentence｜>";
         let rendered = crate::prompt::jinja::single_turn_text(
@@ -308,11 +430,7 @@ pub fn build_prompt(
             enable_thinking,
         )?
         .unwrap_or_else(|| {
-            let bot_suffix = if enable_thinking {
-                "<think>"
-            } else {
-                "</think>"
-            };
+            let bot_suffix = if thinking { "<think>" } else { "</think>" };
             format!(
                 "{sos}<|System|>\nyou are a helpful assistant.{eos}\
                  {sos}<|User|>{user_text}{eos}\
@@ -478,15 +596,6 @@ pub fn build_prompt(
     validate_tools(tools, choice)?;
     if messages.is_empty() {
         return Err("No messages provided".into());
-    }
-    let last_user = messages.iter().rposition(|m| m.role == "user");
-    if matches!(arch, "qwen35" | "qwen35moe" | "sensenova_loop")
-        && messages
-            .iter()
-            .enumerate()
-            .any(|(index, message)| !message.images.is_empty() && Some(index) != last_user)
-    {
-        return Err("Image input is supported only in the final user message".into());
     }
     // Collect the attached images up front: the `turns` flattening below keeps
     // only (role, text), and the local `messages` binding is later shadowed by
@@ -700,14 +809,27 @@ pub fn build_prompt(
         .map(|(role, content)| QwenMessage { role, content })
         .collect();
     // WeVisOne has think tokens, but its trained assistant prefix contains none.
-    let thinking = enable_thinking.unwrap_or(false)
-        || source.metadata("wevisone_vl.source_revision").is_some();
+    // The forced value wins over an explicit `enable_thinking: false`: the
+    // model has no thinking mechanism at all, so "off" is what it always
+    // does, and honouring the flag would insert the empty think block into a
+    // prompt the model was never trained on. The client's explicit request is
+    // still reported rather than dropped in silence.
+    let wevisone = crate::models::qwen3::is_wevisone(source);
+    if wevisone && enable_thinking == Some(false) {
+        log::warn!(
+            "enable_thinking=false is ignored for WeVisOne: its chat template has no thinking mode"
+        );
+    }
+    let thinking = enable_thinking.unwrap_or(false) || wevisone;
     let ids = build_qwen_chat_prompt(tokenizer, &messages, thinking)?;
     Ok((ids, attached_images))
 }
 
 pub struct OutputParser {
     plain_text: bool,
+    open: &'static str,
+    close: &'static str,
+    markers: &'static [&'static str],
     qwen35: bool,
     tools: HashMap<String, Value>,
     choice: ToolChoice,
@@ -726,6 +848,11 @@ pub struct OutputParser {
 impl OutputParser {
     pub fn new(arch: &str, tools: &[Tool], choice: &ToolChoice) -> Self {
         let plain_text = arch == crate::models::unlimited_ocr::MODEL_TYPE;
+        let (open, close, markers) = if arch == "aion_instruct" {
+            (AION_OPEN, AION_CLOSE, AION_MARKERS)
+        } else {
+            (OPEN, CLOSE, MARKERS)
+        };
         let arch = if plain_text {
             Ok(false)
         } else {
@@ -743,6 +870,9 @@ impl OutputParser {
         });
         Self {
             plain_text,
+            open,
+            close,
+            markers,
             qwen35: arch.unwrap_or(false),
             tools: tools
                 .iter()
@@ -793,7 +923,8 @@ impl OutputParser {
             let mut deltas = self.drain()?;
             if self.in_call
                 || (self.pending.len() > 1
-                    && MARKERS
+                    && self
+                        .markers
                         .iter()
                         .any(|tag| tag.starts_with(self.pending.as_str())))
             {
@@ -875,7 +1006,7 @@ impl OutputParser {
                         name,
                         arguments: Value::Object(arguments),
                     });
-                    self.pending.drain(..end + CLOSE.len());
+                    self.pending.drain(..end + self.close.len());
                     self.in_call = false;
                     self.scan = 0;
                     self.quoted = false;
@@ -887,7 +1018,8 @@ impl OutputParser {
                 }
                 break;
             }
-            let marker = MARKERS
+            let marker = self
+                .markers
                 .iter()
                 .filter_map(|tag| self.pending.find(tag).map(|i| (i, *tag)))
                 .min_by_key(|(i, _)| *i);
@@ -896,26 +1028,27 @@ impl OutputParser {
                     let text = self.pending.drain(..position).collect();
                     self.emit_text(text, &mut deltas)?;
                 }
-                if self.pending.starts_with(OPEN) {
+                if self.pending.starts_with(self.open) {
                     if self.tools.is_empty() || matches!(self.choice, ToolChoice::None) {
                         return Err("Model generated a tool call while tools are disabled".into());
                     }
-                    self.pending.drain(..OPEN.len());
+                    self.pending.drain(..self.open.len());
                     self.post_call_whitespace.clear();
                     self.in_call = true;
                     continue;
                 }
-                if OPEN.starts_with(self.pending.as_str()) {
+                if self.open.starts_with(self.pending.as_str()) {
                     break;
                 }
                 return Err("Malformed or unexpected tool delimiter outside a tool call".into());
             }
-            let hold = (1..=self.pending.len().min(OPEN.len()))
+            let hold = (1..=self.pending.len().min(self.open.len()))
                 .rev()
                 .find(|&n| {
                     let start = self.pending.len() - n;
                     self.pending.is_char_boundary(start)
-                        && MARKERS
+                        && self
+                            .markers
                             .iter()
                             .any(|tag| tag.starts_with(&self.pending[start..]))
                 })
@@ -945,10 +1078,10 @@ impl OutputParser {
                 self.quoted = true;
             } else if bytes[i] == b'<' {
                 let suffix = &bytes[i..];
-                if suffix.starts_with(CLOSE.as_bytes()) {
+                if suffix.starts_with(self.close.as_bytes()) {
                     return Some(i);
                 }
-                if CLOSE.as_bytes().starts_with(suffix) {
+                if self.close.as_bytes().starts_with(suffix) {
                     return None;
                 }
             }
@@ -998,12 +1131,10 @@ impl OutputParser {
             (name.to_owned(), arguments)
         } else {
             let value: Value = serde_json::from_str(body)
-                .map_err(|error| format!("Malformed Qwen3 tool JSON: {error}"))?;
-            let call = value
-                .as_object()
-                .ok_or("Qwen3 tool call must be a JSON object")?;
+                .map_err(|error| format!("Malformed tool JSON: {error}"))?;
+            let call = value.as_object().ok_or("Tool call must be a JSON object")?;
             if call.len() != 2 {
-                return Err("Qwen3 tool call must contain only name and arguments".into());
+                return Err("Tool call must contain only name and arguments".into());
             }
             let name = call
                 .get("name")
@@ -1120,6 +1251,129 @@ mod tests {
             description: Some("Find a city".into()),
             parameters: json!({"type":"object","properties":{"city":{"type":"string"},"count":{"type":"integer"},"ratio":{"type":"number"},"ok":{"type":"boolean"},"filter":{"type":"object"},"items":{"type":"array"},"empty":{"type":"null"}},"required":["city"]}),
         }]
+    }
+
+    /// A minimal BPE tokenizer: one token per character, plus the two think
+    /// markers so a prompt can be inspected for them.
+    fn thinking_tokenizer() -> crate::BPETokenizer {
+        let tokens = vec!["u", "s", "e", "r", "Ċ", "H", "i", "<think>", "</think>"];
+        let types = vec![1u32, 1, 1, 1, 1, 1, 1, 3, 4];
+        let metadata: HashMap<String, MetaValue> = HashMap::from([
+            (
+                "tokenizer.ggml.model".into(),
+                MetaValue::String("gpt2".into()),
+            ),
+            (
+                "tokenizer.ggml.pre".into(),
+                MetaValue::String("qwen2".into()),
+            ),
+            (
+                "tokenizer.ggml.tokens".into(),
+                MetaValue::Array(
+                    MetaValueType::String,
+                    tokens
+                        .into_iter()
+                        .map(|value| MetaValue::String(value.into()))
+                        .collect(),
+                ),
+            ),
+            (
+                "tokenizer.ggml.token_type".into(),
+                MetaValue::Array(
+                    MetaValueType::Uint32,
+                    types.into_iter().map(MetaValue::Uint32).collect(),
+                ),
+            ),
+            (
+                "tokenizer.ggml.merges".into(),
+                MetaValue::Array(MetaValueType::String, vec![]),
+            ),
+        ]);
+        crate::BPETokenizer::from_gguf_metadata(|key| metadata.get(key).cloned()).unwrap()
+    }
+
+    struct MetadataOnly(HashMap<String, MetaValue>);
+
+    impl crate::core::tensor::TensorSource for MetadataOnly {
+        fn metadata(&self, key: &str) -> Option<&MetaValue> {
+            self.0.get(key)
+        }
+        fn tensor_info(&self, _: &str) -> Option<&crate::core::tensor::TensorInfo> {
+            panic!("the prompt builder must not touch tensors")
+        }
+        fn tensor_slice(&self, _: &str) -> Option<&[u8]> {
+            panic!("the prompt builder must not touch tensors")
+        }
+    }
+
+    /// The shipped thinking models branch on
+    /// `enable_thinking is defined and enable_thinking is false`: an
+    /// *undefined* value keeps the reasoning block, an explicit `false`
+    /// injects the empty one.
+    fn thinking_template() -> crate::prompt::jinja::JinjaChatTemplate {
+        crate::prompt::jinja::JinjaChatTemplate::compile(
+            "{% for m in messages %}{{ m.role }}\n{{ m.content }}\n{% endfor %}\
+             {% if add_generation_prompt %}assistant\n{% endif %}\
+             {%- if enable_thinking is defined and enable_thinking is false %}\
+            <think>\n\n</think>\n\n{% endif %}",
+            "test",
+        )
+        .unwrap()
+    }
+
+    fn prompt_ids(enable_thinking: Option<bool>) -> Vec<u32> {
+        let tokenizer = thinking_tokenizer();
+        let source = MetadataOnly(HashMap::new());
+        let messages = vec![Message {
+            role: "user".into(),
+            text: "hi".into(),
+            calls: Vec::new(),
+            call_id: None,
+            images: Vec::new(),
+        }];
+        let (ids, _) = build_prompt(
+            &source,
+            &tokenizer,
+            "qwen3",
+            &messages,
+            &[],
+            &ToolChoice::Auto,
+            enable_thinking,
+            &crate::prompt::jinja::Options::default(),
+            Some(&thinking_template()),
+        )
+        .unwrap();
+        ids
+    }
+
+    #[test]
+    fn a_missing_enable_thinking_keeps_the_models_own_default() {
+        // The contract the request field documents: "None means the model's
+        // training default". Handing the template an explicit `false` used
+        // to inject the empty think block into every thinking-tuned model,
+        // which is what turned a normal answer into a meta-comment loop.
+        let missing = prompt_ids(None);
+        let enabled = prompt_ids(Some(true));
+        let disabled = prompt_ids(Some(false));
+        assert_eq!(
+            missing, enabled,
+            "an absent enable_thinking must render like the thinking default"
+        );
+        assert_ne!(
+            missing, disabled,
+            "an explicit false must still be able to turn the reasoning block off"
+        );
+    }
+
+    #[test]
+    fn aion_tool_markers_survive_streaming_and_json_quotes() {
+        let raw = r#"<|tool_call|>{"name":"lookup","arguments":{"city":"杭州 <|/tool_call|>"}}<|/tool_call|>"#;
+        for (position, _) in raw.char_indices() {
+            let (text, calls) = replay("aion_instruct", raw, position);
+            assert!(text.is_empty());
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].arguments["city"], "杭州 <|/tool_call|>");
+        }
     }
 
     #[test]
@@ -1351,9 +1605,20 @@ mod tests {
                 char::from_u32(cp).unwrap().to_string()
             })
             .collect();
-        tokens.extend(["<|im_start|>", "<|im_end|>", "<think>", "</think>"].map(str::to_owned));
+        tokens.extend(
+            [
+                "<|im_start|>",
+                "<|im_end|>",
+                "<think>",
+                "</think>",
+                "<|vision_start|>",
+                "<|image_pad|>",
+                "<|vision_end|>",
+            ]
+            .map(str::to_owned),
+        );
         let mut types = vec![MetaValue::Uint32(1); 256];
-        types.extend(vec![MetaValue::Uint32(3); 4]);
+        types.extend(vec![MetaValue::Uint32(3); 7]);
         let metadata: HashMap<String, MetaValue> = HashMap::from([
             (
                 "tokenizer.ggml.model".into(),
@@ -1385,7 +1650,7 @@ mod tests {
     struct TestSource(Option<MetaValue>);
     impl crate::core::tensor::TensorSource for TestSource {
         fn metadata(&self, key: &str) -> Option<&crate::core::tensor::MetaValue> {
-            (key == "wevisone_vl.source_revision")
+            (key == crate::models::qwen3::WEVISONE_SOURCE_REVISION_KEY)
                 .then_some(self.0.as_ref())
                 .flatten()
         }
@@ -1408,6 +1673,67 @@ mod tests {
             call_id: None,
             images: vec![],
         }]
+    }
+
+    #[test]
+    fn sensenova_image_template_matches_cli_and_preserves_attachments() {
+        let tokenizer = tokenizer();
+        let template = crate::prompt::jinja::JinjaChatTemplate::compile(
+            "custom: {% for m in messages %}{{m.role}}:{% if m.content is string %}{{m.content}}{% else %}{% for p in m.content %}{% if p.type == 'image' %}<|vision_start|><|image_pad|><|vision_end|>{% else %}{{p.text}}{% endif %}{% endfor %}{% endif %}{% endfor %}", "image test",
+        ).unwrap();
+        let mut messages = user_message();
+        messages[0]
+            .images
+            .push(super::super::image_input::ImageRef::new(
+                vec![1, 2],
+                "image",
+            ));
+        let render = |messages: &[Message], template: &crate::prompt::jinja::JinjaChatTemplate| {
+            build_prompt(
+                source().as_ref(),
+                &tokenizer,
+                "sensenova_loop",
+                messages,
+                &[],
+                &ToolChoice::None,
+                Some(false),
+                &Default::default(),
+                Some(template),
+            )
+        };
+        let (ids, images) = render(&messages, &template).unwrap();
+        assert_eq!(images, vec![vec![1, 2]]);
+        let marker = tokenizer.special_token_id("image_pad").unwrap();
+        let cli = crate::prompt::jinja::media_conversation_tokens(
+            &tokenizer,
+            Some(&template),
+            marker,
+            &[crate::prompt::jinja::MediaPart::image(1)],
+            &messages[0].text,
+            None,
+            Some(false),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(ids, cli);
+        messages[0].images[0].text_offset = Some(3);
+        let ordered = render(&messages, &template).unwrap().0;
+        assert!(tokenizer
+            .decode(&ordered, true)
+            .contains("que<|vision_start|><|image_pad|><|vision_end|>stion"));
+        messages[0].images[0].text_offset = Some(usize::MAX);
+        assert!(render(&messages, &template)
+            .unwrap_err()
+            .contains("ordering"));
+        messages[0].images[0].text_offset = None;
+        let dropped = crate::prompt::jinja::JinjaChatTemplate::compile("dropped", "bad").unwrap();
+        assert!(render(&messages, &dropped)
+            .unwrap_err()
+            .contains("one image placeholder"));
+        messages.push(user_message().remove(0));
+        assert!(render(&messages, &template)
+            .unwrap_err()
+            .contains("final user message"));
     }
 
     #[test]
@@ -1463,7 +1789,7 @@ mod tests {
                 content: json!([{"type":"image"},{"type":"text","text":single[0].text}]),
             }],
             true,
-            false,
+            Some(false),
         )
         .unwrap();
         assert_eq!(render(&single).unwrap().0, cli_ids);
