@@ -40,7 +40,7 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       NAR 的 prefix+velocity 两次前向的合成一次提交；设备侧 GEMV 的效率也需要单独看
       （每 workgroup 64 输出通道 × 32 帧的 tiling 对 rows=1 是否合适）。
 - [ ] **aarch64 的 Q4_K 有两套互不相同的实现，GPU 落在中间** —
-      2026-11-30 在 aarch64（GB10）实测：合成权重下 GPU 输出与 CPU 的
+      2026-11-30 在 aarch64 实测：合成权重下 GPU 输出与 CPU 的
       `vec_dot_q4k_q8k` **872/2048 不同，最大 416 ULP**（绝对差 1.14e-5）。
       根因是 aarch64 上 `vec_dot_q4k_q8k` 派发到 **NEON 内核**，而标量/AVX2
       是另一套归约，两者本身差 1586/2048（最大 3680 ULP）——基线里
@@ -2562,7 +2562,7 @@ TODO-036 收口前的两条待办（2026-11-27 记）：
    可忽略，但 4B 的 generation t/s 前后对比没有实测。顺带可复核
    0.6B 的数字没回退。
 
-### TODO-036 的 aarch64 结论（2026-11-30 在 aarch64 / NVIDIA GB10 实测）
+### TODO-036 的 aarch64 结论（2026-11-30 在 aarch64 实测）
 
 上面两条待办都已收口，结论与作者的预期**不完全一致**，逐条更正。
 
@@ -2611,7 +2611,7 @@ fallback 三条路径上是**同一个顺序**（`sum_sq_f32_reference_order`，
 放在 CPU 侧：`ops::matmul_tests::sum_sq_f32_matches_the_shared_reduction_order`
 （把旧 NEON 顺序换回去它会失败，已实测）。
 
-**（2）perf 不是「可忽略」，是 20–25%** —— aarch64 GB10，`--gpu --kv-cache
+**（2）perf 不是「可忽略」，是 20–25%** —— aarch64，`--gpu --kv-cache
 f16`，greedy 64 token，generation t/s 中位数：
 
 | 变体 | rms_norm | softmax | 0.6B Q8_0 | 4B Q8_0 |
@@ -5357,7 +5357,7 @@ let host_writes_early = self.ops.staging.is_none();
 
 ### TODO-080: aarch64 的 Q4_K 有两套互不相同的实现，GPU 落在中间
 
-2026-11-30 在 aarch64（NVIDIA GB10）上跑全量 lib 套件时发现，与 #281 的
+2026-11-30 在 aarch64 上跑全量 lib 套件时发现，与 #281 的
 Q4_K/Q5_K tiled DP4A 路径相关。**这是 main 上已存在的问题，不是 TODO-036
 引入的**：在 `5214caef` 上单独跑同一个测试，失败数字完全一样。
 
