@@ -158,3 +158,9 @@ Run native and mixed quantized formats under CPU, Auto, and strict Vulkan
 through both entry points, compare the exact stage ordering and numerical
 gates, and record actual backend counters and same-host performance. The
 reference 1024 × 1024 timings are in [performance.json](performance.json).
+
+For the same-GGUF comparison, the [reference command](README.md#compare-a-gguf-against-the-official-pipeline)
+reconstructs the official safetensors layout with upstream block decoding.
+All ten export formats reopened with the expected tensor shapes on small
+fixtures. The Q8_0 fixture also matched the expected dequantized values.
+Real-weight comparisons still require a working inference host.

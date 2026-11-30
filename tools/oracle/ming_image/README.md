@@ -50,5 +50,27 @@ For editing, pass the same
 `--reference` to the official text-stage script and `--image` to Rust.
 See the [usage](../../../docs/develop/MING_IMAGE.md) for the HTTP routes.
 
+## Compare a GGUF against the official pipeline
+
+On the inference host, install `gguf==0.18.0` in the official reference
+environment. Use a destination with enough room for the F32-dequantized
+checkpoint, up to about 100 GiB for the Design model.
+
+```sh
+sha256sum "$MING_GGUF"
+python -m tools.oracle.ming_image.same_weights \
+  "$MING_MODEL_DIR" "$MING_GGUF" "$MING_REFERENCE_CHECKPOINT"
+```
+
+Use `--model "$MING_REFERENCE_CHECKPOINT"` in both official commands above
+and `--model "$MING_GGUF"` in Rust. Keep the prompt, reference image, seed,
+steps, routing, and diffusion dtype fixed. The tool copies the checkpoint's
+configuration and streams the GGUF tensors into the original shard layout.
+Upstream `gguf` decodes block-packed weights to F32. The commands above use
+the official pipeline's BF16 text and F32 diffusion paths. The numerical
+comparison includes any differences from Rust's activation quantization.
+To measure the effect of weight quantization alone, compare the two official
+runs with the reconstructed checkpoint and the original checkpoint.
+
 The bucket tables are derived from the official implementation. Its notice
 is included in [LICENSE.inclusionAI](LICENSE.inclusionAI).
