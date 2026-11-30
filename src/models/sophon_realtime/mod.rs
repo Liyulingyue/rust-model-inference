@@ -30,6 +30,13 @@ pub fn is_thinker(source: &dyn TensorSource) -> bool {
         == Some("thinker")
 }
 
+pub(crate) fn is_audio_component(source: &dyn TensorSource) -> bool {
+    source
+        .metadata("sophon_realtime.component")
+        .and_then(MetaValue::to_string_val)
+        == Some("audio")
+}
+
 fn require_string(source: &dyn TensorSource, key: &str, expected: &str) -> Result<(), String> {
     if source.metadata(key).and_then(MetaValue::to_string_val) != Some(expected) {
         return Err(format!("Sophon requires {key}={expected}"));

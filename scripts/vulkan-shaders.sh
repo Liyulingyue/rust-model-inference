@@ -108,7 +108,7 @@ compile_shader() {
     glslangValidator -V --target-env vulkan1.1 \
         "$root_dir/shaders/glsl/$1.comp" -o "$2" || return
     if [[ "$1" == "sophon_audio" ]]; then
-        # Keep the validated performance-optimized module reproducible in CI.
+        # Regenerate this optimized module with the same toolchain as Vulkan CI.
         spirv-opt -O --strip-debug "$2" -o "$2"
     fi
 }
@@ -231,9 +231,7 @@ case "${1:-check}" in
             # is the one under test, so there is nothing to byte-compare.
             if [[ -f "$rebuilt" ]]; then
                 spirv-val --target-env vulkan1.1 "$rebuilt"
-                if [[ "$name" != "sophon_audio" ]]; then
-                    compare_spirv_modules "$rebuilt" "$checked_in"
-                fi
+                compare_spirv_modules "$rebuilt" "$checked_in"
             fi
         done
         ;;

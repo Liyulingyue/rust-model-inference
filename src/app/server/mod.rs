@@ -1855,11 +1855,7 @@ fn build_text(options: &CliOptions) -> Result<(TextBackend, Option<WeVisOneExtra
     let mmproj = mmp.clone();
     if sophon {
         if let Some(vision) = &mmproj {
-            if vision
-                .metadata("sophon_realtime.component")
-                .and_then(MetaValue::to_string_val)
-                == Some("audio")
-            {
+            if crate::models::sophon_realtime::is_audio_component(vision.as_ref()) {
                 crate::models::sophon_realtime::audio::AudioEncoder::from_source(vision.as_ref())?;
             } else {
                 crate::models::sophon_realtime::validate_vision(vision.as_ref())?;
@@ -2387,7 +2383,6 @@ pub fn run_server() {
         }
         Backend::AudioChat(_) => router
             .merge(api::routes())
-            .merge(api::audio_routes())
             .route("/v1/audio/speech", post(speech_output::handle)),
         Backend::WeVisOne(_) => router.merge(api::routes()).route(
             "/v1/prediction",
@@ -2449,6 +2444,15 @@ pub fn run_server() {
         ),
         Backend::Decision(_) => router.merge(decision::routes()),
     };
+    if state.model.text_backend().is_some_and(|text| {
+        crate::models::sophon_realtime::is_thinker(text.source.as_ref())
+            && text
+                .mmproj
+                .as_deref()
+                .is_some_and(crate::models::sophon_realtime::is_audio_component)
+    }) {
+        router = router.merge(api::audio_routes());
+    }
     if options.compute_policy() == crate::compute::ComputePolicy::Vulkan
         && matches!(
             state.model.as_ref(),
