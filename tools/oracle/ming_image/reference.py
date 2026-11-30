@@ -81,8 +81,8 @@ def run_text(args):
         dump(args.out, "text_mllm_embeddings", kwargs["inputs_embeds"][0])
 
     def mllm_output(_module, _inputs, result):
-        for layer in (1, 2, 5, 12, 20):
-            dump(args.out, f"text_mllm_h{layer}", result.hidden_states[layer][0])
+        for layer, hidden in enumerate(result.hidden_states[1:], start=1):
+            dump(args.out, f"text_mllm_h{layer}", hidden[0])
 
     def rotary_input(_module, inputs):
         dump(args.out, "text_position_ids", inputs[1][:, 0, :].T)
@@ -105,15 +105,16 @@ def run_text(args):
             for gate in (layer.mlp.gate, layer.mlp.image_gate, layer.mlp.audio_gate):
                 gate.group_limited_topk = stable_topk
 
-    moe = mllm.layers[first_moe].mlp
     router_dtypes = {}
 
-    def capture_router(gate, inputs, result, name):
+    def capture_router(gate, inputs, result, layer, name):
         indices, weights, logits = result
-        prefix = f"text_mllm_layer{first_moe}.{name}"
+        prefix = f"text_mllm_layer{layer}.{name}"
         dump(args.out, f"{prefix}_logits", logits)
         dump(args.out, f"{prefix}_indices", indices, "u32")
         dump(args.out, f"{prefix}_weights", weights)
+        if layer != first_moe:
+            return
         scores = logits.sigmoid()
         adjusted = scores + gate.expert_bias
         group_scores = adjusted.view(logits.shape[0], gate.n_group, -1).topk(2, dim=-1)[0].sum(dim=-1)
@@ -123,11 +124,14 @@ def run_text(args):
             "weights": str(weights.dtype),
         }
 
-    moe.gate.register_forward_hook(lambda gate, inputs, result: capture_router(gate, inputs, result, "gate"))
-    moe.image_gate.register_forward_hook(lambda gate, inputs, result: capture_router(gate, inputs, result, "image_gate"))
-    moe.image_gate.register_forward_pre_hook(
-        lambda _, inputs: dump(args.out, "text_mllm_layer1.router_input", inputs[0][0])
-    )
+    for layer, block in enumerate(mllm.layers[first_moe:], start=first_moe):
+        for name in ("gate", "image_gate"):
+            getattr(block.mlp, name).register_forward_hook(
+                lambda gate, inputs, result, layer=layer, name=name: capture_router(gate, inputs, result, layer, name)
+            )
+        block.mlp.image_gate.register_forward_pre_hook(
+            lambda _, inputs, layer=layer: dump(args.out, f"text_mllm_layer{layer}.router_input", inputs[0][0])
+        )
     model.proj_in.register_forward_hook(lambda _, inputs, result: dump(args.out, "text_connector_in", result[0]))
     model.proj_out.register_forward_pre_hook(lambda _, inputs: dump(args.out, "text_connector_hidden", inputs[0][0]))
     if reference_pixels is not None:

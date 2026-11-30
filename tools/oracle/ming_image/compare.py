@@ -16,10 +16,7 @@ VAE = (0.997, 0.08)
 NOISE_SIGMA_MAX_ABS = 1e-6
 PIXEL_MAE = 6.0
 PIXEL_CHANNEL_MAE = 10.0
-TEXT_NAMES = (
-    "text_mllm_embeddings", "text_mllm_h1", "text_mllm_h2", "text_mllm_h5", "text_mllm_h12", "text_mllm_h20",
-    "text_direct", "text_connector_in", "text_connector_hidden", "text_connector",
-)
+TEXT_OUTPUT_NAMES = ("text_direct", "text_connector_in", "text_connector_hidden", "text_connector")
 DIT_NAMES = (
     "dit_time", "dit_image_embed", "dit_caption_embed",
     "dit_noise_refiner.0", "dit_noise_refiner.1", "dit_context_refiner.0", "dit_context_refiner.1",
@@ -93,14 +90,19 @@ def main():
     parser.add_argument("--diffusion", type=Path, help="Official diffusion stage directory")
     parser.add_argument("--image", type=Path, help="Rust PNG, defaults to output.png in the Rust trace directory")
     parser.add_argument("--dit", action="store_true", help="Compare final-step DiT checkpoints in addition to latent trajectory")
+    parser.add_argument("--all-text-layers", action="store_true", help="Compare every Bailing text layer")
     args = parser.parse_args()
     if not (args.text or args.diffusion) or ((args.dit or args.image) and not args.diffusion):
         parser.error("Pass --text and/or --diffusion. --dit and --image require --diffusion.")
+    if args.all_text_layers and not args.text:
+        parser.error("--all-text-layers requires --text.")
     rows = []
     if args.text:
         rows.append(check(args.text, args.actual, "text_token_ids", kind="u32", exact=True))
         rows.append(check(args.text, args.actual, "text_position_ids", exact=True))
-        rows.extend(check(args.text, args.actual, name, limits=TEXT) for name in TEXT_NAMES)
+        layers = range(1, 21) if args.all_text_layers else (1, 2, 5, 12, 20)
+        names = ("text_mllm_embeddings", *(f"text_mllm_h{layer}" for layer in layers), *TEXT_OUTPUT_NAMES)
+        rows.extend(check(args.text, args.actual, name, limits=TEXT) for name in names)
         if (args.text / "text_reference_embeddings.shape").is_file():
             rows.append(check(args.text, args.actual, "text_reference_embeddings",
                               actual_name="vision_embeddings", limits=TEXT))

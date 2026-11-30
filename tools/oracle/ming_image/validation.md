@@ -67,8 +67,8 @@ The fixed lower-index and stock top-k runs used the same official BF16
 text model, prompt, and GPU. Token IDs, M-RoPE positions, input embeddings,
 and layer 1 activations matched. Changing the tie-break alone moved the final
 normalized hidden state by 0.42403 relative RMSE and the direct condition by
-0.09090. The connector output stayed within tolerance at 0.00835. A comparison
-of Rust against the deterministic official text run remains pending.
+0.09090. The connector output stayed within tolerance at 0.00835. The first
+deterministic Rust comparison ran on the later instance below.
 
 The stable-router reference generated a 1024 × 1024 RGBA PNG in one and
 three F32 diffusion steps. The stock router reference also generated a
@@ -114,6 +114,42 @@ The macOS library run for `9e7ec46f0` reported 1,869 passing tests against
 1,850 at the base. The same 12 tests failed in both runs. Rustfmt, x86
 dispatch regressions, and the Vulkan build and shader checks passed in CI.
 
+## Full-weight deterministic text comparison
+
+A new Linux instance downloaded and verified all 16 ModelScope shards. The
+release-fast CLI and server built from `851146a1` with Vulkan and parity
+tracing. Independently decoding the full Q8_0 GGUF with its reproduced
+SHA-256 completed and produced the official checkpoint layout on the host.
+
+The fixed seed 42 and 1024 × 1024 text-to-image case compared Rust CPU
+against official PyTorch on ROCm with lower-index ties. All 294 token IDs,
+882 positions, and input embeddings matched exactly. The existing text
+gates are cosine ≥ 0.999 and relative RMSE ≤ 0.05.
+
+| Checkpoint | Cosine | Relative RMSE | Gate |
+| --- | ---: | ---: | --- |
+| Bailing layer 1 | 0.999999 | 0.001720 | Pass |
+| Bailing layer 2 | 0.999995 | 0.003159 | Pass |
+| Bailing layer 5 | 0.999992 | 0.004000 | Pass |
+| Bailing layer 12 | 0.999892 | 0.014761 | Pass |
+| Bailing final normalized state | 0.965273 | 0.263442 | Fail |
+| Direct condition | 0.998297 | 0.058397 | Fail |
+| Connector input projection | 0.989655 | 0.143553 | Fail |
+| Connector hidden state | 0.999894 | 0.014582 | Pass |
+| Connector condition | 0.999983 | 0.005796 | Pass |
+
+The first observed failing layer checkpoint is the final normalized state.
+The earlier trace sampled layers 12 and 20 across that interval. Both
+runtimes now trace every layer and its MoE routing inputs and decisions.
+
+The official F32 one-step reference produced a 1024 × 1024 RGBA PNG
+with SHA-256
+`ec373eb68e8be7604a1a487f9be36e2df73eaa891b06450bf2e656d718c766ef`.
+Rust CPU reached the DiT transformer with the original weights. RADV
+25.2.8 reported an accelerated device, and the strict Vulkan render was
+queued behind the official runs. SSH refused the connection before Rust
+PNGs or further numerical results could be collected.
+
 ## Coverage
 
 The initial real CLI trace reached text conditioning and DiT on CPU and
@@ -151,9 +187,10 @@ in this checkpoint, so JEV and streaming checks are inapplicable.
 
 See the [commands](README.md) and [CLI and HTTP usage](../../../docs/develop/MING_IMAGE.md).
 The designated SSH tunnels closed before key exchange during follow-up.
-The isolated DiT and VAE test, deterministic Rust text comparison, and Rust
-PNG results remain pending. Compare the stock and stable routers with the
-same diffusion dtype to quantify their effect on the generated image.
+The isolated DiT and VAE test, the comparison of all deterministic Rust
+text layers, and Rust PNG results remain pending. Compare the stock and
+stable routers with the same diffusion dtype to quantify their effect on
+the generated image.
 Run native and mixed quantized formats under CPU, Auto, and strict Vulkan
 through both entry points, compare the exact stage ordering and numerical
 gates, and record actual backend counters and same-host performance. The

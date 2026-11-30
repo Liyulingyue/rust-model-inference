@@ -74,21 +74,19 @@ impl<'a> Bailing<'a> {
         let rope = rotary_table(&tokens.positions);
         let mut direct = vec![0.0; tokens.direct_rows * super::DIRECT_IN];
         for (index, layer) in self.layers.iter().enumerate() {
-            layer.forward(pool, scratch, &tokens.ids, &rope, hidden, index == 1)?;
+            layer.forward(pool, scratch, &tokens.ids, &rope, hidden, index)?;
             match index + 1 {
                 5 => copy_direct_hidden(&mut direct, hidden, 0),
                 12 => copy_direct_hidden(&mut direct, hidden, 1),
                 _ => (),
             }
             #[cfg(feature = "parity-trace")]
-            if let Some(name) = match index + 1 {
-                1 => Some("text_mllm_h1"),
-                2 => Some("text_mllm_h2"),
-                5 => Some("text_mllm_h5"),
-                12 => Some("text_mllm_h12"),
-                _ => None,
-            } {
-                super::super::trace(name, hidden, &[tokens.ids.len(), HIDDEN])?;
+            if index + 1 < LAYERS && super::super::trace_enabled() {
+                super::super::trace(
+                    &format!("text_mllm_h{}", index + 1),
+                    hidden,
+                    &[tokens.ids.len(), HIDDEN],
+                )?;
             }
         }
         normalize(hidden, &self.norm, RMS_EPS);
@@ -166,7 +164,7 @@ impl<'a> Layer<'a> {
         ids: &[u32],
         rope: &[[(f32, f32); ROTARY_PAIRS]],
         hidden: &mut [f32],
-        first_moe: bool,
+        layer_index: usize,
     ) -> Result<(), String> {
         let mut norm = hidden.to_vec();
         normalize(&mut norm, &self.input_norm, RMS_EPS);
@@ -198,7 +196,7 @@ impl<'a> Layer<'a> {
         normalize(&mut norm, &self.post_norm, RMS_EPS);
         let feed_forward = match &self.mlp {
             FeedForward::Dense(mlp) => mlp.forward(pool, scratch, &norm)?,
-            FeedForward::Mixture(mlp) => mlp.forward(pool, scratch, &norm, ids, first_moe)?,
+            FeedForward::Mixture(mlp) => mlp.forward(pool, scratch, &norm, ids, layer_index)?,
         };
         vec_add_into(&feed_forward, hidden);
         round_bf16(hidden);
@@ -322,7 +320,7 @@ impl<'a> Mixture<'a> {
         scratch: &mut PreparedRows,
         input: &[f32],
         ids: &[u32],
-        first_moe: bool,
+        layer_index: usize,
     ) -> Result<Vec<f32>, String> {
         let [text, image] = project(
             pool,
@@ -330,10 +328,19 @@ impl<'a> Mixture<'a> {
             [&self.text.weight, &self.image.weight],
             input,
         )?;
-        if first_moe && super::super::trace_enabled() {
-            super::super::trace("text_mllm_layer1.router_input", input, &[ids.len(), HIDDEN])?;
-            trace_experts("gate", &text, &self.text.expert_bias)?;
-            trace_experts("image_gate", &image, &self.image.expert_bias)?;
+        if super::super::trace_enabled() {
+            let prefix = format!("text_mllm_layer{layer_index}");
+            super::super::trace(
+                &format!("{prefix}.router_input"),
+                input,
+                &[ids.len(), HIDDEN],
+            )?;
+            trace_experts(&format!("{prefix}.gate"), &text, &self.text.expert_bias)?;
+            trace_experts(
+                &format!("{prefix}.image_gate"),
+                &image,
+                &self.image.expert_bias,
+            )?;
         }
         let mut routes = vec![Vec::new(); EXPERTS];
         for (row, &id) in ids.iter().enumerate() {
@@ -378,7 +385,7 @@ impl<'a> Mixture<'a> {
     }
 }
 
-fn trace_experts(name: &str, logits: &[f32], bias: &[f32]) -> Result<(), String> {
+fn trace_experts(prefix: &str, logits: &[f32], bias: &[f32]) -> Result<(), String> {
     let rows = logits.len() / EXPERTS;
     let mut rounded = logits.to_vec();
     round_bf16(&mut rounded);
@@ -390,18 +397,14 @@ fn trace_experts(name: &str, logits: &[f32], bias: &[f32]) -> Result<(), String>
         selected.extend(routes.iter().map(|&(expert, _)| expert as u32));
         weights.extend(routes.iter().map(|&(_, weight)| weight));
     }
-    super::super::trace(
-        &format!("text_mllm_layer1.{name}_logits"),
-        &rounded,
-        &[rows, EXPERTS],
-    )?;
+    super::super::trace(&format!("{prefix}_logits"), &rounded, &[rows, EXPERTS])?;
     super::super::trace_u32(
-        &format!("text_mllm_layer1.{name}_indices_sorted"),
+        &format!("{prefix}_indices_sorted"),
         &selected,
         &[rows, TOP_EXPERTS],
     )?;
     super::super::trace(
-        &format!("text_mllm_layer1.{name}_weights_sorted"),
+        &format!("{prefix}_weights_sorted"),
         &weights,
         &[rows, TOP_EXPERTS],
     )

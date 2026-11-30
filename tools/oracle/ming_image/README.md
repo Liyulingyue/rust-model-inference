@@ -35,6 +35,11 @@ generation as well. The command above fixes ties by expert index for the
 cross-runtime comparison. Repeat the official text stage without
 `--stable-router` to measure the effect of stock routing.
 
+Use `--all-text-layers` with `compare.py --text` to locate the first failing
+Bailing layer. The latest traces also include each MoE layer's router input,
+logits, selected experts, and routing weights. Output `h20` is the final
+normalized state in both runtimes.
+
 To isolate DiT and decoder math from text conditioning as well, make a
 reference with `--dtype f32 --steps 1 --trace-dit` and reuse its saved tensors
 in the ignored contract test:

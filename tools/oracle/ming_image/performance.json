@@ -29,10 +29,20 @@
       "vae_and_postprocess_s": 1.823,
       "diffusion_and_postprocess_s": 21.643,
       "peak_diffusion_vram_bytes": 26380599296
+    },
+    "stable_router_text_to_image_1024_seed42_steps1_f32": {
+      "text_load_s": 90.936,
+      "text_s": 5.692,
+      "diffusion_load_s": 34.249,
+      "denoise_s": [14.126],
+      "vae_and_postprocess_s": 218.150,
+      "diffusion_and_postprocess_s": 233.475,
+      "peak_diffusion_vram_bytes": 26378502144,
+      "included_full_trace": true
     }
   },
   "rust": {
     "end_to_end": null,
-    "reason": "The latest session started release-fast CPU and strict Vulkan renders, then lost SSH access before completed render timings were collected"
+    "reason": "The latest release-fast CPU render reached the DiT transformer before the SSH connection was refused. Its complete render timings remain pending."
   }
 }
