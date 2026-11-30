@@ -25,14 +25,14 @@ The initial validation downloaded 64 selected files directly to the remote host 
 
 ## Independent thinker oracle
 
-The reference uses upstream `gguf` to decode the exported file and Transformers Qwen3-VL to execute it with F32 arithmetic. Use `--activation runtime` to apply independent projection input QDQ. For an F16 KV trace, pass `--kv f16` to round the queries, keys, values and normalized attention probabilities to F16 before their dot products. The reference covers weight-only exports.
+The reference uses upstream `gguf` to decode the exported file and Transformers Qwen3-VL to execute it with F32 arithmetic. Use `--activation weight-only` for the current thinker. This keeps the inputs of packed projections in F32 and applies the standard F16 rounding to F16 projections. Use `--activation runtime` to reproduce the older projection input QDQ. For an F16 KV trace, pass `--kv f16` to round the queries, keys, values and normalized attention probabilities to F16 before their dot products.
 
 ```sh
 .venv/bin/python -m unittest tools.oracle.sophon_realtime.test_oracle
 .venv/bin/python -m tools.oracle.sophon_realtime.oracle \
   --model-dir models/Sophon-Realtime-32B-Tag \
   --gguf models/Sophon-Realtime-32B-Tag-GGUF/thinker-F32.gguf \
-  --output target/sophon/oracle-f32 --steps 8 --threads 8 --kv f32
+  --output target/sophon/oracle-f32 --steps 8 --threads 8 --kv f32 --activation weight-only
 ```
 
 For a Rust `parity-trace`, pass `--rust-trace target/sophon/cpu.jsonl`. Prompt IDs must match the official tokenizer/template exactly. Eight steps compare the prompt-end prediction and seven teacher-forced continuation predictions. With `--reference-execution full-prefix`, one 22-token causal forward supplies those eight rows for the retained 15-token prompt. It supports both KV formats, decodes each layer on demand, releases it after the forward, and reports zero decoded-weight scratch bytes. Its forward timer includes the streamed layer decode. Use the predeclared gates in `validation.md`, retain greedy margins, and locate the first checkpoint divergence if they fail. Use a new output directory for each run.

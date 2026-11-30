@@ -101,6 +101,15 @@ class MetricsTests(unittest.TestCase):
             activation.close()
         torch.testing.assert_close(projection(value), baseline, rtol=0, atol=0)
 
+        activation = oracle.thinker_activations(model, kinds, weight_only=True)
+        try:
+            torch.testing.assert_close(projection(value), expected, rtol=0, atol=0)
+            torch.testing.assert_close(
+                activation.apply(value, "output.weight"), value, rtol=0, atol=0,
+            )
+        finally:
+            activation.close()
+
     def test_reference_weights_borrow_f32_and_map_decoded_weights(self):
         values = np.arange(12, dtype=np.float32).reshape(3, 4)
         def decode(data, kind):

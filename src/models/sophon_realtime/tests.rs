@@ -226,6 +226,10 @@ fn source() -> Source {
 #[test]
 fn thinker_explicitly_exposes_the_matching_decoder_contract() {
     let source = decoder_source(Arc::new(source())).unwrap();
+    assert!(matches!(
+        source.metadata("qwen3vl.weight_only_projections"),
+        Some(MetaValue::Bool(true))
+    ));
     assert_eq!(
         source
             .metadata("general.architecture")

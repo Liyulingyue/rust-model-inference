@@ -134,19 +134,21 @@ impl Qwen3VulkanSession {
         context
             .validate_qwen3_core_contract()
             .map_err(VulkanError::UnsupportedShape)?;
-        let mut contract_formats = facts.weight_formats.clone();
-        contract_formats.push(facts.output_weight_format);
-        let contracts = required_activation_contracts(&contract_formats)
-            .map_err(VulkanError::UnsupportedShape)?;
-        if contracts.q8_0 {
-            context
-                .validate_q8_0_activation_contract()
+        if !model.uses_weight_only_projections() {
+            let mut contract_formats = facts.weight_formats.clone();
+            contract_formats.push(facts.output_weight_format);
+            let contracts = required_activation_contracts(&contract_formats)
                 .map_err(VulkanError::UnsupportedShape)?;
-        }
-        if contracts.q8_k {
-            context
-                .validate_q8_k_activation_contract()
-                .map_err(VulkanError::UnsupportedShape)?;
+            if contracts.q8_0 {
+                context
+                    .validate_q8_0_activation_contract()
+                    .map_err(VulkanError::UnsupportedShape)?;
+            }
+            if contracts.q8_k {
+                context
+                    .validate_q8_k_activation_contract()
+                    .map_err(VulkanError::UnsupportedShape)?;
+            }
         }
         let shape = dense_shape(model);
         Self::new_with_precision(
@@ -240,6 +242,7 @@ fn dense_weights(model: &Qwen3Model) -> Result<DenseWeights<'_>, VulkanError> {
         layers,
         output_norm: &model.output_norm,
         output: view(output_tensor_name(model), &model.output)?,
+        weight_only_projections: model.uses_weight_only_projections(),
     })
 }
 

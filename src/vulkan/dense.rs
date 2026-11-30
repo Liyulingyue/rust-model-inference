@@ -1,5 +1,7 @@
 //! Dense command recording shared by model adapters. No step submits or reads back.
-use super::ops::{fill_rope_coefficients, GpuPrecision, GpuWeightFormat, RopeLayout};
+use super::ops::{
+    fill_rope_coefficients, GpuMatmulMode, GpuPrecision, GpuWeightFormat, RopeLayout,
+};
 use super::ops::{ArenaLayout, ArenaRegion, OperatorBindings, Qwen3Ops, TokenCommands};
 use super::{GpuBuffer, VulkanContext, VulkanError};
 use crate::compute::dense::{run_dense_layer, DenseMatrix, DenseNorm, DenseOp, DenseTensor};
@@ -647,6 +649,19 @@ impl DenseVulkanSession {
             Qwen3Ops::new_with_precision(context, layout, descriptor_capacity, precision)?;
         let mut buffers = UploadedBuffers::new(context);
         let mut layers = Vec::with_capacity(config.n_layer);
+        let bind = |ops: &mut Qwen3Ops<'_>, buffers: &[GpuBuffer], kinds: &[GGMLType]| {
+            let formats = kinds
+                .iter()
+                .copied()
+                .map(GpuWeightFormat::from_ggml_type)
+                .collect::<Result<Vec<_>, _>>()?;
+            let mode = if weights.weight_only_projections && kinds[0].type_traits().0 > 1 {
+                GpuMatmulMode::WeightOnly
+            } else {
+                GpuMatmulMode::Prepared
+            };
+            ops.bind_weight_buffers_mode(buffers, &formats, mode)
+        };
 
         for (layer_index, layer) in weights.layers.iter().enumerate() {
             let attn_norm_buffer = buffers.upload_f32(&layer.attn_norm)?;
@@ -657,18 +672,14 @@ impl DenseVulkanSession {
                 buffers.upload(layer.wk.bytes)?,
                 buffers.upload(layer.wv.bytes)?,
             ];
-            let qkv_formats = [
-                GpuWeightFormat::from_ggml_type(layer.wq.ggml_type)?,
-                GpuWeightFormat::from_ggml_type(layer.wk.ggml_type)?,
-                GpuWeightFormat::from_ggml_type(layer.wv.ggml_type)?,
-            ];
-            let qkv = if qkv_formats.iter().all(|format| *format == qkv_formats[0]) {
-                QkvBindings::Grouped(ops.bind_weight_buffers(&qkv_buffers, &qkv_formats)?)
+            let qkv_types = [layer.wq.ggml_type, layer.wk.ggml_type, layer.wv.ggml_type];
+            let qkv = if qkv_types.iter().all(|kind| *kind == qkv_types[0]) {
+                QkvBindings::Grouped(bind(&mut ops, &qkv_buffers, &qkv_types)?)
             } else {
                 QkvBindings::Split([
-                    ops.bind_weight_buffers(&qkv_buffers[0..1], &qkv_formats[0..1])?,
-                    ops.bind_weight_buffers(&qkv_buffers[1..2], &qkv_formats[1..2])?,
-                    ops.bind_weight_buffers(&qkv_buffers[2..3], &qkv_formats[2..3])?,
+                    bind(&mut ops, &qkv_buffers[0..1], &qkv_types[0..1])?,
+                    bind(&mut ops, &qkv_buffers[1..2], &qkv_types[1..2])?,
+                    bind(&mut ops, &qkv_buffers[2..3], &qkv_types[2..3])?,
                 ])
             };
 
@@ -687,10 +698,7 @@ impl DenseVulkanSession {
             };
 
             let wo_buffer = buffers.upload(layer.wo.bytes)?;
-            let wo = ops.bind_weight_buffers(
-                &[wo_buffer],
-                &[GpuWeightFormat::from_ggml_type(layer.wo.ggml_type)?],
-            )?;
+            let wo = bind(&mut ops, &[wo_buffer], &[layer.wo.ggml_type])?;
 
             let ffn_norm_buffer = buffers.upload_f32(&layer.ffn_norm)?;
             let ffn_norm = ops.bind_buffers(&[ffn_norm_buffer])?;
@@ -699,19 +707,14 @@ impl DenseVulkanSession {
                 buffers.upload(layer.w_gate.bytes)?,
                 buffers.upload(layer.w_up.bytes)?,
             ];
-            let gate_up = ops.bind_weight_buffers(
+            let gate_up = bind(
+                &mut ops,
                 &gate_up_buffers,
-                &[
-                    GpuWeightFormat::from_ggml_type(layer.w_gate.ggml_type)?,
-                    GpuWeightFormat::from_ggml_type(layer.w_up.ggml_type)?,
-                ],
+                &[layer.w_gate.ggml_type, layer.w_up.ggml_type],
             )?;
 
             let down_buffer = buffers.upload(layer.w_down.bytes)?;
-            let down = ops.bind_weight_buffers(
-                &[down_buffer],
-                &[GpuWeightFormat::from_ggml_type(layer.w_down.ggml_type)?],
-            )?;
+            let down = bind(&mut ops, &[down_buffer], &[layer.w_down.ggml_type])?;
             layers.push(LayerBindings {
                 attn_norm,
                 qkv,
@@ -726,10 +729,7 @@ impl DenseVulkanSession {
         let output_norm_buffer = buffers.upload_f32(weights.output_norm)?;
         let output_norm = ops.bind_buffers(&[output_norm_buffer])?;
         let output_buffer = buffers.upload(weights.output.bytes)?;
-        let output = ops.bind_weight_buffers(
-            &[output_buffer],
-            &[GpuWeightFormat::from_ggml_type(weights.output.ggml_type)?],
-        )?;
+        let output = bind(&mut ops, &[output_buffer], &[weights.output.ggml_type])?;
         let kv_count = config
             .n_head_kv
             .checked_mul(config.n_embd_head_k)
@@ -1117,6 +1117,7 @@ pub(crate) struct DenseWeights<'a> {
     pub layers: Vec<DenseLayer<'a>>,
     pub output_norm: &'a [f32],
     pub output: DenseWeight<'a>,
+    pub weight_only_projections: bool,
 }
 impl DenseWeights<'_> {
     fn validate(&self, c: &DenseShape) -> Result<(), VulkanError> {

@@ -128,6 +128,10 @@ fn matmul_rows(
     n_in: usize,
     model: &Qwen3Model,
 ) -> Result<(), String> {
+    if model.uses_weight_only_projections() && weight.ggml_type.type_traits().0 > 1 {
+        weight.matmul_weight_only(input, output, &model.pool);
+        return Ok(());
+    }
     let requirements = (n_in, weight.needs_q8_0_activation(), weight.uses_q8_k());
     if *prepared_for != Some(requirements) {
         prepared.prepare(input, rows, n_in, requirements.1, requirements.2)?;
@@ -206,7 +210,9 @@ impl Qwen3Session<'_> {
             chunk_size
         };
         let max_rows = chunk_size.min(self.capacity);
-        if (self.hidden_linear.is_some()
+        let weight_only = self.model.uses_weight_only_projections();
+        if (weight_only
+            || self.hidden_linear.is_some()
             || (self.compute_policy == crate::compute::ComputePolicy::Auto
                 && crate::models::qwen3::is_wevisone(self.model.source.as_ref())))
             && self
@@ -214,7 +220,12 @@ impl Qwen3Session<'_> {
                 .as_ref()
                 .is_none_or(|linear| linear.max_rows() < max_rows)
         {
-            self.enable_projection_offload(self.compute_policy, max_rows)?;
+            let projection_policy = if weight_only {
+                crate::compute::ComputePolicy::Cpu
+            } else {
+                self.compute_policy
+            };
+            self.enable_projection_offload(projection_policy, max_rows)?;
         }
         self.prefill_scratch.reset_for(max_rows, self.model);
         #[cfg(feature = "vulkan")]

@@ -301,3 +301,21 @@ On M3 Max the Q4_0 connected sample keeps the same 18 speech tokens across all t
 The same 27 short component runs pass all 15 checkpoints under the independent PyTorch gates. The worst Flow rRMSE is `4.66e-4`. For the shared packed projection caller Aion, a real two-prediction fixture retains the same greedy IDs across the six block formats on CPU and Vulkan, with maximum before/after logit rRMSE `6.62e-7`. [Build hashes, entrypoints and numerical evidence](flow-activation-results.json)
 
 On the preceding `d629ce8d4` build, all 18 block-format CLI and HTTP WAV/PCM/SSE combinations pass within their own backend. The cross-backend comparisons still differ in length for Q4_K Auto and exceed the waveform gate for Q5_K Auto and strict Vulkan.
+
+### Thinker packed projections with F32 activations
+
+For Q4_0 and F16 KV, retaining F32 activations only at the FFN down projection still leaves three of eight logit rows above the 0.03 rRMSE gate. Using F32 activations at all packed projections, including the vocabulary head, passes all eight rows against the independently decoded same-GGUF PyTorch reference. The pinned thinker opts into this mode in the shared CPU and resident Vulkan decoders. F16 weights still use their existing activation rounding.
+
+| Policy on M3 Max | Logit rows passed | Greedy IDs matched | Worst rRMSE | Prefill seconds | Mean decode seconds |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| CPU | 8/8 | 8/8 | 0.00128966 | 33.39 | 3.342 |
+| Auto with `RMI_GPU_PRECISION=fast` | 8/8 | 8/8 | 0.00077408 | 10.11 | 0.879 |
+| Strict Vulkan | 8/8 | 8/8 | 0.00077408 | 11.11 | 0.872 |
+
+Both device policies complete 14 submissions. The prompt has 15 tokens and the comparison includes seven teacher-forced decode rows. The PyTorch full-prefix run takes 62.80 seconds including GGUF layer decoding. The default Auto tier resolution still requires a device with the features of the selected Qwen3-VL tier.
+
+CLI, HTTP batch and HTTP SSE return the same three-token answer on all three policies. CLI and HTTP JEV both select A, with a confidence difference of `4.95e-7` from CLI display rounding. The two device policies execute resident decode for both chat and JEV. [Per-step logits and entrypoint evidence](thinker-results.json)
+
+The real Qwen3-0.6B Q4_0 control keeps all 21 recorded CPU rows and the CLI answer on CPU and Vulkan. The focused Sophon, Qwen3 and Llama suites pass 26, 33 and 22 tests, respectively. The nine thinker reference tests pass.
+
+The RADV host on port `31774` verified 57 ModelScope files and converted nine speech formats and the Q4_0 thinker. The SSH session closed during build preparation and subsequent connections were refused. The new RADV runtime results are pending.

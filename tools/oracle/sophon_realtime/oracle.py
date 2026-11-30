@@ -124,11 +124,14 @@ def stream_reference_weights(model, tensors, dequantize):
         yield
 
 
-def thinker_activations(model, kinds):
+def thinker_activations(model, kinds, *, weight_only=False):
     """Reuse independent PreparedRows QDQ with the thinker's GGUF name map."""
     from .code2wav_oracle import RuntimeActivations
 
     names = {tensor_name(name): name for name in kinds if name != "output.weight"}
+    if weight_only:
+        # Packed projections retain F32 activations and F16 projections keep their rounding.
+        kinds = {name: 0 if kind in (2, 3, 8, 12, 13, 14) else kind for name, kind in kinds.items()}
     return RuntimeActivations(model, kinds, names)
 
 
@@ -227,7 +230,11 @@ def run(args):
     tensors = {tensor_name(tensor.name): tensor for tensor in reader.tensors}
     head_tensor = tensors.pop("lm_head.weight")
     kinds = {tensor.name: int(tensor.tensor_type) for tensor in reader.tensors}
-    activation = thinker_activations(model, kinds) if args.activation == "runtime" else None
+    activation = (
+        thinker_activations(model, kinds, weight_only=args.activation == "weight-only")
+        if args.activation != "f32"
+        else None
+    )
 
     prefix_logits, forward_seconds = None, 0.0
     if args.reference_execution == "full-prefix":
@@ -327,7 +334,7 @@ def main():
     parser.add_argument("--threads", type=int, default=8)
     parser.add_argument("--kv", choices=["f16", "f32"], default="f32")
     parser.add_argument("--precision", choices=list(GATES), default="f32")
-    parser.add_argument("--activation", choices=["f32", "runtime"], default="f32")
+    parser.add_argument("--activation", choices=["f32", "runtime", "weight-only"], default="f32")
     parser.add_argument("--reference-execution", choices=["cached", "full-prefix"], default="cached")
     run(parser.parse_args())
 

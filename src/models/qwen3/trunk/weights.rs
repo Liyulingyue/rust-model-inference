@@ -9,7 +9,7 @@
 //! - `Qwen3Input` / `Qwen3GenerateOptions` / `Qwen3Generation` are in `forward.rs`.
 //! - `Qwen3Session` struct lives in `session.rs`.
 
-use crate::core::tensor::{GGMLType, TensorSource};
+use crate::core::tensor::{GGMLType, MetaValue, TensorSource};
 use crate::core::thread_pool::ComputePool;
 use crate::core::tokenizer::BPETokenizer;
 use crate::ops::bf16_to_f32;
@@ -526,6 +526,13 @@ fn load_optional_bias(
 // =============================================================================
 
 impl Qwen3Model {
+    pub(crate) fn uses_weight_only_projections(&self) -> bool {
+        matches!(
+            self.source.metadata("qwen3vl.weight_only_projections"),
+            Some(MetaValue::Bool(true))
+        )
+    }
+
     pub fn from_source(
         source: Arc<dyn TensorSource>,
         tokenizer: Arc<BPETokenizer>,

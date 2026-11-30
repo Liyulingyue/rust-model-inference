@@ -1,4 +1,4 @@
-//! Sophon-Realtime component contracts. The thinker uses the unchanged Qwen3-VL decoder.
+//! Sophon-Realtime component contracts. The thinker shares the Qwen3-VL decoder.
 
 fn check_cancelled(cancelled: &dyn Fn() -> bool) -> Result<(), String> {
     if cancelled() {
@@ -206,8 +206,11 @@ impl TensorSource for ThinkerSource {
         true
     }
     fn metadata(&self, key: &str) -> Option<&MetaValue> {
+        static WEIGHT_ONLY_PROJECTIONS: MetaValue = MetaValue::Bool(true);
         if key == "general.architecture" {
             Some(&self.architecture)
+        } else if key == "qwen3vl.weight_only_projections" {
+            Some(&WEIGHT_ONLY_PROJECTIONS)
         } else if key == "tokenizer.chat_template" {
             self.template.as_ref()
         } else {

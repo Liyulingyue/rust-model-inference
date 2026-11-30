@@ -847,6 +847,7 @@ impl<'model> Qwen3Session<'model> {
         max_rows: usize,
     ) -> Result<(), String> {
         use crate::compute::linear::{LinearBinding, LinearExecutor, LinearMode};
+        let weight_only = self.model.uses_weight_only_projections();
         let bindings = self
             .model
             .layers
@@ -861,9 +862,15 @@ impl<'model> Qwen3Session<'model> {
                     &layer.w_up,
                     &layer.w_down,
                 ]
-                .map(|weight| LinearBinding {
-                    weight,
-                    mode: LinearMode::Prepared,
+                .map(|weight| {
+                    if weight_only {
+                        LinearBinding::weight_only(weight)
+                    } else {
+                        LinearBinding {
+                            weight,
+                            mode: LinearMode::Prepared,
+                        }
+                    }
                 })
             })
             .collect();

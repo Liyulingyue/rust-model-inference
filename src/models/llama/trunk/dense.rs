@@ -265,6 +265,7 @@ pub(super) fn gpu_weights<'a>(
         n_out: s.config.vocab,
     };
     Ok(DenseWeights {
+        weight_only_projections: false,
         layers,
         output_norm: &s.weights.output_norm,
         output,
