@@ -40,6 +40,18 @@ Bailing layer. The latest traces also include each MoE layer's router input,
 logits, selected experts, and routing weights. Output `h20` is the final
 normalized state in both runtimes.
 
+After locating a failing checkpoint, replay that layer with its official
+input. For example, this compares `h13` using the official `h12` and the
+same token IDs, positions, and weights. Generate the text traces with
+`--stable-router` before running the replay.
+
+```sh
+RMI_MING_MODEL="$MING_MODEL_DIR" RMI_MING_ORACLE_TEXT=oracle-text \
+  RMI_MING_TEXT_LAYER=13 RMI_MING_TRACE_DIR=rust-layer-13 \
+  cargo test --locked --profile release-fast --features parity-trace \
+  --lib same_input_bailing_layer_matches_the_oracle -- --ignored --nocapture
+```
+
 To isolate DiT and decoder math from text conditioning as well, make a
 reference with `--dtype f32 --steps 1 --trace-dit` and reuse its saved tensors
 in the ignored contract test:

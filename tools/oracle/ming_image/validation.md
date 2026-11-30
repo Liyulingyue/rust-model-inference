@@ -141,6 +141,9 @@ gates are cosine ≥ 0.999 and relative RMSE ≤ 0.05.
 The first observed failing layer checkpoint is the final normalized state.
 The earlier trace sampled layers 12 and 20 across that interval. Both
 runtimes now trace every layer and its MoE routing inputs and decisions.
+The single-layer replay uses the official input tensor, token IDs, and
+positions for the selected block. Synthetic dense and MoE fixtures verified
+the replay entry and its failure gate. Full-weight replay remains pending.
 
 The official F32 one-step reference produced a 1024 × 1024 RGBA PNG
 with SHA-256

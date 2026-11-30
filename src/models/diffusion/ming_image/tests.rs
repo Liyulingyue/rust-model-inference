@@ -148,7 +148,12 @@ fn same_input_dit_and_vae_match_the_f32_oracle() {
 }
 
 #[cfg(feature = "parity-trace")]
-fn assert_tensor_close(actual: &[f32], expected: &[f32], min_cos: f64, max_rel_rmse: f64) {
+pub(super) fn assert_tensor_close(
+    actual: &[f32],
+    expected: &[f32],
+    min_cos: f64,
+    max_rel_rmse: f64,
+) {
     assert_eq!(actual.len(), expected.len());
     let (aa, bb, ab, err) =
         actual

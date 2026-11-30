@@ -449,6 +449,82 @@ pub(super) fn select_experts(logits: &[f32], bias: &[f32]) -> [(usize, f32); TOP
 mod tests {
     use super::*;
 
+    #[cfg(feature = "parity-trace")]
+    #[test]
+    #[ignore = "requires the released Ming Image weights and official Bailing layer traces"]
+    fn same_input_bailing_layer_matches_the_oracle() {
+        use crate::app::read_f32_file;
+        use crate::compute::ComputePolicy;
+        use crate::models::diffusion::ming_image::{source::Sources, tests::assert_tensor_close};
+        use std::{env, fs, path::PathBuf};
+
+        let path = |name| PathBuf::from(env::var_os(name).expect(name));
+        let model = path("RMI_MING_MODEL");
+        let oracle = path("RMI_MING_ORACLE_TEXT");
+        let layer = env::var("RMI_MING_TEXT_LAYER")
+            .expect("RMI_MING_TEXT_LAYER")
+            .parse::<usize>()
+            .unwrap();
+        assert!(
+            (1..=LAYERS).contains(&layer),
+            "invalid Bailing layer {layer}"
+        );
+        let read = |name: &str| read_f32_file(&oracle.join(format!("{name}.f32"))).unwrap();
+
+        let tokens = fs::read(oracle.join("text_token_ids.u32")).unwrap();
+        let token_words = tokens.chunks_exact(4);
+        assert!(!tokens.is_empty() && token_words.remainder().is_empty());
+        let ids: Vec<u32> = token_words
+            .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
+            .collect();
+        let positions = read("text_position_ids");
+        assert_eq!(positions.len(), ids.len() * 3);
+        let positions: Vec<[i32; 3]> = positions
+            .chunks_exact(3)
+            .map(|row| {
+                std::array::from_fn(|axis| {
+                    let position = row[axis] as i32;
+                    assert_eq!(row[axis], position as f32);
+                    position
+                })
+            })
+            .collect();
+        let input_name = if layer == 1 {
+            "text_mllm_embeddings".to_owned()
+        } else {
+            format!("text_mllm_h{}", layer - 1)
+        };
+        let output_name = format!("text_mllm_h{layer}");
+        let mut hidden = read(&input_name);
+        let expected = read(&output_name);
+        assert_eq!(hidden.len(), ids.len() * HIDDEN);
+        assert_eq!(expected.len(), hidden.len());
+
+        let (sources, _) = Sources::open(&model).unwrap();
+        let mllm = sources.mllm();
+        let block = Layer::load(&mllm, layer - 1).unwrap();
+        let _scope = ComputePolicy::Cpu.configure_cli().unwrap();
+        let pool = ComputePool::new(8);
+        let mut scratch = PreparedRows::new(ids.len(), DENSE_FFN);
+        block
+            .forward(
+                &pool,
+                &mut scratch,
+                &ids,
+                &rotary_table(&positions),
+                &mut hidden,
+                layer - 1,
+            )
+            .unwrap();
+        if layer == LAYERS {
+            let weight = norm_weight(&mllm, "model.model.norm", HIDDEN).unwrap();
+            normalize(&mut hidden, &weight, RMS_EPS);
+        }
+        super::super::super::trace(&output_name, &hidden, &[ids.len(), HIDDEN]).unwrap();
+        eprintln!("Bailing {output_name} from official {input_name}");
+        assert_tensor_close(&hidden, &expected, 0.999, 0.05);
+    }
+
     #[test]
     fn bailing_eager_attention_groups_heads_and_is_causal() {
         let mut qkv = vec![0.0; 2 * QKV_WIDTH];
