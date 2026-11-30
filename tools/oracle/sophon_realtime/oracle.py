@@ -132,6 +132,31 @@ def thinker_activations(model, kinds):
     return RuntimeActivations(model, kinds, names)
 
 
+def f16_kv_attention(module, query, key, value, attention_mask, *, scaling, **_kwargs):
+    from transformers.models.qwen3_vl.modeling_qwen3_vl import repeat_kv
+
+    # The runtime reads F16 Q/K/V and rounds the softmax probabilities before the V product.
+    keys = repeat_kv(key.half().float(), module.num_key_value_groups)
+    values = repeat_kv(value.half().float(), module.num_key_value_groups)
+    scores = (query.half().float() @ keys.transpose(-2, -1)) * scaling
+    if attention_mask is not None:
+        scores = scores + attention_mask[..., :keys.shape[-2]]
+    probabilities = scores.softmax(dim=-1).half().float()
+    return (probabilities @ values).transpose(1, 2).contiguous(), probabilities
+
+
+def configure_reference_attention(config, kv):
+    config._attn_implementation = "eager"
+    if kv == "f16":
+        from transformers.masking_utils import AttentionMaskInterface, eager_mask
+        from transformers.modeling_utils import AttentionInterface
+
+        name = "sophon_f16_kv"
+        AttentionInterface.register(name, f16_kv_attention)
+        AttentionMaskInterface.register(name, eager_mask)
+        config._attn_implementation = name
+
+
 def full_prefix_logits(model, head, prompt_ids, teacher, steps, activation=None):
     """Evaluate the same causal rows once, retaining the Rust teacher history."""
     import torch
@@ -174,7 +199,7 @@ def run(args):
     text["rope_theta"] = rope["rope_theta"]
     text["rope_scaling"] = {"rope_type": "default", "mrope_section": rope["mrope_section"], "mrope_interleaved": True}
     config = Qwen3VLTextConfig(**text)
-    config._attn_implementation = "eager"
+    configure_reference_attention(config, args.kv)
     tokenizer = AutoTokenizer.from_pretrained(args.model_dir / "thinker", local_files_only=True)
     prompt = tokenizer.apply_chat_template([{"role": "user", "content": args.prompt}], tokenize=False, add_generation_prompt=True, enable_thinking=False)
     ids = tokenizer.encode(prompt, add_special_tokens=False)
@@ -186,8 +211,8 @@ def run(args):
     teacher = next((r["token_ids"] for r in trace if r["name"] == "generated_ids"), [])
     if trace and len(teacher) < args.steps:
         raise ValueError("Rust trace has fewer decode tokens than the requested steps")
-    if args.reference_execution == "full-prefix" and (args.kv != "f32" or not teacher):
-        raise ValueError("full-prefix comparison requires Rust teacher tokens and F32 KV")
+    if args.reference_execution == "full-prefix" and not teacher:
+        raise ValueError("full-prefix comparison requires Rust teacher tokens")
 
     reader = gguf.GGUFReader(str(args.gguf))
     def field_string(key):
@@ -203,6 +228,7 @@ def run(args):
     head_tensor = tensors.pop("lm_head.weight")
     kinds = {tensor.name: int(tensor.tensor_type) for tensor in reader.tensors}
     activation = thinker_activations(model, kinds) if args.activation == "runtime" else None
+
     prefix_logits, forward_seconds = None, 0.0
     if args.reference_execution == "full-prefix":
         scratch_bytes = 0
@@ -221,15 +247,8 @@ def run(args):
         print(json.dumps({"reference_scratch_bytes": scratch_bytes}), flush=True)
         model.load_state_dict(state, strict=True, assign=True)
         del state
+        cache = DynamicCache(config=config)
 
-    class ReferenceCache(DynamicCache):
-        def update(self, key_states, value_states, layer_idx, cache_kwargs=None):
-            if args.kv == "f16":
-                key_states = key_states.half().float()
-                value_states = value_states.half().float()
-            return super().update(key_states, value_states, layer_idx, cache_kwargs)
-
-    cache = ReferenceCache(config=config)
     current = torch.tensor([ids], dtype=torch.long)
     next_position = 0
     records = []
@@ -274,6 +293,7 @@ def run(args):
         "torch": torch.__version__, "transformers": transformers.__version__,
         "transformers_source_sha256": sha256(Path(inspect.getfile(Qwen3VLTextModel))),
         "gguf_sha256": sha256(args.gguf), "kv": args.kv, "threads": args.threads,
+        "attention_rounding": ["query", "key", "value", "probabilities"] if args.kv == "f16" else [],
         "gguf_file_type": int(reader.fields["general.file_type"].parts[reader.fields["general.file_type"].data[0]][0]),
         "reference_scratch_bytes": scratch_bytes,
         "reference_execution": args.reference_execution,

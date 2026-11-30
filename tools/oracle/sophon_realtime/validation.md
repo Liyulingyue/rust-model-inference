@@ -263,3 +263,11 @@ At the first failed prediction (step 3, counting from 0), layer 0 Q and K projec
 A diagnostic NEON build widened only the Q4_0 block sum to F64, with prefill batch size 1 to select the per-row kernel. Five logits rows exceeded the original gate, compared with four in the baseline. Its maximum rRMSE was `0.03767152`, and all eight greedy IDs still agreed. The F64 candidate was rejected.
 
 The full-prefix oracle now decodes one module at a time. With `--reference-execution full-prefix --activation runtime --precision q4_0 --kv f32 --threads 4`, the real fixture used zero decoded-weight disk scratch and completed in 69.72 seconds on M3 Max with Transformers 4.57.6. It reproduced the eight greedy matches and all eight gate decisions. Four rows still exceed the 0.03 rRMSE gate, with a maximum of 0.04382943.
+
+### F16 KV reference repair
+
+The Rust F16 KV implementation rounds Q/K/V for its attention dot products and rounds the normalized probabilities before the value product. The previous Python cached reference rounded only K/V. Both Python execution modes now model all four rounding steps using independent PyTorch operations. The full-prefix mode retains the eager causal mask, the Rust teacher history and zero decoded-weight disk scratch.
+
+The M3 Max CPU trace (CLI SHA256 `ba21836b356de592c1c29c16e65a66e347a5c6958991118ed05a95df30e732a0`) has 15 prompt tokens and eight prediction rows. The same Q4_0 GGUF (`7149d9db…`) was compared with `--kv f16 --reference-execution full-prefix --activation runtime --precision q4_0 --threads 4` in PyTorch 2.9.1 and Transformers 4.57.6. The reference used zero decoded-weight scratch bytes and took 80.38 seconds including layer decoding. All eight greedy IDs agree. Rows 3, 5, 6 and 7 (zero-based) exceed the original numerical gates, with maximum rRMSE 0.04961119 and minimum cosine 0.99882717. Q4_0 F16 KV remains a failed numerical comparison.
+
+The replacement EPYC/RADV host verified the 57 source files and exported the Q4_0 thinker, F32 vision/audio and four speech formats. The Rust toolchain was installed from checksum-verified archives. SSH closed during the `540be8ca8` build, leaving the build and device results uncollected.

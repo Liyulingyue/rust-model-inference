@@ -25,7 +25,7 @@ The initial validation downloaded 64 selected files directly to the remote host 
 
 ## Independent thinker oracle
 
-The reference uses upstream `gguf` to decode the actual exported file and the Transformers Qwen3-VL implementation to execute it, with F32 arithmetic, independent input QDQ when explicitly requested, and either F32 or explicitly rounded F16 KV. It evaluates weight-only exports; it does not emulate the release's native dynamic FP8 activation quantization.
+The reference uses upstream `gguf` to decode the exported file and Transformers Qwen3-VL to execute it with F32 arithmetic. Use `--activation runtime` to apply independent projection input QDQ. For an F16 KV trace, pass `--kv f16` to round the queries, keys, values and normalized attention probabilities to F16 before their dot products. The reference covers weight-only exports.
 
 ```sh
 .venv/bin/python -m unittest tools.oracle.sophon_realtime.test_oracle
@@ -35,7 +35,7 @@ The reference uses upstream `gguf` to decode the actual exported file and the Tr
   --output target/sophon/oracle-f32 --steps 8 --threads 8 --kv f32
 ```
 
-For a Rust `parity-trace`, pass `--rust-trace target/sophon/cpu.jsonl`. Prompt IDs must match the official tokenizer/template exactly. Eight steps compare the prompt-end prediction and seven teacher-forced continuation predictions. With `--reference-execution full-prefix`, one 22-token causal forward supplies those eight rows for the retained 15-token prompt. This mode decodes each layer on demand, releases it after the forward, and reports zero decoded-weight scratch bytes. Its forward timer includes the streamed layer decode. Use the predeclared gates in `validation.md`, retain greedy margins, and locate the first checkpoint divergence if they fail. Output directories must be new so old and new evidence cannot be mixed.
+For a Rust `parity-trace`, pass `--rust-trace target/sophon/cpu.jsonl`. Prompt IDs must match the official tokenizer/template exactly. Eight steps compare the prompt-end prediction and seven teacher-forced continuation predictions. With `--reference-execution full-prefix`, one 22-token causal forward supplies those eight rows for the retained 15-token prompt. It supports both KV formats, decodes each layer on demand, releases it after the forward, and reports zero decoded-weight scratch bytes. Its forward timer includes the streamed layer decode. Use the predeclared gates in `validation.md`, retain greedy margins, and locate the first checkpoint divergence if they fail. Use a new output directory for each run.
 
 ## Independent F32 vision oracle
 

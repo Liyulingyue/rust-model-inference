@@ -27,8 +27,8 @@ class MetricsTests(unittest.TestCase):
         model = Qwen3VLTextModel(config).eval()
         prompt, teacher = [1, 4, 7], [2, 11, 5, 13, 3, 17, 9, 18]
         head = torch.randn(64, 32)
-        with torch.no_grad():
-            actual, _seconds = full_prefix(model, head, prompt, teacher, 8)
+
+        def cached_rows():
             cache, position, rows = DynamicCache(config=config), 0, []
             for step in range(8):
                 current = torch.tensor([prompt if step == 0 else [teacher[step - 1]]])
@@ -36,8 +36,19 @@ class MetricsTests(unittest.TestCase):
                 output = model(input_ids=current, position_ids=positions, past_key_values=cache, use_cache=True)
                 rows.append(torch.nn.functional.linear(output.last_hidden_state[0, -1], head).numpy())
                 position += current.shape[1]
+            return rows
+
+        with torch.no_grad():
+            actual, _seconds = full_prefix(model, head, prompt, teacher, 8)
+            rows = cached_rows()
+            oracle.configure_reference_attention(config, "f16")
+            rounded, _seconds = full_prefix(model, head, prompt, teacher, 8)
+            rounded_rows = cached_rows()
         self.assertEqual(actual.shape, (8, 64))
         np.testing.assert_allclose(actual, rows, rtol=3e-6, atol=3e-6)
+        for prefix_row, cached_row in zip(rounded, rounded_rows, strict=True):
+            self.assertTrue(meets_gate(metrics(prefix_row, cached_row), "f16"))
+        self.assertFalse(np.allclose(rounded, actual, rtol=3e-6, atol=3e-6))
 
         tensors = {
             name: SimpleNamespace(data=weight.detach().numpy(), tensor_type=0, shape=tuple(reversed(weight.shape)))
@@ -49,7 +60,19 @@ class MetricsTests(unittest.TestCase):
         with torch.no_grad(), oracle.stream_reference_weights(streamed, tensors, lambda data, _kind: data):
             streamed_rows, _seconds = full_prefix(streamed, head, prompt, teacher, 8)
         self.assertTrue(all(parameter.is_meta for parameter in streamed.parameters()))
-        np.testing.assert_allclose(streamed_rows, actual, rtol=3e-6, atol=3e-6)
+        np.testing.assert_allclose(streamed_rows, rounded, rtol=3e-6, atol=3e-6)
+
+    def test_f16_attention_rounds_inputs_and_probabilities(self):
+        import torch
+
+        query = torch.tensor([[[[1.0003]]]])
+        keys = torch.tensor([[[[1.0003], [0.0]]]])
+        values = torch.tensor([[[[1.0003], [2.0003]]]])
+        output, probabilities = oracle.f16_kv_attention(
+            SimpleNamespace(num_key_value_groups=1), query, keys, values, None, scaling=1.0,
+        )
+        torch.testing.assert_close(probabilities, torch.tensor([[[[0.73095703125, 0.26904296875]]]]))
+        torch.testing.assert_close(output, torch.tensor([[[[1.26904296875]]]]))
 
     def test_thinker_runtime_qdq_maps_linears_and_functional_head(self):
         import torch
