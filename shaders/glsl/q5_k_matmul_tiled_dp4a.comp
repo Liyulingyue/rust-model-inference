@@ -1,0 +1,273 @@
+#version 450
+#extension GL_EXT_spirv_intrinsics : require
+spirv_instruction(extensions = ["SPV_KHR_integer_dot_product"], capabilities = [6018, 6019], id = 4450)
+int dotPacked4x8EXT(int a, int b, spirv_literal uint format);
+
+// Register-tiled Q5_K matmul: one lane owns an output column for the whole k
+// walk, weights are loaded once per super-block and reused across a tile of
+// tokens, and the integer dot runs on DP4A. This is the k-quant sibling of
+// q8_matmul_tiled_dp4a.comp, with two k-quant-specific wrinkles:
+//
+//   * The 8-lane integer partial and the f32 fma/tree epilogue must match
+//     vec_dot_q4k_q8k_avx2 bit for bit: per super-block, CPU lane k folds
+//     scale(2j)*dot4(low stream) + scale(2j+1)*dot4(high stream) for the four
+//     64-value chunks j, takes ONE fma(d, sumi_lane, acc_lane) per block, and
+//     reduces the 8 lanes with hsum_ps's wide-pair tree
+//     ((x4+x0)+(x5+x1)) + ((x6+x2)+(x7+x3)). The dmin term is a separate
+//     4-lane accumulator (min(2k') * sum(q8 of sub-block 2k') + min(2k'+1) *
+//     sum(q8 of sub-block 2k'+1)), reduced with (m0+m2)+(m1+m3), and added to
+//     the main value once.
+//   * The 4-bit nibble streams are already dp4a-shaped: byte m of a packed
+//     word holds the low nibble of element 2m and the high nibble of element
+//     2m+16, so `word & 0x0f0f0f0f` and `(word >> 4) & 0x0f0f0f0f` produce the
+//     two aligned 4-value streams the CPU kernel pairs with the staged q8_K
+//     words at value offsets 64j+4k and 64j+32+4k.
+//
+// Q5_K adds the fifth bit: the value is the 4-bit nibble plus 16 whenever the
+// matching qh bit is set. The qh array holds one bit per value, so byte m of
+// qh carries the high bits of the four values that byte m feeds (its low and
+// high nibble streams). The CPU reads those bits with a byte-wise mask and
+// adds 16 to the nibble; here the same bit is folded into the packed dp4a
+// operand before the dot.
+
+layout(local_size_x = 64) in;
+
+const uint MAX_TOKENS = 4u;
+const uint CHUNK_BLOCKS = 8u;
+const uint Q8K_WORDS_PER_BLOCK = 64u;
+const uint SUBBLOCKS = 8u;
+
+layout(std430, binding = 0) buffer Arena { uint data[]; } arena;
+layout(std430, binding = 1) readonly buffer W0 { uint data[]; } w0;
+layout(std430, binding = 2) readonly buffer W1 { uint data[]; } w1;
+layout(std430, binding = 3) readonly buffer W2 { uint data[]; } w2;
+// Same 26-word push the row kernels get from matmul_rows_push.
+layout(push_constant) uniform PC {
+    uint q8_word;           // 0: staged q8_K activations
+    uint scales_word;       // 1: q8_K block scales (f32 per block)
+    uint n_in;              // 2
+    uint blocks_per_row;    // 3
+    uint output0_word; uint rows0; uint output0_stride;
+    uint output1_word; uint rows1; uint output1_stride;
+    uint output2_word; uint rows2; uint output2_stride;
+    uint group_count;       // 13
+    uint reduction_mode;    // 14 (unused here)
+    uint input_stride;      // 15
+    uint q8_stride;         // 16 (q8_0 layout, unused)
+    uint scales_stride;     // 17 (q8_0 layout, unused)
+    uint input_sum_stride;  // 18
+    uint q8k_stride;        // 19: words per token row (n_in / 4)
+    uint q8k_scales_stride; // 20: blocks per token row
+    uint token_rows;        // 21
+} pc;
+
+shared uint input_stage[MAX_TOKENS * CHUNK_BLOCKS * Q8K_WORDS_PER_BLOCK];
+shared int subblock_sum_stage[MAX_TOKENS * CHUNK_BLOCKS * SUBBLOCKS];
+shared float scale_stage[MAX_TOKENS * CHUNK_BLOCKS];
+
+float f16_decode(uint bits) {
+    uint sign = (bits >> 15u) & 1u;
+    int exponent = int((bits >> 10u) & 0x1fu);
+    uint mantissa = bits & 0x3ffu;
+    float value;
+    if (exponent == 0) {
+        value = (float(mantissa) / 1024.0) * exp2(-14.0);
+    } else if (exponent == 31) {
+        return 0.0;
+    } else {
+        value = (1.0 + float(mantissa) / 1024.0) * exp2(float(exponent - 15));
+    }
+    return sign == 0u ? value : -value;
+}
+
+uint weight_word(uint slot, uint index) {
+    if (slot == 0u) return w0.data[index];
+    if (slot == 1u) return w1.data[index];
+    return w2.data[index];
+}
+
+// Unaligned little-endian u32 at an arbitrary byte offset of the weight row.
+uint weight_word_at(uint slot, uint byte_offset) {
+    uint first = weight_word(slot, byte_offset >> 2u);
+    uint shift = (byte_offset & 3u) * 8u;
+    if (shift == 0u) {
+        return first;
+    }
+    uint second = weight_word(slot, (byte_offset >> 2u) + 1u);
+    return (first >> shift) | (second << (32u - shift));
+}
+
+int i8_of(uint byte_value) {
+    return byte_value >= 128u ? int(byte_value) - 256 : int(byte_value);
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint slot = gl_WorkGroupID.z % pc.group_count;
+    uint token_tile = gl_WorkGroupID.z / pc.group_count;
+    uint token_base = token_tile * MAX_TOKENS;
+    if (token_base >= pc.token_rows) return;
+    uint live = min(MAX_TOKENS, pc.token_rows - token_base);
+
+    uint column_base = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * 64u;
+    uint column = column_base + lane;
+    uint output_stride = slot == 0u ? pc.output0_stride : (slot == 1u ? pc.output1_stride : pc.output2_stride);
+    uint output_word = slot == 0u ? pc.output0_word : (slot == 1u ? pc.output1_word : pc.output2_word);
+    uint output_rows = slot == 0u ? pc.rows0 : (slot == 1u ? pc.rows1 : pc.rows2);
+    // A partial last tile would put some lanes past the end of the weight
+    // buffer; they cannot return (barriers below need uniform control flow),
+    // so clamp the read to an existing column and let the store drop it.
+    uint read_column = min(column, output_rows - 1u);
+
+    precise float acc_main[MAX_TOKENS * 8u];
+    precise float acc_min[MAX_TOKENS * 4u];
+    int sumi[MAX_TOKENS * 8u];
+    for (uint i = 0u; i < MAX_TOKENS * 8u; i++) {
+        acc_main[i] = 0.0;
+        sumi[i] = 0;
+    }
+    for (uint i = 0u; i < MAX_TOKENS * 4u; i++) {
+        acc_min[i] = 0.0;
+    }
+
+    uint weight_row = read_column * pc.blocks_per_row * 176u;
+
+    for (uint chunk = 0u; chunk < pc.blocks_per_row; chunk += CHUNK_BLOCKS) {
+        uint blocks = min(CHUNK_BLOCKS, pc.blocks_per_row - chunk);
+        // Stage this chunk's q8_K activations (as words) for every live token
+        // and fold each word's four signed bytes into the 32-value sub-block
+        // sums the dmin term needs. 64 lanes over 64 words per block: one word
+        // per lane per block.
+        if (lane == 0u) {
+            // The staging area is sized for CHUNK_BLOCKS blocks, but the
+            // last chunk may hold fewer. The sums are indexed by the
+            // staging stride, so the whole capacity has to be cleared --
+            // clearing only the used part leaves the tail of the later
+            // tokens' sums uninitialised.
+            for (uint i = 0u; i < live * CHUNK_BLOCKS * SUBBLOCKS; i++) {
+                subblock_sum_stage[i] = 0;
+            }
+        }
+        barrier();
+        uint words = blocks * Q8K_WORDS_PER_BLOCK;
+        for (uint t = 0u; t < live; t++) {
+            uint row_base = (token_base + t) * pc.q8k_stride + chunk * Q8K_WORDS_PER_BLOCK;
+            for (uint index = lane; index < words; index += 64u) {
+                uint b = index / Q8K_WORDS_PER_BLOCK;
+                uint w = index - b * Q8K_WORDS_PER_BLOCK;
+                uint word = arena.data[pc.q8_word + row_base + index];
+                input_stage[t * CHUNK_BLOCKS * Q8K_WORDS_PER_BLOCK + index] = word;
+                int byte_sum = i8_of(word & 0xffu)
+                    + i8_of((word >> 8u) & 0xffu)
+                    + i8_of((word >> 16u) & 0xffu)
+                    + i8_of((word >> 24u) & 0xffu);
+                uint m = w / 8u;
+                atomicAdd(subblock_sum_stage[t * CHUNK_BLOCKS * SUBBLOCKS + b * SUBBLOCKS + m], byte_sum);
+            }
+            uint scale_base = (token_base + t) * pc.q8k_scales_stride + chunk;
+            for (uint index = lane; index < blocks; index += 64u) {
+                scale_stage[t * CHUNK_BLOCKS + index] =
+                    uintBitsToFloat(arena.data[pc.scales_word + scale_base + index]);
+            }
+        }
+        barrier();
+
+        for (uint b = 0u; b < blocks; b++) {
+            uint block = chunk + b;
+            uint byte_offset = weight_row + block * 176u;
+            float d = f16_decode(weight_word_at(slot, byte_offset) & 0xffffu);
+            float dmin = -f16_decode((weight_word_at(slot, byte_offset) >> 16u) & 0xffffu);
+
+            // 12 scale bytes -> 8 scale / 8 min 6-bit values, the exact kmask
+            // surgery vec_dot_q4k_q8k_avx2 performs on utmp[0..3].
+            uint utmp0 = weight_word_at(slot, byte_offset + 4u);
+            uint utmp1 = weight_word_at(slot, byte_offset + 8u);
+            uint utmp2 = weight_word_at(slot, byte_offset + 12u);
+            uint utmp3 = ((utmp2 >> 4u) & 0x0f0f0f0fu) | (((utmp1 >> 6u) & 0x03030303u) << 4u);
+            uint uaux = utmp1 & 0x3f3f3f3fu;
+            utmp1 = (utmp2 & 0x0f0f0f0fu) | (((utmp0 >> 6u) & 0x03030303u) << 4u);
+            utmp2 = uaux;
+            utmp0 &= 0x3f3f3f3fu;
+            uint sc_bytes[8];
+            sc_bytes[0] = utmp0 & 0xffu;
+            sc_bytes[1] = (utmp0 >> 8u) & 0xffu;
+            sc_bytes[2] = (utmp0 >> 16u) & 0xffu;
+            sc_bytes[3] = (utmp0 >> 24u) & 0xffu;
+            sc_bytes[4] = utmp1 & 0xffu;
+            sc_bytes[5] = (utmp1 >> 8u) & 0xffu;
+            sc_bytes[6] = (utmp1 >> 16u) & 0xffu;
+            sc_bytes[7] = (utmp1 >> 24u) & 0xffu;
+            uint mn_bytes[8];
+            mn_bytes[0] = utmp2 & 0xffu;
+            mn_bytes[1] = (utmp2 >> 8u) & 0xffu;
+            mn_bytes[2] = (utmp2 >> 16u) & 0xffu;
+            mn_bytes[3] = (utmp2 >> 24u) & 0xffu;
+            mn_bytes[4] = utmp3 & 0xffu;
+            mn_bytes[5] = (utmp3 >> 8u) & 0xffu;
+            mn_bytes[6] = (utmp3 >> 16u) & 0xffu;
+            mn_bytes[7] = (utmp3 >> 24u) & 0xffu;
+
+            for (uint i = 0u; i < MAX_TOKENS * 8u; i++) {
+                sumi[i] = 0;
+            }
+            for (uint j = 0u; j < 4u; j++) {
+                for (uint k = 0u; k < 8u; k++) {
+                    // The chunk's 32 bytes hold 8 four-value groups: group k
+                    // uses bytes 4k..4k+3 of the chunk, which is word-aligned
+                    // (4 is a multiple of 4). The low nibbles are the first
+                    // 32 values of the chunk, the high nibbles the next 32.
+                    uint four = weight_word_at(slot, byte_offset + 48u + 32u * j + 4u * k);
+                    uint qh_four = weight_word_at(slot, byte_offset + 16u + 4u * k);
+                    uint packed_low = 0u;
+                    uint packed_high = 0u;
+                    for (uint i = 0u; i < 4u; i++) {
+                        uint byte_value = (four >> (8u * i)) & 0xffu;
+                        uint qh_byte = (qh_four >> (8u * i)) & 0xffu;
+                        uint low_nibble = byte_value & 0xfu;
+                        uint high_nibble = (byte_value >> 4u) & 0xfu;
+                        uint low_bit = (qh_byte >> (2u * j)) & 1u;
+                        uint high_bit = (qh_byte >> (2u * j + 1u)) & 1u;
+                        packed_low |= (low_nibble + low_bit * 16u) << (8u * i);
+                        packed_high |= (high_nibble + high_bit * 16u) << (8u * i);
+                    }
+                    int scale_l = int(sc_bytes[2u * j]);
+                    int scale_h = int(sc_bytes[2u * j + 1u]);
+                    for (uint t = 0u; t < live; t++) {
+                        uint base = t * CHUNK_BLOCKS * Q8K_WORDS_PER_BLOCK + b * Q8K_WORDS_PER_BLOCK;
+                        int dot_l = dotPacked4x8EXT(int(packed_low), int(input_stage[base + 16u * j + k]), 0u);
+                        int dot_h = dotPacked4x8EXT(int(packed_high), int(input_stage[base + 16u * j + 8u + k]), 0u);
+                        sumi[t * 8u + k] += scale_l * dot_l + scale_h * dot_h;
+                    }
+                }
+            }
+
+            for (uint t = 0u; t < live; t++) {
+                float q8_scale = scale_stage[t * CHUNK_BLOCKS + b];
+                for (uint k = 0u; k < 8u; k++) {
+                    acc_main[t * 8u + k] = fma(d * q8_scale, float(sumi[t * 8u + k]), acc_main[t * 8u + k]);
+                }
+                for (uint kp = 0u; kp < 4u; kp++) {
+                    int s_lo = subblock_sum_stage[t * CHUNK_BLOCKS * SUBBLOCKS + b * SUBBLOCKS + 2u * kp];
+                    int s_hi = subblock_sum_stage[t * CHUNK_BLOCKS * SUBBLOCKS + b * SUBBLOCKS + 2u * kp + 1u];
+                    int prod = int(mn_bytes[2u * kp]) * s_lo + int(mn_bytes[2u * kp + 1u]) * s_hi;
+                    acc_min[t * 4u + kp] = fma(dmin * q8_scale, float(prod), acc_min[t * 4u + kp]);
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (column < output_rows) {
+        for (uint t = 0u; t < live; t++) {
+            precise float s0 = acc_main[t * 8u + 4u] + acc_main[t * 8u + 0u];
+            precise float s1 = acc_main[t * 8u + 5u] + acc_main[t * 8u + 1u];
+            precise float s2 = acc_main[t * 8u + 6u] + acc_main[t * 8u + 2u];
+            precise float s3 = acc_main[t * 8u + 7u] + acc_main[t * 8u + 3u];
+            precise float main_val = (s0 + s1) + (s2 + s3);
+            precise float min_val = (acc_min[t * 4u + 0u] + acc_min[t * 4u + 2u])
+                + (acc_min[t * 4u + 1u] + acc_min[t * 4u + 3u]);
+            arena.data[output_word + (token_base + t) * output_stride + column] =
+                floatBitsToUint(main_val + min_val);
+        }
+    }
+}
