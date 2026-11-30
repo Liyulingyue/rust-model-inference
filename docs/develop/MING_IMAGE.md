@@ -1,0 +1,66 @@
+# Ming-Image-0.2-Design
+
+Ming Image Design returns a single RGBA PNG from a prompt or a prompt and one reference image. The released graph uses the Bailing MoE text tower, Qwen2 connector, 6B DiT, and a four-channel VAE. The edit request also uses the Qwen2.5 ViT in the same package. Layer decomposition belongs to the separate layer checkpoint. [ModelScope](https://modelscope.cn/models/inclusionAI/Ming-Image-0.2-Design)
+
+## CLI
+
+Use the original checkpoint directory or a self-contained GGUF with architecture
+`ming_image`. The directory needs `mllm/`, `connector/`, `mlp/`,
+`transformer/`, `vae/`, and `scheduler/`. The converter embeds the tokenizer
+and puts the five weight components into one file.
+
+```sh
+cargo build --locked --profile release-fast --features vulkan \
+  --bin rust-model-inference --bin rust-model-server
+
+target/release-fast/rust-model-inference \
+  --model "$MING_MODEL_DIR" --prompt 'A paper fox with a WELCOME sign' \
+  --width 1280 --height 720 --steps 12 --seed 42 --out design.png
+
+target/release-fast/rust-model-inference \
+  --model "$MING_MODEL_DIR" --image reference.png \
+  --prompt 'Make the blue circle orange. Keep the transparent background.' \
+  --out edit.png
+```
+
+Generation defaults to 2048 × 2048, 12 steps, CFG 1 and seed 42. Pass both
+`--width` and `--height` for a requested output size. `--resolution` picks a
+square working size of 1024 or 2048. An edit uses the 1024-level bucket closest
+to the reference aspect ratio. `--cfg` above 1 applies zero-conditioned
+guidance, as in the official pipeline.
+
+`--compute cpu` uses SIMD and the host thread pool. `--compute auto` may move
+eligible DiT projections and attention to Vulkan. `--compute vulkan` requires an accelerated
+Vulkan device and device execution for DiT projections and attention. VAE decoder projections
+can also offload to Vulkan. Text, vision, the reference VAE encoder, and VAE
+attention run on the host. Set `RMI_COMPUTE_TRACE=1` to check actual
+device submissions.
+
+## HTTP
+
+```sh
+target/release-fast/rust-model-server \
+  --model "$MING_MODEL_DIR" --host 127.0.0.1 --port 8080 --compute cpu
+
+curl -fsS http://127.0.0.1:8080/v1/images/generations \
+  -H 'Content-Type: application/json' \
+  --data '{"prompt":"A paper fox with a WELCOME sign","size":"1280x720","seed":42}'
+```
+
+`POST /v1/images/edits` takes JSON with `prompt` and one `image` as base64
+or an image data URI. Both routes return one PNG in `data[0].b64_json`.
+The edits route derives size from the reference image. Request seed, steps,
+and guidance are optional on both routes.
+
+## Conversion and validation
+
+```sh
+python -m tools.converter.ming_image.convert_ming_image \
+  "$MING_MODEL_DIR" Ming-Image-0.2-Design-Q8_0.gguf --format q8_0
+```
+
+The converter accepts `native`, `f32`, `f16`, `bf16`, `q8_0`, `q4_0`,
+`q4_1`, `q4_k`, `q5_k`, and `q6_k`. Block quantization preserves float
+convolutions, vision weights, embedding and router tensors, and rows that
+do not fit a block. The quality and performance evidence is tracked with
+the [validation matrix](../../tools/oracle/ming_image/validation.md).

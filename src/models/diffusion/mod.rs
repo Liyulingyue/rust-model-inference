@@ -29,6 +29,7 @@ pub mod fastframes_l;
 pub mod flux3;
 pub mod longcat;
 pub mod mage_flow;
+pub mod ming_image;
 pub mod pig;
 pub mod pjit;
 pub mod qwen_image_2_1;

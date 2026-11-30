@@ -1922,3 +1922,129 @@ mod pjit_tests {
         assert_eq!((options.width, options.height, options.steps), (33, 35, 7));
     }
 }
+
+pub(crate) fn is_ming_image(path: &Path) -> bool {
+    use crate::models::diffusion::ming_image::{is_arch, is_checkpoint_directory};
+    is_checkpoint_directory(path)
+        || (path.is_file()
+            && open_model_source(path, ComponentRole::Llm)
+                .is_ok_and(|source| is_arch(source.as_ref())))
+}
+
+pub(crate) fn ming_image_options(
+    options: &crate::app::CliOptions,
+    server: bool,
+) -> Result<crate::models::diffusion::ming_image::Options, String> {
+    use crate::models::diffusion::ming_image::Options;
+    for flag in &options.supplied_flags {
+        match flag.as_str() {
+            "--model" | "--width" | "--height" | "--resolution" | "--size" | "--steps"
+            | "--seed" | "--cfg" | "--cfg-scale" | "--threads" | "--compute" | "--gpu" => {}
+            "--serve" if server => {}
+            "--prompt" | "--out" | "--overwrite" | "--noise" | "--image" if !server => {}
+            _ => {
+                return Err(format!(
+                    "Ming Image does not support {flag} {}",
+                    if server {
+                        "at server startup"
+                    } else {
+                        "in the CLI"
+                    }
+                ))
+            }
+        }
+    }
+    if options.cfg.is_some() && options.cfg_scale.is_some() {
+        return Err("Choose one of --cfg and --cfg-scale".into());
+    }
+    if options.seed.is_some_and(|value| value < 0) {
+        return Err("Ming Image --seed must be nonnegative".into());
+    }
+    if options.image.is_some()
+        && [options.resolution, options.width, options.height]
+            .iter()
+            .any(Option::is_some)
+    {
+        return Err(
+            "Ming Image edits choose the official 1024-level bucket from the reference image"
+                .into(),
+        );
+    }
+    let defaults = Options::default();
+    let mut result = Options {
+        steps: options.steps.unwrap_or(defaults.steps),
+        cfg: options.cfg.or(options.cfg_scale).unwrap_or(defaults.cfg),
+        seed: options.seed.map_or(defaults.seed, |value| value as u64),
+        ..defaults
+    };
+    match (options.resolution, options.width, options.height) {
+        (Some(side), None, None) => result = result.with_resolution(side)?,
+        (None, Some(width), Some(height)) => {
+            result.width = width;
+            result.height = height;
+        }
+        (None, None, None) => {}
+        _ => return Err("Supply --width and --height together, or use --resolution".into()),
+    }
+    result.validate_generation()?;
+    Ok(result)
+}
+
+pub fn run_ming_image_cli(options: &crate::app::CliOptions, threads: usize) -> Result<(), String> {
+    use crate::models::diffusion::ming_image::{validate_prompt, Pipeline};
+    let settings = ming_image_options(options, false)?;
+    let prompt = options
+        .prompt
+        .as_deref()
+        .ok_or("Ming Image requires --prompt")?;
+    validate_prompt(prompt)?;
+    options.validate_compute_mode()?;
+    let _scope = options.compute_policy().configure_cli()?;
+    let out = options.out.as_deref().ok_or("Ming Image requires --out")?;
+    if out.exists() && !options.overwrite {
+        return Err(format!("Output already exists: {}", out.display()));
+    }
+    let reference = options
+        .image
+        .as_deref()
+        .map(crate::app::media::decode_image)
+        .transpose()?;
+    let noise = options.noise.as_deref().map(read_f32_file).transpose()?;
+    crate::app::init_rayon_global_pool(threads);
+    let pipeline = Pipeline::open(&options.model, threads)?;
+    let image = pipeline.generate(
+        prompt,
+        settings,
+        reference.as_ref(),
+        noise.as_deref(),
+        options.compute_policy(),
+    )?;
+    let png = encode_image_png(
+        image.as_raw(),
+        image.width(),
+        image.height(),
+        image::ColorType::Rgba8,
+    )?;
+    write_output_atomically(out, &png, options.overwrite)?;
+    println!("Ming Image saved to {}", out.display());
+    Ok(())
+}
+
+pub(crate) fn encode_image_png(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    color: image::ColorType,
+) -> Result<Vec<u8>, String> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(color.bytes_per_pixel() as usize));
+    if expected != Some(pixels.len()) || width == 0 || height == 0 {
+        return Err("Invalid PNG dimensions or pixel buffer".into());
+    }
+    let mut encoded = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut encoded)
+        .write_image(pixels, width, height, color.into())
+        .map_err(|error| format!("Encode PNG: {error}"))?;
+    Ok(encoded)
+}

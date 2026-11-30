@@ -1,0 +1,29 @@
+{
+  "run_date": "2026-11-30",
+  "hardware": "EPYC 9334, AMD Radeon gfx1100 48 GiB, ROCm 7.2.4, RADV 25.2.8",
+  "reference": {
+    "text_to_image_1024_seed42_steps3_bf16": {
+      "text_load_s": 199.339,
+      "text_s": 3.708,
+      "diffusion_load_s": 29.525,
+      "denoise_s": [2.522, 1.402, 9.587],
+      "vae_and_postprocess_s": 165.883,
+      "last_step_included_full_trace": true
+    },
+    "text_to_image_1024_seed42_steps3_f32": {
+      "diffusion_load_s": 121.111,
+      "denoise_s": [9.883, 6.890, 6.702],
+      "vae_and_postprocess_s": 3.499
+    },
+    "edit_1024_seed42_steps3_bf16": {
+      "diffusion_load_s": 171.202,
+      "denoise_s": [39.601, 4.100, 4.099],
+      "first_step_includes_reference_encode": true,
+      "vae_and_postprocess_s": 1.503
+    }
+  },
+  "rust": {
+    "end_to_end": null,
+    "reason": "SSH closed before verification of the running renders"
+  }
+}
