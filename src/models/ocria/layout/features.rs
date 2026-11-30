@@ -1108,12 +1108,24 @@ mod tests {
     /// The layer-2 regression page (`tools/oracle/ocria/fixtures/layout/table.png`, the
     /// one `layout_finds_the_ruled_table` reads): the 3-column grid's 2 px rules must
     /// survive the thickness cap and land on the grid's pixels.
+    ///
+    /// The page is **generated, not committed** -- `make_table.py` renders it, and
+    /// the other fixtures are regenerated from the pinned release the same way -- so
+    /// it is read at runtime. Embedding it with `include_bytes!` made the crate
+    /// unbuildable from a fresh clone: the file is not in the repository, so the
+    /// compiler could not read it. The check runs wherever the page has been
+    /// rendered and skips otherwise, like the other fixture-dependent tests.
     #[test]
     fn the_recorded_table_fixture_keeps_its_grid_rules() {
-        let bytes = include_bytes!("../../../../tools/oracle/ocria/fixtures/layout/table.png");
-        let decoded = image::load_from_memory(bytes)
-            .expect("decode the fixture")
-            .to_rgb8();
+        let page = crate::models::ocria::tests::fixture_dir().join("layout/table.png");
+        if !page.is_file() {
+            eprintln!(
+                "skipped: the ruled-table page is not rendered (run \
+                 tools/oracle/ocria/fixtures/layout/make_table.py)"
+            );
+            return;
+        }
+        let decoded = image::open(&page).expect("decode the fixture").to_rgb8();
         let (w, h) = (decoded.width() as usize, decoded.height() as usize);
         assert_eq!((w, h), (700, 500));
         let (rules, image) = process_raster(decoded.as_raw(), w, h);

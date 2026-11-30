@@ -187,7 +187,11 @@ fn option_overrides_reject_values_the_pipeline_cannot_run_with() {
 // Parity against the ONNX Runtime oracle
 // ---------------------------------------------------------------------------
 
-fn fixture_dir() -> PathBuf {
+/// The OCRia oracle fixture directory. `OCRIA_FIXTURES` overrides it.
+///
+/// `pub(crate)` because the layout regression in `layout/features.rs` reads the
+/// same generated page.
+pub(crate) fn fixture_dir() -> PathBuf {
     std::env::var_os("OCRIA_FIXTURES")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("tools/oracle/ocria/fixtures"))
