@@ -533,6 +533,7 @@
       }
     ],
     "speech_after_convolution_review": {
+      "phase": "November 19 M3 Max build before the later mixed Vulkan speech repair. See vulkan-repair-results.json for the November 20 replay.",
       "binary_sha256": {
         "convfix-cli": "bc174e53fa725c3d77bd5a7d4039baa1ad7223afbf72a08768dbb20b21149fd2",
         "convfix-server": "bf07148788c043dd15b4aedd57ec08652cea1821bbf5ce7fc841409039e39050"

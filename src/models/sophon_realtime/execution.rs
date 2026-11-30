@@ -271,6 +271,14 @@ mod tests {
             row[..4].copy_from_slice(&[16_777_216.0, 1.0, -16_777_216.0, 1.0]);
             row[63] = 1.0;
         }
+        if crate::ops::has_avx512_fma() {
+            // Two 16-lane accumulators preserve both unit terms across these four blocks.
+            let row = &mut input[32 * 64..];
+            row.fill(0.0);
+            for (index, value) in [(0, 1e8), (16, 1.0), (32, -1e8), (48, 1.0)] {
+                row[index] = value;
+            }
+        }
         let expected = Execution::cpu()
             .linear(&linear, &ComputePool::new(2), &input, 33)
             .unwrap();

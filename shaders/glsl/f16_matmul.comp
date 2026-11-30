@@ -54,14 +54,22 @@ float f16_decode(uint bits) {
 // One slot per thread, so each row reduces inside its own sixteen lanes.
 shared float partial[64];
 
+float reduce_avx_stream(uint base) {
+    precise float sum = ((partial[base] + partial[base + 4u])
+        + (partial[base + 1u] + partial[base + 5u]))
+        + ((partial[base + 2u] + partial[base + 6u])
+        + (partial[base + 3u] + partial[base + 7u]));
+    return sum;
+}
+
 void main() {
     uint token_row = gl_WorkGroupID.z / pc.group_count;
     uint slot = gl_WorkGroupID.z % pc.group_count;
     // Each mode needs exactly as many lanes as its CPU reduction uses:
-    // 32 for the half-precision tree; F32 activations use 4 NEON or 16 AVX2 lanes.
+    // 32 for the half-precision tree; F32 activations use 4 NEON, 16 AVX2 or 32 AVX-512 lanes.
     // The rounded-input modes retain 16 NEON or 8 AVX2/F16C lanes. Packing rows until the
     // workgroup is full keeps every thread busy.
-    uint lanes_per_row = pc.reduction_mode == 1u ? 32u
+    uint lanes_per_row = (pc.reduction_mode == 1u || pc.reduction_mode == 64u) ? 32u
         : ((pc.reduction_mode == 2u || pc.reduction_mode == 16u) ? 16u
         : (pc.reduction_mode == 8u ? 8u : (pc.reduction_mode == 4u ? 4u : 1u)));
     uint rows_per_group = 64u / lanes_per_row;
@@ -116,30 +124,30 @@ void main() {
             float x = uintBitsToFloat(arena.data[pc.input_word + token_row * pc.input_stride + index]);
             sum += x * f16_decode(weight_f16(slot, row_base + index));
         }
-    } else if (pc.reduction_mode == 16u) {
-        uint end = pc.n_in / 16u * 16u;
+    } else if (pc.reduction_mode == 16u || pc.reduction_mode == 64u) {
+        uint stream_width = lanes_per_row / 2u;
+        uint end = pc.n_in / lanes_per_row * lanes_per_row;
         if (valid_row) {
-            for (uint index = local; index < end; index += 16u) {
+            for (uint index = local; index < end; index += lanes_per_row) {
                 float x = uintBitsToFloat(arena.data[pc.input_word + token_row * pc.input_stride + index]);
                 sum = fma(x, f16_decode(weight_f16(slot, row_base + index)), sum);
             }
-            if (local < 8u && end + local < pc.n_in) {
+            if (local < stream_width && end + local < pc.n_in) {
                 float x = uintBitsToFloat(arena.data[pc.input_word + token_row * pc.input_stride + end + local]);
                 sum = fma(x, f16_decode(weight_f16(slot, row_base + end + local)), sum);
             }
         }
         partial[lane] = sum;
         barrier();
+        if (stream_width == 16u) {
+            if (local % 16u < 8u) {
+                precise float merged = partial[lane] + partial[lane + 8u];
+                partial[lane] = merged;
+            }
+            barrier();
+        }
         if (local != 0u || !valid_row) return;
-        precise float low = ((partial[lane_base] + partial[lane_base + 4u])
-            + (partial[lane_base + 1u] + partial[lane_base + 5u]))
-            + ((partial[lane_base + 2u] + partial[lane_base + 6u])
-            + (partial[lane_base + 3u] + partial[lane_base + 7u]));
-        precise float high = ((partial[lane_base + 8u] + partial[lane_base + 12u])
-            + (partial[lane_base + 9u] + partial[lane_base + 13u]))
-            + ((partial[lane_base + 10u] + partial[lane_base + 14u])
-            + (partial[lane_base + 11u] + partial[lane_base + 15u]));
-        sum = low + high;
+        sum = reduce_avx_stream(lane_base) + reduce_avx_stream(lane_base + stream_width);
     } else if (pc.reduction_mode == 2u) {
         if (local < 16u && valid_row) {
             // Keep each NEON accumulator's stride and reduction order.

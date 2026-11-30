@@ -26,6 +26,14 @@ uint weight_word(uint slot, uint index) {
     return w2.data[index];
 }
 
+float reduce_stream(uint base) {
+    precise float sum = ((partial[base] + partial[base + 4u])
+        + (partial[base + 1u] + partial[base + 5u]))
+        + ((partial[base + 2u] + partial[base + 6u])
+        + (partial[base + 3u] + partial[base + 7u]));
+    return sum;
+}
+
 void main() {
     uint token_row = gl_WorkGroupID.z / pc.group_count; uint slot = gl_WorkGroupID.z % pc.group_count;
     uint group = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
@@ -33,8 +41,8 @@ void main() {
     uint rows = slot == 0u ? pc.rows0 : (slot == 1u ? pc.rows1 : pc.rows2);
     if (slot >= pc.group_count) return;
 
-    // AVX2 uses two independent eight-lane FMA streams, then two horizontal sums.
-    uint lanes = pc.wide_sum == 16u ? 16u : 1u;
+    // AVX2 and AVX-512 each use two independent FMA streams.
+    uint lanes = pc.wide_sum >= 16u ? pc.wide_sum : 1u;
     uint row = group * (64u / lanes) + invocation / lanes;
     uint lane = invocation % lanes;
     uint row_base = row * pc.elements_per_row;
@@ -46,31 +54,33 @@ void main() {
         ? pc.output0_word
         : (slot == 1u ? pc.output1_word : pc.output2_word);
     uint output_stride = slot == 0u ? pc.output0_stride : (slot == 1u ? pc.output1_stride : pc.output2_stride);
-    if (lanes == 16u) {
+    if (lanes > 1u) {
+        uint stream_width = lanes / 2u;
+        uint end = pc.n_in / lanes * lanes;
         precise float acc = 0.0;
         if (row < rows) {
-            for (uint index = lane; index < pc.n_in / 16u * 16u; index += 16u) {
+            for (uint index = lane; index < end; index += lanes) {
                 float x = uintBitsToFloat(arena.data[pc.input_word + token_row * pc.input_stride + index]);
                 acc = fma(uintBitsToFloat(weight_word(slot, row_base + index)), x, acc);
             }
-            if (pc.n_in % 16u != 0u && lane < 8u) {
-                uint index = pc.n_in / 16u * 16u + lane;
+            if (end < pc.n_in && lane < stream_width) {
+                uint index = end + lane;
                 float x = uintBitsToFloat(arena.data[pc.input_word + token_row * pc.input_stride + index]);
                 acc = fma(uintBitsToFloat(weight_word(slot, row_base + index)), x, acc);
             }
         }
         partial[invocation] = acc;
         barrier();
+        if (stream_width == 16u) {
+            if (lane % 16u < 8u) {
+                precise float merged = partial[invocation] + partial[invocation + 8u];
+                partial[invocation] = merged;
+            }
+            barrier();
+        }
         if (lane != 0u || row >= rows) return;
-        precise float low = ((partial[invocation] + partial[invocation + 4u])
-            + (partial[invocation + 1u] + partial[invocation + 5u]))
-            + ((partial[invocation + 2u] + partial[invocation + 6u])
-            + (partial[invocation + 3u] + partial[invocation + 7u]));
-        precise float high = ((partial[invocation + 8u] + partial[invocation + 12u])
-            + (partial[invocation + 9u] + partial[invocation + 13u]))
-            + ((partial[invocation + 10u] + partial[invocation + 14u])
-            + (partial[invocation + 11u] + partial[invocation + 15u]));
-        arena.data[output_word + token_row * output_stride + row] = floatBitsToUint(low + high);
+        precise float sum = reduce_stream(invocation) + reduce_stream(invocation + stream_width);
+        arena.data[output_word + token_row * output_stride + row] = floatBitsToUint(sum);
         return;
     }
     if (row >= rows) return;
