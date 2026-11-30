@@ -1544,5 +1544,139 @@
       ]
     },
     "local_evidence_root": "target/sophon-31774/k-speech-final"
+  },
+  "extended_f32_follow_up": {
+    "source_commit": "f0acdc126f5180d3d2ec9bf4d47b27c7196e68fd",
+    "host": "Apple M3 Max / MoltenVK",
+    "profile": "release-fast",
+    "threads": 4,
+    "binary_sha256": "d37d7631f31e298bf19d7ae9b545cd61edb8a6c1283be9013e90fec4f4d750d3",
+    "fixtures": {
+      "nonfinal": {
+        "input_sha256": "b52fc58ec2251aed4047e1193ca9d7a2cffc5f4fb65e5562c5272ad6e6a7570d",
+        "rust_input_sha256": "86ba26c29a871b7a5704ca0441c639b943f055d0fde6fe5a9c50f9eaac1a0700",
+        "reference_sha256": "337039d0ccffd22edeb5b03499b55b7ce3516785786e9f2553a9d662cd0c7321",
+        "reference": {
+          "semantics": "same-GGUF F32 compute; four-step cosine Euler CFG=0; independent F32 HiFT input mel",
+          "seed": 0,
+          "threads": 4,
+          "torch": "2.9.1",
+          "seconds": 2.2550918750021083,
+          "precision": "f32",
+          "activation": "f32",
+          "activation_projections": {},
+          "reference_pins": {
+            "e2_model.py": "1f41c5f85ea01310e52201121e353aeff7cb545804daf3d693983a8e04d2acca",
+            "cosyvoice_lite/activation.py": "1a1b7a6e511d8dfda9d1d083ebf0fb0db42b278ccd167c23e32a193fb5d2560b",
+            "cosyvoice_lite/common.py": "ba98f2e6a769e4873ae3a3aade0cb95ac3f1642fef144c8abc698ccb507d8b4f",
+            "cosyvoice_lite/convolution.py": "af14da3b74559754901ecf8d064cdf29edb2ed4a48964440b046fb4b8929c962",
+            "cosyvoice_lite/dit_modules.py": "ef5d56d718e3f4db471b265f1769aa26d2cc1211d74719ccb8fe66a443f3423e",
+            "cosyvoice_lite/dit.py": "a841f4d96900223bc08064462556ee0905f914da8979a6266fca74c8e876fda3",
+            "cosyvoice_lite/f0_predictor.py": "ac5c583093611058cd187ef2eb605d33ce18990f6f539f697fe23d78d0ef4fb9",
+            "cosyvoice_lite/flow_matching.py": "66f3ffc4ba58b20ab39bcca328ab78c7270b9354bebc3c556bbc0b7fc0d15d81",
+            "cosyvoice_lite/generator.py": "232a5d1e83c6c430676ab6ec6c26ebf6d09951dda0d539823c378d6dbb8b9b80",
+            "cosyvoice_lite/mask.py": "a4d0b57e838759cbfe2bff37eaa7a59c18bf6f19b5a4be0f76477cf40e668048",
+            "cosyvoice_lite/prelookahead.py": "8f1ea2c7449a1c23fcaec166394bbeb80f3505e5bfcc9e9eb7ac9ebdd9ec497c"
+          },
+          "x_transformers_source_sha256": "0cc071b1120ac391455540200ed78ee2390281a97f301eb99710f042f6586602",
+          "gguf_decoder_source_sha256": "04bb420aa84706d69b698680a7b11c93260e47989d9a829686efc7cb7825a2d9",
+          "flow_gguf_sha256": "affddddc464b0c8762d1e6ca8dbfb1edddf901a02b504f3c8ebbbd9fcf7fe819",
+          "hift_gguf_sha256": "812b0122b5f1892d1cfedf5da18c2f9fdea2fd1432a82a701e76e86663d644d3",
+          "input_sha256": "b52fc58ec2251aed4047e1193ca9d7a2cffc5f4fb65e5562c5272ad6e6a7570d",
+          "noise_sha256": {
+            "initial_noise": "06a8ad45e2bf1c92d55a683ddc9556e0b4b0c4cd9464b3fe465197b30ab6aa95",
+            "excitation_noise": "c8cc6864f458e4d70a5d4819974ce0bcf8f772b017d44e3ea2bd0d6c760c08b1"
+          },
+          "gates": {
+            "intermediate": {
+              "maximum_relative_rmse": 0.001,
+              "minimum_cosine": 0.999999
+            },
+            "waveform": {
+              "maximum_relative_rmse": 0.01,
+              "minimum_cosine": 0.9999,
+              "maximum_absolute_error": 0.01
+            }
+          },
+          "f0_range": [
+            0.03674229979515076,
+            143.24009704589844
+          ]
+        }
+      },
+      "longer": {
+        "input_sha256": "0349db235423a7681c30c1bb949375bdcb3b56a88af9f22753bf7ea11cdd99f9",
+        "rust_input_sha256": "0349db235423a7681c30c1bb949375bdcb3b56a88af9f22753bf7ea11cdd99f9",
+        "reference_sha256": "d702433c1213325b0b5f000b93fa22a4c8ade25337b25af9c0f4301180694fca",
+        "reference": {
+          "semantics": "same-GGUF F32 compute; four-step cosine Euler CFG=0; independent F32 HiFT input mel",
+          "seed": 0,
+          "threads": 4,
+          "torch": "2.9.1",
+          "seconds": 0.47800974999699974,
+          "precision": "f32",
+          "activation": "f32",
+          "activation_projections": {},
+          "reference_pins": {
+            "e2_model.py": "1f41c5f85ea01310e52201121e353aeff7cb545804daf3d693983a8e04d2acca",
+            "cosyvoice_lite/activation.py": "1a1b7a6e511d8dfda9d1d083ebf0fb0db42b278ccd167c23e32a193fb5d2560b",
+            "cosyvoice_lite/common.py": "ba98f2e6a769e4873ae3a3aade0cb95ac3f1642fef144c8abc698ccb507d8b4f",
+            "cosyvoice_lite/convolution.py": "af14da3b74559754901ecf8d064cdf29edb2ed4a48964440b046fb4b8929c962",
+            "cosyvoice_lite/dit_modules.py": "ef5d56d718e3f4db471b265f1769aa26d2cc1211d74719ccb8fe66a443f3423e",
+            "cosyvoice_lite/dit.py": "a841f4d96900223bc08064462556ee0905f914da8979a6266fca74c8e876fda3",
+            "cosyvoice_lite/f0_predictor.py": "ac5c583093611058cd187ef2eb605d33ce18990f6f539f697fe23d78d0ef4fb9",
+            "cosyvoice_lite/flow_matching.py": "66f3ffc4ba58b20ab39bcca328ab78c7270b9354bebc3c556bbc0b7fc0d15d81",
+            "cosyvoice_lite/generator.py": "232a5d1e83c6c430676ab6ec6c26ebf6d09951dda0d539823c378d6dbb8b9b80",
+            "cosyvoice_lite/mask.py": "a4d0b57e838759cbfe2bff37eaa7a59c18bf6f19b5a4be0f76477cf40e668048",
+            "cosyvoice_lite/prelookahead.py": "8f1ea2c7449a1c23fcaec166394bbeb80f3505e5bfcc9e9eb7ac9ebdd9ec497c"
+          },
+          "x_transformers_source_sha256": "0cc071b1120ac391455540200ed78ee2390281a97f301eb99710f042f6586602",
+          "gguf_decoder_source_sha256": "04bb420aa84706d69b698680a7b11c93260e47989d9a829686efc7cb7825a2d9",
+          "flow_gguf_sha256": "affddddc464b0c8762d1e6ca8dbfb1edddf901a02b504f3c8ebbbd9fcf7fe819",
+          "hift_gguf_sha256": "812b0122b5f1892d1cfedf5da18c2f9fdea2fd1432a82a701e76e86663d644d3",
+          "input_sha256": "0349db235423a7681c30c1bb949375bdcb3b56a88af9f22753bf7ea11cdd99f9",
+          "noise_sha256": {
+            "initial_noise": "f2ecc88b5c78670946550f78b729f4eaa33ea537d1c0f497b6eadb6750572ece",
+            "excitation_noise": "1ead886965c2a7416d4c7de99dcdbfc7e54aa6555a345dcf9a06dc27507b43e4"
+          },
+          "gates": {
+            "intermediate": {
+              "maximum_relative_rmse": 0.001,
+              "minimum_cosine": 0.999999
+            },
+            "waveform": {
+              "maximum_relative_rmse": 0.01,
+              "minimum_cosine": 0.9999,
+              "maximum_absolute_error": 0.01
+            }
+          },
+          "f0_range": [
+            0.6900750994682312,
+            133.3018341064453
+          ]
+        }
+      }
+    },
+    "columns": [
+      "fixture",
+      "backend",
+      "pass_checkpoints",
+      "first_failure",
+      "stage_0_rrmse",
+      "stage_0_cosine",
+      "waveform_rrmse",
+      "waveform_cosine",
+      "waveform_max_abs",
+      "device_projections"
+    ],
+    "rows": [
+      ["nonfinal", "cpu", 15, null, 1.6080703034339492e-06, 0.9999999999987208, 5.004151882014943e-05, 0.999999998748079, 3.0635856091976166e-06, 0],
+      ["nonfinal", "auto", 15, null, 1.5768898094580361e-06, 0.999999999998771, 4.5584386015270105e-05, 0.9999999989610665, 2.816319465637207e-06, 639],
+      ["nonfinal", "vulkan", 15, null, 1.5768898094580361e-06, 0.999999999998771, 4.5584386015270105e-05, 0.9999999989610665, 2.816319465637207e-06, 639],
+      ["longer", "cpu", 14, "hift.stage.0", 0.0013049832458448968, 0.999999148904855, 0.0042617606675492, 0.9999909243796381, 0.0008602887392044067, 0],
+      ["longer", "auto", 14, "hift.stage.0", 0.001304625308146082, 0.9999991493718876, 0.00426014015431994, 0.99999093131719, 0.0008598063141107559, 639],
+      ["longer", "vulkan", 14, "hift.stage.0", 0.001304625308146082, 0.9999991493718876, 0.00426014015431994, 0.99999093131719, 0.0008598063141107559, 639]
+    ],
+    "local_artifacts": "target/sophon-31774/extended-code2wav"
   }
 }

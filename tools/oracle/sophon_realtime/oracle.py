@@ -13,6 +13,7 @@ import tempfile
 import time
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -160,16 +161,74 @@ def configure_reference_attention(config, kv):
         config._attn_implementation = name
 
 
-def full_prefix_logits(model, head, prompt_ids, teacher, steps, activation=None):
+def load_vision_prefix(result_path, source_config, config_hash):
+    """Read the projected rows and DeepStack planes from a passed vision oracle."""
+    import torch
+    from transformers.models.qwen3_vl.configuration_qwen3_vl import Qwen3VLConfig
+
+    report = json.loads(result_path.read_text())
+    inputs = report["inputs"]
+    if report["status"] != "PASS" or inputs["source_config_sha256"] != config_hash:
+        raise ValueError("vision result must pass with the same pinned thinker config")
+    grid = torch.tensor(inputs["grid_thw"], dtype=torch.long)
+    merge = source_config["vision_config"]["spatial_merge_size"]
+    if tuple(grid.shape) != (1, 3) or not (grid > 0).all() or not (grid[:, 1:] % merge == 0).all():
+        raise ValueError("expected one valid image patch grid")
+    t, h, w = grid[0].tolist()
+    rows = t * (h // merge) * (w // merge)
+    shape = [rows, source_config["text_config"]["hidden_size"]]
+    depth = len(inputs["deepstack_layers"])
+    names = ["output", *(f"deepstack.{index}" for index in range(depth))]
+    expected_layers = source_config["vision_config"]["deepstack_visual_indexes"]
+    if inputs["projected_shape"] != shape or inputs["deepstack_layers"] != expected_layers:
+        raise ValueError("vision result has incompatible projection dimensions or DeepStack layers")
+    arrays = {}
+    for index, record in enumerate(report["results"]):
+        name = record["name"]
+        if name not in names:
+            continue
+        sidecar = result_path.parent / f"{index:02d}-{name.replace('.', '-')}.f32"
+        if name in arrays or not record["pass"] or record["shape"] != shape or sha256(sidecar) != record["reference_sha256"]:
+            raise ValueError(f"invalid vision reference sidecar: {name}")
+        arrays[name] = torch.from_numpy(np.fromfile(sidecar, dtype="<f4").reshape(shape))
+    if arrays.keys() != set(names):
+        raise ValueError("vision result is missing the projected image or a DeepStack plane")
+    vl_config = Qwen3VLConfig(
+        vision_config={"spatial_merge_size": merge},
+        **{name: source_config[name] for name in ("image_token_id", "video_token_id", "vision_start_token_id")},
+    )
+    return SimpleNamespace(
+        config=vl_config, grid=grid, projected=arrays["output"],
+        deepstack=[arrays[name] for name in names[1:]],
+    )
+
+
+def full_prefix_logits(model, head, prompt_ids, teacher, steps, activation=None, vision=None):
     """Evaluate the same causal rows once, retaining the Rust teacher history."""
     import torch
 
     if not prompt_ids or steps < 1 or len(teacher) < steps - 1:
         raise ValueError("full-prefix requires a prompt and sufficient teacher tokens")
     prefix = torch.tensor([list(prompt_ids) + list(teacher[:steps - 1])], dtype=torch.long)
-    positions = torch.arange(prefix.shape[1])[None, None].expand(3, 1, -1)
+    text_positions = torch.arange(prefix.shape[1])[None, None]
     started = time.perf_counter()
-    output = model(input_ids=prefix, position_ids=positions, use_cache=False)
+    if vision is None:
+        output = model(input_ids=prefix, position_ids=text_positions.expand(3, 1, -1), use_cache=False)
+    else:
+        from transformers.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLModel
+
+        visual = prefix == vision.config.image_token_id
+        if int(visual.sum()) != vision.projected.shape[0]:
+            raise ValueError("image placeholder count does not match projected rows")
+        positions, _ = Qwen3VLModel.get_rope_index(vision, prefix, image_grid_thw=vision.grid)
+        # The first lane carries the physical token order for the causal mask.
+        positions = torch.cat((text_positions, positions), dim=0)
+        embeddings = model.embed_tokens(prefix)
+        embeddings[visual] = vision.projected
+        output = model(
+            inputs_embeds=embeddings, position_ids=positions, use_cache=False,
+            visual_pos_masks=visual, deepstack_visual_embeds=vision.deepstack,
+        )
     hidden = output.last_hidden_state[0, len(prompt_ids) - 1:len(prompt_ids) - 1 + steps]
     if activation is not None:
         hidden = activation.apply(hidden, "output.weight")
@@ -189,6 +248,8 @@ def run(args):
 
     if args.steps < 1 or args.threads < 1:
         raise ValueError("steps and threads must be positive")
+    if args.vision_result and (args.reference_execution != "full-prefix" or not args.rust_trace):
+        raise ValueError("vision comparison requires a Rust trace and full-prefix execution")
     args.output.mkdir(parents=True, exist_ok=False)
     torch.set_num_threads(args.threads)
     torch.set_grad_enabled(False)
@@ -197,14 +258,22 @@ def run(args):
     expected_hash = "b48dc9247bf75aa54ba2af1109ae9e2e5414db54ce0331dba8169ccd6f4405ba"
     if sha256(config_path) != expected_hash:
         raise ValueError("source thinker config does not match the pinned release")
-    text = json.loads(config_path.read_text())["text_config"]
+    source_config = json.loads(config_path.read_text())
+    text = dict(source_config["text_config"])
     rope = text.pop("rope_parameters")
     text["rope_theta"] = rope["rope_theta"]
     text["rope_scaling"] = {"rope_type": "default", "mrope_section": rope["mrope_section"], "mrope_interleaved": True}
     config = Qwen3VLTextConfig(**text)
     configure_reference_attention(config, args.kv)
     tokenizer = AutoTokenizer.from_pretrained(args.model_dir / "thinker", local_files_only=True)
-    prompt = tokenizer.apply_chat_template([{"role": "user", "content": args.prompt}], tokenize=False, add_generation_prompt=True, enable_thinking=False)
+    vision = load_vision_prefix(args.vision_result, source_config, expected_hash) if args.vision_result else None
+    content = [{"type": "image"}, {"type": "text", "text": args.prompt}] if vision is not None else args.prompt
+    prompt = tokenizer.apply_chat_template([{"role": "user", "content": content}], tokenize=False, add_generation_prompt=True, enable_thinking=False)
+    if vision is not None:
+        image_pad = tokenizer.convert_ids_to_tokens(vision.config.image_token_id)
+        if prompt.count(image_pad) != 1:
+            raise ValueError("official template must emit a single image placeholder")
+        prompt = prompt.replace(image_pad, image_pad * vision.projected.shape[0])
     ids = tokenizer.encode(prompt, add_special_tokens=False)
     trace = [json.loads(line) for line in args.rust_trace.read_text().splitlines()] if args.rust_trace else []
     if trace:
@@ -242,7 +311,7 @@ def run(args):
         print(json.dumps({"reference_scratch_bytes": scratch_bytes}), flush=True)
         head = torch.from_numpy(decoded_weight(head_tensor, dequantize))
         with stream_reference_weights(model, tensors, dequantize):
-            prefix_logits, forward_seconds = full_prefix_logits(model, head, ids, teacher, args.steps, activation)
+            prefix_logits, forward_seconds = full_prefix_logits(model, head, ids, teacher, args.steps, activation, vision)
     else:
         with tempfile.TemporaryFile(prefix="reference-weights-", dir=args.output) as scratch:
             state = {
@@ -316,6 +385,8 @@ def run(args):
         "tensor_types": {name: sum(t.tensor_type.name == name for t in reader.tensors) for name in sorted({t.tensor_type.name for t in reader.tensors})},
         "parity_pass": all(r["numerical_gate_pass"] and r["greedy_match"] for r in records) if trace else None,
     }
+    if args.vision_result:
+        result["vision_result_sha256"] = sha256(args.vision_result)
     (args.output / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2))
     if activation is not None:
         activation.close()
@@ -329,6 +400,7 @@ def main():
     parser.add_argument("--gguf", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--rust-trace", type=Path)
+    parser.add_argument("--vision-result", type=Path, help="Passed vision oracle result.json with reference sidecars")
     parser.add_argument("--prompt", default="你好，请简短介绍自己。")
     parser.add_argument("--steps", type=int, default=8)
     parser.add_argument("--threads", type=int, default=8)

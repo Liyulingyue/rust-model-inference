@@ -1,5 +1,7 @@
-import unittest
+import json
 import tempfile
+import unittest
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -9,6 +11,38 @@ from tools.oracle.sophon_realtime import oracle
 
 
 class MetricsTests(unittest.TestCase):
+    def test_vision_reference_rejects_changed_deepstack_sidecar(self):
+        source = {
+            "vision_config": {"spatial_merge_size": 2, "deepstack_visual_indexes": [1]},
+            "text_config": {"hidden_size": 3},
+            "image_token_id": 5, "video_token_id": 6, "vision_start_token_id": 4,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            rows = []
+            for index, name in enumerate(("deepstack.0", "output")):
+                sidecar = root / f"{index:02d}-{name.replace('.', '-')}.f32"
+                np.full((4, 3), index + 1, dtype="<f4").tofile(sidecar)
+                rows.append({
+                    "name": name, "shape": [4, 3], "pass": True,
+                    "reference_sha256": oracle.sha256(sidecar),
+                })
+            result_path = root / "result.json"
+            result_path.write_text(json.dumps({
+                "status": "PASS",
+                "inputs": {
+                    "source_config_sha256": "config", "grid_thw": [[1, 4, 4]],
+                    "projected_shape": [4, 3], "deepstack_layers": [1],
+                },
+                "results": rows,
+            }))
+            prefix = oracle.load_vision_prefix(result_path, source, "config")
+            np.testing.assert_array_equal(prefix.projected.numpy(), np.full((4, 3), 2))
+            np.testing.assert_array_equal(prefix.deepstack[0].numpy(), np.full((4, 3), 1))
+            np.zeros((4, 3), dtype="<f4").tofile(root / "00-deepstack-0.f32")
+            with self.assertRaisesRegex(ValueError, "invalid vision reference sidecar"):
+                oracle.load_vision_prefix(result_path, source, "config")
+
     def test_full_prefix_matches_eight_cached_causal_rows(self):
         full_prefix = oracle.full_prefix_logits
         import torch

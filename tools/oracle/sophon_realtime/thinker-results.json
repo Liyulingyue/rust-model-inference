@@ -17558,5 +17558,324 @@
         "dispatches": 3
       }
     }
+  },
+  "q4_0_f32_kv_follow_up": {
+    "host": "Apple M3 Max / MoltenVK",
+    "profile": "release-fast",
+    "app_source_commit": "f0acdc126f5180d3d2ec9bf4d47b27c7196e68fd",
+    "stock_cli_sha256": "6cbb2a3dd7ccdb6a8c69f63450935211fe258ee508757e45a77266b45e01c15c",
+    "stock_server_sha256": "e8ce750d0162f71a97eeed2fcef6cc28152e914b7bbdeee78956e45de7e1a3bc",
+    "reference": {
+      "precision": "q4_0",
+      "kv": "f32",
+      "threads": 4,
+      "activation": "weight-only",
+      "torch": "2.9.1",
+      "transformers": "4.57.6",
+      "gguf_sha256": "7149d9db0dc60aaecdf41152f8b882e7a4f72af1ee8d575486e45f7fae7b4bac",
+      "reference_forward_seconds": 48.34575300000142,
+      "reference_scratch_bytes": 0,
+      "source_config_sha256": "b48dc9247bf75aa54ba2af1109ae9e2e5414db54ce0331dba8169ccd6f4405ba",
+      "transformers_source_sha256": "dd63ed3b124232735b3dca1bfa28f9d6b0d3f7182afcb75dde8f3e724b2b22da",
+      "prompt_ids": [
+        151644,
+        872,
+        198,
+        108386,
+        37945,
+        98237,
+        99534,
+        100157,
+        99283,
+        1773,
+        151645,
+        198,
+        151644,
+        77091,
+        198
+      ],
+      "teacher_tokens": [
+        104198,
+        99473,
+        44729,
+        3837,
+        15469,
+        111895,
+        99890,
+        104034
+      ],
+      "gate": {
+        "maximum_relative_rmse": 0.03,
+        "minimum_cosine": 0.999
+      },
+      "prompt": "<|im_start|>user\n你好，请简短介绍自己。<|im_end|>\n<|im_start|>assistant\n"
+    },
+    "rows": [
+      {
+        "backend": "cpu",
+        "kv": "f32",
+        "matching_teacher_ids": true,
+        "passed": true,
+        "worst_rrmse": 6.473916917612214e-06,
+        "steps": [
+          {"max_abs": 9.1552734375e-05, "rmse": 1.638587428305998e-05, "relative_rmse": 2.4207131441305115e-06, "cosine": 0.9999999999974528, "greedy_id": 104198, "reference_id": 104198, "greedy_match": true, "numerical_gate_pass": true},
+          {"max_abs": 9.441375732421875e-05, "rmse": 1.3896178523164508e-05, "relative_rmse": 4.736964799026532e-06, "cosine": 0.999999999988991, "greedy_id": 99473, "reference_id": 99473, "greedy_match": true, "numerical_gate_pass": true},
+          {"max_abs": 0.00010979175567626953, "rmse": 1.9574465221376545e-05, "relative_rmse": 5.929707102986877e-06, "cosine": 0.999999999983525, "greedy_id": 44729, "reference_id": 44729, "greedy_match": true, "numerical_gate_pass": true},
+          {"max_abs": 9.441375732421875e-05, "rmse": 1.69110180087849e-05, "relative_rmse": 6.423602054921397e-06, "cosine": 0.9999999999794349, "greedy_id": 3837, "reference_id": 3837, "greedy_match": true, "numerical_gate_pass": true},
+          {"max_abs": 7.927417755126953e-05, "rmse": 1.4440044897966652e-05, "relative_rmse": 5.602143970579125e-06, "cosine": 0.9999999999843077, "greedy_id": 15469, "reference_id": 15469, "greedy_match": true, "numerical_gate_pass": true},
+          {"max_abs": 8.952617645263672e-05, "rmse": 1.7714463571943012e-05, "relative_rmse": 6.473916917612214e-06, "cosine": 0.9999999999796679, "greedy_id": 111895, "reference_id": 111895, "greedy_match": true, "numerical_gate_pass": true},
+          {"max_abs": 8.440017700195312e-05, "rmse": 1.6928327180432725e-05, "relative_rmse": 6.296579586865877e-06, "cosine": 0.999999999980183, "greedy_id": 99890, "reference_id": 99890, "greedy_match": true, "numerical_gate_pass": true},
+          {"max_abs": 0.00010967254638671875, "rmse": 1.8290464774769787e-05, "relative_rmse": 5.976386212375542e-06, "cosine": 0.9999999999826651, "greedy_id": 104034, "reference_id": 104034, "greedy_match": true, "numerical_gate_pass": true}
+        ]
+      },
+      {
+        "backend": "auto",
+        "kv": "f32",
+        "matching_teacher_ids": true,
+        "passed": true,
+        "worst_rrmse": 6.473916917612214e-06,
+        "steps": [
+          {"max_abs": 9.1552734375e-05, "rmse": 1.638587428305998e-05, "relative_rmse": 2.4207131441305115e-06, "cosine": 0.9999999999974528, "greedy_id": 104198, "reference_id": 104198, "greedy_match": true, "numerical_gate_pass": true},
+          {"max_abs": 9.441375732421875e-05, "rmse": 1.3896178523164508e-05, "relative_rmse": 4.736964799026532e-06, "cosine": 0.999999999988991, "greedy_id": 99473, "reference_id": 99473, "greedy_match": true, "numerical_gate_pass": true},
+          {"max_abs": 0.00010979175567626953, "rmse": 1.9574465221376545e-05, "relative_rmse": 5.929707102986877e-06, "cosine": 0.999999999983525, "greedy_id": 44729, "reference_id": 44729, "greedy_match": true, "numerical_gate_pass": true},
+          {"max_abs": 9.441375732421875e-05, "rmse": 1.69110180087849e-05, "relative_rmse": 6.423602054921397e-06, "cosine": 0.9999999999794349, "greedy_id": 3837, "reference_id": 3837, "greedy_match": true, "numerical_gate_pass": true},
+          {"max_abs": 7.927417755126953e-05, "rmse": 1.4440044897966652e-05, "relative_rmse": 5.602143970579125e-06, "cosine": 0.9999999999843077, "greedy_id": 15469, "reference_id": 15469, "greedy_match": true, "numerical_gate_pass": true},
+          {"max_abs": 8.952617645263672e-05, "rmse": 1.7714463571943012e-05, "relative_rmse": 6.473916917612214e-06, "cosine": 0.9999999999796679, "greedy_id": 111895, "reference_id": 111895, "greedy_match": true, "numerical_gate_pass": true},
+          {"max_abs": 8.440017700195312e-05, "rmse": 1.6928327180432725e-05, "relative_rmse": 6.296579586865877e-06, "cosine": 0.999999999980183, "greedy_id": 99890, "reference_id": 99890, "greedy_match": true, "numerical_gate_pass": true},
+          {"max_abs": 0.00010967254638671875, "rmse": 1.8290464774769787e-05, "relative_rmse": 5.976386212375542e-06, "cosine": 0.9999999999826651, "greedy_id": 104034, "reference_id": 104034, "greedy_match": true, "numerical_gate_pass": true}
+        ]
+      }
+    ],
+    "auto_backend": "CPU fallback for F32 KV",
+    "strict_vulkan_f32_kv": "rejected by the resident decoder's F16 KV requirement",
+    "local_artifacts": "target/sophon-31774/thinker-f32-kv-follow-up"
+  },
+  "q4_0_image_follow_up": {
+    "host": "Apple M3 Max / MoltenVK",
+    "profile": "release-fast",
+    "app_source_commit": "f0acdc126f5180d3d2ec9bf4d47b27c7196e68fd",
+    "stock_cli_sha256": "6cbb2a3dd7ccdb6a8c69f63450935211fe258ee508757e45a77266b45e01c15c",
+    "stock_server_sha256": "e8ce750d0162f71a97eeed2fcef6cc28152e914b7bbdeee78956e45de7e1a3bc",
+    "reference": {
+      "precision": "q4_0",
+      "kv": "f16",
+      "threads": 4,
+      "activation": "weight-only",
+      "torch": "2.9.1",
+      "transformers": "4.57.6",
+      "gguf_sha256": "7149d9db0dc60aaecdf41152f8b882e7a4f72af1ee8d575486e45f7fae7b4bac",
+      "reference_forward_seconds": 49.17259362499681,
+      "reference_scratch_bytes": 0,
+      "source_config_sha256": "b48dc9247bf75aa54ba2af1109ae9e2e5414db54ce0331dba8169ccd6f4405ba",
+      "transformers_source_sha256": "dd63ed3b124232735b3dca1bfa28f9d6b0d3f7182afcb75dde8f3e724b2b22da",
+      "prompt_ids": [
+        151644,
+        872,
+        198,
+        151652,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151653,
+        74785,
+        419,
+        2168,
+        304,
+        825,
+        2805,
+        11652,
+        13,
+        151645,
+        198,
+        151644,
+        77091,
+        198
+      ],
+      "teacher_tokens": [
+        32,
+        6437,
+        11,
+        32976,
+        2518,
+        9334,
+        40587,
+        279
+      ],
+      "gate": {
+        "maximum_relative_rmse": 0.03,
+        "minimum_cosine": 0.999
+      },
+      "prompt": "<|im_start|>user\n<|vision_start|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|vision_end|>Describe this image in one short sentence.<|im_end|>\n<|im_start|>assistant\n"
+    },
+    "vision_oracle": {
+      "gguf_sha256": "38c73644e80b490e5d2ab1669cb0202d97f570f14f9bd8d70166145f411400a0",
+      "image_sha256": "becf0cf30d6978325d9ccdea315923e2dbbf7e591c2857b92b5f82e41957bb98",
+      "image_grid_thw": [
+        [
+          1,
+          16,
+          16
+        ]
+      ],
+      "projected_shape": [
+        64,
+        5120
+      ],
+      "passed": 32,
+      "max_relative_rmse": 4.700541081917893e-05,
+      "forward_seconds": 0.39690437500030384,
+      "result_sha256": "0c8e33d8b40b6344eacd61f0c7e9a40b5624295002e8dfa2c5732c744bff3b63"
+    },
+    "rows": [
+      {
+        "backend": "cpu",
+        "kv": "f16",
+        "matching_teacher_ids": true,
+        "passed": true,
+        "worst_rrmse": 0.0005300556297221769,
+        "steps": [
+          {"max_abs": 0.005331516265869141, "rmse": 0.0016147086231529445, "relative_rmse": 0.00025347502166709034, "cosine": 0.9999999907383652, "greedy_id": 32, "reference_id": 32, "greedy_match": true, "numerical_gate_pass": true},
+          {"max_abs": 0.0036804676055908203, "rmse": 0.0006337264960053524, "relative_rmse": 0.00020898158927141615, "cosine": 0.9999999787911473, "greedy_id": 6437, "reference_id": 6437, "greedy_match": true, "numerical_gate_pass": true},
+          {"max_abs": 0.005963802337646484, "rmse": 0.0012300841084665988, "relative_rmse": 0.0004070077932674845, "cosine": 0.9999999238661798, "greedy_id": 11, "reference_id": 11, "greedy_match": true, "numerical_gate_pass": true},
+          {"max_abs": 0.004517078399658203, "rmse": 0.0008302128328711731, "relative_rmse": 0.00026160286792778996, "cosine": 0.9999999682194853, "greedy_id": 32976, "reference_id": 32976, "greedy_match": true, "numerical_gate_pass": true},
+          {"max_abs": 0.0035822391510009766, "rmse": 0.0007166621342285437, "relative_rmse": 0.0002618178972507392, "cosine": 0.999999965972875, "greedy_id": 2518, "reference_id": 2518, "greedy_match": true, "numerical_gate_pass": true},
+          {"max_abs": 0.007072925567626953, "rmse": 0.001669453336468022, "relative_rmse": 0.0005300556297221769, "cosine": 0.9999998793507248, "greedy_id": 9334, "reference_id": 9334, "greedy_match": true, "numerical_gate_pass": true},
+          {"max_abs": 0.004256248474121094, "rmse": 0.0008835428155083161, "relative_rmse": 0.0002857464024965632, "cosine": 0.9999999594300233, "greedy_id": 40587, "reference_id": 40587, "greedy_match": true, "numerical_gate_pass": true},
+          {"max_abs": 0.005273580551147461, "rmse": 0.002104929471107646, "relative_rmse": 0.000441009303175646, "cosine": 0.9999999671690271, "greedy_id": 279, "reference_id": 279, "greedy_match": true, "numerical_gate_pass": true}
+        ]
+      },
+      {
+        "backend": "auto",
+        "kv": "f16",
+        "matching_teacher_ids": true,
+        "passed": true,
+        "worst_rrmse": 0.0006880822493725486,
+        "steps": [
+          {"max_abs": 0.004984855651855469, "rmse": 0.001100062324796716, "relative_rmse": 0.0001726864634366828, "cosine": 0.9999999920573339, "greedy_id": 32, "reference_id": 32, "greedy_match": true, "numerical_gate_pass": true},
+          {"max_abs": 0.005983829498291016, "rmse": 0.002086575924599826, "relative_rmse": 0.0006880822493725486, "cosine": 0.9999998256290922, "greedy_id": 6437, "reference_id": 6437, "greedy_match": true, "numerical_gate_pass": true},
+          {"max_abs": 0.005012571811676025, "rmse": 0.0014057265586382805, "relative_rmse": 0.00046512401926896156, "cosine": 0.9999999074996403, "greedy_id": 11, "reference_id": 11, "greedy_match": true, "numerical_gate_pass": true},
+          {"max_abs": 0.005718231201171875, "rmse": 0.0007433063691455092, "relative_rmse": 0.00023421834765547566, "cosine": 0.9999999729063335, "greedy_id": 32976, "reference_id": 32976, "greedy_match": true, "numerical_gate_pass": true},
+          {"max_abs": 0.0058135986328125, "rmse": 0.001004573522991455, "relative_rmse": 0.00036700045232125275, "cosine": 0.9999999337723621, "greedy_id": 2518, "reference_id": 2518, "greedy_match": true, "numerical_gate_pass": true},
+          {"max_abs": 0.007292747497558594, "rmse": 0.0011563776668491827, "relative_rmse": 0.0003671528152414137, "cosine": 0.9999999388936296, "greedy_id": 9334, "reference_id": 9334, "greedy_match": true, "numerical_gate_pass": true},
+          {"max_abs": 0.0051403045654296875, "rmse": 0.0006741461827998437, "relative_rmse": 0.00021802548004537834, "cosine": 0.999999976780254, "greedy_id": 40587, "reference_id": 40587, "greedy_match": true, "numerical_gate_pass": true},
+          {"max_abs": 0.005219459533691406, "rmse": 0.0014933242552302474, "relative_rmse": 0.0003128702877003439, "cosine": 0.9999999834744968, "greedy_id": 279, "reference_id": 279, "greedy_match": true, "numerical_gate_pass": true}
+        ]
+      },
+      {
+        "backend": "vulkan",
+        "kv": "f16",
+        "matching_teacher_ids": true,
+        "passed": true,
+        "worst_rrmse": 0.0006880822493725486,
+        "steps": [
+          {"max_abs": 0.004984855651855469, "rmse": 0.001100062324796716, "relative_rmse": 0.0001726864634366828, "cosine": 0.9999999920573339, "greedy_id": 32, "reference_id": 32, "greedy_match": true, "numerical_gate_pass": true},
+          {"max_abs": 0.005983829498291016, "rmse": 0.002086575924599826, "relative_rmse": 0.0006880822493725486, "cosine": 0.9999998256290922, "greedy_id": 6437, "reference_id": 6437, "greedy_match": true, "numerical_gate_pass": true},
+          {"max_abs": 0.005012571811676025, "rmse": 0.0014057265586382805, "relative_rmse": 0.00046512401926896156, "cosine": 0.9999999074996403, "greedy_id": 11, "reference_id": 11, "greedy_match": true, "numerical_gate_pass": true},
+          {"max_abs": 0.005718231201171875, "rmse": 0.0007433063691455092, "relative_rmse": 0.00023421834765547566, "cosine": 0.9999999729063335, "greedy_id": 32976, "reference_id": 32976, "greedy_match": true, "numerical_gate_pass": true},
+          {"max_abs": 0.0058135986328125, "rmse": 0.001004573522991455, "relative_rmse": 0.00036700045232125275, "cosine": 0.9999999337723621, "greedy_id": 2518, "reference_id": 2518, "greedy_match": true, "numerical_gate_pass": true},
+          {"max_abs": 0.007292747497558594, "rmse": 0.0011563776668491827, "relative_rmse": 0.0003671528152414137, "cosine": 0.9999999388936296, "greedy_id": 9334, "reference_id": 9334, "greedy_match": true, "numerical_gate_pass": true},
+          {"max_abs": 0.0051403045654296875, "rmse": 0.0006741461827998437, "relative_rmse": 0.00021802548004537834, "cosine": 0.999999976780254, "greedy_id": 40587, "reference_id": 40587, "greedy_match": true, "numerical_gate_pass": true},
+          {"max_abs": 0.005219459533691406, "rmse": 0.0014933242552302474, "relative_rmse": 0.0003128702877003439, "cosine": 0.9999999834744968, "greedy_id": 279, "reference_id": 279, "greedy_match": true, "numerical_gate_pass": true}
+        ]
+      }
+    ],
+    "auto_override": "RMI_GPU_PRECISION=fast",
+    "device_trace_cli_sha256": "ea4d577a511092b4b222a3dd1d5f110078f42c378064c4d0fc0172e7994d4ec5",
+    "device_trace_only": [
+      "Resident prefill keeps the stock final-row calculation when parity capture is active",
+      "Session saves the first resident output logit row as well as the existing decode rows"
+    ],
+    "resident_calls": {
+      "auto": {
+        "resident_decoder_rows": [
+          64,
+          18,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "final_submission_counter": 0
+      },
+      "vulkan": {
+        "resident_decoder_rows": [
+          64,
+          18,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "final_submission_counter": 0
+      }
+    },
+    "local_artifacts": "target/sophon-31774/thinker-image-follow-up"
   }
 }
