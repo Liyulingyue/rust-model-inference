@@ -1,6 +1,7 @@
 //! Portable Qwen3-ASR encoder and the release's stack-2 Ultravox projector.
 
 use super::execution::Execution;
+use crate::compute::linear::{LinearBinding, LinearMode};
 use crate::core::tensor::{load_f32_tensor, require_tensor_type, GGMLType, TensorSource};
 use crate::core::thread_pool::ComputePool;
 use crate::ops::audio::transformer::{
@@ -152,9 +153,10 @@ fn weight<'a>(
         Weight::from_f32_bytes(data, input, output)
             .ok_or_else(|| format!("invalid F32 audio matrix {name}"))
     } else {
-        Ok(Weight::from_quantized(QuantizedTensor::from_bytes(
-            data, kind, input, output,
-        )))
+        let mut weight =
+            Weight::from_quantized(QuantizedTensor::from_bytes(data, kind, input, output));
+        weight.kernel.use_f32_activation();
+        Ok(weight)
     }
 }
 
@@ -208,24 +210,25 @@ impl<'a> Linear<'a> {
         let rows = input.len() / weight.n_in;
         #[cfg(feature = "parity-trace")]
         self.trace("input", &[rows, weight.n_in], input);
-        let binding = crate::compute::linear::LinearBinding {
-            weight,
-            mode: crate::compute::linear::LinearMode::Prepared,
-        };
+        let binding = LinearBinding::weight_only(weight);
         let mut output = if let Some(output) = execution.project(binding, input, rows)? {
             output
         } else {
             let _scope = crate::compute::ComputePolicy::Cpu.cpu_scope();
-            let mut prepared = PreparedRows::new(rows, weight.n_in);
-            prepared.prepare(
-                input,
-                rows,
-                weight.n_in,
-                weight.needs_q8_0_activation(),
-                weight.uses_q8_k(),
-            )?;
             let mut output = reserved_f32("audio projection", rows * weight.n_out)?;
-            prepared.matmul(weight, input, &mut output, pool)?;
+            if binding.mode == LinearMode::WeightOnly {
+                weight.matmul_weight_only(input, &mut output, pool);
+            } else {
+                let mut prepared = PreparedRows::new(rows, weight.n_in);
+                prepared.prepare(
+                    input,
+                    rows,
+                    weight.n_in,
+                    weight.needs_q8_0_activation(),
+                    weight.uses_q8_k(),
+                )?;
+                prepared.matmul(weight, input, &mut output, pool)?;
+            }
             output
         };
         if let Some(bias) = &self.bias {
@@ -857,5 +860,30 @@ mod tests {
         );
         assert!(stack_frames(&[1.], 2).is_err());
         assert!(stack_frames(&[], 0).is_err());
+    }
+
+    #[test]
+    fn packed_audio_projection_keeps_small_activations() {
+        let mut bytes = [0; 34];
+        bytes[..2].copy_from_slice(&crate::ops::f32_to_f16(1.0).to_le_bytes());
+        bytes[2] = 1;
+        let linear = Linear {
+            weight: Weight::from_quantized(QuantizedTensor::from_bytes(
+                &bytes,
+                GGMLType::Q8_0,
+                32,
+                1,
+            )),
+            bias: None,
+            #[cfg(feature = "parity-trace")]
+            trace_name: None,
+        };
+        let mut input = [0.0; 32];
+        input[0] = 0.01;
+        input[31] = 20.0;
+        let output = linear
+            .forward(&input, &ComputePool::new(1), &Execution::cpu())
+            .unwrap();
+        assert!((output[0] - input[0]).abs() < 1e-7);
     }
 }

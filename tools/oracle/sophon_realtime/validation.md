@@ -345,3 +345,17 @@ Q4_K, Q5_K and Q6_K pass all nine CLI/HTTP combinations. `POST /v1/audio/speech`
 Self-review found that growing a weight-only prefill executor replaced an explicit Vulkan executor with CPU. The hardware test grows a 32-row executor to 33 rows and checks that it remains on Vulkan. It fails at that check before the fix and passes afterward. The M3 Max library suite repeats the baseline's 2,065 passes and the same nine failures. The new test is ignored by default and passed when explicitly selected.
 
 The RADV build and the broader audio, multimodal and long-speech comparisons still have open validation rows. The 18-token fixture ends at its generation cap.
+
+### 2026-12-01 Audio encoder and projector activations
+
+The Sophon audio encoder and projector keep F32 activations for F16 and packed projections. Weight storage and the shared CPU/Vulkan kernels follow the GGUF format. A small activation next to a large one in the same Q8 block previously rounded to zero. The new audio projection test recovers the small contribution within its tolerance.
+
+M3 Max runs use the same 20,480-sample, 16 kHz two-tone input and the same GGUF on both sides. The reference uses DuplexJev `b851ea57ba48b351bb9381d6c16d6d10619a9d6b`, PyTorch 2.9.1, four threads and F32 activations. All 27 format/policy runs pass the existing mel, encoder and projected-output thresholds. Each Auto and strict Vulkan run logs 246 device projections. The worst encoder rRMSE is 0.000268092 and the worst projected rRMSE is 0.000224661, both from Q8_0.
+
+The original short CPU run measured projected rRMSE 0.015653 in F16, 0.030388 in Q4_1 and 0.067453 in Q4_K against their corresponding runtime-QDQ references. With F32 activations, the corresponding errors against the same-weight F32-activation references are 0.000014664, 0.000016807 and 0.000091484. The existing precision-specific gates remain the same. [Per-stage metrics, artifact hashes and timings](audio-results.json)
+
+F16 and Q4_K also pass all 36 runs on both sides of the CNN, attention and processor boundaries. Each precision covers six input lengths and all three compute policies.
+
+The real Q4_0 thinker with F16 KV and the Q4_K audio projector returns token 80443 on CPU, Auto and strict Vulkan. CLI, HTTP batch and HTTP SSE return the same text. HTTP also completes single and grouped audio JEV. Each policy's single-JEV probabilities match between CLI and HTTP exactly. The initial harness compared the whole result object and flagged differences in prefill timing and JSON display rounding. The recorded probabilities and tokens were checked from the same requests. Auto and strict Vulkan both execute the audio projections and the resident Thinker. Their single-JEV probability difference against CPU is 1.23354e-6, above the historical 1e-7 comparison. [Mixed-format outcomes](audio-results.json)
+
+The focused Sophon suite passes 27 tests. The full library run adds one pass and repeats the same nine failures as the preceding head. The audio projection test fails before the change and passes afterward.

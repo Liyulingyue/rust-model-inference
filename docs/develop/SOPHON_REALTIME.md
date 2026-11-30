@@ -111,3 +111,5 @@ F16 Flow 显式保留 F32 激活/累加，修复了先前最后一步 velocity r
 二次自审还加入抵消输入的卷积测试，修复跨通道连续求和丢掉小量的问题；Auto 的卷积 fallback 显式进入 CPU scope，避免重新进入 legacy 设备分发。最后 31 项 Sophon 小测试、Qwen2 bias/F32 KV prefill+decode 和真实 HiFT 同输入重放均通过。新 Q4_0 thinker（18,448,424,064 bytes）CPU 文本可执行，严格 Vulkan 在上传 707 个权重、8 次提交后未过原 logits 门槛（首项相对差 `0.009025858`）；这不是完整模型设备验收通过。新视觉 GGUF SHA256 与已通过 32/32 官方 encoder 检查的 lossless 资产完全相同。
 
 最新 M3 Max 验证中，Q4_0 thinker 保留打包权重并使用 F32 激活，CPU、Auto 和严格 Vulkan 的 F16 KV 文本测试各通过 8 步独立参考。K 格式 Talker 也为打包投影保留 F32 激活，九种语音权重在三种计算策略下通过短样例的 CPU／设备波形比较，K 格式另通过 CLI 和 HTTP WAV、PCM、SSE。Q4_1 Talker 仍有一次独立参考 greedy 分歧，RADV 等待复测。[最新对齐记录](../../tools/oracle/sophon_realtime/validation.md#2026-12-01-talker-packed-projections-and-connected-speech)
+
+音频编码器和 projector 的 F16 与打包投影保留 F32 激活。在同一短音频输入上，九档 GGUF 各跑 CPU、Auto 和严格 Vulkan，共 27 组通过 mel、encoder 和 projector 的原数值门槛。Auto 和严格 Vulkan 每组执行 246 次设备投影。[音频验证](../../tools/oracle/sophon_realtime/audio-results.json)

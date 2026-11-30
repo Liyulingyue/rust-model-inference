@@ -66,7 +66,7 @@ Audio grouped scoring uses `/v1/jev/audio_grouped` with raw base64 `audio`, `con
 
 Replacement host 31344 passes real CPU single, block-choice and default multi-select CLI/HTTP checks with **zero probability differences** and seven HTTP 400 cases. The distinct CLI/server (`e842da75…` / `88206ac9…`) use Q6_K thinker + F32 audio and a 250ms synthetic tone; this establishes protocol consistency, not speech quality or a matching-format/GPU numerical pass. Server tests pass 112/112; the same-feature CPU-only full suite retains the baseline's identical 16 failures (1566 to 1568 passes, 106 ignored). The original harness health-response parse failure remains recorded. See the artifact-bound [entrypoint](entrypoint-results.json) and [regression](shared-regression-results.json) reports.
 
-- [audio-results.json](audio-results.json): fourteen F32/BF16 boundary cases, explicit F16/runtime-QDQ comparison, and retained six-format quantized failures.
+- The audio results include fourteen F32/BF16 boundary cases, historical runtime-QDQ failures, and 27 later short comparisons across nine formats and three policies with F32 activations. [Audio results](audio-results.json)
 - [talker.md](talker.md) and [precision-results.json](precision-results.json): exact tokenizer/schedule checks, 29 independent precision jobs, export/runtime separation and extended F32 fixtures.
 - [flow-activation-results.json](flow-activation-results.json): nine formats across CPU, Auto and strict Vulkan for short Flow/HiFT component comparisons.
 - [thinker-results.json](thinker-results.json): eight-step thinker metrics and subsequent format results.
