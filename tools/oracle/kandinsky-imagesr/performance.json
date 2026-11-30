@@ -27,5 +27,23 @@
       {"weights": "BF16", "load_s": 31.9160, "inference_s": [4.9827, 2.0597, 1.8021]},
       {"weights": "Q8_0", "load_s": 14.9983, "inference_s": [4.2232, 1.8693, 1.8217]}
     ]
+  },
+  "native_run_on_third_host": {
+    "source": "edc1cf4ea14c7f6e2747456e17448c22563b1853",
+    "profile": "release-fast",
+    "weights": "released BF16",
+    "factor": 2,
+    "input": [157, 113],
+    "tiles": 1,
+    "threads": 8,
+    "reference_torch": "2.10.0+rocm7.2.4.git3d3aa833",
+    "reference_cpu_threads": 4,
+    "reference_load_s": 40.2372,
+    "reference_inference_s": 316.9537,
+    "cli_vulkan_s": 515.125,
+    "cli_vulkan_device_submissions": 12449,
+    "cli_vulkan_host_write_bytes": 145993236516,
+    "cli_vulkan_host_read_bytes": 35122053248,
+    "conditions": "Shared Linux x86_64 validation host. The native CLI wall time includes model load, trace output, and PNG encoding. The first reference inference includes initialization and checkpoint dumps."
   }
 }

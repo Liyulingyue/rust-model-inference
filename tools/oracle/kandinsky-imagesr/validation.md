@@ -26,7 +26,7 @@ CPU, Auto, and strict Vulkan are implemented for the format rows below. All rows
 
 | Transformer | CPU CLI / HTTP | Auto CLI / HTTP | Vulkan CLI / HTTP |
 | --- | --- | --- | --- |
-| Released BF16 safetensors | Stage 0 compared / Pending | Pending / Pending | VAE encode gate passed / Pending |
+| Released BF16 safetensors | VAE encode gate failed / Pending | Pending / Pending | PNG passed, DiT gate failed / Pending |
 | Released Q8_0 GGUF | Pending / Pending | Pending / Prior build PNG passed | Pending / Pending |
 | Converted F32 GGUF | Pending / Pending | Pending / Pending | Pending / Pending |
 | Converted F16 GGUF | Pending / Pending | Pending / Pending | Pending / Pending |
@@ -61,6 +61,16 @@ The BF16 reference returned 157 × 113 at ×1, 314 × 226 at ×2 and 1028 × 452
 Weight files, reference checkpoints and results are under `/workspace/rmi-kandinsky-imagesr` on the replacement host. The converted weight files are under `/root/rmi-kandinsky-imagesr-derived`.
 
 The replacement host completed the six exports above and Q6_K. Q4_K and Q5_K were still exporting at the last observation. The Linux `release-fast` build of `ce7aa6a18b3f0b276fe17b8f7efed556faf5793d` reached compilation of the main crate. SSH closed before key exchange again, so the final build and queued native CLI and HTTP results are pending readback.
+
+## Native runs on the third host
+
+On 2026-11-30 the third Linux host verified the three release files and ran the cross-built `release-fast` CLI from `edc1cf4ea14c7f6e2747456e17448c22563b1853` against the same-weight ROCm reference. The archived binaries' SHA-256 hashes were checked after the upload. The CLI also rejected factor 3 at argument validation.
+
+The released BF16 ×2 strict Vulkan CLI produced a 314 × 226 image at 54.67 dB PSNR with pixel max absolute error 6. It passed the VAE encode gate with relative RMSE 0.01689068 and the corrected-latent gate with 0.01805455. The DiT prediction relative RMSE was 0.06252397 against a 0.06 gate. The CPU VAE encode relative RMSE was 0.02573452 against a 0.025 gate.
+
+Feeding the native Vulkan encoded latent to the official DiT reduced the relative RMSE against the native prediction to 0.02135651. The official DiT's own prediction changed by 0.06285203 from the different encoded latent. For CPU, the native continuation and official encoder continuation had the same stage-0 input and differed by 0.01098025 at the encoded latent. The difference from replacing just the stage-0 input in the official continuation was 0.02223014 at the latent. These controlled comparisons localize the largest propagated errors to the VAE encoder. The full-pipeline comparisons retain the original input and gates.
+
+The third host's SSH endpoint closed before key exchange during the HTTP comparison and the next encoder probe. The CPU end-to-end output, HTTP result, and further precision rows are pending readback.
 
 ## Engineering checks
 
