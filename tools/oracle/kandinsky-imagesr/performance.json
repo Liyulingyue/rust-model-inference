@@ -45,5 +45,19 @@
     "cli_vulkan_host_write_bytes": 145993236516,
     "cli_vulkan_host_read_bytes": 35122053248,
     "conditions": "Shared Linux x86_64 validation host. The native CLI wall time includes model load, trace output, and PNG encoding. The first reference inference includes initialization and checkpoint dumps."
+  },
+  "native_run_on_fourth_host": {
+    "source": "edc1cf4ea14c7f6e2747456e17448c22563b1853",
+    "profile": "release-fast",
+    "weights": "released Q8_0",
+    "factor": 2,
+    "input": [157, 113],
+    "tiles": 1,
+    "threads": 8,
+    "cli_auto_s": 371.727,
+    "cli_auto_device_submissions": 11936,
+    "cli_auto_host_write_bytes": 141161398308,
+    "cli_auto_host_read_bytes": 35109470336,
+    "conditions": "Shared Linux x86_64 validation host. Auto used CPU and Vulkan operators. CLI wall time includes model load, trace output, and PNG encoding."
   }
 }

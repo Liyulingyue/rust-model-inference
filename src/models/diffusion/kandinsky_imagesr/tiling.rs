@@ -52,15 +52,17 @@ pub(super) fn tile(image: &RgbImage, top: usize, left: usize, factor: usize) -> 
     for (c, plane) in tile.chunks_exact_mut(TILE * TILE).enumerate() {
         for (y, row) in horizontal.chunks_exact_mut(TILE).enumerate() {
             for (out, taps) in row.iter_mut().zip(&taps) {
-                *out = taps.iter().map(|&(x, w)| get(y, x, c) * w).sum();
+                // Limit rounding in the resample before the VAE's BF16 input cast.
+                *out = taps
+                    .iter()
+                    .fold(0.0, |sum, &(x, w)| get(y, x, c).mul_add(w, sum));
             }
         }
         for (row, taps) in plane.chunks_exact_mut(TILE).zip(&taps) {
             for (x, out) in row.iter_mut().enumerate() {
-                let value: f32 = taps
+                let value = taps
                     .iter()
-                    .map(|&(y, w)| horizontal[y * TILE + x] * w)
-                    .sum();
+                    .fold(0.0, |sum, &(y, w)| horizontal[y * TILE + x].mul_add(w, sum));
                 *out = value.clamp(0.0, 1.0);
             }
         }
@@ -145,6 +147,51 @@ mod tests {
             assert!(plane.iter().all(|pixel| (pixel - expected).abs() < 2e-6));
         }
         assert_eq!(hann(true, true), vec![1.0; TILE]);
+    }
+
+    #[test]
+    fn bicubic_preserves_accuracy_at_the_vae_input_cast() {
+        let crops = [
+            [
+                [124, 124, 125, 126],
+                [124, 124, 125, 126],
+                [124, 124, 125, 126],
+                [95, 95, 96, 97],
+            ],
+            [
+                [127, 161, 161, 161],
+                [128, 128, 162, 162],
+                [129, 129, 163, 163],
+                [130, 130, 130, 164],
+            ],
+            [
+                [150, 151, 122, 123],
+                [122, 122, 152, 152],
+                [122, 123, 152, 153],
+                [123, 123, 153, 153],
+            ],
+        ];
+        let image = RgbImage::from_fn(4, 4, |x, y| {
+            image::Rgb(crops.map(|crop| crop[y as usize][x as usize]))
+        });
+        let tiled = tile(&image, 0, 0, 2);
+        // Crops from the ×2 reference fixture near BF16 rounding boundaries.
+        let samples = [
+            (4, 3, -0.0019683838),
+            (3, 4, 0.21386719),
+            (3, 3, -0.0013580322),
+        ];
+        let squared_error: f32 = samples
+            .into_iter()
+            .enumerate()
+            .map(|(channel, (y, x, expected))| {
+                let pixel = tiled[(channel * TILE + y) * TILE + x];
+                let input = super::super::math::bf16(pixel * 2.0 - 1.0);
+                (input - expected).powi(2)
+            })
+            .sum();
+        let rmse = (squared_error / samples.len() as f32).sqrt();
+        assert!(rmse < 3.5e-4, "VAE input RMSE {rmse}");
     }
 
     #[test]

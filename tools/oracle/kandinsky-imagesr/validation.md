@@ -22,12 +22,12 @@ The BF16 transformer has 707 tensors (654 BF16, 53 F32). The released GGUF decla
 
 ## Coverage
 
-CPU, Auto, and strict Vulkan are implemented for the format rows below. All rows use BF16 activation boundaries and F32 accumulation. The HTTP and CLI entry points run the same model. Measurements for the reviewed build are recorded as the corresponding real requests finish.
+CPU, Auto, and strict Vulkan are implemented for the format rows below. All rows use BF16 activation boundaries and F32 accumulation. The HTTP and CLI entry points run the same model. The fused bicubic update is awaiting native validation on the target.
 
 | Transformer | CPU CLI / HTTP | Auto CLI / HTTP | Vulkan CLI / HTTP |
 | --- | --- | --- | --- |
 | Released BF16 safetensors | VAE encode gate failed / Pending | Pending / Pending | PNG passed, DiT gate failed / Pending |
-| Released Q8_0 GGUF | Pending / Pending | Pending / Prior build PNG passed | Pending / Pending |
+| Released Q8_0 GGUF | Pending / Pending | PNG passed, DiT gate failed / Pending readback | Pending / Pending |
 | Converted F32 GGUF | Pending / Pending | Pending / Pending | Pending / Pending |
 | Converted F16 GGUF | Pending / Pending | Pending / Pending | Pending / Pending |
 | Converted BF16 GGUF | Pending / Pending | Pending / Pending | Pending / Pending |
@@ -72,6 +72,14 @@ Feeding the native Vulkan encoded latent to the official DiT reduced the relativ
 
 The third host's SSH endpoint closed before key exchange during the HTTP comparison and the next encoder probe. The CPU end-to-end output, HTTP result, and further precision rows are pending readback.
 
+## First encoder block and bicubic accumulation
+
+The fourth Linux host verified all three release weight hashes. Its official VAE produced relative RMSE 0.00243888 at the encoded latent when fed the native bicubic tile. With that same tile, the native first encoder block had relative RMSE 0.00061109 on CPU and 0.00305118 on strict Vulkan. On identical BF16 activations, the first three GroupNorm probes reproduced the reference output. The fourth had one differently rounded group mean and relative RMSE 0.00019210.
+
+Using fused multiply-add for both bicubic passes reduced the reference-encoder input perturbation at ×2 from relative RMSE 1.64157e-6 to 2.03899e-7. The official encoder's latent error caused by substituting that tile decreased from 0.00243887 to 0.00146219. At ×4, the first tile's input error decreased from 9.88647e-6 to 7.96446e-6. Rust now uses one rounding per interpolation tap. A three-crop regression measured RMSE 0.00056390 before the change and passes a 0.00035 tolerance after it.
+
+With the earlier build, the released Q8_0 ×2 Auto CLI used Vulkan and CPU operators and produced a 314 × 226 image at 54.44 dB PSNR. VAE encode and corrected latent passed at relative RMSE 0.01689068 and 0.01809243. DiT prediction relative RMSE was 0.06312880 against 0.06. The SSH port began refusing connections during the HTTP comparison. That comparison and the new Rust build's end-to-end parity are pending.
+
 ## Engineering checks
 
-The reviewed macOS arm64 build passed 1,866 library tests with 129 ignored. The Vulkan and parity-trace all-targets check, Rustfmt, and the nine-format converter fixture passed. Cargo retained the same nine binary targets. The new model uses shared linear, attention, activation and reduction operators without editing their implementations. The only existing code paths changed are model registration and mode dispatch.
+The reviewed macOS arm64 build passed 1,867 library tests with 129 ignored. The Vulkan and parity-trace all-targets check, Rustfmt, and the nine-format converter fixture passed. Cargo retained the same nine binary targets. The new model uses shared linear, attention, activation and reduction operators without editing their implementations. The only existing code paths changed are model registration and mode dispatch.
