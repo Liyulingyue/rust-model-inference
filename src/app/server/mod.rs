@@ -4,6 +4,7 @@ mod audio_speech;
 mod auk;
 mod decision;
 mod diffusion;
+mod encoding;
 mod forecast;
 mod geometry;
 mod image_generation;
@@ -1053,9 +1054,8 @@ async fn speech(
                     }
                 }
             } else if voice.starts_with("data:") {
-                let payload = voice.splitn(2, ',').nth(1).unwrap_or("");
-                match base64::engine::general_purpose::STANDARD.decode(payload) {
-                    Ok(bytes) => Some(bytes),
+                match encoding::decode_data_url(voice) {
+                    Ok(decoded) => Some(decoded.bytes),
                     Err(error) => {
                         return (
                             StatusCode::BAD_REQUEST,

@@ -24,9 +24,11 @@
 //! }
 //! ```
 //!
-//! `image` accepts a `data:` URL or bare base64. Remote URLs are refused: the
-//! upstream pipeline is a local page reader, and fetching a caller-supplied URL
-//! server-side would make the endpoint a request forwarder.
+//! `image` accepts a `data:` URL or bare base64 (decoded by
+//! `server/encoding.rs`, shared with the other image-carrying endpoints).
+//! Remote URLs are refused: the upstream pipeline is a local page reader, and
+//! fetching a caller-supplied URL server-side would make the endpoint a
+//! request forwarder.
 
 use axum::extract::State;
 use axum::response::IntoResponse;
@@ -35,7 +37,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use std::sync::Arc;
 
-use super::api::base64_decode;
+use super::encoding::decode_data_url;
 use super::{AppState, Backend};
 use crate::models::ocria::OptionsOverride;
 
@@ -54,27 +56,6 @@ pub struct OcrRequest {
 #[derive(Serialize)]
 struct OcrError {
     error: String,
-}
-
-/// Decodes a `data:` URL or bare base64 page image.
-fn decode_page(image: &str) -> Result<Vec<u8>, String> {
-    if image.starts_with("http://") || image.starts_with("https://") {
-        return Err("remote image URLs are not supported; send a base64 data URL".into());
-    }
-    match image.strip_prefix("data:") {
-        Some(rest) => {
-            let (header, body) = rest
-                .split_once(',')
-                .ok_or("malformed data URL: missing comma")?;
-            if !header.contains(";base64") {
-                return Err(
-                    "only base64 data URLs are supported (data:<mime>;base64,<data>)".into(),
-                );
-            }
-            base64_decode(body)
-        }
-        None => base64_decode(image),
-    }
 }
 
 pub async fn ocr(
@@ -102,8 +83,8 @@ pub async fn ocr(
         )
             .into_response();
     };
-    let bytes = match decode_page(&request.image) {
-        Ok(bytes) => bytes,
+    let bytes = match decode_data_url(&request.image) {
+        Ok(decoded) => decoded.bytes,
         Err(error) => {
             return (
                 axum::http::StatusCode::BAD_REQUEST,
