@@ -1,8 +1,10 @@
 //! Explicit component offload. Layout, pointwise functions and sampling stay on the host.
+use crate::compute::linear::{LinearBinding, LinearMode};
 use crate::{compute::ComputePolicy, core::thread_pool::ComputePool, ops::nn::Linear};
 
 pub(super) struct Execution {
     policy: ComputePolicy,
+    weight_only_projections: bool,
     #[cfg(feature = "vulkan")]
     gpu: std::sync::Mutex<Option<super::device::Device>>,
 }
@@ -66,6 +68,7 @@ impl Execution {
     pub fn cpu() -> Self {
         Self {
             policy: ComputePolicy::Cpu,
+            weight_only_projections: false,
             #[cfg(feature = "vulkan")]
             gpu: std::sync::Mutex::new(None),
         }
@@ -83,9 +86,15 @@ impl Execution {
         .map(super::device::Device::new);
         Ok(Self {
             policy,
+            weight_only_projections: false,
             #[cfg(feature = "vulkan")]
             gpu: std::sync::Mutex::new(gpu),
         })
+    }
+
+    pub(super) fn with_weight_only_projections(mut self) -> Self {
+        self.weight_only_projections = true;
+        self
     }
 
     #[cfg(feature = "vulkan")]
@@ -123,15 +132,15 @@ impl Execution {
 
     pub fn project(
         &self,
-        weight: &crate::ops::kernel::Weight<'_>,
+        binding: LinearBinding<'_, '_>,
         input: &[f32],
         rows: usize,
     ) -> Result<Option<Vec<f32>>, String> {
         #[cfg(feature = "vulkan")]
-        return self.run("sophon_projection", |gpu| gpu.project(weight, input, rows));
+        return self.run("sophon_projection", |gpu| gpu.project(binding, input, rows));
         #[cfg(not(feature = "vulkan"))]
         {
-            let _ = (weight, input, rows, self.policy);
+            let _ = (binding, input, rows, self.policy);
             Ok(None)
         }
     }
@@ -143,19 +152,66 @@ impl Execution {
         input: &[f32],
         rows: usize,
     ) -> Result<Vec<f32>, String> {
-        if let Some(mut output) = self.project(linear.binding().weight, input, rows)? {
-            if let Some(bias) = linear.bias() {
-                for row in output.chunks_exact_mut(linear.n_out()) {
-                    for (v, b) in row.iter_mut().zip(bias) {
-                        *v += b;
-                    }
+        let mut binding = linear.binding();
+        if self.weight_only_projections {
+            binding = LinearBinding::weight_only(binding.weight);
+        }
+        let mut output = match self.project(binding, input, rows)? {
+            Some(output) => output,
+            None if binding.mode == LinearMode::WeightOnly => {
+                use crate::ops::nn::checked_len;
+                if input.len() != checked_len("Sophon projection input", &[rows, linear.n_in()])? {
+                    return Err("invalid Sophon projection input shape".into());
+                }
+                let mut output =
+                    vec![0.0; checked_len("Sophon projection output", &[rows, linear.n_out()])?];
+                binding.weight.matmul_weight_only(input, &mut output, pool);
+                output
+            }
+            None => {
+                let _scope = ComputePolicy::Cpu.cpu_scope();
+                return linear.forward(pool, input, rows);
+            }
+        };
+        if let Some(bias) = linear.bias() {
+            for row in output.chunks_exact_mut(linear.n_out()) {
+                for (v, b) in row.iter_mut().zip(bias) {
+                    *v += b;
                 }
             }
-            return Ok(output);
         }
-        let _scope = ComputePolicy::Cpu.cpu_scope();
-        linear.forward(pool, input, rows)
+        Ok(output)
     }
+}
+
+#[cfg(test)]
+fn check_weight_only_projection(execution: Execution) {
+    use crate::ops::kernel::{QuantizedTensor, Weight};
+
+    let mut block = [0u8; 34];
+    block[..2].copy_from_slice(&crate::ops::f32_to_f16(1.0).to_le_bytes());
+    block[2] = 3;
+    let weight = Weight::from_quantized(QuantizedTensor::from_bytes(
+        &block,
+        crate::GGMLType::Q8_0,
+        32,
+        1,
+    ));
+    let linear = Linear::from_weight(weight, Some(vec![0.25])).unwrap();
+    let mut row = [0.0; 32];
+    row[0] = 0.002;
+    row[31] = 8.0;
+    let output = execution
+        .with_weight_only_projections()
+        .linear(&linear, &ComputePool::new(2), &row.repeat(33), 33)
+        .unwrap();
+    assert_eq!(output.len(), 33);
+    assert!(output.iter().all(|value| (value - 0.256).abs() < 1e-6));
+}
+
+#[test]
+fn packed_flow_projection_keeps_f32_activations_on_cpu() {
+    check_weight_only_projection(Execution::cpu());
 }
 
 #[cfg(all(test, feature = "vulkan"))]
@@ -165,9 +221,16 @@ mod tests {
     use crate::ops::kernel::{QuantizedTensor, Weight};
 
     #[test]
+    #[ignore = "requires a hardware Vulkan device"]
+    fn packed_flow_projection_keeps_f32_activations_on_vulkan() {
+        check_weight_only_projection(Execution::new(ComputePolicy::Vulkan).unwrap());
+    }
+
+    #[test]
     fn strict_unavailable_device_cannot_fall_back() {
         let strict = Execution {
             policy: ComputePolicy::Vulkan,
+            weight_only_projections: false,
             gpu: std::sync::Mutex::new(None),
         };
         assert!(strict.run("test", |_| Ok(vec![1.0])).is_err());
@@ -218,7 +281,7 @@ mod tests {
             .collect();
         for rows in [1, 32, 65, 3] {
             let actual = gpu
-                .project(weight, &input[..rows * 128], rows)
+                .project(linear.binding(), &input[..rows * 128], rows)
                 .unwrap()
                 .unwrap();
             let mut expected = vec![0.0; rows * 7];

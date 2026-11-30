@@ -1,4 +1,4 @@
-use crate::ops::kernel::Weight;
+use crate::compute::linear::{LinearBinding, LinearMode};
 use crate::vulkan::ops::{
     ArenaRegion, BatchedLinearRuntime, GpuMatmulMode, GpuMatmulSpec, GpuWeightFormat, Qwen3Ops,
     TokenCommands,
@@ -22,10 +22,11 @@ impl Device {
 
     pub fn project(
         &mut self,
-        weight: &Weight<'_>,
+        binding: LinearBinding<'_, '_>,
         input: &[f32],
         rows: usize,
     ) -> Result<Vec<f32>, String> {
+        let weight = binding.weight;
         if rows == 0
             || weight.n_in.checked_mul(rows) != Some(input.len())
             || input.iter().any(|v| !v.is_finite())
@@ -33,7 +34,9 @@ impl Device {
             return Err("invalid Sophon projection input".into());
         }
         let mut spec = GpuMatmulSpec::prepared(weight).map_err(|e| e.to_string())?;
-        if spec.format == GpuWeightFormat::F32 {
+        if binding.mode == LinearMode::WeightOnly {
+            spec.mode = GpuMatmulMode::WeightOnly;
+        } else if spec.format == GpuWeightFormat::F32 {
             // HiFT amplifies the F32 tiled reduction's cancellation error.
             spec.mode = GpuMatmulMode::Dot;
         }

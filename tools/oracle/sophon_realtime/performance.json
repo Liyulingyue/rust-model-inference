@@ -3,6 +3,14 @@
   "date": "2026-11-11",
   "host": "authorized remote Linux x86_64 EPYC 9334; container about 16 CPU cores / 55 GiB RAM; AMD gfx1100 visible",
   "profile": "release-fast",
+  "m3_max_flow_activation_2026_11_30": {
+    "host": "Apple M3 Max / MoltenVK",
+    "threads": 4,
+    "scope": "12 Flow frames and a separate 8-frame HiFT input, nine weight formats",
+    "rust_timing": "Component wall time including load and trace",
+    "reference_timing": "Independent same-GGUF PyTorch forward after load",
+    "evidence": "flow-activation-results.json"
+  },
   "runs": [
     {
       "component": "thinker",

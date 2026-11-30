@@ -208,7 +208,11 @@ impl<'a> Linear<'a> {
         let rows = input.len() / weight.n_in;
         #[cfg(feature = "parity-trace")]
         self.trace("input", &[rows, weight.n_in], input);
-        let mut output = if let Some(output) = execution.project(weight, input, rows)? {
+        let binding = crate::compute::linear::LinearBinding {
+            weight,
+            mode: crate::compute::linear::LinearMode::Prepared,
+        };
+        let mut output = if let Some(output) = execution.project(binding, input, rows)? {
             output
         } else {
             let _scope = crate::compute::ComputePolicy::Cpu.cpu_scope();

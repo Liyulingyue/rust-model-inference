@@ -80,7 +80,7 @@ impl<'a> Flow<'a> {
         compute: crate::compute::ComputePolicy,
     ) -> Result<Self, String> {
         let mut model = Self::load(source)?;
-        model.execution = Execution::new(compute)?;
+        model.execution = Execution::new(compute)?.with_weight_only_projections();
         Ok(model)
     }
 
@@ -146,7 +146,8 @@ impl<'a> Flow<'a> {
             return Err("Sophon flow requires all left chunks".into());
         }
         Ok(Self {
-            execution: Execution::cpu(),
+            // Activation quantization amplifies projection differences through the Euler steps.
+            execution: Execution::cpu().with_weight_only_projections(),
             embedding: load_linear(source, "input_embedding", MEL, VOCAB, false)?,
             speaker: load_linear(source, "spk_embed_affine_layer", 192, MEL, true)?,
             lookahead1: Conv::load(source, "pre_lookahead_layer.conv1", MEL, DIM, 4, 1)?,

@@ -68,6 +68,7 @@ Replacement host 31344 passes real CPU single, block-choice and default multi-se
 
 - [audio-results.json](audio-results.json): fourteen F32/BF16 boundary cases, explicit F16/runtime-QDQ comparison, and retained six-format quantized failures.
 - [talker.md](talker.md) and [precision-results.json](precision-results.json): exact tokenizer/schedule checks, 29 independent precision jobs, export/runtime separation and extended F32 fixtures.
+- [flow-activation-results.json](flow-activation-results.json): nine formats across CPU, Auto and strict Vulkan for short Flow/HiFT component comparisons.
 - [thinker-results.json](thinker-results.json): eight-step thinker metrics and subsequent format results.
 - [entrypoint-results.json](entrypoint-results.json): artifact-bound CPU text/image/JEV, mixed-format audio/S2S, F32 TTS and strict device failures.
 - [performance.json](performance.json): same-host validation timings and paging/profile limitations.
@@ -104,4 +105,4 @@ RUST_GPU_MIN_OUTPUTS=0 cargo test --locked --profile release-fast \
   projection_session_preserves_qkv_bias_and_f32_kv_across_decode -- --ignored
 ```
 
-For real components, set `RMI_SOPHON_COMPUTE=cpu|auto|vulkan` and the existing `RMI_SOPHON_AUDIO`, `RMI_SOPHON_TALKER`, `RMI_SOPHON_FLOW`, `RMI_SOPHON_HIFT`, `RMI_SOPHON_WAV` and `RMI_SOPHON_CODE2WAV_INPUT` paths; run `real_audio_checkpoints`, `real_talker_checkpoints` or `real_code2wav_checkpoints` with `parity-trace`, then use their matching precision Oracle commands above. F16 Flow requires the existing `--activation f32` reference mode. A full CPU speech trace filtered to `sophon.flow.mel,sophon.hift.source,sophon.hift.spectrum,sophon.hift.waveform` can be replayed by `real_hift_device_replays_identical_inputs` using `RMI_SOPHON_HIFT_TRACE` and `RMI_SOPHON_HIFT`.
+For real components, set `RMI_SOPHON_COMPUTE=cpu|auto|vulkan` and the existing `RMI_SOPHON_AUDIO`, `RMI_SOPHON_TALKER`, `RMI_SOPHON_FLOW`, `RMI_SOPHON_HIFT`, `RMI_SOPHON_WAV` and `RMI_SOPHON_CODE2WAV_INPUT` paths; run `real_audio_checkpoints`, `real_talker_checkpoints` or `real_code2wav_checkpoints` with `parity-trace`, then use their matching precision Oracle commands above. Use `--activation f32` for F16 and block-quantized Flow. A full CPU speech trace filtered to `sophon.flow.mel,sophon.hift.source,sophon.hift.spectrum,sophon.hift.waveform` can be replayed by `real_hift_device_replays_identical_inputs` using `RMI_SOPHON_HIFT_TRACE` and `RMI_SOPHON_HIFT`.
