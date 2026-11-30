@@ -10,7 +10,11 @@ The oracle's first Conv2d was identical to a BF16 convolution followed by the bi
 
 Matching the convolution epilogue reduced the Vulkan encoder error to `0.04125`. A probe on the same GroupNorm inputs found `0.00285–0.00304` relative RMSE when the statistics stayed in F32. The BF16 encoder stores the group mean and inverse standard deviation in BF16 before applying the affine transform. A dtype hook confirmed that decoder GroupNorm and SiLU produce F32 under autocast and the decoder convolutions produce BF16. The reviewed implementation preserves these cast points.
 
+After both fixes, the Vulkan ×2 encoder stage 0 relative RMSE was `0.00305125` and the encoded latent was `0.01689068`, passing the `0.025` gate. CPU stage 0 relative RMSE was `0.00061183`. These are full-array comparisons against the released BF16 oracle. The target closed SSH before key exchange while the reviewed jobs were running, so their final stage results could not yet be retrieved.
+
 The pre-GroupNorm-fix Q8_0 Auto HTTP smoke returned a 314 × 226 PNG at `53.55 dB` against the same-weight reference. It also returned 400 for an unsupported factor and a file URI, 422 for an unknown option, and 404 on the text-to-image route. These results establish the transport and output shape for that build.
+
+The release Q8_0 oracle itself differed from the BF16 oracle by `55.96 dB` PSNR with max absolute error 4 at ×2. This measures the effect of changing weight storage. The implementation comparison uses the release Q8_0 oracle.
 
 ## Artifact contract
 
@@ -22,8 +26,8 @@ CPU, Auto, and strict Vulkan are implemented for the format rows below. All rows
 
 | Transformer | CPU CLI / HTTP | Auto CLI / HTTP | Vulkan CLI / HTTP |
 | --- | --- | --- | --- |
-| Released BF16 safetensors | Pending / Pending | Pending / Pending | Pending / Pending |
-| Released Q8_0 GGUF | Pending / Pending | Pending / Pending | Pending / Pending |
+| Released BF16 safetensors | Stage 0 compared / Pending | Pending / Pending | VAE encode gate passed / Pending |
+| Released Q8_0 GGUF | Pending / Pending | Pending / Prior build PNG passed | Pending / Pending |
 | Converted F32 GGUF | Pending / Pending | Pending / Pending | Pending / Pending |
 | Converted F16 GGUF | Pending / Pending | Pending / Pending | Pending / Pending |
 | Converted BF16 GGUF | Pending / Pending | Pending / Pending | Pending / Pending |
@@ -33,6 +37,8 @@ CPU, Auto, and strict Vulkan are implemented for the format rows below. All rows
 | Converted Q4_K GGUF | Pending / Pending | Pending / Pending | Pending / Pending |
 | Converted Q5_K GGUF | Pending / Pending | Pending / Pending | Pending / Pending |
 | Converted Q6_K GGUF | Pending / Pending | Pending / Pending | Pending / Pending |
+
+Full F32, F16, BF16, Q8_0, Q4_0 and Q4_1 exports finished on the target. Q4_K was still exporting at the last successful observation. The nine-format unit fixture covers the format selection and preserves the unquantized modulation payload. The [performance log](performance.json) contains same-host reference and calibration timings.
 
 ## Engineering checks
 

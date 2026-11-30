@@ -1,0 +1,21 @@
+{
+  "date": "2026-11-30",
+  "host": {
+    "os": "Linux x86_64",
+    "cpu": "AMD EPYC 9334",
+    "vulkan": "AMD Radeon Graphics (RADV NAVI31), Mesa 25.2.8",
+    "pytorch": "2.10.0+rocm7.2.4.git3d3aa833"
+  },
+  "conditions": "Shared validation host. Reference timings measure inference including checkpoint dumps and exclude model load. Native CLI wall time includes load and PNG writing. HTTP measures the request after startup.",
+  "official_reference": [
+    {"weights": "BF16", "factor": 1, "tiles": 1, "seconds": 4.7799},
+    {"weights": "BF16", "factor": 2, "tiles": 1, "seconds": 298.9172},
+    {"weights": "BF16", "factor": 4, "tiles": 2, "seconds": 14.4935},
+    {"weights": "Q8_0", "factor": 2, "tiles": 1, "seconds": 16.9320}
+  ],
+  "native_calibration_before_groupnorm_fix": [
+    {"weights": "BF16", "factor": 2, "entry": "CLI", "backend": "Vulkan", "threads": 8, "seconds": 906.60},
+    {"weights": "Q8_0", "factor": 2, "entry": "HTTP", "backend": "Auto (Vulkan and CPU)", "threads": 8, "seconds": 596.8449}
+  ],
+  "note": "Before the GroupNorm fix, the BF16 Vulkan run recorded 12,449 device submissions and about 146 GB of host writes. The portable backend transfers intermediate activations between dispatches, including VAE convolution patches. Final CPU and Vulkan throughput remained pending at the last successful SSH read."
+}

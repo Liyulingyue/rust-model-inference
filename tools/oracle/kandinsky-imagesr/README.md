@@ -9,6 +9,8 @@ Use the ModelScope Diffusers snapshot at revision `23a9c52e046dfe495a61b5f6807a5
 | Official Q8_0 GGUF | 4,243,504,000 | `4e56a9da4e37f0114283d2a62bdcf240a7047a3e2252d9fd73568b8f4aff5ac7` |
 | Reference wheel | 21,024 | `a2612f105f81d3eda5b1b1de3550bc2862e07a51309a6ab9e2043339757eb18d` |
 
+Download on the target machine from the ModelScope URL pattern `https://modelscope.cn/models/kandinskylab/<repo>/resolve/<revision>/<file>`. Keep `model_index.json`, `transformer/config.json`, `vae/config.json`, and both `diffusion_pytorch_model.safetensors` files in the snapshot layout. Run `curl --fail --location --continue-at - --output <destination>.part <url>` to resume a partial download, then verify its hash before renaming it. If only the workstation can reach ModelScope, pipe `curl --fail --location <url>` into `ssh … 'cat > <destination>.part'` with pipefail enabled, then verify the hash on the target. The transformer and reference use the MIT license, and the bundled VAE is the Apache-2.0 FLUX.1-schnell VAE.
+
 The fixed contract has a 16-channel FLUX VAE, 4096 DiT tokens per tile, 50 visual blocks of width 2560 and 20 heads of width 128. There is no tokenizer, KV cache, or scoring interface. The first projection reads patches in spatial-major order and the last emits them in channel-major order. The model uses the VAE posterior mode, latent scale 0.3611, and a single `latent - t * prediction` step with baked text conditioning. Output pixels are truncated only after the overlapped tiles have been blended.
 
 ### Acceptance gates

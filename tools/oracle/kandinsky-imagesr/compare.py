@@ -18,10 +18,18 @@ PSNR_LIMIT = 32.0
 
 
 def metrics(actual, expected):
-    delta = actual.astype(np.float64) - expected.astype(np.float64)
-    rmse = float(np.sqrt(np.mean(delta**2)))
-    rms = float(np.sqrt(np.mean(np.square(expected, dtype=np.float64))))
-    return float(np.max(np.abs(delta))), rmse, rmse / max(1e-12, rms)
+    actual, expected = actual.ravel(), expected.ravel()
+    peak = error = scale = 0.0
+    for start in range(0, actual.size, 1 << 20):
+        end = start + (1 << 20)
+        oracle = expected[start:end].astype(np.float64)
+        delta = actual[start:end] - oracle
+        peak = max(peak, float(np.abs(delta).max()))
+        error += float(np.square(delta).sum())
+        scale += float(np.square(oracle).sum())
+    rmse = math.sqrt(error / actual.size)
+    rms = math.sqrt(scale / actual.size)
+    return peak, rmse, rmse / max(1e-12, rms)
 
 
 def overlap_pixels(length):
@@ -69,8 +77,8 @@ def main():
             if not expected.is_file():
                 continue
             actual = args.trace.with_name(Path(record["binary_path"]).name)
-            v = np.fromfile(actual, dtype="<f4")
-            ref = np.fromfile(expected, dtype="<f4")
+            v = np.memmap(actual, dtype="<f4", mode="r")
+            ref = np.memmap(expected, dtype="<f4", mode="r")
             if v.size != ref.size or not np.isfinite(v).all() or not np.isfinite(ref).all():
                 raise SystemExit(f"Invalid shape or non-finite value in {actual}")
             peak, rms, rel = metrics(v, ref)
