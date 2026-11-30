@@ -1021,15 +1021,17 @@ fn main() {
         }
     }
 
-    if arch == "mage_vl" && !options.jev {
-        if video.is_some()
-            || audio.is_some()
-            || prompt.is_empty()
-            || options.embedding
-            || options.bench
-            || options.profile
-            || options.dump_logits
-            || options.chat_template.is_some()
+    let sophon_image = sophon && image.is_some() && video.is_none() && !options.embedding;
+    if !options.jev && (arch == "mage_vl" || sophon_image) {
+        if arch == "mage_vl"
+            && (video.is_some()
+                || audio.is_some()
+                || prompt.is_empty()
+                || options.embedding
+                || options.bench
+                || options.profile
+                || options.dump_logits
+                || options.chat_template.is_some())
         {
             app::run_or_exit(Err("Mage-VL-Cowork requires --prompt with text/image generation; video, audio, embedding, bench/profile, dump-logits and built-in template presets are unsupported".into()));
             return;

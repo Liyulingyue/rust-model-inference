@@ -1741,6 +1741,160 @@
         }
       }
     },
-    "local_artifacts": "target/sophon-32844/q4-1-reference"
+    "local_artifacts": "target/sophon-32844/q4-1-reference",
+    "same_input_head_diagnostic": {
+      "host": "Apple M3 Max",
+      "policy": "cpu",
+      "binary_sha256": "436b57cf612827e8c5435f7ac70efcbcbeaf79fac8739c7967c3e2767b5f5924",
+      "source_base_commit": "567ec935d5eadb7479b2e265400bdae23a9e7339",
+      "speech_head_tokens": [
+        4400,
+        4481
+      ],
+      "checkpoints_by_step": {
+        "0": {
+          "model.input_embed": {
+            "max_abs": 0.0,
+            "rmse": 0.0,
+            "relative_rmse": 0.0,
+            "cosine": 1.0
+          },
+          "attn_norm-0": {
+            "max_abs": 2.384185791015625e-07,
+            "rmse": 1.5304121902593162e-08,
+            "relative_rmse": 1.4018820475520744e-07,
+            "cosine": 0.999999999999999
+          },
+          "Qcur_raw-0": {
+            "max_abs": 3.814697265625e-05,
+            "rmse": 4.032955041782089e-06,
+            "relative_rmse": 5.744060024853806e-07,
+            "cosine": 0.9999999999998428
+          },
+          "Kcur_raw-0": {
+            "max_abs": 0.0001068115234375,
+            "rmse": 1.885993839571108e-05,
+            "relative_rmse": 7.510193329125815e-07,
+            "cosine": 0.9999999999997472
+          },
+          "kqv_out-0": {
+            "max_abs": 2.847053110599518e-06,
+            "rmse": 2.692073001705098e-07,
+            "relative_rmse": 1.3322859191845148e-05,
+            "cosine": 0.9999999999131595
+          },
+          "ffn_out-0": {
+            "max_abs": 0.009016036987304688,
+            "rmse": 0.0011222120833812496,
+            "relative_rmse": 0.0009737559787547745,
+            "cosine": 0.9999995564770973
+          },
+          "result_norm": {
+            "max_abs": 0.045119404792785645,
+            "rmse": 0.012575852782514227,
+            "relative_rmse": 0.004809639099000312,
+            "cosine": 0.9999885346278041
+          },
+          "same_hidden_head_projection": {
+            "metrics": {
+              "max_abs": 2.86102294921875e-06,
+              "rmse": 3.578267371095932e-07,
+              "relative_rmse": 1.3386109873317747e-07,
+              "cosine": 0.9999999999999911
+            },
+            "rust": [
+              -0.045867711305618286,
+              1.8107507228851318
+            ],
+            "same_input_reference": [
+              -0.04586753621697426,
+              1.8107500076293945
+            ],
+            "independent_reference": [
+              -0.051973894238471985,
+              1.8278892040252686
+            ]
+          }
+        },
+        "12": {
+          "model.input_embed": {
+            "max_abs": 0.0,
+            "rmse": 0.0,
+            "relative_rmse": 0.0,
+            "cosine": 1.0
+          },
+          "attn_norm-0": {
+            "max_abs": 0.0,
+            "rmse": 0.0,
+            "relative_rmse": 0.0,
+            "cosine": 0.9999999999999999
+          },
+          "Qcur_raw-0": {
+            "max_abs": 1.9073486328125e-06,
+            "rmse": 2.0832928366220134e-07,
+            "relative_rmse": 2.9697517146754755e-08,
+            "cosine": 0.9999999999999996
+          },
+          "Kcur_raw-0": {
+            "max_abs": 7.62939453125e-06,
+            "rmse": 1.0259732471948708e-06,
+            "relative_rmse": 4.1014929582857335e-08,
+            "cosine": 0.9999999999999994
+          },
+          "kqv_out-0": {
+            "max_abs": 1.7932616174221039e-06,
+            "rmse": 2.68384614343547e-07,
+            "relative_rmse": 1.5084589504506514e-05,
+            "cosine": 0.9999999998863823
+          },
+          "ffn_out-0": {
+            "max_abs": 2.980232238769531e-07,
+            "rmse": 5.4497175238379875e-08,
+            "relative_rmse": 2.0238846162238788e-07,
+            "cosine": 0.9999999999999799
+          },
+          "result_norm": {
+            "max_abs": 0.2063736915588379,
+            "rmse": 0.06313252449048458,
+            "relative_rmse": 0.026056494108198637,
+            "cosine": 0.9997206867833771
+          },
+          "same_hidden_head_projection": {
+            "metrics": {
+              "max_abs": 3.814697265625e-06,
+              "rmse": 5.135191194719859e-07,
+              "relative_rmse": 1.0850150779448706e-07,
+              "cosine": 0.9999999999999947
+            },
+            "rust": [
+              24.40272331237793,
+              24.37751579284668
+            ],
+            "same_input_reference": [
+              24.40272331237793,
+              24.377517700195312
+            ],
+            "independent_reference": [
+              24.25961685180664,
+              24.270719528198242
+            ]
+          }
+        }
+      },
+      "first_prefill_o_projection": {
+        "activation_code_mismatches_per_row": [
+          0,
+          1,
+          0,
+          0,
+          1,
+          0,
+          0,
+          0
+        ],
+        "ffn_output_rrmse_after_reusing_rust_attention_input": 8.052698268010971e-07
+      },
+      "local_artifacts": "target/sophon-32844/q4-1-reference/diagnostic"
+    }
   }
 }

@@ -39,6 +39,8 @@ For a Rust `parity-trace`, pass `--rust-trace target/sophon/cpu.jsonl`. Prompt I
 
 For the single-image fixture, pass `--vision-result target/sophon/vision-oracle/result.json --reference-execution full-prefix --prompt 'Describe this image in one short sentence.'` along with the Thinker GGUF and its Rust trace. The argument takes the passed vision oracle's report and its adjacent F32 sidecars. The Thinker comparison checks the hashes of the projected image and every DeepStack plane, renders the multimodal prompt with the official tokenizer, and obtains the three rotary axes from Transformers.
 
+For the F32-KV image entrypoint comparison, trace the CLI with `--image red.png --compute cpu --kv-cache f32 --max-context 256 --prefill-batch-size 64 --max-tokens 3 --temperature 0 --threads 4`. Use the same prompt and pass `--kv f32 --activation weight-only --precision q4_0 --steps 3 --threads 4` to the oracle. [CLI and HTTP results](entrypoint-results.json)
+
 ## Independent F32 vision oracle
 
 The converter now writes the generic boolean `clip.vision.preserve_f32=true`, so the shared encoder's existing lossless path retains F32 linear weights and activations. The historical `mmproj-F32.gguf` stored F32 but used Q8-prepacked weights and dynamic Q8 inputs for aligned linears, with F32 fallback for the 4304-wide FFN-down input. Its CLI/HTTP image passes remain historical functional evidence. Missing/false metadata retains that default path; the existing WeVisOne behavior is preserved.

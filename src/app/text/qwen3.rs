@@ -32,6 +32,7 @@ pub fn run_chat_runtime(
     let template = jinja
         .resolve(&|k| options.source.metadata(k).cloned())?
         .ok_or("image model requires a chat template")?;
+    let sophon = crate::models::sophon_realtime::is_thinker(options.source.as_ref());
     let ids = crate::prompt::jinja::render_tokens(
         options.tokenizer.as_ref(),
         &template,
@@ -44,8 +45,17 @@ pub fn run_chat_runtime(
             },
         }],
         true,
-        Some(true),
+        Some(!sophon),
     )?;
+    if sophon && image.is_some() {
+        let marker = options
+            .tokenizer
+            .special_token_id("image_pad")
+            .ok_or("Required token missing: <|image_pad|>")?;
+        if ids.iter().filter(|&&id| id == marker).count() != 1 {
+            return Err("Chat template must emit one image placeholder per attached image".into());
+        }
+    }
     let arch = crate::app::arch_of(options.source.as_ref());
     let mut request = crate::ops::generation_runtime::GenerationRequest::new(ids, max_tokens);
     if let Some(image) = image {

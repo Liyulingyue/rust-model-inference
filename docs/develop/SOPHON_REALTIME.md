@@ -115,3 +115,5 @@ F16 Flow 显式保留 F32 激活/累加，修复了先前最后一步 velocity r
 音频编码器和 projector 的 F16 与打包投影保留 F32 激活。在同一短音频输入上，九档 GGUF 各跑 CPU、Auto 和严格 Vulkan，共 27 组通过 mel、encoder 和 projector 的原数值门槛。Auto 和严格 Vulkan 每组执行 246 次设备投影。[音频验证](../../tools/oracle/sophon_realtime/audio-results.json)
 
 Q4_0 thinker 配 F16 KV 和 lossless F32 视觉组件的图像聊天已通过 CPU、Auto 和严格 Vulkan 验证。CLI、HTTP 非流式和 SSE 输出一致，各策略内的单项与分组 JEV 概率也一致。CPU 下两条入口的 82 个 prompt token ID 与 Transformers 参考完全一致。[图像入口验证](../../tools/oracle/sophon_realtime/validation.md#2026-12-01-image-chat-template-and-http-preflight)
+
+图像 CLI 与 HTTP 共用推理时的 KV 和上下文限制。Q4_0 图像请求使用 F32 KV 时，CPU 和 Auto 均走 CPU 解码，三步 logits 与独立参考的最大 rRMSE 为 `2.56e-5`。严格 Vulkan 要求 F16 KV。[F32 KV 图像验证](../../tools/oracle/sophon_realtime/validation.md#2026-12-01-q4_0-image-cli-context-and-f32-kv)

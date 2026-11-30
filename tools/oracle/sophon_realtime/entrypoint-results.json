@@ -3636,5 +3636,230 @@
       }
     ],
     "local_artifacts": "target/sophon-32844/text-f32-kv"
+  },
+  "q4_0_image_f32_kv_entrypoints": {
+    "source_base_commit": "567ec935d5eadb7479b2e265400bdae23a9e7339",
+    "production_patch_sha256": "8298f11500f08f0c84483421d5be38bd957eb9d58c14d1a4994fa60d07a704a8",
+    "binary_sha256": {
+      "rust-model-inference": "436b57cf612827e8c5435f7ac70efcbcbeaf79fac8739c7967c3e2767b5f5924",
+      "rust-model-server": "18d56f432cdf937cc526dab4183981e44157d2f63cbaebf55c97283ed055ca8f"
+    },
+    "host": "Apple M3 Max / MoltenVK",
+    "profile": "release-fast / vulkan,parity-trace / 4 threads",
+    "thinker_gguf_sha256": "7149d9db0dc60aaecdf41152f8b882e7a4f72af1ee8d575486e45f7fae7b4bac",
+    "vision_gguf_sha256": "38c73644e80b490e5d2ab1669cb0202d97f570f14f9bd8d70166145f411400a0",
+    "input_image_sha256": "becf0cf30d6978325d9ccdea315923e2dbbf7e591c2857b92b5f82e41957bb98",
+    "request": {
+      "prompt": "<|im_start|>user\n<|vision_start|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|image_pad|><|vision_end|>Describe this image in one short sentence.<|im_end|>\n<|im_start|>assistant\n",
+      "temperature": 0,
+      "max_tokens": 3,
+      "max_context": 256,
+      "prefill_batch_size": 64
+    },
+    "reference": {
+      "torch": "2.9.1",
+      "transformers": "4.57.6",
+      "transformers_source_sha256": "dd63ed3b124232735b3dca1bfa28f9d6b0d3f7182afcb75dde8f3e724b2b22da",
+      "kv": "f32",
+      "reference_execution": "full-prefix",
+      "reference_forward_seconds": 50.381237083995074,
+      "source_config_sha256": "b48dc9247bf75aa54ba2af1109ae9e2e5414db54ce0331dba8169ccd6f4405ba",
+      "gate": {
+        "maximum_relative_rmse": 0.03,
+        "minimum_cosine": 0.999
+      },
+      "records": [
+        {
+          "step": 0,
+          "greedy_id": 32,
+          "greedy_margin": 0.362823486328125,
+          "seconds": null,
+          "rust_metrics": {
+            "max_abs": 0.00025177001953125,
+            "rmse": 3.8455336963339254e-05,
+            "relative_rmse": 6.038480690366204e-06,
+            "cosine": 0.9999999999839191
+          },
+          "rust_greedy_id": 32,
+          "numerical_gate_pass": true,
+          "greedy_match": true
+        },
+        {
+          "step": 1,
+          "greedy_id": 6437,
+          "greedy_margin": 5.761232376098633,
+          "seconds": null,
+          "rust_metrics": {
+            "max_abs": 0.00022792816162109375,
+            "rmse": 4.4737275074455884e-05,
+            "relative_rmse": 1.4746784314033588e-05,
+            "cosine": 0.9999999999032433
+          },
+          "rust_greedy_id": 6437,
+          "numerical_gate_pass": true,
+          "greedy_match": true
+        },
+        {
+          "step": 2,
+          "greedy_id": 11,
+          "greedy_margin": 0.6479644775390625,
+          "seconds": null,
+          "rust_metrics": {
+            "max_abs": 0.0002655982971191406,
+            "rmse": 7.736698925974215e-05,
+            "relative_rmse": 2.5599333605055463e-05,
+            "cosine": 0.9999999997554953
+          },
+          "rust_greedy_id": 11,
+          "numerical_gate_pass": true,
+          "greedy_match": true
+        }
+      ],
+      "vision_result_sha256": "0c8e33d8b40b6344eacd61f0c7e9a40b5624295002e8dfa2c5732c744bff3b63",
+      "parity_pass": true
+    },
+    "rows": [
+      {
+        "policy": "cpu",
+        "backend": "cpu",
+        "kv": "f32",
+        "prompt_tokens": 82,
+        "prompt_matches_transformers": true,
+        "text": "A solid,",
+        "generated_ids": [
+          32,
+          6437,
+          11
+        ],
+        "cli_http_logit_rrmse": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "http_sse": {
+          "text": "A solid,",
+          "done": true
+        },
+        "http_context_error": {
+          "status": 400,
+          "message": "request needs 257 tokens, exceeds context limit 256"
+        },
+        "single_jev": {
+          "choice": "A",
+          "probabilities": {
+            "A": 0.9999736547470093,
+            "B": 2.6383444492239505e-05
+          },
+          "max_abs_cli_http_probability_difference": 0.0
+        },
+        "grouped_jev": {
+          "choice": "A",
+          "probabilities": {
+            "A": 0.9999728202819824,
+            "B": 2.712069544941187e-05
+          },
+          "max_abs_cli_http_probability_difference": 0.0
+        }
+      },
+      {
+        "policy": "auto",
+        "backend": "cpu",
+        "kv": "f32",
+        "prompt_tokens": 82,
+        "prompt_matches_transformers": true,
+        "text": "A solid,",
+        "generated_ids": [
+          32,
+          6437,
+          11
+        ],
+        "cli_http_logit_rrmse": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "http_sse": {
+          "text": "A solid,",
+          "done": true
+        },
+        "http_context_error": {
+          "status": 400,
+          "message": "request needs 257 tokens, exceeds context limit 256"
+        },
+        "single_jev": {
+          "choice": "A",
+          "probabilities": {
+            "A": 0.9999736547470093,
+            "B": 2.6383495423942804e-05
+          },
+          "max_abs_cli_http_probability_difference": 0.0
+        },
+        "grouped_jev": {
+          "choice": "A",
+          "probabilities": {
+            "A": 0.9999728202819824,
+            "B": 2.7120539016323164e-05
+          },
+          "max_abs_cli_http_probability_difference": 0.0
+        }
+      }
+    ],
+    "negative_cli": {
+      "over-context": {
+        "exit": 1,
+        "message": "request needs 85 tokens, exceeds context limit 32"
+      },
+      "strict-f32": {
+        "exit": 1,
+        "message": "requires F16 KV"
+      },
+      "missing-marker": {
+        "exit": 1,
+        "message": "one image placeholder per attached image"
+      }
+    },
+    "strict_vulkan_f32_kv_http": {
+      "exit": 1,
+      "error": "Failed to build model backend: Qwen3 Vulkan currently requires F16 KV"
+    },
+    "strict_vulkan_f16_kv_cli": {
+      "text": "A solid,",
+      "resident_dispatches": 4
+    },
+    "baseline_cli": {
+      "source_commit": "4bb407da0d4c3feef02f07a7fde349fb8966a34d",
+      "exit": 0,
+      "max_context": 32,
+      "kv_cache_requested": "f32",
+      "executed_prompt_rows": 82,
+      "decoder_backend": "Vulkan"
+    },
+    "full_lib": {
+      "passed": 2066,
+      "failed": 9,
+      "ignored": 307,
+      "same_failures_as_baseline": true
+    },
+    "local_artifacts": "target/sophon-32844/image-f32-kv",
+    "jev_request": {
+      "context": "Answer from the image.",
+      "question": "What color is the square?",
+      "options": [
+        "Red",
+        "Blue"
+      ],
+      "group": "color",
+      "mode": "block_choice"
+    },
+    "strict_vulkan_f32_kv_cli_jev": {
+      "single": {
+        "exit": 1,
+        "error": "Inference error: Qwen3 Vulkan currently requires F16 KV"
+      },
+      "grouped": {
+        "exit": 1,
+        "error": "Inference error: Qwen3 Vulkan currently requires F16 KV"
+      }
+    }
   }
 }
