@@ -16,6 +16,10 @@ pub struct HySession<'model> {
     linear: LinearExecutor<'model, 'static>,
     output: LinearExecutor<'model, 'static>,
     experts: Vec<Option<LinearExecutor<'model, 'static>>>,
+    /// The resident device session. `None` when the device is not
+    /// eligible or after a device failure dropped it.
+    #[cfg(feature = "vulkan")]
+    gpu: Option<crate::vulkan::hy::HyVulkanSession>,
 }
 
 impl<'model> HySession<'model> {
@@ -45,19 +49,14 @@ impl<'model> HySession<'model> {
             compute = ComputePolicy::Cpu;
         }
         if compute == ComputePolicy::Vulkan {
-            // `hy_v3` has device kernels for its linear projections only: the
-            // attention loop, KV write/read, RoPE, RMSNorm, the SiLU·mul and
-            // the MoE routing/accumulation all stay on the CPU. Strict Vulkan
-            // therefore means "every projection must be device-resident, and
-            // fail if one is not" — which is exactly what `LinearExecutor`
-            // enforces — not "the whole graph runs on the device". Say so once
-            // instead of rejecting the mode, matching the `vela3` partial-path
-            // wording.
-            eprintln!(
-                "compute requested=Vulkan backend=partial scope=hy_v3_decoder \
-                 offload=linear note=no complete device graph; attention/KV/RoPE/\
-                 RMSNorm/SiLU/MoE-routing stay on CPU"
-            );
+            // Strict Vulkan means the whole decoder graph runs on the
+            // device: every layer — attention, KV, RoPE, RMSNorm, SiLU
+            // and the MoE routing/reduction included — is recorded into
+            // one arena submission, and the host only feeds the embedding
+            // and reads the chunk's last hidden row back. The session
+            // build below enforces the requirement: a device that cannot
+            // take the whole graph fails the session instead of silently
+            // degrading to the old projections-only offload.
         }
         let c = &model.config;
         if capacity == 0 || capacity > c.n_ctx {
@@ -67,6 +66,44 @@ impl<'model> HySession<'model> {
             ));
         }
         let _scope = compute.enter_legacy_scope();
+        // The device session, when strict Vulkan asks for it. `ROWS` is the
+        // largest chunk `forward` can feed it, so the arena is sized once.
+        #[cfg(feature = "vulkan")]
+        let mut gpu = None;
+        #[cfg(feature = "vulkan")]
+        if compute == ComputePolicy::Vulkan {
+            let Some(context) = compute.context().map_err(|e| e.to_string())? else {
+                return Err("strict Vulkan requested but no device context is available".into());
+            };
+            match crate::vulkan::hy::HyVulkanSession::try_new(model, capacity, ROWS, context) {
+                Ok(Some(session)) => {
+                    gpu = Some(session);
+                    eprintln!(
+                        "compute requested=Vulkan backend=Vulkan scope=hy_v3_decoder \
+                         offload=full note=every layer recorded on the device; the \
+                         embedding and the chunk-boundary output projection stay on CPU"
+                    );
+                }
+                // The build printed why; strict Vulkan makes it fatal.
+                Ok(None) => {
+                    return Err(
+                        "hy_v3 decoder is not device-eligible; see the GPU note above".into(),
+                    )
+                }
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        // With the resident session holding every projection, the
+        // `LinearExecutor`s are only the CPU retry path, so they stop
+        // double-booking the device.
+        #[cfg(feature = "vulkan")]
+        let linear_compute = if gpu.is_some() {
+            ComputePolicy::Cpu
+        } else {
+            compute
+        };
+        #[cfg(not(feature = "vulkan"))]
+        let linear_compute = compute;
         let values = c
             .n_layer
             .checked_mul(capacity)
@@ -98,16 +135,16 @@ impl<'model> HySession<'model> {
                     None
                 }
                 HyFfn::Moe(moe) => Some(
-                    LinearExecutor::new(compute, moe.bindings(), 1, model.pool())
+                    LinearExecutor::new(linear_compute, moe.bindings(), 1, model.pool())
                         .map_err(|e| e.to_string())?,
                 ),
             });
         }
-        let linear = LinearExecutor::new(compute, bindings, ROWS, model.pool())
+        let linear = LinearExecutor::new(linear_compute, bindings, ROWS, model.pool())
             .map_err(|e| e.to_string())?;
         // Only the last hidden row reaches the vocabulary projection.
         let output = LinearExecutor::new(
-            compute,
+            linear_compute,
             vec![LinearBinding {
                 weight: &model.output,
                 mode: LinearMode::Prepared,
@@ -130,6 +167,8 @@ impl<'model> HySession<'model> {
             linear,
             output,
             experts,
+            #[cfg(feature = "vulkan")]
+            gpu,
         })
     }
 
@@ -149,6 +188,10 @@ impl<'model> HySession<'model> {
     /// previous request.
     pub fn reset(&mut self) {
         self.kv.seq_len = 0;
+        #[cfg(feature = "vulkan")]
+        if let Some(gpu) = &mut self.gpu {
+            gpu.reset();
+        }
     }
 
     pub fn forward(
@@ -205,6 +248,46 @@ impl<'model> HySession<'model> {
         let c = &self.model.config;
         let nq = c.n_head * c.n_embd_head_k;
         let nkv = c.n_head_kv * c.n_embd_head_k;
+        // The resident device path: every layer in one submission, the
+        // chunk's K/V delta committed into the host shadow cache, the
+        // last hidden row read back for the chunk-boundary output
+        // projection. A failure rewinds the device state and drops the
+        // session; strict Vulkan has no partial retry to fall back to,
+        // so it surfaces the error.
+        #[cfg(feature = "vulkan")]
+        if let Some(gpu) = &mut self.gpu {
+            let base = self.kv.seq_len;
+            let result = (|| {
+                let result = gpu
+                    .forward_chunk(&hidden, base, rows)
+                    .map_err(|e| e.to_string())?;
+                crate::compute::state::commit_kv_cache(
+                    &mut self.kv.cache,
+                    c.n_layer,
+                    self.kv.capacity,
+                    nkv,
+                    base,
+                    base,
+                    rows,
+                    result.k_delta,
+                    result.v_delta,
+                )?;
+                let last = result.hidden.to_vec();
+                gpu.commit_token();
+                Ok::<_, String>(last)
+            })();
+            match result {
+                Ok(last) => {
+                    self.kv.seq_len += rows;
+                    return Ok(last);
+                }
+                Err(error) => {
+                    gpu.abort_token();
+                    self.gpu = None;
+                    return Err(format!("hy_v3 Vulkan chunk at {base} failed: {error}"));
+                }
+            }
+        }
         for (index, layer) in self.model.layers.iter().enumerate() {
             let mut normed = vec![0.0; hidden.len()];
             for (x, y) in hidden
@@ -296,8 +379,9 @@ impl<'model> HySession<'model> {
             }
             ops::vec_add_into(&residual, &mut hidden);
         }
+        let last = hidden[hidden.len() - c.n_embd..].to_vec();
         self.kv.seq_len += rows;
-        Ok(hidden[hidden.len() - c.n_embd..].to_vec())
+        Ok(last)
     }
 
     fn attention(&self, q: &[f32], rows: usize, layer: usize) -> Vec<f32> {

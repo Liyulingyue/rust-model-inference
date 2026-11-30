@@ -14,7 +14,7 @@ mod decoder;
 pub mod moe;
 mod runtime;
 mod text;
-mod weights;
+pub(crate) mod weights;
 
 pub use audio::HyAudioEncoder;
 pub use config::{HyConfig, HyMoeConfig};

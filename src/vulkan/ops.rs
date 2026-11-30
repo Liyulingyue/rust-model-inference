@@ -4490,7 +4490,15 @@ impl<'a> Qwen3Ops<'a> {
         // need more parallelism -- it has plenty of rows -- but it reads the
         // same bytes per byte, so it pays the same latency for the same
         // traffic.
-        if matches!(pipeline, Q4_K_MATMUL | Q5_K_MATMUL) && push.len() == 26 && push[21] == 1 {
+        // `push[22]` gates the swap the same way as the Q8_0 branch below:
+        // the cooperative kernels have no expert words in their push
+        // constant, so a rows=1 selected-expert matmul must keep the row
+        // kernel, which reads the expert id and offsets the weight.
+        if matches!(pipeline, Q4_K_MATMUL | Q5_K_MATMUL)
+            && push.len() == 26
+            && push[21] == 1
+            && push[22] == 0
+        {
             let columns = push[5].max(push[8]).max(push[11]) as usize;
             let wide_is_fine = pipeline == Q5_K_MATMUL;
             if columns <= 4096 || wide_is_fine {
@@ -4879,13 +4887,15 @@ impl<'a> Qwen3Ops<'a> {
         )?;
         if let Some(selection) = selection {
             // The formats whose kernels read the selected expert id from
-            // the arena: the Q8_0 group, the two 5-bit block formats and
-            // the F32 kernel.
+            // the arena: the Q8_0 group, the two 5-bit block formats, the
+            // two K-quant block formats and the F32 kernel.
             if !matches!(
                 format,
                 GpuWeightFormat::Q8_0
                     | GpuWeightFormat::Q5_0
                     | GpuWeightFormat::Q5_1
+                    | GpuWeightFormat::Q4_K
+                    | GpuWeightFormat::Q6_K
                     | GpuWeightFormat::F32
             ) || selection.count == 0
                 || selection.used == 0
@@ -14317,6 +14327,135 @@ mod tests {
             3,
         )
         .unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn selected_expert_matmul_single_row_keeps_the_row_kernel() {
+        // The cooperative Q4_K/Q5_K kernels `record_linear_dispatch` swaps in
+        // at rows=1 carry no expert words in their push constant, so a
+        // *selected* expert matmul must stay on the row kernel. Before
+        // `push[22]` (the expert count) gated the swap, a rows=1 expert
+        // dispatch read expert 0's weights for every routed slot and the
+        // Hy-MT3 decode degenerated into garbage. The routed experts here are
+        // distinct by construction, so a swapped dispatch lands ~100% off.
+        let context = super::VulkanContext::new().unwrap();
+        if context.is_software_icd() {
+            eprintln!("[skip] software ICD detected");
+            return;
+        }
+        let mut buffers = Vec::new();
+        let result = (|| -> Result<(), super::VulkanError> {
+            let n_in = 512;
+            let n_out = 64;
+            let experts = 3;
+            let used = 2;
+            let rows = 1;
+            let format = super::GpuWeightFormat::Q4_K;
+            let (block_elements, block_bytes, _) = format.layout();
+            // The generator is deterministic in (row, block) alone, so the
+            // three experts start identical; scale each expert's block
+            // scale by its index so a wrong expert offset shows.
+            let mut slab = Vec::new();
+            let row_bytes = n_in / block_elements * block_bytes;
+            for expert in 0..experts {
+                let matrix = super::synthetic_weight(format, n_in, n_out);
+                let mut own = matrix[..n_out * row_bytes].to_vec();
+                let factor = 1.0 + expert as f32 / 4.0;
+                for row in 0..n_out {
+                    for block in 0..n_in / block_elements {
+                        let offset = (row * (n_in / block_elements) + block) * block_bytes;
+                        let bits = u16::from_le_bytes([own[offset], own[offset + 1]]);
+                        let scaled = half::f16::from_bits(bits).to_f32() * factor;
+                        let scaled = half::f16::from_f32(scaled).to_bits().to_le_bytes();
+                        own[offset..offset + 2].copy_from_slice(&scaled);
+                    }
+                }
+                slab.extend_from_slice(&own);
+            }
+            assert_eq!(slab.len(), experts * n_out * row_bytes);
+            buffers.push(unsafe { context.upload_static(&slab)? });
+            let mut cursor = 0;
+            let input = super::f32_region(&mut cursor, super::row_span(rows, n_in, n_in)?)?;
+            let q8 = super::region(&mut cursor, super::row_span(rows, n_in, n_in)?)?;
+            let scales =
+                super::f32_region(&mut cursor, super::row_span(rows, n_in / 32, n_in / 32)?)?;
+            let sums =
+                super::f32_region(&mut cursor, super::row_span(rows, n_in / 32, n_in / 32)?)?;
+            let q8k = super::region(&mut cursor, super::row_span(rows, n_in, n_in)?)?;
+            let k_scales =
+                super::f32_region(&mut cursor, super::row_span(rows, n_in / 256, n_in / 256)?)?;
+            let ids = super::f32_region(&mut cursor, rows * used)?;
+            let output = super::f32_region(&mut cursor, rows * used * n_out)?;
+            let mut ops = super::Qwen3Ops::new_with_size(&context, cursor, 5)?;
+            let bindings = ops.bind_weight_buffers(&buffers, &[format])?;
+            let input_values: Vec<f32> = (0..n_in)
+                .map(|index| ((index * 29) % 251) as f32 / 97.0 - 1.25)
+                .collect();
+            ops.write_f32(input, &input_values)?;
+            // The routing shader stores the expert ids as raw u32 words in
+            // the f32 region, so the fixture writes them as f32 bit patterns.
+            ops.write_f32(ids, &[f32::from_bits(0u32), f32::from_bits(2u32)])?;
+            ops.write_f32(output, &vec![123456.0; rows * used * n_out])?;
+            let commands = super::TokenCommands::begin(&context)?;
+            for slot in 0..used {
+                let slot_output = super::ArenaRegion {
+                    offset: output.offset + slot * n_out * 4,
+                    size: output.size - slot * n_out * 4,
+                };
+                ops.record_selected_weight_matmul_rows(
+                    &commands,
+                    bindings,
+                    input,
+                    q8,
+                    scales,
+                    sums,
+                    q8k,
+                    k_scales,
+                    &[(slot_output, n_out, used * n_out * 4)],
+                    n_in,
+                    rows,
+                    n_in,
+                    Some(super::ExpertSelection {
+                        ids,
+                        count: experts,
+                        used,
+                        slot,
+                    }),
+                )?;
+            }
+            commands.submit_and_wait()?;
+            let got = ops.read_f32(output, rows * used * n_out)?.to_vec();
+            let quantized = crate::ops::quant::quantize_row_q8_k(&input_values);
+            let mut worst = 0.0f64;
+            for slot in 0..used {
+                let expert = [0usize, 2][slot];
+                for row in 0..n_out {
+                    let reference = crate::ops::quant::vec_dot_q4k_q8k(
+                        &slab[expert * n_out * row_bytes + row * row_bytes..][..row_bytes],
+                        &quantized,
+                    );
+                    let value = got[slot * n_out + row];
+                    let rel = ((value - reference) / reference.abs().max(1e-9)) as f64;
+                    worst = worst.max(rel.abs());
+                }
+            }
+            assert!(
+                worst < 4e-3,
+                "rows=1 selected expert matmul is {worst:.3e} off the CPU reference; \
+                 the dispatch did not keep the expert-aware row kernel"
+            );
+            println!(
+                "operator=selected_expert_matmul rows={rows} experts={experts} \
+                 used={used} max_rel={worst:.3e}"
+            );
+            Ok(())
+        })();
+        let cleanup = unsafe { context.destroy_completed_buffers(&buffers) };
+        result
+            .and(cleanup)
+            .map_err(|error| error.to_string())
+            .unwrap();
     }
 
     #[test]
