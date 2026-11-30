@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import subprocess
 import time
@@ -45,7 +46,6 @@ def generated_text(sse):
     return "".join(chunks)
 
 
-
 def score_jev(cli_bin, args, base, log_dir, env):
     context = "The sky is blue."
     question = "What color is the sky?"
@@ -80,6 +80,30 @@ def score_jev(cli_bin, args, base, log_dir, env):
         output[endpoint] = result
     return output
 
+
+def output_backends(log_dir, policy, expected):
+    traces = {}
+    for path in (log_dir / "cli.log", log_dir / "server.log"):
+        lines = path.read_text().splitlines()
+        backends = {
+            value.split("=", 1)[1]
+            for line in lines if "scope=inkling2.output" in line
+            for value in line.split() if value.startswith("backend=")
+        }
+        if not backends or (expected is not None and backends != {expected}):
+            raise ValueError(f"{policy} on {path.name}: expected {expected}, observed {backends}")
+        submissions = [
+            int(match[1]) for line in lines if "device_cumulative" in line
+            if (match := re.search(r"\bsubmissions: (\d+)", line))
+        ]
+        if "Vulkan" in backends and not any(submissions):
+            raise ValueError(f"No Vulkan submissions in {path}")
+        traces[path.name] = {
+            "used": sorted(backends), "max_vulkan_submissions": max(submissions, default=0),
+        }
+    return traces
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binaries", type=Path)
@@ -87,12 +111,14 @@ def main():
     parser.add_argument("compute", choices=["cpu", "auto", "vulkan"])
     parser.add_argument("log_dir", type=Path)
     parser.add_argument("--threads", type=int, default=8)
+    parser.add_argument("--kv-cache", choices=["f32", "f16"], default="f32")
+    parser.add_argument("--expect-backend", choices=["Cpu", "Vulkan"])
     parser.add_argument("--jev", action="store_true")
     opts = parser.parse_args()
     opts.log_dir.mkdir(parents=True, exist_ok=True)
     args = [
         "--model", str(opts.model.resolve()), "--compute", opts.compute,
-        "--threads", str(opts.threads), "--max-context", "512", "--kv-cache", "f32",
+        "--threads", str(opts.threads), "--max-context", "512", "--kv-cache", opts.kv_cache,
     ]
     cli_bin, server_bin = [str((opts.binaries / exe).resolve()) for exe in
                            ("rust-model-inference", "rust-model-server")]
@@ -149,9 +175,12 @@ def main():
             except subprocess.TimeoutExpired:
                 server.kill()
                 server.wait()
+    expected = opts.expect_backend or {"cpu": "Cpu", "vulkan": "Vulkan"}.get(opts.compute)
+    backends = output_backends(opts.log_dir, opts.compute, expected)
     print(json.dumps({
         "model": opts.model.name, "compute": opts.compute, "cli": cli,
         "http": answer, "sse": streamed, "overflow_http_status": 400,
+        "kv_cache": opts.kv_cache, "backends": backends,
         "cli_seconds": cli_seconds, "usage": result.get("usage"), "jev": jev,
     }, indent=2))
 

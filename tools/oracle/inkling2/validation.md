@@ -18,6 +18,12 @@ In a no-repack, one-token-microbatch capture for IQ4_NL, the first prompt's full
 
 The first Rust CLI runs took 24.5 s (IQ4_NL), 25.9 s (IQ4_NL-16GB) and 40.7 s (legacy) for five prompt tokens and six samples, including model initialization. The initial llama.cpp captures took 10.9 s, 4.2 s, and 5.0 s respectively for prefill plus five decode calls, excluding initialization. The machine was shared and the initial captures used different threading and prefill schedules. Comparable steady-state CPU/Vulkan throughput remains unmeasured.
 
+### Follow-up host
+
+On the replacement SSH endpoint at port 33138, the four publisher files passed SHA-256 checks again. The host identified an EPYC 9334 CPU and a discrete RADV NAVI31 GPU with Mesa 25.2.8. Both pinned references completed all six short captures across the three GGUFs and F32/F16 KV, plus all three tokenizer-only captures. They agreed on the Unicode, whitespace and special-token fixture `[220, 220, 114903, 162389, 70904, 68014, 40, 6, 76, 220, 74269, 70363, 111037, 77928, 200001, 200004]`. The IQ4_NL-16GB reference also decoded two steps after a 1,281-token prompt, beyond the 1,024-token sliding window.
+
+Rust commit `539bb13a8` built both production binaries with Rust 1.99.1, Vulkan and parity tracing, using release-fast with LTO and debug information disabled. The first IQ4_NL-16GB F32 CLI and HTTP logs both showed CPU output projections. The SSH endpoint then closed the connection before key exchange. Reconnect attempts could not read back transport exit status, Rust oracle comparisons, long-context replay or device-execution results. Those rows remain unverified.
+
 ## Coverage and remaining work
 
 | Capability | Weight / KV | CPU | Auto | Strict Vulkan |

@@ -46,10 +46,11 @@ int main(int argc, char ** argv) {
     }
     const int steps = std::stoi(argv[4]);
     const int threads = std::stoi(argv[5]);
-    const auto kv = std::string(argv[6]) == "f16" ? GGML_TYPE_F16 : GGML_TYPE_F32;
-    if (steps < 0 || threads <= 0) {
+    const std::string kv_name = argv[6];
+    if (steps < 0 || threads <= 0 || (kv_name != "f16" && kv_name != "f32")) {
         return 2;
     }
+    const auto kv = kv_name == "f16" ? GGML_TYPE_F16 : GGML_TYPE_F32;
 
     std::ifstream prompt_file(argv[2]);
     if (!prompt_file) {
@@ -59,6 +60,7 @@ int main(int argc, char ** argv) {
     llama_backend_init();
     auto mp = llama_model_default_params();
     mp.n_gpu_layers = 0;
+    mp.vocab_only = steps == 0;
     mp.use_extra_bufts = std::getenv("INKLING_LLAMA_REPACK") != nullptr;
     auto * model = llama_model_load_from_file(argv[1], mp);
     if (!model) {
@@ -67,7 +69,7 @@ int main(int argc, char ** argv) {
     auto * vocab = llama_model_get_vocab(model);
     const int vocab_size = llama_vocab_n_tokens(vocab);
     int size = -llama_tokenize(vocab, prompt.data(), prompt.size(), nullptr, 0, false, true);
-    if (size <= 0 || size + steps > 1024) {
+    if (size <= 0) {
         return 1;
     }
     std::vector<llama_token> ids(size);
@@ -86,8 +88,8 @@ int main(int argc, char ** argv) {
     }
 
     auto params = llama_context_default_params();
-    params.n_ctx = 1024;
-    params.n_batch = 128;
+    params.n_ctx = std::max(1024u, static_cast<unsigned>(size) + steps);
+    params.n_batch = std::max(128, size);
     params.n_ubatch = std::getenv("INKLING_LLAMA_BATCH") != nullptr ? 128 : 1;
     params.n_threads = params.n_threads_batch = threads;
     params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
