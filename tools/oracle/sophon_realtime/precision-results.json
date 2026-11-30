@@ -2320,9 +2320,68 @@
         "max_rrmse": 6.130758701829807e-05
       }
     },
+    "tagged_speech": {
+      "text": "你好，欢迎使用语音助手。[breath]",
+      "voice": "brand_zh",
+      "seed": 0,
+      "temperature": 0,
+      "threads": 4,
+      "max_speech_tokens": 120,
+      "speech_tokens": 120,
+      "control_tokens": 3,
+      "samples": 115200,
+      "sample_rate": 24000,
+      "terminated": false,
+      "trailing_repeated_id": 274,
+      "trailing_repeat_count": 52,
+      "cli_wall_seconds": {
+        "cpu": 58.32083616699674,
+        "vulkan": 36.008857374996296
+      },
+      "logit_and_greedy_matches_per_policy": 123,
+      "max_logit_rrmse": 6.767848892437299e-06,
+      "min_logit_cosine": 0.9999999999775014,
+      "vulkan_float_waveform_vs_cpu": {
+        "relative_rmse": 0.0048853832434941746,
+        "cosine": 0.9999880665989737,
+        "max_abs": 0.00620781269390136,
+        "pass": true
+      },
+      "artifact_directory": "long-q4-1-u0a274dc"
+    },
     "tests": {
       "shader_check": true,
       "same_input_gpu_attention_regression": true,
+      "full_library": {
+        "passed": 2066,
+        "failed": 9,
+        "ignored": 308,
+        "failed_names_match_previous_head": true
+      }
+    },
+    "ci_shader_rebuild": {
+      "source_base_commit": "fb7b1f705f4c72be3aa285e3ba48c9378b281eb1",
+      "glslang": "16.2.0",
+      "spirv_tools": "2026.1",
+      "initial_ci_failure": "https://github.com/Liyulingyue/rust-model-inference/actions/runs/46507482379/job/142161533423",
+      "sophon_shader_sha256": "e2a1875118206692478833b507001d45feb5ff7eee932bafcda0b92fe0116f7c",
+      "binary_sha256": {
+        "rust-model-inference": "9b2c3e0337b6c5e4f213c26b46152986225ab3df542dc10bba2ffa4f72301039",
+        "rust-model-server": "38e30687751a2d1e766e94a4b188a33a9cc117f7acf903e9e10f437f47b9df18"
+      },
+      "test_binary_sha256": "17c480bd941f14cb10104de1dcab3f78e911df3fa7b194ccead023c5acbec631",
+      "cli_http_wav_pcm_sse_passed": [
+        "auto",
+        "vulkan"
+      ],
+      "logit_and_greedy_matches_per_policy": 19,
+      "worst_logit_rrmse": 3.016339170979183e-06,
+      "float_waveform_rrmse": 0.0004175845712561872,
+      "batch_pcm16_rrmse": 0.00044951409033568845,
+      "streamed_pcm16_rrmse": 0.0003979631348990769,
+      "same_wav_and_streamed_pcm_as_previous_module": true,
+      "shader_check": true,
+      "hardware_attention_regression": true,
       "full_library": {
         "passed": 2066,
         "failed": 9,
