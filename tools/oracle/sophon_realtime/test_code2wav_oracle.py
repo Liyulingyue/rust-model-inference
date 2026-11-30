@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 
 import numpy as np
@@ -99,6 +100,25 @@ class Code2wavOracleTests(unittest.TestCase):
         self.assertEqual(activation.description[0]["weight_type"], 1)
         activation.close()
         torch.testing.assert_close(layer(values), dense)
+
+    def test_q4_1_projection_uses_the_separately_rounded_q8_1_sum(self):
+        layer = torch.nn.Linear(32, 1, bias=False)
+        layer.weight.data.fill_(1.0)
+        packed = np.zeros((1, 20), dtype=np.uint8)
+        packed[0, 2:4] = np.array([1], dtype="<f2").view(np.uint8)
+        tensor = SimpleNamespace(name="weight", shape=(32, 1), data=packed)
+        reference = oracle.RuntimeActivations(
+            layer, {"weight": 3}, q4_1_tensors=[tensor]
+        )
+        values = torch.ones(32)
+        expected = torch.tensor([32.0])
+        torch.testing.assert_close(layer(values), expected, rtol=0, atol=1e-6)
+        head = lambda value: torch.nn.functional.linear(value, layer.weight)
+        torch.testing.assert_close(
+            reference.project("weight", head, values), expected, rtol=0, atol=1e-6
+        )
+        reference.close()
+        torch.testing.assert_close(layer(values), head(values), rtol=0, atol=0)
 
     def test_rotary_uses_adjacent_pairs_and_leaves_unrotated_tail(self):
         reference = self.reference()

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import argparse
 import ast
-from functools import wraps
+from functools import partial, wraps
 import json
 from pathlib import Path
 import sys
@@ -21,6 +21,7 @@ import numpy as np
 
 from .oracle import GATES, metrics, reference_weight, sha256
 from .audio_oracle import runtime_activation_roundtrip
+from tools.oracle.thx02.oracle import q8_0_activation_blocks
 
 REVISION = "990d6a74bbf15c1765a6f7736fa839f423fd5b59"
 ROTARY_PIN = "0cc071b1120ac391455540200ed78ee2390281a97f301eb99710f042f6586602"
@@ -152,17 +153,33 @@ def remove_weight_norm(model):
 
 
 class RuntimeActivations:
-    """Independent PreparedRows QDQ on native CPU Linear module inputs."""
+    """Independent PreparedRows projections using PyTorch's F32 Linear."""
 
-    def __init__(self, model, kinds, names=None):
+    def __init__(self, model, kinds, names=None, *, q4_1_tensors=()):
         import torch
 
         self.kinds, self.names = kinds, names or {}
         self.hooks, self.description, self.recorded = [], [], set()
+        self.original_forwards, self.q4_1_minima = [], {}
+        for tensor in q4_1_tensors:
+            if kinds.get(tensor.name) == 3:
+                width, outputs = tensor.shape
+                blocks = tensor.data.reshape(outputs, width // 32, 20)
+                minima = np.ascontiguousarray(blocks[..., 2:4]).view("<f2")
+                self.q4_1_minima[tensor.name] = torch.from_numpy(
+                    minima.reshape(blocks.shape[:2]).astype(np.float32)
+                )
         for name, module in model.named_modules():
             if isinstance(module, torch.nn.Linear):
-                target = self.names.get(f"{name}.weight", f"{name}.weight")
-                if kinds[target] not in (0, 30):
+                key = f"{name}.weight" if name else "weight"
+                target = self.names.get(key, key)
+                if target in self.q4_1_minima:
+                    original = module.forward
+                    self.original_forwards.append(
+                        (module, "forward" in vars(module), original)
+                    )
+                    module.forward = partial(self.project, target, original)
+                elif kinds[target] not in (0, 30):
                     self.hooks.append(
                         module.register_forward_pre_hook(
                             self.hook(target), with_kwargs=True
@@ -189,23 +206,57 @@ class RuntimeActivations:
         if kind in (0, 30):
             return value
         rounded = runtime_activation_roundtrip(value.detach().numpy(), kind)
+        self._record(
+            name, "f16" if kind == 1 else "q8_0" if kind in (2, 3, 8) else "q8_k"
+        )
+        return torch.from_numpy(np.ascontiguousarray(rounded))
+
+    def project(self, name, forward, input):
+        import torch
+
+        minimum = self.q4_1_minima.get(name)
+        if minimum is None:
+            return forward(self.apply(input, name))
+        if input.dtype != torch.float32 or input.device.type != "cpu":
+            raise ValueError("runtime activation Oracle requires CPU F32")
+        values = input.detach().numpy()
+        if not values.size or not np.isfinite(values).all():
+            raise ValueError("runtime activations must be nonempty finite F32 rows")
+        blocks = values.reshape(*values.shape[:-1], -1, 32)
+        codes, scale = q8_0_activation_blocks(blocks)
+        with np.errstate(over="ignore"):
+            stored_scale = scale.astype(np.float16).astype(np.float32)
+            code_sum = codes.sum(axis=-1, dtype=np.float32)
+            stored_sum = (code_sum * scale[..., 0]).astype(np.float16).astype(np.float32)
+        if not np.isfinite(stored_scale).all() or not np.isfinite(stored_sum).all():
+            raise ValueError("Q8_1 activation rounding overflow")
+        rounded = torch.from_numpy((codes * stored_scale).reshape(values.shape))
+        # Linear on dequantized tensors uses sum(codes) * rounded_scale for the minimum.
+        residual = torch.from_numpy(stored_sum - code_sum * stored_scale[..., 0])
+        self._record(name, "q8_1")
+        return forward(rounded) + residual @ minimum.T
+
+    def _record(self, name, activation):
         if name not in self.recorded:
             self.recorded.add(name)
             self.description.append(
                 {
                     "tensor": name,
-                    "weight_type": kind,
-                    "activation": (
-                        "f16" if kind == 1 else "q8_0" if kind in (2, 3, 8) else "q8_k"
-                    ),
+                    "weight_type": self.kinds[name],
+                    "activation": activation,
                 }
             )
-        return torch.from_numpy(np.ascontiguousarray(rounded))
 
     def close(self):
         for hook in self.hooks:
             hook.remove()
         self.hooks.clear()
+        for module, had_forward, original in reversed(self.original_forwards):
+            if had_forward:
+                module.forward = original
+            else:
+                del module.forward
+        self.original_forwards.clear()
 
 
 def component_state(path, component, precision="f32", kinds=None, scratch_dir=None):

@@ -3550,5 +3550,91 @@
       ["vulkan", "A solid,", "A", 0.0, "A", 0.0, 0.9999735355377197, 0.9999728202819824, {"chat.log": 4, "single.log": 3, "grouped.log": 3, "server.log": 14}]
     ],
     "local_artifacts": "target/sophon-31856/image-entrypoints"
+  },
+  "q4_0_f32_kv_text_entrypoints": {
+    "source_commit": "4bb407da0d4c3feef02f07a7fde349fb8966a34d",
+    "binary_sha256": {
+      "rust-model-inference": "a64d2dc7bc22cbd0016f545c65dc106fbd234b3756227ef83acf67d2dcb0628e",
+      "rust-model-server": "491dbf5d4af772f63529c24b69fd69e2dc98baec168840027dfef21b796a8480"
+    },
+    "host": "Apple M3 Max / MoltenVK",
+    "profile": "release-fast / vulkan,parity-trace / 4 threads",
+    "thinker_gguf_sha256": "7149d9db0dc60aaecdf41152f8b882e7a4f72af1ee8d575486e45f7fae7b4bac",
+    "kv": "F32",
+    "request": {
+      "prompt": "你好，请简短介绍自己。",
+      "temperature": 0,
+      "max_tokens": 8,
+      "max_context": 128,
+      "prefill_batch_size": 64
+    },
+    "reference": "thinker-results.json: q4_0_f32_kv_follow_up.reference",
+    "prompt_and_greedy_ids_equal": true,
+    "batch_and_stream_text": "我是智子，AI降临派训练",
+    "jev": {
+      "context": "The city described is Paris, France.",
+      "question": "Is the city Paris or Rome?",
+      "options": [
+        "Paris",
+        "Rome"
+      ],
+      "group": "city",
+      "mode": "block_choice"
+    },
+    "strict_vulkan_server_startup": {
+      "exit": 1,
+      "error": "Qwen3 Vulkan currently requires F16 KV"
+    },
+    "rows": [
+      {
+        "policy": "cpu",
+        "backend": "Cpu",
+        "oracle": {
+          "batch": {
+            "steps": 8,
+            "max_rrmse": 6.473916917612207e-06,
+            "min_cosine": 0.9999999999794348
+          },
+          "sse": {
+            "steps": 8,
+            "max_rrmse": 6.473916917612207e-06,
+            "min_cosine": 0.9999999999794348
+          }
+        },
+        "single": {
+          "choice": "A",
+          "max_abs_probability_difference": 0.0
+        },
+        "grouped": {
+          "choice": "A",
+          "max_abs_probability_difference": 0.0
+        }
+      },
+      {
+        "policy": "auto",
+        "backend": "Cpu",
+        "oracle": {
+          "batch": {
+            "steps": 8,
+            "max_rrmse": 6.473916917612207e-06,
+            "min_cosine": 0.9999999999794348
+          },
+          "sse": {
+            "steps": 8,
+            "max_rrmse": 6.473916917612207e-06,
+            "min_cosine": 0.9999999999794348
+          }
+        },
+        "single": {
+          "choice": "A",
+          "max_abs_probability_difference": 0.0
+        },
+        "grouped": {
+          "choice": "A",
+          "max_abs_probability_difference": 0.0
+        }
+      }
+    ],
+    "local_artifacts": "target/sophon-32844/text-f32-kv"
   }
 }

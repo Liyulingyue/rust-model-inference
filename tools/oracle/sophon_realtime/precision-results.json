@@ -1693,5 +1693,54 @@
       ["vulkan", 15, 0.00037988802584787174, 0.9999999278763082, 0.0012394364264659455, 0.9999992322709795, 0.0002488810569047928]
     ],
     "local_artifacts": "target/sophon-32844/official-f0"
+  },
+  "q4_1_talker_q8_1_follow_up": {
+    "rust_traces": "talker_speech_k_follow_up, Q4_1 rows for CPU, Auto and strict Vulkan",
+    "rust_base_commit": "57a653aa02dd64f7862384335c3cee75d82178d8",
+    "rust_production_patch_sha256": "260a4ee8a82139f8b39199e8b66c2e94cd51f7334909ad6f7fcb7075d70d3abe",
+    "gguf_sha256": "db9182d28e8f7aaf78e5822171a3e0bf6a7a464b5aa44a9c4a967d5b81ed0f73",
+    "reference": {
+      "torch": "2.9.1",
+      "transformers": "4.57.6",
+      "activation": "Q8_1 with separately rounded block sum for Q4_1",
+      "prompt": "你好。",
+      "seed": 0,
+      "threads": 4,
+      "gate": {
+        "maximum_relative_rmse": 0.03,
+        "minimum_cosine": 0.999
+      },
+      "tag_reference_pins": {
+        "talker_tag.py": "3e223da391de4dde0267acdd854b8c0943bb0e872127c01ab79808a930bdf81a",
+        "proc.py": "0492a716cf48f7ccabb6ec14f4ca8b00fe330de3d41b9092483faa652a134cd1"
+      },
+      "tokenizer_reference_sha256": "40cc63949fda0f05aea4cedef715ee63a1dabf73d9e2b7e1eeeb50cf1c6ff423"
+    },
+    "step_14_greedy_id_after_correction": 4397,
+    "verified_policies": [
+      "cpu",
+      "auto",
+      "vulkan"
+    ],
+    "result_per_policy": {
+      "numerical_passes": 19,
+      "greedy_passes": 18,
+      "max_rrmse": 0.02267149897261202,
+      "min_cosine": 0.9998001672296113,
+      "greedy_miss": {
+        "step": 12,
+        "phase": "final",
+        "rust_greedy_id": 4400,
+        "reference_greedy_id": 4481,
+        "greedy_margin": 0.011102676391601562,
+        "rust_metrics": {
+          "max_abs": 0.3616065979003906,
+          "rmse": 0.08109154907227469,
+          "relative_rmse": 0.01720035677360253,
+          "cosine": 0.9998601520632251
+        }
+      }
+    },
+    "local_artifacts": "target/sophon-32844/q4-1-reference"
   }
 }

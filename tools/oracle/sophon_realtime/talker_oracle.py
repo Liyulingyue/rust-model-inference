@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+from functools import partial
 import inspect
 import json
 import logging
@@ -276,6 +277,7 @@ def reference_steps(
         reference, text_ids, model.embed_tokens.weight, speech, initial[-1:]
     )
     cache, current, position = DynamicCache(config=model.config), initial, 0
+    project_head = partial(torch.nn.functional.linear, weight=head)
     for step in range(steps):
         phase, forced = schedule.phase, schedule.forced()
         positions = torch.arange(position, position + len(current))[None]
@@ -287,9 +289,11 @@ def reference_steps(
             use_cache=True,
         )
         head_input = output.last_hidden_state[0, -1]
-        if activation is not None:
-            head_input = activation.apply(head_input, "output.weight")
-        logits = torch.nn.functional.linear(head_input, head).float().detach().numpy()
+        logits = (
+            activation.project("output.weight", project_head, head_input)
+            if activation is not None
+            else project_head(head_input)
+        ).float().detach().numpy()
         if logits.shape != (6761,) or not np.isfinite(logits).all():
             raise ValueError("nonfinite or malformed official talker logits")
         selected = (
@@ -394,7 +398,7 @@ def run(args):
         if tensor.name not in {"speech_embd.weight", "output.weight"}
     }
     activation = (
-        RuntimeActivations(model, kinds, names)
+        RuntimeActivations(model, kinds, names, q4_1_tensors=reader.tensors)
         if args.activation == "runtime"
         else None
     )

@@ -177,6 +177,23 @@ def source_mapping(name):
     raise ValueError(f"unmapped official source parameter: {name}")
 
 
+def q8_0_activation_blocks(blocks):
+    """Return the int8 levels and the scale before it is stored in F16."""
+    maximum = np.max(np.abs(blocks), axis=-1, keepdims=True)
+    scale = maximum / np.float32(127)
+    machine = platform.machine().lower()
+    if machine in ("x86_64", "amd64"):
+        inverse = np.divide(np.float32(127), maximum, out=np.zeros_like(scale), where=maximum != 0)
+    else:
+        inverse = np.divide(np.float32(1), scale, out=np.zeros_like(scale), where=scale != 0)
+    codes = blocks * inverse
+    if machine in ("arm64", "aarch64", "x86_64", "amd64"):
+        codes = np.rint(np.clip(codes, -127, 127))
+    else:
+        codes = np.copysign(np.floor(np.abs(codes) + np.float32(0.5)), codes)
+    return codes.astype(np.int8), scale
+
+
 def activation_roundtrip(values, weight_kind):
     """Independent NumPy QDQ for the host's shared quantized matmul inputs.
 
@@ -192,18 +209,7 @@ def activation_roundtrip(values, weight_kind):
         raise ValueError(f"activation input must be finite with last dimension divisible by {width}")
     blocks = values.reshape(-1, width)
     if weight_kind in (2, 8):
-        maximum = np.max(np.abs(blocks), axis=1, keepdims=True)
-        scale = maximum / np.float32(127)
-        machine = platform.machine().lower()
-        if machine in ("x86_64", "amd64"):
-            inverse = np.divide(np.float32(127), maximum, out=np.zeros_like(scale), where=maximum != 0)
-        else:
-            inverse = np.divide(np.float32(1), scale, out=np.zeros_like(scale), where=scale != 0)
-        codes = blocks * inverse
-        if machine in ("arm64", "aarch64", "x86_64", "amd64"):
-            codes = np.rint(np.clip(codes, -127, 127))
-        else:
-            codes = np.copysign(np.floor(np.abs(codes) + np.float32(0.5)), codes)
+        codes, scale = q8_0_activation_blocks(blocks)
         scale = scale.astype(np.float16).astype(np.float32)
     else:
         maximum = np.take_along_axis(blocks, np.argmax(np.abs(blocks), axis=1)[:, None], axis=1)
