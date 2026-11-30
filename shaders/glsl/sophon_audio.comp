@@ -2,6 +2,8 @@
 #extension GL_GOOGLE_include_directive : require
 #include "f32_dot.glsl"
 #include "f32_divide.glsl"
+// HiFT amplifies small Flow attention errors through pitch and excitation.
+#define EXP_ACCURATE_ORDER_12
 #include "exp_accurate.glsl"
 layout(local_size_x=64) in;
 layout(set=0,binding=0,std430) buffer Arena { float data[]; };

@@ -1896,5 +1896,440 @@
       },
       "local_artifacts": "target/sophon-32844/q4-1-reference/diagnostic"
     }
+  },
+  "q4_1_speech_alignment": {
+    "source_base_commit": "03f992f69debf8ff916d01f6876ef81c293afc70",
+    "production_patch_sha256": "ced5decfb8d9ab5393f6d42e914bb1c972cce9b5db180fd279ac15a1d0835a81",
+    "binary_sha256": {
+      "rust-model-inference": "35676d11b0bcb4f90cb06df16ccbbb7dd902809fe83dc4b85336c58ce3944a18",
+      "rust-model-server": "dc55ce75895465d1be9408fb6c760e19451cb11d503d663d554ac672a6b2cb9b"
+    },
+    "test_binary_sha256": "8e04c72a2b0aa693108d6a27e7134ad6ab4ad856dc476b0d378f06924e7de33b",
+    "sophon_shader_sha256": "cc4700253858dfffc42537c25ac286c46f383decc906eb8ffab83e5989963354",
+    "host": "Apple M3 Max / MoltenVK",
+    "profile": "release-fast / vulkan,parity-trace",
+    "fixture": {
+      "text": "你好。",
+      "voice": "brand_zh",
+      "seed": 0,
+      "temperature": 0,
+      "max_tokens": 18,
+      "threads": 4,
+      "sample_rate": 24000,
+      "speech_tokens": 18,
+      "samples": 17280,
+      "terminated": false
+    },
+    "talker_gguf_sha256": "db9182d28e8f7aaf78e5822171a3e0bf6a7a464b5aa44a9c4a967d5b81ed0f73",
+    "code2wav_gguf_sha256": "bb5c57d06c9703d4ac4ca4142ad27e0c049d2abe3da8e154154c55804adfa780",
+    "reference": {
+      "torch": "2.9.1",
+      "transformers": "4.57.6",
+      "activation": "f32",
+      "gate": {
+        "maximum_relative_rmse": 0.03,
+        "minimum_cosine": 0.999
+      },
+      "source_revision": "990d6a74bbf15c1765a6f7736fa839f423fd5b59",
+      "tag_reference_pins": {
+        "talker_tag.py": "3e223da391de4dde0267acdd854b8c0943bb0e872127c01ab79808a930bdf81a",
+        "proc.py": "0492a716cf48f7ccabb6ec14f4ca8b00fe330de3d41b9092483faa652a134cd1"
+      }
+    },
+    "sampled_token_ids": [
+      6564,
+      4867,
+      294,
+      967,
+      1667,
+      1442,
+      3620,
+      4512,
+      4514,
+      4595,
+      4769,
+      4508,
+      4481,
+      4400,
+      4397,
+      5123,
+      6122,
+      6383,
+      3215
+    ],
+    "diagnostics": {
+      "previous_weight_only_talker_waveform_rrmse": 0.02987332877244312,
+      "official_reference_replayed_waveform_rrmse": 0.030162552041435794,
+      "vulkan_mel_with_cpu_excitation_rrmse": 3.336625621702776e-05,
+      "cpu_mel_with_vulkan_excitation_rrmse": 0.030161338064270828,
+      "f64_phase_only_waveform_rrmse": 0.02989128280069448,
+      "normalized_projection_candidate_real_cli_rrmse": 0.025206173470521873,
+      "reconstructed_input_differing_values": 432,
+      "reconstructed_input_rrmse": 6.777218175706582e-09,
+      "flow_same_input_step": 2,
+      "flow_same_input_block": 1,
+      "flow_same_input_attention": {
+        "attention_rrmse": 6.449277913964579e-11,
+        "differing_values": 2,
+        "shape": [
+          456,
+          16,
+          64
+        ],
+        "differing_query_heads": 1,
+        "replays": [
+          {
+            "query": 387,
+            "head": 1,
+            "host_replay_rrmse": 0.0,
+            "device_replay_rrmse": 0.0,
+            "differing_exp_inputs": [
+              [
+                291,
+                -1.0149801969528198,
+                0.3624096214771271,
+                0.3624095916748047
+              ]
+            ]
+          }
+        ]
+      }
+    },
+    "rows": [
+      {
+        "policy": "cpu",
+        "reference_rows": 19,
+        "greedy_ids_matched": 19,
+        "max_logit_rrmse": 3.016339170979183e-06,
+        "min_logit_cosine": 0.9999999999959163,
+        "float_waveform_vs_cpu": {
+          "max_abs": 0.0,
+          "rmse": 0.0,
+          "relative_rmse": 0.0,
+          "cosine": 1.0,
+          "gate": {
+            "maximum_relative_rmse": 0.01,
+            "minimum_cosine": 0.9999,
+            "maximum_absolute_error": 0.01
+          },
+          "pass": true
+        },
+        "pcm16_vs_cpu": {
+          "max_abs": 0.0,
+          "rmse": 0.0,
+          "relative_rmse": 0.0,
+          "cosine": 1.0,
+          "gate": {
+            "maximum_relative_rmse": 0.01,
+            "minimum_cosine": 0.9999,
+            "maximum_absolute_error": 0.01
+          },
+          "pass": true
+        },
+        "streamed_pcm16_vs_cpu": {
+          "max_abs": 0.0,
+          "rmse": 0.0,
+          "relative_rmse": 0.0,
+          "cosine": 0.9999999999999998,
+          "gate": {
+            "maximum_relative_rmse": 0.01,
+            "minimum_cosine": 0.9999,
+            "maximum_absolute_error": 0.01
+          },
+          "pass": true
+        },
+        "cli": {
+          "exit": 0,
+          "seconds": 30.19023979100166,
+          "samples": 17280,
+          "flow_hift_device_projections": 0,
+          "talker_device_projections": 0
+        },
+        "http": {
+          "wav": {
+            "status": 200,
+            "seconds": 35.4214562499983,
+            "comparison": {
+              "max_abs": 0.0,
+              "rmse": 0.0,
+              "relative_rmse": 0.0,
+              "cosine": 1.0,
+              "gate": {
+                "maximum_relative_rmse": 0.01,
+                "minimum_cosine": 0.9999,
+                "maximum_absolute_error": 0.01
+              },
+              "pass": true
+            }
+          },
+          "pcm": {
+            "status": 200,
+            "seconds": 21.874569957995845,
+            "comparison": {
+              "max_abs": 0.0,
+              "rmse": 0.0,
+              "relative_rmse": 0.0,
+              "cosine": 1.0,
+              "gate": {
+                "maximum_relative_rmse": 0.01,
+                "minimum_cosine": 0.9999,
+                "maximum_absolute_error": 0.01
+              },
+              "pass": true
+            }
+          },
+          "stream": {
+            "status": 200,
+            "seconds": 34.56524229200295,
+            "chunks": 2,
+            "speech_tokens": 18,
+            "samples": 17280,
+            "terminated": false,
+            "cancelled": false
+          },
+          "flow_hift_device_projections": 0,
+          "talker_device_projections": 0
+        }
+      },
+      {
+        "policy": "auto",
+        "reference_rows": 19,
+        "greedy_ids_matched": 19,
+        "max_logit_rrmse": 3.016339170979183e-06,
+        "min_logit_cosine": 0.9999999999959163,
+        "float_waveform_vs_cpu": {
+          "max_abs": 0.0001744646579027176,
+          "rmse": 2.1372748985222287e-05,
+          "relative_rmse": 0.0004175845712561872,
+          "cosine": 0.9999999128174474,
+          "gate": {
+            "maximum_relative_rmse": 0.01,
+            "minimum_cosine": 0.9999,
+            "maximum_absolute_error": 0.01
+          },
+          "pass": true
+        },
+        "pcm16_vs_cpu": {
+          "max_abs": 0.00018310546875,
+          "rmse": 2.3000933948964464e-05,
+          "relative_rmse": 0.00044951409033568845,
+          "cosine": 0.9999998989748753,
+          "gate": {
+            "maximum_relative_rmse": 0.01,
+            "minimum_cosine": 0.9999,
+            "maximum_absolute_error": 0.01
+          },
+          "pass": true
+        },
+        "streamed_pcm16_vs_cpu": {
+          "max_abs": 0.00018310546875,
+          "rmse": 2.672507357896655e-05,
+          "relative_rmse": 0.0003979631348990769,
+          "cosine": 0.9999999208147305,
+          "gate": {
+            "maximum_relative_rmse": 0.01,
+            "minimum_cosine": 0.9999,
+            "maximum_absolute_error": 0.01
+          },
+          "pass": true
+        },
+        "cli": {
+          "exit": 0,
+          "seconds": 33.03185570799542,
+          "samples": 17280,
+          "flow_hift_device_projections": 639,
+          "talker_device_projections": 48
+        },
+        "http": {
+          "wav": {
+            "status": 200,
+            "seconds": 31.176268916999106,
+            "comparison": {
+              "max_abs": 0.0,
+              "rmse": 0.0,
+              "relative_rmse": 0.0,
+              "cosine": 1.0000000000000002,
+              "gate": {
+                "maximum_relative_rmse": 0.01,
+                "minimum_cosine": 0.9999,
+                "maximum_absolute_error": 0.01
+              },
+              "pass": true
+            }
+          },
+          "pcm": {
+            "status": 200,
+            "seconds": 25.0851074999955,
+            "comparison": {
+              "max_abs": 0.0,
+              "rmse": 0.0,
+              "relative_rmse": 0.0,
+              "cosine": 1.0000000000000002,
+              "gate": {
+                "maximum_relative_rmse": 0.01,
+                "minimum_cosine": 0.9999,
+                "maximum_absolute_error": 0.01
+              },
+              "pass": true
+            }
+          },
+          "stream": {
+            "status": 200,
+            "seconds": 43.97178579199681,
+            "chunks": 2,
+            "speech_tokens": 18,
+            "samples": 17280,
+            "terminated": false,
+            "cancelled": false
+          },
+          "flow_hift_device_projections": 2556,
+          "talker_device_projections": 144
+        }
+      },
+      {
+        "policy": "vulkan",
+        "reference_rows": 19,
+        "greedy_ids_matched": 19,
+        "max_logit_rrmse": 3.016339170979183e-06,
+        "min_logit_cosine": 0.9999999999959163,
+        "float_waveform_vs_cpu": {
+          "max_abs": 0.0001744646579027176,
+          "rmse": 2.1372748985222287e-05,
+          "relative_rmse": 0.0004175845712561872,
+          "cosine": 0.9999999128174474,
+          "gate": {
+            "maximum_relative_rmse": 0.01,
+            "minimum_cosine": 0.9999,
+            "maximum_absolute_error": 0.01
+          },
+          "pass": true
+        },
+        "pcm16_vs_cpu": {
+          "max_abs": 0.00018310546875,
+          "rmse": 2.3000933948964464e-05,
+          "relative_rmse": 0.00044951409033568845,
+          "cosine": 0.9999998989748753,
+          "gate": {
+            "maximum_relative_rmse": 0.01,
+            "minimum_cosine": 0.9999,
+            "maximum_absolute_error": 0.01
+          },
+          "pass": true
+        },
+        "streamed_pcm16_vs_cpu": {
+          "max_abs": 0.00018310546875,
+          "rmse": 2.672507357896655e-05,
+          "relative_rmse": 0.0003979631348990769,
+          "cosine": 0.9999999208147305,
+          "gate": {
+            "maximum_relative_rmse": 0.01,
+            "minimum_cosine": 0.9999,
+            "maximum_absolute_error": 0.01
+          },
+          "pass": true
+        },
+        "cli": {
+          "exit": 0,
+          "seconds": 33.85009354200156,
+          "samples": 17280,
+          "flow_hift_device_projections": 639,
+          "talker_device_projections": 1920
+        },
+        "http": {
+          "wav": {
+            "status": 200,
+            "seconds": 31.226073459001782,
+            "comparison": {
+              "max_abs": 0.0,
+              "rmse": 0.0,
+              "relative_rmse": 0.0,
+              "cosine": 1.0000000000000002,
+              "gate": {
+                "maximum_relative_rmse": 0.01,
+                "minimum_cosine": 0.9999,
+                "maximum_absolute_error": 0.01
+              },
+              "pass": true
+            }
+          },
+          "pcm": {
+            "status": 200,
+            "seconds": 26.786642416998802,
+            "comparison": {
+              "max_abs": 0.0,
+              "rmse": 0.0,
+              "relative_rmse": 0.0,
+              "cosine": 1.0000000000000002,
+              "gate": {
+                "maximum_relative_rmse": 0.01,
+                "minimum_cosine": 0.9999,
+                "maximum_absolute_error": 0.01
+              },
+              "pass": true
+            }
+          },
+          "stream": {
+            "status": 200,
+            "seconds": 43.690085916998214,
+            "chunks": 2,
+            "speech_tokens": 18,
+            "samples": 17280,
+            "terminated": false,
+            "cancelled": false
+          },
+          "flow_hift_device_projections": 2556,
+          "talker_device_projections": 5760
+        }
+      }
+    ],
+    "strict_vulkan_short_components": {
+      "F32": {
+        "passed": 15,
+        "max_rrmse": 6.130758701829807e-05
+      },
+      "F16": {
+        "passed": 15,
+        "max_rrmse": 6.130758701829807e-05
+      },
+      "BF16": {
+        "passed": 15,
+        "max_rrmse": 6.130758701829807e-05
+      },
+      "Q8_0": {
+        "passed": 15,
+        "max_rrmse": 6.130758701829807e-05
+      },
+      "Q4_0": {
+        "passed": 15,
+        "max_rrmse": 0.00046527866805650645
+      },
+      "Q4_1": {
+        "passed": 15,
+        "max_rrmse": 6.130758701829807e-05
+      },
+      "Q4_K": {
+        "passed": 15,
+        "max_rrmse": 6.130758701829807e-05
+      },
+      "Q5_K": {
+        "passed": 15,
+        "max_rrmse": 6.130758701829807e-05
+      },
+      "Q6_K": {
+        "passed": 15,
+        "max_rrmse": 6.130758701829807e-05
+      }
+    },
+    "tests": {
+      "shader_check": true,
+      "same_input_gpu_attention_regression": true,
+      "full_library": {
+        "passed": 2066,
+        "failed": 9,
+        "ignored": 308,
+        "failed_names_match_previous_head": true
+      }
+    },
+    "local_artifacts": "target/sophon-32844/q4-1-hift-replay"
   }
 }

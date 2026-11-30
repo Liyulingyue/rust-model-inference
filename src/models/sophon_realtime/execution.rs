@@ -393,6 +393,34 @@ mod tests {
 
     #[test]
     #[ignore = "requires a hardware Vulkan device"]
+    fn vulkan_attention_preserves_exponential_near_midpoint() {
+        let gpu = Execution::new(ComputePolicy::Vulkan).unwrap();
+        let score = -1.014_980_2_f32;
+        let exp = f64::from(score).exp() as f32;
+        let mut q = vec![0.0; 64];
+        let mut k = vec![0.0; 3 * 64];
+        q[0] = 1.0;
+        k[0] = 8.0 * score;
+        let v: Vec<_> = [1.0e7, -exp * 1.0e7, 2.0]
+            .into_iter()
+            .flat_map(|value| [value; 64])
+            .collect();
+        let spec = crate::ops::nn::AttentionSpec {
+            query_tokens: 1,
+            key_tokens: 3,
+            query_heads: 1,
+            key_value_heads: 1,
+            head_dim: 64,
+            causal: false,
+            scale: 0.125,
+        };
+        let expected = crate::ops::nn::attention_on_cpu_with_f64_exp(&q, &k, &v, spec).unwrap();
+        let actual = gpu.attention(&q, &k, &v, 1).unwrap().unwrap();
+        assert_close(&actual, &expected);
+    }
+
+    #[test]
+    #[ignore = "requires a hardware Vulkan device"]
     fn auto_discards_nonfinite_output_and_disables_failed_component() {
         let auto = Execution::new(ComputePolicy::Auto).unwrap();
         assert!(auto.gpu.lock().unwrap().is_some());

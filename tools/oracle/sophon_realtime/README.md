@@ -72,6 +72,7 @@ Replacement host 31344 passes real CPU single, block-choice and default multi-se
 
 - The audio results include fourteen F32/BF16 boundary cases, historical runtime-QDQ failures, and 27 later short comparisons across nine formats and three policies with F32 activations. [Audio results](audio-results.json)
 - [talker.md](talker.md) and [precision-results.json](precision-results.json): exact tokenizer/schedule checks, 29 independent precision jobs, export/runtime separation and extended F32 fixtures.
+- The Q4_1 short speech retest passes 19/19 Talker logit and greedy comparisons per policy on M3 Max, plus CLI and HTTP WAV/PCM/SSE. The connected F32 waveform rRMSE is `4.17585e-4` against `0.01` on both device policies. [Q4_1 retest](validation.md#2026-12-01-q4_1-talker-and-connected-waveform-retest)
 - [flow-activation-results.json](flow-activation-results.json): nine formats across CPU, Auto and strict Vulkan for short Flow/HiFT component comparisons.
 - [thinker-results.json](thinker-results.json): eight-step thinker metrics and subsequent format results.
 - [entrypoint-results.json](entrypoint-results.json): artifact-bound CPU text/image/JEV, mixed-format audio/S2S, F32 TTS and strict device failures.

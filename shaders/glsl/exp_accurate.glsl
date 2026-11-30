@@ -26,7 +26,12 @@ float exp_accurate(float x) {
     uint exponent = floatBitsToUint(z) << 23u;
     precise float scale = uintBitsToFloat(exponent + floatBitsToUint(1.0));
     // Keep the low terms until F32 rounding: a one-ULP exp error can cross an F16 probability tie.
+#ifdef EXP_ACCURATE_ORDER_12
+    vec2 polynomial = vec2(uintBitsToFloat(0x310f76c7u), uintBitsToFloat(0x24ff8d89u));
+    polynomial = exp_horner(polynomial, reduced, 0x32d7322bu, 0x25fea89cu);
+#else
     vec2 polynomial = vec2(uintBitsToFloat(0x32d7322bu), uintBitsToFloat(0x25fea89cu));
+#endif
     polynomial = exp_horner(polynomial, reduced, 0x3493f27eu, 0xa808760au);
     polynomial = exp_horner(polynomial, reduced, 0x3638ef1du, 0x292ad8e6u);
     polynomial = exp_horner(polynomial, reduced, 0x37d00d01u, 0xaabfcbfdu);
