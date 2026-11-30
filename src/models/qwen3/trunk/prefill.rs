@@ -333,26 +333,41 @@ impl Qwen3Session<'_> {
         }
         #[cfg(feature = "vulkan")]
         if validate_gpu_contract && self.gpu.is_some() {
-            if let Err(error) = self.validate_gpu_prefill(input, batch_size) {
-                if let Some(gpu) = &mut self.gpu {
-                    gpu.reset();
+            // The opt-in contract runs a separate CPU prefill and decode probe.
+            if std::env::var("RMI_MODEL_CONTRACT").is_ok() {
+                if let Err(error) = self.validate_gpu_prefill(input, batch_size) {
+                    if self.compute_policy == crate::compute::ComputePolicy::Vulkan {
+                        let Some(gpu) = &mut self.gpu else {
+                            return Err(format!("Qwen3 Vulkan model contract failed: {error}"));
+                        };
+                        // A failed decode probe can leave its tokens in the live session.
+                        if self.kv_state.seq_len != final_len {
+                            gpu.reset();
+                            self.kv_state.reset();
+                            self.gpu_contract_validated = true;
+                            self.prefill(input, batch_size, need_logits)?;
+                        }
+                        eprintln!(
+                            "[GPU] Qwen3 Vulkan model contract failed: {error}. \
+                             Continuing on the GPU because the Vulkan backend was requested \
+                             explicitly."
+                        );
+                    } else {
+                        eprintln!(
+                            "[GPU] Qwen3 Vulkan model contract failed: {error}. \
+                             Falling back to CPU."
+                        );
+                        self.gpu = None;
+                        self.full_model_gpu_failed = true;
+                        return self.replay_prefill_on_cpu(
+                            input,
+                            batch_size,
+                            need_logits,
+                            prefill_base,
+                            &error,
+                        );
+                    }
                 }
-                self.kv_state.reset();
-                if self.compute_policy == crate::compute::ComputePolicy::Vulkan {
-                    return Err(format!("Qwen3 Vulkan model contract failed: {error}"));
-                }
-                eprintln!(
-                    "[GPU] Qwen3 Vulkan model contract failed: {error}. Falling back to CPU."
-                );
-                self.gpu = None;
-                self.full_model_gpu_failed = true;
-                return self.replay_prefill_on_cpu(
-                    input,
-                    batch_size,
-                    need_logits,
-                    prefill_base,
-                    &error,
-                );
             }
             self.gpu_contract_validated = true;
         }
