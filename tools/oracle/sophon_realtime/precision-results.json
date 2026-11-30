@@ -1331,5 +1331,218 @@
       "reference_result": "target/sophon/code2wav-longer-f32-calibration-33367/result.json",
       "rust_comparison": "target/sophon/code2wav-longer-f32-calibration-33367/rust-comparison.json"
     }
-  ]
+  ],
+  "talker_speech_k_follow_up": {
+    "base_commit": "57a653aa02dd64f7862384335c3cee75d82178d8",
+    "production_patch_sha256": "260a4ee8a82139f8b39199e8b66c2e94cd51f7334909ad6f7fcb7075d70d3abe",
+    "host": "Apple M3 Max / MoltenVK",
+    "profile": "release-fast",
+    "features": [
+      "vulkan",
+      "parity-trace"
+    ],
+    "fixture": {
+      "input": "你好。",
+      "voice": "brand_zh",
+      "max_speech_tokens": 18,
+      "temperature": 0,
+      "seed": 0,
+      "threads": 4,
+      "sample_rate": 24000,
+      "speech_tokens": 18,
+      "sample_count": 17280,
+      "terminated": false,
+      "talker_kv": "f32"
+    },
+    "binaries": {
+      "rust-model-inference": "1a2ea744f36b8a2130e27a9e4363d8c635f7c4726622af41ec3cb6c808dc424b",
+      "rust-model-server": "c6c8ac3be1b5d2b62ea1440d65964fb89d398502d4c4fa4afd2ce7abbc598fb9"
+    },
+    "talker_gguf_sha256": {
+      "F16": "3308514979e3b2471e181a3406e073d5fca5fdf4004d69a28653d11972f69f1c",
+      "Q5_K": "6dc8239745080ffa19b81863694a82f988155d4813ee01db2b48d48247a92854",
+      "Q4_0": "d5728c740d9ee1344b69a43a9ecd4e94d9c39724f6d76fb38f6b158e08e77cf4",
+      "F32": "80a0fa26620fab97caa2364e0d54b1742d0d60949ff709553c57d22c9d30b902",
+      "Q4_1": "db9182d28e8f7aaf78e5822171a3e0bf6a7a464b5aa44a9c4a967d5b81ed0f73",
+      "Q6_K": "cd1bba3348a80ac06ed1e63a8c0a8aac132944375146254c976820ca2139ee3b",
+      "BF16": "36c4d57958e382facb32d0d80055c5976fa2b5750c8435c744686d34ea0c024b",
+      "Q8_0": "ec1ffbe7487febf1d28643742624f86d07dac3f45f4f13dd139a15a551e0800b",
+      "Q4_K": "015d0548975111afd2802f2d49f82740c894fe609649376ee83d5ac6cf802433"
+    },
+    "reference": {
+      "torch": "2.9.1",
+      "transformers": "4.57.6",
+      "modelscope_revision": "990d6a74bbf15c1765a6f7736fa839f423fd5b59",
+      "activation_by_format": {
+        "F16": "f32",
+        "Q5_K": "f32",
+        "Q4_0": "runtime",
+        "F32": "f32",
+        "Q4_1": "runtime",
+        "Q6_K": "f32",
+        "BF16": "f32",
+        "Q8_0": "runtime",
+        "Q4_K": "f32"
+      },
+      "gate_by_format": {
+        "F16": {
+          "maximum_relative_rmse": 0.005,
+          "minimum_cosine": 0.99998
+        },
+        "Q5_K": {
+          "maximum_relative_rmse": 0.03,
+          "minimum_cosine": 0.999
+        },
+        "Q4_0": {
+          "maximum_relative_rmse": 0.03,
+          "minimum_cosine": 0.999
+        },
+        "F32": {
+          "maximum_relative_rmse": 0.001,
+          "minimum_cosine": 0.999999
+        },
+        "Q4_1": {
+          "maximum_relative_rmse": 0.03,
+          "minimum_cosine": 0.999
+        },
+        "Q6_K": {
+          "maximum_relative_rmse": 0.03,
+          "minimum_cosine": 0.999
+        },
+        "BF16": {
+          "maximum_relative_rmse": 0.005,
+          "minimum_cosine": 0.99998
+        },
+        "Q8_0": {
+          "maximum_relative_rmse": 0.03,
+          "minimum_cosine": 0.999
+        },
+        "Q4_K": {
+          "maximum_relative_rmse": 0.03,
+          "minimum_cosine": 0.999
+        }
+      },
+      "sum_of_teacher_forced_forward_and_schedule_seconds": {
+        "F16": 0.5253161230066326,
+        "Q5_K": 0.5511998340043647,
+        "Q4_0": 0.6173187110034632,
+        "F32": 0.5990807090020098,
+        "Q4_1": 0.7133806249912595,
+        "Q6_K": 0.5477540429928922,
+        "BF16": 0.5039754569952493,
+        "Q8_0": 0.6275822920033534,
+        "Q4_K": 0.5501888350008812
+      }
+    },
+    "waveform_gate": {
+      "maximum_relative_rmse": 0.01,
+      "minimum_cosine": 0.9999,
+      "maximum_absolute_error": 0.01
+    },
+    "speech_columns": [
+      "format",
+      "backend",
+      "cli_seconds_including_load",
+      "flow_hift_device_projections",
+      "talker_device_projections",
+      "waveform_relative_rmse_vs_cpu",
+      "waveform_cosine_vs_cpu",
+      "waveform_max_abs_vs_cpu",
+      "talker_logit_rows_passing",
+      "talker_worst_logit_relative_rmse",
+      "talker_lowest_logit_cosine",
+      "talker_oracle_greedy_match"
+    ],
+    "speech_rows": [
+      ["F32", "cpu", 79.297, 0, 0, 0.0, 1.0000000000000002, 0.0, 19, 3.381976542246335e-06, 0.9999999999965459, true],
+      ["F32", "auto", 14.135, 639, 48, 2.6466745241943076e-06, 0.9999999999964982, 5.755573511123657e-07, 19, 2.877911117900664e-06, 0.9999999999964472, true],
+      ["F32", "vulkan", 14.364, 639, 1920, 2.6466745241943076e-06, 0.9999999999964982, 5.755573511123657e-07, 19, 3.0478442886864952e-06, 0.9999999999957552, true],
+      ["F16", "cpu", 31.064, 0, 0, 0.0, 0.9999999999999999, 0.0, 19, 6.4436894553883335e-06, 0.9999999999793991, true],
+      ["F16", "auto", 18.069, 639, 48, 3.1065942061082953e-06, 0.9999999999951764, 7.534399628639221e-07, 19, 6.4436894553883335e-06, 0.9999999999793991, true],
+      ["F16", "vulkan", 11.282, 639, 1920, 3.1065942061082953e-06, 0.9999999999951764, 7.534399628639221e-07, 19, 6.4436894553883335e-06, 0.9999999999793991, true],
+      ["BF16", "cpu", 31.203, 0, 0, 0.0, 1.0, 0.0, 19, 8.02958331008472e-06, 0.9999999999677943, true],
+      ["BF16", "auto", 18.027, 639, 48, 0.005667931688359716, 0.9999839374013141, 0.0012756921350955963, 19, 8.181820886972202e-06, 0.9999999999667121, true],
+      ["BF16", "vulkan", 20.427, 639, 1920, 0.005667931688359716, 0.9999839374013141, 0.0012756921350955963, 19, 9.52483277094483e-06, 0.999999999954934, true],
+      ["Q4_0", "cpu", 21.896, 0, 0, 0.0, 1.0000000000000002, 0.0, 19, 0.024772631070160357, 0.9996967804705268, true],
+      ["Q4_0", "auto", 20.116, 639, 48, 0.0005660596217477145, 0.9999998397951313, 0.00018359534442424774, 19, 0.024772631070160357, 0.9996967804705268, true],
+      ["Q4_0", "vulkan", 23.138, 639, 1920, 0.0005660596217477145, 0.9999998397951313, 0.00018359534442424774, 19, 0.024772631070160357, 0.9996967804705268, true],
+      ["Q4_1", "cpu", 22.211, 0, 0, 0.0, 1.0000000000000002, 0.0, 19, 0.018328837295709284, 0.9998611013703944, false],
+      ["Q4_1", "auto", 19.092, 639, 48, 0.009583615950685858, 0.9999540761087599, 0.003448805888183415, 19, 0.018328837295709284, 0.9998611013703944, false],
+      ["Q4_1", "vulkan", 22.53, 639, 1920, 0.009583615950685858, 0.9999540761087599, 0.003448805888183415, 19, 0.018328837295709284, 0.9998611013703944, false],
+      ["Q8_0", "cpu", 21.629, 0, 0, 0.0, 1.0000000000000002, 0.0, 19, 0.021227108132155045, 0.999778035737021, true],
+      ["Q8_0", "auto", 20.616, 639, 48, 0.0010403165937952774, 0.9999994588775626, 0.0003400323912501335, 19, 0.021227108132155045, 0.999778035737021, true],
+      ["Q8_0", "vulkan", 22.018, 639, 1920, 0.0010403165937952774, 0.9999994588775626, 0.0003400323912501335, 19, 0.021227108132155045, 0.999778035737021, true],
+      ["Q4_K", "cpu", 23.222, 0, 0, 0.0, 0.9999999999999999, 0.0, 19, 1.4830044173785942e-05, 0.9999999998926683, true],
+      ["Q4_K", "auto", 17.33, 639, 48, 0.004087020529558614, 0.9999916480967967, 0.0010273102670907974, 19, 1.5569265702115654e-05, 0.9999999998816295, true],
+      ["Q4_K", "vulkan", 17.839, 639, 1920, 0.004087020529558614, 0.9999916480967967, 0.0010273102670907974, 19, 1.5383856719881924e-05, 0.9999999998846755, true],
+      ["Q5_K", "cpu", 23.838, 0, 0, 0.0, 0.9999999999999999, 0.0, 19, 8.836145058266519e-06, 0.9999999999626952, true],
+      ["Q5_K", "auto", 25.383, 639, 48, 0.0013867350650091721, 0.9999990385938929, 0.0003589848056435585, 19, 7.65561553225917e-06, 0.9999999999721918, true],
+      ["Q5_K", "vulkan", 18.29, 639, 1920, 0.0013867350650091721, 0.9999990385938929, 0.0003589848056435585, 19, 9.403670592192215e-06, 0.9999999999572584, true],
+      ["Q6_K", "cpu", 34.795, 0, 0, 0.0, 1.0000000000000002, 0.0, 19, 3.829975398678164e-06, 0.9999999999942148, true],
+      ["Q6_K", "auto", 23.748, 639, 48, 0.0005351641552705564, 0.9999998568012419, 0.00012300722301006317, 19, 4.310694424549649e-06, 0.9999999999926621, true],
+      ["Q6_K", "vulkan", 17.217, 639, 1920, 0.0005351641552705564, 0.9999998568012419, 0.00012300722301006317, 19, 4.009531652722326e-06, 0.9999999999920747, true]
+    ],
+    "q4_1_greedy_mismatch": {
+      "step_zero_based": 14,
+      "rust_id": 4397,
+      "reference_id": 5123,
+      "rust_margin": 0.00775909423828125,
+      "reference_margin": 0.014474868774414062,
+      "logit_relative_rmse": 0.010510301123676149
+    },
+    "http_bundle_sha256": {
+      "Q4_K": "56be01f12911b381d1df00470d0304895893aa344841b600bde13378cec913c1",
+      "Q5_K": "69a9e144df4b72d5a5de617485d3bdfc8318e23ebad0f8a9fce50405afe33b2a",
+      "Q6_K": "f0ed63b45747b20a88b013240cfeed143e0c347a9bbc61168416201b9d06995c"
+    },
+    "http_columns": [
+      "format",
+      "backend",
+      "wav_status",
+      "pcm_status",
+      "sse_status",
+      "wav_rrmse_vs_cli",
+      "pcm_rrmse_vs_cli",
+      "sse_chunks",
+      "sse_samples",
+      "http_device_projections"
+    ],
+    "http_rows": [
+      ["Q4_K", "cpu", 200, 200, 200, 0.0, 0.0, 2, 17280, 0],
+      ["Q4_K", "auto", 200, 200, 200, 0.0, 0.0, 2, 17280, 2556],
+      ["Q4_K", "vulkan", 200, 200, 200, 0.0, 0.0, 2, 17280, 2556],
+      ["Q5_K", "cpu", 200, 200, 200, 0.0, 0.0, 2, 17280, 0],
+      ["Q5_K", "auto", 200, 200, 200, 0.0, 0.0, 2, 17280, 2556],
+      ["Q5_K", "vulkan", 200, 200, 200, 0.0, 0.0, 2, 17280, 2556],
+      ["Q6_K", "cpu", 200, 200, 200, 0.0, 0.0, 2, 17280, 0],
+      ["Q6_K", "auto", 200, 200, 200, 0.0, 0.0, 2, 17280, 2556],
+      ["Q6_K", "vulkan", 200, 200, 200, 0.0, 0.0, 2, 17280, 2556]
+    ],
+    "regression": {
+      "prefill_growth_red": "linear.uses_vulkan() was false after growing from 32 to 33 rows",
+      "prefill_growth_green": "strict Vulkan executor kept after growth",
+      "baseline_library_counts": {
+        "passed": 2065,
+        "failed": 9,
+        "ignored": 306
+      },
+      "candidate_library_counts": {
+        "passed": 2065,
+        "failed": 9,
+        "ignored": 307
+      },
+      "same_failed_tests": [
+        "models::diffusion::z_image::dit::tests::attention_matches_the_ggml_neon_softmax_and_value_reduction",
+        "models::diffusion::z_image::dit::tests::silu_mul_inplace_matches_ggml_neon_activation_dit",
+        "models::diffusion::z_image::dit::tests::torch_mt19937_recomputes_the_final_sixteen_values",
+        "models::gemma4::trunk::tests::failed_later_gemma4_chunk_preserves_successful_prefix",
+        "models::gemma4::trunk::tests::gemma4_trace_rows_match_batch_one_raw_bits",
+        "vulkan::matmul_iq::gpu_cpu_parity::q4_k_tiled_tail_chunk_bitwise",
+        "vulkan::nemotron_h::tests::ssm_dt_matches_cpu_bits",
+        "vulkan::nemotron_h::tests::ssm_norm_matches_cpu_bits",
+        "vulkan::ops::tests::pivo_operators_match_the_host_kernels"
+      ]
+    },
+    "local_evidence_root": "target/sophon-31774/k-speech-final"
+  }
 }

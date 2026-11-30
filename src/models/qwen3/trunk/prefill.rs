@@ -221,7 +221,10 @@ impl Qwen3Session<'_> {
                 .is_none_or(|linear| linear.max_rows() < max_rows)
         {
             let projection_policy = if weight_only {
-                crate::compute::ComputePolicy::Cpu
+                self.hidden_linear.as_ref().map_or(
+                    crate::compute::ComputePolicy::Cpu,
+                    crate::compute::linear::LinearExecutor::policy,
+                )
             } else {
                 self.compute_policy
             };

@@ -713,5 +713,12 @@
       "max_probability_difference_from_pre_fix": 0.0,
       "condition": "Final manifestfix CLI, same 250ms tone and Q4_0-thinker/F32-audio/F16-KV; runtime diagnostics moved to stderr; concurrent checks, no capacity claim."
     }
+  },
+  "m3_max_talker_speech_2026_12_01": {
+    "host": "Apple M3 Max / MoltenVK",
+    "profile": "release-fast",
+    "threads": 4,
+    "scope": "Connected short speech CLI elapsed time including load, and separate independent Talker teacher-forced forward/schedule time",
+    "evidence": "precision-results.json: talker_speech_k_follow_up"
   }
 }

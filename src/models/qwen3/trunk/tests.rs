@@ -1266,3 +1266,41 @@ fn projection_session_preserves_qkv_bias_and_f32_kv_across_decode() {
         }
     }
 }
+
+#[cfg(feature = "vulkan")]
+#[test]
+#[ignore = "requires hardware Vulkan"]
+fn weight_only_prefill_growth_keeps_vulkan_projections() {
+    use crate::compute::ComputePolicy;
+    let mut model = deterministic_session_model(64);
+    model.source = Arc::new(MapTensorSource {
+        metadata: HashMap::from([(
+            "qwen3vl.weight_only_projections".into(),
+            MetaValue::Bool(true),
+        )]),
+        tensors: HashMap::new(),
+    });
+    let mut session = Qwen3Session::new_with_projection_compute(
+        &model,
+        64,
+        KvFormat::F32,
+        crate::KvLifecycle::Ephemeral,
+        ComputePolicy::Vulkan,
+    )
+    .unwrap();
+    assert_eq!(session.hidden_linear.as_ref().unwrap().max_rows(), 32);
+    session
+        .forward_logits(
+            Qwen3Input {
+                token_ids: &[0; 33],
+                positions: &(0..33).map(|p| [p, p, p, 0]).collect::<Vec<_>>(),
+                embeddings: None,
+                deepstack_embeddings: None,
+            },
+            33,
+        )
+        .unwrap();
+    let linear = session.hidden_linear.as_ref().unwrap();
+    assert_eq!(linear.max_rows(), 33);
+    assert!(linear.uses_vulkan());
+}

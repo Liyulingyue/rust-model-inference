@@ -272,6 +272,14 @@ impl Talker {
             pool,
             source,
         };
+        // The FFN down projection is the Talker's only K-block-aligned matrix input.
+        if decoder.layers.iter().any(|layer| layer.w_down.uses_q8_k()) {
+            decoder.source = Arc::new(super::DecoderSource {
+                source: decoder.source,
+                architecture: None,
+                template: None,
+            });
+        }
         decoder.use_f32_f16_activations();
         Ok(Self {
             decoder,

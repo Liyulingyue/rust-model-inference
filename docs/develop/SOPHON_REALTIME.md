@@ -109,3 +109,5 @@ F16 Flow 显式保留 F32 激活/累加，修复了先前最后一步 velocity r
 新 Q4_0 thinker / F32 audio / F16 KV 在 CPU、Auto 下完成音频 CLI、HTTP batch/SSE 和单模式 JEV。各后端 CLI/HTTP 的概率差均为 0；CPU 与 Auto 的概率差为 `0.00033009495`，仍未过 `1e-7` 比较，不能据入口一致性声称后端数值通过。自审还修复了共享 Vulkan 启动诊断污染 CLI JSON 的问题；最终二进制的真实 Auto 音频 JEV 直接输出可解析 JSON，诊断走 stderr，概率保持不变。图像与 grouped JEV 没有在本轮新 Q4 资产上重新验证。
 
 二次自审还加入抵消输入的卷积测试，修复跨通道连续求和丢掉小量的问题；Auto 的卷积 fallback 显式进入 CPU scope，避免重新进入 legacy 设备分发。最后 31 项 Sophon 小测试、Qwen2 bias/F32 KV prefill+decode 和真实 HiFT 同输入重放均通过。新 Q4_0 thinker（18,448,424,064 bytes）CPU 文本可执行，严格 Vulkan 在上传 707 个权重、8 次提交后未过原 logits 门槛（首项相对差 `0.009025858`）；这不是完整模型设备验收通过。新视觉 GGUF SHA256 与已通过 32/32 官方 encoder 检查的 lossless 资产完全相同。
+
+最新 M3 Max 验证中，Q4_0 thinker 保留打包权重并使用 F32 激活，CPU、Auto 和严格 Vulkan 的 F16 KV 文本测试各通过 8 步独立参考。K 格式 Talker 也为打包投影保留 F32 激活，九种语音权重在三种计算策略下通过短样例的 CPU／设备波形比较，K 格式另通过 CLI 和 HTTP WAV、PCM、SSE。Q4_1 Talker 仍有一次独立参考 greedy 分歧，RADV 等待复测。[最新对齐记录](../../tools/oracle/sophon_realtime/validation.md#2026-12-01-talker-packed-projections-and-connected-speech)

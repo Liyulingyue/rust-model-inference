@@ -319,3 +319,29 @@ CLI, HTTP batch and HTTP SSE return the same three-token answer on all three pol
 The real Qwen3-0.6B Q4_0 control keeps all 21 recorded CPU rows and the CLI answer on CPU and Vulkan. The focused Sophon, Qwen3 and Llama suites pass 26, 33 and 22 tests, respectively. The nine thinker reference tests pass.
 
 The RADV host on port `31774` verified 57 ModelScope files and converted nine speech formats and the Q4_0 thinker. The SSH session closed during build preparation and subsequent connections were refused. The new RADV runtime results are pending.
+
+### 2026-12-01 Talker packed projections and connected speech
+
+K-format Talker exports store the FFN down matrices in K blocks. Keeping their activations in F32 removes the Q8_K activation round trip on CPU and Vulkan. On the M3 Max fixture, Q4_K Auto had stopped at 16 speech tokens while CPU and strict Vulkan stopped at 17. All three policies now generate 18 speech tokens. Q5_K device waveform rRMSE dropped from 0.565228 to 0.001387, with identical speech IDs across the three policies.
+
+The release-fast CLI ran `你好。` with `brand_zh`, greedy sampling, seed 0, four threads and a limit of 18 speech tokens. All 27 runs produced 17,280 samples at 24 kHz. Auto and strict Vulkan matched the corresponding CPU speech token sequence for all nine formats. Each device run passed the existing waveform gate of rRMSE <= 0.01, cosine >= 0.9999 and max absolute error <= 0.01.
+
+| Format | Auto / Vulkan waveform rRMSE vs CPU | Worst Talker logits rRMSE across policies | Greedy steps matching the independent reference per policy |
+| --- | ---: | ---: | ---: |
+| F32 | 0.000002647 | 0.000003382 | 19/19 |
+| F16 | 0.000003107 | 0.000006444 | 19/19 |
+| BF16 | 0.005667932 | 0.000009525 | 19/19 |
+| Q8_0 | 0.001040317 | 0.021227108 | 19/19 |
+| Q4_0 | 0.000566060 | 0.024772631 | 19/19 |
+| Q4_1 | 0.009583616 | 0.018328837 | 18/19 |
+| Q4_K | 0.004087021 | 0.000015569 | 19/19 |
+| Q5_K | 0.001386735 | 0.000009404 | 19/19 |
+| Q6_K | 0.000535164 | 0.000004311 | 19/19 |
+
+The independent same-GGUF Talker reference uses F32 activations for F32/F16/BF16 and K formats, and runtime activation QDQ for Q8_0/Q4_0/Q4_1. All 513 logit rows meet the original numerical limits. At step 14 (zero-based), all Rust policies prefer token 4397 to 5123 by 0.007759, while the Q4_1 reference prefers 5123 by 0.014475. The logit rRMSE for that step is 0.010510. The combined numerical and greedy gate remains failed for Q4_1. An all-packed F32-activation candidate matched the corresponding F32-activation greedy reference for Q4_1 but exceeded the connected waveform gate (rRMSE 0.02978).
+
+Q4_K, Q5_K and Q6_K pass all nine CLI/HTTP combinations. `POST /v1/audio/speech` returns matching nonstream WAV/PCM and two SSE audio chunks followed by a done event. Auto and strict Vulkan carry out 639 Flow/HiFT projections in each CLI run; the Talker carries out 48 and 1,920 device projections respectively. The model artifacts, binary SHA256s, elapsed times and per-policy metrics are in [precision-results.json](precision-results.json).
+
+Self-review found that growing a weight-only prefill executor replaced an explicit Vulkan executor with CPU. The hardware test grows a 32-row executor to 33 rows and checks that it remains on Vulkan. It fails at that check before the fix and passes afterward. The M3 Max library suite repeats the baseline's 2,065 passes and the same nine failures. The new test is ignored by default and passed when explicitly selected.
+
+The RADV build and the broader audio, multimodal and long-speech comparisons still have open validation rows. The 18-token fixture ends at its generation cap.

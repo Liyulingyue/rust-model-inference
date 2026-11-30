@@ -160,9 +160,9 @@ pub fn decoder_source(source: Arc<dyn TensorSource>) -> Result<Arc<dyn TensorSou
         .metadata("tokenizer.chat_template")
         .and_then(MetaValue::to_string_val)
         .map(|raw| MetaValue::String(raw.trim_end_matches(['\r', '\n']).to_owned()));
-    Ok(Arc::new(ThinkerSource {
+    Ok(Arc::new(DecoderSource {
         source,
-        architecture: MetaValue::String("qwen3vl".into()),
+        architecture: Some(MetaValue::String("qwen3vl".into())),
         template,
     }))
 }
@@ -194,28 +194,26 @@ pub fn validate_vision(source: &dyn TensorSource) -> Result<(), String> {
     Ok(())
 }
 
-struct ThinkerSource {
+struct DecoderSource {
     source: Arc<dyn TensorSource>,
-    architecture: MetaValue,
+    architecture: Option<MetaValue>,
     template: Option<MetaValue>,
 }
 
-impl TensorSource for ThinkerSource {
+impl TensorSource for DecoderSource {
     fn borrowed_static_f32_weights(&self) -> bool {
-        // Qwen3Model retains this adapter's Arc alongside all static weights.
+        // The model retains the source Arc alongside the borrowed weights.
         true
     }
     fn metadata(&self, key: &str) -> Option<&MetaValue> {
         static WEIGHT_ONLY_PROJECTIONS: MetaValue = MetaValue::Bool(true);
-        if key == "general.architecture" {
-            Some(&self.architecture)
-        } else if key == "qwen3vl.weight_only_projections" {
-            Some(&WEIGHT_ONLY_PROJECTIONS)
-        } else if key == "tokenizer.chat_template" {
-            self.template.as_ref()
-        } else {
-            self.source.metadata(key)
+        match key {
+            "general.architecture" => self.architecture.as_ref(),
+            "qwen3vl.weight_only_projections" => Some(&WEIGHT_ONLY_PROJECTIONS),
+            "tokenizer.chat_template" => self.template.as_ref(),
+            _ => None,
         }
+        .or_else(|| self.source.metadata(key))
     }
     fn tensor_info(&self, name: &str) -> Option<&TensorInfo> {
         self.source.tensor_info(name)

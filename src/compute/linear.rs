@@ -57,6 +57,10 @@ pub(crate) struct LinearExecutor<'model, 'weights> {
 }
 
 impl<'model, 'weights> LinearExecutor<'model, 'weights> {
+    pub(crate) fn policy(&self) -> ComputePolicy {
+        self.policy
+    }
+
     pub(crate) fn max_rows(&self) -> usize {
         self.max_rows
     }
