@@ -38,7 +38,9 @@ python "$tool/compare.py" --oracle "$oracle" --png "$native/cli.png" \
   --trace "$native/trace.jsonl" --scale 2
 ```
 
-For the published quantized checkpoint, pass `--gguf <file>` to `reference.py` and `--model <file> --vae "$bundle/vae"` to Rust. For HTTP, start `rust-model-server` on localhost with the same weights, policy and thread count, then run the probe.
+For the published quantized checkpoint or a converted GGUF, pass `--gguf <file>` to `reference.py` and `--model <file> --vae "$bundle/vae"` to Rust. The reference script materializes the converter's plain BF16 tensors before handing the checkpoint to the official ImageSR loader. Its `GGUFLinear` consumes the packed matrices.
+
+For HTTP, start `rust-model-server` on localhost with the same weights, policy and thread count, then run the probe.
 
 ```sh
 python "$tool/probe_http.py" --image "$oracle/input.png" --scale 2 \

@@ -5,12 +5,32 @@ import json
 import time
 from collections import defaultdict
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import torch
 from kandinsky_image_sr import KandinskyImageSRPipeline
-from kandinsky_image_sr.quantization import load_quantized_pipeline
 from PIL import Image
+
+
+def load_quantized_pipeline(bundle, weights, device):
+    from diffusers.models import model_loading_utils
+    from diffusers.quantizers.gguf.utils import GGUFParameter, dequantize_gguf_tensor
+    from gguf import GGMLQuantizationType
+    from kandinsky_image_sr.quantization import load_quantized_pipeline as load_official_pipeline
+
+    read_checkpoint = model_loading_utils.load_gguf_checkpoint
+
+    def read_native_bf16(path, return_tensors=False):
+        tensors = read_checkpoint(path, return_tensors=return_tensors)
+        for name, value in tensors.items():
+            if isinstance(value, GGUFParameter) and value.quant_type == GGMLQuantizationType.BF16:
+                tensors[name] = dequantize_gguf_tensor(value).to(torch.bfloat16)
+        return tensors
+
+    # The pinned ImageSR loader reserves GGUFParameters for packed Linear weights.
+    with patch.object(model_loading_utils, "load_gguf_checkpoint", read_native_bf16):
+        return load_official_pipeline(bundle, weights, device)
 
 
 def fixture(path, width, height):

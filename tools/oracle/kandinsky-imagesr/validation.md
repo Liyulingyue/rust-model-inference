@@ -40,6 +40,8 @@ CPU, Auto, and strict Vulkan are implemented for the format rows below. All rows
 
 Full F32, F16, BF16, Q8_0, Q4_0 and Q4_1 exports finished on the target. Q4_K was still exporting at the last successful observation. The nine-format unit fixture covers the format selection and preserves the unquantized modulation payload. The [performance log](performance.json) contains same-host reference and calibration timings.
 
+Diffusers 0.41.0 presented the converter's BF16 bias as a packed parameter, which the official ImageSR loader rejected. The reference script now materializes BF16 tensors while reading the GGUF. A synthetic checkpoint verified native BF16 bias, projection and modulation tensors, the F32 time table, and retention of the Q8_0 projection bytes through the pinned loader.
+
 ## Engineering checks
 
 The reviewed macOS arm64 build passed 1,866 library tests with 129 ignored. The Vulkan and parity-trace all-targets check, Rustfmt, and the nine-format converter fixture passed. Cargo retained the same nine binary targets. The new model uses shared linear, attention, activation and reduction operators without editing their implementations. The only existing code paths changed are model registration and mode dispatch.
