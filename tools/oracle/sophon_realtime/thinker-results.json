@@ -18706,7 +18706,15 @@
             "pass": true
           },
           "device_replayed_on_cpu": false,
-          "pass": true
+          "pass": true,
+          "device_calls": {
+            "cli_chat": 8,
+            "cli_single_jev": 2,
+            "cli_grouped_jev": 2,
+            "http": 20,
+            "http_chat": 16,
+            "http_jev": 4
+          }
         },
         "vulkan": {
           "policy": "vulkan",
@@ -18741,10 +18749,179 @@
             "pass": true
           },
           "device_replayed_on_cpu": false,
-          "pass": true
+          "pass": true,
+          "device_calls": {
+            "cli_chat": 8,
+            "cli_single_jev": 2,
+            "cli_grouped_jev": 2,
+            "http": 20,
+            "http_chat": 16,
+            "http_jev": 4
+          }
         }
       },
-      "Q6_K": {}
+      "Q6_K": {
+        "cpu": {
+          "policy": "cpu",
+          "cli": {
+            "exit": 0,
+            "oracle": {
+              "steps": 8,
+              "pass": true,
+              "greedy_matches": 8,
+              "worst_rrmse": 0.001130842784262859,
+              "minimum_cosine": 0.9999993920951056
+            },
+            "output": "Model: qwen3vl | n_embd=5120 n_layer=64 n_head=64 n_head_kv=8 n_ff=25600 | loaded in 1046ms\nPrompt: 15 tokens\nOutput: 你好，我是智子，AI降临\n[8 output tokens in 529529ms]"
+          },
+          "chat": {
+            "text": "你好，我是智子，AI降临",
+            "cli_matches": true,
+            "prompt_ids": [
+              151644,
+              872,
+              198,
+              108386,
+              37945,
+              98237,
+              99534,
+              100157,
+              99283,
+              1773,
+              151645,
+              198,
+              151644,
+              77091,
+              198
+            ],
+            "generated_ids": [
+              108386,
+              3837,
+              104198,
+              99473,
+              44729,
+              3837,
+              15469,
+              111895
+            ],
+            "batch": {
+              "steps": 8,
+              "pass": true,
+              "greedy_matches": 8,
+              "worst_rrmse": 0.001130842784262859,
+              "minimum_cosine": 0.9999993920951056
+            },
+            "sse": {
+              "steps": 8,
+              "pass": true,
+              "greedy_matches": 8,
+              "worst_rrmse": 0.001130842784262859,
+              "minimum_cosine": 0.9999993920951056
+            }
+          },
+          "http_resident_calls": 0,
+          "single": {
+            "cli_choice": "A",
+            "http_choice": "A",
+            "max_abs_probability_difference": 0.0,
+            "pass": true
+          },
+          "grouped": {
+            "cli_choice": "A",
+            "http_choice": "A",
+            "max_abs_probability_difference": 0.0,
+            "pass": true
+          },
+          "device_replayed_on_cpu": false,
+          "pass": true
+        },
+        "auto": {
+          "policy": "auto",
+          "cli": {
+            "exit": 0,
+            "resident_calls": 8,
+            "output": "Model: qwen3vl | n_embd=5120 n_layer=64 n_head=64 n_head_kv=8 n_ff=25600 | loaded in 104ms\nPrompt: 15 tokens\nOutput: 你好，我是智子，AI降临\n[8 output tokens in 5763ms]",
+            "diagnostic_tail": [
+              "compute counters=device_cumulative ComputeStats { submissions: 760, static_uploads: 707, static_upload_bytes: 26239201344, host_write_bytes: 421024, host_read_bytes: 14665380, transfer_submissions: 706, live_allocation_bytes: 26376471072, peak_allocation_bytes: 27014602288 }",
+              "compute requested=Auto scope=resident_decoder backend=Vulkan rows=1",
+              "compute counters=device_cumulative ComputeStats { submissions: 768, static_uploads: 707, static_upload_bytes: 26239201344, host_write_bytes: 442016, host_read_bytes: 15838372, transfer_submissions: 706, live_allocation_bytes: 26376471072, peak_allocation_bytes: 27014602288 }",
+              "compute requested=Auto scope=resident_decoder backend=Vulkan rows=1",
+              "compute counters=device_cumulative ComputeStats { submissions: 776, static_uploads: 707, static_upload_bytes: 26239201344, host_write_bytes: 463008, host_read_bytes: 17011364, transfer_submissions: 706, live_allocation_bytes: 26376471072, peak_allocation_bytes: 27014602288 }",
+              "Prompt: 4.8 t/s | Generation: 3.0 t/s | end-to-end: 1.4 tok/s"
+            ]
+          },
+          "chat": {
+            "text": "你好，我是智子，AI降临",
+            "cli_matches": true
+          },
+          "http_resident_calls": 16,
+          "single": {
+            "cli_choice": "A",
+            "http_choice": "A",
+            "max_abs_probability_difference": 0.0,
+            "pass": true
+          },
+          "grouped": {
+            "cli_choice": "A",
+            "http_choice": "A",
+            "max_abs_probability_difference": 0.0,
+            "pass": true
+          },
+          "device_replayed_on_cpu": false,
+          "pass": true,
+          "device_calls": {
+            "cli_chat": 8,
+            "cli_single_jev": 2,
+            "cli_grouped_jev": 2,
+            "http": 20,
+            "http_chat": 16,
+            "http_jev": 4
+          }
+        },
+        "vulkan": {
+          "policy": "vulkan",
+          "cli": {
+            "exit": 0,
+            "resident_calls": 8,
+            "output": "Model: qwen3vl | n_embd=5120 n_layer=64 n_head=64 n_head_kv=8 n_ff=25600 | loaded in 89ms\nPrompt: 15 tokens\nOutput: 你好，我是智子，AI降临\n[8 output tokens in 5792ms]",
+            "diagnostic_tail": [
+              "compute counters=device_cumulative ComputeStats { submissions: 760, static_uploads: 707, static_upload_bytes: 26239201344, host_write_bytes: 421024, host_read_bytes: 14665380, transfer_submissions: 706, live_allocation_bytes: 26376471072, peak_allocation_bytes: 27014602288 }",
+              "compute requested=Vulkan scope=resident_decoder backend=Vulkan rows=1",
+              "compute counters=device_cumulative ComputeStats { submissions: 768, static_uploads: 707, static_upload_bytes: 26239201344, host_write_bytes: 442016, host_read_bytes: 15838372, transfer_submissions: 706, live_allocation_bytes: 26376471072, peak_allocation_bytes: 27014602288 }",
+              "compute requested=Vulkan scope=resident_decoder backend=Vulkan rows=1",
+              "compute counters=device_cumulative ComputeStats { submissions: 776, static_uploads: 707, static_upload_bytes: 26239201344, host_write_bytes: 463008, host_read_bytes: 17011364, transfer_submissions: 706, live_allocation_bytes: 26376471072, peak_allocation_bytes: 27014602288 }",
+              "Prompt: 4.8 t/s | Generation: 3.0 t/s | end-to-end: 1.4 tok/s"
+            ]
+          },
+          "chat": {
+            "text": "你好，我是智子，AI降临",
+            "cli_matches": true
+          },
+          "http_resident_calls": 16,
+          "single": {
+            "cli_choice": "A",
+            "http_choice": "A",
+            "max_abs_probability_difference": 0.0,
+            "pass": true
+          },
+          "grouped": {
+            "cli_choice": "A",
+            "http_choice": "A",
+            "max_abs_probability_difference": 0.0,
+            "pass": true
+          },
+          "device_replayed_on_cpu": false,
+          "pass": true,
+          "device_calls": {
+            "cli_chat": 8,
+            "cli_single_jev": 2,
+            "cli_grouped_jev": 2,
+            "http": 20,
+            "http_chat": 16,
+            "http_jev": 4
+          }
+        }
+      }
     },
     "q8_0_http_jev_cpu_difference": {
       "auto": {
@@ -19257,6 +19434,16 @@
       "new_moltenvk_test": "weight_only_dense_batches_layer_submissions",
       "full_library_passed": 2071,
       "same_baseline_failures": 9
+    },
+    "q6_k_http_jev_cpu_maximum_absolute_difference": {
+      "auto": {
+        "single": 8.285496733151376e-10,
+        "grouped": 7.731614459771663e-09
+      },
+      "vulkan": {
+        "single": 8.285496733151376e-10,
+        "grouped": 7.731614459771663e-09
+      }
     }
   }
 }

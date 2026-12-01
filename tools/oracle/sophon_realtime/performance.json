@@ -842,5 +842,33 @@
         "cli_wall_seconds": 24.53
       }
     }
+  },
+  "radv_35709_k_format_thinker": {
+    "build": "8b9838e574c1b3980d38432e971b928638adda26",
+    "host": "AMD EPYC 9334 / RADV NAVI31, Mesa 25.2.8",
+    "port": 35709,
+    "prompt_tokens": 15,
+    "prediction_rows": 8,
+    "batch": 1,
+    "prefill_batch_capacity": 64,
+    "threads": 4,
+    "kv": "F16",
+    "comparison": "CLI prefill and greedy decode, and an independent PyTorch full-prefix pass over 22 token positions using the same GGUF. Numeric device probe wall time includes startup. The host is shared.",
+    "formats": {
+      "Q6_K": {
+        "gguf_sha256": "8528cef05482e6ad5f2b7893d0615547f10abc4c61389d2d9334a7440e519627",
+        "pytorch_forward_seconds": 397.7445120930206,
+        "inference_seconds": {
+          "cpu": 529.529,
+          "auto": 5.763,
+          "vulkan": 5.792
+        },
+        "numeric_probe_wall_seconds": {
+          "cpu": 536.54,
+          "auto": 41.44,
+          "vulkan": 50.944
+        }
+      }
+    }
   }
 }

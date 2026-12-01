@@ -6,7 +6,7 @@ Read-only references: Sophon `541d83c29ca68dd5235d2e344a2b72d29e6299c2` and Dupl
 
 All nine thinker exports have CPU/F32-KV numerical records with separately identified artifacts: F32/F16/BF16 pass; Q8_0/Q4_0/Q4_1/Q4_K/Q5_K/Q6_K fail the original block gates. The replacement-host Q6_K run has greedy agreement 8/8 but seven numerical failures, max rRMSE 0.1524552110 and minimum cosine 0.9883425540. This fresh result does not determine the retired host's uncollected Q6 outcome, or establish HTTP/device acceptance for those formats.
 
-An additional Q6_K/F16-KV CPU CLI completes eight prediction rows, but its independent reference result and exit remain **UNKNOWN** after SSH transport loss. The matching Rust token IDs are execution evidence only. This pending attempt does not replace the completed F32-KV numerical failure. Exact-head CI for code checkpoint `ef0a969` passes all three jobs; see [regression evidence](shared-regression-results.json).
+The original Q6_K/F16-KV run on port 31344 lost SSH before its reference result could be collected. Port 35709 independently verifies eight Q6_K/F16-KV logit rows and greedy IDs on CPU, Auto and strict Vulkan with F32 activations. Its worst rRMSE is `0.00133014` against `0.03`. The F32-KV runtime-QDQ measurements above are historical. [RADV Thinker verification](validation.md#2026-12-01-radv-packed-thinker-submissions)
 
 ## Asset locations
 
@@ -75,7 +75,7 @@ Replacement host 31344 passes real CPU single, block-choice and default multi-se
 - The Q4_1 short speech retest passes 19/19 Talker logit and greedy comparisons per policy on M3 Max, plus CLI and HTTP WAV/PCM/SSE. The connected F32 waveform rRMSE is `4.17585e-4` against `0.01` on both device policies. [Q4_1 retest](validation.md#2026-12-01-q4_1-talker-and-connected-waveform-retest)
 - Reproduce the packed Flow projection regression with the Vulkan test below. For the same-GGUF Q4_0/Q4_1 Talker comparisons, use `talker_oracle --activation f32`. [Latest speech verification](validation.md#2026-12-01-packed-vulkan-flow-projections)
 - On RADV, the corrected Flow shader passes the short F32 and Q8_0 speech waveform gates on CLI and HTTP WAV, PCM and SSE. Both formats pass 19 independent Talker logit and greedy checks on each compute policy. [RADV verification](validation.md#2026-12-01-corrected-radv-speech-on-port-35709)
-- Packed Thinker layer batching passes the Q8_0 F16-KV short logits comparison on RADV. CPU, Auto and strict Vulkan pass the public CLI and HTTP chat and both JEV fixtures. Q4_K with F16 KV passes the same independent and public text checks on each policy. Q6_K with F16 KV also passes the independent text checks on all three policies. [RADV Thinker verification](validation.md#2026-12-01-radv-packed-thinker-submissions)
+- With F16 KV, Q8_0, Q4_K and Q6_K pass the independent short text comparison, CLI, HTTP batch and SSE, and single and grouped JEV on CPU, Auto and strict Vulkan on RADV. [RADV Thinker verification](validation.md#2026-12-01-radv-packed-thinker-submissions)
 - [flow-activation-results.json](flow-activation-results.json): nine formats across CPU, Auto and strict Vulkan for short Flow/HiFT component comparisons.
 - [thinker-results.json](thinker-results.json): eight-step thinker metrics and subsequent format results.
 - [entrypoint-results.json](entrypoint-results.json): artifact-bound text/image/JEV, Q4_0 serial speech CLI/HTTP on CPU/Auto/Vulkan, mixed-format audio, F32 TTS and strict device failures.
