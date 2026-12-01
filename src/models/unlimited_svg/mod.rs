@@ -142,29 +142,78 @@ fn prepare_tokens(tokenizer: &Tokenizer) -> Result<Vec<u32>, String> {
 }
 
 pub(crate) fn prepare_image(bytes: &[u8]) -> Result<Vec<f32>, String> {
-    let image = (|| {
+    let (format, image) = (|| {
         let reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+        let format = reader.format();
         let mut decoder = reader.into_decoder()?;
         let orientation = decoder.orientation()?;
         let mut image = image::DynamicImage::from_decoder(decoder)?;
         image.apply_orientation(orientation);
-        Ok::<_, image::ImageError>(image)
+        Ok::<_, image::ImageError>((format, image))
     })()
     .map_err(|e| format!("Read Unlimited-SVG input image: {e}"))?;
     if image.width() == 0 || image.height() == 0 {
         return Err("Unlimited-SVG requires a nonempty image".into());
     }
-    let rgb = if image.color().has_alpha() {
+    // The PNG IHDR bit depth and color type follow its two 32-bit dimensions.
+    let png16_color_type = match (format, bytes.get(24..26)) {
+        (Some(image::ImageFormat::Png), Some([16, color_type])) => Some(*color_type),
+        _ => None,
+    };
+    let rgb = if let Some(color_type) = png16_color_type {
+        const GRAYSCALE: u8 = 0;
+        const TRUECOLOR: u8 = 2;
+        let transparency = if color_type == TRUECOLOR {
+            png_rgb_transparency(bytes)
+        } else {
+            None
+        };
+        let rgba = image.into_rgba16();
+        image::RgbImage::from_fn(rgba.width(), rgba.height(), |x, y| {
+            let [r, g, b, a] = rgba[(x, y)].0;
+            // Pillow clamps integer grayscale and strips the low byte from other 16-bit PNG samples.
+            let rgb = if color_type == GRAYSCALE {
+                [r.min(255) as u8; 3]
+            } else {
+                [r, g, b].map(|sample| (sample >> 8) as u8)
+            };
+            let alpha = if color_type == TRUECOLOR {
+                u8::from(transparency != Some(rgb)) * 255
+            } else {
+                (a >> 8) as u8
+            };
+            composite_white(rgb, alpha)
+        })
+    } else if image.color().has_alpha() {
         let rgba = image.into_rgba8();
         image::RgbImage::from_fn(rgba.width(), rgba.height(), |x, y| {
-            let [r, g, b, a] = rgba.get_pixel(x, y).0;
-            let a = u32::from(a);
-            image::Rgb([r, g, b].map(|c| ((u32::from(c) * a + 255 * (255 - a) + 127) / 255) as u8))
+            let [r, g, b, a] = rgba[(x, y)].0;
+            composite_white([r, g, b], a)
         })
     } else {
         image.into_rgb8()
     };
     letterbox(rgb, IMAGE_SIDE)
+}
+
+fn composite_white(rgb: [u8; 3], alpha: u8) -> image::Rgb<u8> {
+    let a = u32::from(alpha);
+    image::Rgb(rgb.map(|sample| ((u32::from(sample) * a + 255 * (255 - a) + 127) / 255) as u8))
+}
+
+fn png_rgb_transparency(bytes: &[u8]) -> Option<[u8; 3]> {
+    let mut chunks = bytes.get(8..)?;
+    while let Some(header) = chunks.get(..8) {
+        let size = u32::from_be_bytes(header[..4].try_into().ok()?) as usize;
+        let (chunk, rest) = chunks.split_at_checked(size.checked_add(12)?)?;
+        match &header[4..] {
+            // Pillow casts the key to RGB8 before comparing it with the decoded pixels.
+            b"tRNS" if size == 6 => return Some([chunk[9], chunk[11], chunk[13]]),
+            b"IDAT" => break,
+            _ => chunks = rest,
+        }
+    }
+    None
 }
 
 pub struct Model {
@@ -360,6 +409,53 @@ mod tests {
             &json!({"model_type":"deepseek_vl_v2","architectures":["DeepseekOCRForCausalLM"]})
         ));
         assert_eq!(VISUAL_TOKENS, 1057);
+    }
+
+    #[test]
+    fn decodes_16_bit_png_samples_like_pillow() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        use image::{DynamicImage, ImageBuffer, Luma, LumaA, Rgb, Rgba};
+
+        let check = |bytes: &[u8], expected: [u8; 3]| {
+            let expected = expected.map(|sample| {
+                half::bf16::from_f32((f32::from(sample) / 255.0 - 0.5) / 0.5).to_f32()
+            });
+            assert_eq!(&prepare_image(bytes).unwrap()[..3], &expected);
+        };
+        for (image, expected) in [
+            (
+                DynamicImage::ImageLuma16(ImageBuffer::from_pixel(1, 1, Luma([128]))),
+                [128; 3],
+            ),
+            (
+                DynamicImage::ImageRgb16(ImageBuffer::from_pixel(1, 1, Rgb([255, 33023, 65535]))),
+                [0, 128, 255],
+            ),
+            (
+                DynamicImage::ImageLumaA16(ImageBuffer::from_pixel(1, 1, LumaA([255, 33023]))),
+                [127; 3],
+            ),
+            (
+                DynamicImage::ImageRgba16(ImageBuffer::from_pixel(
+                    1,
+                    1,
+                    Rgba([255, 33023, 65534, 33023]),
+                )),
+                [127, 191, 255],
+            ),
+        ] {
+            let mut bytes = Cursor::new(Vec::new());
+            image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+            check(bytes.get_ref(), expected);
+        }
+        // RGB16 sample [255, 33023, 65534] matches the tRNS key only after Pillow converts to RGB8.
+        let keyed = STANDARD
+            .decode(concat!(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABEAIAAADA54+dAAAABnRSTlMBAICA//8XsGtw",
+                "AAAAD0lEQVR4nGNg+N/w//8/AAz7BHwnQQj7AAAAAElFTkSuQmCC",
+            ))
+            .unwrap();
+        check(&keyed, [255; 3]);
     }
 
     #[test]
