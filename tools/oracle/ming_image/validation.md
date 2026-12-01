@@ -95,6 +95,13 @@ The published tokenizer was verified by SHA-256 and streamed into the
 generation and edit token fixture. Full-checkpoint text and image gates
 still need a run with the fix.
 
+The Qwen2 connector and conditioning projections also apply the BF16 cast
+to F16 GGUF parameters. In the same two-row fixture, the F16 loading path
+previously produced `0.53515625` where PyTorch produced `0.5390625`.
+The F32 and F16 storage cases now use their own PyTorch 2.9.1 CPU reference
+values and pass the `0.002` absolute tolerance on both Rust paths.
+Full-checkpoint F16 inference is pending.
+
 On the next Linux session, a same-host probe against the pinned PyTorch
 confirmed the seeded-noise error came from the Box–Muller angle. ATen's
 AVX2 kernel rounds the `2π` constant to F32 before multiplying. The generic

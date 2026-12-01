@@ -114,10 +114,25 @@ fn direct_projection_matches_pytorch_bf16_fixture() {
         ),
         f32_tensor("proj_directvlm.1.bias", vec![3], &[0.219, 0.0235, -0.1735]),
     ]);
-    let source = Bf16Source::conditioning(&source).unwrap();
-    let norm = norm_weight(&source, "proj_directvlm.0", 4).unwrap();
-    let projection = linear(&source, "proj_directvlm.1", 4, 3, true).unwrap();
-    let mut hidden = [
+    let f16_source = Source(
+        source
+            .0
+            .iter()
+            .map(|(info, bytes)| {
+                let mut info = info.clone();
+                info.ggml_type = GGMLType::F16;
+                let bytes = bytes
+                    .chunks_exact(4)
+                    .flat_map(|word| {
+                        crate::ops::f32_to_f16(f32::from_le_bytes(word.try_into().unwrap()))
+                            .to_le_bytes()
+                    })
+                    .collect();
+                (info, bytes)
+            })
+            .collect(),
+    );
+    let hidden = [
         0.1875,
         2.125,
         -0.9609375,
@@ -127,11 +142,8 @@ fn direct_projection_matches_pytorch_bf16_fixture() {
         0.9140625,
         1.03125,
     ];
-    let pool = ComputePool::new(1);
-    let mut scratch = PreparedRows::new(2, 4);
-    let actual = project_direct(&pool, &mut scratch, &norm, &projection, &mut hidden).unwrap();
     // PyTorch 2.9.1 CPU, RMSNorm(eps=1e-5) and Linear in the official BF16 load dtype.
-    let expected = [
+    let f32_expected = [
         2.28125,
         0.5390625,
         -0.83203125,
@@ -139,9 +151,30 @@ fn direct_projection_matches_pytorch_bf16_fixture() {
         0.041_748_047,
         -1.2421875,
     ];
-    assert_eq!(actual.len(), expected.len());
-    for (actual, expected) in actual.into_iter().zip(expected) {
-        assert!((actual - expected).abs() <= 0.002, "{actual} vs {expected}");
+    let f16_expected = [
+        2.28125,
+        0.5390625,
+        -0.83203125,
+        1.2421875,
+        0.040_527_344,
+        -1.2421875,
+    ];
+    let pool = ComputePool::new(1);
+    let mut scratch = PreparedRows::new(2, 4);
+    for (stored, expected) in [(&source, f32_expected), (&f16_source, f16_expected)] {
+        let kind = stored.0[0].0.ggml_type;
+        let source = Bf16Source::conditioning(stored).unwrap();
+        let norm = norm_weight(&source, "proj_directvlm.0", 4).unwrap();
+        let projection = linear(&source, "proj_directvlm.1", 4, 3, true).unwrap();
+        let mut hidden = hidden;
+        let actual = project_direct(&pool, &mut scratch, &norm, &projection, &mut hidden).unwrap();
+        assert_eq!(actual.len(), expected.len());
+        for (actual, expected) in actual.into_iter().zip(expected) {
+            assert!(
+                (actual - expected).abs() <= 0.002,
+                "{kind:?}: {actual} vs {expected}"
+            );
+        }
     }
 }
 

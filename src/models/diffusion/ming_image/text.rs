@@ -9,7 +9,7 @@ use crate::core::tensor::{GGMLType, MetaValue, TensorInfo, TensorSource};
 use crate::ops::kernel::PreparedRows;
 use crate::ops::nn::{attention_online, load_float_values, AttentionSpec, Linear};
 use crate::ops::{
-    bf16_round_inplace, bf16_to_f32, f32_to_bf16, rms_unit_inplace, rope_neox_inplace,
+    bf16_round_inplace, bf16_to_f32, f16_to_f32, f32_to_bf16, rms_unit_inplace, rope_neox_inplace,
     silu_inplace, vec_add_into, vec_mul_inplace,
 };
 use crate::ComputePool;
@@ -37,7 +37,7 @@ const IMAGE_PATCH: u32 = 157157;
 const IMAGE_END: u32 = 157159;
 const VIDEO_PATCH: u32 = 157175;
 
-// The official BF16 loader casts the published F32 connector and projection parameters.
+// The official BF16 loader casts the connector and conditioning projection parameters.
 struct Bf16Source<'a> {
     inner: &'a dyn TensorSource,
     packed: HashMap<String, (TensorInfo, Vec<u16>)>,
@@ -52,7 +52,7 @@ impl<'a> Bf16Source<'a> {
         for name in names {
             let Some(info) = inner
                 .tensor_info(&name)
-                .filter(|info| info.ggml_type == GGMLType::F32)
+                .filter(|info| matches!(info.ggml_type, GGMLType::F32 | GGMLType::F16))
             else {
                 continue;
             };
@@ -62,10 +62,18 @@ impl<'a> Bf16Source<'a> {
             if Some(bytes.len() as u64) != info.checked_nbytes() {
                 return Err(format!("Invalid {name} byte size"));
             }
-            let values = bytes
-                .chunks_exact(4)
-                .map(|word| f32_to_bf16(f32::from_le_bytes(word.try_into().unwrap())).to_le())
-                .collect();
+            let cast = |value| f32_to_bf16(value).to_le();
+            let values = if info.ggml_type == GGMLType::F32 {
+                bytes
+                    .chunks_exact(4)
+                    .map(|word| cast(f32::from_le_bytes(word.try_into().unwrap())))
+                    .collect()
+            } else {
+                bytes
+                    .chunks_exact(2)
+                    .map(|word| cast(f16_to_f32(u16::from_le_bytes(word.try_into().unwrap()))))
+                    .collect()
+            };
             let mut info = info.clone();
             info.ggml_type = GGMLType::BF16;
             packed.insert(name, (info, values));

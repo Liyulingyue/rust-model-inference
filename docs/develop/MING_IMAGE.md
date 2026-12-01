@@ -66,7 +66,9 @@ python -m tools.converter.ming_image.convert_ming_image \
 The converter accepts `native`, `f32`, `f16`, `bf16`, `q8_0`, `q4_0`,
 `q4_1`, `q4_k`, `q5_k`, and `q6_k`. Block quantization preserves float
 convolutions, vision weights, embedding and router tensors, and rows that
-do not fit a block. DiT projections keep F32 activations when multiplying
+do not fit a block. The Qwen2 connector and conditioning projections load
+F32 and F16 parameters in BF16, matching the official BF16 pipeline.
+DiT projections keep F32 activations when multiplying
 packed weights. Q4_K, Q5_K and Q6_K accept `--workers` to encode a bounded
 number of source chunks concurrently while preserving file order. The
 quality and performance evidence is tracked with
