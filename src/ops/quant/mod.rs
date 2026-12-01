@@ -2,6 +2,7 @@ use crate::core::tensor::TensorInfo;
 
 pub mod fuse;
 pub mod iq_tables;
+pub(crate) mod kquant_i32_first;
 #[cfg(target_arch = "aarch64")]
 pub mod neon_k;
 pub mod q8_0;
@@ -2300,6 +2301,46 @@ pub unsafe fn vec_dot_q4k_q8k_avx2_direct(q4k_data: &[u8], q8k: &[BlockQ8K]) -> 
     vec_dot_q4k_q8k_avx2(q4k_data, q8k)
 }
 
+/// The eight i32 lanes of `v`, in order.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn lanes_i32(v: std::arch::x86_64::__m256i) -> [i32; 8] {
+    let mut lanes = [0i32; 8];
+    std::arch::x86_64::_mm256_storeu_si256(
+        lanes.as_mut_ptr() as *mut std::arch::x86_64::__m256i,
+        v,
+    );
+    lanes
+}
+
+/// The sum of the four i32 lanes of `v`.
+///
+/// The sum is exact, so the order does not matter; it is written out rather
+/// than done with a shuffle chain because the AVX2 path has no device test on
+/// the CI runners and a plain read is the one form that can be checked by
+/// inspection.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn hsum_epi32_128(v: std::arch::x86_64::__m128i) -> i32 {
+    let mut lanes = [0i32; 4];
+    std::arch::x86_64::_mm_storeu_si128(lanes.as_mut_ptr() as *mut std::arch::x86_64::__m128i, v);
+    lanes[0]
+        .wrapping_add(lanes[1])
+        .wrapping_add(lanes[2])
+        .wrapping_add(lanes[3])
+}
+
+/// The sum of the eight i32 lanes of `v`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn hsum_epi32_256(v: std::arch::x86_64::__m256i) -> i32 {
+    let mut sum = 0i32;
+    for lane in lanes_i32(v) {
+        sum = sum.wrapping_add(lane);
+    }
+    sum
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn vec_dot_q4k_q8k_avx2(q4k_data: &[u8], q8k: &[BlockQ8K]) -> f32 {
@@ -2324,8 +2365,12 @@ unsafe fn vec_dot_q4k_q8k_avx2(q4k_data: &[u8], q8k: &[BlockQ8K]) -> f32 {
         tbl
     };
 
-    let mut acc = _mm256_setzero_ps();
-    let mut acc_m = _mm_setzero_ps();
+    // The shared order (see `kquant_i32_first`): one F32 accumulator for the
+    // whole row, and per super-block the minimum correction is subtracted
+    // first and the main term added after, each as its own rounded
+    // operation. The integer part is exact, so the eight lanes of the SIMD
+    // partial are summed before the float part sees them.
+    let mut total = 0.0f32;
 
     for i in 0..nb {
         let boff = i * BLOCK_Q4K_SIZE;
@@ -2335,8 +2380,9 @@ unsafe fn vec_dot_q4k_q8k_avx2(q4k_data: &[u8], q8k: &[BlockQ8K]) -> f32 {
 
         let d_raw = u16::from_le_bytes([q4k_data[boff], q4k_data[boff + 1]]);
         let dmin_raw = u16::from_le_bytes([q4k_data[boff + 2], q4k_data[boff + 3]]);
-        let d = f16_to_f32(d_raw) * q8k[i].d;
-        let dmin = -f16_to_f32(dmin_raw) * q8k[i].d;
+        // The scales are decoded exactly, like the NEON kernel does.
+        let d = crate::ops::f16_to_f32(d_raw) * q8k[i].d;
+        let dmin = crate::ops::f16_to_f32(dmin_raw) * q8k[i].d;
 
         let mut utmp = [0u32; 4];
         let sc_base = boff + 4;
@@ -2378,7 +2424,9 @@ unsafe fn vec_dot_q4k_q8k_avx2(q4k_data: &[u8], q8k: &[BlockQ8K]) -> f32 {
             _mm256_extracti128_si256(q8sums, 1),
         );
         let prod = _mm_madd_epi16(_mm256_extracti128_si256(mins_and_scales, 1), q8s);
-        acc_m = _mm_fmadd_ps(_mm_set1_ps(dmin), _mm_cvtepi32_ps(prod), acc_m);
+        // The minimum correction: the four integer lanes are summed exactly
+        // and subtracted as one separately rounded operation.
+        total -= dmin * hsum_epi32_128(prod) as f32;
 
         let sc128 = _mm256_extracti128_si256(mins_and_scales, 0);
         let scales256 = _mm256_set_m128i(sc128, sc128);
@@ -2417,17 +2465,12 @@ unsafe fn vec_dot_q4k_q8k_avx2(q4k_data: &[u8], q8k: &[BlockQ8K]) -> f32 {
             sumi = _mm256_add_epi32(sumi, sumj);
         }
 
-        let vd = _mm256_set1_ps(d);
-        acc = _mm256_fmadd_ps(vd, _mm256_cvtepi32_ps(sumi), acc);
+        // The main term: the eight integer lanes are summed exactly, and the
+        // result is multiplied by the block's scale and added.
+        total += d * hsum_epi32_256(sumi) as f32;
     }
 
-    acc_m = _mm_add_ps(acc_m, _mm_movehl_ps(acc_m, acc_m));
-    acc_m = _mm_add_ss(acc_m, _mm_movehdup_ps(acc_m));
-    let min_val = _mm_cvtss_f32(acc_m);
-
-    let main_val = crate::ops::hsum_ps(acc);
-
-    main_val + min_val
+    total
 }
 
 #[inline]
@@ -2479,8 +2522,13 @@ unsafe fn vec_dot_q5k_q8k_avx2(q5k_data: &[u8], q8k: &[BlockQ8K]) -> f32 {
         tbl
     };
 
-    let mut acc = _mm256_setzero_ps();
-    let mut acc_m = _mm_setzero_ps();
+    // The shared order (see `kquant_i32_first`): four F32 accumulators, one
+    // per position class inside a 32-value group, plus a separate correction
+    // accumulator. The class sums are integers, so the eight lanes of the
+    // SIMD partial pair up exactly the way the NEON kernel's classes do:
+    // class i is lane i plus lane i+4.
+    let mut sums = [0.0f32; 4];
+    let mut correction = 0.0f32;
 
     for i in 0..nb {
         let boff = i * BLOCK_Q5K_SIZE;
@@ -2490,8 +2538,9 @@ unsafe fn vec_dot_q5k_q8k_avx2(q5k_data: &[u8], q8k: &[BlockQ8K]) -> f32 {
 
         let d_raw = u16::from_le_bytes([q5k_data[boff], q5k_data[boff + 1]]);
         let dmin_raw = u16::from_le_bytes([q5k_data[boff + 2], q5k_data[boff + 3]]);
-        let d = f16_to_f32(d_raw) * q8k[i].d;
-        let dmin = -f16_to_f32(dmin_raw) * q8k[i].d;
+        // The scales are decoded exactly, like the NEON kernel does.
+        let d = crate::ops::f16_to_f32(d_raw) * q8k[i].d;
+        let dmin = -crate::ops::f16_to_f32(dmin_raw) * q8k[i].d;
 
         let mut utmp = [0u32; 4];
         let sc_base = boff + 4;
@@ -2533,7 +2582,9 @@ unsafe fn vec_dot_q5k_q8k_avx2(q5k_data: &[u8], q8k: &[BlockQ8K]) -> f32 {
             _mm256_extracti128_si256(q8sums, 1),
         );
         let prod = _mm_madd_epi16(_mm256_extracti128_si256(mins_and_scales, 1), q8s);
-        acc_m = _mm_fmadd_ps(_mm_set1_ps(dmin), _mm_cvtepi32_ps(prod), acc_m);
+        // The correction: the four integer lanes are summed exactly, and the
+        // result is multiplied and added as one separately rounded operation.
+        correction += dmin * hsum_epi32_128(prod) as f32;
 
         let sc128 = _mm256_extracti128_si256(mins_and_scales, 0);
         let scales256 = _mm256_set_m128i(sc128, sc128);
@@ -2591,17 +2642,18 @@ unsafe fn vec_dot_q5k_q8k_avx2(q5k_data: &[u8], q8k: &[BlockQ8K]) -> f32 {
             sumi = _mm256_add_epi32(sumi, _mm256_add_epi32(p16l, p16h));
         }
 
-        let vd = _mm256_set1_ps(d);
-        acc = _mm256_fmadd_ps(vd, _mm256_cvtepi32_ps(sumi), acc);
+        // The four position classes: the eight integer lanes pair up, and
+        // each class keeps its own F32 accumulator. The NEON kernel uses a
+        // fused multiply-add for the main term, so this one does too.
+        let lanes = lanes_i32(sumi);
+        for class in 0..4usize {
+            let class_sum = lanes[class] + lanes[class + 4];
+            sums[class] = (class_sum as f32).mul_add(d, sums[class]);
+        }
     }
 
-    acc_m = _mm_add_ps(acc_m, _mm_movehl_ps(acc_m, acc_m));
-    acc_m = _mm_add_ss(acc_m, _mm_movehdup_ps(acc_m));
-    let min_val = _mm_cvtss_f32(acc_m);
-
-    let main_val = crate::ops::hsum_ps(acc);
-
-    main_val + min_val
+    // The pairwise tree `vaddvq_f32` performs over the four classes.
+    correction + ((sums[0] + sums[1]) + (sums[2] + sums[3]))
 }
 
 pub fn vec_dot_q6k_q8k(q6k_data: &[u8], q8k: &[BlockQ8K]) -> f32 {
