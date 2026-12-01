@@ -49,6 +49,8 @@ python3 tools/oracle/inkling2/compare.py /tmp/inkling-reference.ids \
 
 The Rust test checks exact prompt IDs, then feeds the reference's greedy tokens back for subsequent steps. This keeps every logit comparison on the same context even if a prediction changes. A second tokenizer fixture can be checked using `RMI_INKLING_TOKENIZER_PROBE` and `RMI_INKLING_TOKENIZER_IDS`. Capture tokenizer-only IDs with the C++ probe's step count set to zero. The comparator checks all 200,058 values at each step, requires matching greedy IDs and applies relative L2 ≤ 0.02 and reference-to-Rust KL ≤ 0.01. Quantized projections and floating-point reductions are assessed with tolerances.
 
+The tokenizer fixture is `  中文 Ελληνικά can't é 12345 <|message_model|><|content_text|>`. It starts with two spaces and uses `e` followed by U+0301. The long-context probe uses `" Paris" * 1280 + "."` with no final newline and requests two decode steps. This yields 1,281 prompt tokens and crosses the 1,024-token sliding window.
+
 ## Transport checks
 
 ```bash

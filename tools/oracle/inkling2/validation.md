@@ -1,6 +1,6 @@
 # LuceLoop 26B Fast validation
 
-Status on 2026-11-30 is **experimental**. The weight hashes, reference commits, and reproduction commands are in [README.md](README.md).
+Status on 2026-12-01 is **experimental**. The weight hashes, reference commits, and reproduction commands are in [README.md](README.md).
 
 ## Remote results
 
@@ -68,19 +68,56 @@ The legacy reference trace identified BF16 activation rounding as a difference i
 
 SSH closed before key exchange while the diagnostic build, patched build, Linux regression, long-context and remaining transport and parity probes were in flight. Legacy same-weight metrics after the BF16 change and the complete single/grouped JEV rerun remain pending.
 
+### Port 32519
+
+On 2026-12-01 UTC the EPYC 9334 host fetched the four files directly from the pinned ModelScope revision into `/root/rmi-inkling-32519/models`. All file hashes matched, including the 635,801,416-byte `mtp.safetensors` (`7c3b651317f01f73bcf4e1dceba66ef8b7e1a1eac6bc171e882e690a4b10a1d2`). The matrix uses Linux x86-64 Rust 1.99.1 binaries at `a46c23f14`, `release-fast` with LTO and debug info disabled, four threads, and RADV NAVI31 on Mesa 25.2.8. The six pinned short reference captures cover all three files with F32 and F16 KV. Each Rust capture checks the prompt and Unicode fixture against its reference before comparing six full logit vectors.
+
+For a single input token, the earliest material divergence on both mainline files is in physical layer 1. The 16GB file differs at the IQ4_NL expert gate/up projection and the ordinary IQ4_NL file at the Q8_0 query projection. Using each implementation's recorded input, an independent block dot product reproduced its projected output at relative L2 below 2 × 10⁻⁷. One lane crossed a Q8_0 activation rounding boundary in each case (−75/−76 and 109/108 respectively). Substituting the other input into the same dot product produced relative errors of 0.0446% and 0.0286% at those checkpoints. Subsequent layers amplify the difference.
+
+On IQ4_NL-16GB with F32 KV, the pinned llama.cpp compared against itself on the same reference-fed trajectory reached relative L2 peaks of 3.144% with batched prefill, 4.909% with CPU weight repacking, and 3.378% with both, relative to its one-token, no-repacking run. All three variants kept all six greedy IDs. The Rust comparison retains the 2% relative L2 and 0.01 KL limits and records any greedy disagreement.
+
+Diagnostic F32 KV runs compared scalar dispatch and two AVX2 IQ4_NL accumulation orders. Vector F32 accumulation reached 4.116% for 16GB and 3.395% for ordinary IQ4_NL. F64 accumulation reached 3.059% and 3.475%. Each of the two AVX2 variants recovered the sixth greedy token for one file. The scalar runs reached 2.395% and 3.509%. All six runs still exceeded the relative L2 limit. Production continues to use the existing SIMD path.
+
+The short comparison results below are for the same weights and the reference-fed trajectory. Values in each row are rounded across the listed backends. `Steps passed` applies the relative L2, KL, and greedy gates together to each step.
+
+| GGUF | KV | Tested backends | Greedy IDs | Steps passed | Peak relative L2 | Peak KL |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| IQ4_NL | F32 | CPU, Auto, Vulkan | 5/6 | 2/6 | 4.495% | 0.008736 |
+| IQ4_NL | F16 | CPU, Auto, Vulkan | 5/6 | 4/6 | 2.314% | 0.003862 |
+| IQ4_NL-16GB | F32 | CPU, Auto, Vulkan | 5/6 | 2/6 | 4.527% | 0.010642 |
+| IQ4_NL-16GB | F16 | CPU, Auto, Vulkan | 6/6 | 2/6 | 6.816% | 0.011751 |
+| UD-Q8_K_XL | F32 | CPU | 6/6 | 5/6 | 2.788% | 0.001810 |
+
+All 13 completed Rust captures matched both tokenizer fixtures. The mainline Auto and strict Vulkan captures each recorded eight cumulative device submissions. The three mainline greedy disagreements occurred at step 5. Their reference margins were 0.1510 (IQ4_NL F32), 0.0483 (IQ4_NL F16), and 0.0244 (IQ4_NL-16GB F32). The corrected legacy BF16 path kept all six greedy IDs with F32 KV and missed the relative L2 limit at step 1.
+
+Generation passed through CLI, JSON HTTP, and SSE in 14 of 18 configurations. Each answered the direct-answer fixture with thinking disabled and returned HTTP 400 for context overflow. The Auto fallback test passed with the Vulkan ICD hidden. Strict Vulkan rejected the missing driver in both entry points. Single and grouped JEV passed for IQ4_NL-16GB F32 on CPU and on Auto with observed Vulkan submissions in the server and both CLI scorers. The reference completed the 1,281-token replay and two decode steps.
+
+The table below sums the per-step prefill/decode times from the F32 KV captures, excluding model initialization. All three paths used four threads and one-token microbatches on the same host. Runs overlapped other jobs on this shared machine, so the timings vary with load.
+
+| GGUF | Rust CPU (s) | Rust strict Vulkan (s) | Pinned llama.cpp CPU (s) |
+| --- | ---: | ---: | ---: |
+| IQ4_NL | 26.42 | 27.08 | 2.06 |
+| IQ4_NL-16GB | 6.71 | 11.59 | 1.79 |
+| UD-Q8_K_XL | 216.99 | Result unavailable | 9.29 |
+
+Vulkan offloads the output projection. Each run still executes the layer visits, attention, short convolution, and expert projections on the CPU.
+
+The Linux library regression comparison against `be97d4795` had 1,986 passed, 25 failed, and 289 ignored at baseline. The `a46c23f14` build had 1,993 passed, 25 failed, and 290 ignored. The failure lists were identical. The self-review also resolved the server chat-template conflict against upstream `8ece3c699`, preserving both the Hy-MT3 and Inkling template selections in `5c2a70618`.
+
+The endpoint began refusing SSH connections after 01:29 UTC. The remaining four legacy device transport rows, five legacy short logit comparisons, seven JEV rows, the Rust long-context result, and the post-merge native build/regression readback were unavailable. Completed logs and receipts were stored on the remote host under `/root/rmi-inkling-32519`.
+
 ## Coverage and remaining work
 
 | Capability | Weight / KV | CPU | Auto | Strict Vulkan |
 | --- | --- | --- | --- | --- |
-| Generation and independent same-weight logits | IQ4_NL / F32 | CLI, JSON and SSE passed. Numeric and greedy gates failed. | Integrated, results pending | Output projection integrated, results pending |
-| Generation and independent same-weight logits | IQ4_NL-16GB / F32 | CLI, JSON and SSE passed. Numeric and greedy gates failed. | CLI, JSON and SSE passed with Vulkan submissions. Numeric and greedy gates failed. | CLI, JSON and SSE passed with Vulkan submissions. Numeric and greedy gates failed. |
-| Generation and independent same-weight logits | Legacy BF16/NVFP4 / F32 | Numeric gate failed before BF16 activation correction. Retest and transport results pending. | Integrated, results pending | Output projection integrated, results pending |
-| Generation and independent same-weight logits | Mainline IQ4_NL files / F16 | CLI, JSON and SSE passed. Numeric gate failed for both. | IQ4_NL-16GB CLI, JSON and SSE passed. Remaining results pending. | Output projection integrated, results pending |
-| Generation and independent same-weight logits | Legacy BF16/NVFP4 / F16 | Integrated, results pending | Integrated, results pending | Output projection integrated, results pending |
-| Single and grouped text JEV | All three / F32 | Single choice and probabilities matched on the two IQ4_NL files. Full verifier rerun pending. | Single choice and probabilities matched on IQ4_NL-16GB. Full verifier rerun pending. | Integrated, results pending |
+| Generation and independent same-weight logits | IQ4_NL / F32 and F16 | CLI, JSON and SSE passed. Numeric and greedy gates failed. | CLI, JSON and SSE passed with Vulkan submissions. Numeric and greedy gates failed. | CLI, JSON and SSE passed with Vulkan submissions. Numeric and greedy gates failed. |
+| Generation and independent same-weight logits | IQ4_NL-16GB / F32 and F16 | CLI, JSON and SSE passed. The numeric gate failed for both KV modes. F32 also missed one greedy ID. | Same results with Vulkan submissions. | Same results with Vulkan submissions. |
+| Generation and independent same-weight logits | Legacy BF16/NVFP4 / F32 | CLI, JSON and SSE passed. Greedy IDs matched. The numeric gate failed. | Integrated, result unavailable | Output projection integrated, result unavailable |
+| Generation and independent same-weight logits | Legacy BF16/NVFP4 / F16 | CLI, JSON and SSE passed. Logit comparison result unavailable. | Integrated, result unavailable | Output projection integrated, result unavailable |
+| Single and grouped text JEV | All three / F32 | Both passed for IQ4_NL-16GB. The other two file results are pending. | Both passed for IQ4_NL-16GB with Vulkan submissions. The other two file results are pending. | Integrated, results pending |
 | Batched prompt, full-model Vulkan | All three | Prefill currently visits one token at a time | CPU layer visits | CPU layer visits |
 | Optional DSpark draft | BF16 `mtp.safetensors` | Downloaded and verified, runtime pending | Runtime pending | Runtime pending |
 
 The Vulkan path uses the shared output linear kernel. For an IQ4_NL head, it widens codebook values to signed bytes while preserving the original FP16 block scales. The CPU executes relative-position attention, short convolution, loop state, routing and expert projections. Reusing the existing Qwen35 DSpark verifier requires a different state interface. Inkling 2 will need draft inputs from its target-layer taps and rollback of per-visit KV and convolution state. Tool calls, external vision projectors, and long-context accuracy are also pending.
 
-The review checked the legacy visit-to-layer fold, separated the replay caches, corrected the Q8_0 activation block contract for 1,152-wide IQ4_NL experts, and handled output reasoning and stop tokens. The remote pre-change library baseline was 1,848 passed, 9 failed and 132 ignored. A remote Vulkan/parity-trace all-targets check passed before the last review edits. The final remote regression comparison was unavailable. The macOS ARM64 release-fast library run completed with 1,865 passed, 0 failed, and 129 ignored. This included the synthetic IQ4_NL tail-block, NVFP4 scale, depth mix, short convolution, and reasoning tests. The final source passed the Vulkan/parity-trace all-targets compile check on macOS.
+The review checked the legacy visit-to-layer fold, separated the replay caches, corrected the Q8_0 activation block contract for 1,152-wide IQ4_NL experts, and handled output reasoning and stop tokens. The first remote library baseline was 1,848 passed, 9 failed and 132 ignored. A Vulkan/parity-trace all-targets check passed before the last review edits. The macOS ARM64 release-fast library run completed with 1,865 passed, 0 failed, and 129 ignored. This included the synthetic IQ4_NL tail-block, NVFP4 scale, depth mix, short convolution, and reasoning tests. The pre-merge source passed the Vulkan/parity-trace all-targets compile check on macOS.
