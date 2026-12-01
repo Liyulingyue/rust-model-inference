@@ -77,6 +77,13 @@ def chunk_global_attention(torch):
 
 
 def run(args):
+    args.out.mkdir(parents=True, exist_ok=True)
+    summary_path = args.out / "reference.json"
+    summary_path.unlink(missing_ok=True)
+    if not args.pixels:
+        (args.out / "pixels.npy").unlink(missing_ok=True)
+    if args.trace_steps <= 0:
+        (args.out / "logits.npy").unlink(missing_ok=True)
     os.environ.setdefault("HF_MODULES_CACHE", str(args.out.resolve().parent / "hf_modules"))
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
     import torch
@@ -90,7 +97,6 @@ def run(args):
                 raise ValueError(f"pinned source hash mismatch: {name}")
     if args.fixture:
         fixture(args.image, args.fixture)
-    args.out.mkdir(parents=True, exist_ok=True)
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     torch.set_num_threads(args.threads)
@@ -186,7 +192,9 @@ def run(args):
         "torch": torch.__version__, "device": str(args.device), "dtype": args.dtype,
         "load_seconds": load_seconds, "vision_seconds": vision_seconds, "decoder_seconds": decoder_seconds,
     }
-    (args.out / "reference.json").write_text(json.dumps(summary) + "\n", encoding="utf-8")
+    pending_summary = summary_path.with_suffix(".json.tmp")
+    pending_summary.write_text(json.dumps(summary) + "\n", encoding="utf-8")
+    pending_summary.replace(summary_path)
     print(f"{len(generated)} tokens, SVG={svg is not None}; "
           f"load={load_seconds:.2f}s vision={vision_seconds:.2f}s decoder={decoder_seconds:.2f}s", flush=True)
 

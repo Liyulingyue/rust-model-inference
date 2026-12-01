@@ -39,31 +39,42 @@ def validate(trace, reference, svg, weight_kind):
     def selected(name):
         return [row for row in rows if row["name"] == f"usvg.{name}"]
 
+    def one(name):
+        matching = selected(name)
+        if len(matching) != 1:
+            raise ValueError(f"expected one usvg.{name} checkpoint, found {len(matching)}")
+        return matching[0]
+
     def values(row):
         return np.fromfile(row["binary_path"], dtype="<f4").reshape(row["shape"])
 
-    generated = selected("generated")[0]["token_ids"]
+    generated = one("generated")["token_ids"]
     expected = summary["generated"]
     prefix = next((i for i, (a, b) in enumerate(zip(generated, expected)) if a != b),
                   min(len(generated), len(expected)))
     teacher = summary.get("teacher_forced", False)
-    result = {"prompt_exact": selected("prompt")[0]["token_ids"] == summary["prompt"],
+    result = {"prompt_exact": one("prompt")["token_ids"] == summary["prompt"],
               "greedy_prefix": None if teacher else prefix,
               "rust_tokens": len(generated), "reference_tokens": len(expected)}
-    if selected("pixels") and (reference / "pixels.npy").exists():
-        result["pixels_exact"] = bool(np.array_equal(
-            values(selected("pixels")[0]), np.load(reference / "pixels.npy")))
+    pixels = values(one("pixels"))
+    result["pixels_exact"] = bool(np.array_equal(pixels, np.load(reference / "pixels.npy")))
     for stage in ("sam", "visual"):
-        result[stage] = metrics(values(selected(stage)[0]), np.load(reference / f"{stage}.npy"))
+        result[stage] = metrics(values(one(stage)), np.load(reference / f"{stage}.npy"))
     arrays = np.load(reference / "logits.npy")
-    matched = len(arrays) if teacher else prefix + 1
-    pairs = list(zip(selected("logits"), arrays))[:matched]
-    if not pairs:
+    matched = len(arrays) if teacher else min(len(arrays), prefix + 1)
+    if matched == 0:
         raise ValueError("the initial prefill logits are required")
-    result["logits"] = [metrics(values(row), expected_logits) for row, expected_logits in pairs]
-    result["matched_context_argmax"] = sum(
-        int(values(row).argmax() == other.argmax()) for row, other in pairs)
-    if not teacher and svg and (reference / "reference.svg").exists():
+    if teacher and prefix < matched - 1:
+        raise ValueError("the teacher-forced token prefix does not match the Rust contexts")
+    rust_logits = selected("logits")
+    if len(rust_logits) < matched:
+        raise ValueError(f"expected at least {matched} Rust logits records, found {len(rust_logits)}")
+    pairs = [(values(row), other) for row, other in zip(rust_logits[:matched], arrays[:matched])]
+    result["matched_contexts"] = matched
+    result["decode_compared"] = matched > 1
+    result["logits"] = [metrics(actual, other) for actual, other in pairs]
+    result["matched_context_argmax"] = sum(int(actual.argmax() == other.argmax()) for actual, other in pairs)
+    if not teacher and svg and summary["complete_svg"]:
         a, b = raster(svg), raster(reference / "reference.svg")
         a_mask, b_mask = (a < 0.9).any(axis=-1), (b < 0.9).any(axis=-1)
         result["svg"] = {
@@ -72,7 +83,7 @@ def validate(trace, reference, svg, weight_kind):
         }
     threshold = 0.01 if weight_kind in ("bf16", "f16", "f32") else 0.06
     result["numeric_pass"] = (
-        result["prompt_exact"] and result.get("pixels_exact", True)
+        result["prompt_exact"] and result["pixels_exact"]
         and all(item["relative_rmse"] <= threshold and item["cosine"] >= 1 - threshold ** 2
                 for item in [result["sam"], result["visual"], *result["logits"]]))
     result["svg_pass"] = (
@@ -92,6 +103,6 @@ if __name__ == "__main__":
     args = parser.parse_args()
     result = validate(args.trace, args.reference, args.svg, args.weight_kind)
     args.out.write_text(json.dumps(result, indent=2) + "\n")
-    print(f"numeric={result['numeric_pass']} svg={result['svg_pass']} "
+    print(f"numeric={result['numeric_pass']} decode={result['decode_compared']} svg={result['svg_pass']} "
           f"greedy_prefix={result['greedy_prefix']} / {result['rust_tokens']}")
-    raise SystemExit(not (result["numeric_pass"] and result["svg_pass"] is not False))
+    raise SystemExit(not (result["numeric_pass"] and result["decode_compared"] and result["svg_pass"] is not False))

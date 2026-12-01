@@ -8,6 +8,8 @@ The reference is fixed to ModelScope revision `7afd4592d56cfcf2a2a970afd4872567c
 - For the same stored weights widened to F32 in PyTorch, SAM features, projected features and matched-context logits must meet relative RMSE ≤0.01 for BF16/F16/F32 and ≤0.06 for block formats. The cosine floor is `1 - relative_rmse_limit²`. These tolerances cover SIMD reductions and activation quantization. Report max absolute error and the first free-running token divergence separately.
 - The raw output must contain a complete SVG. Rendering compared with the oracle must satisfy RGB RMSE ≤0.12 and foreground IoU ≥0.60. Float differences and SVG string differences can pass when the rendered task output meets both gates.
 
+The comparison requires the pixel checkpoint on both sides and records the number of matched logit contexts. A comparison limited to prefill needs a teacher-forced run to cover decode. Teacher forcing checks that both sides used the same prior tokens and leaves the free-running SVG result to the separate generation run.
+
 ## Coverage
 
 The expected matrix is original BF16 safetensors plus GGUF BF16, F16, F32, Q8_0, Q4_0, Q4_1, Q4_K, Q5_K and Q6_K, each on CPU/Auto/strict Vulkan through CLI and HTTP. Vulkan coverage refers to a hybrid run with device Q/K/V/O projections. The official SVG recipe takes one global image and returns a complete document, so JEV, additional media, and SSE are outside that entry point.
