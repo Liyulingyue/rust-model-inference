@@ -1223,5 +1223,55 @@
     },
     "timing_scope": "CLI includes loading. HTTP measures the request after startup.",
     "evidence": "entrypoint-results.json: radv_36206_q4_0_image_audio_speech"
+  },
+  "radv_34552_video_and_f64_pitch": {
+    "source_commit": "3ec30122024d1d58da72d1787d52c77abcb41dfc",
+    "host": "Linux x86-64, AMD EPYC 9334, AMD Radeon Graphics (RADV NAVI31), Mesa 25.2.8",
+    "ssh_port": 34552,
+    "profile": "release-fast (no LTO), four threads",
+    "video_q4_0_f16_kv": {
+      "reference_full_prefix_seconds": 180.1244819629992,
+      "entrypoint_seconds": {
+        "cpu": {
+          "cli_chat": 80.07977027299967,
+          "http_batch": 54.86037198899976,
+          "http_sse": 54.09588619199894,
+          "http_mixed": 128.91380184699847
+        },
+        "auto": {
+          "cli_chat": 18.83220012000129,
+          "http_batch": 17.595430777999354,
+          "http_sse": 15.956279671001539,
+          "http_mixed": 31.12055523900017
+        },
+        "vulkan": {
+          "cli_chat": 37.39483517100052,
+          "http_batch": 26.799673893001454,
+          "http_sse": 42.17738770200049,
+          "http_mixed": 42.19769746699967
+        }
+      }
+    },
+    "speech_f32_seconds": {
+      "cpu": {
+        "cli": 51.159,
+        "wav": 40.394905098999516,
+        "pcm": 34.7678969009994,
+        "sse": 44.303414101999806
+      },
+      "auto": {
+        "cli": 13.773,
+        "wav": 12.250374793999072,
+        "pcm": 11.9332002200008,
+        "sse": 23.171429681999143
+      },
+      "vulkan": {
+        "cli": 18.494,
+        "wav": 13.332461564999903,
+        "pcm": 13.387357871999484,
+        "sse": 22.528935426000317
+      }
+    },
+    "scope": "Four-thread validation timings include CLI startup and file mapping. The Thinker reference timing covers the full-prefix forward after video projection. Speech and video jobs overlapped on the host."
   }
 }

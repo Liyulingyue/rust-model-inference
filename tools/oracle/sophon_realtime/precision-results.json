@@ -3095,5 +3095,573 @@
         }
       }
     }
+  },
+  "f64_hift_pitch": {
+    "source": "3ec30122024d1d58da72d1787d52c77abcb41dfc",
+    "gates": {
+      "intermediate": {
+        "maximum_relative_rmse": 0.001,
+        "minimum_cosine": 0.999999
+      },
+      "waveform": {
+        "maximum_relative_rmse": 0.01,
+        "minimum_cosine": 0.9999,
+        "maximum_absolute_error": 0.01
+      }
+    },
+    "f0_arithmetic": "F64 convolution, ELU and classifier; cast back to the F32 mel dtype",
+    "fixture_noise_sha256": "df935ed087e27f12f6c8787fb2f2cc2c2bf57c9c5d2de25824bfae0b436e69b5",
+    "baseline_same_mel_m3_waveform": {"relative_rmse": 0.026469094100205502, "cosine": 0.9996496693254137, "max_abs": 0.010027540847659111, "pass": false},
+    "same_mel": {
+      "m3_and_x86_container": {
+        "torch": "2.10.0",
+        "hift_gguf_sha256": "812b0122b5f1892d1cfedf5da18c2f9fdea2fd1432a82a701e76e86663d644d3",
+        "rows": {
+          "m3-cpu-arm-mel": {
+            "samples": 17280,
+            "mel_sha256": "6d7a9483f60e23f8a6f44f2e46897abf6bbfa768b6801b68144995cb1262ee4c",
+            "finalize": true,
+            "pass": true,
+            "checkpoints": {
+              "hift.f0": {"relative_rmse": 0.0, "cosine": 1.0000000000000002, "max_abs": 0.0, "pass": true},
+              "hift.source": {"relative_rmse": 6.387324456210286e-08, "cosine": 0.9999999999999984, "max_abs": 1.1175870895385742e-08, "pass": true},
+              "hift.waveform": {"relative_rmse": 1.7332913333864582e-05, "cosine": 0.9999999998498132, "max_abs": 6.2193721532821655e-06, "pass": true}
+            }
+          },
+          "m3-vulkan-arm-mel": {
+            "samples": 17280,
+            "mel_sha256": "6d7a9483f60e23f8a6f44f2e46897abf6bbfa768b6801b68144995cb1262ee4c",
+            "finalize": true,
+            "pass": true,
+            "checkpoints": {
+              "hift.f0": {"relative_rmse": 0.0, "cosine": 1.0000000000000002, "max_abs": 0.0, "pass": true},
+              "hift.source": {"relative_rmse": 6.387324456210286e-08, "cosine": 0.9999999999999984, "max_abs": 1.1175870895385742e-08, "pass": true},
+              "hift.waveform": {"relative_rmse": 1.5412464152360915e-05, "cosine": 0.999999999881247, "max_abs": 5.2694231271743774e-06, "pass": true}
+            }
+          },
+          "m3-cpu-x86-mel": {
+            "samples": 17280,
+            "mel_sha256": "f72940f9c99be08e14334c02f9fe9b925358fc60488ccb5fec97773bc1c3cfac",
+            "finalize": true,
+            "pass": true,
+            "checkpoints": {
+              "hift.f0": {"relative_rmse": 0.0, "cosine": 0.9999999999999999, "max_abs": 0.0, "pass": true},
+              "hift.source": {"relative_rmse": 5.08116668080445e-08, "cosine": 0.9999999999999994, "max_abs": 7.450580596923828e-09, "pass": true},
+              "hift.waveform": {"relative_rmse": 1.544991197791538e-05, "cosine": 0.9999999998808973, "max_abs": 6.852671504020691e-06, "pass": true}
+            }
+          },
+          "m3-vulkan-x86-mel": {
+            "samples": 17280,
+            "mel_sha256": "f72940f9c99be08e14334c02f9fe9b925358fc60488ccb5fec97773bc1c3cfac",
+            "finalize": true,
+            "pass": true,
+            "checkpoints": {
+              "hift.f0": {"relative_rmse": 0.0, "cosine": 0.9999999999999999, "max_abs": 0.0, "pass": true},
+              "hift.source": {"relative_rmse": 5.08116668080445e-08, "cosine": 0.9999999999999994, "max_abs": 7.450580596923828e-09, "pass": true},
+              "hift.waveform": {"relative_rmse": 1.692011417507509e-05, "cosine": 0.9999999998571156, "max_abs": 7.379334419965744e-06, "pass": true}
+            }
+          },
+          "m3-cpu-nonfinal-arm-mel": {
+            "samples": 13440,
+            "mel_sha256": "6d7a9483f60e23f8a6f44f2e46897abf6bbfa768b6801b68144995cb1262ee4c",
+            "finalize": false,
+            "pass": true,
+            "checkpoints": {
+              "hift.f0": {"relative_rmse": 0.0, "cosine": 1.0000000000000002, "max_abs": 0.0, "pass": true},
+              "hift.source": {"relative_rmse": 6.431126773636063e-08, "cosine": 0.9999999999999988, "max_abs": 1.1175870895385742e-08, "pass": true},
+              "hift.waveform": {"relative_rmse": 1.3386671383044037e-05, "cosine": 0.9999999999104145, "max_abs": 4.489906132221222e-06, "pass": true}
+            }
+          },
+          "linux-x86-cpu-arm-mel": {
+            "samples": 17280,
+            "mel_sha256": "6d7a9483f60e23f8a6f44f2e46897abf6bbfa768b6801b68144995cb1262ee4c",
+            "finalize": true,
+            "pass": true,
+            "checkpoints": {
+              "hift.f0": {"relative_rmse": 0.0, "cosine": 1.0000000000000002, "max_abs": 0.0, "pass": true},
+              "hift.source": {"relative_rmse": 7.102705647232923e-08, "cosine": 0.9999999999999982, "max_abs": 1.1175870895385742e-08, "pass": true},
+              "hift.waveform": {"relative_rmse": 1.863620305205325e-05, "cosine": 0.99999999982635, "max_abs": 6.301328539848328e-06, "pass": true}
+            }
+          },
+          "linux-x86-cpu-x86-mel": {
+            "samples": 17280,
+            "mel_sha256": "f72940f9c99be08e14334c02f9fe9b925358fc60488ccb5fec97773bc1c3cfac",
+            "finalize": true,
+            "pass": true,
+            "checkpoints": {
+              "hift.f0": {"relative_rmse": 0.0, "cosine": 0.9999999999999999, "max_abs": 0.0, "pass": true},
+              "hift.source": {"relative_rmse": 5.9239268519786637e-08, "cosine": 0.9999999999999988, "max_abs": 1.1175870895385742e-08, "pass": true},
+              "hift.waveform": {"relative_rmse": 2.5168472854117752e-05, "cosine": 0.9999999996835823, "max_abs": 1.0920688509941101e-05, "pass": true}
+            }
+          }
+        }
+      },
+      "epyc_9334_radv_34552": {
+        "torch": "2.10.0+rocm7.2.4.git3d3aa833",
+        "hift_gguf_sha256": "4f2c4c31db22e3f3c6db972038897351e1ceb38522b4a18d5b5e5da1277fb784",
+        "probe_sha256": "3acc06efb7889110fda5b1cbe847e724dc6f8ea7bf89a21f6e08ece948ecd905",
+        "rows": {
+          "arm-final-cpu": {
+            "samples": 17280,
+            "mel_sha256": "6d7a9483f60e23f8a6f44f2e46897abf6bbfa768b6801b68144995cb1262ee4c",
+            "finalize": true,
+            "pass": true,
+            "device_calls": 0,
+            "trace_sha256": "962df75120aa5443cd510ebce7a293835f0aa8ddc98cae0a889268a64fd42932",
+            "checkpoints": {
+              "hift.f0": {"relative_rmse": 0.0, "cosine": 0.9999999999999999, "max_abs": 0.0, "pass": true},
+              "hift.source": {"relative_rmse": 5.480982974988122e-08, "cosine": 0.9999999999999987, "max_abs": 1.1175870895385742e-08, "pass": true},
+              "hift.waveform": {"relative_rmse": 1.072831960593386e-05, "cosine": 0.9999999999424575, "max_abs": 4.983041435480118e-06, "pass": true}
+            }
+          },
+          "arm-final-vulkan": {
+            "samples": 17280,
+            "mel_sha256": "6d7a9483f60e23f8a6f44f2e46897abf6bbfa768b6801b68144995cb1262ee4c",
+            "finalize": true,
+            "pass": true,
+            "device_calls": 83,
+            "trace_sha256": "2ebe05ead9c60644aa8d9b1ff8b98751ae89b3b6255704cd61ad418a137e62ad",
+            "checkpoints": {
+              "hift.f0": {"relative_rmse": 0.0, "cosine": 0.9999999999999999, "max_abs": 0.0, "pass": true},
+              "hift.source": {"relative_rmse": 5.480982974988122e-08, "cosine": 0.9999999999999987, "max_abs": 1.1175870895385742e-08, "pass": true},
+              "hift.waveform": {"relative_rmse": 8.86682163969574e-06, "cosine": 0.9999999999606903, "max_abs": 3.982335329055786e-06, "pass": true}
+            }
+          },
+          "x86-final-cpu": {
+            "samples": 17280,
+            "mel_sha256": "f72940f9c99be08e14334c02f9fe9b925358fc60488ccb5fec97773bc1c3cfac",
+            "finalize": true,
+            "pass": true,
+            "device_calls": 0,
+            "trace_sha256": "c271a709f2e5c8108d2740b6087e40f4f6d2b454ad90bbd9c7fa42718fda77db",
+            "checkpoints": {
+              "hift.f0": {"relative_rmse": 0.0, "cosine": 1.0, "max_abs": 0.0, "pass": true},
+              "hift.source": {"relative_rmse": 5.2850740100343445e-08, "cosine": 0.9999999999999988, "max_abs": 7.450580596923828e-09, "pass": true},
+              "hift.waveform": {"relative_rmse": 2.1497147960230972e-05, "cosine": 0.9999999997689377, "max_abs": 6.468966603279114e-06, "pass": true}
+            }
+          },
+          "x86-final-vulkan": {
+            "samples": 17280,
+            "mel_sha256": "f72940f9c99be08e14334c02f9fe9b925358fc60488ccb5fec97773bc1c3cfac",
+            "finalize": true,
+            "pass": true,
+            "device_calls": 83,
+            "trace_sha256": "dbd71d66393e2dbbd9c6f79be00a79f99ca443a582fc72465fb45ca3f0753762",
+            "checkpoints": {
+              "hift.f0": {"relative_rmse": 0.0, "cosine": 1.0, "max_abs": 0.0, "pass": true},
+              "hift.source": {"relative_rmse": 5.2850740100343445e-08, "cosine": 0.9999999999999988, "max_abs": 7.450580596923828e-09, "pass": true},
+              "hift.waveform": {"relative_rmse": 2.043057435082521e-05, "cosine": 0.9999999997913054, "max_abs": 6.539281457662582e-06, "pass": true}
+            }
+          },
+          "arm-nonfinal-cpu": {
+            "samples": 13440,
+            "mel_sha256": "6d7a9483f60e23f8a6f44f2e46897abf6bbfa768b6801b68144995cb1262ee4c",
+            "finalize": false,
+            "pass": true,
+            "device_calls": 0,
+            "trace_sha256": "3290c2e16ff1d3f3ea8271905e19bb96d05ce3ade2ea4d48d58bed2546fa476e",
+            "checkpoints": {
+              "hift.f0": {"relative_rmse": 0.0, "cosine": 1.0000000000000002, "max_abs": 0.0, "pass": true},
+              "hift.source": {"relative_rmse": 5.4971271012573145e-08, "cosine": 0.9999999999999984, "max_abs": 1.1175870895385742e-08, "pass": true},
+              "hift.waveform": {"relative_rmse": 1.0729620428162386e-05, "cosine": 0.999999999942443, "max_abs": 4.983041435480118e-06, "pass": true}
+            }
+          },
+          "arm-nonfinal-vulkan": {
+            "samples": 13440,
+            "mel_sha256": "6d7a9483f60e23f8a6f44f2e46897abf6bbfa768b6801b68144995cb1262ee4c",
+            "finalize": false,
+            "pass": true,
+            "device_calls": 83,
+            "trace_sha256": "01e1fe71d5661c3ae720c6a8d93d30e6dcf12182555701a8cb5d7163e2a7450d",
+            "checkpoints": {
+              "hift.f0": {"relative_rmse": 0.0, "cosine": 1.0000000000000002, "max_abs": 0.0, "pass": true},
+              "hift.source": {"relative_rmse": 5.4971271012573145e-08, "cosine": 0.9999999999999984, "max_abs": 1.1175870895385742e-08, "pass": true},
+              "hift.waveform": {"relative_rmse": 8.867738939134884e-06, "cosine": 0.9999999999606815, "max_abs": 3.982335329055786e-06, "pass": true}
+            }
+          }
+        }
+      }
+    },
+    "different_archived_flow_mels_same_noise": {
+      "mel_relative_rmse": 7.555540526150703e-06,
+      "official_f64_hift": {
+        "hift.f0": {"relative_rmse": 9.97112171430029e-06, "cosine": 0.9999999999506988, "max_abs": 0.0112457275390625, "pass": true},
+        "hift.source": {"relative_rmse": 0.0009333454053082558, "cosine": 0.9999995726892836, "max_abs": 6.291642785072327e-05, "pass": true},
+        "hift.spectrum": {"relative_rmse": 0.004791654432478672, "cosine": 0.9999885200537234, "max_abs": 0.3093397617340088, "pass": false},
+        "hift.stage.0": {"relative_rmse": 0.0018619729712493268, "cosine": 0.9999982729779625, "max_abs": 0.46040916442871094, "pass": false},
+        "hift.stage.1": {"relative_rmse": 0.06465369258965149, "cosine": 0.9979091407075522, "max_abs": 16.65491008758545, "pass": false},
+        "hift.stage.2": {"relative_rmse": 0.013628086441363579, "cosine": 0.9999073394488427, "max_abs": 7.665021657943726, "pass": false},
+        "hift.waveform": {"relative_rmse": 0.15069567707895984, "cosine": 0.9886407867722382, "max_abs": 0.049086212646216154, "pass": false}
+      },
+      "runtime_hift": {
+        "hift.f0": {"relative_rmse": 9.971112681138337e-06, "cosine": 0.9999999999506988, "max_abs": 0.0112457275390625, "pass": true},
+        "hift.source": {"relative_rmse": 0.0009332253530764405, "cosine": 0.999999572690133, "max_abs": 6.291735917329788e-05, "pass": true},
+        "hift.waveform": {"relative_rmse": 0.1507662975428476, "cosine": 0.9886395620570856, "max_abs": 0.04908400820568204, "pass": false}
+      }
+    },
+    "extended_fixtures": {
+      "longer": {
+        "input_sha256": "0349db235423a7681c30c1bb949375bdcb3b56a88af9f22753bf7ea11cdd99f9",
+        "reference_seconds": 2.219445959010045,
+        "policies": {
+          "cpu": {
+            "checkpoints_passed": 15,
+            "worst_relative_rmse": 4.9003880760461544e-05,
+            "stage_0": {"relative_rmse": 1.608287049146453e-06, "cosine": 0.9999999999987084, "max_abs": 0.0001430511474609375, "pass": true},
+            "waveform": {"relative_rmse": 2.304964131621946e-05, "cosine": 0.9999999997346753, "max_abs": 2.08243727684021e-06, "pass": true}
+          },
+          "vulkan": {
+            "checkpoints_passed": 15,
+            "worst_relative_rmse": 4.9003880760461544e-05,
+            "stage_0": {"relative_rmse": 1.7187139819129577e-06, "cosine": 0.9999999999985243, "max_abs": 0.0002803802490234375, "pass": true},
+            "waveform": {"relative_rmse": 2.213834703859626e-05, "cosine": 0.9999999997550736, "max_abs": 1.8719583749771118e-06, "pass": true}
+          }
+        }
+      },
+      "nonfinal": {
+        "input_sha256": "b52fc58ec2251aed4047e1193ca9d7a2cffc5f4fb65e5562c5272ad6e6a7570d",
+        "reference_seconds": 0.36801141599426046,
+        "policies": {
+          "cpu": {
+            "checkpoints_passed": 15,
+            "worst_relative_rmse": 5.089321194378783e-05,
+            "stage_0": {"relative_rmse": 1.381420144860128e-06, "cosine": 0.9999999999990493, "max_abs": 0.0001049041748046875, "pass": true},
+            "waveform": {"relative_rmse": 5.089321194378783e-05, "cosine": 0.9999999987053799, "max_abs": 3.044726327061653e-06, "pass": true}
+          },
+          "vulkan": {
+            "checkpoints_passed": 15,
+            "worst_relative_rmse": 4.2495891075254726e-05,
+            "stage_0": {"relative_rmse": 1.3693951930188876e-06, "cosine": 0.9999999999990661, "max_abs": 0.0001010894775390625, "pass": true},
+            "waveform": {"relative_rmse": 4.2495891075254726e-05, "cosine": 0.9999999990972881, "max_abs": 2.544838935136795e-06, "pass": true}
+          }
+        }
+      }
+    },
+    "m3_short_speech": {
+      "cli_sha256": "e5f8231b8f069073ddd83f4bbe3e6f50ced7767474f89a344f0c9b0c1d6a29d4",
+      "server_sha256": "f646000d80f854a87707970375261e4a593404815e43e8048f39fa946967b2f9",
+      "sampled_talker_ids_match": true,
+      "entrypoints": {
+        "cpu": {
+          "speech_tokens": 18,
+          "cli_samples": 17280,
+          "cli_seconds": 80.559,
+          "cli_wav_sha256": "aea41507325d300df31d28bf944900b7ba7da3a314c378f0bc91c3f7a47fb212",
+          "http": {
+            "device_projections": 0,
+            "samples": 17280,
+            "requests": {
+              "wav": {
+                "status": 200,
+                "wall_seconds": 76.41345950000687,
+                "cli_pcm16": {
+                  "max_abs": 0.0,
+                  "rmse": 0.0,
+                  "relative_rmse": 0.0,
+                  "cosine": 0.9999999999999999,
+                  "gate": {
+                    "maximum_relative_rmse": 0.01,
+                    "minimum_cosine": 0.9999,
+                    "maximum_absolute_error": 0.01
+                  },
+                  "pass": true
+                }
+              },
+              "pcm": {
+                "status": 200,
+                "wall_seconds": 76.44215708298725,
+                "cli_pcm16": {
+                  "max_abs": 0.0,
+                  "rmse": 0.0,
+                  "relative_rmse": 0.0,
+                  "cosine": 0.9999999999999999,
+                  "gate": {
+                    "maximum_relative_rmse": 0.01,
+                    "minimum_cosine": 0.9999,
+                    "maximum_absolute_error": 0.01
+                  },
+                  "pass": true
+                }
+              },
+              "sse": {
+                "status": 200,
+                "wall_seconds": 213.6688615000021,
+                "chunks": 2,
+                "speech_tokens": 18,
+                "samples": 17280,
+                "terminated": false,
+                "cancelled": false
+              }
+            }
+          }
+        },
+        "vulkan": {
+          "speech_tokens": 18,
+          "cli_samples": 17280,
+          "cli_seconds": 19.444,
+          "cli_wav_sha256": "c5f2482e3e262558abd88c4061c039f5cc2a7f8b3570c78f5e9b2e835afad1b0",
+          "http": {
+            "device_projections": 2552,
+            "samples": 17280,
+            "requests": {
+              "wav": {
+                "status": 200,
+                "wall_seconds": 16.755434917009552,
+                "cli_pcm16": {
+                  "max_abs": 0.0,
+                  "rmse": 0.0,
+                  "relative_rmse": 0.0,
+                  "cosine": 0.9999999999999999,
+                  "gate": {
+                    "maximum_relative_rmse": 0.01,
+                    "minimum_cosine": 0.9999,
+                    "maximum_absolute_error": 0.01
+                  },
+                  "pass": true
+                }
+              },
+              "pcm": {
+                "status": 200,
+                "wall_seconds": 16.464018375001615,
+                "cli_pcm16": {
+                  "max_abs": 0.0,
+                  "rmse": 0.0,
+                  "relative_rmse": 0.0,
+                  "cosine": 0.9999999999999999,
+                  "gate": {
+                    "maximum_relative_rmse": 0.01,
+                    "minimum_cosine": 0.9999,
+                    "maximum_absolute_error": 0.01
+                  },
+                  "pass": true
+                }
+              },
+              "sse": {
+                "status": 200,
+                "wall_seconds": 25.940752291993704,
+                "chunks": 2,
+                "speech_tokens": 18,
+                "samples": 17280,
+                "terminated": false,
+                "cancelled": false
+              }
+            }
+          }
+        }
+      },
+      "http_vulkan_against_cpu": {
+        "http.pcm": {"relative_rmse": 4.558716456927667e-05, "cosine": 0.9999999989609906, "max_abs": 3.0517578125e-05, "pass": true},
+        "stream.pcm": {"relative_rmse": 5.0477583847928315e-05, "cosine": 0.9999999987260795, "max_abs": 3.0517578125e-05, "pass": true}
+      }
+    },
+    "tests": {
+      "isolated_sophon_rust_passed": 30,
+      "python_oracle_passed": 41,
+      "real_code2wav_rust_runs_passed": 4,
+      "full_rust_library": {
+        "passed": 2122,
+        "failed": 9,
+        "ignored": 313,
+        "baseline_passed": 2121,
+        "failure_names_match_baseline": true
+      }
+    },
+    "native_radv_34552_speech": {
+      "runtime_sha256": {
+        "rust-model-inference": "038aa84923a3c06d19d428d0cc1c88f94f360a2c33a81d401536243e399a607b",
+        "rust-model-server": "396abb3d03f0eab914e9a78d52cdfe168ea76cdacb555e1ce2439171821b5614"
+      },
+      "weights_sha256": {
+        "talker-F32.gguf": "80a0fa26620fab97caa2364e0d54b1742d0d60949ff709553c57d22c9d30b902",
+        "flow-F32.gguf": "affddddc464b0c8762d1e6ca8dbfb1edddf901a02b504f3c8ebbbd9fcf7fe819",
+        "hift-F32.gguf": "4f2c4c31db22e3f3c6db972038897351e1ceb38522b4a18d5b5e5da1277fb784",
+        "code2wav-F32.gguf": "0739a5db05b8ade997aec8388442eb53ef53608b92cba5b060035ea1199e2a96"
+      },
+      "talker_sampled_token_ids": [
+        6564,
+        4867,
+        295,
+        968,
+        1667,
+        3620,
+        4755,
+        4514,
+        4595,
+        4778,
+        4427,
+        4400,
+        4397,
+        5153,
+        5411,
+        2243,
+        29,
+        31,
+        31
+      ],
+      "policies": {
+        "cpu": {
+          "cli": {
+            "samples": 17280,
+            "speech_tokens": 18,
+            "seconds": 51.159,
+            "wav_sha256": "86eb88ccb2e0e870caf990b581c1956556419fd6e54d79bc55b54a8acbb06edc"
+          },
+          "http": {
+            "wav": {
+              "status": 200,
+              "wall_seconds": 40.394905098999516,
+              "cli_pcm16": {"relative_rmse": 0.0, "cosine": 1.0, "max_abs": 0.0, "pass": true}
+            },
+            "pcm": {
+              "status": 200,
+              "wall_seconds": 34.7678969009994,
+              "cli_pcm16": {"relative_rmse": 0.0, "cosine": 1.0, "max_abs": 0.0, "pass": true}
+            },
+            "sse": {
+              "status": 200,
+              "wall_seconds": 44.303414101999806,
+              "chunks": 2,
+              "samples": 17280
+            }
+          },
+          "http_vulkan_projections": 0
+        },
+        "auto": {
+          "cli": {
+            "samples": 17280,
+            "speech_tokens": 18,
+            "seconds": 13.773,
+            "wav_sha256": "6b2a1d380d762d6ee90dab7a287f83d0623a74028c15e9f960807c2fdc17c840"
+          },
+          "http": {
+            "wav": {
+              "status": 200,
+              "wall_seconds": 12.250374793999072,
+              "cli_pcm16": {"relative_rmse": 0.0, "cosine": 1.0000000000000002, "max_abs": 0.0, "pass": true}
+            },
+            "pcm": {
+              "status": 200,
+              "wall_seconds": 11.9332002200008,
+              "cli_pcm16": {"relative_rmse": 0.0, "cosine": 1.0000000000000002, "max_abs": 0.0, "pass": true}
+            },
+            "sse": {
+              "status": 200,
+              "wall_seconds": 23.171429681999143,
+              "chunks": 2,
+              "samples": 17280
+            }
+          },
+          "http_vulkan_projections": 2552
+        },
+        "vulkan": {
+          "cli": {
+            "samples": 17280,
+            "speech_tokens": 18,
+            "seconds": 18.494,
+            "wav_sha256": "6b2a1d380d762d6ee90dab7a287f83d0623a74028c15e9f960807c2fdc17c840"
+          },
+          "http": {
+            "wav": {
+              "status": 200,
+              "wall_seconds": 13.332461564999903,
+              "cli_pcm16": {"relative_rmse": 0.0, "cosine": 1.0000000000000002, "max_abs": 0.0, "pass": true}
+            },
+            "pcm": {
+              "status": 200,
+              "wall_seconds": 13.387357871999484,
+              "cli_pcm16": {"relative_rmse": 0.0, "cosine": 1.0000000000000002, "max_abs": 0.0, "pass": true}
+            },
+            "sse": {
+              "status": 200,
+              "wall_seconds": 22.528935426000317,
+              "chunks": 2,
+              "samples": 17280
+            }
+          },
+          "http_vulkan_projections": 2552
+        }
+      },
+      "device_against_cpu": {
+        "vulkan": {
+          "flow.mel": {"relative_rmse": 0.0, "cosine": 0.9999999999999999, "max_abs": 0.0, "pass": true},
+          "hift.f0": {"relative_rmse": 0.0, "cosine": 1.0, "max_abs": 0.0, "pass": true},
+          "hift.source": {"relative_rmse": 0.0, "cosine": 1.0, "max_abs": 0.0, "pass": true},
+          "hift.waveform": {"relative_rmse": 4.247717007225656e-06, "cosine": 0.9999999999909825, "max_abs": 1.8514692783355713e-06, "pass": true},
+          "cli_pcm16": {"relative_rmse": 4.7574977937793105e-05, "cosine": 0.9999999988683288, "max_abs": 3.0517578125e-05, "pass": true},
+          "http.pcm": {"relative_rmse": 4.7574977937793105e-05, "cosine": 0.9999999988683288, "max_abs": 3.0517578125e-05, "pass": true},
+          "stream.pcm": {"relative_rmse": 5.8451034821249454e-05, "cosine": 0.999999998291776, "max_abs": 3.0517578125e-05, "pass": true}
+        },
+        "auto": {
+          "flow.mel": {"relative_rmse": 0.0, "cosine": 0.9999999999999999, "max_abs": 0.0, "pass": true},
+          "hift.f0": {"relative_rmse": 0.0, "cosine": 1.0, "max_abs": 0.0, "pass": true},
+          "hift.source": {"relative_rmse": 0.0, "cosine": 1.0, "max_abs": 0.0, "pass": true},
+          "hift.waveform": {"relative_rmse": 4.247717007225656e-06, "cosine": 0.9999999999909825, "max_abs": 1.8514692783355713e-06, "pass": true},
+          "cli_pcm16": {"relative_rmse": 4.7574977937793105e-05, "cosine": 0.9999999988683288, "max_abs": 3.0517578125e-05, "pass": true},
+          "http.pcm": {"relative_rmse": 4.7574977937793105e-05, "cosine": 0.9999999988683288, "max_abs": 3.0517578125e-05, "pass": true},
+          "stream.pcm": {"relative_rmse": 5.8451034821249454e-05, "cosine": 0.999999998291776, "max_abs": 3.0517578125e-05, "pass": true}
+        }
+      },
+      "native_cpu_against_m3_cpu": {
+        "talker_ids_match": true,
+        "flow.mel": {"relative_rmse": 7.555537342622485e-06, "cosine": 0.9999999999715457, "max_abs": 0.0008273124694824219, "pass": true},
+        "hift.f0": {"relative_rmse": 9.974316276920118e-06, "cosine": 0.9999999999506699, "max_abs": 0.0113067626953125, "pass": true},
+        "hift.source": {"relative_rmse": 0.0009298883993181844, "cosine": 0.9999995749290894, "max_abs": 6.291735917329788e-05, "pass": true},
+        "hift.waveform": {"relative_rmse": 0.14888025579644043, "cosine": 0.9889129517204158, "max_abs": 0.04874940635636449, "pass": false}
+      },
+      "official_f64_same_input_using_m3_export": {
+        "m3": {
+          "hift.f0": {"relative_rmse": 0.0, "cosine": 1.0000000000000002, "max_abs": 0.0, "pass": true},
+          "hift.source": {"relative_rmse": 6.387324456210286e-08, "cosine": 0.9999999999999984, "max_abs": 1.1175870895385742e-08, "pass": true},
+          "hift.waveform": {"relative_rmse": 1.7332913333864582e-05, "cosine": 0.9999999998498132, "max_abs": 6.2193721532821655e-06, "pass": true}
+        },
+        "epyc": {
+          "hift.f0": {"relative_rmse": 1.1700448921673598e-07, "cosine": 0.9999999999999931, "max_abs": 9.357929229736328e-05, "pass": true},
+          "hift.source": {"relative_rmse": 2.3709855123424703e-05, "cosine": 0.9999999997499166, "max_abs": 1.9259750843048096e-06, "pass": true},
+          "hift.waveform": {"relative_rmse": 0.0021919620422388326, "cosine": 0.9999975977432543, "max_abs": 0.0008453354239463806, "pass": true}
+        }
+      }
+    },
+    "pinned_source_weight_norm_against_fused_gguf": {
+      "source_hift_pt_sha256": "b279d7641eb97ae55b3b540cfba4f953c26492a2df758328a89a4d007ab87a65",
+      "torch": "2.10.0",
+      "rows": {
+        "arm-final": {
+          "mel_sha256": "6d7a9483f60e23f8a6f44f2e46897abf6bbfa768b6801b68144995cb1262ee4c",
+          "checkpoints": 7,
+          "worst_intermediate_relative_rmse": 0.00010820106806354009,
+          "f0_relative_rmse": 8.616384922466801e-08,
+          "waveform": {
+            "relative_rmse": 0.00023175657997208548,
+            "max_abs": 8.640065789222717e-05,
+            "cosine": 0.9999999731456848,
+            "pass": true
+          }
+        },
+        "x86-final": {
+          "mel_sha256": "f72940f9c99be08e14334c02f9fe9b925358fc60488ccb5fec97773bc1c3cfac",
+          "checkpoints": 7,
+          "worst_intermediate_relative_rmse": 0.00032467902224143875,
+          "f0_relative_rmse": 9.34964739929125e-08,
+          "waveform": {
+            "relative_rmse": 0.0007308219143418762,
+            "max_abs": 0.00028147920966148376,
+            "cosine": 0.9999997329562305,
+            "pass": true
+          }
+        },
+        "arm-nonfinal": {
+          "mel_sha256": "6d7a9483f60e23f8a6f44f2e46897abf6bbfa768b6801b68144995cb1262ee4c",
+          "checkpoints": 7,
+          "worst_intermediate_relative_rmse": 0.000118080466649535,
+          "f0_relative_rmse": 6.01543622548753e-08,
+          "waveform": {
+            "relative_rmse": 0.00023123996620215355,
+            "max_abs": 8.616968989372253e-05,
+            "cosine": 0.9999999732653763,
+            "pass": true
+          }
+        }
+      }
+    }
   }
 }

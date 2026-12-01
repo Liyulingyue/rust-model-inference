@@ -263,5 +263,284 @@
     ],
     "ffmpeg9_video_fixture_passed": true,
     "oracle_unit_tests_passed": 41
+  },
+  "radv_34552": {
+    "source": "3ec30122024d1d58da72d1787d52c77abcb41dfc",
+    "host": "Linux x86-64, AMD EPYC 9334, AMD Radeon Graphics (RADV NAVI31), Mesa 25.2.8",
+    "profile": "release-fast (no LTO), four threads",
+    "download": {
+      "file_count": 57,
+      "bytes": 40332620227,
+      "source_revision": "990d6a74bbf15c1765a6f7736fa839f423fd5b59",
+      "receipt_sha256": "08c299bb9e518d5520cf63c0c0c7126773992df94c3dbb7fc428ea10e9d7a4e5"
+    },
+    "runtime_sha256": {
+      "rust-model-inference": "038aa84923a3c06d19d428d0cc1c88f94f360a2c33a81d401536243e399a607b",
+      "rust-model-server": "396abb3d03f0eab914e9a78d52cdfe168ea76cdacb555e1ce2439171821b5614"
+    },
+    "source_manifest_sha256": "02500395e003d250be0804abc9d7620bf8ddae2e4a8bc946b1fce0955a3c98d1",
+    "runtime_patch_sha256": "4ecb30b169a739f0f23957dfe0648b4be9434f8ed9f215de175b507a0879ac54",
+    "weights_sha256": {
+      "thinker-Q4_0.gguf": "7149d9db0dc60aaecdf41152f8b882e7a4f72af1ee8d575486e45f7fae7b4bac",
+      "audio-Q4_0.gguf": "06180f920cfb43812fd050178c4f89d46df6873ae5665611f32e3dedf5a9a79b",
+      "vision-lossless-mmproj-F32.gguf": "38c73644e80b490e5d2ab1669cb0202d97f570f14f9bd8d70166145f411400a0"
+    },
+    "fixture": {
+      "video_sha256": "5a2310289adaa28f7c2319cef4adc73b2e6642d3c2cdd52a36cb48ead1c4dc7b",
+      "frame_indices": [
+        0,
+        2,
+        4,
+        6,
+        8
+      ],
+      "timestamps": [
+        0.2857142857142857,
+        1.4285714285714284,
+        2.2857142857142856
+      ],
+      "grid_thw": [
+        [
+          3,
+          2,
+          4
+        ]
+      ],
+      "projected_shape": [
+        6,
+        5120
+      ]
+    },
+    "vision_cpu": {
+      "reference": {
+        "class": "transformers.models.qwen3_vl.modeling_qwen3_vl.Qwen3VLVisionModel",
+        "transformers": "4.57.6",
+        "torch": "2.10.0+rocm7.2.4.git3d3aa833",
+        "numpy": "2.4.6",
+        "attention": "eager",
+        "vision_module_sha256": "dd63ed3b124232735b3dca1bfa28f9d6b0d3f7182afcb75dde8f3e724b2b22da",
+        "processor_class": "Qwen3VLVideoProcessor",
+        "processor_module_sha256": "a49a83fc45cd9baa3e391a68af79743c70d47b86d7d6c81a262fda4104f89db7",
+        "threads": 4,
+        "interop_threads": 1,
+        "compute": "cpu",
+        "dtype": "f32",
+        "vision_only": true,
+        "parameters": 595266800,
+        "inference_seconds": 0.32574582699999155
+      },
+      "patches": {
+        "checkpoints": 96,
+        "passed": 96,
+        "worst_checkpoint": {
+          "name": "blocks.26",
+          "patch": 0,
+          "max_abs": 2.113525390625,
+          "rmse": 0.024117268732203642,
+          "relative_rmse": 0.00047228464539506476,
+          "cosine": 0.9999999177569954,
+          "pass": true
+        },
+        "min_cosine": 0.999999900232839
+      },
+      "gates": {
+        "relative_rmse_max": 0.001,
+        "cosine_min": 0.999999
+      }
+    },
+    "thinker_cpu": {
+      "prompt_ids_matched": 49,
+      "video_rotary_positions_match": true,
+      "greedy_ids": [
+        1151,
+        151645
+      ],
+      "reference_forward_seconds": 180.1244819629992,
+      "gate": {
+        "maximum_relative_rmse": 0.03,
+        "minimum_cosine": 0.999
+      },
+      "records": [
+        {
+          "step": 0,
+          "greedy_id": 1151,
+          "greedy_margin": 4.62065315246582,
+          "seconds": null,
+          "rust_metrics": {
+            "max_abs": 0.007036924362182617,
+            "rmse": 0.001203135534301099,
+            "relative_rmse": 0.0002923397398151981,
+            "cosine": 0.9999999706464315
+          },
+          "rust_greedy_id": 1151,
+          "numerical_gate_pass": true,
+          "greedy_match": true
+        },
+        {
+          "step": 1,
+          "greedy_id": 151645,
+          "greedy_margin": 9.817007064819336,
+          "seconds": null,
+          "rust_metrics": {
+            "max_abs": 0.00420379638671875,
+            "rmse": 0.001073914150073374,
+            "relative_rmse": 0.00011847061790619295,
+            "cosine": 0.9999999972632161
+          },
+          "rust_greedy_id": 151645,
+          "numerical_gate_pass": true,
+          "greedy_match": true
+        }
+      ]
+    },
+    "strict_vulkan_contract": {
+      "prefill_tokens": 49,
+      "decode_steps": 2,
+      "relative_l2": {
+        "logits": [
+          0.0002959217,
+          0.0001236955,
+          0.0001975052
+        ],
+        "KV": [
+          0.0004238044,
+          0.0002766829,
+          0.0003143437
+        ]
+      },
+      "limit": 0.05,
+      "pass": true
+    },
+    "entrypoints": {
+      "cpu": {
+        "policy": "cpu",
+        "chat": "red",
+        "mixed": "red",
+        "http_batch": "red",
+        "http_sse": "red",
+        "jev_probabilities": {
+          "A": 0.9999419450759888,
+          "B": 5.8039444411406294e-05
+        },
+        "grouped_probabilities": {
+          "A": 0.9999524354934692,
+          "B": 4.7589343012077734e-05
+        },
+        "cli_http_deltas": [
+          0.0,
+          0.0
+        ],
+        "invalid_requests": 4,
+        "resident_decoder_calls": {
+          "chat.log": 0,
+          "single.log": 0,
+          "grouped.log": 0,
+          "mixed.log": 0,
+          "server.log": 0
+        },
+        "times": {
+          "cli_chat": 80.07977027299967,
+          "cli_single": 108.67892156099879,
+          "cli_grouped": 118.8460563259996,
+          "cli_mixed": 129.24819898900023,
+          "http_batch": 54.86037198899976,
+          "http_sse": 54.09588619199894,
+          "http_mixed": 128.91380184699847,
+          "http_mixed-sse": 129.969564514,
+          "http_single": 100.30453998700068,
+          "http_grouped": 94.65936013400096,
+          "http_url": 0.0014840759995422559,
+          "http_context": 0.08426411700020253,
+          "http_orphan-image": 0.04194698100036476,
+          "http_duplicate-video": 0.04183130100136623
+        }
+      },
+      "auto": {
+        "policy": "auto",
+        "chat": "red",
+        "mixed": "red",
+        "http_batch": "red",
+        "http_sse": "red",
+        "jev_probabilities": {
+          "A": 0.9999419450759888,
+          "B": 5.809204958495684e-05
+        },
+        "grouped_probabilities": {
+          "A": 0.9999524354934692,
+          "B": 4.7582263505319133e-05
+        },
+        "cli_http_deltas": [
+          0.0,
+          0.0
+        ],
+        "invalid_requests": 4,
+        "resident_decoder_calls": {
+          "chat.log": 2,
+          "single.log": 2,
+          "grouped.log": 2,
+          "mixed.log": 3,
+          "server.log": 14
+        },
+        "times": {
+          "cli_chat": 18.83220012000129,
+          "cli_single": 26.24387242800003,
+          "cli_grouped": 25.019766830000663,
+          "cli_mixed": 32.82831359800002,
+          "http_batch": 17.595430777999354,
+          "http_sse": 15.956279671001539,
+          "http_mixed": 31.12055523900017,
+          "http_mixed-sse": 31.96176172000014,
+          "http_single": 23.98792181600038,
+          "http_grouped": 22.80495448399961,
+          "http_url": 0.0015386119994218461,
+          "http_context": 0.043630035001115175,
+          "http_orphan-image": 0.04264117599996098,
+          "http_duplicate-video": 0.042542746999970404
+        }
+      },
+      "vulkan": {
+        "policy": "vulkan",
+        "chat": "red",
+        "mixed": "red",
+        "http_batch": "red",
+        "http_sse": "red",
+        "jev_probabilities": {
+          "A": 0.9999419450759888,
+          "B": 5.809204958495684e-05
+        },
+        "grouped_probabilities": {
+          "A": 0.9999524354934692,
+          "B": 4.7582263505319133e-05
+        },
+        "cli_http_deltas": [
+          0.0,
+          0.0
+        ],
+        "invalid_requests": 4,
+        "resident_decoder_calls": {
+          "chat.log": 2,
+          "single.log": 2,
+          "grouped.log": 2,
+          "mixed.log": 3,
+          "server.log": 14
+        },
+        "times": {
+          "cli_chat": 37.39483517100052,
+          "cli_single": 61.57996148500024,
+          "cli_grouped": 47.83903562299929,
+          "cli_mixed": 52.02606871200078,
+          "http_batch": 26.799673893001454,
+          "http_sse": 42.17738770200049,
+          "http_mixed": 42.19769746699967,
+          "http_mixed-sse": 31.562698194000404,
+          "http_single": 23.59491492500092,
+          "http_grouped": 21.703814330001478,
+          "http_url": 0.001252202999239671,
+          "http_context": 0.04265096900053322,
+          "http_orphan-image": 0.042088653000973864,
+          "http_duplicate-video": 0.04205032200115966
+        }
+      }
+    }
   }
 }

@@ -645,7 +645,7 @@ pub(crate) fn load_f32(
     Ok(values)
 }
 
-/// F32 Conv1d OIK weights; all arithmetic and dispatch belong to the shared operator.
+/// Conv1d with F32 OIK weights. F32 execution uses the shared operator.
 pub(crate) struct Conv {
     weight: Vec<f32>,
     bias: Vec<f32>,

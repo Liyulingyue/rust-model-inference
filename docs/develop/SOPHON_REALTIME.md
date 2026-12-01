@@ -8,7 +8,7 @@
 
 36206 的验证机直接从 ModelScope 下载了所需的 57 个源文件，逐一校验大小和 SHA256，并在远端生成 GGUF。只有本机能访问下载源时，可用 SSH 管道转发并在远端校验。2026-11-19 的 M3 Max 验证使用了当时指定的本机 `models/` 目录。各次验证按主机和构建分别留证。
 
-转换使用 [现有转换器](../../tools/converter/sophon_realtime/README.md)，支持 F32/F16/BF16/Q8_0/Q4_0/Q4_1/Q4_K/Q5_K/Q6_K。原始 thinker 是带 channel scale 的 FP8 权重与动态 FP8 激活；GGUF 是 weight-only 路径，不能把它称为原生 FP8 加速。HiFT 在九种 requested 格式中均实际保存为 F32。
+转换使用 [现有转换器](../../tools/converter/sophon_realtime/README.md)，支持 F32/F16/BF16/Q8_0/Q4_0/Q4_1/Q4_K/Q5_K/Q6_K。原始 thinker 是带 channel scale 的 FP8 权重与动态 FP8 激活；GGUF 是 weight-only 路径，不能把它称为原生 FP8 加速。HiFT 权重在九种格式中均保存为 F32。音高预测按发布版在 CPU 上以 F64 计算，输出转回 F32。其余 HiFT 算子按计算策略分发。[HiFT 验证](../../tools/oracle/sophon_realtime/validation.md#2026-12-01-released-hift-pitch-precision)
 
 ## 模型与组件
 

@@ -446,7 +446,8 @@ def hift_reference(model, inputs, *, f0_precision="f64"):
     import torch
 
     mel = torch.from_numpy(inputs["mel"])[None]
-    final = inputs.get("hift_finalize", inputs["finalize"])
+    hift_finalize = inputs.get("hift_finalize")
+    final = hift_finalize if isinstance(hift_finalize, bool) else inputs["finalize"]
     # The released inference path computes F0 in F64 before casting back to mel dtype.
     dtype = torch.float64 if f0_precision == "f64" else mel.dtype
     f0 = model.f0_predictor.to(dtype=dtype)(mel.to(dtype), finalize=final).to(mel)

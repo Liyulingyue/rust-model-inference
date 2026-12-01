@@ -588,3 +588,25 @@ With a 51-token context, the same video exercises the strict Vulkan model contra
 FFmpeg 9 removed the old `-vsync` option, and the FFmpeg executable on 36206 predates `-fps_mode`. The raw frame decoder assigns a synthetic constant-rate timeline so both versions emit the same sampled frames. The model timestamps use the original frame indices and FPS. The FFmpeg 9 fixture regression and all 41 Python oracle tests pass. The full Rust library suite increases from 2,118 to 2,121 passed with the same nine failures. Qwen3.5-0.8B text, image, n-gram and image-plus-tools entrypoint regressions also pass.
 
 Port 36206 verifies the streamed Linux executables before starting the test. The Auto CLI records resident RADV prefill and decode. The SSH connection then closes before the new RADV acceptance results can be collected. [Remote validation status](video-results.json)
+
+### 2026-12-01 Released HiFT pitch precision
+
+With identical mel and seed-0 excitation, the old M3 Max runtime's waveform rRMSE against the released HiFT is `0.026469` against `0.01`. The pinned inference computes all five pitch convolutions, ELUs and the classifier in F64, then casts to the mel dtype. The Rust predictor now does the same on the CPU pool. The remaining HiFT device path includes source projection, convolution, STFT and iSTFT.
+
+The same-mel replays pass for M3 Max CPU and strict Vulkan, Linux x86-64 CPU, and EPYC 9334 CPU and RADV on port 34552. The worst waveform rRMSE across the 13 replays is `2.517e-5`. The six EPYC replays include final and nonfinal inputs, with worst waveform rRMSE `2.150e-5`. Strict RADV records 83 component calls per replay. The 34552 host downloaded and verified all 57 pinned ModelScope files directly, totaling 40,332,620,227 bytes.
+
+The archived 64-frame Flow and nonfinal fixtures each pass all 15 independent checkpoints on M3 Max CPU and strict Vulkan. The longer fixture's HiFT stage 0 rRMSE is at most `1.719e-6` against `0.001`. CLI speech and HTTP WAV, PCM and SSE each return 17,280 samples at 24 kHz on both policies. Vulkan-to-CPU PCM16 waveform rRMSE is `4.559e-5` for batch and `5.048e-5` for SSE.
+
+In the cross-architecture replay, the archived Flow mels differ by rRMSE `7.556e-6`. Giving these two mels and the same noise to the independent F64 HiFT produces waveform rRMSE `0.150696`. The patched runtime reproduces the difference at `0.150766`. The cross-architecture waveform comparison still exceeds `0.01`. [Same-input, entrypoint and cross-architecture results](precision-results.json)
+
+The source `talker/hift.pt` replay also covers export rounding. With the original weight-normalization parameters and release-style F64 pitch, both final inputs and the nonfinal input agree with the fused GGUF on all 21 comparisons. The worst waveform rRMSE is `7.308e-4` against `0.01`. On the same inputs the worst F0 rRMSE is `9.350e-8`. The full Rust library run adds one passing test, with 2,122 passes, 313 ignored and the same nine failed test names as the baseline.
+
+### 2026-12-01 Native video and speech verification on port 34552
+
+The EPYC 9334 / RADV NAVI31 build uses the verified runtime source from `3ec301220` and Mesa 25.2.8. With Q4_0 Thinker, F32 vision, Q4_0 audio for mixed requests and F16 KV, CPU, Auto and strict Vulkan agree on `red` through CLI, HTTP batch and SSE. Single and grouped JEV probability differences between CLI and HTTP are zero within each policy. The device servers each record 14 resident Thinker calls. [Artifact and entrypoint results](video-results.json)
+
+The independent vision reference passes all 96 checks with worst rRMSE `4.723e-4` against `0.001`. The 49 prompt IDs, sampled frames and rotary positions agree exactly. Both Q4_0 logits and greedy comparisons pass, including the stop token, with worst rRMSE `2.923e-4` against `0.03`. The strict Vulkan prefill and two incremental steps also pass the CPU contract. Worst relative L2 is `2.959e-4` for logits and `4.238e-4` for KV against `0.05`. [Numerical results](video-results.json)
+
+The four-thread video CLI takes 80.08 s on CPU, 18.83 s on Auto and 37.39 s on strict Vulkan. The independent Thinker forward takes 180.12 s after video projection. The CPU and device jobs overlap, and CLI times include startup. [Timings](performance.json)
+
+Native F32 speech on CPU, Auto and strict Vulkan emits identical sampled Talker IDs and 17,280 samples. CLI WAV and HTTP WAV, PCM and SSE pass. Both device policies give PCM16 rRMSE `4.757e-5` for HTTP batch and `5.845e-5` for SSE against the same-host CPU at the `0.01` gate. Native CPU versus M3 Max CPU waveform rRMSE is `0.148880` on the same prompt and seed. [Speech and cross-architecture results](precision-results.json)
