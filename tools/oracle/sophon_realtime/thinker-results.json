@@ -18921,6 +18921,193 @@
             "http_jev": 4
           }
         }
+      },
+      "Q5_K": {
+        "cpu": {
+          "policy": "cpu",
+          "cli": {
+            "exit": 0,
+            "oracle": {
+              "steps": 8,
+              "pass": true,
+              "greedy_matches": 8,
+              "worst_rrmse": 0.0008303047359912621,
+              "minimum_cosine": 0.9999998612219544
+            },
+            "output": "Model: qwen3vl | n_embd=5120 n_layer=64 n_head=64 n_head_kv=8 n_ff=25600 | loaded in 64ms\nPrompt: 15 tokens\nOutput: 你好，我是智子，AI降临\n[8 output tokens in 69697ms]"
+          },
+          "chat": {
+            "text": "你好，我是智子，AI降临",
+            "cli_matches": true,
+            "prompt_ids": [
+              151644,
+              872,
+              198,
+              108386,
+              37945,
+              98237,
+              99534,
+              100157,
+              99283,
+              1773,
+              151645,
+              198,
+              151644,
+              77091,
+              198
+            ],
+            "generated_ids": [
+              108386,
+              3837,
+              104198,
+              99473,
+              44729,
+              3837,
+              15469,
+              111895
+            ],
+            "batch": {
+              "steps": 8,
+              "pass": true,
+              "greedy_matches": 8,
+              "worst_rrmse": 0.0008303047359912621,
+              "minimum_cosine": 0.9999998612219544
+            },
+            "sse": {
+              "steps": 8,
+              "pass": true,
+              "greedy_matches": 8,
+              "worst_rrmse": 0.0008303047359912621,
+              "minimum_cosine": 0.9999998612219544
+            }
+          },
+          "http_resident_calls": 0,
+          "single": {
+            "cli_choice": "A",
+            "http_choice": "A",
+            "max_abs_probability_difference": 0.0,
+            "pass": true
+          },
+          "grouped": {
+            "cli_choice": "A",
+            "http_choice": "A",
+            "max_abs_probability_difference": 0.0,
+            "pass": true
+          },
+          "device_replayed_on_cpu": false,
+          "pass": true
+        },
+        "auto": {
+          "policy": "auto",
+          "cli": {
+            "exit": 0,
+            "resident_calls": 8,
+            "output": "Model: qwen3vl | n_embd=5120 n_layer=64 n_head=64 n_head_kv=8 n_ff=25600 | loaded in 64ms\nPrompt: 15 tokens\nOutput: 你好，我是智子，AI降临\n[8 output tokens in 7096ms]",
+            "diagnostic_tail": [
+              "compute counters=device_cumulative ComputeStats { submissions: 760, static_uploads: 707, static_upload_bytes: 21991388224, host_write_bytes: 421024, host_read_bytes: 14665380, transfer_submissions: 706, live_allocation_bytes: 22128657952, peak_allocation_bytes: 22663472688 }",
+              "compute requested=Auto scope=resident_decoder backend=Vulkan rows=1",
+              "compute counters=device_cumulative ComputeStats { submissions: 768, static_uploads: 707, static_upload_bytes: 21991388224, host_write_bytes: 442016, host_read_bytes: 15838372, transfer_submissions: 706, live_allocation_bytes: 22128657952, peak_allocation_bytes: 22663472688 }",
+              "compute requested=Auto scope=resident_decoder backend=Vulkan rows=1",
+              "compute counters=device_cumulative ComputeStats { submissions: 776, static_uploads: 707, static_upload_bytes: 21991388224, host_write_bytes: 463008, host_read_bytes: 17011364, transfer_submissions: 706, live_allocation_bytes: 22128657952, peak_allocation_bytes: 22663472688 }",
+              "Prompt: 5.3 t/s | Generation: 1.9 t/s | end-to-end: 1.1 tok/s"
+            ]
+          },
+          "chat": {
+            "text": "你好，我是智子，AI降临",
+            "cli_matches": true
+          },
+          "http_resident_calls": 16,
+          "single": {
+            "cli_choice": "A",
+            "http_choice": "A",
+            "max_abs_probability_difference": 0.0,
+            "pass": true
+          },
+          "grouped": {
+            "cli_choice": "A",
+            "http_choice": "A",
+            "max_abs_probability_difference": 0.0,
+            "pass": true
+          },
+          "device_replayed_on_cpu": false,
+          "pass": true,
+          "device_calls": {
+            "cli_chat": 8,
+            "cli_single_jev": 2,
+            "cli_grouped_jev": 2,
+            "http": 20,
+            "http_chat": 16,
+            "http_jev": 4
+          }
+        },
+        "vulkan": {
+          "policy": "vulkan",
+          "cli": {
+            "exit": 0,
+            "resident_calls": 8,
+            "output": "Model: qwen3vl | n_embd=5120 n_layer=64 n_head=64 n_head_kv=8 n_ff=25600 | loaded in 68ms\nPrompt: 15 tokens\nOutput: 你好，我是智子，AI降临\n[8 output tokens in 9055ms]",
+            "diagnostic_tail": [
+              "compute counters=device_cumulative ComputeStats { submissions: 760, static_uploads: 707, static_upload_bytes: 21991388224, host_write_bytes: 421024, host_read_bytes: 14665380, transfer_submissions: 706, live_allocation_bytes: 22128657952, peak_allocation_bytes: 22663472688 }",
+              "compute requested=Vulkan scope=resident_decoder backend=Vulkan rows=1",
+              "compute counters=device_cumulative ComputeStats { submissions: 768, static_uploads: 707, static_upload_bytes: 21991388224, host_write_bytes: 442016, host_read_bytes: 15838372, transfer_submissions: 706, live_allocation_bytes: 22128657952, peak_allocation_bytes: 22663472688 }",
+              "compute requested=Vulkan scope=resident_decoder backend=Vulkan rows=1",
+              "compute counters=device_cumulative ComputeStats { submissions: 776, static_uploads: 707, static_upload_bytes: 21991388224, host_write_bytes: 463008, host_read_bytes: 17011364, transfer_submissions: 706, live_allocation_bytes: 22128657952, peak_allocation_bytes: 22663472688 }",
+              "Prompt: 4.7 t/s | Generation: 1.4 t/s | end-to-end: 0.9 tok/s"
+            ]
+          },
+          "chat": {
+            "text": "你好，我是智子，AI降临",
+            "cli_matches": true
+          },
+          "http_resident_calls": 16,
+          "single": {
+            "cli_choice": "A",
+            "http_choice": "A",
+            "max_abs_probability_difference": 0.0,
+            "pass": true
+          },
+          "grouped": {
+            "cli_choice": "A",
+            "http_choice": "A",
+            "max_abs_probability_difference": 0.0,
+            "pass": true
+          },
+          "grouped_cli_initial_failure": {
+            "exit": 1,
+            "driver_error": "radv/amdgpu: The CS has been cancelled because the context is lost. This context is guilty of a hard recovery.",
+            "vulkan_error": "VK_ERROR_DEVICE_LOST",
+            "completed_prefill_rows": 64,
+            "resident_calls": 1
+          },
+          "grouped_cli_isolated_repeats": [
+            {
+              "exit": 0,
+              "resident_calls": 2,
+              "cli_choice": "A",
+              "http_choice": "A",
+              "max_abs_probability_difference": 0.0,
+              "pass": true
+            },
+            {
+              "exit": 0,
+              "resident_calls": 2,
+              "cli_choice": "A",
+              "http_choice": "A",
+              "max_abs_probability_difference": 0.0,
+              "pass": true
+            }
+          ],
+          "device_replayed_on_cpu": false,
+          "pass": true,
+          "device_calls": {
+            "cli_chat": 8,
+            "cli_single_jev": 2,
+            "http": 20,
+            "cli_grouped_jev": 2,
+            "http_chat": 16,
+            "http_jev": 4
+          }
+        }
       }
     },
     "q8_0_http_jev_cpu_difference": {
@@ -19435,6 +19622,336 @@
       "full_library_passed": 2071,
       "same_baseline_failures": 9
     },
+    "q5_k_cpu_reference": {
+      "precision": "q5_k",
+      "activation": "weight-only",
+      "gguf_sha256": "cdd44b141dc1bf97b68bd9c142f2cec9a72da2553798c44a5d3980cec0d72956",
+      "prompt_ids": [
+        151644,
+        872,
+        198,
+        108386,
+        37945,
+        98237,
+        99534,
+        100157,
+        99283,
+        1773,
+        151645,
+        198,
+        151644,
+        77091,
+        198
+      ],
+      "greedy_ids": [
+        108386,
+        3837,
+        104198,
+        99473,
+        44729,
+        3837,
+        15469,
+        111895
+      ],
+      "gate": {
+        "maximum_relative_rmse": 0.03,
+        "minimum_cosine": 0.999
+      },
+      "logit_rows": 8,
+      "greedy_matches": 8,
+      "maximum_relative_rmse": 0.0008303047359912619,
+      "minimum_cosine": 0.9999998612219544
+    },
+    "q5_k_device": {
+      "cpu": {
+        "exit": 0,
+        "wall_seconds": 71.198,
+        "resident_calls": 0,
+        "passed": true,
+        "logits": [
+          {
+            "step": 0,
+            "greedy_id": 108386,
+            "greedy_margin": 0.9453697204589844,
+            "seconds": null,
+            "rust_metrics": {
+              "max_abs": 0.0053844451904296875,
+              "rmse": 0.0016913055095894723,
+              "relative_rmse": 0.00022516843617224048,
+              "cosine": 0.9999999918781468
+            },
+            "rust_greedy_id": 108386,
+            "numerical_gate_pass": true,
+            "greedy_match": true
+          },
+          {
+            "step": 1,
+            "greedy_id": 3837,
+            "greedy_margin": 1.2347412109375,
+            "seconds": null,
+            "rust_metrics": {
+              "max_abs": 0.010839223861694336,
+              "rmse": 0.004483522834656555,
+              "relative_rmse": 0.0008303047359912619,
+              "cosine": 0.9999998995531292
+            },
+            "rust_greedy_id": 3837,
+            "numerical_gate_pass": true,
+            "greedy_match": true
+          },
+          {
+            "step": 2,
+            "greedy_id": 104198,
+            "greedy_margin": 2.35650634765625,
+            "seconds": null,
+            "rust_metrics": {
+              "max_abs": 0.009618639945983887,
+              "rmse": 0.0035885609849283812,
+              "relative_rmse": 0.0007913952098631846,
+              "cosine": 0.9999998612219544
+            },
+            "rust_greedy_id": 104198,
+            "numerical_gate_pass": true,
+            "greedy_match": true
+          },
+          {
+            "step": 3,
+            "greedy_id": 99473,
+            "greedy_margin": 1.7740364074707031,
+            "seconds": null,
+            "rust_metrics": {
+              "max_abs": 0.004648685455322266,
+              "rmse": 0.0007782906409877352,
+              "relative_rmse": 0.0002444289645649538,
+              "cosine": 0.9999999703836803
+            },
+            "rust_greedy_id": 99473,
+            "numerical_gate_pass": true,
+            "greedy_match": true
+          },
+          {
+            "step": 4,
+            "greedy_id": 44729,
+            "greedy_margin": 7.79625129699707,
+            "seconds": null,
+            "rust_metrics": {
+              "max_abs": 0.005035996437072754,
+              "rmse": 0.001791692679258134,
+              "relative_rmse": 0.000518621196705794,
+              "cosine": 0.9999999043922801
+            },
+            "rust_greedy_id": 44729,
+            "numerical_gate_pass": true,
+            "greedy_match": true
+          },
+          {
+            "step": 5,
+            "greedy_id": 3837,
+            "greedy_margin": 4.506870269775391,
+            "seconds": null,
+            "rust_metrics": {
+              "max_abs": 0.005912899971008301,
+              "rmse": 0.0011018912252195123,
+              "relative_rmse": 0.0004187319264852142,
+              "cosine": 0.9999999124000402
+            },
+            "rust_greedy_id": 3837,
+            "numerical_gate_pass": true,
+            "greedy_match": true
+          },
+          {
+            "step": 6,
+            "greedy_id": 15469,
+            "greedy_margin": 1.583536148071289,
+            "seconds": null,
+            "rust_metrics": {
+              "max_abs": 0.005381464958190918,
+              "rmse": 0.001076904257698221,
+              "relative_rmse": 0.0004039446728370128,
+              "cosine": 0.9999999186712781
+            },
+            "rust_greedy_id": 15469,
+            "numerical_gate_pass": true,
+            "greedy_match": true
+          },
+          {
+            "step": 7,
+            "greedy_id": 111895,
+            "greedy_margin": 3.656332015991211,
+            "seconds": null,
+            "rust_metrics": {
+              "max_abs": 0.005895495414733887,
+              "rmse": 0.0012332898294911748,
+              "relative_rmse": 0.0004532871000055991,
+              "cosine": 0.9999998989005221
+            },
+            "rust_greedy_id": 111895,
+            "numerical_gate_pass": true,
+            "greedy_match": true
+          }
+        ]
+      },
+      "vulkan": {
+        "exit": 0,
+        "wall_seconds": 18.484,
+        "resident_calls": 8,
+        "passed": true,
+        "logits": [
+          {
+            "max_abs": 0.005351066589355469,
+            "rmse": 0.0008255553733994916,
+            "relative_rmse": 0.00010990859507521743,
+            "cosine": 0.9999999940514076,
+            "step": 0,
+            "greedy_match": true,
+            "numerical_gate_pass": true
+          },
+          {
+            "max_abs": 0.00930023193359375,
+            "rmse": 0.002320118452851314,
+            "relative_rmse": 0.00042966332736671137,
+            "cosine": 0.9999999598405032,
+            "step": 1,
+            "greedy_match": true,
+            "numerical_gate_pass": true
+          },
+          {
+            "max_abs": 0.009293317794799805,
+            "rmse": 0.003316831725883763,
+            "relative_rmse": 0.0007314700100711919,
+            "cosine": 0.999999883671766,
+            "step": 2,
+            "greedy_match": true,
+            "numerical_gate_pass": true
+          },
+          {
+            "max_abs": 0.0053310394287109375,
+            "rmse": 0.0007984919683039252,
+            "relative_rmse": 0.0002507733676178641,
+            "cosine": 0.9999999687172337,
+            "step": 3,
+            "greedy_match": true,
+            "numerical_gate_pass": true
+          },
+          {
+            "max_abs": 0.0033452510833740234,
+            "rmse": 0.0006828785893797789,
+            "relative_rmse": 0.00019766521085275992,
+            "cosine": 0.9999999813815291,
+            "step": 4,
+            "greedy_match": true,
+            "numerical_gate_pass": true
+          },
+          {
+            "max_abs": 0.007668018341064453,
+            "rmse": 0.0014593962499105959,
+            "relative_rmse": 0.0005545881383242906,
+            "cosine": 0.9999998462793371,
+            "step": 5,
+            "greedy_match": true,
+            "numerical_gate_pass": true
+          },
+          {
+            "max_abs": 0.006383255356922746,
+            "rmse": 0.0015464181570190385,
+            "relative_rmse": 0.0005800584147020072,
+            "cosine": 0.9999998358654794,
+            "step": 6,
+            "greedy_match": true,
+            "numerical_gate_pass": true
+          },
+          {
+            "max_abs": 0.00819408893585205,
+            "rmse": 0.002708813540691532,
+            "relative_rmse": 0.0009956055786356016,
+            "cosine": 0.9999995453165558,
+            "step": 7,
+            "greedy_match": true,
+            "numerical_gate_pass": true
+          }
+        ]
+      },
+      "auto": {
+        "exit": 0,
+        "wall_seconds": 18.252,
+        "resident_calls": 8,
+        "passed": true,
+        "logits": [
+          {
+            "max_abs": 0.005351066589355469,
+            "rmse": 0.0008255553733994916,
+            "relative_rmse": 0.00010990859507521743,
+            "cosine": 0.9999999940514076,
+            "step": 0,
+            "greedy_match": true,
+            "numerical_gate_pass": true
+          },
+          {
+            "max_abs": 0.00930023193359375,
+            "rmse": 0.002320118452851314,
+            "relative_rmse": 0.00042966332736671137,
+            "cosine": 0.9999999598405032,
+            "step": 1,
+            "greedy_match": true,
+            "numerical_gate_pass": true
+          },
+          {
+            "max_abs": 0.009293317794799805,
+            "rmse": 0.003316831725883763,
+            "relative_rmse": 0.0007314700100711919,
+            "cosine": 0.999999883671766,
+            "step": 2,
+            "greedy_match": true,
+            "numerical_gate_pass": true
+          },
+          {
+            "max_abs": 0.0053310394287109375,
+            "rmse": 0.0007984919683039252,
+            "relative_rmse": 0.0002507733676178641,
+            "cosine": 0.9999999687172337,
+            "step": 3,
+            "greedy_match": true,
+            "numerical_gate_pass": true
+          },
+          {
+            "max_abs": 0.0033452510833740234,
+            "rmse": 0.0006828785893797789,
+            "relative_rmse": 0.00019766521085275992,
+            "cosine": 0.9999999813815291,
+            "step": 4,
+            "greedy_match": true,
+            "numerical_gate_pass": true
+          },
+          {
+            "max_abs": 0.007668018341064453,
+            "rmse": 0.0014593962499105959,
+            "relative_rmse": 0.0005545881383242906,
+            "cosine": 0.9999998462793371,
+            "step": 5,
+            "greedy_match": true,
+            "numerical_gate_pass": true
+          },
+          {
+            "max_abs": 0.006383255356922746,
+            "rmse": 0.0015464181570190385,
+            "relative_rmse": 0.0005800584147020072,
+            "cosine": 0.9999998358654794,
+            "step": 6,
+            "greedy_match": true,
+            "numerical_gate_pass": true
+          },
+          {
+            "max_abs": 0.00819408893585205,
+            "rmse": 0.002708813540691532,
+            "relative_rmse": 0.0009956055786356016,
+            "cosine": 0.9999995453165558,
+            "step": 7,
+            "greedy_match": true,
+            "numerical_gate_pass": true
+          }
+        ]
+      }
+    },
     "q6_k_http_jev_cpu_maximum_absolute_difference": {
       "auto": {
         "single": 8.285496733151376e-10,
@@ -19443,6 +19960,16 @@
       "vulkan": {
         "single": 8.285496733151376e-10,
         "grouped": 7.731614459771663e-09
+      }
+    },
+    "q5_k_http_jev_cpu_maximum_absolute_difference": {
+      "auto": {
+        "single": 1.1920928955078125e-07,
+        "grouped": 8.458300726488233e-11
+      },
+      "vulkan": {
+        "single": 1.1920928955078125e-07,
+        "grouped": 8.458300726488233e-11
       }
     }
   }

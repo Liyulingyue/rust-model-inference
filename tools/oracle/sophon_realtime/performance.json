@@ -868,6 +868,20 @@
           "auto": 41.44,
           "vulkan": 50.944
         }
+      },
+      "Q5_K": {
+        "gguf_sha256": "cdd44b141dc1bf97b68bd9c142f2cec9a72da2553798c44a5d3980cec0d72956",
+        "pytorch_forward_seconds": 179.57277566503035,
+        "inference_seconds": {
+          "cpu": 69.697,
+          "auto": 7.096,
+          "vulkan": 9.055
+        },
+        "numeric_probe_wall_seconds": {
+          "cpu": 71.198,
+          "auto": 18.252,
+          "vulkan": 18.484
+        }
       }
     }
   }

@@ -6,7 +6,7 @@
 
 源模型固定为 ModelScope `AdventistsAI/Sophon-Realtime-32B-Tag` revision `990d6a74bbf15c1765a6f7736fa839f423fd5b59`。直接在推理机下载，按 [manifest](../../tools/oracle/sophon_realtime/modelscope-files.json) 校验 size/SHA256。固定 manifest 包含 68 个文件、44,614,289,807 bytes；历史首轮下载其中 64 个文件。检查 `models/` 实际所在文件系统的空间，F32 thinker 导出本身约 131 GB。
 
-早期验证使用授权 Linux x86_64 机器，模型与 GGUF 留在远端；只有 laptop 能访问时用 SSH 管道转发并在远端校验。2026-11-19 按用户新的目录约定，本机 M3 Max 的源文件和 GGUF 均放在 `/Users/gouzi/Documents/git/rust-model-inference/models/`；ModelScope 固定 revision，分段续传后仍逐文件校验 size/SHA256。历史远端结果保留各自的主机和构建身份。
+35709 的验证机直接从 ModelScope 下载了所需的 57 个源文件，逐一校验大小和 SHA256，并在远端生成 GGUF。只有本机能访问下载源时，可用 SSH 管道转发并在远端校验。2026-11-19 的 M3 Max 验证使用了当时指定的本机 `models/` 目录。各次验证按主机和构建分别留证。
 
 转换使用 [现有转换器](../../tools/converter/sophon_realtime/README.md)，支持 F32/F16/BF16/Q8_0/Q4_0/Q4_1/Q4_K/Q5_K/Q6_K。原始 thinker 是带 channel scale 的 FP8 权重与动态 FP8 激活；GGUF 是 weight-only 路径，不能把它称为原生 FP8 加速。HiFT 在九种 requested 格式中均实际保存为 F32。
 
@@ -36,7 +36,7 @@
 
 ## CLI
 
-使用仓库原有 `rust-model-inference`，不新增 executable。以下 `MODELS` 指向实际模型目录；本轮本机使用 `/Users/gouzi/Documents/git/rust-model-inference/models/Sophon-Realtime-32B-Tag-GGUF`。F32 thinker 需要充足内存或 mmap 文件缓存，否则分页会很慢。
+使用仓库原有 `rust-model-inference`。将 `MODELS` 指向推理机上的模型目录。F32 thinker 需要充足内存或 mmap 文件缓存，否则分页会很慢。
 
 ```sh
 BIN=target/release-fast/rust-model-inference
@@ -114,7 +114,7 @@ M3 Max 上，Q4_0 thinker 保留打包权重并使用 F32 激活，CPU、Auto �
 
 RADV 32519 上，Q8_0 短语音的 Auto 与两次严格 Vulkan 输出同一 WAV，和 CPU 对比的 rRMSE 为 `0.006428`，低于 `0.01` 门槛。CPU WAV 与旧机完全相同，旧设备记录的 rRMSE 为 `0.010422`。合入上游后的 F32 构建设备波形超差，修正后的构建在 RADV 35709 上复测通过。F32 和 Q8_0 的 CLI 与 HTTP 批量波形 rRMSE 分别为 `5.25e-5` 和 `3.58e-5`，SSE 分别为 `6.14e-5` 和 `4.37e-5`，原门槛为 `0.01`。两档 Talker 在 CPU、Auto 和严格 Vulkan 上各通过独立参考的 19 步 logits 和 greedy ID。[RADV 实机记录](../../tools/oracle/sophon_realtime/validation.md#2026-12-01-corrected-radv-speech-on-port-35709)
 
-RADV 35709 的打包 weight-only Thinker 每 8 层提交一次。Q8_0 的 F16 KV 短文本在 CPU、Auto 和严格 Vulkan 各通过 8 步独立 logits 和 greedy token 检查，最差 rRMSE 为 `9.47e-4`，低于 `0.03`。三种策略均通过 CLI、HTTP 批量与 SSE，以及单项和分组 JEV。Q4_K 的 F16 KV 独立文本、CLI、HTTP 批量、SSE 与两类 JEV 也通过三种策略，最差 logits rRMSE 为 `0.002041`。Q6_K 的 F16 KV 独立文本、CLI、HTTP 批量、SSE 与两类 JEV 也通过三种策略，最差 logits rRMSE 为 `0.00133014`。Auto 和严格 Vulkan 的 HTTP 各记录 16 次聊天解码和 4 次 JEV 解码。Q4_0 固定红图的 CPU、Auto 和严格 Vulkan 都通过 CLI、HTTP 批量、SSE 与单项和分组 JEV。Auto 和严格 Vulkan 的 HTTP 记录各有 14 次 resident decoder 调用。[RADV Thinker 验证](../../tools/oracle/sophon_realtime/validation.md#2026-12-01-radv-packed-thinker-submissions)
+RADV 35709 的打包 weight-only Thinker 每 8 层提交一次。Q8_0 的 F16 KV 短文本在 CPU、Auto 和严格 Vulkan 各通过 8 步独立 logits 和 greedy token 检查，最差 rRMSE 为 `9.47e-4`，低于 `0.03`。三种策略均通过 CLI、HTTP 批量与 SSE，以及单项和分组 JEV。Q4_K、Q5_K 和 Q6_K 的 F16 KV 短文本在三种策略上通过独立 logits、CLI、HTTP 批量、SSE 和两类 JEV，最差 rRMSE 分别为 `0.002041`、`0.000995606` 和 `0.00133014`。Auto 和严格 Vulkan 的 HTTP 各记录 16 次聊天解码和 4 次 JEV 解码。Q5_K 的首次严格 Vulkan 分组 JEV CLI 在第二段 prefill 报设备丢失。两次同参数独立重试的概率均与 HTTP 完全一致。Q4_0 固定红图的 CPU、Auto 和严格 Vulkan 都通过 CLI、HTTP 批量、SSE 与单项和分组 JEV。Auto 和严格 Vulkan 的 HTTP 记录各有 14 次 resident decoder 调用。[RADV Thinker 验证](../../tools/oracle/sophon_realtime/validation.md#2026-12-01-radv-packed-thinker-submissions)
 
 音频编码器和 projector 的 F16 与打包投影保留 F32 激活。在同一短音频输入上，九档 GGUF 各跑 CPU、Auto 和严格 Vulkan，共 27 组通过 mel、encoder 和 projector 的原数值门槛。Auto 和严格 Vulkan 每组执行 246 次设备投影。[音频验证](../../tools/oracle/sophon_realtime/audio-results.json)
 
