@@ -17877,5 +17877,506 @@
       }
     },
     "local_artifacts": "target/sophon-31774/thinker-image-follow-up"
+  },
+  "radv_35709_dense_batches": {
+    "source_commit": "8b9838e574c1b3980d38432e971b928638adda26",
+    "host": "AMD EPYC 9334 / RADV NAVI31, Mesa 25.2.8",
+    "port": 35709,
+    "dense_source_sha256": "e7527e611997381c1abc2de26dc38322956f20cce4803d13c241bcede44c1014",
+    "binaries_sha256": {
+      "rust-model-inference": "85682d753d6d202c90bb568f1356a25d46d9600b4488727ba46a8b52449c5175",
+      "rust-model-server": "f5a538315c1ff1fa1a21324917ffc24f95628bb588d9f176708084940a9d5086",
+      "sophon_logits_probe": "96d57a1bad9ba2ca383d6912513c3914b6891dbd6d989b98d3bdf5e1247166b6"
+    },
+    "previous_source_commit": "2ac7b6276d1df003bf9dba9a9ca4a037e9eb1103",
+    "previous": {
+      "q8_0_first_relative_rmse": 1.0,
+      "q8_0_vulkan_exit": 1,
+      "q4_0_image_strict_device_loss_prefill_batch_sizes": [
+        16,
+        64
+      ]
+    },
+    "q8_0_reference": {
+      "precision": "q8_0",
+      "activation": "weight-only",
+      "gguf_sha256": "737ca0a194dc842c3a917caa47591953735b98640a8aad56fcac1b12bc156b09",
+      "prompt_ids": [
+        151644,
+        872,
+        198,
+        108386,
+        37945,
+        98237,
+        99534,
+        100157,
+        99283,
+        1773,
+        151645,
+        198,
+        151644,
+        77091,
+        198
+      ],
+      "greedy_ids": [
+        108386,
+        3837,
+        104198,
+        99473,
+        44729,
+        3837,
+        15469,
+        111895
+      ],
+      "gate": {
+        "maximum_relative_rmse": 0.03,
+        "minimum_cosine": 0.999
+      },
+      "logit_rows": 8,
+      "greedy_matches": 8,
+      "maximum_relative_rmse": 0.0009054386898250013,
+      "minimum_cosine": 0.9999996045381422
+    },
+    "q8_0_device": {
+      "auto": {
+        "pass": true,
+        "exit": 0,
+        "resident_calls": 8,
+        "rows": [
+          {
+            "max_abs": 0.008678436279296875,
+            "rmse": 0.002856258722913395,
+            "relative_rmse": 0.00038805915313869585,
+            "cosine": 0.999999978639966,
+            "greedy_match": true,
+            "pass": true
+          },
+          {
+            "max_abs": 0.0070879459381103516,
+            "rmse": 0.0013187788909605617,
+            "relative_rmse": 0.0002558574504014704,
+            "cosine": 0.9999999673367442,
+            "greedy_match": true,
+            "pass": true
+          },
+          {
+            "max_abs": 0.007455706596374512,
+            "rmse": 0.0015133929927352637,
+            "relative_rmse": 0.00035211228714379785,
+            "cosine": 0.9999999462210306,
+            "greedy_match": true,
+            "pass": true
+          },
+          {
+            "max_abs": 0.005174577236175537,
+            "rmse": 0.001203702448405001,
+            "relative_rmse": 0.00038274245487085007,
+            "cosine": 0.9999999341051449,
+            "greedy_match": true,
+            "pass": true
+          },
+          {
+            "max_abs": 0.003372669219970703,
+            "rmse": 0.0006526279933395835,
+            "relative_rmse": 0.00018648892661454487,
+            "cosine": 0.9999999826286766,
+            "greedy_match": true,
+            "pass": true
+          },
+          {
+            "max_abs": 0.008531451225280762,
+            "rmse": 0.0014782225973357925,
+            "relative_rmse": 0.0005607054015671609,
+            "cosine": 0.9999998429756792,
+            "greedy_match": true,
+            "pass": true
+          },
+          {
+            "max_abs": 0.00881338119506836,
+            "rmse": 0.0013671897887965164,
+            "relative_rmse": 0.0005139395483502172,
+            "cosine": 0.9999998697776289,
+            "greedy_match": true,
+            "pass": true
+          },
+          {
+            "max_abs": 0.008193492889404297,
+            "rmse": 0.002505388251448209,
+            "relative_rmse": 0.0009474552750900925,
+            "cosine": 0.9999995693531366,
+            "greedy_match": true,
+            "pass": true
+          }
+        ]
+      },
+      "vulkan": {
+        "pass": true,
+        "exit": 0,
+        "resident_calls": 8,
+        "rows": [
+          {
+            "max_abs": 0.008678436279296875,
+            "rmse": 0.002856258722913395,
+            "relative_rmse": 0.00038805915313869585,
+            "cosine": 0.999999978639966,
+            "greedy_match": true,
+            "pass": true
+          },
+          {
+            "max_abs": 0.0070879459381103516,
+            "rmse": 0.0013187788909605617,
+            "relative_rmse": 0.0002558574504014704,
+            "cosine": 0.9999999673367442,
+            "greedy_match": true,
+            "pass": true
+          },
+          {
+            "max_abs": 0.007455706596374512,
+            "rmse": 0.0015133929927352637,
+            "relative_rmse": 0.00035211228714379785,
+            "cosine": 0.9999999462210306,
+            "greedy_match": true,
+            "pass": true
+          },
+          {
+            "max_abs": 0.005174577236175537,
+            "rmse": 0.001203702448405001,
+            "relative_rmse": 0.00038274245487085007,
+            "cosine": 0.9999999341051449,
+            "greedy_match": true,
+            "pass": true
+          },
+          {
+            "max_abs": 0.003372669219970703,
+            "rmse": 0.0006526279933395835,
+            "relative_rmse": 0.00018648892661454487,
+            "cosine": 0.9999999826286766,
+            "greedy_match": true,
+            "pass": true
+          },
+          {
+            "max_abs": 0.008531451225280762,
+            "rmse": 0.0014782225973357925,
+            "relative_rmse": 0.0005607054015671609,
+            "cosine": 0.9999998429756792,
+            "greedy_match": true,
+            "pass": true
+          },
+          {
+            "max_abs": 0.00881338119506836,
+            "rmse": 0.0013671897887965164,
+            "relative_rmse": 0.0005139395483502172,
+            "cosine": 0.9999998697776289,
+            "greedy_match": true,
+            "pass": true
+          },
+          {
+            "max_abs": 0.008193492889404297,
+            "rmse": 0.002505388251448209,
+            "relative_rmse": 0.0009474552750900925,
+            "cosine": 0.9999995693531366,
+            "greedy_match": true,
+            "pass": true
+          }
+        ]
+      }
+    },
+    "q4_k_cpu_reference": {
+      "precision": "q4_k",
+      "activation": "weight-only",
+      "gguf_sha256": "0af317c6b64157561864e98eca692f0154b4f6450473349b89ddf8099f7440f5",
+      "prompt_ids": [
+        151644,
+        872,
+        198,
+        108386,
+        37945,
+        98237,
+        99534,
+        100157,
+        99283,
+        1773,
+        151645,
+        198,
+        151644,
+        77091,
+        198
+      ],
+      "greedy_ids": [
+        108386,
+        3837,
+        104198,
+        99473,
+        44729,
+        3837,
+        105205,
+        13072
+      ],
+      "gate": {
+        "maximum_relative_rmse": 0.03,
+        "minimum_cosine": 0.999
+      },
+      "logit_rows": 8,
+      "greedy_matches": 8,
+      "maximum_relative_rmse": 0.0013471335775436571,
+      "minimum_cosine": 0.9999995704018113
+    },
+    "text_entrypoints": {
+      "Q8_0": {
+        "cpu": {
+          "policy": "cpu",
+          "cli": {
+            "exit": 0,
+            "oracle": {
+              "steps": 8,
+              "pass": true,
+              "greedy_matches": 8,
+              "worst_rrmse": 0.0009054386898250013,
+              "minimum_cosine": 0.9999996045381423
+            },
+            "output": "Model: qwen3vl | n_embd=5120 n_layer=64 n_head=64 n_head_kv=8 n_ff=25600 | loaded in 88ms\nPrompt: 15 tokens\nOutput: 你好，我是智子，AI降临\n[8 output tokens in 86800ms]"
+          },
+          "chat": {
+            "text": "你好，我是智子，AI降临",
+            "cli_matches": true,
+            "prompt_ids": [
+              151644,
+              872,
+              198,
+              108386,
+              37945,
+              98237,
+              99534,
+              100157,
+              99283,
+              1773,
+              151645,
+              198,
+              151644,
+              77091,
+              198
+            ],
+            "generated_ids": [
+              108386,
+              3837,
+              104198,
+              99473,
+              44729,
+              3837,
+              15469,
+              111895
+            ],
+            "batch": {
+              "steps": 8,
+              "pass": true,
+              "greedy_matches": 8,
+              "worst_rrmse": 0.0009054386898250013,
+              "minimum_cosine": 0.9999996045381423
+            },
+            "sse": {
+              "steps": 8,
+              "pass": true,
+              "greedy_matches": 8,
+              "worst_rrmse": 0.0009054386898250013,
+              "minimum_cosine": 0.9999996045381423
+            }
+          },
+          "http_resident_calls": 0,
+          "single": {
+            "cli_choice": "A",
+            "http_choice": "A",
+            "max_abs_probability_difference": 0.0,
+            "pass": true
+          },
+          "grouped": {
+            "cli_choice": "A",
+            "http_choice": "A",
+            "max_abs_probability_difference": 0.0,
+            "pass": true
+          },
+          "pass": true
+        },
+        "auto": {
+          "policy": "auto",
+          "cli": {
+            "exit": 0,
+            "resident_calls": 8,
+            "output": "Model: qwen3vl | n_embd=5120 n_layer=64 n_head=64 n_head_kv=8 n_ff=25600 | loaded in 841ms\nPrompt: 15 tokens\nOutput: 你好，我是智子，AI降临\n[8 output tokens in 5674ms]",
+            "diagnostic_tail": [
+              "compute counters=device_cumulative ComputeStats { submissions: 760, static_uploads: 707, static_upload_bytes: 33985213504, host_write_bytes: 421024, host_read_bytes: 14665380, transfer_submissions: 706, live_allocation_bytes: 34122483232, peak_allocation_bytes: 34949015088 }",
+              "compute requested=Auto scope=resident_decoder backend=Vulkan rows=1",
+              "compute counters=device_cumulative ComputeStats { submissions: 768, static_uploads: 707, static_upload_bytes: 33985213504, host_write_bytes: 442016, host_read_bytes: 15838372, transfer_submissions: 706, live_allocation_bytes: 34122483232, peak_allocation_bytes: 34949015088 }",
+              "compute requested=Auto scope=resident_decoder backend=Vulkan rows=1",
+              "compute counters=device_cumulative ComputeStats { submissions: 776, static_uploads: 707, static_upload_bytes: 33985213504, host_write_bytes: 463008, host_read_bytes: 17011364, transfer_submissions: 706, live_allocation_bytes: 34122483232, peak_allocation_bytes: 34949015088 }",
+              "Prompt: 4.9 t/s | Generation: 3.1 t/s | end-to-end: 1.4 tok/s"
+            ]
+          },
+          "chat": {
+            "text": "你好，我是智子，AI降临",
+            "cli_matches": true
+          },
+          "http_resident_calls": 16,
+          "single": {
+            "cli_choice": "A",
+            "http_choice": "A",
+            "max_abs_probability_difference": 0.0,
+            "pass": true
+          },
+          "grouped": {
+            "cli_choice": "A",
+            "http_choice": "A",
+            "max_abs_probability_difference": 0.0,
+            "pass": true
+          },
+          "device_replayed_on_cpu": false,
+          "pass": true
+        }
+      },
+      "Q4_K": {}
+    },
+    "q4_0_image": {
+      "cpu": {
+        "backend": "cpu",
+        "cli_chat_seconds": 104.51431506499648,
+        "cli_single_seconds": 146.74673911801074,
+        "cli_grouped_seconds": 137.70443503098795,
+        "http_health_seconds": 0.0026631960063241422,
+        "http_models_seconds": 0.0007901429780758917,
+        "http_chat_seconds": 103.99223016499309,
+        "http_sse_seconds": 112.09214864001842,
+        "http_context_seconds": 0.008611470984760672,
+        "http_single_seconds": 156.0685884829727,
+        "http_grouped_seconds": 157.16212912497576,
+        "text": "A solid,",
+        "jev": {
+          "mode": "choice",
+          "question": "What color is the square?",
+          "labels": [
+            "A",
+            "B"
+          ],
+          "descriptions": [
+            "Red",
+            "Blue"
+          ],
+          "values": [
+            0.0,
+            0.0
+          ],
+          "probabilities": {
+            "A": 0.9999735355377197,
+            "B": 2.6444047762197442e-05
+          },
+          "choice": "A",
+          "confidence": 0.9999735355377197,
+          "entropy": 0.00030519705615006387,
+          "margin": 0.9999470710754395,
+          "prefill_ms": 156053
+        },
+        "grouped_jev": {
+          "label": "color",
+          "choice": "A",
+          "probabilities": {
+            "A": 0.999972939491272,
+            "B": 2.7104615583084524e-05
+          },
+          "confidence": 0.999972939491272,
+          "entropy": 0.00031208700966089964,
+          "margin": 0.9999458193778992
+        },
+        "resident_traces": {
+          "chat.log": 0,
+          "single.log": 0,
+          "grouped.log": 0,
+          "server.log": 0
+        }
+      },
+      "auto": {
+        "backend": "auto",
+        "cli_chat_seconds": 63.51062006800203,
+        "cli_single_seconds": 76.99986260198057,
+        "cli_grouped_seconds": 90.36157484399155,
+        "http_health_seconds": 0.0027556749992072582,
+        "http_models_seconds": 0.0010157349752262235,
+        "http_chat_seconds": 94.80776552599855,
+        "http_sse_seconds": 97.04687090200605,
+        "http_context_seconds": 0.030002595973201096,
+        "http_single_seconds": 86.71381592698162,
+        "http_grouped_seconds": 70.69201251998311,
+        "text": "A solid,",
+        "jev": {
+          "mode": "choice",
+          "question": "What color is the square?",
+          "labels": [
+            "A",
+            "B"
+          ],
+          "descriptions": [
+            "Red",
+            "Blue"
+          ],
+          "values": [
+            0.0,
+            0.0
+          ],
+          "probabilities": {
+            "A": 0.9999735355377197,
+            "B": 2.6428115234011784e-05
+          },
+          "choice": "A",
+          "confidence": 0.9999735355377197,
+          "entropy": 0.00030504504684358835,
+          "margin": 0.9999471306800842,
+          "prefill_ms": 86708
+        },
+        "grouped_jev": {
+          "label": "color",
+          "choice": "A",
+          "probabilities": {
+            "A": 0.999972939491272,
+            "B": 2.711671550059691e-05
+          },
+          "confidence": 0.999972939491272,
+          "entropy": 0.0003122021444141865,
+          "margin": 0.9999458193778992
+        },
+        "resident_traces": {
+          "chat.log": 4,
+          "single.log": 3,
+          "grouped.log": 3,
+          "server.log": 14
+        }
+      },
+      "vulkan": {
+        "backend": "vulkan",
+        "error": "TimeoutError('server health')"
+      }
+    },
+    "q4_0_vision_sha256": {
+      "vision-lossless-mmproj-F32.gguf": "38c73644e80b490e5d2ab1669cb0202d97f570f14f9bd8d70166145f411400a0",
+      "red.png": "1349b0f07a16e6747ef1ee93a9c784646ea3c54ca70e319b9d7a137bdafb3c23"
+    },
+    "regression": {
+      "qwen3_0_6b_q4_0": {
+        "main": {
+          "exit": 0,
+          "generated_tokens": 8,
+          "resident_calls": 14
+        },
+        "current": {
+          "exit": 0,
+          "generated_tokens": 8,
+          "resident_calls": 14
+        },
+        "candidate": {
+          "exit": 0,
+          "generated_tokens": 8,
+          "resident_calls": 14
+        }
+      },
+      "new_moltenvk_test": "weight_only_dense_batches_layer_submissions",
+      "full_library_passed": 2071,
+      "same_baseline_failures": 9
+    }
   }
 }
