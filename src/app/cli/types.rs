@@ -34,6 +34,8 @@ pub struct CliOptions {
     pub output: Option<PathBuf>,
     pub model: PathBuf,
     pub mmproj: Option<PathBuf>,
+    /// Audio projector paired with a vision `--mmproj` for mixed input.
+    pub audio_mmproj: Option<PathBuf>,
     /// CLM projection-head GGUF. Pairs with `--model` (the encoder) and
     /// only means anything together with `--jev`.
     pub clm_head: Option<PathBuf>,

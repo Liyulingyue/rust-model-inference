@@ -727,6 +727,10 @@ fn main() {
         }
     };
     let sophon = rust_model_inference::models::sophon_realtime::is_thinker(source.as_ref());
+    if options.audio_mmproj.is_some() && !sophon {
+        app::run_or_exit(Err("--audio-mmproj requires a Sophon thinker".into()));
+        return;
+    }
     if rust_model_inference::models::decision::is_arch(&app::arch_of(source.as_ref())) {
         app::run_or_exit(app::decision::jev::run_jev_cli(
             Some(source.clone()),
@@ -823,7 +827,10 @@ fn main() {
         .as_deref()
         .filter(|path| !path.as_os_str().is_empty());
 
-    if sophon && (audio.is_some() || tts_model.is_some() || options.jev) && !options.embedding {
+    if sophon
+        && (audio.is_some() || options.audio_mmproj.is_some() || tts_model.is_some() || options.jev)
+        && !options.embedding
+    {
         app::run_or_exit(app::audio_chat::run_cli(
             source.clone(),
             &options,

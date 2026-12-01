@@ -20,7 +20,7 @@
 | talker-*.gguf | 带标签的 CosyVoice3 Qwen2 speech decoder | --tts 或 --tts-model |
 | code2wav-*.gguf | Flow + F32 HiFT + 六个固定 voice prompt | --mmproj 或 --tts-mmproj |
 
-当前 `--mmproj` 选择视觉或音频组件；同次请求组合音频与图像/视频尚未接入。组件版本、architecture、tensor shape/type 和 voice inventory 都会校验，不能拿其他模型的 mmproj 替代。
+单模态输入使用 `--mmproj` 加载对应组件。图像加音频时，`--mmproj` 加载视觉组件，`--audio-mmproj` 加载音频组件。组合输入保留图像的 M-RoPE 与 DeepStack，音频行使用文本位置。组件版本、architecture、tensor shape/type 和 voice inventory 均校验。
 
 视觉转换器现写入布尔 `clip.vision.preserve_f32=true`，复用共享 encoder 已有的 lossless 路径，保留 F32 线性权重与激活。历史 `mmproj-F32.gguf` 只有 F32 存储语义，实际对齐的线性层会预打包 Q8 权重并动态量化输入，4304 宽的 FFN-down 输入走 F32 fallback；缺省/false metadata 的行为保留。新资产 `vision-lossless-mmproj-F32.gguf`（SHA256 `38c73644…`）与历史资产（`75a9be7a…`）的 352 个 tensor payload 相同，只新增 opt-in metadata；没有覆盖历史文件。
 
@@ -45,6 +45,9 @@ $BIN --model "$MODELS/thinker-F32.gguf" --compute cpu --kv-cache f32 \
   --prompt '你好，请简短介绍自己。' --temperature 0 --max-tokens 8 --threads 4
 $BIN --model "$MODELS/thinker-F32.gguf" --mmproj "$MODELS/audio-F32.gguf" \
   --audio input.wav --prompt '请描述听到的内容。' --compute cpu --temperature 0 --threads 4
+$BIN --model "$MODELS/thinker-Q4_0.gguf" --mmproj "$MODELS/vision-lossless-mmproj-F32.gguf" \
+  --audio-mmproj "$MODELS/audio-Q4_0.gguf" --image photo.png --audio input.wav \
+  --prompt '结合图片和录音回答。' --compute vulkan --kv-cache f16 --temperature 0 --threads 4
 $BIN --tts --model "$MODELS/talker-F32.gguf" --mmproj "$MODELS/code2wav-F32.gguf" \
   --voice brand_zh --prompt '你好，欢迎使用语音助手。[breath]' \
   --out output.wav --compute cpu --temperature 0 --max-tokens 128 --threads 4
@@ -66,14 +69,16 @@ Sophon 默认启用其固定 Jinja 模板。文本、图像、音频 CLI JEV 均
 | 路由 | 输入 | 输出 |
 | --- | --- | --- |
 | /v1/chat/completions、/v1/messages、/v1/responses | 现有文本/图像协议 | 文本 JSON 或 SSE |
-| /v1/audio/chat | {audio: raw-base64-audio, prompt, max_tokens, temperature, stream, output_audio} | 文本/token_ids；output_audio 时 batch 带 base64 WAV，stream 增加 audio 事件 |
+| /v1/audio/chat | {audio: raw-base64-audio, images?: [raw-base64-image], prompt, max_tokens, temperature, stream, output_audio} | 文本/token_ids；output_audio 时 batch 带 base64 WAV，stream 增加 audio 事件 |
 | /v1/jev/score、/v1/jev/image | 现有 JEV 协议 | 候选概率 |
 | /v1/jev/grouped、/v1/jev/image_grouped | 现有 groups 协议；图像加 image_url | 每组独立归一化的候选概率 |
-| /v1/jev/audio | {audio: raw-base64-audio, context, questions:[{text,options}], positive?} | 与 CLI 相同的单模式候选概率 |
-| /v1/jev/audio_grouped | {audio: raw-base64-audio, context, questions:[{text,groups:[{label,options}]}], mode?: multi_select/block_choice} | 每组独立归一化的候选概率；mode 默认为 multi_select |
+| /v1/jev/audio | {audio: raw-base64-audio, images?: [raw-base64-image], context, questions:[{text,options}], positive?} | 与 CLI 相同的单模式候选概率 |
+| /v1/jev/audio_grouped | {audio: raw-base64-audio, images?: [raw-base64-image], context, questions:[{text,groups:[{label,options}]}], mode?: multi_select/block_choice} | 每组独立归一化的候选概率；mode 默认为 multi_select |
 | /v1/audio/speech | {input, voice?, response_format: wav/pcm, stream?} | WAV/raw PCM；stream 为 PCM16 base64 SSE |
 
 加载 Sophon thinker 和匹配的 audio projector 后，服务提供 `/v1/audio/chat`、`/v1/jev/audio` 和 `/v1/jev/audio_grouped`。`output_audio: true` 需要同时配置 `--tts-model` 和 `--tts-mmproj`。单个 `/v1/jev/audio`、`/v1/jev/audio_grouped` 请求最多 64 个问题。音频不接受 URL 或本机文件路径。先检查模型音频能力和问题/上下文预算，再取得并发许可并按上下文和十分钟绝对上限限制解码后的样本；无 ffmpeg 时仅接受 16 kHz mono PCM16 WAV，同样先检查预算。输入错误在开始 SSE 前返回 400；音频对话/JEV 的运行失败返回 500，独立 speech batch 延用 422，已开始流的失败使用 error 事件。batch 与 stream 断连均停止 text sink，随后每个 speech token、Flow block/Euler step 和 HiFT stage/resblock 检查取消；音频 encoder/prefill 内部尚未新增逐层取消。
+
+服务端使用与 CLI 相同的两个 projector 参数。图像按 `images` 数组顺序读取，默认放在用户文本之前。提示词可以用 `<|vision_start|><|image_pad|><|vision_end|>` 和 `<|audio|>` 指定各媒体的位置。上下文预算包含展开后的两种媒体和输出 token。
 
 Grouped JEV 的 `描述:分值` 语法要求分值有限；CLI 与 HTTP 都在推理前拒绝 NaN、正负无穷和溢出值。音频单模式协议继续使用 `/v1/jev/audio`。
 

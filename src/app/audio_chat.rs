@@ -79,12 +79,12 @@ struct MediaScorer<'a> {
 impl MediaScorer<'_> {
     fn forward_logits(&mut self, ids: Vec<u32>) -> Result<(Vec<f32>, std::time::Duration), String> {
         let start = std::time::Instant::now();
+        let mut request = GenerationRequest::new(ids, 1);
+        request.images = self.images.to_vec();
         let logits = if self.audio.is_empty() {
-            let mut request = GenerationRequest::new(ids, 1);
-            request.images = self.images.to_vec();
             self.runtime.logits(&request)?
         } else {
-            self.runtime.audio_logits(&ids, self.audio)?
+            self.runtime.audio_request_logits(&request, self.audio)?
         };
         if logits.len() < self.tokenizer.vocab_size() || logits.iter().any(|v| !v.is_finite()) {
             return Err("candidate scorer returned invalid vocabulary logits".into());
@@ -260,25 +260,27 @@ pub fn run_cli(
     options: &super::CliOptions,
     threads: usize,
 ) -> Result<(), String> {
-    if options.video.is_some() || (options.image.is_some() && options.audio.is_some()) {
-        return Err("combined audio/image/video generation is not wired yet".into());
+    if options.video.is_some() {
+        return Err("this Sophon entry point has no video input".into());
     }
     let audio = options
         .audio
         .as_deref()
         .map(super::media::decode_audio)
         .transpose()?;
-    let mmproj = options
-        .mmproj
+    let open_mmproj = |component: &std::path::Path| {
+        crate::format::ggufrs::open_model_source(
+            component,
+            crate::format::ggufrs::ComponentRole::Mmproj,
+        )
+        .map(Arc::from)
+        .map_err(|e| e.to_string())
+    };
+    let mmproj = options.mmproj.as_deref().map(open_mmproj).transpose()?;
+    let audio_mmproj = options
+        .audio_mmproj
         .as_deref()
-        .map(|component| {
-            crate::format::ggufrs::open_model_source(
-                component,
-                crate::format::ggufrs::ComponentRole::Mmproj,
-            )
-            .map(Arc::from)
-            .map_err(|e| e.to_string())
-        })
+        .map(open_mmproj)
         .transpose()?;
     let tokenizer = Arc::new(BPETokenizer::from_gguf_metadata(|key| {
         source.metadata(key).cloned()
@@ -334,7 +336,8 @@ pub fn run_cli(
             .with_kv_format(options.kv_format)
             .with_prefill_batch_size(options.effective_prefill_batch_size()?)
             .with_max_context(options.effective_max_context())
-            .with_mmproj(mmproj);
+            .with_mmproj(mmproj)
+            .with_audio_mmproj(audio_mmproj);
     let mut runtime =
         super::text::build_text_runtime(&super::arch_of(source.as_ref()), runtime_options)?;
     if options.jev {
@@ -468,7 +471,7 @@ mod tests {
                 audio: &[Vec<f32>],
             ) -> Result<(), String> {
                 assert_eq!(request.max_new_tokens, 1);
-                assert!(request.images.is_empty());
+                assert_eq!(request.images, [vec![1, 2, 3]]);
                 assert_eq!(audio, [vec![0.25, -0.25]]);
                 let prompt = String::from_utf8(
                     request
@@ -482,7 +485,12 @@ mod tests {
                 assert!(prompt.contains("<|audio|>\n{\"context\": \"ctx\""));
                 Ok(())
             }
-            fn audio_logits(&mut self, _: &[u32], audio: &[Vec<f32>]) -> Result<Vec<f32>, String> {
+            fn audio_request_logits(
+                &mut self,
+                request: &GenerationRequest,
+                audio: &[Vec<f32>],
+            ) -> Result<Vec<f32>, String> {
+                assert_eq!(request.images, [vec![1, 2, 3]]);
                 assert_eq!(audio, [vec![0.25, -0.25]]);
                 let mut logits = vec![0.0; self.0.vocab_size()];
                 for (label, value) in [("A", 1.0), ("B", 2.0), ("C", 3.0), ("D", 1.0)] {
@@ -516,7 +524,7 @@ mod tests {
             &tokenizer,
             &template,
             &[vec![0.25, -0.25]],
-            &[],
+            &[vec![1, 2, 3]],
             "ctx",
             &questions,
             super::super::jev::JevMode::MultiSelect,

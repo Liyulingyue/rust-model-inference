@@ -1776,6 +1776,9 @@ fn build_text(options: &CliOptions) -> Result<(TextBackend, Option<WeVisOneExtra
         Arc::from(open_or_exit(&options.model, ComponentRole::Llm));
     let raw_source = crate::models::sophon_realtime::decoder_source(raw_source)?;
     let sophon = crate::models::sophon_realtime::is_thinker(raw_source.as_ref());
+    if options.audio_mmproj.is_some() && !sophon {
+        return Err("--audio-mmproj requires a Sophon thinker".into());
+    }
     let model_path: std::path::PathBuf = options.model.clone();
     // Snapshot the few metadata fields we need before moving `raw_source`
     // into the (optional) Phi3Source wrapper. Reading them through `&raw_source`
@@ -1853,6 +1856,10 @@ fn build_text(options: &CliOptions) -> Result<(TextBackend, Option<WeVisOneExtra
         .filter(|path| !path.as_os_str().is_empty())
         .map(|path| Arc::from(open_or_exit(path, ComponentRole::Mmproj)));
     let mmproj = mmp.clone();
+    let audio_mmproj = options
+        .audio_mmproj
+        .as_deref()
+        .map(|path| Arc::from(open_or_exit(path, ComponentRole::Mmproj)));
     if sophon {
         if let Some(vision) = &mmproj {
             if crate::models::sophon_realtime::is_audio_component(vision.as_ref()) {
@@ -1897,7 +1904,8 @@ fn build_text(options: &CliOptions) -> Result<(TextBackend, Option<WeVisOneExtra
     .with_dspark_model(dspark)
     .with_ngram_draft(options.effective_ngram_draft())
     .with_ngram_lookup(options.effective_ngram_lookup())
-    .with_mmproj(mmp);
+    .with_mmproj(mmp)
+    .with_audio_mmproj(audio_mmproj);
     // A requested-but-unsatisfiable DSpark sidecar is a startup error, not a
     // log line: the user asked for speculative decoding, and quietly serving
     // plain text (or 501s) behind the flag would be the silent-drop hole the

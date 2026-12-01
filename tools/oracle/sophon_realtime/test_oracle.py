@@ -65,6 +65,46 @@ class MetricsTests(unittest.TestCase):
         logits, _seconds = oracle.full_prefix_logits(Model(), torch.eye(2), [2, 7, 7], [7], 2, audio=audio)
         np.testing.assert_array_equal(logits, [[3, 4], [7, 7]])
 
+    def test_mixed_prefix_preserves_image_mrope_and_audio_rows(self):
+        import torch
+        from transformers.models.qwen3_vl.configuration_qwen3_vl import Qwen3VLConfig
+
+        audio = SimpleNamespace(token_id=7, projected=torch.tensor([[1., 2.], [3., 4.]]))
+        vision = SimpleNamespace(
+            config=Qwen3VLConfig(
+                vision_config={"spatial_merge_size": 2},
+                image_token_id=5, video_token_id=8, vision_start_token_id=4,
+            ),
+            projected=torch.arange(8, dtype=torch.float32).reshape(4, 2),
+            deepstack=[torch.ones(4, 2)],
+            grid=torch.tensor([[1, 4, 4]]),
+        )
+
+        class Model:
+            def embed_tokens(self, ids):
+                return ids[..., None].expand(-1, -1, 2).float().clone()
+
+            def __call__(self, *, inputs_embeds, position_ids, use_cache,
+                         visual_pos_masks, deepstack_visual_embeds):
+                torch.testing.assert_close(inputs_embeds[0, 1:5], vision.projected)
+                torch.testing.assert_close(inputs_embeds[0, 6:8], audio.projected)
+                self_test = torch.tensor([
+                    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+                    [0, 1, 1, 1, 1, 3, 4, 5, 6, 7],
+                    [0, 1, 1, 2, 2, 3, 4, 5, 6, 7],
+                    [0, 1, 2, 1, 2, 3, 4, 5, 6, 7],
+                ])
+                torch.testing.assert_close(position_ids[:, 0], self_test)
+                assert visual_pos_masks.nonzero()[:, 1].tolist() == [1, 2, 3, 4]
+                assert deepstack_visual_embeds is vision.deepstack
+                return SimpleNamespace(last_hidden_state=inputs_embeds)
+
+        logits, _ = oracle.full_prefix_logits(
+            Model(), torch.eye(2), [4, 5, 5, 5, 5, 6, 7, 7, 2], [9], 2,
+            vision=vision, audio=audio,
+        )
+        np.testing.assert_array_equal(logits, [[2, 2], [9, 9]])
+
     def test_vision_reference_rejects_changed_deepstack_sidecar(self):
         source = {
             "vision_config": {"spatial_merge_size": 2, "deepstack_visual_indexes": [1]},

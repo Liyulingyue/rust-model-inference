@@ -27,6 +27,8 @@ pub(super) struct AudioChatBackend {
 pub(super) struct Request {
     audio: String,
     #[serde(default)]
+    images: Vec<String>,
+    #[serde(default)]
     prompt: String,
     #[serde(default = "default_tokens")]
     max_tokens: usize,
@@ -169,6 +171,8 @@ impl TokenSink for StreamSink {
 pub(super) struct JevRequest {
     audio: String,
     #[serde(default)]
+    images: Vec<String>,
+    #[serde(default)]
     context: String,
     questions: Vec<JevQuestion>,
     #[serde(default)]
@@ -195,6 +199,8 @@ enum GroupedMode {
 pub(super) struct GroupedJevRequest {
     audio: String,
     #[serde(default)]
+    images: Vec<String>,
+    #[serde(default)]
     context: String,
     questions: Vec<crate::app::jev::JevGroupedQuestionInput>,
     #[serde(default)]
@@ -219,6 +225,21 @@ fn decode_jev_audio(audio: &str, context_length: usize) -> Result<Vec<f32>, Stri
         .map_err(|e| format!("audio must be raw base64 encoded audio: {e}"))?;
     let max_samples = context_length.saturating_mul(2560).min(16_000 * 600);
     crate::app::media::decode_audio_bytes_bounded(&bytes, max_samples)
+}
+
+fn decode_images(images: &[String]) -> Result<Vec<Vec<u8>>, String> {
+    images
+        .iter()
+        .enumerate()
+        .map(|(index, image)| {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(image)
+                .map_err(|e| format!("image {index} must be raw base64 encoded image data: {e}"))?;
+            image::guess_format(&bytes)
+                .map_err(|_| format!("image {index} has an unsupported format"))?;
+            Ok(bytes)
+        })
+        .collect()
 }
 
 pub(super) fn score_media(
@@ -357,10 +378,11 @@ pub(super) async fn jev(
         crate::app::jev::prepare_jev_questions(&questions, request.positive.as_deref())
             .map_err(invalid)?;
         let audio = vec![decode_jev_audio(&request.audio, text.context_length).map_err(invalid)?];
+        let images = decode_images(&request.images).map_err(invalid)?;
         let results = score_media(
             state.model.as_ref(),
             &audio,
-            &[],
+            &images,
             &request.context,
             &questions,
             request.positive.as_deref(),
@@ -408,10 +430,11 @@ pub(super) async fn jev_grouped(
         crate::app::jev::prepare_jev_grouped_questions(&request.questions, mode)
             .map_err(invalid)?;
         let audio = vec![decode_jev_audio(&request.audio, text.context_length).map_err(invalid)?];
+        let images = decode_images(&request.images).map_err(invalid)?;
         let results = score_grouped_media(
             state.model.as_ref(),
             &audio,
-            &[],
+            &images,
             &request.context,
             &request.questions,
             mode,
@@ -452,7 +475,7 @@ pub(super) async fn handle(
             .text_backend()
             .ok_or("server is not running a text model")?;
         let runtime = text.runtime.as_ref().ok_or("server has no text runtime")?;
-        let generation = crate::app::audio_chat::request(
+        let mut generation = crate::app::audio_chat::request(
             text.source.as_ref(),
             &text.tokenizer,
             &text.chat_template,
@@ -461,6 +484,7 @@ pub(super) async fn handle(
             request.max_tokens,
             request.temperature,
         )?;
+        generation.images = decode_images(&request.images)?;
         let available = text
             .context_length
             .checked_sub(generation.token_ids.len().saturating_sub(1))
@@ -545,6 +569,20 @@ pub(super) async fn handle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_media_deserializes_and_decodes_image_uploads() {
+        let png = super::super::api::fixtures::synthetic_png();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&png);
+        let request: Request = serde_json::from_value(json!({
+            "audio": "YQ==",
+            "images": [encoded],
+        }))
+        .unwrap();
+        assert_eq!(decode_images(&request.images).unwrap(), [png]);
+        assert!(decode_images(&["a.png".into()]).is_err());
+        assert!(decode_images(&["YWJj".into()]).is_err());
+    }
 
     #[test]
     fn validates_budget_and_rejects_file_or_url_inputs() {

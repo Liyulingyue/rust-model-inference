@@ -240,17 +240,14 @@ def full_prefix_logits(model, head, prompt_ids, teacher, steps, activation=None,
     prefix = torch.tensor([list(prompt_ids) + list(teacher[:steps - 1])], dtype=torch.long)
     text_positions = torch.arange(prefix.shape[1])[None, None]
     started = time.perf_counter()
+    embeddings = model.embed_tokens(prefix) if audio is not None or vision is not None else None
     if audio is not None:
         audio_slots = prefix == audio.token_id
         audio_slots[:, len(prompt_ids):] = False
         if int(audio_slots.sum()) != audio.projected.shape[0]:
             raise ValueError("audio placeholder count does not match projected rows")
-        embeddings = model.embed_tokens(prefix)
         embeddings[audio_slots] = audio.projected
-        output = model(inputs_embeds=embeddings, position_ids=text_positions.expand(3, 1, -1), use_cache=False)
-    elif vision is None:
-        output = model(input_ids=prefix, position_ids=text_positions.expand(3, 1, -1), use_cache=False)
-    else:
+    if vision is not None:
         from transformers.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLModel
 
         visual = prefix == vision.config.image_token_id
@@ -259,12 +256,15 @@ def full_prefix_logits(model, head, prompt_ids, teacher, steps, activation=None,
         positions, _ = Qwen3VLModel.get_rope_index(vision, prefix, image_grid_thw=vision.grid)
         # The first lane carries the physical token order for the causal mask.
         positions = torch.cat((text_positions, positions), dim=0)
-        embeddings = model.embed_tokens(prefix)
         embeddings[visual] = vision.projected
         output = model(
             inputs_embeds=embeddings, position_ids=positions, use_cache=False,
             visual_pos_masks=visual, deepstack_visual_embeds=vision.deepstack,
         )
+    elif embeddings is not None:
+        output = model(inputs_embeds=embeddings, position_ids=text_positions.expand(3, 1, -1), use_cache=False)
+    else:
+        output = model(input_ids=prefix, position_ids=text_positions.expand(3, 1, -1), use_cache=False)
     hidden = output.last_hidden_state[0, len(prompt_ids) - 1:len(prompt_ids) - 1 + steps]
     if activation is not None:
         hidden = activation.apply(hidden, "output.weight")
@@ -310,7 +310,7 @@ def run(args):
     tokenizer = AutoTokenizer.from_pretrained(args.model_dir / "thinker", local_files_only=True)
     vision = load_vision_prefix(args.vision_result, source_config, expected_hash) if args.vision_result else None
     audio = None
-    content = [{"type": "image"}, {"type": "text", "text": args.prompt}] if vision is not None else args.prompt
+    content = args.prompt
     if args.audio_result:
         audio_marker = "<|audio|>"
         audio = load_audio_prefix(
@@ -319,6 +319,8 @@ def run(args):
         )
         if audio_marker not in content:
             content = f"{audio_marker}\n{content}"
+    if vision is not None and "<|image_pad|>" not in content:
+        content = [{"type": "image"}, {"type": "text", "text": content}]
     prompt = tokenizer.apply_chat_template([{"role": "user", "content": content}], tokenize=False, add_generation_prompt=True, enable_thinking=False)
     if vision is not None:
         image_pad = tokenizer.convert_ids_to_tokens(vision.config.image_token_id)
@@ -458,9 +460,8 @@ def main():
     parser.add_argument("--gguf", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--rust-trace", type=Path)
-    media = parser.add_mutually_exclusive_group()
-    media.add_argument("--vision-result", type=Path, help="Passed vision oracle result.json with reference sidecars")
-    media.add_argument("--audio-result", type=Path, help="Passed audio oracle result.json for the same Rust trace")
+    parser.add_argument("--vision-result", type=Path, help="Passed vision oracle result.json with reference sidecars")
+    parser.add_argument("--audio-result", type=Path, help="Passed audio oracle result.json for the same Rust trace")
     parser.add_argument("--prompt", default="你好，请简短介绍自己。")
     parser.add_argument("--steps", type=int, default=8)
     parser.add_argument("--threads", type=int, default=8)

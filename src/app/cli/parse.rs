@@ -462,6 +462,14 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
                     i += 1;
                 }
             }
+            "--audio-mmproj" => {
+                let path = args
+                    .get(i + 1)
+                    .filter(|path| !path.is_empty() && !path.starts_with("--"))
+                    .ok_or("--audio-mmproj requires a path")?;
+                options.audio_mmproj = Some(path.into());
+                i += 1;
+            }
             "--clm-head" => {
                 if i + 1 < args.len() {
                     options.clm_head = Some(args[i + 1].as_str().into());

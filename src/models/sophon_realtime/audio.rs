@@ -74,6 +74,17 @@ pub(crate) fn inject_embeddings(
     ids: &[u32],
     audio: &[AudioEmbeddings],
 ) -> Result<Vec<f32>, String> {
+    let mut embeddings = model.embed_tokens(ids)?;
+    inject_audio_rows(model, ids, audio, &mut embeddings)?;
+    Ok(embeddings)
+}
+
+pub(crate) fn inject_audio_rows(
+    model: &crate::models::qwen3::Qwen3Model,
+    ids: &[u32],
+    audio: &[AudioEmbeddings],
+    embeddings: &mut [f32],
+) -> Result<(), String> {
     let placeholder = model
         .tokenizer()
         .token_id("<|audio|>")
@@ -89,10 +100,12 @@ pub(crate) fn inject_embeddings(
         n.checked_add(item.tokens)
             .ok_or_else(|| "audio length overflow".into())
     })?;
-    if count != expected || model.config().n_embd != OUTPUT {
+    if count != expected
+        || model.config().n_embd != OUTPUT
+        || ids.len().checked_mul(OUTPUT) != Some(embeddings.len())
+    {
         return Err("Sophon audio embedding/placeholder shape mismatch".into());
     }
-    let mut embeddings = model.embed_tokens(ids)?;
     let mut rows = audio
         .iter()
         .flat_map(|item| item.values.chunks_exact(OUTPUT));
@@ -101,7 +114,7 @@ pub(crate) fn inject_embeddings(
             row.copy_from_slice(rows.next().ok_or("missing audio embedding row")?);
         }
     }
-    Ok(embeddings)
+    Ok(())
 }
 
 fn cnn_rows(frames: usize) -> usize {

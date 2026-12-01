@@ -60,6 +60,13 @@ pub mod defaults {
 /// 2048 keeps normal images (the docs' apple.png is 117) working while making
 /// the failure explicit instead of a multi-minute hang.
 const MAX_VISION_TOKENS: usize = 2048;
+type Qwen3Prefill = (
+    Vec<u32>,
+    Option<Vec<f32>>,
+    Option<Vec<f32>>,
+    Vec<[usize; 4]>,
+);
+
 /// What a caller needs to construct a runtime.
 ///
 /// Build it with [`RuntimeOptions::from_model`] and override only what the
@@ -81,6 +88,7 @@ pub struct RuntimeOptions {
     /// image input; without it an image-bearing request fails with a clear
     /// error instead of silently dropping the images.
     pub mmproj: Option<Arc<dyn TensorSource>>,
+    pub audio_mmproj: Option<Arc<dyn TensorSource>>,
     /// How many tokens the MTP draft head may propose per speculative
     /// decoding round. Zero keeps the one-token-at-a-time decode.
     pub mtp_draft: usize,
@@ -117,6 +125,7 @@ impl RuntimeOptions {
             pool,
             tokenizer,
             mmproj: None,
+            audio_mmproj: None,
             mtp_draft: 0,
             dspark_model: None,
             ngram_draft: 0,
@@ -159,6 +168,11 @@ impl RuntimeOptions {
 
     pub fn with_mmproj(mut self, mmproj: Option<Arc<dyn TensorSource>>) -> Self {
         self.mmproj = mmproj;
+        self
+    }
+
+    pub fn with_audio_mmproj(mut self, audio: Option<Arc<dyn TensorSource>>) -> Self {
+        self.audio_mmproj = audio;
         self
     }
 
@@ -218,6 +232,19 @@ pub fn build_text_runtime(
     let policy = options.compute;
     policy.check_build()?;
     policy.validate_text_arch(arch)?;
+    if let Some(audio) = options.audio_mmproj.as_deref() {
+        use crate::models::sophon_realtime;
+        if !sophon_realtime::is_thinker(options.source.as_ref()) {
+            return Err("--audio-mmproj requires a Sophon thinker".into());
+        }
+        sophon_realtime::validate_vision(
+            options
+                .mmproj
+                .as_deref()
+                .ok_or("--audio-mmproj requires --mmproj with the vision component")?,
+        )?;
+        sophon_realtime::audio::AudioEncoder::from_source(audio)?;
+    }
     if policy == crate::compute::ComputePolicy::Vulkan
         && options.mmproj.is_some()
         && !vulkan_allows_images(arch)
@@ -411,6 +438,15 @@ impl TextRuntime for ComputeTextRuntime {
     fn audio_logits(&mut self, ids: &[u32], audio: &[Vec<f32>]) -> Result<Vec<f32>, String> {
         let _scope = self.policy.enter_legacy_scope();
         self.inner.audio_logits(ids, audio)
+    }
+
+    fn audio_request_logits(
+        &mut self,
+        request: &GenerationRequest,
+        audio: &[Vec<f32>],
+    ) -> Result<Vec<f32>, String> {
+        let _scope = self.policy.enter_legacy_scope();
+        self.inner.audio_request_logits(request, audio)
     }
 
     fn logits(&mut self, request: &GenerationRequest) -> Result<Vec<f32>, String> {
@@ -710,8 +746,10 @@ impl TextRuntime for Qwen3TextRuntime {
                 .special_token_id("image_pad")
                 .map_or(0, |pad| token_ids.iter().filter(|&&id| id == pad).count());
             prompt_len = if placeholders == 0 {
-                prompt_len
-                    .checked_add(2)
+                images
+                    .len()
+                    .checked_mul(2)
+                    .and_then(|markers| prompt_len.checked_add(markers))
                     .and_then(|len| len.checked_add(rows))
             } else {
                 if placeholders != images.len() {
@@ -816,12 +854,10 @@ impl TextRuntime for Qwen3TextRuntime {
         request: &GenerationRequest,
         audio: &[Vec<f32>],
     ) -> Result<(), String> {
-        if !request.images.is_empty() {
-            return Err("combined audio/image generation is not wired yet".into());
-        }
-        self.audio_decoder()?
-            .validate(&request.token_ids, audio, request.max_new_tokens)?;
-        Ok(())
+        let ids =
+            self.audio_decoder()?
+                .validate(&request.token_ids, audio, request.max_new_tokens)?;
+        self.validate_request(&ids, &request.images, request.max_new_tokens)
     }
 
     fn generate_audio(
@@ -831,20 +867,27 @@ impl TextRuntime for Qwen3TextRuntime {
         sink: &mut dyn TokenSink,
     ) -> Result<GeneratedText, String> {
         let _scope = self.options.compute.enter_legacy_scope();
-        if !request.images.is_empty() {
-            return Err("combined audio/image generation is not wired yet".into());
-        }
-        let input =
-            self.audio_decoder()?
-                .prepare(&request.token_ids, audio, request.max_new_tokens)?;
+        let (ids, embeddings, deepstack, positions) = if request.images.is_empty() {
+            let input =
+                self.audio_decoder()?
+                    .prepare(&request.token_ids, audio, request.max_new_tokens)?;
+            (
+                input.token_ids,
+                Some(input.embeddings),
+                None,
+                input.positions,
+            )
+        } else {
+            self.prepare_audio_image_prefill(request, audio)?
+        };
         self.generate_input(
             request,
             sink,
             crate::models::qwen3::Qwen3Input {
-                token_ids: &input.token_ids,
-                positions: &input.positions,
-                embeddings: Some(&input.embeddings),
-                deepstack_embeddings: None,
+                token_ids: &ids,
+                positions: &positions,
+                embeddings: embeddings.as_deref(),
+                deepstack_embeddings: deepstack.as_deref(),
             },
         )
     }
@@ -894,6 +937,39 @@ impl TextRuntime for Qwen3TextRuntime {
         } else {
             self.prepare_qwen3vl_image_prefill(&request.token_ids, &request.images)?
         };
+        self.prefill_logits(crate::models::qwen3::Qwen3Input {
+            token_ids: &ids,
+            positions: &positions,
+            embeddings: embeddings.as_deref(),
+            deepstack_embeddings: deepstack.as_deref(),
+        })
+    }
+
+    fn audio_request_logits(
+        &mut self,
+        request: &GenerationRequest,
+        audio: &[Vec<f32>],
+    ) -> Result<Vec<f32>, String> {
+        if request.images.is_empty() {
+            return self.audio_logits(&request.token_ids, audio);
+        }
+        let _scope = self.options.compute.enter_legacy_scope();
+        let (ids, embeddings, deepstack, positions) =
+            self.prepare_audio_image_prefill(request, audio)?;
+        self.prefill_logits(crate::models::qwen3::Qwen3Input {
+            token_ids: &ids,
+            positions: &positions,
+            embeddings: embeddings.as_deref(),
+            deepstack_embeddings: deepstack.as_deref(),
+        })
+    }
+}
+
+impl Qwen3TextRuntime {
+    fn prefill_logits(
+        &self,
+        input: crate::models::qwen3::Qwen3Input<'_>,
+    ) -> Result<Vec<f32>, String> {
         let mut session = crate::models::qwen3::Qwen3Session::new_with_compute(
             &self.model,
             self.options.capacity_for(self.model.config().n_ctx),
@@ -902,27 +978,42 @@ impl TextRuntime for Qwen3TextRuntime {
             self.options.compute,
         )?;
         session
-            .forward_logits(
-                crate::models::qwen3::Qwen3Input {
-                    token_ids: &ids,
-                    positions: &positions,
-                    embeddings: embeddings.as_deref(),
-                    deepstack_embeddings: deepstack.as_deref(),
-                },
-                self.options.prefill_batch_size,
-            )
+            .forward_logits(input, self.options.prefill_batch_size)
             .map(|(logits, _)| logits)
     }
-}
 
-impl Qwen3TextRuntime {
+    fn prepare_audio_image_prefill(
+        &self,
+        request: &GenerationRequest,
+        audio: &[Vec<f32>],
+    ) -> Result<Qwen3Prefill, String> {
+        let decoder = self.audio_decoder()?;
+        let ids = decoder.validate(&request.token_ids, audio, request.max_new_tokens)?;
+        self.validate_request(&ids, &request.images, request.max_new_tokens)?;
+        let (ids, mut embeddings, deepstack, positions) =
+            self.prepare_qwen3vl_image_prefill(&ids, &request.images)?;
+        let encoded = decoder.encode_audio(audio)?;
+        crate::models::sophon_realtime::audio::inject_audio_rows(
+            &self.model,
+            &ids,
+            &encoded,
+            embeddings
+                .as_deref_mut()
+                .ok_or("missing vision embeddings")?,
+        )?;
+        Ok((ids, embeddings, deepstack, positions))
+    }
+
     fn audio_decoder(
         &self,
     ) -> Result<crate::models::sophon_realtime::audio::AudioDecoder<'_>, String> {
         crate::models::sophon_realtime::audio::AudioDecoder::new(
             self.options.source.as_ref(),
             &self.model,
-            self.mmproj.as_deref(),
+            self.options
+                .audio_mmproj
+                .as_deref()
+                .or(self.mmproj.as_deref()),
             self.options.capacity_for(self.model.config().n_ctx),
             self.options.compute,
         )
@@ -990,15 +1081,7 @@ impl Qwen3TextRuntime {
         &self,
         prompt_ids: &[u32],
         images: &[Vec<u8>],
-    ) -> Result<
-        (
-            Vec<u32>,
-            Option<Vec<f32>>,
-            Option<Vec<f32>>,
-            Vec<[usize; 4]>,
-        ),
-        String,
-    > {
+    ) -> Result<Qwen3Prefill, String> {
         let mmproj = self.mmproj.as_ref().ok_or_else(|| {
             "image input requires a vision projector; start the server with --mmproj <path>"
                 .to_string()
@@ -1069,12 +1152,6 @@ impl Qwen3TextRuntime {
         }
         if rows_total == 0 {
             return Err("Vision encoder produced zero image tokens".into());
-            if rows_total > MAX_VISION_TOKENS {
-                return Err(format!(
-                    "image(s) expand to {rows_total} vision tokens, over the {MAX_VISION_TOKENS} \
-            token budget; downscale the image before sending"
-                ));
-            }
         }
 
         // Qwen2.5-Omni requires the modality-aware system turn before the user
@@ -1104,9 +1181,8 @@ impl Qwen3TextRuntime {
         base_ids.extend_from_slice(prompt_ids);
         let prompt_ids = &base_ids[..];
 
-        let token_ids = if crate::models::sophon_realtime::is_thinker(self.options.source.as_ref())
-            && prompt_ids.contains(&image_pad)
-        {
+        let sophon = crate::models::sophon_realtime::is_thinker(self.options.source.as_ref());
+        let token_ids = if sophon && prompt_ids.contains(&image_pad) {
             let counts: Vec<_> = grid_shapes.iter().map(|(h, w)| h * w).collect();
             crate::prompt::jinja::expand_vision_placeholders(prompt_ids, image_pad, &counts)?
         } else {
@@ -1120,9 +1196,17 @@ impl Qwen3TextRuntime {
                 .ok_or("Image prompt requires a user turn")?;
             let mut ids = Vec::with_capacity(prompt_ids.len() + rows_total + 2);
             ids.extend_from_slice(&prompt_ids[..insert_at]);
-            ids.push(vision_start);
-            ids.extend(std::iter::repeat(image_pad).take(rows_total));
-            ids.push(vision_end);
+            if sophon {
+                for (h, w) in &grid_shapes {
+                    ids.push(vision_start);
+                    ids.extend(std::iter::repeat_n(image_pad, h * w));
+                    ids.push(vision_end);
+                }
+            } else {
+                ids.push(vision_start);
+                ids.extend(std::iter::repeat_n(image_pad, rows_total));
+                ids.push(vision_end);
+            }
             ids.extend_from_slice(&prompt_ids[insert_at..]);
             ids
         };

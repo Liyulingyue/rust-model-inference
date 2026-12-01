@@ -180,6 +180,17 @@ pub trait TextRuntime: Send {
         Err("this text runtime does not support audio scoring".into())
     }
 
+    fn audio_request_logits(
+        &mut self,
+        request: &GenerationRequest,
+        audio: &[Vec<f32>],
+    ) -> Result<Vec<f32>, String> {
+        if !request.images.is_empty() {
+            return Err("this text runtime does not support scoring audio with images".into());
+        }
+        self.audio_logits(&request.token_ids, audio)
+    }
+
     /// Last-position logits using the same text/image preparation as generation.
     fn logits(&mut self, _request: &GenerationRequest) -> Result<Vec<f32>, String> {
         Err("this text runtime does not support candidate scoring".into())
