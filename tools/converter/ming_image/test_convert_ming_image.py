@@ -52,7 +52,8 @@ class MingConverterTests(unittest.TestCase):
             ("unaligned.weight", "F32", [256, 3], self.values),
         ]
         mlp = [("query_tokens_dict.16x16", "F32", [3, 256], self.values)]
-        dit = [("layers.0.feed_forward.w1.weight", "BF16", [3, 256], bf16)]
+        dit_values = (np.frombuffer(self.values, dtype="<f4") * 0.5).tobytes()
+        dit = [("layers.0.feed_forward.w1.weight", "BF16", [3, 256], gguf.f32_to_bf16(dit_values))]
         vae = [("decoder.conv.weight", "BF16", [2, 2, 2, 2, 2], bf16[:64])]
         fixtures = dict(zip((part[0] for part in ming.COMPONENTS), (mllm, connector, mlp, dit, vae)))
         self.kept = {
@@ -131,6 +132,27 @@ class MingConverterTests(unittest.TestCase):
         index.write_text(index.read_text().replace("model.lm_head.weight", "missing.weight"))
         with self.assertRaisesRegex(ValueError, "index.*missing.weight"):
             ming.convert(self.root, output)
+        self.assertFalse(output.exists())
+        self.assertEqual(list(self.root.glob("*.partial")), [])
+
+    def test_parallel_k_exports_preserve_serial_payload_order(self):
+        for target in ("q4_k", "q5_k", "q6_k"):
+            with self.subTest(target=target), patch.object(ming, "CHUNK_BYTES", 1024):
+                serial = self.root / f"{target}-serial.gguf"
+                parallel = self.root / f"{target}-parallel.gguf"
+                ming.convert(self.root, serial, target_format=target)
+                ming.convert(self.root, parallel, target_format=target, workers=3)
+                self.assertEqual(parallel.read_bytes(), serial.read_bytes())
+
+    def test_parallel_worker_failure_does_not_publish(self):
+        name = "connector.model.layers.0.self_attn.o_proj.weight"
+        tensor = next(tensor for tensor in ming.read_source_tensors(self.root) if tensor.name == name)
+        with tensor.path.open("r+b") as source:
+            source.seek(tensor.offset)
+            source.write(struct.pack("<f", 1e25))
+        output = self.root / "result.gguf"
+        with self.assertRaisesRegex(ValueError, "o_proj.weight.*overflow.*q4_k"):
+            ming.convert(self.root, output, target_format="q4_k", workers=2)
         self.assertFalse(output.exists())
         self.assertEqual(list(self.root.glob("*.partial")), [])
 

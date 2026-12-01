@@ -5,8 +5,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
-from collections import defaultdict
+from collections import defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -174,7 +177,7 @@ class SourceTensor:
     offset: int
     nbytes: int
 
-    def chunks(self, target: int, target_format: str):
+    def raw_chunks(self):
         with self.path.open("rb") as source:
             source.seek(self.offset)
             for start in range(0, self.nbytes, CHUNK_BYTES):
@@ -182,7 +185,11 @@ class SourceTensor:
                 data = source.read(size)
                 if len(data) != size:
                     raise ValueError(f"{self.path}: truncated payload for {self.name}")
-                yield encode_chunk(self.name, data, self.kind, target, target_format)
+                yield data
+
+    def chunks(self, target: int, target_format: str):
+        for data in self.raw_chunks():
+            yield encode_chunk(self.name, data, self.kind, target, target_format)
 
 
 def read_source_tensors(model_dir: Path):
@@ -254,10 +261,23 @@ def encode_chunk(name: str, data: bytes, source: int, target: int, target_format
     return encoded
 
 
-def convert(model_dir: Path, output: Path, *, target_format: str = "native") -> Path:
+def _parallel_k_chunks(tensors, kind, target_format, pool, workers):
+    pending = deque()
+    for tensor in tensors:
+        for data in tensor.raw_chunks():
+            pending.append(pool.submit(encode_chunk, tensor.name, data, tensor.kind, kind, target_format))
+            if len(pending) == workers:
+                yield pending.popleft().result()
+    for future in pending:
+        yield future.result()
+
+
+def convert(model_dir: Path, output: Path, *, target_format: str = "native", workers: int = 1) -> Path:
     model_dir, output = Path(model_dir), Path(output)
     if target_format not in FORMATS:
         raise ValueError(f"unsupported format {target_format!r}")
+    if type(workers) is not int or workers < 1:
+        raise ValueError("workers must be a positive integer")
     if output.exists() or output.is_symlink():
         raise FileExistsError(output)
     for filename, expected in CONFIGS.items():
@@ -275,19 +295,33 @@ def convert(model_dir: Path, output: Path, *, target_format: str = "native") -> 
         if target_format not in FLOAT_TYPES:
             writer.add_meta("general.quantization_version", gguf.model_metadata_value(2))
 
-    for tensor in read_source_tensors(model_dir):
-        if is_unused(tensor.name):
-            continue
-        kind = tensor_type(tensor, target_format)
-        writer.add_tensor_chunks(tensor.name, kind, tensor.dims, gguf._tensor_nbytes(kind, tensor.dims),
-                                 lambda tensor=tensor, kind=kind: tensor.chunks(kind, target_format))
+    tensors = [(tensor, tensor_type(tensor, target_format))
+               for tensor in read_source_tensors(model_dir) if not is_unused(tensor.name)]
+    packed_kind = (
+        BLOCK_FORMATS[target_format][1]
+        if workers > 1 and target_format in ("q4_k", "q5_k", "q6_k")
+        else None
+    )
 
     output.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(prefix=f".{output.name}.", suffix=".partial",
                             dir=output.parent, delete=False) as temporary:
         writer.path = Path(temporary.name)
     try:
-        writer.write()
+        with (ThreadPoolExecutor(max_workers=workers) if packed_kind is not None else nullcontext()) as pool:
+            encoded = None if pool is None else _parallel_k_chunks(
+                (tensor for tensor, kind in tensors if kind == packed_kind),
+                packed_kind, target_format, pool, workers,
+            )
+            for tensor, kind in tensors:
+                if encoded is not None and kind == packed_kind:
+                    # The writer consumes each tensor's chunks once in directory order.
+                    chunks = islice(encoded, len(range(0, tensor.nbytes, CHUNK_BYTES)))
+                else:
+                    chunks = tensor.chunks(kind, target_format)
+                writer.add_tensor_chunks(tensor.name, kind, tensor.dims, gguf._tensor_nbytes(kind, tensor.dims),
+                                         lambda chunks=chunks: chunks)
+            writer.write()
         os.link(writer.path, output)
     finally:
         writer.path.unlink(missing_ok=True)
@@ -299,8 +333,9 @@ def main() -> None:
     parser.add_argument("model_dir", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--format", type=str.lower, choices=FORMATS, default="native")
+    parser.add_argument("--workers", type=int, default=1, help="parallel encoders for Q4_K, Q5_K and Q6_K")
     args = parser.parse_args()
-    print(convert(args.model_dir, args.output, target_format=args.format))
+    print(convert(args.model_dir, args.output, target_format=args.format, workers=args.workers))
 
 
 if __name__ == "__main__":

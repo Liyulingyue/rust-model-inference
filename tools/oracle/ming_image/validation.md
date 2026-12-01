@@ -491,3 +491,11 @@ For the same-GGUF comparison, the [reference command](README.md#compare-a-gguf-a
 reconstructs the official safetensors layout with upstream block decoding.
 All ten export formats reopened with the expected tensor shapes on small
 fixtures. The Q8_0 fixture also matched the expected dequantized values.
+
+The K-quant converter fixture checked serial and three-worker exports for
+Q4_K, Q5_K and Q6_K. The files matched in each pair. An overflow in a
+worker left no published or partial GGUF. On an Apple M3 Max, converting
+eight synthetic 512 × 2048 BF16 matrices to Q4_K took 2.35 seconds with
+one worker and 0.69 seconds with four, averaged over two runs per setting.
+The four runs produced the same GGUF SHA-256. Full-weight K-quant export
+and inference remain to be measured on the Linux host.

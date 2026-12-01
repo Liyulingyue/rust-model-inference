@@ -57,11 +57,16 @@ and guidance are optional on both routes.
 ```sh
 python -m tools.converter.ming_image.convert_ming_image \
   "$MING_MODEL_DIR" Ming-Image-0.2-Design-Q8_0.gguf --format q8_0
+
+python -m tools.converter.ming_image.convert_ming_image \
+  "$MING_MODEL_DIR" Ming-Image-0.2-Design-Q4_K.gguf --format q4_k --workers 4
 ```
 
 The converter accepts `native`, `f32`, `f16`, `bf16`, `q8_0`, `q4_0`,
 `q4_1`, `q4_k`, `q5_k`, and `q6_k`. Block quantization preserves float
 convolutions, vision weights, embedding and router tensors, and rows that
 do not fit a block. DiT projections keep F32 activations when multiplying
-packed weights. The quality and performance evidence is tracked with
+packed weights. Q4_K, Q5_K and Q6_K accept `--workers` to encode a bounded
+number of source chunks concurrently while preserving file order. The
+quality and performance evidence is tracked with
 the [validation matrix](../../tools/oracle/ming_image/validation.md).
