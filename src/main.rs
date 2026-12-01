@@ -1047,6 +1047,7 @@ fn main() {
             temperature,
             options.effective_repetition_penalty(),
             &jinja_options,
+            options.thinking,
         ));
     } else if arch == "gemma4" && !options.jev {
         app::run_or_exit(app::run_multimodal_with_video(
@@ -1064,6 +1065,7 @@ fn main() {
             options.effective_max_context(),
             options.effective_repetition_penalty(),
             &jinja_options,
+            options.thinking,
         ));
     } else if !options.jev
         && (image.is_some() || video.is_some() || audio.is_some()
@@ -1113,6 +1115,7 @@ fn main() {
                 tts_mmproj_path,
                 wav_out,
                 language,
+                options.thinking,
             ));
             return;
         }
@@ -1130,6 +1133,8 @@ fn main() {
             prefill_batch_size,
             options.effective_max_context(),
             options.effective_repetition_penalty(),
+            // The thinking flag rides in its own slot, right after the
+            // repetition penalty -- not at the end of the list.
             options.thinking,
             0,
             None,
@@ -1504,6 +1509,7 @@ fn main() {
                 options.effective_max_context(),
                 options.effective_repetition_penalty(),
                 &jinja_options,
+                options.thinking,
             ));
             return;
         }
