@@ -799,5 +799,48 @@
     },
     "scope": "CLI wall time includes model setup on the shared host, using four inference threads and the same 18-speech-token limit under all three compute policies.",
     "evidence": "vulkan-repair-results.json: radv_35709"
+  },
+  "moltenvk_dense_submission_replay": {
+    "host": "Apple M3 Max / MoltenVK",
+    "profile": "release-fast with vulkan,parity-trace",
+    "before_commit": "2ac7b6276d1df003bf9dba9a9ca4a037e9eb1103",
+    "after_commit": "8b9838e574c1b3980d38432e971b928638adda26",
+    "cli_before_sha256": "07b41204a6c226fc8e88a14828b9cc93cdf4eb01b9e16282400f50e4d09e0d6b",
+    "cli_after_sha256": "c67317606038472f346a47d6e4367f8da1891272b67ec14843dfa8786e7f45bf",
+    "fixture": {
+      "format": "Q4_0",
+      "kv": "F16",
+      "threads": 4,
+      "max_context": 128,
+      "prefill_batch_size": 64,
+      "prompt": "你好，请简短介绍自己。",
+      "temperature": 0,
+      "max_tokens": 8,
+      "compute": "vulkan",
+      "precision": "fast"
+    },
+    "same_decoded_text_in_all_trials": "我是智子，AI降临派训练",
+    "trials": {
+      "before-1": {
+        "prefill_and_generation_ms": 15403,
+        "resident_calls": 8,
+        "cli_wall_seconds": 54.61
+      },
+      "after-1": {
+        "prefill_and_generation_ms": 13855,
+        "resident_calls": 8,
+        "cli_wall_seconds": 23.02
+      },
+      "before-2": {
+        "prefill_and_generation_ms": 14117,
+        "resident_calls": 8,
+        "cli_wall_seconds": 26.44
+      },
+      "after-2": {
+        "prefill_and_generation_ms": 13993,
+        "resident_calls": 8,
+        "cli_wall_seconds": 24.53
+      }
+    }
   }
 }
