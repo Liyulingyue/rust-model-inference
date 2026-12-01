@@ -18267,7 +18267,82 @@
           "pass": true
         }
       },
-      "Q4_K": {}
+      "Q4_K": {
+        "cpu": {
+          "policy": "cpu",
+          "cli": {
+            "exit": 0,
+            "oracle": {
+              "steps": 8,
+              "pass": true,
+              "greedy_matches": 8,
+              "worst_rrmse": 0.0013471335775436571,
+              "minimum_cosine": 0.9999995704018113
+            },
+            "output": "Model: qwen3vl | n_embd=5120 n_layer=64 n_head=64 n_head_kv=8 n_ff=25600 | loaded in 297ms\nPrompt: 15 tokens\nOutput: 你好，我是智子，英文名\n[8 output tokens in 288509ms]"
+          },
+          "chat": {
+            "text": "你好，我是智子，英文名",
+            "cli_matches": true,
+            "prompt_ids": [
+              151644,
+              872,
+              198,
+              108386,
+              37945,
+              98237,
+              99534,
+              100157,
+              99283,
+              1773,
+              151645,
+              198,
+              151644,
+              77091,
+              198
+            ],
+            "generated_ids": [
+              108386,
+              3837,
+              104198,
+              99473,
+              44729,
+              3837,
+              105205,
+              13072
+            ],
+            "batch": {
+              "steps": 8,
+              "pass": true,
+              "greedy_matches": 8,
+              "worst_rrmse": 0.0013471335775436571,
+              "minimum_cosine": 0.9999995704018113
+            },
+            "sse": {
+              "steps": 8,
+              "pass": true,
+              "greedy_matches": 8,
+              "worst_rrmse": 0.0013471335775436571,
+              "minimum_cosine": 0.9999995704018113
+            }
+          },
+          "http_resident_calls": 0,
+          "single": {
+            "cli_choice": "A",
+            "http_choice": "A",
+            "max_abs_probability_difference": 0.0,
+            "pass": true
+          },
+          "grouped": {
+            "cli_choice": "A",
+            "http_choice": "A",
+            "max_abs_probability_difference": 0.0,
+            "pass": true
+          },
+          "device_replayed_on_cpu": false,
+          "pass": true
+        }
+      }
     },
     "q8_0_http_jev_cpu_difference": {
       "auto": {

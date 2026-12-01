@@ -2614,5 +2614,45 @@
       }
     },
     "scope": "Short tagged-TTS fixture comparing CPU and Vulkan output against the original waveform gate. Same-GGUF independent Talker comparisons cover logits and greedy IDs."
+  },
+  "radv_35709_speech_after_dense_batching": {
+    "source_commit": "8b9838e574c1b3980d38432e971b928638adda26",
+    "cli_sha256": "85682d753d6d202c90bb568f1356a25d46d9600b4488727ba46a8b52449c5175",
+    "host": "AMD EPYC 9334 / RADV NAVI31, Mesa 25.2.8",
+    "cpu_reference": "radv_35709 CLI, same fixture and weight hashes",
+    "strict_vulkan": {
+      "F32": {
+        "samples": 17280,
+        "device_projections": 639,
+        "cpu_pcm16": {
+          "max_abs": 3.0517578125e-05,
+          "rmse": 1.557343637328579e-06,
+          "relative_rmse": 5.246585400899025e-05,
+          "cosine": 0.9999999986237084,
+          "gate": {
+            "maximum_relative_rmse": 0.01,
+            "minimum_cosine": 0.9999,
+            "maximum_absolute_error": 0.01
+          },
+          "pass": true
+        }
+      },
+      "Q8_0": {
+        "samples": 17280,
+        "device_projections": 639,
+        "cpu_pcm16": {
+          "max_abs": 3.0517578125e-05,
+          "rmse": 1.063868238492426e-06,
+          "relative_rmse": 3.582761668737989e-05,
+          "cosine": 0.9999999993583003,
+          "gate": {
+            "maximum_relative_rmse": 0.01,
+            "minimum_cosine": 0.9999,
+            "maximum_absolute_error": 0.01
+          },
+          "pass": true
+        }
+      }
+    }
   }
 }
