@@ -15,6 +15,7 @@ shader_names=(
     q8_matmul_grouped
     q2_k_matmul
     q3_k_matmul
+    trellis
     weight_only_matmul
     weight_only_matmul_extended
     cached_attention
