@@ -1143,5 +1143,59 @@
     },
     "cpu_talker_reference_row_seconds_sum": 1.9582277929876,
     "evidence": "entrypoint-results.json: radv_36206_q8_0_serial_speech"
+  },
+  "radv_36206_q4_0_image_audio": {
+    "ssh_port": 36206,
+    "source_commit": "82e689557acc1efcbeaa07d00847a029a92b1523",
+    "server_source_commit": "6bd6e2ef342d3184debfd85dc436c9400e6f1d2e",
+    "threads": 4,
+    "fixture": "One red 32x32 image and 11,520 PCM16 samples with F16 KV",
+    "prompt_tokens": 93,
+    "prediction_rows": 3,
+    "thinker_reference_full_prefix_seconds": 158.6819698279869,
+    "vision_reference_forward_seconds": 1.31205756199779,
+    "public_wall_seconds": {
+      "cpu": {
+        "http_chat": 192.51610992800852,
+        "http_sse": 191.3531218910066,
+        "http_single": 260.82615056898794,
+        "http_grouped": 252.05784780500107,
+        "http_invalid_image": 0.0012722050014417619,
+        "http_context": 0.0022051429987186566,
+        "http_marker_count": 0.001894216999062337,
+        "cli_chat": 244.934
+      },
+      "auto": {
+        "http_chat": 67.96949575899635,
+        "http_sse": 65.9270827779983,
+        "http_single": 72.1438891979924,
+        "http_grouped": 71.549540092994,
+        "http_invalid_image": 0.0012593349965754896,
+        "http_context": 0.0020225959888193756,
+        "http_marker_count": 0.0020965949952369556
+      },
+      "vulkan": {
+        "http_chat": 67.15305850400182,
+        "http_sse": 66.63947028300026,
+        "http_single": 73.47097356700397,
+        "http_grouped": 72.18679163599154,
+        "http_invalid_image": 0.0012415860110195354,
+        "http_context": 0.0019971760048065335,
+        "http_marker_count": 0.0014637120038969442
+      }
+    },
+    "resident_probe_seconds_by_row": {
+      "auto": [
+        68.325954299,
+        66.990295831,
+        67.701603706
+      ],
+      "vulkan": [
+        66.859459748,
+        66.700021384,
+        67.003252016
+      ]
+    },
+    "evidence": "entrypoint-results.json: radv_36206_q4_0_image_audio"
   }
 }

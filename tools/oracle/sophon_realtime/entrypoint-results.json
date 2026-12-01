@@ -6429,5 +6429,498 @@
         }
       }
     }
+  },
+  "radv_36206_q4_0_image_audio": {
+    "ssh_port": 36206,
+    "source_commit": "82e689557acc1efcbeaa07d00847a029a92b1523",
+    "server_source_commit": "6bd6e2ef342d3184debfd85dc436c9400e6f1d2e",
+    "rust_diff_sha256": "aec4d8cbd8e718129c04cc60b49af7d6c206af6b554734857124d8107ca4fd2e",
+    "binaries_sha256": {
+      "rust-model-inference": "7497927c04bf9abe99952814730e45ef5b8b9c5eb8bb626cc0b1a1f34d0e0c2d",
+      "rust-model-server": "a32a68f3d258b18784e3c0ad16a96208d2cc04ee1b040e3aef1eaa0b3601a809",
+      "sophon_mixed_logits_probe": "45e651f2a3509db6c59704566687a3522b2d97930d836ed22cf2bce2d27f90f7"
+    },
+    "mounted_audio_routes_server": {
+      "sha256": "afc49f1c9b82eae8091000ae14bb6b664c96a70e3a4926ceac3ad5fc11cbe8c3",
+      "patch_sha256": "18a1c98d00af7a8b785a8b01fd5832f9ca04e4541d11d1e24025d703044723d0",
+      "initial_http_status": {
+        "/v1/audio/chat": 404,
+        "/v1/jev/audio": 404,
+        "/v1/jev/audio_grouped": 404
+      },
+      "invalid_request_status": {
+        "registered_routes": {
+          "/v1/audio/chat": 400,
+          "/v1/jev/audio": 400,
+          "/v1/jev/audio_grouped": 400
+        },
+        "preflight": {
+          "expanded_context": [
+            400,
+            "request needs 293 tokens, exceeds context limit 256"
+          ],
+          "invalid_image": [
+            400,
+            "image 0 must be raw base64 encoded image data: Invalid symbol 58, offset 4."
+          ],
+          "marker_count": [
+            400,
+            "Image placeholder count does not match attached images"
+          ]
+        }
+      }
+    },
+    "duplexjev_revision": "b851ea57ba48b351bb9381d6c16d6d10619a9d6b",
+    "duplexjev_vision_model_sha256": "9a88488f21267dedc7080c1ab0a26368953c362f4adc3c4f213e7409e71531e3",
+    "fixtures": {
+      "image_sha256": "1349b0f07a16e6747ef1ee93a9c784646ea3c54ca70e319b9d7a137bdafb3c23",
+      "audio_sha256": "2616a355f60ccffd83a4da189e6c74876b401def54974a76d2a49b23dd9f9ae3",
+      "prompt": "Picture: <|vision_start|><|image_pad|><|vision_end|>\nSpeech: <|audio|>\nWhat color is the picture?",
+      "prompt_ids": [
+        151644,
+        872,
+        198,
+        24669,
+        25,
+        220,
+        151652,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151653,
+        198,
+        55625,
+        25,
+        220,
+        151669,
+        151669,
+        151669,
+        151669,
+        151669,
+        198,
+        3838,
+        1894,
+        374,
+        279,
+        6802,
+        30,
+        151645,
+        198,
+        151644,
+        77091,
+        198
+      ],
+      "max_new_tokens": 3,
+      "kv": "f16",
+      "threads": 4,
+      "max_context": 256,
+      "prefill_batch_size": 64
+    },
+    "weights_sha256": {
+      "thinker": "7149d9db0dc60aaecdf41152f8b882e7a4f72af1ee8d575486e45f7fae7b4bac",
+      "audio": "06180f920cfb43812fd050178c4f89d46df6873ae5665611f32e3dedf5a9a79b",
+      "lossless_f32_vision": "38c73644e80b490e5d2ab1669cb0202d97f570f14f9bd8d70166145f411400a0"
+    },
+    "vision_oracle": {
+      "result_sha256": "6c0785ec3c0fcf1989c67389dccec817f4813d86d92cf757194a4d39f4ead7a4",
+      "passing_checkpoints": 32,
+      "projected_shape": [
+        64,
+        5120
+      ],
+      "max_relative_rmse": 8.824372715704444e-06
+    },
+    "audio_oracle": {
+      "result_sha256": "6e5ac9bd97932e00110c6565a27733cefe0060f247ea78f37abe02f9b03fcb3a",
+      "projected_shape": [
+        5,
+        5120
+      ],
+      "checks": {
+        "mel": {
+          "max_abs": 5.245208740234375e-05,
+          "rmse": 1.1339191021025142e-06,
+          "relative_rmse": 2.06511444159221e-06,
+          "cosine": 0.9999999999978679,
+          "pass": true
+        },
+        "encoder": {
+          "max_abs": 3.337860107421875e-06,
+          "rmse": 6.127983664526365e-07,
+          "relative_rmse": 1.6356071156279309e-06,
+          "cosine": 0.9999999999986705,
+          "pass": true
+        },
+        "projected": {
+          "max_abs": 3.5762786865234375e-06,
+          "rmse": 8.032042018411184e-07,
+          "relative_rmse": 1.2574937644830907e-06,
+          "cosine": 0.999999999999209,
+          "pass": true
+        }
+      }
+    },
+    "thinker_oracle": {
+      "result_sha256": "8f6eafd36088186a13b5b7450953fdc3cddab75cb0e0cfd2e98b0ca6b952b043",
+      "script_sha256": "2fe9ead3527b166b521ed68e8e710143055d483529402d5f3af87181def381e0",
+      "relative_rmse_limit": 0.03,
+      "min_cosine": 0.999,
+      "greedy_ids": [
+        785,
+        6802,
+        374
+      ],
+      "cpu_logits": [
+        {
+          "step": 0,
+          "greedy_id": 785,
+          "greedy_margin": 8.28616714477539,
+          "seconds": null,
+          "rust_metrics": {
+            "max_abs": 0.008419036865234375,
+            "rmse": 0.002993620870912808,
+            "relative_rmse": 0.0005752513764997416,
+            "cosine": 0.999999937078691
+          },
+          "rust_greedy_id": 785,
+          "numerical_gate_pass": true,
+          "greedy_match": true
+        },
+        {
+          "step": 1,
+          "greedy_id": 6802,
+          "greedy_margin": 1.8899497985839844,
+          "seconds": null,
+          "rust_metrics": {
+            "max_abs": 0.008592605590820312,
+            "rmse": 0.0020204218566857728,
+            "relative_rmse": 0.000669474298792679,
+            "cosine": 0.9999997822997222
+          },
+          "rust_greedy_id": 6802,
+          "numerical_gate_pass": true,
+          "greedy_match": true
+        },
+        {
+          "step": 2,
+          "greedy_id": 374,
+          "greedy_margin": 7.055517196655273,
+          "seconds": null,
+          "rust_metrics": {
+            "max_abs": 0.010869979858398438,
+            "rmse": 0.0016322487622950055,
+            "relative_rmse": 0.0004645977199840998,
+            "cosine": 0.9999998925911345
+          },
+          "rust_greedy_id": 374,
+          "numerical_gate_pass": true,
+          "greedy_match": true
+        }
+      ],
+      "device_logits": {
+        "auto": {
+          "rows": [
+            {
+              "max_abs": 0.01042795181274414,
+              "rmse": 0.0025741022423948524,
+              "relative_rmse": 0.0004946370706378733,
+              "cosine": 0.9999999417987127,
+              "greedy_id": 785,
+              "pass": true
+            },
+            {
+              "max_abs": 0.010590553283691406,
+              "rmse": 0.0034741977180624225,
+              "relative_rmse": 0.0011511883389453454,
+              "cosine": 0.9999994891509,
+              "greedy_id": 6802,
+              "pass": true
+            },
+            {
+              "max_abs": 0.009440422058105469,
+              "rmse": 0.0021582697590149433,
+              "relative_rmse": 0.0006143225421957751,
+              "cosine": 0.9999998474089307,
+              "greedy_id": 374,
+              "pass": true
+            }
+          ],
+          "resident_calls": 6,
+          "audio_projections": 534,
+          "pass": true
+        },
+        "vulkan": {
+          "rows": [
+            {
+              "max_abs": 0.01042795181274414,
+              "rmse": 0.0025741022423948524,
+              "relative_rmse": 0.0004946370706378733,
+              "cosine": 0.9999999417987127,
+              "greedy_id": 785,
+              "pass": true
+            },
+            {
+              "max_abs": 0.010590553283691406,
+              "rmse": 0.0034741977180624225,
+              "relative_rmse": 0.0011511883389453454,
+              "cosine": 0.9999994891509,
+              "greedy_id": 6802,
+              "pass": true
+            },
+            {
+              "max_abs": 0.009440422058105469,
+              "rmse": 0.0021582697590149433,
+              "relative_rmse": 0.0006143225421957751,
+              "cosine": 0.9999998474089307,
+              "greedy_id": 374,
+              "pass": true
+            }
+          ],
+          "resident_calls": 6,
+          "audio_projections": 534,
+          "pass": true
+        }
+      }
+    },
+    "public_entrypoints": {
+      "cpu": {
+        "pass": true,
+        "chat": {
+          "text": "The picture is",
+          "token_ids": [
+            785,
+            6802,
+            374
+          ]
+        },
+        "scores": {
+          "single": {
+            "choice": "A",
+            "probabilities": {
+              "A": 0.9999680519104004,
+              "B": 3.1966988899512216e-05
+            },
+            "cli_http_max_abs": 0.0
+          },
+          "grouped": {
+            "choice": "A",
+            "probabilities": {
+              "A": 0.9999468326568604,
+              "B": 5.318350304150954e-05
+            },
+            "cli_http_max_abs": 0.0
+          }
+        },
+        "traces": {
+          "grouped": {
+            "resident_decoder": 0,
+            "sophon_projection": 0,
+            "cpu_replay": false
+          },
+          "server": {
+            "resident_decoder": 0,
+            "sophon_projection": 0,
+            "cpu_replay": false
+          },
+          "single": {
+            "resident_decoder": 0,
+            "sophon_projection": 0,
+            "cpu_replay": false
+          }
+        },
+        "bad_requests": {
+          "invalid_image": "image 0 must be raw base64 encoded image data: Invalid symbol 58, offset 4.",
+          "context": "request needs 293 tokens, exceeds context limit 256",
+          "marker_count": "Image placeholder count does not match attached images"
+        }
+      },
+      "auto": {
+        "pass": true,
+        "chat": {
+          "text": "The picture is",
+          "token_ids": [
+            785,
+            6802,
+            374
+          ]
+        },
+        "scores": {
+          "single": {
+            "choice": "A",
+            "probabilities": {
+              "A": 0.9999680519104004,
+              "B": 3.19302489515394e-05
+            },
+            "cli_http_max_abs": 0.0
+          },
+          "grouped": {
+            "choice": "A",
+            "probabilities": {
+              "A": 0.9999468326568604,
+              "B": 5.322033757693134e-05
+            },
+            "cli_http_max_abs": 0.0
+          }
+        },
+        "traces": {
+          "chat": {
+            "resident_decoder": 4,
+            "sophon_projection": 178,
+            "cpu_replay": false
+          },
+          "grouped": {
+            "resident_decoder": 3,
+            "sophon_projection": 178,
+            "cpu_replay": false
+          },
+          "server": {
+            "resident_decoder": 14,
+            "sophon_projection": 712,
+            "cpu_replay": false
+          },
+          "single": {
+            "resident_decoder": 3,
+            "sophon_projection": 178,
+            "cpu_replay": false
+          }
+        },
+        "bad_requests": {
+          "invalid_image": "image 0 must be raw base64 encoded image data: Invalid symbol 58, offset 4.",
+          "context": "request needs 293 tokens, exceeds context limit 256",
+          "marker_count": "Image placeholder count does not match attached images"
+        }
+      },
+      "vulkan": {
+        "pass": true,
+        "chat": {
+          "text": "The picture is",
+          "token_ids": [
+            785,
+            6802,
+            374
+          ]
+        },
+        "scores": {
+          "single": {
+            "choice": "A",
+            "probabilities": {
+              "A": 0.9999680519104004,
+              "B": 3.19302489515394e-05
+            },
+            "cli_http_max_abs": 0.0
+          },
+          "grouped": {
+            "choice": "A",
+            "probabilities": {
+              "A": 0.9999468326568604,
+              "B": 5.322033757693134e-05
+            },
+            "cli_http_max_abs": 0.0
+          }
+        },
+        "traces": {
+          "chat": {
+            "resident_decoder": 4,
+            "sophon_projection": 178,
+            "cpu_replay": false
+          },
+          "grouped": {
+            "resident_decoder": 3,
+            "sophon_projection": 178,
+            "cpu_replay": false
+          },
+          "server": {
+            "resident_decoder": 14,
+            "sophon_projection": 712,
+            "cpu_replay": false
+          },
+          "single": {
+            "resident_decoder": 3,
+            "sophon_projection": 178,
+            "cpu_replay": false
+          }
+        },
+        "bad_requests": {
+          "invalid_image": "image 0 must be raw base64 encoded image data: Invalid symbol 58, offset 4.",
+          "context": "request needs 293 tokens, exceeds context limit 256",
+          "marker_count": "Image placeholder count does not match attached images"
+        }
+      }
+    },
+    "max_jev_difference_vs_cpu": {
+      "auto": 3.6834535421803594e-08,
+      "vulkan": 3.6834535421803594e-08
+    },
+    "cli_preflight": {
+      "context": "Inference error: request needs 89 tokens, exceeds context limit 64",
+      "swapped": "Inference error: Sophon requires general.architecture=clip"
+    },
+    "job_exits": {
+      "reference": 0,
+      "fixed-cpu": 0,
+      "fixed-device": 0,
+      "logits": 0
+    }
   }
 }

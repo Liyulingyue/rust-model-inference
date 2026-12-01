@@ -80,6 +80,8 @@ Sophon 默认启用其固定 Jinja 模板。文本、图像、音频 CLI JEV 均
 
 服务端使用与 CLI 相同的两个 projector 参数。图像按 `images` 数组顺序读取，默认放在用户文本之前。提示词可以用 `<|vision_start|><|image_pad|><|vision_end|>` 和 `<|audio|>` 指定各媒体的位置。上下文预算包含展开后的两种媒体和输出 token。
 
+RADV 36206 的 Q4_0 thinker/audio 加 F32 视觉组件和 F16 KV，通过 CPU、Auto 和严格 Vulkan 上的组合输入 CLI、HTTP 批量、SSE、单项及分组 JEV。独立参考的 93 个 prompt ID 和三步 greedy ID 全部一致，最差 logits rRMSE 为 `1.151e-3`，门槛为 `0.03`。[组合输入验证](../../tools/oracle/sophon_realtime/validation.md#2026-12-01-radv-image-and-audio-in-one-thinker-request)
+
 Grouped JEV 的 `描述:分值` 语法要求分值有限；CLI 与 HTTP 都在推理前拒绝 NaN、正负无穷和溢出值。音频单模式协议继续使用 `/v1/jev/audio`。
 
 替换机 31344 的 Q6_K thinker + F32 audio、CPU/F32 KV 实测通过单模式、block_choice 和默认 multi_select 的 CLI/HTTP 对照，三项概率最大差均为 0；七类无效请求返回 400。输入为 250ms 合成音，仅证明入口协议和概率一致性，不代表语音理解质量、全 Q6 组件或 GPU 数值验收。具体二进制与输入身份见 [入口记录](../../tools/oracle/sophon_realtime/entrypoint-results.json)。
