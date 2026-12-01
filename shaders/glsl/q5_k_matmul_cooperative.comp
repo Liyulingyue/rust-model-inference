@@ -26,6 +26,15 @@ uint weight_word(uint slot, uint index) { return slot == 0u ? w0.data[index] : (
 shared int input_q8[256];
 shared float main_sums[64];
 shared float minimum_sums[64];
+// The aarch64 CPU kernel (vec_dot_q5k_q8k_neon) keeps one F32 accumulator
+// per position class inside a 32-value group plus a separate correction
+// accumulator. The class sums are integers, so the eight four-value lanes
+// pair up exactly the way the CPU kernel's four classes do: class i is lane
+// i plus lane i+4.
+shared int main_parts[64];
+shared int minimum_parts[64];
+shared float class_sums[64];
+shared float corrections[64];
 
 void main() {
     uint token_row = gl_WorkGroupID.z / pc.group_count;
@@ -38,6 +47,10 @@ void main() {
     bool valid_row = row < rows;
     precise float main_sum = 0.0;
     precise float minimum_sum = 0.0;
+    // The aarch64 mode: lane i (i < 4) keeps the F32 accumulator of class i,
+    // lane 0 keeps the correction.
+    precise float class_acc = 0.0;
+    precise float correction_acc = 0.0;
     for (uint block = 0u; block < pc.blocks_per_row; ++block) {
         // Stage the block's 256 q8 bytes: one arena word per invocation covers
         // four consecutive elements.
@@ -111,35 +124,74 @@ void main() {
                     + a7 * int((vo >> 24u) & 0xffu));
             }
             precise float factor = q8_scale * q5_scale;
-            main_sum = fma(factor, float(partial), main_sum);
             // The row kernel keeps four minimum accumulators, each covering
             // two groups; lanes 0..3 own them here.
+            int minimum_partial = 0;
             if (lane < 4u) {
-                int minimum_partial = 0;
                 for (uint group = lane * 2u; group < lane * 2u + 2u; ++group) {
                     int gm = group_minimum[group];
                     for (uint i = 0u; i < 32u; ++i)
                         minimum_partial += gm * input_q8[group * 32u + i];
                 }
-                precise float minimum_factor = -q5_min * q8_scale;
-                minimum_sum = fma(minimum_factor, float(minimum_partial), minimum_sum);
+            }
+            if (pc.input_sum_word == 1u) {
+                // The aarch64 mode: the integer lane sums are exchanged
+                // through shared memory so that each class can be formed and
+                // accumulated by one lane.
+                main_parts[invocation] = partial;
+                minimum_parts[invocation] = minimum_partial;
+                barrier();
+                if (lane < 4u && valid_row) {
+                    int class_total = main_parts[row_base + lane] + main_parts[row_base + lane + 4u];
+                    // The CPU kernel uses a fused multiply-add for the main
+                    // term, so the shader has to use one too.
+                    class_acc = fma(float(class_total), factor, class_acc);
+                }
+                if (lane == 0u && valid_row) {
+                    int minimum_dot = 0;
+                    for (uint i = 0u; i < 4u; ++i) minimum_dot += minimum_parts[row_base + i];
+                    // The correction is a plain multiplication and a plain
+                    // addition on the CPU side, so it must not be fused.
+                    precise float minimum_factor = -q5_min * q8_scale;
+                    precise float minimum_term = minimum_factor * float(minimum_dot);
+                    correction_acc = correction_acc + minimum_term;
+                }
+                barrier();
+            } else {
+                main_sum = fma(factor, float(partial), main_sum);
+                if (lane < 4u) {
+                    precise float minimum_factor = -q5_min * q8_scale;
+                    minimum_sum = fma(minimum_factor, float(minimum_partial), minimum_sum);
+                }
             }
         }
         barrier();
     }
     main_sums[invocation] = main_sum;
     minimum_sums[invocation] = minimum_sum;
+    if (pc.input_sum_word == 1u) {
+        if (lane < 4u) class_sums[row_base + lane] = class_acc;
+        if (lane == 0u) corrections[row_base] = correction_acc;
+    }
     barrier();
     if (lane != 0u || !valid_row) return;
-    precise float main01 = (main_sums[row_base] + main_sums[row_base + 4u])
-        + (main_sums[row_base + 1u] + main_sums[row_base + 5u]);
-    precise float main23 = (main_sums[row_base + 2u] + main_sums[row_base + 6u])
-        + (main_sums[row_base + 3u] + main_sums[row_base + 7u]);
-    precise float main_total = main01 + main23;
-    precise float minimum02 = minimum_sums[row_base] + minimum_sums[row_base + 2u];
-    precise float minimum13 = minimum_sums[row_base + 1u] + minimum_sums[row_base + 3u];
-    precise float minimum_total = minimum02 + minimum13;
-    precise float sum = main_total + minimum_total;
+    precise float sum;
+    if (pc.input_sum_word == 1u) {
+        // The pairwise tree `vaddvq_f32` performs over the four classes.
+        precise float s01 = class_sums[row_base] + class_sums[row_base + 1u];
+        precise float s23 = class_sums[row_base + 2u] + class_sums[row_base + 3u];
+        sum = corrections[row_base] + (s01 + s23);
+    } else {
+        precise float main01 = (main_sums[row_base] + main_sums[row_base + 4u])
+            + (main_sums[row_base + 1u] + main_sums[row_base + 5u]);
+        precise float main23 = (main_sums[row_base + 2u] + main_sums[row_base + 6u])
+            + (main_sums[row_base + 3u] + main_sums[row_base + 7u]);
+        precise float main_total = main01 + main23;
+        precise float minimum02 = minimum_sums[row_base] + minimum_sums[row_base + 2u];
+        precise float minimum13 = minimum_sums[row_base + 1u] + minimum_sums[row_base + 3u];
+        precise float minimum_total = minimum02 + minimum13;
+        sum = main_total + minimum_total;
+    }
     uint output_word = slot == 0u ? pc.output0_word : (slot == 1u ? pc.output1_word : pc.output2_word);
     uint output_stride = slot == 0u ? pc.output0_stride : (slot == 1u ? pc.output1_stride : pc.output2_stride);
     arena.data[output_word + token_row * output_stride + row] = floatBitsToUint(sum);

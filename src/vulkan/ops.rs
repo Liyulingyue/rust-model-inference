@@ -102,6 +102,18 @@ const Q4_K_MATMUL_TILED_DP4A_SHADER: &[u8] =
     include_bytes!("../../shaders/bin/q4_k_matmul_tiled_dp4a.spv");
 const Q5_K_MATMUL_TILED_DP4A_SHADER: &[u8] =
     include_bytes!("../../shaders/bin/q5_k_matmul_tiled_dp4a.spv");
+/// The aarch64 transcription of the K-quant tiled kernel.
+///
+/// The x86 kernel keeps eight F32 lane accumulators and reduces them with a
+/// wide-pair tree; the aarch64 CPU kernel (`vec_dot_q4k_q8k_neon` /
+/// `vec_dot_q5k_q8k_neon`) keeps one accumulator (Q4_K) or four (Q5_K) plus a
+/// correction. The two structures round differently, so a shader can only be
+/// bit-exact with the CPU kernel of the architecture it runs on.
+const Q4_K_MATMUL_TILED_DP4A_NEON_SHADER: &[u8] =
+    include_bytes!("../../shaders/bin/q4_k_matmul_tiled_dp4a_neon.spv");
+/// The aarch64 transcription of the Q5_K tiled kernel.
+const Q5_K_MATMUL_TILED_DP4A_NEON_SHADER: &[u8] =
+    include_bytes!("../../shaders/bin/q5_k_matmul_tiled_dp4a_neon.spv");
 const F16_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/f16_matmul.spv");
 const BF16_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/bf16_matmul.spv");
 const F32_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/f32_matmul.spv");
@@ -379,6 +391,10 @@ const CACHED_ATTENTION: usize = 88;
 const RMS_NORM_EXACT: usize = 89;
 const SOFTMAX_EXACT: usize = 90;
 const SOFTMAX_F32_EXACT: usize = 91;
+// The aarch64 K-quant tiled kernels. Appended at the end of the table, like
+// every other addition, so no operator's slot moves.
+const Q4_K_MATMUL_TILED_DP4A_NEON: usize = 92;
+const Q5_K_MATMUL_TILED_DP4A_NEON: usize = 93;
 
 fn silu_exp_mode(approximate: bool) -> u32 {
     if !approximate {
@@ -550,6 +566,8 @@ const OPERATOR_SHADER_NAMES: [&str; OPERATOR_SHADERS.len()] = [
     "rms_norm_exact",
     "softmax_exact",
     "softmax_f32_exact",
+    "q4_k_matmul_tiled_dp4a_neon",
+    "q5_k_matmul_tiled_dp4a_neon",
 ];
 
 /// True when the ordered dispatch log is being collected.
@@ -675,7 +693,7 @@ pub fn dump_dispatch_trace() {
     }
 }
 
-const OPERATOR_SHADERS: [&[u8]; 92] = [
+const OPERATOR_SHADERS: [&[u8]; 94] = [
     QUANTIZE_Q8_0_SHADER,
     QUANTIZE_Q8_K_SHADER,
     Q8_MATMUL_GROUPED_SHADER,
@@ -768,6 +786,8 @@ const OPERATOR_SHADERS: [&[u8]; 92] = [
     RMS_NORM_EXACT_SHADER,
     SOFTMAX_EXACT_SHADER,
     SOFTMAX_F32_EXACT_SHADER,
+    Q4_K_MATMUL_TILED_DP4A_NEON_SHADER,
+    Q5_K_MATMUL_TILED_DP4A_NEON_SHADER,
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -5364,10 +5384,16 @@ impl<'a> Qwen3Ops<'a> {
                 &quantize_push,
                 quantize_dispatch,
             );
-            let pipeline = if format == GpuWeightFormat::Q4_K {
-                Q4_K_MATMUL_TILED_DP4A
-            } else {
-                Q5_K_MATMUL_TILED_DP4A
+            // The shader has to match the CPU kernel of the architecture it
+            // runs on: x86 dispatches the dot product to the AVX2 kernel,
+            // aarch64 to the NEON one, and the two round differently. The
+            // choice is therefore made at compile time -- it is a property
+            // of the build, not a runtime decision.
+            let pipeline = match (format, cfg!(target_arch = "aarch64")) {
+                (GpuWeightFormat::Q4_K, true) => Q4_K_MATMUL_TILED_DP4A_NEON,
+                (GpuWeightFormat::Q4_K, false) => Q4_K_MATMUL_TILED_DP4A,
+                (_, true) => Q5_K_MATMUL_TILED_DP4A_NEON,
+                (_, false) => Q5_K_MATMUL_TILED_DP4A,
             };
             self.record_linear_dispatch(commands, pipeline, bindings, &push, dispatch);
             return Ok(());
@@ -8317,8 +8343,13 @@ fn row_word(
 /// | Q5_K_M | generation | 19.1-19.3 t/s | 15.3-15.4 t/s |
 ///
 /// The row kernel therefore stays the default. `RMI_GPU_KQUANT_TILED=1`
-/// opts into the tiled kernel for measurement; the shaders are bit-exact
-/// against the CPU AVX2 kernels either way.
+/// opts into the tiled kernel for measurement.
+///
+/// The tiled shaders are bit-exact against the CPU kernel **of the
+/// architecture they run on**: the x86 one transcribes the AVX2 kernel
+/// (`vec_dot_q4k_q8k_avx2`), the aarch64 one transcribes the NEON kernel
+/// (`vec_dot_q4k_q8k_neon`). The two CPU kernels round differently, so there
+/// is no single transcription that matches both.
 fn kquant_tiled_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -8604,11 +8635,15 @@ fn matmul_rows_push(
         _ => {}
     }
     #[cfg(target_arch = "aarch64")]
-    if format == GpuWeightFormat::Q4_K
+    if matches!(format, GpuWeightFormat::Q4_K | GpuWeightFormat::Q5_K)
         && crate::ops::has_neon()
         && std::arch::is_aarch64_feature_detected!("dotprod")
     {
-        // This word is unused by K-quants; NEON reduces each integer block first.
+        // This word is unused by K-quants; it selects the reduction the
+        // aarch64 CPU kernel performs, so that the shader and the CPU agree
+        // bit for bit. The two kernels round differently: the NEON ones keep
+        // one accumulator per block (Q4_K) or one per position class plus a
+        // correction (Q5_K), where the AVX2 ones keep eight lanes.
         push[14] = 1;
     }
     if format == GpuWeightFormat::Q6_K {
@@ -11979,6 +12014,16 @@ mod tests {
                 SOFTMAX_F32_EXACT,
                 "softmax_f32_exact",
                 SOFTMAX_F32_EXACT_SHADER,
+            ),
+            (
+                Q4_K_MATMUL_TILED_DP4A_NEON,
+                "q4_k_matmul_tiled_dp4a_neon",
+                Q4_K_MATMUL_TILED_DP4A_NEON_SHADER,
+            ),
+            (
+                Q5_K_MATMUL_TILED_DP4A_NEON,
+                "q5_k_matmul_tiled_dp4a_neon",
+                Q5_K_MATMUL_TILED_DP4A_NEON_SHADER,
             ),
         ];
 

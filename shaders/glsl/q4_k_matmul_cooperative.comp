@@ -126,8 +126,16 @@ void main() {
                 for (uint i = 0u; i < 8u; ++i) main_dot += main_parts[row_base + i];
                 for (uint i = 0u; i < 4u; ++i) minimum_dot += minimum_parts[row_base + i];
                 precise float main_term = factor * float(main_dot);
+                // `minimum_term` is already negative: the NEON CPU kernel
+                // subtracts a positive minimum correction, the shader adds a
+                // negative one.
                 precise float minimum_term = (-q4_min * q8_scale) * float(minimum_dot);
-                block_total += main_term + minimum_term;
+                // The order matters: the NEON CPU kernel takes the minimum
+                // correction first and the main term after, as two separate
+                // rounded operations. Adding the two terms together first
+                // rounds the sum, which is a different number.
+                block_total = block_total + minimum_term;
+                block_total = block_total + main_term;
             }
         } else {
             main_sum = fma(factor, float(partial), main_sum);
