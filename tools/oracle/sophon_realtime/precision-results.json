@@ -2747,5 +2747,108 @@
       "max_relative_rmse": 0.03,
       "min_cosine": 0.999
     }
+  },
+  "f32_cpu_cross_arch_speech": {
+    "source_commit": "9a31e99d305d7ec6d3073c2bf86cfc8e1adb0158",
+    "profiles": {
+      "darwin": "release-fast with parity-trace",
+      "linux": "release-fast with parity-trace, LTO and debuginfo disabled"
+    },
+    "hosts": {
+      "arm64": "Apple M3 Max / Darwin",
+      "x86_64": "Ubuntu 24.04 x86_64 container under OrbStack on the same Mac"
+    },
+    "binary_sha256": {
+      "arm64": "625e5c8c245ccee846a4ee4398e8a9bfa40bce3caebe31b0679241fccfc8dac7",
+      "x86_64": "6f3207df89626fe4cc8334101ab2a363a56f12c8653edb8e4232f5e135cc67f2"
+    },
+    "fixture": "talker-F32.gguf and code2wav-F32.gguf, brand_zh, 你好。, 4 threads, seed 0, greedy, 18-token limit",
+    "sampled_ids_match": true,
+    "samples": 17280,
+    "wav_sha256": {
+      "arm64": "6ad59f2aeec9a9bfd6a564691c83343859386b6d16bc4f61c4dc8f6a88282873",
+      "x86_64": "a891867c6269e7f164a69586680c5966e10786e467aa1aa86767603dfacb9fb3"
+    },
+    "stage_relative_rmse": {
+      "sophon.flow.mu": 0,
+      "sophon.flow.cond": 0,
+      "sophon.flow.speaker": 0,
+      "sophon.flow.velocity.0": 0.000017840165771855385,
+      "sophon.flow.mel": 0.000008740072091691621,
+      "sophon.hift.f0": 0.000017847496522840062,
+      "sophon.hift.source": 0.002544935708304203,
+      "sophon.hift.stage.0": 0.0034406902982018037,
+      "sophon.hift.stage.1": 0.09788108250687161,
+      "sophon.hift.spectrum": 0.006985418722556133,
+      "sophon.hift.waveform": 0.28820173567997015
+    },
+    "independent_hift_replay": {
+      "pytorch": "2.9.1",
+      "hift_gguf_sha256": "812b0122b5f1892d1cfedf5da18c2f9fdea2fd1432a82a701e76e86663d644d3",
+      "matched_bundled_tensors": 246,
+      "same_input_vs_rust": {
+        "arm64": {
+          "max_abs": 0.000004336237907409668,
+          "rmse": 3.4998603165205367e-7,
+          "relative_rmse": 0.00001178094792025065,
+          "cosine": 0.9999999999306554,
+          "gate": {
+            "maximum_relative_rmse": 0.01,
+            "minimum_cosine": 0.9999,
+            "maximum_absolute_error": 0.01
+          },
+          "pass": true
+        },
+        "x86_64": {
+          "max_abs": 0.000002411194145679474,
+          "rmse": 2.812252236832604e-7,
+          "relative_rmse": 0.000009465541078420064,
+          "cosine": 0.9999999999552327,
+          "gate": {
+            "maximum_relative_rmse": 0.01,
+            "minimum_cosine": 0.9999,
+            "maximum_absolute_error": 0.01
+          },
+          "pass": true
+        }
+      },
+      "cross_input_both": {
+        "max_abs": 0.08857106231153011,
+        "rmse": 0.00856199928332869,
+        "relative_rmse": 0.2882070328361849,
+        "cosine": 0.958472021424508,
+        "gate": {
+          "maximum_relative_rmse": 0.01,
+          "minimum_cosine": 0.9999,
+          "maximum_absolute_error": 0.01
+        },
+        "pass": false
+      },
+      "cross_input_mel_only": {
+        "max_abs": 0.00031131505966186523,
+        "rmse": 0.00001855813197295805,
+        "relative_rmse": 0.0006246886940673953,
+        "cosine": 0.9999998055899176,
+        "gate": {
+          "maximum_relative_rmse": 0.01,
+          "minimum_cosine": 0.9999,
+          "maximum_absolute_error": 0.01
+        },
+        "pass": true
+      },
+      "cross_input_excitation_only": {
+        "max_abs": 0.08860797621309757,
+        "rmse": 0.00856524848637458,
+        "relative_rmse": 0.2883164048575961,
+        "cosine": 0.9584390360147639,
+        "gate": {
+          "maximum_relative_rmse": 0.01,
+          "minimum_cosine": 0.9999,
+          "maximum_absolute_error": 0.01
+        },
+        "pass": false
+      }
+    },
+    "waveform_gate_pass": false
   }
 }

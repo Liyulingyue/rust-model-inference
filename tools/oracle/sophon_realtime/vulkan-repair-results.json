@@ -2654,5 +2654,383 @@
         }
       }
     }
+  },
+  "radv_36206": {
+    "date": "2026-12-01",
+    "ssh_port": 36206,
+    "host": "Linux x86_64 / EPYC 9334 / AMD Radeon Graphics RADV NAVI31 / Mesa 25.2.8 / 16 CPU cgroup cores / 55 GiB cgroup memory",
+    "source_commit": "9a31e99d305d7ec6d3073c2bf86cfc8e1adb0158",
+    "profile": "release-fast with parity-trace, LTO and debuginfo disabled",
+    "model_source": {
+      "revision": "990d6a74bbf15c1765a6f7736fa839f423fd5b59",
+      "verified_files": 57,
+      "verified_bytes": 40332620227,
+      "transport": "direct ModelScope HTTPS downloads on the inference host"
+    },
+    "runtime_archive_sha256": "bea22823ab2d8bc2c01055dbe04647ad93f62f1f771c902cb083f06756f90a7b",
+    "binary_sha256": {
+      "rust-model-inference": "6f3207df89626fe4cc8334101ab2a363a56f12c8653edb8e4232f5e135cc67f2",
+      "rust-model-server": "7fc1979dd8552c32403760f22a61d9dde16e71cce7b96899fbb3827bb15cdcbd",
+      "sophon_logits_probe": "84278ec9cfaf40093ece620bceed58f4b6148af0943834b7c04d4cccfdb54f09"
+    },
+    "speech_fixture": {
+      "prompt": "你好。",
+      "voice": "brand_zh",
+      "seed": 0,
+      "temperature": 0,
+      "max_tokens": 18,
+      "threads": 4,
+      "sample_rate": 24000
+    },
+    "speech": {
+      "F32": {
+        "weights_sha256": {
+          "talker-F32.gguf": "80a0fa26620fab97caa2364e0d54b1742d0d60949ff709553c57d22c9d30b902",
+          "flow-F32.gguf": "affddddc464b0c8762d1e6ca8dbfb1edddf901a02b504f3c8ebbbd9fcf7fe819",
+          "hift-F32.gguf": "4f2c4c31db22e3f3c6db972038897351e1ceb38522b4a18d5b5e5da1277fb784",
+          "code2wav-F32.gguf": "0739a5db05b8ade997aec8388442eb53ef53608b92cba5b060035ea1199e2a96"
+        },
+        "cli": {
+          "cpu": {
+            "exit": 0,
+            "samples": 17280,
+            "device_calls": 0,
+            "wav_sha256": "b6d54c679193c764ba9860d9d7af62f7942d6f16347ceb041a82efe2ca1f9773"
+          },
+          "vulkan": {
+            "exit": 0,
+            "samples": 17280,
+            "device_calls": 824,
+            "wav_sha256": "ccec35f8558d2988ff81ccd4b2f92d91ed7b8704a48c614a749ab986e67f1854",
+            "cpu_comparison": {
+              "max_abs": 0.000030517578125,
+              "rmse": 0.000001557343637328579,
+              "relative_rmse": 0.00005246585400899025,
+              "cosine": 0.9999999986237084,
+              "pass": true
+            },
+            "sampled_ids_match": true
+          },
+          "auto": {
+            "exit": 0,
+            "samples": 17280,
+            "device_calls": 824,
+            "wav_sha256": "ccec35f8558d2988ff81ccd4b2f92d91ed7b8704a48c614a749ab986e67f1854",
+            "cpu_comparison": {
+              "max_abs": 0.000030517578125,
+              "rmse": 0.000001557343637328579,
+              "relative_rmse": 0.00005246585400899025,
+              "cosine": 0.9999999986237084,
+              "pass": true
+            },
+            "sampled_ids_match": true
+          }
+        },
+        "http": {
+          "cpu": {
+            "pass": true,
+            "samples": 17280,
+            "device_calls": 0,
+            "requests": {
+              "wav": {
+                "status": 200,
+                "relative_rmse_vs_cli": 0
+              },
+              "pcm": {
+                "status": 200,
+                "relative_rmse_vs_cli": 0
+              },
+              "sse": {
+                "status": 200,
+                "samples": 17280
+              }
+            }
+          },
+          "auto": {
+            "pass": true,
+            "samples": 17280,
+            "device_calls": 2556,
+            "requests": {
+              "wav": {
+                "status": 200,
+                "relative_rmse_vs_cli": 0,
+                "relative_rmse_vs_cpu": 0.00005246585400899025
+              },
+              "pcm": {
+                "status": 200,
+                "relative_rmse_vs_cli": 0
+              },
+              "sse": {
+                "status": 200,
+                "relative_rmse_vs_cpu": 0.00006135136382390117,
+                "samples": 17280
+              }
+            }
+          },
+          "vulkan": {
+            "pass": true,
+            "samples": 17280,
+            "device_calls": 2556,
+            "requests": {
+              "wav": {
+                "status": 200,
+                "relative_rmse_vs_cli": 0,
+                "relative_rmse_vs_cpu": 0.00005246585400899025
+              },
+              "pcm": {
+                "status": 200,
+                "relative_rmse_vs_cli": 0
+              },
+              "sse": {
+                "status": 200,
+                "relative_rmse_vs_cpu": 0.00006135136382390117,
+                "samples": 17280
+              }
+            }
+          }
+        },
+        "independent_talker": {
+          "cpu": {
+            "pass": true,
+            "steps": 19,
+            "activation": "f32",
+            "maximum_relative_rmse": 0.000001602638856737614,
+            "gate": {
+              "maximum_relative_rmse": 0.001,
+              "minimum_cosine": 0.999999
+            }
+          },
+          "auto": {
+            "pass": true,
+            "steps": 19,
+            "activation": "f32",
+            "maximum_relative_rmse": 0.000001349179529919,
+            "gate": {
+              "maximum_relative_rmse": 0.001,
+              "minimum_cosine": 0.999999
+            }
+          },
+          "vulkan": {
+            "pass": true,
+            "steps": 19,
+            "activation": "f32",
+            "maximum_relative_rmse": 0.0000018709742373900032,
+            "gate": {
+              "maximum_relative_rmse": 0.001,
+              "minimum_cosine": 0.999999
+            }
+          }
+        }
+      },
+      "Q8_0": {
+        "weights_sha256": {
+          "talker-Q8_0.gguf": "ec1ffbe7487febf1d28643742624f86d07dac3f45f4f13dd139a15a551e0800b",
+          "flow-Q8_0.gguf": "6e49d60b551f22b4ef9de8115e25cf1963f6e73929b34f23ba4f5774ec79b113",
+          "hift-Q8_0.gguf": "a099dc36e05cb27ec7dfdd0c1639de0205ae9807e3f9deef9c5e1a37f40b3ee3",
+          "code2wav-Q8_0.gguf": "087552e26a30a00f3f86f9c983c8acda653231c45ff46b02070b405eb31d7e90"
+        },
+        "cli": {
+          "cpu": {
+            "exit": 0,
+            "samples": 17280,
+            "device_calls": 0,
+            "wav_sha256": "ab83bd539f870f185f17e9a55ea3b07d6a7ba0bb6e7fe80524bba5942b4f84c3"
+          },
+          "vulkan": {
+            "exit": 0,
+            "samples": 17280,
+            "device_calls": 824,
+            "wav_sha256": "1ad7030413839889c15095e59b585ac1d8160688bc65a3b68cc83582f0527268",
+            "cpu_comparison": {
+              "max_abs": 0.000030517578125,
+              "rmse": 0.000001063868238492426,
+              "relative_rmse": 0.00003582761668737989,
+              "cosine": 0.9999999993583003,
+              "pass": true
+            },
+            "sampled_ids_match": true
+          },
+          "auto": {
+            "exit": 0,
+            "samples": 17280,
+            "device_calls": 824,
+            "wav_sha256": "1ad7030413839889c15095e59b585ac1d8160688bc65a3b68cc83582f0527268",
+            "cpu_comparison": {
+              "max_abs": 0.000030517578125,
+              "rmse": 0.000001063868238492426,
+              "relative_rmse": 0.00003582761668737989,
+              "cosine": 0.9999999993583003,
+              "pass": true
+            },
+            "sampled_ids_match": true
+          },
+          "vulkan-repeat": {
+            "exit": 0,
+            "samples": 17280,
+            "device_calls": 824,
+            "wav_sha256": "1ad7030413839889c15095e59b585ac1d8160688bc65a3b68cc83582f0527268",
+            "cpu_comparison": {
+              "max_abs": 0.000030517578125,
+              "rmse": 0.000001063868238492426,
+              "relative_rmse": 0.00003582761668737989,
+              "cosine": 0.9999999993583003,
+              "pass": true
+            },
+            "sampled_ids_match": true
+          }
+        },
+        "http": {
+          "cpu": {
+            "pass": true,
+            "samples": 17280,
+            "device_calls": 0,
+            "requests": {
+              "wav": {
+                "status": 200,
+                "relative_rmse_vs_cli": 0
+              },
+              "pcm": {
+                "status": 200,
+                "relative_rmse_vs_cli": 0
+              },
+              "sse": {
+                "status": 200,
+                "samples": 17280
+              }
+            }
+          },
+          "auto": {
+            "pass": true,
+            "samples": 17280,
+            "device_calls": 2556,
+            "requests": {
+              "wav": {
+                "status": 200,
+                "relative_rmse_vs_cli": 0,
+                "relative_rmse_vs_cpu": 0.00003582761668737989
+              },
+              "pcm": {
+                "status": 200,
+                "relative_rmse_vs_cli": 0
+              },
+              "sse": {
+                "status": 200,
+                "relative_rmse_vs_cpu": 0.00004372448222536797,
+                "samples": 17280
+              }
+            }
+          },
+          "vulkan": {
+            "pass": true,
+            "samples": 17280,
+            "device_calls": 2556,
+            "requests": {
+              "wav": {
+                "status": 200,
+                "relative_rmse_vs_cli": 0,
+                "relative_rmse_vs_cpu": 0.00003582761668737989
+              },
+              "pcm": {
+                "status": 200,
+                "relative_rmse_vs_cli": 0
+              },
+              "sse": {
+                "status": 200,
+                "relative_rmse_vs_cpu": 0.00004372448222536797,
+                "samples": 17280
+              }
+            }
+          }
+        },
+        "independent_talker": {
+          "cpu": {
+            "pass": true,
+            "steps": 19,
+            "activation": "runtime",
+            "maximum_relative_rmse": 0.019070348064624508,
+            "gate": {
+              "maximum_relative_rmse": 0.03,
+              "minimum_cosine": 0.999
+            }
+          },
+          "auto": {
+            "pass": true,
+            "steps": 19,
+            "activation": "runtime",
+            "maximum_relative_rmse": 0.019070348064624508,
+            "gate": {
+              "maximum_relative_rmse": 0.03,
+              "minimum_cosine": 0.999
+            }
+          },
+          "vulkan": {
+            "pass": true,
+            "steps": 19,
+            "activation": "runtime",
+            "maximum_relative_rmse": 0.019070348064624508,
+            "gate": {
+              "maximum_relative_rmse": 0.03,
+              "minimum_cosine": 0.999
+            }
+          }
+        }
+      }
+    },
+    "thinker_q4_1": {
+      "gguf_sha256": "69d89a88001808199329f22e25618c43d4411116152a150799b3fe95adead249",
+      "kv": "f16",
+      "prompt": "你好，请简短介绍自己。",
+      "prompt_ids": [
+        151644,
+        872,
+        198,
+        108386,
+        37945,
+        98237,
+        99534,
+        100157,
+        99283,
+        1773,
+        151645,
+        198,
+        151644,
+        77091,
+        198
+      ],
+      "greedy_ids": [
+        108386,
+        3837,
+        104198,
+        99473,
+        44729,
+        3837,
+        15469,
+        111895
+      ],
+      "gate": {
+        "maximum_relative_rmse": 0.03,
+        "minimum_cosine": 0.999
+      },
+      "policies": {
+        "cpu": {
+          "pass": true,
+          "exit": 0,
+          "resident_calls": 0,
+          "maximum_relative_rmse": 0.001097702650881041
+        },
+        "vulkan": {
+          "pass": true,
+          "exit": 0,
+          "resident_calls": 8,
+          "maximum_relative_rmse": 0.0007414233368060764
+        },
+        "auto": {
+          "pass": true,
+          "exit": 0,
+          "resident_calls": 8,
+          "maximum_relative_rmse": 0.0007414233368060764
+        }
+      }
+    }
   }
 }

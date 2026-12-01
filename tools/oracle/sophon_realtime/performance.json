@@ -928,5 +928,99 @@
       }
     },
     "evidence": "entrypoint-results.json: q4_0_audio_f16_kv_entrypoints"
+  },
+  "m3_max_q4_0_audio_f32_kv": {
+    "source_commit": "9a31e99d305d7ec6d3073c2bf86cfc8e1adb0158",
+    "host": "Apple M3 Max / macOS",
+    "profile": "release-fast with parity-trace",
+    "threads": 4,
+    "fixture": "Matching Q4_0 audio and Thinker, F32 KV, batch one, 20 prompt IDs and two prediction rows",
+    "reference_forward_seconds": 62.23230370899546,
+    "reference": "PyTorch full-prefix forward with independently projected audio",
+    "http_wall_seconds": {
+      "batch": 25.030806875001872,
+      "sse": 23.44106612500036
+    },
+    "evidence": "entrypoint-results.json: q4_0_audio_f32_kv_entrypoints"
+  },
+  "radv_36206": {
+    "ssh_port": 36206,
+    "host": "Linux x86_64 / EPYC 9334 / AMD Radeon Graphics RADV NAVI31 / Mesa 25.2.8 / 16 CPU cgroup cores / 55 GiB cgroup memory",
+    "source_commit": "9a31e99d305d7ec6d3073c2bf86cfc8e1adb0158",
+    "profile": "release-fast with parity-trace, LTO and debuginfo disabled",
+    "speech": {
+      "F32": {
+        "cli_wall_seconds": {
+          "cpu": 68.142,
+          "vulkan": 16.549,
+          "auto": 11.98
+        },
+        "http_seconds": {
+          "cpu": {
+            "wav": 65.48605005200079,
+            "pcm": 64.98473459499655,
+            "sse": 81.02940199300065
+          },
+          "auto": {
+            "wav": 10.051637116004713,
+            "pcm": 9.97591036099766,
+            "sse": 18.790317067992873
+          },
+          "vulkan": {
+            "wav": 11.117561016988475,
+            "pcm": 11.057294420999824,
+            "sse": 19.87799150000501
+          }
+        },
+        "talker_reference_forward_seconds": {
+          "cpu": 1.7903442749957321,
+          "auto": 1.7551444020064082,
+          "vulkan": 1.7458578840014525
+        }
+      },
+      "Q8_0": {
+        "cli_wall_seconds": {
+          "cpu": 75.238,
+          "vulkan": 11.502,
+          "auto": 11.203,
+          "vulkan-repeat": 11.523
+        },
+        "http_seconds": {
+          "cpu": {
+            "wav": 74.38099041000532,
+            "pcm": 73.58877898700302,
+            "sse": 97.74932673400326
+          },
+          "auto": {
+            "wav": 10.206468304997543,
+            "pcm": 10.122647397001856,
+            "sse": 20.742933711997466
+          },
+          "vulkan": {
+            "wav": 10.43176082399441,
+            "pcm": 9.690061971996329,
+            "sse": 19.62477582700376
+          }
+        },
+        "talker_reference_forward_seconds": {
+          "cpu": 1.9868293009494664,
+          "auto": 2.1001674660365097,
+          "vulkan": 2.03678048295842
+        }
+      }
+    },
+    "thinker_q4_1": {
+      "kv": "f16",
+      "threads": 4,
+      "prompt_tokens": 15,
+      "prediction_rows": 8,
+      "reference_full_prefix_forward_seconds": 141.1678062229912,
+      "numeric_probe_wall_seconds": {
+        "cpu": 65.699,
+        "vulkan": 11.83,
+        "auto": 11.692
+      }
+    },
+    "evidence": "vulkan-repair-results.json: radv_36206"
   }
 }

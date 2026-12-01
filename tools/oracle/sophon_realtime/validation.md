@@ -507,3 +507,27 @@ The scorer re-prefills each of the same two prefixes. Both greedy IDs match the 
 | Auto with fast tier (scorer only) | Resident Vulkan | 178 | `3.29616e-4` | 45.516 s |
 
 CPU, default Auto and strict Vulkan also pass CLI audio chat, HTTP batch and SSE, and single and `block_choice` grouped audio JEV. Strict Vulkan HTTP records 8 resident decoder calls and 534 audio projection calls. Default Auto leaves the Thinker on CPU because MoltenVK lacks `shaderFloat64`. Within each policy, the CLI and HTTP JEV probabilities agree exactly. Across policies, the largest differences against CPU are `1.84507e-6` for single JEV and `2.72295e-7` for grouped JEV, both above the historical `1e-7` comparison. The choices agree in both modes. [Entrypoint receipts](entrypoint-results.json) / [Timings](performance.json)
+
+### 2026-12-01 F32-KV audio and incremental Vulkan decode
+
+The M3 Max build at `9a31e99d` also passes the matching Q4_0 audio and Thinker fixture with CPU/F32 KV. The 20 prompt IDs, token 111308 and stop 151645 match the independent reference. Both logits rows pass with worst rRMSE `2.89801e-6` against `0.03`. CLI, HTTP batch and HTTP SSE return the same text and emitted token. [F32-KV results](entrypoint-results.json) / [Timings](performance.json)
+
+With strict Vulkan and F16 KV, `RMI_MODEL_CONTRACT=1` compares the resident prefill and 16 incremental steps to CPU using the same projected audio. The worst relative L2 is `2.21715e-3` for logits and `1.74525e-3` for KV against `0.05`. Both paths choose the same greedy IDs during the probe. The probe restores the prompt and generation returns `您好`. The log records 19 resident calls, including the probe and prompt replay. [Resident decode results](entrypoint-results.json)
+
+### 2026-12-01 F32 speech across Darwin and an x86-64 Linux container
+
+Two builds at `9a31e99d` use the same F32 GGUFs and the fixed `你好。` fixture. The 19 sampled Talker IDs agree and both waveforms contain 17,280 samples. The waveforms differ by rRMSE `0.288202` against `0.01`. Flow `mu`, `cond` and speaker conditioning agree. The first captured difference is Flow `velocity.0` at rRMSE `1.78402e-5`. Mel rRMSE is `8.74007e-6` and the HiFT excitation input differs by `0.00254494`.
+
+The pinned HiFT reference matches each runtime once given its exact mel and excitation, with worst waveform rRMSE `1.17809e-5`. It matches the 246 standalone F32 HiFT tensor payloads to the bundled weights. Swapping only the excitation reproduces rRMSE `0.288316` on the reference. Swapping only the mel gives `0.000625`. The cross-architecture waveform gate remains failed. [Stage comparisons and reference replay](precision-results.json)
+
+### 2026-12-01 Native RADV verification on port 36206
+
+The EPYC 9334 and RADV NAVI31 host with Mesa 25.2.8 downloads and checks the size and SHA256 of all 57 pinned ModelScope files (40,332,620,227 bytes) directly. The CLI, server and logits probe are streamed as a 33 MiB archive of build `9a31e99d`. The host confirms the archive, source pin and executable hashes before running inference.
+
+F32 and Q8_0 short speech pass the native CLI waveform gate on Auto and strict Vulkan with maximum PCM16 rRMSE `5.24659e-5` and `3.58276e-5` respectively against `0.01`. Each device run records 824 component calls and retains the CPU sampled Talker IDs. Both strict Q8_0 runs and the Auto run produce the same WAV SHA256. The F32 CPU WAV also reproduces the earlier native `35709` hash. All six format and policy combinations pass HTTP WAV, PCM and SSE. Each passes 19 independent Talker logits and greedy checks, with worst rRMSE `1.87097e-6` for F32 and `0.0190703` for Q8_0 against their original `0.001` and `0.03` gates.
+
+The Q4_1 Thinker with F16 KV passes eight same-GGUF logits and greedy checks per policy. Worst rRMSE is `0.00109770` on CPU and `0.000741423` on both Auto and strict Vulkan against `0.03`. Auto and strict Vulkan each record eight resident calls in the numerical probe. The independent reference forward takes 141.168 s on this host. [Artifact identities and comparisons](vulkan-repair-results.json) / [Timings](performance.json)
+
+Q4_1 CLI, HTTP batch and SSE return the same eight-token response on CPU, Auto and strict Vulkan. All three CPU entrypoints match the independent eight-row comparison. Single and grouped text JEV have zero CLI-to-HTTP probability differences within each policy. Auto and strict Vulkan each record 16 HTTP resident decoder calls. [Text entrypoint results](entrypoint-results.json)
+
+The Q4_0 red image with the lossless F32 projector and F16 KV passes strict Vulkan CLI, HTTP batch and SSE. The text is `A solid,`, and the oversized context request returns HTTP 400. Single and grouped image JEV both select Red with zero CLI-to-HTTP probability difference. The server records 14 resident decoder calls. [Image entrypoint results](entrypoint-results.json)

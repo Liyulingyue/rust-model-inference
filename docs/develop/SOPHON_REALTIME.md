@@ -118,6 +118,8 @@ RADV 32519 上，Q8_0 短语音的 Auto 与两次严格 Vulkan 输出同一 WAV�
 
 RADV 35709 的打包 weight-only Thinker 每 8 层提交一次。Q8_0 的 F16 KV 短文本在 CPU、Auto 和严格 Vulkan 各通过 8 步独立 logits 和 greedy token 检查，最差 rRMSE 为 `9.47e-4`，低于 `0.03`。三种策略均通过 CLI、HTTP 批量与 SSE，以及单项和分组 JEV。Q4_K、Q5_K 和 Q6_K 的 F16 KV 短文本在三种策略上通过独立 logits、CLI、HTTP 批量、SSE 和两类 JEV，最差 rRMSE 分别为 `0.002041`、`0.000995606` 和 `0.00133014`。Auto 和严格 Vulkan 的 HTTP 各记录 16 次聊天解码和 4 次 JEV 解码。Q5_K 的首次严格 Vulkan 分组 JEV CLI 在第二段 prefill 报设备丢失。两次同参数独立重试的概率均与 HTTP 完全一致。Q4_0 固定红图的 CPU、Auto 和严格 Vulkan 都通过 CLI、HTTP 批量、SSE 与单项和分组 JEV。Auto 和严格 Vulkan 的 HTTP 记录各有 14 次 resident decoder 调用。[RADV Thinker 验证](../../tools/oracle/sophon_realtime/validation.md#2026-12-01-radv-packed-thinker-submissions)
 
+RADV 36206 复测通过 F32 和 Q8_0 短语音的 CLI、HTTP WAV、PCM、SSE 与独立 Talker 对齐。Q4_1 thinker 配 F16 KV 在 CPU、Auto 和严格 Vulkan 上均通过八行独立 logits、CLI、HTTP 批量和 SSE，以及单项和分组 JEV。Q4_0 固定红图也通过该机的严格 Vulkan 入口，HTTP 记录 14 次设备解码。[36206 实机验证](../../tools/oracle/sophon_realtime/validation.md#2026-12-01-native-radv-verification-on-port-36206)
+
 音频编码器和 projector 的 F16 与打包投影保留 F32 激活。在同一短音频输入上，九档 GGUF 各跑 CPU、Auto 和严格 Vulkan，共 27 组通过 mel、encoder 和 projector 的原数值门槛。Auto 和严格 Vulkan 每组执行 246 次设备投影。[音频验证](../../tools/oracle/sophon_realtime/audio-results.json)
 
 Q4_0 thinker 配 F16 KV 和 lossless F32 视觉组件的图像聊天已通过 CPU、Auto 和严格 Vulkan 验证。CLI、HTTP 非流式和 SSE 输出一致，各策略内的单项与分组 JEV 概率也一致。CPU 下两条入口的 82 个 prompt token ID 与 Transformers 参考完全一致。[图像入口验证](../../tools/oracle/sophon_realtime/validation.md#2026-12-01-image-chat-template-and-http-preflight)

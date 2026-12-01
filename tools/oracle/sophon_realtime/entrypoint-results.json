@@ -5023,5 +5023,317 @@
         "pass": true
       }
     }
+  },
+  "q4_0_audio_f32_kv_entrypoints": {
+    "source_commit": "9a31e99d305d7ec6d3073c2bf86cfc8e1adb0158",
+    "host": "Apple M3 Max / macOS",
+    "profile": "release-fast with parity-trace",
+    "binary_sha256": {
+      "rust-model-inference": "625e5c8c245ccee846a4ee4398e8a9bfa40bce3caebe31b0679241fccfc8dac7",
+      "rust-model-server": "5c6c32cff35654865c87b6c2601f5029fbf31823c0113271479fad057a1d7f84"
+    },
+    "thinker_gguf_sha256": "7149d9db0dc60aaecdf41152f8b882e7a4f72af1ee8d575486e45f7fae7b4bac",
+    "audio_gguf_sha256": "06180f920cfb43812fd050178c4f89d46df6873ae5665611f32e3dedf5a9a79b",
+    "wav_sha256": "2616a355f60ccffd83a4da189e6c74876b401def54974a76d2a49b23dd9f9ae3",
+    "prompt": "请转录这段语音。",
+    "cli": "--audio FILE --compute cpu --kv-cache f32 --threads 4 --max-context 256 --prefill-batch-size 64 --temperature 0 --max-tokens 8",
+    "oracle": {
+      "transformers": "4.57.6",
+      "rust_trace_sha256": "8ee428e1796ecc837b12dc3bce8b4898a416799f09cc57602a09dbf343ae0839",
+      "audio_result_sha256": "78bb613b4fb6217f106fa3087347caeb79e2d34cec844a79e8df37c8146fd12d",
+      "prompt_ids": [
+        151644,
+        872,
+        198,
+        151669,
+        151669,
+        151669,
+        151669,
+        151669,
+        198,
+        14880,
+        46670,
+        23656,
+        107083,
+        105761,
+        1773,
+        151645,
+        198,
+        151644,
+        77091,
+        198
+      ],
+      "prediction_ids": [
+        111308,
+        151645
+      ],
+      "relative_rmse_by_row": [
+        0.0000028980111168388562,
+        0.000002180002572720612
+      ],
+      "minimum_cosine": 0.9999999999970834,
+      "gate": {
+        "maximum_relative_rmse": 0.03,
+        "minimum_cosine": 0.999
+      },
+      "pass": true
+    },
+    "http": {
+      "route": "/v1/audio/chat with compute=cpu and F32 KV",
+      "compute": "cpu",
+      "kv": "f32",
+      "batch": {
+        "text": "您好",
+        "token_ids": [
+          111308
+        ]
+      },
+      "sse": [
+        [
+          "delta",
+          {
+            "text": "您好"
+          }
+        ],
+        [
+          "done",
+          {
+            "text": "您好",
+            "token_ids": [
+              111308
+            ]
+          }
+        ]
+      ],
+      "wall_seconds": {
+        "batch": 25.030806875001872,
+        "sse": 23.44106612500036
+      },
+      "pass": true
+    }
+  },
+  "q4_0_audio_resident_decode_contract": {
+    "source_commit": "9a31e99d305d7ec6d3073c2bf86cfc8e1adb0158",
+    "host": "Apple M3 Max / MoltenVK",
+    "binary_sha256": "625e5c8c245ccee846a4ee4398e8a9bfa40bce3caebe31b0679241fccfc8dac7",
+    "request": "Matching Q4_0 audio and Thinker, F16 KV, same prompt and WAV as q4_0_audio_f32_kv_entrypoints, strict Vulkan, RMI_MODEL_CONTRACT=1",
+    "scope": "Initial prefill and 16 incremental diagnostic steps share Vulkan-projected audio between the resident session and the CPU reference. The comparison restores the prompt before generation.",
+    "rows_checked": 17,
+    "relative_l2_limit": 0.05,
+    "maximum_logit_relative_l2": 0.002217146,
+    "maximum_kv_relative_l2": 0.001745247,
+    "resident_decoder_calls": 19,
+    "audio_projection_calls": 178,
+    "generated_text": "您好",
+    "pass": true
+  },
+  "radv_36206_q4_0_image": {
+    "source_commit": "9a31e99d305d7ec6d3073c2bf86cfc8e1adb0158",
+    "ssh_port": 36206,
+    "host": "EPYC 9334 / RADV NAVI31 / Mesa 25.2.8",
+    "compute": "vulkan",
+    "kv": "f16",
+    "threads": 4,
+    "context_limit": 256,
+    "thinker_gguf_sha256": "7149d9db0dc60aaecdf41152f8b882e7a4f72af1ee8d575486e45f7fae7b4bac",
+    "vision_gguf_sha256": "38c73644e80b490e5d2ab1669cb0202d97f570f14f9bd8d70166145f411400a0",
+    "image_sha256": "1349b0f07a16e6747ef1ee93a9c784646ea3c54ca70e319b9d7a137bdafb3c23",
+    "prompt": "Describe this image in one short sentence.",
+    "cli_http_batch_sse_text": "A solid,",
+    "oversized_context_status": 400,
+    "jev": {
+      "single": {
+        "choice": "A",
+        "http_choice": "A",
+        "probabilities": {
+          "A": 0.9999735355377197,
+          "B": 0.000026428115234011784
+        },
+        "max_abs": 0
+      },
+      "grouped": {
+        "choice": "A",
+        "http_choice": "A",
+        "probabilities": {
+          "A": 0.9999728202819824,
+          "B": 0.000027146621505380608
+        },
+        "max_abs": 0
+      }
+    },
+    "resident_decoder_calls": {
+      "chat.log": 4,
+      "single.log": 3,
+      "grouped.log": 3,
+      "server.log": 14
+    },
+    "wall_seconds": {
+      "cli_chat_seconds": 88.39453593899088,
+      "cli_single_seconds": 81.04050156900485,
+      "cli_grouped_seconds": 82.67285113100661,
+      "http_health_seconds": 0.0011406300036469474,
+      "http_models_seconds": 0.0005317149916663766,
+      "http_chat_seconds": 66.1424905469903,
+      "http_sse_seconds": 69.33323178099818,
+      "http_context_seconds": 0.0011272199917584658,
+      "http_single_seconds": 80.45743446199049,
+      "http_grouped_seconds": 84.97738723599468
+    },
+    "pass": true
+  },
+  "radv_36206_q4_1_text": {
+    "source_commit": "9a31e99d305d7ec6d3073c2bf86cfc8e1adb0158",
+    "ssh_port": 36206,
+    "host": "EPYC 9334 / RADV NAVI31 / Mesa 25.2.8",
+    "gguf_sha256": "69d89a88001808199329f22e25618c43d4411116152a150799b3fe95adead249",
+    "kv": "f16",
+    "threads": 4,
+    "max_context": 128,
+    "prefill_batch_size": 64,
+    "temperature": 0,
+    "max_tokens": 8,
+    "prompt": "你好，请简短介绍自己。",
+    "prompt_ids": [
+      151644,
+      872,
+      198,
+      108386,
+      37945,
+      98237,
+      99534,
+      100157,
+      99283,
+      1773,
+      151645,
+      198,
+      151644,
+      77091,
+      198
+    ],
+    "generated_ids": [
+      108386,
+      3837,
+      104198,
+      99473,
+      44729,
+      3837,
+      15469,
+      111895
+    ],
+    "policies": {
+      "cpu": {
+        "policy": "cpu",
+        "pass": true,
+        "http_resident_calls": 0,
+        "cli": {
+          "exit": 0,
+          "oracle": {
+            "steps": 8,
+            "pass": true,
+            "greedy_matches": 8,
+            "worst_rrmse": 0.001097702650881041,
+            "minimum_cosine": 0.9999995738999952
+          },
+          "resident_calls": null
+        },
+        "chat": {
+          "cli_matches": true,
+          "text": "你好，我是智子，AI降临",
+          "batch": {
+            "steps": 8,
+            "pass": true,
+            "greedy_matches": 8,
+            "worst_rrmse": 0.001097702650881041,
+            "minimum_cosine": 0.9999995738999952
+          },
+          "sse": {
+            "steps": 8,
+            "pass": true,
+            "greedy_matches": 8,
+            "worst_rrmse": 0.001097702650881041,
+            "minimum_cosine": 0.9999995738999952
+          }
+        },
+        "single": {
+          "cli_choice": "A",
+          "http_choice": "A",
+          "max_abs_probability_difference": 0,
+          "pass": true
+        },
+        "grouped": {
+          "cli_choice": "A",
+          "http_choice": "A",
+          "max_abs_probability_difference": 0,
+          "pass": true
+        },
+        "device_replayed_on_cpu": false
+      },
+      "auto": {
+        "policy": "auto",
+        "pass": true,
+        "http_resident_calls": 16,
+        "cli": {
+          "exit": 0,
+          "oracle": null,
+          "resident_calls": 8
+        },
+        "chat": {
+          "cli_matches": true,
+          "text": "你好，我是智子，AI降临",
+          "batch": null,
+          "sse": null
+        },
+        "single": {
+          "cli_choice": "A",
+          "http_choice": "A",
+          "max_abs_probability_difference": 0,
+          "pass": true
+        },
+        "grouped": {
+          "cli_choice": "A",
+          "http_choice": "A",
+          "max_abs_probability_difference": 0,
+          "pass": true
+        },
+        "device_replayed_on_cpu": false
+      },
+      "vulkan": {
+        "policy": "vulkan",
+        "pass": true,
+        "http_resident_calls": 16,
+        "cli": {
+          "exit": 0,
+          "oracle": null,
+          "resident_calls": 8
+        },
+        "chat": {
+          "cli_matches": true,
+          "text": "你好，我是智子，AI降临",
+          "batch": null,
+          "sse": null
+        },
+        "single": {
+          "cli_choice": "A",
+          "http_choice": "A",
+          "max_abs_probability_difference": 0,
+          "pass": true
+        },
+        "grouped": {
+          "cli_choice": "A",
+          "http_choice": "A",
+          "max_abs_probability_difference": 0,
+          "pass": true
+        },
+        "device_replayed_on_cpu": false
+      }
+    },
+    "single_and_grouped_jev_fixture": {
+      "context": "The city described is Paris, France.",
+      "question": "Is the city Paris or Rome?",
+      "options": [
+        "Paris",
+        "Rome"
+      ]
+    }
   }
 }
