@@ -84,5 +84,21 @@
       {"weights": "released BF16", "load_s": 186.2833, "inference_s": 45.5055}
     ],
     "conditions": "Shared Ubuntu 24.04.4 x86_64 validation host. Runs were serialized on the Radeon GPU with Q8_0 first. Inference includes checkpoint dumps."
+  },
+  "merged_q8_http_run": {
+    "date": "2026-12-01",
+    "source": "95398312952aeee27f6aea13c08184df8031b9b8",
+    "profile": "release-fast",
+    "weights": "released Q8_0",
+    "factor": 2,
+    "input": [157, 113],
+    "tiles": 1,
+    "threads": 8,
+    "backend": "Auto (Vulkan and CPU)",
+    "http_s": 403.1889,
+    "device_submissions": 11936,
+    "host_write_bytes": 141161398308,
+    "host_read_bytes": 35109470336,
+    "conditions": "Traced request after startup on the replacement Linux x86_64 Radeon host. The matching reference checkpoints came from the previous host."
   }
 }

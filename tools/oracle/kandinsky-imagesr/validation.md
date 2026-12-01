@@ -22,12 +22,12 @@ The BF16 transformer has 707 tensors (654 BF16, 53 F32). The released GGUF decla
 
 ## Coverage
 
-CPU, Auto, and strict Vulkan are implemented for the format rows below. All rows use BF16 activation boundaries and F32 accumulation. The HTTP and CLI entry points run the same model. The fused bicubic build has native BF16 ×2 tile and encoder measurements. Its final PNG, DiT comparison, and HTTP results are pending readback.
+CPU, Auto, and strict Vulkan are implemented for the format rows below. All rows use BF16 activation boundaries and F32 accumulation. The HTTP and CLI entry points run the same model. The merged build completed the released Q8_0 ×2 Auto HTTP comparison. The final PNG passed the pixel gate and the DiT prediction exceeded its relative RMSE gate.
 
 | Transformer | CPU CLI / HTTP | Auto CLI / HTTP | Vulkan CLI / HTTP |
 | --- | --- | --- | --- |
 | Released BF16 safetensors | VAE encode gate failed / Pending | Pending / Pending | PNG passed, DiT gate failed / Pending |
-| Released Q8_0 GGUF | Pending / Pending | Prior PNG passed, DiT gate failed / Fused-build transport and VAE encode passed, PNG pending | Pending / Pending |
+| Released Q8_0 GGUF | Pending / Pending | Prior PNG passed, DiT gate failed / Merged-build PNG passed, DiT gate failed | Pending / Pending |
 | Converted F32 GGUF | Pending / Pending | Pending / Pending | Pending / Pending |
 | Converted F16 GGUF | Pending / Pending | Pending / Pending | Pending / Pending |
 | Converted BF16 GGUF | Pending / Pending | Pending / Pending | Pending / Pending |
@@ -100,7 +100,21 @@ On 2026-12-01, another Ubuntu 24.04.4 x86_64 host verified all three release wei
 
 The fused bicubic server returned `ok` on health. It returned 400 for factor 3, 422 for an unknown option, 404 for the text-to-image route, and 429 for a second request while the valid request was rendering. The valid Auto request dispatched Vulkan work. Against the Q8_0 reference, its bicubic tile had maximum absolute error 1.78814e-7 and its encoded latent had relative RMSE 0.01706157 against 0.025.
 
-The reference PNG and mandatory checkpoints for each released precision were archived with checksums for reuse across validation hosts. The last native HTTP snapshot recorded 40 attention calls and a DiT block 24 checkpoint. SSH began refusing connections during DiT. The final native PNG and the CLI comparison are pending readback.
+The reference PNG and mandatory checkpoints for each released precision were archived with checksums for reuse across validation hosts. The last native HTTP snapshot on that host recorded 40 attention calls and a DiT block 24 checkpoint before SSH began refusing connections. The merged build completed the HTTP comparison on a later host.
+
+## Merged build with released Q8_0 on the Radeon host
+
+On 2026-12-01, the Linux x86_64 Radeon host verified all three ModelScope weight hashes and both `release-fast` binaries from `95398312952aeee27f6aea13c08184df8031b9b8`. The official ×2 reference PNG and required checkpoints were restored from the verified Q8_0 archive. The 157 × 113 fixture produced a 314 × 226 PNG through `POST /v1/images/upscale` with `--threads 8 --compute auto`. The request took 403.19 s with tracing and recorded 11,936 Vulkan submissions. The logs show Vulkan and CPU operators.
+
+| Q8_0 ×2 HTTP comparison | Observed | Gate | Result |
+| --- | ---: | ---: | --- |
+| Tile maximum absolute error | 1.78814e-7 | ≤ 2e-6 | Pass |
+| VAE encoded latent relative RMSE | 0.01706157 | ≤ 0.025 | Pass |
+| DiT prediction relative RMSE | 0.06254117 | ≤ 0.06 | Fail |
+| Corrected latent relative RMSE | 0.01829585 | ≤ 0.04 | Pass |
+| Final PNG PSNR | 54.63633 dB | ≥ 32 dB | Pass |
+
+The maximum absolute pixel error was 8 on the 8-bit RGB output. The health check passed. The server returned 400 for an unsupported factor and a file URI, 422 for an unknown option, and 404 on the text-to-image route. The matching CLI run reached DiT before the SSH connection closed. CLI and HTTP RGB equality and the queued precision and backend runs are pending readback.
 
 ## Engineering checks
 
