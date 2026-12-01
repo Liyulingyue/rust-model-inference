@@ -180,7 +180,51 @@ RMI_AGREEMENT_MODEL=models/K2-Horizon-GGUF/K2-Horizon-1B-BF16.gguf \
 | lfm2moe | 🟡 forward 分裂**已修**，余 1-ULP 贪心翻转 | 修复：`Lfm2MoeSession::prompt_len` + `is_prefill = pos < prompt_len`（原先硬编码 `true`，decode 阶段把整段 b*x 历史塞回短卷积窗口）。剩余差异：第 ~30 字符处 `says "` vs `says: "`，greedy 下 top-2 logits 极接近时的 1-ULP 翻转，两侧首 token 与前 30 字符完全一致；精确定位需逐层 logits 对比（独立任务） |
 | qwen3 | ✅ greedy 一致 | `Qwen3-0.6B-Q8_0`。两处真实因素：session capacity 须为 `min(n_ctx, max_context)`（原先 `prompt+max_new`，改变 KV 布局与 chunked prefill 归约），prefill batch 须为默认 64 |
 | qwen35 | ✅ greedy 一致 | `Qwen3.5-0.8B-Q8_0`，同 capacity/batch 口径 |
+| qwen35 + 图（vision） | ✅ greedy 一致（修了一处真实分歧后） | `Qwen3.5-0.8B-Q8_0` + `mmproj-F16.gguf`（arch `clip`），见下面「带图路径」 |
 | 任意 arch，temp>0 | ⛔ 不适用 | 两端 RNG 独立且 CLI 侧无种子，字节一致不可达；哨兵只断言 greedy |
+
+### 带图路径（vision）的一致性哨兵
+
+2026-12-01 首次在真模型上跑通图文配对（本地权重：
+`/mnt/data/rmi-weights/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q8_0.gguf` +
+同目录 `mmproj-F16.gguf`，arch 分别为 `qwen35` / `clip`）：
+
+```bash
+RMI_AGREEMENT_MODEL=/mnt/data/rmi-weights/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q8_0.gguf \
+RMI_AGREEMENT_MMPROJ=/mnt/data/rmi-weights/Qwen3.5-0.8B-GGUF/mmproj-F16.gguf \
+  cargo test --profile release-fast --test cli_http_agreement
+```
+
+哨兵新增两档：`cli_and_http_agree_on_image_input`（CLI `--mmproj --image` 与
+HTTP 带图请求，thinking 三档：未给 / `--thinking` / `--no-thinking`）与
+`http_image_and_tools_keep_the_image_in_the_run`（带图 + 工具调用）。
+
+**跑出来的真实分歧（已修）**：CLI 的图文路径把 thinking 开关整个丢掉了。
+`run_multimodal_with_video` / `run_multimodal` / `run_multimodal_with_tts_postproc`
+此前把 `thinking` 硬编码成 `None`，于是：
+
+| 端 | thinking 语义 | prompt 结尾 |
+| --- | --- | --- |
+| CLI `--image`（修复前） | 永远是 None → 空 think 块（thinking 关） | `<|im_start|>assistant\n<think>\n\n</think>\n\n` |
+| HTTP `enable_thinking=true` | true → 不写 think 块（thinking 开） | `<|im_start|>assistant\n` |
+
+⇒ 同一张图、同一句话，CLI 少了 4 个 token（139 vs 135），模型先吐一个空
+think 块再作答，答案前缀对不上。修复把 `options.thinking` 一路透传到
+`append_qwen_assistant_prefix`（qwen35 图文、qwen3 家族图文、mage_vl 的
+`run_chat_runtime`、qwen35 交互 REPL），修复后三档 thinking 的 prompt token
+数与答案逐 token 一致（139 / 135 / 139）。
+
+**两个已知差异（有意保留）**：
+
+| # | 差异 | 说明 |
+| --- | --- | --- |
+| A | **thinking "开"的写法随模板家族而异** | Qwen3.5 自带模板是 `enable_thinking is true` → 写 `<think>\n`（**开块**，模型自己续写）；Qwen3 风格是 `enable_thinking is false` → 写空 think 块。`append_qwen_assistant_prefix` 实现的是 Qwen3 家族约定（开 = 不写块）。CLI 与 HTTP 在**同一个 builder** 下永远一致，但 `--jinja` 时 CLI 走模型自带模板、服务端 qwen35 图文仍走手写 builder（`tools.rs` 的 `!has_images` 条件把图文请求挡在模板分支外），此时两者写法不同 |
+| B | **视觉占位符由 runtime 拼接，不由 prompt builder 写** | 服务端 qwen35 图文 prompt 里**没有** `<|image_pad|>`：视觉块由 `Qwen35TextRuntime::prepare_image_prefill` 插到 `user\n` 之后（模板路径才由 builder 写占位符、runtime 再展开）。所以"prompt 里应有一个 image_pad"不是通用不变量，断言要落在"user turn 还在 + 图像确实进了模型"上 |
+
+**工具调用 + 图**：工具前导（`QWEN35_TOOLS`）只多一条 system turn，不会吃掉
+user turn；runtime 的视觉拼接点仍然存在。哨兵用"带图答案 ≠ 不带图答案"来钉住
+"图像确实进了模型"——带图时模型描述的是那张 RGB 渐变图，不带图时它只能凭空
+回答。
 
 ### 采样器统一状态
 

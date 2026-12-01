@@ -53,15 +53,6 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       而 `ops.rs` 里 `kquant_tiled_enabled` 的注释写的是「bit-exact against
       the CPU AVX2 kernels either way」，对的是 AVX2 内核、不是本机内核。
       详见 [TODO-080](#todo-080-aarch64-的-q4_k-有两套互不相同的实现gpu-落在中间)。
-- [ ] **HTTP 带图对话的端到端验证（需要可配对的文本塔 + mmproj）** —
-      2026-11-20：HTTP 多模态图片输入的实现已齐，但**真模型带图对话**还没在本机跑通——本地只有
-      MiniCPM-V 4.7 的 mmproj（1B 文本塔缺失）和 Qwen3.5-2B 的文本塔（mmproj 缺失），
-      没有可配对的图文组合。跑通方式：准备 `RMI_AGREEMENT_MODEL`（Qwen3.5 / Qwen3-VL /
-      Qwen2-VL 的文本塔）+ `RMI_AGREEMENT_MMPROJ`（配套投影器），然后
-      `cargo test --profile release-fast --test cli_http_agreement`，看
-      `cli_and_http_agree_on_image_input` 这一档（CLI `--mmproj --image` 与 HTTP 带图
-      请求逐 token 对齐）。拿到模型后补一条实测结论，并确认 HTTP 的
-      `enable_thinking` / 工具调用在带图时也保持一致。
 - [ ] **AVX-VNNI int8 dot 加速**（前提已修正：真正的目标是 **AVX-VNNI-INT8 的
       `_mm256_dpbssd_epi32`**，待做）— 详见 [TODO-AVX-VNNI](#todo-avx-vnni-int8-dot-加速)。
       原条目的两处前提错误已查证并实测（2026-11-21，Meteor Lake dev box）：
