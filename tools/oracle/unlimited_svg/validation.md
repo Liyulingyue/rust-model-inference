@@ -18,8 +18,23 @@ The expected matrix is original BF16 safetensors plus GGUF BF16, F16, F32, Q8_0,
 
 The ModelScope shard and reference sources passed SHA256 verification on Linux x86_64. The ROCm reference used PyTorch `2.10.0+rocm7.2.4.git3d3aa833`, Transformers 4.46.3 and Pillow 12.2.0. The `shapes` fixture produced XML-valid SVG in 138 generated tokens in both F32 and BF16 reference runs. The measured vision/decoder times were 43.80 s / 15.34 s in F32 and 16.51 s / 8.86 s in BF16. These timings came from separate runs on the same host during setup.
 
-The full checkpoint converted to BF16, F16, F32, Q8_0, Q4_0 and Q4_1 on that host. The Rust CLI and HTTP binaries built with `vulkan,parity-trace`. The SSH endpoint disconnected before a Rust checkpoint trace could be read back. The remaining K-format exports and all real-model Rust inference rows still require observed results.
+The full checkpoint converted to BF16, F16, F32, Q8_0, Q4_0 and Q4_1 on that host. The Rust CLI and HTTP binaries built with `vulkan,parity-trace`. The SSH endpoint disconnected before a Rust checkpoint trace could be read back.
 
 A subsequent Linux session downloaded the original BF16 shard directly from ModelScope and verified the same SHA256. Its 3,567,158,496-byte Q8_0 export had SHA256 `fd224342f776d464b9b79ab3ad2a88c9fe809ee2372c626f6220a83c85a621d6`. The runtime comparison results remained unavailable after the SSH connection closed.
 
 Local tests verify explicit CLI/HTTP dispatch to the model validator, SVG boundary validation, the full 2048×2048 BF16 pixel SHA256 against Pillow/PyTorch, and the absolute/relative position interpolation fixtures. The preprocessing regression also checks Pillow's grayscale conversion, RGB channel conversion, alpha compositing, and transparency keys for 16-bit PNGs. The converter fixtures exercise every advertised output format. Unlimited-OCR-2's focused tests passed and its real-weight regression remains pending.
+
+## CPU CLI alignment on 2026-12-02 Asia/Shanghai
+
+The Linux x86_64 host used an AMD EPYC 9334 and RADV NAVI31. The BF16 shard passed SHA256 after a direct ModelScope download. Rust ran the `shapes` fixture with `--compute cpu --threads 12 --max-tokens 384` using the prebuilt CLI whose SHA256 was `d387157a4f4e6d80fde7cdb232dd4dc22a2f02ca405e060cfa42a5cdbe6581c6`. The PyTorch reference ran on the same machine with F32 computation from the same BF16 weights.
+
+| Check | Observed |
+| --- | --- |
+| Prompt IDs and normalized pixels | Exact |
+| SAM output relative RMSE | 3.50e-6 |
+| Projected vision output relative RMSE | 1.66e-5 |
+| Logits across 16 matched contexts | Maximum relative RMSE 1.17e-4, minimum cosine 0.9999999932, maximum absolute error 0.002205 |
+| Greedy token sequence | 138 of 138 tokens matched |
+| SVG render | RGB RMSE 0, foreground IoU 1.0 |
+
+Rust emitted the same SVG bytes as the PyTorch reference and finished in 22 min 44 s while other validation jobs shared the host. The PyTorch reference measured 8.27 s to load, 11.50 s for vision and 6.78 s for decoding. The exported Q8_0 weights reproduced the earlier SHA256 and the independently dequantized PyTorch reference also produced complete SVG in 138 tokens. HTTP, Vulkan submissions and native runs with the exported formats still require separate runtime evidence.
