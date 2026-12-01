@@ -61,7 +61,7 @@ The previous opening statement claiming no numerical or end-to-end result is sup
 | Standalone F32 CLI TTS, brand_zh | 77 speech tokens, EOS, 73,920 samples at 24 kHz; WAV SHA256 9a1e2129d2922916e0c596e9ac5e52d9f9fad7c7e9d89fecf53c185b48a9e80d | Executed; initial nonstream binary before subsequent fixes | [performance.json](performance.json) |
 | Standalone F16 CLI TTS, brand_zh | 77 speech tokens, EOS, 73,920 samples at 24 kHz; WAV SHA256 0a8e98dbc28b26296fbff09dc22d3c5827c54e56f3008e2a675ffcb2f4050e1f | Functional pass with opt-in F32 prepared activations; timing is not capacity evidence | [performance.json](performance.json), [talker.md](talker.md) |
 
-Q8 same-input projection probes pass 12 audio operations (maximum rRMSE 4.9271e-7) and the real talker first-layer Q/K operations. They narrow the diagnosis to accumulated activation/nonlinear/rounding boundaries, but do not establish every kernel or end-to-end quality. The Q8 audio export also fails its original per-tensor conversion budget at layer0.fc2 (rRMSE 0.0105698 > 0.01). Implementation error, export degradation and source FP8-activation semantics remain separate.
+Q8 same-input projection probes pass 12 audio operations (maximum rRMSE 4.9271e-7) and the real talker first-layer Q/K operations. The legacy Q8_0 audio export exceeded the per-tensor conversion budget at layer 0 `fc2.weight` (rRMSE 0.0105698 > 0.01). The updated export preserves this matrix in its source BF16 format. [Export measurements](audio-results.json)
 
 ## Coverage matrix
 
@@ -531,3 +531,20 @@ The Q4_1 Thinker with F16 KV passes eight same-GGUF logits and greedy checks per
 Q4_1 CLI, HTTP batch and SSE return the same eight-token response on CPU, Auto and strict Vulkan. All three CPU entrypoints match the independent eight-row comparison. Single and grouped text JEV have zero CLI-to-HTTP probability differences within each policy. Auto and strict Vulkan each record 16 HTTP resident decoder calls. [Text entrypoint results](entrypoint-results.json)
 
 The Q4_0 red image with the lossless F32 projector and F16 KV passes strict Vulkan CLI, HTTP batch and SSE. The text is `A solid,`, and the oversized context request returns HTTP 400. Single and grouped image JEV both select Red with zero CLI-to-HTTP probability difference. The server records 14 resident decoder calls. [Image entrypoint results](entrypoint-results.json)
+
+### 2026-12-01 RADV audio understanding with matching Thinker weights
+
+The legacy Q8_0 audio export exceeds the sampled rRMSE budget at `audio_tower.layers.0.fc2.weight` (0.0105698 against 0.01). The updated export retains that 896 × 3584 matrix in its source BF16. Its 110 Q8_0, 190 F32 and one BF16 tensors pass the independent verifier with worst sampled tensor rRMSE `0.00974449`. The same verifier still detects the legacy file's numerical failure. All 74 converter and Oracle tests pass with the pinned references available. [Export results](audio-results.json)
+
+The same host runs the 11,520-sample clip on Q4_0 and the updated Q8_0 audio export, each paired with the matching Thinker and F16 KV. Both CPU runs pass the independent mel, audio encoder and projection checks. The 20 prompt IDs and both prediction IDs, including the stop, agree with the same-GGUF Thinker reference under each policy.
+
+| Weights | Greedy IDs | CPU logits rRMSE | Auto and strict Vulkan logits rRMSE | Limit |
+| --- | --- | ---: | ---: | ---: |
+| Q4_0 | 111308, 151645 | `4.004e-4` | `2.921e-4` | `0.03` |
+| Q8_0 | 108386, 151645 | `2.694e-4` | `1.830e-4` | `0.03` |
+
+Each device logits probe records two resident Thinker calls and 178 Vulkan audio projections. CLI and HTTP batch/SSE emit the same token for each format. Single and grouped audio JEV select A on all three policies with zero CLI-to-HTTP probability differences within each policy. The maximum CPU-to-device probability differences are `1.192e-6` for Q4_0 and `9.537e-7` for Q8_0, above the historical comparison limit of `1e-7`. The independent full-prefix forward takes 169.311 s for Q4_0 and 125.779 s for Q8_0. [Entrypoint results](entrypoint-results.json) / [Same-host timings](performance.json)
+
+With the Q8_0 Talker and bundled Flow/HiFT, serial speech-to-speech returns `你好`, 17 speech tokens and 16,320 samples through CLI, HTTP WAV and PCM SSE on CPU, Auto and strict Vulkan. Device-to-CPU PCM16 rRMSE is `3.959e-5` for batch and `3.370e-5` for SSE against `0.01`. All 19 CPU Talker logit rows pass the `0.03` limit, with worst rRMSE `0.0132201` against the runtime-activation reference. Its masked-greedy check differs at step 12. Rust chooses 4427 with a 0.034004 advantage over 5153, while the reference chooses 5153 with a margin of 0.009851. Independent replays with runtime and F32 reference activations reproduce the step-12 difference, and the Rust CLI and first HTTP request agree. [Serial speech and Talker results](entrypoint-results.json)
+
+A standalone Talker replay for the same text reproduces the 19 sampled IDs. At step 12 the final normalized hidden state differs by rRMSE `0.016528`. Replaying the output head with Rust's hidden state gives rRMSE `1.539e-7` and the same scores for the two candidates. [Checkpoint replay](entrypoint-results.json)

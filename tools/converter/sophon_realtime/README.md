@@ -85,6 +85,10 @@ actual per-tensor GGML types. Original `audio_tower.*` and
 `multi_modal_projector.*` names are preserved, together with the exact source
 audio config and preprocessing JSON.
 
+Q8_0 retains the source BF16 in `audio_tower.layers.0.fc2.weight`. The original
+Q8_0 encoding of that matrix exceeds the 0.01 sampled relative-RMSE budget.
+The verifier also accepts the legacy tensor layout and applies the same budget.
+
 The audio source is **`thinker/audio/model.safetensors`**. The official pinned
 `DuplexJevVisionForConditionalGeneration.load_weights` explicitly loads this
 file after the indexed main checkpoint, overwriting the audio encoder/projector.

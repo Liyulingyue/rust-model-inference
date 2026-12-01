@@ -120,6 +120,8 @@ RADV 35709 的打包 weight-only Thinker 每 8 层提交一次。Q8_0 的 F16 KV
 
 RADV 36206 复测通过 F32 和 Q8_0 短语音的 CLI、HTTP WAV、PCM、SSE 与独立 Talker 对齐。Q4_1 thinker 配 F16 KV 在 CPU、Auto 和严格 Vulkan 上均通过八行独立 logits、CLI、HTTP 批量和 SSE，以及单项和分组 JEV。Q4_0 固定红图也通过该机的严格 Vulkan 入口，HTTP 记录 14 次设备解码。[36206 实机验证](../../tools/oracle/sophon_realtime/validation.md#2026-12-01-native-radv-verification-on-port-36206)
 
+RADV 36206 上，Q4_0 和 Q8_0 音频配同档 Thinker 和 F16 KV，通过三种策略的独立 logits 对齐、CLI、HTTP 批量和 SSE。Q8_0 音频保留首层 `fc2.weight` 的源 BF16，导出后最差张量抽样 rRMSE 为 `0.00974449`，低于 `0.01`。两档单项、分组 JEV 的选项均一致，各策略内的 CLI/HTTP 概率差为零。CPU 与设备策略的最大概率差为 `1.192e-6`，高于原 `1e-7` 比较门槛。[音频对齐与入口验证](../../tools/oracle/sophon_realtime/validation.md#2026-12-01-radv-audio-understanding-with-matching-thinker-weights)
+
 音频编码器和 projector 的 F16 与打包投影保留 F32 激活。在同一短音频输入上，九档 GGUF 各跑 CPU、Auto 和严格 Vulkan，共 27 组通过 mel、encoder 和 projector 的原数值门槛。Auto 和严格 Vulkan 每组执行 246 次设备投影。[音频验证](../../tools/oracle/sophon_realtime/audio-results.json)
 
 Q4_0 thinker 配 F16 KV 和 lossless F32 视觉组件的图像聊天已通过 CPU、Auto 和严格 Vulkan 验证。CLI、HTTP 非流式和 SSE 输出一致，各策略内的单项与分组 JEV 概率也一致。CPU 下两条入口的 82 个 prompt token ID 与 Transformers 参考完全一致。[图像入口验证](../../tools/oracle/sophon_realtime/validation.md#2026-12-01-image-chat-template-and-http-preflight)

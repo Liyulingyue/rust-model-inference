@@ -1022,5 +1022,126 @@
       }
     },
     "evidence": "vulkan-repair-results.json: radv_36206"
+  },
+  "radv_36206_audio": {
+    "ssh_port": 36206,
+    "source_commit": "9a31e99d305d7ec6d3073c2bf86cfc8e1adb0158",
+    "threads": 4,
+    "host_and_profile": "radv_36206",
+    "scope": "One 16 kHz clip and two prediction rows. CLI timings include startup; CPU CLI chat was collected in the trace run without a wall timer. Reference forward excludes audio preprocessing and setup.",
+    "formats": {
+      "Q4_0": {
+        "audio_reference_process_seconds": 9.002,
+        "thinker_reference_full_prefix_forward_seconds": 169.31149303799612,
+        "thinker_reference_process_seconds": 204.432,
+        "resident_logits_probe_seconds_by_step": {
+          "auto": [
+            9.9867009,
+            8.409480384
+          ],
+          "vulkan": [
+            40.026792439,
+            11.120673634
+          ]
+        },
+        "public_seconds": {
+          "cpu": {
+            "cli_single": 160.85299070099427,
+            "cli_grouped": 127.51426701599848,
+            "http_chat": 39.271670421003364,
+            "http_sse": 53.411229863995686,
+            "http_single": 143.8320261560002,
+            "http_grouped": 122.91053367499262
+          },
+          "auto": {
+            "cli_chat": 52.35824169300031,
+            "cli_single": 60.02527381500113,
+            "cli_grouped": 49.83502087600937,
+            "http_chat": 13.642749212012859,
+            "http_sse": 24.942282917007105,
+            "http_single": 52.634006373002194,
+            "http_grouped": 54.39622545300517
+          },
+          "vulkan": {
+            "cli_chat": 97.67326747400512,
+            "cli_single": 102.98876454000128,
+            "cli_grouped": 86.86767066200264,
+            "http_chat": 12.649274259005324,
+            "http_sse": 37.714117544004694,
+            "http_single": 56.22890197800007,
+            "http_grouped": 55.241159555997
+          }
+        }
+      },
+      "Q8_0": {
+        "audio_reference_process_seconds": 6.489,
+        "thinker_reference_full_prefix_forward_seconds": 125.77935046200582,
+        "thinker_reference_process_seconds": 180.744,
+        "resident_logits_probe_seconds_by_step": {
+          "auto": [
+            54.053420797,
+            48.64289006
+          ],
+          "vulkan": [
+            55.560124729,
+            53.506455702
+          ]
+        },
+        "public_seconds": {
+          "cpu": {
+            "cli_single": 132.52655242700712,
+            "cli_grouped": 122.80488486400282,
+            "http_chat": 47.57414067600621,
+            "http_sse": 38.41813074798847,
+            "http_single": 118.5452136429958,
+            "http_grouped": 109.19429877099174
+          },
+          "auto": {
+            "cli_chat": 48.4661970330053,
+            "cli_single": 70.76079929100524,
+            "cli_grouped": 70.63076872599777,
+            "http_chat": 58.30799392699555,
+            "http_sse": 57.853045108990045,
+            "http_single": 30.062561473998358,
+            "http_grouped": 25.780718638998223
+          },
+          "vulkan": {
+            "cli_chat": 75.86143400199944,
+            "cli_single": 70.45616656199854,
+            "cli_grouped": 72.413133568989,
+            "http_chat": 25.56752286500705,
+            "http_sse": 22.337771849008277,
+            "http_single": 36.772491088995594,
+            "http_grouped": 25.607059948990354
+          }
+        }
+      }
+    },
+    "evidence": "entrypoint-results.json: radv_36206_audio"
+  },
+  "radv_36206_q8_0_serial_speech": {
+    "source_commit": "9a31e99d305d7ec6d3073c2bf86cfc8e1adb0158",
+    "ssh_port": 36206,
+    "threads": 4,
+    "fixture": "Q8_0 serial speech, 17 speech tokens, 16,320 PCM16 samples at 24 kHz",
+    "public_wall_seconds": {
+      "cpu": {
+        "cli_seconds": 122.54420544899767,
+        "batch_seconds": 116.79231036698911,
+        "stream_seconds": 137.72187767300056
+      },
+      "auto": {
+        "cli_seconds": 29.656536523994873,
+        "batch_seconds": 27.658579003997147,
+        "stream_seconds": 39.60094275699521
+      },
+      "vulkan": {
+        "cli_seconds": 59.252492902000085,
+        "batch_seconds": 25.23517621899373,
+        "stream_seconds": 32.76640155199857
+      }
+    },
+    "cpu_talker_reference_row_seconds_sum": 1.9582277929876,
+    "evidence": "entrypoint-results.json: radv_36206_q8_0_serial_speech"
   }
 }

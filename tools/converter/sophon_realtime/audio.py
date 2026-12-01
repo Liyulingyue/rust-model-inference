@@ -51,6 +51,13 @@ PINNED_PREPROCESSOR = dict(
 )
 
 
+def audio_tensor_quant(name, quant):
+    # This matrix exceeds the Q8_0 sampled error budget in the pinned checkpoint.
+    if quant == "q8_0" and name == "audio_tower.layers.0.fc2.weight":
+        return "bf16"
+    return quant
+
+
 def audio_specs(config):
     a = config["audio_config"]
     h = a["d_model"]
@@ -189,12 +196,23 @@ def convert_audio(model_dir: Path, output: Path, *, quant="f32", validate_pin=Tr
         writer.add_meta(
             "sophon_realtime.tensor_types_json",
             json.dumps(
-                {name: target_type(shape, quant) for name, _, shape in specs},
+                {
+                    target: target_type(shape, audio_tensor_quant(source, quant))
+                    for source, target, shape in specs
+                },
                 sort_keys=True,
             ),
         )
         for source, target, shape in specs:
-            add_streamed(writer, reader, source, target, shape, quant, pool)
+            add_streamed(
+                writer,
+                reader,
+                source,
+                target,
+                shape,
+                audio_tensor_quant(source, quant),
+                pool,
+            )
         writer.write()
         metadata, directory = _read_gguf(temporary)
         if (

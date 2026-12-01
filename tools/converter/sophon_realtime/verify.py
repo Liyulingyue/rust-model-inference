@@ -46,7 +46,7 @@ def verify(model_dir: Path, output: Path, quant: str, *, hash_output=True):
     metadata, directory = _read_gguf(output)
     component = metadata.get("sophon_realtime.component")
     if component == "audio":
-        from tools.converter.sophon_realtime.audio import audio_specs
+        from tools.converter.sophon_realtime.audio import audio_specs, audio_tensor_quant
 
         config = json.loads((root / "audio" / "config.json").read_text())
         reader = Reader(root / "audio")
@@ -73,11 +73,21 @@ def verify(model_dir: Path, output: Path, quant: str, *, hash_output=True):
     maximum = 0.0
     maximum_tensor_relative = 0.0
     budget = RELATIVE_RMSE_BUDGET[quant]
+    float_dtypes = {
+        GGMLQuantizationType.F32: torch.float32,
+        GGMLQuantizationType.F16: torch.float16,
+        GGMLQuantizationType.BF16: torch.bfloat16,
+    }
     with Path(output).open("rb") as stream:
         for name, target, shape in specs:
             kind, dims, _, offset = directory[target]
-            if kind != target_type(shape, quant) or dims != gguf_dims(shape):
+            expected_kinds = {target_type(shape, quant)}
+            if component == "audio":
+                # Legacy audio exports still run through the full numerical gate.
+                expected_kinds.add(target_type(shape, audio_tensor_quant(name, quant)))
+            if kind not in expected_kinds or dims != gguf_dims(shape):
                 raise ValueError(f"{target}: wrong format or shape")
+            float_dtype = float_dtypes.get(kind)
             rows = (
                 range(1)
                 if len(shape) == 1
@@ -108,21 +118,8 @@ def verify(model_dir: Path, output: Path, quant: str, *, hash_output=True):
                     actual = dequantize(raw, GGMLQuantizationType(kind)).reshape(-1)
                     if not np.all(np.isfinite(actual)):
                         raise ValueError(f"{target}: nonfinite export")
-                    if kind == GGMLQuantizationType.F32 or quant in ("f16", "bf16"):
-                        rounded = (
-                            value.to(
-                                {
-                                    "f32": torch.float32,
-                                    "f16": torch.float16,
-                                    "bf16": torch.bfloat16,
-                                }[quant]
-                            )
-                            .float()
-                            .numpy()
-                            .reshape(-1)
-                            if kind != 0
-                            else expected
-                        )
+                    if float_dtype is not None:
+                        rounded = value.to(float_dtype).float().numpy().reshape(-1)
                         if not np.array_equal(actual, rounded):
                             raise ValueError(
                                 f"{target}: independent float casting mismatch"

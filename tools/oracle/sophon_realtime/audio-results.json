@@ -1247,5 +1247,52 @@
     "cross_backend_jev_probability_gate_pass": false,
     "thinker_gguf_sha256": "7149d9db0dc60aaecdf41152f8b882e7a4f72af1ee8d575486e45f7fae7b4bac",
     "audio_gguf_sha256": "503e547d8cb519ad8d50552fa1c780a17c2f6f33da985cf3653e44c357c0d0c1"
+  },
+  "radv_36206_q8_0_export": {
+    "ssh_port": 36206,
+    "source_revision": "990d6a74bbf15c1765a6f7736fa839f423fd5b59",
+    "converter_sha256": {
+      "tools/converter/sophon_realtime/audio.py": "e44a750146c07ecf1874bc24a0744970a5dcafb84332cd619449e06c27746024",
+      "tools/converter/sophon_realtime/verify.py": "b85c4c34540d78b61baeed21356839b0113ace7c24e8341daa5b0cabd8aaefd2"
+    },
+    "legacy_export": {
+      "sha256": "3400e40c7188121bff2a633ecb97dd08789d6ed89474de18cacc1c74d4b59c75",
+      "failed_tensor": "audio_tower.layers.0.fc2.weight",
+      "relative_rmse": 0.010569804217782183,
+      "budget": 0.01
+    },
+    "mixed_q8_0_export": {
+      "status": "PASS",
+      "component": "audio",
+      "format": "q8_0",
+      "tensors": 301,
+      "sampled_elements": 712699,
+      "max_abs": 0.0009069442749023438,
+      "rmse": 8.804056473100052e-05,
+      "relative_rmse": 0.0002702205644472052,
+      "relative_rmse_budget": 0.01,
+      "tensor_relative_rmse_budget": 0.01,
+      "max_tensor_relative_rmse": 0.009744488388223265,
+      "cosine": 0.9999999634904257,
+      "bytes": 231022368,
+      "source_revision": "990d6a74bbf15c1765a6f7736fa839f423fd5b59",
+      "reference": "safetensors.safe_open PyTorch F32 dequantization; independent gguf.quants payload decoding",
+      "scope": "full vectors and first/middle/last matrix rows; export degradation only",
+      "sha256": "790ab7786055c0e3130348157c7416c6cf98e65808e0699ff7f9c433cbe5c380",
+      "hash_seconds": 0.16196780900645535
+    },
+    "retained_bf16": {
+      "name": "audio_tower.layers.0.fc2.weight",
+      "gguf_dims": [
+        3584,
+        896
+      ]
+    },
+    "tensor_types": {
+      "F32": 190,
+      "Q8_0": 110,
+      "BF16": 1
+    },
+    "runtime_evidence": "entrypoint-results.json: radv_36206_audio"
   }
 }

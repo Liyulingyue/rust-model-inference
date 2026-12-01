@@ -432,6 +432,10 @@ class ConverterTests(unittest.TestCase):
                 name: ("BF16", np.full(shape, 0x3F80, dtype="<u2"))
                 for name, _, shape in audio_specs(config)
             }
+            down = "audio_tower.layers.0.fc2.weight"
+            # These small values round to zero beside a unit value in Q8_0.
+            tensors[down][1].fill(0x3B80)
+            tensors[down][1][:, ::32] = 0x3F80
             safefile(audio / "model.safetensors", tensors)
             for quant in c.FORMATS:
                 out = root / ("audio-" + quant + ".gguf")
@@ -445,6 +449,18 @@ class ConverterTests(unittest.TestCase):
                     json.loads(metadata["sophon_realtime.audio_preprocessor_json"]), pre
                 )
                 self.assertEqual(directory["audio_tower.conv2d1.weight"][0], GGML_F32)
+                if quant == "q8_0":
+                    self.assertEqual(
+                        directory[down][0], c.target_type((128, 256), "bf16")
+                    )
+                    self.assertEqual(
+                        directory["audio_tower.layers.0.fc1.weight"][0],
+                        c.target_type((256, 128), "q8_0"),
+                    )
+                    self.assertEqual(
+                        json.loads(metadata["sophon_realtime.tensor_types_json"])[down],
+                        directory[down][0],
+                    )
                 if quant in ("q4_k", "q5_k", "q6_k"):
                     self.assertEqual(
                         directory["audio_tower.layers.0.self_attn.q_proj.weight"][0],
