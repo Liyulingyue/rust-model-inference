@@ -116,6 +116,7 @@ mod tests {
             CliOptions::DEFAULT_MAX_CONTEXT,
             1.0,
             &crate::prompt::jinja::Options::default(),
+            None,
         )
         .unwrap_err();
         assert!(error.contains("--temp"), "{error}");
