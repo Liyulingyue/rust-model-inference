@@ -3715,6 +3715,41 @@ impl AttentionRuntime {
         self.forward_windowed(q, k, v, output, spec, 0, 0)
     }
 
+    /// Submit noncausal queries in arena-sized tiles that share one K/V upload.
+    pub(crate) fn forward_noncausal_tiled(
+        &mut self,
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        output: &mut [f32],
+        spec: crate::ops::nn::AttentionSpec,
+    ) -> Result<(), VulkanError> {
+        let query_len = product(
+            "attention Q",
+            &[spec.query_tokens, spec.query_heads, spec.head_dim],
+        )?;
+        if spec.causal || query_len == 0 || q.len() != query_len || output.len() != query_len {
+            return Err(VulkanError::UnsupportedShape(
+                "invalid tiled noncausal attention geometry".into(),
+            ));
+        }
+        let row_width = query_len / spec.query_tokens;
+        let tile = self.capacity.0 / row_width * row_width;
+        if tile == 0 {
+            return Err(VulkanError::UnsupportedShape(
+                "the query arena cannot hold an attention row".into(),
+            ));
+        }
+        for (index, (query, target)) in q.chunks(tile).zip(output.chunks_mut(tile)).enumerate() {
+            let spec = crate::ops::nn::AttentionSpec {
+                query_tokens: query.len() / row_width,
+                ..spec
+            };
+            self.forward_tile(query, k, v, target, spec, (0, 0), index == 0)?;
+        }
+        Ok(())
+    }
+
     /// Full attention when `window == 0`. Otherwise query `p` only sees keys in
     /// the same `window x window` block of a `grid`-wide patch grid, which is
     /// the block-diagonal mask the vit_merger applies after its window-major
@@ -3728,6 +3763,19 @@ impl AttentionRuntime {
         spec: crate::ops::nn::AttentionSpec,
         window: u32,
         grid: u32,
+    ) -> Result<(), VulkanError> {
+        self.forward_tile(q, k, v, output, spec, (window, grid), true)
+    }
+
+    fn forward_tile(
+        &mut self,
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        output: &mut [f32],
+        spec: crate::ops::nn::AttentionSpec,
+        (window, grid): (u32, u32),
+        upload_kv: bool,
     ) -> Result<(), VulkanError> {
         if spec.query_tokens == 0
             || spec.key_tokens == 0
@@ -3780,8 +3828,10 @@ impl AttentionRuntime {
         )?;
         let commands = TokenCommands::begin(self.ops.context)?;
         self.ops.write_f32(self.q, q)?;
-        self.ops.write_f32(self.k, k)?;
-        self.ops.write_f32(self.v, v)?;
+        if upload_kv {
+            self.ops.write_f32(self.k, k)?;
+            self.ops.write_f32(self.v, v)?;
+        }
         self.ops.record_linear_dispatch(
             &commands,
             if spec.head_dim <= 128 {

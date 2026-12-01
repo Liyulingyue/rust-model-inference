@@ -138,9 +138,9 @@ gates are cosine ≥ 0.999 and relative RMSE ≤ 0.05.
 | Connector hidden state | 0.999894 | 0.014582 | Pass |
 | Connector condition | 0.999983 | 0.005796 | Pass |
 
-The first observed failing layer checkpoint is the final normalized state.
-The earlier trace sampled layers 12 and 20 across that interval. Both
-runtimes now trace every layer and its MoE routing inputs and decisions.
+This initial sampled trace first failed at the final normalized state.
+It collected layers 12 and 20 across that interval. Both runtimes now
+trace every layer and its MoE routing inputs and decisions.
 The single-layer replay uses the official input tensor, token IDs, and
 positions for the selected block. Synthetic dense and MoE fixtures verified
 the replay entry and its failure gate. The later full-weight replay is
@@ -212,6 +212,13 @@ advanced into the DiT blocks. The first 4096-row result had sampled worst
 relative error `2.572e-6` against `8e-4`. The SSH endpoint refused new
 connections before the final PNGs or isolated diffusion comparisons could
 be collected.
+
+The query tiles now reuse a single K/V upload per attention call. The
+4097-row regression on Apple M3 Max with MoltenVK 1.4.2 passed its existing
+sampled CPU comparison while reducing host writes from 4,216,304,640 bytes
+to 188,789,760 bytes. The existing MiniCPM-V full and windowed Vulkan
+attention regression passed on the same host before and after the change.
+The upload change still needs a real-weight RADV run.
 
 ## Coverage
 

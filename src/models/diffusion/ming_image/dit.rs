@@ -417,18 +417,9 @@ impl Attention {
             };
             let probes = [0, rows / 2, rows - 1];
             let mut last_error = None;
-            let tile = ATTENTION_QUERY_ROWS * HIDDEN;
             for _ in 0..=DEVICE_RETRIES {
                 // RADV lost the device when all 4096 image queries ran in one dispatch.
-                let result =
-                    q.chunks(tile)
-                        .zip(output.chunks_mut(tile))
-                        .try_for_each(|(query, target)| {
-                            let mut spec = spec;
-                            spec.query_tokens = query.len() / HIDDEN;
-                            device.forward(query, k, v, target, spec)
-                        });
-                match result {
+                match device.forward_noncausal_tiled(q, k, v, &mut output, spec) {
                     Ok(())
                         if output.iter().all(|v| v.is_finite())
                             && crate::ops::nn::attention_matches_cpu_sampled(
@@ -737,7 +728,7 @@ mod tests {
 
     #[cfg(feature = "vulkan")]
     #[test]
-    #[ignore = "requires a Vulkan accelerator"]
+    #[ignore = "requires a Vulkan accelerator and isolated device counters"]
     fn vulkan_attention_tiles_long_image_queries() {
         let rows: usize = 4097;
         let policy = ComputePolicy::Vulkan;
@@ -749,11 +740,14 @@ mod tests {
                 .map(|i| ((i * [37, 41, 43][stream] % 199) as f32 - 99.0) / 99.0)
                 .collect()
         });
-        let before = context.submission_count();
+        let before = context.compute_stats();
         let output = attention.forward(&ComputePool::new(4), qkv, rows).unwrap();
         assert_eq!(output.len(), rows * HIDDEN);
-        assert!(
-            (context.submission_count() - before) as usize >= rows.div_ceil(ATTENTION_QUERY_ROWS)
+        let stats = context.compute_stats().since(before);
+        assert!(stats.submissions as usize >= rows.div_ceil(ATTENTION_QUERY_ROWS));
+        assert_eq!(
+            stats.host_write_bytes,
+            3 * std::mem::size_of_val(output.as_slice()) as u64
         );
     }
 
