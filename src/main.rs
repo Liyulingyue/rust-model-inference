@@ -1133,13 +1133,14 @@ fn main() {
             prefill_batch_size,
             options.effective_max_context(),
             options.effective_repetition_penalty(),
+            // The thinking flag rides in its own slot, right after the
+            // repetition penalty -- not at the end of the list.
             options.thinking,
             0,
             None,
             0,
             options.effective_ngram_lookup(),
             &jinja_options,
-            options.thinking,
         ));
     } else if options.jev && options.gliner2_decide {
         // GLiNER2.5-Decide: the encoder and the classifier live in one GGUF, so
