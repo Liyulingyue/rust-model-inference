@@ -5721,7 +5721,19 @@ aarch64（本机，真 GPU 设备）：
 |---|---|
 | `vk_ops_check --all-formats --rows 4`（普通路径 vs cooperative 路径） | 全格式通过；Q4_K 与 Q5_K 的 `max_abs=0`（逐位一致） |
 | `vulkan::matmul_iq::gpu_cpu_parity`（真模型权重，真 GPU） | **9 passed / 0 failed**；Q4_K/Q5_K 的 rows=1/rows=4/尾块全部 `0/N differ` |
-| 全量 lib | **1992 passed / 22 failed**，与基线失败集**零新增** |
+| 全量 lib | **1993 passed / 22 failed**，与基线失败集**零新增** |
+| 真模型端到端（Qwen3-0.6B-Q4_K_M，CPU vs Vulkan） | CPU 侧输出与基线**逐 token 相同**（数值未变）；GPU↔CPU 的 logits 相对 L2 从 **1.427194e-1** 降到 **6.678198e-2**（缩小 2.14 倍），仍超合同门限 5e-2 |
+
+**关于最后一行**：K-quant 的**投影**现在逐位一致了，剩余的 GPU↔CPU 差异来自
+K-quant 之外的算子（attention 的归约顺序、softmax 等，见
+[TODO-036](#todo-036-的-close-out-2026-11-30)）。合同门限（5e-2）超得不多，
+但**本条目不负责把它压下去** —— 那是 TODO-036 的范围。
+
+CPU↔GPU 的**文本**输出在两个分支上都会分叉（例如 "Water boils at" 这条
+prompt，CPU 与 Vulkan 在第 8 个 token 后就不同），这在 main 上**同样**存在
+（基线的 Vulkan 输出是 "...at standard atmospheric pressure."，本分支是
+"...at standard atmospheric pressure. At higher pressures..."）⇒ 不是本条目
+引入的，而是 greedy 解码在浮点尾数上的分叉。
 
 x86_64（交叉编译后用 qemu 执行，AVX2/FMA 可用）：
 
