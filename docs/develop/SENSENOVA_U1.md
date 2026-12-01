@@ -241,9 +241,16 @@ hidden = LLM_gen(emb, cond_kv, indexes=image, causal=false)   # gen 分支, 不�
 h = hidden[:, -L:]                                            # [1, L, 4096]
 img_2d = h.view(1, token_h, token_w, 4096).permute(0,3,1,2)   # [1, 4096, th, tw]
 out = ConvDecoder(img_2d)                                     # [1, 3, H, W]
-x_pred = out.permute(0,2,3,1).view(1, L, 3072)
+x_pred = einsum("b c h p w q -> b h w p q c",
+                out.view(1, 3, token_h, 32, token_w, 32)).view(1, L, 3072)
 v = (x_pred - z) / max(1 - t_i, t_eps)
 ```
+
+⚠️ **两个 `32` 是 `TOKEN_SIDE = PATCH_SIZE * MERGE_SIZE = 32`，不是 `PATCH_SIZE` (16)。**
+每个 token 拥有一个 32×32 的像素块，块内按 `(p, q, c)` 摊平进 3072 维。
+写成 `out.permute(0,2,3,1).view(1, L, 3072)`（等价于按图像整体切 16×16 的
+ViT patch）是**错的**：那样每个 token 只会拿到左上角 16×16 且偏移错位，
+症状是 latent 前 48 个值对、其余全错。
 
 ### 5.1 ConvDecoder
 
@@ -282,7 +289,35 @@ Qwen2 BPE：`vocab.json` + `merges.txt`，`tokenizer_config.json` 给出 pre-tok
 
 **必须与 Oracle 逐 token 一致**，由 `tools/oracle/sensenova_u1/reference/prompt_tokens.json` 固定。
 
-## 7. 覆盖矩阵（交付时逐行填证）
+## 7. 覆盖矩阵（已填证）
 
-见 `tools/oracle/sensenova_u1/validation.md`。维度：Q4_0 / Q6_K / Q8_0 × CPU / Auto / Vulkan ×
-CLI / HTTP，外加性能对标。
+实测记录见 `tools/oracle/sensenova_u1/validation.md`。维度：权重格式 × CPU / Auto / Vulkan × CLI / HTTP。
+
+| 权重 | Load | CPU | GPU auto | GPU vulkan | CLI | HTTP |
+| --- | --- | --- | --- | --- | --- | --- |
+| `Q8_0`（官方发布） | 通过 | **通过 43.83 dB** | **通过 42.31 dB** | **通过 42.31 dB** | 已验证 | 未接线¹ |
+| `Q6_K` | 通过 | 未运行 | 未运行 | 未运行 | 未运行 | 未接线¹ |
+| `Q4_0` | 通过 | 未运行 | 未运行 | 未运行 | 未运行 | 未接线¹ |
+| `F16`（自建转换器） | 通过 | **通过 50.86 dB** | 未运行 | 未运行 | 已验证 | 未接线¹ |
+| `F32`（自建转换器） | 通过 | 通过（latent rel 2.2e-5） | 未运行 | 未运行 | 已验证 | 未接线¹ |
+
+¹ HTTP 未接线：server 的图像后端按权重挑选，本模型未注册到
+`POST /v1/images/generations`（P-JiT / Z-Image / ERNIE-Image 已接）。
+
+**Vulkan 是混合 offload**：只有线性投影上设备（`Weight::from_quantized` 给每个
+linear 包一层 `VulkanKernel`），attention / RoPE / norm / ConvDecoder / 采样留主机。
+本架构没有完整设备路径。
+
+**性能对标**（512×512, 4 步, cfg 4, seed 42, Q8_0, 48 核 + 2×L20 主机）：
+
+| 实现 | 墙钟 | vs oracle |
+| --- | --- | --- |
+| Oracle（torch CPU, f32） | 123.9 s | — |
+| Rust CPU（Q8_0 快路径） | 110.6 s | 43.83 dB |
+| Rust CPU（F16 GGUF） | 397.5 s | 50.86 dB |
+| Rust GPU `--compute auto` | 188.8 s | 42.31 dB |
+| Rust GPU `--compute vulkan` | 273.0 s | 42.31 dB |
+
+GPU 在这台核多的机器上更慢：每次运行约 5000 次**小** GEMM（4 步 × 2 CFG 分支 ×
+42 层 × ~7 个线性 + 两个视觉塔 + ConvDecoder），每次都要付一次 host↔device
+往返，在 48 核主机上比 GEMM 本身还贵。GPU 路径的价值在**核少**的机器。

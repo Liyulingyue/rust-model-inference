@@ -26,6 +26,7 @@ pub fn run_chat_runtime(
     temperature: f32,
     repetition_penalty: f32,
     jinja: &crate::prompt::jinja::Options,
+    thinking: Option<bool>,
 ) -> Result<(), String> {
     let mut jinja = jinja.clone();
     jinja.jinja = true;
@@ -45,7 +46,7 @@ pub fn run_chat_runtime(
             },
         }],
         true,
-        Some(!sophon),
+        Some(thinking.unwrap_or(!sophon)),
     )?;
     if sophon && image.is_some() {
         let marker = options
