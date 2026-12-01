@@ -1197,5 +1197,31 @@
       ]
     },
     "evidence": "entrypoint-results.json: radv_36206_q4_0_image_audio"
+  },
+  "radv_36206_q4_0_image_audio_speech": {
+    "ssh_port": 36206,
+    "artifact_commits": [
+      "82e689557acc1efcbeaa07d00847a029a92b1523",
+      "6bd6e2ef342d3184debfd85dc436c9400e6f1d2e"
+    ],
+    "wall_seconds": {
+      "cpu": {
+        "cli_seconds": 287.97457780900004,
+        "batch_seconds": 285.11585326999193,
+        "stream_seconds": 311.6607235959964
+      },
+      "auto": {
+        "cli_seconds": 79.73040437900636,
+        "batch_seconds": 76.49415142499493,
+        "stream_seconds": 85.3474718320067
+      },
+      "vulkan": {
+        "cli_seconds": 83.74122286400234,
+        "batch_seconds": 76.46701121200749,
+        "stream_seconds": 85.63839622400701
+      }
+    },
+    "timing_scope": "CLI includes loading. HTTP measures the request after startup.",
+    "evidence": "entrypoint-results.json: radv_36206_q4_0_image_audio_speech"
   }
 }

@@ -2849,6 +2849,251 @@
         "pass": false
       }
     },
-    "waveform_gate_pass": false
+    "waveform_gate_pass": false,
+    "native_radv_36206": {
+      "host": "AMD EPYC 9334, native Linux x86_64",
+      "ssh_port": 36206,
+      "gate": {
+        "maximum_relative_rmse": 0.01,
+        "minimum_cosine": 0.9999,
+        "maximum_absolute_error": 0.01
+      },
+      "native_comparison": {
+        "binary_sha256_native": "6f3207df89626fe4cc8334101ab2a363a56f12c8653edb8e4232f5e135cc67f2",
+        "wav_sha256": {
+          "darwin-arm64": "6ad59f2aeec9a9bfd6a564691c83343859386b6d16bc4f61c4dc8f6a88282873",
+          "native-linux-x86_64": "b6d54c679193c764ba9860d9d7af62f7942d6f16347ceb041a82efe2ca1f9773"
+        },
+        "sampled_ids": [
+          6564,
+          4867,
+          295,
+          968,
+          1667,
+          3620,
+          4755,
+          4514,
+          4595,
+          4778,
+          4427,
+          4400,
+          4397,
+          5153,
+          5411,
+          2243,
+          29,
+          31,
+          31
+        ],
+        "pcm_metrics": {
+          "relative_rmse": 0.12348316687993972,
+          "cosine": 0.9923725353028668,
+          "max_abs": 0.04107666015625
+        },
+        "stage_relative_rmse": {
+          "sophon.flow.cond": 0.0,
+          "sophon.flow.mel": 7.555537342622486e-06,
+          "sophon.flow.mu": 0.0,
+          "sophon.flow.velocity.0": 1.8693394178576358e-05,
+          "sophon.hift.f0": 9.738087965640083e-06,
+          "sophon.hift.stage.0": 0.001482573451870094,
+          "sophon.hift.stage.1": 0.05452410763868398,
+          "sophon.hift.waveform": 0.12348079675266503
+        }
+      },
+      "with_and_without_simd": {
+        "native": {
+          "identical_talker_ids": true,
+          "flow.mu": 0.0,
+          "flow.cond": 0.0,
+          "flow.speaker": 2.6930971291496746e-07,
+          "flow.velocity.0": 1.8693394178576358e-05,
+          "flow.mel": 7.555537342622486e-06,
+          "hift.f0": 9.738087965640083e-06,
+          "hift.source": 0.0008533966792728019,
+          "hift.waveform": 0.12348079675266503
+        },
+        "scalar": {
+          "identical_talker_ids": true,
+          "flow.mu": 0.0,
+          "flow.cond": 0.0,
+          "flow.speaker": 0.0,
+          "flow.velocity.0": 9.215737178776114e-06,
+          "flow.mel": 1.3619291450478184e-06,
+          "hift.f0": 1.5017537379516866e-06,
+          "hift.source": 0.0008766512875593315,
+          "hift.waveform": 0.10335597160499803
+        },
+        "arm-scalar-vs-native": {
+          "identical_talker_ids": true,
+          "flow.mu": 1.2045824429457978e-06,
+          "flow.cond": 0.0,
+          "flow.speaker": 2.484630138952505e-07,
+          "flow.velocity.0": 1.855529177983594e-05,
+          "flow.mel": 1.301433179353844e-05,
+          "hift.f0": 6.212250048010354e-06,
+          "hift.source": 0.0011613560610454967,
+          "hift.waveform": 0.0691114650273123
+        },
+        "x86-scalar-vs-native": {
+          "identical_talker_ids": true,
+          "flow.mu": 1.2045824429457978e-06,
+          "flow.cond": 0.0,
+          "flow.speaker": 1.0891333282970229e-07,
+          "flow.velocity.0": 9.317365345740408e-06,
+          "flow.mel": 1.412058200765831e-05,
+          "hift.f0": 9.130791118315749e-06,
+          "hift.source": 0.0008530317301076421,
+          "hift.waveform": 0.09072470663453343
+        }
+      },
+      "pinned_hift_replay": {
+        "native": {
+          "same_input_arm64_relative_rmse": 1.178094792025065e-05,
+          "same_input_x86_64_relative_rmse": 2.847351404326461e-05,
+          "mel_only_relative_rmse": 0.0005480504841630705,
+          "excitation_only_relative_rmse": 0.12359943880869907,
+          "wrapped_f32_phase_cross_arch_relative_rmse": 0.1196188506811607,
+          "wrapped_f64_phase_cross_arch_relative_rmse": 0.11930065449221215
+        },
+        "scalar": {
+          "same_input_arm64_relative_rmse": 2.810736630330636e-05,
+          "same_input_x86_64_relative_rmse": 8.829235324533866e-06,
+          "mel_only_relative_rmse": 0.00010345955739857216,
+          "excitation_only_relative_rmse": 0.10343918204768418,
+          "wrapped_f32_phase_cross_arch_relative_rmse": 0.10337510645135763,
+          "wrapped_f64_phase_cross_arch_relative_rmse": 0.10306651912140989
+        }
+      },
+      "status": "same Talker IDs and same-input HiFT tolerance pass; cross-architecture waveform fails"
+    }
+  },
+  "q8_0_talker_activation_replay_36206": {
+    "ssh_port": 36206,
+    "source_commit": "70bf2f20b9af5cc392f6de0ad308fc31baada17d",
+    "probe_sha256": "e744f7d00eb8284c67431f8802582d679edab4af687a1b3c76bd3e426613ef2b",
+    "probe_purpose": "temporary projection-input trace with an activation trial flag",
+    "weight_sha256": "ec1ffbe7487febf1d28643742624f86d07dac3f45f4f13dd139a15a551e0800b",
+    "text": "你好",
+    "threads": 4,
+    "max_speech_tokens": 18,
+    "first_changed_code": {
+      "0": {
+        "boundary": "diag_gate-0",
+        "rrmse": 1.2883766833737648e-05,
+        "changed_codes": 1,
+        "codes": 7168,
+        "changed_scales": 2,
+        "first_changed": {
+          "row": 2,
+          "column": 530,
+          "rust": 0.2863966226577759,
+          "oracle": 0.28637948632240295,
+          "rust_code": 27,
+          "oracle_code": 26
+        }
+      },
+      "12": {
+        "boundary": "diag_o-1",
+        "rrmse": 0.0012160564291566276,
+        "changed_codes": 43,
+        "codes": 896,
+        "changed_scales": 7,
+        "first_changed": {
+          "row": 0,
+          "column": 9,
+          "rust": -0.02963951975107193,
+          "oracle": -0.029597248882055283,
+          "rust_code": -39,
+          "oracle_code": -38
+        }
+      }
+    },
+    "records": {
+      "baseline": {
+        "activation": "runtime",
+        "rows": 19,
+        "gate": {
+          "maximum_relative_rmse": 0.03,
+          "minimum_cosine": 0.999
+        },
+        "parity_pass": false,
+        "greedy_mismatches": [
+          12
+        ],
+        "max_logits_relative_rmse": 0.013220146221581875,
+        "step_12_ids": {
+          "runtime": 4427,
+          "oracle": 5153
+        },
+        "oracle_result_sha256": "568507a5acc3ea5312f0af6848d8ece54db6901e57587229aae7ebe978e0fdc3"
+      },
+      "trial-cpu": {
+        "activation": "f32",
+        "rows": 19,
+        "gate": {
+          "maximum_relative_rmse": 0.03,
+          "minimum_cosine": 0.999
+        },
+        "parity_pass": true,
+        "greedy_mismatches": [],
+        "max_logits_relative_rmse": 2.0264982749257607e-06,
+        "step_12_ids": {
+          "runtime": 5153,
+          "oracle": 5153
+        },
+        "oracle_result_sha256": "4af5946dc6fd156a723f493ccf05c0b0c5ff03d0f9b5bc14c4394893ebb94add",
+        "pcm16_vs_trial_cpu": {
+          "relative_rmse": 0.0,
+          "cosine": 1.0,
+          "max_abs": 0.0,
+          "pass": true
+        }
+      },
+      "trial-auto": {
+        "activation": "f32",
+        "rows": 19,
+        "gate": {
+          "maximum_relative_rmse": 0.03,
+          "minimum_cosine": 0.999
+        },
+        "parity_pass": true,
+        "greedy_mismatches": [],
+        "max_logits_relative_rmse": 2.0264982749257607e-06,
+        "step_12_ids": {
+          "runtime": 5153,
+          "oracle": 5153
+        },
+        "oracle_result_sha256": "b99783325bbc7a9d4fdb2d58a6a93225527ecf6c66da098f343265eda039f6b6",
+        "pcm16_vs_trial_cpu": {
+          "relative_rmse": 3.631215894757292e-05,
+          "cosine": 0.999999999340726,
+          "max_abs": 3.0517578125e-05,
+          "pass": true
+        }
+      },
+      "trial-vulkan": {
+        "activation": "f32",
+        "rows": 19,
+        "gate": {
+          "maximum_relative_rmse": 0.03,
+          "minimum_cosine": 0.999
+        },
+        "parity_pass": true,
+        "greedy_mismatches": [],
+        "max_logits_relative_rmse": 2.0264982749257607e-06,
+        "step_12_ids": {
+          "runtime": 5153,
+          "oracle": 5153
+        },
+        "oracle_result_sha256": "df4611c363c2b443c81cd5a8fd9a15075d87265be5c48f4878677495129e3ab8",
+        "pcm16_vs_trial_cpu": {
+          "relative_rmse": 3.631215894757292e-05,
+          "cosine": 0.999999999340726,
+          "max_abs": 3.0517578125e-05,
+          "pass": true
+        }
+      }
+    }
   }
 }

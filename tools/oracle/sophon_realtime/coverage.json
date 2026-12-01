@@ -684,6 +684,9 @@
     ["thinker image + audio", "Q6_K", "auto", "F32", "implemented", "not run", "not run", "not run", "validation.md"],
     ["thinker image + audio", "Q6_K", "auto", "F16", "implemented", "not run", "not run", "not run", "validation.md"],
     ["thinker image + audio", "Q6_K", "vulkan", "F32", "unsupported combination; shared resident Vulkan decoder requires F16 KV", "not run", "not run", "not run", "validation.md"],
-    ["thinker image + audio", "Q6_K", "vulkan", "F16", "implemented via shared resident Qwen3-VL decoder; K format eligible with F16 KV", "not run", "not run", "not run", "validation.md"]
+    ["thinker image + audio", "Q6_K", "vulkan", "F16", "implemented via shared resident Qwen3-VL decoder; K format eligible with F16 KV", "not run", "not run", "not run", "validation.md"],
+    ["speech-to-speech", "Q4_0 Thinker/audio, F32 vision, Q8_0 Talker/code2wav", "cpu", "F16 Thinker / F32 Talker", "implemented image and audio input with serial speech", "PASS text and 24 kHz CLI WAV", "PASS text, 24 kHz WAV, and PCM SSE", "PASS cross-policy waveform tolerances", "entrypoint-results.json: radv_36206_q4_0_image_audio_speech"],
+    ["speech-to-speech", "Q4_0 Thinker/audio, F32 vision, Q8_0 Talker/code2wav", "auto", "F16 Thinker / F32 Talker", "implemented image and audio input with serial speech", "PASS text and 24 kHz CLI WAV", "PASS text, 24 kHz WAV, and PCM SSE", "PASS cross-policy waveform tolerances", "entrypoint-results.json: radv_36206_q4_0_image_audio_speech"],
+    ["speech-to-speech", "Q4_0 Thinker/audio, F32 vision, Q8_0 Talker/code2wav", "vulkan", "F16 Thinker / F32 Talker", "implemented image and audio input with serial speech", "PASS text and 24 kHz CLI WAV", "PASS text, 24 kHz WAV, and PCM SSE", "PASS cross-policy waveform tolerances", "entrypoint-results.json: radv_36206_q4_0_image_audio_speech"]
   ]
 }

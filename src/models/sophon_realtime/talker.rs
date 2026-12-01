@@ -232,11 +232,11 @@ impl Talker {
             return Err("invalid Sophon talker text tokenizer".into());
         }
         let text_embedding = static_weight(source.as_ref(), "token_embd.weight", WIDTH, TEXT_VOCAB);
-        let q4 = matches!(
+        let weight_only = matches!(
             source
                 .metadata("sophon_realtime.requested_quant")
                 .and_then(MetaValue::to_string_val),
-            Some("q4_0" | "q4_1")
+            Some("q8_0" | "q4_0" | "q4_1")
         );
         let mut decoder = Qwen3Model {
             config: Qwen3Config {
@@ -278,9 +278,9 @@ impl Talker {
             pool,
             source,
         };
-        // Q4 activation rounding can exceed logit tolerances. The FFN
-        // down projection is the Talker's only K-block-aligned matrix input.
-        if q4 || decoder.layers.iter().any(|layer| layer.w_down.uses_q8_k()) {
+        // Activation rounding can change greedy speech IDs. Only the FFN
+        // down projection has a K-block-aligned input in the Talker.
+        if weight_only || decoder.layers.iter().any(|layer| layer.w_down.uses_q8_k()) {
             decoder.source = Arc::new(super::DecoderSource {
                 source: decoder.source,
                 architecture: None,

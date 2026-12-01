@@ -6922,5 +6922,252 @@
       "fixed-device": 0,
       "logits": 0
     }
+  },
+  "m3_max_video_timestamp_boundary": {
+    "port_or_host": "M3 Max CPU",
+    "cli_sha256": "625e5c8c245ccee846a4ee4398e8a9bfa40bce3caebe31b0679241fccfc8dac7",
+    "video_sha256": "a13aebeb5c986184ff17aba3c6e04db3fba2156ec92f775f2c05f8528baa629a",
+    "sample": "What color is the video? Answer with one word.",
+    "text": "red",
+    "grids": [
+      64,
+      64
+    ],
+    "reference_scope": "pinned template and HF processor timestamps with the observed grid sizes",
+    "metadata_fps": 2,
+    "reference_time_markers": [
+      "<0.2 seconds>",
+      "<1.2 seconds>"
+    ],
+    "first_prompt_difference": {
+      "index": 3,
+      "runtime_id": 151652,
+      "reference_id": 27
+    },
+    "runtime_prompt_tokens": 151,
+    "timestamp_expanded_prompt_tokens": 163,
+    "source_commit": "9a31e99d305d7ec6d3073c2bf86cfc8e1adb0158",
+    "status": "CLI video executes; prompt alignment fails before the first vision span"
+  },
+  "radv_36206_q4_0_image_audio_speech": {
+    "ssh_port": 36206,
+    "source_commit": "82e689557acc1efcbeaa07d00847a029a92b1523",
+    "server_source_commit": "6bd6e2ef342d3184debfd85dc436c9400e6f1d2e",
+    "fixture_sha256": {
+      "bin/rust-model-inference": "7497927c04bf9abe99952814730e45ef5b8b9c5eb8bb626cc0b1a1f34d0e0c2d",
+      "bin/rust-model-server": "afc49f1c9b82eae8091000ae14bb6b664c96a70e3a4926ceac3ad5fc11cbe8c3",
+      "../bootstrap/candidate-image/red.png": "1349b0f07a16e6747ef1ee93a9c784646ea3c54ca70e319b9d7a137bdafb3c23",
+      "../audio-q4/hello.wav": "2616a355f60ccffd83a4da189e6c74876b401def54974a76d2a49b23dd9f9ae3",
+      "verify_entrypoints.py": "6339ca9600b5499e899b593bce349e6931a7107987a7eb51a866b574d714482c"
+    },
+    "speech_weights_sha256": {
+      "talker_sha256": "ec1ffbe7487febf1d28643742624f86d07dac3f45f4f13dd139a15a551e0800b",
+      "code2wav_sha256": "087552e26a30a00f3f86f9c983c8acda653231c45ff46b02070b405eb31d7e90"
+    },
+    "weights": "Q4_0 Thinker/audio + F32 vision + Q8_0 Talker/code2wav",
+    "kv": "F16 Thinker / F32 Talker",
+    "voice": "brand_zh",
+    "threads": 4,
+    "temperature": 0,
+    "seed": 0,
+    "prompt": "<|vision_start|><|image_pad|><|vision_end|>\n<|audio|>\nWhat color is the image? Answer with one word.",
+    "job_exits": {
+      "cpu": 0,
+      "device": 0
+    },
+    "policies": {
+      "cpu": {
+        "policy": "cpu",
+        "cli_text": "red",
+        "cli_samples": 12480,
+        "cli_seconds": 287.97457780900004,
+        "batch_seconds": 285.11585326999193,
+        "stream_seconds": 311.6607235959964,
+        "batch": {
+          "text": "red",
+          "token_ids": [
+            1151
+          ],
+          "speech_tokens": 13,
+          "samples": 12480
+        },
+        "stream": {
+          "text": "red",
+          "token_ids": [
+            1151
+          ],
+          "speech_tokens": 13,
+          "samples": 12480
+        },
+        "stream_text_chunks": 1,
+        "stream_audio_chunks": 2,
+        "batch_pcm_vs_cli": {
+          "max_abs": 0.0,
+          "rmse": 0.0,
+          "relative_rmse": 0.0,
+          "cosine": 1.0,
+          "gate": {
+            "maximum_relative_rmse": 0.01,
+            "minimum_cosine": 0.9999,
+            "maximum_absolute_error": 0.01
+          },
+          "pass": true
+        },
+        "cli_device_calls": {},
+        "http_device_calls": {},
+        "batch_pcm_vs_cpu": {
+          "relative_rmse": 0.0,
+          "cosine": 1.0,
+          "max_abs": 0.0,
+          "pass": true
+        },
+        "sse_pcm_vs_cpu": {
+          "relative_rmse": 0.0,
+          "cosine": 1.0,
+          "max_abs": 0.0,
+          "pass": true
+        }
+      },
+      "auto": {
+        "policy": "auto",
+        "cli_text": "red",
+        "cli_samples": 12480,
+        "cli_seconds": 79.73040437900636,
+        "batch_seconds": 76.49415142499493,
+        "stream_seconds": 85.3474718320067,
+        "batch": {
+          "text": "red",
+          "token_ids": [
+            1151
+          ],
+          "speech_tokens": 13,
+          "samples": 12480
+        },
+        "stream": {
+          "text": "red",
+          "token_ids": [
+            1151
+          ],
+          "speech_tokens": 13,
+          "samples": 12480
+        },
+        "stream_text_chunks": 1,
+        "stream_audio_chunks": 2,
+        "batch_pcm_vs_cli": {
+          "max_abs": 0.0,
+          "rmse": 0.0,
+          "relative_rmse": 0.0,
+          "cosine": 1.0,
+          "gate": {
+            "maximum_relative_rmse": 0.01,
+            "minimum_cosine": 0.9999,
+            "maximum_absolute_error": 0.01
+          },
+          "pass": true
+        },
+        "cli_device_calls": {
+          "sophon_frontend": 1,
+          "sophon_projection": 817,
+          "sophon_attention": 106,
+          "resident_decoder": 3,
+          "host_linear": 24,
+          "sophon_convolution": 95,
+          "sophon_hift_stft": 1,
+          "sophon_hift_istft": 1
+        },
+        "http_device_calls": {
+          "sophon_frontend": 2,
+          "sophon_projection": 2273,
+          "sophon_attention": 1708,
+          "resident_decoder": 6,
+          "host_linear": 48,
+          "sophon_convolution": 285,
+          "sophon_hift_stft": 3,
+          "sophon_hift_istft": 3
+        },
+        "batch_pcm_vs_cpu": {
+          "relative_rmse": 1.7554798055478637e-05,
+          "cosine": 0.9999999998459832,
+          "max_abs": 3.0517578125e-05,
+          "pass": true
+        },
+        "sse_pcm_vs_cpu": {
+          "relative_rmse": 3.226564909885933e-05,
+          "cosine": 0.999999999479514,
+          "max_abs": 3.0517578125e-05,
+          "pass": true
+        }
+      },
+      "vulkan": {
+        "policy": "vulkan",
+        "cli_text": "red",
+        "cli_samples": 12480,
+        "cli_seconds": 83.74122286400234,
+        "batch_seconds": 76.46701121200749,
+        "stream_seconds": 85.63839622400701,
+        "batch": {
+          "text": "red",
+          "token_ids": [
+            1151
+          ],
+          "speech_tokens": 13,
+          "samples": 12480
+        },
+        "stream": {
+          "text": "red",
+          "token_ids": [
+            1151
+          ],
+          "speech_tokens": 13,
+          "samples": 12480
+        },
+        "stream_text_chunks": 1,
+        "stream_audio_chunks": 2,
+        "batch_pcm_vs_cli": {
+          "max_abs": 0.0,
+          "rmse": 0.0,
+          "relative_rmse": 0.0,
+          "cosine": 1.0,
+          "gate": {
+            "maximum_relative_rmse": 0.01,
+            "minimum_cosine": 0.9999,
+            "maximum_absolute_error": 0.01
+          },
+          "pass": true
+        },
+        "cli_device_calls": {
+          "sophon_frontend": 1,
+          "sophon_projection": 817,
+          "sophon_attention": 106,
+          "resident_decoder": 3,
+          "host_linear": 1440,
+          "sophon_convolution": 95,
+          "sophon_hift_stft": 1,
+          "sophon_hift_istft": 1
+        },
+        "http_device_calls": {
+          "sophon_frontend": 2,
+          "sophon_projection": 2273,
+          "sophon_attention": 1708,
+          "resident_decoder": 6,
+          "host_linear": 2880,
+          "sophon_convolution": 285,
+          "sophon_hift_stft": 3,
+          "sophon_hift_istft": 3
+        },
+        "batch_pcm_vs_cpu": {
+          "relative_rmse": 1.7554798055478637e-05,
+          "cosine": 0.9999999998459832,
+          "max_abs": 3.0517578125e-05,
+          "pass": true
+        },
+        "sse_pcm_vs_cpu": {
+          "relative_rmse": 3.226564909885933e-05,
+          "cosine": 0.999999999479514,
+          "max_abs": 3.0517578125e-05,
+          "pass": true
+        }
+      }
+    }
   }
 }
