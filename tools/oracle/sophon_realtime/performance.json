@@ -779,5 +779,25 @@
     },
     "scope": "CLI including model setup on a shared host. Measured F32 device waveforms exceeded the numerical gate on this build.",
     "evidence": "vulkan-repair-results.json: radv_32519"
+  },
+  "radv_35709_speech": {
+    "source_commit": "2ac7b6276d1df003bf9dba9a9ca4a037e9eb1103",
+    "host": "AMD EPYC 9334 / RADV NAVI31, Mesa 25.2.8",
+    "profile": "release-fast with vulkan and parity-trace, LTO and debug info disabled",
+    "wall_seconds": {
+      "F32": {
+        "cpu": 37.659,
+        "vulkan": 19.084,
+        "auto": 14.306
+      },
+      "Q8_0": {
+        "cpu": 39.806,
+        "vulkan": 12.491,
+        "auto": 12.135,
+        "vulkan-repeat": 12.355
+      }
+    },
+    "scope": "CLI wall time includes model setup on the shared host, using four inference threads and the same 18-speech-token limit under all three compute policies.",
+    "evidence": "vulkan-repair-results.json: radv_35709"
   }
 }

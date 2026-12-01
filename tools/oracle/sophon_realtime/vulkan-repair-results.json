@@ -1974,5 +1974,645 @@
     },
     "pending": "On port 32519 the final F32 shader replay and the Thinker results are uncollected after SSH began returning Connection refused.",
     "local_receipts": "target/sophon-32519/receipts"
+  },
+  "radv_35709": {
+    "source_commit": "2ac7b6276d1df003bf9dba9a9ca4a037e9eb1103",
+    "host": "AMD EPYC 9334 / RADV NAVI31, Mesa 25.2.8",
+    "port": 35709,
+    "profile": "release-fast with vulkan and parity-trace, LTO and debug info disabled",
+    "binaries_sha256": {
+      "rust-model-inference": "b5c7e8b04c09fc0b27383aab3a00665a911216179a49dc39e0cb62f0df61d7f7",
+      "rust-model-server": "ed18eefa19f77f6661040711ca059a021ad2a82b626f1f0bceabd2dd8270f6d7",
+      "sophon_logits_probe": "eb12c428b65743a79996bb41ca212c54075f3045548c784fe3ab521849d22bc3"
+    },
+    "shader_sha256": "17042ac3a1d9c95cec89b399e732f8d04b7ac6fd2732af8126e140b984477dc3",
+    "modelscope": {
+      "revision": "990d6a74bbf15c1765a6f7736fa839f423fd5b59",
+      "verified_files": 57,
+      "verified_bytes": 40332620227,
+      "receipt_sha256": "08c299bb9e518d5520cf63c0c0c7126773992df94c3dbb7fc428ea10e9d7a4e5",
+      "transport": "download and verification on the Linux host"
+    },
+    "request": {
+      "text": "你好。",
+      "voice": "brand_zh",
+      "seed": 0,
+      "temperature": 0,
+      "max_tokens": 18,
+      "threads": 4,
+      "speech_tokens": 18,
+      "samples": 17280,
+      "terminated": false
+    },
+    "radv_tests_passed": [
+      "vulkan_attention_preserves_exponential_near_midpoint",
+      "packed_flow_projection_retains_the_rounding_residual",
+      "vulkan_flow_attention_preserves_complete_current_chunk_and_left_context"
+    ],
+    "formats": {
+      "F32": {
+        "weights": {
+          "talker-F32.gguf": "80a0fa26620fab97caa2364e0d54b1742d0d60949ff709553c57d22c9d30b902",
+          "flow-F32.gguf": "affddddc464b0c8762d1e6ca8dbfb1edddf901a02b504f3c8ebbbd9fcf7fe819",
+          "hift-F32.gguf": "4f2c4c31db22e3f3c6db972038897351e1ceb38522b4a18d5b5e5da1277fb784",
+          "code2wav-F32.gguf": "0739a5db05b8ade997aec8388442eb53ef53608b92cba5b060035ea1199e2a96"
+        },
+        "cli": {
+          "cpu": {
+            "sha256": "b6d54c679193c764ba9860d9d7af62f7942d6f16347ceb041a82efe2ca1f9773",
+            "wall_seconds": 37.659,
+            "samples": 17280,
+            "device_component_events": 0
+          },
+          "vulkan": {
+            "sha256": "ccec35f8558d2988ff81ccd4b2f92d91ed7b8704a48c614a749ab986e67f1854",
+            "wall_seconds": 19.084,
+            "samples": 17280,
+            "device_component_events": 824,
+            "same_talker_ids": true,
+            "cpu_pcm16": {
+              "max_abs": 3.0517578125e-05,
+              "rmse": 1.557343637328579e-06,
+              "relative_rmse": 5.246585400899025e-05,
+              "cosine": 0.9999999986237084,
+              "pass": true
+            }
+          },
+          "auto": {
+            "sha256": "ccec35f8558d2988ff81ccd4b2f92d91ed7b8704a48c614a749ab986e67f1854",
+            "wall_seconds": 14.306,
+            "samples": 17280,
+            "device_component_events": 824,
+            "same_talker_ids": true,
+            "cpu_pcm16": {
+              "max_abs": 3.0517578125e-05,
+              "rmse": 1.557343637328579e-06,
+              "relative_rmse": 5.246585400899025e-05,
+              "cosine": 0.9999999986237084,
+              "pass": true
+            }
+          }
+        },
+        "http": {
+          "cpu": {
+            "samples": 17280,
+            "device_projections": 0,
+            "requests": {
+              "wav": {
+                "status": 200,
+                "wall_seconds": 31.479366724030115,
+                "cli_pcm16": {
+                  "max_abs": 0.0,
+                  "rmse": 0.0,
+                  "relative_rmse": 0.0,
+                  "cosine": 0.9999999999999999,
+                  "gate": {
+                    "maximum_relative_rmse": 0.01,
+                    "minimum_cosine": 0.9999,
+                    "maximum_absolute_error": 0.01
+                  },
+                  "pass": true
+                }
+              },
+              "pcm": {
+                "status": 200,
+                "wall_seconds": 31.283182289043907,
+                "cli_pcm16": {
+                  "max_abs": 0.0,
+                  "rmse": 0.0,
+                  "relative_rmse": 0.0,
+                  "cosine": 0.9999999999999999,
+                  "gate": {
+                    "maximum_relative_rmse": 0.01,
+                    "minimum_cosine": 0.9999,
+                    "maximum_absolute_error": 0.01
+                  },
+                  "pass": true
+                }
+              },
+              "sse": {
+                "status": 200,
+                "wall_seconds": 42.38357200403698,
+                "chunks": 2,
+                "speech_tokens": 18,
+                "samples": 17280,
+                "terminated": false,
+                "cancelled": false
+              }
+            }
+          },
+          "vulkan": {
+            "samples": 17280,
+            "device_projections": 2556,
+            "requests": {
+              "wav": {
+                "status": 200,
+                "wall_seconds": 13.379203757969663,
+                "cli_pcm16": {
+                  "max_abs": 0.0,
+                  "rmse": 0.0,
+                  "relative_rmse": 0.0,
+                  "cosine": 1.0000000000000002,
+                  "gate": {
+                    "maximum_relative_rmse": 0.01,
+                    "minimum_cosine": 0.9999,
+                    "maximum_absolute_error": 0.01
+                  },
+                  "pass": true
+                },
+                "cpu_pcm16": {
+                  "max_abs": 3.0517578125e-05,
+                  "rmse": 1.557343637328579e-06,
+                  "relative_rmse": 5.246585400899025e-05,
+                  "cosine": 0.9999999986237084,
+                  "gate": {
+                    "maximum_relative_rmse": 0.01,
+                    "minimum_cosine": 0.9999,
+                    "maximum_absolute_error": 0.01
+                  },
+                  "pass": true
+                }
+              },
+              "pcm": {
+                "status": 200,
+                "wall_seconds": 13.435323411016725,
+                "cli_pcm16": {
+                  "max_abs": 0.0,
+                  "rmse": 0.0,
+                  "relative_rmse": 0.0,
+                  "cosine": 1.0000000000000002,
+                  "gate": {
+                    "maximum_relative_rmse": 0.01,
+                    "minimum_cosine": 0.9999,
+                    "maximum_absolute_error": 0.01
+                  },
+                  "pass": true
+                }
+              },
+              "sse": {
+                "status": 200,
+                "wall_seconds": 22.10882467601914,
+                "chunks": 2,
+                "speech_tokens": 18,
+                "samples": 17280,
+                "terminated": false,
+                "cancelled": false,
+                "cpu_pcm16": {
+                  "max_abs": 3.0517578125e-05,
+                  "rmse": 1.871694112635262e-06,
+                  "relative_rmse": 6.135136382390117e-05,
+                  "cosine": 0.9999999981180072,
+                  "gate": {
+                    "maximum_relative_rmse": 0.01,
+                    "minimum_cosine": 0.9999,
+                    "maximum_absolute_error": 0.01
+                  },
+                  "pass": true
+                }
+              }
+            }
+          },
+          "auto": {
+            "samples": 17280,
+            "device_projections": 2556,
+            "requests": {
+              "wav": {
+                "status": 200,
+                "wall_seconds": 12.196876996953506,
+                "cli_pcm16": {
+                  "max_abs": 0.0,
+                  "rmse": 0.0,
+                  "relative_rmse": 0.0,
+                  "cosine": 1.0000000000000002,
+                  "gate": {
+                    "maximum_relative_rmse": 0.01,
+                    "minimum_cosine": 0.9999,
+                    "maximum_absolute_error": 0.01
+                  },
+                  "pass": true
+                },
+                "cpu_pcm16": {
+                  "max_abs": 3.0517578125e-05,
+                  "rmse": 1.557343637328579e-06,
+                  "relative_rmse": 5.246585400899025e-05,
+                  "cosine": 0.9999999986237084,
+                  "gate": {
+                    "maximum_relative_rmse": 0.01,
+                    "minimum_cosine": 0.9999,
+                    "maximum_absolute_error": 0.01
+                  },
+                  "pass": true
+                }
+              },
+              "pcm": {
+                "status": 200,
+                "wall_seconds": 12.478198545053601,
+                "cli_pcm16": {
+                  "max_abs": 0.0,
+                  "rmse": 0.0,
+                  "relative_rmse": 0.0,
+                  "cosine": 1.0000000000000002,
+                  "gate": {
+                    "maximum_relative_rmse": 0.01,
+                    "minimum_cosine": 0.9999,
+                    "maximum_absolute_error": 0.01
+                  },
+                  "pass": true
+                }
+              },
+              "sse": {
+                "status": 200,
+                "wall_seconds": 22.294981027022004,
+                "chunks": 2,
+                "speech_tokens": 18,
+                "samples": 17280,
+                "terminated": false,
+                "cancelled": false,
+                "cpu_pcm16": {
+                  "max_abs": 3.0517578125e-05,
+                  "rmse": 1.871694112635262e-06,
+                  "relative_rmse": 6.135136382390117e-05,
+                  "cosine": 0.9999999981180072,
+                  "gate": {
+                    "maximum_relative_rmse": 0.01,
+                    "minimum_cosine": 0.9999,
+                    "maximum_absolute_error": 0.01
+                  },
+                  "pass": true
+                }
+              }
+            }
+          }
+        },
+        "talker": {
+          "cpu": {
+            "reference_source_pins": {
+              "talker_tag.py": "3e223da391de4dde0267acdd854b8c0943bb0e872127c01ab79808a930bdf81a",
+              "proc.py": "0492a716cf48f7ccabb6ec14f4ca8b00fe330de3d41b9092483faa652a134cd1"
+            },
+            "torch": "2.10.0+rocm7.2.4.git3d3aa833",
+            "transformers": "4.57.6",
+            "activation": "f32",
+            "gguf_sha256": "80a0fa26620fab97caa2364e0d54b1742d0d60949ff709553c57d22c9d30b902",
+            "logit_rows": 19,
+            "greedy_matches": 19,
+            "worst_logit_relative_rmse": 1.602638856737614e-06,
+            "minimum_logit_cosine": 0.999999999999042,
+            "gate": {
+              "maximum_relative_rmse": 0.001,
+              "minimum_cosine": 0.999999
+            },
+            "result_sha256": "f0c42392a2db1ead7fb79959f869ebd7f586554ac7c4c637a4998706bf63931e"
+          },
+          "vulkan": {
+            "reference_source_pins": {
+              "talker_tag.py": "3e223da391de4dde0267acdd854b8c0943bb0e872127c01ab79808a930bdf81a",
+              "proc.py": "0492a716cf48f7ccabb6ec14f4ca8b00fe330de3d41b9092483faa652a134cd1"
+            },
+            "torch": "2.10.0+rocm7.2.4.git3d3aa833",
+            "transformers": "4.57.6",
+            "activation": "f32",
+            "gguf_sha256": "80a0fa26620fab97caa2364e0d54b1742d0d60949ff709553c57d22c9d30b902",
+            "logit_rows": 19,
+            "greedy_matches": 19,
+            "worst_logit_relative_rmse": 1.8709742373900032e-06,
+            "minimum_logit_cosine": 0.9999999999985678,
+            "gate": {
+              "maximum_relative_rmse": 0.001,
+              "minimum_cosine": 0.999999
+            },
+            "result_sha256": "3d0bfec903f7bf41719feeb06a10220975931fb318e1fdcd56a5f3e35b1db7e6"
+          },
+          "auto": {
+            "reference_source_pins": {
+              "talker_tag.py": "3e223da391de4dde0267acdd854b8c0943bb0e872127c01ab79808a930bdf81a",
+              "proc.py": "0492a716cf48f7ccabb6ec14f4ca8b00fe330de3d41b9092483faa652a134cd1"
+            },
+            "torch": "2.10.0+rocm7.2.4.git3d3aa833",
+            "transformers": "4.57.6",
+            "activation": "f32",
+            "gguf_sha256": "80a0fa26620fab97caa2364e0d54b1742d0d60949ff709553c57d22c9d30b902",
+            "logit_rows": 19,
+            "greedy_matches": 19,
+            "worst_logit_relative_rmse": 1.349179529919e-06,
+            "minimum_logit_cosine": 0.999999999999206,
+            "gate": {
+              "maximum_relative_rmse": 0.001,
+              "minimum_cosine": 0.999999
+            },
+            "result_sha256": "d63c0461be5b424357858f64de2b13d39bb32ac523d5fca51f73d68bf5a71e43"
+          }
+        }
+      },
+      "Q8_0": {
+        "weights": {
+          "talker-Q8_0.gguf": "ec1ffbe7487febf1d28643742624f86d07dac3f45f4f13dd139a15a551e0800b",
+          "flow-Q8_0.gguf": "6e49d60b551f22b4ef9de8115e25cf1963f6e73929b34f23ba4f5774ec79b113",
+          "hift-Q8_0.gguf": "a099dc36e05cb27ec7dfdd0c1639de0205ae9807e3f9deef9c5e1a37f40b3ee3",
+          "code2wav-Q8_0.gguf": "087552e26a30a00f3f86f9c983c8acda653231c45ff46b02070b405eb31d7e90"
+        },
+        "cli": {
+          "cpu": {
+            "sha256": "ab83bd539f870f185f17e9a55ea3b07d6a7ba0bb6e7fe80524bba5942b4f84c3",
+            "wall_seconds": 39.806,
+            "samples": 17280,
+            "device_component_events": 0
+          },
+          "vulkan": {
+            "sha256": "1ad7030413839889c15095e59b585ac1d8160688bc65a3b68cc83582f0527268",
+            "wall_seconds": 12.491,
+            "samples": 17280,
+            "device_component_events": 824,
+            "same_talker_ids": true,
+            "cpu_pcm16": {
+              "max_abs": 3.0517578125e-05,
+              "rmse": 1.063868238492426e-06,
+              "relative_rmse": 3.582761668737989e-05,
+              "cosine": 0.9999999993583003,
+              "pass": true
+            }
+          },
+          "auto": {
+            "sha256": "1ad7030413839889c15095e59b585ac1d8160688bc65a3b68cc83582f0527268",
+            "wall_seconds": 12.135,
+            "samples": 17280,
+            "device_component_events": 824,
+            "same_talker_ids": true,
+            "cpu_pcm16": {
+              "max_abs": 3.0517578125e-05,
+              "rmse": 1.063868238492426e-06,
+              "relative_rmse": 3.582761668737989e-05,
+              "cosine": 0.9999999993583003,
+              "pass": true
+            }
+          },
+          "vulkan-repeat": {
+            "sha256": "1ad7030413839889c15095e59b585ac1d8160688bc65a3b68cc83582f0527268",
+            "wall_seconds": 12.355,
+            "samples": 17280,
+            "device_component_events": 824,
+            "same_talker_ids": true,
+            "cpu_pcm16": {
+              "max_abs": 3.0517578125e-05,
+              "rmse": 1.063868238492426e-06,
+              "relative_rmse": 3.582761668737989e-05,
+              "cosine": 0.9999999993583003,
+              "pass": true
+            }
+          }
+        },
+        "http": {
+          "cpu": {
+            "samples": 17280,
+            "device_projections": 0,
+            "requests": {
+              "wav": {
+                "status": 200,
+                "wall_seconds": 37.255898381001316,
+                "cli_pcm16": {
+                  "max_abs": 0.0,
+                  "rmse": 0.0,
+                  "relative_rmse": 0.0,
+                  "cosine": 1.0000000000000002,
+                  "gate": {
+                    "maximum_relative_rmse": 0.01,
+                    "minimum_cosine": 0.9999,
+                    "maximum_absolute_error": 0.01
+                  },
+                  "pass": true
+                }
+              },
+              "pcm": {
+                "status": 200,
+                "wall_seconds": 36.12099892797414,
+                "cli_pcm16": {
+                  "max_abs": 0.0,
+                  "rmse": 0.0,
+                  "relative_rmse": 0.0,
+                  "cosine": 1.0000000000000002,
+                  "gate": {
+                    "maximum_relative_rmse": 0.01,
+                    "minimum_cosine": 0.9999,
+                    "maximum_absolute_error": 0.01
+                  },
+                  "pass": true
+                }
+              },
+              "sse": {
+                "status": 200,
+                "wall_seconds": 51.48057980602607,
+                "chunks": 2,
+                "speech_tokens": 18,
+                "samples": 17280,
+                "terminated": false,
+                "cancelled": false
+              }
+            }
+          },
+          "vulkan": {
+            "samples": 17280,
+            "device_projections": 2556,
+            "requests": {
+              "wav": {
+                "status": 200,
+                "wall_seconds": 12.136773292033467,
+                "cli_pcm16": {
+                  "max_abs": 0.0,
+                  "rmse": 0.0,
+                  "relative_rmse": 0.0,
+                  "cosine": 1.0,
+                  "gate": {
+                    "maximum_relative_rmse": 0.01,
+                    "minimum_cosine": 0.9999,
+                    "maximum_absolute_error": 0.01
+                  },
+                  "pass": true
+                },
+                "cpu_pcm16": {
+                  "max_abs": 3.0517578125e-05,
+                  "rmse": 1.063868238492426e-06,
+                  "relative_rmse": 3.582761668737989e-05,
+                  "cosine": 0.9999999993583003,
+                  "gate": {
+                    "maximum_relative_rmse": 0.01,
+                    "minimum_cosine": 0.9999,
+                    "maximum_absolute_error": 0.01
+                  },
+                  "pass": true
+                }
+              },
+              "pcm": {
+                "status": 200,
+                "wall_seconds": 12.28877638198901,
+                "cli_pcm16": {
+                  "max_abs": 0.0,
+                  "rmse": 0.0,
+                  "relative_rmse": 0.0,
+                  "cosine": 1.0,
+                  "gate": {
+                    "maximum_relative_rmse": 0.01,
+                    "minimum_cosine": 0.9999,
+                    "maximum_absolute_error": 0.01
+                  },
+                  "pass": true
+                }
+              },
+              "sse": {
+                "status": 200,
+                "wall_seconds": 24.505593470996246,
+                "chunks": 2,
+                "speech_tokens": 18,
+                "samples": 17280,
+                "terminated": false,
+                "cancelled": false,
+                "cpu_pcm16": {
+                  "max_abs": 3.0517578125e-05,
+                  "rmse": 1.3336294150926609e-06,
+                  "relative_rmse": 4.372448222536797e-05,
+                  "cosine": 0.9999999990440855,
+                  "gate": {
+                    "maximum_relative_rmse": 0.01,
+                    "minimum_cosine": 0.9999,
+                    "maximum_absolute_error": 0.01
+                  },
+                  "pass": true
+                }
+              }
+            }
+          },
+          "auto": {
+            "samples": 17280,
+            "device_projections": 2556,
+            "requests": {
+              "wav": {
+                "status": 200,
+                "wall_seconds": 12.194462847954128,
+                "cli_pcm16": {
+                  "max_abs": 0.0,
+                  "rmse": 0.0,
+                  "relative_rmse": 0.0,
+                  "cosine": 1.0,
+                  "gate": {
+                    "maximum_relative_rmse": 0.01,
+                    "minimum_cosine": 0.9999,
+                    "maximum_absolute_error": 0.01
+                  },
+                  "pass": true
+                },
+                "cpu_pcm16": {
+                  "max_abs": 3.0517578125e-05,
+                  "rmse": 1.063868238492426e-06,
+                  "relative_rmse": 3.582761668737989e-05,
+                  "cosine": 0.9999999993583003,
+                  "gate": {
+                    "maximum_relative_rmse": 0.01,
+                    "minimum_cosine": 0.9999,
+                    "maximum_absolute_error": 0.01
+                  },
+                  "pass": true
+                }
+              },
+              "pcm": {
+                "status": 200,
+                "wall_seconds": 12.077429694996681,
+                "cli_pcm16": {
+                  "max_abs": 0.0,
+                  "rmse": 0.0,
+                  "relative_rmse": 0.0,
+                  "cosine": 1.0,
+                  "gate": {
+                    "maximum_relative_rmse": 0.01,
+                    "minimum_cosine": 0.9999,
+                    "maximum_absolute_error": 0.01
+                  },
+                  "pass": true
+                }
+              },
+              "sse": {
+                "status": 200,
+                "wall_seconds": 23.282749925972894,
+                "chunks": 2,
+                "speech_tokens": 18,
+                "samples": 17280,
+                "terminated": false,
+                "cancelled": false,
+                "cpu_pcm16": {
+                  "max_abs": 3.0517578125e-05,
+                  "rmse": 1.3336294150926609e-06,
+                  "relative_rmse": 4.372448222536797e-05,
+                  "cosine": 0.9999999990440855,
+                  "gate": {
+                    "maximum_relative_rmse": 0.01,
+                    "minimum_cosine": 0.9999,
+                    "maximum_absolute_error": 0.01
+                  },
+                  "pass": true
+                }
+              }
+            }
+          }
+        },
+        "talker": {
+          "cpu": {
+            "reference_source_pins": {
+              "talker_tag.py": "3e223da391de4dde0267acdd854b8c0943bb0e872127c01ab79808a930bdf81a",
+              "proc.py": "0492a716cf48f7ccabb6ec14f4ca8b00fe330de3d41b9092483faa652a134cd1"
+            },
+            "torch": "2.10.0+rocm7.2.4.git3d3aa833",
+            "transformers": "4.57.6",
+            "activation": "runtime",
+            "gguf_sha256": "ec1ffbe7487febf1d28643742624f86d07dac3f45f4f13dd139a15a551e0800b",
+            "logit_rows": 19,
+            "greedy_matches": 19,
+            "worst_logit_relative_rmse": 0.019070348064624508,
+            "minimum_logit_cosine": 0.9998206457015478,
+            "gate": {
+              "maximum_relative_rmse": 0.03,
+              "minimum_cosine": 0.999
+            },
+            "result_sha256": "6d3022e0fae97116dc9259d997e7f9ae755774abefa3fcf1263a4f4b1037cdb0"
+          },
+          "vulkan": {
+            "reference_source_pins": {
+              "talker_tag.py": "3e223da391de4dde0267acdd854b8c0943bb0e872127c01ab79808a930bdf81a",
+              "proc.py": "0492a716cf48f7ccabb6ec14f4ca8b00fe330de3d41b9092483faa652a134cd1"
+            },
+            "torch": "2.10.0+rocm7.2.4.git3d3aa833",
+            "transformers": "4.57.6",
+            "activation": "runtime",
+            "gguf_sha256": "ec1ffbe7487febf1d28643742624f86d07dac3f45f4f13dd139a15a551e0800b",
+            "logit_rows": 19,
+            "greedy_matches": 19,
+            "worst_logit_relative_rmse": 0.019070348064624508,
+            "minimum_logit_cosine": 0.9998206457015478,
+            "gate": {
+              "maximum_relative_rmse": 0.03,
+              "minimum_cosine": 0.999
+            },
+            "result_sha256": "f94c43ee2b52d743ea2ca6b87ee7fde372c2c95282b6157c2ab5c3caf9ac506b"
+          },
+          "auto": {
+            "reference_source_pins": {
+              "talker_tag.py": "3e223da391de4dde0267acdd854b8c0943bb0e872127c01ab79808a930bdf81a",
+              "proc.py": "0492a716cf48f7ccabb6ec14f4ca8b00fe330de3d41b9092483faa652a134cd1"
+            },
+            "torch": "2.10.0+rocm7.2.4.git3d3aa833",
+            "transformers": "4.57.6",
+            "activation": "runtime",
+            "gguf_sha256": "ec1ffbe7487febf1d28643742624f86d07dac3f45f4f13dd139a15a551e0800b",
+            "logit_rows": 19,
+            "greedy_matches": 19,
+            "worst_logit_relative_rmse": 0.019070348064624508,
+            "minimum_logit_cosine": 0.9998206457015478,
+            "gate": {
+              "maximum_relative_rmse": 0.03,
+              "minimum_cosine": 0.999
+            },
+            "result_sha256": "4283077fe0e6860e2b248bc0973b79b11ad500e11d44e88a7b7e22f03e8256ea"
+          }
+        }
+      }
+    },
+    "scope": "Short tagged-TTS fixture comparing CPU and Vulkan output against the original waveform gate. Same-GGUF independent Talker comparisons cover logits and greedy IDs."
   }
 }

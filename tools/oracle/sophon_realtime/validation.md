@@ -457,3 +457,18 @@ The F32 CLI produces the same Talker IDs across the three policies. Its device w
 The existing attention midpoint test reproduced on RADV with rRMSE `0.295301`. A reduced Vulkan shader evaluates `exp(-1.0149801969528198)` as `0.3624095916748047`. The last fused range-reduction operation drops the low ln(2) correction. Keeping the multiply and subtract separate in the higher-order Sophon shader gives `0.3624096214771271`, the F64 reference rounded to F32, and restores the expected attention value in that probe. The updated shader rebuilds with the CI toolchain. Port 32519 returned `Connection refused` before the full speech replay on the corrected RADV shader and the Thinker results could be collected. [Numerical and build details](vulkan-repair-results.json)
 
 The corrected shader passes six targeted tests on MoltenVK. The F32 and Q4_1 short CLI cases each match all 19 Talker IDs across CPU and strict Vulkan. PCM16 rRMSE is `4.62491e-5` for F32 and `3.11046e-5` for Q4_1. The library suite has 2,071 passes and the same nine failed names as the previous branch. [Local results](vulkan-repair-results.json)
+
+### 2026-12-01 Corrected RADV speech on port 35709
+
+An EPYC 9334 with RADV NAVI31 and Mesa 25.2.8 runs commit `2ac7b6276`. Linux downloads and verifies the same 57 pinned ModelScope files (40,332,620,227 bytes). F32 and Q8_0 retain their respective CPU WAV hashes from port 32519. The corrected shader passes all three RADV regression tests for the attention midpoint, packed projection and chunk attention.
+
+The CLI and HTTP WAV, PCM and SSE runs use `你好。`, `brand_zh`, seed 0, greedy, four threads and an 18-speech-token limit. Each returns 17,280 samples at 24 kHz. Auto and strict Vulkan record 824 device component calls per CLI run. Each HTTP device policy records 2,556 Vulkan projections across three requests. All requests return 200, and each SSE response includes two audio chunks and a completion event. Within each policy the CLI WAV and HTTP batch WAV/PCM have zero PCM16 error.
+
+| Format | CPU/device CLI and HTTP batch PCM16 rRMSE | CPU/device HTTP SSE PCM16 rRMSE | Worst independent Talker logit rRMSE |
+| --- | ---: | ---: | ---: |
+| F32 | `5.24659e-5` | `6.13514e-5` | `1.87097e-6` |
+| Q8_0 | `3.58276e-5` | `4.37245e-5` | `0.0190703` |
+
+Both formats pass the original waveform gates (rRMSE ≤ 0.01, cosine ≥ 0.9999, max absolute error ≤ 0.01). The first HTTP WAV request passes 19/19 same-GGUF Talker logit and greedy comparisons per format and compute policy against the independent decoder. The CLI paths retain the same Talker IDs across the three policies. F32 CLI wall time is 37.659 s on CPU, 14.306 s on Auto and 19.084 s on strict Vulkan. Q8_0 takes 39.806 s, 12.135 s and 12.491 s respectively, with a 12.355 s strict repeat. Wall time includes startup on the shared host. [Build hashes and results](vulkan-repair-results.json)
+
+On M3 Max the same source passes F32 CPU, Auto and strict Vulkan CLI and HTTP WAV, PCM and SSE. The device-to-CPU PCM16 rRMSE is `4.62491e-5` for batch and `6.13525e-5` for SSE. All three first WAV requests pass 19/19 independent Talker logits and greedy IDs, with worst rRMSE `3.38198e-6`.

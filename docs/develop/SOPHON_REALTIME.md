@@ -112,7 +112,7 @@ F16 Flow 显式保留 F32 激活/累加，修复了先前最后一步 velocity r
 
 M3 Max 上，Q4_0 thinker 保留打包权重并使用 F32 激活，CPU、Auto 和严格 Vulkan 的 F16 KV 文本测试各通过 8 步独立参考。K 格式与 Q4_1 Talker 的打包投影也保留 F32 激活，九种语音权重在三种计算策略下通过短样例的 CPU／设备波形比较。K 格式与 Q4_1 通过 CLI 和 HTTP WAV、PCM、SSE。Q4_1 在三种策略下各通过独立参考的 19 步 logits 和 greedy ID，设备波形 rRMSE 为 `0.000418`，低于 `0.01` 门槛。[Q4_1 复测](../../tools/oracle/sophon_realtime/validation.md#2026-12-01-q4_1-talker-and-connected-waveform-retest)
 
-RADV 32519 上，Q8_0 短语音的 Auto 与两次严格 Vulkan 输出同一 WAV，和 CPU 对比的 rRMSE 为 `0.006428`，低于 `0.01` 门槛。CPU WAV 与旧机完全相同，旧设备记录的 rRMSE 为 `0.010422`。合入上游后的 F32 构建设备波形超差，修正后的 shader 已通过设备最小复现，正式波形待复测。[RADV 实机记录](../../tools/oracle/sophon_realtime/validation.md#2026-12-01-radv-speech-on-port-32519)
+RADV 32519 上，Q8_0 短语音的 Auto 与两次严格 Vulkan 输出同一 WAV，和 CPU 对比的 rRMSE 为 `0.006428`，低于 `0.01` 门槛。CPU WAV 与旧机完全相同，旧设备记录的 rRMSE 为 `0.010422`。合入上游后的 F32 构建设备波形超差，修正后的构建在 RADV 35709 上复测通过。F32 和 Q8_0 的 CLI 与 HTTP 批量波形 rRMSE 分别为 `5.25e-5` 和 `3.58e-5`，SSE 分别为 `6.14e-5` 和 `4.37e-5`，原门槛为 `0.01`。两档 Talker 在 CPU、Auto 和严格 Vulkan 上各通过独立参考的 19 步 logits 和 greedy ID。[RADV 实机记录](../../tools/oracle/sophon_realtime/validation.md#2026-12-01-corrected-radv-speech-on-port-35709)
 
 音频编码器和 projector 的 F16 与打包投影保留 F32 激活。在同一短音频输入上，九档 GGUF 各跑 CPU、Auto 和严格 Vulkan，共 27 组通过 mel、encoder 和 projector 的原数值门槛。Auto 和严格 Vulkan 每组执行 246 次设备投影。[音频验证](../../tools/oracle/sophon_realtime/audio-results.json)
 
