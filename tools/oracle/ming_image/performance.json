@@ -80,6 +80,13 @@
         "denoise_s": 355.745,
         "decode_s": 102.814,
         "wall_s": 490.577
+      },
+      "cli_native_edit_strict_vulkan": {
+        "host_threads": 12,
+        "conditioning_s": 333.843,
+        "denoise_s": 910.423,
+        "decode_s": 87.499,
+        "wall_s": 1337.465
       }
     }
   },

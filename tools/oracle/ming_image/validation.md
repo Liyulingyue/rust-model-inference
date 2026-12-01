@@ -260,12 +260,26 @@ pinned F32 implementation on the same machine's CPU.
 The independent PyTorch CPU text run used F32 router logits. Its first
 failed relative RMSE check was layer 6 at `0.055781` against `0.05`.
 Direct conditioning was `0.103912`. The pinned ROCm run above used BF16
-router logits and first failed at layer 17.
+router logits and first failed at layer 17. The independent CPU text and
+F32 diffusion pipeline gave PNG MAE `8.2313` against the `6.0` gate and
+alpha MAE `13.3400` against `10.0`. A CPU replay with the captured ROCm
+router dtypes first failed at layer 18, with cosine `0.998882` and relative
+RMSE `0.047285`.
+
+The native strict Vulkan CLI also edited a 512 × 512 RGBA reference, producing
+a 1024 × 1024 RGBA PNG. RADV ran the 8192-row noise refiner and 9064-row
+joint attention. In the independent official CPU edit text stage, all token
+IDs and M-RoPE coordinates matched. The reference-image embeddings measured
+relative RMSE `0.104585` against `0.05`. The HTTP CPU edit request reached
+inference and timed out after 42 minutes.
 
 The real Q8_0 GGUF also produced a 1024 × 1024 RGBA PNG under strict Vulkan.
 Against the unquantized Vulkan render at the same prompt and seed, its
 pixel MAE was `19.964` with alpha-channel MAE `49.353`. Both exceed the
-existing image gates. The independent same-GGUF comparison remains pending.
+existing image gates. Using the same pack dequantized independently into
+F32 and the same Q8_0 conditioning, the relative RMSE values were `0.021832`
+for DiT velocity and `0.038090` for the latent, with a `0.03` gate for each.
+The decoder output also exceeded its `0.08` relative RMSE gate at `0.116226`.
 
 ## Coverage
 
@@ -278,12 +292,12 @@ generation path on the device.
 
 | Weight | CPU, CLI / HTTP | Auto, CLI / HTTP | Strict Vulkan, CLI / HTTP |
 | --- | --- | --- | --- |
-| Original mixed BF16/F32 safetensors | CLI and HTTP generation produced matching RGBA PNGs. Full-stack text gate failed. Edit results pending. | Server accepted requests. End-to-end and fallback evidence pending. | CLI generation produced an RGBA PNG and passed the CPU comparison. CLI edit and HTTP results pending. |
+| Original mixed BF16/F32 safetensors | CLI and HTTP generation produced matching RGBA PNGs. Full-stack text gate failed. The HTTP edit timed out. | Server accepted requests. End-to-end and fallback evidence pending. | CLI generation and edit produced RGBA PNGs. Generation passed the CPU comparison. Edit vision alignment failed. HTTP results pending. |
 | Native GGUF | Implemented / not run | Implemented / not run | Implemented / not run |
 | F32 GGUF | Implemented / not run | Implemented / not run | Implemented / not run |
 | F16 GGUF | Implemented / not run | Implemented / not run | Implemented / not run |
 | BF16 GGUF | Implemented / not run | Implemented / not run | Implemented / not run |
-| Q8_0 GGUF | Full GGUF converted and hashed. CPU render pending. | Implemented / not run | CLI generation produced an RGBA PNG. Unquantized image gate failed. Same-GGUF comparison, edit, and HTTP pending. |
+| Q8_0 GGUF | Full GGUF converted and hashed. CPU render pending. | Implemented / not run | CLI generation produced an RGBA PNG. Same-GGUF latent and decoder gates failed. Edit and HTTP pending. |
 | Q4_0 GGUF | Implemented / not run | Implemented / not run | Implemented / not run |
 | Q4_1 GGUF | Implemented / not run | Implemented / not run | Implemented / not run |
 | Q4_K GGUF | Implemented / not run | Implemented / not run | Implemented / not run |
@@ -296,9 +310,9 @@ Q8_0 pack with SHA-256
 The matrix applies to both text-to-image and reference editing. The official
 reference produced 1024 × 1024 RGBA outputs for both. The native edit entry
 validates the reference input in the HTTP handler, and its Vision tests
-include a fixed official preprocessor patch fixture. Actual Rust edit
-rendering remains unverified. There is no scoring or streamed image capability
-in this checkpoint, so JEV and streaming checks are inapplicable.
+include a fixed official preprocessor patch fixture. There is no scoring or
+streamed image capability in this checkpoint, so JEV and streaming checks
+are inapplicable.
 
 ## Reproduction and gaps
 
@@ -315,4 +329,3 @@ For the same-GGUF comparison, the [reference command](README.md#compare-a-gguf-a
 reconstructs the official safetensors layout with upstream block decoding.
 All ten export formats reopened with the expected tensor shapes on small
 fixtures. The Q8_0 fixture also matched the expected dequantized values.
-The independent same-GGUF render comparison remains pending.
