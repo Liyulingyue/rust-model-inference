@@ -1,0 +1,391 @@
+//! Baidu Unlimited-SVG, using the official single-image 2048px global recipe.
+mod decoder;
+
+use crate::compute::ComputePolicy;
+use crate::format::ggufrs::{open_model_source, ComponentRole};
+use crate::format::safetensors::SafetensorSource;
+use crate::models::unlimited_ocr::vision::{letterbox, Vision};
+use crate::{ComputePool, TensorSource};
+use image::ImageDecoder;
+use serde_json::{json, Value};
+use std::io::Cursor;
+use std::path::Path;
+use std::sync::Arc;
+use tokenizers::Tokenizer;
+
+pub const ARCH: &str = "unlimited-svg";
+pub const MAX_CONTEXT: usize = 32768;
+pub const MAX_NEW_TOKENS: usize = 30000;
+const WEIGHT_FILE: &str = "model-00001-of-000001.safetensors";
+const HIDDEN: usize = 1280;
+const VOCAB: usize = 129280;
+const BOS: u32 = 0;
+const EOS: u32 = 1;
+const IMAGE_TOKEN: u32 = 128815;
+const IMAGE_SIDE: usize = 2048;
+const GRID: usize = IMAGE_SIDE / 64;
+const VISUAL_TOKENS: usize = GRID * (GRID + 1) + 1;
+const PROMPT_TOKENS: usize = 1 + VISUAL_TOKENS + 2;
+
+fn matches_config(config: &Value) -> bool {
+    config["model_type"] == "deepseek_vl_v2"
+        && config["architectures"][0] == "UnlimitedSVGForCausalLM"
+}
+
+fn matches_source(source: &dyn TensorSource) -> bool {
+    source
+        .metadata("general.architecture")
+        .and_then(|value| value.to_string_val())
+        == Some(ARCH)
+}
+
+pub fn matches_model(path: &Path) -> bool {
+    if path.is_dir() {
+        return std::fs::read(path.join("config.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .is_some_and(|config| matches_config(&config));
+    }
+    path.is_file()
+        && open_model_source(path, ComponentRole::Llm)
+            .is_ok_and(|source| matches_source(source.as_ref()))
+}
+
+fn validate_config(config: &Value) -> Result<(), String> {
+    if !matches_config(config) {
+        return Err("Unlimited-SVG config must explicitly name UnlimitedSVGForCausalLM".into());
+    }
+    let expected = json!({
+        "hidden_size": HIDDEN,
+        "vocab_size": VOCAB,
+        "bos_token_id": BOS,
+        "eos_token_id": EOS,
+        "first_k_dense_replace": 1,
+        "intermediate_size": 6848,
+        "moe_intermediate_size": 896,
+        "n_group": 1,
+        "topk_group": 1,
+        "n_routed_experts": 64,
+        "n_shared_experts": 2,
+        "num_attention_heads": 10,
+        "num_key_value_heads": 10,
+        "num_experts_per_tok": 6,
+        "num_hidden_layers": 12,
+        "topk_method": "greedy",
+        "max_position_embeddings": MAX_CONTEXT,
+        "use_mla": false,
+        "lm_head": true
+    });
+    let defaults = json!({
+        "rope_theta": 10000.0,
+        "rope_scaling": null,
+        "rms_norm_eps": 1e-6,
+        "hidden_act": "silu",
+        "attention_bias": false,
+        "norm_topk_prob": false,
+        "routed_scaling_factor": 1.0,
+        "scoring_func": "softmax",
+        "moe_layer_freq": 1,
+        "pretraining_tp": 1,
+        "tie_word_embeddings": false
+    });
+    for trunk in [config, &config["language_config"]] {
+        for (key, value) in expected.as_object().unwrap() {
+            if trunk[key] != *value {
+                return Err(format!("Unlimited-SVG config requires {key}={value}"));
+            }
+        }
+        for (key, value) in defaults.as_object().unwrap() {
+            if trunk.get(key).is_some_and(|actual| {
+                actual != value
+                    && actual
+                        .as_f64()
+                        .zip(value.as_f64())
+                        .is_none_or(|(a, b)| a != b)
+            }) {
+                return Err(format!("Unlimited-SVG config requires {key}={value}"));
+            }
+        }
+    }
+    if config["vision_config"]["model_name"] != "deeplip_b_l"
+        || config["vision_config"]["image_size"] != 1024
+        || config["projector_config"]["projector_type"] != "linear"
+        || config["projector_config"]["input_dim"] != 2048
+        || config["projector_config"]["n_embed"] != HIDDEN
+    {
+        return Err("Unlimited-SVG config requires the DeepEncoder and 2048→1280 projector".into());
+    }
+    Ok(())
+}
+
+fn prepare_tokens(tokenizer: &Tokenizer) -> Result<Vec<u32>, String> {
+    if tokenizer.token_to_id("<｜begin▁of▁sentence｜>") != Some(BOS)
+        || tokenizer.token_to_id("<｜end▁of▁sentence｜>") != Some(EOS)
+        || tokenizer.token_to_id("<image>") != Some(IMAGE_TOKEN)
+        || tokenizer
+            .get_vocab(true)
+            .values()
+            .any(|&id| id as usize >= VOCAB)
+    {
+        return Err("Unlimited-SVG tokenizer has incompatible special tokens or vocabulary".into());
+    }
+    let suffix = tokenizer
+        .encode(" SVG:", false)
+        .map_err(|error| format!("Unlimited-SVG tokenizer: {error}"))?;
+    if suffix.get_ids() != [125430, 28] {
+        return Err("Unlimited-SVG tokenizer encodes the SVG prompt incorrectly".into());
+    }
+    let mut tokens = vec![BOS];
+    tokens.extend(std::iter::repeat_n(IMAGE_TOKEN, VISUAL_TOKENS));
+    tokens.extend_from_slice(suffix.get_ids());
+    Ok(tokens)
+}
+
+pub(crate) fn prepare_image(bytes: &[u8]) -> Result<Vec<f32>, String> {
+    let image = (|| {
+        let reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+        let mut decoder = reader.into_decoder()?;
+        let orientation = decoder.orientation()?;
+        let mut image = image::DynamicImage::from_decoder(decoder)?;
+        image.apply_orientation(orientation);
+        Ok::<_, image::ImageError>(image)
+    })()
+    .map_err(|e| format!("Read Unlimited-SVG input image: {e}"))?;
+    if image.width() == 0 || image.height() == 0 {
+        return Err("Unlimited-SVG requires a nonempty image".into());
+    }
+    let rgb = if image.color().has_alpha() {
+        let rgba = image.into_rgba8();
+        image::RgbImage::from_fn(rgba.width(), rgba.height(), |x, y| {
+            let [r, g, b, a] = rgba.get_pixel(x, y).0;
+            let a = u32::from(a);
+            image::Rgb([r, g, b].map(|c| ((u32::from(c) * a + 255 * (255 - a) + 127) / 255) as u8))
+        })
+    } else {
+        image.into_rgb8()
+    };
+    letterbox(rgb, IMAGE_SIDE)
+}
+
+pub struct Model {
+    source: Box<dyn TensorSource>,
+    tokenizer: Tokenizer,
+    ids: Vec<u32>,
+    pool: Arc<ComputePool>,
+    max_context: usize,
+    policy: ComputePolicy,
+}
+
+impl Model {
+    pub fn load(
+        path: &Path,
+        threads: usize,
+        max_context: usize,
+        policy: ComputePolicy,
+    ) -> Result<Self, String> {
+        let minimum = PROMPT_TOKENS + 1;
+        if !(minimum..=MAX_CONTEXT).contains(&max_context) {
+            return Err(format!(
+                "Unlimited-SVG --max-context must be in {minimum}..={MAX_CONTEXT}"
+            ));
+        }
+        policy.check_build()?;
+        if policy == ComputePolicy::Vulkan && crate::ops::scalar_mode() {
+            return Err("Unlimited-SVG strict Vulkan cannot be combined with RMI_SCALAR".into());
+        }
+        let (source, tokenizer): (Box<dyn TensorSource>, _) = if path.is_dir() {
+            let config = std::fs::read(path.join("config.json"))
+                .map_err(|e| format!("Read Unlimited-SVG config: {e}"))?;
+            validate_config(
+                &serde_json::from_slice(&config)
+                    .map_err(|e| format!("Unlimited-SVG config: {e}"))?,
+            )?;
+            let tokenizer = Tokenizer::from_file(path.join("tokenizer.json"))
+                .map_err(|e| format!("Unlimited-SVG tokenizer: {e}"))?;
+            (
+                Box::new(SafetensorSource::open(&[path.join(WEIGHT_FILE)])?),
+                tokenizer,
+            )
+        } else {
+            let source = open_model_source(path, ComponentRole::Llm).map_err(|e| e.to_string())?;
+            if !matches_source(source.as_ref()) {
+                return Err("Expected explicit unlimited-svg GGUF architecture".into());
+            }
+            let text = |key| {
+                source
+                    .metadata(key)
+                    .and_then(|v| v.to_string_val())
+                    .ok_or_else(|| format!("Missing Unlimited-SVG GGUF metadata {key}"))
+            };
+            let config = serde_json::from_str(text("unlimited_svg.config")?)
+                .map_err(|e| format!("Unlimited-SVG config: {e}"))?;
+            validate_config(&config)?;
+            let tokenizer = Tokenizer::from_bytes(text("unlimited_svg.tokenizer_json")?.as_bytes())
+                .map_err(|e| format!("Unlimited-SVG tokenizer: {e}"))?;
+            (source, tokenizer)
+        };
+        let ids = prepare_tokens(&tokenizer)?;
+        // Resolve the entire tensor contract before an HTTP backend advertises readiness.
+        Vision::load_at(source.as_ref(), IMAGE_SIDE)?;
+        decoder::Decoder::load(source.as_ref())?;
+        Ok(Self {
+            source,
+            tokenizer,
+            ids,
+            pool: Arc::new(ComputePool::new(threads)),
+            max_context,
+            policy,
+        })
+    }
+
+    pub(crate) fn token_budget(&self, requested: Option<usize>) -> Result<usize, String> {
+        let maximum = (self.max_context - self.ids.len()).min(MAX_NEW_TOKENS);
+        let requested = requested.unwrap_or(maximum);
+        if !(1..=maximum).contains(&requested) {
+            return Err(format!(
+                "Unlimited-SVG max_tokens must be in 1..={maximum} for this context"
+            ));
+        }
+        Ok(requested)
+    }
+
+    pub(crate) fn generate(&self, pixels: &[f32], max_tokens: usize) -> Result<String, String> {
+        self.token_budget(Some(max_tokens))?;
+        let decoder = decoder::Decoder::load(self.source.as_ref())?;
+        let mut executor = decoder.executor(self.policy, self.ids.len(), Arc::clone(&self.pool))?;
+        if self.policy == ComputePolicy::Vulkan && !executor.uses_vulkan() {
+            return Err("Unlimited-SVG strict Vulkan did not obtain a projection executor".into());
+        }
+        if self.policy != ComputePolicy::Cpu {
+            let backend = if executor.uses_vulkan() {
+                "Vulkan"
+            } else {
+                "Cpu"
+            };
+            eprintln!(
+                "Unlimited-SVG decoder Q/K/V/O executor requested={:?} selected={backend}",
+                self.policy
+            );
+        }
+        trace("usvg.pixels", None, &[IMAGE_SIDE, IMAGE_SIDE, 3], pixels);
+        trace_ids("usvg.prompt", &self.ids);
+        let visual = {
+            let _cpu = ComputePolicy::Cpu.enter_legacy_scope();
+            Vision::load_at(self.source.as_ref(), IMAGE_SIDE)?.encode(&self.pool, pixels)?
+        };
+        if visual.len() != VISUAL_TOKENS * HIDDEN {
+            return Err("Unlimited-SVG visual embedding/token count mismatch".into());
+        }
+        let mut hidden = vec![0.0; self.ids.len() * HIDDEN];
+        hidden[HIDDEN..HIDDEN + visual.len()].copy_from_slice(&visual);
+        for (index, &token) in self.ids.iter().enumerate() {
+            if token != IMAGE_TOKEN {
+                decoder
+                    .embedding
+                    .embedding_lookup(token, &mut hidden[index * HIDDEN..(index + 1) * HIDDEN])?;
+            }
+        }
+        let generated = decoder.generate(&self.pool, &mut executor, hidden, max_tokens)?;
+        trace_ids("usvg.generated", &generated);
+        self.tokenizer
+            .decode(&generated, false)
+            .map_err(|e| format!("Unlimited-SVG decode: {e}"))
+    }
+}
+
+pub(crate) fn extract_svg(text: &str) -> Result<&str, String> {
+    let (start, _) = text
+        .match_indices("<svg")
+        .find(|(i, _)| {
+            text.as_bytes()
+                .get(i + 4)
+                .is_some_and(|c| c.is_ascii_whitespace() || matches!(c, b'>' | b'/'))
+        })
+        .ok_or("Unlimited-SVG output has no SVG root")?;
+    let text = &text[start..];
+    let mut reader = xml::EventReader::new(Cursor::new(text.as_bytes()));
+    let mut depth = 0;
+    loop {
+        use xml::reader::XmlEvent;
+        match reader
+            .next()
+            .map_err(|e| format!("Incomplete or invalid Unlimited-SVG output: {e}"))?
+        {
+            XmlEvent::StartElement { .. } => depth += 1,
+            XmlEvent::EndElement { .. } => {
+                depth -= 1;
+                if depth == 0 {
+                    return text
+                        .get(..reader.source().position() as usize)
+                        .ok_or_else(|| "Invalid Unlimited-SVG root boundary".into());
+                }
+            }
+            XmlEvent::EndDocument => return Err("Incomplete Unlimited-SVG output".into()),
+            _ => {}
+        }
+    }
+}
+
+fn trace(name: &str, layer: Option<usize>, shape: &[usize], values: &[f32]) {
+    #[cfg(feature = "parity-trace")]
+    crate::parity_trace::report(crate::parity_trace::checkpoint(name, layer, shape, values));
+    #[cfg(not(feature = "parity-trace"))]
+    let _ = (name, layer, shape, values);
+}
+
+fn trace_ids(name: &str, ids: &[u32]) {
+    #[cfg(feature = "parity-trace")]
+    crate::parity_trace::report(crate::parity_trace::token_ids(name, ids));
+    #[cfg(not(feature = "parity-trace"))]
+    let _ = (name, ids);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_one_complete_svg_including_nested_elements() {
+        let nested = r#"<svg xmlns="http://www.w3.org/2000/svg"><svg/><text>中文</text><!-- </svg> --></svg>"#;
+        let text = format!("prefix <svg-example> ```svg\n{nested}\n``` suffix");
+        assert_eq!(extract_svg(&text).unwrap(), nested);
+        assert_eq!(extract_svg("<svg/> text").unwrap(), "<svg/>");
+        assert!(extract_svg("<svg><path></svg>").is_err());
+        assert!(extract_svg("<svg><g/>").is_err());
+    }
+
+    #[test]
+    fn svg_dispatch_distinguishes_other_deepseek_vl_v2_models() {
+        assert!(!matches_config(
+            &json!({"model_type":"deepseek_vl_v2","architectures":["DeepseekOCRForCausalLM"]})
+        ));
+        assert_eq!(VISUAL_TOKENS, 1057);
+    }
+
+    #[test]
+    fn composites_white_and_matches_the_official_bf16_pixels() {
+        use sha2::{Digest, Sha256};
+
+        let rgba = image::RgbaImage::from_fn(23, 17, |x, y| {
+            image::Rgba([
+                (x * 11) as u8,
+                (y * 15) as u8,
+                (x * 7 + y * 13) as u8,
+                (x * 19 + y * 23) as u8,
+            ])
+        });
+        let mut bytes = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(rgba)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        let mut digest = Sha256::new();
+        for value in prepare_image(bytes.get_ref()).unwrap() {
+            digest.update(value.to_le_bytes());
+        }
+        // Pillow alpha_composite + ImageOps.pad, then PyTorch BF16 normalization.
+        assert_eq!(
+            format!("{:x}", digest.finalize()),
+            "dd8e824843d1289241f7e0d726450f5be19ababc5407c2ab068f0c700d3b41e4"
+        );
+    }
+}

@@ -2635,6 +2635,7 @@ dependencies = [
  "unicode-normalization",
  "unicode_categories",
  "wgpu",
+ "xml-rs",
 ]
 
 [[package]]
