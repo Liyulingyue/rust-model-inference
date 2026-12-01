@@ -380,6 +380,10 @@ PR / commit：
 - **回退策略**：Vulkan token 失败时从上一个已提交 KV 状态在 CPU 重算；不符合资格的模型直接 CPU，不静默混用。
 
 **Q5_K 当前状态**：只完成合成 kernel parity，未纳入端到端模型支持矩阵。
+**2026-12-01 更正**：Q5_K 的 kernel parity 现在是**逐位**的（不只是容差），而且
+不再按架构分叉 —— CPU 侧的 AVX2 与 NEON 内核实现同一套「规范顺序」
+（`src/ops/quant/kquant_i32_first.rs`），Vulkan shader 收敛成**一份**、与本机
+CPU 逐位一致。详见 [TODO-080](TODO.md#todo-080-aarch64-的-q4_k-有两套互不相同的实现gpu-落在中间)。
 
 详见 [`VULKAN.md`](VULKAN.md)（含设计取舍与历史硬件矩阵；2026-09 的
 `VULKAN_INFERENCE_{DESIGN,PLAN}.md` 已被其吸收并删除）。
@@ -401,7 +405,7 @@ PR / commit：
 | 门禁 | 当前状态 | 阻塞点 |
 |---|---|---|
 | **CPU 后端稳定 ≥ llama.cpp（10% 内）** | ❌ 未稳定（§5.2 多批差异 ±30%） | 测量环境波动；未做调度器 profiling |
-| **Vulkan Q5_K 端到端** | ❌ 仅合成 parity | `src/ops/quant/avx2_k.rs` AVX2 实现已就绪；Vulkan shader 未对齐 |
+| **Vulkan Q5_K 端到端** | ❌ 仅合成 parity | `src/ops/quant/avx2_k.rs` AVX2 实现已就绪。**2026-12-01 更正**：原写的「Vulkan shader 未对齐」已过时 —— Q5_K 的 shader 现在与 CPU 内核**逐位一致**（`vulkan::matmul_iq::gpu_cpu_parity::q5_k_tiled_gpu_matches_cpu_bitwise`），且 CPU 侧的 AVX2 与 NEON 两个内核实现同一套「规范顺序」（`src/ops/quant/kquant_i32_first.rs`），shader 只有一份。剩下的门禁是**端到端模型**验收（真模型 + 全部 shape 的 logits 比对），不是 kernel 对齐 |
 | **Logits 输出投影优化**（V·151936，~23% decode 时间） | ❌ 未实现 | memory-bound；候选：分块、fuse to 采样 |
 | **FFN 整体融合**（gate+up+silu+quant+down） | ⚠️ 部分（`fuse_vstack`） | 进一步融合需要 persistent workers（§2.3 已废弃） |
 | **Q2_K / Q3_K 全 SIMD 加速**（4.9 t/s → 30+ t/s） | ✅ 2026-11-21 完成：AVX2 按 llama.cpp 结构重写，Q2_K gen 65 t/s、Q3_K_M 59 t/s（kernel 级 7.5× / 2.75× vs scalar） | 剩余：aarch64 NEON 路径仍 scalar |
@@ -413,7 +417,7 @@ PR / commit：
 
 1. **稳定 CPU 门禁**：先做测量环境 profiling（关闭 TurboBoost、统一 governor、5 批以上），得到稳定中位数后再启动内核工作。
 2. **Logits 优化**：候选路径 (a) fuse logits matmul 到 sample 阶段（避免完整 151936 行写出），(b) `--top-k=1` 早出（greedy 不需完整排序）。
-3. **Vulkan Q5_K 端到端**：参照现有 Q4_K / Q6_K shader 改写，runtime parity test 接入 `parity_trace.rs`。
+3. **Vulkan Q5_K 端到端**：shader 与 CPU 的**逐位**对齐已完成（2026-12-01），剩下的是端到端模型验收矩阵 —— 真模型、全部 shape、logits 逐位比对。
 4. **ARM64 dotprod / i8mm 内核**：Q4_0/Q8_0/Q4_K 全部走 i8mm 路径，预期 NEON 性能再提升 30-50%。
 5. **chunked prefill 跨模型推广**：先 lfm2（shortconv），再 llama / spark。
 6. **dreamx CUDA oracle**：当前 DreamX-Creator 仅 CPU，已通过 `tools/oracle/dreamx/dreamx_oracle_trace.py` 拿到上游 trace（commit `215d4cd7fbed7e161ab508ae1f85a8fee0536f62`），需要 GPU parity。

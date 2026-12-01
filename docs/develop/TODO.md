@@ -206,10 +206,13 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       打包点积，并在同一 tile 的多个 token 间共享一次权重读取。接线：
       `q4_k_matmul_tiled_dp4a.comp` / `q5_k_matmul_tiled_dp4a.comp`（管线 85/86）、
       `RMI_GPU_KQUANT_TILED=1` 开启（**默认关**）。
-      验证（Intel iGPU，与 CPU AVX2 逐位一致）：`q4_k_tiled_gpu_matches_cpu_avx2_bitwise`、
-      `q5_k_tiled_gpu_matches_cpu_avx2_bitwise`、`q4_k_tiled_all_shapes_bitwise`
+      验证（Intel iGPU，与 CPU 内核逐位一致）：`q4_k_tiled_gpu_matches_cpu_bitwise`、
+      `q5_k_tiled_gpu_matches_cpu_bitwise`、`q4_k_tiled_all_shapes_bitwise`
       （Q4_K_M 模型的全部张量形状，含唯一 n_in=3072 的 `ffn_down`）、
       `q4_k_tiled_tail_chunk_bitwise`（8 块满块 + 4 块尾块）。
+      （测试原名带 `_avx2_` 后缀 —— 当时 CPU 侧只有 AVX2 与本机内核两种结构、
+      GPU 按架构分叉；TODO-080 第二阶段把 CPU 侧统一到规范顺序后，名字里的
+      `avx2` 已不准确，改名去掉。）
       **实测比 #272 的 row kernel 慢 15–20%，故默认关闭**：resident decode 走
       `forward_token`，每步只提交 1 个 token（`forward_chunk(rows=1)`），tile 永远
       只有 1 个 token，「多 token 共享权重读取」从不发生，只剩 staging 开销。
@@ -217,7 +220,7 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       Q4_K_S prefill 7.3–8.0 vs 6.9–7.3 t/s、generation 20.0–20.3 vs 17.4 t/s；
       Q5_K_M prefill 6.9–7.4 vs 5.9–6.1 t/s、generation 19.1–19.3 vs 15.3–15.4 t/s。
       两条路径输出文本完全一致。**边界**：只覆盖 Q4_K/Q5_K；Q6_K 未做；这是性能
-      路线，不改变 #272 已确立的「k-quant 逐位等于 CPU AVX2」结论。若将来 resident
+      路线，不改变 #272 已确立的「k-quant 逐位等于 CPU 内核」结论。若将来 resident
       路径支持真正的多 token 批处理，再把它转回默认。
 - [ ] **AVX2 的 `exp_approx` clamp 与 shader 的 ±80、与上游的无 clamp 结构三者不一致** —
       x86 CPU 路径用 clamp（`src/ops/math/exp.rs` 的 `FAST_EXP_CLAMP`，现为 ±88.0），
@@ -5547,8 +5550,11 @@ let host_writes_early = self.ops.staging.is_none();
 
 ### TODO-080: aarch64 的 Q4_K 有两套互不相同的实现，GPU 落在中间
 
-**状态：Q4_K / Q5_K 已修复并验证**（2026-12-01，aarch64 实测）。Q4_K 与 Q5_K 的
-GPU 路径现在与**本机**的 CPU 内核逐位一致 —— 普通路径与 tiled DP4A 路径都一致。
+**状态：Q4_K / Q5_K 已修复并验证**（2026-12-01，aarch64 实测 + x86 交叉编译执行
+验证）。Q4_K 与 Q5_K 的 GPU 路径现在与**本机**的 CPU 内核逐位一致 —— 普通路径、
+cooperative 路径、tiled DP4A 路径三条都一致；而且**不再按架构分叉**：CPU 侧的
+AVX2 与 NEON 两个内核现在实现同一套「规范顺序」，GPU 只有一份 shader。
+
 Q2_K / Q3_K / Q6_K 仍未一致，另立 [TODO-081](#todo-081-aarch64-的-q2_kq3_kq6_k-仍与本机-cpu-内核不逐位一致)。
 
 #### 原条目的记录（2026-11-30）
@@ -5603,23 +5609,103 @@ bit-exact against the CPU AVX2 kernels either way」在 aarch64 上是错的
    （只有 x86 结构）⇒ rows=1 的 Q5_K 与 CPU 差得更多。这一条只有把 rows=1
    单独测才看得出来：rows≥2 全对、rows=1 全错，而两者用的是不同的 shader。
 
-#### 修法（2026-12-01）
+#### 第二阶段：统一到一份「规范顺序」（2026-12-01）
 
-1. **普通路径**：Q4_K 的 NEON 模式改成「先加（负的）min 项、再加 main 项」，
-   两步分开、都不融合；Q5_K 的 NEON 模式**新增**：4 个 position class 的 f32
-   累加器（用 fused multiply-add）+ 一个独立的 correction 累加器，收尾用
-   `vaddvq_f32` 的成对树（`((s0+s1)+(s2+s3))`）。
-2. **cooperative 路径**：Q4_K 的 NEON 模式同样改项顺序；Q5_K 的 cooperative
-   kernel 新增 NEON 模式（整数 lane 和经 shared memory 配成 4 个 class）。
-3. **tiled DP4A 路径**：新增 aarch64 转录
-   （`q4_k_matmul_tiled_dp4a_neon.comp` / `q5_k_matmul_tiled_dp4a_neon.comp`），
-   按**目标架构**（编译期 `cfg!(target_arch)`，不是运行时评估）选 slot；
-   x86 的那一份一个字没动。
-4. **让转录可审查**：`src/vulkan/kquant_neon_parity.rs` 把新 shader 的算术
-   用 Rust 写出来（在 CPU 上模拟），与本机的 NEON 内核**逐位**对照 —— 不需要
-   设备就能检查转录有没有抄错。两条测试（Q4_K / Q5_K）在本机通过。
+第一阶段（`#293` 的前三个提交）是**按架构分叉**修的：aarch64 用一份转写、
+x86 用另一份，shader 按 `cfg!(target_arch)` 在编译期选 slot。这能修好「GPU 与
+**本机** CPU 不一致」，但留下了两个问题：
 
-#### 修完的实测（aarch64，本机）
+* GPU 侧要维护**两份** K-quant shader（`*_neon.comp` 与原文件），改动要同步两
+  遍，而两遍的差别只是 F32 运算的**次序** —— 这种差别肉眼 review 看不出来，
+  只有逐位比较能查。
+* CPU 侧仍是**两套**内核（AVX2 8-lane 宽对树 vs NEON 单累加器），它们彼此**不
+  逐位一致**。于是「GPU 对上谁」这个问题没有答案：x86 上 GPU 对 AVX2，
+  aarch64 上 GPU 对 NEON。
+
+第二阶段的做法是**反过来定规范**：先在 CPU 侧定一份两边都实现的「规范顺序」，
+GPU 再去转录它，于是**只有一份 shader**、**没有架构分支**。
+
+**规范顺序 = i32-first**（`src/ops/quant/kquant_i32_first.rs`，与平台无关）：
+
+* 每 super-block 先在**整数**里把 8 个 group 的 scaled 乘积精确求和
+  （整数和与 SIMD 宽度无关 ⇒ 任何宽度算出同一批 bit），再乘 scale、逐块累加；
+* **min 修正先减**、**main 项后加**，各自独立舍入（不融合）；
+* Q5_K 另有 4 个 position class 的 f32 累加器（用 fused multiply-add）+ 一个
+  独立的 correction 累加器，收尾用成对树 `((s0+s1)+(s2+s3))`。
+
+这份参考实现的**可执行定义**是：它与**现有** aarch64 NEON 内核**逐位一致**
+（本机实测），所以它不是新发明，而是把已有内核用普通 Rust 写出来。
+
+**CPU 侧的改动**：
+
+| 内核 | 改动 |
+|---|---|
+| aarch64 NEON | 不动（本来就是规范顺序；它是这份规范的事实来源） |
+| x86 AVX2（Q4_K） | 改成规范顺序：单累加器 + 每块先整数求和 + min 先减 main 后加 |
+| x86 AVX2（Q5_K） | 改成规范顺序：4 个 class 累加器（fma）+ 独立 correction |
+| 标量 | 不动（它是 llama.cpp 对齐的参考；oracle 全跑 `RMI_SCALAR=1`） |
+
+AVX2 改写后**浮点工作量变少**：8-lane 向量 fma + 末尾宽对树 ⇒ 1 次标量 fma，
+末尾树消失。
+
+**GPU 侧的改动**：
+
+* 普通路径（`q4_k_matmul.comp` / `q5_k_matmul.comp`）：删掉 `push[14]` 的模式
+  分支，只留规范顺序那一支。
+* cooperative 路径（`q4_k_matmul_cooperative.comp` /
+  `q5_k_matmul_cooperative.comp`）：同样删掉模式分支。
+* tiled DP4A 路径：`*_neon.comp` 的内容**取代**原文件（那份本来就是规范顺序
+  的转录），`_neon` 文件删除 ⇒ 算子表从 94 回到 **92**，`cfg!(target_arch)` 选
+  slot 的分支删除。
+* `src/vulkan/kquant_neon_parity.rs` → `src/vulkan/kquant_parity.rs`：对照的
+  对象从「本机 NEON 内核」改成**规范顺序参考实现**，且去掉
+  `target_arch = "aarch64"` 限制 ⇒ x86 CI 也能跑这条转录检查。
+
+#### 第三处更正：#293 的 cooperative 路径把 barrier 放在非统一控制流里
+
+第二阶段开工时先跑了一遍 `vk_ops_check --formats q5_k --rows 4`，**失败**：
+`rows=4 slot=0 index=32 batched=0xc2645c5c single=0xc490d7f8` —— 两条 GPU
+路径（普通路径与 cooperative 路径）差了 20 倍，不是舍入差。
+
+**这不是第二阶段引入的**：`git stash` 掉第二阶段的全部改动，回到 #293 的
+提交 `cfdf85b1`，同一条命令同样失败；而 main（`2599e25e`）通过 ⇒ **#293 的
+第一个提交 `1750fdb5` 引入了这个回归**。
+
+**根因**：#293 给 **Q5_K 的 cooperative** kernel 新增的「NEON 模式」把
+`barrier()` 放在了 `if (valid_row)` **里面**：
+
+```glsl
+if (valid_row) {
+    ...
+    if (pc.input_sum_word == 1u) {
+        main_parts[invocation] = partial;
+        barrier();                       // <- 非统一控制流里的 barrier
+```
+
+`valid_row` 因 invocation 而异（一个 workgroup 的 64 个 invocation 覆盖 8 行，
+行数不够时后面的行没有行可算）⇒ **部分 invocation 执行 barrier、部分不执行** ⇒
+同步错乱，`main_parts` 里读到的是别的 super-block 残留的值。Q4_K 的
+cooperative kernel 里 barrier 恰好在 `valid_row` 之外，所以 Q4_K 没炸 ——
+**Q4_K 的正确是巧合，不是设计**。
+
+**修法**：把 shared memory 的写入与 barrier 一起移出 `valid_row`，并让没有
+自己那一行的 invocation 写 0：
+
+```glsl
+main_parts[invocation] = valid_row ? partial : 0;
+barrier();                               // <- 统一控制流
+```
+
+两个 cooperative kernel 现在都是这个写法。
+
+**这个回归为什么 CI 没抓到**：`vk_ops_check` 是 example，CI 只编译它、不运行
+（需要 Vulkan 设备）；而 #293 的验证只查了「Q5_K rows=1」（走 cooperative 路径
+的**成功**用例），没查 rows=4（普通路径与 cooperative 路径的**一致性**）——
+两者不一致时，只有把两条路径放在一起比才会露出来。
+
+#### 修完的实测
+
+aarch64（本机，真 GPU 设备）：
 
 | 检查 | 修前 | 修后 |
 |---|---|---|
@@ -5628,6 +5714,26 @@ bit-exact against the CPU AVX2 kernels either way」在 aarch64 上是错的
 | Q5_K 合成权重 rows=1（cooperative 路径） | 与 CPU 不一致 | **0/512** |
 | Q4_K / Q5_K tiled DP4A（`RMI_GPU_KQUANT_TILED=1`） | 与 CPU 不一致 | **0/2048、0/16192** |
 | 全量 lib | 23 failed | **22 failed**（零新增，且 `q4_k_tiled_tail_chunk_bitwise` 由失败转为通过） |
+
+第二阶段（统一到规范顺序）之后的实测：
+
+| 检查 | 结果 |
+|---|---|
+| `vk_ops_check --all-formats --rows 4`（普通路径 vs cooperative 路径） | 全格式通过；Q4_K 与 Q5_K 的 `max_abs=0`（逐位一致） |
+| `vulkan::matmul_iq::gpu_cpu_parity`（真模型权重，真 GPU） | **9 passed / 0 failed**；Q4_K/Q5_K 的 rows=1/rows=4/尾块全部 `0/N differ` |
+| 全量 lib | **1992 passed / 22 failed**，与基线失败集**零新增** |
+
+x86_64（交叉编译后用 qemu 执行，AVX2/FMA 可用）：
+
+| 检查 | 结果 |
+|---|---|
+| `q4k_avx2_matches_the_i32_first_order`（AVX2 vs 规范顺序，逐位） | **通过** |
+| `q5k_avx2_matches_the_i32_first_order`（AVX2 vs 规范顺序，逐位） | **通过** |
+| `q4_k_shader_arithmetic_matches_the_shared_order`（转录 vs 规范顺序，逐位） | **通过** |
+| `q5_k_shader_arithmetic_matches_the_shared_order`（转录 vs 规范顺序，逐位） | **通过** |
+
+⇒ x86 的 AVX2 内核与 aarch64 的 NEON 内核现在**逐位一致**（都等于规范顺序），
+GPU 也等于它们。这是本条目第一次有跨架构的结论。
 
 **与 TODO-036 的关系**：无。本条目属 K-quant 的 GPU↔CPU 位对齐，与
 rms_norm / softmax 的归约顺序无关；TODO-036 的结论不依赖它。
@@ -5660,5 +5766,13 @@ Q4_K/Q5_K 之外的三个 K-quant 格式）：
 本身是正确的（差 1–18 ULP，不崩溃、不出乱码），但「Q4_K/Q5_K 之外的 K-quant
 在 GPU 上与 CPU 逐位一致」这句话现在**不成立**，不要那样写。
 
-**与 TODO-080 的关系**：TODO-080 收的是 Q4_K / Q5_K（两个格式、两条 GPU 路径
-——普通路径与 cooperative 路径）；本条目是剩下三个格式。
+**与 TODO-080 的关系**：TODO-080 收的是 Q4_K / Q5_K（两个格式、三条 GPU 路径
+——普通路径、cooperative 路径与 tiled DP4A 路径）；本条目是剩下三个格式。
+
+TODO-080 第二阶段确立的「规范顺序」（i32-first，见
+`src/ops/quant/kquant_i32_first.rs`）给了这三个格式一条可复制的路子：把本机
+CPU 内核的结构（Q2_K/Q3_K 是标量结构、Q6_K 是 NEON 结构）写成一份**与平台
+无关**的参考实现，再让 CPU 内核与 GPU shader 都对着它对齐。但这三个格式的
+CPU 内核各自只有一种实现（标量 / NEON），没有「两个架构各一种」的矛盾要
+消，所以做法与 TODO-080 不同：不是统一两份，而是**把现有那一份**定成规范。
+本条目还没做。
