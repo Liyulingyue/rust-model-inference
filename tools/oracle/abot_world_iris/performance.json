@@ -106,6 +106,48 @@
       }
     }
   },
+  "december_1_host": {
+    "date": "2026-12-01",
+    "rust_source_head": "580bc0c909c4e359bf63a70405b33abe8570a89b",
+    "validation_source_head": "7cbb27614b4cb1cb615a754c43a964399b3f2b05",
+    "cpu_references_process_seconds": {
+      "original_fantasy": 336.36,
+      "original_tae_replay": 24.0,
+      "f16_rounded_fantasy": 756.57,
+      "f16_rounded_tae_replay": 31.18
+    },
+    "cli": {
+      "bf16-tae-cpu": {
+        "process_seconds": 696.90,
+        "vulkan_host_linear_dispatches": 0,
+        "device_submissions": 0,
+        "checks": [86, 86]
+      },
+      "bf16-tae-auto": {
+        "process_seconds": 632.08,
+        "vulkan_host_linear_dispatches": 2719,
+        "device_submissions": 4627,
+        "checks": [86, 86]
+      },
+      "bf16-tae-vulkan": {
+        "process_seconds": 870.89,
+        "vulkan_host_linear_dispatches": 2801,
+        "device_submissions": 4713,
+        "checks": [86, 86]
+      }
+    },
+    "http": {
+      "bf16-tae-cpu": {
+        "mp4_seconds": 665.8002392669996,
+        "mp4_frames": 25
+      }
+    },
+    "focused_rust": {
+      "passed": 12,
+      "failed": 0,
+      "physical_vulkan_tests": 2
+    }
+  },
   "exports": {
     "iris-bf16.gguf": {
       "bytes": 10540715424,

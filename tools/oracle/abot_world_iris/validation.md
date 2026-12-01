@@ -97,6 +97,22 @@ absent components, mismatched components and an unavailable Vulkan device.
 The SSH endpoint closed before key exchange during the matrix run. These
 results were read before the connection closed.
 
+### December 1 Linux run
+
+The new host verified all seven ModelScope source digests and ran the same Rust
+binaries against the reference scripts at
+`7cbb27614b4cb1cb615a754c43a964399b3f2b05`. BF16 TAEW2.2 again passed
+86/86 CLI checks in CPU, Auto and strict Vulkan modes with the errors and device
+counts in the table above. The CPU HTTP request returned a decoded 25-frame
+MP4. The CLI and server startup checks passed. All 12 focused x86-64 Rust tests
+passed, including the two physical Vulkan weight-only projection and Conv3D tests.
+
+The corrected F16 reference ran with the real F16 export. It generated 25 frames
+with FantasyDecoder, and replayed the same latents through TAEW2.2 to generate
+25 frames. The SSH endpoint refused connections before the F16 Rust comparisons
+and remaining CLI/HTTP stages could be read back. The
+[December 1 results](performance.json) record the observed runtimes.
+
 ### Remaining coverage
 
 All nine DiT export formats and both decoders have an implementation in the
@@ -117,8 +133,8 @@ across hosts.
 
 FantasyDecoder BF16 CPU CLI passed. Its HTTP results and the remaining
 precision and backend combinations still require verification. The F16
-row records the comparison against F32 activations. The F16 export still
-needs a full run with the corrected rounded-input reference.
+row records the comparison against F32 activations. The corrected rounded-input
+references have completed, and the corresponding Rust checks remain pending.
 
 ## Timing
 
