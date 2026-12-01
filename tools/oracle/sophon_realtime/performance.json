@@ -884,5 +884,49 @@
         }
       }
     }
+  },
+  "m3_max_q4_0_audio_f16_kv": {
+    "date": "2026-12-01",
+    "host": "Apple M3 Max / macOS / MoltenVK",
+    "source_commit": "6cdb8db962c37643ff69b8aab649f9ee57d015a2",
+    "profile": "release-fast",
+    "fixture": "Matching Q4_0 audio and Thinker / F16 KV / four threads / batch one / 20 prompt IDs / two prediction rows",
+    "reference_forward_seconds": 107.11070345800545,
+    "reference_forward_replay_seconds": 61.61477454099804,
+    "reference": "PyTorch full-prefix Thinker forward with independent audio embeddings prepared before timing",
+    "runtime": "audio_logits wall time for each prefix, including audio encoding and full decoder prefill",
+    "runtime_seconds_by_prefix": {
+      "cpu": [
+        19.627928458,
+        19.73202675
+      ],
+      "auto": [
+        21.768824709,
+        19.620775792
+      ],
+      "vulkan": [
+        34.403980292,
+        23.825826375
+      ],
+      "auto_fast": [
+        16.532004834,
+        28.983628583
+      ]
+    },
+    "public_http_chat_seconds": {
+      "cpu": {
+        "batch": 22.91498537499865,
+        "sse": 22.528979499998968
+      },
+      "auto": {
+        "batch": 22.777997082986985,
+        "sse": 22.39375691600435
+      },
+      "vulkan": {
+        "batch": 31.79395916700014,
+        "sse": 24.337685749997036
+      }
+    },
+    "evidence": "entrypoint-results.json: q4_0_audio_f16_kv_entrypoints"
   }
 }

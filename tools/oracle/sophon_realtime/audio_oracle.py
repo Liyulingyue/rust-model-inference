@@ -9,6 +9,7 @@ isolate matmul errors using identical inputs without replacing the full audio ga
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import sys
@@ -249,12 +250,15 @@ def run(args):
         values.tofile(args.output / f"{name}.f32")
     result = {"semantics": "independent same-GGUF runtime activation QDQ with F32 accumulation" if activation is not None else "independent same-GGUF F32 compute", "activation": args.activation, "activation_quantization": activation.description if activation is not None else "float32", "torch": torch.__version__, "gguf_sha256": sha256(args.gguf), "source": fields, "reference_sha256": sha256(args.reference / "modeling_qwen3_asr_encoder.py"), "input_sha256": sha256(wav), "mel_lengths": processed.audio_lens.tolist(), "audio_token_lengths": processed.audio_token_len.tolist(), "shapes": {name: list(values.shape) for name, values in arrays.items()}, "precision": args.precision}
     if args.rust_trace:
+        trace_bytes = args.rust_trace.read_bytes()
+        result["rust_trace_sha256"] = hashlib.sha256(trace_bytes).hexdigest()
+        result["projected_sha256"] = sha256(args.output / "projected.f32")
         checkpoints = checkpoint_values(
             arrays["mel"], arrays["encoder"], arrays["projected"],
             processed.audio_lens.tolist(),
             reference._get_feat_extract_output_lengths(processed.audio_lens).tolist(),
         )
-        trace = [json.loads(line) for line in args.rust_trace.read_text().splitlines()]
+        trace = [json.loads(line) for line in trace_bytes.splitlines()]
         result["comparisons"] = {}
         for name, expected in checkpoints.items():
             records = [record for record in trace if record["name"] == f"sophon.audio.{name}"]

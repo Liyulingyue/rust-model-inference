@@ -490,3 +490,20 @@ The Q5_K GGUF is 22,543,604,864 bytes. All three policies pass eight same-GGUF l
 The Q5_K CLI reports prefill and generation times of 69.697 s on CPU, 7.096 s on Auto and 9.055 s on strict Vulkan. The independent PyTorch full-prefix forward takes 179.573 s on the same shared host. [Timings and artifact hashes](performance.json)
 
 The small GPU regression runs a prefill and decode across a layer submission boundary. It fails with one submission before the change and passes with two after it. The new M3 Max library suite has 2,071 passes and the same nine failed test names as the preceding build. On RADV, the Qwen3-0.6B Q4_0 control emits the same eight tokens with 14 resident calls on upstream `8ece3c699`, the previous Sophon build and the corrected build. Two Q4_0 F16-KV text trials on M3 Max retain the same eight-token output and eight resident calls per trial. Prefill and generation take 14.12–15.40 s before batching and 13.86–13.99 s after batching. [Build and parity results](thinker-results.json) / [Paired M3 Max runs](performance.json)
+
+### 2026-12-01 Same-GGUF Q4_0 audio-to-Thinker reference
+
+The M3 Max build `6cdb8db9` uses the existing Q4_0 thinker and Q4_0 audio encoder/projector. The fixture is the F32 CPU `你好。` voice replay resampled to 11,520 mono PCM16 samples at 16 kHz. The CLI prompt is `请转录这段语音。` with four threads, greedy decoding and F16 KV. The pinned DuplexJev audio reference passes the mel, encoder and projection gates. The five projected rows have rRMSE `3.58382e-6`.
+
+The independent projection feeds Transformers 4.57.6 with the same dequantized thinker and linear audio positions. All 20 prompt IDs agree. The CPU runtime and reference choose token 111308 (`您好`) and then stop token 151645. Both logits rows pass the fixed Q4_0 gate. The maximum rRMSE is `1.14230e-4` against `0.03` and the minimum cosine is `0.9999999948` against `0.999`. The 21-position full-prefix reference forward takes 107.111 s and 61.615 s on replay with identical metrics. The oracle verifies the projection and trace hashes and counts the final stop prediction among the comparisons. Empty traces and traces with insufficient prediction rows fail before the model forward.
+
+The scorer re-prefills each of the same two prefixes. Both greedy IDs match the reference on every policy, including explicit `RMI_GPU_PRECISION=fast` with Auto. The table reports the sum of the two scorer calls, including audio encoding. The PyTorch timing above starts after audio projection and computes both rows in one forward.
+
+| Policy | Actual Thinker | Vulkan audio projection calls | Worst logit rRMSE | Scorer wall time |
+| --- | --- | ---: | ---: | ---: |
+| CPU | CPU | 0 | `1.14230e-4` | 39.360 s |
+| Auto | CPU | 178 | `2.38040e-4` | 41.390 s |
+| Vulkan | Resident Vulkan | 178 | `3.29616e-4` | 58.230 s |
+| Auto with fast tier (scorer only) | Resident Vulkan | 178 | `3.29616e-4` | 45.516 s |
+
+CPU, default Auto and strict Vulkan also pass CLI audio chat, HTTP batch and SSE, and single and `block_choice` grouped audio JEV. Strict Vulkan HTTP records 8 resident decoder calls and 534 audio projection calls. Default Auto leaves the Thinker on CPU because MoltenVK lacks `shaderFloat64`. Within each policy, the CLI and HTTP JEV probabilities agree exactly. Across policies, the largest differences against CPU are `1.84507e-6` for single JEV and `2.72295e-7` for grouped JEV, both above the historical `1e-7` comparison. The choices agree in both modes. [Entrypoint receipts](entrypoint-results.json) / [Timings](performance.json)

@@ -11,6 +11,60 @@ from tools.oracle.sophon_realtime import oracle
 
 
 class MetricsTests(unittest.TestCase):
+    def test_empty_trace_cannot_run_uncompared(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "trace.jsonl"
+            path.touch()
+            args = SimpleNamespace(
+                steps=1, threads=1, rust_trace=path, reference_execution="cached",
+                audio_result=None, vision_result=None,
+            )
+            with self.assertRaisesRegex(ValueError, "Rust trace is empty"):
+                oracle.run(args)
+
+    def test_audio_prefix_rejects_changed_projection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result_path = Path(directory) / "result.json"
+            projection = result_path.with_name("projected.f32")
+            values = np.array([[1, 2], [3, 4]], dtype="<f4")
+            values.tofile(projection)
+            result_path.write_text(json.dumps({
+                "pass": True,
+                "activation": "f32",
+                "source": {
+                    "general.architecture": "sophon_realtime_audio",
+                    "sophon_realtime.component": "audio",
+                    "sophon_realtime.source_revision": "990d6a74bbf15c1765a6f7736fa839f423fd5b59",
+                },
+                "audio_token_lengths": [2],
+                "shapes": {"projected": [2, 2]},
+                "projected_sha256": oracle.sha256(projection),
+                "rust_trace_sha256": "audio-trace",
+            }))
+            prefix = oracle.load_audio_prefix(result_path, 2, 7, "audio-trace")
+            np.testing.assert_array_equal(prefix.projected.numpy(), values)
+            with self.assertRaisesRegex(ValueError, "same Rust trace"):
+                oracle.load_audio_prefix(result_path, 2, 7, "another-trace")
+            values[0, 0] = 9
+            values.tofile(projection)
+            with self.assertRaisesRegex(ValueError, "invalid audio reference projection"):
+                oracle.load_audio_prefix(result_path, 2, 7, "audio-trace")
+
+    def test_audio_prefix_replaces_prompt_slots_at_linear_positions(self):
+        import torch
+
+        class Model:
+            def embed_tokens(self, ids):
+                return ids[..., None].expand(-1, -1, 2).float().clone()
+
+            def __call__(self, *, inputs_embeds, position_ids, use_cache):
+                torch.testing.assert_close(position_ids, torch.arange(4)[None, None].expand(3, 1, -1))
+                return SimpleNamespace(last_hidden_state=inputs_embeds)
+
+        audio = SimpleNamespace(token_id=7, projected=torch.tensor([[1., 2.], [3., 4.]]))
+        logits, _seconds = oracle.full_prefix_logits(Model(), torch.eye(2), [2, 7, 7], [7], 2, audio=audio)
+        np.testing.assert_array_equal(logits, [[3, 4], [7, 7]])
+
     def test_vision_reference_rejects_changed_deepstack_sidecar(self):
         source = {
             "vision_config": {"spatial_merge_size": 2, "deepstack_visual_indexes": [1]},

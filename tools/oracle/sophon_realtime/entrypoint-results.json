@@ -4773,5 +4773,255 @@
       "min_cosine": 0.9999,
       "max_absolute_error": 0.01
     }
+  },
+  "q4_0_audio_f16_kv_entrypoints": {
+    "date": "2026-12-01",
+    "host": "Apple M3 Max / macOS / MoltenVK",
+    "source_commit": "6cdb8db962c37643ff69b8aab649f9ee57d015a2",
+    "profile": "release-fast",
+    "binary_sha256": {
+      "rust-model-inference": "252ce47991ebf27f1b33bec93769a12c400dc03d262066022ac1f210a36c2b3f",
+      "rust-model-server": "1954aaf41e1141fbef383db1c529af2be162b4dd97c128010bb7cb2ef2d5a09d",
+      "audio_logits_probe": "8d6227b95299bf6c2b17f20c86238e1b43e14125b9f83179bc51245382962872"
+    },
+    "fixture": {
+      "description": "F32 CPU speech replay of 你好。 resampled to mono PCM16 at 16 kHz",
+      "samples": 11520,
+      "wav_sha256": "2616a355f60ccffd83a4da189e6c74876b401def54974a76d2a49b23dd9f9ae3",
+      "thinker_gguf_sha256": "7149d9db0dc60aaecdf41152f8b882e7a4f72af1ee8d575486e45f7fae7b4bac",
+      "audio_gguf_sha256": "06180f920cfb43812fd050178c4f89d46df6873ae5665611f32e3dedf5a9a79b",
+      "prompt": "请转录这段语音。",
+      "kv": "f16",
+      "threads": 4,
+      "prefill_batch_size": 64
+    },
+    "reference": {
+      "transformers": "4.57.6",
+      "audio_encoder_source_sha256": "199c2efdb6571d5e48fd56ee219b1a48e501a4f62c67ac78c3ed527736e0ae7e",
+      "audio_report_sha256": "6873ce8a5ecacb61b4e56fb177f0bba43b41d1ec0858a5835294f8e8f8aaaebc",
+      "cpu_trace_sha256": "a07d23c94f1c2d538084f1d996aca5c74029fcdee9831a94993e125d928f6a78",
+      "projected_sha256": "ee9375b650b3833836ae96dd6e104a8d2965bd131fa1c326def0a1f3cab4e191",
+      "audio_stage_relative_rmse": {
+        "mel": 0.0000021386217651259773,
+        "encoder": 0.000004327011228781511,
+        "projected": 0.000003583824476083432
+      },
+      "prompt_ids": [
+        151644,
+        872,
+        198,
+        151669,
+        151669,
+        151669,
+        151669,
+        151669,
+        198,
+        14880,
+        46670,
+        23656,
+        107083,
+        105761,
+        1773,
+        151645,
+        198,
+        151644,
+        77091,
+        198
+      ],
+      "emitted_ids": [
+        111308
+      ],
+      "prediction_ids": [
+        111308,
+        151645
+      ],
+      "logit_gate": {
+        "maximum_relative_rmse": 0.03,
+        "minimum_cosine": 0.999
+      },
+      "cpu_cli_logit_relative_rmse": 0.00011423042945086518,
+      "cpu_cli_stop_pass": true
+    },
+    "public_entrypoints": {
+      "chat": {
+        "cli": "--audio FILE --prompt PROMPT --temperature 0 --max-tokens 8",
+        "http": "/v1/audio/chat (batch and SSE)",
+        "result": {
+          "text": "您好",
+          "token_ids": [
+            111308
+          ]
+        }
+      },
+      "jev": {
+        "context": "根据音频内容回答。",
+        "question": "说话者是在问候吗？",
+        "options": [
+          "在问候",
+          "在道别"
+        ],
+        "single": "--jev --jev-output json and /v1/jev/audio",
+        "grouped": "--jev-block meaning and /v1/jev/audio_grouped (block_choice)",
+        "cli_http_probability_gate": 1e-7,
+        "requested_policy": "default precision for cpu, auto and vulkan",
+        "largest_cpu_device_probability_difference_by_policy": {
+          "auto": {
+            "single": 0.000001430511474609375,
+            "grouped": 2.6877387426793575e-7
+          },
+          "vulkan": {
+            "single": 0.0000018450664356350899,
+            "grouped": 2.7229543775320053e-7
+          }
+        }
+      },
+      "policies": {
+        "cpu": {
+          "backend": "CPU audio and Thinker",
+          "score": {
+            "single": {
+              "choice": "A",
+              "probabilities": {
+                "A": 0.999299168586731,
+                "B": 0.0007008417160250247
+              },
+              "cli_http_max_abs": 0
+            },
+            "grouped": {
+              "choice": "A",
+              "probabilities": {
+                "A": 0.9996320009231567,
+                "B": 0.0003679687506519258
+              },
+              "cli_http_max_abs": 0
+            }
+          },
+          "http_traces": {
+            "resident_decoder": 0,
+            "sophon_projection": 0,
+            "cpu_replay": false
+          }
+        },
+        "auto": {
+          "backend": "Vulkan audio and CPU Thinker (no shaderFloat64 on MoltenVK)",
+          "score": {
+            "single": {
+              "choice": "A",
+              "probabilities": {
+                "A": 0.9993005990982056,
+                "B": 0.0006994418217800558
+              },
+              "cli_http_max_abs": 0
+            },
+            "grouped": {
+              "choice": "A",
+              "probabilities": {
+                "A": 0.9996317625045776,
+                "B": 0.00036823752452619374
+              },
+              "cli_http_max_abs": 0
+            }
+          },
+          "http_traces": {
+            "resident_decoder": 0,
+            "sophon_projection": 534,
+            "cpu_replay": false
+          }
+        },
+        "vulkan": {
+          "backend": "Vulkan audio projections and resident Thinker",
+          "score": {
+            "single": {
+              "choice": "A",
+              "probabilities": {
+                "A": 0.9993009567260742,
+                "B": 0.0006989966495893896
+              },
+              "cli_http_max_abs": 0
+            },
+            "grouped": {
+              "choice": "A",
+              "probabilities": {
+                "A": 0.9996317625045776,
+                "B": 0.000368241046089679
+              },
+              "cli_http_max_abs": 0
+            }
+          },
+          "http_traces": {
+            "resident_decoder": 8,
+            "sophon_projection": 534,
+            "cpu_replay": false
+          }
+        }
+      }
+    },
+    "scored_logit_replay": {
+      "scope": "Each prediction row re-prefills the audio and teacher text prefix. The CPU CLI trace independently covers incremental decode and stop.",
+      "cpu": {
+        "backend": "CPU audio and Thinker",
+        "relative_rmse_by_row": [
+          0.00010820499974243442,
+          0.00011423042945086518
+        ],
+        "minimum_cosine": 0.9999999947897962,
+        "maximum_absolute_error": 0.00597381591796875,
+        "greedy_ids": [
+          111308,
+          151645
+        ],
+        "resident_decoder_calls": 0,
+        "audio_projection_calls": 0,
+        "pass": true
+      },
+      "auto": {
+        "backend": "Vulkan audio and CPU Thinker (no shaderFloat64 on MoltenVK)",
+        "relative_rmse_by_row": [
+          0.00023803967668434804,
+          0.00012124016336731574
+        ],
+        "minimum_cosine": 0.9999999869603816,
+        "maximum_absolute_error": 0.007960796356201172,
+        "greedy_ids": [
+          111308,
+          151645
+        ],
+        "resident_decoder_calls": 0,
+        "audio_projection_calls": 178,
+        "pass": true
+      },
+      "vulkan": {
+        "backend": "Vulkan audio projections and resident Thinker",
+        "relative_rmse_by_row": [
+          0.0003296158824775686,
+          0.00012612458119806111
+        ],
+        "minimum_cosine": 0.9999999845390045,
+        "maximum_absolute_error": 0.009236335754394531,
+        "greedy_ids": [
+          111308,
+          151645
+        ],
+        "resident_decoder_calls": 2,
+        "audio_projection_calls": 178,
+        "pass": true
+      },
+      "auto_fast": {
+        "backend": "Vulkan audio projections and resident Thinker",
+        "relative_rmse_by_row": [
+          0.0003296158824775686,
+          0.00012612458119806111
+        ],
+        "minimum_cosine": 0.9999999845390045,
+        "maximum_absolute_error": 0.009236335754394531,
+        "greedy_ids": [
+          111308,
+          151645
+        ],
+        "resident_decoder_calls": 2,
+        "audio_projection_calls": 178,
+        "pass": true
+      }
+    }
   }
 }

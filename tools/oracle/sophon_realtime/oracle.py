@@ -203,7 +203,35 @@ def load_vision_prefix(result_path, source_config, config_hash):
     )
 
 
-def full_prefix_logits(model, head, prompt_ids, teacher, steps, activation=None, vision=None):
+def load_audio_prefix(result_path, hidden_size, token_id, trace_hash):
+    """Read projected embeddings from an independent comparison of the same input."""
+    import torch
+
+    report = json.loads(result_path.read_text())
+    if report.get("pass") is not True or report.get("activation") != "f32" or report.get("source") != {
+        "general.architecture": "sophon_realtime_audio",
+        "sophon_realtime.component": "audio",
+        "sophon_realtime.source_revision": "990d6a74bbf15c1765a6f7736fa839f423fd5b59",
+    }:
+        raise ValueError("audio reference must pass the pinned Sophon F32-activation comparison")
+    if report.get("rust_trace_sha256") != trace_hash:
+        raise ValueError("audio reference must use the same Rust trace")
+    lengths = report["audio_token_lengths"]
+    if not lengths or any(type(length) is not int or length <= 0 for length in lengths):
+        raise ValueError("invalid audio reference token lengths")
+    shape = [sum(lengths), hidden_size]
+    projection = result_path.with_name("projected.f32")
+    if (report["shapes"]["projected"] != shape
+            or projection.stat().st_size != shape[0] * shape[1] * 4
+            or sha256(projection) != report.get("projected_sha256")):
+        raise ValueError("invalid audio reference projection")
+    values = np.fromfile(projection, dtype="<f4").reshape(shape)
+    if not np.isfinite(values).all():
+        raise ValueError("invalid audio reference projection")
+    return SimpleNamespace(token_id=token_id, projected=torch.from_numpy(values))
+
+
+def full_prefix_logits(model, head, prompt_ids, teacher, steps, activation=None, vision=None, audio=None):
     """Evaluate the same causal rows once, retaining the Rust teacher history."""
     import torch
 
@@ -212,7 +240,15 @@ def full_prefix_logits(model, head, prompt_ids, teacher, steps, activation=None,
     prefix = torch.tensor([list(prompt_ids) + list(teacher[:steps - 1])], dtype=torch.long)
     text_positions = torch.arange(prefix.shape[1])[None, None]
     started = time.perf_counter()
-    if vision is None:
+    if audio is not None:
+        audio_slots = prefix == audio.token_id
+        audio_slots[:, len(prompt_ids):] = False
+        if int(audio_slots.sum()) != audio.projected.shape[0]:
+            raise ValueError("audio placeholder count does not match projected rows")
+        embeddings = model.embed_tokens(prefix)
+        embeddings[audio_slots] = audio.projected
+        output = model(inputs_embeds=embeddings, position_ids=text_positions.expand(3, 1, -1), use_cache=False)
+    elif vision is None:
         output = model(input_ids=prefix, position_ids=text_positions.expand(3, 1, -1), use_cache=False)
     else:
         from transformers.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLModel
@@ -237,6 +273,17 @@ def full_prefix_logits(model, head, prompt_ids, teacher, steps, activation=None,
 
 
 def run(args):
+    if args.steps < 1 or args.threads < 1:
+        raise ValueError("steps and threads must be positive")
+    if (args.vision_result or args.audio_result) and (args.reference_execution != "full-prefix" or not args.rust_trace):
+        raise ValueError("media comparison requires a Rust trace and full-prefix execution")
+    trace_bytes = args.rust_trace.read_bytes() if args.rust_trace else b""
+    if args.rust_trace and not trace_bytes:
+        raise ValueError("Rust trace is empty")
+    if args.reference_execution == "full-prefix" and not trace_bytes:
+        raise ValueError("full-prefix comparison requires a Rust trace")
+    trace = [json.loads(line) for line in trace_bytes.splitlines()]
+
     import torch
     import transformers
     import gguf
@@ -246,11 +293,6 @@ def run(args):
     from transformers.models.qwen3_vl.configuration_qwen3_vl import Qwen3VLTextConfig
     from transformers.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLTextModel
 
-    if args.steps < 1 or args.threads < 1:
-        raise ValueError("steps and threads must be positive")
-    if args.vision_result and (args.reference_execution != "full-prefix" or not args.rust_trace):
-        raise ValueError("vision comparison requires a Rust trace and full-prefix execution")
-    args.output.mkdir(parents=True, exist_ok=False)
     torch.set_num_threads(args.threads)
     torch.set_grad_enabled(False)
     # Source rope_parameters is the Transformers 5 spelling of this same contract.
@@ -267,7 +309,16 @@ def run(args):
     configure_reference_attention(config, args.kv)
     tokenizer = AutoTokenizer.from_pretrained(args.model_dir / "thinker", local_files_only=True)
     vision = load_vision_prefix(args.vision_result, source_config, expected_hash) if args.vision_result else None
+    audio = None
     content = [{"type": "image"}, {"type": "text", "text": args.prompt}] if vision is not None else args.prompt
+    if args.audio_result:
+        audio_marker = "<|audio|>"
+        audio = load_audio_prefix(
+            args.audio_result, config.hidden_size, tokenizer.get_vocab()[audio_marker],
+            hashlib.sha256(trace_bytes).hexdigest(),
+        )
+        if audio_marker not in content:
+            content = f"{audio_marker}\n{content}"
     prompt = tokenizer.apply_chat_template([{"role": "user", "content": content}], tokenize=False, add_generation_prompt=True, enable_thinking=False)
     if vision is not None:
         image_pad = tokenizer.convert_ids_to_tokens(vision.config.image_token_id)
@@ -275,17 +326,27 @@ def run(args):
             raise ValueError("official template must emit a single image placeholder")
         prompt = prompt.replace(image_pad, image_pad * vision.projected.shape[0])
     ids = tokenizer.encode(prompt, add_special_tokens=False)
-    trace = [json.loads(line) for line in args.rust_trace.read_text().splitlines()] if args.rust_trace else []
+    if audio is not None:
+        if ids.count(audio.token_id) != 1:
+            raise ValueError("official template must emit a single audio placeholder")
+        index = ids.index(audio.token_id)
+        ids[index:index + 1] = [audio.token_id] * audio.projected.shape[0]
+    teacher = next((r["token_ids"] for r in trace if r["name"] == "generated_ids"), [])
+    checkpoints = [r for r in trace if r["name"] == "result_output"]
     if trace:
         rust_ids = next(record["token_ids"] for record in trace if record["name"] == "prompt_ids")
         if rust_ids != ids:
             raise ValueError("Rust and official tokenizer/template prompt IDs differ")
-    teacher = next((r["token_ids"] for r in trace if r["name"] == "generated_ids"), [])
-    if trace and len(teacher) < args.steps:
-        raise ValueError("Rust trace has fewer decode tokens than the requested steps")
-    if args.reference_execution == "full-prefix" and not teacher:
-        raise ValueError("full-prefix comparison requires Rust teacher tokens")
+        if len(teacher) < args.steps - 1:
+            raise ValueError("Rust trace has insufficient context for the requested prediction rows")
+        # Some CPU traces log every prefill row, so decoding starts at the last prompt row.
+        start = len(ids) - 1
+        if len(checkpoints) >= start + args.steps:
+            checkpoints = checkpoints[start:start + args.steps]
+        elif len(checkpoints) != args.steps:
+            raise ValueError("unexpected result_output checkpoint count")
 
+    args.output.mkdir(parents=True, exist_ok=False)
     reader = gguf.GGUFReader(str(args.gguf))
     def field_string(key):
         field = reader.fields.get(key)
@@ -311,7 +372,9 @@ def run(args):
         print(json.dumps({"reference_scratch_bytes": scratch_bytes}), flush=True)
         head = torch.from_numpy(decoded_weight(head_tensor, dequantize))
         with stream_reference_weights(model, tensors, dequantize):
-            prefix_logits, forward_seconds = full_prefix_logits(model, head, ids, teacher, args.steps, activation, vision)
+            prefix_logits, forward_seconds = full_prefix_logits(
+                model, head, ids, teacher, args.steps, activation, vision=vision, audio=audio,
+            )
     else:
         with tempfile.TemporaryFile(prefix="reference-weights-", dir=args.output) as scratch:
             state = {
@@ -329,7 +392,6 @@ def run(args):
     next_position = 0
     records = []
     generated = []
-    checkpoints = [r for r in trace if r["name"] == "result_output"]
     for step in range(args.steps):
         if prefix_logits is None:
             positions = torch.arange(next_position, next_position + current.shape[1])[None, None, :].expand(3, 1, -1)
@@ -349,22 +411,16 @@ def run(args):
         top = np.sort(logits)[-2:]
         record = {"step": step, "greedy_id": selected, "greedy_margin": float(top[-1] - top[-2]), "seconds": elapsed}
         if checkpoints:
-            # CPU traces can include one result per prefill row; the final prompt row is the decode origin.
-            if len(checkpoints) < len(ids) + args.steps - 1:
-                if len(checkpoints) != args.steps:
-                    raise ValueError("unexpected result_output checkpoint count")
-                index = step
-            else:
-                index = len(ids) - 1 + step
-            path = Path(checkpoints[index]["binary_path"])
-            record["rust_metrics"] = metrics(np.fromfile(path, dtype="<f4"), logits)
-            record["rust_greedy_id"] = int(np.argmax(np.fromfile(path, dtype="<f4")))
+            actual = np.fromfile(checkpoints[step]["binary_path"], dtype="<f4")
+            record["rust_metrics"] = metrics(actual, logits)
+            record["rust_greedy_id"] = int(np.argmax(actual))
             record["numerical_gate_pass"] = bool(meets_gate(record["rust_metrics"], args.precision))
             record["greedy_match"] = record["rust_greedy_id"] == selected
         records.append(record)
         print(json.dumps(record), flush=True)
-        next_position += current.shape[1]
-        current = torch.tensor([[teacher[step] if teacher else selected]], dtype=torch.long)
+        if prefix_logits is None and step + 1 < args.steps:
+            next_position += current.shape[1]
+            current = torch.tensor([[teacher[step] if trace else selected]], dtype=torch.long)
     result = {
         "torch": torch.__version__, "transformers": transformers.__version__,
         "transformers_source_sha256": sha256(Path(inspect.getfile(Qwen3VLTextModel))),
@@ -376,8 +432,8 @@ def run(args):
         "reference_forward_seconds": forward_seconds,
         "source_config_sha256": expected_hash, "semantics": "F32 compute of independently dequantized weight-only GGUF",
         "prompt": prompt, "prompt_ids": ids, "greedy_ids": generated, "records": records,
-        "teacher_tokens": teacher[:args.steps] if teacher else None,
-        "comparison_history": "Rust teacher-forced history" if teacher else "autonomous reference greedy",
+        "teacher_tokens": teacher[:args.steps] if trace else None,
+        "comparison_history": "Rust teacher-forced history" if trace else "autonomous reference greedy",
         "tokenizer_samples": [{"text": sample, "ids": tokenizer.encode(sample, add_special_tokens=False)} for sample in ["", "你好\n\t  世界", "café 👩‍💻 １２３", "<|audio|>[laughter]<strong>你好</strong>"]],
         "precision": args.precision, "gate": dict(zip(("maximum_relative_rmse", "minimum_cosine"), GATES[args.precision])),
         "activation": args.activation,
@@ -387,6 +443,8 @@ def run(args):
     }
     if args.vision_result:
         result["vision_result_sha256"] = sha256(args.vision_result)
+    if args.audio_result:
+        result["audio_result_sha256"] = sha256(args.audio_result)
     (args.output / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2))
     if activation is not None:
         activation.close()
@@ -400,7 +458,9 @@ def main():
     parser.add_argument("--gguf", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--rust-trace", type=Path)
-    parser.add_argument("--vision-result", type=Path, help="Passed vision oracle result.json with reference sidecars")
+    media = parser.add_mutually_exclusive_group()
+    media.add_argument("--vision-result", type=Path, help="Passed vision oracle result.json with reference sidecars")
+    media.add_argument("--audio-result", type=Path, help="Passed audio oracle result.json for the same Rust trace")
     parser.add_argument("--prompt", default="你好，请简短介绍自己。")
     parser.add_argument("--steps", type=int, default=8)
     parser.add_argument("--threads", type=int, default=8)
