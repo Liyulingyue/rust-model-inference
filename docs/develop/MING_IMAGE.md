@@ -31,11 +31,10 @@ BF16 before VAE encoding. `--cfg` above 1 applies zero-conditioned
 guidance, as in the official pipeline.
 
 `--compute cpu` uses SIMD and the host thread pool. `--compute auto` may move
-eligible DiT projections and attention to Vulkan. `--compute vulkan` requires an accelerated
-Vulkan device and device execution for DiT projections and attention. VAE decoder projections
-can also offload to Vulkan. Text, vision, the reference VAE encoder, and VAE
-attention run on the host. Set `RMI_COMPUTE_TRACE=1` to check actual
-device submissions.
+eligible DiT projections, attention, and VAE decoder convolutions to Vulkan.
+`--compute vulkan` requires an accelerated Vulkan device and device execution
+for eligible operations. Text, vision, the reference VAE encoder, and VAE
+attention run on the host. Set `RMI_COMPUTE_TRACE=1` to check device submissions.
 
 ## HTTP
 
@@ -68,8 +67,8 @@ The converter accepts `native`, `f32`, `f16`, `bf16`, `q8_0`, `q4_0`,
 convolutions, vision weights, embedding and router tensors, and rows that
 do not fit a block. The Qwen2 connector and conditioning projections load
 F32 and F16 parameters in BF16, matching the official BF16 pipeline.
-DiT projections keep F32 activations when multiplying
-packed weights. Q4_K, Q5_K and Q6_K accept `--workers` to encode a bounded
+DiT projections keep F32 activations when multiplying F16 or block-quantized
+weights. Q4_K, Q5_K and Q6_K accept `--workers` to encode a bounded
 number of source chunks concurrently while preserving file order. The
 quality and performance evidence is tracked with
 the [validation matrix](../../tools/oracle/ming_image/validation.md).

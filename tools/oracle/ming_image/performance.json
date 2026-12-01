@@ -121,6 +121,31 @@
         "vulkan_attention_calls_per_request": 34,
         "vulkan_decoder_calls_per_request": 37
       },
+      "http_q8_0_auto_63acd4c": {
+        "commit": "63acd4cc793aebad51985ca91c02e7a1a604960d",
+        "host_threads": 8,
+        "generation_request_s": 309.645,
+        "edit_request_s": 731.928,
+        "edit_conditioning_s": 118.217,
+        "edit_denoise_s": 573.664,
+        "edit_decode_s": 39.719,
+        "vulkan_attention_calls_per_request": 34,
+        "vulkan_decoder_calls_per_request": 37,
+        "context": "EPYC 9334 and RADV NAVI31, seed 42 and one step. Reference probes and a K-quant export ran concurrently."
+      },
+      "cli_f16_strict_vulkan": {
+        "commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
+        "host_threads": 10,
+        "conditioning_s": 27.170,
+        "denoise_s": 264.972,
+        "decode_s": 41.131,
+        "wall_s": 336.456,
+        "cumulative_submissions": 6015,
+        "official_cpu_load_s": 13.316,
+        "official_cpu_f32_denoise_s": 124.079,
+        "official_cpu_f32_decode_s": 32.995,
+        "context": "EPYC 9334 and RADV NAVI31, seed 42 and one step. The CPU oracle used the same F16 pack and saved Rust conditioning. Other workloads and parity tracing were active."
+      },
       "cli_native_edit_strict_vulkan": {
         "host_threads": 12,
         "conditioning_s": 333.843,

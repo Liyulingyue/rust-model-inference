@@ -100,7 +100,7 @@ to F16 GGUF parameters. In the same two-row fixture, the F16 loading path
 previously produced `0.53515625` where PyTorch produced `0.5390625`.
 The F32 and F16 storage cases now use their own PyTorch 2.9.1 CPU reference
 values and pass the `0.002` absolute tolerance on both Rust paths.
-Full-checkpoint F16 inference is pending.
+The full-checkpoint F16 run is recorded below.
 
 On the next Linux session, a same-host probe against the pinned PyTorch
 confirmed the seeded-noise error came from the Box–Muller angle. ATen's
@@ -482,6 +482,54 @@ The HTTP trace reached DiT on RADV with at least 2,915 cumulative Vulkan
 submissions. SSH closed before the final response and edit trace could be
 collected. The Linux Python converter and Oracle suites passed all 10 tests.
 
+## Q8_0 HTTP and F16 conditioning on the next Linux instance
+
+On 2026-12-01, the next EPYC 9334 and RADV instance reproduced both the
+Q8_0 and F16 pack hashes after directly downloading and verifying the
+16 ModelScope shards.
+At `63acd4c`, the Q8_0 Auto generation route returned HTTP 200 with a
+1024 × 1024 RGBA PNG in 309.645 seconds. The edit route returned HTTP 200
+with a 1024 × 1024 RGBA PNG in 731.928 seconds. Each server recorded 34
+Vulkan DiT attention calls and 37 Vulkan decoder convolution calls. The
+edit's reference pixels passed against the pinned preprocessor with
+relative RMSE `0.00141966` against `0.08` and were representable in BF16.
+The edit also passed all 47 diffusion and image checks against the
+independently dequantized Q8_0 checkpoint with common conditioning and
+seed. The reference VAE encoder mean and final latent measured relative
+RMSE `3.05114e-5` and `2.25707e-5`, respectively. The PNG MAE was
+`0.000614882` against `6`.
+
+The exact-pack chained Bailing replay reproduced the layer 18 failure.
+Using the same Rust input for each individual block, all 20 passed and
+the worst relative RMSE was `0.00417482`. At block 18, the chained run
+selected a different expert set for 189 of 256 image query tokens. The
+same-input comparison differed for 3 of those tokens. At the router input,
+relative RMSE was `0.258500` in the chained case and `0.000399` in the
+same-input case.
+
+The fixed F16 conditioning loader passed three PyTorch comparisons using
+the exact F16 GGUF and shared inputs to each projection. The direct,
+connector input, and connector output relative RMSEs were `1.59060e-5`,
+`2.03853e-5`, and `9.74442e-6` against `0.05`. The initial strict Vulkan
+F16 render stopped at DiT `layers.12` with a non-finite down-projection.
+The independent F32 replay measured an activation of `68718.65625` at
+that down-projection, above F16's maximum finite value `65504`. Ming's
+F16 DiT now uses the weight-only projection with F32 activations on CPU
+and Vulkan. The grouped Vulkan regression passed for all seven weight-only
+formats, including the F16 test with input `131072`.
+
+At `edbf2de67`, the strict Vulkan F16 CLI generated a 1024 × 1024 RGBA PNG
+in 336.456 seconds. RADV recorded 6,015 submissions, including 34 DiT
+attention calls and 37 decoder convolutions. With the same F16 checkpoint
+converted for the pinned official reference, and shared text conditioning
+and seed, all 45 F32 diffusion and image checks passed. Final latent
+relative RMSE was `7.76268e-6` against `0.03`. The raw decoder output
+relative RMSE was `3.91265e-5` against `0.08`. PNG MAE was `0.00146914`
+against `6`, with worst-channel MAE `0.00334740` against `10`.
+The macOS release-fast library suite passed 1,933 tests with zero failures
+and 130 ignored at the same code revision. Rustfmt, x86 dispatch regressions,
+and Vulkan compilation and shaders passed in the upstream PR checks.
+
 ## Coverage
 
 The initial real CLI trace reached text conditioning and DiT on CPU and
@@ -502,9 +550,9 @@ and payloads for all 16,302 retained tensors against the source Safetensors.
 | Original mixed BF16/F32 safetensors | CLI and HTTP generation produced matching RGBA PNGs. The HTTP edit retry passed and compared against strict Vulkan. Full-stack text gate failed. CLI edit pending. | HTTP generation and edit used RADV and passed comparison against their CLI outputs. The fixed CLI edit also completed on RADV. CLI generation and fallback checks pending. | CLI generation and edit passed when supplied common conditioning. HTTP generation passed comparison against CPU, and HTTP edit matched CLI pixels. Independent BF16 edit vision alignment remains above the gate. |
 | Native GGUF | Implemented / not run | CLI generation returned a 1024 × 1024 RGBA PNG on Vulkan. Independent text and image gates failed. CLI edit and HTTP pending. | Implemented / not run |
 | F32 GGUF | Implemented / not run | Implemented / not run | Implemented / not run |
-| F16 GGUF | Implemented / not run | Implemented / not run | Implemented / not run |
+| F16 GGUF | Implemented / not run | Implemented / not run | CLI generation and all 45 same-checkpoint diffusion and image checks passed with common conditioning. CLI editing and HTTP pending. |
 | BF16 GGUF | Implemented / not run | Implemented / not run | Implemented / not run |
-| Q8_0 GGUF | CLI generation passed the same-GGUF DiT and decoder checks with common conditioning. CLI edit and HTTP pending. | HTTP generation and edit completed on RADV at `c6ac6d0`. CLI pending. | CLI generation passed the same-GGUF DiT and decoder checks with common conditioning. The image gate against unquantized weights failed. Edit and HTTP pending. |
+| Q8_0 GGUF | CLI generation passed the same-GGUF DiT and decoder checks with common conditioning. CLI edit and HTTP pending. | HTTP generation and edit completed on RADV at `63acd4c`. The edit passed all 47 same-pack diffusion and image checks with common conditioning. Independent text replay exceeded the gate. CLI pending. | CLI generation passed the same-GGUF DiT and decoder checks with common conditioning. The image gate against unquantized weights failed. Edit and HTTP pending. |
 | Q4_0 GGUF | Implemented / not run | Implemented / not run | Implemented / not run |
 | Q4_1 GGUF | Implemented / not run | Implemented / not run | Implemented / not run |
 | Q4_K GGUF | Implemented / not run | Implemented / not run | Implemented / not run |
