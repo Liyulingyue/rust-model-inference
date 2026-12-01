@@ -196,6 +196,16 @@ set differed in 195 of 256 image rows and 17 of 38 text rows. The reproduced
 gap grows across layers with independently computed hidden states and
 routing decisions.
 
+The later all-block CPU replay gave every BF16 block the matching Rust
+input, with lower-index ties and the captured router dtypes. All 20 outputs
+passed. The final normalization had the highest relative RMSE, `0.00259847`
+with cosine `0.999996627`. An independent F32 diagnostic used the released
+weights and identical starting embeddings, with F32 activations and routing
+in both runtimes. All 20 checkpoints passed with worst relative RMSE
+`0.00206249` at the final normalization. Changing only the official CPU
+replay precision from F32 to BF16 moved that final state by relative RMSE
+`0.461999`, measured against the official F32 state.
+
 The untiled strict Vulkan CLI completed text conditioning in 197.059 seconds
 with 12 host threads and reported 78 Vulkan submissions before RADV lost
 the device at DiT `noise_refiner.0`. The isolated 30-head, width-128
@@ -269,16 +279,20 @@ RMSE `0.047285`.
 The native strict Vulkan CLI also edited a 512 × 512 RGBA reference, producing
 a 1024 × 1024 RGBA PNG. RADV ran the 8192-row noise refiner and 9064-row
 joint attention. In the independent official CPU edit text stage, all token
-IDs and M-RoPE coordinates matched. The reference-image embeddings measured
-relative RMSE `0.104585` against `0.05`. The HTTP CPU edit request reached
-inference and timed out after 42 minutes.
+IDs and M-RoPE coordinates matched. Before the RoPE fix, the reference-image
+embeddings measured relative RMSE `0.104585` against `0.05`. The first HTTP
+CPU edit request reached inference and timed out after 42 minutes.
 
 Feeding both editing pipelines the same RGB-alpha reference tensor, text
 conditioning and seed passed all 47 checks. The Rust Vulkan output had
 relative RMSE `2.7704e-5` for the VAE encoder mean and `2.5206e-5` for the
 final latent. Its PNG MAE was `0.000599` against pinned F32 PyTorch on CPU.
-The HTTP Auto generation request also dispatched DiT attention to RADV.
-It returned an RGBA PNG with MAE `0.000793` against the CPU CLI image.
+Both HTTP Auto requests dispatched DiT attention to RADV and returned
+1024 × 1024 RGBA PNGs. Generation had MAE `0.000793` against the CPU CLI.
+The edit had MAE `0.000825` against the strict Vulkan CLI on the same
+reference image, with a maximum channel difference of one byte.
+The strict Vulkan HTTP generation also completed on RADV. Its PNG had MAE
+`0.001374` and a maximum channel difference of one byte against CPU HTTP.
 
 The real Q8_0 GGUF also produced a 1024 × 1024 RGBA PNG under strict Vulkan.
 Against the unquantized Vulkan render at the same prompt and seed, its
@@ -295,6 +309,38 @@ relative RMSE was `2.6080e-5`, and PNG MAE was `0.000859` against the
 independently dequantized F32 reference. The Q8_0 result compared with the
 unquantized render had PNG MAE `23.608` and alpha MAE `56.952`.
 
+## Vision rotation and regression
+
+The Rust and official eager CPU preprocessing produced identical patch tensors
+for the 512 × 512 edit reference. In a block-0 replay with the same F32 patch
+embeddings, QKV projection had relative RMSE `1.8607e-7`. Applying the old
+Rust rotary kernel raised it to `0.0023521`. That kernel rounded each product
+to BF16. The official vision tower computes both products and their sum in
+F32, then casts the rotated tensor back to its activation dtype.
+
+Ming now uses the shared F32 rotary kernel before rounding the vision queries
+and keys to BF16. The fix was checked on the EPYC 9334 with the same weights
+and reference image. The F32 diagnostic used the native stored weights and
+the same BF16-preprocessed input in both runtimes.
+
+| Paired eager vision comparison | Final cosine after fix | Final relative RMSE before → after | Gate |
+| --- | ---: | ---: | --- |
+| F32 activation diagnostic with the same final BF16 cast | 0.999998626 | 0.0598534 → 0.00165744 | Pass |
+| Native BF16 activation boundaries | 0.995571442 | 0.104585 → 0.0941103 | Fail |
+
+The corrected F32 output before the final cast had relative RMSE
+`0.0000396053` and cosine `0.999999999`.
+The native comparison passes the existing vision bound when both pre-fix
+runtimes receive the same BF16 block-15 output, with relative RMSE
+`0.0275601` and cosine `0.999620284`. The independent native error continues
+to accumulate across blocks. The gates remain cosine ≥ 0.999 and relative
+RMSE ≤ 0.05.
+
+The macOS `release-fast` library suite passed 1,924 tests at `c6ac6d0`
+and 1,904 at base `d700e2e`, with zero failures in either run. The new
+vision rotation fixture failed before the fix and passed afterward. The
+base and branch resolved the same nine Cargo binary targets.
+
 ## Coverage
 
 The initial real CLI trace reached text conditioning and DiT on CPU and
@@ -306,7 +352,7 @@ generation path on the device.
 
 | Weight | CPU, CLI / HTTP | Auto, CLI / HTTP | Strict Vulkan, CLI / HTTP |
 | --- | --- | --- | --- |
-| Original mixed BF16/F32 safetensors | CLI and HTTP generation produced matching RGBA PNGs. Full-stack text gate failed. The HTTP edit timed out. | HTTP generation used RADV and passed image comparison against the CPU CLI. Edit, CLI, and fallback evidence pending. | CLI generation and edit passed when supplied common conditioning. Independent edit vision alignment failed. HTTP results pending. |
+| Original mixed BF16/F32 safetensors | CLI and HTTP generation produced matching RGBA PNGs. Full-stack text gate failed. The initial HTTP edit timed out. | HTTP generation and edit used RADV and passed comparison against their CLI outputs. CLI and fallback evidence pending. | CLI generation and edit passed when supplied common conditioning. HTTP generation passed comparison against CPU. Independent BF16 edit vision alignment remains above the gate. HTTP edit pending. |
 | Native GGUF | Implemented / not run | Implemented / not run | Implemented / not run |
 | F32 GGUF | Implemented / not run | Implemented / not run | Implemented / not run |
 | F16 GGUF | Implemented / not run | Implemented / not run | Implemented / not run |

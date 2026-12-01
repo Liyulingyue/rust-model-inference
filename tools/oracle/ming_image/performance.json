@@ -64,7 +64,11 @@
         "generation_request_s": 1347.765
       },
       "http_auto": {
-        "generation_request_s": 929.382
+        "generation_request_s": 929.382,
+        "edit_request_s": 1554.933
+      },
+      "http_vulkan": {
+        "generation_request_s": 790.712
       },
       "official_f32_cpu_from_rust_condition": {
         "host_threads": 8,
