@@ -578,6 +578,13 @@ Q4_0 and Q4_1 strict Vulkan CLI generation completed in 266.019 and
 `6f4b3819d441e1219c53b9ed73005bb64b701cb78ebc5a229c6deca055bd50c6`.
 The 16,842,652,160-byte Q4_1 pack had SHA-256
 `d493c94b2289e9600e33cd288fe886dbf9b951fd937633d33f1bc0c27c686db0`.
+Q4_0 and Q4_1 each passed all 45 same-pack checks with common conditioning.
+Final latent relative RMSE was `6.21836e-6` and `7.91492e-6`, respectively.
+PNG MAE was `0.000184774` and `0.000205040`, respectively.
+The six-worker Q5_K export was 18,286,505,472 bytes, with SHA-256
+`8e4ee3223935357e54001ee366ea1fa8a93b407c8101c59e536f93a0d71220b1`.
+The strict Vulkan CLI at `edbf2de67` generated a 1024 × 1024 RGBA PNG
+in 422.623 seconds with 6,015 Vulkan submissions.
 
 ## Entry-point review
 
@@ -588,6 +595,20 @@ two paths. The CLI rejects unsupported edit dimensions before opening the
 checkpoint components. A CLI smoke using a 4096 × 1 PNG and a metadata-only
 GGUF returned the reference aspect error. The final macOS release-fast
 library test run passed 1,934 tests with zero failures and 130 ignored.
+The Linux Q4_K server built from `155e3d067` returned HTTP 400 for a
+video token in a generation prompt, duplicate edit placeholders, and a
+4096 × 1 reference. All three replies arrived within 22 milliseconds on
+loopback. A separate strict Vulkan CLI probe with an absent ICD exited
+before writing a PNG and reported that the Vulkan driver was unavailable.
+With the same F32 checkpoint and missing ICD, Auto completed the CLI
+generation on CPU in 1,282.764 seconds. Its PNG MAE against the strict
+Vulkan run was `0.00105453` and its largest channel difference was one
+byte. The trace recorded the Vulkan initialization failure and CPU path.
+The reviewed Q4_K Auto HTTP generation returned 200 and used RADV. Its
+PNG MAE against the strict Vulkan CLI was `0.000336885`, with a maximum
+channel difference of one byte.
+The SSH session ended before the Q4_K Auto edit, F16 CLI edit, Q5_K
+same-pack comparison, and Q6_K export receipts could be collected.
 
 ## Coverage
 
@@ -608,14 +629,14 @@ and payloads for all 16,302 retained tensors against the source Safetensors.
 | --- | --- | --- | --- |
 | Original mixed BF16/F32 safetensors | CLI and HTTP generation produced matching RGBA PNGs. The HTTP edit retry passed and compared against strict Vulkan. Full-stack text gate failed. CLI edit pending. | HTTP generation and edit used RADV and passed comparison against their CLI outputs. The fixed CLI edit also completed on RADV. CLI generation and fallback checks pending. | CLI generation and edit passed when supplied common conditioning. HTTP generation passed comparison against CPU, and HTTP edit matched CLI pixels. Independent BF16 edit vision alignment remains above the gate. |
 | Native GGUF | Implemented / not run | CLI generation returned a 1024 × 1024 RGBA PNG on Vulkan. Independent text and image gates failed. CLI edit and HTTP pending. | Implemented / not run |
-| F32 GGUF | Implemented / not run | Implemented / not run | CLI generation passed all 45 same-pack diffusion and image checks with common conditioning. CLI edit and HTTP pending. |
+| F32 GGUF | Implemented / not run | CLI without a Vulkan driver fell back to CPU and passed the image comparison against strict Vulkan. Auto-device, CLI edit, and HTTP pending. | CLI generation passed all 45 same-pack diffusion and image checks with common conditioning. CLI edit and HTTP pending. |
 | F16 GGUF | Implemented / not run | Implemented / not run | CLI generation passed 45 checks and HTTP editing passed 47 with common conditioning. Both HTTP routes completed on RADV and generation matched the CLI pixels. Independent text and image exceeded their gates. CLI edit pending. |
 | BF16 GGUF | Implemented / not run | CLI generation passed all 45 same-pack diffusion and image checks with common conditioning. CLI edit and HTTP pending. | Implemented / not run |
 | Q8_0 GGUF | CLI generation passed the same-GGUF DiT and decoder checks with common conditioning. CLI edit and HTTP pending. | HTTP generation and edit completed on RADV at `63acd4c`. The edit passed all 47 same-pack diffusion and image checks with common conditioning. Independent text replay exceeded the gate. CLI pending. | CLI generation passed the same-GGUF DiT and decoder checks with common conditioning. The image gate against unquantized weights failed. Edit and HTTP pending. |
-| Q4_0 GGUF | Implemented / not run | Implemented / not run | CLI generation completed on RADV. Numerical comparison, CLI edit, and HTTP pending. |
-| Q4_1 GGUF | Implemented / not run | Implemented / not run | CLI generation completed on RADV. Numerical comparison, CLI edit, and HTTP pending. |
-| Q4_K GGUF | Implemented / not run | Implemented / not run | CLI generation and all 45 same-pack diffusion and image checks passed with common conditioning. Chained Bailing replay exceeded the text gate. CLI edit and HTTP pending. |
-| Q5_K GGUF | Implemented / not run | Implemented / not run | Implemented / not run |
+| Q4_0 GGUF | Implemented / not run | Implemented / not run | CLI generation passed all 45 same-pack checks with common conditioning. CLI edit and HTTP pending. |
+| Q4_1 GGUF | Implemented / not run | Implemented / not run | CLI generation passed all 45 same-pack checks with common conditioning. CLI edit and HTTP pending. |
+| Q4_K GGUF | Implemented / not run | HTTP generation ran on RADV and passed the comparison against strict CLI. CLI and HTTP editing pending. | CLI generation and all 45 same-pack diffusion and image checks passed with common conditioning. Chained Bailing replay exceeded the text gate. CLI edit and HTTP pending. |
+| Q5_K GGUF | Implemented / not run | Implemented / not run | CLI generation completed on RADV. Numerical comparison, CLI editing, and HTTP pending. |
 | Q6_K GGUF | Implemented / not run | Implemented / not run | Implemented / not run |
 
 The GGUF converter passed unit checks for all formats and produced the real
@@ -649,6 +670,6 @@ Q4_K, Q5_K and Q6_K. The files matched in each pair. An overflow in a
 worker left no published or partial GGUF. On an Apple M3 Max, converting
 eight synthetic 512 × 2048 BF16 matrices to Q4_K took 2.35 seconds with
 one worker and 0.69 seconds with four, averaged over two runs per setting.
-The four runs produced the same GGUF SHA-256. The full-weight Q4_K
-export and run are recorded above. Q5_K and Q6_K full-weight export and
-inference remain pending.
+The four runs produced the same GGUF SHA-256. The full-weight Q4_K and
+Q5_K exports and CLI runs are recorded above. The Q6_K full-weight export
+and inference remain pending.

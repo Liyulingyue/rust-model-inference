@@ -171,6 +171,15 @@
         "official_cpu_f32_denoise_s": 187.112,
         "official_cpu_f32_decode_s": 40.491
       },
+      "http_q4_k_auto_reviewed": {
+        "commit": "155e3d067d6156414e4d49e82b2fb464a6775762",
+        "host_threads": 8,
+        "generation_request_s": 864.035,
+        "generation_conditioning_s": 178.925,
+        "generation_denoise_s": 625.664,
+        "generation_decode_s": 59.167,
+        "context": "The server ran alongside the F32 CPU fallback, exact-pack comparisons, and a quantized export."
+      },
       "cli_q4_0_strict_vulkan": {
         "commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
         "host_threads": 8,
@@ -178,7 +187,9 @@
         "denoise_s": 211.765,
         "decode_s": 40.302,
         "wall_s": 266.019,
-        "cumulative_submissions": 6015
+        "cumulative_submissions": 6015,
+        "official_cpu_f32_denoise_s": 216.873,
+        "official_cpu_f32_decode_s": 49.011
       },
       "cli_q4_1_strict_vulkan": {
         "commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
@@ -187,6 +198,17 @@
         "denoise_s": 221.318,
         "decode_s": 39.331,
         "wall_s": 275.596,
+        "cumulative_submissions": 6015,
+        "official_cpu_f32_denoise_s": 231.546,
+        "official_cpu_f32_decode_s": 51.896
+      },
+      "cli_q5_k_strict_vulkan": {
+        "commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
+        "host_threads": 8,
+        "conditioning_s": 21.234,
+        "denoise_s": 326.458,
+        "decode_s": 72.363,
+        "wall_s": 422.623,
         "cumulative_submissions": 6015
       },
       "cli_bf16_auto": {
@@ -210,6 +232,15 @@
         "cumulative_submissions": 6015,
         "official_cpu_f32_denoise_s": 136.400,
         "official_cpu_f32_decode_s": 36.935
+      },
+      "cli_f32_auto_missing_vulkan_driver": {
+        "commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
+        "host_threads": 8,
+        "conditioning_s": 48.847,
+        "denoise_s": 1139.746,
+        "decode_s": 88.900,
+        "wall_s": 1282.764,
+        "context": "The Vulkan ICD was disabled for this process. The Auto CLI completed on CPU while an export and other inference probes were running."
       },
       "cli_native_edit_strict_vulkan": {
         "host_threads": 12,
