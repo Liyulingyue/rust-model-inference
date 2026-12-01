@@ -1,0 +1,267 @@
+{
+  "source": "73918a0a9d5ba255dfa8dc07d4833edb1255a9da",
+  "source_revision": "990d6a74bbf15c1765a6f7736fa839f423fd5b59",
+  "fixture": {
+    "video_sha256": "5a2310289adaa28f7c2319cef4adc73b2e6642d3c2cdd52a36cb48ead1c4dc7b",
+    "video_size": [
+      50,
+      34
+    ],
+    "video_fps": 3.5,
+    "video_processor_sha256": "7768af27c1fafa9cc9011c1dc20067e03f8915e03b63504550e11d5066986d13",
+    "frame_indices": [
+      0,
+      2,
+      4,
+      6,
+      8
+    ],
+    "timestamps": [
+      0.2857142857142857,
+      1.4285714285714284,
+      2.2857142857142856
+    ],
+    "grid_thw": [
+      [
+        3,
+        2,
+        4
+      ]
+    ],
+    "projected_shape": [
+      6,
+      5120
+    ]
+  },
+  "weights": {
+    "thinker_q4_0_sha256": "7149d9db0dc60aaecdf41152f8b882e7a4f72af1ee8d575486e45f7fae7b4bac",
+    "vision_lossless_f32_sha256": "38c73644e80b490e5d2ab1669cb0202d97f570f14f9bd8d70166145f411400a0",
+    "kv": "f16"
+  },
+  "macos_m3_max": {
+    "threads": 4,
+    "profile": "release-fast",
+    "cli_sha256": "f02c04fedc54a0f744e87737d91e1753eb72851a13e734679d7434fa1e304d8a",
+    "server_sha256": "695f3561b5234a2f00f655813bc057937763fb04eea22441ff2219f75d80a855",
+    "ffmpeg": "ffmpeg version 9.0.2 Copyright (c) 2000-2026 the FFmpeg developers",
+    "cpu": {
+      "cli": {
+        "text": "red",
+        "wall_seconds": 69.47138529201038
+      },
+      "http": {
+        "batch_text": "red",
+        "sse_text": "red",
+        "token_ids": [
+          1151
+        ],
+        "without_audio_projector": true,
+        "invalid_inputs_status": 400
+      },
+      "vision": {
+        "reference": {
+          "class": "transformers.models.qwen3_vl.modeling_qwen3_vl.Qwen3VLVisionModel",
+          "transformers": "4.57.6",
+          "torch": "2.10.0",
+          "numpy": "2.2.6",
+          "attention": "eager",
+          "vision_module_sha256": "dd63ed3b124232735b3dca1bfa28f9d6b0d3f7182afcb75dde8f3e724b2b22da",
+          "processor_class": "Qwen3VLVideoProcessor",
+          "processor_module_sha256": "a49a83fc45cd9baa3e391a68af79743c70d47b86d7d6c81a262fda4104f89db7",
+          "threads": 4,
+          "interop_threads": 1,
+          "compute": "cpu",
+          "dtype": "f32",
+          "vision_only": true,
+          "parameters": 595266800,
+          "inference_seconds": 3.2264321249967907
+        },
+        "rust_trace_sha256": "964a1575f97b652bfba079b413f4bd931f3afc368610a8c029fa112965543835",
+        "gate": {
+          "relative_rmse_max": 0.001,
+          "cosine_min": 0.999999
+        },
+        "passed_checkpoint_types": 32,
+        "passed_temporal_checkpoints": 96,
+        "worst_by_type": {
+          "name": "deepstack.2",
+          "shape": [
+            6,
+            5120
+          ],
+          "max_abs": 0.00188446044921875,
+          "rmse": 0.00017268099782170662,
+          "relative_rmse": 0.0003255717575287012,
+          "cosine": 0.9999999470718952,
+          "pass": true,
+          "rust_sha256": [
+            "aa8b5b56fe80f3847785051d2d312b479386adcd75135bc3ed7b72c273286210",
+            "36a205f42426febb6ba2d0ab87c14bf4bfa0bc65635e6b2397d1b674373bad6f",
+            "520535985564e69d1e3a9bc12abcd2245e0c3e010de6457ae22fc2fa71fab2ca"
+          ],
+          "reference_sha256": "b90b472f26e57414ad968f8d6f44e922be8132764228ea94638082120e266f85"
+        },
+        "worst_temporal_checkpoint": {
+          "name": "blocks.26",
+          "patch": 0,
+          "max_abs": 2.0750732421875,
+          "rmse": 0.023675258294949826,
+          "relative_rmse": 0.0004636246932503255,
+          "cosine": 0.999999920067485,
+          "pass": true
+        },
+        "minimum_temporal_cosine": 0.9999999004052269
+      },
+      "thinker": {
+        "reference_seconds": 78.11606912501156,
+        "prompt_ids_match": 49,
+        "rotary_positions_match": true,
+        "gate": {
+          "maximum_relative_rmse": 0.03,
+          "minimum_cosine": 0.999
+        },
+        "predictions": [
+          {
+            "step": 0,
+            "greedy_id": 1151,
+            "greedy_margin": 4.619169235229492,
+            "seconds": null,
+            "rust_metrics": {
+              "max_abs": 0.005688190460205078,
+              "rmse": 0.0008344552316608132,
+              "relative_rmse": 0.0002027220248633931,
+              "cosine": 0.999999981358639
+            },
+            "rust_greedy_id": 1151,
+            "numerical_gate_pass": true,
+            "greedy_match": true
+          },
+          {
+            "step": 1,
+            "greedy_id": 151645,
+            "greedy_margin": 9.815034866333008,
+            "seconds": null,
+            "rust_metrics": {
+              "max_abs": 0.006302833557128906,
+              "rmse": 0.0018247467110513239,
+              "relative_rmse": 0.0002012948216006582,
+              "cosine": 0.9999999957115756
+            },
+            "rust_greedy_id": 151645,
+            "numerical_gate_pass": true,
+            "greedy_match": true
+          }
+        ]
+      }
+    },
+    "vulkan": {
+      "video_cli": {
+        "text": "red",
+        "resident_decoder_calls": 2
+      },
+      "mixed_cli": {
+        "text": "red",
+        "resident_decoder_calls": 3
+      },
+      "image_probe": {
+        "text": "A solid,",
+        "cli_and_http_batch_sse_match": true,
+        "http_resident_decoder_calls": 14,
+        "cli_http_jev_probability_max_deltas": {
+          "single": 0.0,
+          "grouped": 0.0
+        },
+        "context_limit_status": 400
+      },
+      "cpu_contract": {
+        "logits_relative_l2": [
+          0.0002156098,
+          0.0001898801,
+          0.0005336121
+        ],
+        "kv_relative_l2": [
+          0.0004911404,
+          0.0003358328,
+          0.0003820549
+        ],
+        "context": 51,
+        "greedy_steps_match": 2,
+        "maximum_relative_l2": 0.05,
+        "pass": true
+      },
+      "video_entrypoints": {
+        "policy": "vulkan",
+        "chat": "red",
+        "mixed": "red",
+        "http_batch": "red",
+        "http_sse": "red",
+        "jev_probabilities": {
+          "A": 0.9999419450759888,
+          "B": 5.810058428323828e-05
+        },
+        "grouped_probabilities": {
+          "A": 0.9999524354934692,
+          "B": 4.75674714834895e-05
+        },
+        "cli_http_deltas": [
+          0.0,
+          0.0
+        ],
+        "invalid_requests": 4,
+        "resident_decoder_calls": {
+          "chat.log": 2,
+          "single.log": 2,
+          "grouped.log": 2,
+          "mixed.log": 3,
+          "server.log": 14
+        },
+        "times": {
+          "cli_single": 66.89628212500247,
+          "cli_grouped": 51.07529741700273,
+          "http_batch": 29.149117666005623,
+          "http_sse": 29.8611745829985,
+          "http_mixed": 66.79748258298787,
+          "http_mixed-sse": 64.071001874996,
+          "http_single": 50.560642291005934,
+          "http_grouped": 48.081613208996714,
+          "http_url": 0.0009732089965837076,
+          "http_context": 0.12099012499675155,
+          "http_orphan-image": 0.09838783400482498,
+          "http_duplicate-video": 0.09770050000224728
+        }
+      }
+    }
+  },
+  "radv_36206": {
+    "download": {
+      "file_count": 57,
+      "bytes": 40332620227,
+      "size_and_sha256_verified": true
+    },
+    "runtime_sha256": {
+      "rust-model-inference": "fbe8815f1dddd18e09b0a71fc87d29324bd0f51fa3aa5b30a1b2bde0bfe60d1b",
+      "rust-model-server": "85af672108eb9c32cc59ead8927b2d29b534cf39df69044493e7c66787579216"
+    },
+    "observed": "The new runtime was verified before launch. The Auto CLI logs show resident RADV prefill and decode.",
+    "last_connected": "2026-12-01T14:09:43+00:00",
+    "remaining": "SSH closed before the new numerical and entrypoint results were retrieved."
+  },
+  "regression": {
+    "base": "89827339f725b914982ec16ec34dea8e2e1fc69d",
+    "base_passed": 2118,
+    "candidate_passed": 2121,
+    "same_failures": [
+      "models::diffusion::z_image::dit::tests::attention_matches_the_ggml_neon_softmax_and_value_reduction",
+      "models::diffusion::z_image::dit::tests::silu_mul_inplace_matches_ggml_neon_activation_dit",
+      "models::diffusion::z_image::dit::tests::torch_mt19937_recomputes_the_final_sixteen_values",
+      "models::gemma4::trunk::tests::failed_later_gemma4_chunk_preserves_successful_prefix",
+      "models::gemma4::trunk::tests::gemma4_trace_rows_match_batch_one_raw_bits",
+      "vulkan::matmul_iq::gpu_cpu_parity::q4_k_tiled_tail_chunk_bitwise",
+      "vulkan::nemotron_h::tests::ssm_dt_matches_cpu_bits",
+      "vulkan::nemotron_h::tests::ssm_norm_matches_cpu_bits",
+      "vulkan::ops::tests::pivo_operators_match_the_host_kernels"
+    ],
+    "ffmpeg9_video_fixture_passed": true,
+    "oracle_unit_tests_passed": 41
+  }
+}
