@@ -166,6 +166,24 @@
       "frames": 25
     }
   },
+  "f16_repaired_host": {
+    "date": "2026-12-01",
+    "runtime": "1cb5dddcc6ff7833037f8d58ba069dca39b64ccb",
+    "cli_process_seconds": {
+      "f16-tae-cpu": 111.13,
+      "f16-tae-auto": 108.39,
+      "f16-tae-vulkan": 180.31,
+      "f16-fantasy-cpu": 135.87,
+      "f16-fantasy-vulkan": 183.48
+    },
+    "f16_tae_cpu_http": {
+      "mp4_seconds": 90.1079076550086,
+      "sse_first_seconds": 48.41026649897685,
+      "sse_seconds": 94.33626601297874,
+      "frames": 25
+    },
+    "focused_rust_tests_passed": 15
+  },
   "exports": {
     "iris-bf16.gguf": {
       "bytes": 10540715424,

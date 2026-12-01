@@ -140,6 +140,25 @@ matrix, before the fixed binaries could be deployed. On that host, Q4_1
 TAEW2.2 passed 86/86 for CPU and strict Vulkan before the fix, with relative
 RMSE maxima of 1.36e-4 and 2.04e-4.
 
+### F16 repair on the next AMD host
+
+The Rust build at `1cb5dddcc6ff7833037f8d58ba069dca39b64ccb` used the
+same F16 GGUF coefficients with F32 activations. The official reference
+applied those coefficients with F32 activations as well. The original float
+gate passed all 86 checkpoints in the completed cases below.
+
+| Decoder | Backend | CLI checks | Max relative RMSE | Max RGB RMSE | HTTP MP4 and SSE |
+| --- | --- | ---: | ---: | ---: | --- |
+| TAEW2.2 | CPU | 86/86 | 5.33e-5 | 1.31e-5 | 25 frames each |
+| TAEW2.2 | Auto | 86/86 | 5.96e-5 | 1.42e-5 | Unverified |
+| TAEW2.2 | Strict Vulkan | 86/86 | 5.69e-5 | 1.42e-5 | 25 frames each |
+| FantasyDecoder | CPU | 86/86 | 5.33e-5 | 1.32e-5 | 25 frames each |
+| FantasyDecoder | Strict Vulkan | 86/86 | 5.69e-5 | 1.56e-5 | Unverified |
+
+Auto dispatched 2,719 Vulkan projections. The strict Vulkan cases dispatched
+2,801 projections with TAEW2.2 and 3,275 with FantasyDecoder. The 15 focused
+Rust tests passed on that host, including the physical Vulkan tests.
+
 ### Remaining coverage
 
 All nine DiT export formats and both decoders have an implementation in the
@@ -150,7 +169,7 @@ across hosts.
 | --- | --- | --- | --- | --- | --- | --- |
 | F32 | Pass | Unverified | Unverified | Unverified | Unverified | Unverified |
 | BF16 | Pass | Pass | Pass | Unverified | Pass | Unverified |
-| F16 | Revalidation pending | Revalidation pending | Revalidation pending | Unverified | Revalidation pending | Unverified |
+| F16 | Pass | Pass | Pass | Unverified | Pass | Pass |
 | Q8_0 | Pass | Unverified | Unverified | Unverified | Unverified | Unverified |
 | Q4_0 | Pass | Unverified | Unverified | Unverified | Unverified | Unverified |
 | Q4_1 | Pass | Unverified | Unverified | Unverified | Pass | Unverified |
@@ -158,9 +177,9 @@ across hosts.
 | Q5_K | Unverified | Unverified | Unverified | Unverified | Unverified | Unverified |
 | Q6_K | Export verified | Unverified | Unverified | Unverified | Unverified | Unverified |
 
-FantasyDecoder BF16 CPU CLI passed. Its HTTP results and the remaining
-precision and backend combinations still require verification. The repaired
-F16 runtime still needs the full comparison and transport run.
+FantasyDecoder BF16 CPU CLI passed. FantasyDecoder F16 passed CPU and
+strict Vulkan CLI and CPU HTTP. Its remaining backend and transport
+combinations still require verification.
 
 ## Timing
 
