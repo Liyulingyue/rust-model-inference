@@ -66,6 +66,19 @@ python tools/oracle/ming_image/reference.py bailing --oracle "$MING_ORACLE" \
   --stable-router --out oracle-same-input
 ```
 
+Use `--chain` to start from the saved embeddings and feed each official
+block's output into the next block. The script compares the selected hidden
+states against the Rust trace. For a quantized run, pass the exact GGUF used
+by Rust. Only one Bailing block is loaded at a time. Its packed linear weights
+are independently decoded to F32 and the projected activations return to BF16.
+Use the original model's configuration and tokenizer with `--model`.
+
+```sh
+python tools/oracle/ming_image/reference.py bailing --oracle "$MING_ORACLE" \
+  --model "$MING_MODEL_DIR" --gguf "$MING_GGUF" --input-trace q8-sample \
+  --layer 1 5 12 20 --chain --device cpu --stable-router --out oracle-packed-text
+```
+
 To isolate DiT and decoder math from text conditioning as well, make a
 reference with `--dtype f32 --steps 1 --trace-dit` and reuse its saved tensors
 in the ignored contract test:

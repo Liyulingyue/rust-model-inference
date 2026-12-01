@@ -347,6 +347,14 @@ RMSE against this replay fell from `0.00761985` to `0.000971977` at the
 first block and from `0.261593` to `0.239266` at the final normalization.
 The final normalization still exceeds the text gate.
 
+The Bailing replay now reads the GGUF block by block with an independent
+decoder. In a two-block fixture
+using the pinned official code, perturbing the saved first-block output
+moved the second-block same-input comparison to relative RMSE `1.04632`.
+Starting from the saved embeddings and chaining the official blocks gave
+`0.00139419` against the same second-block checkpoint. A packed projection
+fixture also detects a second BF16 weight cast under autocast. [Commands](README.md)
+
 The full PyTorch BF16 loader casts those reconstructed weights again.
 Against that full-model reference, first-block relative RMSE changed from
 `0.00766672` to `0.00409491`, the connector condition from `0.00570276`

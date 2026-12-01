@@ -20,7 +20,7 @@ from tools.converter.utils.gguf import open_safetensors
 
 CHUNK_BYTES = ming.CHUNK_BYTES
 FLOAT_DTYPES = {kind: dtype for dtype, kind in ming.SOURCE_TYPES.items()}
-BLOCK_TYPES = {kind for _, kind in ming.BLOCK_FORMATS.values()}
+BLOCK_TYPES = {kind for _, kind in ming.BLOCK_FORMATS.values()} - FLOAT_DTYPES.keys()
 
 
 def tensor_chunks(source, tensor):
@@ -69,13 +69,7 @@ def write_shard(path, sources, weights, output):
     return offset
 
 
-def materialize(model_dir: Path, gguf_path: Path, output: Path) -> Path:
-    model_dir = model_dir.resolve()
-    if output.exists() or output.is_symlink():
-        raise FileExistsError(output)
-    if output.resolve().is_relative_to(model_dir):
-        raise ValueError("Write the reference checkpoint outside the original directory")
-
+def read_pack(model_dir: Path, gguf_path: Path):
     reader = gguf.GGUFReader(gguf_path)
     if reader.endianess != gguf.GGUFEndian.LITTLE:
         raise ValueError("Expected a little-endian Ming GGUF")
@@ -85,13 +79,25 @@ def materialize(model_dir: Path, gguf_path: Path, output: Path) -> Path:
         field = reader.get_field(key)
         if field is None or field.contents() != value:
             raise ValueError(f"{gguf_path}: incompatible {key}")
+    weights = {tensor.name: tensor for tensor in reader.tensors}
+    if len(weights) != len(reader.tensors):
+        raise ValueError(f"{gguf_path}: duplicate tensors")
+    return weights
 
+
+def materialize(model_dir: Path, gguf_path: Path, output: Path) -> Path:
+    model_dir = model_dir.resolve()
+    if output.exists() or output.is_symlink():
+        raise FileExistsError(output)
+    if output.resolve().is_relative_to(model_dir):
+        raise ValueError("Write the reference checkpoint outside the original directory")
+
+    weights = read_pack(model_dir, gguf_path)
     sources = list(ming.read_source_tensors(model_dir))
     expected = {source.name: source.dims for source in sources if not ming.is_unused(source.name)}
-    weights = {tensor.name: tensor for tensor in reader.tensors}
-    if len(weights) != len(reader.tensors) or weights.keys() != expected.keys():
+    if weights.keys() != expected.keys():
         raise ValueError(f"{gguf_path}: missing {sorted(expected.keys() - weights.keys())[:4]}, "
-                         f"unexpected {sorted(weights.keys() - expected.keys())[:4]} or duplicate tensors")
+                         f"unexpected {sorted(weights.keys() - expected.keys())[:4]}")
     for name, tensor in weights.items():
         if tuple(tensor.shape) != expected[name]:
             raise ValueError(f"{name}: GGUF shape {tuple(tensor.shape)} differs from {expected[name]}")

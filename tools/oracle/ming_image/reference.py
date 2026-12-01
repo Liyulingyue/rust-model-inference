@@ -36,7 +36,7 @@ def cpu_bf16_gate(gate, hidden_states):
 def trace_bailing_router(out, block, index, stable, dtypes=None, *, cpu_autocast=False):
     mlp = block.mlp
     if stable:
-        from router_probe import stable_experts
+        from tools.oracle.ming_image.router_probe import stable_experts
 
         config = mlp.config
 
@@ -77,8 +77,50 @@ def trace_bailing_router(out, block, index, stable, dtypes=None, *, cpu_autocast
         )
 
 
+class WeightOnlyLinear(torch.nn.Linear):
+    def forward(self, inputs):
+        bias = None if self.bias is None else self.bias.float()
+        # Outer BF16 autocast would round the decoded packed weights again.
+        with torch.autocast(inputs.device.type, enabled=False):
+            return torch.nn.functional.linear(inputs.float(), self.weight, bias).to(inputs.dtype)
+
+
+def load_bailing_pack(module, prefix, packed, device):
+    import numpy as np
+    from gguf.quants import dequantize
+
+    from tools.oracle.ming_image.same_weights import BLOCK_TYPES, FLOAT_DTYPES
+
+    weights = {}
+    for name, parameter in module.state_dict().items():
+        full_name = f"mllm.{prefix}{name}"
+        tensor = packed.get(full_name)
+        if tensor is None and name.startswith("mlp.audio_gate."):
+            # The official block evaluates this gate even when audio_mask is None.
+            weights[name] = torch.zeros(parameter.shape, dtype=torch.bfloat16, device=device)
+            continue
+        if tensor is None or tuple(reversed(tensor.shape)) != tuple(parameter.shape):
+            raise ValueError(f"{full_name}: missing tensor or incompatible shape")
+        kind = int(tensor.tensor_type)
+        dtype = torch.bfloat16
+        if kind not in FLOAT_DTYPES:
+            path, _, field = name.rpartition(".")
+            linear = module.get_submodule(path)
+            if kind not in BLOCK_TYPES or field != "weight" or not isinstance(linear, torch.nn.Linear):
+                raise ValueError(f"{full_name}: unsupported GGUF type {kind}")
+            module.set_submodule(path, WeightOnlyLinear(
+                linear.in_features, linear.out_features, bias=linear.bias is not None, device="meta",
+            ))
+            dtype = torch.float32
+        values = dequantize(tensor.data, tensor.tensor_type)
+        if not np.isfinite(values).all():
+            raise ValueError(f"{full_name}: non-finite weights")
+        weights[name] = torch.from_numpy(values.copy()).to(device, dtype=dtype)
+    module.load_state_dict(weights, strict=True, assign=True)
+    return module.eval()
+
+
 def run_bailing(args):
-    from compare import TEXT, check, load
     from configuration_bailing_moe_v2 import BailingMoeV2Config
     from modeling_bailing_moe_v2 import (
         BailingMoeV2DecoderLayer,
@@ -88,12 +130,20 @@ def run_bailing(args):
     from safetensors import safe_open
     from transformers.modeling_attn_mask_utils import _prepare_4d_causal_attention_mask
 
+    from tools.oracle.ming_image.compare import TEXT, check, load
+
     model = args.model / "mllm"
     config = BailingMoeV2Config.from_dict(json.loads((model / "config.json").read_text())["llm_config"])
     config._attn_implementation = "eager"
     if any(not 1 <= layer <= config.num_hidden_layers for layer in args.layer):
         raise ValueError(f"Bailing layer numbers must be in 1..={config.num_hidden_layers}")
-    index = json.loads((model / "model.safetensors.index.json").read_text())["weight_map"]
+    if args.gguf is not None:
+        from tools.oracle.ming_image.same_weights import read_pack
+
+        packed = read_pack(args.model, args.gguf)
+    else:
+        packed = None
+        index = json.loads((model / "model.safetensors.index.json").read_text())["weight_map"]
     device = torch.device(args.device)
 
     def read(name, kind="f32"):
@@ -101,6 +151,8 @@ def run_bailing(args):
         return torch.from_numpy(values.copy().reshape(shape)).to(device)
 
     def load_weights(module, prefix):
+        if packed is not None:
+            return load_bailing_pack(module, prefix, packed, device)
         shards = defaultdict(list)
         for name in module.state_dict():
             shards[index[prefix + name]].append(name)
@@ -120,13 +172,16 @@ def run_bailing(args):
     image_mask = (ids == config.image_patch_token)[None, :, None]
     rotary = BailingMoeV2RotaryEmbedding3D(config, device=device)
     layers = []
-    for layer in args.layer:
+    selected = set(args.layer)
+    replay = range(1, max(selected) + 1) if args.chain else args.layer
+    for layer in replay:
         block_index = layer - 1
         input_name = f"text_mllm_h{block_index}" if block_index else "text_mllm_embeddings"
         output_name = f"text_mllm_h{layer}"
-        hidden = read(input_name).to(torch.bfloat16).unsqueeze(0)
-        if hidden.shape != (1, ids.numel(), config.hidden_size):
-            raise ValueError(f"{input_name} does not match the Bailing input shape")
+        if not args.chain or layer == 1:
+            hidden = read(input_name).to(torch.bfloat16).unsqueeze(0)
+            if hidden.shape != (1, ids.numel(), config.hidden_size):
+                raise ValueError(f"{input_name} does not match the Bailing input shape")
         causal = _prepare_4d_causal_attention_mask(None, (1, ids.numel()), hidden, 0)
         start = time.perf_counter()
         with torch.device("meta"):
@@ -145,11 +200,14 @@ def run_bailing(args):
                 with torch.device("meta"):
                     norm = BailingMoeV2RMSNorm(config.hidden_size, config.rms_norm_eps)
                 hidden = load_weights(norm, "model.model.norm.")(hidden)
-        dump(args.out, output_name, hidden[0])
-        comparison = check(args.out, args.input_trace, output_name, limits=TEXT)
-        layers.append(dict(comparison, layer=layer, input=input_name, seconds=time.perf_counter() - start))
+        if layer in selected:
+            dump(args.out, output_name, hidden[0])
+            comparison = check(args.out, args.input_trace, output_name, limits=TEXT)
+            layers.append(dict(comparison, layer=layer, input=input_name, seconds=time.perf_counter() - start))
         del block
     return {"dtype": "bf16", "router": "stable-lower-index" if args.stable_router else "torch-topk",
+            "weights": str(args.gguf) if packed is not None else "safetensors",
+            "replay": "chained" if args.chain else "same-input",
             "layers": layers, "passed": all(layer["passed"] for layer in layers)}
 
 
@@ -429,14 +487,18 @@ def main():
     parser.add_argument("--trace-dit", action="store_true", help="Save all final-step transformer sidecars")
     parser.add_argument("--input-trace", type=Path, help="Rust text trace for the bailing stage")
     parser.add_argument("--layer", type=int, nargs="+", help="One-based Bailing layer numbers to replay")
+    parser.add_argument("--chain", action="store_true",
+                        help="Run Bailing from the trace embeddings through the last selected layer")
+    parser.add_argument("--gguf", type=Path,
+                        help="Use this Ming GGUF for Bailing, keeping the decoded packed weights in F32")
     args = parser.parse_args()
     if args.stage == "bailing":
         if args.input_trace is None or args.layer is None:
             parser.error("The bailing stage requires --input-trace and --layer.")
         if args.input_trace.resolve() == args.out.resolve():
             parser.error("--out must be different from --input-trace.")
-    elif args.input_trace is not None or args.layer is not None:
-        parser.error("--input-trace and --layer apply to the bailing stage.")
+    elif args.input_trace is not None or args.layer is not None or args.chain or args.gguf is not None:
+        parser.error("--input-trace, --layer, --chain and --gguf apply to the bailing stage.")
     sys.path.insert(0, str(args.oracle.resolve()))
     args.out.mkdir(parents=True, exist_ok=True)
     torch.set_float32_matmul_precision("highest")
@@ -452,4 +514,6 @@ def main():
 
 
 if __name__ == "__main__":
+    if __package__ is None:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
     raise SystemExit(main())
