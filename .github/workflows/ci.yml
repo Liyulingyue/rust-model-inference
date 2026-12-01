@@ -125,6 +125,7 @@ jobs:
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
           test -n "$VK_DRIVER_FILES"
           cargo test --locked --features vulkan --lib batched_linear_device_review_ -- --ignored --test-threads=1
+          cargo test --locked --features vulkan --lib trellis -- --include-ignored --test-threads=1
       - name: Idol device attention agrees with the CPU kernel on Lavapipe
         run: |
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"

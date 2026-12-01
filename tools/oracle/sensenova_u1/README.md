@@ -5,13 +5,19 @@ Standing up the **official** reference implementation so the Rust port in
 
 Contract source of truth: [`docs/develop/SENSENOVA_U1.md`](../../../docs/develop/SENSENOVA_U1.md).
 
-> **STATUS: the oracle ran successfully; the Rust port does not match it yet.**
-> Reference tensors and a verified PNG exist (the replay driver reproduces the
-> official CLI's PNG bit-for-bit, `match_exact: true`). The port is proven exact
-> on the tokenizer, timesteps, initial noise, vision tower, both embedders and
-> the ConvDecoder, and correct on the prefix (understanding) pass — but the
-> generation-branch forward still diverges. Full measured results, the
-> localisation table and the next steps are in
+> **STATUS: the oracle runs and the Rust port matches it.**
+> The reference tensors and a verified PNG exist (the replay driver reproduces
+> the official CLI's PNG bit-for-bit, `match_exact: true`), and the port now
+> lands on the same image: 512×512, 4 steps, cfg 4.0, seed 42 — **43.83 dB**
+> PSNR against the official PNG on the Q8_0 fast path, **50.86 dB** with the
+> F16 GGUF. The same-weight replay (both sides on an F32 GGUF) tracks the
+> oracle's latent to `4.2e-7 → 2.2e-5` over the four steps.
+>
+> The two bugs that broke the image were **layout bugs in the port** (the
+> pixel→patch repack used `PATCH_SIZE` instead of `TOKEN_SIDE`, and the PNG
+> writer read the channel-major image as interleaved RGB) — not the
+> activation quantization the earlier session blamed. Measured results, the
+> localisation and the falsified hypotheses are in
 > [`validation.md`](validation.md).
 
 ---
@@ -29,6 +35,10 @@ Contract source of truth: [`docs/develop/SENSENOVA_U1.md`](../../../docs/develop
 | torch | `2.10.0+rocm7.2.4.git3d3aa833`, `torch.version.hip = 7.2.53211` |
 | GPU | 1 × gfx1100 (Radeon PRO W7900, 48 GB) visible to torch out of 8 host GPUs |
 | transformers | 5.24.0 | accelerate | 1.16.0 | numpy | 2.4.6 |
+| local python | CPython 3.12.3 (venv at the repo root) |
+| torch (local) | `2.8.0+cpu`, torchvision `0.23.0` |
+| transformers (local) | 5.19.0 | accelerate | 1.15.0 | numpy | 2.5.3 |
+| diffusers / gguf (local) | 0.43.0 / 0.19.0 | safetensors | 0.8.0 | pillow | 12.0.0 |
 | diffusers | 0.43.0 (GGUF dequant-on-forward path) | gguf | 0.19.0 | sentencepiece | 0.2.3 |
 
 > **Q8_0 is 20.7 GB, not ~9 GB.** Only 589 of 1116 tensors are quantized; the
@@ -170,10 +180,10 @@ Useful identities recorded in the manifest:
   recoverable, so the head can be validated without an extra dump.
 * `image_input = patchify(noise_init, 16, channel_first=True)` → `(1,1024,768)`.
 
-## 6. Status
+## 6. Status: the oracle runs locally, the remote is no longer needed
 
-**Blocked.** The remote stopped accepting SSH at ~09:37 Asia/Shanghai, right
-after the first smoke run was launched:
+The remote box was the original reference host. It stopped accepting SSH at
+~09:37 Asia/Shanghai, right after the first smoke run was launched:
 
 ```
 $ ssh -p 35879 root@36.150.116.206 'echo ALIVE'
@@ -190,9 +200,34 @@ port on the same fixed IP, and the old one dies. The Template also wipes
 `/root` and `/opt` unless a persistent volume is attached, so the 20.7 GB Q8_0
 GGUF, `/root/sn_oracle_venv` and `/tmp/sn_oracle` may all be gone.
 
-**To resume:** re-launch the Template, re-run
-`.../SSH-Radeon-Cloud/.../start-ssh-server.sh` in the JupyterLab terminal, then
-give the new `Port` to this workspace and run:
+**Resolved (2026-12-01): the oracle does not need the remote.** The oracle
+source is a plain git checkout (`github.com/OpenSenseNova/SenseNova-U1` @
+`d2d9bd1`) and the CPU torch wheel runs it on an ordinary host, so the whole
+reference (CLI smoke PNG, captured replay, per-layer probes) now runs on the
+same machine as the Rust port — which also removes the port-rotation tax from
+every re-verification.
+
+```bash
+# 1. oracle source + CPU torch venv
+curl -L https://codeload.github.com/OpenSenseNova/SenseNova-U1/tar.gz/d2d9bd1 \
+  | tar xz -C /tmp && mv /tmp/SenseNova-U1-* /tmp/sn_oracle
+python3 -m venv .venv
+.venv/bin/pip install torch --index-url https://download.pytorch.org/whl/cpu
+.venv/bin/pip install -e /tmp/sn_oracle diffusers transformers gguf numpy pillow
+
+# 2. the GGUF's own directory must carry config.json + the tokenizer files
+#    (AutoConfig / AutoTokenizer are loaded from there)
+python tools/oracle/sensenova_u1/make_reference.py \
+  --model_path <dir>/SenseNova-U1.6-8B-MoT-Q8_0.gguf --model_format gguf \
+  --device cpu --dtype float32 --out_dir ref512 --verify-png smoke.png
+
+# 3. per-layer probes (same weights, same seed, same contract)
+python tools/oracle/sensenova_u1/probe_trunk.py \
+  --model_path <dir>/SenseNova-U1.6-8B-MoT-Q8_0.gguf --model_format gguf \
+  --dtype float32 --out_dir probe
+```
+
+The remote path still works and is kept for the ROCm/GPU boxes:
 
 ```bash
 scp -P <newport> -i ~/.ssh/gouzi-remote tools/oracle/sensenova_u1/*.py \
@@ -313,6 +348,14 @@ the `*_mot_gen` projections.
 | `make_reference.py` | reference-tensor driver (captured replay of `t2i_generate`) |
 | `run_reference.sh` | remote one-shot: gguf header → CLI smoke → reference → tar |
 | `bootstrap_remote.sh` | remote one-shot: venv + oracle + deps, idempotent |
+| `download_quant.sh` | fetch one GGUF with a sha256 gate (one process at a time) |
 | `compare_naming.py` | GGUF tensor names vs oracle `state_dict()` 3-way diff |
 | `gguf_dump.py` | dependency-free GGUF header/tensor dumper |
+| `compare_trace.py` | diff the Rust `RMI_SENSENOVA_TRACE` dumps against the `.npy` reference, in pipeline order |
+| `compare_png.py` | diff two PNGs (PSNR, per-pixel fraction) |
+| `probe_trunk.py` | per-layer captures of the oracle's generation branch |
+| `probe_decoder.py` | run the oracle's ConvDecoder on a Rust-dumped decoder input |
+| `probe_prefix_l0.py` | capture the oracle's understanding-branch layer-0 internals |
+| `probe_qproj.py` | recompute one projection in Python from the GGUF weights |
+| `validation.md` | the measured validation record (what passes, what failed, and why) |
 | `reference/` | the dumped artifacts (copied back from the remote) |

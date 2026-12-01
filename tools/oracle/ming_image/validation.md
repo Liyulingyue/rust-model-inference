@@ -415,6 +415,12 @@ against a maximum absolute error of `1e-6`. The previous code produced
 `0.003936768`. The fixture passed after the cast. The end-to-end edit
 metrics above are from the earlier revision.
 
+After updating the branch to upstream `c6ee7632e`, the macOS release-fast
+library run with `vulkan,parity-trace` passed 2,084 tests. The upstream run
+passed 2,063 with the same nine failing cases. The 19 Ming model checks,
+four image-route checks and the Vulkan weight-only projection fixture all
+passed. Both revisions expose nine Cargo binary targets.
+
 The macOS `release-fast` library suite passed 1,924 tests at `c6ac6d0`
 and 1,904 at base `d700e2e`, with zero failures in either run. The new
 vision rotation fixture failed before the fix and passed afterward. The

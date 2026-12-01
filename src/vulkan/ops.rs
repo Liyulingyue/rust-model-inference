@@ -1,4 +1,5 @@
 mod cached_attention;
+mod trellis;
 pub(crate) use cached_attention::CachedAttention;
 
 use super::{GpuBuffer, VulkanContext, VulkanError};
@@ -1027,6 +1028,10 @@ pub(crate) fn required_activation_contracts(
     }
     let mut contracts = ActivationContracts::default();
     for &format in formats {
+        // Trellis transforms take F32 activations.
+        if format.trellis_bits().is_some() {
+            continue;
+        }
         match GpuWeightFormat::from_ggml_type(format).map_err(|error| error.to_string())? {
             GpuWeightFormat::Q8_0
             | GpuWeightFormat::Q4_0
@@ -2957,6 +2962,11 @@ impl PivoRuntime {
         context: &'static VulkanContext,
         capacity: PivoCapacity,
     ) -> Result<Self, VulkanError> {
+        if !context.shader_float64 {
+            return Err(VulkanError::UnsupportedShape(
+                "PiVo attention requires shaderFloat64".into(),
+            ));
+        }
         if capacity.activation == 0
             || capacity.rope_table == 0
             || capacity.weight == 0
@@ -4005,6 +4015,7 @@ pub(crate) enum TimestralOp {
 }
 
 pub(crate) struct Qwen3Ops<'a> {
+    trellis: trellis::TrellisBindings,
     context: &'a VulkanContext,
     arena: GpuBuffer,
     staging: Option<GpuBuffer>,
@@ -4289,6 +4300,7 @@ impl<'a> Qwen3Ops<'a> {
             staging,
             descriptor_pool,
             arena_bindings,
+            trellis: Default::default(),
             pipelines,
             q8_tiled: std::env::var("RUST_GPU_DP4A")
                 .map(|value| value != "0")
@@ -4890,6 +4902,17 @@ impl<'a> Qwen3Ops<'a> {
         token_rows: usize,
         input_stride: usize,
     ) -> Result<(), VulkanError> {
+        if self.record_trellis(
+            commands,
+            bindings,
+            input,
+            outputs,
+            n_in,
+            token_rows,
+            input_stride,
+        )? {
+            return Ok(());
+        }
         let format = bindings.weight_format(outputs.len())?;
         if bindings.weight_mode == GpuMatmulMode::WeightOnly {
             let (push, dispatch) = matmul_rows_push(
@@ -9258,10 +9281,13 @@ pub fn silu_ffn_scale_probe(context: &VulkanContext) -> Result<usize, String> {
     Ok(nonfinite)
 }
 
-pub(crate) fn check_qwen3_core_contract(context: &VulkanContext) -> Result<(), String> {
-    check_attention_scores_match_cpu_reduction(context)?;
+pub(crate) fn check_qwen3_core_contract(
+    context: &VulkanContext,
+    report: &mut dyn std::io::Write,
+) -> Result<(), String> {
+    check_attention_scores_match_cpu_reduction(context, report)?;
     check_softmax_f16_rounding(context)?;
-    check_attention_value_reduction(context)?;
+    check_attention_value_reduction(context, report)?;
     Ok(())
 }
 
@@ -9280,7 +9306,7 @@ pub(crate) fn check_q8_k_activation_contract(context: &VulkanContext) -> Result<
 }
 
 pub fn run_qwen3_operator_check(context: &VulkanContext, formats: &[&str]) -> Result<(), String> {
-    check_qwen3_core_contract(context)?;
+    check_qwen3_core_contract(context, &mut std::io::stdout())?;
     if std::env::var("SILU_SCALE_ONLY").is_err() {
         match silu_ffn_scale_probe(context) {
             Ok(0) => println!("operator=silu_mul_ffn_scale rows=3840 width={Z_IMAGE_FFN_WIDTH} finite=true"),
@@ -11217,7 +11243,10 @@ fn check_quantize_tie_even(context: &VulkanContext) -> Result<(), String> {
     Ok(())
 }
 
-fn check_attention_scores_match_cpu_reduction(context: &VulkanContext) -> Result<(), String> {
+fn check_attention_scores_match_cpu_reduction(
+    context: &VulkanContext,
+    report: &mut dyn std::io::Write,
+) -> Result<(), String> {
     const HEAD_DIM: usize = 64;
     let layout = ArenaLayout::build(HEAD_DIM, HEAD_DIM, 1, 1, HEAD_DIM, 1, 1, 1)
         .map_err(|error| error.to_string())?;
@@ -11278,7 +11307,8 @@ fn check_attention_scores_match_cpu_reduction(context: &VulkanContext) -> Result
     } else {
         3e-5
     };
-    check_close(
+    check_close_to(
+        report,
         "attention_score_reduction",
         &[actual],
         &[reference],
@@ -11287,7 +11317,10 @@ fn check_attention_scores_match_cpu_reduction(context: &VulkanContext) -> Result
     )
 }
 
-fn check_attention_value_reduction(context: &VulkanContext) -> Result<(), String> {
+fn check_attention_value_reduction(
+    context: &VulkanContext,
+    report: &mut dyn std::io::Write,
+) -> Result<(), String> {
     const SEQUENCE: usize = 12;
     let layout =
         ArenaLayout::build(32, 32, 1, 1, 1, 1, 1, SEQUENCE).map_err(|error| error.to_string())?;
@@ -11344,7 +11377,7 @@ fn check_attention_value_reduction(context: &VulkanContext) -> Result<(), String
             expected.to_bits()
         ));
     }
-    eprintln!("operator=attention_value_reduction exact=true");
+    let _ = writeln!(report, "operator=attention_value_reduction exact=true");
     Ok(())
 }
 
@@ -11600,6 +11633,24 @@ fn check_close(
     absolute_tolerance: f32,
     relative_tolerance: f32,
 ) -> Result<(), String> {
+    check_close_to(
+        &mut std::io::stdout(),
+        name,
+        gpu,
+        cpu,
+        absolute_tolerance,
+        relative_tolerance,
+    )
+}
+
+fn check_close_to(
+    report: &mut dyn std::io::Write,
+    name: &str,
+    gpu: &[f32],
+    cpu: &[f32],
+    absolute_tolerance: f32,
+    relative_tolerance: f32,
+) -> Result<(), String> {
     if gpu.len() != cpu.len() {
         return Err(format!(
             "{name} length mismatch: gpu={} cpu={}",
@@ -11625,7 +11676,8 @@ fn check_close(
             first_bad = Some((index, gpu, cpu, absolute, relative));
         }
     }
-    eprintln!(
+    let _ = writeln!(
+        report,
         "operator={name} max_abs={max_absolute:.3e} max_rel={max_relative:.3e} first_bad={:?}",
         first_bad.map(|value| value.0)
     );
@@ -12563,7 +12615,7 @@ mod tests {
         const ROWS: usize = 3;
         const OUTPUTS: usize = 5;
         let context = Box::leak(Box::new(crate::vulkan::VulkanContext::new().unwrap()));
-        check_qwen3_core_contract(context).unwrap();
+        check_qwen3_core_contract(context, &mut std::io::stderr()).unwrap();
         for width in [32, 128, 256] {
             let weight: Vec<u8> = (0..width * OUTPUTS)
                 .flat_map(|index| {
