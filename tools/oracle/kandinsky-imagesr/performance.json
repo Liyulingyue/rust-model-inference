@@ -71,5 +71,18 @@
     "reference_load_s": 9.8913,
     "reference_inference_s": 309.4375,
     "conditions": "Shared Ubuntu 24.04.4 x86_64 validation host. The first reference inference includes initialization and checkpoint dumps. Native end-to-end timings are pending readback."
+  },
+  "references_on_q8_http_validation_host": {
+    "native_source": "0cbee385aff9332ec9286b00e565adb0a4950efc",
+    "factor": 2,
+    "input": [157, 113],
+    "tiles": 1,
+    "reference_torch": "2.10.0+rocm7.2.4.git3d3aa833",
+    "reference_cpu_threads": 4,
+    "reference": [
+      {"weights": "released Q8_0", "load_s": 51.3960, "inference_s": 327.4900},
+      {"weights": "released BF16", "load_s": 186.2833, "inference_s": 45.5055}
+    ],
+    "conditions": "Shared Ubuntu 24.04.4 x86_64 validation host. Runs were serialized on the Radeon GPU with Q8_0 first. Inference includes checkpoint dumps."
   }
 }

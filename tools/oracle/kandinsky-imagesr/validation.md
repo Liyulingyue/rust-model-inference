@@ -27,7 +27,7 @@ CPU, Auto, and strict Vulkan are implemented for the format rows below. All rows
 | Transformer | CPU CLI / HTTP | Auto CLI / HTTP | Vulkan CLI / HTTP |
 | --- | --- | --- | --- |
 | Released BF16 safetensors | VAE encode gate failed / Pending | Pending / Pending | PNG passed, DiT gate failed / Pending |
-| Released Q8_0 GGUF | Pending / Pending | PNG passed, DiT gate failed / Pending readback | Pending / Pending |
+| Released Q8_0 GGUF | Pending / Pending | Prior PNG passed, DiT gate failed / Fused-build transport and VAE encode passed, PNG pending | Pending / Pending |
 | Converted F32 GGUF | Pending / Pending | Pending / Pending | Pending / Pending |
 | Converted F16 GGUF | Pending / Pending | Pending / Pending | Pending / Pending |
 | Converted BF16 GGUF | Pending / Pending | Pending / Pending | Pending / Pending |
@@ -93,6 +93,14 @@ On 2026-12-01 China Standard Time, a fresh Ubuntu 24.04.4 x86_64 host downloaded
 The strict run recorded Vulkan dispatches. With Vulkan discovery disabled, the strict CLI and server exited with codes 1 and 2 and reported that a usable Vulkan device was required. The CLI rejected factor 3 before model loading.
 
 The host completed and hashed F32, F16, BF16, Q8_0, Q4_0 and Q4_1 transformer exports. Both native BF16 ×2 runs reached DiT before SSH closed. Their final PNGs and HTTP results, the same-input encoder diagnostics, and the remaining format matrix are pending readback.
+
+## Released Q8_0 HTTP with fused bicubic
+
+On 2026-12-01, another Ubuntu 24.04.4 x86_64 host verified all three release weights and ran the pinned BF16 and Q8_0 references on the Radeon GPU. Both produced 314 × 226 PNGs. The same-host Q8_0 versus BF16 reference comparison measured 55.96292 dB PSNR and maximum pixel error 4. The VAE encoded latents agreed with relative RMSE 0. The Q8_0 DiT prediction and corrected latent differed from BF16 by relative RMSE 0.02750150 and 0.00290104, respectively. The native Q8_0 comparison uses the Q8_0 reference.
+
+The fused bicubic server returned `ok` on health. It returned 400 for factor 3, 422 for an unknown option, 404 for the text-to-image route, and 429 for a second request while the valid request was rendering. The valid Auto request dispatched Vulkan work. Against the Q8_0 reference, its bicubic tile had maximum absolute error 1.78814e-7 and its encoded latent had relative RMSE 0.01706157 against 0.025.
+
+The reference PNG and mandatory checkpoints for each released precision were archived with checksums for reuse across validation hosts. The last native HTTP snapshot recorded 40 attention calls and a DiT block 24 checkpoint. SSH began refusing connections during DiT. The final native PNG and the CLI comparison are pending readback.
 
 ## Engineering checks
 
