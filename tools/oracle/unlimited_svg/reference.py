@@ -54,10 +54,11 @@ def load_export(model, path):
     assert reader.get_field("general.architecture").contents() == "unlimited-svg"
     assert reader.get_field("unlimited_svg.source_sha256").contents() == PIN["model-00001-of-000001.safetensors"]
     weights = {entry.name: entry for entry in reader.tensors}
-    for name, tensor in model.named_parameters():
-        entry = weights[name]
-        array = gguf.quants.dequantize(entry.data, entry.tensor_type)
-        tensor.copy_(torch.from_numpy(np.array(array, copy=True).reshape(tuple(tensor.shape))))
+    with torch.no_grad():
+        for name, tensor in model.named_parameters():
+            entry = weights[name]
+            array = gguf.quants.dequantize(entry.data, entry.tensor_type)
+            tensor.copy_(torch.from_numpy(np.array(array, copy=True).reshape(tuple(tensor.shape))))
 
 
 def chunk_global_attention(torch):
