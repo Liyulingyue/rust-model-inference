@@ -169,6 +169,8 @@
         "decode_s": 132.588,
         "wall_s": 1780.011,
         "cumulative_submissions": 11807,
+        "official_cpu_f32_edit_step_s": 1714.447,
+        "official_cpu_f32_edit_decode_s": 107.771,
         "context": "The replacement host ran several concurrent CPU and GPU jobs. The PNG checksum matched the strict Vulkan HTTP edit."
       },
       "cli_q4_k_strict_vulkan": {
@@ -221,6 +223,18 @@
         "wall_s": 422.623,
         "cumulative_submissions": 6015
       },
+      "cli_q5_k_strict_vulkan_repeat": {
+        "commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
+        "host_threads": 8,
+        "conditioning_s": 41.416,
+        "denoise_s": 397.139,
+        "decode_s": 75.714,
+        "wall_s": 519.207,
+        "cumulative_submissions": 6015,
+        "official_cpu_f32_denoise_s": 262.711,
+        "official_cpu_f32_decode_s": 54.192,
+        "context": "The replacement host reproduced the original pack and PNG checksums with other workloads active."
+      },
       "cli_q6_k_strict_vulkan": {
         "commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
         "host_threads": 8,
@@ -229,6 +243,8 @@
         "decode_s": 124.872,
         "wall_s": 819.027,
         "cumulative_submissions": 6015,
+        "official_cpu_f32_denoise_s": 539.496,
+        "official_cpu_f32_decode_s": 121.249,
         "context": "The pack used the temporary Linux search implementation. Other CPU and device workloads were active."
       },
       "cli_bf16_auto": {

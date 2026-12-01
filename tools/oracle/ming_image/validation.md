@@ -619,7 +619,10 @@ step. It returned a 1024 × 1024 RGBA PNG in 1,780.011 seconds while the
 CPU and device were shared with other workloads. RADV recorded 11,807
 submissions, including 34 DiT attention calls and 37 decoder convolutions.
 The CLI PNG had the same SHA-256 as the strict Vulkan HTTP edit on the
-previous instance.
+previous instance. The pinned F32 CPU reference passed all 47 checks with
+the same F16 pack, conditioning, reference pixels, and seed. The encoder
+mean and final latent relative RMSE were `0.000527131` and `0.00132048`.
+The PNG and alpha MAE were `0.256405` and `0.879282`, respectively.
 
 The Q6_K pack used a temporary compiled implementation of the converter's
 inner search on Linux. It passed ten golden payload digests and three
@@ -632,6 +635,17 @@ match for Q6_K. Its full-checkpoint export remains unverified.
 The strict Vulkan CLI at `edbf2de67` generated a 1024 × 1024 RGBA PNG
 from the pack in 819.027 seconds. RADV recorded 6,015 submissions,
 including 34 DiT attention calls and 37 decoder convolutions.
+Compared against the independently decoded Q6_K pack with common
+conditioning and seed, all 45 checks passed. Final latent relative RMSE
+was `7.82191e-6`, and PNG MAE was `0.000389099`.
+
+On the replacement instance a temporary compiled Q5_K search reproduced
+the entire SHA-256 of the Q5_K pack previously produced by the repository
+converter. Strict Vulkan generated the same PNG checksum as the previous
+instance. The repeat took 519.207 seconds and recorded 6,015 device
+submissions. The F32 reference decoded the same pack independently.
+With common conditioning and seed, all 45 checks passed. Final latent
+relative RMSE was `6.95855e-6`, and PNG MAE was `0.000223398`.
 
 ## Coverage
 
@@ -653,14 +667,14 @@ and payloads for all 16,302 retained tensors against the source Safetensors.
 | Original mixed BF16/F32 safetensors | CLI and HTTP generation produced matching RGBA PNGs. The HTTP edit retry passed and compared against strict Vulkan. Full-stack text gate failed. CLI edit pending. | HTTP generation and edit used RADV and passed comparison against their CLI outputs. The fixed CLI edit also completed on RADV. CLI generation and fallback checks pending. | CLI generation and edit passed when supplied common conditioning. HTTP generation passed comparison against CPU, and HTTP edit matched CLI pixels. Independent BF16 edit vision alignment remains above the gate. |
 | Native GGUF | Implemented / not run | CLI generation returned a 1024 × 1024 RGBA PNG on Vulkan. Independent text and image gates failed. CLI edit and HTTP pending. | Implemented / not run |
 | F32 GGUF | Implemented / not run | CLI without a Vulkan driver fell back to CPU and passed the image comparison against strict Vulkan. Auto-device, CLI edit, and HTTP pending. | CLI generation passed all 45 same-pack diffusion and image checks with common conditioning. CLI edit and HTTP pending. |
-| F16 GGUF | Implemented / not run | Implemented / not run | CLI generation passed 45 checks and HTTP editing passed 47 with common conditioning. Both CLI and HTTP capabilities completed on RADV with matching PNGs for each capability. Independent text and image exceeded their gates. |
+| F16 GGUF | Implemented / not run | Implemented / not run | CLI generation passed 45 checks. CLI and HTTP editing each passed 47 checks with common conditioning. Both CLI and HTTP capabilities completed on RADV with matching PNGs for each capability. Independent text and image exceeded their gates. |
 | BF16 GGUF | Implemented / not run | CLI generation passed all 45 same-pack diffusion and image checks with common conditioning. CLI edit and HTTP pending. | Implemented / not run |
 | Q8_0 GGUF | CLI generation passed the same-GGUF DiT and decoder checks with common conditioning. CLI edit and HTTP pending. | HTTP generation and edit completed on RADV at `63acd4c`. The edit passed all 47 same-pack diffusion and image checks with common conditioning. Independent text replay exceeded the gate. CLI pending. | CLI generation passed the same-GGUF DiT and decoder checks with common conditioning. The image gate against unquantized weights failed. Edit and HTTP pending. |
 | Q4_0 GGUF | Implemented / not run | Implemented / not run | CLI generation passed all 45 same-pack checks with common conditioning. CLI edit and HTTP pending. |
 | Q4_1 GGUF | Implemented / not run | Implemented / not run | CLI generation passed all 45 same-pack checks with common conditioning. CLI edit and HTTP pending. |
 | Q4_K GGUF | Implemented / not run | HTTP generation ran on RADV and passed the comparison against strict CLI. CLI and HTTP editing pending. | CLI generation and all 45 same-pack diffusion and image checks passed with common conditioning. Chained Bailing replay exceeded the text gate. CLI edit and HTTP pending. |
-| Q5_K GGUF | Implemented / not run | Implemented / not run | CLI generation completed on RADV. Numerical comparison, CLI editing, and HTTP pending. |
-| Q6_K GGUF | Implemented / not run | Implemented / not run | CLI generation completed on RADV with the temporarily accelerated export. Numerical comparison, CLI editing, and HTTP pending. |
+| Q5_K GGUF | Implemented / not run | Implemented / not run | CLI generation passed all 45 same-pack checks with common conditioning. CLI editing and HTTP pending. |
+| Q6_K GGUF | Implemented / not run | Implemented / not run | CLI generation passed all 45 same-pack checks with common conditioning using the temporarily accelerated export. CLI editing and HTTP pending. |
 
 The GGUF converter passed unit checks for all formats and produced the real
 Q8_0 pack with SHA-256
