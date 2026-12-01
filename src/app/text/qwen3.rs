@@ -26,6 +26,7 @@ pub fn run_chat_runtime(
     temperature: f32,
     repetition_penalty: f32,
     jinja: &crate::prompt::jinja::Options,
+    thinking: Option<bool>,
 ) -> Result<(), String> {
     let mut jinja = jinja.clone();
     jinja.jinja = true;
@@ -44,7 +45,9 @@ pub fn run_chat_runtime(
             },
         }],
         true,
-        Some(true),
+        // The server honours the request's `enable_thinking` and defaults to
+        // on, so the CLI default has to be the same one.
+        Some(thinking.unwrap_or(true)),
     )?;
     let arch = crate::app::arch_of(options.source.as_ref());
     let mut request = crate::ops::generation_runtime::GenerationRequest::new(ids, max_tokens);

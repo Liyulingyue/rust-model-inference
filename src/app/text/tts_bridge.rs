@@ -34,6 +34,7 @@ pub fn run_multimodal_with_tts_postproc(
     tts_mmproj: &Path,
     wav_out: &Path,
     language: &str,
+    thinking: Option<bool>,
 ) -> Result<(), String> {
     let reply = run_multimodal_with_video_capture_text(
         Arc::clone(&llm_source),
@@ -49,6 +50,7 @@ pub fn run_multimodal_with_tts_postproc(
         prefill_batch_size,
         max_context,
         repetition_penalty,
+        thinking,
     )?;
     eprintln!(
         "Omni → TTS: captured {} chars from reply; running TTS...",
@@ -99,6 +101,7 @@ pub fn run_multimodal_with_video_capture_text(
     prefill_batch_size: usize,
     _max_context: usize,
     _repetition_penalty: f32,
+    thinking: Option<bool>,
 ) -> Result<String, String> {
     let owned_source = Arc::clone(&llm_source);
     let arch = llm_source
@@ -140,6 +143,7 @@ pub fn run_multimodal_with_video_capture_text(
             // TTS capture has no chat-template switch; it always uses the
             // hand-built prompt layout.
             &crate::prompt::jinja::Options::default(),
+            thinking,
         );
     }
     Err(format!(

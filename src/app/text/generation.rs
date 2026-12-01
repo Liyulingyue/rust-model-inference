@@ -430,6 +430,7 @@ pub fn run_interactive_qwen35(
     repetition_penalty: f32,
     // See `run_interactive`: the REPL must honour the chat-template flags.
     jinja: &crate::prompt::jinja::Options,
+    thinking: Option<bool>,
 ) -> Result<(), String> {
     println!("=== RustModelInference Interactive Mode (qwen35) ===");
     println!("Type your prompt and press Enter. Ctrl+C to exit.\n");
@@ -465,6 +466,7 @@ pub fn run_interactive_qwen35(
             max_context,
             repetition_penalty,
             jinja,
+            thinking,
         )?;
         println!();
     }
