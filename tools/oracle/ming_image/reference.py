@@ -314,9 +314,7 @@ def run_diffusion(args):
             # The decoder can use the transformer's VRAM after the final step.
             transformer.to("meta")
             torch.cuda.empty_cache()
-        result = decode(*inputs, **kwargs)
-        dump(args.out, "vae.decoder.output", result[0][0, :, 0])
-        return result
+        return decode(*inputs, **kwargs)
 
     def capture_encode(*inputs, **kwargs):
         result = encode(*inputs, **kwargs)
@@ -330,6 +328,10 @@ def run_diffusion(args):
     pipe.vae.encode = capture_encode
     pipe.vae.post_quant_conv.register_forward_hook(
         lambda _, inputs, result: dump(args.out, "vae.decoder.post_quant", result[0, :, 0])
+    )
+    # The VAE clamps this tensor after calling its decoder.
+    pipe.vae.decoder.register_forward_hook(
+        lambda _, inputs, result: dump(args.out, "vae.decoder.output", result[0, :, 0])
     )
 
     if args.trace_dit:

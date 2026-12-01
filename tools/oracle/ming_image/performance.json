@@ -42,8 +42,46 @@
     }
   },
   "rust": {
-    "end_to_end": null,
-    "reason": "The CPU and tiled Vulkan renders reached the DiT transformer before the SSH connection was refused. Complete render timings are pending."
+    "end_to_end": {
+      "run_date": "2026-12-01",
+      "commit": "b4d29ed1f694fb971a6d21a3665efa37d570b91f",
+      "hardware": "EPYC 9334 and RADV NAVI31 with a 16-core CPU quota",
+      "input": "Native mixed BF16/F32 weights, WELCOME sign prompt, 1024 x 1024, seed 42, one step",
+      "context": "Validation with concurrent workloads, parity tracing, and 24 host threads per Rust process",
+      "cli_cpu": {
+        "conditioning_s": 82.054,
+        "denoise_s": 956.620,
+        "decode_s": 269.037
+      },
+      "cli_strict_vulkan": {
+        "conditioning_s": 228.893,
+        "denoise_s": 576.127,
+        "decode_s": 72.350,
+        "wall_s": 882.602,
+        "cumulative_submissions": 6015
+      },
+      "http_cpu": {
+        "generation_request_s": 1347.765
+      },
+      "official_f32_cpu_from_rust_condition": {
+        "host_threads": 8,
+        "load_s": 29.194,
+        "denoise_s": 236.422,
+        "decode_s": 88.788,
+        "wall_s": 374.275
+      },
+      "official_f32_cpu_vae_on_rust_latent": {
+        "load_s": 2.876,
+        "elapsed_s_including_load": 191.016
+      },
+      "cli_q8_0_strict_vulkan": {
+        "host_threads": 12,
+        "conditioning_s": 29.195,
+        "denoise_s": 355.745,
+        "decode_s": 102.814,
+        "wall_s": 490.577
+      }
+    }
   },
   "text_to_image_1024_seed42_2026_12_01": {
     "official_bf16_text_load_s": 1061.494,

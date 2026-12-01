@@ -218,26 +218,72 @@ The query tiles now reuse a single K/V upload per attention call. The
 sampled CPU comparison while reducing host writes from 4,216,304,640 bytes
 to 188,789,760 bytes. The existing MiniCPM-V full and windowed Vulkan
 attention regression passed on the same host before and after the change.
-The upload change still needs a real-weight RADV run.
+
+## Real-weight generation and decoder comparison
+
+On 2026-12-01, an EPYC 9334 instance with RADV NAVI31 verified all 16 shards
+and built both release-fast binaries from `b4d29ed1f`. The released tokenizer
+case and the 4097-row Vulkan attention regression passed on the instance.
+The attention regression counted 188,789,760 host-write bytes for Q/K/V
+after warmup. The real strict Vulkan CLI completed 34 DiT attention calls
+and 37 decoder convolution calls on the device, with 6,015 cumulative
+submissions.
+
+For the fixed WELCOME sign prompt, seed 42, and one sampling step, both native
+CLIs and `POST /v1/images/generations` under CPU returned 1024 × 1024 RGBA
+PNGs. The CPU CLI and HTTP images had zero pixel error. CLI CPU and strict
+Vulkan passed all 45 checks for conditioning, noise, DiT, latent and decoder
+outputs. The final latent had relative RMSE `9.5101e-6` against the `0.03`
+gate. Their PNG MAE was `0.001374` against the `6.0` gate, with a maximum
+channel difference of one byte. The concurrent run timings are in
+[performance.json](performance.json).
+
+With the same Rust text conditioning and seed, pinned official F32 PyTorch
+on the same machine's CPU passed comparisons for all 30 DiT blocks against
+both Rust backends. The Rust CPU and Vulkan latent relative RMSE values were
+`4.6074e-6` and `8.2617e-6`. Their PNG MAE values against the official image
+were `0.0004652` and `0.0010183`.
+
+Running the pinned official F32 VAE on the CPU CLI's exact latent isolated
+the decoder. Relative RMSE was `9.1404e-8` after post-quant convolution and
+`5.0608e-7` before clamping, within the `0.08` gate. The PNG MAE against Rust
+was `2.3127e-5`. The older reference recorded its decoder output after
+clamping, which added `0.017802` relative RMSE on this case. The reference
+now captures the decoder tensor before clamping. The PNG comparison covers
+the clamped and quantized output.
+
+PyTorch ROCm initialized and allocated the first eight BF16 elements but
+stalled at `fill_`. The minimal test timed out with exit 124 both with the
+default environment and with SDMA disabled. The VAE comparison used the
+pinned F32 implementation on the same machine's CPU.
+
+The independent PyTorch CPU text run used F32 router logits. Its first
+failed relative RMSE check was layer 6 at `0.055781` against `0.05`.
+Direct conditioning was `0.103912`. The pinned ROCm run above used BF16
+router logits and first failed at layer 17.
+
+The real Q8_0 GGUF also produced a 1024 × 1024 RGBA PNG under strict Vulkan.
+Against the unquantized Vulkan render at the same prompt and seed, its
+pixel MAE was `19.964` with alpha-channel MAE `49.353`. Both exceed the
+existing image gates. The independent same-GGUF comparison remains pending.
 
 ## Coverage
 
 The initial real CLI trace reached text conditioning and DiT on CPU and
 strict Vulkan. Strict Vulkan reported 951 cumulative submissions, including
 67 static transfers, while running native BF16 DiT weights. This earlier
-build offloaded only DiT projections. The implementation now also dispatches
-DiT attention and eligible decoder convolutions through shared device
-operators. The tiled run verified real DiT attention dispatch. The final
-decoder dispatch and end-to-end result remain pending.
+build offloaded only DiT projections. The newer natively weighted run above
+verified DiT attention, eligible decoder convolutions, and the complete CLI
+generation path on the device.
 
 | Weight | CPU, CLI / HTTP | Auto, CLI / HTTP | Strict Vulkan, CLI / HTTP |
 | --- | --- | --- | --- |
-| Original mixed BF16/F32 safetensors | CLI reached DiT and full-stack text parity failed. HTTP started and malformed requests returned 400. Completed Rust images pending. | Server accepted requests. End-to-end and fallback evidence pending. | CLI ran DiT projections and attention on RADV. End-to-end and HTTP runs pending. |
+| Original mixed BF16/F32 safetensors | CLI and HTTP generation produced matching RGBA PNGs. Full-stack text gate failed. Edit results pending. | Server accepted requests. End-to-end and fallback evidence pending. | CLI generation produced an RGBA PNG and passed the CPU comparison. CLI edit and HTTP results pending. |
 | Native GGUF | Implemented / not run | Implemented / not run | Implemented / not run |
 | F32 GGUF | Implemented / not run | Implemented / not run | Implemented / not run |
 | F16 GGUF | Implemented / not run | Implemented / not run | Implemented / not run |
 | BF16 GGUF | Implemented / not run | Implemented / not run | Implemented / not run |
-| Q8_0 GGUF | Full GGUF converted and hashed; inference pending | Implemented / not run | Implemented / not run |
+| Q8_0 GGUF | Full GGUF converted and hashed. CPU render pending. | Implemented / not run | CLI generation produced an RGBA PNG. Unquantized image gate failed. Same-GGUF comparison, edit, and HTTP pending. |
 | Q4_0 GGUF | Implemented / not run | Implemented / not run | Implemented / not run |
 | Q4_1 GGUF | Implemented / not run | Implemented / not run | Implemented / not run |
 | Q4_K GGUF | Implemented / not run | Implemented / not run | Implemented / not run |
@@ -257,9 +303,8 @@ in this checkpoint, so JEV and streaming checks are inapplicable.
 ## Reproduction and gaps
 
 See the [commands](README.md) and [CLI and HTTP usage](../../../docs/develop/MING_IMAGE.md).
-The isolated DiT and VAE test and Rust PNG results remain pending after
-the SSH endpoint closed. The full-stack text gate still fails after layer
-16. Compare the stock and stable routers with the same diffusion dtype to
+The full-stack text gate still fails after layer 16 in the pinned ROCm run.
+Compare the stock and stable routers with the same diffusion dtype to
 quantify their effect on the generated image.
 Run native and mixed quantized formats under CPU, Auto, and strict Vulkan
 through both entry points, compare the exact stage ordering and numerical
@@ -270,4 +315,4 @@ For the same-GGUF comparison, the [reference command](README.md#compare-a-gguf-a
 reconstructs the official safetensors layout with upstream block decoding.
 All ten export formats reopened with the expected tensor shapes on small
 fixtures. The Q8_0 fixture also matched the expected dequantized values.
-Real-weight comparisons still require a working inference host.
+The independent same-GGUF render comparison remains pending.
