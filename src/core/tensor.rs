@@ -70,6 +70,13 @@ pub enum GGMLType {
     I2_S = 36,
     Q1_0 = 41,
     Q2_0 = 42,
+    // Fork-specific NariQ v1 types. Blocks span 16 rows; a row is not independently coded.
+    Trl1 = 44,
+    Trl2 = 45,
+    Trl3 = 46,
+    Trl4 = 47,
+    Trl5 = 48,
+    Trl6 = 49,
     PQ2_0 = 142,
     PTQ1_0 = 143,
 }
@@ -109,8 +116,23 @@ impl GGMLType {
             36 => Some(Self::I2_S),
             41 => Some(Self::Q1_0),
             42 => Some(Self::Q2_0),
+            44 => Some(Self::Trl1),
+            45 => Some(Self::Trl2),
+            46 => Some(Self::Trl3),
+            47 => Some(Self::Trl4),
+            48 => Some(Self::Trl5),
+            49 => Some(Self::Trl6),
             142 => Some(Self::PQ2_0),
             143 => Some(Self::PTQ1_0),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn trellis_bits(self) -> Option<usize> {
+        match self {
+            Self::Trl1 | Self::Trl2 | Self::Trl3 | Self::Trl4 | Self::Trl5 | Self::Trl6 => {
+                Some((self as usize) - Self::Trl1 as usize + 1)
+            }
             _ => None,
         }
     }
@@ -151,6 +173,12 @@ impl GGMLType {
             Self::Q2_0 => (64, 18),
             Self::PQ2_0 => (128, 34),
             Self::PTQ1_0 => (128, 28),
+            Self::Trl1 => (16, 2),
+            Self::Trl2 => (16, 4),
+            Self::Trl3 => (16, 6),
+            Self::Trl4 => (16, 8),
+            Self::Trl5 => (16, 10),
+            Self::Trl6 => (16, 12),
         }
     }
 

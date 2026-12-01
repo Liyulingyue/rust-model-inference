@@ -32,6 +32,9 @@ fn check_eligibility(facts: &EligibilityFacts) -> Result<(), String> {
         return Err("unsupported Qwen3.5 Vulkan weight format: no weights".into());
     }
     for &format in &facts.weight_formats {
+        if format.trellis_bits().is_some() {
+            continue;
+        }
         GpuWeightFormat::from_ggml_type(format).map_err(|error| error.to_string())?;
     }
     if let Some(operation) = facts.unrecorded_operations.first() {
@@ -892,6 +895,7 @@ struct MhcBindings {
     shape: MhcShape,
     norm: OperatorBindings,
     routers: Vec<[MhcRouterBindings; 2]>,
+    rope: Option<crate::models::sensenova_loop::rope::YarnRope>,
 }
 
 /// The draft head's output.
@@ -924,6 +928,7 @@ pub(crate) struct Qwen35VulkanSession {
     layers: Vec<LayerBindings>,
     plan: Vec<usize>,
     mhc: Option<MhcBindings>,
+    interleaved_mrope: bool,
     /// The draft head's weights, when the checkpoint has a head.
     mtp: Option<MtpBindings>,
     output_norm: OperatorBindings,
@@ -1046,6 +1051,15 @@ impl Qwen35VulkanSession {
                 .and_then(|n| count.checked_add(n))
                 .ok_or(VulkanError::OutOfMemory)
         })?;
+        let descriptor_capacity = descriptor_capacity
+            .checked_add(
+                model
+                    .output_weight
+                    .kernel
+                    .trellis()
+                    .map_or(0, |w| w.bands.len() - 1),
+            )
+            .ok_or(VulkanError::OutOfMemory)?;
         let descriptor_capacity = descriptor_capacity
             .checked_add(routing.as_ref().map_or(0, |r| 1 + r.routers.len() * 4))
             .ok_or(VulkanError::OutOfMemory)?;
@@ -1312,6 +1326,7 @@ impl Qwen35VulkanSession {
                 end: m.end,
                 norm,
                 routers,
+                rope: routing.rope.cloned(),
                 shape: MhcShape {
                     width: config.n_embd,
                     streams: m.streams,
@@ -1381,6 +1396,7 @@ impl Qwen35VulkanSession {
             _buffers: buffers,
             layers,
             plan,
+            interleaved_mrope: model.interleaved_mrope || mhc.is_some(),
             mhc,
             mtp,
             output_norm,
@@ -1623,6 +1639,7 @@ impl Qwen35VulkanSession {
             recurrent_head_dim,
             config.norm_eps,
             rows,
+            self.mhc.is_some(),
         )?;
         self.ops.record_qwen35_recurrent_ssm_layout(
             commands,
@@ -2048,13 +2065,22 @@ impl Qwen35VulkanSession {
             None => None,
         };
         for (row, &position) in positions.iter().enumerate() {
+            if let Some(rope) = self.mhc.as_ref().and_then(|m| m.rope.as_ref()) {
+                rope.fill_coefficients(
+                    &mut self.rope[row * config.rope_dimension_count
+                        ..(row + 1) * config.rope_dimension_count],
+                    position,
+                    config.rope_dimension_sections,
+                );
+                continue;
+            }
             fill_mrope_layout(
                 &mut self.rope
                     [row * config.rope_dimension_count..(row + 1) * config.rope_dimension_count],
                 position,
                 config.rope_dimension_sections,
                 config.rope_freq_base,
-                self.mhc.is_some(),
+                self.interleaved_mrope,
             )
             .map_err(VulkanError::UnsupportedShape)?;
         }
@@ -2340,7 +2366,7 @@ impl Qwen35VulkanSession {
             if self.mhc.is_some() {
                 let name = format!("loop.visit.{layer_index}");
                 if crate::parity_trace::enabled(&name) {
-                    // A staged readback records a transfer under the same submission guard.
+                    // Staged readback acquires the submission lock itself.
                     commands.submit_and_wait()?;
                     let (region, width) = routed
                         .filter(|m| physical + 1 != m.end)
@@ -2659,7 +2685,7 @@ impl Qwen35VulkanSession {
                 [position, position, position, 0],
                 config.rope_dimension_sections,
                 config.rope_freq_base,
-                self.mhc.is_some(),
+                self.interleaved_mrope,
             )
             .map_err(VulkanError::UnsupportedShape)?;
         }
@@ -3044,6 +3070,12 @@ fn bind_weight(
     weight: &Weight<'_>,
     label: &str,
 ) -> Result<Projection, VulkanError> {
+    if let Some(trellis) = weight.kernel.trellis() {
+        return Ok(Projection {
+            weights: ops.bind_trellis(buffers, trellis)?,
+            input_map: None,
+        });
+    }
     let (buffer, format) = upload_weight(buffers, weight, label)?;
     let binding = ops.bind_weight_buffers_mode(&[buffer], &[format.format], format.mode)?;
     bind_projection(ops, buffers, binding, weight.kernel.hadamard_input_map())
@@ -3054,26 +3086,28 @@ fn bind_weight_group<const N: usize>(
     buffers: &mut UploadedBuffers,
     weights: [(&Weight<'_>, &str); N],
 ) -> Result<WeightBindings<N>, VulkanError> {
-    let formats = weights
-        .iter()
-        .map(|(w, _)| GpuMatmulSpec::prepared(w))
-        .collect::<Result<Vec<_>, _>>()?;
-    let map = weights[0].0.kernel.hadamard_input_map();
-    if formats.iter().all(|f| *f == formats[0])
-        && weights
+    if !weights.iter().any(|(w, _)| w.kernel.trellis().is_some()) {
+        let formats = weights
             .iter()
-            .all(|(w, _)| w.kernel.hadamard_input_map() == map)
-    {
-        let gpu_buffers = weights
-            .into_iter()
-            .map(|(w, label)| buffers.upload(&validated_weight_bytes(w, label)?))
+            .map(|(w, _)| GpuMatmulSpec::prepared(w))
             .collect::<Result<Vec<_>, _>>()?;
-        let binding = ops.bind_weight_buffers_mode(
-            &gpu_buffers,
-            &formats.iter().map(|spec| spec.format).collect::<Vec<_>>(),
-            formats[0].mode,
-        )?;
-        return bind_projection(ops, buffers, binding, map).map(WeightBindings::Grouped);
+        let map = weights[0].0.kernel.hadamard_input_map();
+        if formats.iter().all(|f| *f == formats[0])
+            && weights
+                .iter()
+                .all(|(w, _)| w.kernel.hadamard_input_map() == map)
+        {
+            let gpu_buffers = weights
+                .into_iter()
+                .map(|(w, label)| buffers.upload(&validated_weight_bytes(w, label)?))
+                .collect::<Result<Vec<_>, _>>()?;
+            let binding = ops.bind_weight_buffers_mode(
+                &gpu_buffers,
+                &formats.iter().map(|spec| spec.format).collect::<Vec<_>>(),
+                formats[0].mode,
+            )?;
+            return bind_projection(ops, buffers, binding, map).map(WeightBindings::Grouped);
+        }
     }
     let split = weights
         .into_iter()

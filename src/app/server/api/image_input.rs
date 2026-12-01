@@ -207,9 +207,7 @@ fn strip_data_uri(source: &str) -> Option<&str> {
 }
 
 fn decode_base64(payload: &str, what: &str) -> Result<Vec<u8>, String> {
-    let cleaned: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
-    base64::engine::general_purpose::STANDARD
-        .decode(cleaned.as_bytes())
+    super::super::encoding::base64_decode(payload)
         .map_err(|error| format!("{what} base64 decode failed: {error}"))
 }
 

@@ -4,8 +4,11 @@ mod audio_speech;
 mod auk;
 mod decision;
 mod diffusion;
+mod encoding;
 mod forecast;
+mod geometry;
 mod image_generation;
+mod page_ocr;
 mod prediction;
 mod rerank;
 mod speech;
@@ -43,7 +46,7 @@ use crate::models::qwen3::tts::speaker::{reference_wav_to_mel, Qwen3TtsSpeakerEn
 use crate::models::qwen3::tts::{predictor_top_k, Qwen3TtsTalker, TtsPrompt, TtsSession};
 use crate::models::qwen3::Qwen3Model;
 
-const USAGE: &str = "Usage: rust-model-server --model <path.gguf-or-ggufrs> [--mmproj ...] [--audio ...] [--image ...] [--tts] [--enhance (RE-USE safetensors; POST /v1/audio/enhancements)] [--embedding] [--host 0.0.0.0] [--port 8080] [--threads 4] [--compute cpu|auto|vulkan (default cpu); --gpu aliases auto] [--kv-cache f16|f32] [--prefill-batch-size N (default 64)] [--allow-remote-images] [--vae ... --text-encoder ... selects the AuK audio backend: /v1/audio/speech and /v1/audio/generations] [--model <dit.gguf> --text-encoder <text.gguf> --vae <vae.gguf> selects the image-generation backend (P-JiT, Z-Image, ERNIE-Image): POST /v1/images/generations]\nTHX-02: --model <thx02.gguf> [--decision-thinker thinker.gguf] [--max-context N] selects /v1/decide, /v1/decide/batch and applicable /v1/jev/* routes; generation options are unsupported";
+const USAGE: &str = "Usage: rust-model-server --model <path.gguf-or-ggufrs> [--mmproj ...] [--audio ...] [--image ...] [--tts] [--enhance (RE-USE safetensors; POST /v1/audio/enhancements)] [--embedding] [--host 0.0.0.0] [--port 8080] [--threads 4] [--compute cpu|auto|vulkan (default cpu); --gpu aliases auto] [--kv-cache f16|f32] [--prefill-batch-size N (default 64)] [--allow-remote-images] [--vae ... --text-encoder ... selects the AuK audio backend: /v1/audio/speech and /v1/audio/generations] [--model <dit.gguf> --text-encoder <text.gguf> --vae <vae.gguf> selects the image-generation backend (P-JiT, Z-Image, ERNIE-Image): POST /v1/images/generations] [--components <models root> with --model <Idol directory> selects the image-to-3D backend: POST /v1/3d/generations with {\"image\":\"object.png\",\"options\":{...}} returns a binary Gaussian PLY and an x-camera header]\nTHX-02: --model <thx02.gguf> [--decision-thinker thinker.gguf] [--max-context N] selects /v1/decide, /v1/decide/batch and applicable /v1/jev/* routes; generation options are unsupported";
 
 // =============================================================================
 // Backend types
@@ -94,6 +97,7 @@ enum Backend {
     /// text routes and adds the image prediction route.
     WeVisOne(WeVisOneBackend),
     UnlimitedOcr(UnlimitedOcrBackend),
+    Idol(IdolBackend),
     Embedding(EmbeddingBackend),
     Asr(AsrBackend),
     HySimulMt(HySimulMtBackend),
@@ -114,6 +118,9 @@ enum Backend {
     Gliner2(Gliner2Backend),
     Gliner2Boundary(Gliner2BoundaryBackend),
     Timestral(TimestralBackend),
+    /// OCRia-nano-1: a page-image OCR pipeline in one GGUF (line detector,
+    /// script router, four CTC recognizers). Serves `/v1/ocr`.
+    Ocria(Arc<crate::models::ocria::Model>),
     Decision(crate::models::decision::Engine),
 }
 
@@ -140,6 +147,8 @@ impl Backend {
             Self::Gliner2(_) => "gliner2",
             Self::Gliner2Boundary(_) => "gliner2-boundary",
             Self::Timestral(_) => "timestral",
+            Self::Ocria(_) => "ocria",
+            Self::Idol(_) => "idol",
             Self::Decision(_) => "decision",
         }
     }
@@ -164,6 +173,10 @@ struct WeVisOneBackend {
     decoder: Option<Arc<dyn TensorSource>>,
     /// Generation options for the prediction route.
     options: crate::models::wevisone_vl::PredictionOptions,
+}
+
+struct IdolBackend {
+    model: Arc<crate::models::idol::Model>,
 }
 
 struct UnlimitedOcrBackend {
@@ -257,7 +270,7 @@ struct TextBackend {
     arch: String,
     pool: Arc<ComputePool>,
     tokenizer: Arc<BPETokenizer>,
-    /// `--jinja` / `--chat-template-file` for `/v1/chat/completions`.
+    /// `--jinja` / `--chat-template-file` for chat and template-aware JEV scorers.
     /// `Options` is `Send + Sync` (bool + PathBuf), so it can live here.
     chat_template: std::sync::Arc<crate::prompt::jinja::Options>,
     /// The template `chat_template` resolves to, compiled once at load time.
@@ -1041,9 +1054,8 @@ async fn speech(
                     }
                 }
             } else if voice.starts_with("data:") {
-                let payload = voice.splitn(2, ',').nth(1).unwrap_or("");
-                match base64::engine::general_purpose::STANDARD.decode(payload) {
-                    Ok(bytes) => Some(bytes),
+                match encoding::decode_data_url(voice) {
+                    Ok(decoded) => Some(decoded.bytes),
                     Err(error) => {
                         return (
                             StatusCode::BAD_REQUEST,
@@ -1171,6 +1183,11 @@ fn build_backend(
     options: &CliOptions,
     auk_source: Option<Arc<dyn TensorSource>>,
 ) -> Result<Arc<Backend>, String> {
+    if crate::app::geometry::selected(options) {
+        return Ok(Arc::new(Backend::Idol(IdolBackend {
+            model: Arc::new(crate::app::geometry::load(options)?),
+        })));
+    }
     if options.enhance {
         return Ok(Arc::new(Backend::AudioEnhancement(Arc::new(
             crate::models::nemotron_reuse::Model::load(&options.model, options.compute_policy())?,
@@ -1252,6 +1269,25 @@ fn build_backend(
     }
     if options.decision_thinker.is_some() {
         return Err("--decision-thinker requires a THX-02 decision model".into());
+    }
+    if crate::models::ocria::matches_model(&options.model) {
+        let available = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1);
+        let source = crate::format::ggufrs::open_model_source(&options.model, ComponentRole::Llm)
+            .map_err(|error| error.to_string())?;
+        let mut model = crate::models::ocria::Model::from_source(
+            source.as_ref(),
+            options.compute_policy(),
+            resolve_thread_count(options.threads, available),
+            None,
+        )?;
+        if let Some(path) = options.ocr_layout.as_ref() {
+            let layout = crate::format::ggufrs::open_model_source(path, ComponentRole::Llm)
+                .map_err(|error| error.to_string())?;
+            model = model.with_layout(layout.as_ref())?;
+        }
+        return Ok(Arc::new(Backend::Ocria(Arc::new(model))));
     }
     if crate::models::unlimited_ocr::matches_model(&options.model) {
         crate::models::unlimited_ocr::validate_options(options)?;
@@ -1842,7 +1878,10 @@ fn build_text(options: &CliOptions) -> Result<(TextBackend, Option<WeVisOneExtra
             }
             Err(error)
                 if options.compute_policy() == crate::compute::ComputePolicy::Vulkan
-                    || arch == crate::models::sensenova_loop::ARCH
+                    || matches!(
+                        arch.as_str(),
+                        crate::models::sensenova_loop::ARCH | "aion_instruct"
+                    )
                     || dspark_requested
                     || ngram_requested =>
             {
@@ -1861,12 +1900,24 @@ fn build_text(options: &CliOptions) -> Result<(TextBackend, Option<WeVisOneExtra
     // instead of every request. That is deliberate: it only happens when the
     // user explicitly asked for a template, and a config error should surface
     // at startup rather than on the first request.
+    // `hy_v3` (Hy-MT3-30B-A3B) always renders its own template: the GGUF ships
+    // an 11 KB one whose first token is `<｜hy_begin▁of▁sentence｜>`, and the
+    // hand-written Hy-MT renderer emits a control token at position 0 with no
+    // BOS, which puts the model out of distribution (both llama.cpp and this
+    // repository degenerate there — see `tools/oracle/hy_mt3/validation.md`).
+    // `mage_vl` is here for the same reason: no hand-written renderer matches.
     let chat_template = std::sync::Arc::new(crate::prompt::jinja::Options {
-        jinja: options.jinja || arch == "mage_vl",
+        jinja: options.jinja || matches!(arch.as_str(), "mage_vl" | "aion_instruct" | "hy_v3"),
         file: options.chat_template_file.clone(),
     });
-    let compiled_chat_template =
-        std::sync::Arc::new(chat_template.resolve(&|k| source.metadata(k).cloned())?);
+    let compiled_chat_template = std::sync::Arc::new(if arch == "aion_instruct" {
+        Some(crate::models::aion::prompt::load_template(
+            source.as_ref(),
+            &chat_template,
+        )?)
+    } else {
+        chat_template.resolve(&|k| source.metadata(k).cloned())?
+    });
     let wevisone_options = if crate::models::qwen3::is_wevisone(source.as_ref()) {
         Some(crate::models::wevisone_vl::PredictionOptions::from_cli(
             options,
@@ -1951,6 +2002,11 @@ fn build_asr(options: &CliOptions) -> Result<AsrBackend, String> {
 }
 
 fn is_hy_simulmt_gguf(path: &std::path::Path) -> bool {
+    // `hy_v3` is shared by Hy-SimulMT (audio, bundles the `hyv3_speech` tower)
+    // and Hy-MT3-30B-A3B (text only). Selecting the audio backend on the bare
+    // architecture string would route a text checkpoint into a path that then
+    // fails on the missing tower — or, with a tower present, would ignore the
+    // audio it was trained on. The projector type is the discriminator.
     crate::format::ggufrs::open_model_source(path, ComponentRole::Llm)
         .ok()
         .is_some_and(|source| {
@@ -1958,6 +2014,7 @@ fn is_hy_simulmt_gguf(path: &std::path::Path) -> bool {
                 .metadata("general.architecture")
                 .and_then(MetaValue::to_string_val)
                 == Some("hy_v3")
+                && crate::models::hy_simulmt::has_speech_tower(source.as_ref())
         })
 }
 
@@ -2151,6 +2208,7 @@ pub fn run_server() {
             std::process::exit(2);
         }
     };
+    // The standalone server binary enters here without a literal --serve flag.
     options.serve = true;
     if let Err(error) = reject_unsupported_server_modes(&options) {
         eprintln!("{error}");
@@ -2159,10 +2217,6 @@ pub fn run_server() {
     // `--tts` validation requires non-empty `--prompt` and `--out`, but the
     // server receives both over HTTP. Inject placeholders so validation
     // passes; the real values come from `/v1/audio/speech` requests.
-    let mut options = options;
-    if options.enhance {
-        options.serve = true;
-    }
     if options.tts {
         if options.prompt.as_deref().is_none_or(str::is_empty) {
             options.prompt = Some("placeholder".to_string());
@@ -2348,6 +2402,14 @@ pub fn run_server() {
         // "this server does not do that".
         Backend::Gliner2Boundary(_) => router.route("/v1/jev/boundary", post(api::jev_boundary)),
         Backend::Timestral(_) => router.route("/v1/forecast", post(forecast::forecast)),
+        Backend::Ocria(_) => router.route(
+            page_ocr::ROUTE,
+            post(page_ocr::ocr).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        ),
+        Backend::Idol(_) => router.route(
+            "/v1/3d/generations",
+            post(geometry::generate).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        ),
         Backend::Decision(_) => router.merge(decision::routes()),
     };
     if options.compute_policy() == crate::compute::ComputePolicy::Vulkan
@@ -2517,17 +2579,26 @@ mod server_mode_tests {
         }
     }
 
-    fn hy_arch_gguf(name: &str) -> PathBuf {
+    /// Minimal `hy_v3` GGUF. `speech` adds the `clip.projector_type` key that
+    /// marks a checkpoint as the bundled Hy-SimulMT audio model; without it the
+    /// file is a text-only Hy-MT3 checkpoint and must not reach the audio
+    /// backend.
+    fn hy_arch_gguf(name: &str, speech: bool) -> PathBuf {
         let mut bytes = b"GGUF".to_vec();
         bytes.extend(3u32.to_le_bytes());
         bytes.extend(0u64.to_le_bytes());
-        bytes.extend(1u64.to_le_bytes());
-        let key = "general.architecture";
-        bytes.extend((key.len() as u64).to_le_bytes());
-        bytes.extend(key.bytes());
-        bytes.extend(8u32.to_le_bytes());
-        bytes.extend(5u64.to_le_bytes());
-        bytes.extend(b"hy_v3");
+        bytes.extend(if speech { 2u64 } else { 1u64 }.to_le_bytes());
+        let mut string_kv = |bytes: &mut Vec<u8>, key: &str, value: &str| {
+            bytes.extend((key.len() as u64).to_le_bytes());
+            bytes.extend(key.bytes());
+            bytes.extend(8u32.to_le_bytes()); // GGUF_TYPE_STRING
+            bytes.extend((value.len() as u64).to_le_bytes());
+            bytes.extend(value.bytes());
+        };
+        string_kv(&mut bytes, "general.architecture", "hy_v3");
+        if speech {
+            string_kv(&mut bytes, "clip.projector_type", "hyv3_speech");
+        }
         bytes.resize(bytes.len().div_ceil(32) * 32, 0);
         let path =
             std::env::temp_dir().join(format!("rmi-hy-server-{name}-{}.gguf", std::process::id()));
@@ -2537,7 +2608,7 @@ mod server_mode_tests {
 
     #[test]
     fn hy_audio_auto_selects_the_bundled_backend_before_qwen_asr() {
-        let path = hy_arch_gguf("auto");
+        let path = hy_arch_gguf("auto", true);
         let options = CliOptions {
             model: path.clone(),
             audio: Some("unused.wav".into()),
@@ -2554,9 +2625,23 @@ mod server_mode_tests {
         assert!(error.contains("omit --mmproj"), "{error}");
     }
 
+    /// A text-only `hy_v3` checkpoint (Hy-MT3-30B-A3B) must not be mistaken for
+    /// the bundled Hy-SimulMT audio model: same `general.architecture`, no
+    /// `hyv3_speech` tower. `--audio` on such a file has to reach the text
+    /// backend's own error, not the audio path.
+    #[test]
+    fn hy_text_only_gguf_is_not_routed_to_the_audio_backend() {
+        let text_only = hy_arch_gguf("text-only", false);
+        let speech = hy_arch_gguf("speech", true);
+        assert!(!super::is_hy_simulmt_gguf(&text_only));
+        assert!(super::is_hy_simulmt_gguf(&speech));
+        std::fs::remove_file(text_only).unwrap();
+        std::fs::remove_file(speech).unwrap();
+    }
+
     #[test]
     fn hy_audio_rejects_full_device_vulkan_before_loading() {
-        let path = hy_arch_gguf("vulkan");
+        let path = hy_arch_gguf("vulkan", true);
         let options = CliOptions {
             audio: Some("unused.wav".into()),
             compute: Some(crate::compute::ComputePolicy::Vulkan),
@@ -2566,7 +2651,7 @@ mod server_mode_tests {
         std::fs::remove_file(path).unwrap();
         let error = result.err().expect("unsupported compute mode");
         let expected = if cfg!(feature = "vulkan") {
-            "Hy-SimulMT uses hybrid linear offload"
+            "Hy-SimulMT audio path has no Vulkan kernels"
         } else {
             "--features vulkan"
         };

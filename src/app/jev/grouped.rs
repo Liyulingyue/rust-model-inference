@@ -5,6 +5,7 @@ use super::types::{
 use crate::core::tensor::TensorSource;
 use crate::core::tokenizer::{BPETokenizer, EncodeOptions};
 use crate::prompt::{append_qwen_assistant_prefix, append_qwen_message_tokens};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -184,7 +185,7 @@ pub fn build_grouped_payload(context: &str, q: &PreparedGroupedQuestion) -> Resu
     Ok(payload)
 }
 
-fn allocate_group_labels(q: &PreparedGroupedQuestion) -> Vec<Vec<char>> {
+pub(super) fn allocate_group_labels(q: &PreparedGroupedQuestion) -> Vec<Vec<char>> {
     let mut all = Vec::with_capacity(q.groups.len());
     let mut next = b'A';
     for group in &q.groups {
@@ -662,6 +663,16 @@ pub fn run_jev_grouped_decision_data(
             false,
             jinja.clone(),
         )?,
+        "aion_instruct" => {
+            let mut scorer = super::aion::AionScorer::new(
+                source.clone(),
+                n_threads_arg,
+                prefill_batch_size,
+                max_context,
+                &jinja,
+            )?;
+            run_jev_grouped_core(source.clone(), context, &prepared, false, &mut scorer)?
+        }
         "lfm3" => lfm3::run_jev_grouped_lfm3(
             source.clone(),
             context,
@@ -725,6 +736,18 @@ pub fn run_jev_grouped_decision_data(
             false,
             jinja.clone(),
         )?,
+        // `hy_v3` has no JEV entry point: the text runtime (`HyV3TextRuntime`)
+        // exposes `generate()` only, so there are no logits to score options
+        // with. This arm lives in the outer dispatch — the per-arch
+        // `build_jev_token_ids_for_arch` match never sees `hy_v3` because the
+        // outer match rejects it first.
+        "hy_v3" => {
+            return Err(
+                "--jev grouped is not implemented for architecture \"hy_v3\": \
+                 the hy_v3 text runtime exposes generate() only and has no logits entry point"
+                    .into(),
+            );
+        }
         other => {
             return Err(format!(
                 "--jev grouped is not yet supported for architecture {:?}; \
@@ -750,22 +773,29 @@ pub fn run_jev_grouped_decision(
     jinja: crate::prompt::jinja::Options,
     max_context: usize,
 ) -> Result<(), String> {
-    run_jev_grouped_decision_with_image(
-        source,
+    let t0 = Instant::now();
+    let results = run_jev_grouped_decision_data(
+        source.clone(),
         context,
         questions,
         mode,
         n_threads_arg,
         prefill_batch_size,
-        output_json,
-        None,
-        None,
         jinja,
         max_context,
-    )
+    )?;
+
+    print_grouped_results(&results, output_json)?;
+    eprintln!(
+        "\nJEV grouped total: {} ms ({} questions)",
+        t0.elapsed().as_millis(),
+        results.len()
+    );
+    Ok(())
 }
 
-pub fn run_jev_grouped_decision_with_image(
+/// Grouped image scoring shares the HTTP payload and multimodal logits path.
+pub fn run_jev_grouped_image_decision(
     source: Arc<dyn TensorSource>,
     context: &str,
     questions: &[JevGroupedQuestionInput],
@@ -773,49 +803,55 @@ pub fn run_jev_grouped_decision_with_image(
     n_threads: usize,
     prefill_batch_size: usize,
     output_json: bool,
-    mmproj: Option<&std::path::Path>,
-    image: Option<&std::path::Path>,
+    mmproj: Option<&Path>,
+    image: &Path,
     jinja: crate::prompt::jinja::Options,
     max_context: usize,
 ) -> Result<(), String> {
-    let t0 = Instant::now();
-    let results = if let Some(image) = image {
-        let arch = source
-            .metadata("general.architecture")
-            .and_then(|v| v.to_string_val());
-        if arch != Some("qwen35") {
-            return Err(format!(
-                "grouped image JEV is unsupported for architecture {arch:?}"
-            ));
-        }
-        let mmproj = mmproj.ok_or("--jev --image requires --mmproj")?;
-        let prepared = prepare_jev_grouped_questions(questions, mode)?;
-        qwen35::score_image_groups(
-            source,
-            context,
-            &prepared,
-            n_threads,
-            prefill_batch_size,
-            max_context,
+    let arch = source
+        .metadata("general.architecture")
+        .and_then(|v| v.to_string_val())
+        .unwrap_or_default();
+    if !matches!(arch, "sensenova_loop" | "qwen35" | "qwen35moe") {
+        return Err(format!(
+            "grouped image JEV is not supported for architecture {arch:?}"
+        ));
+    }
+    let mmproj = mmproj.ok_or("grouped image JEV requires --mmproj")?;
+    let prepared = prepare_jev_grouped_questions(questions, mode)?;
+    let tokenizer = BPETokenizer::from_gguf_metadata(|k| source.metadata(k).cloned())?;
+    super::single::verify_label_tokens_single(&tokenizer)?;
+    let jinja = jinja.resolve(&|k| source.metadata(k).cloned())?;
+    let mut results = Vec::with_capacity(prepared.len());
+    for question in &prepared {
+        let payload = build_grouped_payload(context, question)?;
+        let (logits, duration) = crate::app::text::run_qwen35_family_multimodal_logits(
+            source.as_ref(),
             mmproj,
-            image,
-            &jinja,
-        )?
-    } else {
-        run_jev_grouped_decision_data(
-            source,
-            context,
-            questions,
-            mode,
+            Some(image),
+            None,
+            None,
+            &payload,
             n_threads,
             prefill_batch_size,
-            jinja,
             max_context,
-        )?
-    };
+            Some(build_grouped_system()),
+            jinja.as_ref(),
+        )?;
+        results.push(compute_grouped_jev_result(
+            question,
+            &tokenizer,
+            &allocate_group_labels(question),
+            &logits,
+            duration.as_millis(),
+        ));
+    }
+    print_grouped_results(&results, output_json)
+}
 
+fn print_grouped_results(results: &[JevGroupedResult], output_json: bool) -> Result<(), String> {
     if output_json {
-        for r in &results {
+        for r in results {
             let line = serde_json::to_string(r).map_err(|e| format!("json encode: {e}"))?;
             println!("{}", line);
         }
@@ -826,18 +862,12 @@ pub fn run_jev_grouped_decision_with_image(
             "\n--- JEV grouped decisions ({} questions) ---",
             results.len()
         );
-        for r in &results {
+        for r in results {
             println!("\nQ: {}", r.question);
             print_grouped_result_text(r);
         }
     }
 
-    let total_ms = t0.elapsed().as_millis();
-    eprintln!(
-        "\nJEV grouped total: {} ms ({} questions)",
-        total_ms,
-        results.len()
-    );
     Ok(())
 }
 
@@ -875,6 +905,44 @@ mod tests {
     use super::grouped_prompt_via_jinja;
     use crate::core::tokenizer::{MockTokenizer, Tokenizer};
     use crate::prompt::jinja::JinjaChatTemplate;
+
+    #[test]
+    fn grouped_image_validates_architecture_and_projector_before_loading() {
+        use crate::core::tensor::{MetaValue, TensorInfo, TensorSource};
+        use std::sync::Arc;
+        struct Source(MetaValue);
+        impl TensorSource for Source {
+            fn metadata(&self, key: &str) -> Option<&MetaValue> {
+                (key == "general.architecture").then_some(&self.0)
+            }
+            fn tensor_info(&self, _: &str) -> Option<&TensorInfo> {
+                None
+            }
+            fn tensor_slice(&self, _: &str) -> Option<&[u8]> {
+                None
+            }
+        }
+        for (arch, expected) in [
+            ("sensenova_loop", "requires --mmproj"),
+            ("llama", "not supported"),
+        ] {
+            let error = super::run_jev_grouped_image_decision(
+                Arc::new(Source(MetaValue::String(arch.into()))),
+                "",
+                &[],
+                crate::app::JevMode::MultiSelect,
+                1,
+                8,
+                true,
+                None,
+                std::path::Path::new("unused.png"),
+                Default::default(),
+                512,
+            )
+            .unwrap_err();
+            assert!(error.contains(expected), "{error}");
+        }
+    }
 
     /// Grouped JEV used to store `--jinja` on the scorer and then never read
     /// it, because the prompt is built by this free function rather than by the

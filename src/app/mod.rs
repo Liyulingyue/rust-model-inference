@@ -3,8 +3,10 @@ pub mod audio;
 pub mod cli;
 pub mod decision;
 pub(crate) mod diffusion;
+pub mod geometry;
 pub(crate) mod jev;
 pub(crate) mod media;
+pub mod ocr_nano;
 pub(crate) mod omni;
 pub(crate) mod qwen_drive;
 pub(crate) mod selftest;
@@ -33,15 +35,15 @@ pub use cli::{
 pub use diffusion::{
     read_f32_file, run_astronex_cli, run_auk_cli, run_dreamx_cli, run_ernie_image_cli,
     run_flux3_cli, run_longcat_image_edit, run_mage_flow_cli, run_pig_image, run_pjit_cli,
-    run_qwen_image_2_1, run_qwen_image_2_1_cli, run_z_image_cli, write_output_atomically,
-    write_png_atomically, QwenImage21Request,
+    run_qwen_image_2_1, run_qwen_image_2_1_cli, run_sensenova_u1_cli, run_z_image_cli,
+    write_output_atomically, write_png_atomically, QwenImage21Request,
 };
 pub use jev::{
     build_grouped_payload, build_grouped_system, build_jev_inputs, gliner2_schema,
     image_supported_arch, jev_payload_json, jev_system_prompt, load_gliner2_source, parse_schema,
     prepare_jev_grouped_questions, prepare_jev_questions, run_clm_decision, run_clm_scoring,
     run_gliner2_decision, run_gliner2_scoring, run_jev_decision, run_jev_decision_data,
-    run_jev_grouped_decision, run_jev_grouped_decision_data, run_jev_grouped_decision_with_image,
+    run_jev_grouped_decision, run_jev_grouped_decision_data, run_jev_grouped_image_decision,
     schema_from_label_sets, schema_from_questions, JevGroupInput, JevGroupedQuestionInput,
     JevInputs, JevMode, JevQuestionInput, JevResult, LabelSet,
 };

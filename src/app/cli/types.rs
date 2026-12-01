@@ -15,6 +15,9 @@ pub enum EmbeddingOutput {
 
 #[derive(Debug, Default)]
 pub struct CliOptions {
+    pub image_to_3d: bool,
+    pub geometry_mode: Option<String>,
+    pub num_gaussians: Option<usize>,
     /// Parsed option names, excluding their values, for capability-specific validation.
     pub supplied_flags: Vec<String>,
     pub yue2: bool,
@@ -156,6 +159,10 @@ pub struct CliOptions {
     pub voice: Option<String>,
     pub speed: Option<f32>,
     pub pronunciations: Option<String>,
+    /// `--ocr-options`: JSON overrides for the OCRia page pipeline.
+    pub ocr_options: Option<String>,
+    /// `--ocr-layout`: the LayoutNet GGUF that adds tables and layout blocks.
+    pub ocr_layout: Option<PathBuf>,
     pub edit: bool,
     pub source_audio: Option<PathBuf>,
     pub source_text: Option<String>,

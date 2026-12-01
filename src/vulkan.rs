@@ -15,6 +15,8 @@
 pub(crate) mod dense;
 #[cfg(feature = "vulkan")]
 pub(crate) mod dory;
+#[cfg(feature = "vulkan")]
+pub(crate) mod hy;
 pub(crate) mod matmul_iq;
 pub(crate) mod matmul_iq4_xs;
 #[cfg(feature = "vulkan")]
@@ -335,6 +337,35 @@ pub(crate) struct GpuBuffer {
 }
 
 #[cfg(feature = "vulkan")]
+impl GpuBuffer {
+    fn mapped_range(
+        &self,
+        offset: u64,
+        size: u64,
+        atom_size: u64,
+    ) -> Result<vk::MappedMemoryRange, VulkanError> {
+        let end = offset
+            .checked_add(size)
+            .filter(|&end| end <= self.size)
+            .ok_or_else(|| VulkanError::UnsupportedShape("mapped range exceeds buffer".into()))?;
+        if size == 0 || !atom_size.is_power_of_two() || self.size > self.allocation_bytes {
+            return Err(VulkanError::UnsupportedShape("invalid mapped range".into()));
+        }
+        // Vulkan requires atom alignment even for HOST_COHERENT memory.
+        let start = offset / atom_size * atom_size;
+        let end = end
+            .div_ceil(atom_size)
+            .saturating_mul(atom_size)
+            .min(self.allocation_bytes);
+        Ok(vk::MappedMemoryRange::builder()
+            .memory(self.memory)
+            .offset(start)
+            .size(end - start)
+            .build())
+    }
+}
+
+#[cfg(feature = "vulkan")]
 #[derive(Clone)]
 struct DeviceCandidate {
     physical_device: vk::PhysicalDevice,
@@ -509,9 +540,17 @@ impl VulkanContext {
         self.shader_float16
     }
 
+    /// Whether the device can run the aligned (F64) kernels.
+    ///
+    /// The aligned tier transcribes the CPU's F64 reductions, so it needs
+    /// `shaderFloat64`. Devices without it run the fast (F32) tier instead.
+    pub(crate) fn supports_shader_float64(&self) -> bool {
+        self.shader_float64
+    }
+
     pub(crate) fn validate_qwen3_core_contract(&self) -> Result<(), String> {
         self.qwen3_core_contract
-            .get_or_init(|| ops::check_qwen3_core_contract(self))
+            .get_or_init(|| ops::check_qwen3_core_contract(self, &mut std::io::stderr()))
             .clone()
     }
 
@@ -728,13 +767,38 @@ impl VulkanContext {
     pub fn warmup(&self) -> Result<(), VulkanError> {
         let n_in = 32usize;
         let n_out = 32usize;
-        let weight = vec![0u8; n_out * (n_in / 32) * 34];
-        let input = vec![0u8; n_in];
-        let scales = vec![0.0f32; n_in / 32];
+        let mut weight = vec![1u8; n_out * (n_in / 32) * 34];
+        for block in weight.chunks_exact_mut(34) {
+            block[..2].copy_from_slice(&crate::ops::f32_to_f16(1.0).to_le_bytes());
+        }
+        let input = vec![1u8; n_in];
+        let scales = vec![1.0f32; n_in / 32];
         let mut out = vec![0.0f32; n_out];
         let result = unsafe { self.matmul_q8_0(&weight, &input, &scales, &mut out, n_in, n_out) };
         self.release_cached_weight(&weight);
-        result
+        result?;
+        // Zero inputs accepted a silently dropped dispatch on a broken cloud
+        // driver, so the warmup uses ones and expects the sum. The comparison
+        // is a tolerance and not an equality: the device reduces in its own
+        // order, and a device that is off by a rounding step is healthy,
+        // while a dispatch that was dropped (zero) or only partly ran (a
+        // fraction of the sum) is not. This check runs in the shared
+        // initialization of every Vulkan backend, so a healthy device that
+        // differs in the last bit must not take the whole machine's GPU off.
+        let expected = n_in as f32;
+        let limit = expected.abs() * 1.0e-3 + 1.0e-3;
+        if let Some(worst) = out
+            .iter()
+            .map(|value| (value - expected).abs())
+            .filter(|difference| *difference > limit)
+            .next()
+        {
+            return Err(VulkanError::InitFailed(format!(
+                "Vulkan warmup did not compute the expected result: expected {expected}, \
+                 off by {worst}"
+            )));
+        }
+        Ok(())
     }
 
     /// Snapshot of the completed-matmul generation; pair with [`Self::wait_for_gen`].
@@ -999,7 +1063,7 @@ impl VulkanContext {
         let mapped = if map {
             match self
                 .device
-                .map_memory(memory, 0, size, vk::MemoryMapFlags::empty())
+                .map_memory(memory, 0, mem_reqs.size, vk::MemoryMapFlags::empty())
             {
                 Ok(mapped) => mapped as *mut u8,
                 Err(_) => {
@@ -1091,11 +1155,7 @@ impl VulkanContext {
         if size == 0 {
             return Ok(());
         }
-        let range = vk::MappedMemoryRange::builder()
-            .memory(buffer.memory)
-            .offset(offset)
-            .size(size)
-            .build();
+        let range = buffer.mapped_range(offset, size, self.limits.non_coherent_atom_size)?;
         self.device
             .flush_mapped_memory_ranges(&[range])
             .map_err(|error| VulkanError::InitFailed(error.to_string()))
@@ -1116,11 +1176,7 @@ impl VulkanContext {
         if size == 0 {
             return Ok(());
         }
-        let range = vk::MappedMemoryRange::builder()
-            .memory(buffer.memory)
-            .offset(offset)
-            .size(size)
-            .build();
+        let range = buffer.mapped_range(offset, size, self.limits.non_coherent_atom_size)?;
         self.device
             .invalidate_mapped_memory_ranges(&[range])
             .map_err(|error| VulkanError::InitFailed(error.to_string()))
@@ -2378,11 +2434,37 @@ impl From<VulkanError> for String {
 #[cfg(all(test, feature = "vulkan"))]
 mod tests {
     use super::{
-        dispatch_grid, gpu_broken, rank_supported, rejection_reason, DeviceCandidate,
+        dispatch_grid, gpu_broken, rank_supported, rejection_reason, DeviceCandidate, GpuBuffer,
         PipelineVariant, VulkanContext, GPU_BROKEN,
     };
     use ash::vk;
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn mapped_ranges_align_subregions_and_clip_to_the_mapped_allocation() {
+        let buffer = GpuBuffer {
+            buffer: vk::Buffer::null(),
+            memory: vk::DeviceMemory::null(),
+            size: 3700,
+            allocation_bytes: 3712,
+            mapped: std::ptr::null_mut(),
+        };
+        for (offset, size, expected) in [
+            (3216, 132, (3200, 192)),
+            (3360, 260, (3328, 320)),
+            (3632, 68, (3584, 128)),
+            (0, 64, (0, 64)),
+        ] {
+            let range = buffer.mapped_range(offset, size, 64).unwrap();
+            assert_eq!((range.offset, range.size), expected);
+        }
+        let tail = buffer.mapped_range(3696, 4, 256).unwrap();
+        assert_eq!((tail.offset, tail.size), (3584, 128));
+        assert!(buffer.mapped_range(3696, 5, 64).is_err());
+        assert!(buffer.mapped_range(u64::MAX, 2, 64).is_err());
+        assert!(buffer.mapped_range(0, 0, 64).is_err());
+        assert!(buffer.mapped_range(0, 1, 0).is_err());
+    }
 
     #[test]
     #[ignore = "requires a Vulkan device"]

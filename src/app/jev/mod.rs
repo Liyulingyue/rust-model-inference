@@ -22,6 +22,7 @@
 //!   the `adapters` layout and is already merged/verified).
 
 pub mod adapters;
+mod aion;
 pub(crate) mod clm;
 pub(crate) mod grouped;
 pub(crate) mod single;
@@ -39,7 +40,7 @@ pub use adapters::gliner2_boundary::{
 pub use clm::{run_clm_decision, run_clm_scoring};
 pub use grouped::{
     build_grouped_payload, build_grouped_system, prepare_jev_grouped_questions,
-    run_jev_grouped_decision, run_jev_grouped_decision_data, run_jev_grouped_decision_with_image,
+    run_jev_grouped_decision, run_jev_grouped_decision_data, run_jev_grouped_image_decision,
 };
 pub use single::{
     image_supported_arch, jev_payload_json, jev_system_prompt, prepare_jev_questions,

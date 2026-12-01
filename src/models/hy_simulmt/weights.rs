@@ -6,44 +6,59 @@ use crate::ops::kernel::{QuantizedTensor, Weight};
 use std::sync::Arc;
 
 pub struct HyDecoder {
-    pub(super) config: HyConfig,
-    pub(super) layers: Vec<HyLayer>,
-    pub(super) embedding: Weight<'static>,
-    pub(super) output: Weight<'static>,
-    pub(super) output_norm: Vec<f32>,
+    pub(crate) config: HyConfig,
+    pub(crate) layers: Vec<HyLayer>,
+    pub(crate) embedding: Weight<'static>,
+    pub(crate) output: Weight<'static>,
+    pub(crate) output_norm: Vec<f32>,
     pub(super) pool: Arc<ComputePool>,
     tokenizer: Arc<BPETokenizer>,
     _source: Arc<dyn TensorSource>,
 }
 
-pub(super) struct HyLayer {
-    pub attn_norm: Vec<f32>,
-    pub ffn_norm: Vec<f32>,
-    pub q_norm: Vec<f32>,
-    pub k_norm: Vec<f32>,
-    pub q: Weight<'static>,
-    pub k: Weight<'static>,
-    pub v: Weight<'static>,
-    pub out: Weight<'static>,
-    pub ffn: HyFfn,
+pub(crate) struct HyLayer {
+    pub(crate) attn_norm: Vec<f32>,
+    pub(crate) ffn_norm: Vec<f32>,
+    pub(crate) q_norm: Vec<f32>,
+    pub(crate) k_norm: Vec<f32>,
+    pub(crate) q: Weight<'static>,
+    pub(crate) k: Weight<'static>,
+    pub(crate) v: Weight<'static>,
+    pub(crate) out: Weight<'static>,
+    pub(crate) ffn: HyFfn,
 }
 
-pub(super) enum HyFfn {
+pub(crate) enum HyFfn {
     Dense(Expert),
     Moe(HyMoe),
 }
 
-pub(super) struct Expert {
-    pub gate: Weight<'static>,
-    pub up: Weight<'static>,
-    pub down: Weight<'static>,
+pub(crate) struct Expert {
+    pub(crate) gate: Weight<'static>,
+    pub(crate) up: Weight<'static>,
+    pub(crate) down: Weight<'static>,
 }
 
-pub(super) struct HyMoe {
-    pub router: Vec<f32>,
-    pub bias: Vec<f32>,
-    pub experts: Vec<Expert>,
-    pub shared: Expert,
+/// The whole 3-D routed-expert tensor as ggml stores it: `[n_in, n_out,
+/// n_expert]` contiguous, one expert matrix after the other.
+///
+/// The CPU path slices it into per-expert [`Weight`]s (`Vec<Expert>`), but
+/// the Vulkan session binds the experts of one matrix as a *single* buffer
+/// and lets the kernel offset the weight by the expert the routing chose,
+/// so it needs the unsplit view.
+pub(crate) struct ExpertTensor {
+    pub(crate) bytes: &'static [u8],
+    pub(crate) ggml_type: crate::core::tensor::GGMLType,
+}
+
+pub(crate) struct HyMoe {
+    pub(crate) router: Vec<f32>,
+    pub(crate) bias: Vec<f32>,
+    pub(crate) experts: Vec<Expert>,
+    pub(crate) shared: Expert,
+    pub(crate) gate_exps: ExpertTensor,
+    pub(crate) up_exps: ExpertTensor,
+    pub(crate) down_exps: ExpertTensor,
 }
 
 fn matrix(
@@ -100,29 +115,42 @@ impl HyDecoder {
                 HyFfn::Dense(expert("", config.n_ff)?)
             } else {
                 let m = &config.moe;
-                let matrices = |name: &str, input, output| -> Vec<Weight<'static>> {
-                    let name = format!("{p}.ffn_{name}_exps.weight");
-                    let info = s.tensor_info(&name).unwrap();
-                    let bytes = s.tensor_slice(&name).unwrap();
-                    let stride = bytes.len() / m.expert_count;
-                    bytes
-                        .chunks_exact(stride)
-                        .map(|bytes| {
-                            // SAFETY: all slices belong to the source retained by this decoder.
-                            let bytes: &'static [u8] = unsafe { std::mem::transmute(bytes) };
-                            Weight::from_quantized(QuantizedTensor::from_bytes(
-                                bytes,
-                                info.ggml_type,
-                                input,
-                                output,
-                            ))
-                        })
-                        .collect()
-                };
-                let experts = matrices("gate", h, m.expert_ffn)
+                let matrices =
+                    |name: &str, input, output| -> (Vec<Weight<'static>>, ExpertTensor) {
+                        let name = format!("{p}.ffn_{name}_exps.weight");
+                        let info = s.tensor_info(&name).unwrap();
+                        let bytes = s.tensor_slice(&name).unwrap();
+                        // SAFETY: all slices belong to the source retained by this decoder.
+                        let whole: &'static [u8] = unsafe { std::mem::transmute(bytes) };
+                        let stride = bytes.len() / m.expert_count;
+                        let weights = bytes
+                            .chunks_exact(stride)
+                            .map(|bytes| {
+                                // SAFETY: same allocation as `whole` above.
+                                let bytes: &'static [u8] = unsafe { std::mem::transmute(bytes) };
+                                Weight::from_quantized(QuantizedTensor::from_bytes(
+                                    bytes,
+                                    info.ggml_type,
+                                    input,
+                                    output,
+                                ))
+                            })
+                            .collect();
+                        (
+                            weights,
+                            ExpertTensor {
+                                bytes: whole,
+                                ggml_type: info.ggml_type,
+                            },
+                        )
+                    };
+                let (gates, gate_exps) = matrices("gate", h, m.expert_ffn);
+                let (ups, up_exps) = matrices("up", h, m.expert_ffn);
+                let (downs, down_exps) = matrices("down", m.expert_ffn, h);
+                let experts = gates
                     .into_iter()
-                    .zip(matrices("up", h, m.expert_ffn))
-                    .zip(matrices("down", m.expert_ffn, h))
+                    .zip(ups)
+                    .zip(downs)
                     .map(|((gate, up), down)| Expert { gate, up, down })
                     .collect();
                 HyFfn::Moe(HyMoe {
@@ -134,6 +162,9 @@ impl HyDecoder {
                     bias: vector(&format!("{p}.exp_probs_b"), m.expert_count)?,
                     experts,
                     shared: expert("_shexp", m.shared_expert_ffn)?,
+                    gate_exps,
+                    up_exps,
+                    down_exps,
                 })
             };
             layers.push(HyLayer {
