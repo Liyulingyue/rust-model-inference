@@ -136,6 +136,17 @@
         "decode_s": 56.240,
         "wall_s": 1145.688,
         "cumulative_submissions": 11704
+      },
+      "cli_native_gguf_auto": {
+        "commit": "63dd4e9eb6847f93b438749abcc60d9b6b087874",
+        "host_threads": 8,
+        "wall_s": 369.755,
+        "cumulative_submissions": 5912,
+        "official_cpu_host_threads": 6,
+        "official_bf16_text_load_s": 8.586,
+        "official_bf16_text_s": 14.753,
+        "official_f32_denoise_s": 135.281,
+        "context": "Same EPYC 9334 host, seed 42, one step, 1024 x 1024. Remote exports and parity tracing were active."
       }
     }
   },

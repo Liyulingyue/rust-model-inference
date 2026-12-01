@@ -413,6 +413,30 @@ and 1,904 at base `d700e2e`, with zero failures in either run. The new
 vision rotation fixture failed before the fix and passed afterward. The
 base and branch resolved the same nine Cargo binary targets.
 
+## Native GGUF Auto CLI
+
+On a later EPYC 9334 Linux instance on 2026-12-01, the published checkpoint
+downloaded directly from ModelScope and all 16 weight shards passed SHA-256.
+The native and Q8_0 exports reproduced the hashes below. The F16 export
+completed at 48,598,962,144 bytes.
+
+The prebuilt x86-64 CLI at `63dd4e9e` returned a 1024 × 1024 RGBA PNG from
+native GGUF with Auto, eight host threads, seed 42 and one step. Vulkan
+completed 5,912 cumulative submissions. Wall time was 369.755 seconds with
+concurrent exports and reference inference.
+
+The independent official CPU text comparison matched token IDs and M-RoPE
+positions exactly. Embeddings passed their tolerance as part of the 22 of
+27 passing checks. Layer 18 was the first outside tolerance. Relative RMSE
+was `0.0011331` at layer 1,
+`0.223514` at the final normalized layer, `0.0549213` for the direct
+condition, and `0.00511131` for the connector condition. With independently
+computed conditioning in the two runtimes, 22 of 45 diffusion and decoder
+checks passed. The final latent's relative RMSE was `0.0814524` and the
+PNG MAE was `15.5072`, above their respective `0.03` and `6` gates.
+The connection closed before the current Q8_0 CLI and matched-condition
+native-GGUF comparisons returned results.
+
 ## Coverage
 
 The initial real CLI trace reached text conditioning and DiT on CPU and
@@ -431,7 +455,7 @@ and payloads for all 16,302 retained tensors against the source Safetensors.
 | Weight | CPU, CLI / HTTP | Auto, CLI / HTTP | Strict Vulkan, CLI / HTTP |
 | --- | --- | --- | --- |
 | Original mixed BF16/F32 safetensors | CLI and HTTP generation produced matching RGBA PNGs. The HTTP edit retry passed and compared against strict Vulkan. Full-stack text gate failed. CLI edit pending. | HTTP generation and edit used RADV and passed comparison against their CLI outputs. The fixed CLI edit also completed on RADV. CLI generation and fallback checks pending. | CLI generation and edit passed when supplied common conditioning. HTTP generation passed comparison against CPU, and HTTP edit matched CLI pixels. Independent BF16 edit vision alignment remains above the gate. |
-| Native GGUF | Implemented / not run | Implemented / not run | Implemented / not run |
+| Native GGUF | Implemented / not run | CLI generation returned a 1024 × 1024 RGBA PNG on Vulkan. Independent text and image gates failed. CLI edit and HTTP pending. | Implemented / not run |
 | F32 GGUF | Implemented / not run | Implemented / not run | Implemented / not run |
 | F16 GGUF | Implemented / not run | Implemented / not run | Implemented / not run |
 | BF16 GGUF | Implemented / not run | Implemented / not run | Implemented / not run |
