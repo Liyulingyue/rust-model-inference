@@ -112,17 +112,17 @@ pub(crate) fn validate(source: &dyn TensorSource) -> Result<(), String> {
         require(
             &format!("language_model.model.layers.{layer}.self_attn.q_proj.weight"),
             &[HIDDEN as u64, HIDDEN as u64],
-            &[GGMLType::Q8_0, GGMLType::Q4_0, GGMLType::Q6K, GGMLType::F32],
+            supported_linear_types(),
         )?;
         require(
             &format!("language_model.model.layers.{layer}.self_attn.k_proj_mot_gen.weight"),
             &[HIDDEN as u64, (KV_HEADS * HEAD_DIM) as u64],
-            &[GGMLType::Q8_0, GGMLType::Q4_0, GGMLType::Q6K, GGMLType::F32],
+            supported_linear_types(),
         )?;
         require(
             &format!("language_model.model.layers.{layer}.mlp_mot_gen.down_proj.weight"),
             &[FFN as u64, HIDDEN as u64],
-            &[GGMLType::Q8_0, GGMLType::Q4_0, GGMLType::Q6K, GGMLType::F32],
+            supported_linear_types(),
         )?;
     }
     if source

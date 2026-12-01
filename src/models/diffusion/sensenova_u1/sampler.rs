@@ -385,15 +385,15 @@ pub(crate) fn denoise(
             out.resize(tokens * config::TOKEN_DIM, 0.0);
             for c in 0..3 {
                 for h in 0..token_h {
-                    for p in 0..config::PATCH_SIZE {
+                    for p in 0..config::TOKEN_SIDE {
                         for w in 0..token_w {
-                            for q in 0..config::PATCH_SIZE {
+                            for q in 0..config::TOKEN_SIDE {
                                 let src = ((c * token_h + h) * config::TOKEN_SIDE + p) * width
                                     + w * config::TOKEN_SIDE
                                     + q;
                                 let token = h * token_w + w;
                                 let dst = token * config::TOKEN_DIM
-                                    + ((p * config::PATCH_SIZE + q) * 3 + c);
+                                    + ((p * config::TOKEN_SIDE + q) * 3 + c);
                                 out[dst] = decoded[src];
                             }
                         }
@@ -485,10 +485,17 @@ impl Sampler {
 /// Denormalise `(x * 0.5 + 0.5)` and quantise to 8-bit RGB, matching
 /// `_denorm` + `_to_pil` in the oracle.
 pub(crate) fn to_rgb8(image: &[f32], width: usize, height: usize) -> Vec<u8> {
+    // `image` is channel-major `[3, height, width]` (the `unpatchify` output);
+    // the PNG wants interleaved `[height, width, 3]`.
     let mut out = vec![0u8; width * height * 3];
-    for (index, value) in image.iter().enumerate() {
-        let normalised = (value * 0.5 + 0.5).clamp(0.0, 1.0);
-        out[index] = (normalised * 255.0).round() as u8;
+    for y in 0..height {
+        for x in 0..width {
+            for c in 0..3 {
+                let value = image[(c * height + y) * width + x];
+                let normalised = (value * 0.5 + 0.5).clamp(0.0, 1.0);
+                out[(y * width + x) * 3 + c] = (normalised * 255.0).round() as u8;
+            }
+        }
     }
     out
 }
@@ -569,13 +576,13 @@ mod tests {
     }
 
     #[test]
-    fn to_rgb8_denormalises_and_clamps() {
-        let image = vec![-1.0, 0.0, 1.0, 2.0];
-        let rgb = to_rgb8(&image, 2, 2);
-        // 4 values is only one third of a 2x2 RGB image, so only the first
-        // three channels of the buffer are written by index.
-        assert_eq!(rgb[0], 0);
-        assert_eq!(rgb[1], 128);
-        assert_eq!(rgb[2], 255);
+    fn to_rgb8_denormalises_clamps_and_interleaves() {
+        // Channel-major [3, 2, 1]: R = (-1, 0), G = (0.5, 1), B = (1, 2).
+        let image = vec![-1.0, 0.0, 0.5, 1.0, 1.0, 2.0];
+        let rgb = to_rgb8(&image, 1, 2);
+        // Pixel (0, 0): R=-1 -> 0, G=0.5 -> 191, B=1 -> 255.
+        assert_eq!(&rgb[0..3], &[0, 191, 255]);
+        // Pixel (1, 0): R=0 -> 128, G=1 -> 255, B=2 (clamped) -> 255.
+        assert_eq!(&rgb[3..6], &[128, 255, 255]);
     }
 }
