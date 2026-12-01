@@ -19,7 +19,8 @@ python -m tools.converter.abot_world_iris.convert "$IRIS_RELEASE" models/iris-fa
 
 The DiT converter supports `f32`, `bf16`, `f16`, `q8_0`, `q4_0`, `q4_1`, `q4_k`,
 `q5_k`, and `q6_k`. The action adapter and tensors ineligible for block quantization
-keep their released representation. The component GGUF contains umT5-XXL, its
+keep their released representation. The DiT uses F32 activations with F16 and
+block-quantized weights. The component GGUF contains umT5-XXL, its
 tokenizer, the Wan2.2 image encoder and one selected decoder. The default TAEW2.2
 decoder has F16 weights. FantasyDecoder has F32 weights and buffers groups of three
 latents, decoding any tail when the rollout finishes. Both produce the same

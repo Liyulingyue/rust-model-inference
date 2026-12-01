@@ -113,6 +113,33 @@ with FantasyDecoder, and replayed the same latents through TAEW2.2 to generate
 and remaining CLI/HTTP stages could be read back. The
 [December 1 results](performance.json) record the observed runtimes.
 
+### F16 activation rounding
+
+The next AMD Linux run used the rounded-input F16 reference with the
+same-weight float thresholds. All four CLI cases produced 25 frames,
+and the TAEW2.2 CPU endpoint returned a 25-frame MP4 and 25 SSE frames.
+
+| Decoder | Backend | CLI checks | Max relative RMSE | Max RGB RMSE |
+| --- | --- | ---: | ---: | ---: |
+| TAEW2.2 | CPU | 79/86 | 0.01691 | 0.01184 |
+| TAEW2.2 | Auto | 86/86 | 0.00703 | 0.00376 |
+| TAEW2.2 | Strict Vulkan | 85/86 | 0.01089 | 0.00448 |
+| FantasyDecoder | CPU | 79/86 | 0.01691 | 0.00922 |
+
+The DiT text projection already showed a relative RMSE of 9.69e-5 on CPU.
+The weight-only binding selected the prepared path for F16, rounding the
+F32 activation before each projection. The CPU regression lost an input
+change of $2^{-12}$ at that boundary. The fix extends the
+weight-only CPU and Vulkan implementations to F16 and uses the F32-activation
+reference for acceptance. The same thresholds apply.
+
+The corrected regression passed in an x86-64 Linux container. Vulkan grouped
+projections passed for seven weight formats including F16 on Apple M3 Max
+with synthetic inputs. The AMD host's SSH endpoint closed during the test
+matrix, before the fixed binaries could be deployed. On that host, Q4_1
+TAEW2.2 passed 86/86 for CPU and strict Vulkan before the fix, with relative
+RMSE maxima of 1.36e-4 and 2.04e-4.
+
 ### Remaining coverage
 
 All nine DiT export formats and both decoders have an implementation in the
@@ -123,18 +150,17 @@ across hosts.
 | --- | --- | --- | --- | --- | --- | --- |
 | F32 | Pass | Unverified | Unverified | Unverified | Unverified | Unverified |
 | BF16 | Pass | Pass | Pass | Unverified | Pass | Unverified |
-| F16 | 84/86 | Unverified | Unverified | Unverified | Unverified | Unverified |
+| F16 | Revalidation pending | Revalidation pending | Revalidation pending | Unverified | Revalidation pending | Unverified |
 | Q8_0 | Pass | Unverified | Unverified | Unverified | Unverified | Unverified |
 | Q4_0 | Pass | Unverified | Unverified | Unverified | Unverified | Unverified |
-| Q4_1 | Export verified | Unverified | Unverified | Unverified | Unverified | Unverified |
+| Q4_1 | Pass | Unverified | Unverified | Unverified | Pass | Unverified |
 | Q4_K | Export verified | Unverified | Unverified | Unverified | Unverified | Unverified |
 | Q5_K | Unverified | Unverified | Unverified | Unverified | Unverified | Unverified |
 | Q6_K | Export verified | Unverified | Unverified | Unverified | Unverified | Unverified |
 
 FantasyDecoder BF16 CPU CLI passed. Its HTTP results and the remaining
-precision and backend combinations still require verification. The F16
-row records the comparison against F32 activations. The corrected rounded-input
-references have completed, and the corresponding Rust checks remain pending.
+precision and backend combinations still require verification. The repaired
+F16 runtime still needs the full comparison and transport run.
 
 ## Timing
 
@@ -150,9 +176,9 @@ The matrix restart measured all three Rust backends on the same host.
   The converter maps it to the shared VAE loader's `.residual.shortcut.` contract.
 - The review found that prepared Q8_0 projections also quantized activations.
   That version passed 54/86 checks against the independently decoded Q8_0 file.
-  Iris uses the shared weight-only projection mode for packed storage, keeping
-  F32 activations and reusing the CPU thread pool, SIMD dot products and Vulkan
-  kernels. Existing prepared-projection callers keep their previous mode.
+  Iris uses the shared weight-only mode for F16 and block-quantized weights.
+  It keeps F32 activations and reuses the CPU thread pool, SIMD dot products
+  and Vulkan kernels.
 - Cross-attention computes identical padded text projections once and restores
   all padding positions before attention. The layer and output checks cover
   the expanded result. Both decoders reset per request.
@@ -160,10 +186,8 @@ The matrix restart measured all three Rust backends on the same host.
   when the whole tensor fits in the sample budget. Larger tensors retain
   the existing sampling path. This avoids repeatedly scanning the same
   elements at small rollout sizes.
-- The F16 reference now rounds the patch convolution input along with linear
-  inputs, matching the input precision of the flattened Rust projection.
-  A local PyTorch check verified both hooks with values that change under
-  F16 rounding.
+- The F16 reference can reproduce input rounding for both the patch
+  convolution and linear projections when diagnosing the older runs.
 - Existing entry points remain the two standard binaries. Cargo metadata lists
   the same nine binary targets. Direct video generation checks architecture,
   matching components, image bounds and control changes before running.

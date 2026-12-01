@@ -148,6 +148,24 @@
       "physical_vulkan_tests": 2
     }
   },
+  "f16_review_host": {
+    "date": "2026-12-01",
+    "runtime_before_f16_fix": "580bc0c909c4e359bf63a70405b33abe8570a89b",
+    "cli_process_seconds": {
+      "f16-tae-cpu": 174.99,
+      "f16-tae-auto": 253.86,
+      "f16-tae-vulkan": 341.75,
+      "f16-fantasy-cpu": 325.1,
+      "q4_1-tae-cpu": 317.24,
+      "q4_1-tae-vulkan": 368.32
+    },
+    "f16_tae_cpu_http": {
+      "mp4_seconds": 160.046341069974,
+      "sse_first_seconds": 99.80169766803738,
+      "sse_seconds": 173.8500117349904,
+      "frames": 25
+    }
+  },
   "exports": {
     "iris-bf16.gguf": {
       "bytes": 10540715424,

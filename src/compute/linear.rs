@@ -24,11 +24,12 @@ pub(crate) struct LinearBinding<'model, 'weights> {
 
 impl<'model, 'weights> LinearBinding<'model, 'weights> {
     pub(crate) fn weight_only(weight: &'model Weight<'weights>) -> Self {
-        let mode = if weight.ggml_type.type_traits().0 > 1 {
-            LinearMode::WeightOnly
-        } else {
-            LinearMode::Prepared
-        };
+        let mode =
+            if weight.ggml_type == crate::GGMLType::F16 || weight.ggml_type.type_traits().0 > 1 {
+                LinearMode::WeightOnly
+            } else {
+                LinearMode::Prepared
+            };
         Self { weight, mode }
     }
 }
@@ -124,12 +125,12 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
                 ));
             }
             if binding.mode == LinearMode::WeightOnly {
-                use crate::GGMLType::{Q4K, Q4_0, Q4_1, Q5K, Q6K, Q8_0};
-                if !matches!(w.ggml_type, Q8_0 | Q4_0 | Q4_1 | Q4K | Q5K | Q6K)
+                use crate::GGMLType::{F16, Q4K, Q4_0, Q4_1, Q5K, Q6K, Q8_0};
+                if !matches!(w.ggml_type, F16 | Q8_0 | Q4_0 | Q4_1 | Q4K | Q5K | Q6K)
                     || w.n_out > u32::MAX as usize
                 {
                     return Err(ComputeError::Unsupported(
-                        "unsupported packed weight-only projection".into(),
+                        "unsupported weight-only projection".into(),
                     ));
                 }
             }
@@ -540,6 +541,7 @@ fn checked_elements(rows: usize, width: usize) -> Result<usize, ComputeError> {
 fn gpu_compatible(binding: LinearBinding<'_, '_>) -> Result<(), ComputeError> {
     use crate::GGMLType;
     if binding.weight.ggml_type == GGMLType::F16
+        && binding.mode != LinearMode::WeightOnly
         && crate::ops::f16_uses_neon_accumulators(binding.weight.n_in)
         && !binding.weight.n_in.is_multiple_of(32)
     {
@@ -1084,7 +1086,7 @@ mod tests {
                             .forward_prepared(input, &[], &[], None, output, 32, 2, 0, 1)
                     }
                     LinearMode::Forward => weight.kernel.forward(input, output, 32, 2),
-                    LinearMode::WeightOnly => unreachable!("packed weights only"),
+                    LinearMode::WeightOnly => unreachable!(),
                     LinearMode::F16Strict => {
                         assert!(weight.kernel.forward_f16_strict(input, output, 32, 2))
                     }
@@ -1102,6 +1104,35 @@ mod tests {
                 "{mode:?}"
             );
         }
+    }
+
+    #[test]
+    fn f16_weight_only_keeps_f32_activations() {
+        let (width, rows) = (32, 3);
+        let bytes = [crate::ops::f32_to_f16(1.0).to_le_bytes(); 32].concat();
+        let weight = Weight::from_quantized(QuantizedTensor::F16(F16Weight {
+            bytes: &bytes,
+            n_in: width,
+            n_out: 1,
+        }));
+        let mut executor = LinearExecutor::new(
+            ComputePolicy::Cpu,
+            vec![LinearBinding::weight_only(&weight)],
+            rows,
+            pool(),
+        )
+        .unwrap();
+        let value = 1.0 + 1.0 / 4096.0;
+        let input = vec![value; width * rows];
+        let mut output = [0.0; 3];
+        executor
+            .run(executor.id(0).unwrap(), &input, rows, &mut output)
+            .unwrap();
+        let expected = value * width as f32;
+        assert!(
+            output.iter().all(|&v| (v - expected).abs() < 1e-6),
+            "{output:?}"
+        );
     }
 
     #[test]
