@@ -19,6 +19,8 @@ const PATCH_WIDTH: usize = LATENT_CHANNELS * PATCH_SIZE * PATCH_SIZE;
 const HIDDEN: usize = 3_840;
 const HEADS: usize = 30;
 const HEAD_WIDTH: usize = 128;
+#[cfg(feature = "vulkan")]
+const ATTENTION_QUERY_ROWS: usize = 128;
 const FFN_WIDTH: usize = 10_240;
 const TIME_WIDTH: usize = 256;
 const CAP_WIDTH: usize = 2_560;
@@ -366,8 +368,12 @@ impl Attention {
         #[cfg(feature = "vulkan")]
         let device = match policy.context().map_err(|e| e.to_string())? {
             Some(context) => {
-                let len = checked_len("Ming Image attention arena", &[rows, HIDDEN])?;
-                match crate::vulkan::ops::AttentionRuntime::new(context, (len, len)) {
+                let queries = checked_len(
+                    "Ming Image attention queries",
+                    &[rows.min(ATTENTION_QUERY_ROWS), HIDDEN],
+                )?;
+                let keys = checked_len("Ming Image attention keys", &[rows, HIDDEN])?;
+                match crate::vulkan::ops::AttentionRuntime::new(context, (queries, keys)) {
                     Ok(runtime) => Some(runtime),
                     Err(error) if policy == ComputePolicy::Vulkan => return Err(error.to_string()),
                     Err(error) => {
@@ -397,6 +403,9 @@ impl Attention {
         #[cfg(feature = "vulkan")]
         if let Some(device) = self.device.as_mut() {
             let [q, k, v] = &qkv;
+            if q.len() != output.len() {
+                return Err("Invalid Ming Image attention query length".into());
+            }
             let spec = crate::ops::nn::AttentionSpec {
                 query_tokens: rows,
                 key_tokens: rows,
@@ -408,8 +417,18 @@ impl Attention {
             };
             let probes = [0, rows / 2, rows - 1];
             let mut last_error = None;
+            let tile = ATTENTION_QUERY_ROWS * HIDDEN;
             for _ in 0..=DEVICE_RETRIES {
-                match device.forward(q, k, v, &mut output, spec) {
+                // RADV lost the device when all 4096 image queries ran in one dispatch.
+                let result =
+                    q.chunks(tile)
+                        .zip(output.chunks_mut(tile))
+                        .try_for_each(|(query, target)| {
+                            let mut spec = spec;
+                            spec.query_tokens = query.len() / HIDDEN;
+                            device.forward(query, k, v, target, spec)
+                        });
+                match result {
                     Ok(())
                         if output.iter().all(|v| v.is_finite())
                             && crate::ops::nn::attention_matches_cpu_sampled(
@@ -715,6 +734,28 @@ fn projection_row_matches(actual: &[f32], expected: &[f32]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    #[ignore = "requires a Vulkan accelerator"]
+    fn vulkan_attention_tiles_long_image_queries() {
+        let rows: usize = 4097;
+        let policy = ComputePolicy::Vulkan;
+        let _scope = policy.configure_cli().unwrap();
+        let context = policy.context().unwrap().unwrap();
+        let mut attention = Attention::new(policy, rows).unwrap();
+        let qkv = std::array::from_fn(|stream| {
+            (0..rows * HIDDEN)
+                .map(|i| ((i * [37, 41, 43][stream] % 199) as f32 - 99.0) / 99.0)
+                .collect()
+        });
+        let before = context.submission_count();
+        let output = attention.forward(&ComputePool::new(4), qkv, rows).unwrap();
+        assert_eq!(output.len(), rows * HIDDEN);
+        assert!(
+            (context.submission_count() - before) as usize >= rows.div_ceil(ATTENTION_QUERY_ROWS)
+        );
+    }
 
     #[test]
     fn edit_rope_keeps_alignment_gap_and_reference_frame() {

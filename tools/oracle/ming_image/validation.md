@@ -169,6 +169,33 @@ converter and oracle tests. The CPU CLI completed text conditioning in
 RADV NAVI31. The SSH endpoint closed before the final PNG and complete
 device-dispatch trace could be collected.
 
+## Same-input text replay and Vulkan attention
+
+On 2026-12-01, all 16 shards were verified again on the EPYC 9334 and NAVI31
+host. With identical Rust block inputs, the BF16 official ROCm replay passed
+all four checkpoints with stable lower-index router ties.
+
+| Block output | Cosine | Relative RMSE |
+| --- | ---: | ---: |
+| 13 | 0.999999597 | 0.000897 |
+| 16 | 0.999999505 | 0.000995 |
+| 19 | 0.999999399 | 0.001097 |
+| 20 with final RMSNorm | 0.999980428 | 0.006258 |
+
+The image expert sets still differed on 2–6 of the 256 image rows per block.
+The accumulated full-stack comparison remains pending.
+
+The untiled strict Vulkan CLI completed text conditioning in 197.059 seconds
+with 12 host threads and reported 78 Vulkan submissions before RADV lost
+the device at DiT `noise_refiner.0`. The isolated 30-head, width-128
+attention probe ran all 4096 queries and keys with 128 queries per submission.
+It passed with both full and reduced query arena capacities. In both cases
+the sampled worst relative error was `5.222e-6` against the `8e-4` limit.
+Ming's Vulkan attention now submits up to 128 queries at a time and attends
+over the full set of keys in each submission.
+The Ming runtime regression passed at 4097 queries and keys, with sampled
+worst relative error `6.643e-6` against the `8.001e-4` limit.
+
 ## Coverage
 
 The initial real CLI trace reached text conditioning and DiT on CPU and
