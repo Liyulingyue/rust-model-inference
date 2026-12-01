@@ -293,6 +293,12 @@ The edit had MAE `0.000825` against the strict Vulkan CLI on the same
 reference image, with a maximum channel difference of one byte.
 The strict Vulkan HTTP generation also completed on RADV. Its PNG had MAE
 `0.001374` and a maximum channel difference of one byte against CPU HTTP.
+The strict Vulkan HTTP edit then returned HTTP 200 with a 1024 × 1024 RGBA
+PNG that matched the CLI edit pixel for pixel. The server reported 17,821
+cumulative Vulkan submissions after both requests.
+The CPU HTTP edit retry returned HTTP 200 in 4,823.921 seconds with 12 host
+threads. Against the strict Vulkan CLI edit, its PNG had MAE `0.001553`
+and a maximum channel difference of one byte.
 
 The real Q8_0 GGUF also produced a 1024 × 1024 RGBA PNG under strict Vulkan.
 Against the unquantized Vulkan render at the same prompt and seed, its
@@ -308,6 +314,10 @@ weight-only projection mode. The same Q8_0 pack and conditioning passed all
 relative RMSE was `2.6080e-5`, and PNG MAE was `0.000859` against the
 independently dequantized F32 reference. The Q8_0 result compared with the
 unquantized render had PNG MAE `23.608` and alpha MAE `56.952`.
+The Q8_0 CPU CLI passed the same 45 checks with latent relative RMSE
+`4.7843e-6`, raw decoder relative RMSE `1.2500e-5`, and PNG MAE
+`0.000440` against that F32 reference. Its image differed from the Q8_0
+strict Vulkan image by MAE `0.001239` and at most one channel value.
 
 ## Vision rotation and regression
 
@@ -336,6 +346,19 @@ runtimes receive the same BF16 block-15 output, with relative RMSE
 to accumulate across blocks. The gates remain cosine ≥ 0.999 and relative
 RMSE ≤ 0.05.
 
+The normal CLI at `c6ac6d0` reproduced the native vision result on the same
+reference image. Its token IDs and M-RoPE coordinates matched the official CPU
+edit trace exactly. The connector and direct conditions had relative RMSE
+`0.00948570` and `0.304402`, respectively.
+Auto ran all 30 joint DiT attention calls on RADV and reported 11,704
+cumulative submissions. The CLI returned a 1024 × 1024 RGBA PNG.
+Against a separate official CPU edit with independent text conditioning and
+F32 diffusion, the CLI output had PNG MAE `15.8940` and alpha-channel MAE
+`52.8609`. Both exceed the unchanged image gates of 6 and 10 for this
+one-step, seed-42 reference edit. Relative RMSE was `0.00142537` for the
+input reference pixels, `0.00213175` for the VAE encoder mean, and
+`0.0889968` for the final latent.
+
 The macOS `release-fast` library suite passed 1,924 tests at `c6ac6d0`
 and 1,904 at base `d700e2e`, with zero failures in either run. The new
 vision rotation fixture failed before the fix and passed afterward. The
@@ -352,12 +375,12 @@ generation path on the device.
 
 | Weight | CPU, CLI / HTTP | Auto, CLI / HTTP | Strict Vulkan, CLI / HTTP |
 | --- | --- | --- | --- |
-| Original mixed BF16/F32 safetensors | CLI and HTTP generation produced matching RGBA PNGs. Full-stack text gate failed. The initial HTTP edit timed out. | HTTP generation and edit used RADV and passed comparison against their CLI outputs. CLI and fallback evidence pending. | CLI generation and edit passed when supplied common conditioning. HTTP generation passed comparison against CPU. Independent BF16 edit vision alignment remains above the gate. HTTP edit pending. |
+| Original mixed BF16/F32 safetensors | CLI and HTTP generation produced matching RGBA PNGs. The HTTP edit retry passed and compared against strict Vulkan. Full-stack text gate failed. CLI edit pending. | HTTP generation and edit used RADV and passed comparison against their CLI outputs. The fixed CLI edit also completed on RADV. CLI generation and fallback checks pending. | CLI generation and edit passed when supplied common conditioning. HTTP generation passed comparison against CPU, and HTTP edit matched CLI pixels. Independent BF16 edit vision alignment remains above the gate. |
 | Native GGUF | Implemented / not run | Implemented / not run | Implemented / not run |
 | F32 GGUF | Implemented / not run | Implemented / not run | Implemented / not run |
 | F16 GGUF | Implemented / not run | Implemented / not run | Implemented / not run |
 | BF16 GGUF | Implemented / not run | Implemented / not run | Implemented / not run |
-| Q8_0 GGUF | Full GGUF converted and hashed. CPU render pending. | Implemented / not run | CLI generation passed the same-GGUF DiT and decoder comparison with common conditioning. The image gate against unquantized weights failed. Independent text, edit, and HTTP pending. |
+| Q8_0 GGUF | CLI generation passed the same-GGUF DiT and decoder checks with common conditioning. Independent text, edit, and HTTP pending. | Implemented / not run | CLI generation passed the same-GGUF DiT and decoder checks with common conditioning. The image gate against unquantized weights failed. Independent text, edit, and HTTP pending. |
 | Q4_0 GGUF | Implemented / not run | Implemented / not run | Implemented / not run |
 | Q4_1 GGUF | Implemented / not run | Implemented / not run | Implemented / not run |
 | Q4_K GGUF | Implemented / not run | Implemented / not run | Implemented / not run |
