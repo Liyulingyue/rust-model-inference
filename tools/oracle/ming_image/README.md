@@ -41,13 +41,13 @@ logits, selected experts, and routing weights. Output `h20` is the final
 normalized state in both runtimes.
 
 After locating a failing checkpoint, replay that layer with its official
-input. For example, this compares `h13` using the official `h12` and the
+input. The command below compares `h17` using the official `h16` and the
 same token IDs, positions, and weights. Generate the text traces with
 `--stable-router` before running the replay.
 
 ```sh
 RMI_MING_MODEL="$MING_MODEL_DIR" RMI_MING_ORACLE_TEXT=oracle-text \
-  RMI_MING_TEXT_LAYER=13 RMI_MING_TRACE_DIR=rust-layer-13 \
+  RMI_MING_TEXT_LAYER=17 RMI_MING_TRACE_DIR=rust-layer-17 \
   cargo test --locked --profile release-fast --features parity-trace \
   --lib same_input_bailing_layer_matches_the_oracle -- --ignored --nocapture
 ```
@@ -59,7 +59,7 @@ report with cosine and relative RMSE under the same text gates.
 
 ```sh
 python tools/oracle/ming_image/reference.py bailing --oracle "$MING_ORACLE" \
-  --model "$MING_MODEL_DIR" --input-trace native-sample --layer 13 20 \
+  --model "$MING_MODEL_DIR" --input-trace native-sample --layer 17 20 \
   --stable-router --out oracle-same-input
 ```
 

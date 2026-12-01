@@ -143,7 +143,8 @@ The earlier trace sampled layers 12 and 20 across that interval. Both
 runtimes now trace every layer and its MoE routing inputs and decisions.
 The single-layer replay uses the official input tensor, token IDs, and
 positions for the selected block. Synthetic dense and MoE fixtures verified
-the replay entry and its failure gate. Full-weight replay remains pending.
+the replay entry and its failure gate. The later full-weight replay is
+recorded below.
 
 The official block replay also accepts a Rust text trace. A two-layer
 Safetensors fixture covered a dense block, a routed block, and the final
@@ -183,7 +184,17 @@ all four checkpoints with stable lower-index router ties.
 | 20 with final RMSNorm | 0.999980428 | 0.006258 |
 
 The image expert sets still differed on 2–6 of the 256 image rows per block.
-The accumulated full-stack comparison remains pending.
+In the full-stack run, layers 1–16 passed. Layer 17 was the first to cross
+the cosine gate, at cosine `0.998780` and relative RMSE `0.049391`. Layer
+18 first crossed the relative RMSE gate, at `0.056810`. The direct
+conditioning failure reproduced at relative RMSE `0.058397`.
+
+Feeding official layer 16 into the Rust layer 17 replay passed with cosine
+`0.99999985` and relative RMSE `0.00054287`. In the full-stack traces, the
+relative RMSE of the input to layer 17's router was `0.275422`. The expert
+set differed in 195 of 256 image rows and 17 of 38 text rows. The reproduced
+gap grows across layers with independently computed hidden states and
+routing decisions.
 
 The untiled strict Vulkan CLI completed text conditioning in 197.059 seconds
 with 12 host threads and reported 78 Vulkan submissions before RADV lost
@@ -195,6 +206,12 @@ Ming's Vulkan attention now submits up to 128 queries at a time and attends
 over the full set of keys in each submission.
 The Ming runtime regression passed at 4097 queries and keys, with sampled
 worst relative error `6.643e-6` against the `8.001e-4` limit.
+With the released weights, the tiled strict CLI dispatched both the
+4096-row image attention and 4388-row combined attention on RADV and
+advanced into the DiT blocks. The first 4096-row result had sampled worst
+relative error `2.572e-6` against `8e-4`. The SSH endpoint refused new
+connections before the final PNGs or isolated diffusion comparisons could
+be collected.
 
 ## Coverage
 
@@ -203,11 +220,12 @@ strict Vulkan. Strict Vulkan reported 951 cumulative submissions, including
 67 static transfers, while running native BF16 DiT weights. This earlier
 build offloaded only DiT projections. The implementation now also dispatches
 DiT attention and eligible decoder convolutions through shared device
-operators. Its final remote end-to-end and submission evidence is pending.
+operators. The tiled run verified real DiT attention dispatch. The final
+decoder dispatch and end-to-end result remain pending.
 
 | Weight | CPU, CLI / HTTP | Auto, CLI / HTTP | Strict Vulkan, CLI / HTTP |
 | --- | --- | --- | --- |
-| Original mixed BF16/F32 safetensors | CLI stages ran and text oracle failed; HTTP started and malformed requests returned 400. Completed Rust images pending. | Server accepted requests; end-to-end and fallback evidence pending. | CLI projected weights on RADV; end-to-end and HTTP runs pending. |
+| Original mixed BF16/F32 safetensors | CLI reached DiT and full-stack text parity failed. HTTP started and malformed requests returned 400. Completed Rust images pending. | Server accepted requests. End-to-end and fallback evidence pending. | CLI ran DiT projections and attention on RADV. End-to-end and HTTP runs pending. |
 | Native GGUF | Implemented / not run | Implemented / not run | Implemented / not run |
 | F32 GGUF | Implemented / not run | Implemented / not run | Implemented / not run |
 | F16 GGUF | Implemented / not run | Implemented / not run | Implemented / not run |
@@ -232,11 +250,10 @@ in this checkpoint, so JEV and streaming checks are inapplicable.
 ## Reproduction and gaps
 
 See the [commands](README.md) and [CLI and HTTP usage](../../../docs/develop/MING_IMAGE.md).
-The designated SSH tunnels closed before key exchange during follow-up.
-The isolated DiT and VAE test, the comparison of all deterministic Rust
-text layers, and Rust PNG results remain pending. Compare the stock and
-stable routers with the same diffusion dtype to quantify their effect on
-the generated image.
+The isolated DiT and VAE test and Rust PNG results remain pending after
+the SSH endpoint closed. The full-stack text gate still fails after layer
+16. Compare the stock and stable routers with the same diffusion dtype to
+quantify their effect on the generated image.
 Run native and mixed quantized formats under CPU, Auto, and strict Vulkan
 through both entry points, compare the exact stage ordering and numerical
 gates, and record actual backend counters and same-host performance. The

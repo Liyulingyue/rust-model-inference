@@ -43,6 +43,15 @@
   },
   "rust": {
     "end_to_end": null,
-    "reason": "The latest release-fast CPU render reached the DiT transformer before the SSH connection was refused. Its complete render timings remain pending."
+    "reason": "The CPU and tiled Vulkan renders reached the DiT transformer before the SSH connection was refused. Complete render timings are pending."
+  },
+  "text_to_image_1024_seed42_2026_12_01": {
+    "official_bf16_text_load_s": 1061.494,
+    "official_bf16_text_s": 20.711,
+    "rust_cpu_conditioning_s": 325.181,
+    "rust_cpu_threads": 12,
+    "rust_tiled_vulkan_cpu_conditioning_s": 539.390,
+    "rust_tiled_vulkan_host_threads": 8,
+    "context": "The fixed prompt was traced on the same shared EPYC 9334 and NAVI31 host with concurrent workloads."
   }
 }
