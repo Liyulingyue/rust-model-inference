@@ -4266,5 +4266,219 @@
       "same_failure_names_as_baseline": true
     },
     "python_oracle_tests": 42
+  },
+  "m3_talker_session_seeded_replay": {
+    "temperature": 0.6,
+    "seed": 7,
+    "sampled_ids_match": true,
+    "sampled_ids": [
+      6564,
+      4867,
+      375,
+      1694,
+      4358,
+      4512,
+      4514,
+      4742,
+      4508,
+      4400,
+      4424,
+      4442,
+      4430,
+      32,
+      248,
+      274,
+      6562
+    ],
+    "waveform": {
+      "max_abs": 0.0,
+      "rmse": 0.0,
+      "relative_rmse": 0.0,
+      "cosine": 1.0,
+      "gate": {
+        "maximum_relative_rmse": 0.01,
+        "minimum_cosine": 0.9999,
+        "maximum_absolute_error": 0.01
+      },
+      "pass": true
+    }
+  },
+  "radv_31664_f32_resumable_talker": {
+    "source": "88818187b5e38f38de78f3aabea392ceeb0ab3fc",
+    "runtime_sha256": {
+      "rust-model-inference": "cf5d5a1009115ff3a7bf878cc33024f428d9177d76707ce9c987a67d50f25183",
+      "rust-model-server": "3e70f9758e324dad58925d6d31d4836d363af7d862c4706b462426abccf41276"
+    },
+    "weights_sha256": {
+      "talker-F32.gguf": "80a0fa26620fab97caa2364e0d54b1742d0d60949ff709553c57d22c9d30b902",
+      "flow-F32.gguf": "affddddc464b0c8762d1e6ca8dbfb1edddf901a02b504f3c8ebbbd9fcf7fe819",
+      "hift-F32.gguf": "4f2c4c31db22e3f3c6db972038897351e1ceb38522b4a18d5b5e5da1277fb784",
+      "code2wav-F32.gguf": "0739a5db05b8ade997aec8388442eb53ef53608b92cba5b060035ea1199e2a96"
+    },
+    "downloads": {
+      "revision": "990d6a74bbf15c1765a6f7736fa839f423fd5b59",
+      "file_count": 57,
+      "bytes": 40332620227
+    },
+    "policies": {
+      "cpu": {
+        "cli_seconds": 148.832,
+        "speech_tokens": 18,
+        "samples": 17280,
+        "http_status": {
+          "wav": 200,
+          "pcm": 200,
+          "sse": 200
+        },
+        "http_sse_chunks": 2,
+        "http_device_projections": 0,
+        "talker_same_gguf": {
+          "rows": 19,
+          "pass": true,
+          "max_relative_rmse": 1.602638856737614e-06,
+          "result_sha256": "9c1fe5d8cbb0018a623ff88019aeecc679d8d7a80898332357c43e28a227105d"
+        },
+        "waveform_against_cpu": {
+          "cli_wav": {
+            "relative_rmse": 0.0,
+            "cosine": 1.0,
+            "max_abs": 0.0,
+            "pass": true
+          },
+          "http_batch_pcm": {
+            "relative_rmse": 0.0,
+            "cosine": 1.0,
+            "max_abs": 0.0,
+            "pass": true
+          },
+          "http_sse_pcm": {
+            "relative_rmse": 0.0,
+            "cosine": 1.0,
+            "max_abs": 0.0,
+            "pass": true
+          }
+        }
+      },
+      "auto": {
+        "cli_seconds": 50.093,
+        "speech_tokens": 18,
+        "samples": 17280,
+        "http_status": {
+          "wav": 200,
+          "pcm": 200,
+          "sse": 200
+        },
+        "http_sse_chunks": 2,
+        "http_device_projections": 2552,
+        "talker_same_gguf": {
+          "rows": 19,
+          "pass": true,
+          "max_relative_rmse": 1.349179529919e-06,
+          "result_sha256": "b0431b1899aed00a787b2626872e4c5b4ec287bac63ee0b231239960e8bf7c5c"
+        },
+        "waveform_against_cpu": {
+          "cli_wav": {
+            "relative_rmse": 4.7574977937793105e-05,
+            "cosine": 0.9999999988683288,
+            "max_abs": 3.0517578125e-05,
+            "pass": true
+          },
+          "http_batch_pcm": {
+            "relative_rmse": 4.7574977937793105e-05,
+            "cosine": 0.9999999988683288,
+            "max_abs": 3.0517578125e-05,
+            "pass": true
+          },
+          "http_sse_pcm": {
+            "relative_rmse": 5.8451034821249454e-05,
+            "cosine": 0.999999998291776,
+            "max_abs": 3.0517578125e-05,
+            "pass": true
+          }
+        }
+      },
+      "vulkan": {
+        "cli_seconds": 57.812,
+        "speech_tokens": 18,
+        "samples": 17280,
+        "http_status": {
+          "wav": 200,
+          "pcm": 200,
+          "sse": 200
+        },
+        "http_sse_chunks": 2,
+        "http_device_projections": 2552,
+        "talker_same_gguf": {
+          "rows": 19,
+          "pass": true,
+          "max_relative_rmse": 1.8709742373900032e-06,
+          "result_sha256": "99825b76a364441defd8886d8f85f16faaafdbe7a48956674034db9bdf498c61"
+        },
+        "waveform_against_cpu": {
+          "cli_wav": {
+            "relative_rmse": 4.7574977937793105e-05,
+            "cosine": 0.9999999988683288,
+            "max_abs": 3.0517578125e-05,
+            "pass": true
+          },
+          "http_batch_pcm": {
+            "relative_rmse": 4.7574977937793105e-05,
+            "cosine": 0.9999999988683288,
+            "max_abs": 3.0517578125e-05,
+            "pass": true
+          },
+          "http_sse_pcm": {
+            "relative_rmse": 5.8451034821249454e-05,
+            "cosine": 0.999999998291776,
+            "max_abs": 3.0517578125e-05,
+            "pass": true
+          }
+        }
+      }
+    },
+    "real_talker_sessions": {
+      "cpu": {
+        "partial_empty_final_fill_and_kv": true,
+        "vulkan_projection": false
+      },
+      "vulkan": {
+        "partial_empty_final_fill_and_kv": true,
+        "vulkan_projection": true
+      }
+    },
+    "sampled_ids": [
+      6564,
+      4867,
+      295,
+      968,
+      1667,
+      3620,
+      4755,
+      4514,
+      4595,
+      4778,
+      4427,
+      4400,
+      4397,
+      5153,
+      5411,
+      2243,
+      29,
+      31,
+      31
+    ],
+    "host": "EPYC 9334 / RADV NAVI31, SSH port 31664",
+    "fixture": {
+      "text": "\u4f60\u597d\u3002",
+      "voice": "brand_zh",
+      "seed": 0,
+      "temperature": 0,
+      "threads": 4
+    },
+    "source_sha256": {
+      "Cargo.lock": "5b12e007f32ef166992f65972414449da7c6be95098f8ec9fc1d8c437d24df33",
+      "talker.rs": "5bfe47c40e8d997219fd7598223f73780ea3708cb03d9b90af92012d9b83aed7",
+      "hift.rs": "309a43b693993c91bdcc79d2b1d279169af773828ea4a49c26955f7c25c01a63"
+    }
   }
 }

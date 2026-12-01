@@ -1320,5 +1320,15 @@
         }
       }
     }
+  },
+  "radv_31664_f32_resumable_talker": {
+    "host": "EPYC 9334 / RADV NAVI31, SSH port 31664",
+    "profile": "release-fast, four threads",
+    "scope": "Short CLI TTS fixture with other host jobs active.",
+    "seconds": {
+      "cpu": 148.832,
+      "auto": 50.093,
+      "vulkan": 57.812
+    }
   }
 }
