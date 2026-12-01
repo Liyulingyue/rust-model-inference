@@ -1,6 +1,70 @@
 use super::*;
 
 #[test]
+fn prompt_layout_errors_precede_inference() {
+    use crate::core::tensor::MetaValue;
+    use crate::format::ggufrs::test_support::write_test_gguf;
+
+    let file = std::env::temp_dir().join(format!("rmi-ming-prompt-{}.gguf", std::process::id()));
+    let tokenizer = serde_json::json!({
+        "model": {
+            "type": "WordLevel",
+            "vocab": { "<unk>": 0, "<framePatch>": 157175 },
+            "unk_token": "<unk>"
+        },
+        "pre_tokenizer": { "type": "WhitespaceSplit" }
+    });
+    write_test_gguf(
+        &file,
+        &[
+            (
+                "general.architecture".into(),
+                MetaValue::String("ming_image".into()),
+            ),
+            ("ming_image.contract".into(), MetaValue::Uint32(1)),
+            (
+                "ming_image.tokenizer_json".into(),
+                MetaValue::String(tokenizer.to_string()),
+            ),
+        ],
+        &[],
+    );
+    let (sources, tokenizer) = Sources::open(&file).unwrap();
+    let pipeline = Pipeline {
+        sources,
+        tokenizer,
+        pool: Arc::new(ComputePool::new(1)),
+    };
+    let options = Options::default().with_resolution(1024).unwrap();
+    let reference = DynamicImage::new_rgba8(56, 56);
+    let duplicate = pipeline.generate(
+        "<IMAGE><IMAGE>",
+        options,
+        Some(&reference),
+        None,
+        ComputePolicy::Cpu,
+    );
+    let video = pipeline.generate(
+        "A <framePatch> example",
+        options,
+        None,
+        None,
+        ComputePolicy::Cpu,
+    );
+    let ordinary = pipeline.generate("A paper fox", options, None, None, ComputePolicy::Cpu);
+    drop(pipeline);
+    std::fs::remove_file(file).unwrap();
+
+    assert!(
+        matches!(duplicate, Err(GenerateError::InvalidInput(message)) if message.contains("one reference"))
+    );
+    assert!(
+        matches!(video, Err(GenerateError::InvalidInput(message)) if message.contains("still-image"))
+    );
+    assert!(matches!(ordinary, Err(GenerateError::Inference(_))));
+}
+
+#[test]
 fn aspect_buckets_match_the_design_profile() {
     let options = Options {
         width: 2560,

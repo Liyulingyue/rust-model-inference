@@ -15,6 +15,7 @@ use crate::models::diffusion::common::require_finite;
 use crate::models::diffusion::z_image::dit::TorchMt19937;
 use crate::ops::bf16_round_inplace;
 use image::{imageops::FilterType, DynamicImage, RgbaImage};
+use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 use tokenizers::Tokenizer;
@@ -121,6 +122,28 @@ pub fn validate_prompt(prompt: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug)]
+pub enum GenerateError {
+    InvalidInput(String),
+    Inference(String),
+}
+
+impl fmt::Display for GenerateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidInput(message) | Self::Inference(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for GenerateError {}
+
+impl From<String> for GenerateError {
+    fn from(message: String) -> Self {
+        Self::Inference(message)
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct RenderShape {
     internal: [usize; 2],
@@ -211,18 +234,27 @@ impl Pipeline {
         reference: Option<&DynamicImage>,
         noise: Option<&[f32]>,
         policy: ComputePolicy,
-    ) -> Result<RgbaImage, String> {
-        validate_prompt(prompt)?;
-        options.validate_sampling()?;
+    ) -> Result<RgbaImage, GenerateError> {
+        validate_prompt(prompt).map_err(GenerateError::InvalidInput)?;
+        let geometry = match reference {
+            Some(image) => options.edit_shape(image.width(), image.height()),
+            None => options.generation_shape(),
+        }
+        .map_err(GenerateError::InvalidInput)?;
+        let reference = reference
+            .map(|image| vision::ReferenceResize::new(image).map(|resize| (image, resize)))
+            .transpose()
+            .map_err(GenerateError::InvalidInput)?;
+        let tokens = text::PromptTokens::new(
+            &self.tokenizer,
+            prompt,
+            reference.map(|(_, resize)| resize.grid()),
+        )?;
         policy.check_build()?;
         #[cfg(feature = "vulkan")]
         if policy == ComputePolicy::Vulkan {
             policy.context().map_err(|e| e.to_string())?;
         }
-        let geometry = match reference {
-            Some(image) => options.edit_shape(image.width(), image.height())?,
-            None => options.generation_shape()?,
-        };
         let [height, width] = geometry.internal;
         let latent_shape = [height / VAE_SCALE, width / VAE_SCALE];
         let [lh, lw] = latent_shape;
@@ -230,12 +262,13 @@ impl Pipeline {
         let mut latent = vec![0.0; LATENT_CHANNELS * lh * lw];
         if let Some(noise) = noise {
             if noise.len() != latent.len() {
-                return Err(format!(
+                return Err(GenerateError::InvalidInput(format!(
                     "Ming Image noise requires {} F32 values",
                     latent.len()
-                ));
+                )));
             }
-            require_finite(noise, "Ming Image initial noise")?;
+            require_finite(noise, "Ming Image initial noise")
+                .map_err(GenerateError::InvalidInput)?;
             latent.copy_from_slice(noise);
         } else {
             TorchMt19937::new(options.seed).fill_normal_torch_cpu(&mut latent);
@@ -254,24 +287,19 @@ impl Pipeline {
         let (condition, ref_latent) = {
             let _cpu = ComputePolicy::Cpu.enter_legacy_scope();
             let vision = reference
-                .map(|input| vision::Vision::load(&mllm)?.encode(&self.pool, input))
+                .map(|(image, resize)| {
+                    vision::Vision::load(&mllm)?.encode(&self.pool, image, resize)
+                })
                 .transpose()?;
             let condition = text::TextConditioner::with_bf16_conditioning(
                 &mllm,
                 &connector,
                 &mlp,
                 &self.tokenizer,
-                |text| {
-                    text.encode(
-                        &self.pool,
-                        &self.tokenizer,
-                        prompt,
-                        vision.as_ref().map(|(data, grid)| (data.as_slice(), *grid)),
-                    )
-                },
+                |text| text.encode(&self.pool, &tokens, vision.as_deref()),
             )?;
             let ref_latent = reference
-                .map(|image| {
+                .map(|(image, _)| {
                     let input = resize_reference(image, geometry.internal);
                     trace("reference_pixels", &input, &[4, height, width])?;
                     vae.encode(&self.pool, &input, geometry.internal)

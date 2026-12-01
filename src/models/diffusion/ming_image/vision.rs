@@ -78,14 +78,14 @@ impl<'a> Vision<'a> {
         &self,
         pool: &ComputePool,
         image: &DynamicImage,
-    ) -> Result<(Vec<f32>, [usize; 2]), String> {
+        resize: ReferenceResize,
+    ) -> Result<Vec<f32>, String> {
         let Patches {
             values,
-            grid,
             groups,
             window_ends,
             rotary,
-        } = prepare_patches(image)?;
+        } = prepare_patches(image, resize)?;
         let rows = rotary.len();
         let mut scratch = PreparedRows::new(rows, MERGER_OUTPUT);
         let [mut hidden] = project_bf16(pool, &mut scratch, [&self.patch], &values)?;
@@ -120,7 +120,7 @@ impl<'a> Vision<'a> {
         }
         require_finite(&output, "Ming-Image vision embeddings")?;
         trace("vision_embeddings", &output, &[rows / MERGE_AREA, OUTPUT])?;
-        Ok((output, grid))
+        Ok(output)
     }
 }
 
@@ -295,25 +295,41 @@ impl Rope {
 
 struct Patches {
     values: Vec<f32>,
-    grid: [usize; 2],
     groups: Vec<usize>,
     window_ends: Vec<usize>,
     rotary: Vec<Rope>,
 }
 
-fn prepare_patches(image: &DynamicImage) -> Result<Patches, String> {
+#[derive(Clone, Copy)]
+pub(super) struct ReferenceResize {
+    fetched: [usize; 2],
+    resized: [usize; 2],
+}
+
+impl ReferenceResize {
+    pub(super) fn new(image: &DynamicImage) -> Result<Self, String> {
+        let shape = [image.height() as usize, image.width() as usize];
+        // The edit entry point resizes in fetch_image before calling the model processor.
+        let fetched = smart_resize(shape, 4 * FACTOR * FACTOR, 1024 * FACTOR * FACTOR)?;
+        let resized = smart_resize(fetched, IMAGE_PIXELS, IMAGE_PIXELS)?;
+        Ok(Self { fetched, resized })
+    }
+
+    pub(super) fn grid(self) -> [usize; 2] {
+        self.resized.map(|dim| dim / FACTOR)
+    }
+}
+
+fn prepare_patches(image: &DynamicImage, resize: ReferenceResize) -> Result<Patches, String> {
     let mut shape = [image.height() as usize, image.width() as usize];
-    // The edit entry point resizes in fetch_image before calling the model processor.
-    let fetched = smart_resize(shape, 4 * FACTOR * FACTOR, 1024 * FACTOR * FACTOR)?;
-    let resized = smart_resize(fetched, IMAGE_PIXELS, IMAGE_PIXELS)?;
     let mut pixels = image.to_rgb8().into_raw();
-    for target in [fetched, resized] {
+    for target in [resize.fetched, resize.resized] {
         if target != shape {
             pixels = resize_bicubic_pillow(&pixels, shape[1], shape[0], target[1], target[0])?;
             shape = target;
         }
     }
-    let grid = shape.map(|dim| dim / FACTOR);
+    let grid = resize.grid();
     let group_count = grid[0] * grid[1];
     let patch_count = group_count * MERGE_AREA;
     let mut values = Vec::with_capacity(patch_count * PATCH_WIDTH);
@@ -371,7 +387,6 @@ fn prepare_patches(image: &DynamicImage) -> Result<Patches, String> {
     }
     Ok(Patches {
         values,
-        grid,
         groups,
         window_ends,
         rotary,
@@ -425,8 +440,10 @@ mod tests {
                 (x * 5 + y * 7) as u8,
             ])
         });
-        let patches = prepare_patches(&image.into()).unwrap();
-        assert_eq!(patches.grid, [20, 30]);
+        let image = image.into();
+        let resize = ReferenceResize::new(&image).unwrap();
+        let patches = prepare_patches(&image, resize).unwrap();
+        assert_eq!(resize.grid(), [20, 30]);
         assert_eq!(&patches.window_ends[..3], &[0, 64, 128]);
         assert_eq!(&patches.window_ends[7..9], &[448, 480]);
         assert_eq!(patches.window_ends.last(), Some(&2400));

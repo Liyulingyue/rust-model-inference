@@ -8,7 +8,7 @@ use crate::{
     core::tensor::TensorSource,
     format::ggufrs::{open_model_source, ComponentRole},
     models::diffusion::{
-        ming_image::{Options as MingOptions, Pipeline as MingPipeline},
+        ming_image::{GenerateError, Options as MingOptions, Pipeline as MingPipeline},
         pjit::{PjitOptions, PjitPipeline},
     },
 };
@@ -374,15 +374,13 @@ async fn run(
                     .map(decode_edit)
                     .transpose()
                     .map_err(bad_request)?;
-                if let Some(image) = &reference {
-                    options
-                        .validate_edit(image.width(), image.height())
-                        .map_err(bad_request)?;
-                }
                 let rgba = backend
                     .pipeline
                     .generate(&prompt, options, reference.as_ref(), None, policy)
-                    .map_err(internal_error)?;
+                    .map_err(|error| match error {
+                        GenerateError::InvalidInput(message) => bad_request(message),
+                        GenerateError::Inference(message) => internal_error(message),
+                    })?;
                 let png = encode_image_png(
                     rgba.as_raw(),
                     rgba.width(),

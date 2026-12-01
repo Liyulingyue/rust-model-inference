@@ -3,7 +3,7 @@
 mod bailing;
 
 use super::source::linear;
-use super::Condition;
+use super::{Condition, GenerateError};
 use crate::compute::linear::{LinearBinding, LinearMode};
 use crate::core::tensor::{GGMLType, MetaValue, TensorInfo, TensorSource};
 use crate::ops::kernel::PreparedRows;
@@ -205,11 +205,9 @@ impl<'a> TextConditioner<'a> {
     pub(super) fn encode(
         &self,
         pool: &ComputePool,
-        tokenizer: &Tokenizer,
-        prompt: &str,
-        reference: Option<(&[f32], [usize; 2])>,
+        tokens: &PromptTokens,
+        reference: Option<&[f32]>,
     ) -> Result<Condition, String> {
-        let tokens = PromptTokens::new(tokenizer, prompt, reference.map(|(_, grid)| grid))?;
         let rows = tokens.ids.len();
         #[cfg(feature = "parity-trace")]
         {
@@ -223,7 +221,7 @@ impl<'a> TextConditioner<'a> {
             super::trace("text_position_ids", &positions, &[rows, 3])?;
         }
         let vision = match (reference, &tokens.reference) {
-            (Some((values, _)), Some(span)) if values.len() == span.len() * HIDDEN => {
+            (Some(values), Some(span)) if values.len() == span.len() * HIDDEN => {
                 Some((span.clone(), values))
             }
             (None, None) => None,
@@ -238,7 +236,7 @@ impl<'a> TextConditioner<'a> {
         let mut scratch = PreparedRows::new(rows, CONNECTOR_FFN);
         let mut direct = self
             .bailing
-            .encode(pool, &mut scratch, &tokens, &mut hidden)?;
+            .encode(pool, &mut scratch, tokens, &mut hidden)?;
         let direct = project_direct(
             pool,
             &mut scratch,
@@ -289,7 +287,7 @@ fn project_direct(
     Ok(output)
 }
 
-struct PromptTokens {
+pub(super) struct PromptTokens {
     ids: Vec<u32>,
     positions: Vec<[i32; 3]>,
     reference: Option<Range<usize>>,
@@ -298,12 +296,16 @@ struct PromptTokens {
 }
 
 impl PromptTokens {
-    fn new(tokenizer: &Tokenizer, prompt: &str, grid: Option<[usize; 2]>) -> Result<Self, String> {
+    pub(super) fn new(
+        tokenizer: &Tokenizer,
+        prompt: &str,
+        grid: Option<[usize; 2]>,
+    ) -> Result<Self, GenerateError> {
         let reference_rows = match grid {
             Some([h, w]) => h
                 .checked_mul(w)
                 .filter(|&rows| rows > 0 && rows <= MAX_ROWS - QUERY_ROWS - 2)
-                .ok_or("Invalid Ming vision grid")?,
+                .ok_or_else(|| GenerateError::InvalidInput("Invalid Ming vision grid".into()))?,
             None => 0,
         };
         let image = if grid.is_some() && !prompt.contains("<image>") {
@@ -317,7 +319,9 @@ impl PromptTokens {
         );
         if reference_rows > 0 {
             if formatted.matches("<IMAGE>").count() > 1 {
-                return Err("Ming supports one reference image per prompt".into());
+                return Err(GenerateError::InvalidInput(
+                    "Ming supports one reference image per prompt".into(),
+                ));
             }
             let expansion = format!("<image>{}</image>\n", "<imagePatch>".repeat(reference_rows));
             formatted = formatted.replacen("<IMAGE>", &expansion, 1);
@@ -328,9 +332,9 @@ impl PromptTokens {
         let mut ids = encoding.get_ids().to_vec();
         let direct_rows = ids.len();
         if direct_rows > MAX_ROWS - QUERY_ROWS - 2 {
-            return Err(format!(
+            return Err(GenerateError::InvalidInput(format!(
                 "Ming prompt exceeds the {MAX_ROWS}-token MLLM context"
-            ));
+            )));
         }
         let reference = match (ids.iter().position(|&id| id == IMAGE_PATCH), grid) {
             (Some(start), Some(_))
@@ -344,10 +348,16 @@ impl PromptTokens {
                 Some(start..start + reference_rows)
             }
             (None, None) => None,
-            _ => return Err("Ming prompt image patches must match its reference grid".into()),
+            _ => {
+                return Err(GenerateError::InvalidInput(
+                    "Ming prompt image patches must match its reference grid".into(),
+                ));
+            }
         };
         if ids.contains(&VIDEO_PATCH) {
-            return Err("Ming image generation requires a still-image prompt".into());
+            return Err(GenerateError::InvalidInput(
+                "Ming image generation requires a still-image prompt".into(),
+            ));
         }
         ids.push(IMAGE_START);
         let queries = ids.len()..ids.len() + QUERY_ROWS;

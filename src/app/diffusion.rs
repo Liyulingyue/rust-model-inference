@@ -2166,16 +2166,21 @@ pub fn run_ming_image_cli(options: &crate::app::CliOptions, threads: usize) -> R
         .as_deref()
         .map(crate::app::media::decode_image)
         .transpose()?;
+    if let Some(image) = &reference {
+        settings.validate_edit(image.width(), image.height())?;
+    }
     let noise = options.noise.as_deref().map(read_f32_file).transpose()?;
     crate::app::init_rayon_global_pool(threads);
     let pipeline = Pipeline::open(&options.model, threads)?;
-    let image = pipeline.generate(
-        prompt,
-        settings,
-        reference.as_ref(),
-        noise.as_deref(),
-        options.compute_policy(),
-    )?;
+    let image = pipeline
+        .generate(
+            prompt,
+            settings,
+            reference.as_ref(),
+            noise.as_deref(),
+            options.compute_policy(),
+        )
+        .map_err(|error| error.to_string())?;
     let png = encode_image_png(
         image.as_raw(),
         image.width(),
