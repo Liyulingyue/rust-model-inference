@@ -5,7 +5,7 @@ The reference is fixed to ModelScope revision `7afd4592d56cfcf2a2a970afd4872567c
 ## Acceptance gates
 
 - Exact prompt IDs, tensor shapes and normalized BF16 input pixels. Source hashes are checked before the oracle loads the model.
-- For the same stored weights widened to F32 in PyTorch, SAM features, projected features and matched-context logits must meet relative RMSE ≤0.01 for BF16/F16/F32 and ≤0.06 for block formats. The cosine floor is `1 - relative_rmse_limit²`. These tolerances cover SIMD reductions and activation quantization. Report max absolute error and the first free-running token divergence separately.
+- For the same stored weights widened to F32 in PyTorch, SAM features, projected features and matched-context logits must meet relative RMSE ≤0.01 for BF16/F16/F32 and ≤0.06 for block formats. The cosine floor is `1 - relative_rmse_limit²`. These tolerances cover floating-point reductions across kernels. Report max absolute error and the first free-running token divergence separately.
 - The raw output must contain a complete SVG. Rendering compared with the oracle must satisfy RGB RMSE ≤0.12 and foreground IoU ≥0.60. Float differences and SVG string differences can pass when the rendered task output meets both gates.
 
 The comparison requires the pixel checkpoint on both sides and records the number of matched logit contexts. A comparison limited to prefill needs a teacher-forced run to cover decode. Teacher forcing checks that both sides used the same prior tokens and leaves the free-running SVG result to the separate generation run.
@@ -22,7 +22,7 @@ The full checkpoint converted to BF16, F16, F32, Q8_0, Q4_0 and Q4_1 on that hos
 
 A subsequent Linux session downloaded the original BF16 shard directly from ModelScope and verified the same SHA256. Its 3,567,158,496-byte Q8_0 export had SHA256 `fd224342f776d464b9b79ab3ad2a88c9fe809ee2372c626f6220a83c85a621d6`. The runtime comparison results remained unavailable after the SSH connection closed.
 
-Local tests verify explicit CLI/HTTP dispatch to the model validator, SVG boundary validation, the full 2048×2048 BF16 pixel SHA256 against Pillow/PyTorch, and the absolute/relative position interpolation fixtures. The preprocessing regression also checks Pillow's grayscale conversion, RGB channel conversion, alpha compositing, and transparency keys for 16-bit PNGs. The converter fixtures exercise every advertised output format. Unlimited-OCR-2's focused tests passed and its real-weight regression remains pending.
+Local tests verify explicit CLI/HTTP dispatch to the model validator, SVG boundary validation, the full 2048×2048 BF16 pixel SHA256 against Pillow/PyTorch, and the absolute/relative position interpolation fixtures. The preprocessing regression also checks Pillow's grayscale conversion, RGB channel conversion, alpha compositing, and transparency keys for 16-bit PNGs. The converter fixtures exercise every advertised output format.
 
 ## Full-weight alignment on 2026-12-02 Asia/Shanghai
 
@@ -43,4 +43,12 @@ The native server built from `f4b09b105` accepted the same image on `POST /v1/im
 
 The prebuilt CLI passed strict Vulkan on RADV NAVI31 with eight threads. It matched all 138 greedy tokens and the SVG bytes, with maximum logit relative RMSE 1.17e-4 across 16 contexts. `RMI_COMPUTE_TRACE=1` reported 3,385 Vulkan submissions for decoder Q/K/V/O. The run shared the host with CPU builds and inference and took 2,253.16 s. The exact Linux build also rejected strict CLI execution with exit 1 and refused strict server startup with exit 2 when the Vulkan ICD was unavailable. Both errors named the missing Vulkan driver.
 
-The exported Q8_0 weights reproduced the earlier SHA256. The independently dequantized PyTorch reference produced the same 138 tokens and render as the original BF16-weight reference, with first-step logit relative RMSE 0.0467 between the two weight formats. The native exported-format runs, Auto and strict Vulkan HTTP still require separate runtime evidence.
+The exact Linux build returned HTTP 200 in strict Vulkan mode in 374.91 s, matched the same 138 tokens and render, and recorded 3,385 submissions. It also passed Auto CLI on RADV and on CPU when the Vulkan ICD was unavailable. Those runs matched all 138 tokens and the reference render. The CPU fallback took 680.43 s with eight threads during concurrent validation.
+
+On the same host, the pinned Unlimited-OCR-2 checkpoint passed all 259 checkpoints in a single-page, eight-token CPU regression. The 43 vision checkpoints had maximum peak-relative error 8.98e-6 and the full run had maximum 1.40e-5. The generated text fixture had SHA256 `62fba328e8abc8dbaf62ee9a0f3fc9eab9fca677a4687514e9475875d7782131`.
+
+## Q8_0 numerical investigation
+
+The exported Q8_0 weights reproduced the earlier SHA256. The independently dequantized PyTorch reference produced the same 138 tokens and render as the original BF16-weight reference, with first-step logit relative RMSE 0.0467 between the two weight formats.
+
+The first Rust Q8_0 run matched the reference render and tokens with relative RMSE 0.0654 for projected features and maximum 0.0932 for logits. Feeding the Rust SAM output into the reference CLIP and projector reproduced 0.0535 projected-feature error. Replaying 16 contexts with the same Rust visual features in both decoders still yielded maximum logit relative RMSE 0.1059. These two effects motivated the local opt-in to F32 activations for Unlimited-SVG packed-weight projections.

@@ -47,21 +47,26 @@ pub(super) struct Decoder<'a> {
 
 impl<'a> Decoder<'a> {
     pub fn load(source: &'a dyn TensorSource) -> Result<Self, String> {
+        let mlp = |name: &str, width| Mlp::load(source, name, width).map(Mlp::with_weight_only);
         let mut layers = Vec::with_capacity(12);
         for index in 0..12 {
             let p = format!("model.layers.{index}");
             let a = format!("{p}.self_attn");
             let m = format!("{p}.mlp");
-            let projection = |name| linear(source, &format!("{a}.{name}"), HIDDEN, HIDDEN, false);
+            let projection = |name| {
+                linear(source, &format!("{a}.{name}"), HIDDEN, HIDDEN, false)
+                    .map(Linear::with_weight_only)
+            };
             let ff = if index == 0 {
-                FeedForward::Dense(Mlp::load(source, &m, 6848)?)
+                FeedForward::Dense(mlp(&m, 6848)?)
             } else {
                 FeedForward::Routed {
-                    gate: linear(source, &format!("{m}.gate"), HIDDEN, EXPERTS, false)?,
+                    gate: linear(source, &format!("{m}.gate"), HIDDEN, EXPERTS, false)?
+                        .with_weight_only(),
                     experts: (0..EXPERTS)
-                        .map(|i| Mlp::load(source, &format!("{m}.experts.{i}"), 896))
+                        .map(|i| mlp(&format!("{m}.experts.{i}"), 896))
                         .collect::<Result<_, _>>()?,
-                    shared: Mlp::load(source, &format!("{m}.shared_experts"), 1792)?,
+                    shared: mlp(&format!("{m}.shared_experts"), 1792)?,
                 }
             };
             layers.push(Layer {
@@ -82,7 +87,7 @@ impl<'a> Decoder<'a> {
             embedding: linear(source, "model.embed_tokens", HIDDEN, VOCAB, false)?,
             layers,
             norm: vector(source, "model.norm.weight", HIDDEN)?,
-            head: linear(source, "lm_head", HIDDEN, VOCAB, false)?,
+            head: linear(source, "lm_head", HIDDEN, VOCAB, false)?.with_weight_only(),
         })
     }
 

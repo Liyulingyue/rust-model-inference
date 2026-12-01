@@ -251,6 +251,15 @@ impl<'a> Vision<'a> {
         } else if pixel_side == 1024 {
             return Err(format!("Missing {ids}"));
         }
+        let load_projection = |name: &str, input, output, bias| {
+            let projection = linear(s, name, input, output, bias)?;
+            // The SVG tower amplifies SAM errors from rounding packed-weight activations.
+            Ok::<_, String>(if pixel_side == 2048 {
+                projection.with_weight_only()
+            } else {
+                projection
+            })
+        };
         let mut sam = Vec::new();
         for i in 0..12 {
             let p = format!("model.sam_model.blocks.{i}");
@@ -268,10 +277,10 @@ impl<'a> Vision<'a> {
             sam.push(Block {
                 n1: Norm::load(s, &format!("{p}.norm1"), 768, 1e-6)?,
                 n2: Norm::load(s, &format!("{p}.norm2"), 768, 1e-6)?,
-                qkv: linear(s, &format!("{p}.attn.qkv"), 768, 2304, true)?,
-                proj: linear(s, &format!("{p}.attn.proj"), 768, 768, true)?,
-                up: linear(s, &format!("{p}.mlp.lin1"), 768, 3072, true)?,
-                down: linear(s, &format!("{p}.mlp.lin2"), 3072, 768, true)?,
+                qkv: load_projection(&format!("{p}.attn.qkv"), 768, 2304, true)?,
+                proj: load_projection(&format!("{p}.attn.proj"), 768, 768, true)?,
+                up: load_projection(&format!("{p}.mlp.lin1"), 768, 3072, true)?,
+                down: load_projection(&format!("{p}.mlp.lin2"), 3072, 768, true)?,
                 rel_h: relative_position("h")?,
                 rel_w: relative_position("w")?,
                 window,
@@ -283,10 +292,10 @@ impl<'a> Vision<'a> {
             clip.push(Block {
                 n1: Norm::load(s, &format!("{p}.layer_norm1"), 1024, 1e-5)?,
                 n2: Norm::load(s, &format!("{p}.layer_norm2"), 1024, 1e-5)?,
-                qkv: linear(s, &format!("{p}.self_attn.qkv_proj"), 1024, 3072, true)?,
-                proj: linear(s, &format!("{p}.self_attn.out_proj"), 1024, 1024, true)?,
-                up: linear(s, &format!("{p}.mlp.fc1"), 1024, 4096, true)?,
-                down: linear(s, &format!("{p}.mlp.fc2"), 4096, 1024, true)?,
+                qkv: load_projection(&format!("{p}.self_attn.qkv_proj"), 1024, 3072, true)?,
+                proj: load_projection(&format!("{p}.self_attn.out_proj"), 1024, 1024, true)?,
+                up: load_projection(&format!("{p}.mlp.fc1"), 1024, 4096, true)?,
+                down: load_projection(&format!("{p}.mlp.fc2"), 4096, 1024, true)?,
                 rel_h: Vec::new(),
                 rel_w: Vec::new(),
                 window: 0,
@@ -329,7 +338,7 @@ impl<'a> Vision<'a> {
             clip_pos,
             pre: Norm::load(s, "model.vision_model.pre_layrnorm", 1024, 1e-5)?,
             clip,
-            projector: linear(s, "model.projector.layers", 2048, HIDDEN, true)?,
+            projector: load_projection("model.projector.layers", 2048, HIDDEN, true)?,
             newline: vector(s, "model.image_newline", HIDDEN)?,
             separator: vector(s, "model.view_seperator", HIDDEN)?,
         })

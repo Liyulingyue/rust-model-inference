@@ -33,7 +33,7 @@ Use ModelScope revision `7afd4592d56cfcf2a2a970afd4872567cfacf04f`. The original
   models/Unlimited-SVG models/Unlimited-SVG.q8_0.gguf --type q8_0
 ```
 
-The converter accepts `bf16`, `f16`, `f32`, `q8_0`, `q4_0`, `q4_1`, `q4_k`, `q5_k` and `q6_k`. Block formats quantize eligible aligned matrices and preserve the router, position tables, convolutions, vectors and unaligned rows at their original precision. The runtime uses F32 residuals and KV. Quantized projections may quantize activations through the shared kernels.
+The converter accepts `bf16`, `f16`, `f32`, `q8_0`, `q4_0`, `q4_1`, `q4_k`, `q5_k` and `q6_k`. Block formats quantize eligible aligned matrices and preserve the router, position tables, convolutions, vectors and unaligned rows at their original precision. The runtime uses F32 residuals and KV. Projections with packed weights use the shared weight-only kernels with F32 activations.
 
 ## Oracle
 

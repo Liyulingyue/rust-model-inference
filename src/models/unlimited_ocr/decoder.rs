@@ -24,6 +24,15 @@ impl<'a> Mlp<'a> {
             down: linear(s, &format!("{p}.down_proj"), width, HIDDEN, false)?,
         })
     }
+
+    pub(in crate::models) fn with_weight_only(self) -> Self {
+        Self {
+            gate: self.gate.with_weight_only(),
+            up: self.up.with_weight_only(),
+            down: self.down.with_weight_only(),
+        }
+    }
+
     pub(in crate::models) fn forward(
         &self,
         pool: &ComputePool,
