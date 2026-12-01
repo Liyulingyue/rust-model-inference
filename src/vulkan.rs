@@ -21,6 +21,11 @@ pub(crate) mod matmul_iq;
 pub(crate) mod matmul_iq4_xs;
 #[cfg(feature = "vulkan")]
 pub(crate) mod matmul_q4k;
+// The aarch64 transcription of the K-quant tiled shaders, and the CPU-side
+// simulation of its arithmetic (which is what makes the transcription
+// reviewable without a device).
+#[cfg(all(feature = "vulkan", target_arch = "aarch64"))]
+pub(crate) mod kquant_neon_parity;
 #[cfg(feature = "vulkan")]
 pub(crate) mod nemotron_h;
 #[cfg(feature = "vulkan")]

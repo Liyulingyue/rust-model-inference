@@ -702,6 +702,24 @@ mod gpu_cpu_parity {
                 4usize,
             ),
             (
+                // One row is a different kernel: the cooperative one, which
+                // splits the reduction across eight lanes.
+                "q4_k n_in=1024 rows=1",
+                GpuWeightFormat::Q4_K,
+                1024usize,
+                512usize,
+                144usize,
+                1usize,
+            ),
+            (
+                "q5_k n_in=1024 rows=1",
+                GpuWeightFormat::Q5_K,
+                1024usize,
+                512usize,
+                176usize,
+                1usize,
+            ),
+            (
                 "q4_k n_in=3072 tail",
                 GpuWeightFormat::Q4_K,
                 3072,
