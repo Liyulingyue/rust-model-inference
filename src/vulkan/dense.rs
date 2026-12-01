@@ -582,6 +582,7 @@ pub(crate) struct DenseVulkanSession {
     config: DenseShape,
     capacity: usize,
     max_rows: usize,
+    weight_only_projections: bool,
     #[cfg(test)]
     pub(crate) fail_after_row: Option<usize>,
     commit_state: TokenCommitState,
@@ -753,6 +754,7 @@ impl DenseVulkanSession {
             config,
             capacity,
             max_rows,
+            weight_only_projections: weights.weight_only_projections,
             #[cfg(test)]
             fail_after_row: None,
             commit_state: TokenCommitState::new(0, capacity),
@@ -894,7 +896,7 @@ impl DenseVulkanSession {
             .checked_mul(config.n_embd_head_k)
             .ok_or(VulkanError::OutOfMemory)?;
         // Acquire the shared submission guard before touching mapped arena bytes.
-        let commands = TokenCommands::begin(self.context)?;
+        let mut commands = TokenCommands::begin(self.context)?;
         self.ops.write_f32(self.layout.x, input)?;
         #[cfg(test)]
         let failure = match self.fail_after_row.take() {
@@ -981,6 +983,15 @@ impl DenseVulkanSession {
                     "injected Qwen3 GPU failure after row {row}"
                 )));
             }
+            let completed_layers = layer_index + 1;
+            // Bound the packed-weight workload in each queue submission.
+            if self.weight_only_projections
+                && completed_layers < self.layers.len()
+                && completed_layers.is_multiple_of(8)
+            {
+                commands.submit_and_wait()?;
+                commands = TokenCommands::begin(self.context)?;
+            }
         }
         let last_offset = (rows - 1)
             .checked_mul(config.n_embd)
@@ -1065,6 +1076,95 @@ impl DenseVulkanSession {
 
     pub(crate) fn reset(&mut self) {
         self.commit_state.reset();
+    }
+}
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn weight_only_dense_batches_layer_submissions() {
+    const WIDTH: usize = 32;
+    let context = Box::leak(Box::new(VulkanContext::new().unwrap()));
+    let shape = DenseShape {
+        n_embd: WIDTH,
+        n_ff: WIDTH,
+        n_layer: 9,
+        n_head: 1,
+        n_head_kv: 1,
+        n_embd_head_k: WIDTH,
+        n_embd_head_v: WIDTH,
+        eps: 1e-6,
+        has_qk_norm: false,
+        vocab: 1,
+        freq_base: 10_000.0,
+        rope_layout: RopeLayout::Neox,
+        rope_mrope_sections: None,
+        n_deepstack_layers: 0,
+        approximate_silu_multiline: true,
+        attention_mode: super::ops::AttentionMode::PreparedF16,
+    };
+    let norm = [1.0; WIDTH];
+    let values = [1.0_f32 / 64.0; WIDTH * WIDTH];
+    let weight = DenseWeight {
+        bytes: bytemuck::cast_slice(&values),
+        ggml_type: GGMLType::F32,
+        n_in: WIDTH,
+        n_out: WIDTH,
+    };
+    let run = |weight_only_projections, submissions| {
+        let weights = DenseWeights {
+            layers: (0..shape.n_layer)
+                .map(|_| DenseLayer {
+                    attn_norm: &norm,
+                    ffn_norm: &norm,
+                    q_norm: None,
+                    k_norm: None,
+                    wq: weight,
+                    wk: weight,
+                    wv: weight,
+                    wo: weight,
+                    w_gate: weight,
+                    w_up: weight,
+                    w_down: weight,
+                })
+                .collect(),
+            output_norm: &norm,
+            output: DenseWeight {
+                bytes: bytemuck::cast_slice(&values[..WIDTH]),
+                n_out: 1,
+                ..weight
+            },
+            weight_only_projections,
+        };
+        let mut session = DenseVulkanSession::new(shape, &weights, 4, 2, context).unwrap();
+        [(0, 2), (2, 1)].map(|(position, rows)| {
+            let before = context.submission_count();
+            let result = session
+                .forward_chunk(
+                    &norm.repeat(rows),
+                    position,
+                    ChunkExtras::default(),
+                    rows,
+                    true,
+                )
+                .unwrap();
+            assert_eq!(context.submission_count() - before, submissions);
+            let last_layer = (shape.n_layer - 1) * rows * WIDTH;
+            let values = [
+                result.logits[0],
+                result.k_delta[last_layer],
+                result.v_delta[last_layer],
+            ];
+            session.commit_token();
+            values
+        })
+    };
+    let baseline = run(false, 1);
+    for (expected, actual) in baseline
+        .into_iter()
+        .flatten()
+        .zip(run(true, 2).into_iter().flatten())
+    {
+        assert!(expected.is_finite() && (expected - actual).abs() <= 1e-5);
     }
 }
 
