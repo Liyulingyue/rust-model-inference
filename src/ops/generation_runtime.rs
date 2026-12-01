@@ -19,6 +19,14 @@ pub struct GenerationRequest {
     /// for text-only. Adapters that have no vision path must ignore them, and
     /// the caller should reject earlier when the arch cannot take images.
     pub images: Vec<Vec<u8>>,
+    pub video: Option<std::sync::Arc<VideoInput>>,
+}
+
+/// Sampled RGB frames and the timestamp of each temporal patch.
+#[derive(Debug)]
+pub struct VideoInput {
+    pub(crate) frames: Vec<image::RgbImage>,
+    pub(crate) timestamps: Vec<f64>,
 }
 
 impl GenerationRequest {
@@ -28,6 +36,7 @@ impl GenerationRequest {
             max_new_tokens,
             sampling: SamplingParams::default(),
             images: Vec::new(),
+            video: None,
         }
     }
 }
@@ -143,6 +152,9 @@ pub trait TextRuntime: Send {
         _max_new_tokens: usize,
     ) -> Result<(), String> {
         Ok(())
+    }
+    fn validate_video_request(&self, _request: &GenerationRequest) -> Result<(), String> {
+        Err("this text runtime does not support video input".into())
     }
     /// Generate from `request.token_ids`, streaming decoded chunks to `sink`.
     fn generate(

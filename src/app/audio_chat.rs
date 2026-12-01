@@ -5,10 +5,44 @@ use crate::core::tokenizer::BPETokenizer;
 use crate::ops::generation_runtime::{GenerationRequest, StdoutSink};
 use std::sync::Arc;
 
+use crate::ops::generation_runtime::VideoInput;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Media<'a> {
+    pub audio: &'a [Vec<f32>],
+    pub images: &'a [Vec<u8>],
+    pub video: Option<&'a Arc<VideoInput>>,
+}
+
+impl Media<'_> {
+    fn request(self, ids: Vec<u32>, max_tokens: usize) -> GenerationRequest {
+        let mut request = GenerationRequest::new(ids, max_tokens);
+        request.images = self.images.to_vec();
+        request.video = self.video.cloned();
+        request
+    }
+}
+
+pub(crate) fn user_prompt(
+    prompt: &str,
+    audios: usize,
+    images: usize,
+    video: Option<&VideoInput>,
+) -> Result<String, String> {
+    let user = crate::models::sophon_realtime::audio::prompt_text(prompt, audios);
+    if let Some(video) = video {
+        return crate::models::sophon_realtime::video::prompt_text(&user, images, video);
+    }
+    if user.contains("<|video_pad|>") {
+        return Err("video placeholder requires an attached video".into());
+    }
+    Ok(user)
+}
+
 fn media_prompt(
     tokenizer: &BPETokenizer,
     template: &crate::prompt::jinja::JinjaChatTemplate,
-    audios: usize,
+    media: Media<'_>,
     system: &str,
     payload: &str,
 ) -> Result<Vec<u32>, String> {
@@ -16,7 +50,12 @@ fn media_prompt(
         tokenizer,
         template,
         Some(system),
-        &crate::models::sophon_realtime::audio::prompt_text(payload, audios),
+        &user_prompt(
+            payload,
+            media.audio.len(),
+            media.images.len(),
+            media.video.map(Arc::as_ref),
+        )?,
         Some(false),
     )
 }
@@ -24,14 +63,14 @@ fn media_prompt(
 fn score_prompt(
     tokenizer: &BPETokenizer,
     template: &crate::prompt::jinja::JinjaChatTemplate,
-    audios: usize,
+    media: Media<'_>,
     context: &str,
     question: &super::jev::single::PreparedQuestion,
 ) -> Result<Vec<u32>, String> {
     media_prompt(
         tokenizer,
         template,
-        audios,
+        media,
         super::jev::jev_system_prompt(question.mode),
         &super::jev::jev_payload_json(context, question)?,
     )
@@ -40,14 +79,14 @@ fn score_prompt(
 fn grouped_prompt(
     tokenizer: &BPETokenizer,
     template: &crate::prompt::jinja::JinjaChatTemplate,
-    audios: usize,
+    media: Media<'_>,
     context: &str,
     question: &super::jev::types::PreparedGroupedQuestion,
 ) -> Result<Vec<u32>, String> {
     media_prompt(
         tokenizer,
         template,
-        audios,
+        media,
         super::jev::build_grouped_system(),
         &super::jev::build_grouped_payload(context, question)?,
     )
@@ -56,15 +95,14 @@ fn grouped_prompt(
 fn validate_media_request(
     runtime: &dyn crate::ops::generation_runtime::TextRuntime,
     ids: Vec<u32>,
-    audio: &[Vec<f32>],
-    images: &[Vec<u8>],
+    media: Media<'_>,
 ) -> Result<(), String> {
-    if audio.is_empty() {
-        runtime.validate_request(&ids, images, 1)
+    if !media.audio.is_empty() {
+        runtime.validate_audio_request(&media.request(ids, 1), media.audio)
+    } else if media.video.is_some() {
+        runtime.validate_video_request(&media.request(ids, 1))
     } else {
-        let mut request = GenerationRequest::new(ids, 1);
-        request.images = images.to_vec();
-        runtime.validate_audio_request(&request, audio)
+        runtime.validate_request(&ids, media.images, 1)
     }
 }
 
@@ -72,19 +110,18 @@ struct MediaScorer<'a> {
     runtime: &'a mut dyn crate::ops::generation_runtime::TextRuntime,
     tokenizer: &'a BPETokenizer,
     template: &'a crate::prompt::jinja::JinjaChatTemplate,
-    audio: &'a [Vec<f32>],
-    images: &'a [Vec<u8>],
+    media: Media<'a>,
 }
 
 impl MediaScorer<'_> {
     fn forward_logits(&mut self, ids: Vec<u32>) -> Result<(Vec<f32>, std::time::Duration), String> {
         let start = std::time::Instant::now();
-        let mut request = GenerationRequest::new(ids, 1);
-        request.images = self.images.to_vec();
-        let logits = if self.audio.is_empty() {
+        let request = self.media.request(ids, 1);
+        let logits = if self.media.audio.is_empty() {
             self.runtime.logits(&request)?
         } else {
-            self.runtime.audio_request_logits(&request, self.audio)?
+            self.runtime
+                .audio_request_logits(&request, self.media.audio)?
         };
         if logits.len() < self.tokenizer.vocab_size() || logits.iter().any(|v| !v.is_finite()) {
             return Err("candidate scorer returned invalid vocabulary logits".into());
@@ -105,8 +142,8 @@ impl super::jev::single::JevScorer for MediaScorer<'_> {
         context: &str,
         q: &super::jev::single::PreparedQuestion,
     ) -> Result<(Vec<char>, Vec<u32>), String> {
-        let ids = score_prompt(self.tokenizer, self.template, self.audio.len(), context, q)?;
-        validate_media_request(self.runtime, ids.clone(), self.audio, self.images)?;
+        let ids = score_prompt(self.tokenizer, self.template, self.media, context, q)?;
+        validate_media_request(self.runtime, ids.clone(), self.media)?;
         Ok((super::jev::single::jev_labels(q), ids))
     }
     fn forward_logits(&mut self, ids: Vec<u32>) -> Result<(Vec<f32>, std::time::Duration), String> {
@@ -126,8 +163,8 @@ impl super::jev::grouped::JevGroupedScorer for MediaScorer<'_> {
         context: &str,
         q: &super::jev::types::PreparedGroupedQuestion,
     ) -> Result<(Vec<Vec<char>>, Vec<u32>), String> {
-        let ids = grouped_prompt(self.tokenizer, self.template, self.audio.len(), context, q)?;
-        validate_media_request(self.runtime, ids.clone(), self.audio, self.images)?;
+        let ids = grouped_prompt(self.tokenizer, self.template, self.media, context, q)?;
+        validate_media_request(self.runtime, ids.clone(), self.media)?;
         Ok((super::jev::grouped::allocate_group_labels(q), ids))
     }
     fn forward_logits(&mut self, ids: Vec<u32>) -> Result<(Vec<f32>, std::time::Duration), String> {
@@ -140,16 +177,15 @@ pub(crate) fn validate_score(
     runtime: &dyn crate::ops::generation_runtime::TextRuntime,
     tokenizer: &BPETokenizer,
     template: &crate::prompt::jinja::JinjaChatTemplate,
-    audio: &[Vec<f32>],
-    images: &[Vec<u8>],
+    media: Media<'_>,
     context: &str,
     questions: &[super::jev::JevQuestionInput],
     positive: Option<&str>,
 ) -> Result<(), String> {
     super::jev::single::verify_label_tokens_single(tokenizer)?;
     for question in super::jev::prepare_jev_questions(questions, positive)? {
-        let ids = score_prompt(tokenizer, template, audio.len(), context, &question)?;
-        validate_media_request(runtime, ids, audio, images)?;
+        let ids = score_prompt(tokenizer, template, media, context, &question)?;
+        validate_media_request(runtime, ids, media)?;
     }
     Ok(())
 }
@@ -159,8 +195,7 @@ pub(crate) fn score(
     runtime: &mut dyn crate::ops::generation_runtime::TextRuntime,
     tokenizer: &BPETokenizer,
     template: &crate::prompt::jinja::JinjaChatTemplate,
-    audio: &[Vec<f32>],
-    images: &[Vec<u8>],
+    media: Media<'_>,
     context: &str,
     questions: &[super::jev::JevQuestionInput],
     positive: Option<&str>,
@@ -175,8 +210,7 @@ pub(crate) fn score(
             runtime,
             tokenizer,
             template,
-            audio,
-            images,
+            media,
         },
     )
 }
@@ -186,16 +220,15 @@ pub(crate) fn validate_grouped_score(
     runtime: &dyn crate::ops::generation_runtime::TextRuntime,
     tokenizer: &BPETokenizer,
     template: &crate::prompt::jinja::JinjaChatTemplate,
-    audio: &[Vec<f32>],
-    images: &[Vec<u8>],
+    media: Media<'_>,
     context: &str,
     questions: &[super::jev::JevGroupedQuestionInput],
     mode: super::jev::JevMode,
 ) -> Result<(), String> {
     super::jev::single::verify_label_tokens_single(tokenizer)?;
     for question in super::jev::prepare_jev_grouped_questions(questions, mode)? {
-        let ids = grouped_prompt(tokenizer, template, audio.len(), context, &question)?;
-        validate_media_request(runtime, ids, audio, images)?;
+        let ids = grouped_prompt(tokenizer, template, media, context, &question)?;
+        validate_media_request(runtime, ids, media)?;
     }
     Ok(())
 }
@@ -206,8 +239,7 @@ pub(crate) fn score_grouped(
     runtime: &mut dyn crate::ops::generation_runtime::TextRuntime,
     tokenizer: &BPETokenizer,
     template: &crate::prompt::jinja::JinjaChatTemplate,
-    audio: &[Vec<f32>],
-    images: &[Vec<u8>],
+    media: Media<'_>,
     context: &str,
     questions: &[super::jev::JevGroupedQuestionInput],
     mode: super::jev::JevMode,
@@ -223,8 +255,7 @@ pub(crate) fn score_grouped(
             runtime,
             tokenizer,
             template,
-            audio,
-            images,
+            media,
         },
     )
 }
@@ -234,22 +265,21 @@ pub(crate) fn request(
     tokenizer: &BPETokenizer,
     template: &crate::prompt::jinja::Options,
     prompt: &str,
-    audios: usize,
+    thinking: Option<bool>,
     max_tokens: usize,
     temperature: f32,
 ) -> Result<GenerationRequest, String> {
     if max_tokens == 0 || !temperature.is_finite() || !(0.0..=2.0).contains(&temperature) {
         return Err("max_tokens must be positive and temperature must be finite in [0,2]".into());
     }
-    let user = crate::models::sophon_realtime::audio::prompt_text(prompt, audios);
     let ids = crate::prompt::jinja::single_turn_tokens(
         tokenizer,
         template,
         &|key| source.metadata(key).cloned(),
-        &user,
-        Some(false),
+        prompt,
+        thinking,
     )?
-    .ok_or("audio conversation requires a chat template")?;
+    .ok_or("media conversation requires a chat template")?;
     let mut request = GenerationRequest::new(ids, max_tokens);
     request.sampling.temperature = temperature;
     Ok(request)
@@ -260,14 +290,22 @@ pub fn run_cli(
     options: &super::CliOptions,
     threads: usize,
 ) -> Result<(), String> {
-    if options.video.is_some() {
-        return Err("this Sophon entry point has no video input".into());
-    }
     let audio = options
         .audio
         .as_deref()
         .map(super::media::decode_audio)
         .transpose()?;
+    let video = options
+        .video
+        .as_deref()
+        .map(super::media::video::decode)
+        .transpose()?
+        .map(Arc::new);
+    let images = options
+        .image
+        .iter()
+        .map(|path| std::fs::read(path).map_err(|e| format!("image: {e}")))
+        .collect::<Result<Vec<_>, _>>()?;
     let open_mmproj = |component: &std::path::Path| {
         crate::format::ggufrs::open_model_source(
             component,
@@ -290,21 +328,24 @@ pub fn run_cli(
         file: options.chat_template_file.clone(),
     };
     let (max_tokens, temperature) = super::resolve_cli_generation_options(options);
+    let prompt = user_prompt(
+        options.prompt.as_deref().unwrap_or_default(),
+        usize::from(audio.is_some()),
+        images.len(),
+        video.as_deref(),
+    )?;
     let mut request = request(
         source.as_ref(),
         &tokenizer,
         &template,
-        options.prompt.as_deref().unwrap_or_default(),
-        usize::from(audio.is_some()),
+        &prompt,
+        Some(options.video.is_some() && options.thinking.unwrap_or(false)),
         max_tokens,
         temperature,
     )?;
     request.sampling.repetition_penalty = options.effective_repetition_penalty();
-    if let Some(path) = &options.image {
-        request
-            .images
-            .push(std::fs::read(path).map_err(|e| format!("image: {e}"))?);
-    }
+    request.images = images;
+    request.video = video;
     let mut speech = if let Some(path) = options.tts_model.as_deref() {
         super::tts::validate_tag_speech_options(options)?;
         let codec = options
@@ -344,7 +385,11 @@ pub fn run_cli(
         let template = template
             .resolve(&|key| source.metadata(key).cloned())?
             .ok_or("JEV requires a chat template")?;
-        let audio = audio.as_ref().map(std::slice::from_ref).unwrap_or(&[]);
+        let media = Media {
+            audio: audio.as_ref().map(std::slice::from_ref).unwrap_or(&[]),
+            images: &request.images,
+            video: request.video.as_ref(),
+        };
         match super::jev::build_jev_inputs(options)?.ok_or("missing JEV inputs")? {
             super::jev::JevInputs::Single {
                 context,
@@ -355,8 +400,7 @@ pub fn run_cli(
                     runtime.as_mut(),
                     &tokenizer,
                     &template,
-                    audio,
-                    &request.images,
+                    media,
                     &context,
                     &questions,
                     positive.as_deref(),
@@ -387,8 +431,7 @@ pub fn run_cli(
                     runtime.as_mut(),
                     &tokenizer,
                     &template,
-                    audio,
-                    &request.images,
+                    media,
                     &context,
                     &questions,
                     mode,
@@ -523,8 +566,11 @@ mod tests {
             &mut Audio(&tokenizer),
             &tokenizer,
             &template,
-            &[vec![0.25, -0.25]],
-            &[vec![1, 2, 3]],
+            Media {
+                audio: &[vec![0.25, -0.25]],
+                images: &[vec![1, 2, 3]],
+                video: None,
+            },
             "ctx",
             &questions,
             super::super::jev::JevMode::MultiSelect,
@@ -606,8 +652,11 @@ mod tests {
             &mut Mock(&tokenizer, false),
             &tokenizer,
             &template,
-            &[vec![0.0]],
-            &[],
+            Media {
+                audio: &[vec![0.0]],
+                images: &[],
+                video: None,
+            },
             "a\"b",
             &questions,
             None,
@@ -619,8 +668,11 @@ mod tests {
             &mut Mock(&tokenizer, false),
             &tokenizer,
             &template,
-            &[],
-            &[vec![1, 2, 3]],
+            Media {
+                audio: &[],
+                images: &[vec![1, 2, 3]],
+                video: None,
+            },
             "a\"b",
             &questions,
             None,
@@ -631,8 +683,11 @@ mod tests {
             &mut Mock(&tokenizer, true),
             &tokenizer,
             &template,
-            &[vec![0.0]],
-            &[],
+            Media {
+                audio: &[vec![0.0]],
+                images: &[],
+                video: None
+            },
             "a\"b",
             &questions,
             None

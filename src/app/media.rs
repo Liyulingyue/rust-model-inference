@@ -8,6 +8,8 @@ use crate::core::tokenizer::{BPETokenizer, EncodeOptions};
 use std::path::Path;
 use std::process::Command;
 
+pub(crate) mod video;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaKind {
     Image,

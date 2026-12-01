@@ -78,6 +78,7 @@ class MetricsTests(unittest.TestCase):
             projected=torch.arange(8, dtype=torch.float32).reshape(4, 2),
             deepstack=[torch.ones(4, 2)],
             grid=torch.tensor([[1, 4, 4]]),
+            timestamps=None,
         )
 
         class Model:
@@ -104,6 +105,25 @@ class MetricsTests(unittest.TestCase):
             vision=vision, audio=audio,
         )
         np.testing.assert_array_equal(logits, [[2, 2], [9, 9]])
+
+    def test_video_positions_split_each_temporal_patch(self):
+        import torch
+        from transformers.models.qwen3_vl.configuration_qwen3_vl import Qwen3VLConfig
+
+        vision = SimpleNamespace(
+            config=Qwen3VLConfig(
+                vision_config={"spatial_merge_size": 2},
+                image_token_id=5, video_token_id=8, vision_start_token_id=4,
+            ),
+            grid=torch.tensor([[2, 2, 4]]),
+            timestamps=[0.25, 1.25],
+        )
+        axes = oracle.vision_positions(vision, torch.tensor([[4, 8, 8, 6, 9, 4, 8, 8, 6]]))
+        torch.testing.assert_close(axes[:, 0], torch.tensor([
+            [0, 1, 1, 3, 4, 5, 6, 6, 8],
+            [0, 1, 1, 3, 4, 5, 6, 6, 8],
+            [0, 1, 2, 3, 4, 5, 6, 7, 8],
+        ]))
 
     def test_vision_reference_rejects_changed_deepstack_sidecar(self):
         source = {

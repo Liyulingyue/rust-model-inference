@@ -187,6 +187,17 @@ pub(super) fn audio_routes() -> Router<AppState> {
         .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024))
 }
 
+pub(super) fn video_routes() -> Router<AppState> {
+    Router::new()
+        .route("/v1/video/chat", post(super::audio_chat::handle))
+        .route("/v1/jev/video", post(super::audio_chat::jev))
+        .route(
+            "/v1/jev/video_grouped",
+            post(super::audio_chat::jev_grouped),
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024))
+}
+
 pub(super) fn jev_routes() -> Router<AppState> {
     Router::new()
         .route("/v1/jev/score", post(jev_score))
@@ -839,6 +850,7 @@ fn generate(
             ..SamplingParams::default()
         },
         images: prompt.images.clone(),
+        video: None,
     };
     let generation = runtime.generate(&generation_request, &mut sink)?;
     let completion_tokens = generation.token_ids.len();
@@ -1636,8 +1648,11 @@ mod http_tests {
                 assert_eq!(
                     super::super::audio_chat::score_media(
                         state.model.as_ref(),
-                        &[],
-                        &images,
+                        crate::app::audio_chat::Media {
+                            audio: &[],
+                            images: &images,
+                            video: None
+                        },
                         "",
                         &questions,
                         None
@@ -2326,8 +2341,11 @@ pub async fn jev_score(
             let _permit = permit;
             super::audio_chat::score_media(
                 model.as_ref(),
-                &[],
-                &[],
+                crate::app::audio_chat::Media {
+                    audio: &[],
+                    images: &[],
+                    video: None,
+                },
                 &context,
                 &questions,
                 positive.as_deref(),
@@ -2513,7 +2531,8 @@ async fn sophon_grouped(
             let _ = std::fs::remove_file(path);
             vec![bytes?]
         } else { vec![] };
-        let results = super::audio_chat::score_grouped_media(state.model.as_ref(), &[], &images,
+        let results = super::audio_chat::score_grouped_media(state.model.as_ref(),
+            crate::app::audio_chat::Media { audio: &[], images: &images, video: None },
             &context, &questions, mode)?;
         let mut value = json!({"mode":if mode == crate::app::JevMode::MultiSelect {"multi_select"} else {"block_choice"},"context":context,"results":results});
         if let Some(temperature) = temperature { value["temperature"] = json!(temperature); }
@@ -2673,8 +2692,11 @@ async fn jev_image_score(
             let _ = std::fs::remove_file(path);
             super::audio_chat::score_media(
                 state.model.as_ref(),
-                &[],
-                &[bytes?],
+                crate::app::audio_chat::Media {
+                    audio: &[],
+                    images: &[bytes?],
+                    video: None,
+                },
                 &req.context,
                 &questions,
                 req.positive.as_deref(),

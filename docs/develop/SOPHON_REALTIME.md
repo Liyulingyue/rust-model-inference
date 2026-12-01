@@ -6,7 +6,7 @@
 
 源模型固定为 ModelScope `AdventistsAI/Sophon-Realtime-32B-Tag` revision `990d6a74bbf15c1765a6f7736fa839f423fd5b59`。直接在推理机下载，按 [manifest](../../tools/oracle/sophon_realtime/modelscope-files.json) 校验 size/SHA256。固定 manifest 包含 68 个文件、44,614,289,807 bytes；历史首轮下载其中 64 个文件。检查 `models/` 实际所在文件系统的空间，F32 thinker 导出本身约 131 GB。
 
-35709 的验证机直接从 ModelScope 下载了所需的 57 个源文件，逐一校验大小和 SHA256，并在远端生成 GGUF。只有本机能访问下载源时，可用 SSH 管道转发并在远端校验。2026-11-19 的 M3 Max 验证使用了当时指定的本机 `models/` 目录。各次验证按主机和构建分别留证。
+36206 的验证机直接从 ModelScope 下载了所需的 57 个源文件，逐一校验大小和 SHA256，并在远端生成 GGUF。只有本机能访问下载源时，可用 SSH 管道转发并在远端校验。2026-11-19 的 M3 Max 验证使用了当时指定的本机 `models/` 目录。各次验证按主机和构建分别留证。
 
 转换使用 [现有转换器](../../tools/converter/sophon_realtime/README.md)，支持 F32/F16/BF16/Q8_0/Q4_0/Q4_1/Q4_K/Q5_K/Q6_K。原始 thinker 是带 channel scale 的 FP8 权重与动态 FP8 激活；GGUF 是 weight-only 路径，不能把它称为原生 FP8 加速。HiFT 在九种 requested 格式中均实际保存为 F32。
 
@@ -15,12 +15,12 @@
 | 文件 | 内容 | 使用 |
 | --- | --- | --- |
 | thinker-*.gguf | 显式 sophon_realtime 契约，复用 Qwen3-VL decoder | 文本、视觉/音频理解及 JEV |
-| mmproj-F32.gguf；本轮新资产另存 vision-lossless-mmproj-F32.gguf | Qwen3-VL 视觉塔、merger、DeepStack；纯 F32 计算由 metadata 显式 opt-in | thinker --image；新 lossless CPU CLI/HTTP 的 9 项入口检查通过 |
+| mmproj-F32.gguf；本轮新资产另存 vision-lossless-mmproj-F32.gguf | Qwen3-VL 视觉塔、merger、DeepStack；纯 F32 计算由 metadata 显式 opt-in | thinker --image 或 --video |
 | audio-*.gguf | 18 层 Qwen3-ASR encoder + stack-2 Ultravox projector | thinker --audio |
 | talker-*.gguf | 带标签的 CosyVoice3 Qwen2 speech decoder | --tts 或 --tts-model |
 | code2wav-*.gguf | Flow + F32 HiFT + 六个固定 voice prompt | --mmproj 或 --tts-mmproj |
 
-单模态输入使用 `--mmproj` 加载对应组件。图像加音频时，`--mmproj` 加载视觉组件，`--audio-mmproj` 加载音频组件。组合输入保留图像的 M-RoPE 与 DeepStack，音频行使用文本位置。组件版本、architecture、tensor shape/type 和 voice inventory 均校验。
+单模态输入使用 `--mmproj` 加载对应组件。图像或视频与音频一起输入时，`--mmproj` 加载视觉组件，`--audio-mmproj` 加载音频组件。图像和视频保留 M-RoPE 与 DeepStack，音频行使用文本位置。组件版本、architecture、tensor shape/type 和 voice inventory 均校验。
 
 视觉转换器现写入布尔 `clip.vision.preserve_f32=true`，复用共享 encoder 已有的 lossless 路径，保留 F32 线性权重与激活。历史 `mmproj-F32.gguf` 只有 F32 存储语义，实际对齐的线性层会预打包 Q8 权重并动态量化输入，4304 宽的 FFN-down 输入走 F32 fallback；缺省/false metadata 的行为保留。新资产 `vision-lossless-mmproj-F32.gguf`（SHA256 `38c73644…`）与历史资产（`75a9be7a…`）的 352 个 tensor payload 相同，只新增 opt-in metadata；没有覆盖历史文件。
 
@@ -48,6 +48,8 @@ $BIN --model "$MODELS/thinker-F32.gguf" --mmproj "$MODELS/audio-F32.gguf" \
 $BIN --model "$MODELS/thinker-Q4_0.gguf" --mmproj "$MODELS/vision-lossless-mmproj-F32.gguf" \
   --audio-mmproj "$MODELS/audio-Q4_0.gguf" --image photo.png --audio input.wav \
   --prompt '结合图片和录音回答。' --compute vulkan --kv-cache f16 --temperature 0 --threads 4
+$BIN --model "$MODELS/thinker-Q4_0.gguf" --mmproj "$MODELS/vision-lossless-mmproj-F32.gguf" \
+  --video clip.mp4 --prompt '视频中发生了什么？' --compute vulkan --kv-cache f16 --temperature 0
 $BIN --tts --model "$MODELS/talker-F32.gguf" --mmproj "$MODELS/code2wav-F32.gguf" \
   --voice brand_zh --prompt '你好，欢迎使用语音助手。[breath]' \
   --out output.wav --compute cpu --temperature 0 --max-tokens 128 --threads 4
@@ -60,7 +62,9 @@ $BIN --model "$MODELS/thinker-F32.gguf" --mmproj "$MODELS/audio-F32.gguf" \
   --jev-option 是 --jev-option 否 --jev-output json --compute cpu --threads 4
 ```
 
-Sophon 默认启用其固定 Jinja 模板。文本、图像、音频 CLI JEV 均支持 `--jev-multi` / `--jev-block`，并复用已配置的 resident runtime、KV 和上下文限制；HTTP 音频分组评分使用 `/v1/jev/audio_grouped`。`--tts-model` 与 `--tts-mmproj` 必须成对。语音理解输入统一为 mono 16 kHz；输出为 mono 24 kHz WAV/PCM。speech-to-speech 当前先完成文本生成，再合成语音，尚无双工会话调度。流式 TTS 每十个 speech token 推进，固定提交旧 mel，EOS 释放尾部。
+Sophon 默认启用其固定 Jinja 模板。文本、图像、音频和视频 CLI JEV 都支持 `--jev-multi` / `--jev-block`，并复用已配置的 resident runtime、KV 和上下文限制。视频使用 PATH 上的 `ffmpeg` 和 `ffprobe` 读取至少两帧的 MP4/MOV、Matroska/WebM 或 AVI。音轨通过 `--audio` 单独提供。
+
+`--tts-model` 与 `--tts-mmproj` 必须成对。语音理解输入统一为 mono 16 kHz；输出为 mono 24 kHz WAV/PCM。speech-to-speech 当前先完成文本生成，再合成语音，尚无双工会话调度。流式 TTS 每十个 speech token 推进，固定提交旧 mel，EOS 释放尾部。
 
 ## HTTP
 
@@ -69,16 +73,16 @@ Sophon 默认启用其固定 Jinja 模板。文本、图像、音频 CLI JEV 均
 | 路由 | 输入 | 输出 |
 | --- | --- | --- |
 | /v1/chat/completions、/v1/messages、/v1/responses | 现有文本/图像协议 | 文本 JSON 或 SSE |
-| /v1/audio/chat | {audio: raw-base64-audio, images?: [raw-base64-image], prompt, max_tokens, temperature, stream, output_audio} | 文本/token_ids；output_audio 时 batch 带 base64 WAV，stream 增加 audio 事件 |
+| /v1/audio/chat、/v1/video/chat | {audio?: raw-base64-audio, video?: raw-base64-video, images?: [raw-base64-image], prompt, max_tokens, temperature, stream, output_audio} | 文本/token_ids；output_audio 时 batch 带 base64 WAV，stream 增加 audio 事件 |
 | /v1/jev/score、/v1/jev/image | 现有 JEV 协议 | 候选概率 |
 | /v1/jev/grouped、/v1/jev/image_grouped | 现有 groups 协议；图像加 image_url | 每组独立归一化的候选概率 |
-| /v1/jev/audio | {audio: raw-base64-audio, images?: [raw-base64-image], context, questions:[{text,options}], positive?} | 与 CLI 相同的单模式候选概率 |
-| /v1/jev/audio_grouped | {audio: raw-base64-audio, images?: [raw-base64-image], context, questions:[{text,groups:[{label,options}]}], mode?: multi_select/block_choice} | 每组独立归一化的候选概率；mode 默认为 multi_select |
+| /v1/jev/audio、/v1/jev/video | {audio?, video?, images?, context, questions:[{text,options}], positive?} | 与 CLI 相同的单模式候选概率 |
+| /v1/jev/audio_grouped、/v1/jev/video_grouped | {audio?, video?, images?, context, questions:[{text,groups:[{label,options}]}], mode?: multi_select/block_choice} | 每组独立归一化的候选概率；mode 默认为 multi_select |
 | /v1/audio/speech | {input, voice?, response_format: wav/pcm, stream?} | WAV/raw PCM；stream 为 PCM16 base64 SSE |
 
 加载 Sophon thinker 和匹配的 audio projector 后，服务提供 `/v1/audio/chat`、`/v1/jev/audio` 和 `/v1/jev/audio_grouped`。`output_audio: true` 需要同时配置 `--tts-model` 和 `--tts-mmproj`。单个 `/v1/jev/audio`、`/v1/jev/audio_grouped` 请求最多 64 个问题。音频不接受 URL 或本机文件路径。先检查模型音频能力和问题/上下文预算，再取得并发许可并按上下文和十分钟绝对上限限制解码后的样本；无 ffmpeg 时仅接受 16 kHz mono PCM16 WAV，同样先检查预算。输入错误在开始 SSE 前返回 400；音频对话/JEV 的运行失败返回 500，独立 speech batch 延用 422，已开始流的失败使用 error 事件。batch 与 stream 断连均停止 text sink，随后每个 speech token、Flow block/Euler step 和 HiFT stage/resblock 检查取消；音频 encoder/prefill 内部尚未新增逐层取消。
 
-服务端使用与 CLI 相同的两个 projector 参数。图像按 `images` 数组顺序读取，默认放在用户文本之前。提示词可以用 `<|vision_start|><|image_pad|><|vision_end|>` 和 `<|audio|>` 指定各媒体的位置。上下文预算包含展开后的两种媒体和输出 token。
+服务端使用与 CLI 相同的两个 projector 参数。有视觉 projector 时挂载视频路由。这些对话和评分路由要求至少提供 `audio` 或 `video`，媒体字段是原始 base64，HTTP 请求体上限为 32 MiB。图像按 `images` 数组顺序读取，默认放在用户文本之前。提示词可以用 `<|image_pad|>`、`<|video_pad|>` 和 `<|audio|>` 指定各媒体的位置。视频根据原始帧率均匀抽帧，以视频像素预算缩放，再为每对帧加上时间戳。上下文预算包含展开后的媒体和输出 token。
 
 RADV 36206 的 Q4_0 thinker/audio 加 F32 视觉组件和 F16 KV，通过 CPU、Auto 和严格 Vulkan 上的组合输入 CLI、HTTP 批量、SSE、单项及分组 JEV。独立参考的 93 个 prompt ID 和三步 greedy ID 全部一致，最差 logits rRMSE 为 `1.151e-3`，门槛为 `0.03`。[组合输入验证](../../tools/oracle/sophon_realtime/validation.md#2026-12-01-radv-image-and-audio-in-one-thinker-request)
 

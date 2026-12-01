@@ -1,5 +1,6 @@
 use super::{AppState, Backend};
-use crate::ops::generation_runtime::{CollectSink, Flow, GenerationRequest, TokenSink};
+use crate::app::audio_chat::Media;
+use crate::ops::generation_runtime::{CollectSink, Flow, GenerationRequest, TokenSink, VideoInput};
 use axum::{
     extract::{rejection::JsonRejection, State},
     http::StatusCode,
@@ -25,7 +26,8 @@ pub(super) struct AudioChatBackend {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Request {
-    audio: String,
+    audio: Option<String>,
+    video: Option<String>,
     #[serde(default)]
     images: Vec<String>,
     #[serde(default)]
@@ -45,7 +47,7 @@ fn default_tokens() -> usize {
 }
 
 impl Request {
-    fn bytes(&self) -> Result<Vec<u8>, String> {
+    fn validate(&self) -> Result<(), String> {
         if self.max_tokens == 0
             || !self.temperature.is_finite()
             || !(0.0..=2.0).contains(&self.temperature)
@@ -54,13 +56,7 @@ impl Request {
                 "max_tokens must be positive and temperature must be finite in [0,2]".into(),
             );
         }
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(&self.audio)
-            .map_err(|e| format!("audio must be raw base64 encoded audio: {e}"))?;
-        if bytes.is_empty() {
-            return Err("audio must be nonempty".into());
-        }
-        Ok(bytes)
+        validate_attachments(self.audio.as_deref(), self.video.as_deref())
     }
 }
 
@@ -97,11 +93,15 @@ fn generate(
         .text_backend()
         .and_then(|text| text.runtime.as_ref())
         .ok_or("server has no audio conversation runtime")?;
-    let result = runtime.lock().map_err(|e| e.to_string())?.generate_audio(
-        request,
-        audio,
-        &mut CancellableSink { sink, cancelled },
-    )?;
+    let result = {
+        let mut runtime = runtime.lock().map_err(|e| e.to_string())?;
+        let mut sink = CancellableSink { sink, cancelled };
+        if audio.is_empty() {
+            runtime.generate(request, &mut sink)?
+        } else {
+            runtime.generate_audio(request, audio, &mut sink)?
+        }
+    };
     if cancelled() {
         return Err("audio conversation cancelled".into());
     }
@@ -169,7 +169,8 @@ impl TokenSink for StreamSink {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct JevRequest {
-    audio: String,
+    audio: Option<String>,
+    video: Option<String>,
     #[serde(default)]
     images: Vec<String>,
     #[serde(default)]
@@ -197,7 +198,8 @@ enum GroupedMode {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct GroupedJevRequest {
-    audio: String,
+    audio: Option<String>,
+    video: Option<String>,
     #[serde(default)]
     images: Vec<String>,
     #[serde(default)]
@@ -219,12 +221,55 @@ fn validate_audio_capability(model: &Backend) -> Result<(), String> {
         .validate_audio_capability()
 }
 
-fn decode_jev_audio(audio: &str, context_length: usize) -> Result<Vec<f32>, String> {
+fn validate_attachments(audio: Option<&str>, video: Option<&str>) -> Result<(), String> {
+    if audio.is_none() && video.is_none() {
+        return Err("provide audio or video".into());
+    }
+    Ok(())
+}
+
+fn upload_bytes(encoded: &str, kind: &str) -> Result<Vec<u8>, String> {
     let bytes = base64::engine::general_purpose::STANDARD
-        .decode(audio)
-        .map_err(|e| format!("audio must be raw base64 encoded audio: {e}"))?;
-    let max_samples = context_length.saturating_mul(2560).min(16_000 * 600);
-    crate::app::media::decode_audio_bytes_bounded(&bytes, max_samples)
+        .decode(encoded)
+        .map_err(|e| format!("{kind} must be raw base64 encoded {kind}: {e}"))?;
+    if bytes.is_empty() {
+        return Err(format!("{kind} must be nonempty"));
+    }
+    Ok(bytes)
+}
+
+fn decode_audio(
+    audio: Option<&str>,
+    model: &Backend,
+    max_samples: usize,
+) -> Result<Vec<Vec<f32>>, String> {
+    let Some(audio) = audio else {
+        return Ok(Vec::new());
+    };
+    validate_audio_capability(model)?;
+    let bytes = upload_bytes(audio, "audio")?;
+    Ok(vec![crate::app::media::decode_audio_bytes_bounded(
+        &bytes,
+        max_samples.min(16_000 * 600),
+    )?])
+}
+
+fn decode_video(
+    video: Option<&str>,
+    text: &super::TextBackend,
+) -> Result<Option<Arc<VideoInput>>, String> {
+    let Some(video) = video else {
+        return Ok(None);
+    };
+    let projector = text
+        .mmproj
+        .as_deref()
+        .ok_or("video input requires --mmproj with the vision component")?;
+    crate::models::sophon_realtime::validate_vision(projector)?;
+    let bytes = upload_bytes(video, "video")?;
+    crate::app::media::video::decode_upload(&bytes)
+        .map(Arc::new)
+        .map(Some)
 }
 
 fn decode_images(images: &[String]) -> Result<Vec<Vec<u8>>, String> {
@@ -244,8 +289,7 @@ fn decode_images(images: &[String]) -> Result<Vec<Vec<u8>>, String> {
 
 pub(super) fn score_media(
     model: &Backend,
-    audio: &[Vec<f32>],
-    images: &[Vec<u8>],
+    media: Media<'_>,
     context: &str,
     questions: &[crate::app::jev::JevQuestionInput],
     positive: Option<&str>,
@@ -270,8 +314,7 @@ pub(super) fn score_media(
         runtime.as_ref(),
         &text.tokenizer,
         &template,
-        audio,
-        images,
+        media,
         context,
         questions,
         positive,
@@ -281,8 +324,7 @@ pub(super) fn score_media(
         runtime.as_mut(),
         &text.tokenizer,
         &template,
-        audio,
-        images,
+        media,
         context,
         questions,
         positive,
@@ -293,8 +335,7 @@ pub(super) fn score_media(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn score_grouped_media(
     model: &Backend,
-    audio: &[Vec<f32>],
-    images: &[Vec<u8>],
+    media: Media<'_>,
     context: &str,
     questions: &[crate::app::jev::JevGroupedQuestionInput],
     mode: crate::app::jev::JevMode,
@@ -319,8 +360,7 @@ pub(super) fn score_grouped_media(
         runtime.as_ref(),
         &text.tokenizer,
         template,
-        audio,
-        images,
+        media,
         context,
         questions,
         mode,
@@ -331,8 +371,7 @@ pub(super) fn score_grouped_media(
         runtime.as_mut(),
         &text.tokenizer,
         template,
-        audio,
-        images,
+        media,
         context,
         questions,
         mode,
@@ -366,7 +405,8 @@ pub(super) async fn jev(
             .model
             .text_backend()
             .ok_or_else(|| invalid("server has no text runtime"))?;
-        validate_audio_capability(state.model.as_ref()).map_err(invalid)?;
+        validate_attachments(request.audio.as_deref(), request.video.as_deref())
+            .map_err(invalid)?;
         let questions = request
             .questions
             .into_iter()
@@ -377,12 +417,21 @@ pub(super) async fn jev(
             .collect::<Vec<_>>();
         crate::app::jev::prepare_jev_questions(&questions, request.positive.as_deref())
             .map_err(invalid)?;
-        let audio = vec![decode_jev_audio(&request.audio, text.context_length).map_err(invalid)?];
+        let audio = decode_audio(
+            request.audio.as_deref(),
+            state.model.as_ref(),
+            text.context_length.saturating_mul(2560),
+        )
+        .map_err(invalid)?;
         let images = decode_images(&request.images).map_err(invalid)?;
+        let video = decode_video(request.video.as_deref(), text).map_err(invalid)?;
         let results = score_media(
             state.model.as_ref(),
-            &audio,
-            &images,
+            Media {
+                audio: &audio,
+                images: &images,
+                video: video.as_ref(),
+            },
             &request.context,
             &questions,
             request.positive.as_deref(),
@@ -426,15 +475,25 @@ pub(super) async fn jev_grouped(
             .model
             .text_backend()
             .ok_or_else(|| invalid("server has no text runtime".into()))?;
-        validate_audio_capability(state.model.as_ref()).map_err(invalid)?;
+        validate_attachments(request.audio.as_deref(), request.video.as_deref())
+            .map_err(invalid)?;
         crate::app::jev::prepare_jev_grouped_questions(&request.questions, mode)
             .map_err(invalid)?;
-        let audio = vec![decode_jev_audio(&request.audio, text.context_length).map_err(invalid)?];
+        let audio = decode_audio(
+            request.audio.as_deref(),
+            state.model.as_ref(),
+            text.context_length.saturating_mul(2560),
+        )
+        .map_err(invalid)?;
         let images = decode_images(&request.images).map_err(invalid)?;
+        let video = decode_video(request.video.as_deref(), text).map_err(invalid)?;
         let results = score_grouped_media(
             state.model.as_ref(),
-            &audio,
-            &images,
+            Media {
+                audio: &audio,
+                images: &images,
+                video: video.as_ref(),
+            },
             &request.context,
             &request.questions,
             mode,
@@ -457,6 +516,9 @@ pub(super) async fn handle(
         Ok(Json(value)) => value,
         Err(e) => return error(StatusCode::BAD_REQUEST, e.body_text()),
     };
+    if let Err(e) = request.validate() {
+        return error(StatusCode::BAD_REQUEST, e);
+    }
     let stream = request.stream;
     let output_audio = request.output_audio;
     if output_audio && !matches!(state.model.as_ref(), Backend::AudioChat(_)) {
@@ -475,19 +537,45 @@ pub(super) async fn handle(
             .text_backend()
             .ok_or("server is not running a text model")?;
         let runtime = text.runtime.as_ref().ok_or("server has no text runtime")?;
+        let images = decode_images(&request.images)?;
+        let video = decode_video(request.video.as_deref(), text)?;
+        let prompt = crate::app::audio_chat::user_prompt(
+            &request.prompt,
+            usize::from(request.audio.is_some()),
+            images.len(),
+            video.as_deref(),
+        )?;
         let mut generation = crate::app::audio_chat::request(
             text.source.as_ref(),
             &text.tokenizer,
             &text.chat_template,
-            &request.prompt,
-            1,
+            &prompt,
+            Some(false),
             request.max_tokens,
             request.temperature,
         )?;
-        generation.images = decode_images(&request.images)?;
+        generation.images = images;
+        generation.video = video;
+        if request.audio.is_none() {
+            runtime
+                .lock()
+                .map_err(|e| e.to_string())?
+                .validate_video_request(&generation)?;
+            return Ok((generation, Vec::new(), permit));
+        }
+        let prompt_len = if let Some(video) = generation.video.as_deref() {
+            crate::models::sophon_realtime::video::expand_ids(
+                &text.tokenizer,
+                &generation.token_ids,
+                video,
+            )?
+            .len()
+        } else {
+            generation.token_ids.len()
+        };
         let available = text
             .context_length
-            .checked_sub(generation.token_ids.len().saturating_sub(1))
+            .checked_sub(prompt_len.saturating_sub(1))
             .and_then(|n| n.checked_sub(request.max_tokens))
             .filter(|&n| n > 0)
             .ok_or("audio prompt plus output budget exceeds context")?;
@@ -496,11 +584,7 @@ pub(super) async fn handle(
             .checked_mul(2560)
             .ok_or("audio sample budget overflow")?
             .min(16_000 * 600);
-        validate_audio_capability(model.as_ref())?;
-        let audio = vec![crate::app::media::decode_audio_bytes_bounded(
-            &request.bytes()?,
-            max_samples,
-        )?];
+        let audio = decode_audio(request.audio.as_deref(), model.as_ref(), max_samples)?;
         runtime
             .lock()
             .map_err(|e| e.to_string())?
@@ -571,6 +655,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn video_and_audio_share_the_same_request() {
+        let request = serde_json::from_value::<Request>(json!({
+            "audio": "YQ==",
+            "video": "Yg==",
+        }));
+        assert!(
+            request.is_ok(),
+            "audio chat should accept a video attachment"
+        );
+    }
+
+    #[test]
     fn mixed_media_deserializes_and_decodes_image_uploads() {
         let png = super::super::api::fixtures::synthetic_png();
         let encoded = base64::engine::general_purpose::STANDARD.encode(&png);
@@ -587,24 +683,20 @@ mod tests {
     #[test]
     fn validates_budget_and_rejects_file_or_url_inputs() {
         for value in [
-            json!({"audio":""}),
-            json!({"audio":"file:///tmp/a.wav"}),
-            json!({"audio":"https://example.com/a.wav"}),
+            json!({}),
             json!({"audio":"YQ==", "max_tokens":0}),
             json!({"audio":"YQ==", "temperature":3}),
         ] {
             assert!(serde_json::from_value::<Request>(value)
                 .unwrap()
-                .bytes()
+                .validate()
                 .is_err());
         }
-        assert_eq!(
-            serde_json::from_value::<Request>(json!({"audio":"YQ=="}))
-                .unwrap()
-                .bytes()
-                .unwrap(),
-            b"a"
-        );
+        for invalid in ["", "file:///tmp/a.wav", "https://example.com/a.wav"] {
+            assert!(upload_bytes(invalid, "audio").is_err());
+            assert!(upload_bytes(invalid, "video").is_err());
+        }
+        assert_eq!(upload_bytes("YQ==", "audio").unwrap(), b"a");
         assert!(
             serde_json::from_value::<Request>(json!({"audio":"YQ==", "file":"/tmp/a.wav"}))
                 .is_err()

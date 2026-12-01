@@ -2467,15 +2467,27 @@ pub fn run_server() {
         ),
         Backend::Decision(_) => router.merge(decision::routes()),
     };
-    if state.model.text_backend().is_some_and(|text| {
-        crate::models::sophon_realtime::is_thinker(text.source.as_ref())
-            && (options.audio_mmproj.is_some()
-                || text
-                    .mmproj
-                    .as_deref()
-                    .is_some_and(crate::models::sophon_realtime::is_audio_component))
-    }) {
-        router = router.merge(api::audio_routes());
+    if let Some(text) = state
+        .model
+        .text_backend()
+        .filter(|text| crate::models::sophon_realtime::is_thinker(text.source.as_ref()))
+    {
+        use crate::models::sophon_realtime;
+        if options.audio_mmproj.is_some()
+            || text
+                .mmproj
+                .as_deref()
+                .is_some_and(sophon_realtime::is_audio_component)
+        {
+            router = router.merge(api::audio_routes());
+        }
+        if text
+            .mmproj
+            .as_deref()
+            .is_some_and(|source| sophon_realtime::validate_vision(source).is_ok())
+        {
+            router = router.merge(api::video_routes());
+        }
     }
     if options.compute_policy() == crate::compute::ComputePolicy::Vulkan
         && matches!(

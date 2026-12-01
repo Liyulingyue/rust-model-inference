@@ -9,7 +9,9 @@ import hashlib
 import inspect
 import json
 import re
+import subprocess
 import time
+from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
@@ -18,6 +20,7 @@ from .oracle import GATES, meets_gate, metrics, reference_weight, sha256
 
 
 CONFIG_SHA256 = "b48dc9247bf75aa54ba2af1109ae9e2e5414db54ce0331dba8169ccd6f4405ba"
+VIDEO_CONFIG_SHA256 = "7768af27c1fafa9cc9011c1dc20067e03f8915e03b63504550e11d5066986d13"
 REVISION = "990d6a74bbf15c1765a6f7736fa839f423fd5b59"
 
 
@@ -53,6 +56,44 @@ def tensor_name(name, deepstack_layers):
 def join_patch_weights(first, second, *, hidden, patch):
     frames = [np.asarray(frame).reshape(hidden, 3, patch, patch) for frame in (first, second)]
     return np.ascontiguousarray(np.stack(frames, axis=2))
+
+
+def video_inputs(path, model_dir):
+    import torch
+    from transformers.models.qwen3_vl.processing_qwen3_vl import Qwen3VLProcessor
+    from transformers.models.qwen3_vl.video_processing_qwen3_vl import Qwen3VLVideoProcessor
+    from transformers.video_utils import VideoMetadata
+
+    pre_path = model_dir / "thinker/video_preprocessor_config.json"
+    if sha256(pre_path) != VIDEO_CONFIG_SHA256:
+        raise ValueError("video processor config differs from the pinned release")
+    processor = Qwen3VLVideoProcessor(**json.loads(pre_path.read_text()))
+    stream, = json.loads(subprocess.check_output([
+        "ffprobe", "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "stream=width,height,avg_frame_rate", "-of", "json", str(path),
+    ], timeout=60))["streams"]
+    width, height = stream["width"], stream["height"]
+    fps = float(Fraction(stream["avg_frame_rate"]))
+    raw = subprocess.check_output([
+        "ffmpeg", "-v", "error", "-noautorotate", "-i", str(path), "-map", "0:v:0",
+        "-vf", "settb=1/1,setpts=N", "-r", "1", "-threads", "1",
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+    ], timeout=120)
+    frames = torch.from_numpy(np.frombuffer(raw, dtype=np.uint8).copy().reshape(-1, height, width, 3)).permute(0, 3, 1, 2)
+    result = processor(
+        videos=[frames], video_metadata=[VideoMetadata(len(frames), fps=fps)],
+        do_sample_frames=True, return_metadata=True, return_tensors="pt",
+    )
+    metadata, = result["video_metadata"]
+    indices = metadata.frames_indices.tolist()
+    timestamps = Qwen3VLProcessor._calculate_timestamps(None, indices.copy(), fps, processor.merge_size)
+    evidence = {
+        "media_kind": "video", "video_sha256": sha256(path), "video_size": [width, height],
+        "video_processor_sha256": sha256(pre_path), "video_fps": fps,
+        "frame_indices": indices, "timestamps": timestamps,
+        "video_min_pixels": processor.size["shortest_edge"], "video_max_pixels": processor.size["longest_edge"],
+    }
+    return result["pixel_values_videos"], result["video_grid_thw"], processor, evidence
 
 
 def run(args):
@@ -118,22 +159,31 @@ def run(args):
     if any(t.is_meta or t.dtype != torch.float32 for t in model.parameters()):
         raise ValueError("vision parameters must all be resident F32")
 
-    image = Image.open(args.image).convert("RGB")
-    if image.size != (32, 32) or not np.all(np.asarray(image) == [255, 0, 0]):
-        raise ValueError("this fixture requires the fixed 32x32 red image")
-    # 4.57.6's slow processor requires explicit pixel budgets to retain the source size values.
-    processor = Qwen2VLImageProcessor(
-        min_pixels=pre["size"]["shortest_edge"], max_pixels=pre["size"]["longest_edge"],
-        patch_size=pre["patch_size"], temporal_patch_size=pre["temporal_patch_size"],
-        merge_size=pre["merge_size"], image_mean=pre["image_mean"], image_std=pre["image_std"],
-    )
-    processed = processor(images=image, return_tensors="pt")
-    pixels, grid = processed["pixel_values"], processed["image_grid_thw"]
-    if grid.tolist() != [[1, 16, 16]] or list(pixels.shape) != [256, 1536]:
-        raise ValueError("unexpected preprocessed patch grid")
-    channels = pixels.reshape(256, 3, 2, 16, 16)
-    if not all(torch.all(channels[:, c] == value).item() for c, value in enumerate((1, -1, -1))):
-        raise ValueError("official preprocessing differs from the Rust red fixture")
+    if args.video is not None:
+        pixels, grid, processor, evidence = video_inputs(args.video, args.model_dir)
+    else:
+        image = Image.open(args.image).convert("RGB")
+        if image.size != (32, 32) or not np.all(np.asarray(image) == [255, 0, 0]):
+            raise ValueError("this fixture requires the fixed 32x32 red image")
+        # The slow image processor takes explicit pixel budgets from the release.
+        processor = Qwen2VLImageProcessor(
+            min_pixels=pre["size"]["shortest_edge"], max_pixels=pre["size"]["longest_edge"],
+            patch_size=pre["patch_size"], temporal_patch_size=pre["temporal_patch_size"],
+            merge_size=pre["merge_size"], image_mean=pre["image_mean"], image_std=pre["image_std"],
+        )
+        processed = processor(images=image, return_tensors="pt")
+        pixels, grid = processed["pixel_values"], processed["image_grid_thw"]
+        if grid.tolist() != [[1, 16, 16]] or list(pixels.shape) != [256, 1536]:
+            raise ValueError("unexpected preprocessed patch grid")
+        channels = pixels.reshape(256, 3, 2, 16, 16)
+        if not all(torch.all(channels[:, c] == value).item() for c, value in enumerate((1, -1, -1))):
+            raise ValueError("official preprocessing differs from the Rust red fixture")
+        evidence = {
+            "image_sha256": sha256(args.image), "image_size": [32, 32],
+            "image_rgb_sha256": hashlib.sha256(np.asarray(image).tobytes()).hexdigest(),
+            "image_min_pixels": processor.min_pixels, "image_max_pixels": processor.max_pixels,
+            "normalized_channels": [1, -1, -1],
+        }
 
     captures = {}
     def capture(name, value):
@@ -162,22 +212,32 @@ def run(args):
     if list(captures) != names:
         raise ValueError("official hook order differs from the vision checkpoint contract")
     records = [json.loads(line) for line in args.rust_trace.read_text().splitlines()]
-    if [r["name"] for r in records] != [f"mage_flow.vision.{name}" for name in names]:
-        raise ValueError("Rust trace does not have the 32 ordered vision checkpoints")
+    temporal = int(grid[0, 0])
+    if args.video is not None:
+        indices, = (r["token_ids"] for r in records if r["name"] == "sophon.video.frame_indices")
+        if indices != evidence["frame_indices"]:
+            raise ValueError("Rust and official video frame indices differ")
+        records = [r for r in records if r["name"].startswith("mage_flow.vision.")]
+    if [r["name"] for r in records] != [f"mage_flow.vision.{name}" for name in names] * temporal:
+        raise ValueError("Rust trace does not have the 32 ordered checkpoints per temporal patch")
     args.output.mkdir(parents=True, exist_ok=False)
     pixels.numpy().astype("<f4").tofile(args.output / "pixel-values.f32")
     results = []
-    for i, (name, record) in enumerate(zip(names, records)):
+    for i, name in enumerate(names):
         expected = captures[name]
-        if record["shape"] != [1, expected.size] or record["occurrence"] != 0 or record["layer"] is not None:
-            raise ValueError(f"Rust checkpoint contract mismatch at {name}")
-        sidecar = Path(record["binary_path"])
-        actual = np.fromfile(sidecar, dtype="<f4").reshape(expected.shape)
+        actual_parts, hashes = [], []
+        for patch, record in enumerate(records[i::len(names)]):
+            if record["shape"] != [1, expected.size // temporal] or record["occurrence"] != patch or record["layer"] is not None:
+                raise ValueError(f"Rust checkpoint contract mismatch at {name}, patch {patch}")
+            sidecar = Path(record["binary_path"])
+            actual_parts.append(np.fromfile(sidecar, dtype="<f4"))
+            hashes.append(sha256(sidecar))
+        actual = np.concatenate(actual_parts).reshape(expected.shape)
         reference_path = args.output / f"{i:02d}-{name.replace('.', '-')}.f32"
         expected.astype("<f4").tofile(reference_path)
         result = metrics(actual, expected)
         results.append({"name": name, "shape": list(expected.shape), **result,
-                        "pass": meets_gate(result, "f32"), "rust_sha256": sha256(sidecar),
+                        "pass": meets_gate(result, "f32"), "rust_sha256": hashes[0] if len(hashes) == 1 else hashes,
                         "reference_sha256": sha256(reference_path)})
     first = next((r for r in results if not r["pass"]), None)
     report = {
@@ -187,17 +247,14 @@ def run(args):
         "reference": {"class": f"{type(model).__module__}.{type(model).__name__}", "transformers": transformers.__version__,
                       "torch": torch.__version__, "numpy": np.__version__, "attention": "eager",
                       "vision_module_sha256": sha256(Path(inspect.getfile(hf))),
-                      "processor_class": "Qwen2VLImageProcessor",
-                      "processor_module_sha256": sha256(Path(inspect.getfile(Qwen2VLImageProcessor))),
+                      "processor_class": type(processor).__name__,
+                      "processor_module_sha256": sha256(Path(inspect.getfile(type(processor)))),
                       "threads": 4, "interop_threads": 1, "compute": "cpu", "dtype": "f32",
                       "vision_only": True, "parameters": sum(p.numel() for p in model.parameters()),
                       "inference_seconds": seconds},
         "inputs": {"gguf": str(args.gguf), "gguf_sha256": sha256(args.gguf),
                    "source_config_sha256": sha256(config_path), "preprocessor_sha256": sha256(pre_path),
-                   "image_sha256": sha256(args.image), "image_size": [32, 32], "grid_thw": grid.tolist(),
-                   "image_rgb_sha256": hashlib.sha256(np.asarray(image).tobytes()).hexdigest(),
-                   "image_min_pixels": processor.min_pixels, "image_max_pixels": processor.max_pixels,
-                   "normalized_channels": [1, -1, -1], "projected_shape": [64, config.out_hidden_size],
+                   **evidence, "grid_thw": grid.tolist(), "projected_shape": list(projected.shape),
                    "deepstack_layers": config.deepstack_visual_indexes,
                    "rust_trace": str(args.rust_trace), "rust_trace_sha256": sha256(args.rust_trace),
                    "rust_binary": str(args.rust_binary), "rust_binary_sha256": sha256(args.rust_binary),
@@ -212,8 +269,11 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("model-dir", "gguf", "image", "rust-trace", "rust-binary", "source-manifest", "output"):
+    for name in ("model-dir", "gguf", "rust-trace", "rust-binary", "source-manifest", "output"):
         parser.add_argument(f"--{name}", type=Path, required=True)
+    media = parser.add_mutually_exclusive_group(required=True)
+    media.add_argument("--image", type=Path)
+    media.add_argument("--video", type=Path)
     raise SystemExit(0 if run(parser.parse_args()) else 1)
 
 

@@ -828,7 +828,11 @@ fn main() {
         .filter(|path| !path.as_os_str().is_empty());
 
     if sophon
-        && (audio.is_some() || options.audio_mmproj.is_some() || tts_model.is_some() || options.jev)
+        && (audio.is_some()
+            || video.is_some()
+            || options.audio_mmproj.is_some()
+            || tts_model.is_some()
+            || options.jev)
         && !options.embedding
     {
         app::run_or_exit(app::audio_chat::run_cli(

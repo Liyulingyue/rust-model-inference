@@ -173,8 +173,14 @@ def load_vision_prefix(result_path, source_config, config_hash):
     grid = torch.tensor(inputs["grid_thw"], dtype=torch.long)
     merge = source_config["vision_config"]["spatial_merge_size"]
     if tuple(grid.shape) != (1, 3) or not (grid > 0).all() or not (grid[:, 1:] % merge == 0).all():
-        raise ValueError("expected one valid image patch grid")
+        raise ValueError("expected one valid vision patch grid")
     t, h, w = grid[0].tolist()
+    timestamps = inputs.get("timestamps") if inputs.get("media_kind") == "video" else None
+    if inputs.get("media_kind") == "video":
+        if not isinstance(timestamps, list) or len(timestamps) != t or not np.isfinite(timestamps).all():
+            raise ValueError("video reference must have one timestamp per temporal patch")
+    elif t != 1:
+        raise ValueError("image reference must have one temporal patch")
     rows = t * (h // merge) * (w // merge)
     shape = [rows, source_config["text_config"]["hidden_size"]]
     depth = len(inputs["deepstack_layers"])
@@ -192,15 +198,22 @@ def load_vision_prefix(result_path, source_config, config_hash):
             raise ValueError(f"invalid vision reference sidecar: {name}")
         arrays[name] = torch.from_numpy(np.fromfile(sidecar, dtype="<f4").reshape(shape))
     if arrays.keys() != set(names):
-        raise ValueError("vision result is missing the projected image or a DeepStack plane")
+        raise ValueError("vision result is missing the projected rows or a DeepStack plane")
     vl_config = Qwen3VLConfig(
         vision_config={"spatial_merge_size": merge},
         **{name: source_config[name] for name in ("image_token_id", "video_token_id", "vision_start_token_id")},
     )
     return SimpleNamespace(
         config=vl_config, grid=grid, projected=arrays["output"],
-        deepstack=[arrays[name] for name in names[1:]],
+        deepstack=[arrays[name] for name in names[1:]], timestamps=timestamps,
     )
+
+
+def vision_positions(vision, ids):
+    from transformers.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLModel
+
+    key = "video_grid_thw" if vision.timestamps is not None else "image_grid_thw"
+    return Qwen3VLModel.get_rope_index(vision, ids, **{key: vision.grid})[0]
 
 
 def load_audio_prefix(result_path, hidden_size, token_id, trace_hash):
@@ -248,12 +261,11 @@ def full_prefix_logits(model, head, prompt_ids, teacher, steps, activation=None,
             raise ValueError("audio placeholder count does not match projected rows")
         embeddings[audio_slots] = audio.projected
     if vision is not None:
-        from transformers.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLModel
-
-        visual = prefix == vision.config.image_token_id
+        token_id = vision.config.video_token_id if vision.timestamps is not None else vision.config.image_token_id
+        visual = prefix == token_id
         if int(visual.sum()) != vision.projected.shape[0]:
-            raise ValueError("image placeholder count does not match projected rows")
-        positions, _ = Qwen3VLModel.get_rope_index(vision, prefix, image_grid_thw=vision.grid)
+            raise ValueError("vision placeholder count does not match projected rows")
+        positions = vision_positions(vision, prefix)
         # The first lane carries the physical token order for the causal mask.
         positions = torch.cat((text_positions, positions), dim=0)
         embeddings[visual] = vision.projected
@@ -319,14 +331,25 @@ def run(args):
         )
         if audio_marker not in content:
             content = f"{audio_marker}\n{content}"
-    if vision is not None and "<|image_pad|>" not in content:
-        content = [{"type": "image"}, {"type": "text", "text": content}]
+    if vision is not None:
+        media = "video" if vision.timestamps is not None else "image"
+        pad = tokenizer.convert_ids_to_tokens(
+            vision.config.video_token_id if media == "video" else vision.config.image_token_id
+        )
+        if pad not in content:
+            content = [{"type": media}, {"type": "text", "text": content}]
     prompt = tokenizer.apply_chat_template([{"role": "user", "content": content}], tokenize=False, add_generation_prompt=True, enable_thinking=False)
     if vision is not None:
-        image_pad = tokenizer.convert_ids_to_tokens(vision.config.image_token_id)
-        if prompt.count(image_pad) != 1:
-            raise ValueError("official template must emit a single image placeholder")
-        prompt = prompt.replace(image_pad, image_pad * vision.projected.shape[0])
+        if prompt.count(pad) != 1:
+            raise ValueError("official template must emit one vision placeholder")
+        if vision.timestamps is None:
+            prompt = prompt.replace(pad, pad * vision.projected.shape[0])
+        else:
+            start, end = "<|vision_start|>", "<|vision_end|>"
+            tokens = pad * (vision.projected.shape[0] // len(vision.timestamps))
+            spans = "".join(f"<{time:.1f} seconds>{start}{tokens}{end}" for time in vision.timestamps)
+            slot = f"{start}{pad}{end}"
+            prompt = prompt.replace(slot if slot in prompt else pad, spans, 1)
     ids = tokenizer.encode(prompt, add_special_tokens=False)
     if audio is not None:
         if ids.count(audio.token_id) != 1:
@@ -339,6 +362,12 @@ def run(args):
         rust_ids = next(record["token_ids"] for record in trace if record["name"] == "prompt_ids")
         if rust_ids != ids:
             raise ValueError("Rust and official tokenizer/template prompt IDs differ")
+        if vision is not None and vision.timestamps is not None:
+            rust_positions, = (row for row in trace if row["name"] == "sophon.video.positions")
+            axes = vision_positions(vision, torch.tensor([ids]))[:, 0].T.numpy()
+            values = np.column_stack((axes, np.zeros(len(ids), dtype=np.int64)))
+            if rust_positions["shape"] != list(values.shape) or rust_positions["usize_values"] != values.ravel().tolist():
+                raise ValueError("Rust and official video rotary positions differ")
         if len(teacher) < args.steps - 1:
             raise ValueError("Rust trace has insufficient context for the requested prediction rows")
         # Some CPU traces log every prefill row, so decoding starts at the last prompt row.
@@ -445,6 +474,8 @@ def run(args):
     }
     if args.vision_result:
         result["vision_result_sha256"] = sha256(args.vision_result)
+        if vision.timestamps is not None:
+            result["video_rotary_positions_match"] = True
     if args.audio_result:
         result["audio_result_sha256"] = sha256(args.audio_result)
     (args.output / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2))

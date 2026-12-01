@@ -393,6 +393,9 @@ impl TextRuntime for ComputeTextRuntime {
         self.inner
             .validate_request(token_ids, images, max_new_tokens)
     }
+    fn validate_video_request(&self, request: &GenerationRequest) -> Result<(), String> {
+        self.inner.validate_video_request(request)
+    }
     fn generate(
         &mut self,
         request: &GenerationRequest,
@@ -777,6 +780,20 @@ impl TextRuntime for Qwen3TextRuntime {
         sink: &mut dyn TokenSink,
     ) -> Result<GeneratedText, String> {
         let _scope = self.options.compute.enter_legacy_scope();
+        if request.video.is_some() {
+            let (ids, embeddings, deepstack, positions) =
+                self.prepare_video_prefill(request, &[])?;
+            return self.generate_input(
+                request,
+                sink,
+                crate::models::qwen3::Qwen3Input {
+                    token_ids: &ids,
+                    positions: &positions,
+                    embeddings: embeddings.as_deref(),
+                    deepstack_embeddings: deepstack.as_deref(),
+                },
+            );
+        }
         self.validate_request(&request.token_ids, &request.images, request.max_new_tokens)?;
         if self.options.compute == crate::compute::ComputePolicy::Vulkan
             && !request.images.is_empty()
@@ -849,6 +866,10 @@ impl TextRuntime for Qwen3TextRuntime {
         self.audio_decoder().map(|_| ())
     }
 
+    fn validate_video_request(&self, request: &GenerationRequest) -> Result<(), String> {
+        self.validate_video_context(request, &request.token_ids)
+    }
+
     fn validate_audio_request(
         &self,
         request: &GenerationRequest,
@@ -857,7 +878,11 @@ impl TextRuntime for Qwen3TextRuntime {
         let ids =
             self.audio_decoder()?
                 .validate(&request.token_ids, audio, request.max_new_tokens)?;
-        self.validate_request(&ids, &request.images, request.max_new_tokens)
+        if request.video.is_some() {
+            self.validate_video_context(request, &ids)
+        } else {
+            self.validate_request(&ids, &request.images, request.max_new_tokens)
+        }
     }
 
     fn generate_audio(
@@ -867,7 +892,9 @@ impl TextRuntime for Qwen3TextRuntime {
         sink: &mut dyn TokenSink,
     ) -> Result<GeneratedText, String> {
         let _scope = self.options.compute.enter_legacy_scope();
-        let (ids, embeddings, deepstack, positions) = if request.images.is_empty() {
+        let (ids, embeddings, deepstack, positions) = if request.video.is_some() {
+            self.prepare_video_prefill(request, audio)?
+        } else if request.images.is_empty() {
             let input =
                 self.audio_decoder()?
                     .prepare(&request.token_ids, audio, request.max_new_tokens)?;
@@ -927,7 +954,9 @@ impl TextRuntime for Qwen3TextRuntime {
     fn logits(&mut self, request: &GenerationRequest) -> Result<Vec<f32>, String> {
         let _scope = self.options.compute.enter_legacy_scope();
         self.validate_request(&request.token_ids, &request.images, 1)?;
-        let (ids, embeddings, deepstack, positions) = if request.images.is_empty() {
+        let (ids, embeddings, deepstack, positions) = if request.video.is_some() {
+            self.prepare_video_prefill(request, &[])?
+        } else if request.images.is_empty() {
             (
                 request.token_ids.clone(),
                 None,
@@ -950,12 +979,15 @@ impl TextRuntime for Qwen3TextRuntime {
         request: &GenerationRequest,
         audio: &[Vec<f32>],
     ) -> Result<Vec<f32>, String> {
-        if request.images.is_empty() {
+        if request.images.is_empty() && request.video.is_none() {
             return self.audio_logits(&request.token_ids, audio);
         }
         let _scope = self.options.compute.enter_legacy_scope();
-        let (ids, embeddings, deepstack, positions) =
-            self.prepare_audio_image_prefill(request, audio)?;
+        let (ids, embeddings, deepstack, positions) = if request.video.is_some() {
+            self.prepare_video_prefill(request, audio)?
+        } else {
+            self.prepare_audio_image_prefill(request, audio)?
+        };
         self.prefill_logits(crate::models::qwen3::Qwen3Input {
             token_ids: &ids,
             positions: &positions,
@@ -966,6 +998,72 @@ impl TextRuntime for Qwen3TextRuntime {
 }
 
 impl Qwen3TextRuntime {
+    fn validate_video_context(
+        &self,
+        request: &GenerationRequest,
+        ids: &[u32],
+    ) -> Result<(), String> {
+        use crate::models::sophon_realtime;
+        if !sophon_realtime::is_thinker(self.options.source.as_ref()) {
+            return Err("this text runtime does not support video input".into());
+        }
+        let source = self
+            .mmproj
+            .as_deref()
+            .ok_or("video input requires --mmproj with the vision component")?;
+        sophon_realtime::validate_vision(source)?;
+        let video = request.video.as_deref().ok_or("missing video input")?;
+        let ids = sophon_realtime::video::expand_ids(&self.tokenizer, ids, video)?;
+        self.validate_request(&ids, &request.images, request.max_new_tokens)
+    }
+
+    fn prepare_video_prefill(
+        &self,
+        request: &GenerationRequest,
+        audio: &[Vec<f32>],
+    ) -> Result<Qwen3Prefill, String> {
+        use crate::models::sophon_realtime;
+        let decoder = (!audio.is_empty())
+            .then(|| self.audio_decoder())
+            .transpose()?;
+        let expanded = decoder
+            .as_ref()
+            .map(|decoder| decoder.validate(&request.token_ids, audio, request.max_new_tokens))
+            .transpose()?;
+        let ids = expanded.as_deref().unwrap_or(&request.token_ids);
+        self.validate_video_context(request, ids)?;
+        let images = request
+            .images
+            .iter()
+            .map(|bytes| crate::app::media::decode_image_bytes(bytes))
+            .collect::<Result<Vec<_>, _>>()?;
+        let source = self.mmproj.as_deref().ok_or("missing video projector")?;
+        let video = request.video.as_deref().ok_or("missing video input")?;
+        let mut input = sophon_realtime::video::prepare(
+            &self.model,
+            source,
+            self.pool.clone(),
+            ids,
+            &images,
+            video,
+        )?;
+        if let Some(decoder) = decoder {
+            let audio = decoder.encode_audio(audio)?;
+            sophon_realtime::audio::inject_audio_rows(
+                &self.model,
+                &input.ids,
+                &audio,
+                &mut input.embeddings,
+            )?;
+        }
+        Ok((
+            input.ids,
+            Some(input.embeddings),
+            Some(input.deepstack),
+            input.positions,
+        ))
+    }
+
     fn prefill_logits(
         &self,
         input: crate::models::qwen3::Qwen3Input<'_>,

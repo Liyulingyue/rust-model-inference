@@ -22,6 +22,7 @@ pub mod flow;
 pub mod hift;
 pub mod speech;
 pub mod talker;
+pub(crate) mod video;
 
 pub fn is_thinker(source: &dyn TensorSource) -> bool {
     source
