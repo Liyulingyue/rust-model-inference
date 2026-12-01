@@ -24,7 +24,7 @@ A subsequent Linux session downloaded the original BF16 shard directly from Mode
 
 Local tests verify explicit CLI/HTTP dispatch to the model validator, SVG boundary validation, the full 2048×2048 BF16 pixel SHA256 against Pillow/PyTorch, and the absolute/relative position interpolation fixtures. The preprocessing regression also checks Pillow's grayscale conversion, RGB channel conversion, alpha compositing, and transparency keys for 16-bit PNGs. The converter fixtures exercise every advertised output format. Unlimited-OCR-2's focused tests passed and its real-weight regression remains pending.
 
-## CPU CLI alignment on 2026-12-02 Asia/Shanghai
+## Full-weight alignment on 2026-12-02 Asia/Shanghai
 
 The Linux x86_64 host used an AMD EPYC 9334 and RADV NAVI31. The BF16 shard passed SHA256 after a direct ModelScope download. Rust ran the `shapes` fixture with `--compute cpu --threads 12 --max-tokens 384` using the prebuilt CLI whose SHA256 was `d387157a4f4e6d80fde7cdb232dd4dc22a2f02ca405e060cfa42a5cdbe6581c6`. The PyTorch reference ran on the same machine with F32 computation from the same BF16 weights.
 
@@ -37,4 +37,10 @@ The Linux x86_64 host used an AMD EPYC 9334 and RADV NAVI31. The BF16 shard pass
 | Greedy token sequence | 138 of 138 tokens matched |
 | SVG render | RGB RMSE 0, foreground IoU 1.0 |
 
-Rust emitted the same SVG bytes as the PyTorch reference and finished in 22 min 44 s while other validation jobs shared the host. The PyTorch reference measured 8.27 s to load, 11.50 s for vision and 6.78 s for decoding. The exported Q8_0 weights reproduced the earlier SHA256 and the independently dequantized PyTorch reference also produced complete SVG in 138 tokens. HTTP, Vulkan submissions and native runs with the exported formats still require separate runtime evidence.
+Rust emitted the same SVG bytes as the PyTorch reference and finished in 22 min 44 s while other validation jobs shared the host. The PyTorch reference measured 8.27 s to load, 11.50 s for vision and 6.78 s for decoding.
+
+The native server built from `f4b09b105` accepted the same image on `POST /v1/images/vectorizations` and returned HTTP 200 in 616.20 s. Invalid base64 and a zero token budget each returned HTTP 400. The HTTP trace matched all 138 greedy tokens and all 16 compared argmaxes. Its largest logit relative RMSE was 1.17e-4, and its SVG bytes matched the reference. The CPU HTTP server used 12 threads.
+
+The prebuilt CLI passed strict Vulkan on RADV NAVI31 with eight threads. It matched all 138 greedy tokens and the SVG bytes, with maximum logit relative RMSE 1.17e-4 across 16 contexts. `RMI_COMPUTE_TRACE=1` reported 3,385 Vulkan submissions for decoder Q/K/V/O. The run shared the host with CPU builds and inference and took 2,253.16 s. The exact Linux build also rejected strict CLI execution with exit 1 and refused strict server startup with exit 2 when the Vulkan ICD was unavailable. Both errors named the missing Vulkan driver.
+
+The exported Q8_0 weights reproduced the earlier SHA256. The independently dequantized PyTorch reference produced the same 138 tokens and render as the original BF16-weight reference, with first-step logit relative RMSE 0.0467 between the two weight formats. The native exported-format runs, Auto and strict Vulkan HTTP still require separate runtime evidence.
