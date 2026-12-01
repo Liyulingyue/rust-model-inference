@@ -1325,12 +1325,8 @@ fn main() {
             )));
             return;
         }
-        if options.dspark_model.is_some() && arch != "qwen35" {
-            app::run_or_exit(Err(format!(
-                "--dspark-model needs the qwen35 trunk target; architecture {arch} has no \
-                 DSpark verify path"
-            )));
-            return;
+        if options.dspark_model.is_some() {
+            app::run_or_exit(app::text::runtime::validate_dspark_arch(&arch));
         }
         if options.effective_ngram_draft() > 0 && arch != "qwen35" {
             app::run_or_exit(Err(format!(

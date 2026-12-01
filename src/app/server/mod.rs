@@ -1832,10 +1832,14 @@ fn build_text(options: &CliOptions) -> Result<(TextBackend, Option<WeVisOneExtra
     // (or a target without the shared embedding table) fails the runtime
     // constructor — and therefore this startup — instead of the first
     // request.
-    let dspark: Option<Arc<dyn TensorSource>> = options
+    let dspark_path = options
         .dspark_model
         .as_deref()
-        .filter(|path| !path.is_empty())
+        .filter(|path| !path.is_empty());
+    if dspark_path.is_some() {
+        crate::app::text::runtime::validate_dspark_arch(&arch)?;
+    }
+    let dspark: Option<Arc<dyn TensorSource>> = dspark_path
         .map(|path| Arc::from(open_or_exit(std::path::Path::new(path), ComponentRole::Llm)));
     // One dispatch point for every arch (CLI/HTTP unification,
     // docs/develop/TEXT_RUNTIME_UNIFICATION.md). Returns `None` for archs
@@ -1858,17 +1862,7 @@ fn build_text(options: &CliOptions) -> Result<(TextBackend, Option<WeVisOneExtra
     .with_ngram_draft(options.effective_ngram_draft())
     .with_ngram_lookup(options.effective_ngram_lookup())
     .with_mmproj(mmp);
-    // A requested-but-unsatisfiable DSpark sidecar is a startup error, not a
-    // log line: the user asked for speculative decoding, and quietly serving
-    // plain text (or 501s) behind the flag would be the silent-drop hole the
-    // runtime gate exists to prevent.
-    let dspark_requested = options
-        .dspark_model
-        .as_deref()
-        .is_some_and(|path| !path.is_empty());
-    // The n-gram draft has no sidecar to open, but the same rule holds: the
-    // user asked for speculative decoding, so a runtime that cannot provide
-    // it is a startup error, not a plain decode behind the flag.
+    // A requested draft that the runtime cannot build is a startup error.
     let ngram_requested = options.effective_ngram_draft() > 0;
     let (runtime, context_length) =
         match crate::app::text::build_text_runtime(&arch, runtime_options) {
@@ -1883,7 +1877,7 @@ fn build_text(options: &CliOptions) -> Result<(TextBackend, Option<WeVisOneExtra
                         crate::models::sensenova_loop::ARCH | "aion_instruct"
                     )
                     || crate::models::inkling2::is_arch(&arch)
-                    || dspark_requested
+                    || dspark_path.is_some()
                     || ngram_requested =>
             {
                 return Err(error)

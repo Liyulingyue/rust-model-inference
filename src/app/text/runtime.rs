@@ -208,6 +208,17 @@ fn vulkan_allows_images(arch: &str) -> bool {
     crate::compute::ComputePolicy::supports_vision(arch)
 }
 
+/// Only the dense Qwen3.5 trunk supplies the layer captures for DSpark verification.
+pub fn validate_dspark_arch(arch: &str) -> Result<(), String> {
+    if arch != "qwen35" {
+        return Err(format!(
+            "--dspark-model needs the qwen35 trunk target; architecture {arch} has no \
+             DSpark verify path"
+        ));
+    }
+    Ok(())
+}
+
 /// Build the per-arch runtime. Returns `None` for archs this pass does not
 /// cover (the server keeps its `Fallback` 501 for those).
 pub fn build_text_runtime(
@@ -226,18 +237,7 @@ pub fn build_text_runtime(
         ));
     }
     if options.dspark_model.is_some() {
-        // The DSpark verify path is the qwen35 trunk session's per-layer
-        // capture; an arch without it would silently drop the flag, so it is
-        // rejected here — this is the single dispatch point every entry
-        // (CLI / HTTP / tests) goes through. The verified target is the
-        // dense `qwen35` trunk; `qwen35moe` rides the same trunk forward but
-        // has no verified sidecar pairing yet.
-        if arch != "qwen35" {
-            return Err(format!(
-                "--dspark-model needs the qwen35 trunk target; architecture {arch} has no \
-                 DSpark verify path"
-            ));
-        }
+        validate_dspark_arch(arch)?;
         // The device forward does not capture the per-layer inputs the
         // draft's encoder needs (the device-parity TODO), so the strict
         // device policy with a sidecar is an error, not a fallback.
