@@ -240,8 +240,8 @@ def run_text(args):
     )
     height, width = (inputs[f"image_gen_{axis}"].item() for axis in ("height", "width"))
     internal, output = process_ratio(ori_h=height, ori_w=width, highres=resolution)
-    reference_pixels = inputs.get("image_gen_pixel_values_reference")
     inputs = inputs.to(args.device, torch.bfloat16)
+    reference_pixels = inputs.get("image_gen_pixel_values_reference")
 
     placement = {"device_map": {"": args.device}}
     if args.text_gpu_memory is not None:
@@ -312,7 +312,7 @@ def run_text(args):
     torch.save({
         "connector": connector.cpu(),
         "direct": direct.cpu(),
-        "reference": reference_pixels,
+        "reference": reference_pixels.cpu() if reference_pixels is not None else None,
         "internal": internal,
         "output": output,
     }, args.out / "condition.pt")

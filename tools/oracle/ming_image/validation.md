@@ -415,6 +415,13 @@ against a maximum absolute error of `1e-6`. The previous code produced
 `0.003936768`. The fixture passed after the cast. The end-to-end edit
 metrics above are from the earlier revision.
 
+On the next Linux session, the split official probe now saved the reference
+tensor after the published input cast, transferring it to CPU for the
+diffusion stage. The previous snapshot retained the F32 processor output.
+With the released weights and a 512 × 512 transparent PNG, the saved
+`[1, 4, 1024, 1024]` BF16 tensor matched the pinned processor followed by
+the BF16 cast with maximum absolute error `0` against the `1e-6` limit.
+
 After updating the branch to upstream `c6ee7632e`, the macOS release-fast
 library run with `vulkan,parity-trace` passed 2,084 tests. The upstream run
 passed 2,063 with the same nine failing cases. The 19 Ming model checks,
