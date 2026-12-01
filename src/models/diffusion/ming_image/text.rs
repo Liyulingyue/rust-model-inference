@@ -4,6 +4,7 @@ mod bailing;
 
 use super::source::linear;
 use super::Condition;
+use crate::compute::linear::{LinearBinding, LinearMode};
 use crate::core::tensor::{GGMLType, MetaValue, TensorInfo, TensorSource};
 use crate::ops::kernel::PreparedRows;
 use crate::ops::nn::{attention_online, load_float_values, AttentionSpec, Linear};
@@ -536,21 +537,32 @@ pub(super) fn project<const N: usize>(
 ) -> Result<[Vec<f32>; N], String> {
     let width = layers[0].n_in();
     let rows = input.len() / width;
-    let weights = layers.map(|layer| layer.binding().weight);
-    scratch.prepare(
-        input,
-        rows,
-        width,
-        weights.iter().any(|w| w.needs_q8_0_activation()),
-        weights.iter().any(|w| w.uses_q8_k()),
-    )?;
+    let bindings = layers.map(|layer| LinearBinding::weight_only(layer.binding().weight));
+    scratch.prepare(input, rows, width, false, false)?;
     let mut outputs: [Vec<f32>; N] = layers.map(|layer| vec![0.0; rows * layer.n_out()]);
-    let mut outputs_mut = outputs.iter_mut();
-    scratch.matmul_group(
-        input,
-        weights.map(|weight| (weight, outputs_mut.next().unwrap().as_mut_slice())),
-        pool,
-    )?;
+    if bindings
+        .iter()
+        .any(|binding| binding.mode == LinearMode::WeightOnly)
+    {
+        for (binding, output) in bindings.into_iter().zip(&mut outputs) {
+            if binding.mode == LinearMode::WeightOnly {
+                if binding.weight.n_in != width {
+                    return Err("prepared rows do not match weight input width".into());
+                }
+                // Requantizing activations can change the expert routing.
+                binding.weight.matmul_weight_only(input, output, pool);
+            } else {
+                scratch.matmul(binding.weight, input, output, pool)?;
+            }
+        }
+    } else {
+        let mut outputs_mut = outputs.iter_mut();
+        scratch.matmul_group(
+            input,
+            bindings.map(|binding| (binding.weight, outputs_mut.next().unwrap().as_mut_slice())),
+            pool,
+        )?;
+    }
     for (layer, output) in layers.into_iter().zip(&mut outputs) {
         if let Some(bias) = layer.bias() {
             for row in output.chunks_exact_mut(layer.n_out()) {

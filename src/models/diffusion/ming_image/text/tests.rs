@@ -1,6 +1,28 @@
 use super::*;
 
 #[test]
+fn packed_text_projection_retains_small_activations() {
+    use crate::ops::kernel::{QuantizedTensor, Weight};
+
+    let mut block = [0; 34];
+    block[..2].copy_from_slice(&crate::ops::f32_to_f16(1.0).to_le_bytes());
+    block[3] = 1;
+    let weight = Weight::from_quantized(QuantizedTensor::from_bytes(&block, GGMLType::Q8_0, 32, 1));
+    let projection = Linear::from_weight(weight, Some(vec![0.125])).unwrap();
+    let mut input = [0.0; 32];
+    input[0] = 100.0;
+    input[1] = 0.0078125;
+    let [actual] = project(
+        &ComputePool::new(2),
+        &mut PreparedRows::new(1, 32),
+        [&projection],
+        &input,
+    )
+    .unwrap();
+    assert!((actual[0] - 0.1328125).abs() < 1e-6, "{:?}", actual);
+}
+
+#[test]
 fn video_rope_restarts_after_the_temporal_axis() {
     let positions = prompt_positions(267, Some((3..9, [2, 3])), 10..266);
     assert_eq!(
