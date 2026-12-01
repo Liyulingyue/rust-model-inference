@@ -457,6 +457,24 @@ PNG MAE was `15.5072`, above their respective `0.03` and `6` gates.
 The connection closed before the current Q8_0 CLI and matched-condition
 native-GGUF comparisons returned results.
 
+## Q8_0 chained replay on the replacement host
+
+The replacement EPYC 9334 instance verified all 16 ModelScope shards and
+reproduced the Q8_0 SHA-256. Its 48,598,962,144-byte F16 export had SHA-256
+`3c7a7a08b558883598f471cbcf63996a1f369088935b7e881fd956a1264b8d25`.
+
+The Q8_0 Auto HTTP generation used the Rust binaries from `d7a55a6f`.
+Starting from the same Rust embeddings, the official CPU replay chained
+all 20 Bailing blocks with the exact Q8_0 pack, F32 weight-only projection,
+BF16 activations and lower-index ties. Its first 17 checkpoints passed.
+Layer 18 was the first failure, with cosine `0.99879582` against `0.999`
+and relative RMSE `0.04907967` against `0.05`. Layer 19 exceeded both gates.
+The final normalized state had relative RMSE `0.24221935`.
+
+The HTTP trace reached DiT on RADV with at least 2,915 cumulative Vulkan
+submissions. SSH closed before the final response and edit trace could be
+collected. The Linux Python converter and Oracle suites passed all 10 tests.
+
 ## Coverage
 
 The initial real CLI trace reached text conditioning and DiT on CPU and
