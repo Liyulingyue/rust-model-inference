@@ -101,12 +101,21 @@ impl HyMoe {
 
 #[cfg(test)]
 mod tests {
-    use super::super::weights::Expert;
+    use super::super::weights::{Expert, ExpertTensor};
     use super::*;
     use crate::compute::ComputePolicy;
     use crate::core::thread_pool::ComputePool;
     use crate::ops::kernel::{QuantizedTensor, Weight};
     use std::sync::Arc;
+
+    /// The unsplit routed-expert tensors, unused by the CPU path these
+    /// tests drive (only the Vulkan session binds them).
+    fn exps() -> ExpertTensor {
+        ExpertTensor {
+            bytes: &[],
+            ggml_type: crate::core::tensor::GGMLType::F32,
+        }
+    }
 
     #[test]
     fn hy_router_bias_only_selects_experts() {
@@ -137,6 +146,9 @@ mod tests {
         let moe = HyMoe {
             router: vec![0.0; 6],
             bias: vec![0.0, 0.0, 1.0],
+            gate_exps: exps(),
+            up_exps: exps(),
+            down_exps: exps(),
             experts: (0..3)
                 .map(|i| Expert {
                     gate: w(vec![1., 0.], 2, 1),
@@ -190,6 +202,9 @@ mod tests {
         let moe = HyMoe {
             router: vec![0.0; 4],
             bias: vec![0.0],
+            gate_exps: exps(),
+            up_exps: exps(),
+            down_exps: exps(),
             experts: vec![Expert {
                 gate: diagonal(
                     [0xbf46_e0d2, 0xbf47_ebea, 0xbeee_8b6b, 0xbe1b_692b].map(f32::from_bits),

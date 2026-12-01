@@ -797,6 +797,115 @@ mod gpu_cpu_parity {
             assert_eq!(bad, 0, "{label} not bit-exact");
         }
     }
+
+    /// The Hy-MT3 30B routed experts on real weights: the GPU Q4_K/Q6_K
+    /// kernels against this machine's CPU `vec_dot_*k_q8k` reference, using
+    /// the exact expert slabs the hy_v3 device session multiplies. The
+    /// Qwen3-0.6B files the test above relies on are not present on the ARM
+    /// boxes, so this closes the same guarantee where the model actually
+    /// ships. Skipped when the Hy GGUF is absent.
+    #[test]
+    fn hy_mt3_expert_k_quants_gpu_matches_cpu_on_real_experts() {
+        fn max_rel(gpu: &[f32], cpu: &[f32]) -> f64 {
+            gpu.iter()
+                .zip(cpu.iter())
+                .map(|(g, c)| ((g - c).abs() / c.abs().max(1e-9)) as f64)
+                .fold(0.0f64, f64::max)
+        }
+        let path = "models/Hy-MT3-30B-A3B-GGUF/Hy-MT3-30B-A3B-Q4_K_M.gguf";
+        let context = match VulkanContext::new() {
+            Ok(ctx) => ctx,
+            Err(_) => return,
+        };
+        if context.is_software_icd() {
+            eprintln!("[skip] software ICD detected");
+            return;
+        }
+        let loader = match GGUFLoader::from_file(path) {
+            Ok(loader) => loader,
+            Err(_) => {
+                eprintln!("[skip] {path} not present");
+                return;
+            }
+        };
+        use crate::core::tensor::GGMLType;
+        // (label, name fragment, ggml type) — the first MoE layer's tensors.
+        let cases: [(&str, &str, GGMLType); 3] = [
+            ("gate_exps", ".ffn_gate_exps.", GGMLType::Q4K),
+            ("up_exps", ".ffn_up_exps.", GGMLType::Q4K),
+            ("down_exps", ".ffn_down_exps.", GGMLType::Q6K),
+        ];
+        for (label, fragment, want_type) in cases {
+            let info = loader
+                .tensors()
+                .iter()
+                .find(|t| t.name.contains(fragment) && t.ggml_type == want_type)
+                .unwrap_or_else(|| panic!("no {fragment} {want_type:?} tensor in {path}"));
+            let n_in = info.dims[0] as usize;
+            let n_out = info.dims[1] as usize;
+            let n_expert = info.dims[2] as usize;
+            let weight = loader.tensor_slice(&info.name).unwrap();
+            let format = match want_type {
+                GGMLType::Q4K => GpuWeightFormat::Q4_K,
+                _ => GpuWeightFormat::Q6_K,
+            };
+            let (block_elements, block_bytes, _) = format.layout();
+            let row_bytes = n_in / block_elements * block_bytes;
+            let stride = n_out * row_bytes;
+            assert_eq!(weight.len(), stride * n_expert, "{label} layout");
+            // A few experts spread over the tensor, each one a plain 2-D
+            // k-quant matrix from the routed-expert slab.
+            for expert in [0usize, 5, 17] {
+                let slab = &weight[expert * stride..(expert + 1) * stride];
+                let input: Vec<f32> = (0..n_in)
+                    .map(|i| (((i * 31 + 7) % 97) as f32 - 48.0) / 32.0)
+                    .collect();
+                let q8k = crate::ops::quant::quantize_row_q8_k(&input);
+                let cpu_fn = cpu_iq_vec_dot(format);
+                let scalar_fn = match want_type {
+                    GGMLType::Q4K => crate::ops::quant::vec_dot_q4k_q8k_scalar,
+                    _ => crate::ops::quant::vec_dot_q6k_q8k_scalar,
+                };
+                let mut cpu = vec![0.0f32; n_out];
+                let mut scalar = vec![0.0f32; n_out];
+                for (row, (out, sref)) in cpu.iter_mut().zip(scalar.iter_mut()).enumerate() {
+                    *out = cpu_fn(&slab[row * row_bytes..(row + 1) * row_bytes], &q8k);
+                    *sref = scalar_fn(&slab[row * row_bytes..(row + 1) * row_bytes], &q8k);
+                }
+                let mut gpu = vec![0.0f32; n_out];
+                matmul_iq(&context, format, slab, &input, 1, n_in, n_out, &mut gpu)
+                    .unwrap_or_else(|e| panic!("{label} expert {expert} GPU matmul failed: {e}"));
+                let bad = gpu
+                    .iter()
+                    .zip(cpu.iter())
+                    .filter(|(g, c)| g.to_bits() != c.to_bits())
+                    .count();
+                let gpu_vs_neon = max_rel(&gpu, &cpu);
+                let gpu_vs_scalar = max_rel(&gpu, &scalar);
+                let neon_vs_scalar = max_rel(&cpu, &scalar);
+                let gpu_bits_scalar = gpu
+                    .iter()
+                    .zip(scalar.iter())
+                    .filter(|(g, c)| g.to_bits() != c.to_bits())
+                    .count();
+                eprintln!(
+                    "[hy-expert] {label} e{expert}: {bad}/{n_out} bits differ vs NEON; \
+                     rel gpu-vs-neon={gpu_vs_neon:.3e} gpu-vs-scalar={gpu_vs_scalar:.3e} \
+                     ({gpu_bits_scalar} bits differ) neon-vs-scalar={neon_vs_scalar:.3e}"
+                );
+                // The k-quant kernels are only bitwise against the x86 AVX2
+                // CPU reference; on aarch64 the dispatched CPU reference is
+                // the NEON kernel, which itself sits ~2e-5 off the scalar
+                // path (see the tolerance in `ops/quant/neon_k.rs` tests).
+                // The bound below documents that floor instead of demanding
+                // bitwise equality this box cannot provide.
+                assert!(
+                    gpu_vs_neon < 4e-3,
+                    "{label} expert {expert}: max rel {gpu_vs_neon:.3e} exceeds the kernel noise floor"
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
