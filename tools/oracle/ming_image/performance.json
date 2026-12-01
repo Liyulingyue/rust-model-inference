@@ -113,6 +113,14 @@
         "decode_s": 123.711,
         "wall_s": 3897.727
       },
+      "http_q8_0_auto_before_text_fix": {
+        "commit": "c6ac6d0a4d4c95c7087263595f5fa4889f49350f",
+        "host_threads": 10,
+        "generation_request_s": 338.112,
+        "edit_request_s": 1056.993,
+        "vulkan_attention_calls_per_request": 34,
+        "vulkan_decoder_calls_per_request": 37
+      },
       "cli_native_edit_strict_vulkan": {
         "host_threads": 12,
         "conditioning_s": 333.843,

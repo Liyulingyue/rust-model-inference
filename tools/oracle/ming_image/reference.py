@@ -22,7 +22,18 @@ def dump(directory, name, values, kind="f32"):
     (directory / f"{name}.shape").write_text(shape + "\n")
 
 
-def trace_bailing_router(out, block, index, stable, dtypes=None):
+def cpu_bf16_gate(gate, hidden_states):
+    hidden = hidden_states.reshape(-1, hidden_states.shape[-1])
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        logits = torch.nn.functional.linear(hidden.float(), gate.weight.float())
+    scores = logits.sigmoid()
+    _, indices = gate.group_limited_topk(scores + gate.expert_bias)
+    selected = scores.gather(1, indices).float()
+    weights = selected / (selected.sum(dim=-1, keepdim=True) + 1e-20)
+    return indices, weights * gate.routed_scaling_factor, logits
+
+
+def trace_bailing_router(out, block, index, stable, dtypes=None, *, cpu_autocast=False):
     mlp = block.mlp
     if stable:
         from router_probe import stable_experts
@@ -30,12 +41,16 @@ def trace_bailing_router(out, block, index, stable, dtypes=None):
         config = mlp.config
 
         def stable_topk(scores):
-            groups = scores.view(len(scores), config.n_group, -1).topk(2, dim=-1)[0].sum(dim=-1)
+            groups = scores.view(len(scores), config.n_group, -1).topk(2, dim=-1)[0]
+            groups = groups.sum(dim=-1, dtype=torch.float32)
             ids, _ = stable_experts(groups, scores, config)
             return scores.gather(-1, ids), ids
 
         for gate in (mlp.gate, mlp.image_gate, mlp.audio_gate):
             gate.group_limited_topk = stable_topk
+            if cpu_autocast:
+                # The published CUDA autocast path uses BF16 logits and F32 weight normalization.
+                gate.forward = lambda hidden_states, gate=gate: cpu_bf16_gate(gate, hidden_states)
 
     def capture(gate, inputs, result, name):
         indices, weights, logits = result
@@ -48,7 +63,8 @@ def trace_bailing_router(out, block, index, stable, dtypes=None):
         if dtypes is not None:
             scores = logits.sigmoid()
             adjusted = scores + gate.expert_bias
-            group_scores = adjusted.view(len(logits), gate.n_group, -1).topk(2, dim=-1)[0].sum(dim=-1)
+            top_scores = adjusted.view(len(logits), gate.n_group, -1).topk(2, dim=-1)[0]
+            group_scores = top_scores.sum(dim=-1, dtype=torch.float32 if stable else None)
             dtypes[name] = {
                 "input": str(inputs[0].dtype), "bias": str(gate.expert_bias.dtype), "logits": str(logits.dtype),
                 "scores": str(scores.dtype), "adjusted": str(adjusted.dtype), "group_scores": str(group_scores.dtype),
@@ -117,7 +133,9 @@ def run_bailing(args):
             block = BailingMoeV2DecoderLayer(config, block_index)
         load_weights(block, f"model.model.layers.{block_index}.")
         if block_index >= config.first_k_dense_replace:
-            trace_bailing_router(args.out, block, block_index, args.stable_router)
+            trace_bailing_router(
+                args.out, block, block_index, args.stable_router, cpu_autocast=device.type == "cpu",
+            )
         with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
             hidden, = block(
                 hidden, attention_mask=causal, position_embeddings=rotary(hidden, positions),
@@ -207,9 +225,11 @@ def run_text(args):
     mllm.rotary_emb.register_forward_pre_hook(rotary_input)
     first_moe = mllm.config.first_k_dense_replace
     router_dtypes = {}
+    cpu_autocast = torch.device(args.device).type == "cpu"
     for layer, block in enumerate(mllm.layers[first_moe:], start=first_moe):
         trace_bailing_router(
             args.out, block, layer, args.stable_router, router_dtypes if layer == first_moe else None,
+            cpu_autocast=cpu_autocast,
         )
     model.proj_in.register_forward_hook(lambda _, inputs, result: dump(args.out, "text_connector_in", result[0]))
     model.proj_out.register_forward_pre_hook(lambda _, inputs: dump(args.out, "text_connector_hidden", inputs[0][0]))

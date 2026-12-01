@@ -32,8 +32,11 @@ python tools/oracle/ming_image/compare.py --actual native-sample \
 The shared initial latent isolates diffusion and decoder math from the seeded
 noise implementation. Use `--seed 42` without `--noise` to compare noise
 generation as well. The command above fixes ties by expert index for the
-cross-runtime comparison. Repeat the official text stage without
-`--stable-router` to measure the effect of stock routing.
+cross-runtime comparison. With `--device cpu --stable-router`, the probe
+also reproduces the observed GPU autocast dtypes in the Bailing router.
+Logits, sigmoid, and adjusted scores use BF16. Group reductions and route
+weights use F32. Repeat the official text stage without `--stable-router`
+to measure the effect of stock routing on the chosen device.
 
 Use `--all-text-layers` with `compare.py --text` to locate the first failing
 Bailing layer. The latest traces also include each MoE layer's router input,
