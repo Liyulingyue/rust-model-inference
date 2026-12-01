@@ -35,6 +35,15 @@ jobs:
       - run: 'cargo test --locked --lib ops::math::exp::tests::'
       - run: 'cargo test --locked --lib ops::kernel::q8_0::'
       - run: 'cargo test --locked --lib ops::kernel::q4_0::'
+      # The K-quant kernels implement the shared order (the integers first,
+      # then one multiply-add per super-block -- see
+      # `src/ops/quant/kquant_i32_first.rs`). The AVX2 half of that contract
+      # can only be checked on x86, and the CI runners are x86, so the check
+      # belongs here: the AVX2 kernel has to agree with the reference bit for
+      # bit, which is what makes the GPU shader -- one shader for every
+      # architecture -- bit-exact with the CPU everywhere.
+      - name: The K-quant AVX2 kernel follows the shared order
+        run: cargo test --locked --lib ops::quant::kquant_i32_first::tests::
       - run: cargo test --locked --lib raw_hidden_
       - run: 'cargo test --locked --lib models::vela3::'
       - run: 'cargo test --locked --lib models::qwen3::tests::'
@@ -198,6 +207,20 @@ jobs:
       # filter never matched it under `vulkan::ops::tests::`.
       - name: Shader index constants match the shader table
         run: cargo test --locked --features vulkan --lib vulkan::ops::tests::operator_indices_match_shader_modules
+      # The K-quant shaders have no reduction-mode switch, and their barriers
+      # are in uniform control flow. Both are properties of the shader source
+      # that a device test only catches indirectly -- a barrier in
+      # non-uniform control flow shows up as the row kernel and the
+      # cooperative kernel disagreeing, which needs both in one comparison.
+      - name: The K-quant shaders have no mode switch and no barrier in non-uniform flow
+        run: cargo test --locked --features vulkan --lib vulkan::ops::tests::the_k_quant_shaders
+      # The K-quant shaders transcribe the shared order (the integers first,
+      # then one multiply-add per super-block). The transcription is simulated
+      # on the CPU and compared with the reference bit for bit, so a wrong
+      # transcription is caught without a device -- and it runs on every
+      # architecture, because the shader no longer has an architecture switch.
+      - name: The K-quant shader arithmetic follows the shared order
+        run: cargo test --locked --features vulkan --lib vulkan::kquant_parity::tests::
       # The numeric tier is resolved from the model's declaration and the
       # device's capabilities -- a capability check, never a measurement. It
       # needs no device.

@@ -21,11 +21,13 @@ pub(crate) mod matmul_iq;
 pub(crate) mod matmul_iq4_xs;
 #[cfg(feature = "vulkan")]
 pub(crate) mod matmul_q4k;
-// The aarch64 transcription of the K-quant tiled shaders, and the CPU-side
-// simulation of its arithmetic (which is what makes the transcription
-// reviewable without a device).
-#[cfg(all(feature = "vulkan", target_arch = "aarch64"))]
-pub(crate) mod kquant_neon_parity;
+// The K-quant shader arithmetic, simulated on the CPU. It needs no device
+// and no GPU feature beyond the module it lives in, and it is not
+// architecture-specific: the shader transcribes the shared K-quant order
+// (`src/ops/quant/kquant_i32_first.rs`), so the check runs wherever the
+// tests run.
+#[cfg(feature = "vulkan")]
+pub(crate) mod kquant_parity;
 #[cfg(feature = "vulkan")]
 pub(crate) mod nemotron_h;
 #[cfg(feature = "vulkan")]
