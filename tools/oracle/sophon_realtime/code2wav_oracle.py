@@ -377,14 +377,17 @@ def write_fixture(output, seed, *, token_count=4, mel_frames=8, finalize=True):
 
 def load_inputs(path):
     inputs = json.loads(path.read_text())
-    frames = int(inputs["mel_frames"])
-    for name in ["prompt_mel", "speaker", "initial_noise", "mel", "excitation_noise"]:
+    fields = ["prompt_mel", "speaker", "initial_noise", "excitation_noise"]
+    if "mel" in inputs:
+        fields.append("mel")
+    for name in fields:
         inputs[name] = np.asarray(inputs[name], dtype=np.float32)
         if not np.isfinite(inputs[name]).all():
             raise ValueError(f"nonfinite input: {name}")
     inputs["prompt_mel"] = inputs["prompt_mel"].reshape(80, -1)
     inputs["initial_noise"] = inputs["initial_noise"].reshape(80, -1)
-    inputs["mel"] = inputs["mel"].reshape(80, frames)
+    if "mel" in inputs:
+        inputs["mel"] = inputs["mel"].reshape(80, int(inputs["mel_frames"]))
     inputs["excitation_noise"] = inputs["excitation_noise"].reshape(-1, 9)
     if inputs["speaker"].shape != (192,) or any(
         type(token) is not int or not 0 <= token < 6561
@@ -526,6 +529,13 @@ def compare_trace(path, arrays):
     return comparisons
 
 
+def reference_checkpoints(flow, hift, inputs, f0_precision):
+    arrays = flow_reference(flow, inputs)
+    hift_inputs = inputs if "mel" in inputs else {**inputs, "mel": arrays["flow.mel"]}
+    arrays.update(hift_reference(hift, hift_inputs, f0_precision=f0_precision))
+    return arrays
+
+
 def run(args):
     import torch
     from gguf.quants import dequantize
@@ -571,17 +581,17 @@ def run(args):
         else {}
     )
     started = time.perf_counter()
-    arrays = {
-        **flow_reference(models["flow"], inputs),
-        **hift_reference(models["hift"], inputs, f0_precision=args.hift_f0_precision),
-    }
+    arrays = reference_checkpoints(
+        models["flow"], models["hift"], inputs, args.hift_f0_precision
+    )
     elapsed = time.perf_counter() - started
     for name, value in arrays.items():
         if not np.isfinite(value).all():
             raise ValueError(f"nonfinite reference output: {name}")
         value.astype("<f4", copy=False).tofile(args.output / f"{name}.f32")
+    hift_input = "independent F32 HiFT input mel" if "mel" in inputs else "connected Flow mel"
     result = {
-        "semantics": "same-GGUF reference; four-step cosine Euler CFG=0; independent F32 HiFT input mel",
+        "semantics": f"same-GGUF reference; four-step cosine Euler CFG=0; {hift_input}",
         "seed": args.seed,
         "threads": args.threads,
         "torch": torch.__version__,
@@ -608,10 +618,9 @@ def run(args):
     }
     if args.calibrate_threads:
         torch.set_num_threads(args.calibrate_threads)
-        repeated = {
-            **flow_reference(models["flow"], inputs),
-            **hift_reference(models["hift"], inputs, f0_precision=args.hift_f0_precision),
-        }
+        repeated = reference_checkpoints(
+            models["flow"], models["hift"], inputs, args.hift_f0_precision
+        )
         result["reference_thread_calibration"] = {
             name: comparison(name, repeated[name], values)
             for name, values in arrays.items()

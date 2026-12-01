@@ -3663,5 +3663,608 @@
         }
       }
     }
+  },
+  "radv_34552_f16_bf16": {
+    "runtime_reference": "Same CPU/Vulkan executable as 34552 F32 validation",
+    "host": "EPYC 9334 and RADV NAVI31, Mesa 25.2.8, SSH port 34552",
+    "fixture": {
+      "prompt": "\u4f60\u597d\u3002",
+      "voice": "brand_zh",
+      "max_speech_tokens": 18,
+      "seed": 0,
+      "temperature": 0,
+      "threads": 4
+    },
+    "runtime_sha256": {
+      "rust-model-inference": "038aa84923a3c06d19d428d0cc1c88f94f360a2c33a81d401536243e399a607b",
+      "rust-model-server": "396abb3d03f0eab914e9a78d52cdfe168ea76cdacb555e1ce2439171821b5614"
+    },
+    "receipt_sha256": "23bbd29558e96c86882e33078d05dab5042a4d1fa619b1bdee210c90070e836a",
+    "formats": {
+      "F16": {
+        "gguf_sha256": {
+          "talker-F16.gguf": "3308514979e3b2471e181a3406e073d5fca5fdf4004d69a28653d11972f69f1c",
+          "flow-F16.gguf": "2aca9c1ba0ee8e90f7bde12f7e40382abc88dedfffee6b06f51ac4b5d7ed4120",
+          "hift-F16.gguf": "0cdd5752ca00ae35dc0d2a4b606c556fb44a2d94101ba38cbecc97449b979644",
+          "code2wav-F16.gguf": "b16b7e7bcf72429e98139b74f71544801160e1db767e158b8f8bdff5d47f28f1"
+        },
+        "prompt_ids": [
+          2610,
+          525,
+          264,
+          10950,
+          17847,
+          13,
+          151646
+        ],
+        "text_ids": [
+          56568,
+          52801,
+          1773
+        ],
+        "sampled_tokens": [
+          6564,
+          4867,
+          295,
+          968,
+          1667,
+          3620,
+          4755,
+          4514,
+          4595,
+          4778,
+          4427,
+          4400,
+          4397,
+          5153,
+          5411,
+          2243,
+          29,
+          31,
+          31
+        ],
+        "policies": {
+          "cpu": {
+            "samples": 17280,
+            "http_status": {
+              "wav": 200,
+              "pcm": 200,
+              "sse": 200
+            },
+            "http_sse_chunks": 2,
+            "http_vulkan_projections": 0,
+            "cli_wav_against_cpu": {
+              "relative_rmse": 0.0,
+              "cosine": 1.0,
+              "max_abs": 0.0,
+              "pass": true
+            },
+            "http_pcm_against_cpu": {
+              "http.pcm": {
+                "relative_rmse": 0.0,
+                "cosine": 1.0,
+                "max_abs": 0.0,
+                "pass": true
+              },
+              "stream.pcm": {
+                "relative_rmse": 0.0,
+                "cosine": 0.9999999999999998,
+                "max_abs": 0.0,
+                "pass": true
+              }
+            },
+            "talker_oracle": {
+              "pass": true,
+              "rows": 19,
+              "gate": {
+                "maximum_relative_rmse": 0.005,
+                "minimum_cosine": 0.99998
+              },
+              "prompt_ids": true,
+              "text_ids": true,
+              "sampled_tokens": true,
+              "worst_relative_rmse": 2.9974329632246633e-06,
+              "lowest_cosine": 0.9999999999960094
+            }
+          },
+          "auto": {
+            "samples": 17280,
+            "http_status": {
+              "wav": 200,
+              "pcm": 200,
+              "sse": 200
+            },
+            "http_sse_chunks": 2,
+            "http_vulkan_projections": 2552,
+            "cli_wav_against_cpu": {
+              "relative_rmse": 3.7492336651177434e-05,
+              "cosine": 0.9999999992971658,
+              "max_abs": 3.0517578125e-05,
+              "pass": true
+            },
+            "http_pcm_against_cpu": {
+              "http.pcm": {
+                "relative_rmse": 3.7492336651177434e-05,
+                "cosine": 0.9999999992971658,
+                "max_abs": 3.0517578125e-05,
+                "pass": true
+              },
+              "stream.pcm": {
+                "relative_rmse": 4.941612742744605e-05,
+                "cosine": 0.9999999987790293,
+                "max_abs": 3.0517578125e-05,
+                "pass": true
+              }
+            },
+            "talker_oracle": {
+              "pass": true,
+              "rows": 19,
+              "gate": {
+                "maximum_relative_rmse": 0.005,
+                "minimum_cosine": 0.99998
+              },
+              "prompt_ids": true,
+              "text_ids": true,
+              "sampled_tokens": true,
+              "worst_relative_rmse": 2.9974329632246633e-06,
+              "lowest_cosine": 0.9999999999960094
+            }
+          },
+          "vulkan": {
+            "samples": 17280,
+            "http_status": {
+              "wav": 200,
+              "pcm": 200,
+              "sse": 200
+            },
+            "http_sse_chunks": 2,
+            "http_vulkan_projections": 2552,
+            "cli_wav_against_cpu": {
+              "relative_rmse": 3.7492336651177434e-05,
+              "cosine": 0.9999999992971658,
+              "max_abs": 3.0517578125e-05,
+              "pass": true
+            },
+            "http_pcm_against_cpu": {
+              "http.pcm": {
+                "relative_rmse": 3.7492336651177434e-05,
+                "cosine": 0.9999999992971658,
+                "max_abs": 3.0517578125e-05,
+                "pass": true
+              },
+              "stream.pcm": {
+                "relative_rmse": 4.941612742744605e-05,
+                "cosine": 0.9999999987790293,
+                "max_abs": 3.0517578125e-05,
+                "pass": true
+              }
+            },
+            "talker_oracle": {
+              "pass": true,
+              "rows": 19,
+              "gate": {
+                "maximum_relative_rmse": 0.005,
+                "minimum_cosine": 0.99998
+              },
+              "prompt_ids": true,
+              "text_ids": true,
+              "sampled_tokens": true,
+              "worst_relative_rmse": 2.9974329632246633e-06,
+              "lowest_cosine": 0.9999999999960094
+            }
+          }
+        }
+      },
+      "BF16": {
+        "gguf_sha256": {
+          "talker-BF16.gguf": "36c4d57958e382facb32d0d80055c5976fa2b5750c8435c744686d34ea0c024b",
+          "flow-BF16.gguf": "70f5fa7dd2bdde474a87b26b17d9af0ba0965b889fae817281a270442da8a503",
+          "hift-BF16.gguf": "8ae70b167ccf2461687c2bdf677b32c7a3239417f479572a759352cfdec4ebf4",
+          "code2wav-BF16.gguf": "129891bdcce4884a1982ec8d464bbe65168313ecb04e14c7ed939b18bcffac3f"
+        },
+        "prompt_ids": [
+          2610,
+          525,
+          264,
+          10950,
+          17847,
+          13,
+          151646
+        ],
+        "text_ids": [
+          56568,
+          52801,
+          1773
+        ],
+        "sampled_tokens": [
+          6564,
+          4867,
+          295,
+          968,
+          1667,
+          3620,
+          4755,
+          4514,
+          4595,
+          4778,
+          4427,
+          4400,
+          4397,
+          5153,
+          5411,
+          2243,
+          29,
+          31,
+          31
+        ],
+        "policies": {
+          "cpu": {
+            "samples": 17280,
+            "http_status": {
+              "wav": 200,
+              "pcm": 200,
+              "sse": 200
+            },
+            "http_sse_chunks": 2,
+            "http_vulkan_projections": 0,
+            "cli_wav_against_cpu": {
+              "relative_rmse": 0.0,
+              "cosine": 1.0,
+              "max_abs": 0.0,
+              "pass": true
+            },
+            "http_pcm_against_cpu": {
+              "http.pcm": {
+                "relative_rmse": 0.0,
+                "cosine": 1.0,
+                "max_abs": 0.0,
+                "pass": true
+              },
+              "stream.pcm": {
+                "relative_rmse": 0.0,
+                "cosine": 1.0,
+                "max_abs": 0.0,
+                "pass": true
+              }
+            },
+            "talker_oracle": {
+              "pass": true,
+              "rows": 19,
+              "gate": {
+                "maximum_relative_rmse": 0.005,
+                "minimum_cosine": 0.99998
+              },
+              "prompt_ids": true,
+              "text_ids": true,
+              "sampled_tokens": true,
+              "worst_relative_rmse": 1.5551153373853591e-06,
+              "lowest_cosine": 0.9999999999988242
+            }
+          },
+          "auto": {
+            "samples": 17280,
+            "http_status": {
+              "wav": 200,
+              "pcm": 200,
+              "sse": 200
+            },
+            "http_sse_chunks": 2,
+            "http_vulkan_projections": 2552,
+            "cli_wav_against_cpu": {
+              "relative_rmse": 0.0036394452135116422,
+              "cosine": 0.9999933772034596,
+              "max_abs": 0.00128173828125,
+              "pass": true
+            },
+            "http_pcm_against_cpu": {
+              "http.pcm": {
+                "relative_rmse": 0.0036394452135116422,
+                "cosine": 0.9999933772034596,
+                "max_abs": 0.00128173828125,
+                "pass": true
+              },
+              "stream.pcm": {
+                "relative_rmse": 0.00274169669053722,
+                "cosine": 0.9999962422438757,
+                "max_abs": 0.00115966796875,
+                "pass": true
+              }
+            },
+            "talker_oracle": {
+              "pass": true,
+              "rows": 19,
+              "gate": {
+                "maximum_relative_rmse": 0.005,
+                "minimum_cosine": 0.99998
+              },
+              "prompt_ids": true,
+              "text_ids": true,
+              "sampled_tokens": true,
+              "worst_relative_rmse": 1.911865479031337e-06,
+              "lowest_cosine": 0.9999999999984507
+            }
+          },
+          "vulkan": {
+            "samples": 17280,
+            "http_status": {
+              "wav": 200,
+              "pcm": 200,
+              "sse": 200
+            },
+            "http_sse_chunks": 2,
+            "http_vulkan_projections": 2552,
+            "cli_wav_against_cpu": {
+              "relative_rmse": 0.0036394452135116422,
+              "cosine": 0.9999933772034596,
+              "max_abs": 0.00128173828125,
+              "pass": true
+            },
+            "http_pcm_against_cpu": {
+              "http.pcm": {
+                "relative_rmse": 0.0036394452135116422,
+                "cosine": 0.9999933772034596,
+                "max_abs": 0.00128173828125,
+                "pass": true
+              },
+              "stream.pcm": {
+                "relative_rmse": 0.00274169669053722,
+                "cosine": 0.9999962422438757,
+                "max_abs": 0.00115966796875,
+                "pass": true
+              }
+            },
+            "talker_oracle": {
+              "pass": true,
+              "rows": 19,
+              "gate": {
+                "maximum_relative_rmse": 0.005,
+                "minimum_cosine": 0.99998
+              },
+              "prompt_ids": true,
+              "text_ids": true,
+              "sampled_tokens": true,
+              "worst_relative_rmse": 3.2150233733668293e-06,
+              "lowest_cosine": 0.999999999995029
+            }
+          }
+        }
+      }
+    }
+  },
+  "fixed_input_official_cross_arch": {
+    "flow_reference": {
+      "darwin": {
+        "arch": "arm64",
+        "torch": "2.10.0",
+        "threads": 4,
+        "input_sha256": "ce2d2ba4fb0383b918d88fcaa4f4720da531113982da555cba8569ba2e92aed8",
+        "oracle_sha256": "0ee30eda86748ac8ad44f91c983c172d5e1056a49e5370746346ce862ef9e8f1",
+        "initial_noise_sha256": "193ccbbbc72d64e2cb8ca6af88fc4729676b2a8c5db6b2f8dc5f3fd0a4b1a800",
+        "excitation_sha256": "df935ed087e27f12f6c8787fb2f2cc2c2bf57c9c5d2de25824bfae0b436e69b5",
+        "weights": {
+          "flow": {
+            "file_sha256": "affddddc464b0c8762d1e6ca8dbfb1edddf901a02b504f3c8ebbbd9fcf7fe819",
+            "tensor_sha256": "fa8e59e7938219fe7cab9b385f914312a8f575c72e9580ca451a6e3b93a6f92c"
+          },
+          "hift": {
+            "file_sha256": "812b0122b5f1892d1cfedf5da18c2f9fdea2fd1432a82a701e76e86663d644d3",
+            "tensor_sha256": "b72added7a7146572855f62cc79f1aba803c991eebc6ad804767103f856ce6e4"
+          }
+        },
+        "flow_seconds": 1.6605042079900159,
+        "hift_seconds": 0.06580741700599901
+      },
+      "native": {
+        "arch": "x86_64",
+        "torch": "2.10.0+rocm7.2.4.git3d3aa833",
+        "threads": 4,
+        "input_sha256": "ce2d2ba4fb0383b918d88fcaa4f4720da531113982da555cba8569ba2e92aed8",
+        "oracle_sha256": "0ee30eda86748ac8ad44f91c983c172d5e1056a49e5370746346ce862ef9e8f1",
+        "initial_noise_sha256": "193ccbbbc72d64e2cb8ca6af88fc4729676b2a8c5db6b2f8dc5f3fd0a4b1a800",
+        "excitation_sha256": "df935ed087e27f12f6c8787fb2f2cc2c2bf57c9c5d2de25824bfae0b436e69b5",
+        "weights": {
+          "flow": {
+            "file_sha256": "affddddc464b0c8762d1e6ca8dbfb1edddf901a02b504f3c8ebbbd9fcf7fe819",
+            "tensor_sha256": "fa8e59e7938219fe7cab9b385f914312a8f575c72e9580ca451a6e3b93a6f92c"
+          },
+          "hift": {
+            "file_sha256": "4f2c4c31db22e3f3c6db972038897351e1ceb38522b4a18d5b5e5da1277fb784",
+            "tensor_sha256": "e916709aec234935d4e5ddcf924fae3d2d198d8b5f6fd0ef0f313be652392cbc"
+          }
+        },
+        "flow_seconds": 11.129001477000202,
+        "hift_seconds": 0.1792834589996346
+      }
+    },
+    "source_hift": {
+      "darwin": {
+        "arch": "arm64",
+        "torch": "2.10.0",
+        "source_checkpoint_sha256": "b279d7641eb97ae55b3b540cfba4f953c26492a2df758328a89a4d007ab87a65",
+        "lanes": {
+          "darwin": {
+            "seconds": 0.07405808300245553,
+            "mel_sha256": "32151079bbacc20082317d2db3d999a526c568e67a2bcb238a38f14b49c93530"
+          },
+          "native": {
+            "seconds": 0.06674104199919384,
+            "mel_sha256": "a3cdfad38cc34a1107eb14a87d5a00533270e9c5c748444449e9597700d318e1"
+          }
+        }
+      },
+      "native": {
+        "arch": "x86_64",
+        "torch": "2.10.0+rocm7.2.4.git3d3aa833",
+        "source_checkpoint_sha256": "b279d7641eb97ae55b3b540cfba4f953c26492a2df758328a89a4d007ab87a65",
+        "lanes": {
+          "darwin": {
+            "seconds": 0.3038361299986718,
+            "mel_sha256": "32151079bbacc20082317d2db3d999a526c568e67a2bcb238a38f14b49c93530"
+          },
+          "native": {
+            "seconds": 0.24098011600108293,
+            "mel_sha256": "a3cdfad38cc34a1107eb14a87d5a00533270e9c5c748444449e9597700d318e1"
+          }
+        }
+      }
+    },
+    "flow_component_cross_host": {
+      "flow.mu": {"relative_rmse": 1.0661667261939924e-06, "max_abs": 9.298324584960938e-06, "cosine": 0.9999999999994327, "pass": true},
+      "flow.cond": {"relative_rmse": 0.0, "max_abs": 0.0, "cosine": 0.9999999999999999, "pass": true},
+      "flow.speaker": {"relative_rmse": 1.8814764474061615e-07, "max_abs": 8.940696716308594e-08, "cosine": 0.9999999999999823, "pass": true},
+      "flow.velocity.0": {"relative_rmse": 4.130311572086255e-05, "max_abs": 0.013237953186035156, "cosine": 0.9999999991487081, "pass": true},
+      "flow.velocity.1": {"relative_rmse": 2.8669893484522354e-05, "max_abs": 0.005509376525878906, "cosine": 0.9999999995890347, "pass": true},
+      "flow.velocity.2": {"relative_rmse": 4.6674300827631205e-05, "max_abs": 0.02340114116668701, "cosine": 0.9999999989107632, "pass": true},
+      "flow.velocity.3": {"relative_rmse": 3.200480036341921e-05, "max_abs": 0.011139869689941406, "cosine": 0.9999999994878704, "pass": true},
+      "flow.mel": {"relative_rmse": 3.6118376663877946e-05, "max_abs": 0.0038454532623291016, "cosine": 0.9999999993591273, "pass": true}
+    },
+    "hift_fixed_mel_cross_host": {
+      "darwin": {
+        "hift.f0": {"relative_rmse": 0.0, "max_abs": 0.0, "cosine": 0.9999999999999999, "pass": true},
+        "hift.source": {"relative_rmse": 3.358873751081532e-08, "max_abs": 7.450580596923828e-09, "cosine": 0.9999999999999998, "pass": true},
+        "hift.waveform": {"relative_rmse": 1.619796869371115e-05, "max_abs": 5.099223926663399e-06, "cosine": 0.9999999998691084, "pass": true}
+      },
+      "native": {
+        "hift.f0": {"relative_rmse": 0.0, "max_abs": 0.0, "cosine": 1.0000000000000002, "pass": true},
+        "hift.source": {"relative_rmse": 3.95556517760124e-08, "max_abs": 7.450580596923828e-09, "cosine": 0.9999999999999994, "pass": true},
+        "hift.waveform": {"relative_rmse": 3.101056051536699e-05, "max_abs": 9.20705497264862e-06, "cosine": 0.9999999995198345, "pass": true}
+      }
+    },
+    "connected_reference_cross_host": {
+      "hift.f0": {"relative_rmse": 4.020226569726742e-05, "max_abs": 0.0409393310546875, "cosine": 0.9999999991920726, "pass": true},
+      "hift.source": {"relative_rmse": 0.0043547668643588, "max_abs": 0.000371002359315753, "cosine": 0.9999905663322712, "pass": false},
+      "hift.waveform": {"relative_rmse": 0.37366382364305956, "max_abs": 0.0913873128592968, "cosine": 0.9301693150419647, "pass": false}
+    },
+    "mel_swap_on_darwin": {
+      "hift.f0": {"relative_rmse": 4.020226569726742e-05, "max_abs": 0.0409393310546875, "cosine": 0.9999999991920726, "pass": true},
+      "hift.source": {"relative_rmse": 0.004354766980313015, "max_abs": 0.000371002359315753, "cosine": 0.9999905663307652, "pass": false},
+      "hift.waveform": {"relative_rmse": 0.37364996133997685, "max_abs": 0.09138242155313492, "cosine": 0.9301744161723186, "pass": false}
+    },
+    "mel_swap_on_native": {
+      "hift.f0": {"relative_rmse": 4.020226569726742e-05, "max_abs": 0.0409393310546875, "cosine": 0.9999999991920726, "pass": true},
+      "hift.source": {"relative_rmse": 0.004354766939539125, "max_abs": 0.000371002359315753, "cosine": 0.9999905663318781, "pass": false},
+      "hift.waveform": {"relative_rmse": 0.373665387685492, "max_abs": 0.09138455986976624, "cosine": 0.9301686770610591, "pass": false}
+    },
+    "box_muller_native_vs_darwin": {
+      "relative_rmse": 2.8332647583696228e-09,
+      "max_abs": 1.1920928955078125e-07,
+      "cosine": 1.0,
+      "pass": true,
+      "different_values": 157
+    },
+    "fixture": {
+      "text": "\u4f60\u597d\u3002",
+      "voice": "brand_zh",
+      "seed": 0,
+      "flow_steps": 4,
+      "flow_frames": 456,
+      "speech_tokens": [
+        4867,
+        295,
+        968,
+        1667,
+        3620,
+        4755,
+        4514,
+        4595,
+        4778,
+        4427,
+        4400,
+        4397,
+        5153,
+        5411,
+        2243,
+        29,
+        31,
+        31
+      ],
+      "excitation_sha256": "df935ed087e27f12f6c8787fb2f2cc2c2bf57c9c5d2de25824bfae0b436e69b5"
+    },
+    "waveform_gate": {
+      "maximum_relative_rmse": 0.01,
+      "minimum_cosine": 0.9999,
+      "maximum_absolute_error": 0.01
+    }
+  },
+  "m3_talker_resumable_session": {
+    "cli_sha256": "6a1896d86d5a6a07692b8a6ac3f113c43f217ad8f2c65c193cc688d87e626a92",
+    "server_sha256": "28efffda18e504db04f378ca086a64bdc9c626ef94b25fddbdc94b730b78929b",
+    "fixture": {
+      "text": "\u4f60\u597d\u3002",
+      "weights": "F32",
+      "voice": "brand_zh",
+      "seed": 0,
+      "threads": 4
+    },
+    "policies": {
+      "cpu": {
+        "sampled_ids_matched": 19,
+        "waveform_checks_against_previous_runtime": {
+          "flow.mel": {
+            "relative_rmse": 0.0,
+            "cosine": 1.0,
+            "max_abs": 0.0,
+            "pass": true
+          },
+          "hift.waveform": {
+            "relative_rmse": 0.0,
+            "cosine": 1.0000000000000002,
+            "max_abs": 0.0,
+            "pass": true
+          }
+        },
+        "real_partial_empty_final_kv_replay": true,
+        "http_samples": 17280,
+        "http_status": {
+          "wav": 200,
+          "pcm": 200,
+          "sse": 200
+        },
+        "http_sse_chunks": 2,
+        "http_device_projections": 0,
+        "same_gguf_oracle": {
+          "rows": 19,
+          "pass": true,
+          "result_sha256": "e5ac7fb03539f3119b228b03fafc1583f9522bad3013959bb55f4b328bf2c1a8"
+        }
+      },
+      "vulkan": {
+        "sampled_ids_matched": 19,
+        "waveform_checks_against_previous_runtime": {
+          "flow.mel": {
+            "relative_rmse": 0.0,
+            "cosine": 1.0,
+            "max_abs": 0.0,
+            "pass": true
+          },
+          "hift.waveform": {
+            "relative_rmse": 0.0,
+            "cosine": 0.9999999999999999,
+            "max_abs": 0.0,
+            "pass": true
+          }
+        },
+        "real_partial_empty_final_kv_replay": true,
+        "http_samples": 17280,
+        "http_status": {
+          "wav": 200,
+          "pcm": 200,
+          "sse": 200
+        },
+        "http_sse_chunks": 2,
+        "http_device_projections": 2552,
+        "same_gguf_oracle": {
+          "rows": 19,
+          "pass": true,
+          "result_sha256": "b147e58a8b987098861513783ef9a9f4e3f76d0d773e52283cc01e0ee4e1098d"
+        }
+      }
+    },
+    "rust_library": {
+      "passed": 2124,
+      "failed": 9,
+      "same_failure_names_as_baseline": true
+    },
+    "python_oracle_tests": 42
   }
 }

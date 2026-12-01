@@ -1273,5 +1273,52 @@
       }
     },
     "scope": "Four-thread validation timings include CLI startup and file mapping. The Thinker reference timing covers the full-prefix forward after video projection. Speech and video jobs overlapped on the host."
+  },
+  "radv_34552_f16_bf16_speech": {
+    "host": "EPYC 9334 and RADV NAVI31, Mesa 25.2.8, SSH port 34552",
+    "profile": "release-fast, four threads",
+    "scope": "Short TTS entrypoints; jobs and background load can overlap.",
+    "seconds": {
+      "F16": {
+        "cpu": {
+          "cli_seconds": 33.721,
+          "http_wav_seconds": 33.62139343099989,
+          "http_pcm_seconds": 36.54244968199964,
+          "http_sse_seconds": 49.20158045300013
+        },
+        "auto": {
+          "cli_seconds": 10.878,
+          "http_wav_seconds": 8.80836017799993,
+          "http_pcm_seconds": 9.174842934999106,
+          "http_sse_seconds": 18.536077828000998
+        },
+        "vulkan": {
+          "cli_seconds": 11.912,
+          "http_wav_seconds": 9.543533562000448,
+          "http_pcm_seconds": 9.249485033000383,
+          "http_sse_seconds": 18.642477900999438
+        }
+      },
+      "BF16": {
+        "cpu": {
+          "cli_seconds": 56.329,
+          "http_wav_seconds": 56.19498555499922,
+          "http_pcm_seconds": 55.55387444100052,
+          "http_sse_seconds": 73.50067950000084
+        },
+        "auto": {
+          "cli_seconds": 18.384,
+          "http_wav_seconds": 18.512091659998987,
+          "http_pcm_seconds": 17.88227949099928,
+          "http_sse_seconds": 33.68820563599911
+        },
+        "vulkan": {
+          "cli_seconds": 21.347,
+          "http_wav_seconds": 25.888054136999926,
+          "http_pcm_seconds": 29.12355898399983,
+          "http_sse_seconds": 48.900092624000536
+        }
+      }
+    }
   }
 }

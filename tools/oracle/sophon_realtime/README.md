@@ -87,6 +87,7 @@ Replacement host 31344 passes real CPU single, block-choice and default multi-se
 - Native RADV port 36206 passes the F32 and Q8_0 short speech and Talker checks, Q4_1 F16-KV text and JEV on all three policies, and strict Vulkan Q4_0 image entrypoints. [36206 runtime verification](validation.md#2026-12-01-native-radv-verification-on-port-36206)
 - Native RADV Q4_0 and Q8_0 audio with matching Thinker and F16 KV pass the two-row independent logits checks and CLI/HTTP batch/SSE and audio JEV entrypoints on all three policies. The updated Q8_0 audio file retains one BF16 matrix and passes its sampled tensor budget. [Audio verification](validation.md#2026-12-01-radv-audio-understanding-with-matching-thinker-weights)
 - Native RADV port 34552 passes timed video and mixed media on CLI and HTTP, including SSE and both video JEV modes. It also passes short F32 speech on CPU, Auto and strict Vulkan. The native-to-M3 waveform comparison remains above the cross-architecture gate. [34552 verification](validation.md#2026-12-01-native-video-and-speech-verification-on-port-34552)
+- F16 and BF16 short speech also pass all three policies on port 34552, including CLI WAV, HTTP WAV/PCM/SSE and 114 independent Talker logit and greedy checks. [Float speech validation](validation.md#2026-12-02-native-f16-and-bf16-speech)
 - [flow-activation-results.json](flow-activation-results.json): nine formats across CPU, Auto and strict Vulkan for short Flow/HiFT component comparisons.
 - [thinker-results.json](thinker-results.json): eight-step thinker metrics and subsequent format results.
 - [entrypoint-results.json](entrypoint-results.json): artifact-bound text/image/JEV, Q4_0 serial speech CLI/HTTP on CPU/Auto/Vulkan, mixed-format audio, F32 TTS and strict device failures.
@@ -95,6 +96,8 @@ Replacement host 31344 passes real CPU single, block-choice and default multi-se
 The audio, talker and code2wav references use pinned official component code with independent GGUF decoders. All floating-point/quantized comparisons use declared numerical gates; exact checks are reserved for discrete contracts. Commands and component contracts are in [the converter guide](../../converter/sophon_realtime/README.md). CLI and HTTP compose the same model-local encoder/talker/flow/HiFT implementations.
 
 The Code2Wav oracle defaults to the released F64 HiFT pitch predictor and its cast back to the F32 mel dtype. Use `--hift-f0-precision f32` to replay archived comparisons made with the former F32 predictor. Both modes use the same intermediate and waveform gates. [Extended fixture results](precision-results.json)
+
+For a connected Code2Wav replay, supply `--input` with the usual prompt, tokens and noise fields and omit `mel` and `mel_frames`. HiFT then uses the reference's Flow output. The excitation still covers 480 samples by nine values per F0 frame. Supplying an explicit mel keeps the independent HiFT fixture mode. [Cross-architecture reference](validation.md#2026-12-02-connected-cross-architecture-reference)
 
 ```sh
 PYTHONPATH=/opt/venv/lib/python3.12/site-packages .venv/bin/python -m unittest \

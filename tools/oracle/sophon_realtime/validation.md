@@ -79,7 +79,7 @@ Q8 same-input projection probes pass 12 audio operations (maximum rRMSE 4.9271e-
 | Image and audio | --image with --audio and split projectors | /v1/audio/chat and both audio JEV routes accept images | Shared Thinker prefill with image M-RoPE and DeepStack | Q4_0 Thinker/audio, F32 vision and F16 KV pass CLI, HTTP batch/SSE and both JEV modes on three compute policies |
 | Video | --video / --mmproj; --jev for scoring | /v1/video/chat, /v1/jev/video and /v1/jev/video_grouped | Shared video sampling, resize, timestamps and visual prefill | M3 Max Q4_0 Thinker, F32 vision and F16 KV pass CPU and strict Vulkan CLI/HTTP chat, plus both JEV modes on strict Vulkan. |
 | Video, image and audio | --video, --image, --audio with split projectors | video and audio chat and JEV routes accept all three attachments | Shared prefill places each visual grid and its DeepStack rows at the corresponding prompt position | M3 Max strict Vulkan CLI, HTTP batch and SSE return the correct video color with Q4_0 Thinker/audio and F32 vision. |
-| Live full-duplex input/output, text starvation timing, interruption | no session protocol yet | no duplex session protocol yet | Not implemented, layer 2 | Not run |
+| Live full-duplex input/output, text starvation timing, interruption | resumable Talker model state | WebSocket session transport pending | Partial, layer 2 | Talker state verified with real weights |
 | Native dynamic FP8 activations | standard weight-only GGUF | same | Not implemented, layer 2 | Not run; widened FP8 weights are not native FP8 execution |
 | Grouped candidate scoring | --jev-multi / --jev-block for text/image/audio | /v1/jev/grouped, /v1/jev/image_grouped and /v1/jev/audio_grouped | Implemented with shared grouped core, resident runtime and pinned template; nonfinite option scores are rejected before inference | Covered Q8_0 text/image HTTP groups match CLI. Mixed Q6_K thinker/F32 audio CPU single, block_choice and default multi_select CLI/HTTP probability differences are zero; other format/backend rows remain not run |
 | Vulkan | explicit component offload plus existing thinker resident runtime | same model implementation and runtime gates | Audio/Talker/Flow/HiFT mixed execution and resident Thinker decoding with F16 KV | Q4_K, Q5_K and Q6_K pass the independent text logits and CLI/HTTP text and JEV runs on RADV. Other combinations are tracked in the matrix. |
@@ -610,3 +610,28 @@ The independent vision reference passes all 96 checks with worst rRMSE `4.723e-4
 The four-thread video CLI takes 80.08 s on CPU, 18.83 s on Auto and 37.39 s on strict Vulkan. The independent Thinker forward takes 180.12 s after video projection. The CPU and device jobs overlap, and CLI times include startup. [Timings](performance.json)
 
 Native F32 speech on CPU, Auto and strict Vulkan emits identical sampled Talker IDs and 17,280 samples. CLI WAV and HTTP WAV, PCM and SSE pass. Both device policies give PCM16 rRMSE `4.757e-5` for HTTP batch and `5.845e-5` for SSE against the same-host CPU at the `0.01` gate. Native CPU versus M3 Max CPU waveform rRMSE is `0.148880` on the same prompt and seed. [Speech and cross-architecture results](precision-results.json)
+
+### 2026-12-02 Native F16 and BF16 speech
+
+On port 34552, matching F16 and BF16 Talker and Code2Wav exports pass CLI WAV and HTTP WAV, PCM and SSE on CPU, Auto and strict Vulkan. All six lanes produce 17,280 samples from 18 speech tokens. Prompt, text and sampled ID comparisons pass. Each device HTTP lane records 2,552 Vulkan projections. All 114 independent same-GGUF Talker logits and greedy checks pass at rRMSE `0.005` and cosine `0.99998`.
+
+| Format | Worst CLI or HTTP batch waveform rRMSE | Worst HTTP SSE waveform rRMSE | Worst Talker logits rRMSE |
+| --- | ---: | ---: | ---: |
+| F16 | `3.749e-5` | `4.942e-5` | `2.997e-6` |
+| BF16 | `0.003639` | `0.002742` | `3.215e-6` |
+
+The four-thread F16 CLI takes 33.72 s on CPU, 10.88 s on Auto and 11.91 s on strict Vulkan. BF16 takes 56.33 s, 18.38 s and 21.35 s respectively. The waveform gate is `0.01`. [Numerical results](precision-results.json) · [Timings](performance.json)
+
+### 2026-12-02 Connected cross-architecture reference
+
+One serialized seed-0 fixture supplies the same prompt conditioning, 18 speech IDs and explicit noise to the pinned PyTorch Flow on M3 Max and EPYC 9334. The F32 Flow GGUF file and tensor digests agree across hosts. Both HiFT runs use the original `talker/hift.pt` with its live weight normalization and the release F64 predictor. The source checkpoint and each exchanged mel are hash-verified.
+
+The first recorded Flow difference is `mu` at rRMSE `1.066e-6`. The four velocities and final mel pass their component tolerance, with final mel rRMSE `3.612e-5`. The connected official waveform fails at `0.373664` against `0.01`. Feeding each HiFT the identical mel from either Flow host gives cross-host waveform rRMSE at most `3.101e-5`. Swapping which mel a single HiFT consumes gives waveform rRMSE about `0.37365` on either host. The oracle therefore reproduces the waveform sensitivity from Flow rounding with fixed weights and explicit noise. [Connected and fixed-input results](precision-results.json)
+
+### 2026-12-02 Resumable Talker and full-duplex boundary
+
+The pinned Tag implementation keeps a Talker decode state while Thinker text arrives. Its FILL consumes up to five available text IDs. An unfinished empty prefix repeats the last input. The final FILL repeats that row, consumes the remaining text and appends TASK. Rust now uses this state for the existing complete-text speech entrypoints and can resume it with an extended token prefix. Updates preserve the consumed prefix and respect the session context budget. [Pinned Talker schedule](https://github.com/adventists-ai/sophon-realtime/blob/ffe67b0b239b45f359e618cff0747fb66357d4df/tag/plugin/sophon_realtime/talker_tag.py#L340-L363)
+
+The real F32 session regression exercises partial, empty and final FILLs while retaining the KV state on M3 Max CPU and strict Vulkan. It also checks that each advance restores the outer compute policy. The full-text CLI and HTTP WAV, PCM and SSE pass on both policies. All 19 sampled IDs agree with the preceding runtime and both full-text waveform comparisons are inside the existing tolerance. [Session results](precision-results.json)
+
+The official full-duplex transport also receives microphone samples during playback. The remaining layer needs the `/v1/realtime` session protocol, the pinned streaming Silero VAD, DuplexJev turn checks, and cancellation and playback history keyed by the active turn. The existing Rust audio chat consumes the upload and completes Thinker generation before Talker output. Native WebSocket overlap, VAD timing and barge-in still require implementation and end-to-end replay. [Pinned duplex protocol and policy](https://github.com/adventists-ai/sophon-realtime/blob/ffe67b0b239b45f359e618cff0747fb66357d4df/tag/plugin/sophon_realtime/duplex.py)

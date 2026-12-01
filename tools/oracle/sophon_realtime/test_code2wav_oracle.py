@@ -5,6 +5,7 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -78,6 +79,24 @@ class Code2wavOracleTests(unittest.TestCase):
             self.assertEqual(inputs["initial_noise"].shape, (80, 14))
             self.assertEqual(inputs["excitation_noise"].shape, (9 * 480, 9))
             self.assertEqual(inputs["mel"].shape, (80, 12))
+
+    def test_input_without_mel_feeds_the_reference_flow_output_to_hift(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "input.json"
+            oracle.write_fixture(path.parent, 0)
+            stored = json.loads(path.read_text())
+            del stored["mel"]
+            del stored["mel_frames"]
+            path.write_text(json.dumps(stored))
+            inputs = oracle.load_inputs(path)
+        mel = np.full((80, 8), 2.0, dtype=np.float32)
+        with (
+            patch.object(oracle, "flow_reference", return_value={"flow.mel": mel}),
+            patch.object(oracle, "hift_reference", return_value={}) as hift,
+        ):
+            oracle.reference_checkpoints(None, None, inputs, "f64")
+        self.assertIs(hift.call_args.args[1]["mel"], mel)
+        self.assertNotIn("mel", inputs)
 
     def test_longer_fixture_crosses_fifty_frame_flow_chunk(self):
         with tempfile.TemporaryDirectory() as directory:

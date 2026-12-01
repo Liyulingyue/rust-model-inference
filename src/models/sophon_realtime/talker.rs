@@ -32,6 +32,7 @@ enum Feed {
 struct Schedule {
     text: Vec<u32>,
     consumed: usize,
+    text_final: bool,
     out: Vec<u32>,
     next_fill: usize,
     final_phase: bool,
@@ -43,11 +44,36 @@ impl Schedule {
         Self {
             text,
             consumed: 0,
+            text_final: false,
             out: Vec::new(),
             next_fill: 15,
             final_phase: false,
             finished: false,
         }
+    }
+
+    fn update_text(
+        &mut self,
+        prefix: &[u32],
+        final_chunk: bool,
+        max_text_tokens: usize,
+    ) -> Result<(), String> {
+        if prefix.len() > max_text_tokens {
+            return Err("talker text exceeds the session context budget".into());
+        }
+        if prefix.iter().any(|&id| id as usize >= TEXT_VOCAB) {
+            return Err("talker text token out of range".into());
+        }
+        if !prefix.starts_with(&self.text[..self.consumed]) {
+            return Err("talker text update rewrites consumed tokens".into());
+        }
+        if self.text_final && (!final_chunk || prefix != self.text.as_slice()) {
+            return Err("talker text is already final".into());
+        }
+        self.text.clear();
+        self.text.extend_from_slice(prefix);
+        self.text_final = final_chunk;
+        Ok(())
     }
 
     fn forced(&self) -> Option<u32> {
@@ -75,10 +101,14 @@ impl Schedule {
             return Ok(vec![Feed::Speech(token)]);
         }
         let remaining = &self.text[self.consumed..];
-        if remaining.len() >= 5 {
-            let feeds = remaining[..5].iter().copied().map(Feed::Text).collect();
-            self.consumed += 5;
-            return Ok(feeds);
+        if remaining.len() >= 5 || !self.text_final {
+            let count = remaining.len().min(5);
+            self.consumed += count;
+            return Ok(if count == 0 {
+                vec![Feed::Repeat]
+            } else {
+                remaining[..count].iter().copied().map(Feed::Text).collect()
+            });
         }
         self.final_phase = true;
         // The official bistream decoder feeds the input that produced fill twice.
@@ -99,6 +129,28 @@ pub struct Talker {
 pub struct SpeechTokens {
     pub tokens: Vec<u32>,
     pub terminated: bool,
+}
+
+pub(crate) enum TalkerStep {
+    Speech(u32),
+    Fill,
+    Done,
+}
+
+pub(crate) struct TalkerSession<'a> {
+    talker: &'a Talker,
+    decoder: Qwen3Session<'a>,
+    schedule: Schedule,
+    compute: ComputePolicy,
+    max_text_tokens: usize,
+    max_speech_tokens: usize,
+    speech_tokens: usize,
+    temperature: f32,
+    rng: StdRng,
+    embeds: Vec<f32>,
+    last: Vec<f32>,
+    logits: Vec<f32>,
+    pending: Vec<Feed>,
 }
 
 impl Talker {
@@ -330,12 +382,7 @@ impl Talker {
         compute: ComputePolicy,
         mut on_token: impl FnMut(u32) -> bool,
     ) -> Result<SpeechTokens, String> {
-        if text.trim().is_empty()
-            || max_speech_tokens == 0
-            || max_speech_tokens > 1250
-            || !temperature.is_finite()
-            || temperature < 0.0
-        {
+        if text.trim().is_empty() || !valid_generation_options(max_speech_tokens, temperature) {
             return Err(
                 "talker requires text, 1..=1250 speech tokens and finite nonnegative temperature"
                     .into(),
@@ -346,25 +393,65 @@ impl Talker {
         if ids.is_empty() {
             return Err("talker text is empty after tag cleaning".into());
         }
+        #[cfg(feature = "parity-trace")]
+        crate::parity_trace::report(crate::parity_trace::token_ids(
+            "sophon.talker.text_ids",
+            &ids,
+        ));
+        let mut session =
+            self.start_session(ids.len(), max_speech_tokens, temperature, seed, compute)?;
+        session.update_text(&ids, true)?;
+        let mut tokens = Vec::new();
+        loop {
+            match session.step()? {
+                TalkerStep::Speech(token) => {
+                    tokens.push(token);
+                    if !on_token(token) {
+                        break;
+                    }
+                }
+                TalkerStep::Fill => {}
+                TalkerStep::Done => break,
+            }
+        }
+        #[cfg(feature = "parity-trace")]
+        crate::parity_trace::report(crate::parity_trace::token_ids(
+            "sophon.talker.sampled_tokens",
+            &session.schedule.out,
+        ));
+        Ok(SpeechTokens {
+            tokens,
+            terminated: session.terminated(),
+        })
+    }
+
+    pub(crate) fn start_session(
+        &self,
+        max_text_tokens: usize,
+        max_speech_tokens: usize,
+        temperature: f32,
+        seed: u64,
+        compute: ComputePolicy,
+    ) -> Result<TalkerSession<'_>, String> {
+        if !valid_generation_options(max_speech_tokens, temperature) {
+            return Err(
+                "talker requires 1..=1250 speech tokens and finite nonnegative temperature".into(),
+            );
+        }
+        let _scope = compute.enter_legacy_scope();
         let prompt = self.text_tokens("You are a helpful assistant.<|endofprompt|>");
         #[cfg(feature = "parity-trace")]
-        {
-            crate::parity_trace::report(crate::parity_trace::token_ids(
-                "sophon.talker.text_ids",
-                &ids,
-            ));
-            crate::parity_trace::report(crate::parity_trace::token_ids(
-                "sophon.talker.prompt_ids",
-                &prompt,
-            ));
-        }
+        crate::parity_trace::report(crate::parity_trace::token_ids(
+            "sophon.talker.prompt_ids",
+            &prompt,
+        ));
         let capacity = prompt
             .len()
-            .checked_add(ids.len())
+            .checked_add(max_text_tokens)
             .and_then(|n| n.checked_add(max_speech_tokens * 2 + 8))
             .filter(|&n| n <= self.decoder.config.n_ctx)
             .ok_or("talker context budget exceeded")?;
-        let mut session = Qwen3Session::new_with_projection_compute(
+        let mut decoder = Qwen3Session::new_with_projection_compute(
             &self.decoder,
             capacity,
             KvFormat::F32,
@@ -375,43 +462,75 @@ impl Talker {
         for id in prompt {
             embeds.extend(self.embedding(Feed::Text(id), &[])?);
         }
-        let mut last = embeds[embeds.len() - WIDTH..].to_vec();
-        let mut logits = forward(&mut session, &embeds)?;
-        let mut state = Schedule::new(ids);
-        let mut tokens = Vec::new();
-        let mut rng = StdRng::seed_from_u64(seed);
-        while tokens.len() < max_speech_tokens {
-            trace_logits(state.out.len(), &logits);
-            let token = state
-                .forced()
-                .unwrap_or(sample(&logits, &state, temperature, &mut rng)?);
-            let feeds = state.accept(token)?;
-            if state.done() {
-                break;
-            }
-            if token < SPEECH {
-                tokens.push(token);
-                if !on_token(token) {
-                    break;
-                }
-            }
-            embeds.clear();
-            for feed in feeds {
-                embeds.extend(self.embedding(feed, &last)?);
-            }
-            last.copy_from_slice(&embeds[embeds.len() - WIDTH..]);
-            logits = forward(&mut session, &embeds)?;
-        }
-        #[cfg(feature = "parity-trace")]
-        crate::parity_trace::report(crate::parity_trace::token_ids(
-            "sophon.talker.sampled_tokens",
-            &state.out,
-        ));
-        Ok(SpeechTokens {
-            tokens,
-            terminated: state.done(),
+        let last = embeds[embeds.len() - WIDTH..].to_vec();
+        let logits = forward(&mut decoder, &embeds)?;
+        Ok(TalkerSession {
+            talker: self,
+            decoder,
+            schedule: Schedule::new(Vec::new()),
+            compute,
+            max_text_tokens,
+            max_speech_tokens,
+            speech_tokens: 0,
+            temperature,
+            rng: StdRng::seed_from_u64(seed),
+            embeds,
+            last,
+            logits,
+            pending: Vec::new(),
         })
     }
+}
+
+impl TalkerSession<'_> {
+    /// Accept a tokenized prefix. Tokens already read by the decoder are immutable.
+    pub(crate) fn update_text(&mut self, prefix: &[u32], final_chunk: bool) -> Result<(), String> {
+        self.schedule
+            .update_text(prefix, final_chunk, self.max_text_tokens)
+    }
+
+    pub(crate) fn terminated(&self) -> bool {
+        self.schedule.done()
+    }
+
+    pub(crate) fn step(&mut self) -> Result<TalkerStep, String> {
+        let _scope = self.compute.enter_legacy_scope();
+        // Feed the previous sample after the caller has had a chance to stop.
+        if !self.pending.is_empty() {
+            self.embeds.clear();
+            for &feed in &self.pending {
+                self.embeds.extend(self.talker.embedding(feed, &self.last)?);
+            }
+            self.logits = forward(&mut self.decoder, &self.embeds)?;
+            self.last
+                .copy_from_slice(&self.embeds[self.embeds.len() - WIDTH..]);
+            self.pending.clear();
+        }
+        if self.terminated() || self.speech_tokens == self.max_speech_tokens {
+            return Ok(TalkerStep::Done);
+        }
+        trace_logits(self.schedule.out.len(), &self.logits);
+        // Forced fills also consume the sampling draw in the complete-text path.
+        let token = self.schedule.forced().unwrap_or(sample(
+            &self.logits,
+            &self.schedule,
+            self.temperature,
+            &mut self.rng,
+        )?);
+        self.pending = self.schedule.accept(token)?;
+        Ok(match token {
+            EOS => TalkerStep::Done,
+            FILL => TalkerStep::Fill,
+            _ => {
+                self.speech_tokens += 1;
+                TalkerStep::Speech(token)
+            }
+        })
+    }
+}
+
+fn valid_generation_options(max_speech_tokens: usize, temperature: f32) -> bool {
+    (1..=1250).contains(&max_speech_tokens) && temperature.is_finite() && temperature >= 0.0
 }
 
 fn forward(session: &mut Qwen3Session<'_>, embeddings: &[f32]) -> Result<Vec<f32>, String> {
@@ -607,6 +726,7 @@ mod tests {
     #[test]
     fn greedy_masks_controls_and_sampling_rejects_invalid_distributions() {
         let mut state = Schedule::new(Vec::new());
+        state.update_text(&[], true, 0).unwrap();
         let mut logits = vec![-100.0; VOCAB];
         logits[SOS as usize] = 1000.0;
         logits[EOS as usize] = 100.0;
@@ -674,8 +794,75 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the remote pinned talker GGUF"]
+    fn real_talker_session_resumes_after_partial_and_empty_text() {
+        let path = std::env::var("RMI_SOPHON_TALKER").expect("set RMI_SOPHON_TALKER");
+        let source = Arc::new(crate::core::loader::GGUFLoader::from_file(&path).unwrap());
+        let model = Talker::from_source(source, Arc::new(ComputePool::new(4))).unwrap();
+        let ids = model.text_tokens("你好，欢迎使用语音助手。");
+        assert!(ids.len() >= 3);
+        let compute = super::super::tests::compute_policy();
+        // A CPU scope deliberately forbids even nested strict device requests.
+        let ambient = ComputePolicy::Auto;
+        let _scope = ambient.enter_legacy_scope();
+        assert!(model.start_session(3, 64, f32::NAN, 0, compute).is_err());
+        let mut session = model.start_session(3, 64, 0.0, 0, compute).unwrap();
+        assert_eq!(ComputePolicy::legacy(), ambient);
+        let mut speech_count = 0;
+        let mut next_fill = |session: &mut TalkerSession<'_>| {
+            for _ in 0..16 {
+                let step = session.step().unwrap();
+                assert_eq!(ComputePolicy::legacy(), ambient);
+                match step {
+                    TalkerStep::Speech(token) => {
+                        assert!(token < SPEECH);
+                        speech_count += 1;
+                    }
+                    TalkerStep::Fill => return,
+                    TalkerStep::Done => panic!("talker stopped before the next FILL"),
+                }
+            }
+            panic!("talker missed the fifteen-speech-token FILL boundary");
+        };
+
+        session.update_text(&ids[..2], false).unwrap();
+        next_fill(&mut session);
+        assert_eq!(session.pending, [Feed::Text(ids[0]), Feed::Text(ids[1])]);
+        assert!(!session.schedule.final_phase);
+        let before_partial = session.decoder.kv_state().seq_len;
+
+        next_fill(&mut session);
+        assert_eq!(session.pending, [Feed::Repeat]);
+        assert!(!session.schedule.final_phase);
+        let before_repeat = session.decoder.kv_state().seq_len;
+        assert!(before_repeat >= before_partial + 2);
+
+        session.update_text(&ids[..3], true).unwrap();
+        next_fill(&mut session);
+        assert_eq!(
+            session.pending,
+            [Feed::Repeat, Feed::Text(ids[2]), Feed::Speech(TASK)]
+        );
+        assert!(session.schedule.final_phase);
+        let before_final = session.decoder.kv_state().seq_len;
+        assert!(before_final > before_repeat);
+        match session.step().unwrap() {
+            TalkerStep::Speech(token) => {
+                assert!(token < SPEECH);
+                speech_count += 1;
+            }
+            TalkerStep::Done => assert!(session.terminated()),
+            TalkerStep::Fill => panic!("talker emitted FILL after entering the final phase"),
+        }
+        assert_eq!(session.decoder.kv_state().seq_len, before_final + 3);
+        assert_eq!(ComputePolicy::legacy(), ambient);
+        assert!(speech_count > 0);
+    }
+
+    #[test]
     fn bistream_fill_feeds_five_text_tokens_then_repeats_the_final_input() {
-        let mut state = Schedule::new((1..=7).collect());
+        let mut state = Schedule::new(Vec::new());
+        state.update_text(&[1, 2, 3, 4, 5, 6, 7], true, 7).unwrap();
         assert_eq!(
             state.accept(FILL).unwrap(),
             (1..=5).map(Feed::Text).collect::<Vec<_>>()
@@ -705,8 +892,59 @@ mod tests {
     }
 
     #[test]
+    fn unfinished_fill_consumes_partial_text_then_repeats() {
+        let mut state = Schedule::new(vec![11, 12]);
+        assert_eq!(
+            state.accept(FILL).unwrap(),
+            [Feed::Text(11), Feed::Text(12)]
+        );
+        assert!(state.accept(EOS).is_err());
+        assert_eq!(state.accept(FILL).unwrap(), [Feed::Repeat]);
+        assert!(state.accept(EOS).is_err());
+        state.update_text(&[11, 12, 13], true, 3).unwrap();
+        assert_eq!(
+            state.accept(FILL).unwrap(),
+            [Feed::Repeat, Feed::Text(13), Feed::Speech(TASK)]
+        );
+        assert!(state.accept(EOS).unwrap().is_empty());
+    }
+
+    #[test]
+    fn bad_prefix_updates_leave_consumed_text_and_finalization_unchanged() {
+        let mut state = Schedule::new(vec![11, 12, 13, 14, 15, 16, 17]);
+        assert_eq!(
+            state.accept(FILL).unwrap(),
+            [11, 12, 13, 14, 15].map(Feed::Text)
+        );
+        for bad in [
+            &[11, 12, 13, 14][..],
+            &[99, 12, 13, 14, 15, 16],
+            &[11, 12, 13, 14, 15, TEXT_VOCAB as u32],
+            &[11, 12, 13, 14, 15, 16, 17, 18],
+        ] {
+            assert!(state.update_text(bad, true, 7).is_err());
+        }
+        assert_eq!(
+            state.accept(FILL).unwrap(),
+            [Feed::Text(16), Feed::Text(17)]
+        );
+        assert!(state.accept(EOS).is_err());
+        state
+            .update_text(&[11, 12, 13, 14, 15, 16, 17], true, 7)
+            .unwrap();
+        assert!(state
+            .update_text(&[11, 12, 13, 14, 15, 16, 17], false, 7)
+            .is_err());
+        assert_eq!(
+            state.accept(FILL).unwrap(),
+            [Feed::Repeat, Feed::Speech(TASK)]
+        );
+    }
+
+    #[test]
     fn exact_text_chunk_still_requires_final_repeat_and_task() {
-        let mut state = Schedule::new(vec![10; 5]);
+        let mut state = Schedule::new(Vec::new());
+        state.update_text(&[10; 5], true, 5).unwrap();
         assert_eq!(state.accept(FILL).unwrap(), [Feed::Text(10); 5]);
         for _ in 0..3 {
             state.accept(0).unwrap();
