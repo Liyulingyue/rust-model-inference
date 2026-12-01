@@ -102,18 +102,6 @@ const Q4_K_MATMUL_TILED_DP4A_SHADER: &[u8] =
     include_bytes!("../../shaders/bin/q4_k_matmul_tiled_dp4a.spv");
 const Q5_K_MATMUL_TILED_DP4A_SHADER: &[u8] =
     include_bytes!("../../shaders/bin/q5_k_matmul_tiled_dp4a.spv");
-/// The aarch64 transcription of the K-quant tiled kernel.
-///
-/// The x86 kernel keeps eight F32 lane accumulators and reduces them with a
-/// wide-pair tree; the aarch64 CPU kernel (`vec_dot_q4k_q8k_neon` /
-/// `vec_dot_q5k_q8k_neon`) keeps one accumulator (Q4_K) or four (Q5_K) plus a
-/// correction. The two structures round differently, so a shader can only be
-/// bit-exact with the CPU kernel of the architecture it runs on.
-const Q4_K_MATMUL_TILED_DP4A_NEON_SHADER: &[u8] =
-    include_bytes!("../../shaders/bin/q4_k_matmul_tiled_dp4a_neon.spv");
-/// The aarch64 transcription of the Q5_K tiled kernel.
-const Q5_K_MATMUL_TILED_DP4A_NEON_SHADER: &[u8] =
-    include_bytes!("../../shaders/bin/q5_k_matmul_tiled_dp4a_neon.spv");
 const F16_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/f16_matmul.spv");
 const BF16_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/bf16_matmul.spv");
 const F32_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/f32_matmul.spv");
@@ -391,10 +379,6 @@ const CACHED_ATTENTION: usize = 88;
 const RMS_NORM_EXACT: usize = 89;
 const SOFTMAX_EXACT: usize = 90;
 const SOFTMAX_F32_EXACT: usize = 91;
-// The aarch64 K-quant tiled kernels. Appended at the end of the table, like
-// every other addition, so no operator's slot moves.
-const Q4_K_MATMUL_TILED_DP4A_NEON: usize = 92;
-const Q5_K_MATMUL_TILED_DP4A_NEON: usize = 93;
 
 fn silu_exp_mode(approximate: bool) -> u32 {
     if !approximate {
@@ -566,8 +550,6 @@ const OPERATOR_SHADER_NAMES: [&str; OPERATOR_SHADERS.len()] = [
     "rms_norm_exact",
     "softmax_exact",
     "softmax_f32_exact",
-    "q4_k_matmul_tiled_dp4a_neon",
-    "q5_k_matmul_tiled_dp4a_neon",
 ];
 
 /// True when the ordered dispatch log is being collected.
@@ -693,7 +675,7 @@ pub fn dump_dispatch_trace() {
     }
 }
 
-const OPERATOR_SHADERS: [&[u8]; 94] = [
+const OPERATOR_SHADERS: [&[u8]; 92] = [
     QUANTIZE_Q8_0_SHADER,
     QUANTIZE_Q8_K_SHADER,
     Q8_MATMUL_GROUPED_SHADER,
@@ -786,8 +768,6 @@ const OPERATOR_SHADERS: [&[u8]; 94] = [
     RMS_NORM_EXACT_SHADER,
     SOFTMAX_EXACT_SHADER,
     SOFTMAX_F32_EXACT_SHADER,
-    Q4_K_MATMUL_TILED_DP4A_NEON_SHADER,
-    Q5_K_MATMUL_TILED_DP4A_NEON_SHADER,
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -5384,16 +5364,12 @@ impl<'a> Qwen3Ops<'a> {
                 &quantize_push,
                 quantize_dispatch,
             );
-            // The shader has to match the CPU kernel of the architecture it
-            // runs on: x86 dispatches the dot product to the AVX2 kernel,
-            // aarch64 to the NEON one, and the two round differently. The
-            // choice is therefore made at compile time -- it is a property
-            // of the build, not a runtime decision.
-            let pipeline = match (format, cfg!(target_arch = "aarch64")) {
-                (GpuWeightFormat::Q4_K, true) => Q4_K_MATMUL_TILED_DP4A_NEON,
-                (GpuWeightFormat::Q4_K, false) => Q4_K_MATMUL_TILED_DP4A,
-                (_, true) => Q5_K_MATMUL_TILED_DP4A_NEON,
-                (_, false) => Q5_K_MATMUL_TILED_DP4A,
+            // The shader transcribes the shared K-quant order, which every
+            // architecture's CPU kernel implements, so there is one shader
+            // per format and no architecture switch.
+            let pipeline = match format {
+                GpuWeightFormat::Q4_K => Q4_K_MATMUL_TILED_DP4A,
+                _ => Q5_K_MATMUL_TILED_DP4A,
             };
             self.record_linear_dispatch(commands, pipeline, bindings, &push, dispatch);
             return Ok(());
@@ -8634,18 +8610,6 @@ fn matmul_rows_push(
         GpuWeightFormat::MlxAffine8 => push[16] = 8,
         _ => {}
     }
-    #[cfg(target_arch = "aarch64")]
-    if matches!(format, GpuWeightFormat::Q4_K | GpuWeightFormat::Q5_K)
-        && crate::ops::has_neon()
-        && std::arch::is_aarch64_feature_detected!("dotprod")
-    {
-        // This word is unused by K-quants; it selects the reduction the
-        // aarch64 CPU kernel performs, so that the shader and the CPU agree
-        // bit for bit. The two kernels round differently: the NEON ones keep
-        // one accumulator per block (Q4_K) or one per position class plus a
-        // correction (Q5_K), where the AVX2 ones keep eight lanes.
-        push[14] = 1;
-    }
     if format == GpuWeightFormat::Q6_K {
         // The portable CPU kernel uses modulo-eight integer streams and unfused adds.
         push[14] = u32::from(!crate::ops::has_avx2_fma());
@@ -11734,6 +11698,77 @@ fn silu_probe_uses_the_production_ffn_width() {
 
 #[cfg(test)]
 mod tests {
+    /// The K-quant shaders have no architecture switch, and their barriers
+    /// have to be in uniform control flow.
+    ///
+    /// Two mistakes are cheap to make and hard to see:
+    ///
+    ///   * a `push[14]`-selected mode would give the shader two reduction
+    ///     orders again -- the one the CPU kernel of the build's
+    ///     architecture performs -- which is the thing this whole change
+    ///     removed;
+    ///   * a barrier inside `if (valid_row)` is a barrier in **non-uniform**
+    ///     control flow. `valid_row` differs between the invocations of one
+    ///     workgroup (64 invocations cover 8 rows, and the last group can be
+    ///     short), so some invocations would wait at it and some would not,
+    ///     and the shared-memory slots would be read before they were
+    ///     written. The Q5_K cooperative kernel had exactly that, and the
+    ///     symptom was a 20x wrong value that only showed up when the row
+    ///     kernel and the cooperative kernel were compared with each other.
+    ///
+    /// Both are properties of the shader source, so they are checked here
+    /// rather than left to a device test.
+    #[test]
+    fn the_k_quant_shaders_have_no_mode_switch_and_no_barrier_in_non_uniform_flow() {
+        const SHADERS: [&str; 4] = [
+            include_str!("../../shaders/glsl/q4_k_matmul.comp"),
+            include_str!("../../shaders/glsl/q4_k_matmul_cooperative.comp"),
+            include_str!("../../shaders/glsl/q5_k_matmul.comp"),
+            include_str!("../../shaders/glsl/q5_k_matmul_cooperative.comp"),
+        ];
+        for source in SHADERS {
+            assert!(
+                !source.contains("input_sum_word == 1u"),
+                "a K-quant shader still selects its reduction by push[14]; the \
+                 shared order leaves no mode to select"
+            );
+
+            // Walk the braces of `main` and report a barrier that sits inside
+            // an `if (valid_row)` branch.
+            let mut depth = 0usize;
+            let mut valid_row_depth: Option<usize> = None;
+            let mut in_main = false;
+            for (number, line) in source.lines().enumerate() {
+                let trimmed = line.trim();
+                if trimmed.starts_with("void main()") {
+                    in_main = true;
+                }
+                if in_main {
+                    if trimmed.starts_with("if (valid_row)")
+                        || trimmed.starts_with("if (valid_row)")
+                    {
+                        valid_row_depth = Some(depth);
+                    }
+                    if trimmed.contains("barrier()") {
+                        if let Some(branch) = valid_row_depth {
+                            panic!(
+                                "a K-quant shader has a barrier inside `if (valid_row)` \
+                                 (line {}): a barrier in non-uniform control flow is \
+                                 undefined",
+                                number + 1
+                            );
+                        }
+                    }
+                }
+                depth += line.matches('{').count();
+                depth -= line.matches('}').count();
+                if valid_row_depth == Some(depth) {
+                    valid_row_depth = None;
+                }
+            }
+        }
+    }
+
     /// Every pipeline constant has to name the shader it selects.
     ///
     /// The constants are indices into `OPERATOR_SHADERS`, and the table is
@@ -12014,16 +12049,6 @@ mod tests {
                 SOFTMAX_F32_EXACT,
                 "softmax_f32_exact",
                 SOFTMAX_F32_EXACT_SHADER,
-            ),
-            (
-                Q4_K_MATMUL_TILED_DP4A_NEON,
-                "q4_k_matmul_tiled_dp4a_neon",
-                Q4_K_MATMUL_TILED_DP4A_NEON_SHADER,
-            ),
-            (
-                Q5_K_MATMUL_TILED_DP4A_NEON,
-                "q5_k_matmul_tiled_dp4a_neon",
-                Q5_K_MATMUL_TILED_DP4A_NEON_SHADER,
             ),
         ];
 

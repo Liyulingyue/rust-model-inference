@@ -1,27 +1,26 @@
-//! The arithmetic the aarch64 K-quant tiled shader performs, simulated on the
-//! CPU.
+//! The arithmetic the K-quant shaders perform, simulated on the CPU.
 //!
 //! # Why this file exists
 //!
-//! The K-quant tiled DP4A shaders transcribe a **CPU** kernel bit for bit, and
-//! the CPU kernel is not the same everywhere:
-//!
-//! * on x86 the Q4_K/Q5_K dot products go through the AVX2 kernels
-//!   (`vec_dot_q4k_q8k_avx2`), which keep eight F32 lane accumulators and
-//!   reduce them with a wide-pair tree;
-//! * on aarch64 they go through the NEON kernels (`vec_dot_q4k_q8k_neon`), which
-//!   keep **one** F32 accumulator per output and add two terms per block.
-//!
-//! One shader cannot match both, so aarch64 needs its own transcription. The
-//! two structures are easy to confuse and impossible to review by eye -- they
-//! differ in the *order* of the F32 operations, which is exactly what a bit
-//! comparison sees.
+//! The K-quant shaders transcribe a **CPU** kernel bit for bit, and the
+//! transcription is easy to get wrong: what differs between the
+//! implementations is the *order* of the F32 operations, which is exactly
+//! what a bit comparison sees and exactly what a code review cannot check by
+//! eye.
 //!
 //! So the arithmetic is written out here in Rust, exactly as the shader
-//! performs it, and compared against the CPU kernel that the shader has to
-//! match. When the two agree bit for bit on random data, the shader has the
-//! same arithmetic; the remaining difference (the GPU's own rounding of the
-//! same operations) is what the device test covers.
+//! performs it, and compared against the shared-order reference
+//! (`crate::ops::quant::kquant_i32_first`). That reference is the executable
+//! definition of the order: every architecture's CPU kernel implements it, so
+//! a shader that matches the reference matches the CPU everywhere.
+//!
+//! The two tiled DP4A shaders are transcribed here:
+//!
+//! * `q4_k_matmul_tiled_dp4a.comp` keeps one F32 accumulator per token and
+//!   folds the two terms of a super-block into it;
+//! * `q5_k_matmul_tiled_dp4a.comp` keeps four F32 accumulators per token --
+//!   one per position class inside a 32-value group -- plus a separate
+//!   correction accumulator.
 //!
 //! This module needs no device and no GPU feature: it is pure arithmetic.
 
@@ -42,9 +41,8 @@ fn dot4(packed: u32, activations: &[i8]) -> i32 {
 /// The 12 packed scale/min bytes of a K-quant super-block, unpacked into the
 /// eight scales and the eight minimums.
 ///
-/// This is the `kmask` surgery both the AVX2 and the NEON kernels perform, and
-/// it is the same for Q4_K and Q5_K: six bits per value, eight scales then
-/// eight minimums.
+/// This is the `kmask` surgery the CPU kernels perform, and it is the same
+/// for Q4_K and Q5_K: six bits per value, eight scales then eight minimums.
 fn unpack_scales_mins(packed: &[u8; 12]) -> ([u8; 8], [u8; 8]) {
     let mut utmp = [0u32; 4];
     for (index, chunk) in utmp.iter_mut().take(3).enumerate() {
@@ -74,10 +72,10 @@ fn unpack_scales_mins(packed: &[u8; 12]) -> ([u8; 8], [u8; 8]) {
 
 /// The sum of the activations of one 32-value group of a Q8_K block.
 ///
-/// The NEON kernel reads the minimum correction off the Q8_K block's
-/// `bsums` (sixteen sums of sixteen activations each); the shader folds the
-/// same sixteen sums into eight sums of thirty-two activations, which is the
-/// same set of products in a different grouping.
+/// The CPU kernel reads the minimum correction off the Q8_K block's `bsums`
+/// (sixteen sums of sixteen activations each); the shader folds the same
+/// sixteen sums into eight sums of thirty-two activations, which is the same
+/// set of products in a different grouping.
 fn activation_group_sum(q8k: &BlockQ8K, group: usize) -> i32 {
     let mut sum = 0i32;
     for value in &q8k.qs[group * 32..group * 32 + 32] {
@@ -86,9 +84,9 @@ fn activation_group_sum(q8k: &BlockQ8K, group: usize) -> i32 {
     sum
 }
 
-/// The Q4_K dot the aarch64 tiled shader computes.
+/// The Q4_K dot the tiled shader computes.
 ///
-/// The NEON kernel keeps one F32 accumulator and, per super-block, subtracts
+/// The CPU kernel keeps one F32 accumulator and, per super-block, subtracts
 /// the minimum correction and then adds the main term:
 ///
 /// ```text
@@ -98,7 +96,7 @@ fn activation_group_sum(q8k: &BlockQ8K, group: usize) -> i32 {
 ///
 /// Both products are separate multiplications and separate additions -- no
 /// fused multiply-add, because the CPU kernel does not use one either.
-pub(crate) fn q4_k_neon_shader_dot(weight: &[u8], q8k: &[BlockQ8K]) -> f32 {
+pub(crate) fn q4_k_shader_dot(weight: &[u8], q8k: &[BlockQ8K]) -> f32 {
     let mut total = 0.0f32;
     for (index, block) in q8k.iter().enumerate() {
         let offset = index * BLOCK_Q4K_SIZE;
@@ -151,9 +149,9 @@ pub(crate) fn q4_k_neon_shader_dot(weight: &[u8], q8k: &[BlockQ8K]) -> f32 {
     total
 }
 
-/// The Q5_K dot the aarch64 tiled shader computes.
+/// The Q5_K dot the tiled shader computes.
 ///
-/// The NEON kernel keeps four F32 accumulators (one per position class inside
+/// The CPU kernel keeps four F32 accumulators (one per position class inside
 /// a 32-value group) plus a separate correction accumulator:
 ///
 /// ```text
@@ -164,8 +162,8 @@ pub(crate) fn q4_k_neon_shader_dot(weight: &[u8], q8k: &[BlockQ8K]) -> f32 {
 ///
 /// The lane sums are integers, so the four position classes are
 /// `lane_sums[i] + lane_sums[i + 4]` -- the shader's four-value lanes pair up
-/// exactly the way the NEON kernel's four lanes do.
-pub(crate) fn q5_k_neon_shader_dot(weight: &[u8], q8k: &[BlockQ8K]) -> f32 {
+/// exactly the way the CPU kernel's four lanes do.
+pub(crate) fn q5_k_shader_dot(weight: &[u8], q8k: &[BlockQ8K]) -> f32 {
     let mut sums = [0.0f32; 4];
     let mut correction = 0.0f32;
     for (index, block) in q8k.iter().enumerate() {
@@ -201,7 +199,7 @@ pub(crate) fn q5_k_neon_shader_dot(weight: &[u8], q8k: &[BlockQ8K]) -> f32 {
                 ]);
                 let mut packed_low = 0u32;
                 let mut packed_high = 0u32;
-                for byte in 0..4usize {
+                for byte in 0..4 {
                     let value = (packed_word >> (8 * byte)) & 0xff;
                     let high = (high_bits >> (8 * byte)) & 0xff;
                     let low_bit = (high >> (2 * chunk)) & 1;
@@ -226,7 +224,7 @@ pub(crate) fn q5_k_neon_shader_dot(weight: &[u8], q8k: &[BlockQ8K]) -> f32 {
 
         for class in 0..4usize {
             let class_sum = lane_sums[class] + lane_sums[class + 4];
-            // The NEON kernel uses a fused multiply-add here, so the shader
+            // The CPU kernel uses a fused multiply-add here, so the shader
             // has to use one too: a separate multiply and add would round
             // twice and drift.
             sums[class] = (class_sum as f32).mul_add(d, sums[class]);
@@ -238,8 +236,8 @@ pub(crate) fn q5_k_neon_shader_dot(weight: &[u8], q8k: &[BlockQ8K]) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{q4_k_neon_shader_dot, q5_k_neon_shader_dot};
-    use crate::ops::quant::{neon_k, quantize_row_q8_k, BlockQ8K};
+    use super::{q4_k_shader_dot, q5_k_shader_dot};
+    use crate::ops::quant::{quantize_row_q8_k, BlockQ8K};
 
     /// A deterministic pseudo-random byte stream: the tests must not depend on
     /// a random-number generator's seed.
@@ -267,44 +265,45 @@ mod tests {
             .collect()
     }
 
-    /// The Q4_K shader arithmetic has to agree with the aarch64 CPU kernel
-    /// bit for bit.
+    /// The Q4_K shader arithmetic has to agree with the shared order bit for
+    /// bit.
     ///
-    /// The CPU kernel is the one `vec_dot_q4k_q8k` dispatches to on aarch64
-    /// (the NEON one), so this is the comparison the aarch64 shader has to
-    /// pass.
+    /// The comparison is against the reference, not against a CPU kernel, so
+    /// the test runs on every architecture: the reference *is* the order, and
+    /// the CPU kernels are checked against it separately.
     #[test]
-    fn q4_k_shader_arithmetic_matches_the_neon_kernel() {
+    fn q4_k_shader_arithmetic_matches_the_shared_order() {
+        use crate::ops::quant::kquant_i32_first::vec_dot_q4k_q8k_i32_first;
         for seed in 1..6u64 {
             let weights = pseudo_random_bytes(seed, 144 * 4);
             let input = activations(seed, 256 * 4);
             let q8k: Vec<BlockQ8K> = quantize_row_q8_k(&input);
-            let expected = unsafe { neon_k::vec_dot_q4k_q8k_neon(&weights, &q8k) };
-            let actual = q4_k_neon_shader_dot(&weights, &q8k);
+            let expected = vec_dot_q4k_q8k_i32_first(&weights, &q8k);
+            let actual = q4_k_shader_dot(&weights, &q8k);
             assert_eq!(
                 actual.to_bits(),
                 expected.to_bits(),
-                "Q4_K shader arithmetic differs from the NEON kernel (seed {seed}): \
-                 shader={actual:e} cpu={expected:e}"
+                "Q4_K shader arithmetic differs from the shared order (seed {seed}): \
+                 shader={actual:e} reference={expected:e}"
             );
         }
     }
 
-    /// The Q5_K shader arithmetic has to agree with the aarch64 CPU kernel
-    /// bit for bit.
+    /// The same for Q5_K.
     #[test]
-    fn q5_k_shader_arithmetic_matches_the_neon_kernel() {
+    fn q5_k_shader_arithmetic_matches_the_shared_order() {
+        use crate::ops::quant::kquant_i32_first::vec_dot_q5k_q8k_i32_first;
         for seed in 1..6u64 {
             let weights = pseudo_random_bytes(seed + 100, 176 * 4);
             let input = activations(seed + 100, 256 * 4);
             let q8k: Vec<BlockQ8K> = quantize_row_q8_k(&input);
-            let expected = unsafe { neon_k::vec_dot_q5k_q8k_neon(&weights, &q8k) };
-            let actual = q5_k_neon_shader_dot(&weights, &q8k);
+            let expected = vec_dot_q5k_q8k_i32_first(&weights, &q8k);
+            let actual = q5_k_shader_dot(&weights, &q8k);
             assert_eq!(
                 actual.to_bits(),
                 expected.to_bits(),
-                "Q5_K shader arithmetic differs from the NEON kernel (seed {seed}): \
-                 shader={actual:e} cpu={expected:e}"
+                "Q5_K shader arithmetic differs from the shared order (seed {seed}): \
+                 shader={actual:e} reference={expected:e}"
             );
         }
     }

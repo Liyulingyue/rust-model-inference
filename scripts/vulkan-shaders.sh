@@ -23,7 +23,6 @@ shader_names=(
     q4_1_matmul
     q4_k_matmul
     q4_k_matmul_tiled_dp4a
-    q4_k_matmul_tiled_dp4a_neon
     q4_k_matmul_cooperative
     q5_0_matmul
     q5_1_matmul
@@ -31,7 +30,6 @@ shader_names=(
     nemotron_moe_reduce
     q5_k_matmul
     q5_k_matmul_tiled_dp4a
-    q5_k_matmul_tiled_dp4a_neon
     q5_k_matmul_cooperative
     q6_k_matmul
     f16_matmul

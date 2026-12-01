@@ -24,8 +24,6 @@ float f16_decode(uint bits) { uint sign = (bits >> 15u) & 1u; int exponent = int
 uint weight_word(uint slot, uint index) { return slot == 0u ? w0.data[index] : (slot == 1u ? w1.data[index] : w2.data[index]); }
 
 shared int input_q8[256];
-shared float main_sums[64];
-shared float minimum_sums[64];
 // The aarch64 CPU kernel (vec_dot_q5k_q8k_neon) keeps one F32 accumulator
 // per position class inside a 32-value group plus a separate correction
 // accumulator. The class sums are integers, so the eight four-value lanes
@@ -45,8 +43,6 @@ void main() {
     uint row = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * 8u + invocation / 8u;
     uint rows = slot == 0u ? pc.rows0 : (slot == 1u ? pc.rows1 : pc.rows2);
     bool valid_row = row < rows;
-    precise float main_sum = 0.0;
-    precise float minimum_sum = 0.0;
     // The aarch64 mode: lane i (i < 4) keeps the F32 accumulator of class i,
     // lane 0 keeps the correction.
     precise float class_acc = 0.0;
@@ -62,6 +58,11 @@ void main() {
             }
         }
         barrier();
+        int partial = 0;
+        int minimum_partial = 0;
+        precise float factor = 0.0;
+        precise float q5_min = 0.0;
+        precise float q8_scale = 0.0;
         if (valid_row) {
             uint base_word = ((row * pc.blocks_per_row + block) * 176u) >> 2u;
             uint h0 = weight_word(slot, base_word);
@@ -69,7 +70,7 @@ void main() {
             uint h2 = weight_word(slot, base_word + 2u);
             uint h3 = weight_word(slot, base_word + 3u);
             precise float q5_scale = f16_decode(h0 & 0xffffu);
-            precise float q5_min = f16_decode(h0 >> 16u);
+            q5_min = f16_decode(h0 >> 16u);
             uint b4 = h1 & 0xffu; uint b5 = (h1 >> 8u) & 0xffu;
             uint b6 = (h1 >> 16u) & 0xffu; uint b7 = (h1 >> 24u) & 0xffu;
             uint b8 = h2 & 0xffu; uint b9 = (h2 >> 8u) & 0xffu;
@@ -90,10 +91,9 @@ void main() {
             group_minimum[5] = int((b13 >> 4u) | ((b9 >> 6u) << 4u));
             group_minimum[6] = int((b14 >> 4u) | ((b10 >> 6u) << 4u));
             group_minimum[7] = int((b15 >> 4u) | ((b11 >> 6u) << 4u));
-            precise float q8_scale = uintBitsToFloat(arena.data[pc.scales_word + token_row * pc.scales_stride + block]);
+            q8_scale = uintBitsToFloat(arena.data[pc.scales_word + token_row * pc.scales_stride + block]);
             // This lane owns the four positions `lane*4 .. lane*4+3` of every
             // group, which is the row kernel's accumulator `lane`.
-            int partial = 0;
             uint qh_word = weight_word(slot, base_word + 4u + lane);
             for (uint p = 0u; p < 4u; ++p) {
                 uint ql_word = weight_word(slot, base_word + 12u + 8u * p + lane);
@@ -123,10 +123,9 @@ void main() {
                     + a6 * int((vo >> 16u) & 0xffu)
                     + a7 * int((vo >> 24u) & 0xffu));
             }
-            precise float factor = q8_scale * q5_scale;
+            factor = q8_scale * q5_scale;
             // The row kernel keeps four minimum accumulators, each covering
             // two groups; lanes 0..3 own them here.
-            int minimum_partial = 0;
             if (lane < 4u) {
                 for (uint group = lane * 2u; group < lane * 2u + 2u; ++group) {
                     int gm = group_minimum[group];
@@ -134,64 +133,49 @@ void main() {
                         minimum_partial += gm * input_q8[group * 32u + i];
                 }
             }
-            if (pc.input_sum_word == 1u) {
-                // The aarch64 mode: the integer lane sums are exchanged
-                // through shared memory so that each class can be formed and
-                // accumulated by one lane.
-                main_parts[invocation] = partial;
-                minimum_parts[invocation] = minimum_partial;
-                barrier();
-                if (lane < 4u && valid_row) {
-                    int class_total = main_parts[row_base + lane] + main_parts[row_base + lane + 4u];
-                    // The CPU kernel uses a fused multiply-add for the main
-                    // term, so the shader has to use one too.
-                    class_acc = fma(float(class_total), factor, class_acc);
-                }
-                if (lane == 0u && valid_row) {
-                    int minimum_dot = 0;
-                    for (uint i = 0u; i < 4u; ++i) minimum_dot += minimum_parts[row_base + i];
-                    // The correction is a plain multiplication and a plain
-                    // addition on the CPU side, so it must not be fused.
-                    precise float minimum_factor = -q5_min * q8_scale;
-                    precise float minimum_term = minimum_factor * float(minimum_dot);
-                    correction_acc = correction_acc + minimum_term;
-                }
-                barrier();
-            } else {
-                main_sum = fma(factor, float(partial), main_sum);
-                if (lane < 4u) {
-                    precise float minimum_factor = -q5_min * q8_scale;
-                    minimum_sum = fma(minimum_factor, float(minimum_partial), minimum_sum);
-                }
-            }
+        }
+        // The shared order (see `src/ops/quant/kquant_i32_first.rs`): the
+        // CPU kernel keeps four F32 accumulators -- one per position class
+        // inside a 32-value group -- plus a separate correction accumulator.
+        // The integer lane sums are exchanged through shared memory so that
+        // each class can be formed and accumulated by one lane. Every
+        // architecture's CPU kernel does this, so the shader has one form and
+        // no architecture switch.
+        //
+        // The exchange and the barrier that follows it are **outside** the
+        // `valid_row` branch: a barrier in non-uniform control flow is
+        // undefined, and an invocation that skips it would leave the slots it
+        // owns unwritten, so the class sums would read whatever the previous
+        // super-block left there. An invocation with no row of its own
+        // contributes zero and its slot is written with zero.
+        main_parts[invocation] = valid_row ? partial : 0;
+        minimum_parts[invocation] = valid_row ? minimum_partial : 0;
+        barrier();
+        if (lane < 4u && valid_row) {
+            int class_total = main_parts[row_base + lane] + main_parts[row_base + lane + 4u];
+            // The CPU kernel uses a fused multiply-add for the main
+            // term, so the shader has to use one too.
+            class_acc = fma(float(class_total), factor, class_acc);
+        }
+        if (lane == 0u && valid_row) {
+            int minimum_dot = 0;
+            for (uint i = 0u; i < 4u; ++i) minimum_dot += minimum_parts[row_base + i];
+            // The correction is a plain multiplication and a plain
+            // addition on the CPU side, so it must not be fused.
+            precise float minimum_factor = -q5_min * q8_scale;
+            precise float minimum_term = minimum_factor * float(minimum_dot);
+            correction_acc = correction_acc + minimum_term;
         }
         barrier();
     }
-    main_sums[invocation] = main_sum;
-    minimum_sums[invocation] = minimum_sum;
-    if (pc.input_sum_word == 1u) {
-        if (lane < 4u) class_sums[row_base + lane] = class_acc;
-        if (lane == 0u) corrections[row_base] = correction_acc;
-    }
+    if (lane < 4u) class_sums[row_base + lane] = class_acc;
+    if (lane == 0u) corrections[row_base] = correction_acc;
     barrier();
     if (lane != 0u || !valid_row) return;
-    precise float sum;
-    if (pc.input_sum_word == 1u) {
-        // The pairwise tree `vaddvq_f32` performs over the four classes.
-        precise float s01 = class_sums[row_base] + class_sums[row_base + 1u];
-        precise float s23 = class_sums[row_base + 2u] + class_sums[row_base + 3u];
-        sum = corrections[row_base] + (s01 + s23);
-    } else {
-        precise float main01 = (main_sums[row_base] + main_sums[row_base + 4u])
-            + (main_sums[row_base + 1u] + main_sums[row_base + 5u]);
-        precise float main23 = (main_sums[row_base + 2u] + main_sums[row_base + 6u])
-            + (main_sums[row_base + 3u] + main_sums[row_base + 7u]);
-        precise float main_total = main01 + main23;
-        precise float minimum02 = minimum_sums[row_base] + minimum_sums[row_base + 2u];
-        precise float minimum13 = minimum_sums[row_base + 1u] + minimum_sums[row_base + 3u];
-        precise float minimum_total = minimum02 + minimum13;
-        sum = main_total + minimum_total;
-    }
+    // The pairwise tree `vaddvq_f32` performs over the four classes.
+    precise float s01 = class_sums[row_base] + class_sums[row_base + 1u];
+    precise float s23 = class_sums[row_base + 2u] + class_sums[row_base + 3u];
+    precise float sum = corrections[row_base] + (s01 + s23);
     uint output_word = slot == 0u ? pc.output0_word : (slot == 1u ? pc.output1_word : pc.output2_word);
     uint output_stride = slot == 0u ? pc.output0_stride : (slot == 1u ? pc.output1_stride : pc.output2_stride);
     arena.data[output_word + token_row * output_stride + row] = floatBitsToUint(sum);
