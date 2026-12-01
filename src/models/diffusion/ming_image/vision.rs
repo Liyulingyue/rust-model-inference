@@ -7,10 +7,10 @@ use crate::models::diffusion::common::require_finite;
 use crate::models::gemma4::vision::resize_bicubic_pillow;
 use crate::ops::kernel::{PreparedRows, QuantizedTensor, Weight};
 use crate::ops::nn::{load_float_values, rms_norm_rows, Linear};
+use crate::ops::rope::neox::rope_neox_apply_coefficients;
 use crate::ops::{
     attention_value_reduce, bf16_round_inplace, bf16_to_f32, dot_f32, f32_to_bf16,
-    gelu_erf_inplace, rope_neox_inplace_with_table, silu_inplace, softmax_inplace, sum_sq_f32,
-    vec_add_into, vec_mul_inplace,
+    gelu_erf_inplace, silu_inplace, softmax_inplace, sum_sq_f32, vec_add_into, vec_mul_inplace,
 };
 use image::DynamicImage;
 
@@ -162,9 +162,7 @@ impl<'a> Block<'a> {
         let normalized = normalize(hidden, &self.norm1)?;
         let [mut qkv] = project_bf16(pool, scratch, [&self.qkv], &normalized)?;
         for (row, rope) in qkv.chunks_exact_mut(QKV_WIDTH).zip(rotary) {
-            let qk = &mut row[..2 * HIDDEN];
-            rope_neox_inplace_with_table(qk, HEAD_DIM, &rope.cos, &rope.sin);
-            bf16_round_inplace(qk);
+            rope.apply(&mut row[..2 * HIDDEN]);
         }
         let attention = eager_attention(pool, &qkv, windows);
         drop(qkv);
@@ -286,6 +284,13 @@ fn eager_attention(pool: &ComputePool, qkv: &[f32], windows: &[usize]) -> Vec<f3
 struct Rope {
     cos: [f32; HEAD_DIM / 2],
     sin: [f32; HEAD_DIM / 2],
+}
+
+impl Rope {
+    fn apply(&self, qk: &mut [f32]) {
+        rope_neox_apply_coefficients(qk, HEAD_DIM, &self.cos, &self.sin);
+        bf16_round_inplace(qk);
+    }
 }
 
 struct Patches {
@@ -440,6 +445,22 @@ mod tests {
         );
         assert_eq!(patches.values[16 * PATCH_WIDTH], -1.734375);
         assert_eq!(patches.values[64 * PATCH_WIDTH], 0.64453125);
+    }
+
+    #[test]
+    fn vision_rotary_casts_after_rotation() {
+        let coeff = std::f32::consts::FRAC_1_SQRT_2;
+        let rope = Rope {
+            cos: [coeff; HEAD_DIM / 2],
+            sin: [coeff; HEAD_DIM / 2],
+        };
+        let mut head = [0.0; HEAD_DIM];
+        head[0] = 1.0;
+        head[HEAD_DIM / 2] = 1.0078125;
+        rope.apply(&mut head);
+        // PyTorch rotates in F32 and casts the result to BF16.
+        assert!((head[0] - (-0.0055236816)).abs() < 0.0002, "{}", head[0]);
+        assert!((head[HEAD_DIM / 2] - 1.421875).abs() < 0.004);
     }
 
     #[test]
