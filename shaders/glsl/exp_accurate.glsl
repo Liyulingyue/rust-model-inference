@@ -22,7 +22,12 @@ float exp_accurate(float x) {
     precise float first = fma(-n, uintBitsToFloat(0x3f317200u), x);
     precise float reduced = fma(-n, uintBitsToFloat(0x35bfbe8eu), first);
     precise float reduced_error = fma(-n, uintBitsToFloat(0x35bfbe8eu), first - reduced);
+#ifdef EXP_ACCURATE_ORDER_12
+    // Keep the low ln(2) term outside the fused chain so RADV retains it.
+    reduced_error -= n * uintBitsToFloat(0x29779abdu);
+#else
     reduced_error = fma(-n, uintBitsToFloat(0x29779abdu), reduced_error);
+#endif
     uint exponent = floatBitsToUint(z) << 23u;
     precise float scale = uintBitsToFloat(exponent + floatBitsToUint(1.0));
     // Keep the low terms until F32 rounding: a one-ULP exp error can cross an F16 probability tie.

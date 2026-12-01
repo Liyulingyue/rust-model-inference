@@ -759,5 +759,25 @@
     },
     "scope": "Overlapping CLI/HTTP validation jobs, including model setup. Times measure the individual requests under load. Independent same-GGUF numerical references cover Talker and Flow/HiFT separately.",
     "evidence": "precision-results.json: vulkan_packed_flow_retest; entrypoint-results.json: q4_0_serial_speech_packed_flow_retest"
+  },
+  "radv_32519_speech": {
+    "host": "AMD EPYC 9334 / RADV NAVI31, Mesa 25.2.8",
+    "profile": "release-fast, vulkan and parity-trace, LTO and debug info disabled",
+    "source_commit": "511e6d6fbf3ff1e680df4011b4544442451dc7a4",
+    "wall_seconds": {
+      "Q8_0": {
+        "cpu": 101.718,
+        "vulkan": 73.2,
+        "auto": 61.621,
+        "vulkan-repeat": 52.922
+      },
+      "F32": {
+        "cpu": 197.205,
+        "vulkan": 90.591,
+        "auto": 102.289
+      }
+    },
+    "scope": "CLI including model setup on a shared host. Measured F32 device waveforms exceeded the numerical gate on this build.",
+    "evidence": "vulkan-repair-results.json: radv_32519"
   }
 }

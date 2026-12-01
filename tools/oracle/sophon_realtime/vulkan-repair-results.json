@@ -1661,5 +1661,318 @@
       "cosine": 0.9999456937817942,
       "pass": false
     }
+  },
+  "radv_32519": {
+    "source_commit": "511e6d6fbf3ff1e680df4011b4544442451dc7a4",
+    "cli_sha256": "41239005569b3b49ce1b77de0bd66b9ab569731fa205b80274a236f818b845c1",
+    "host": "AMD EPYC 9334 / RADV NAVI31, Mesa 25.2.8",
+    "profile": "release-fast, vulkan and parity-trace, LTO and debug info disabled",
+    "port": 32519,
+    "download": {
+      "revision": "990d6a74bbf15c1765a6f7736fa839f423fd5b59",
+      "verified_files": 57,
+      "verified_bytes": 40332620227,
+      "remote_receipt_sha256": "08c299bb9e518d5520cf63c0c0c7126773992df94c3dbb7fc428ea10e9d7a4e5"
+    },
+    "request": {
+      "text": "你好。",
+      "voice": "brand_zh",
+      "seed": 0,
+      "temperature": 0,
+      "max_tokens": 18,
+      "threads": 4,
+      "speech_tokens": 18,
+      "samples": 17280,
+      "terminated": false
+    },
+    "weights": {
+      "Q8_0": {
+        "talker-Q8_0.gguf": "ec1ffbe7487febf1d28643742624f86d07dac3f45f4f13dd139a15a551e0800b",
+        "flow-Q8_0.gguf": "6e49d60b551f22b4ef9de8115e25cf1963f6e73929b34f23ba4f5774ec79b113",
+        "hift-Q8_0.gguf": "a099dc36e05cb27ec7dfdd0c1639de0205ae9807e3f9deef9c5e1a37f40b3ee3",
+        "code2wav-Q8_0.gguf": "087552e26a30a00f3f86f9c983c8acda653231c45ff46b02070b405eb31d7e90"
+      },
+      "F32": {
+        "talker-F32.gguf": "80a0fa26620fab97caa2364e0d54b1742d0d60949ff709553c57d22c9d30b902",
+        "flow-F32.gguf": "affddddc464b0c8762d1e6ca8dbfb1edddf901a02b504f3c8ebbbd9fcf7fe819",
+        "hift-F32.gguf": "4f2c4c31db22e3f3c6db972038897351e1ceb38522b4a18d5b5e5da1277fb784",
+        "code2wav-F32.gguf": "0739a5db05b8ade997aec8388442eb53ef53608b92cba5b060035ea1199e2a96"
+      }
+    },
+    "waveform_gate": {
+      "max_relative_rmse": 0.01,
+      "min_cosine": 0.9999,
+      "max_absolute_error": 0.01
+    },
+    "cli": {
+      "Q8_0": [
+        {
+          "policy": "cpu",
+          "wall_seconds": 101.718,
+          "sha256": "ab83bd539f870f185f17e9a55ea3b07d6a7ba0bb6e7fe80524bba5942b4f84c3",
+          "device_component_events": 0,
+          "samples": 17280
+        },
+        {
+          "policy": "vulkan",
+          "wall_seconds": 73.2,
+          "sha256": "3bb5c23ca2d7dd6e278dcbcb4c42ecdc193823d45ff61d9689aa00cdd1010770",
+          "device_component_events": 824,
+          "samples": 17280,
+          "cpu_pcm16": {
+            "max_abs": 0.002044677734375,
+            "rmse": 0.0001908811785080137,
+            "relative_rmse": 0.006428256290564255,
+            "cosine": 0.999979339834299,
+            "pass": true
+          },
+          "same_talker_ids": true,
+          "float_checkpoints_relative_rmse": {
+            "sophon.flow.mu": 0.0,
+            "sophon.flow.cond": 0.0,
+            "sophon.flow.velocity.0": 3.7103465899639436e-06,
+            "sophon.flow.mel": 1.481324561728371e-05,
+            "sophon.hift.f0": 0.00011812847385339004,
+            "sophon.hift.stage.0": 0.0021710397206924823,
+            "sophon.hift.stage.1": 0.0039139084749816025,
+            "sophon.hift.waveform": 0.006423861726695905
+          }
+        },
+        {
+          "policy": "auto",
+          "wall_seconds": 61.621,
+          "sha256": "3bb5c23ca2d7dd6e278dcbcb4c42ecdc193823d45ff61d9689aa00cdd1010770",
+          "device_component_events": 824,
+          "samples": 17280,
+          "cpu_pcm16": {
+            "max_abs": 0.002044677734375,
+            "rmse": 0.0001908811785080137,
+            "relative_rmse": 0.006428256290564255,
+            "cosine": 0.999979339834299,
+            "pass": true
+          },
+          "same_talker_ids": true,
+          "float_checkpoints_relative_rmse": {
+            "sophon.flow.mu": 0.0,
+            "sophon.flow.cond": 0.0,
+            "sophon.flow.velocity.0": 3.7103465899639436e-06,
+            "sophon.flow.mel": 1.481324561728371e-05,
+            "sophon.hift.f0": 0.00011812847385339004,
+            "sophon.hift.stage.0": 0.0021710397206924823,
+            "sophon.hift.stage.1": 0.0039139084749816025,
+            "sophon.hift.waveform": 0.006423861726695905
+          }
+        },
+        {
+          "policy": "vulkan-repeat",
+          "wall_seconds": 52.922,
+          "sha256": "3bb5c23ca2d7dd6e278dcbcb4c42ecdc193823d45ff61d9689aa00cdd1010770",
+          "device_component_events": 824,
+          "samples": 17280,
+          "cpu_pcm16": {
+            "max_abs": 0.002044677734375,
+            "rmse": 0.0001908811785080137,
+            "relative_rmse": 0.006428256290564255,
+            "cosine": 0.999979339834299,
+            "pass": true
+          },
+          "same_talker_ids": true,
+          "float_checkpoints_relative_rmse": {
+            "sophon.flow.mu": 0.0,
+            "sophon.flow.cond": 0.0,
+            "sophon.flow.velocity.0": 3.7103465899639436e-06,
+            "sophon.flow.mel": 1.481324561728371e-05,
+            "sophon.hift.f0": 0.00011812847385339004,
+            "sophon.hift.stage.0": 0.0021710397206924823,
+            "sophon.hift.stage.1": 0.0039139084749816025,
+            "sophon.hift.waveform": 0.006423861726695905
+          }
+        }
+      ],
+      "F32": [
+        {
+          "policy": "cpu",
+          "wall_seconds": 197.205,
+          "sha256": "b6d54c679193c764ba9860d9d7af62f7942d6f16347ceb041a82efe2ca1f9773",
+          "device_component_events": 0,
+          "samples": 17280
+        },
+        {
+          "policy": "vulkan",
+          "wall_seconds": 90.591,
+          "sha256": "3a9fbb56f92c4f82beaf915cba879753dfc72080492284cffa21f71824585bb5",
+          "device_component_events": 824,
+          "samples": 17280,
+          "cpu_pcm16": {
+            "max_abs": 0.10870361328125,
+            "rmse": 0.011150599820632084,
+            "relative_rmse": 0.37565616751450664,
+            "cosine": 0.9294682859428661,
+            "pass": false
+          },
+          "same_talker_ids": true,
+          "float_checkpoints_relative_rmse": {
+            "sophon.flow.mu": 0.0,
+            "sophon.flow.cond": 0.0,
+            "sophon.flow.velocity.0": 6.412994603774358e-06,
+            "sophon.flow.mel": 2.734985908984076e-05,
+            "sophon.hift.f0": 9.817911941785991e-06,
+            "sophon.hift.stage.0": 0.00745013035842621,
+            "sophon.hift.stage.1": 0.11876576836680323,
+            "sophon.hift.waveform": 0.37568745054109315
+          }
+        },
+        {
+          "policy": "auto",
+          "wall_seconds": 102.289,
+          "sha256": "3a9fbb56f92c4f82beaf915cba879753dfc72080492284cffa21f71824585bb5",
+          "device_component_events": 824,
+          "samples": 17280,
+          "cpu_pcm16": {
+            "max_abs": 0.10870361328125,
+            "rmse": 0.011150599820632084,
+            "relative_rmse": 0.37565616751450664,
+            "cosine": 0.9294682859428661,
+            "pass": false
+          },
+          "same_talker_ids": true,
+          "float_checkpoints_relative_rmse": {
+            "sophon.flow.mu": 0.0,
+            "sophon.flow.cond": 0.0,
+            "sophon.flow.velocity.0": 6.412994603774358e-06,
+            "sophon.flow.mel": 2.734985908984076e-05,
+            "sophon.hift.f0": 9.817911941785991e-06,
+            "sophon.hift.stage.0": 0.00745013035842621,
+            "sophon.hift.stage.1": 0.11876576836680323,
+            "sophon.hift.waveform": 0.37568745054109315
+          }
+        }
+      ]
+    },
+    "q8_0_http_cpu": {
+      "device_projections": 0,
+      "samples": 17280,
+      "requests": {
+        "wav": {
+          "status": 200,
+          "wall_seconds": 145.3303294110001,
+          "cli_pcm16": {
+            "max_abs": 0.0,
+            "rmse": 0.0,
+            "relative_rmse": 0.0,
+            "cosine": 1.0000000000000002,
+            "gate": {
+              "maximum_relative_rmse": 0.01,
+              "minimum_cosine": 0.9999,
+              "maximum_absolute_error": 0.01
+            },
+            "pass": true
+          }
+        },
+        "pcm": {
+          "status": 200,
+          "wall_seconds": 130.99363995400017,
+          "cli_pcm16": {
+            "max_abs": 0.0,
+            "rmse": 0.0,
+            "relative_rmse": 0.0,
+            "cosine": 1.0000000000000002,
+            "gate": {
+              "maximum_relative_rmse": 0.01,
+              "minimum_cosine": 0.9999,
+              "maximum_absolute_error": 0.01
+            },
+            "pass": true
+          }
+        },
+        "sse": {
+          "status": 200,
+          "wall_seconds": 243.1150693239997,
+          "chunks": 2,
+          "speech_tokens": 18,
+          "samples": 17280,
+          "terminated": false,
+          "cancelled": false
+        }
+      },
+      "pass": true,
+      "format": "Q8_0",
+      "policy": "cpu"
+    },
+    "f32_same_input": {
+      "identical_mel_and_excitation_waveform_relative_rmse": 4.062605687992386e-06,
+      "identical_spectrum_relative_rmse": 9.526706674968491e-07
+    },
+    "f32_attention_midpoint": {
+      "input": -1.0149801969528198,
+      "old_radv_exponential": 0.3624095916748047,
+      "f64_reference_rounded_to_f32": 0.3624096214771271,
+      "old_radv_attention_value": 0.5965932607650757,
+      "corrected_radv_attention_value": 0.8465932607650757,
+      "corrected_radv_exponential": 0.3624096214771271,
+      "sophon_audio_shader_sha256": "17042ac3a1d9c95cec89b399e732f8d04b7ac6fd2732af8126e140b984477dc3",
+      "correction": "A separate multiply and subtract retain the low ln(2) term in the order-12 exponential."
+    },
+    "moltenvk_after_exponential_fix": {
+      "host": "Apple M3 Max / MoltenVK",
+      "profile": "release-fast, vulkan and parity-trace",
+      "binary_sha256": {
+        "rust-model-inference": "07b41204a6c226fc8e88a14828b9cc93cdf4eb01b9e16282400f50e4d09e0d6b",
+        "rust-model-server": "9230fbb3c8473ed3050dc50f049d5aeb0b7daf0a494255fa5b88bc3be931d315"
+      },
+      "test_binary_sha256": "909f79aead268d47b0199d545c39c634dc65fb204359a45c14af3904ad91472c",
+      "weights_sha256": {
+        "talker-F32.gguf": "80a0fa26620fab97caa2364e0d54b1742d0d60949ff709553c57d22c9d30b902",
+        "code2wav-F32.gguf": "2a874a5f80e69e86756bfa21e7bd646f71a6050cc827287f63a0e45aee436102",
+        "talker-Q4_1.gguf": "db9182d28e8f7aaf78e5822171a3e0bf6a7a464b5aa44a9c4a967d5b81ed0f73",
+        "code2wav-Q4_1.gguf": "bb5c57d06c9703d4ac4ca4142ad27e0c049d2abe3da8e154154c55804adfa780"
+      },
+      "cli": {
+        "F32": {
+          "pcm16": {
+            "max_abs": 3.0517578125e-05,
+            "rmse": 1.373447990080062e-06,
+            "relative_rmse": 4.6249148763655715e-05,
+            "cosine": 0.9999999989305114,
+            "gate": {
+              "maximum_relative_rmse": 0.01,
+              "minimum_cosine": 0.9999,
+              "maximum_absolute_error": 0.01
+            },
+            "pass": true
+          },
+          "device_projections": 639,
+          "token_ids": 19
+        },
+        "Q4_1": {
+          "pcm16": {
+            "max_abs": 3.0517578125e-05,
+            "rmse": 1.5915750592989253e-06,
+            "relative_rmse": 3.110462455868823e-05,
+            "cosine": 0.9999999995162523,
+            "gate": {
+              "maximum_relative_rmse": 0.01,
+              "minimum_cosine": 0.9999,
+              "maximum_absolute_error": 0.01
+            },
+            "pass": true
+          },
+          "device_projections": 639,
+          "token_ids": 19
+        }
+      },
+      "focused_tests": {
+        "passed": 6,
+        "failed": 0
+      },
+      "full_library": {
+        "passed": 2071,
+        "failed": 9,
+        "ignored": 310,
+        "same_failed_names_as_previous_head": true
+      }
+    },
+    "pending": "On port 32519 the final F32 shader replay and the Thinker results are uncollected after SSH began returning Connection refused.",
+    "local_receipts": "target/sophon-32519/receipts"
   }
 }

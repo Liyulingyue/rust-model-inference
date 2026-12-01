@@ -112,7 +112,7 @@ F16 Flow 显式保留 F32 激活/累加，修复了先前最后一步 velocity r
 
 M3 Max 上，Q4_0 thinker 保留打包权重并使用 F32 激活，CPU、Auto 和严格 Vulkan 的 F16 KV 文本测试各通过 8 步独立参考。K 格式与 Q4_1 Talker 的打包投影也保留 F32 激活，九种语音权重在三种计算策略下通过短样例的 CPU／设备波形比较。K 格式与 Q4_1 通过 CLI 和 HTTP WAV、PCM、SSE。Q4_1 在三种策略下各通过独立参考的 19 步 logits 和 greedy ID，设备波形 rRMSE 为 `0.000418`，低于 `0.01` 门槛。[Q4_1 复测](../../tools/oracle/sophon_realtime/validation.md#2026-12-01-q4_1-talker-and-connected-waveform-retest)
 
-RADV 的历史 Q8_0 Auto 与两次严格 Vulkan 输出同一 WAV，和 CPU 对比的 rRMSE 为 `0.010422`，高于 `0.01` 门槛。新 shader 的 RADV 结果待复测。[RADV 实机记录](../../tools/oracle/sophon_realtime/validation.md#2026-12-01-radv-q8_0-repeatability-on-port-32844)
+RADV 32519 上，Q8_0 短语音的 Auto 与两次严格 Vulkan 输出同一 WAV，和 CPU 对比的 rRMSE 为 `0.006428`，低于 `0.01` 门槛。CPU WAV 与旧机完全相同，旧设备记录的 rRMSE 为 `0.010422`。合入上游后的 F32 构建设备波形超差，修正后的 shader 已通过设备最小复现，正式波形待复测。[RADV 实机记录](../../tools/oracle/sophon_realtime/validation.md#2026-12-01-radv-speech-on-port-32519)
 
 音频编码器和 projector 的 F16 与打包投影保留 F32 激活。在同一短音频输入上，九档 GGUF 各跑 CPU、Auto 和严格 Vulkan，共 27 组通过 mel、encoder 和 projector 的原数值门槛。Auto 和严格 Vulkan 每组执行 246 次设备投影。[音频验证](../../tools/oracle/sophon_realtime/audio-results.json)
 
@@ -122,4 +122,4 @@ Q4_0 thinker 配 F16 KV 和 lossless F32 视觉组件的图像聊天已通过 CP
 
 串行语音转语音可用 `--tts-model`、`--tts-mmproj` 和 `--voice` 指定组件与声音。M3 Max 上的 Q4_0 组件配 F16 Thinker KV，通过 CPU、Auto 和严格 Vulkan 的 CLI、HTTP WAV 和 SSE 短样例。Auto 和严格 Vulkan 对 CPU 的波形 rRMSE 分别为批量 `5.22e-5`、流式 `0.00380`。该构建使用 Q8 激活，4 步 Talker logits 超出同文件容差，15 步 greedy ID 一致。[串行语音转语音实测](../../tools/oracle/sophon_realtime/validation.md#2026-12-01-q4_0-serial-speech-entrypoints)
 
-Q4_0 Talker 现在使用 F32 激活。Flow 的打包 Vulkan 投影保留累加残差。在 M3 Max 上，Q4_0 串行样例通过三种策略的 CLI、HTTP WAV 和 SSE，返回 10,560 个采样点。CPU Talker 通过 13 步独立参考，设备对 CPU 的 PCM16 rRMSE 为批量 `4.43e-5`、流式 `3.14e-5`，低于原 `0.01` 门槛。32844 的 RADV 实机验收待复测。[投影修复和语音复测](../../tools/oracle/sophon_realtime/validation.md#2026-12-01-packed-vulkan-flow-projections)
+Q4_0 Talker 现在使用 F32 激活。Flow 的打包 Vulkan 投影保留累加残差。在 M3 Max 上，Q4_0 串行样例通过三种策略的 CLI、HTTP WAV 和 SSE，返回 10,560 个采样点。CPU Talker 通过 13 步独立参考，设备对 CPU 的 PCM16 rRMSE 为批量 `4.43e-5`、流式 `3.14e-5`，低于原 `0.01` 门槛。[投影修复和语音复测](../../tools/oracle/sophon_realtime/validation.md#2026-12-01-packed-vulkan-flow-projections)
