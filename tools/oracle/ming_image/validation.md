@@ -408,6 +408,13 @@ one-step, seed-42 reference edit. Relative RMSE was `0.00142537` for the
 input reference pixels, `0.00213175` for the VAE encoder mean, and
 `0.0889968` for the final latent.
 
+The edit preprocessor now also applies the official BF16 input cast before
+the VAE encoder. The Pillow and PyTorch fixture checked four RGBA channels
+against a maximum absolute error of `1e-6`. The previous code produced
+`0.003921628` for a resized alpha value of 128, compared with the official
+`0.003936768`. The fixture passed after the cast. The end-to-end edit
+metrics above are from the earlier revision.
+
 The macOS `release-fast` library suite passed 1,924 tests at `c6ac6d0`
 and 1,904 at base `d700e2e`, with zero failures in either run. The new
 vision rotation fixture failed before the fix and passed afterward. The

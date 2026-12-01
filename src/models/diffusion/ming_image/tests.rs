@@ -73,14 +73,25 @@ fn rgba_quantization_keeps_alpha_and_rounds_ties_even() {
 }
 
 #[test]
-fn reference_resize_matches_pillow_alpha_compositing() {
+fn reference_resize_matches_pillow_and_bf16_input() {
     let pixels = RgbaImage::from_raw(2, 1, vec![255, 0, 0, 0, 0, 0, 255, 255]).unwrap();
     let image = DynamicImage::ImageRgba8(pixels);
     let resized = resize_reference(&image, [1, 3]);
     assert_eq!(&resized[..3], &[-1.0; 3]);
     assert_eq!(&resized[6..9], &[-1.0, 1.0, 1.0]);
-    assert_eq!(&resized[9..], &[-1.0, (128.0 / 255.0 - 0.5) * 2.0, 1.0]);
+    assert!((resized[10] - 0.003_936_767_6).abs() <= 1e-6);
+    assert_eq!([resized[9], resized[11]], [-1.0, 1.0]);
     assert_eq!(resize_reference(&image, [1, 2])[0], 1.0);
+
+    let image = DynamicImage::ImageRgba8(RgbaImage::from_pixel(
+        1,
+        1,
+        image::Rgba([64, 191, 250, 128]),
+    ));
+    let expected = [-0.498_046_88, 0.498_046_88, 0.960_937_5, 0.003_936_767_6];
+    for (got, want) in resize_reference(&image, [1, 1]).iter().zip(expected) {
+        assert!((got - want).abs() <= 1e-6);
+    }
 }
 
 #[cfg(feature = "parity-trace")]

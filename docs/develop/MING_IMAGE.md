@@ -26,7 +26,8 @@ target/release-fast/rust-model-inference \
 Generation defaults to 2048 × 2048, 12 steps, CFG 1 and seed 42. Pass both
 `--width` and `--height` for a requested output size. `--resolution` picks a
 square working size of 1024 or 2048. An edit uses the 1024-level bucket closest
-to the reference aspect ratio. `--cfg` above 1 applies zero-conditioned
+to the reference aspect ratio and rounds normalized reference pixels to
+BF16 before VAE encoding. `--cfg` above 1 applies zero-conditioned
 guidance, as in the official pipeline.
 
 `--compute cpu` uses SIMD and the host thread pool. `--compute auto` may move

@@ -13,6 +13,7 @@ use crate::compute::ComputePolicy;
 use crate::core::thread_pool::ComputePool;
 use crate::models::diffusion::common::require_finite;
 use crate::models::diffusion::z_image::dit::TorchMt19937;
+use crate::ops::bf16_round_inplace;
 use image::{imageops::FilterType, DynamicImage, RgbaImage};
 use std::path::Path;
 use std::sync::Arc;
@@ -378,6 +379,8 @@ fn resize_reference(image: &DynamicImage, [height, width]: [usize; 2]) -> Vec<f3
                 .map(|pixel| (f32::from(pixel[channel]) / 255.0 - 0.5) * 2.0),
         );
     }
+    // The official BF16 entry point casts normalized reference pixels before VAE encoding.
+    bf16_round_inplace(&mut planar);
     planar
 }
 
