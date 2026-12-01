@@ -1330,5 +1330,20 @@
       "auto": 50.093,
       "vulkan": 57.812
     }
+  },
+  "radv_31664_matching_q4_k_audio": {
+    "threads": 4,
+    "cli_chat_wall_seconds": {
+      "cpu": 37.437,
+      "auto": 20.392797089998567,
+      "vulkan": 30.709997762000057
+    },
+    "http_chat_wall_seconds": {
+      "cpu": 32.95257487100025,
+      "auto": 14.852222381001411,
+      "vulkan": 16.182300112999656
+    },
+    "independent_cpu_thinker_forward_seconds": 209.72338488199966,
+    "note": "CLI includes process startup. The matching same-GGUF oracle recomputes the full prefix for both prediction rows and its time excludes the audio encoder. Other jobs shared the host. See audio-results.json for model and binary identities."
   }
 }

@@ -1294,5 +1294,574 @@
       "BF16": 1
     },
     "runtime_evidence": "entrypoint-results.json: radv_36206_audio"
+  },
+  "radv_31664_matching_q4_k_audio": {
+    "source_commit": "88818187b5e38f38de78f3aabea392ceeb0ab3fc",
+    "host": {
+      "cpu": "AMD EPYC 9334",
+      "device": "RADV NAVI31",
+      "driver": "Mesa 25.2.8-0ubuntu0.24.04.5"
+    },
+    "profile": "release-fast, vulkan + parity-trace, LTO and debug info disabled",
+    "threads": 4,
+    "kv": "f16",
+    "gguf_bytes": {
+      "thinker-Q4_K.gguf": 18448424064,
+      "audio-Q4_K.gguf": 526348096
+    },
+    "recorded_at": "2026-12-01T19:03:54Z",
+    "runtime_sha256": {
+      "rust-model-inference": "cf5d5a1009115ff3a7bf878cc33024f428d9177d76707ce9c987a67d50f25183",
+      "rust-model-server": "3e70f9758e324dad58925d6d31d4836d363af7d862c4706b462426abccf41276"
+    },
+    "gguf_sha256": {
+      "thinker-Q4_K.gguf": "0af317c6b64157561864e98eca692f0154b4f6450473349b89ddf8099f7440f5",
+      "audio-Q4_K.gguf": "6464b6e711705559b284166f7133354c5225b7cceac7ce51f73d5fdf7a39ce84"
+    },
+    "input_sha256": "2616a355f60ccffd83a4da189e6c74876b401def54974a76d2a49b23dd9f9ae3",
+    "jobs": {
+      "convert": 0,
+      "cpu-reference": 0,
+      "cpu-public": 0,
+      "device-public": 0,
+      "device-contract": 0,
+      "device-numerical": 0
+    },
+    "entrypoints": {
+      "cpu": {
+        "mode": "cpu",
+        "chat": {
+          "text": "你好",
+          "token_ids": [
+            108386
+          ]
+        },
+        "scores": {
+          "single": {
+            "choice": "A",
+            "probabilities": {
+              "A": 0.9947813153266907,
+              "B": 0.00521867023780942
+            },
+            "cli_http_max_abs": 0.0
+          },
+          "grouped": {
+            "choice": "A",
+            "probabilities": {
+              "A": 0.9978055357933044,
+              "B": 0.0021944958716630936
+            },
+            "cli_http_max_abs": 0.0
+          }
+        },
+        "traces": {
+          "grouped": {
+            "resident_decoder": 0,
+            "sophon_projection": 0,
+            "cpu_replay": false
+          },
+          "server": {
+            "resident_decoder": 0,
+            "sophon_projection": 0,
+            "cpu_replay": false
+          },
+          "single": {
+            "resident_decoder": 0,
+            "sophon_projection": 0,
+            "cpu_replay": false
+          }
+        },
+        "wall_seconds": {
+          "cli_single": 100.64650957400045,
+          "cli_grouped": 90.71662360199844,
+          "http_chat": 32.95257487100025,
+          "http_sse": 36.170413293999445,
+          "http_single": 96.43950898999901,
+          "http_grouped": 112.89285948100041,
+          "cli_chat": 37.437
+        },
+        "pass": true
+      },
+      "auto": {
+        "mode": "auto",
+        "chat": {
+          "text": "你好",
+          "token_ids": [
+            108386
+          ]
+        },
+        "scores": {
+          "single": {
+            "choice": "A",
+            "probabilities": {
+              "A": 0.9947779178619385,
+              "B": 0.005222127307206392
+            },
+            "cli_http_max_abs": 0.0
+          },
+          "grouped": {
+            "choice": "A",
+            "probabilities": {
+              "A": 0.9978036284446716,
+              "B": 0.0021964181214571
+            },
+            "cli_http_max_abs": 0.0
+          }
+        },
+        "traces": {
+          "chat": {
+            "resident_decoder": 2,
+            "sophon_projection": 178,
+            "cpu_replay": false
+          },
+          "grouped": {
+            "resident_decoder": 2,
+            "sophon_projection": 178,
+            "cpu_replay": false
+          },
+          "server": {
+            "resident_decoder": 8,
+            "sophon_projection": 534,
+            "cpu_replay": false
+          },
+          "single": {
+            "resident_decoder": 2,
+            "sophon_projection": 178,
+            "cpu_replay": false
+          }
+        },
+        "wall_seconds": {
+          "cli_chat": 20.392797089998567,
+          "cli_single": 27.420234211000206,
+          "cli_grouped": 27.04217331700056,
+          "http_chat": 14.852222381001411,
+          "http_sse": 13.311446849998902,
+          "http_single": 23.222183825000684,
+          "http_grouped": 20.36751865899896
+        },
+        "pass": true
+      },
+      "vulkan": {
+        "mode": "vulkan",
+        "chat": {
+          "text": "你好",
+          "token_ids": [
+            108386
+          ]
+        },
+        "scores": {
+          "single": {
+            "choice": "A",
+            "probabilities": {
+              "A": 0.9947779178619385,
+              "B": 0.005222127307206392
+            },
+            "cli_http_max_abs": 0.0
+          },
+          "grouped": {
+            "choice": "A",
+            "probabilities": {
+              "A": 0.9978036284446716,
+              "B": 0.0021964181214571
+            },
+            "cli_http_max_abs": 0.0
+          }
+        },
+        "traces": {
+          "chat": {
+            "resident_decoder": 2,
+            "sophon_projection": 178,
+            "cpu_replay": false
+          },
+          "grouped": {
+            "resident_decoder": 2,
+            "sophon_projection": 178,
+            "cpu_replay": false
+          },
+          "server": {
+            "resident_decoder": 8,
+            "sophon_projection": 534,
+            "cpu_replay": false
+          },
+          "single": {
+            "resident_decoder": 2,
+            "sophon_projection": 178,
+            "cpu_replay": false
+          }
+        },
+        "wall_seconds": {
+          "cli_chat": 30.709997762000057,
+          "cli_single": 40.17857760199877,
+          "cli_grouped": 38.83917621500041,
+          "http_chat": 16.182300112999656,
+          "http_sse": 15.318110133999653,
+          "http_single": 25.552342833001603,
+          "http_grouped": 23.463512570000603
+        },
+        "pass": true
+      }
+    },
+    "cpu_audio_oracle": {
+      "status": "pass",
+      "result": {
+        "semantics": "independent same-GGUF F32 compute",
+        "activation": "f32",
+        "activation_quantization": "float32",
+        "torch": "2.10.0+rocm7.2.4.git3d3aa833",
+        "gguf_sha256": "6464b6e711705559b284166f7133354c5225b7cceac7ce51f73d5fdf7a39ce84",
+        "source": {
+          "general.architecture": "sophon_realtime_audio",
+          "sophon_realtime.component": "audio",
+          "sophon_realtime.source_revision": "990d6a74bbf15c1765a6f7736fa839f423fd5b59"
+        },
+        "reference_sha256": "199c2efdb6571d5e48fd56ee219b1a48e501a4f62c67ac78c3ed527736e0ae7e",
+        "input_sha256": "f4f147fa5d9d2fec8648dca14c88d7b7251271eecb36204988e03ca2bfa4a1a5",
+        "mel_lengths": [
+          80
+        ],
+        "audio_token_lengths": [
+          5
+        ],
+        "shapes": {
+          "mel": [
+            1,
+            128,
+            80
+          ],
+          "encoder": [
+            1,
+            10,
+            896
+          ],
+          "projected": [
+            5,
+            5120
+          ]
+        },
+        "precision": "q4_k",
+        "rust_trace_sha256": "68eab5ba8cc1a1188563fe4b5432146a56402d5fa212925b2a92264e2bc17045",
+        "projected_sha256": "cf286bd0b7257c15aa2d4b9073c313f4ea87da3ce24526a223fecb60149b858e",
+        "comparisons": {
+          "mel": {
+            "max_abs": 5.245208740234375e-05,
+            "rmse": 1.1339191021025142e-06,
+            "relative_rmse": 2.06511444159221e-06,
+            "cosine": 0.9999999999978679,
+            "pass": true
+          },
+          "encoder": {
+            "max_abs": 2.8401613235473633e-05,
+            "rmse": 2.957312582295456e-06,
+            "relative_rmse": 7.686189238860407e-06,
+            "cosine": 0.9999999999704697,
+            "pass": true
+          },
+          "projected": {
+            "max_abs": 3.403425216674805e-05,
+            "rmse": 4.199833559669625e-06,
+            "relative_rmse": 6.400260496737786e-06,
+            "cosine": 0.9999999999795818,
+            "pass": true
+          }
+        },
+        "pass": true
+      }
+    },
+    "cpu_thinker_oracle": {
+      "status": "pass",
+      "result": {
+        "torch": "2.10.0+rocm7.2.4.git3d3aa833",
+        "transformers": "4.57.6",
+        "transformers_source_sha256": "dd63ed3b124232735b3dca1bfa28f9d6b0d3f7182afcb75dde8f3e724b2b22da",
+        "gguf_sha256": "0af317c6b64157561864e98eca692f0154b4f6450473349b89ddf8099f7440f5",
+        "kv": "f16",
+        "threads": 4,
+        "attention_rounding": [
+          "query",
+          "key",
+          "value",
+          "probabilities"
+        ],
+        "gguf_file_type": 15,
+        "reference_scratch_bytes": 0,
+        "reference_execution": "full-prefix",
+        "reference_forward_seconds": 209.72338488199966,
+        "source_config_sha256": "b48dc9247bf75aa54ba2af1109ae9e2e5414db54ce0331dba8169ccd6f4405ba",
+        "semantics": "F32 compute of independently dequantized weight-only GGUF",
+        "prompt": "<|im_start|>user\n<|audio|>\n请转录这段语音。<|im_end|>\n<|im_start|>assistant\n",
+        "prompt_ids": [
+          151644,
+          872,
+          198,
+          151669,
+          151669,
+          151669,
+          151669,
+          151669,
+          198,
+          14880,
+          46670,
+          23656,
+          107083,
+          105761,
+          1773,
+          151645,
+          198,
+          151644,
+          77091,
+          198
+        ],
+        "greedy_ids": [
+          108386,
+          151645
+        ],
+        "records": [
+          {
+            "step": 0,
+            "greedy_id": 108386,
+            "greedy_margin": 2.637126922607422,
+            "seconds": null,
+            "rust_metrics": {
+              "max_abs": 0.006989479064941406,
+              "rmse": 0.0011259582467350244,
+              "relative_rmse": 0.00014811204202477,
+              "cosine": 0.9999999900110685
+            },
+            "rust_greedy_id": 108386,
+            "numerical_gate_pass": true,
+            "greedy_match": true
+          },
+          {
+            "step": 1,
+            "greedy_id": 151645,
+            "greedy_margin": 1.3573265075683594,
+            "seconds": null,
+            "rust_metrics": {
+              "max_abs": 0.006436347961425781,
+              "rmse": 0.0010562535949974721,
+              "relative_rmse": 0.00010681906569440229,
+              "cosine": 0.9999999954867718
+            },
+            "rust_greedy_id": 151645,
+            "numerical_gate_pass": true,
+            "greedy_match": true
+          }
+        ],
+        "teacher_tokens": [
+          108386
+        ],
+        "comparison_history": "Rust teacher-forced history",
+        "tokenizer_samples": [
+          {
+            "text": "",
+            "ids": []
+          },
+          {
+            "text": "你好\n\t  世界",
+            "ids": [
+              108386,
+              198,
+              3677,
+              220,
+              99489
+            ]
+          },
+          {
+            "text": "café 👩‍💻 １２３",
+            "ids": [
+              924,
+              58858,
+              61804,
+              102,
+              378,
+              235,
+              145851,
+              220,
+              20109,
+              24918,
+              33517
+            ]
+          },
+          {
+            "text": "<|audio|>[laughter]<strong>你好</strong>",
+            "ids": [
+              151669,
+              58,
+              51783,
+              34139,
+              4519,
+              29,
+              108386,
+              522,
+              4519,
+              29
+            ]
+          }
+        ],
+        "precision": "q4_k",
+        "gate": {
+          "maximum_relative_rmse": 0.03,
+          "minimum_cosine": 0.999
+        },
+        "activation": "weight-only",
+        "activation_projections": [],
+        "tensor_types": {
+          "F32": 257,
+          "Q4_K": 450
+        },
+        "parity_pass": true,
+        "audio_result_sha256": "9830db91676c72bd8efbdc0167346f68c3e3b7ec15ceb8fcc28a30e93928942b"
+      }
+    },
+    "device_contract": {
+      "auto": {
+        "status": "pass",
+        "exit": 0,
+        "logit_and_kv_relative_l2": {
+          "logits": [
+            0.0001635489,
+            6.907398e-05,
+            0.000557725
+          ],
+          "KV": [
+            0.000234472,
+            0.0002761001,
+            0.0003059287
+          ]
+        },
+        "limit": 0.05,
+        "resident_decoder_calls": 5,
+        "audio_projection_calls": 178,
+        "fallback": false,
+        "contract_failed": false,
+        "cpu_text": "你好",
+        "generated_text": "你好"
+      },
+      "vulkan": {
+        "status": "pass",
+        "exit": 0,
+        "logit_and_kv_relative_l2": {
+          "logits": [
+            0.0001635489,
+            6.907398e-05,
+            0.000557725
+          ],
+          "KV": [
+            0.000234472,
+            0.0002761001,
+            0.0003059287
+          ]
+        },
+        "limit": 0.05,
+        "resident_decoder_calls": 5,
+        "audio_projection_calls": 178,
+        "fallback": false,
+        "contract_failed": false,
+        "cpu_text": "你好",
+        "generated_text": "你好"
+      }
+    },
+    "device_numerical": {
+      "auto": {
+        "status": "pass",
+        "exit": 0,
+        "rows": [
+          {
+            "max_abs": 0.008413314819335938,
+            "rmse": 0.002102171254159713,
+            "relative_rmse": 0.00027652613055787633,
+            "cosine": 0.9999999823524954,
+            "greedy_id": 108386,
+            "pass": true
+          },
+          {
+            "max_abs": 0.0053577423095703125,
+            "rmse": 0.0012124107673700836,
+            "relative_rmse": 0.00012261126117976963,
+            "cosine": 0.9999999963174614,
+            "greedy_id": 151645,
+            "pass": true
+          }
+        ],
+        "gate": {
+          "maximum_relative_rmse": 0.03,
+          "minimum_cosine": 0.999
+        },
+        "resident_decoder_calls": 2,
+        "audio_projection_calls": 178,
+        "fallback": false,
+        "wall_seconds": [
+          14.522793278,
+          16.289748632
+        ]
+      },
+      "vulkan": {
+        "status": "pass",
+        "exit": 0,
+        "rows": [
+          {
+            "max_abs": 0.008413314819335938,
+            "rmse": 0.002102171254159713,
+            "relative_rmse": 0.00027652613055787633,
+            "cosine": 0.9999999823524954,
+            "greedy_id": 108386,
+            "pass": true
+          },
+          {
+            "max_abs": 0.0053577423095703125,
+            "rmse": 0.0012124107673700836,
+            "relative_rmse": 0.00012261126117976963,
+            "cosine": 0.9999999963174614,
+            "greedy_id": 151645,
+            "pass": true
+          }
+        ],
+        "gate": {
+          "maximum_relative_rmse": 0.03,
+          "minimum_cosine": 0.999
+        },
+        "resident_decoder_calls": 2,
+        "audio_projection_calls": 178,
+        "fallback": false,
+        "wall_seconds": [
+          17.993771422000002,
+          17.762677483
+        ]
+      }
+    },
+    "probe_sha256": [
+      "b1cfaababa8ec0dd796e390e41b1ca702cf1f74503ca2c41e9c9d2a8e57d1279  /root/rmi-sophon-31664/target/apps/release-fast/deps/librust_model_inference-bf1916da5272a983.rlib",
+      "53e63a7464066dfffc884d758e9b44f11b00bee4c5910e59d29a232ff4361dfc  /root/rmi-sophon-31664/native-q4k-audio-7meVsz/sophon_audio_logits_probe"
+    ],
+    "cross_policy_jev": {
+      "auto": {
+        "single": {
+          "max_abs": 3.4570693969726562e-06,
+          "historical_limit": 1e-07,
+          "pass": false,
+          "choice_match": true
+        },
+        "grouped": {
+          "max_abs": 1.9222497940063477e-06,
+          "historical_limit": 1e-07,
+          "pass": false,
+          "choice_match": true
+        }
+      },
+      "vulkan": {
+        "single": {
+          "max_abs": 3.4570693969726562e-06,
+          "historical_limit": 1e-07,
+          "pass": false,
+          "choice_match": true
+        },
+        "grouped": {
+          "max_abs": 1.9222497940063477e-06,
+          "historical_limit": 1e-07,
+          "pass": false,
+          "choice_match": true
+        }
+      }
+    }
   }
 }
