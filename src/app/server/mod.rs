@@ -1931,7 +1931,8 @@ fn build_text(options: &CliOptions) -> Result<(TextBackend, Option<WeVisOneExtra
                         crate::models::sensenova_loop::ARCH | "aion_instruct"
                     )
                     || dspark_requested
-                    || ngram_requested =>
+                    || ngram_requested
+                    || options.audio_mmproj.is_some() =>
             {
                 return Err(error)
             }
@@ -2468,10 +2469,11 @@ pub fn run_server() {
     };
     if state.model.text_backend().is_some_and(|text| {
         crate::models::sophon_realtime::is_thinker(text.source.as_ref())
-            && text
-                .mmproj
-                .as_deref()
-                .is_some_and(crate::models::sophon_realtime::is_audio_component)
+            && (options.audio_mmproj.is_some()
+                || text
+                    .mmproj
+                    .as_deref()
+                    .is_some_and(crate::models::sophon_realtime::is_audio_component))
     }) {
         router = router.merge(api::audio_routes());
     }
