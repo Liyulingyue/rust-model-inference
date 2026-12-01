@@ -69,6 +69,7 @@ pub enum GGMLType {
     /// cannot forward through the existing engine trunk yet.
     I2_S = 36,
     Q1_0 = 41,
+    Q2_0 = 42,
     // Fork-specific NariQ v1 types. Blocks span 16 rows; a row is not independently coded.
     Trl1 = 44,
     Trl2 = 45,
@@ -76,6 +77,8 @@ pub enum GGMLType {
     Trl4 = 47,
     Trl5 = 48,
     Trl6 = 49,
+    PQ2_0 = 142,
+    PTQ1_0 = 143,
 }
 
 impl GGMLType {
@@ -112,12 +115,15 @@ impl GGMLType {
             30 => Some(Self::BF16),
             36 => Some(Self::I2_S),
             41 => Some(Self::Q1_0),
+            42 => Some(Self::Q2_0),
             44 => Some(Self::Trl1),
             45 => Some(Self::Trl2),
             46 => Some(Self::Trl3),
             47 => Some(Self::Trl4),
             48 => Some(Self::Trl5),
             49 => Some(Self::Trl6),
+            142 => Some(Self::PQ2_0),
+            143 => Some(Self::PTQ1_0),
             _ => None,
         }
     }
@@ -164,6 +170,9 @@ impl GGMLType {
             Self::BF16 => (1, 2),
             Self::I2_S => (128, 32),
             Self::Q1_0 => (128, 18),
+            Self::Q2_0 => (64, 18),
+            Self::PQ2_0 => (128, 34),
+            Self::PTQ1_0 => (128, 28),
             Self::Trl1 => (16, 2),
             Self::Trl2 => (16, 4),
             Self::Trl3 => (16, 6),

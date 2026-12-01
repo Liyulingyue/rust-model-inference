@@ -527,6 +527,8 @@ impl<'a> HybridTrunk<'a> {
         let has_trellis = source.metadata("trellis.version").is_some();
         let coded = |name: &str| has_trellis && crate::ops::kernel::trellis::is_coded(source, name);
         let expanded = crate::models::edge0::weights::is_expanded(source);
+        let mut folded = crate::models::qwen35::bonsai::load(source, &config)?;
+        let mut matrix = |name: &str| folded.remove(name).or_else(|| load_weight(source, name));
         let tok_embd = if coded("token_embd.weight") {
             crate::ops::kernel::trellis::load_weight(
                 source,
@@ -559,7 +561,7 @@ impl<'a> HybridTrunk<'a> {
                     token_info.ggml_type
                 ));
             }
-            load_weight(source, "token_embd.weight").ok_or_else(|| {
+            matrix("token_embd.weight").ok_or_else(|| {
                 format!(
                     "Unsupported token_embd.weight dtype: {:?}",
                     token_info.ggml_type
@@ -584,7 +586,7 @@ impl<'a> HybridTrunk<'a> {
                 config.vocab_size,
             )?
         } else {
-            load_weight(source, output_name).ok_or("Missing output weight")?
+            matrix(output_name).ok_or("Missing output weight")?
         };
         if edge0
             && !expanded
@@ -631,12 +633,12 @@ impl<'a> HybridTrunk<'a> {
                     .ok_or_else(|| format!("Missing blk.{}.post_attention_norm.weight", i))?;
             let is_recr = config.is_recurrent[i];
 
-            let projection = |suffix: &str, n_in: usize, n_out: usize| {
+            let mut projection = |suffix: &str, n_in: usize, n_out: usize| {
                 let name = format!("blk.{i}.{suffix}.weight");
                 if coded(&name) {
                     crate::ops::kernel::trellis::load_weight(source, &name, n_in, n_out).map(Some)
                 } else {
-                    Ok(load_weight(source, &name))
+                    Ok(matrix(&name))
                 }
             };
             let hidden = config.n_embd;
@@ -692,7 +694,7 @@ impl<'a> HybridTrunk<'a> {
                 None => None,
                 Some(moe) => Some(load_moe_weights(source, i, moe, config.n_embd)?),
             };
-            let dense =
+            let mut dense =
                 |suffix: &str, n_in: usize, n_out: usize| -> Result<Option<Weight<'a>>, String> {
                     if config.moe.is_some() {
                         // qwen35moe carries no dense FFN; the per-expert tensors

@@ -20,6 +20,9 @@ shader_names=(
     cached_attention
     q4_0_matmul
     q4_0_matmul_tiled_dp4a
+    q4_0_matvec_dp4a
+    q4_0_folded_matmul
+    q4_0_folded_matmul_dp4a
     q4_1_matmul
     q4_k_matmul
     q4_k_matmul_tiled_dp4a
@@ -46,8 +49,10 @@ shader_names=(
     attention_values
     attention_values_f32
     timestral
+    bonsai_hadamard
     qwen35_dense_prepare
     qwen35_attention
+    qwen35_attention_online
     qwen35_recurrent_conv
     qwen35_recurrent_ssm
     qwen35_moe_route
@@ -137,7 +142,6 @@ hash_files() {
     local files=()
     for name in "${shader_names[@]}"; do
         files+=("shaders/glsl/$name.comp" "shaders/bin/$name.spv")
-        if [[ "$name" == "attention_online" ]]; then files+=("shaders/glsl/attention_online.glsl"); fi
     done
     files+=(shaders/glsl/*.glsl)
     if command -v sha256sum >/dev/null 2>&1; then
@@ -157,10 +161,9 @@ check_hashes() {
 
 check_workgroup_limit() {
     local shader="$1" limit=64
-    # Optional DiT attention is gated on both device limits in Vulkan ops;
-    # keep the baseline shaders within the original 64x1x1 requirement.
+    # Optional attention kernels check device limits before dispatch.
     case "${shader##*/}" in
-        attention_scores_tiled.spv|attention_online.spv|attention_online_wide.spv) limit=256 ;;
+        attention_scores_tiled.spv|attention_online.spv|attention_online_wide.spv|qwen35_attention_online.spv) limit=256 ;;
     esac
     spirv-dis "$shader" -o - | awk -v shader="$shader" -v limit="$limit" '
         $1 == "OpExecutionMode" && $3 == "LocalSize" {
