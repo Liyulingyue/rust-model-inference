@@ -125,7 +125,8 @@ impl<'a> Dit<'a> {
                 .chain(&self.layers)
                 .flat_map(Block::linears),
         )
-        .map(Linear::binding)
+        // The denoising update amplifies the error introduced by quantizing activations.
+        .map(|linear| LinearBinding::weight_only(linear.binding().weight))
         .collect::<Vec<_>>();
         let total_rows = image_rope.len() + caption_rows;
         let max_rows = if policy == ComputePolicy::Cpu {

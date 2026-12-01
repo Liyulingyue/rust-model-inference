@@ -138,12 +138,21 @@ fn same_input_dit_and_vae_match_the_f32_oracle() {
             0.0,
         )
         .unwrap();
+    assert_tensor_close(&velocity, &read(&sample, "dit_velocity"), 0.9995, 0.03);
+    let sigmas = read(&sample, "sigmas");
+    let [first, last] = sigmas.as_slice() else {
+        panic!("expected a one-step reference schedule, got {sigmas:?}");
+    };
+    let mut latent = noise;
+    for (value, velocity) in latent.iter_mut().zip(velocity) {
+        *value -= (last - first) * velocity;
+    }
+    assert_tensor_close(&latent, &read(&sample, "latent_0"), 0.9995, 0.03);
     let vae_weights = sources.vae();
     let vae = vae::Vae::load(&vae_weights).unwrap();
     let decoded = vae
         .decode(&pool, &read(&sample, "latent_0"), [height, width])
         .unwrap();
-    assert_tensor_close(&velocity, &read(&sample, "dit_velocity"), 0.9995, 0.03);
     assert_tensor_close(&decoded, &read(&sample, "vae.decoder.output"), 0.997, 0.08);
 }
 

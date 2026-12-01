@@ -273,6 +273,13 @@ IDs and M-RoPE coordinates matched. The reference-image embeddings measured
 relative RMSE `0.104585` against `0.05`. The HTTP CPU edit request reached
 inference and timed out after 42 minutes.
 
+Feeding both editing pipelines the same RGB-alpha reference tensor, text
+conditioning and seed passed all 47 checks. The Rust Vulkan output had
+relative RMSE `2.7704e-5` for the VAE encoder mean and `2.5206e-5` for the
+final latent. Its PNG MAE was `0.000599` against pinned F32 PyTorch on CPU.
+The HTTP Auto generation request also dispatched DiT attention to RADV.
+It returned an RGBA PNG with MAE `0.000793` against the CPU CLI image.
+
 The real Q8_0 GGUF also produced a 1024 × 1024 RGBA PNG under strict Vulkan.
 Against the unquantized Vulkan render at the same prompt and seed, its
 pixel MAE was `19.964` with alpha-channel MAE `49.353`. Both exceed the
@@ -280,6 +287,13 @@ existing image gates. Using the same pack dequantized independently into
 F32 and the same Q8_0 conditioning, the relative RMSE values were `0.021832`
 for DiT velocity and `0.038090` for the latent, with a `0.03` gate for each.
 The decoder output also exceeded its `0.08` relative RMSE gate at `0.116226`.
+
+Ming DiT now keeps F32 activations with packed weights through the shared
+weight-only projection mode. The same Q8_0 pack and conditioning passed all
+45 checks on strict Vulkan. Latent relative RMSE was `8.4928e-6`, raw decoder
+relative RMSE was `2.6080e-5`, and PNG MAE was `0.000859` against the
+independently dequantized F32 reference. The Q8_0 result compared with the
+unquantized render had PNG MAE `23.608` and alpha MAE `56.952`.
 
 ## Coverage
 
@@ -292,12 +306,12 @@ generation path on the device.
 
 | Weight | CPU, CLI / HTTP | Auto, CLI / HTTP | Strict Vulkan, CLI / HTTP |
 | --- | --- | --- | --- |
-| Original mixed BF16/F32 safetensors | CLI and HTTP generation produced matching RGBA PNGs. Full-stack text gate failed. The HTTP edit timed out. | Server accepted requests. End-to-end and fallback evidence pending. | CLI generation and edit produced RGBA PNGs. Generation passed the CPU comparison. Edit vision alignment failed. HTTP results pending. |
+| Original mixed BF16/F32 safetensors | CLI and HTTP generation produced matching RGBA PNGs. Full-stack text gate failed. The HTTP edit timed out. | HTTP generation used RADV and passed image comparison against the CPU CLI. Edit, CLI, and fallback evidence pending. | CLI generation and edit passed when supplied common conditioning. Independent edit vision alignment failed. HTTP results pending. |
 | Native GGUF | Implemented / not run | Implemented / not run | Implemented / not run |
 | F32 GGUF | Implemented / not run | Implemented / not run | Implemented / not run |
 | F16 GGUF | Implemented / not run | Implemented / not run | Implemented / not run |
 | BF16 GGUF | Implemented / not run | Implemented / not run | Implemented / not run |
-| Q8_0 GGUF | Full GGUF converted and hashed. CPU render pending. | Implemented / not run | CLI generation produced an RGBA PNG. Same-GGUF latent and decoder gates failed. Edit and HTTP pending. |
+| Q8_0 GGUF | Full GGUF converted and hashed. CPU render pending. | Implemented / not run | CLI generation passed the same-GGUF DiT and decoder comparison with common conditioning. The image gate against unquantized weights failed. Independent text, edit, and HTTP pending. |
 | Q4_0 GGUF | Implemented / not run | Implemented / not run | Implemented / not run |
 | Q4_1 GGUF | Implemented / not run | Implemented / not run | Implemented / not run |
 | Q4_K GGUF | Implemented / not run | Implemented / not run | Implemented / not run |
