@@ -38,6 +38,7 @@ int signed_byte(uint b) {
 
 float decode(uint slot, uint base, uint i) {
     uint size = pc.block_bytes;
+    if (size == 2u) return half_at(slot, base); // F16
     if (size == 34u) { // Q8_0
         return half_at(slot, base) * float(signed_byte(byte_at(slot, base + 2u + i)));
     }
@@ -85,7 +86,7 @@ void main() {
     if (row >= rows) return;
     uint lane = gl_LocalInvocationID.x;
     uint inputs = min(4u, pc.token_rows - token);
-    uint width = pc.block_bytes <= 34u ? 32u : 256u;
+    uint width = pc.block_bytes == 2u ? 1u : (pc.block_bytes <= 34u ? 32u : 256u);
     vec4 sum = vec4(0.0);
     for (uint k = lane; k < pc.n_in; k += 64u) {
         uint base = (row * pc.blocks_per_row + k / width) * pc.block_bytes;

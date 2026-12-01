@@ -879,7 +879,7 @@ pub(crate) enum GpuMatmulMode {
     RoundedInputF32,
     /// Round BF16 activations; F32 products use a compensated wide sum.
     RoundedBf16,
-    /// Keep F32 activations and decode packed GGUF weights inside the matmul.
+    /// Keep F32 activations and decode GGUF weights inside the matmul.
     WeightOnly,
     /// Match dot_f16_f16_bytes / dot_bf16_f32 reduction.
     Dot,
@@ -910,7 +910,8 @@ impl GpuMatmulSpec {
         match (self.format, self.mode) {
             (_, GpuMatmulMode::Prepared)
             | (
-                GpuWeightFormat::Q8_0
+                GpuWeightFormat::F16
+                | GpuWeightFormat::Q8_0
                 | GpuWeightFormat::Q4_0
                 | GpuWeightFormat::Q4_1
                 | GpuWeightFormat::Q4_K
@@ -938,7 +939,11 @@ impl GpuMatmulSpec {
     }
 
     pub(crate) fn uses_tiled_f16(self) -> bool {
-        self.format == GpuWeightFormat::F16 && self.mode != GpuMatmulMode::Dot
+        self.format == GpuWeightFormat::F16
+            && matches!(
+                self.mode,
+                GpuMatmulMode::Prepared | GpuMatmulMode::RoundedInputF32
+            )
     }
 }
 
@@ -8696,7 +8701,7 @@ fn matmul_rows_push(
     }
     // BF16 dot streams occupy 4/8 lanes; use the rest for independent outputs.
     let output_groups = if weight_only {
-        // The six native GGUF layouts have distinct block sizes. The shader
+        // The supported GGUF layouts have distinct block sizes. The shader
         // uses that size both to address the block and to select its decoder.
         push[1] = block_bytes as u32;
         max_output_rows
@@ -14653,7 +14658,7 @@ mod tests {
         let context = Box::leak(Box::new(VulkanContext::new().unwrap()));
         // Five tokens exercise the four-row tile and its one-row tail.
         let (tokens, width) = (5, 768);
-        let input: Vec<_> = (0..tokens * width)
+        let inputs: Vec<_> = (0..tokens * width)
             .map(|i| ((i * 37 % 149) as f32 - 73.0) / 113.0)
             .collect();
         for dtype in [
@@ -14663,7 +14668,12 @@ mod tests {
             crate::GGMLType::Q4K,
             crate::GGMLType::Q5K,
             crate::GGMLType::Q6K,
+            crate::GGMLType::F16,
         ] {
+            let mut input = inputs.clone();
+            if dtype == crate::GGMLType::F16 {
+                input[width - 1] = 131_072.0;
+            }
             let format = GpuWeightFormat::from_ggml_type(dtype).unwrap();
             let spec = format.with_mode(GpuMatmulMode::WeightOnly);
             let widths = [3, 7];

@@ -1,7 +1,7 @@
 use super::{source::linear as load_linear, trace, Condition};
-use crate::compute::linear::{LinearBinding, LinearExecutor};
+use crate::compute::linear::{LinearBinding, LinearExecutor, LinearMode};
 use crate::compute::{ComputePolicy, UsedBackend};
-use crate::core::tensor::TensorSource;
+use crate::core::tensor::{GGMLType, TensorSource};
 use crate::core::thread_pool::ComputePool;
 use crate::models::diffusion::common::require_finite;
 use crate::models::diffusion::z_image::dit::{
@@ -125,8 +125,15 @@ impl<'a> Dit<'a> {
                 .chain(&self.layers)
                 .flat_map(Block::linears),
         )
-        // The denoising update amplifies the error introduced by quantizing activations.
-        .map(|linear| LinearBinding::weight_only(linear.binding().weight))
+        .map(|linear| {
+            let weight = linear.binding().weight;
+            let mut binding = LinearBinding::weight_only(weight);
+            // DiT's FFN can exceed the F16 activation range.
+            if weight.ggml_type == GGMLType::F16 {
+                binding.mode = LinearMode::WeightOnly;
+            }
+            binding
+        })
         .collect::<Vec<_>>();
         let total_rows = image_rope.len() + caption_rows;
         let max_rows = if policy == ComputePolicy::Cpu {
