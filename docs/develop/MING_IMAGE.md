@@ -51,6 +51,7 @@ curl -fsS http://127.0.0.1:8080/v1/images/generations \
 or an image data URI. Both routes return one PNG in `data[0].b64_json`.
 The edits route derives size from the reference image. Request seed, steps,
 and guidance are optional on both routes.
+Invalid prompt token layouts and unsupported reference geometry return HTTP 400.
 
 ## Conversion and validation
 

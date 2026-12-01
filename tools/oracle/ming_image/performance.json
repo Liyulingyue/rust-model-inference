@@ -129,9 +129,11 @@
         "edit_conditioning_s": 118.217,
         "edit_denoise_s": 573.664,
         "edit_decode_s": 39.719,
+        "official_cpu_f32_edit_step_s": 480.892,
+        "official_cpu_f32_edit_decode_s": 47.624,
         "vulkan_attention_calls_per_request": 34,
         "vulkan_decoder_calls_per_request": 37,
-        "context": "EPYC 9334 and RADV NAVI31, seed 42 and one step. Reference probes and a K-quant export ran concurrently."
+        "context": "EPYC 9334 and RADV NAVI31, seed 42 and one step. The CPU oracle edit used independently decoded Q8_0 weights and saved Rust conditioning with five threads. Reference probes and a K-quant export ran concurrently."
       },
       "cli_f16_strict_vulkan": {
         "commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
@@ -145,6 +147,69 @@
         "official_cpu_f32_denoise_s": 124.079,
         "official_cpu_f32_decode_s": 32.995,
         "context": "EPYC 9334 and RADV NAVI31, seed 42 and one step. The CPU oracle used the same F16 pack and saved Rust conditioning. Other workloads and parity tracing were active."
+      },
+      "http_f16_strict_vulkan": {
+        "commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
+        "host_threads": 8,
+        "generation_request_s": 356.875,
+        "edit_request_s": 718.120,
+        "edit_conditioning_s": 119.982,
+        "edit_denoise_s": 551.547,
+        "edit_decode_s": 46.278,
+        "official_cpu_f32_edit_step_s": 428.815,
+        "official_cpu_f32_edit_decode_s": 37.356,
+        "vulkan_attention_calls_per_request": 34,
+        "vulkan_decoder_calls_per_request": 37
+      },
+      "cli_q4_k_strict_vulkan": {
+        "commit": "63acd4cc793aebad51985ca91c02e7a1a604960d",
+        "host_threads": 10,
+        "conditioning_s": 11.127,
+        "denoise_s": 219.416,
+        "decode_s": 39.813,
+        "cumulative_submissions": 6015,
+        "official_cpu_f32_denoise_s": 187.112,
+        "official_cpu_f32_decode_s": 40.491
+      },
+      "cli_q4_0_strict_vulkan": {
+        "commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
+        "host_threads": 8,
+        "conditioning_s": 12.394,
+        "denoise_s": 211.765,
+        "decode_s": 40.302,
+        "wall_s": 266.019,
+        "cumulative_submissions": 6015
+      },
+      "cli_q4_1_strict_vulkan": {
+        "commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
+        "host_threads": 8,
+        "conditioning_s": 12.980,
+        "denoise_s": 221.318,
+        "decode_s": 39.331,
+        "wall_s": 275.596,
+        "cumulative_submissions": 6015
+      },
+      "cli_bf16_auto": {
+        "commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
+        "host_threads": 8,
+        "conditioning_s": 28.054,
+        "denoise_s": 179.898,
+        "decode_s": 42.271,
+        "wall_s": 251.941,
+        "cumulative_submissions": 5912,
+        "official_cpu_f32_denoise_s": 120.732,
+        "official_cpu_f32_decode_s": 35.633
+      },
+      "cli_f32_strict_vulkan": {
+        "commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
+        "host_threads": 8,
+        "conditioning_s": 54.110,
+        "denoise_s": 254.799,
+        "decode_s": 44.288,
+        "wall_s": 360.301,
+        "cumulative_submissions": 6015,
+        "official_cpu_f32_denoise_s": 136.400,
+        "official_cpu_f32_decode_s": 36.935
       },
       "cli_native_edit_strict_vulkan": {
         "host_threads": 12,
