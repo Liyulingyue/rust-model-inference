@@ -93,7 +93,7 @@ Replacement host 31344 passes real CPU single, block-choice and default multi-se
 
 The audio, talker and code2wav references use pinned official component code with independent GGUF decoders. All floating-point/quantized comparisons use declared numerical gates; exact checks are reserved for discrete contracts. Commands and component contracts are in [the converter guide](../../converter/sophon_realtime/README.md). CLI and HTTP compose the same model-local encoder/talker/flow/HiFT implementations.
 
-Run `code2wav_oracle --hift-f0-precision f64` to reproduce the released inference F0 predictor and its cast back to the F32 mel dtype. The default `f32` reproduces the archived same-F32 component comparisons. Both runs use the recorded intermediate and waveform gates. [Extended fixture results](precision-results.json)
+The Code2Wav oracle defaults to the released F64 HiFT pitch predictor and its cast back to the F32 mel dtype. Use `--hift-f0-precision f32` to replay archived comparisons made with the former F32 predictor. Both modes use the same intermediate and waveform gates. [Extended fixture results](precision-results.json)
 
 ```sh
 PYTHONPATH=/opt/venv/lib/python3.12/site-packages .venv/bin/python -m unittest \

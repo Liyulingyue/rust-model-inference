@@ -139,28 +139,32 @@ impl<'a> HiFT<'a> {
         pool: &ComputePool,
     ) -> Result<Vec<f32>, String> {
         validate_mel(mel, frames, finalize)?;
-        let (mut hidden, rows) = self.f0[0].forward(
-            mel,
-            frames,
-            0,
-            if finalize { 3 } else { 0 },
-            1,
-            1,
-            pool,
-            &self.execution,
-        )?;
+        // The released inference computes pitch in F64 and casts back to the mel dtype.
+        let mel: Vec<_> = mel.iter().map(|&value| f64::from(value)).collect();
+        let (mut hidden, rows) =
+            self.f0[0].forward_f64(&mel, frames, 0, if finalize { 3 } else { 0 }, pool)?;
         elu(&mut hidden);
         for layer in &self.f0[1..] {
-            hidden = layer
-                .forward(&hidden, rows, 2, 0, 1, 1, pool, &self.execution)?
-                .0;
+            hidden = layer.forward_f64(&hidden, rows, 2, 0, pool)?.0;
             elu(&mut hidden);
         }
-        let hidden = to_rows(&hidden, 512, rows);
-        let mut f0 = self
-            .execution
-            .linear(&self.classifier, pool, &hidden, rows)?;
-        f0.iter_mut().for_each(|x| *x = x.abs());
+        let weights = self
+            .classifier
+            .f32_weight()
+            .ok_or("missing HiFT pitch weights")?;
+        let bias = self.classifier.bias().ok_or("missing HiFT pitch bias")?;
+        let mut pitch = vec![0.0; rows];
+        for (signal, &weight) in hidden.chunks_exact(rows).zip(weights) {
+            let weight = f64::from(weight);
+            for (pitch, &value) in pitch.iter_mut().zip(signal) {
+                *pitch += weight * value;
+            }
+        }
+        let bias = f64::from(bias[0]);
+        let f0: Vec<_> = pitch
+            .iter()
+            .map(|&value| (value + bias).abs() as f32)
+            .collect();
         finite("f0", &f0)?;
         trace("f0", &[rows], &f0);
         Ok(f0)
@@ -446,7 +450,7 @@ fn finite(name: &str, values: &[f32]) -> Result<(), String> {
         Ok(())
     }
 }
-fn elu(values: &mut [f32]) {
+fn elu(values: &mut [f64]) {
     for x in values {
         if *x < 0.0 {
             *x = x.exp_m1();
@@ -484,15 +488,6 @@ fn crop_channels(input: &[f32], channels: usize, frames: usize, keep: usize) -> 
         .chunks_exact(frames)
         .flat_map(|row| row[..keep].iter().copied())
         .collect()
-}
-fn to_rows(input: &[f32], channels: usize, frames: usize) -> Vec<f32> {
-    let mut output = vec![0.0; input.len()];
-    for c in 0..channels {
-        for t in 0..frames {
-            output[t * channels + c] = input[c * frames + t];
-        }
-    }
-    output
 }
 fn nearest(
     input: &[f32],

@@ -442,11 +442,11 @@ def flow_reference(model, inputs):
     }
 
 
-def hift_reference(model, inputs, *, f0_precision="f32"):
+def hift_reference(model, inputs, *, f0_precision="f64"):
     import torch
 
     mel = torch.from_numpy(inputs["mel"])[None]
-    final = inputs["finalize"]
+    final = inputs.get("hift_finalize", inputs["finalize"])
     # The released inference path computes F0 in F64 before casting back to mel dtype.
     dtype = torch.float64 if f0_precision == "f64" else mel.dtype
     f0 = model.f0_predictor.to(dtype=dtype)(mel.to(dtype), finalize=final).to(mel)
@@ -657,8 +657,8 @@ def main():
     parser.add_argument(
         "--hift-f0-precision",
         choices=["f32", "f64"],
-        default="f32",
-        help="use F64 to reproduce the released HiFT inference F0 predictor",
+        default="f64",
+        help="F64 matches release inference. Use F32 for historical traces.",
     )
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--calibrate-threads", type=int)

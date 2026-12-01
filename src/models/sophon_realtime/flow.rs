@@ -687,6 +687,54 @@ impl Conv {
         })
     }
 
+    /// The HiFT pitch predictor keeps its activations in F64 until classification.
+    pub(super) fn forward_f64(
+        &self,
+        input: &[f64],
+        frames: usize,
+        left_pad: usize,
+        right_pad: usize,
+        pool: &ComputePool,
+    ) -> Result<(Vec<f64>, usize), String> {
+        if self.groups != 1 {
+            return Err("HiFT pitch convolution requires one group".into());
+        }
+        let (padded, padded_frames) = pad_channels(input, self.input, frames, left_pad, right_pad)?;
+        let rows = padded_frames
+            .checked_sub(self.kernel - 1)
+            .filter(|&rows| rows > 0)
+            .ok_or("convolution kernel exceeds input")?;
+        let mut output = vec![0.0; nn::checked_len("HiFT pitch", &[self.output, rows])?];
+        let output_address = output.as_mut_ptr() as usize;
+        let weight_width = self.input * self.kernel;
+        pool.compute(|thread, threads| {
+            for channel in (thread..self.output).step_by(threads) {
+                // Each worker owns its output channels until compute returns.
+                let row = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        (output_address as *mut f64).add(channel * rows),
+                        rows,
+                    )
+                };
+                let weights = &self.weight[channel * weight_width..][..weight_width];
+                for (signal, taps) in padded
+                    .chunks_exact(padded_frames)
+                    .zip(weights.chunks_exact(self.kernel))
+                {
+                    for (offset, &tap) in taps.iter().enumerate() {
+                        let tap = f64::from(tap);
+                        for (sample, &value) in row.iter_mut().zip(&signal[offset..offset + rows]) {
+                            *sample += tap * value;
+                        }
+                    }
+                }
+                let bias = f64::from(self.bias[channel]);
+                row.iter_mut().for_each(|sample| *sample += bias);
+            }
+        });
+        Ok((output, rows))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn forward(
         &self,
@@ -813,13 +861,13 @@ fn rotate_prefix(input: &mut [f32], width: usize, inv_freq: &[f32]) {
     }
 }
 
-fn pad_channels(
-    input: &[f32],
+fn pad_channels<T: Copy + Default>(
+    input: &[T],
     channels: usize,
     frames: usize,
     left: usize,
     right: usize,
-) -> Result<(Vec<f32>, usize), String> {
+) -> Result<(Vec<T>, usize), String> {
     if channels == 0 || frames == 0 || channels.checked_mul(frames) != Some(input.len()) {
         return Err("invalid channels-first convolution input".into());
     }
@@ -830,7 +878,7 @@ fn pad_channels(
     let size = channels
         .checked_mul(length)
         .ok_or("padding size overflow")?;
-    let mut output = vec![0.0; size];
+    let mut output = vec![T::default(); size];
     for channel in 0..channels {
         output[channel * length + left..channel * length + left + frames]
             .copy_from_slice(&input[channel * frames..(channel + 1) * frames]);
@@ -923,6 +971,27 @@ mod tests {
             (vec![1.0, 2.0, 0.0, 3.0, 4.0, 0.0], 3)
         );
         assert!(pad_channels(&x[..3], 2, 2, 0, 0).is_err());
+    }
+
+    #[test]
+    fn pitch_convolution_preserves_sub_f32_residuals() {
+        let conv = Conv {
+            weight: vec![1.0e8, 0.25, -1.0e8, 0.0, 1.0, 0.0],
+            bias: vec![0.0, -0.5],
+            input: 1,
+            output: 2,
+            kernel: 3,
+            groups: 1,
+        };
+        let input = [1.0, 1.0, 1.0];
+        let (output, rows) = conv
+            .forward_f64(&input, 3, 1, 1, &ComputePool::new(2))
+            .unwrap();
+        assert_eq!(rows, 3);
+        assert!((output[1] - 0.25).abs() < 1e-10);
+        assert!(output[rows..]
+            .iter()
+            .all(|&value| (value - 0.5).abs() < 1e-10));
     }
 
     #[test]

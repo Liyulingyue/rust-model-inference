@@ -72,6 +72,7 @@ fn real_code2wav_checkpoints() {
     let prompt_mel = floats("prompt_mel");
     let speaker = floats("speaker");
     let noise = floats("initial_noise");
+    let finalize = input["finalize"].as_bool().unwrap_or(true);
     assert!(flow
         .infer_until(
             &flow::FlowRequest::new(&tokens, &speaker, &noise),
@@ -90,7 +91,7 @@ fn real_code2wav_checkpoints() {
                 speaker: &speaker,
                 initial_noise: &noise,
                 streaming: input["streaming"].as_bool().unwrap_or(true),
-                finalize: input["finalize"].as_bool().unwrap_or(true),
+                finalize,
                 steps: input["steps"].as_u64().unwrap_or(4) as usize,
             },
             &pool,
@@ -101,7 +102,7 @@ fn real_code2wav_checkpoints() {
         crate::core::loader::GGUFLoader::from_file(&std::env::var("RMI_SOPHON_HIFT").unwrap())
             .unwrap();
     let hift = hift::HiFT::load_with_compute(&hift_source, compute).unwrap();
-    let hift_finalize = input["hift_finalize"].as_bool().unwrap_or(true);
+    let hift_finalize = input["hift_finalize"].as_bool().unwrap_or(finalize);
     let mel_frames = input["mel_frames"].as_u64().unwrap() as usize;
     assert!(hift
         .synthesize_until(&[], mel_frames, hift_finalize, &[], &pool, &|| true)
