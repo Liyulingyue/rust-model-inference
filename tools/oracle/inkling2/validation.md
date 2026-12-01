@@ -106,18 +106,55 @@ The Linux library regression comparison against `be97d4795` had 1,986 passed, 25
 
 The endpoint began refusing SSH connections after 01:29 UTC. The remaining four legacy device transport rows, five legacy short logit comparisons, seven JEV rows, the Rust long-context result, and the post-merge native build/regression readback were unavailable. Completed logs and receipts were stored on the remote host under `/root/rmi-inkling-32519`.
 
+### Port 35709
+
+On 2026-12-01 UTC an EPYC 9334 host with RADV NAVI31 and Mesa 25.2.8 downloaded the three GGUFs and `mtp.safetensors` directly from the pinned ModelScope revision. All four sizes and SHA-256 hashes matched. Rust `064c92830` was built on the host with Rust 1.99.1, `release-fast` with LTO and debug info disabled, and the `vulkan` and `parity-trace` features. Both pinned llama.cpp binaries and their shared libraries passed the artifact hash check. Tests used four inference threads.
+
+All 18 short captures completed with the exact reference token IDs for the five-token prompt and the Unicode fixture. This included both KV precisions on CPU, Auto, and strict Vulkan. Auto and strict Vulkan each recorded eight submissions in every capture. The table groups the three backends per row and reports the largest error across them.
+
+| GGUF | KV | Greedy IDs per backend | Steps passed per backend | Peak relative L2 | Peak KL |
+| --- | --- | ---: | ---: | ---: | ---: |
+| IQ4_NL | F32 | 5/6 | 2/6 | 4.495% | 0.008736 |
+| IQ4_NL | F16 | 5/6 | 4/6 | 2.314% | 0.003862 |
+| IQ4_NL-16GB | F32 | 5/6 | 2/6 | 4.527% | 0.010642 |
+| IQ4_NL-16GB | F16 | 6/6 | 2/6 | 6.816% | 0.011751 |
+| UD-Q8_K_XL | F32 | 6/6 | 5/6 | 2.788% | 0.001810 |
+| UD-Q8_K_XL | F16 | 6/6 | 3/6 | 2.824% | 0.001878 |
+
+Every run exceeded the 2% relative L2 limit on at least one step. The same three mainline cases changed their last greedy ID. Both legacy KV modes matched all six greedy IDs. On the same Rust trajectory, every Auto and Vulkan capture matched all six CPU greedy IDs and the largest CPU-to-device relative L2 was 4.63 × 10⁻⁷. The device executes the output projection.
+
+Generation passed the CLI, JSON HTTP and SSE checks in all 18 configurations. Each configuration returned the same direct answer through all three entry points and rejected context overflow with HTTP 400. Auto and strict Vulkan recorded actual output-projection submissions in both the CLI and server. With the ICD hidden, Auto passed the same generation checks on CPU and strict Vulkan exited 2 in both entry points.
+
+Single and grouped text JEV passed all nine F32 KV combinations of the three GGUFs and CPU, Auto, and strict Vulkan. Each CLI scorer matched its HTTP response within the serialization tolerance, and both modes selected `A`. The device rows recorded Vulkan submissions in the server and both CLI scorers.
+
+The 1,281-token IQ4_NL-16GB F32 CPU replay crossed the 1,024-token sliding window and matched both reference greedy IDs. The two-step comparison reached 2.532% relative L2 and 0.009781 KL, with one step passing all three gates. Rust took 2,526.96 s and llama.cpp took 669.57 s for the measured prefill and decode steps under shared load.
+
+The F32 KV captures gave the following same-host prefill and decode totals, excluding model initialization. The oracle used one-token microbatches without weight repacking. This was a shared machine with overlapping workloads.
+
+| GGUF | Rust CPU (s) | Rust Auto (s) | Rust strict Vulkan (s) | Pinned llama.cpp CPU (s) |
+| --- | ---: | ---: | ---: | ---: |
+| IQ4_NL | 15.07 | 14.58 | 15.93 | 12.28 |
+| IQ4_NL-16GB | 18.20 | 14.58 | 18.14 | 4.53 |
+| UD-Q8_K_XL | 37.25 | 30.29 | 23.38 | 9.65 |
+
+The native library regression against upstream `8ece3c699` found 1,995 passed, 22 failed, and 290 ignored at baseline. `064c92830` had 2,002 passed, 22 failed, and 291 ignored. The 22 failure names matched exactly. The binary targets matched the baseline metadata.
+
+The published `mtp.safetensors` exposed a startup diagnostic mismatch. The CLI rejected DSpark for Inkling, while the server first attempted to open the sidecar as a GGUF. `d153c488` applies the same target-architecture check before opening the sidecar. On the same host, both entry points returned exit 1 and identified the missing DSpark verify path for `inkling2_loop` and `inkling2`. The repaired binaries passed the CLI, JSON HTTP, SSE, context overflow and device submission checks again for IQ4_NL-16GB F32 Auto and UD-Q8_K_XL F16 strict Vulkan. The eight-token thinking-enabled CPU probe matched the visible text in JSON and SSE with `finish_reason=length`, and the CLI emitted the expected `<think>` opener. The repaired library recorded 2,002 passed, 22 failed, and 291 ignored, with the same failure names as upstream.
+
+The weight receipts, hashed binaries, captures and per-case results are under `/root/rmi-inkling-35709` on the validation host.
+
 ## Coverage and remaining work
 
 | Capability | Weight / KV | CPU | Auto | Strict Vulkan |
 | --- | --- | --- | --- | --- |
 | Generation and independent same-weight logits | IQ4_NL / F32 and F16 | CLI, JSON and SSE passed. Numeric and greedy gates failed. | CLI, JSON and SSE passed with Vulkan submissions. Numeric and greedy gates failed. | CLI, JSON and SSE passed with Vulkan submissions. Numeric and greedy gates failed. |
 | Generation and independent same-weight logits | IQ4_NL-16GB / F32 and F16 | CLI, JSON and SSE passed. The numeric gate failed for both KV modes. F32 also missed one greedy ID. | Same results with Vulkan submissions. | Same results with Vulkan submissions. |
-| Generation and independent same-weight logits | Legacy BF16/NVFP4 / F32 | CLI, JSON and SSE passed. Greedy IDs matched. The numeric gate failed. | Integrated, result unavailable | Output projection integrated, result unavailable |
-| Generation and independent same-weight logits | Legacy BF16/NVFP4 / F16 | CLI, JSON and SSE passed. Logit comparison result unavailable. | Integrated, result unavailable | Output projection integrated, result unavailable |
-| Single and grouped text JEV | All three / F32 | Both passed for IQ4_NL-16GB. The other two file results are pending. | Both passed for IQ4_NL-16GB with Vulkan submissions. The other two file results are pending. | Integrated, results pending |
+| Generation and independent same-weight logits | Legacy BF16/NVFP4 / F32 and F16 | CLI, JSON and SSE passed. Greedy IDs matched. The numeric gate failed. | Same results with Vulkan submissions. | Same results with Vulkan submissions. |
+| Single and grouped text JEV | All three / F32 | Both passed for all three files. | Both passed for all three files with Vulkan submissions. | Both passed for all three files with Vulkan submissions. |
+| Replay across the sliding window | IQ4_NL-16GB / F32 | Both greedy IDs matched after 1,281 tokens. One step exceeded the relative L2 limit. | Unmeasured at this input length | Unmeasured at this input length |
 | Batched prompt, full-model Vulkan | All three | Prefill currently visits one token at a time | CPU layer visits | CPU layer visits |
 | Optional DSpark draft | BF16 `mtp.safetensors` | Downloaded and verified, runtime pending | Runtime pending | Runtime pending |
 
-The Vulkan path uses the shared output linear kernel. For an IQ4_NL head, it widens codebook values to signed bytes while preserving the original FP16 block scales. The CPU executes relative-position attention, short convolution, loop state, routing and expert projections. Reusing the existing Qwen35 DSpark verifier requires a different state interface. Inkling 2 will need draft inputs from its target-layer taps and rollback of per-visit KV and convolution state. Tool calls, external vision projectors, and long-context accuracy are also pending.
+The Vulkan path uses the shared output linear kernel. For an IQ4_NL head, it widens codebook values to signed bytes while preserving the original FP16 block scales. The CPU executes relative-position attention, short convolution, loop state, routing and expert projections. Reusing the existing Qwen35 DSpark verifier requires a different state interface. Inkling 2 will need draft inputs from its target-layer taps and rollback of per-visit KV and convolution state. Tool calls and external vision projectors remain unimplemented. The replay probes the sliding-window boundary at one prompt length with IQ4_NL-16GB and F32 KV.
 
 The review checked the legacy visit-to-layer fold, separated the replay caches, corrected the Q8_0 activation block contract for 1,152-wide IQ4_NL experts, and handled output reasoning and stop tokens. The first remote library baseline was 1,848 passed, 9 failed and 132 ignored. A Vulkan/parity-trace all-targets check passed before the last review edits. The macOS ARM64 release-fast library run completed with 1,865 passed, 0 failed, and 129 ignored. This included the synthetic IQ4_NL tail-block, NVFP4 scale, depth mix, short convolution, and reasoning tests. The pre-merge source passed the Vulkan/parity-trace all-targets compile check on macOS.
