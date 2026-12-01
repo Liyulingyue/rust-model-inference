@@ -16,10 +16,13 @@ shader_names=(
     q2_k_matmul
     q3_k_matmul
     trellis
+    weight_only_matmul
+    cached_attention
     q4_0_matmul
     q4_0_matmul_tiled_dp4a
     q4_1_matmul
     q4_k_matmul
+    q4_k_matmul_tiled_dp4a
     q4_k_matmul_cooperative
     q5_0_matmul
     q5_1_matmul
@@ -33,11 +36,13 @@ shader_names=(
     f32_matmul
     mlx_affine_matmul
     rms_norm
+    rms_norm_exact
     qk_norm_rope
     qk_norm_rope_interleaved
     kv_write
     attention_scores
     softmax
+    softmax_exact
     attention_values
     attention_values_f32
     timestral
@@ -76,6 +81,7 @@ shader_names=(
     attention_scores_f32
     attention_values_f32_kv
     softmax_f32
+    softmax_f32_exact
     nemotron_h_ssm_conv
     nemotron_h_ssm_dt
     nemotron_h_ssm_scan

@@ -26,8 +26,14 @@ impl Default for EncodeOptions {
 enum PreTokenizer {
     Qwen2,
     Qwen35,
-    HunyuanDense,
+    /// Hunyuan-MT / Hy-MT (GGUF `tokenizer.ggml.pre = "hunyuan"`). One regex
+    /// pass, the "original from tokenizer.json" form:
+    /// `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ...`
+    /// Note the digit rule is `\p{N}` — **one digit per piece**, unlike
+    /// [`PreTokenizer::HunyuanDense`], which runs `\p{N}{1,3}` as a separate
+    /// first pass.
     Hunyuan,
+    HunyuanDense,
     Lfm2,
     LlamaBpe,
     Gemma4,
@@ -76,7 +82,14 @@ struct SpecialToken {
 }
 
 #[derive(Debug)]
+struct EmbeddedByteLevel {
+    ordinary: tokenizers::Tokenizer,
+    parse_control: tokenizers::Tokenizer,
+}
+
+#[derive(Debug)]
 pub struct BPETokenizer {
+    huggingface: Option<Box<EmbeddedByteLevel>>,
     tokens: Vec<String>,
     token_types: Vec<TokenType>,
     token_to_id: HashMap<String, u32>,
@@ -394,6 +407,7 @@ impl BPETokenizer {
         let eos_id = token_to_id.get("<|endoftext|>").copied();
 
         let tokenizer = Self {
+            huggingface: None,
             tokens,
             token_types,
             token_to_id,
@@ -508,6 +522,7 @@ impl BPETokenizer {
         semantic_token_names.insert("endoftext".into(), token_to_id["<|endoftext|>"]);
 
         let tokenizer = BPETokenizer {
+            huggingface: None,
             tokens,
             token_types,
             token_to_id,
@@ -543,9 +558,12 @@ impl BPETokenizer {
         let gemma4 = match get_meta("tokenizer.ggml.model") {
             Some(MetaValue::String(value)) if value == "gpt2" => false,
             Some(MetaValue::String(value)) if value == "gemma4" => true,
+            Some(MetaValue::String(value)) if value == "huggingface" => {
+                return Self::from_huggingface_metadata(get_meta);
+            }
             Some(MetaValue::String(value)) => {
                 return Err(format!(
-                    "Unsupported tokenizer.ggml.model {value:?}; expected gpt2 or gemma4"
+                    "Unsupported tokenizer.ggml.model {value:?}; expected gpt2, gemma4 or huggingface"
                 ));
             }
             _ => return Err("Missing or invalid tokenizer.ggml.model".into()),
@@ -806,6 +824,7 @@ impl BPETokenizer {
         };
 
         Ok(Self {
+            huggingface: None,
             tokens,
             token_types,
             token_to_id,
@@ -824,6 +843,91 @@ impl BPETokenizer {
                 get_meta("tokenizer.ggml.normalizer.nfc"),
                 "tokenizer.ggml.normalizer.nfc",
             )?,
+        })
+    }
+
+    fn from_huggingface_metadata(
+        get_meta: impl Fn(&str) -> Option<MetaValue>,
+    ) -> Result<Self, String> {
+        let Some(MetaValue::String(json)) = get_meta("tokenizer.huggingface.json") else {
+            return Err("Missing tokenizer.huggingface.json".into());
+        };
+        let tokenizer = tokenizers::Tokenizer::from_bytes(json.as_bytes())
+            .map_err(|error| format!("Invalid Hugging Face tokenizer: {error}"))?;
+        if !matches!(
+            tokenizer.get_decoder(),
+            Some(tokenizers::decoders::DecoderWrapper::ByteLevel(_))
+        ) {
+            return Err("Embedded Hugging Face tokenizer requires a ByteLevel decoder".into());
+        }
+        let vocab = tokenizer.get_vocab(true);
+        let added = tokenizer.get_added_tokens_decoder();
+        let mut tokens = vec![String::new(); vocab.len()];
+        let mut token_types = vec![TokenType::Normal; vocab.len()];
+        let mut special_tokens = Vec::new();
+        for (text, &id) in &vocab {
+            let slot = tokens
+                .get_mut(id as usize)
+                .ok_or("Tokenizer vocabulary IDs must be dense")?;
+            if text.is_empty() || !slot.is_empty() {
+                return Err("Tokenizer vocabulary contains empty tokens or duplicate IDs".into());
+            }
+            *slot = text.clone();
+            if let Some(token) = added.get(&id) {
+                let kind = if token.special {
+                    TokenType::Control
+                } else {
+                    TokenType::UserDefined
+                };
+                token_types[id as usize] = kind;
+                special_tokens.push(SpecialToken {
+                    text: text.clone(),
+                    id,
+                    kind,
+                });
+            }
+        }
+        let bos_id = optional_token_id(
+            get_meta("tokenizer.ggml.bos_token_id"),
+            "tokenizer.ggml.bos_token_id",
+        )?;
+        let eos_id = optional_token_id(
+            get_meta("tokenizer.ggml.eos_token_id"),
+            "tokenizer.ggml.eos_token_id",
+        )?;
+        validate_token_id(bos_id, tokens.len(), "tokenizer.ggml.bos_token_id")?;
+        validate_token_id(eos_id, tokens.len(), "tokenizer.ggml.eos_token_id")?;
+        let byte_decoder = build_byte_encoder()
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.chars().next().unwrap(), i as u8))
+            .collect();
+        let semantic_tokens = QWEN_SEMANTIC_TOKENS
+            .iter()
+            .filter_map(|&(text, name)| vocab.get(text).map(|&id| (name.to_owned(), id)))
+            .collect();
+        let mut ordinary = tokenizer.clone();
+        ordinary.set_encode_special_tokens(true);
+        Ok(Self {
+            huggingface: Some(Box::new(EmbeddedByteLevel {
+                ordinary,
+                parse_control: tokenizer,
+            })),
+            tokens,
+            token_types,
+            token_to_id: vocab.into_iter().collect(),
+            merge_ranks: HashMap::new(),
+            byte_encoder: Vec::new(),
+            byte_decoder,
+            pre: PreTokenizer::Gpt4o,
+            special_tokens,
+            semantic_tokens,
+            bos_id,
+            eos_id,
+            add_bos: false,
+            add_eos: false,
+            byte_fallback: false,
+            normalize_nfc: false,
         })
     }
 
@@ -890,6 +994,17 @@ impl BPETokenizer {
     }
 
     pub fn encode(&self, text: &str, options: EncodeOptions) -> Vec<u32> {
+        if let Some(tokenizers) = &self.huggingface {
+            let tokenizer = if options.parse_special {
+                &tokenizers.parse_control
+            } else {
+                &tokenizers.ordinary
+            };
+            return tokenizer
+                .encode_fast(text, options.add_special)
+                .map(|encoding| encoding.get_ids().to_vec())
+                .unwrap_or_default();
+        }
         let mut ids = self.encode_partitioned(text, options.parse_special);
         if self.pre == PreTokenizer::Gemma4 {
             ids.insert(0, self.bos_id.expect("Gemma4 requires bos_id"));
@@ -1005,8 +1120,10 @@ impl BPETokenizer {
         if matches!(kind, TokenType::Control | TokenType::Unknown) && !render_special {
             return Vec::new();
         }
-        if let Some(byte) = hex_byte(token) {
-            return vec![byte];
+        if self.huggingface.is_none() {
+            if let Some(byte) = hex_byte(token) {
+                return vec![byte];
+            }
         }
         if self.pre == PreTokenizer::Gemma4 && kind == TokenType::Normal {
             // Gemma4 token pieces are raw UTF-8 but use the SentencePiece `▁`
@@ -2198,7 +2315,7 @@ fn scan_qwen_ranges(text: &str, pre: PreTokenizer) -> Vec<Range<usize>> {
                 while pos - start < 3 && values.get(pos).copied().is_some_and(is_number) {
                     pos += 1;
                 }
-            } else if pre != PreTokenizer::Mellum2 {
+            } else if !matches!(pre, PreTokenizer::Mellum2 | PreTokenizer::Hunyuan) {
                 while values.get(pos).copied().is_some_and(is_number) {
                     pos += 1;
                 }
@@ -2501,6 +2618,37 @@ mod tests {
     }
 
     #[test]
+    /// `tokenizer.ggml.pre = "hunyuan"` (Hunyuan-MT / Hy-MT2-7B / Hy-MT3-7B)
+    /// runs ONE regex pass, whose digit rule is `\p{N}`: every digit is its
+    /// own piece. `HunyuanDense` (1.8B / 30B) instead runs `\p{N}{1,3}` as a
+    /// separate first pass, so the two pre-tokenizers must not share the digit
+    /// branch. Both regexes were read from the official `tokenizer.json`
+    /// (`pre_tokenizer.pretokenizers[0].pattern`):
+    ///   hunyuan        -> (?i:'s|'t|...)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}|...
+    ///   hunyuan-dense  -> \p{N}{1,3} then [一-龥぀-ゟ゠-ヿ]+ then the rest
+    /// A digit run kept as one piece can never be re-split by BPE, so this
+    /// changes real token IDs for any prompt containing a multi-digit number.
+    #[test]
+    fn hy_scanner_isolates_each_digit_but_hy_dense_chunks_them() {
+        assert_eq!(
+            scan_qwen_words("6124c78e", PreTokenizer::Hunyuan),
+            ["6", "1", "2", "4", "c", "7", "8", "e"]
+        );
+        assert_eq!(
+            scan_qwen_words("价格是12345元", PreTokenizer::Hunyuan),
+            ["价格是", "1", "2", "3", "4", "5", "元"]
+        );
+        // The dense sibling keeps the 1-3 digit chunks.
+        assert_eq!(
+            scan_qwen_words("6124c78e", PreTokenizer::HunyuanDense),
+            ["612", "4", "c", "78", "e"]
+        );
+        assert_eq!(
+            scan_qwen_words("价格是12345元", PreTokenizer::HunyuanDense),
+            ["价格是", "123", "45", "元"]
+        );
+    }
+
     fn hy_dense_scanner_isolates_numbers_han_and_combining_marks() {
         assert_eq!(
             scan_qwen_words("6124c78e", PreTokenizer::HunyuanDense),

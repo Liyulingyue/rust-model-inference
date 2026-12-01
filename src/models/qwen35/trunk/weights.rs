@@ -513,6 +513,17 @@ impl<'a> HybridTrunk<'a> {
         config: Qwen35Config,
         edge0: bool,
     ) -> Result<Self, String> {
+        Self::load_trunk_with(source, config, edge0, |source, name| {
+            load_weight(source, name)
+        })
+    }
+
+    pub(crate) fn load_trunk_with(
+        source: &'a dyn TensorSource,
+        config: Qwen35Config,
+        edge0: bool,
+        load_weight: impl Fn(&'a dyn TensorSource, &str) -> Option<Weight<'a>>,
+    ) -> Result<Self, String> {
         let has_trellis = source.metadata("trellis.version").is_some();
         let coded = |name: &str| has_trellis && crate::ops::kernel::trellis::is_coded(source, name);
         let expanded = crate::models::edge0::weights::is_expanded(source);
