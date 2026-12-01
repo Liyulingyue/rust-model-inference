@@ -39,11 +39,11 @@ jobs:
       # then one multiply-add per super-block -- see
       # `src/ops/quant/kquant_i32_first.rs`). The AVX2 half of that contract
       # can only be checked on x86, and the CI runners are x86, so the check
-      # belongs here: the AVX2 kernel has to agree with the reference bit for
+      # belongs here. The AVX2 kernel has to agree with the reference bit for
       # bit, which is what makes the GPU shader -- one shader for every
       # architecture -- bit-exact with the CPU everywhere.
       - name: The K-quant AVX2 kernel follows the shared order
-        run: cargo test --locked --lib ops::quant::kquant_i32_first::tests::
+        run: 'cargo test --locked --lib ops::quant::kquant_i32_first::tests::'
       - run: cargo test --locked --lib raw_hidden_
       - run: 'cargo test --locked --lib models::vela3::'
       - run: 'cargo test --locked --lib models::qwen3::tests::'
@@ -220,7 +220,7 @@ jobs:
       # transcription is caught without a device -- and it runs on every
       # architecture, because the shader no longer has an architecture switch.
       - name: The K-quant shader arithmetic follows the shared order
-        run: cargo test --locked --features vulkan --lib vulkan::kquant_parity::tests::
+        run: 'cargo test --locked --features vulkan --lib vulkan::kquant_parity::tests::'
       # The numeric tier is resolved from the model's declaration and the
       # device's capabilities -- a capability check, never a measurement. It
       # needs no device.
