@@ -34,6 +34,17 @@ printf 'The capital of France is' > /tmp/inkling-prompt.txt
 
 The probe defaults to one-token microbatches and disables weight repacking and flash attention. `INKLING_LLAMA_BATCH=1` enables a 128-token microbatch and `INKLING_LLAMA_REPACK=1` enables weight repacking. `INKLING_LLAMA_CHECKPOINTS=1` dumps intermediate F32 arrays. Context capacity grows to fit the input and the requested decode. Use a fresh output prefix on every capture.
 
+To compare two llama.cpp settings on the same decode history, extract the first run's greedy IDs and pass the file as `INKLING_LLAMA_REPLAY_IDS` on the second run. Use the same prompt and a step count equal to the number of IDs in the file.
+
+```bash
+awk '$1 == "step" { print $3 }' /tmp/inkling-reference.ids >/tmp/inkling-replay.tokens
+INKLING_LLAMA_REPLAY_IDS=/tmp/inkling-replay.tokens INKLING_LLAMA_REPACK=1 \
+  "$ORACLE/build/inkling-logits" "$MODEL" /tmp/inkling-prompt.txt \
+  /tmp/inkling-repacked "$(wc -l </tmp/inkling-replay.tokens)" 8 f32 >/tmp/inkling-repacked.ids
+```
+
+The second run records its own greedy predictions in `inkling-repacked.ids`. Compare the corresponding F32 arrays with `compare.metrics`.
+
 ```bash
 RMI_INKLING_MODEL="$MODEL" \
 RMI_INKLING_PROMPT=/tmp/inkling-prompt.txt \
@@ -47,7 +58,7 @@ python3 tools/oracle/inkling2/compare.py /tmp/inkling-reference.ids \
   /tmp/inkling-reference /tmp/inkling-rust.jsonl
 ```
 
-The Rust test checks exact prompt IDs, then feeds the reference's greedy tokens back for subsequent steps. This keeps every logit comparison on the same context even if a prediction changes. A second tokenizer fixture can be checked using `RMI_INKLING_TOKENIZER_PROBE` and `RMI_INKLING_TOKENIZER_IDS`. Capture tokenizer-only IDs with the C++ probe's step count set to zero. The comparator checks all 200,058 values at each step, requires matching greedy IDs and applies relative L2 ≤ 0.02 and reference-to-Rust KL ≤ 0.01. Quantized projections and floating-point reductions are assessed with tolerances.
+The Rust test checks exact prompt IDs, then feeds the reference's greedy tokens back for subsequent steps. This keeps every logit comparison on the same context even if a prediction changes. A second tokenizer fixture can be checked using `RMI_INKLING_TOKENIZER_PROBE` and `RMI_INKLING_TOKENIZER_IDS`. Capture tokenizer-only IDs with the C++ probe's step count set to zero. The comparator checks all 200,058 values at each step. It reports `greedy_match` and `numeric_pass` separately. The numeric limits are relative L2 ≤ 0.02 and reference-to-Rust KL ≤ 0.01. The combined `pass` field and exit status require both checks. Quantized projections and floating-point reductions are assessed with tolerances.
 
 The tokenizer fixture is `  中文 Ελληνικά can't é 12345 <|message_model|><|content_text|>`. It starts with two spaces and uses `e` followed by U+0301. The long-context probe uses `" Paris" * 1280 + "."` with no final newline and requests two decode steps. This yields 1,281 prompt tokens and crosses the 1,024-token sliding window.
 

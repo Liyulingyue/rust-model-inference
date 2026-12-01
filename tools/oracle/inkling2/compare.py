@@ -65,11 +65,12 @@ def main():
         if report["greedy_reference"] != int(fields[index][2]):
             raise ValueError(f"Reference IDs and logits disagree at step {index}")
         report["step"] = index
-        report["pass"] = (
-            report["greedy_reference"] == report["greedy_actual"]
-            and report["relative_l2"] <= opts.max_relative_l2
+        report["greedy_match"] = report["greedy_reference"] == report["greedy_actual"]
+        report["numeric_pass"] = (
+            report["relative_l2"] <= opts.max_relative_l2
             and report["kl_reference_actual"] <= opts.max_kl
         )
+        report["pass"] = report["greedy_match"] and report["numeric_pass"]
         reports.append(report)
     print(json.dumps(reports, indent=2))
     return 0 if all(row["pass"] for row in reports) else 1

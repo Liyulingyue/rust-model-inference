@@ -143,6 +143,33 @@ The published `mtp.safetensors` exposed a startup diagnostic mismatch. The CLI r
 
 The weight receipts, hashed binaries, captures and per-case results are under `/root/rmi-inkling-35709` on the validation host.
 
+### Port 36206
+
+On 2026-12-01, an EPYC 9334 host downloaded the three GGUF files directly from the pinned ModelScope revision and verified each SHA-256. The host built Rust `36a9d19f` with Rust 1.99.1, `release-fast`, LTO and debug information disabled, and the `vulkan` and `parity-trace` features. Both pinned llama.cpp builds passed the binary and shared-library hash checks. All runs below used four inference threads and CPU inference.
+
+The short suite uses the five-token capital prompt, the English oxygen prompt, and a Chinese question about the color of the sky. All 18 captures matched the prompt and Unicode tokenizer IDs. Each case generated six reference-driven steps. The numeric columns use relative L2 ≤ 2% and KL ≤ 0.01.
+
+| GGUF | KV | Numeric steps passed | Greedy IDs matched | Peak relative L2 | Peak KL |
+| --- | --- | ---: | ---: | ---: | ---: |
+| IQ4_NL | F32 | 10/18 | 16/18 | 4.495% | 0.008736 |
+| IQ4_NL | F16 | 10/18 | 17/18 | 6.794% | 0.003862 |
+| IQ4_NL-16GB | F32 | 6/18 | 17/18 | 7.191% | 0.010642 |
+| IQ4_NL-16GB | F16 | 6/18 | 17/18 | 6.816% | 0.011750 |
+| UD-Q8_K_XL | F32 | 15/18 | 18/18 | 3.264% | 0.003318 |
+| UD-Q8_K_XL | F16 | 12/18 | 18/18 | 4.643% | 0.002127 |
+
+The five greedy differences had reference margins from 0.00507 to 0.15105. The IQ4_NL-16GB F32 replay across 1,281 prompt tokens reproduced the earlier window result. Both greedy IDs matched, one of two numeric steps passed, and the peaks were 2.532% relative L2 and 0.009781 KL.
+
+On the first token of IQ4_NL-16GB with F16 KV, visit 4 had a relative L2 of 2.7 × 10⁻⁷ at the SiTU output. Applying the pinned Q8_0 quantizer to both inputs changed one of 9,216 activation codes, from 24 to 23. Running both activations through the same expert's down projection gave a relative L2 of 2.56 × 10⁻⁴ between the results. That kernel reproduced the captured reference output exactly and the captured Rust output within 9.83 × 10⁻⁸ relative L2 when fed their respective inputs. Across the capital replay, 55 of 480 visits selected a different set of experts. The decode step with the largest F16 logit error changed 13 of 48 expert sets. With F32 KV, a one-code difference appeared at the visit-1 FFN input, and the next visit's Q projection reached 2.46 × 10⁻³ relative L2.
+
+Diagnostic builds tried wider clipping, residual mixing and routing reductions, attention dot and value accumulation changes, reciprocal scaling in SiTU, fused convolution, and alternate IQ4_NL accumulation orders. The combined vector candidate reduced capital F16 relative L2 from 6.816% to 3.822% and raised KL from 0.011750 to 0.023455. Fusing the last convolution tap reduced capital F32 relative L2 from 4.527% to 2.944%, with 9.192% on the oxygen prompt. These candidates failed the numeric limits.
+
+The replay probe was checked with both pinned llama.cpp builds and both KV modes. Feeding the original greedy IDs reproduced the original logits. A different forced token changed the following step, and malformed or out-of-range inputs exited 2. The revised comparator reproduced the previous metrics and combined exit status on all 18 short captures while reporting the numeric and greedy checks separately.
+
+With weight repacking enabled, the same pinned mainline reference replayed IQ4_NL-16GB on the original histories for all three prompts and both KV modes. All 36 greedy IDs matched. The peak relative L2 was 9.037% on oxygen with F32 KV. The peak KL was 0.004571 on the Chinese prompt with F16 KV.
+
+Receipts, captures and diagnostic builds are under `/root/rmi-inkling-36206`.
+
 ## Coverage and remaining work
 
 | Capability | Weight / KV | CPU | Auto | Strict Vulkan |

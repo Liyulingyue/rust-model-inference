@@ -52,6 +52,22 @@ int main(int argc, char ** argv) {
     }
     const auto kv = kv_name == "f16" ? GGML_TYPE_F16 : GGML_TYPE_F32;
 
+    std::vector<llama_token> replay;
+    if (const char * path = std::getenv("INKLING_LLAMA_REPLAY_IDS")) {
+        std::ifstream input(path);
+        replay.resize(steps);
+        for (auto & id : replay) {
+            if (!(input >> id) || id < 0) {
+                std::cerr << "Expected one valid replay token ID per step\n";
+                return 2;
+            }
+        }
+        if (!input || !(input >> std::ws).eof()) {
+            std::cerr << "Expected one valid replay token ID per step\n";
+            return 2;
+        }
+    }
+
     std::ifstream prompt_file(argv[2]);
     if (!prompt_file) {
         return 2;
@@ -68,6 +84,12 @@ int main(int argc, char ** argv) {
     }
     auto * vocab = llama_model_get_vocab(model);
     const int vocab_size = llama_vocab_n_tokens(vocab);
+    if (!replay.empty() && *std::max_element(replay.begin(), replay.end()) >= vocab_size) {
+        std::cerr << "Replay token ID outside the vocabulary\n";
+        llama_model_free(model);
+        llama_backend_free();
+        return 2;
+    }
     int size = -llama_tokenize(vocab, prompt.data(), prompt.size(), nullptr, 0, false, true);
     if (size <= 0) {
         return 1;
@@ -121,10 +143,10 @@ int main(int argc, char ** argv) {
         const auto next = std::max_element(logits, logits + vocab_size) - logits;
         const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
         std::cout << "step " << step << ' ' << next << ' ' << seconds << '\n';
-        if (llama_vocab_is_eog(vocab, next)) {
+        if (replay.empty() && llama_vocab_is_eog(vocab, next)) {
             break;
         }
-        ids.assign(1, next);
+        ids.assign(1, replay.empty() ? next : replay[step]);
     }
     llama_free(ctx);
     llama_model_free(model);
