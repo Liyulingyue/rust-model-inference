@@ -811,7 +811,7 @@ are inapplicable.
 
 ## Reproduction and gaps
 
-See the [commands](README.md) and [CLI and HTTP usage](../../../docs/develop/MING_IMAGE.md).
+See the [commands](README.md) and [CLI and HTTP usage](../../../docs/usage/ming-image.md).
 The full-stack text gate still fails after layer 16 in the pinned ROCm run.
 Compare the stock and stable routers with the same diffusion dtype to
 quantify their effect on the generated image.
