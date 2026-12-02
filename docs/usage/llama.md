@@ -54,7 +54,7 @@ Granite 用 Granite 原生 chat template（`forward.rs:192-195`）：
 
 - `granite.attention.scale` metadata 若存在会覆盖默认的 `1/sqrt(n_embd_head)`
 - 已确认 `src/models/llama/trunk/forward.rs` 在 Granite 路径下使用这个 scale
-- 文档 [OPTIMIZATION.md](../../OPTIMIZATION.md) 中 Apple Silicon 性能基准
+- 文档 [OPTIMIZATION.md](../develop/OPTIMIZATION.md) 中 Apple Silicon 性能基准
   使用 `Qwen3-0.6B`，不覆盖 Granite
 
 ## 3. Nanbeige4.2-3B
@@ -150,7 +150,7 @@ cargo run --release --bin server -- \
 `--jev` 是 OpenJEV 风格的 single-forward-pass 决策评分模式：跳过自回归
 生成，直接读最后一层 logits 对候选 label tokens (A/B/C/…) 做 softmax。
 通用协议、3 种 mode、JSON 输出、已知限制见
-[`docs/develop/jev.md`](../develop/jev.md) 和
+[`docs/usage/jev.md`](jev.md) 和
 [`docs/usage/qwen3.md` §10](qwen3.md)。
 
 ### 9.1 Arch 路由

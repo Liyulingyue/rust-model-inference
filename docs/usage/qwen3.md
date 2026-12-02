@@ -432,7 +432,7 @@ cargo run --release --bin server -- \
 
 `--jev` 是 OpenJEV 风格的 single-forward-pass 决策评分模式 —— 完整协议、
 跨 trunk 实现现状、chat template 差异、限制等全局性内容见
-[`docs/develop/jev.md`](../develop/jev.md)。
+[`docs/usage/jev.md`](jev.md)。
 
 Qwen3 上 `--jev` 的具体用法：
 
