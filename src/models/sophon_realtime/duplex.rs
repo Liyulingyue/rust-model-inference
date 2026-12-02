@@ -288,6 +288,15 @@ impl TurnAudio {
         self.checking = false;
     }
 
+    pub(crate) fn speculative_revision(
+        &self,
+        pause_ms: usize,
+        min_speech_ms: usize,
+    ) -> Option<u64> {
+        (pause_ms > 0 && self.silence_ms >= pause_ms && self.speech_ms >= min_speech_ms.max(120))
+            .then_some(self.revision)
+    }
+
     pub(crate) fn next_check(&mut self) -> Option<(u64, f32)> {
         let &(ms, threshold) = TURN_CHECKS.get(self.next_check)?;
         if self.checking || self.speech_ms < 120 || self.silence_ms < ms {

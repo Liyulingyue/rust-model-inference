@@ -4,7 +4,7 @@ use crate::models::sophon_realtime::duplex::{
     VadConfig, INPUT_RATE,
 };
 use crate::models::sophon_realtime::SileroVadModel;
-use crate::ops::generation_runtime::{Flow, TokenSink};
+use crate::ops::generation_runtime::{Flow, TextRuntime, TokenSink};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -18,7 +18,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Mutex, OwnedSemaphorePermit};
 
 mod transport;
 pub(super) use transport::handle;
@@ -30,6 +30,7 @@ const BACKCHANNEL_FALLBACK_GRACE: Duration = Duration::from_secs(2);
 pub(super) struct RealtimeBackend {
     vad: Arc<SileroVadModel>,
     sessions: Arc<transport::Sessions>,
+    scorer: Arc<Mutex<Box<dyn TextRuntime>>>,
 }
 
 impl RealtimeBackend {
@@ -37,17 +38,24 @@ impl RealtimeBackend {
         if text.compiled_chat_template.as_ref().is_none() {
             return Err("--realtime-vad requires --jinja and a compatible chat template".into());
         }
-        text.runtime
-            .as_ref()
-            .ok_or("realtime requires a Thinker runtime")?
-            .lock()
-            .map_err(|error| error.to_string())?
-            .validate_audio_capability()?;
+        let scorer = {
+            let runtime = text
+                .runtime
+                .as_ref()
+                .ok_or("realtime requires a Thinker runtime")?
+                .lock()
+                .map_err(|error| error.to_string())?;
+            runtime.validate_audio_capability()?;
+            runtime
+                .fork_audio_scorer()
+                .ok_or("realtime requires independent Thinker audio scoring state")?
+        };
         let source = crate::GGUFLoader::from_file(path).map_err(|error| error.to_string())?;
         let vad = Arc::new(SileroVadModel::from_source(&source)?);
         Ok(Self {
             vad,
             sessions: Arc::new(transport::Sessions::new()),
+            scorer: Arc::new(Mutex::new(scorer)),
         })
     }
 }
@@ -114,6 +122,8 @@ struct Settings {
     commit_on_done: bool,
     fallback_ms: usize,
     backchannel_window: Duration,
+    speculative_pause_ms: usize,
+    speculative_min_speech_ms: usize,
 }
 
 impl Default for Settings {
@@ -135,8 +145,18 @@ impl Default for Settings {
                 .and_then(|value| value.parse::<f64>().ok())
                 .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
                 .unwrap_or(BACKCHANNEL_WINDOW),
+            speculative_pause_ms: env_millis("SOPHON_SPEC_AT", 50),
+            speculative_min_speech_ms: env_millis("SOPHON_SPEC_MIN_SPEECH", 300),
         }
     }
+}
+
+fn env_millis(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|seconds| seconds.is_finite())
+        .map_or(default, |seconds| (seconds * 1000.0).ceil() as usize)
 }
 
 #[derive(Deserialize)]
@@ -565,6 +585,29 @@ impl Drop for InferenceJob {
     }
 }
 
+struct Draft {
+    job: InferenceJob,
+    revision: u64,
+    updates: Vec<ReplyUpdate>,
+}
+
+impl Draft {
+    fn hold(&mut self, update: ReplyUpdate) {
+        if matches!(update, ReplyUpdate::Done(Err(_))) {
+            self.updates.clear();
+        } else if matches!(update, ReplyUpdate::Text(_))
+            && matches!(self.updates.last(), Some(ReplyUpdate::Text(_)))
+        {
+            self.updates.pop();
+        }
+        self.updates.push(update);
+    }
+
+    fn usable(&self) -> bool {
+        !matches!(self.updates.last(), Some(ReplyUpdate::Done(Err(_))))
+    }
+}
+
 struct Session {
     id: String,
     settings: Settings,
@@ -578,6 +621,7 @@ struct Session {
     history: VecDeque<Turn>,
     queued: Option<u64>,
     reply: Option<InferenceJob>,
+    draft: Option<Draft>,
     check: Option<InferenceJob>,
     interrupted: Option<(u64, Instant)>,
 }
@@ -597,6 +641,7 @@ impl Session {
             history: VecDeque::new(),
             queued: None,
             reply: None,
+            draft: None,
             check: None,
             interrupted: None,
         }
@@ -664,6 +709,7 @@ impl Session {
                 if self.check.take().is_some() {
                     self.audio.invalidate_check();
                 }
+                self.discard_draft();
                 self.settings = updated;
                 events.push(json!({"type":"session.updated","session":self.describe(state)}));
             }
@@ -701,6 +747,7 @@ impl Session {
                 };
                 if let Some(config) = self.settings.vad {
                     self.audio.append(&samples)?;
+                    self.discard_stale_draft();
                     if self
                         .check
                         .as_ref()
@@ -732,6 +779,7 @@ impl Session {
                 }
                 self.samples += samples.len();
                 if let Some(frame) = frame {
+                    self.discard_draft();
                     self.camera = Some((Arc::new(frame), Instant::now()));
                 }
             }
@@ -808,8 +856,13 @@ impl Session {
                     .unwrap_or(played_ms)
                     .checked_mul(24)
                     .ok_or("playback timestamp overflow")?;
+                let previous_commit = playback.committed;
                 playback.acknowledge(played, committed, truncate)?;
+                let history_changed = previous_commit != playback.committed;
                 let ledger = playback.ledger();
+                if truncate || history_changed {
+                    self.discard_draft();
+                }
                 if truncate && self.is_active(number) {
                     self.interrupt("audio_truncated", &mut events);
                 }
@@ -835,6 +888,7 @@ impl Session {
                 playback.acknowledged = Some(samples);
                 playback.committed = samples;
                 playback.truncate(samples);
+                self.discard_draft();
                 if self.is_active(number) {
                     self.interrupt("audio_truncated", &mut events);
                 }
@@ -849,10 +903,18 @@ impl Session {
 
     fn clear_input(&mut self) {
         self.check.take();
+        self.discard_draft();
         self.audio.clear();
         self.manual.clear();
         self.interrupted = None;
         self.vad.reset(self.samples / 16);
+    }
+
+    fn recent_camera(&self) -> Option<Arc<Vec<u8>>> {
+        self.camera
+            .as_ref()
+            .filter(|(_, time)| time.elapsed() < Duration::from_secs(3))
+            .map(|(frame, _)| frame.clone())
     }
 
     fn commit(
@@ -898,6 +960,7 @@ impl Session {
             return Err("commit requires buffered speech".into());
         }
         self.check.take();
+        self.discard_draft();
         self.interrupted = None;
         if let Some(ms) = self.vad.finish(self.samples / 16) {
             events.push(
@@ -931,12 +994,7 @@ impl Session {
             }
             (audio, Some(continuation), None)
         } else {
-            let image = self
-                .camera
-                .as_ref()
-                .filter(|(_, time)| time.elapsed() < Duration::from_secs(3))
-                .map(|(frame, _)| frame.clone());
-            (Arc::new(audio), None, image)
+            (Arc::new(audio), None, self.recent_camera())
         };
         self.history.push_back(Turn {
             number: self.turn,
@@ -1104,21 +1162,88 @@ enum Update {
         checked_at: Instant,
         result: Result<TurnProbabilities, String>,
     },
-    Text {
-        turn: u64,
-        text: String,
-    },
-    Audio {
-        turn: u64,
-        samples: Vec<f32>,
-    },
-    Done {
-        turn: u64,
-        result: Result<(String, bool), String>,
+    Reply {
+        job: Arc<AtomicBool>,
+        output: ReplyUpdate,
     },
 }
 
+enum ReplyUpdate {
+    Text(String),
+    Audio(Vec<f32>),
+    Done(Result<(String, bool), String>),
+}
+
+struct ReplyInput {
+    number: u64,
+    audio: Arc<Vec<f32>>,
+    image: Option<Arc<Vec<u8>>>,
+    continuation: Option<Continuation>,
+}
+
 impl Session {
+    fn speculative_revision(&self) -> Option<u64> {
+        self.audio.speculative_revision(
+            self.settings.speculative_pause_ms,
+            self.settings.speculative_min_speech_ms,
+        )
+    }
+
+    fn discard_draft(&mut self) {
+        if let Some(draft) = self.draft.take() {
+            log::debug!(
+                "Sophon realtime draft discarded: session={} revision={}",
+                self.id,
+                draft.revision
+            );
+        }
+    }
+
+    fn discard_stale_draft(&mut self) {
+        if self
+            .draft
+            .as_ref()
+            .is_some_and(|draft| Some(draft.revision) != self.speculative_revision())
+        {
+            self.discard_draft();
+        }
+    }
+
+    fn commit_automatic(&mut self, events: &mut Vec<Value>) -> Result<(), String> {
+        self.discard_stale_draft();
+        let draft = self.draft.take();
+        let result = self.commit(true, None, events);
+        self.draft = draft;
+        result
+    }
+
+    fn start_draft(&mut self, state: &AppState, sender: &mpsc::Sender<Update>) {
+        if self.draft.is_some() {
+            return;
+        }
+        let Some(revision) = self.speculative_revision() else {
+            return;
+        };
+        let Ok(permit) = state.generation_slot.clone().try_acquire_owned() else {
+            return;
+        };
+        let input = ReplyInput {
+            number: self.turn + 1,
+            audio: Arc::new(self.audio.utterance.clone()),
+            image: self.recent_camera(),
+            continuation: None,
+        };
+        log::debug!(
+            "Sophon realtime draft scheduled: session={} revision={revision}",
+            self.id
+        );
+        self.draft = Some(Draft {
+            job: self.spawn_reply(state, sender, input, Some(permit)),
+            revision,
+            updates: Vec::new(),
+        });
+    }
+
     fn drive(&mut self, state: &AppState, sender: &mpsc::Sender<Update>, events: &mut Vec<Value>) {
         if self.reply.is_some() {
             return;
@@ -1144,15 +1269,13 @@ impl Session {
                     events,
                 )
             {
-                let _ = self.commit(true, None, events);
+                let _ = self.commit_automatic(events);
             }
-        }
-        if self.check.is_some() {
-            return;
         }
         if let Some(number) = self.queued.take() {
             self.start_reply(number, state, sender, events);
         } else if self.settings.vad.is_some() && self.settings.auto_response {
+            self.start_draft(state, sender);
             if let Some((revision, threshold)) = self.audio.next_check() {
                 let cancelled = Arc::new(AtomicBool::new(false));
                 let checked_at = Instant::now();
@@ -1163,6 +1286,7 @@ impl Session {
                 let state = state.clone();
                 let sender = sender.clone();
                 let language = self.settings.language;
+                let session_id = self.id.clone();
                 let said = self
                     .history
                     .back()
@@ -1170,29 +1294,8 @@ impl Session {
                     .unwrap_or_default();
                 let audio = self.audio.utterance.clone();
                 tokio::spawn(async move {
-                    let result = inference(&state, cancelled, move |backend| {
-                        let text = &backend.text;
-                        let template = text
-                            .compiled_chat_template
-                            .as_ref()
-                            .as_ref()
-                            .ok_or("Sophon realtime needs a chat template")?;
-                        let mut runtime = text
-                            .runtime
-                            .as_ref()
-                            .ok_or("missing audio runtime")?
-                            .lock()
-                            .map_err(|error| error.to_string())?;
-                        score_turn(
-                            runtime.as_mut(),
-                            text.tokenizer.as_ref(),
-                            template,
-                            language,
-                            &said,
-                            &audio,
-                        )
-                    })
-                    .await;
+                    let result =
+                        check_turn(&state, cancelled, language, said, audio, session_id).await;
                     let _ = sender
                         .send(Update::Check {
                             revision,
@@ -1220,24 +1323,43 @@ impl Session {
             return;
         };
         let continuation = turn.continuation.clone();
+        let continued_from = continuation.as_ref().map(|part| part.from);
         turn.playback = Some(Playback {
             language: self.settings.language,
             commit_on_done: self.settings.commit_on_done,
             ..Playback::default()
         });
         let image = turn.image.take();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        self.reply = Some(InferenceJob {
+        let input = ReplyInput {
             number,
-            cancelled: cancelled.clone(),
-        });
+            audio,
+            image,
+            continuation,
+        };
+        let (job, held) = match self.draft.take() {
+            Some(draft) if draft.job.number == number && draft.usable() => {
+                let buffered_pcm = draft
+                    .updates
+                    .iter()
+                    .filter(|out| matches!(out, ReplyUpdate::Audio(_)))
+                    .count();
+                log::debug!(
+                    "Sophon realtime draft released: session={} revision={} buffered_pcm={buffered_pcm}",
+                    self.id,
+                    draft.revision
+                );
+                (draft.job, draft.updates)
+            }
+            _ => (self.spawn_reply(state, sender, input, None), Vec::new()),
+        };
+        self.reply = Some(job);
         let response_id = self.response_id(number);
         let item_id = self.assistant_id(number);
         let mut response = json!({"id":response_id,"object":"realtime.response","status":"in_progress","output":[]});
-        if let Some(continuation) = &continuation {
+        if let Some(from) = continued_from {
             response["metadata"] = json!({
                 "reason":"backchannel",
-                "continued_response_id":self.response_id(continuation.from),
+                "continued_response_id":self.response_id(from),
             });
         }
         events
@@ -1248,9 +1370,30 @@ impl Session {
             json!({"type":"response.content_part.added","response_id":response_id,
             "item_id":item_id,"output_index":0,"content_index":0,"part":{"type":"output_audio"}}),
         );
+        for output in held {
+            self.apply_reply_update(number, output, events);
+        }
+    }
+
+    fn spawn_reply(
+        &self,
+        state: &AppState,
+        sender: &mpsc::Sender<Update>,
+        input: ReplyInput,
+        permit: Option<OwnedSemaphorePermit>,
+    ) -> InferenceJob {
+        let ReplyInput {
+            number,
+            audio,
+            image,
+            continuation,
+        } = input;
         let state = state.clone();
         let sender = sender.clone();
         let settings = self.settings.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker = cancelled.clone();
+        let session_id = self.id.clone();
         let history: Vec<_> = self
             .history
             .iter()
@@ -1259,7 +1402,12 @@ impl Session {
             .collect();
         tokio::spawn(async move {
             let updates = sender.clone();
-            let result = inference(&state, cancelled.clone(), move |backend| {
+            let job = worker.clone();
+            let speculative = permit.is_some();
+            let result = inference(&state, worker.clone(), permit, move |backend| {
+                if speculative {
+                    log::debug!("Sophon realtime draft inference started: session={session_id}");
+                }
                 let prompt = TurnPrompt {
                     history: &history,
                     audio: audio.as_ref(),
@@ -1269,16 +1417,24 @@ impl Session {
                     max_tokens: settings.max_tokens,
                     assistant_prefix: continuation.as_ref().map(|part| part.prefix.as_str()),
                 };
-                synthesize_reply(backend, number, &settings, prompt, &updates, &cancelled)
+                let result = synthesize_reply(backend, &settings, prompt, &updates, &job);
+                if speculative {
+                    let cancelled = job.load(Ordering::Relaxed);
+                    log::debug!(
+                        "Sophon realtime draft inference finished: session={session_id} cancelled={cancelled}"
+                    );
+                }
+                result
             })
             .await;
             let _ = sender
-                .send(Update::Done {
-                    turn: number,
-                    result,
+                .send(Update::Reply {
+                    job: worker,
+                    output: ReplyUpdate::Done(result),
                 })
                 .await;
         });
+        InferenceJob { number, cancelled }
     }
 
     fn update(&mut self, update: Update) -> Vec<Value> {
@@ -1310,7 +1466,7 @@ impl Session {
                                 return events;
                             }
                             if score.finished >= threshold {
-                                let _ = self.commit(true, None, &mut events);
+                                let _ = self.commit_automatic(&mut events);
                             } else {
                                 events.push(json!({"type":"response.listen","metadata":{
                                     "finished_probability":score.finished,"backchannel_probability":score.backchannel,
@@ -1325,20 +1481,54 @@ impl Session {
                     }
                 }
             }
-            Update::Text { turn, text } => {
+            Update::Reply { job, output } => {
+                // A dropped draft can still have pending updates for the same turn.
+                if let Some(active) = self
+                    .reply
+                    .as_ref()
+                    .filter(|active| Arc::ptr_eq(&job, &active.cancelled))
+                {
+                    self.apply_reply_update(active.number, output, &mut events);
+                } else if let Some(draft) = self
+                    .draft
+                    .as_mut()
+                    .filter(|draft| Arc::ptr_eq(&job, &draft.job.cancelled))
+                {
+                    if matches!(output, ReplyUpdate::Audio(_))
+                        && !draft
+                            .updates
+                            .iter()
+                            .any(|part| matches!(part, ReplyUpdate::Audio(_)))
+                    {
+                        log::debug!(
+                            "Sophon realtime draft PCM ready: session={} revision={}",
+                            self.id,
+                            draft.revision
+                        );
+                    }
+                    draft.hold(output);
+                }
+            }
+        }
+        events
+    }
+
+    fn apply_reply_update(&mut self, turn: u64, output: ReplyUpdate, events: &mut Vec<Value>) {
+        match output {
+            ReplyUpdate::Text(text) => {
                 if let Some(playback) = self.playback_mut(turn).filter(|p| !p.done) {
                     playback.text = text;
                 }
             }
-            Update::Audio { turn, samples } => {
+            ReplyUpdate::Audio(samples) => {
                 let response_id = self.response_id(turn);
                 let item_id = self.assistant_id(turn);
                 if let Some(playback) = self.playback_mut(turn).filter(|p| !p.done) {
                     let pcm = match super::speech_output::pcm16_bytes(&samples) {
                         Ok(pcm) => pcm,
                         Err(error) => {
-                            self.finish(turn, "failed", Some(&error), &mut events);
-                            return events;
+                            self.finish(turn, "failed", Some(&error), events);
+                            return;
                         }
                     };
                     if playback.first_send.is_none() {
@@ -1352,10 +1542,10 @@ impl Session {
                         "delta":STANDARD.encode(pcm),"format":"pcm16","sample_rate_hz":OUTPUT_RATE,"channels":1,
                         "metadata":{"model_speak":true,"audio_duration_ms":samples.len()/24,
                             "playback":playback.ledger()}}));
-                    Self::transcript_delta(playback, response_id, item_id, &mut events);
+                    Self::transcript_delta(playback, response_id, item_id, events);
                 }
             }
-            Update::Done { turn, result } => {
+            ReplyUpdate::Done(result) => {
                 if self.reply.as_ref().is_some_and(|job| job.number == turn) {
                     self.reply.take();
                     let response_id = self.response_id(turn);
@@ -1365,16 +1555,15 @@ impl Session {
                             Ok((text, synthesis_complete)) => {
                                 playback.text = text;
                                 playback.synthesis_complete = synthesis_complete;
-                                Self::transcript_delta(playback, response_id, item_id, &mut events);
-                                self.finish(turn, "completed", None, &mut events);
+                                Self::transcript_delta(playback, response_id, item_id, events);
+                                self.finish(turn, "completed", None, events);
                             }
-                            Err(error) => self.finish(turn, "failed", Some(&error), &mut events),
+                            Err(error) => self.finish(turn, "failed", Some(&error), events),
                         }
                     }
                 }
             }
         }
-        events
     }
 
     fn transcript_delta(
@@ -1400,14 +1589,18 @@ impl Session {
 async fn inference<T: Send + 'static>(
     state: &AppState,
     cancelled: Arc<AtomicBool>,
+    permit: Option<OwnedSemaphorePermit>,
     work: impl FnOnce(&AudioChatBackend) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    let permit = state
-        .generation_slot
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|error| error.to_string())?;
+    let permit = match permit {
+        Some(permit) => permit,
+        None => state
+            .generation_slot
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|error| error.to_string())?,
+    };
     let model = state.model.clone();
     super::compute_task(state.compute, move || {
         let _permit = permit;
@@ -1423,8 +1616,50 @@ async fn inference<T: Send + 'static>(
     .map_err(|error| error.to_string())?
 }
 
+async fn check_turn(
+    state: &AppState,
+    cancelled: Arc<AtomicBool>,
+    language: Language,
+    said: String,
+    audio: Vec<f32>,
+    session_id: String,
+) -> Result<TurnProbabilities, String> {
+    let Backend::AudioChat(backend) = state.model.as_ref() else {
+        return Err("missing realtime backend".into());
+    };
+    let realtime = backend
+        .realtime
+        .as_ref()
+        .ok_or("missing realtime turn scorer")?;
+    let template = backend.text.compiled_chat_template.clone();
+    let tokenizer = backend.text.tokenizer.clone();
+    let mut runtime = realtime.scorer.clone().lock_owned().await;
+    super::compute_task(state.compute, move || {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err("realtime turn check cancelled".into());
+        }
+        let template = template
+            .as_ref()
+            .as_ref()
+            .ok_or("Sophon realtime needs a chat template")?;
+        log::debug!("Sophon realtime turn score started: session={session_id}");
+        let result = score_turn(
+            runtime.as_mut(),
+            tokenizer.as_ref(),
+            template,
+            language,
+            &said,
+            &audio,
+        );
+        log::debug!("Sophon realtime turn score finished: session={session_id}");
+        result
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 struct ThinkerSink<'a> {
-    turn: u64,
+    job: &'a Arc<AtomicBool>,
     text: String,
     prefixes: prefix_channel::SyncSender<(String, bool)>,
     sender: &'a mpsc::Sender<Update>,
@@ -1439,9 +1674,9 @@ impl TokenSink for ThinkerSink<'_> {
         self.text.push_str(piece);
         let _ = self.prefixes.try_send((self.text.clone(), false));
         let text = crate::models::sophon_realtime::speech::display_text(&self.text, false);
-        let _ = self.sender.try_send(Update::Text {
-            turn: self.turn,
-            text,
+        let _ = self.sender.try_send(Update::Reply {
+            job: self.job.clone(),
+            output: ReplyUpdate::Text(text),
         });
         Flow::Continue
     }
@@ -1449,11 +1684,10 @@ impl TokenSink for ThinkerSink<'_> {
 
 fn synthesize_reply(
     backend: &AudioChatBackend,
-    turn: u64,
     settings: &Settings,
     prompt: TurnPrompt<'_>,
     sender: &mpsc::Sender<Update>,
-    cancelled: &AtomicBool,
+    job: &Arc<AtomicBool>,
 ) -> Result<(String, bool), String> {
     let text = &backend.text;
     let template = text
@@ -1470,7 +1704,7 @@ fn synthesize_reply(
     let (mut request, audio) =
         prompt.prepare(runtime.as_ref(), text.tokenizer.as_ref(), template)?;
     request.sampling.temperature = settings.temperature;
-    let cancelled = || cancelled.load(Ordering::Relaxed) || sender.is_closed();
+    let cancelled = || job.load(Ordering::Relaxed) || sender.is_closed();
     std::thread::scope(|scope| -> Result<(String, bool), String> {
         let (prefixes, receiver) = prefix_channel::sync_channel(16);
         let speech = &backend.speech;
@@ -1498,9 +1732,9 @@ fn synthesize_reply(
                 |samples| {
                     !cancelled()
                         && sender
-                            .blocking_send(Update::Audio {
-                                turn,
-                                samples: samples.to_vec(),
+                            .blocking_send(Update::Reply {
+                                job: job.clone(),
+                                output: ReplyUpdate::Audio(samples.to_vec()),
                             })
                             .is_ok()
                 },
@@ -1508,7 +1742,7 @@ fn synthesize_reply(
             )
         });
         let mut sink = ThinkerSink {
-            turn,
+            job,
             text: String::new(),
             prefixes,
             sender,
@@ -1555,6 +1789,79 @@ fn supports_camera(state: &AppState) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn session_with_draft() -> (Session, Arc<AtomicBool>) {
+        let mut session = Session::new(SileroVadModel::for_session_test());
+        session.settings.speculative_pause_ms = 50;
+        session.settings.speculative_min_speech_ms = 300;
+        session.audio.append(&[0.1; 5_120]).unwrap();
+        session.audio.append(&[0.0; 3_200]).unwrap();
+        let worker = Arc::new(AtomicBool::new(false));
+        session.draft = Some(Draft {
+            job: InferenceJob {
+                number: 1,
+                cancelled: worker.clone(),
+            },
+            revision: session.speculative_revision().unwrap(),
+            updates: Vec::new(),
+        });
+        (session, worker)
+    }
+
+    #[test]
+    fn resumed_speech_discards_private_output_and_late_updates() {
+        let (mut session, worker) = session_with_draft();
+        let output = || Update::Reply {
+            job: worker.clone(),
+            output: ReplyUpdate::Audio(vec![0.1; 2_880]),
+        };
+        assert!(session.update(output()).is_empty());
+        assert!(session.history.is_empty());
+        assert!(session.reply.is_none());
+        assert_eq!(session.draft.as_ref().unwrap().updates.len(), 1);
+
+        session.audio.append(&[0.1; 320]).unwrap();
+        session.discard_stale_draft();
+        assert!(worker.load(Ordering::Relaxed));
+        assert!(session.draft.is_none());
+        assert!(session.update(output()).is_empty());
+    }
+
+    #[test]
+    fn accepted_turn_keeps_the_speculative_worker_and_its_audio() {
+        let (mut session, worker) = session_with_draft();
+        assert!(session
+            .update(Update::Reply {
+                job: worker.clone(),
+                output: ReplyUpdate::Audio(vec![0.1; 2_880]),
+            })
+            .is_empty());
+        let (revision, threshold) = session.audio.next_check().unwrap();
+        session.check = Some(InferenceJob {
+            number: revision,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        });
+        let events = session.update(Update::Check {
+            revision,
+            threshold,
+            checked_at: Instant::now(),
+            result: Ok(TurnProbabilities {
+                finished: 1.0,
+                backchannel: 0.0,
+            }),
+        });
+        assert_eq!(
+            events.last().unwrap()["type"],
+            "input_audio_buffer.committed"
+        );
+        assert_eq!(session.queued, Some(1));
+        assert!(!worker.load(Ordering::Relaxed));
+        let draft = session.draft.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&worker, &draft.job.cancelled));
+        assert!(
+            matches!(&draft.updates[..], [ReplyUpdate::Audio(samples)] if samples.len() == 2_880)
+        );
+    }
 
     #[test]
     fn pcm_ingress_rejects_incomplete_and_nonfinite_samples() {

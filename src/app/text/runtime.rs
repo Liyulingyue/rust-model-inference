@@ -72,6 +72,7 @@ type Qwen3Prefill = (
 /// Build it with [`RuntimeOptions::from_model`] and override only what the
 /// caller actually wants to change; the remaining fields carry the defaults
 /// above, so the server, tests, and any future front-end cannot disagree.
+#[derive(Clone)]
 pub struct RuntimeOptions {
     pub compute: crate::compute::ComputePolicy,
     pub threads: usize,
@@ -374,6 +375,12 @@ impl TextRuntime for ComputeTextRuntime {
     }
     fn context_length(&self) -> usize {
         self.inner.context_length()
+    }
+    fn fork_audio_scorer(&self) -> Option<Box<dyn TextRuntime>> {
+        Some(Box::new(Self {
+            inner: self.inner.fork_audio_scorer()?,
+            policy: self.policy,
+        }))
     }
     fn validate_request(
         &self,
@@ -699,6 +706,22 @@ impl Qwen3TextRuntime {
 impl TextRuntime for Qwen3TextRuntime {
     fn arch(&self) -> &str {
         &self.arch
+    }
+
+    fn fork_audio_scorer(&self) -> Option<Box<dyn TextRuntime>> {
+        if !crate::models::sophon_realtime::is_thinker(self.options.source.as_ref()) {
+            return None;
+        }
+        Some(Box::new(Self {
+            model: self.model.clone(),
+            tokenizer: self.tokenizer.clone(),
+            pool: self.pool.clone(),
+            mmproj: self.mmproj.clone(),
+            threads: self.threads,
+            options: self.options.clone(),
+            arch: self.arch.clone(),
+            audio_cache: None,
+        }))
     }
 
     fn context_length(&self) -> usize {

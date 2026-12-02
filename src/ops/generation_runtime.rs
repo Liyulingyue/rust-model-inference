@@ -169,6 +169,11 @@ pub trait TextRuntime: Send {
         Err("this text runtime does not support audio input".into())
     }
 
+    /// Independent audio scoring state over the same model weights.
+    fn fork_audio_scorer(&self) -> Option<Box<dyn TextRuntime>> {
+        None
+    }
+
     /// Audio is mono 16kHz F32 PCM, in prompt-placeholder order.
     fn validate_audio_request(
         &self,
