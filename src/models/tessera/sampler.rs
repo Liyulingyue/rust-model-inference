@@ -1,5 +1,5 @@
 use super::{palette::Pixel, COLORS, GRID, MASK, PIXELS};
-use crate::{models::diffusion::z_image::dit::TorchMt19937, ops::softmax_inplace};
+use crate::{core::rng::TorchMt19937, ops::softmax_inplace};
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Copy, Default, Deserialize)]

@@ -261,7 +261,7 @@ impl Model {
             "[idol] stage=preprocess elapsed={:.3}s",
             started.elapsed().as_secs_f64()
         );
-        let mut rng = crate::models::diffusion::z_image::dit::TorchMt19937::new(options.seed);
+        let mut rng = crate::core::rng::TorchMt19937::new(options.seed);
         let mut vae_noise = vec![0.; 32 * 128 * 128];
         rng.fill_normal(&mut vae_noise);
         let (feature1, feature2) = self

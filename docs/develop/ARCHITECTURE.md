@@ -81,7 +81,8 @@ src/
 │   ├── scratchpad.rs      # ExecutionScratchpad, KvCache (F16/F32), KvLifecycle
 │   ├── thread_pool.rs     # ComputePool（BSP 自旋池）
 │   ├── traits.rs          # Layer trait, ExecContext<'a>, ModelConfig
-│   └── prefill.rs         # prefill batch 校验（CLI 默认 64）
+│   ├── prefill.rs         # prefill batch 校验（CLI 默认 64）
+│   └── rng.rs             # TorchMt19937（复现 PyTorch CPU 的随机流）
 │
 ├── format/                # 文件格式层（依赖 core，不依赖 models/app）
 │   ├── ggufrs.rs          # .ggufrs 多组件容器读/写/校验（~4300 行）

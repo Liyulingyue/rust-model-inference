@@ -120,8 +120,8 @@ mod text;
 mod weights;
 
 use crate::compute::ComputePolicy;
+use crate::core::rng::TorchMt19937;
 use crate::core::{tensor::TensorSource, thread_pool::ComputePool};
-use crate::models::diffusion::z_image::dit::TorchMt19937;
 use std::sync::Arc;
 use weights::{Graph, NoiseMode};
 
