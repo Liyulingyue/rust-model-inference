@@ -266,6 +266,9 @@
         "auto_http_commit": "155e3d067d6156414e4d49e82b2fb464a6775762",
         "auto_http_request_s": 2416.753,
         "auto_http_submissions_after_edit": 17615,
+        "strict_vulkan_http_commit": "155e3d067d6156414e4d49e82b2fb464a6775762",
+        "strict_vulkan_http_request_s": 2968.531,
+        "strict_vulkan_http_submissions_after_edit": 17821,
         "context": "One-step 1024 x 1024 editing on RADV with the same Q5_K pack and concurrent workloads."
       },
       "cli_q6_k_strict_vulkan": {
@@ -284,6 +287,10 @@
         "host_threads": 6,
         "cpu_cli_commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
         "cpu_cli_wall_s": 2167.141,
+        "cpu_cli_edit_wall_s": 7117.449,
+        "cpu_cli_edit_conditioning_s": 154.517,
+        "cpu_cli_edit_denoise_s": 6842.545,
+        "cpu_cli_edit_decode_s": 118.859,
         "vulkan_cli_edit_commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
         "vulkan_cli_edit_wall_s": 982.347,
         "vulkan_cli_edit_submissions": 11807,
