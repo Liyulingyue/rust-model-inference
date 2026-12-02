@@ -244,6 +244,13 @@
         "wall_s": 2020.661,
         "context": "Concurrent one-step 1024 x 1024 generation. The Vulkan comparison used the same pack."
       },
+      "http_q5_k_auto_generation": {
+        "commit": "155e3d067d6156414e4d49e82b2fb464a6775762",
+        "host_threads": 6,
+        "request_s": 1026.261,
+        "cumulative_submissions": 5912,
+        "context": "One-step 1024 x 1024 generation with the verified Q5_K pack and concurrent workloads."
+      },
       "cli_q6_k_strict_vulkan": {
         "commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
         "host_threads": 8,
