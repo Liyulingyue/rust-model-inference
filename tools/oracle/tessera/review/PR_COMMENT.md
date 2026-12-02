@@ -2,6 +2,36 @@
 
 ---
 
+## 先给解法：与 main 的冲突我已经解好了（可 fast-forward）
+
+main 已经前进 21 个提交，PR 与 main 冲突 **16 个文件**。我把合并做完并逐个解决了冲突，
+提交在 `Liyulingyue/rust-model-inference` 的 `codex/tessera-merge-main`（`7ca316a9`），
+它的第一父提交就是你的分支头 `acecd592`，所以你可以直接快进：
+
+```sh
+git fetch https://github.com/Liyulingyue/rust-model-inference codex/tessera-merge-main
+git merge --ff-only FETCH_HEAD
+```
+
+解法：
+
+- 与 tessera 无关的 7 个文件直接取 main（`ci.yml`、`develop/TODO.md`、`text/multimodal.rs`、
+  `qwen35/trunk/weights.rs`、`ops/kernel/mod.rs`、`vulkan/matmul_iq.rs`、`oracle/idol/README.md`）
+- tessera 碰过的 9 个文件在 main 之上重放 tessera 的改动；`src/app/diffusion.rs` 保留两边
+  （main 的 `run_sensenova_u1_cli` + PR 的 `validate_rgb` / `encode_png` / `write_output_atomically`，
+  PNG 写入签名不变）；`src/main.rs` 取 main 的 USAGE 段落并追加 tessera 段；
+  `src/vulkan/ops.rs` 取 main 的着色器索引表（tessera 没动过那张表）
+- 合并自动产生的重复：`server/api/tools.rs` 里同一个 aion 测试出现两次，删一份；
+  `docs/develop/AION.md`、`docs/develop/SENSENOVA_LOOP.md` 是 main 的 #296-#298 文档重组后
+  遗留的旧位置副本，删掉（内容与 main 的新位置逐字相同）
+
+验证：`cargo check --all-targets` 零错误；`cargo fmt --check` 通过；库测试 **2035 passed / 17 failed**
+（main 基线 22 条 → 合并后**修好 7 条**，含 `vulkan::ops::tests::operator_indices_match_shader_modules`；
+**未引入任何新失败**，唯一差异的那条 gemma4 测试在纯 `origin/main` 上同样失败）；
+合并前后 tessera 的输出**逐位相同**（全档 256/256，F16 零误差）。
+
+---
+
 先说结论：**代码和数值层面我没找到硬缺陷**。F32 三策略逐像素对齐你的参考、inpaint 156/156 保留 + 100/100 重绘、调色板与作者 `Palette`/`quantize_rgba` 零分歧、Auto ≡ Vulkan 逐位相同、合并 main 后**本 PR 引入的回归 = 0**。共享改动还顺手修掉了 PiVo 的一个真 bug（无 F64 的设备上整个共享 Vulkan 初始化被 PiVo shader 拖死）。
 
 下面是必须处理的三项，外加一个我已经写好的修复。
