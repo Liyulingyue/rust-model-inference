@@ -762,21 +762,44 @@ Strict Vulkan HTTP generation returned 200 in 1,420.880 seconds with
 Its HTTP edit returned 200 in 2,968.531 seconds. The cumulative submission
 count reached 17,821 and the edit PNG matched the strict CLI PNG by SHA-256.
 
-## macOS input contract and seeded noise
+## macOS checkpoint and component checks
 
-On 2026-12-02, the M3 Max CLI and server accepted the pinned ModelScope
+On 2026-12-02, the M3 Max downloaded all 16 native Safetensors shards and
+18 configuration, tokenizer, index, and documentation files from the pinned
+ModelScope revision. The 52,881,466,081-byte download passed size and SHA-256
+verification for each file.
+
+The M3 Max CLI and server accepted the pinned ModelScope
 component configuration and reached tokenizer loading with a metadata-only
 fixture. Each entry rejected a vision window of 128 or an explicit sliding
 connector layer at configuration validation. The original build accepted
 both substitutions. The follow-up confirmed that omitting the vision window
 or setting connector layer types to null still uses the upstream defaults.
-The 20 focused Rust tests and the seven-format grouped Vulkan projection
-regression passed on that build with MoltenVK 1.4.2.
+The 20 focused Rust tests, seven-format grouped Vulkan projection regression,
+and tiled 4,097-query Vulkan attention test passed on MoltenVK 1.4.2. With
+the same `release-fast` profile and `vulkan,parity-trace` features, the full
+library suite reported 2,086 passes and 293 ignored tests. Upstream
+`19193c173` reported 2,063 passes and 289 ignored tests. Both runs had the
+same nine failures, with no new failures in the reviewed branch.
 
 On the same machine, the production CPU noise generator and PyTorch 2.9.1
 produced a maximum absolute difference of `0` across four F32 latent arrays,
 below the `1e-6` gate. The cases used seeds 7, 42 and 4294967338 with square
 128 and 256 latent sides and a 96 × 160 rectangle.
+
+The pinned native VAE shard also passed a 128 × 128 RGBA replay on the M3
+Max. Rust and the official F32 model used the same reference pixels and
+16 × 16 latent. Relative RMSE was `1.628e-6` for the CPU encoder mean,
+`1.185e-6` for the raw CPU decoder output, and `1.122e-6` for the raw
+Vulkan decoder output, against `0.08`. The decoder and post-quantization
+checks passed on both backends. The Vulkan run recorded 38 submissions.
+
+The native BF16 vision replay used one 64-patch window from a 512 × 512
+transparent reference. Grid dimensions, patch groups and window offsets
+matched exactly, and normalized patch pixels had zero error. Relative RMSE
+was `3.553e-8` after patch projection and `3.030e-4` after block 0. Both
+passed the `0.05` gate. The reference PNG SHA-256 was
+`5f90e024a77c3eef2b2e317283894c71f057a5a8cdd6b2de89bea507f15d554b`.
 
 ## Coverage
 
