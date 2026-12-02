@@ -166,5 +166,19 @@
     "backend": "Auto (Vulkan and CPU)",
     "cli_wall_s": 705.695,
     "conditions": "Traced CLI replay of the released Q8_0 pair on the same host after the upstream merge."
+  },
+  "q8_strict_vulkan_same_host": {
+    "date": "2026-12-02",
+    "source": "97fe230b00843aa847636e8d372ace2dc207612b",
+    "weights": "released Q8_0",
+    "factor": 2,
+    "input": [157, 113],
+    "tiles": 1,
+    "threads": 8,
+    "backend": "strict Vulkan",
+    "cli_wall_s": 694.722,
+    "http_s": 665.8986,
+    "device_submissions_per_render": 12449,
+    "conditions": "Same shared host and fixture as the Q8_0 Auto pair. The traced CLI includes startup and file output. The traced HTTP timing starts after startup."
   }
 }
