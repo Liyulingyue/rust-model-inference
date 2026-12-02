@@ -28,12 +28,12 @@ CPU, Auto, and strict Vulkan are implemented for the format rows below. All rows
 | --- | --- | --- | --- |
 | Released BF16 safetensors | CLI PNG gate passed, VAE encode and DiT gates failed / Pending | Pending / Pending | Identical RGB across both entries, PNG gates passed, DiT gates failed |
 | Released Q8_0 GGUF | Pending / Pending | Identical RGB across both entries, PNG gates passed, DiT gates failed | Identical RGB across both entries, PNG gates passed, DiT gates failed |
-| Converted F32 GGUF | Pending / Pending | Pending / Pending | Pending / Pending |
-| Converted F16 GGUF | Pending / Pending | Pending / Pending | Pending / Pending |
-| Converted BF16 GGUF | Pending / Pending | Pending / Pending | Pending / Pending |
-| Converted Q8_0 GGUF | Pending / Pending | Pending / Pending | Pending / Pending |
-| Converted Q4_0 GGUF | Pending / Pending | Pending / Pending | Pending / Pending |
-| Converted Q4_1 GGUF | Pending / Pending | Pending / Pending | Pending / Pending |
+| Converted F32 GGUF | Pending / Startup passed, render pending | Pending / Pending | Pending / Pending |
+| Converted F16 GGUF | Pending / Startup passed, render pending | Pending / Pending | Pending / Pending |
+| Converted BF16 GGUF | Pending / Startup passed, render pending | Pending / Pending | Pending / Pending |
+| Converted Q8_0 GGUF | Pending / Startup passed, render pending | Pending / Pending | Pending / Pending |
+| Converted Q4_0 GGUF | Pending / Startup passed, render pending | Pending / Pending | Pending / Pending |
+| Converted Q4_1 GGUF | Pending / Startup passed, render pending | Pending / Pending | Pending / Pending |
 | Converted Q4_K GGUF | Pending / Pending | Pending / Pending | Pending / Pending |
 | Converted Q5_K GGUF | Pending / Pending | Pending / Pending | Pending / Pending |
 | Converted Q6_K GGUF | Pending / Pending | Pending / Pending | Pending / Pending |
@@ -137,6 +137,8 @@ The BF16 ×2 CPU CLI completed in 4,415.8 s. The 314 × 226 PNG measured 55.0828
 After merging upstream at `19193c173`, the Linux CLI built from `75084bfb` reran the released Q8_0 ×2 Auto case in 705.7 s. It reproduced the RGB digest and all four checkpoint measurements from `97fe230b0`.
 
 The released Q8_0 ×2 strict Vulkan CLI and HTTP renders from `97fe230b0` produced identical RGB with SHA-256 `f0c331e0e6e4a4f9dfeebedcf2e718c5f997e838aa62822c54a61be27df5fd3a`. Each recorded 12,449 Vulkan submissions. The PNGs scored 54.63615 dB with a maximum pixel error of 8. The four stage measurements agreed with the Q8_0 Auto case, including the 0.06254117 DiT result against the 0.06 gate.
+
+On 2026-12-02, the Linux server built from `75084bfb` opened the real F32, F16, BF16, Q8_0, Q4_0 and Q4_1 converter exports with the released VAE and `--compute cpu`. For each file, `/health` returned `ok` and `POST /v1/images/upscale` returned 400 for factor 3. These startup checks validate that the server accepts the converted checkpoint and exposes the right route. The full renders for those format rows are pending.
 
 ## Engineering checks
 
