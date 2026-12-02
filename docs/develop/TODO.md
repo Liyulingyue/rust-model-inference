@@ -53,15 +53,6 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       而 `ops.rs` 里 `kquant_tiled_enabled` 的注释写的是「bit-exact against
       the CPU AVX2 kernels either way」，对的是 AVX2 内核、不是本机内核。
       详见 [TODO-080](#todo-080-aarch64-的-q4_k-有两套互不相同的实现gpu-落在中间)。
-- [ ] **HTTP 带图对话的端到端验证（需要可配对的文本塔 + mmproj）** —
-      2026-11-20：HTTP 多模态图片输入的实现已齐，但**真模型带图对话**还没在本机跑通——本地只有
-      MiniCPM-V 4.7 的 mmproj（1B 文本塔缺失）和 Qwen3.5-2B 的文本塔（mmproj 缺失），
-      没有可配对的图文组合。跑通方式：准备 `RMI_AGREEMENT_MODEL`（Qwen3.5 / Qwen3-VL /
-      Qwen2-VL 的文本塔）+ `RMI_AGREEMENT_MMPROJ`（配套投影器），然后
-      `cargo test --profile release-fast --test cli_http_agreement`，看
-      `cli_and_http_agree_on_image_input` 这一档（CLI `--mmproj --image` 与 HTTP 带图
-      请求逐 token 对齐）。拿到模型后补一条实测结论，并确认 HTTP 的
-      `enable_thinking` / 工具调用在带图时也保持一致。
 - [ ] **AVX-VNNI int8 dot 加速**（前提已修正：真正的目标是 **AVX-VNNI-INT8 的
       `_mm256_dpbssd_epi32`**，待做）— 详见 [TODO-AVX-VNNI](#todo-avx-vnni-int8-dot-加速)。
       原条目的两处前提错误已查证并实测（2026-11-21，Meteor Lake dev box）：
@@ -98,87 +89,6 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       `tiled_batched_matches_per_token_loop_bits` 的 ARM 版（位级一致性测试本身
       可移植）；另评估 Q4_0 NEON kernel（`q4_0/neon.rs`，逐 block 标量点积 +
       逐行累加、无行分块）是否按 TODO-001 的 x86 重写思路同步改造。
-- [x] **IQ2/IQ3/IQ1 的 GPU（Vulkan）路径** — **7/7 全部完成**（IQ4_XS 2026-11-21；
-      iq2_xxs/iq2_xs/iq2_s/iq3_xxs/iq3_s/iq1_s/iq1_m 2026-11-22，Intel iGPU 实测
-      全部与 CPU AVX2 **位级一致**），完整记录见下。
-      **IQ4_XS 已做**：`shaders/glsl/iq4_xs_matmul.comp`（按仓库 `q4_k_matmul.comp` 的
-      "每 lane 一个输出行 + shared memory 装 Q8_K 输入块"模式，累加顺序逐子块复刻
-      CPU AVX2 kernel 的 `acc += dl * dot`——乘加分离 + `precise`,无 fma 收缩）+
-      `matmul_iq4_xs.rs` 入口 + `GpuWeightFormat::IQ4_XS` 全套注册 + kernel GPU hook。
-      验证：`iq4_xs_gpu_matches_cpu_avx2_bitwise_on_real_weights`——Qwen3-0.6B-IQ4_XS
-      的 blk.0.attn_q（2048 行）GPU 输出与 CPU AVX2 kernel **逐位一致**；E2E
-      `--compute auto` greedy 正常。实现中抓到的坑：① IQ4_XS 的 nibble→value 映射是
-      **lo-first-then-hi**（子块字节 [16ib,16ib+16) 的低 nibble = 值 0..15,高 nibble =
-      值 16..31),不是逐字节交错——AVX2 的 lo/hi 分离配对正源于此；② `OPERATOR_SHADERS`
-      与 `OPERATOR_SHADER_NAMES` 都是按 pipeline id 索引的定长数组,新管线必须
-      追加到**两个数组的末尾**并同步补 `operator_indices_match_shader_modules` 测试表
-      （插中间会把后面所有管线挤偏一位——q8_0 检查当场红）。
-      **已完成 5/7**（2026-11-22）：iq2_xxs / iq2_xs / iq3_xxs / iq3_s / iq4_xs 全部
-      **位级一致**（`iq_gpu_matches_cpu_avx2_bitwise_on_real_weights`，Intel iGPU 实测
-      2048 行零差异）。调试中修复的两个关键 bug：
-      ① `0.125f * (A) + (B)` 运算符优先级——`*` 只覆盖了 A，后半 B 没乘系数；
-      ② iq3_xxs / iq3_s 的 lane-value 映射——每个 lane 处理了 8 个值（g1+g2 两组
-      网格条目），但 CPU AVX2 的 madd 配对是每 lane 4 个值（单网格条目）。
-      **剩余 3 类型已闭环（2026-11-22）**：此前 iq2_s / iq1_s / iq1_m 的"张量尺寸不匹配"
-      并非模型文件损坏，也非本仓库格式标记错误（枚举编号与块大小均与 pinned llama.cpp
-      的 static_assert 逐项一致：66/74/82/98/110/136/50/56）。根因是**测试按 tensor 名
-      选张量**：UD（Unsloth Dynamic）混合量化故意把部分 attention 层留在高精度格式——
-      UD-IQ1_S/IQ1_M 的 blk.0.attn_q 实际是 IQ2_XXS（66B/块），IQ2_S 文件的 attn_q 实际
-      是 IQ2_XS（74B/块）；bartowski 标准 IQ2_S 文件甚至**不含任何 IQ2_S 张量**
-      （137×IQ2_XS + 59×IQ3_S）。修复：测试改为按 `ggml_type` 选张量（首个 2D、
-      n_in%256==0 的目标格式张量），iq2_s 用 UD-IQ1_S 的 blk.3.ffn_down（真 IQ2_S），
-      iq1_s 用 UD-IQ1_S 的 blk.0.ffn_gate，iq1_m 用 UD-IQ1_M 的 blk.8.attn_q
-      （blk.8-25 的 attn/ffn 才是真 IQ1_M，GGML_TYPE_IQ1_M=29 是新枚举编号）。
-      shader 实现已嵌入网格表（iq1s_grid 2048×8B = 16KB 最大,IQ2/IQ3 的 2-4KB）,
-      以 GLSL const 数组方式进 shader;2-bit 的符号奇偶重建
-      （iq2_xs 的 `full_sign_bits` 路径）在 shader 里按 CPU AVX2 kernel 同款实现。
-      验证设备：本机 Intel iGPU（MTL,已验证可用,int8 dot + shader f16 supported）
-      即可闭环,无需 `amd-cloud-gpu-test`。已知边界：IQ4_XS 模型的**整模型 GPU 常驻
-      解码**还需文件内其它格式（如 Q6_K token_embd）也有 GPU kernel——Qwen3-0.6B-IQ4_XS
-      的 `--compute auto --kv-cache f16` 目前按设计落回 CPU（单投影 GPU 路径已通）。
-- [x] **Q2_K / Q3_K 的 GPU matmul shader（IQ 模型整模型常驻的最后一缺口）** —
-      IQ 单投影验证已 7/7 闭环（上一条），但 UD 混合量化文件里挡住"整模型
-      GPU 常驻解码"的是混布的 k-quant 张量。以 UD-IQ1_S 为例（GGUF 头部实测）：
-      `blk.8-25.attn_v.weight` 是 **Q2_K ×18**，`token_embd.weight` 是 Q5_K（已有
-      `q5_k_matmul.comp`）；UD-IQ3_XXS / UD-Q3_K_XL 同理含 Q3_K 张量。Q4_K / Q5_K /
-      Q6_K 的 shader 都在，**唯独 Q2_K / Q3_K 没写**，这两个格式的投影按设计逐 op
-      落回 CPU，整模型常驻建不起来。
-      **已交付**（L20 实测，UD-Q2_K_XL 真实权重对拍）：`q2_k_matmul.comp` /
-      `q3_k_matmul.comp`（Q2K 块 84B：scales 低 nibble=scale 高=min、每块先
-      `fma(dmin, prod[k])` 后 `fma(d, sumi[k])`；Q3K 块 110B：hmask 符号位取
-      `hm[t]` 的 bit `4j+s`、12B scale 位手术 −32；最终归约按 `hsum256_ps` 树
-      `((v0+v4)+(v2+v6))+((v1+v5)+(v3+v7))`），`GpuWeightFormat` 注册
-      （`Q2_K_MATMUL=83` / `Q3_K_MATMUL=84`）+ kernel hook + `matmul_iq` 位级
-      harness。验证：两格式各 1024 行 GPU vs CPU AVX2 **bit-identical**；UD-Q2_K_XL
-      的 72×Q2K + 69×Q3K 全覆盖；`vk_ops_check --formats q2_k,q3_k`（batched
-      exact_bits、matvec max_abs=0、quantize_q8_k bytes_exact）；`wide_quantized_
-      matvec_runs_on_vulkan`（17408 宽）max_abs=0。
-      **eligibility 门更新**：Q4/5/6_K scalar-kernel 黑名单改为只查每层 dense
-      投影，豁免 output head（tied token_embd Q5_K/Q6_K 每 token 只跑一次，
-      scalar shader 不主导；`EligibilityFacts` 拆出 `output_weight_format` 字段）。
-      UD-IQ1_S `--compute auto --kv-cache f16` 全链路常驻已通（无回退日志；
-      0.6B 上 resident 12.7 t/s vs CPU 49 t/s——与既有 Q8_0 eligible 模型同取舍，
-      L20 per-token 提交开销主导，非本格式问题；IQ1_S 输出本身为乱码级，两路径同
-      质）。边界：UD-Q2_K_XL / UD-Q3_K_XL 仍按设计落回 CPU（dense 层含 Q4K/Q5K/
-      Q6K，黑名单正确拦截），待 Q4/5/6_K 向量化 kernel（另一 TODO）后解锁。
-- [x] **Q4_K / Q5_K 的 tiled DP4A matmul kernel（k-quant 投影的第二条实现，默认关闭）** —
-      在 #272 的 u32 word 向量化之外再加一条路：tiled DP4A kernel 让每列拿到一个
-      打包点积，并在同一 tile 的多个 token 间共享一次权重读取。接线：
-      `q4_k_matmul_tiled_dp4a.comp` / `q5_k_matmul_tiled_dp4a.comp`（管线 85/86）、
-      `RMI_GPU_KQUANT_TILED=1` 开启（**默认关**）。
-      验证（Intel iGPU，与 CPU AVX2 逐位一致）：`q4_k_tiled_gpu_matches_cpu_avx2_bitwise`、
-      `q5_k_tiled_gpu_matches_cpu_avx2_bitwise`、`q4_k_tiled_all_shapes_bitwise`
-      （Q4_K_M 模型的全部张量形状，含唯一 n_in=3072 的 `ffn_down`）、
-      `q4_k_tiled_tail_chunk_bitwise`（8 块满块 + 4 块尾块）。
-      **实测比 #272 的 row kernel 慢 15–20%，故默认关闭**：resident decode 走
-      `forward_token`，每步只提交 1 个 token（`forward_chunk(rows=1)`），tile 永远
-      只有 1 个 token，「多 token 共享权重读取」从不发生，只剩 staging 开销。
-      Qwen3-0.6B / Intel iGPU / `--compute auto --kv-cache f16`：
-      Q4_K_S prefill 7.3–8.0 vs 6.9–7.3 t/s、generation 20.0–20.3 vs 17.4 t/s；
-      Q5_K_M prefill 6.9–7.4 vs 5.9–6.1 t/s、generation 19.1–19.3 vs 15.3–15.4 t/s。
-      两条路径输出文本完全一致。**边界**：只覆盖 Q4_K/Q5_K；Q6_K 未做；这是性能
-      路线，不改变 #272 已确立的「k-quant 逐位等于 CPU AVX2」结论。若将来 resident
-      路径支持真正的多 token 批处理，再把它转回默认。
 - [ ] **AVX2 的 `exp_approx` clamp 与 shader 的 ±80、与上游的无 clamp 结构三者不一致** —
       x86 CPU 路径用 clamp（`src/ops/math/exp.rs` 的 `FAST_EXP_CLAMP`，现为 ±88.0），
       ARM NEON 路径用的是上游 llama.cpp 的结构（`|n| > 126` 走慢路径，**没有 clamp**），
@@ -303,19 +213,15 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       一致性，再决定是否重建 oracle。`tests/inference_parity.rs` 的两个 `#[ignore]`
       位比较测试（`q4_0` / `q4_k_m` `…_matches_pinned_scalar_oracle_bit_for_bit`）若用
       补开关之前构建的 `RMI_LLAMA_ORACLE` 二进制，需重跑。
-- [ ] **标量 Q8_K 激活量化器与 ggml 契约不一致（已修，但调用面比想象的大）** — ✅ 已修（2026-10-15）：
-      `quantize_row_q8_k_scalar_into` 用的是对称 `d = amax/127` + `f32::round()`，
-      而 ggml 的 `quantize_row_q8_K_ref` 是 `iscale = -127/max`（`max` 是**带符号**的最大幅值元素）、
-      `d = 1/iscale`、取整用 `nearest_int()`（12582912.0 技巧，**ties-to-even**），钳位是
-      `min(127, v)`（只有上界）。负值主导的 block 因此符号相反、`d` 反号，Q6_K 的每个点积都差
-      ~2 ULP。仓库里其实**已经**有一份正确实现 `quantize_row_q8_k_ggml_into`（ERNIE 在用），
-      标量路径只是没跟上 —— 说明同一契约存在两份实现且会漂移。
-      **待办：收敛成单一实现**，让 `quantize_row_q8_k_into` 的标量分支直接走 ggml 版本，
+- [ ] **Q8_K 激活量化器：两份实现要收敛成一份** — `quantize_row_q8_k_scalar_into`（标量）与
+      `quantize_row_q8_k_ggml_into`（ggml 的带符号契约，ERNIE 在用）是同一契约的两份实现；
+      契约差异已修（2026-10-15，守卫
+      `ops::quant::q8k_padding_tests::scalar_quantizer_matches_the_signed_ggml_contract`），
+      但两份实现仍会漂移。**待办**：让 `quantize_row_q8_k_into` 的标量分支直接走 ggml 版本，
       删掉重复代码；否则下次改动仍可能只改一处。
-      守卫：`ops::quant::q8k_padding_tests::scalar_quantizer_matches_the_signed_ggml_contract`。
-- [ ] **MoE 权重归一化的累加精度** — ✅ 已修（2026-10-15）：归一化用的 sum 必须像
-      `ggml_sum_rows` 一样在 **f64** 中累加，然后转 f32 再做 f32 除法。用 f32 累加会让专家权重
-      差 2 ULP，在近平局处直接换专家。`src/models/lfm2moe/trunk/forward.rs` 已修；
+- [ ] **其余 MoE trunk 的权重归一化累加精度待查** — 归一化用的 sum 必须像 `ggml_sum_rows`
+      一样在 **f64** 中累加然后转 f32 再做 f32 除法；f32 累加会让专家权重差 2 ULP，
+      在近平局处直接换专家。`src/models/lfm2moe/trunk/forward.rs` 已修（2026-10-15）；
       **待查** `mellum`、`qwen3vlmoe` 等其它 MoE trunk 是否也用 f32 累加。
 
 - [ ] **AVX2 kernel 与 ggml 参考实现不逐位一致（已定位到入口，未定位到具体 kernel）** —
@@ -350,7 +256,7 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
 `JevScorer` trait。Grouped 模式（MultiSelect + BlockChoice）在
 `src/app/jev/grouped.rs::run_jev_grouped_decision` 通过 `JevGroupedScorer` trait。
 通用协议与 per-arch chat template 见 [`docs/usage/qwen3.md` §10](../usage/qwen3.md) 与
-[`docs/develop/jev.md`](jev.md) §14（源码索引）+ §15（trait 重构）。
+[`docs/usage/jev.md`](../usage/jev.md) §14（源码索引）+ §15（trait 重构）。
 
 - [ ] **JEV Multi-question KV 共享** — 当前多 question 模式（`--jev-question × N`）
       每个 question 都会新建 session 重新 prefill 一遍 context + question 文本，
@@ -573,10 +479,6 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
 "已下载并验证的 GGUF" 提示兼容性受限。**没有自动对齐上游的工作；等上游 merge 或社区分流后再调整。**
 
 
-- [x] **模式互斥白名单是手写枚举，每加一个共享 flag 都要改多处** — ✅ 已完成：
-      白名单收进 `src/app/cli/parse.rs` 的一张表（`FLAG_RULES`），每个 flag 只写
-      一次，共享 flag 写一次就够；`app/decision.rs` 里藏着的第四份副本也一起收了。
-      纯重构，接受 / 拒绝的集合逐项不变。详见 **TODO-064**（PR #267 已合入）。
 - [ ] **Vela3 的 F32 权重路径每次投影都整份拷贝** — `models/vela3/tensor.rs` 的
       `linear()` 用 `QuantizedTensor::from_bytes` 交权重：F16/BF16 借用 mmap 字节切片，
       **F32 会把整份权重 `collect()` 成 `Vec<f32>`**（`ops/kernel/quantized_tensor.rs`）。
@@ -4327,7 +4229,7 @@ Nemotron 的 `attach_gpu` 只有 `src/models/nemotron_h/trunk/runtime.rs`
 1. JEV 的 scoring 本质是「同一 context + N 个 option 的 logits」，设备
    session 已经有 `prefill`，缺的是把 JEV 的 `forward_logits` 接到 session
    上（每个 option 一次短 prefill，或把 option 拼成多行一次算）。
-2. 先要定 KV 复用语义：`docs/develop/jev.md` 里 multi-question 目前是
+2. 先要定 KV 复用语义：`docs/usage/jev.md` 里 multi-question 目前是
    「每个 question 重新 prefill」，接设备后要不要保留这个语义、还是共享
    KV，会改变数值与耗时。
 3. 验收：JEV 的判定概率在设备路径上按误差界验收（不能要求逐位，理由同
@@ -4336,7 +4238,7 @@ Nemotron 的 `attach_gpu` 只有 `src/models/nemotron_h/trunk/runtime.rs`
 
 **关联**：`src/app/jev/`、`src/models/*/trunk/forward.rs` 的
 `run_forward_logits_*`、`src/models/nemotron_h/trunk/runtime.rs`、
-`docs/develop/jev.md`、TODO-053（30B 适配）。
+`docs/usage/jev.md`、TODO-053（30B 适配）。
 
 ### TODO-065: Vela3 的 F32 权重路径每次投影都整份拷贝
 
