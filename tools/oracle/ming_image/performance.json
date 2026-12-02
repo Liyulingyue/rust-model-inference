@@ -334,6 +334,19 @@
         "official_bf16_text_s": 14.753,
         "official_f32_denoise_s": 135.281,
         "context": "Same EPYC 9334 host, seed 42, one step, 1024 x 1024. Remote exports and parity tracing were active."
+      },
+      "cli_native_gguf_cpu_shared_conditioning": {
+        "commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
+        "host_threads": 4,
+        "conditioning_s": 51.748,
+        "denoise_s": 2413.070,
+        "decode_s": 171.502,
+        "wall_s": 2638.495,
+        "official_cpu_host_threads": 4,
+        "official_f32_load_s": 19.024,
+        "official_f32_denoise_s": 309.188,
+        "official_f32_decode_s": 69.971,
+        "context": "Concurrent one-step 1024 x 1024 generation with parity tracing and shared conditioning. The pinned reference loaded the matching source Safetensors."
       }
     }
   },
