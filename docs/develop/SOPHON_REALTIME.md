@@ -115,6 +115,8 @@ Thinker 的文本前缀送入可续写的 Talker。服务通过 `response.output
 
 播放被打断后，短于 1.5 秒的输入在 P(backchannel) ≥ 0.5 且高于 P(finished) 时，可以从已播放的文本前缀续答。服务按已确认的播放时长估算前缀，合成未结束时按中文每秒 6 字或英文每秒 12 字符限制长度。已确认播放但还没有完整字符时，从原用户输入重新生成回复。新回复的 `response.created.response.metadata.continued_response_id` 指向打断的回复。评分提交须落在打断后 4 秒内，可用服务端环境变量 `SOPHON_BC_WINDOW` 调整。
 
+开启语音打断时，用户在自动回复提交后的 2 秒内继续说话，服务会撤回仍在排队、生成或播放的回复，并把前一段语音接到新回合开头。已确认的播放前缀仍可用于附和续答。环境变量 `SOPHON_MERGE_WINDOW` 以秒为单位，设为 `0` 可关闭合并。[回归验证](../../tools/oracle/sophon_realtime/validation.md#2026-12-02-speech-resumption-after-an-automatic-reply)
+
 断线后，会话在当前服务进程中保留 30 秒，正在推理的回复继续写入事件日志。客户端保存 `session.created` 或 `session.resumed` 返回的 `resume_token` 和最后收到的 `server_event_seq`，再连接 `/v1/realtime?autostart=0` 或 `/v1/duplex?autostart=0`。第一帧提交恢复请求。
 
 ```json

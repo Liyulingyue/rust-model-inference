@@ -282,6 +282,18 @@ impl TurnAudio {
         Ok(started)
     }
 
+    pub(crate) fn prepend(&mut self, previous: &[f32]) -> bool {
+        let samples = previous.len() + self.utterance.len();
+        if samples + self.pre_roll.len() + self.pending.len() > MAX_TURN_SAMPLES {
+            return false;
+        }
+        let mut merged = Vec::with_capacity(samples);
+        merged.extend_from_slice(previous);
+        merged.append(&mut self.utterance);
+        self.utterance = merged;
+        true
+    }
+
     pub(crate) fn invalidate_check(&mut self) {
         self.revision += 1;
         self.next_check = 0;

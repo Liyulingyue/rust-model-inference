@@ -1,7 +1,7 @@
 use super::{audio_chat::AudioChatBackend, AppState, Backend};
 use crate::models::sophon_realtime::duplex::{
     score_turn, HistoryTurn, Language, StreamingVad, TurnAudio, TurnProbabilities, TurnPrompt,
-    VadConfig, INPUT_RATE,
+    VadConfig, INPUT_RATE, MAX_TURN_SAMPLES,
 };
 use crate::models::sophon_realtime::SileroVadModel;
 use crate::ops::generation_runtime::{Flow, TextRuntime, TokenSink};
@@ -26,6 +26,7 @@ pub(super) use transport::handle;
 const OUTPUT_RATE: usize = 24_000;
 const BACKCHANNEL_WINDOW: Duration = Duration::from_secs(4);
 const BACKCHANNEL_FALLBACK_GRACE: Duration = Duration::from_secs(2);
+const MERGE_WINDOW: Duration = Duration::from_secs(2);
 
 pub(super) struct RealtimeBackend {
     vad: Arc<SileroVadModel>,
@@ -122,6 +123,7 @@ struct Settings {
     commit_on_done: bool,
     fallback_ms: usize,
     backchannel_window: Duration,
+    merge_window: Duration,
     speculative_pause_ms: usize,
     speculative_min_speech_ms: usize,
 }
@@ -140,15 +142,20 @@ impl Default for Settings {
             interrupt_on_speech: true,
             commit_on_done: true,
             fallback_ms: 2000,
-            backchannel_window: std::env::var("SOPHON_BC_WINDOW")
-                .ok()
-                .and_then(|value| value.parse::<f64>().ok())
-                .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
-                .unwrap_or(BACKCHANNEL_WINDOW),
+            backchannel_window: env_duration("SOPHON_BC_WINDOW", BACKCHANNEL_WINDOW),
+            merge_window: env_duration("SOPHON_MERGE_WINDOW", MERGE_WINDOW),
             speculative_pause_ms: env_millis("SOPHON_SPEC_AT", 50),
             speculative_min_speech_ms: env_millis("SOPHON_SPEC_MIN_SPEECH", 300),
         }
     }
+}
+
+fn env_duration(name: &str, default: Duration) -> Duration {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse::<f64>().ok())
+        .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+        .unwrap_or(default)
 }
 
 fn env_millis(name: &str, default: usize) -> usize {
@@ -424,6 +431,10 @@ struct Playback {
 }
 
 impl Playback {
+    fn is_playing(&self) -> bool {
+        !self.audio.is_empty() && !self.interrupted && self.played_now() < self.sent
+    }
+
     fn ledger(&self) -> Value {
         json!({
             "generated_ms": self.sent / 24,
@@ -532,6 +543,10 @@ struct Continuation {
 }
 
 impl Turn {
+    fn awaiting_reply(&self) -> bool {
+        self.audio.is_some() && self.playback.is_none()
+    }
+
     fn heard_text(&self) -> String {
         let mut text = self
             .continuation
@@ -624,6 +639,7 @@ struct Session {
     draft: Option<Draft>,
     check: Option<InferenceJob>,
     interrupted: Option<(u64, Instant)>,
+    automatic_reply: Option<(u64, Instant)>,
 }
 
 impl Session {
@@ -644,6 +660,7 @@ impl Session {
             draft: None,
             check: None,
             interrupted: None,
+            automatic_reply: None,
         }
     }
 
@@ -748,7 +765,7 @@ impl Session {
                     format.decode(&audio)?
                 };
                 if let Some(config) = self.settings.vad {
-                    self.audio.append(&samples)?;
+                    let speech_started = self.audio.append(&samples)?;
                     self.discard_stale_draft();
                     if self
                         .check
@@ -771,10 +788,11 @@ impl Session {
                     if let Some(ms) = vad.end_ms {
                         events.push(json!({"type":"input_audio_buffer.speech_stopped","audio_end_ms":ms,"item_id":item}));
                     }
+                    if speech_started && self.settings.interrupt_on_speech {
+                        self.merge_premature_reply(&mut events);
+                    }
                 } else {
-                    if self.manual.len() + samples.len()
-                        > crate::models::sophon_realtime::duplex::MAX_TURN_SAMPLES
-                    {
+                    if self.manual.len() + samples.len() > MAX_TURN_SAMPLES {
                         return Err("input audio exceeds the 60-second turn limit".into());
                     }
                     self.manual.extend_from_slice(&samples);
@@ -809,7 +827,7 @@ impl Session {
                 let turn = self
                     .history
                     .back()
-                    .filter(|turn| turn.playback.is_none())
+                    .filter(|turn| turn.awaiting_reply())
                     .ok_or("response.create requires committed input without a reply")?;
                 self.queued = Some(turn.number);
             }
@@ -925,12 +943,7 @@ impl Session {
         resume: Option<u64>,
         events: &mut Vec<Value>,
     ) -> Result<(), String> {
-        if self.queued.is_some()
-            || self
-                .history
-                .back()
-                .is_some_and(|turn| turn.playback.is_none())
-        {
+        if self.queued.is_some() || self.history.back().is_some_and(Turn::awaiting_reply) {
             return Err("a committed turn is waiting for its response".into());
         }
         if self.settings.vad.is_some() && self.audio.utterance.is_empty() {
@@ -943,14 +956,10 @@ impl Session {
                     .back()
                     .filter(|turn| turn.number == number)
                     .ok_or("the interrupted turn is no longer current")?;
-                let audio = turn
-                    .audio
-                    .clone()
-                    .ok_or("the interrupted turn has no audio")?;
                 let continuation = turn
                     .continuation()
                     .ok_or("the interrupted response has no acknowledged playback")?;
-                Ok::<_, String>((audio, continuation))
+                Ok::<_, String>((turn.audio.clone(), continuation))
             })
             .transpose()?;
         let audio = if self.settings.vad.is_some() {
@@ -964,6 +973,7 @@ impl Session {
         self.check.take();
         self.discard_draft();
         self.interrupted = None;
+        self.automatic_reply = None;
         if let Some(ms) = self.vad.finish(self.samples / 16) {
             events.push(
                 json!({"type":"input_audio_buffer.speech_stopped","audio_end_ms":ms,
@@ -989,15 +999,21 @@ impl Session {
         );
         events.push(json!({"type":"input_audio_buffer.committed","item_id":item_id,
             "previous_item_id":previous,"event":{"type":"input.committed","turn_id":self.turn,"epoch":self.epoch}}));
-        let (audio, continuation, image) = if let Some((audio, continuation)) = continuation {
-            // Keep the old playback item addressable after moving its logical turn forward.
-            if let Some(previous) = self.history.back_mut() {
-                previous.audio = None;
-            }
-            (audio, Some(continuation), None)
-        } else {
-            (Arc::new(audio), None, self.recent_camera())
-        };
+        let (audio, continuation, image) =
+            if let Some((previous_audio, continuation)) = continuation {
+                // Keep the old playback item addressable after moving its logical turn forward.
+                if let Some(previous) = self.history.back_mut() {
+                    previous.audio = None;
+                }
+                // The current buffer already carries the previous audio after a merge.
+                (
+                    previous_audio.unwrap_or_else(|| Arc::new(audio)),
+                    Some(continuation),
+                    None,
+                )
+            } else {
+                (Arc::new(audio), None, self.recent_camera())
+            };
         self.history.push_back(Turn {
             number: self.turn,
             audio: Some(audio),
@@ -1025,6 +1041,35 @@ impl Session {
         }
         self.queued = create.then_some(self.turn);
         Ok(())
+    }
+
+    fn merge_premature_reply(&mut self, events: &mut Vec<Value>) {
+        let Some((number, _)) = self
+            .automatic_reply
+            .take()
+            .filter(|(_, at)| at.elapsed() < self.settings.merge_window)
+        else {
+            return;
+        };
+        let Some(turn) = self.history.back_mut().filter(|turn| turn.number == number) else {
+            return;
+        };
+        let Some(previous) = turn.audio.as_deref() else {
+            return;
+        };
+        if !self.audio.prepend(previous) {
+            return;
+        }
+        // Remove the premature turn from model history while keeping its playback item.
+        turn.audio = None;
+        if self.queued == Some(number) {
+            self.queued = None;
+        } else {
+            let playing = turn.playback.as_ref().is_some_and(Playback::is_playing);
+            if playing || self.is_active(number) {
+                self.interrupt("barge_in", events);
+            }
+        }
     }
 
     fn resume_backchannel(
@@ -1094,11 +1139,7 @@ impl Session {
             self.history
                 .iter()
                 .rev()
-                .find(|turn| {
-                    turn.playback.as_ref().is_some_and(|p| {
-                        !p.audio.is_empty() && !p.interrupted && p.played_now() < p.sent
-                    })
-                })
+                .find(|turn| turn.playback.as_ref().is_some_and(Playback::is_playing))
                 .map(|turn| turn.number)
         });
         let Some(number) = number else { return false };
@@ -1216,7 +1257,9 @@ impl Session {
         let draft = self.draft.take();
         let result = self.commit(true, None, events);
         self.draft = draft;
-        result
+        result?;
+        self.automatic_reply = Some((self.turn, Instant::now()));
+        Ok(())
     }
 
     fn start_draft(&mut self, state: &AppState, sender: &mpsc::Sender<Update>) {
@@ -1792,8 +1835,7 @@ fn supports_camera(state: &AppState) -> bool {
 mod tests {
     use super::*;
 
-    #[test]
-    fn committed_turn_uses_first_nonempty_frame_from_append() {
+    fn state_with_vision() -> AppState {
         use crate::core::tensor::{MetaValue, MetaValueType, TensorInfo, TensorSource};
         use std::collections::HashMap;
 
@@ -1842,7 +1884,7 @@ mod tests {
                 ),
             ),
         ])));
-        let state = AppState {
+        AppState {
             compute: crate::compute::ComputePolicy::Cpu,
             model: Arc::new(Backend::Text(super::super::TextBackend {
                 arch: "sophon_realtime".into(),
@@ -1863,7 +1905,12 @@ mod tests {
             model_name: "test-thinker".into(),
             responses: Arc::default(),
             generation_slot: Arc::new(tokio::sync::Semaphore::new(1)),
-        };
+        }
+    }
+
+    #[test]
+    fn committed_turn_uses_first_nonempty_frame_from_append() {
+        let state = state_with_vision();
         assert!(supports_camera(&state));
         let png = |color| {
             let mut bytes = Cursor::new(Vec::new());
@@ -1885,6 +1932,138 @@ mod tests {
         let frame = session.history.back().unwrap().image.as_ref().unwrap();
         let frame = image::load_from_memory(frame).unwrap().to_rgb8();
         assert_eq!(frame.get_pixel(0, 0).0, [255, 0, 0]);
+    }
+
+    fn resumed_speech() -> ClientEvent {
+        ClientEvent::Append {
+            audio: STANDARD.encode(8192_i16.to_le_bytes().repeat(3_200)),
+            format: None,
+            sample_rate_hz: Some(INPUT_RATE),
+            video_frames: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn premature_reply_queued_audio_reaches_one_turn() {
+        let state = state_with_vision();
+        let mut session = Session::new(SileroVadModel::for_session_test());
+        session.settings.merge_window = MERGE_WINDOW;
+        session.audio.append(&[0.125; 3_200]).unwrap();
+        session.commit_automatic(&mut Vec::new()).unwrap();
+        assert_eq!(session.queued, Some(1));
+
+        session.handle(resumed_speech(), &state).unwrap();
+        assert_eq!(session.queued, None);
+        assert!(session
+            .history
+            .iter()
+            .all(|turn| turn.model_history().is_none()));
+        assert!(session.handle(ClientEvent::CreateResponse, &state).is_err());
+        session.commit(false, None, &mut Vec::new()).unwrap();
+        let merged = session.history.back().unwrap().audio.as_ref().unwrap();
+        assert_eq!(merged.len(), 6_400);
+        assert_eq!(merged[..3_200], [0.125; 3_200]);
+        assert_eq!(merged[3_200..], [0.25; 3_200]);
+    }
+
+    #[test]
+    fn premature_reply_keeps_audible_prefix_for_backchannel() {
+        let state = state_with_vision();
+        let mut session = Session::new(SileroVadModel::for_session_test());
+        session.settings.merge_window = MERGE_WINDOW;
+        session.audio.append(&[0.125; 3_200]).unwrap();
+        session.commit_automatic(&mut Vec::new()).unwrap();
+        let number = session.queued.take().unwrap();
+        let worker = Arc::new(AtomicBool::new(false));
+        session.reply = Some(InferenceJob {
+            number,
+            cancelled: worker.clone(),
+        });
+        let mut playback = Playback {
+            text: "甲乙".into(),
+            audio: vec![0.125; OUTPUT_RATE],
+            sent: OUTPUT_RATE,
+            first_send: Some(Instant::now()),
+            ..Playback::default()
+        };
+        playback
+            .acknowledge(OUTPUT_RATE, OUTPUT_RATE, false)
+            .unwrap();
+        session.history.back_mut().unwrap().playback = Some(playback);
+
+        let events = session.handle(resumed_speech(), &state).unwrap();
+        assert!(worker.load(Ordering::Relaxed));
+        assert_eq!(
+            events
+                .iter()
+                .find(|event| event["type"] == "response.done")
+                .unwrap()["response"]["status"],
+            "cancelled",
+        );
+        assert!(session
+            .update(Update::Reply {
+                job: worker,
+                output: ReplyUpdate::Audio(vec![0.125; 2_880]),
+            })
+            .is_empty());
+        assert!(session.history.back().unwrap().model_history().is_none());
+        assert_eq!(
+            session
+                .playback_number(None, Some(&session.assistant_id(number)))
+                .unwrap(),
+            number,
+        );
+
+        assert!(session.resume_backchannel(
+            TurnProbabilities {
+                finished: 0.2,
+                backchannel: 0.8
+            },
+            Instant::now(),
+            BACKCHANNEL_WINDOW,
+            &mut Vec::new(),
+        ));
+        let resumed = session.history.back().unwrap();
+        assert_eq!(resumed.continuation.as_ref().unwrap().prefix, "甲乙");
+        let merged = resumed.audio.as_ref().unwrap();
+        assert_eq!(merged.len(), 6_400);
+        assert_eq!(merged[..3_200], [0.125; 3_200]);
+        assert_eq!(merged[3_200..], [0.25; 3_200]);
+    }
+
+    #[test]
+    fn resumed_speech_leaves_ineligible_turns_separate() {
+        let state = state_with_vision();
+        for case in ["manual", "disabled", "expired", "listen_only", "over_limit"] {
+            let mut session = Session::new(SileroVadModel::for_session_test());
+            session.settings.merge_window = MERGE_WINDOW;
+            session.settings.interrupt_on_speech = case != "listen_only";
+            let previous_samples = if case == "over_limit" {
+                MAX_TURN_SAMPLES
+            } else {
+                3_200
+            };
+            session
+                .audio
+                .append(&vec![0.125; previous_samples])
+                .unwrap();
+            if case == "manual" {
+                session.commit(true, None, &mut Vec::new()).unwrap();
+            } else {
+                session.commit_automatic(&mut Vec::new()).unwrap();
+            }
+            match case {
+                "disabled" => session.settings.merge_window = Duration::ZERO,
+                "expired" => session.automatic_reply = Some((1, Instant::now() - MERGE_WINDOW)),
+                _ => {}
+            }
+
+            session.handle(resumed_speech(), &state).unwrap();
+            assert_eq!(session.queued, Some(1), "{case}");
+            assert_eq!(session.audio.utterance, [0.25; 3_200], "{case}");
+            let previous = session.history.back().unwrap().audio.as_ref().unwrap();
+            assert_eq!(previous.len(), previous_samples, "{case}");
+        }
     }
 
     fn session_with_draft() -> (Session, Arc<AtomicBool>) {

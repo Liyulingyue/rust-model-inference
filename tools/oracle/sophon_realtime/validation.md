@@ -753,3 +753,11 @@ On M3 Max with MoltenVK, all 10 realtime tests pass. The `release-fast` library 
 - `vulkan::ops::tests::pivo_operators_match_the_host_kernels`
 
 </details>
+
+### 2026-12-02 Speech resumption after an automatic reply
+
+The pinned Tag adapter prepends the previous utterance and suppresses its automatic reply when speech resumes within the two-second merge window. Rust uses the same energy-onset signal. It keeps the playback item available for acknowledgement and an eligible backchannel continuation. [Pinned implementation](https://github.com/adventists-ai/sophon-realtime/blob/ffe67b0b239b45f359e618cff0747fb66357d4df/tag/plugin/sophon_realtime/duplex.py#L386-L396)
+
+The queued and active reply regressions fail on `cef9f3407` and pass with the fix. They compare all 6,400 merged samples in order, check that late PCM from the cancelled reply is dropped, and retain the acknowledged prefix. The boundary regression covers a manual reply, an expired or disabled merge window, `listen_only`, and a merge that would cross the 60-second input limit.
+
+All 13 realtime tests pass on M3 Max with MoltenVK. The `release-fast` library run with `vulkan,parity-trace` reports 2,147 passed, 9 failed and 315 ignored. The `cef9f3407` baseline reports 2,144 passed, with the same [nine failures](#2026-12-02-stacked-realtime-camera-frames) and 315 ignored. A native RADV replay of the new merge path is pending.

@@ -151,6 +151,8 @@ The client checks the session and item IDs, manual commit, VAD boundaries, turn 
 
 The camera append regression submits an empty entry followed by red and blue frames, then checks the image on the committed turn. [Camera protocol and regression](validation.md#2026-12-02-stacked-realtime-camera-frames)
 
+Run `cargo test --locked --lib app::server::realtime::tests::premature_reply` to check resumed speech after a queued or active automatic reply. The tests verify sample order and cancellation, including the playback item used by a backchannel continuation. [Merge window regression](validation.md#2026-12-02-speech-resumption-after-an-automatic-reply)
+
 The resume scenario reconnects before committing buffered input and again during a spoken response. It compares the replayed event payloads, checks that the original reply completes, and verifies playback acknowledgement, token rotation, socket replacement, cursor errors and lease expiry.
 
 ```sh
