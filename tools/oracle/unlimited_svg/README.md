@@ -28,6 +28,30 @@ Auto can place the decoder's Q/K/V/O projections on Vulkan. The vision tower, Mo
 
 Use ModelScope revision `7afd4592d56cfcf2a2a970afd4872567cfacf04f`. The original BF16 shard is 6,672,547,088 bytes with SHA256 `50b172bc0f6537cb5c941f3fd0e449e0a96758f2dafde79d42799c648f818cdc`. Its config, index and tokenizer sit beside the shard. The checkpoint architecture is `UnlimitedSVGForCausalLM` under the shared upstream `deepseek_vl_v2` model type. The Rust GGUF uses the explicit `unlimited-svg` architecture and embeds the original config and tokenizer.
 
+Run the download on the inference host to keep the checkpoint on its disk.
+
+```sh
+modelscope download --model baidu/Unlimited-SVG \
+  --revision 7afd4592d56cfcf2a2a970afd4872567cfacf04f --local_dir models/Unlimited-SVG
+```
+
+If only the local machine can reach ModelScope, stream the large shard from `curl` into SSH. Replace `inference-host` and the remote repository directory as needed. Fetch the small config, tokenizer and Python reference files at the same revision.
+
+```sh
+revision=7afd4592d56cfcf2a2a970afd4872567cfacf04f
+shard=model-00001-of-000001.safetensors
+curl -fsSL "https://www.modelscope.cn/api/v1/models/baidu/Unlimited-SVG/repo?Revision=$revision&FilePath=$shard" \
+  | ssh inference-host '
+    set -eu
+    cd /workspace/rust-model-inference
+    mkdir -p models/Unlimited-SVG
+    cd models/Unlimited-SVG
+    shard=model-00001-of-000001.safetensors
+    cat > "$shard.partial"
+    printf "%s  %s\n" 50b172bc0f6537cb5c941f3fd0e449e0a96758f2dafde79d42799c648f818cdc "$shard.partial" | sha256sum -c
+    mv "$shard.partial" "$shard"'
+```
+
 ```sh
 .venv/bin/python -m tools.converter.unlimited_svg.convert \
   models/Unlimited-SVG models/Unlimited-SVG.q8_0.gguf --type q8_0
@@ -50,13 +74,16 @@ Use a repository-local Python environment with the machine's PyTorch/torchvision
 .venv/bin/python -m tools.oracle.unlimited_svg.reference \
   --checkpoint models/Unlimited-SVG --image target/shapes.png --fixture shapes \
   --out target/usvg-reference --pixels --max-tokens 384
+RMI_COMPUTE_TRACE=1 \
 RMI_PARITY_TRACE=target/usvg.jsonl \
 RMI_PARITY_FILTER=usvg.prompt,usvg.pixels,usvg.sam,usvg.visual,usvg.logits,usvg.generated \
 target/release-fast/rust-model-inference --model models/Unlimited-SVG \
-  --image target/shapes.png --out target/shapes.svg --max-tokens 384 --threads 8
+  --image target/shapes.png --out target/shapes.svg --max-tokens 384 --threads 8 --compute cpu
 .venv/bin/python -m tools.oracle.unlimited_svg.compare \
   --trace target/usvg.jsonl --reference target/usvg-reference --svg target/shapes.svg \
   --weight-kind bf16 --out target/usvg-comparison.json
 ```
+
+For GGUF comparisons, pass the same file to the reference with `--gguf` and to Rust with `--model`, then pass its format as `--weight-kind`. For HTTP, set the same trace variables on `rust-model-server`, post the raster with `max_tokens=384` as shown above, and extract the `.svg` string from the response for the comparison. Use a fresh trace file for each request. Run each entry with `--compute cpu`, `--compute auto`, and `--compute vulkan`.
 
 See [validation](validation.md) for the runtime versions, numeric gates and results.

@@ -58,3 +58,48 @@ The Q8_0 Auto CLI rerun used the same GGUF and the same reference, with `--threa
 The exact repaired build subsequently passed all six Q8_0 CLI/HTTP combinations. The largest relative RMSE across 16 logit contexts in both entry points was 3.02e-5 on CPU, 3.08e-5 on Auto and 2.92e-5 on strict Vulkan. All runs matched 138 tokens and the reference render. The strict Vulkan runs recorded 3,385 device submissions each.
 
 The same build passed Q4_K strict Vulkan CLI using four threads and the same-format PyTorch reference. It matched all 136 tokens with zero rendering RMSE, maximum logit relative RMSE 5.77e-5 across 16 contexts, and 3,337 device submissions. The Q4_K file SHA256 was `9f182f74931a174af0cef9031fc9aa1f3acc023f4b3482ed43ed1f60d99101cc`.
+
+## Post-review matrix on 2026-12-02 Asia/Shanghai
+
+The Linux x86_64 validation used AMD EPYC 9334 and RADV NAVI31. The `release-fast` build used `vulkan,parity-trace` and the runtime source at `71a1964f9`. The `shapes` PNG had SHA256 `f8e3571c53d7d07089f310cac2f3513eec3b072384f825e41079678fb4432f1e`. The token budget was 384 and the KV cache was F32 in every case. The provisional matrix reused six original BF16 results from `f4b09b105`. The repaired runtime repeated those six runs and passed all 60 cases below.
+
+Each elapsed-time cell gives two passing runs in CLI / HTTP order. The HTTP results measure the generation request after startup. Each server returned HTTP 200 for the valid request and HTTP 400 for invalid base64 and a zero token budget. CLI wall time includes process startup. The matrix ran under concurrent load. The serial runs provide the same-host performance comparison. [Serial measurements](../../../docs/develop/UNLIMITED_SVG.md)
+
+| Stored weights | CPU CLI / HTTP (s) | Auto CLI / HTTP (s) | Strict Vulkan CLI / HTTP (s) | Max rel. RMSE, SAM / projection / logits | Greedy tokens matched | Auto / strict Vulkan submissions |
+| --- | ---: | ---: | ---: | --- | ---: | ---: |
+| Original BF16 | 185.11 / 404.77 | 401.39 / 470.81 | 224.73 / 488.60 | 3.50e-6 / 1.66e-5 / 1.17e-4 | 138 / 138 | 73 / 3,385 |
+| GGUF BF16 | 255.76 / 206.35 | 242.83 / 219.88 | 226.37 / 240.58 | 3.50e-6 / 1.66e-5 / 1.17e-4 | 138 / 138 | 73 / 3,385 |
+| GGUF F16 | 233.09 / 227.88 | 224.51 / 226.62 | 228.58 / 237.35 | 2.78e-4 / 1.25e-3 / 2.16e-3 | 138 / 138 | 73 / 3,385 |
+| GGUF F32 | 224.45 / 226.78 | 232.20 / 218.40 | 232.77 / 224.40 | 3.48e-6 / 1.65e-5 / 1.17e-4 | 138 / 138 | 73 / 3,385 |
+| GGUF Q8_0 | 174.48 / 189.43 | 221.93 / 154.32 | 235.86 / 166.95 | 3.64e-6 / 1.84e-5 / 3.08e-5 | 138 / 138 | 73 / 3,385 |
+| GGUF Q4_0 | 251.42 / 241.91 | 249.32 / 249.86 | 240.17 / 230.41 | 3.40e-6 / 1.69e-5 / 7.11e-5 | 136 / 136 | 73 / 3,337 |
+| GGUF Q4_1 | 267.66 / 217.00 | 260.29 / 232.48 | 235.38 / 253.57 | 3.34e-6 / 1.78e-5 / 3.19e-5 | 140 / 140 | 73 / 3,433 |
+| GGUF Q4_K | 234.03 / 229.96 | 241.47 / 240.81 | 443.66 / 237.67 | 3.43e-6 / 1.12e-5 / 5.83e-5 | 136 / 136 | 73 / 3,337 |
+| GGUF Q5_K | 245.96 / 236.96 | 240.72 / 242.66 | 240.76 / 241.03 | 3.58e-6 / 2.22e-5 / 2.63e-5 | 138 / 138 | 73 / 3,385 |
+| GGUF Q6_K | 257.33 / 257.77 | 256.65 / 258.33 | 248.69 / 242.09 | 3.53e-6 / 2.17e-5 / 2.85e-5 | 138 / 138 | 73 / 3,385 |
+
+All 60 cases matched the reference prompt IDs and normalized pixels exactly, passed the RMSE and cosine gates across 16 matched logit contexts each, and had SVG-render RMSE 0 and foreground IoU 1.0 against the same stored weights in PyTorch. The minimum measured cosine across the SAM, projector and logit checkpoints was 0.9999977456 (GGUF F16). All CPU cases recorded zero submissions. Both Auto and strict Vulkan selected and submitted to RADV in each CLI and HTTP case. Remote per-case records are under `target/accept-f4/<format>/<mode>-<entry>/` for the GGUF files and `target/accept-final-original/safetensors/<mode>-<entry>/` for original BF16. Each contains `result.json`, `comparison.json` and `runtime.log`.
+
+The separate cross-format comparison used the original BF16 reference render as the baseline. CPU CLI renders for GGUF BF16, F16, F32, Q8_0 and Q5_K matched the original render exactly. Q4_0 had RGB RMSE 0.0413 and foreground IoU 0.9766. Q4_1, Q4_K and Q6_K had RGB RMSE 0.00891, 0.00681 and 0.00825 respectively, with foreground IoU 1.0 in all three cases.
+
+The separate `triangle` fixture passed Q8_0 Auto CLI with four threads and 73 Vulkan submissions. All 131 greedy tokens matched the same-format reference. Across 16 contexts the maximum logit relative RMSE was 2.18e-5, and the SVG render had RGB RMSE 0 and foreground IoU 1.0. The PNG SHA256 was `ae2ad9fad9381989aeb45bf32f4c9bbe538db94bd741c432bc2fd4d2a90776cb`. Its remote comparison is `target/accept-triangle/comparison.json`.
+
+The exact export SHA256s can be checked from the model directory with `sha256sum -c`.
+
+```text
+f2d291e4d52ae169ff6d283560b607d1bdbd8814ed4e0c6967a730e245b3c89f  Unlimited-SVG.bf16.gguf
+ceb4fc698e4b7139653443a4cb563b0c13afaa8438ebf27e18ef3fffddaec93e  Unlimited-SVG.f16.gguf
+12dbaf14ded9a55dfe55df931c2bf3f1b2724ca390c1d82c25300518f5a1b4ae  Unlimited-SVG.f32.gguf
+fd224342f776d464b9b79ab3ad2a88c9fe809ee2372c626f6220a83c85a621d6  Unlimited-SVG.q8_0.gguf
+5a64ebf012436591e15d5d7239de7ec263f11cfcec4a37f848b82c013850ebb0  Unlimited-SVG.q4_0.gguf
+a7a5b9ebad90fca970e4e4a5c30dbb3eae77e733f6258d89343460fc6b259316  Unlimited-SVG.q4_1.gguf
+9f182f74931a174af0cef9031fc9aa1f3acc023f4b3482ed43ed1f60d99101cc  Unlimited-SVG.q4_k.gguf
+21a95c8c3be130a1cdd3be14fe38b2565e87c347aeb230c4b20a61b018e24ef8  Unlimited-SVG.q5_k.gguf
+eefb54167764ca8344c7379af82bc3e20359ed0fdb00f057542558eef321e341  Unlimited-SVG.q6_k.gguf
+```
+
+## Review and repository checks
+
+The CLI and server use the same model implementation for preprocessing, loading and generation. The shared DeepEncoder keeps the 1024px Unlimited-OCR path. The packed-weight F32 activation mode is selected by Unlimited-SVG, and the common `Linear` constructor still selects the existing prepared path. The post-repair Unlimited-OCR-2 comparison exercised the shared code with real weights and reproduced the earlier output bytes.
+
+The macOS arm64 `cargo test --locked --offline --lib` comparison used PR base `5412f7f868009608e088e5d1d33376504258ae8b`. The base had 1,899 passed, 12 failed and 129 ignored. The adaptation had 1,906 passed, 12 failed and 129 ignored. The failure names were identical across Qwen Drive's scalar fixture, the K-quant NEON tests and the RoPE bitwise tests. All four CLI integration tests and six Python converter/comparator tests passed. The two binaries passed `cargo check` with `vulkan,parity-trace`, and Cargo metadata reported the same nine binary targets as the base.

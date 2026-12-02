@@ -1,0 +1,29 @@
+{
+  "date": "2026-12-02",
+  "timezone": "Asia/Shanghai",
+  "platform": "Linux x86_64",
+  "cpu": "AMD EPYC 9334",
+  "vulkan_device": "RADV NAVI31",
+  "rust_commit": "71a1964f9dd7c038bbb98d57765695f5735a883b",
+  "rust_profile": "release-fast",
+  "rust_features": ["vulkan", "parity-trace"],
+  "pytorch_version": "2.10.0+rocm7.2.4.git3d3aa833",
+  "weight_sha256": "50b172bc0f6537cb5c941f3fd0e449e0a96758f2dafde79d42799c648f818cdc",
+  "fixture_sha256": "f8e3571c53d7d07089f310cac2f3513eec3b072384f825e41079678fb4432f1e",
+  "batch_size": 1,
+  "threads": 8,
+  "prompt_tokens": 1060,
+  "max_new_tokens": 384,
+  "generated_tokens": 138,
+  "runs": [
+    {"runtime": "Rust CPU CLI", "wall_seconds": 185.1072, "vulkan_submissions": 0},
+    {"runtime": "Rust strict Vulkan CLI", "wall_seconds": 224.7317, "vulkan_submissions": 3385},
+    {
+      "runtime": "Baidu PyTorch ROCm F32",
+      "wall_seconds": 26.5680,
+      "load_seconds": 9.34,
+      "vision_seconds": 3.63,
+      "decoder_seconds": 4.62
+    }
+  ]
+}
