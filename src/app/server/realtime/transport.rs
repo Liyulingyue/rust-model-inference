@@ -335,7 +335,7 @@ impl Transport {
         }
     }
 
-    async fn attach(&mut self, session: &Session, state: &AppState, mut request: Resume) {
+    async fn attach(&mut self, session: &Session, state: &AppState, mut request: Resume) -> bool {
         if !verifies(&self.credential, &request.proof)
             && !self
                 .recovery
@@ -348,7 +348,7 @@ impl Transport {
                 "Invalid duplex session resume token",
             )
             .await;
-            return;
+            return false;
         }
         let frames = match self.journal.replay_after(request.cursor, Instant::now()) {
             Ok(frames) => frames,
@@ -356,7 +356,7 @@ impl Transport {
                 send_json(&mut request.socket, json!({
                     "type":"session.resync_required","session_id":session.id,"reason":"journal_gap",
                 })).await;
-                return;
+                return false;
             }
             Err(ReplayError::Future) => {
                 handshake_error(
@@ -365,7 +365,7 @@ impl Transport {
                     "replay cursor is newer than the session",
                 )
                 .await;
-                return;
+                return false;
             }
         };
 
@@ -409,6 +409,7 @@ impl Transport {
             })
             .await;
         }
+        self.socket.is_some()
     }
 }
 
@@ -463,8 +464,7 @@ async fn run(socket: WebSocket, state: AppState, vad: Arc<SileroVadModel>, sessi
                     expired(&mut request.socket).await;
                     break;
                 }
-                transport.attach(&session, &state, request).await;
-                if transport.socket.is_some() {
+                if transport.attach(&session, &state, request).await {
                     deadline.as_mut().reset(Instant::now() + IDLE_TIMEOUT);
                 }
                 continue;
@@ -493,6 +493,10 @@ async fn run(socket: WebSocket, state: AppState, vad: Arc<SileroVadModel>, sessi
             }
             break;
         }
+    }
+    resumes.close();
+    if let Ok(mut request) = resumes.try_recv() {
+        expired(&mut request.socket).await;
     }
 }
 
