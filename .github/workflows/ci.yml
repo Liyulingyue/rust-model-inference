@@ -5,6 +5,8 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  # A branch that is not a pull request can still be checked on its own.
+  workflow_dispatch:
 
 jobs:
   fmt:
