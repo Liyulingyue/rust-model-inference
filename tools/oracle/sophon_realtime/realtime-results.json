@@ -239,5 +239,620 @@
     "resident_vulkan_calls": 11,
     "explicit_client_commit": false,
     "replay_sha256": "2c4d4f180f27c2d61ef52d758cc0d68a26374dd0571c97d31cb3ca81d45ea86c"
+  },
+  "native_31664_cpu_long_realtime": {
+    "source": "67f0b7abf3cdbac016e33f69e4c45c0597903d6e",
+    "replay_exit": 1,
+    "replay_sha256": "cabb52c3cfc5f1a42a0fe82c6f708d536c2c768e87bf48c0a22fc2fb92c4d1e6",
+    "client_deadline_s": 620,
+    "cases": {
+      "manual": {
+        "status": "failed",
+        "error": "timed out waiting for ('response.output_audio.delta', 'response.done')",
+        "audio_chunks": 9,
+        "responses_created": 1,
+        "response_audio_chunks": [
+          9
+        ]
+      },
+      "auto": {
+        "start_ms": 84,
+        "end_ms": 1440,
+        "listen": {
+          "finished_probability": 0.1363411843776703,
+          "backchannel_probability": 0.03124929778277874,
+          "threshold": 0.949999988079071,
+          "reason": "turn_check"
+        },
+        "status": "passed",
+        "speech_starts": [
+          84
+        ],
+        "speech_stops": [
+          1440
+        ]
+      },
+      "barge": {
+        "status": "failed",
+        "error": "timed out waiting for ('response.output_audio.delta', 'response.done')",
+        "audio_chunks": 8,
+        "speech_starts": [
+          0,
+          800
+        ],
+        "speech_stops": [
+          800,
+          1600
+        ],
+        "responses_created": 2,
+        "terminal_response_statuses": [
+          "cancelled"
+        ],
+        "response_audio_chunks": [
+          1,
+          7
+        ],
+        "overlap_decisions": 1
+      },
+      "reconnect": {
+        "status": "passed"
+      }
+    },
+    "backend_calls": {
+      "host_linear/Cpu": 7936,
+      "decoder/Cpu": 228
+    }
+  },
+  "native_31664_short_cpu_vulkan_realtime": {
+    "source": "67f0b7abf3cdbac016e33f69e4c45c0597903d6e",
+    "fixture": "original 16 kHz spoken clip; instructions 只回答：好。; max_output_tokens=3",
+    "policies": {
+      "cpu": {
+        "exit": 0,
+        "status": "passed",
+        "audio": {
+          "sample_rate_hz": 24000,
+          "samples": 11520,
+          "duration_ms": 480,
+          "rms": 0.04316839683819706,
+          "peak": 0.2669677734375,
+          "pcm_sha256": "9b1a0b7e5aedf0e87295821d662cb9ec14a824ca6833962f3c309d11a1d09131",
+          "first_audio_ms_after_created": 91407.83494900097
+        },
+        "wall_ms": 139782.392,
+        "replay_sha256": "2eb5a0d821403d6674ecb8af96adc4bf3581a33a5c077ed243d50748b4a91ae7",
+        "backend_calls": {
+          "host_linear/Cpu": 768,
+          "decoder/Cpu": 17
+        }
+      },
+      "vulkan": {
+        "exit": 0,
+        "status": "passed",
+        "audio": {
+          "sample_rate_hz": 24000,
+          "samples": 11520,
+          "duration_ms": 480,
+          "rms": 0.04316837483983608,
+          "peak": 0.2669677734375,
+          "pcm_sha256": "04b0d29a7ae5e49f510fa536f8ffdb46188984f5ebd3f070246ceb5f1b8283e3",
+          "first_audio_ms_after_created": 53555.45603700011
+        },
+        "wall_ms": 67186.446,
+        "replay_sha256": "af83b9046eb3758fd6cd42618558ae231239a20287209e93d3e51d96e8cff862",
+        "backend_calls": {
+          "sophon_frontend/Vulkan": 1,
+          "sophon_projection/Vulkan": 1454,
+          "sophon_attention/Vulkan": 1602,
+          "resident_decoder/Vulkan": 3,
+          "host_linear/Vulkan": 1344,
+          "decoder/Cpu": 14,
+          "sophon_convolution/Vulkan": 180,
+          "sophon_hift_stft/Vulkan": 2,
+          "sophon_hift_istft/Vulkan": 2
+        }
+      }
+    },
+    "event_types": [
+      "session.created",
+      "session.updated",
+      "conversation.item.added",
+      "conversation.item.created",
+      "input_audio_buffer.committed",
+      "response.created",
+      "response.output_item.added",
+      "response.content_part.added",
+      "response.speak",
+      "response.output_audio.delta",
+      "response.output_audio_transcript.delta",
+      "response.output_audio.delta",
+      "response.output_audio.done",
+      "response.output_audio_transcript.done",
+      "response.content_part.done",
+      "response.output_item.done",
+      "response.done",
+      "rate_limits.updated",
+      "playback.acknowledged",
+      "error"
+    ],
+    "event_types_exact": true,
+    "comparison": {
+      "max_abs": 3.0517578125e-05,
+      "rmse": 1.1723257010514434e-06,
+      "relative_rmse": 2.7157049701338606e-05,
+      "cosine": 0.9999999996313773,
+      "gate": {
+        "maximum_relative_rmse": 0.01,
+        "minimum_cosine": 0.9999,
+        "maximum_absolute_error": 0.01
+      },
+      "pass": true
+    }
+  },
+  "native_31664_camera_after_main": {
+    "source": "89af80b1db2c14f23953b39fb34008219de91d40",
+    "camera_fixture_sha256": "1349b0f07a16e6747ef1ee93a9c784646ea3c54ca70e319b9d7a137bdafb3c23",
+    "spoken_input_sha256": "f4f147fa5d9d2fec8648dca14c88d7b7251271eecb36204988e03ca2bfa4a1a5",
+    "transcript": "红",
+    "audio": {
+      "sample_rate_hz": 24000,
+      "samples": 12480,
+      "duration_ms": 520.0,
+      "rms": 0.030514082123953557,
+      "peak": 0.122222900390625,
+      "pcm_sha256": "b900d986b973e2e343fd7204ac10b7ae57337d866e90119968165258a84966ab",
+      "first_audio_ms_after_created": 151651.89723700314
+    },
+    "exit": 0,
+    "receipt_sha256": "07036d5f27bc3d7762e77e491fe3a0ca7491d2305b8a32bcf80d0aedbd19e2f4",
+    "invalid_base64_rejected": true,
+    "playback_ack": true,
+    "cli_server_sha256": {
+      "rust-model-inference": "737b3d57b99da4cedcf068d5392eb9aa7af5432862dc0ef9d78cc0b954dae333",
+      "rust-model-server": "01c2bef93f52e6da07c66dd2d5eec2c484abc6b84c5dc1d954bf25faccebfa07"
+    },
+    "backend_calls": {
+      "sophon_frontend/Vulkan": 1,
+      "sophon_projection/Vulkan": 1454,
+      "sophon_attention/Vulkan": 1602,
+      "resident_decoder/Vulkan": 6,
+      "host_linear/Vulkan": 1440,
+      "decoder/Cpu": 15,
+      "sophon_convolution/Vulkan": 180,
+      "sophon_hift_stft/Vulkan": 2,
+      "sophon_hift_istft/Vulkan": 2
+    },
+    "transcript_matches_prior": true,
+    "pcm_sha256_matches_prior": true
+  },
+  "native_31664_backchannel_before_playback_fix": {
+    "interjection_sha256": "7c808955a860df2298bcbcd4ff164bdbdbff033f93faf9534a5026eff5d3485f",
+    "initial_audio": {
+      "sample_rate_hz": 24000,
+      "samples": 2880,
+      "duration_ms": 120.0,
+      "rms": 0.040785562544394485,
+      "peak": 0.186614990234375,
+      "pcm_sha256": "e7eb70bb95f2c705a572f2f79e1757eec15861b65a8cc06e76576fd71fe6315e",
+      "first_audio_ms_after_created": 50150.49159499904
+    },
+    "initial_transcript": "早晨锻炼有助于唤醒身体、提升新陈代谢、增强免疫力，并",
+    "heard_ms": 120,
+    "input_audio_buffer.speech_started": 800,
+    "heard_transcript": "早晨锻炼有助于唤醒身体、提升新陈代谢、增强免疫力，并",
+    "initial_status": "cancelled",
+    "input_audio_buffer.speech_stopped": 1696,
+    "turn_score": {
+      "finished_probability": 3.245595871703699e-05,
+      "backchannel_probability": 0.002002318622544408,
+      "threshold": 0.949999988079071,
+      "reason": "turn_check"
+    },
+    "continuation": {},
+    "status": "failed",
+    "error": "recorded utterance was not classified as a backchannel",
+    "source": "89af80b1db2c14f23953b39fb34008219de91d40",
+    "replay_sha256": "560f800a8f9961d979b5da1137b78a8252dbb408631a6d3139917ad64174e9a8",
+    "exit": 1,
+    "turn_check_ms_after_interruption": 44358.126
+  },
+  "native_31664_playback_fix": {
+    "source": "e20d0e65b418558979c72fa014ad1d6fd33f60f2",
+    "policy": "strict Vulkan, Q4_K Thinker/audio, F16 Thinker KV, F32 speech and VAD, four threads",
+    "cli_server_sha256": {
+      "rust-model-inference": "b69463f3fbe1a61f9ff3f1e2ad4e13b09b75c06f8c95a9bcb6bce4b98b3ca830",
+      "rust-model-server": "86deb8423af9c95470752cfa2a811420627859d4db4d1e90cc8c0625ab068c4c"
+    },
+    "cases": {
+      "first-ack": {
+        "exit": 0,
+        "receipt_sha256": "95267d60eab93a25d68c1be0c2b883347d0b234a539ec677471172effb72ba5f",
+        "interjection_sha256": "7c808955a860df2298bcbcd4ff164bdbdbff033f93faf9534a5026eff5d3485f",
+        "initial_audio": {
+          "sample_rate_hz": 24000,
+          "samples": 2880,
+          "duration_ms": 120.0,
+          "rms": 0.040785562544394485,
+          "peak": 0.186614990234375,
+          "pcm_sha256": "e7eb70bb95f2c705a572f2f79e1757eec15861b65a8cc06e76576fd71fe6315e",
+          "first_audio_ms_after_created": 62949.1034370003
+        },
+        "initial_transcript": "早晨锻炼有助于唤醒身体、提升新陈代谢、增强免疫力，并",
+        "heard_ms": 120,
+        "input_audio_buffer.speech_started": 800,
+        "heard_transcript": "",
+        "initial_status": "cancelled",
+        "input_audio_buffer.speech_stopped": 1696,
+        "turn_score": {
+          "finished_probability": 0.00013158877845853567,
+          "backchannel_probability": 0.9967916011810303,
+          "threshold": 0.949999988079071,
+          "reason": "turn_check"
+        },
+        "continuation": {
+          "reason": null,
+          "original_response_id_checked": false
+        },
+        "status": "no_continuation",
+        "control_events": [
+          {
+            "type": "input_audio_buffer.speech_started",
+            "audio_start_ms": 0
+          },
+          {
+            "type": "input_audio_buffer.speech_stopped",
+            "audio_end_ms": 800
+          },
+          {
+            "type": "response.created",
+            "response_status": "in_progress"
+          },
+          {
+            "type": "playback.acknowledged"
+          },
+          {
+            "type": "input_audio_buffer.speech_started",
+            "audio_start_ms": 800
+          },
+          {
+            "type": "overlap.decision",
+            "action": "barge_in"
+          },
+          {
+            "type": "response.done",
+            "response_status": "cancelled"
+          },
+          {
+            "type": "input_audio_buffer.speech_stopped",
+            "audio_end_ms": 1696
+          },
+          {
+            "type": "response.listen"
+          },
+          {
+            "type": "response.created",
+            "response_status": "in_progress"
+          }
+        ]
+      },
+      "assent": {
+        "exit": 1,
+        "receipt_sha256": "91931d5aefa56d7d12512e0a68b93efbec73d5b1cdd0cf3cd229a2dd8bbbfb6a",
+        "interjection_sha256": "d8b64e1f31ac1d17316837d583f00d715c022f938f7235d71f6242ade85c8a04",
+        "initial_audio": {
+          "sample_rate_hz": 24000,
+          "samples": 12480,
+          "duration_ms": 520.0,
+          "rms": 0.04564580313895484,
+          "peak": 0.23419189453125,
+          "pcm_sha256": "27cbe9f31df2e3737fbbbf7e1806f3b59b498fd107e13c4851769f1f84d2bd83",
+          "first_audio_ms_after_created": 96408.52140799689
+        },
+        "initial_transcript": "早晨锻炼有助于唤醒身体、提升新陈代谢、增强免疫力，并",
+        "heard_ms": 520,
+        "input_audio_buffer.speech_started": 800,
+        "heard_transcript": "早晨锻",
+        "initial_status": "cancelled",
+        "input_audio_buffer.speech_stopped": 2112,
+        "continuation": {
+          "reason": "backchannel",
+          "original_response_id_checked": true
+        },
+        "status": "failed",
+        "error": "timed out waiting for ('response.output_audio.delta', 'response.done', 'response.output_audio_transcript.done')",
+        "continued_audio_chunks": 10,
+        "control_events": [
+          {
+            "type": "input_audio_buffer.speech_started",
+            "audio_start_ms": 0
+          },
+          {
+            "type": "input_audio_buffer.speech_stopped",
+            "audio_end_ms": 800
+          },
+          {
+            "type": "response.created",
+            "response_status": "in_progress"
+          },
+          {
+            "type": "playback.acknowledged"
+          },
+          {
+            "type": "input_audio_buffer.speech_started",
+            "audio_start_ms": 800
+          },
+          {
+            "type": "overlap.decision",
+            "action": "barge_in"
+          },
+          {
+            "type": "response.done",
+            "response_status": "cancelled"
+          },
+          {
+            "type": "input_audio_buffer.speech_stopped",
+            "audio_end_ms": 2112
+          },
+          {
+            "type": "response.created",
+            "response_status": "in_progress"
+          }
+        ]
+      },
+      "camera": {
+        "exit": 0,
+        "receipt_sha256": "7a6f153224466b5636cb1dca13d46807b0039f081a9017d69cb6a51b8e29f589",
+        "source": "e20d0e65b418558979c72fa014ad1d6fd33f60f2",
+        "camera_fixture_sha256": "1349b0f07a16e6747ef1ee93a9c784646ea3c54ca70e319b9d7a137bdafb3c23",
+        "spoken_input_sha256": "f4f147fa5d9d2fec8648dca14c88d7b7251271eecb36204988e03ca2bfa4a1a5",
+        "transcript": "红",
+        "audio": {
+          "sample_rate_hz": 24000,
+          "samples": 12480,
+          "duration_ms": 520.0,
+          "rms": 0.030514082123953557,
+          "peak": 0.122222900390625,
+          "pcm_sha256": "b900d986b973e2e343fd7204ac10b7ae57337d866e90119968165258a84966ab",
+          "first_audio_ms_after_created": 217045.21016099898
+        },
+        "invalid_base64_rejected": true,
+        "playback_ack": true,
+        "backend_calls": {
+          "sophon_frontend/Vulkan": 1,
+          "sophon_projection/Vulkan": 1454,
+          "sophon_attention/Vulkan": 1602,
+          "resident_decoder/Vulkan": 6,
+          "host_linear/Vulkan": 1440,
+          "decoder/Cpu": 15,
+          "sophon_convolution/Vulkan": 180,
+          "sophon_hift_stft/Vulkan": 2,
+          "sophon_hift_istft/Vulkan": 2
+        }
+      }
+    },
+    "input_audio_sha256": "f4f147fa5d9d2fec8648dca14c88d7b7251271eecb36204988e03ca2bfa4a1a5",
+    "probe_sha256": "68e6a67e479caf6c25d4f8ae78a1a40c39cf7f92660dac8619bd14a3d9b5910b",
+    "backend_calls": {
+      "sophon_frontend/Vulkan": 9,
+      "sophon_projection/Vulkan": 11766,
+      "sophon_attention/Vulkan": 14345,
+      "resident_decoder/Vulkan": 47,
+      "host_linear/Vulkan": 15840,
+      "decoder/Cpu": 165,
+      "sophon_convolution/Vulkan": 1356,
+      "sophon_hift_stft/Vulkan": 15,
+      "sophon_hift_istft/Vulkan": 15
+    },
+    "backchannel_scores": [
+      {
+        "finished_probability": 0.00021273864,
+        "backchannel_probability": 0.9988125
+      }
+    ]
+  },
+  "native_31664_backchannel_completion": {
+    "source": "73be0cda639609d3436cc6d7911caaf65c804da7",
+    "policy": "strict Vulkan, Q4_K Thinker/audio, F16 Thinker KV, F32 speech and VAD, four threads",
+    "cli_server_sha256": {
+      "rust-model-inference": "4bfc0c4f578702a68f1cfddd9cde8dfd416893f4e72a0fefab6549451ba0049b",
+      "rust-model-server": "304a1b4cf29cbca45ad415e2b0d543e73b35fdf62657e0d22ff476150aabd8f2"
+    },
+    "cases": {
+      "first-ack": {
+        "exit": 0,
+        "receipt_sha256": "8c2fe37b9fe79775bcb75c73cc7624d5f3d5da3dd63e4f84afecd66442cc2d28",
+        "interjection_sha256": "7c808955a860df2298bcbcd4ff164bdbdbff033f93faf9534a5026eff5d3485f",
+        "initial_audio": {
+          "sample_rate_hz": 24000,
+          "samples": 2880,
+          "duration_ms": 120.0,
+          "rms": 0.040785562544394485,
+          "peak": 0.186614990234375,
+          "pcm_sha256": "e7eb70bb95f2c705a572f2f79e1757eec15861b65a8cc06e76576fd71fe6315e",
+          "first_audio_ms_after_created": 60449.94866899651
+        },
+        "initial_transcript": "早晨锻炼有助于唤醒身体、提升新陈代谢、增强免疫力，并",
+        "heard_ms": 120,
+        "continued_token_budget": 5,
+        "input_audio_buffer.speech_started": 800,
+        "heard_transcript": "",
+        "initial_status": "cancelled",
+        "input_audio_buffer.speech_stopped": 1696,
+        "continuation": {
+          "reason": "backchannel",
+          "original_response_id_checked": true
+        },
+        "continued_response_id_valid": true,
+        "continued_samples_seen": 73920,
+        "continuation_transcript": "早晨锻炼有助于唤醒身体",
+        "continuation_audio": {
+          "sample_rate_hz": 24000,
+          "samples": 73920,
+          "duration_ms": 3080.0,
+          "rms": 0.04337526556134128,
+          "peak": 0.3631591796875,
+          "pcm_sha256": "f4fa33cbcf0df62415022d52fd9c8c5b79675c98981b8c2b465996ff067bc5f3",
+          "first_audio_ms_after_created": 55058.69869200251
+        },
+        "original_playback_acknowledged_after_continuation": true,
+        "status": "continued",
+        "continued_audio_chunks": 8,
+        "control_events": [
+          {
+            "type": "input_audio_buffer.speech_started",
+            "audio_start_ms": 0
+          },
+          {
+            "type": "input_audio_buffer.speech_stopped",
+            "audio_end_ms": 800
+          },
+          {
+            "type": "response.created",
+            "response_status": "in_progress"
+          },
+          {
+            "type": "playback.acknowledged"
+          },
+          {
+            "type": "input_audio_buffer.speech_started",
+            "audio_start_ms": 800
+          },
+          {
+            "type": "overlap.decision",
+            "action": "barge_in"
+          },
+          {
+            "type": "response.done",
+            "response_status": "cancelled"
+          },
+          {
+            "type": "input_audio_buffer.speech_stopped",
+            "audio_end_ms": 1696
+          },
+          {
+            "type": "response.created",
+            "response_status": "in_progress"
+          },
+          {
+            "type": "response.done",
+            "response_status": "completed"
+          },
+          {
+            "type": "playback.acknowledged"
+          },
+          {
+            "type": "playback.acknowledged"
+          }
+        ],
+        "turn_score": {
+          "finished_probability": 0.00017745313,
+          "backchannel_probability": 0.9946799
+        }
+      },
+      "assent": {
+        "exit": 0,
+        "receipt_sha256": "ca0be41bb024cf3f045cce6ce74bac126a90aae7e276beb58d9abba70dae5ce5",
+        "interjection_sha256": "d8b64e1f31ac1d17316837d583f00d715c022f938f7235d71f6242ade85c8a04",
+        "initial_audio": {
+          "sample_rate_hz": 24000,
+          "samples": 12480,
+          "duration_ms": 520.0,
+          "rms": 0.04564580313895484,
+          "peak": 0.23419189453125,
+          "pcm_sha256": "27cbe9f31df2e3737fbbbf7e1806f3b59b498fd107e13c4851769f1f84d2bd83",
+          "first_audio_ms_after_created": 49788.673656003084
+        },
+        "initial_transcript": "早晨锻炼有助于唤醒身体、提升新陈代谢、增强免疫力，并",
+        "heard_ms": 520,
+        "continued_token_budget": 5,
+        "input_audio_buffer.speech_started": 800,
+        "heard_transcript": "早晨锻",
+        "initial_status": "cancelled",
+        "input_audio_buffer.speech_stopped": 2112,
+        "continuation": {
+          "reason": "backchannel",
+          "original_response_id_checked": true
+        },
+        "continued_response_id_valid": true,
+        "continued_samples_seen": 48000,
+        "continuation_transcript": "练有助于唤醒身体、",
+        "continuation_audio": {
+          "sample_rate_hz": 24000,
+          "samples": 48000,
+          "duration_ms": 2000.0,
+          "rms": 0.04044287922781417,
+          "peak": 0.264404296875,
+          "pcm_sha256": "8d3c19e952e3ea588737698fbee05f93d91e6f429ca6e4092067a048e58c771b",
+          "first_audio_ms_after_created": 40711.03645100084
+        },
+        "original_playback_acknowledged_after_continuation": true,
+        "status": "continued",
+        "continued_audio_chunks": 6,
+        "control_events": [
+          {
+            "type": "input_audio_buffer.speech_started",
+            "audio_start_ms": 0
+          },
+          {
+            "type": "input_audio_buffer.speech_stopped",
+            "audio_end_ms": 800
+          },
+          {
+            "type": "response.created",
+            "response_status": "in_progress"
+          },
+          {
+            "type": "playback.acknowledged"
+          },
+          {
+            "type": "input_audio_buffer.speech_started",
+            "audio_start_ms": 800
+          },
+          {
+            "type": "overlap.decision",
+            "action": "barge_in"
+          },
+          {
+            "type": "response.done",
+            "response_status": "cancelled"
+          },
+          {
+            "type": "input_audio_buffer.speech_stopped",
+            "audio_end_ms": 2112
+          },
+          {
+            "type": "response.created",
+            "response_status": "in_progress"
+          },
+          {
+            "type": "response.done",
+            "response_status": "completed"
+          },
+          {
+            "type": "playback.acknowledged"
+          },
+          {
+            "type": "playback.acknowledged"
+          }
+        ],
+        "turn_score": {
+          "finished_probability": 0.00037997498,
+          "backchannel_probability": 0.9984002
+        }
+      }
+    },
+    "input_audio_sha256": "f4f147fa5d9d2fec8648dca14c88d7b7251271eecb36204988e03ca2bfa4a1a5",
+    "probe_sha256": "2ee0602f10b18c2ff630614555e1ee9da8efdf901652016d251e18c42f3f17d6",
+    "backend_calls": {
+      "sophon_frontend/Vulkan": 6,
+      "sophon_projection/Vulkan": 12118,
+      "sophon_attention/Vulkan": 15420,
+      "resident_decoder/Vulkan": 38,
+      "host_linear/Vulkan": 16224,
+      "decoder/Cpu": 169,
+      "sophon_convolution/Vulkan": 1530,
+      "sophon_hift_stft/Vulkan": 17,
+      "sophon_hift_istft/Vulkan": 17
+    }
   }
 }
