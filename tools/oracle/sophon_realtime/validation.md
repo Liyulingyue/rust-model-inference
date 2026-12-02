@@ -776,4 +776,4 @@ CPU build `1195bd0b7` runs the same 15-token prompt and eight greedy steps with 
 
 The trace CLI takes 188.03 s including startup and tracing. The same-host independent full-prefix forward takes 92.30 s with layer-by-layer decoding. Strict Vulkan rejects F32 KV at both CLI and server startup and reports the F16 requirement.
 
-The CPU CLI, HTTP batch and SSE return the same eight-token text. The CLI and HTTP single and grouped JEV both select A, with zero probability difference within each comparison. The server records 20 CPU Thinker calls for these requests. [Entrypoint receipts](thinker-results.json)
+CPU and Auto return the same eight-token text through CLI, HTTP batch and SSE. The CLI and HTTP single and grouped JEV select A, with zero probability difference across entrypoints and policies. The server records 20 CPU Thinker calls per policy. Auto falls back to CPU decoding with F32 KV. [Entrypoint receipts](thinker-results.json)

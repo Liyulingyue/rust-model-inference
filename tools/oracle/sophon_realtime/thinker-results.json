@@ -20395,12 +20395,23 @@
         "server_vulkan_decoder_calls": 0,
         "result_sha256": "e774303e75717c96769d1f716e790b4b156175d13c9feeb9089edfdf7aa36704"
       },
+      "auto": {
+        "text": "你好，我是智子，AI降临",
+        "completion_tokens": 8,
+        "matches_cli_in_batch_and_sse": true,
+        "single_jev": {"choice": "A", "probability": 0.9999773502349854, "cli_http_max_abs": 0},
+        "grouped_jev": {"choice": "A", "probability": 0.999968409538269, "cli_http_max_abs": 0},
+        "server_cpu_decoder_calls": 20,
+        "server_vulkan_decoder_calls": 0,
+        "result_sha256": "9371e3053613636534f6b8c1376ede559883cd7fe4fd34ef8c101789c6f22662"
+      },
       "vulkan": {
         "cli_exit": 1,
         "server_exit": 1,
         "reports_f16_requirement": true,
         "result_sha256": "f5981b9ac09757a2a14ccffbf91c2ea9d5c2a996f46eac3c6a0b05ebdbd44ed4"
       }
-    }
+    },
+    "cpu_vs_auto_jev_max_abs": 0
   }
 }
