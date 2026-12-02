@@ -648,6 +648,12 @@ The Silero export on port 31664 has SHA256 `c00d657aa45c3c62f084ef8d62a14c730155
 
 Self-review found early commits that lost the silence endpoint, an interruption that committed more audio than the client had confirmed, stale score jobs, and reply prompts that retained old camera frames and could exceed context. The follow-up seals the same input item before commit, preserves the acknowledged audio position, discards obsolete score work before prefill, attaches the latest frame to the current turn and drops the oldest history if the new turn otherwise overflows. Speculative replies, backchannel resume and reconnect resume remain open.
 
+The `67f0b7ab` source build on port 31664 passes the strict Vulkan camera-and-speech WebSocket fixture. With a 32×32 red image and 16 kHz spoken input, the response transcript is `红`, with 12,480 PCM16 samples at 24 kHz and a matching playback acknowledgement. An invalid camera frame is rejected before the valid request. The server records six resident Vulkan Thinker calls, 1,454 Vulkan component projections and 1,440 Vulkan host-linear calls. First PCM arrives 94.19 s after response creation on this host. [Camera receipt](realtime-results.json)
+
+For a separate automatic-turn fixture, the pinned vLLM-Omni VAD with ONNX Runtime and the Rust WebSocket emit speech start at 84 ms and speech stop at 1,440 ms. The first strict Vulkan pass of that fixture stops at Thinker prefill because the diagnostic run enabled `RMI_PARITY_TRACE`. Retests use compute logging for the device path, and track this earlier failure separately. [VAD timing reference](realtime-results.json)
+
+The M3 Max library run reports 2,133 passed, nine failed and 315 ignored. All nine failure names match the timed-video baseline. The Python converter and oracle suite passes 77 tests. [Review checks](realtime-results.json)
+
 ### 2026-12-02 Matching Q4_K audio and Thinker on native RADV
 
 Port 31664 runs release-fast build `88818187b` on an EPYC 9334 with RADV NAVI31 and Mesa 25.2.8. The server uses Q4_K for both the Thinker and audio encoder/projector, F16 Thinker KV, and four threads. The host converted the verified ModelScope shards and kept both GGUFs there. The conversion used the existing quantizer with 16 workers and a 64-block search batch. A synthetic sample and two source-tensor slices produced identical bytes when the work was split into different batch sizes. [Weight, input and executable hashes](audio-results.json)

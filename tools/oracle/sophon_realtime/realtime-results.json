@@ -1,0 +1,69 @@
+{
+  "native_31664_camera_realtime": {
+    "source": "67f0b7abf3cdbac016e33f69e4c45c0597903d6e",
+    "cli_server_sha256": {
+      "rust-model-inference": "bea70d7bbd7131ed2e8c4cc942e0122e2481221681360a1d7137c1eb69a58a3f",
+      "rust-model-server": "715ff27be5290678b613352cc5ddef1b4c32f1406b7bf9776066d980df38cadc"
+    },
+    "weights": {
+      "vision-F32": {
+        "bytes": 2381090144,
+        "sha256": "38c73644e80b490e5d2ab1669cb0202d97f570f14f9bd8d70166145f411400a0"
+      },
+      "VAD-F32": {
+        "bytes": 1240032,
+        "sha256": "c00d657aa45c3c62f084ef8d62a14c7301551a359be79bc69b35d4f3b478381c"
+      }
+    },
+    "host": "EPYC 9334 / RADV NAVI31, SSH port 31664",
+    "config": "Q4_K Thinker and audio, F32 vision and speech, Thinker F16 KV, strict Vulkan, 4 threads",
+    "case": {
+      "camera_fixture_sha256": "1349b0f07a16e6747ef1ee93a9c784646ea3c54ca70e319b9d7a137bdafb3c23",
+      "spoken_input_sha256": "f4f147fa5d9d2fec8648dca14c88d7b7251271eecb36204988e03ca2bfa4a1a5",
+      "transcript": "红",
+      "audio": {
+        "sample_rate_hz": 24000,
+        "samples": 12480,
+        "duration_ms": 520.0,
+        "rms": 0.030514082123953557,
+        "peak": 0.122222900390625,
+        "pcm_sha256": "b900d986b973e2e343fd7204ac10b7ae57337d866e90119968165258a84966ab",
+        "first_audio_ms_after_created": 94193.23114400322
+      }
+    },
+    "backend_calls": {
+      "sophon_frontend/Vulkan": 1,
+      "sophon_projection/Vulkan": 1454,
+      "sophon_attention/Vulkan": 1602,
+      "resident_decoder/Vulkan": 6,
+      "host_linear/Vulkan": 1440,
+      "decoder/Cpu": 15,
+      "sophon_convolution/Vulkan": 180,
+      "sophon_hift_stft/Vulkan": 2,
+      "sophon_hift_istft/Vulkan": 2
+    },
+    "vad_timing_reference": {
+      "source_sha256": "4f966dbb153a077b6422050ff9af04398b393918ab7383acadcd5609ba292f10",
+      "stages": [
+        [
+          "input_audio_buffer.speech_started",
+          84
+        ],
+        [
+          "input_audio_buffer.speech_stopped",
+          1440
+        ]
+      ],
+      "input_sha256": "f4f147fa5d9d2fec8648dca14c88d7b7251271eecb36204988e03ca2bfa4a1a5"
+    }
+  },
+  "review_library": {
+    "source": "67f0b7abf3cdbac016e33f69e4c45c0597903d6e",
+    "passed": 2133,
+    "failed": 9,
+    "ignored": 315,
+    "new_failure_names": [],
+    "baseline": "73918a0a9 timed video runtime, 2121 passed, 9 failed, 313 ignored",
+    "python_oracle_and_converter_tests": 77
+  }
+}
