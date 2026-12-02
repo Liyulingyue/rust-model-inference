@@ -1863,5 +1863,289 @@
         }
       }
     }
+  },
+  "native_31664_q4_k_f32_kv": {
+    "runtime_source": "dbc73c267187e0c88b2f1cad702a3aa6e7d88dae",
+    "tested_branch_head": "9b0544ade3c58637dadae5301f7079d175eae00a",
+    "host": "Linux x86_64 EPYC 9334 with RADV NAVI31, SSH port 31664",
+    "profile": "release-fast vulkan,parity-trace",
+    "binaries_sha256": {
+      "rust-model-inference": "c2d5dbbb48981cb29d2eb4511b48898fd423313185cbbf83e643304a501ea69e",
+      "rust-model-server": "c11232c86f8d9740a122b3f270dc79c437c0d7edc4201f0a9dfd4b3892c41fe9"
+    },
+    "input_sha256": "2616a355f60ccffd83a4da189e6c74876b401def54974a76d2a49b23dd9f9ae3",
+    "prompt": "请转录这段语音。",
+    "cli_transcription": "你好",
+    "wall_seconds": {
+      "cli": 67.145,
+      "thinker-reference": 400.462,
+      "audio-reference": 13.605
+    },
+    "audio_oracle_result_sha256": "1fd7e92afadf993a634451d5b453f35dc5b2b33b1432f99a45bf7987a5832c14",
+    "thinker_oracle_result_sha256": "9d67aa13ccde5087efbdb909ca1131de5d693643153c71292fe07931a97df317",
+    "audio_oracle": {
+      "semantics": "independent same-GGUF F32 compute",
+      "activation": "f32",
+      "activation_quantization": "float32",
+      "torch": "2.10.0+rocm7.2.4.git3d3aa833",
+      "gguf_sha256": "6464b6e711705559b284166f7133354c5225b7cceac7ce51f73d5fdf7a39ce84",
+      "source": {
+        "general.architecture": "sophon_realtime_audio",
+        "sophon_realtime.component": "audio",
+        "sophon_realtime.source_revision": "990d6a74bbf15c1765a6f7736fa839f423fd5b59"
+      },
+      "reference_sha256": "199c2efdb6571d5e48fd56ee219b1a48e501a4f62c67ac78c3ed527736e0ae7e",
+      "input_sha256": "f4f147fa5d9d2fec8648dca14c88d7b7251271eecb36204988e03ca2bfa4a1a5",
+      "mel_lengths": [
+        80
+      ],
+      "audio_token_lengths": [
+        5
+      ],
+      "shapes": {
+        "mel": [
+          1,
+          128,
+          80
+        ],
+        "encoder": [
+          1,
+          10,
+          896
+        ],
+        "projected": [
+          5,
+          5120
+        ]
+      },
+      "precision": "q4_k",
+      "rust_trace_sha256": "a1158b790e081b33747468d03961bbcaedbff12a07a45aa9ea19a3e1d152a54b",
+      "projected_sha256": "cf286bd0b7257c15aa2d4b9073c313f4ea87da3ce24526a223fecb60149b858e",
+      "comparisons": {
+        "mel": {
+          "max_abs": 5.245208740234375e-05,
+          "rmse": 1.1339191021025142e-06,
+          "relative_rmse": 2.06511444159221e-06,
+          "cosine": 0.9999999999978676,
+          "pass": true
+        },
+        "encoder": {
+          "max_abs": 2.8401613235473633e-05,
+          "rmse": 2.957312582295456e-06,
+          "relative_rmse": 7.686189238860407e-06,
+          "cosine": 0.9999999999704697,
+          "pass": true
+        },
+        "projected": {
+          "max_abs": 3.403425216674805e-05,
+          "rmse": 4.199833559669625e-06,
+          "relative_rmse": 6.400260496737786e-06,
+          "cosine": 0.9999999999795831,
+          "pass": true
+        }
+      },
+      "pass": true
+    },
+    "thinker_oracle": {
+      "torch": "2.10.0+rocm7.2.4.git3d3aa833",
+      "transformers": "4.57.6",
+      "transformers_source_sha256": "dd63ed3b124232735b3dca1bfa28f9d6b0d3f7182afcb75dde8f3e724b2b22da",
+      "gguf_sha256": "0af317c6b64157561864e98eca692f0154b4f6450473349b89ddf8099f7440f5",
+      "kv": "f32",
+      "threads": 4,
+      "attention_rounding": [],
+      "gguf_file_type": 15,
+      "reference_scratch_bytes": 0,
+      "reference_execution": "full-prefix",
+      "reference_forward_seconds": 346.4358526290016,
+      "source_config_sha256": "b48dc9247bf75aa54ba2af1109ae9e2e5414db54ce0331dba8169ccd6f4405ba",
+      "semantics": "F32 compute of independently dequantized weight-only GGUF",
+      "prompt": "<|im_start|>user\n<|audio|>\n请转录这段语音。<|im_end|>\n<|im_start|>assistant\n",
+      "prompt_ids": [
+        151644,
+        872,
+        198,
+        151669,
+        151669,
+        151669,
+        151669,
+        151669,
+        198,
+        14880,
+        46670,
+        23656,
+        107083,
+        105761,
+        1773,
+        151645,
+        198,
+        151644,
+        77091,
+        198
+      ],
+      "greedy_ids": [
+        108386,
+        151645
+      ],
+      "records": [
+        {
+          "step": 0,
+          "greedy_id": 108386,
+          "greedy_margin": 2.639190673828125,
+          "seconds": null,
+          "rust_metrics": {
+            "max_abs": 7.43865966796875e-05,
+            "rmse": 1.2847308014349819e-05,
+            "relative_rmse": 1.6899959705840605e-06,
+            "cosine": 0.9999999999985844
+          },
+          "rust_greedy_id": 108386,
+          "numerical_gate_pass": true,
+          "greedy_match": true
+        },
+        {
+          "step": 1,
+          "greedy_id": 151645,
+          "greedy_margin": 1.360137939453125,
+          "seconds": null,
+          "rust_metrics": {
+            "max_abs": 4.57763671875e-05,
+            "rmse": 7.300252413639721e-06,
+            "relative_rmse": 7.382508737558347e-07,
+            "cosine": 0.9999999999997324
+          },
+          "rust_greedy_id": 151645,
+          "numerical_gate_pass": true,
+          "greedy_match": true
+        }
+      ],
+      "teacher_tokens": [
+        108386
+      ],
+      "comparison_history": "Rust teacher-forced history",
+      "tokenizer_samples": [
+        {
+          "text": "",
+          "ids": []
+        },
+        {
+          "text": "你好\n\t  世界",
+          "ids": [
+            108386,
+            198,
+            3677,
+            220,
+            99489
+          ]
+        },
+        {
+          "text": "café 👩‍💻 １２３",
+          "ids": [
+            924,
+            58858,
+            61804,
+            102,
+            378,
+            235,
+            145851,
+            220,
+            20109,
+            24918,
+            33517
+          ]
+        },
+        {
+          "text": "<|audio|>[laughter]<strong>你好</strong>",
+          "ids": [
+            151669,
+            58,
+            51783,
+            34139,
+            4519,
+            29,
+            108386,
+            522,
+            4519,
+            29
+          ]
+        }
+      ],
+      "precision": "q4_k",
+      "gate": {
+        "maximum_relative_rmse": 0.03,
+        "minimum_cosine": 0.999
+      },
+      "activation": "weight-only",
+      "activation_projections": [],
+      "tensor_types": {
+        "F32": 257,
+        "Q4_K": 450
+      },
+      "parity_pass": true,
+      "audio_result_sha256": "1fd7e92afadf993a634451d5b453f35dc5b2b33b1432f99a45bf7987a5832c14"
+    },
+    "first_cpu_public_attempt": {
+      "transcription": {
+        "text": "你好",
+        "token_ids": [
+          108386
+        ]
+      },
+      "batch_sha256": "f1c2942572229b9d7628b6a7d862e79181b4c1cb50ad88a8c78348abc4526352",
+      "sse_sha256": "ab3776e231cf861490dd0dbadedb1c89e1af6a2f5ab96c43a8fb9768c537746c",
+      "cli_scores": {
+        "single": {
+          "mode": "choice",
+          "question": "说话者是在问候吗？",
+          "labels": [
+            "A",
+            "B"
+          ],
+          "descriptions": [
+            "在问候",
+            "在道别"
+          ],
+          "values": [
+            0.0,
+            0.0
+          ],
+          "probabilities": {
+            "A": 0.994782030582428,
+            "B": 0.005218006670475006
+          },
+          "choice": "A",
+          "confidence": 0.99478203,
+          "entropy": 0.032628298,
+          "margin": 0.989564,
+          "prefill_ms": 281089,
+          "result_sha256": "6c47686a33535aafa4d688f7678376a702221d4e5b173f1964b807757aeb2fe6"
+        },
+        "grouped": {
+          "mode": "block_choice",
+          "question": "说话者是在问候吗？",
+          "groups": [
+            {
+              "label": "meaning",
+              "choice": "A",
+              "probabilities": {
+                "A": 0.9978038668632507,
+                "B": 0.0021961673628538847
+              },
+              "confidence": 0.9978038668632507,
+              "entropy": 0.01563655212521553,
+              "margin": 0.9956076741218567
+            }
+          ],
+          "prefill_ms": 349982,
+          "result_sha256": "22526f6f2fb9e9a26923ce929deb8b3c234430082c0bd0b626ae9330acb5c1dd"
+        }
+      },
+      "first_public_attempt": {
+        "mode": "cpu",
+        "pass": false,
+        "error": "TimeoutError('timed out')",
+        "result_sha256": "22e40d48edda9f5a14d0362dd6d7862628ba92f6782aaa78d56bda19cf83ec90"
+      }
+    }
   }
 }

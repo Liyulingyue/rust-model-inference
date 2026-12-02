@@ -129,7 +129,7 @@ Thinker 的文本前缀送入可续写的 Talker。服务通过 `response.output
 
 Tokenizer、shape、控制 token、版本和 stream ordering 精确检查。F32/SIMD/F16/BF16/量化以事先固定的 rRMSE、cosine、max_abs 等指标比较，不要求有损路径逐位相同。原始 FP8 激活损失、导出精度损失和同文件实现误差分别报告。
 
-九种 thinker 导出均有 CPU/F32-KV 数值记录，分别绑定其实际二进制和主机：F32/F16/BF16 通过，Q8_0/Q4_0/Q4_1/Q4_K/Q5_K/Q6_K 均未过原块量化门槛。替换机 31344 上的新 Q6_K 比较有 7/8 行失败，最大 rRMSE `0.1524552110`、最低 cosine `0.9883425540`；同文件 greedy 8/8 一致。旧机 33367 的最后一项 Q6 结果仍为未知，不能用新运行倒推旧进程结果。CPU 数值记录不代替 HTTP、F16 KV 或 GPU 验证，详见 [thinker-results.json](../../tools/oracle/sophon_realtime/thinker-results.json)。
+早期 CPU/F32-KV 对照中，F32/F16/BF16 通过，六档块量化结果超出原数值门槛。31664 上使用当前 F32 激活路径复测 Q4_K，15 个 prompt token 和 8 步 greedy ID 全部一致，logits 最大相对 RMSE 为 `3.14e-6`，门槛为 `0.03`。31344 的历史 Q6_K 对照有 7/8 行超差，最大 rRMSE `0.1524552110`、最低 cosine `0.9883425540`，同文件 greedy 8/8 一致。33367 的最后一项 Q6 对照结果仍未取回。 [逐项记录](../../tools/oracle/sophon_realtime/thinker-results.json)
 
 CPU 走仓库线程池与 SIMD/量化算子。Auto 复用现有分发，须按真实 backend/submission 证据判断；回退 CPU 不代表 GPU 通过。现有 Qwen3-VL resident decoder 已实现 interleaved M-RoPE/DeepStack，设备路径要求 F16 KV 和可用权重格式。早期 Q8_0 文本调试有 714 次设备提交且未过当时的数值门槛。后续 35709 实测的 F16 KV 短文本通过独立参考与设备入口检查。2026-11-19 已补音频 block attention/frontend、causal convolution 与 HiFT STFT/iSTFT 的模型局部混合 Vulkan 路径，取代先前的统一拒绝。布局、归一化、pointwise、采样仍在 CPU；Talker 投影在 GPU，带 bias 的 Qwen2 attention/RoPE/F32 KV 与输出 head 保留 CPU。严格设备错误返回，Auto 丢弃失败结果并重算 CPU。完整模型的设备数值失败仍保留。
 
