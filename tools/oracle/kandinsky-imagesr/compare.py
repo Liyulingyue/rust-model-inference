@@ -14,6 +14,7 @@ RELATIVE_LIMITS = {
     "dit.prediction": 0.06,
     "latent.corrected": 0.04,
 }
+CHECKPOINT_SHAPES = {"tile": (3, 1024, 1024), **dict.fromkeys(RELATIVE_LIMITS, (16, 128, 128))}
 PSNR_LIMIT = 32.0
 
 
@@ -79,6 +80,10 @@ def main():
             actual = args.trace.with_name(Path(record["binary_path"]).name)
             v = np.memmap(actual, dtype="<f4", mode="r")
             ref = np.memmap(expected, dtype="<f4", mode="r")
+            shape = CHECKPOINT_SHAPES.get(name)
+            if shape is not None and (record.get("shape") != list(shape) or ref.size != math.prod(shape)):
+                raise SystemExit(f"{name}.{index} expected shape {list(shape)}, got {record.get('shape')} "
+                                 f"with {ref.size} reference values")
             if v.size != ref.size or not np.isfinite(v).all() or not np.isfinite(ref).all():
                 raise SystemExit(f"Invalid shape or non-finite value in {actual}")
             peak, rms, rel = metrics(v, ref)

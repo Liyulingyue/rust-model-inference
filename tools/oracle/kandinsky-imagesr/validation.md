@@ -128,6 +128,8 @@ Feeding the official Q8_0 DiT the Rust VAE latent reduced the prediction relativ
 
 On the exact official input tile and with the same released VAE, the official PyTorch CPU encoder differed from the official ROCm encoder by relative RMSE 0.06540107. Rust CPU differed from the official ROCm encoder by 0.02567075 on the pipeline input.
 
+The BF16 ×2 strict Vulkan CLI on the same host scored 54.74684 dB with a maximum pixel error of 7 and recorded 12,449 Vulkan submissions. It passed VAE encode and corrected latent at relative RMSE 0.01706157 and 0.01828621. DiT measured 0.06259452 against the 0.06 gate. With Vulkan discovery disabled, both CLI and server rejected startup in strict mode.
+
 ## Engineering checks
 
 The reviewed macOS arm64 build passed 1,867 library tests with 129 ignored. The Vulkan and parity-trace all-targets check, Rustfmt, and the nine-format converter fixture passed. Cargo retained the same nine binary targets. The new model uses shared linear, attention, activation and reduction operators without editing their implementations. The only existing code paths changed are model registration and mode dispatch.

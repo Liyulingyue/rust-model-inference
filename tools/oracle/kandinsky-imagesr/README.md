@@ -15,7 +15,7 @@ The fixed contract has a 16-channel FLUX VAE, 4096 DiT tokens per tile, 50 visua
 
 ### Acceptance gates
 
-Tile indices, replication, patch permutations, baked row selection and output dimensions are exact. Bicubic and Hann values use absolute tolerance `2e-6`. For finite stage arrays, use relative RMSE at most `0.025` at VAE encode, `0.06` at the DiT prediction, and `0.04` at the corrected latent. Compare decoded RGB images at PSNR ≥ 32 dB, including the seam when a fixture takes more than one tile. Use the same gates for each storage format against that format's reference. Report its change from BF16 separately. These bands allow BF16 rounding at cut points, different dot-product reductions and clamping to 8-bit output. CLI and HTTP on the same backend and weights must decode to identical RGB bytes for the same input.
+Tile indices, replication, patch permutations, baked row selection, checkpoint shapes and output dimensions are exact. Bicubic and Hann values use absolute tolerance `2e-6`. For finite stage arrays, use relative RMSE at most `0.025` at VAE encode, `0.06` at the DiT prediction, and `0.04` at the corrected latent. Compare decoded RGB images at PSNR ≥ 32 dB, including the seam when a fixture takes more than one tile. Use the same gates for each storage format against that format's reference. Report its change from BF16 separately. These bands allow BF16 rounding at cut points, different dot-product reductions and clamping to 8-bit output. CLI and HTTP on the same backend and weights must decode to identical RGB bytes for the same input.
 
 ### Reproduce
 
