@@ -2437,5 +2437,89 @@
       "grouped": 2.845190465450287e-07
     },
     "historical_cross_policy_probability_gate": 1e-07
+  },
+  "m3_1195bd0_q8_0_audio_f32_kv": {
+    "runtime_source": "1195bd0b7cdca938f42757e9337420368aa7a219",
+    "cli_sha256": "5e6593723b8c72b446210c015a4c1058ec8bd4579398a747b9ede73231f4672b",
+    "host": "Apple M3 Max, Darwin",
+    "compute": "cpu",
+    "thinker_kv": "f32",
+    "threads": 4,
+    "fixture": {
+      "wav_sha256": "a6df3153123ce8e03012da0743145526489e7cd6983177b6dcfebac096d35bfc",
+      "samples": 7587,
+      "sample_rate_hz": 16000,
+      "prompt": "请转录这段语音。"
+    },
+    "thinker_gguf_sha256": "737ca0a194dc842c3a917caa47591953735b98640a8aad56fcac1b12bc156b09",
+    "audio_gguf_sha256": "3400e40c7188121bff2a633ecb97dd08789d6ed89474de18cacc1c74d4b59c75",
+    "trace_sha256": "0ccf976f375c11bee1598171bcf787b5eb6bd7a330156abe1c6b6889af7d8b71",
+    "cli_text": "嗯嗯",
+    "cli_wall_seconds": 183.92,
+    "audio_oracle": {
+      "duplexjev_reference_revision": "b851ea57ba48b351bb9381d6c16d6d10619a9d6b",
+      "activation": "f32",
+      "relative_rmse": {"mel": 1.0899427252818953e-6, "encoder": 5.661101644931788e-6, "projected": 4.190424022521821e-6},
+      "rrmse_gates": {"mel": 0.0001, "encoder": 0.03, "projected": 0.03},
+      "result_sha256": "b8e6c90d80798449f2b67881c93c3cadf51a3ef94dcb4b927938656e51ea1ab9",
+      "pass": true
+    },
+    "thinker_oracle": {
+      "reference_execution": "full-prefix",
+      "activation": "weight-only",
+      "torch": "2.9.1",
+      "transformers": "4.57.6",
+      "prompt_ids": [151644, 872, 198, 151669, 151669, 151669, 198, 14880, 46670, 23656, 107083, 105761, 1773, 151645, 198, 151644, 77091, 198],
+      "greedy_ids_including_eos": [106287, 106287, 151645],
+      "worst_rrmse": 1.0576742608913512e-5,
+      "rrmse_gate": 0.03,
+      "minimum_cosine": 0.9999999999583947,
+      "cosine_gate": 0.999,
+      "reference_forward_seconds": 285.0325508330134,
+      "result_sha256": "411dec9dd85403ff6f44b4bab3d052756e768caf69c200456b99fb342c4ef9a2",
+      "pass": true
+    },
+    "public_cpu": {
+      "server_source": "2788558ea9a340d17ce32ec9b4276323d67bea46",
+      "server_sha256": "fd7af15dd66e0df7327df85e1a070f8ea8bbf4a1cec6b1460f7303aabd001543",
+      "route": "/v1/audio/chat",
+      "batch_and_sse_match_cli": true,
+      "token_ids": [106287, 106287],
+      "cpu_decoder_calls": 6,
+      "result_sha256": "92fddf590bfe2e49853e26a5166a3e17c69791f88e95e9123b2fbc722ded4572"
+    },
+    "auto": {
+      "trace_sha256": "0151386ae75bcf272d536fa4ad41166e0891f9f5da2f952342af5af490c150ba",
+      "cli_wall_seconds": 47.02,
+      "cli_vulkan_audio_projections": 178,
+      "cli_cpu_decoder_calls": 3,
+      "audio_oracle": {
+        "relative_rmse": {"mel": 1.0237594563067948e-6, "encoder": 6.976996608526169e-6, "projected": 5.090488511584774e-6},
+        "result_sha256": "6dd5a88b0660e377aa362f102bc11d30ec609d1c3b3b16abd41bae5c78c02121",
+        "pass": true
+      },
+      "thinker_oracle": {
+        "same_projected_reference_as_cpu": true,
+        "exact_prompt_and_greedy_ids": true,
+        "worst_rrmse": 8.170673454831652e-6,
+        "minimum_cosine": 0.9999999999725443,
+        "result_sha256": "adcd524addc42e29cf4f34400d918f2751ba73965ce59db7a35730d40e71c5a7",
+        "pass": true
+      },
+      "public": {
+        "batch_and_sse_match_cli": true,
+        "token_ids": [106287, 106287],
+        "vulkan_audio_projections": 356,
+        "cpu_decoder_calls": 6,
+        "vulkan_decoder_calls": 0,
+        "result_sha256": "0db4784830b1dfe5615fef5ddb5fca391fdf388fdb539ba0295edacc9cdcb1f0"
+      }
+    },
+    "strict_vulkan_f32_kv": {
+      "cli_exit": 1,
+      "server_exit": 1,
+      "reports_f16_requirement": true,
+      "result_sha256": "75ca9fbb7a919ec2c0a587a6460e95b85dd28cd975c67cd54136cbb115c9b063"
+    }
   }
 }

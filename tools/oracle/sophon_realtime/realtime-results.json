@@ -1455,5 +1455,34 @@
     "resident_decoder_calls": 8,
     "receipt_sha256": "074a4b4007fa3d64e1c6bd16e7aa4cda34bdd12705d35482fc941b79681b8797",
     "event_log_sha256": "7b367c7995dc47530f70ff80c508df46f94a3e2055f854a26f7f108c1ad9e035"
+  },
+  "m3_2788558_backchannel_drain": {
+    "source": "2788558ea9a340d17ce32ec9b4276323d67bea46",
+    "server_sha256": "fd7af15dd66e0df7327df85e1a070f8ea8bbf4a1cec6b1460f7303aabd001543",
+    "host": "Apple M3 Max, MoltenVK 1.4.2",
+    "config": "Q4_0 Thinker and audio, F32 Talker/Code2Wav/VAD, Thinker F16 KV, strict Vulkan, 4 threads",
+    "route": "/v1/realtime",
+    "input_wav_sha256": "a6df3153123ce8e03012da0743145526489e7cd6983177b6dcfebac096d35bfc",
+    "interjection": "嗯，对",
+    "interjection_wav_sha256": "d8b64e1f31ac1d17316837d583f00d715c022f938f7235d71f6242ade85c8a04",
+    "initial_reply": {
+      "status": "cancelled",
+      "acknowledged_ms": 520,
+      "heard_transcript": "早晨锻",
+      "first_pcm_ms_after_created": 133052.76712498744
+    },
+    "turn_score": {"finished": 0.0006605996, "backchannel": 0.9973164},
+    "continuation": {
+      "status": "completed",
+      "linked_to_previous_response": true,
+      "transcript": "练有助于唤醒身体、",
+      "pcm_samples": 48000,
+      "sample_rate_hz": 24000,
+      "pcm_sha256": "f2bc78ca942ab30bad418b2c6ccbd3fd33fb45d98ab578b4c3c23e8a0b3f8f83",
+      "first_pcm_ms_after_created": 47822.177667025244,
+      "original_item_accepts_late_playback_ack": true
+    },
+    "resident_decoder_calls": 19,
+    "receipt_sha256": "c9ae4f9aea17e7dc810abe87ddf4de4dd4339ec3a4c89cb88ddb69edc929da6e"
   }
 }

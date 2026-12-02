@@ -1426,5 +1426,20 @@
       }
     },
     "note": "Concurrent workloads shared the host. CLI timings include loading and tracing."
+  },
+  "macos_q8_0_f32_kv_audio": {
+    "host": "Apple M3 Max / MoltenVK 1.4.2",
+    "cli_source": "1195bd0b7cdca938f42757e9337420368aa7a219",
+    "server_source": "2788558ea9a340d17ce32ec9b4276323d67bea46",
+    "profile": "release-fast vulkan,parity-trace",
+    "threads": 4,
+    "input_samples_at_16000_hz": 7587,
+    "cli_traced_seconds": {"cpu": 183.92, "auto": 47.02},
+    "thinker_reference_seconds": 285.0325508330134,
+    "public_seconds": {
+      "cpu": {"http_batch": 71.78981745798956, "http_sse": 55.42542924999725},
+      "auto": {"http_batch": 40.83397720899666, "http_sse": 34.57100729100057}
+    },
+    "note": "Auto uses Vulkan audio projections and CPU Thinker decoding. Concurrent workloads and memory pressure varied. CLI timings include loading and tracing."
   }
 }

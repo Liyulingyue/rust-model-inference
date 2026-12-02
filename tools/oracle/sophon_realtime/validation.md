@@ -777,3 +777,21 @@ CPU build `1195bd0b7` runs the same 15-token prompt and eight greedy steps with 
 The trace CLI takes 188.03 s including startup and tracing. The same-host independent full-prefix forward takes 92.30 s with layer-by-layer decoding. Strict Vulkan rejects F32 KV at both CLI and server startup and reports the F16 requirement.
 
 CPU and Auto return the same eight-token text through CLI, HTTP batch and SSE. The CLI and HTTP single and grouped JEV select A, with zero probability difference across entrypoints and policies. The server records 20 CPU Thinker calls per policy. Auto falls back to CPU decoding with F32 KV. [Entrypoint receipts](thinker-results.json)
+
+### 2026-12-02 M3 Max Q8_0 audio with F32 KV
+
+The CPU CLI uses matching Q8_0 Thinker and audio GGUFs, F32 KV, four threads and 7,587 mono PCM16 samples at 16 kHz. The pinned DuplexJev and Transformers 4.57.6 references decode those same GGUFs and use F32 activations. Mel, encoder and projector rRMSE are `1.09e-6`, `5.66e-6` and `4.19e-6`, against `1e-4`, `0.03` and `0.03`. All 18 prompt IDs and three greedy IDs match, including EOS. The sample returns `嗯嗯`. Thinker logits have worst rRMSE `1.06e-5` against `0.03` and minimum cosine `0.999999999958` against `0.999`. [Audio receipts](audio-results.json)
+
+The trace CLI takes 183.92 s. The independent layer-by-layer Thinker forward takes 285.03 s. Other workloads share the host during the runs.
+
+The CPU `/v1/audio/chat` batch and SSE on `2788558e` return the same text and generated IDs `[106287, 106287]` as the CLI. The server records six CPU Thinker calls over the two requests. [Entrypoint receipts](audio-results.json)
+
+Auto executes 178 Vulkan audio projections and three CPU Thinker calls in the CLI trace. The independent audio comparison has worst rRMSE `6.98e-6`. All three Thinker rows pass against the same independent projected-audio reference, with worst logits rRMSE `8.17e-6` and matching greedy IDs. Auto batch and SSE return `嗯嗯` and match CLI IDs, with 356 Vulkan audio projections and six CPU Thinker calls in total. The Auto trace CLI takes 47.02 s under the host load of that run. Strict Vulkan CLI and server startup reject F32 KV with the F16 requirement. [Auto and strict receipts](audio-results.json)
+
+### 2026-12-02 Backchannel scoring during reply cleanup
+
+The turn scorer starts after an eligible pause while the interrupted reply is still unwinding. The next response stays queued until the previous worker posts its terminal update. The pinned implementation also starts its turn scorer independently of reply generation. [Pinned turn scorer](https://github.com/adventists-ai/sophon-realtime/blob/ffe67b0b239b45f359e618cff0747fb66357d4df/tag/plugin/sophon_realtime/duplex.py#L447-L456)
+
+The regression holds the cancelled worker open and verifies that the scorer starts, the new turn keeps the acknowledged prefix, and the linked continuation starts after the terminal update. It fails on `dd40dbb82` and passes on `2788558e`. The M3 Max `release-fast` library run with `vulkan,parity-trace` has 2,148 passes, 315 ignored tests and the same [nine failures](#2026-12-02-stacked-realtime-camera-frames) as the baseline. All 14 realtime tests pass.
+
+The strict MoltenVK `/v1/realtime` replay uses Q4_0 Thinker and audio, F16 Thinker KV and F32 speech components. The client acknowledges 520 ms of PCM and sends `嗯，对`. The original reply ends as `cancelled` with transcript `早晨锻`. The scorer returns P(backchannel) `0.9973164` and P(finished) `0.0006606`. The new response links to the original ID, says `练有助于唤醒身体、`, emits 48,000 PCM samples at 24 kHz and completes. Both playback acknowledgements are accepted. The server records 19 resident Vulkan Thinker calls. [Backchannel receipts](realtime-results.json)
