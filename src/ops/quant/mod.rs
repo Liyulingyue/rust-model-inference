@@ -2315,10 +2315,10 @@ unsafe fn lanes_i32(v: std::arch::x86_64::__m256i) -> [i32; 8] {
 
 /// The sum of the four i32 lanes of `v`.
 ///
-/// The sum is exact, so the order does not matter; it is written out rather
-/// than done with a shuffle chain because the AVX2 path has no device test on
-/// the CI runners and a plain read is the one form that can be checked by
-/// inspection.
+/// The sum is exact, so the order does not matter. It is written out rather
+/// than done with a shuffle chain: a shuffle chain is faster, but the plain
+/// read is the form whose result the bit-for-bit test against the shared
+/// order pins down, and the difference is a rounding of a few cycles.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn hsum_epi32_128(v: std::arch::x86_64::__m128i) -> i32 {
