@@ -5,13 +5,14 @@ from __future__ import annotations
 import argparse
 from array import array
 import base64
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import hashlib
 import json
 import math
 from pathlib import Path
 import sys
-from time import monotonic
+from time import monotonic, sleep
+from urllib.parse import parse_qsl, urlencode, urlsplit
 import wave
 
 import websocket
@@ -33,7 +34,8 @@ ACK = "playback.acknowledged"
 OVERLAP = "overlap.decision"
 MILESTONES = {
     CREATED, DELTA, DONE, START, STOP, COMMIT, LISTEN, ACK, OVERLAP,
-    "session.created", "session.updated", "error",
+    "session.created", "session.updated", "session.resumed", "session.replaced",
+    "session.resync_required", "session.closed", "error",
 }
 
 
@@ -76,7 +78,8 @@ class Wire:
         for name in (
             "type", "event_id", "response_id", "item_id", "action", "audio_start_ms",
             "audio_end_ms", "played_ms", "committed_ms", "sample_rate_hz", "format",
-            "response_create", "error", "metadata",
+            "response_create", "error", "metadata", "server_event_seq", "attachment_generation",
+            "code", "reason",
         ):
             if name in event:
                 row[name] = event[name]
@@ -166,6 +169,7 @@ def connect(args, events, *, vad, auto_response=True):
             settings["instructions"] = args.instructions
         wire.send("session.update", session=settings)
         event = wire.expect("session.created", "session.updated")
+        wire.welcome = event
         session_id = identifier(event["session"], "id")
         if event["type"] == "session.created":
             updated = wire.expect("session.updated")["session"]
@@ -394,8 +398,117 @@ def reconnect(args, events, _clip, _interrupt):
     return {"previous_session_id": before, "session_id": after}
 
 
+@contextmanager
+def resume_socket(args, events, session_id, token, cursor):
+    address = urlsplit(args.url)
+    query = dict(parse_qsl(address.query, keep_blank_values=True))
+    query["autostart"] = "0"
+    url = address._replace(query=urlencode(query)).geturl()
+    socket = websocket.create_connection(url, timeout=args.timeout)
+    try:
+        wire = Wire(socket, args.timeout, events)
+        wire.send("session.resume", session_id=session_id, resume_token=token,
+                  last_received_server_event_seq=cursor)
+        yield wire
+    finally:
+        socket.close()
+
+
+def require_closed(wire):
+    wire.socket.settimeout(5)
+    try:
+        require(wire.socket.recv() == "", "expected the server to close the socket")
+    except websocket.WebSocketConnectionClosedException:
+        pass
+
+
+def resume(args, events, clip, _interrupt):
+    with ExitStack() as connections:
+        original, session_id = connections.enter_context(connect(args, events, vad=False))
+        welcome = original.welcome
+        require(welcome["session"]["capabilities"].get("supports_session_resume") is True,
+                "server does not advertise session resume")
+        token = welcome["resume_token"]
+        generation = welcome["attachment_generation"]
+
+        def reject(credential, cursor, *, code=None, gap=False):
+            with resume_socket(args, events, session_id, credential, cursor) as attempt:
+                if gap:
+                    answer = attempt.expect("session.resync_required")
+                    require(answer.get("reason") == "journal_gap", "expected an explicit journal gap")
+                else:
+                    answer = attempt.expect("error")
+                    require(answer.get("code") == code, f"expected {code} during resume")
+
+        def attach(credential, cursor):
+            nonlocal generation
+            wire = connections.enter_context(resume_socket(args, events, session_id, credential, cursor))
+            activation = wire.expect("session.resumed")
+            generation += 1
+            require(activation["session_id"] == activation["session"]["id"] == session_id,
+                    "resume replaced the logical session")
+            require(activation["attachment_generation"] == generation, "attachment generation did not advance")
+            rotated = activation["resume_token"]
+            require(rotated != credential, "resume did not rotate the token")
+            return wire, rotated, activation["session"]
+
+        cursor = original.events[-1]["server_event_seq"]
+        original.append(clip)
+        original.send("session.event_ack", server_event_seq=cursor)
+        original.send("session.heartbeat")
+        heartbeat = original.expect("session.heartbeat_ack")
+        original.socket.shutdown()
+        resumed, rotated, _ = attach(token, cursor)
+        require(resumed.expect("session.heartbeat_ack") == heartbeat, "replayed heartbeat changed")
+        reject(token, cursor, code="invalid_resume_token")
+        reject(rotated, 0, gap=True)
+        reject(rotated, heartbeat["server_event_seq"] + 1, code="session_resume_conflict")
+
+        replaced_generation = generation
+        active, rotated, _ = attach(rotated, heartbeat["server_event_seq"])
+        replaced = resumed.expect("session.replaced")
+        require(replaced["attachment_generation"] == replaced_generation, "wrong socket was replaced")
+        require_closed(resumed)
+        active.send("input_audio_buffer.commit")
+        commit = active.expect(COMMIT)
+        response = active.expect(CREATED)
+        reply = AudioReply(response)
+        first_audio = active.expect(DELTA)
+        active.socket.shutdown()
+        playback, rotated, session = attach(rotated, response["server_event_seq"])
+        require(session["active_response_id"] == reply.response_id, "resume lost the active reply")
+        replayed = playback.expect(DELTA)
+        require(replayed == first_audio, "replayed audio or its event ID changed")
+        reply.add(replayed)
+        audio = reply.finish(playback)
+        reply.ack(playback)
+        if args.pcm_output is not None:
+            args.pcm_output.write_bytes(reply.pcm)
+        cursor = playback.events[-1]["server_event_seq"]
+        playback.send("session.close")
+        playback.expect("session.closed")
+        require_closed(playback)
+        reject(rotated, cursor, code="session_resume_expired")
+
+    with connect(args, events, vad=False) as (idle, idle_id):
+        idle_token = idle.welcome["resume_token"]
+        idle_cursor = idle.events[-1]["server_event_seq"]
+        idle.socket.shutdown()
+    sleep(31)
+    with resume_socket(args, events, idle_id, idle_token, idle_cursor) as attempt:
+        require(attempt.expect("error").get("code") == "session_resume_expired",
+                "detached session survived its disconnect grace")
+    return {
+        "session_id": session_id, "input_item_id": commit["item_id"], "audio": audio,
+        "attachment_generation": generation, "replayed_audio_sequence": replayed["server_event_seq"],
+        "exact_audio_replay": True, "detached_session_expired": True,
+    }
+
+
 def main():
     scenarios = {"manual": manual, "auto": automatic, "barge": barge, "reconnect": reconnect}
+    default_scenarios = tuple(scenarios)
+    scenarios["resume"] = resume
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default="ws://127.0.0.1:8000/v1/realtime")
     parser.add_argument("--scenario", choices=(*scenarios, "all"), default="all")
@@ -403,13 +516,13 @@ def main():
     parser.add_argument("--barge-wav", type=Path, help="second spoken fixture, defaulting to --wav")
     parser.add_argument("--max-output-tokens", type=int, default=32)
     parser.add_argument("--instructions", help="override the session system instructions")
-    parser.add_argument("--pcm-output", type=Path, help="save the manual scenario's 24 kHz PCM16")
+    parser.add_argument("--pcm-output", type=Path, help="save the manual or resume scenario's 24 kHz PCM16")
     parser.add_argument("--turn-fallback-s", type=float, default=3.0)
     parser.add_argument("--tail-silence-ms", type=int, default=900)
     parser.add_argument("--timeout", type=float, default=180.0, help="seconds per protocol phase")
     args = parser.parse_args()
-    if args.pcm_output is not None and args.scenario not in ("manual", "all"):
-        parser.error("--pcm-output requires the manual scenario")
+    if args.pcm_output is not None and args.scenario not in ("manual", "resume", "all"):
+        parser.error("--pcm-output requires the manual or resume scenario")
     if args.scenario != "reconnect" and args.wav is None:
         parser.error("--wav is required for speech scenarios")
     if args.tail_silence_ms < CHUNK_MS or args.tail_silence_ms % CHUNK_MS:
@@ -426,7 +539,7 @@ def main():
     except (ReplayError, OSError, EOFError, wave.Error) as error:
         parser.error(str(error))
     report = {}
-    selected = scenarios if args.scenario == "all" else (args.scenario,)
+    selected = default_scenarios if args.scenario == "all" else (args.scenario,)
     for name in selected:
         events = []
         result = {"events": events}

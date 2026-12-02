@@ -5,14 +5,6 @@ use crate::models::sophon_realtime::duplex::{
 };
 use crate::models::sophon_realtime::SileroVadModel;
 use crate::ops::generation_runtime::{Flow, TokenSink};
-use axum::{
-    extract::{
-        ws::{Message, WebSocket, WebSocketUpgrade},
-        Query, State,
-    },
-    http::StatusCode,
-    response::{IntoResponse, Response},
-};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -28,14 +20,16 @@ use std::{
 };
 use tokio::sync::mpsc;
 
+mod transport;
+pub(super) use transport::handle;
+
 const OUTPUT_RATE: usize = 24_000;
-const MAX_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
-const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const BACKCHANNEL_WINDOW: Duration = Duration::from_secs(4);
 const BACKCHANNEL_FALLBACK_GRACE: Duration = Duration::from_secs(2);
 
 pub(super) struct RealtimeBackend {
     vad: Arc<SileroVadModel>,
+    sessions: Arc<transport::Sessions>,
 }
 
 impl RealtimeBackend {
@@ -51,42 +45,11 @@ impl RealtimeBackend {
             .validate_audio_capability()?;
         let source = crate::GGUFLoader::from_file(path).map_err(|error| error.to_string())?;
         let vad = Arc::new(SileroVadModel::from_source(&source)?);
-        Ok(Self { vad })
+        Ok(Self {
+            vad,
+            sessions: Arc::new(transport::Sessions::new()),
+        })
     }
-}
-
-#[derive(Deserialize)]
-pub(super) struct RealtimeQuery {
-    model: Option<String>,
-    duplex: Option<String>,
-    resume: Option<String>,
-}
-
-pub(super) async fn handle(
-    State(state): State<AppState>,
-    Query(query): Query<RealtimeQuery>,
-    ws: WebSocketUpgrade,
-) -> Response {
-    if query.model.is_some_and(|model| model != state.model_name) {
-        return (StatusCode::NOT_FOUND, "unknown realtime model").into_response();
-    }
-    if query.resume.is_some() || matches!(query.duplex.as_deref(), Some("0" | "false" | "off")) {
-        return (
-            StatusCode::BAD_REQUEST,
-            "this endpoint opens a new duplex session",
-        )
-            .into_response();
-    }
-    let Backend::AudioChat(backend) = state.model.as_ref() else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let Some(realtime) = &backend.realtime else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let vad = realtime.vad.clone();
-    ws.max_message_size(MAX_MESSAGE_BYTES)
-        .max_frame_size(MAX_MESSAGE_BYTES)
-        .on_upgrade(move |socket| run(socket, state, vad))
 }
 
 #[derive(Clone, Copy, Default)]
@@ -344,7 +307,7 @@ enum ClientEvent {
     #[serde(rename = "session.heartbeat")]
     Heartbeat,
     #[serde(rename = "session.event_ack")]
-    EventAck,
+    EventAck { server_event_seq: Option<u64> },
     #[serde(rename = "session.close", alias = "close_session", alias = "close")]
     Close,
     #[serde(rename = "input_audio_buffer.append")]
@@ -610,7 +573,6 @@ struct Session {
     manual: Vec<f32>,
     camera: Option<(Arc<Vec<u8>>, Instant)>,
     samples: usize,
-    sequence: u64,
     epoch: u64,
     turn: u64,
     history: VecDeque<Turn>,
@@ -630,7 +592,6 @@ impl Session {
             manual: Vec::new(),
             camera: None,
             samples: 0,
-            sequence: 0,
             epoch: 0,
             turn: 0,
             history: VecDeque::new(),
@@ -673,7 +634,8 @@ impl Session {
                 "implementation_level": "model_native_duplex",
                 "supports_barge_in": true, "supports_input_append": true,
                 "supports_independent_io_streams": true, "supports_audio_truncate": true,
-                "supports_model_native_turn_policy": true, "supports_session_resume": false,
+                "supports_model_native_turn_policy": true, "supports_session_resume": true,
+                "supports_session_lease": true,
                 "supports_image_input": supports_camera(state),
                 "chunk_period_ms": 100,
             },
@@ -709,7 +671,7 @@ impl Session {
             ClientEvent::Close => {
                 events.push(json!({"type":"session.closed","reason":"client_close"}))
             }
-            ClientEvent::EventAck => {}
+            ClientEvent::EventAck { .. } => {}
             ClientEvent::Append {
                 audio,
                 format,
@@ -1588,79 +1550,6 @@ fn supports_camera(state: &AppState) -> bool {
         .text_backend()
         .and_then(|text| text.mmproj.as_deref())
         .is_some_and(|source| crate::models::sophon_realtime::validate_vision(source).is_ok())
-}
-
-async fn run(mut socket: WebSocket, state: AppState, vad: Arc<SileroVadModel>) {
-    use futures::StreamExt as _;
-    let mut session = Session::new(vad);
-    let (sender, mut receiver) = mpsc::channel(16);
-    let created = json!({"type":"session.created","attachment_generation":1,"session":session.describe(&state)});
-    if !send(&mut socket, &mut session, vec![created]).await {
-        return;
-    }
-    let idle = tokio::time::sleep(IDLE_TIMEOUT);
-    tokio::pin!(idle);
-    loop {
-        let mut events = tokio::select! {
-            message = socket.next() => {
-                idle.as_mut().reset(tokio::time::Instant::now() + IDLE_TIMEOUT);
-                let Some(Ok(message)) = message else { break };
-                match message {
-                    Message::Text(text) => {
-                        let mut event_id = None;
-                        let result = serde_json::from_str::<Value>(text.as_str()).map_err(|e| e.to_string())
-                            .and_then(|value| {
-                                event_id = value.get("event_id").and_then(Value::as_str).map(str::to_owned);
-                                serde_json::from_value(value).map_err(|e| e.to_string())
-                            })
-                            .and_then(|command| session.handle(command, &state));
-                        result.unwrap_or_else(|message| vec![client_error(&message, event_id)])
-                    }
-                    Message::Binary(_) => vec![client_error("realtime requires JSON text frames", None)],
-                    Message::Close(_) => break,
-                    _ => continue,
-                }
-            }
-            Some(update) = receiver.recv() => {
-                idle.as_mut().reset(tokio::time::Instant::now() + IDLE_TIMEOUT);
-                session.update(update)
-            },
-            _ = &mut idle, if session.reply.is_none() && session.check.is_none() => {
-                vec![json!({"type":"session.closed","reason":"timeout"})]
-            },
-        };
-        let close = events.iter().any(|event| event["type"] == "session.closed");
-        if !close {
-            session.drive(&state, &sender, &mut events);
-        }
-        if !send(&mut socket, &mut session, events).await || close {
-            break;
-        }
-    }
-}
-
-fn client_error(message: &str, event_id: Option<String>) -> Value {
-    json!({"type":"error","error":{"type":"invalid_request_error","code":"invalid_event",
-        "message":message,"event_id":event_id}})
-}
-
-async fn send(socket: &mut WebSocket, session: &mut Session, events: Vec<Value>) -> bool {
-    for mut event in events {
-        session.sequence += 1;
-        event["server_event_seq"] = json!(session.sequence);
-        event["event_id"] = json!(format!("evt_{}_{}", session.id, session.sequence));
-        event["session_id"] = json!(session.id);
-        event["epoch"] = json!(session.epoch);
-        let result = tokio::time::timeout(
-            Duration::from_secs(5),
-            socket.send(Message::Text(event.to_string().into())),
-        )
-        .await;
-        if !matches!(result, Ok(Ok(()))) {
-            return false;
-        }
-    }
-    true
 }
 
 #[cfg(test)]
