@@ -111,7 +111,15 @@ Thinker 的文本前缀送入可续写的 Talker。服务通过 `response.output
 
 播放被打断后，短于 1.5 秒的输入在 P(backchannel) ≥ 0.5 且高于 P(finished) 时，可以从已播放的文本前缀续答。服务按已确认的播放时长估算前缀，合成未结束时按中文每秒 6 字或英文每秒 12 字符限制长度。已确认播放但还没有完整字符时，从原用户输入重新生成回复。新回复的 `response.created.response.metadata.continued_response_id` 指向打断的回复。评分提交须落在打断后 4 秒内，可用服务端环境变量 `SOPHON_BC_WINDOW` 调整。
 
-实时端点仍为实验功能。抢先生成依赖共享运行时支持并发评分和解码。断线重连会建立新会话。用仓库内的 WebSocket 回放检查手动提交、自动判定、打断和新连接。[回放](../../tools/oracle/sophon_realtime/README.md#realtime-voice-replay)
+断线后，会话在当前服务进程中保留 30 秒，正在推理的回复继续写入事件日志。客户端保存 `session.created` 或 `session.resumed` 返回的 `resume_token` 和最后收到的 `server_event_seq`，再连接 `/v1/realtime?autostart=0` 或 `/v1/duplex?autostart=0`。第一帧提交恢复请求。
+
+```json
+{"type":"session.resume","session_id":"<会话 ID>","resume_token":"<当前凭证>","last_received_server_event_seq":42}
+```
+
+服务先发 `session.resumed` 和新凭证，再按原序号补发后续事件。使用 `session.event_ack` 提交已处理的序号。日志最多保留 120 秒、4,096 条或 8 MiB，过旧游标会收到 `session.resync_required`。单进程最多同时保留 16 个已断线的会话。主动发送 `session.close` 会结束会话。
+
+实时端点仍为实验功能。抢先生成依赖共享运行时支持并发评分和解码。仓库内的 WebSocket 回放覆盖手动提交、自动判定、打断、断线恢复和新连接。[回放](../../tools/oracle/sophon_realtime/README.md#realtime-voice-replay)
 
 ## 对齐、后端与限制
 

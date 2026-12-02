@@ -854,5 +854,203 @@
       "sophon_hift_stft/Vulkan": 17,
       "sophon_hift_istft/Vulkan": 17
     }
+  },
+  "native_31664_session_resume": {
+    "source": "8cb8d3c0321069b75a5672679a73882b1489baef",
+    "host": "EPYC 9334 / RADV NAVI31, SSH port 31664",
+    "config": "Q4_K Thinker and audio, F32 Talker/Code2Wav/Silero, F16 Thinker KV, four threads",
+    "fixture": {
+      "input_sha256": "f4f147fa5d9d2fec8648dca14c88d7b7251271eecb36204988e03ca2bfa4a1a5",
+      "instructions": "只回答：好。",
+      "max_output_tokens": 3
+    },
+    "cli_server_sha256": {
+      "rust-model-inference": "189617dc5ed0c003cbd04294aff56f9173f9dc1c0c57259c71cdc43ee80a21c8",
+      "rust-model-server": "f799e7b7b015edf54b0c8609769d10eb2445aa889d6c30d095a9fb8295260625"
+    },
+    "policies": {
+      "cpu": {
+        "exit": 0,
+        "status": "passed",
+        "replay_sha256": "42d6d8b3568c51a0ef2cc85faf477d68a767c53f3bdd574dc25c4bcc2dee8295",
+        "audio": {
+          "sample_rate_hz": 24000,
+          "samples": 11520,
+          "duration_ms": 480.0,
+          "rms": 0.04316839683819706,
+          "peak": 0.2669677734375,
+          "pcm_sha256": "9b1a0b7e5aedf0e87295821d662cb9ec14a824ca6833962f3c309d11a1d09131"
+        },
+        "same_reply": true,
+        "attachments": [
+          2,
+          3,
+          4
+        ],
+        "replayed_audio_sequence": 11,
+        "replayed_audio_payload_exact": true,
+        "completed": true,
+        "session_replaced_generation": 2,
+        "resume_errors": [
+          "invalid_resume_token",
+          "session_resume_conflict",
+          "session_resume_expired",
+          "session_resume_expired"
+        ],
+        "journal_gap": true,
+        "closed_session_expired": true,
+        "detached_session_expired": true,
+        "backend_calls": {
+          "host_linear/Cpu": 768,
+          "decoder/Cpu": 17
+        },
+        "versus_uninterrupted_67f0b7ab": {
+          "max_abs": 0.0,
+          "rmse": 0.0,
+          "relative_rmse": 0.0,
+          "cosine": 1.0,
+          "gate": {
+            "maximum_relative_rmse": 0.01,
+            "minimum_cosine": 0.9999,
+            "maximum_absolute_error": 0.01
+          },
+          "pass": true
+        }
+      },
+      "vulkan": {
+        "exit": 0,
+        "status": "passed",
+        "replay_sha256": "6955dea4a4d62acff4faa2a4824c726722a1b9b7b01496d49297f5a776097fdd",
+        "audio": {
+          "sample_rate_hz": 24000,
+          "samples": 11520,
+          "duration_ms": 480.0,
+          "rms": 0.04316837483983608,
+          "peak": 0.2669677734375,
+          "pcm_sha256": "04b0d29a7ae5e49f510fa536f8ffdb46188984f5ebd3f070246ceb5f1b8283e3"
+        },
+        "same_reply": true,
+        "attachments": [
+          2,
+          3,
+          4
+        ],
+        "replayed_audio_sequence": 11,
+        "replayed_audio_payload_exact": true,
+        "completed": true,
+        "session_replaced_generation": 2,
+        "resume_errors": [
+          "invalid_resume_token",
+          "session_resume_conflict",
+          "session_resume_expired",
+          "session_resume_expired"
+        ],
+        "journal_gap": true,
+        "closed_session_expired": true,
+        "detached_session_expired": true,
+        "backend_calls": {
+          "sophon_frontend/Vulkan": 1,
+          "sophon_projection/Vulkan": 1454,
+          "sophon_attention/Vulkan": 1602,
+          "resident_decoder/Vulkan": 3,
+          "host_linear/Vulkan": 1344,
+          "decoder/Cpu": 14,
+          "sophon_convolution/Vulkan": 180,
+          "sophon_hift_stft/Vulkan": 2,
+          "sophon_hift_istft/Vulkan": 2
+        },
+        "versus_uninterrupted_67f0b7ab": {
+          "max_abs": 0.0,
+          "rmse": 0.0,
+          "relative_rmse": 0.0,
+          "cosine": 1.0,
+          "gate": {
+            "maximum_relative_rmse": 0.01,
+            "minimum_cosine": 0.9999,
+            "maximum_absolute_error": 0.01
+          },
+          "pass": true
+        }
+      },
+      "auto": {
+        "exit": 0,
+        "status": "passed",
+        "replay_sha256": "e76a62a64e802b41a633f778c88df2a0aa9223ce56698162dd7541bd4206bc6f",
+        "audio": {
+          "sample_rate_hz": 24000,
+          "samples": 11520,
+          "duration_ms": 480.0,
+          "rms": 0.04316837483983608,
+          "peak": 0.2669677734375,
+          "pcm_sha256": "04b0d29a7ae5e49f510fa536f8ffdb46188984f5ebd3f070246ceb5f1b8283e3"
+        },
+        "same_reply": true,
+        "attachments": [
+          2,
+          3,
+          4
+        ],
+        "replayed_audio_sequence": 11,
+        "replayed_audio_payload_exact": true,
+        "completed": true,
+        "session_replaced_generation": 2,
+        "resume_errors": [
+          "invalid_resume_token",
+          "session_resume_conflict",
+          "session_resume_expired",
+          "session_resume_expired"
+        ],
+        "journal_gap": true,
+        "closed_session_expired": true,
+        "detached_session_expired": true,
+        "backend_calls": {
+          "sophon_frontend/Vulkan": 1,
+          "sophon_projection/Vulkan": 1454,
+          "sophon_attention/Vulkan": 1602,
+          "resident_decoder/Vulkan": 3,
+          "host_linear/Cpu": 1296,
+          "host_linear/Vulkan": 48,
+          "decoder/Cpu": 14,
+          "sophon_convolution/Vulkan": 180,
+          "sophon_hift_stft/Vulkan": 2,
+          "sophon_hift_istft/Vulkan": 2
+        }
+      }
+    },
+    "cpu_device_waveforms": {
+      "vulkan": {
+        "max_abs": 3.0517578125e-05,
+        "rmse": 1.1723257010514434e-06,
+        "relative_rmse": 2.7157049701338606e-05,
+        "cosine": 0.9999999996313773,
+        "gate": {
+          "maximum_relative_rmse": 0.01,
+          "minimum_cosine": 0.9999,
+          "maximum_absolute_error": 0.01
+        },
+        "pass": true
+      },
+      "auto": {
+        "max_abs": 3.0517578125e-05,
+        "rmse": 1.1723257010514434e-06,
+        "relative_rmse": 2.7157049701338606e-05,
+        "cosine": 0.9999999996313773,
+        "gate": {
+          "maximum_relative_rmse": 0.01,
+          "minimum_cosine": 0.9999,
+          "maximum_absolute_error": 0.01
+        },
+        "pass": true
+      }
+    },
+    "preceding_server": {
+      "source": "73be0cda639609d3436cc6d7911caaf65c804da7",
+      "replay_exit": 1,
+      "error": "server does not advertise session resume"
+    },
+    "local_realtime_tests": {
+      "passed": 7,
+      "failed": 0
+    }
   }
 }
