@@ -64,6 +64,28 @@ fn load_finite_f32(
 }
 
 impl SileroVadModel {
+    #[cfg(test)]
+    pub(crate) fn for_session_test() -> Arc<Self> {
+        Arc::new(Self {
+            stft_basis: vec![0.0; FFT_SIZE * 2 * BINS],
+            encoder: ENCODER_LAYERS
+                .into_iter()
+                .map(|(input, output, stride)| EncoderConv {
+                    weight: vec![0.0; output * input * 3],
+                    bias: vec![0.0; output],
+                    shape: [output, input, 3],
+                    stride,
+                })
+                .collect(),
+            input_weight: vec![0.0; GATE_COUNT * HIDDEN_SIZE],
+            hidden_weight: vec![0.0; GATE_COUNT * HIDDEN_SIZE],
+            input_bias: vec![0.0; GATE_COUNT],
+            hidden_bias: vec![0.0; GATE_COUNT],
+            output_weight: vec![0.0; HIDDEN_SIZE],
+            output_bias: -16.0,
+        })
+    }
+
     pub fn from_source(source: &dyn TensorSource) -> Result<Self, String> {
         require_string(source, "general.architecture", ARCH)?;
         require_string(source, "sophon_realtime.component", "vad")?;

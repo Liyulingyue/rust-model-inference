@@ -325,8 +325,28 @@ pub fn render_tokens(
     add_generation_prompt: bool,
     enable_thinking: Option<bool>,
 ) -> Result<Vec<u32>, String> {
+    render_tokens_with_suffix(
+        tokenizer,
+        template,
+        messages,
+        add_generation_prompt,
+        enable_thinking,
+        "",
+    )
+}
+
+/// Encode a rendered prompt and suffix together so BPE can merge across the boundary.
+pub(crate) fn render_tokens_with_suffix(
+    tokenizer: &dyn crate::core::tokenizer::Tokenizer,
+    template: &JinjaChatTemplate,
+    messages: &[ChatMessage],
+    add_generation_prompt: bool,
+    enable_thinking: Option<bool>,
+    suffix: &str,
+) -> Result<Vec<u32>, String> {
     let special = special_tokens_from_tokenizer(tokenizer);
-    let text = template.render(messages, add_generation_prompt, enable_thinking, &special)?;
+    let mut text = template.render(messages, add_generation_prompt, enable_thinking, &special)?;
+    text.push_str(suffix);
     let options = crate::core::tokenizer::EncodeOptions {
         // Never let `add_special` decide: it would add BOS to models whose
         // template already emitted one. The tokenizer's intent is honoured
@@ -741,6 +761,33 @@ mod tests {
     use super::*;
     use crate::core::tensor::MetaValue;
     use crate::core::tokenizer::MockTokenizer;
+
+    #[test]
+    fn render_tokens_with_suffix_merges_across_the_assistant_opening() {
+        use crate::core::tokenizer::{BPETokenizer, EncodeOptions};
+
+        let tokenizer = BPETokenizer::from_qwen3_embedded_merges().unwrap();
+        let template = JinjaChatTemplate::compile(
+            "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}",
+            "assistant-continuation",
+        )
+        .unwrap();
+        let suffix = "\n续播";
+        let options = EncodeOptions {
+            add_special: false,
+            parse_special: true,
+        };
+        let ids = render_tokens_with_suffix(&tokenizer, &template, &[], true, Some(false), suffix)
+            .unwrap();
+        assert_eq!(
+            ids,
+            tokenizer.encode("<|im_start|>assistant\n\n续播", options)
+        );
+
+        let mut split = render_tokens(&tokenizer, &template, &[], true, Some(false)).unwrap();
+        split.extend(tokenizer.encode(suffix, options));
+        assert_ne!(ids, split);
+    }
 
     fn render(src: &str, agp: bool, thinking: bool) -> String {
         let t = JinjaChatTemplate::compile(src, "test").unwrap();

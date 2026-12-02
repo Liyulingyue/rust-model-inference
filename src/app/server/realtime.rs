@@ -31,6 +31,8 @@ use tokio::sync::mpsc;
 const OUTPUT_RATE: usize = 24_000;
 const MAX_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+const BACKCHANNEL_WINDOW: Duration = Duration::from_secs(4);
+const BACKCHANNEL_FALLBACK_GRACE: Duration = Duration::from_secs(2);
 
 pub(super) struct RealtimeBackend {
     vad: Arc<SileroVadModel>,
@@ -148,6 +150,7 @@ struct Settings {
     interrupt_on_speech: bool,
     commit_on_done: bool,
     fallback_ms: usize,
+    backchannel_window: Duration,
 }
 
 impl Default for Settings {
@@ -164,6 +167,11 @@ impl Default for Settings {
             interrupt_on_speech: true,
             commit_on_done: true,
             fallback_ms: 2000,
+            backchannel_window: std::env::var("SOPHON_BC_WINDOW")
+                .ok()
+                .and_then(|value| value.parse::<f64>().ok())
+                .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+                .unwrap_or(BACKCHANNEL_WINDOW),
         }
     }
 }
@@ -518,9 +526,55 @@ impl Playback {
 
 struct Turn {
     number: u64,
-    audio: Arc<Vec<f32>>,
+    audio: Option<Arc<Vec<f32>>>,
     image: Option<Arc<Vec<u8>>>,
     playback: Option<Playback>,
+    continuation: Option<Continuation>,
+}
+
+#[derive(Clone)]
+struct Continuation {
+    from: u64,
+    prefix: String,
+}
+
+impl Turn {
+    fn heard_text(&self) -> String {
+        let mut text = self
+            .continuation
+            .as_ref()
+            .map(|continuation| continuation.prefix.clone())
+            .unwrap_or_default();
+        if let Some(playback) = &self.playback {
+            text.push_str(&playback.heard_text());
+        }
+        text
+    }
+
+    fn continuation(&self) -> Option<Continuation> {
+        let prefix = self.heard_text();
+        (!prefix.trim().is_empty()).then_some(Continuation {
+            from: self.number,
+            prefix,
+        })
+    }
+
+    fn model_history(&self) -> Option<HistoryTurn> {
+        let user = self.audio.clone()?;
+        let assistant_audio = if self.continuation.is_none() {
+            self.playback.as_ref().and_then(|playback| {
+                let heard = playback.audio.get(..playback.committed)?;
+                (heard.len() > OUTPUT_RATE / 10).then(|| resample_history(heard))
+            })
+        } else {
+            None
+        };
+        Some(HistoryTurn {
+            user,
+            assistant_audio,
+            spoken: self.heard_text(),
+        })
+    }
 }
 
 struct InferenceJob {
@@ -549,6 +603,7 @@ struct Session {
     queued: Option<u64>,
     reply: Option<InferenceJob>,
     check: Option<InferenceJob>,
+    interrupted: Option<(u64, Instant)>,
 }
 
 impl Session {
@@ -568,6 +623,7 @@ impl Session {
             queued: None,
             reply: None,
             check: None,
+            interrupted: None,
         }
     }
 
@@ -713,7 +769,7 @@ impl Session {
                         json!({"type":"response.listen","metadata":{"reason":"client_silence"}}),
                     );
                 } else {
-                    self.commit(response_create.unwrap_or(true), &mut events)?;
+                    self.commit(response_create.unwrap_or(true), None, &mut events)?;
                 }
             }
             ClientEvent::CancelInput | ClientEvent::ClearInput => {
@@ -819,10 +875,16 @@ impl Session {
         self.check.take();
         self.audio.clear();
         self.manual.clear();
+        self.interrupted = None;
         self.vad.reset(self.samples / 16);
     }
 
-    fn commit(&mut self, create: bool, events: &mut Vec<Value>) -> Result<(), String> {
+    fn commit(
+        &mut self,
+        create: bool,
+        resume: Option<u64>,
+        events: &mut Vec<Value>,
+    ) -> Result<(), String> {
         if self.queued.is_some()
             || self
                 .history
@@ -834,6 +896,23 @@ impl Session {
         if self.settings.vad.is_some() && self.audio.utterance.is_empty() {
             return Err("commit requires buffered speech".into());
         }
+        let continuation = resume
+            .map(|number| {
+                let turn = self
+                    .history
+                    .back()
+                    .filter(|turn| turn.number == number)
+                    .ok_or("the interrupted turn is no longer current")?;
+                let audio = turn
+                    .audio
+                    .clone()
+                    .ok_or("the interrupted turn has no audio")?;
+                let continuation = turn
+                    .continuation()
+                    .ok_or("the interrupted response has no heard prefix")?;
+                Ok::<_, String>((audio, continuation))
+            })
+            .transpose()?;
         let audio = if self.settings.vad.is_some() {
             self.audio.take()
         } else {
@@ -843,6 +922,7 @@ impl Session {
             return Err("commit requires buffered speech".into());
         }
         self.check.take();
+        self.interrupted = None;
         if let Some(ms) = self.vad.finish(self.samples / 16) {
             events.push(
                 json!({"type":"input_audio_buffer.speech_stopped","audio_end_ms":ms,
@@ -868,22 +948,40 @@ impl Session {
         );
         events.push(json!({"type":"input_audio_buffer.committed","item_id":item_id,
             "previous_item_id":previous,"event":{"type":"input.committed","turn_id":self.turn,"epoch":self.epoch}}));
-        self.history.push_back(Turn {
-            number: self.turn,
-            audio: Arc::new(audio),
-            image: self
+        let (audio, continuation, image) = if let Some((audio, continuation)) = continuation {
+            // Keep the old playback item addressable after moving its logical turn forward.
+            if let Some(previous) = self.history.back_mut() {
+                previous.audio = None;
+            }
+            (audio, Some(continuation), None)
+        } else {
+            let image = self
                 .camera
                 .as_ref()
                 .filter(|(_, time)| time.elapsed() < Duration::from_secs(3))
-                .map(|(frame, _)| frame.clone()),
+                .map(|(frame, _)| frame.clone());
+            (Arc::new(audio), None, image)
+        };
+        self.history.push_back(Turn {
+            number: self.turn,
+            audio: Some(audio),
+            image,
             playback: None,
+            continuation,
         });
-        while self.history.len() > 8
+        while self.history.len() > 16
+            || self
+                .history
+                .iter()
+                .filter(|turn| turn.audio.is_some())
+                .count()
+                > 8
             || (self.history.len() > 1
                 && self
                     .history
                     .iter()
-                    .map(|turn| turn.audio.len())
+                    .filter_map(|turn| turn.audio.as_ref())
+                    .map(|audio| audio.len())
                     .sum::<usize>()
                     > INPUT_RATE * 120)
         {
@@ -891,6 +989,31 @@ impl Session {
         }
         self.queued = create.then_some(self.turn);
         Ok(())
+    }
+
+    fn resume_backchannel(
+        &mut self,
+        score: TurnProbabilities,
+        checked_at: Instant,
+        window: Duration,
+        events: &mut Vec<Value>,
+    ) -> bool {
+        if let Some((number, at)) = self.interrupted {
+            if checked_at
+                .checked_duration_since(at)
+                .is_some_and(|age| age < window)
+                && self.audio.is_backchannel(score)
+                && self.commit(true, Some(number), events).is_ok()
+            {
+                log::debug!(
+                    "Sophon realtime backchannel: finished={}, backchannel={}",
+                    score.finished,
+                    score.backchannel
+                );
+                return true;
+            }
+        }
+        false
     }
 
     fn playback_number(&self, response: Option<&str>, item: Option<&str>) -> Result<u64, String> {
@@ -943,9 +1066,10 @@ impl Session {
                 .map(|turn| turn.number)
         });
         let Some(number) = number else { return false };
-        if let Some(playback) = self.playback_mut(number) {
+        self.interrupted = self.playback_mut(number).and_then(|playback| {
             playback.interrupt();
-        }
+            (reason == "barge_in" && playback.sent > 0).then(|| (number, Instant::now()))
+        });
         self.epoch += 1;
         if reason != "output_audio_buffer_cleared" {
             events.push(json!({"type":"output_audio_buffer.cleared",
@@ -1001,6 +1125,7 @@ enum Update {
     Check {
         revision: u64,
         threshold: f32,
+        checked_at: Instant,
         result: Result<TurnProbabilities, String>,
     },
     Text {
@@ -1027,7 +1152,24 @@ impl Session {
             && self.settings.auto_response
             && self.audio.fallback(self.settings.fallback_ms)
         {
-            let _ = self.commit(true, events);
+            let window = self
+                .settings
+                .backchannel_window
+                .saturating_add(BACKCHANNEL_FALLBACK_GRACE);
+            let awaiting_score = self.interrupted.is_some_and(|(_, at)| {
+                self.audio
+                    .waiting_for_backchannel_score(at.elapsed() < window)
+            });
+            if !awaiting_score
+                && !self.resume_backchannel(
+                    self.audio.fallback_score(),
+                    Instant::now(),
+                    window,
+                    events,
+                )
+            {
+                let _ = self.commit(true, None, events);
+            }
         }
         if self.check.is_some() {
             return;
@@ -1037,6 +1179,7 @@ impl Session {
         } else if self.settings.vad.is_some() && self.settings.auto_response {
             if let Some((revision, threshold)) = self.audio.next_check() {
                 let cancelled = Arc::new(AtomicBool::new(false));
+                let checked_at = Instant::now();
                 self.check = Some(InferenceJob {
                     number: revision,
                     cancelled: cancelled.clone(),
@@ -1047,8 +1190,7 @@ impl Session {
                 let said = self
                     .history
                     .back()
-                    .and_then(|turn| turn.playback.as_ref())
-                    .map(Playback::heard_text)
+                    .map(Turn::heard_text)
                     .unwrap_or_default();
                 let audio = self.audio.utterance.clone();
                 tokio::spawn(async move {
@@ -1079,6 +1221,7 @@ impl Session {
                         .send(Update::Check {
                             revision,
                             threshold,
+                            checked_at,
                             result,
                         })
                         .await;
@@ -1097,11 +1240,14 @@ impl Session {
         let Some(turn) = self.history.back_mut().filter(|turn| turn.number == number) else {
             return;
         };
+        let Some(audio) = turn.audio.clone() else {
+            return;
+        };
+        let continuation = turn.continuation.clone();
         turn.playback = Some(Playback {
             commit_on_done: self.settings.commit_on_done,
             ..Playback::default()
         });
-        let audio = turn.audio.clone();
         let image = turn.image.take();
         let cancelled = Arc::new(AtomicBool::new(false));
         self.reply = Some(InferenceJob {
@@ -1110,8 +1256,15 @@ impl Session {
         });
         let response_id = self.response_id(number);
         let item_id = self.assistant_id(number);
-        events.push(json!({"type":"response.created","response_id":response_id,
-            "response":{"id":response_id,"object":"realtime.response","status":"in_progress","output":[]}}));
+        let mut response = json!({"id":response_id,"object":"realtime.response","status":"in_progress","output":[]});
+        if let Some(continuation) = &continuation {
+            response["metadata"] = json!({
+                "reason":"backchannel",
+                "continued_response_id":self.response_id(continuation.from),
+            });
+        }
+        events
+            .push(json!({"type":"response.created","response_id":response_id,"response":response}));
         events.push(json!({"type":"response.output_item.added","response_id":response_id,"output_index":0,
             "item":{"id":item_id,"type":"message","role":"assistant","status":"in_progress","content":[]}}));
         events.push(
@@ -1125,22 +1278,7 @@ impl Session {
             .history
             .iter()
             .take_while(|turn| turn.number != number)
-            .map(|turn| {
-                let heard = turn.playback.as_ref().and_then(|playback| {
-                    let audio = playback.audio.get(..playback.committed)?;
-                    (audio.len() > OUTPUT_RATE / 10).then(|| resample_history(audio))
-                });
-                let said = turn
-                    .playback
-                    .as_ref()
-                    .map(Playback::heard_text)
-                    .unwrap_or_default();
-                HistoryTurn {
-                    user: turn.audio.clone(),
-                    assistant_audio: heard,
-                    spoken: said,
-                }
-            })
+            .filter_map(Turn::model_history)
             .collect();
         tokio::spawn(async move {
             let updates = sender.clone();
@@ -1152,6 +1290,7 @@ impl Session {
                     instructions: settings.instructions.as_deref(),
                     language: settings.language,
                     max_tokens: settings.max_tokens,
+                    assistant_prefix: continuation.as_ref().map(|part| part.prefix.as_str()),
                 };
                 synthesize_reply(backend, number, &settings, prompt, &updates, &cancelled)
             })
@@ -1171,6 +1310,7 @@ impl Session {
             Update::Check {
                 revision,
                 threshold,
+                checked_at,
                 result,
             } => {
                 if !self
@@ -1186,13 +1326,21 @@ impl Session {
                     && self.settings.auto_response
                 {
                     match result {
-                        Ok(score) if score.finished >= threshold => {
-                            let _ = self.commit(true, &mut events);
+                        Ok(score) => {
+                            self.audio.record_score(score);
+                            let window = self.settings.backchannel_window;
+                            if self.resume_backchannel(score, checked_at, window, &mut events) {
+                                return events;
+                            }
+                            if score.finished >= threshold {
+                                let _ = self.commit(true, None, &mut events);
+                            } else {
+                                events.push(json!({"type":"response.listen","metadata":{
+                                    "finished_probability":score.finished,"backchannel_probability":score.backchannel,
+                                    "threshold":threshold,"reason":"turn_check"
+                                }}));
+                            }
                         }
-                        Ok(score) => events.push(json!({"type":"response.listen","metadata":{
-                            "finished_probability":score.finished,"backchannel_probability":score.backchannel,
-                            "threshold":threshold,"reason":"turn_check"
-                        }})),
                         Err(error) => {
                             log::warn!("Sophon realtime turn check failed: {error}");
                             events.push(json!({"type":"response.listen","metadata":{"reason":"turn_check_failed"}}));
@@ -1544,5 +1692,83 @@ mod tests {
         assert_eq!(playback.committed, 27_600);
         assert_eq!(playback.audio.len(), 27_600);
         assert!(playback.acknowledge(30_000, 30_000, false).is_err());
+    }
+
+    #[test]
+    fn backchannel_continues_the_heard_prefix_and_preserves_the_playback_item() {
+        let mut session = Session::new(SileroVadModel::for_session_test());
+        session.settings.backchannel_window = BACKCHANNEL_WINDOW;
+        let original = Arc::new(vec![0.25; 3_200]);
+        let mut playback = Playback {
+            text: "甲乙丙丁戊己庚辛".into(),
+            audio: vec![0.25; 48_000],
+            sent: 48_000,
+            done: true,
+            ..Playback::default()
+        };
+        playback.acknowledge(12_000, 12_000, false).unwrap();
+        session.turn = 1;
+        session.history.push_back(Turn {
+            number: 1,
+            audio: Some(original.clone()),
+            image: None,
+            playback: Some(playback),
+            continuation: None,
+        });
+        assert!(session.interrupt("barge_in", &mut Vec::new()));
+        session
+            .playback_mut(1)
+            .unwrap()
+            .acknowledge(24_000, 24_000, false)
+            .unwrap();
+        session.audio.append(&[0.1; 3_200]).unwrap();
+        session.audio.append(&[0.0; 3_840]).unwrap();
+        let score = TurnProbabilities {
+            finished: 0.2,
+            backchannel: 0.8,
+        };
+        session.interrupted = Some((1, Instant::now() - Duration::from_secs(5)));
+        assert!(!session.resume_backchannel(
+            score,
+            Instant::now(),
+            BACKCHANNEL_WINDOW,
+            &mut Vec::new(),
+        ));
+        assert_eq!(session.turn, 1);
+        let (revision, threshold) = session.audio.next_check().unwrap();
+        let checked_at = Instant::now() - Duration::from_secs(4);
+        session.interrupted = Some((1, checked_at - Duration::from_millis(300)));
+        session.check = Some(InferenceJob {
+            number: revision,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        });
+        let events = session.update(Update::Check {
+            revision,
+            threshold,
+            checked_at,
+            result: Ok(score),
+        });
+        assert_eq!(
+            events.last().unwrap()["type"],
+            "input_audio_buffer.committed"
+        );
+        assert_eq!(events.last().unwrap()["item_id"], session.user_id(2));
+        assert_eq!(session.queued, Some(2));
+        assert!(session.audio.utterance.is_empty());
+        assert!(session.history[0].model_history().is_none());
+        assert_eq!(
+            session
+                .playback_number(None, Some(&session.assistant_id(1)))
+                .unwrap(),
+            1
+        );
+        let resumed = &session.history[1];
+        let continuation = resumed.continuation.as_ref().unwrap();
+        assert_eq!(continuation.from, 1);
+        assert_eq!(continuation.prefix, "甲乙丙丁");
+        let context = resumed.model_history().unwrap();
+        assert!(Arc::ptr_eq(&context.user, &original));
+        assert_eq!(context.spoken, "甲乙丙丁");
+        assert!(context.assistant_audio.is_none());
     }
 }

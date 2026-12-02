@@ -2,7 +2,7 @@ use super::SileroVadSession;
 use crate::core::tokenizer::Tokenizer;
 use crate::ops::generation_runtime::{GenerationRequest, TextRuntime};
 use crate::prompt::jinja::{
-    render_text_conversation, render_tokens, ChatMessage, JinjaChatTemplate,
+    render_text_conversation, render_tokens_with_suffix, ChatMessage, JinjaChatTemplate,
 };
 use std::sync::Arc;
 
@@ -86,6 +86,7 @@ pub(crate) struct TurnPrompt<'a> {
     pub instructions: Option<&'a str>,
     pub language: Language,
     pub max_tokens: usize,
+    pub assistant_prefix: Option<&'a str>,
 }
 
 impl TurnPrompt<'_> {
@@ -124,7 +125,14 @@ impl TurnPrompt<'_> {
             }
             messages.push(user.clone());
             audio.push(self.audio.to_vec());
-            let ids = render_tokens(tokenizer, template, &messages, true, Some(false))?;
+            let ids = render_tokens_with_suffix(
+                tokenizer,
+                template,
+                &messages,
+                true,
+                Some(false),
+                self.assistant_prefix.unwrap_or_default(),
+            )?;
             let mut request = GenerationRequest::new(ids, self.max_tokens);
             request.images = self.image.into_iter().map(<[u8]>::to_vec).collect();
             match runtime.validate_audio_request(&request, &audio) {
@@ -137,6 +145,7 @@ impl TurnPrompt<'_> {
     }
 }
 
+#[derive(Clone, Copy, Default)]
 pub(crate) struct TurnProbabilities {
     pub finished: f32,
     pub backchannel: f32,
@@ -204,6 +213,7 @@ pub(crate) struct TurnAudio {
     next_check: usize,
     checking: bool,
     revision: u64,
+    fallback_score: TurnProbabilities,
 }
 
 impl Default for TurnAudio {
@@ -219,6 +229,7 @@ impl Default for TurnAudio {
             next_check: 0,
             checking: false,
             revision: 0,
+            fallback_score: TurnProbabilities::default(),
         }
     }
 }
@@ -299,6 +310,23 @@ impl TurnAudio {
         self.checking && revision == self.revision
     }
 
+    pub(crate) fn record_score(&mut self, score: TurnProbabilities) {
+        self.fallback_score.finished = self.fallback_score.finished.max(score.finished);
+        self.fallback_score.backchannel = score.backchannel;
+    }
+
+    pub(crate) fn fallback_score(&self) -> TurnProbabilities {
+        self.fallback_score
+    }
+
+    pub(crate) fn is_backchannel(&self, score: TurnProbabilities) -> bool {
+        self.speech_ms < 1500 && score.backchannel >= 0.5 && score.backchannel > score.finished
+    }
+
+    pub(crate) fn waiting_for_backchannel_score(&self, within_window: bool) -> bool {
+        self.speech_ms < 1500 && (self.checking || (within_window && self.next_check == 0))
+    }
+
     pub(crate) fn fallback(&self, fallback_ms: usize) -> bool {
         self.speech_ms >= 120 && self.silence_ms >= fallback_ms
     }
@@ -319,6 +347,7 @@ impl TurnAudio {
         self.speech_ms = 0;
         self.voiced_ms = 0;
         self.silence_ms = 0;
+        self.fallback_score = TurnProbabilities::default();
         self.invalidate_check();
     }
 }
@@ -486,6 +515,58 @@ mod tests {
     }
 
     #[test]
+    fn backchannel_requires_short_speech_and_a_stronger_score_than_finished() {
+        let mut turn = TurnAudio {
+            speech_ms: 1499,
+            silence_ms: 2000,
+            ..TurnAudio::default()
+        };
+        let mut score = TurnProbabilities {
+            finished: 0.4,
+            backchannel: 0.5,
+        };
+        assert!(turn.is_backchannel(score));
+        assert!(turn.waiting_for_backchannel_score(true));
+        assert!(!turn.waiting_for_backchannel_score(false));
+        let (revision, _) = turn.next_check().unwrap();
+        assert!(turn.waiting_for_backchannel_score(false));
+        assert!(turn.complete_check(revision));
+        assert!(!turn.waiting_for_backchannel_score(true));
+        score.finished = 0.5;
+        assert!(!turn.is_backchannel(score));
+        score.finished = 0.1;
+        score.backchannel = 0.49;
+        assert!(!turn.is_backchannel(score));
+        score.backchannel = 0.7;
+        turn.speech_ms = 1500;
+        assert!(!turn.is_backchannel(score));
+    }
+
+    #[test]
+    fn fallback_keeps_max_finished_and_latest_backchannel_until_commit() {
+        let mut turn = TurnAudio::default();
+        turn.record_score(TurnProbabilities {
+            finished: 0.7,
+            backchannel: 0.2,
+        });
+        turn.invalidate_check();
+        let latest = TurnProbabilities {
+            finished: 0.1,
+            backchannel: 0.6,
+        };
+        turn.record_score(latest);
+
+        assert!(turn.is_backchannel(latest));
+        assert!(!turn.is_backchannel(turn.fallback_score()));
+        assert_eq!(turn.fallback_score().finished, 0.7);
+        assert_eq!(turn.fallback_score().backchannel, 0.6);
+
+        turn.take();
+        assert_eq!(turn.fallback_score().finished, 0.0);
+        assert_eq!(turn.fallback_score().backchannel, 0.0);
+    }
+
+    #[test]
     fn prompt_drops_oldest_history_until_the_current_turn_fits() {
         struct Budget;
         impl TextRuntime for Budget {
@@ -541,6 +622,7 @@ mod tests {
             instructions: Some("test"),
             language: Language::English,
             max_tokens: 1,
+            assistant_prefix: None,
         };
         let (_, audio) = prompt.prepare(&Budget, &tokenizer, &template).unwrap();
         assert_eq!(audio, [vec![0.3], vec![0.4]]);
