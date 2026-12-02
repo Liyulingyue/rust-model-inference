@@ -630,8 +630,9 @@ F32/BF16 fixtures. Its first 3,765,487,872 bytes matched the same checkpoint's
 partial output from the repository converter. The complete pack was
 21,353,975,680 bytes with SHA-256
 `17626f007b8eb8ddadc01dfbbd568a50c0ed5e6e5672a10d45c1c5ea15e4c232`.
-The repository converter has fixture coverage and the measured prefix
-match for Q6_K. Its full-checkpoint export remains unverified.
+The repository converter then completed the full Q6_K export with
+`--format q6_k --workers 8` in 6,803.706 seconds on the same Linux host.
+The 21,353,975,680-byte output matched the complete pack's SHA-256.
 The strict Vulkan CLI at `edbf2de67` generated a 1024 × 1024 RGBA PNG
 from the pack in 819.027 seconds. RADV recorded 6,015 submissions,
 including 34 DiT attention calls and 37 decoder convolutions.
@@ -674,7 +675,7 @@ and payloads for all 16,302 retained tensors against the source Safetensors.
 | Q4_1 GGUF | Implemented / not run | Implemented / not run | CLI generation passed all 45 same-pack checks with common conditioning. CLI edit and HTTP pending. |
 | Q4_K GGUF | Implemented / not run | HTTP generation ran on RADV and passed the comparison against strict CLI. CLI and HTTP editing pending. | CLI generation and all 45 same-pack diffusion and image checks passed with common conditioning. Chained Bailing replay exceeded the text gate. CLI edit and HTTP pending. |
 | Q5_K GGUF | Implemented / not run | Implemented / not run | CLI generation passed all 45 same-pack checks with common conditioning. CLI editing and HTTP pending. |
-| Q6_K GGUF | Implemented / not run | Implemented / not run | CLI generation passed all 45 same-pack checks with common conditioning using the temporarily accelerated export. CLI editing and HTTP pending. |
+| Q6_K GGUF | Implemented / not run | Implemented / not run | CLI generation passed all 45 same-pack checks with common conditioning. The repository converter reproduced the validated pack. CLI editing and HTTP pending. |
 
 The GGUF converter passed unit checks for all formats and produced the real
 Q8_0 pack with SHA-256
@@ -707,6 +708,5 @@ Q4_K, Q5_K and Q6_K. The files matched in each pair. An overflow in a
 worker left no published or partial GGUF. On an Apple M3 Max, converting
 eight synthetic 512 × 2048 BF16 matrices to Q4_K took 2.35 seconds with
 one worker and 0.69 seconds with four, averaged over two runs per setting.
-The four runs produced the same GGUF SHA-256. The full-weight Q4_K and
-Q5_K exports and CLI runs are recorded above. The Q6_K pack used the
-temporary Linux search implementation described above.
+The four runs produced the same GGUF SHA-256. The full-weight Q4_K, Q5_K,
+and Q6_K exports and CLI runs are recorded above.
