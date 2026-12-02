@@ -563,7 +563,11 @@ impl Turn {
 
     fn continuation(&self) -> Option<Continuation> {
         let prefix = self.heard_text();
-        (!prefix.trim().is_empty()).then_some(Continuation {
+        let heard_audio = self
+            .playback
+            .as_ref()
+            .is_some_and(|playback| playback.committed > 0);
+        (heard_audio || !prefix.trim().is_empty()).then_some(Continuation {
             from: self.number,
             prefix,
         })
@@ -919,7 +923,7 @@ impl Session {
                     .ok_or("the interrupted turn has no audio")?;
                 let continuation = turn
                     .continuation()
-                    .ok_or("the interrupted response has no heard prefix")?;
+                    .ok_or("the interrupted response has no acknowledged playback")?;
                 Ok::<_, String>((audio, continuation))
             })
             .transpose()?;
@@ -1692,12 +1696,26 @@ mod tests {
 
     #[test]
     fn interrupted_stream_cannot_count_unspoken_captions_as_played() {
-        let mut playback = Playback {
+        let playback = Playback {
             text: "早晨锻炼有助于唤醒身体、提升新陈代谢".into(),
             sent: 2_880,
             ..Playback::default()
         };
-        playback.acknowledge(2_880, 2_880, false).unwrap();
+        let mut turn = Turn {
+            number: 1,
+            audio: Some(Arc::new(vec![0.25; 3_200])),
+            image: None,
+            playback: Some(playback),
+            continuation: None,
+        };
+        assert!(turn.continuation().is_none());
+        turn.playback
+            .as_mut()
+            .unwrap()
+            .acknowledge(2_880, 2_880, false)
+            .unwrap();
+        assert!(turn.continuation().unwrap().prefix.is_empty());
+        let playback = turn.playback.as_mut().unwrap();
         assert!(playback.heard_text().is_empty());
         playback.sent = 19_200;
         playback.acknowledge(19_200, 19_200, false).unwrap();
