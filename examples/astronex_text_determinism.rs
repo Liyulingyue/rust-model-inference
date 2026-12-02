@@ -12,7 +12,7 @@
 //! On the aarch64 box the short-prompt encodings differ between two calls while
 //! the long ones usually match; a single-threaded `ComputePool` removes the
 //! difference, and `RUST_GPU_MIN_OUTPUTS` moves the whole encoder to the CPU
-//! path, which is reproducible. See `docs/develop/ASTRONEX_WORLD.md`.
+//! path, which is reproducible. See `docs/usage/astronex-world.md`.
 use rust_model_inference::core::thread_pool::ComputePool;
 use rust_model_inference::models::diffusion::dreamx::text::DreamXTextEncoder;
 use rust_model_inference::ops::float::enable_gpu;
