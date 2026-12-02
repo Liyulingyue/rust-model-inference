@@ -20342,5 +20342,65 @@
         "result_sha256": "14d1ec56b1b98dc226df7e022eedadc6cb0c750d1e39db83aada55dd3191514a"
       }
     }
+  },
+  "m3_1195bd0_q8_0_f32_kv": {
+    "runtime_source": "1195bd0b7cdca938f42757e9337420368aa7a219",
+    "host": "Apple M3 Max, MoltenVK 1.4.2",
+    "profile": "release-fast vulkan,parity-trace",
+    "prompt": "你好，请简短介绍自己。",
+    "weights": {
+      "source_revision": "990d6a74bbf15c1765a6f7736fa839f423fd5b59",
+      "verified_source_files": 21,
+      "verified_source_bytes": 35935119038,
+      "gguf_sha256": "737ca0a194dc842c3a917caa47591953735b98640a8aad56fcac1b12bc156b09",
+      "gguf_bytes": 34829147264,
+      "tensor_types": {"F32": 257, "Q8_0": 450},
+      "sampled_elements": 12110848,
+      "sampled_export_rrmse": 0.00045293627382137484,
+      "worst_sampled_tensor_rrmse": 0.007448467540376158,
+      "export_rrmse_gate": 0.01
+    },
+    "cli_sha256": "5e6593723b8c72b446210c015a4c1058ec8bd4579398a747b9ede73231f4672b",
+    "trace_sha256": "8b1ac28dd588dd60a785d2dc31d143f811856ce00d6f0b1f8a464f6166524b70",
+    "cli_wall_seconds": 188.03,
+    "oracle": {
+      "execution": "full-prefix",
+      "activation": "weight-only",
+      "kv": "f32",
+      "threads": 4,
+      "torch": "2.9.1",
+      "transformers": "4.57.6",
+      "transformers_source_sha256": "dd63ed3b124232735b3dca1bfa28f9d6b0d3f7182afcb75dde8f3e724b2b22da",
+      "result_sha256": "660fc7b9b9c68e1e677f3313c0149335d32b78fce1a8b535db690d79afc414e7",
+      "prompt_ids": [151644, 872, 198, 108386, 37945, 98237, 99534, 100157, 99283, 1773, 151645, 198, 151644, 77091, 198],
+      "greedy_ids": [108386, 3837, 104198, 99473, 44729, 3837, 15469, 111895],
+      "matched_logit_rows": 8,
+      "worst_rrmse": 8.23683302506386e-6,
+      "minimum_cosine": 0.9999999999665785,
+      "maximum_absolute_error": 0.0001201629638671875,
+      "rrmse_gate": 0.03,
+      "cosine_gate": 0.999,
+      "reference_forward_seconds": 92.29552220899495,
+      "reference_scratch_bytes": 0,
+      "parity_pass": true
+    },
+    "public_entrypoints": {
+      "cpu": {
+        "text": "你好，我是智子，AI降临",
+        "completion_tokens": 8,
+        "matches_cli_in_batch_and_sse": true,
+        "single_jev": {"choice": "A", "probability": 0.9999773502349854, "cli_http_max_abs": 0},
+        "grouped_jev": {"choice": "A", "probability": 0.999968409538269, "cli_http_max_abs": 0},
+        "server_cpu_decoder_calls": 20,
+        "server_vulkan_decoder_calls": 0,
+        "result_sha256": "e774303e75717c96769d1f716e790b4b156175d13c9feeb9089edfdf7aa36704"
+      },
+      "vulkan": {
+        "cli_exit": 1,
+        "server_exit": 1,
+        "reports_f16_requirement": true,
+        "result_sha256": "f5981b9ac09757a2a14ccffbf91c2ea9d5c2a996f46eac3c6a0b05ebdbd44ed4"
+      }
+    }
   }
 }

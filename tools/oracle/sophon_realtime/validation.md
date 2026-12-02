@@ -760,4 +760,20 @@ The pinned Tag adapter prepends the previous utterance and suppresses its automa
 
 The queued and active reply regressions fail on `cef9f3407` and pass with the fix. They compare all 6,400 merged samples in order, check that late PCM from the cancelled reply is dropped, and retain the acknowledged prefix. The boundary regression covers a manual reply, an expired or disabled merge window, `listen_only`, and a merge that would cross the 60-second input limit.
 
-All 13 realtime tests pass on M3 Max with MoltenVK. The `release-fast` library run with `vulkan,parity-trace` reports 2,147 passed, 9 failed and 315 ignored. The `cef9f3407` baseline reports 2,144 passed, with the same [nine failures](#2026-12-02-stacked-realtime-camera-frames) and 315 ignored. A native RADV replay of the new merge path is pending.
+All 13 realtime tests pass on M3 Max with MoltenVK. The `release-fast` library run with `vulkan,parity-trace` reports 2,147 passed, 9 failed and 315 ignored. The `cef9f3407` baseline reports 2,144 passed, with the same [nine failures](#2026-12-02-stacked-realtime-camera-frames) and 315 ignored.
+
+Build `1195bd0b7` passes a real-weight `/v1/realtime` replay on M3 Max and MoltenVK 1.4.2. It uses Q4_0 Thinker and audio, F16 Thinker KV, F32 vision, Talker, Code2Wav and Silero VAD, and four threads. The client enables automatic reply after 300 ms of silence and sets the Silero threshold to 1.0 to exercise energy-based merging. It resends the 16 kHz clip after `response.created`. The automatic reply emits `output_audio_buffer.cleared` and terminates as `cancelled` after 8.88 ms, with zero PCM deltas. The client then manually commits the merged input, receives 11,520 PCM16 samples at 24 kHz from a new reply, and acknowledges playback.
+
+The same server accepts a camera append with an empty entry, a red PNG and a blue PNG alongside the spoken clip. It answers `红`, returns 12,480 PCM16 samples and accepts the playback acknowledgement. The two replays log eight resident Vulkan Thinker calls. A separate static red-image request returns `red` in CPU and strict Vulkan CLI and HTTP chat, with HTTP 200 in both policies. [Runtime receipts](realtime-results.json)
+
+The five-frame VAD comparison against the pinned graph on ONNX Runtime 1.32.0 passes. Maximum absolute error is `7.99e-6` for the probability and `2.55e-5` for recurrent state, against `1e-5` and `5e-5`. The copied input context matches exactly.
+
+### 2026-12-02 M3 Max Q8_0 Thinker with F32 KV
+
+The M3 Max run verifies the size and SHA256 of 21 required local Thinker source files from the pinned ModelScope revision. The 34,829,147,264-byte Q8_0 export passes the independent sampled export checks across 707 tensors, with worst per-tensor rRMSE `0.00745` against `0.01`.
+
+CPU build `1195bd0b7` runs the same 15-token prompt and eight greedy steps with F32 KV and four threads. The independent Transformers 4.57.6 full-prefix reference uses the same GGUF and weight-only activations. All 15 prompt IDs and eight greedy predictions match. Logits pass with worst rRMSE `8.24e-6` against `0.03` and minimum cosine `0.999999999967` against `0.999`. The earlier rounded-activation failure remains in the historical record. [Thinker receipts](thinker-results.json)
+
+The trace CLI takes 188.03 s including startup and tracing. The same-host independent full-prefix forward takes 92.30 s with layer-by-layer decoding. Strict Vulkan rejects F32 KV at both CLI and server startup and reports the F16 requirement.
+
+The CPU CLI, HTTP batch and SSE return the same eight-token text. The CLI and HTTP single and grouped JEV both select A, with zero probability difference within each comparison. The server records 20 CPU Thinker calls for these requests. [Entrypoint receipts](thinker-results.json)

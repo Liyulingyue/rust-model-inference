@@ -41,6 +41,8 @@ For the RADV K-format text fixture, use `--prompt '你好，请简短介绍自�
 
 For the native Q4_K F32-KV retest, use `--kv-cache f32` in the CLI or server and `--kv f32` in the oracle. Strict Vulkan requires F16 KV for the resident Thinker decoder. The Q4_K audio fixture also passes CPU and Auto with F32 KV. Auto runs its audio projections on Vulkan and its Thinker decoder on CPU. [Native results](validation.md#2026-12-02-native-q4_k-f32-kv)
 
+The current Q8_0 Thinker passes the same F32-KV independent CPU check on M3 Max. Use `--precision q8_0`, `--activation weight-only` and `--reference-execution full-prefix`. Capture `prompt_ids,result_output,generated_ids` with `RMI_PARITY_FILTER`. [Q8_0 verification](validation.md#2026-12-02-m3-max-q8_0-thinker-with-f32-kv)
+
 For the M3 Max Q4_0 image-and-audio fixture, use the F32 vision projector, the matching Q4_0 audio projector and F32 KV. CPU and Auto each pass the independent vision, audio and Thinker comparisons. [Mixed-input results](validation.md#2026-12-02-q4_0-image-and-audio-with-f32-kv)
 
 For the single-image fixture, pass `--vision-result target/sophon/vision-oracle/result.json --reference-execution full-prefix --prompt 'Describe this image in one short sentence.'` along with the Thinker GGUF and its Rust trace. The argument takes the passed vision oracle's report and its adjacent F32 sidecars. The Thinker comparison checks the hashes of the projected image and every DeepStack plane, renders the multimodal prompt with the official tokenizer, and obtains the three rotary axes from Transformers.

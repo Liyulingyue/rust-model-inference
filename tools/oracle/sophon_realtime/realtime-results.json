@@ -1416,5 +1416,44 @@
       "malformed_frame_rejected": true,
       "playback_acknowledged": true
     }
+  },
+  "m3_1195bd0_realtime_merge": {
+    "source": "1195bd0b7cdca938f42757e9337420368aa7a219",
+    "server_sha256": "c135a9c8d1ac1feadd58cb959ad477c42350d57865b848d4d047636038b0061c",
+    "host": "Apple M3 Max, MoltenVK 1.4.2",
+    "config": "Q4_0 Thinker and audio, F32 vision and speech, Thinker F16 KV, strict Vulkan, 4 threads",
+    "input_wav_sha256": "a6df3153123ce8e03012da0743145526489e7cd6983177b6dcfebac096d35bfc",
+    "vad_gguf_sha256": "c00d657aa45c3c62f084ef8d62a14c7301551a359be79bc69b35d4f3b478381c",
+    "vad_oracle": {
+      "onnxruntime": "1.32.0",
+      "frames": 5,
+      "probability_max_abs": 7.987022e-6,
+      "probability_gate": 1e-5,
+      "state_max_abs": 2.5510788e-5,
+      "state_gate": 5e-5
+    },
+    "resumed_speech": {
+      "vad_threshold": 1.0,
+      "merge_window_s": 2,
+      "fallback_s": 0.3,
+      "automatic_reply_status": "cancelled",
+      "automatic_reply_pcm_deltas": 0,
+      "cancel_observed_ms": 8.88,
+      "merged_reply_status": "completed",
+      "pcm_samples": 11520,
+      "pcm_sha256": "db530ec9459e0ee863ae3114559577bcb38aac5d034697852b89133a1db38bf1",
+      "acknowledged_ms": 480
+    },
+    "stacked_camera": {
+      "frames": ["empty", "red", "blue"],
+      "transcript": "红",
+      "pcm_samples": 12480,
+      "pcm_sha256": "df463ed0d91baa796c3b79e311c6d86cf252e52f01239bfd6e1eb37a086015df",
+      "acknowledged_ms": 520
+    },
+    "output_sample_rate_hz": 24000,
+    "resident_decoder_calls": 8,
+    "receipt_sha256": "074a4b4007fa3d64e1c6bd16e7aa4cda34bdd12705d35482fc941b79681b8797",
+    "event_log_sha256": "7b367c7995dc47530f70ff80c508df46f94a3e2055f854a26f7f108c1ad9e035"
   }
 }
