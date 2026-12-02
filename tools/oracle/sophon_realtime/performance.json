@@ -1382,7 +1382,17 @@
       "cpu": {
         "http_single": 277.47541581599944,
         "http_grouped": 264.6831593989991
+      },
+      "auto": {
+        "cli_single": 281.7810107010009,
+        "cli_grouped": 253.42375518999324,
+        "http_chat": 120.19803678400058,
+        "http_sse": 126.3909930689988,
+        "http_single": 306.01321814199764,
+        "http_grouped": 271.9005568909997
       }
-    }
+    },
+    "audio_auto_trace_seconds": 148.495,
+    "audio_auto_reference_seconds": 24.316
   }
 }

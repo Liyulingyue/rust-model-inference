@@ -2211,7 +2211,231 @@
         "pass": true,
         "result_sha256": "15081a89526df4e7af91e28277fe2a4e0d599a35f7628cb384194d30db74c893",
         "http_timeout_seconds": 1200
+      },
+      "auto": {
+        "mode": "auto",
+        "chat": {
+          "text": "你好",
+          "token_ids": [
+            108386
+          ]
+        },
+        "scores": {
+          "single": {
+            "choice": "A",
+            "probabilities": {
+              "A": 0.9947825074195862,
+              "B": 0.00521748187020421
+            },
+            "cli_http_max_abs": 0.0
+          },
+          "grouped": {
+            "choice": "A",
+            "probabilities": {
+              "A": 0.9978041052818298,
+              "B": 0.0021958828438073397
+            },
+            "cli_http_max_abs": 0.0
+          }
+        },
+        "traces": {
+          "chat": {
+            "resident_decoder": 0,
+            "cpu_decoder": 2,
+            "sophon_projection": 178,
+            "cpu_replay": false
+          },
+          "grouped": {
+            "resident_decoder": 0,
+            "cpu_decoder": 2,
+            "sophon_projection": 178,
+            "cpu_replay": false
+          },
+          "server": {
+            "resident_decoder": 0,
+            "cpu_decoder": 8,
+            "sophon_projection": 534,
+            "cpu_replay": false
+          },
+          "single-initial": {
+            "resident_decoder": 0,
+            "cpu_decoder": 1,
+            "sophon_projection": 178,
+            "cpu_replay": false
+          },
+          "single": {
+            "resident_decoder": 0,
+            "cpu_decoder": 2,
+            "sophon_projection": 178,
+            "cpu_replay": false
+          }
+        },
+        "wall_seconds": {
+          "cli_single": 281.7810107010009,
+          "cli_grouped": 253.42375518999324,
+          "http_chat": 120.19803678400058,
+          "http_sse": 126.3909930689988,
+          "http_single": 306.01321814199764,
+          "http_grouped": 271.9005568909997
+        },
+        "retained_http": [],
+        "pass": true,
+        "result_sha256": "ccc63f8cdee4bcd0464d16e354b698c95e6dc29d4b112768d21610df0718372a",
+        "http_and_cli_timeout_seconds": 1200
       }
-    }
+    },
+    "auto_independent_comparison": {
+      "runtime_source": "dbc73c267187e0c88b2f1cad702a3aa6e7d88dae",
+      "profile": "release-fast vulkan,parity-trace",
+      "kv": "f32",
+      "trace_sha256": "493dccf0394b11ac6c33b1888bc1bb50fdc0c53e04bc770d7c7accc140766188",
+      "independent_gguf_sha256": "0af317c6b64157561864e98eca692f0154b4f6450473349b89ddf8099f7440f5",
+      "independent_logits_sha256": {
+        "logits-0.f32": "14a786ef540251919c3114649f5d41c4f5bf1f1ab40e058190059ee62f6fb83c",
+        "logits-1.f32": "3baba53dcfaf7e9bc00e03968377e6ea77fa120ee3ec45d868d5a1220d5bef52"
+      },
+      "cli_wall_seconds": 148.495,
+      "audio_reference_seconds": 24.316,
+      "backend_calls": {
+        "sophon_frontend/Vulkan": 1,
+        "sophon_projection/Vulkan": 178,
+        "sophon_attention/Vulkan": 18,
+        "host_linear/Cpu": 512,
+        "decoder/Cpu": 2
+      },
+      "audio_reference": {
+        "semantics": "independent same-GGUF F32 compute",
+        "activation": "f32",
+        "activation_quantization": "float32",
+        "torch": "2.10.0+rocm7.2.4.git3d3aa833",
+        "gguf_sha256": "6464b6e711705559b284166f7133354c5225b7cceac7ce51f73d5fdf7a39ce84",
+        "source": {
+          "general.architecture": "sophon_realtime_audio",
+          "sophon_realtime.component": "audio",
+          "sophon_realtime.source_revision": "990d6a74bbf15c1765a6f7736fa839f423fd5b59"
+        },
+        "reference_sha256": "199c2efdb6571d5e48fd56ee219b1a48e501a4f62c67ac78c3ed527736e0ae7e",
+        "input_sha256": "f4f147fa5d9d2fec8648dca14c88d7b7251271eecb36204988e03ca2bfa4a1a5",
+        "mel_lengths": [
+          80
+        ],
+        "audio_token_lengths": [
+          5
+        ],
+        "shapes": {
+          "mel": [
+            1,
+            128,
+            80
+          ],
+          "encoder": [
+            1,
+            10,
+            896
+          ],
+          "projected": [
+            5,
+            5120
+          ]
+        },
+        "precision": "q4_k",
+        "rust_trace_sha256": "493dccf0394b11ac6c33b1888bc1bb50fdc0c53e04bc770d7c7accc140766188",
+        "projected_sha256": "cf286bd0b7257c15aa2d4b9073c313f4ea87da3ce24526a223fecb60149b858e",
+        "comparisons": {
+          "mel": {
+            "max_abs": 5.233287811279297e-05,
+            "rmse": 1.1282321661852794e-06,
+            "relative_rmse": 2.0547572887148004e-06,
+            "cosine": 0.9999999999978905,
+            "pass": true
+          },
+          "encoder": {
+            "max_abs": 0.00013262033462524414,
+            "rmse": 1.3798012075234461e-05,
+            "relative_rmse": 3.586165783260362e-05,
+            "cosine": 0.9999999993583581,
+            "pass": true
+          },
+          "projected": {
+            "max_abs": 0.0001665949821472168,
+            "rmse": 1.965968256348401e-05,
+            "relative_rmse": 2.996001815352164e-05,
+            "cosine": 0.999999999551485,
+            "pass": true
+          }
+        },
+        "pass": true
+      },
+      "thinker": {
+        "gate": {
+          "maximum_relative_rmse": 0.03,
+          "minimum_cosine": 0.999
+        },
+        "prompt_ids": [
+          151644,
+          872,
+          198,
+          151669,
+          151669,
+          151669,
+          151669,
+          151669,
+          198,
+          14880,
+          46670,
+          23656,
+          107083,
+          105761,
+          1773,
+          151645,
+          198,
+          151644,
+          77091,
+          198
+        ],
+        "greedy_ids": [
+          108386
+        ],
+        "records": [
+          {
+            "step": 0,
+            "metrics": {
+              "max_abs": 0.0003204345703125,
+              "rmse": 5.296029351530495e-05,
+              "relative_rmse": 6.966648775124281e-06,
+              "cosine": 0.9999999999792794
+            },
+            "expected_id": 108386,
+            "token_id": 108386,
+            "passed": true
+          },
+          {
+            "step": 1,
+            "metrics": {
+              "max_abs": 0.00017547607421875,
+              "rmse": 2.656944515564445e-05,
+              "relative_rmse": 2.6868819035234894e-06,
+              "cosine": 0.9999999999968011
+            },
+            "expected_id": 151645,
+            "token_id": 151645,
+            "passed": true
+          }
+        ]
+      },
+      "passed": true,
+      "result_sha256": "b901b1ab11ad0b0f51891fdc41e235afef80d80fdba24364e1cb8197c1b6590a"
+    },
+    "first_auto_public_attempt": {
+      "passed": false,
+      "stage": "CLI single audio JEV",
+      "deadline_seconds": 360,
+      "result_sha256": "eae3d1ca456bf3f42c04609da1bd4073ee5627cc85c16ebe9a64e91cc5e9db87"
+    },
+    "cpu_to_auto_score_absolute_difference": {
+      "single": 5.248002707958221e-07,
+      "grouped": 2.845190465450287e-07
+    },
+    "historical_cross_policy_probability_gate": 1e-07
   }
 }

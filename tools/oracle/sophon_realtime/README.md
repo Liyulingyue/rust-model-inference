@@ -39,7 +39,7 @@ For a Rust `parity-trace`, pass `--rust-trace target/sophon/cpu.jsonl`. Prompt I
 
 For the RADV K-format text fixture, use `--prompt '你好，请简短介绍自己。' --temperature 0 --max-tokens 8 --threads 4 --kv-cache f16 --max-context 128 --prefill-batch-size 64` with each GGUF and `--compute cpu`, `--compute auto` or `--compute vulkan`. Run the oracle with the same prompt, `--kv f16 --activation weight-only --reference-execution full-prefix --steps 8 --threads 4` and the corresponding `--precision q4_k`, `q5_k` or `q6_k`. The HTTP checks use `/v1/chat/completions` in batch and SSE modes, `/v1/jev/score` and `/v1/jev/grouped` with `mode=block_choice`.
 
-For the native Q4_K F32-KV retest, use `--kv-cache f32` in the CLI or server and `--kv f32` in the oracle. Strict Vulkan requires F16 KV for the resident Thinker decoder. [Native results](validation.md#2026-12-02-native-q4_k-f32-kv)
+For the native Q4_K F32-KV retest, use `--kv-cache f32` in the CLI or server and `--kv f32` in the oracle. Strict Vulkan requires F16 KV for the resident Thinker decoder. The Q4_K audio fixture also passes CPU and Auto with F32 KV. Auto runs its audio projections on Vulkan and its Thinker decoder on CPU. [Native results](validation.md#2026-12-02-native-q4_k-f32-kv)
 
 For the single-image fixture, pass `--vision-result target/sophon/vision-oracle/result.json --reference-execution full-prefix --prompt 'Describe this image in one short sentence.'` along with the Thinker GGUF and its Rust trace. The argument takes the passed vision oracle's report and its adjacent F32 sidecars. The Thinker comparison checks the hashes of the projected image and every DeepStack plane, renders the multimodal prompt with the official tokenizer, and obtains the three rotary axes from Transformers.
 
