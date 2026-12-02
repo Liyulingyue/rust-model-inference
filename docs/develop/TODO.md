@@ -5743,9 +5743,22 @@ x86_64（交叉编译后用 qemu 执行，AVX2/FMA 可用）：
 | `q5k_avx2_matches_the_i32_first_order`（AVX2 vs 规范顺序，逐位） | **通过** |
 | `q4_k_shader_arithmetic_matches_the_shared_order`（转录 vs 规范顺序，逐位） | **通过** |
 | `q5_k_shader_arithmetic_matches_the_shared_order`（转录 vs 规范顺序，逐位） | **通过** |
+| `q4k_shared_order_is_close_to_the_scalar_kernel`（规范顺序 vs 标量，容差 1e-3） | **通过** |
+| `q5k_shared_order_is_close_to_the_scalar_kernel`（规范顺序 vs 标量，容差 1e-3） | **通过** |
+| 全量 lib（排除 qemu 的 TCG 不支持的 AVX512 模块） | 1929 passed / 24 failed，与 main 的**失败集完全相同**（零新增、零减少） |
 
 ⇒ x86 的 AVX2 内核与 aarch64 的 NEON 内核现在**逐位一致**（都等于规范顺序），
 GPU 也等于它们。这是本条目第一次有跨架构的结论。
+
+**规范顺序 vs 标量内核**：标量内核是 llama.cpp 对齐的那个，它与规范顺序**不逐位
+一致**（标量每组一个 f32 累加器、最后才把八个加起来；规范顺序先在整数里求和、
+每块舍入一次），差的正是最后几位。但两者必须**数值接近** —— 这条检查是「计算
+正确性」的独立证据：一条只与 NEON 内核对齐的参考实现，只能证明「参考与实现互相
+一致」，证明不了顺序本身对（一个错的 scale 或错的分组同样自洽）。
+
+**权重数据**：这些测试用的 f16 权重必须落在**可用范围**里 —— 原始字节流不行：
+65536 个 f16 位型里有一半是 inf/NaN，剩下的跨 2^-24 到 2^15，拿来当权重会让点积
+溢出成 NaN，而 NaN 说明不了任何归约顺序的事。
 
 **与 TODO-036 的关系**：无。本条目属 K-quant 的 GPU↔CPU 位对齐，与
 rms_norm / softmax 的归约顺序无关；TODO-036 的结论不依赖它。
