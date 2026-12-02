@@ -75,7 +75,7 @@ python -m unittest tools.converter.d3_turbo.test_convert \
 single-question JEV request. Its reports distinguish execution, CPU fallback,
 strict device failure and CLI/HTTP equality. Numerical acceptance is separate.
 Empty/incomplete traces are rejected. Full coverage and remaining layers are in
-[validation.md](validation.md), with [user-facing usage](../../../docs/usage/d3-turbo.md).
+[validation.md](validation.md), with [user-facing usage](../../../docs/develop/D3_TURBO.md).
 
 `one.json` is the byte-identical single-question input used for the format and
 performance probes (`target/d3-turbo/one.json` in the recorded remote commands).

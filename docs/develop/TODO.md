@@ -256,7 +256,7 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
 `JevScorer` trait。Grouped 模式（MultiSelect + BlockChoice）在
 `src/app/jev/grouped.rs::run_jev_grouped_decision` 通过 `JevGroupedScorer` trait。
 通用协议与 per-arch chat template 见 [`docs/usage/qwen3.md` §10](../usage/qwen3.md) 与
-[`docs/usage/jev.md`](../usage/jev.md) §14（源码索引）+ §15（trait 重构）。
+[`docs/develop/jev.md`](jev.md) §14（源码索引）+ §15（trait 重构）。
 
 - [ ] **JEV Multi-question KV 共享** — 当前多 question 模式（`--jev-question × N`）
       每个 question 都会新建 session 重新 prefill 一遍 context + question 文本，
@@ -4229,7 +4229,7 @@ Nemotron 的 `attach_gpu` 只有 `src/models/nemotron_h/trunk/runtime.rs`
 1. JEV 的 scoring 本质是「同一 context + N 个 option 的 logits」，设备
    session 已经有 `prefill`，缺的是把 JEV 的 `forward_logits` 接到 session
    上（每个 option 一次短 prefill，或把 option 拼成多行一次算）。
-2. 先要定 KV 复用语义：`docs/usage/jev.md` 里 multi-question 目前是
+2. 先要定 KV 复用语义：`docs/develop/jev.md` 里 multi-question 目前是
    「每个 question 重新 prefill」，接设备后要不要保留这个语义、还是共享
    KV，会改变数值与耗时。
 3. 验收：JEV 的判定概率在设备路径上按误差界验收（不能要求逐位，理由同
@@ -4238,7 +4238,7 @@ Nemotron 的 `attach_gpu` 只有 `src/models/nemotron_h/trunk/runtime.rs`
 
 **关联**：`src/app/jev/`、`src/models/*/trunk/forward.rs` 的
 `run_forward_logits_*`、`src/models/nemotron_h/trunk/runtime.rs`、
-`docs/usage/jev.md`、TODO-053（30B 适配）。
+`docs/develop/jev.md`、TODO-053（30B 适配）。
 
 ### TODO-065: Vela3 的 F32 权重路径每次投影都整份拷贝
 

@@ -123,4 +123,4 @@ NumPy's timing excludes model construction; the Rust CLI includes startup and
 loading. Auto/strict-device attempts are recorded separately, including errors.
 
 See [validation](validation.md), [coverage/results](results.json),
-[performance](performance.json) and the [model guide](../../../docs/usage/underdog-woof.md).
+[performance](performance.json) and the [model guide](../../../docs/develop/UNDERDOG_WOOF.md).

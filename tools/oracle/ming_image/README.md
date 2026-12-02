@@ -92,7 +92,7 @@ RMI_MING_MODEL="$MING_MODEL_DIR" RMI_MING_ORACLE_TEXT=oracle-text \
 
 For editing, pass the same
 `--reference` to the official text-stage script and `--image` to Rust.
-See the [usage](../../../docs/usage/ming-image.md) for the HTTP routes.
+See the [usage](../../../docs/develop/MING_IMAGE.md) for the HTTP routes.
 
 ## Compare a GGUF against the official pipeline
 

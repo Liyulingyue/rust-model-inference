@@ -3,7 +3,7 @@
 Current status: the 2026-11-09 changes add compressed text exports and mixed
 Vulkan projection offload. The CPU-only/strict-Vulkan-rejection statements
 below describe the **2026-11-03 implementation**, and are superseded by the
-[current coverage matrix](../../../docs/usage/mage-vl.md). The replacement
+[current coverage matrix](../../../docs/develop/MAGE_VL.md). The replacement
 port-32276 host completed real-weight tests: BF16 passes the recorded CPU and
 mixed-GPU numerical gates; Q8_0/Q4_K independent Oracle and image CPU/GPU
 gates fail. Those formats remain experimental. No weights were downloaded to
