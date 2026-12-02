@@ -157,6 +157,18 @@
         "official_cpu_f32_decode_s": 32.995,
         "context": "EPYC 9334 and RADV NAVI31, seed 42 and one step. The CPU oracle used the same F16 pack and saved Rust conditioning. Other workloads and parity tracing were active."
       },
+      "f16_cpu_cli_and_auto_http_generation": {
+        "host_threads": 6,
+        "cpu_cli_commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
+        "cpu_cli_conditioning_s": 36.905,
+        "cpu_cli_denoise_s": 2004.805,
+        "cpu_cli_decode_s": 117.0,
+        "cpu_cli_wall_s": 2160.340,
+        "auto_http_commit": "155e3d067d6156414e4d49e82b2fb464a6775762",
+        "auto_http_generation_s": 1042.545,
+        "auto_vulkan_submissions_after_generation": 5912,
+        "context": "One-step 1024 x 1024 generation on the same Linux instance with matching F16 weights and concurrent workloads."
+      },
       "http_f16_strict_vulkan": {
         "commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
         "host_threads": 8,

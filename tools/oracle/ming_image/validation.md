@@ -590,6 +590,10 @@ Both F16 strict Vulkan HTTP routes returned 1024 × 1024 RGBA PNGs at
 `edbf2de67`. Generation took 356.875 seconds and matched the CLI pixels.
 Editing took 718.120 seconds. Each request recorded 34 DiT attention calls
 and 37 VAE decoder convolutions on RADV.
+On the later Linux instance, Auto HTTP generation returned 200 in
+1,042.545 seconds with 5,912 RADV submissions. The explicit CPU CLI
+generation with the same F16 pack passed the PNG comparison against that
+Auto run with MAE `0.0110109` and a maximum channel difference of one byte.
 The edit passed all 47 checks with the same F16 pack and shared
 conditioning, reference pixels, and seed. Relative RMSE was `0.000527131`
 for the VAE encoder mean and `0.00132048` for the final latent. PNG MAE
@@ -786,7 +790,7 @@ passing shared-conditioning generation comparison against the reference.
 | Original mixed BF16/F32 safetensors | CLI and HTTP each completed generation and editing. Generation PNGs matched, and the HTTP edit passed the comparison against strict Vulkan. CLI edit pixel comparison is pending. The full-stack text gate failed. | HTTP generation and edit used RADV and passed comparison against their CLI outputs. The fixed CLI edit also completed on RADV. CLI generation and fallback checks pending. | CLI generation and edit passed when supplied common conditioning. HTTP generation passed comparison against CPU, and HTTP edit matched CLI pixels. Independent BF16 edit vision alignment remains above the gate. |
 | Native GGUF | CLI generation passed all 45 diffusion and image checks with common conditioning. CLI edit and HTTP pending. | CLI generation returned a 1024 × 1024 RGBA PNG on Vulkan. Independent text and image gates failed. CLI edit and HTTP pending. | Implemented / not run |
 | F32 GGUF | Implemented / not run | CLI without a Vulkan driver fell back to CPU and passed the image comparison against strict Vulkan. Auto-device, CLI edit, and HTTP pending. | CLI generation passed all 45 same-pack diffusion and image checks with common conditioning. CLI edit and HTTP pending. |
-| F16 GGUF | CLI generation returned a 1024 × 1024 RGBA PNG on explicit CPU in 2,160.340 seconds. Cross-backend pixel comparison, CLI edit, and HTTP pending. | Implemented / not run | CLI generation passed 45 checks. CLI and HTTP editing each passed 47 checks with common conditioning. Both CLI and HTTP capabilities completed on RADV with matching PNGs for each capability. Independent text and image exceeded their gates. |
+| F16 GGUF | CLI generation returned a 1024 × 1024 RGBA PNG on explicit CPU in 2,160.340 seconds and passed the PNG comparison against Auto HTTP. CLI edit and HTTP pending. | HTTP generation used RADV and passed the PNG comparison against CPU CLI. HTTP edit and CLI pending. | CLI generation passed 45 checks. CLI and HTTP editing each passed 47 checks with common conditioning. Both CLI and HTTP capabilities completed on RADV with matching PNGs for each capability. Independent text and image exceeded their gates. |
 | BF16 GGUF | Implemented / not run | CLI generation passed all 45 same-pack diffusion and image checks with common conditioning. CLI edit and HTTP pending. | Implemented / not run |
 | Q8_0 GGUF | CLI generation passed the same-GGUF DiT and decoder checks with common conditioning. CLI edit returned a 1024 × 1024 RGBA PNG. The edit pixel comparison and HTTP are pending. | HTTP generation and edit completed on RADV at `63acd4c`. The edit passed all 47 same-pack diffusion and image checks with common conditioning. Independent text replay exceeded the gate. CLI pending. | CLI generation passed the same-GGUF DiT and decoder checks with common conditioning. The image gate against unquantized weights failed. Edit and HTTP pending. |
 | Q4_0 GGUF | Implemented / not run | Implemented / not run | CLI generation passed all 45 same-pack checks with common conditioning. CLI edit and HTTP pending. |
