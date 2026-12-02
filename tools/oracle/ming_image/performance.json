@@ -247,6 +247,15 @@
         "official_cpu_f32_decode_s": 121.249,
         "context": "The pack used the temporary Linux search implementation. Other CPU and device workloads were active."
       },
+      "q6_k_repository_pack_generation": {
+        "host_threads": 6,
+        "cpu_cli_commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
+        "cpu_cli_wall_s": 2167.141,
+        "vulkan_http_commit": "155e3d067d6156414e4d49e82b2fb464a6775762",
+        "vulkan_http_request_s": 1311.947,
+        "vulkan_submissions": 6015,
+        "context": "Concurrent one-step 1024 x 1024 generation with the repository Q6_K export. CLI wall time includes initialization."
+      },
       "cli_bf16_auto": {
         "commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
         "host_threads": 8,

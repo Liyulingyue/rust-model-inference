@@ -221,6 +221,33 @@ same embeddings that shared the Rust expert IDs and weights at each layer
 passed all 20 blocks. Its maximum relative RMSE was `0.0221991` at the
 final normalization.
 
+On the EPYC 9334 instance on 2026-12-02, the pinned CPU reference replayed
+the Q5_K generation trace from the same initial embeddings using the exact
+GGUF, BF16 activations, and stable lower-index routing. The RMSNorm probe
+changed only the mean of the F32 squares to an F64 reduction followed by an
+F32 cast, `rsqrt` to `sqrt().reciprocal()`, or both. All variants retained
+the same BF16 rounding boundaries.
+
+| Reference RMSNorm | Layer 1 relative RMSE | First sampled layer outside gate | Final relative RMSE | Layer 19 differing image routes (256 rows) |
+| --- | ---: | ---: | ---: | ---: |
+| Pinned implementation | 0.00131631 | 17 | 0.233035 | 198 |
+| F64 reduction | 0.00103189 | 18 | 0.229152 | 214 |
+| Square root and reciprocal | 0.00131631 | 18 | 0.236822 | 208 |
+| Both changes | 0.00103189 | 18 | 0.235449 | 204 |
+
+The lower first-layer error from the F64 reduction still led to a final
+relative RMSE above `0.05` in every run.
+
+The non-autocast official CPU gate was also tested with F32 routing and
+the same BF16 hidden states. The final relative RMSE between the original
+and F64-reduction RMSNorm runs was `0.133239` with F32 routing and
+`0.215480` with BF16 routing. The last block changed the expert set in
+125 and 193 image rows, respectively, out of 256. Each pair used a fixed
+thread count, three for the F32 pair and five for the BF16 pair. With the
+pinned RMSNorm, switching routing precision changed the selected experts
+in 241 of 256 image rows by layer 2. The F32 router probe exceeded the
+same `0.05` final-state gate. Rust keeps the published BF16 routing dtypes.
+
 For the edit prompt, all 20 Bailing blocks also passed when given matching
 BF16 inputs, with a worst relative RMSE of `0.00341338`. In the independent
 edit, the embedding input already exceeded the gate. Matching the router
@@ -401,6 +428,16 @@ With the same BF16 inputs, weights and eager model, the two official CPU
 runs with oneDNN enabled and disabled differed by relative RMSE `0.0912039`
 at the final vision embedding. Rust measured `0.0941103` and `0.0964071`
 against those two runs. The existing gate applies to the independent runs.
+
+The replacement EPYC 9334 host replayed the first global attention block
+(zero-based block 7) with the same 2,304 × 1,280 BF16 block-6 tensor in both
+official CPU configurations. The full block output differed by relative
+RMSE `4.64765e-4` with oneDNN on and off. Sharing the projected QKV reduced
+that difference to `2.70970e-4`. A temporary test at `d1767a31` called
+Rust's production `Block::forward` on the same tensor with two CPU threads.
+Against the oneDNN-on and oneDNN-off outputs, relative RMSE was `5.84295e-4`
+and `5.08443e-4`, respectively. Both cosines exceeded `0.9999998`.
+The independent full vision chain remains above its `0.05` relative RMSE gate.
 
 The normal CLI at `c6ac6d0` reproduced the native vision result on the same
 reference image. Its token IDs and M-RoPE coordinates matched the official CPU
@@ -640,6 +677,14 @@ Compared against the independently decoded Q6_K pack with common
 conditioning and seed, all 45 checks passed. Final latent relative RMSE
 was `7.82191e-6`, and PNG MAE was `0.000389099`.
 
+Using the repository export, strict Vulkan HTTP generation returned 200
+and the same PNG as the strict Vulkan CLI. The server built from
+`155e3d067` recorded 34 DiT attention calls, 37 VAE decoder convolutions,
+and 6,015 total submissions in 1,311.947 seconds. Explicit CPU CLI
+generation at `edbf2de67` finished in 2,167.141 seconds and had PNG MAE
+`0.000456572`, with a maximum channel difference of one byte against the
+strict Vulkan CLI. Both used six host threads and ran concurrently.
+
 On the replacement instance a temporary compiled Q5_K search reproduced
 the entire SHA-256 of the Q5_K pack previously produced by the repository
 converter. Strict Vulkan generated the same PNG checksum as the previous
@@ -675,7 +720,7 @@ and payloads for all 16,302 retained tensors against the source Safetensors.
 | Q4_1 GGUF | Implemented / not run | Implemented / not run | CLI generation passed all 45 same-pack checks with common conditioning. CLI edit and HTTP pending. |
 | Q4_K GGUF | Implemented / not run | HTTP generation ran on RADV and passed the comparison against strict CLI. CLI and HTTP editing pending. | CLI generation and all 45 same-pack diffusion and image checks passed with common conditioning. Chained Bailing replay exceeded the text gate. CLI edit and HTTP pending. |
 | Q5_K GGUF | Implemented / not run | Implemented / not run | CLI generation passed all 45 same-pack checks with common conditioning. CLI editing and HTTP pending. |
-| Q6_K GGUF | Implemented / not run | Implemented / not run | CLI generation passed all 45 same-pack checks with common conditioning. The repository converter reproduced the validated pack. CLI editing and HTTP pending. |
+| Q6_K GGUF | CLI generation completed on CPU and passed the PNG comparison against strict Vulkan. CLI edit and HTTP pending. | Implemented / not run | CLI generation passed all 45 same-pack checks with common conditioning. HTTP generation ran on RADV with the repository export and matched the CLI PNG. CLI and HTTP editing pending. |
 
 The GGUF converter passed unit checks for all formats and produced the real
 Q8_0 pack with SHA-256
