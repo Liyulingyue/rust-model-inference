@@ -913,7 +913,7 @@ of one byte. Strict CLI and HTTP edits matched by SHA-256
 `2262378d03f118ba2de7646fc03d711940428c36365c0a64a384f32d4ee02447`.
 The edit PNG passed against the Auto CLI edit with MAE `0.000186205` and a
 maximum channel difference of one byte. Q8_0 has completed all 12 runtime
-combinations across the two hosts. The matrix for all formats reaches 59 of
+combinations across the two hosts. The matrix for all formats reaches 60 of
 132 combinations.
 
 The independent BF16 vision run used the transparent image from the window
@@ -970,7 +970,7 @@ passing shared-conditioning generation comparison against the reference.
 | Q4_1 GGUF | Implemented / not run | Implemented / not run | CLI generation passed all 45 same-pack checks with common conditioning. CLI edit and HTTP pending. |
 | Q4_K GGUF | Implemented / not run | HTTP generation ran on RADV and passed the comparison against strict CLI. CLI and HTTP editing pending. | CLI generation and all 45 same-pack diffusion and image checks passed with common conditioning. Chained Bailing replay exceeded the text gate. CLI edit and HTTP pending. |
 | Q5_K GGUF | CLI generation and editing completed on CPU and passed the PNG comparisons against strict Vulkan. HTTP pending. | CLI and HTTP generation and editing ran on RADV with matching PNGs for each capability. Both tasks passed the PNG comparisons against strict Vulkan. | CLI and HTTP generation and editing ran on RADV with matching PNGs for each capability. CLI generation passed all 45 same-pack checks with common conditioning. |
-| Q6_K GGUF | CLI generation and editing completed on CPU and passed the PNG comparisons against strict Vulkan. HTTP pending. | CLI and HTTP generation and editing ran on RADV with matching PNGs for each capability. Both tasks passed the PNG comparisons against strict Vulkan. | CLI and HTTP generation and editing ran on RADV with matching PNGs for each capability. CLI generation passed all 45 same-pack checks with common conditioning. |
+| Q6_K GGUF | CLI generation and editing completed on CPU and passed the PNG comparisons against strict Vulkan. HTTP generation returned 200 on the Mac. HTTP editing is pending. | CLI and HTTP generation and editing ran on RADV with matching PNGs for each capability. Both tasks passed the PNG comparisons against strict Vulkan. | CLI and HTTP generation and editing ran on RADV with matching PNGs for each capability. CLI generation passed all 45 same-pack checks with common conditioning. |
 
 The GGUF converter passed unit checks for all formats and produced the real
 Q8_0 pack with SHA-256
@@ -990,6 +990,10 @@ golden payload checks and three F32/BF16 fixtures on the M3 Max. Its first
 21,353,975,680-byte pack took 317.05 seconds with four workers and matched
 the repository export's Linux SHA-256
 `17626f007b8eb8ddadc01dfbbd568a50c0ed5e6e5672a10d45c1c5ea15e4c232`.
+With that pack, the Mac's explicit CPU HTTP generation returned 200 and a
+1024 × 1024 RGBA PNG in 1,096.980 seconds using 12 host threads. It recorded
+34 CPU DiT attention calls and zero Vulkan submissions. The PNG SHA-256 was
+`6add94c8c105d362dc42fe2e86b21a0facd9af754428ce380486ac97fe19df30`.
 
 The matrix applies to both text-to-image and reference editing. The official
 reference produced 1024 × 1024 RGBA outputs for both. The native edit entry
