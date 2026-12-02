@@ -17,12 +17,16 @@ pub const SOURCE_REVISION: &str = "990d6a74bbf15c1765a6f7736fa839f423fd5b59";
 pub mod audio;
 #[cfg(feature = "vulkan")]
 mod device;
+pub(crate) mod duplex;
 mod execution;
 pub mod flow;
 pub mod hift;
 pub mod speech;
 pub mod talker;
+mod vad;
 pub(crate) mod video;
+
+pub use vad::{SileroVadModel, SileroVadSession};
 
 pub fn is_thinker(source: &dyn TensorSource) -> bool {
     source

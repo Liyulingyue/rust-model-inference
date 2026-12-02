@@ -11,6 +11,7 @@ mod geometry;
 mod image_generation;
 mod page_ocr;
 mod prediction;
+mod realtime;
 mod rerank;
 mod speech;
 mod speech_output;
@@ -1441,6 +1442,11 @@ fn build_backend(
             );
         }
         return Ok(Arc::new(Backend::AudioChat(audio_chat::AudioChatBackend {
+            realtime: options
+                .realtime_vad
+                .as_deref()
+                .map(|path| realtime::RealtimeBackend::load(path, &text))
+                .transpose()?,
             text,
             speech: speech_output::build_postprocessor(options)?,
         })));
@@ -2356,6 +2362,12 @@ pub fn run_server() {
             std::process::exit(1);
         }
     };
+    if options.realtime_vad.is_some() && !matches!(backend.as_ref(), Backend::AudioChat(_)) {
+        eprintln!(
+            "--realtime-vad requires a Sophon Thinker with audio input and Tag speech output"
+        );
+        std::process::exit(2);
+    }
     let model_name = options
         .model
         .file_stem()
@@ -2404,9 +2416,18 @@ pub fn run_server() {
         Backend::Pjit(_) | Backend::Diffusion(_) => {
             router.route("/v1/images/generations", post(image_generation::generate))
         }
-        Backend::AudioChat(_) => router
-            .merge(api::routes())
-            .route("/v1/audio/speech", post(speech_output::handle)),
+        Backend::AudioChat(backend) => {
+            let router = router
+                .merge(api::routes())
+                .route("/v1/audio/speech", post(speech_output::handle));
+            if backend.realtime.is_some() {
+                router
+                    .route("/v1/realtime", get(realtime::handle))
+                    .route("/v1/duplex", get(realtime::handle))
+            } else {
+                router
+            }
+        }
         Backend::WeVisOne(_) => router.merge(api::routes()).route(
             "/v1/prediction",
             post(prediction::prediction).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),

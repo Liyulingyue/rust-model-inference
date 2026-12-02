@@ -1,0 +1,1507 @@
+use super::{audio_chat::AudioChatBackend, AppState, Backend};
+use crate::models::sophon_realtime::duplex::{
+    score_turn, Language, StreamingVad, TurnAudio, TurnProbabilities, VadConfig, INPUT_RATE,
+};
+use crate::models::sophon_realtime::SileroVadModel;
+use crate::ops::generation_runtime::{Flow, GenerationRequest, TokenSink};
+use crate::prompt::jinja::{render_tokens, ChatMessage};
+use axum::{
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        Query, State,
+    },
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::{
+    collections::VecDeque,
+    io::Cursor,
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc as prefix_channel, Arc,
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::mpsc;
+
+const OUTPUT_RATE: usize = 24_000;
+const MAX_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
+const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+pub(super) struct RealtimeBackend {
+    vad: Arc<SileroVadModel>,
+}
+
+impl RealtimeBackend {
+    pub(super) fn load(path: &Path, text: &super::TextBackend) -> Result<Self, String> {
+        if text.compiled_chat_template.as_ref().is_none() {
+            return Err("--realtime-vad requires --jinja and a compatible chat template".into());
+        }
+        text.runtime
+            .as_ref()
+            .ok_or("realtime requires a Thinker runtime")?
+            .lock()
+            .map_err(|error| error.to_string())?
+            .validate_audio_capability()?;
+        let source = crate::GGUFLoader::from_file(path).map_err(|error| error.to_string())?;
+        let vad = Arc::new(SileroVadModel::from_source(&source)?);
+        Ok(Self { vad })
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct RealtimeQuery {
+    model: Option<String>,
+    duplex: Option<String>,
+    resume: Option<String>,
+}
+
+pub(super) async fn handle(
+    State(state): State<AppState>,
+    Query(query): Query<RealtimeQuery>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if query.model.is_some_and(|model| model != state.model_name) {
+        return (StatusCode::NOT_FOUND, "unknown realtime model").into_response();
+    }
+    if query.resume.is_some() || matches!(query.duplex.as_deref(), Some("0" | "false" | "off")) {
+        return (
+            StatusCode::BAD_REQUEST,
+            "this endpoint opens a new duplex session",
+        )
+            .into_response();
+    }
+    let Backend::AudioChat(backend) = state.model.as_ref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(realtime) = &backend.realtime else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let vad = realtime.vad.clone();
+    ws.max_message_size(MAX_MESSAGE_BYTES)
+        .max_frame_size(MAX_MESSAGE_BYTES)
+        .on_upgrade(move |socket| run(socket, state, vad))
+}
+
+#[derive(Clone, Copy, Default)]
+enum Pcm {
+    #[default]
+    S16,
+    F32,
+}
+
+impl Pcm {
+    fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "pcm16" | "pcm_s16le" | "s16le" => Ok(Self::S16),
+            "pcm_f32le" => Ok(Self::F32),
+            _ => Err("realtime input requires pcm16 or pcm_f32le".into()),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::S16 => "pcm16",
+            Self::F32 => "pcm_f32le",
+        }
+    }
+
+    fn decode(self, audio: &str) -> Result<Vec<f32>, String> {
+        let bytes = STANDARD
+            .decode(audio)
+            .map_err(|_| "input audio must be base64 PCM")?;
+        let width = match self {
+            Self::S16 => 2,
+            Self::F32 => 4,
+        };
+        if bytes.is_empty() || bytes.len() % width != 0 || bytes.len() > INPUT_RATE * width {
+            return Err("append requires 1..=16000 complete mono PCM samples".into());
+        }
+        let samples: Vec<_> = bytes
+            .chunks_exact(width)
+            .map(|sample| match self {
+                Self::S16 => f32::from(i16::from_le_bytes(sample.try_into().unwrap())) / 32768.0,
+                Self::F32 => f32::from_le_bytes(sample.try_into().unwrap()),
+            })
+            .collect();
+        if samples.iter().any(|sample| !(-1.0..=1.0).contains(sample)) {
+            return Err("input PCM samples must be finite and in [-1,1]".into());
+        }
+        Ok(samples)
+    }
+}
+
+#[derive(Clone)]
+struct Settings {
+    language: Language,
+    instructions: Option<String>,
+    voice: Option<String>,
+    input: Pcm,
+    max_tokens: usize,
+    temperature: f32,
+    vad: Option<VadConfig>,
+    auto_response: bool,
+    interrupt_on_speech: bool,
+    commit_on_done: bool,
+    fallback_ms: usize,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            language: Language::Chinese,
+            instructions: None,
+            voice: None,
+            input: Pcm::S16,
+            max_tokens: 120,
+            temperature: 0.0,
+            vad: Some(VadConfig::default()),
+            auto_response: true,
+            interrupt_on_speech: true,
+            commit_on_done: true,
+            fallback_ms: 2000,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ServerVad {
+    #[serde(rename = "type")]
+    kind: String,
+    threshold: Option<f32>,
+    prefix_padding_ms: Option<usize>,
+    silence_duration_ms: Option<usize>,
+    create_response: Option<bool>,
+    interrupt_response: Option<bool>,
+}
+
+#[derive(Default, Deserialize)]
+struct ExtraSettings {
+    language: Option<String>,
+    turn_fallback_s: Option<f32>,
+    auto_response: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct SettingsUpdate {
+    model: Option<String>,
+    instructions: Option<String>,
+    voice: Option<String>,
+    input_audio_format: Option<String>,
+    output_audio_format: Option<String>,
+    #[serde(alias = "max_tokens")]
+    max_output_tokens: Option<Value>,
+    temperature: Option<f32>,
+    #[serde(alias = "modalities")]
+    output_modalities: Option<Vec<String>>,
+    overlap_policy: Option<String>,
+    playback_commit_policy: Option<String>,
+    extra_body: Option<ExtraSettings>,
+}
+
+impl Settings {
+    fn update(&mut self, value: &Value, model: &str) -> Result<(), String> {
+        let update: SettingsUpdate = serde_json::from_value(value.clone())
+            .map_err(|error| format!("invalid session options: {error}"))?;
+        if update.model.is_some_and(|requested| requested != model) {
+            return Err("unknown realtime model".into());
+        }
+        if let Some(instructions) = update.instructions {
+            if instructions.len() > 16_384 {
+                return Err("instructions exceed 16384 bytes".into());
+            }
+            self.instructions = Some(instructions);
+        }
+        if let Some(voice) = update.voice {
+            self.voice = Some(voice);
+        }
+        if let Some(format) = update.input_audio_format {
+            self.input = Pcm::parse(&format)?;
+        }
+        if update
+            .output_audio_format
+            .as_deref()
+            .is_some_and(|format| format != "pcm16")
+        {
+            return Err("realtime output requires 24 kHz pcm16".into());
+        }
+        if let Some(input) = value.pointer("/audio/input/format") {
+            if input.get("type").and_then(Value::as_str) != Some("audio/pcm")
+                || input.get("rate").and_then(Value::as_u64) != Some(INPUT_RATE as u64)
+            {
+                return Err("realtime input requires 16 kHz audio/pcm".into());
+            }
+            self.input = Pcm::S16;
+        }
+        if let Some(output) = value.pointer("/audio/output/format") {
+            if output.get("type").and_then(Value::as_str) != Some("audio/pcm")
+                || output.get("rate").and_then(Value::as_u64) != Some(OUTPUT_RATE as u64)
+            {
+                return Err("realtime output requires 24 kHz audio/pcm".into());
+            }
+        }
+        if update.output_modalities.is_some_and(|values| {
+            !values.iter().any(|mode| mode == "audio")
+                || values.iter().any(|mode| mode != "audio" && mode != "text")
+        }) {
+            return Err("Sophon realtime requires audio output".into());
+        }
+        if let Some(tokens) = update.max_output_tokens {
+            self.max_tokens = tokens
+                .as_u64()
+                .filter(|tokens| (1..=120).contains(tokens))
+                .map(|tokens| tokens as usize)
+                .or_else(|| (tokens.as_str() == Some("inf")).then_some(120))
+                .ok_or("max_output_tokens must be 1..=120 or \"inf\"")?;
+        }
+        if let Some(temperature) = update.temperature {
+            if !(0.0..=2.0).contains(&temperature) {
+                return Err("temperature must be finite and in [0,2]".into());
+            }
+            self.temperature = temperature;
+        }
+        if let Some(config) = value
+            .pointer("/audio/input/turn_detection")
+            .or_else(|| value.get("turn_detection"))
+        {
+            self.vad = if config.is_null() {
+                None
+            } else {
+                let update: ServerVad = serde_json::from_value(config.clone())
+                    .map_err(|error| format!("invalid turn_detection: {error}"))?;
+                let mut config = VadConfig::default();
+                config.threshold = update.threshold.unwrap_or(config.threshold);
+                config.prefix_padding_ms =
+                    update.prefix_padding_ms.unwrap_or(config.prefix_padding_ms);
+                config.silence_duration_ms = update
+                    .silence_duration_ms
+                    .unwrap_or(config.silence_duration_ms);
+                if update.kind != "server_vad"
+                    || !(0.0..=1.0).contains(&config.threshold)
+                    || config.prefix_padding_ms > 2000
+                    || config.silence_duration_ms > 5000
+                {
+                    return Err("invalid server_vad threshold or timing".into());
+                }
+                self.auto_response = update.create_response.unwrap_or(self.auto_response);
+                self.interrupt_on_speech = update
+                    .interrupt_response
+                    .unwrap_or(self.interrupt_on_speech);
+                Some(config)
+            };
+        }
+        if let Some(policy) = update.overlap_policy.as_deref() {
+            self.interrupt_on_speech = match policy {
+                "barge_in_on_speech" => true,
+                "listen_only" => false,
+                _ => return Err("overlap_policy must be barge_in_on_speech or listen_only".into()),
+            };
+        }
+        if let Some(policy) = update.playback_commit_policy.as_deref() {
+            self.commit_on_done = match policy {
+                "commit_all_on_done" => true,
+                "ack_only" => false,
+                _ => return Err("invalid playback_commit_policy".into()),
+            };
+        }
+        if let Some(extra) = update.extra_body {
+            if let Some(language) = extra.language.as_deref() {
+                self.language = match language.split(|c| c == '-' || c == '_').next() {
+                    Some("zh") => Language::Chinese,
+                    Some("en") => Language::English,
+                    _ => return Err("Sophon realtime language must be zh or en".into()),
+                };
+            }
+            if let Some(seconds) = extra.turn_fallback_s {
+                if !(0.2..=10.0).contains(&seconds) {
+                    return Err("turn_fallback_s must be in [0.2,10]".into());
+                }
+                self.fallback_ms = (seconds * 1000.0).round() as usize;
+            }
+            self.auto_response = extra.auto_response.unwrap_or(self.auto_response);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type")]
+enum ClientEvent {
+    #[serde(rename = "session.update")]
+    Configure { session: Value },
+    #[serde(rename = "session.heartbeat")]
+    Heartbeat,
+    #[serde(rename = "session.event_ack")]
+    EventAck,
+    #[serde(rename = "session.close", alias = "close_session", alias = "close")]
+    Close,
+    #[serde(rename = "input_audio_buffer.append")]
+    Append {
+        #[serde(default)]
+        audio: String,
+        #[serde(alias = "input_audio_format")]
+        format: Option<String>,
+        sample_rate_hz: Option<usize>,
+        #[serde(default)]
+        video_frames: Vec<String>,
+    },
+    #[serde(rename = "input_audio_buffer.commit", alias = "input.commit")]
+    Commit {
+        response_create: Option<bool>,
+        is_speech: Option<bool>,
+    },
+    #[serde(rename = "input_audio_buffer.clear", alias = "input.cancel")]
+    ClearInput,
+    #[serde(rename = "response.create")]
+    CreateResponse,
+    #[serde(rename = "response.cancel")]
+    Cancel { response_id: Option<String> },
+    #[serde(rename = "barge_in")]
+    BargeIn,
+    #[serde(rename = "turn.signal")]
+    TurnSignal { event: String },
+    #[serde(rename = "output_audio_buffer.clear")]
+    ClearOutput,
+    #[serde(rename = "playback.ack", alias = "audio.playback_ack")]
+    PlaybackAck {
+        response_id: Option<String>,
+        item_id: Option<String>,
+        played_ms: usize,
+        committed_ms: Option<usize>,
+        #[serde(default)]
+        truncate: bool,
+    },
+    #[serde(rename = "conversation.item.truncate")]
+    Truncate {
+        item_id: String,
+        content_index: usize,
+        audio_end_ms: usize,
+    },
+}
+
+fn camera_frame(encoded: &str) -> Result<Vec<u8>, String> {
+    let bytes = STANDARD
+        .decode(encoded)
+        .map_err(|_| "invalid camera image base64")?;
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("read camera image: {e}"))?;
+    if !matches!(
+        reader.format(),
+        Some(image::ImageFormat::Png | image::ImageFormat::Jpeg)
+    ) {
+        return Err("camera frame must be PNG or JPEG".into());
+    }
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(64 << 20);
+    reader.limits(limits);
+    let image = reader
+        .decode()
+        .map_err(|e| format!("decode camera image: {e}"))?;
+    let mut output = Cursor::new(Vec::new());
+    image
+        .thumbnail(448, 448)
+        .write_to(&mut output, image::ImageFormat::Png)
+        .map_err(|e| format!("resize camera image: {e}"))?;
+    Ok(output.into_inner())
+}
+
+#[derive(Default)]
+struct Playback {
+    text: String,
+    transcript: String,
+    audio: Vec<f32>,
+    first_send: Option<Instant>,
+    sent: usize,
+    played: Option<usize>,
+    committed: usize,
+    cutoff: Option<usize>,
+    done: bool,
+}
+
+impl Playback {
+    fn ledger(&self) -> Value {
+        json!({
+            "generated_ms": self.sent / 24,
+            "sent_ms": self.sent / 24,
+            "played_ms": self.played.unwrap_or(0) / 24,
+            "committed_ms": self.committed / 24,
+        })
+    }
+
+    fn truncate(&mut self, samples: usize) {
+        self.cutoff = Some(samples);
+        self.committed = self.committed.min(samples);
+        self.audio.truncate(samples);
+    }
+
+    fn heard_text(&self) -> String {
+        if self.sent == 0 || self.committed == 0 {
+            return String::new();
+        }
+        let count = self.text.chars().count() * self.committed / self.sent;
+        let mut text: String = self.text.chars().take(count).collect();
+        if count < self.text.chars().count() {
+            if let Some(boundary) = text.rfind(' ') {
+                if text.ends_with(|c: char| c.is_ascii_alphanumeric()) {
+                    text.truncate(boundary + 1);
+                }
+            }
+        }
+        text
+    }
+
+    fn played_now(&self) -> usize {
+        self.played
+            .unwrap_or_else(|| {
+                self.first_send.map_or(0, |start| {
+                    let time = start.elapsed().saturating_sub(Duration::from_millis(250));
+                    (time.as_secs_f64() * OUTPUT_RATE as f64) as usize
+                })
+            })
+            .min(self.sent)
+    }
+}
+
+struct Turn {
+    number: u64,
+    audio: Arc<Vec<f32>>,
+    image: Option<Arc<Vec<u8>>>,
+    playback: Option<Playback>,
+}
+
+struct ReplyJob {
+    number: u64,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for ReplyJob {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
+struct Session {
+    id: String,
+    settings: Settings,
+    vad: StreamingVad,
+    audio: TurnAudio,
+    manual: Vec<f32>,
+    camera: Option<(Arc<Vec<u8>>, Instant)>,
+    samples: usize,
+    sequence: u64,
+    epoch: u64,
+    turn: u64,
+    history: VecDeque<Turn>,
+    queued: Option<u64>,
+    reply: Option<ReplyJob>,
+    check_inflight: bool,
+    dropped: Arc<AtomicBool>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.dropped.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Session {
+    fn new(vad: Arc<SileroVadModel>) -> Self {
+        Self {
+            id: format!("duplex-{:032x}", rand::random::<u128>()),
+            settings: Settings::default(),
+            vad: StreamingVad::new(vad.new_session()),
+            audio: TurnAudio::default(),
+            manual: Vec::new(),
+            camera: None,
+            samples: 0,
+            sequence: 0,
+            epoch: 0,
+            turn: 0,
+            history: VecDeque::new(),
+            queued: None,
+            reply: None,
+            check_inflight: false,
+            dropped: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn user_id(&self, turn: u64) -> String {
+        format!("item_{}_user_{turn}", self.id)
+    }
+
+    fn response_id(&self, turn: u64) -> String {
+        format!("resp_{}_{turn}", self.id)
+    }
+
+    fn assistant_id(&self, turn: u64) -> String {
+        format!("item_{}", self.response_id(turn))
+    }
+
+    fn describe(&self, state: &AppState) -> Value {
+        json!({
+            "object": "realtime.session", "type": "realtime", "id": self.id,
+            "model": state.model_name, "state": "open", "epoch": self.epoch, "turn_id": self.turn,
+            "active_response_id": self.reply.as_ref()
+                .filter(|job| !job.cancelled.load(Ordering::Relaxed))
+                .map(|job| self.response_id(job.number)),
+            "modalities": ["audio", "text"], "input_audio_format": self.settings.input.name(),
+            "voice": self.settings.voice.as_deref().or_else(|| match state.model.as_ref() {
+                Backend::AudioChat(backend) => Some(backend.speech.default_voice()),
+                _ => None,
+            }),
+            "output_audio_format": "pcm16", "temperature": self.settings.temperature,
+            "max_output_tokens": self.settings.max_tokens, "input_audio_sample_rate_hz": INPUT_RATE,
+            "overlap_policy": if self.settings.interrupt_on_speech { "barge_in_on_speech" } else { "listen_only" },
+            "capabilities": {
+                "implementation_level": "model_native_duplex",
+                "supports_barge_in": true, "supports_input_append": true,
+                "supports_independent_io_streams": true, "supports_audio_truncate": true,
+                "supports_model_native_turn_policy": true, "supports_session_resume": false,
+                "supports_image_input": supports_camera(state),
+                "chunk_period_ms": 100,
+            },
+        })
+    }
+
+    fn handle(&mut self, event: ClientEvent, state: &AppState) -> Result<Vec<Value>, String> {
+        let mut events = Vec::new();
+        match event {
+            ClientEvent::Configure { session } => {
+                let mut updated = self.settings.clone();
+                updated.update(&session, &state.model_name)?;
+                if updated.voice.as_ref().is_some_and(|voice| {
+                    !matches!(state.model.as_ref(), Backend::AudioChat(backend) if backend.speech.supports_voice(voice))
+                }) {
+                    return Err("unknown packaged Sophon voice".into());
+                }
+                if updated.vad.is_some() != self.settings.vad.is_some() {
+                    if !self.audio.utterance.is_empty() || !self.manual.is_empty() {
+                        return Err(
+                            "commit or clear the input before changing turn_detection".into()
+                        );
+                    }
+                    self.clear_input();
+                }
+                self.settings = updated;
+                events.push(json!({"type":"session.updated","session":self.describe(state)}));
+            }
+            ClientEvent::Heartbeat => events.push(json!({"type":"session.heartbeat_ack"})),
+            ClientEvent::Close => {
+                events.push(json!({"type":"session.closed","reason":"client_close"}))
+            }
+            ClientEvent::EventAck => {}
+            ClientEvent::Append {
+                audio,
+                format,
+                sample_rate_hz,
+                video_frames,
+            } => {
+                if sample_rate_hz.is_some_and(|rate| rate != INPUT_RATE) {
+                    return Err("realtime input requires 16 kHz audio".into());
+                }
+                let frame = if let Some(frame) = video_frames.first() {
+                    if !supports_camera(state) || video_frames.len() != 1 {
+                        return Err("one camera frame requires the vision projector".into());
+                    }
+                    Some(camera_frame(frame)?)
+                } else {
+                    None
+                };
+                let format = format
+                    .as_deref()
+                    .map(Pcm::parse)
+                    .transpose()?
+                    .unwrap_or(self.settings.input);
+                let samples = if audio.is_empty() && frame.is_some() {
+                    Vec::new()
+                } else {
+                    format.decode(&audio)?
+                };
+                if let Some(config) = self.settings.vad {
+                    self.audio.append(&samples)?;
+                    let vad = self.vad.append(&samples, config)?;
+                    let item = self.user_id(self.turn + 1);
+                    if let Some(ms) = vad.start_ms {
+                        events.push(json!({"type":"input_audio_buffer.speech_started","audio_start_ms":ms,"item_id":item}));
+                        let overlap_index = events.len();
+                        if self.settings.interrupt_on_speech
+                            && self.interrupt("barge_in", &mut events)
+                        {
+                            events.insert(overlap_index, json!({"type":"overlap.decision","policy":"barge_in_on_speech","action":"barge_in","reason":"server_vad_utterance_active"}));
+                        }
+                    }
+                    if let Some(ms) = vad.end_ms {
+                        events.push(json!({"type":"input_audio_buffer.speech_stopped","audio_end_ms":ms,"item_id":item}));
+                    }
+                } else {
+                    if self.manual.len() + samples.len()
+                        > crate::models::sophon_realtime::duplex::MAX_TURN_SAMPLES
+                    {
+                        return Err("input audio exceeds the 60-second turn limit".into());
+                    }
+                    self.manual.extend_from_slice(&samples);
+                }
+                self.samples += samples.len();
+                if let Some(frame) = frame {
+                    self.camera = Some((Arc::new(frame), Instant::now()));
+                }
+            }
+            ClientEvent::Commit {
+                response_create,
+                is_speech,
+            } => {
+                if is_speech == Some(false) {
+                    self.clear_input();
+                    events.push(
+                        json!({"type":"response.listen","metadata":{"reason":"client_silence"}}),
+                    );
+                } else {
+                    self.commit(response_create.unwrap_or(true), &mut events)?;
+                }
+            }
+            ClientEvent::ClearInput => {
+                self.clear_input();
+                events.push(json!({"type":"input_audio_buffer.cleared"}));
+            }
+            ClientEvent::CreateResponse => {
+                let turn = self
+                    .history
+                    .back()
+                    .filter(|turn| turn.playback.is_none())
+                    .ok_or("response.create requires committed input without a reply")?;
+                self.queued = Some(turn.number);
+            }
+            ClientEvent::Cancel { response_id } => {
+                let running = self
+                    .reply
+                    .as_ref()
+                    .filter(|job| !job.cancelled.load(Ordering::Relaxed));
+                if !running.is_some_and(|job| {
+                    response_id
+                        .as_ref()
+                        .is_none_or(|id| *id == self.response_id(job.number))
+                }) {
+                    return Err("response.cancel does not refer to the active response".into());
+                }
+                self.interrupt("client_cancelled", &mut events);
+            }
+            ClientEvent::BargeIn => {
+                self.interrupt("barge_in", &mut events);
+            }
+            ClientEvent::TurnSignal { event } => {
+                if event != "barge_in" {
+                    return Err("turn.signal requires event=barge_in".into());
+                }
+                self.interrupt("barge_in", &mut events);
+            }
+            ClientEvent::ClearOutput => {
+                self.interrupt("output_audio_buffer_cleared", &mut events);
+                events.push(json!({"type":"output_audio_buffer.cleared"}));
+            }
+            ClientEvent::PlaybackAck {
+                response_id,
+                item_id,
+                played_ms,
+                committed_ms,
+                truncate,
+            } => {
+                let number = self.playback_number(response_id.as_deref(), item_id.as_deref())?;
+                let playback = self.playback_mut(number).ok_or("unknown playback item")?;
+                let played = played_ms
+                    .checked_mul(24)
+                    .ok_or("playback timestamp overflow")?;
+                let committed = committed_ms
+                    .unwrap_or(played_ms)
+                    .checked_mul(24)
+                    .ok_or("playback timestamp overflow")?;
+                if committed > played
+                    || played > playback.cutoff.unwrap_or(playback.sent)
+                    || playback
+                        .played
+                        .is_some_and(|current| played < current && !truncate)
+                {
+                    return Err(
+                        "playback acknowledgement is outside the sent audio timeline".into(),
+                    );
+                }
+                playback.played = Some(played);
+                playback.committed = if truncate {
+                    committed
+                } else {
+                    playback.committed.max(committed)
+                };
+                if truncate {
+                    playback.truncate(committed);
+                }
+                let ledger = playback.ledger();
+                if truncate && self.is_active(number) {
+                    self.interrupt("audio_truncated", &mut events);
+                }
+                events.push(json!({"type":"playback.acknowledged","event":{
+                    "response_id":self.response_id(number),"item_id":self.assistant_id(number),
+                    "played_ms":played_ms, "committed_ms":ledger["committed_ms"],"truncate":truncate,"playback":ledger
+                }}));
+            }
+            ClientEvent::Truncate {
+                item_id,
+                content_index,
+                audio_end_ms,
+            } => {
+                let number = self.playback_number(None, Some(&item_id))?;
+                let samples = audio_end_ms
+                    .checked_mul(24)
+                    .ok_or("playback timestamp overflow")?;
+                let playback = self.playback_mut(number).ok_or("unknown playback item")?;
+                if content_index != 0 || samples > playback.cutoff.unwrap_or(playback.sent) {
+                    return Err("invalid assistant audio truncation range".into());
+                }
+                playback.played = Some(samples);
+                playback.committed = samples;
+                playback.truncate(samples);
+                if self.is_active(number) {
+                    self.interrupt("audio_truncated", &mut events);
+                }
+                events.push(
+                    json!({"type":"conversation.item.truncated","item_id":item_id,
+                    "content_index":content_index,"audio_end_ms":audio_end_ms}),
+                );
+            }
+        }
+        Ok(events)
+    }
+
+    fn clear_input(&mut self) {
+        self.audio.clear();
+        self.manual.clear();
+        self.vad.reset(self.samples / 16);
+    }
+
+    fn commit(&mut self, create: bool, events: &mut Vec<Value>) -> Result<(), String> {
+        if self.queued.is_some()
+            || self
+                .history
+                .back()
+                .is_some_and(|turn| turn.playback.is_none())
+        {
+            return Err("a committed turn is waiting for its response".into());
+        }
+        if self.settings.vad.is_some() && self.audio.utterance.is_empty() {
+            return Err("commit requires buffered speech".into());
+        }
+        let audio = if self.settings.vad.is_some() {
+            self.audio.take()
+        } else {
+            std::mem::take(&mut self.manual)
+        };
+        if audio.is_empty() {
+            return Err("commit requires buffered speech".into());
+        }
+        self.vad.reset(self.samples / 16);
+        let previous = self.history.back().map(|turn| {
+            if turn.playback.is_some() {
+                self.assistant_id(turn.number)
+            } else {
+                self.user_id(turn.number)
+            }
+        });
+        self.turn += 1;
+        let item_id = self.user_id(self.turn);
+        let item = json!({"id":item_id,"object":"realtime.item","type":"message","role":"user",
+            "status":"completed","content":[{"type":"input_audio"}]});
+        events.push(
+            json!({"type":"conversation.item.added","item":item,"previous_item_id":previous}),
+        );
+        events.push(
+            json!({"type":"conversation.item.created","item":item,"previous_item_id":previous}),
+        );
+        events.push(json!({"type":"input_audio_buffer.committed","item_id":item_id,
+            "previous_item_id":previous,"event":{"type":"input.committed","turn_id":self.turn,"epoch":self.epoch}}));
+        self.history.push_back(Turn {
+            number: self.turn,
+            audio: Arc::new(audio),
+            image: self
+                .camera
+                .as_ref()
+                .filter(|(_, time)| time.elapsed() < Duration::from_secs(3))
+                .map(|(frame, _)| frame.clone()),
+            playback: None,
+        });
+        while self.history.len() > 8
+            || (self.history.len() > 1
+                && self
+                    .history
+                    .iter()
+                    .map(|turn| turn.audio.len())
+                    .sum::<usize>()
+                    > INPUT_RATE * 120)
+        {
+            self.history.pop_front();
+        }
+        self.queued = create.then_some(self.turn);
+        Ok(())
+    }
+
+    fn playback_number(&self, response: Option<&str>, item: Option<&str>) -> Result<u64, String> {
+        if response.is_none() && item.is_none() {
+            return Err("provide response_id or item_id".into());
+        }
+        self.history
+            .iter()
+            .find(|turn| {
+                turn.playback.is_some()
+                    && response.is_none_or(|id| id == self.response_id(turn.number))
+                    && item.is_none_or(|id| id == self.assistant_id(turn.number))
+            })
+            .map(|turn| turn.number)
+            .ok_or_else(|| "unknown playback item".into())
+    }
+
+    fn playback_mut(&mut self, number: u64) -> Option<&mut Playback> {
+        self.history
+            .iter_mut()
+            .find(|turn| turn.number == number)?
+            .playback
+            .as_mut()
+    }
+
+    fn is_active(&self, number: u64) -> bool {
+        self.reply
+            .as_ref()
+            .is_some_and(|job| job.number == number && !job.cancelled.load(Ordering::Relaxed))
+    }
+
+    fn interrupt(&mut self, reason: &str, events: &mut Vec<Value>) -> bool {
+        let active = self
+            .reply
+            .as_ref()
+            .filter(|job| !job.cancelled.load(Ordering::Relaxed))
+            .map(|job| {
+                job.cancelled.store(true, Ordering::Relaxed);
+                job.number
+            });
+        let number = active.or_else(|| {
+            self.history
+                .iter()
+                .rev()
+                .find(|turn| {
+                    turn.playback.as_ref().is_some_and(|p| {
+                        !p.audio.is_empty() && p.cutoff.is_none() && p.played_now() < p.sent
+                    })
+                })
+                .map(|turn| turn.number)
+        });
+        let Some(number) = number else { return false };
+        if let Some(playback) = self.playback_mut(number) {
+            let played = playback.cutoff.unwrap_or_else(|| playback.played_now());
+            playback.played = Some(played);
+            playback.committed = played;
+            playback.truncate(played);
+        }
+        self.epoch += 1;
+        if reason != "output_audio_buffer_cleared" {
+            events.push(json!({"type":"output_audio_buffer.cleared",
+                "response_id":self.response_id(number),"item_id":self.assistant_id(number)}));
+        }
+        if active.is_some() {
+            self.finish(number, "cancelled", Some(reason), events);
+        }
+        true
+    }
+
+    fn finish(&mut self, number: u64, status: &str, reason: Option<&str>, events: &mut Vec<Value>) {
+        let commit_on_done = self.settings.commit_on_done;
+        let Some(playback) = self.playback_mut(number) else {
+            return;
+        };
+        if playback.done {
+            return;
+        }
+        playback.done = true;
+        if status == "completed" && commit_on_done && playback.cutoff.is_none() {
+            playback.committed = playback.sent;
+        }
+        let text = if status == "completed" {
+            playback.text.clone()
+        } else {
+            playback.heard_text()
+        };
+        let response = self.response_id(number);
+        let item = self.assistant_id(number);
+        events.push(
+            json!({"type":"response.output_audio.done","item_id":item,"response_id":response,
+            "output_index":0,"content_index":0}),
+        );
+        events.push(json!({"type":"response.output_audio_transcript.done","item_id":item,"response_id":response,
+            "output_index":0,"content_index":0,"transcript":text}));
+        events.push(
+            json!({"type":"response.content_part.done","item_id":item,"response_id":response,
+            "output_index":0,"content_index":0,"part":{"type":"output_audio","transcript":text}}),
+        );
+        events.push(
+            json!({"type":"response.output_item.done","response_id":response,"output_index":0,
+            "item":{"id":item,"type":"message","role":"assistant","status":status,
+                "content":[{"type":"output_audio","transcript":text}]}}),
+        );
+        events.push(json!({"type":"response.done","response_id":response,
+            "response":{"id":response,"object":"realtime.response","status": status,
+            "status_details":reason.map(|reason|json!({"type":status,"reason":reason}))}}));
+        events.push(json!({"type":"rate_limits.updated","rate_limits":[]}));
+    }
+}
+
+enum Update {
+    Check {
+        revision: u64,
+        threshold: f32,
+        result: Result<TurnProbabilities, String>,
+    },
+    Text {
+        turn: u64,
+        text: String,
+    },
+    Audio {
+        turn: u64,
+        samples: Vec<f32>,
+    },
+    Done {
+        turn: u64,
+        result: Result<String, String>,
+    },
+}
+
+impl Session {
+    fn drive(&mut self, state: &AppState, sender: &mpsc::Sender<Update>, events: &mut Vec<Value>) {
+        if self.reply.is_some() {
+            return;
+        }
+        if self.queued.is_none()
+            && self.settings.vad.is_some()
+            && self.settings.auto_response
+            && self.audio.fallback(self.settings.fallback_ms)
+        {
+            let _ = self.commit(true, events);
+        }
+        if self.check_inflight {
+            return;
+        }
+        if let Some(number) = self.queued.take() {
+            self.start_reply(number, state, sender, events);
+        } else if self.settings.vad.is_some() && self.settings.auto_response {
+            if let Some((revision, threshold)) = self.audio.next_check() {
+                self.check_inflight = true;
+                let state = state.clone();
+                let sender = sender.clone();
+                let dropped = self.dropped.clone();
+                let language = self.settings.language;
+                let said = self
+                    .history
+                    .back()
+                    .and_then(|turn| turn.playback.as_ref())
+                    .map(Playback::heard_text)
+                    .unwrap_or_default();
+                let audio = self.audio.utterance.clone();
+                tokio::spawn(async move {
+                    let result = inference(&state, dropped, move |backend| {
+                        let text = &backend.text;
+                        let template = text
+                            .compiled_chat_template
+                            .as_ref()
+                            .as_ref()
+                            .ok_or("Sophon realtime needs a chat template")?;
+                        let mut runtime = text
+                            .runtime
+                            .as_ref()
+                            .ok_or("missing audio runtime")?
+                            .lock()
+                            .map_err(|error| error.to_string())?;
+                        score_turn(
+                            runtime.as_mut(),
+                            text.tokenizer.as_ref(),
+                            template,
+                            language,
+                            &said,
+                            &audio,
+                        )
+                    })
+                    .await;
+                    let _ = sender
+                        .send(Update::Check {
+                            revision,
+                            threshold,
+                            result,
+                        })
+                        .await;
+                });
+            }
+        }
+    }
+
+    fn start_reply(
+        &mut self,
+        number: u64,
+        state: &AppState,
+        sender: &mpsc::Sender<Update>,
+        events: &mut Vec<Value>,
+    ) {
+        let Some(turn) = self.history.back_mut().filter(|turn| turn.number == number) else {
+            return;
+        };
+        turn.playback = Some(Playback::default());
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.reply = Some(ReplyJob {
+            number,
+            cancelled: cancelled.clone(),
+        });
+        let response_id = self.response_id(number);
+        let item_id = self.assistant_id(number);
+        events.push(json!({"type":"response.created","response_id":response_id,
+            "response":{"id":response_id,"object":"realtime.response","status":"in_progress","output":[]}}));
+        events.push(json!({"type":"response.output_item.added","response_id":response_id,"output_index":0,
+            "item":{"id":item_id,"type":"message","role":"assistant","status":"in_progress","content":[]}}));
+        events.push(
+            json!({"type":"response.content_part.added","response_id":response_id,
+            "item_id":item_id,"output_index":0,"content_index":0,"part":{"type":"output_audio"}}),
+        );
+        let state = state.clone();
+        let sender = sender.clone();
+        let settings = self.settings.clone();
+        let history: Vec<_> = self
+            .history
+            .iter()
+            .map(|turn| {
+                let heard = turn.playback.as_ref().and_then(|playback| {
+                    let audio = playback.audio.get(..playback.committed)?;
+                    (audio.len() > OUTPUT_RATE / 10).then(|| resample_history(audio))
+                });
+                let said = turn
+                    .playback
+                    .as_ref()
+                    .map(Playback::heard_text)
+                    .unwrap_or_default();
+                (turn.audio.clone(), turn.image.clone(), heard, said)
+            })
+            .collect();
+        tokio::spawn(async move {
+            let updates = sender.clone();
+            let result = inference(&state, cancelled.clone(), move |backend| {
+                synthesize_reply(backend, number, &settings, history, &updates, &cancelled)
+            })
+            .await;
+            let _ = sender
+                .send(Update::Done {
+                    turn: number,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    fn update(&mut self, update: Update) -> Vec<Value> {
+        let mut events = Vec::new();
+        match update {
+            Update::Check {
+                revision,
+                threshold,
+                result,
+            } => {
+                self.check_inflight = false;
+                if self.audio.complete_check(revision)
+                    && self.settings.vad.is_some()
+                    && self.settings.auto_response
+                {
+                    match result {
+                        Ok(score) if score.finished >= threshold => {
+                            let _ = self.commit(true, &mut events);
+                        }
+                        Ok(score) => events.push(json!({"type":"response.listen","metadata":{
+                            "finished_probability":score.finished,"backchannel_probability":score.backchannel,
+                            "threshold":threshold,"reason":"turn_check"
+                        }})),
+                        Err(error) => {
+                            log::warn!("Sophon realtime turn check failed: {error}");
+                            events.push(json!({"type":"response.listen","metadata":{"reason":"turn_check_failed"}}));
+                        }
+                    }
+                }
+            }
+            Update::Text { turn, text } => {
+                if let Some(playback) = self.playback_mut(turn).filter(|p| !p.done) {
+                    playback.text = text;
+                }
+            }
+            Update::Audio { turn, samples } => {
+                let response_id = self.response_id(turn);
+                let item_id = self.assistant_id(turn);
+                if let Some(playback) = self.playback_mut(turn).filter(|p| !p.done) {
+                    let pcm = match super::speech_output::pcm16_bytes(&samples) {
+                        Ok(pcm) => pcm,
+                        Err(error) => {
+                            self.finish(turn, "failed", Some(&error), &mut events);
+                            return events;
+                        }
+                    };
+                    if playback.first_send.is_none() {
+                        playback.first_send = Some(Instant::now());
+                        events.push(json!({"type":"response.speak","response_id":response_id,"item_id":item_id}));
+                    }
+                    playback.sent += samples.len();
+                    playback.audio.extend_from_slice(&samples);
+                    events.push(json!({"type":"response.output_audio.delta","response_id":response_id,
+                        "item_id":item_id,"output_index":0,"content_index":0,
+                        "delta":STANDARD.encode(pcm),"format":"pcm16","sample_rate_hz":OUTPUT_RATE,"channels":1,
+                        "metadata":{"model_speak":true,"audio_duration_ms":samples.len()/24,
+                            "playback":playback.ledger()}}));
+                    Self::transcript_delta(playback, response_id, item_id, &mut events);
+                }
+            }
+            Update::Done { turn, result } => {
+                if self.reply.as_ref().is_some_and(|job| job.number == turn) {
+                    self.reply.take();
+                    let response_id = self.response_id(turn);
+                    let item_id = self.assistant_id(turn);
+                    if let Some(playback) = self.playback_mut(turn).filter(|p| !p.done) {
+                        match result {
+                            Ok(text) => {
+                                playback.text = text;
+                                Self::transcript_delta(playback, response_id, item_id, &mut events);
+                                self.finish(turn, "completed", None, &mut events);
+                            }
+                            Err(error) => self.finish(turn, "failed", Some(&error), &mut events),
+                        }
+                    }
+                }
+            }
+        }
+        events
+    }
+
+    fn transcript_delta(
+        playback: &mut Playback,
+        response_id: String,
+        item_id: String,
+        events: &mut Vec<Value>,
+    ) {
+        if let Some(delta) = playback
+            .text
+            .strip_prefix(&playback.transcript)
+            .filter(|delta| !delta.is_empty())
+        {
+            events.push(
+                json!({"type":"response.output_audio_transcript.delta","response_id":response_id,
+                "item_id":item_id,"output_index":0,"content_index":0,"delta":delta}),
+            );
+            playback.transcript.clone_from(&playback.text);
+        }
+    }
+}
+
+async fn inference<T: Send + 'static>(
+    state: &AppState,
+    cancelled: Arc<AtomicBool>,
+    work: impl FnOnce(&AudioChatBackend) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let permit = state
+        .generation_slot
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|error| error.to_string())?;
+    let model = state.model.clone();
+    super::compute_task(state.compute, move || {
+        let _permit = permit;
+        if cancelled.load(Ordering::Relaxed) {
+            return Err("realtime inference cancelled".into());
+        }
+        let Backend::AudioChat(backend) = model.as_ref() else {
+            return Err("missing realtime backend".into());
+        };
+        work(backend)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+struct ThinkerSink<'a> {
+    turn: u64,
+    text: String,
+    prefixes: prefix_channel::SyncSender<(String, bool)>,
+    sender: &'a mpsc::Sender<Update>,
+    cancelled: &'a dyn Fn() -> bool,
+}
+
+impl TokenSink for ThinkerSink<'_> {
+    fn push_text(&mut self, piece: &str) -> Flow {
+        if (self.cancelled)() {
+            return Flow::Stop;
+        }
+        self.text.push_str(piece);
+        let _ = self.prefixes.try_send((self.text.clone(), false));
+        let text = crate::models::sophon_realtime::speech::display_text(&self.text, false);
+        let _ = self.sender.try_send(Update::Text {
+            turn: self.turn,
+            text,
+        });
+        Flow::Continue
+    }
+}
+
+type Conversation = Vec<(
+    Arc<Vec<f32>>,
+    Option<Arc<Vec<u8>>>,
+    Option<Vec<f32>>,
+    String,
+)>;
+
+fn synthesize_reply(
+    backend: &AudioChatBackend,
+    turn: u64,
+    settings: &Settings,
+    history: Conversation,
+    sender: &mpsc::Sender<Update>,
+    cancelled: &AtomicBool,
+) -> Result<String, String> {
+    let text = &backend.text;
+    let template = text
+        .compiled_chat_template
+        .as_ref()
+        .as_ref()
+        .ok_or("Sophon realtime needs a chat template")?;
+    let camera = history
+        .last()
+        .is_some_and(|(_, image, _, _)| image.is_some());
+    let mut instructions = settings
+        .instructions
+        .as_deref()
+        .unwrap_or(settings.language.instructions())
+        .to_owned();
+    if camera {
+        instructions.push('\n');
+        instructions.push_str(settings.language.camera_instructions());
+    }
+    let mut messages = vec![ChatMessage::text("system", &instructions)];
+    let mut audio = Vec::new();
+    let mut images = Vec::new();
+    for (user, image, reply, said) in history {
+        messages.push(if let Some(image) = image {
+            images.push(image.as_ref().clone());
+            ChatMessage {
+                role: "user".into(),
+                content: json!([{"type":"image"},{"type":"text","text":"<|audio|>"}]),
+            }
+        } else {
+            ChatMessage::text("user", "<|audio|>")
+        });
+        audio.push(user.as_ref().clone());
+        if let Some(reply) = reply {
+            messages.push(ChatMessage::text("assistant", "<|audio|>"));
+            audio.push(reply);
+        } else if !said.is_empty() {
+            messages.push(ChatMessage::text("assistant", &said));
+        }
+    }
+    let ids = render_tokens(
+        text.tokenizer.as_ref(),
+        template,
+        &messages,
+        true,
+        Some(false),
+    )?;
+    let mut request = GenerationRequest::new(ids, settings.max_tokens);
+    request.images = images;
+    request.sampling.temperature = settings.temperature;
+    let cancelled = || cancelled.load(Ordering::Relaxed) || sender.is_closed();
+    std::thread::scope(|scope| -> Result<String, String> {
+        let (prefixes, receiver) = prefix_channel::sync_channel(16);
+        let speech = &backend.speech;
+        let voice = settings.voice.as_deref().unwrap_or(speech.default_voice());
+        let talker = scope.spawn(move || {
+            speech.synthesize_incremental(
+                voice,
+                |wait| {
+                    if wait {
+                        loop {
+                            if cancelled() {
+                                return Ok(None);
+                            }
+                            match receiver.recv_timeout(Duration::from_millis(100)) {
+                                Ok(update) => return Ok(Some(update)),
+                                Err(prefix_channel::RecvTimeoutError::Timeout) => {}
+                                Err(prefix_channel::RecvTimeoutError::Disconnected) => {
+                                    return Ok(None)
+                                }
+                            }
+                        }
+                    }
+                    Ok(receiver.try_iter().last())
+                },
+                |samples| {
+                    !cancelled()
+                        && sender
+                            .blocking_send(Update::Audio {
+                                turn,
+                                samples: samples.to_vec(),
+                            })
+                            .is_ok()
+                },
+                &cancelled,
+            )
+        });
+        let mut sink = ThinkerSink {
+            turn,
+            text: String::new(),
+            prefixes,
+            sender,
+            cancelled: &cancelled,
+        };
+        let result = {
+            let mut runtime = text
+                .runtime
+                .as_ref()
+                .ok_or("missing audio runtime")?
+                .lock()
+                .map_err(|error| error.to_string())?;
+            runtime
+                .validate_audio_request(&request, &audio)
+                .and_then(|()| runtime.generate_audio(&request, &audio, &mut sink))
+        };
+        if let Ok(result) = &result {
+            let _ = sink.prefixes.send((result.text.clone(), true));
+        }
+        drop(sink);
+        let audio = talker.join().map_err(|_| "Sophon Talker worker panicked")?;
+        let result = result?;
+        audio?;
+        Ok(crate::models::sophon_realtime::speech::display_text(
+            &result.text,
+            true,
+        ))
+    })
+}
+
+fn resample_history(audio: &[f32]) -> Vec<f32> {
+    let frames = (audio.len() * INPUT_RATE + OUTPUT_RATE / 2) / OUTPUT_RATE;
+    (0..frames)
+        .map(|frame| {
+            let position = frame as f64 * (audio.len() - 1) as f64 / (frames - 1) as f64;
+            let start = position as usize;
+            let end = (start + 1).min(audio.len() - 1);
+            (f64::from(audio[start])
+                + (position - start as f64) * f64::from(audio[end] - audio[start]))
+                as f32
+        })
+        .collect()
+}
+
+fn supports_camera(state: &AppState) -> bool {
+    state
+        .model
+        .text_backend()
+        .and_then(|text| text.mmproj.as_deref())
+        .is_some_and(|source| crate::models::sophon_realtime::validate_vision(source).is_ok())
+}
+
+async fn run(mut socket: WebSocket, state: AppState, vad: Arc<SileroVadModel>) {
+    use futures::StreamExt as _;
+    let mut session = Session::new(vad);
+    let (sender, mut receiver) = mpsc::channel(16);
+    let created = json!({"type":"session.created","attachment_generation":1,"session":session.describe(&state)});
+    if !send(&mut socket, &mut session, vec![created]).await {
+        return;
+    }
+    let idle = tokio::time::sleep(IDLE_TIMEOUT);
+    tokio::pin!(idle);
+    loop {
+        let mut events = tokio::select! {
+            message = socket.next() => {
+                idle.as_mut().reset(tokio::time::Instant::now() + IDLE_TIMEOUT);
+                let Some(Ok(message)) = message else { break };
+                match message {
+                    Message::Text(text) => {
+                        let mut event_id = None;
+                        let result = serde_json::from_str::<Value>(text.as_str()).map_err(|e| e.to_string())
+                            .and_then(|value| {
+                                event_id = value.get("event_id").and_then(Value::as_str).map(str::to_owned);
+                                serde_json::from_value(value).map_err(|e| e.to_string())
+                            })
+                            .and_then(|command| session.handle(command, &state));
+                        result.unwrap_or_else(|message| vec![client_error(&message, event_id)])
+                    }
+                    Message::Binary(_) => vec![client_error("realtime requires JSON text frames", None)],
+                    Message::Close(_) => break,
+                    _ => continue,
+                }
+            }
+            Some(update) = receiver.recv() => session.update(update),
+            _ = &mut idle => vec![json!({"type":"session.closed","reason":"timeout"})],
+        };
+        let close = events.iter().any(|event| event["type"] == "session.closed");
+        if !close {
+            session.drive(&state, &sender, &mut events);
+        }
+        if !send(&mut socket, &mut session, events).await || close {
+            break;
+        }
+    }
+}
+
+fn client_error(message: &str, event_id: Option<String>) -> Value {
+    json!({"type":"error","error":{"type":"invalid_request_error","code":"invalid_event",
+        "message":message,"event_id":event_id}})
+}
+
+async fn send(socket: &mut WebSocket, session: &mut Session, events: Vec<Value>) -> bool {
+    for mut event in events {
+        session.sequence += 1;
+        event["server_event_seq"] = json!(session.sequence);
+        event["event_id"] = json!(format!("evt_{}_{}", session.id, session.sequence));
+        event["session_id"] = json!(session.id);
+        event["epoch"] = json!(session.epoch);
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            socket.send(Message::Text(event.to_string().into())),
+        )
+        .await;
+        if !matches!(result, Ok(Ok(()))) {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pcm_ingress_rejects_incomplete_and_nonfinite_samples() {
+        let pcm = STANDARD.encode([0, 128, 0, 0]);
+        assert_eq!(Pcm::S16.decode(&pcm).unwrap(), [-1.0, 0.0]);
+        assert!(Pcm::S16.decode(&STANDARD.encode([1])).is_err());
+        assert!(Pcm::F32
+            .decode(&STANDARD.encode(f32::NAN.to_le_bytes()))
+            .is_err());
+    }
+
+    #[test]
+    fn playback_history_keeps_only_the_heard_unicode_prefix() {
+        let mut playback = Playback {
+            text: "你好，欢迎。".into(),
+            audio: vec![0.1; 48_000],
+            sent: 48_000,
+            committed: 48_000,
+            ..Playback::default()
+        };
+        playback.truncate(24_000);
+        assert_eq!(playback.heard_text(), "你好，");
+        assert_eq!(playback.audio.len(), 24_000);
+        assert_eq!(playback.ledger()["sent_ms"], 2000);
+        assert_eq!(playback.ledger()["committed_ms"], 1000);
+    }
+}

@@ -410,6 +410,13 @@ pub fn validate_cli_options(options: &CliOptions) -> Result<(), String> {
     if options.tts_model.is_some() != options.tts_mmproj.is_some() {
         return Err("--tts-model and --tts-mmproj must be supplied together".into());
     }
+    if options.realtime_vad.is_some()
+        && (!options.serve || options.tts || options.tts_model.is_none())
+    {
+        return Err(
+            "--realtime-vad requires a Sophon server with --tts-model and --tts-mmproj".into(),
+        );
+    }
     if options.audio_mmproj.is_some() && options.mmproj.is_none() {
         return Err("--audio-mmproj requires --mmproj with the vision component".into());
     }

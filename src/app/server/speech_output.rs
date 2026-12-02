@@ -22,6 +22,7 @@ use std::sync::{
 pub(super) struct SpeechBackend {
     engine: Arc<Mutex<SpeechEngine>>,
     voice: String,
+    voices: Vec<String>,
     max_tokens: usize,
     temperature: f32,
     seed: u64,
@@ -90,6 +91,7 @@ fn build_from_source(
         options.compute_policy(),
     )?;
     let backend = SpeechBackend {
+        voices: engine.voices().to_vec(),
         engine: Arc::new(Mutex::new(engine)),
         voice: options.voice.clone().unwrap_or_else(|| "brand_zh".into()),
         max_tokens,
@@ -112,6 +114,14 @@ fn build_from_source(
 }
 
 impl SpeechBackend {
+    pub(super) fn default_voice(&self) -> &str {
+        &self.voice
+    }
+
+    pub(super) fn supports_voice(&self, voice: &str) -> bool {
+        self.voices.iter().any(|available| available == voice)
+    }
+
     pub(super) fn synthesize(
         &self,
         text: &str,
@@ -131,6 +141,31 @@ impl SpeechBackend {
                     seed: self.seed,
                     stream,
                 },
+                emit,
+                cancelled,
+            )
+    }
+
+    pub(super) fn synthesize_incremental(
+        &self,
+        voice: &str,
+        next_text: impl FnMut(bool) -> Result<Option<(String, bool)>, String>,
+        emit: impl FnMut(&[f32]) -> bool,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<crate::models::sophon_realtime::speech::SpeechOutput, String> {
+        self.engine
+            .lock()
+            .map_err(|e| e.to_string())?
+            .synthesize_incremental_until(
+                &SpeechRequest {
+                    text: "",
+                    voice,
+                    max_tokens: self.max_tokens,
+                    temperature: self.temperature,
+                    seed: self.seed,
+                    stream: true,
+                },
+                next_text,
                 emit,
                 cancelled,
             )
@@ -189,6 +224,10 @@ fn bytes(samples: &[f32], format: Format) -> Result<Vec<u8>, String> {
         return Err("unexpected PCM WAV layout".into());
     }
     Ok(wav[44..].to_vec())
+}
+
+pub(super) fn pcm16_bytes(samples: &[f32]) -> Result<Vec<u8>, String> {
+    bytes(samples, Format::Pcm)
 }
 fn error(status: StatusCode, message: impl ToString) -> Response {
     (status, Json(json!({"error":message.to_string()}))).into_response()

@@ -398,14 +398,17 @@ impl Talker {
             "sophon.talker.text_ids",
             &ids,
         ));
-        let mut session =
-            self.start_session(ids.len(), max_speech_tokens, temperature, seed, compute)?;
+        let mut session = self.start_session(
+            Some(ids.len()),
+            max_speech_tokens,
+            temperature,
+            seed,
+            compute,
+        )?;
         session.update_text(&ids, true)?;
-        let mut tokens = Vec::new();
         loop {
             match session.step()? {
                 TalkerStep::Speech(token) => {
-                    tokens.push(token);
                     if !on_token(token) {
                         break;
                     }
@@ -414,20 +417,12 @@ impl Talker {
                 TalkerStep::Done => break,
             }
         }
-        #[cfg(feature = "parity-trace")]
-        crate::parity_trace::report(crate::parity_trace::token_ids(
-            "sophon.talker.sampled_tokens",
-            &session.schedule.out,
-        ));
-        Ok(SpeechTokens {
-            tokens,
-            terminated: session.terminated(),
-        })
+        Ok(session.into_output())
     }
 
     pub(crate) fn start_session(
         &self,
-        max_text_tokens: usize,
+        max_text_tokens: Option<usize>,
         max_speech_tokens: usize,
         temperature: f32,
         seed: u64,
@@ -445,10 +440,11 @@ impl Talker {
             "sophon.talker.prompt_ids",
             &prompt,
         ));
-        let capacity = prompt
-            .len()
+        let reserved = prompt.len() + max_speech_tokens * 2 + 8;
+        let max_text_tokens =
+            max_text_tokens.unwrap_or_else(|| self.decoder.config.n_ctx.saturating_sub(reserved));
+        let capacity = reserved
             .checked_add(max_text_tokens)
-            .and_then(|n| n.checked_add(max_speech_tokens * 2 + 8))
             .filter(|&n| n <= self.decoder.config.n_ctx)
             .ok_or("talker context budget exceeded")?;
         let mut decoder = Qwen3Session::new_with_projection_compute(
@@ -491,6 +487,23 @@ impl TalkerSession<'_> {
 
     pub(crate) fn terminated(&self) -> bool {
         self.schedule.done()
+    }
+
+    pub(crate) fn into_output(self) -> SpeechTokens {
+        #[cfg(feature = "parity-trace")]
+        crate::parity_trace::report(crate::parity_trace::token_ids(
+            "sophon.talker.sampled_tokens",
+            &self.schedule.out,
+        ));
+        SpeechTokens {
+            terminated: self.terminated(),
+            tokens: self
+                .schedule
+                .out
+                .into_iter()
+                .filter(|&token| token < SPEECH)
+                .collect(),
+        }
     }
 
     pub(crate) fn step(&mut self) -> Result<TalkerStep, String> {
@@ -805,8 +818,10 @@ mod tests {
         // A CPU scope deliberately forbids even nested strict device requests.
         let ambient = ComputePolicy::Auto;
         let _scope = ambient.enter_legacy_scope();
-        assert!(model.start_session(3, 64, f32::NAN, 0, compute).is_err());
-        let mut session = model.start_session(3, 64, 0.0, 0, compute).unwrap();
+        assert!(model
+            .start_session(Some(3), 64, f32::NAN, 0, compute)
+            .is_err());
+        let mut session = model.start_session(Some(3), 64, 0.0, 0, compute).unwrap();
         assert_eq!(ComputePolicy::legacy(), ambient);
         let mut speech_count = 0;
         let mut next_fill = |session: &mut TalkerSession<'_>| {

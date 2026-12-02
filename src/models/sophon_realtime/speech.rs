@@ -3,7 +3,7 @@
 use super::{
     flow::{Flow, FlowRequest},
     hift::HiFT,
-    talker::Talker,
+    talker::{tag_clean, SpeechTokens, Talker, TalkerStep},
 };
 use crate::compute::ComputePolicy;
 use crate::core::{
@@ -12,6 +12,11 @@ use crate::core::{
 };
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use std::sync::Arc;
+
+const MAX_TEXT_BYTES: usize = 65_536;
+const MIN_STABLE_TEXT_TOKENS: usize = 5;
+const INVALID_REQUEST: &str =
+    "speech requires nonempty text up to 64 KiB, 1..=1250 tokens and finite temperature in [0,2]";
 
 pub struct SpeechEngine {
     talker: Talker,
@@ -101,14 +106,19 @@ impl SpeechEngine {
     }
 
     pub fn validate(&self, request: &SpeechRequest<'_>) -> Result<(), String> {
-        if request.text.trim().is_empty()
-            || request.text.len() > 65_536
-            || request.max_tokens == 0
+        if request.text.trim().is_empty() || request.text.len() > MAX_TEXT_BYTES {
+            return Err(INVALID_REQUEST.into());
+        }
+        self.validate_options(request)
+    }
+
+    fn validate_options(&self, request: &SpeechRequest<'_>) -> Result<(), String> {
+        if request.max_tokens == 0
             || request.max_tokens > 1250
             || !request.temperature.is_finite()
             || !(0.0..=2.0).contains(&request.temperature)
         {
-            return Err("speech requires nonempty text up to 64 KiB, 1..=1250 tokens and finite temperature in [0,2]".into());
+            return Err(INVALID_REQUEST.into());
         }
         if !self.voices.iter().any(|voice| voice == request.voice) {
             return Err(format!(
@@ -132,10 +142,92 @@ impl SpeechEngine {
     pub fn synthesize_until(
         &mut self,
         request: &SpeechRequest<'_>,
-        mut emit: impl FnMut(&[f32]) -> bool,
+        emit: impl FnMut(&[f32]) -> bool,
         is_cancelled: &dyn Fn() -> bool,
     ) -> Result<SpeechOutput, String> {
         self.validate(request)?;
+        self.synthesize_with_tokens(request, emit, is_cancelled, |on_token| {
+            self.talker.generate_tokens(
+                request.text,
+                request.max_tokens,
+                request.temperature,
+                request.seed,
+                self.compute,
+                on_token,
+            )
+        })
+    }
+
+    /// The callback supplies cumulative raw Thinker text and a final flag. Its
+    /// argument requests a cancellation-aware wait for the first usable
+    /// prefix. A wait returns an update or an error. Subsequent calls poll and
+    /// may return `None`. Updates supply the text independently of
+    /// `request.text`.
+    pub fn synthesize_incremental_until(
+        &mut self,
+        request: &SpeechRequest<'_>,
+        mut next_text: impl FnMut(bool) -> Result<Option<(String, bool)>, String>,
+        emit: impl FnMut(&[f32]) -> bool,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<SpeechOutput, String> {
+        self.validate_options(request)?;
+        let tokenize = |text: &str| self.talker.text_tokens(text);
+        let Some((prefix, mut text_final)) =
+            wait_for_speech_prefix(&mut next_text, &tokenize, is_cancelled)?
+        else {
+            return Ok(empty_speech(true));
+        };
+        if prefix.is_empty() {
+            return Ok(empty_speech(false));
+        }
+        self.synthesize_with_tokens(request, emit, is_cancelled, |on_token| {
+            let mut sent = prefix.len();
+            let mut session = self.talker.start_session(
+                text_final.then_some(sent),
+                request.max_tokens,
+                request.temperature,
+                request.seed,
+                self.compute,
+            )?;
+            session.update_text(&prefix, text_final)?;
+            let mut remaining = request.max_tokens;
+            while !is_cancelled() {
+                if !text_final {
+                    let update = next_text(false);
+                    if is_cancelled() {
+                        break;
+                    }
+                    if let Some((raw, final_chunk)) = update? {
+                        let ids = speech_prefix_tokens(&raw, final_chunk, &tokenize)?;
+                        if final_chunk || ids.len() >= sent {
+                            session.update_text(&ids, final_chunk)?;
+                            sent = ids.len();
+                            text_final = final_chunk;
+                        }
+                    }
+                }
+                match session.step()? {
+                    TalkerStep::Speech(token) => {
+                        remaining -= 1;
+                        if !on_token(token) || remaining == 0 {
+                            break;
+                        }
+                    }
+                    TalkerStep::Fill => (),
+                    TalkerStep::Done => break,
+                }
+            }
+            Ok(session.into_output())
+        })
+    }
+
+    fn synthesize_with_tokens(
+        &self,
+        request: &SpeechRequest<'_>,
+        mut emit: impl FnMut(&[f32]) -> bool,
+        is_cancelled: &dyn Fn() -> bool,
+        run_talker: impl FnOnce(&mut dyn FnMut(u32) -> bool) -> Result<SpeechTokens, String>,
+    ) -> Result<SpeechOutput, String> {
         super::check_cancelled(is_cancelled)?;
         let _scope = self.compute.enter_legacy_scope();
         let voice = Voice::load(self.code2wav.as_ref(), request.voice)?;
@@ -182,38 +274,31 @@ impl SpeechEngine {
             }
             Ok(accepted)
         };
-        let result = self.talker.generate_tokens(
-            request.text,
-            request.max_tokens,
-            request.temperature,
-            request.seed,
-            self.compute,
-            |token| {
-                if is_cancelled() {
-                    cancelled = true;
-                    return false;
-                }
-                tokens.push(token);
-                if request.stream && tokens.len() % voice.hop == 0 {
-                    match emit_prefix(&tokens, false) {
-                        Ok(true) => (),
-                        Ok(false) => {
+        let result = run_talker(&mut |token| {
+            if is_cancelled() {
+                cancelled = true;
+                return false;
+            }
+            tokens.push(token);
+            if request.stream && tokens.len() % voice.hop == 0 {
+                match emit_prefix(&tokens, false) {
+                    Ok(true) => (),
+                    Ok(false) => {
+                        cancelled = true;
+                        return false;
+                    }
+                    Err(e) => {
+                        if is_cancelled() {
                             cancelled = true;
-                            return false;
+                        } else {
+                            error = Some(e);
                         }
-                        Err(e) => {
-                            if is_cancelled() {
-                                cancelled = true;
-                            } else {
-                                error = Some(e);
-                            }
-                            return false;
-                        }
+                        return false;
                     }
                 }
-                true
-            },
-        )?;
+            }
+            true
+        })?;
         if let Some(error) = error {
             return Err(error);
         }
@@ -235,6 +320,93 @@ impl SpeechEngine {
             cancelled,
         })
     }
+}
+
+fn empty_speech(cancelled: bool) -> SpeechOutput {
+    SpeechOutput {
+        waveform: Vec::new(),
+        speech_tokens: Vec::new(),
+        terminated: !cancelled,
+        cancelled,
+    }
+}
+
+fn wait_for_speech_prefix(
+    next_text: &mut impl FnMut(bool) -> Result<Option<(String, bool)>, String>,
+    tokenize: impl Fn(&str) -> Vec<u32>,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<Option<(Vec<u32>, bool)>, String> {
+    while !is_cancelled() {
+        let update = next_text(true);
+        if is_cancelled() {
+            break;
+        }
+        let (raw, final_chunk) = update?.ok_or("Thinker text ended before final update")?;
+        let ids = speech_prefix_tokens(&raw, final_chunk, &tokenize)?;
+        if final_chunk || ids.len() >= MIN_STABLE_TEXT_TOKENS {
+            return Ok(Some((ids, final_chunk)));
+        }
+    }
+    Ok(None)
+}
+
+fn speech_prefix_tokens(
+    raw: &str,
+    final_chunk: bool,
+    tokenize: impl FnOnce(&str) -> Vec<u32>,
+) -> Result<Vec<u32>, String> {
+    if raw.len() > MAX_TEXT_BYTES {
+        return Err("Thinker speech text exceeds 64 KiB".into());
+    }
+    let cleaned = spoken_text(raw, final_chunk);
+    if cleaned.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut ids = tokenize(&cleaned);
+    // BPE can merge the last token with the next piece of Thinker text.
+    if !final_chunk {
+        ids.pop();
+    }
+    Ok(ids)
+}
+
+fn spoken_text(raw: &str, final_chunk: bool) -> String {
+    const WAIT: &str = "<wait>";
+    const TOOL: &str = "<tool_call>";
+    let head = raw.trim_start();
+    if head.starts_with(WAIT) || (!final_chunk && WAIT.starts_with(head)) {
+        return String::new();
+    }
+    let raw = raw.replace(WAIT, "");
+    let spoken = match raw.split_once(TOOL) {
+        Some((before, _)) => before,
+        None if !final_chunk => (1..TOOL.len())
+            .rev()
+            .find_map(|end| raw.strip_suffix(&TOOL[..end]))
+            .unwrap_or(&raw),
+        None => &raw,
+    };
+    tag_clean(spoken.trim_start(), final_chunk)
+        .trim_start()
+        .to_owned()
+}
+
+pub(crate) fn display_text(raw: &str, final_chunk: bool) -> String {
+    let mut text = spoken_text(raw, final_chunk);
+    for tag in [
+        "[laughter]",
+        "[breath]",
+        "[sigh]",
+        "[cough]",
+        "[quick_breath]",
+        "<laughter>",
+        "</laughter>",
+        "<strong>",
+        "</strong>",
+    ] {
+        text = text.replace(tag, "");
+    }
+    text
 }
 
 struct Component<'a> {
@@ -395,6 +567,68 @@ fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thinker_speech_prefix_waits_for_five_stable_tokens_across_split_tag() {
+        let tokenize = |text: &str| {
+            text.replace("[breath]", "\u{1}")
+                .chars()
+                .map(u32::from)
+                .collect::<Vec<_>>()
+        };
+        let mut updates = [("  **hello[bre", false), ("  **hello[breath]", false)].into_iter();
+        let mut next_text = |wait: bool| {
+            assert!(wait);
+            Ok(updates
+                .next()
+                .map(|(raw, final_chunk)| (raw.into(), final_chunk)))
+        };
+        let (stable, final_chunk) = wait_for_speech_prefix(&mut next_text, tokenize, &|| false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stable, tokenize("hello"));
+        assert!(!final_chunk);
+        assert!(updates.next().is_none());
+        assert_eq!(
+            speech_prefix_tokens("  **hello[breath]", true, tokenize).unwrap(),
+            tokenize("hello[breath]")
+        );
+    }
+
+    #[test]
+    fn thinker_speech_final_text_closes_tags_and_keeps_tool_payload_silent() {
+        let raw = " <strong>hello[breath]<tool_call>{\"name\":\"status\"}</tool_call>";
+        let mut completed = |_| Ok(Some((raw.into(), true)));
+        assert_eq!(
+            wait_for_speech_prefix(
+                &mut completed,
+                |text| {
+                    assert_eq!(text, "<strong>hello[breath]</strong>");
+                    vec![1, 2, 3, 4]
+                },
+                &|| false,
+            )
+            .unwrap(),
+            Some((vec![1, 2, 3, 4], true))
+        );
+        let mut silent = |_| Ok(Some((" <wait> [breath]".into(), true)));
+        let prefix = wait_for_speech_prefix(&mut silent, |_| unreachable!(), &|| false).unwrap();
+        assert_eq!(prefix, Some((vec![], true)));
+    }
+
+    #[test]
+    fn thinker_speech_wait_stops_when_cancelled() {
+        let cancelled = std::cell::Cell::new(false);
+        let mut next_text = |_| {
+            cancelled.set(true);
+            Err("text channel closed".into())
+        };
+        let prefix =
+            wait_for_speech_prefix(&mut next_text, |_| unreachable!(), &|| cancelled.get())
+                .unwrap();
+        assert_eq!(prefix, None);
+    }
+
     #[test]
     fn streaming_mel_keeps_committed_frames_when_flow_recomputes_them() {
         let mut history = MelHistory::default();

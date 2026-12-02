@@ -21,6 +21,7 @@ use std::sync::{
 pub(super) struct AudioChatBackend {
     pub(super) text: super::TextBackend,
     pub(super) speech: super::speech_output::SpeechBackend,
+    pub(super) realtime: Option<super::realtime::RealtimeBackend>,
 }
 
 #[derive(Deserialize)]
