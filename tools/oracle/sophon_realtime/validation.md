@@ -715,3 +715,18 @@ With the matching Q4_K audio projector and the same F32 KV configuration, the 16
 CPU and Auto text batch and SSE return the same eight-token text as CLI. Both policies select A in the single and grouped text JEV routes. CLI-to-HTTP differences and the CPU-to-Auto probability difference are zero. The Auto server records 20 CPU Thinker calls, with zero resident Vulkan calls. [Timings](performance.json) Both audio JEV CLI calls choose A. The first audio HTTP single JEV reaches its 360 s client timeout while the CPU runtime is processing the request. A targeted retry gives the two JEV requests a 1,200 s client window and reuses the first run's successful batch and SSE output. Single and grouped JEV both select A with zero CLI-to-HTTP probability difference. They take 277.48 s and 264.68 s on the shared host. [Text entrypoint receipts](thinker-results.json) · [Audio timeout receipt](audio-results.json)
 
 The Auto audio CLI replay keeps 178 Vulkan audio projection calls and two CPU Thinker calls. Using the same independent projected reference, all audio checkpoints pass with worst rRMSE `3.59e-5`. Both Thinker prediction rows and greedy IDs pass against the retained independent F32-KV logits, with worst rRMSE `6.97e-6` against `0.03`. The first Auto CLI single-JEV attempt reaches its 360 s test timeout. The targeted replay completes the CLI and both HTTP JEV routes, and batch/SSE return the same transcription and token as CPU. The retry server records 534 Vulkan audio projections, eight CPU Thinker calls and zero resident Vulkan decoder calls. The CLI-to-HTTP score differences are zero within each policy. CPU-to-Auto probability differences are `5.25e-7` for single and `2.85e-7` for grouped, above the historical `1e-7` comparison. Both policies select A. [Audio receipts](audio-results.json) · [Timings](performance.json)
+
+### 2026-12-02 Q4_0 image and audio with F32 KV
+
+The M3 Max release-fast replay uses Q4_0 Thinker and audio GGUFs, the lossless F32 vision projector, four threads and a 256-token context. The request supplies a 32×32 red image and 7,587 mono PCM16 samples at 16 kHz. The independent Transformers 4.57.6 full-prefix reference uses the same GGUFs and F32 KV. CPU and Auto match all 99 prompt IDs and both prediction IDs, `1151` and `151645`. The CLI emits `red`.
+
+| Compute | Vision checks and worst rRMSE | Audio checks and worst rRMSE | Thinker logits and worst rRMSE |
+| --- | --- | --- | --- |
+| CPU | 32/32, `4.70e-5` | 3/3, `4.16e-6` | 2/2, `1.59e-5` |
+| Auto | 32/32, `4.43e-5` | 3/3, `5.82e-6` | 2/2, `1.46e-5` |
+
+The first CPU-to-Auto vision difference appears after block 0 at rRMSE `1.26e-7`. Both policies pass the original vision and audio checkpoint gates. The Thinker logits pass `0.03` rRMSE and `0.999` cosine. Auto records 178 Vulkan audio projections and three CPU Thinker calls in the CLI trace. Strict Vulkan CLI and server startup both report that the resident decoder requires F16 KV.
+
+The CLI, HTTP batch and SSE return `red` with emitted ID `1151` on CPU and Auto. Single and grouped JEV select A (Red) with identical CLI and HTTP probabilities within each policy. Across policies, the maximum difference is `7.28e-11` for single JEV and zero for grouped JEV, within `1e-7`. Malformed image data returns HTTP 400 before streaming on both policies. The Auto server records 712 Vulkan audio projections and 12 CPU Thinker calls across the four valid requests. [Entrypoint receipts](entrypoint-results.json)
+
+The traced CLI takes 225.75 s on CPU and 175.09 s on Auto, including load and trace writes. The independent Thinker forward takes 62.71 s with layer-by-layer GGUF decoding. Other workloads share the host. [Timings](performance.json)

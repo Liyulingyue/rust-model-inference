@@ -89,6 +89,8 @@ RADV 36206 的 Q4_0 thinker/audio 加 F32 视觉组件和 F16 KV，通过 CPU、
 
 同一图像和录音配合 Q8_0 Talker 及 code2wav，可通过 `--tts-model`、`--tts-mmproj` 和 `--out` 输出语音。三种计算策略的 CLI 和 HTTP 批量、SSE 都回答 `red`，输出 12,480 个 24 kHz 采样点。设备相对 CPU 的最大波形 rRMSE 为 `3.23e-5`，门槛为 `0.01`。[语音输出记录](../../tools/oracle/sophon_realtime/entrypoint-results.json)
 
+M3 Max 的 Q4_0 Thinker 和音频组件配 F32 视觉组件与 F32 KV，在 CPU 和 Auto 上均通过图像与音频联合输入的独立对齐。99 个 prompt ID、两步 greedy ID 完全一致，logits 最大 rRMSE 为 `1.59e-5`。两种策略的 CLI、HTTP 批量和 SSE 均返回 `red` 和 token `1151`，单项和分组 JEV 的 CLI/HTTP 概率分别一致。Auto 把音频投影交给 Vulkan，Thinker 使用 CPU。严格 Vulkan 的 Thinker 需要 F16 KV。 [F32 KV 联合输入验证](../../tools/oracle/sophon_realtime/validation.md#2026-12-02-q4_0-image-and-audio-with-f32-kv)
+
 Grouped JEV 的 `描述:分值` 语法要求分值有限；CLI 与 HTTP 都在推理前拒绝 NaN、正负无穷和溢出值。音频单模式协议继续使用 `/v1/jev/audio`。
 
 替换机 31344 的 Q6_K thinker + F32 audio、CPU/F32 KV 实测通过单模式、block_choice 和默认 multi_select 的 CLI/HTTP 对照，三项概率最大差均为 0；七类无效请求返回 400。输入为 250ms 合成音，仅证明入口协议和概率一致性，不代表语音理解质量、全 Q6 组件或 GPU 数值验收。具体二进制与输入身份见 [入口记录](../../tools/oracle/sophon_realtime/entrypoint-results.json)。

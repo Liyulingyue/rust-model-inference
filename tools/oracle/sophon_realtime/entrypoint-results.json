@@ -7169,5 +7169,359 @@
         }
       }
     }
+  },
+  "macos_q4_0_f32_kv_image_audio": {
+    "date": "2026-12-02",
+    "host": "Apple M3 Max / MoltenVK",
+    "profile": "release-fast",
+    "features": [
+      "vulkan",
+      "parity-trace"
+    ],
+    "build": {
+      "runtime_source": "5b9b1a0dce8b3e74d79391fc7b56f25103d41158",
+      "rust_tree": "187084fef664e79534bd3e9db54d2585c477d342",
+      "shader_tree": "4fe9a5370d54839e5c7075c67fe988a43106f1b9",
+      "cli_sha256": "f5aba43fcdcd1c85095f5d8d780b00fa039476b9130351abe51a1f94fc019bef",
+      "server_sha256": "75898454acdeaaa6840c08e3a8b349f23a270f5d6afede5c470d338ade283e16"
+    },
+    "modelscope_revision": "990d6a74bbf15c1765a6f7736fa839f423fd5b59",
+    "duplexjev_revision": "b851ea57ba48b351bb9381d6c16d6d10619a9d6b",
+    "duplexjev_audio_source_sha256": {
+      "configuration_qwen3_asr_encoder.py": "bf19170b3edd7dea15017d684ed40321f87bd04220c8a5f6bae4130a84bcb0ba",
+      "modeling_qwen3_asr_encoder.py": "199c2efdb6571d5e48fd56ee219b1a48e501a4f62c67ac78c3ed527736e0ae7e",
+      "processing.py": "bc7183cc6562f4c738db202af77dc724c3164c6f71a0a34a23fa25d0955cceaa"
+    },
+    "weights_sha256": {
+      "thinker_q4_0": "7149d9db0dc60aaecdf41152f8b882e7a4f72af1ee8d575486e45f7fae7b4bac",
+      "audio_q4_0": "06180f920cfb43812fd050178c4f89d46df6873ae5665611f32e3dedf5a9a79b",
+      "lossless_f32_vision": "38c73644e80b490e5d2ab1669cb0202d97f570f14f9bd8d70166145f411400a0"
+    },
+    "fixture": {
+      "image": "32x32 red RGB",
+      "image_sha256": "68eb562430b8508f014985a342ffc9f43e30a0f13577658c86260df838785d6c",
+      "pcm16_samples": 7587,
+      "pcm16_sample_rate": 16000,
+      "wav_sha256": "7c808955a860df2298bcbcd4ff164bdbdbff033f93faf9534a5026eff5d3485f",
+      "prompt": "Picture: <|vision_start|><|image_pad|><|vision_end|>\nSpeech: <|audio|>\nWhat is the main color of the picture? Answer in one word.",
+      "max_tokens": 3,
+      "temperature": 0,
+      "input_ids_count": 99,
+      "input_ids_sha256": "1474b139cf032edd5c69e8c853924a40bd71d6e1fc623fd9741ffc27a9789b5b",
+      "selected_token_ids": [
+        1151,
+        151645
+      ],
+      "threads": 4,
+      "kv": "f32",
+      "max_context": 256,
+      "prefill_batch_size": 64
+    },
+    "first_cpu_to_auto_vision_difference": {
+      "checkpoint": "mage_flow.vision.blocks.0",
+      "relative_rmse": 1.2636516096859542e-07
+    },
+    "vision": {
+      "cpu": {
+        "count": 32,
+        "gate": {
+          "relative_rmse_max": 0.001,
+          "cosine_min": 0.999999
+        },
+        "result_sha256": "3dd6833ccab9ea5646d472f5a26c7713ad3e89f449004e5274d4f5388ccf40eb",
+        "worst_relative_rmse": 4.700541081917893e-05,
+        "minimum_cosine": 0.9999999989158891,
+        "forward_seconds": 4.437138957990101
+      },
+      "auto": {
+        "count": 32,
+        "gate": {
+          "relative_rmse_max": 0.001,
+          "cosine_min": 0.999999
+        },
+        "result_sha256": "7dea008c36283af3506cead35d881685c7cb87b73f5a0ded6f66926d24ebc259",
+        "worst_relative_rmse": 4.430161364691149e-05,
+        "minimum_cosine": 0.9999999990359622,
+        "forward_seconds": 4.3993216670060065
+      }
+    },
+    "audio": {
+      "cpu": {
+        "result_sha256": "7241b1932636e9510a0749b99b6b0b601884a0c9d7bd6dd549a1ffd62e67c373",
+        "checks": {
+          "mel": {
+            "max_abs": 1.2874603271484375e-05,
+            "rmse": 6.34109630855435e-07,
+            "relative_rmse": 1.0899427252818953e-06,
+            "cosine": 0.999999999999406,
+            "pass": true
+          },
+          "encoder": {
+            "max_abs": 1.0967254638671875e-05,
+            "rmse": 1.7595274147498674e-06,
+            "relative_rmse": 4.161610407669275e-06,
+            "cosine": 0.9999999999913587,
+            "pass": true
+          },
+          "projected": {
+            "max_abs": 8.52346420288086e-06,
+            "rmse": 1.918247278284642e-06,
+            "relative_rmse": 3.065935792703378e-06,
+            "cosine": 0.9999999999953161,
+            "pass": true
+          }
+        }
+      },
+      "auto": {
+        "result_sha256": "fef5daea330965fee8483fb23ff99e3c4cb6c06ae7faa3f83946ef7b02aa9c5d",
+        "checks": {
+          "mel": {
+            "max_abs": 1.621246337890625e-05,
+            "rmse": 5.95605361516188e-07,
+            "relative_rmse": 1.0237594563067948e-06,
+            "cosine": 0.9999999999994761,
+            "pass": true
+          },
+          "encoder": {
+            "max_abs": 1.3738870620727539e-05,
+            "rmse": 2.4594547143802544e-06,
+            "relative_rmse": 5.817068975882463e-06,
+            "cosine": 0.999999999983166,
+            "pass": true
+          },
+          "projected": {
+            "max_abs": 1.2218952178955078e-05,
+            "rmse": 2.7537359829900073e-06,
+            "relative_rmse": 4.401297898076043e-06,
+            "cosine": 0.999999999990434,
+            "pass": true
+          }
+        }
+      }
+    },
+    "thinker": {
+      "gate": {
+        "maximum_relative_rmse": 0.03,
+        "minimum_cosine": 0.999
+      },
+      "transformers": "4.57.6",
+      "torch": "2.9.1",
+      "reference_execution": "full-prefix",
+      "reference_forward_seconds": 62.71175454198965,
+      "reference_report_sha256": "6072a2d285679967244a0d3e854893f1f6b30b52332a106c6b43d9fc1bc7cc62",
+      "auto_backend_calls": {
+        "sophon_frontend/Vulkan": 1,
+        "sophon_projection/Vulkan": 178,
+        "sophon_attention/Vulkan": 18,
+        "host_linear/Cpu": 768,
+        "decoder/Cpu": 3
+      },
+      "modes": {
+        "cpu": {
+          "cli_trace_sha256": "c1c28d0384a07c971f270b73b10f4a7c3d1f700b876ccb041231ecf1186a6b53",
+          "cli_seconds": 225.75182750000386,
+          "worst_relative_rmse": 1.585532150896003e-05,
+          "records": [
+            {
+              "step": 0,
+              "greedy_id": 1151,
+              "greedy_margin": 5.367931365966797,
+              "seconds": null,
+              "rust_metrics": {
+                "max_abs": 0.00022268295288085938,
+                "rmse": 4.8026614514390536e-05,
+                "relative_rmse": 1.585532150896003e-05,
+                "cosine": 0.9999999998885662
+              },
+              "rust_greedy_id": 1151,
+              "numerical_gate_pass": true,
+              "greedy_match": true
+            },
+            {
+              "step": 1,
+              "greedy_id": 151645,
+              "greedy_margin": 12.751277923583984,
+              "seconds": null,
+              "rust_metrics": {
+                "max_abs": 0.0001068115234375,
+                "rmse": 3.3680570828617525e-05,
+                "relative_rmse": 4.155358897089524e-06,
+                "cosine": 0.999999999997052
+              },
+              "rust_greedy_id": 151645,
+              "numerical_gate_pass": true,
+              "greedy_match": true
+            }
+          ]
+        },
+        "auto": {
+          "cli_trace_sha256": "34db97a45faf7a4547fa70909ff76dd399182e3df7e23ef4cac6063f563db7de",
+          "cli_seconds": 175.09195224998984,
+          "worst_relative_rmse": 1.4639337955524727e-05,
+          "records": [
+            {
+              "step": 0,
+              "greedy_id": 1151,
+              "reference_greedy_id": 1151,
+              "metrics": {
+                "max_abs": 0.00020122528076171875,
+                "rmse": 4.434333547500469e-05,
+                "relative_rmse": 1.4639337955524727e-05,
+                "cosine": 0.9999999999059285
+              },
+              "passed": true
+            },
+            {
+              "step": 1,
+              "greedy_id": 151645,
+              "reference_greedy_id": 151645,
+              "metrics": {
+                "max_abs": 9.822845458984375e-05,
+                "rmse": 3.0221663427159455e-05,
+                "relative_rmse": 3.7286142994995915e-06,
+                "cosine": 0.9999999999974616
+              },
+              "passed": true
+            }
+          ]
+        }
+      }
+    },
+    "public_entrypoints": {
+      "cpu": {
+        "mode": "cpu",
+        "passed": true,
+        "chat": {
+          "text": "red",
+          "token_ids": [
+            1151
+          ]
+        },
+        "scores": {
+          "single": {
+            "choice": "A",
+            "probabilities": {
+              "A": 0.9999611377716064,
+              "B": 3.89154847653117e-05
+            },
+            "cli_http_max_abs": 0.0
+          },
+          "grouped": {
+            "choice": "A",
+            "probabilities": {
+              "A": 0.9999405145645142,
+              "B": 5.945460725342855e-05
+            },
+            "cli_http_max_abs": 0.0
+          }
+        },
+        "backend_calls": {
+          "single": {
+            "host_linear/Cpu": 768,
+            "decoder/Cpu": 3
+          },
+          "grouped": {
+            "host_linear/Cpu": 768,
+            "decoder/Cpu": 3
+          },
+          "server": {
+            "host_linear/Cpu": 3072,
+            "decoder/Cpu": 12
+          }
+        },
+        "wall_seconds": {
+          "cli_single": 159.14184370901785,
+          "cli_grouped": 290.0136182910064,
+          "http_batch": 205.72547158400994,
+          "http_sse": 273.60859929100843,
+          "http_single": 317.42790620899177,
+          "http_grouped": 212.02521324998816,
+          "http_bad-image": 0.0019319170096423477
+        },
+        "invalid_image_status": 400,
+        "sse_delta_count": 1,
+        "result_sha256": "9e02f893848a8b4b2ea90d69674597fdad1f45ac276a1b83b0b6b4b8f4dd4fd7"
+      },
+      "auto": {
+        "mode": "auto",
+        "passed": true,
+        "chat": {
+          "text": "red",
+          "token_ids": [
+            1151
+          ]
+        },
+        "scores": {
+          "single": {
+            "choice": "A",
+            "probabilities": {
+              "A": 0.9999611377716064,
+              "B": 3.891541200573556e-05
+            },
+            "cli_http_max_abs": 0.0
+          },
+          "grouped": {
+            "choice": "A",
+            "probabilities": {
+              "A": 0.9999405145645142,
+              "B": 5.945460725342855e-05
+            },
+            "cli_http_max_abs": 0.0
+          }
+        },
+        "backend_calls": {
+          "single": {
+            "sophon_frontend/Vulkan": 1,
+            "sophon_projection/Vulkan": 178,
+            "sophon_attention/Vulkan": 18,
+            "host_linear/Cpu": 768,
+            "decoder/Cpu": 3
+          },
+          "grouped": {
+            "sophon_frontend/Vulkan": 1,
+            "sophon_projection/Vulkan": 178,
+            "sophon_attention/Vulkan": 18,
+            "host_linear/Cpu": 768,
+            "decoder/Cpu": 3
+          },
+          "server": {
+            "sophon_frontend/Vulkan": 4,
+            "sophon_projection/Vulkan": 712,
+            "sophon_attention/Vulkan": 72,
+            "host_linear/Cpu": 3072,
+            "decoder/Cpu": 12
+          }
+        },
+        "wall_seconds": {
+          "cli_single": 302.9601870420156,
+          "cli_grouped": 277.33672049999586,
+          "http_batch": 274.4535729159834,
+          "http_sse": 226.73137824999867,
+          "http_single": 233.75464395899326,
+          "http_grouped": 214.09429841602105,
+          "http_bad-image": 0.001874499983387068
+        },
+        "invalid_image_status": 400,
+        "sse_delta_count": 1,
+        "result_sha256": "03dffde7da8fd6989ef2b78617ddadf830e8b6182f61c909ad19ebb52b977699"
+      }
+    },
+    "strict_vulkan_startup": {
+      "mode": "vulkan",
+      "passed": true,
+      "cli": {
+        "exit": 1,
+        "message": "Inference error: Qwen3 Vulkan currently requires F16 KV"
+      },
+      "server": {
+        "exit": 1,
+        "message": "Failed to build model backend: Qwen3 Vulkan currently requires F16 KV"
+      }
+    },
+    "jev_cross_policy_max_abs": {
+      "single": 7.275957614183426e-11,
+      "grouped": 0.0
+    },
+    "jev_historical_comparison_gate": 1e-07
   }
 }

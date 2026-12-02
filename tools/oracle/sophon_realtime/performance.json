@@ -1394,5 +1394,37 @@
     },
     "audio_auto_trace_seconds": 148.495,
     "audio_auto_reference_seconds": 24.316
+  },
+  "macos_q4_0_f32_kv_image_audio": {
+    "host": "Apple M3 Max / MoltenVK",
+    "source": "5b9b1a0dce8b3e74d79391fc7b56f25103d41158",
+    "profile": "release-fast",
+    "threads": 4,
+    "cli_traced_seconds": {
+      "cpu": 225.75182750000386,
+      "auto": 175.09195224998984
+    },
+    "thinker_reference_seconds": 62.71175454198965,
+    "public_seconds": {
+      "cpu": {
+        "cli_single": 159.14184370901785,
+        "cli_grouped": 290.0136182910064,
+        "http_batch": 205.72547158400994,
+        "http_sse": 273.60859929100843,
+        "http_single": 317.42790620899177,
+        "http_grouped": 212.02521324998816,
+        "http_bad-image": 0.0019319170096423477
+      },
+      "auto": {
+        "cli_single": 302.9601870420156,
+        "cli_grouped": 277.33672049999586,
+        "http_batch": 274.4535729159834,
+        "http_sse": 226.73137824999867,
+        "http_single": 233.75464395899326,
+        "http_grouped": 214.09429841602105,
+        "http_bad-image": 0.001874499983387068
+      }
+    },
+    "note": "Concurrent workloads shared the host. CLI timings include loading and tracing."
   }
 }
