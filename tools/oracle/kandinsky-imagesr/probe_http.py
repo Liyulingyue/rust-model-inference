@@ -17,7 +17,9 @@ def post(endpoint, request, status):
         endpoint, json.dumps(request).encode(), headers={"Content-Type": "application/json"},
     )
     try:
-        with urllib.request.urlopen(request, timeout=3600) as response:
+        # A full CPU render can take over an hour on a shared host.
+        timeout = 4 * 3600 if status == 200 else 30
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             actual = response.status
             body = response.read()
             content_type = response.headers.get_content_type()

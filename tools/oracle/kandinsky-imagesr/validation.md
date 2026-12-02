@@ -26,7 +26,7 @@ CPU, Auto, and strict Vulkan are implemented for the format rows below. All rows
 
 | Transformer | CPU CLI / HTTP | Auto CLI / HTTP | Vulkan CLI / HTTP |
 | --- | --- | --- | --- |
-| Released BF16 safetensors | VAE encode gate failed / Pending | Pending / Pending | PNG passed, DiT gate failed / Pending |
+| Released BF16 safetensors | CLI PNG gate passed, VAE encode and DiT gates failed / Pending | Pending / Pending | Identical RGB across both entries, PNG gates passed, DiT gates failed |
 | Released Q8_0 GGUF | Pending / Pending | Identical RGB across both entries, PNG gates passed, DiT gates failed | Pending / Pending |
 | Converted F32 GGUF | Pending / Pending | Pending / Pending | Pending / Pending |
 | Converted F16 GGUF | Pending / Pending | Pending / Pending | Pending / Pending |
@@ -128,8 +128,16 @@ Feeding the official Q8_0 DiT the Rust VAE latent reduced the prediction relativ
 
 On the exact official input tile and with the same released VAE, the official PyTorch CPU encoder differed from the official ROCm encoder by relative RMSE 0.06540107. Rust CPU differed from the official ROCm encoder by 0.02567075 on the pipeline input.
 
-The BF16 ×2 strict Vulkan CLI on the same host scored 54.74684 dB with a maximum pixel error of 7 and recorded 12,449 Vulkan submissions. It passed VAE encode and corrected latent at relative RMSE 0.01706157 and 0.01828621. DiT measured 0.06259452 against the 0.06 gate. With Vulkan discovery disabled, both CLI and server rejected startup in strict mode.
+The BF16 ×2 strict Vulkan CLI and HTTP runs on the same host produced identical RGB pixels with SHA-256 `5344768307faa4bd6dc56da9ceeaf942c310480ec25d00f9ccc34be1dbbb300d`. Both scored 54.74684 dB with a maximum pixel error of 7 and recorded 12,449 Vulkan submissions per render. They passed VAE encode and corrected latent at relative RMSE 0.01706157 and 0.01828621. DiT measured 0.06259452 against the 0.06 gate. With Vulkan discovery disabled, both CLI and server rejected startup in strict mode.
+
+On the same reference tile, replacing the official ROCm encoder's 22 GroupNorm calls with two-pass F64 accumulation and the same BF16 statistics boundaries moved the stage 0 output by relative RMSE 0.00074865 and the final encoded latent by 0.01398980. Convolutions, activations and attention stayed on the official path for this probe.
+
+The BF16 ×2 CPU CLI completed in 4,415.8 s. The 314 × 226 PNG measured 55.08287 dB against the same-host ROCm reference with a maximum pixel error of 7. The VAE encode and DiT prediction gates failed at relative RMSE 0.02567075 and 0.06465058. The corrected latent passed at 0.02808005. Compared directly to the strict Vulkan CLI PNG, the CPU PNG measured 54.35778 dB with a maximum pixel error of 8. The HTTP probe allows four hours for a valid CPU render. Its rejection checks still use a short timeout.
+
+After merging upstream at `19193c173`, the Linux CLI built from `75084bfb` reran the released Q8_0 ×2 Auto case in 705.7 s. It reproduced the RGB digest and all four checkpoint measurements from `97fe230b0`.
 
 ## Engineering checks
 
 The reviewed macOS arm64 build passed 1,867 library tests with 129 ignored. The Vulkan and parity-trace all-targets check, Rustfmt, and the nine-format converter fixture passed. Cargo retained the same nine binary targets. The new model uses shared linear, attention, activation and reduction operators without editing their implementations. The only existing code paths changed are model registration and mode dispatch.
+
+After the upstream merge, the focused Linux x86_64 tests passed six model checks and one CLI validation check. The checkpoint comparison regression rejects transposed dimensions with the same element count and the saved Q8_0 traces still reproduce the reported metrics.
