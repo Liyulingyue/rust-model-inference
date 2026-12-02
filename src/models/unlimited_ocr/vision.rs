@@ -536,8 +536,32 @@ fn add_device_sam_ffn<'a>(
     let width = up.n_in();
     // The full 128 by 128 grid would need 192 MiB for the expanded activation.
     let chunk = executor.max_rows() * width;
+    #[cfg(feature = "vulkan")]
+    let mut device_output = Vec::new();
     for (input, residual) in input.chunks(chunk).zip(residual.chunks_mut(chunk)) {
         let rows = input.len() / width;
+        #[cfg(feature = "vulkan")]
+        if let Some(bias) = up.bias().filter(|_| executor.uses_vulkan()) {
+            let id_for = |linear: &Linear<'a>| {
+                executor
+                    .id_for(linear.binding().weight)
+                    .map_err(|e| e.to_string())
+            };
+            let ids = [id_for(up)?, id_for(down)?];
+            device_output.resize(residual.len(), 0.0);
+            if executor
+                .try_run_gelu_ffn(ids, input, rows, bias, &mut device_output)
+                .map_err(|e| e.to_string())?
+            {
+                if let Some(bias) = down.bias() {
+                    for row in device_output.chunks_exact_mut(down.n_out()) {
+                        crate::ops::vec_add_into(bias, row);
+                    }
+                }
+                crate::ops::vec_add_into(&device_output, residual);
+                continue;
+            }
+        }
         let [mut expanded] = Linear::forward_group([up], executor, input, rows)?;
         crate::ops::gelu_erf_inplace(&mut expanded);
         let [projected] = Linear::forward_group([down], executor, &expanded, rows)?;
@@ -778,9 +802,10 @@ mod tests {
         };
         let up_bytes = f32_bytes(&[1., 0., 0., 1., 1., 1., -1., 1.]);
         let down_bytes = f32_bytes(&[1., 0., -0.5, 0.75, 0., 1., 0.5, -0.25]);
+        let up_bias = [0.5, -0.25, 0.125, -0.5];
         let up = Linear::from_weight(
             Weight::from_quantized(QuantizedTensor::from_bytes(&up_bytes, GGMLType::F32, 2, 4)),
-            Some(vec![0.5, -0.25, 0.125, -0.5]),
+            Some(up_bias.to_vec()),
         )
         .unwrap();
         let down = Linear::from_weight(
@@ -800,15 +825,21 @@ mod tests {
             Arc::new(ComputePool::new(1)),
         )
         .unwrap();
+        let context = executor.vulkan_context().unwrap();
+        let before = context.compute_stats();
+        let input = [1., -1., 0., 2., -1., 0.];
         let mut residual = [2., -1., 2., -1., 2., -1.];
-        add_device_sam_ffn(
-            &up,
-            &down,
-            &mut executor,
-            &[1., -1., 0., 2., -1., 0.],
-            &mut residual,
-        )
-        .unwrap();
+        add_device_sam_ffn(&up, &down, &mut executor, &input, &mut residual).unwrap();
+        let stats = context.compute_stats().since(before);
+        assert_eq!(stats.submissions - stats.transfer_submissions, 2);
+        assert_eq!(
+            stats.host_write_bytes,
+            (std::mem::size_of_val(&input) + 2 * std::mem::size_of_val(&up_bias)) as u64
+        );
+        assert_eq!(
+            stats.host_read_bytes,
+            std::mem::size_of_val(&residual) as u64
+        );
         for (actual, expected) in residual.into_iter().zip([
             3.603_787_4,
             -1.218_822_5,

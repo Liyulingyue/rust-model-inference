@@ -4,6 +4,7 @@ set -euo pipefail
 root_dir=$(cd "$(dirname "$0")/.." && pwd)
 shader_names=(
     arktts
+    bias_gelu
     dory
     dory_matmul
     q8_matmul

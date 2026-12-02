@@ -365,6 +365,86 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
     }
 
     #[cfg(feature = "vulkan")]
+    pub(crate) fn try_run_gelu_ffn(
+        &mut self,
+        ids: [LinearId; 2],
+        input: &[f32],
+        rows: usize,
+        up_bias: &[f32],
+        output: &mut [f32],
+    ) -> Result<bool, ComputeError> {
+        let Some(runtime) = self.runtime.as_mut() else {
+            return Ok(false);
+        };
+        if crate::core::thread_pool::gpu_matmul_disabled() {
+            return Ok(false);
+        }
+        if ids
+            .iter()
+            .any(|id| id.owner != self.owner || id.slot >= self.bindings.len())
+        {
+            return Err(invalid("linear ID belongs to another executor"));
+        }
+        let [up, down] = ids.map(|id| self.bindings[id.slot]);
+        let hidden = up.weight.n_out;
+        let expanded_len = checked_elements(rows, hidden)?;
+        if rows == 0
+            || rows > self.max_rows
+            || input.len() != checked_elements(rows, up.weight.n_in)?
+            || up_bias.len() != hidden
+            || down.weight.n_in != hidden
+            || output.len() != checked_elements(rows, down.weight.n_out)?
+        {
+            return Err(invalid("GELU FFN input/output shape mismatch"));
+        }
+        if !use_vulkan_for_outputs(self.policy, expanded_len.min(output.len())) {
+            return Ok(false);
+        }
+        if input.iter().chain(up_bias).any(|v| !v.is_finite()) {
+            return Err(invalid("GELU FFN input or bias contains non-finite values"));
+        }
+        let attempt = (|| {
+            gpu_compatible(up)?;
+            gpu_compatible(down)?;
+            runtime.gelu_ffn_rows(
+                (
+                    up.weight.kernel.weight_bytes().unwrap(),
+                    gpu_spec(up, self.dot_contract)?,
+                    up.weight.n_in,
+                ),
+                (
+                    down.weight.kernel.weight_bytes().unwrap(),
+                    gpu_spec(down, self.dot_contract)?,
+                    down.weight.n_out,
+                ),
+                input,
+                rows,
+                up_bias,
+                output,
+            )?;
+            if output.iter().any(|v| !v.is_finite()) {
+                return Err(ComputeError::Device(
+                    "GELU FFN produced non-finite output".into(),
+                ));
+            }
+            Ok(())
+        })();
+        match attempt {
+            Ok(()) => {
+                self.policy.trace("gelu_ffn", UsedBackend::Vulkan, rows);
+                Ok(true)
+            }
+            Err(ComputeError::Unsupported(_)) => Ok(false),
+            Err(error) if self.policy == ComputePolicy::Vulkan => Err(error),
+            Err(error) => {
+                log::info!("compute GELU FFN: CPU fallback: {error}");
+                self.runtime = None;
+                Ok(false)
+            }
+        }
+    }
+
+    #[cfg(feature = "vulkan")]
     fn run_gpu<const N: usize>(
         &mut self,
         bindings: &[LinearBinding<'model, 'weights>; N],
@@ -372,21 +452,6 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
         rows: usize,
         outputs: &mut [&mut [f32]; N],
     ) -> Result<(), ComputeError> {
-        use crate::vulkan::ops::{GpuMatmulMode, GpuMatmulSpec, GpuWeightFormat};
-        let dot_contract = self.dot_contract;
-        let gpu_spec = |binding: &LinearBinding<'_, '_>| -> Result<GpuMatmulSpec, ComputeError> {
-            let weight = binding.weight;
-            if binding.mode == LinearMode::WeightOnly {
-                let format = GpuWeightFormat::from_ggml_type(weight.ggml_type)?;
-                return Ok(format.with_mode(GpuMatmulMode::WeightOnly));
-            }
-            let dot_capable = (crate::ops::has_avx2_fma() && weight.n_in >= 8)
-                || (crate::ops::has_neon() && weight.n_in >= 4);
-            if dot_contract && dot_capable && weight.ggml_type == crate::GGMLType::BF16 {
-                return Ok(GpuWeightFormat::BF16.with_mode(GpuMatmulMode::Dot));
-            }
-            Ok(GpuMatmulSpec::prepared(weight)?)
-        };
         let runtime = self.runtime.as_mut().unwrap();
         let mut total = 0usize;
         // Validate the entire group before the first upload or output write.
@@ -409,7 +474,7 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
             }
             runtime.validate(
                 bytes,
-                gpu_spec(binding)?,
+                gpu_spec(*binding, self.dot_contract)?,
                 input.len(),
                 rows,
                 w.n_in,
@@ -429,7 +494,7 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
                         binding.weight.kernel.weight_bytes().ok_or_else(|| {
                             ComputeError::Unsupported("kernel has no immutable storage view".into())
                         })?,
-                        gpu_spec(binding)?,
+                        gpu_spec(*binding, self.dot_contract)?,
                         binding.weight.n_in,
                         binding.weight.n_out,
                     ))
@@ -458,7 +523,7 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
             let w = binding.weight;
             group.push((
                 w.kernel.weight_bytes().unwrap(),
-                gpu_spec(binding)?,
+                gpu_spec(*binding, self.dot_contract)?,
                 rows,
                 w.n_out,
             ));
@@ -514,6 +579,25 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
         }
         Ok(())
     }
+}
+
+#[cfg(feature = "vulkan")]
+fn gpu_spec(
+    binding: LinearBinding<'_, '_>,
+    dot_contract: bool,
+) -> Result<crate::vulkan::ops::GpuMatmulSpec, ComputeError> {
+    use crate::vulkan::ops::{GpuMatmulMode, GpuMatmulSpec, GpuWeightFormat};
+    let weight = binding.weight;
+    if binding.mode == LinearMode::WeightOnly {
+        let format = GpuWeightFormat::from_ggml_type(weight.ggml_type)?;
+        return Ok(format.with_mode(GpuMatmulMode::WeightOnly));
+    }
+    let dot_capable = (crate::ops::has_avx2_fma() && weight.n_in >= 8)
+        || (crate::ops::has_neon() && weight.n_in >= 4);
+    if dot_contract && dot_capable && weight.ggml_type == crate::GGMLType::BF16 {
+        return Ok(GpuWeightFormat::BF16.with_mode(GpuMatmulMode::Dot));
+    }
+    Ok(GpuMatmulSpec::prepared(weight)?)
 }
 
 #[cfg(feature = "vulkan")]
