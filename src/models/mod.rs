@@ -1,3 +1,4 @@
+pub mod aion;
 pub mod arktts;
 pub mod audio8;
 pub mod bert_family;
@@ -34,6 +35,7 @@ pub mod gliner_boundary;
 pub mod gliner_ettin;
 pub mod hy_simulmt;
 pub mod hybrid;
+pub mod idol;
 pub mod laya;
 pub mod lfm2;
 pub mod lfm25;
