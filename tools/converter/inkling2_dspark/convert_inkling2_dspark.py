@@ -61,7 +61,6 @@ from tools.converter.utils.gguf import (  # noqa: E402
     GGML_BF16,
     GGML_F16,
     GGML_F32,
-    GGML_I64,
     GGML_Q8_0,
     GgufWriter,
     MetaArray,
@@ -211,6 +210,8 @@ def convert(
     markov_w1 = _mtp_tensor(mtp, "markov_head.markov_w1.weight")
     if markov_w1.shape != (unembed_rows, rank):
         raise ValueError(f"markov_w1 {markov_w1.shape} does not match the unembed rows")
+    # The draft's rows stop at the tokenizer's vocabulary; the padded rows are
+    # only in the target's output head.
     markov_w1 = markov_w1[:vocab]
 
     tmp_path = out_path.with_name(out_path.name + ".tmp")
@@ -257,9 +258,17 @@ def convert(
     for key, value in target_meta.items():
         if not key.startswith("tokenizer.ggml.") or key == "tokenizer.ggml.mask_token_id":
             continue
-        if key in ("tokenizer.ggml.tokens", "tokenizer.ggml.token_type", "tokenizer.ggml.merges"):
+        if key == "tokenizer.ggml.token_type":
+            # llama.cpp wants the token types as int32.
+            writer.add_meta(key, MetaArray(_T_INT32, tuple(int(item) for item in value)))
+        elif key in ("tokenizer.ggml.tokens", "tokenizer.ggml.merges"):
             writer.add_meta(key, value)
-        elif isinstance(value, (str, int, float, bool)):
+        elif isinstance(value, bool):
+            writer.add_meta(key, value)
+        elif isinstance(value, int):
+            # llama.cpp wants the token ids as uint32.
+            writer.add_meta(key, MetaScalar(_T_UINT32, int(value)))
+        elif isinstance(value, (str, float)):
             writer.add_meta(key, value)
 
     # The fuse mix: one row per draft layer plus one for the markov head.
@@ -361,14 +370,9 @@ def convert(
         gguf_dims((hidden,)),
         embed_norm,
     )
-    # The draft's row index maps to the target's token id; the Inkling 2 DSpark
-    # keeps the full vocabulary.
-    writer.add_tensor(
-        "d2t",
-        GGML_I64,
-        gguf_dims((vocab,)),
-        np.arange(vocab, dtype="<i8").tobytes(),
-    )
+    # No `d2t`: the Inkling 2 DSpark drafts with the *target's* output head,
+    # so the draft's logits already carry the target's padded vocabulary and
+    # the markov head adds to them row by row.
 
     writer.write()
     shutil.move(tmp_path, out_path)

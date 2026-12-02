@@ -231,6 +231,39 @@ target GGUF (unembed, embedding norm, tokenizer) and the original
 `sample_from_anchor=false`, `has_markov_context=true`, the Inkling variant's
 context projections, the fused target-feature mix and the rnn markov head.
 
+### The exported sidecar, checked against upstream llama.cpp
+
+ggml-org/llama.cpp master (fetched 2026-12-02) loads the exported file and
+runs the DSpark path:
+
+```
+adding speculative implementation 'draft-dspark'
+- n_max=8, n_min=0, p_min=0.00
+- block_size=8, mask_token_id=0, n_extract=4
+- sample_from_anchor=false, has_markov_context=true
+```
+
+and the speculative decode on `LuceLoop-26B-Fast-IQ4_NL.gguf` (prompt `The
+capital of France is`, 16 greedy tokens) reports
+
+```
+draft acceptance = 1.00000 (13 accepted / 13 generated), mean len = 7.50
+```
+
+with an output **identical** to the plain greedy decode (`The user asks:
+"The capital of France is". Need answer`).  A wrong export would draft
+garbage and be rejected; a 100% acceptance rate means the fold, the fuse
+mix and the tensor layout are right.
+
+Two width rules the export has to follow, both found by running upstream:
+
+* the markov head is folded over the **tokenizer's** vocabulary (200,058),
+  not the target head's padded rows (201,024): upstream truncates the
+  draft's logits to the same width when the file carries no `d2t`;
+* the file carries **no `d2t`**: the Inkling 2 DSpark drafts with the
+  *target's* output head, so the logits already carry the target's
+  vocabulary.
+
 **Not implemented yet**: the runtime side.  The repository's dflash loader
 speaks the Qwen3.5 DSpark variant (an `fc.weight` encoder and a plain markov
 head); the Inkling variant replaces the encoder with the per-layer mix, adds
