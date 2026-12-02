@@ -109,7 +109,9 @@ target/release-fast/rust-model-server --host 127.0.0.1 --port 8080 \
 
 `/v1/realtime` 和 `/v1/duplex` 接收 WebSocket JSON 文本帧。`input_audio_buffer.append` 发送 base64 封装的 16 kHz 单声道 PCM16 或 F32。每帧最多一秒，客户端可按 100 ms 发送。`input_audio_buffer.commit` 可直接结束输入并触发回复。使用 `turn_detection: {"type":"server_vad"}` 时，Silero 检测语音边界，Thinker 根据静音长度进行回合评分。设置 `turn_detection: null` 可使用手动提交。
 
-Thinker 的文本前缀送入可续写的 Talker。服务通过 `response.output_audio.delta` 发送 24 kHz PCM16，可在播放时继续接收输入。使用 `playback.ack` 提交绑定回复和条目 ID 的播放位置。配置 `playback_commit_policy: "ack_only"` 时，历史按客户端确认的提交位置构造。下一轮保留最新相机帧，需要将 `--mmproj` 指向视觉组件，并用 `--audio-mmproj` 加载音频组件。
+Thinker 的文本前缀送入可续写的 Talker。服务通过 `response.output_audio.delta` 发送 24 kHz PCM16，可在播放时继续接收输入。使用 `playback.ack` 提交绑定回复和条目 ID 的播放位置。配置 `playback_commit_policy: "ack_only"` 时，历史按客户端确认的提交位置构造。
+
+使用相机时，将 `--mmproj` 指向视觉组件，并用 `--audio-mmproj` 加载音频组件。在 `input_audio_buffer.append` 的 `video_frames` 数组中发送裸 base64 PNG 或 JPEG。每条追加使用第一张非空帧，之后的追加可更新画面。回复使用 3 秒内保存的画面。 [相机输入验证](../../tools/oracle/sophon_realtime/validation.md#2026-12-02-stacked-realtime-camera-frames)
 
 播放被打断后，短于 1.5 秒的输入在 P(backchannel) ≥ 0.5 且高于 P(finished) 时，可以从已播放的文本前缀续答。服务按已确认的播放时长估算前缀，合成未结束时按中文每秒 6 字或英文每秒 12 字符限制长度。已确认播放但还没有完整字符时，从原用户输入重新生成回复。新回复的 `response.created.response.metadata.continued_response_id` 指向打断的回复。评分提交须落在打断后 4 秒内，可用服务端环境变量 `SOPHON_BC_WINDOW` 调整。
 

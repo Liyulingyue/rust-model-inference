@@ -727,9 +727,11 @@ impl Session {
                 if sample_rate_hz.is_some_and(|rate| rate != INPUT_RATE) {
                     return Err("realtime input requires 16 kHz audio".into());
                 }
-                let frame = if let Some(frame) = video_frames.first() {
-                    if !supports_camera(state) || video_frames.len() != 1 {
-                        return Err("one camera frame requires the vision projector".into());
+                // The released Sophon adapter consumes one frame per append.
+                let frame = if let Some(frame) = video_frames.iter().find(|frame| !frame.is_empty())
+                {
+                    if !supports_camera(state) {
+                        return Err("camera input requires the vision projector".into());
                     }
                     Some(camera_frame(frame)?)
                 } else {
@@ -1789,6 +1791,101 @@ fn supports_camera(state: &AppState) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn committed_turn_uses_first_nonempty_frame_from_append() {
+        use crate::core::tensor::{MetaValue, MetaValueType, TensorInfo, TensorSource};
+        use std::collections::HashMap;
+
+        struct VisionMetadata(HashMap<&'static str, MetaValue>);
+
+        impl TensorSource for VisionMetadata {
+            fn metadata(&self, key: &str) -> Option<&MetaValue> {
+                self.0.get(key)
+            }
+            fn tensor_info(&self, _: &str) -> Option<&TensorInfo> {
+                None
+            }
+            fn tensor_slice(&self, _: &str) -> Option<&[u8]> {
+                None
+            }
+        }
+
+        let source = Arc::new(VisionMetadata(HashMap::from([
+            ("general.architecture", MetaValue::String("clip".into())),
+            (
+                "sophon_realtime.component",
+                MetaValue::String("vision".into()),
+            ),
+            (
+                "sophon_realtime.source_revision",
+                MetaValue::String(crate::models::sophon_realtime::SOURCE_REVISION.into()),
+            ),
+            (
+                "clip.projector_type",
+                MetaValue::String("qwen3vl_merger".into()),
+            ),
+            ("clip.vision.embedding_length", MetaValue::Uint32(1152)),
+            ("clip.vision.feed_forward_length", MetaValue::Uint32(4304)),
+            ("clip.vision.block_count", MetaValue::Uint32(27)),
+            ("clip.vision.attention.head_count", MetaValue::Uint32(16)),
+            ("clip.vision.patch_size", MetaValue::Uint32(16)),
+            ("clip.vision.spatial_merge_size", MetaValue::Uint32(2)),
+            ("clip.vision.projection_dim", MetaValue::Uint32(5120)),
+            (
+                "clip.vision.is_deepstack_layers",
+                MetaValue::Array(
+                    MetaValueType::Bool,
+                    (0..27)
+                        .map(|layer| MetaValue::Bool([8, 16, 24].contains(&layer)))
+                        .collect(),
+                ),
+            ),
+        ])));
+        let state = AppState {
+            compute: crate::compute::ComputePolicy::Cpu,
+            model: Arc::new(Backend::Text(super::super::TextBackend {
+                arch: "sophon_realtime".into(),
+                pool: Arc::new(super::super::ComputePool::new(1)),
+                tokenizer: Arc::new(
+                    super::super::BPETokenizer::from_qwen3_embedded_merges().unwrap(),
+                ),
+                chat_template: Arc::default(),
+                compiled_chat_template: Arc::default(),
+                prefill_batch_size: 1,
+                context_length: 256,
+                runtime: None,
+                source: source.clone(),
+                model_path: None,
+                mmproj: Some(source),
+                mmproj_path: None,
+            })),
+            model_name: "test-thinker".into(),
+            responses: Arc::default(),
+            generation_slot: Arc::new(tokio::sync::Semaphore::new(1)),
+        };
+        assert!(supports_camera(&state));
+        let png = |color| {
+            let mut bytes = Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(2, 2, image::Rgb(color)))
+                .write_to(&mut bytes, image::ImageFormat::Png)
+                .unwrap();
+            STANDARD.encode(bytes.into_inner())
+        };
+        let mut session = Session::new(SileroVadModel::for_session_test());
+        session.settings.vad = None;
+        let append = serde_json::from_value(json!({
+            "type": "input_audio_buffer.append",
+            "audio": STANDARD.encode([0_u8; 640]),
+            "video_frames": ["", png([255, 0, 0]), png([0, 0, 255])],
+        }))
+        .unwrap();
+        session.handle(append, &state).unwrap();
+        session.commit(false, None, &mut Vec::new()).unwrap();
+        let frame = session.history.back().unwrap().image.as_ref().unwrap();
+        let frame = image::load_from_memory(frame).unwrap().to_rgb8();
+        assert_eq!(frame.get_pixel(0, 0).0, [255, 0, 0]);
+    }
 
     fn session_with_draft() -> (Session, Arc<AtomicBool>) {
         let mut session = Session::new(SileroVadModel::for_session_test());

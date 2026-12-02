@@ -39,7 +39,8 @@
     "Packed decoder layer batching passes the independent Q8_0 F16-KV text fixture on RADV 35709. See the matching public entrypoint and image rows.",
     "Matching Q4_0 audio and Thinker with F16 KV pass the independent two-row logits gate and all public audio CLI/HTTP checks on M3 Max. Default Auto offloads audio projections and uses CPU Thinker. Single and grouped JEV pass the within-policy gate. Their CPU-to-device probability differences exceed 1e-7.",
     "Native RADV port 36206 repeats F32 and Q8_0 short speech CLI, HTTP WAV/PCM/SSE and 19 independent Talker steps per format and policy at source 9a31e99d. See vulkan-repair-results.json: radv_36206.",
-    "Port 36206 verifies matching Q4_0 and Q8_0 audio and Thinker with F16 KV on CPU, Auto and strict Vulkan. Q8_0 audio retains one BF16 matrix. The same-weight logit gates and within-policy CLI/HTTP score checks pass. The largest CPU-to-device score difference is 1.1921e-6 against 1e-7."
+    "Port 36206 verifies matching Q4_0 and Q8_0 audio and Thinker with F16 KV on CPU, Auto and strict Vulkan. Q8_0 audio retains one BF16 matrix. The same-weight logit gates and within-policy CLI/HTTP score checks pass. The largest CPU-to-device score difference is 1.1921e-6 against 1e-7.",
+    "The M3 Max camera append regression checks which frame reaches the committed turn when one event carries multiple entries. The native RADV camera row records the single-frame voice replay."
   ],
   "rows": [
     ["thinker text", "F32", "cpu", "F32", "implemented", "not run after final integration fixes", "not run after final integration fixes", "pass 8 steps", "thinker-results.json"],

@@ -730,3 +730,26 @@ The first CPU-to-Auto vision difference appears after block 0 at rRMSE `1.26e-7`
 The CLI, HTTP batch and SSE return `red` with emitted ID `1151` on CPU and Auto. Single and grouped JEV select A (Red) with identical CLI and HTTP probabilities within each policy. Across policies, the maximum difference is `7.28e-11` for single JEV and zero for grouped JEV, within `1e-7`. Malformed image data returns HTTP 400 before streaming on both policies. The Auto server records 712 Vulkan audio projections and 12 CPU Thinker calls across the four valid requests. [Entrypoint receipts](entrypoint-results.json)
 
 The traced CLI takes 225.75 s on CPU and 175.09 s on Auto, including load and trace writes. The independent Thinker forward takes 62.71 s with layer-by-layer GGUF decoding. Other workloads share the host. [Timings](performance.json)
+
+### 2026-12-02 Stacked realtime camera frames
+
+The released Sophon adapter keeps the first nonempty entry of `video_frames` in each append. A subsequent append can replace that frame. [Pinned implementation](https://github.com/adventists-ai/sophon-realtime/blob/ffe67b0b239b45f359e618cff0747fb66357d4df/tag/plugin/sophon_realtime/duplex.py#L345-L350)
+
+The Rust regression sends PCM audio, an empty frame entry, a red PNG and a blue PNG through `input_audio_buffer.append`, then commits the turn. The append fails on `6c20d5334` even with a compatible vision projector. With the fix, the committed turn contains the red frame. The existing native camera replay on port 31664 covers voice input with a single frame. [Native camera receipt](realtime-results.json)
+
+On M3 Max with MoltenVK, all 10 realtime tests pass. The `release-fast` library run with `vulkan,parity-trace` has 2,144 passes, 9 failures and 315 ignored tests, compared with 2,143 passes, the same 9 failures and 315 ignored tests on the baseline.
+
+<details>
+<summary>Failure names in both library runs</summary>
+
+- `models::diffusion::z_image::dit::tests::attention_matches_the_ggml_neon_softmax_and_value_reduction`
+- `models::diffusion::z_image::dit::tests::silu_mul_inplace_matches_ggml_neon_activation_dit`
+- `models::diffusion::z_image::dit::tests::torch_mt19937_recomputes_the_final_sixteen_values`
+- `models::gemma4::trunk::tests::failed_later_gemma4_chunk_preserves_successful_prefix`
+- `models::gemma4::trunk::tests::gemma4_trace_rows_match_batch_one_raw_bits`
+- `vulkan::matmul_iq::gpu_cpu_parity::q4_k_tiled_tail_chunk_bitwise`
+- `vulkan::nemotron_h::tests::ssm_dt_matches_cpu_bits`
+- `vulkan::nemotron_h::tests::ssm_norm_matches_cpu_bits`
+- `vulkan::ops::tests::pivo_operators_match_the_host_kernels`
+
+</details>

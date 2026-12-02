@@ -149,6 +149,8 @@ Start the server with the Thinker, audio projector, Talker, Code2Wav and pinned 
 
 The client checks the session and item IDs, manual commit, VAD boundaries, turn decisions, 24 kHz PCM16 delivery, playback acknowledgement, stale controls, barge-in with a second reply, and a new connection. Add `--pcm-output` to save manual-mode PCM on the inference host for tolerance-based comparisons. [Validation details](validation.md)
 
+The camera append regression submits an empty entry followed by red and blue frames, then checks the image on the committed turn. [Camera protocol and regression](validation.md#2026-12-02-stacked-realtime-camera-frames)
+
 The resume scenario reconnects before committing buffered input and again during a spoken response. It compares the replayed event payloads, checks that the original reply completes, and verifies playback acknowledgement, token rotation, socket replacement, cursor errors and lease expiry.
 
 ```sh
