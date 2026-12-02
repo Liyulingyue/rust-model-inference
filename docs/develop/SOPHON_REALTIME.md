@@ -19,6 +19,7 @@
 | audio-*.gguf | 18 层 Qwen3-ASR encoder + stack-2 Ultravox projector | thinker --audio |
 | talker-*.gguf | 带标签的 CosyVoice3 Qwen2 speech decoder | --tts 或 --tts-model |
 | code2wav-*.gguf | Flow + F32 HiFT + 六个固定 voice prompt | --mmproj 或 --tts-mmproj |
+| silero-vad-f32.gguf | 16 kHz Silero 语音活动检测 | --realtime-vad |
 
 单模态输入使用 `--mmproj` 加载对应组件。图像或视频与音频一起输入时，`--mmproj` 加载视觉组件，`--audio-mmproj` 加载音频组件。图像和视频保留 M-RoPE 与 DeepStack，音频行使用文本位置。组件版本、architecture、tensor shape/type 和 voice inventory 均校验。
 
@@ -64,7 +65,7 @@ $BIN --model "$MODELS/thinker-F32.gguf" --mmproj "$MODELS/audio-F32.gguf" \
 
 Sophon 默认启用其固定 Jinja 模板。文本、图像、音频和视频 CLI JEV 都支持 `--jev-multi` / `--jev-block`，并复用已配置的 resident runtime、KV 和上下文限制。视频使用 PATH 上的 `ffmpeg` 和 `ffprobe` 读取至少两帧的 MP4/MOV、Matroska/WebM 或 AVI。音轨通过 `--audio` 单独提供。
 
-`--tts-model` 与 `--tts-mmproj` 必须成对。语音理解输入统一为 mono 16 kHz；输出为 mono 24 kHz WAV/PCM。speech-to-speech 当前先完成文本生成，再合成语音，尚无双工会话调度。流式 TTS 每十个 speech token 推进，固定提交旧 mel，EOS 释放尾部。
+`--tts-model` 与 `--tts-mmproj` 必须成对。语音理解输入为 16 kHz 单声道，输出为 24 kHz 单声道 WAV/PCM。CLI 与批量音频对话先生成文本，再合成语音。流式 TTS 每十个 speech token 推进，固定提交旧 mel，EOS 释放尾部。
 
 ## HTTP
 
@@ -91,6 +92,24 @@ RADV 36206 的 Q4_0 thinker/audio 加 F32 视觉组件和 F16 KV，通过 CPU、
 Grouped JEV 的 `描述:分值` 语法要求分值有限；CLI 与 HTTP 都在推理前拒绝 NaN、正负无穷和溢出值。音频单模式协议继续使用 `/v1/jev/audio`。
 
 替换机 31344 的 Q6_K thinker + F32 audio、CPU/F32 KV 实测通过单模式、block_choice 和默认 multi_select 的 CLI/HTTP 对照，三项概率最大差均为 0；七类无效请求返回 400。输入为 250ms 合成音，仅证明入口协议和概率一致性，不代表语音理解质量、全 Q6 组件或 GPU 数值验收。具体二进制与输入身份见 [入口记录](../../tools/oracle/sophon_realtime/entrypoint-results.json)。
+
+## 实时语音 WebSocket
+
+准备固定版本的 Silero VAD 后，在现有服务上启用实时路由。[VAD 转换](../../tools/converter/sophon_realtime/README.md#silero-vad)
+
+```sh
+target/release-fast/rust-model-server --host 127.0.0.1 --port 8080 \
+  --model "$MODELS/thinker-Q4_K.gguf" --mmproj "$MODELS/audio-Q4_K.gguf" \
+  --tts-model "$MODELS/talker-F32.gguf" --tts-mmproj "$MODELS/code2wav-F32.gguf" \
+  --realtime-vad "$MODELS/silero-vad-f32.gguf" --jinja --voice brand_zh \
+  --compute vulkan --kv-cache f16 --threads 4
+```
+
+`/v1/realtime` 和 `/v1/duplex` 接收 WebSocket JSON 文本帧。`input_audio_buffer.append` 发送 base64 封装的 16 kHz 单声道 PCM16 或 F32。每帧最多一秒，客户端可按 100 ms 发送。`input_audio_buffer.commit` 可直接结束输入并触发回复。使用 `turn_detection: {"type":"server_vad"}` 时，Silero 检测语音边界，Thinker 根据静音长度进行回合评分。设置 `turn_detection: null` 可使用手动提交。
+
+Thinker 的文本前缀送入可续写的 Talker。服务通过 `response.output_audio.delta` 发送 24 kHz PCM16，可在播放时继续接收输入。使用 `playback.ack` 提交绑定回复和条目 ID 的播放位置。配置 `playback_commit_policy: "ack_only"` 时，历史按客户端确认的提交位置构造。下一轮保留最新相机帧，需要将 `--mmproj` 指向视觉组件，并用 `--audio-mmproj` 加载音频组件。
+
+实时端点仍为实验功能。回合抢先生成、短附和后续播和连接恢复待补。用仓库内的 WebSocket 回放检查手动提交、自动判定、打断和新连接。[回放](../../tools/oracle/sophon_realtime/README.md#realtime-voice-replay)
 
 ## 对齐、后端与限制
 

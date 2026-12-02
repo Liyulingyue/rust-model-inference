@@ -4,7 +4,6 @@ use crate::ops::generation_runtime::{GenerationRequest, TextRuntime};
 use crate::prompt::jinja::{
     render_text_conversation, render_tokens, ChatMessage, JinjaChatTemplate,
 };
-use std::collections::VecDeque;
 use std::sync::Arc;
 
 pub(crate) const INPUT_RATE: usize = 16_000;
@@ -76,29 +75,12 @@ impl Language {
 #[derive(Clone)]
 pub(crate) struct HistoryTurn {
     pub user: Arc<Vec<f32>>,
+    pub assistant_audio: Option<Vec<f32>>,
     pub spoken: String,
 }
 
-#[derive(Clone, Default)]
-pub(crate) struct History(VecDeque<HistoryTurn>);
-
-impl History {
-    pub(crate) fn push(&mut self, turn: HistoryTurn) {
-        self.0.push_back(turn);
-        while self.0.len() > 8
-            || self.0.iter().map(|turn| turn.user.len()).sum::<usize>() > INPUT_RATE * 120
-        {
-            self.0.pop_front();
-        }
-    }
-
-    pub(crate) fn last_said(&self) -> &str {
-        self.0.back().map_or("", |turn| turn.spoken.as_str())
-    }
-}
-
 pub(crate) struct TurnPrompt<'a> {
-    pub history: &'a History,
+    pub history: &'a [HistoryTurn],
     pub audio: &'a [f32],
     pub image: Option<&'a [u8]>,
     pub instructions: Option<&'a str>,
@@ -127,15 +109,18 @@ impl TurnPrompt<'_> {
         } else {
             ChatMessage::text("user", "<|audio|>")
         };
-        for skip in 0..=self.history.0.len() {
+        for skip in 0..=self.history.len() {
             let mut messages = vec![ChatMessage::text("system", &instructions)];
             let mut audio = Vec::new();
-            for turn in self.history.0.iter().skip(skip) {
+            for turn in &self.history[skip..] {
                 messages.push(ChatMessage::text("user", "<|audio|>"));
-                if !turn.spoken.is_empty() {
+                audio.push(turn.user.as_ref().clone());
+                if let Some(reply) = &turn.assistant_audio {
+                    messages.push(ChatMessage::text("assistant", "<|audio|>"));
+                    audio.push(reply.clone());
+                } else if !turn.spoken.is_empty() {
                     messages.push(ChatMessage::text("assistant", &turn.spoken));
                 }
-                audio.push(turn.user.as_ref().clone());
             }
             messages.push(user.clone());
             audio.push(self.audio.to_vec());
@@ -144,7 +129,7 @@ impl TurnPrompt<'_> {
             request.images = self.image.into_iter().map(<[u8]>::to_vec).collect();
             match runtime.validate_audio_request(&request, &audio) {
                 Ok(()) => return Ok((request, audio)),
-                Err(error) if skip == self.history.0.len() => return Err(error),
+                Err(error) if skip == self.history.len() => return Err(error),
                 Err(_) => (),
             }
         }
@@ -286,7 +271,7 @@ impl TurnAudio {
         Ok(started)
     }
 
-    fn invalidate_check(&mut self) {
+    pub(crate) fn invalidate_check(&mut self) {
         self.revision += 1;
         self.next_check = 0;
         self.checking = false;
@@ -303,11 +288,15 @@ impl TurnAudio {
     }
 
     pub(crate) fn complete_check(&mut self, revision: u64) -> bool {
-        if !self.checking || revision != self.revision {
+        if !self.check_is_current(revision) {
             return false;
         }
         self.checking = false;
         true
+    }
+
+    pub(crate) fn check_is_current(&self, revision: u64) -> bool {
+        self.checking && revision == self.revision
     }
 
     pub(crate) fn fallback(&self, fallback_ms: usize) -> bool {
@@ -447,6 +436,12 @@ impl StreamingVad {
             ..VadTiming::default()
         };
     }
+
+    pub(crate) fn finish(&mut self, cursor_ms: usize) -> Option<usize> {
+        let end_ms = self.timing.active.then_some(cursor_ms);
+        self.reset(cursor_ms);
+        end_ms
+    }
 }
 
 #[cfg(test)]
@@ -488,5 +483,66 @@ mod tests {
         assert_eq!(events.end_ms, None);
         timing.advance(0.2, config, &mut events);
         assert_eq!(events.end_ms, Some(256));
+    }
+
+    #[test]
+    fn prompt_drops_oldest_history_until_the_current_turn_fits() {
+        struct Budget;
+        impl TextRuntime for Budget {
+            fn arch(&self) -> &str {
+                super::super::ARCH
+            }
+            fn context_length(&self) -> usize {
+                24
+            }
+            fn generate(
+                &mut self,
+                _: &GenerationRequest,
+                _: &mut dyn crate::ops::generation_runtime::TokenSink,
+            ) -> Result<crate::ops::generation_runtime::GeneratedText, String> {
+                unreachable!("test only prepares the prompt")
+            }
+            fn validate_audio_request(
+                &self,
+                request: &GenerationRequest,
+                audio: &[Vec<f32>],
+            ) -> Result<(), String> {
+                assert_eq!(request.images, [vec![9]]);
+                if audio.len() > 2 {
+                    Err("context budget".into())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let tokenizer = crate::core::tokenizer::BPETokenizer::from_qwen3_embedded_merges().unwrap();
+        let template = JinjaChatTemplate::compile(
+            "{% for message in messages %}{{ message.role }}:{{ message.content }}\n{% endfor %}",
+            "duplex-test",
+        )
+        .unwrap();
+        let history = [
+            HistoryTurn {
+                user: Arc::new(vec![0.1]),
+                assistant_audio: Some(vec![0.2]),
+                spoken: "old".into(),
+            },
+            HistoryTurn {
+                user: Arc::new(vec![0.3]),
+                assistant_audio: None,
+                spoken: "recent".into(),
+            },
+        ];
+        let prompt = TurnPrompt {
+            history: &history,
+            audio: &[0.4],
+            image: Some(&[9]),
+            instructions: Some("test"),
+            language: Language::English,
+            max_tokens: 1,
+        };
+        let (_, audio) = prompt.prepare(&Budget, &tokenizer, &template).unwrap();
+        assert_eq!(audio, [vec![0.3], vec![0.4]]);
     }
 }

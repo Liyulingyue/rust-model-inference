@@ -133,3 +133,14 @@ RUST_GPU_MIN_OUTPUTS=0 cargo test --locked --profile release-fast \
 ```
 
 For real components, set `RMI_SOPHON_COMPUTE=cpu|auto|vulkan` and the existing `RMI_SOPHON_AUDIO`, `RMI_SOPHON_TALKER`, `RMI_SOPHON_FLOW`, `RMI_SOPHON_HIFT`, `RMI_SOPHON_WAV` and `RMI_SOPHON_CODE2WAV_INPUT` paths; run `real_audio_checkpoints`, `real_talker_checkpoints` or `real_code2wav_checkpoints` with `parity-trace`, then use their matching precision Oracle commands above. Use `--activation f32` for F16 and block-quantized Flow. A full CPU speech trace filtered to `sophon.flow.mel,sophon.hift.source,sophon.hift.spectrum,sophon.hift.waveform` can be replayed by `real_hift_device_replays_identical_inputs` using `RMI_SOPHON_HIFT_TRACE` and `RMI_SOPHON_HIFT`.
+
+## Realtime voice replay
+
+Start the server with the Thinker, audio projector, Talker, Code2Wav and pinned Silero exports. Use an existing mono 16 kHz PCM16 speech fixture and the `websocket-client` package from the validation environment. [Server command](../../../docs/develop/SOPHON_REALTIME.md#实时语音-websocket)
+
+```sh
+.venv/bin/python -m tools.oracle.sophon_realtime.realtime_ws_replay \
+  --url ws://127.0.0.1:8080/v1/realtime --scenario all --wav input.wav
+```
+
+The client checks the session and item IDs, manual commit, VAD boundaries, turn decisions, 24 kHz PCM16 delivery, playback acknowledgement, stale controls, barge-in with a second reply, and a new connection. Add `--pcm-output` to save manual-mode PCM on the inference host for tolerance-based comparisons. [Validation details](validation.md)

@@ -203,3 +203,13 @@ its F0 predictor to F64 before normalization, which has different rounding;
 source-to-export effects must be measured separately from runtime error against
 the same GGUF. Generated noise/phase state, inference schedules, waveform quality
 and end-to-end runtime parity are outside conversion verification.
+
+## Silero VAD
+
+The realtime server takes a separate F32 GGUF for the released 16 kHz Silero graph. Run the converter on the inference host with the pinned `silero_vad.onnx`. It verifies SHA256 `1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3` before extracting the 15 F32 tensors. The `--replay` option uses ONNX Runtime to write the five-frame reference for the Rust test. [Pinned ONNX revision](https://huggingface.co/istupakov/silero-vad-onnx/tree/8b14476858ef240c50b3884bb38cc67290c1cc70)
+
+```sh
+.venv/bin/python -m tools.converter.sophon_realtime.vad \
+  models/silero_vad.onnx models/silero-vad-f32.gguf \
+  --replay /tmp/sophon-silero-replay.f32
+```

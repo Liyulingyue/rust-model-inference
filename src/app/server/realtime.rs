@@ -1,10 +1,10 @@
 use super::{audio_chat::AudioChatBackend, AppState, Backend};
 use crate::models::sophon_realtime::duplex::{
-    score_turn, Language, StreamingVad, TurnAudio, TurnProbabilities, VadConfig, INPUT_RATE,
+    score_turn, HistoryTurn, Language, StreamingVad, TurnAudio, TurnProbabilities, TurnPrompt,
+    VadConfig, INPUT_RATE,
 };
 use crate::models::sophon_realtime::SileroVadModel;
-use crate::ops::generation_runtime::{Flow, GenerationRequest, TokenSink};
-use crate::prompt::jinja::{render_tokens, ChatMessage};
+use crate::ops::generation_runtime::{Flow, TokenSink};
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
@@ -354,8 +354,10 @@ enum ClientEvent {
         response_create: Option<bool>,
         is_speech: Option<bool>,
     },
-    #[serde(rename = "input_audio_buffer.clear", alias = "input.cancel")]
+    #[serde(rename = "input_audio_buffer.clear")]
     ClearInput,
+    #[serde(rename = "input.cancel")]
+    CancelInput,
     #[serde(rename = "response.create")]
     CreateResponse,
     #[serde(rename = "response.cancel")]
@@ -420,8 +422,11 @@ struct Playback {
     first_send: Option<Instant>,
     sent: usize,
     played: Option<usize>,
+    acknowledged: Option<usize>,
     committed: usize,
     cutoff: Option<usize>,
+    commit_on_done: bool,
+    interrupted: bool,
     done: bool,
 }
 
@@ -439,6 +444,48 @@ impl Playback {
         self.cutoff = Some(samples);
         self.committed = self.committed.min(samples);
         self.audio.truncate(samples);
+    }
+
+    fn acknowledge(
+        &mut self,
+        played: usize,
+        committed: usize,
+        truncate: bool,
+    ) -> Result<(), String> {
+        if committed > played
+            || played > self.cutoff.unwrap_or(self.sent)
+            || self
+                .played
+                .is_some_and(|current| played < current && !truncate)
+        {
+            return Err("playback acknowledgement is outside the sent audio timeline".into());
+        }
+        self.played = Some(played);
+        let committed = if truncate {
+            committed
+        } else {
+            self.acknowledged.unwrap_or(0).max(committed)
+        };
+        self.acknowledged = Some(committed);
+        if truncate || self.interrupted || !self.commit_on_done || !self.done {
+            self.committed = committed;
+        }
+        if truncate {
+            self.truncate(played);
+        }
+        Ok(())
+    }
+
+    fn interrupt(&mut self) {
+        let heard = self.acknowledged.unwrap_or_else(|| {
+            if self.commit_on_done {
+                self.played_now()
+            } else {
+                0
+            }
+        });
+        self.committed = heard.min(self.cutoff.unwrap_or(self.sent));
+        self.interrupted = true;
     }
 
     fn heard_text(&self) -> String {
@@ -476,12 +523,12 @@ struct Turn {
     playback: Option<Playback>,
 }
 
-struct ReplyJob {
+struct InferenceJob {
     number: u64,
     cancelled: Arc<AtomicBool>,
 }
 
-impl Drop for ReplyJob {
+impl Drop for InferenceJob {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Relaxed);
     }
@@ -500,15 +547,8 @@ struct Session {
     turn: u64,
     history: VecDeque<Turn>,
     queued: Option<u64>,
-    reply: Option<ReplyJob>,
-    check_inflight: bool,
-    dropped: Arc<AtomicBool>,
-}
-
-impl Drop for Session {
-    fn drop(&mut self) {
-        self.dropped.store(true, Ordering::Relaxed);
-    }
+    reply: Option<InferenceJob>,
+    check: Option<InferenceJob>,
 }
 
 impl Session {
@@ -527,8 +567,7 @@ impl Session {
             history: VecDeque::new(),
             queued: None,
             reply: None,
-            check_inflight: false,
-            dropped: Arc::new(AtomicBool::new(false)),
+            check: None,
         }
     }
 
@@ -557,6 +596,7 @@ impl Session {
                 _ => None,
             }),
             "output_audio_format": "pcm16", "temperature": self.settings.temperature,
+            "extra_body": {"language":self.settings.language.name()},
             "max_output_tokens": self.settings.max_tokens, "input_audio_sample_rate_hz": INPUT_RATE,
             "overlap_policy": if self.settings.interrupt_on_speech { "barge_in_on_speech" } else { "listen_only" },
             "capabilities": {
@@ -588,6 +628,9 @@ impl Session {
                         );
                     }
                     self.clear_input();
+                }
+                if self.check.take().is_some() {
+                    self.audio.invalidate_check();
                 }
                 self.settings = updated;
                 events.push(json!({"type":"session.updated","session":self.describe(state)}));
@@ -626,6 +669,13 @@ impl Session {
                 };
                 if let Some(config) = self.settings.vad {
                     self.audio.append(&samples)?;
+                    if self
+                        .check
+                        .as_ref()
+                        .is_some_and(|job| !self.audio.check_is_current(job.number))
+                    {
+                        self.check.take();
+                    }
                     let vad = self.vad.append(&samples, config)?;
                     let item = self.user_id(self.turn + 1);
                     if let Some(ms) = vad.start_ms {
@@ -666,7 +716,10 @@ impl Session {
                     self.commit(response_create.unwrap_or(true), &mut events)?;
                 }
             }
-            ClientEvent::ClearInput => {
+            ClientEvent::CancelInput | ClientEvent::ClearInput => {
+                if matches!(event, ClientEvent::CancelInput) {
+                    self.epoch += 1;
+                }
                 self.clear_input();
                 events.push(json!({"type":"input_audio_buffer.cleared"}));
             }
@@ -702,7 +755,9 @@ impl Session {
                 self.interrupt("barge_in", &mut events);
             }
             ClientEvent::ClearOutput => {
-                self.interrupt("output_audio_buffer_cleared", &mut events);
+                if !self.interrupt("output_audio_buffer_cleared", &mut events) {
+                    self.epoch += 1;
+                }
                 events.push(json!({"type":"output_audio_buffer.cleared"}));
             }
             ClientEvent::PlaybackAck {
@@ -721,25 +776,7 @@ impl Session {
                     .unwrap_or(played_ms)
                     .checked_mul(24)
                     .ok_or("playback timestamp overflow")?;
-                if committed > played
-                    || played > playback.cutoff.unwrap_or(playback.sent)
-                    || playback
-                        .played
-                        .is_some_and(|current| played < current && !truncate)
-                {
-                    return Err(
-                        "playback acknowledgement is outside the sent audio timeline".into(),
-                    );
-                }
-                playback.played = Some(played);
-                playback.committed = if truncate {
-                    committed
-                } else {
-                    playback.committed.max(committed)
-                };
-                if truncate {
-                    playback.truncate(committed);
-                }
+                playback.acknowledge(played, committed, truncate)?;
                 let ledger = playback.ledger();
                 if truncate && self.is_active(number) {
                     self.interrupt("audio_truncated", &mut events);
@@ -763,6 +800,7 @@ impl Session {
                     return Err("invalid assistant audio truncation range".into());
                 }
                 playback.played = Some(samples);
+                playback.acknowledged = Some(samples);
                 playback.committed = samples;
                 playback.truncate(samples);
                 if self.is_active(number) {
@@ -778,6 +816,7 @@ impl Session {
     }
 
     fn clear_input(&mut self) {
+        self.check.take();
         self.audio.clear();
         self.manual.clear();
         self.vad.reset(self.samples / 16);
@@ -803,7 +842,13 @@ impl Session {
         if audio.is_empty() {
             return Err("commit requires buffered speech".into());
         }
-        self.vad.reset(self.samples / 16);
+        self.check.take();
+        if let Some(ms) = self.vad.finish(self.samples / 16) {
+            events.push(
+                json!({"type":"input_audio_buffer.speech_stopped","audio_end_ms":ms,
+                "item_id":self.user_id(self.turn + 1)}),
+            );
+        }
         let previous = self.history.back().map(|turn| {
             if turn.playback.is_some() {
                 self.assistant_id(turn.number)
@@ -892,17 +937,14 @@ impl Session {
                 .rev()
                 .find(|turn| {
                     turn.playback.as_ref().is_some_and(|p| {
-                        !p.audio.is_empty() && p.cutoff.is_none() && p.played_now() < p.sent
+                        !p.audio.is_empty() && !p.interrupted && p.played_now() < p.sent
                     })
                 })
                 .map(|turn| turn.number)
         });
         let Some(number) = number else { return false };
         if let Some(playback) = self.playback_mut(number) {
-            let played = playback.cutoff.unwrap_or_else(|| playback.played_now());
-            playback.played = Some(played);
-            playback.committed = played;
-            playback.truncate(played);
+            playback.interrupt();
         }
         self.epoch += 1;
         if reason != "output_audio_buffer_cleared" {
@@ -916,7 +958,6 @@ impl Session {
     }
 
     fn finish(&mut self, number: u64, status: &str, reason: Option<&str>, events: &mut Vec<Value>) {
-        let commit_on_done = self.settings.commit_on_done;
         let Some(playback) = self.playback_mut(number) else {
             return;
         };
@@ -924,7 +965,7 @@ impl Session {
             return;
         }
         playback.done = true;
-        if status == "completed" && commit_on_done && playback.cutoff.is_none() {
+        if status == "completed" && playback.commit_on_done && playback.cutoff.is_none() {
             playback.committed = playback.sent;
         }
         let text = if status == "completed" {
@@ -988,17 +1029,20 @@ impl Session {
         {
             let _ = self.commit(true, events);
         }
-        if self.check_inflight {
+        if self.check.is_some() {
             return;
         }
         if let Some(number) = self.queued.take() {
             self.start_reply(number, state, sender, events);
         } else if self.settings.vad.is_some() && self.settings.auto_response {
             if let Some((revision, threshold)) = self.audio.next_check() {
-                self.check_inflight = true;
+                let cancelled = Arc::new(AtomicBool::new(false));
+                self.check = Some(InferenceJob {
+                    number: revision,
+                    cancelled: cancelled.clone(),
+                });
                 let state = state.clone();
                 let sender = sender.clone();
-                let dropped = self.dropped.clone();
                 let language = self.settings.language;
                 let said = self
                     .history
@@ -1008,7 +1052,7 @@ impl Session {
                     .unwrap_or_default();
                 let audio = self.audio.utterance.clone();
                 tokio::spawn(async move {
-                    let result = inference(&state, dropped, move |backend| {
+                    let result = inference(&state, cancelled, move |backend| {
                         let text = &backend.text;
                         let template = text
                             .compiled_chat_template
@@ -1053,9 +1097,14 @@ impl Session {
         let Some(turn) = self.history.back_mut().filter(|turn| turn.number == number) else {
             return;
         };
-        turn.playback = Some(Playback::default());
+        turn.playback = Some(Playback {
+            commit_on_done: self.settings.commit_on_done,
+            ..Playback::default()
+        });
+        let audio = turn.audio.clone();
+        let image = turn.image.take();
         let cancelled = Arc::new(AtomicBool::new(false));
-        self.reply = Some(ReplyJob {
+        self.reply = Some(InferenceJob {
             number,
             cancelled: cancelled.clone(),
         });
@@ -1075,6 +1124,7 @@ impl Session {
         let history: Vec<_> = self
             .history
             .iter()
+            .take_while(|turn| turn.number != number)
             .map(|turn| {
                 let heard = turn.playback.as_ref().and_then(|playback| {
                     let audio = playback.audio.get(..playback.committed)?;
@@ -1085,13 +1135,25 @@ impl Session {
                     .as_ref()
                     .map(Playback::heard_text)
                     .unwrap_or_default();
-                (turn.audio.clone(), turn.image.clone(), heard, said)
+                HistoryTurn {
+                    user: turn.audio.clone(),
+                    assistant_audio: heard,
+                    spoken: said,
+                }
             })
             .collect();
         tokio::spawn(async move {
             let updates = sender.clone();
             let result = inference(&state, cancelled.clone(), move |backend| {
-                synthesize_reply(backend, number, &settings, history, &updates, &cancelled)
+                let prompt = TurnPrompt {
+                    history: &history,
+                    audio: audio.as_ref(),
+                    image: image.as_deref().map(Vec::as_slice),
+                    instructions: settings.instructions.as_deref(),
+                    language: settings.language,
+                    max_tokens: settings.max_tokens,
+                };
+                synthesize_reply(backend, number, &settings, prompt, &updates, &cancelled)
             })
             .await;
             let _ = sender
@@ -1111,7 +1173,14 @@ impl Session {
                 threshold,
                 result,
             } => {
-                self.check_inflight = false;
+                if !self
+                    .check
+                    .as_ref()
+                    .is_some_and(|job| job.number == revision)
+                {
+                    return events;
+                }
+                self.check.take();
                 if self.audio.complete_check(revision)
                     && self.settings.vad.is_some()
                     && self.settings.auto_response
@@ -1252,18 +1321,11 @@ impl TokenSink for ThinkerSink<'_> {
     }
 }
 
-type Conversation = Vec<(
-    Arc<Vec<f32>>,
-    Option<Arc<Vec<u8>>>,
-    Option<Vec<f32>>,
-    String,
-)>;
-
 fn synthesize_reply(
     backend: &AudioChatBackend,
     turn: u64,
     settings: &Settings,
-    history: Conversation,
+    prompt: TurnPrompt<'_>,
     sender: &mpsc::Sender<Update>,
     cancelled: &AtomicBool,
 ) -> Result<String, String> {
@@ -1273,48 +1335,14 @@ fn synthesize_reply(
         .as_ref()
         .as_ref()
         .ok_or("Sophon realtime needs a chat template")?;
-    let camera = history
-        .last()
-        .is_some_and(|(_, image, _, _)| image.is_some());
-    let mut instructions = settings
-        .instructions
-        .as_deref()
-        .unwrap_or(settings.language.instructions())
-        .to_owned();
-    if camera {
-        instructions.push('\n');
-        instructions.push_str(settings.language.camera_instructions());
-    }
-    let mut messages = vec![ChatMessage::text("system", &instructions)];
-    let mut audio = Vec::new();
-    let mut images = Vec::new();
-    for (user, image, reply, said) in history {
-        messages.push(if let Some(image) = image {
-            images.push(image.as_ref().clone());
-            ChatMessage {
-                role: "user".into(),
-                content: json!([{"type":"image"},{"type":"text","text":"<|audio|>"}]),
-            }
-        } else {
-            ChatMessage::text("user", "<|audio|>")
-        });
-        audio.push(user.as_ref().clone());
-        if let Some(reply) = reply {
-            messages.push(ChatMessage::text("assistant", "<|audio|>"));
-            audio.push(reply);
-        } else if !said.is_empty() {
-            messages.push(ChatMessage::text("assistant", &said));
-        }
-    }
-    let ids = render_tokens(
-        text.tokenizer.as_ref(),
-        template,
-        &messages,
-        true,
-        Some(false),
-    )?;
-    let mut request = GenerationRequest::new(ids, settings.max_tokens);
-    request.images = images;
+    let mut runtime = text
+        .runtime
+        .as_ref()
+        .ok_or("missing audio runtime")?
+        .lock()
+        .map_err(|error| error.to_string())?;
+    let (mut request, audio) =
+        prompt.prepare(runtime.as_ref(), text.tokenizer.as_ref(), template)?;
     request.sampling.temperature = settings.temperature;
     let cancelled = || cancelled.load(Ordering::Relaxed) || sender.is_closed();
     std::thread::scope(|scope| -> Result<String, String> {
@@ -1360,17 +1388,8 @@ fn synthesize_reply(
             sender,
             cancelled: &cancelled,
         };
-        let result = {
-            let mut runtime = text
-                .runtime
-                .as_ref()
-                .ok_or("missing audio runtime")?
-                .lock()
-                .map_err(|error| error.to_string())?;
-            runtime
-                .validate_audio_request(&request, &audio)
-                .and_then(|()| runtime.generate_audio(&request, &audio, &mut sink))
-        };
+        let result = runtime.generate_audio(&request, &audio, &mut sink);
+        drop(runtime);
         if let Ok(result) = &result {
             let _ = sink.prefixes.send((result.text.clone(), true));
         }
@@ -1438,8 +1457,13 @@ async fn run(mut socket: WebSocket, state: AppState, vad: Arc<SileroVadModel>) {
                     _ => continue,
                 }
             }
-            Some(update) = receiver.recv() => session.update(update),
-            _ = &mut idle => vec![json!({"type":"session.closed","reason":"timeout"})],
+            Some(update) = receiver.recv() => {
+                idle.as_mut().reset(tokio::time::Instant::now() + IDLE_TIMEOUT);
+                session.update(update)
+            },
+            _ = &mut idle, if session.reply.is_none() && session.check.is_none() => {
+                vec![json!({"type":"session.closed","reason":"timeout"})]
+            },
         };
         let close = events.iter().any(|event| event["type"] == "session.closed");
         if !close {
@@ -1503,5 +1527,22 @@ mod tests {
         assert_eq!(playback.audio.len(), 24_000);
         assert_eq!(playback.ledger()["sent_ms"], 2000);
         assert_eq!(playback.ledger()["committed_ms"], 1000);
+    }
+
+    #[test]
+    fn interrupted_ack_only_keeps_the_confirmed_prefix_and_allows_a_late_ack() {
+        let mut playback = Playback {
+            audio: vec![0.1; 48_000],
+            sent: 48_000,
+            ..Playback::default()
+        };
+        playback.acknowledge(24_000, 2400, false).unwrap();
+        playback.interrupt();
+        assert_eq!(playback.committed, 2400);
+        assert_eq!(playback.audio.len(), 48_000);
+        playback.acknowledge(27_600, 27_600, true).unwrap();
+        assert_eq!(playback.committed, 27_600);
+        assert_eq!(playback.audio.len(), 27_600);
+        assert!(playback.acknowledge(30_000, 30_000, false).is_err());
     }
 }

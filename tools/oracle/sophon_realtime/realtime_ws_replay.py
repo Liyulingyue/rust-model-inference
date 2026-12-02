@@ -1,0 +1,443 @@
+"""Replay 16 kHz mono PCM16 speech against the Sophon /v1/realtime endpoint."""
+
+from __future__ import annotations
+
+import argparse
+from array import array
+import base64
+from contextlib import contextmanager
+import hashlib
+import json
+import math
+from pathlib import Path
+import sys
+from time import monotonic
+import wave
+
+import websocket
+
+
+INPUT_RATE = 16_000
+OUTPUT_RATE = 24_000
+CHUNK_MS = 100
+CHUNK_BYTES = INPUT_RATE * CHUNK_MS // 1000 * 2
+SILENCE = bytes(CHUNK_BYTES)
+CREATED = "response.created"
+DELTA = "response.output_audio.delta"
+DONE = "response.done"
+START = "input_audio_buffer.speech_started"
+STOP = "input_audio_buffer.speech_stopped"
+COMMIT = "input_audio_buffer.committed"
+LISTEN = "response.listen"
+ACK = "playback.acknowledged"
+OVERLAP = "overlap.decision"
+MILESTONES = {
+    CREATED, DELTA, DONE, START, STOP, COMMIT, LISTEN, ACK, OVERLAP,
+    "session.created", "session.updated", "error",
+}
+
+
+class ReplayError(RuntimeError):
+    pass
+
+
+def require(condition, message):
+    if not condition:
+        raise ReplayError(message)
+
+
+def identifier(body, key):
+    value = body.get(key)
+    require(isinstance(value, str) and value, f"missing {key} in {body}")
+    return value
+
+
+def read_pcm(path):
+    with wave.open(str(path), "rb") as audio:
+        require(
+            (audio.getnchannels(), audio.getsampwidth(), audio.getframerate()) == (1, 2, INPUT_RATE),
+            f"{path}: expected mono PCM16 WAV at {INPUT_RATE} Hz",
+        )
+        samples = audio.getnframes()
+        pcm = audio.readframes(samples)
+    require(samples and len(pcm) == samples * 2, f"{path}: empty or truncated WAV")
+    return pcm
+
+
+class Wire:
+    def __init__(self, socket, timeout, events):
+        self.socket = socket
+        self.timeout = timeout
+        self.events = events
+        self.started = monotonic()
+
+    def record(self, direction, event):
+        row = {"ms": round((monotonic() - self.started) * 1000, 3), "direction": direction}
+        for name in (
+            "type", "event_id", "response_id", "item_id", "action", "audio_start_ms",
+            "audio_end_ms", "played_ms", "committed_ms", "sample_rate_hz", "format",
+            "response_create", "error", "metadata",
+        ):
+            if name in event:
+                row[name] = event[name]
+        for name in ("session", "response"):
+            nested = event.get(name)
+            if isinstance(nested, dict):
+                for key in ("id", "status", "status_details"):
+                    if key in nested:
+                        row[f"{name}_{key}"] = nested[key]
+        for name in ("audio", "delta"):
+            if isinstance(event.get(name), str):
+                row[f"{name}_chars"] = len(event[name])
+        self.events.append(row)
+
+    def send(self, kind, **fields):
+        event_id = f"replay-{len(self.events) + 1}"
+        event = {"type": kind, "event_id": event_id, **fields}
+        self.socket.settimeout(self.timeout)
+        self.socket.send(json.dumps(event))
+        self.record("send", event)
+        return event_id
+
+    def append(self, pcm):
+        for offset in range(0, len(pcm), CHUNK_BYTES):
+            chunk = pcm[offset : offset + CHUNK_BYTES].ljust(CHUNK_BYTES, b"\0")
+            self.send("input_audio_buffer.append", audio=base64.b64encode(chunk).decode("ascii"))
+
+    def recv(self, deadline):
+        timeout = deadline - monotonic()
+        if timeout <= 0:
+            return None
+        self.socket.settimeout(timeout)
+        try:
+            raw = self.socket.recv()
+        except websocket.WebSocketTimeoutException:
+            return None
+        require(isinstance(raw, str) and raw, "WebSocket closed or sent non-text data")
+        event = json.loads(raw)
+        require(isinstance(event, dict) and isinstance(event.get("type"), str), "invalid event")
+        self.record("recv", event)
+        return event
+
+    def expect(self, *kinds, skip=(), deadline=None):
+        if deadline is None:
+            deadline = monotonic() + self.timeout
+        while (event := self.recv(deadline)) is not None:
+            kind = event["type"]
+            if kind in kinds:
+                return event
+            if kind in MILESTONES and kind not in skip:
+                detail = event.get("error", kind)
+                raise ReplayError(f"expected {kinds}, received {detail}")
+        raise ReplayError(f"timed out waiting for {kinds}")
+
+    def expect_quiet(self):
+        deadline = monotonic() + 0.25
+        while (event := self.recv(deadline)) is not None:
+            require(event["type"] not in MILESTONES, f"unexpected event while waiting: {event}")
+
+    def reject(self, kind, **fields):
+        event_id = self.send(kind, **fields)
+        error = self.expect("error")["error"]
+        require(
+            (error.get("type"), error.get("code"), error.get("event_id"))
+            == ("invalid_request_error", "invalid_event", event_id),
+            f"unexpected error for {kind} {event_id}: {error}",
+        )
+
+
+@contextmanager
+def connect(args, events, *, vad, auto_response=True):
+    socket = websocket.create_connection(args.url, timeout=args.timeout)
+    try:
+        wire = Wire(socket, args.timeout, events)
+        settings = {
+            "input_audio_format": "pcm16",
+            "output_audio_format": "pcm16",
+            "turn_detection": {"type": "server_vad"} if vad else None,
+            "overlap_policy": "barge_in_on_speech",
+            "extra_body": {
+                "language": "zh", "turn_fallback_s": args.turn_fallback_s,
+                "auto_response": auto_response,
+            },
+            "max_output_tokens": args.max_output_tokens,
+        }
+        if args.instructions is not None:
+            settings["instructions"] = args.instructions
+        wire.send("session.update", session=settings)
+        event = wire.expect("session.created", "session.updated")
+        session_id = identifier(event["session"], "id")
+        if event["type"] == "session.created":
+            updated = wire.expect("session.updated")["session"]
+            require(identifier(updated, "id") == session_id, "session ID changed on update")
+        yield wire, session_id
+    finally:
+        socket.close()
+
+
+class AudioReply:
+    def __init__(self, event):
+        self.response_id = identifier(event["response"], "id")
+        self.item_id = f"item_{self.response_id}"
+        self.pcm = bytearray()
+        self.first_audio_ms = None
+        self.started = monotonic()
+
+    def add(self, event):
+        require(
+            (event.get("response_id"), event.get("item_id")) == (self.response_id, self.item_id),
+            "audio delta IDs do not match the active response",
+        )
+        require(
+            (event.get("format"), event.get("sample_rate_hz")) == ("pcm16", OUTPUT_RATE),
+            "audio delta must declare 24 kHz PCM16",
+        )
+        data = base64.b64decode(event["delta"], validate=True)
+        require(data and len(data) % 2 == 0, "audio delta is empty or has a partial PCM16 sample")
+        if self.first_audio_ms is None:
+            self.first_audio_ms = (monotonic() - self.started) * 1000
+        self.pcm.extend(data)
+
+    def status(self, event):
+        response = event["response"]
+        require(response.get("id") == self.response_id, "response.done ID does not match response.created")
+        return identifier(response, "status")
+
+    def finish(self, wire):
+        deadline = monotonic() + wire.timeout
+        while (event := wire.expect(DELTA, DONE, deadline=deadline))["type"] == DELTA:
+            self.add(event)
+        require(self.status(event) == "completed", f"response did not complete: {event['response']}")
+        return self.stats()
+
+    def stats(self):
+        require(self.pcm, "response contained no audio")
+        samples = array("h")
+        samples.frombytes(self.pcm)
+        if sys.byteorder != "little":
+            samples.byteswap()
+        rms = math.sqrt(sum(sample * sample for sample in samples) / len(samples)) / 32768
+        require(rms > 1 / 32768, "audio RMS must exceed one PCM16 quantization step")
+        return {
+            "response_id": self.response_id,
+            "item_id": self.item_id,
+            "sample_rate_hz": OUTPUT_RATE,
+            "samples": len(samples),
+            "duration_ms": len(samples) * 1000 / OUTPUT_RATE,
+            "rms": rms,
+            "peak": max(map(abs, samples)) / 32768,
+            "pcm_sha256": hashlib.sha256(self.pcm).hexdigest(),
+            "first_audio_ms_after_created": self.first_audio_ms,
+        }
+
+    def ack(self, wire):
+        played_ms = len(self.pcm) * 1000 // (2 * OUTPUT_RATE)
+        wire.send(
+            "playback.ack",
+            response_id=self.response_id,
+            item_id=self.item_id,
+            played_ms=played_ms,
+            committed_ms=played_ms,
+        )
+        event = wire.expect(ACK)["event"]
+        require(
+            (event.get("response_id"), event.get("item_id"), event.get("played_ms"), event.get("committed_ms"))
+            == (self.response_id, self.item_id, played_ms, played_ms),
+            f"playback acknowledgment did not match the sent ledger: {event}",
+        )
+
+
+def manual(args, events, clip, _):
+    with connect(args, events, vad=False) as (wire, session_id):
+        wire.append(clip)
+        wire.send("input_audio_buffer.commit", response_create=False)
+        commit = wire.expect(COMMIT)
+        wire.expect_quiet()
+        wire.send("response.create")
+        reply = AudioReply(wire.expect(CREATED))
+        audio = reply.finish(wire)
+        reply.ack(wire)
+        wire.reject("response.cancel", response_id=reply.response_id)
+        if args.pcm_output is not None:
+            args.pcm_output.write_bytes(reply.pcm)
+    return {"session_id": session_id, "input_item_id": identifier(commit, "item_id"), "audio": audio}
+
+
+def silence_diagnostics(event):
+    metadata = event["metadata"]
+    for field in ("finished_probability", "backchannel_probability", "threshold"):
+        value = metadata.get(field)
+        require(type(value) in (int, float) and 0 <= value <= 1, f"invalid {field}: {metadata}")
+    return metadata
+
+
+def automatic(args, events, clip, _):
+    with connect(args, events, vad=True) as (wire, session_id):
+        wire.append(SILENCE * 3)
+        wire.expect_quiet()
+        wire.append(clip)
+        wire.append(SILENCE * (args.tail_silence_ms // CHUNK_MS))
+        started = wire.expect(START)
+        start_ms = started.get("audio_start_ms")
+        require(type(start_ms) is int and start_ms >= 0, f"invalid speech start: {started}")
+        stopped = None
+        listen = None
+        input_item_id = None
+        reply = None
+        audio = None
+        deadline = monotonic() + wire.timeout
+        while stopped is None or (listen is None and audio is None):
+            event = wire.expect(STOP, LISTEN, COMMIT, CREATED, DELTA, DONE, deadline=deadline)
+            kind = event["type"]
+            if kind == STOP:
+                require(stopped is None, "duplicate speech_stopped")
+                stopped = event.get("audio_end_ms")
+                require(type(stopped) is int and stopped > start_ms, f"invalid speech end: {event}")
+            elif kind == LISTEN:
+                require(reply is None, "turn switched to listen after creating a response")
+                listen = silence_diagnostics(event)
+            elif kind == COMMIT:
+                require(reply is None and input_item_id is None, "unexpected automatic commit")
+                input_item_id = identifier(event, "item_id")
+            elif kind == CREATED:
+                require(reply is None, "multiple responses for one input turn")
+                reply = AudioReply(event)
+            else:
+                require(reply is not None and audio is None, f"{kind} outside an active response")
+                if kind == DELTA:
+                    reply.add(event)
+                else:
+                    require(reply.status(event) == "completed", "automatic response failed")
+                    audio = reply.stats()
+        if reply is not None:
+            if audio is None:
+                audio = reply.finish(wire)
+            reply.ack(wire)
+    return {
+        "session_id": session_id, "start_ms": start_ms, "end_ms": stopped,
+        "input_item_id": input_item_id, "listen": listen, "audio": audio,
+    }
+
+
+def barge(args, events, clip, interrupt):
+    with connect(args, events, vad=True, auto_response=False) as (wire, session_id):
+        wire.append(clip)
+        wire.send("input_audio_buffer.commit")
+        started = wire.expect(START)
+        stopped = wire.expect(STOP)
+        committed = wire.expect(COMMIT)
+        require(started["item_id"] == stopped["item_id"] == committed["item_id"],
+                "early commit changed the active input item ID")
+        reply = AudioReply(wire.expect(CREATED))
+        reply.add(wire.expect(DELTA))
+        # Keep the first response in the playback ledger while replaying real speech.
+        wire.append(interrupt)
+        start_ms = None
+        decision = None
+        terminal = None
+        deadline = monotonic() + wire.timeout
+        while decision is None or terminal is None:
+            event = wire.expect(START, DELTA, DONE, OVERLAP, skip=(STOP, LISTEN), deadline=deadline)
+            if event["type"] == START:
+                require(start_ms is None, "duplicate speech_started during barge-in")
+                start_ms = event.get("audio_start_ms")
+                require(type(start_ms) is int and start_ms >= 0, f"invalid speech start: {event}")
+            elif event["type"] == DELTA:
+                require(terminal is None and decision is None, "old audio arrived after the barge-in")
+                reply.add(event)
+            elif event["type"] == DONE:
+                require(terminal is None, "duplicate response.done")
+                terminal = reply.status(event)
+                require(
+                    (decision is None and terminal == "completed")
+                    or (decision is not None and terminal == "cancelled"),
+                    f"unexpected barge-in response status: {event['response']}",
+                )
+                if terminal == "cancelled":
+                    identifier(event["response"]["status_details"], "reason")
+            else:
+                require(decision is None and event.get("action") == "barge_in", f"unexpected overlap: {event}")
+                require(start_ms is not None, "overlap decision arrived before the second speech_started")
+                decision = event
+                for field in ("response_id", "item_id"):
+                    if field in event:
+                        require(event[field] == getattr(reply, field), f"overlap {field} mismatch")
+        wire.reject("response.cancel", response_id=reply.response_id)
+        wire.reject(
+            "playback.ack", response_id=reply.response_id, item_id=f"{reply.item_id}-stale",
+            played_ms=0, committed_ms=0,
+        )
+        wire.send("input_audio_buffer.commit")
+        resumed = wire.expect(COMMIT, skip=(START, STOP, LISTEN))
+        require(identifier(resumed, "item_id") != reply.item_id, "second turn reused an assistant item ID")
+        next_reply = AudioReply(wire.expect(CREATED))
+        require(next_reply.response_id != reply.response_id, "second turn reused a response ID")
+        next_audio = next_reply.finish(wire)
+        next_reply.ack(wire)
+        return {
+            "session_id": session_id, "speech_start_ms": start_ms,
+            "interrupted": reply.stats(), "prior_status": terminal,
+            "next_audio": next_audio,
+        }
+
+
+def reconnect(args, events, _clip, _interrupt):
+    ids = []
+    for _ in range(2):
+        attempt = {"events": []}
+        events.append(attempt)
+        with connect(args, attempt["events"], vad=False) as (_, session_id):
+            attempt["connection"] = session_id
+            ids.append(session_id)
+    before, after = ids
+    require(before != after, "reconnect reused the previous session ID")
+    return {"previous_session_id": before, "session_id": after}
+
+
+def main():
+    scenarios = {"manual": manual, "auto": automatic, "barge": barge, "reconnect": reconnect}
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--url", default="ws://127.0.0.1:8000/v1/realtime")
+    parser.add_argument("--scenario", choices=(*scenarios, "all"), default="all")
+    parser.add_argument("--wav", type=Path, help="mono 16 kHz PCM16 spoken fixture")
+    parser.add_argument("--barge-wav", type=Path, help="second spoken fixture, defaulting to --wav")
+    parser.add_argument("--max-output-tokens", type=int, default=32)
+    parser.add_argument("--instructions", help="override the session system instructions")
+    parser.add_argument("--pcm-output", type=Path, help="save the manual scenario's 24 kHz PCM16")
+    parser.add_argument("--turn-fallback-s", type=float, default=3.0)
+    parser.add_argument("--tail-silence-ms", type=int, default=900)
+    parser.add_argument("--timeout", type=float, default=180.0, help="seconds per protocol phase")
+    args = parser.parse_args()
+    if args.pcm_output is not None and args.scenario not in ("manual", "all"):
+        parser.error("--pcm-output requires the manual scenario")
+    if args.scenario != "reconnect" and args.wav is None:
+        parser.error("--wav is required for speech scenarios")
+    if args.tail_silence_ms < CHUNK_MS or args.tail_silence_ms % CHUNK_MS:
+        parser.error("--tail-silence-ms must be a positive multiple of 100")
+    if (
+        not math.isfinite(args.timeout) or args.timeout <= 0
+        or not math.isfinite(args.turn_fallback_s) or args.turn_fallback_s <= 0
+        or args.max_output_tokens <= 0
+    ):
+        parser.error("timeouts and max-output-tokens must be positive")
+    try:
+        clip = read_pcm(args.wav) if args.wav else b""
+        interrupt = read_pcm(args.barge_wav) if args.barge_wav else clip
+    except (ReplayError, OSError, EOFError, wave.Error) as error:
+        parser.error(str(error))
+    report = {}
+    selected = scenarios if args.scenario == "all" else (args.scenario,)
+    for name in selected:
+        events = []
+        result = {"events": events}
+        try:
+            result.update(scenarios[name](args, events, clip, interrupt), status="passed")
+        except (ReplayError, websocket.WebSocketException, OSError, ValueError, KeyError) as error:
+            result.update(status="failed", error=str(error))
+        report[name] = result
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0 if all(result["status"] == "passed" for result in report.values()) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
