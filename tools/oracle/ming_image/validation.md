@@ -904,8 +904,17 @@ prompt, seed and schedule fixed, the PNG passed against the Q8_0 Auto CLI
 edit at MAE `0.00117683`, with a maximum channel difference of one byte.
 The CPU HTTP edit PNG SHA-256 was
 `f53747e11e9f6d67e71d2c89ded01c23b21e67777cc94a03994baa30d360ceb2`.
-The runtime matrix for the original checkpoint and GGUF packs reaches 55 of
-132 combinations across both hosts.
+
+The Mac completed the remaining Q8_0 strict Vulkan cases. Each ran 34 DiT
+attention calls and 37 VAE decoder convolutions on MoltenVK. Both HTTP
+routes returned 200. The strict HTTP generation PNG passed the comparison
+against the Auto CLI with MAE `0.000382185` and a maximum channel difference
+of one byte. Strict CLI and HTTP edits matched by SHA-256
+`2262378d03f118ba2de7646fc03d711940428c36365c0a64a384f32d4ee02447`.
+The edit PNG passed against the Auto CLI edit with MAE `0.000186205` and a
+maximum channel difference of one byte. Q8_0 has completed all 12 runtime
+combinations across the two hosts. The matrix for all formats reaches 58 of
+132 combinations.
 
 The independent BF16 vision run used the transparent image from the window
 probe above. The first failed checkpoint was zero-based block 17 at
@@ -956,7 +965,7 @@ passing shared-conditioning generation comparison against the reference.
 | F32 GGUF | Implemented / not run | CLI without a Vulkan driver fell back to CPU and passed the image comparison against strict Vulkan. Auto-device, CLI edit, and HTTP pending. | CLI generation passed all 45 same-pack diffusion and image checks with common conditioning. CLI edit and HTTP pending. |
 | F16 GGUF | CLI generation returned a 1024 × 1024 RGBA PNG on explicit CPU in 2,160.340 seconds and passed the PNG comparison against Auto HTTP. CLI edit and HTTP pending. | HTTP generation used RADV and passed the PNG comparison against CPU CLI. HTTP edit and CLI pending. | CLI generation passed 45 checks. CLI and HTTP editing each passed 47 checks with common conditioning. Both CLI and HTTP capabilities completed on RADV with matching PNGs for each capability. Independent text and image exceeded their gates. |
 | BF16 GGUF | Implemented / not run | CLI generation passed all 45 same-pack diffusion and image checks with common conditioning. CLI edit and HTTP pending. | Implemented / not run |
-| Q8_0 GGUF | CLI generation passed the same-GGUF DiT and decoder checks with common conditioning. CLI edit returned a 1024 × 1024 RGBA PNG. Both HTTP routes passed the same-pack Mac Auto CLI pixel comparisons. The CPU CLI edit pixel comparison is pending. | HTTP generation and edit completed on RADV at `63acd4c`. The edit passed all 47 same-pack diffusion and image checks with common conditioning. Auto CLI generation and editing completed on MoltenVK with the same GGUF. Independent text replay exceeded the gate. | CLI generation passed the same-GGUF DiT and decoder checks with common conditioning. The image gate against unquantized weights failed. Edit and HTTP pending. |
+| Q8_0 GGUF | CLI generation passed the same-GGUF DiT and decoder checks with common conditioning. CLI edit returned a 1024 × 1024 RGBA PNG. Both HTTP routes passed the same-pack Mac Auto CLI pixel comparisons. The CPU CLI edit pixel comparison is pending. | HTTP generation and edit completed on RADV at `63acd4c`. The edit passed all 47 same-pack diffusion and image checks with common conditioning. Auto CLI generation and editing completed on MoltenVK with the same GGUF. Independent text replay exceeded the gate. | CLI and HTTP generation and editing completed on RADV or MoltenVK. The strict Mac CLI and HTTP edits matched by SHA-256. CLI generation passed the same-GGUF DiT and decoder checks with common conditioning. The image gate against unquantized weights failed. |
 | Q4_0 GGUF | Implemented / not run | Implemented / not run | CLI generation passed all 45 same-pack checks with common conditioning. CLI edit and HTTP pending. |
 | Q4_1 GGUF | Implemented / not run | Implemented / not run | CLI generation passed all 45 same-pack checks with common conditioning. CLI edit and HTTP pending. |
 | Q4_K GGUF | Implemented / not run | HTTP generation ran on RADV and passed the comparison against strict CLI. CLI and HTTP editing pending. | CLI generation and all 45 same-pack diffusion and image checks passed with common conditioning. Chained Bailing replay exceeded the text gate. CLI edit and HTTP pending. |
@@ -966,6 +975,9 @@ passing shared-conditioning generation comparison against the reference.
 The GGUF converter passed unit checks for all formats and produced the real
 Q8_0 pack with SHA-256
 `d48e1ec3ef371b74fb644f635f0befe2a41d39dd09b93f967a624fd1e4a37d00`.
+The Mac also reproduced the 97,184,151,744-byte F32 export with the Linux
+pack's SHA-256
+`bef45219b5862c26d6898eedf76dd3a720020cce7e2ef27761db1e60f6b4e166`.
 The matrix applies to both text-to-image and reference editing. The official
 reference produced 1024 × 1024 RGBA outputs for both. The native edit entry
 validates the reference input in the HTTP handler, and its Vision tests

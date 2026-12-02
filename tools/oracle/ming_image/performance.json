@@ -486,10 +486,23 @@
       "cumulative_submissions": 0,
       "gguf_sha256": "d48e1ec3ef371b74fb644f635f0befe2a41d39dd09b93f967a624fd1e4a37d00"
     },
+    "rust_q8_0_vulkan_http": {
+      "host_threads": 8,
+      "conditioning_s": 28.531,
+      "denoise_s": 422.475,
+      "decode_s": 36.944,
+      "request_s": 488.125,
+      "wall_s": 489.852,
+      "cumulative_submissions": 5739,
+      "device_attention_calls": 34,
+      "device_vae_convolutions": 37,
+      "gguf_sha256": "d48e1ec3ef371b74fb644f635f0befe2a41d39dd09b93f967a624fd1e4a37d00"
+    },
     "context": "Local runs on the same Mac. Each runtime computed its own text conditioning. The native comparison used the original mixed BF16/F32 Safetensors and recorded full parity traces. The Q8_0 runs used the same converted pack. Wall time includes checkpoint startup and PNG output."
   },
   "macos_reference_edit_2026_12_02": {
     "hardware": "Apple M3 Max, MoltenVK 1.4.2",
+    "rust_commit": "ae63fb4ffe14cae77313c218a84fe0212e99f8a0",
     "input": "Blue-circle RGBA reference, orange-circle edit prompt, 1024 x 1024 output, seed 42, one step",
     "gguf_sha256": "d48e1ec3ef371b74fb644f635f0befe2a41d39dd09b93f967a624fd1e4a37d00",
     "rust_q8_0_auto_cli": {
@@ -511,6 +524,27 @@
       "wall_s": 2931.370,
       "host_attention_calls": 34,
       "cumulative_submissions": 0
+    },
+    "rust_q8_0_vulkan_cli": {
+      "host_threads": 8,
+      "conditioning_s": 143.935,
+      "denoise_s": 758.754,
+      "decode_s": 34.940,
+      "wall_s": 939.507,
+      "cumulative_submissions": 11531,
+      "device_attention_calls": 34,
+      "device_vae_convolutions": 37
+    },
+    "rust_q8_0_vulkan_http": {
+      "host_threads": 8,
+      "conditioning_s": 185.746,
+      "denoise_s": 787.863,
+      "decode_s": 31.318,
+      "request_s": 1005.108,
+      "wall_s": 1006.822,
+      "cumulative_submissions": 11531,
+      "device_attention_calls": 34,
+      "device_vae_convolutions": 37
     },
     "context": "Observed runtime under local workloads. The CPU HTTP request overlapped with separate PyTorch diagnostics."
   }
