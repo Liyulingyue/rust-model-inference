@@ -2146,6 +2146,72 @@
         "error": "TimeoutError('timed out')",
         "result_sha256": "22e40d48edda9f5a14d0362dd6d7862628ba92f6782aaa78d56bda19cf83ec90"
       }
+    },
+    "public_entrypoints": {
+      "cpu": {
+        "mode": "cpu",
+        "chat": {
+          "text": "你好",
+          "token_ids": [
+            108386
+          ]
+        },
+        "scores": {
+          "single": {
+            "choice": "A",
+            "probabilities": {
+              "A": 0.994782030582428,
+              "B": 0.005218006670475006
+            },
+            "cli_http_max_abs": 0.0
+          },
+          "grouped": {
+            "choice": "A",
+            "probabilities": {
+              "A": 0.9978038668632507,
+              "B": 0.0021961673628538847
+            },
+            "cli_http_max_abs": 0.0
+          }
+        },
+        "traces": {
+          "grouped": {
+            "resident_decoder": 0,
+            "cpu_decoder": 2,
+            "sophon_projection": 0,
+            "cpu_replay": false
+          },
+          "server-initial": {
+            "resident_decoder": 0,
+            "cpu_decoder": 5,
+            "sophon_projection": 0,
+            "cpu_replay": false
+          },
+          "server": {
+            "resident_decoder": 0,
+            "cpu_decoder": 4,
+            "sophon_projection": 0,
+            "cpu_replay": false
+          },
+          "single": {
+            "resident_decoder": 0,
+            "cpu_decoder": 2,
+            "sophon_projection": 0,
+            "cpu_replay": false
+          }
+        },
+        "wall_seconds": {
+          "http_single": 277.47541581599944,
+          "http_grouped": 264.6831593989991
+        },
+        "retained_http": [
+          "chat",
+          "sse"
+        ],
+        "pass": true,
+        "result_sha256": "15081a89526df4e7af91e28277fe2a4e0d599a35f7628cb384194d30db74c893",
+        "http_timeout_seconds": 1200
+      }
     }
   }
 }

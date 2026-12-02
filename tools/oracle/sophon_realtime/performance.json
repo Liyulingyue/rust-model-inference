@@ -1372,6 +1372,17 @@
         "http_grouped": 257.5022154670005
       }
     },
-    "note": "Concurrent workloads share the 16-core quota. The streamed CPU reference includes layer dequantization."
+    "note": "Concurrent workloads share the 16-core quota. The streamed CPU reference includes layer dequantization.",
+    "audio_cpu_trace_and_references_seconds": {
+      "cli": 67.145,
+      "thinker-reference": 400.462,
+      "audio-reference": 13.605
+    },
+    "audio_public_seconds": {
+      "cpu": {
+        "http_single": 277.47541581599944,
+        "http_grouped": 264.6831593989991
+      }
+    }
   }
 }
