@@ -424,6 +424,7 @@ fn camera_frame(encoded: &str) -> Result<Vec<u8>, String> {
 
 #[derive(Default)]
 struct Playback {
+    language: Language,
     text: String,
     transcript: String,
     audio: Vec<f32>,
@@ -436,6 +437,7 @@ struct Playback {
     commit_on_done: bool,
     interrupted: bool,
     done: bool,
+    synthesis_complete: bool,
 }
 
 impl Playback {
@@ -500,14 +502,22 @@ impl Playback {
         if self.sent == 0 || self.committed == 0 {
             return String::new();
         }
-        let count = self.text.chars().count() * self.committed / self.sent;
+        let characters = self.text.chars().count();
+        let count = if self.synthesis_complete {
+            characters * self.committed / self.sent
+        } else {
+            // shortcut: estimate from speaking rate until the Talker provides audio/text alignment.
+            let per_second = match self.language {
+                Language::Chinese => 6,
+                Language::English => 12,
+            };
+            characters.min(self.committed * per_second / OUTPUT_RATE)
+        };
         let mut text: String = self.text.chars().take(count).collect();
-        if count < self.text.chars().count() {
-            if let Some(boundary) = text.rfind(' ') {
-                if text.ends_with(|c: char| c.is_ascii_alphanumeric()) {
-                    text.truncate(boundary + 1);
-                }
-            }
+        if text.ends_with(|c: char| c.is_ascii_alphanumeric())
+            && self.text[text.len()..].starts_with(|c: char| c.is_ascii_alphanumeric())
+        {
+            text.truncate(text.rfind(' ').map_or(0, |boundary| boundary + 1));
         }
         text
     }
@@ -1138,7 +1148,7 @@ enum Update {
     },
     Done {
         turn: u64,
-        result: Result<String, String>,
+        result: Result<(String, bool), String>,
     },
 }
 
@@ -1245,6 +1255,7 @@ impl Session {
         };
         let continuation = turn.continuation.clone();
         turn.playback = Some(Playback {
+            language: self.settings.language,
             commit_on_done: self.settings.commit_on_done,
             ..Playback::default()
         });
@@ -1385,8 +1396,9 @@ impl Session {
                     let item_id = self.assistant_id(turn);
                     if let Some(playback) = self.playback_mut(turn).filter(|p| !p.done) {
                         match result {
-                            Ok(text) => {
+                            Ok((text, synthesis_complete)) => {
                                 playback.text = text;
+                                playback.synthesis_complete = synthesis_complete;
                                 Self::transcript_delta(playback, response_id, item_id, &mut events);
                                 self.finish(turn, "completed", None, &mut events);
                             }
@@ -1476,7 +1488,7 @@ fn synthesize_reply(
     prompt: TurnPrompt<'_>,
     sender: &mpsc::Sender<Update>,
     cancelled: &AtomicBool,
-) -> Result<String, String> {
+) -> Result<(String, bool), String> {
     let text = &backend.text;
     let template = text
         .compiled_chat_template
@@ -1493,7 +1505,7 @@ fn synthesize_reply(
         prompt.prepare(runtime.as_ref(), text.tokenizer.as_ref(), template)?;
     request.sampling.temperature = settings.temperature;
     let cancelled = || cancelled.load(Ordering::Relaxed) || sender.is_closed();
-    std::thread::scope(|scope| -> Result<String, String> {
+    std::thread::scope(|scope| -> Result<(String, bool), String> {
         let (prefixes, receiver) = prefix_channel::sync_channel(16);
         let speech = &backend.speech;
         let voice = settings.voice.as_deref().unwrap_or(speech.default_voice());
@@ -1544,10 +1556,10 @@ fn synthesize_reply(
         drop(sink);
         let audio = talker.join().map_err(|_| "Sophon Talker worker panicked")?;
         let result = result?;
-        audio?;
-        Ok(crate::models::sophon_realtime::speech::display_text(
-            &result.text,
-            true,
+        let audio = audio?;
+        Ok((
+            crate::models::sophon_realtime::speech::display_text(&result.text, true),
+            audio.terminated,
         ))
     })
 }
@@ -1668,6 +1680,7 @@ mod tests {
             audio: vec![0.1; 48_000],
             sent: 48_000,
             committed: 48_000,
+            synthesis_complete: true,
             ..Playback::default()
         };
         playback.truncate(24_000);
@@ -1675,6 +1688,21 @@ mod tests {
         assert_eq!(playback.audio.len(), 24_000);
         assert_eq!(playback.ledger()["sent_ms"], 2000);
         assert_eq!(playback.ledger()["committed_ms"], 1000);
+    }
+
+    #[test]
+    fn interrupted_stream_cannot_count_unspoken_captions_as_played() {
+        let mut playback = Playback {
+            text: "早晨锻炼有助于唤醒身体、提升新陈代谢".into(),
+            sent: 2_880,
+            ..Playback::default()
+        };
+        playback.acknowledge(2_880, 2_880, false).unwrap();
+        assert!(playback.heard_text().is_empty());
+        playback.sent = 19_200;
+        playback.acknowledge(19_200, 19_200, false).unwrap();
+        playback.interrupt();
+        assert_eq!(playback.heard_text(), "早晨锻炼");
     }
 
     #[test]
@@ -1704,6 +1732,7 @@ mod tests {
             audio: vec![0.25; 48_000],
             sent: 48_000,
             done: true,
+            synthesis_complete: true,
             ..Playback::default()
         };
         playback.acknowledge(12_000, 12_000, false).unwrap();
