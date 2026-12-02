@@ -830,11 +830,33 @@ independent chain, the router input relative RMSE was `0.257602` and the
 selected sets differed in 191 of 256 active image rows and 11 of 38 text
 rows.
 
+The first independent Bailing divergence on this host is the first layer's
+BF16 QKV projection. The embeddings and the normalized QKV input matched.
+With that input, 122 of 903,168 projected values rounded differently. The
+QKV relative RMSE was `2.82e-5`, and the first block ended at `8.53e-4`.
+For the 122 differing values, the unrounded Rust accumulations had RMSE
+`4.26e-9` against an F64 sum of the same BF16 products. Once rounded,
+both runtimes were within `5.446e-5` RMSE of that arithmetic reference.
+Replacing those 122 sites with the nearest BF16 value from the F64 sum
+changed 93 values and reduced first-block relative RMSE to `5.79e-4` in
+the diagnostic.
+At the first routed block, a shared router input produced the same expert
+sets for all 256 image and 38 text rows. The independent logits changed
+the sets for eight image rows and one text row.
+
 With the same official conditioning and initial noise, the Rust Auto DiT
 passed at relative RMSE `5.22e-6` for velocity and `9.29e-6` for the final
 latent. The decoder received the official final latent and passed at
 `6.4e-7` relative RMSE. These checks used the same reference run and fixed
 gates as the independent comparison.
+
+The CPU replay of the two caption refiners reproduced the saved official
+and Rust traces within `8.03e-7` relative RMSE for their respective inputs.
+Starting from the projected official caption and changing only its direct
+rows to Rust's values produced relative RMSE `0.00625024` after the second
+refiner. Changing just the connector rows produced `0.0224452`. Changing
+both sets produced `0.0231907`. Each replay used the same native refiner
+weights, positions, and CPU operators.
 
 The Mac repeated the repository Q8_0 export in 206.21 seconds. The resulting
 26,947,367,424 bytes reproduced the Linux pack SHA-256
@@ -847,7 +869,14 @@ The Auto CLI edit returned a 1024 × 1024 RGBA PNG in 943.896 seconds with
 11,464 submissions, 34 DiT attention calls, and 37 decoder convolutions.
 Its PNG SHA-256 was
 `7ed6ef952e00d193a7bbc5653df8b613369d3b70979aa9c1160fff5a25e7892f`.
-The runtime matrix for the original checkpoint and GGUF packs reaches 53 of
+The same Q8_0 pack on the Mac returned HTTP 200 from
+`/v1/images/generations` on CPU with eight threads. The request took
+1,231.685 seconds and recorded 34 CPU DiT attention calls and zero Vulkan
+submissions. With the same prompt, seed and one-step schedule, the CPU HTTP
+and Auto CLI images passed the PNG gate at MAE `0.000528574` and a maximum
+channel difference of one byte. The CPU HTTP PNG SHA-256 was
+`0969eb459348214e9bfc51c9a7b2049175a03e164dc21420337787324031fa27`.
+The runtime matrix for the original checkpoint and GGUF packs reaches 54 of
 132 combinations across both hosts.
 
 The independent BF16 vision run used the transparent image from the window
@@ -859,6 +888,15 @@ All 34 vision checkpoints passed with shared inputs, with a worst relative
 RMSE of `0.00126765` at block 15. Sharing the official block-16 input brought
 block 17 relative RMSE to `2.853e-5`. The merger and projection used the
 official block-31 state and produced relative RMSE `0.00109042`.
+
+Replaying four affected windows through the pinned official block 17 with
+each runtime's own block-16 input reproduced the saved Rust output at
+relative RMSE `2.52e-5`. For those 256 patch rows, zero-based MLP intermediate
+channel 1727 accounted for 99.99886% of the squared error in `SiLU(gate) × up`.
+Replacing only that channel in the diagnostic reduced the block output
+difference norm from `10942.54` to `74.40`. An F32 replay of the same block
+and two inputs retained the amplification. The block's shared-input gate
+still passes, and the independent vision embedding error remains above `0.05`.
 
 ## Coverage
 
@@ -890,7 +928,7 @@ passing shared-conditioning generation comparison against the reference.
 | F32 GGUF | Implemented / not run | CLI without a Vulkan driver fell back to CPU and passed the image comparison against strict Vulkan. Auto-device, CLI edit, and HTTP pending. | CLI generation passed all 45 same-pack diffusion and image checks with common conditioning. CLI edit and HTTP pending. |
 | F16 GGUF | CLI generation returned a 1024 × 1024 RGBA PNG on explicit CPU in 2,160.340 seconds and passed the PNG comparison against Auto HTTP. CLI edit and HTTP pending. | HTTP generation used RADV and passed the PNG comparison against CPU CLI. HTTP edit and CLI pending. | CLI generation passed 45 checks. CLI and HTTP editing each passed 47 checks with common conditioning. Both CLI and HTTP capabilities completed on RADV with matching PNGs for each capability. Independent text and image exceeded their gates. |
 | BF16 GGUF | Implemented / not run | CLI generation passed all 45 same-pack diffusion and image checks with common conditioning. CLI edit and HTTP pending. | Implemented / not run |
-| Q8_0 GGUF | CLI generation passed the same-GGUF DiT and decoder checks with common conditioning. CLI edit returned a 1024 × 1024 RGBA PNG. The edit pixel comparison and HTTP are pending. | HTTP generation and edit completed on RADV at `63acd4c`. The edit passed all 47 same-pack diffusion and image checks with common conditioning. Auto CLI generation and editing completed on MoltenVK with the same GGUF. Independent text replay exceeded the gate. | CLI generation passed the same-GGUF DiT and decoder checks with common conditioning. The image gate against unquantized weights failed. Edit and HTTP pending. |
+| Q8_0 GGUF | CLI generation passed the same-GGUF DiT and decoder checks with common conditioning. CLI edit returned a 1024 × 1024 RGBA PNG. HTTP generation passed the same-pack Mac Auto CLI pixel comparison. HTTP editing and the CPU CLI edit pixel comparison are pending. | HTTP generation and edit completed on RADV at `63acd4c`. The edit passed all 47 same-pack diffusion and image checks with common conditioning. Auto CLI generation and editing completed on MoltenVK with the same GGUF. Independent text replay exceeded the gate. | CLI generation passed the same-GGUF DiT and decoder checks with common conditioning. The image gate against unquantized weights failed. Edit and HTTP pending. |
 | Q4_0 GGUF | Implemented / not run | Implemented / not run | CLI generation passed all 45 same-pack checks with common conditioning. CLI edit and HTTP pending. |
 | Q4_1 GGUF | Implemented / not run | Implemented / not run | CLI generation passed all 45 same-pack checks with common conditioning. CLI edit and HTTP pending. |
 | Q4_K GGUF | Implemented / not run | HTTP generation ran on RADV and passed the comparison against strict CLI. CLI and HTTP editing pending. | CLI generation and all 45 same-pack diffusion and image checks passed with common conditioning. Chained Bailing replay exceeded the text gate. CLI edit and HTTP pending. |
