@@ -251,6 +251,13 @@
         "cumulative_submissions": 5912,
         "context": "One-step 1024 x 1024 generation with the verified Q5_K pack and concurrent workloads."
       },
+      "http_q5_k_strict_vulkan_generation": {
+        "commit": "155e3d067d6156414e4d49e82b2fb464a6775762",
+        "host_threads": 6,
+        "request_s": 1420.88,
+        "cumulative_submissions": 6015,
+        "context": "One-step 1024 x 1024 generation with the same Q5_K pack and concurrent workloads."
+      },
       "q5_k_edit_entry_pair": {
         "host_threads": 6,
         "vulkan_cli_commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
@@ -324,6 +331,15 @@
         "denoise_s": 910.423,
         "decode_s": 87.499,
         "wall_s": 1337.465
+      },
+      "cli_original_safetensors_edit_cpu": {
+        "commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
+        "host_threads": 5,
+        "conditioning_s": 257.255,
+        "denoise_s": 5638.414,
+        "decode_s": 235.855,
+        "wall_s": 6133.374,
+        "context": "One-step 1024 x 1024 edit with the original Safetensors and concurrent workloads."
       },
       "cli_native_edit_auto_vision_rope_fixed": {
         "commit": "c6ac6d0a4d4c95c7087263595f5fa4889f49350f",

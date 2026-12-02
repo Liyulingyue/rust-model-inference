@@ -347,6 +347,10 @@ cumulative Vulkan submissions after both requests.
 The CPU HTTP edit retry returned HTTP 200 in 4,823.921 seconds with 12 host
 threads. Against the strict Vulkan CLI edit, its PNG had MAE `0.001553`
 and a maximum channel difference of one byte.
+On the later EPYC 9334 instance, explicit CPU CLI editing also returned a
+1024 × 1024 RGBA PNG from the original Safetensors. The `edbf2de67` build
+took 6,133.374 seconds with five host threads and concurrent workloads.
+The runtime recorded 208 CPU dispatches and zero Vulkan submissions.
 
 The real Q8_0 GGUF also produced a 1024 × 1024 RGBA PNG under strict Vulkan.
 Against the unquantized Vulkan render at the same prompt and seed, its
@@ -724,6 +728,8 @@ attention calls and 37 decoder convolutions. The strict Vulkan CLI edit
 finished in 999.372 seconds with 11,807 submissions. The two 1024 × 1024
 RGBA images had MAE `0.000444651` and a maximum channel difference of
 one byte with the same reference image and seed.
+Strict Vulkan HTTP generation returned 200 in 1,420.880 seconds with
+6,015 submissions and zero pixel error against the strict Vulkan CLI.
 
 ## Coverage
 
@@ -750,7 +756,7 @@ passing shared-conditioning generation comparison against the reference.
 
 | Weight | CPU, CLI / HTTP | Auto, CLI / HTTP | Strict Vulkan, CLI / HTTP |
 | --- | --- | --- | --- |
-| Original mixed BF16/F32 safetensors | CLI and HTTP generation produced matching RGBA PNGs. The HTTP edit retry passed and compared against strict Vulkan. Full-stack text gate failed. CLI edit pending. | HTTP generation and edit used RADV and passed comparison against their CLI outputs. The fixed CLI edit also completed on RADV. CLI generation and fallback checks pending. | CLI generation and edit passed when supplied common conditioning. HTTP generation passed comparison against CPU, and HTTP edit matched CLI pixels. Independent BF16 edit vision alignment remains above the gate. |
+| Original mixed BF16/F32 safetensors | CLI and HTTP each completed generation and editing. Generation PNGs matched, and the HTTP edit passed the comparison against strict Vulkan. CLI edit pixel comparison is pending. The full-stack text gate failed. | HTTP generation and edit used RADV and passed comparison against their CLI outputs. The fixed CLI edit also completed on RADV. CLI generation and fallback checks pending. | CLI generation and edit passed when supplied common conditioning. HTTP generation passed comparison against CPU, and HTTP edit matched CLI pixels. Independent BF16 edit vision alignment remains above the gate. |
 | Native GGUF | CLI generation passed all 45 diffusion and image checks with common conditioning. CLI edit and HTTP pending. | CLI generation returned a 1024 × 1024 RGBA PNG on Vulkan. Independent text and image gates failed. CLI edit and HTTP pending. | Implemented / not run |
 | F32 GGUF | Implemented / not run | CLI without a Vulkan driver fell back to CPU and passed the image comparison against strict Vulkan. Auto-device, CLI edit, and HTTP pending. | CLI generation passed all 45 same-pack diffusion and image checks with common conditioning. CLI edit and HTTP pending. |
 | F16 GGUF | CLI generation returned a 1024 × 1024 RGBA PNG on explicit CPU in 2,160.340 seconds. Cross-backend pixel comparison, CLI edit, and HTTP pending. | Implemented / not run | CLI generation passed 45 checks. CLI and HTTP editing each passed 47 checks with common conditioning. Both CLI and HTTP capabilities completed on RADV with matching PNGs for each capability. Independent text and image exceeded their gates. |
@@ -759,7 +765,7 @@ passing shared-conditioning generation comparison against the reference.
 | Q4_0 GGUF | Implemented / not run | Implemented / not run | CLI generation passed all 45 same-pack checks with common conditioning. CLI edit and HTTP pending. |
 | Q4_1 GGUF | Implemented / not run | Implemented / not run | CLI generation passed all 45 same-pack checks with common conditioning. CLI edit and HTTP pending. |
 | Q4_K GGUF | Implemented / not run | HTTP generation ran on RADV and passed the comparison against strict CLI. CLI and HTTP editing pending. | CLI generation and all 45 same-pack diffusion and image checks passed with common conditioning. Chained Bailing replay exceeded the text gate. CLI edit and HTTP pending. |
-| Q5_K GGUF | CLI generation completed on CPU and passed the PNG comparison against strict Vulkan. CLI edit and HTTP pending. | HTTP generation and editing ran on RADV and passed the PNG comparisons against strict Vulkan. CLI pending. | CLI generation passed all 45 same-pack checks with common conditioning. CLI edit completed and passed the PNG comparison against Auto HTTP. HTTP pending. |
+| Q5_K GGUF | CLI generation completed on CPU and passed the PNG comparison against strict Vulkan. CLI edit and HTTP pending. | HTTP generation and editing ran on RADV and passed the PNG comparisons against strict Vulkan. CLI pending. | CLI generation passed all 45 same-pack checks with common conditioning and matched HTTP generation pixels. CLI edit passed the PNG comparison against Auto HTTP. Strict HTTP edit pending. |
 | Q6_K GGUF | CLI generation completed on CPU and passed the PNG comparison against strict Vulkan. CLI edit and HTTP pending. | Implemented / not run | CLI and HTTP generation and editing ran on RADV with matching PNGs for each capability. CLI generation passed all 45 same-pack checks with common conditioning. |
 
 The GGUF converter passed unit checks for all formats and produced the real
