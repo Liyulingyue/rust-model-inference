@@ -100,7 +100,7 @@ cargo run --release --bin rust-model-inference -- \
 | Issue 8 | prefill 末尾第一个生成 token 被跳过（生成循环固定再跑一次 decode_step） | `6d24aeb 修正早退问题` |
 | Issue 9 | `--threads` 未真正生效——所有 matmul 都跑单线程 | `2a78e56` |
 
-参考 [docs/PARALLEL_MATMUL_SAFETY.md](../develop/PARALLEL_MATMUL_SAFETY.md) 关于
+参考 [docs/PARALLEL_MATMUL_SAFETY.md](../../PARALLEL_MATMUL_SAFETY.md) 关于
 并行 matmul `&mut` 别名问题。
 
 ## 8. 相关源码索引
@@ -114,7 +114,7 @@ cargo run --release --bin rust-model-inference -- \
 ## 9. JEV 决策评分
 
 `--jev` 是 OpenJEV 风格的 single-forward-pass 决策评分模式。通用协议、
-3 种 mode、JSON 输出、已知限制见 [`docs/usage/jev.md`](jev.md)
+3 种 mode、JSON 输出、已知限制见 [`docs/develop/jev.md`](../develop/jev.md)
 和 [`docs/usage/qwen3.md` §10](qwen3.md)。
 
 ### 9.1 Arch 路由

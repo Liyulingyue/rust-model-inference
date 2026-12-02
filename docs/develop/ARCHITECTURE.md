@@ -431,10 +431,6 @@ Worker 的 `my_epoch` 必须从 `0` 初始化，**不能**读 `inner.epoch.load(
 * [`TODO.md`](TODO.md) / [`ISSUE.md`](ISSUE.md) — 进行中任务与开放问题
 * [`docs/MODEL_LIST.md`](../MODEL_LIST.md) — 公开模型清单（下载链接 + 参考 commit）
 
-使用侧文档（每个型号怎么跑、CLI / HTTP 选项、实测数字与已确认限制）在
-[`docs/usage/`](../usage/)：契约与优化记录留在 `docs/develop/`，验证证据与运行方法
-留在 `docs/usage/`，两边互相链接。
-
 ---
 
 ## 12. 配套命令（快速参考）
