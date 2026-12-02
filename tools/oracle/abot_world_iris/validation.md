@@ -159,27 +159,35 @@ Auto dispatched 2,719 Vulkan projections. The strict Vulkan cases dispatched
 2,801 projections with TAEW2.2 and 3,275 with FantasyDecoder. The 15 focused
 Rust tests passed on that host, including the physical Vulkan tests.
 
-### Remaining coverage
+### December 2 matrix on Linux
 
-All nine DiT export formats and both decoders have an implementation in the
-existing CLI and HTTP paths. This table combines the verified TAEW2.2 results
-across hosts.
+The x86-64 build at `1511d33d925c421ea4750ee3eb97f29f9e8a51e6` ran with
+Mesa 25.2.8. The last readback, at 07:44 UTC, confirmed 28 of 54 CLI parity
+runs and 25 of 54 HTTP runs. The verified CLI cases each passed all 86
+checkpoints, including the three exact token ID sequences. Float cases reached
+a maximum relative RMSE of 7.97e-5 and an RGB RMSE of 1.45e-5. Packed cases
+reached 2.04e-4 and 7.43e-5. Each verified HTTP case returned 25 decoded
+MP4 frames and 25 SSE frames. Auto and strict Vulkan recorded device
+submissions and Vulkan projections in the verified cases.
 
-| DiT storage | TAEW2.2 CPU CLI | CPU HTTP MP4/SSE | Auto CLI | Auto HTTP | Strict Vulkan CLI | Strict Vulkan HTTP |
+| DiT storage | CPU CLI | CPU HTTP MP4/SSE | Auto CLI | Auto HTTP MP4/SSE | Strict Vulkan CLI | Strict Vulkan HTTP MP4/SSE |
 | --- | --- | --- | --- | --- | --- | --- |
-| F32 | Pass | Unverified | Unverified | Unverified | Unverified | Unverified |
-| BF16 | Pass | Pass | Pass | Unverified | Pass | Unverified |
-| F16 | Pass | Pass | Pass | Unverified | Pass | Pass |
-| Q8_0 | Pass | Unverified | Unverified | Unverified | Unverified | Unverified |
-| Q4_0 | Pass | Unverified | Unverified | Unverified | Unverified | Unverified |
-| Q4_1 | Pass | Unverified | Unverified | Unverified | Pass | Unverified |
-| Q4_K | Export verified | Unverified | Unverified | Unverified | Unverified | Unverified |
-| Q5_K | Unverified | Unverified | Unverified | Unverified | Unverified | Unverified |
-| Q6_K | Export verified | Unverified | Unverified | Unverified | Unverified | Unverified |
+| BF16 | Both | Both | Both | Both | Both | Both |
+| F16 | Both | Both | TAEW2.2 | Pending | TAEW2.2 | TAEW2.2 |
+| F32 | Pending | Pending | Pending | Pending | Pending | Pending |
+| Q8_0 | Both | Both | Pending | Pending | Pending | Pending |
+| Q4_0 | Both | Both | TAEW2.2 | Pending | TAEW2.2 | TAEW2.2 |
+| Q4_1 | Both | Both | Both | Both | Both | Both |
+| Q4_K | Both | Both | Pending | Pending | Pending | Pending |
+| Q5_K | Pending | Pending | Pending | Pending | Pending | Pending |
+| Q6_K | Both | Both | TAEW2.2 | Pending | TAEW2.2 | TAEW2.2 |
 
-FantasyDecoder BF16 CPU CLI passed. FantasyDecoder F16 passed CPU and
-strict Vulkan CLI and CPU HTTP. Its remaining backend and transport
-combinations still require verification.
+Both means TAEW2.2 and FantasyDecoder. F32 TAEW2.2 CPU generated 25 frames
+and awaited its same-weight reference. Q5_K export was in progress. The 15
+focused Rust tests and two converter tests passed, along with the startup
+checks and the Auto CPU fallback. The eight-block CPU rollout decoded to
+97 frames at 64 × 32. The remaining matrix and the default 1280 × 704 run
+await readback after the SSH connection closed.
 
 ## Timing
 
@@ -188,6 +196,9 @@ The same-host, trace-enabled TAEW2.2 samples were 331.915 s for Rust CPU,
 526.003 s for Rust Auto and 123.573 s for the PyTorch FP32 reference on ROCm.
 These are shared-host observations with model loading and I/O included.
 The matrix restart measured all three Rust backends on the same host.
+On December 2, the BF16 FantasyDecoder fixture took 660.18 s on Rust CPU,
+439.80 s on Auto, 773.29 s on strict Vulkan, and 383.55 s on the PyTorch F32
+CPU reference. The wall times include model loading on the shared host.
 
 ## Engineering review
 
