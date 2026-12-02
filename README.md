@@ -179,7 +179,7 @@ cargo run --release --bin rust-model-inference -- --model models/Qwen3-0.6B-Q8_0
 cargo run --release --bin micro-bench
 ```
 
-文本推理和 embedding 的 `--threads` 默认为 `min(available_parallelism, 8)`，可显式设置。KV cache 默认为 F16；固定对比时显式传入 `--kv-cache f16` 以匹配 llama.cpp 的 `-ctk f16 -ctv f16`。`--bench` 分别报告 prompt 处理（`BENCH: pp`）和 token 生成（`BENCH: tg`）的评估速率。公平 CPU 对比时，用 `llama-bench -ngl 0 -t 8` 运行 llama.cpp；`-ngl 99` 使用 Metal 后端，需单独报告。固定的、自包含的 llama.cpp 复现步骤见 [OPTIMIZATION.md](./OPTIMIZATION.md#rust-与-llamacpp-固定机器对比2026-08-10)。
+文本推理和 embedding 的 `--threads` 默认为 `min(available_parallelism, 8)`，可显式设置。KV cache 默认为 F16；固定对比时显式传入 `--kv-cache f16` 以匹配 llama.cpp 的 `-ctk f16 -ctv f16`。`--bench` 分别报告 prompt 处理（`BENCH: pp`）和 token 生成（`BENCH: tg`）的评估速率。公平 CPU 对比时，用 `llama-bench -ngl 0 -t 8` 运行 llama.cpp；`-ngl 99` 使用 Metal 后端，需单独报告。固定的、自包含的 llama.cpp 复现步骤见 [OPTIMIZATION.md](docs/develop/OPTIMIZATION.md#rust-与-llamacpp-固定机器对比2026-08-10)。
 
 在固定的 Apple Silicon 性能机器上，显式强制 Q8_0 NEON 验证：
 
@@ -235,7 +235,7 @@ VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/intel_icd.json vulkaninfo --summary
 ```
 
 **注意**：当前仍是实验性 Q8_0 matmul offload；完整模型算子和更多权重格式的 Vulkan
-覆盖见 [VULKAN.md](./docs/develop/VULKAN.md)。未传 `--gpu` 时保持纯 CPU 路径。
+覆盖见 [VULKAN.md](./docs/develop/VULKAN.md)，使用与调试开关见 [Vulkan 用法](docs/usage/vulkan.md)。未传 `--gpu` 时保持纯 CPU 路径。
 在 Apple M3 Max 上，Qwen3 Q4_0、Qwen3.5 0.8B BF16、Gemma4 E2B Q8_0（F16 mmproj）
 的 chunked prefill 已验证 CPU/Vulkan 支持范围；其他尺寸或量化仍受现有 Vulkan eligibility
 约束。Gemma4 仅在 Vulkan 加速批量线性投影，attention 与 KV 仍由模型控制的 CPU 路径
@@ -356,7 +356,7 @@ shaders/
 
 ## 架构
 
-完整设计文档见 [ARCHITECTURE.md](./docs/ARCHITECTURE.md)。
+完整设计文档见 [ARCHITECTURE.md](docs/develop/ARCHITECTURE.md)。
 
 ## 依赖
 
@@ -461,7 +461,7 @@ cargo run --release --bin rust-model-server -- \
 | `/v1/audio/transcriptions` | POST | asr | OpenAI Audio Transcriptions（multipart：`file`、`language`、`prompt`） |
 | `/v1/audio/transcriptions_json` | POST | asr | 同上，但用 JSON 体，`input` 字段为 base64 WAV |
 | `/v1/audio/speech` | POST | tts | OpenAI Audio Speech：`input` 是文本，`voice` 接受 `file://path` 或 `data:audio/wav;base64,...` 形式的参考音频 |
-| `/v1/videos/generations` | POST | video | 文生视频（FastFrames-L）：`prompt` + 几何参数，返回 `video/mp4`；同一进程一次只跑一个生成任务（忙时 429）。见 [docs/develop/FASTFRAMES_L.md](docs/develop/FASTFRAMES_L.md) |
+| `/v1/videos/generations` | POST | video | 文生视频（FastFrames-L）：`prompt` + 几何参数，返回 `video/mp4`；同一进程一次只跑一个生成任务（忙时 429）。见 [docs/usage/fastframes-l.md](docs/usage/fastframes-l.md) |
 
 ### 示例
 
