@@ -498,6 +498,18 @@
       "device_vae_convolutions": 37,
       "gguf_sha256": "d48e1ec3ef371b74fb644f635f0befe2a41d39dd09b93f967a624fd1e4a37d00"
     },
+    "rust_f32_auto_cli": {
+      "host_threads": 12,
+      "conditioning_s": 121.653,
+      "denoise_s": 480.222,
+      "decode_s": 32.230,
+      "wall_s": 645.476,
+      "cumulative_submissions": 5672,
+      "device_attention_calls": 34,
+      "device_vae_convolutions": 37,
+      "gguf_sha256": "bef45219b5862c26d6898eedf76dd3a720020cce7e2ef27761db1e60f6b4e166",
+      "context": "Observed while exporting Q6_K on the same host."
+    },
     "context": "Local runs on the same Mac. Each runtime computed its own text conditioning. The native comparison used the original mixed BF16/F32 Safetensors and recorded full parity traces. The Q8_0 runs used the same converted pack. Wall time includes checkpoint startup and PNG output."
   },
   "macos_reference_edit_2026_12_02": {
