@@ -25,5 +25,23 @@
       "vision_seconds": 3.63,
       "decoder_seconds": 4.62
     }
-  ]
+  ],
+  "sam_ffn_offload": {
+    "rust_commit": "47018e89811ec7b3570af91f5c4100883f110c07",
+    "cli_sha256": "31ecb55e7c392e22d23d5f994133db7f9053957e089a5a4147f3bb7922a3f8a8",
+    "mode": "vulkan",
+    "sam_batch_rows": 1024,
+    "cpu_control_min_gpu_outputs": 3145729,
+    "output_svg_sha256": "82b42bec8f661b3e3bedebb538867fad9e7b892ff0c3191f59994979a2a3dfa2",
+    "runs": [
+      {"sam_vulkan": false, "vision_seconds": 242.358, "wall_seconds": 314.902, "prefill_seconds": 27.715, "decode_seconds": 43.781, "process_cpu_seconds": 1475.977, "fence_wait_seconds": 25.8145},
+      {"sam_vulkan": true, "vision_seconds": 233.664, "wall_seconds": 275.548, "prefill_seconds": 18.050, "decode_seconds": 22.789, "process_cpu_seconds": 1269.630, "fence_wait_seconds": 8.5206},
+      {"sam_vulkan": true, "vision_seconds": 232.379, "wall_seconds": 281.057, "prefill_seconds": 21.366, "decode_seconds": 26.143, "process_cpu_seconds": 1232.309, "fence_wait_seconds": 8.6932},
+      {"sam_vulkan": false, "vision_seconds": 260.612, "wall_seconds": 310.120, "prefill_seconds": 21.677, "decode_seconds": 26.657, "process_cpu_seconds": 1465.885, "fence_wait_seconds": 7.0805}
+    ],
+    "device_counters": {
+      "sam_on_cpu": {"submissions": 3385, "transfer_submissions": 48, "host_write_bytes": 147210276, "host_read_bytes": 294420608, "peak_allocation_bytes": 214250512},
+      "sam_on_vulkan": {"submissions": 3793, "transfer_submissions": 72, "host_write_bytes": 3167109156, "host_read_bytes": 3314319488, "peak_allocation_bytes": 288830096}
+    }
+  }
 }

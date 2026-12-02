@@ -22,7 +22,7 @@ python3 -c 'import base64,json,sys; print(json.dumps({"image_base64":base64.b64e
 
 The CLI writes SVG to stdout by default. `--out` writes atomically and requires `--overwrite` to replace an existing file. HTTP accepts base64 raster bytes, with a 16 MiB JSON body limit. A decode failure or invalid budget returns 400, a generated SVG that is invalid or incomplete returns 422, and a busy server returns 429.
 
-Auto can place the decoder's Q/K/V/O projections on Vulkan. The vision tower, MoE, attention and KV remain on the CPU. Strict Vulkan requires these decoder projections to execute on a usable device and propagates execution failures. Use `RMI_COMPUTE_TRACE=1` to see actual device submissions. The task uses the official non-streaming SVG recipe and has no JEV scoring.
+Auto can place the decoder's Q/K/V/O projections and SAM feed-forward projections on Vulkan. SAM uses batches of 1024 rows, with GELU on the CPU. Strict Vulkan requires the decoder projections to execute on a usable device and propagates their execution failures. SAM offload uses Auto selection in both device modes. The remaining vision operations, decoder MoE, attention and KV run on the CPU. `RMI_COMPUTE_TRACE=1` reports actual device submissions, and `RUST_GPU_SUBMIT_TRACE=1` prints aggregate CLI submit and wait timings. The task uses the official non-streaming SVG recipe and has no JEV scoring.
 
 ## Weight conversion
 

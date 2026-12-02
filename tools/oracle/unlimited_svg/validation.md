@@ -12,7 +12,7 @@ The comparison requires the pixel checkpoint on both sides and records the numbe
 
 ## Coverage
 
-The expected matrix is original BF16 safetensors plus GGUF BF16, F16, F32, Q8_0, Q4_0, Q4_1, Q4_K, Q5_K and Q6_K, each on CPU/Auto/strict Vulkan through CLI and HTTP. Vulkan coverage refers to a hybrid run with device Q/K/V/O projections. The official SVG recipe takes one global image and returns a complete document, so JEV, additional media, and SSE are outside that entry point.
+The expected matrix is original BF16 safetensors plus GGUF BF16, F16, F32, Q8_0, Q4_0, Q4_1, Q4_K, Q5_K and Q6_K, each on CPU/Auto/strict Vulkan through CLI and HTTP. Vulkan uses a hybrid execution path. The full matrix below covers decoder Q/K/V/O on the device. The later SAM feed-forward projection offload is documented with the same-host measurements. The official SVG recipe takes one global image and returns a complete document, so JEV, additional media, and SSE are outside that entry point. [Performance records](../../../docs/develop/UNLIMITED_SVG.md)
 
 ## Observed on 2026-12-01
 
@@ -103,3 +103,26 @@ eefb54167764ca8344c7379af82bc3e20359ed0fdb00f057542558eef321e341  Unlimited-SVG.
 The CLI and server use the same model implementation for preprocessing, loading and generation. The shared DeepEncoder keeps the 1024px Unlimited-OCR path. The packed-weight F32 activation mode is selected by Unlimited-SVG, and the common `Linear` constructor still selects the existing prepared path. The post-repair Unlimited-OCR-2 comparison exercised the shared code with real weights and reproduced the earlier output bytes.
 
 The macOS arm64 `cargo test --locked --offline --lib` comparison used PR base `5412f7f868009608e088e5d1d33376504258ae8b`. The base had 1,899 passed, 12 failed and 129 ignored. The adaptation had 1,906 passed, 12 failed and 129 ignored. The failure names were identical across Qwen Drive's scalar fixture, the K-quant NEON tests and the RoPE bitwise tests. All four CLI integration tests and six Python converter/comparator tests passed. The two binaries passed `cargo check` with `vulkan,parity-trace`, and Cargo metadata reported the same nine binary targets as the base.
+
+## SAM feed-forward projection offload
+
+The runtime at `47018e89811ec7b3570af91f5c4100883f110c07` repeated 14 real-weight cases on AMD EPYC 9334 and RADV NAVI31 on December 2, 2026 (Asia/Shanghai). All cases used six threads and the same PyTorch reference and acceptance gates as above. Each recorded 384 SAM Vulkan projections, exact normalized pixels and prompt IDs, 16 matched logit contexts, and identical SVG renders with RMSE 0 and foreground IoU 1.0. Each HTTP case returned 200 for the valid image and 400 for invalid base64 and for a zero token budget.
+
+| Weights | Mode and entry | Fixture | Max relative logit RMSE | Greedy tokens matched |
+| --- | --- | --- | ---: | ---: |
+| Original BF16 | Strict Vulkan CLI | `shapes` | 2.57e-5 | 138 / 138 |
+| GGUF BF16 | Strict Vulkan CLI | `shapes` | 2.47e-5 | 138 / 138 |
+| GGUF F16 | Strict Vulkan CLI | `shapes` | 1.74e-3 | 138 / 138 |
+| GGUF F32 | Strict Vulkan CLI | `shapes` | 2.49e-5 | 138 / 138 |
+| GGUF Q8_0 | Strict Vulkan CLI | `shapes` | 2.99e-5 | 138 / 138 |
+| GGUF Q4_0 | Strict Vulkan CLI | `shapes` | 7.05e-5 | 136 / 136 |
+| GGUF Q4_1 | Strict Vulkan CLI | `shapes` | 3.14e-5 | 140 / 140 |
+| GGUF Q4_K | Strict Vulkan CLI | `shapes` | 5.62e-5 | 136 / 136 |
+| GGUF Q5_K | Strict Vulkan CLI | `shapes` | 2.60e-5 | 138 / 138 |
+| GGUF Q6_K | Strict Vulkan CLI | `shapes` | 2.86e-5 | 138 / 138 |
+| Original BF16 | Auto HTTP | `shapes` | 2.50e-5 | 138 / 138 |
+| GGUF Q8_0 | Auto HTTP | `shapes` | 2.92e-5 | 138 / 138 |
+| GGUF Q4_K | Strict Vulkan HTTP | `shapes` | 5.62e-5 | 136 / 136 |
+| GGUF Q8_0 | Auto CLI | `triangle` | 2.23e-5 | 131 / 131 |
+
+The device unit test passed with a partial final batch, projection biases and a residual. Strict CLI with the Vulkan ICD unavailable returned exit 1. The shared Unlimited-OCR-2 CPU path passed all 259 checkpoints and reproduced the earlier text SHA256 `e96c1092fef687ba25bef5055c24af640e81826d5aaf8caca25f26afe6093343`. The four CLI integration tests passed, and the macOS full library suite repeated the same 12 failures as the baseline. Remote numerical records are under `target/usvg-opt/validate/`. [Performance measurements](../../../docs/develop/UNLIMITED_SVG.md)
