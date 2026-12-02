@@ -1290,10 +1290,17 @@ impl Session {
     }
 
     fn drive(&mut self, state: &AppState, sender: &mpsc::Sender<Update>, events: &mut Vec<Value>) {
-        if self.reply.is_some() {
+        if self
+            .reply
+            .as_ref()
+            .is_some_and(|job| !job.cancelled.load(Ordering::Relaxed))
+        {
             return;
         }
-        if self.queued.is_none()
+        // The turn scorer has its own runtime and can run during reply cleanup.
+        let reply_idle = self.reply.is_none();
+        if reply_idle
+            && self.queued.is_none()
             && self.settings.vad.is_some()
             && self.settings.auto_response
             && self.audio.fallback(self.settings.fallback_ms)
@@ -1317,10 +1324,15 @@ impl Session {
                 let _ = self.commit_automatic(events);
             }
         }
-        if let Some(number) = self.queued.take() {
-            self.start_reply(number, state, sender, events);
+        if let Some(number) = self.queued {
+            if reply_idle {
+                self.queued = None;
+                self.start_reply(number, state, sender, events);
+            }
         } else if self.settings.vad.is_some() && self.settings.auto_response {
-            self.start_draft(state, sender);
+            if reply_idle {
+                self.start_draft(state, sender);
+            }
             if let Some((revision, threshold)) = self.audio.next_check() {
                 let cancelled = Arc::new(AtomicBool::new(false));
                 let checked_at = Instant::now();
@@ -2289,5 +2301,96 @@ mod tests {
         assert!(Arc::ptr_eq(&context.user, &original));
         assert_eq!(context.spoken, "甲乙丙丁");
         assert!(context.assistant_audio.is_none());
+    }
+
+    #[tokio::test]
+    async fn backchannel_is_scored_while_the_cancelled_reply_drains() {
+        let state = state_with_vision();
+        let (sender, _receiver) = mpsc::channel(8);
+        let mut session = Session::new(SileroVadModel::for_session_test());
+        session.settings.backchannel_window = BACKCHANNEL_WINDOW;
+        session.settings.speculative_pause_ms = 50;
+        session.settings.speculative_min_speech_ms = 120;
+        let mut events = Vec::new();
+        session.audio.append(&[0.25; 3_200]).unwrap();
+        session.commit(true, None, &mut events).unwrap();
+        let number = session.queued.take().unwrap();
+        let worker = Arc::new(AtomicBool::new(false));
+        session.reply = Some(InferenceJob {
+            number,
+            cancelled: worker.clone(),
+        });
+        let mut playback = Playback {
+            text: "甲乙".into(),
+            audio: vec![0.25; OUTPUT_RATE],
+            sent: OUTPUT_RATE,
+            ..Playback::default()
+        };
+        playback
+            .acknowledge(OUTPUT_RATE, OUTPUT_RATE, false)
+            .unwrap();
+        session.history.back_mut().unwrap().playback = Some(playback);
+
+        session.audio.append(&[0.1; 3_200]).unwrap();
+        session.audio.append(&[0.0; 3_840]).unwrap();
+        session.drive(&state, &sender, &mut events);
+        assert!(session.check.is_none());
+
+        assert!(session.interrupt("barge_in", &mut events));
+        let checked_at = Instant::now();
+        session.drive(&state, &sender, &mut events);
+        assert!(session.draft.is_none());
+        let revision = session
+            .check
+            .as_ref()
+            .expect("backchannel score scheduled")
+            .number;
+        let committed = session.update(Update::Check {
+            revision,
+            threshold: 0.95,
+            checked_at,
+            result: Ok(TurnProbabilities {
+                finished: 0.2,
+                backchannel: 0.8,
+            }),
+        });
+        assert_eq!(
+            committed.last().unwrap()["type"],
+            "input_audio_buffer.committed"
+        );
+        assert_eq!(
+            session
+                .history
+                .back()
+                .unwrap()
+                .continuation
+                .as_ref()
+                .unwrap()
+                .prefix,
+            "甲乙"
+        );
+
+        session.drive(&state, &sender, &mut events);
+        assert_eq!(session.queued, Some(2));
+        assert!(Arc::ptr_eq(
+            &session.reply.as_ref().unwrap().cancelled,
+            &worker
+        ));
+        assert!(session.check.is_none() && session.draft.is_none());
+        assert!(session
+            .update(Update::Reply {
+                job: worker,
+                output: ReplyUpdate::Done(Err("cancelled".into())),
+            })
+            .is_empty());
+        assert!(session.reply.is_none());
+        assert_eq!(session.queued, Some(2));
+        let mut next = Vec::new();
+        session.drive(&state, &sender, &mut next);
+        assert_eq!(session.reply.as_ref().unwrap().number, 2);
+        assert_eq!(
+            next[0]["response"]["metadata"]["continued_response_id"],
+            session.response_id(number)
+        );
     }
 }
