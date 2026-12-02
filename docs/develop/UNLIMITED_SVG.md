@@ -1,8 +1,16 @@
 # Unlimited-SVG performance
 
-## SAM feed-forward projection offload
+## Fused SAM feed-forward offload
 
-The optimized runtime sends the two SAM feed-forward projections to the shared Vulkan linear executor in batches of 1,024 rows. GELU, attention and the other vision operations run on the CPU. The decoder still places its Q/K/V/O projections on Vulkan in strict mode.
+When both projections select Vulkan, each batch records the up projection, bias and GELU, and down projection in a single submission. The expanded activation stays in the device arena. Rust reads the final projection for the down bias and residual addition.
+
+The RADV NAVI31 device test exercises two batches, including a partial final batch. It measured two compute submissions, 56 bytes of host writes and 24 bytes of host reads. The split baseline submitted four compute commands for the same input.
+
+The 2048px model has 192 SAM batches across 12 blocks. When all batches select Vulkan, fusion removes 192 compute submissions and one 2.25 GiB copy of the expanded activations in each direction. The up biases account for 2.25 MiB of additional host writes.
+
+## Split SAM feed-forward projection offload
+
+The initial SAM offload sent the two feed-forward projections to the shared Vulkan linear executor in separate submissions in batches of 1,024 rows. The host applied GELU between submissions. The decoder placed its Q/K/V/O projections on Vulkan in strict mode.
 
 Four runs on the AMD EPYC 9334 / RADV NAVI31 host used the same `release-fast` binary, the original BF16 weights, the `shapes` input, eight threads and strict Vulkan decoding. SAM offload ran in the order off, on, on, off. Both modes used the same logging flags without numeric trace files. All four generated identical SVG bytes.
 
