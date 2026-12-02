@@ -109,6 +109,29 @@ mod tests {
             .collect()
     }
 
+    /// A deterministic pseudo-random stream of f16 values in a **usable**
+    /// range, as the two bytes of a K-quant block's scale or minimum.
+    ///
+    /// The raw byte stream cannot be used: half of the 65536 f16 bit
+    /// patterns are inf or NaN, and the rest span 2^-24 to 2^15, so a block
+    /// built from it overflows the dot product and the result is NaN --
+    /// which says nothing about the reduction order. The exponent is
+    /// therefore pinned to a middle range: the value is finite, and small
+    /// enough that the product with the activation scale stays in range.
+    fn pseudo_random_f16(seed: u64, len: usize) -> Vec<u8> {
+        let mut bytes = pseudo_random_bytes(seed, len * 2);
+        for pair in bytes.chunks_mut(2) {
+            // The f16 layout is sign(1) exponent(5) mantissa(10). The
+            // exponent 15 is the one of 1.0; keeping it in 13..=17 puts the
+            // value between 2^-2 and 2^3.
+            let sign = pair[1] & 0x80;
+            let mantissa = pair[1] & 0x03;
+            pair[1] = sign | (0x0f << 2) | mantissa;
+            pair[0] &= 0xff;
+        }
+        bytes
+    }
+
     fn activations(seed: u64, len: usize) -> Vec<f32> {
         let mut state = seed.wrapping_mul(2862933555777941757).wrapping_add(3);
         (0..len)
@@ -193,6 +216,55 @@ mod tests {
                 expected.to_bits(),
                 "the Q5_K AVX2 kernel differs from the shared order (seed {seed}): \
                  avx2={actual:e} reference={expected:e}"
+            );
+        }
+    }
+
+    /// The shared order has to be **correct**, not just self-consistent: it
+    /// has to agree with the scalar kernel -- the one that matches
+    /// llama.cpp -- to within the accumulation error.
+    ///
+    /// The two do not agree bit for bit, and they are not meant to: the
+    /// scalar kernel keeps one F32 accumulator per group and adds the eight
+    /// at the very end, while the shared order sums the integers first and
+    /// rounds once per super-block. The difference is the last bits of a
+    /// float sum, so the two have to agree to a few ULP, not exactly.
+    ///
+    /// This is the check that the shared order is not off by a factor: a
+    /// wrong scale or a wrong grouping shows up here as a large relative
+    /// error, and a bit-for-bit comparison with the NEON kernel would not
+    /// catch it (it would only say "the reference agrees with itself").
+    #[test]
+    fn q4k_shared_order_is_close_to_the_scalar_kernel() {
+        for seed in 1..6u64 {
+            let weights = pseudo_random_f16(seed, 144 * 4);
+            let input = activations(seed, 256 * 4);
+            let q8k: Vec<BlockQ8K> = quantize_row_q8_k(&input);
+            let expected = crate::ops::quant::vec_dot_q4k_q8k_scalar(&weights, &q8k);
+            let actual = vec_dot_q4k_q8k_i32_first(&weights, &q8k);
+            let relative = (actual - expected).abs() / expected.abs().max(1e-3);
+            assert!(
+                relative < 1e-3,
+                "the shared Q4_K order differs from the scalar kernel by {relative:e} \
+                 (seed {seed}): shared={actual:e} scalar={expected:e}"
+            );
+        }
+    }
+
+    /// The same for Q5_K.
+    #[test]
+    fn q5k_shared_order_is_close_to_the_scalar_kernel() {
+        for seed in 1..6u64 {
+            let weights = pseudo_random_f16(seed + 100, 176 * 4);
+            let input = activations(seed + 100, 256 * 4);
+            let q8k: Vec<BlockQ8K> = quantize_row_q8_k(&input);
+            let expected = crate::ops::quant::vec_dot_q5k_q8k_scalar(&weights, &q8k);
+            let actual = vec_dot_q5k_q8k_i32_first(&weights, &q8k);
+            let relative = (actual - expected).abs() / expected.abs().max(1e-3);
+            assert!(
+                relative < 1e-3,
+                "the shared Q5_K order differs from the scalar kernel by {relative:e} \
+                 (seed {seed}): shared={actual:e} scalar={expected:e}"
             );
         }
     }
