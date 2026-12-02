@@ -71,20 +71,50 @@ PNG 原子写出；`--out` 已存在且未给 `--overwrite` 时报错。进度�
 | HTTP `POST /v1/images/generations` | 本模型未接入 |
 | Q4_0 / Q6_K | 仅转换就绪，未做实跑验证 |
 
-## 5. 已实测的精度
+## 5. 覆盖矩阵与性能对标
 
-固定官方 GGUF（Q8_0）与官方 oracle `d2d9bd1`，512×512 / 4 步 / cfg 4 / seed 42：
+固定官方 GGUF（Q8_0）与官方 oracle `d2d9bd1`。
 
-| 路径 | 与 Oracle PNG 的 PSNR |
-|---|---:|
-| CPU 快路径（Q8_0） | 43.83 dB（110.6 s） |
-| GPU `--compute auto`（混合 offload） | 42.31 dB |
-| `--compute vulkan`（混合 offload） | 42.31 dB |
-| F16 GGUF | 50.86 dB |
+### 5.1 覆盖矩阵
 
-同权重（F32 GGUF，双方同源）逐步 latent 相对误差 `4.2e-7 → 2.2e-5`，最终
-latent 相对误差 `2.2e-5`。张量契约 1115/1115 一致（唯一未读的是 `lm_head`，
-T2I 不产生 logits）。
+实测记录见 [validation.md](../../tools/oracle/sensenova_u1/validation.md)。维度：权重格式 × CPU / Auto / Vulkan × CLI / HTTP。
+
+| 权重 | Load | CPU | GPU auto | GPU vulkan | CLI | HTTP |
+| --- | --- | --- | --- | --- | --- | --- |
+| `Q8_0`（官方发布） | 通过 | **通过 43.83 dB** | **通过 42.31 dB** | **通过 42.31 dB** | 已验证 | 未接线¹ |
+| `Q6_K` | 通过 | 未运行 | 未运行 | 未运行 | 未运行 | 未接线¹ |
+| `Q4_0` | 通过 | 未运行 | 未运行 | 未运行 | 未运行 | 未接线¹ |
+| `F16`（自建转换器） | 通过 | **通过 50.86 dB** | 未运行 | 未运行 | 已验证 | 未接线¹ |
+| `F32`（自建转换器） | 通过 | 通过（latent rel 2.2e-5） | 未运行 | 未运行 | 已验证 | 未接线¹ |
+
+¹ HTTP 未接线：server 的图像后端按权重挑选，本模型未注册到
+`POST /v1/images/generations`（P-JiT / Z-Image / ERNIE-Image 已接）。
+
+**Vulkan 是混合 offload**：只有线性投影上设备（`Weight::from_quantized` 给每个
+linear 包一层 `VulkanKernel`），attention / RoPE / norm / ConvDecoder / 采样留主机。
+本架构没有完整设备路径。
+
+### 5.2 性能对标
+
+512×512, 4 步, cfg 4, seed 42, Q8_0, 48 核 + 2×L20 主机：
+
+| 实现 | 墙钟 | vs oracle |
+| --- | --- | --- |
+| Oracle（torch CPU, f32） | 123.9 s | — |
+| Rust CPU（Q8_0 快路径） | 110.6 s | 43.83 dB |
+| Rust CPU（F16 GGUF） | 397.5 s | 50.86 dB |
+| Rust GPU `--compute auto` | 188.8 s | 42.31 dB |
+| Rust GPU `--compute vulkan` | 273.0 s | 42.31 dB |
+
+GPU 在这台核多的机器上更慢：每次运行约 5000 次**小** GEMM（4 步 × 2 CFG 分支 ×
+42 层 × ~7 个线性 + 两个视觉塔 + ConvDecoder），每次都要付一次 host↔device
+往返，在 48 核主机上比 GEMM 本身还贵。GPU 路径的价值在**核少**的机器。
+
+### 5.3 精度细节
+
+512×512 / 4 步 / cfg 4 / seed 42 的对拍：同权重（F32 GGUF，双方同源）逐步 latent
+相对误差 `4.2e-7 → 2.2e-5`，最终 latent 相对误差 `2.2e-5`。张量契约 1115/1115
+一致（唯一未读的是 `lm_head`，T2I 不产生 logits）。
 
 > 早期「图像对不上」的结论是误判：根因是移植侧的**布局 bug**（pixel→patch
 > 重排用了 `PATCH_SIZE` 而非 `TOKEN_SIDE`，PNG 写出把通道优先图像当成交错
