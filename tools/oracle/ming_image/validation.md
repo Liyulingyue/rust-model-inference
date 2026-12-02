@@ -896,7 +896,15 @@ submissions. With the same prompt, seed and one-step schedule, the CPU HTTP
 and Auto CLI images passed the PNG gate at MAE `0.000528574` and a maximum
 channel difference of one byte. The CPU HTTP PNG SHA-256 was
 `0969eb459348214e9bfc51c9a7b2049175a03e164dc21420337787324031fa27`.
-The runtime matrix for the original checkpoint and GGUF packs reaches 54 of
+The Q8_0 CPU request to `/v1/images/edits` also returned HTTP 200 and a
+1024 × 1024 RGBA PNG. With eight host threads it took 2,929.436 seconds and
+logged 34 CPU DiT attention calls with zero Vulkan submissions. The Mac
+also ran PyTorch diagnostics during part of this request. With reference,
+prompt, seed and schedule fixed, the PNG passed against the Q8_0 Auto CLI
+edit at MAE `0.00117683`, with a maximum channel difference of one byte.
+The CPU HTTP edit PNG SHA-256 was
+`f53747e11e9f6d67e71d2c89ded01c23b21e67777cc94a03994baa30d360ceb2`.
+The runtime matrix for the original checkpoint and GGUF packs reaches 55 of
 132 combinations across both hosts.
 
 The independent BF16 vision run used the transparent image from the window
@@ -948,7 +956,7 @@ passing shared-conditioning generation comparison against the reference.
 | F32 GGUF | Implemented / not run | CLI without a Vulkan driver fell back to CPU and passed the image comparison against strict Vulkan. Auto-device, CLI edit, and HTTP pending. | CLI generation passed all 45 same-pack diffusion and image checks with common conditioning. CLI edit and HTTP pending. |
 | F16 GGUF | CLI generation returned a 1024 × 1024 RGBA PNG on explicit CPU in 2,160.340 seconds and passed the PNG comparison against Auto HTTP. CLI edit and HTTP pending. | HTTP generation used RADV and passed the PNG comparison against CPU CLI. HTTP edit and CLI pending. | CLI generation passed 45 checks. CLI and HTTP editing each passed 47 checks with common conditioning. Both CLI and HTTP capabilities completed on RADV with matching PNGs for each capability. Independent text and image exceeded their gates. |
 | BF16 GGUF | Implemented / not run | CLI generation passed all 45 same-pack diffusion and image checks with common conditioning. CLI edit and HTTP pending. | Implemented / not run |
-| Q8_0 GGUF | CLI generation passed the same-GGUF DiT and decoder checks with common conditioning. CLI edit returned a 1024 × 1024 RGBA PNG. HTTP generation passed the same-pack Mac Auto CLI pixel comparison. HTTP editing and the CPU CLI edit pixel comparison are pending. | HTTP generation and edit completed on RADV at `63acd4c`. The edit passed all 47 same-pack diffusion and image checks with common conditioning. Auto CLI generation and editing completed on MoltenVK with the same GGUF. Independent text replay exceeded the gate. | CLI generation passed the same-GGUF DiT and decoder checks with common conditioning. The image gate against unquantized weights failed. Edit and HTTP pending. |
+| Q8_0 GGUF | CLI generation passed the same-GGUF DiT and decoder checks with common conditioning. CLI edit returned a 1024 × 1024 RGBA PNG. Both HTTP routes passed the same-pack Mac Auto CLI pixel comparisons. The CPU CLI edit pixel comparison is pending. | HTTP generation and edit completed on RADV at `63acd4c`. The edit passed all 47 same-pack diffusion and image checks with common conditioning. Auto CLI generation and editing completed on MoltenVK with the same GGUF. Independent text replay exceeded the gate. | CLI generation passed the same-GGUF DiT and decoder checks with common conditioning. The image gate against unquantized weights failed. Edit and HTTP pending. |
 | Q4_0 GGUF | Implemented / not run | Implemented / not run | CLI generation passed all 45 same-pack checks with common conditioning. CLI edit and HTTP pending. |
 | Q4_1 GGUF | Implemented / not run | Implemented / not run | CLI generation passed all 45 same-pack checks with common conditioning. CLI edit and HTTP pending. |
 | Q4_K GGUF | Implemented / not run | HTTP generation ran on RADV and passed the comparison against strict CLI. CLI and HTTP editing pending. | CLI generation and all 45 same-pack diffusion and image checks passed with common conditioning. Chained Bailing replay exceeded the text gate. CLI edit and HTTP pending. |

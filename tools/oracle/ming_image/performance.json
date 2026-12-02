@@ -487,5 +487,31 @@
       "gguf_sha256": "d48e1ec3ef371b74fb644f635f0befe2a41d39dd09b93f967a624fd1e4a37d00"
     },
     "context": "Local runs on the same Mac. Each runtime computed its own text conditioning. The native comparison used the original mixed BF16/F32 Safetensors and recorded full parity traces. The Q8_0 runs used the same converted pack. Wall time includes checkpoint startup and PNG output."
+  },
+  "macos_reference_edit_2026_12_02": {
+    "hardware": "Apple M3 Max, MoltenVK 1.4.2",
+    "input": "Blue-circle RGBA reference, orange-circle edit prompt, 1024 x 1024 output, seed 42, one step",
+    "gguf_sha256": "d48e1ec3ef371b74fb644f635f0befe2a41d39dd09b93f967a624fd1e4a37d00",
+    "rust_q8_0_auto_cli": {
+      "host_threads": 8,
+      "conditioning_s": 221.779,
+      "denoise_s": 684.870,
+      "decode_s": 35.107,
+      "wall_s": 943.896,
+      "cumulative_submissions": 11464,
+      "device_attention_calls": 34,
+      "device_vae_convolutions": 37
+    },
+    "rust_q8_0_cpu_http": {
+      "host_threads": 8,
+      "conditioning_s": 141.910,
+      "denoise_s": 2686.344,
+      "decode_s": 100.978,
+      "request_s": 2929.436,
+      "wall_s": 2931.370,
+      "host_attention_calls": 34,
+      "cumulative_submissions": 0
+    },
+    "context": "Observed runtime under local workloads. The CPU HTTP request overlapped with separate PyTorch diagnostics."
   }
 }
