@@ -22,12 +22,12 @@ The BF16 transformer has 707 tensors (654 BF16, 53 F32). The released GGUF decla
 
 ## Coverage
 
-CPU, Auto, and strict Vulkan are implemented for the format rows below. All rows use BF16 activation boundaries and F32 accumulation. The HTTP and CLI entry points run the same model. The merged build completed the released Q8_0 ×2 Auto HTTP comparison. The final PNG passed the pixel gate and the DiT prediction exceeded its relative RMSE gate.
+CPU, Auto, and strict Vulkan are implemented for the format rows below. All rows use BF16 activation boundaries and F32 accumulation. The released Q8_0 ×2 Auto run confirmed identical RGB output through the CLI and HTTP on the same host. The final PNG passed the pixel gate and the DiT prediction exceeded its relative RMSE gate on both entry points.
 
 | Transformer | CPU CLI / HTTP | Auto CLI / HTTP | Vulkan CLI / HTTP |
 | --- | --- | --- | --- |
 | Released BF16 safetensors | VAE encode gate failed / Pending | Pending / Pending | PNG passed, DiT gate failed / Pending |
-| Released Q8_0 GGUF | Pending / Pending | Prior PNG passed, DiT gate failed / Merged-build PNG passed, DiT gate failed | Pending / Pending |
+| Released Q8_0 GGUF | Pending / Pending | Identical RGB across both entries, PNG gates passed, DiT gates failed | Pending / Pending |
 | Converted F32 GGUF | Pending / Pending | Pending / Pending | Pending / Pending |
 | Converted F16 GGUF | Pending / Pending | Pending / Pending | Pending / Pending |
 | Converted BF16 GGUF | Pending / Pending | Pending / Pending | Pending / Pending |
@@ -115,6 +115,18 @@ On 2026-12-01, the Linux x86_64 Radeon host verified all three ModelScope weight
 | Final PNG PSNR | 54.63633 dB | ≥ 32 dB | Pass |
 
 The maximum absolute pixel error was 8 on the 8-bit RGB output. The health check passed. The server returned 400 for an unsupported factor and a file URI, 422 for an unknown option, and 404 on the text-to-image route. The matching CLI run reached DiT before the SSH connection closed. CLI and HTTP RGB equality and the queued precision and backend runs are pending readback.
+
+## Released Q8_0 CLI and HTTP on the same host
+
+On 2026-12-02, a Linux x86_64 host with an AMD EPYC 9334 and Radeon Graphics verified the three published weight hashes and both binaries built from `97fe230b00843aa847636e8d372ace2dc207612b`. It generated new official BF16 and Q8_0 ×2 references with PyTorch `2.10.0+rocm7.2.4.git3d3aa833` and Diffusers 0.41.0. The official Q8_0 path used the native Diffusers GGUF decoder.
+
+With the released Q8_0 GGUF, `--threads 8 --compute auto` and a 157 × 113 input, both Rust entry points produced identical 314 × 226 RGB pixels. The decoded RGB SHA-256 was `9f4123f081a8fceb5c71dade38e6deb3e5bc0503f5eb6a32de3babeaa66d4b6d`. Each run recorded 11,936 Vulkan submissions and used CPU and Vulkan operators. The server passed the health check. It returned 400 for an unsupported factor and a file URI, 422 for an unknown option, and 404 on the text-to-image route.
+
+Both entry points reproduced the four stage measurements in the preceding table against the fresh same-weight reference. The final PNG passed at 54.63633 dB. The verifier returned exit status 1 on both entry points because the DiT prediction relative RMSE was 0.06254117 against the 0.06 gate.
+
+Feeding the official Q8_0 DiT the Rust VAE latent reduced the prediction relative RMSE to 0.02256251 against the Rust DiT. Changing only the latent in the official Q8_0 pipeline moved its own DiT prediction by relative RMSE 0.06252566.
+
+On the exact official input tile and with the same released VAE, the official PyTorch CPU encoder differed from the official ROCm encoder by relative RMSE 0.06540107. Rust CPU differed from the official ROCm encoder by 0.02567075 on the pipeline input.
 
 ## Engineering checks
 

@@ -100,5 +100,26 @@
     "host_write_bytes": 141161398308,
     "host_read_bytes": 35109470336,
     "conditions": "Traced request after startup on the replacement Linux x86_64 Radeon host. The matching reference checkpoints came from the previous host."
+  },
+  "q8_cli_http_same_host": {
+    "date": "2026-12-02",
+    "source": "97fe230b00843aa847636e8d372ace2dc207612b",
+    "profile": "release-fast, LTO off, x86-64-v3",
+    "cpu": "AMD EPYC 9334",
+    "gpu": "AMD Radeon Graphics (RADV)",
+    "weights": "released Q8_0",
+    "factor": 2,
+    "input": [157, 113],
+    "tiles": 1,
+    "threads": 8,
+    "backend": "Auto (Vulkan and CPU)",
+    "reference_load_s": 10.0154,
+    "reference_inference_s": 306.1052,
+    "cli_wall_s": 864.198,
+    "http_s": 976.6076,
+    "device_submissions_per_render": 11936,
+    "host_write_bytes_per_render": 141161398308,
+    "host_read_bytes_per_render": 35109470336,
+    "conditions": "Same shared host. The traced ROCm reference ran before native inference. The traced native CLI includes startup and file output. The traced HTTP timing starts after server startup. A separate BF16 CPU comparison overlapped the native runs."
   }
 }
