@@ -65,5 +65,158 @@
     "new_failure_names": [],
     "baseline": "73918a0a9 timed video runtime, 2121 passed, 9 failed, 313 ignored",
     "python_oracle_and_converter_tests": 77
+  },
+  "native_31664_auto_and_strict_realtime": {
+    "source": "67f0b7abf3cdbac016e33f69e4c45c0597903d6e",
+    "mode": "Q4_K Thinker/audio; F32 Talker/Code2Wav/Silero; Thinker F16 KV",
+    "input_sha256": "f4f147fa5d9d2fec8648dca14c88d7b7251271eecb36204988e03ca2bfa4a1a5",
+    "device_trace": "RMI_COMPUTE_TRACE=1; no RMI_PARITY_TRACE",
+    "policies": {
+      "vulkan": {
+        "results": {
+          "manual": {
+            "audio": {
+              "sample_rate_hz": 24000,
+              "samples": 94080,
+              "duration_ms": 3920.0,
+              "rms": 0.024472200010590108,
+              "peak": 0.299774169921875,
+              "pcm_sha256": "b9949dd8ee435d3e5580e8922718ce5c6ef2229b1857e6023450aa48110fb688",
+              "first_audio_ms_after_created": 43015.01996300067
+            },
+            "status": "passed"
+          },
+          "auto": {
+            "start_ms": 84,
+            "end_ms": 1440,
+            "listen": {
+              "finished_probability": 0.13590115308761597,
+              "backchannel_probability": 0.03115515410900116,
+              "threshold": 0.949999988079071,
+              "reason": "turn_check"
+            },
+            "audio": null,
+            "status": "passed"
+          },
+          "barge": {
+            "speech_start_ms": 800,
+            "interrupted": {
+              "sample_rate_hz": 24000,
+              "samples": 2880,
+              "duration_ms": 120.0,
+              "rms": 0.0472733289080917,
+              "peak": 0.1197509765625,
+              "pcm_sha256": "69b4bdb387065363b56bb6cd87fd5554136c920c11dc9eb1f6052885a657fe60",
+              "first_audio_ms_after_created": 70889.01422700292
+            },
+            "prior_status": "cancelled",
+            "next_audio": {
+              "sample_rate_hz": 24000,
+              "samples": 94080,
+              "duration_ms": 3920.0,
+              "rms": 0.024472200010590108,
+              "peak": 0.299774169921875,
+              "pcm_sha256": "b9949dd8ee435d3e5580e8922718ce5c6ef2229b1857e6023450aa48110fb688",
+              "first_audio_ms_after_created": 44918.92657200515
+            },
+            "status": "passed"
+          },
+          "reconnect": {
+            "status": "passed"
+          }
+        },
+        "log_calls": {
+          "sophon_frontend/Vulkan": 6,
+          "sophon_projection/Vulkan": 14670,
+          "sophon_attention/Vulkan": 20260,
+          "resident_decoder/Vulkan": 31,
+          "host_linear/Vulkan": 20736,
+          "decoder/Cpu": 216,
+          "sophon_convolution/Vulkan": 1890,
+          "sophon_hift_stft/Vulkan": 21,
+          "sophon_hift_istft/Vulkan": 21
+        },
+        "replay_sha256": "6bdf909f29d13ed76973046c943654f74dca35ef4c71ab85881bf86d0c1405e6"
+      },
+      "auto": {
+        "results": {
+          "manual": {
+            "audio": {
+              "sample_rate_hz": 24000,
+              "samples": 94080,
+              "duration_ms": 3920.0,
+              "rms": 0.024472200010590108,
+              "peak": 0.299774169921875,
+              "pcm_sha256": "b9949dd8ee435d3e5580e8922718ce5c6ef2229b1857e6023450aa48110fb688",
+              "first_audio_ms_after_created": 43913.5280279952
+            },
+            "status": "passed"
+          },
+          "auto": {
+            "start_ms": 84,
+            "end_ms": 1440,
+            "listen": {
+              "finished_probability": 0.13590115308761597,
+              "backchannel_probability": 0.03115515410900116,
+              "threshold": 0.949999988079071,
+              "reason": "turn_check"
+            },
+            "audio": null,
+            "status": "passed"
+          },
+          "barge": {
+            "speech_start_ms": 800,
+            "interrupted": {
+              "sample_rate_hz": 24000,
+              "samples": 2880,
+              "duration_ms": 120.0,
+              "rms": 0.0472733289080917,
+              "peak": 0.1197509765625,
+              "pcm_sha256": "69b4bdb387065363b56bb6cd87fd5554136c920c11dc9eb1f6052885a657fe60",
+              "first_audio_ms_after_created": 89098.13982200285
+            },
+            "prior_status": "cancelled",
+            "next_audio": {
+              "sample_rate_hz": 24000,
+              "samples": 94080,
+              "duration_ms": 3920.0,
+              "rms": 0.024472200010590108,
+              "peak": 0.299774169921875,
+              "pcm_sha256": "b9949dd8ee435d3e5580e8922718ce5c6ef2229b1857e6023450aa48110fb688",
+              "first_audio_ms_after_created": 56670.30403100216
+            },
+            "status": "passed"
+          },
+          "reconnect": {
+            "status": "passed"
+          }
+        },
+        "log_calls": {
+          "sophon_frontend/Vulkan": 6,
+          "sophon_projection/Vulkan": 14670,
+          "sophon_attention/Vulkan": 20260,
+          "resident_decoder/Vulkan": 31,
+          "host_linear/Cpu": 20544,
+          "host_linear/Vulkan": 192,
+          "decoder/Cpu": 216,
+          "sophon_convolution/Vulkan": 1890,
+          "sophon_hift_stft/Vulkan": 21,
+          "sophon_hift_istft/Vulkan": 21
+        },
+        "replay_sha256": "5af0dee233862501f8df642067cf207b94da1742deff1b87a4b9281bceb6cbbb"
+      }
+    },
+    "manual_auto_vs_strict_vulkan": {
+      "max_abs": 0.0,
+      "rmse": 0.0,
+      "relative_rmse": 0.0,
+      "cosine": 0.9999999999999999,
+      "gate": {
+        "maximum_relative_rmse": 0.01,
+        "minimum_cosine": 0.9999,
+        "maximum_absolute_error": 0.01
+      },
+      "pass": true
+    }
   }
 }

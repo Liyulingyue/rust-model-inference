@@ -652,6 +652,8 @@ The `67f0b7ab` source build on port 31664 passes the strict Vulkan camera-and-sp
 
 For a separate automatic-turn fixture, the pinned vLLM-Omni VAD with ONNX Runtime and the Rust WebSocket emit speech start at 84 ms and speech stop at 1,440 ms. The first strict Vulkan pass of that fixture stops at Thinker prefill because the diagnostic run enabled `RMI_PARITY_TRACE`. Retests use compute logging for the device path, and track this earlier failure separately. [VAD timing reference](realtime-results.json)
 
+The reviewed source passes four live audio scenarios on both Auto and strict Vulkan. The client defers a manual commit, creates a response and acknowledges its 94,080 PCM16 samples. The automatic check decides to listen at P(finished) `0.135901`. A spoken interruption cancels an active response after its first 2,880 samples. The next committed utterance receives a new reply and playback acknowledgement. New connections allocate distinct session IDs. Both policies record 31 resident Vulkan Thinker calls. The manual PCM comparison gives rRMSE `0` against `0.01`. The first PCM arrives in 43.91 s on Auto and 43.02 s on strict Vulkan. CPU replay is tracked separately. [Device results](realtime-results.json)
+
 The M3 Max library run reports 2,133 passed, nine failed and 315 ignored. All nine failure names match the timed-video baseline. The Python converter and oracle suite passes 77 tests. [Review checks](realtime-results.json)
 
 ### 2026-12-02 Matching Q4_K audio and Thinker on native RADV
