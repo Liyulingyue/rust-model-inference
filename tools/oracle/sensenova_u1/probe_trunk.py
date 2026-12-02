@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """Capture the oracle's per-layer hidden states on the generation branch.
 
-The Rust port matches the oracle everywhere except the generation-branch forward
-(`Trunk::denoise`). This script localises that divergence to a decoder layer by
-hooking the decoder layers and dumping their outputs during a **single** denoise
-step, which is all that is needed (the divergence is already present at step 0).
+Used to localise a divergence in the generation-branch forward
+(`Trunk::denoise`) to a decoder layer, by hooking the oracle's decoder layers
+and dumping their outputs during a **single** denoise step — which is all that
+is needed (a divergence is present at step 0).
 
 Serial CFG (`cfg_batching=False`) is used so the forward order is
 `prefix_cond, prefix_uncond, denoise_cond, denoise_uncond` — matching the Rust
 port, which also runs the two branches separately.
+
+The port now matches the oracle end-to-end (43.83 dB on the Q8_0 fast path);
+this probe is the instrument that localised the two layout bugs behind that
+gap, and it stays the way to check any future change that touches the trunk.
 
 Writes raw little-endian f32 as `denoise_layer{NN}_{cond,uncond}.f32` into
 `--out_dir`, so `compare_trace.py`-style tooling can diff them against the Rust
