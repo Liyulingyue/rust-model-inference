@@ -264,7 +264,25 @@ Two width rules the export has to follow, both found by running upstream:
   *target's* output head, so the logits already carry the target's
   vocabulary.
 
-**Not implemented yet**: the runtime side.  The repository's dflash loader
+### The runtime side
+
+On the branch `feature/inkling2-dspark` (not merged into the PR yet):
+
+| Piece | State |
+| --- | --- |
+| `dflash` config: `has_markov_context` | done |
+| `dflash` weights: the variant's context path, the Markov context, `joint_proj`, the mask embeddings | done |
+| `dflash` encoder: the per-layer mix `rms_norm(sum_tap ctx_mix[tap] * target_tap) * ctx_norm` and the context K/V projections | done |
+| `dflash` decoder: the mask slots take the draft's own `mask_embd` | done |
+| `inkling2`: the target taps (the tapped visits' input hidden states and the model's final output) and llama.cpp's visit id to slot translation | done |
+| the recurrent Markov head (`joint_proj` over the mixed context, the gated state) | **not done** -- upstream: `src/models/dspark.cpp::build_dspark_markov_head` |
+| the per-visit rollback of a rejected draft (the KV and the short convolution state of all 48 visits) | **not done** |
+| the CLI/HTTP entry point (`--dspark-model` for inkling2) | **not done** -- upstream: `common/speculative.cpp::common_speculative_impl_draft_dspark` |
+
+The upstream reference for the whole path is
+`ggml-org/llama.cpp@master` (`src/models/dflash.cpp::build_inject_ctx_mix`,
+`src/models/dspark.cpp`, `src/models/inkling2-loop.cpp` for the visit
+numbering).  The repository's dflash loader
 speaks the Qwen3.5 DSpark variant (an `fc.weight` encoder and a plain markov
 head); the Inkling variant replaces the encoder with the per-layer mix, adds
 the context projections and the rnn markov head, and `sample_from_anchor` is
