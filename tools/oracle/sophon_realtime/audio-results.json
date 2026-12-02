@@ -2560,5 +2560,192 @@
       "historical_cross_policy_gate_pass": false,
       "result_sha256": "457ac2d79800734d90d6552034c3ae73d1cbd15f860569544f57db4fb8a43c01"
     }
+  },
+  "m3_2788558_q4_0_audio_f32_kv_jev": {
+    "host": "Apple M3 Max, MoltenVK 1.4.2",
+    "cli_source": "1195bd0b7cdca938f42757e9337420368aa7a219",
+    "server_source": "2788558ea9a340d17ce32ec9b4276323d67bea46",
+    "cli_sha256": "5e6593723b8c72b446210c015a4c1058ec8bd4579398a747b9ede73231f4672b",
+    "server_sha256": "fd7af15dd66e0df7327df85e1a070f8ea8bbf4a1cec6b1460f7303aabd001543",
+    "wav_sha256": "a6df3153123ce8e03012da0743145526489e7cd6983177b6dcfebac096d35bfc",
+    "thinker_kv": "F32",
+    "threads": 4,
+    "context": "根据录音判断。",
+    "question": "录音里有没有人声？",
+    "choices": ["听到人声", "没有人声"],
+    "cli_http_probability_gate": 1e-7,
+    "cpu": {
+      "choice": "A",
+      "probabilities_for_a": {"single": 0.9459307789802551, "block_choice": 0.9016361236572266, "multi_select": 0.9016361236572266},
+      "cli_http_probability_max_abs": 0,
+      "http_cpu_decoder_calls": 6,
+      "result_sha256": "52b3f263dc3a2dc22961d17a0eed636f7acecf323d72891f8069b48bc1349366"
+    },
+    "auto": {
+      "choice": "A",
+      "probabilities_for_a": {"single": 0.9459304809570312, "block_choice": 0.9016339778900146, "multi_select": 0.9016339778900146},
+      "cli_http_probability_max_abs": 0,
+      "multi_select_retry": {
+        "wall_seconds": 73.80104912500246,
+        "http_cpu_decoder_calls": 2,
+        "http_vulkan_frontend_calls": 1,
+        "http_vulkan_audio_projections": 178,
+        "http_vulkan_decoder_calls": 0,
+        "response_sha256": "28488216f08f099117e8c0d2b28685868b725066ca2f5e1037b02ad2460eb657",
+        "server_log_sha256": "12f29908e4063212c017cf5e17a01904af7e33107d1351c4c8b6e019cfa55d70"
+      }
+    },
+    "cpu_auto_probability_max_abs": {"single": 2.980232238769531e-7, "block_choice": 2.205371856689453e-6, "multi_select": 2.205371856689453e-6},
+    "historical_cross_policy_gate": 1e-7,
+    "historical_cross_policy_gate_pass": false,
+    "result_sha256": "6153671a9101ffe8caf34ed05606470e06fa32255857c412c07aefcafc767d34"
+  },
+  "m3_q4_0_audio_f32_kv_transcription_diagnosis": {
+    "wav_sha256": "a6df3153123ce8e03012da0743145526489e7cd6983177b6dcfebac096d35bfc",
+    "prompt": "请转录这段语音。",
+    "rust_trace_sha256": "342d396c9431f2ab57b85b68fe6939a4d37d13ed0b9c7fab5fe7470139d0f769",
+    "precision": "Q4_0 matching Thinker/audio, F32 KV",
+    "source": "1195bd0b7cdca938f42757e9337420368aa7a219",
+    "audio_oracle": {
+      "gguf_sha256": "06180f920cfb43812fd050178c4f89d46df6873ae5665611f32e3dedf5a9a79b",
+      "relative_rmse": {
+        "mel": 1.0899427252818953e-06,
+        "encoder": 4.161610407669275e-06,
+        "projected": 3.065935792703378e-06
+      },
+      "result_sha256": "9bb138f76d50a4210752b5a316bd851995b2987914622367247c002aed757aa1",
+      "pass": true
+    },
+    "thinker_oracle": {
+      "gguf_sha256": "7149d9db0dc60aaecdf41152f8b882e7a4f72af1ee8d575486e45f7fae7b4bac",
+      "prompt_ids": [
+        151644,
+        872,
+        198,
+        151669,
+        151669,
+        151669,
+        198,
+        14880,
+        46670,
+        23656,
+        107083,
+        105761,
+        1773,
+        151645,
+        198,
+        151644,
+        77091,
+        198
+      ],
+      "greedy_ids": [
+        40,
+        70,
+        4577
+      ],
+      "worst_rrmse": 6.556122473524553e-06,
+      "minimum_cosine": 0.9999999999848885,
+      "result_sha256": "ed6e511ac297021e63dbbc13529e11300fd77f0745336799581348b05da9be01",
+      "text": "Iggy",
+      "pass": true
+    },
+    "crossover": {
+      "first_prediction": {
+        "Q4_0 Thinker + Q4_0 audio": {
+          "top_two_token_ids": [
+            40,
+            35946
+          ],
+          "margin": 0.5580253601074219,
+          "logits_vs_same_thinker_baseline": {
+            "max_abs": 0.0,
+            "rmse": 0.0,
+            "relative_rmse": 0.0,
+            "cosine": 1.0
+          }
+        },
+        "Q4_0 Thinker + Q8_0 audio": {
+          "top_two_token_ids": [
+            106287,
+            35946
+          ],
+          "margin": 0.016035079956054688,
+          "logits_vs_same_thinker_baseline": {
+            "max_abs": 9.690988540649414,
+            "rmse": 1.3382054737408762,
+            "relative_rmse": 0.37031472186426023,
+            "cosine": 0.9333714702252554
+          }
+        },
+        "Q8_0 Thinker + Q4_0 audio": {
+          "top_two_token_ids": [
+            40,
+            3925
+          ],
+          "margin": 0.5840740203857422,
+          "logits_vs_same_thinker_baseline": {
+            "max_abs": 10.825965881347656,
+            "rmse": 1.465518648363587,
+            "relative_rmse": 0.4577413684616582,
+            "cosine": 0.9219512354238963
+          }
+        },
+        "Q8_0 Thinker + Q8_0 audio": {
+          "top_two_token_ids": [
+            106287,
+            104170
+          ],
+          "margin": 0.13527870178222656,
+          "logits_vs_same_thinker_baseline": {
+            "max_abs": 0.0,
+            "rmse": 0.0,
+            "relative_rmse": 0.0,
+            "cosine": 1.0
+          }
+        }
+      },
+      "result_sha256": "4d50dee5a31f1edd1e9737e5c1ed89ce7f2cc0caf1b4a60a2f0f72b3267e7f4d"
+    },
+    "encoder_projector_crossover": {
+      "thinker": "Q4_0, F32 KV",
+      "first_prediction": {
+        "Q4_0 encoder + Q4_0 projector": {
+          "top_two_token_ids": [
+            40,
+            35946
+          ],
+          "margin": 0.5580253601074219
+        },
+        "Q8_0 encoder + Q4_0 projector": {
+          "top_two_token_ids": [
+            106287,
+            78685
+          ],
+          "margin": 0.3062915802001953
+        },
+        "Q4_0 encoder + Q8_0 projector": {
+          "top_two_token_ids": [
+            40,
+            35946
+          ],
+          "margin": 0.8881607055664062
+        },
+        "Q8_0 encoder + Q8_0 projector": {
+          "top_two_token_ids": [
+            106287,
+            35946
+          ],
+          "margin": 0.016035079956054688
+        }
+      },
+      "result_sha256": "3b1d8f7b9657c5254f17fa461a2efccccac96ce5272a694447ef8f9ae8013353"
+    },
+    "audio_export_check": {
+      "tensors": 301,
+      "relative_rmse": 0.004338935494205498,
+      "max_tensor_relative_rmse": 0.13959712828182227,
+      "relative_rmse_budget": 0.15,
+      "pass": true
+    }
   }
 }

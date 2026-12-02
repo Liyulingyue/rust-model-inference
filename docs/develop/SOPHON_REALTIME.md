@@ -67,6 +67,8 @@ Sophon 默认启用其固定 Jinja 模板。文本、图像、音频和视频 CL
 
 `--tts-model` 与 `--tts-mmproj` 必须成对。语音理解输入为 16 kHz 单声道，输出为 24 kHz 单声道 WAV/PCM。CLI 与批量音频对话先生成文本，再合成语音。流式 TTS 每十个 speech token 推进，固定提交旧 mel，EOS 释放尾部。
 
+在同一段中文短音频上，Q4_0 音频编码器改变了首个预测 token。组合 Q4_0 Thinker、Q8_0 音频编码和语音合成组件后，CPU 和 Auto 的 CLI、HTTP WAV 与 SSE 都转写为 `嗯嗯`，PCM 与同策略的全 Q8_0 运行一致。复现时，CLI 和服务端启动都设 `--max-tokens 3`，让两边采用相同的语音合成上限。[复现记录](../../tools/oracle/sophon_realtime/validation.md#2026-12-02-serial-speech-with-f32-thinker-kv)
+
 ## HTTP
 
 原有 `rust-model-server` 使用相同加载参数。thinker 可带 `--tts-model` 和 `--tts-mmproj` 挂接语音输出；独立 talker 使用 `--tts --model talker-*.gguf --mmproj code2wav-*.gguf`。路由与 payload：

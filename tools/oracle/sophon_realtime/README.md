@@ -43,6 +43,15 @@ For the native Q4_K F32-KV retest, use `--kv-cache f32` in the CLI or server and
 
 The current Q8_0 Thinker passes the same F32-KV independent CPU check on M3 Max. Use `--precision q8_0`, `--activation weight-only` and `--reference-execution full-prefix`. Capture `prompt_ids,result_output,generated_ids` with `RMI_PARITY_FILTER`. [Q8_0 verification](validation.md#2026-12-02-m3-max-q8_0-thinker-with-f32-kv)
 
+To measure source FP8 activation rounding, use Transformers 4.57.6 and keep the Q8_0 oracle's `result.json` and `logits-*.f32` sidecars for `你好，请简短介绍自己。`. The source replay verifies the ModelScope weights and applies vLLM 0.30's dynamic per-token E4M3FN round trip to the 448 compressed decoder linears in the F32 CPU reference.
+
+```sh
+.venv/bin/python -m tools.oracle.sophon_realtime.source_fp8_oracle \
+  --model-dir models/Sophon-Realtime-32B-Tag \
+  --gguf-reference target/sophon/q8-f32kv-oracle/result.json \
+  --output target/sophon/source-fp8
+```
+
 For the M3 Max Q4_0 image-and-audio fixture, use the F32 vision projector, the matching Q4_0 audio projector and F32 KV. CPU and Auto each pass the independent vision, audio and Thinker comparisons. [Mixed-input results](validation.md#2026-12-02-q4_0-image-and-audio-with-f32-kv)
 
 For the single-image fixture, pass `--vision-result target/sophon/vision-oracle/result.json --reference-execution full-prefix --prompt 'Describe this image in one short sentence.'` along with the Thinker GGUF and its Rust trace. The argument takes the passed vision oracle's report and its adjacent F32 sidecars. The Thinker comparison checks the hashes of the projected image and every DeepStack plane, renders the multimodal prompt with the official tokenizer, and obtains the three rotary axes from Transformers.

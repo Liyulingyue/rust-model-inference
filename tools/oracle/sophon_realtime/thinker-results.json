@@ -20413,5 +20413,96 @@
       }
     },
     "cpu_vs_auto_jev_max_abs": 0
+  },
+  "m3_source_fp8_activation_calibration": {
+    "host": "Apple M3 Max, CPU",
+    "semantics": "Independent F32 CPU forward with original per-channel dequantized weights. One batch row keeps F32 activations and one applies the released per-token FP8 E4M3FN quantizer. Both rows keep an F32 attention path and use the same full-prefix teacher tokens.",
+    "source_revision": "990d6a74bbf15c1765a6f7736fa839f423fd5b59",
+    "source_files_verified": 21,
+    "source_fp8_linears": 448,
+    "vllm_quantizer_commit": "ced6857afa0ea7b2e3f0846a62e1394e90f15607",
+    "torch": "2.9.1",
+    "transformers": "4.57.6",
+    "threads": 4,
+    "report_sha256": "fe079dd7742e6efa52aed95431e8dc383dd6a085ea2017663fa8d2259b3138e3",
+    "gguf_reference_sha256": "660fc7b9b9c68e1e677f3313c0149335d32b78fce1a8b535db690d79afc414e7",
+    "source_f32_logits_sha256": "558df755c37426f692d99d0ebe1685f419112f63c5866b2a7779c7139ce64ed6",
+    "source_dynamic_fp8_logits_sha256": "c1d9187ff4bebc3e4f33c1385bf142673d35afc450123535cc27a52e7472b6f8",
+    "source_forward_wall_seconds": 48.8059160830162,
+    "prompt_ids": [
+      151644,
+      872,
+      198,
+      108386,
+      37945,
+      98237,
+      99534,
+      100157,
+      99283,
+      1773,
+      151645,
+      198,
+      151644,
+      77091,
+      198
+    ],
+    "teacher_tokens": [
+      108386,
+      3837,
+      104198,
+      99473,
+      44729,
+      3837,
+      15469,
+      111895
+    ],
+    "all_greedy_ids_match": true,
+    "metrics": {
+      "fp8_activations_vs_source_f32": {
+        "worst_relative_rmse": 0.10546117554506754,
+        "minimum_cosine": 0.9947334620214913,
+        "maximum_absolute_error": 1.3319387435913086,
+        "relative_rmse_per_step": [
+          0.02936015272504457,
+          0.06501005201830595,
+          0.051176889711755734,
+          0.08090633130051779,
+          0.07108933169623642,
+          0.08774315666346405,
+          0.06474457178242808,
+          0.10546117554506754
+        ]
+      },
+      "q8_0_gguf_vs_source_f32": {
+        "worst_relative_rmse": 0.027100284990780706,
+        "minimum_cosine": 0.999632727316749,
+        "maximum_absolute_error": 0.3557858467102051,
+        "relative_rmse_per_step": [
+          0.004859874096274319,
+          0.020715275506514235,
+          0.025641852136760297,
+          0.014488388386800525,
+          0.01587580965054055,
+          0.027100284990780706,
+          0.018620951928702535,
+          0.025361874396185386
+        ]
+      },
+      "q8_0_gguf_vs_source_dynamic_fp8": {
+        "worst_relative_rmse": 0.11615486490907811,
+        "minimum_cosine": 0.9933566761721995,
+        "maximum_absolute_error": 1.429100513458252,
+        "relative_rmse_per_step": [
+          0.028849199149478453,
+          0.0530684709227224,
+          0.042315354427520345,
+          0.08527312988402405,
+          0.07995195477163644,
+          0.10358347627117433,
+          0.0676706801580326,
+          0.11615486490907811
+        ]
+      }
+    }
   }
 }

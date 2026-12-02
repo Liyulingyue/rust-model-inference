@@ -73,7 +73,7 @@ Q8 same-input projection probes pass 12 audio operations (maximum rRMSE 4.9271e-
 | Vision | --image / --mmproj | ordinary image chat / image JEV | Existing Qwen3-VL runtime; explicit F32 lossless opt-in with default behavior retained | CPU lossless encoder Oracle 32/32 PASS; final Q8_0 thinker/F16-KV plus lossless F32 vision passes all nine CLI/HTTP checks, including batch/SSE, single/grouped JEV probability equality and context preflight. Historical Q8-prepacked vision evidence remains separate |
 | Audio understanding | --audio / --mmproj audio component | /v1/audio/chat, batch and SSE | Implemented | F32/BF16 component boundaries pass; mixed Q8 thinker/F32 audio S2S stage executes in CLI/HTTP |
 | Text/image candidate scoring | --jev | /v1/jev/score, /v1/jev/image | Explicit thinker adapter; shared scorer | Q8_0/F16-KV CPU text/image single and grouped CLI/HTTP probability differences are zero in covered fixtures |
-| Audio candidate scoring | --jev --audio, single and grouped scoring | /v1/jev/audio and /v1/jev/audio_grouped | Shared audio encoder and resident logits | Matching Q4_0 and Q8_0 pass single and grouped CLI/HTTP on RADV with F16 KV. Matching Q8_0 with F32 KV also passes CLI/HTTP agreement on CPU and Auto. Its cross-policy probabilities exceed the historical `1e-7` limit. |
+| Audio candidate scoring | --jev --audio, single and grouped scoring | /v1/jev/audio and /v1/jev/audio_grouped | Shared audio encoder and resident logits | Matching Q4_0 and Q8_0 pass single and grouped CLI/HTTP on RADV with F16 KV. Both also pass CLI/HTTP agreement on M3 Max CPU and Auto with F32 KV. Their cross-policy probabilities exceed the historical `1e-7` limit. |
 | Tagged speech output | --tts, packaged --voice | /v1/audio/speech; WAV/PCM, batch and PCM SSE | Implemented | F32 CLI and HTTP WAV/PCM/SSE/disconnect pass; numerical/long-speech limits remain |
 | Speech-to-speech | --audio plus --tts-model/--tts-mmproj | /v1/audio/chat with output_audio:true | Implemented as audio-to-text followed by synthesis | Mixed Q8 thinker/F32 audio+speech CLI/HTTP batch/SSE pass; 17280 output samples |
 | Image and audio | --image with --audio and split projectors | /v1/audio/chat and both audio JEV routes accept images | Shared Thinker prefill with image M-RoPE and DeepStack | Q4_0 Thinker/audio, F32 vision and F16 KV pass CLI, HTTP batch/SSE and both JEV modes on three compute policies |
@@ -807,3 +807,34 @@ The CPU-to-Auto probability differences are `1.90735e-6` for single scoring and 
 The strict Vulkan server from `2788558e` runs on M3 Max with MoltenVK 1.4.2 and four threads. It uses Q4_0 Thinker and audio, F16 Thinker KV and F32 Talker, Code2Wav and Silero VAD. The client acknowledges the first 520 ms, sends `嗯，对` and observes the old reply cancel with `早晨锻`. It disconnects after receiving the linked reply's first PCM delta and reconnects from sequence 33. [Replay command](README.md#realtime-voice-replay)
 
 The server reports the same session and active continuation with a rotated token and attachment generation 2. The first PCM event replays exactly, and events 34 through 69 arrive in order without gaps. The continuation completes with 48,000 samples at 24 kHz. The client acknowledges both playback items and completes a third turn with 11,520 samples. The server records 22 resident Vulkan Thinker calls. [Realtime receipts](realtime-results.json)
+
+### 2026-12-02 Matching Q4_0 F32 KV audio JEV
+
+The same 7,587-sample fixture and question run with matching Q4_0 Thinker and audio, F32 KV, four threads and a 256-token context. CPU and Auto select A in single scoring, `block_choice` and default `multi_select`. Within each policy, all three CLI/HTTP probability differences are zero. The cross-policy maximum differences are `2.98023e-7` for single and `2.20537e-6` for each grouped mode, above the historical `1e-7` comparison.
+
+The initial Auto server left no result for the last grouped request. A targeted retry completes the default `multi_select` request in 73.80 s and logs one Vulkan audio frontend call, 178 Vulkan audio projections and two CPU Thinker calls. The retry reuses the existing five successful Auto CLI/HTTP results. [JEV receipts](audio-results.json)
+
+### 2026-12-02 Serial speech with F32 Thinker KV
+
+The M3 Max runs matching Thinker/audio/Talker/Code2Wav GGUFs with Q4_0 and Q8_0, F32 Thinker KV, four threads, seed 0 and the `brand_zh` voice. The input is the 7,587-sample WAV with the prompt `请转录这段语音。`. CPU and Auto execute the CLI, HTTP batch WAV and HTTP PCM16 SSE for each format. Within each policy, batch PCM matches CLI exactly. Auto runs the Thinker on CPU and logs 2,270 Vulkan audio and speech projections for Q4_0 or 3,546 for Q8_0 across the two HTTP requests. Strict Vulkan CLI and server startup reject F32 Thinker KV and report the F16 requirement.
+
+| Format | CLI and HTTP text | 24 kHz samples | CPU/Auto PCM rRMSE, batch / SSE |
+| --- | --- | --- | --- |
+| Q4_0 | `Iggy` | 17,280 | `4.78e-5` / `3.50e-5` |
+| Q8_0 | `嗯嗯` | 35,520 | `2.56e-5` / `2.93e-5` |
+
+Waveform comparisons pass the existing limits of `0.01` rRMSE, `0.9999` cosine and `0.01` max absolute error. The Q4_0 transcription differs from Q8_0. The independent Q4_0 audio checkpoints pass with worst rRMSE `4.16e-6`. The same-GGUF Thinker matches all 18 prompt IDs and the three greedy predictions for `Iggy`, with maximum logits rRMSE `6.56e-6` against `0.03`. Switching the audio embeddings in that reference changes the first prediction from ID 40 to 106287 for either Thinker. With the Q4_0 Thinker fixed, exchanging the encoder output changes the selected token while holding either projector fixed. This isolates the prompt-end difference to the encoder's quantized weights for the fixture. The sampled Q4_0 weight export check also passes its existing `0.15` gate, with maximum per-tensor rRMSE `0.13960`. [Entrypoint receipts](entrypoint-results.json) · [Crossover](audio-results.json)
+
+Using Q4_0 Thinker with Q8_0 audio, Talker and Code2Wav, CPU and Auto each return `嗯嗯` and generate 37 speech tokens and 35,520 PCM samples through CLI, HTTP batch and SSE. Each policy's PCM matches the all-Q8_0 run exactly. The CPU and Auto batch and SSE comparisons pass with worst rRMSE `2.93e-5`. The CLI and server startup both use `--max-tokens 3` to set the same 128-token speech limit. The first mixed probe used Q4_0 synthesis and a server started with the default 512-token limit. It hit the CLI and server limits at 128 and 512 tokens, respectively, before the targeted matched-budget replay. [Mixed-format receipts](entrypoint-results.json)
+
+### 2026-12-02 Source FP8 activation calibration
+
+The CPU replay verifies 21 files from the pinned ModelScope release. It streams the original channel-scaled E4M3FN weights into Transformers 4.57.6. The same 15-token prompt and seven teacher tokens run in two batch rows. One row keeps F32 activations and the other applies the released vLLM per-token FP8 round trip to the 448 compressed linears. Both use F32 attention and accumulation. All eight greedy IDs agree across the two source rows and the existing Q8_0 weight-only reference. [vLLM quantizer](https://github.com/vllm-project/vllm/blob/ced6857afa0ea7b2e3f0846a62e1394e90f15607/csrc/libtorch_stable/quantization/w8a8/fp8/common.cu#L138-L177)
+
+| Comparison | Worst logit rRMSE | Minimum cosine |
+| --- | --- | --- |
+| Source with dynamic FP8 activations vs source with F32 activations | `0.10546` | `0.994733` |
+| Q8_0 export vs source with F32 activations | `0.02710` | `0.999633` |
+| Q8_0 export vs source with dynamic FP8 activations | `0.11615` | `0.993357` |
+
+The two source rows take 48.81 s in a single four-thread full-prefix forward including weight reads. The metrics measure effects of activation rounding and weight export. The same-GGUF Rust implementation comparison has worst rRMSE `8.24e-6` against its `0.03` limit. Native FP8 GPU execution remains open. [Reproduction](README.md) · [Thinker receipts](thinker-results.json)

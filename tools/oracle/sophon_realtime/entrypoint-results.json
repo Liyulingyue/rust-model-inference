@@ -7523,5 +7523,239 @@
       "grouped": 0.0
     },
     "jev_historical_comparison_gate": 1e-07
+  },
+  "m3_serial_speech_f32_kv": {
+    "cli_source": "1195bd0b7cdca938f42757e9337420368aa7a219",
+    "server_source": "2788558ea9a340d17ce32ec9b4276323d67bea46",
+    "host": "M3 Max, MoltenVK 1.4.2",
+    "binary_sha256": {
+      "rust-model-inference": "5e6593723b8c72b446210c015a4c1058ec8bd4579398a747b9ede73231f4672b",
+      "rust-model-server": "fd7af15dd66e0df7327df85e1a070f8ea8bbf4a1cec6b1460f7303aabd001543"
+    },
+    "wav_sha256": "a6df3153123ce8e03012da0743145526489e7cd6983177b6dcfebac096d35bfc",
+    "request": {
+      "prompt": "请转录这段语音。",
+      "thinker_kv": "F32",
+      "talker_kv": "F32",
+      "seed": 0,
+      "temperature": 0,
+      "threads": 4,
+      "max_context": 256,
+      "prefill_batch_size": 64,
+      "max_tokens": 3,
+      "voice": "brand_zh"
+    },
+    "waveform_gate": {
+      "max_relative_rmse": 0.01,
+      "min_cosine": 0.9999,
+      "max_abs": 0.01
+    },
+    "formats": {
+      "Q4_0": {
+        "weights_sha256": {
+          "thinker": "7149d9db0dc60aaecdf41152f8b882e7a4f72af1ee8d575486e45f7fae7b4bac",
+          "audio": "06180f920cfb43812fd050178c4f89d46df6873ae5665611f32e3dedf5a9a79b",
+          "talker": "d5728c740d9ee1344b69a43a9ecd4e94d9c39724f6d76fb38f6b158e08e77cf4",
+          "code2wav": "01af02947f36aa4c9a54482fc031bb6fa13fb7504375e62903f34f30c66cc636"
+        },
+        "output": {
+          "text": "Iggy",
+          "token_ids": [
+            40,
+            70,
+            4577
+          ],
+          "speech_tokens": 18,
+          "samples": 17280
+        },
+        "cpu": {
+          "sse_audio_chunks": 2,
+          "batch_vs_cli": {
+            "relative_rmse": 0.0,
+            "cosine": 1.0,
+            "max_abs": 0.0,
+            "pass": true
+          },
+          "wall_seconds": {
+            "cli": 49.681757584010484,
+            "batch": 46.736524500011,
+            "sse": 57.56761887500761
+          },
+          "http_backend_calls": {
+            "scope=decoder backend=Cpu": 46,
+            "scope=resident_decoder backend=Vulkan": 0,
+            "scope=sophon_projection backend=Vulkan": 0,
+            "scope=sophon_frontend backend=Vulkan": 0
+          },
+          "pcm_sha256": {
+            "cli": "3864d5f3e3744814a944f634923a42f43dae4e5b6013510de1ac19c8d6b9802a",
+            "batch": "3864d5f3e3744814a944f634923a42f43dae4e5b6013510de1ac19c8d6b9802a",
+            "sse": "74e3c0e9db6d6c5bb17478f709705b885a585e75463676fc3ea4ce85e43809d7"
+          }
+        },
+        "auto": {
+          "sse_audio_chunks": 2,
+          "batch_vs_cli": {
+            "relative_rmse": 0.0,
+            "cosine": 1.0,
+            "max_abs": 0.0,
+            "pass": true
+          },
+          "wall_seconds": {
+            "cli": 52.47462491699844,
+            "batch": 51.67668979198788,
+            "sse": 70.65629454198643
+          },
+          "http_backend_calls": {
+            "scope=decoder backend=Cpu": 46,
+            "scope=resident_decoder backend=Vulkan": 0,
+            "scope=sophon_projection backend=Vulkan": 2270,
+            "scope=sophon_frontend backend=Vulkan": 2
+          },
+          "pcm_sha256": {
+            "cli": "1f461d90d2c3f5baf4f0e05e8083a2ba7c596d4af5ca8fd7436ae9be8ed57bf6",
+            "batch": "1f461d90d2c3f5baf4f0e05e8083a2ba7c596d4af5ca8fd7436ae9be8ed57bf6",
+            "sse": "5ccb019dcdba25be24d885450f1d646be18e639ed7550e329a510ac72bcd91ae"
+          }
+        },
+        "cpu_auto_pcm": {
+          "batch": {
+            "relative_rmse": 4.778147408428594e-05,
+            "cosine": 0.9999999988590019,
+            "max_abs": 3.0517578125e-05,
+            "pass": true
+          },
+          "sse": {
+            "relative_rmse": 3.503897624703918e-05,
+            "cosine": 0.9999999993864278,
+            "max_abs": 3.0517578125e-05,
+            "pass": true
+          }
+        },
+        "strict_vulkan_f32_kv_reports_f16_requirement": true,
+        "result_sha256": "6a6f6f1d49ee0833bc6c7fffd0a56664587f4fc366aad338b52825431a544e0d"
+      },
+      "Q8_0": {
+        "weights_sha256": {
+          "thinker": "737ca0a194dc842c3a917caa47591953735b98640a8aad56fcac1b12bc156b09",
+          "audio": "3400e40c7188121bff2a633ecb97dd08789d6ed89474de18cacc1c74d4b59c75",
+          "talker": "ec1ffbe7487febf1d28643742624f86d07dac3f45f4f13dd139a15a551e0800b",
+          "code2wav": "d95b24bddef8c89260b22f25afba074d1f14d72963f8e85c3cd3e5ff7eb15608"
+        },
+        "output": {
+          "text": "嗯嗯",
+          "token_ids": [
+            106287,
+            106287
+          ],
+          "speech_tokens": 37,
+          "samples": 35520
+        },
+        "cpu": {
+          "sse_audio_chunks": 4,
+          "batch_vs_cli": {
+            "relative_rmse": 0.0,
+            "cosine": 1.0,
+            "max_abs": 0.0,
+            "pass": true
+          },
+          "wall_seconds": {
+            "cli": 94.94188408300397,
+            "batch": 54.293809750000946,
+            "sse": 100.85218575000181
+          },
+          "http_backend_calls": {
+            "scope=decoder backend=Cpu": 84,
+            "scope=resident_decoder backend=Vulkan": 0,
+            "scope=sophon_projection backend=Vulkan": 0,
+            "scope=sophon_frontend backend=Vulkan": 0
+          },
+          "pcm_sha256": {
+            "cli": "743f218df431ae48bbf28d96ba2d38207117d0b1b235995a709034bbe4a51f80",
+            "batch": "743f218df431ae48bbf28d96ba2d38207117d0b1b235995a709034bbe4a51f80",
+            "sse": "7a6c339fdb039a48c7ddaf6012b1127019c4bf0884399fee9199a6c78b4f1637"
+          }
+        },
+        "auto": {
+          "sse_audio_chunks": 4,
+          "batch_vs_cli": {
+            "relative_rmse": 0.0,
+            "cosine": 1.0,
+            "max_abs": 0.0,
+            "pass": true
+          },
+          "wall_seconds": {
+            "cli": 55.348599207994994,
+            "batch": 54.4428531670128,
+            "sse": 119.20416687501711
+          },
+          "http_backend_calls": {
+            "scope=decoder backend=Cpu": 84,
+            "scope=resident_decoder backend=Vulkan": 0,
+            "scope=sophon_projection backend=Vulkan": 3546,
+            "scope=sophon_frontend backend=Vulkan": 2
+          },
+          "pcm_sha256": {
+            "cli": "7d0d94470b994e63e5715a875142500fc9b80b5d4f6fab20cf186917f45a4981",
+            "batch": "7d0d94470b994e63e5715a875142500fc9b80b5d4f6fab20cf186917f45a4981",
+            "sse": "c56786e114e8e3b9c512025420f5ad4a07867fcedd858c4a6370e09a982d13c8"
+          }
+        },
+        "cpu_auto_pcm": {
+          "batch": {
+            "relative_rmse": 2.555296376543346e-05,
+            "cosine": 0.9999999996735542,
+            "max_abs": 3.0517578125e-05,
+            "pass": true
+          },
+          "sse": {
+            "relative_rmse": 2.9326393319157757e-05,
+            "cosine": 0.9999999995699944,
+            "max_abs": 3.0517578125e-05,
+            "pass": true
+          }
+        },
+        "strict_vulkan_f32_kv_reports_f16_requirement": true,
+        "result_sha256": "619e17b2e720f1caa0004c65f1b458af8a8663209727b97c7e0192c089d60dfa"
+      }
+    },
+    "q4_0_thinker_q8_0_components": {
+      "thinker": "Q4_0",
+      "audio_talker_code2wav": "Q8_0",
+      "weights_sha256": {
+        "thinker": "7149d9db0dc60aaecdf41152f8b882e7a4f72af1ee8d575486e45f7fae7b4bac",
+        "audio": "3400e40c7188121bff2a633ecb97dd08789d6ed89474de18cacc1c74d4b59c75",
+        "talker": "ec1ffbe7487febf1d28643742624f86d07dac3f45f4f13dd139a15a551e0800b",
+        "code2wav": "d95b24bddef8c89260b22f25afba074d1f14d72963f8e85c3cd3e5ff7eb15608"
+      },
+      "startup_max_tokens": 3,
+      "speech_token_limit": 128,
+      "output": {
+        "text": "嗯嗯",
+        "token_ids": [
+          106287,
+          106287
+        ],
+        "speech_tokens": 37,
+        "samples": 35520
+      },
+      "cpu_auto_pcm": {
+        "batch": {
+          "relative_rmse": 2.555296376543346e-05,
+          "cosine": 0.9999999996735542,
+          "max_abs": 3.0517578125e-05,
+          "pass": true
+        },
+        "sse": {
+          "relative_rmse": 2.9326393319157757e-05,
+          "cosine": 0.9999999995699944,
+          "max_abs": 3.0517578125e-05,
+          "pass": true
+        }
+      },
+      "pcm_matches_all_q8_0_within_each_policy": true,
+      "auto_http_vulkan_audio_and_speech_projections": 3546,
+      "result_sha256": "874fdfeeb9b77b7216aa5b5ecad45c951247906748b5393646d72339c1e90f28"
+    }
   }
 }
