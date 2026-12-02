@@ -505,10 +505,80 @@ def resume(args, events, clip, _interrupt):
     }
 
 
+def check_private_draft_event(event):
+    kind = event["type"]
+    require(kind == LISTEN or not kind.startswith("response."), f"draft sent {kind} before approval")
+    require(kind != "error", f"server error before approval: {event.get('error')}")
+    if kind == LISTEN:
+        require(event["metadata"]["reason"] == "turn_check", "turn check failed")
+
+
+def wait_for_draft(wire, log_path, session_id, marker):
+    deadline = monotonic() + wire.timeout
+    with log_path.open() as trace:
+        while monotonic() < deadline:
+            for line in trace:
+                if marker in line and f"session={session_id}" in line:
+                    return line.strip()
+            event = wire.recv(min(deadline, monotonic() + 0.25))
+            if event is not None:
+                check_private_draft_event(event)
+    raise ReplayError(f"timed out waiting for {marker}")
+
+
+def speculative(args, events, clip, _):
+    with connect(args, events, vad=True) as (wire, session_id):
+        wire.append(clip)
+        wire.append(SILENCE * 6)
+        score = wire.expect(LISTEN, skip=(START, STOP))["metadata"]
+        require(score["reason"] == "turn_check", "initial turn check failed")
+        result = {"session_id": session_id, "initial_score": score}
+        if args.speculative_log is not None:
+            result["private_pcm_ready"] = wait_for_draft(
+                wire, args.speculative_log, session_id, "Sophon realtime draft PCM ready",
+            )
+        deadline = monotonic() + 0.25
+        while (event := wire.recv(deadline)) is not None:
+            check_private_draft_event(event)
+        for event in events:
+            if event["direction"] == "recv":
+                check_private_draft_event(event)
+
+        wire.append(SILENCE * 24)
+        commit = wire.expect(COMMIT, skip=(LISTEN, START, STOP))
+        reply = AudioReply(wire.expect(CREATED))
+        result["audio"] = reply.finish(wire)
+        reply.ack(wire)
+        if args.pcm_output:
+            args.pcm_output.write_bytes(reply.pcm)
+        result["committed_input"] = commit["item_id"]
+        return result
+
+
+def speculative_discard(args, events, clip, interruption):
+    with connect(args, events, vad=True) as (wire, session_id):
+        wire.append(clip)
+        wire.append(SILENCE * 6)
+        log_path = args.speculative_log
+        wait_for_draft(wire, log_path, session_id, "Sophon realtime draft inference started")
+        wire.append(interruption[:12_800])
+        dropped = wait_for_draft(wire, log_path, session_id, "Sophon realtime draft discarded")
+        wire.send("input_audio_buffer.clear")
+        wire.expect("input_audio_buffer.cleared", skip=(LISTEN, START, STOP))
+        finished = wait_for_draft(wire, log_path, session_id, "Sophon realtime draft inference finished")
+        require("cancelled=true" in finished, "stale draft worker did not observe cancellation")
+        wire.send("session.heartbeat")
+        wire.expect("session.heartbeat_ack", skip=(LISTEN, START, STOP))
+        for event in events:
+            if event["direction"] == "recv":
+                check_private_draft_event(event)
+        return {"session_id": session_id, "discarded": dropped, "cancelled": finished}
+
+
 def main():
     scenarios = {"manual": manual, "auto": automatic, "barge": barge, "reconnect": reconnect}
     default_scenarios = tuple(scenarios)
-    scenarios["resume"] = resume
+    scenarios.update(resume=resume, speculative=speculative, speculative_discard=speculative_discard)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default="ws://127.0.0.1:8000/v1/realtime")
     parser.add_argument("--scenario", choices=(*scenarios, "all"), default="all")
@@ -516,13 +586,16 @@ def main():
     parser.add_argument("--barge-wav", type=Path, help="second spoken fixture, defaulting to --wav")
     parser.add_argument("--max-output-tokens", type=int, default=32)
     parser.add_argument("--instructions", help="override the session system instructions")
-    parser.add_argument("--pcm-output", type=Path, help="save the manual or resume scenario's 24 kHz PCM16")
+    parser.add_argument("--pcm-output", type=Path, help="save the reply as 24 kHz PCM16")
+    parser.add_argument("--speculative-log", type=Path, help="realtime server's debug log with speculation enabled")
     parser.add_argument("--turn-fallback-s", type=float, default=3.0)
     parser.add_argument("--tail-silence-ms", type=int, default=900)
     parser.add_argument("--timeout", type=float, default=180.0, help="seconds per protocol phase")
     args = parser.parse_args()
-    if args.pcm_output is not None and args.scenario not in ("manual", "resume", "all"):
-        parser.error("--pcm-output requires the manual or resume scenario")
+    if args.pcm_output is not None and args.scenario not in ("manual", "resume", "speculative", "all"):
+        parser.error("--pcm-output requires the manual, resume or speculative scenario")
+    if args.scenario == "speculative_discard" and args.speculative_log is None:
+        parser.error("speculative_discard requires --speculative-log")
     if args.scenario != "reconnect" and args.wav is None:
         parser.error("--wav is required for speech scenarios")
     if args.tail_silence_ms < CHUNK_MS or args.tail_silence_ms % CHUNK_MS:

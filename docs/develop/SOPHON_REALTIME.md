@@ -119,7 +119,11 @@ Thinker 的文本前缀送入可续写的 Talker。服务通过 `response.output
 
 服务先发 `session.resumed` 和新凭证，再按原序号补发后续事件。使用 `session.event_ack` 提交已处理的序号。日志最多保留 120 秒、4,096 条或 8 MiB，过旧游标会收到 `session.resync_required`。单进程最多同时保留 16 个已断线的会话。主动发送 `session.close` 会结束会话。
 
-实时端点仍为实验功能。抢先生成依赖共享运行时支持并发评分和解码。仓库内的 WebSocket 回放覆盖手动提交、自动判定、打断、断线恢复和新连接。[回放](../../tools/oracle/sophon_realtime/README.md#realtime-voice-replay)
+开启自动回复时，抢先生成的语音和停顿阈值默认为 300 ms 和 50 ms，按 20 ms 音频帧检查。草稿使用停顿时的输入，共用 Thinker 权重，评分和草稿各自持有缓存。草稿占用现有生成名额，文本和音频等回合提交后才发送。用户继续说话时，旧草稿及其缓冲输出会丢弃。服务端环境变量 `SOPHON_SPEC_MIN_SPEECH` 和 `SOPHON_SPEC_AT` 以秒为单位，`SOPHON_SPEC_AT=0` 可关闭抢先生成。
+
+31664 上的 CPU、Auto 和严格 Vulkan 都通过真实权重的抢先生成与撤销回放。每条回复输出 11,520 个 PCM16 采样点，播放确认成功。与关闭抢先生成的严格 Vulkan 对照相比，CPU 波形相对 RMSE 为 `2.72e-5`，两条设备路径为 `0`，门槛为 `0.01`。[验证记录](../../tools/oracle/sophon_realtime/validation.md#2026-12-02-speculative-realtime-replies)
+
+实时端点仍为实验功能。仓库内的 WebSocket 回放覆盖手动提交、自动判定、抢先生成、打断、断线恢复和新连接。[回放](../../tools/oracle/sophon_realtime/README.md#realtime-voice-replay)
 
 ## 对齐、后端与限制
 

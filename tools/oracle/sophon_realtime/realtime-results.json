@@ -1052,5 +1052,369 @@
       "passed": 7,
       "failed": 0
     }
+  },
+  "native_31664_cpu_long_manual": {
+    "source": "8cb8d3c0321069b75a5672679a73882b1489baef",
+    "server_sha256": "f799e7b7b015edf54b0c8609769d10eb2445aa889d6c30d095a9fb8295260625",
+    "client_deadline_s": 1800,
+    "replay_exit": 0,
+    "replay_sha256": "1f181f89295f21b6aa355328d3f23bb5724e40c759230cd3509bfd82a6b22451",
+    "status": "passed",
+    "audio": {
+      "sample_rate_hz": 24000,
+      "samples": 94080,
+      "duration_ms": 3920.0,
+      "rms": 0.024472198127593617,
+      "peak": 0.299774169921875,
+      "pcm_sha256": "2c4606d7ab650f41020c5569f9c8f0e4cbc1bedc5b2d39fbe1fbc2b4a8e12aa5",
+      "first_audio_ms_after_created": 87303.63348300307
+    },
+    "wall_ms": 598450.481,
+    "response_status": "completed",
+    "playback_acknowledged": true,
+    "backend_calls": {
+      "host_linear/Cpu": 2304,
+      "decoder/Cpu": 111
+    },
+    "comparison_to_67f0b7ab": {
+      "auto": {
+        "max_abs": 3.0517578125e-05,
+        "rmse": 8.324351891936965e-07,
+        "relative_rmse": 3.401554632949316e-05,
+        "cosine": 0.9999999994214742,
+        "gate": {
+          "maximum_relative_rmse": 0.01,
+          "minimum_cosine": 0.9999,
+          "maximum_absolute_error": 0.01
+        },
+        "pass": true
+      },
+      "vulkan": {
+        "max_abs": 3.0517578125e-05,
+        "rmse": 8.324351891936965e-07,
+        "relative_rmse": 3.401554632949316e-05,
+        "cosine": 0.9999999994214742,
+        "gate": {
+          "maximum_relative_rmse": 0.01,
+          "minimum_cosine": 0.9999,
+          "maximum_absolute_error": 0.01
+        },
+        "pass": true
+      }
+    }
+  },
+  "native_31664_speculative_replies": {
+    "source": "dbc73c267187e0c88b2f1cad702a3aa6e7d88dae",
+    "host": "Linux x86_64 EPYC 9334 with RADV NAVI31, SSH port 31664",
+    "profile": "release-fast",
+    "settings": {
+      "thinker": "Q4_K",
+      "audio": "Q4_K",
+      "thinker_kv": "F16",
+      "talker": "F32",
+      "code2wav": "F32",
+      "vad": "F32",
+      "threads": 4,
+      "max_output_tokens": 3,
+      "temperature": 0,
+      "fallback_seconds": 2
+    },
+    "fixture_sha256": "f4f147fa5d9d2fec8648dca14c88d7b7251271eecb36204988e03ca2bfa4a1a5",
+    "binaries": {
+      "rust-model-inference": "c2d5dbbb48981cb29d2eb4511b48898fd423313185cbbf83e643304a501ea69e",
+      "rust-model-server": "c11232c86f8d9740a122b3f270dc79c437c0d7edc4201f0a9dfd4b3892c41fe9"
+    },
+    "replay_sha256": "6588f92bfc5bfd64ab415f99b02dbf7836a56bad3edbaf26af0a264bfb6cf258",
+    "prior_cpu": {
+      "source": "5a6906669593b681575569e51e428c8a6c9e3afb",
+      "lanes": {
+        "cpu-enabled": {
+          "replay_exit": 1,
+          "failure": "Connection to remote host was lost.",
+          "signal": "SIGSEGV",
+          "log_sha256": "ede11faeea9eabe0be381aa06ce84b48e53b86434bf19e714ef52d15d441f8b7",
+          "replay_sha256": "f67122ad3ae16142889880e1b428db6f318fd840524f16571079422f47ee084a"
+        },
+        "cpu-retry": {
+          "replay_exit": 1,
+          "failure": "Connection to remote host was lost.",
+          "signal": "SIGSEGV",
+          "log_sha256": "044e047b1bdc885cd55e7ee677cbe0601fa7a806eff4561064182ab3ec9ca7d2",
+          "replay_sha256": "1ada899bed1bb5019349be258a0ee9209c3a843c1700393df1809c71a68ec5f8"
+        }
+      }
+    },
+    "policies": {
+      "cpu-enabled": {
+        "replay_exit": "release=0 discard=0",
+        "release_sha256": "6800521b8d2f971b52c9156ede45f67f34b0c36ebae4efbb114df969ffe68846",
+        "initial_score": {
+          "finished_probability": 0.3707441985607147,
+          "backchannel_probability": 0.6058865189552307,
+          "threshold": 0.949999988079071,
+          "reason": "turn_check"
+        },
+        "audio": {
+          "sample_rate_hz": 24000,
+          "samples": 11520,
+          "duration_ms": 480.0,
+          "rms": 0.04316839683819706,
+          "peak": 0.2669677734375,
+          "pcm_sha256": "9b1a0b7e5aedf0e87295821d662cb9ec14a824ca6833962f3c309d11a1d09131",
+          "first_audio_ms_after_created": 1.3861229963367805
+        },
+        "playback_acknowledged": true,
+        "backend_calls": {
+          "host_linear/Cpu": 2018,
+          "decoder/Cpu": 21
+        },
+        "discard_sha256": "7a26bf067383ffa08241564c327f2a6bcd095d174bd05d771fdf542c79d7b3ae",
+        "draft_score_overlap": true,
+        "private_before_approval": true,
+        "buffered_pcm_at_release": 1,
+        "resumed_speech_cancelled_draft": true
+      },
+      "auto-enabled": {
+        "replay_exit": "release=0 discard=0",
+        "release_sha256": "2d0b638c62021bdcef8ec81b1df141d9c6c57d6e74e447a5ddc33dbdc62fd55f",
+        "initial_score": {
+          "finished_probability": 0.3707912266254425,
+          "backchannel_probability": 0.6058443784713745,
+          "threshold": 0.949999988079071,
+          "reason": "turn_check"
+        },
+        "audio": {
+          "sample_rate_hz": 24000,
+          "samples": 11520,
+          "duration_ms": 480.0,
+          "rms": 0.04316837483983608,
+          "peak": 0.2669677734375,
+          "pcm_sha256": "04b0d29a7ae5e49f510fa536f8ffdb46188984f5ebd3f070246ceb5f1b8283e3",
+          "first_audio_ms_after_created": 2.928604000771884
+        },
+        "playback_acknowledged": true,
+        "backend_calls": {
+          "sophon_frontend/Vulkan": 4,
+          "sophon_projection/Vulkan": 2056,
+          "sophon_attention/Vulkan": 1656,
+          "resident_decoder/Vulkan": 10,
+          "host_linear/Cpu": 1296,
+          "host_linear/Vulkan": 48,
+          "decoder/Cpu": 14,
+          "sophon_convolution/Vulkan": 180,
+          "sophon_hift_stft/Vulkan": 2,
+          "sophon_hift_istft/Vulkan": 2
+        },
+        "discard_sha256": "8e06e6a13b4aa8752ad69d46d4f95b60ea2dee76f1d6c99b2b5c6ea568e72394",
+        "draft_score_overlap": true,
+        "private_before_approval": true,
+        "buffered_pcm_at_release": 1,
+        "resumed_speech_cancelled_draft": true
+      },
+      "vulkan-enabled": {
+        "replay_exit": "release=0 discard=0",
+        "release_sha256": "531070cbdd2b7f73504d31495656a3627ba92aebf427c4662395e3b4615ac7f5",
+        "initial_score": {
+          "finished_probability": 0.3707912266254425,
+          "backchannel_probability": 0.6058443784713745,
+          "threshold": 0.949999988079071,
+          "reason": "turn_check"
+        },
+        "audio": {
+          "sample_rate_hz": 24000,
+          "samples": 11520,
+          "duration_ms": 480.0,
+          "rms": 0.04316837483983608,
+          "peak": 0.2669677734375,
+          "pcm_sha256": "04b0d29a7ae5e49f510fa536f8ffdb46188984f5ebd3f070246ceb5f1b8283e3",
+          "first_audio_ms_after_created": 1.376652995531913
+        },
+        "playback_acknowledged": true,
+        "backend_calls": {
+          "sophon_frontend/Vulkan": 4,
+          "sophon_projection/Vulkan": 2056,
+          "sophon_attention/Vulkan": 1656,
+          "resident_decoder/Vulkan": 10,
+          "host_linear/Vulkan": 1344,
+          "decoder/Cpu": 14,
+          "sophon_convolution/Vulkan": 180,
+          "sophon_hift_stft/Vulkan": 2,
+          "sophon_hift_istft/Vulkan": 2
+        },
+        "discard_sha256": "98ed86878f2e5b83ea48a5c4152cecc4dd9681fc74df6fa26f8eeebbca210871",
+        "draft_score_overlap": true,
+        "private_before_approval": true,
+        "buffered_pcm_at_release": 1,
+        "resumed_speech_cancelled_draft": true
+      },
+      "vulkan-disabled": {
+        "replay_exit": "release=0 discard=0",
+        "release_sha256": "42b052aedfb9f7daab165d5562c9c0d6884752ee0b8fc53adc48a2ec9bfd8cca",
+        "initial_score": {
+          "finished_probability": 0.3707912266254425,
+          "backchannel_probability": 0.6058443784713745,
+          "threshold": 0.949999988079071,
+          "reason": "turn_check"
+        },
+        "audio": {
+          "sample_rate_hz": 24000,
+          "samples": 11520,
+          "duration_ms": 480.0,
+          "rms": 0.04316837483983608,
+          "peak": 0.2669677734375,
+          "pcm_sha256": "04b0d29a7ae5e49f510fa536f8ffdb46188984f5ebd3f070246ceb5f1b8283e3",
+          "first_audio_ms_after_created": 67204.15704100014
+        },
+        "playback_acknowledged": true,
+        "backend_calls": {
+          "sophon_frontend/Vulkan": 3,
+          "sophon_projection/Vulkan": 2014,
+          "sophon_attention/Vulkan": 1638,
+          "resident_decoder/Vulkan": 7,
+          "host_linear/Vulkan": 1344,
+          "decoder/Cpu": 14,
+          "sophon_convolution/Vulkan": 180,
+          "sophon_hift_stft/Vulkan": 2,
+          "sophon_hift_istft/Vulkan": 2
+        }
+      }
+    },
+    "comparisons_to_disabled_vulkan": {
+      "cpu-enabled": {
+        "max_abs": 3.0517578125e-05,
+        "rmse": 1.1723257010514434e-06,
+        "relative_rmse": 2.7157049701338606e-05,
+        "cosine": 0.9999999996313773,
+        "gate": {
+          "maximum_relative_rmse": 0.01,
+          "minimum_cosine": 0.9999,
+          "maximum_absolute_error": 0.01
+        },
+        "pass": true
+      },
+      "auto-enabled": {
+        "max_abs": 0.0,
+        "rmse": 0.0,
+        "relative_rmse": 0.0,
+        "cosine": 1.0,
+        "gate": {
+          "maximum_relative_rmse": 0.01,
+          "minimum_cosine": 0.9999,
+          "maximum_absolute_error": 0.01
+        },
+        "pass": true
+      },
+      "vulkan-enabled": {
+        "max_abs": 0.0,
+        "rmse": 0.0,
+        "relative_rmse": 0.0,
+        "cosine": 1.0,
+        "gate": {
+          "maximum_relative_rmse": 0.01,
+          "minimum_cosine": 0.9999,
+          "maximum_absolute_error": 0.01
+        },
+        "pass": true
+      }
+    },
+    "self_review": {
+      "pool_race_before": "Timed out on trial 69",
+      "pool_race_before_log_sha256": "4b2b5c42cc8bf76cf4b21f17a14e6722d8ecf84cc92b16a85398fb52c3af368d",
+      "pool_race_after_passed": 100,
+      "pool_race_after_log_sha256": "ec3a3d4a8044d5f629bef53cf32eca3c33c43b019bc818c0b7ef6e2791a676c6",
+      "local_library": {
+        "passed": 1989,
+        "failed": 0,
+        "ignored": 136,
+        "features": "default",
+        "profile": "release-fast"
+      },
+      "ordinary_qwen3": {
+        "model_sha256": "33bcc57074ec7b6eada5a90651ee546ec0c2b271002c22baf9f1b2dd1e8f75cb",
+        "binaries": {
+          "before": "589666bccf4ca8a8e15ef17c4e59f9c9672a2dce6cc35cc7ba90f4254384b83b",
+          "after": "b97a51cc671fa40bb906cd3907c2ed649447ea1b41fbb01e00435fc9aeb2bf67"
+        },
+        "tokens": {
+          "prompt_ids": [
+            151644,
+            872,
+            198,
+            108386,
+            37945,
+            98237,
+            99534,
+            100157,
+            99283,
+            1773,
+            151645,
+            198,
+            151644,
+            77091,
+            198,
+            151667,
+            271,
+            151668,
+            271
+          ],
+          "generated_ids": [
+            108386,
+            6313,
+            104198,
+            103929,
+            110498,
+            3837,
+            112169,
+            33108
+          ]
+        },
+        "logit_records": 26,
+        "f32_values": 3950336,
+        "exact": true,
+        "before": "5a6906669593b681575569e51e428c8a6c9e3afb",
+        "after": "dbc73c267187e0c88b2f1cad702a3aa6e7d88dae",
+        "host": "Apple M3 Max, Darwin",
+        "settings": {
+          "model": "Qwen3-0.6B-Q4_0.gguf",
+          "threads": 4,
+          "kv": "F16",
+          "compute": "cpu",
+          "temperature": 0,
+          "max_tokens": 8,
+          "prompt": "你好，请简短介绍自己。"
+        }
+      }
+    },
+    "camera": {
+      "source": "dbc73c267187e0c88b2f1cad702a3aa6e7d88dae",
+      "camera_fixture_sha256": "1349b0f07a16e6747ef1ee93a9c784646ea3c54ca70e319b9d7a137bdafb3c23",
+      "spoken_input_sha256": "f4f147fa5d9d2fec8648dca14c88d7b7251271eecb36204988e03ca2bfa4a1a5",
+      "transcript": "红",
+      "audio": {
+        "sample_rate_hz": 24000,
+        "samples": 12480,
+        "duration_ms": 520.0,
+        "rms": 0.030514082123953557,
+        "peak": 0.122222900390625,
+        "pcm_sha256": "b900d986b973e2e343fd7204ac10b7ae57337d866e90119968165258a84966ab",
+        "first_audio_ms_after_created": 119028.53096099716
+      },
+      "receipt_sha256": "c3aba78d521872bce6cb6d349d017a9d3084274a90496de847ca096e63327f93",
+      "backend_calls": {
+        "sophon_frontend/Vulkan": 1,
+        "sophon_projection/Vulkan": 1454,
+        "sophon_attention/Vulkan": 1602,
+        "resident_decoder/Vulkan": 6,
+        "host_linear/Vulkan": 1440,
+        "decoder/Cpu": 15,
+        "sophon_convolution/Vulkan": 180,
+        "sophon_hift_stft/Vulkan": 2,
+        "sophon_hift_istft/Vulkan": 2
+      },
+      "replay_exit": 0,
+      "pcm_sha256_matches_prior": true,
+      "malformed_frame_rejected": true,
+      "playback_acknowledged": true
+    }
   }
 }

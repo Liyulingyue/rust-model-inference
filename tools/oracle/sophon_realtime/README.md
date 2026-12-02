@@ -153,4 +153,17 @@ The resume scenario reconnects before committing buffered input and again during
   --max-output-tokens 3 --instructions '只回答：好。' --timeout 420
 ```
 
+For speculative replies, set `RUST_LOG=info,rust_model_inference::app::server::realtime=debug` when starting the server and redirect its output to `server.log`. Use the short Mandarin audio fixture from the voice replay. The client waits for private PCM before sending the remaining silence needed for approval. The discard scenario resumes speech during the draft and checks that the cancelled worker sends no reply events.
+
+```sh
+for scenario in speculative speculative_discard; do
+  .venv/bin/python -m tools.oracle.sophon_realtime.realtime_ws_replay \
+    --url ws://127.0.0.1:8080/v1/realtime --scenario "$scenario" --wav input.wav \
+    --max-output-tokens 3 --instructions '只回答：好。' --turn-fallback-s 2 \
+    --speculative-log server.log --timeout 420
+done
+```
+
+For the comparison run, start the server with `SOPHON_SPEC_AT=0` and run `--scenario speculative` without `--speculative-log`. Add `--pcm-output` to both runs to compare the retained PCM.
+
 For the backchannel replay, commit the same speech clip with server VAD enabled and `auto_response: false`. Request 12 output tokens with the instruction `请用中文介绍早晨锻炼的好处，直接说一句完整的话。`. Acknowledge either the first 120 ms or the first 520 ms of PCM. Enable automatic response, set `max_output_tokens: 5`, and append the short 16 kHz Mandarin interjection and silence. The 120 ms case uses `嗯嗯` and 2.6 s of silence. The 520 ms case uses `嗯，对` and 0.8 s of silence. Check the cancelled transcript, the new reply's `continued_response_id`, the continuation PCM and terminal event, then acknowledge the original item again. The receipts pin both synthesized clips and record the real model's turn probabilities. [Realtime receipts](realtime-results.json)
