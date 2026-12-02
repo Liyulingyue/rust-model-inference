@@ -762,6 +762,22 @@ Strict Vulkan HTTP generation returned 200 in 1,420.880 seconds with
 Its HTTP edit returned 200 in 2,968.531 seconds. The cumulative submission
 count reached 17,821 and the edit PNG matched the strict CLI PNG by SHA-256.
 
+## macOS input contract and seeded noise
+
+On 2026-12-02, the M3 Max CLI and server accepted the pinned ModelScope
+component configuration and reached tokenizer loading with a metadata-only
+fixture. Each entry rejected a vision window of 128 or an explicit sliding
+connector layer at configuration validation. The original build accepted
+both substitutions. The follow-up confirmed that omitting the vision window
+or setting connector layer types to null still uses the upstream defaults.
+The 20 focused Rust tests and the seven-format grouped Vulkan projection
+regression passed on that build with MoltenVK 1.4.2.
+
+On the same machine, the production CPU noise generator and PyTorch 2.9.1
+produced a maximum absolute difference of `0` across four F32 latent arrays,
+below the `1e-6` gate. The cases used seeds 7, 42 and 4294967338 with square
+128 and 256 latent sides and a 96 × 160 rectangle.
+
 ## Coverage
 
 The initial real CLI trace reached text conditioning and DiT on CPU and

@@ -210,7 +210,7 @@ fn validate_configs(root: &Path) -> Result<(), String> {
         (
             "connector/config.json",
             json!({
-                "model_type": "qwen2", "hidden_size": 1536, "num_hidden_layers": 28,
+                "model_type": "qwen2", "hidden_size": 1536, "num_hidden_layers": super::text::CONNECTOR_LAYERS,
                 "intermediate_size": 8960, "num_attention_heads": 12, "num_key_value_heads": 2,
                 "use_sliding_window": false, "rope_theta": 1000000.0, "rope_scaling": null,
                 "hidden_act": "silu", "rms_norm_eps": 1e-6,
@@ -251,7 +251,20 @@ fn validate_configs(root: &Path) -> Result<(), String> {
         ),
     ] {
         let actual = config(root, name)?;
-        if !matches_config(&actual, &checks) {
+        let supported_attention = match name {
+            "mllm/config.json" => actual
+                .pointer("/vision_config/window_size")
+                .is_none_or(|size| size.as_u64() == Some(super::vision::WINDOW_SIZE as u64)),
+            "connector/config.json" => actual.get("layer_types").is_none_or(|types| {
+                types.is_null()
+                    || types.as_array().is_some_and(|layers| {
+                        layers.len() == super::text::CONNECTOR_LAYERS
+                            && layers.iter().all(|layer| layer == "full_attention")
+                    })
+            }),
+            _ => true,
+        };
+        if !supported_attention || !matches_config(&actual, &checks) {
             return Err(format!(
                 "Unsupported Ming Image component contract in {name}"
             ));

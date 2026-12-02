@@ -27,7 +27,7 @@ const CONNECTOR_HIDDEN: usize = 1536;
 const CONNECTOR_FFN: usize = 8960;
 const CONNECTOR_HEADS: usize = 12;
 const CONNECTOR_KV_HEADS: usize = 2;
-const CONNECTOR_LAYERS: usize = 28;
+pub(super) const CONNECTOR_LAYERS: usize = 28;
 const RMS_EPS: f32 = 1e-6;
 const MAX_ROWS: usize = 32768;
 
