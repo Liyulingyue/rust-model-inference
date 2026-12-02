@@ -185,3 +185,56 @@ Receipts, captures and diagnostic builds are under `/root/rmi-inkling-36206`.
 The Vulkan path uses the shared output linear kernel. For an IQ4_NL head, it widens codebook values to signed bytes while preserving the original FP16 block scales. The CPU executes relative-position attention, short convolution, loop state, routing and expert projections. Reusing the existing Qwen35 DSpark verifier requires a different state interface. Inkling 2 will need draft inputs from its target-layer taps and rollback of per-visit KV and convolution state. Tool calls and external vision projectors remain unimplemented. The replay probes the sliding-window boundary at one prompt length with IQ4_NL-16GB and F32 KV.
 
 The review checked the legacy visit-to-layer fold, separated the replay caches, corrected the Q8_0 activation block contract for 1,152-wide IQ4_NL experts, and handled output reasoning and stop tokens. The first remote library baseline was 1,848 passed, 9 failed and 132 ignored. A Vulkan/parity-trace all-targets check passed before the last review edits. The macOS ARM64 release-fast library run completed with 1,865 passed, 0 failed, and 129 ignored. This included the synthetic IQ4_NL tail-block, NVFP4 scale, depth mix, short convolution, and reasoning tests. The pre-merge source passed the Vulkan/parity-trace all-targets compile check on macOS.
+
+## Tool calling
+
+The GGUF's `tokenizer.chat_template` is byte for byte the official Inkling 2
+template (sha256 `53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc`,
+the same bytes as Thinking Machines' `chat_template.jinja`), and the template
+already declares tools and spells an assistant tool call as
+`<|message_model|>{name}<|content_invoke_tool_json|>{json}<|end_message|>`.
+
+Measured on `LuceLoop-26B-Fast-IQ4_NL-16GB.gguf`, CPU, F32 KV:
+
+| Check | Result |
+| --- | --- |
+| Prompt rendering against the official template (jinja2 oracle) | byte-identical: the tool declaration block, the assistant tool call and the tool result turn |
+| `POST /v1/chat/completions` with one tool | `tool_calls` with `get_weather` / `{"city":"北京"}`, `finish_reason: tool_calls` |
+| Tool result round trip | the model answers in text (`晴，26 摄氏度` → `北京今天天气：晴，26 摄氏度。`) |
+| `stream: true` | the call arrives as `tool_calls` deltas (start, arguments, end) |
+| CLI without tools | unchanged (`Blue.`) |
+
+The runtime recognizes the grammar at the token level: the control tokens are
+not rendered by the decoder, so the model side reads them and turns the call
+into the protocol's `tool_calls` events.
+
+## DSpark speculator
+
+The release publishes `mtp.safetensors` (sha256 `7c3b651317f01f73…`, 607 MiB),
+the DSpark draft for this target.  Its `mtp_config` (from the original
+checkpoint's `config.json`) pins the contract:
+
+| Key | Value |
+| --- | --- |
+| `num_hidden_layers` / `hidden_size` / `intermediate_size` | 3 / 2304 / 9216 |
+| `num_attention_heads` / `num_key_value_heads` / `head_dim` | 24 / 8 / 128 |
+| `target_layer_ids` | `[5, 23, 41, 48]` — the 48 inkling2 visits, not the 24 physical layers |
+| `block_size` | 8 |
+| `markov_rank` / `markov_head_type` | 256 / `rnn_hidden` |
+| `local_layer_ids` / `sliding_window_size` | `[0, 2]` / 1024 |
+
+`tools/converter/inkling2_dspark` exports it to the `dflash` layout upstream
+llama.cpp expects (`conversion/inkling2.py::Inkling2DSparkModel`), using the
+published artifacts instead of the 26B safetensors: `mtp.safetensors`, the
+target GGUF (unembed, embedding norm, tokenizer) and the original
+`config.json`.  The exported file carries `dflash.target_layers`,
+`sample_from_anchor=false`, `has_markov_context=true`, the Inkling variant's
+context projections, the fused target-feature mix and the rnn markov head.
+
+**Not implemented yet**: the runtime side.  The repository's dflash loader
+speaks the Qwen3.5 DSpark variant (an `fc.weight` encoder and a plain markov
+head); the Inkling variant replaces the encoder with the per-layer mix, adds
+the context projections and the rnn markov head, and `sample_from_anchor` is
+false (slot 0 is the anchor).  On top of that, inkling2's target side has to
+expose the four tapped visits and roll back the per-visit KV and short
+convolution state when a draft is rejected.
