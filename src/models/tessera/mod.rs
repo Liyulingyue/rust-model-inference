@@ -30,6 +30,21 @@ pub fn matches(source: &dyn TensorSource) -> bool {
         == Some("tessera")
 }
 
+/// Whether the initial canvas still has pixels to generate. A null canvas
+/// entry and a palette ID at or above the color count both mark a pixel for
+/// regeneration. The sampler skips a decode step once every pixel is
+/// committed, so a fully known canvas reaches only the polish steps.
+pub fn has_masked_pixels(canvas: Option<&[Option<Pixel>]>) -> bool {
+    match canvas {
+        None => true,
+        Some(entries) => entries.iter().any(|entry| match entry {
+            None => true,
+            Some(Pixel::Id(id)) => *id >= MASK,
+            Some(Pixel::Rgba(_)) => false,
+        }),
+    }
+}
+
 fn check_contract(source: &dyn TensorSource) -> Result<(), String> {
     if !matches(source)
         || source
@@ -180,5 +195,25 @@ impl Pipeline {
         let (cpu, gpu) = net.counts();
         eprintln!("Tessera denoiser projections: cpu={cpu} vulkan={gpu}");
         Ok(ids.iter().map(|ids| render(ids, palette)).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn masked_pixels_follow_the_initial_canvas() {
+        // Plain generation starts from an all-masked canvas.
+        assert!(has_masked_pixels(None));
+        // A null entry asks for regeneration.
+        assert!(has_masked_pixels(Some(&[Some(Pixel::Id(8)), None])));
+        // A palette ID at or above the color count is a masked placeholder.
+        assert!(has_masked_pixels(Some(&[Some(Pixel::Id(MASK))])));
+        // Known pixels only: the decode steps are skipped.
+        assert!(!has_masked_pixels(Some(&[
+            Some(Pixel::Id(8)),
+            Some(Pixel::Rgba([0, 0, 0, 255])),
+        ])));
     }
 }
