@@ -654,6 +654,8 @@ For a separate automatic-turn fixture, the pinned vLLM-Omni VAD with ONNX Runtim
 
 The reviewed source passes four live audio scenarios on both Auto and strict Vulkan. The client defers a manual commit, creates a response and acknowledges its 94,080 PCM16 samples. The automatic check decides to listen at P(finished) `0.135901`. A spoken interruption cancels an active response after its first 2,880 samples. The next committed utterance receives a new reply and playback acknowledgement. New connections allocate distinct session IDs. Both policies record 31 resident Vulkan Thinker calls. The manual PCM comparison gives rRMSE `0` against `0.01`. The first PCM arrives in 43.91 s on Auto and 43.02 s on strict Vulkan. CPU replay is tracked separately. [Device results](realtime-results.json)
 
+The strict Vulkan fallback replay sends 2,600 ms of silence after the voiced clip with a 2.0 s fallback. The server commits the input and creates a reply from the incoming frames. The reply completes with 94,080 samples at 24 kHz, a playback acknowledgement and 11 resident Vulkan Thinker calls. First PCM arrives 72.37 s after response creation. [Silence fallback receipt](realtime-results.json)
+
 The M3 Max library run reports 2,133 passed, nine failed and 315 ignored. All nine failure names match the timed-video baseline. The Python converter and oracle suite passes 77 tests. [Review checks](realtime-results.json)
 
 ### 2026-12-02 Matching Q4_K audio and Thinker on native RADV

@@ -218,5 +218,26 @@
       },
       "pass": true
     }
+  },
+  "native_31664_silence_fallback": {
+    "source": "67f0b7abf3cdbac016e33f69e4c45c0597903d6e",
+    "status": "PASS",
+    "frame_period_ms": 100,
+    "fallback_seconds": 2.0,
+    "post_speech_silence_ms": 2600,
+    "vad_start_ms": 84,
+    "vad_stop_ms": 1440,
+    "audio": {
+      "sample_rate_hz": 24000,
+      "samples": 94080,
+      "duration_ms": 3920.0,
+      "rms": 0.024472200010590108,
+      "peak": 0.299774169921875,
+      "pcm_sha256": "b9949dd8ee435d3e5580e8922718ce5c6ef2229b1857e6023450aa48110fb688",
+      "first_audio_ms_after_created": 72373.94150299951
+    },
+    "resident_vulkan_calls": 11,
+    "explicit_client_commit": false,
+    "replay_sha256": "2c4d4f180f27c2d61ef52d758cc0d68a26374dd0571c97d31cb3ca81d45ea86c"
   }
 }
