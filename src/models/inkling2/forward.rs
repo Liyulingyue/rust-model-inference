@@ -24,6 +24,76 @@ pub(crate) struct Session<'m, 'a> {
     prepared: PreparedRows,
     q8: Vec<u8>,
     scales: Vec<f32>,
+    /// The DSpark taps: the visits whose *input* hidden state the draft
+    /// reads, and where their rows are kept.
+    dspark: Option<DsparkTaps>,
+}
+
+/// Map the DSpark tap ids to the slots their visits run in.
+///
+/// llama.cpp numbers the visits the way the loop runs them: the prelude
+/// layers, then every pass through the core layers, then the closing
+/// layers.  The cache slot of a visit is a different number (the repeated
+/// core layers get their own slots, the closing layers reuse the physical
+/// ones), so the tap ids have to be translated.
+///
+/// A tap id equal to the visit count is the model's final output, which no
+/// visit produces: it is `None` here.
+#[allow(dead_code)] // wired up with the DSpark entry point
+pub(crate) fn dspark_tap_slots(cfg: &Config, taps: &[usize]) -> Vec<Option<usize>> {
+    let core = cfg.end - cfg.start;
+    let n_visits = cfg.start + cfg.passes * core + (cfg.end - cfg.end);
+    let _ = n_visits;
+    let closing = cfg.end..;
+    let _ = closing;
+    let mut out = Vec::with_capacity(taps.len());
+    for &tap in taps {
+        if tap < cfg.start {
+            // A prelude layer: the visit id is the layer.
+            out.push(Some(tap));
+        } else if tap < cfg.start + cfg.passes * core {
+            // A core layer: the visit id counts the passes.
+            let offset = tap - cfg.start;
+            let pass = offset / core;
+            let layer = cfg.start + offset % core;
+            let slot = if pass == 0 {
+                layer
+            } else {
+                // The repeated core layers get their own slots.
+                cfg.end + (pass - 1) * core + (layer - cfg.start)
+            };
+            out.push(Some(slot));
+        } else {
+            // The closing layers: the visit id counts them after the core.
+            let closing_start = cfg.start + cfg.passes * core;
+            let layer = cfg.end + (tap - closing_start);
+            out.push(Some(layer));
+        }
+    }
+    out
+}
+
+/// The DSpark target taps of one session.
+///
+/// Upstream numbers the visits the way llama.cpp does: the prelude layers
+/// first, then each pass through the core layers, then the closing layers.
+/// For the visits the DSpark draft taps (the core and the prelude) that
+/// numbering is the same as the cache slot the visit runs in, so the tap
+/// ids are used as slots directly.  The last tap is the model's final
+/// output, which no visit produces.
+struct DsparkTaps {
+    /// The tapped visits, in the draft's order.
+    visits: Vec<usize>,
+    /// The rows of the captured features: `rows * visits.len() * width`.
+    features: Vec<f32>,
+    /// The width of one hidden state.
+    width: usize,
+    /// The rows captured so far.
+    rows: usize,
+    /// The final output's row, kept apart: it is the last tap and only
+    /// exists once the whole forward pass is done.
+    final_row: Vec<f32>,
+    final_rows: usize,
 }
 
 fn convolve(
@@ -120,6 +190,19 @@ impl<'m, 'a> Session<'m, 'a> {
         format: KvFormat,
         capacity: usize,
     ) -> Result<Self, String> {
+        Self::with_taps(model, format, capacity, &[])
+    }
+
+    /// A session that also captures the DSpark target taps.
+    ///
+    /// `taps` holds the tapped visits in the draft's order.  A tap that
+    /// names the model's last visit (`n_visits`) is the final output.
+    pub(crate) fn with_taps(
+        model: &'m Model<'a>,
+        format: KvFormat,
+        capacity: usize,
+        taps: &[usize],
+    ) -> Result<Self, String> {
         let cfg = &model.cfg;
         if capacity == 0 || capacity > cfg.context {
             return Err("Invalid Inkling 2 context capacity".into());
@@ -167,6 +250,18 @@ impl<'m, 'a> Session<'m, 'a> {
             .unwrap_or(0)
             .max(cfg.inner)
             .max(cfg.width * 2);
+        let dspark = if taps.is_empty() {
+            None
+        } else {
+            Some(DsparkTaps {
+                visits: taps.to_vec(),
+                features: vec![0.0; capacity * taps.len() * cfg.width],
+                width: cfg.width,
+                rows: 0,
+                final_row: vec![0.0; capacity * cfg.width],
+                final_rows: 0,
+            })
+        };
         Ok(Self {
             model,
             states,
@@ -175,7 +270,49 @@ impl<'m, 'a> Session<'m, 'a> {
             prepared: PreparedRows::new(1, max_in),
             q8: vec![0; max_in],
             scales: vec![0.0; max_in.div_ceil(32)],
+            dspark,
         })
+    }
+
+    /// The captured target features, one row per token: the tapped visits
+    /// concatenated in the draft's order.
+    #[allow(dead_code)] // wired up with the DSpark entry point
+    pub(crate) fn dspark_features(&self) -> Option<&[f32]> {
+        let taps = self.dspark.as_ref()?;
+        Some(&taps.features[..taps.rows * taps.visits.len() * taps.width])
+    }
+
+    /// The model's final output for every row, the last DSpark tap.
+    #[allow(dead_code)] // wired up with the DSpark entry point
+    pub(crate) fn dspark_final(&self) -> Option<&[f32]> {
+        let taps = self.dspark.as_ref()?;
+        Some(&taps.final_row[..taps.final_rows * taps.width])
+    }
+
+    /// Record one tap's hidden state.
+    fn capture_tap(&mut self, visit: usize, values: &[f32]) {
+        let Some(taps) = self.dspark.as_mut() else {
+            return;
+        };
+        let Some(slot) = taps.visits.iter().position(|&tap| tap == visit) else {
+            return;
+        };
+        let row = taps.rows;
+        let width = taps.width;
+        let at = (row * taps.visits.len() + slot) * width;
+        taps.features[at..at + width].copy_from_slice(&values[..width]);
+    }
+
+    /// Record the model's final output.
+    fn capture_final(&mut self, values: &[f32]) {
+        let Some(taps) = self.dspark.as_mut() else {
+            return;
+        };
+        let width = taps.width;
+        let row = taps.final_rows;
+        let at = row * width;
+        taps.final_row[at..at + width].copy_from_slice(&values[..width]);
+        taps.final_rows += 1;
     }
 
     fn project(&mut self, weight: &Weight<'_>, x: &[f32]) -> Result<Vec<f32>, String> {
@@ -254,6 +391,9 @@ impl<'m, 'a> Session<'m, 'a> {
         let model = self.model;
         let cfg = &model.cfg;
         let layer = &model.layers[physical];
+        // The DSpark draft reads the *input* hidden state of its tapped
+        // visits, exactly like llama.cpp's `t_layer_inp`.
+        self.capture_tap(slot, &cur);
         let sliding = matches!(layer.input, AttentionInput::Sliding(_));
         let mut inputs = if physical == 0 {
             vec![cur.clone(); 3]
@@ -476,23 +616,34 @@ impl<'m, 'a> Session<'m, 'a> {
             for i in cfg.end..model.layers.len() {
                 cur = self.layer(i, i, cur, &mut blocks, None)?;
             }
-            if index + 1 == tokens.len() {
+            // The final output is the last DSpark tap, so the draft needs it
+            // for every row; the logits only for the last one.
+            let last = index + 1 == tokens.len();
+            if last || self.dspark.is_some() {
                 let mut x = mix(&blocks, &cur, &model.output_query).remove(0);
                 rms_norm_inplace(&mut x, &model.output_norm, cfg.eps);
-                trace("inkling2.result_norm", None, &x);
-                output = self.project_with_output(&model.output, &x, Some(projection))?;
-                output.truncate(cfg.vocab);
-                if cfg.softcap > 0.0 {
-                    output
-                        .iter_mut()
-                        .for_each(|x| *x = cfg.softcap * (*x / cfg.softcap).tanh());
+                if self.dspark.is_some() {
+                    self.capture_final(&x);
                 }
-                if output.iter().any(|x| !x.is_finite()) {
-                    return Err("Inkling 2 produced non-finite logits".into());
+                if last {
+                    trace("inkling2.result_norm", None, &x);
+                    output = self.project_with_output(&model.output, &x, Some(projection))?;
+                    output.truncate(cfg.vocab);
+                    if cfg.softcap > 0.0 {
+                        output
+                            .iter_mut()
+                            .for_each(|x| *x = cfg.softcap * (*x / cfg.softcap).tanh());
+                    }
+                    if output.iter().any(|x| !x.is_finite()) {
+                        return Err("Inkling 2 produced non-finite logits".into());
+                    }
+                    trace("inkling2.logits", None, &output);
                 }
-                trace("inkling2.logits", None, &output);
             }
             self.position += 1;
+            if let Some(taps) = self.dspark.as_mut() {
+                taps.rows += 1;
+            }
         }
         Ok(output)
     }

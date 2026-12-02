@@ -40,6 +40,17 @@ pub struct DflashLayerWeights<'a> {
     pub w_gate: Weight<'a>,
     pub w_up: Weight<'a>,
     pub w_down: Weight<'a>,
+    /// The Inkling 2 variant: the mix over the target's taps, one weight per
+    /// tapped visit.
+    pub ctx_mix: Option<Vec<f32>>,
+    /// The Inkling 2 variant: the norm applied to the mixed target features.
+    pub ctx_norm: Option<Vec<f32>>,
+    /// The Inkling 2 variant: the context key projection.
+    pub wk_ctx: Option<Weight<'a>>,
+    /// The Inkling 2 variant: the context value projection.
+    pub wv_ctx: Option<Weight<'a>>,
+    /// The Inkling 2 variant: the per-head norm of the context keys.
+    pub k_ctx_norm: Option<Vec<f32>>,
 }
 
 /// The Markov head's lookup table, kept as raw bytes.
@@ -138,14 +149,25 @@ impl<'a> MarkovTable<'a> {
 pub struct DflashWeights<'a> {
     pub config: DflashConfig,
     /// The encoder's fusion projection: the target's hidden states, gathered
-    /// from several layers, into the draft's own space.
-    pub fc: Weight<'a>,
+    /// from several layers, into the draft's own space. `None` for the
+    /// Inkling 2 variant, which mixes the taps per layer instead.
+    pub fc: Option<Weight<'a>>,
     /// The encoder's input width: `target_layers.len()` times the target's
     /// hidden size. Read off `fc`'s shape, since the draft file carries no
     /// copy of the target's hyperparameters.
     pub n_embd_enc: usize,
     /// The encoder's norm, applied after `fc`.
     pub enc_output_norm: Vec<f32>,
+    /// The Inkling 2 variant: the mix for the Markov head's context.
+    pub markov_ctx_mix: Option<Vec<f32>>,
+    /// The Inkling 2 variant: the norm for the Markov head's context.
+    pub markov_ctx_norm: Option<Vec<f32>>,
+    /// The Inkling 2 variant: the recurrent Markov head's projection.
+    pub joint_proj: Option<Weight<'a>>,
+    /// The Inkling 2 variant: the recurrent Markov head's bias.
+    pub joint_proj_bias: Vec<f32>,
+    /// The Inkling 2 variant: the mask slot embeddings.
+    pub mask_embd: Option<Weight<'a>>,
     pub layers: Vec<DflashLayerWeights<'a>>,
     /// The decoder's final norm.
     pub output_norm: Vec<f32>,
@@ -281,26 +303,83 @@ pub fn load_weights<'a, S: TensorSource + ?Sized>(
     // its input width is that many times the target's hidden size. The
     // target's hidden size is not in the draft file's metadata — read the
     // width off fc's shape and check it divides evenly.
-    let fc = need("fc.weight")?;
-    let n_embd_enc = fc.n_in;
-    if fc.n_out != n_embd {
-        return Err(format!(
-            "DFlash draft fc.weight is [{n_embd_enc}, {}], expected [.., {n_embd}]",
-            fc.n_out
-        ));
-    }
-    if n_embd_enc == 0 || n_embd_enc % config.target_layers.len() != 0 {
-        return Err(format!(
-            "DFlash draft fc input width {n_embd_enc} does not divide into {} target layers",
-            config.target_layers.len()
-        ));
-    }
-    let enc_output_norm = need_vec("enc.output_norm.weight", n_embd)?;
+    //
+    // The Inkling 2 variant has no `fc`: each layer mixes the tapped visits
+    // itself, so its input width is the tap count times the draft's hidden
+    // size (the target shares it).
+    let n_target = config.target_layers.len();
+    let fc = load_weight(source, "fc.weight");
+    let n_embd_enc = match &fc {
+        Some(fc) => {
+            if fc.n_out != n_embd {
+                return Err(format!(
+                    "DFlash draft fc.weight is [{}, {n_embd}], expected [.., {n_embd}]",
+                    fc.n_in
+                ));
+            }
+            if fc.n_in == 0 || fc.n_in % n_target != 0 {
+                return Err(format!(
+                    "DFlash draft fc input width {} does not divide into {n_target} target layers",
+                    fc.n_in
+                ));
+            }
+            fc.n_in
+        }
+        None => {
+            if n_target == 0 {
+                return Err("DFlash draft has no target layers".to_string());
+            }
+            n_target * n_embd
+        }
+    };
+    let enc_output_norm = match &fc {
+        Some(_) => need_vec("enc.output_norm.weight", n_embd)?,
+        None => Vec::new(),
+    };
     let output_norm = need_vec("output_norm.weight", n_embd)?;
 
     let mut layers = Vec::with_capacity(config.n_layer);
     for layer in 0..config.n_layer {
         let prefix = format!("blk.{layer}.");
+        // The Inkling 2 variant's context path: the mix over the tapped
+        // visits, its norm, and the context key/value projections.
+        let ctx_mix = match load_vec(source, &format!("{prefix}ctx_mix.weight"), n_target) {
+            Ok(values) => Some(values),
+            Err(_) => None,
+        };
+        let ctx_norm = match load_vec(source, &format!("{prefix}ctx_norm.weight"), n_embd) {
+            Ok(values) => Some(values),
+            Err(_) => None,
+        };
+        let wk_ctx = load_weight(source, &format!("{prefix}attn_k_ctx.weight"));
+        let wv_ctx = load_weight(source, &format!("{prefix}attn_v_ctx.weight"));
+        let k_ctx_norm = match load_vec(
+            source,
+            &format!("{prefix}attn_k_ctx_norm.weight"),
+            config.n_embd_head_k,
+        ) {
+            Ok(values) => Some(values),
+            Err(_) => None,
+        };
+        if ctx_mix.is_some() || ctx_norm.is_some() || wk_ctx.is_some() || wv_ctx.is_some() {
+            // A partial context path is a broken export: either the whole
+            // Inkling 2 variant is there or none of it is.
+            if ctx_mix.is_none()
+                || ctx_norm.is_none()
+                || wk_ctx.is_none()
+                || wv_ctx.is_none()
+                || k_ctx_norm.is_none()
+            {
+                return Err(format!(
+                    "DFlash draft blk.{layer} carries only part of the context path"
+                ));
+            }
+            if fc.is_some() {
+                return Err(format!(
+                    "DFlash draft blk.{layer} carries a context path and an fc encoder"
+                ));
+            }
+        }
         layers.push(DflashLayerWeights {
             attn_norm: need_vec(&format!("{prefix}attn_norm.weight"), n_embd)?,
             ffn_norm: need_vec(&format!("{prefix}ffn_norm.weight"), n_embd)?,
@@ -313,8 +392,33 @@ pub fn load_weights<'a, S: TensorSource + ?Sized>(
             w_gate: need(&format!("{prefix}ffn_gate.weight"))?,
             w_up: need(&format!("{prefix}ffn_up.weight"))?,
             w_down: need(&format!("{prefix}ffn_down.weight"))?,
+            ctx_mix,
+            ctx_norm,
+            wk_ctx,
+            wv_ctx,
+            k_ctx_norm,
         });
     }
+
+    // The Markov head's context (the Inkling 2 variant) and its recurrent
+    // projection.
+    let markov_ctx_mix = match load_vec(source, "markov_ctx_mix.weight", n_target) {
+        Ok(values) => Some(values),
+        Err(_) => None,
+    };
+    let markov_ctx_norm = match load_vec(source, "markov_ctx_norm.weight", n_embd) {
+        Ok(values) => Some(values),
+        Err(_) => None,
+    };
+    let joint_proj = load_weight(source, "joint_proj.weight");
+    let joint_proj_bias = match source.tensor_info("joint_proj.bias") {
+        Some(_) => load_vec(source, "joint_proj.bias", 3 * config.markov_rank)?,
+        None => Vec::new(),
+    };
+    if config.has_markov_context && (joint_proj.is_none() || markov_ctx_mix.is_none()) {
+        return Err("DSpark draft claims a Markov context but has no joint projection".into());
+    }
+    let mask_embd = load_weight(source, "mask_embd.weight");
 
     // The head projects onto the draft's own vocabulary, which may be a
     // reduced one; without it the target's head is shared.
@@ -371,6 +475,11 @@ pub fn load_weights<'a, S: TensorSource + ?Sized>(
         fc,
         n_embd_enc,
         enc_output_norm,
+        markov_ctx_mix,
+        markov_ctx_norm,
+        joint_proj,
+        joint_proj_bias,
+        mask_embd,
         layers,
         output_norm,
         output,
