@@ -1345,5 +1345,33 @@
     },
     "independent_cpu_thinker_forward_seconds": 209.72338488199966,
     "note": "CLI includes process startup. The matching same-GGUF oracle recomputes the full prefix for both prediction rows and its time excludes the audio encoder. Other jobs shared the host. See audio-results.json for model and binary identities."
+  },
+  "radv_31664_q4_k_f32_kv": {
+    "host": "Linux x86_64 EPYC 9334 with RADV NAVI31, SSH port 31664",
+    "source": "dbc73c267187e0c88b2f1cad702a3aa6e7d88dae",
+    "profile": "release-fast vulkan,parity-trace",
+    "threads": 4,
+    "text_cli_cpu_trace_seconds": 82.05,
+    "text_reference_forward_seconds": 176.05000178499904,
+    "text_public_seconds": {
+      "cpu": {
+        "cli_single": 143.67358400100056,
+        "cli_grouped": 130.717796404002,
+        "http_chat": 100.59334020799724,
+        "http_sse": 104.19975719600188,
+        "http_single": 159.3021142840007,
+        "http_grouped": 218.80617228699703
+      },
+      "auto": {
+        "cli_chat": 384.2577617269999,
+        "cli_single": 368.5049329609974,
+        "cli_grouped": 368.2021730179986,
+        "http_chat": 528.2940501409976,
+        "http_sse": 341.22572571700584,
+        "http_single": 276.6011063419937,
+        "http_grouped": 257.5022154670005
+      }
+    },
+    "note": "Concurrent workloads share the 16-core quota. The streamed CPU reference includes layer dequantization."
   }
 }

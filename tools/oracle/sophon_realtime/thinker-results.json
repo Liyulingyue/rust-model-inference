@@ -20273,6 +20273,62 @@
         "pass": true,
         "result_sha256": "340f18ac7989a9ce9ae52989cfb0dfc7273b8a968bab679a3649891bfcf21d97"
       },
+      "auto": {
+        "mode": "auto",
+        "text": "你好，我是智子，英文名",
+        "chat_tokens": 8,
+        "scores": {
+          "single": {
+            "choice": "A",
+            "probabilities": {
+              "A": 0.9999843835830688,
+              "B": 1.5567007721983828e-05
+            },
+            "max_abs": 0.0
+          },
+          "grouped": {
+            "choice": "A",
+            "probabilities": {
+              "A": 0.9999663829803467,
+              "B": 3.3645912481006235e-05
+            },
+            "max_abs": 0.0
+          }
+        },
+        "traces": {
+          "chat": {
+            "cpu_decoder": 8,
+            "vulkan_decoder": 0,
+            "vulkan_host_linear": 0
+          },
+          "server": {
+            "cpu_decoder": 20,
+            "vulkan_decoder": 0,
+            "vulkan_host_linear": 0
+          },
+          "single": {
+            "cpu_decoder": 2,
+            "vulkan_decoder": 0,
+            "vulkan_host_linear": 0
+          },
+          "grouped": {
+            "cpu_decoder": 2,
+            "vulkan_decoder": 0,
+            "vulkan_host_linear": 0
+          }
+        },
+        "wall_seconds": {
+          "cli_chat": 384.2577617269999,
+          "cli_single": 368.5049329609974,
+          "cli_grouped": 368.2021730179986,
+          "http_chat": 528.2940501409976,
+          "http_sse": 341.22572571700584,
+          "http_single": 276.6011063419937,
+          "http_grouped": 257.5022154670005
+        },
+        "pass": true,
+        "result_sha256": "125932663f352cb99943327bca8e303017e34872c75d7a94bb5eb60cff976956"
+      },
       "vulkan": {
         "mode": "vulkan",
         "cli_exit": 1,
