@@ -1,6 +1,6 @@
 # Sophon-Realtime-32B-Tag validation
 
-Status: **Experimental, partial adaptation**. F32/F16/BF16 thinker, the F32 vision encoder, F32/BF16 audio and short speech components have numerical passes. Covered CPU text/image/JEV and mixed-format audio/S2S entrypoints pass their functional checks; historical image runs retain their F32-storage/Q8-prepacked identity, and the new lossless image export passes all nine CPU entrypoint checks. Standalone F32 TTS HTTP passes WAV, PCM, streaming and disconnect checks. Remaining precision/backend checks are recorded separately; functional smoke results do not establish numerical acceptance, native FP8, full-duplex or complete GPU support.
+**Experimental, partial adaptation.** The CLI and HTTP fixtures cover text, image, video, audio, JEV and speech output. Native realtime WebSocket replays cover camera and voice input, barge-in, short backchannel continuation, session resume and speculative replies. The [coverage matrix](coverage.json) records the measured artifacts, numerical gates, actual compute paths and outstanding combinations. Historical image results identify the F32-storage asset with Q8-prepacked linears separately from the lossless vision export.
 
 ModelScope revision: `990d6a74bbf15c1765a6f7736fa839f423fd5b59`.
 Official Sophon reference: `541d83c29ca68dd5235d2e344a2b72d29e6299c2`.
@@ -150,13 +150,13 @@ Self-review also exposed grouped `description:value` options accepting NaN/inf a
 
 Code/evidence checkpoint `ef0a969` passes all three jobs in [CI run 43074410523](https://github.com/Liyulingyue/rust-model-inference/actions/runs/43074410523): Rustfmt, x86 dispatch regressions and Vulkan compile/shader checks. Its 618 Rust/Cargo hashes still match the grouped-audio build. A separate Q6_K/**F16 KV** CPU run then completes eight Rust prediction rows in 15.987 seconds with the same Rust teacher IDs as the earlier F32-KV run. The independent cached/runtime-QDQ reference was observed running as PID 34613 before SSH stopped working; its result and exit are **uncollected/UNKNOWN**, not a pass or numerical failure. The local transport report records both en0-bound refusal and direct SSH closure without assuming whether the host was stopped, restarted or moved. On restored access inspect the original process/results before launching another reference. See `rust_execution_only` in [thinker-results.json](thinker-results.json) and `ci_grouped_audio_checkpoint` in [shared-regression-results.json](shared-regression-results.json). All earlier numerical failures/gates remain unchanged.
 
-## Remaining layers and order
+## Remaining verification and implementation
 
-1. **This layer:** strict component contracts, all nine converters, weight-only CPU paths, standalone and composed CLI/HTTP entrypoints, independent references, precision/error evidence and review fixes. Experimental status remains while failed and pending rows exist.
-2. **Model/session follow-up, adaptation owner:** video with audio, live duplex/starvation/cancellation scheduling, bounded HiFT phase state, native FP8 activation support and broader speech/perceptual quality. Preserve the pinned scheduler/noise contracts and repeat the same numerical gates.
-3. **Shared runtime/backend owner, after layer 1 contracts:** the mixed paths cover audio block attention/frontend, causal convolution and HiFT STFT/iSTFT. Upstream `3ffb0db96` enabled K-format weights in the resident Qwen3-VL decoder. Q4_K, Q5_K and Q6_K have RADV text and JEV evidence with F16 KV. Remaining vision, audio and KV combinations are listed in the matrix.
+1. Complete the remaining format, KV and entrypoint comparisons in the [coverage matrix](coverage.json) using the existing numerical gates.
+2. Timed video with audio and short duplex sessions have native replays. Longer cancellation and backchannel scenarios, the remaining device-policy replays, and broader speech quality still need verification. Bounded HiFT phase state and native FP8 activation remain model follow-ups.
+3. The shared Qwen3-VL decoder supports resident K-format weights with F16 KV. Strict Vulkan with F32 Thinker KV remains unsupported. The NVIDIA GB10 repeatability report still needs a retest on that device.
 
-These layers describe remaining work, not a reduction of the intended model scope. The model is only fully adapted after all applicable layers and acceptance rows pass. [performance.json](performance.json) contains measured validation timings; paging/concurrent work and release-fast builds prevent deployment-capacity or GPU speedup conclusions.
+The timings in [performance.json](performance.json) are from the recorded validation runs. They include release-fast builds, possible paging and workloads sharing the host.
 
 The earlier draft incorrectly classified shared Qwen3-VL/DeepStack Vulkan support as missing. Source review confirmed the existing resident decoder implements both and requires F16 KV. Audio/HiFT orchestration was still missing at that checkpoint; the 2026-11-19 implementation below supersedes that component gap. Hardware visibility or eligibility alone is not a validation pass.
 

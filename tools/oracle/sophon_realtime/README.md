@@ -1,6 +1,6 @@
 # Sophon-Realtime-32B-Tag
 
-**Experimental, partial adaptation.** F32/F16/BF16 thinker, the F32 vision encoder, F32/BF16 audio and short speech components have independent numerical passes; quantized failures remain recorded. The new lossless vision export passes all nine CPU CLI/HTTP image entrypoint checks with Q8_0 thinker/F16 KV. See [validation.md](validation.md), [coverage.json](coverage.json) and the [usage guide](../../../docs/develop/SOPHON_REALTIME.md) for entrypoint status and remaining layers. Conversion or a readable reply alone does not establish speech quality, full-duplex, native FP8 or complete Vulkan support.
+**Experimental, partial adaptation.** Independent comparisons cover Thinker logits, vision and audio projections, Talker logits and short speech. The lossless vision export passes nine CPU CLI/HTTP image checks with Q8_0 Thinker and F16 KV. Native RADV replays also cover timed video, mixed media, realtime audio and camera input, and session resume. The [validation record](validation.md), [coverage matrix](coverage.json) and [usage guide](../../../docs/develop/SOPHON_REALTIME.md) give the measured combinations and remaining checks.
 
 Read-only references: Sophon `541d83c29ca68dd5235d2e344a2b72d29e6299c2` and DuplexJev `b851ea57ba48b351bb9381d6c16d6d10619a9d6b`. ModelScope file identities are in [modelscope-files.json](modelscope-files.json), revision `990d6a74bbf15c1765a6f7736fa839f423fd5b59`.
 

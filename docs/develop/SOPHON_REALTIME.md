@@ -1,6 +1,6 @@
 # Sophon-Realtime-32B-Tag
 
-状态：**Experimental，部分适配**。F32/F16/BF16 thinker 八步、F32 vision encoder 的 32 个 checkpoint、F32/BF16 音频边界与短语音组件有独立数值证据，F32 CLI 已输出有效 WAV；新 lossless 图像 CLI/HTTP 的 9 项入口检查通过。量化失败和未验证入口见 [逐项记录](../../tools/oracle/sophon_realtime/validation.md) 与 [覆盖矩阵](../../tools/oracle/sophon_realtime/coverage.json)。这不代表完整双工、原生 FP8 或完整 GPU 支持。
+当前为 **Experimental，部分适配**。文本、图像、视频和音频理解、候选评分与标签语音合成已接入原有 CLI 和 HTTP。实时语音通过 WebSocket 提供，已实测相机加语音、播放打断、短附和续答与断线恢复。各档数值对齐、实际设备路径及待验收项见 [验证记录](../../tools/oracle/sophon_realtime/validation.md) 和 [覆盖矩阵](../../tools/oracle/sophon_realtime/coverage.json)。
 
 ## 模型存储与准备
 
