@@ -441,5 +441,40 @@
     "rust_tiled_vulkan_cpu_conditioning_s": 539.390,
     "rust_tiled_vulkan_host_threads": 8,
     "context": "The fixed prompt was traced on the same shared EPYC 9334 and NAVI31 host with concurrent workloads."
+  },
+  "macos_text_to_image_2026_12_02": {
+    "hardware": "Apple M3 Max, 64 GiB, MoltenVK 1.4.2",
+    "rust_commit": "ae63fb4ffe14cae77313c218a84fe0212e99f8a0",
+    "oracle_commit": "d5615110e3ae7d27f270eafe5556d669b2069971",
+    "input": "WELCOME sign prompt, 1024 x 1024, seed 42, one step",
+    "rust_native_auto_cli": {
+      "host_threads": 8,
+      "conditioning_s": 103.931,
+      "denoise_s": 261.536,
+      "decode_s": 31.085,
+      "wall_s": 1125.64,
+      "cumulative_submissions": 5672,
+      "device_attention_calls": 34,
+      "device_vae_convolutions": 37
+    },
+    "official_cpu": {
+      "torch": "2.9.1",
+      "bf16_text_load_s": 7.802,
+      "bf16_text_s": 34.276,
+      "f32_diffusion_load_s": 18.953,
+      "f32_denoise_s": 40.105,
+      "f32_decode_s": 42.260,
+      "text_wall_s": 45.56,
+      "diffusion_wall_s": 108.53
+    },
+    "rust_q8_0_auto_cli": {
+      "host_threads": 8,
+      "wall_s": 408.213,
+      "cumulative_submissions": 5672,
+      "device_attention_calls": 34,
+      "device_vae_convolutions": 37,
+      "gguf_sha256": "d48e1ec3ef371b74fb644f635f0befe2a41d39dd09b93f967a624fd1e4a37d00"
+    },
+    "context": "Local runs on the same Mac. Each runtime computed its own text conditioning. The native comparison used the original mixed BF16/F32 Safetensors and recorded full parity traces. Wall time includes checkpoint startup and PNG output."
   }
 }
