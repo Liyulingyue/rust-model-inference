@@ -113,6 +113,15 @@
         "decode_s": 123.711,
         "wall_s": 3897.727
       },
+      "cli_q8_0_cpu_edit": {
+        "commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
+        "host_threads": 5,
+        "conditioning_s": 304.118,
+        "denoise_s": 5893.107,
+        "decode_s": 147.038,
+        "wall_s": 6346.168,
+        "context": "One-step 1024 x 1024 edit with the verified Q8_0 pack and concurrent workloads."
+      },
       "http_q8_0_auto_before_text_fix": {
         "commit": "c6ac6d0a4d4c95c7087263595f5fa4889f49350f",
         "host_threads": 10,
@@ -244,12 +253,28 @@
         "wall_s": 2020.661,
         "context": "Concurrent one-step 1024 x 1024 generation. The Vulkan comparison used the same pack."
       },
+      "cli_q5_k_cpu_edit": {
+        "commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
+        "host_threads": 6,
+        "conditioning_s": 152.083,
+        "denoise_s": 4826.927,
+        "decode_s": 114.341,
+        "wall_s": 5094.885,
+        "context": "One-step 1024 x 1024 edit with the verified Q5_K pack and concurrent workloads."
+      },
       "http_q5_k_auto_generation": {
         "commit": "155e3d067d6156414e4d49e82b2fb464a6775762",
         "host_threads": 6,
         "request_s": 1026.261,
         "cumulative_submissions": 5912,
         "context": "One-step 1024 x 1024 generation with the verified Q5_K pack and concurrent workloads."
+      },
+      "cli_q5_k_auto_generation": {
+        "commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
+        "host_threads": 6,
+        "wall_s": 353.542,
+        "cumulative_submissions": 5912,
+        "context": "One-step 1024 x 1024 generation with the same Q5_K pack. The PNG matched the Auto HTTP result."
       },
       "http_q5_k_strict_vulkan_generation": {
         "commit": "155e3d067d6156414e4d49e82b2fb464a6775762",
@@ -260,6 +285,9 @@
       },
       "q5_k_edit_entry_pair": {
         "host_threads": 6,
+        "auto_cli_commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
+        "auto_cli_wall_s": 915.098,
+        "auto_cli_submissions": 11704,
         "vulkan_cli_commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
         "vulkan_cli_wall_s": 999.372,
         "vulkan_cli_submissions": 11807,
@@ -300,6 +328,11 @@
         "vulkan_submissions_after_generation": 6015,
         "vulkan_submissions_after_edit": 17821,
         "auto_http_commit": "155e3d067d6156414e4d49e82b2fb464a6775762",
+        "auto_cli_commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
+        "auto_cli_generation_wall_s": 371.252,
+        "auto_cli_generation_submissions": 5912,
+        "auto_cli_edit_wall_s": 990.348,
+        "auto_cli_edit_submissions": 11704,
         "auto_http_generation_s": 914.431,
         "auto_http_edit_s": 2078.11,
         "auto_vulkan_submissions_after_generation": 5912,
