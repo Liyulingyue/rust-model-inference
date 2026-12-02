@@ -711,6 +711,14 @@ SHA-256 and zero pixel error.
 The explicit CPU CLI edit finished in 7,117.449 seconds with six host
 threads and zero Vulkan submissions. PNG MAE against the strict Vulkan CLI
 edit was `0.00230598`, with a maximum channel difference of one byte.
+The Auto HTTP generation returned 200 in 914.431 seconds and recorded
+5,912 RADV submissions, including 34 DiT attention calls and 37 decoder
+convolutions. PNG MAE against strict Vulkan was `0.000535488`, with a
+maximum channel difference of one byte.
+Auto HTTP editing returned 200 in 2,078.110 seconds and brought the
+cumulative RADV submission count to 17,615. PNG MAE against the strict
+Vulkan CLI edit was `0.0000958443`, with a maximum channel difference of
+one byte.
 
 On the replacement instance a temporary compiled Q5_K search reproduced
 the entire SHA-256 of the Q5_K pack previously produced by the repository
@@ -771,7 +779,7 @@ passing shared-conditioning generation comparison against the reference.
 | Q4_1 GGUF | Implemented / not run | Implemented / not run | CLI generation passed all 45 same-pack checks with common conditioning. CLI edit and HTTP pending. |
 | Q4_K GGUF | Implemented / not run | HTTP generation ran on RADV and passed the comparison against strict CLI. CLI and HTTP editing pending. | CLI generation and all 45 same-pack diffusion and image checks passed with common conditioning. Chained Bailing replay exceeded the text gate. CLI edit and HTTP pending. |
 | Q5_K GGUF | CLI generation completed on CPU and passed the PNG comparison against strict Vulkan. CLI edit and HTTP pending. | HTTP generation and editing ran on RADV and passed the PNG comparisons against strict Vulkan. CLI pending. | CLI and HTTP generation and editing ran on RADV with matching PNGs for each capability. CLI generation passed all 45 same-pack checks with common conditioning. |
-| Q6_K GGUF | CLI generation and editing completed on CPU and passed the PNG comparisons against strict Vulkan. HTTP pending. | Implemented / not run | CLI and HTTP generation and editing ran on RADV with matching PNGs for each capability. CLI generation passed all 45 same-pack checks with common conditioning. |
+| Q6_K GGUF | CLI generation and editing completed on CPU and passed the PNG comparisons against strict Vulkan. HTTP pending. | HTTP generation and editing used RADV and passed the PNG comparisons against strict Vulkan. CLI pending. | CLI and HTTP generation and editing ran on RADV with matching PNGs for each capability. CLI generation passed all 45 same-pack checks with common conditioning. |
 
 The GGUF converter passed unit checks for all formats and produced the real
 Q8_0 pack with SHA-256

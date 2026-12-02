@@ -299,6 +299,11 @@
         "vulkan_http_edit_s": 1957.754,
         "vulkan_submissions_after_generation": 6015,
         "vulkan_submissions_after_edit": 17821,
+        "auto_http_commit": "155e3d067d6156414e4d49e82b2fb464a6775762",
+        "auto_http_generation_s": 914.431,
+        "auto_http_edit_s": 2078.11,
+        "auto_vulkan_submissions_after_generation": 5912,
+        "auto_vulkan_submissions_after_edit": 17615,
         "context": "Concurrent one-step 1024 x 1024 workloads with the repository Q6_K export. CLI wall time includes initialization."
       },
       "cli_bf16_auto": {
