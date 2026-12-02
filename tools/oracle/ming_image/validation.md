@@ -844,6 +844,16 @@ At the first routed block, a shared router input produced the same expert
 sets for all 256 image and 38 text rows. The independent logits changed
 the sets for eight image rows and one text row.
 
+A continuation ran the same Rust blocks 2 through 20 from each first-block
+output. The unmodified Rust input exactly reproduced the seven sampled
+checkpoints from the earlier Rust trace. Replacing the first-block output
+with the F64-rounding diagnostic moved the final normalized relative RMSE
+from `0.237227` to `0.236574`. The exact official first-block output moved
+it to `0.212858` and delayed the first failed sampled checkpoint from block
+18 to block 19. Every continuation exceeded the original `0.05` final
+gate. The improvement in first-block rounding therefore did not resolve
+the independent BF16 comparison.
+
 With the same official conditioning and initial noise, the Rust Auto DiT
 passed at relative RMSE `5.22e-6` for velocity and `9.29e-6` for the final
 latent. The decoder received the official final latent and passed at
@@ -857,6 +867,16 @@ rows to Rust's values produced relative RMSE `0.00625024` after the second
 refiner. Changing just the connector rows produced `0.0224452`. Changing
 both sets produced `0.0231907`. Each replay used the same native refiner
 weights, positions, and CPU operators.
+
+An official F32 diffusion run with two host threads and the original
+official text condition matched the eight-thread run in the noise,
+schedule, final latent, and pre-clamp decoder output. The process was
+stopped after saving that decoder tensor to limit swap use. Applying
+the official clamp and pixel postprocessing reproduced the eight-thread
+PNG by SHA-256. With the same two-thread setup and the official connector
+held fixed, replacing the direct condition with the Rust tensor produced
+final latent relative RMSE `0.0930969` and PNG MAE `16.8032` against the
+two-thread control. Both exceed their `0.03` and `6` gates.
 
 The Mac repeated the repository Q8_0 export in 206.21 seconds. The resulting
 26,947,367,424 bytes reproduced the Linux pack SHA-256
