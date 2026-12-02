@@ -2520,6 +2520,45 @@
       "server_exit": 1,
       "reports_f16_requirement": true,
       "result_sha256": "75ca9fbb7a919ec2c0a587a6460e95b85dd28cd975c67cd54136cbb115c9b063"
+    },
+    "jev": {
+      "context": "根据录音判断。",
+      "question": "录音里有没有人声？",
+      "choices": ["听到人声", "没有人声"],
+      "server_sha256": "fd7af15dd66e0df7327df85e1a070f8ea8bbf4a1cec6b1460f7303aabd001543",
+      "cli_http_probability_gate": 1e-7,
+      "cpu": {
+        "choice": "A",
+        "probabilities_for_a": {
+          "single": 0.9097373485565186,
+          "block_choice": 0.7052798271179199,
+          "multi_select": 0.7052798271179199
+        },
+        "cli_http_probability_max_abs": 0,
+        "http_cpu_decoder_calls": 6,
+        "result_sha256": "4dd3a8972ac7c485e9889fe108837a10ebde814808c2e376d3bc6c17966a8b3d"
+      },
+      "auto": {
+        "choice": "A",
+        "probabilities_for_a": {
+          "single": 0.9097354412078857,
+          "block_choice": 0.7052698731422424,
+          "multi_select": 0.7052698731422424
+        },
+        "cli_http_probability_max_abs": 0,
+        "http_cpu_decoder_calls": 6,
+        "http_vulkan_audio_projections": 178,
+        "http_vulkan_decoder_calls": 0,
+        "result_sha256": "24d888468092a187e441f06622b29c585ea2044af7f99a033bb5f5a91045a3bc"
+      },
+      "cpu_auto_probability_max_abs": {
+        "single": 1.9073486328125e-6,
+        "block_choice": 9.953975677490234e-6,
+        "multi_select": 9.953975677490234e-6
+      },
+      "historical_cross_policy_gate": 1e-7,
+      "historical_cross_policy_gate_pass": false,
+      "result_sha256": "457ac2d79800734d90d6552034c3ae73d1cbd15f860569544f57db4fb8a43c01"
     }
   }
 }

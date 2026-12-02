@@ -129,7 +129,7 @@ Thinker 的文本前缀送入可续写的 Talker。服务通过 `response.output
 
 31664 上的 CPU、Auto 和严格 Vulkan 都通过真实权重的抢先生成与撤销回放。每条回复输出 11,520 个 PCM16 采样点，播放确认成功。与关闭抢先生成的严格 Vulkan 对照相比，CPU 波形相对 RMSE 为 `2.72e-5`，两条设备路径为 `0`，门槛为 `0.01`。[验证记录](../../tools/oracle/sophon_realtime/validation.md#2026-12-02-speculative-realtime-replies)
 
-实时端点仍为实验功能。仓库内的 WebSocket 回放覆盖手动提交、自动判定、抢先生成、打断、断线恢复和新连接。[回放](../../tools/oracle/sophon_realtime/README.md#realtime-voice-replay)
+实时端点仍为实验功能。仓库内的 WebSocket 回放覆盖手动提交、自动判定、抢先生成、打断、断线恢复和新连接。M3 Max 的严格 Vulkan 回放也验证了附和续答途中断线后重放 PCM、确认播放和继续下一轮。[回放](../../tools/oracle/sophon_realtime/README.md#realtime-voice-replay)
 
 ## 对齐、后端与限制
 

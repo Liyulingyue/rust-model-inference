@@ -178,4 +178,14 @@ done
 
 For the comparison run, start the server with `SOPHON_SPEC_AT=0` and run `--scenario speculative` without `--speculative-log`. Add `--pcm-output` to both runs to compare the retained PCM.
 
+The `backchannel_resume` scenario disconnects during the linked reply, resumes from the event immediately before its first PCM delta, and sends a third turn after playback acknowledgement. Start the server with `SOPHON_SPEC_AT=0` and use a short Mandarin interjection such as `嗯，对` for the second clip.
+
+```sh
+.venv/bin/python -m tools.oracle.sophon_realtime.realtime_ws_replay \
+  --url ws://127.0.0.1:8080/v1/realtime --scenario backchannel_resume \
+  --wav input.wav --barge-wav backchannel.wav --max-output-tokens 12 \
+  --instructions '请用中文介绍早晨锻炼的好处，直接说一句完整的话。' \
+  --turn-fallback-s 2 --tail-silence-ms 2600 --timeout 840
+```
+
 For the backchannel replay, commit the same speech clip with server VAD enabled and `auto_response: false`. Request 12 output tokens with the instruction `请用中文介绍早晨锻炼的好处，直接说一句完整的话。`. Acknowledge either the first 120 ms or the first 520 ms of PCM. Enable automatic response, set `max_output_tokens: 5`, and append the short 16 kHz Mandarin interjection and silence. The 120 ms case uses `嗯嗯` and 2.6 s of silence. The 520 ms case uses `嗯，对` and 0.8 s of silence. Check the cancelled transcript, the new reply's `continued_response_id`, the continuation PCM and terminal event, then acknowledge the original item again. The receipts pin both synthesized clips and record the real model's turn probabilities. [Realtime receipts](realtime-results.json)

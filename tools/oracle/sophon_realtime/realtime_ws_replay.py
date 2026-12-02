@@ -505,6 +505,92 @@ def resume(args, events, clip, _interrupt):
     }
 
 
+def backchannel_resume(args, events, clip, interrupt):
+    transcript_done = "response.output_audio_transcript.done"
+    with ExitStack() as connections:
+        wire, session_id = connections.enter_context(connect(args, events, vad=True, auto_response=False))
+        token = wire.welcome["resume_token"]
+        generation = wire.welcome["attachment_generation"]
+        wire.append(clip)
+        wire.send("input_audio_buffer.commit")
+        wire.expect(COMMIT, skip=(START, STOP))
+        original = AudioReply(wire.expect(CREATED))
+        while len(original.pcm) < OUTPUT_RATE * 2 * 520 // 1000:
+            original.add(wire.expect(DELTA))
+        heard_ms = len(original.pcm) * 1000 // (2 * OUTPUT_RATE)
+        wire.send("playback.ack", response_id=original.response_id, item_id=original.item_id,
+                  played_ms=heard_ms, committed_ms=heard_ms)
+        require(wire.expect(ACK, skip=(DELTA,))["event"]["committed_ms"] == heard_ms,
+                "initial playback prefix was not acknowledged")
+        wire.send("session.update", session={"extra_body": {"auto_response": True}, "max_output_tokens": 5})
+        wire.expect("session.updated", skip=(DELTA,))
+        wire.append(interrupt)
+        wire.append(SILENCE * (args.tail_silence_ms // CHUNK_MS))
+        decision = wire.expect(OVERLAP, skip=(START, STOP, DELTA))
+        require(decision["action"] == "barge_in", "the interjection did not interrupt playback")
+        prefix = wire.expect(transcript_done, skip=(START, STOP))["transcript"]
+        require(0 < len(prefix) <= heard_ms * 6 // 1000, "cancelled transcript exceeds the heard prefix")
+        require(original.status(wire.expect(DONE, skip=(START, STOP))) == "cancelled",
+                "the interrupted response did not cancel")
+        event = wire.expect(CREATED, skip=(START, STOP, LISTEN, COMMIT))
+        metadata = event["response"].get("metadata", {})
+        require(metadata.get("reason") == "backchannel" and metadata.get("continued_response_id") == original.response_id,
+                "the next response did not continue the interrupted reply")
+        continuation = AudioReply(event)
+        require(continuation.response_id != original.response_id, "the continuation reused the original response ID")
+        first_audio = wire.expect(DELTA)
+        cursor = first_audio["server_event_seq"] - 1
+        wire.socket.shutdown()
+
+        resume_event_index = len(events)
+        wire = connections.enter_context(resume_socket(args, events, session_id, token, cursor))
+        resumed = wire.expect("session.resumed")
+        require(resumed["session_id"] == resumed["session"]["id"] == session_id
+                and resumed["session"]["turn_id"] == 2, "resume lost the session or its current turn")
+        require(resumed["attachment_generation"] == generation + 1 and resumed["resume_token"] != token,
+                "resume did not rotate the attachment and credential")
+        active_response = resumed["session"].get("active_response_id")
+        require(active_response in (None, continuation.response_id), "resume reported a different active response")
+        replayed = wire.expect(DELTA)
+        require(replayed == first_audio, "the first continuation audio frame changed on replay")
+        continuation.add(replayed)
+        continued_audio = continuation.finish(wire)
+        continuation.ack(wire)
+        wire.send("playback.ack", response_id=original.response_id, item_id=original.item_id,
+                  played_ms=heard_ms, committed_ms=heard_ms)
+        previous = wire.expect(ACK)["event"]
+        require((previous["response_id"], previous["item_id"], previous["committed_ms"])
+                == (original.response_id, original.item_id, heard_ms),
+                "resume lost the original playback ledger")
+
+        wire.send("session.update", session={"extra_body": {"auto_response": False},
+                                             "instructions": "只回答：好。", "max_output_tokens": 3})
+        wire.expect("session.updated")
+        wire.append(clip)
+        wire.send("input_audio_buffer.commit")
+        wire.expect(COMMIT, skip=(START, STOP))
+        last = AudioReply(wire.expect(CREATED))
+        require(last.response_id not in (original.response_id, continuation.response_id),
+                "the next turn reused an earlier response ID")
+        final_audio = last.finish(wire)
+        last.ack(wire)
+        wire.send("session.close")
+        wire.expect("session.closed")
+        require_closed(wire)
+        sequences = [row["server_event_seq"] for row in events[resume_event_index:]
+                     if row["direction"] == "recv" and "server_event_seq" in row]
+        require(sequences == list(range(cursor + 1, sequences[-1] + 1)),
+                "resumed stream contained a duplicate or missing sequence")
+    return {
+        "session_id": session_id, "heard_ms": heard_ms, "cancelled_prefix": prefix,
+        "continued_audio": continued_audio, "next_turn_audio": final_audio,
+        "attachment_generation": resumed["attachment_generation"],
+        "active_continuation_on_resume": active_response == continuation.response_id,
+        "replayed_audio_sequence": replayed["server_event_seq"],
+        "exact_audio_replay": True, "original_playback_acknowledged_after_resume": True,
+    }
+
+
 def check_private_draft_event(event):
     kind = event["type"]
     require(kind == LISTEN or not kind.startswith("response."), f"draft sent {kind} before approval")
@@ -578,7 +664,8 @@ def speculative_discard(args, events, clip, interruption):
 def main():
     scenarios = {"manual": manual, "auto": automatic, "barge": barge, "reconnect": reconnect}
     default_scenarios = tuple(scenarios)
-    scenarios.update(resume=resume, speculative=speculative, speculative_discard=speculative_discard)
+    scenarios.update(resume=resume, backchannel_resume=backchannel_resume,
+                     speculative=speculative, speculative_discard=speculative_discard)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default="ws://127.0.0.1:8000/v1/realtime")
     parser.add_argument("--scenario", choices=(*scenarios, "all"), default="all")
@@ -596,6 +683,8 @@ def main():
         parser.error("--pcm-output requires the manual, resume or speculative scenario")
     if args.scenario == "speculative_discard" and args.speculative_log is None:
         parser.error("speculative_discard requires --speculative-log")
+    if args.scenario == "backchannel_resume" and args.barge_wav is None:
+        parser.error("backchannel_resume requires --barge-wav with a short interjection")
     if args.scenario != "reconnect" and args.wav is None:
         parser.error("--wav is required for speech scenarios")
     if args.tail_silence_ms < CHUNK_MS or args.tail_silence_ms % CHUNK_MS:

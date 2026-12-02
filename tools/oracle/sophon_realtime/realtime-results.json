@@ -1484,5 +1484,40 @@
     },
     "resident_decoder_calls": 19,
     "receipt_sha256": "c9ae4f9aea17e7dc810abe87ddf4de4dd4339ec3a4c89cb88ddb69edc929da6e"
+  },
+  "m3_2788558_backchannel_resume": {
+    "source": "2788558ea9a340d17ce32ec9b4276323d67bea46",
+    "server_sha256": "fd7af15dd66e0df7327df85e1a070f8ea8bbf4a1cec6b1460f7303aabd001543",
+    "host": "Apple M3 Max, MoltenVK 1.4.2",
+    "config": "Q4_0 Thinker and audio, F32 Talker/Code2Wav/VAD, Thinker F16 KV, strict Vulkan, 4 threads",
+    "route": "/v1/realtime",
+    "scenario": "backchannel_resume",
+    "input_wav_sha256": "a6df3153123ce8e03012da0743145526489e7cd6983177b6dcfebac096d35bfc",
+    "interjection_wav_sha256": "d8b64e1f31ac1d17316837d583f00d715c022f938f7235d71f6242ade85c8a04",
+    "initial_reply": {"status": "cancelled", "acknowledged_ms": 520, "heard_transcript": "早晨锻"},
+    "turn_score": {"finished": 0.0006605996, "backchannel": 0.9973164},
+    "resumed_attachment_generation": 2,
+    "active_continuation_on_resume": true,
+    "exact_first_pcm_event_replay": true,
+    "contiguous_event_sequence_range": [34, 69],
+    "original_playback_acknowledged_after_resume": true,
+    "continuation": {
+      "status": "completed",
+      "linked_to_previous_response": true,
+      "pcm_samples": 48000,
+      "pcm_sha256": "f2bc78ca942ab30bad418b2c6ccbd3fd33fb45d98ab578b4c3c23e8a0b3f8f83",
+      "playback_acknowledged": true
+    },
+    "next_turn": {
+      "status": "completed",
+      "pcm_samples": 11520,
+      "pcm_sha256": "db530ec9459e0ee863ae3114559577bcb38aac5d034697852b89133a1db38bf1",
+      "playback_acknowledged": true
+    },
+    "output_sample_rate_hz": 24000,
+    "resident_decoder_calls": 22,
+    "replay_client_sha256": "9cbbf5d35b083abeddfd557a6bbf563bb0fd6077455d3fd4818871bc303efd7d",
+    "receipt_sha256": "287b6ef5a3e5ad96f05af57fa7643e8aa2a5197976e004a7a31cd789288ea636",
+    "server_log_sha256": "c94370bff1c4a59e640277c0f855bcb724989bff09cb84373672641316246f9b"
   }
 }
