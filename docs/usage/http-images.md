@@ -89,9 +89,11 @@ curl http://localhost:8080/v1/messages \
   `unsupported image format … expected PNG or JPEG`；远程 URL 返回
   `remote image URLs are disabled; start the server with --allow-remote-images …`
   —— 说明「解析 → 解码 → runtime 校验」整条链路是通的。
-* **端到端**（真模型 + 配套 mmproj 的带图对话）尚未在本机验证：本地只有
-  MiniCPM-V 4.7 的 mmproj（文本塔缺失）与 Qwen3.5-2B 的文本塔（mmproj 缺失），
-  没有可配对的组合。哨兵
-  `tests/cli_http_agreement.rs::cli_and_http_agree_on_image_input` 就是这条验证，
-  配好 `RMI_AGREEMENT_MODEL` 与 `RMI_AGREEMENT_MMPROJ` 后即可运行
-  （它会把 CLI 的 `--mmproj --image` 与 HTTP 的带图请求逐 token 对齐）。
+* **端到端**（真模型 + 配套 mmproj 的带图对话）：2026-12-01 已在本地跑通
+  （`Qwen3.5-0.8B-Q8_0` 文本塔 + 同目录 `mmproj-F16.gguf`，arch `qwen35` / `clip`）。
+  哨兵 `tests/cli_http_agreement.rs` 的两档都通过：
+  `cli_and_http_agree_on_image_input`（CLI `--mmproj --image` 与 HTTP 带图请求，
+  thinking 三档逐 token 对齐）与 `http_image_and_tools_keep_the_image_in_the_run`
+  （带图 + 工具调用，钉住"图像确实进了模型"）。
+  跑出来的真实分歧是 CLI 图文路径此前静默丢弃 `--thinking`（已修），细节与两个
+  已知差异见 [TEXT_RUNTIME_UNIFICATION.md](../develop/TEXT_RUNTIME_UNIFICATION.md#带图路径vision的一致性哨兵)。

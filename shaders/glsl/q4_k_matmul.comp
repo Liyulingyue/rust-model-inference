@@ -5,7 +5,15 @@ layout(std430, binding = 0) buffer Arena { uint data[]; } arena;
 layout(std430, binding = 1) readonly buffer W0 { uint data[]; } w0;
 layout(std430, binding = 2) readonly buffer W1 { uint data[]; } w1;
 layout(std430, binding = 3) readonly buffer W2 { uint data[]; } w2;
-layout(push_constant) uniform PC { uint q8_word; uint scales_word; uint n_in; uint blocks_per_row; uint output0_word; uint rows0; uint output0_stride; uint output1_word; uint rows1; uint output1_stride; uint output2_word; uint rows2; uint output2_stride; uint group_count; uint input_sum_word; uint input_stride; uint q8_stride; uint scales_stride; uint input_sum_stride; uint q8k_stride; uint q8k_scales_stride; uint token_rows; } pc;
+layout(push_constant) uniform PC { uint q8_word; uint scales_word; uint n_in; uint blocks_per_row; uint output0_word; uint rows0; uint output0_stride; uint output1_word; uint rows1; uint output1_stride; uint output2_word; uint rows2; uint output2_stride; uint group_count; uint input_sum_word; uint input_stride; uint q8_stride; uint scales_stride; uint input_sum_stride; uint q8k_stride; uint q8k_scales_stride; uint token_rows; uint expert_count; uint expert_ids_word; uint expert_used; uint expert_slot; } pc;
+
+// The expert words extend the ordinary path (see q5_0_matmul.comp): a
+// mixture-of-experts layer keeps all the experts of one matrix in a single
+// buffer, the selected id is read from the arena -- the region the routing
+// shader writes -- and the weight row is shifted by one expert matrix, which
+// is `expert_index * rows` rows because one expert is `rows` rows of
+// `blocks_per_row * 144` bytes. `expert_count == 0` keeps the ordinary
+// path, so the offset stays where it was.
 
 float f16_decode(uint bits) { uint sign = (bits >> 15u) & 1u; int exponent = int((bits >> 10u) & 0x1fu); uint mantissa = bits & 0x3ffu; float value = exponent == 0 ? float(mantissa) * exp2(-24.0) : (exponent == 31 ? 0.0 : (1.0 + float(mantissa) / 1024.0) * exp2(float(exponent - 15))); return sign == 0u ? value : -value; }
 uint weight_word(uint slot, uint index) { return slot == 0u ? w0.data[index] : (slot == 1u ? w1.data[index] : w2.data[index]); }
@@ -24,6 +32,15 @@ void main() {
     uint row = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * 64u + gl_LocalInvocationID.x;
     uint rows = slot == 0u ? pc.rows0 : (slot == 1u ? pc.rows1 : pc.rows2);
     bool valid_row = slot < pc.group_count && row < rows;
+    // The expert index is folded into a temporary and the row offset added
+    // unconditionally: adding a constant inside the branch trips the
+    // aarch64 box shader compiler (see q5_0_matmul.comp).
+    uint expert_index = 0u;
+    if (pc.expert_count != 0u) {
+        uint expert = arena.data[pc.expert_ids_word + token_row * pc.expert_used + pc.expert_slot];
+        expert_index = min(expert, pc.expert_count - 1u);
+    }
+    uint weight_row = row + expert_index * rows;
     precise float sums[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
     precise float block_total = 0.0;
     precise float minimum_sums[4] = float[4](0.0, 0.0, 0.0, 0.0);
@@ -39,7 +56,7 @@ void main() {
         }
         barrier();
         if (valid_row) {
-            uint base_word = (row * pc.blocks_per_row * 144u + block * 144u) >> 2u;
+            uint base_word = (weight_row * pc.blocks_per_row * 144u + block * 144u) >> 2u;
             uint h0 = weight_word(slot, base_word);
             uint h1 = weight_word(slot, base_word + 1u);
             uint h2 = weight_word(slot, base_word + 2u);

@@ -396,13 +396,19 @@ cargo run --release --bin server -- \
 | ASR + 图像 | 拒绝（CLI 在推理前检查） |
 | ASR 非 greedy 解码（`--temp > 0`） | 拒绝 |
 | Qwen3-VL 不匹配的维度（除 1024-dim 与 2048-dim 两组白名单外） | 配置阶段拒绝 |
-| GPU 后端（`--features vulkan`） | 可跑，但当前不提供 GPU 位级 Oracle 保证 |
+| GPU 后端（`--features vulkan`） | 可跑。对齐档（f64）在实测的 Qwen3-0.6B / 4B Q8_0 上与 CPU 逐位一致；快速档（f32）只保证相对 L2 ≤ 0.05，不保证逐位 |
 
 ### 9.1 Vulkan（GPU）后端的适用范围
 
 `--compute vulkan` 目前覆盖 Qwen3 家族的**文本**解码，以及 Qwen3-VL 的**图像**路径：
 
-- **文本塔**：整段 resident decoder 走 GPU。启动时会做一次 GPU↔CPU 契约校验（logits + KV cache + 16 步 greedy 必须逐位一致），不通过就回落到 CPU。
+- **文本塔**：整段 resident decoder 走 GPU。GPU↔CPU 契约校验（logits + KV cache + 16 步 greedy）**默认不跑** —— 它要跑一次完整的 CPU 参考 prefill 外加 16 步 CPU decode，运行时代价是首次 prefill 慢 25×（4B Q8_0 实测 prompt 7.6 t/s vs 191.3 t/s）。要跑就设 `RMI_MODEL_CONTRACT=1`。
+- **契约的两层判据**（`RMI_MODEL_CONTRACT=1` 时生效）：
+  - **质量门**：logits 与 KV cache 的**相对 L2 ≤ 0.05**，加上 16 步 greedy token 逐 token 相同。不通过 ⇒ auto 模式回落到 CPU；显式 `--compute vulkan` 下只告警、继续用 GPU（用户明确要了 GPU）。
+  - **对齐层（只报告、不拦）**：逐元素 abs 2e-3 + rel 2e-3 的偏离会被打印出来（元素数、最大绝对偏离、相对 L2），但不因此拒绝。逐位对齐由 CI 的算子探针与 CPU 侧的顺序守卫守住，不靠运行时。
+  - 量纲取仓库 oracle 的既有惯例（`tools/oracle/physbrain` ≤ 0.05、`tools/oracle/intern_decision` ≤ 0.03）。
+- **两个档位**：**对齐档（f64）**转录 CPU 的 F64 归约顺序，与 CPU 逐位一致，需要设备支持 `shaderFloat64`；**快速档（f32）**用 F32 归约树与近似 `exp_accurate`，不需要 `shaderFloat64`，但与 CPU 参考有末位差异（4B Q8_0 实测 relative L2 2.6e-2）。档位是**静态**的：模型在加入时声明（Qwen3 声明对齐档），运行时按设备能力解析一次，不做运行时评估。`RMI_GPU_PRECISION=exact|fast` 可显式钉死档位（诊断与 A-B 测量用，性质同 `RUST_GPU_DP4A=0`）。
+- **auto 模式屏蔽未验证的档位**：设备没有 `shaderFloat64` ⇒ 对齐档跑不了，快速档对 Qwen3 未经验证 ⇒ GPU 路径默认不启用（留在 CPU）；显式 `--compute vulkan` 才启用快速档，并打印偏差说明。
 - **图像路径**：视觉塔的**注意力在设备上**（融合双向 kernel，无 mask，单位 scale 之外的常规 `1/sqrt(head_dim)`），投影、norm、FFN、rope 仍在主机；投影出的 embedding 与 DeepStack 平面交给 GPU 解码器。Qwen3-VL 的 M-RoPE 用 4D 位置（图像 token 共享 T、H/W 递增），GPU 侧按调用方给的逐行位置旋转，不按 cache slot 猜。视觉塔的注意力占整层成本的 94%（实测 5.08 s / 5.38 s），上设备后一张 768×768 图的视觉塔从 131 s 降到 11 s。
 - **DeepStack**：只在**带 DeepStack 平面**的分块里注入（prefill 有、decode 没有）。若 decode 步也注入，arena 里上一分块残留的平面会被加到生成 token 的残差流上，结果与 CPU 不一致。
 - **分块上限**：GPU 路径固定按 64 行分块。arena 按分块行数分配并有一份等大的 staging 缓冲，再叠加已上传的权重；更大的 `--prefill-batch-size` 会让共享显存的设备直接丢设备（device lost）。
@@ -426,7 +432,7 @@ cargo run --release --bin server -- \
 
 `--jev` 是 OpenJEV 风格的 single-forward-pass 决策评分模式 —— 完整协议、
 跨 trunk 实现现状、chat template 差异、限制等全局性内容见
-[`docs/develop/jev.md`](../develop/jev.md)。
+[`docs/usage/jev.md`](jev.md)。
 
 Qwen3 上 `--jev` 的具体用法：
 

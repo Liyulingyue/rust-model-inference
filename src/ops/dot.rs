@@ -1432,8 +1432,20 @@ pub fn sum_sq_centered_f32(values: &[f32], mean: f32) -> f64 {
 /// 通用 reduce op：被 `rms_norm` / `rms_norm_inplace` 用于 mean_sq = sum_sq / n，
 /// 也可被 layer norm、variance computation、L2 norm 等复用。
 /// 实测：AVX2 上 ~4-5× 标量 f64 reduce（@1024 denoise 节省 ~20s）。
-/// 精度策略：每 8 f32 squares 立即 promote 到 4 f64 doubles 再 hsum 到 1 f64，
-/// 不在 f32 lane 内 partial sum（hsum_ps 会引入 ~3 ULP 误差 → PNG 不一致）。
+/// 精度策略：不在 f32 lane 内 partial sum（hsum_ps 会引入 ~3 ULP 误差 → PNG 不一致）；
+/// 每个 f32 square 立即 promote 到 f64 后按**唯一一种**顺序累加。
+///
+/// **归约顺序是跨架构契约**：所有实现（AVX2 / NEON / 标量 fallback）都用
+/// `sum_sq_f32_reference_order` 描述的同一顺序 —— 每 8 元组一棵树
+/// `((s0+s2)+(s1+s3)) + ((s4+s6)+(s5+s7))`，组贡献按顺序累进单一 f64
+/// 累加器，尾部（n mod 8）单独累加后 `acc + tail`。
+///
+/// GPU 的 `shaders/glsl/rms_norm.comp` 转录的正是这个顺序，因此 CPU 参考与
+/// GPU 的 `mean_sq` 是**同一个 f64**，normed 输出逐位一致 —— 这正是
+/// TODO-036 修掉 Qwen3-4B Q8_0 合同失败的前提。顺序若在某个架构上不同，
+/// 两边的 f64 和会差 1-3 ULP（实测 aarch64 上宽度 2560 有 15% 的行不同），
+/// 绝大多数情况被 `mean_sq` 的 f32 舍入吸收，但那是概率而不是保证；
+/// 统一顺序把「统计上成立」变成「结构上成立」。
 pub fn sum_sq_f32(values: &[f32]) -> f64 {
     let _n = values.len();
     #[cfg(target_arch = "x86_64")]
@@ -1448,11 +1460,39 @@ pub fn sum_sq_f32(values: &[f32]) -> f64 {
             return unsafe { sum_sq_f32_neon(values) };
         }
     }
+    sum_sq_f32_reference_order(values)
+}
+
+/// `sum_sq_f32` 的**唯一归约顺序**（跨架构契约）。
+///
+/// 每 8 个元素一组，组内按 `((s0+s2)+(s1+s3)) + ((s4+s6)+(s5+s7))` 求树，
+/// 组贡献按出现顺序累进单一 f64 累加器；尾部（`n % 8` 个）单独累加，
+/// 最后 `acc + tail`。`shaders/glsl/rms_norm.comp` 的 lane 0 串行归约、
+/// `sum_sq_f32_avx2` 与 `sum_sq_f32_neon` 都与它逐位相同。
+///
+/// 同时作为**标量 fallback** 与回归测试的参考实现。
+pub fn sum_sq_f32_reference_order(values: &[f32]) -> f64 {
+    let n = values.len();
+    let n8 = n / 8 * 8;
     let mut acc = 0.0f64;
-    for &value in values {
-        acc += f64::from(value * value);
+    let mut i = 0;
+    while i + 8 <= n8 {
+        let mut s = [0.0f64; 8];
+        for (slot, value) in s.iter_mut().zip(&values[i..i + 8]) {
+            *slot = f64::from(value * value);
+        }
+        let lo = (s[0] + s[2]) + (s[1] + s[3]);
+        let hi = (s[4] + s[6]) + (s[5] + s[7]);
+        acc += lo + hi;
+        i += 8;
     }
-    acc
+    let mut tail = 0.0f64;
+    while i < n {
+        let v = values[i];
+        tail += f64::from(v * v);
+        i += 1;
+    }
+    acc + tail
 }
 
 /// `__m256d` (4 f64) 横向归约到 1 个 f64。
@@ -1512,43 +1552,41 @@ unsafe fn sum_sq_f32_avx2(values: &[f32]) -> f64 {
     acc + tail
 }
 
-/// NEON reduce：`sum_sq = Σ values[i]²` as f64（bit-exact 与标量参考一致）。
-/// 流程：每 4 元素做 `x*x`（f32），立即 `vcvt_f32_f64` promote 到 f64（逐 lane），
-/// 再 `vfmaq_f64` f64 FMA 累加到 `__m128d` accumulator，末尾 `vaddvq_f64` 归约。
+/// NEON reduce：`sum_sq = Σ values[i]²` as f64。
+///
+/// 顺序与 `sum_sq_f32_reference_order`（= `sum_sq_f32_avx2` = `rms_norm.comp`
+/// 的 lane 0 串行归约）**逐位相同**：每 8 元组一棵树
+/// `((s0+s2)+(s1+s3)) + ((s4+s6)+(s5+s7))`，组贡献按出现顺序累进单一 f64
+/// 累加器，尾部（`n % 8` 个）单独累加后 `acc + tail`。
+///
+/// 旧实现是「16 元素批 → 8 条 f64 lane 累加 → 末尾横向归约」，与上面那个
+/// 顺序**不同**：实测宽度 2560 时 15% 的行差 1-3 ULP，于是 aarch64 的 CPU
+/// 参考和 GPU shader 成了两个求和。统一顺序后两个架构走同一条路径。
+///
+/// NEON 落地：f32 square 后立即 widen 到 f64（f32 → f64 精确），
+/// `[s0,s1] + [s2,s3]` 一条 `vaddq_f64`，再把两个 lane 相加（单次舍入，
+/// 与 shader 的 `lo = (s0+s2)+(s1+s3)` 同序）得 `(s0+s2)+(s1+s3)`；
+/// 另一半同理。
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 unsafe fn sum_sq_f32_neon(values: &[f32]) -> f64 {
     use std::arch::aarch64::*;
     let n = values.len();
-    let n4 = n / 4 * 4;
-    let mut acc_low = vdupq_n_f64(0.0);
-    let mut acc_high = vdupq_n_f64(0.0);
+    let n8 = n / 8 * 8;
+    let mut acc = 0.0f64;
     let mut i = 0;
-    while i + 16 <= n4 {
-        let v0 = vld1q_f32(values.as_ptr().add(i));
-        let v1 = vld1q_f32(values.as_ptr().add(i + 4));
-        let v2 = vld1q_f32(values.as_ptr().add(i + 8));
-        let v3 = vld1q_f32(values.as_ptr().add(i + 12));
-        let (s0_low, s0_high) = widen_f32x4_to_f64_pairs(vmulq_f32(v0, v0));
-        let (s1_low, s1_high) = widen_f32x4_to_f64_pairs(vmulq_f32(v1, v1));
-        let (s2_low, s2_high) = widen_f32x4_to_f64_pairs(vmulq_f32(v2, v2));
-        let (s3_low, s3_high) = widen_f32x4_to_f64_pairs(vmulq_f32(v3, v3));
-        acc_low = vaddq_f64(acc_low, s0_low);
-        acc_high = vaddq_f64(acc_high, s0_high);
-        acc_low = vaddq_f64(acc_low, s1_low);
-        acc_high = vaddq_f64(acc_high, s1_high);
-        acc_low = vaddq_f64(acc_low, s2_low);
-        acc_high = vaddq_f64(acc_high, s2_high);
-        acc_low = vaddq_f64(acc_low, s3_low);
-        acc_high = vaddq_f64(acc_high, s3_high);
-        i += 16;
-    }
-    let mut scalar_acc = vaddvq_f64(vaddq_f64(acc_low, acc_high));
-    while i + 4 <= n4 {
-        let v = vld1q_f32(values.as_ptr().add(i));
-        let (low, high) = widen_f32x4_to_f64_pairs(vmulq_f32(v, v));
-        scalar_acc += vaddvq_f64(low) + vaddvq_f64(high);
-        i += 4;
+    while i + 8 <= n8 {
+        let low_half = vld1q_f32(values.as_ptr().add(i));
+        let high_half = vld1q_f32(values.as_ptr().add(i + 4));
+        let (low_low, low_high) = widen_f32x4_to_f64_pairs(vmulq_f32(low_half, low_half));
+        let (high_low, high_high) = widen_f32x4_to_f64_pairs(vmulq_f32(high_half, high_half));
+        // low_low = [s0,s1]，low_high = [s2,s3] → 相加得 [s0+s2, s1+s3]
+        let pair_low = vaddq_f64(low_low, low_high);
+        let pair_high = vaddq_f64(high_low, high_high);
+        let lo = vgetq_lane_f64(pair_low, 0) + vgetq_lane_f64(pair_low, 1);
+        let hi = vgetq_lane_f64(pair_high, 0) + vgetq_lane_f64(pair_high, 1);
+        acc += lo + hi;
+        i += 8;
     }
     let mut tail = 0.0f64;
     while i < n {
@@ -1556,7 +1594,7 @@ unsafe fn sum_sq_f32_neon(values: &[f32]) -> f64 {
         tail += f64::from(v * v);
         i += 1;
     }
-    scalar_acc + tail
+    acc + tail
 }
 
 /// AVX2 reduce：`sum = Σ values[i]` as f64。

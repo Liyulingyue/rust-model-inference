@@ -1,8 +1,10 @@
 # Qwen3.5 / Qwen3.8-27B：验证记录
 
+Nari Labs 的 Qwen3.8-27B GGUF 复用此架构，线性层和词表使用 NariQ v1。三档权重、CPU / Vulkan 计时和逐档精度见[实测记录](../../tools/oracle/nariq/validation.md)与[同机耗时](../../tools/oracle/nariq/performance.json)。
+
 > 本页汇总这个型号的验证证据、限制与实测数字。模型清单见
-> [SUPPORTED_MODELS.md](SUPPORTED_MODELS.md)；MTP 投机解码的实现沿革与逐条命令见
-> [TODO.md](TODO.md) 的 TODO-072；对拍测试见
+> [SUPPORTED_MODELS.md](../develop/SUPPORTED_MODELS.md)；MTP 投机解码的实现沿革与逐条命令见
+> [TODO.md](../develop/TODO.md) 的 TODO-072；对拍测试见
 > [`tests/qwen35_reference.rs`](../../tests/qwen35_reference.rs)。
 >
 > 更新于 2026-11-18。
@@ -24,7 +26,7 @@
   `--spec-type draft-dspark` 逐 token 一致；CLI 与 HTTP 输出逐字节一致且与
   plain greedy 相同（哨兵 `cli_and_http_agree_on_dspark_speculative_decode`
   断言）。实现与验证记录见
-  [SPECULATIVE_DECODING.md](SPECULATIVE_DECODING.md) 与
+  [SPECULATIVE_DECODING.md](../develop/SPECULATIVE_DECODING.md) 与
   [tools/oracle/dspark/README.md](../../tools/oracle/dspark/README.md)。
 - n-gram 投机解码（无需任何第二份权重）：CLI `--ngram-draft N`（每轮草稿长，
   上游 `size_m`）/ `--ngram-lookup N`（查找 n-gram 长 `size_n`，缺省 12，需

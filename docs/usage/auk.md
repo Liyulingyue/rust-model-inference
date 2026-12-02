@@ -176,7 +176,7 @@ curl -s -F prompt="The next train leaves in ten minutes." \
 
 - **Vulkan 路径的渲染不是逐位可复现的**（GPU 路径的既有问题，约 6 次渲染有 1 次
   不同；CPU 路径稳定）：定位过程与证据见
-  [TODO](TODO.md) 的 AuK 条目。
+  [TODO](../develop/TODO.md) 的 AuK 条目。
 - **未接入 JEV**：AuK 是生成模型，不是打分模型，JEV 路由对它没有意义。
 - **Qwen2.5-Omni audio tower 已移植**（`src/models/qwen3/omni_audio/`，~870 LoC：
   conv1/conv2 + 32 层 transformer encoder + ln_post + proj 1280→2048，Whisper mel 提取

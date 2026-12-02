@@ -1,6 +1,6 @@
 # Hy-SimulMT alignment
 
-Latest: [2026-11-04 review fixes](validation.md#review-fixes-2026-11-04), following the [main integration validation](validation.md#main-integration-2026-11-04). Earlier dated measurements remain below.
+Latest: [2026-11-04 review fixes](validation.md#review-fixes-2026-11-04), following the [main integration validation](validation.md#main-integration-2026-11-04). Earlier dated measurements remain below. The `auto` decoder policy changed on 2026-11-30 with the Hy-MT3 text adaptation — read the Scope section before relying on the Standard Auto descriptions.
 
 Targets Tencent's `Hy-SimulMT-30B-A3B-GGUF` and
 `Hy-SimulMT-30B-A3B-Interleave-GGUF`, using their bundled `hyv3_speech`
@@ -14,10 +14,15 @@ The historical CPU comparisons use four threads and AVX2/FMA/F16C; the local
 follow-up uses native M3 Max NEON. Both use no flash attention, greedy decoding,
 and the same prompt, KV format and per-turn audio schedule. Hy owns its decoder and KV
 session; it shares operators with other models through `ops`, without entering
-the Qwen3 trunk. Standard Auto uses Vulkan for eligible linear groups and
-convolutions while attention/KV stay on the CPU. Interleave Auto keeps audio
-offload but resolves its decoder to CPU because its GPU logits still exceed
-the calibrated cosine bound.
+the Qwen3 trunk. Standard Auto uses Vulkan for the audio tower's eligible
+linear groups and convolutions; the decoder ran its linear groups on Vulkan
+with attention/KV on the CPU until 2026-11-30, when the Hy-MT3 text
+adaptation made the shared `HySession::new` resolve **both** products'
+decoder to the CPU under `auto` (startup reason
+`no_validated_performance_bucket`; rationale and text-side measurements in
+[tools/oracle/hy_mt3](../hy_mt3/validation.md) §3.6). Interleave Auto keeps
+audio offload but resolves its decoder to CPU because its GPU logits still
+exceed the calibrated cosine bound — unchanged.
 
 Tokenizer IDs, special-token behavior, checkpoint names/order/shapes/counts and
 generated token IDs are checked exactly. Floating point comparisons use numerical
@@ -213,11 +218,18 @@ JEV is unsupported. The first turn is 1.6 s and later turns are 0.8 s; each turn
 is encoded separately and EOT is retained in the decoder KV when another audio
 turn follows. The final EOT needs no unused KV slot. The output-token limit is global across the file.
 Interleave emits source and translation, separated by the reserved target marker.
-Standard Auto uses the shared CPU/GPU operator policy, including the existing
-minimum output-size threshold for linear groups; attention/KV remain on CPU.
-Interleave Auto keeps audio offload and uses the CPU decoder, with an explicit
-startup reason, until GPU decoder logits pass the unchanged Oracle bounds. Forced full
-Vulkan decoding is rejected. Microphone capture, TTS, FP8/other quantizations and
+Standard Auto uses the shared CPU/GPU operator policy for the audio tower,
+including the existing minimum output-size threshold for linear groups.
+Since 2026-11-30 (Hy-MT3 text adaptation) the shared `HySession::new`
+resolves the **decoder** to the CPU under `auto`, so Standard now pairs GPU
+audio encoding with a CPU decoder (startup reason
+`no_validated_performance_bucket`; rationale and measurements in
+[tools/oracle/hy_mt3](../hy_mt3/validation.md) §3.6). The Standard Auto
+measurements above (real Vulkan submissions, 6.64% relative RMS) predate the
+decoder change and remain historical evidence; the change was not re-measured
+on the audio path. Interleave Auto keeps audio offload and uses the CPU
+decoder, with an explicit startup reason, until GPU decoder logits pass the
+unchanged Oracle bounds. Forced full Vulkan decoding is rejected. Microphone capture, TTS, FP8/other quantizations and
 long recordings need their own integration or validation.
 
 ## Decoder and entry regressions
