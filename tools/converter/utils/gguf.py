@@ -35,6 +35,7 @@ GGML_Q8_0 = 8
 GGML_Q4K = 12
 GGML_Q5K = 13
 GGML_Q6K = 14
+GGML_IQ4_NL = 20
 GGML_I64 = 27
 GGML_I32 = 26
 GGML_BF16 = 30
@@ -460,6 +461,12 @@ def _tensor_nbytes(ggml_type: int, dims: tuple[int, ...]) -> int:
         if n % 32 != 0:
             raise ValueError(f"Q4_1 tensor with {n} elements not divisible by 32")
         return (n // 32) * 20
+    if ggml_type == GGML_IQ4_NL:
+        # 32 values per block: an f16 scale plus 16 bytes of 4-bit codes.
+        n = math.prod(dims)
+        if n % 32 != 0:
+            raise ValueError(f"IQ4_NL tensor with {n} elements not divisible by 32")
+        return (n // 32) * 18
     block_bytes = _K_BLOCK_BYTES.get(ggml_type)
     if block_bytes is not None:
         n = math.prod(dims)
