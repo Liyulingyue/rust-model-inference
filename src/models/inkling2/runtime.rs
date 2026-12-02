@@ -1,4 +1,4 @@
-use super::{device::OutputProjection, forward::Session, Model};
+use super::{device::OutputProjection, forward::Session, tool_calls, tool_calls::Scanner, Model};
 use crate::app::text::runtime::RuntimeOptions;
 use crate::core::tensor::TensorSource;
 use crate::core::tokenizer::{BPETokenizer, EncodeOptions};
@@ -7,7 +7,7 @@ use crate::ops::generation_runtime::{
 };
 use crate::ops::sampling::Lfm2MoeSampler;
 use crate::prompt::jinja::{ChatMessage, JinjaChatTemplate, Options};
-use serde_json::json;
+use serde_json::{json, Value};
 
 pub(crate) fn load_template(
     source: &dyn TensorSource,
@@ -21,16 +21,38 @@ pub(crate) fn load_template(
     .ok_or_else(|| "Inkling 2 requires a chat template".into())
 }
 
+/// 渲染对话：没有工具、没有工具调用历史时用这个入口。
 pub(crate) fn render_prompt(
     tokenizer: &BPETokenizer,
     template: &JinjaChatTemplate,
     messages: &[ChatMessage],
     enable_thinking: Option<bool>,
 ) -> Result<Vec<u32>, String> {
+    let turns: Vec<Value> = messages
+        .iter()
+        .map(|message| json!({"role": message.role, "content": message.content}))
+        .collect();
+    render_prompt_with_tools(tokenizer, template, &turns, &[], enable_thinking)
+}
+
+/// 渲染带工具的对话。
+///
+/// `messages` 是模板用的 turn 列表（`role` / `content` / `tool_calls` /
+/// `tool_call_id`），`tools` 是工具声明。官方模板会把工具声明渲染成
+/// `<|message_system|>tool_declare<|content_xml|>[…]<|end_message|>`，
+/// 并把助手的工具调用渲染成
+/// `<|message_model|>{name}<|content_invoke_tool_json|>{json}<|end_message|>`。
+pub(crate) fn render_prompt_with_tools(
+    tokenizer: &BPETokenizer,
+    template: &JinjaChatTemplate,
+    messages: &[Value],
+    tools: &[Value],
+    enable_thinking: Option<bool>,
+) -> Result<Vec<u32>, String> {
     let special = crate::prompt::jinja::special_token_literals(tokenizer);
     let mut context = json!({
-        "messages": messages.iter().map(|m| json!({"role":m.role,"content":m.content})).collect::<Vec<_>>(),
-        "tools": [],
+        "messages": messages,
+        "tools": tools,
         "bos_token": special.bos,
         "eos_token": special.eos,
         "add_generation_prompt": true,
@@ -54,25 +76,6 @@ pub(crate) fn render_prompt(
             parse_special: true,
         },
     ))
-}
-
-#[derive(Default)]
-struct ReasoningBlock(bool);
-
-impl ReasoningBlock {
-    fn marker(&mut self, token: &str) -> Option<&'static str> {
-        match token {
-            "<|content_thinking|>" if !self.0 => {
-                self.0 = true;
-                Some("<think>")
-            }
-            "<|end_message|>" | "<|content_text|>" if self.0 => {
-                self.0 = false;
-                Some("</think>")
-            }
-            _ => None,
-        }
-    }
 }
 
 pub struct InklingTextRuntime {
@@ -170,7 +173,7 @@ impl TextRuntime for InklingTextRuntime {
         let mut sampler = Lfm2MoeSampler::new();
         sampler.prime(&request.token_ids);
         let mut decoder = self.options.tokenizer.streaming_decoder(false);
-        let mut reasoning = ReasoningBlock::default();
+        let mut scanner = Scanner::default();
         let mut text = String::new();
         let mut token_ids = Vec::new();
         let mut finish = Finish::Limit;
@@ -186,15 +189,44 @@ impl TextRuntime for InklingTextRuntime {
                 break;
             }
             token_ids.push(id);
-            let chunk = match reasoning.marker(token) {
-                Some(marker) => {
-                    let fresh = self.options.tokenizer.streaming_decoder(false);
-                    std::mem::replace(&mut decoder, fresh).finish() + marker
+            // 特殊标记是词表里的控制 token，解码器不会渲染它们，所以在这里
+            // 交给语法扫描器；普通文本先进解码器。
+            let mut events = Vec::new();
+            if Scanner::is_marker(token) {
+                let fresh = self.options.tokenizer.streaming_decoder(false);
+                let tail = std::mem::replace(&mut decoder, fresh).finish();
+                events.extend(scanner.text(&tail));
+                events.extend(scanner.marker(token)?);
+            } else {
+                events.extend(scanner.text(&decoder.push(id)));
+            }
+            let mut cancelled = false;
+            for event in events {
+                match event {
+                    tool_calls::Event::Text(chunk) => {
+                        text.push_str(&chunk);
+                        if !chunk.is_empty() && sink.push_text(&chunk) == Flow::Stop {
+                            cancelled = true;
+                            break;
+                        }
+                    }
+                    tool_calls::Event::ThinkStart => {
+                        text.push_str("<think>");
+                        let _ = sink.push_text("<think>");
+                    }
+                    tool_calls::Event::ThinkEnd => {
+                        text.push_str("</think>");
+                        let _ = sink.push_text("</think>");
+                    }
+                    tool_calls::Event::ToolCall { name, arguments } => {
+                        if sink.push_tool_call(&name, &arguments) == Flow::Stop {
+                            cancelled = true;
+                            break;
+                        }
+                    }
                 }
-                None => decoder.push(id),
-            };
-            text.push_str(&chunk);
-            if !chunk.is_empty() && sink.push_text(&chunk) == Flow::Stop {
+            }
+            if cancelled {
                 finish = Finish::Cancelled;
                 break;
             }
@@ -204,9 +236,29 @@ impl TextRuntime for InklingTextRuntime {
         }
         if finish != Finish::Cancelled {
             let tail = decoder.finish();
-            text.push_str(&tail);
-            if !tail.is_empty() {
-                let _ = sink.push_text(&tail);
+            let mut events = Vec::new();
+            events.extend(scanner.text(&tail));
+            events.extend(scanner.finish()?);
+            for event in events {
+                match event {
+                    tool_calls::Event::Text(chunk) => {
+                        text.push_str(&chunk);
+                        if !chunk.is_empty() {
+                            let _ = sink.push_text(&chunk);
+                        }
+                    }
+                    tool_calls::Event::ThinkStart => {
+                        text.push_str("<think>");
+                        let _ = sink.push_text("<think>");
+                    }
+                    tool_calls::Event::ThinkEnd => {
+                        text.push_str("</think>");
+                        let _ = sink.push_text("</think>");
+                    }
+                    tool_calls::Event::ToolCall { name, arguments } => {
+                        let _ = sink.push_tool_call(&name, &arguments);
+                    }
+                }
             }
         }
         Ok(GeneratedText {
@@ -219,10 +271,20 @@ impl TextRuntime for InklingTextRuntime {
 
 #[cfg(test)]
 #[test]
-fn reasoning_markers_close_at_the_message_boundary() {
-    let mut block = ReasoningBlock::default();
-    assert_eq!(block.marker("<|message_model|>"), None);
-    assert_eq!(block.marker("<|content_thinking|>"), Some("<think>"));
-    assert_eq!(block.marker("<|end_message|>"), Some("</think>"));
-    assert_eq!(block.marker("<|content_text|>"), None);
+fn tool_call_scanner_separates_calls_from_text() {
+    use super::tool_calls::{Event, Scanner, CONTENT_INVOKE_TOOL_JSON, MESSAGE_MODEL};
+    let mut scanner = Scanner::default();
+    assert!(scanner.marker(MESSAGE_MODEL).unwrap().is_empty());
+    assert!(scanner.text("weather").is_empty());
+    assert!(scanner.marker(CONTENT_INVOKE_TOOL_JSON).unwrap().is_empty());
+    let events = scanner.text("{\"name\":\"weather\",\"args\":{\"city\":\"北京\"}}");
+    assert!(events.is_empty());
+    let events = scanner.marker("<|end_message|>").unwrap();
+    assert_eq!(
+        events,
+        vec![Event::ToolCall {
+            name: "weather".to_string(),
+            arguments: serde_json::json!({"city": "北京"}),
+        }]
+    );
 }

@@ -2,6 +2,7 @@
 mod device;
 mod forward;
 pub mod runtime;
+mod tool_calls;
 
 use crate::core::tensor::{load_f32_tensor, MetaValue, TensorSource};
 use crate::core::thread_pool::ComputePool;

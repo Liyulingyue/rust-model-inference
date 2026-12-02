@@ -49,7 +49,9 @@ fn is_qwen35(arch: &str) -> Result<bool, String> {
         // Dory 1.0 ships the same ChatML role markers (`<|im_start|>role\n …
         // <|im_end|>\n`) as the Qwen family, so it rides the same renderer.
         // LFM3 has its own Jinja input template and the same plain-text
-        // output parser. Neither architecture has a tool-call or vision path.
+        // output parser. Inkling 2 has its own template too: it declares the
+        // tools itself and reports a call with its own markers, so it does
+        // not ride the Qwen renderer either.
         "dory" | "lfm3" | crate::models::inkling2::ARCH | crate::models::inkling2::LEGACY_ARCH => {
             Ok(false)
         }
@@ -302,28 +304,91 @@ pub fn build_prompt(
         ));
     }
     if crate::models::inkling2::is_arch(arch) {
-        use crate::models::inkling2::runtime::{load_template, render_prompt};
-        use crate::prompt::jinja::ChatMessage;
-        if messages.is_empty()
-            || !tools.is_empty()
-            || !matches!(choice, ToolChoice::Auto | ToolChoice::None)
-        {
-            return Err("Inkling 2 requires a text conversation without function tools".into());
+        use crate::models::inkling2::runtime::{load_template, render_prompt_with_tools};
+        if messages.is_empty() {
+            return Err("No messages provided".into());
         }
-        let turns = messages
+        // The official Inkling 2 template declares the tools itself and
+        // renders an assistant tool call as
+        // `<|message_model|>{name}<|content_invoke_tool_json|>{json}<|end_message|>`,
+        // so the turns keep the protocol's shape and the template does the
+        // rest.
+        let mut turns = Vec::with_capacity(messages.len());
+        for message in messages {
+            if !message.images.is_empty() {
+                return Err("Inkling 2 supports text input only".into());
+            }
+            let role = match message.role.as_str() {
+                role @ ("user" | "assistant" | "system" | "tool") => role,
+                "developer" => "system",
+                role => return Err(format!("Unsupported Inkling 2 role: {role}")),
+            };
+            if role != "assistant" && !message.calls.is_empty() {
+                return Err("Only assistant messages may contain tool calls".into());
+            }
+            if (role == "tool") != message.call_id.is_some() {
+                return Err("Only tool result messages must carry a call ID".into());
+            }
+            let mut turn = json!({"role": role, "content": message.text});
+            if !message.calls.is_empty() {
+                let calls = message
+                    .calls
+                    .iter()
+                    .map(|call| {
+                        let arguments = call
+                            .arguments
+                            .as_object()
+                            .ok_or("Tool call arguments must be a JSON object")?;
+                        Ok(json!({
+                            "id": call.id,
+                            "type": "function",
+                            "function": {"name": call.name, "arguments": arguments},
+                        }))
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                turn["tool_calls"] = json!(calls);
+            }
+            if let Some(call_id) = &message.call_id {
+                turn["tool_call_id"] = json!(call_id);
+            }
+            turns.push(turn);
+        }
+        // `tool_choice` is not part of the official template: `none` drops the
+        // declarations, `required` asks for a call in a system turn, and a
+        // named choice keeps only that tool.
+        let mut declared: Vec<&Tool> = tools
             .iter()
-            .map(|m| {
-                if !m.images.is_empty() || !m.calls.is_empty() || m.call_id.is_some() {
-                    return Err("Inkling 2 supports plain text conversations only".into());
-                }
-                let role = match m.role.as_str() {
-                    role @ ("user" | "assistant" | "system") => role,
-                    "developer" => "system",
-                    role => return Err(format!("Unsupported Inkling 2 role: {role}")),
-                };
-                Ok(ChatMessage::text(role, &m.text))
+            .filter(|tool| match choice {
+                ToolChoice::None => false,
+                ToolChoice::Named(name) => &tool.name == name,
+                _ => true,
             })
-            .collect::<Result<Vec<_>, String>>()?;
+            .collect();
+        if matches!(choice, ToolChoice::Required | ToolChoice::Named(_)) {
+            if declared.is_empty() {
+                return Err("Required tool choice needs a tool definition".into());
+            }
+            let instruction = "You must call at least one of the provided tools.";
+            let system = json!({"role": "system", "content": instruction});
+            match turns.first().and_then(|turn| turn.get("role")) {
+                Some(Value::String(role)) if role == "system" => {
+                    let content = turns[0]["content"].as_str().unwrap_or_default();
+                    turns[0]["content"] = json!(format!("{content}\n\n{instruction}"));
+                }
+                _ => turns.insert(0, system),
+            }
+        }
+        let specs: Vec<Value> = declared
+            .iter()
+            .map(|tool| {
+                let mut function = json!({"name": tool.name});
+                if let Some(description) = &tool.description {
+                    function["description"] = json!(description);
+                }
+                function["parameters"] = tool.parameters.clone();
+                json!({"type": "function", "function": function})
+            })
+            .collect();
         let owned;
         let template = match compiled_jinja {
             Some(template) => template,
@@ -333,7 +398,7 @@ pub fn build_prompt(
             }
         };
         return Ok((
-            render_prompt(tokenizer, template, &turns, enable_thinking)?,
+            render_prompt_with_tools(tokenizer, template, &turns, &specs, enable_thinking)?,
             Vec::new(),
         ));
     }
@@ -873,6 +938,9 @@ pub fn build_prompt(
 
 pub struct OutputParser {
     plain_text: bool,
+    /// The tool calls arrive structured (from the model's own markers) instead
+    /// of being scanned out of the text.
+    structured_calls: bool,
     open: &'static str,
     close: &'static str,
     markers: &'static [&'static str],
@@ -894,6 +962,10 @@ pub struct OutputParser {
 impl OutputParser {
     pub fn new(arch: &str, tools: &[Tool], choice: &ToolChoice) -> Self {
         let plain_text = arch == crate::models::unlimited_ocr::MODEL_TYPE;
+        // Inkling 2 spells a tool call out with its own markers, so the
+        // runtime reports the call instead of the text carrying it: nothing
+        // has to be scanned out of the stream.
+        let structured_calls = crate::models::inkling2::is_arch(arch);
         let (open, close, markers) = if arch == "aion_instruct" {
             (AION_OPEN, AION_CLOSE, AION_MARKERS)
         } else {
@@ -916,6 +988,7 @@ impl OutputParser {
         });
         Self {
             plain_text,
+            structured_calls,
             open,
             close,
             markers,
@@ -938,6 +1011,55 @@ impl OutputParser {
         }
     }
 
+    /// A tool call the model asked for, reported by the runtime.
+    pub fn push_tool_call(&mut self, name: &str, arguments: &Value) -> Result<Vec<Delta>, String> {
+        if let Some(error) = &self.error {
+            return Err(error.clone());
+        }
+        if self.finished {
+            return Err("Output parser already finished".into());
+        }
+        if self.tools.is_empty() || matches!(self.choice, ToolChoice::None) {
+            return Err("Model generated a tool call while tools are disabled".into());
+        }
+        let schema = self
+            .tools
+            .get(name)
+            .ok_or_else(|| format!("Unknown tool function: {name}"))?;
+        let arguments = arguments
+            .as_object()
+            .ok_or("Tool call arguments must be a JSON object")?;
+        validate_arguments(arguments, schema)?;
+        if let ToolChoice::Named(wanted) = &self.choice {
+            if wanted != name {
+                return Err(format!(
+                    "Named tool choice must produce only calls to {wanted}"
+                ));
+            }
+        }
+        let index = self.calls.len();
+        let id = format!("call_{}", next_call_id());
+        let deltas = vec![
+            Delta::ToolStart {
+                index,
+                id: id.clone(),
+                name: name.to_owned(),
+            },
+            Delta::ToolArguments {
+                index,
+                fragment: Value::Object(arguments.clone()).to_string(),
+            },
+            Delta::ToolEnd { index },
+        ];
+        self.calls.push(ToolCall {
+            id,
+            name: name.to_owned(),
+            arguments: Value::Object(arguments.clone()),
+        });
+        self.post_call_whitespace.clear();
+        Ok(deltas)
+    }
+
     pub fn push(&mut self, text: &str) -> Result<Vec<Delta>, String> {
         if let Some(error) = &self.error {
             return Err(error.clone());
@@ -946,6 +1068,13 @@ impl OutputParser {
             return Err("Output parser already finished".into());
         }
         if self.plain_text {
+            let mut deltas = Vec::new();
+            self.emit_text(text.to_owned(), &mut deltas)?;
+            return Ok(deltas);
+        }
+        if self.structured_calls {
+            // The tool call never travels through the text: the runtime
+            // reports it through `push_tool_call`.
             let mut deltas = Vec::new();
             self.emit_text(text.to_owned(), &mut deltas)?;
             return Ok(deltas);
@@ -967,12 +1096,13 @@ impl OutputParser {
         }
         let result = (|| {
             let mut deltas = self.drain()?;
-            if self.in_call
-                || (self.pending.len() > 1
-                    && self
-                        .markers
-                        .iter()
-                        .any(|tag| tag.starts_with(self.pending.as_str())))
+            if !self.structured_calls
+                && (self.in_call
+                    || (self.pending.len() > 1
+                        && self
+                            .markers
+                            .iter()
+                            .any(|tag| tag.starts_with(self.pending.as_str()))))
             {
                 return Err("truncated tool call or delimiter at end of generation".into());
             }
@@ -1648,7 +1778,167 @@ mod tests {
         assert!(parser.finish().is_err());
     }
 
+    #[test]
+    fn inkling2_tools_follow_the_official_template() {
+        // The fixture is the official template byte for byte (sha256
+        // 53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc,
+        // the same bytes the GGUF carries).
+        let template = crate::prompt::jinja::JinjaChatTemplate::compile(
+            include_str!("../../../../tests/fixtures/inkling2/chat_template.jinja")
+                .trim_end_matches('\n'),
+            "Inkling fixture",
+        )
+        .unwrap();
+        let tokenizer = inkling2_tokenizer();
+        let weather = Tool {
+            name: "weather".into(),
+            description: Some("查天气".into()),
+            parameters: json!({
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+            }),
+        };
+        let messages = vec![
+            Message {
+                role: "user".into(),
+                text: "北京天气".into(),
+                calls: vec![],
+                call_id: None,
+                images: vec![],
+            },
+            Message {
+                role: "assistant".into(),
+                text: String::new(),
+                calls: vec![ToolCall {
+                    id: "call_1".into(),
+                    name: "weather".into(),
+                    arguments: json!({"city": "北京"}),
+                }],
+                call_id: None,
+                images: vec![],
+            },
+            Message {
+                role: "tool".into(),
+                text: "晴 25C".into(),
+                calls: vec![],
+                call_id: Some("call_1".into()),
+                images: vec![],
+            },
+        ];
+        let render = |messages: &[Message], tools: &[Tool], choice: &ToolChoice| {
+            build_prompt(
+                source().as_ref(),
+                &tokenizer,
+                crate::models::inkling2::ARCH,
+                messages,
+                tools,
+                choice,
+                Some(true),
+                &Default::default(),
+                Some(&template),
+            )
+            .map(|(ids, _)| tokenizer.decode(&ids, true))
+        };
+        let expected = concat!(
+            "<|message_system|>tool_declare<|content_xml|>",
+            "[{\"description\":\"查天气\",\"name\":\"weather\",\"parameters\":{\"properties\":",
+            "{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"],\"type\":\"object\"},",
+            "\"type\":\"function\"}]<|end_message|>",
+            "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>",
+            "<|message_user|><|content_text|>北京天气<|end_message|>",
+            "<|message_model|>weather<|content_invoke_tool_json|>",
+            "{\"name\":\"weather\",\"args\":{\"city\":\"北京\"}}<|end_message|>",
+            "<|content_model_end_sampling|>",
+            "<|message_tool|>weather<|content_text|>晴 25C<|end_message|>",
+        );
+        assert_eq!(
+            render(&messages, &[weather.clone()], &ToolChoice::Auto).unwrap(),
+            expected
+        );
+        // Without tools the declaration block is gone.
+        let plain = render(&messages[..1], &[], &ToolChoice::None).unwrap();
+        assert_eq!(
+            plain,
+            "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>\
+             <|message_user|><|content_text|>北京天气<|end_message|>"
+        );
+    }
+
+    #[test]
+    fn inkling2_rejects_tool_calls_on_the_wrong_turn() {
+        let template = crate::prompt::jinja::JinjaChatTemplate::compile(
+            include_str!("../../../../tests/fixtures/inkling2/chat_template.jinja")
+                .trim_end_matches('\n'),
+            "Inkling fixture",
+        )
+        .unwrap();
+        let tokenizer = inkling2_tokenizer();
+        let mut messages = user_message();
+        messages[0].calls = vec![ToolCall {
+            id: "call_1".into(),
+            name: "weather".into(),
+            arguments: json!({}),
+        }];
+        let error = build_prompt(
+            source().as_ref(),
+            &tokenizer,
+            crate::models::inkling2::ARCH,
+            &messages,
+            &[],
+            &ToolChoice::Auto,
+            Some(true),
+            &Default::default(),
+            Some(&template),
+        )
+        .unwrap_err();
+        assert!(error.contains("assistant"), "{error}");
+    }
+
+    #[test]
+    fn inkling2_reports_structured_tool_calls() {
+        let tool = Tool {
+            name: "weather".into(),
+            description: None,
+            parameters: json!({"type": "object", "properties": {"city": {"type": "string"}}}),
+        };
+        let mut parser =
+            OutputParser::new(crate::models::inkling2::ARCH, &[tool], &ToolChoice::Auto);
+        // The runtime reports the call; the text around it stays text.
+        parser.push("let me check ").unwrap();
+        let deltas = parser
+            .push_tool_call("weather", &json!({"city": "北京"}))
+            .unwrap();
+        assert_eq!(deltas.len(), 3);
+        assert_eq!(parser.calls().len(), 1);
+        assert_eq!(parser.calls()[0].name, "weather");
+        assert_eq!(parser.calls()[0].arguments, json!({"city": "北京"}));
+        // A call without a declared tool is an error.
+        let mut parser = OutputParser::new(crate::models::inkling2::ARCH, &[], &ToolChoice::Auto);
+        assert!(parser.push_tool_call("weather", &json!({})).is_err());
+    }
+
     fn tokenizer() -> BPETokenizer {
+        tokenizer_with(&[])
+    }
+
+    /// The test tokenizer plus the Inkling 2 control tokens.
+    fn inkling2_tokenizer() -> BPETokenizer {
+        tokenizer_with(&[
+            "<|message_user|>",
+            "<|message_model|>",
+            "<|message_system|>",
+            "<|message_tool|>",
+            "<|content_text|>",
+            "<|content_thinking|>",
+            "<|content_xml|>",
+            "<|content_invoke_tool_json|>",
+            "<|end_message|>",
+            "<|content_model_end_sampling|>",
+        ])
+    }
+
+    fn tokenizer_with(specials: &[&str]) -> BPETokenizer {
         let mut tokens: Vec<String> = (0..=255u32)
             .map(|b| {
                 let visible =
@@ -1681,6 +1971,8 @@ mod tests {
         );
         let mut types = vec![MetaValue::Uint32(1); 256];
         types.extend(vec![MetaValue::Uint32(3); 7]);
+        tokens.extend(specials.iter().map(|s| (*s).to_owned()));
+        types.extend(vec![MetaValue::Uint32(3); specials.len()]);
         let metadata: HashMap<String, MetaValue> = HashMap::from([
             (
                 "tokenizer.ggml.model".into(),
