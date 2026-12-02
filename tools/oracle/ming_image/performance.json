@@ -235,6 +235,15 @@
         "official_cpu_f32_decode_s": 54.192,
         "context": "The replacement host reproduced the original pack and PNG checksums with other workloads active."
       },
+      "cli_q5_k_cpu_repeat": {
+        "commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
+        "host_threads": 6,
+        "conditioning_s": 19.517,
+        "denoise_s": 1863.455,
+        "decode_s": 136.137,
+        "wall_s": 2020.661,
+        "context": "Concurrent one-step 1024 x 1024 generation. The Vulkan comparison used the same pack."
+      },
       "cli_q6_k_strict_vulkan": {
         "commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
         "host_threads": 8,
@@ -247,14 +256,19 @@
         "official_cpu_f32_decode_s": 121.249,
         "context": "The pack used the temporary Linux search implementation. Other CPU and device workloads were active."
       },
-      "q6_k_repository_pack_generation": {
+      "q6_k_repository_pack": {
         "host_threads": 6,
         "cpu_cli_commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
         "cpu_cli_wall_s": 2167.141,
+        "vulkan_cli_edit_commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
+        "vulkan_cli_edit_wall_s": 982.347,
+        "vulkan_cli_edit_submissions": 11807,
         "vulkan_http_commit": "155e3d067d6156414e4d49e82b2fb464a6775762",
-        "vulkan_http_request_s": 1311.947,
-        "vulkan_submissions": 6015,
-        "context": "Concurrent one-step 1024 x 1024 generation with the repository Q6_K export. CLI wall time includes initialization."
+        "vulkan_http_generation_s": 1311.947,
+        "vulkan_http_edit_s": 1957.754,
+        "vulkan_submissions_after_generation": 6015,
+        "vulkan_submissions_after_edit": 17821,
+        "context": "Concurrent one-step 1024 x 1024 workloads with the repository Q6_K export. CLI wall time includes initialization."
       },
       "cli_bf16_auto": {
         "commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",

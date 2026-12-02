@@ -437,7 +437,14 @@ that difference to `2.70970e-4`. A temporary test at `d1767a31` called
 Rust's production `Block::forward` on the same tensor with two CPU threads.
 Against the oneDNN-on and oneDNN-off outputs, relative RMSE was `5.84295e-4`
 and `5.08443e-4`, respectively. Both cosines exceeded `0.9999998`.
-The independent full vision chain remains above its `0.05` relative RMSE gate.
+
+A follow-up test at `fb14711d` ran the entire Rust vision implementation
+with the same official input at each block. It checked the patch projection
+and all 32 blocks in window order, then ran the merger, projection, and
+normalization on the official final block state. All 34 checkpoints passed
+the existing vision gates. The largest relative RMSE was `0.00132605` at
+zero-based block 15. The final embedding measured `0.00107349` and cosine
+`0.9999994238`. The independent full vision chain remains above `0.05`.
 
 The normal CLI at `c6ac6d0` reproduced the native vision result on the same
 reference image. Its token IDs and M-RoPE coordinates matched the official CPU
@@ -635,7 +642,10 @@ library test run passed 1,934 tests with zero failures and 130 ignored.
 The Linux Q4_K server built from `155e3d067` returned HTTP 400 for a
 video token in a generation prompt, duplicate edit placeholders, and a
 4096 × 1 reference. All three replies arrived within 22 milliseconds on
-loopback. A separate strict Vulkan CLI probe with an absent ICD exited
+loopback. The x86-64 CLI and server from `fb14711d` were also transferred
+and verified by SHA-256. Against the repository Q6_K export, the CLI exited
+with the reference aspect error and the server rejected the video token with
+HTTP 400. A separate strict Vulkan CLI probe with an absent ICD exited
 before writing a PNG and reported that the Vulkan driver was unavailable.
 With the same F32 checkpoint and missing ICD, Auto completed the CLI
 generation on CPU in 1,282.764 seconds. Its PNG MAE against the strict
@@ -684,6 +694,12 @@ and 6,015 total submissions in 1,311.947 seconds. Explicit CPU CLI
 generation at `edbf2de67` finished in 2,167.141 seconds and had PNG MAE
 `0.000456572`, with a maximum channel difference of one byte against the
 strict Vulkan CLI. Both used six host threads and ran concurrently.
+The same strict Vulkan server returned HTTP 200 and a 1024 × 1024 RGBA PNG
+for the reference edit in 1,957.754 seconds. The edit recorded 34 DiT
+attention calls and 37 decoder convolutions, bringing the two-request
+submission count to 17,821. The strict Vulkan CLI edit finished in 982.347
+seconds with 11,807 submissions. The CLI and HTTP edit PNGs had identical
+SHA-256 and zero pixel error.
 
 On the replacement instance a temporary compiled Q5_K search reproduced
 the entire SHA-256 of the Q5_K pack previously produced by the repository
@@ -692,6 +708,9 @@ instance. The repeat took 519.207 seconds and recorded 6,015 device
 submissions. The F32 reference decoded the same pack independently.
 With common conditioning and seed, all 45 checks passed. Final latent
 relative RMSE was `6.95855e-6`, and PNG MAE was `0.000223398`.
+Explicit CPU CLI generation with the same Q5_K pack finished in 2,020.661
+seconds on six host threads. PNG MAE against strict Vulkan was `0.000248909`
+with a maximum channel difference of one byte.
 
 ## Coverage
 
@@ -719,8 +738,8 @@ and payloads for all 16,302 retained tensors against the source Safetensors.
 | Q4_0 GGUF | Implemented / not run | Implemented / not run | CLI generation passed all 45 same-pack checks with common conditioning. CLI edit and HTTP pending. |
 | Q4_1 GGUF | Implemented / not run | Implemented / not run | CLI generation passed all 45 same-pack checks with common conditioning. CLI edit and HTTP pending. |
 | Q4_K GGUF | Implemented / not run | HTTP generation ran on RADV and passed the comparison against strict CLI. CLI and HTTP editing pending. | CLI generation and all 45 same-pack diffusion and image checks passed with common conditioning. Chained Bailing replay exceeded the text gate. CLI edit and HTTP pending. |
-| Q5_K GGUF | Implemented / not run | Implemented / not run | CLI generation passed all 45 same-pack checks with common conditioning. CLI editing and HTTP pending. |
-| Q6_K GGUF | CLI generation completed on CPU and passed the PNG comparison against strict Vulkan. CLI edit and HTTP pending. | Implemented / not run | CLI generation passed all 45 same-pack checks with common conditioning. HTTP generation ran on RADV with the repository export and matched the CLI PNG. CLI and HTTP editing pending. |
+| Q5_K GGUF | CLI generation completed on CPU and passed the PNG comparison against strict Vulkan. CLI edit and HTTP pending. | Implemented / not run | CLI generation passed all 45 same-pack checks with common conditioning. CLI editing and HTTP pending. |
+| Q6_K GGUF | CLI generation completed on CPU and passed the PNG comparison against strict Vulkan. CLI edit and HTTP pending. | Implemented / not run | CLI and HTTP generation and editing ran on RADV with matching PNGs for each capability. CLI generation passed all 45 same-pack checks with common conditioning. |
 
 The GGUF converter passed unit checks for all formats and produced the real
 Q8_0 pack with SHA-256
