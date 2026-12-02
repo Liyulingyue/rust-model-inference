@@ -318,10 +318,11 @@ impl Model {
         }
         trace("usvg.pixels", None, &[IMAGE_SIDE, IMAGE_SIDE, 3], pixels);
         trace_ids("usvg.prompt", &self.ids);
-        let visual = {
-            let _cpu = ComputePolicy::Cpu.enter_legacy_scope();
-            Vision::load_at(self.source.as_ref(), IMAGE_SIDE)?.encode(&self.pool, pixels)?
-        };
+        let visual = Vision::load_at(self.source.as_ref(), IMAGE_SIDE)?.encode_with_sam_offload(
+            &self.pool,
+            pixels,
+            executor.uses_vulkan(),
+        )?;
         if visual.len() != VISUAL_TOKENS * HIDDEN {
             return Err("Unlimited-SVG visual embedding/token count mismatch".into());
         }

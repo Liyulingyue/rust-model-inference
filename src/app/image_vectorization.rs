@@ -71,6 +71,8 @@ pub fn run_cli(options: &CliOptions) -> Result<(), String> {
     let bytes = std::fs::read(image).map_err(|e| format!("Read {}: {e}", image.display()))?;
     let pixels = unlimited_svg::prepare_image(&bytes)?;
     let text = model.generate(&pixels, limit)?;
+    #[cfg(feature = "vulkan")]
+    crate::vulkan::dump_submit_trace();
     let svg = unlimited_svg::extract_svg(&text)?;
     if let Some(path) = &options.out {
         super::write_output_atomically(path, svg.as_bytes(), options.overwrite)?;
