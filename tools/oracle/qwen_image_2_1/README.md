@@ -55,7 +55,7 @@ A bitwise optimized comparison uses `--optimized` and an independently built
 optimized Oracle; that comparison also rejects every differing bit. Numerical
 comparisons with `--relative-l2` can retain the scalar Oracle as the reference. The current
 optimized comparison differs at text block 0, so only scalar bitwise parity is
-claimed. See the [validation report](../../../docs/usage/qwen-image-2-1.md).
+claimed. See the [validation report](../../../docs/develop/QWEN_IMAGE_2_1.md).
 
 ```bash
 cargo build --profile release-fast --bin rust-model-inference \
@@ -133,7 +133,7 @@ run on the device. The normal-build repeat must also have `--features vulkan`.
 This is projection and VAE convolution offload; attention and other host
 operations remain on CPU. An unavailable hardware device is an error.
 
-See [the Turbo validation report](../../../docs/usage/qwen-image-2-1-turbo.md)
+See [the Turbo validation report](../../../docs/develop/QWEN_IMAGE_2_1_TURBO.md)
 for executed cases, artifact hashes, results and limitations.
 
 ## HTTP

@@ -3,8 +3,7 @@
 Status: **Experimental / partial adaptation**. Native text/image decisions, the
 optional causal thinker and CLI/HTTP/JEV wiring are implemented. The exact
 verification state belongs to the [validation record](../../tools/oracle/thx02/validation.md),
-not to this implementation inventory. The numerical evidence and the same-host
-timings are collected in [usage/thx02.md](../usage/thx02.md#验证证据与计时).
+not to this implementation inventory.
 
 The source is ModelScope `HAL-X/THX-02` at
 `f17dca262dcd1d115e591424ce9cd012b51fc0db`. This is a decision model: 255-way
@@ -84,3 +83,39 @@ encoder. A function argument selects the existing SIMD GELU implementation;
 old APIs, configuration and default arithmetic remain unchanged. Shared callers
 include text/multimodal, omni, diffusion, Qwen-Drive and Vela3/d3. The loader
 explicitly registers THX-02 and its 256-wide attention head.
+
+The original F16 thinker image check failed at logits max_abs `0.143157`.
+An isolated native GELU-rounding intervention identified the shared precision
+mismatch. With F32 GELU, the CPU eight-step check passes at max_abs `0.005537`
+and RMSE `0.001070`; Vulkan passes at `0.005391 / 0.001267`. Both retain exact
+prompts, IDs, positions and greedy tokens;
+the unchanged F16 limits are `0.04 / 0.01`. Old failed outputs are retained.
+See the validation record for the device and public-entry reruns.
+
+The real legacy Qwen3.5-0.8B BF16 + F16 mmproj CPU sample retained its input
+IDs and printed first five visual values. The saved baseline used sampling
+without a fixed seed, so generated words cannot establish deterministic parity.
+Full legacy visual arrays/logits and every shared caller were not compared;
+this is a regression limitation, not a numerical pass claim.
+
+Same-host timings and their limitations are recorded in
+[performance.json](../../tools/oracle/thx02/performance.json). Cold upload and
+warm operator-cache probe times are kept separate; probe warmup is not an HTTP
+latency claim. Full context, quality benchmarks and other devices require separate
+validation.
+
+Observed Q8_0 timings on the M3 Max, four threads (seconds, nonisolated):
+
+| Input | Rust CPU | Rust Vulkan | Official CPU with native input QDQ |
+| --- | ---: | ---: | ---: |
+| 151 text tokens, warm | 6.279 | 3.721 | 4.135 |
+| 123 text tokens, warm | 4.410 | 2.875 | 3.959 |
+| 168 tokens / one image, cold vision, corrected F32 GELU | 8.945 | 16.260 | 7.416 |
+
+The corrected image call submitted 26,084 device operations. It is the first
+case in separate processes, while the reference image followed text cases;
+cache differences and concurrent work limit this comparison. Historical image
+timings are retained in `performance.json`. Dispatch/transfer overhead in
+the shared vision path needs work; these timings also exclude Engine construction
+and are not isolated benchmark results. Q8_0's logit gate failed, independently
+of these performance observations.

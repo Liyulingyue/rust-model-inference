@@ -147,7 +147,7 @@ but independent same-weight F32-activation logit gates fail. Quantized image
 CPU/GPU gates also fail; text-only CPU/GPU logits agree. The gates were not
 widened. See [real-weight-results.json](real-weight-results.json),
 [validation.md](validation.md) and the per-format
-[coverage matrix](../../../docs/usage/mage-vl.md). The earlier port-31599
+[coverage matrix](../../../docs/develop/MAGE_VL.md). The earlier port-31599
 device-loss/disconnection attempt is retained as history, not a current blocker.
 
 On a hardware Vulkan weight host, build the same binaries with `--features vulkan`,

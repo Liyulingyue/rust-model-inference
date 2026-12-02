@@ -96,7 +96,7 @@ row. Their **full-weight validation** is listed separately for each entry.
 Image requests on `--compute vulkan` are allowed for `mage_vl` by the shared
 arch-based rule (an arch without a complete device path keeps its vision tower
 on the CPU), not by a model exemption; see
-[VULKAN.md](../develop/VULKAN.md#图像与-compute谁能在-vulkan-上带图).
+[VULKAN.md](VULKAN.md#图像与-compute谁能在-vulkan-上带图).
 
 IQ exports are outside the existing shared converter's format set. Q4_1 is
 exported by the shared encoder and accepted by the loader, but no full-weight
