@@ -128,6 +128,8 @@ target/release-fast/rust-model-inference --model "$ASSETS/tessera-small-f16.gguf
   --out sprite.png --preview-dir previews --compute vulkan
 ```
 
+预览画的是该步每个像素的最高概率颜色，最终图保留按置信度逐步提交的采样颜色，两者不一定相同。预览文件名由 `--out` 的文件名决定（`<名字>-step-<步号>-<序号>.png`），因此同一预览目录不能重复写入同名文件：输出与预览默认都不覆盖既有文件，重名时报 `Output already exists`，加 `--overwrite` 才会覆盖。
+
 HTTP 同时接受单个提示词和提示词数组。`n` 是每个提示词的图数，单次请求最多 16 张，`data` 按提示词顺序排列。批次共享同一个随机数流，每一步先为整批抽颜色，再为整批抽位置。非流式请求直接返回最终 PNG。
 
 ```sh

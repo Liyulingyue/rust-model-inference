@@ -800,6 +800,28 @@ pub fn run_tessera_cli(
     if let Some(dir) = &cli.preview_dir {
         std::fs::create_dir_all(dir)
             .map_err(|e| format!("create preview directory {}: {e}", dir.display()))?;
+        // Preview names are derived from the output name, so a rerun into the
+        // same directory would hit existing files. The sampler always reaches
+        // the first decode step while pixels are masked, and it always reaches
+        // every polish step, so those files are known before the model loads.
+        // Check them up front like the final outputs, and re-check on write.
+        if !cli.overwrite {
+            let total = options.steps + options.pixel.polish_steps;
+            let mut steps: Vec<usize> = Vec::new();
+            if options.steps > 0 && tessera::has_masked_pixels(options.pixel.canvas.as_deref()) {
+                steps.push(0);
+            }
+            steps.extend(options.steps..total);
+            for step in steps {
+                for i in 0..count {
+                    let name = image_filename(out, &format!("-step-{step:03}-{i:03}"))?;
+                    let path = dir.join(name);
+                    if path.exists() {
+                        return Err(format!("Output already exists: {}", path.display()));
+                    }
+                }
+            }
+        }
     }
     run_diffusion_cli(
         "Tessera",
@@ -810,11 +832,14 @@ pub fn run_tessera_cli(
             let mut callback = cli.preview_dir.as_ref().map(|dir| {
                 move |step: tessera::Step, i: usize, image: image::RgbaImage| {
                     let name = image_filename(out, &format!("-step-{:03}-{i:03}", step.index))?;
-                    write_output_atomically(
-                        &dir.join(name),
-                        &encode_image_png(&image.into())?,
-                        cli.overwrite,
-                    )
+                    let path = dir.join(name);
+                    // Preview names are derived from the output name, so a rerun into
+                    // the same directory would hit an existing file. Report it the
+                    // same way the final outputs do instead of surfacing EEXIST.
+                    if !cli.overwrite && path.exists() {
+                        return Err(format!("Output already exists: {}", path.display()));
+                    }
+                    write_output_atomically(&path, &encode_image_png(&image.into())?, cli.overwrite)
                 }
             });
             let preview = callback.as_mut().map(|f| f as &mut tessera::Preview<'_>);
