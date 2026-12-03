@@ -689,6 +689,15 @@
       "wall_s": 2156.743,
       "host_attention_calls": 34,
       "cumulative_submissions": 0
+    },
+    "http_edit": {
+      "conditioning_s": 138.800,
+      "denoise_s": 1715.224,
+      "decode_s": 52.948,
+      "request_s": 1907.216,
+      "wall_s": 1913.618,
+      "host_attention_calls": 34,
+      "cumulative_submissions": 0
     }
   }
 }
