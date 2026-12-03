@@ -132,6 +132,14 @@ jobs:
           rustup target add aarch64-unknown-linux-gnu
           RUSTFLAGS="-C target-cpu=neoverse-n1 -C target-feature=-dotprod,+fhm" \
             cargo check --locked --target aarch64-unknown-linux-gnu --lib
+      # The Vulkan feature has aarch64-only code (the F16 attention dot picks
+      # its reduction mode at runtime from the host ISA: mode 2 on aarch64
+      # NEON, mode 8 on x86 AVX2). Without this the aarch64 build of the
+      # device path never reaches the compiler.
+      - name: Cross-compile the aarch64 Vulkan path
+        run: |
+          RUSTFLAGS="-C target-cpu=neoverse-n1 -C target-feature=-dotprod,+fhm" \
+            cargo check --locked --features vulkan --target aarch64-unknown-linux-gnu --lib
       - name: Run the aarch64 NEON tests under QEMU
         run: |
           RUSTFLAGS="-C target-cpu=neoverse-n1 -C target-feature=-dotprod,+fhm" \
