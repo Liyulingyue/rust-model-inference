@@ -880,6 +880,21 @@ At the first routed block, a shared router input produced the same expert
 sets for all 256 image and 38 text rows. The independent logits changed
 the sets for eight image rows and one text row.
 
+On December 4, two pinned PyTorch 2.9.1 CPU runs with two threads used the
+original Safetensors and the same BF16 gate dtypes and group ordering. The
+second changed only the final expert selection from a stable descending
+sort to `torch.topk` on the masked scores. Token IDs, positions, the dense
+block output, and the first routed logits matched exactly. The selected
+adjusted scores matched after sorting. The expert sets changed in 232 of
+256 image rows and 29 of 38 text rows. The final normalized
+state changed by `0.417520` relative RMSE, the direct condition by `0.0987199`,
+and the connector by `0.00847201`.
+
+Both conditions then ran through the pinned F32 diffusion and VAE with the
+same noise, schedule, seed, and two host threads. The one-step latent error
+was `0.110494` relative RMSE against `0.03`. PNG MAE was `11.3645` against
+`6`, and alpha MAE was `22.9180` against `10`.
+
 A continuation ran the same Rust blocks 2 through 20 from each first-block
 output. The unmodified Rust input exactly reproduced the seven sampled
 checkpoints from the earlier Rust trace. Replacing the first-block output
@@ -1188,8 +1203,6 @@ are inapplicable.
 
 See the [commands](README.md) and [CLI and HTTP usage](../../../docs/usage/ming-image.md).
 The full-stack text gate still fails after layer 16 in the pinned ROCm run.
-Compare the stock and stable routers with the same diffusion dtype to
-quantify their effect on the generated image.
 Run native and mixed quantized formats under CPU, Auto, and strict Vulkan
 through both entry points, compare the exact stage ordering and numerical
 gates, and record actual backend counters and same-host performance. The
