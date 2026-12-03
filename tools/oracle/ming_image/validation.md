@@ -878,6 +878,30 @@ held fixed, replacing the direct condition with the Rust tensor produced
 final latent relative RMSE `0.0930969` and PNG MAE `16.8032` against the
 two-thread control. Both exceed their `0.03` and `6` gates.
 
+The direct projection concatenates Bailing layers 5 and 12 and the final
+normalized layer 20. On the same Rust hidden states, the pinned BF16
+projection reproduced Rust's direct condition at relative RMSE `3.89e-5`.
+Using the official layer-19 state, the reviewed Rust layer 20 passed at
+`0.001125` relative RMSE across all rows. The 36 direct prompt rows measured
+`0.001006` with that shared input and `0.081257` in the independent chain.
+
+The two-thread official F32 diffusion used identical noise, schedule and
+weights for these condition replacements. The original gates are `0.03`
+relative RMSE for the final latent, `6` PNG MAE, and `10` alpha MAE.
+
+| Rust condition supplied to official diffusion | Final latent relative RMSE | PNG MAE | Alpha MAE |
+| --- | ---: | ---: | ---: |
+| Connector only | 0.017467 | 0.774344 | 0.739265 |
+| Layers 5 and 12 in the direct condition only | 0.035607 | 4.742458 | 10.993225 |
+| Layer 20 in the direct condition only | 0.055261 | 7.983216 | 18.995748 |
+| Full direct condition only | 0.093097 | 16.803165 | 41.305269 |
+| Both full conditions | 0.097149 | 16.301502 | 39.787765 |
+
+With both Rust conditions fixed, the official and Rust diffusion outputs
+passed with final latent relative RMSE `7.74e-6` and PNG MAE `0.00143862`.
+The maximum channel difference was one byte. The independently computed
+direct condition accounts for the PNG gate failure on this sample.
+
 The Mac repeated the repository Q8_0 export in 206.21 seconds. The resulting
 26,947,367,424 bytes reproduced the Linux pack SHA-256
 `d48e1ec3ef371b74fb644f635f0befe2a41d39dd09b93f967a624fd1e4a37d00`.
@@ -934,6 +958,32 @@ Replacing only that channel in the diagnostic reduced the block output
 difference norm from `10942.54` to `74.40`. An F32 replay of the same block
 and two inputs retained the amplification. The block's shared-input gate
 still passes, and the independent vision embedding error remains above `0.05`.
+
+## Integration with upstream image routes
+
+The merge with upstream `8c4d122d` retained Tessera's batched and streaming
+generation and Ming's single-image generation and edit requests. The shared
+PNG encoder keeps RGBA output for both models. Ming uses the upstream
+`TorchMt19937` implementation and retains its PyTorch CPU rounding rule.
+Ming's tiled attention reuses the shared Vulkan dispatch and uploads K/V
+once per call.
+
+The merged build passed 20 Ming tests, four image route tests, the released
+Ming tokenizer check, and the 4,097-query Vulkan attention regression. The
+real Q6_K server returned HTTP 400 for a prompt batch, a streaming request,
+a Tessera sampling option, a video token and a file URI edit reference.
+
+The real Tessera F32 CLI and HTTP outputs matched the saved official
+sample across all 256 pixels on CPU, Auto and strict Vulkan. Auto and
+strict Vulkan ran 1,840 device denoiser projections per entry. The CPU
+batch check reproduced the CLI previews in SSE, checked 20 ordered
+preview events across two batches, and recovered the generation slot
+after the streaming client disconnected.
+
+With `release-fast` and `vulkan,parity-trace`, the full macOS library
+suite reported 2,126 passes and 301 ignored tests. Upstream `8c4d122d`
+reported 2,103 passes and 297 ignored tests. Both had the same eight
+failures, including the exact RNG tail check in `core::rng`.
 
 ## Coverage
 
