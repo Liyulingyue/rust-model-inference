@@ -11735,7 +11735,10 @@ mod tests {
             );
 
             // Walk the braces of `main` and report a barrier that sits inside
-            // an `if (valid_row)` branch.
+            // a branch over the per-row predicate. Every spelling counts --
+            // `if (valid_row)`, `if (!valid_row)`,
+            // `if (lane == 0u && valid_row)` -- because the predicate differs
+            // between the invocations of one workgroup either way.
             let mut depth = 0usize;
             let mut valid_row_depth: Option<usize> = None;
             let mut in_main = false;
@@ -11745,9 +11748,7 @@ mod tests {
                     in_main = true;
                 }
                 if in_main {
-                    if trimmed.starts_with("if (valid_row)")
-                        || trimmed.starts_with("if (valid_row)")
-                    {
+                    if trimmed.starts_with("if (") && trimmed.contains("valid_row") {
                         valid_row_depth = Some(depth);
                     }
                     if trimmed.contains("barrier()") {
