@@ -764,18 +764,30 @@ fn generate(
     let mut think = think::ThinkFilter::new();
     let mut callback_error = None;
     let mut stopped = false;
-    let mut on_token = |chunk: &str| -> bool {
+    // The runtime reports a tool call either inside the text (the Qwen and
+    // Aion markers) or as its own event (Inkling 2's own markers).
+    enum Chunk<'a> {
+        Text(&'a str),
+        ToolCall(&'a str, &'a serde_json::Value),
+    }
+    let mut on_chunk = |chunk: Chunk<'_>| -> bool {
         if stopped || cancelled() {
             stopped = true;
             return false;
         }
-        let text = if arch == crate::models::unlimited_ocr::MODEL_TYPE {
-            chunk.to_owned()
-        } else {
-            think.push(chunk)
+        let deltas = match chunk {
+            Chunk::Text(chunk) => {
+                let text = if arch == crate::models::unlimited_ocr::MODEL_TYPE {
+                    chunk.to_owned()
+                } else {
+                    think.push(chunk)
+                };
+                let output = stop.push(&text);
+                parser.push(&output)
+            }
+            Chunk::ToolCall(name, arguments) => parser.push_tool_call(name, arguments),
         };
-        let output = stop.push(&text);
-        match parser.push(&output) {
+        match deltas {
             Ok(deltas) => {
                 for delta in deltas {
                     if !emit(delta) {
@@ -798,14 +810,21 @@ fn generate(
         return Err(format!("Architecture {:?} is unsupported", arch));
     };
     let mut runtime = handle.lock().map_err(|e| e.to_string())?;
-    // Bridge the runtime's `TokenSink` to the existing `on_token` closure so
+    // Bridge the runtime's `TokenSink` to the existing `on_chunk` closure so
     // the StopFilter / tool-call parser plumbing above is untouched.
     struct SinkBridge<'a> {
-        on_token: &'a mut dyn FnMut(&str) -> bool,
+        on_chunk: &'a mut dyn FnMut(Chunk<'_>) -> bool,
     }
     impl TokenSink for SinkBridge<'_> {
         fn push_text(&mut self, chunk: &str) -> Flow {
-            if (self.on_token)(chunk) {
+            if (self.on_chunk)(Chunk::Text(chunk)) {
+                Flow::Continue
+            } else {
+                Flow::Stop
+            }
+        }
+        fn push_tool_call(&mut self, name: &str, arguments: &serde_json::Value) -> Flow {
+            if (self.on_chunk)(Chunk::ToolCall(name, arguments)) {
                 Flow::Continue
             } else {
                 Flow::Stop
@@ -813,7 +832,7 @@ fn generate(
         }
     }
     let mut sink = SinkBridge {
-        on_token: &mut on_token,
+        on_chunk: &mut on_chunk,
     };
     let generation_request = GenerationRequest {
         token_ids: prompt.ids.clone(),

@@ -1352,12 +1352,8 @@ fn main() {
             )));
             return;
         }
-        if options.dspark_model.is_some() && arch != "qwen35" {
-            app::run_or_exit(Err(format!(
-                "--dspark-model needs the qwen35 trunk target; architecture {arch} has no \
-                 DSpark verify path"
-            )));
-            return;
+        if options.dspark_model.is_some() {
+            app::run_or_exit(app::text::runtime::validate_dspark_arch(&arch));
         }
         if options.effective_ngram_draft() > 0 && arch != "qwen35" {
             app::run_or_exit(Err(format!(
@@ -1434,7 +1430,9 @@ fn main() {
                 max_tokens,
                 temperature,
                 options.threads,
-                options.thinking.unwrap_or(false),
+                options
+                    .thinking
+                    .unwrap_or_else(|| rust_model_inference::models::inkling2::is_arch(&arch)),
                 options.bench,
                 options.profile,
                 options.kv_format,
@@ -1443,6 +1441,7 @@ fn main() {
                 options.effective_repetition_penalty(),
                 options.chat_template.as_deref(),
                 &jinja_options,
+                options.dspark_model.as_deref().map(std::path::Path::new),
             ));
         } else {
             app::run_or_exit(app::run_inference(
@@ -1451,7 +1450,9 @@ fn main() {
                 max_tokens,
                 temperature,
                 options.threads,
-                options.thinking.unwrap_or(false),
+                options
+                    .thinking
+                    .unwrap_or_else(|| rust_model_inference::models::inkling2::is_arch(&arch)),
                 options.bench,
                 options.profile,
                 options.kv_format,
@@ -1460,6 +1461,7 @@ fn main() {
                 options.effective_repetition_penalty(),
                 options.chat_template.as_deref(),
                 &jinja_options,
+                options.dspark_model.as_deref().map(std::path::Path::new),
             ));
         }
     } else {
