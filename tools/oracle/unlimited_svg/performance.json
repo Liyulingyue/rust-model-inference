@@ -236,5 +236,220 @@
         "sam_batch_intervals": 180
       }
     ]
+  },
+  "resident_vulkan_macos": {
+    "date": "2026-12-04",
+    "timezone": "Asia/Shanghai",
+    "platform": "macOS arm64",
+    "cpu_gpu": "Apple M3 Max",
+    "vulkan_driver": "MoltenVK 1.4.2",
+    "fixture": "shapes",
+    "fixture_sha256": "7dc630d6b4d49ec3319c71117ec82526d7e7e7d344570574408044bc44e39cab",
+    "rust_profile": "release-fast",
+    "rust_features": [
+      "vulkan",
+      "parity-trace"
+    ],
+    "threads": 8,
+    "max_new_tokens": 384,
+    "generated_tokens": 138,
+    "runs": [
+      {
+        "stored_weights": "Original BF16",
+        "mode": "vulkan",
+        "entry": "cli",
+        "trace": true,
+        "wall_seconds": 178.6,
+        "process_cpu_seconds": 94.824,
+        "loadavg_before": [
+          111.79150390625,
+          93.93603515625,
+          87.82177734375
+        ],
+        "loadavg_after": [
+          35.947265625,
+          69.5908203125,
+          78.9794921875
+        ],
+        "binary_sha256": "d53eb255a2b771fe21fdfc4791a5e2dbb3713c652c9a3855ad09990b2d3ad419",
+        "svg_sha256": "82b42bec8f661b3e3bedebb538867fad9e7b892ff0c3191f59994979a2a3dfa2",
+        "setup": {
+          "submissions": 0,
+          "static_uploads": 304,
+          "static_upload_bytes": 6332216320,
+          "host_write_bytes": 57693696,
+          "host_read_bytes": 0,
+          "transfer_submissions": 0,
+          "live_allocation_bytes": 7153678972,
+          "peak_allocation_bytes": 7153678972,
+          "elapsed_ms": 39254
+        },
+        "vision": {
+          "submissions": 20,
+          "static_uploads": 0,
+          "static_upload_bytes": 0,
+          "host_write_bytes": 50331648,
+          "host_read_bytes": 9606144,
+          "transfer_submissions": 0,
+          "live_allocation_bytes": 7153678972,
+          "peak_allocation_bytes": 7153678972,
+          "elapsed_ms": 15719
+        },
+        "decoder": {
+          "submissions": 660,
+          "static_uploads": 0,
+          "static_upload_bytes": 0,
+          "host_write_bytes": 721920,
+          "host_read_bytes": 71880236,
+          "transfer_submissions": 0,
+          "live_allocation_bytes": 7153678972,
+          "peak_allocation_bytes": 7153678972,
+          "elapsed_ms": 84076
+        },
+        "vulkan_submissions": 681
+      },
+      {
+        "stored_weights": "GGUF Q8_0",
+        "mode": "auto",
+        "entry": "http",
+        "trace": true,
+        "wall_seconds": 188.022,
+        "process_cpu_seconds": 95.449,
+        "loadavg_before": [
+          30.75341796875,
+          65.67041015625,
+          77.2939453125
+        ],
+        "loadavg_after": [
+          48.1953125,
+          55.9833984375,
+          70.74560546875
+        ],
+        "binary_sha256": "fdf48742dff4999c1c666c2bf3c441aaf1fb2d9fe26b8f7c3b68b56199a077c5",
+        "svg_sha256": "82b42bec8f661b3e3bedebb538867fad9e7b892ff0c3191f59994979a2a3dfa2",
+        "setup": {
+          "submissions": 0,
+          "static_uploads": 304,
+          "static_upload_bytes": 3371714560,
+          "host_write_bytes": 57693696,
+          "host_read_bytes": 0,
+          "transfer_submissions": 0,
+          "live_allocation_bytes": 4193177212,
+          "peak_allocation_bytes": 4193177212,
+          "elapsed_ms": 16448
+        },
+        "vision": {
+          "submissions": 20,
+          "static_uploads": 0,
+          "static_upload_bytes": 0,
+          "host_write_bytes": 50331648,
+          "host_read_bytes": 9606144,
+          "transfer_submissions": 0,
+          "live_allocation_bytes": 4193177212,
+          "peak_allocation_bytes": 4193177212,
+          "elapsed_ms": 28135
+        },
+        "decoder": {
+          "submissions": 660,
+          "static_uploads": 0,
+          "static_upload_bytes": 0,
+          "host_write_bytes": 721920,
+          "host_read_bytes": 71880236,
+          "transfer_submissions": 0,
+          "live_allocation_bytes": 4193177212,
+          "peak_allocation_bytes": 4193177212,
+          "elapsed_ms": 101200
+        },
+        "http": [
+          {
+            "status": 400,
+            "seconds": 0.0018414160003885627
+          },
+          {
+            "status": 400,
+            "seconds": 0.001126415969338268
+          },
+          {
+            "status": 200,
+            "seconds": 186.16247958299937
+          }
+        ]
+      },
+      {
+        "stored_weights": "Original BF16",
+        "mode": "vulkan",
+        "entry": "cli",
+        "trace": false,
+        "wall_seconds": 38.962,
+        "process_cpu_seconds": 11.763,
+        "loadavg_before": [
+          94.73974609375,
+          187.74169921875,
+          151.33837890625
+        ],
+        "loadavg_after": [
+          83.96240234375,
+          172.7841796875,
+          147.49658203125
+        ],
+        "binary_sha256": "64c4a690b2867f89f2f9cc96123e3802b663c77a1485cd7a1af40088aaea7da8",
+        "svg_sha256": "82b42bec8f661b3e3bedebb538867fad9e7b892ff0c3191f59994979a2a3dfa2",
+        "setup": {
+          "submissions": 0,
+          "static_uploads": 304,
+          "static_upload_bytes": 6332216320,
+          "host_write_bytes": 57693696,
+          "host_read_bytes": 0,
+          "transfer_submissions": 0,
+          "live_allocation_bytes": 7153678972,
+          "peak_allocation_bytes": 7153678972,
+          "elapsed_ms": 23718
+        },
+        "vision": {
+          "submissions": 20,
+          "static_uploads": 0,
+          "static_upload_bytes": 0,
+          "host_write_bytes": 50331648,
+          "host_read_bytes": 0,
+          "transfer_submissions": 0,
+          "live_allocation_bytes": 7153678972,
+          "peak_allocation_bytes": 7153678972,
+          "elapsed_ms": 5445
+        },
+        "decoder": {
+          "submissions": 660,
+          "static_uploads": 0,
+          "static_upload_bytes": 0,
+          "host_write_bytes": 721920,
+          "host_read_bytes": 556,
+          "transfer_submissions": 0,
+          "live_allocation_bytes": 7153678972,
+          "peak_allocation_bytes": 7153678972,
+          "elapsed_ms": 9015
+        },
+        "vulkan_submissions": 681
+      },
+      {
+        "stored_weights": "Original BF16",
+        "mode": "cpu",
+        "entry": "cli",
+        "trace": false,
+        "wall_seconds": 552.124,
+        "process_cpu_seconds": 1712.529,
+        "loadavg_before": [
+          83.96240234375,
+          172.7841796875,
+          147.49658203125
+        ],
+        "loadavg_after": [
+          62.02001953125,
+          119.26318359375,
+          136.8388671875
+        ],
+        "binary_sha256": "64c4a690b2867f89f2f9cc96123e3802b663c77a1485cd7a1af40088aaea7da8",
+        "svg_sha256": "82b42bec8f661b3e3bedebb538867fad9e7b892ff0c3191f59994979a2a3dfa2",
+        "vulkan_submissions": 0
+      }
+    ]
   }
 }

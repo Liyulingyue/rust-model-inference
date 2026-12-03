@@ -7,11 +7,19 @@ use crate::ops::nn::{attention_on_cpu, rms_norm_rows, AttentionSpec, Linear};
 use crate::{ops, ComputePool, TensorSource};
 use std::sync::Arc;
 
+#[cfg(feature = "vulkan")]
+mod device;
+#[cfg(feature = "vulkan")]
+pub(super) use device::DeviceDecoder;
+
 const HEAD_DIM: usize = 128;
 const HEADS: usize = HIDDEN / HEAD_DIM;
 const EPS: f32 = 1e-6;
 const ROPE_BASE: f32 = 10_000.0;
 const EXPERTS: usize = 64;
+const DENSE_WIDTH: usize = 6848;
+const EXPERT_WIDTH: usize = 896;
+const SHARED_WIDTH: usize = 1792;
 
 struct Layer<'a> {
     q: Linear<'a>,
@@ -58,15 +66,15 @@ impl<'a> Decoder<'a> {
                     .map(Linear::with_weight_only)
             };
             let ff = if index == 0 {
-                FeedForward::Dense(mlp(&m, 6848)?)
+                FeedForward::Dense(mlp(&m, DENSE_WIDTH)?)
             } else {
                 FeedForward::Routed {
                     gate: linear(source, &format!("{m}.gate"), HIDDEN, EXPERTS, false)?
                         .with_weight_only(),
                     experts: (0..EXPERTS)
-                        .map(|i| mlp(&format!("{m}.experts.{i}"), 896))
+                        .map(|i| mlp(&format!("{m}.experts.{i}"), EXPERT_WIDTH))
                         .collect::<Result<_, _>>()?,
-                    shared: mlp(&format!("{m}.shared_experts"), 1792)?,
+                    shared: mlp(&format!("{m}.shared_experts"), SHARED_WIDTH)?,
                 }
             };
             layers.push(Layer {

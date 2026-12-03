@@ -300,34 +300,11 @@ impl Model {
 
     pub(crate) fn generate(&self, pixels: &[f32], max_tokens: usize) -> Result<String, String> {
         self.token_budget(Some(max_tokens))?;
-        let decoder = decoder::Decoder::load(self.source.as_ref())?;
-        let mut executor = decoder.executor(self.policy, self.ids.len(), Arc::clone(&self.pool))?;
-        if self.policy == ComputePolicy::Vulkan && !executor.uses_vulkan() {
-            return Err("Unlimited-SVG strict Vulkan did not obtain a projection executor".into());
-        }
-        if self.policy != ComputePolicy::Cpu {
-            let backend = if executor.uses_vulkan() {
-                "Vulkan"
-            } else {
-                "Cpu"
-            };
-            eprintln!(
-                "Unlimited-SVG decoder Q/K/V/O executor requested={:?} selected={backend}",
-                self.policy
-            );
-        }
         trace("usvg.pixels", None, &[IMAGE_SIDE, IMAGE_SIDE, 3], pixels);
         trace_ids("usvg.prompt", &self.ids);
-        let visual = Vision::load_at(self.source.as_ref(), IMAGE_SIDE)?.encode_with_sam_offload(
-            &self.pool,
-            pixels,
-            executor.uses_vulkan(),
-        )?;
-        if visual.len() != VISUAL_TOKENS * HIDDEN {
-            return Err("Unlimited-SVG visual embedding/token count mismatch".into());
-        }
+        let decoder = decoder::Decoder::load(self.source.as_ref())?;
+        let vision = Vision::load_at(self.source.as_ref(), IMAGE_SIDE)?;
         let mut hidden = vec![0.0; self.ids.len() * HIDDEN];
-        hidden[HIDDEN..HIDDEN + visual.len()].copy_from_slice(&visual);
         for (index, &token) in self.ids.iter().enumerate() {
             if token != IMAGE_TOKEN {
                 decoder
@@ -335,11 +312,84 @@ impl Model {
                     .embedding_lookup(token, &mut hidden[index * HIDDEN..(index + 1) * HIDDEN])?;
             }
         }
-        let generated = decoder.generate(&self.pool, &mut executor, hidden, max_tokens)?;
+        let generated = self.generate_tokens(&decoder, &vision, pixels, hidden, max_tokens)?;
         trace_ids("usvg.generated", &generated);
         self.tokenizer
             .decode(&generated, false)
             .map_err(|e| format!("Unlimited-SVG decode: {e}"))
+    }
+
+    fn generate_tokens(
+        &self,
+        decoder: &decoder::Decoder<'_>,
+        vision: &Vision<'_>,
+        pixels: &[f32],
+        mut hidden: Vec<f32>,
+        max_tokens: usize,
+    ) -> Result<Vec<u32>, String> {
+        #[cfg(feature = "vulkan")]
+        if !crate::ops::scalar_mode() {
+            if let Some(context) = self.policy.context().map_err(|e| e.to_string())? {
+                let trace_compute = std::env::var_os("RMI_COMPUTE_TRACE").is_some();
+                let mut started = std::time::Instant::now();
+                let mut counters = context.compute_stats();
+                let mut measure = |stage: &str| {
+                    if trace_compute {
+                        let current = context.compute_stats();
+                        eprintln!(
+                            "Unlimited-SVG Vulkan {stage} elapsed_ms={} {:?}",
+                            started.elapsed().as_millis(),
+                            current.since(counters),
+                        );
+                        counters = current;
+                        started = std::time::Instant::now();
+                    }
+                };
+                let session = self
+                    .policy
+                    .context_with(|| {
+                        let vision = crate::models::unlimited_ocr::vision::DeviceVision::new(
+                            vision, context,
+                        )
+                        .map_err(|e| format!("Unlimited-SVG Vulkan vision setup: {e}"))?;
+                        let decoder = decoder::DeviceDecoder::new(
+                            decoder,
+                            context,
+                            self.ids.len() + max_tokens - 1,
+                            self.ids.len(),
+                        )
+                        .map_err(|e| format!("Unlimited-SVG Vulkan decoder setup: {e}"))?;
+                        Ok((vision, decoder))
+                    })
+                    .map_err(|e| e.to_string())?;
+                if let Some((device_vision, device_decoder)) = session {
+                    measure("setup");
+                    let visual = device_vision
+                        .encode(pixels)
+                        .map_err(|e| format!("Unlimited-SVG Vulkan vision: {e}"))?;
+                    measure("vision");
+                    let generated = device_decoder
+                        .generate(decoder, &hidden, visual, max_tokens)
+                        .map_err(|e| format!("Unlimited-SVG Vulkan decoder: {e}"))?;
+                    measure("decoder");
+                    return Ok(generated);
+                }
+            }
+        }
+        self.policy.trace(
+            "unlimited-svg",
+            crate::compute::UsedBackend::Cpu,
+            self.ids.len(),
+        );
+        let _cpu = ComputePolicy::Cpu.enter_legacy_scope();
+        let visual = vision.encode(&self.pool, pixels)?;
+        if visual.len() != VISUAL_TOKENS * HIDDEN {
+            return Err("Unlimited-SVG visual embedding/token count mismatch".into());
+        }
+        hidden[HIDDEN..HIDDEN + visual.len()].copy_from_slice(&visual);
+        let mut executor =
+            decoder.executor(ComputePolicy::Cpu, self.ids.len(), Arc::clone(&self.pool))?;
+        decoder.generate(&self.pool, &mut executor, hidden, max_tokens)
     }
 }
 

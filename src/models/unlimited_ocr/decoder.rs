@@ -33,6 +33,11 @@ impl<'a> Mlp<'a> {
         }
     }
 
+    #[cfg(feature = "vulkan")]
+    pub(in crate::models) fn projections(&self) -> [&Linear<'a>; 3] {
+        [&self.gate, &self.up, &self.down]
+    }
+
     pub(in crate::models) fn forward(
         &self,
         pool: &ComputePool,

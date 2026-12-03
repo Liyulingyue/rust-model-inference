@@ -26,7 +26,7 @@ pub(crate) fn validate_options(options: &CliOptions) -> Result<(), String> {
     {
         return Err("Unlimited-SVG requires greedy decoding (--temp 0)".into());
     }
-    options.validate_compute_mode()?;
+    options.validate_compute_flags()?;
     options.compute_policy().check_build()
 }
 

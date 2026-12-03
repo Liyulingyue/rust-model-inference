@@ -12,7 +12,7 @@ The comparison requires the pixel checkpoint on both sides and records the numbe
 
 ## Coverage
 
-The expected matrix is original BF16 safetensors plus GGUF BF16, F16, F32, Q8_0, Q4_0, Q4_1, Q4_K, Q5_K and Q6_K, each on CPU/Auto/strict Vulkan through CLI and HTTP. Vulkan uses a hybrid execution path. The full matrix below covers decoder Q/K/V/O on the device. The later SAM feed-forward projection offload is documented with the same-host measurements. The official SVG recipe takes one global image and returns a complete document, so JEV, additional media, and SSE are outside that entry point. [Performance records](../../../docs/develop/UNLIMITED_SVG.md)
+The format and transport matrix is original BF16 safetensors plus GGUF BF16, F16, F32, Q8_0, Q4_0, Q4_1, Q4_K, Q5_K and Q6_K, each on CPU/Auto/strict Vulkan through CLI and HTTP. The December 2 matrix used hybrid Vulkan, first for decoder Q/K/V/O and then also for the SAM feed-forward projections. The current device-resident pipeline has real-weight coverage for original BF16 and GGUF Q8_0 on Apple M3 Max. The official SVG recipe takes one global image and returns a complete document, so JEV, additional media, and SSE are outside that entry point. [Performance records](../../../docs/develop/UNLIMITED_SVG.md)
 
 ## Observed on 2026-12-01
 
@@ -139,3 +139,16 @@ The December 3, 2026 (Asia/Shanghai) runs used MoltenVK 1.4.2, eight threads and
 Both runs matched the prompt IDs and normalized pixels exactly. Both matched their respective reference SVG bytes, with render RMSE 0 and foreground IoU 1.0. The BF16 CLI executed 192 fused SAM batches, 24 decoder prefill projections and 3,312 single-token decoder projections on Vulkan. The Q8_0 HTTP request executed 192 fused SAM batches and 24 decoder prefill projections on Vulkan. The valid request returned 200 in 721.21 s with checkpoint tracing enabled. Invalid base64 and a zero token budget each returned 400.
 
 The partial-final-batch SAM device test and two shared grouped linear tests passed on MoltenVK. The six Python converter and comparator tests passed. After merging upstream, both model entry points remained in CLI help and the Tessera-only preview option rejected Unlimited-SVG. [Performance measurements](../../../docs/develop/UNLIMITED_SVG.md)
+
+## Device-resident Vulkan validation on Apple M3 Max
+
+The December 4, 2026 (Asia/Shanghai) runs used MoltenVK 1.4.2, `release-fast`, eight threads, the same `shapes` raster and the same-weight PyTorch references. Each case matched the prompt IDs and normalized pixels exactly. Both generated the full 138-token reference sequence and identical SVG bytes. The SVG render had RGB RMSE 0 and foreground IoU 1.0.
+
+| Stored weights | Mode and entry | Relative RMSE, SAM / projection / max logit | Max absolute logit error | Matched contexts |
+| --- | --- | ---: | ---: | ---: |
+| Original BF16 | Strict Vulkan CLI | 2.23e-5 / 6.32e-5 / 4.85e-5 | 1.15e-3 | 16 |
+| GGUF Q8_0 | Auto HTTP | 2.22e-5 / 6.28e-5 / 8.98e-5 | 1.89e-3 | 16 |
+
+The Q8_0 HTTP request returned 200 in 186.16 s with parity tracing enabled. Invalid base64 and a zero token budget each returned 400. The full-weight matrix for the device-resident path is limited to these two cases. [Performance measurements](../../../docs/develop/UNLIMITED_SVG.md)
+
+Seven Vulkan device tests passed on MoltenVK. They cover attention with partial tiles, window and convolution layouts, softmax routing and greedy selection, BF16/F16/Q8_0 selected experts, and the shared linear and Qwen3.5 MoE recorders. The focused host library run passed 22 tests, the SVG and OCR CLI runs passed four, and the converter and comparison suite passed six. Strict CLI execution with a missing ICD reported that no driver was available. The shader manifest, SPIR-V validation and reproducible compilation passed with the Ubuntu 26.04 CI toolchain.

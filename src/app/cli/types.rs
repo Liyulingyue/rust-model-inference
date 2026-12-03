@@ -241,11 +241,16 @@ impl CliOptions {
         })
     }
 
-    pub fn validate_compute_mode(&self) -> Result<(), String> {
-        use crate::compute::ComputePolicy;
+    pub(crate) fn validate_compute_flags(&self) -> Result<(), String> {
         if self.gpu && self.compute.is_some() {
             return Err("--gpu and --compute cannot be combined".into());
         }
+        Ok(())
+    }
+
+    pub fn validate_compute_mode(&self) -> Result<(), String> {
+        use crate::compute::ComputePolicy;
+        self.validate_compute_flags()?;
         if self.compute_policy() == ComputePolicy::Vulkan {
             // `--tts` is decided per model: some archs (Audio8) put the
             // whole graph on the device, so the frontend reports the path

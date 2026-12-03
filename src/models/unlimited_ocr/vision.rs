@@ -1,15 +1,16 @@
 #[cfg(feature = "parity-trace")]
 use super::trace;
 use super::{linear, vector, HIDDEN};
-use crate::compute::{linear::LinearExecutor, ComputePolicy};
 use crate::ops::kernel::{QuantizedTensor, Weight};
 use crate::ops::nn::{layer_norm_rows, load_float_values, Linear};
 use crate::{ComputePool, GGMLType, TensorSource};
 use rayon::prelude::*;
 use std::path::Path;
-use std::sync::Arc;
 
-const SAM_FFN_BATCH_ROWS: usize = 1024;
+#[cfg(feature = "vulkan")]
+mod device;
+#[cfg(feature = "vulkan")]
+pub(in crate::models) use device::DeviceVision;
 
 pub(super) fn preprocess(path: &Path) -> Result<Vec<f32>, String> {
     let image = image::open(path).map_err(|e| format!("Read OCR page {}: {e}", path.display()))?;
@@ -362,45 +363,6 @@ impl<'a> Vision<'a> {
     }
 
     pub fn encode(&self, pool: &ComputePool, pixels: &[f32]) -> Result<Vec<f32>, String> {
-        self.encode_inner(pool, pixels, None)
-    }
-
-    pub(in crate::models) fn encode_with_sam_offload(
-        &self,
-        pool: &Arc<ComputePool>,
-        pixels: &[f32],
-        use_vulkan: bool,
-    ) -> Result<Vec<f32>, String> {
-        if use_vulkan {
-            let bindings = self
-                .sam
-                .iter()
-                .flat_map(|block| [block.up.binding(), block.down.binding()])
-                .collect();
-            let mut executor = LinearExecutor::new(
-                ComputePolicy::Auto,
-                bindings,
-                SAM_FFN_BATCH_ROWS,
-                Arc::clone(pool),
-            )
-            .map_err(|error| format!("SAM feed-forward executor: {error}"))?;
-            if executor.uses_vulkan() {
-                return self.encode_inner(pool, pixels, Some(&mut executor));
-            }
-        }
-        let _cpu = ComputePolicy::Cpu.enter_legacy_scope();
-        self.encode(pool, pixels)
-    }
-
-    fn encode_inner<'m>(
-        &'m self,
-        pool: &ComputePool,
-        pixels: &[f32],
-        mut sam_ffn: Option<&mut LinearExecutor<'m, 'a>>,
-    ) -> Result<Vec<f32>, String> {
-        let mut cpu_scope = sam_ffn
-            .is_some()
-            .then(|| ComputePolicy::Cpu.enter_legacy_scope());
         let (mut x, side) = self.patch.forward(pool, pixels, self.pixel_side)?;
         debug_assert_eq!(side * 16, self.pixel_side);
         for (v, p) in x.iter_mut().zip(&self.sam_pos) {
@@ -447,18 +409,11 @@ impl<'a> Vision<'a> {
                 *v += a;
             }
             let norm = b.n2.forward(&x)?;
-            if let Some(executor) = sam_ffn.as_deref_mut() {
-                // The explicit executor needs to run outside the legacy CPU scope.
-                drop(cpu_scope.take());
-                add_device_sam_ffn(&b.up, &b.down, executor, &norm, &mut x)?;
-                cpu_scope = Some(ComputePolicy::Cpu.enter_legacy_scope());
-            } else {
-                let mut up = b.up.forward_verified(pool, &norm, sam_tokens)?;
-                crate::ops::gelu_erf_inplace(&mut up);
-                let down = b.down.forward_verified(pool, &up, sam_tokens)?;
-                for (v, d) in x.iter_mut().zip(down) {
-                    *v += d;
-                }
+            let mut up = b.up.forward_verified(pool, &norm, sam_tokens)?;
+            crate::ops::gelu_erf_inplace(&mut up);
+            let down = b.down.forward_verified(pool, &up, sam_tokens)?;
+            for (v, d) in x.iter_mut().zip(down) {
+                *v += d;
             }
             self.trace("sam_layer", Some(i), &[side, side, 768], &x);
         }
@@ -524,50 +479,6 @@ impl<'a> Vision<'a> {
         self.trace("visual", None, &[length, HIDDEN], &result);
         Ok(result)
     }
-}
-
-fn add_device_sam_ffn<'a>(
-    up: &Linear<'a>,
-    down: &Linear<'a>,
-    executor: &mut LinearExecutor<'_, 'a>,
-    input: &[f32],
-    residual: &mut [f32],
-) -> Result<(), String> {
-    let width = up.n_in();
-    // The full 128 by 128 grid would need 192 MiB for the expanded activation.
-    let chunk = executor.max_rows() * width;
-    #[cfg(feature = "vulkan")]
-    let mut device_output = Vec::new();
-    for (input, residual) in input.chunks(chunk).zip(residual.chunks_mut(chunk)) {
-        let rows = input.len() / width;
-        #[cfg(feature = "vulkan")]
-        if let Some(bias) = up.bias().filter(|_| executor.uses_vulkan()) {
-            let id_for = |linear: &Linear<'a>| {
-                executor
-                    .id_for(linear.binding().weight)
-                    .map_err(|e| e.to_string())
-            };
-            let ids = [id_for(up)?, id_for(down)?];
-            device_output.resize(residual.len(), 0.0);
-            if executor
-                .try_run_gelu_ffn(ids, input, rows, bias, &mut device_output)
-                .map_err(|e| e.to_string())?
-            {
-                if let Some(bias) = down.bias() {
-                    for row in device_output.chunks_exact_mut(down.n_out()) {
-                        crate::ops::vec_add_into(bias, row);
-                    }
-                }
-                crate::ops::vec_add_into(&device_output, residual);
-                continue;
-            }
-        }
-        let [mut expanded] = Linear::forward_group([up], executor, input, rows)?;
-        crate::ops::gelu_erf_inplace(&mut expanded);
-        let [projected] = Linear::forward_group([down], executor, &expanded, rows)?;
-        crate::ops::vec_add_into(&projected, residual);
-    }
-    Ok(())
 }
 
 fn resize_rel_pos(values: Vec<f32>, target: usize) -> Vec<f32> {
@@ -788,68 +699,6 @@ mod tests {
         assert_eq!(out[4], 730.5);
         assert_eq!(out[8], 84.5);
         assert!(conv.forward(&ComputePool::new(1), &[], 2).is_err());
-    }
-
-    #[cfg(feature = "vulkan")]
-    #[test]
-    #[ignore = "requires a Vulkan device"]
-    fn sam_device_ffn_preserves_bias_and_the_final_partial_batch() {
-        let f32_bytes = |values: &[f32]| {
-            values
-                .iter()
-                .flat_map(|value| value.to_le_bytes())
-                .collect::<Vec<_>>()
-        };
-        let up_bytes = f32_bytes(&[1., 0., 0., 1., 1., 1., -1., 1.]);
-        let down_bytes = f32_bytes(&[1., 0., -0.5, 0.75, 0., 1., 0.5, -0.25]);
-        let up_bias = [0.5, -0.25, 0.125, -0.5];
-        let up = Linear::from_weight(
-            Weight::from_quantized(QuantizedTensor::from_bytes(&up_bytes, GGMLType::F32, 2, 4)),
-            Some(up_bias.to_vec()),
-        )
-        .unwrap();
-        let down = Linear::from_weight(
-            Weight::from_quantized(QuantizedTensor::from_bytes(
-                &down_bytes,
-                GGMLType::F32,
-                4,
-                2,
-            )),
-            Some(vec![0.25, -0.125]),
-        )
-        .unwrap();
-        let mut executor = LinearExecutor::new(
-            ComputePolicy::Vulkan,
-            vec![up.binding(), down.binding()],
-            2,
-            Arc::new(ComputePool::new(1)),
-        )
-        .unwrap();
-        let context = executor.vulkan_context().unwrap();
-        let before = context.compute_stats();
-        let input = [1., -1., 0., 2., -1., 0.];
-        let mut residual = [2., -1., 2., -1., 2., -1.];
-        add_device_sam_ffn(&up, &down, &mut executor, &input, &mut residual).unwrap();
-        let stats = context.compute_stats().since(before);
-        assert_eq!(stats.submissions - stats.transfer_submissions, 2);
-        assert_eq!(
-            stats.host_write_bytes,
-            (std::mem::size_of_val(&input) + 2 * std::mem::size_of_val(&up_bias)) as u64
-        );
-        assert_eq!(
-            stats.host_read_bytes,
-            std::mem::size_of_val(&residual) as u64
-        );
-        for (actual, expected) in residual.into_iter().zip([
-            3.603_787_4,
-            -1.218_822_5,
-            2.600_916,
-            1.249_606_3,
-            2.438_499,
-            -1.395_225_5,
-        ]) {
-            assert!((actual - expected).abs() < 5e-6, "{actual} vs {expected}");
-        }
     }
 
     #[test]

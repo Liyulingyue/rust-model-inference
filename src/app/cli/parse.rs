@@ -791,9 +791,7 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
     if options.system_one_request.is_some() {
         apply_mode_flags(Mode::SystemOne, args, &parsed_flags)?;
     }
-    if options.gpu && options.compute.is_some() {
-        return Err("--gpu and --compute cannot be combined".into());
-    }
+    options.validate_compute_flags()?;
     if options.timestral_request.is_some() && args.iter().any(|arg| arg == "--serve") {
         return Err("--timestral-request is a CLI forecast mode; --serve is unsupported".into());
     }

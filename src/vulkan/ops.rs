@@ -906,7 +906,7 @@ impl GpuMatmulSpec {
             GpuMatmulMode::Prepared
         }))
     }
-    fn validate(self) -> Result<(), VulkanError> {
+    pub(super) fn validate(self) -> Result<(), VulkanError> {
         match (self.format, self.mode) {
             (_, GpuMatmulMode::Prepared)
             | (
@@ -1816,7 +1816,6 @@ pub(crate) struct BatchedLinearRuntime {
     weights: HashMap<WeightCacheKey, (GpuBuffer, OperatorBindings)>,
     grouped_weights: HashMap<Vec<WeightCacheKey>, OperatorBindings>,
     weight_capacity: usize,
-    bias_gelu_pipeline: Option<usize>,
     #[cfg(test)]
     pub(crate) begin_commands:
         fn(&'static VulkanContext) -> Result<TokenCommands<'static>, VulkanError>,
@@ -1900,7 +1899,6 @@ impl BatchedLinearRuntime {
             weights: HashMap::new(),
             grouped_weights: HashMap::new(),
             weight_capacity: descriptor_capacity.saturating_sub(1),
-            bias_gelu_pipeline: None,
             #[cfg(test)]
             begin_commands: TokenCommands::begin,
         })
@@ -2374,98 +2372,6 @@ impl BatchedLinearRuntime {
             rows,
             n_in,
         )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn gelu_ffn_rows(
-        &mut self,
-        up: (&[u8], GpuMatmulSpec, usize),
-        down: (&[u8], GpuMatmulSpec, usize),
-        input: &[f32],
-        rows: usize,
-        up_bias: &[f32],
-        output: &mut [f32],
-    ) -> Result<(), VulkanError> {
-        let (up_weight, up_spec, n_in) = up;
-        let (down_weight, down_spec, n_out) = down;
-        let hidden = up_bias.len();
-        let expanded_len = rows.checked_mul(hidden).ok_or(VulkanError::OutOfMemory)?;
-        if !up_spec.uses_f32_input() || !down_spec.uses_f32_input() {
-            return Err(VulkanError::UnsupportedShape(
-                "GELU FFN requires F32 projection activations".into(),
-            ));
-        }
-        self.validate(
-            up_weight,
-            up_spec,
-            input.len(),
-            rows,
-            n_in,
-            hidden,
-            expanded_len,
-        )?;
-        self.validate(
-            down_weight,
-            down_spec,
-            expanded_len,
-            rows,
-            hidden,
-            n_out,
-            output.len(),
-        )?;
-        let expanded = self.layout.output_slot(0)?;
-        let projected = self.layout.output_slot(1)?;
-        let bias = self.layout.output_slot(2)?;
-        let push = [
-            self.ops
-                .f32_word(expanded, expanded_len, "GELU FFN activation")?,
-            self.ops.f32_word(bias, hidden, "GELU FFN bias")?,
-            as_u32(hidden, "GELU FFN width")?,
-        ];
-        let context = self.ops.context;
-        let dispatch = row_dispatch(hidden.div_ceil(64), rows, &context.limits)?;
-        let pipeline = match self.bias_gelu_pipeline {
-            Some(pipeline) => pipeline,
-            None => {
-                let pipeline = self
-                    .ops
-                    .add_shader(include_bytes!("../../shaders/bin/bias_gelu.spv"))?;
-                self.bias_gelu_pipeline = Some(pipeline);
-                pipeline
-            }
-        };
-        let (up_key, _) = self.ensure_weight(up_weight, up_spec, n_in, hidden)?;
-        let (down_key, _) = self.ensure_weight(down_weight, down_spec, hidden, n_out)?;
-        self.write_input(input)?;
-        self.ops.write_f32(bias, up_bias)?;
-        #[cfg(test)]
-        let commands = (self.begin_commands)(context)?;
-        #[cfg(not(test))]
-        let commands = TokenCommands::begin(context)?;
-        self.record_projection(
-            &commands,
-            self.weights[&up_key].1,
-            up_spec,
-            self.layout.input,
-            expanded,
-            rows,
-            n_in,
-            hidden,
-        )?;
-        self.ops
-            .record_custom(&commands, pipeline, None, &push, dispatch)?;
-        self.record_projection(
-            &commands,
-            self.weights[&down_key].1,
-            down_spec,
-            expanded,
-            projected,
-            rows,
-            hidden,
-            n_out,
-        )?;
-        commands.submit_and_wait()?;
-        self.ops.read_f32_into(projected, output)
     }
 
     /// Write the input activation to the shared input region. Must be called
@@ -4597,6 +4503,44 @@ impl<'a> Qwen3Ops<'a> {
         Ok(())
     }
 
+    /// Move an activation between arenas while the command buffer is recording.
+    pub(crate) fn record_copy_from(
+        &self,
+        commands: &TokenCommands<'_>,
+        source: &Self,
+        input: ArenaRegion,
+        output: ArenaRegion,
+    ) -> Result<(), VulkanError> {
+        if !std::ptr::eq(self.context, source.context)
+            || !std::ptr::eq(self.context, commands.context)
+            || input.size == 0
+            || input.size % 4 != 0
+        {
+            return Err(VulkanError::UnsupportedShape("invalid arena copy".into()));
+        }
+        source.byte_word(input, input.size, "arena copy source")?;
+        self.byte_word(output, input.size, "arena copy target")?;
+        if self.arena.buffer == source.arena.buffer
+            && input.offset < output.offset + input.size
+            && output.offset < input.end()
+        {
+            return Err(VulkanError::UnsupportedShape(
+                "overlapping arena copy".into(),
+            ));
+        }
+        unsafe {
+            self.context.record_buffer_copy(
+                commands.command,
+                source.arena,
+                self.arena,
+                input.offset as u64,
+                output.offset as u64,
+                input.size as u64,
+            );
+        }
+        Ok(())
+    }
+
     pub(crate) fn read_f32(
         &self,
         region: ArenaRegion,
@@ -5018,23 +4962,23 @@ impl<'a> Qwen3Ops<'a> {
         )? {
             return Ok(());
         }
-        let format = bindings.weight_format(outputs.len())?;
         if bindings.weight_mode == GpuMatmulMode::WeightOnly {
-            let (push, dispatch) = matmul_rows_push(
-                self.arena.size as usize,
-                &self.context.limits,
+            return self.record_weight_matmul_ordinary_rows(
+                commands,
                 bindings,
                 input,
+                q8,
                 q8_scales,
-                None,
+                q4_1_input_sums,
+                q8k,
+                q8k_scales,
                 outputs,
                 n_in,
                 token_rows,
                 input_stride,
-            )?;
-            self.record_linear_dispatch(commands, WEIGHT_ONLY_MATMUL, bindings, &push, dispatch);
-            return Ok(());
+            );
         }
+        let format = bindings.weight_format(outputs.len())?;
         // The Q8_0 kernel is the tiled one for a multi-row forward: the
         // tiled kernel shares the weight across the rows of a tile, and the
         // per-row kernel reads it once per row.
@@ -5139,7 +5083,9 @@ impl<'a> Qwen3Ops<'a> {
         selection: Option<ExpertSelection>,
     ) -> Result<(), VulkanError> {
         let format = bindings.weight_format(outputs.len())?;
+        let weight_only = bindings.weight_mode == GpuMatmulMode::WeightOnly;
         let (activation, scales, quantize) = match format {
+            _ if weight_only => (input, q8_scales, None),
             GpuWeightFormat::F16
             | GpuWeightFormat::BF16
             | GpuWeightFormat::F32
@@ -5188,7 +5134,7 @@ impl<'a> Qwen3Ops<'a> {
                 (q8, q8_scales, Some((QUANTIZE, push, dispatch)))
             }
         };
-        let (mut push, dispatch) = matmul_rows_push(
+        let (mut push, mut dispatch) = matmul_rows_push(
             self.arena.size as usize,
             &self.context.limits,
             bindings,
@@ -5201,18 +5147,19 @@ impl<'a> Qwen3Ops<'a> {
             input_stride,
         )?;
         if let Some(selection) = selection {
-            // The formats whose kernels read the selected expert id from
-            // the arena: the Q8_0 group, the two 5-bit block formats, the
-            // two K-quant block formats and the F32 kernel.
-            if !matches!(
-                format,
-                GpuWeightFormat::Q8_0
-                    | GpuWeightFormat::Q5_0
-                    | GpuWeightFormat::Q5_1
-                    | GpuWeightFormat::Q4_K
-                    | GpuWeightFormat::Q6_K
-                    | GpuWeightFormat::F32
-            ) || selection.count == 0
+            if (!weight_only
+                && !matches!(
+                    format,
+                    GpuWeightFormat::Q8_0
+                        | GpuWeightFormat::Q5_0
+                        | GpuWeightFormat::Q5_1
+                        | GpuWeightFormat::Q4_K
+                        | GpuWeightFormat::Q6_K
+                        | GpuWeightFormat::F32
+                        | GpuWeightFormat::F16
+                        | GpuWeightFormat::BF16
+                ))
+                || selection.count == 0
                 || selection.used == 0
                 || selection.used > selection.count
                 || selection.slot >= selection.used
@@ -5231,6 +5178,11 @@ impl<'a> Qwen3Ops<'a> {
             )?;
             push[24] = as_u32(selection.used, "selected experts")?;
             push[25] = as_u32(selection.slot, "expert slot")?;
+            if weight_only || format == GpuWeightFormat::BF16 {
+                // Adjacent tokens can select different matrices.
+                dispatch[2] =
+                    matmul_dispatch(1, token_rows, outputs.len(), &self.context.limits)?[2];
+            }
             let (elements, bytes, _) = format.layout();
             for (slot, &(_, n_out, _)) in outputs.iter().enumerate() {
                 let span = (n_in / elements)
@@ -5248,7 +5200,9 @@ impl<'a> Qwen3Ops<'a> {
         }
         // The transposed kernel reads the transposed layout, so the layout
         // of the binding -- not a global flag -- decides which kernel runs.
-        let pipeline = if format == GpuWeightFormat::Q8_0
+        let pipeline = if weight_only {
+            WEIGHT_ONLY_MATMUL
+        } else if format == GpuWeightFormat::Q8_0
             && bindings.weight_layout == GpuWeightLayout::Transposed
         {
             Q8_MATMUL_TRANSPOSED
@@ -8126,7 +8080,12 @@ impl<'a> Qwen3Ops<'a> {
         )
     }
 
-    fn f32_word(&self, region: ArenaRegion, count: usize, label: &str) -> Result<u32, VulkanError> {
+    pub(crate) fn f32_word(
+        &self,
+        region: ArenaRegion,
+        count: usize,
+        label: &str,
+    ) -> Result<u32, VulkanError> {
         self.byte_word(region, f32_bytes(count)?, label)
     }
 

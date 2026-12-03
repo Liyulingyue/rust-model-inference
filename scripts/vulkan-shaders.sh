@@ -69,6 +69,12 @@ shader_names=(
     float_matmul_small
     attention_online
     attention_online_wide
+    vision_attention_online
+    vision_relative_bias
+    usvg_vision_layout
+    usvg_vision_norm
+    usvg_moe_route
+    usvg_argmax
     conv3d_tiled
     sensenova_mhc
     conv1d_tiled
