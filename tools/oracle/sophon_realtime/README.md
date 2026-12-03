@@ -62,6 +62,8 @@ The matching Q8_0 audio and Thinker replay uses `--precision q8_0` and `--kv f32
 
 For an image and a clip in one prompt, supply both `--vision-result` and `--audio-result`. Capture the 32 vision checkpoints and pass those trace records to the vision oracle. Pass the full trace to the audio and Thinker oracles. The combined reference applies M-RoPE and DeepStack at the image slots and advances audio along text positions.
 
+To capture predictions from the resident Vulkan Thinker, select `qwen3.resident_logits` explicitly in `RMI_PARITY_FILTER` with `prompt_ids,generated_ids` and any needed media checkpoints. This records one raw logit row at the end of prefill and one after each decode, including the prediction that stops on EOS. Use `result_output` for the CPU token-major trace. Pass the trace and the two media oracle results to the Thinker oracle with `--steps` set to the number of prediction rows.
+
 For the F32-KV image entrypoint comparison, trace the CLI with `--image red.png --compute cpu --kv-cache f32 --max-context 256 --prefill-batch-size 64 --max-tokens 3 --temperature 0 --threads 4`. Use the same prompt and pass `--kv f32 --activation weight-only --precision q4_0 --steps 3 --threads 4` to the oracle. [CLI and HTTP results](entrypoint-results.json)
 
 ## Independent F32 vision oracle

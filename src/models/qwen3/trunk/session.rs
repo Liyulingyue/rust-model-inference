@@ -21,6 +21,9 @@ use crate::vulkan::qwen3::Qwen3VulkanSession;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "vulkan")]
+pub(super) const RESIDENT_LOGITS_TRACE: &str = "qwen3.resident_logits";
+
 /// Qwen3 GPU 路径的**档位声明**。
 ///
 /// Qwen3 的 CPU 参考用 F64 累加器（`sum_sq_f32_reference_order`），对齐档的
@@ -1057,6 +1060,15 @@ impl<'model> Qwen3Session<'model> {
             std::collections::HashMap::new();
 
         while generated_tokens.len() < options.max_new_tokens {
+            #[cfg(all(feature = "parity-trace", feature = "vulkan"))]
+            if self.gpu.is_some() && parity_trace::enabled(RESIDENT_LOGITS_TRACE) {
+                parity_trace::report(parity_trace::checkpoint(
+                    RESIDENT_LOGITS_TRACE,
+                    None,
+                    &[_config.vocab],
+                    &self.scratch.logits,
+                ));
+            }
             if repetition_penalty != 1.0 && !token_counts.is_empty() {
                 crate::ops::sampling::apply_repetition_penalty(
                     &mut self.scratch.logits,
@@ -1095,19 +1107,7 @@ impl<'model> Qwen3Session<'model> {
             };
 
             self.prefill(&decode_input, 1, true)?;
-            #[cfg(all(feature = "parity-trace", feature = "vulkan"))]
-            let used_vulkan = self.gpu.is_some();
             decode_duration += eval_started.elapsed();
-
-            #[cfg(all(feature = "parity-trace", feature = "vulkan"))]
-            if used_vulkan {
-                parity_trace::report(parity_trace::checkpoint(
-                    "result_output",
-                    None,
-                    &[_config.vocab],
-                    &self.scratch.logits,
-                ));
-            }
         }
 
         #[cfg(feature = "parity-trace")]

@@ -1,5 +1,7 @@
 use super::config::Qwen3Rope;
 use super::forward::{forward_moe_token, Qwen3Input};
+#[cfg(feature = "vulkan")]
+use super::session::RESIDENT_LOGITS_TRACE;
 use super::session::{
     validate_model_kv, validate_model_kv_range, validate_model_logits, Qwen3Session,
 };
@@ -202,6 +204,10 @@ impl Qwen3Session<'_> {
         let trace_each_token = std::env::var_os("RMI_PARITY_TRACE").is_some();
         #[cfg(not(feature = "parity-trace"))]
         let trace_each_token = false;
+        #[cfg(feature = "vulkan")]
+        let trace_resident_logits = trace_each_token
+            && std::env::var("RMI_PARITY_FILTER")
+                .is_ok_and(|filter| filter.split(',').any(|name| name == RESIDENT_LOGITS_TRACE));
         let chunk_size = batch_size;
         #[cfg(feature = "vulkan")]
         let chunk_size = if self.gpu.is_some() {
@@ -239,8 +245,7 @@ impl Qwen3Session<'_> {
         let started = Instant::now();
         for range in prefill_chunks(input.token_ids.len(), chunk_size) {
             let base = self.kv_state.seq_len;
-            let project_logits =
-                need_logits && (trace_each_token || range.end == input.token_ids.len());
+            let project_last_logits = need_logits && range.end == input.token_ids.len();
             #[cfg(feature = "vulkan")]
             if let Some(gpu) = &mut self.gpu {
                 let rows = range.len();
@@ -257,8 +262,10 @@ impl Qwen3Session<'_> {
                     }
                 }
                 let result = (|| -> Result<(), String> {
-                    if trace_each_token {
-                        return Err("Qwen3 Vulkan prefill requires no active parity trace".into());
+                    if trace_each_token && !trace_resident_logits {
+                        return Err(format!(
+                            "Qwen3 Vulkan prefill supports only {RESIDENT_LOGITS_TRACE}; select it explicitly in RMI_PARITY_FILTER"
+                        ));
                     }
                     gpu.reserve_rows(self.model, max_rows)
                         .map_err(|error| error.to_string())?;
@@ -290,7 +297,7 @@ impl Qwen3Session<'_> {
                                 deepstack: deepstack.as_deref(),
                             },
                             rows,
-                            project_logits,
+                            project_last_logits,
                         )
                         .map_err(|error| error.to_string())?;
                     crate::vulkan::qwen3::commit_shadow_kv_chunk(
@@ -300,7 +307,7 @@ impl Qwen3Session<'_> {
                         result.k_delta,
                         result.v_delta,
                     )?;
-                    if project_logits {
+                    if project_last_logits {
                         self.scratch.logits.copy_from_slice(result.logits);
                     }
                     gpu.commit_token();
@@ -333,6 +340,7 @@ impl Qwen3Session<'_> {
                     }
                 }
             }
+            let project_logits = project_last_logits || (need_logits && trace_each_token);
             if let Err(error) = self
                 .forward_cpu_chunk(input, range.clone(), project_logits)
                 .and_then(|()| self.validate_cpu_chunk(base, range.len(), project_logits))

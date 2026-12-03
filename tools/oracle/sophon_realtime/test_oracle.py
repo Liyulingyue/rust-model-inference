@@ -11,6 +11,16 @@ from tools.oracle.sophon_realtime import oracle
 
 
 class MetricsTests(unittest.TestCase):
+    def test_logit_checkpoints_reject_mixed_backend_rows(self):
+        prompt = [{"name": "result_output", "row": row} for row in range(3)]
+        cpu = [*prompt, {"name": "result_output", "row": 3}]
+        resident = [{"name": "qwen3.resident_logits", "step": step} for step in range(2)]
+        self.assertEqual(oracle.logit_checkpoints(cpu, 3, 2), cpu[-2:])
+        self.assertEqual(oracle.logit_checkpoints(resident, 3, 2), resident)
+        for trace in (resident[1:], resident + cpu):
+            with self.subTest(trace=trace), self.assertRaisesRegex(ValueError, "resident Vulkan"):
+                oracle.logit_checkpoints(trace, 3, 2)
+
     def test_empty_trace_cannot_run_uncompared(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "trace.jsonl"

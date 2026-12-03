@@ -284,6 +284,22 @@ def full_prefix_logits(model, head, prompt_ids, teacher, steps, activation=None,
     return logits, time.perf_counter() - started
 
 
+def logit_checkpoints(trace, prompt_count, steps):
+    resident = [row for row in trace if row["name"] == "qwen3.resident_logits"]
+    cpu = [row for row in trace if row["name"] == "result_output"]
+    if resident:
+        if cpu or len(resident) != steps:
+            raise ValueError("expected one resident Vulkan logit row per prediction and no CPU rows")
+        return resident
+    # Token-major CPU traces include earlier prompt rows.
+    start = prompt_count - 1
+    if len(cpu) >= start + steps:
+        return cpu[start:start + steps]
+    if len(cpu) != steps:
+        raise ValueError("unexpected result_output checkpoint count")
+    return cpu
+
+
 def run(args):
     if args.steps < 1 or args.threads < 1:
         raise ValueError("steps and threads must be positive")
@@ -357,7 +373,7 @@ def run(args):
         index = ids.index(audio.token_id)
         ids[index:index + 1] = [audio.token_id] * audio.projected.shape[0]
     teacher = next((r["token_ids"] for r in trace if r["name"] == "generated_ids"), [])
-    checkpoints = [r for r in trace if r["name"] == "result_output"]
+    checkpoints = []
     if trace:
         rust_ids = next(record["token_ids"] for record in trace if record["name"] == "prompt_ids")
         if rust_ids != ids:
@@ -370,12 +386,7 @@ def run(args):
                 raise ValueError("Rust and official video rotary positions differ")
         if len(teacher) < args.steps - 1:
             raise ValueError("Rust trace has insufficient context for the requested prediction rows")
-        # Some CPU traces log every prefill row, so decoding starts at the last prompt row.
-        start = len(ids) - 1
-        if len(checkpoints) >= start + args.steps:
-            checkpoints = checkpoints[start:start + args.steps]
-        elif len(checkpoints) != args.steps:
-            raise ValueError("unexpected result_output checkpoint count")
+        checkpoints = logit_checkpoints(trace, len(ids), args.steps)
 
     args.output.mkdir(parents=True, exist_ok=False)
     reader = gguf.GGUFReader(str(args.gguf))
