@@ -1,9 +1,979 @@
-//! ARM NEON dot-product kernels for IQ4_NL, Q4_K, Q5_K and Q6_K × Q8_K.
+//! ARM NEON dot-product kernels for the IQ types and for Q4_K, Q5_K and
+//! Q6_K × Q8_K.
 
 #![cfg(target_arch = "aarch64")]
 
 use crate::ops::f16_to_f32;
 use crate::ops::quant::{BlockQ8K, BLOCK_Q4K_SIZE, BLOCK_Q5K_SIZE, BLOCK_Q6K_SIZE, KVALUES_IQ4NL};
+
+/// The IQ2_XXS dot product × Q8_K, aarch64 NEON.
+///
+/// A transcription of llama.cpp `b96806d9`'s `ggml_vec_dot_iq2_xxs_q8_K`
+/// (`ggml-cpu/arch/arm/quants.c`): the same integer products and the same
+/// float accumulation order, so the result matches llama.cpp bit for bit on
+/// this architecture.
+///
+/// The super-block is 66 bytes: an f16 `d` and 64 bytes of packed indices,
+/// sign indices and scales. Each sixteen-byte group covers 64 values: eight
+/// of its bytes are codebook indices, each selecting eight values, four
+/// more hold the sign indices, and the top nibble of two of them holds the
+/// scale of a 32-value half.
+///
+/// The order of the float operations is the one that makes the bit-exact
+/// comparison possible, and it is not the order the scalar kernel uses:
+///
+/// ```text
+/// sumf1 += dot(group 0) * (0.5f + scale0)
+/// sumf2 += dot(group 1) * (0.5f + scale1)
+/// sumf  += d * (sumf1 + sumf2)
+/// result  = 0.25f * sumf
+/// ```
+///
+/// The scalar kernel accumulates the same products as integers and scales
+/// once at the end (`d * bsum * 0.125`), so the two agree to a few ULP but
+/// not bit for bit.
+#[target_feature(enable = "neon,dotprod")]
+pub(crate) unsafe fn vec_dot_iq2_xxs_q8k_neon(iq2xxs_data: &[u8], q8k: &[BlockQ8K]) -> f32 {
+    use std::arch::aarch64::*;
+
+    let grid = &crate::ops::quant::iq_tables::IQ2XXS_GRID;
+    let signs = &crate::ops::quant::iq_tables::KEVEN_SIGNS_Q2XS;
+    let mut sumf = 0.0f32;
+    for (i, q8_block) in q8k.iter().enumerate() {
+        let boff = i * crate::ops::quant::BLOCK_IQ2_XXS_SIZE;
+        if boff + crate::ops::quant::BLOCK_IQ2_XXS_SIZE > iq2xxs_data.len() {
+            break;
+        }
+        let d = f16_to_f32(u16::from_le_bytes([
+            iq2xxs_data[boff],
+            iq2xxs_data[boff + 1],
+        ])) * q8_block.d;
+        let mut q2 = &iq2xxs_data[boff + 2..boff + 2 + 64];
+        let mut q8 = q8_block.qs.as_ptr();
+        let mut sumf1 = 0.0f32;
+        let mut sumf2 = 0.0f32;
+        // Eight 32-value groups per super-block, two at a time.
+        for _ in 0..4 {
+            let q8b0 = vld1q_s8(q8);
+            let q8b1 = vld1q_s8(q8.add(16));
+            let q8b2 = vld1q_s8(q8.add(32));
+            let q8b3 = vld1q_s8(q8.add(48));
+            q8 = q8.add(64);
+
+            // The sixteen bytes of indices are four auxiliary words; the
+            // codebook indices are their low bytes, and the sign indices and
+            // the two scales come from the second and fourth word.
+            let aux0 = u32::from_le_bytes([q2[0], q2[1], q2[2], q2[3]]);
+            let aux1 = u32::from_le_bytes([q2[4], q2[5], q2[6], q2[7]]);
+            let aux2 = u32::from_le_bytes([q2[8], q2[9], q2[10], q2[11]]);
+            let aux3 = u32::from_le_bytes([q2[12], q2[13], q2[14], q2[15]]);
+            q2 = &q2[16..];
+
+            // Two eight-value codebook entries make one vector; the sign
+            // table is read the same way, one eight-value entry per index.
+            let grid_pair = |a: u32, b: u32| -> int8x16_t {
+                vcombine_s8(
+                    vld1_s8(grid.as_ptr().add(a as usize) as *const i8),
+                    vld1_s8(grid.as_ptr().add(b as usize) as *const i8),
+                )
+            };
+            let signs_pair = |a: u32, b: u32| -> int8x16_t {
+                vcombine_s8(
+                    vld1_s8(signs.as_ptr().add(a as usize * 8)),
+                    vld1_s8(signs.as_ptr().add(b as usize * 8)),
+                )
+            };
+            let byte = |word: u32, index: usize| -> u32 { (word >> (8 * index)) & 0xff };
+
+            let q2u0 = vmulq_s8(
+                grid_pair(byte(aux0, 0), byte(aux0, 1)),
+                signs_pair(aux1 & 127, (aux1 >> 7) & 127),
+            );
+            let q2u1 = vmulq_s8(
+                grid_pair(byte(aux0, 2), byte(aux0, 3)),
+                signs_pair((aux1 >> 14) & 127, (aux1 >> 21) & 127),
+            );
+            let q2u2 = vmulq_s8(
+                grid_pair(byte(aux2, 0), byte(aux2, 1)),
+                signs_pair(aux3 & 127, (aux3 >> 7) & 127),
+            );
+            let q2u3 = vmulq_s8(
+                grid_pair(byte(aux2, 2), byte(aux2, 3)),
+                signs_pair((aux3 >> 14) & 127, (aux3 >> 21) & 127),
+            );
+
+            let p1 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), q2u0, q8b0), q2u1, q8b1);
+            let p2 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), q2u2, q8b2), q2u3, q8b3);
+
+            // `mul_add`, not `+= x * y`: llama.cpp is compiled with the C
+            // compiler's default floating-point contraction, so the
+            // multiply and the add are a single fused operation there. The
+            // difference is one rounding, and one rounding is exactly what
+            // a bit-exact comparison would catch.
+            sumf1 = (vaddvq_s32(p1) as f32).mul_add(0.5f32 + (aux1 >> 28) as f32, sumf1);
+            sumf2 = (vaddvq_s32(p2) as f32).mul_add(0.5f32 + (aux3 >> 28) as f32, sumf2);
+        }
+        sumf = d.mul_add(sumf1 + sumf2, sumf);
+    }
+    0.25f32 * sumf
+}
+
+/// The IQ2_XS dot product × Q8_K, aarch64 NEON.
+///
+/// A transcription of llama.cpp `b96806d9`'s `ggml_vec_dot_iq2_xs_q8_K`
+/// (`ggml-cpu/arch/arm/quants.c`).
+///
+/// The super-block is 74 bytes: an f16 `d`, 64 bytes of packed indices and
+/// eight bytes of scales. Each index is a 9-bit codebook row plus a 7-bit
+/// sign row; a row holds eight values, so two indices cover the sixteen
+/// values of one scale group.
+///
+/// Unlike IQ2_XXS, the scale is per group of sixteen values and the
+/// products are accumulated as integers:
+///
+/// ```text
+/// sumi += (dot over each 16-value group) * (2*scale + 1)
+/// sumf  = fma(d, sumi, sumf)
+/// result = 0.125f * sumf
+/// ```
+#[target_feature(enable = "neon,dotprod")]
+pub(crate) unsafe fn vec_dot_iq2_xs_q8k_neon(iq2xs_data: &[u8], q8k: &[BlockQ8K]) -> f32 {
+    use std::arch::aarch64::*;
+
+    let grid = &crate::ops::quant::iq_tables::IQ2XS_GRID;
+    let signs = &crate::ops::quant::iq_tables::KEVEN_SIGNS_Q2XS;
+    let mut sumf = 0.0f32;
+    for (i, q8_block) in q8k.iter().enumerate() {
+        let boff = i * crate::ops::quant::BLOCK_IQ2_XS_SIZE;
+        if boff + crate::ops::quant::BLOCK_IQ2_XS_SIZE > iq2xs_data.len() {
+            break;
+        }
+        let d =
+            f16_to_f32(u16::from_le_bytes([iq2xs_data[boff], iq2xs_data[boff + 1]])) * q8_block.d;
+        let qs = &iq2xs_data[boff + 2..boff + 2 + 64];
+        let sc = &iq2xs_data[boff + 66..boff + 74];
+
+        // The eight scale bytes hold sixteen 4-bit scales: byte `k` scales
+        // the two groups that start at value 16*2k and 16*(2k+1).
+        let mut scales = [0i32; 16];
+        for k in 0..8 {
+            scales[2 * k] = 2 * (sc[k] & 0x0f) as i32 + 1;
+            scales[2 * k + 1] = 2 * (sc[k] >> 4) as i32 + 1;
+        }
+
+        let mut q8 = q8_block.qs.as_ptr();
+        let mut sumi = vdupq_n_s32(0);
+        // Four 64-value steps per super-block.
+        let mut q2 = qs;
+        for ib64 in 0..4usize {
+            let q8b0 = vld1q_s8(q8);
+            let q8b1 = vld1q_s8(q8.add(16));
+            let q8b2 = vld1q_s8(q8.add(32));
+            let q8b3 = vld1q_s8(q8.add(48));
+            q8 = q8.add(64);
+
+            // Eight indices, each a codebook row in its low nine bits and a
+            // sign row in its high seven.
+            let idx = |k: usize| u16::from_le_bytes([q2[2 * k], q2[2 * k + 1]]);
+            let grid_pair = |a: u16, b: u16| -> int8x16_t {
+                vcombine_s8(
+                    vld1_s8(grid.as_ptr().add((a & 511) as usize) as *const i8),
+                    vld1_s8(grid.as_ptr().add((b & 511) as usize) as *const i8),
+                )
+            };
+            let signs_pair = |a: u16, b: u16| -> int8x16_t {
+                vcombine_s8(
+                    vld1_s8(signs.as_ptr().add((a >> 9) as usize * 8)),
+                    vld1_s8(signs.as_ptr().add((b >> 9) as usize * 8)),
+                )
+            };
+            let q2u0 = vmulq_s8(grid_pair(idx(0), idx(1)), signs_pair(idx(0), idx(1)));
+            let q2u1 = vmulq_s8(grid_pair(idx(2), idx(3)), signs_pair(idx(2), idx(3)));
+            let q2u2 = vmulq_s8(grid_pair(idx(4), idx(5)), signs_pair(idx(4), idx(5)));
+            let q2u3 = vmulq_s8(grid_pair(idx(6), idx(7)), signs_pair(idx(6), idx(7)));
+
+            let p1 = vdotq_s32(vdupq_n_s32(0), q2u0, q8b0);
+            let p2 = vdotq_s32(vdupq_n_s32(0), q2u1, q8b1);
+            let p3 = vdotq_s32(vdupq_n_s32(0), q2u2, q8b2);
+            let p4 = vdotq_s32(vdupq_n_s32(0), q2u3, q8b3);
+            // The pairwise adds fold the four dots of a vector into one dot
+            // per sixteen values, so every lane of `p` is one scale group.
+            let p = vpaddq_s32(vpaddq_s32(p1, p2), vpaddq_s32(p3, p4));
+            sumi = vmlaq_s32(sumi, p, vld1q_s32(scales.as_ptr().add(ib64 * 4)));
+            // Eight u16 indices per 64-value step.
+            q2 = &q2[16..];
+        }
+        sumf = d.mul_add(vaddvq_s32(sumi) as f32, sumf);
+    }
+    0.125f32 * sumf
+}
+
+/// The IQ2_S dot product × Q8_K, aarch64 NEON.
+///
+/// A transcription of llama.cpp `b96806d9`'s `ggml_vec_dot_iq2_s_q8_K`
+/// (`ggml-cpu/arch/arm/quants.c`).
+///
+/// The super-block is 82 bytes: an f16 `d`, 32 bytes of codebook indices,
+/// 32 bytes of sign bits, eight bytes of high index bits and eight bytes
+/// of scales. An index is the low eight bits of a codebook row plus two
+/// bits from the high-bit plane, so the row is ten bits wide.
+///
+/// The sign bits are one byte per eight values, and llama.cpp spreads them
+/// across the sixteen lanes of a vector with a table lookup. The spread is
+/// reproduced here instruction for instruction, because the lane each sign
+/// byte lands in has to match the lane of the value it belongs to.
+///
+/// The products are accumulated as integers and scaled per group of
+/// sixteen values:
+///
+/// ```text
+/// sumi1 += (dot over values 0..16)  * (1 + 2*scale)
+/// sumi2 += (dot over values 16..32) * (1 + 2*scale)
+/// sumf   = fma(d, sumi1 + sumi2, sumf)
+/// result  = 0.125f * sumf
+/// ```
+#[target_feature(enable = "neon,dotprod")]
+pub(crate) unsafe fn vec_dot_iq2_s_q8k_neon(iq2s_data: &[u8], q8k: &[BlockQ8K]) -> f32 {
+    use std::arch::aarch64::*;
+
+    /// Selectors that spread a 32-bit sign word over the sixteen values
+    /// it covers: the low half of the vector picks the word's first sign
+    /// byte, the high half its second one.
+    const K_MASK1: [u8; 32] = [
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+        0x01, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03,
+        0x03, 0x03,
+    ];
+    /// One bit per value: bit `j` of the masked byte carries the sign of
+    /// value `j`.
+    const K_MASK2: [u8; 16] = [
+        0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40,
+        0x80,
+    ];
+
+    let grid = &crate::ops::quant::iq_tables::IQ2S_GRID;
+    let mask1_lo = vld1q_u8(K_MASK1.as_ptr());
+    let mask1_hi = vld1q_u8(K_MASK1.as_ptr().add(16));
+    let mask2 = vld1q_u8(K_MASK2.as_ptr());
+    let m1 = vdupq_n_u8(1);
+    let vzero = vdupq_n_s32(0);
+
+    let mut sumf = 0.0f32;
+    for (i, q8_block) in q8k.iter().enumerate() {
+        let boff = i * crate::ops::quant::BLOCK_IQ2_S_SIZE;
+        if boff + crate::ops::quant::BLOCK_IQ2_S_SIZE > iq2s_data.len() {
+            break;
+        }
+        let d = f16_to_f32(u16::from_le_bytes([iq2s_data[boff], iq2s_data[boff + 1]])) * q8_block.d;
+        let mut qs = &iq2s_data[boff + 2..boff + 2 + 32];
+        let qh = &iq2s_data[boff + 66..boff + 66 + 8];
+        let scales = &iq2s_data[boff + 74..boff + 74 + 8];
+        let signs = &iq2s_data[boff + 34..boff + 34 + 32];
+
+        let mut q8 = q8_block.qs.as_ptr();
+        let mut sumi1: i32 = 0;
+        let mut sumi2: i32 = 0;
+        let mut sign_idx = 0usize;
+        // Four steps of 64 values per super-block.
+        for ib32 in (0..8).step_by(2) {
+            let q8b0 = vld1q_s8(q8);
+            let q8b1 = vld1q_s8(q8.add(16));
+            let q8b2 = vld1q_s8(q8.add(32));
+            let q8b3 = vld1q_s8(q8.add(48));
+            q8 = q8.add(64);
+
+            // The codebook row is the low eight bits of the index plus two
+            // bits from the high-bit plane: lane `l` takes its two bits
+            // from the plane byte at `ib32 + l/4`.
+            let row = |l: usize| -> usize {
+                let high = (qh[ib32 + l / 4] as u32) << (8 - 2 * (l % 4));
+                (qs[l] as u32 | (high & 0x300)) as usize
+            };
+            let grid_pair = |a: usize, b: usize| -> int8x16_t {
+                vcombine_s8(
+                    vld1_s8(grid.as_ptr().add(a) as *const i8),
+                    vld1_s8(grid.as_ptr().add(b) as *const i8),
+                )
+            };
+            let mut q2s0 = grid_pair(row(0), row(1));
+            let mut q2s1 = grid_pair(row(2), row(3));
+            let mut q2s2 = grid_pair(row(4), row(5));
+            let mut q2s3 = grid_pair(row(6), row(7));
+            qs = &qs[8..];
+
+            // The four sign bytes of a 32-value group are read as two
+            // 16-bit words; each word covers sixteen values. The words
+            // are 16 bits wide, so word `k` starts at byte `4*k`.
+            let word = |k: usize| -> u32 {
+                let lo = u16::from_le_bytes([signs[sign_idx + 4 * k], signs[sign_idx + 4 * k + 1]]);
+                let hi =
+                    u16::from_le_bytes([signs[sign_idx + 4 * k + 2], signs[sign_idx + 4 * k + 3]]);
+                lo as u32 | (hi as u32) << 16
+            };
+            // Spread one sign word over two vectors of sixteen lanes: the
+            // low vector carries the signs of values 0..16, the high one
+            // those of values 16..32.
+            let spread = |w: u32| -> (uint8x16_t, uint8x16_t) {
+                let v = vreinterpretq_u8_u32(vdupq_n_u32(w));
+                let lo = vceqq_u8(vandq_u8(vqtbl1q_u8(v, mask1_lo), mask2), mask2);
+                let hi = vceqq_u8(vandq_u8(vqtbl1q_u8(v, mask1_hi), mask2), mask2);
+                (lo, hi)
+            };
+            let (s_lo, s_hi) = spread(word(0));
+            let (t_lo, t_hi) = spread(word(1));
+            sign_idx += 8;
+
+            // A cleared sign becomes +1 and a set sign -1.
+            q2s0 = vmulq_s8(vreinterpretq_s8_u8(vorrq_u8(s_lo, m1)), q2s0);
+            q2s1 = vmulq_s8(vreinterpretq_s8_u8(vorrq_u8(s_hi, m1)), q2s1);
+            q2s2 = vmulq_s8(vreinterpretq_s8_u8(vorrq_u8(t_lo, m1)), q2s2);
+            q2s3 = vmulq_s8(vreinterpretq_s8_u8(vorrq_u8(t_hi, m1)), q2s3);
+
+            let p1 = vdotq_s32(vzero, q2s0, q8b0);
+            let p2 = vdotq_s32(vzero, q2s1, q8b1);
+            let p3 = vdotq_s32(vzero, q2s2, q8b2);
+            let p4 = vdotq_s32(vzero, q2s3, q8b3);
+
+            sumi1 += vaddvq_s32(p1) * (1 + 2 * (scales[ib32] & 0x0f) as i32);
+            sumi2 += vaddvq_s32(p2) * (1 + 2 * (scales[ib32] >> 4) as i32);
+            sumi1 += vaddvq_s32(p3) * (1 + 2 * (scales[ib32 + 1] & 0x0f) as i32);
+            sumi2 += vaddvq_s32(p4) * (1 + 2 * (scales[ib32 + 1] >> 4) as i32);
+        }
+        sumf = d.mul_add((sumi1 + sumi2) as f32, sumf);
+    }
+    0.125f32 * sumf
+}
+
+/// The IQ3_XXS dot product × Q8_K, aarch64 NEON.
+///
+/// A transcription of llama.cpp `b96806d9`'s `ggml_vec_dot_iq3_xxs_q8_K`
+/// (`ggml-cpu/arch/arm/quants.c`): the same integer products and the same
+/// float accumulation order, so the result matches llama.cpp bit for bit on
+/// this architecture.
+///
+/// The super-block is 98 bytes: an f16 `d`, then 64 bytes of codebook
+/// indices and 32 bytes of auxiliary words. The indices come first -- eight
+/// of them per group of 32 values -- and every index selects a four-value
+/// row of the IQ3_XXS codebook (`IQ3XXS_GRID`, four bytes per row). The
+/// auxiliary words follow: one 32-bit word per group of 32 values, holding
+/// a four-bit scale in its top nibble and four seven-bit sign indices in
+/// its low 28 bits, one sign index per group of eight values.
+///
+/// The sign table is the one IQ2_XXS uses: 128 rows of eight `+1`/`-1`
+/// bytes, so a signed value is the codebook value times its sign byte.
+///
+/// The kernel walks the super-block in four steps of 64 values. Each step
+/// builds four vectors of 16 values -- the codebook row times the sign
+/// bytes -- and multiplies them with the four matching vectors of the Q8_K
+/// block:
+///
+/// ```text
+/// val0 = grid(q3[0..4])   * signs(aux0 >>  0, aux0 >>  7)  // values  0..15
+/// val1 = grid(q3[4..8])   * signs(aux0 >> 14, aux0 >> 21)  // values 16..31
+/// val2 = grid(q3[8..12])  * signs(aux1 >>  0, aux1 >>  7)  // values 32..47
+/// val3 = grid(q3[12..16]) * signs(aux1 >> 14, aux1 >> 21)  // values 48..63
+/// p1 = dot(val0, q8[0..16]) + dot(val1, q8[16..32])
+/// p2 = dot(val2, q8[32..48]) + dot(val3, q8[48..64])
+/// ```
+///
+/// So `p1` covers the first 32 values of the step and `p2` the second 32,
+/// each with its own auxiliary word and therefore its own scale. The dots
+/// are exact integers; only the final scaling is floating point, and its
+/// order is the one that makes the bit-exact comparison possible:
+///
+/// ```text
+/// sumf1 += dot(p1) * (0.5f + scale0)
+/// sumf2 += dot(p2) * (0.5f + scale1)
+/// sumf  += d * (sumf1 + sumf2)
+/// result  = 0.5f * sumf
+/// ```
+///
+/// The scalar kernel instead accumulates the same products as integers,
+/// scales them by `2*scale + 1` and applies the `0.25f` factor once at the
+/// end, so the two agree to a few ULP but not bit for bit.
+#[target_feature(enable = "neon,dotprod")]
+pub(crate) unsafe fn vec_dot_iq3_xxs_q8k_neon(iq3xxs_data: &[u8], q8k: &[BlockQ8K]) -> f32 {
+    use std::arch::aarch64::*;
+
+    let grid = &crate::ops::quant::iq_tables::IQ3XXS_GRID;
+    let signs = &crate::ops::quant::iq_tables::KEVEN_SIGNS_Q2XS;
+    let mut sumf = 0.0f32;
+    for (i, q8_block) in q8k.iter().enumerate() {
+        let boff = i * crate::ops::quant::BLOCK_IQ3_XXS_SIZE;
+        if boff + crate::ops::quant::BLOCK_IQ3_XXS_SIZE > iq3xxs_data.len() {
+            break;
+        }
+        let d = f16_to_f32(u16::from_le_bytes([
+            iq3xxs_data[boff],
+            iq3xxs_data[boff + 1],
+        ])) * q8_block.d;
+        // 64 bytes of codebook indices, then 32 bytes of auxiliary words.
+        let mut q3 = &iq3xxs_data[boff + 2..boff + 2 + 64];
+        let mut gas = &iq3xxs_data[boff + 2 + 64..boff + 2 + 64 + 32];
+        let mut q8 = q8_block.qs.as_ptr();
+        let mut sumf1 = 0.0f32;
+        let mut sumf2 = 0.0f32;
+        // Four 64-value steps per super-block.
+        for _ in 0..4 {
+            let q8b0 = vld1q_s8(q8);
+            let q8b1 = vld1q_s8(q8.add(16));
+            let q8b2 = vld1q_s8(q8.add(32));
+            let q8b3 = vld1q_s8(q8.add(48));
+            q8 = q8.add(64);
+
+            // Two auxiliary words: the first scales the first 32 values of
+            // the step, the second the last 32.
+            let aux0 = u32::from_le_bytes([gas[0], gas[1], gas[2], gas[3]]);
+            let aux1 = u32::from_le_bytes([gas[4], gas[5], gas[6], gas[7]]);
+            gas = &gas[8..];
+
+            // A codebook row is four bytes, so four rows are the four 32-bit
+            // lanes of one vector -- the C's `aux32x4`, reinterpreted as the
+            // bytes it really is.
+            let grid_quad = |r0: u8, r1: u8, r2: u8, r3: u8| -> int8x16_t {
+                let rows = [
+                    grid[r0 as usize],
+                    grid[r1 as usize],
+                    grid[r2 as usize],
+                    grid[r3 as usize],
+                ];
+                vreinterpretq_s8_u32(vld1q_u32(rows.as_ptr()))
+            };
+            // A sign row is eight bytes of `+1`/`-1`, so a sign pair is one
+            // sixteen-byte vector.
+            let signs_pair = |s0: u32, s1: u32| -> int8x16_t {
+                vcombine_s8(
+                    vld1_s8(signs.as_ptr().add((s0 & 127) as usize * 8)),
+                    vld1_s8(signs.as_ptr().add((s1 & 127) as usize * 8)),
+                )
+            };
+
+            // Values 0..15 and 16..31 come from the first auxiliary word,
+            // values 32..47 and 48..63 from the second one.
+            let v0 = vmulq_s8(
+                signs_pair(aux0 & 127, (aux0 >> 7) & 127),
+                grid_quad(q3[0], q3[1], q3[2], q3[3]),
+            );
+            let v1 = vmulq_s8(
+                signs_pair((aux0 >> 14) & 127, (aux0 >> 21) & 127),
+                grid_quad(q3[4], q3[5], q3[6], q3[7]),
+            );
+            let v2 = vmulq_s8(
+                signs_pair(aux1 & 127, (aux1 >> 7) & 127),
+                grid_quad(q3[8], q3[9], q3[10], q3[11]),
+            );
+            let v3 = vmulq_s8(
+                signs_pair((aux1 >> 14) & 127, (aux1 >> 21) & 127),
+                grid_quad(q3[12], q3[13], q3[14], q3[15]),
+            );
+            q3 = &q3[16..];
+
+            let p1 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), v0, q8b0), v1, q8b1);
+            let p2 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), v2, q8b2), v3, q8b3);
+
+            // `mul_add`, not `+= x * y`: llama.cpp is compiled with the C
+            // compiler's default floating-point contraction, so the
+            // multiply and the add are a single fused operation there. The
+            // difference is one rounding, and one rounding is exactly what
+            // a bit-exact comparison would catch.
+            sumf1 = (vaddvq_s32(p1) as f32).mul_add(0.5f32 + (aux0 >> 28) as f32, sumf1);
+            sumf2 = (vaddvq_s32(p2) as f32).mul_add(0.5f32 + (aux1 >> 28) as f32, sumf2);
+        }
+        sumf = d.mul_add(sumf1 + sumf2, sumf);
+    }
+    0.5f32 * sumf
+}
+
+/// The IQ3_S dot product × Q8_K, aarch64 NEON.
+///
+/// A transcription of llama.cpp `b96806d9`'s `ggml_vec_dot_iq3_s_q8_K`
+/// (`ggml-cpu/arch/arm/quants.c`): the same integer products and the same
+/// float accumulation order, so the result matches llama.cpp's ARM kernel
+/// bit for bit on this architecture.
+///
+/// The super-block is 110 bytes:
+///
+/// ```text
+/// [0:2]     d       (f16)
+/// [2:66]    qs      64 codebook indices, one per group of four values
+/// [66:74]   qh      eight high-bit planes, one per group of 32 values
+/// [74:106]  signs   32 sign bytes, one per group of eight values
+/// [106:110] scales  eight 4-bit scales, two per byte
+/// ```
+///
+/// A value is described by three things: the codebook row it belongs to,
+/// its sign and the scale of its group.
+///
+/// The row is the low eight bits of the index byte plus a ninth bit that
+/// lives in the high-bit plane: row `j` of a 32-value group takes its
+/// ninth bit from bit `j` of the plane of that group, so the row is an
+/// index into the 512-entry codebook. The sign of a value is bit `t` of
+/// the sign byte that covers it, and the scale of a 32-value group is
+/// `1 + 2*scale`, the scale of the first group of a 64-value step being in
+/// the low nibble of a scale byte and the scale of the second one in its
+/// high nibble.
+///
+/// A codebook row is four bytes wide and holds the magnitudes of four
+/// values, so a row times the signs of its four values is one vector of
+/// sixteen signed bytes, and four of them are the 64 values of one step.
+/// The sign bytes have to be spread over the lanes of that vector with a
+/// table lookup, exactly like llama.cpp does it, because the lane each
+/// sign lands in has to match the lane of the value it belongs to.
+///
+/// The products are accumulated as integers, one sum per 32-value group,
+/// and the two sums are scaled and added to the float accumulator at the
+/// end of the super-block:
+///
+/// ```text
+/// sumi1 += (dot over the values 0..32)  * (1 + 2*scale)
+/// sumi2 += (dot over the values 32..64) * (1 + 2*scale)
+/// sumf   = fma(d, sumi1 + sumi2, sumf)
+/// ```
+///
+/// The two integer sums are added first and converted to f32 once, so the
+/// float work per super-block is a single multiply-add.
+///
+/// `mul_add`, not `+= x * y`: llama.cpp is compiled with the C compiler's
+/// default floating-point contraction, so the multiply and the add are a
+/// single fused operation there. The difference is one rounding, and one
+/// rounding is exactly what a bit-exact comparison would catch.
+#[target_feature(enable = "neon,dotprod")]
+pub(crate) unsafe fn vec_dot_iq3_s_q8k_neon(iq3s_data: &[u8], q8k: &[BlockQ8K]) -> f32 {
+    use std::arch::aarch64::*;
+
+    /// Selectors that spread a sign word over the sixteen values it
+    /// covers: the low half of the vector picks the word's first sign
+    /// byte, the high half its second one.
+    const K_MASK1: [u8; 32] = [
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+        0x01, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03,
+        0x03, 0x03,
+    ];
+    /// One bit per value: bit `j` of the masked byte carries the sign of
+    /// value `j`.
+    const K_MASK2: [u8; 16] = [
+        0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40,
+        0x80,
+    ];
+
+    let grid = &crate::ops::quant::iq_tables::IQ3S_GRID;
+    let mask1_lo = vld1q_u8(K_MASK1.as_ptr());
+    let mask1_hi = vld1q_u8(K_MASK1.as_ptr().add(16));
+    let mask2 = vld1q_u8(K_MASK2.as_ptr());
+    let m1 = vdupq_n_u8(1);
+    let vzero = vdupq_n_s32(0);
+
+    // Spread one sign word over two vectors of sixteen lanes: the low
+    // vector carries the signs of the first sixteen values of the group,
+    // the high one those of the last sixteen. A cleared sign becomes +1
+    // and a set sign -1.
+    let spread = |w: u32| -> (int8x16_t, int8x16_t) {
+        let v = vreinterpretq_u8_u32(vdupq_n_u32(w));
+        let lo = vceqq_u8(vandq_u8(vqtbl1q_u8(v, mask1_lo), mask2), mask2);
+        let hi = vceqq_u8(vandq_u8(vqtbl1q_u8(v, mask1_hi), mask2), mask2);
+        (
+            vreinterpretq_s8_u8(vorrq_u8(lo, m1)),
+            vreinterpretq_s8_u8(vorrq_u8(hi, m1)),
+        )
+    };
+
+    let mut sumf = 0.0f32;
+    for (i, q8_block) in q8k.iter().enumerate() {
+        let boff = i * crate::ops::quant::BLOCK_IQ3_S_SIZE;
+        if boff + crate::ops::quant::BLOCK_IQ3_S_SIZE > iq3s_data.len() {
+            break;
+        }
+        let d = f16_to_f32(u16::from_le_bytes([iq3s_data[boff], iq3s_data[boff + 1]])) * q8_block.d;
+        let mut qs = &iq3s_data[boff + 2..boff + 2 + 64];
+        let qh = &iq3s_data[boff + 66..boff + 66 + 8];
+        let signs = &iq3s_data[boff + 74..boff + 74 + 32];
+        let sc = &iq3s_data[boff + 106..boff + 106 + 4];
+
+        // The four scale bytes hold eight 4-bit scales: the low nibble of
+        // byte `k` scales the first 32-value group of step `k`, the high
+        // nibble the second one.
+        let mut scales8 = [0i32; 8];
+        for k in 0..4 {
+            scales8[k] = 2 * (sc[k] & 0x0f) as i32 + 1;
+            scales8[k + 4] = 2 * (sc[k] >> 4) as i32 + 1;
+        }
+
+        let mut q8 = q8_block.qs.as_ptr();
+        let mut sumi1 = 0i32;
+        let mut sumi2 = 0i32;
+        let mut sign_off = 0usize;
+        // Four steps of 64 values per super-block.
+        for ib32 in (0..8usize).step_by(2) {
+            let q8b0 = vld1q_s8(q8);
+            let q8b1 = vld1q_s8(q8.add(16));
+            let q8b2 = vld1q_s8(q8.add(32));
+            let q8b3 = vld1q_s8(q8.add(48));
+            q8 = q8.add(64);
+
+            // The codebook row of the j-th group of four values is the low
+            // eight bits of its index plus the ninth bit, which is bit `j`
+            // of the high-bit plane of the 32-value group.
+            let mut rows = [0usize; 16];
+            for g in 0..2 {
+                for j in 0..8 {
+                    rows[8 * g + j] = (qs[8 * g + j] as usize)
+                        | ((((qh[ib32 + g] as u16) >> j) & 1) as usize) << 8;
+                }
+            }
+            qs = &qs[16..];
+
+            // Four rows of four bytes make one vector of sixteen values.
+            let mut words = [0u32; 4];
+            for l in 0..4 {
+                words[l] = grid[rows[l]];
+            }
+            let aux0 = vld1q_u32(words.as_ptr());
+            for l in 0..4 {
+                words[l] = grid[rows[4 + l]];
+            }
+            let aux1 = vld1q_u32(words.as_ptr());
+            for l in 0..4 {
+                words[l] = grid[rows[8 + l]];
+            }
+            let aux2 = vld1q_u32(words.as_ptr());
+            for l in 0..4 {
+                words[l] = grid[rows[12 + l]];
+            }
+            let aux3 = vld1q_u32(words.as_ptr());
+
+            // The eight sign bytes of a 64-value step are read as four
+            // 16-bit words: the first two words hold the signs of the
+            // first 32 values and the last two those of the second 32.
+            let s0 = u16::from_le_bytes([signs[sign_off], signs[sign_off + 1]]) as u32;
+            let s1 = u16::from_le_bytes([signs[sign_off + 2], signs[sign_off + 3]]) as u32;
+            let s2 = u16::from_le_bytes([signs[sign_off + 4], signs[sign_off + 5]]) as u32;
+            let s3 = u16::from_le_bytes([signs[sign_off + 6], signs[sign_off + 7]]) as u32;
+            sign_off += 8;
+            let (sg_lo0, sg_hi0) = spread(s0 | (s1 << 16));
+            let (sg_lo1, sg_hi1) = spread(s2 | (s3 << 16));
+
+            // The magnitudes of the values with the sign of the value
+            // applied to them.
+            let q3s0 = vmulq_s8(sg_lo0, vreinterpretq_s8_u32(aux0));
+            let q3s1 = vmulq_s8(sg_hi0, vreinterpretq_s8_u32(aux1));
+            let q3s2 = vmulq_s8(sg_lo1, vreinterpretq_s8_u32(aux2));
+            let q3s3 = vmulq_s8(sg_hi1, vreinterpretq_s8_u32(aux3));
+
+            let p1 = vdotq_s32(vdotq_s32(vzero, q3s0, q8b0), q3s1, q8b1);
+            let p2 = vdotq_s32(vdotq_s32(vzero, q3s2, q8b2), q3s3, q8b3);
+
+            // The dots are integers and the scales are small, so the
+            // products stay exact.
+            sumi1 = sumi1.wrapping_add(vaddvq_s32(p1) * scales8[ib32 / 2]);
+            sumi2 = sumi2.wrapping_add(vaddvq_s32(p2) * scales8[ib32 / 2 + 4]);
+        }
+        // The two integer sums are added first and converted to f32 once,
+        // and then the multiply and the add are a single fused operation,
+        // like in llama.cpp.
+        sumf = d.mul_add(sumi1.wrapping_add(sumi2) as f32, sumf);
+    }
+    sumf
+}
+
+/// The IQ1_S dot product × Q8_K, aarch64 NEON.
+///
+/// A transcription of llama.cpp `b96806d9`'s `ggml_vec_dot_iq1_s_q8_K`
+/// (`ggml-cpu/arch/arm/quants.c`): the same integer products and the same
+/// float accumulation order, so the result matches llama.cpp bit for bit on
+/// this architecture.
+///
+/// The super-block is 50 bytes: an f16 `d`, 32 bytes of codebook indices and
+/// eight 16-bit "high" words. The block covers 256 values in eight groups of
+/// 32. Every group owns its scale -- three bits of its high word, the
+/// multiplier `2*bits + 1` -- and its delta sign, the top bit of that word.
+/// Each of the group's four codebook indices is one byte of `qs` plus three
+/// bits of the high word; an index selects eight values from the 2048-entry
+/// grid, so one group of 32 values is four lookups.
+///
+/// The products are accumulated as integers, and the delta term -- the part
+/// the sign bit applies to -- rides along in a third accumulator. The ARM
+/// kernel walks two groups of 32 values per step: four vectors of codebook
+/// values and four vectors of activations make two dot products of 32 values
+/// each, and the two groups keep separate scale accumulators:
+///
+/// ```text
+/// sumi1 += dot(group 2k)   * ls(2k)
+/// sumi2 += dot(group 2k+1) * ls(2k+1)
+/// sumi3 += (bsums[4k]   + bsums[4k+1]) * ls(2k)   * sign(2k)
+///        + (bsums[4k+2] + bsums[4k+3]) * ls(2k+1) * sign(2k+1)
+/// ```
+///
+/// The float accumulation order is the one that makes the bit-exact
+/// comparison possible, and it is not the order the scalar kernel uses:
+///
+/// ```text
+/// inner = fma((float)sumi3, 0.125f, (float)(sumi1 + sumi2))
+/// scale = f16(d) * y.d
+/// sumf  = fma(scale, inner, sumf)
+/// ```
+///
+/// The `0.125f` is `IQ1S_DELTA`. The scalar kernel accumulates the same
+/// products as integers and scales once at the end in f64, so the two agree
+/// to a few ULP but not bit for bit.
+#[target_feature(enable = "neon,dotprod")]
+pub(crate) unsafe fn vec_dot_iq1_s_q8k_neon(iq1s_data: &[u8], q8k: &[BlockQ8K]) -> f32 {
+    use std::arch::aarch64::*;
+
+    let grid = &crate::ops::quant::iq_tables::IQ1S_GRID;
+    let mut sumf = 0.0f32;
+    for (i, q8_block) in q8k.iter().enumerate() {
+        let boff = i * crate::ops::quant::BLOCK_IQ1_S_SIZE;
+        if boff + crate::ops::quant::BLOCK_IQ1_S_SIZE > iq1s_data.len() {
+            break;
+        }
+        let d = f16_to_f32(u16::from_le_bytes([iq1s_data[boff], iq1s_data[boff + 1]]));
+        let qs = &iq1s_data[boff + 2..boff + 2 + 32];
+        let qh = &iq1s_data[boff + 34..boff + 34 + 16];
+
+        let mut qs_off = 0usize;
+        let mut q8 = q8_block.qs.as_ptr();
+        let mut sumi1 = 0i32;
+        let mut sumi2 = 0i32;
+        let mut sumi3 = 0i32;
+        // Eight groups of 32 values per super-block, two of them per step.
+        for ib in (0..8usize).step_by(2) {
+            let qh0 = u16::from_le_bytes([qh[2 * ib], qh[2 * ib + 1]]);
+            let qh1 = u16::from_le_bytes([qh[2 * ib + 2], qh[2 * ib + 3]]);
+            // The index of a codebook row: the low byte of `qs` plus three
+            // bits of the group's high word. `byte` is the offset inside the
+            // eight bytes of the step, `field` the number of the three-bit
+            // field inside the high word of that group.
+            let idx = |byte: usize, field: usize, qh_val: u16, off: usize| -> usize {
+                (qs[off + byte] as usize) | ((((qh_val >> (3 * field)) & 0x7) as usize) << 8)
+            };
+            // Two codebook rows make one vector; a row is eight values.
+            let rows = |a: usize, b: usize| -> int8x16_t {
+                vcombine_s8(
+                    vld1_s8(grid.as_ptr().add(a) as *const i8),
+                    vld1_s8(grid.as_ptr().add(b) as *const i8),
+                )
+            };
+
+            // The first two vectors are the first group of 32 values, the
+            // last two the second one.
+            let q1b0 = rows(idx(0, 0, qh0, qs_off), idx(1, 1, qh0, qs_off));
+            let q1b1 = rows(idx(2, 2, qh0, qs_off), idx(3, 3, qh0, qs_off));
+            let q1b2 = rows(idx(4, 0, qh1, qs_off), idx(5, 1, qh1, qs_off));
+            let q1b3 = rows(idx(6, 2, qh1, qs_off), idx(7, 3, qh1, qs_off));
+            qs_off += 8;
+
+            let q8b0 = vld1q_s8(q8);
+            let q8b1 = vld1q_s8(q8.add(16));
+            let q8b2 = vld1q_s8(q8.add(32));
+            let q8b3 = vld1q_s8(q8.add(48));
+            q8 = q8.add(64);
+
+            let p1 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), q1b0, q8b0), q1b1, q8b1);
+            let p2 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), q1b2, q8b2), q1b3, q8b3);
+
+            // The scale of a group is `2*bits + 1`, the sign of its delta is
+            // the top bit of its high word.
+            let ls1 = 2 * ((qh0 >> 12) & 7) as i32 + 1;
+            let ls2 = 2 * ((qh1 >> 12) & 7) as i32 + 1;
+            sumi1 += vaddvq_s32(p1) * ls1;
+            sumi2 += vaddvq_s32(p2) * ls2;
+            let sign1 = if qh0 & 0x8000 != 0 { -1 } else { 1 };
+            let sign2 = if qh1 & 0x8000 != 0 { -1 } else { 1 };
+            let bsums = &q8k[i].bsums;
+            sumi3 += (bsums[2 * ib] as i32 + bsums[2 * ib + 1] as i32) * ls1 * sign1
+                + (bsums[2 * ib + 2] as i32 + bsums[2 * ib + 3] as i32) * ls2 * sign2;
+        }
+
+        // llama.cpp: `sumf += y[i].d * f16(x[i].d) * (sumi1 + sumi2 + IQ1S_DELTA * sumi3)`.
+        // The C compiler contracts the two multiplies that feed an add into
+        // fused multiply-adds, and `mul_add`, not `+= x * y`, is what
+        // reproduces that: one rounding less on each of the two products.
+        // The `f16(d) * y.d` product stays a separate rounded multiply --
+        // it is the multiplier of the outer fused operation, not its addend.
+        let inner = (sumi3 as f32).mul_add(0.125f32, (sumi1 + sumi2) as f32);
+        let scale = d * q8_block.d;
+        sumf = scale.mul_add(inner, sumf);
+    }
+    sumf
+}
+
+/// The IQ1_M dot product × Q8_K, aarch64 NEON.
+///
+/// A transcription of llama.cpp `b96806d9`'s `ggml_vec_dot_iq1_m_q8_K`
+/// (`ggml-cpu/arch/arm/quants.c`): the same integer products and the same
+/// float accumulation order, so the result matches llama.cpp bit for bit on
+/// this architecture.
+///
+/// The super-block is 56 bytes and, unlike the other IQ types, it has no
+/// `d` field -- the scale is a 16-bit f16 assembled from four nibbles that
+/// live in the `scales` field:
+///
+/// ```text
+/// offset  0..32  qs       32 bytes: the low eight bits of a codebook row index
+/// offset 32..48  qh       16 bytes: three more bits of that index per group of
+///                            eight values, plus two sign bits per pair of groups
+/// offset 48..56  scales    8 bytes: four words, each holding four 3-bit block
+///                            scales in its low twelve bits and one nibble of
+///                            the f16 super-scale in its high four bits
+/// ```
+///
+/// Every group of eight values selects one row of the 2048-row IQ1_S codebook
+/// (`iq1s_grid`, eight `int8` per row): the row index is the low eight bits of
+/// `qs` plus three bits taken from `qh`. The codebook values are signed and
+/// already carry the sign of the value, so the two sign bits of `qh` drive a
+/// second, separate sum: the plain sum of the eight `q8` values, signed by the
+/// group and weighted by `IQ1M_DELTA` = 0.125.
+///
+/// The products are grouped in blocks of 64 values -- eight groups of eight --
+/// because that is what one `scales` word covers: it holds four 3-bit block
+/// scales, one per group of sixteen values, each scale being `2*scale + 1`.
+///
+/// ```text
+/// sumi1 += (dot over each 16-value group) * (2*scale + 1)
+/// sumi2 += (signed sum over each 16-value group) * (2*scale + 1)
+/// sumf   = fma(super_scale * d, fma(sumi2, 0.125f, sumi1), sumf)
+/// ```
+///
+/// The scalar kernel accumulates the same products as integers in f64 and
+/// scales once at the end, so the two agree to a few ULP but not bit for bit.
+#[target_feature(enable = "neon,dotprod")]
+pub(crate) unsafe fn vec_dot_iq1_m_q8k_neon(iq1m_data: &[u8], q8k: &[BlockQ8K]) -> f32 {
+    use std::arch::aarch64::*;
+
+    let grid = &crate::ops::quant::iq_tables::IQ1S_GRID;
+
+    let mask = vdupq_n_s32(0x7);
+    let mone = vdupq_n_s32(1);
+    let mzero = vdupq_n_s32(0);
+
+    // The four sign-delta vectors. `deltas[k]` holds the signs of the two
+    // groups of eight that `qh[k]` describes: bit 3 is the sign of the first
+    // group, bit 7 the sign of the second.
+    let deltas = [
+        vcombine_s8(vdup_n_s8(1), vdup_n_s8(1)),
+        vcombine_s8(vdup_n_s8(-1), vdup_n_s8(1)),
+        vcombine_s8(vdup_n_s8(1), vdup_n_s8(-1)),
+        vcombine_s8(vdup_n_s8(-1), vdup_n_s8(-1)),
+    ];
+
+    let mut sumf = 0.0f32;
+    for (i, q8_block) in q8k.iter().enumerate() {
+        let boff = i * crate::ops::quant::BLOCK_IQ1_M_SIZE;
+        if boff + crate::ops::quant::BLOCK_IQ1_M_SIZE > iq1m_data.len() {
+            break;
+        }
+        let qs = &iq1m_data[boff..boff + 32];
+        let qh = &iq1m_data[boff + 32..boff + 48];
+        let sc = &iq1m_data[boff + 48..boff + 56];
+
+        // The super-scale is four nibbles spread over the four scale words:
+        // the high nibble of each word, packed back into sixteen bits.
+        let sc_u16 = [
+            u16::from_le_bytes([sc[0], sc[1]]),
+            u16::from_le_bytes([sc[2], sc[3]]),
+            u16::from_le_bytes([sc[4], sc[5]]),
+            u16::from_le_bytes([sc[6], sc[7]]),
+        ];
+        let scale_u16 = (sc_u16[0] >> 12)
+            | ((sc_u16[1] >> 8) & 0x00f0)
+            | ((sc_u16[2] >> 4) & 0x0f00)
+            | (sc_u16[3] & 0xf000);
+        let scale_f32 = f16_to_f32(scale_u16);
+
+        let mut sumi1 = mzero;
+        let mut sumi2 = mzero;
+
+        let mut q8 = q8_block.qs.as_ptr();
+        let mut qs_off = 0usize;
+        let mut qh_off = 0usize;
+
+        // Four 64-value steps per super-block.
+        for ib in (0..crate::ops::quant::QK_K / 32).step_by(2) {
+            let q8b0 = vld1q_s8(q8);
+            let q8b1 = vld1q_s8(q8.add(16));
+            let q8b2 = vld1q_s8(q8.add(32));
+            let q8b3 = vld1q_s8(q8.add(48));
+            q8 = q8.add(64);
+
+            // The codebook row of a group of eight values: the low eight bits
+            // of `qs` plus three bits of `qh`, one bit group per pair of
+            // groups of eight.
+            let row = |l: usize| -> u16 {
+                let hi = if l.is_multiple_of(2) {
+                    (qh[qh_off + l / 2] as u16 & 0x07) << 8
+                } else {
+                    (qh[qh_off + l / 2] as u16 & 0x70) << 4
+                };
+                qs[qs_off + l] as u16 | hi
+            };
+            let load = |idx: u16| vld1_s8(grid.as_ptr().add(idx as usize) as *const i8);
+            let q1b0 = vcombine_s8(load(row(0)), load(row(1)));
+            let q1b1 = vcombine_s8(load(row(2)), load(row(3)));
+            let q1b2 = vcombine_s8(load(row(4)), load(row(5)));
+            let q1b3 = vcombine_s8(load(row(6)), load(row(7)));
+
+            // The pairwise adds fold the four dots of a vector into one dot
+            // per sixteen values, so every lane of `p` is one scale group.
+            let p1 = vpaddq_s32(vdotq_s32(mzero, q1b0, q8b0), vdotq_s32(mzero, q1b1, q8b1));
+            let p2 = vpaddq_s32(vdotq_s32(mzero, q1b2, q8b2), vdotq_s32(mzero, q1b3, q8b3));
+            let p12 = vpaddq_s32(p1, p2);
+
+            // The two sign bits of every `qh` byte, collected into one byte
+            // per group of eight: bit 0 is the sign of the first group of the
+            // pair, bit 1 the sign of the second.
+            let qh32 =
+                u32::from_le_bytes([qh[qh_off], qh[qh_off + 1], qh[qh_off + 2], qh[qh_off + 3]]);
+            let aux32 = ((qh32 >> 3) & 0x0101_0101) | ((qh32 >> 6) & 0x0202_0202);
+            let aux8 = [
+                aux32 as u8,
+                (aux32 >> 8) as u8,
+                (aux32 >> 16) as u8,
+                (aux32 >> 24) as u8,
+            ];
+
+            // The signed sums of the `q8` values, one lane per group of eight.
+            let p3 = vpaddq_s32(
+                vdotq_s32(mzero, deltas[aux8[0] as usize], q8b0),
+                vdotq_s32(mzero, deltas[aux8[1] as usize], q8b1),
+            );
+            let p4 = vpaddq_s32(
+                vdotq_s32(mzero, deltas[aux8[2] as usize], q8b2),
+                vdotq_s32(mzero, deltas[aux8[3] as usize], q8b3),
+            );
+            let p34 = vpaddq_s32(p3, p4);
+
+            // The four 3-bit block scales of this 64-value step, one per
+            // group of sixteen values.
+            let scw = u16::from_le_bytes([sc[2 * (ib / 2)], sc[2 * (ib / 2) + 1]]);
+            let raw = [
+                scw as i32,
+                (scw >> 3) as i32,
+                (scw >> 6) as i32,
+                (scw >> 9) as i32,
+            ];
+            let scales_4 = vaddq_s32(
+                vshlq_n_s32(vandq_s32(vld1q_s32(raw.as_ptr()), mask), 1),
+                mone,
+            );
+
+            sumi1 = vmlaq_s32(sumi1, scales_4, p12);
+            sumi2 = vmlaq_s32(sumi2, scales_4, p34);
+
+            qs_off += 8;
+            qh_off += 4;
+        }
+
+        // `mul_add`, not `+= x * y`: llama.cpp is compiled with the C
+        // compiler's default floating-point contraction, so the multiply and
+        // the add are a single fused operation there. The difference is one
+        // rounding, and one rounding is exactly what a bit-exact comparison
+        // would catch.
+        let scaled = (vaddvq_s32(sumi2) as f32).mul_add(0.125f32, vaddvq_s32(sumi1) as f32);
+        sumf = (scale_f32 * q8k[i].d).mul_add(scaled, sumf);
+    }
+
+    sumf
+}
 
 #[target_feature(enable = "neon,dotprod")]
 pub(crate) unsafe fn vec_dot_iq4_nl_q8k_neon(iq4nl_data: &[u8], q8k: &[BlockQ8K]) -> f32 {
@@ -56,7 +1026,6 @@ pub(crate) unsafe fn vec_dot_iq4_nl_q8k_neon(iq4nl_data: &[u8], q8k: &[BlockQ8K]
 pub(crate) unsafe fn vec_dot_q4k_q8k_neon(q4k_data: &[u8], q8k: &[BlockQ8K]) -> f32 {
     use std::arch::aarch64::*;
 
-    let nb = q8k.len();
     let kmask1: u32 = 0x3f3f3f3f;
     let kmask2: u32 = 0x0f0f0f0f;
     let kmask3: u32 = 0x03030303;
@@ -65,7 +1034,7 @@ pub(crate) unsafe fn vec_dot_q4k_q8k_neon(q4k_data: &[u8], q8k: &[BlockQ8K]) -> 
 
     let mut total = 0.0f32;
 
-    for i in 0..nb {
+    for (i, q8_block) in q8k.iter().enumerate() {
         let boff = i * BLOCK_Q4K_SIZE;
         if boff + BLOCK_Q4K_SIZE > q4k_data.len() {
             break;
@@ -73,8 +1042,8 @@ pub(crate) unsafe fn vec_dot_q4k_q8k_neon(q4k_data: &[u8], q8k: &[BlockQ8K]) -> 
 
         let d_raw = u16::from_le_bytes([q4k_data[boff], q4k_data[boff + 1]]);
         let dmin_raw = u16::from_le_bytes([q4k_data[boff + 2], q4k_data[boff + 3]]);
-        let d = f16_to_f32(d_raw) * q8k[i].d;
-        let dmin = f16_to_f32(dmin_raw) * q8k[i].d;
+        let d = f16_to_f32(d_raw) * q8_block.d;
+        let dmin = f16_to_f32(dmin_raw) * q8_block.d;
 
         // --- Unpack scales and mins via NEON bit manipulation ---
         let sc_base = boff + 4;
@@ -236,7 +1205,6 @@ unsafe fn q5_group_dot<const G: i32>(
 pub(crate) unsafe fn vec_dot_q5k_q8k_neon(q5k_data: &[u8], q8k: &[BlockQ8K]) -> f32 {
     use std::arch::aarch64::*;
 
-    let nb = q8k.len();
     let nibble_mask = vdupq_n_u8(0x0F);
     let zero32 = vdupq_n_s32(0);
 
@@ -246,14 +1214,14 @@ pub(crate) unsafe fn vec_dot_q5k_q8k_neon(q5k_data: &[u8], q8k: &[BlockQ8K]) -> 
     let mut sums = vdupq_n_f32(0.0);
     let mut correction = 0.0f32;
 
-    for i in 0..nb {
+    for (i, q8_block) in q8k.iter().enumerate() {
         let boff = i * BLOCK_Q5K_SIZE;
         if boff + BLOCK_Q5K_SIZE > q5k_data.len() {
             break;
         }
-        let d = f16_to_f32(u16::from_le_bytes([q5k_data[boff], q5k_data[boff + 1]])) * q8k[i].d;
+        let d = f16_to_f32(u16::from_le_bytes([q5k_data[boff], q5k_data[boff + 1]])) * q8_block.d;
         let dmin =
-            -f16_to_f32(u16::from_le_bytes([q5k_data[boff + 2], q5k_data[boff + 3]])) * q8k[i].d;
+            -f16_to_f32(u16::from_le_bytes([q5k_data[boff + 2], q5k_data[boff + 3]])) * q8_block.d;
 
         // Eight scales and eight minimums, six bits each, packed in 12 bytes.
         // Each minimum covers the 32 activations of its group.
@@ -418,7 +1386,6 @@ unsafe fn q6_half_group(
 pub(crate) unsafe fn vec_dot_q6k_q8k_neon_bits(q6k_data: &[u8], q8k: &[BlockQ8K]) -> f32 {
     use std::arch::aarch64::*;
 
-    let nb = q8k.len();
     let nibble_mask = vdupq_n_u8(0x0F);
     let high_mask = vdupq_n_u8(0x03);
 
@@ -427,7 +1394,7 @@ pub(crate) unsafe fn vec_dot_q6k_q8k_neon_bits(q6k_data: &[u8], q8k: &[BlockQ8K]
     let mut sums_lo = vdupq_n_f32(0.0);
     let mut sums_hi = vdupq_n_f32(0.0);
 
-    for i in 0..nb {
+    for (i, q8_block) in q8k.iter().enumerate() {
         let boff = i * BLOCK_Q6K_SIZE;
         if boff + BLOCK_Q6K_SIZE > q6k_data.len() {
             break;
@@ -435,7 +1402,7 @@ pub(crate) unsafe fn vec_dot_q6k_q8k_neon_bits(q6k_data: &[u8], q8k: &[BlockQ8K]
         let d = f16_to_f32(u16::from_le_bytes([
             q6k_data[boff + 208],
             q6k_data[boff + 209],
-        ])) * q8k[i].d;
+        ])) * q8_block.d;
         // One signed scale per 16 elements.
         let scales = &q6k_data[boff + 192..boff + 208];
         let ql = q6k_data.as_ptr().add(boff);
@@ -518,14 +1485,13 @@ pub(crate) unsafe fn vec_dot_q6k_q8k_neon_bits(q6k_data: &[u8], q8k: &[BlockQ8K]
 pub(crate) unsafe fn vec_dot_q6k_q8k_neon(q6k_data: &[u8], q8k: &[BlockQ8K]) -> f32 {
     use std::arch::aarch64::*;
 
-    let nb = q8k.len();
     let nibble_mask = vdupq_n_u8(0x0F);
     let high_mask = vdupq_n_u8(0x03);
     let zero32 = vdupq_n_s32(0);
 
     let mut sums = vdupq_n_f32(0.0);
 
-    for i in 0..nb {
+    for (i, q8_block) in q8k.iter().enumerate() {
         let boff = i * BLOCK_Q6K_SIZE;
         if boff + BLOCK_Q6K_SIZE > q6k_data.len() {
             break;
@@ -533,7 +1499,7 @@ pub(crate) unsafe fn vec_dot_q6k_q8k_neon(q6k_data: &[u8], q8k: &[BlockQ8K]) -> 
         let d = f16_to_f32(u16::from_le_bytes([
             q6k_data[boff + 208],
             q6k_data[boff + 209],
-        ])) * q8k[i].d;
+        ])) * q8_block.d;
         let scales = &q6k_data[boff + 192..boff + 208];
         let ql = q6k_data.as_ptr().add(boff);
         let qh = q6k_data.as_ptr().add(boff + 128);

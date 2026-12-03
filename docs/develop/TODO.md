@@ -66,15 +66,33 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       无 AVX-512，它是那里唯一可用的单指令 int8 dot）、Granite Rapids / Zen 5（那里更优的
       是 zmm 版 `_mm512_dpbssd_epi32`）。前置：需要一台 `avxvnniint8` 机器实跑 parity
       测试（复用 `avxvnni.rs` 的 3 测试模板），本机无法验证，不能盲接 dispatch。
-- [ ] **IQ2/IQ3/IQ1 × Q8_K 的 NEON kernel（aarch64）** — 2026-11-21 的 AVX2 移植只覆盖
-      x86；aarch64 上这七个类型仍走 scalar（`neon_k.rs` 目前只有 iq4_nl 的 NEON）。
-      pinned llama.cpp `b96806d9` 的 `ggml-cpu/arch/arm/quants.c` 有全部七个的 NEON
-      kernel（iq2_xxs / iq2_xs / iq2_s / iq3_xxs / iq3_s / iq1_s / iq1_m，gate 在
-      `__ARM_FEATURE_DOTPROD`），按 AVX2 同款流程移植：结构对齐 + oracle 对拍。
-      **前置**：本机是 x86，NEON kernel 必须在 aarch64 机器上开发验证（含
-      `iq_avx2_matches_llama_cpp_oracle_bitwise` 的 ARM 版 oracle harness）；仓库当前
-      无 aarch64 CI 作业（见下方"aarch64 CI"条目），接入前先补交叉编译或 CI 门禁，
-      不盲接 dispatch。
+- [x] **IQ2/IQ3/IQ1 × Q8_K 的 NEON kernel（aarch64）** — 2026-12-03 完成。
+      七个类型（iq2_xxs / iq2_xs / iq2_s / iq3_xxs / iq3_s / iq1_s / iq1_m）全部按
+      pinned llama.cpp `b96806d9` 的 `ggml-cpu/arch/arm/quants.c` 的 **ARM** 版结构移植到
+      `src/ops/quant/neon_k.rs`，并接入 dispatch（`#[cfg(target_arch = "aarch64")]` +
+      `has_neon()` + `is_aarch64_feature_detected!("dotprod")`）。
+      **对齐目标是 llama.cpp 的 ARM kernel，不是 x86 AVX2 版**——两者浮点归约顺序本就不同，
+      各架构只与同架构的 llama.cpp kernel 逐位一致。
+      逐位对拍：新测试 `iq_neon_matches_llama_cpp_oracle_bitwise` 用 ARM 版 oracle harness
+      （`tools/oracle/iq_types/`，`RMI_LLAMA_ORACLE`）跑随机 super-block，七个类型全部
+      bit-exact；另有 `iq_*_neon_matches_scalar_random_superblocks`（无需外部依赖）与
+      `iq_dispatch_reaches_the_neon_kernels`（确认 dispatch 真的走到 NEON 而不是落到标量）。
+      **踩到的坑**（都写进了 kernel 的注释）：① C 编译器默认把 `a += b*c` 收缩成 FMA，
+      Rust 不会——必须用 `mul_add`，否则差一个舍入、逐位对不上；② llama.cpp 的 sign 表是
+      「每条 8 字节 ±1」，仓库原表是「每条 1 字节 bitmask」，二者是 LSB-first 等价，新增
+      `KEVEN_SIGNS_Q2XS` 并用 `the_expanded_sign_table_matches_the_bitmask` 锁住关系。
+      **CI 门禁**（前置项，已补）：新增 `aarch64` 作业——交叉编译
+      `cargo check --target aarch64-unknown-linux-gnu`，再用 qemu-user 跑
+      `ops::quant::neon_parity`。`-C target-feature=-dotprod` 让 dotprod 保持运行时探测，
+      `RMI_REQUIRE_DOTPROD=1` 让「模拟器跑不了这些 kernel」变成作业失败而不是静默跳过。
+      **实测**（kernel 级，`examples/bench_kquant_dot`，本机 aarch64）：scalar → NEON
+      3.9×–6.1×（iq2_xxs 6.1× / iq2_xs 5.4× / iq2_s 5.4× / iq3_xxs 5.3× / iq3_s 3.9× /
+      iq1_s 4.0× / iq1_m 4.4×）。
+      **更正本条目原话**：「本机是 x86」已过时——开发机现在是 aarch64（20 核，gcc 13.3，
+      `asimddp` 可用），七个 kernel 都在真机上跑过并与 llama.cpp 逐位对齐；「仓库当前无
+      aarch64 CI 作业」也已过时，本次新增了 `aarch64` 作业（qemu 跑测试，不是原生 runner）。
+      **未覆盖**：端到端真实权重（`models/Qwen3-0.6B-GGUF/*.gguf`）的 aarch64 吞吐没测——
+      本机没有这些 IQ 权重；x86 的 AVX2 kernel 未动（仍与 llama.cpp 的 x86 kernel 对齐）。
 - [~] **BF16 / F32 的 NEON token-tiled batched（TODO-019 的 aarch64 侧）** —
       BF16 的 aarch64 NEON tiled 路径已接入并完成逐位回归。F32 仍待做。token
       分块的 x86 AVX2 版已落地（见 TODO-019），aarch64 的 BF16 现已复用同一
