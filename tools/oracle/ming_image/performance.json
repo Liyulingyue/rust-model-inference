@@ -754,5 +754,40 @@
       "diffusion_and_postprocess_s": 195.622
     },
     "context": "The official reference decodes the Mac Q5_K weights and reuses saved conditioning. The CLI measurements include independent conditioning. The edit and reference runs overlapped."
+  },
+  "macos_f16_2026_12_03": {
+    "hardware": "Apple M3 Max, MoltenVK",
+    "rust_commit": "0bddd193917cc593b5d38625b910390ec3e58ad2",
+    "gguf_sha256": "3c7a7a08b558883598f471cbcf63996a1f369088935b7e881fd956a1264b8d25",
+    "input": "Fixed WELCOME sign and blue-circle reference prompts, 1024 x 1024, seed 42, one step",
+    "host_threads": 12,
+    "auto_cli_generate": {
+      "conditioning_s": 24.886,
+      "denoise_s": 226.008,
+      "decode_s": 28.658,
+      "wall_s": 281.222,
+      "device_attention_calls": 34,
+      "device_vae_convolutions": 37,
+      "cumulative_submissions": 5672
+    },
+    "auto_cli_edit": {
+      "conditioning_s": 82.649,
+      "denoise_s": 484.811,
+      "decode_s": 28.033,
+      "wall_s": 596.576,
+      "device_attention_calls": 34,
+      "device_vae_convolutions": 37,
+      "cumulative_submissions": 11464
+    },
+    "auto_http_edit": {
+      "conditioning_s": 91.190,
+      "denoise_s": 468.790,
+      "decode_s": 27.076,
+      "request_s": 587.194,
+      "wall_s": 588.360,
+      "device_attention_calls": 34,
+      "device_vae_convolutions": 37,
+      "cumulative_submissions": 11464
+    }
   }
 }
