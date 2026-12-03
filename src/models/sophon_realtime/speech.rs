@@ -2,7 +2,7 @@
 
 use super::{
     flow::{Flow, FlowRequest},
-    hift::HiFT,
+    hift::{HiFT, HiFTStream},
     talker::{tag_clean, SpeechTokens, Talker, TalkerStep},
 };
 use crate::compute::ComputePolicy;
@@ -244,13 +244,12 @@ impl SpeechEngine {
         let noise = Noise::new(request.seed, request.max_tokens)?;
         let mut tokens = Vec::new();
         let mut waveform = Vec::new();
-        let mut mel_history = MelHistory::default();
-        let mut emitted = 0;
+        let mut stream = HiFTStream::default();
         let mut cancelled = false;
         let mut error = None;
         let mut emit_prefix = |tokens: &[u32], finalize: bool| -> Result<bool, String> {
             super::check_cancelled(is_cancelled)?;
-            let prefix = render(
+            let chunk = render(
                 &flow,
                 &hift,
                 &voice,
@@ -258,19 +257,14 @@ impl SpeechEngine {
                 finalize,
                 request.stream,
                 &noise,
-                &mut mel_history,
+                &mut stream,
                 &self.pool,
                 is_cancelled,
             )?;
             super::check_cancelled(is_cancelled)?;
-            if prefix.len() < emitted {
-                return Err("streamed speech prefix became shorter".into());
-            }
-            let chunk = &prefix[emitted..];
-            let accepted = chunk.is_empty() || emit(chunk);
+            let accepted = chunk.is_empty() || emit(&chunk);
             if accepted {
-                waveform.extend_from_slice(chunk);
-                emitted = prefix.len();
+                waveform.extend_from_slice(&chunk);
             }
             Ok(accepted)
         };
@@ -470,27 +464,6 @@ struct Noise {
     excitation: Vec<f32>,
 }
 
-#[derive(Default)]
-struct MelHistory {
-    mel: Vec<f32>,
-    frames: usize,
-}
-
-impl MelHistory {
-    fn append_prefix(&mut self, prefix: &[f32], frames: usize) -> Result<(), String> {
-        if frames < self.frames || prefix.len() != 80 * frames {
-            return Err("invalid streamed mel prefix".into());
-        }
-        let mut mel = Vec::with_capacity(prefix.len());
-        for channel in 0..80 {
-            mel.extend_from_slice(&self.mel[channel * self.frames..(channel + 1) * self.frames]);
-            mel.extend_from_slice(&prefix[channel * frames + self.frames..(channel + 1) * frames]);
-        }
-        self.mel = mel;
-        self.frames = frames;
-        Ok(())
-    }
-}
 impl Noise {
     fn new(seed: u64, max_tokens: usize) -> Result<Self, String> {
         if max_tokens == 0 || max_tokens > 1250 {
@@ -528,7 +501,7 @@ fn render(
     finalize: bool,
     streaming: bool,
     noise: &Noise,
-    history: &mut MelHistory,
+    stream: &mut HiFTStream,
     pool: &ComputePool,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<f32>, String> {
@@ -543,25 +516,14 @@ fn render(
     request.streaming = streaming;
     request.finalize = finalize;
     let mel = flow.infer_until(&request, pool, cancelled)?;
-    // Flow recomputes the prefix; the reference only commits newly produced mel frames.
-    history.append_prefix(&mel.mel, mel.frames)?;
-    let f0_frames = history
-        .frames
-        .checked_sub(if finalize { 0 } else { 3 })
-        .ok_or("not enough vocoder lookahead")?;
+    if streaming {
+        return stream.push_until(hift, &mel.mel, finalize, &noise.excitation, pool, cancelled);
+    }
     let excitation = noise
         .excitation
-        .get(..f0_frames * 480 * 9)
+        .get(..mel.frames * 480 * 9)
         .ok_or("speech exceeds the excitation budget")?;
-    // shortcut: recompute HiFT history; use a bounded phase-carry window for long-stream performance.
-    hift.synthesize_until(
-        &history.mel,
-        history.frames,
-        finalize,
-        excitation,
-        pool,
-        cancelled,
-    )
+    hift.synthesize_until(&mel.mel, mel.frames, finalize, excitation, pool, cancelled)
 }
 
 #[cfg(test)]
@@ -629,19 +591,6 @@ mod tests {
         assert_eq!(prefix, None);
     }
 
-    #[test]
-    fn streaming_mel_keeps_committed_frames_when_flow_recomputes_them() {
-        let mut history = MelHistory::default();
-        let first: Vec<_> = (0..80).flat_map(|c| [c as f32, 1.]).collect();
-        history.append_prefix(&first, 2).unwrap();
-        let next: Vec<_> = (0..80).flat_map(|_| [-1., -2., 3., 4.]).collect();
-        history.append_prefix(&next, 4).unwrap();
-        for (c, row) in history.mel.chunks_exact(4).enumerate() {
-            assert_eq!(row, [c as f32, 1., 3., 4.]);
-        }
-        assert!(history.append_prefix(&first, 2).is_err());
-        assert!(history.append_prefix(&[], 5).is_err());
-    }
     #[test]
     fn noise_prefix_is_stable_when_streams_grow() {
         let noise = Noise::new(42, 1).unwrap();

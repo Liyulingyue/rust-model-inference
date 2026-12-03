@@ -10,6 +10,7 @@ use crate::ops::nn::Linear;
 
 const MEL: usize = 80;
 const HARMONICS: usize = 9;
+const EXCITATION_PER_FRAME: usize = SAMPLES_PER_FRAME * HARMONICS;
 pub const SAMPLE_RATE: usize = 24_000;
 pub const SAMPLES_PER_FRAME: usize = 480;
 
@@ -24,6 +25,94 @@ pub struct HiFT<'a> {
     source_blocks: Vec<ResBlock>,
     blocks: Vec<ResBlock>,
     post: Conv,
+}
+
+#[derive(Default)]
+pub(super) struct HiFTStream {
+    mel: Vec<f32>,
+    frames: usize,
+    first_frame: usize,
+    emitted_samples: usize,
+    source: Vec<f32>,
+    phase: [f64; HARMONICS],
+}
+
+impl HiFTStream {
+    pub(super) fn push_until(
+        &mut self,
+        hift: &HiFT<'_>,
+        prefix: &[f32],
+        finalize: bool,
+        noise: &[f32],
+        pool: &ComputePool,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<f32>, String> {
+        // The causal vocoder stack and centered STFT reach fewer than 64 mel frames back.
+        const LOOKBACK: usize = 64;
+        // Four causal pitch convolutions each retain two frames to the left.
+        const PITCH_LOOKBACK: usize = 8;
+
+        super::check_cancelled(cancelled)?;
+        let frames = prefix.len() / MEL;
+        validate_mel(prefix, frames, finalize)?;
+        if frames < self.frames {
+            return Err("streamed mel prefix became shorter".into());
+        }
+        let source_end = self.first_frame + self.source.len() / SAMPLES_PER_FRAME;
+        let pitch_frames = frames - if finalize { 0 } else { 3 };
+        if pitch_frames == source_end {
+            return Ok(Vec::new());
+        }
+        let noise = noise
+            .get(source_end * EXCITATION_PER_FRAME..pitch_frames * EXCITATION_PER_FRAME)
+            .ok_or("speech exceeds the excitation budget")?;
+        let window = frames - self.first_frame;
+        let mel = self.append_mel(prefix, frames);
+        let pitch_start = source_end.saturating_sub(PITCH_LOOKBACK);
+        let pitch_input = crop_channels(&mel, MEL, window, pitch_start - self.first_frame..window);
+        let pitch = hift.predict_f0(&pitch_input, frames - pitch_start, finalize, pool)?;
+        super::check_cancelled(cancelled)?;
+        let mut phase = self.phase;
+        let mut source = self.source.clone();
+        source.extend(hift.project_source(
+            &pitch[source_end - pitch_start..],
+            noise,
+            &mut phase,
+            pool,
+        )?);
+
+        let decode_frames = pitch_frames - self.first_frame;
+        let input = crop_channels(&mel, MEL, window, 0..decode_frames);
+        let mut waveform =
+            hift.decode_until(&input, decode_frames, &source, finalize, pool, cancelled)?;
+        super::check_cancelled(cancelled)?;
+        let skip = self.emitted_samples - self.first_frame * SAMPLES_PER_FRAME;
+        if skip > waveform.len() {
+            return Err("streamed speech prefix became shorter".into());
+        }
+        waveform.drain(..skip);
+
+        self.emitted_samples += waveform.len();
+        let start = (self.emitted_samples / SAMPLES_PER_FRAME).saturating_sub(LOOKBACK);
+        let discard = start - self.first_frame;
+        self.mel = crop_channels(&mel, MEL, window, discard..window);
+        source.drain(..discard * SAMPLES_PER_FRAME);
+        self.source = source;
+        self.phase = phase;
+        self.first_frame = start;
+        self.frames = frames;
+        Ok(waveform)
+    }
+
+    fn append_mel(&self, prefix: &[f32], frames: usize) -> Vec<f32> {
+        let retained = self.frames - self.first_frame;
+        let mut mel = Vec::with_capacity(MEL * (frames - self.first_frame));
+        for (channel, row) in prefix.chunks_exact(frames).enumerate() {
+            mel.extend_from_slice(&self.mel[channel * retained..(channel + 1) * retained]);
+            mel.extend_from_slice(&row[self.frames..]);
+        }
+        mel
+    }
 }
 
 impl<'a> HiFT<'a> {
@@ -196,20 +285,31 @@ impl<'a> HiFT<'a> {
         super::check_cancelled(cancelled)?;
         let f0 = self.predict_f0(mel, frames, finalize, pool)?;
         super::check_cancelled(cancelled)?;
-        let expected = f0.len() * SAMPLES_PER_FRAME * HARMONICS;
+        let source = self.project_source(&f0, noise, &mut [0.; HARMONICS], pool)?;
+        let cropped = crop_channels(mel, MEL, frames, 0..f0.len());
+        self.decode_until(&cropped, f0.len(), &source, finalize, pool, cancelled)
+    }
+
+    fn project_source(
+        &self,
+        f0: &[f32],
+        noise: &[f32],
+        phase: &mut [f64; HARMONICS],
+        pool: &ComputePool,
+    ) -> Result<Vec<f32>, String> {
+        let expected = f0.len() * EXCITATION_PER_FRAME;
         if noise.len() != expected || noise.iter().any(|n| !n.is_finite()) {
             return Err(format!(
                 "HiFT excitation must contain {expected} finite values"
             ));
         }
-        let harmonics = excitation(&f0, noise)?;
+        let harmonics = excitation(f0, noise, phase)?;
         let mut source =
             self.execution
                 .linear(&self.source, pool, &harmonics, f0.len() * SAMPLES_PER_FRAME)?;
         source.iter_mut().for_each(|x| *x = x.tanh());
         trace("source", &[source.len()], &source);
-        let cropped = crop_channels(mel, MEL, frames, f0.len());
-        self.decode_until(&cropped, f0.len(), &source, finalize, pool, cancelled)
+        Ok(source)
     }
 
     pub fn decode(
@@ -259,7 +359,7 @@ impl<'a> HiFT<'a> {
             let keep = source_frames
                 .checked_sub(480)
                 .ok_or("HiFT source too short")?;
-            spectrum = crop_channels(&spectrum, 18, source_frames, keep);
+            spectrum = crop_channels(&spectrum, 18, source_frames, 0..keep);
             source_frames = keep;
         }
         for stage in 0..3 {
@@ -482,11 +582,16 @@ fn snake(values: &mut [f32], frames: usize, alpha: &[f32]) -> Result<(), String>
     }
     finite("Snake", values)
 }
-fn crop_channels(input: &[f32], channels: usize, frames: usize, keep: usize) -> Vec<f32> {
-    debug_assert!(keep <= frames && input.len() == channels * frames);
+fn crop_channels(
+    input: &[f32],
+    channels: usize,
+    frames: usize,
+    keep: std::ops::Range<usize>,
+) -> Vec<f32> {
+    debug_assert!(keep.end <= frames && input.len() == channels * frames);
     input
         .chunks_exact(frames)
-        .flat_map(|row| row[..keep].iter().copied())
+        .flat_map(|row| row[keep.clone()].iter().copied())
         .collect()
 }
 fn nearest(
@@ -513,11 +618,10 @@ fn reflect_left_one(input: &[f32], channels: usize, frames: usize) -> Result<Vec
         .collect())
 }
 
-fn excitation(f0: &[f32], noise: &[f32]) -> Result<Vec<f32>, String> {
-    if noise.len() != f0.len() * SAMPLES_PER_FRAME * HARMONICS {
+fn excitation(f0: &[f32], noise: &[f32], phase: &mut [f64; HARMONICS]) -> Result<Vec<f32>, String> {
+    if noise.len() != f0.len() * EXCITATION_PER_FRAME {
         return Err("invalid excitation length".into());
     }
-    let mut phase = [0.0f64; HARMONICS];
     let mut output = vec![0.0; noise.len()];
     for (frame, &frequency) in f0.iter().enumerate() {
         let voiced = frequency > 10.0;
@@ -711,9 +815,122 @@ mod tests {
     #[test]
     fn unvoiced_excitation_uses_uniform_noise_and_no_sine() {
         let noise = vec![0.6; 480 * 9];
-        let result = excitation(&[0.], &noise).unwrap();
+        let mut phase = [0.; HARMONICS];
+        let result = excitation(&[0.], &noise, &mut phase).unwrap();
         assert!(result.iter().all(|v| (*v - 0.02).abs() < 1e-7));
-        assert!(excitation(&[1.], &[]).is_err());
+        assert!(excitation(&[1.], &[], &mut phase).is_err());
+    }
+
+    #[test]
+    fn committed_stream_mel_keeps_the_tail_when_flow_revises_the_prefix() {
+        let stream = HiFTStream {
+            mel: (0..MEL).map(|channel| channel as f32).collect(),
+            frames: 2,
+            first_frame: 1,
+            ..Default::default()
+        };
+        let prefix: Vec<_> = (0..MEL).flat_map(|_| [-1., -2., 3., 4.]).collect();
+        for (channel, row) in stream.append_mel(&prefix, 4).chunks_exact(3).enumerate() {
+            assert_eq!(row, [channel as f32, 3., 4.]);
+        }
+    }
+
+    #[test]
+    fn excitation_carries_phase_across_stream_chunks() {
+        let pitch = [110.0, 7.0, 230.0];
+        let split = 2 * SAMPLES_PER_FRAME * HARMONICS;
+        let noise = vec![0.25; pitch.len() * SAMPLES_PER_FRAME * HARMONICS];
+        let expected = excitation(&pitch, &noise, &mut [0.; HARMONICS]).unwrap();
+        let mut phase = [0.; HARMONICS];
+        let mut actual = excitation(&pitch[..2], &noise[..split], &mut phase).unwrap();
+        actual.extend(excitation(&pitch[2..], &noise[split..], &mut phase).unwrap());
+        assert!(actual
+            .iter()
+            .zip(expected)
+            .all(|(&a, b)| (a - b).abs() <= 1e-7));
+    }
+
+    #[test]
+    #[ignore = "requires local HiFT GGUF weights"]
+    fn real_hift_stream_bounds_history_and_matches_prefix_replay() {
+        use rand::{rngs::StdRng, Rng, SeedableRng};
+        use std::time::Instant;
+
+        let compute = crate::models::sophon_realtime::tests::compute_policy();
+        let source =
+            crate::core::loader::GGUFLoader::from_file(&std::env::var("RMI_SOPHON_HIFT").unwrap())
+                .unwrap();
+        let hift = HiFT::load_with_compute(&source, compute).unwrap();
+        let pool = ComputePool::new(4);
+        let mut rng = StdRng::seed_from_u64(0);
+        let frames = 104;
+        let mel: Vec<_> = (0..MEL * frames)
+            .map(|_| rng.gen_range(-7.0..-1.0))
+            .collect();
+        let noise: Vec<_> = (0..frames * SAMPLES_PER_FRAME * HARMONICS)
+            .map(|_| rng.gen::<f32>())
+            .collect();
+        let mut stream = HiFTStream::default();
+        let mut emitted = 0;
+        let mut reference_time = std::time::Duration::ZERO;
+        let mut stream_time = std::time::Duration::ZERO;
+        let mut max_error = 0.0f64;
+        let mut max_history = 0;
+        for (frames, finalize) in [
+            (20, false),
+            (50, false),
+            (80, false),
+            (100, false),
+            (104, true),
+        ] {
+            let prefix = crop_channels(&mel, MEL, 104, 0..frames);
+            let pitch_frames = frames - if finalize { 0 } else { 3 };
+            let started = Instant::now();
+            let reference = hift
+                .synthesize(
+                    &prefix,
+                    frames,
+                    finalize,
+                    &noise[..pitch_frames * SAMPLES_PER_FRAME * HARMONICS],
+                    &pool,
+                )
+                .unwrap();
+            reference_time += started.elapsed();
+            let started = Instant::now();
+            let actual = stream
+                .push_until(&hift, &prefix, finalize, &noise, &pool, &|| false)
+                .unwrap();
+            stream_time += started.elapsed();
+            let expected = &reference[emitted..];
+            let output_frames = frames - if finalize { 0 } else { 8 };
+            assert_eq!(reference.len(), output_frames * SAMPLES_PER_FRAME);
+            assert_eq!(actual.len(), expected.len());
+            let error: f64 = actual
+                .iter()
+                .zip(expected)
+                .map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2))
+                .sum();
+            let norm: f64 = expected.iter().map(|&v| f64::from(v).powi(2)).sum();
+            let relative_rmse = (error / norm).sqrt();
+            assert!(
+                relative_rmse <= 0.01,
+                "frames={frames}, rRMSE={relative_rmse}"
+            );
+            max_error = max_error.max(relative_rmse);
+            let retained = stream.mel.len() / MEL;
+            max_history = max_history.max(retained);
+            assert!(
+                retained <= 72,
+                "HiFT retained {retained} frames after a {frames}-frame prefix"
+            );
+            assert!(stream.source.len() <= 69 * SAMPLES_PER_FRAME);
+            emitted = reference.len();
+        }
+        println!(
+            "{compute:?}: {emitted} samples, {max_history} retained mel frames, waveform rRMSE {max_error:.8e}, prefix replay {:.3}s, stream {:.3}s",
+            reference_time.as_secs_f64(),
+            stream_time.as_secs_f64()
+        );
     }
 }
 
