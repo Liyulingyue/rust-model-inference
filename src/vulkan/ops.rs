@@ -8321,11 +8321,12 @@ fn row_word(
 /// The row kernel therefore stays the default. `RMI_GPU_KQUANT_TILED=1`
 /// opts into the tiled kernel for measurement.
 ///
-/// The tiled shaders are bit-exact against the CPU kernel **of the
-/// architecture they run on**: the x86 one transcribes the AVX2 kernel
-/// (`vec_dot_q4k_q8k_avx2`), the aarch64 one transcribes the NEON kernel
-/// (`vec_dot_q4k_q8k_neon`). The two CPU kernels round differently, so there
-/// is no single transcription that matches both.
+/// The tiled shaders transcribe the **shared** K-quant order (see
+/// `src/ops/quant/kquant_i32_first.rs`), and the CPU kernels of both
+/// architectures follow that same order now: the x86 AVX2 one
+/// (`vec_dot_q4k_q8k_avx2`) and the aarch64 NEON one
+/// (`vec_dot_q4k_q8k_neon`) both implement it. So there is a single
+/// transcription, and the shader has no architecture switch.
 fn kquant_tiled_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -11752,9 +11753,9 @@ mod tests {
                     if trimmed.contains("barrier()") {
                         if let Some(branch) = valid_row_depth {
                             panic!(
-                                "a K-quant shader has a barrier inside `if (valid_row)` \
-                                 (line {}): a barrier in non-uniform control flow is \
-                                 undefined",
+                                "a K-quant shader has a barrier inside a `valid_row` \
+                                 branch (line {}): a barrier in non-uniform control flow \
+                                 is undefined",
                                 number + 1
                             );
                         }
