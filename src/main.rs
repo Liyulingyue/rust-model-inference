@@ -1414,6 +1414,7 @@ fn main() {
                 options.effective_repetition_penalty(),
                 options.chat_template.as_deref(),
                 &jinja_options,
+                options.dspark_model.as_deref().map(std::path::Path::new),
             ));
         } else {
             app::run_or_exit(app::run_inference(
@@ -1433,6 +1434,7 @@ fn main() {
                 options.effective_repetition_penalty(),
                 options.chat_template.as_deref(),
                 &jinja_options,
+                options.dspark_model.as_deref().map(std::path::Path::new),
             ));
         }
     } else {

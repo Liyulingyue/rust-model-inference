@@ -27,31 +27,46 @@ pub(crate) struct Session<'m, 'a> {
     /// The DSpark taps: the visits whose *input* hidden state the draft
     /// reads, and where their rows are kept.
     dspark: Option<DsparkTaps>,
+    /// The per-row snapshots of the convolution state, taken when the
+    /// session is asked for them.  The DSpark rollback needs the state of
+    /// the rows the target accepted, and the convolution histories are
+    /// shift registers: the state after a row cannot be rebuilt from the
+    /// state after the batch without the rows' inputs.
+    snapshots: Option<Vec<Vec<f32>>>,
+    /// Whether every row's logits are collected, not just the last one.
+    ///
+    /// The speculative verification needs them all: the logits of row `i`
+    /// say what the target would produce at the position of draft `i`.
+    collect_all_logits: bool,
+    /// The collected logits, one row each.
+    logits_rows: Vec<Vec<f32>>,
 }
 
 /// Map the DSpark tap ids to the slots their visits run in.
 ///
 /// llama.cpp numbers the visits the way the loop runs them: the prelude
 /// layers, then every pass through the core layers, then the closing
-/// layers.  The cache slot of a visit is a different number (the repeated
-/// core layers get their own slots, the closing layers reuse the physical
-/// ones), so the tap ids have to be translated.
+/// layers (`llama_model_inkling2_loop::graph`).  The cache slot of a
+/// visit is a different number -- the repeated core layers get their own
+/// slots, the closing layers reuse the physical ones -- so the tap ids
+/// have to be translated.
 ///
 /// A tap id equal to the visit count is the model's final output, which no
 /// visit produces: it is `None` here.
-#[allow(dead_code)] // wired up with the DSpark entry point
-pub(crate) fn dspark_tap_slots(cfg: &Config, taps: &[usize]) -> Vec<Option<usize>> {
+pub(crate) fn dspark_tap_slots(
+    cfg: &Config,
+    physical: usize,
+    taps: &[usize],
+) -> Vec<Option<usize>> {
     let core = cfg.end - cfg.start;
-    let n_visits = cfg.start + cfg.passes * core + (cfg.end - cfg.end);
-    let _ = n_visits;
-    let closing = cfg.end..;
-    let _ = closing;
+    let closing_start = cfg.start + cfg.passes * core;
+    let n_visits = closing_start + (physical - cfg.end);
     let mut out = Vec::with_capacity(taps.len());
     for &tap in taps {
         if tap < cfg.start {
             // A prelude layer: the visit id is the layer.
             out.push(Some(tap));
-        } else if tap < cfg.start + cfg.passes * core {
+        } else if tap < closing_start {
             // A core layer: the visit id counts the passes.
             let offset = tap - cfg.start;
             let pass = offset / core;
@@ -60,14 +75,15 @@ pub(crate) fn dspark_tap_slots(cfg: &Config, taps: &[usize]) -> Vec<Option<usize
                 layer
             } else {
                 // The repeated core layers get their own slots.
-                cfg.end + (pass - 1) * core + (layer - cfg.start)
+                physical + (pass - 1) * core + (layer - cfg.start)
             };
             out.push(Some(slot));
+        } else if tap < n_visits {
+            // A closing layer: the visit id counts them after the core.
+            out.push(Some(cfg.end + (tap - closing_start)));
         } else {
-            // The closing layers: the visit id counts them after the core.
-            let closing_start = cfg.start + cfg.passes * core;
-            let layer = cfg.end + (tap - closing_start);
-            out.push(Some(layer));
+            // The model's final output: no visit produces it.
+            out.push(None);
         }
     }
     out
@@ -75,25 +91,52 @@ pub(crate) fn dspark_tap_slots(cfg: &Config, taps: &[usize]) -> Vec<Option<usize
 
 /// The DSpark target taps of one session.
 ///
-/// Upstream numbers the visits the way llama.cpp does: the prelude layers
-/// first, then each pass through the core layers, then the closing layers.
-/// For the visits the DSpark draft taps (the core and the prelude) that
-/// numbering is the same as the cache slot the visit runs in, so the tap
-/// ids are used as slots directly.  The last tap is the model's final
-/// output, which no visit produces.
+/// The taps are the visits whose *input* hidden state the draft reads,
+/// plus the model's final output: the draft's encoder fuses them into one
+/// row per token, in the draft's order.
 struct DsparkTaps {
-    /// The tapped visits, in the draft's order.
-    visits: Vec<usize>,
-    /// The rows of the captured features: `rows * visits.len() * width`.
+    /// The taps in the draft's order: the visit's cache slot, or `None`
+    /// for the model's final output.
+    taps: Vec<Option<usize>>,
+    /// The captured features, indexed by the token's position:
+    /// `capacity * taps.len() * width`.
+    ///
+    /// The position is the index, not a running counter: a rejected draft
+    /// rolls the session's position back, and the next round's row at the
+    /// same position overwrites the rejected one.
     features: Vec<f32>,
     /// The width of one hidden state.
     width: usize,
     /// The rows captured so far.
     rows: usize,
-    /// The final output's row, kept apart: it is the last tap and only
-    /// exists once the whole forward pass is done.
-    final_row: Vec<f32>,
-    final_rows: usize,
+}
+
+/// The rollback state of one speculative verification.
+///
+/// The Inkling 2 loop keeps its state in two places: the KV ring buffer
+/// (one row per position) and the short convolution histories (one per
+/// visit).  A rejected draft left both behind, so the target has to put
+/// them back the way they were before the rejected rows ran.
+///
+/// Upstream keeps the convolution state in the cache cells (llama.cpp's
+/// recurrent state), so dropping the cells drops it too; here the two
+/// live apart and the rollback has to handle both.
+pub(crate) struct Rollback {
+    /// The convolution state after every row of the verification batch.
+    rows: Vec<Vec<f32>>,
+    /// The KV slots the batch overwrote: one per visit and per row after
+    /// the first.
+    kv: Vec<Vec<KvSlot>>,
+}
+
+/// One visit's saved KV row.
+struct KvSlot {
+    /// The ring buffer slot.
+    slot: usize,
+    /// The saved keys.
+    k: Vec<f32>,
+    /// The saved values.
+    v: Vec<f32>,
 }
 
 fn convolve(
@@ -201,7 +244,7 @@ impl<'m, 'a> Session<'m, 'a> {
         model: &'m Model<'a>,
         format: KvFormat,
         capacity: usize,
-        taps: &[usize],
+        taps: &[Option<usize>],
     ) -> Result<Self, String> {
         let cfg = &model.cfg;
         if capacity == 0 || capacity > cfg.context {
@@ -254,12 +297,10 @@ impl<'m, 'a> Session<'m, 'a> {
             None
         } else {
             Some(DsparkTaps {
-                visits: taps.to_vec(),
+                taps: taps.to_vec(),
                 features: vec![0.0; capacity * taps.len() * cfg.width],
                 width: cfg.width,
                 rows: 0,
-                final_row: vec![0.0; capacity * cfg.width],
-                final_rows: 0,
             })
         };
         Ok(Self {
@@ -271,48 +312,202 @@ impl<'m, 'a> Session<'m, 'a> {
             q8: vec![0; max_in],
             scales: vec![0.0; max_in.div_ceil(32)],
             dspark,
+            snapshots: None,
+            collect_all_logits: false,
+            logits_rows: Vec::new(),
         })
     }
 
-    /// The captured target features, one row per token: the tapped visits
-    /// concatenated in the draft's order.
-    #[allow(dead_code)] // wired up with the DSpark entry point
-    pub(crate) fn dspark_features(&self) -> Option<&[f32]> {
-        let taps = self.dspark.as_ref()?;
-        Some(&taps.features[..taps.rows * taps.visits.len() * taps.width])
+    /// Collect every row's logits, not just the last one.
+    ///
+    /// The rows are cleared when the next forward pass starts.
+    pub(crate) fn set_collect_all_logits(&mut self, collect: bool) {
+        self.collect_all_logits = collect;
     }
 
-    /// The model's final output for every row, the last DSpark tap.
-    #[allow(dead_code)] // wired up with the DSpark entry point
-    pub(crate) fn dspark_final(&self) -> Option<&[f32]> {
+    /// The logits of one collected row.
+    pub(crate) fn logits_row(&self, row: usize) -> Result<&[f32], String> {
+        self.logits_rows
+            .get(row)
+            .map(|row| row.as_slice())
+            .ok_or_else(|| format!("the Inkling 2 session has no logits for row {row}"))
+    }
+
+    /// The width of one captured row: the taps, concatenated.
+    pub(crate) fn dspark_feature_width(&self) -> Option<usize> {
         let taps = self.dspark.as_ref()?;
-        Some(&taps.final_row[..taps.final_rows * taps.width])
+        Some(taps.taps.len() * taps.width)
+    }
+
+    /// The captured target features, indexed by the token's position: the
+    /// tapped visits and the model's final output, concatenated in the
+    /// draft's order.
+    pub(crate) fn dspark_features(&self) -> Option<&[f32]> {
+        let taps = self.dspark.as_ref()?;
+        Some(&taps.features)
     }
 
     /// Record one tap's hidden state.
     fn capture_tap(&mut self, visit: usize, values: &[f32]) {
+        let position = self.position;
         let Some(taps) = self.dspark.as_mut() else {
             return;
         };
-        let Some(slot) = taps.visits.iter().position(|&tap| tap == visit) else {
+        let Some(slot) = taps.taps.iter().position(|&tap| tap == Some(visit)) else {
             return;
         };
-        let row = taps.rows;
         let width = taps.width;
-        let at = (row * taps.visits.len() + slot) * width;
+        let at = (position * taps.taps.len() + slot) * width;
         taps.features[at..at + width].copy_from_slice(&values[..width]);
     }
 
     /// Record the model's final output.
     fn capture_final(&mut self, values: &[f32]) {
+        let position = self.position;
         let Some(taps) = self.dspark.as_mut() else {
             return;
         };
+        let Some(slot) = taps.taps.iter().position(|&tap| tap.is_none()) else {
+            return;
+        };
         let width = taps.width;
-        let row = taps.final_rows;
-        let at = row * width;
-        taps.final_row[at..at + width].copy_from_slice(&values[..width]);
-        taps.final_rows += 1;
+        let at = (position * taps.taps.len() + slot) * width;
+        taps.features[at..at + width].copy_from_slice(&values[..width]);
+    }
+
+    /// The convolution state of every visit, in visit order.
+    ///
+    /// The short convolution histories are the only state the loop keeps
+    /// outside the KV cache; a rejected draft has to put them back.
+    fn conv_state(&self) -> Vec<f32> {
+        let total: usize = self
+            .states
+            .iter()
+            .map(|state| state.k.len() + state.v.len() + state.attention.len() + state.ffn.len())
+            .sum();
+        let mut out = Vec::with_capacity(total);
+        for state in &self.states {
+            out.extend_from_slice(&state.k);
+            out.extend_from_slice(&state.v);
+            out.extend_from_slice(&state.attention);
+            out.extend_from_slice(&state.ffn);
+        }
+        out
+    }
+
+    /// Put the convolution state back.
+    fn restore_conv_state(&mut self, saved: &[f32]) {
+        let mut at = 0usize;
+        for state in &mut self.states {
+            for history in [
+                &mut state.k,
+                &mut state.v,
+                &mut state.attention,
+                &mut state.ffn,
+            ] {
+                let n = history.len();
+                if at + n > saved.len() {
+                    return;
+                }
+                history.copy_from_slice(&saved[at..at + n]);
+                at += n;
+            }
+        }
+    }
+
+    /// Save the KV rows the positions will overwrite.
+    ///
+    /// The KV cache is a ring buffer: the row of a position is overwritten
+    /// by the next token that lands on the same slot.  A rejected draft
+    /// leaves its rows behind, and the next round's window would read
+    /// them, so they have to be restored.
+    fn save_kv_rows(&self, positions: &[usize]) -> Vec<Vec<KvSlot>> {
+        let mut out = Vec::with_capacity(self.states.len());
+        for state in &self.states {
+            let width = match &state.kv {
+                KvCache::F16(cache) => cache.k.len() / state.slots.max(1),
+                KvCache::F32(cache) => cache.k.len() / state.slots.max(1),
+            };
+            let mut rows = Vec::with_capacity(positions.len());
+            for &position in positions {
+                let slot = position % state.slots.max(1);
+                let at = slot * width;
+                let mut k = vec![0.0f32; width];
+                let mut v = vec![0.0f32; width];
+                match &state.kv {
+                    KvCache::F16(cache) => {
+                        f16_slice_to_f32(&cache.k[at..at + width], &mut k);
+                        f16_slice_to_f32(&cache.v[at..at + width], &mut v);
+                    }
+                    KvCache::F32(cache) => {
+                        k.copy_from_slice(&cache.k[at..at + width]);
+                        v.copy_from_slice(&cache.v[at..at + width]);
+                    }
+                }
+                rows.push(KvSlot { slot, k, v });
+            }
+            out.push(rows);
+        }
+        out
+    }
+
+    /// Put one visit's saved KV row back.
+    fn restore_kv_row(&mut self, visit: usize, saved: &KvSlot) {
+        let state = &mut self.states[visit];
+        let width = saved.k.len();
+        let at = saved.slot * width;
+        match &mut state.kv {
+            KvCache::F16(cache) => {
+                f32_slice_to_f16(&saved.k, &mut cache.k[at..at + width]);
+                f32_slice_to_f16(&saved.v, &mut cache.v[at..at + width]);
+            }
+            KvCache::F32(cache) => {
+                cache.k[at..at + width].copy_from_slice(&saved.k);
+                cache.v[at..at + width].copy_from_slice(&saved.v);
+            }
+        }
+    }
+
+    /// Ask the session to snapshot the convolution state after every row.
+    pub(crate) fn begin_snapshots(&mut self) {
+        self.snapshots = Some(Vec::new());
+    }
+
+    /// Take the rollback state of a verification batch.
+    ///
+    /// `positions` are the positions of the batch's rows.  The
+    /// convolution state after every row is kept, and the KV rows the
+    /// rows after the first will overwrite are saved.
+    pub(crate) fn save_rollback(&mut self, positions: &[usize]) -> Rollback {
+        let rows = self.snapshots.take().unwrap_or_default();
+        let kv = self.save_kv_rows(positions.get(1..).unwrap_or_default());
+        Rollback { rows, kv }
+    }
+
+    /// Put the state back to the row the target accepted.
+    ///
+    /// `accepted` is the number of accepted drafts, so the rows
+    /// `0 ..= accepted` are committed and the rows after them are not.
+    pub(crate) fn restore_rollback(
+        &mut self,
+        rollback: &Rollback,
+        accepted: usize,
+        positions: &[usize],
+    ) {
+        if let Some(state) = rollback.rows.get(accepted) {
+            self.restore_conv_state(state);
+        }
+        for row in (accepted + 1)..positions.len() {
+            let index = row - 1;
+            for (visit, rows) in rollback.kv.iter().enumerate() {
+                if let Some(saved) = rows.get(index) {
+                    self.restore_kv_row(visit, saved);
+                }
+            }
+        }
+        if let Some(position) = positions.get(accepted) {
+            self.position = position + 1;
+        }
     }
 
     fn project(&mut self, weight: &Weight<'_>, x: &[f32]) -> Result<Vec<f32>, String> {
@@ -578,6 +773,9 @@ impl<'m, 'a> Session<'m, 'a> {
             );
         }
         let mut output = Vec::new();
+        if self.collect_all_logits {
+            self.logits_rows.clear();
+        }
         for (index, &id) in tokens.iter().enumerate() {
             let model = self.model;
             let cfg = &model.cfg;
@@ -617,32 +815,46 @@ impl<'m, 'a> Session<'m, 'a> {
                 cur = self.layer(i, i, cur, &mut blocks, None)?;
             }
             // The final output is the last DSpark tap, so the draft needs it
-            // for every row; the logits only for the last one.
+            // for every row; the logits only for the last one, unless the
+            // speculative verification asks for all of them.
             let last = index + 1 == tokens.len();
-            if last || self.dspark.is_some() {
+            if last || self.dspark.is_some() || self.collect_all_logits {
                 let mut x = mix(&blocks, &cur, &model.output_query).remove(0);
                 rms_norm_inplace(&mut x, &model.output_norm, cfg.eps);
                 if self.dspark.is_some() {
                     self.capture_final(&x);
                 }
-                if last {
+                if last || self.collect_all_logits {
                     trace("inkling2.result_norm", None, &x);
-                    output = self.project_with_output(&model.output, &x, Some(projection))?;
-                    output.truncate(cfg.vocab);
+                    let mut logits =
+                        self.project_with_output(&model.output, &x, Some(projection))?;
+                    logits.truncate(cfg.vocab);
                     if cfg.softcap > 0.0 {
-                        output
+                        logits
                             .iter_mut()
                             .for_each(|x| *x = cfg.softcap * (*x / cfg.softcap).tanh());
                     }
-                    if output.iter().any(|x| !x.is_finite()) {
+                    if logits.iter().any(|x| !x.is_finite()) {
                         return Err("Inkling 2 produced non-finite logits".into());
                     }
-                    trace("inkling2.logits", None, &output);
+                    trace("inkling2.logits", None, &logits);
+                    if last {
+                        output = logits;
+                    } else {
+                        self.logits_rows.push(logits);
+                    }
                 }
             }
             self.position += 1;
             if let Some(taps) = self.dspark.as_mut() {
                 taps.rows += 1;
+            }
+            if self.snapshots.is_some() {
+                let state = self.conv_state();
+                self.snapshots
+                    .as_mut()
+                    .expect("the snapshot list exists")
+                    .push(state);
             }
         }
         Ok(output)

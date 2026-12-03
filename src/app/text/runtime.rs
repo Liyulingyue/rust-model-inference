@@ -208,15 +208,19 @@ fn vulkan_allows_images(arch: &str) -> bool {
     crate::compute::ComputePolicy::supports_vision(arch)
 }
 
-/// Only the dense Qwen3.5 trunk supplies the layer captures for DSpark verification.
+/// The targets that supply the layer captures the DSpark verification needs.
+///
+/// The dense Qwen3.5 trunk captures the input hidden state of its layers,
+/// and the Inkling 2 loop captures the input hidden state of its visits
+/// (the loop's own cache slots) plus the model's final output.
 pub fn validate_dspark_arch(arch: &str) -> Result<(), String> {
-    if arch != "qwen35" {
-        return Err(format!(
-            "--dspark-model needs the qwen35 trunk target; architecture {arch} has no \
-             DSpark verify path"
-        ));
+    if arch == "qwen35" || crate::models::inkling2::is_arch(arch) {
+        return Ok(());
     }
-    Ok(())
+    Err(format!(
+        "--dspark-model needs the qwen35 trunk or the inkling2 loop target; architecture \
+         {arch} has no DSpark verify path"
+    ))
 }
 
 /// Build the per-arch runtime. Returns `None` for archs this pass does not
@@ -241,7 +245,11 @@ pub fn build_text_runtime(
         // The device forward does not capture the per-layer inputs the
         // draft's encoder needs (the device-parity TODO), so the strict
         // device policy with a sidecar is an error, not a fallback.
-        if policy == crate::compute::ComputePolicy::Vulkan {
+        // The Inkling 2 loop is the exception: its layer visits always run
+        // on the CPU, and only its LM head is on the device.
+        if policy == crate::compute::ComputePolicy::Vulkan
+            && !crate::models::inkling2::is_arch(arch)
+        {
             return Err(
                 "--dspark-model needs the CPU target path: the Vulkan forward does not \
                  capture the per-layer hidden states the draft encodes"
@@ -1299,6 +1307,7 @@ impl TextRuntime for HybridTextRuntime {
             let mut dflash = crate::models::dflash::DflashSession::new(
                 dflash_weights,
                 token_embd,
+                None,
                 self.pool.n_threads(),
                 capacity,
                 self.prefill_batch_size.max(dspark_drafts + 1),

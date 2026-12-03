@@ -147,6 +147,27 @@ pub(crate) fn inject_target_features(
         }
     }
 
+    // The Markov head's context: the same mix, with its own weights.
+    if let (Some(mix), Some(norm)) = (&weights.markov_ctx_mix, &weights.markov_ctx_norm) {
+        let n_target = mix.len();
+        for row in 0..rows {
+            let at = row * n_embd;
+            for d in 0..n_embd {
+                let mut total = 0.0f32;
+                for (tap, weight) in mix.iter().enumerate() {
+                    let from = row * n_embd_enc + tap * n_embd + d;
+                    total += weight * hidden[from];
+                }
+                scratch.f_rnn[at + d] = total;
+            }
+            crate::ops::rms_norm_inplace(
+                &mut scratch.f_rnn[at..at + n_embd],
+                norm,
+                config.norm_eps,
+            );
+        }
+    }
+
     // Per layer: the draft's own K and V, written into its cache.
     for (layer_index, layer) in weights.layers.iter().enumerate() {
         if ctx_mix_path {
@@ -266,6 +287,7 @@ pub(crate) fn inject_target_features(
 pub(crate) fn decode_block(
     weights: &DflashWeights<'_>,
     token_embd: &Weight<'_>,
+    head: &Weight<'_>,
     tokens: &[u32],
     positions: &[usize],
     kv: &mut DflashKvState,
@@ -303,10 +325,21 @@ pub(crate) fn decode_block(
             &mut scratch.x[row * n_embd..(row + 1) * n_embd],
         );
     }
+    // The anchor's embedding is normed with the draft's own
+    // `token_embd_norm` (llama.cpp's `tok_norm`), like every slot of a
+    // draft that has no mask embeddings.
     if let Some(mask_embd) = &weights.mask_embd {
+        if let Some(norm) = &weights.token_embd_norm {
+            crate::ops::rms_norm_inplace(&mut scratch.x[..n_embd], norm, config.norm_eps);
+        }
         for row in 1..rows {
             let at = row * n_embd;
             mask_embd.embedding_lookup((row - 1) as u32, &mut scratch.x[at..at + n_embd]);
+        }
+    } else if let Some(norm) = &weights.token_embd_norm {
+        for row in 0..rows {
+            let at = row * n_embd;
+            crate::ops::rms_norm_inplace(&mut scratch.x[at..at + n_embd], norm, config.norm_eps);
         }
     }
     if debug {
@@ -475,11 +508,8 @@ pub(crate) fn decode_block(
         );
     }
 
-    // The head, onto the draft's own (possibly reduced) vocabulary.
-    let head = weights
-        .output
-        .as_ref()
-        .ok_or_else(|| "DFlash draft requires its own output head".to_string())?;
+    // The head: the draft's own, or the target's when the draft shares it
+    // (llama.cpp's `get_lm_head` falls back to the target's projection).
     matmul(
         head,
         &scratch.hidden[..rows * n_embd],
@@ -505,15 +535,20 @@ pub(crate) fn decode_block(
             }
         }
     } else {
-        if head.n_out != scratch.n_vocab {
-            return Err(
-                "DFlash draft head width does not match the sampler vocabulary".to_string(),
-            );
+        // A padded head (the target's own projection has more rows than the
+        // vocabulary) loses the rows past the vocabulary, exactly like
+        // llama.cpp's `build_logits`.
+        if head.n_out < scratch.n_vocab {
+            return Err(format!(
+                "DFlash draft head width {} is below the sampler vocabulary {}",
+                head.n_out, scratch.n_vocab
+            ));
         }
         for row in 0..rows {
             let at = row * scratch.n_vocab;
-            scratch.logits[at..at + scratch.n_vocab]
-                .copy_from_slice(&scratch.head[row * head.n_out..(row + 1) * head.n_out]);
+            scratch.logits[at..at + scratch.n_vocab].copy_from_slice(
+                &scratch.head[row * head.n_out..row * head.n_out + scratch.n_vocab],
+            );
         }
     }
     Ok(())

@@ -174,12 +174,20 @@ pub struct DflashWeights<'a> {
     /// The decoder's head. `None` means the target's own output weight is
     /// used (a draft that shares the target's vocabulary).
     pub output: Option<Weight<'a>>,
+    /// The norm of the anchor's token embedding (llama.cpp's `tok_norm`).
+    ///
+    /// The draft shares the target's embedding table but keeps its own norm:
+    /// llama.cpp's `llama_model_dflash::load_arch_tensors` loads
+    /// `token_embd_norm.weight` as an optional tensor of the draft file.
+    pub token_embd_norm: Option<Vec<f32>>,
     /// The Markov head's lookup table. `None` makes this a plain DFlash
     /// draft rather than a DSpark one.
     pub markov_w1: Option<MarkovTable<'a>>,
     /// The Markov head's projection: the rank-sized state to the draft's
     /// vocabulary.
     pub markov_w2: Option<Weight<'a>>,
+    /// The Markov head's projection bias.
+    pub markov_w2_bias: Vec<f32>,
     /// The confidence head: the draft's hidden state and the Markov state to
     /// one acceptance probability.
     pub conf_proj: Option<Weight<'a>>,
@@ -419,6 +427,12 @@ pub fn load_weights<'a, S: TensorSource + ?Sized>(
         return Err("DSpark draft claims a Markov context but has no joint projection".into());
     }
     let mask_embd = load_weight(source, "mask_embd.weight");
+    // The anchor's embedding norm. A draft without one embeds the anchor
+    // raw (llama.cpp's `tok_norm` is optional there too).
+    let token_embd_norm = match load_vec(source, "token_embd_norm.weight", n_embd) {
+        Ok(values) => Some(values),
+        Err(_) => None,
+    };
 
     // The head projects onto the draft's own vocabulary, which may be a
     // reduced one; without it the target's head is shared.
@@ -436,6 +450,13 @@ pub fn load_weights<'a, S: TensorSource + ?Sized>(
             rows: info.dims.get(1).copied().unwrap_or(0) as usize,
         });
     let markov_w2 = load_weight(source, "markov_w2.weight");
+    let markov_w2_bias = match source.tensor_info("markov_w2.bias") {
+        Some(info) => {
+            let rows = info.dims.first().copied().unwrap_or(0) as usize;
+            load_vec(source, "markov_w2.bias", rows)?
+        }
+        None => Vec::new(),
+    };
 
     let conf_proj = load_weight(source, "conf_proj.weight");
     let conf_proj_bias = match source.tensor_info("conf_proj.bias") {
@@ -480,11 +501,13 @@ pub fn load_weights<'a, S: TensorSource + ?Sized>(
         joint_proj,
         joint_proj_bias,
         mask_embd,
+        token_embd_norm,
         layers,
         output_norm,
         output,
         markov_w1,
         markov_w2,
+        markov_w2_bias,
         conf_proj,
         conf_proj_bias,
         d2t,

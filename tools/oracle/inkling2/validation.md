@@ -266,23 +266,45 @@ Two width rules the export has to follow, both found by running upstream:
 
 ### The runtime side
 
-On the branch `feature/inkling2-dspark` (not merged into the PR yet):
+The repository's own DSpark path runs the exported sidecar against the
+Inkling 2 target:
 
 | Piece | State |
 | --- | --- |
 | `dflash` config: `has_markov_context` | done |
-| `dflash` weights: the variant's context path, the Markov context, `joint_proj`, the mask embeddings | done |
+| `dflash` weights: the variant's context path, the Markov context, `joint_proj`, the mask embeddings, `token_embd_norm` | done |
 | `dflash` encoder: the per-layer mix `rms_norm(sum_tap ctx_mix[tap] * target_tap) * ctx_norm` and the context K/V projections | done |
-| `dflash` decoder: the mask slots take the draft's own `mask_embd` | done |
-| `inkling2`: the target taps (the tapped visits' input hidden states and the model's final output) and llama.cpp's visit id to slot translation | done |
-| the recurrent Markov head (`joint_proj` over the mixed context, the gated state) | **not done** -- upstream: `src/models/dspark.cpp::build_dspark_markov_head` |
-| the per-visit rollback of a rejected draft (the KV and the short convolution state of all 48 visits) | **not done** |
-| the CLI/HTTP entry point (`--dspark-model` for inkling2) | **not done** -- upstream: `common/speculative.cpp::common_speculative_impl_draft_dspark` |
+| `dflash` decoder: the mask slots take the draft's own `mask_embd`, the anchor keeps the target's embedding and the draft's `token_embd_norm` | done |
+| `dflash` head: the draft shares the target's output projection, truncated to the tokenizer's vocabulary (200,058) | done |
+| `dflash` markov head: the recurrent one -- `joint = [state, markov_w1[prev], hidden_i, f_rnn]`, `joint_proj`, the gated state, `markov = tanh(chunk 2)`, `bias = markov_w2 . markov + markov_w2_bias` | done -- upstream: `src/models/dspark.cpp::build_dspark_markov_head` |
+| `dflash` context state: the mixed target features (`f_rnn`) kept per position, the head reads the token before the anchor | done -- upstream: `common_speculative_impl_draft_dspark::store_context_features` |
+| `inkling2`: the target taps (the tapped visits' input hidden states and the model's final output) and llama.cpp's visit id to slot translation | done -- upstream: `src/models/inkling2-loop.cpp` |
+| `inkling2`: the per-visit rollback of a rejected draft (the KV ring rows and the short convolution state of all 48 visits) | done |
+| the CLI/HTTP entry point (`--dspark-model` for inkling2) | done |
+
+Measured on `LuceLoop-26B-Fast-IQ4_NL.gguf` with
+`LuceLoop-26B-Fast-DSpark.gguf`, CPU, 8 threads, greedy:
+
+| Check | Result |
+| --- | --- |
+| CLI, prompt `The capital of France is`, 16 tokens | the DSpark output and the plain greedy output are byte-identical (`The user asks: "The capital of France is". Need answer`) |
+| CLI, 64 tokens (the rejection path runs) | byte-identical to the plain greedy output |
+| CLI, a 160-token prompt (the chunked prefill runs) | byte-identical to the plain greedy output |
+| the acceptance rate, 16 tokens | `14/14 accepted (1.00000)`, the same 1.0 upstream reports for the same generation |
+| HTTP `POST /v1/chat/completions` | the same content and the same 16 completion tokens as the plain server |
+| HTTP `stream: true` | the same content in the deltas |
 
 The upstream reference for the whole path is
 `ggml-org/llama.cpp@master` (`src/models/dflash.cpp::build_inject_ctx_mix`,
 `src/models/dspark.cpp`, `src/models/inkling2-loop.cpp` for the visit
-numbering).  The repository's dflash loader
+numbering).
+
+**Known limitation**: the Inkling 2 forward visits one token at a time
+(the loop's short convolution state and the per-visit caches are
+sequential), so a speculative batch does not speed the target up: the
+DSpark path costs the draft's pass plus the per-row output projections.
+Upstream's graph processes a whole batch at once, which is where its
+speedup comes from.  The repository's dflash loader
 speaks the Qwen3.5 DSpark variant (an `fc.weight` encoder and a plain markov
 head); the Inkling variant replaces the encoder with the per-layer mix, adds
 the context projections and the rnn markov head, and `sample_from_anchor` is

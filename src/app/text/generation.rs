@@ -35,6 +35,7 @@ pub(crate) fn uses_llama_trunk(arch: &str) -> bool {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_inference(
     source: Arc<dyn TensorSource>,
     prompt: &str,
@@ -50,6 +51,7 @@ pub fn run_inference(
     repetition_penalty: f32,
     chat_template: Option<&str>,
     jinja: &crate::prompt::jinja::Options,
+    dspark_model: Option<&Path>,
 ) -> Result<(), String> {
     // Read arch into an owned String so the borrow of `source.metadata`
     // is released before the phi3 wrap below moves `source`.
@@ -225,6 +227,16 @@ pub fn run_inference(
             n_threads_arg,
             std::thread::available_parallelism().map_or(1, usize::from),
         );
+        // The DSpark sidecar, when the CLI passed one: the draft model
+        // that proposes the blocks the target verifies.
+        let dspark = dspark_model
+            .map(|path| -> Result<Arc<dyn TensorSource>, String> {
+                let loader = crate::core::loader::GGUFLoader::from_file(path).map_err(|error| {
+                    format!("cannot open the DSpark sidecar {}: {error}", path.display())
+                })?;
+                Ok(Arc::from(loader))
+            })
+            .transpose()?;
         let options = super::RuntimeOptions::from_model(
             source,
             Arc::new(crate::core::thread_pool::ComputePool::new(threads)),
@@ -233,7 +245,8 @@ pub fn run_inference(
         .with_compute(crate::compute::ComputePolicy::legacy())
         .with_kv_format(kv_format)
         .with_prefill_batch_size(prefill_batch_size)
-        .with_max_context(max_context);
+        .with_max_context(max_context)
+        .with_dspark_model(dspark);
         let mut request = GenerationRequest::new(tokens, max_tokens);
         request.sampling.temperature = temperature;
         request.sampling.repetition_penalty = repetition_penalty;
@@ -462,6 +475,7 @@ pub fn run_interactive(
             repetition_penalty,
             None,
             jinja,
+            None,
         )?;
         println!();
     }

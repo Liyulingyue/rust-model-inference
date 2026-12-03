@@ -2270,6 +2270,7 @@ pub(super) fn run_multimodal_with_video_ref(
         let mut dflash = crate::models::dflash::DflashSession::new(
             dflash_weights,
             token_embd,
+            None,
             pool.n_threads(),
             max_seq,
             prefill_batch_size.max(dspark_drafts + 1),

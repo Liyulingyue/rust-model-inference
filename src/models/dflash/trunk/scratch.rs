@@ -44,6 +44,18 @@ pub struct DflashScratchpad {
     /// The Markov head's bias for one block position, scattered into the
     /// sampler's vocabulary.
     pub markov_bias: Vec<f32>,
+    /// The Inkling 2 variant: the mixed target context the recurrent Markov
+    /// head reads (`f_rnn`), one row per token.
+    pub f_rnn: Vec<f32>,
+    /// The recurrent Markov head's state, one row per rank.
+    pub rnn_state: Vec<f32>,
+    /// The recurrent Markov head's joint input.
+    pub joint: Vec<f32>,
+    /// The recurrent Markov head's joint projection output: the gate, the
+    /// candidate and the new Markov state, `3 * markov_rank` values.
+    pub joint_out: Vec<f32>,
+    /// The recurrent Markov head's Markov row, `markov_rank` values.
+    pub markov_row: Vec<f32>,
     /// The confidence head's input: one position's `[hidden; markov]`.
     pub conf_feat: Vec<f32>,
 
@@ -66,6 +78,7 @@ impl DflashScratchpad {
         max_rows: usize,
         n_threads: usize,
         capacity: usize,
+        n_head_out: usize,
     ) -> Self {
         let max_rows = max_rows.max(1);
         let n_embd = config.n_embd;
@@ -109,9 +122,14 @@ impl DflashScratchpad {
             gate: vec![0.0f32; n_ff * max_rows],
             up: vec![0.0f32; n_ff * max_rows],
             down: vec![0.0f32; n_embd * max_rows],
-            head: vec![0.0f32; n_vocab_draft * max_rows],
+            head: vec![0.0f32; n_head_out.max(n_vocab_draft) * max_rows],
             logits: vec![0.0f32; n_vocab * max_rows],
             markov_bias: vec![0.0f32; n_vocab],
+            f_rnn: vec![0.0f32; n_embd * max_rows],
+            rnn_state: vec![0.0f32; markov_rank],
+            joint: vec![0.0f32; 2 * markov_rank + 2 * n_embd],
+            joint_out: vec![0.0f32; 3 * markov_rank],
+            markov_row: vec![0.0f32; markov_rank],
             conf_feat: vec![0.0f32; n_embd + markov_rank],
             q8_buf: vec![0u8; max_n_in * max_rows],
             scale_buf: vec![0.0f32; max_n_in.div_ceil(32) * max_rows],
