@@ -587,5 +587,44 @@
       "cumulative_submissions": 0
     },
     "context": "Observed runtime under concurrent local validation workloads."
+  },
+  "macos_f32_auto_2026_12_03": {
+    "hardware": "Apple M3 Max, MoltenVK",
+    "rust_commit": "7dda7d630de9d1504d2083c4b951cc95f15be0f4",
+    "gguf_sha256": "bef45219b5862c26d6898eedf76dd3a720020cce7e2ef27761db1e60f6b4e166",
+    "input": "Fixed WELCOME sign and blue-circle reference prompts, 1024 x 1024, seed 42, one step",
+    "host_threads": 12,
+    "device_attention_calls_per_request": 34,
+    "device_vae_convolutions_per_request": 37,
+    "cli_generate": {
+      "conditioning_s": 86.421,
+      "denoise_s": 307.042,
+      "decode_s": 27.882,
+      "wall_s": 430.537,
+      "cumulative_submissions": 5672
+    },
+    "http_generate": {
+      "conditioning_s": 89.107,
+      "denoise_s": 311.558,
+      "decode_s": 28.385,
+      "request_s": 429.440,
+      "wall_s": 438.530,
+      "cumulative_submissions": 5672
+    },
+    "cli_edit": {
+      "conditioning_s": 309.127,
+      "denoise_s": 510.347,
+      "decode_s": 25.970,
+      "wall_s": 853.499,
+      "cumulative_submissions": 11464
+    },
+    "http_edit": {
+      "conditioning_s": 324.583,
+      "denoise_s": 550.042,
+      "decode_s": 28.838,
+      "request_s": 903.791,
+      "wall_s": 910.629,
+      "cumulative_submissions": 11464
+    }
   }
 }

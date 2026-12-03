@@ -885,6 +885,13 @@ Using the official layer-19 state, the reviewed Rust layer 20 passed at
 `0.001125` relative RMSE across all rows. The 36 direct prompt rows measured
 `0.001006` with that shared input and `0.081257` in the independent chain.
 
+The pinned CPU BF16 replay of the final Bailing block used each runtime's
+own layer-19 input. On the direct prompt rows, relative RMSE rose from
+`0.0109464` before the post-attention RMSNorm to `0.0769688` after it.
+Holding the official expert IDs and weights fixed in both runs moved the
+final hidden-state error from `0.0811623` to `0.0688456`, above the `0.05`
+gate.
+
 The two-thread official F32 diffusion used identical noise, schedule and
 weights for these condition replacements. The original gates are `0.03`
 relative RMSE for the final latent, `6` PNG MAE, and `10` alpha MAE.
@@ -943,8 +950,7 @@ of one byte. Strict CLI and HTTP edits matched by SHA-256
 `2262378d03f118ba2de7646fc03d711940428c36365c0a64a384f32d4ee02447`.
 The edit PNG passed against the Auto CLI edit with MAE `0.000186205` and a
 maximum channel difference of one byte. Q8_0 has completed all 12 runtime
-combinations across the two hosts. The matrix for all formats reaches 61 of
-132 combinations.
+combinations across the two hosts.
 
 The independent BF16 vision run used the transparent image from the window
 probe above. The first failed checkpoint was zero-based block 17 at
@@ -1018,7 +1024,7 @@ passing shared-conditioning generation comparison against the reference.
 | --- | --- | --- | --- |
 | Original mixed BF16/F32 safetensors | CLI and HTTP each completed generation and editing. Generation PNGs matched, and the HTTP edit passed the comparison against strict Vulkan. CLI edit pixel comparison is pending. The full-stack text gate failed. | HTTP generation and edit used RADV and passed comparison against their CLI outputs. The fixed CLI edit also completed on RADV. Mac Auto CLI generation completed on MoltenVK. The independent BF16 text and final image gates failed. Fallback check pending. | CLI generation and edit passed when supplied common conditioning. HTTP generation passed comparison against CPU, and HTTP edit matched CLI pixels. Independent BF16 edit vision alignment remains above the gate. |
 | Native GGUF | CLI generation passed all 45 diffusion and image checks with common conditioning. CLI edit and HTTP pending. | CLI generation returned a 1024 × 1024 RGBA PNG on Vulkan. Independent text and image gates failed. CLI edit and HTTP pending. | Implemented / not run |
-| F32 GGUF | Implemented / not run | Mac CLI generation completed on MoltenVK. CLI without a Vulkan driver fell back to CPU and passed the image comparison against strict Vulkan. CLI edit and HTTP pending. | CLI generation passed all 45 same-pack diffusion and image checks with common conditioning. CLI edit and HTTP pending. |
+| F32 GGUF | Implemented / not run | CLI and HTTP completed generation and editing on MoltenVK. The PNGs matched across entry points for both tasks. CLI without a Vulkan driver fell back to CPU and passed the image comparison against strict Vulkan. | CLI generation passed all 45 same-pack diffusion and image checks with common conditioning. CLI edit and HTTP pending. |
 | F16 GGUF | CLI generation returned a 1024 × 1024 RGBA PNG on explicit CPU in 2,160.340 seconds and passed the PNG comparison against Auto HTTP. CLI edit and HTTP pending. | HTTP generation used RADV and passed the PNG comparison against CPU CLI. HTTP edit and CLI pending. | CLI generation passed 45 checks. CLI and HTTP editing each passed 47 checks with common conditioning. Both CLI and HTTP capabilities completed on RADV with matching PNGs for each capability. Independent text and image exceeded their gates. |
 | BF16 GGUF | Implemented / not run | CLI generation passed all 45 same-pack diffusion and image checks with common conditioning. CLI edit and HTTP pending. | Implemented / not run |
 | Q8_0 GGUF | CLI generation passed the same-GGUF DiT and decoder checks with common conditioning. CLI edit returned a 1024 × 1024 RGBA PNG. Both HTTP routes passed the same-pack Mac Auto CLI pixel comparisons. The CPU CLI edit pixel comparison is pending. | HTTP generation and edit completed on RADV at `63acd4c`. The edit passed all 47 same-pack diffusion and image checks with common conditioning. Auto CLI generation and editing completed on MoltenVK with the same GGUF. Independent text replay exceeded the gate. | CLI and HTTP generation and editing completed on RADV or MoltenVK. The strict Mac CLI and HTTP edits matched by SHA-256. CLI generation passed the same-GGUF DiT and decoder checks with common conditioning. The image gate against unquantized weights failed. |
@@ -1039,6 +1045,17 @@ RGBA PNG in 645.476 seconds with 12 host threads. MoltenVK ran 34 DiT
 attention calls and 37 VAE decoder convolutions with 5,672 submissions.
 The PNG SHA-256 was
 `0424e9b51749d395c551b2967a22b899113b8cdd321ae92202c51739fd268827`.
+
+On December 3, the `7dda7d63` build on the same Mac repeated F32 Auto
+generation in 430.537 seconds in the CLI. The HTTP generation returned
+200 in 429.440 seconds. Both reproduced the PNG SHA-256 and recorded 5,672
+Vulkan submissions. The Auto CLI edit took 853.499 seconds, and the HTTP
+edit returned 200 in 903.791 seconds. Both recorded 11,464 submissions and
+returned the same 1024 × 1024 RGBA PNG with SHA-256
+`54d4ec299bfb6f1b9a027963633bf668d91b11ce2be91326284267dd43c7b60a`.
+Each run used 12 host threads and logged 34 DiT attention calls and 37 VAE
+decoder convolutions on MoltenVK. The runtime matrix reached 64 of 132
+combinations across both hosts.
 
 The temporary compiled Q6_K search from the Linux export also passed ten
 golden payload checks and three F32/BF16 fixtures on the M3 Max. Its first
