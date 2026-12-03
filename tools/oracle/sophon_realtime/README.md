@@ -39,9 +39,11 @@ For a Rust `parity-trace`, pass `--rust-trace target/sophon/cpu.jsonl`. Prompt I
 
 For the RADV K-format text fixture, use `--prompt '你好，请简短介绍自己。' --temperature 0 --max-tokens 8 --threads 4 --kv-cache f16 --max-context 128 --prefill-batch-size 64` with each GGUF and `--compute cpu`, `--compute auto` or `--compute vulkan`. Run the oracle with the same prompt, `--kv f16 --activation weight-only --reference-execution full-prefix --steps 8 --threads 4` and the corresponding `--precision q4_k`, `q5_k` or `q6_k`. The HTTP checks use `/v1/chat/completions` in batch and SSE modes, `/v1/jev/score` and `/v1/jev/grouped` with `mode=block_choice`.
 
-For the native Q4_K F32-KV retest, use `--kv-cache f32` in the CLI or server and `--kv f32` in the oracle. Strict Vulkan requires F16 KV for the resident Thinker decoder. The Q4_K audio fixture also passes CPU and Auto with F32 KV. Auto runs its audio projections on Vulkan and its Thinker decoder on CPU. [Native results](validation.md#2026-12-02-native-q4_k-f32-kv)
+For the native Q4_K F32-KV retest, use `--kv-cache f32` in the CLI or server and `--kv f32` in the oracle. The historical RADV Q4_K replay preceded resident F32 KV support. The Q4_K audio fixture also passes CPU and Auto with F32 KV. Auto runs its audio projections on Vulkan and its Thinker decoder on CPU. [Native results](validation.md#2026-12-02-native-q4_k-f32-kv)
 
-The current Q8_0 Thinker passes the same F32-KV independent CPU check on M3 Max. Use `--precision q8_0`, `--activation weight-only` and `--reference-execution full-prefix`. Capture `prompt_ids,result_output,generated_ids` with `RMI_PARITY_FILTER`. [Q8_0 verification](validation.md#2026-12-02-m3-max-q8_0-thinker-with-f32-kv)
+For the M3 Max resident Vulkan F32-KV replay, use `--kv-cache f32 --compute vulkan` and `--kv f32 --activation weight-only` in the oracle. Capture `prompt_ids,qwen3.resident_logits,generated_ids`. [Device replay](validation.md#2026-12-03-resident-vulkan-with-f32-kv)
+
+The Q8_0 Thinker passes the same F32-KV independent CPU check on M3 Max. Use `--precision q8_0`, `--activation weight-only` and `--reference-execution full-prefix`. Capture `prompt_ids,result_output,generated_ids` with `RMI_PARITY_FILTER`. [Q8_0 verification](validation.md#2026-12-02-m3-max-q8_0-thinker-with-f32-kv)
 
 To measure source FP8 activation rounding, use Transformers 4.57.6 and keep the Q8_0 oracle's `result.json` and `logits-*.f32` sidecars for `你好，请简短介绍自己。`. The source replay verifies the ModelScope weights and applies the pinned vLLM dynamic per-token E4M3FN round trip to the 448 compressed decoder linears in the F32 CPU reference.
 

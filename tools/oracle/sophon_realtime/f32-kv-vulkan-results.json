@@ -1,0 +1,290 @@
+{
+  "host": "Apple M3 Max, MoltenVK, release-fast; four threads",
+  "base_commit": "ad852bccebbf2782c53d44cac9dcfbb6ef6cb208",
+  "cli_sha256": "f4236d07663e7ee43227f39015dff162c9887883e5848333f1b2354291f2efae",
+  "server_sha256": "60f6e513b805fa5d4fc246f2dfe5cbc4e79b6cdc19529ade9d14b5753b7260bd",
+  "scope": "Sophon resident Vulkan in the fast tier with F32 KV. Model export ran on the same host during the timings.",
+  "q4_0_text": {
+    "gguf_sha256": "7149d9db0dc60aaecdf41152f8b882e7a4f72af1ee8d575486e45f7fae7b4bac",
+    "prompt_ids": [
+      151644,
+      872,
+      198,
+      108386,
+      37945,
+      98237,
+      99534,
+      100157,
+      99283,
+      1773,
+      151645,
+      198,
+      151644,
+      77091,
+      198
+    ],
+    "reference_greedy_ids": [
+      104198,
+      99473,
+      44729,
+      3837,
+      15469,
+      111895,
+      99890,
+      104034
+    ],
+    "reference_gates": {
+      "maximum_relative_rmse": 0.03,
+      "minimum_cosine": 0.999
+    },
+    "reference_result_sha256": "50dd54748f43df63651cd8507f53273995652e4287bc80686fafb90033865f1d",
+    "reference_forward_seconds": 242.97716887498973,
+    "torch": "2.9.1",
+    "transformers": "4.57.6",
+    "reference_activation": "weight-only",
+    "reference_execution": "full-prefix",
+    "cpu": {
+      "pass": true,
+      "prediction_rows": 8,
+      "max_relative_rmse": 6.473916917612214e-06,
+      "min_cosine": 0.9999999999794349,
+      "trace_sha256": "b7bc6a7f7c075ff68a306a574833f75fe0fc3c016e304523b8c27fcfec36f249",
+      "cli_seconds_including_load": 205.15273425,
+      "decoder": {
+        "resident_decoder_rows": [],
+        "submissions": [],
+        "cpu_decoder_calls": 8
+      }
+    },
+    "auto-fast": {
+      "pass": true,
+      "prediction_rows": 8,
+      "max_relative_rmse": 6.553738590871331e-06,
+      "min_cosine": 0.9999999999785588,
+      "trace_sha256": "4239871292989c65223dec17f111df4a18ca5792ce01a07c3c9d0579a4a58807",
+      "cli_seconds_including_load": 43.801283125000005,
+      "decoder": {
+        "resident_decoder_rows": [
+          15,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "submissions": [
+          14,
+          22,
+          30,
+          38,
+          46,
+          54,
+          62,
+          70
+        ],
+        "cpu_decoder_calls": 0
+      }
+    },
+    "vulkan": {
+      "pass": true,
+      "prediction_rows": 8,
+      "max_relative_rmse": 6.553738590871331e-06,
+      "min_cosine": 0.9999999999785588,
+      "trace_sha256": "f7fb2a9d5914e277c29d97d7c431fa20f3292e7a549689929b495a307bcdba95",
+      "cli_seconds_including_load": 90.95980529200001,
+      "decoder": {
+        "resident_decoder_rows": [
+          15,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "submissions": [
+          14,
+          22,
+          30,
+          38,
+          46,
+          54,
+          62,
+          70
+        ],
+        "cpu_decoder_calls": 0
+      },
+      "http": {
+        "batch_seconds": 29.628289666,
+        "stream_seconds": 23.785206958999993,
+        "text": "我是智子，AI降临派训练",
+        "usage": {
+          "prompt_tokens": 15,
+          "completion_tokens": 8,
+          "total_tokens": 23
+        },
+        "sse_terminated": true,
+        "cli_batch_and_stream_text_agree": true,
+        "jev_choice": "A",
+        "jev_max_abs_cli_vs_http": 0.0,
+        "decoder": {
+          "resident_decoder_rows": [
+            15,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            15,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            1,
+            64,
+            11
+          ],
+          "submissions": [
+            14,
+            22,
+            30,
+            38,
+            46,
+            54,
+            62,
+            70,
+            78,
+            86,
+            94,
+            102,
+            110,
+            118,
+            126,
+            134,
+            142,
+            150
+          ],
+          "cpu_decoder_calls": 0
+        }
+      }
+    }
+  },
+  "q4_0_mixed": {
+    "image_sha256": "68eb562430b8508f014985a342ffc9f43e30a0f13577658c86260df838785d6c",
+    "audio_sha256": "a6df3153123ce8e03012da0743145526489e7cd6983177b6dcfebac096d35bfc",
+    "same_prompt_comparison": {
+      "prompt_tokens": 99,
+      "generated_ids": [
+        1151
+      ],
+      "gate": {
+        "maximum_relative_rmse": 0.03,
+        "minimum_cosine": 0.999
+      },
+      "trace_sha256": "f736086bc53a9c9b66894b8575de3c464f72f9eb9465590f6261081dbab8ae15",
+      "reference_result_sha256": "6072a2d285679967244a0d3e854893f1f6b30b52332a106c6b43d9fc1bc7cc62",
+      "checks": [
+        {
+          "step": 0,
+          "actual_id": 1151,
+          "expected_id": 1151,
+          "metrics": {
+            "max_abs": 0.00019931793212890625,
+            "rmse": 4.492497810270055e-05,
+            "relative_rmse": 1.4831359212044295e-05,
+            "cosine": 0.9999999999037121
+          },
+          "pass": true
+        },
+        {
+          "step": 1,
+          "actual_id": 151645,
+          "expected_id": 151645,
+          "metrics": {
+            "max_abs": 9.5367431640625e-05,
+            "rmse": 2.768832782866451e-05,
+            "relative_rmse": 3.4160626307026028e-06,
+            "cosine": 0.9999999999975556
+          },
+          "pass": true
+        }
+      ],
+      "pass": true
+    },
+    "http_and_cli_smoke": {
+      "cli": "red",
+      "http": {
+        "text": "red",
+        "token_ids": [
+          1151
+        ]
+      },
+      "http_status": 200,
+      "cli_seconds": 182.62025120899997,
+      "http_seconds": 132.55273775,
+      "cli_decoder_rows": [
+        64,
+        28,
+        1
+      ],
+      "http_decoder_rows": [
+        64,
+        28,
+        1
+      ],
+      "cli_audio_projection_calls": 178,
+      "server_audio_projection_calls": 178
+    }
+  },
+  "qwen3_0_6b_f16_kv_regression": {
+    "token_rows": [
+      [
+        151644,
+        872,
+        198,
+        3838,
+        374,
+        1378,
+        5519,
+        1378,
+        30,
+        151645,
+        198,
+        151644,
+        77091,
+        198,
+        151667,
+        271,
+        151668,
+        271
+      ],
+      [
+        11613,
+        5519,
+        1378,
+        374
+      ]
+    ],
+    "logit_hashes": [
+      "4839c8283898b543cdf387e29bf707a8294ac3ca6556a4c5a5d8cbfe1f33b9c6",
+      "1ddc19b69a2edc822efda4514279f24c452abb8a019093b4bacc941acb08f08f",
+      "2b5b69919c23cb9864738b5d48fee5316ea14af97d25cf3fe0a399b04d8e757a",
+      "21eeb996e742fdb241e73343d0ac31dfbace8182c056e8e1ae596328df1e178f"
+    ],
+    "exact_baseline_match": true
+  },
+  "qwen3_0_6b_f32_kv_without_opt_in": "strict Vulkan reports F16 requirement",
+  "core_tests": {
+    "f32_kv_device": "failed before the change and passed after it",
+    "shared_dense_f16": 1,
+    "sophon": 44,
+    "realtime": 15
+  }
+}

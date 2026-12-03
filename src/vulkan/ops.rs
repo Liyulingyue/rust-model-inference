@@ -6118,6 +6118,22 @@ impl<'a> Qwen3Ops<'a> {
         rows: usize,
         mode: AttentionMode,
     ) -> Result<(), VulkanError> {
+        if matches!(mode, AttentionMode::F32Kv) {
+            return self.record_attention_scores_f32_rows(
+                commands,
+                q,
+                cache_k,
+                scores,
+                layer,
+                layer_count,
+                base_position,
+                capacity,
+                q_heads,
+                kv_heads,
+                head_dim,
+                rows,
+            );
+        }
         let sequence_length = base_position
             .checked_add(rows)
             .ok_or(VulkanError::OutOfMemory)?;
@@ -6633,6 +6649,23 @@ impl<'a> Qwen3Ops<'a> {
         mode: AttentionMode,
         full_attention: bool,
     ) -> Result<(), VulkanError> {
+        if matches!(mode, AttentionMode::F32Kv) {
+            return self.record_attention_values_f32_kv_rows(
+                commands,
+                scores,
+                cache_v,
+                output,
+                layer,
+                layer_count,
+                base_position,
+                capacity,
+                q_heads,
+                kv_heads,
+                head_dim,
+                rows,
+                full_attention,
+            );
+        }
         let sequence_length = base_position
             .checked_add(rows)
             .ok_or(VulkanError::OutOfMemory)?;
@@ -7006,8 +7039,21 @@ impl<'a> Qwen3Ops<'a> {
             rows,
             mode,
         )?;
-        if matches!(mode, AttentionMode::PreparedF16) {
-            self.record_softmax_rows(commands, scores, q_heads, base_position, rows, false)?;
+        match mode {
+            AttentionMode::PreparedF16 => {
+                self.record_softmax_rows(commands, scores, q_heads, base_position, rows, false)?;
+            }
+            AttentionMode::F32Kv => {
+                self.record_softmax_f32_rows(
+                    commands,
+                    scores,
+                    q_heads,
+                    base_position,
+                    rows,
+                    false,
+                )?;
+            }
+            AttentionMode::OnlineF32 => {}
         }
         self.record_attention_values_rows(
             commands,
@@ -8476,12 +8522,15 @@ fn quantize_rows_push(
 pub(crate) enum AttentionMode {
     PreparedF16,
     OnlineF32,
+    /// Keep the KV cache and attention operands in F32.
+    F32Kv,
 }
 
 impl AttentionMode {
     fn reduction(self, width: usize) -> u32 {
         match self {
             Self::PreparedF16 => attention_dot_mode(width),
+            Self::F32Kv => 0,
             Self::OnlineF32 => {
                 256 | if crate::ops::has_avx2_fma() && crate::ops::has_f16c() {
                     8

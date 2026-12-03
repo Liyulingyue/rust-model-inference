@@ -1,7 +1,7 @@
 use super::dense::{DenseLayer, DenseShape, DenseWeight, DenseWeights};
-use super::ops::{required_activation_contracts, GpuPrecision, GpuWeightFormat};
+use super::ops::{required_activation_contracts, AttentionMode, GpuPrecision, GpuWeightFormat};
 use super::{VulkanContext, VulkanError};
-use crate::core::scratchpad::{KvCache, KvState};
+use crate::core::scratchpad::{KvCache, KvFormat, KvState};
 use crate::core::tensor::GGMLType;
 use crate::models::qwen3::trunk::{Qwen3Model, Qwen3Rope};
 
@@ -117,6 +117,7 @@ impl Qwen3VulkanSession {
         capacity: usize,
         context: &'static VulkanContext,
         precision: GpuPrecision,
+        kv_format: KvFormat,
     ) -> Result<Option<Self>, VulkanError> {
         let facts = match eligibility_facts(model) {
             Ok(facts) => facts,
@@ -150,7 +151,7 @@ impl Qwen3VulkanSession {
                     .map_err(VulkanError::UnsupportedShape)?;
             }
         }
-        let shape = dense_shape(model);
+        let shape = dense_shape(model, kv_format);
         Self::new_with_precision(
             shape,
             &dense_weights(model)?,
@@ -171,7 +172,7 @@ impl Qwen3VulkanSession {
     }
 }
 
-fn dense_shape(model: &Qwen3Model) -> DenseShape {
+fn dense_shape(model: &Qwen3Model, kv_format: KvFormat) -> DenseShape {
     let c = &model.config;
     DenseShape {
         n_embd: c.n_embd,
@@ -200,7 +201,10 @@ fn dense_shape(model: &Qwen3Model) -> DenseShape {
         },
         n_deepstack_layers: c.n_deepstack_layers,
         approximate_silu_multiline: true,
-        attention_mode: crate::vulkan::ops::AttentionMode::PreparedF16,
+        attention_mode: match kv_format {
+            KvFormat::F16 => AttentionMode::PreparedF16,
+            KvFormat::F32 => AttentionMode::F32Kv,
+        },
     }
 }
 fn dense_weights(model: &Qwen3Model) -> Result<DenseWeights<'_>, VulkanError> {

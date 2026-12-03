@@ -1,6 +1,6 @@
 //! Dense command recording shared by model adapters. No step submits or reads back.
 use super::ops::{
-    fill_rope_coefficients, GpuMatmulMode, GpuPrecision, GpuWeightFormat, RopeLayout,
+    fill_rope_coefficients, AttentionMode, GpuMatmulMode, GpuPrecision, GpuWeightFormat, RopeLayout,
 };
 use super::ops::{ArenaLayout, ArenaRegion, OperatorBindings, Qwen3Ops, TokenCommands};
 use super::{GpuBuffer, VulkanContext, VulkanError};
@@ -30,7 +30,7 @@ pub(crate) struct DenseShape {
     /// layers. Zero for every architecture without DeepStack.
     pub n_deepstack_layers: usize,
     pub approximate_silu_multiline: bool,
-    pub attention_mode: super::ops::AttentionMode,
+    pub attention_mode: AttentionMode,
 }
 
 #[derive(Clone, Copy)]
@@ -227,8 +227,15 @@ pub(crate) fn record_dense_layer(
                     )?;
                 }
                 DenseOp::AppendKv => {
-                    ops.record_kv_write_rows(
-                        &commands,
+                    let write = match config.attention_mode {
+                        AttentionMode::F32Kv => Qwen3Ops::record_kv_write_rows_f32,
+                        AttentionMode::PreparedF16 | AttentionMode::OnlineF32 => {
+                            Qwen3Ops::record_kv_write_rows
+                        }
+                    };
+                    write(
+                        ops,
+                        commands,
                         layout.k,
                         layout.v,
                         layout.kv_k,

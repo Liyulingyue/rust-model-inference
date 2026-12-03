@@ -91,7 +91,7 @@ RADV 36206 的 Q4_0 thinker/audio 加 F32 视觉组件和 F16 KV，通过 CPU、
 
 同一图像和录音配合 Q8_0 Talker 及 code2wav，可通过 `--tts-model`、`--tts-mmproj` 和 `--out` 输出语音。三种计算策略的 CLI 和 HTTP 批量、SSE 都回答 `red`，输出 12,480 个 24 kHz 采样点。设备相对 CPU 的最大波形 rRMSE 为 `3.23e-5`，门槛为 `0.01`。[语音输出记录](../../tools/oracle/sophon_realtime/entrypoint-results.json)
 
-M3 Max 的 Q4_0 Thinker 和音频组件配 F32 视觉组件与 F32 KV，在 CPU 和 Auto 上均通过图像与音频联合输入的独立对齐。99 个 prompt ID、两步 greedy ID 完全一致，logits 最大 rRMSE 为 `1.59e-5`。两种策略的 CLI、HTTP 批量和 SSE 均返回 `red` 和 token `1151`，单项和分组 JEV 的 CLI/HTTP 概率分别一致。Auto 把音频投影交给 Vulkan，Thinker 使用 CPU。严格 Vulkan 的 Thinker 需要 F16 KV。 [F32 KV 联合输入验证](../../tools/oracle/sophon_realtime/validation.md#2026-12-02-q4_0-image-and-audio-with-f32-kv)
+M3 Max 的 Q4_0 Thinker 和音频组件配 F32 视觉组件与 F32 KV，在 CPU 和 Auto 上均通过图像与音频联合输入的独立对齐。99 个 prompt ID、两步 greedy ID 完全一致，logits 最大 rRMSE 为 `1.59e-5`。两种策略的 CLI、HTTP 批量和 SSE 均返回 `red` 和 token `1151`，单项和分组 JEV 的 CLI/HTTP 概率分别一致。这次默认 Auto 回放把音频投影交给 Vulkan，Thinker 使用 CPU。 [F32 KV 联合输入验证](../../tools/oracle/sophon_realtime/validation.md#2026-12-02-q4_0-image-and-audio-with-f32-kv)
 
 Grouped JEV 的 `描述:分值` 语法要求分值有限；CLI 与 HTTP 都在推理前拒绝 NaN、正负无穷和溢出值。音频单模式协议继续使用 `/v1/jev/audio`。
 
@@ -139,7 +139,7 @@ Tokenizer、shape、控制 token、版本和 stream ordering 精确检查。F32/
 
 早期 CPU/F32-KV 对照中，F32/F16/BF16 通过，六档块量化结果超出原数值门槛。31664 上使用当前 F32 激活路径复测 Q4_K，15 个 prompt token 和 8 步 greedy ID 全部一致，logits 最大相对 RMSE 为 `3.14e-6`，门槛为 `0.03`。CPU 与 Auto 回退的文本 CLI、HTTP 批量/SSE 和两种 JEV 均通过，两种策略的 JEV 概率一致。匹配 Q4_K 音频组件的 F32 KV 转写、批量/SSE 和两种音频 JEV 在 CPU 与 Auto 上均通过。Auto 的音频投影使用 Vulkan，Thinker 使用 CPU。两种策略的音频 JEV 概率差超过历史门槛，选项一致。31344 的历史 Q6_K 对照有 7/8 行超差，最大 rRMSE `0.1524552110`、最低 cosine `0.9883425540`，同文件 greedy 8/8 一致。33367 的最后一项 Q6 对照结果仍未取回。 [逐项记录](../../tools/oracle/sophon_realtime/thinker-results.json)
 
-CPU 走仓库线程池与 SIMD/量化算子。Auto 复用现有分发，须按真实 backend/submission 证据判断；回退 CPU 不代表 GPU 通过。现有 Qwen3-VL resident decoder 已实现 interleaved M-RoPE/DeepStack，设备路径要求 F16 KV 和可用权重格式。早期 Q8_0 文本调试有 714 次设备提交且未过当时的数值门槛。后续 35709 实测的 F16 KV 短文本通过独立参考与设备入口检查。2026-11-19 已补音频 block attention/frontend、causal convolution 与 HiFT STFT/iSTFT 的模型局部混合 Vulkan 路径，取代先前的统一拒绝。布局、归一化、pointwise、采样仍在 CPU；Talker 投影在 GPU，带 bias 的 Qwen2 attention/RoPE/F32 KV 与输出 head 保留 CPU。严格设备错误返回，Auto 丢弃失败结果并重算 CPU。完整模型的设备数值失败仍保留。
+CPU 走仓库线程池与 SIMD/量化算子。Auto 复用现有分发，须按真实 backend/submission 证据判断；回退 CPU 不代表 GPU 通过。Sophon 的 Qwen3-VL 常驻解码器支持 interleaved M-RoPE、DeepStack 和 F16/F32 KV。设备需支持相应权重格式。M3 Max 的 Q4_0/F32 KV 在严格 Vulkan 下通过文本 CLI、HTTP 批量、SSE 和单项 JEV。 [F32 KV 设备验证](../../tools/oracle/sophon_realtime/validation.md#2026-12-03-resident-vulkan-with-f32-kv)早期 Q8_0 文本调试有 714 次设备提交且未过当时的数值门槛。后续 35709 实测的 F16 KV 短文本通过独立参考与设备入口检查。2026-11-19 已补音频 block attention/frontend、causal convolution 与 HiFT STFT/iSTFT 的模型局部混合 Vulkan 路径，取代先前的统一拒绝。布局、归一化、pointwise、采样仍在 CPU；Talker 投影在 GPU，带 bias 的 Qwen2 attention/RoPE/F32 KV 与输出 head 保留 CPU。严格设备错误返回，Auto 丢弃失败结果并重算 CPU。完整模型的设备数值失败仍保留。
 
 Q8_0 thinker 配 F16 KV 的 CPU 文本、图像及单/分组 JEV 已跑通，CLI/HTTP 概率差为 0；图像记录使用历史 F32 存储、内部 Q8 预打包视觉路径，不能冒充纯 F32 数值对齐。量化音频/Flow 存在未过原门槛的结果；F16 talker 旧 prepared 输入舍入路径有极小 margin 的 step 51 greedy 分歧，现已对 talker opt-in F32 prepared activation，并以 F32-activation Oracle 全 81 步通过（rRMSE `4.45308760e-6`、cosine `0.99999999999235`，step 51 两端均为 640）；部分 K talker 在 128-token 边界未 EOS。长样例在全 F32 F0 参考中有一个 HiFT 中间检查点超差，按官方发布版的 F64 F0 路径复核时，CPU、Auto 和严格 Vulkan 各通过 15/15 检查。没有广泛听感、任务准确率或真实 full-duplex 质量结论。 [长语音对齐记录](../../tools/oracle/sophon_realtime/validation.md#2026-12-01-extended-f32-flow-and-hift-replay)
 
@@ -182,7 +182,7 @@ RADV 36206 上，Q4_0 和 Q8_0 音频配同档 Thinker 和 F16 KV，通过三种
 
 Q4_0 thinker 配 F16 KV 和 lossless F32 视觉组件的图像聊天已通过 CPU、Auto 和严格 Vulkan 验证。CLI、HTTP 非流式和 SSE 输出一致，各策略内的单项与分组 JEV 概率也一致。CPU 下两条入口的 82 个 prompt token ID 与 Transformers 参考完全一致。[图像入口验证](../../tools/oracle/sophon_realtime/validation.md#2026-12-01-image-chat-template-and-http-preflight)
 
-图像 CLI 与 HTTP 共用推理时的 KV 和上下文限制。Q4_0 图像请求使用 F32 KV 时，CPU 和 Auto 均走 CPU 解码，三步 logits 与独立参考的最大 rRMSE 为 `2.56e-5`。严格 Vulkan 要求 F16 KV。[F32 KV 图像验证](../../tools/oracle/sophon_realtime/validation.md#2026-12-01-q4_0-image-cli-context-and-f32-kv)
+图像 CLI 与 HTTP 共用推理时的 KV 和上下文限制。Q4_0 图像请求使用 F32 KV 时，CPU 和 Auto 均走 CPU 解码，三步 logits 与独立参考的最大 rRMSE 为 `2.56e-5`。该图像回放使用接入常驻 F32 KV 之前的构建。[F32 KV 图像验证](../../tools/oracle/sophon_realtime/validation.md#2026-12-01-q4_0-image-cli-context-and-f32-kv)
 
 串行语音转语音可用 `--tts-model`、`--tts-mmproj` 和 `--voice` 指定组件与声音。M3 Max 上的 Q4_0 组件配 F16 Thinker KV，通过 CPU、Auto 和严格 Vulkan 的 CLI、HTTP WAV 和 SSE 短样例。Auto 和严格 Vulkan 对 CPU 的波形 rRMSE 分别为批量 `5.22e-5`、流式 `0.00380`。该构建使用 Q8 激活，4 步 Talker logits 超出同文件容差，15 步 greedy ID 一致。[串行语音转语音实测](../../tools/oracle/sophon_realtime/validation.md#2026-12-01-q4_0-serial-speech-entrypoints)
 

@@ -211,10 +211,11 @@ impl TensorSource for DecoderSource {
         true
     }
     fn metadata(&self, key: &str) -> Option<&MetaValue> {
-        static WEIGHT_ONLY_PROJECTIONS: MetaValue = MetaValue::Bool(true);
+        static ENABLED: MetaValue = MetaValue::Bool(true);
         match key {
             "general.architecture" => self.architecture.as_ref(),
-            "qwen3vl.weight_only_projections" => Some(&WEIGHT_ONLY_PROJECTIONS),
+            "qwen3vl.weight_only_projections" => Some(&ENABLED),
+            "qwen3vl.vulkan_f32_kv" if self.architecture.is_some() => Some(&ENABLED),
             "tokenizer.chat_template" => self.template.as_ref(),
             _ => None,
         }

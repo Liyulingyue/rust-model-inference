@@ -530,7 +530,12 @@ impl<'model> Qwen3Session<'model> {
         #[cfg(feature = "vulkan")]
         let context = if projection_only {
             None
-        } else if kv_format == KvFormat::F16 {
+        } else if kv_format == KvFormat::F16
+            || matches!(
+                model.source.metadata("qwen3vl.vulkan_f32_kv"),
+                Some(crate::core::tensor::MetaValue::Bool(true))
+            )
+        {
             compute_policy
                 .context()
                 .map_err(|error| error.to_string())?
@@ -563,7 +568,9 @@ impl<'model> Qwen3Session<'model> {
                         (None, false)
                     }
                     Some(precision) => {
-                        match Qwen3VulkanSession::try_new(model, capacity, context, precision) {
+                        match Qwen3VulkanSession::try_new(
+                            model, capacity, context, precision, kv_format,
+                        ) {
                             Ok(None) if compute_policy == ComputePolicy::Vulkan => {
                                 return Err(
                                     "Qwen3 configuration is unsupported for full-model Vulkan"
@@ -1152,8 +1159,9 @@ mod vulkan_tests {
     struct FixtureSource(HashMap<String, (TensorInfo, &'static [u8])>);
 
     impl TensorSource for FixtureSource {
-        fn metadata(&self, _: &str) -> Option<&MetaValue> {
-            None
+        fn metadata(&self, key: &str) -> Option<&MetaValue> {
+            static ENABLED: MetaValue = MetaValue::Bool(true);
+            (key == "qwen3vl.vulkan_f32_kv").then_some(&ENABLED)
         }
         fn tensor_info(&self, name: &str) -> Option<&TensorInfo> {
             self.0.get(name).map(|value| &value.0)
@@ -1249,10 +1257,15 @@ mod vulkan_tests {
         if let Some(row) = failure {
             let context: &'static VulkanContext =
                 Box::leak(Box::new(VulkanContext::new().unwrap()));
-            let mut gpu =
-                Qwen3VulkanSession::try_new(&model, session.capacity, context, GpuPrecision::Exact)
-                    .unwrap()
-                    .unwrap();
+            let mut gpu = Qwen3VulkanSession::try_new(
+                &model,
+                session.capacity,
+                context,
+                GpuPrecision::Exact,
+                KvFormat::F16,
+            )
+            .unwrap()
+            .unwrap();
             gpu.fail_after_row = Some(row);
             session.gpu = Some(gpu);
             session.full_model_gpu_failed = false;
@@ -1300,6 +1313,42 @@ mod vulkan_tests {
 
     fn run_qwen3_cpu_only(prompt_len: usize) -> (Vec<u32>, (usize, Vec<u32>), Vec<u32>) {
         run_failure_fixture(prompt_len, None)
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn vulkan_f32_kv_preserves_cache_precision_across_prefill_and_decode() {
+        let model = fixture_model();
+        let new_session = |policy| {
+            Qwen3Session::new_with_compute(&model, 9, KvFormat::F32, KvLifecycle::Ephemeral, policy)
+        };
+        let mut cpu = new_session(ComputePolicy::Cpu).unwrap();
+        let mut vulkan = new_session(ComputePolicy::Vulkan).unwrap();
+        let ids = [0, 1, 2, 3];
+        let positions = [[0, 0, 0, 0], [1, 0, 0, 0], [2, 0, 0, 0], [3, 0, 0, 0]];
+        for chunk in [0..3, 3..4] {
+            let input = Qwen3Input {
+                token_ids: &ids[chunk.clone()],
+                positions: &positions[chunk],
+                embeddings: None,
+                deepstack_embeddings: None,
+            };
+            cpu.prefill(&input, 3, true).unwrap();
+            vulkan.prefill(&input, 3, true).unwrap();
+            assert!(vulkan.gpu.is_some());
+            let error = relative_l2(vulkan.last_logits(), cpu.last_logits());
+            assert!(error <= 0.005, "F32 KV logit rRMSE {error}");
+        }
+        let state = vulkan.kv_state();
+        assert_eq!(state.seq_len, ids.len());
+        let KvCache::F32(cache) = &state.cache else {
+            panic!("expected F32 shadow cache");
+        };
+        for values in [&cache.k, &cache.v] {
+            assert!(values
+                .iter()
+                .any(|&value| { crate::ops::f16_to_f32(crate::ops::f32_to_f16(value)) != value }));
+        }
     }
 
     #[test]
@@ -1355,7 +1404,9 @@ mod vulkan_tests {
         let model = fixture_model();
         let context = Box::leak(Box::new(VulkanContext::new().unwrap()));
         let mut actual = Qwen3Session::new(&model, 9).unwrap();
-        actual.gpu = Qwen3VulkanSession::try_new(&model, 9, context, GpuPrecision::Exact).unwrap();
+        actual.gpu =
+            Qwen3VulkanSession::try_new(&model, 9, context, GpuPrecision::Exact, KvFormat::F16)
+                .unwrap();
         // These assertions count one queue submission per prefill chunk. Two
         // one-time probes submit on their own: the operator contracts that
         // `try_new` validates and the model contract that the first prefill
@@ -1448,7 +1499,8 @@ mod vulkan_tests {
         let positions: Vec<_> = (0..8).map(|row| [row, 0, 0, 0]).collect();
         let mut expected = Qwen3Session::new(&model, 11).unwrap();
         expected.gpu =
-            Qwen3VulkanSession::try_new(&model, 11, context, GpuPrecision::Exact).unwrap();
+            Qwen3VulkanSession::try_new(&model, 11, context, GpuPrecision::Exact, KvFormat::F16)
+                .unwrap();
         // Skip the one-time model contract replay so the submission count is
         // the steady-state cost of one prefill chunk.
         expected.gpu_contract_validated = true;
@@ -1486,7 +1538,9 @@ mod vulkan_tests {
             .unwrap()
             .token_ids;
         let mut actual = Qwen3Session::new(&model, 11).unwrap();
-        actual.gpu = Qwen3VulkanSession::try_new(&model, 11, context, GpuPrecision::Exact).unwrap();
+        actual.gpu =
+            Qwen3VulkanSession::try_new(&model, 11, context, GpuPrecision::Exact, KvFormat::F16)
+                .unwrap();
         actual.gpu_contract_validated = true;
         actual.gpu.as_mut().unwrap().fail_after_row = Some(5);
         let before = context.submission_count();
@@ -1535,8 +1589,14 @@ mod vulkan_tests {
         let mut baseline = None;
         for batch in [1, 4, 64, 128] {
             let mut session = Qwen3Session::new(&model, 68).unwrap();
-            session.gpu =
-                Qwen3VulkanSession::try_new(&model, 68, context, GpuPrecision::Exact).unwrap();
+            session.gpu = Qwen3VulkanSession::try_new(
+                &model,
+                68,
+                context,
+                GpuPrecision::Exact,
+                KvFormat::F16,
+            )
+            .unwrap();
             // The first prefill also replays the chunk through
             // `validate_gpu_prefill`, which submits once per replay chunk and
             // once per decode probe. This test counts the steady-state cost of

@@ -154,7 +154,7 @@ Code/evidence checkpoint `ef0a969` passes all three jobs in [CI run 43074410523]
 
 1. Complete the remaining format, KV and entrypoint comparisons in the [coverage matrix](coverage.json) using the existing numerical gates.
 2. Timed video with audio and short duplex sessions have native replays. Longer cancellation and backchannel scenarios, the remaining device-policy replays, and broader speech quality still need verification. Native FP8 activation remains a model follow-up.
-3. The shared Qwen3-VL decoder supports resident K-format weights with F16 KV. Strict Vulkan with F32 Thinker KV remains unsupported. The NVIDIA GB10 repeatability report still needs a retest on that device.
+3. The Sophon Thinker supports resident Vulkan with F16 and F32 KV. The F32 path has M3 Max replays in the fast tier. More format and device combinations remain in the matrix, including the NVIDIA GB10 repeatability retest.
 
 The timings in [performance.json](performance.json) are from the recorded validation runs. They include release-fast builds, possible paging and workloads sharing the host.
 
@@ -933,3 +933,19 @@ CPU, Auto and strict Vulkan `/v1/audio/chat` batch and SSE produce `red` with to
 Relative to CPU, single JEV probabilities differ by at most `5.30e-8` in Auto and `4.98e-8` in strict Vulkan, within the historical `1e-7` limit. Grouped JEV probabilities differ by `1.19e-7` in both policies and fail that limit with the same selected option. macOS slept between the Auto SSE and single JEV response timestamps. The recorded request durations use the harness's monotonic clock.
 
 The earlier Qwen3 resident path rejected active parity traces. With `qwen3.resident_logits` explicitly selected, it now records the first prediction after prefill and the subsequent predictions, including EOS, directly from the live device session. The Qwen3-0.6B Q4_0 control keeps its text, 19 prompt IDs and all 20 CPU logit hashes. Its two device checkpoints match CPU greedy IDs with worst relative RMSE `1.97e-7`. The strict Vulkan device session still rejects a CPU token-major trace request. All 78 converter and reference tests pass.
+
+### 2026-12-03 Resident Vulkan with F32 KV
+
+The Sophon Thinker adapter enables F32 KV in the shared Qwen3-VL resident decoder. The device writes unrounded F32 K/V and uses the existing F32 score, softmax and value kernels. The new device regression failed at the old F16 gate. It now passes three prompt rows and one continuation row, with F32 values in both shadow-cache planes. The ordinary Qwen3-0.6B Q4_0 F16-KV control preserves its prompt, output IDs and all four Vulkan logit hashes. Its F32-KV request still reports the F16 requirement. The shared dense and 44 Sophon and 15 realtime focused tests pass. [Receipts](f32-kv-vulkan-results.json)
+
+The Q4_0 text fixture uses four threads, a 15-token Chinese prompt, an eight-token greedy budget, 128 context and batch size 64. All three policies match 15 input IDs and all eight greedy IDs against one Transformers 4.57.6 full-prefix reference with the same GGUF, F32 activations and F32 KV. The gates are 0.03 rRMSE and 0.999 cosine. Auto used the fast tier through `RMI_GPU_PRECISION=fast` on M3 Max. CLI wall times include load and trace. The host was also converting weights during these runs. [Timings and artifact hashes](f32-kv-vulkan-results.json)
+
+| Policy | Logit rows | Worst rRMSE | CLI wall time | Vulkan submissions |
+| --- | ---: | ---: | ---: | ---: |
+| CPU | 8/8 | `6.47e-6` | 205.15 s | 0 |
+| Auto fast | 8/8 | `6.55e-6` | 43.80 s | 70 |
+| Strict Vulkan | 8/8 | `6.55e-6` | 90.96 s | 70 |
+
+The independent forward takes 242.98 s. Strict Vulkan CLI, HTTP batch and SSE return the same text. Both HTTP responses report 15 prompt tokens and eight output tokens. CLI and HTTP single JEV select A with zero probability difference. The server records 18 resident Thinker calls and 150 cumulative Vulkan submissions across chat, SSE and JEV. [Entrypoint receipts](f32-kv-vulkan-results.json)
+
+For the 99-token image and audio fixture, the device matches both independent prediction IDs `1151` and `151645` with worst rRMSE `1.48e-5`. A separate 92-token fixture uses default media placement. Its CLI and HTTP batch both return `red` with emitted ID `1151`. In each process the Thinker runs two device prefill batches and one decode row, and the audio component records 178 Vulkan projections. [Mixed-input receipts](f32-kv-vulkan-results.json)
