@@ -8072,6 +8072,497 @@
         "http_sse": 81.01945199997863
       },
       "result_sha256": "323256581477e2ff0e9c481ff4bb7641604b3e0eca2efc5691b93be8f2facbe0"
+    },
+    "strict_vulkan_cli_multi_select": {
+      "source": "c74f13720d418e4f2f4fe677d348bb0cf653850e",
+      "request": {
+        "threads": 4,
+        "max_context": 384,
+        "prefill_batch_size": 64,
+        "route": "/v1/jev/image_grouped",
+        "question": "Which color and fill describe the square?",
+        "mode": "multi_select"
+      },
+      "policy": "vulkan",
+      "kv": "f16",
+      "groups": [
+        {
+          "label": "pair_1",
+          "options": [
+            "Red",
+            "Blue"
+          ],
+          "choice": "A",
+          "probabilities": {
+            "A": 0.9998822212219238,
+            "B": 0.00011774997983593494
+          },
+          "max_abs": 0.0
+        },
+        {
+          "label": "pair_2",
+          "options": [
+            "Solid",
+            "Patterned"
+          ],
+          "choice": "C",
+          "probabilities": {
+            "C": 0.8950991630554199,
+            "D": 0.10490084439516068
+          },
+          "max_abs": 0.0
+        }
+      ],
+      "resident_vulkan_calls": {
+        "cli.log": 3,
+        "server.log": 3
+      },
+      "seconds": {
+        "cli": 232.55556204202003,
+        "http": 147.789592584013
+      },
+      "binary_sha256": {
+        "rust-model-inference": "cd18ffefc4eb615a555c3ac189a0645be414c9d39a326cfa343a933f50ec8bf9",
+        "rust-model-server": "c533e6411457046497828e373edb053867040d2168550d1b0e9c31f8ae0d3c7c"
+      },
+      "probability_max_abs_gate": 1e-07,
+      "http_input_sha256": "9a32cd03130582b72ffab416d8cb90076d4fac23b09c055c980a71e26f11e4fa",
+      "result_sha256": "075fb7a49fb13fa1b0b6753af08022c3927f3c9ad3c6cd6b7b2277e8a9d64165"
+    },
+    "merged_auto_fast_entrypoints": {
+      "source": "c74f13720d418e4f2f4fe677d348bb0cf653850e",
+      "gpu_precision": "fast",
+      "binary_sha256": {
+        "rust-model-inference": "cd18ffefc4eb615a555c3ac189a0645be414c9d39a326cfa343a933f50ec8bf9",
+        "rust-model-server": "c533e6411457046497828e373edb053867040d2168550d1b0e9c31f8ae0d3c7c"
+      },
+      "text": "The image is",
+      "http_usage": {
+        "prompt_tokens": 82,
+        "completion_tokens": 3,
+        "total_tokens": 85
+      },
+      "context_rejection": 400,
+      "backend_calls": {
+        "stock-cli.log": {
+          "resident_decoder/Vulkan": 4
+        },
+        "server.log": {
+          "resident_decoder/Vulkan": 8
+        }
+      },
+      "cli_wall_seconds": 84.52,
+      "http_wall_seconds": {
+        "http_context_limit": 0.009000750025734305,
+        "http_count_tokens": 0.0009717920038383454,
+        "http_batch": 124.38399641599972,
+        "http_sse": 124.47946299999603
+      },
+      "result_sha256": "109de2137e655affe05f3c8c6660243b764b751b87d3c11d797b1c40f6b8aef4"
+    }
+  },
+  "m3_q8_0_f32_kv_image_audio": {
+    "date": "2026-12-03",
+    "host": "Apple M3 Max, MoltenVK 1.4.2",
+    "runtime_source": "c74f13720d418e4f2f4fe677d348bb0cf653850e",
+    "binary_sha256": {
+      "rust-model-inference": "cd18ffefc4eb615a555c3ac189a0645be414c9d39a326cfa343a933f50ec8bf9",
+      "rust-model-server": "c533e6411457046497828e373edb053867040d2168550d1b0e9c31f8ae0d3c7c"
+    },
+    "modelscope_revision": "990d6a74bbf15c1765a6f7736fa839f423fd5b59",
+    "weights_sha256": {
+      "thinker_Q8_0": "737ca0a194dc842c3a917caa47591953735b98640a8aad56fcac1b12bc156b09",
+      "audio_Q8_0": "3400e40c7188121bff2a633ecb97dd08789d6ed89474de18cacc1c74d4b59c75",
+      "vision_F32": "38c73644e80b490e5d2ab1669cb0202d97f570f14f9bd8d70166145f411400a0"
+    },
+    "fixture": {
+      "prompt": "Picture: <|vision_start|><|image_pad|><|vision_end|>\nSpeech: <|audio|>\nWhat is the main color of the picture? Answer in one word.",
+      "image_sha256": "68eb562430b8508f014985a342ffc9f43e30a0f13577658c86260df838785d6c",
+      "wav_sha256": "7c808955a860df2298bcbcd4ff164bdbdbff033f93faf9534a5026eff5d3485f",
+      "max_tokens": 3
+    },
+    "runtime": {
+      "threads": 4,
+      "kv": "F32",
+      "context": 256,
+      "prefill_batch": 64,
+      "temperature": 0
+    },
+    "independent_oracle": {
+      "reference_execution": "full-prefix",
+      "transformers": "4.57.6",
+      "prompt_ids": [
+        151644,
+        872,
+        198,
+        24669,
+        25,
+        220,
+        151652,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151653,
+        198,
+        55625,
+        25,
+        220,
+        151669,
+        151669,
+        151669,
+        198,
+        3838,
+        374,
+        279,
+        1887,
+        1894,
+        315,
+        279,
+        6802,
+        30,
+        21806,
+        304,
+        825,
+        3409,
+        13,
+        151645,
+        198,
+        151644,
+        77091,
+        198
+      ],
+      "predicted_ids": [
+        1151,
+        151645
+      ],
+      "thinker_metrics": [
+        {
+          "step": 0,
+          "greedy_id": 1151,
+          "greedy_margin": 5.899030685424805,
+          "seconds": null,
+          "rust_metrics": {
+            "max_abs": 0.0001958608627319336,
+            "rmse": 7.468926925675253e-05,
+            "relative_rmse": 2.36015997310888e-05,
+            "cosine": 0.9999999997979234
+          },
+          "rust_greedy_id": 1151,
+          "numerical_gate_pass": true,
+          "greedy_match": true
+        },
+        {
+          "step": 1,
+          "greedy_id": 151645,
+          "greedy_margin": 13.165782928466797,
+          "seconds": null,
+          "rust_metrics": {
+            "max_abs": 0.00012874603271484375,
+            "rmse": 3.4300426176953205e-05,
+            "relative_rmse": 4.211356260660131e-06,
+            "cosine": 0.9999999999978769
+          },
+          "rust_greedy_id": 151645,
+          "numerical_gate_pass": true,
+          "greedy_match": true
+        }
+      ],
+      "thinker_gate": {
+        "maximum_relative_rmse": 0.03,
+        "minimum_cosine": 0.999
+      },
+      "vision_checks": 32,
+      "vision_max_rrmse": 4.700541081917893e-05,
+      "vision_gate": {
+        "relative_rmse_max": 0.001,
+        "cosine_min": 0.999999
+      },
+      "audio_metrics": {
+        "mel": {
+          "max_abs": 1.2874603271484375e-05,
+          "rmse": 6.34109630855435e-07,
+          "relative_rmse": 1.0899427252818953e-06,
+          "cosine": 0.999999999999406,
+          "pass": true
+        },
+        "encoder": {
+          "max_abs": 2.7298927307128906e-05,
+          "rmse": 2.417592896338023e-06,
+          "relative_rmse": 5.661101644931788e-06,
+          "cosine": 0.9999999999846787,
+          "pass": true
+        },
+        "projected": {
+          "max_abs": 1.2218952178955078e-05,
+          "rmse": 2.661576078541739e-06,
+          "relative_rmse": 4.190424022521821e-06,
+          "cosine": 0.9999999999913732,
+          "pass": true
+        }
+      },
+      "audio_reference_sha256": "199c2efdb6571d5e48fd56ee219b1a48e501a4f62c67ac78c3ed527736e0ae7e",
+      "reference_forward_seconds": 59.719194834004156,
+      "trace_sha256": "c1940e45056295142e9e9085044cd2f0918128c8ae5af8044a738cbb3ee9f0ad"
+    },
+    "cpu_cli_trace_seconds": 173.663,
+    "cpu_entrypoints": {
+      "mode": "cpu",
+      "passed": true,
+      "chat": {
+        "text": "red",
+        "token_ids": [
+          1151
+        ]
+      },
+      "scores": {
+        "single": {
+          "choice": "A",
+          "probabilities": {
+            "A": 0.9999678134918213,
+            "B": 3.2226616895059124e-05
+          },
+          "cli_http_max_abs": 0.0
+        },
+        "grouped": {
+          "choice": "A",
+          "probabilities": {
+            "A": 0.999954342842102,
+            "B": 4.5622939069289714e-05
+          },
+          "cli_http_max_abs": 0.0
+        }
+      },
+      "backend_calls": {
+        "single": {
+          "host_linear/Cpu": 768,
+          "decoder/Cpu": 3
+        },
+        "grouped": {
+          "host_linear/Cpu": 768,
+          "decoder/Cpu": 3
+        },
+        "server": {
+          "host_linear/Cpu": 3072,
+          "decoder/Cpu": 12
+        }
+      },
+      "wall_seconds": {
+        "cli_single": 140.5962813750084,
+        "cli_grouped": 163.69112733300426,
+        "http_batch": 102.96431420798763,
+        "http_sse": 93.50794595901971,
+        "http_single": 131.774949750019,
+        "http_grouped": 127.62548670900287,
+        "http_bad-image": 0.0007851660193409771
+      },
+      "invalid_image_status": 400,
+      "sse_delta_count": 1
+    },
+    "strict_startup": {
+      "source": "c35cf59480e65dcded32879e7525b1525c354adb",
+      "kv": "F32",
+      "cli": {
+        "exit_code": 1,
+        "error": "Inference error: Qwen3 Vulkan currently requires F16 KV"
+      },
+      "server": {
+        "exit_code": 1,
+        "error": "Failed to build model backend: Qwen3 Vulkan currently requires F16 KV"
+      }
+    },
+    "auto_independent_oracle": {
+      "thinker_metrics": [
+        {
+          "step": 0,
+          "greedy_id": 1151,
+          "greedy_margin": 5.899030685424805,
+          "seconds": null,
+          "rust_metrics": {
+            "max_abs": 0.0001842975616455078,
+            "rmse": 7.317195500806664e-05,
+            "relative_rmse": 2.3122132681536368e-05,
+            "cosine": 0.9999999998129102
+          },
+          "rust_greedy_id": 1151,
+          "numerical_gate_pass": true,
+          "greedy_match": true
+        },
+        {
+          "step": 1,
+          "greedy_id": 151645,
+          "greedy_margin": 13.165782928466797,
+          "seconds": null,
+          "rust_metrics": {
+            "max_abs": 0.000125885009765625,
+            "rmse": 3.210934476347886e-05,
+            "relative_rmse": 3.942338482844554e-06,
+            "cosine": 0.9999999999980963
+          },
+          "rust_greedy_id": 151645,
+          "numerical_gate_pass": true,
+          "greedy_match": true
+        }
+      ],
+      "vision_checks": 32,
+      "vision_max_rrmse": 4.430161364691149e-05,
+      "audio_metrics": {
+        "mel": {
+          "max_abs": 1.621246337890625e-05,
+          "rmse": 5.95605361516188e-07,
+          "relative_rmse": 1.0237594563067948e-06,
+          "cosine": 0.9999999999994761,
+          "pass": true
+        },
+        "encoder": {
+          "max_abs": 3.6597251892089844e-05,
+          "rmse": 2.9795503590097763e-06,
+          "relative_rmse": 6.976996608526169e-06,
+          "cosine": 0.9999999999764253,
+          "pass": true
+        },
+        "projected": {
+          "max_abs": 1.2218952178955078e-05,
+          "rmse": 3.23325810889464e-06,
+          "relative_rmse": 5.090488511584774e-06,
+          "cosine": 0.999999999987468,
+          "pass": true
+        }
+      },
+      "reference_forward_seconds": 80.95953783299774,
+      "trace_sha256": "8df5d45f9c2e34b6b9c6022fa3ba74cf811bd4023c72e65002daef493db580b4",
+      "cli_trace_seconds": 166.589,
+      "cli_trace_backend_calls": {}
+    },
+    "auto_entrypoints": {
+      "mode": "auto",
+      "passed": true,
+      "chat": {
+        "text": "red",
+        "token_ids": [
+          1151
+        ]
+      },
+      "scores": {
+        "single": {
+          "choice": "A",
+          "probabilities": {
+            "A": 0.9999678134918213,
+            "B": 3.222673694835976e-05
+          },
+          "cli_http_max_abs": 0.0
+        },
+        "grouped": {
+          "choice": "A",
+          "probabilities": {
+            "A": 0.999954342842102,
+            "B": 4.5623026380781084e-05
+          },
+          "cli_http_max_abs": 0.0
+        }
+      },
+      "backend_calls": {
+        "single": {
+          "sophon_frontend/Vulkan": 1,
+          "sophon_projection/Vulkan": 178,
+          "sophon_attention/Vulkan": 18,
+          "host_linear/Cpu": 768,
+          "decoder/Cpu": 3
+        },
+        "grouped": {
+          "sophon_frontend/Vulkan": 1,
+          "sophon_projection/Vulkan": 178,
+          "sophon_attention/Vulkan": 18,
+          "host_linear/Cpu": 768,
+          "decoder/Cpu": 3
+        },
+        "server": {
+          "sophon_frontend/Vulkan": 4,
+          "sophon_projection/Vulkan": 712,
+          "sophon_attention/Vulkan": 72,
+          "host_linear/Cpu": 3072,
+          "decoder/Cpu": 12
+        }
+      },
+      "wall_seconds": {
+        "cli_single": 160.31819037499372,
+        "cli_grouped": 132.23838758299826,
+        "http_batch": 227.13138504102244,
+        "http_sse": 245.90311199999996,
+        "http_single": 323.5262508330052,
+        "http_grouped": 286.45803366598557,
+        "http_bad-image": 0.002156583999749273
+      },
+      "invalid_image_status": 400,
+      "sse_delta_count": 1
+    },
+    "jev_cpu_auto_probability_comparison": {
+      "max_abs": {
+        "single": 1.2005330063402653e-10,
+        "grouped": 8.731149137020111e-11
+      },
+      "gate": 1e-07,
+      "pass": true
     }
   }
 }

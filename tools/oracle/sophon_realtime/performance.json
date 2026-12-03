@@ -1441,5 +1441,37 @@
       "auto": {"http_batch": 40.83397720899666, "http_sse": 34.57100729100057}
     },
     "note": "Auto uses Vulkan audio projections and CPU Thinker decoding. Concurrent workloads and memory pressure varied. CLI timings include loading and tracing."
+  },
+  "m3_hift_bounded_streaming": {
+    "host": "Apple M3 Max, MoltenVK 1.4.2",
+    "threads": 4,
+    "source": "4db6b5bf417e1c0a0d074d478be760283e16d710",
+    "component_fixture": "F32 HiFT, 104 mel frames, five calls; timers cover HiFT only",
+    "component_seconds": {
+      "cpu": {
+        "prefix_replay_seconds": 30.748,
+        "bounded_seconds": 28.793
+      },
+      "auto": {
+        "prefix_replay_seconds": 3.087,
+        "bounded_seconds": 1.991
+      },
+      "vulkan": {
+        "prefix_replay_seconds": 2.77,
+        "bounded_seconds": 1.686
+      }
+    },
+    "http_vulkan": {
+      "speech_tokens": 96,
+      "pcm_samples": 92160,
+      "baseline_seconds": 150.06322762501077,
+      "bounded_seconds": 153.8548660830129,
+      "baseline_pitch_rows": 1011,
+      "bounded_pitch_rows": 264,
+      "baseline_vocoder_stage_0_rows": 7800,
+      "bounded_vocoder_stage_0_rows": 5304,
+      "note": "The end-to-end replay still recomputes Flow history. Other work shared the M3 Max."
+    },
+    "evidence": "streaming-results.json: m3_hift_bounded_streaming"
   }
 }

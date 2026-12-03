@@ -406,5 +406,282 @@
     "No full speech sampling, CLI/HTTP response, speech comprehension, perceptual quality, or GPU validation is established.",
     "Another model Oracle and an isolated Cargo build ran concurrently, so elapsed time is not a controlled performance measurement.",
     "real_code2wav_checkpoints also executes a short Flow pass, but its Flow output is not the HiFT conditioning and no Flow numerical comparison is established by this check."
-  ]
+  ],
+  "m3_hift_bounded_streaming": {
+    "date": "2026-12-03",
+    "host": "Apple M3 Max, MoltenVK 1.4.2",
+    "source": "4db6b5bf417e1c0a0d074d478be760283e16d710",
+    "baseline_runtime_source": "c74f13720d418e4f2f4fe677d348bb0cf653850e",
+    "red_fixture": "HiFT retained 80 frames after an 80-frame prefix",
+    "component": {
+      "weights": "hift-F32.gguf",
+      "seed": 0,
+      "threads": 4,
+      "mel_prefix_frames": [
+        20,
+        50,
+        80,
+        100,
+        104
+      ],
+      "waveform_rrmse_gate": 0.01,
+      "results": {
+        "cpu": {
+          "samples": 49920,
+          "max_retained_mel_frames": 72,
+          "worst_waveform_rrmse": 0.0,
+          "prefix_replay_seconds": 30.748,
+          "bounded_seconds": 28.793,
+          "vulkan_istft_calls": 0
+        },
+        "auto": {
+          "samples": 49920,
+          "max_retained_mel_frames": 72,
+          "worst_waveform_rrmse": 0.0,
+          "prefix_replay_seconds": 3.087,
+          "bounded_seconds": 1.991,
+          "vulkan_istft_calls": 10
+        },
+        "vulkan": {
+          "samples": 49920,
+          "max_retained_mel_frames": 72,
+          "worst_waveform_rrmse": 0.0,
+          "prefix_replay_seconds": 2.77,
+          "bounded_seconds": 1.686,
+          "vulkan_istft_calls": 10
+        }
+      }
+    },
+    "http": {
+      "route": "/v1/audio/speech",
+      "flags": {
+        "compute": "vulkan",
+        "threads": 4,
+        "talker": "talker-F32.gguf",
+        "code2wav": "code2wav-F32.gguf"
+      },
+      "payload": {
+        "input": "春天到了。小朋友们在公园里散步，听见树上的鸟儿唱歌。微风吹过水面，远处的山在阳光下格外清晰。",
+        "voice": "brand_zh",
+        "seed": 0,
+        "temperature": 0,
+        "max_tokens": 96,
+        "stream": true,
+        "response_format": "pcm"
+      },
+      "prefix_replay": {
+        "binary_sha256": "c533e6411457046497828e373edb053867040d2168550d1b0e9c31f8ae0d3c7c",
+        "done": {
+          "speech_tokens": 96,
+          "samples": 92160,
+          "terminated": false,
+          "cancelled": false
+        },
+        "format": [
+          "pcm16",
+          24000,
+          1
+        ],
+        "audio_chunk_samples": [
+          2880,
+          9600,
+          9600,
+          9600,
+          9600,
+          9600,
+          9600,
+          9600,
+          9600,
+          12480
+        ],
+        "first_audio_seconds": 17.73608816700289,
+        "duration_seconds": 150.06322762501077,
+        "device_calls": {
+          "host_linear": 9984,
+          "sophon_projection": 6380,
+          "sophon_convolution": 900,
+          "sophon_attention": 9680,
+          "sophon_hift_stft": 10,
+          "sophon_hift_istft": 10
+        },
+        "pcm_sha256": "dce9c66b0b20fa7bb5c7f15f1c4a431ad5263aad60b29aa6d6e028001b18913d"
+      },
+      "bounded": {
+        "binary_sha256": "f0ee993b014b4881cb8a5f419c6cb39834c9e73f93f36da770b833a03fbc70a4",
+        "done": {
+          "speech_tokens": 96,
+          "samples": 92160,
+          "terminated": false,
+          "cancelled": false
+        },
+        "format": [
+          "pcm16",
+          24000,
+          1
+        ],
+        "audio_chunk_samples": [
+          2880,
+          9600,
+          9600,
+          9600,
+          9600,
+          9600,
+          9600,
+          9600,
+          9600,
+          12480
+        ],
+        "first_audio_seconds": 15.628931290993933,
+        "duration_seconds": 153.8548660830129,
+        "device_calls": {
+          "host_linear": 9984,
+          "sophon_projection": 6380,
+          "sophon_convolution": 900,
+          "sophon_attention": 9680,
+          "sophon_hift_stft": 10,
+          "sophon_hift_istft": 10
+        },
+        "pcm_sha256": "dce9c66b0b20fa7bb5c7f15f1c4a431ad5263aad60b29aa6d6e028001b18913d",
+        "prefix_replay_pcm_rrmse": 0.0
+      },
+      "work_rows": {
+        "prefix-replay": {
+          "trace_sha256": "999d690ae70b78fa2673c2f1b2fc85fb0669de05ccb7bfc44ff196da2d9b2f50",
+          "f0": {
+            "rows_per_chunk": [
+              11,
+              31,
+              51,
+              71,
+              91,
+              111,
+              131,
+              151,
+              171,
+              192
+            ],
+            "total_rows": 1011
+          },
+          "stage.0": {
+            "rows_per_chunk": [
+              56,
+              216,
+              376,
+              536,
+              696,
+              856,
+              1016,
+              1176,
+              1336,
+              1536
+            ],
+            "total_rows": 7800
+          }
+        },
+        "bounded": {
+          "trace_sha256": "42832474cfe6b794ed5beecc6bff51a692c351520198fd8954b4708bb9bc55d6",
+          "f0": {
+            "rows_per_chunk": [
+              11,
+              28,
+              28,
+              28,
+              28,
+              28,
+              28,
+              28,
+              28,
+              29
+            ],
+            "total_rows": 264
+          },
+          "stage.0": {
+            "rows_per_chunk": [
+              56,
+              216,
+              376,
+              536,
+              680,
+              680,
+              680,
+              680,
+              680,
+              720
+            ],
+            "total_rows": 5304
+          }
+        }
+      }
+    },
+    "short_nonstream_cli": {
+      "baseline": {
+        "sha256": "7ab3bce76975b99e8f11fdec2b664280665bf6618e16f83780910fda904e43bc",
+        "samples": 17280,
+        "binary_sha256": "cd18ffefc4eb615a555c3ac189a0645be414c9d39a326cfa343a933f50ec8bf9"
+      },
+      "bounded": {
+        "sha256": "7ab3bce76975b99e8f11fdec2b664280665bf6618e16f83780910fda904e43bc",
+        "samples": 17280,
+        "binary_sha256": "54eff9cf583dd8a0a12b3cb783b8da99696c6b33c04fb60dfced77036efc93dd"
+      }
+    },
+    "library": {
+      "passed": 2188,
+      "failed": 8,
+      "ignored": 323,
+      "same_failures_as_parent": true
+    },
+    "postmerge": {
+      "source": "c35cf59480e65dcded32879e7525b1525c354adb",
+      "f32_neon_tests_passed": 8,
+      "full_library": {
+        "passed": 2190,
+        "failed": 8,
+        "ignored": 324,
+        "same_failure_names": true
+      },
+      "vulkan_component": {
+        "samples": 49920,
+        "max_retained_mel_frames": 72,
+        "waveform_rrmse": 0.0
+      },
+      "http_sse": {
+        "binary_sha256": "8dd64b82c5aaf82e7fc4daf27c53bf0e47be58dacb4e3891aaa9cefc5a99fb70",
+        "done": {
+          "speech_tokens": 96,
+          "samples": 92160,
+          "terminated": false,
+          "cancelled": false
+        },
+        "format": [
+          "pcm16",
+          24000,
+          1
+        ],
+        "audio_chunk_samples": [
+          2880,
+          9600,
+          9600,
+          9600,
+          9600,
+          9600,
+          9600,
+          9600,
+          9600,
+          12480
+        ],
+        "first_audio_seconds": 22.115333709021797,
+        "duration_seconds": 205.03682120901067,
+        "device_calls": {
+          "host_linear": 9984,
+          "sophon_projection": 6380,
+          "sophon_convolution": 900,
+          "sophon_attention": 9680,
+          "sophon_hift_stft": 10,
+          "sophon_hift_istft": 10
+        },
+        "pcm_sha256": "dce9c66b0b20fa7bb5c7f15f1c4a431ad5263aad60b29aa6d6e028001b18913d"
+      }
+    }
+  }
 }

@@ -85,7 +85,7 @@ PYTHONPATH=/opt/venv/lib/python3.12/site-packages .venv/bin/python \
   --output target/sophon/vision-reference-fresh
 ```
 
-The report's `reproduction` section also records the existing ignored Rust image fixture and its 32 exact trace names; `RMI_PARITY_FILTER` uses exact names rather than prefixes. Raw arrays and weights stay remote. The historical shared-default asset produces bit-identical projected/DeepStack plane hashes before and after the opt-in change; other models' real vision assets were unavailable. **New lossless CPU CLI/HTTP image chat and single/grouped JEV pass all nine checks** with Q8_0 thinker/F16 KV; both CLI/HTTP probability differences are zero. Its Auto/Vulkan vision numerical paths remain untested. Recorded concurrent-build timings are not an isolated performance comparison.
+The report's `reproduction` section records the existing ignored Rust image fixture and its 32 exact trace names. Pass those exact names to `RMI_PARITY_FILTER`. The historical shared-default asset produces the same projected and DeepStack plane hashes before and after the opt-in change. Lossless CPU CLI/HTTP image chat and single/grouped JEV pass all nine checks with Q8_0 Thinker and F16 KV. Strict Vulkan passes all 32 vision checkpoints. CLI and HTTP probabilities agree in the strict Vulkan single, block-choice and two-group multi-select replays. [Still-image results](validation.md#2026-12-03-q8_0-still-image-alignment-and-http-usage)
 
 For video, capture the CPU CLI with `--video` and the same 32 vision checkpoints per temporal patch. Include `sophon.video.frame_indices,sophon.video.positions,prompt_ids,result_output,generated_ids` in the trace filter. Run `vision_oracle` with `--video` in place of `--image` to compare the sampled frame indices, patch grid, projected rows and DeepStack against the pinned Qwen3-VL video processor and vision model. Pass its result via `oracle --vision-result` with the original CLI prompt. The Thinker oracle also compares every prompt ID and rotary axis.
 
@@ -114,6 +114,16 @@ Replacement host 31344 passes real CPU single, block-choice and default multi-se
 The audio, talker and code2wav references use pinned official component code with independent GGUF decoders. All floating-point/quantized comparisons use declared numerical gates; exact checks are reserved for discrete contracts. Commands and component contracts are in [the converter guide](../../converter/sophon_realtime/README.md). CLI and HTTP compose the same model-local encoder/talker/flow/HiFT implementations.
 
 The Code2Wav oracle defaults to the released F64 HiFT pitch predictor and its cast back to the F32 mel dtype. Use `--hift-f0-precision f32` to replay archived comparisons made with the former F32 predictor. Both modes use the same intermediate and waveform gates. [Extended fixture results](precision-results.json)
+
+Run the real-weight streaming regression with `RMI_SOPHON_HIFT=/path/to/hift-F32.gguf` and `RMI_SOPHON_COMPUTE=cpu`, `auto` or `vulkan`.
+
+```sh
+cargo test --locked --profile release-fast --features vulkan,parity-trace --lib \
+  models::sophon_realtime::hift::tests::real_hift_stream_bounds_history_and_matches_prefix_replay \
+  -- --ignored --exact --nocapture
+```
+
+The fixture feeds 104 mel frames in five calls and compares each emitted chunk against the full-prefix waveform with a 0.01 rRMSE bound. The HTTP replay checks the same chunk boundaries and samples after a 96-token speech request. [Streaming results](streaming-results.json)
 
 For a connected Code2Wav replay, supply `--input` with the usual prompt, tokens and noise fields and omit `mel` and `mel_frames`. HiFT then uses the reference's Flow output. The excitation still covers 480 samples by nine values per F0 frame. Supplying an explicit mel keeps the independent HiFT fixture mode. [Cross-architecture reference](validation.md#2026-12-02-connected-cross-architecture-reference)
 
