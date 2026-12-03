@@ -1485,9 +1485,28 @@
     "cpu_traced_cli_s": 316.529,
     "reference_thinker_forward_s": 110.54671054199571,
     "traced_cli_s": {
+      "auto": 291.20838787499815,
       "vulkan": 331.10467004199745
     },
     "public_wall_s": {
+      "cpu": {
+        "http_batch": 148.06295791600132,
+        "http_sse": 118.93740812499891,
+        "http_single": 189.92960966701503,
+        "http_grouped": 278.2249341660063,
+        "http_bad-image": 0.0011204170004930347,
+        "cli_single": 247.9439507079951,
+        "cli_grouped": 238.64537141600158
+      },
+      "auto": {
+        "http_batch": 154.24990445899311,
+        "http_sse": 216.39427062499453,
+        "http_single": 291.40217583297635,
+        "http_grouped": 177.6703136250144,
+        "http_bad-image": 0.0018219579942524433,
+        "cli_single": 240.0196483329928,
+        "cli_grouped": 210.41084333401523
+      },
       "vulkan": {
         "http_batch": 159.65545770799508,
         "http_sse": 167.14727287500864,
@@ -1498,6 +1517,7 @@
         "cli_grouped": 295.60042208398227
       }
     },
-    "timing_scope": "CLI includes startup. The CPU trace writes token-major logits. Oracle times cover only the Thinker forward."
+    "timing_scope": "CLI includes startup. The CPU trace writes token-major logits. Oracle times cover only the Thinker forward.",
+    "host_timing_note": "macOS slept between the Auto SSE and single JEV response timestamps. Request timings use the harness's monotonic clock."
   }
 }

@@ -901,15 +901,18 @@ Auto repeats all 99 input IDs and both predictions. The worst Thinker logits rRM
 
 ### 2026-12-03 Q8_0 image and audio with F16 KV
 
-The M3 Max replay keeps the same image, audio, weights and prompt, with F16 KV for the Thinker. The independent Transformers 4.57.6 reference and both CLI policies match all 99 prompt IDs and both predictions `[1151, 151645]`, including EOS. The CLI emits `red`. Each policy passes 32 vision and three audio checkpoints. All errors below are relative RMSE.
+The M3 Max replay keeps the same image, audio, weights and prompt, with F16 KV for the Thinker. The independent Transformers 4.57.6 reference and all three CLI policies match all 99 prompt IDs and both predictions `[1151, 151645]`, including EOS. The CLI emits `red`. Each policy passes 32 vision and three audio checkpoints. All errors below are relative RMSE.
 
 | Policy | Thinker logits, worst of two | Vision, worst of 32 | Audio projector |
 | --- | ---: | ---: | ---: |
 | CPU, source `c35cf594` | `5.19e-4` | `4.70e-5` | `4.19e-6` |
+| Default Auto, source `7c8efd97` | `4.09e-4` | `4.43e-5` | `5.09e-6` |
 | Strict Vulkan, source `7c8efd97` | `3.02e-4` | `4.43e-5` | `5.09e-6` |
 
-The Thinker gate remains `0.03` rRMSE and `0.999` cosine. Strict Vulkan records three resident decoder calls, 178 audio projection calls and 320 total submissions. The traced CLI runs take 316.53 s on CPU and 331.10 s on Vulkan, including startup on the shared runner. The independent Thinker forward takes 110.55 s. [Receipts](entrypoint-results.json) · [Timings](performance.json)
+The Thinker gate remains `0.03` rRMSE and `0.999` cosine. Strict Vulkan records three resident decoder calls, 178 audio projection calls and 320 total submissions. Default Auto records three CPU decoder calls and 178 Vulkan audio projections. The traced CLI runs take 316.53 s on CPU, 291.21 s on Auto and 331.10 s on strict Vulkan, including startup on the shared runner. The independent Thinker forward takes 110.55 s. [Receipts](entrypoint-results.json) · [Timings](performance.json)
 
-Strict Vulkan `/v1/audio/chat` batch and SSE both produce `red` with token ID 1151. CLI and HTTP single and grouped JEV select Red with a probability difference of zero within this policy. The server returns HTTP 400 for malformed image data and logs 12 resident decoder calls and 712 audio projection calls across the four valid requests.
+CPU, Auto and strict Vulkan `/v1/audio/chat` batch and SSE produce `red` with token ID 1151. CLI and HTTP single and grouped JEV select Red with a probability difference of zero within each policy. All three servers return HTTP 400 for malformed image data. The Auto server logs 12 CPU decoder calls and 712 Vulkan audio projection calls across the four valid requests. Strict Vulkan logs 12 resident decoder calls and 712 Vulkan audio projection calls.
+
+Relative to CPU, single JEV probabilities differ by at most `5.30e-8` in Auto and `4.98e-8` in strict Vulkan, within the historical `1e-7` limit. Grouped JEV probabilities differ by `1.19e-7` in both policies and fail that limit with the same selected option. macOS slept between the Auto SSE and single JEV response timestamps. The recorded request durations use the harness's monotonic clock.
 
 The earlier Qwen3 resident path rejected active parity traces. With `qwen3.resident_logits` explicitly selected, it now records the first prediction after prefill and the subsequent predictions, including EOS, directly from the live device session. The Qwen3-0.6B Q4_0 control keeps its text, 19 prompt IDs and all 20 CPU logit hashes. Its two device checkpoints match CPU greedy IDs with worst relative RMSE `1.97e-7`. The strict Vulkan device session still rejects a CPU token-major trace request. All 78 converter and reference tests pass.

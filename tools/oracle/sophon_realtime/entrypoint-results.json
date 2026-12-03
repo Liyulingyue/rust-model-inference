@@ -8817,6 +8817,84 @@
       ]
     },
     "policies": {
+      "auto": {
+        "policy": "auto",
+        "fast_override": false,
+        "backend_calls": {
+          "sophon_frontend/Vulkan": 1,
+          "sophon_projection/Vulkan": 178,
+          "sophon_attention/Vulkan": 18,
+          "host_linear/Cpu": 768,
+          "decoder/Cpu": 3
+        },
+        "generated_ids": [
+          1151
+        ],
+        "runtime_seconds": 291.20838787499815,
+        "rust_trace_sha256": "f07f6ecaefcc9d6e16d2cf5966d778fcaa84b36eea033d27dc70cd1a9e2f7970",
+        "reference_result_sha256": "efcbf240918452399e85ea77bbc167289bf7affcae86e69941100952c86ce882",
+        "logits": [
+          {
+            "step": 0,
+            "greedy_id": 1151,
+            "expected_greedy_id": 1151,
+            "metrics": {
+              "max_abs": 0.005554676055908203,
+              "rmse": 0.0012931040225777016,
+              "relative_rmse": 0.000408629914681437,
+              "cosine": 0.9999999316057101
+            },
+            "pass_gate": true,
+            "tensor_sha256": "c18d38bce1dbfe77e2440f57b9c3a62899bc4c2780b1519b0472abef46a68d34"
+          },
+          {
+            "step": 1,
+            "greedy_id": 151645,
+            "expected_greedy_id": 151645,
+            "metrics": {
+              "max_abs": 0.006572723388671875,
+              "rmse": 0.0008522076118018959,
+              "relative_rmse": 0.0001046296559187383,
+              "cosine": 0.9999999960426464
+            },
+            "pass_gate": true,
+            "tensor_sha256": "4ede0df7c0fd67995f3d740c973e9a12c2f926d8c29b5a254e3384df6ed0504b"
+          }
+        ],
+        "pass_logits": true,
+        "vision": {
+          "checkpoints": 32,
+          "worst_relative_rmse": 4.430161364691149e-05,
+          "report_sha256": "2bbc0fa400b12694f795b3e53565305e754329ec8fdeeacf6bc454e7c2c10229"
+        },
+        "audio": {
+          "comparisons": {
+            "mel": {
+              "max_abs": 1.621246337890625e-05,
+              "rmse": 5.95605361516188e-07,
+              "relative_rmse": 1.0237594563067948e-06,
+              "cosine": 0.9999999999994761,
+              "pass": true
+            },
+            "encoder": {
+              "max_abs": 3.6597251892089844e-05,
+              "rmse": 2.9795503590097763e-06,
+              "relative_rmse": 6.976996608526169e-06,
+              "cosine": 0.9999999999764253,
+              "pass": true
+            },
+            "projected": {
+              "max_abs": 1.2218952178955078e-05,
+              "rmse": 3.23325810889464e-06,
+              "relative_rmse": 5.090488511584774e-06,
+              "cosine": 0.999999999987468,
+              "pass": true
+            }
+          },
+          "report_sha256": "f49bb9a82a56da3437e650ecce4453fa3244243ab5d1e607c3bac8ebc3e8af72"
+        },
+        "prompt_ids_match": true
+      },
       "vulkan": {
         "policy": "vulkan",
         "fast_override": false,
@@ -8896,6 +8974,121 @@
       }
     },
     "public_entrypoints": {
+      "cpu": {
+        "mode": "cpu",
+        "passed": true,
+        "chat": {
+          "text": "red",
+          "token_ids": [
+            1151
+          ]
+        },
+        "scores": {
+          "single": {
+            "choice": "A",
+            "probabilities": {
+              "A": 0.9999676942825317,
+              "B": 3.227809793315828e-05
+            },
+            "cli_http_max_abs": 0.0
+          },
+          "grouped": {
+            "choice": "A",
+            "probabilities": {
+              "A": 0.9999542236328125,
+              "B": 4.575626735459082e-05
+            },
+            "cli_http_max_abs": 0.0
+          }
+        },
+        "backend_calls": {
+          "single": {
+            "host_linear/Cpu": 768,
+            "decoder/Cpu": 3
+          },
+          "grouped": {
+            "host_linear/Cpu": 768,
+            "decoder/Cpu": 3
+          },
+          "server": {
+            "host_linear/Cpu": 3072,
+            "decoder/Cpu": 12
+          }
+        },
+        "wall_seconds": {
+          "http_batch": 148.06295791600132,
+          "http_sse": 118.93740812499891,
+          "http_single": 189.92960966701503,
+          "http_grouped": 278.2249341660063,
+          "http_bad-image": 0.0011204170004930347,
+          "cli_single": 247.9439507079951,
+          "cli_grouped": 238.64537141600158
+        },
+        "invalid_image_status": 400,
+        "sse_delta_count": 1
+      },
+      "auto": {
+        "mode": "auto",
+        "passed": true,
+        "chat": {
+          "text": "red",
+          "token_ids": [
+            1151
+          ]
+        },
+        "scores": {
+          "single": {
+            "choice": "A",
+            "probabilities": {
+              "A": 0.9999676942825317,
+              "B": 3.2331092370441183e-05
+            },
+            "cli_http_max_abs": 0.0
+          },
+          "grouped": {
+            "choice": "A",
+            "probabilities": {
+              "A": 0.999954342842102,
+              "B": 4.5699231122853234e-05
+            },
+            "cli_http_max_abs": 0.0
+          }
+        },
+        "backend_calls": {
+          "single": {
+            "sophon_frontend/Vulkan": 1,
+            "sophon_projection/Vulkan": 178,
+            "sophon_attention/Vulkan": 18,
+            "host_linear/Cpu": 768,
+            "decoder/Cpu": 3
+          },
+          "grouped": {
+            "sophon_frontend/Vulkan": 1,
+            "sophon_projection/Vulkan": 178,
+            "sophon_attention/Vulkan": 18,
+            "host_linear/Cpu": 768,
+            "decoder/Cpu": 3
+          },
+          "server": {
+            "sophon_frontend/Vulkan": 4,
+            "sophon_projection/Vulkan": 712,
+            "sophon_attention/Vulkan": 72,
+            "host_linear/Cpu": 3072,
+            "decoder/Cpu": 12
+          }
+        },
+        "wall_seconds": {
+          "http_batch": 154.24990445899311,
+          "http_sse": 216.39427062499453,
+          "http_single": 291.40217583297635,
+          "http_grouped": 177.6703136250144,
+          "http_bad-image": 0.0018219579942524433,
+          "cli_single": 240.0196483329928,
+          "cli_grouped": 210.41084333401523
+        },
+        "invalid_image_status": 400,
+        "sse_delta_count": 1
+      },
       "vulkan": {
         "mode": "vulkan",
         "passed": true,
@@ -8956,6 +9149,31 @@
         "sse_delta_count": 1
       }
     },
-    "cross_policy_scores": {}
+    "cross_policy_scores": {
+      "auto": {
+        "single": {
+          "max_abs": 5.299443728290498e-08,
+          "gate": 1e-07,
+          "passed": true
+        },
+        "grouped": {
+          "max_abs": 1.1920928955078125e-07,
+          "gate": 1e-07,
+          "passed": false
+        }
+      },
+      "vulkan": {
+        "single": {
+          "max_abs": 4.978573997505009e-08,
+          "gate": 1e-07,
+          "passed": true
+        },
+        "grouped": {
+          "max_abs": 1.1920928955078125e-07,
+          "gate": 1e-07,
+          "passed": false
+        }
+      }
+    }
   }
 }

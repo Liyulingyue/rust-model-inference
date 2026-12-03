@@ -147,7 +147,7 @@ M3 Max 的匹配 Q4_0 audio 和 thinker（F16 KV）通过 CPU、默认 Auto 和�
 
 新 lossless F32 vision 已用官方 Transformers 4.57.6 `Qwen3VLVisionModel`、相同导出权重、CPU 四线程独立验证，不加载 thinker。固定 32×32 红图按源配置放大到 256×256，得到 64 行、每行 5120 维；1152 宽、27 层视觉塔的 input、27 个 block、三层 DeepStack（8/16/24）及最终投影共 **32/32 通过**，最差 rRMSE `1.26997018e-5`、最低 cosine `0.9999999999195905`，无首分叉；原门槛仍为 `0.001 / 0.999999`。历史默认资产的投影与三层 DeepStack 位哈希也在改动前后完全一致。证据见 [vision-results.json](../../tools/oracle/sophon_realtime/vision-results.json)；其他模型的真实 vision 资产缺失，未声称其真实回归通过。新 lossless 图像组件已配合 Q8_0 thinker/F16 KV，在最新构建通过 CLI/HTTP 的 9 项检查：图像 chat、单/分组 JEV、batch/SSE 与上下文预检；两项 CLI/HTTP 概率差均为 0。M3 Max 严格 Vulkan 后续通过 32 个视觉检查点，Q8_0 Thinker 的单图 CLI/HTTP 均返回相同文本，单项和两种分组 JEV 的对应概率一致。 [Vulkan 单图对照](../../tools/oracle/sophon_realtime/validation.md#2026-12-03-q8_0-still-image-alignment-and-http-usage)
 
-M3 Max 上，匹配 Q8_0 Thinker 和音频组件、F16 KV 的固定图音样例通过 CPU 和严格 Vulkan 的独立参考。两端的 99 个输入 token、输出 token 及 EOS 一致。严格 Vulkan 的 CLI、HTTP 批量和 SSE 均返回 `red`。 [图音联合对照](../../tools/oracle/sophon_realtime/validation.md#2026-12-03-q8_0-image-and-audio-with-f16-kv)
+M3 Max 上，匹配 Q8_0 Thinker 和音频组件、F16 KV 的固定图音样例通过 CPU、Auto 和严格 Vulkan 的独立参考。99 个输入 token、输出 token 及 EOS 一致，三种策略的 CLI、HTTP 批量和 SSE 均返回 `red`。Auto 的音频投影使用 Vulkan，Thinker 使用 CPU。两种 JEV 在每种策略内的 CLI/HTTP 概率一致。分组 JEV 相对 CPU 的最大概率差为 `1.19e-7`，略高于历史 `1e-7` 门槛，选项一致。 [图音联合对照](../../tools/oracle/sophon_realtime/validation.md#2026-12-03-q8_0-image-and-audio-with-f16-kv)
 
 [performance.json](../../tools/oracle/sophon_realtime/performance.json) 保留同机实测。F32 thinker 八步曾耗时 802 秒，发生分页和资源竞争，不能用作常规吞吐或容量。初始独立 TTS 77 speech tokens / 73,920 samples 用时约 78 秒；release-fast 数字不代表 release 部署性能。严格 Q8_0/F16-KV 设备检查耗时 54.55 秒后因数值门槛失败，含上传与 CPU 校验开销，不能作为吞吐；同 KV 参考性能对比仍待完成。
 
