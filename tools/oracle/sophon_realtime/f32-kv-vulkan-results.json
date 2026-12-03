@@ -286,5 +286,295 @@
     "shared_dense_f16": 1,
     "sophon": 44,
     "realtime": 15
+  },
+  "q8_0_text": {
+    "gguf_sha256": "737ca0a194dc842c3a917caa47591953735b98640a8aad56fcac1b12bc156b09",
+    "reference_result_sha256": "660fc7b9b9c68e1e677f3313c0149335d32b78fce1a8b535db690d79afc414e7",
+    "reference_gates": {
+      "maximum_relative_rmse": 0.03,
+      "minimum_cosine": 0.999
+    },
+    "entrypoints": {
+      "cli": {
+        "prediction_rows": 8,
+        "prompt_tokens": 15,
+        "max_relative_rmse": 8.212808134738584e-06,
+        "min_cosine": 0.9999999999667565,
+        "trace_sha256": "3965ccdd1b2e3d88379da6faf423ebe3fc9239a7d62a3e6a1fa92842efa93510"
+      },
+      "batch": {
+        "prediction_rows": 8,
+        "prompt_tokens": 15,
+        "max_relative_rmse": 8.212808134738584e-06,
+        "min_cosine": 0.9999999999667565,
+        "trace_sha256": "db31c4e6afefc3d0282b62f8f9f1b4d9993ade100a2ee761a4bff4475a1f95ff"
+      },
+      "sse": {
+        "prediction_rows": 8,
+        "prompt_tokens": 15,
+        "max_relative_rmse": 8.212808134738584e-06,
+        "min_cosine": 0.9999999999667565,
+        "trace_sha256": "c550c7fe68664fee522c99cb6e216f393b5547a928e87c4940e9e72d3f5c83f2"
+      }
+    },
+    "cli_backend": {
+      "resident_decoder_rows": [
+        15,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "submissions": [
+        14,
+        22,
+        30,
+        38,
+        46,
+        54,
+        62,
+        70
+      ],
+      "cpu_decoder_calls": 0
+    },
+    "http": {
+      "text": "你好，我是智子，AI降临",
+      "usage": {
+        "prompt_tokens": 15,
+        "completion_tokens": 8,
+        "total_tokens": 23
+      },
+      "sse_done": true,
+      "jev_choice": "A",
+      "jev_max_abs": 0.0,
+      "resident_rows": [
+        15,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        15,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        64,
+        11
+      ],
+      "last_submissions": 150
+    }
+  },
+  "realtime_backchannel_resume": {
+    "status": "passed",
+    "compute": "strict Vulkan, fast tier",
+    "weights": "Q4_0 Thinker/audio; F32 Talker/Code2Wav/VAD",
+    "thinker_kv": "F32",
+    "input_wav_sha256": "a6df3153123ce8e03012da0743145526489e7cd6983177b6dcfebac096d35bfc",
+    "interjection_wav_sha256": "d8b64e1f31ac1d17316837d583f00d715c022f938f7235d71f6242ade85c8a04",
+    "instructions": "请用中文介绍早晨锻炼的好处，直接说一句完整的话。",
+    "max_output_tokens": 26,
+    "turn_fallback_seconds": 2,
+    "tail_silence_ms": 2600,
+    "speculative_pause_ms": 0,
+    "initial_ack_ms": 520,
+    "cancelled_prefix": "早晨锻",
+    "turn_score": {
+      "finished": 0.0006597481,
+      "backchannel": 0.99731976
+    },
+    "attachment_generation": 2,
+    "first_pcm_replay_exact": true,
+    "original_ack_after_resume": true,
+    "active_continuation_on_resume": true,
+    "continuation_samples": 48000,
+    "next_turn_samples": 11520,
+    "sample_rate_hz": 24000,
+    "resume_pcm_sha256": "f2bc78ca942ab30bad418b2c6ccbd3fd33fb45d98ab578b4c3c23e8a0b3f8f83",
+    "next_turn_pcm_sha256": "db530ec9459e0ee863ae3114559577bcb38aac5d034697852b89133a1db38bf1",
+    "resident_decoder_calls": 29,
+    "replay_sha256": "8752eebd0a420e75d2dd172658f8beea4461f9d3d51840f3f58d70dd5b152fe5",
+    "server_log_sha256": "6bf8004d35fde50facd7bbe31c56cde93aa2cfc34255567bb76522384644d2fb"
+  },
+  "q5_k_text": {
+    "gguf_sha256": "cdd44b141dc1bf97b68bd9c142f2cec9a72da2553798c44a5d3980cec0d72956",
+    "gguf_bytes": 22543604864,
+    "reference_result_sha256": "e17523d20b1759ad29037779572c5a7c109fac74b2b1412eef73a91d09bf676c",
+    "reference_gates": {
+      "maximum_relative_rmse": 0.03,
+      "minimum_cosine": 0.999
+    },
+    "reference_forward_seconds": 227.92144175001886,
+    "prompt_ids": [
+      151644,
+      872,
+      198,
+      108386,
+      37945,
+      98237,
+      99534,
+      100157,
+      99283,
+      1773,
+      151645,
+      198,
+      151644,
+      77091,
+      198
+    ],
+    "reference_greedy_ids": [
+      108386,
+      3837,
+      104198,
+      99473,
+      44729,
+      3837,
+      15469,
+      111895
+    ],
+    "cpu": {
+      "max_relative_rmse": 8.661850746029002e-06,
+      "min_cosine": 0.9999999999640217,
+      "prediction_rows": 8,
+      "trace_sha256": "de47dfc2e2a982e80426b57c1506ceb5ef46e3c34ec5d927a90356d156238094",
+      "cli_seconds_including_load": 171.975497875
+    },
+    "vulkan": {
+      "entrypoints": {
+        "cli": {
+          "prediction_rows": 8,
+          "max_relative_rmse": 8.475597556980786e-06,
+          "min_cosine": 0.9999999999655023,
+          "trace_sha256": "c894f9774a579bbcd97d2e6ce63115b355e909f808399b2ab5738e66dda72347"
+        },
+        "batch": {
+          "prediction_rows": 8,
+          "max_relative_rmse": 8.475597556980786e-06,
+          "min_cosine": 0.9999999999655023,
+          "trace_sha256": "65b9b692f1b32f4eb3f1aec7cebbc41706ebf70d0cc322d58cdfa3673ea0ca87"
+        },
+        "sse": {
+          "prediction_rows": 8,
+          "max_relative_rmse": 8.475597556980786e-06,
+          "min_cosine": 0.9999999999655023,
+          "trace_sha256": "ce9ec32953c5be631522e0dc492bfe835a797560c23dabf5a32c1a9eddc4c245"
+        }
+      },
+      "cli_seconds_including_load": 49.669431208000006,
+      "cli_decoder": {
+        "resident_decoder_rows": [
+          15,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "submissions": [
+          14,
+          22,
+          30,
+          38,
+          46,
+          54,
+          62,
+          70
+        ],
+        "cpu_decoder_calls": 0
+      },
+      "batch_seconds": 67.40449100000001,
+      "stream_seconds": 99.49475808300002,
+      "http_decoder": {
+        "resident_decoder_rows": [
+          15,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          15,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          64,
+          11
+        ],
+        "submissions": [
+          14,
+          22,
+          30,
+          38,
+          46,
+          54,
+          62,
+          70,
+          78,
+          86,
+          94,
+          102,
+          110,
+          118,
+          126,
+          134,
+          142,
+          150
+        ],
+        "cpu_decoder_calls": 0
+      },
+      "usage": {
+        "prompt_tokens": 15,
+        "completion_tokens": 8,
+        "total_tokens": 23
+      },
+      "sse_done": true,
+      "jev_choice": "A",
+      "jev_max_abs": 0.0
+    },
+    "auto_fast": {
+      "prediction_rows": 8,
+      "max_relative_rmse": 8.475597556980786e-06,
+      "min_cosine": 0.9999999999655023,
+      "trace_sha256": "92f5dcae63374b571b618816da976e4bea458d6b309e5e8d78abece1825e47bf",
+      "cli_seconds_including_load": 128.212106208,
+      "decoder": {
+        "resident_decoder_rows": [
+          15,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "submissions": [
+          14,
+          22,
+          30,
+          38,
+          46,
+          54,
+          62,
+          70
+        ],
+        "cpu_decoder_calls": 0
+      }
+    }
   }
 }

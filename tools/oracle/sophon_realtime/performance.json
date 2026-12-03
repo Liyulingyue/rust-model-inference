@@ -14,6 +14,17 @@
     "notes": "CLI wall time includes load and trace. The same host was exporting weights during the runs.",
     "evidence": "f32-kv-vulkan-results.json"
   },
+  "m3_resident_f32_kv_q5_2026_12_03": {
+    "host": "Apple M3 Max / MoltenVK",
+    "threads": 4,
+    "scope": "Q5_K Thinker and F32 KV, 15 prompt tokens and eight greedy predictions",
+    "cli_cpu_seconds": 171.975497875,
+    "cli_auto_fast_seconds": 128.212106208,
+    "cli_vulkan_seconds": 49.669431208000006,
+    "reference_forward_seconds": 227.92144175001886,
+    "notes": "CLI wall time includes load and trace. Other work shared the host during the measurements.",
+    "evidence": "f32-kv-vulkan-results.json"
+  },
   "m3_max_flow_activation_2026_11_30": {
     "host": "Apple M3 Max / MoltenVK",
     "threads": 4,
