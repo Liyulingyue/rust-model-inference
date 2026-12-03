@@ -19,7 +19,6 @@ use crate::models::diffusion::qwen_image_2_1::{
 };
 use crate::models::diffusion::z_image::vae::FluxVae;
 use crate::models::diffusion::z_image::{ZImageOptions, ZImagePipeline, ZImageRgb};
-use crate::models::diffusion::DiffusionPipeline;
 use crate::models::qwen3::Qwen3Model;
 use crate::models::qwen35::vision::{qwen_smart_resize, VisionEncoder, VisionScratchpad};
 use image::ImageEncoder;
@@ -733,9 +732,46 @@ pub fn run_mage_flow_cli(
     Ok(())
 }
 
+/// Generic CLI dispatcher for any [`crate::models::diffusion::DiffusionPipeline`].
+///
+/// Opens the three model components via `P::load`, runs `P::generate_rgb`,
+/// writes the PNG atomically, and prints stage timings. The trait bound is
+/// the contract: a model reaches this path only by implementing it.
+pub fn run_diffusion_cli<P>(
+    name: &str,
+    diffusion: Arc<dyn TensorSource>,
+    text: Arc<dyn TensorSource>,
+    vae: Arc<dyn TensorSource>,
+    prompt: &str,
+    pipeline_options: &P::Options,
+    out: &std::path::Path,
+    overwrite: bool,
+    n_threads: usize,
+) -> Result<(), String>
+where
+    P: crate::models::diffusion::DiffusionPipeline,
+{
+    let outputs = [out.to_path_buf()];
+    run_diffusion_cli_with(
+        name,
+        &outputs,
+        overwrite,
+        || P::load(diffusion, text, vae, n_threads),
+        |pipeline| {
+            Ok(vec![into_rgb_image(
+                pipeline.generate_rgb(prompt, pipeline_options)?,
+            )?])
+        },
+    )
+}
+
 /// Load a text-to-image pipeline, render its native RGB or RGBA image and
 /// atomically publish the PNG. Each model supplies its component layout.
-fn run_diffusion_cli<P>(
+///
+/// Unlike [`run_diffusion_cli`] this takes the load and generate steps as
+/// closures, so a model can publish a batch, stream a preview per step, or
+/// write RGBA -- none of which the trait's single-RGB-image shape carries.
+fn run_diffusion_cli_with<P>(
     name: &str,
     outputs: &[PathBuf],
     overwrite: bool,
@@ -823,7 +859,7 @@ pub fn run_tessera_cli(
             }
         }
     }
-    run_diffusion_cli(
+    run_diffusion_cli_with(
         "Tessera",
         &outputs,
         cli.overwrite,
@@ -871,16 +907,8 @@ pub fn run_z_image_cli(
         resolution,
         seed,
     };
-    run_diffusion_cli(
-        "Z-Image",
-        std::slice::from_ref(&out),
-        true,
-        || <ZImagePipeline as DiffusionPipeline>::load(diffusion, text, vae, n_threads),
-        |pipeline| {
-            Ok(vec![into_rgb_image(DiffusionPipeline::generate_rgb(
-                &pipeline, prompt, &options,
-            )?)?])
-        },
+    run_diffusion_cli::<ZImagePipeline>(
+        "Z-Image", diffusion, text, vae, prompt, &options, &out, true, n_threads,
     )
 }
 
@@ -1040,16 +1068,16 @@ pub fn run_ernie_image_cli(
         seed,
         cfg_scale,
     };
-    run_diffusion_cli(
+    run_diffusion_cli::<ErnieImagePipeline>(
         "ERNIE-Image",
-        std::slice::from_ref(&out),
+        diffusion,
+        text,
+        vae,
+        prompt,
+        &options,
+        &out,
         true,
-        || <ErnieImagePipeline as DiffusionPipeline>::load(diffusion, text, vae, n_threads),
-        |pipeline| {
-            Ok(vec![into_rgb_image(DiffusionPipeline::generate_rgb(
-                &pipeline, prompt, &options,
-            )?)?])
-        },
+        n_threads,
     )
 }
 
