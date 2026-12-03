@@ -10,9 +10,9 @@ mod vae;
 mod vision;
 
 use crate::compute::ComputePolicy;
+use crate::core::rng::TorchMt19937;
 use crate::core::thread_pool::ComputePool;
 use crate::models::diffusion::common::require_finite;
-use crate::models::diffusion::z_image::dit::TorchMt19937;
 use crate::ops::bf16_round_inplace;
 use image::{imageops::FilterType, DynamicImage, RgbaImage};
 use std::fmt;

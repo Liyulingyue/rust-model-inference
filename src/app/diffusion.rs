@@ -1,4 +1,5 @@
 use crate::app::cli::{AstronexCliOptions, LongCatCliOptions, ZImageCliOptions};
+use crate::core::rng::TorchMt19937;
 use crate::core::tensor::TensorSource;
 use crate::core::thread_pool::ComputePool;
 use crate::core::tokenizer::BPETokenizer;
@@ -16,7 +17,6 @@ use crate::models::diffusion::pig;
 use crate::models::diffusion::qwen_image_2_1::{
     config_from_source, prepare_dit_inputs, validate_dit, QwenImage21Dit,
 };
-use crate::models::diffusion::z_image::dit::TorchMt19937;
 use crate::models::diffusion::z_image::vae::FluxVae;
 use crate::models::diffusion::z_image::{ZImageOptions, ZImagePipeline, ZImageRgb};
 use crate::models::qwen3::Qwen3Model;
@@ -735,11 +735,8 @@ pub fn run_mage_flow_cli(
 /// Generic CLI dispatcher for any [`crate::models::diffusion::DiffusionPipeline`].
 ///
 /// Opens the three model components via `P::load`, runs `P::generate_rgb`,
-/// writes the PNG atomically, and prints stage timings. Callers (e.g.
-/// `run_z_image_cli`, `run_ernie_image_cli`) are now thin wrappers that
-/// translate their CLI option struct into `P::Options` and forward here.
-///
-/// `name` is printed in log messages (e.g. `"Z-Image"`, `"ERNIE-Image"`).
+/// writes the PNG atomically, and prints stage timings. The trait bound is
+/// the contract: a model reaches this path only by implementing it.
 pub fn run_diffusion_cli<P>(
     name: &str,
     diffusion: Arc<dyn TensorSource>,
@@ -754,20 +751,141 @@ pub fn run_diffusion_cli<P>(
 where
     P: crate::models::diffusion::DiffusionPipeline,
 {
+    let outputs = [out.to_path_buf()];
+    run_diffusion_cli_with(
+        name,
+        &outputs,
+        overwrite,
+        || P::load(diffusion, text, vae, n_threads),
+        |pipeline| {
+            Ok(vec![into_rgb_image(
+                pipeline.generate_rgb(prompt, pipeline_options)?,
+            )?])
+        },
+    )
+}
+
+/// Load a text-to-image pipeline, render its native RGB or RGBA image and
+/// atomically publish the PNG. Each model supplies its component layout.
+///
+/// Unlike [`run_diffusion_cli`] this takes the load and generate steps as
+/// closures, so a model can publish a batch, stream a preview per step, or
+/// write RGBA -- none of which the trait's single-RGB-image shape carries.
+fn run_diffusion_cli_with<P>(
+    name: &str,
+    outputs: &[PathBuf],
+    overwrite: bool,
+    load: impl FnOnce() -> Result<P, String>,
+    generate: impl FnOnce(P) -> Result<Vec<image::DynamicImage>, String>,
+) -> Result<(), String> {
+    for out in outputs {
+        if !overwrite && out.exists() {
+            return Err(format!("Output already exists: {}", out.display()));
+        }
+    }
     let started = Instant::now();
-    let pipeline = P::load(diffusion, text, vae, n_threads)?;
+    let pipeline = load()?;
     println!(
         "{name} components loaded in {}ms",
         started.elapsed().as_millis()
     );
-    let rgb = pipeline.generate_rgb(prompt, pipeline_options)?;
-    write_png_atomically(out, &rgb, overwrite)?;
-    println!(
-        "{name} PNG saved to {} in {}ms",
-        out.display(),
-        started.elapsed().as_millis()
-    );
+    let images = generate(pipeline)?;
+    if images.len() != outputs.len() {
+        return Err("unexpected image batch size".into());
+    }
+    for (out, image) in outputs.iter().zip(images) {
+        write_output_atomically(out, &encode_image_png(&image)?, overwrite)?;
+        println!(
+            "{name} PNG saved to {} in {}ms",
+            out.display(),
+            started.elapsed().as_millis()
+        );
+    }
     Ok(())
+}
+
+fn image_filename(out: &Path, suffix: &str) -> Result<OsString, String> {
+    let mut name = out
+        .file_stem()
+        .ok_or("expected an output filename")?
+        .to_os_string();
+    name.push(suffix);
+    name.push(".png");
+    Ok(name)
+}
+
+pub fn run_tessera_cli(
+    source: Arc<dyn TensorSource>,
+    cli: &crate::app::CliOptions,
+    threads: usize,
+) -> Result<(), String> {
+    use crate::models::tessera;
+    let options = crate::app::cli::tessera_options(cli, false)?;
+    let prompt =
+        tessera::validate_prompt(cli.prompt.as_deref().ok_or("Tessera requires --prompt")?)?;
+    let out = cli.out.as_deref().ok_or("Tessera requires --out")?;
+    let count = cli.num_samples.unwrap_or(1);
+    tessera::validate_batch_size(count)?;
+    let outputs = if count == 1 {
+        vec![out.to_owned()]
+    } else {
+        (0..count)
+            .map(|i| Ok(out.with_file_name(image_filename(out, &format!("-{i:03}"))?)))
+            .collect::<Result<Vec<_>, String>>()?
+    };
+    if let Some(dir) = &cli.preview_dir {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("create preview directory {}: {e}", dir.display()))?;
+        // Preview names are derived from the output name, so a rerun into the
+        // same directory would hit existing files. The sampler always reaches
+        // the first decode step while pixels are masked, and it always reaches
+        // every polish step, so those files are known before the model loads.
+        // Check them up front like the final outputs, and re-check on write.
+        if !cli.overwrite {
+            let total = options.steps + options.pixel.polish_steps;
+            let mut steps: Vec<usize> = Vec::new();
+            if options.steps > 0 && tessera::has_masked_pixels(options.pixel.canvas.as_deref()) {
+                steps.push(0);
+            }
+            steps.extend(options.steps..total);
+            for step in steps {
+                for i in 0..count {
+                    let name = image_filename(out, &format!("-step-{step:03}-{i:03}"))?;
+                    let path = dir.join(name);
+                    if path.exists() {
+                        return Err(format!("Output already exists: {}", path.display()));
+                    }
+                }
+            }
+        }
+    }
+    run_diffusion_cli_with(
+        "Tessera",
+        &outputs,
+        cli.overwrite,
+        || tessera::Pipeline::load(source, threads, cli.compute_policy()),
+        |pipeline| {
+            let mut callback = cli.preview_dir.as_ref().map(|dir| {
+                move |step: tessera::Step, i: usize, image: image::RgbaImage| {
+                    let name = image_filename(out, &format!("-step-{:03}-{i:03}", step.index))?;
+                    let path = dir.join(name);
+                    // Preview names are derived from the output name, so a rerun into
+                    // the same directory would hit an existing file. Report it the
+                    // same way the final outputs do instead of surfacing EEXIST.
+                    if !cli.overwrite && path.exists() {
+                        return Err(format!("Output already exists: {}", path.display()));
+                    }
+                    write_output_atomically(&path, &encode_image_png(&image.into())?, cli.overwrite)
+                }
+            });
+            let preview = callback.as_mut().map(|f| f as &mut tessera::Preview<'_>);
+            Ok(pipeline
+                .generate_batch(&vec![prompt; count], &options, preview)?
+                .into_iter()
+                .map(Into::into)
+                .collect())
+        },
+    )
 }
 
 pub fn run_z_image_cli(
@@ -784,20 +902,13 @@ pub fn run_z_image_cli(
         seed,
         out,
     } = options;
+    let options = ZImageOptions {
+        steps,
+        resolution,
+        seed,
+    };
     run_diffusion_cli::<ZImagePipeline>(
-        "Z-Image",
-        diffusion,
-        text,
-        vae,
-        prompt,
-        &ZImageOptions {
-            steps,
-            resolution,
-            seed,
-        },
-        &out,
-        true,
-        n_threads,
+        "Z-Image", diffusion, text, vae, prompt, &options, &out, true, n_threads,
     )
 }
 
@@ -951,18 +1062,19 @@ pub fn run_ernie_image_cli(
     n_threads: usize,
 ) -> Result<(), String> {
     use crate::models::diffusion::ernie_image::{ErnieImageOptions, ErnieImagePipeline};
+    let options = ErnieImageOptions {
+        steps,
+        resolution,
+        seed,
+        cfg_scale,
+    };
     run_diffusion_cli::<ErnieImagePipeline>(
         "ERNIE-Image",
         diffusion,
         text,
         vae,
         prompt,
-        &ErnieImageOptions {
-            steps,
-            resolution,
-            seed,
-            cfg_scale,
-        },
+        &options,
         &out,
         true,
         n_threads,
@@ -1266,7 +1378,8 @@ pub fn run_qwen_image_2_1_cli(
         values
     } else {
         let mut values = vec![0.0; len];
-        crate::models::diffusion::z_image::dit::TorchMt19937::new(options.seed.unwrap_or(42) as u64).fill_normal_sd_cpp(&mut values);
+        crate::core::rng::TorchMt19937::new(options.seed.unwrap_or(42) as u64)
+            .fill_normal_sd_cpp(&mut values);
         values
     };
     // The DiT GGUF stores its tensors bare while the model reads the
@@ -1554,7 +1667,7 @@ pub fn run_sensenova_u1_cli(
     Ok(())
 }
 
-pub fn write_png_atomically(path: &Path, rgb: &ZImageRgb, overwrite: bool) -> Result<(), String> {
+fn validate_rgb(rgb: &ZImageRgb) -> Result<(), String> {
     let expected = usize::try_from(rgb.width)
         .ok()
         .and_then(|width| {
@@ -1570,16 +1683,37 @@ pub fn write_png_atomically(path: &Path, rgb: &ZImageRgb, overwrite: bool) -> Re
             rgb.bytes.len()
         ));
     }
+    Ok(())
+}
+
+pub(super) fn into_rgb_image(rgb: ZImageRgb) -> Result<image::DynamicImage, String> {
+    validate_rgb(&rgb)?;
+    image::RgbImage::from_raw(rgb.width, rgb.height, rgb.bytes)
+        .map(image::DynamicImage::ImageRgb8)
+        .ok_or_else(|| "invalid RGB image dimensions".into())
+}
+
+fn encode_png(
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+    color: image::ColorType,
+) -> Result<Vec<u8>, String> {
     let mut encoded = Vec::new();
     image::codecs::png::PngEncoder::new(&mut encoded)
-        .write_image(
-            &rgb.bytes,
-            rgb.width,
-            rgb.height,
-            image::ColorType::Rgb8.into(),
-        )
+        .write_image(bytes, width, height, color.into())
         .map_err(|error| format!("Encode PNG: {error}"))?;
-    write_output_atomically(path, &encoded, overwrite)
+    Ok(encoded)
+}
+
+pub(super) fn encode_image_png(img: &image::DynamicImage) -> Result<Vec<u8>, String> {
+    encode_png(img.as_bytes(), img.width(), img.height(), img.color())
+}
+
+pub fn write_png_atomically(path: &Path, rgb: &ZImageRgb, overwrite: bool) -> Result<(), String> {
+    validate_rgb(rgb)?;
+    let bytes = encode_png(&rgb.bytes, rgb.width, rgb.height, image::ColorType::Rgb8)?;
+    write_output_atomically(path, &bytes, overwrite)
 }
 
 pub fn write_output_atomically(path: &Path, bytes: &[u8], overwrite: bool) -> Result<(), String> {
@@ -2181,32 +2315,8 @@ pub fn run_ming_image_cli(options: &crate::app::CliOptions, threads: usize) -> R
             options.compute_policy(),
         )
         .map_err(|error| error.to_string())?;
-    let png = encode_image_png(
-        image.as_raw(),
-        image.width(),
-        image.height(),
-        image::ColorType::Rgba8,
-    )?;
+    let png = encode_image_png(&image::DynamicImage::ImageRgba8(image))?;
     write_output_atomically(out, &png, options.overwrite)?;
     println!("Ming Image saved to {}", out.display());
     Ok(())
-}
-
-pub(crate) fn encode_image_png(
-    pixels: &[u8],
-    width: u32,
-    height: u32,
-    color: image::ColorType,
-) -> Result<Vec<u8>, String> {
-    let expected = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|pixels| pixels.checked_mul(color.bytes_per_pixel() as usize));
-    if expected != Some(pixels.len()) || width == 0 || height == 0 {
-        return Err("Invalid PNG dimensions or pixel buffer".into());
-    }
-    let mut encoded = Vec::new();
-    image::codecs::png::PngEncoder::new(&mut encoded)
-        .write_image(pixels, width, height, color.into())
-        .map_err(|error| format!("Encode PNG: {error}"))?;
-    Ok(encoded)
 }

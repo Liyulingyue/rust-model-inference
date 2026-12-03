@@ -66,28 +66,65 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       无 AVX-512，它是那里唯一可用的单指令 int8 dot）、Granite Rapids / Zen 5（那里更优的
       是 zmm 版 `_mm512_dpbssd_epi32`）。前置：需要一台 `avxvnniint8` 机器实跑 parity
       测试（复用 `avxvnni.rs` 的 3 测试模板），本机无法验证，不能盲接 dispatch。
-- [ ] **IQ2/IQ3/IQ1 × Q8_K 的 NEON kernel（aarch64）** — 2026-11-21 的 AVX2 移植只覆盖
-      x86；aarch64 上这七个类型仍走 scalar（`neon_k.rs` 目前只有 iq4_nl 的 NEON）。
-      pinned llama.cpp `b96806d9` 的 `ggml-cpu/arch/arm/quants.c` 有全部七个的 NEON
-      kernel（iq2_xxs / iq2_xs / iq2_s / iq3_xxs / iq3_s / iq1_s / iq1_m，gate 在
-      `__ARM_FEATURE_DOTPROD`），按 AVX2 同款流程移植：结构对齐 + oracle 对拍。
-      **前置**：本机是 x86，NEON kernel 必须在 aarch64 机器上开发验证（含
-      `iq_avx2_matches_llama_cpp_oracle_bitwise` 的 ARM 版 oracle harness）；仓库当前
-      无 aarch64 CI 作业（见下方"aarch64 CI"条目），接入前先补交叉编译或 CI 门禁，
-      不盲接 dispatch。
-- [~] **BF16 / F32 的 NEON token-tiled batched（TODO-019 的 aarch64 侧）** —
-      BF16 的 aarch64 NEON tiled 路径已接入并完成逐位回归。F32 仍待做。token
-      分块的 x86 AVX2 版已落地（见 TODO-019），aarch64 的 BF16 现已复用同一
+- [x] **IQ2/IQ3/IQ1 × Q8_K 的 NEON kernel（aarch64）** — 2026-12-03 完成。
+      七个类型（iq2_xxs / iq2_xs / iq2_s / iq3_xxs / iq3_s / iq1_s / iq1_m）全部按
+      pinned llama.cpp `b96806d9` 的 `ggml-cpu/arch/arm/quants.c` 的 **ARM** 版结构移植到
+      `src/ops/quant/neon_k.rs`，并接入 dispatch（`#[cfg(target_arch = "aarch64")]` +
+      `has_neon()` + `is_aarch64_feature_detected!("dotprod")`）。
+      **对齐目标是 llama.cpp 的 ARM kernel，不是 x86 AVX2 版**——两者浮点归约顺序本就不同，
+      各架构只与同架构的 llama.cpp kernel 逐位一致。
+      逐位对拍：新测试 `iq_neon_matches_llama_cpp_oracle_bitwise` 用 ARM 版 oracle harness
+      （`tools/oracle/iq_types/`，`RMI_LLAMA_ORACLE`）跑随机 super-block，七个类型全部
+      bit-exact；另有 `iq_*_neon_matches_scalar_random_superblocks`（无需外部依赖）与
+      `iq_dispatch_reaches_the_neon_kernels`（确认 dispatch 真的走到 NEON 而不是落到标量）。
+      **踩到的坑**（都写进了 kernel 的注释）：① C 编译器默认把 `a += b*c` 收缩成 FMA，
+      Rust 不会——必须用 `mul_add`，否则差一个舍入、逐位对不上；② llama.cpp 的 sign 表是
+      「每条 8 字节 ±1」，仓库原表是「每条 1 字节 bitmask」，二者是 LSB-first 等价，新增
+      `KEVEN_SIGNS_Q2XS` 并用 `the_expanded_sign_table_matches_the_bitmask` 锁住关系。
+      **CI 门禁**（前置项，已补）：新增 `aarch64` 作业——交叉编译
+      `cargo check --target aarch64-unknown-linux-gnu`，再用 qemu-user 跑
+      `ops::quant::neon_parity`。`-C target-feature=-dotprod` 让 dotprod 保持运行时探测，
+      `RMI_REQUIRE_DOTPROD=1` 让「模拟器跑不了这些 kernel」变成作业失败而不是静默跳过。
+      **实测**（kernel 级，`examples/bench_kquant_dot`，本机 aarch64）：scalar → NEON
+      3.9×–6.1×（iq2_xxs 6.1× / iq2_xs 5.4× / iq2_s 5.4× / iq3_xxs 5.3× / iq3_s 3.9× /
+      iq1_s 4.0× / iq1_m 4.4×）。
+      **更正本条目原话**：「本机是 x86」已过时——开发机现在是 aarch64（20 核，gcc 13.3，
+      `asimddp` 可用），七个 kernel 都在真机上跑过并与 llama.cpp 逐位对齐；「仓库当前无
+      aarch64 CI 作业」也已过时，本次新增了 `aarch64` 作业（qemu 跑测试，不是原生 runner）。
+      **未覆盖**：端到端真实权重（`models/Qwen3-0.6B-GGUF/*.gguf`）的 aarch64 吞吐没测——
+      本机没有这些 IQ 权重；x86 的 AVX2 kernel 未动（仍与 llama.cpp 的 x86 kernel 对齐）。
+- [x] **BF16 / F32 的 NEON token-tiled batched（TODO-019 的 aarch64 侧）** —
+      BF16 的 aarch64 NEON tiled 路径已接入并完成逐位回归；F32 的 NEON tiled
+      kernel 已补齐（2026-12-03）。token 分块的 x86 AVX2 版已落地（见
+      TODO-019），aarch64 的 BF16 / F32 现已复用同一
       `supports_token_tiled_batching` / `forward_batched_rows` 入口。F16 不缺：其
       tiled 实现是可移植的标量嵌套循环（`dot_f16_f16_bytes` 自带 NEON dispatch），
       在 aarch64 上已生效。
-      **待做**：为 `f32/avx2.rs`（F32）写 NEON tiled
-      kernel（2D (row-tile × token-tile) blocking，x86 宏
-      `avx2_matmul_packed_tiled!` 可作结构模板，F32 用 `vld1q_f32`），把
-      `supports_token_tiled_batching` / `forward_batched_rows` 的 aarch64 分支
-      接上。**前置**：与所有 NEON kernel 相同——必须在 aarch64 机器上开发并跑
-      `tiled_batched_matches_per_token_loop_bits` 的 ARM 版（位级一致性测试本身
-      可移植）；另评估 Q4_0 NEON kernel（`q4_0/neon.rs`，逐 block 标量点积 +
+      F32 的实现（`src/ops/kernel/f32/neon.rs::matmul_f32_vs_f32_neon_tiled`）：
+      2D blocking（row tile × token tile，各 32），token tile 内每 4 个 token
+      复用一次权重向量（`vld1q_f32`），逐行的算术与逐 token kernel 完全一致
+      （4 路的乘积按 lane 顺序加进**标量**累加器）——F32 的 NEON 路径必须保持
+      标量左到右累加契约（向量累加器会改变求和次序、越过自回归深度解码器的
+      BF16 边界），所以 tiled 版也只能逐块重排加载、不重排加法。
+      **位级回归**：`tiled_batched_matches_per_token_loop_bits` 的 F32 分支在
+      aarch64 上真的走到了新 kernel（把 kernel 的输出加 `1e-7` 就会让该测试
+      失败），逐位一致；另有
+      `ops::kernel::f32::neon::tests::neon_tiled_matches_per_token_loop_bits`
+      （跨 32-row / 32-token / 4-token 分组边界与 4 路尾巴）与
+      `neon_tiled_writes_only_its_row_range`（行分区契约）。CI 的 aarch64
+      作业（QEMU）也加上了 `ops::kernel::f32::neon` 这一组测试。
+      **吞吐**：本机（20 核 aarch64，release-fast）kernel microbenchmark
+      （32 token × 2048 × 2048，10 次中位数）：逐 token 0.0660 s、tiled
+      0.0179 s，**3.69×**（BF16 NEON 在 M3 Max 上是 3.48×）。
+      复现：`cargo test --lib ops::kernel::f32::neon::microbench -- --ignored
+      --nocapture`。
+      **注意**：带 `vulkan` feature 构建时，`Weight::from_quantized` 会把
+      F32/BF16/F16 的 kernel 包进 `VulkanKernel`，而该包装**没有转发**
+      `supports_token_tiled_batching` / `forward_batched_rows`（走 trait 默认的
+      `false`），所以 token-tiled 路径在 vulkan 构建里是**关闭**的——上面的
+      回归与吞吐数字都来自默认（无 vulkan）构建。这条包装要不要转发，等
+      GPU 与 CPU 路径的取舍定下来再改。
+      **仍待做**：评估 Q4_0 NEON kernel（`q4_0/neon.rs`，逐 block 标量点积 +
       逐行累加、无行分块）是否按 TODO-001 的 x86 重写思路同步改造。
 - [ ] **AVX2 的 `exp_approx` clamp 与 shader 的 ±80、与上游的无 clamp 结构三者不一致** —
       x86 CPU 路径用 clamp（`src/ops/math/exp.rs` 的 `FAST_EXP_CLAMP`，现为 ±88.0），
@@ -1148,10 +1185,11 @@ ComputePool，不是把 LLM 迁去 rayron"。迁移面：
 
 ### TODO-019: token 维寄存器分块，消除 per-token 权重重读
 
-**状态（2026-11-21）**：**选项 1 已落地（x86 AVX2）**。F16 的 tiled 为可移植
-标量实现（`dot_f16_f16_bytes` 自带 NEON dispatch），aarch64 上已生效；BF16 / F32
-的 NEON tiled 是独立待办（见清单一节"BF16 / F32 的 NEON token-tiled batched"
-条目——与 IQ NEON kernel 移植是两件不同的 kernel 工作）。
+**状态（2026-12-03）**：**选项 1 已落地（x86 AVX2）**，**aarch64 侧也补齐了**。
+F16 的 tiled 为可移植标量实现（`dot_f16_f16_bytes` 自带 NEON dispatch），aarch64
+上已生效；BF16 / F32 的 NEON tiled kernel 已实现并通过逐位回归（见清单一节
+"BF16 / F32 的 NEON token-tiled batched"条目——与 IQ NEON kernel 移植是两件不同
+的 kernel 工作）。
 
 **目标**：让一次权重载入服务多个 token，把权重流量除以分块宽度 NR。图像编辑的文本
 编码与去噪合计占端到端 ~95% 的时间，而算力利用率只有峰值的 ~11%——不是算不动，是
@@ -1216,10 +1254,12 @@ for token in 0..n_tokens {
 任何数学，因此**不触碰任何逐位对齐契约**——与本分支已建立的"重结合可以、近似不行"
 原则相容。
 
-**阶段性实现（2026-11-22）**：aarch64 NEON 的 BF16 `forward_batched` 已接入四
+**阶段性实现（2026-11-22 / 2026-12-03）**：aarch64 NEON 的 BF16 `forward_batched` 已接入四
 token 分块，单行算术顺序保持不变，并增加了 batched 与逐行路径的逐位回归。F16 已
 由通用 token-tiled 路径覆盖。Apple M3 Max 上直接 kernel microbenchmark
-（32×2048×2048，10 次中位数）测得 BF16 **3.48×**，输出逐位相同。
+（32×2048×2048，10 次中位数）测得 BF16 **3.48×**，输出逐位相同。F32 的 NEON
+tiled kernel 于 2026-12-03 补齐（2D blocking + 4-token 权重复用），本机
+（20 核 aarch64）同形状 microbenchmark 测得 **3.69×**，输出逐位相同。
 
 实施注意：
 - `project_tokens` 当前按 token 分区，改成按行分区后 dispatch 次数会变多

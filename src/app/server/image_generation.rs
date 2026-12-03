@@ -2,17 +2,28 @@
 use super::{compute_task, AppState, Backend};
 use crate::{
     app::{
-        diffusion::{encode_image_png, ming_image_options, pjit_options},
+        diffusion::{ming_image_options, pjit_options},
         CliOptions,
     },
     core::tensor::TensorSource,
     format::ggufrs::{open_model_source, ComponentRole},
-    models::diffusion::{
-        ming_image::{GenerateError, Options as MingOptions, Pipeline as MingPipeline},
-        pjit::{PjitOptions, PjitPipeline},
+    models::{
+        diffusion::{
+            ming_image::{GenerateError, Options as MingOptions, Pipeline as MingPipeline},
+            pjit::{PjitOptions, PjitPipeline},
+        },
+        tessera,
     },
 };
-use axum::{extract::State, http::StatusCode, Json};
+use axum::{
+    extract::State,
+    http::StatusCode,
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        IntoResponse, Response,
+    },
+    Json,
+};
 use base64::Engine;
 use serde::Deserialize;
 use std::sync::Arc;
@@ -51,6 +62,7 @@ fn server_defaults(options: &CliOptions) -> Result<PjitOptions, String> {
     }
     Ok(defaults)
 }
+
 pub(super) struct MingBackend {
     pipeline: MingPipeline,
     defaults: MingOptions,
@@ -71,9 +83,25 @@ pub(super) fn build_ming(options: &CliOptions) -> Result<MingBackend, String> {
 }
 
 #[derive(Deserialize)]
+#[serde(untagged)]
+enum Prompts {
+    One(String),
+    Many(Vec<String>),
+}
+impl Prompts {
+    fn as_slice(&self) -> &[String] {
+        match self {
+            Self::One(s) => std::slice::from_ref(s),
+            Self::Many(v) => v,
+        }
+    }
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Request {
-    pub(super) prompt: String,
+    prompt: Prompts,
+    stream: Option<bool>,
     pub(super) model: Option<String>,
     pub(super) size: Option<String>,
     pub(super) n: Option<usize>,
@@ -84,6 +112,8 @@ pub(super) struct Request {
     pub(super) seed: Option<u64>,
     pub(super) guidance: Option<f32>,
     pub(super) negative_prompt: Option<String>,
+    pub(super) temperature: Option<f32>,
+    pub(super) pixel_options: Option<tessera::PixelOptions>,
 }
 type ApiError = (StatusCode, Json<serde_json::Value>);
 fn error(status: StatusCode, message: impl ToString) -> ApiError {
@@ -121,15 +151,21 @@ impl Request {
         Ok(Some(width))
     }
 
-    /// The prompt, if it is one the models can encode.
-    ///
-    /// Checked before the generation slot is taken, so an empty prompt
-    /// fails fast instead of queueing behind a running generation.
-    pub(super) fn prompt_text(&self) -> Result<&str, String> {
-        if self.prompt.trim().is_empty() || self.prompt.len() > 32768 {
+    /// Validate one prompt before taking the generation slot.
+    pub(super) fn validate_single_prompt(&self) -> Result<(), String> {
+        if self.pixel_options.is_some() || self.temperature.is_some() {
+            return Err("unsupported pixel sampling options for this model".into());
+        }
+        if self.stream.is_some() {
+            return Err("this image model does not support stream".into());
+        }
+        let Prompts::One(prompt) = &self.prompt else {
+            return Err("this image model requires a single prompt".into());
+        };
+        if prompt.trim().is_empty() || prompt.len() > 32768 {
             return Err("prompt must contain 1..=32768 bytes".into());
         }
-        Ok(&self.prompt)
+        Ok(())
     }
 
     /// The shared request shape every image-generation backend accepts.
@@ -148,8 +184,24 @@ impl Request {
         Ok(())
     }
 
+    pub(super) fn validate_pixel_inputs(&self) -> Result<(), String> {
+        if self
+            .response_format
+            .as_deref()
+            .is_some_and(|f| f != "b64_json")
+        {
+            return Err("Tessera supports response_format=b64_json".into());
+        }
+        let prompts = self.prompt.as_slice();
+        tessera::validate_batch_size(prompts.len().saturating_mul(self.n.unwrap_or(1)))?;
+        for prompt in prompts {
+            tessera::validate_prompt(prompt)?;
+        }
+        Ok(())
+    }
+
     fn options(&self, defaults: &PjitOptions) -> Result<PjitOptions, String> {
-        self.prompt_text()?;
+        self.validate_single_prompt()?;
         self.single_image()?;
         let mut options = defaults.clone();
         if let Some(size) = &self.size {
@@ -184,9 +236,10 @@ impl Request {
         options.validate()?;
         Ok(options)
     }
+
     fn ming_options(&self, defaults: MingOptions, edit: bool) -> Result<MingOptions, String> {
+        self.validate_single_prompt()?;
         self.single_image()?;
-        self.prompt_text()?;
         if self.negative_prompt.is_some() {
             return Err(
                 "Ming Image CFG uses zero conditioning and does not accept negative_prompt".into(),
@@ -226,30 +279,26 @@ enum Plan {
 pub(super) async fn generate(
     State(state): State<AppState>,
     Json(request): Json<Request>,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    validate_model(&state, &request)?;
+) -> Result<Response, ApiError> {
+    validate_model(&state, request.model.as_deref())?;
     // Resolve the request before taking the slot, so a bad request never
     // queues behind a running generation.
     let plan = match state.model.as_ref() {
-        Backend::Pjit(backend) => Plan::Pjit(
-            request
-                .options(&backend.defaults)
-                .map_err(|e| error(StatusCode::BAD_REQUEST, e))?,
-        ),
+        Backend::Pjit(backend) => {
+            Plan::Pjit(request.options(&backend.defaults).map_err(bad_request)?)
+        }
         Backend::MingImage(backend) => Plan::MingImage(
             request
                 .ming_options(backend.defaults, false)
                 .map_err(bad_request)?,
             None,
         ),
-        Backend::Diffusion(backend) => Plan::Diffusion(
-            backend
-                .plan(&request)
-                .map_err(|e| error(StatusCode::BAD_REQUEST, e))?,
-        ),
+        Backend::Diffusion(backend) => {
+            Plan::Diffusion(backend.plan(&request).map_err(bad_request)?)
+        }
         _ => return Err(error(StatusCode::NOT_FOUND, "Image generation unavailable")),
     };
-    run(state, plan, request.prompt).await
+    run(state, plan, request).await
 }
 
 #[derive(Deserialize)]
@@ -268,12 +317,12 @@ pub(super) struct EditRequest {
 pub(super) async fn edit(
     State(state): State<AppState>,
     Json(edit): Json<EditRequest>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Response, ApiError> {
     let Backend::MingImage(backend) = state.model.as_ref() else {
         return Err(error(StatusCode::NOT_FOUND, "Image editing unavailable"));
     };
     let request = Request {
-        prompt: edit.prompt,
+        prompt: Prompts::One(edit.prompt),
         model: edit.model,
         steps: edit.steps,
         seed: edit.seed,
@@ -284,21 +333,19 @@ pub(super) async fn edit(
         width: None,
         height: None,
         negative_prompt: None,
+        stream: None,
+        temperature: None,
+        pixel_options: None,
     };
-    validate_model(&state, &request)?;
+    validate_model(&state, request.model.as_deref())?;
     let options = request
         .ming_options(backend.defaults, true)
         .map_err(bad_request)?;
-    run(
-        state,
-        Plan::MingImage(options, Some(edit.image)),
-        request.prompt,
-    )
-    .await
+    run(state, Plan::MingImage(options, Some(edit.image)), request).await
 }
 
 fn decode_edit(source: &str) -> Result<image::DynamicImage, String> {
-    // The edit endpoint accepts image bytes and never interprets request content as a disk path.
+    // Accept only a base64 payload or an image data URI at the transport boundary.
     let encoded = if source.starts_with("data:") {
         source
             .split_once(";base64,")
@@ -311,10 +358,9 @@ fn decode_edit(source: &str) -> Result<image::DynamicImage, String> {
         .decode(encoded)
         .map_err(|_| "expected a base64 reference image")?;
     const MAX_DIMENSION: u32 = 4096;
-    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| e.to_string())?;
-    let mut reader = reader;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_DIMENSION);
     limits.max_image_height = Some(MAX_DIMENSION);
@@ -325,15 +371,10 @@ fn decode_edit(source: &str) -> Result<image::DynamicImage, String> {
         .map_err(|e| format!("Invalid reference image: {e}"))
 }
 
-fn validate_model(state: &AppState, request: &Request) -> Result<(), ApiError> {
-    if request
-        .model
-        .as_deref()
-        .is_some_and(|m| m != state.model_name)
-    {
+fn validate_model(state: &AppState, model: Option<&str>) -> Result<(), ApiError> {
+    if model.is_some_and(|name| name != state.model_name) {
         return Err(bad_request("Unknown model"));
     }
-    request.prompt_text().map_err(bad_request)?;
     Ok(())
 }
 
@@ -345,11 +386,8 @@ fn bad_request(message: impl ToString) -> ApiError {
     error(StatusCode::BAD_REQUEST, message)
 }
 
-async fn run(
-    state: AppState,
-    plan: Plan,
-    prompt: String,
-) -> Result<Json<serde_json::Value>, ApiError> {
+async fn run(state: AppState, plan: Plan, request: Request) -> Result<Response, ApiError> {
+    let stream = request.stream.unwrap_or(false);
     let permit = state
         .generation_slot
         .clone()
@@ -357,16 +395,27 @@ async fn run(
         .map_err(|_| error(StatusCode::TOO_MANY_REQUESTS, "Image generation is busy"))?;
     let model = state.model.clone();
     let policy = state.compute;
-    let data = compute_task(policy, move || {
+    let generate = move |preview: Option<&mut tessera::Preview<'_>>| {
         let _permit = permit;
-        let rgb = match (model.as_ref(), plan) {
-            (Backend::Pjit(backend), Plan::Pjit(options)) => backend
-                .pipeline
-                .generate(&prompt, &options, None)
-                .map_err(internal_error)?,
-            (Backend::Diffusion(backend), Plan::Diffusion(plan)) => {
-                backend.generate(&plan, &prompt).map_err(internal_error)?
+        let prompts: Vec<_> = request
+            .prompt
+            .as_slice()
+            .iter()
+            .flat_map(|s| std::iter::repeat_n(s.as_str(), request.n.unwrap_or(1)))
+            .collect();
+        let images = match (model.as_ref(), &plan) {
+            (Backend::Pjit(backend), Plan::Pjit(options)) => {
+                vec![crate::app::diffusion::into_rgb_image(
+                    backend
+                        .pipeline
+                        .generate(prompts[0], options, None)
+                        .map_err(internal_error)?,
+                )
+                .map_err(internal_error)?]
             }
+            (Backend::Diffusion(backend), Plan::Diffusion(plan)) => backend
+                .generate(plan, &prompts, preview)
+                .map_err(internal_error)?,
             (Backend::MingImage(backend), Plan::MingImage(options, reference)) => {
                 let reference = reference
                     .as_deref()
@@ -376,35 +425,66 @@ async fn run(
                     .map_err(bad_request)?;
                 let rgba = backend
                     .pipeline
-                    .generate(&prompt, options, reference.as_ref(), None, policy)
+                    .generate(prompts[0], *options, reference.as_ref(), None, policy)
                     .map_err(|error| match error {
                         GenerateError::InvalidInput(message) => bad_request(message),
                         GenerateError::Inference(message) => internal_error(message),
                     })?;
-                let png = encode_image_png(
-                    rgba.as_raw(),
-                    rgba.width(),
-                    rgba.height(),
-                    image::ColorType::Rgba8,
-                )
-                .map_err(internal_error)?;
-                return Ok(base64::engine::general_purpose::STANDARD.encode(png));
+                vec![image::DynamicImage::ImageRgba8(rgba)]
             }
             _ => unreachable!(),
         };
-        let png = encode_image_png(&rgb.bytes, rgb.width, rgb.height, image::ColorType::Rgb8)
+        let data = images
+            .into_iter()
+            .map(|image| encode_png(&image).map(|png| serde_json::json!({"b64_json": png})))
+            .collect::<Result<Vec<_>, String>>()
             .map_err(internal_error)?;
-        Ok(base64::engine::general_purpose::STANDARD.encode(png))
-    })
-    .await
-    .map_err(internal_error)??;
-    Ok(Json(
-        serde_json::json!({"created":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs(),"data":[{"b64_json":data}]}),
-    ))
+        Ok::<_, ApiError>(
+            serde_json::json!({"created":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs(),"data":data}),
+        )
+    };
+    if stream {
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, std::convert::Infallible>>(2);
+        let previews = tx.clone();
+        let job = compute_task(policy, move || {
+            generate(Some(&mut |step, index, image| {
+                let payload = serde_json::json!({"step":step.index, "total_steps":step.total, "index":index,
+                    "phase":if step.polish {"polish"} else {"decode"}, "b64_json":encode_png(&image.into())?});
+                previews
+                    .blocking_send(Ok(Event::default()
+                        .event("image.preview")
+                        .data(payload.to_string())))
+                    .map_err(|_| "client disconnected".to_owned())
+            }))
+        });
+        tokio::spawn(async move {
+            let (event, payload) = match job.await.map_err(internal_error).and_then(|result| result)
+            {
+                Ok(data) => ("image.completed", data),
+                Err((_, Json(payload))) => ("error", payload),
+            };
+            let _ = tx
+                .send(Ok(Event::default().event(event).data(payload.to_string())))
+                .await;
+        });
+        return Ok(Sse::new(tokio_stream::wrappers::ReceiverStream::new(rx))
+            .keep_alive(KeepAlive::default())
+            .into_response());
+    }
+    let data = compute_task(policy, move || generate(None))
+        .await
+        .map_err(internal_error)??;
+    Ok(Json(data).into_response())
+}
+
+fn encode_png(image: &image::DynamicImage) -> Result<String, String> {
+    Ok(base64::engine::general_purpose::STANDARD
+        .encode(crate::app::diffusion::encode_image_png(image)?))
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn ming_accepts_rectangles_and_rejects_unsupported_overrides() {
         let request = |json| serde_json::from_str::<Request>(json).unwrap();
@@ -416,18 +496,32 @@ mod tests {
             (1280, 720, 1.5)
         );
         assert!(wide.ming_options(defaults, true).is_err());
-        let negative = request(r#"{"prompt":"test","negative_prompt":""}"#);
-        assert!(negative.ming_options(defaults, false).is_err());
+        for json in [
+            r#"{"prompt":"test","negative_prompt":""}"#,
+            r#"{"prompt":"test","temperature":1}"#,
+            r#"{"prompt":"test","stream":true}"#,
+            r#"{"prompt":["test","other"]}"#,
+        ] {
+            assert!(
+                request(json).ming_options(defaults, false).is_err(),
+                "{json}"
+            );
+        }
+        let pixel = request(r#"{"prompt":["test","other"],"stream":true}"#);
+        assert!(pixel.validate_pixel_inputs().is_ok());
     }
 
     #[test]
     fn edit_decodes_rgba_data_and_rejects_paths() {
-        let png = encode_image_png(&[1, 2, 3, 4], 1, 1, image::ColorType::Rgba8).unwrap();
-        let source = "data:image/png;base64,".to_owned()
-            + &base64::engine::general_purpose::STANDARD.encode(png);
+        let image = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            1,
+            1,
+            image::Rgba([1, 2, 3, 4]),
+        ));
+        let source = format!("data:image/png;base64,{}", encode_png(&image).unwrap());
         assert_eq!(
-            decode_edit(&source).unwrap().to_rgba8().as_raw(),
-            &[1, 2, 3, 4]
+            decode_edit(&source).unwrap().into_rgba8(),
+            image.into_rgba8()
         );
         assert!(decode_edit("file:///tmp/reference.png").is_err());
     }

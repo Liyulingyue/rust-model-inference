@@ -277,8 +277,7 @@ pub(crate) fn denoise(
         v_uncond: vec![0.0; tokens * config::TOKEN_DIM],
         decoder_in: vec![0.0; config::HIDDEN * tokens],
     };
-    crate::models::diffusion::z_image::dit::TorchMt19937::new(options.seed)
-        .fill_normal(&mut buffers.image);
+    crate::core::rng::TorchMt19937::new(options.seed).fill_normal(&mut buffers.image);
     for value in &mut buffers.image {
         *value *= noise_scale;
     }

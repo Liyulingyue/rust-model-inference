@@ -89,7 +89,7 @@ enum Backend {
     Pjit(image_generation::PjitBackend),
     MingImage(image_generation::MingBackend),
     Video(video_generation::VideoBackend),
-    /// The text-to-image diffusion models: Z-Image and ERNIE-Image. They
+    /// The text-to-image diffusion models: Z-Image, ERNIE-Image and Tessera. They
     /// share the image-generation route with P-JiT and differ only in the
     /// pipeline behind it.
     Diffusion(diffusion::DiffusionBackend),
@@ -1240,17 +1240,13 @@ fn build_backend(
             Arc::from(source),
         )?)));
     }
-    // The text-to-image diffusion models (Z-Image, ERNIE-Image). They are
-    // recognized by their weights rather than by a flag, because the CLI
-    // recognizes them the same way and the two entry points must agree on
-    // what a file is.
     let diffusion_source =
         crate::format::ggufrs::open_model_source(&options.model, ComponentRole::Llm)
             .ok()
-            .filter(|source| diffusion::DiffusionKind::detect(source.as_ref()).is_some());
-    if let Some(source) = diffusion_source {
-        let kind = diffusion::DiffusionKind::detect(source.as_ref())
-            .ok_or("the diffusion model could not be identified")?;
+            .and_then(|source| {
+                diffusion::DiffusionKind::detect(source.as_ref()).map(|kind| (source, kind))
+            });
+    if let Some((source, kind)) = diffusion_source {
         let available = std::thread::available_parallelism()
             .map(usize::from)
             .unwrap_or(1);
@@ -1839,10 +1835,14 @@ fn build_text(options: &CliOptions) -> Result<(TextBackend, Option<WeVisOneExtra
     // (or a target without the shared embedding table) fails the runtime
     // constructor — and therefore this startup — instead of the first
     // request.
-    let dspark: Option<Arc<dyn TensorSource>> = options
+    let dspark_path = options
         .dspark_model
         .as_deref()
-        .filter(|path| !path.is_empty())
+        .filter(|path| !path.is_empty());
+    if dspark_path.is_some() {
+        crate::app::text::runtime::validate_dspark_arch(&arch)?;
+    }
+    let dspark: Option<Arc<dyn TensorSource>> = dspark_path
         .map(|path| Arc::from(open_or_exit(std::path::Path::new(path), ComponentRole::Llm)));
     // One dispatch point for every arch (CLI/HTTP unification,
     // docs/develop/TEXT_RUNTIME_UNIFICATION.md). Returns `None` for archs
@@ -1865,17 +1865,7 @@ fn build_text(options: &CliOptions) -> Result<(TextBackend, Option<WeVisOneExtra
     .with_ngram_draft(options.effective_ngram_draft())
     .with_ngram_lookup(options.effective_ngram_lookup())
     .with_mmproj(mmp);
-    // A requested-but-unsatisfiable DSpark sidecar is a startup error, not a
-    // log line: the user asked for speculative decoding, and quietly serving
-    // plain text (or 501s) behind the flag would be the silent-drop hole the
-    // runtime gate exists to prevent.
-    let dspark_requested = options
-        .dspark_model
-        .as_deref()
-        .is_some_and(|path| !path.is_empty());
-    // The n-gram draft has no sidecar to open, but the same rule holds: the
-    // user asked for speculative decoding, so a runtime that cannot provide
-    // it is a startup error, not a plain decode behind the flag.
+    // A requested draft that the runtime cannot build is a startup error.
     let ngram_requested = options.effective_ngram_draft() > 0;
     let (runtime, context_length) =
         match crate::app::text::build_text_runtime(&arch, runtime_options) {
@@ -1889,7 +1879,8 @@ fn build_text(options: &CliOptions) -> Result<(TextBackend, Option<WeVisOneExtra
                         arch.as_str(),
                         crate::models::sensenova_loop::ARCH | "aion_instruct"
                     )
-                    || dspark_requested
+                    || crate::models::inkling2::is_arch(&arch)
+                    || dspark_path.is_some()
                     || ngram_requested =>
             {
                 return Err(error)
@@ -1914,11 +1905,18 @@ fn build_text(options: &CliOptions) -> Result<(TextBackend, Option<WeVisOneExtra
     // repository degenerate there — see `tools/oracle/hy_mt3/validation.md`).
     // `mage_vl` is here for the same reason: no hand-written renderer matches.
     let chat_template = std::sync::Arc::new(crate::prompt::jinja::Options {
-        jinja: options.jinja || matches!(arch.as_str(), "mage_vl" | "aion_instruct" | "hy_v3"),
+        jinja: options.jinja
+            || matches!(arch.as_str(), "mage_vl" | "aion_instruct" | "hy_v3")
+            || crate::models::inkling2::is_arch(&arch),
         file: options.chat_template_file.clone(),
     });
     let compiled_chat_template = std::sync::Arc::new(if arch == "aion_instruct" {
         Some(crate::models::aion::prompt::load_template(
+            source.as_ref(),
+            &chat_template,
+        )?)
+    } else if crate::models::inkling2::is_arch(&arch) {
+        Some(crate::models::inkling2::runtime::load_template(
             source.as_ref(),
             &chat_template,
         )?)
@@ -2133,6 +2131,9 @@ fn configure_gpu(options: &CliOptions) -> Result<crate::compute::LegacyComputeSc
 }
 
 fn reject_unsupported_server_modes(options: &CliOptions) -> Result<(), String> {
+    if options.preview_dir.is_some() {
+        return Err("HTTP previews are returned with stream=true".into());
+    }
     if options.decision_request.is_some() {
         return Err("--decision-request is a CLI input; server decisions use /v1/decide".into());
     }
@@ -2244,22 +2245,18 @@ pub fn run_server() {
     // invocation, so they are skipped for it, exactly like the main binary
     // does.
     let auk_source = auk::probe_invocation(&options);
-    let pjit_invocation =
-        crate::format::ggufrs::open_model_source(&options.model, ComponentRole::Llm)
-            .ok()
-            .is_some_and(|s| crate::app::arch_of(s.as_ref()) == "pjit");
-    let video_invocation =
-        crate::format::ggufrs::open_model_source(&options.model, ComponentRole::Llm)
-            .ok()
-            .is_some_and(|s| crate::models::diffusion::fastframes_l::matches_model(s.as_ref()));
-    // The text-to-image diffusion models are recognized by their weights.
-    // Their CLI validator wants --out and --prompt, both of which the
-    // server takes from the request instead.
-    let diffusion_invocation =
-        crate::format::ggufrs::open_model_source(&options.model, ComponentRole::Llm)
-            .ok()
-            .is_some_and(|source| diffusion::DiffusionKind::detect(source.as_ref()).is_some());
-    if crate::app::diffusion::is_ming_image(&options.model) {
+    let source = crate::format::ggufrs::open_model_source(&options.model, ComponentRole::Llm).ok();
+    let image_arch = source.as_deref().map(crate::app::arch_of);
+    let video_invocation = source
+        .as_deref()
+        .is_some_and(crate::models::diffusion::fastframes_l::matches_model);
+    let diffusion_kind = source.as_deref().and_then(diffusion::DiffusionKind::detect);
+    let ming_invocation = source
+        .as_deref()
+        .is_some_and(crate::models::diffusion::ming_image::is_arch)
+        || crate::models::diffusion::ming_image::is_checkpoint_directory(&options.model);
+    drop(source);
+    if ming_invocation {
         if let Err(error) = crate::app::diffusion::ming_image_options(&options, true) {
             eprintln!("{error}");
             std::process::exit(2);
@@ -2269,13 +2266,13 @@ pub fn run_server() {
             eprintln!("{error}");
             std::process::exit(2);
         }
-    } else if pjit_invocation {
+    } else if image_arch.as_deref() == Some("pjit") {
         if let Err(error) = crate::app::diffusion::pjit_options(&options) {
             eprintln!("{error}");
             std::process::exit(2);
         }
-    } else if diffusion_invocation {
-        if let Err(error) = diffusion::validate_server_options(&options) {
+    } else if let Some(kind) = diffusion_kind {
+        if let Err(error) = diffusion::validate_server_options(kind, &options) {
             eprintln!("{error}");
             std::process::exit(2);
         }
