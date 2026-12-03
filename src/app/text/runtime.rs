@@ -388,6 +388,15 @@ impl TextRuntime for ComputeTextRuntime {
         images: &[Vec<u8>],
         max_new_tokens: usize,
     ) -> Result<(), String> {
+        self.preflight_prompt(token_ids, images, max_new_tokens)?;
+        Ok(())
+    }
+    fn preflight_prompt(
+        &self,
+        token_ids: &[u32],
+        images: &[Vec<u8>],
+        max_new_tokens: usize,
+    ) -> Result<Option<usize>, String> {
         if self.policy == crate::compute::ComputePolicy::Vulkan
             && !images.is_empty()
             && !vulkan_allows_images(self.inner.arch())
@@ -398,7 +407,7 @@ impl TextRuntime for ComputeTextRuntime {
             ));
         }
         self.inner
-            .validate_request(token_ids, images, max_new_tokens)
+            .preflight_prompt(token_ids, images, max_new_tokens)
     }
     fn validate_video_request(&self, request: &GenerationRequest) -> Result<(), String> {
         self.inner.validate_video_request(request)
@@ -740,8 +749,18 @@ impl TextRuntime for Qwen3TextRuntime {
         images: &[Vec<u8>],
         max_new_tokens: usize,
     ) -> Result<(), String> {
+        self.preflight_prompt(token_ids, images, max_new_tokens)?;
+        Ok(())
+    }
+
+    fn preflight_prompt(
+        &self,
+        token_ids: &[u32],
+        images: &[Vec<u8>],
+        max_new_tokens: usize,
+    ) -> Result<Option<usize>, String> {
         if !crate::models::sophon_realtime::is_thinker(self.options.source.as_ref()) {
-            return Ok(());
+            return Ok(None);
         }
         let mut prompt_len = token_ids.len();
         if !images.is_empty() {
@@ -794,7 +813,7 @@ impl TextRuntime for Qwen3TextRuntime {
                 self.context_length()
             ));
         }
-        Ok(())
+        Ok(Some(prompt_len))
     }
 
     fn generate(
@@ -2381,7 +2400,14 @@ mod tests {
             "request needs 82 tokens, exceeds context limit 64"
         );
         let marker = runtime.tokenizer.special_token_id("image_pad").unwrap();
-        runtime.validate_request(&[marker], &images, 0).unwrap();
+        assert_eq!(
+            runtime.preflight_prompt(&[marker], &images, 0).unwrap(),
+            Some(64)
+        );
+        assert_eq!(
+            runtime.preflight_prompt(&[], &images, 0).unwrap_err(),
+            "request needs 66 tokens, exceeds context limit 64"
+        );
         assert!(runtime
             .validate_request(&[marker, marker], &images, 0)
             .unwrap_err()

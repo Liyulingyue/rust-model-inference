@@ -438,11 +438,14 @@ async fn prompt(state: &AppState, request: &Request) -> Result<PromptResult, (u1
             ));
         }
         if let Some(runtime) = model.text_backend().and_then(|text| text.runtime.as_ref()) {
-            runtime
+            if let Some(expanded) = runtime
                 .lock()
                 .map_err(|error| (500, error.to_string()))?
-                .validate_request(&ids, &images, request.max_tokens)
-                .map_err(|error| (400, error))?;
+                .preflight_prompt(&ids, &images, request.max_tokens)
+                .map_err(|error| (400, error))?
+            {
+                input_tokens = expanded;
+            }
         }
         Ok(PromptResult {
             ids,
@@ -1787,6 +1790,55 @@ mod http_tests {
         let value: Value =
             serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
         assert_eq!(value["error"], "questions must contain at most 64 items");
+    }
+
+    #[tokio::test]
+    async fn count_tokens_reports_expanded_image_prompt_without_generation() {
+        struct ImageCount;
+        impl crate::ops::generation_runtime::TextRuntime for ImageCount {
+            fn arch(&self) -> &str {
+                "qwen3vl"
+            }
+            fn context_length(&self) -> usize {
+                1024
+            }
+            fn preflight_prompt(
+                &self,
+                ids: &[u32],
+                images: &[Vec<u8>],
+                _: usize,
+            ) -> Result<Option<usize>, String> {
+                assert!(ids.len() < 82);
+                assert_eq!(images.len(), 1);
+                Ok(Some(82))
+            }
+            fn generate(
+                &mut self,
+                _: &GenerationRequest,
+                _: &mut dyn TokenSink,
+            ) -> Result<crate::ops::generation_runtime::GeneratedText, String> {
+                panic!("count_tokens must not run generation")
+            }
+        }
+        let mut state = state();
+        let Backend::Text(text) = Arc::get_mut(&mut state.model).unwrap() else {
+            unreachable!()
+        };
+        text.arch = "qwen3vl".into();
+        text.runtime = Some(std::sync::Mutex::new(Box::new(ImageCount)));
+        let response = count_tokens(State(state), Ok(Json(json!({
+            "model": "local",
+            "messages": [{"role": "user", "content": [
+                {"type": "image", "source": {
+                    "type": "base64", "media_type": "image/png", "data": fixtures::synthetic_png_b64()
+                }},
+                {"type": "text", "text": "describe"}
+            ]}]
+        })))).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(value["input_tokens"], 82);
     }
 
     #[tokio::test]

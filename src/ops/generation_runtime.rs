@@ -153,6 +153,17 @@ pub trait TextRuntime: Send {
     ) -> Result<(), String> {
         Ok(())
     }
+    /// Validate before generation and return the expanded prompt length when
+    /// the adapter can determine it without inference.
+    fn preflight_prompt(
+        &self,
+        token_ids: &[u32],
+        images: &[Vec<u8>],
+        max_new_tokens: usize,
+    ) -> Result<Option<usize>, String> {
+        self.validate_request(token_ids, images, max_new_tokens)?;
+        Ok(None)
+    }
     fn validate_video_request(&self, _request: &GenerationRequest) -> Result<(), String> {
         Err("this text runtime does not support video input".into())
     }

@@ -217,7 +217,7 @@ def run(args):
         indices, = (r["token_ids"] for r in records if r["name"] == "sophon.video.frame_indices")
         if indices != evidence["frame_indices"]:
             raise ValueError("Rust and official video frame indices differ")
-        records = [r for r in records if r["name"].startswith("mage_flow.vision.")]
+    records = [r for r in records if r["name"].startswith("mage_flow.vision.")]
     if [r["name"] for r in records] != [f"mage_flow.vision.{name}" for name in names] * temporal:
         raise ValueError("Rust trace does not have the 32 ordered checkpoints per temporal patch")
     args.output.mkdir(parents=True, exist_ok=False)
