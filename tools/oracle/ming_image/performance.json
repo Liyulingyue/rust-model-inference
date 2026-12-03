@@ -699,5 +699,50 @@
       "host_attention_calls": 34,
       "cumulative_submissions": 0
     }
+  },
+  "macos_q5_k_2026_12_03": {
+    "hardware": "Apple M3 Max, MoltenVK",
+    "rust_commit": "0bddd193917cc593b5d38625b910390ec3e58ad2",
+    "gguf_sha256": "94314cb5c50f0e802026843c3ed91e394a6407e40fb36a0396d33801aa48f123",
+    "input": "Fixed WELCOME sign and blue-circle reference prompts, 1024 x 1024, seed 42, one step",
+    "rust_auto_cli_generate": {
+      "host_threads": 12,
+      "conditioning_s": 8.551,
+      "denoise_s": 337.136,
+      "decode_s": 28.678,
+      "wall_s": 375.396,
+      "cumulative_submissions": 5672,
+      "device_attention_calls": 34,
+      "device_vae_convolutions": 37
+    },
+    "rust_auto_cli_edit": {
+      "host_threads": 12,
+      "conditioning_s": 62.271,
+      "denoise_s": 1049.415,
+      "decode_s": 59.745,
+      "wall_s": 1172.430,
+      "cumulative_submissions": 11464,
+      "device_attention_calls": 34,
+      "device_vae_convolutions": 37
+    },
+    "rust_cpu_http_generate": {
+      "host_threads": 12,
+      "conditioning_s": 101.237,
+      "denoise_s": 1777.266,
+      "decode_s": 130.722,
+      "request_s": 2009.521,
+      "wall_s": 2011.719,
+      "host_attention_calls": 34,
+      "cumulative_submissions": 0
+    },
+    "official_f32_cpu_shared_condition": {
+      "torch": "2.9.1",
+      "host_threads": 2,
+      "load_s": 0.815,
+      "denoise_s": 130.035,
+      "decode_s": 63.673,
+      "diffusion_and_postprocess_s": 195.622
+    },
+    "context": "The official reference decodes the Mac Q5_K weights and reuses saved conditioning. The CLI measurements include independent conditioning. The edit and reference runs overlapped."
   }
 }

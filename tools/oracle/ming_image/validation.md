@@ -762,6 +762,38 @@ Strict Vulkan HTTP generation returned 200 in 1,420.880 seconds with
 Its HTTP edit returned 200 in 2,968.531 seconds. The cumulative submission
 count reached 17,821 and the edit PNG matched the strict CLI PNG by SHA-256.
 
+## macOS Q5_K export and same-weight comparison
+
+On December 3, the repository converter on Apple M3 Max with NumPy 1.26.4
+produced an 18,286,505,472-byte Q5_K pack with SHA-256
+`94314cb5c50f0e802026843c3ed91e394a6407e40fb36a0396d33801aa48f123`.
+The temporary compiled search reproduced the Mac hash. The Linux export
+above has a different hash. The Mac readback matched the tokenizer and all
+16,302 tensor names, shapes and storage types against the source contract.
+An independent decoder sampled finite Q5_K blocks in the text, connector,
+projection and transformer components.
+
+The pinned PyTorch reference independently decoded the Mac pack's DiT and
+VAE weights. Rust Auto and the reference used the same saved text condition,
+noise and schedule. All 41 compared DiT and VAE tensors passed, with a
+largest relative RMSE of `5.55730e-6` at the DiT velocity. The Rust latent
+passed at `9.63e-6` relative RMSE. Decoding the official latent in Rust gave
+a PNG MAE of `0.0000288486`, with a maximum channel difference of one byte.
+
+The same Mac pack returned 1024 × 1024 RGBA PNGs for Auto CLI generation and
+editing in 375.396 and 1,172.430 seconds. With 12 host threads, both runs
+recorded 34 DiT attention calls and 37 decoder convolutions on MoltenVK.
+Generation logged 5,672 Vulkan submissions, and editing logged 11,464.
+
+Explicit CPU HTTP generation on the same Mac pack returned 200 in
+2,009.521 seconds. It recorded 34 CPU DiT attention calls and zero Vulkan
+submissions. The PNG SHA-256 was
+`6150f7bec2dd9ca23a5d13fb6ba9f035b276715abe377ac2e807eb8822dd5298`.
+Against the same-pack Auto CLI PNG, MAE was `0.000260115` and the maximum
+channel difference was one byte. Including this Mac Q5_K result, the
+runtime matrix reached 72 of 132 combinations. The Linux Q5_K pack's
+previous evidence remains tied to its original hash.
+
 ## macOS checkpoint and component checks
 
 On 2026-12-02, the M3 Max downloaded all 16 native Safetensors shards and
@@ -1031,7 +1063,7 @@ passing shared-conditioning generation comparison against the reference.
 | Q4_0 GGUF | Implemented / not run | Implemented / not run | CLI generation passed all 45 same-pack checks with common conditioning. CLI edit and HTTP pending. |
 | Q4_1 GGUF | Implemented / not run | Implemented / not run | CLI generation passed all 45 same-pack checks with common conditioning. CLI edit and HTTP pending. |
 | Q4_K GGUF | Implemented / not run | HTTP generation ran on RADV and passed the comparison against strict CLI. CLI and HTTP editing pending. | CLI generation and all 45 same-pack diffusion and image checks passed with common conditioning. Chained Bailing replay exceeded the text gate. CLI edit and HTTP pending. |
-| Q5_K GGUF | CLI generation and editing completed on CPU and passed the PNG comparisons against strict Vulkan. HTTP pending. | CLI and HTTP generation and editing ran on RADV with matching PNGs for each capability. Both tasks passed the PNG comparisons against strict Vulkan. | CLI and HTTP generation and editing ran on RADV with matching PNGs for each capability. CLI generation passed all 45 same-pack checks with common conditioning. |
+| Q5_K GGUF | Linux CLI generation and editing passed the PNG comparisons against strict Vulkan. Mac CPU HTTP generation passed with the independently verified Mac pack. CPU HTTP edit pending. | CLI and HTTP generation and editing ran on RADV with matching PNGs for each capability. Both tasks passed the PNG comparisons against strict Vulkan. The Mac pack also completed both CLI tasks on MoltenVK. | CLI and HTTP generation and editing ran on RADV with matching PNGs for each capability. CLI generation passed all 45 same-pack checks with common conditioning. |
 | Q6_K GGUF | CLI generation and editing completed on CPU and passed the PNG comparisons against strict Vulkan. Both HTTP requests returned 200 on the Mac. | CLI and HTTP generation and editing ran on RADV with matching PNGs for each capability. Both tasks passed the PNG comparisons against strict Vulkan. | CLI and HTTP generation and editing ran on RADV with matching PNGs for each capability. CLI generation passed all 45 same-pack checks with common conditioning. |
 
 The GGUF converter passed unit checks for all formats and produced the real
