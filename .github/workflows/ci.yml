@@ -116,9 +116,13 @@ jobs:
     # the kernels" into a failed job instead of a job that quietly tests
     # nothing.
     runs-on: ubuntu-24.04
+    env:
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Install the aarch64 toolchain and QEMU
+        run: sudo apt-get update && sudo apt-get install -y qemu-user gcc-aarch64-linux-gnu libc6-arm64-cross
       - name: Cross-compile the aarch64 path
         run: |
           rustup target add aarch64-unknown-linux-gnu
@@ -126,7 +130,6 @@ jobs:
             cargo check --locked --target aarch64-unknown-linux-gnu --lib
       - name: Run the aarch64 NEON tests under QEMU
         run: |
-          sudo apt-get update && sudo apt-get install -y qemu-user gcc-aarch64-linux-gnu libc6-arm64-cross
           RUSTFLAGS="-C target-cpu=neoverse-n1 -C target-feature=-dotprod,+fhm" \
             cargo test --locked --target aarch64-unknown-linux-gnu --lib --no-run --message-format=json > target/aarch64-test-build.jsonl
           test_bin=$(python3 -c 'import json; print(next(r["executable"] for line in open("target/aarch64-test-build.jsonl") if (r := json.loads(line)).get("executable") and r["target"]["kind"] == ["lib"]))')
