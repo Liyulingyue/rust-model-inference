@@ -97,6 +97,17 @@ pub enum Flow {
 /// write each chunk; batch callers (CLI) accumulate and print.
 pub trait TokenSink {
     fn push_text(&mut self, chunk: &str) -> Flow;
+
+    /// A model asked for a tool call.
+    ///
+    /// Architectures whose chat template spells tool calls out with their own
+    /// markers (Inkling 2's `<|content_invoke_tool_json|>`) report the call
+    /// here instead of as text, so the transport can turn it into the
+    /// protocol's `tool_calls` events. Sinks that cannot act on a tool call
+    /// ignore it.
+    fn push_tool_call(&mut self, _name: &str, _arguments: &serde_json::Value) -> Flow {
+        Flow::Continue
+    }
 }
 
 /// Shared "should generation stop after this token?" rule.
@@ -260,6 +271,17 @@ impl TokenSink for StdoutSink {
         let stdout = std::io::stdout();
         let mut out = stdout.lock();
         let _ = out.write_all(chunk.as_bytes());
+        let _ = out.flush();
+        Flow::Continue
+    }
+
+    /// The CLI has no tool-calling entry, but the model's request must not
+    /// disappear: print it so the operator can see what it wanted.
+    fn push_tool_call(&mut self, name: &str, arguments: &serde_json::Value) -> Flow {
+        use std::io::Write;
+        let stdout = std::io::stdout();
+        let mut out = stdout.lock();
+        let _ = writeln!(out, "[tool call] {name} {arguments}");
         let _ = out.flush();
         Flow::Continue
     }

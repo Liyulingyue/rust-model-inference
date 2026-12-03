@@ -2,14 +2,12 @@
 mod dit;
 
 use crate::core::{
+    rng::TorchMt19937,
     tensor::TensorSource,
     thread_pool::ComputePool,
     tokenizer::{BPETokenizer, EncodeOptions},
 };
-use crate::models::diffusion::{
-    z_image::{dit::TorchMt19937, vae::FluxVae},
-    DiffusionRgb,
-};
+use crate::models::diffusion::{z_image::vae::FluxVae, DiffusionRgb};
 use crate::models::qwen3::Qwen3Model;
 use crate::ops::nn::load_float_values;
 use std::sync::Arc;

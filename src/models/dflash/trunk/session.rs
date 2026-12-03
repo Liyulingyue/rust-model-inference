@@ -61,17 +61,68 @@ pub struct DsparkDraft {
     pub confidences: Vec<f32>,
 }
 
+/// The Markov head's context state: the mixed target features (`f_rnn`) of
+/// the positions the draft has seen.
+///
+/// The Inkling 2 variant's Markov head reads the state of the token *before*
+/// the block's anchor, so the state has to survive until the next round.
+/// Upstream keeps the last `block_size + 1` positions of every sequence
+/// (llama.cpp's `ctx_embd` / `ctx_pos` in
+/// `common_speculative_impl_draft_dspark`); the same ring buffer does it
+/// here.
+struct ContextStates {
+    /// The rows, `n_slots` of them.
+    rows: Vec<f32>,
+    /// The position every slot holds, `usize::MAX` when the slot is empty.
+    pos: Vec<usize>,
+    n_slots: usize,
+    n_embd: usize,
+}
+
+impl ContextStates {
+    fn new(n_slots: usize, n_embd: usize) -> Self {
+        Self {
+            rows: vec![0.0f32; n_slots * n_embd],
+            pos: vec![usize::MAX; n_slots],
+            n_slots: n_slots.max(1),
+            n_embd,
+        }
+    }
+
+    /// Remember the state of one position.
+    fn store(&mut self, position: usize, row: &[f32]) {
+        let slot = position % self.n_slots;
+        let at = slot * self.n_embd;
+        self.rows[at..at + self.n_embd].copy_from_slice(&row[..self.n_embd]);
+        self.pos[slot] = position;
+    }
+
+    /// The state of one position, if it is still in the buffer.
+    fn get(&self, position: usize) -> Option<&[f32]> {
+        let slot = position % self.n_slots;
+        if self.pos[slot] != position {
+            return None;
+        }
+        Some(&self.rows[slot * self.n_embd..(slot + 1) * self.n_embd])
+    }
+}
+
 pub struct DflashSession<'d, 't> {
     pub weights: DflashWeights<'d>,
     /// The target's token embedding table, shared with the draft exactly as
     /// llama.cpp shares it through `ctx_other`.
     token_embd: Weight<'t>,
+    /// The target's output projection, shared with the draft when the draft
+    /// has no head of its own (llama.cpp's `get_lm_head` fallback).
+    target_head: Option<Weight<'t>>,
     kv: DflashKvState,
     scratch: DflashScratchpad,
     mask_token: u32,
     /// The confidence gate: positions whose acceptance estimate falls below
     /// it are cut from the draft. Zero disables the gate.
     p_min: f32,
+    /// The Markov head's context state, one row per position.
+    context: ContextStates,
 }
 
 impl<'d, 't> DflashSession<'d, 't> {
@@ -84,6 +135,7 @@ impl<'d, 't> DflashSession<'d, 't> {
     pub fn new(
         weights: DflashWeights<'d>,
         token_embd: Weight<'t>,
+        target_head: Option<Weight<'t>>,
         n_threads: usize,
         capacity: usize,
         max_rows: usize,
@@ -92,22 +144,41 @@ impl<'d, 't> DflashSession<'d, 't> {
         let mask_token = config.mask_token;
         let n_layer = config.n_layer;
         let kv_stride = config.n_head_kv * config.n_embd_head_k;
-        let n_vocab = config.n_vocab.max(token_embd.n_out as usize);
+        // The vocabulary the sampler reads: the Markov head's width (the
+        // tokenizer's vocabulary), or the target's when the draft has no
+        // Markov head at all.
+        let n_vocab = if config.n_vocab > 0 {
+            config.n_vocab
+        } else {
+            token_embd.n_out
+        };
         let block_size = config.block_size;
+        // The head's own width: the target's projection is padded past the
+        // vocabulary, and the matmul needs room for all of its rows.
+        let n_head_out = weights
+            .output
+            .as_ref()
+            .map(|head| head.n_out)
+            .or_else(|| target_head.as_ref().map(|head| head.n_out))
+            .unwrap_or(n_vocab);
         let scratch = DflashScratchpad::new(
             config,
             n_vocab,
             max_rows.max(block_size),
             n_threads,
             capacity,
+            n_head_out,
         );
+        let context = ContextStates::new(block_size + 1, config.n_embd);
         Self {
             mask_token,
             weights,
             token_embd,
+            target_head,
             kv: DflashKvState::new(n_layer, capacity, kv_stride),
             scratch,
             p_min: 0.0,
+            context,
         }
     }
 
@@ -171,7 +242,18 @@ impl<'d, 't> DflashSession<'d, 't> {
             &mut self.kv,
             &mut self.scratch,
             pool,
-        )
+        )?;
+        // The Markov head's context: the mixed target features of every
+        // injected position (the Inkling 2 variant's `f_rnn`).
+        if self.weights.markov_ctx_mix.is_some() {
+            let n_embd = self.scratch.n_embd;
+            for row in 0..positions.len() {
+                let at = row * n_embd;
+                self.context
+                    .store(positions[row], &self.scratch.f_rnn[at..at + n_embd]);
+            }
+        }
+        Ok(())
     }
 
     /// Draft one block after `anchor` (the last committed token, at absolute
@@ -211,15 +293,28 @@ impl<'d, 't> DflashSession<'d, 't> {
         let mut tokens = vec![self.mask_token; n_block];
         tokens[0] = anchor;
         let positions: Vec<usize> = (position..position + n_block).collect();
+        // The head the decoder projects with: the draft's own, or the
+        // target's when the draft shares it (llama.cpp's `get_lm_head`).
+        let head: &Weight<'_> = match self.weights.output.as_ref() {
+            Some(head) => head,
+            None => self.target_head.as_ref().ok_or_else(|| {
+                "DFlash draft has no output head and the target's was not shared".to_string()
+            })?,
+        };
         decode_block(
             &self.weights,
             &self.token_embd,
+            head,
             &tokens,
             &positions,
             &mut self.kv,
             &mut self.scratch,
             pool,
         )?;
+
+        if config.has_markov_context {
+            return self.draft_block_rnn(anchor, position, n_block, p_min, pool);
+        }
 
         let n_vocab = self.scratch.n_vocab;
         let n_embd = self.scratch.n_embd;
@@ -352,6 +447,184 @@ impl<'d, 't> DflashSession<'d, 't> {
             }
             draft.tokens.push(best as u32);
             draft.confidences.push(confidence);
+            prev = best;
+        }
+        Ok(draft)
+    }
+
+    /// The recurrent (`rnn_hidden`) Markov head of the Inkling 2 variant.
+    ///
+    /// The head keeps a gated state across the block's positions:
+    ///
+    /// ```text
+    /// joint  = [state, markov_w1[prev], hidden_i, f_rnn]
+    /// joint  = joint_proj . joint + joint_proj_bias          (3 * rank)
+    /// gate   = sigmoid(joint[0 .. rank])
+    /// cand   = tanh(joint[rank .. 2 * rank])
+    /// state  = cand + gate * (state - cand)
+    /// markov = tanh(joint[2 * rank .. 3 * rank])
+    /// bias   = markov_w2 . markov + markov_w2_bias
+    /// ```
+    ///
+    /// and the pick is the argmax of the biased logits. This is
+    /// llama.cpp's `build_dspark_markov_head` with the recurrent head
+    /// (`src/models/dspark.cpp`).
+    fn draft_block_rnn(
+        &mut self,
+        anchor: u32,
+        position: usize,
+        n_block: usize,
+        p_min: f32,
+        pool: &ComputePool,
+    ) -> Result<DsparkDraft, String> {
+        let config = &self.weights.config;
+        let n_vocab = self.scratch.n_vocab;
+        let n_embd = self.scratch.n_embd;
+        let i_draft_beg = if config.sample_from_anchor { 0 } else { 1 };
+        let markov_w1 = self
+            .weights
+            .markov_w1
+            .as_ref()
+            .ok_or_else(|| "DSpark draft is missing markov_w1".to_string())?;
+        let markov_w2 = self
+            .weights
+            .markov_w2
+            .as_ref()
+            .ok_or_else(|| "DSpark draft is missing markov_w2".to_string())?;
+        let joint_proj = self
+            .weights
+            .joint_proj
+            .as_ref()
+            .ok_or_else(|| "DSpark draft is missing its joint projection".to_string())?;
+        if self.weights.conf_proj.is_some() {
+            return Err(
+                "the recurrent DSpark head and the confidence head cannot share a block"
+                    .to_string(),
+            );
+        }
+        let rank = markov_w1.rank;
+        if markov_w2.n_out != n_vocab {
+            return Err(format!(
+                "DSpark draft's Markov head projects {} rows but the sampler reads {n_vocab}",
+                markov_w2.n_out
+            ));
+        }
+        if joint_proj.n_in != 2 * rank + 2 * n_embd {
+            return Err(format!(
+                "DSpark draft's joint projection reads {} values, expected {}",
+                joint_proj.n_in,
+                2 * rank + 2 * n_embd
+            ));
+        }
+        // The context state of the token *before* the anchor: the Markov head
+        // reads the last committed token's mixed target features.
+        let context_position = position
+            .checked_sub(1)
+            .ok_or_else(|| "the DSpark draft cannot draft at position 0".to_string())?;
+        let f_rnn = self
+            .context
+            .get(context_position)
+            .ok_or_else(|| {
+                format!("the DSpark draft has no context state for position {context_position}")
+            })?
+            .to_vec();
+
+        // The state starts at zero for every block (llama.cpp's `state` is
+        // filled with zeros before the loop).
+        self.scratch.rnn_state.fill(0.0);
+
+        let mut draft = DsparkDraft::default();
+        let mut prev = anchor as usize;
+        for slot in i_draft_beg..n_block {
+            let w1_prev = markov_w1.row(prev)?;
+
+            // The joint input: [state, markov_w1[prev], hidden_i, f_rnn].
+            {
+                let scratch = &mut self.scratch;
+                let state = &scratch.rnn_state;
+                let hidden = &scratch.hidden;
+                let joint = &mut scratch.joint;
+                joint[..rank].copy_from_slice(&state[..rank]);
+                joint[rank..2 * rank].copy_from_slice(&w1_prev);
+                joint[2 * rank..2 * rank + n_embd]
+                    .copy_from_slice(&hidden[slot * n_embd..(slot + 1) * n_embd]);
+                joint[2 * rank + n_embd..2 * rank + 2 * n_embd].copy_from_slice(&f_rnn);
+            }
+
+            // joint = joint_proj . joint + joint_proj_bias
+            {
+                let scratch = &mut self.scratch;
+                let joint = &scratch.joint;
+                let out = &mut scratch.joint_out[..3 * rank];
+                scratch.prepared.prepare(
+                    joint,
+                    1,
+                    joint_proj.n_in,
+                    joint_proj.needs_q8_0_activation(),
+                    joint_proj.uses_q8_k(),
+                )?;
+                scratch.prepared.matmul(joint_proj, joint, out, pool)?;
+            }
+            for (value, bias) in self.scratch.joint_out[..3 * rank]
+                .iter_mut()
+                .zip(self.weights.joint_proj_bias.iter())
+            {
+                *value += bias;
+            }
+
+            // The gate: state = cand + gate * (state - cand).
+            {
+                let scratch = &mut self.scratch;
+                let out = &scratch.joint_out[..3 * rank];
+                let state = &mut scratch.rnn_state;
+                for index in 0..rank {
+                    let gate = 1.0f32 / (1.0 + (-out[index]).exp());
+                    let cand = out[rank + index].tanh();
+                    state[index] = cand + gate * (state[index] - cand);
+                }
+                // The Markov row: tanh of the third chunk.
+                let markov = &mut scratch.markov_row[..rank];
+                for index in 0..rank {
+                    markov[index] = out[2 * rank + index].tanh();
+                }
+            }
+
+            // bias = markov_w2 . markov + markov_w2_bias
+            {
+                let scratch = &mut self.scratch;
+                let markov = &scratch.markov_row[..rank];
+                let bias = &mut scratch.markov_bias[..n_vocab];
+                scratch.prepared.prepare(
+                    markov,
+                    1,
+                    markov_w2.n_in,
+                    markov_w2.needs_q8_0_activation(),
+                    markov_w2.uses_q8_k(),
+                )?;
+                scratch.prepared.matmul(markov_w2, markov, bias, pool)?;
+                for (value, addend) in bias.iter_mut().zip(self.weights.markov_w2_bias.iter()) {
+                    *value += addend;
+                }
+            }
+
+            // The greedy pick over the biased logits — llama.cpp samples
+            // through a top-k=10 chain and takes the first candidate, which
+            // is the argmax.
+            let scratch = &self.scratch;
+            let base = &scratch.logits[slot * n_vocab..(slot + 1) * n_vocab];
+            let bias = &scratch.markov_bias[..n_vocab];
+            let mut best = 0usize;
+            let mut best_value = f32::NEG_INFINITY;
+            for (id, (logit, bias)) in base.iter().zip(bias.iter()).enumerate() {
+                let value = logit + bias;
+                if value > best_value {
+                    best_value = value;
+                    best = id;
+                }
+            }
+            let _ = p_min;
+            draft.tokens.push(best as u32);
+            draft.confidences.push(1.0);
             prev = best;
         }
         Ok(draft)

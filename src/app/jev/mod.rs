@@ -25,6 +25,7 @@ pub mod adapters;
 mod aion;
 pub(crate) mod clm;
 pub(crate) mod grouped;
+mod inkling2;
 pub(crate) mod single;
 pub(crate) mod types;
 

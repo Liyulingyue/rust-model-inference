@@ -8,16 +8,17 @@
 > [SPECULATIVE_DECODING](../develop/SPECULATIVE_DECODING.md)；Qwen3.5 侧的入口
 > 说明见 [qwen35](qwen35.md)。
 >
-> **仅 `qwen35` 目标支持**（MTP / DSpark / n-gram 三条轴都是）。其他架构会在启动时
-> 显式报错。
+> **MTP 与 n-gram 仅 `qwen35` 目标支持**；**DSpark 另支持 `inkling2_loop` /
+> `inkling2`**（Inkling 2 loop 目标的专用 sidecar，见 [inkling2](inkling2.md)）。
+> 其他架构会在启动时显式报错。
 
 ## 1. 三条轴
 
-| 轴 | 额外权重 | CLI | HTTP |
-|---|---|---|---|
-| MTP | 无（draft head 在主 GGUF 里） | `--mtp-draft N` | `--serve --mtp-draft N` |
-| DSpark | 需要 sidecar GGUF（`dflash` 架构） | `--dspark-model <sidecar.gguf>` | `--serve --dspark-model <sidecar.gguf>` |
-| n-gram | 无（用已提交 token 历史） | `--ngram-draft N` [--ngram-lookup N]` | `--serve --ngram-draft N` |
+| 轴 | 额外权重 | CLI | HTTP | 目标 |
+|---|---|---|---|---|
+| MTP | 无（draft head 在主 GGUF 里） | `--mtp-draft N` | `--serve --mtp-draft N` | `qwen35` 族 |
+| DSpark | 需要 sidecar GGUF（`dflash` 架构） | `--dspark-model <sidecar.gguf>` | `--serve --dspark-model <sidecar.gguf>` | `qwen35` 族、`inkling2_loop` / `inkling2` |
+| n-gram | 无（用已提交 token 历史） | `--ngram-draft N` [--ngram-lookup N]` | `--serve --ngram-draft N` | `qwen35` 族 |
 
 ## 2. MTP
 
@@ -56,6 +57,29 @@ cargo run --release --bin rust-model-inference -- \
 **目标必须走 CPU 路径**：非 `qwen35` target、设备路径在**启动时报错**；temp > 0 或
 带图请求在**请求时**报错。flag 不会静默降级。
 
+### Inkling 2 loop 目标
+
+`inkling2_loop` / `inkling2` 用发布方给的 `mtp.safetensors`，经
+`tools/converter/inkling2_dspark` 导出成同一个 `dflash` 布局：
+
+```bash
+python3 tools/converter/inkling2_dspark/convert_inkling2_dspark.py \
+  --mtp models/Inkling-2-Mini-Fast-GGUF/mtp.safetensors \
+  --target models/Inkling-2-Mini-Fast-GGUF/LuceLoop-26B-Fast-IQ4_NL.gguf \
+  --config /path/to/config.json \
+  --out models/Inkling-2-Mini-Fast-GGUF/LuceLoop-26B-Fast-DSpark.gguf
+
+cargo run --release --bin rust-model-inference -- \
+  --model models/Inkling-2-Mini-Fast-GGUF/LuceLoop-26B-Fast-IQ4_NL.gguf \
+  --dspark-model models/Inkling-2-Mini-Fast-GGUF/LuceLoop-26B-Fast-DSpark.gguf \
+  --prompt "The capital of France is" --max-tokens 64 --temp 0
+```
+
+每轮草稿数由 sidecar 的 `block_size` 决定（8 → 每轮 7 个），不看 `--mtp-draft`。
+设备路径**允许**：inkling2 的 visit 始终在 CPU 上跑，只有 LM head 走设备。
+但 inkling2 的前向逐 token 执行，投机批次**没有吞吐收益**。详见
+[inkling2](inkling2.md)。
+
 ## 4. n-gram
 
 不需要任何第二份权重，用已提交的 token 历史做回溯：
@@ -83,8 +107,8 @@ cargo run --release --bin rust-model-inference -- \
 
 | 条件 | 结果 |
 |---|---|
-| 非 `qwen35` 架构 | 启动时报错（`--mtp-draft` / `--dspark-model` / `--ngram-draft` 各自的提示） |
-| 设备路径 | DSpark / n-gram 启动时报错；MTP 支持（见 §2） |
+| 非 `qwen35` 架构 | `--mtp-draft` / `--ngram-draft` 启动时报错；`--dspark-model` 只对 `inkling2_loop` / `inkling2` 放行 |
+| 设备路径 | DSpark（`qwen35` 目标）/ n-gram 启动时报错；MTP 支持（见 §2）；DSpark 的 `inkling2` 目标允许 |
 | temp > 0 | 请求时报错 |
 | 带图请求 | 请求时报错 |
 | 与 `--mtp-draft` / `--dspark-model` 叠加 | 显式报错 |
@@ -98,6 +122,7 @@ cargo run --release --bin rust-model-inference -- \
 | DSpark（Qwen3.5-2B Q8_0 + sidecar Q8_0） | 起草 token 与 pinned llama.cpp `b96806d` 的 `--spec-type draft-dspark` **逐 token 相同**；投机输出与 plain greedy **逐 token 相同**；记录的 CLI run 提交 5 轮、14/40 个草稿被接受 |
 | DSpark CLI vs HTTP | 同一 prompt 下输出**逐字节相同**，且都等于 plain greedy（哨兵 `cli_and_http_agree_on_dspark_speculative_decode` 断言） |
 | n-gram（Qwen3.5-2B，重复 prompt） | `--ngram-draft 8 --ngram-lookup 4`：48 个 token 跑 47 轮，1/8 草稿被接受。接受率本质上是负载相关的——重复文本才容易命中 n-gram |
+| DSpark（LuceLoop 26B Fast IQ4_NL + 导出的 sidecar） | 投机输出与 plain greedy **逐字节相同**（16 / 64 / 160-token 的 prompt，CLI 与 HTTP）；16 token 接受率 `1.00000`（14/14），与上游 llama.cpp master 相同。⚠ 逐 token 前向，无吞吐收益 |
 
 ## 7. 未实现
 
@@ -107,4 +132,6 @@ EAGLE3 与独立 draft 模型（standalone draft）仍未实现。
 
 - [SPECULATIVE_DECODING](../develop/SPECULATIVE_DECODING.md) — 上游契约、阶段划分与实现细节
 - [qwen35](qwen35.md) — Qwen3.5 型号的入口说明
+- [inkling2](inkling2.md) — Inkling 2 loop 型号的入口说明（含 sidecar 导出）
 - [DSpark oracle](../../tools/oracle/dspark/README.md) — 对拍记录与权重 pin
+- [Inkling 2 oracle](../../tools/oracle/inkling2/validation.md) — 数值证据与已知缺口

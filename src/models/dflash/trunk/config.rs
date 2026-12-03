@@ -54,6 +54,12 @@ pub struct DflashConfig {
     pub sample_from_anchor: bool,
     /// Whether the file carries the confidence head.
     pub has_confidence_head: bool,
+    /// Whether the Markov head is the recurrent (`rnn_hidden`) one.
+    ///
+    /// The Inkling 2 DSpark keeps the mixed target context in the Markov
+    /// state, so its head reads a `joint_proj` instead of a plain
+    /// `markov_w2` chain.
+    pub has_markov_context: bool,
     /// The *target's* vocabulary size: the Markov head indexes it.
     pub n_vocab: usize,
     /// The draft's own vocabulary, which may be a reduced one.
@@ -186,6 +192,11 @@ impl DflashConfig {
             Some(MetaValue::String(value)) => value == "true",
             _ => false,
         };
+        let has_markov_context = match source.metadata(&format!("{prefix}.has_markov_context")) {
+            Some(MetaValue::Bool(value)) => *value,
+            Some(MetaValue::String(value)) => value == "true",
+            _ => false,
+        };
 
         if n_layer == 0 || n_embd == 0 || n_head == 0 || n_head_kv == 0 {
             return Err("DFlash draft has an empty shape".to_string());
@@ -234,6 +245,7 @@ impl DflashConfig {
             target_layers,
             sample_from_anchor,
             has_confidence_head,
+            has_markov_context,
             n_vocab,
             n_vocab_draft,
             markov_rank,
