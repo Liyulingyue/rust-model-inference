@@ -975,6 +975,40 @@
       "request_s": 287.138,
       "wall_s": 288.218,
       "cumulative_submissions": 11531
+    },
+    "cpu_cli_generate": {
+      "conditioning_s": 13.665,
+      "denoise_s": 489.851,
+      "decode_s": 28.894,
+      "wall_s": 533.461,
+      "host_attention_calls": 34,
+      "cumulative_submissions": 0
+    },
+    "cpu_cli_edit": {
+      "conditioning_s": 48.688,
+      "denoise_s": 1514.77,
+      "decode_s": 27.211,
+      "wall_s": 1591.699,
+      "host_attention_calls": 34,
+      "cumulative_submissions": 0
+    },
+    "cpu_http_generate": {
+      "conditioning_s": 13.323,
+      "denoise_s": 483.214,
+      "decode_s": 27.951,
+      "request_s": 524.623,
+      "wall_s": 525.688,
+      "host_attention_calls": 34,
+      "cumulative_submissions": 0
+    },
+    "cpu_http_edit": {
+      "conditioning_s": 48.316,
+      "denoise_s": 1502.858,
+      "decode_s": 27.458,
+      "request_s": 1578.765,
+      "wall_s": 1579.817,
+      "host_attention_calls": 34,
+      "cumulative_submissions": 0
     }
   }
 }
