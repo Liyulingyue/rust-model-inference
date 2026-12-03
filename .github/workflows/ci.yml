@@ -119,14 +119,29 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      # The cross toolchain has to be in place *before* the cross-compile:
+      # `reqwest -> rustls -> ring` ships a build script that compiles C and
+      # assembly for the target, so `cargo check --target aarch64-...` needs
+      # `aarch64-linux-gnu-gcc`. Without it the build script fails and cargo
+      # exits 101 -- which is why this job used to die in its first step.
+      - name: Install the aarch64 cross toolchain
+        run: |
+          sudo apt-get update && sudo apt-get install -y qemu-user gcc-aarch64-linux-gnu libc6-arm64-cross
       - name: Cross-compile the aarch64 path
         run: |
           rustup target add aarch64-unknown-linux-gnu
           RUSTFLAGS="-C target-cpu=neoverse-n1 -C target-feature=-dotprod,+fhm" \
             cargo check --locked --target aarch64-unknown-linux-gnu --lib
+      # The Vulkan feature has aarch64-only code (the F16 attention dot picks
+      # its reduction mode at runtime from the host ISA: mode 2 on aarch64
+      # NEON, mode 8 on x86 AVX2). Without this the aarch64 build of the
+      # device path never reaches the compiler.
+      - name: Cross-compile the aarch64 Vulkan path
+        run: |
+          RUSTFLAGS="-C target-cpu=neoverse-n1 -C target-feature=-dotprod,+fhm" \
+            cargo check --locked --features vulkan --target aarch64-unknown-linux-gnu --lib
       - name: Run the aarch64 NEON tests under QEMU
         run: |
-          sudo apt-get update && sudo apt-get install -y qemu-user gcc-aarch64-linux-gnu libc6-arm64-cross
           RUSTFLAGS="-C target-cpu=neoverse-n1 -C target-feature=-dotprod,+fhm" \
             cargo test --locked --target aarch64-unknown-linux-gnu --lib --no-run --message-format=json > target/aarch64-test-build.jsonl
           test_bin=$(python3 -c 'import json; print(next(r["executable"] for line in open("target/aarch64-test-build.jsonl") if (r := json.loads(line)).get("executable") and r["target"]["kind"] == ["lib"]))')
