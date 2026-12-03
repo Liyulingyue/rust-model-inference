@@ -195,8 +195,15 @@ impl InklingTextRuntime {
         )
         .ok_or("the target model has no output.weight for the DSpark sidecar")?;
 
-        // One round drafts a whole block: the anchor plus the masks.
-        let n_drafts = weights.config.block_size.saturating_sub(1);
+        // One round drafts a whole block: the anchor plus the masks.  A
+        // draft that samples from the anchor has one prediction slot per
+        // block slot; the bonus-anchor one has one less (llama.cpp's
+        // `n_draft_max`).
+        let n_drafts = if weights.config.sample_from_anchor {
+            weights.config.block_size
+        } else {
+            weights.config.block_size.saturating_sub(1)
+        };
         let capacity = request
             .token_ids
             .len()

@@ -1712,6 +1712,15 @@ mod tests {
         }
     }
 
+    /// The Inkling 2 loop captures the taps the DSpark draft encodes (the
+    /// tapped visits' input hidden states and the model's final output),
+    /// so the sidecar is accepted there.
+    #[test]
+    fn dspark_sidecar_is_accepted_for_the_inkling2_loop() {
+        assert!(super::validate_dspark_arch("inkling2_loop").is_ok());
+        assert!(super::validate_dspark_arch("inkling2").is_ok());
+    }
+
     /// Same entry-coverage rule for the n-gram draft: the flag may never be
     /// silently dropped by an arch without the verify path, and it is one
     /// draft axis at a time.
