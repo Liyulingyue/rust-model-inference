@@ -838,3 +838,29 @@ The CPU replay verifies 21 files from the pinned ModelScope release. It streams 
 | Q8_0 export vs source with dynamic FP8 activations | `0.11615` | `0.993357` |
 
 The two source rows take 48.81 s in a single four-thread full-prefix forward including weight reads. The metrics measure effects of activation rounding and weight export. The same-GGUF Rust implementation comparison has worst rRMSE `8.24e-6` against its `0.03` limit. Native FP8 GPU execution remains open. [Reproduction](README.md) · [Thinker receipts](thinker-results.json)
+
+### 2026-12-03 Q8_0 still-image alignment and HTTP usage
+
+The M3 Max and MoltenVK 1.4.2 replay uses a 32×32 red PNG, Q8_0 Thinker, the lossless F32 vision GGUF, F16 KV, four threads and greedy decoding. The 256-token context and 64-token prefill batch split the 82-token prompt into 64 and 18 rows.
+
+```sh
+target/release-fast/rust-model-inference --compute vulkan --kv-cache f16 \
+  --threads 4 --max-context 256 --prefill-batch-size 64 \
+  --model "$MODELS/thinker-Q8_0.gguf" --mmproj "$MODELS/vision-lossless-mmproj-F32.gguf" \
+  --image red.png --prompt 'Describe this image in one short sentence.' \
+  --temperature 0 --max-tokens 3
+```
+
+CPU build `1195bd0b7` matches all 82 prompt IDs and all three greedy IDs `[785, 2168, 374]` against the independent same-GGUF Transformers 4.57.6 reference. Thinker logits have worst rRMSE `3.46e-4` at the existing `0.03` gate and minimum cosine `0.999999964` at the `0.999` gate. The independent full-prefix Thinker forward takes 111.91 s.
+
+Both CPU and strict Vulkan pass all 32 vision checkpoints against Transformers. Worst vision rRMSE is `4.70e-5` on CPU and `4.43e-5` on Vulkan against `0.001`. The first CPU-to-Vulkan difference occurs at vision block 0 with rRMSE `1.26e-7`. The projected rows differ by `8.66e-6`. The vision path uses CPU F32 projections with Vulkan attention. The reported vision times are 20.759 s on the traced CPU run, 3.125 s on the stock Vulkan run and 0.448 s for the Transformers vision forward.
+
+The stock strict Vulkan CLI returns `The image is` in 214.13 s including startup and reports four resident decoder calls. In the separate stock `RMI_MODEL_CONTRACT=1` probe, the 64+18 prefill and three incremental comparisons use the same embedded input on CPU and Vulkan. The three compared greedy decisions agree. Maximum relative L2 is `2.66e-4` for logits and `7.14e-4` for KV against `0.05`. The diagnostic run stops after those comparisons. [Vision and decoder receipts](entrypoint-results.json)
+
+HTTP build `2788558e` returned `The image is` with 19 input tokens despite processing all 82 rows. Build `767a3123` reuses the expanded count from model preflight. `/v1/chat/completions` batch and SSE with `stream_options.include_usage=true` each return `The image is`, 82 input tokens and 3 output tokens. `/v1/messages/count_tokens` returns 82 for the same PNG and prompt. An output budget of 175 yields HTTP 400 before streaming because the request would need 257 tokens. Single, `block_choice` and `multi_select` HTTP scoring all select Red. The HTTP server records 17 resident Vulkan decoder calls. The matching strict Vulkan CLI single and `block_choice` runs each record three resident decoder calls and the same probabilities as HTTP. The CLI `multi_select` comparison remains open. The merged CLI and server reject strict Vulkan with F32 KV and report the F16 KV requirement. [HTTP and CLI receipts](entrypoint-results.json)
+
+The still-image Oracle now selects ordered vision checkpoints from a combined image/text trace. The HTTP API group passes 93 tests, the text runtime group passes 11, and the Python reference and converter suites pass 77. After merging upstream `0d26e398d`, the full Vulkan library suite has 2,187 passes, 322 ignored tests and eight failures from the earlier failure set. Upstream moved the MT19937 test from the Z-Image module to `core::rng`. The prior Pivo failure passes in this run. A separate Qwen3-0.6B Q4_0 HTTP replay preserves 23 prompt IDs, one generated ID and the hashes of all 24 logit rows across the merge. All 227 shader manifest entries validate. The local shader rebuild comparison reports the same Nemotron MoE SPIR-V difference on the merge parent and the merged tree. [Library baseline](#2026-12-02-stacked-realtime-camera-frames)
+
+Merged build `c74f1372` also runs the strict Vulkan camera and speech replay with Q4_0 Thinker/audio and the lossless F32 vision projector. Its HTTP count-token request returns 82. A WebSocket audio append carrying an empty frame, a red PNG and a blue PNG produces the transcript `红`, 12,480 PCM16 samples at 24 kHz and a playback acknowledgement. The PCM hash matches the earlier M3 Max replay. First PCM arrives after 149.54 s and the server logs five resident Vulkan decoder calls. [Camera receipt](realtime-results.json)
+
+On the same merged build, default Auto returns `The image is` in the Q8_0 CLI, HTTP batch and SSE. Batch and SSE report 82 input tokens and 3 output tokens, count_tokens returns 82, and an output budget of 175 returns HTTP 400. The M3 Max lacks shaderFloat64, so default Auto uses the CPU Thinker. The CLI logs four CPU decoder calls and takes 96.75 s including startup. The two HTTP requests log eight CPU decoder calls and take 82.19 s and 81.02 s. [Auto receipts](entrypoint-results.json)

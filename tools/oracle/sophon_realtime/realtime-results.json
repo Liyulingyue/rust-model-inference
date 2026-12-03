@@ -1519,5 +1519,43 @@
     "replay_client_sha256": "9cbbf5d35b083abeddfd557a6bbf563bb0fd6077455d3fd4818871bc303efd7d",
     "receipt_sha256": "287b6ef5a3e5ad96f05af57fa7643e8aa2a5197976e004a7a31cd789288ea636",
     "server_log_sha256": "c94370bff1c4a59e640277c0f855bcb724989bff09cb84373672641316246f9b"
+  },
+  "m3_c74f137_camera_import": {
+    "date": "2026-12-03",
+    "host": "Apple M3 Max, MoltenVK 1.4.2",
+    "source": "c74f13720d418e4f2f4fe677d348bb0cf653850e",
+    "server_binary_sha256": "c533e6411457046497828e373edb053867040d2168550d1b0e9c31f8ae0d3c7c",
+    "compute": "vulkan",
+    "profile": "release-fast, vulkan,parity-trace",
+    "components": [
+      "Q4_0 Thinker",
+      "Q4_0 audio",
+      "lossless F32 vision",
+      "F32 Talker",
+      "F32 Code2Wav",
+      "F32 Silero VAD"
+    ],
+    "thinker_kv": "f16",
+    "control": {
+      "route": "/v1/messages/count_tokens",
+      "input_tokens": 82
+    },
+    "camera": {
+      "route": "/v1/realtime",
+      "frames": [
+        "empty",
+        "red",
+        "blue"
+      ],
+      "transcript": "红",
+      "pcm_samples": 12480,
+      "sample_rate_hz": 24000,
+      "pcm_sha256": "df463ed0d91baa796c3b79e311c6d86cf252e52f01239bfd6e1eb37a086015df",
+      "playback_acknowledged": true,
+      "first_pcm_seconds": 149.54417487498722,
+      "resident_vulkan_calls": 5
+    },
+    "events_sha256": "be29d09ad9ef279774c2260a9cdeb5e024bab9d8880de89559133a53b4957f7a",
+    "server_log_sha256": "b49cec670dbced133a41a135d8f170fd636bc774577c9dd6ff869332c1d00c55"
   }
 }

@@ -7757,5 +7757,321 @@
       "auto_http_vulkan_audio_and_speech_projections": 3546,
       "result_sha256": "874fdfeeb9b77b7216aa5b5ecad45c951247906748b5393646d72339c1e90f28"
     }
+  },
+  "m3_q8_0_f16_kv_image_probe": {
+    "date": "2026-12-03",
+    "host": "Apple M3 Max, MoltenVK 1.4.2",
+    "profile": "release-fast, vulkan,parity-trace",
+    "cli_source": "1195bd0b7cdca938f42757e9337420368aa7a219",
+    "server_source": "767a312372847585d053bdedd6f044d566df1e78",
+    "binary_sha256": {
+      "rust-model-inference": "5e6593723b8c72b446210c015a4c1058ec8bd4579398a747b9ede73231f4672b",
+      "rust-model-server": "28801a5ca661c044110a03fc75e6144475ea5288598c1d9420ff23bbb91d936f"
+    },
+    "http_batch_before_fix": {
+      "source": "2788558ea9a340d17ce32ec9b4276323d67bea46",
+      "binary_sha256": "fd7af15dd66e0df7327df85e1a070f8ea8bbf4a1cec6b1460f7303aabd001543",
+      "usage": {
+        "prompt_tokens": 19,
+        "completion_tokens": 3,
+        "total_tokens": 22
+      },
+      "response_sha256": "1e0bcb42eadc976311d1b15d58311596cfbced41981fb7580f2399f8b8b50204"
+    },
+    "request": {
+      "image_sha256": "68eb562430b8508f014985a342ffc9f43e30a0f13577658c86260df838785d6c",
+      "vision_gguf_sha256": "38c73644e80b490e5d2ab1669cb0202d97f570f14f9bd8d70166145f411400a0",
+      "thinker_gguf_sha256": "737ca0a194dc842c3a917caa47591953735b98640a8aad56fcac1b12bc156b09",
+      "prompt": "Describe this image in one short sentence.",
+      "kv": "F16",
+      "threads": 4,
+      "max_context": 256,
+      "prefill_batch_size": 64,
+      "temperature": 0,
+      "max_tokens": 3,
+      "grid_thw": [
+        [
+          1,
+          16,
+          16
+        ]
+      ],
+      "projected_shape": [
+        64,
+        5120
+      ]
+    },
+    "cpu_independent_reference": {
+      "prompt_ids": [
+        151644,
+        872,
+        198,
+        151652,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151653,
+        74785,
+        419,
+        2168,
+        304,
+        825,
+        2805,
+        11652,
+        13,
+        151645,
+        198,
+        151644,
+        77091,
+        198
+      ],
+      "greedy_ids": [
+        785,
+        2168,
+        374
+      ],
+      "vision_worst_rrmse": 4.700541081917893e-05,
+      "thinker_rrmse": [
+        0.0001667001731575786,
+        0.0003455509836686923,
+        0.00023396240675270578
+      ],
+      "thinker_min_cosine": 0.9999999641037608,
+      "thinker_forward_seconds": 111.91484845802188,
+      "vision_reference_seconds": 0.4480877500027418,
+      "rust_vision_seconds": 20.759,
+      "trace_sha256": "d548f018c4ecf4e125608553fad161d1bbec7c5857d1bff1586a98e8ae692d58",
+      "vision_result_sha256": "657ccb990bdd38279b77e2568617736bd7216c017d7106e29789c6acdcd407d5",
+      "thinker_result_sha256": "a82fe61500b986fe2c47978de376262e6933ac68001c457de52ba868649dc813",
+      "text": "The image is"
+    },
+    "strict_vulkan_vision": {
+      "checks": 32,
+      "worst_rrmse": 4.430161364691149e-05,
+      "minimum_cosine": 0.9999999990359622,
+      "first_cpu_difference": "blocks.0",
+      "first_cpu_difference_rrmse": 1.2636516096859563e-07,
+      "projected_rrmse_vs_cpu": 8.664076601929234e-06,
+      "rust_stock_vision_seconds": 3.125,
+      "trace_sha256": "eaecf935b98b7748bb488a36cb13693508521382e350854cfc6ebad562a0e913",
+      "result_sha256": "f0d2e4cc5f6b5a306d0cf64ebcc92b6480b71b3f90bea7b8c84cd822cc03afbe"
+    },
+    "strict_vulkan_decoder_probe": {
+      "scope": "Stock RMI_MODEL_CONTRACT; same embedded input CPU reference; stopped after 3 successful incremental checks",
+      "prefill_rows": [
+        64,
+        18
+      ],
+      "greedy_agreement_steps": 3,
+      "relative_l2_gate": 0.05,
+      "logits_relative_l2": [
+        0.0002663623,
+        0.0001939514,
+        0.0001110007,
+        9.606065e-05
+      ],
+      "kv_relative_l2": [
+        0.0007137798,
+        0.0002995132,
+        0.0002704093,
+        0.0002937914
+      ],
+      "log_sha256": "ede6033ca5fb94cba41f514ff5d5bc6473c0ed64e9cccb7d4422348dd6a6a944"
+    },
+    "strict_vulkan_entrypoints": {
+      "text": "The image is",
+      "http_context_rejection": 400,
+      "http_context_output_budget": 175,
+      "http_context_error": "request needs 257 tokens, exceeds context limit 256",
+      "http_batch_usage": {
+        "prompt_tokens": 82,
+        "completion_tokens": 3,
+        "total_tokens": 85
+      },
+      "http_sse_usage": {
+        "prompt_tokens": 82,
+        "completion_tokens": 3,
+        "total_tokens": 85
+      },
+      "http_anthropic_count_tokens": 82,
+      "http_jev": {
+        "single": {
+          "choice": "A",
+          "probabilities": {
+            "A": 0.9999728202819824,
+            "B": 2.7180196411791258e-05
+          },
+          "cli_http_max_abs": 0.0,
+          "pass": true
+        },
+        "block_choice": {
+          "choice": "A",
+          "probabilities": {
+            "A": 0.9999723434448242,
+            "B": 2.7705271349987015e-05
+          },
+          "cli_http_max_abs": 0.0,
+          "pass": true
+        },
+        "multi_select": {
+          "choice": "A",
+          "probabilities": {
+            "A": 0.9999723434448242,
+            "B": 2.7705271349987015e-05
+          },
+          "cli_http_max_abs": null,
+          "pass": true
+        }
+      },
+      "wall_seconds": {
+        "http_context_limit": 0.06001745897810906,
+        "http_count_tokens": 0.0016383749898523092,
+        "http_batch": 163.67995187500492,
+        "http_sse": 129.7359834589879,
+        "http_single": 153.26040441700025,
+        "http_block_choice": 143.17240520799533,
+        "http_multi_select": 160.81899195798906
+      },
+      "stock_cli_wall_seconds": 214.13,
+      "resident_cli_calls": 4,
+      "resident_http_calls": 17,
+      "result_sha256": "f10cebd32e6333d6cccd2c25b8d677e2f471652724c53586f302c2bb6498ce3a",
+      "server_log_sha256": "a67a2d15467fa4694499b6a2dc77b2456b193dc30ae996c017e46be19a6c931c"
+    },
+    "strict_vulkan_cli_jev": {
+      "cli_source": "767a312372847585d053bdedd6f044d566df1e78",
+      "cli_binary_sha256": "e59b7cbb3495f8bd534be0581186e9dffd69e22ac4ace65a7f5b23fc24dbe84c",
+      "probability_max_abs_gate": 1e-07,
+      "results": {
+        "single": {
+          "choice": "A",
+          "probabilities": {
+            "A": 0.9999728202819824,
+            "B": 2.7180196411791258e-05
+          },
+          "max_abs": 0.0,
+          "device_calls": 3,
+          "wall_seconds": 213.75847025000257
+        },
+        "block_choice": {
+          "choice": "A",
+          "probabilities": {
+            "A": 0.9999723434448242,
+            "B": 2.7705271349987015e-05
+          },
+          "max_abs": 0.0,
+          "device_calls": 3,
+          "wall_seconds": 219.37378554200404
+        }
+      },
+      "result_sha256": "7943de64e9535ea8c3ecc463b18191988a9bd2e29e1c21c1de9b908e56ed2e4e"
+    },
+    "merged_strict_vulkan_f32_kv_rejection": {
+      "source": "c74f13720d418e4f2f4fe677d348bb0cf653850e",
+      "commands": {
+        "rust-model-inference": {
+          "exit_code": 1,
+          "error": "Inference error: Qwen3 Vulkan currently requires F16 KV"
+        },
+        "rust-model-server": {
+          "exit_code": 1,
+          "error": "Failed to build model backend: Qwen3 Vulkan currently requires F16 KV"
+        }
+      }
+    },
+    "merged_default_auto_entrypoints": {
+      "source": "c74f13720d418e4f2f4fe677d348bb0cf653850e",
+      "binary_sha256": {
+        "rust-model-inference": "cd18ffefc4eb615a555c3ac189a0645be414c9d39a326cfa343a933f50ec8bf9",
+        "rust-model-server": "c533e6411457046497828e373edb053867040d2168550d1b0e9c31f8ae0d3c7c"
+      },
+      "text": "The image is",
+      "http_usage": {
+        "prompt_tokens": 82,
+        "completion_tokens": 3,
+        "total_tokens": 85
+      },
+      "context_rejection": 400,
+      "count_tokens": 82,
+      "backend_calls": {
+        "stock-cli.log": {
+          "host_linear/Cpu": 1024,
+          "decoder/Cpu": 4
+        },
+        "server.log": {
+          "host_linear/Cpu": 2048,
+          "decoder/Cpu": 8
+        }
+      },
+      "cli_wall_seconds": 96.75,
+      "http_wall_seconds": {
+        "http_context_limit": 0.007604666985571384,
+        "http_count_tokens": 0.0008331249991897494,
+        "http_batch": 82.18872733399621,
+        "http_sse": 81.01945199997863
+      },
+      "result_sha256": "323256581477e2ff0e9c481ff4bb7641604b3e0eca2efc5691b93be8f2facbe0"
+    }
   }
 }
