@@ -153,8 +153,17 @@ jobs:
             cargo check --locked --features vulkan --target aarch64-unknown-linux-gnu --lib
       - name: Run the aarch64 NEON tests under QEMU
         run: |
-          RUSTFLAGS="-C target-cpu=neoverse-n1 -C target-feature=-dotprod,+fhm" \
-            cargo test --locked --target aarch64-unknown-linux-gnu --lib --no-run --message-format=json > target/aarch64-test-build.jsonl
+          # `--message-format=json` puts the diagnostics in the file, so a failed
+          # build has to print them itself. Otherwise the job says "1 previous
+          # error" and shows nothing at all.
+          # The link has to go through the cross gcc: the host `cc` hands the
+          # aarch64 objects to an x86 linker, which cannot place them.
+          if ! CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+            RUSTFLAGS="-C target-cpu=neoverse-n1 -C target-feature=-dotprod,+fhm" \
+            cargo test --locked --target aarch64-unknown-linux-gnu --lib --no-run --message-format=json > target/aarch64-test-build.jsonl; then
+            jq -r 'select(.message?.level == "error") | .message.rendered' target/aarch64-test-build.jsonl || true
+            exit 1
+          fi
           test_bin=$(python3 -c 'import json; print(next(r["executable"] for line in open("target/aarch64-test-build.jsonl") if (r := json.loads(line)).get("executable") and r["target"]["kind"] == ["lib"]))')
           RMI_REQUIRE_DOTPROD=1 qemu-aarch64 -L /usr/aarch64-linux-gnu -cpu max "$test_bin" ops::quant::neon_parity --test-threads=1
           RMI_REQUIRE_DOTPROD=1 qemu-aarch64 -L /usr/aarch64-linux-gnu -cpu max "$test_bin" ops::quant::iq_tables --test-threads=1

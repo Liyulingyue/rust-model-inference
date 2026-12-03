@@ -190,10 +190,6 @@ class Inkling2DSparkConverterTest(unittest.TestCase):
             # vocabulary (a reduced draft vocab).
             self.assertNotIn("d2t", names)
 
-            # The draft carries no `d2t`: it drafts with the *target's* output
-            # head, so the markov head adds to the target's padded logits.
-            self.assertNotIn("d2t", names)
-
             # ggml stores the dims reversed: (in, out) for a projection.
             _type, dims, _length = written["blk.0.attn_q.weight"]
             self.assertEqual(list(dims), [HIDDEN, HEADS * HEAD_DIM])
