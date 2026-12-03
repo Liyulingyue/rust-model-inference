@@ -735,6 +735,16 @@
       "host_attention_calls": 34,
       "cumulative_submissions": 0
     },
+    "rust_cpu_http_edit": {
+      "host_threads": 12,
+      "conditioning_s": 273.054,
+      "denoise_s": 2840.899,
+      "decode_s": 33.124,
+      "request_s": 3147.284,
+      "wall_s": 3148.931,
+      "host_attention_calls": 34,
+      "cumulative_submissions": 0
+    },
     "official_f32_cpu_shared_condition": {
       "torch": "2.9.1",
       "host_threads": 2,

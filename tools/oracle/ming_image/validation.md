@@ -790,9 +790,13 @@ Explicit CPU HTTP generation on the same Mac pack returned 200 in
 submissions. The PNG SHA-256 was
 `6150f7bec2dd9ca23a5d13fb6ba9f035b276715abe377ac2e807eb8822dd5298`.
 Against the same-pack Auto CLI PNG, MAE was `0.000260115` and the maximum
-channel difference was one byte. Including this Mac Q5_K result, the
-runtime matrix reached 72 of 132 combinations. The Linux Q5_K pack's
-previous evidence remains tied to its original hash.
+channel difference was one byte. CPU HTTP editing returned 200 in
+3,147.284 seconds with the same CPU attention calls and submission count.
+Its PNG had SHA-256
+`fe21db8870a5dc95881b37f8ea59da70c935539b92d950ffd1d8b438c42e9d4e`
+and passed against the Mac Auto CLI edit at MAE `0.00479245`, with a maximum
+channel difference of one byte. Q5_K completed all 12 runtime combinations
+across the two verified exports. The runtime matrix reached 73 of 132.
 
 ## macOS checkpoint and component checks
 
@@ -1063,7 +1067,7 @@ passing shared-conditioning generation comparison against the reference.
 | Q4_0 GGUF | Implemented / not run | Implemented / not run | CLI generation passed all 45 same-pack checks with common conditioning. CLI edit and HTTP pending. |
 | Q4_1 GGUF | Implemented / not run | Implemented / not run | CLI generation passed all 45 same-pack checks with common conditioning. CLI edit and HTTP pending. |
 | Q4_K GGUF | Implemented / not run | HTTP generation ran on RADV and passed the comparison against strict CLI. CLI and HTTP editing pending. | CLI generation and all 45 same-pack diffusion and image checks passed with common conditioning. Chained Bailing replay exceeded the text gate. CLI edit and HTTP pending. |
-| Q5_K GGUF | Linux CLI generation and editing passed the PNG comparisons against strict Vulkan. Mac CPU HTTP generation passed with the independently verified Mac pack. CPU HTTP edit pending. | CLI and HTTP generation and editing ran on RADV with matching PNGs for each capability. Both tasks passed the PNG comparisons against strict Vulkan. The Mac pack also completed both CLI tasks on MoltenVK. | CLI and HTTP generation and editing ran on RADV with matching PNGs for each capability. CLI generation passed all 45 same-pack checks with common conditioning. |
+| Q5_K GGUF | Linux CLI generation and editing passed the PNG comparisons against strict Vulkan. Both CPU HTTP routes returned 200 with the Mac pack and passed against its Auto CLI PNGs. | CLI and HTTP generation and editing ran on RADV with matching PNGs for each capability. Both tasks passed the PNG comparisons against strict Vulkan. The Mac pack also completed both CLI tasks on MoltenVK. | CLI and HTTP generation and editing ran on RADV with matching PNGs for each capability. CLI generation passed all 45 same-pack checks with common conditioning. |
 | Q6_K GGUF | CLI generation and editing completed on CPU and passed the PNG comparisons against strict Vulkan. Both HTTP requests returned 200 on the Mac. | CLI and HTTP generation and editing ran on RADV with matching PNGs for each capability. Both tasks passed the PNG comparisons against strict Vulkan. | CLI and HTTP generation and editing ran on RADV with matching PNGs for each capability. CLI generation passed all 45 same-pack checks with common conditioning. |
 
 The GGUF converter passed unit checks for all formats and produced the real
