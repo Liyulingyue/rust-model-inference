@@ -965,5 +965,9 @@ Each temporary Thinker GGUF is converted from the pinned local ModelScope shards
 | Q4_1 | `1.49e-5` | `1.51e-5` | `1.51e-5` |
 | Q4_K | `1.23e-5` | `1.22e-5` | `1.22e-5` |
 | Q6_K | `7.79e-6` | `7.37e-6` | `7.37e-6` |
+| F16 | `1.79e-3` | — | — |
+| BF16 | `2.15e-5` | — | — |
 
 For each measured format, all 707 tensors meet the sampled export gate. Each tested policy passes all eight logits and greedy comparisons at all three text entrypoints under its existing format gates. Single JEV chooses A and agrees exactly within each policy across CLI and HTTP. The maximum CPU-to-device JEV probability differences for Q4_1, Q4_K and Q6_K are `9.02e-10`, `6.98e-10` and zero at the `1e-7` limit. These replay results use weight-only activations. Earlier runtime-QDQ failures are retained in the historical results. [Per-format receipts](sequential-weight-results.json)
+
+F16 and BF16 pass the logit gates of `0.005` rRMSE and `0.99998` cosine on CPU. Each export occupies 61.04 GiB, above the 51.84 GiB budget reported by MoltenVK. A full F32 export is projected at 122.07 GiB. The volume had about 88 GiB available at the follow-up disk check after cleanup.

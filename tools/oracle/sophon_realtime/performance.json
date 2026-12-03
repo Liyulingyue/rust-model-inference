@@ -33,6 +33,18 @@
           "vulkan": 95.94095920800464
         },
         "reference_forward_seconds": 84.6917259170441
+      },
+      "f16": {
+        "cli_seconds_including_load": {
+          "cpu": 780.5185096249916
+        },
+        "reference_forward_seconds": 179.89088841696503
+      },
+      "bf16": {
+        "cli_seconds_including_load": {
+          "cpu": 888.0239725420251
+        },
+        "reference_forward_seconds": 245.50872845796403
       }
     }
   },

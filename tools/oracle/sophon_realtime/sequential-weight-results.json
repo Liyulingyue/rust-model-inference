@@ -25,6 +25,258 @@
     }
   },
   "formats": {
+    "bf16": {
+      "precision": "bf16",
+      "weight_file": "thinker-BF16.gguf",
+      "source_commit": "c8cad2f126ac12f2e46631f21794cbc62933297c",
+      "modelscope_revision": "990d6a74bbf15c1765a6f7736fa839f423fd5b59",
+      "export": {
+        "status": "PASS",
+        "component": "thinker",
+        "format": "bf16",
+        "tensors": 707,
+        "sampled_elements": 12110848,
+        "max_abs": 0.0009765625,
+        "rmse": 3.078151681671561e-05,
+        "relative_rmse": 0.00012656349290856786,
+        "relative_rmse_budget": 0.005,
+        "tensor_relative_rmse_budget": 0.005,
+        "max_tensor_relative_rmse": 0.002010429399611473,
+        "cosine": 0.9999999919908427,
+        "bytes": 65543003264,
+        "source_revision": "990d6a74bbf15c1765a6f7736fa839f423fd5b59",
+        "reference": "safetensors.safe_open PyTorch F32 dequantization; independent gguf.quants payload decoding",
+        "scope": "full vectors and first/middle/last matrix rows; export degradation only",
+        "sha256": "3ea79a320ec315ac0fbef4225ba7bfc9cee1a6a75dc7320f9c852fc07bbb57c7",
+        "hash_seconds": 45.71163712500129
+      },
+      "reference": {
+        "sha256": "ec13ac9ba2b2648d4049a72af7e7178c73e58fe0439fdb2e055144b99a4e9af6",
+        "forward_seconds": 245.50872845796403,
+        "execution": "full-prefix",
+        "transformers": "4.57.6",
+        "torch": "2.9.1",
+        "gguf_tensor_types": {
+          "BF16": 450,
+          "F32": 257
+        },
+        "prompt_ids": [
+          151644,
+          872,
+          198,
+          108386,
+          37945,
+          98237,
+          99534,
+          100157,
+          99283,
+          1773,
+          151645,
+          198,
+          151644,
+          77091,
+          198
+        ],
+        "greedy_ids": [
+          108386,
+          3837,
+          104198,
+          99473,
+          44729,
+          3837,
+          15469,
+          111895
+        ],
+        "gates": {
+          "maximum_relative_rmse": 0.005,
+          "minimum_cosine": 0.99998
+        }
+      },
+      "runtime": {
+        "cpu": {
+          "tier_override": null,
+          "text": "你好，我是智子，AI降临",
+          "usage": {
+            "prompt_tokens": 15,
+            "completion_tokens": 8,
+            "total_tokens": 23
+          },
+          "cli_seconds_including_load": 888.0239725420251,
+          "cli_peak_rss_bytes": 43714428928,
+          "batch_seconds": 919.8747522499762,
+          "sse_seconds": 911.1600427500089,
+          "numerical": {
+            "cli": {
+              "prediction_rows": 8,
+              "worst_relative_rmse": 2.148217173562942e-05,
+              "minimum_cosine": 0.9999999997698518,
+              "trace_sha256": "a741c150547e426a25bb3b5651b212bdf92e4f3a8872bcc5cc51b6d17429c354"
+            },
+            "batch": {
+              "prediction_rows": 8,
+              "worst_relative_rmse": 2.148217173562942e-05,
+              "minimum_cosine": 0.9999999997698518,
+              "trace_sha256": "361396d8aadba4f70f2427bc967b586ab1071fa964dc7c8dbec152be26671f3b"
+            },
+            "sse": {
+              "prediction_rows": 8,
+              "worst_relative_rmse": 2.148217173562942e-05,
+              "minimum_cosine": 0.9999999997698518,
+              "trace_sha256": "bebf362f1e0a4a3440d0c162729b85784e197985c5f887feb7c0ffc8a1ef4fe5"
+            }
+          },
+          "cli_backend": {
+            "resident_decoder_rows": [],
+            "submissions": [],
+            "cpu_decoder_calls": 8
+          },
+          "http_backend": {
+            "resident_decoder_rows": [],
+            "submissions": [],
+            "cpu_decoder_calls": 18
+          },
+          "jev": {
+            "choice": "A",
+            "probabilities": {
+              "A": 0.9996848106384277,
+              "B": 0.00031521054916083813
+            },
+            "cli_http_max_abs": 0.0
+          }
+        }
+      },
+      "cross_policy_jev_max_abs_vs_cpu": {},
+      "cleanup": {
+        "removed_validation_export": true,
+        "disk_available_after": 127619682304
+      }
+    },
+    "f16": {
+      "precision": "f16",
+      "weight_file": "thinker-F16.gguf",
+      "source_commit": "c8cad2f126ac12f2e46631f21794cbc62933297c",
+      "modelscope_revision": "990d6a74bbf15c1765a6f7736fa839f423fd5b59",
+      "export": {
+        "status": "PASS",
+        "component": "thinker",
+        "format": "f16",
+        "tensors": 707,
+        "sampled_elements": 12110848,
+        "max_abs": 6.103515625e-05,
+        "rmse": 3.272071886747723e-06,
+        "relative_rmse": 1.3453685518506775e-05,
+        "relative_rmse_budget": 0.0005,
+        "tensor_relative_rmse_budget": 0.0005,
+        "max_tensor_relative_rmse": 0.0002719589015517794,
+        "cosine": 0.9999999999094988,
+        "bytes": 65543003264,
+        "source_revision": "990d6a74bbf15c1765a6f7736fa839f423fd5b59",
+        "reference": "safetensors.safe_open PyTorch F32 dequantization; independent gguf.quants payload decoding",
+        "scope": "full vectors and first/middle/last matrix rows; export degradation only",
+        "sha256": "76809cff1da05f0fbab12fe69d9898214855fa03fb6b39162909f92fffa3a0fa",
+        "hash_seconds": 37.36265495902626
+      },
+      "reference": {
+        "sha256": "06f7ff1b006e9bb044bc1fd338b3d9c117bfc39dfca40e6a7930c7d497a5c049",
+        "forward_seconds": 179.89088841696503,
+        "execution": "full-prefix",
+        "transformers": "4.57.6",
+        "torch": "2.9.1",
+        "gguf_tensor_types": {
+          "F16": 450,
+          "F32": 257
+        },
+        "prompt_ids": [
+          151644,
+          872,
+          198,
+          108386,
+          37945,
+          98237,
+          99534,
+          100157,
+          99283,
+          1773,
+          151645,
+          198,
+          151644,
+          77091,
+          198
+        ],
+        "greedy_ids": [
+          108386,
+          3837,
+          104198,
+          99473,
+          44729,
+          3837,
+          15469,
+          111895
+        ],
+        "gates": {
+          "maximum_relative_rmse": 0.005,
+          "minimum_cosine": 0.99998
+        }
+      },
+      "runtime": {
+        "cpu": {
+          "tier_override": null,
+          "text": "你好，我是智子，AI降临",
+          "usage": {
+            "prompt_tokens": 15,
+            "completion_tokens": 8,
+            "total_tokens": 23
+          },
+          "cli_seconds_including_load": 780.5185096249916,
+          "cli_peak_rss_bytes": 46098333696,
+          "batch_seconds": 773.1857182499953,
+          "sse_seconds": 796.9675397499814,
+          "numerical": {
+            "cli": {
+              "prediction_rows": 8,
+              "worst_relative_rmse": 0.0017925316627732378,
+              "minimum_cosine": 0.9999984594523449,
+              "trace_sha256": "78a87a50caff35c7d6743defc827d71ac3830f65ee83487cb674b824d6f98d1a"
+            },
+            "batch": {
+              "prediction_rows": 8,
+              "worst_relative_rmse": 0.0017925316627732378,
+              "minimum_cosine": 0.9999984594523449,
+              "trace_sha256": "e7f163074039c5a2dfb21ee15a75ae81cdbaa5421c81f23639910c4ef08e786d"
+            },
+            "sse": {
+              "prediction_rows": 8,
+              "worst_relative_rmse": 0.0017925316627732378,
+              "minimum_cosine": 0.9999984594523449,
+              "trace_sha256": "02448f952edf3a69ebd1fd19c1844432c23191c82ef0b0772ea909fd6aa1d2e8"
+            }
+          },
+          "cli_backend": {
+            "resident_decoder_rows": [],
+            "submissions": [],
+            "cpu_decoder_calls": 8
+          },
+          "http_backend": {
+            "resident_decoder_rows": [],
+            "submissions": [],
+            "cpu_decoder_calls": 18
+          },
+          "jev": {
+            "choice": "A",
+            "probabilities": {
+              "A": 0.9996812343597412,
+              "B": 0.00031873161788098514
+            },
+            "cli_http_max_abs": 0.0
+          }
+        }
+      },
+      "cross_policy_jev_max_abs_vs_cpu": {},
+      "cleanup": {
+        "removed_validation_export": true,
+        "disk_available_after": 122597720064
+      }
+    },
     "q4_1": {
       "precision": "q4_1",
       "weight_file": "thinker-Q4_1.gguf",
