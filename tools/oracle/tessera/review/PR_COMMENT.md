@@ -2,18 +2,20 @@
 
 ---
 
-## 先给解法：与 main 的冲突我已经解好了（可 fast-forward）
+## 状态：冲突已解完，PR 现在是 clean
 
-main 已经前进 21 个提交，PR 与 main 冲突 **16 个文件**。我把合并做完并逐个解决了冲突，
-提交在 `Liyulingyue/rust-model-inference` 的 `codex/tessera-merge-main`（`7ca316a9`），
-它的第一父提交就是你的分支头 `acecd592`，所以你可以直接快进：
+main 前进 21 个提交后本 PR 与 main 冲突 **16 个文件**，我已逐个解完并走 PR 合进你的分支：
 
-```sh
-git fetch https://github.com/Liyulingyue/rust-model-inference codex/tessera-merge-main
-git merge --ff-only FETCH_HEAD
-```
+| PR | 内容 | 提交 |
+| --- | --- | --- |
+| #15 | `--preview-dir` 的预检与语义文档 | `a4756e73`（squash 进 `acecd592`） |
+| #16 | 与 main 的 16 个冲突 | `7ca316a9` → 已合（`ba33dad7`） |
+| #17 | RNG 从 Z-Image 搬到 `core::rng` | `2289a26b` → 已合（`5a9820ea`） |
+| #18 | 恢复 `run_diffusion_cli` 的 trait 约束 | `610191a5` → 待合 |
 
-解法：
+`mergeable_state` 现在是 **clean**，CI 三项全绿。剩下要你动的只有下面 P1（量化档的 ISA 相关性）—— 那是测量和文档，代码解决不了。
+
+16 个冲突的解法：
 
 - 与 tessera 无关的 7 个文件直接取 main（`ci.yml`、`develop/TODO.md`、`text/multimodal.rs`、
   `qwen35/trunk/weights.rs`、`ops/kernel/mod.rs`、`vulkan/matmul_iq.rs`、`oracle/idol/README.md`）
@@ -25,10 +27,11 @@ git merge --ff-only FETCH_HEAD
   `docs/develop/AION.md`、`docs/develop/SENSENOVA_LOOP.md` 是 main 的 #296-#298 文档重组后
   遗留的旧位置副本，删掉（内容与 main 的新位置逐字相同）
 
-验证：`cargo check --all-targets` 零错误；`cargo fmt --check` 通过；库测试 **2035 passed / 17 failed**
-（main 基线 22 条 → 合并后**修好 7 条**，含 `vulkan::ops::tests::operator_indices_match_shader_modules`；
-**未引入任何新失败**，唯一差异的那条 gemma4 测试在纯 `origin/main` 上同样失败）；
-合并前后 tessera 的输出**逐位相同**（全档 256/256，F16 零误差）。
+累计验证：`cargo check --all-targets` 零错误、警告集合零新增、`cargo fmt --check` 通过；库测试
+**2035 passed / 17 failed**（main 基线 22 条 → 合并后**修好 7 条**，含
+`vulkan::ops::tests::operator_indices_match_shader_modules`；**未引入任何新失败**，唯一差异的那条
+gemma4 测试在纯 `origin/main` 上同样失败）；每一步改动前后 tessera 的输出**逐位相同**
+（全档 256/256，F16 零误差）。
 
 ---
 
@@ -36,16 +39,20 @@ git merge --ff-only FETCH_HEAD
 
 下面是必须处理的三项，外加一个我已经写好的修复。
 
-## P0 必做：与 main 冲突，现在合不进去
+## P0 ✅ 已解决：与 main 的冲突（PR #16 / #17 已合，#18 待合）
 
-GitHub 判定 `mergeable_state=dirty`。冲突只有两处，我的解法（已编译通过、1891 passed / 22 failed）：
+原先 GitHub 判定 `mergeable_state=dirty`。**现在已是 `clean`**，CI 三项全绿 —— 解法见上面的状态表与「我已经写好的修复」。
+
+当时的冲突点与我用的解法（留档）：
 
 | 位置 | 冲突 | 解法 |
 |---|---|---|
 | `src/main.rs` 的 USAGE | 双方各加一段 | 两边都保留（Idol + Tessera） |
 | `src/vulkan/ops.rs` 3917 行附近注释 | 双方各改一句 | 取「recorders and runtimes」，两边都准确 |
 
-合完实测与 `origin/main` 逐名对比：**本 PR 引入的回归 = 0** ✓
+（main 继续前进后冲突从 2 处变成 16 个文件，完整解法见上面的状态表。）
+
+合完实测与 `origin/main` 逐名对比：**本 PR 引入的回归 = 0**，反而修好 main 的 7 条 ✓
 
 ## P1 必改：量化档的误差依赖宿主 ISA，而文档只有 M3 Max 一台机器
 
@@ -107,23 +114,51 @@ Missing key(s) in state_dict: text_model.embeddings.position_embedding.weight, .
 
 ## 我已经写好的修复（可直接取用）
 
-审阅 `--preview-dir` 时查出三处问题，已写成一个提交：
+一共四个提交：前三个已经在你分支上（#15 / #16 / #17），第四个待合（#18）：
+
+### ① `--preview-dir` 的存在性预检与语义文档（`a4756e73`）
+
+审阅 `--preview-dir` 时查出三处问题：
 
 1. **预览文件没有存在性预检**：预览名由 `--out` 决定，同一预览目录重跑时在采样第 0 步的回调里才失败，还报底层 errno `Publish output to …: File exists (os error 17)`；而最终输出是**加载模型之前**预检、报 `Output already exists`。现在写出前做同样的检查、同样措辞，并在加载模型之前预检「采样器必定会写」的那几步 → 重跑从「加载模型 + 采样一步后失败」变成 **7 ms 内失败**。
    （不能简单地检查所有候选路径：采样器会在所有像素提交后跳过该解码步，实测 4 步 + 1 polish + 含 2 个待生成像素的画布只写出 3 张预览，全查会误报。为此在模型层加了 `has_masked_pixels` 判定。）
 2. **`--preview-dir` 语义没写进用户可见文档**：预览是每步每像素的 argmax 颜色，终图是按置信度逐步提交的采样颜色，两者不一定相同；`--overwrite` 也没被记录。usage / oracle README / SUPPORTED_MODELS 三处补齐。
 3. `--overwrite` 的可用性按模型分派路径而异（tessera 接受、PiVo 报 `requires --dreamx`）—— 仓库层面问题，我没夹带进这个 PR。
 
-取用方式（在**合完 main** 之后）：
+### ② 与 main 的 16 个冲突（`7ca316a9`，PR #16）
+
+main 前进 21 个提交后 PR 与 main 冲突 16 个文件，逐个解完：与 tessera 无关的 7 个直接取 main；tessera 碰过的 9 个在 main 之上重放 tessera 的改动（`src/app/diffusion.rs` 两边都保留、`src/main.rs` 取 main 的 USAGE 段落并追加 tessera 段、`src/vulkan/ops.rs` 取 main 的着色器索引表 —— tessera PR 从没动过那张表）。另外清掉两处合并副产物：`server/api/tools.rs` 里重复的 aion 测试、`docs/develop/{AION,SENSENOVA_LOOP}.md`（main 的 #296-#298 文档重组遗留的旧位置副本，内容与 main 的新位置逐字相同）。
+
+### ③ 把 RNG 从 Z-Image 模型搬到共享层（`2289a26b`，PR #17）
+
+`TorchMt19937` 原本住在 `src/models/diffusion/z_image/dit.rs`，于是全仓库十来个模型都从「另一个模型」import 它 —— tessera PR 为了用 RNG 还得改 Z-Image 的模型文件（+9 行），PR 边界很别扭。搬到 `src/core/rng.rs`（`core` 是共享基础设施层），实现逐字搬运、测试一起搬，并补上两处：
+
+- **契约写进注释**：抽样的宽度是契约的一部分 —— f32 抽 1 个 32 位字、f64 抽 2 个（`random64`），与 ATen 的 `uniform_real_distribution` 一致。参考轨迹是同一条流，换一种宽度会让后面每一次抽样都错位。
+- **内部统一走封装**：`normal_double` 与 `fill_normal_impl` 原先直接调 `Self::uniform_fXX(self.rand_uXX())`，与 `sample_uniform_fXX` 并存，容易让人误以为有区别；现在统一（逐位等价）。
+
+没有扩公开 API（`pub(crate) mod rng;`），ATen 一致的 24-bit / 53-bit 掩码转换仍锁在 RNG 拥有者内部。
+
+### ④ 恢复 `run_diffusion_cli` 的 trait 约束（`610191a5`，PR #18）
+
+这个 PR 把 main 的 trait 版 dispatcher 换成了闭包版（tessera 需要单 GGUF、批量、逐步预览、RGBA，trait 的「三份源 → 一张 RGB」表达不了）。解冲突时我让闭包版覆盖了 main 的版本，于是：
+
+- `run_diffusion_cli<P>` 的 `P` **失去了 `DiffusionPipeline` 约束** → 契约从「类型系统强制」退化成「调用点自觉」，而 main 的 trait 文档明确把它写成设计意图；
+- Z-Image / ERNIE 两个调用点被迫手写 trait 调用（各重复 6 行样板）；
+- 该函数从 `pub` 变成私有。
+
+现在改成两层：**`pub fn run_diffusion_cli<P: DiffusionPipeline>` 恢复 main 的签名一字不动**（契约重新由类型系统强制，两个调用点回到 `run_diffusion_cli::<X>(…)` 一行写法），**闭包版下沉为私有的 `run_diffusion_cli_with`** 供 tessera 使用。实现仍然只有一份。
+
+取用方式（都在 `Liyulingyue/rust-model-inference` 的 `codex/tessera-merge-main` 上，也可以按单个提交 cherry-pick）：
 
 ```sh
-git fetch gouzil codex/tessera-preview-fix
-git cherry-pick a4756e73
+git fetch https://github.com/Liyulingyue/rust-model-inference codex/tessera-merge-main
+git cherry-pick a4756e73   # ① --preview-dir
+git cherry-pick 7ca316a9   # ② 16 个冲突（合并提交，需要 ff）
+git cherry-pick 2289a26b   # ③ RNG 搬家
+git cherry-pick 610191a5   # ④ dispatcher 分层
 ```
 
-或者直接在 GitHub 上开 PR：base `codex/tessera-small` ← head `codex/tessera-preview-fix`（diff 只有 5 个文件）。
-
-验证：1891 passed / 22 failed，失败名单与 `origin/main` 逐名一致（**本次改动引入的回归 = 0**）；F16 设备档仍与你的参考 256/256 逐像素相同。
+累计验证：`cargo check --all-targets` 零错误、警告集合零新增、`cargo fmt --check` 通过、库测试 **2035 passed / 17 failed**（与 `origin/main` 逐名对比：**修好 main 的 7 条**，含 `vulkan::ops::tests::operator_indices_match_shader_modules`；**未引入任何新失败** —— 唯一差异的那条 gemma4 测试在纯 `origin/main` 上同样失败）；tessera 九档 × 两后端的输出在每一次改动前后**逐位相同**，F16 始终与你的参考 256/256。
 
 ## 我这边实测通过的部分（供你判断可信度）
 
