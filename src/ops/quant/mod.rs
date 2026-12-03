@@ -2318,7 +2318,8 @@ unsafe fn lanes_i32(v: std::arch::x86_64::__m256i) -> [i32; 8] {
 /// The sum is exact, so the order does not matter. It is written out rather
 /// than done with a shuffle chain: a shuffle chain is faster, but the plain
 /// read is the form whose result the bit-for-bit test against the shared
-/// order pins down, and the difference is a rounding of a few cycles.
+/// order pins down. The two forms differ in a few cycles of speed, not in
+/// the sum -- an integer sum has no rounding to lose.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn hsum_epi32_128(v: std::arch::x86_64::__m128i) -> i32 {
@@ -2331,6 +2332,10 @@ unsafe fn hsum_epi32_128(v: std::arch::x86_64::__m128i) -> i32 {
 }
 
 /// The sum of the eight i32 lanes of `v`.
+///
+/// Like [`hsum_epi32_128`], this reads the lanes out of the register instead
+/// of shuffling them down: the sum is exact, so a shuffle chain would give
+/// the same bits and only save the memory round trip.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn hsum_epi32_256(v: std::arch::x86_64::__m256i) -> i32 {
