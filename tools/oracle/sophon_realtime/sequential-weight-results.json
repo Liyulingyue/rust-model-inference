@@ -367,6 +367,692 @@
         "removed_validation_export": true,
         "disk_available_after": 94512943104
       }
+    },
+    "q4_k": {
+      "precision": "q4_k",
+      "weight_file": "thinker-Q4_K.gguf",
+      "source_commit": "c8cad2f126ac12f2e46631f21794cbc62933297c",
+      "modelscope_revision": "990d6a74bbf15c1765a6f7736fa839f423fd5b59",
+      "export": {
+        "status": "PASS",
+        "component": "thinker",
+        "format": "q4_k",
+        "tensors": 707,
+        "sampled_elements": 12110848,
+        "max_abs": 0.013370037078857422,
+        "rmse": 0.0014338258806396891,
+        "relative_rmse": 0.005895421358115684,
+        "relative_rmse_budget": 0.12,
+        "tensor_relative_rmse_budget": 0.12,
+        "max_tensor_relative_rmse": 0.0888487002911739,
+        "cosine": 0.99998262200752,
+        "bytes": 18448424064,
+        "source_revision": "990d6a74bbf15c1765a6f7736fa839f423fd5b59",
+        "reference": "safetensors.safe_open PyTorch F32 dequantization; independent gguf.quants payload decoding",
+        "scope": "full vectors and first/middle/last matrix rows; export degradation only",
+        "sha256": "0af317c6b64157561864e98eca692f0154b4f6450473349b89ddf8099f7440f5",
+        "hash_seconds": 9.029961333959363
+      },
+      "reference": {
+        "sha256": "1fc0722dcdca6df8782b315d1d003e0a29d8ee3c9a05c96e3325e874cd0f0299",
+        "forward_seconds": 68.41104587499285,
+        "execution": "full-prefix",
+        "transformers": "4.57.6",
+        "torch": "2.9.1",
+        "gguf_tensor_types": {
+          "F32": 257,
+          "Q4_K": 450
+        },
+        "prompt_ids": [
+          151644,
+          872,
+          198,
+          108386,
+          37945,
+          98237,
+          99534,
+          100157,
+          99283,
+          1773,
+          151645,
+          198,
+          151644,
+          77091,
+          198
+        ],
+        "greedy_ids": [
+          108386,
+          3837,
+          104198,
+          99473,
+          44729,
+          3837,
+          105205,
+          13072
+        ],
+        "gates": {
+          "maximum_relative_rmse": 0.03,
+          "minimum_cosine": 0.999
+        }
+      },
+      "runtime": {
+        "cpu": {
+          "tier_override": null,
+          "text": "你好，我是智子，英文名",
+          "usage": {
+            "prompt_tokens": 15,
+            "completion_tokens": 8,
+            "total_tokens": 23
+          },
+          "cli_seconds_including_load": 54.84188045799965,
+          "cli_peak_rss_bytes": 18078318592,
+          "batch_seconds": 59.01978308398975,
+          "sse_seconds": 80.11810183298076,
+          "numerical": {
+            "cli": {
+              "prediction_rows": 8,
+              "worst_relative_rmse": 1.2291156979408557e-05,
+              "minimum_cosine": 0.9999999999275117,
+              "trace_sha256": "2da152fac4e373e47555951275791ba98d5692f7e47a9a218ba8a28775d2a407"
+            },
+            "batch": {
+              "prediction_rows": 8,
+              "worst_relative_rmse": 1.2291156979408557e-05,
+              "minimum_cosine": 0.9999999999275117,
+              "trace_sha256": "7403f4bd4ebf547fd75866523f334541eaded6215587aff2c2b5ea5cc2611eef"
+            },
+            "sse": {
+              "prediction_rows": 8,
+              "worst_relative_rmse": 1.2291156979408557e-05,
+              "minimum_cosine": 0.9999999999275117,
+              "trace_sha256": "904da43d080bc6208ba101301b3d78e385229d9f5e1fc7f029d9ac1ff9f1ce17"
+            }
+          },
+          "cli_backend": {
+            "resident_decoder_rows": [],
+            "submissions": [],
+            "cpu_decoder_calls": 8
+          },
+          "http_backend": {
+            "resident_decoder_rows": [],
+            "submissions": [],
+            "cpu_decoder_calls": 18
+          },
+          "jev": {
+            "choice": "A",
+            "probabilities": {
+              "A": 0.9996364116668701,
+              "B": 0.00036361123784445226
+            },
+            "cli_http_max_abs": 0.0
+          }
+        },
+        "auto": {
+          "tier_override": "fast",
+          "text": "你好，我是智子，英文名",
+          "usage": {
+            "prompt_tokens": 15,
+            "completion_tokens": 8,
+            "total_tokens": 23
+          },
+          "cli_seconds_including_load": 26.613324542006012,
+          "cli_peak_rss_bytes": 36349460480,
+          "batch_seconds": 25.861788458016235,
+          "sse_seconds": 23.710314416966867,
+          "numerical": {
+            "cli": {
+              "prediction_rows": 8,
+              "worst_relative_rmse": 1.2189665185351245e-05,
+              "minimum_cosine": 0.9999999999287524,
+              "trace_sha256": "5597b8f95ccc08d4640085a1dbfc94fc6fcc84889e5158226458782e95c91440"
+            },
+            "batch": {
+              "prediction_rows": 8,
+              "worst_relative_rmse": 1.2189665185351245e-05,
+              "minimum_cosine": 0.9999999999287524,
+              "trace_sha256": "b23be51bfa1e57b8cefa8a4509fc99a25cbddbb07c0f2879ef906f32efa409ec"
+            },
+            "sse": {
+              "prediction_rows": 8,
+              "worst_relative_rmse": 1.2189665185351245e-05,
+              "minimum_cosine": 0.9999999999287524,
+              "trace_sha256": "ecf88cfff02ad0b4c2efd6eff09a0c5c57adb41fab5d193ab281238dee02aa6a"
+            }
+          },
+          "cli_backend": {
+            "resident_decoder_rows": [
+              15,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "submissions": [
+              14,
+              22,
+              30,
+              38,
+              46,
+              54,
+              62,
+              70
+            ],
+            "cpu_decoder_calls": 0
+          },
+          "http_backend": {
+            "resident_decoder_rows": [
+              15,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              15,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              64,
+              11
+            ],
+            "submissions": [
+              14,
+              22,
+              30,
+              38,
+              46,
+              54,
+              62,
+              70,
+              78,
+              86,
+              94,
+              102,
+              110,
+              118,
+              126,
+              134,
+              142,
+              150
+            ],
+            "cpu_decoder_calls": 0
+          },
+          "jev": {
+            "choice": "A",
+            "probabilities": {
+              "A": 0.9996364116668701,
+              "B": 0.0003636119363363832
+            },
+            "cli_http_max_abs": 0.0
+          }
+        },
+        "vulkan": {
+          "tier_override": "fast",
+          "text": "你好，我是智子，英文名",
+          "usage": {
+            "prompt_tokens": 15,
+            "completion_tokens": 8,
+            "total_tokens": 23
+          },
+          "cli_seconds_including_load": 31.54198645800352,
+          "cli_peak_rss_bytes": 24217387008,
+          "batch_seconds": 25.083506750001106,
+          "sse_seconds": 23.300881499948446,
+          "numerical": {
+            "cli": {
+              "prediction_rows": 8,
+              "worst_relative_rmse": 1.2189665185351245e-05,
+              "minimum_cosine": 0.9999999999287524,
+              "trace_sha256": "b8e6bb4b4bcc86d2c245e1b0a48db98491046fa2ed0903cf99aafc2f534be051"
+            },
+            "batch": {
+              "prediction_rows": 8,
+              "worst_relative_rmse": 1.2189665185351245e-05,
+              "minimum_cosine": 0.9999999999287524,
+              "trace_sha256": "8f686e79d08fc21e0e4ce66378f78dbb3f42cda01449931617fb07ec705b4d7d"
+            },
+            "sse": {
+              "prediction_rows": 8,
+              "worst_relative_rmse": 1.2189665185351245e-05,
+              "minimum_cosine": 0.9999999999287524,
+              "trace_sha256": "0388f092052a1fbc35cfc3a6ea3a2c6ca4786073a9eb335b58c7f966beed2002"
+            }
+          },
+          "cli_backend": {
+            "resident_decoder_rows": [
+              15,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "submissions": [
+              14,
+              22,
+              30,
+              38,
+              46,
+              54,
+              62,
+              70
+            ],
+            "cpu_decoder_calls": 0
+          },
+          "http_backend": {
+            "resident_decoder_rows": [
+              15,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              15,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              64,
+              11
+            ],
+            "submissions": [
+              14,
+              22,
+              30,
+              38,
+              46,
+              54,
+              62,
+              70,
+              78,
+              86,
+              94,
+              102,
+              110,
+              118,
+              126,
+              134,
+              142,
+              150
+            ],
+            "cpu_decoder_calls": 0
+          },
+          "jev": {
+            "choice": "A",
+            "probabilities": {
+              "A": 0.9996364116668701,
+              "B": 0.0003636119363363832
+            },
+            "cli_http_max_abs": 0.0
+          }
+        }
+      },
+      "cross_policy_jev_max_abs_vs_cpu": {
+        "auto": 6.984919309616089e-10,
+        "vulkan": 6.984919309616089e-10
+      },
+      "cleanup": {
+        "removed_validation_export": true,
+        "disk_available_after": 125408620544
+      }
+    },
+    "q6_k": {
+      "precision": "q6_k",
+      "weight_file": "thinker-Q6_K.gguf",
+      "source_commit": "c8cad2f126ac12f2e46631f21794cbc62933297c",
+      "modelscope_revision": "990d6a74bbf15c1765a6f7736fa839f423fd5b59",
+      "export": {
+        "status": "PASS",
+        "component": "thinker",
+        "format": "q6_k",
+        "tensors": 707,
+        "sampled_elements": 12110848,
+        "max_abs": 0.00496673583984375,
+        "rmse": 0.00034849618014244887,
+        "relative_rmse": 0.0014329018965098554,
+        "relative_rmse_budget": 0.04,
+        "tensor_relative_rmse_budget": 0.04,
+        "max_tensor_relative_rmse": 0.023999967729433892,
+        "cosine": 0.9999989733990056,
+        "bytes": 26894734464,
+        "source_revision": "990d6a74bbf15c1765a6f7736fa839f423fd5b59",
+        "reference": "safetensors.safe_open PyTorch F32 dequantization; independent gguf.quants payload decoding",
+        "scope": "full vectors and first/middle/last matrix rows; export degradation only",
+        "sha256": "8528cef05482e6ad5f2b7893d0615547f10abc4c61389d2d9334a7440e519627",
+        "hash_seconds": 16.566482583992183
+      },
+      "reference": {
+        "sha256": "e4138041518b9bb1122a944b34b6928c772f04f4b06548fe12e1676308581523",
+        "forward_seconds": 84.6917259170441,
+        "execution": "full-prefix",
+        "transformers": "4.57.6",
+        "torch": "2.9.1",
+        "gguf_tensor_types": {
+          "F32": 257,
+          "Q6_K": 450
+        },
+        "prompt_ids": [
+          151644,
+          872,
+          198,
+          108386,
+          37945,
+          98237,
+          99534,
+          100157,
+          99283,
+          1773,
+          151645,
+          198,
+          151644,
+          77091,
+          198
+        ],
+        "greedy_ids": [
+          108386,
+          3837,
+          104198,
+          99473,
+          44729,
+          3837,
+          15469,
+          111895
+        ],
+        "gates": {
+          "maximum_relative_rmse": 0.03,
+          "minimum_cosine": 0.999
+        }
+      },
+      "runtime": {
+        "cpu": {
+          "tier_override": null,
+          "text": "你好，我是智子，AI降临",
+          "usage": {
+            "prompt_tokens": 15,
+            "completion_tokens": 8,
+            "total_tokens": 23
+          },
+          "cli_seconds_including_load": 343.31969645805657,
+          "cli_peak_rss_bytes": 25929547776,
+          "batch_seconds": 281.62518049997743,
+          "sse_seconds": 120.58589666697662,
+          "numerical": {
+            "cli": {
+              "prediction_rows": 8,
+              "worst_relative_rmse": 7.792566172084593e-06,
+              "minimum_cosine": 0.9999999999696386,
+              "trace_sha256": "1880fe3e16247c782fb21fefd3348bde4cf2bb0960812c2ee66fc79437b3d4ab"
+            },
+            "batch": {
+              "prediction_rows": 8,
+              "worst_relative_rmse": 7.792566172084593e-06,
+              "minimum_cosine": 0.9999999999696386,
+              "trace_sha256": "41afc3ca4af2e163fe36305b1644508afea37caf240b516badf0bec481724cec"
+            },
+            "sse": {
+              "prediction_rows": 8,
+              "worst_relative_rmse": 7.792566172084593e-06,
+              "minimum_cosine": 0.9999999999696386,
+              "trace_sha256": "5449033fdfc4a56583eb6d386a573aad1d970fd6e32e99b1222bb0fa4f8fa531"
+            }
+          },
+          "cli_backend": {
+            "resident_decoder_rows": [],
+            "submissions": [],
+            "cpu_decoder_calls": 8
+          },
+          "http_backend": {
+            "resident_decoder_rows": [],
+            "submissions": [],
+            "cpu_decoder_calls": 18
+          },
+          "jev": {
+            "choice": "A",
+            "probabilities": {
+              "A": 0.9997114539146423,
+              "B": 0.000288465031189844
+            },
+            "cli_http_max_abs": 0.0
+          }
+        },
+        "auto": {
+          "tier_override": "fast",
+          "text": "你好，我是智子，AI降临",
+          "usage": {
+            "prompt_tokens": 15,
+            "completion_tokens": 8,
+            "total_tokens": 23
+          },
+          "cli_seconds_including_load": 77.73037370800739,
+          "cli_peak_rss_bytes": 39436582912,
+          "batch_seconds": 56.93406304100063,
+          "sse_seconds": 60.81975283299107,
+          "numerical": {
+            "cli": {
+              "prediction_rows": 8,
+              "worst_relative_rmse": 7.368402022866094e-06,
+              "minimum_cosine": 0.999999999972855,
+              "trace_sha256": "bf85f173f926f9fcb2b90c62b3f10e0cb8daf7c191a2dc2608889d4662b8385c"
+            },
+            "batch": {
+              "prediction_rows": 8,
+              "worst_relative_rmse": 7.368402022866094e-06,
+              "minimum_cosine": 0.999999999972855,
+              "trace_sha256": "733ffece2e8bcfbfbda36ae8f5336d53949ea3f0494f798bc970e272cdbdc6ac"
+            },
+            "sse": {
+              "prediction_rows": 8,
+              "worst_relative_rmse": 7.368402022866094e-06,
+              "minimum_cosine": 0.999999999972855,
+              "trace_sha256": "b1ec036e822258041c340303fa54845988ca1e8ebc0632c55ead1f1fc14ac1d8"
+            }
+          },
+          "cli_backend": {
+            "resident_decoder_rows": [
+              15,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "submissions": [
+              14,
+              22,
+              30,
+              38,
+              46,
+              54,
+              62,
+              70
+            ],
+            "cpu_decoder_calls": 0
+          },
+          "http_backend": {
+            "resident_decoder_rows": [
+              15,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              15,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              64,
+              11
+            ],
+            "submissions": [
+              14,
+              22,
+              30,
+              38,
+              46,
+              54,
+              62,
+              70,
+              78,
+              86,
+              94,
+              102,
+              110,
+              118,
+              126,
+              134,
+              142,
+              150
+            ],
+            "cpu_decoder_calls": 0
+          },
+          "jev": {
+            "choice": "A",
+            "probabilities": {
+              "A": 0.9997114539146423,
+              "B": 0.000288465031189844
+            },
+            "cli_http_max_abs": 0.0
+          }
+        },
+        "vulkan": {
+          "tier_override": "fast",
+          "text": "你好，我是智子，AI降临",
+          "usage": {
+            "prompt_tokens": 15,
+            "completion_tokens": 8,
+            "total_tokens": 23
+          },
+          "cli_seconds_including_load": 95.94095920800464,
+          "cli_peak_rss_bytes": 22414737408,
+          "batch_seconds": 44.972757125040516,
+          "sse_seconds": 43.45460816699779,
+          "numerical": {
+            "cli": {
+              "prediction_rows": 8,
+              "worst_relative_rmse": 7.368402022866094e-06,
+              "minimum_cosine": 0.999999999972855,
+              "trace_sha256": "d9b0c0838d05e1200fb45e9cae233be5de133381024a4d64ff625e48eccda681"
+            },
+            "batch": {
+              "prediction_rows": 8,
+              "worst_relative_rmse": 7.368402022866094e-06,
+              "minimum_cosine": 0.999999999972855,
+              "trace_sha256": "8602d77d340d9cccc5c97e727c1e50f0cc08599544573d8fa1a4db52407f46f1"
+            },
+            "sse": {
+              "prediction_rows": 8,
+              "worst_relative_rmse": 7.368402022866094e-06,
+              "minimum_cosine": 0.999999999972855,
+              "trace_sha256": "e65e78237e6fb2c0328d84d169e4526f2a0296c629c384a68286fa8bc2ff1dbc"
+            }
+          },
+          "cli_backend": {
+            "resident_decoder_rows": [
+              15,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "submissions": [
+              14,
+              22,
+              30,
+              38,
+              46,
+              54,
+              62,
+              70
+            ],
+            "cpu_decoder_calls": 0
+          },
+          "http_backend": {
+            "resident_decoder_rows": [
+              15,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              15,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              1,
+              64,
+              11
+            ],
+            "submissions": [
+              14,
+              22,
+              30,
+              38,
+              46,
+              54,
+              62,
+              70,
+              78,
+              86,
+              94,
+              102,
+              110,
+              118,
+              126,
+              134,
+              142,
+              150
+            ],
+            "cpu_decoder_calls": 0
+          },
+          "jev": {
+            "choice": "A",
+            "probabilities": {
+              "A": 0.9997114539146423,
+              "B": 0.000288465031189844
+            },
+            "cli_http_max_abs": 0.0
+          }
+        }
+      },
+      "cross_policy_jev_max_abs_vs_cpu": {
+        "auto": 0.0,
+        "vulkan": 0.0
+      },
+      "cleanup": {
+        "removed_validation_export": true,
+        "disk_available_after": 121732681728
+      }
     }
   }
 }

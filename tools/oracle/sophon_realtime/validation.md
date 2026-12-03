@@ -963,5 +963,7 @@ Each temporary Thinker GGUF is converted from the pinned local ModelScope shards
 | Weight | CPU worst logit rRMSE | Auto fast worst logit rRMSE | Strict Vulkan worst logit rRMSE |
 | --- | ---: | ---: | ---: |
 | Q4_1 | `1.49e-5` | `1.51e-5` | `1.51e-5` |
+| Q4_K | `1.23e-5` | `1.22e-5` | `1.22e-5` |
+| Q6_K | `7.79e-6` | `7.37e-6` | `7.37e-6` |
 
-The Q4_1 export is 20,496,014,464 bytes and all 707 tensors meet the sampled export gate. Each policy passes all eight logits and greedy comparisons at all three text entrypoints with the original 0.03 rRMSE and 0.999 cosine gates. Both device policies record 70 Vulkan submissions in the CLI. Single JEV chooses A and agrees exactly within each policy across CLI and HTTP. Device probabilities differ from CPU by at most `9.02e-10` against the existing `1e-7` limit. These replay results use weight-only activations. Earlier runtime-QDQ failures are retained in the historical results. [Q4_1 receipt](sequential-weight-results.json)
+For each measured format, all 707 tensors meet the sampled export gate. Each tested policy passes all eight logits and greedy comparisons at all three text entrypoints under its existing format gates. Single JEV chooses A and agrees exactly within each policy across CLI and HTTP. The maximum CPU-to-device JEV probability differences for Q4_1, Q4_K and Q6_K are `9.02e-10`, `6.98e-10` and zero at the `1e-7` limit. These replay results use weight-only activations. Earlier runtime-QDQ failures are retained in the historical results. [Per-format receipts](sequential-weight-results.json)

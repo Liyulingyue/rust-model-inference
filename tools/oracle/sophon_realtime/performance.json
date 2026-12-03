@@ -3,18 +3,38 @@
   "date": "2026-11-11",
   "host": "authorized remote Linux x86_64 EPYC 9334; container about 16 CPU cores / 55 GiB RAM; AMD gfx1100 visible",
   "profile": "release-fast",
-  "m3_q4_1_f32_kv_2026_12_04": {
+  "m3_sequential_f32_kv_2026_12_04": {
     "host": "Apple M3 Max / MoltenVK",
     "threads": 4,
-    "scope": "Q4_1 Thinker and F32 KV, 15 prompt tokens and eight greedy predictions",
-    "cli_seconds_including_load": {
-      "cpu": 140.67601154203294,
-      "auto": 43.64351116598118,
-      "vulkan": 57.431746000016574
-    },
-    "reference_forward_seconds": 177.26235325000016,
-    "notes": "CLI includes load and trace. Other workloads shared the host.",
-    "evidence": "sequential-weight-results.json"
+    "scope": "F32 KV, 15 prompt tokens and eight greedy predictions",
+    "notes": "CLI wall time includes load and trace. Other workloads shared the host.",
+    "evidence": "sequential-weight-results.json",
+    "formats": {
+      "q4_1": {
+        "cli_seconds_including_load": {
+          "cpu": 140.67601154203294,
+          "auto": 43.64351116598118,
+          "vulkan": 57.431746000016574
+        },
+        "reference_forward_seconds": 177.26235325000016
+      },
+      "q4_k": {
+        "cli_seconds_including_load": {
+          "cpu": 54.84188045799965,
+          "auto": 26.613324542006012,
+          "vulkan": 31.54198645800352
+        },
+        "reference_forward_seconds": 68.41104587499285
+      },
+      "q6_k": {
+        "cli_seconds_including_load": {
+          "cpu": 343.31969645805657,
+          "auto": 77.73037370800739,
+          "vulkan": 95.94095920800464
+        },
+        "reference_forward_seconds": 84.6917259170441
+      }
+    }
   },
   "m3_resident_f32_kv_2026_12_03": {
     "host": "Apple M3 Max / MoltenVK",
