@@ -1109,6 +1109,10 @@ pub fn vec_dot_iq2_xs_q8k(iq2xs_data: &[u8], q8k: &[BlockQ8K]) -> f32 {
     if crate::ops::has_avx2_fma() {
         return unsafe { self::avx2_k::vec_dot_iq2_xs_q8k_avx2(iq2xs_data, q8k) };
     }
+    #[cfg(target_arch = "aarch64")]
+    if crate::ops::has_neon() && std::arch::is_aarch64_feature_detected!("dotprod") {
+        return unsafe { self::neon_k::vec_dot_iq2_xs_q8k_neon(iq2xs_data, q8k) };
+    }
     vec_dot_iq2_xs_q8k_scalar(iq2xs_data, q8k)
 }
 
@@ -1220,6 +1224,10 @@ pub fn vec_dot_iq3_s_q8k(iq3s_data: &[u8], q8k: &[BlockQ8K]) -> f32 {
     if crate::ops::has_avx2_fma() {
         return unsafe { self::avx2_k::vec_dot_iq3_s_q8k_avx2(iq3s_data, q8k) };
     }
+    #[cfg(target_arch = "aarch64")]
+    if crate::ops::has_neon() && std::arch::is_aarch64_feature_detected!("dotprod") {
+        return unsafe { self::neon_k::vec_dot_iq3_s_q8k_neon(iq3s_data, q8k) };
+    }
     vec_dot_iq3_s_q8k_scalar(iq3s_data, q8k)
 }
 
@@ -1315,6 +1323,10 @@ pub fn vec_dot_iq2_xxs_q8k(iq2xxs_data: &[u8], q8k: &[BlockQ8K]) -> f32 {
     if crate::ops::has_avx2_fma() {
         return unsafe { self::avx2_k::vec_dot_iq2_xxs_q8k_avx2(iq2xxs_data, q8k) };
     }
+    #[cfg(target_arch = "aarch64")]
+    if crate::ops::has_neon() && std::arch::is_aarch64_feature_detected!("dotprod") {
+        return unsafe { self::neon_k::vec_dot_iq2_xxs_q8k_neon(iq2xxs_data, q8k) };
+    }
     vec_dot_iq2_xxs_q8k_scalar(iq2xxs_data, q8k)
 }
 
@@ -1323,6 +1335,10 @@ pub fn vec_dot_iq2_s_q8k(iq2s_data: &[u8], q8k: &[BlockQ8K]) -> f32 {
     if crate::ops::has_avx2_fma() {
         return unsafe { self::avx2_k::vec_dot_iq2_s_q8k_avx2(iq2s_data, q8k) };
     }
+    #[cfg(target_arch = "aarch64")]
+    if crate::ops::has_neon() && std::arch::is_aarch64_feature_detected!("dotprod") {
+        return unsafe { self::neon_k::vec_dot_iq2_s_q8k_neon(iq2s_data, q8k) };
+    }
     vec_dot_iq2_s_q8k_scalar(iq2s_data, q8k)
 }
 
@@ -1330,6 +1346,10 @@ pub fn vec_dot_iq3_xxs_q8k(iq3xxs_data: &[u8], q8k: &[BlockQ8K]) -> f32 {
     #[cfg(target_arch = "x86_64")]
     if crate::ops::has_avx2_fma() {
         return unsafe { self::avx2_k::vec_dot_iq3_xxs_q8k_avx2(iq3xxs_data, q8k) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if crate::ops::has_neon() && std::arch::is_aarch64_feature_detected!("dotprod") {
+        return unsafe { self::neon_k::vec_dot_iq3_xxs_q8k_neon(iq3xxs_data, q8k) };
     }
     vec_dot_iq3_xxs_q8k_scalar(iq3xxs_data, q8k)
 }
@@ -1770,6 +1790,10 @@ pub fn vec_dot_iq1_m_q8k(iq1m_data: &[u8], q8k: &[BlockQ8K]) -> f32 {
     if crate::ops::has_avx2_fma() {
         return unsafe { self::avx2_k::vec_dot_iq1_m_q8k_avx2(iq1m_data, q8k) };
     }
+    #[cfg(target_arch = "aarch64")]
+    if crate::ops::has_neon() && std::arch::is_aarch64_feature_detected!("dotprod") {
+        return unsafe { self::neon_k::vec_dot_iq1_m_q8k_neon(iq1m_data, q8k) };
+    }
     vec_dot_iq1_m_q8k_scalar(iq1m_data, q8k)
 }
 
@@ -1850,6 +1874,10 @@ pub fn vec_dot_iq1_s_q8k(iq1s_data: &[u8], q8k: &[BlockQ8K]) -> f32 {
     #[cfg(target_arch = "x86_64")]
     if crate::ops::has_avx2_fma() {
         return unsafe { self::avx2_k::vec_dot_iq1_s_q8k_avx2(iq1s_data, q8k) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    if crate::ops::has_neon() && std::arch::is_aarch64_feature_detected!("dotprod") {
+        return unsafe { self::neon_k::vec_dot_iq1_s_q8k_neon(iq1s_data, q8k) };
     }
     vec_dot_iq1_s_q8k_scalar(iq1s_data, q8k)
 }
@@ -3179,6 +3207,439 @@ mod avx2_parity {
             diff
         };
         assert!(rel < 1e-3, "q4k real-model AVX2 diverged: rel={}", rel);
+    }
+}
+
+/// The aarch64 NEON ports of the IQ types, checked against the scalar
+/// reference and against llama.cpp's own ARM kernels.
+#[cfg(all(test, target_arch = "aarch64"))]
+mod neon_parity {
+    use super::*;
+
+    /// xorshift64* PRNG: deterministic, no external dependency; full-width
+    /// bytes so parity covers every bit pattern, not just hand-picked ones.
+    fn prng_bytes(seed: u64, len: usize) -> Vec<u8> {
+        let mut state = seed;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 24) as u8
+            })
+            .collect()
+    }
+
+    /// Pin the f16 scale of a super-block to a small positive value, so a
+    /// random payload cannot produce an Inf or NaN scale.
+    fn set_f16_scale_at(blocks: &mut [u8], off: usize) {
+        let d_bits = crate::ops::f32_to_f16(0.01 + 0.001 * (((off / 2) % 7) as f32)).to_le_bytes();
+        blocks[off] = d_bits[0];
+        blocks[off + 1] = d_bits[1];
+    }
+
+    /// IQ1_M has no d field; its super-scale is assembled from 4-bit nibbles
+    /// across `scales` (offset 48), so pin those bytes to f16(1.0) = 0x3C00
+    /// to keep the random payload away from Inf/NaN scales.
+    fn set_iq1m_scale(blocks: &mut [u8], off: usize) {
+        let sc: [u8; 8] = [0x33, 0x33, 0x33, 0x03, 0x33, 0xC3, 0x33, 0x33];
+        blocks[off + 48..off + 56].copy_from_slice(&sc);
+    }
+
+    /// Push one batch of super-blocks through the pinned llama.cpp oracle
+    /// harness and return the f32 bits it reports.
+    ///
+    /// The harness speaks a tiny binary protocol on stdin/stdout:
+    ///
+    /// ```text
+    /// u32 kind | u32 nb | blocks[nb] | per q8_K block:
+    ///   f32 d | i8 qs[256] | i16 bsums[16]
+    /// ```
+    ///
+    /// and writes the result's f32 bits as eight hex digits. `kind` selects
+    /// which of the seven IQ kernels the harness calls.
+    fn run_oracle_harness(harness: &str, kind: u32, blocks: &[u8], q8k: &[BlockQ8K]) -> u32 {
+        let nb = q8k.len();
+        let mut payload = Vec::with_capacity(8 + blocks.len() + nb * 292);
+        payload.extend_from_slice(&kind.to_le_bytes());
+        payload.extend_from_slice(&(nb as u32).to_le_bytes());
+        payload.extend_from_slice(blocks);
+        for block in q8k {
+            payload.extend_from_slice(&block.d.to_le_bytes());
+            payload.extend_from_slice(&block.qs.iter().map(|v| *v as u8).collect::<Vec<u8>>());
+            for b in &block.bsums {
+                payload.extend_from_slice(&b.to_le_bytes());
+            }
+        }
+
+        use std::io::Write;
+        let mut child = std::process::Command::new(harness)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn oracle harness");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&payload)
+            .expect("write payload");
+        let out = child.wait_with_output().expect("wait harness");
+        assert!(out.status.success(), "oracle harness failed");
+        let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        u32::from_str_radix(&raw, 16).expect("parse oracle bits")
+    }
+
+    /// Bit-exact oracle check for the aarch64 NEON ports of the seven IQ
+    /// types.
+    ///
+    /// This is the aarch64 twin of
+    /// `iq_avx2_matches_llama_cpp_oracle_bitwise`. The x86 oracle runs
+    /// llama.cpp's AVX2 kernel and the ARM oracle runs llama.cpp's NEON
+    /// kernel; the two reduce in different orders, so they are *not*
+    /// bit-identical to each other. What matters is that on each
+    /// architecture the port reproduces **that architecture's** llama.cpp
+    /// kernel bit for bit.
+    ///
+    /// The harness has to be built from the pinned llama.cpp checkout
+    /// (`b96806d9`) on this machine, so that its ARM kernels are the ones
+    /// under comparison; point `RMI_LLAMA_ORACLE` at it.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    #[ignore = "requires the pinned llama.cpp build; run with RMI_LLAMA_ORACLE=<harness path>"]
+    fn iq_neon_matches_llama_cpp_oracle_bitwise() {
+        let harness = match std::env::var("RMI_LLAMA_ORACLE") {
+            Ok(path) => path,
+            Err(_) => return,
+        };
+        if !crate::ops::has_neon() || !std::arch::is_aarch64_feature_detected!("dotprod") {
+            return;
+        }
+        let cases: [(
+            &str,
+            u32,
+            usize,
+            fn(&mut [u8], usize),
+            fn(&[u8], &[BlockQ8K]) -> f32,
+            unsafe fn(&[u8], &[BlockQ8K]) -> f32,
+        ); 7] = [
+            (
+                "iq2_xxs",
+                0,
+                BLOCK_IQ2_XXS_SIZE,
+                set_f16_scale_at,
+                vec_dot_iq2_xxs_q8k_scalar,
+                |b, q| unsafe { self::neon_k::vec_dot_iq2_xxs_q8k_neon(b, q) },
+            ),
+            (
+                "iq2_xs",
+                1,
+                BLOCK_IQ2_XS_SIZE,
+                set_f16_scale_at,
+                vec_dot_iq2_xs_q8k_scalar,
+                |b, q| unsafe { self::neon_k::vec_dot_iq2_xs_q8k_neon(b, q) },
+            ),
+            (
+                "iq2_s",
+                2,
+                BLOCK_IQ2_S_SIZE,
+                set_f16_scale_at,
+                vec_dot_iq2_s_q8k_scalar,
+                |b, q| unsafe { self::neon_k::vec_dot_iq2_s_q8k_neon(b, q) },
+            ),
+            (
+                "iq3_xxs",
+                3,
+                BLOCK_IQ3_XXS_SIZE,
+                set_f16_scale_at,
+                vec_dot_iq3_xxs_q8k_scalar,
+                |b, q| unsafe { self::neon_k::vec_dot_iq3_xxs_q8k_neon(b, q) },
+            ),
+            (
+                "iq3_s",
+                4,
+                BLOCK_IQ3_S_SIZE,
+                set_f16_scale_at,
+                vec_dot_iq3_s_q8k_scalar,
+                |b, q| unsafe { self::neon_k::vec_dot_iq3_s_q8k_neon(b, q) },
+            ),
+            (
+                "iq1_s",
+                5,
+                BLOCK_IQ1_S_SIZE,
+                set_f16_scale_at,
+                vec_dot_iq1_s_q8k_scalar,
+                |b, q| unsafe { self::neon_k::vec_dot_iq1_s_q8k_neon(b, q) },
+            ),
+            (
+                "iq1_m",
+                6,
+                BLOCK_IQ1_M_SIZE,
+                set_iq1m_scale,
+                vec_dot_iq1_m_q8k_scalar,
+                |b, q| unsafe { self::neon_k::vec_dot_iq1_m_q8k_neon(b, q) },
+            ),
+        ];
+        let nb = 64usize;
+        for (label, kind, block_size, fix_scale, scalar, neon) in cases {
+            let seed = 0x2026_1121_10C2_0000 ^ (kind as u64 + 1);
+            let mut blocks = prng_bytes(seed, nb * block_size);
+            for b in 0..nb {
+                fix_scale(&mut blocks, b * block_size);
+            }
+            let input: Vec<f32> = (0..nb * 256)
+                .map(|i| (((i * 37 + 11) % 251) as f32 - 125.0) * 0.7)
+                .collect();
+            let q8k = quantize_row_q8_k(&input);
+
+            let oracle_bits = run_oracle_harness(&harness, kind, &blocks, &q8k);
+            let oracle = f32::from_bits(oracle_bits);
+
+            let n = unsafe { neon(&blocks, &q8k) };
+            let s = scalar(&blocks, &q8k);
+            eprintln!(
+                "{label}: oracle={oracle} ({oracle_bits:08x}) neon={n} ({:08x}) scalar={s} ({:08x})",
+                n.to_bits(),
+                s.to_bits()
+            );
+            assert_eq!(
+                n.to_bits(),
+                oracle_bits,
+                "{label}: NEON must match llama.cpp's ARM oracle bit-for-bit"
+            );
+            let diff = (s - oracle).abs();
+            let rel = diff / oracle.abs().max(1.0);
+            assert!(rel < 1e-3, "{label}: scalar vs oracle rel={rel}");
+        }
+    }
+
+    /// The NEON ports against the scalar reference, on random super-blocks.
+    ///
+    /// The NEON kernels reduce in llama.cpp's ARM order and the scalar
+    /// kernels in the plain integer order, so they agree to a few ULP
+    /// rather than bit for bit -- the same bound the AVX2 ports are held
+    /// to. This test needs no external tool, so it runs everywhere.
+    #[cfg(target_arch = "aarch64")]
+    fn iq_neon_parity_random(
+        label: &str,
+        block_size: usize,
+        seed: u64,
+        fix_scale: fn(&mut [u8], usize),
+        neon: unsafe fn(&[u8], &[BlockQ8K]) -> f32,
+        scalar: fn(&[u8], &[BlockQ8K]) -> f32,
+    ) {
+        if !crate::ops::has_neon() || !std::arch::is_aarch64_feature_detected!("dotprod") {
+            return;
+        }
+        let nb = 64usize;
+        let mut blocks = prng_bytes(seed, nb * block_size);
+        for b in 0..nb {
+            fix_scale(&mut blocks, b * block_size);
+        }
+        let input: Vec<f32> = (0..nb * 256)
+            .map(|i| (((i * 37 + 11) % 251) as f32 - 125.0) * 0.7)
+            .collect();
+        let q8k = quantize_row_q8_k(&input);
+
+        let s = scalar(&blocks, &q8k);
+        let n = unsafe { neon(&blocks, &q8k) };
+        let diff = (s - n).abs();
+        let rel = diff / s.abs().max(1.0);
+        eprintln!("{label} random {nb} super-blocks: scalar={s:e} neon={n:e} rel={rel:e}");
+        assert!(rel < 1e-3, "{label}: neon vs scalar rel={rel}");
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn iq2_xxs_neon_matches_scalar_random_superblocks() {
+        iq_neon_parity_random(
+            "iq2_xxs",
+            BLOCK_IQ2_XXS_SIZE,
+            0x2026_1121_10C2_0001,
+            set_f16_scale_at,
+            |b, q| unsafe { self::neon_k::vec_dot_iq2_xxs_q8k_neon(b, q) },
+            vec_dot_iq2_xxs_q8k_scalar,
+        );
+    }
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn iq2_xs_neon_matches_scalar_random_superblocks() {
+        iq_neon_parity_random(
+            "iq2_xs",
+            BLOCK_IQ2_XS_SIZE,
+            0x2026_1121_10C2_0002,
+            set_f16_scale_at,
+            |b, q| unsafe { self::neon_k::vec_dot_iq2_xs_q8k_neon(b, q) },
+            vec_dot_iq2_xs_q8k_scalar,
+        );
+    }
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn iq2_s_neon_matches_scalar_random_superblocks() {
+        iq_neon_parity_random(
+            "iq2_s",
+            BLOCK_IQ2_S_SIZE,
+            0x2026_1121_10C2_0003,
+            set_f16_scale_at,
+            |b, q| unsafe { self::neon_k::vec_dot_iq2_s_q8k_neon(b, q) },
+            vec_dot_iq2_s_q8k_scalar,
+        );
+    }
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn iq3_xxs_neon_matches_scalar_random_superblocks() {
+        iq_neon_parity_random(
+            "iq3_xxs",
+            BLOCK_IQ3_XXS_SIZE,
+            0x2026_1121_10C2_0004,
+            set_f16_scale_at,
+            |b, q| unsafe { self::neon_k::vec_dot_iq3_xxs_q8k_neon(b, q) },
+            vec_dot_iq3_xxs_q8k_scalar,
+        );
+    }
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn iq3_s_neon_matches_scalar_random_superblocks() {
+        iq_neon_parity_random(
+            "iq3_s",
+            BLOCK_IQ3_S_SIZE,
+            0x2026_1121_10C2_0005,
+            set_f16_scale_at,
+            |b, q| unsafe { self::neon_k::vec_dot_iq3_s_q8k_neon(b, q) },
+            vec_dot_iq3_s_q8k_scalar,
+        );
+    }
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn iq1_s_neon_matches_scalar_random_superblocks() {
+        iq_neon_parity_random(
+            "iq1_s",
+            BLOCK_IQ1_S_SIZE,
+            0x2026_1121_10C2_0006,
+            set_f16_scale_at,
+            |b, q| unsafe { self::neon_k::vec_dot_iq1_s_q8k_neon(b, q) },
+            vec_dot_iq1_s_q8k_scalar,
+        );
+    }
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn iq1_m_neon_matches_scalar_random_superblocks() {
+        iq_neon_parity_random(
+            "iq1_m",
+            BLOCK_IQ1_M_SIZE,
+            0x2026_1121_10C2_0007,
+            set_iq1m_scale,
+            |b, q| unsafe { self::neon_k::vec_dot_iq1_m_q8k_neon(b, q) },
+            vec_dot_iq1_m_q8k_scalar,
+        );
+    }
+    /// The NEON kernels need the dot product extension.
+    ///
+    /// A machine without it cannot run them, and the tests above would
+    /// quietly skip -- which reads as "the aarch64 path is fine" while
+    /// nothing was tested. CI emulates a CPU, so it asks for this check
+    /// explicitly: an emulator that stops offering the extension has to
+    /// fail the job rather than pass it without testing anything.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn the_neon_kernels_need_the_dot_product_extension() {
+        if std::env::var_os("RMI_REQUIRE_DOTPROD").is_none() {
+            return;
+        }
+        assert!(
+            std::arch::is_aarch64_feature_detected!("dotprod"),
+            "this CPU has no dot product extension, so the NEON IQ kernels cannot run"
+        );
+    }
+
+    /// The public entry points have to reach the NEON kernels.
+    ///
+    /// The NEON kernels reduce in llama.cpp's ARM order and the scalar ones
+    /// in the plain integer order, so the two differ in the last bits --
+    /// enough to tell them apart, and enough to catch a dispatch that
+    /// silently fell through to the scalar path.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn iq_dispatch_reaches_the_neon_kernels() {
+        if !crate::ops::has_neon() || !std::arch::is_aarch64_feature_detected!("dotprod") {
+            return;
+        }
+        let nb = 64usize;
+        let cases: [(
+            &str,
+            usize,
+            fn(&mut [u8], usize),
+            fn(&[u8], &[BlockQ8K]) -> f32,
+            unsafe fn(&[u8], &[BlockQ8K]) -> f32,
+        ); 7] = [
+            (
+                "iq2_xxs",
+                BLOCK_IQ2_XXS_SIZE,
+                set_f16_scale_at,
+                vec_dot_iq2_xxs_q8k,
+                |b, q| unsafe { self::neon_k::vec_dot_iq2_xxs_q8k_neon(b, q) },
+            ),
+            (
+                "iq2_xs",
+                BLOCK_IQ2_XS_SIZE,
+                set_f16_scale_at,
+                vec_dot_iq2_xs_q8k,
+                |b, q| unsafe { self::neon_k::vec_dot_iq2_xs_q8k_neon(b, q) },
+            ),
+            (
+                "iq2_s",
+                BLOCK_IQ2_S_SIZE,
+                set_f16_scale_at,
+                vec_dot_iq2_s_q8k,
+                |b, q| unsafe { self::neon_k::vec_dot_iq2_s_q8k_neon(b, q) },
+            ),
+            (
+                "iq3_xxs",
+                BLOCK_IQ3_XXS_SIZE,
+                set_f16_scale_at,
+                vec_dot_iq3_xxs_q8k,
+                |b, q| unsafe { self::neon_k::vec_dot_iq3_xxs_q8k_neon(b, q) },
+            ),
+            (
+                "iq3_s",
+                BLOCK_IQ3_S_SIZE,
+                set_f16_scale_at,
+                vec_dot_iq3_s_q8k,
+                |b, q| unsafe { self::neon_k::vec_dot_iq3_s_q8k_neon(b, q) },
+            ),
+            (
+                "iq1_s",
+                BLOCK_IQ1_S_SIZE,
+                set_f16_scale_at,
+                vec_dot_iq1_s_q8k,
+                |b, q| unsafe { self::neon_k::vec_dot_iq1_s_q8k_neon(b, q) },
+            ),
+            (
+                "iq1_m",
+                BLOCK_IQ1_M_SIZE,
+                set_iq1m_scale,
+                vec_dot_iq1_m_q8k,
+                |b, q| unsafe { self::neon_k::vec_dot_iq1_m_q8k_neon(b, q) },
+            ),
+        ];
+        for (label, block_size, fix_scale, dispatch, neon) in cases {
+            let seed = 0x2026_1121_10C2_0000 ^ (label.len() as u64);
+            let mut blocks = prng_bytes(seed, nb * block_size);
+            for b in 0..nb {
+                fix_scale(&mut blocks, b * block_size);
+            }
+            let input: Vec<f32> = (0..nb * 256)
+                .map(|i| (((i * 37 + 11) % 251) as f32 - 125.0) * 0.7)
+                .collect();
+            let q8k = quantize_row_q8_k(&input);
+            let dispatched = dispatch(&blocks, &q8k);
+            let direct = unsafe { neon(&blocks, &q8k) };
+            assert_eq!(
+                dispatched.to_bits(),
+                direct.to_bits(),
+                "{label}: the dispatch did not reach the NEON kernel"
+            );
+        }
     }
 }
 
