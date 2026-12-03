@@ -68,6 +68,7 @@ pub enum GGMLType {
     /// `bitnet-embedding-270m` BitNet 1.58 GGUF conversions)
     /// cannot forward through the existing engine trunk yet.
     I2_S = 36,
+    NVFP4 = 40,
     Q1_0 = 41,
     // Fork-specific NariQ v1 types. Blocks span 16 rows; a row is not independently coded.
     Trl1 = 44,
@@ -111,6 +112,7 @@ impl GGMLType {
             29 => Some(Self::IQ1_M),
             30 => Some(Self::BF16),
             36 => Some(Self::I2_S),
+            40 => Some(Self::NVFP4),
             41 => Some(Self::Q1_0),
             44 => Some(Self::Trl1),
             45 => Some(Self::Trl2),
@@ -163,6 +165,7 @@ impl GGMLType {
             Self::F64 => (1, 8),
             Self::BF16 => (1, 2),
             Self::I2_S => (128, 32),
+            Self::NVFP4 => (64, 36),
             Self::Q1_0 => (128, 18),
             Self::Trl1 => (16, 2),
             Self::Trl2 => (16, 4),

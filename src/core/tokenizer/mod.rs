@@ -53,6 +53,7 @@ enum PreTokenizer {
     /// `i` + `Phone`) and digits are chunked 1-3 at a time. Mirrors
     /// llama.cpp's `LLAMA_VOCAB_PRE_TYPE_GPT4O`.
     Gpt4o,
+    Inkling2,
     /// JetBrains Mellum 2.1 (`tokenizer.ggml.pre = "mellum2"`). Mirrors
     /// llama.cpp's `LLAMA_VOCAB_PRE_TYPE_MELLUM2`, which splits the text
     /// with `\p{N}` **first** and then applies the StarCoder/refact word
@@ -891,6 +892,7 @@ impl BPETokenizer {
                 Some(MetaValue::String(value)) if value == "k2-horizon" => PreTokenizer::K2Horizon,
                 Some(MetaValue::String(value)) if value == "minicpm5" => PreTokenizer::Minicpm5,
                 Some(MetaValue::String(value)) if value == "gpt-4o" => PreTokenizer::Gpt4o,
+                Some(MetaValue::String(value)) if value == "inkling2" => PreTokenizer::Inkling2,
                 // GLM-4 (THUDM) uses standard GPT-2 byte-level BPE
                 // (`tokenizer.ggml.model = "gpt2"`). The chunked-digit
                 // regex from Minicpm5 happens to be a superset, so
@@ -917,7 +919,7 @@ impl BPETokenizer {
                 Some(MetaValue::String(value)) if value == "mellum2" => PreTokenizer::Mellum2,
                 Some(MetaValue::String(value)) => {
                     return Err(format!(
-                        "Unsupported tokenizer.ggml.pre {value:?}; expected qwen2 or qwen35, hunyuan, hunyuan-dense, lfm2, llama-bpe, pixtral, falcon-h1, exaone, jina-v1-en, jina-v2-code, roberta-bpe, k2-horizon, minicpm5, gpt-4o, tekken, mellum2, or glm4"
+                        "Unsupported tokenizer.ggml.pre {value:?}; expected qwen2 or qwen35, hunyuan, hunyuan-dense, lfm2, llama-bpe, pixtral, falcon-h1, exaone, jina-v1-en, jina-v2-code, roberta-bpe, k2-horizon, minicpm5, gpt-4o, inkling2, tekken, mellum2, or glm4"
                     ));
                 }
                 _ => return Err("Missing or invalid tokenizer.ggml.pre".into()),
@@ -2437,6 +2439,9 @@ fn scan_qwen_ranges(text: &str, pre: PreTokenizer) -> Vec<Range<usize>> {
     if pre == PreTokenizer::HunyuanDense {
         return scan_hunyuan_dense_ranges(text);
     }
+    if pre == PreTokenizer::Inkling2 {
+        return scan_inkling2_ranges(text);
+    }
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let values: Vec<char> = chars.iter().map(|(_, value)| *value).collect();
     let byte_at = |index: usize| {
@@ -2644,6 +2649,43 @@ fn scan_qwen_ranges(text: &str, pre: PreTokenizer) -> Vec<Range<usize>> {
     }
 
     ranges
+}
+
+fn scan_inkling2_ranges(text: &str) -> Vec<Range<usize>> {
+    use std::sync::OnceLock;
+    use tokenizers::utils::SysRegex;
+    static PATTERN: OnceLock<SysRegex> = OnceLock::new();
+    let pattern = PATTERN.get_or_init(|| {
+        // llama.cpp's GPT4O pattern treats uncased Unicode letters and marks as word characters.
+        SysRegex::new(concat!(
+            r"[^\r\n\p{L}\p{N}]?(?:(?=[\p{L}\p{M}])[^a-z])*(?:(?=[\p{L}\p{M}])[^A-Z])+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|",
+            r"[^\r\n\p{L}\p{N}]?(?:(?=[\p{L}\p{M}])[^a-z])+(?:(?=[\p{L}\p{M}])[^A-Z])*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|",
+            r"\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+        ))
+        .expect("valid Inkling 2 pre-tokenizer pattern")
+    });
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    for (a, b) in pattern.find_iter(text) {
+        if a > start {
+            ranges.push(start..a);
+        }
+        ranges.push(a..b);
+        start = b;
+    }
+    if start < text.len() {
+        ranges.push(start..text.len());
+    }
+    ranges
+}
+
+#[cfg(test)]
+#[test]
+fn inkling2_preserves_uncased_letters_and_combining_marks() {
+    assert_eq!(
+        scan_qwen_words("  中文 cafe\u{301}1234", PreTokenizer::Inkling2),
+        [" ", " 中文", " cafe\u{301}", "123", "4"]
+    );
 }
 
 fn scan_qwen_words(text: &str, pre: PreTokenizer) -> Vec<&str> {

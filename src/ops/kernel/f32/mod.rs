@@ -230,7 +230,16 @@ impl Kernel for F32Kernel<'_> {
         if cfg!(target_arch = "x86_64") && crate::ops::has_avx512_fma() && n_in % 16 == 0 {
             return true;
         }
-        n_in % 8 == 0 && cfg!(target_arch = "x86_64") && crate::ops::has_avx2_fma()
+        if cfg!(target_arch = "x86_64") && n_in % 8 == 0 && crate::ops::has_avx2_fma() {
+            return true;
+        }
+        // The NEON kernel handles any `n_in` (it has a 4-wide tail), like the
+        // BF16 NEON path.
+        #[cfg(target_arch = "aarch64")]
+        if crate::ops::has_neon() {
+            return true;
+        }
+        false
     }
 
     /// Token-tiled batching: the AVX-512 (zmm) path when `n_in % 16 == 0`,
@@ -279,6 +288,22 @@ impl Kernel for F32Kernel<'_> {
                 }
                 return true;
             }
+        }
+        #[cfg(target_arch = "aarch64")]
+        if crate::ops::has_neon() {
+            unsafe {
+                neon::matmul_f32_vs_f32_neon_tiled(
+                    &self.weight,
+                    input,
+                    output,
+                    n_in,
+                    n_out,
+                    n_tokens,
+                    row_start,
+                    row_end,
+                );
+            }
+            return true;
         }
         false
     }

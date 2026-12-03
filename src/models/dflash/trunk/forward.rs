@@ -122,27 +122,117 @@ pub(crate) fn inject_target_features(
         ));
     }
 
-    // fc: the target's hidden states into the draft's space.
-    matmul(
-        &weights.fc,
-        hidden,
-        rows,
-        n_embd_enc,
-        &mut scratch.prepared,
-        pool,
-        &mut scratch.normed[..rows * n_embd],
-    )?;
-    for row in 0..rows {
-        let at = row * n_embd;
-        crate::ops::rms_norm_inplace(
-            &mut scratch.normed[at..at + n_embd],
-            &weights.enc_output_norm,
-            config.norm_eps,
-        );
+    // The Inkling 2 variant has no `fc`: each layer mixes the tapped visits
+    // itself, so the fusion happens per layer.
+    let ctx_mix_path = weights.fc.is_none();
+    if !ctx_mix_path {
+        let fc = weights.fc.as_ref().expect("checked above");
+        // fc: the target's hidden states into the draft's space.
+        matmul(
+            fc,
+            hidden,
+            rows,
+            n_embd_enc,
+            &mut scratch.prepared,
+            pool,
+            &mut scratch.normed[..rows * n_embd],
+        )?;
+        for row in 0..rows {
+            let at = row * n_embd;
+            crate::ops::rms_norm_inplace(
+                &mut scratch.normed[at..at + n_embd],
+                &weights.enc_output_norm,
+                config.norm_eps,
+            );
+        }
+    }
+
+    // The Markov head's context: the same mix, with its own weights.
+    if let (Some(mix), Some(norm)) = (&weights.markov_ctx_mix, &weights.markov_ctx_norm) {
+        let n_target = mix.len();
+        for row in 0..rows {
+            let at = row * n_embd;
+            for d in 0..n_embd {
+                let mut total = 0.0f32;
+                for (tap, weight) in mix.iter().enumerate() {
+                    let from = row * n_embd_enc + tap * n_embd + d;
+                    total += weight * hidden[from];
+                }
+                scratch.f_rnn[at + d] = total;
+            }
+            crate::ops::rms_norm_inplace(
+                &mut scratch.f_rnn[at..at + n_embd],
+                norm,
+                config.norm_eps,
+            );
+        }
     }
 
     // Per layer: the draft's own K and V, written into its cache.
     for (layer_index, layer) in weights.layers.iter().enumerate() {
+        if ctx_mix_path {
+            // rms_norm(sum_tap ctx_mix[tap] * target_tap) * ctx_norm
+            let mix = layer.ctx_mix.as_ref().expect("checked by the loader");
+            let norm = layer.ctx_norm.as_ref().expect("checked by the loader");
+            let wk_ctx = layer.wk_ctx.as_ref().expect("checked by the loader");
+            let wv_ctx = layer.wv_ctx.as_ref().expect("checked by the loader");
+            let k_ctx_norm = layer.k_ctx_norm.as_ref().expect("checked by the loader");
+            let n_target = mix.len();
+            for row in 0..rows {
+                let at = row * n_embd;
+                for d in 0..n_embd {
+                    let mut total = 0.0f32;
+                    for (tap, weight) in mix.iter().enumerate() {
+                        let from = row * n_embd_enc + tap * n_embd + d;
+                        total += weight * hidden[from];
+                    }
+                    scratch.normed[at + d] = total;
+                }
+                crate::ops::rms_norm_inplace(
+                    &mut scratch.normed[at..at + n_embd],
+                    norm,
+                    config.norm_eps,
+                );
+            }
+            matmul_group(
+                &scratch.normed[..rows * n_embd],
+                rows,
+                n_embd,
+                [
+                    (wk_ctx, &mut scratch.k[..rows * scratch.n_embd_gqa]),
+                    (wv_ctx, &mut scratch.v[..rows * scratch.n_embd_gqa]),
+                ],
+                &mut scratch.prepared,
+                pool,
+            )?;
+            for row in 0..rows {
+                let k_at = row * scratch.n_embd_gqa;
+                let position = positions[row];
+                for head in 0..config.n_head_kv {
+                    let at = k_at + head * config.n_embd_head_k;
+                    crate::ops::rms_norm_inplace(
+                        &mut scratch.k[at..at + config.n_embd_head_k],
+                        k_ctx_norm,
+                        config.norm_eps,
+                    );
+                    crate::ops::rope::rope_mrope(
+                        &mut scratch.k[at..at + config.rope_dimension_count],
+                        [position, position, position, 0],
+                        config.rope_sections,
+                        config.rope_dimension_count,
+                        config.rope_freq_base,
+                    );
+                }
+                store_kv(
+                    kv,
+                    layer_index,
+                    position,
+                    &scratch.k[k_at..k_at + scratch.n_embd_gqa],
+                    &scratch.v[k_at..k_at + scratch.n_embd_gqa],
+                );
+            }
+            continue;
+        }
         matmul_group(
             &scratch.normed[..rows * n_embd],
             rows,
@@ -197,6 +287,7 @@ pub(crate) fn inject_target_features(
 pub(crate) fn decode_block(
     weights: &DflashWeights<'_>,
     token_embd: &Weight<'_>,
+    head: &Weight<'_>,
     tokens: &[u32],
     positions: &[usize],
     kv: &mut DflashKvState,
@@ -223,12 +314,33 @@ pub(crate) fn decode_block(
     }
 
     // The block's embeddings, from the target's table.
+    //
+    // The Inkling 2 variant carries its own mask embeddings: slot 0 is the
+    // anchor (the target's embedding) and every mask slot takes the next
+    // row of `mask_embd`.
     let debug = std::env::var("RMI_DFLASH_DEBUG").is_ok();
     for row in 0..rows {
         token_embd.embedding_lookup(
             tokens[row],
             &mut scratch.x[row * n_embd..(row + 1) * n_embd],
         );
+    }
+    // The anchor's embedding is normed with the draft's own
+    // `token_embd_norm` (llama.cpp's `tok_norm`), like every slot of a
+    // draft that has no mask embeddings.
+    if let Some(mask_embd) = &weights.mask_embd {
+        if let Some(norm) = &weights.token_embd_norm {
+            crate::ops::rms_norm_inplace(&mut scratch.x[..n_embd], norm, config.norm_eps);
+        }
+        for row in 1..rows {
+            let at = row * n_embd;
+            mask_embd.embedding_lookup((row - 1) as u32, &mut scratch.x[at..at + n_embd]);
+        }
+    } else if let Some(norm) = &weights.token_embd_norm {
+        for row in 0..rows {
+            let at = row * n_embd;
+            crate::ops::rms_norm_inplace(&mut scratch.x[at..at + n_embd], norm, config.norm_eps);
+        }
     }
     if debug {
         eprintln!(
@@ -396,11 +508,8 @@ pub(crate) fn decode_block(
         );
     }
 
-    // The head, onto the draft's own (possibly reduced) vocabulary.
-    let head = weights
-        .output
-        .as_ref()
-        .ok_or_else(|| "DFlash draft requires its own output head".to_string())?;
+    // The head: the draft's own, or the target's when the draft shares it
+    // (llama.cpp's `get_lm_head` falls back to the target's projection).
     matmul(
         head,
         &scratch.hidden[..rows * n_embd],
@@ -426,15 +535,20 @@ pub(crate) fn decode_block(
             }
         }
     } else {
-        if head.n_out != scratch.n_vocab {
-            return Err(
-                "DFlash draft head width does not match the sampler vocabulary".to_string(),
-            );
+        // A padded head (the target's own projection has more rows than the
+        // vocabulary) loses the rows past the vocabulary, exactly like
+        // llama.cpp's `build_logits`.
+        if head.n_out < scratch.n_vocab {
+            return Err(format!(
+                "DFlash draft head width {} is below the sampler vocabulary {}",
+                head.n_out, scratch.n_vocab
+            ));
         }
         for row in 0..rows {
             let at = row * scratch.n_vocab;
-            scratch.logits[at..at + scratch.n_vocab]
-                .copy_from_slice(&scratch.head[row * head.n_out..(row + 1) * head.n_out]);
+            scratch.logits[at..at + scratch.n_vocab].copy_from_slice(
+                &scratch.head[row * head.n_out..row * head.n_out + scratch.n_vocab],
+            );
         }
     }
     Ok(())

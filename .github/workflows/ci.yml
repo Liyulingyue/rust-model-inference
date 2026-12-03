@@ -84,6 +84,11 @@ jobs:
           python3 -m venv target/ocria-ci-venv
           target/ocria-ci-venv/bin/python -m pip install -r tools/oracle/ocria/requirements.txt
           target/ocria-ci-venv/bin/python -m unittest tools.converter.ocria.test_convert_ocria
+      - name: Inkling 2 DSpark conversion regressions
+        run: |
+          python3 -m venv target/inkling2-ci-venv
+          target/inkling2-ci-venv/bin/python -m pip install numpy
+          target/inkling2-ci-venv/bin/python -m unittest tools.converter.inkling2_dspark.test_convert_inkling2_dspark
       - run: 'cargo test --locked --lib models::diffusion::dreamx::kernels::tests::'
       - run: cargo test --locked --test unlimited_ocr_cli
       - run: cargo test --locked --test qwen_image_2_1_unit --test qwen_image_2_1_pipeline
@@ -93,6 +98,59 @@ jobs:
           cargo test --locked --lib --no-run --message-format=json > target/x86-test-build.jsonl
           test_bin=$(python3 -c 'import json; print(next(r["executable"] for line in open("target/x86-test-build.jsonl") if (r := json.loads(line)).get("executable") and r["target"]["kind"] == ["lib"]))')
           qemu-x86_64 -cpu Haswell,-f16c "$test_bin" --exact ops::kernel::q8_0::dispatch::tests::avx2_without_f16c_uses_scalar --ignored
+
+  aarch64:
+    name: aarch64 NEON kernels
+    # The IQ types' NEON kernels sit behind `#[cfg(target_arch = "aarch64")]`,
+    # so an x86-only CI never compiles them: a mistake in that code, or a
+    # dispatch wired for aarch64 but broken there, would reach main unseen.
+    # This job cross-compiles the aarch64 path and runs its tests on the
+    # emulated CPU.
+    #
+    # The flags override the repository's `-C target-cpu=native`, which on
+    # this x86 runner would describe the runner rather than the target.
+    # `-dotprod` leaves the dot product extension off, so
+    # `is_aarch64_feature_detected!("dotprod")` stays a runtime check --
+    # which is the point: `-cpu max` is what gives the emulator the
+    # extension, and `RMI_REQUIRE_DOTPROD` turns "the emulator cannot run
+    # the kernels" into a failed job instead of a job that quietly tests
+    # nothing.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # The cross toolchain has to be in place *before* the cross-compile:
+      # `reqwest -> rustls -> ring` ships a build script that compiles C and
+      # assembly for the target, so `cargo check --target aarch64-...` needs
+      # `aarch64-linux-gnu-gcc`. Without it the build script fails and cargo
+      # exits 101 -- which is why this job used to die in its first step.
+      - name: Install the aarch64 cross toolchain
+        run: |
+          sudo apt-get update && sudo apt-get install -y qemu-user gcc-aarch64-linux-gnu libc6-arm64-cross
+      - name: Cross-compile the aarch64 path
+        run: |
+          rustup target add aarch64-unknown-linux-gnu
+          RUSTFLAGS="-C target-cpu=neoverse-n1 -C target-feature=-dotprod,+fhm" \
+            cargo check --locked --target aarch64-unknown-linux-gnu --lib
+      # The Vulkan feature has aarch64-only code (the F16 attention dot picks
+      # its reduction mode at runtime from the host ISA: mode 2 on aarch64
+      # NEON, mode 8 on x86 AVX2). Without this the aarch64 build of the
+      # device path never reaches the compiler.
+      - name: Cross-compile the aarch64 Vulkan path
+        run: |
+          RUSTFLAGS="-C target-cpu=neoverse-n1 -C target-feature=-dotprod,+fhm" \
+            cargo check --locked --features vulkan --target aarch64-unknown-linux-gnu --lib
+      - name: Run the aarch64 NEON tests under QEMU
+        run: |
+          RUSTFLAGS="-C target-cpu=neoverse-n1 -C target-feature=-dotprod,+fhm" \
+            cargo test --locked --target aarch64-unknown-linux-gnu --lib --no-run --message-format=json > target/aarch64-test-build.jsonl
+          test_bin=$(python3 -c 'import json; print(next(r["executable"] for line in open("target/aarch64-test-build.jsonl") if (r := json.loads(line)).get("executable") and r["target"]["kind"] == ["lib"]))')
+          RMI_REQUIRE_DOTPROD=1 qemu-aarch64 -L /usr/aarch64-linux-gnu -cpu max "$test_bin" ops::quant::neon_parity --test-threads=1
+          RMI_REQUIRE_DOTPROD=1 qemu-aarch64 -L /usr/aarch64-linux-gnu -cpu max "$test_bin" ops::quant::iq_tables --test-threads=1
+          # The F32 NEON kernels (per-token and the token-tiled batched one)
+          # are bit-comparison tests against the scalar reference and against
+          # the per-token loop, so they run the same way on the emulator.
+          RMI_REQUIRE_DOTPROD=1 qemu-aarch64 -L /usr/aarch64-linux-gnu -cpu max "$test_bin" ops::kernel::f32::neon --test-threads=1
 
   vulkan:
     name: Vulkan compile and shaders

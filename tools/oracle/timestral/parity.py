@@ -44,9 +44,11 @@ TOLERANCES = {
 
 #: Formats the device path refuses because it has no device kernel.
 #:
-#: The K-quant formats only have a scalar kernel, and F16 has none, so
-#: the device path refuses them and the run falls back to the CPU.
-NO_DEVICE_KERNEL = {'q4_k', 'q5_k', 'q6_k', 'f16'}
+#: The K-quant formats only have a scalar kernel, so the device path
+#: refuses them and the run falls back to the CPU. F16 does have a device
+#: kernel (the transposed float matmul reads the half weights the device
+#: uploaded), so it runs on the GPU like F32 and BF16.
+NO_DEVICE_KERNEL = {'q4_k', 'q5_k', 'q6_k'}
 
 
 def tolerance_for(file_type):

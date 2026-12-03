@@ -29,12 +29,13 @@
 use half::f16;
 use std::sync::Arc;
 
+use crate::core::rng::TorchMt19937;
 use crate::core::tensor::{GGMLType, TensorSource};
 use crate::core::thread_pool::ComputePool;
 use crate::ops::rope::neox::rope_sin_cos;
 use crate::ops::{rms_norm, rms_norm_inplace, silu_inplace};
 
-use super::super::z_image::dit::{layer_norm_no_affine, TorchMt19937};
+use super::super::z_image::dit::layer_norm_no_affine;
 use super::{linear_into, linear_into_rows, Q8Scratch};
 
 // === DiT architecture constants (ERNIE-Image, Baidu) ===

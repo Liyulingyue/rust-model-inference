@@ -168,10 +168,10 @@ SILU_ONLY=1 ./target/release/examples/vk_ops_check
 | Q2_K | 283 | **64.7** | ✅ | Q2K × Q8K AVX2 重写（同上；2026-11-21，旧实现与 scalar 持平已修） |
 | IQ4_XS | 351 | 4.8 | ✅ | IQ4_XS × Q8K AVX2（共享 `src/ops/quant/avx2_k.rs`，bit-exact，commit `b8d6b7c`） |
 | **IQ4_NL** | 381 | **16.1** | ✅ | **IQ4_NL × Q8K AVX2 + NEON**（`vec_dot_iq4_nl_q8k_avx2` + `vec_dot_iq4_nl_q8k_neon` 共享 `avx2_k.rs` / 新增 `neon_k.rs`，≤ 1 ULP drift，2026-09-18） |
-| IQ3_XXS (UD) | ~280 | 4.3 | ✅ | IQ3_XXS × Q8K scalar（f64 block acc；"The capital of France is Paris."） |
-| IQ2_XXS (UD) | ~210 | 4.4 | ⚠️ 输出偏 | IQ2_XXS × Q8K scalar（单 block bit-exact，输出与 IQ3_XXS 略不同） |
-| IQ1_M (UD) | ~170 | 4.3 | ⚠️ 输出乱 | IQ1_M × Q8K scalar（1.75 bpw 本就精度极低） |
-| IQ1_S (UD) | ~150 | 4.7 | ⚠️ 输出乱 | IQ1_S × Q8K scalar（1.5 bpw） |
+| IQ3_XXS (UD) | ~280 | 4.3 | ✅ | IQ3_XXS × Q8K scalar（f64 block acc；"The capital of France is Paris."）；aarch64 另走 NEON（2026-12-03，kernel 级 5.3×，逐位对齐 llama.cpp ARM kernel） |
+| IQ2_XXS (UD) | ~210 | 4.4 | ⚠️ 输出偏 | IQ2_XXS × Q8K scalar（单 block bit-exact，输出与 IQ3_XXS 略不同）；aarch64 另走 NEON（2026-12-03，kernel 级 6.1×，逐位对齐 llama.cpp ARM kernel） |
+| IQ1_M (UD) | ~170 | 4.3 | ⚠️ 输出乱 | IQ1_M × Q8K scalar（1.75 bpw 本就精度极低）；aarch64 另走 NEON（2026-12-03，kernel 级 4.4×，逐位对齐 llama.cpp ARM kernel） |
+| IQ1_S (UD) | ~150 | 4.7 | ⚠️ 输出乱 | IQ1_S × Q8K scalar（1.5 bpw）；aarch64 另走 NEON（2026-12-03，kernel 级 4.0×，逐位对齐 llama.cpp ARM kernel） |
 
 **关键加速对比**（与 2026-08-29 修复前）：
 
@@ -206,7 +206,8 @@ src/ops/kernel/
 
 src/ops/quant/
 ├── avx2_k.rs            # 共享 K-quant / IQ4_XS / IQ4_NL / Q2_K / Q3_K AVX2 内核
-├── neon_k.rs            # aarch64 NEON：IQ4_NL × Q8K（与 AVX2 同源 1 ULP drift）
+├── neon_k.rs            # aarch64 NEON：IQ4_NL × Q8K、Q4_K/Q5_K/Q6_K × Q8K、
+│                        #   以及七个 IQ 类型（逐位对齐 llama.cpp 的 ARM kernel）
 ├── fuse.rs              # FFN gate+up 融合
 ├── iq_tables.rs         # IQ 表查查表（LUT）
 ├── q8_0.rs              # Q8_0 量化
@@ -215,7 +216,10 @@ src/ops/quant/
 
 ### 4.1 已知未实现
 
-- **IQ2_XXS / IQ2_XS / IQ3_XXS / IQ1_S / IQ3_S / IQ2_S / IQ1_M kernel**：仅在 `GGMLType` enum 注册（`src/core/tensor.rs:32-45`），其中 IQ3_XXS / IQ2_XXS / IQ1_M / IQ1_S 已有 scalar kernel（精度受损），其余仍 panic。
+- **IQ2_XXS / IQ2_XS / IQ3_XXS / IQ1_S / IQ3_S / IQ2_S / IQ1_M kernel**：✅ 2026-12-03 完成
+  aarch64 侧。七个类型在 x86 走 `avx2_k.rs`（2026-11-21 移植），在 aarch64 走 `neon_k.rs`
+  （2026-12-03 移植）。两侧各自与 llama.cpp **同架构** 的 kernel 逐位一致——x86 对齐它的
+  AVX2 kernel，aarch64 对齐它的 ARM NEON kernel（两者浮点归约顺序本就不同，不能互相比较）。
 - **Q2_K / Q3_K 全 SIMD 覆盖**：✅ 2026-11-21 完成。`avx2_k.rs` 的 Q2_K / Q3_K kernel 已按 llama.cpp
   结构重写（全 SIMD 解包 + maddubs + 单 i32 累加器），不再有标量循环与窄水平归约；NEON 路径仍为 scalar。
 
