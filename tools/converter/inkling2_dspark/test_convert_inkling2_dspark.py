@@ -183,6 +183,11 @@ class Inkling2DSparkConverterTest(unittest.TestCase):
                 "joint_proj.weight",
             ):
                 self.assertIn(expected, names)
+            # No `d2t`: the Inkling 2 DSpark draft drafts with the *target's*
+            # output head, so the draft's logits already carry the target's
+            # vocabulary. Upstream's dflash loader treats `d2t` as optional
+            # and only needs it when the head projects past the target's
+            # vocabulary (a reduced draft vocab).
             self.assertNotIn("d2t", names)
 
             # ggml stores the dims reversed: (in, out) for a projection.
