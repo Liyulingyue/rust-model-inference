@@ -1,4 +1,4 @@
-use crate::models::diffusion::z_image::dit::TorchMt19937;
+use crate::core::rng::TorchMt19937;
 
 pub struct TorchNormalRng;
 

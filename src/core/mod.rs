@@ -16,6 +16,7 @@
 //! - [`thread_pool`]: ComputePool
 //! - [`scratchpad`]: ExecutionScratchpad, KvCache (F16/F32)
 //! - [`traits`]: Layer trait, ExecContext, ModelConfig
+//! - [`rng`]: TorchMt19937, the PyTorch-parity random stream
 //!
 //! Dependency rules (Phase 5A):
 //! - `tensor` / `memory` / `thread_pool` / `scratchpad` are foundational
@@ -24,12 +25,14 @@
 //! - `loader` depends on `tensor` (uses MetaValueType, TensorInfo).
 //! - `model` depends on `tensor` and `traits`.
 //! - `tokenizer` depends on `tensor` (uses MetaValue for vocab loading).
+//! - `rng` is foundational (depends on nothing else in `core`).
 
 pub mod loader;
 pub mod memory;
 pub mod model;
 pub mod ngram;
 pub mod prefill;
+pub mod rng;
 pub mod scratchpad;
 pub mod sentencepiece;
 pub mod tensor;
