@@ -5558,6 +5558,23 @@ GPU 再去转录它，于是**只有一份 shader**、**没有架构分支**。
 AVX2 改写后**浮点工作量变少**：8-lane 向量 fma + 末尾宽对树 ⇒ 1 次标量 fma，
 末尾树消失。
 
+**x86 的 CPU 数值会变，aarch64 的不会**：AVX2 改写成规范顺序后，x86 上 CPU 的
+结果不再与 `main` 逐位相同（aarch64 上 CPU 一个字节都没动，因为 NEON 内核本来
+就是规范顺序的事实来源）。长文本的 greedy 解码因此可能在某个 token 上分叉：
+2026-12-03 在 x86_64 上实测，同一个 prompt（96 token）下 `main` 的 CPU 输出与
+本分支的 CPU 输出在第一句之后就分叉——两边都是通顺的文本，只是选词不同。
+
+**x86_64 + NVIDIA L20 的复核**（2026-12-03，真权重 `Qwen3-0.6B-Q4_K_M.gguf` /
+`Qwen3-0.6B-Q5_K_M.gguf`，取自 ModelScope `unsloth/Qwen3-0.6B-GGUF`）：
+
+| 检查 | 结果 |
+|---|---|
+| `vulkan::matmul_iq::gpu_cpu_parity` | 9 passed / 0 failed；Q2_K / Q3_K / Q4_K / Q5_K / Q6_K 的投影 GPU↔CPU **逐位一致**（q6_k 151936 行） |
+| `q4_k_tiled_all_shapes_bitwise` | 四种形状 × rows=1/4 全部 0/N differ |
+| `q4_k_tiled_tail_chunk_bitwise` | n_in=3072 尾块：Q4_K / Q5_K 各 0/16192 differ（rows=253） |
+| `q5_k_tiled_gpu_matches_cpu_bitwise` | 607744 个值逐位一致 |
+| E2E `Qwen3-0.6B-Q4_K_M --compute vulkan --kv-cache f16` | 与同次运行的 CPU 输出逐 token 相同；`vk_ops_check` 的 K-quant 算子 `max_abs=0.000e0` |
+
 **GPU 侧的改动**：
 
 * 普通路径（`q4_k_matmul.comp` / `q5_k_matmul.comp`）：删掉 `push[14]` 的模式
