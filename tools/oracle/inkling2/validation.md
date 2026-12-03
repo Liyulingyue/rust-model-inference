@@ -293,6 +293,7 @@ Measured on `LuceLoop-26B-Fast-IQ4_NL.gguf` with
 | the acceptance rate, 16 tokens | `14/14 accepted (1.00000)`, the same 1.0 upstream reports for the same generation |
 | HTTP `POST /v1/chat/completions` | the same content and the same 16 completion tokens as the plain server |
 | HTTP `stream: true` | the same content in the deltas |
+| HTTP with one tool (160 tokens) | the same `tool_calls` as the plain server: `get_weather` / `{"city":"北京"}`, `finish_reason: tool_calls`, 68 completion tokens |
 
 The upstream reference for the whole path is
 `ggml-org/llama.cpp@master` (`src/models/dflash.cpp::build_inject_ctx_mix`,
