@@ -132,6 +132,10 @@ jobs:
           test_bin=$(python3 -c 'import json; print(next(r["executable"] for line in open("target/aarch64-test-build.jsonl") if (r := json.loads(line)).get("executable") and r["target"]["kind"] == ["lib"]))')
           RMI_REQUIRE_DOTPROD=1 qemu-aarch64 -L /usr/aarch64-linux-gnu -cpu max "$test_bin" ops::quant::neon_parity --test-threads=1
           RMI_REQUIRE_DOTPROD=1 qemu-aarch64 -L /usr/aarch64-linux-gnu -cpu max "$test_bin" ops::quant::iq_tables --test-threads=1
+          # The F32 NEON kernels (per-token and the token-tiled batched one)
+          # are bit-comparison tests against the scalar reference and against
+          # the per-token loop, so they run the same way on the emulator.
+          RMI_REQUIRE_DOTPROD=1 qemu-aarch64 -L /usr/aarch64-linux-gnu -cpu max "$test_bin" ops::kernel::f32::neon --test-threads=1
 
   vulkan:
     name: Vulkan compile and shaders
