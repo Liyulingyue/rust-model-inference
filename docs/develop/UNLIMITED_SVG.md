@@ -8,6 +8,21 @@ The RADV NAVI31 device test exercises two batches, including a partial final bat
 
 The 2048px model has 192 SAM batches across 12 blocks. When all batches select Vulkan, fusion removes 192 compute submissions and one 2.25 GiB copy of the expanded activations in each direction. The up biases account for 2.25 MiB of additional host writes.
 
+## Apple M3 Max measurements
+
+The serial CLI runs used macOS arm64, MoltenVK 1.4.2, the same original BF16 checkpoint, the same `shapes` raster, eight threads and a 384-token budget. Both Rust variants used `release-fast` with `vulkan,parity-trace`. The split control restored the three fusion source files to the previous implementation on the same build base. The pinned PyTorch reference used F32 computation on CPU. Its wall time was 90.24 s, including source verification and output.
+
+| Rust mode | Startup and vision (s) | Prefill (s) | Decode and write (s) | Wall (s) | Vulkan submissions |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| CPU | 665.99 | 88.69 | 407.92 | 1162.60 | 0 |
+| Split Auto | 283.55 | 63.81 | 419.07 | 766.43 | 409 |
+| Fused Auto | 435.97 | 65.57 | 259.04 | 760.58 | 217 |
+| Fused strict Vulkan with parity tracing | 645.83 | 69.48 | 346.53 | 1061.85 | 3,529 |
+
+All four CLI runs and PyTorch produced identical SVG bytes. The Auto runs offloaded 24 decoder prefill projections and kept single-token decoder projections on CPU. The strict run also offloaded 3,312 single-token decoder projections and wrote numerical checkpoint traces. With Auto, SAM submissions went from 384 to 192. SAM readback dropped by 2,415,919,104 bytes and host writes by 2,413,559,808 bytes. The median interval between consecutive FFN batch completions within a SAM block fell from 47.39 ms to 10.22 ms across 180 intervals per run. The interval includes command submission, synchronization and host processing.
+
+Other processes saturated this Mac during the comparison. A stack sample of the CPU run spent most active samples in SAM attention's NEON value reduction. The split and fused Auto runs spent substantially different times in vision and decode. Their 5.85 s wall-time difference is a single observation under shared load. [Machine-readable measurements](../../tools/oracle/unlimited_svg/performance.json)
+
 ## Split SAM feed-forward projection offload
 
 The initial SAM offload sent the two feed-forward projections to the shared Vulkan linear executor in separate submissions in batches of 1,024 rows. The host applied GELU between submissions. The decoder placed its Q/K/V/O projections on Vulkan in strict mode.

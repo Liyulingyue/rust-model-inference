@@ -43,5 +43,198 @@
       "sam_on_cpu": {"submissions": 3385, "transfer_submissions": 48, "host_write_bytes": 147210276, "host_read_bytes": 294420608, "peak_allocation_bytes": 214250512},
       "sam_on_vulkan": {"submissions": 3793, "transfer_submissions": 72, "host_write_bytes": 3167109156, "host_read_bytes": 3314319488, "peak_allocation_bytes": 288830096}
     }
+  },
+  "sam_ffn_fusion_macos": {
+    "date": "2026-12-03",
+    "timezone": "Asia/Shanghai",
+    "platform": "macOS arm64",
+    "cpu_and_gpu": "Apple M3 Max",
+    "vulkan_driver": "MoltenVK 1.4.2",
+    "rust_commit": "c81042e52a0329408d8c0d8f00edb428e102b3a8",
+    "split_restored_source_commit": "332d918ba47a1f2ee36dd5b536b8b6dd53cbc644",
+    "rust_profile": "release-fast",
+    "rust_features": [
+      "vulkan",
+      "parity-trace"
+    ],
+    "weight_sha256": "50b172bc0f6537cb5c941f3fd0e449e0a96758f2dafde79d42799c648f818cdc",
+    "fixture_sha256": "7dc630d6b4d49ec3319c71117ec82526d7e7e7d344570574408044bc44e39cab",
+    "threads": 8,
+    "max_new_tokens": 384,
+    "generated_tokens": 138,
+    "pytorch_reference": {
+      "torch": "2.9.1",
+      "device": "cpu",
+      "dtype": "f32",
+      "wall_seconds": 90.24,
+      "load_seconds": 3.926,
+      "vision_seconds": 28.763,
+      "decoder_seconds": 40.379,
+      "svg_sha256": "82b42bec8f661b3e3bedebb538867fad9e7b892ff0c3191f59994979a2a3dfa2"
+    },
+    "runs": [
+      {
+        "variant": "fused",
+        "mode": "cpu",
+        "trace": false,
+        "binary_sha256": "c96ca86ea96ae8e957d80481369cd27b06d1a6fbdc712124b0f9be5ee2061ae8",
+        "svg_sha256": "82b42bec8f661b3e3bedebb538867fad9e7b892ff0c3191f59994979a2a3dfa2",
+        "sam_projections": 0,
+        "sam_fused": 0,
+        "prefill_vulkan": 0,
+        "decode_vulkan": 0,
+        "after_sam": {},
+        "device": {},
+        "gpu_profile": [],
+        "wall_seconds": 1162.596,
+        "startup_and_vision_seconds": 665.993,
+        "prefill_seconds": 88.687,
+        "decode_and_write_seconds": 407.916,
+        "process_cpu_seconds": 1852.475,
+        "load_average_1m_start": 154.59,
+        "load_average_1m_end": 119.12
+      },
+      {
+        "variant": "split",
+        "mode": "auto",
+        "trace": false,
+        "binary_sha256": "d0a18d75b2b26a5cbc7f251298e04582f4980bff79926191c060bdc2d3013d78",
+        "svg_sha256": "82b42bec8f661b3e3bedebb538867fad9e7b892ff0c3191f59994979a2a3dfa2",
+        "sam_projections": 384,
+        "sam_fused": 0,
+        "prefill_vulkan": 24,
+        "decode_vulkan": 0,
+        "after_sam": {
+          "submissions": 385,
+          "static_uploads": 25,
+          "static_upload_bytes": 113247296,
+          "host_write_bytes": 3019898916,
+          "host_read_bytes": 3019899008,
+          "transfer_submissions": 0,
+          "live_allocation_bytes": 284111488,
+          "peak_allocation_bytes": 284111488
+        },
+        "device": {
+          "submissions": 409,
+          "static_uploads": 73,
+          "static_upload_bytes": 270533696,
+          "host_write_bytes": 3150151716,
+          "host_read_bytes": 3280404608,
+          "transfer_submissions": 0,
+          "live_allocation_bytes": 210973696,
+          "peak_allocation_bytes": 284111488
+        },
+        "gpu_profile": [
+          "[GPU-TRACE] submissions=409",
+          "[GPU-TRACE] record   (end+reset_fences+submit+wait): 5941.0ms total, 14.526ms/submission",
+          "[GPU-TRACE]   queue_submit: 41.6ms total, 0.102ms/submission",
+          "[GPU-TRACE]   wait_for_fences (GPU executes): 5898.5ms total, 14.422ms/submission",
+          "[GPU-TRACE] reset+begin_command_buffer: 2.9ms total, 0.007ms/submission"
+        ],
+        "wall_seconds": 766.426,
+        "startup_and_vision_seconds": 283.547,
+        "prefill_seconds": 63.808,
+        "decode_and_write_seconds": 419.071,
+        "process_cpu_seconds": 1369.995,
+        "load_average_1m_start": 58.43,
+        "load_average_1m_end": 208.68,
+        "sam_batch_median_ms": 47.389,
+        "sam_batch_intervals": 180
+      },
+      {
+        "variant": "fused",
+        "mode": "auto",
+        "trace": false,
+        "binary_sha256": "c96ca86ea96ae8e957d80481369cd27b06d1a6fbdc712124b0f9be5ee2061ae8",
+        "svg_sha256": "82b42bec8f661b3e3bedebb538867fad9e7b892ff0c3191f59994979a2a3dfa2",
+        "sam_projections": 0,
+        "sam_fused": 192,
+        "prefill_vulkan": 24,
+        "decode_vulkan": 0,
+        "after_sam": {
+          "submissions": 193,
+          "static_uploads": 25,
+          "static_upload_bytes": 113247296,
+          "host_write_bytes": 606339108,
+          "host_read_bytes": 603979904,
+          "transfer_submissions": 0,
+          "live_allocation_bytes": 284111488,
+          "peak_allocation_bytes": 284111488
+        },
+        "device": {
+          "submissions": 217,
+          "static_uploads": 73,
+          "static_upload_bytes": 270533696,
+          "host_write_bytes": 736591908,
+          "host_read_bytes": 864485504,
+          "transfer_submissions": 0,
+          "live_allocation_bytes": 210973696,
+          "peak_allocation_bytes": 284111488
+        },
+        "gpu_profile": [
+          "[GPU-TRACE] submissions=217",
+          "[GPU-TRACE] record   (end+reset_fences+submit+wait): 3235.0ms total, 14.908ms/submission",
+          "[GPU-TRACE]   queue_submit: 32.3ms total, 0.149ms/submission",
+          "[GPU-TRACE]   wait_for_fences (GPU executes): 3202.2ms total, 14.757ms/submission",
+          "[GPU-TRACE] reset+begin_command_buffer: 2.0ms total, 0.009ms/submission"
+        ],
+        "wall_seconds": 760.581,
+        "startup_and_vision_seconds": 435.971,
+        "prefill_seconds": 65.572,
+        "decode_and_write_seconds": 259.037,
+        "process_cpu_seconds": 1442.907,
+        "load_average_1m_start": 119.12,
+        "load_average_1m_end": 58.43,
+        "sam_batch_median_ms": 10.223,
+        "sam_batch_intervals": 180
+      },
+      {
+        "variant": "fused",
+        "mode": "vulkan",
+        "trace": true,
+        "binary_sha256": "c96ca86ea96ae8e957d80481369cd27b06d1a6fbdc712124b0f9be5ee2061ae8",
+        "svg_sha256": "82b42bec8f661b3e3bedebb538867fad9e7b892ff0c3191f59994979a2a3dfa2",
+        "sam_projections": 0,
+        "sam_fused": 192,
+        "prefill_vulkan": 24,
+        "decode_vulkan": 3312,
+        "after_sam": {
+          "submissions": 193,
+          "static_uploads": 25,
+          "static_upload_bytes": 113247296,
+          "host_write_bytes": 606339108,
+          "host_read_bytes": 603979904,
+          "transfer_submissions": 0,
+          "live_allocation_bytes": 284111488,
+          "peak_allocation_bytes": 284111488
+        },
+        "device": {
+          "submissions": 3529,
+          "static_uploads": 73,
+          "static_upload_bytes": 270533696,
+          "host_write_bytes": 753549348,
+          "host_read_bytes": 898400384,
+          "transfer_submissions": 0,
+          "live_allocation_bytes": 210973696,
+          "peak_allocation_bytes": 284111488
+        },
+        "gpu_profile": [
+          "[GPU-TRACE] submissions=3529",
+          "[GPU-TRACE] record   (end+reset_fences+submit+wait): 15510.2ms total, 4.395ms/submission",
+          "[GPU-TRACE]   queue_submit: 552.5ms total, 0.157ms/submission",
+          "[GPU-TRACE]   wait_for_fences (GPU executes): 14946.5ms total, 4.235ms/submission",
+          "[GPU-TRACE] reset+begin_command_buffer: 26.1ms total, 0.007ms/submission"
+        ],
+        "wall_seconds": 1061.849,
+        "startup_and_vision_seconds": 645.834,
+        "prefill_seconds": 69.482,
+        "decode_and_write_seconds": 346.533,
+        "process_cpu_seconds": 2143.93,
+        "load_average_1m_start": 208.68,
+        "load_average_1m_end": 38.46,
+        "sam_batch_median_ms": 20.631,
+        "sam_batch_intervals": 180
+      }
+    ]
   }
 }

@@ -126,3 +126,16 @@ The runtime at `47018e89811ec7b3570af91f5c4100883f110c07` repeated 14 real-weigh
 | GGUF Q8_0 | Auto CLI | `triangle` | 2.23e-5 | 131 / 131 |
 
 The device unit test passed with a partial final batch, projection biases and a residual. Strict CLI with the Vulkan ICD unavailable returned exit 1. The shared Unlimited-OCR-2 CPU path passed all 259 checkpoints and reproduced the earlier text SHA256 `e96c1092fef687ba25bef5055c24af640e81826d5aaf8caca25f26afe6093343`. The four CLI integration tests passed, and the macOS full library suite repeated the same 12 failures as the baseline. Remote numerical records are under `target/usvg-opt/validate/`. [Performance measurements](../../../docs/develop/UNLIMITED_SVG.md)
+
+## Fused SAM feed-forward validation on Apple M3 Max
+
+The December 3, 2026 (Asia/Shanghai) runs used MoltenVK 1.4.2, eight threads and the `shapes` raster with PNG SHA256 `7dc630d6b4d49ec3319c71117ec82526d7e7e7d344570574408044bc44e39cab`. The local copy of the ModelScope checkpoint passed all pinned hashes, and the Q8_0 conversion reproduced the published export SHA256 above. The PyTorch 2.9.1 reference widened the same stored weights to F32 on CPU for each comparison.
+
+| Stored weights | Mode and entry | Relative RMSE, SAM / projection / max logit | Max absolute logit error | Matched contexts | Greedy tokens matched |
+| --- | --- | --- | ---: | ---: | ---: |
+| Original BF16 | Strict Vulkan CLI at `c81042e52` | 3.86e-6 / 1.68e-5 / 2.44e-5 | 5.75e-4 | 16 | 138 / 138 |
+| GGUF Q8_0 | Auto HTTP at `e224b0922` | 3.80e-6 / 2.01e-5 / 8.06e-5 | 2.70e-3 | 16 | 138 / 138 |
+
+Both runs matched the prompt IDs and normalized pixels exactly. Both matched their respective reference SVG bytes, with render RMSE 0 and foreground IoU 1.0. The BF16 CLI executed 192 fused SAM batches, 24 decoder prefill projections and 3,312 single-token decoder projections on Vulkan. The Q8_0 HTTP request executed 192 fused SAM batches and 24 decoder prefill projections on Vulkan. The valid request returned 200 in 721.21 s with checkpoint tracing enabled. Invalid base64 and a zero token budget each returned 400.
+
+The partial-final-batch SAM device test and two shared grouped linear tests passed on MoltenVK. The six Python converter and comparator tests passed. After merging upstream, both model entry points remained in CLI help and the Tessera-only preview option rejected Unlimited-SVG. [Performance measurements](../../../docs/develop/UNLIMITED_SVG.md)
