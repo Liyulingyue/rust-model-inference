@@ -663,13 +663,30 @@
     "hardware": "Apple M3 Max",
     "rust_commit": "0bddd193917cc593b5d38625b910390ec3e58ad2",
     "gguf_sha256": "bef45219b5862c26d6898eedf76dd3a720020cce7e2ef27761db1e60f6b4e166",
-    "input": "Fixed WELCOME sign prompt, 1024 x 1024, seed 42, one step",
+    "input": "Fixed WELCOME sign and blue-circle reference prompts, 1024 x 1024, seed 42, one step",
     "host_threads": 12,
     "cli_generate": {
       "conditioning_s": 55.195,
       "denoise_s": 604.942,
       "decode_s": 51.982,
       "wall_s": 718.785,
+      "host_attention_calls": 34,
+      "cumulative_submissions": 0
+    },
+    "http_generate": {
+      "conditioning_s": 71.485,
+      "denoise_s": 722.820,
+      "decode_s": 55.512,
+      "request_s": 850.442,
+      "wall_s": 863.049,
+      "host_attention_calls": 34,
+      "cumulative_submissions": 0
+    },
+    "cli_edit": {
+      "conditioning_s": 135.898,
+      "denoise_s": 1949.449,
+      "decode_s": 64.192,
+      "wall_s": 2156.743,
       "host_attention_calls": 34,
       "cumulative_submissions": 0
     }
