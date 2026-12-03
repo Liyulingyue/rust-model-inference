@@ -140,24 +140,45 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       但需要 x86 机器实测）；② 把 CPU clamp 收到 ±80 与 shader 对齐（牺牲 [80, 88.4]
       的精度，换 CPU↔GPU 一致）；③ 维持现状，把三者的边界写进文档。
        **必须在 x86 上实测才能定，不能在 aarch64 上单方面决定。**
-- [ ] **两份 F16 shader 改动缺 aarch64 / 真实权重验证（Timestral F16 路径 + NEON 回退）** —
+- [x] **两份 F16 shader 改动缺 aarch64 / 真实权重验证（Timestral F16 路径 + NEON 回退）** —
       合并 `e0d01a7` 的解算对 `shaders/glsl/f16_matmul_tiled.comp` 加了
       `transposed = (group_count != CONV_GROUP) && (q8_stride == 2)` 分派（同时保住
       Timestral 的转置权重与 Z-Image conv / 行主序 F16 的行主序权重），并把
       `f16_matmul.comp` 的 NEON「连续 64 元素块」加载**回退**成 stride-16。
-      两条路径本机都**没能验证**：
-      - **Timestral F16**：`src/vulkan/timestral.rs:226` 走 `record_transposed_float_matmul_rows`
-        （F16 置 `q8_stride=2`）→ 命中 transposed 分支。公式与 main `f4aa9d1`(#198) 修好
-        Timestral 时用的完全一致，属**代码推断**；本机没有 Timestral 权重，未实测。
-      - **`f16_matmul.comp` 的 NEON 回退**：模式 2 只在 aarch64 NEON 走
-        （`attention_dot_mode()` 中 x86 走模式 8），本机是 x86 且 **CI 无 aarch64 作业** →
-        该分支**从未被编译或测试**，只能确认「回到 `afed6d4`(#192) 之前的行为」。
-      已实证的部分：conv 侧 main 偏差 **9.01** → 本分支 **~1e-6**（`RUST_GPU_MIN_OUTPUTS=0`
-      下 `vulkan_vae_convolution_matches_cpu_across_tiles` 通过）；行主序 F16 tiled 由
-      `batched_linear_device_f16_tiled_preserves_storage_layouts` 覆盖。
-      选项：① 加 aarch64 CI 作业（至少 `cargo check --features vulkan` + shader 编译）；
-      ② 在 arm 机器上跑 Timestral F16（209M）的 GPU 路径并对 llama.cpp oracle；
-      ③ 把 #198 的 conv 回归与本分支的 `transposed` 分派反馈给 main。
+      两条路径都已实测（2026-12-03，aarch64 主机 + NVIDIA GB10，驱动 580.173.02）：
+      - **Timestral F16（真权重 + 官方 oracle）**：`models/Timestral-209M-f16.gguf`
+        走 `--compute vulkan`，`src/vulkan/timestral.rs:226` 的
+        `record_transposed_float_matmul_rows`（F16 置 `q8_stride=2`）确实命中转置分支。
+        `tools/oracle/timestral/parity.py`（oracle = 上游 `a534bdbd`，PyTorch 2.15）
+        10 个用例 × Vulkan/SIMD，两个后端各 **3,394 个检查点**全部通过 F16 容差带
+        （atol `4e-2` / rtol `1e-1` / rms_rtol `6e-2`），每个 Transformer 块实际记录
+        **252 个投影/Timestral dispatch**（CPU 回退不算通过）。最差最终 NRMSE
+        `7.04e-3`（多变量用例），同一用例 CPU（SIMD）`4.80e-3`——同量级，差异来自
+        F16 权重本身而非 GPU/CPU 分歧。证据：[gpu_f16_verification.json](../../tools/oracle/timestral/gpu_f16_verification.json)。
+        **附带结论**：此前"F16 没有设备 kernel"的说法不成立——F16 权重以半精度转置
+        上传、`f16_matmul_tiled.comp` 的转置分支读它，仓库里 `gpu_supports()` 对 F16
+        的拒绝与 harness 的 `NO_DEVICE_KERNEL` 一并改掉。
+      - **`f16_matmul.comp` 的 NEON 回退（模式 2）**：仓库里已有逐位对拍的设备测试
+        `vulkan::ops::tests::vulkan_f16_neon_prepared_matches_cpu_bits`（aarch64 专用、
+        `#[ignore]` 需要设备），它把 GPU 的 F16 prepared matmul 与 CPU 的
+        `dot_f16_f16_bytes` 逐位比对；本机（aarch64 + fhm，`attention_dot_mode()`
+        选模式 2）**逐位通过**（`max_abs=0.000e0 max_rel=0.000e0`），即 stride-16
+        加载回退后的行为与 CPU 的 NEON 累加顺序一致。复现：
+        `cargo test --features vulkan --lib vulkan_f16_neon_prepared_matches_cpu_bits -- --ignored --nocapture`。
+      - **CI（选项①）**：aarch64 作业新增 `cargo check --features vulkan --target
+        aarch64-unknown-linux-gnu --lib`——设备路径的 aarch64 分支（`attention_dot_mode()`
+        的模式 2/4 选择）此前从未在 CI 编译过。顺带修好该作业的第一步：交叉工具链原本
+        装在**下一步**，而 `reqwest -> rustls -> ring` 的 build script 要为目标编译
+        C/汇编 → `cargo check --target` 以 101 退出 → QEMU 那步从来没跑过，aarch64
+        kernel 在 CI 上零覆盖。
+      - **选项③已过期**：转置分派来自 #189、conv 修复来自 #198，两者都已在 main；
+        缺的只是验证，本次补齐。
+      已实证的部分保持不变：conv 侧 main 偏差 **9.01** → 本分支 **~1e-6**
+      （`RUST_GPU_MIN_OUTPUTS=0` 下 `vulkan_vae_convolution_matches_cpu_across_tiles` 通过）；
+      行主序 F16 tiled 由 `batched_linear_device_f16_tiled_preserves_storage_layouts` 覆盖。
+      **未覆盖**：CI 的 QEMU 步骤至今没有真正执行过（本次修好顺序后它才第一次会跑），
+      IQ NEON 的两个 QEMU 过滤器与新增的 F32 NEON 过滤器是否在模拟器下通过仍待观察；
+      QEMU 下没有 Vulkan 设备，模式 2 的逐位测试无法进 CI。
 - [ ] **parity-trace 路径在 GPU 上自死锁（`RMI_PARITY_TRACE` 一开就永久挂起）** — 2026-11-09 定位；
       **main 与本分支都有**（共享代码 `src/vulkan/qwen35.rs`），不是某条分支引入的。
       **现象**：编译了 `parity-trace` feature 且设置了 `RMI_PARITY_TRACE`（**空字符串也算** ——
