@@ -1,4 +1,5 @@
 use crate::app::cli::{AstronexCliOptions, LongCatCliOptions, ZImageCliOptions};
+use crate::core::rng::TorchMt19937;
 use crate::core::tensor::TensorSource;
 use crate::core::thread_pool::ComputePool;
 use crate::core::tokenizer::BPETokenizer;
@@ -16,7 +17,6 @@ use crate::models::diffusion::pig;
 use crate::models::diffusion::qwen_image_2_1::{
     config_from_source, prepare_dit_inputs, validate_dit, QwenImage21Dit,
 };
-use crate::models::diffusion::z_image::dit::TorchMt19937;
 use crate::models::diffusion::z_image::vae::FluxVae;
 use crate::models::diffusion::z_image::{ZImageOptions, ZImagePipeline, ZImageRgb};
 use crate::models::diffusion::DiffusionPipeline;
@@ -1350,7 +1350,8 @@ pub fn run_qwen_image_2_1_cli(
         values
     } else {
         let mut values = vec![0.0; len];
-        crate::models::diffusion::z_image::dit::TorchMt19937::new(options.seed.unwrap_or(42) as u64).fill_normal_sd_cpp(&mut values);
+        crate::core::rng::TorchMt19937::new(options.seed.unwrap_or(42) as u64)
+            .fill_normal_sd_cpp(&mut values);
         values
     };
     // The DiT GGUF stores its tensors bare while the model reads the

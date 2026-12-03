@@ -1,5 +1,5 @@
-use super::dit::TorchMt19937;
 use super::{validate_component, Component, ZImageRgb};
+use crate::core::rng::TorchMt19937;
 use crate::core::tensor::{GGMLType, TensorSource};
 use crate::core::thread_pool::ComputePool;
 use crate::ops::{dot_f16_f16_bytes, f32_to_f16, silu_inplace, softmax_inplace};
