@@ -181,9 +181,9 @@ class Inkling2DSparkConverterTest(unittest.TestCase):
                 "markov_w2.bias",
                 "mask_embd.weight",
                 "joint_proj.weight",
-                "d2t",
             ):
                 self.assertIn(expected, names)
+            self.assertNotIn("d2t", names)
 
             # ggml stores the dims reversed: (in, out) for a projection.
             _type, dims, _length = written["blk.0.attn_q.weight"]
