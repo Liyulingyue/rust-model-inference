@@ -570,5 +570,22 @@
       "device_vae_convolutions": 37
     },
     "context": "Observed runtime under local workloads. The CPU HTTP request overlapped with separate PyTorch diagnostics."
+  },
+  "macos_reference_edit_2026_12_03": {
+    "hardware": "Apple M3 Max",
+    "rust_commit": "7dda7d630de9d1504d2083c4b951cc95f15be0f4",
+    "input": "Blue-circle RGBA reference, orange-circle edit prompt, 1024 x 1024 output, seed 42, one step",
+    "gguf_sha256": "17626f007b8eb8ddadc01dfbbd568a50c0ed5e6e5672a10d45c1c5ea15e4c232",
+    "rust_q6_k_cpu_http": {
+      "host_threads": 12,
+      "conditioning_s": 158.671,
+      "denoise_s": 1814.157,
+      "decode_s": 61.900,
+      "request_s": 2034.904,
+      "wall_s": 2036.800,
+      "host_attention_calls": 34,
+      "cumulative_submissions": 0
+    },
+    "context": "Observed runtime under concurrent local validation workloads."
   }
 }

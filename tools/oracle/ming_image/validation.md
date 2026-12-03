@@ -902,6 +902,12 @@ passed with final latent relative RMSE `7.74e-6` and PNG MAE `0.00143862`.
 The maximum channel difference was one byte. The independently computed
 direct condition accounts for the PNG gate failure on this sample.
 
+An official F32 three-step replay compared the original conditions with
+both Rust conditions using the same noise and schedule. The first latent
+update passed at relative RMSE `0.0127438`. The second reached `0.330241`
+and exceeded the `0.03` gate. The last scheduler update had zero step
+size. The resulting PNG had MAE `27.1737` and alpha MAE `60.1363`.
+
 The Mac repeated the repository Q8_0 export in 206.21 seconds. The resulting
 26,947,367,424 bytes reproduced the Linux pack SHA-256
 `d48e1ec3ef371b74fb644f635f0befe2a41d39dd09b93f967a624fd1e4a37d00`.
@@ -937,7 +943,7 @@ of one byte. Strict CLI and HTTP edits matched by SHA-256
 `2262378d03f118ba2de7646fc03d711940428c36365c0a64a384f32d4ee02447`.
 The edit PNG passed against the Auto CLI edit with MAE `0.000186205` and a
 maximum channel difference of one byte. Q8_0 has completed all 12 runtime
-combinations across the two hosts. The matrix for all formats reaches 60 of
+combinations across the two hosts. The matrix for all formats reaches 61 of
 132 combinations.
 
 The independent BF16 vision run used the transparent image from the window
@@ -1020,7 +1026,7 @@ passing shared-conditioning generation comparison against the reference.
 | Q4_1 GGUF | Implemented / not run | Implemented / not run | CLI generation passed all 45 same-pack checks with common conditioning. CLI edit and HTTP pending. |
 | Q4_K GGUF | Implemented / not run | HTTP generation ran on RADV and passed the comparison against strict CLI. CLI and HTTP editing pending. | CLI generation and all 45 same-pack diffusion and image checks passed with common conditioning. Chained Bailing replay exceeded the text gate. CLI edit and HTTP pending. |
 | Q5_K GGUF | CLI generation and editing completed on CPU and passed the PNG comparisons against strict Vulkan. HTTP pending. | CLI and HTTP generation and editing ran on RADV with matching PNGs for each capability. Both tasks passed the PNG comparisons against strict Vulkan. | CLI and HTTP generation and editing ran on RADV with matching PNGs for each capability. CLI generation passed all 45 same-pack checks with common conditioning. |
-| Q6_K GGUF | CLI generation and editing completed on CPU and passed the PNG comparisons against strict Vulkan. HTTP generation returned 200 on the Mac. HTTP editing is pending. | CLI and HTTP generation and editing ran on RADV with matching PNGs for each capability. Both tasks passed the PNG comparisons against strict Vulkan. | CLI and HTTP generation and editing ran on RADV with matching PNGs for each capability. CLI generation passed all 45 same-pack checks with common conditioning. |
+| Q6_K GGUF | CLI generation and editing completed on CPU and passed the PNG comparisons against strict Vulkan. Both HTTP requests returned 200 on the Mac. | CLI and HTTP generation and editing ran on RADV with matching PNGs for each capability. Both tasks passed the PNG comparisons against strict Vulkan. | CLI and HTTP generation and editing ran on RADV with matching PNGs for each capability. CLI generation passed all 45 same-pack checks with common conditioning. |
 
 The GGUF converter passed unit checks for all formats and produced the real
 Q8_0 pack with SHA-256
@@ -1044,6 +1050,12 @@ With that pack, the Mac's explicit CPU HTTP generation returned 200 and a
 1024 × 1024 RGBA PNG in 1,096.980 seconds using 12 host threads. It recorded
 34 CPU DiT attention calls and zero Vulkan submissions. The PNG SHA-256 was
 `6add94c8c105d362dc42fe2e86b21a0facd9af754428ce380486ac97fe19df30`.
+At the same pack SHA-256, the merged `7dda7d63` build returned HTTP 200 and
+a 1024 × 1024 RGBA PNG from `/v1/images/edits` on explicit CPU in 2,034.904
+seconds. It used 12 host threads and recorded 34 CPU DiT attention calls
+with zero Vulkan submissions. The PNG SHA-256 was
+`d7b4f7db8d75a8f98d969cad075468d6c0145fcd196807ccdbcd9af031fc8bd5`.
+Q6_K has completed all 12 runtime combinations across the two hosts.
 
 The matrix applies to both text-to-image and reference editing. The official
 reference produced 1024 × 1024 RGBA outputs for both. The native edit entry
