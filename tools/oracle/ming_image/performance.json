@@ -626,5 +626,37 @@
       "wall_s": 910.629,
       "cumulative_submissions": 11464
     }
+  },
+  "macos_f32_vulkan_2026_12_03": {
+    "hardware": "Apple M3 Max, MoltenVK",
+    "rust_commit": "7dda7d630de9d1504d2083c4b951cc95f15be0f4",
+    "gguf_sha256": "bef45219b5862c26d6898eedf76dd3a720020cce7e2ef27761db1e60f6b4e166",
+    "input": "Fixed WELCOME sign and blue-circle reference prompts, 1024 x 1024, seed 42, one step",
+    "host_threads": 12,
+    "device_attention_calls_per_request": 34,
+    "device_vae_convolutions_per_request": 37,
+    "http_generate": {
+      "conditioning_s": 87.655,
+      "denoise_s": 321.681,
+      "decode_s": 28.261,
+      "request_s": 437.892,
+      "wall_s": 445.286,
+      "cumulative_submissions": 5739
+    },
+    "cli_edit": {
+      "conditioning_s": 345.181,
+      "denoise_s": 553.363,
+      "decode_s": 27.508,
+      "wall_s": 939.564,
+      "cumulative_submissions": 11531
+    },
+    "http_edit": {
+      "conditioning_s": 360.614,
+      "denoise_s": 562.419,
+      "decode_s": 28.840,
+      "request_s": 952.146,
+      "wall_s": 959.532,
+      "cumulative_submissions": 11531
+    }
   }
 }

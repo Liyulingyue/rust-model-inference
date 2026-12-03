@@ -1024,7 +1024,7 @@ passing shared-conditioning generation comparison against the reference.
 | --- | --- | --- | --- |
 | Original mixed BF16/F32 safetensors | CLI and HTTP each completed generation and editing. Generation PNGs matched, and the HTTP edit passed the comparison against strict Vulkan. CLI edit pixel comparison is pending. The full-stack text gate failed. | HTTP generation and edit used RADV and passed comparison against their CLI outputs. The fixed CLI edit also completed on RADV. Mac Auto CLI generation completed on MoltenVK. The independent BF16 text and final image gates failed. Fallback check pending. | CLI generation and edit passed when supplied common conditioning. HTTP generation passed comparison against CPU, and HTTP edit matched CLI pixels. Independent BF16 edit vision alignment remains above the gate. |
 | Native GGUF | CLI generation passed all 45 diffusion and image checks with common conditioning. CLI edit and HTTP pending. | CLI generation returned a 1024 × 1024 RGBA PNG on Vulkan. Independent text and image gates failed. CLI edit and HTTP pending. | Implemented / not run |
-| F32 GGUF | Implemented / not run | CLI and HTTP completed generation and editing on MoltenVK. The PNGs matched across entry points for both tasks. CLI without a Vulkan driver fell back to CPU and passed the image comparison against strict Vulkan. | CLI generation passed all 45 same-pack diffusion and image checks with common conditioning. CLI edit and HTTP pending. |
+| F32 GGUF | Implemented / not run | CLI and HTTP completed generation and editing on MoltenVK. The PNGs matched across entry points for both tasks. CLI without a Vulkan driver fell back to CPU and passed the image comparison against strict Vulkan. | CLI and HTTP completed generation and editing. CLI generation passed all 45 same-pack diffusion and image checks with common conditioning. The strict edit PNG matched across CLI and HTTP on the Mac. |
 | F16 GGUF | CLI generation returned a 1024 × 1024 RGBA PNG on explicit CPU in 2,160.340 seconds and passed the PNG comparison against Auto HTTP. CLI edit and HTTP pending. | HTTP generation used RADV and passed the PNG comparison against CPU CLI. HTTP edit and CLI pending. | CLI generation passed 45 checks. CLI and HTTP editing each passed 47 checks with common conditioning. Both CLI and HTTP capabilities completed on RADV with matching PNGs for each capability. Independent text and image exceeded their gates. |
 | BF16 GGUF | Implemented / not run | CLI generation passed all 45 same-pack diffusion and image checks with common conditioning. CLI edit and HTTP pending. | Implemented / not run |
 | Q8_0 GGUF | CLI generation passed the same-GGUF DiT and decoder checks with common conditioning. CLI edit returned a 1024 × 1024 RGBA PNG. Both HTTP routes passed the same-pack Mac Auto CLI pixel comparisons. The CPU CLI edit pixel comparison is pending. | HTTP generation and edit completed on RADV at `63acd4c`. The edit passed all 47 same-pack diffusion and image checks with common conditioning. Auto CLI generation and editing completed on MoltenVK with the same GGUF. Independent text replay exceeded the gate. | CLI and HTTP generation and editing completed on RADV or MoltenVK. The strict Mac CLI and HTTP edits matched by SHA-256. CLI generation passed the same-GGUF DiT and decoder checks with common conditioning. The image gate against unquantized weights failed. |
@@ -1054,8 +1054,24 @@ edit returned 200 in 903.791 seconds. Both recorded 11,464 submissions and
 returned the same 1024 × 1024 RGBA PNG with SHA-256
 `54d4ec299bfb6f1b9a027963633bf668d91b11ce2be91326284267dd43c7b60a`.
 Each run used 12 host threads and logged 34 DiT attention calls and 37 VAE
-decoder convolutions on MoltenVK. The runtime matrix reached 64 of 132
-combinations across both hosts.
+decoder convolutions on MoltenVK.
+
+The Mac repeated the strict Vulkan F32 edit through both entry points on
+the same build. The CLI completed in 939.564 seconds and HTTP returned 200
+in 952.146 seconds. They produced the same PNG with SHA-256
+`57b9f5f38ecf130a37301953557b37653720b6f2f7e62f71925ba81f64fdbb62`.
+Against the F32 Auto PNG, edit MAE was `0.00108218`. Strict HTTP generation
+returned 200 in 437.892 seconds and passed against the Auto PNG at MAE
+`0.000190973`. The maximum channel difference was one byte for both tasks.
+Strict Vulkan ran 67 additional device linear projections during denoising
+in each task, with 5,739 submissions for generation and 11,531 for editing.
+It kept 34 DiT attention calls and 37 decoder convolutions on the device
+per run. The runtime matrix reached 67 of 132 combinations across both hosts.
+
+With the same F32 GGUF on the Mac, the strict CLI and server each exited
+with status 2 when both `VK_DRIVER_FILES` and `VK_ICD_FILENAMES` pointed to
+a missing ICD manifest. They reported that strict Vulkan requires a usable
+Vulkan device. The Linux Auto CPU fallback above remains a separate case.
 
 The temporary compiled Q6_K search from the Linux export also passed ten
 golden payload checks and three F32/BF16 fixtures on the M3 Max. Its first
