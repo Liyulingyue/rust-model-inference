@@ -1473,5 +1473,31 @@
       "note": "The end-to-end replay still recomputes Flow history. Other work shared the M3 Max."
     },
     "evidence": "streaming-results.json: m3_hift_bounded_streaming"
+  },
+  "m3_q8_0_f16_kv_image_audio": {
+    "host": "Apple M3 Max (64 GiB), MoltenVK 1.4.2",
+    "date": "2026-12-03",
+    "source": "7c8efd97b29e9f95f6f0f0a5fbd0df9defdacc71",
+    "cpu_trace_source": "c35cf59480e65dcded32879e7525b1525c354adb",
+    "fixture": "32x32 image plus 7587 audio samples, four threads, 99 prompt IDs, two predictions including EOS",
+    "kv": "F16",
+    "precision": "Thinker and audio Q8_0, vision F32",
+    "cpu_traced_cli_s": 316.529,
+    "reference_thinker_forward_s": 110.54671054199571,
+    "traced_cli_s": {
+      "vulkan": 331.10467004199745
+    },
+    "public_wall_s": {
+      "vulkan": {
+        "http_batch": 159.65545770799508,
+        "http_sse": 167.14727287500864,
+        "http_single": 221.45090612501372,
+        "http_grouped": 204.7309964169981,
+        "http_bad-image": 0.018352125014644116,
+        "cli_single": 282.9600122090196,
+        "cli_grouped": 295.60042208398227
+      }
+    },
+    "timing_scope": "CLI includes startup. The CPU trace writes token-major logits. Oracle times cover only the Thinker forward."
   }
 }

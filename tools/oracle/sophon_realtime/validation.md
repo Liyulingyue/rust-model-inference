@@ -839,6 +839,14 @@ The CPU replay verifies 21 files from the pinned ModelScope release. It streams 
 
 The two source rows take 48.81 s in a single four-thread full-prefix forward including weight reads. The metrics measure effects of activation rounding and weight export. The same-GGUF Rust implementation comparison has worst rRMSE `8.24e-6` against its `0.03` limit. Native FP8 GPU execution remains open. [Reproduction](README.md) · [Thinker receipts](thinker-results.json)
 
+#### Native FP8 dependencies (layer 2)
+
+The pinned Thinker checkpoint stores symmetric E4M3FN weights with one static scale per output channel and uses dynamic symmetric activation scales per input token. The converter currently applies the weight scales at export. The available GGUF tensor types and prepared linear modes cannot carry both parts of this contract into inference.
+
+1. The GGUF loader and converter need a representation for E4M3FN bytes and their channel scales, with shape and scale validation at load time.
+2. The shared CPU linear kernels need per-row E4M3FN activation quantization, multiplication with both scales and F32 accumulation. Validate the rounding and scale handling against the pinned FP8 reference before using those kernels for the Thinker.
+3. The shared Vulkan linear and resident decoder paths then need matching device kernels and capability dispatch. MoltenVK on the M3 Max reports F16 support and no shader float8 support. Compare a device implementation with the same weights and reference before enabling strict Vulkan or Auto offload.
+
 ### 2026-12-03 Q8_0 still-image alignment and HTTP usage
 
 The M3 Max and MoltenVK 1.4.2 replay uses a 32×32 red PNG, Q8_0 Thinker, the lossless F32 vision GGUF, F16 KV, four threads and greedy decoding. The 256-token context and 64-token prefill batch split the 82-token prompt into 64 and 18 rows.
@@ -890,3 +898,18 @@ The Q8_0 Thinker and matching audio GGUF use the lossless F32 vision projector, 
 CPU CLI, HTTP batch and SSE all emit token `1151` and return `red`. The single and `block_choice` JEV paths select Red, with zero CLI-to-HTTP difference. HTTP rejects malformed image data before SSE starts. The traced CLI takes 173.66 s including startup. The independent full-prefix Thinker reference takes 59.72 s. [Mixed-input receipts](entrypoint-results.json)
 
 Auto repeats all 99 input IDs and both predictions. The worst Thinker logits rRMSE is `2.31e-5`. Vision and audio projector rRMSE are at most `4.43e-5` and `5.09e-6`. The CLI and HTTP batch/SSE return `red`, and the CLI and HTTP single and grouped JEV probabilities match. CPU-to-Auto probability differences reach `1.20e-10` and `8.73e-11` for single and grouped scoring within the historical `1e-7` bound. The Auto server logs 712 Vulkan audio projection calls and 12 CPU Thinker calls. The merged strict Vulkan CLI and server reject F32 KV at startup and report the F16 requirement. [Auto and strict-startup receipts](entrypoint-results.json)
+
+### 2026-12-03 Q8_0 image and audio with F16 KV
+
+The M3 Max replay keeps the same image, audio, weights and prompt, with F16 KV for the Thinker. The independent Transformers 4.57.6 reference and both CLI policies match all 99 prompt IDs and both predictions `[1151, 151645]`, including EOS. The CLI emits `red`. Each policy passes 32 vision and three audio checkpoints. All errors below are relative RMSE.
+
+| Policy | Thinker logits, worst of two | Vision, worst of 32 | Audio projector |
+| --- | ---: | ---: | ---: |
+| CPU, source `c35cf594` | `5.19e-4` | `4.70e-5` | `4.19e-6` |
+| Strict Vulkan, source `7c8efd97` | `3.02e-4` | `4.43e-5` | `5.09e-6` |
+
+The Thinker gate remains `0.03` rRMSE and `0.999` cosine. Strict Vulkan records three resident decoder calls, 178 audio projection calls and 320 total submissions. The traced CLI runs take 316.53 s on CPU and 331.10 s on Vulkan, including startup on the shared runner. The independent Thinker forward takes 110.55 s. [Receipts](entrypoint-results.json) · [Timings](performance.json)
+
+Strict Vulkan `/v1/audio/chat` batch and SSE both produce `red` with token ID 1151. CLI and HTTP single and grouped JEV select Red with a probability difference of zero within this policy. The server returns HTTP 400 for malformed image data and logs 12 resident decoder calls and 712 audio projection calls across the four valid requests.
+
+The earlier Qwen3 resident path rejected active parity traces. With `qwen3.resident_logits` explicitly selected, it now records the first prediction after prefill and the subsequent predictions, including EOS, directly from the live device session. The Qwen3-0.6B Q4_0 control keeps its text, 19 prompt IDs and all 20 CPU logit hashes. Its two device checkpoints match CPU greedy IDs with worst relative RMSE `1.97e-7`. The strict Vulkan device session still rejects a CPU token-major trace request. All 78 converter and reference tests pass.

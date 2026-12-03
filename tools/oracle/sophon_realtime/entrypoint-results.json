@@ -8564,5 +8564,398 @@
       "gate": 1e-07,
       "pass": true
     }
+  },
+  "m3_q8_0_f16_kv_image_audio": {
+    "host": "Apple M3 Max (64 GiB), MoltenVK 1.4.2",
+    "date": "2026-12-03",
+    "model_revision": "990d6a74bbf15c1765a6f7736fa839f423fd5b59",
+    "cpu_trace_source": "c35cf59480e65dcded32879e7525b1525c354adb",
+    "replay_source": "7c8efd97b29e9f95f6f0f0a5fbd0df9defdacc71",
+    "cpu_trace_cli_sha256": "0f23b1d0fe5b5f23f7846419ea9a0d023b83eb0fcaaf69a9a96bba7c5945cc70",
+    "replay_binaries_sha256": {
+      "rust-model-inference": "4d8ab26628921970ac2182159ea4fe805ba5e03a54f37836b243a65926876a02",
+      "rust-model-server": "d442917b555d979a69047cdf101ca029cdc42d4130584a8503e02c916d71cb55"
+    },
+    "runtime": {
+      "kv": "F16",
+      "threads": 4,
+      "max_context": 256,
+      "prefill_batch_size": 64,
+      "temperature": 0,
+      "max_tokens": 3
+    },
+    "weights_sha256": {
+      "thinker": "737ca0a194dc842c3a917caa47591953735b98640a8aad56fcac1b12bc156b09",
+      "audio": "3400e40c7188121bff2a633ecb97dd08789d6ed89474de18cacc1c74d4b59c75",
+      "vision": "38c73644e80b490e5d2ab1669cb0202d97f570f14f9bd8d70166145f411400a0"
+    },
+    "fixture": {
+      "prompt": "Picture: <|vision_start|><|image_pad|><|vision_end|>\nSpeech: <|audio|>\nWhat is the main color of the picture? Answer in one word.",
+      "image_size": [
+        32,
+        32
+      ],
+      "audio_samples": 7587,
+      "image_sha256": "68eb562430b8508f014985a342ffc9f43e30a0f13577658c86260df838785d6c",
+      "wav_sha256": "7c808955a860df2298bcbcd4ff164bdbdbff033f93faf9534a5026eff5d3485f",
+      "prompt_ids": [
+        151644,
+        872,
+        198,
+        24669,
+        25,
+        220,
+        151652,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151655,
+        151653,
+        198,
+        55625,
+        25,
+        220,
+        151669,
+        151669,
+        151669,
+        198,
+        3838,
+        374,
+        279,
+        1887,
+        1894,
+        315,
+        279,
+        6802,
+        30,
+        21806,
+        304,
+        825,
+        3409,
+        13,
+        151645,
+        198,
+        151644,
+        77091,
+        198
+      ],
+      "greedy_ids": [
+        1151,
+        151645
+      ],
+      "output": "red"
+    },
+    "independent_reference": {
+      "transformers": "4.57.6",
+      "gguf_precision": "q8_0",
+      "activation": "weight-only",
+      "thinker_gate": {
+        "maximum_relative_rmse": 0.03,
+        "minimum_cosine": 0.999
+      },
+      "vision_gates": {
+        "relative_rmse_max": 0.001,
+        "cosine_min": 0.999999
+      },
+      "thinker_forward_s": 110.54671054199571
+    },
+    "cpu": {
+      "thinker": [
+        {
+          "step": 0,
+          "greedy_id": 1151,
+          "greedy_margin": 5.89634895324707,
+          "seconds": null,
+          "rust_metrics": {
+            "max_abs": 0.006058692932128906,
+            "rmse": 0.0016419255002963567,
+            "relative_rmse": 0.0005188599411839349,
+            "cosine": 0.9999998939978275
+          },
+          "rust_greedy_id": 1151,
+          "numerical_gate_pass": true,
+          "greedy_match": true
+        },
+        {
+          "step": 1,
+          "greedy_id": 151645,
+          "greedy_margin": 13.163780212402344,
+          "seconds": null,
+          "rust_metrics": {
+            "max_abs": 0.004513740539550781,
+            "rmse": 0.0006797145458410353,
+            "relative_rmse": 8.345184679110933e-05,
+            "cosine": 0.9999999969401279
+          },
+          "rust_greedy_id": 151645,
+          "numerical_gate_pass": true,
+          "greedy_match": true
+        }
+      ],
+      "vision": {
+        "checkpoints": 32,
+        "worst_relative_rmse": 4.700541081917893e-05,
+        "report_sha256": "bbd223dacc9f01293cc67a199d808c302f048a93c669e0c56b154a6f74ec2ee9"
+      },
+      "audio": {
+        "comparisons": {
+          "mel": {
+            "max_abs": 1.2874603271484375e-05,
+            "rmse": 6.34109630855435e-07,
+            "relative_rmse": 1.0899427252818953e-06,
+            "cosine": 0.999999999999406,
+            "pass": true
+          },
+          "encoder": {
+            "max_abs": 2.7298927307128906e-05,
+            "rmse": 2.417592896338023e-06,
+            "relative_rmse": 5.661101644931788e-06,
+            "cosine": 0.9999999999846787,
+            "pass": true
+          },
+          "projected": {
+            "max_abs": 1.2218952178955078e-05,
+            "rmse": 2.661576078541739e-06,
+            "relative_rmse": 4.190424022521821e-06,
+            "cosine": 0.9999999999913732,
+            "pass": true
+          }
+        },
+        "report_sha256": "04da97b0a3385d4d36c02d6bfc8ca1acc4f98a706982d0567a9206c692324479"
+      },
+      "backend_calls": {
+        "host_linear/Cpu": 768,
+        "decoder/Cpu": 3
+      },
+      "runtime_seconds": 316.529,
+      "rust_trace_sha256": "21b6f1e910ebe007a4f0fa5c174498379be7c33ba01e1c836e07e6d5841c916d",
+      "thinker_oracle_result_sha256": "efcbf240918452399e85ea77bbc167289bf7affcae86e69941100952c86ce882"
+    },
+    "control_qwen3_0_6b_q4_0": {
+      "prompt_tokens": 19,
+      "generated_ids": [
+        1151
+      ],
+      "cpu_logit_rows": 20,
+      "cpu_logit_hashes_unchanged": true,
+      "strict_stock_output_unchanged": true,
+      "unselected_resident_trace_rejected": true,
+      "resident_logit_rows": 2,
+      "resident_comparisons": [
+        {
+          "max_abs": 3.814697265625e-06,
+          "rmse": 7.443128076517977e-07,
+          "relative_rmse": 1.9657301127257725e-07,
+          "cosine": 0.9999999999999801
+        },
+        {
+          "max_abs": 2.86102294921875e-06,
+          "rmse": 5.134675665242658e-07,
+          "relative_rmse": 1.2487342766582046e-07,
+          "cosine": 0.9999999999999913
+        }
+      ]
+    },
+    "policies": {
+      "vulkan": {
+        "policy": "vulkan",
+        "fast_override": false,
+        "backend_calls": {
+          "sophon_frontend/Vulkan": 1,
+          "sophon_projection/Vulkan": 178,
+          "sophon_attention/Vulkan": 18,
+          "resident_decoder/Vulkan": 3
+        },
+        "generated_ids": [
+          1151
+        ],
+        "runtime_seconds": 331.10467004199745,
+        "rust_trace_sha256": "7254f8129aa3d472ecc4f3ee82482076ea42e0b966bd31187432f198bd6317a3",
+        "reference_result_sha256": "efcbf240918452399e85ea77bbc167289bf7affcae86e69941100952c86ce882",
+        "logits": [
+          {
+            "step": 0,
+            "greedy_id": 1151,
+            "expected_greedy_id": 1151,
+            "metrics": {
+              "max_abs": 0.008576393127441406,
+              "rmse": 0.000954893137363518,
+              "relative_rmse": 0.0003017529096173679,
+              "cosine": 0.9999999545558106
+            },
+            "pass_gate": true,
+            "tensor_sha256": "14f274f3589e7bf1e701a061f663bed1be3054d2cb7e4e822962e3de464e37c2"
+          },
+          {
+            "step": 1,
+            "greedy_id": 151645,
+            "expected_greedy_id": 151645,
+            "metrics": {
+              "max_abs": 0.005474090576171875,
+              "rmse": 0.0007755553144890703,
+              "relative_rmse": 9.521868213470442e-05,
+              "cosine": 0.9999999961567353
+            },
+            "pass_gate": true,
+            "tensor_sha256": "e1928b68487f39de69cbc5dff00ff12723734f463222bb56be93a67a0d7953c5"
+          }
+        ],
+        "pass_logits": true,
+        "vision": {
+          "checkpoints": 32,
+          "worst_relative_rmse": 4.430161364691149e-05,
+          "report_sha256": "752a815452e6450091603f3fe6a029cb17c6f39d76c4856ef4c1a3161444877f"
+        },
+        "audio": {
+          "comparisons": {
+            "mel": {
+              "max_abs": 1.621246337890625e-05,
+              "rmse": 5.95605361516188e-07,
+              "relative_rmse": 1.0237594563067948e-06,
+              "cosine": 0.9999999999994761,
+              "pass": true
+            },
+            "encoder": {
+              "max_abs": 3.6597251892089844e-05,
+              "rmse": 2.9795503590097763e-06,
+              "relative_rmse": 6.976996608526169e-06,
+              "cosine": 0.9999999999764253,
+              "pass": true
+            },
+            "projected": {
+              "max_abs": 1.2218952178955078e-05,
+              "rmse": 3.23325810889464e-06,
+              "relative_rmse": 5.090488511584774e-06,
+              "cosine": 0.999999999987468,
+              "pass": true
+            }
+          },
+          "report_sha256": "115b990ad9a68f04a698ff94b3e55120efb7d5eba909eda7f17005855552dc9a"
+        },
+        "prompt_ids_match": true
+      }
+    },
+    "public_entrypoints": {
+      "vulkan": {
+        "mode": "vulkan",
+        "passed": true,
+        "chat": {
+          "text": "red",
+          "token_ids": [
+            1151
+          ]
+        },
+        "scores": {
+          "single": {
+            "choice": "A",
+            "probabilities": {
+              "A": 0.9999676942825317,
+              "B": 3.232788367313333e-05
+            },
+            "cli_http_max_abs": 0.0
+          },
+          "grouped": {
+            "choice": "A",
+            "probabilities": {
+              "A": 0.999954342842102,
+              "B": 4.5704633521381766e-05
+            },
+            "cli_http_max_abs": 0.0
+          }
+        },
+        "backend_calls": {
+          "single": {
+            "sophon_frontend/Vulkan": 1,
+            "sophon_projection/Vulkan": 178,
+            "sophon_attention/Vulkan": 18,
+            "resident_decoder/Vulkan": 3
+          },
+          "grouped": {
+            "sophon_frontend/Vulkan": 1,
+            "sophon_projection/Vulkan": 178,
+            "sophon_attention/Vulkan": 18,
+            "resident_decoder/Vulkan": 3
+          },
+          "server": {
+            "sophon_frontend/Vulkan": 4,
+            "sophon_projection/Vulkan": 712,
+            "sophon_attention/Vulkan": 72,
+            "resident_decoder/Vulkan": 12
+          }
+        },
+        "wall_seconds": {
+          "http_batch": 159.65545770799508,
+          "http_sse": 167.14727287500864,
+          "http_single": 221.45090612501372,
+          "http_grouped": 204.7309964169981,
+          "http_bad-image": 0.018352125014644116,
+          "cli_single": 282.9600122090196,
+          "cli_grouped": 295.60042208398227
+        },
+        "invalid_image_status": 400,
+        "sse_delta_count": 1
+      }
+    },
+    "cross_policy_scores": {}
   }
 }
