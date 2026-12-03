@@ -80,7 +80,7 @@ Q8 same-input projection probes pass 12 audio operations (maximum rRMSE 4.9271e-
 | Video | --video / --mmproj; --jev for scoring | /v1/video/chat, /v1/jev/video and /v1/jev/video_grouped | Shared video sampling, resize, timestamps and visual prefill | M3 Max Q4_0 Thinker, F32 vision and F16 KV pass CPU and strict Vulkan CLI/HTTP chat, plus both JEV modes on strict Vulkan. |
 | Video, image and audio | --video, --image, --audio with split projectors | video and audio chat and JEV routes accept all three attachments | Shared prefill places each visual grid and its DeepStack rows at the corresponding prompt position | M3 Max strict Vulkan CLI, HTTP batch and SSE return the correct video color with Q4_0 Thinker/audio and F32 vision. |
 | Live full-duplex input/output, text starvation timing, interruption | server with `--realtime-vad` and the WebSocket replay client | `/v1/realtime`, `/v1/duplex` | WebSocket transport, incremental Talker, Silero, turn scoring, speculative replies, backchannel continuation and reconnect implemented. | Short speculative and reconnect replays pass on RADV across CPU, Auto and strict Vulkan. Strict MoltenVK also passes reconnect during a linked backchannel reply. Long-speech and remaining precision and policy combinations are tracked separately. |
-| Native dynamic FP8 activations | standard weight-only GGUF | same | Not implemented, layer 2 | Not run; widened FP8 weights are not native FP8 execution |
+| Native dynamic FP8 activations | standard weight-only GGUF | same | Shared storage and device kernels pending in layer 2 | CPU prototype failed 7/8 source-FP8 logit rows. Strict Vulkan rejected the weight format. [Prototype results](source-fp8-results.json) |
 | Grouped candidate scoring | --jev-multi / --jev-block for text/image/audio | /v1/jev/grouped, /v1/jev/image_grouped and /v1/jev/audio_grouped | Implemented with shared grouped core, resident runtime and pinned template; nonfinite option scores are rejected before inference | Covered Q8_0 text/image HTTP groups match CLI. Mixed Q6_K thinker/F32 audio CPU single, block_choice and default multi_select CLI/HTTP probability differences are zero; other format/backend rows remain not run |
 | Vulkan | explicit component offload plus existing thinker resident runtime | same model implementation and runtime gates | Audio/Talker/Flow/HiFT mixed execution and resident Thinker decoding with F16 KV | Q4_K, Q5_K and Q6_K pass the independent text logits and CLI/HTTP text and JEV runs on RADV. Other combinations are tracked in the matrix. |
 
@@ -737,6 +737,8 @@ The released Sophon adapter keeps the first nonempty entry of `video_frames` in 
 
 The Rust regression sends PCM audio, an empty frame entry, a red PNG and a blue PNG through `input_audio_buffer.append`, then commits the turn. The append fails on `6c20d5334` even with a compatible vision projector. With the fix, the committed turn contains the red frame. The existing native camera replay on port 31664 covers voice input with a single frame. [Native camera receipt](realtime-results.json)
 
+The automatic-commit regression schedules a draft with a current frame, then advances its age past three seconds. Before the fix the committed turn omits the frame while retaining its draft. After the fix the worker is cancelled. The fresh-frame control keeps its worker. All 15 realtime tests pass with `cargo test --offline --lib app::server::realtime`.
+
 On M3 Max with MoltenVK, all 10 realtime tests pass. The `release-fast` library run with `vulkan,parity-trace` has 2,144 passes, 9 failures and 315 ignored tests, compared with 2,143 passes, the same 9 failures and 315 ignored tests on the baseline.
 
 <details>
@@ -839,6 +841,19 @@ The CPU replay verifies 21 files from the pinned ModelScope release. It streams 
 
 The two source rows take 48.81 s in a single four-thread full-prefix forward including weight reads. The metrics measure effects of activation rounding and weight export. The same-GGUF Rust implementation comparison has worst rRMSE `8.24e-6` against its `0.03` limit. Native FP8 GPU execution remains open. [Reproduction](README.md) · [Thinker receipts](thinker-results.json)
 
+### 2026-12-03 Source FP8 prototype
+
+The M3 Max CPU prototype reads the original E4M3FN weights and channel scales, applies per-token activation rounding and accumulates in F32. It uses F32 KV and four threads. For the pinned 15-token prompt and eight greedy predictions, the Rust prototype matches every greedy ID. Both Transformers 4.57.6 references pass only the prefill logit row at the original block tolerances (rRMSE ≤ 0.03 and cosine ≥ 0.999). The first decode row fails. [Per-step results](source-fp8-results.json)
+
+| Comparison | Worst logit rRMSE | Minimum cosine |
+| --- | ---: | ---: |
+| Rust prototype vs cached FP8-rounding reference | 0.0991216 | 0.9950816 |
+| Rust prototype vs full-prefix FP8-rounding reference | 0.1238124 | 0.9949269 |
+| PyTorch cached vs full-prefix, FP8 activation round trip | 0.1162998 | 0.9946972 |
+| PyTorch cached vs full-prefix, F32 activations | 7.2939e-6 | 0.999999999974 |
+
+At layer 0, the Q/K projections agree within `1.16e-6` rRMSE on the same input. With independent attention context, the FFN down output differs by `4.01e-3` rRMSE. Supplying the captured Rust context to the reference reduces this to `1.36e-4`. That substitution changes 3,091 of the 76,800 activation codes before gate/up. The release declares BF16 compute. Casting the first weighted RMSNorm output to BF16 as in the pinned vLLM kernel changes 1,324 codes. The reference covers FP8 activation rounding in PyTorch F32. Released BF16 execution and native FP8 device GEMM still require independent validation. Strict MoltenVK with F16 KV rejects the prototype's `F8E4M3Fn` weight format. [FP8 receipts](source-fp8-results.json) · [vLLM RMSNorm](https://github.com/vllm-project/vllm/blob/ced6857afa0ea7b2e3f0846a62e1394e90f15607/csrc/libtorch_stable/layernorm_kernels.cu#L90-L95)
+
 #### Native FP8 dependencies (layer 2)
 
 The pinned Thinker checkpoint stores symmetric E4M3FN weights with one static scale per output channel and uses dynamic symmetric activation scales per input token. The converter currently applies the weight scales at export. The available GGUF tensor types and prepared linear modes cannot carry both parts of this contract into inference.
@@ -876,6 +891,8 @@ On the same merged build, default Auto returns `The image is` in the Q8_0 CLI, H
 With `RMI_GPU_PRECISION=fast`, the same Auto request returns the same text and usage via four resident Vulkan decoder calls in CLI and eight across HTTP batch and SSE. CLI takes 84.52 s including startup. Batch and SSE take 124.38 s and 124.48 s on the local runner. [Auto device receipts](entrypoint-results.json)
 
 The strict Vulkan `--jev-multi` replay pairs Red/Blue and Solid/Patterned. A matching request to `/v1/jev/image_grouped` uses the generated group labels `pair_1` and `pair_2`. With a 384-token context and 64-token prefill batch, both entrypoints choose A (Red) and C (Solid). Both probability vectors agree exactly within the existing `1e-7` comparison. The CLI and server each record three resident Vulkan decoder calls. CLI takes 232.56 s including startup, and the HTTP request takes 147.79 s. [Grouped scoring receipts](entrypoint-results.json)
+
+The post-review M3 Max build imports a red PNG on both CLI and HTTP using Q4_0 Thinker, lossless F32 vision, F16 KV, strict Vulkan and `RMI_GPU_PRECISION=fast`. The prompt asks for the dominant color in one word. Both return `red`, HTTP returns 200 with 88 prompt tokens, and each records three resident Thinker calls and 57 Vulkan submissions. The source directory also passes all 68 size and SHA256 checks for the fixed ModelScope revision. [ModelScope manifest](modelscope-files.json)
 
 ### 2026-12-03 Bounded HiFT streaming
 

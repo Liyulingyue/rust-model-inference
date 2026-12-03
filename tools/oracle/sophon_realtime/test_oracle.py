@@ -11,6 +11,28 @@ from tools.oracle.sophon_realtime import oracle
 
 
 class MetricsTests(unittest.TestCase):
+    def test_source_fp8_compare_stops_after_a_greedy_divergence(self):
+        from tools.oracle.sophon_realtime.source_fp8_oracle import compare_rust_trace
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "trace.jsonl"
+            reference = np.array([[0, 2], [2, 0]], dtype="<f4")
+            records = [{"name": "prompt_ids", "token_ids": [4]}]
+            for i, logits in enumerate(reference):
+                tensor = path.with_name(f"logits-{i}.f32")
+                logits.tofile(tensor)
+                records.append({"name": "result_output", "binary_path": str(tensor)})
+            records.append({"name": "generated_ids", "token_ids": [1, 0]})
+            path.write_text("\n".join(map(json.dumps, records)))
+            self.assertTrue(compare_rust_trace(path, [4], [1, 0], reference)["parity_pass"])
+
+            diverged = reference.copy()
+            diverged[0] = [2, 0]
+            result = compare_rust_trace(path, [4], [0, 1], diverged)
+            self.assertFalse(result["parity_pass"])
+            self.assertEqual(len(result["records"]), 1)
+            self.assertFalse(result["records"][0]["greedy_match"])
+
     def test_logit_checkpoints_reject_mixed_backend_rows(self):
         prompt = [{"name": "result_output", "row": row} for row in range(3)]
         cpu = [*prompt, {"name": "result_output", "row": 3}]

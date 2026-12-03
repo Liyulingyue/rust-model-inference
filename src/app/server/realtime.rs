@@ -603,6 +603,7 @@ impl Drop for InferenceJob {
 struct Draft {
     job: InferenceJob,
     revision: u64,
+    image: Option<Arc<Vec<u8>>>,
     updates: Vec<ReplyUpdate>,
 }
 
@@ -1258,6 +1259,19 @@ impl Session {
         let result = self.commit(true, None, events);
         self.draft = draft;
         result?;
+        // The camera frame may expire while the speculative reply is running.
+        let committed_image = self
+            .history
+            .back()
+            .and_then(|turn| turn.image.as_ref())
+            .map(Arc::as_ptr);
+        if self
+            .draft
+            .as_ref()
+            .is_some_and(|draft| draft.image.as_ref().map(Arc::as_ptr) != committed_image)
+        {
+            self.discard_draft();
+        }
         self.automatic_reply = Some((self.turn, Instant::now()));
         Ok(())
     }
@@ -1283,6 +1297,7 @@ impl Session {
             self.id
         );
         self.draft = Some(Draft {
+            image: input.image.clone(),
             job: self.spawn_reply(state, sender, input, Some(permit)),
             revision,
             updates: Vec::new(),
@@ -2078,12 +2093,17 @@ mod tests {
         }
     }
 
-    fn session_with_draft() -> (Session, Arc<AtomicBool>) {
+    fn session_with_speculative_audio() -> Session {
         let mut session = Session::new(SileroVadModel::for_session_test());
         session.settings.speculative_pause_ms = 50;
         session.settings.speculative_min_speech_ms = 300;
         session.audio.append(&[0.1; 5_120]).unwrap();
         session.audio.append(&[0.0; 3_200]).unwrap();
+        session
+    }
+
+    fn session_with_draft() -> (Session, Arc<AtomicBool>) {
+        let mut session = session_with_speculative_audio();
         let worker = Arc::new(AtomicBool::new(false));
         session.draft = Some(Draft {
             job: InferenceJob {
@@ -2091,9 +2111,31 @@ mod tests {
                 cancelled: worker.clone(),
             },
             revision: session.speculative_revision().unwrap(),
+            image: None,
             updates: Vec::new(),
         });
         (session, worker)
+    }
+
+    #[tokio::test]
+    async fn automatic_commit_checks_the_draft_camera_snapshot() {
+        let (sender, _updates) = mpsc::channel(1);
+        for expired in [true, false] {
+            let state = state_with_vision();
+            let mut session = session_with_speculative_audio();
+            session.camera = Some((Arc::new(vec![1]), Instant::now()));
+            session.start_draft(&state, &sender);
+            let worker = session.draft.as_ref().unwrap().job.cancelled.clone();
+            if expired {
+                session.camera.as_mut().unwrap().1 = Instant::now() - Duration::from_secs(4);
+            }
+
+            session.commit_automatic(&mut Vec::new()).unwrap();
+            assert_eq!(session.queued, Some(1));
+            assert_eq!(session.history.back().unwrap().image.is_none(), expired);
+            assert_eq!(session.draft.is_none(), expired);
+            assert_eq!(worker.load(Ordering::Relaxed), expired);
+        }
     }
 
     #[test]
