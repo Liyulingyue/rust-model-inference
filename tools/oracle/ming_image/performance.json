@@ -658,5 +658,20 @@
       "wall_s": 959.532,
       "cumulative_submissions": 11531
     }
+  },
+  "macos_f32_cpu_2026_12_03": {
+    "hardware": "Apple M3 Max",
+    "rust_commit": "0bddd193917cc593b5d38625b910390ec3e58ad2",
+    "gguf_sha256": "bef45219b5862c26d6898eedf76dd3a720020cce7e2ef27761db1e60f6b4e166",
+    "input": "Fixed WELCOME sign prompt, 1024 x 1024, seed 42, one step",
+    "host_threads": 12,
+    "cli_generate": {
+      "conditioning_s": 55.195,
+      "denoise_s": 604.942,
+      "decode_s": 51.982,
+      "wall_s": 718.785,
+      "host_attention_calls": 34,
+      "cumulative_submissions": 0
+    }
   }
 }
