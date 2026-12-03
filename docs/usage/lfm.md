@@ -251,7 +251,7 @@ CLI 上的 `--thinking` / `--no-thinking` 与本字段等价：都不传 = `None
 ## 10. JEV 决策评分
 
 `--jev` 是 OpenJEV 风格的 single-forward-pass 决策评分模式。通用协议、
-3 种 mode、JSON 输出、已知限制见 [`docs/develop/jev.md`](../develop/jev.md)
+3 种 mode、JSON 输出、已知限制见 [`docs/usage/jev.md`](jev.md)
 和 [`docs/usage/qwen3.md` §10](qwen3.md)。
 
 ### 10.1 Arch 路由
