@@ -1073,6 +1073,17 @@ with status 2 when both `VK_DRIVER_FILES` and `VK_ICD_FILENAMES` pointed to
 a missing ICD manifest. They reported that strict Vulkan requires a usable
 Vulkan device. The Linux Auto CPU fallback above remains a separate case.
 
+Sampling the F32 CPU render with a Vulkan-enabled binary showed every
+active projection worker in the per-token F32 row kernel. The Vulkan
+wrapper had hidden the CPU kernel's token-tiled capability. The wrapper now
+delegates the capability and the batched call, so explicit CPU and Auto
+fallback can use the existing F32, F16, and BF16 tiled kernels. The wrapper
+regression failed before the fix and passed afterward. The existing tiled
+matmul test matched the per-token output bits for all three types. The Mac
+library run had 2,127 passes and reproduced the same eight failures as the
+prior build. Tessera F32 repeated CLI and HTTP generation on CPU, Auto, and
+Vulkan and matched all 256 official pixels in each run.
+
 The temporary compiled Q6_K search from the Linux export also passed ten
 golden payload checks and three F32/BF16 fixtures on the M3 Max. Its first
 4,796,723,968 bytes matched the concurrent repository export. The complete
