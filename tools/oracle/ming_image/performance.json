@@ -850,6 +850,35 @@
       "device_attention_calls": 34,
       "device_vae_convolutions": 37,
       "cumulative_submissions": 11464
+    },
+    "vulkan_cli_edit": {
+      "conditioning_s": 58.003,
+      "denoise_s": 686.685,
+      "decode_s": 27.641,
+      "wall_s": 774.381,
+      "device_attention_calls": 34,
+      "device_vae_convolutions": 37,
+      "cumulative_submissions": 11531
+    },
+    "vulkan_http_generate": {
+      "conditioning_s": 15.999,
+      "denoise_s": 316.971,
+      "decode_s": 27.350,
+      "request_s": 360.468,
+      "wall_s": 362.427,
+      "device_attention_calls": 34,
+      "device_vae_convolutions": 37,
+      "cumulative_submissions": 5739
+    },
+    "vulkan_http_edit": {
+      "conditioning_s": 64.857,
+      "denoise_s": 680.403,
+      "decode_s": 27.760,
+      "request_s": 773.198,
+      "wall_s": 774.884,
+      "device_attention_calls": 34,
+      "device_vae_convolutions": 37,
+      "cumulative_submissions": 11531
     }
   }
 }
