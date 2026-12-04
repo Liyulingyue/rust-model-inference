@@ -1164,9 +1164,9 @@
       "conditioning_s": 9.982,
       "denoise_s": 779.172,
       "decode_s": 42.091,
-      "host_attention_calls": 34,
       "wall_s": 832.166,
-      "cumulative_submissions": 0
+      "cumulative_submissions": 0,
+      "host_attention_calls": 34
     },
     "vulkan_cli_edit": {
       "conditioning_s": 254.488,
@@ -1196,6 +1196,85 @@
       "decode_s": 53.823,
       "request_s": 410.131,
       "wall_s": 411.171,
+      "cumulative_submissions": 5739
+    },
+    "cpu_cli_edit": {
+      "conditioning_s": 68.978,
+      "denoise_s": 2689.386,
+      "decode_s": 43.395,
+      "wall_s": 2802.629,
+      "cumulative_submissions": 0,
+      "host_attention_calls": 34
+    },
+    "cpu_http_edit": {
+      "conditioning_s": 86.527,
+      "denoise_s": 1637.206,
+      "decode_s": 27.829,
+      "request_s": 1751.688,
+      "wall_s": 1753.085,
+      "cumulative_submissions": 0,
+      "host_attention_calls": 34
+    },
+    "cpu_http_generate": {
+      "conditioning_s": 15.36,
+      "denoise_s": 754.652,
+      "decode_s": 45.162,
+      "request_s": 815.296,
+      "wall_s": 816.685,
+      "cumulative_submissions": 0,
+      "host_attention_calls": 34
+    }
+  },
+  "macos_native_gguf_2026_12_04": {
+    "hardware": "Apple M3 Max, MoltenVK",
+    "rust_commit": "0bddd193917cc593b5d38625b910390ec3e58ad2",
+    "input": "Fixed WELCOME sign and blue-circle reference prompts, 1024 x 1024, seed 42, one step",
+    "device_attention_calls_per_request": 34,
+    "device_vae_convolutions_per_request": 37,
+    "gguf_sha256": "2cd237bf290d86326bdb5e32d37e027de9e3d907bc8f3a7b4a51a76fef0d87a4",
+    "concurrent_q4_1_cpu_host_threads": 6,
+    "auto_cli_edit": {
+      "conditioning_s": 304.4,
+      "denoise_s": 417.883,
+      "decode_s": 52.27,
+      "wall_s": 776.746,
+      "cumulative_submissions": 11464
+    },
+    "auto_cli_generate": {
+      "conditioning_s": 146.388,
+      "denoise_s": 729.023,
+      "decode_s": 61.919,
+      "wall_s": 940.331,
+      "cumulative_submissions": 5672
+    },
+    "auto_http_edit": {
+      "conditioning_s": 245.938,
+      "denoise_s": 418.297,
+      "decode_s": 40.793,
+      "request_s": 705.222,
+      "wall_s": 706.993,
+      "cumulative_submissions": 11464
+    },
+    "auto_http_generate": {
+      "conditioning_s": 79.17,
+      "denoise_s": 253.565,
+      "decode_s": 52.892,
+      "request_s": 385.944,
+      "wall_s": 388.248,
+      "cumulative_submissions": 5672
+    },
+    "vulkan_cli_edit": {
+      "conditioning_s": 408.902,
+      "denoise_s": 470.293,
+      "decode_s": 40.517,
+      "wall_s": 922.067,
+      "cumulative_submissions": 11531
+    },
+    "vulkan_cli_generate": {
+      "conditioning_s": 66.404,
+      "denoise_s": 210.238,
+      "decode_s": 47.987,
+      "wall_s": 326.924,
       "cumulative_submissions": 5739
     }
   }
