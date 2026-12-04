@@ -14193,6 +14193,31 @@ mod tests {
 
     #[test]
     #[ignore = "requires Vulkan; also run on Lavapipe in CI"]
+    fn batched_linear_device_review_f16_weight_only_preserves_wide_activations() {
+        use super::{BatchedLinearRuntime, GpuMatmulMode::WeightOnly, GpuWeightFormat::F16};
+        let context = Box::leak(Box::new(super::VulkanContext::new().unwrap()));
+        let mut runtime = BatchedLinearRuntime::new(context, 5, 2, 1, 3).unwrap();
+        let weight = [0.5, -0.25]
+            .into_iter()
+            .flat_map(|value| crate::ops::f32_to_f16(value).to_le_bytes())
+            .collect::<Vec<_>>();
+        let mut output = [f32::NAN; 5];
+        runtime
+            .matmul_rows_group(
+                &[(&weight, F16.with_mode(WeightOnly), 2, 1)],
+                &[131_072.0, 4.0].repeat(5),
+                5,
+                &mut [&mut output],
+            )
+            .unwrap();
+        assert!(
+            output.iter().all(|value| (value - 65_535.0).abs() <= 1e-3),
+            "{output:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan; also run on Lavapipe in CI"]
     fn batched_linear_device_review_f32_group_keeps_single_projection_semantics() {
         use super::{BatchedLinearRuntime, GpuWeightFormat::F32};
         let context = Box::leak(Box::new(super::VulkanContext::new().unwrap()));

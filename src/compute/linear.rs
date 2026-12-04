@@ -1055,20 +1055,6 @@ mod tests {
 
     #[test]
     fn f16_weight_only_linear_preserves_wide_activations() {
-        check_f16_weight_only_wide_activations(ComputePolicy::Cpu, UsedBackend::Cpu);
-    }
-
-    #[cfg(feature = "vulkan")]
-    #[test]
-    #[ignore = "requires a Vulkan device"]
-    fn batched_linear_device_review_f16_weight_only_preserves_wide_activations() {
-        check_f16_weight_only_wide_activations(ComputePolicy::Vulkan, UsedBackend::Vulkan);
-    }
-
-    fn check_f16_weight_only_wide_activations(
-        policy: ComputePolicy,
-        expected_backend: UsedBackend,
-    ) {
         let bytes: Vec<_> = [0.5, -0.25]
             .into_iter()
             .flat_map(|value| crate::ops::f32_to_f16(value).to_le_bytes())
@@ -1079,7 +1065,7 @@ mod tests {
             n_out: 1,
         }));
         let mut executor = LinearExecutor::new(
-            policy,
+            ComputePolicy::Cpu,
             vec![LinearBinding {
                 weight: &weight,
                 mode: LinearMode::WeightOnly,
@@ -1089,10 +1075,9 @@ mod tests {
         )
         .unwrap();
         let mut output = [f32::NAN];
-        let backend = executor
+        executor
             .run(executor.id(0).unwrap(), &[131_072.0, 4.0], 1, &mut output)
             .unwrap();
-        assert_eq!(backend, expected_backend);
         assert!((output[0] - 65_535.0).abs() <= 1e-3, "{output:?}");
     }
 
