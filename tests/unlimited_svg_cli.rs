@@ -66,9 +66,10 @@ fn native_svg_dispatch_validates_the_task_and_config() {
             "--max-context requires a positive integer",
         ),
     ] {
+        // A missing budget must leave the following --model option intact.
         let output = Command::new(env!("CARGO_BIN_EXE_rust-model-inference"))
-            .args(["--model", root.to_str().unwrap()])
             .args(flags)
+            .args(["--model", root.to_str().unwrap()])
             .output()
             .unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);

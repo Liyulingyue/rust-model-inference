@@ -131,14 +131,16 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
                         .invalid_budget_flag
                         .get_or_insert_with(|| flag.to_owned());
                 }
-                if argument.is_some() {
+                if let Some(argument) = argument {
                     if flag == "--max-context" {
                         options.max_context =
                             Some(parsed.unwrap_or(CliOptions::DEFAULT_MAX_CONTEXT));
                     } else {
                         options.max_tokens = Some(parsed.unwrap_or(128));
                     }
-                    i += 1;
+                    if !argument.starts_with("--") {
+                        i += 1;
+                    }
                 }
             }
             "--repetition-penalty" => {
