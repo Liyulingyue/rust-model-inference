@@ -93,7 +93,7 @@ void main() {
         uint expert = arena.data[pc.expert_ids_word + token * pc.expert_used + pc.expert_slot];
         weight_row += min(expert, pc.expert_count - 1u) * rows;
     }
-    uint width = pc.n_in / pc.blocks_per_row;
+    uint width = pc.block_bytes == 2u ? 1u : (pc.block_bytes <= 34u ? 32u : 256u);
     vec4 sum = vec4(0.0);
     for (uint k = lane; k < pc.n_in; k += 64u) {
         uint base = (weight_row * pc.blocks_per_row + k / width) * pc.block_bytes;

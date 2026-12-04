@@ -10,7 +10,7 @@ use std::sync::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LinearMode {
     Prepared,
-    /// Decode packed weights while keeping the incoming activations in F32.
+    /// Decode stored weights while keeping the incoming activations in F32.
     WeightOnly,
     Forward,
     F16Strict,
@@ -129,7 +129,7 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
                     || w.n_out > u32::MAX as usize
                 {
                     return Err(ComputeError::Unsupported(
-                        "unsupported weight-only projection".into(),
+                        "unsupported weight-only projection format".into(),
                     ));
                 }
             }
@@ -1051,6 +1051,34 @@ mod tests {
             .iter()
             .zip(&expected)
             .any(|(a, b)| a.to_bits() != b.to_bits()));
+    }
+
+    #[test]
+    fn f16_weight_only_linear_preserves_wide_activations() {
+        let bytes: Vec<_> = [0.5, -0.25]
+            .into_iter()
+            .flat_map(|value| crate::ops::f32_to_f16(value).to_le_bytes())
+            .collect();
+        let weight = Weight::from_quantized(QuantizedTensor::F16(F16Weight {
+            bytes: &bytes,
+            n_in: 2,
+            n_out: 1,
+        }));
+        let mut executor = LinearExecutor::new(
+            ComputePolicy::Cpu,
+            vec![LinearBinding {
+                weight: &weight,
+                mode: LinearMode::WeightOnly,
+            }],
+            1,
+            pool(),
+        )
+        .unwrap();
+        let mut output = [f32::NAN];
+        executor
+            .run(executor.id(0).unwrap(), &[131_072.0, 4.0], 1, &mut output)
+            .unwrap();
+        assert!((output[0] - 65_535.0).abs() <= 1e-3, "{output:?}");
     }
 
     #[test]

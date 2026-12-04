@@ -32,7 +32,7 @@ fn matches_config(config: &Value) -> bool {
         && config["architectures"][0] == "UnlimitedSVGForCausalLM"
 }
 
-fn matches_source(source: &dyn TensorSource) -> bool {
+pub fn matches_source(source: &dyn TensorSource) -> bool {
     source
         .metadata("general.architecture")
         .and_then(|value| value.to_string_val())

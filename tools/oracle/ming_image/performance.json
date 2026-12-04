@@ -1,0 +1,1180 @@
+{
+  "run_date": "2026-11-30",
+  "hardware": "EPYC 9334, AMD Radeon gfx1100 48 GiB, ROCm 7.2.4, RADV 25.2.8",
+  "reference": {
+    "text_to_image_1024_seed42_steps3_bf16": {
+      "text_load_s": 199.339,
+      "text_s": 3.708,
+      "diffusion_load_s": 29.525,
+      "denoise_s": [2.522, 1.402, 9.587],
+      "vae_and_postprocess_s": 165.883,
+      "last_step_included_full_trace": true
+    },
+    "edit_1024_seed42_steps3_bf16": {
+      "diffusion_load_s": 171.202,
+      "denoise_s": [39.601, 4.100, 4.099],
+      "first_step_includes_reference_encode": true,
+      "vae_and_postprocess_s": 1.503
+    },
+    "stable_router_text_to_image_1024_seed42_steps3_f32_repeat": {
+      "text_load_s": 76.771,
+      "text_s": 4.285,
+      "diffusion_load_s": 22.076,
+      "denoise_s": [7.132, 6.626, 5.643],
+      "vae_and_postprocess_s": 1.823,
+      "diffusion_and_postprocess_s": 21.643,
+      "peak_diffusion_vram_bytes": 26380599296
+    },
+    "stable_router_text_to_image_1024_seed42_steps1_f32": {
+      "text_load_s": 90.936,
+      "text_s": 5.692,
+      "diffusion_load_s": 34.249,
+      "denoise_s": [14.126],
+      "vae_and_postprocess_s": 218.150,
+      "diffusion_and_postprocess_s": 233.475,
+      "peak_diffusion_vram_bytes": 26378502144,
+      "included_full_trace": true
+    }
+  },
+  "rust": {
+    "end_to_end": {
+      "run_date": "2026-12-01",
+      "commit": "b4d29ed1f694fb971a6d21a3665efa37d570b91f",
+      "hardware": "EPYC 9334 and RADV NAVI31 with a 16-core CPU quota",
+      "input": "Native mixed BF16/F32 weights, WELCOME sign prompt, 1024 x 1024, seed 42, one step",
+      "context": "Validation with concurrent workloads, parity tracing, and 24 host threads per Rust process",
+      "cli_cpu": {
+        "conditioning_s": 82.054,
+        "denoise_s": 956.620,
+        "decode_s": 269.037
+      },
+      "cli_strict_vulkan": {
+        "conditioning_s": 228.893,
+        "denoise_s": 576.127,
+        "decode_s": 72.350,
+        "wall_s": 882.602,
+        "cumulative_submissions": 6015
+      },
+      "http_cpu": {
+        "generation_request_s": 1347.765,
+        "edit_retry_request_s": 4823.921,
+        "edit_retry_host_threads": 12
+      },
+      "http_auto": {
+        "generation_request_s": 929.382,
+        "edit_request_s": 1554.933
+      },
+      "http_vulkan": {
+        "generation_request_s": 790.712,
+        "edit_request_s": 1581.248,
+        "cumulative_submissions_after_edit": 17821
+      },
+      "official_f32_cpu_from_rust_condition": {
+        "host_threads": 8,
+        "load_s": 29.194,
+        "denoise_s": 236.422,
+        "decode_s": 88.788,
+        "wall_s": 374.275
+      },
+      "official_f32_cpu_edit_independent": {
+        "host_threads": 8,
+        "load_s": 18.008,
+        "denoise_s": 340.430,
+        "decode_s": 34.991,
+        "diffusion_and_postprocess_s": 375.683
+      },
+      "cli_q8_0_strict_vulkan_f32_activations": {
+        "host_threads": 12,
+        "conditioning_s": 47.020,
+        "denoise_s": 653.822,
+        "decode_s": 138.908,
+        "wall_s": 843.124
+      },
+      "cli_q8_0_cpu_f32_activations": {
+        "host_threads": 8,
+        "conditioning_s": 30.476,
+        "denoise_s": 3740.585,
+        "decode_s": 123.711,
+        "wall_s": 3897.727
+      },
+      "http_q8_0_auto_63acd4c": {
+        "commit": "63acd4cc793aebad51985ca91c02e7a1a604960d",
+        "host_threads": 8,
+        "generation_request_s": 309.645,
+        "edit_request_s": 731.928,
+        "edit_conditioning_s": 118.217,
+        "edit_denoise_s": 573.664,
+        "edit_decode_s": 39.719,
+        "official_cpu_f32_edit_step_s": 480.892,
+        "official_cpu_f32_edit_decode_s": 47.624,
+        "vulkan_attention_calls_per_request": 34,
+        "vulkan_decoder_calls_per_request": 37,
+        "context": "EPYC 9334 and RADV NAVI31, seed 42 and one step. The CPU oracle edit used independently decoded Q8_0 weights and saved Rust conditioning with five threads. Reference probes and a K-quant export ran concurrently."
+      },
+      "cli_f16_strict_vulkan": {
+        "commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
+        "host_threads": 10,
+        "conditioning_s": 27.170,
+        "denoise_s": 264.972,
+        "decode_s": 41.131,
+        "wall_s": 336.456,
+        "cumulative_submissions": 6015,
+        "official_cpu_load_s": 13.316,
+        "official_cpu_f32_denoise_s": 124.079,
+        "official_cpu_f32_decode_s": 32.995,
+        "context": "EPYC 9334 and RADV NAVI31, seed 42 and one step. The CPU oracle used the same F16 pack and saved Rust conditioning. Other workloads and parity tracing were active."
+      },
+      "f16_cpu_cli_and_auto_http_generation": {
+        "host_threads": 6,
+        "cpu_cli_commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
+        "cpu_cli_conditioning_s": 36.905,
+        "cpu_cli_denoise_s": 2004.805,
+        "cpu_cli_decode_s": 117.0,
+        "cpu_cli_wall_s": 2160.340,
+        "auto_http_commit": "155e3d067d6156414e4d49e82b2fb464a6775762",
+        "auto_http_generation_s": 1042.545,
+        "auto_vulkan_submissions_after_generation": 5912,
+        "context": "One-step 1024 x 1024 generation on the same Linux instance with matching F16 weights and concurrent workloads."
+      },
+      "http_f16_strict_vulkan": {
+        "commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
+        "host_threads": 8,
+        "generation_request_s": 356.875,
+        "edit_request_s": 718.120,
+        "edit_conditioning_s": 119.982,
+        "edit_denoise_s": 551.547,
+        "edit_decode_s": 46.278,
+        "official_cpu_f32_edit_step_s": 428.815,
+        "official_cpu_f32_edit_decode_s": 37.356,
+        "vulkan_attention_calls_per_request": 34,
+        "vulkan_decoder_calls_per_request": 37
+      },
+      "cli_q4_k_strict_vulkan": {
+        "commit": "63acd4cc793aebad51985ca91c02e7a1a604960d",
+        "host_threads": 10,
+        "conditioning_s": 11.127,
+        "denoise_s": 219.416,
+        "decode_s": 39.813,
+        "cumulative_submissions": 6015,
+        "official_cpu_f32_denoise_s": 187.112,
+        "official_cpu_f32_decode_s": 40.491
+      },
+      "cli_q4_0_strict_vulkan": {
+        "commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
+        "host_threads": 8,
+        "conditioning_s": 12.394,
+        "denoise_s": 211.765,
+        "decode_s": 40.302,
+        "wall_s": 266.019,
+        "cumulative_submissions": 6015,
+        "official_cpu_f32_denoise_s": 216.873,
+        "official_cpu_f32_decode_s": 49.011
+      },
+      "cli_q4_1_strict_vulkan": {
+        "commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
+        "host_threads": 8,
+        "conditioning_s": 12.980,
+        "denoise_s": 221.318,
+        "decode_s": 39.331,
+        "wall_s": 275.596,
+        "cumulative_submissions": 6015,
+        "official_cpu_f32_denoise_s": 231.546,
+        "official_cpu_f32_decode_s": 51.896
+      },
+      "cli_q5_k_strict_vulkan_repeat": {
+        "commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
+        "host_threads": 8,
+        "conditioning_s": 41.416,
+        "denoise_s": 397.139,
+        "decode_s": 75.714,
+        "wall_s": 519.207,
+        "cumulative_submissions": 6015,
+        "official_cpu_f32_denoise_s": 262.711,
+        "official_cpu_f32_decode_s": 54.192,
+        "context": "The replacement host reproduced the original pack and PNG checksums with other workloads active."
+      },
+      "cli_q5_k_cpu_repeat": {
+        "commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
+        "host_threads": 6,
+        "conditioning_s": 19.517,
+        "denoise_s": 1863.455,
+        "decode_s": 136.137,
+        "wall_s": 2020.661,
+        "context": "Concurrent one-step 1024 x 1024 generation. The Vulkan comparison used the same pack."
+      },
+      "cli_q5_k_cpu_edit": {
+        "commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
+        "host_threads": 6,
+        "conditioning_s": 152.083,
+        "denoise_s": 4826.927,
+        "decode_s": 114.341,
+        "wall_s": 5094.885,
+        "context": "One-step 1024 x 1024 edit with the verified Q5_K pack and concurrent workloads."
+      },
+      "http_q5_k_auto_generation": {
+        "commit": "155e3d067d6156414e4d49e82b2fb464a6775762",
+        "host_threads": 6,
+        "request_s": 1026.261,
+        "cumulative_submissions": 5912,
+        "context": "One-step 1024 x 1024 generation with the verified Q5_K pack and concurrent workloads."
+      },
+      "cli_q5_k_auto_generation": {
+        "commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
+        "host_threads": 6,
+        "wall_s": 353.542,
+        "cumulative_submissions": 5912,
+        "context": "One-step 1024 x 1024 generation with the same Q5_K pack. The PNG matched the Auto HTTP result."
+      },
+      "http_q5_k_strict_vulkan_generation": {
+        "commit": "155e3d067d6156414e4d49e82b2fb464a6775762",
+        "host_threads": 6,
+        "request_s": 1420.88,
+        "cumulative_submissions": 6015,
+        "context": "One-step 1024 x 1024 generation with the same Q5_K pack and concurrent workloads."
+      },
+      "q5_k_edit_entry_pair": {
+        "host_threads": 6,
+        "auto_cli_commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
+        "auto_cli_wall_s": 915.098,
+        "auto_cli_submissions": 11704,
+        "vulkan_cli_commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
+        "vulkan_cli_wall_s": 999.372,
+        "vulkan_cli_submissions": 11807,
+        "auto_http_commit": "155e3d067d6156414e4d49e82b2fb464a6775762",
+        "auto_http_request_s": 2416.753,
+        "auto_http_submissions_after_edit": 17615,
+        "strict_vulkan_http_commit": "155e3d067d6156414e4d49e82b2fb464a6775762",
+        "strict_vulkan_http_request_s": 2968.531,
+        "strict_vulkan_http_submissions_after_edit": 17821,
+        "context": "One-step 1024 x 1024 editing on RADV with the same Q5_K pack and concurrent workloads."
+      },
+      "q6_k_repository_pack": {
+        "host_threads": 6,
+        "cpu_cli_commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
+        "cpu_cli_wall_s": 2167.141,
+        "cpu_cli_edit_wall_s": 7117.449,
+        "cpu_cli_edit_conditioning_s": 154.517,
+        "cpu_cli_edit_denoise_s": 6842.545,
+        "cpu_cli_edit_decode_s": 118.859,
+        "vulkan_cli_edit_commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
+        "vulkan_cli_edit_wall_s": 982.347,
+        "vulkan_cli_edit_submissions": 11807,
+        "vulkan_http_commit": "155e3d067d6156414e4d49e82b2fb464a6775762",
+        "vulkan_http_generation_s": 1311.947,
+        "vulkan_http_edit_s": 1957.754,
+        "vulkan_submissions_after_generation": 6015,
+        "vulkan_submissions_after_edit": 17821,
+        "auto_http_commit": "155e3d067d6156414e4d49e82b2fb464a6775762",
+        "auto_cli_commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
+        "auto_cli_generation_wall_s": 371.252,
+        "auto_cli_generation_submissions": 5912,
+        "auto_cli_edit_wall_s": 990.348,
+        "auto_cli_edit_submissions": 11704,
+        "auto_http_generation_s": 914.431,
+        "auto_http_edit_s": 2078.11,
+        "auto_vulkan_submissions_after_generation": 5912,
+        "auto_vulkan_submissions_after_edit": 17615,
+        "context": "Concurrent one-step 1024 x 1024 workloads with the repository Q6_K export. CLI wall time includes initialization."
+      },
+      "cli_bf16_auto": {
+        "commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
+        "host_threads": 8,
+        "conditioning_s": 28.054,
+        "denoise_s": 179.898,
+        "decode_s": 42.271,
+        "wall_s": 251.941,
+        "cumulative_submissions": 5912,
+        "official_cpu_f32_denoise_s": 120.732,
+        "official_cpu_f32_decode_s": 35.633
+      },
+      "cli_f32_strict_vulkan": {
+        "commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
+        "host_threads": 8,
+        "conditioning_s": 54.110,
+        "denoise_s": 254.799,
+        "decode_s": 44.288,
+        "wall_s": 360.301,
+        "cumulative_submissions": 6015,
+        "official_cpu_f32_denoise_s": 136.400,
+        "official_cpu_f32_decode_s": 36.935
+      },
+      "cli_f32_auto_missing_vulkan_driver": {
+        "commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
+        "host_threads": 8,
+        "conditioning_s": 48.847,
+        "denoise_s": 1139.746,
+        "decode_s": 88.900,
+        "wall_s": 1282.764,
+        "context": "The Vulkan ICD was disabled for this process. The Auto CLI completed on CPU while an export and other inference probes were running."
+      },
+      "cli_native_edit_strict_vulkan": {
+        "host_threads": 12,
+        "conditioning_s": 333.843,
+        "denoise_s": 910.423,
+        "decode_s": 87.499,
+        "wall_s": 1337.465
+      },
+      "cli_original_safetensors_edit_cpu": {
+        "commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
+        "host_threads": 5,
+        "conditioning_s": 257.255,
+        "denoise_s": 5638.414,
+        "decode_s": 235.855,
+        "wall_s": 6133.374,
+        "context": "One-step 1024 x 1024 edit with the original Safetensors and concurrent workloads."
+      },
+      "cli_native_gguf_cpu_shared_conditioning": {
+        "commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
+        "host_threads": 4,
+        "conditioning_s": 51.748,
+        "denoise_s": 2413.070,
+        "decode_s": 171.502,
+        "wall_s": 2638.495,
+        "official_cpu_host_threads": 4,
+        "official_f32_load_s": 19.024,
+        "official_f32_denoise_s": 309.188,
+        "official_f32_decode_s": 69.971,
+        "context": "Concurrent one-step 1024 x 1024 generation with parity tracing and shared conditioning. The pinned reference loaded the matching source Safetensors."
+      }
+    }
+  },
+  "macos_text_to_image_2026_12_02": {
+    "hardware": "Apple M3 Max, 64 GiB, MoltenVK 1.4.2",
+    "rust_commit": "ae63fb4ffe14cae77313c218a84fe0212e99f8a0",
+    "oracle_commit": "d5615110e3ae7d27f270eafe5556d669b2069971",
+    "input": "WELCOME sign prompt, 1024 x 1024, seed 42, one step",
+    "rust_native_auto_cli": {
+      "host_threads": 8,
+      "conditioning_s": 103.931,
+      "denoise_s": 261.536,
+      "decode_s": 31.085,
+      "wall_s": 1125.64,
+      "cumulative_submissions": 5672,
+      "device_attention_calls": 34,
+      "device_vae_convolutions": 37
+    },
+    "official_cpu": {
+      "torch": "2.9.1",
+      "bf16_text_load_s": 7.802,
+      "bf16_text_s": 34.276,
+      "f32_diffusion_load_s": 18.953,
+      "f32_denoise_s": 40.105,
+      "f32_decode_s": 42.260,
+      "text_wall_s": 45.56,
+      "diffusion_wall_s": 108.53
+    },
+    "rust_q8_0_auto_cli": {
+      "host_threads": 8,
+      "wall_s": 408.213,
+      "cumulative_submissions": 5672,
+      "device_attention_calls": 34,
+      "device_vae_convolutions": 37,
+      "gguf_sha256": "d48e1ec3ef371b74fb644f635f0befe2a41d39dd09b93f967a624fd1e4a37d00"
+    },
+    "rust_q8_0_cpu_http": {
+      "host_threads": 8,
+      "conditioning_s": 36.268,
+      "denoise_s": 1091.392,
+      "decode_s": 103.834,
+      "request_s": 1231.685,
+      "wall_s": 1234.711,
+      "host_attention_calls": 34,
+      "cumulative_submissions": 0,
+      "gguf_sha256": "d48e1ec3ef371b74fb644f635f0befe2a41d39dd09b93f967a624fd1e4a37d00"
+    },
+    "rust_q8_0_vulkan_http": {
+      "host_threads": 8,
+      "conditioning_s": 28.531,
+      "denoise_s": 422.475,
+      "decode_s": 36.944,
+      "request_s": 488.125,
+      "wall_s": 489.852,
+      "cumulative_submissions": 5739,
+      "device_attention_calls": 34,
+      "device_vae_convolutions": 37,
+      "gguf_sha256": "d48e1ec3ef371b74fb644f635f0befe2a41d39dd09b93f967a624fd1e4a37d00"
+    },
+    "context": "Local runs on the same Mac. Each runtime computed its own text conditioning. The native comparison used the original mixed BF16/F32 Safetensors and recorded full parity traces. The Q8_0 runs used the same converted pack. Wall time includes checkpoint startup and PNG output."
+  },
+  "macos_reference_edit_2026_12_02": {
+    "hardware": "Apple M3 Max, MoltenVK 1.4.2",
+    "rust_commit": "ae63fb4ffe14cae77313c218a84fe0212e99f8a0",
+    "input": "Blue-circle RGBA reference, orange-circle edit prompt, 1024 x 1024 output, seed 42, one step",
+    "gguf_sha256": "d48e1ec3ef371b74fb644f635f0befe2a41d39dd09b93f967a624fd1e4a37d00",
+    "rust_q8_0_auto_cli": {
+      "host_threads": 8,
+      "conditioning_s": 221.779,
+      "denoise_s": 684.870,
+      "decode_s": 35.107,
+      "wall_s": 943.896,
+      "cumulative_submissions": 11464,
+      "device_attention_calls": 34,
+      "device_vae_convolutions": 37
+    },
+    "rust_q8_0_cpu_http": {
+      "host_threads": 8,
+      "conditioning_s": 141.910,
+      "denoise_s": 2686.344,
+      "decode_s": 100.978,
+      "request_s": 2929.436,
+      "wall_s": 2931.370,
+      "host_attention_calls": 34,
+      "cumulative_submissions": 0
+    },
+    "rust_q8_0_vulkan_cli": {
+      "host_threads": 8,
+      "conditioning_s": 143.935,
+      "denoise_s": 758.754,
+      "decode_s": 34.940,
+      "wall_s": 939.507,
+      "cumulative_submissions": 11531,
+      "device_attention_calls": 34,
+      "device_vae_convolutions": 37
+    },
+    "rust_q8_0_vulkan_http": {
+      "host_threads": 8,
+      "conditioning_s": 185.746,
+      "denoise_s": 787.863,
+      "decode_s": 31.318,
+      "request_s": 1005.108,
+      "wall_s": 1006.822,
+      "cumulative_submissions": 11531,
+      "device_attention_calls": 34,
+      "device_vae_convolutions": 37
+    },
+    "context": "Observed runtime under local workloads. The CPU HTTP request overlapped with separate PyTorch diagnostics."
+  },
+  "macos_f32_auto_2026_12_03": {
+    "hardware": "Apple M3 Max, MoltenVK",
+    "rust_commit": "7dda7d630de9d1504d2083c4b951cc95f15be0f4",
+    "gguf_sha256": "bef45219b5862c26d6898eedf76dd3a720020cce7e2ef27761db1e60f6b4e166",
+    "input": "Fixed WELCOME sign and blue-circle reference prompts, 1024 x 1024, seed 42, one step",
+    "host_threads": 12,
+    "device_attention_calls_per_request": 34,
+    "device_vae_convolutions_per_request": 37,
+    "cli_generate": {
+      "conditioning_s": 86.421,
+      "denoise_s": 307.042,
+      "decode_s": 27.882,
+      "wall_s": 430.537,
+      "cumulative_submissions": 5672
+    },
+    "http_generate": {
+      "conditioning_s": 89.107,
+      "denoise_s": 311.558,
+      "decode_s": 28.385,
+      "request_s": 429.440,
+      "wall_s": 438.530,
+      "cumulative_submissions": 5672
+    },
+    "cli_edit": {
+      "conditioning_s": 309.127,
+      "denoise_s": 510.347,
+      "decode_s": 25.970,
+      "wall_s": 853.499,
+      "cumulative_submissions": 11464
+    },
+    "http_edit": {
+      "conditioning_s": 324.583,
+      "denoise_s": 550.042,
+      "decode_s": 28.838,
+      "request_s": 903.791,
+      "wall_s": 910.629,
+      "cumulative_submissions": 11464
+    }
+  },
+  "macos_f32_vulkan_2026_12_03": {
+    "hardware": "Apple M3 Max, MoltenVK",
+    "rust_commit": "7dda7d630de9d1504d2083c4b951cc95f15be0f4",
+    "gguf_sha256": "bef45219b5862c26d6898eedf76dd3a720020cce7e2ef27761db1e60f6b4e166",
+    "input": "Fixed WELCOME sign and blue-circle reference prompts, 1024 x 1024, seed 42, one step",
+    "host_threads": 12,
+    "device_attention_calls_per_request": 34,
+    "device_vae_convolutions_per_request": 37,
+    "http_generate": {
+      "conditioning_s": 87.655,
+      "denoise_s": 321.681,
+      "decode_s": 28.261,
+      "request_s": 437.892,
+      "wall_s": 445.286,
+      "cumulative_submissions": 5739
+    },
+    "cli_edit": {
+      "conditioning_s": 345.181,
+      "denoise_s": 553.363,
+      "decode_s": 27.508,
+      "wall_s": 939.564,
+      "cumulative_submissions": 11531
+    },
+    "http_edit": {
+      "conditioning_s": 360.614,
+      "denoise_s": 562.419,
+      "decode_s": 28.840,
+      "request_s": 952.146,
+      "wall_s": 959.532,
+      "cumulative_submissions": 11531
+    }
+  },
+  "macos_f32_cpu_2026_12_03": {
+    "hardware": "Apple M3 Max",
+    "rust_commit": "0bddd193917cc593b5d38625b910390ec3e58ad2",
+    "gguf_sha256": "bef45219b5862c26d6898eedf76dd3a720020cce7e2ef27761db1e60f6b4e166",
+    "input": "Fixed WELCOME sign and blue-circle reference prompts, 1024 x 1024, seed 42, one step",
+    "host_threads": 12,
+    "cli_generate": {
+      "conditioning_s": 55.195,
+      "denoise_s": 604.942,
+      "decode_s": 51.982,
+      "wall_s": 718.785,
+      "host_attention_calls": 34,
+      "cumulative_submissions": 0
+    },
+    "http_generate": {
+      "conditioning_s": 71.485,
+      "denoise_s": 722.820,
+      "decode_s": 55.512,
+      "request_s": 850.442,
+      "wall_s": 863.049,
+      "host_attention_calls": 34,
+      "cumulative_submissions": 0
+    },
+    "cli_edit": {
+      "conditioning_s": 135.898,
+      "denoise_s": 1949.449,
+      "decode_s": 64.192,
+      "wall_s": 2156.743,
+      "host_attention_calls": 34,
+      "cumulative_submissions": 0
+    },
+    "http_edit": {
+      "conditioning_s": 138.800,
+      "denoise_s": 1715.224,
+      "decode_s": 52.948,
+      "request_s": 1907.216,
+      "wall_s": 1913.618,
+      "host_attention_calls": 34,
+      "cumulative_submissions": 0
+    }
+  },
+  "macos_q5_k_2026_12_03": {
+    "hardware": "Apple M3 Max, MoltenVK",
+    "rust_commit": "0bddd193917cc593b5d38625b910390ec3e58ad2",
+    "gguf_sha256": "94314cb5c50f0e802026843c3ed91e394a6407e40fb36a0396d33801aa48f123",
+    "input": "Fixed WELCOME sign and blue-circle reference prompts, 1024 x 1024, seed 42, one step",
+    "rust_auto_cli_generate": {
+      "host_threads": 12,
+      "conditioning_s": 8.551,
+      "denoise_s": 337.136,
+      "decode_s": 28.678,
+      "wall_s": 375.396,
+      "cumulative_submissions": 5672,
+      "device_attention_calls": 34,
+      "device_vae_convolutions": 37
+    },
+    "rust_auto_cli_edit": {
+      "host_threads": 12,
+      "conditioning_s": 62.271,
+      "denoise_s": 1049.415,
+      "decode_s": 59.745,
+      "wall_s": 1172.430,
+      "cumulative_submissions": 11464,
+      "device_attention_calls": 34,
+      "device_vae_convolutions": 37
+    },
+    "rust_cpu_http_generate": {
+      "host_threads": 12,
+      "conditioning_s": 101.237,
+      "denoise_s": 1777.266,
+      "decode_s": 130.722,
+      "request_s": 2009.521,
+      "wall_s": 2011.719,
+      "host_attention_calls": 34,
+      "cumulative_submissions": 0
+    },
+    "rust_cpu_http_edit": {
+      "host_threads": 12,
+      "conditioning_s": 273.054,
+      "denoise_s": 2840.899,
+      "decode_s": 33.124,
+      "request_s": 3147.284,
+      "wall_s": 3148.931,
+      "host_attention_calls": 34,
+      "cumulative_submissions": 0
+    },
+    "official_f32_cpu_shared_condition": {
+      "torch": "2.9.1",
+      "host_threads": 2,
+      "load_s": 0.815,
+      "denoise_s": 130.035,
+      "decode_s": 63.673,
+      "diffusion_and_postprocess_s": 195.622
+    },
+    "context": "The official reference decodes the Mac Q5_K weights and reuses saved conditioning. The CLI measurements include independent conditioning. The edit and reference runs overlapped."
+  },
+  "macos_f16_2026_12_03": {
+    "hardware": "Apple M3 Max, MoltenVK",
+    "run_dates": ["2026-12-03", "2026-12-04"],
+    "rust_commit": "0bddd193917cc593b5d38625b910390ec3e58ad2",
+    "gguf_sha256": "3c7a7a08b558883598f471cbcf63996a1f369088935b7e881fd956a1264b8d25",
+    "input": "Fixed WELCOME sign and blue-circle reference prompts, 1024 x 1024, seed 42, one step",
+    "host_threads": 12,
+    "auto_cli_generate": {
+      "conditioning_s": 24.886,
+      "denoise_s": 226.008,
+      "decode_s": 28.658,
+      "wall_s": 281.222,
+      "device_attention_calls": 34,
+      "device_vae_convolutions": 37,
+      "cumulative_submissions": 5672
+    },
+    "auto_cli_edit": {
+      "conditioning_s": 82.649,
+      "denoise_s": 484.811,
+      "decode_s": 28.033,
+      "wall_s": 596.576,
+      "device_attention_calls": 34,
+      "device_vae_convolutions": 37,
+      "cumulative_submissions": 11464
+    },
+    "auto_http_edit": {
+      "conditioning_s": 91.190,
+      "denoise_s": 468.790,
+      "decode_s": 27.076,
+      "request_s": 587.194,
+      "wall_s": 588.360,
+      "device_attention_calls": 34,
+      "device_vae_convolutions": 37,
+      "cumulative_submissions": 11464
+    },
+    "cpu_cli_edit": {
+      "conditioning_s": 92.570,
+      "denoise_s": 1716.965,
+      "decode_s": 55.861,
+      "wall_s": 1866.628,
+      "host_attention_calls": 34,
+      "cumulative_submissions": 0
+    },
+    "cpu_http_generate": {
+      "conditioning_s": 13.933,
+      "denoise_s": 551.120,
+      "decode_s": 45.169,
+      "request_s": 610.366,
+      "wall_s": 611.426,
+      "host_attention_calls": 34,
+      "cumulative_submissions": 0
+    },
+    "cpu_http_edit": {
+      "conditioning_s": 79.809,
+      "denoise_s": 2364.180,
+      "decode_s": 113.090,
+      "request_s": 2557.216,
+      "wall_s": 2558.150,
+      "host_attention_calls": 34,
+      "cumulative_submissions": 0
+    }
+  },
+  "macos_q4_k_2026_12_04": {
+    "hardware": "Apple M3 Max, MoltenVK",
+    "rust_commit": "0bddd193917cc593b5d38625b910390ec3e58ad2",
+    "gguf_sha256": "d1a7e6ac0cea5b7182284edf8daed40da2c8950ac5cf884454ae306c2be6f44a",
+    "input": "Fixed WELCOME sign and blue-circle reference prompts, 1024 x 1024, seed 42, one step",
+    "host_threads": 12,
+    "auto_cli_generate": {
+      "conditioning_s": 18.602,
+      "denoise_s": 407.632,
+      "decode_s": 32.453,
+      "wall_s": 459.732,
+      "device_attention_calls": 34,
+      "device_vae_convolutions": 37,
+      "cumulative_submissions": 5672
+    },
+    "auto_cli_edit": {
+      "conditioning_s": 77.837,
+      "denoise_s": 876.698,
+      "decode_s": 26.298,
+      "wall_s": 983.383,
+      "device_attention_calls": 34,
+      "device_vae_convolutions": 37,
+      "cumulative_submissions": 11464
+    },
+    "auto_http_edit": {
+      "conditioning_s": 62.963,
+      "denoise_s": 677.460,
+      "decode_s": 27.921,
+      "request_s": 768.572,
+      "wall_s": 773.350,
+      "device_attention_calls": 34,
+      "device_vae_convolutions": 37,
+      "cumulative_submissions": 11464
+    },
+    "vulkan_cli_edit": {
+      "conditioning_s": 58.003,
+      "denoise_s": 686.685,
+      "decode_s": 27.641,
+      "wall_s": 774.381,
+      "device_attention_calls": 34,
+      "device_vae_convolutions": 37,
+      "cumulative_submissions": 11531
+    },
+    "vulkan_http_generate": {
+      "conditioning_s": 15.999,
+      "denoise_s": 316.971,
+      "decode_s": 27.350,
+      "request_s": 360.468,
+      "wall_s": 362.427,
+      "device_attention_calls": 34,
+      "device_vae_convolutions": 37,
+      "cumulative_submissions": 5739
+    },
+    "vulkan_http_edit": {
+      "conditioning_s": 64.857,
+      "denoise_s": 680.403,
+      "decode_s": 27.760,
+      "request_s": 773.198,
+      "wall_s": 774.884,
+      "device_attention_calls": 34,
+      "device_vae_convolutions": 37,
+      "cumulative_submissions": 11531
+    },
+    "cpu_cli_generate": {
+      "conditioning_s": 16.112,
+      "denoise_s": 590.079,
+      "decode_s": 31.687,
+      "wall_s": 639.705,
+      "host_attention_calls": 34,
+      "cumulative_submissions": 0
+    },
+    "cpu_cli_edit": {
+      "conditioning_s": 64.514,
+      "denoise_s": 1746.764,
+      "decode_s": 31.657,
+      "wall_s": 1844.387,
+      "host_attention_calls": 34,
+      "cumulative_submissions": 0
+    },
+    "cpu_http_generate": {
+      "conditioning_s": 15.818,
+      "denoise_s": 575.158,
+      "decode_s": 31.187,
+      "request_s": 622.302,
+      "wall_s": 624.469,
+      "host_attention_calls": 34,
+      "cumulative_submissions": 0
+    },
+    "cpu_http_edit": {
+      "conditioning_s": 58.975,
+      "denoise_s": 1691.385,
+      "decode_s": 29.897,
+      "request_s": 1780.436,
+      "wall_s": 1782.578,
+      "host_attention_calls": 34,
+      "cumulative_submissions": 0
+    }
+  },
+  "macos_bf16_2026_12_04": {
+    "hardware": "Apple M3 Max, MoltenVK",
+    "rust_commit": "0bddd193917cc593b5d38625b910390ec3e58ad2",
+    "gguf_sha256": "e034ae7e00a065c8b26d57da27a32b6d853e8668754131f6da6b61a6d9a5f694",
+    "input": "Fixed WELCOME sign and blue-circle reference prompts, 1024 x 1024, seed 42, one step",
+    "host_threads": 12,
+    "device_attention_calls_per_request": 34,
+    "device_vae_convolutions_per_request": 37,
+    "auto_cli_edit": {
+      "conditioning_s": 57.345,
+      "denoise_s": 230.402,
+      "decode_s": 26.037,
+      "wall_s": 315.244,
+      "cumulative_submissions": 11464
+    },
+    "auto_http_generate": {
+      "conditioning_s": 9.384,
+      "denoise_s": 101.427,
+      "decode_s": 25.921,
+      "request_s": 136.865,
+      "wall_s": 137.905,
+      "cumulative_submissions": 5672
+    },
+    "auto_http_edit": {
+      "conditioning_s": 48.634,
+      "denoise_s": 212.790,
+      "decode_s": 25.547,
+      "request_s": 287.103,
+      "wall_s": 288.146,
+      "cumulative_submissions": 11464
+    },
+    "vulkan_cli_generate": {
+      "conditioning_s": 13.543,
+      "denoise_s": 102.315,
+      "decode_s": 26.032,
+      "wall_s": 142.971,
+      "cumulative_submissions": 5739
+    },
+    "vulkan_cli_edit": {
+      "conditioning_s": 47.914,
+      "denoise_s": 212.566,
+      "decode_s": 25.748,
+      "wall_s": 287.294,
+      "cumulative_submissions": 11531
+    },
+    "vulkan_http_generate": {
+      "conditioning_s": 15.348,
+      "denoise_s": 102.685,
+      "decode_s": 26.142,
+      "request_s": 144.315,
+      "wall_s": 145.412,
+      "cumulative_submissions": 5739
+    },
+    "vulkan_http_edit": {
+      "conditioning_s": 47.552,
+      "denoise_s": 213.706,
+      "decode_s": 25.749,
+      "request_s": 287.138,
+      "wall_s": 288.218,
+      "cumulative_submissions": 11531
+    },
+    "cpu_cli_generate": {
+      "conditioning_s": 13.665,
+      "denoise_s": 489.851,
+      "decode_s": 28.894,
+      "wall_s": 533.461,
+      "host_attention_calls": 34,
+      "cumulative_submissions": 0
+    },
+    "cpu_cli_edit": {
+      "conditioning_s": 48.688,
+      "denoise_s": 1514.77,
+      "decode_s": 27.211,
+      "wall_s": 1591.699,
+      "host_attention_calls": 34,
+      "cumulative_submissions": 0
+    },
+    "cpu_http_generate": {
+      "conditioning_s": 13.323,
+      "denoise_s": 483.214,
+      "decode_s": 27.951,
+      "request_s": 524.623,
+      "wall_s": 525.688,
+      "host_attention_calls": 34,
+      "cumulative_submissions": 0
+    },
+    "cpu_http_edit": {
+      "conditioning_s": 48.316,
+      "denoise_s": 1502.858,
+      "decode_s": 27.458,
+      "request_s": 1578.765,
+      "wall_s": 1579.817,
+      "host_attention_calls": 34,
+      "cumulative_submissions": 0
+    }
+  },
+  "macos_q4_0_2026_12_04": {
+    "hardware": "Apple M3 Max, MoltenVK",
+    "rust_commit": "0bddd193917cc593b5d38625b910390ec3e58ad2",
+    "input": "Fixed WELCOME sign and blue-circle reference prompts, 1024 x 1024, seed 42, one step",
+    "host_threads": 12,
+    "device_attention_calls_per_request": 34,
+    "device_vae_convolutions_per_request": 37,
+    "gguf_sha256": "6f4b3819d441e1219c53b9ed73005bb64b701cb78ebc5a229c6deca055bd50c6",
+    "auto_cli_edit": {
+      "conditioning_s": 43.953,
+      "denoise_s": 471.4,
+      "decode_s": 25.59,
+      "wall_s": 541.825,
+      "cumulative_submissions": 11464
+    },
+    "auto_cli_generate": {
+      "conditioning_s": 6.994,
+      "denoise_s": 209.454,
+      "decode_s": 25.684,
+      "wall_s": 243.044,
+      "cumulative_submissions": 5672
+    },
+    "auto_http_edit": {
+      "conditioning_s": 45.044,
+      "denoise_s": 471.478,
+      "decode_s": 25.766,
+      "request_s": 542.415,
+      "wall_s": 543.35,
+      "cumulative_submissions": 11464
+    },
+    "auto_http_generate": {
+      "conditioning_s": 7.026,
+      "denoise_s": 215.547,
+      "decode_s": 25.901,
+      "request_s": 248.605,
+      "wall_s": 249.545,
+      "cumulative_submissions": 5672
+    },
+    "vulkan_cli_edit": {
+      "conditioning_s": 44.705,
+      "denoise_s": 470.633,
+      "decode_s": 25.754,
+      "wall_s": 542.029,
+      "cumulative_submissions": 11531
+    },
+    "vulkan_http_edit": {
+      "conditioning_s": 43.99,
+      "denoise_s": 470.974,
+      "decode_s": 25.966,
+      "request_s": 541.055,
+      "wall_s": 541.98,
+      "cumulative_submissions": 11531
+    },
+    "vulkan_http_generate": {
+      "conditioning_s": 6.907,
+      "denoise_s": 214.885,
+      "decode_s": 25.947,
+      "request_s": 247.868,
+      "wall_s": 248.816,
+      "cumulative_submissions": 5739
+    },
+    "cpu_cli_edit": {
+      "conditioning_s": 44.947,
+      "denoise_s": 1942.059,
+      "decode_s": 46.618,
+      "wall_s": 2034.496,
+      "host_attention_calls": 34,
+      "cumulative_submissions": 0,
+      "concurrent_q4_1_device": true
+    },
+    "cpu_cli_generate": {
+      "conditioning_s": 6.937,
+      "denoise_s": 449.774,
+      "decode_s": 28.439,
+      "wall_s": 485.982,
+      "host_attention_calls": 34,
+      "cumulative_submissions": 0
+    },
+    "cpu_http_edit": {
+      "conditioning_s": 73.59,
+      "denoise_s": 2123.644,
+      "decode_s": 55.605,
+      "request_s": 2253.005,
+      "wall_s": 2254.174,
+      "host_attention_calls": 34,
+      "cumulative_submissions": 0,
+      "concurrent_q4_1_device": true
+    },
+    "cpu_http_generate": {
+      "conditioning_s": 11.884,
+      "denoise_s": 711.387,
+      "decode_s": 46.47,
+      "request_s": 769.896,
+      "wall_s": 770.857,
+      "host_attention_calls": 34,
+      "cumulative_submissions": 0,
+      "concurrent_q4_1_device": true
+    }
+  },
+  "macos_q4_1_2026_12_04": {
+    "hardware": "Apple M3 Max, MoltenVK",
+    "rust_commit": "0bddd193917cc593b5d38625b910390ec3e58ad2",
+    "gguf_sha256": "8172f4d9f4ae6deeb91a93f152d828286d4d1f454e75e2d38201f2ec2bf18453",
+    "input": "Fixed WELCOME sign and blue-circle reference prompts, 1024 x 1024, seed 42, one step",
+    "host_threads_cpu": 12,
+    "host_threads_device": 6,
+    "concurrent_validation": true,
+    "device_attention_calls_per_request": 34,
+    "device_vae_convolutions_per_request": 37,
+    "same_weight_official_diffusion": {
+      "torch": "2.9.1",
+      "host_threads": 2,
+      "wall_s": 141.48,
+      "dtype": "f32",
+      "matched_tensors": 41,
+      "worst_relative_rmse": 7.124681963880789e-06,
+      "latent_relative_rmse": 7.4e-06,
+      "same_latent_png_mae": 2.47955322265625e-05
+    },
+    "auto_cli_edit": {
+      "conditioning_s": 260.073,
+      "denoise_s": 817.481,
+      "decode_s": 53.866,
+      "wall_s": 1132.472,
+      "cumulative_submissions": 11464
+    },
+    "auto_cli_generate": {
+      "conditioning_s": 38.741,
+      "denoise_s": 363.977,
+      "decode_s": 47.002,
+      "wall_s": 451.61,
+      "cumulative_submissions": 5672
+    },
+    "auto_http_edit": {
+      "conditioning_s": 257.362,
+      "denoise_s": 792.354,
+      "decode_s": 47.656,
+      "request_s": 1097.589,
+      "wall_s": 1099.475,
+      "cumulative_submissions": 11464
+    },
+    "auto_http_generate": {
+      "conditioning_s": 39.042,
+      "denoise_s": 357.768,
+      "decode_s": 48.211,
+      "request_s": 445.174,
+      "wall_s": 446.484,
+      "cumulative_submissions": 5672
+    },
+    "cpu_cli_generate": {
+      "conditioning_s": 9.982,
+      "denoise_s": 779.172,
+      "decode_s": 42.091,
+      "wall_s": 832.166,
+      "cumulative_submissions": 0,
+      "host_attention_calls": 34
+    },
+    "vulkan_cli_edit": {
+      "conditioning_s": 254.488,
+      "denoise_s": 858.738,
+      "decode_s": 31.155,
+      "wall_s": 1146.32,
+      "cumulative_submissions": 11531
+    },
+    "vulkan_cli_generate": {
+      "conditioning_s": 36.593,
+      "denoise_s": 371.906,
+      "decode_s": 49.239,
+      "wall_s": 459.138,
+      "cumulative_submissions": 5739
+    },
+    "vulkan_http_edit": {
+      "conditioning_s": 258.019,
+      "denoise_s": 756.54,
+      "decode_s": 54.224,
+      "request_s": 1069.011,
+      "wall_s": 1070.532,
+      "cumulative_submissions": 11531
+    },
+    "vulkan_http_generate": {
+      "conditioning_s": 9.894,
+      "denoise_s": 346.248,
+      "decode_s": 53.823,
+      "request_s": 410.131,
+      "wall_s": 411.171,
+      "cumulative_submissions": 5739
+    },
+    "cpu_cli_edit": {
+      "conditioning_s": 68.978,
+      "denoise_s": 2689.386,
+      "decode_s": 43.395,
+      "wall_s": 2802.629,
+      "cumulative_submissions": 0,
+      "host_attention_calls": 34
+    },
+    "cpu_http_edit": {
+      "conditioning_s": 86.527,
+      "denoise_s": 1637.206,
+      "decode_s": 27.829,
+      "request_s": 1751.688,
+      "wall_s": 1753.085,
+      "cumulative_submissions": 0,
+      "host_attention_calls": 34
+    },
+    "cpu_http_generate": {
+      "conditioning_s": 15.36,
+      "denoise_s": 754.652,
+      "decode_s": 45.162,
+      "request_s": 815.296,
+      "wall_s": 816.685,
+      "cumulative_submissions": 0,
+      "host_attention_calls": 34
+    }
+  },
+  "macos_native_gguf_2026_12_04": {
+    "hardware": "Apple M3 Max, MoltenVK",
+    "rust_commit": "0bddd193917cc593b5d38625b910390ec3e58ad2",
+    "input": "Fixed WELCOME sign and blue-circle reference prompts, 1024 x 1024, seed 42, one step",
+    "device_attention_calls_per_request": 34,
+    "device_vae_convolutions_per_request": 37,
+    "gguf_sha256": "2cd237bf290d86326bdb5e32d37e027de9e3d907bc8f3a7b4a51a76fef0d87a4",
+    "concurrent_q4_1_cpu_host_threads": 6,
+    "auto_cli_edit": {
+      "conditioning_s": 304.4,
+      "denoise_s": 417.883,
+      "decode_s": 52.27,
+      "wall_s": 776.746,
+      "cumulative_submissions": 11464
+    },
+    "auto_cli_generate": {
+      "conditioning_s": 146.388,
+      "denoise_s": 729.023,
+      "decode_s": 61.919,
+      "wall_s": 940.331,
+      "cumulative_submissions": 5672
+    },
+    "auto_http_edit": {
+      "conditioning_s": 245.938,
+      "denoise_s": 418.297,
+      "decode_s": 40.793,
+      "request_s": 705.222,
+      "wall_s": 706.993,
+      "cumulative_submissions": 11464
+    },
+    "auto_http_generate": {
+      "conditioning_s": 79.17,
+      "denoise_s": 253.565,
+      "decode_s": 52.892,
+      "request_s": 385.944,
+      "wall_s": 388.248,
+      "cumulative_submissions": 5672
+    },
+    "vulkan_cli_edit": {
+      "conditioning_s": 408.902,
+      "denoise_s": 470.293,
+      "decode_s": 40.517,
+      "wall_s": 922.067,
+      "cumulative_submissions": 11531
+    },
+    "vulkan_cli_generate": {
+      "conditioning_s": 66.404,
+      "denoise_s": 210.238,
+      "decode_s": 47.987,
+      "wall_s": 326.924,
+      "cumulative_submissions": 5739
+    },
+    "host_threads_later_requests": 12,
+    "cpu_cli_edit": {
+      "conditioning_s": 79.42,
+      "denoise_s": 2072.634,
+      "decode_s": 30.163,
+      "wall_s": 2183.701,
+      "cumulative_submissions": 0,
+      "host_attention_calls": 34
+    },
+    "cpu_http_edit": {
+      "conditioning_s": 86.535,
+      "denoise_s": 2212.46,
+      "decode_s": 41.254,
+      "request_s": 2340.422,
+      "wall_s": 2341.624,
+      "cumulative_submissions": 0,
+      "host_attention_calls": 34
+    },
+    "cpu_http_generate": {
+      "conditioning_s": 41.271,
+      "denoise_s": 640.692,
+      "decode_s": 34.136,
+      "request_s": 716.266,
+      "wall_s": 717.823,
+      "cumulative_submissions": 0,
+      "host_attention_calls": 34
+    },
+    "vulkan_http_edit": {
+      "conditioning_s": 78.991,
+      "denoise_s": 235.67,
+      "decode_s": 26.794,
+      "request_s": 341.601,
+      "wall_s": 342.953,
+      "cumulative_submissions": 11531
+    },
+    "vulkan_http_generate": {
+      "conditioning_s": 32.747,
+      "denoise_s": 114.446,
+      "decode_s": 27.998,
+      "request_s": 175.327,
+      "wall_s": 176.957,
+      "cumulative_submissions": 5739
+    }
+  }
+}
