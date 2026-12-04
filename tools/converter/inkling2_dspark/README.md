@@ -32,7 +32,10 @@ python3 tools/converter/inkling2_dspark/convert_inkling2_dspark.py \
   `blk.{i}.attn_k_ctx_norm`、`blk.{i}.ctx_mix`、`blk.{i}.ctx_norm`、
   `blk.{i}.ffn_{gate,up,down}`、`markov_w1`、`markov_w2`(+bias)、
   `joint_proj`(+bias)、`markov_ctx_mix`、`markov_ctx_norm`、`mask_embd`、
-  `output_norm`、`token_embd_norm`、`d2t`。
+  `output_norm`、`token_embd_norm`。
+
+  草稿不带 `d2t`：它用目标模型的 output head 出草稿 logits，markov 头
+  直接在这份已补齐词表的 logits 上逐行相加。
 
 ## 与上游的差异
 

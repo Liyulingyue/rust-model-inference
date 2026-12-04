@@ -130,7 +130,9 @@ VAE 设备卷积 ≤1 个 PCM16 档位。
 - hidden-row/text_encode 路径当前使用 CPU scratch；强制 Vulkan 拒绝该模式。
 - Auto 的失败 chunk 从已提交 KV/shadow 前缀重算；CPU 重试也失败时保留两个错误来源。
   强制 Vulkan 失败后丢弃不安全的 GPU session，保留前缀并返回错误。
-- Q5_K 目前只有合成 kernel 证据，尚未纳入端到端模型验收矩阵；同一组 gate/up 权重格式不一致，
+- Q5_K 的 **kernel** 证据现在是**逐位**的（真模型权重上的 GPU↔CPU 逐位比较，见
+  `vulkan::matmul_iq::gpu_cpu_parity`），但**端到端模型**验收矩阵里还没有 Q5_K
+  这一项；同一组 gate/up 权重格式不一致，
   或 Qwen3.5 存在未录制算子时，Auto 整体回退 CPU，强制 Vulkan 报错。
 
 ## 图像与 `--compute`：谁能在 Vulkan 上带图

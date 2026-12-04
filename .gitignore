@@ -10,6 +10,9 @@
 references/
 reference/
 /models/
+# The symlink form: `models -> /abs/path` is what a checkout next to a
+# model directory ends up with, and `/models/` does not cover it.
+/models
 .venv/
 
 __pycache__/

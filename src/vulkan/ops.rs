@@ -5364,10 +5364,12 @@ impl<'a> Qwen3Ops<'a> {
                 &quantize_push,
                 quantize_dispatch,
             );
-            let pipeline = if format == GpuWeightFormat::Q4_K {
-                Q4_K_MATMUL_TILED_DP4A
-            } else {
-                Q5_K_MATMUL_TILED_DP4A
+            // The shader transcribes the shared K-quant order, which every
+            // architecture's CPU kernel implements, so there is one shader
+            // per format and no architecture switch.
+            let pipeline = match format {
+                GpuWeightFormat::Q4_K => Q4_K_MATMUL_TILED_DP4A,
+                _ => Q5_K_MATMUL_TILED_DP4A,
             };
             self.record_linear_dispatch(commands, pipeline, bindings, &push, dispatch);
             return Ok(());
@@ -8317,8 +8319,14 @@ fn row_word(
 /// | Q5_K_M | generation | 19.1-19.3 t/s | 15.3-15.4 t/s |
 ///
 /// The row kernel therefore stays the default. `RMI_GPU_KQUANT_TILED=1`
-/// opts into the tiled kernel for measurement; the shaders are bit-exact
-/// against the CPU AVX2 kernels either way.
+/// opts into the tiled kernel for measurement.
+///
+/// The tiled shaders transcribe the **shared** K-quant order (see
+/// `src/ops/quant/kquant_i32_first.rs`), and the CPU kernels of both
+/// architectures follow that same order now: the x86 AVX2 one
+/// (`vec_dot_q4k_q8k_avx2`) and the aarch64 NEON one
+/// (`vec_dot_q4k_q8k_neon`) both implement it. So there is a single
+/// transcription, and the shader has no architecture switch.
 fn kquant_tiled_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -8602,14 +8610,6 @@ fn matmul_rows_push(
         GpuWeightFormat::MlxAffine4 => push[16] = 4,
         GpuWeightFormat::MlxAffine8 => push[16] = 8,
         _ => {}
-    }
-    #[cfg(target_arch = "aarch64")]
-    if format == GpuWeightFormat::Q4_K
-        && crate::ops::has_neon()
-        && std::arch::is_aarch64_feature_detected!("dotprod")
-    {
-        // This word is unused by K-quants; NEON reduces each integer block first.
-        push[14] = 1;
     }
     if format == GpuWeightFormat::Q6_K {
         // The portable CPU kernel uses modulo-eight integer streams and unfused adds.
@@ -11699,6 +11699,78 @@ fn silu_probe_uses_the_production_ffn_width() {
 
 #[cfg(test)]
 mod tests {
+    /// The K-quant shaders have no architecture switch, and their barriers
+    /// have to be in uniform control flow.
+    ///
+    /// Two mistakes are cheap to make and hard to see:
+    ///
+    ///   * a `push[14]`-selected mode would give the shader two reduction
+    ///     orders again -- the one the CPU kernel of the build's
+    ///     architecture performs -- which is the thing this whole change
+    ///     removed;
+    ///   * a barrier inside `if (valid_row)` is a barrier in **non-uniform**
+    ///     control flow. `valid_row` differs between the invocations of one
+    ///     workgroup (64 invocations cover 8 rows, and the last group can be
+    ///     short), so some invocations would wait at it and some would not,
+    ///     and the shared-memory slots would be read before they were
+    ///     written. The Q5_K cooperative kernel had exactly that, and the
+    ///     symptom was a 20x wrong value that only showed up when the row
+    ///     kernel and the cooperative kernel were compared with each other.
+    ///
+    /// Both are properties of the shader source, so they are checked here
+    /// rather than left to a device test.
+    #[test]
+    fn the_k_quant_shaders_have_no_mode_switch_and_no_barrier_in_non_uniform_flow() {
+        const SHADERS: [&str; 4] = [
+            include_str!("../../shaders/glsl/q4_k_matmul.comp"),
+            include_str!("../../shaders/glsl/q4_k_matmul_cooperative.comp"),
+            include_str!("../../shaders/glsl/q5_k_matmul.comp"),
+            include_str!("../../shaders/glsl/q5_k_matmul_cooperative.comp"),
+        ];
+        for source in SHADERS {
+            assert!(
+                !source.contains("input_sum_word == 1u"),
+                "a K-quant shader still selects its reduction by push[14]; the \
+                 shared order leaves no mode to select"
+            );
+
+            // Walk the braces of `main` and report a barrier that sits inside
+            // a branch over the per-row predicate. Every spelling counts --
+            // `if (valid_row)`, `if (!valid_row)`,
+            // `if (lane == 0u && valid_row)` -- because the predicate differs
+            // between the invocations of one workgroup either way.
+            let mut depth = 0usize;
+            let mut valid_row_depth: Option<usize> = None;
+            let mut in_main = false;
+            for (number, line) in source.lines().enumerate() {
+                let trimmed = line.trim();
+                if trimmed.starts_with("void main()") {
+                    in_main = true;
+                }
+                if in_main {
+                    if trimmed.starts_with("if (") && trimmed.contains("valid_row") {
+                        valid_row_depth = Some(depth);
+                    }
+                    if trimmed.contains("barrier()") {
+                        if let Some(branch) = valid_row_depth {
+                            panic!(
+                                "a K-quant shader has a barrier inside a `valid_row` \
+                                 branch (line {}): a barrier in non-uniform control flow \
+                                 is undefined",
+                                number + 1
+                            );
+                        }
+                    }
+                }
+                depth += line.matches('{').count();
+                depth -= line.matches('}').count();
+                if valid_row_depth == Some(depth) {
+                    valid_row_depth = None;
+                }
+            }
+        }
+    }
+
     /// Every pipeline constant has to name the shader it selects.
     ///
     /// The constants are indices into `OPERATOR_SHADERS`, and the table is
