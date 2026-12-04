@@ -22,19 +22,47 @@ superseding the pre-fix 0.03215 failure. A real 1024×1024 / 50-step F16 CPU
 generation also completed; its official same-feature/noise replay passes all
 50 gates (final NRMSE 0.0196754, cosine 0.99980697). Decoded PNG RGB RMSE is
 1.15923 on the 0–255 scale (PSNR 46.85 dB). This is one prompt, not a broad
-perceptual-quality evaluation. Quantized end-to-end gates remain open;
-independent same-input projection replay is reported separately, without hiding
-full-forward failures or changing thresholds. Exact token IDs for eight Unicode,
+perceptual-quality evaluation. Exact token IDs for eight Unicode,
 whitespace, special-token and truncation cases match the official template.
 See the [full matrix and measurements](../../tools/oracle/pjit/validation.md).
 
+## Quantized storage
+
+The quantized DiT storages (Q8_0, Q4_0, Q4_1, Q4_K, Q5_K, Q6_K) **run and produce
+images**: all 27 storage/backend combinations were exercised over real CLI and
+HTTP requests, and the CLI/HTTP PNG bytes match. They do **not** pass the
+predeclared numerical gate (NRMSE ≤ 0.02, cosine ≥ 0.999) -- the measured NRMSE is
+0.039–0.052.
+
+That gap is a property of the quantization, not a defect in the runtime:
+
+* a **single forward** with the same input and only the weights quantized already
+  measures 0.039–0.052 (`oracle_batch_sensitivity` in
+  [results_snapshot.json](../../tools/oracle/pjit/results_snapshot.json)), before
+  any sampling step accumulates anything;
+* the **same-input projection replay** -- 217 projections fed the exact Rust
+  inputs, decoded independently from the GGUF -- fails none of them, worst NRMSE
+  5e-7 to 1e-3.
+
+So the quantized path is usable where a small numerical difference is acceptable,
+and F16/BF16/F32 is the choice where it is not. The thresholds were not changed
+and the full-forward failures are not hidden.
+
 CPU uses existing SIMD kernels and the compute pool. Auto/Vulkan executes DiT
-projections and supported attention on the device; norms, RoPE, elementwise work,
-sampling and caption extraction stay on CPU. Caption extraction recomputes three
-prefixes through public Qwen APIs. The resident device decoder exposes normalized
-final states/logits, rather than raw features at several layers; a shared
-compute/Qwen follow-up must add that API and validate the caption matrix. No
-other model or shared kernel implementation was changed for this adapter.
+projections and supported attention on the device; norms, RoPE, elementwise work
+and sampling stay on CPU.
+
+The **caption features are computed on the CPU even when the DiT runs on the
+device**. That is a missing API, not a limitation of the model: P-JiT consumes the
+*raw* block 7/15/27 outputs of Qwen3.5-4B, while the resident device decoder only
+exposes the *normalized final* hidden states and logits. The current workaround
+recomputes three truncated CPU prefixes (`n_layer` 8/16/28) through the public
+Qwen API and concatenates their final states into the 7680-wide feature. Adding
+multi-layer feature extraction to the shared compute/Qwen path would let the
+caption encoder move to the device; until then it costs three 4B-model CPU passes
+per request.
+
+No other model or shared kernel implementation was changed for this adapter.
 
 Same-host release warm F32 single-forward baseline (33×35, 18 caption tokens,
 batch 1, four repeats, median of the final three): CPU **0.771232 s**, Vulkan
