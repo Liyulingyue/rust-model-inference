@@ -89,10 +89,12 @@ ICD disabled. The 1024 × 1024, one-step CLI generation used the CPU and
 matched the accelerated Auto output at PNG MAE `0.002463` and maximum
 channel error of one byte.
 
-The original Safetensors and Q8_0 explicit CPU CLI edit PNGs still need
-pixel comparisons. The default 2048 × 2048, 12-step generation still
-needs a complete run. JEV and image streaming are inapplicable to this
-checkpoint.
+Original Safetensors CPU CLI editing on the Mac matched Native GGUF Auto
+with the same source tensor payloads and reference image. The 1024 × 1024,
+one-step edit had PNG MAE `0.003596` and maximum channel error of one byte.
+The Q8_0 CPU CLI edit pixel comparison and the default 2048 × 2048,
+12-step generation are in progress. JEV and image streaming are
+inapplicable to this checkpoint.
 
 ## Same-weight numerical checks
 
