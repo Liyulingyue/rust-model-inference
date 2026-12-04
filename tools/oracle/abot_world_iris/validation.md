@@ -270,6 +270,26 @@ The maximum relative RMSE across both hosts was 9.16e-5 for float storage
 and 4.25e-4 for packed storage. The per-case timing, device counters and
 export digests are recorded in the [performance data](performance.json).
 
+### Verification after the Ming Image merge
+
+Upstream `18290ff32b7c090998944cb64a65b7494c81c46c` supplies the shared
+F16 weight-only shader. Iris selects that projection mode for F16 and keeps
+F32 activations. The combined CLI and server dispatch was rebuilt at
+`d9fddf260ce02951db56678a911b5cb45499e5d2` and checked with real weights.
+
+| DiT storage | Decoder | Backend | CLI checks | Max relative RMSE | Max RGB RMSE | Vulkan submissions |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| F32 | TAEW2.2 | CPU | 86/86 | 7.30e-5 | 2.15e-5 | 0 |
+| F16 | FantasyDecoder | Strict Vulkan | 86/86 | 7.34e-5 | 3.13e-5 | 4,572 |
+| Q5_K | TAEW2.2 | Strict Vulkan | 86/86 | 1.68e-4 | 5.19e-5 | 4,237 |
+
+F16 FantasyDecoder also returned 25 decoded MP4 frames and 25 indexed SSE
+frames over HTTP. All eight startup checks, 20 focused Rust checks, both
+converter checks and 22 Ming Image unit checks passed. With an unavailable
+Vulkan ICD, the full library suite recorded 2,152 passes on the merge and
+2,144 on the upstream base. Both runs had the same 12 failing tests and 306
+ignored tests.
+
 ### Effect of weight storage
 
 The same CPU reference ran each DiT export with F32 computation and decoded
