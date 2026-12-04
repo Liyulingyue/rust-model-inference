@@ -157,6 +157,21 @@ changed the expert set in 232 of 256 image rows and gave PNG MAE
 `11.3645`. Repeated ROCm top-k on a captured input also changed the
 expert set at identical logits. [Router probe](router_probe.py)
 
+The pinned PyTorch 2.9.1 reference on the M3 Max also exceeded the gates
+when comparing its own CPU and MPS runs. Bailing started from the same
+embeddings, used the same weights and stable BF16 router, and ended at
+relative RMSE `0.250991` and cosine `0.968594`. The vision tower first
+failed at block 17 and its final embedding had relative RMSE `0.080271`
+and cosine `0.996778`.
+
+Projecting the MPS Bailing states from layers 5, 12, and 20 through the
+original CPU conditioning projection gave direct-condition relative RMSE
+`0.032572`. The same projection reproduced the saved CPU condition from
+the CPU states exactly. Feeding the MPS-derived direct condition to the
+same official F32 DiT and VAE, with the CPU connector and identical noise,
+gave PNG MAE `32.324965` and alpha MAE `77.543167`. The independent checks
+retain their original tolerances.
+
 ## Performance and regression checks
 
 [Performance measurements](performance.json) include same-host CPU,
