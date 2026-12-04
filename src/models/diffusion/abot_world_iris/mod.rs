@@ -6,7 +6,7 @@ mod fantasy;
 use super::dreamx::{text::DreamXTextEncoder, video_vae::Wan22Vae};
 use super::fastframes_l::clean_wan_prompt;
 use crate::compute::ComputePolicy;
-use crate::core::{tensor::TensorSource, thread_pool::ComputePool};
+use crate::core::{rng::TorchMt19937, tensor::TensorSource, thread_pool::ComputePool};
 use decoder::Decoder;
 use dit::{Dit, Forward, Grid};
 use image::{imageops::FilterType, DynamicImage, RgbImage};
@@ -432,7 +432,7 @@ enum DecodeSession<'a> {
 struct Noise<'a> {
     len: usize,
     supplied: Option<std::slice::ChunksExact<'a, f32>>,
-    rng: super::z_image::dit::TorchMt19937,
+    rng: TorchMt19937,
 }
 
 impl<'a> Noise<'a> {
@@ -441,7 +441,7 @@ impl<'a> Noise<'a> {
         Self {
             len,
             supplied: supplied.map(|v| v.chunks_exact(len)),
-            rng: super::z_image::dit::TorchMt19937::new(options.seed),
+            rng: TorchMt19937::new(options.seed),
         }
     }
 

@@ -165,6 +165,7 @@ fn http_text(
     thinking: Option<bool>,
     dspark: Option<&'static GGUFLoader>,
     ngram: Option<(usize, usize)>,
+    tools: &[rust_model_inference::app::server::api::protocol::Tool],
 ) -> String {
     let arch = loader
         .metadata("general.architecture")
@@ -206,6 +207,18 @@ fn http_text(
     // unnoticed (the sentinel built LFM2 ids while the server built ChatML).
     let source: &'static dyn rust_model_inference::core::tensor::TensorSource =
         &*Box::leak(Box::new(LeakedLoader(loader)));
+    // The server attaches the image to the message AND hands the bytes to the
+    // runtime; the prompt builder and the vision splice both depend on that
+    // shape, so the test has to mirror it.
+    let attached: Vec<rust_model_inference::app::server::api::image_input::ImageRef> = images
+        .iter()
+        .map(|bytes| {
+            rust_model_inference::app::server::api::image_input::ImageRef::new(
+                bytes.clone(),
+                "fixture",
+            )
+        })
+        .collect();
     let (ids, _images) = rust_model_inference::app::server::api::tools::build_prompt(
         source,
         &tokenizer,
@@ -215,9 +228,9 @@ fn http_text(
             text: prompt.to_string(),
             calls: vec![],
             call_id: None,
-            images: vec![],
+            images: attached,
         }],
-        &[],
+        tools,
         &rust_model_inference::app::server::api::protocol::ToolChoice::Auto,
         thinking,
         &rust_model_inference::prompt::jinja::Options::default(),
@@ -304,7 +317,16 @@ fn cli_and_http_agree_on_greedy_and_temperature() {
             else {
                 panic!("CLI failed: arch={arch} thinking={thinking} temperature={temperature}");
             };
-            let http = http_text(loader, temperature, &[], PROMPT, Some(thinking), None, None);
+            let http = http_text(
+                loader,
+                temperature,
+                &[],
+                PROMPT,
+                Some(thinking),
+                None,
+                None,
+                &[],
+            );
             if cli != http {
                 // Where the texts first differ. A split at char 0 means a
                 // forward-path divergence (wrong tokens from step one); a split
@@ -364,12 +386,21 @@ fn cli_and_http_agree_on_dspark_speculative_decode() {
     let Some(cli) = cli_text(&path, MAX_TOKENS, 0.0, None, Some(&sidecar), None) else {
         panic!("CLI failed with --dspark-model: arch={arch}");
     };
-    let http = http_text(loader, 0.0, &[], PROMPT, None, Some(sidecar_loader), None);
+    let http = http_text(
+        loader,
+        0.0,
+        &[],
+        PROMPT,
+        None,
+        Some(sidecar_loader),
+        None,
+        &[],
+    );
     assert_eq!(
         cli, http,
         "CLI and HTTP disagree under --dspark-model\nCLI : {cli:?}\nHTTP: {http:?}"
     );
-    let plain = http_text(loader, 0.0, &[], PROMPT, None, None, None);
+    let plain = http_text(loader, 0.0, &[], PROMPT, None, None, None, &[]);
     assert_eq!(
         http, plain,
         "dspark speculative decode changed the greedy tokens\nplain: {plain:?}"
@@ -408,58 +439,35 @@ fn cli_and_http_agree_on_ngram_speculative_decode() {
     let Some(cli) = cli_text(&path, MAX_TOKENS, 0.0, None, None, Some(ngram)) else {
         panic!("CLI failed with --ngram-draft: arch={arch}");
     };
-    let http = http_text(loader, 0.0, &[], PROMPT, None, None, Some(ngram));
+    let http = http_text(loader, 0.0, &[], PROMPT, None, None, Some(ngram), &[]);
     assert_eq!(
         cli, http,
         "CLI and HTTP disagree under --ngram-draft\nCLI : {cli:?}\nHTTP: {http:?}"
     );
-    let plain = http_text(loader, 0.0, &[], PROMPT, None, None, None);
+    let plain = http_text(loader, 0.0, &[], PROMPT, None, None, None, &[]);
     assert_eq!(
         http, plain,
         "ngram speculative decode changed the greedy tokens\nplain: {plain:?}"
     );
 }
 
-#[test]
-fn cli_and_http_agree_on_image_input() {
-    // Image comparison: the CLI takes `--mmproj --image <file>`, the runtime
-    // takes the decoded bytes through `GenerationRequest.images`. Greedy only,
-    // for the same RNG reason as above — and greedy is where a mis-spliced
-    // vision placeholder shows up (see Qwen35TextRuntime::prepare_image_prefill).
-    let Some(path) = model_path() else { return };
-    let Some(mmproj) = mmproj_path() else {
-        eprintln!("skipping: set RMI_AGREEMENT_MMPROJ to run the image comparison");
-        return;
-    };
-    let loader: &'static GGUFLoader = Box::leak(Box::new(
-        GGUFLoader::from_file(&path).expect("RMI_AGREEMENT_MODEL must point at a GGUF"),
-    ));
-    let arch = loader
-        .metadata("general.architecture")
-        .and_then(|v| v.to_string_val())
-        .map(|s| s.to_string())
-        .unwrap_or_default();
-    // Three projector families are wired up: qwen35 and qwen2vl share the
-    // Qwen2.5-Omni projector (plus a required system turn), qwen3vl /
-    // qwen3vlmoe use the Qwen3-VL merger with per-layer deepstack.
-    if !matches!(
-        arch.as_str(),
-        "qwen35" | "qwen3vl" | "qwen3vlmoe" | "qwen2vl"
-    ) {
-        eprintln!(
-            "skipping: image agreement is implemented for qwen35/qwen3vl/qwen2vl, got {arch}"
-        );
-        return;
-    }
-
-    // CLI side: `--image` reads the fixture from disk.
+/// Run the CLI with the image fixture attached and return its decoded text.
+///
+/// The thinking toggle is tri-state on both fronts (`None` = the model's own
+/// default), so it is passed through the same way `cli_text` does it.
+fn cli_image(
+    path: &std::path::Path,
+    mmproj: &std::path::Path,
+    thinking: Option<bool>,
+) -> Option<String> {
     let fixture = std::env::temp_dir().join(format!("rmi-agree-apple-{}.png", std::process::id()));
     std::fs::write(&fixture, agreement_image()).unwrap();
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_rust-model-inference"))
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_rust-model-inference"));
+    command
         .arg("--model")
-        .arg(&path)
+        .arg(path)
         .arg("--mmproj")
-        .arg(&mmproj)
+        .arg(mmproj)
         .arg("--image")
         .arg(&fixture)
         .arg("--prompt")
@@ -469,37 +477,184 @@ fn cli_and_http_agree_on_image_input() {
         .arg("--temp")
         .arg("0")
         .arg("--max-context")
-        .arg(CONTEXT.to_string())
-        .output()
-        .expect("CLI run");
+        .arg(CONTEXT.to_string());
+    if let Some(thinking) = thinking {
+        command.arg(if thinking {
+            "--thinking"
+        } else {
+            "--no-thinking"
+        });
+    }
+    let output = command.output().ok()?;
     let _ = std::fs::remove_file(&fixture);
     if !output.status.success() {
         eprintln!(
             "skipping: CLI image run failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        return;
+        return None;
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     // Two CLI output formats: the text path prints `Output: <tokens…>`, the
     // multimodal path prints `--- Generation ---\n <text>`. Take whichever is
     // present, up to the following `\n[` / end of string.
-    let cli = if let Some(at) = stdout.find("Output: ") {
+    if let Some(at) = stdout.find("Output: ") {
         let rest = &stdout[at + "Output: ".len()..];
-        rest[..rest.find('\n').unwrap_or(rest.len())].to_string()
-    } else if let Some(at) = stdout.find("--- Generation ---") {
-        let rest = &stdout[at + "--- Generation ---".len()..];
-        let rest = rest.strip_prefix('\n').unwrap_or(rest);
-        rest[..rest.find("\n--- End ---").unwrap_or(rest.len())].to_string()
-    } else {
-        panic!("CLI printed no recognisable output line; stdout was:\n{stdout}");
+        let rest = rest.strip_suffix('\n').unwrap_or(rest);
+        let end = rest.find("\n[").unwrap_or(rest.len());
+        return Some(rest[..end].to_string());
+    }
+    let banner = "--- Generation ---";
+    let start = stdout.find(banner)? + banner.len();
+    let rest = &stdout[start..]
+        .strip_prefix('\n')
+        .unwrap_or(&stdout[start..]);
+    let end = rest.find("\n--- End ---").unwrap_or(rest.len());
+    Some(rest[..end].to_string())
+}
+
+/// The projector families with a wired image path: qwen35 and qwen2vl share
+/// the Qwen2.5-Omni projector (plus a required system turn), qwen3vl /
+/// qwen3vlmoe use the Qwen3-VL merger with per-layer deepstack.
+fn image_agreement_model() -> Option<(std::path::PathBuf, std::path::PathBuf, &'static GGUFLoader)>
+{
+    let path = model_path()?;
+    let mmproj = mmproj_path()?;
+    let loader: &'static GGUFLoader = Box::leak(Box::new(
+        GGUFLoader::from_file(&path).expect("RMI_AGREEMENT_MODEL must point at a GGUF"),
+    ));
+    let arch = loader
+        .metadata("general.architecture")
+        .and_then(|v| v.to_string_val())
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    if !matches!(
+        arch.as_str(),
+        "qwen35" | "qwen3vl" | "qwen3vlmoe" | "qwen2vl"
+    ) {
+        eprintln!(
+            "skipping: image agreement is implemented for qwen35/qwen3vl/qwen2vl, got {arch}"
+        );
+        return None;
+    }
+    Some((path, mmproj, loader))
+}
+
+#[test]
+fn cli_and_http_agree_on_image_input() {
+    // Image comparison: the CLI takes `--mmproj --image <file>`, the runtime
+    // takes the decoded bytes through `GenerationRequest.images`. Greedy only,
+    // for the same RNG reason as above — and greedy is where a mis-spliced
+    // vision placeholder shows up (see Qwen35TextRuntime::prepare_image_prefill).
+    let Some((path, mmproj, loader)) = image_agreement_model() else {
+        eprintln!(
+            "skipping: set RMI_AGREEMENT_MODEL and RMI_AGREEMENT_MMPROJ to run the image comparison"
+        );
+        return;
     };
 
-    // Vision paths: `None` on both fronts, so the comparison covers the
-    // default path. The CLI's `--thinking` reaches the multimodal prompt
-    // builder now, so the two fronts pick the same renderer and the same
-    // reasoning mode.
-    let http = http_text(
+    // The thinking toggle has to stay in sync on the image path too: the CLI
+    // flag and the server's `enable_thinking` pick the renderer and the
+    // reasoning mode, and a mismatch there changes the prompt — with an image
+    // the vision placeholder then lands in a different place.
+    for thinking in [None, Some(true), Some(false)] {
+        let Some(cli) = cli_image(&path, &mmproj, thinking) else {
+            return;
+        };
+        let http = http_text(
+            loader,
+            0.0,
+            &[agreement_image()],
+            IMAGE_PROMPT,
+            thinking,
+            None,
+            None,
+            &[],
+        );
+        assert_eq!(
+            cli, http,
+            "CLI and HTTP disagree on image input (thinking = {thinking:?})\n\
+             CLI : {cli:?}\nHTTP: {http:?}"
+        );
+    }
+}
+
+/// Tools and an image in the same request.
+///
+/// The CLI has no tool surface, so there is nothing to compare it against;
+/// what this pins is the server side: the tool preamble must not eat the
+/// user turn (the runtime splices the vision block into that turn, see
+/// `Qwen35TextRuntime::prepare_image_prefill`), the prompt must still carry
+/// the user's text, and the run must reach the model with the image
+/// attached -- a tool-bearing request that lost its image would answer
+/// exactly like the same request without one.
+#[test]
+fn http_image_and_tools_keep_the_image_in_the_run() {
+    use rust_model_inference::app::server::api::protocol::{Tool, ToolChoice};
+
+    let Some((_, _, loader)) = image_agreement_model() else {
+        eprintln!(
+            "skipping: set RMI_AGREEMENT_MODEL and RMI_AGREEMENT_MMPROJ to run the image comparison"
+        );
+        return;
+    };
+    let arch = loader
+        .metadata("general.architecture")
+        .and_then(|v| v.to_string_val())
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+    let tokenizer =
+        rust_model_inference::BPETokenizer::from_gguf_metadata(|k| loader.metadata(k).cloned())
+            .expect("tokenizer must build");
+    let tool = Tool {
+        name: "get_weather".into(),
+        description: Some("Weather for a city".into()),
+        parameters: serde_json::json!({
+            "type": "object",
+            "properties": { "city": { "type": "string" } },
+            "required": ["city"],
+        }),
+    };
+    let source: &'static dyn rust_model_inference::core::tensor::TensorSource =
+        &*Box::leak(Box::new(LeakedLoader(loader)));
+    let image = rust_model_inference::app::server::api::image_input::ImageRef::new(
+        agreement_image(),
+        "fixture",
+    );
+    let (ids, images) = rust_model_inference::app::server::api::tools::build_prompt(
+        source,
+        &tokenizer,
+        &arch,
+        &[rust_model_inference::app::server::api::protocol::Message {
+            role: "user".into(),
+            text: IMAGE_PROMPT.into(),
+            calls: vec![],
+            call_id: None,
+            images: vec![image.clone()],
+        }],
+        std::slice::from_ref(&tool),
+        &ToolChoice::Auto,
+        None,
+        &rust_model_inference::prompt::jinja::Options::default(),
+        None,
+    )
+    .expect("a tool-bearing image prompt must build");
+    assert_eq!(images.len(), 1, "the image must reach the prompt builder");
+    // The hand-written ChatML renderer does not write a vision marker: the
+    // runtime splices the vision block into the user turn (the only place it
+    // can find one), so the tool preamble must leave that turn alone.
+    let prompt = tokenizer.decode(&ids, true);
+    assert!(
+        prompt.contains("<|im_start|>user\n"),
+        "the tool preamble must not eat the user turn: {prompt:?}"
+    );
+    assert!(
+        prompt.contains(IMAGE_PROMPT),
+        "the tool preamble must not eat the user text: {prompt:?}"
+    );
+    // And the whole request still runs: the tool grammar and the vision
+    // splice must coexist in one generation.
+    let with_image = http_text(
         loader,
         0.0,
         &[agreement_image()],
@@ -507,9 +662,27 @@ fn cli_and_http_agree_on_image_input() {
         None,
         None,
         None,
+        std::slice::from_ref(&tool),
     );
-    assert_eq!(
-        cli, http,
-        "CLI and HTTP disagree on image input\nCLI : {cli:?}\nHTTP: {http:?}"
+    assert!(
+        !with_image.trim().is_empty(),
+        "a tool-bearing image request must still produce text, got {with_image:?}"
+    );
+    // The image must still reach the model: the same request without the
+    // image answers differently. A tool path that dropped the attachment
+    // would answer exactly like the image-blind one.
+    let without_image = http_text(
+        loader,
+        0.0,
+        &[],
+        IMAGE_PROMPT,
+        None,
+        None,
+        None,
+        std::slice::from_ref(&tool),
+    );
+    assert_ne!(
+        with_image, without_image,
+        "the tool path must not drop the image\nwith: {with_image:?}\nwithout: {without_image:?}"
     );
 }

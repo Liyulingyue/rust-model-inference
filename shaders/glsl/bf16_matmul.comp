@@ -15,6 +15,7 @@ layout(push_constant) uniform PC {
     uint output1_word; uint rows1; uint output1_stride;
     uint output2_word; uint rows2; uint output2_stride;
     uint group_count; uint input_sum_word; uint input_stride; uint q8_stride; uint scales_stride; uint input_sum_stride; uint q8k_stride; uint q8k_scales_stride; uint token_rows;
+    uint expert_count; uint expert_ids_word; uint expert_used; uint expert_slot;
 } pc;
 
 shared vec4 partial[64];
@@ -39,12 +40,17 @@ float round_bf16(float value) {
 }
 
 void main() {
-    uint batch_rows = pc.reduction_lanes > 1u && pc.token_rows >= 4u ? 4u : 1u;
+    uint batch_rows = pc.expert_count == 0u && pc.reduction_lanes > 1u && pc.token_rows >= 4u ? 4u : 1u;
     uint token_row = gl_WorkGroupID.z / pc.group_count * batch_rows;
     uint slot = gl_WorkGroupID.z % pc.group_count;
     uint row = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
     uint rows = slot == 0u ? pc.rows0 : (slot == 1u ? pc.rows1 : pc.rows2);
     if (slot >= pc.group_count) return;
+    uint expert_base = 0u;
+    if (pc.expert_count != 0u) {
+        uint expert = arena.data[pc.expert_ids_word + token_row * pc.expert_used + pc.expert_slot];
+        expert_base = min(expert, pc.expert_count - 1u) * rows * pc.elements_per_row;
+    }
 
     if (pc.reduction_lanes == 1u) {
         row = row * 64u + gl_LocalInvocationID.x;
@@ -55,7 +61,7 @@ void main() {
         for (uint column = 0u; column < pc.n_in; column++) {
             float input_value = round_bf16(uintBitsToFloat(
                 arena.data[pc.input_word + token_row * pc.input_stride + column]));
-            precise float term = weight_bf16(slot, row * pc.elements_per_row + column) * input_value;
+            precise float term = weight_bf16(slot, expert_base + row * pc.elements_per_row + column) * input_value;
             precise float next = high + term;
             low += abs(high) >= abs(term) ? (high - next) + term : (term - next) + high;
             high = next;
@@ -78,7 +84,7 @@ void main() {
         uint vector_end = pc.n_in / pc.reduction_lanes * pc.reduction_lanes;
         precise vec4 acc = vec4(0.0);
         if (row < rows) {
-            uint row_base = row * pc.elements_per_row;
+            uint row_base = expert_base + row * pc.elements_per_row;
             for (uint offset = lane; offset < vector_end; offset += pc.reduction_lanes) {
                 float input_value = uintBitsToFloat(arena.data[pc.input_word + token_row * pc.input_stride + offset]);
                 float weight = weight_bf16(slot, row_base + offset);
@@ -116,7 +122,7 @@ void main() {
         ? pc.output0_word
         : (slot == 1u ? pc.output1_word : pc.output2_word);
     uint output_stride = slot == 0u ? pc.output0_stride : (slot == 1u ? pc.output1_stride : pc.output2_stride);
-    uint row_base = row * pc.elements_per_row;
+    uint row_base = expert_base + row * pc.elements_per_row;
     for (uint batch = 0u; batch < batch_rows && token_row + batch < pc.token_rows; batch++) {
         precise float value = sum[batch];
         for (uint tail = index; tail < pc.n_in; tail++) {

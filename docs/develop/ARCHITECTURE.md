@@ -81,7 +81,8 @@ src/
 │   ├── scratchpad.rs      # ExecutionScratchpad, KvCache (F16/F32), KvLifecycle
 │   ├── thread_pool.rs     # ComputePool（BSP 自旋池）
 │   ├── traits.rs          # Layer trait, ExecContext<'a>, ModelConfig
-│   └── prefill.rs         # prefill batch 校验（CLI 默认 64）
+│   ├── prefill.rs         # prefill batch 校验（CLI 默认 64）
+│   └── rng.rs             # TorchMt19937（复现 PyTorch CPU 的随机流）
 │
 ├── format/                # 文件格式层（依赖 core，不依赖 models/app）
 │   ├── ggufrs.rs          # .ggufrs 多组件容器读/写/校验（~4300 行）
@@ -430,6 +431,10 @@ Worker 的 `my_epoch` 必须从 `0` 初始化，**不能**读 `inner.epoch.load(
 * [`REFACTOR_PLAN.md`](REFACTOR_PLAN.md) — 残余重构（GPU 归属、ggufrs 拆分、lib.rs re-export 清理）
 * [`TODO.md`](TODO.md) / [`ISSUE.md`](ISSUE.md) — 进行中任务与开放问题
 * [`docs/MODEL_LIST.md`](../MODEL_LIST.md) — 公开模型清单（下载链接 + 参考 commit）
+
+使用侧文档（每个型号怎么跑、CLI / HTTP 选项、实测数字与已确认限制）在
+[`docs/usage/`](../usage/)：契约与优化记录留在 `docs/develop/`，验证证据与运行方法
+留在 `docs/usage/`，两边互相链接。
 
 ---
 

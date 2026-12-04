@@ -186,6 +186,6 @@ HTTP 图片先经过既有解码和远程访问校验，再以 data URL 交给�
 只跑一个生成任务（忙时 429），客户端断开后计算结束前仍占用任务槽。推理在
 `models/diffusion/fastframes_l/` 内闭环，路由层只做请求校验与编码。验证范围
 （54 transport、F16/量化失败保留）见
-[FASTFRAMES_L](FASTFRAMES_L.md) 与
+[FASTFRAMES_L](../usage/fastframes-l.md) 与
 [oracle 记录](../../tools/oracle/fastframes_l/validation.md)。
 

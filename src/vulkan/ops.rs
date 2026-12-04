@@ -415,7 +415,7 @@ pub(crate) fn require_tiled_attention(context: &VulkanContext) -> Result<(), Vul
     Ok(())
 }
 
-fn require_online_attention(context: &VulkanContext) -> Result<(), VulkanError> {
+pub(crate) fn require_online_attention(context: &VulkanContext) -> Result<(), VulkanError> {
     require_tiled_attention(context)?;
     // Sixteen queries plus 32 staged keys/values and their online softmax state.
     if context.limits.max_compute_shared_memory_size < 27 * 1024 {
@@ -906,7 +906,7 @@ impl GpuMatmulSpec {
             GpuMatmulMode::Prepared
         }))
     }
-    fn validate(self) -> Result<(), VulkanError> {
+    pub(super) fn validate(self) -> Result<(), VulkanError> {
         match (self.format, self.mode) {
             (_, GpuMatmulMode::Prepared)
             | (
@@ -2320,46 +2320,63 @@ impl BatchedLinearRuntime {
             cached_bindings.iter().zip(group.iter()).enumerate()
         {
             let output_region = self.layout.output_slot(slot)?;
-            let outputs = [(output_region, *n_out, f32_bytes(*n_out)?)];
-            if n_in % 2 == 0
-                && matches!(spec.format, GpuWeightFormat::BF16 | GpuWeightFormat::F32)
-                && spec.mode == GpuMatmulMode::Prepared
-            {
-                self.ops.record_transposed_float_matmul_rows(
-                    &commands,
-                    *bindings,
-                    self.layout.input,
-                    &outputs,
-                    n_in,
-                    *rows,
-                    n_in,
-                )?;
-            } else {
-                let recorder = if spec.uses_tiled_f16() && n_in % 2 == 0 && *rows >= 32 {
-                    Qwen3Ops::record_weight_matmul_tiled_rows
-                } else {
-                    Qwen3Ops::record_weight_matmul_rows
-                };
-                recorder(
-                    &self.ops,
-                    &commands,
-                    *bindings,
-                    self.layout.input,
-                    self.layout.q8,
-                    self.layout.scales,
-                    self.layout.sums,
-                    self.layout.q8,
-                    self.layout.scales,
-                    &outputs,
-                    n_in,
-                    *rows,
-                    n_in,
-                )?;
-            }
+            self.record_projection(
+                &commands,
+                *bindings,
+                *spec,
+                self.layout.input,
+                output_region,
+                *rows,
+                n_in,
+                *n_out,
+            )?;
             output_regions.push(output_region);
         }
         commands.submit_and_wait()?;
         Ok(output_regions)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_projection(
+        &self,
+        commands: &TokenCommands<'_>,
+        bindings: OperatorBindings,
+        spec: GpuMatmulSpec,
+        input: ArenaRegion,
+        output: ArenaRegion,
+        rows: usize,
+        n_in: usize,
+        n_out: usize,
+    ) -> Result<(), VulkanError> {
+        let outputs = [(output, n_out, f32_bytes(n_out)?)];
+        if n_in % 2 == 0
+            && matches!(spec.format, GpuWeightFormat::BF16 | GpuWeightFormat::F32)
+            && spec.mode == GpuMatmulMode::Prepared
+        {
+            return self.ops.record_transposed_float_matmul_rows(
+                commands, bindings, input, &outputs, n_in, rows, n_in,
+            );
+        }
+        let recorder = if spec.uses_tiled_f16() && n_in % 2 == 0 && rows >= 32 {
+            Qwen3Ops::record_weight_matmul_tiled_rows
+        } else {
+            Qwen3Ops::record_weight_matmul_rows
+        };
+        recorder(
+            &self.ops,
+            commands,
+            bindings,
+            input,
+            self.layout.q8,
+            self.layout.scales,
+            self.layout.sums,
+            self.layout.q8,
+            self.layout.scales,
+            &outputs,
+            n_in,
+            rows,
+            n_in,
+        )
     }
 
     /// Write the input activation to the shared input region. Must be called
@@ -2967,6 +2984,7 @@ impl PivoRuntime {
         context: &'static VulkanContext,
         capacity: PivoCapacity,
     ) -> Result<Self, VulkanError> {
+        // The acoustic attention shader accumulates softmax probabilities in F64.
         if !context.shader_float64 {
             return Err(VulkanError::UnsupportedShape(
                 "PiVo attention requires shaderFloat64".into(),
@@ -3744,6 +3762,60 @@ impl AttentionRuntime {
         window: u32,
         grid: u32,
     ) -> Result<(), VulkanError> {
+        let q_len = product(
+            "attention Q",
+            &[spec.query_tokens, spec.query_heads, spec.head_dim],
+        )?;
+        let kv_len = product(
+            "attention KV",
+            &[spec.key_tokens, spec.key_value_heads, spec.head_dim],
+        )?;
+        if q.len() != q_len
+            || k.len() != kv_len
+            || v.len() != kv_len
+            || output.len() != q_len
+            || q_len > self.capacity.0
+            || kv_len > self.capacity.1
+        {
+            return Err(VulkanError::UnsupportedShape(
+                "invalid online attention tensor lengths".into(),
+            ));
+        }
+        let commands = TokenCommands::begin(self.ops.context)?;
+        self.ops.write_f32(self.q, q)?;
+        self.ops.write_f32(self.k, k)?;
+        self.ops.write_f32(self.v, v)?;
+        self.ops.record_online_attention(
+            &commands,
+            self.q,
+            self.k,
+            self.v,
+            self.output,
+            spec,
+            window,
+            grid,
+        )?;
+        commands.submit_and_wait()?;
+        output.copy_from_slice(self.ops.read_f32(self.output, output.len())?);
+        Ok(())
+    }
+}
+
+impl Qwen3Ops<'_> {
+    /// Record online softmax attention on F32 regions in the same arena.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_online_attention(
+        &self,
+        commands: &TokenCommands<'_>,
+        q: ArenaRegion,
+        k: ArenaRegion,
+        v: ArenaRegion,
+        output: ArenaRegion,
+        spec: crate::ops::nn::AttentionSpec,
+        window: u32,
+        grid: u32,
+    ) -> Result<(), VulkanError> {
+        require_online_attention(self.context)?;
         if spec.query_tokens == 0
             || spec.key_tokens == 0
             || spec.head_dim == 0
@@ -3751,17 +3823,6 @@ impl AttentionRuntime {
             || spec.query_heads == 0
             || spec.key_value_heads == 0
             || spec.query_heads % spec.key_value_heads != 0
-            || q.len()
-                != product(
-                    "attention Q",
-                    &[spec.query_tokens, spec.query_heads, spec.head_dim],
-                )?
-            || k.len()
-                != product(
-                    "attention K",
-                    &[spec.key_tokens, spec.key_value_heads, spec.head_dim],
-                )?
-            || v.len() != k.len()
             || !spec.scale.is_finite()
             || (spec.causal && spec.query_tokens > spec.key_tokens)
             || (window != 0 && (grid == 0 || grid < window))
@@ -3770,12 +3831,19 @@ impl AttentionRuntime {
                 "invalid online attention geometry".into(),
             ));
         }
+        let q_len = product(
+            "attention Q",
+            &[spec.query_tokens, spec.query_heads, spec.head_dim],
+        )?;
+        let kv_len = product(
+            "attention KV",
+            &[spec.key_tokens, spec.key_value_heads, spec.head_dim],
+        )?;
         let push = [
-            self.ops.f32_word(self.q, q.len(), "attention Q")?,
-            self.ops.f32_word(self.k, k.len(), "attention K")?,
-            self.ops.f32_word(self.v, v.len(), "attention V")?,
-            self.ops
-                .f32_word(self.output, q.len(), "attention output")?,
+            self.f32_word(q, q_len, "attention Q")?,
+            self.f32_word(k, kv_len, "attention K")?,
+            self.f32_word(v, kv_len, "attention V")?,
+            self.f32_word(output, q_len, "attention output")?,
             as_u32(spec.query_tokens, "attention queries")?,
             as_u32(spec.key_tokens, "attention keys")?,
             as_u32(spec.query_heads, "attention heads")?,
@@ -3784,32 +3852,25 @@ impl AttentionRuntime {
             spec.scale.to_bits(),
             u32::from(spec.causal),
             window,
-            // The shader divides by the grid only when `window != 0`.
             if window == 0 { 1 } else { grid },
         ];
         let dispatch = row_dispatch(
             spec.query_tokens
                 .div_ceil(if spec.head_dim <= 128 { 16 } else { 8 }),
             spec.query_heads,
-            &self.ops.context.limits,
+            &self.context.limits,
         )?;
-        let commands = TokenCommands::begin(self.ops.context)?;
-        self.ops.write_f32(self.q, q)?;
-        self.ops.write_f32(self.k, k)?;
-        self.ops.write_f32(self.v, v)?;
-        self.ops.record_linear_dispatch(
-            &commands,
+        self.record_linear_dispatch(
+            commands,
             if spec.head_dim <= 128 {
                 ATTENTION_ONLINE
             } else {
                 ATTENTION_ONLINE_WIDE
             },
-            self.ops.arena_bindings,
+            self.arena_bindings,
             &push,
             dispatch,
         );
-        commands.submit_and_wait()?;
-        output.copy_from_slice(self.ops.read_f32(self.output, output.len())?);
         Ok(())
     }
 }
@@ -4447,6 +4508,44 @@ impl<'a> Qwen3Ops<'a> {
         Ok(())
     }
 
+    /// Move an activation between arenas while the command buffer is recording.
+    pub(crate) fn record_copy_from(
+        &self,
+        commands: &TokenCommands<'_>,
+        source: &Self,
+        input: ArenaRegion,
+        output: ArenaRegion,
+    ) -> Result<(), VulkanError> {
+        if !std::ptr::eq(self.context, source.context)
+            || !std::ptr::eq(self.context, commands.context)
+            || input.size == 0
+            || input.size % 4 != 0
+        {
+            return Err(VulkanError::UnsupportedShape("invalid arena copy".into()));
+        }
+        source.byte_word(input, input.size, "arena copy source")?;
+        self.byte_word(output, input.size, "arena copy target")?;
+        if self.arena.buffer == source.arena.buffer
+            && input.offset < output.offset + input.size
+            && output.offset < input.end()
+        {
+            return Err(VulkanError::UnsupportedShape(
+                "overlapping arena copy".into(),
+            ));
+        }
+        unsafe {
+            self.context.record_buffer_copy(
+                commands.command,
+                source.arena,
+                self.arena,
+                input.offset as u64,
+                output.offset as u64,
+                input.size as u64,
+            );
+        }
+        Ok(())
+    }
+
     pub(crate) fn read_f32(
         &self,
         region: ArenaRegion,
@@ -4868,23 +4967,23 @@ impl<'a> Qwen3Ops<'a> {
         )? {
             return Ok(());
         }
-        let format = bindings.weight_format(outputs.len())?;
         if bindings.weight_mode == GpuMatmulMode::WeightOnly {
-            let (push, dispatch) = matmul_rows_push(
-                self.arena.size as usize,
-                &self.context.limits,
+            return self.record_weight_matmul_ordinary_rows(
+                commands,
                 bindings,
                 input,
+                q8,
                 q8_scales,
-                None,
+                q4_1_input_sums,
+                q8k,
+                q8k_scales,
                 outputs,
                 n_in,
                 token_rows,
                 input_stride,
-            )?;
-            self.record_linear_dispatch(commands, WEIGHT_ONLY_MATMUL, bindings, &push, dispatch);
-            return Ok(());
+            );
         }
+        let format = bindings.weight_format(outputs.len())?;
         // The Q8_0 kernel is the tiled one for a multi-row forward: the
         // tiled kernel shares the weight across the rows of a tile, and the
         // per-row kernel reads it once per row.
@@ -4989,7 +5088,9 @@ impl<'a> Qwen3Ops<'a> {
         selection: Option<ExpertSelection>,
     ) -> Result<(), VulkanError> {
         let format = bindings.weight_format(outputs.len())?;
+        let weight_only = bindings.weight_mode == GpuMatmulMode::WeightOnly;
         let (activation, scales, quantize) = match format {
+            _ if weight_only => (input, q8_scales, None),
             GpuWeightFormat::F16
             | GpuWeightFormat::BF16
             | GpuWeightFormat::F32
@@ -5038,7 +5139,7 @@ impl<'a> Qwen3Ops<'a> {
                 (q8, q8_scales, Some((QUANTIZE, push, dispatch)))
             }
         };
-        let (mut push, dispatch) = matmul_rows_push(
+        let (mut push, mut dispatch) = matmul_rows_push(
             self.arena.size as usize,
             &self.context.limits,
             bindings,
@@ -5051,18 +5152,19 @@ impl<'a> Qwen3Ops<'a> {
             input_stride,
         )?;
         if let Some(selection) = selection {
-            // The formats whose kernels read the selected expert id from
-            // the arena: the Q8_0 group, the two 5-bit block formats, the
-            // two K-quant block formats and the F32 kernel.
-            if !matches!(
-                format,
-                GpuWeightFormat::Q8_0
-                    | GpuWeightFormat::Q5_0
-                    | GpuWeightFormat::Q5_1
-                    | GpuWeightFormat::Q4_K
-                    | GpuWeightFormat::Q6_K
-                    | GpuWeightFormat::F32
-            ) || selection.count == 0
+            if (!weight_only
+                && !matches!(
+                    format,
+                    GpuWeightFormat::Q8_0
+                        | GpuWeightFormat::Q5_0
+                        | GpuWeightFormat::Q5_1
+                        | GpuWeightFormat::Q4_K
+                        | GpuWeightFormat::Q6_K
+                        | GpuWeightFormat::F32
+                        | GpuWeightFormat::F16
+                        | GpuWeightFormat::BF16
+                ))
+                || selection.count == 0
                 || selection.used == 0
                 || selection.used > selection.count
                 || selection.slot >= selection.used
@@ -5081,6 +5183,11 @@ impl<'a> Qwen3Ops<'a> {
             )?;
             push[24] = as_u32(selection.used, "selected experts")?;
             push[25] = as_u32(selection.slot, "expert slot")?;
+            if weight_only || format == GpuWeightFormat::BF16 {
+                // Adjacent tokens can select different matrices.
+                dispatch[2] =
+                    matmul_dispatch(1, token_rows, outputs.len(), &self.context.limits)?[2];
+            }
             let (elements, bytes, _) = format.layout();
             for (slot, &(_, n_out, _)) in outputs.iter().enumerate() {
                 let span = (n_in / elements)
@@ -5098,7 +5205,9 @@ impl<'a> Qwen3Ops<'a> {
         }
         // The transposed kernel reads the transposed layout, so the layout
         // of the binding -- not a global flag -- decides which kernel runs.
-        let pipeline = if format == GpuWeightFormat::Q8_0
+        let pipeline = if weight_only {
+            WEIGHT_ONLY_MATMUL
+        } else if format == GpuWeightFormat::Q8_0
             && bindings.weight_layout == GpuWeightLayout::Transposed
         {
             Q8_MATMUL_TRANSPOSED
@@ -5325,10 +5434,12 @@ impl<'a> Qwen3Ops<'a> {
                 &quantize_push,
                 quantize_dispatch,
             );
-            let pipeline = if format == GpuWeightFormat::Q4_K {
-                Q4_K_MATMUL_TILED_DP4A
-            } else {
-                Q5_K_MATMUL_TILED_DP4A
+            // The shader transcribes the shared K-quant order, which every
+            // architecture's CPU kernel implements, so there is one shader
+            // per format and no architecture switch.
+            let pipeline = match format {
+                GpuWeightFormat::Q4_K => Q4_K_MATMUL_TILED_DP4A,
+                _ => Q5_K_MATMUL_TILED_DP4A,
             };
             self.record_linear_dispatch(commands, pipeline, bindings, &push, dispatch);
             return Ok(());
@@ -7976,7 +8087,12 @@ impl<'a> Qwen3Ops<'a> {
         )
     }
 
-    fn f32_word(&self, region: ArenaRegion, count: usize, label: &str) -> Result<u32, VulkanError> {
+    pub(crate) fn f32_word(
+        &self,
+        region: ArenaRegion,
+        count: usize,
+        label: &str,
+    ) -> Result<u32, VulkanError> {
         self.byte_word(region, f32_bytes(count)?, label)
     }
 
@@ -8278,8 +8394,14 @@ fn row_word(
 /// | Q5_K_M | generation | 19.1-19.3 t/s | 15.3-15.4 t/s |
 ///
 /// The row kernel therefore stays the default. `RMI_GPU_KQUANT_TILED=1`
-/// opts into the tiled kernel for measurement; the shaders are bit-exact
-/// against the CPU AVX2 kernels either way.
+/// opts into the tiled kernel for measurement.
+///
+/// The tiled shaders transcribe the **shared** K-quant order (see
+/// `src/ops/quant/kquant_i32_first.rs`), and the CPU kernels of both
+/// architectures follow that same order now: the x86 AVX2 one
+/// (`vec_dot_q4k_q8k_avx2`) and the aarch64 NEON one
+/// (`vec_dot_q4k_q8k_neon`) both implement it. So there is a single
+/// transcription, and the shader has no architecture switch.
 fn kquant_tiled_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -8563,14 +8685,6 @@ fn matmul_rows_push(
         GpuWeightFormat::MlxAffine4 => push[16] = 4,
         GpuWeightFormat::MlxAffine8 => push[16] = 8,
         _ => {}
-    }
-    #[cfg(target_arch = "aarch64")]
-    if format == GpuWeightFormat::Q4_K
-        && crate::ops::has_neon()
-        && std::arch::is_aarch64_feature_detected!("dotprod")
-    {
-        // This word is unused by K-quants; NEON reduces each integer block first.
-        push[14] = 1;
     }
     if format == GpuWeightFormat::Q6_K {
         // The portable CPU kernel uses modulo-eight integer streams and unfused adds.
@@ -11660,6 +11774,78 @@ fn silu_probe_uses_the_production_ffn_width() {
 
 #[cfg(test)]
 mod tests {
+    /// The K-quant shaders have no architecture switch, and their barriers
+    /// have to be in uniform control flow.
+    ///
+    /// Two mistakes are cheap to make and hard to see:
+    ///
+    ///   * a `push[14]`-selected mode would give the shader two reduction
+    ///     orders again -- the one the CPU kernel of the build's
+    ///     architecture performs -- which is the thing this whole change
+    ///     removed;
+    ///   * a barrier inside `if (valid_row)` is a barrier in **non-uniform**
+    ///     control flow. `valid_row` differs between the invocations of one
+    ///     workgroup (64 invocations cover 8 rows, and the last group can be
+    ///     short), so some invocations would wait at it and some would not,
+    ///     and the shared-memory slots would be read before they were
+    ///     written. The Q5_K cooperative kernel had exactly that, and the
+    ///     symptom was a 20x wrong value that only showed up when the row
+    ///     kernel and the cooperative kernel were compared with each other.
+    ///
+    /// Both are properties of the shader source, so they are checked here
+    /// rather than left to a device test.
+    #[test]
+    fn the_k_quant_shaders_have_no_mode_switch_and_no_barrier_in_non_uniform_flow() {
+        const SHADERS: [&str; 4] = [
+            include_str!("../../shaders/glsl/q4_k_matmul.comp"),
+            include_str!("../../shaders/glsl/q4_k_matmul_cooperative.comp"),
+            include_str!("../../shaders/glsl/q5_k_matmul.comp"),
+            include_str!("../../shaders/glsl/q5_k_matmul_cooperative.comp"),
+        ];
+        for source in SHADERS {
+            assert!(
+                !source.contains("input_sum_word == 1u"),
+                "a K-quant shader still selects its reduction by push[14]; the \
+                 shared order leaves no mode to select"
+            );
+
+            // Walk the braces of `main` and report a barrier that sits inside
+            // a branch over the per-row predicate. Every spelling counts --
+            // `if (valid_row)`, `if (!valid_row)`,
+            // `if (lane == 0u && valid_row)` -- because the predicate differs
+            // between the invocations of one workgroup either way.
+            let mut depth = 0usize;
+            let mut valid_row_depth: Option<usize> = None;
+            let mut in_main = false;
+            for (number, line) in source.lines().enumerate() {
+                let trimmed = line.trim();
+                if trimmed.starts_with("void main()") {
+                    in_main = true;
+                }
+                if in_main {
+                    if trimmed.starts_with("if (") && trimmed.contains("valid_row") {
+                        valid_row_depth = Some(depth);
+                    }
+                    if trimmed.contains("barrier()") {
+                        if let Some(branch) = valid_row_depth {
+                            panic!(
+                                "a K-quant shader has a barrier inside a `valid_row` \
+                                 branch (line {}): a barrier in non-uniform control flow \
+                                 is undefined",
+                                number + 1
+                            );
+                        }
+                    }
+                }
+                depth += line.matches('{').count();
+                depth -= line.matches('}').count();
+                if valid_row_depth == Some(depth) {
+                    valid_row_depth = None;
+                }
+            }
+        }
+    }
+
     /// Every pipeline constant has to name the shader it selects.
     ///
     /// The constants are indices into `OPERATOR_SHADERS`, and the table is
@@ -16129,7 +16315,7 @@ mod tests {
     fn pivo_operators_match_the_host_kernels() {
         use super::*;
         let context = Box::leak(Box::new(VulkanContext::new().unwrap()));
-        let mut runtime = PivoRuntime::new(
+        let runtime = PivoRuntime::new(
             context,
             PivoCapacity {
                 activation: 16 * 1024,
@@ -16137,8 +16323,14 @@ mod tests {
                 weight: 16 * 1024,
                 bias: 64,
             },
-        )
-        .unwrap();
+        );
+        if !context.shader_float64 {
+            assert!(
+                matches!(runtime, Err(VulkanError::UnsupportedShape(msg)) if msg.contains("shaderFloat64"))
+            );
+            return;
+        }
+        let mut runtime = runtime.unwrap();
         let mut state = 0x1234_5678u32;
         let mut next = move || {
             state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);

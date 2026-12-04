@@ -35,6 +35,7 @@ pub(crate) fn uses_llama_trunk(arch: &str) -> bool {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_inference(
     source: Arc<dyn TensorSource>,
     prompt: &str,
@@ -50,6 +51,7 @@ pub fn run_inference(
     repetition_penalty: f32,
     chat_template: Option<&str>,
     jinja: &crate::prompt::jinja::Options,
+    dspark_model: Option<&Path>,
 ) -> Result<(), String> {
     // Read arch into an owned String so the borrow of `source.metadata`
     // is released before the phi3 wrap below moves `source`.
@@ -198,6 +200,67 @@ pub fn run_inference(
         request.sampling.repetition_penalty = repetition_penalty;
         AionTextRuntime::new(options)?.generate_text(&request, &mut StdoutSink, bench, profile)?;
         println!();
+        Ok(())
+    } else if crate::models::inkling2::is_arch(&arch) {
+        use crate::core::tokenizer::{BPETokenizer, EncodeOptions};
+        use crate::models::inkling2::runtime::{load_template, render_prompt, InklingTextRuntime};
+        use crate::ops::generation_runtime::{GenerationRequest, StdoutSink, TextRuntime};
+
+        if chat_template.is_some() {
+            return Err("Inkling 2 uses its GGUF template or --chat-template-file".into());
+        }
+        let tokenizer = Arc::new(BPETokenizer::from_gguf_metadata(|key| {
+            source.metadata(key).cloned()
+        })?);
+        let tokens = if bench {
+            tokenizer.encode(prompt, EncodeOptions::default())
+        } else {
+            let template = load_template(source.as_ref(), jinja)?;
+            render_prompt(
+                &tokenizer,
+                &template,
+                &[crate::prompt::jinja::ChatMessage::text("user", prompt)],
+                Some(thinking),
+            )?
+        };
+        let threads = crate::app::cli::resolve_thread_count(
+            n_threads_arg,
+            std::thread::available_parallelism().map_or(1, usize::from),
+        );
+        // The DSpark sidecar, when the CLI passed one: the draft model
+        // that proposes the blocks the target verifies.
+        let dspark = dspark_model
+            .map(|path| -> Result<Arc<dyn TensorSource>, String> {
+                let loader = crate::core::loader::GGUFLoader::from_file(path).map_err(|error| {
+                    format!("cannot open the DSpark sidecar {}: {error}", path.display())
+                })?;
+                Ok(Arc::from(loader))
+            })
+            .transpose()?;
+        let options = super::RuntimeOptions::from_model(
+            source,
+            Arc::new(crate::core::thread_pool::ComputePool::new(threads)),
+            tokenizer,
+        )
+        .with_compute(crate::compute::ComputePolicy::legacy())
+        .with_kv_format(kv_format)
+        .with_prefill_batch_size(prefill_batch_size)
+        .with_max_context(max_context)
+        .with_dspark_model(dspark);
+        let mut request = GenerationRequest::new(tokens, max_tokens);
+        request.sampling.temperature = temperature;
+        request.sampling.repetition_penalty = repetition_penalty;
+        let started = std::time::Instant::now();
+        let generated = InklingTextRuntime::new(options)?.generate(&request, &mut StdoutSink)?;
+        println!();
+        if bench || profile {
+            eprintln!(
+                "Inkling 2: {} prompt, {} generated tokens in {:.3}s",
+                request.token_ids.len(),
+                generated.token_ids.len(),
+                started.elapsed().as_secs_f64()
+            );
+        }
         Ok(())
     } else if arch == "lfm3" {
         crate::models::lfm3::run_inference(
@@ -412,6 +475,7 @@ pub fn run_interactive(
             repetition_penalty,
             None,
             jinja,
+            None,
         )?;
         println!();
     }
@@ -430,6 +494,7 @@ pub fn run_interactive_qwen35(
     repetition_penalty: f32,
     // See `run_interactive`: the REPL must honour the chat-template flags.
     jinja: &crate::prompt::jinja::Options,
+    thinking: Option<bool>,
 ) -> Result<(), String> {
     println!("=== RustModelInference Interactive Mode (qwen35) ===");
     println!("Type your prompt and press Enter. Ctrl+C to exit.\n");
@@ -465,6 +530,7 @@ pub fn run_interactive_qwen35(
             max_context,
             repetition_penalty,
             jinja,
+            thinking,
         )?;
         println!();
     }

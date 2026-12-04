@@ -1,0 +1,45 @@
+#version 450
+
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer Arena { float data[]; } arena;
+layout(push_constant) uniform PC {
+    uint input_word;
+    uint output_word;
+    uint weight_word;
+    uint bias_word;
+    uint width;
+    float eps;
+} pc;
+
+shared float partial[64];
+
+float reduce_sum(float value, uint lane) {
+    partial[lane] = value;
+    barrier();
+    for (uint step = 32u; step > 0u; step >>= 1u) {
+        if (lane < step) partial[lane] += partial[lane + step];
+        barrier();
+    }
+    float sum = partial[0];
+    barrier();
+    return sum;
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.x * pc.width;
+    float sum = 0.0;
+    for (uint d = lane; d < pc.width; d += 64u) sum += arena.data[pc.input_word + row + d];
+    float mean = reduce_sum(sum, lane) / float(pc.width);
+    sum = 0.0;
+    for (uint d = lane; d < pc.width; d += 64u) {
+        float centered = arena.data[pc.input_word + row + d] - mean;
+        sum += centered * centered;
+    }
+    float inv = inversesqrt(reduce_sum(sum, lane) / float(pc.width) + pc.eps);
+    for (uint d = lane; d < pc.width; d += 64u) {
+        float centered = arena.data[pc.input_word + row + d] - mean;
+        arena.data[pc.output_word + row + d] = centered * inv * arena.data[pc.weight_word + d]
+            + arena.data[pc.bias_word + d];
+    }
+}

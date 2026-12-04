@@ -1,14 +1,20 @@
-//! Kernel-level microbenchmark for the Q2_K / Q3_K × Q8_K dot products.
+//! Kernel-level microbenchmark for the K-quant / IQ-quant × Q8_K dot
+//! products.
 //!
-//! Measures the scalar reference and the dispatched (AVX2 on x86_64)
-//! implementations directly on synthetic super-block data shaped like a real
-//! matmul row (n_in = 4096 → 16 super-blocks per row, 512 rows), avoiding
-//! end-to-end noise (frequency scaling, sampling, KV work).
+//! Measures the scalar reference and the dispatched implementation (AVX2 on
+//! x86_64, NEON on aarch64) directly on synthetic super-block data shaped
+//! like a real matmul row (n_in = 4096 → 16 super-blocks per row, 512 rows),
+//! avoiding end-to-end noise (frequency scaling, sampling, KV work).
 //!
 //! Usage: cargo run --profile release-fast --example bench_kquant_dot
 
 use rust_model_inference::ops::quant::{
-    vec_dot_q2k_q8k, vec_dot_q2k_q8k_scalar, vec_dot_q3k_q8k, vec_dot_q3k_q8k_scalar, BlockQ8K,
+    vec_dot_iq1_m_q8k, vec_dot_iq1_m_q8k_scalar, vec_dot_iq1_s_q8k, vec_dot_iq1_s_q8k_scalar,
+    vec_dot_iq2_s_q8k, vec_dot_iq2_s_q8k_scalar, vec_dot_iq2_xs_q8k, vec_dot_iq2_xs_q8k_scalar,
+    vec_dot_iq2_xxs_q8k, vec_dot_iq2_xxs_q8k_scalar, vec_dot_iq3_s_q8k, vec_dot_iq3_s_q8k_scalar,
+    vec_dot_iq3_xxs_q8k, vec_dot_iq3_xxs_q8k_scalar, vec_dot_q2k_q8k, vec_dot_q2k_q8k_scalar,
+    vec_dot_q3k_q8k, vec_dot_q3k_q8k_scalar, BlockQ8K, BLOCK_IQ1_M_SIZE, BLOCK_IQ1_S_SIZE,
+    BLOCK_IQ2_S_SIZE, BLOCK_IQ2_XS_SIZE, BLOCK_IQ2_XXS_SIZE, BLOCK_IQ3_S_SIZE, BLOCK_IQ3_XXS_SIZE,
 };
 
 const N_ROWS: usize = 512;
@@ -52,12 +58,15 @@ fn quantize_row_q8_k(x: &[f32]) -> Vec<BlockQ8K> {
 fn bench<F: FnMut() -> f32>(name: &str, mut f: F) -> f64 {
     // warmup
     let mut sink = 0.0f32;
+    // `black_box` keeps the compiler from hoisting the (pure) dot product
+    // out of the timing loop: the inputs do not change, so the whole sum
+    // is loop invariant and would otherwise be computed once.
     for _ in 0..8 {
-        sink += f();
+        sink += std::hint::black_box(f());
     }
     let t0 = std::time::Instant::now();
     for _ in 0..ITERS {
-        sink += f();
+        sink += std::hint::black_box(f());
     }
     let elapsed = t0.elapsed().as_secs_f64();
     let ns_per_row = elapsed / (ITERS as f64 * N_ROWS as f64) * 1e9;
@@ -107,7 +116,7 @@ fn main() {
             .map(|row| vec_dot_q2k_q8k_scalar(row, &q8k))
             .sum::<f32>()
     });
-    let a_ns = bench("dispatched (AVX2)", || {
+    let a_ns = bench("dispatched", || {
         wq2.chunks_exact(N_IN / 256 * 84)
             .map(|row| vec_dot_q2k_q8k(row, &q8k))
             .sum::<f32>()
@@ -120,10 +129,104 @@ fn main() {
             .map(|row| vec_dot_q3k_q8k_scalar(row, &q8k))
             .sum::<f32>()
     });
-    let a_ns = bench("dispatched (AVX2)", || {
+    let a_ns = bench("dispatched", || {
         wq3.chunks_exact(N_IN / 256 * 110)
             .map(|row| vec_dot_q3k_q8k(row, &q8k))
             .sum::<f32>()
     });
     println!("speedup: {:.2}x", s_ns / a_ns);
+
+    // The IQ types. Their scale fields are pinned to finite values, so a
+    // random payload cannot produce an Inf or a NaN scale and turn the
+    // measurement into a study of denormals.
+    println!("--- IQ2 / IQ3 / IQ1 × Q8_K ---");
+    let iq_cases: [(
+        &str,
+        usize,
+        fn(&mut [u8]),
+        fn(&[u8], &[BlockQ8K]) -> f32,
+        fn(&[u8], &[BlockQ8K]) -> f32,
+    ); 7] = [
+        (
+            "iq2_xxs",
+            BLOCK_IQ2_XXS_SIZE,
+            pin_f16_scale,
+            vec_dot_iq2_xxs_q8k_scalar,
+            vec_dot_iq2_xxs_q8k,
+        ),
+        (
+            "iq2_xs",
+            BLOCK_IQ2_XS_SIZE,
+            pin_f16_scale,
+            vec_dot_iq2_xs_q8k_scalar,
+            vec_dot_iq2_xs_q8k,
+        ),
+        (
+            "iq2_s",
+            BLOCK_IQ2_S_SIZE,
+            pin_f16_scale,
+            vec_dot_iq2_s_q8k_scalar,
+            vec_dot_iq2_s_q8k,
+        ),
+        (
+            "iq3_xxs",
+            BLOCK_IQ3_XXS_SIZE,
+            pin_f16_scale,
+            vec_dot_iq3_xxs_q8k_scalar,
+            vec_dot_iq3_xxs_q8k,
+        ),
+        (
+            "iq3_s",
+            BLOCK_IQ3_S_SIZE,
+            pin_f16_scale,
+            vec_dot_iq3_s_q8k_scalar,
+            vec_dot_iq3_s_q8k,
+        ),
+        (
+            "iq1_s",
+            BLOCK_IQ1_S_SIZE,
+            pin_f16_scale,
+            vec_dot_iq1_s_q8k_scalar,
+            vec_dot_iq1_s_q8k,
+        ),
+        (
+            "iq1_m",
+            BLOCK_IQ1_M_SIZE,
+            pin_iq1m_scale,
+            vec_dot_iq1_m_q8k_scalar,
+            vec_dot_iq1_m_q8k,
+        ),
+    ];
+    for (label, block_size, pin, scalar, dispatched) in iq_cases {
+        let mut w = prng_bytes(0x44_0001, N_ROWS * N_IN / 256 * block_size);
+        for block in w.chunks_exact_mut(block_size) {
+            pin(block);
+        }
+        let row_bytes = N_IN / 256 * block_size;
+        let s_ns = bench(&format!("{label} scalar"), || {
+            w.chunks_exact(row_bytes)
+                .map(|row| scalar(row, &q8k))
+                .sum::<f32>()
+        });
+        let a_ns = bench(&format!("{label} dispatched"), || {
+            w.chunks_exact(row_bytes)
+                .map(|row| dispatched(row, &q8k))
+                .sum::<f32>()
+        });
+        println!("{label} speedup: {:.2}x", s_ns / a_ns);
+    }
+}
+
+/// Pin the f16 scale of a super-block to a small positive value.
+fn pin_f16_scale(block: &mut [u8]) {
+    let bits = rust_model_inference::ops::f32_to_f16(0.01).to_le_bytes();
+    block[0] = bits[0];
+    block[1] = bits[1];
+}
+
+/// IQ1_M has no `d` field: its super-scale is assembled from 4-bit nibbles
+/// across the `scales` field at offset 48, so pin those bytes to a finite
+/// pattern.
+fn pin_iq1m_scale(block: &mut [u8]) {
+    block[48..56].copy_from_slice(&[0x33, 0x33, 0x33, 0x03, 0x33, 0xC3, 0x33, 0x33]);
 }

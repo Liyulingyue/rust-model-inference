@@ -22,7 +22,7 @@ RMI_SCALAR=1 target/release-fast/rust-model-inference \
 
 Editing uses the existing `--image`, repeated `--reference` and `--mmproj`
 arguments. The VAE needs its sibling `config.json`. Dimensions must be multiples
-of 32; see [the shared pipeline report](QWEN_IMAGE_2_1.md) for component and
+of 32; see [the shared pipeline report](qwen-image-2-1.md) for component and
 reference-image limits. Prefix KV caching is not implemented by this CPU path.
 
 Official source: [Qwen/Qwen-Image-2.1-Turbo](https://modelscope.cn/models/Qwen/Qwen-Image-2.1-Turbo/files),

@@ -1,0 +1,503 @@
+{
+  "oracle": "a534bdbd244d64f3d9d743f46c7bf6fc330ed4ff",
+  "source_sha256": "1456effb9927e3daa8c7234f10497e3424233869245a9c72b8ecebaf7ad2b7fa",
+  "tensor_count": 203,
+  "platform": "Linux-7.0.0-1019-nvidia-aarch64-with-glibc2.39",
+  "binary_sha256": "5e0dfebd9a46eab6aab60baf3fedbedc4151766857e8426a7bb570e45363fe8d",
+  "torch": "2.15.0+cu132",
+  "file_type": "f16",
+  "atol": 0.04,
+  "rtol": 0.1,
+  "rmse_rtol": 0.06,
+  "cases": {
+    "missing_default": {
+      "vulkan": {
+        "checkpoints": 377,
+        "worst_nrmse": {
+          "name": "timestral.head_raw",
+          "max_abs": 0.11546701192855835,
+          "rmse": 0.04084420040040267,
+          "nrmse": 0.010702544098223672,
+          "p95": 0.0056415948699260815
+        },
+        "forecast": {
+          "name": "timestral.forecast",
+          "max_abs": 0.004679322242736816,
+          "rmse": 0.002061929826381768,
+          "nrmse": 0.0013019494459193303,
+          "p95": 0.001446811607717136
+        },
+        "max_abs": 6.22802734375,
+        "gpu_execution": {
+          "blocks": 2,
+          "dispatches": [
+            252,
+            252
+          ],
+          "counters": [
+            "compute counters=device_cumulative ComputeStats { submissions: 201, static_uploads: 194, static_upload_bytes: 403609664, host_write_bytes: 9648, host_read_bytes: 1622144, transfer_submissions: 0, live_allocation_bytes: 406919472, peak_allocation_bytes: 406919472 }",
+            "compute counters=device_cumulative ComputeStats { submissions: 401, static_uploads: 194, static_upload_bytes: 403609664, host_write_bytes: 19260, host_read_bytes: 3244160, transfer_submissions: 0, live_allocation_bytes: 406919472, peak_allocation_bytes: 406919472 }"
+          ]
+        }
+      },
+      "simd": {
+        "checkpoints": 377,
+        "worst_nrmse": {
+          "name": "timestral.head_raw",
+          "max_abs": 0.1187630295753479,
+          "rmse": 0.04170850729924147,
+          "nrmse": 0.010929021360810259,
+          "p95": 0.005754011745601512
+        },
+        "forecast": {
+          "name": "timestral.forecast",
+          "max_abs": 0.004713296890258789,
+          "rmse": 0.002046333068162427,
+          "nrmse": 0.0012921012976157378,
+          "p95": 0.0014465775693194198
+        },
+        "max_abs": 6.263427734375
+      }
+    },
+    "multivariate": {
+      "vulkan": {
+        "checkpoints": 189,
+        "worst_nrmse": {
+          "name": "timestral.refined",
+          "max_abs": 12773.40625,
+          "rmse": 428.8934530224325,
+          "nrmse": 0.022117041468647267,
+          "p95": 1.1339937443866301e-06
+        },
+        "forecast": {
+          "name": "timestral.forecast",
+          "max_abs": 0.8833656311035156,
+          "rmse": 0.04578425397341884,
+          "nrmse": 0.007043526205361778,
+          "p95": 0.00013152519401678366
+        },
+        "max_abs": 12773.40625,
+        "gpu_execution": {
+          "blocks": 1,
+          "dispatches": [
+            252
+          ],
+          "counters": [
+            "compute counters=device_cumulative ComputeStats { submissions: 201, static_uploads: 194, static_upload_bytes: 403609664, host_write_bytes: 56148, host_read_bytes: 9732224, transfer_submissions: 0, live_allocation_bytes: 407729824, peak_allocation_bytes: 407729824 }"
+          ]
+        }
+      },
+      "simd": {
+        "checkpoints": 189,
+        "worst_nrmse": {
+          "name": "timestral.refined",
+          "max_abs": 14965.65625,
+          "rmse": 454.7263075963688,
+          "nrmse": 0.023449181914809315,
+          "p95": 9.799191854411997e-07
+        },
+        "forecast": {
+          "name": "timestral.forecast",
+          "max_abs": 0.8445663452148438,
+          "rmse": 0.03119717698843589,
+          "nrmse": 0.004799425885129239,
+          "p95": 0.0001302477315266447
+        },
+        "max_abs": 14965.65625
+      }
+    },
+    "numeric_covariates": {
+      "vulkan": {
+        "checkpoints": 189,
+        "worst_nrmse": {
+          "name": "timestral.layer.3.attn.0.output",
+          "max_abs": 0.5942602157592773,
+          "rmse": 0.011394306710076905,
+          "nrmse": 0.005557128817697925,
+          "p95": 0.00046685794887631416
+        },
+        "forecast": {
+          "name": "timestral.forecast",
+          "max_abs": 0.01493978500366211,
+          "rmse": 0.0019208031419260967,
+          "nrmse": 0.0012329272613896616,
+          "p95": 0.00045891123126472726
+        },
+        "max_abs": 1.292236328125,
+        "gpu_execution": {
+          "blocks": 1,
+          "dispatches": [
+            252
+          ],
+          "counters": [
+            "compute counters=device_cumulative ComputeStats { submissions: 201, static_uploads: 194, static_upload_bytes: 403609664, host_write_bytes: 124292, host_read_bytes: 21627008, transfer_submissions: 0, live_allocation_bytes: 408918352, peak_allocation_bytes: 408918352 }"
+          ]
+        }
+      },
+      "simd": {
+        "checkpoints": 189,
+        "worst_nrmse": {
+          "name": "timestral.layer.3.attn.0.output",
+          "max_abs": 0.5903739929199219,
+          "rmse": 0.011319217360996016,
+          "nrmse": 0.0055205069155236965,
+          "p95": 0.00046519085881808065
+        },
+        "forecast": {
+          "name": "timestral.forecast",
+          "max_abs": 0.021097660064697266,
+          "rmse": 0.0025980305733421236,
+          "nrmse": 0.0016676267598069977,
+          "p95": 0.000549518938907417
+        },
+        "max_abs": 1.3466796875
+      }
+    },
+    "constant": {
+      "vulkan": {
+        "checkpoints": 377,
+        "worst_nrmse": {
+          "name": "timestral.head_monotone",
+          "max_abs": 0.0358806848526001,
+          "rmse": 0.0026088157748112785,
+          "nrmse": 0.028307278934382347,
+          "p95": 3.6317697488601216e-05
+        },
+        "forecast": {
+          "name": "timestral.forecast",
+          "max_abs": 0.0,
+          "rmse": 0.0,
+          "nrmse": 0.0,
+          "p95": 0.0
+        },
+        "max_abs": 0.75927734375,
+        "gpu_execution": {
+          "blocks": 2,
+          "dispatches": [
+            252,
+            252
+          ],
+          "counters": [
+            "compute counters=device_cumulative ComputeStats { submissions: 201, static_uploads: 194, static_upload_bytes: 403609664, host_write_bytes: 9644, host_read_bytes: 1622144, transfer_submissions: 0, live_allocation_bytes: 406919472, peak_allocation_bytes: 406919472 }",
+            "compute counters=device_cumulative ComputeStats { submissions: 401, static_uploads: 194, static_upload_bytes: 403609664, host_write_bytes: 19252, host_read_bytes: 3244160, transfer_submissions: 0, live_allocation_bytes: 406919472, peak_allocation_bytes: 406919472 }"
+          ]
+        }
+      },
+      "simd": {
+        "checkpoints": 377,
+        "worst_nrmse": {
+          "name": "timestral.head_monotone",
+          "max_abs": 0.03460431098937988,
+          "rmse": 0.0024971682941842474,
+          "nrmse": 0.02709583410683064,
+          "p95": 4.5053784556207365e-05
+        },
+        "forecast": {
+          "name": "timestral.forecast",
+          "max_abs": 0.0,
+          "rmse": 0.0,
+          "nrmse": 0.0,
+          "p95": 0.0
+        },
+        "max_abs": 0.837158203125
+      }
+    },
+    "all_missing": {
+      "vulkan": {
+        "checkpoints": 377,
+        "worst_nrmse": {
+          "name": "timestral.block_quantiles",
+          "max_abs": 154268.0,
+          "rmse": 13657.76954840565,
+          "nrmse": 0.00135892138987004,
+          "p95": 7.793588471446597e-06
+        },
+        "forecast": {
+          "name": "timestral.forecast",
+          "max_abs": 4.757195711135864e-06,
+          "rmse": 5.769772036540614e-07,
+          "nrmse": 0.00013508986463933682,
+          "p95": 4.0894375165426156e-05
+        },
+        "max_abs": 154268.0,
+        "gpu_execution": {
+          "blocks": 2,
+          "dispatches": [
+            252,
+            252
+          ],
+          "counters": [
+            "compute counters=device_cumulative ComputeStats { submissions: 201, static_uploads: 194, static_upload_bytes: 403609664, host_write_bytes: 9648, host_read_bytes: 1622144, transfer_submissions: 0, live_allocation_bytes: 406919472, peak_allocation_bytes: 406919472 }",
+            "compute counters=device_cumulative ComputeStats { submissions: 401, static_uploads: 194, static_upload_bytes: 403609664, host_write_bytes: 19260, host_read_bytes: 3244160, transfer_submissions: 0, live_allocation_bytes: 406919472, peak_allocation_bytes: 406919472 }"
+          ]
+        }
+      },
+      "simd": {
+        "checkpoints": 377,
+        "worst_nrmse": {
+          "name": "timestral.block_quantiles",
+          "max_abs": 130092.0,
+          "rmse": 10886.374012660941,
+          "nrmse": 0.001083172947932574,
+          "p95": 4.336343338067827e-06
+        },
+        "forecast": {
+          "name": "timestral.forecast",
+          "max_abs": 7.424037903547287e-06,
+          "rmse": 9.03310157120181e-07,
+          "nrmse": 0.0002114954387797057,
+          "p95": 7.481081578457686e-05
+        },
+        "max_abs": 130092.0
+      }
+    },
+    "feedback_window": {
+      "vulkan": {
+        "checkpoints": 565,
+        "worst_nrmse": {
+          "name": "timestral.layer.4.attn.0.output",
+          "max_abs": 0.15001559257507324,
+          "rmse": 0.02697606639803549,
+          "nrmse": 0.010408945810887615,
+          "p95": 0.002535337708469566
+        },
+        "forecast": {
+          "name": "timestral.forecast",
+          "max_abs": 0.07635879516601562,
+          "rmse": 0.007376335598215727,
+          "nrmse": 0.004139115760578386,
+          "p95": 0.0009439681434157344
+        },
+        "max_abs": 4.33984375,
+        "gpu_execution": {
+          "blocks": 3,
+          "dispatches": [
+            252,
+            252,
+            252
+          ],
+          "counters": [
+            "compute counters=device_cumulative ComputeStats { submissions: 201, static_uploads: 194, static_upload_bytes: 403609664, host_write_bytes: 18876, host_read_bytes: 3244160, transfer_submissions: 0, live_allocation_bytes: 407081536, peak_allocation_bytes: 407081536 }",
+            "compute counters=device_cumulative ComputeStats { submissions: 401, static_uploads: 194, static_upload_bytes: 403609664, host_write_bytes: 37716, host_read_bytes: 6488192, transfer_submissions: 0, live_allocation_bytes: 407081536, peak_allocation_bytes: 407081536 }",
+            "compute counters=device_cumulative ComputeStats { submissions: 601, static_uploads: 194, static_upload_bytes: 403609664, host_write_bytes: 56556, host_read_bytes: 9732224, transfer_submissions: 0, live_allocation_bytes: 407081536, peak_allocation_bytes: 407081536 }"
+          ]
+        }
+      },
+      "simd": {
+        "checkpoints": 565,
+        "worst_nrmse": {
+          "name": "timestral.layer.7.attn.1.output",
+          "max_abs": 0.37853336334228516,
+          "rmse": 0.01819299072623638,
+          "nrmse": 0.007531659566247146,
+          "p95": 0.003901692135176056
+        },
+        "forecast": {
+          "name": "timestral.forecast",
+          "max_abs": 0.05168914794921875,
+          "rmse": 0.005938977160107474,
+          "nrmse": 0.0033325644742983386,
+          "p95": 0.0007267504520105496
+        },
+        "max_abs": 4.287841796875
+      }
+    },
+    "covariate_feedback": {
+      "vulkan": {
+        "checkpoints": 377,
+        "worst_nrmse": {
+          "name": "timestral.layer.4.attn.0.output",
+          "max_abs": 0.3776347488164902,
+          "rmse": 0.019947951465910538,
+          "nrmse": 0.008434211670659927,
+          "p95": 0.0004919568007496974
+        },
+        "forecast": {
+          "name": "timestral.forecast",
+          "max_abs": 0.0008647441864013672,
+          "rmse": 0.00040751317278661355,
+          "nrmse": 0.00040427907856366784,
+          "p95": 0.00041631413202587985
+        },
+        "max_abs": 1.10888671875,
+        "gpu_execution": {
+          "blocks": 2,
+          "dispatches": [
+            252,
+            252
+          ],
+          "counters": [
+            "compute counters=device_cumulative ComputeStats { submissions: 201, static_uploads: 194, static_upload_bytes: 403609664, host_write_bytes: 56148, host_read_bytes: 9732224, transfer_submissions: 0, live_allocation_bytes: 407729824, peak_allocation_bytes: 407729824 }",
+            "compute counters=device_cumulative ComputeStats { submissions: 401, static_uploads: 387, static_upload_bytes: 807218240, host_write_bytes: 130960, host_read_bytes: 22708352, transfer_submissions: 0, live_allocation_bytes: 408053968, peak_allocation_bytes: 408053968 }"
+          ]
+        }
+      },
+      "simd": {
+        "checkpoints": 377,
+        "worst_nrmse": {
+          "name": "timestral.layer.4.attn.0.output",
+          "max_abs": 0.3776772618293762,
+          "rmse": 0.019901410793787107,
+          "nrmse": 0.008414533766357092,
+          "p95": 0.0004863627754780781
+        },
+        "forecast": {
+          "name": "timestral.forecast",
+          "max_abs": 0.0012477636337280273,
+          "rmse": 0.000564727673963317,
+          "nrmse": 0.000560245898575755,
+          "p95": 0.0005463430913436203
+        },
+        "max_abs": 1.1689453125
+      }
+    },
+    "long_horizon": {
+      "vulkan": {
+        "checkpoints": 377,
+        "worst_nrmse": {
+          "name": "timestral.layer.4.attn.0.output",
+          "max_abs": 2.237734317779541,
+          "rmse": 0.04722965279018625,
+          "nrmse": 0.02856180266222093,
+          "p95": 0.0003802930454977071
+        },
+        "forecast": {
+          "name": "timestral.forecast",
+          "max_abs": 109.94677734375,
+          "rmse": 4.397600900837997,
+          "nrmse": 0.0030078968958071202,
+          "p95": 0.00029477201961797196
+        },
+        "max_abs": 5544992.0,
+        "gpu_execution": {
+          "blocks": 2,
+          "dispatches": [
+            252,
+            252
+          ],
+          "counters": [
+            "compute counters=device_cumulative ComputeStats { submissions: 201, static_uploads: 194, static_upload_bytes: 403609664, host_write_bytes: 105644, host_read_bytes: 17842304, transfer_submissions: 0, live_allocation_bytes: 408540192, peak_allocation_bytes: 408540192 }",
+            "compute counters=device_cumulative ComputeStats { submissions: 401, static_uploads: 387, static_upload_bytes: 807218240, host_write_bytes: 214580, host_read_bytes: 36225152, transfer_submissions: 0, live_allocation_bytes: 408594208, peak_allocation_bytes: 408594208 }"
+          ]
+        }
+      },
+      "simd": {
+        "checkpoints": 377,
+        "worst_nrmse": {
+          "name": "timestral.layer.4.attn.0.output",
+          "max_abs": 2.243927001953125,
+          "rmse": 0.04732255183969511,
+          "nrmse": 0.02861798271358331,
+          "p95": 0.0003772871428885248
+        },
+        "forecast": {
+          "name": "timestral.forecast",
+          "max_abs": 111.02197265625,
+          "rmse": 4.504106995681716,
+          "nrmse": 0.003080745560178622,
+          "p95": 0.000323478682107486
+        },
+        "max_abs": 6129152.0
+      }
+    },
+    "explicit_mask": {
+      "vulkan": {
+        "checkpoints": 189,
+        "worst_nrmse": {
+          "name": "timestral.layer.7.attn.0.output",
+          "max_abs": 0.020883381366729736,
+          "rmse": 0.0040622289164537,
+          "nrmse": 0.002433781439850535,
+          "p95": 0.0007788036472883685
+        },
+        "forecast": {
+          "name": "timestral.forecast",
+          "max_abs": 0.0030182600021362305,
+          "rmse": 0.0011498509811400167,
+          "nrmse": 0.002010226698793841,
+          "p95": 0.0009526272322208485
+        },
+        "max_abs": 3.6103515625,
+        "gpu_execution": {
+          "blocks": 1,
+          "dispatches": [
+            252
+          ],
+          "counters": [
+            "compute counters=device_cumulative ComputeStats { submissions: 201, static_uploads: 194, static_upload_bytes: 403609664, host_write_bytes: 9648, host_read_bytes: 1622144, transfer_submissions: 0, live_allocation_bytes: 406919472, peak_allocation_bytes: 406919472 }"
+          ]
+        }
+      },
+      "simd": {
+        "checkpoints": 189,
+        "worst_nrmse": {
+          "name": "timestral.layer.7.attn.0.output",
+          "max_abs": 0.021656692028045654,
+          "rmse": 0.003830141175592662,
+          "nrmse": 0.0022947319555054863,
+          "p95": 0.0007233314022267186
+        },
+        "forecast": {
+          "name": "timestral.forecast",
+          "max_abs": 0.0031319260597229004,
+          "rmse": 0.0010167347232053,
+          "nrmse": 0.0017775062331569897,
+          "p95": 0.0008676645870318637
+        },
+        "max_abs": 2.5390625
+      }
+    },
+    "clipping_window": {
+      "vulkan": {
+        "checkpoints": 377,
+        "worst_nrmse": {
+          "name": "timestral.head_monotone",
+          "max_abs": 7.916236063465476e-05,
+          "rmse": 3.633378579226392e-05,
+          "nrmse": 0.07240905272546953,
+          "p95": 0.03000838123382188
+        },
+        "forecast": {
+          "name": "timestral.forecast",
+          "max_abs": 1.0522138715884921e-12,
+          "rmse": 4.877563768487598e-13,
+          "nrmse": 4.877563768487599e-07,
+          "p95": 9.38316091492197e-07
+        },
+        "max_abs": 0.2193603515625,
+        "gpu_execution": {
+          "blocks": 2,
+          "dispatches": [
+            252,
+            252
+          ],
+          "counters": [
+            "compute counters=device_cumulative ComputeStats { submissions: 201, static_uploads: 194, static_upload_bytes: 403609664, host_write_bytes: 6444, host_read_bytes: 1081472, transfer_submissions: 0, live_allocation_bytes: 406865440, peak_allocation_bytes: 406865440 }",
+            "compute counters=device_cumulative ComputeStats { submissions: 401, static_uploads: 194, static_upload_bytes: 403609664, host_write_bytes: 12852, host_read_bytes: 2162816, transfer_submissions: 0, live_allocation_bytes: 406865440, peak_allocation_bytes: 406865440 }"
+          ]
+        }
+      },
+      "simd": {
+        "checkpoints": 377,
+        "worst_nrmse": {
+          "name": "timestral.head_monotone",
+          "max_abs": 9.537092410027981e-05,
+          "rmse": 4.628176436766959e-05,
+          "nrmse": 0.09223422892089257,
+          "p95": 0.04118323967226994
+        },
+        "forecast": {
+          "name": "timestral.forecast",
+          "max_abs": 1.0684231277480194e-12,
+          "rmse": 4.764796082305839e-13,
+          "nrmse": 4.764796082305839e-07,
+          "p95": 9.363676500839799e-07
+        },
+        "max_abs": 0.194580078125
+      }
+    }
+  },
+  "device": "NVIDIA GB10 (driver 580.173.02, Vulkan 1.4)",
+  "host": "aarch64 (Linux 7.0.0-1019-nvidia-aarch64)",
+  "note": "The F16 checkpoint runs on the device: the transposed float matmul reads the half weights the device uploaded (f16_matmul_tiled.comp, q8_stride=2 -> the transposed branch). Every case reports the Vulkan backend and 252 projections/Timestral dispatches per block."
+}

@@ -44,6 +44,9 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
             "--mode" => {
                 options.planning_mode = Some(required_string_value(args, &mut i, "--mode")?);
             }
+            "--preview-dir" => {
+                options.preview_dir = Some(required_path_value(args, &mut i, "--preview-dir")?);
+            }
             "--num-samples" => {
                 options.num_samples = Some(required_usize_value(args, &mut i, "--num-samples")?);
             }
@@ -123,16 +126,24 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
                 options.negative_prompt = Some(value.clone());
                 i += 1;
             }
-            "--max-tokens" | "--n-gen" => {
-                if i + 1 < args.len() {
-                    options.max_tokens = Some(args[i + 1].parse().unwrap_or(128));
-                    i += 1;
+            flag @ ("--max-tokens" | "--n-gen" | "--max-context") => {
+                let argument = args.get(i + 1);
+                let parsed = argument.and_then(|value| value.parse::<usize>().ok());
+                if parsed.is_none_or(|value| value == 0) {
+                    options
+                        .invalid_budget_flag
+                        .get_or_insert_with(|| flag.to_owned());
                 }
-            }
-            "--max-context" => {
-                if i + 1 < args.len() {
-                    options.max_context = Some(args[i + 1].parse().unwrap_or(8192));
-                    i += 1;
+                if let Some(argument) = argument {
+                    if flag == "--max-context" {
+                        options.max_context =
+                            Some(parsed.unwrap_or(CliOptions::DEFAULT_MAX_CONTEXT));
+                    } else {
+                        options.max_tokens = Some(parsed.unwrap_or(128));
+                    }
+                    if !argument.starts_with("--") {
+                        i += 1;
+                    }
                 }
             }
             "--repetition-penalty" => {
@@ -791,9 +802,7 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
     if options.system_one_request.is_some() {
         apply_mode_flags(Mode::SystemOne, args, &parsed_flags)?;
     }
-    if options.gpu && options.compute.is_some() {
-        return Err("--gpu and --compute cannot be combined".into());
-    }
+    options.validate_compute_flags()?;
     if options.timestral_request.is_some() && args.iter().any(|arg| arg == "--serve") {
         return Err("--timestral-request is a CLI forecast mode; --serve is unsupported".into());
     }

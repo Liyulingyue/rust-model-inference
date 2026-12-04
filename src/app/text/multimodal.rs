@@ -52,6 +52,7 @@ pub fn run_qwen3_family_multimodal(
     n_threads_arg: usize,
     prefill_batch_size: usize,
     jinja: &crate::prompt::jinja::Options,
+    thinking: Option<bool>,
 ) -> Result<String, String> {
     validate_single_qwen_media(
         image_path.is_some(),
@@ -452,7 +453,9 @@ pub fn run_qwen3_family_multimodal(
     append_qwen_assistant_prefix(
         &mut token_ids,
         &tokenizer,
-        matches!(arch, "qwen3vl" | "qwen3vlmoe"),
+        // The flag wins; without it the arch keeps its shipped default
+        // (Qwen3-VL thinks by default, Qwen2-VL does not).
+        thinking.unwrap_or(matches!(arch, "qwen3vl" | "qwen3vlmoe")),
     )?;
     let mut embeddings = model.embed_tokens(&token_ids)?;
     let deepstack_embeddings = inject_qwen_media_embeddings(
@@ -1266,6 +1269,7 @@ pub fn run_multimodal(
     max_context: usize,
     repetition_penalty: f32,
     jinja: &crate::prompt::jinja::Options,
+    thinking: Option<bool>,
 ) -> Result<(), String> {
     run_multimodal_with_video_ref(
         llm_source,
@@ -1281,7 +1285,7 @@ pub fn run_multimodal(
         prefill_batch_size,
         max_context,
         repetition_penalty,
-        None,
+        thinking,
         None,
         0,
         None,
@@ -1306,6 +1310,7 @@ pub fn run_multimodal_with_video(
     max_context: usize,
     repetition_penalty: f32,
     jinja: &crate::prompt::jinja::Options,
+    thinking: Option<bool>,
 ) -> Result<(), String> {
     run_multimodal_with_video_and_mtp(
         llm_source,
@@ -1321,7 +1326,7 @@ pub fn run_multimodal_with_video(
         prefill_batch_size,
         max_context,
         repetition_penalty,
-        None,
+        thinking,
         0,
         None,
         0,
@@ -1461,6 +1466,7 @@ pub(super) fn run_multimodal_with_video_ref(
             n_threads_arg,
             prefill_batch_size,
             jinja,
+            thinking,
         )
         .map(|text| {
             // Multimodal text is already printed inside the function;
@@ -2273,6 +2279,7 @@ pub(super) fn run_multimodal_with_video_ref(
         let mut dflash = crate::models::dflash::DflashSession::new(
             dflash_weights,
             token_embd,
+            None,
             pool.n_threads(),
             max_seq,
             prefill_batch_size.max(dspark_drafts + 1),

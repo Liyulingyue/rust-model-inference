@@ -764,6 +764,7 @@ fn qwen35_dspark_speculative_decoding_matches_greedy() {
         let mut dflash = crate::models::dflash::DflashSession::new(
             dflash_weights,
             token_embd,
+            None,
             pool.n_threads(),
             n_ctx,
             batch,

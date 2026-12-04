@@ -54,4 +54,4 @@ FantasyDecoder. Its official first chunk emits 9 frames. The second emits 12
 and the final flush emits 4. `smoke_http.py` uses the same fixture to check real
 MP4 and optionally SSE transport over loopback.
 
-See [usage](../../../docs/develop/ABOT_WORLD_IRIS.md) and the [validation record](validation.md).
+See [usage](../../../docs/usage/abot-world-iris.md) and the [validation record](validation.md).

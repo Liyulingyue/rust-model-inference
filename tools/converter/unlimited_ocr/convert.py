@@ -99,8 +99,13 @@ def chunks(source, name, code):
                 yield encoded
             elif code == gguf.GGML_Q8_0:
                 yield gguf.quantize_q8_0(array)
+            elif code == gguf.GGML_Q4_0:
+                yield gguf.quantize_q4_0(array)
+            elif code == gguf.GGML_Q4_1:
+                yield gguf.quantize_q4_1(array)
             else:
-                yield quantize_k('q4_k' if code == gguf.GGML_Q4K else 'q6_k', array)
+                yield quantize_k({gguf.GGML_Q4K: 'q4_k', gguf.GGML_Q5K: 'q5_k',
+                                  gguf.GGML_Q6K: 'q6_k'}[code], array)
 
 
 def convert(model_dir, output, kind='bf16'):

@@ -10,6 +10,9 @@
 references/
 reference/
 /models/
+# The symlink form: `models -> /abs/path` is what a checkout next to a
+# model directory ends up with, and `/models/` does not cover it.
+/models
 .venv/
 
 __pycache__/
@@ -35,3 +38,7 @@ target-fast/
 /tools/oracle/ocria/fixtures/*.i64
 /tools/oracle/ocria/layout_fixtures/*/
 /tools/oracle/ocria/fixtures/layout/table.png
+
+# IQ 类型点积 oracle 可执行文件：由 tools/oracle/iq_types/build.sh 从 pin 住的
+# llama.cpp 构建，不入库（仓库只保留源码、构建脚本与协议说明）。
+/tools/oracle/iq_types/iq_types_oracle
