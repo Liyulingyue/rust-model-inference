@@ -364,7 +364,12 @@ impl<'a> Vision<'a> {
 
     pub fn encode(&self, pool: &ComputePool, pixels: &[f32]) -> Result<Vec<f32>, String> {
         let (mut x, side) = self.patch.forward(pool, pixels, self.pixel_side)?;
-        debug_assert_eq!(side * 16, self.pixel_side);
+        if side * 16 != self.pixel_side {
+            return Err(format!(
+                "DeepEncoder patch grid side {side} does not match {}",
+                self.pixel_side / 16
+            ));
+        }
         for (v, p) in x.iter_mut().zip(&self.sam_pos) {
             *v += p;
         }
@@ -423,7 +428,12 @@ impl<'a> Vision<'a> {
         let x = self.neck3.forward(&x)?;
         let (x, side) = self.net2.forward(pool, &x, side)?;
         let (sam, side) = self.net3.forward(pool, &x, side)?;
-        debug_assert_eq!(side * 64, self.pixel_side);
+        if side * 64 != self.pixel_side {
+            return Err(format!(
+                "DeepEncoder CLIP grid side {side} does not match {}",
+                self.pixel_side / 64
+            ));
+        }
         self.trace("sam", None, &[side, side, 1024], &sam);
         let visual_tokens = side * side;
         let clip_tokens = visual_tokens + 1;

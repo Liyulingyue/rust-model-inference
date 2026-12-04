@@ -22,7 +22,9 @@ The full checkpoint converted to BF16, F16, F32, Q8_0, Q4_0 and Q4_1 on that hos
 
 A subsequent Linux session downloaded the original BF16 shard directly from ModelScope and verified the same SHA256. Its 3,567,158,496-byte Q8_0 export had SHA256 `fd224342f776d464b9b79ab3ad2a88c9fe809ee2372c626f6220a83c85a621d6`. The runtime comparison results remained unavailable after the SSH connection closed.
 
-Local tests verify explicit CLI/HTTP dispatch to the model validator, SVG boundary validation, the full 2048×2048 BF16 pixel SHA256 against Pillow/PyTorch, and the absolute/relative position interpolation fixtures. The preprocessing regression also checks Pillow's grayscale conversion, RGB channel conversion, alpha compositing, and transparency keys for 16-bit PNGs. The converter fixtures exercise every advertised output format.
+Local tests verify explicit CLI/HTTP dispatch to the model validator, SVG boundary validation, the full 2048×2048 BF16 pixel SHA256 against Pillow/PyTorch, and the absolute/relative position interpolation fixtures. The preprocessing regression also checks Pillow's grayscale conversion, RGB channel conversion, alpha compositing, and transparency keys for 16-bit PNGs.
+
+The standalone Python converter and comparator unit tests passed six cases before their removal in `9c111ba5e` during test-artifact cleanup. The converter tests covered every advertised export format. The [reproduction commands](README.md) exercise conversion and comparison with real checkpoints.
 
 ## Full-weight alignment on 2026-12-02 Asia/Shanghai
 
@@ -102,7 +104,9 @@ eefb54167764ca8344c7379af82bc3e20359ed0fdb00f057542558eef321e341  Unlimited-SVG.
 
 The CLI and server use the same model implementation for preprocessing, loading and generation. The shared DeepEncoder keeps the 1024px Unlimited-OCR path. The packed-weight F32 activation mode is selected by Unlimited-SVG, and the common `Linear` constructor still selects the existing prepared path. The post-repair Unlimited-OCR-2 comparison exercised the shared code with real weights and reproduced the earlier output bytes.
 
-The macOS arm64 `cargo test --locked --offline --lib` comparison used PR base `5412f7f868009608e088e5d1d33376504258ae8b`. The base had 1,899 passed, 12 failed and 129 ignored. The adaptation had 1,906 passed, 12 failed and 129 ignored. The failure names were identical across Qwen Drive's scalar fixture, the K-quant NEON tests and the RoPE bitwise tests. All four CLI integration tests and six Python converter/comparator tests passed. The two binaries passed `cargo check` with `vulkan,parity-trace`, and Cargo metadata reported the same nine binary targets as the base.
+The entry-point regression is `cargo test --locked --test unlimited_svg_cli`. It covers CLI dispatch, malformed and missing values for the token budget, and a valid explicit budget.
+
+The macOS arm64 `cargo test --locked --offline --lib` comparison used PR base `5412f7f868009608e088e5d1d33376504258ae8b`. The base had 1,899 passed, 12 failed and 129 ignored. The adaptation had 1,906 passed, 12 failed and 129 ignored. The failure names were identical across Qwen Drive's scalar fixture, the K-quant NEON tests and the RoPE bitwise tests. All four CLI integration tests passed. The two binaries passed `cargo check` with `vulkan,parity-trace`, and Cargo metadata reported the same nine binary targets as the base.
 
 ## SAM feed-forward projection offload
 
@@ -138,7 +142,7 @@ The December 3, 2026 (Asia/Shanghai) runs used MoltenVK 1.4.2, eight threads and
 
 Both runs matched the prompt IDs and normalized pixels exactly. Both matched their respective reference SVG bytes, with render RMSE 0 and foreground IoU 1.0. The BF16 CLI executed 192 fused SAM batches, 24 decoder prefill projections and 3,312 single-token decoder projections on Vulkan. The Q8_0 HTTP request executed 192 fused SAM batches and 24 decoder prefill projections on Vulkan. The valid request returned 200 in 721.21 s with checkpoint tracing enabled. Invalid base64 and a zero token budget each returned 400.
 
-The partial-final-batch SAM device test and two shared grouped linear tests passed on MoltenVK. The six Python converter and comparator tests passed. After merging upstream, both model entry points remained in CLI help and the Tessera-only preview option rejected Unlimited-SVG. [Performance measurements](../../../docs/develop/UNLIMITED_SVG.md)
+The partial-final-batch SAM device test and two shared grouped linear tests passed on MoltenVK. After merging upstream, both model entry points remained in CLI help and the Tessera-only preview option rejected Unlimited-SVG. [Performance measurements](../../../docs/develop/UNLIMITED_SVG.md)
 
 ## Device-resident Vulkan validation on Apple M3 Max
 
@@ -151,4 +155,19 @@ The December 4, 2026 (Asia/Shanghai) runs used MoltenVK 1.4.2, `release-fast`, e
 
 The Q8_0 HTTP request returned 200 in 186.16 s with parity tracing enabled. Invalid base64 and a zero token budget each returned 400. The full-weight matrix for the device-resident path is limited to these two cases. [Performance measurements](../../../docs/develop/UNLIMITED_SVG.md)
 
-Seven Vulkan device tests passed on MoltenVK. They cover attention with partial tiles, window and convolution layouts, softmax routing and greedy selection, BF16/F16/Q8_0 selected experts, and the shared linear and Qwen3.5 MoE recorders. The focused host library run passed 22 tests, the SVG and OCR CLI runs passed four, and the converter and comparison suite passed six. Strict CLI execution with a missing ICD reported that no driver was available. The shader manifest, SPIR-V validation and reproducible compilation passed with the Ubuntu 26.04 CI toolchain.
+Seven Vulkan device tests passed on MoltenVK. They cover attention with partial tiles, window and convolution layouts, softmax routing and greedy selection, BF16/F16/Q8_0 selected experts, and the shared linear and Qwen3.5 MoE recorders. The focused host library run passed 22 tests and the SVG and OCR CLI runs passed four. Strict CLI execution with a missing ICD reported that no driver was available. The shader manifest, SPIR-V validation and reproducible compilation passed with the Ubuntu 26.04 CI toolchain.
+
+## Maintainer review follow-up on 2026-12-04 Asia/Shanghai
+
+The shared Vulkan baseline was upstream `03f0a60255cd19adf36f94e7a19e03aa6a992320`. Both builds used `release-fast`, `vulkan,parity-trace` and eight threads on Apple M3 Max with MoltenVK 1.4.2. Strict Vulkan selected the physical device on each run. The comparisons checked finite values, equal shapes and relative RMSE ≤ 1e-5. Aion also matched every greedy argmax and the emitted text. Both comparisons observed identical F32 bytes.
+
+| Shared caller | Compared output | Maximum absolute error / relative RMSE | Vulkan submissions, baseline / PR |
+| --- | --- | ---: | ---: |
+| Qwen3-VL-2B-Instruct Q8_0 vision | 196 × 2,048 projected features and three DeepStack outputs of the same shape | 0 / 0 | 25 / 25 |
+| Aion-1.0-Instruct-2.3B Q8_0 `WeightOnly` | Six logit vectors of 200,029 values, steps 47–52 | 0 / 0 | 847 / 847 |
+
+The Qwen3 probe ran `models::qwen3::vision::VisionEncoder::encode_image` on a 448 × 448 RGB buffer with value `(i as f32 * 0.0021).sin() * 0.5 + 0.5` at index `i`. The official `mmproj-Qwen3VL-2B-Instruct-Q8_0.gguf` had SHA256 `f9a68fabba69c3b81e153367b2c7521030b0fa8bb0de400c9599c8e6725f9c82`. `RUST_GPU_SUBMIT_TRACE=1` recorded the submissions.
+
+Aion used `Aion-2.3B-Q8_0.gguf` with SHA256 `ab847849b5951c48bf21765e7271dba8ca12b4a65802fb062cedaec86bbc9655` and the prompt `List three primary colors, separated by commas.` Run the CLI with `--compute vulkan --temp 0 --max-tokens 8 --max-context 256 --kv-cache f32 --threads 8`, `RMI_COMPUTE_TRACE=1` and `RMI_PARITY_FILTER=aion.token_embd.output` with a fresh `RMI_PARITY_TRACE` file per build. Both runs emitted `red, blue, yellow` and logged Q8_0 in `WeightOnly` mode.
+
+The original BF16 Unlimited-SVG strict-Vulkan CLI rerun matched the PyTorch reference prompt IDs, normalized pixels, all 138 greedy tokens and the complete SVG bytes. Relative RMSE was 2.23e-5 for SAM, 6.32e-5 for the visual projection and at most 4.85e-5 across 16 logit contexts. The SVG render had RMSE 0 and foreground IoU 1.0.

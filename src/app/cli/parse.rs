@@ -777,6 +777,16 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
         }
         i += 1;
     }
+    if let Some(&index) = parsed_flags.iter().find(|&&index| {
+        matches!(args[index].as_str(), "--max-tokens" | "--n-gen")
+            && args
+                .get(index + 1)
+                .is_none_or(|value| value.parse::<usize>().is_err())
+    }) {
+        if crate::models::unlimited_svg::matches_model(&options.model) {
+            return Err(format!("{} requires a positive integer", args[index]));
+        }
+    }
     options.supplied_flags = parsed_flags
         .iter()
         .map(|index| args[*index].clone())

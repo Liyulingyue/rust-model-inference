@@ -597,7 +597,11 @@ impl DeviceVision {
         self.ops.write_f32(self.branch, pixels)?;
         let mut commands = TokenCommands::begin(self.ops.context())?;
         let side = self.conv(&commands, &self.patch, self.branch, self.hidden, PIXEL_SIDE)?;
-        debug_assert_eq!(side, SAM_SIDE);
+        if side != SAM_SIDE {
+            return Err(VulkanError::UnsupportedShape(format!(
+                "DeepEncoder patch grid side {side} does not match {SAM_SIDE}"
+            )));
+        }
         self.map(
             &commands,
             LayoutPush {
@@ -633,7 +637,11 @@ impl DeviceVision {
         self.layer_norm(&commands, self.hidden, self.hidden, self.neck3, SAM_ROWS)?;
         let side = self.conv(&commands, &self.net2, self.hidden, self.branch, SAM_SIDE)?;
         let side = self.conv(&commands, &self.net3, self.branch, self.sam_output, side)?;
-        debug_assert_eq!(side, CLIP_SIDE);
+        if side != CLIP_SIDE {
+            return Err(VulkanError::UnsupportedShape(format!(
+                "DeepEncoder CLIP grid side {side} does not match {CLIP_SIDE}"
+            )));
+        }
         commands = self.checkpoint(
             commands,
             "usvg.sam",

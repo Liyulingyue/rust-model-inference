@@ -102,6 +102,7 @@ jobs:
           target/inkling2-ci-venv/bin/python -m unittest tools.converter.inkling2_dspark.test_convert_inkling2_dspark
       - run: 'cargo test --locked --lib models::diffusion::dreamx::kernels::tests::'
       - run: cargo test --locked --test unlimited_ocr_cli
+      - run: cargo test --locked --test unlimited_svg_cli
       - run: cargo test --locked --test qwen_image_2_1_unit --test qwen_image_2_1_pipeline
       - name: Q8 dispatch without F16C
         run: |
