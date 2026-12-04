@@ -5,6 +5,8 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  # A branch that is not a pull request can still be checked on its own.
+  workflow_dispatch:
 
 jobs:
   fmt:
@@ -35,6 +37,15 @@ jobs:
       - run: 'cargo test --locked --lib ops::math::exp::tests::'
       - run: 'cargo test --locked --lib ops::kernel::q8_0::'
       - run: 'cargo test --locked --lib ops::kernel::q4_0::'
+      # The K-quant kernels implement the shared order (the integers first,
+      # then one multiply-add per super-block -- see
+      # `src/ops/quant/kquant_i32_first.rs`). The AVX2 half of that contract
+      # can only be checked on x86, and the CI runners are x86, so the check
+      # belongs here. The AVX2 kernel has to agree with the reference bit for
+      # bit, which is what makes the GPU shader -- one shader for every
+      # architecture -- bit-exact with the CPU everywhere.
+      - name: The K-quant AVX2 kernel follows the shared order
+        run: 'cargo test --locked --lib ops::quant::kquant_i32_first::tests::'
       - run: cargo test --locked --lib raw_hidden_
       - run: 'cargo test --locked --lib models::vela3::'
       - run: 'cargo test --locked --lib models::qwen3::tests::'
@@ -116,8 +127,6 @@ jobs:
     # the kernels" into a failed job instead of a job that quietly tests
     # nothing.
     runs-on: ubuntu-24.04
-    env:
-      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -144,8 +153,17 @@ jobs:
             cargo check --locked --features vulkan --target aarch64-unknown-linux-gnu --lib
       - name: Run the aarch64 NEON tests under QEMU
         run: |
-          RUSTFLAGS="-C target-cpu=neoverse-n1 -C target-feature=-dotprod,+fhm" \
-            cargo test --locked --target aarch64-unknown-linux-gnu --lib --no-run --message-format=json-render-diagnostics > target/aarch64-test-build.jsonl
+          # `--message-format=json` puts the diagnostics in the file, so a failed
+          # build has to print them itself. Otherwise the job says "1 previous
+          # error" and shows nothing at all.
+          # The link has to go through the cross gcc: the host `cc` hands the
+          # aarch64 objects to an x86 linker, which cannot place them.
+          if ! CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+            RUSTFLAGS="-C target-cpu=neoverse-n1 -C target-feature=-dotprod,+fhm" \
+            cargo test --locked --target aarch64-unknown-linux-gnu --lib --no-run --message-format=json > target/aarch64-test-build.jsonl; then
+            jq -r 'select(.message?.level == "error") | .message.rendered' target/aarch64-test-build.jsonl || true
+            exit 1
+          fi
           test_bin=$(python3 -c 'import json; print(next(r["executable"] for line in open("target/aarch64-test-build.jsonl") if (r := json.loads(line)).get("executable") and r["target"]["kind"] == ["lib"]))')
           RMI_REQUIRE_DOTPROD=1 qemu-aarch64 -L /usr/aarch64-linux-gnu -cpu max "$test_bin" ops::quant::neon_parity --test-threads=1
           RMI_REQUIRE_DOTPROD=1 qemu-aarch64 -L /usr/aarch64-linux-gnu -cpu max "$test_bin" ops::quant::iq_tables --test-threads=1
@@ -200,6 +218,20 @@ jobs:
       # filter never matched it under `vulkan::ops::tests::`.
       - name: Shader index constants match the shader table
         run: cargo test --locked --features vulkan --lib vulkan::ops::tests::operator_indices_match_shader_modules
+      # The K-quant shaders have no reduction-mode switch, and their barriers
+      # are in uniform control flow. Both are properties of the shader source
+      # that a device test only catches indirectly -- a barrier in
+      # non-uniform control flow shows up as the row kernel and the
+      # cooperative kernel disagreeing, which needs both in one comparison.
+      - name: The K-quant shaders have no mode switch and no barrier in non-uniform flow
+        run: cargo test --locked --features vulkan --lib vulkan::ops::tests::the_k_quant_shaders
+      # The K-quant shaders transcribe the shared order (the integers first,
+      # then one multiply-add per super-block). The transcription is simulated
+      # on the CPU and compared with the reference bit for bit, so a wrong
+      # transcription is caught without a device -- and it runs on every
+      # architecture, because the shader no longer has an architecture switch.
+      - name: The K-quant shader arithmetic follows the shared order
+        run: 'cargo test --locked --features vulkan --lib vulkan::kquant_parity::tests::'
       # The numeric tier is resolved from the model's declaration and the
       # device's capabilities -- a capability check, never a measurement. It
       # needs no device.

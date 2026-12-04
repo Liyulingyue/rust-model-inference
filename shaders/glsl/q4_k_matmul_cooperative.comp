@@ -23,8 +23,6 @@ uint weight_word(uint slot, uint index) { return slot == 0u ? w0.data[index] : (
 shared int input_q8[256];
 shared int main_parts[64];
 shared int minimum_parts[64];
-shared float main_sums[64];
-shared float minimum_sums[64];
 
 void main() {
     uint token_row = gl_WorkGroupID.z / pc.group_count;
@@ -36,8 +34,6 @@ void main() {
         + invocation / 8u;
     uint rows = slot == 0u ? pc.rows0 : (slot == 1u ? pc.rows1 : pc.rows2);
     bool valid_row = row < rows;
-    precise float main_sum = 0.0;
-    precise float minimum_sum = 0.0;
     precise float block_total = 0.0;
     for (uint block = 0u; block < pc.blocks_per_row; ++block) {
         // Stage the block's 256 q8 bytes: one arena word per invocation covers
@@ -116,41 +112,42 @@ void main() {
             }
         }
         precise float factor = q8_scale * q4_scale;
-        if (pc.input_sum_word == 1u) {
-            main_parts[invocation] = partial;
-            minimum_parts[invocation] = minimum_partial;
-            barrier();
-            if (lane == 0u && valid_row) {
-                int main_dot = 0;
-                int minimum_dot = 0;
-                for (uint i = 0u; i < 8u; ++i) main_dot += main_parts[row_base + i];
-                for (uint i = 0u; i < 4u; ++i) minimum_dot += minimum_parts[row_base + i];
-                precise float main_term = factor * float(main_dot);
-                precise float minimum_term = (-q4_min * q8_scale) * float(minimum_dot);
-                block_total += main_term + minimum_term;
-            }
-        } else {
-            main_sum = fma(factor, float(partial), main_sum);
-            if (lane < 4u) {
-                precise float minimum_factor = -q4_min * q8_scale;
-                minimum_sum = fma(minimum_factor, float(minimum_partial), minimum_sum);
-            }
+        // The shared order (see `src/ops/quant/kquant_i32_first.rs`): the
+        // eight integer lanes are summed exactly before the float part sees
+        // them, and the two terms of a super-block are two separate rounded
+        // operations -- the minimum correction first, the main term after.
+        // Every architecture's CPU kernel does this, so the shader has one
+        // form and no architecture switch.
+        //
+        // The exchange and the barrier that follows it are **outside** the
+        // `valid_row` branch: a barrier in non-uniform control flow is
+        // undefined, and an invocation that skips it would leave the slots it
+        // owns unwritten, so the sums would read whatever the previous
+        // super-block left there. An invocation with no row of its own
+        // contributes zero and its slot is written with zero.
+        main_parts[invocation] = valid_row ? partial : 0;
+        minimum_parts[invocation] = valid_row ? minimum_partial : 0;
+        barrier();
+        if (lane == 0u && valid_row) {
+            int main_dot = 0;
+            int minimum_dot = 0;
+            for (uint i = 0u; i < 8u; ++i) main_dot += main_parts[row_base + i];
+            for (uint i = 0u; i < 4u; ++i) minimum_dot += minimum_parts[row_base + i];
+            precise float main_term = factor * float(main_dot);
+            // `minimum_term` is already negative: the CPU kernel subtracts a
+            // positive minimum correction, the shader adds a negative one.
+            precise float minimum_term = (-q4_min * q8_scale) * float(minimum_dot);
+            // The order matters: the CPU kernel takes the minimum correction
+            // first and the main term after, as two separate rounded
+            // operations. Adding the two terms together first rounds the sum,
+            // which is a different number.
+            block_total = block_total + minimum_term;
+            block_total = block_total + main_term;
         }
         barrier();
     }
-    main_sums[invocation] = main_sum;
-    minimum_sums[invocation] = minimum_sum;
-    barrier();
     if (lane != 0u || !valid_row) return;
-    precise float main01 = (main_sums[row_base] + main_sums[row_base + 4u])
-        + (main_sums[row_base + 1u] + main_sums[row_base + 5u]);
-    precise float main23 = (main_sums[row_base + 2u] + main_sums[row_base + 6u])
-        + (main_sums[row_base + 3u] + main_sums[row_base + 7u]);
-    precise float main_total = main01 + main23;
-    precise float minimum02 = minimum_sums[row_base] + minimum_sums[row_base + 2u];
-    precise float minimum13 = minimum_sums[row_base + 1u] + minimum_sums[row_base + 3u];
-    precise float minimum_total = minimum02 + minimum13;
-    precise float sum = pc.input_sum_word == 1u ? block_total : main_total + minimum_total;
+    precise float sum = block_total;
     uint output_word = slot == 0u ? pc.output0_word : (slot == 1u ? pc.output1_word : pc.output2_word);
     uint output_stride = slot == 0u ? pc.output0_stride : (slot == 1u ? pc.output1_stride : pc.output2_stride);
     arena.data[output_word + token_row * output_stride + row] = floatBitsToUint(sum);
