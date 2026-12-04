@@ -84,11 +84,15 @@ attention calls and 37 VAE decoder convolutions. Explicit CPU runs had
 zero Vulkan submissions. F32 on Linux also passed the separate Auto CPU
 fallback with its Vulkan driver disabled. Strict Vulkan CLI and HTTP
 server startup on the Mac returned status 2 with a missing ICD.
+Original Safetensors on the Mac also passed Auto fallback with the Vulkan
+ICD disabled. The 1024 × 1024, one-step CLI generation used the CPU and
+matched the accelerated Auto output at PNG MAE `0.002463` and maximum
+channel error of one byte.
 
 The original Safetensors and Q8_0 explicit CPU CLI edit PNGs still need
-pixel comparisons. The original Safetensors Auto CPU fallback and the
-default 2048 × 2048, 12-step generation still need dedicated runs. JEV
-and image streaming are inapplicable to this checkpoint.
+pixel comparisons. The default 2048 × 2048, 12-step generation still
+needs a complete run. JEV and image streaming are inapplicable to this
+checkpoint.
 
 ## Same-weight numerical checks
 
