@@ -1,4 +1,5 @@
 {
+  "result_archive": "https://github.com/gouzil/rust-model-inference/tree/1b5e1cb6b1f185e888f20aa61ee245ce568e5510/tools/oracle/sophon_realtime",
   "status": "partial adaptation; no acceptance inferred from export or component checks",
   "source_revision": "990d6a74bbf15c1765a6f7736fa839f423fd5b59",
   "columns": [
