@@ -10,11 +10,6 @@
       "vae_and_postprocess_s": 165.883,
       "last_step_included_full_trace": true
     },
-    "text_to_image_1024_seed42_steps3_f32": {
-      "diffusion_load_s": 121.111,
-      "denoise_s": [9.883, 6.890, 6.702],
-      "vae_and_postprocess_s": 3.499
-    },
     "edit_1024_seed42_steps3_bf16": {
       "diffusion_load_s": 171.202,
       "denoise_s": [39.601, 4.100, 4.099],
@@ -81,23 +76,12 @@
         "decode_s": 88.788,
         "wall_s": 374.275
       },
-      "official_f32_cpu_vae_on_rust_latent": {
-        "load_s": 2.876,
-        "elapsed_s_including_load": 191.016
-      },
       "official_f32_cpu_edit_independent": {
         "host_threads": 8,
         "load_s": 18.008,
         "denoise_s": 340.430,
         "decode_s": 34.991,
         "diffusion_and_postprocess_s": 375.683
-      },
-      "cli_q8_0_strict_vulkan_quantized_activations": {
-        "host_threads": 12,
-        "conditioning_s": 29.195,
-        "denoise_s": 355.745,
-        "decode_s": 102.814,
-        "wall_s": 490.577
       },
       "cli_q8_0_strict_vulkan_f32_activations": {
         "host_threads": 12,
@@ -112,23 +96,6 @@
         "denoise_s": 3740.585,
         "decode_s": 123.711,
         "wall_s": 3897.727
-      },
-      "cli_q8_0_cpu_edit": {
-        "commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
-        "host_threads": 5,
-        "conditioning_s": 304.118,
-        "denoise_s": 5893.107,
-        "decode_s": 147.038,
-        "wall_s": 6346.168,
-        "context": "One-step 1024 x 1024 edit with the verified Q8_0 pack and concurrent workloads."
-      },
-      "http_q8_0_auto_before_text_fix": {
-        "commit": "c6ac6d0a4d4c95c7087263595f5fa4889f49350f",
-        "host_threads": 10,
-        "generation_request_s": 338.112,
-        "edit_request_s": 1056.993,
-        "vulkan_attention_calls_per_request": 34,
-        "vulkan_decoder_calls_per_request": 37
       },
       "http_q8_0_auto_63acd4c": {
         "commit": "63acd4cc793aebad51985ca91c02e7a1a604960d",
@@ -182,18 +149,6 @@
         "vulkan_attention_calls_per_request": 34,
         "vulkan_decoder_calls_per_request": 37
       },
-      "cli_f16_edit_strict_vulkan_repeat": {
-        "commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
-        "host_threads": 6,
-        "conditioning_s": 373.975,
-        "denoise_s": 1267.471,
-        "decode_s": 132.588,
-        "wall_s": 1780.011,
-        "cumulative_submissions": 11807,
-        "official_cpu_f32_edit_step_s": 1714.447,
-        "official_cpu_f32_edit_decode_s": 107.771,
-        "context": "The replacement host ran several concurrent CPU and GPU jobs. The PNG checksum matched the strict Vulkan HTTP edit."
-      },
       "cli_q4_k_strict_vulkan": {
         "commit": "63acd4cc793aebad51985ca91c02e7a1a604960d",
         "host_threads": 10,
@@ -203,15 +158,6 @@
         "cumulative_submissions": 6015,
         "official_cpu_f32_denoise_s": 187.112,
         "official_cpu_f32_decode_s": 40.491
-      },
-      "http_q4_k_auto_reviewed": {
-        "commit": "155e3d067d6156414e4d49e82b2fb464a6775762",
-        "host_threads": 8,
-        "generation_request_s": 864.035,
-        "generation_conditioning_s": 178.925,
-        "generation_denoise_s": 625.664,
-        "generation_decode_s": 59.167,
-        "context": "The server ran alongside the F32 CPU fallback, exact-pack comparisons, and a quantized export."
       },
       "cli_q4_0_strict_vulkan": {
         "commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
@@ -234,15 +180,6 @@
         "cumulative_submissions": 6015,
         "official_cpu_f32_denoise_s": 231.546,
         "official_cpu_f32_decode_s": 51.896
-      },
-      "cli_q5_k_strict_vulkan": {
-        "commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
-        "host_threads": 8,
-        "conditioning_s": 21.234,
-        "denoise_s": 326.458,
-        "decode_s": 72.363,
-        "wall_s": 422.623,
-        "cumulative_submissions": 6015
       },
       "cli_q5_k_strict_vulkan_repeat": {
         "commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
@@ -310,18 +247,6 @@
         "strict_vulkan_http_request_s": 2968.531,
         "strict_vulkan_http_submissions_after_edit": 17821,
         "context": "One-step 1024 x 1024 editing on RADV with the same Q5_K pack and concurrent workloads."
-      },
-      "cli_q6_k_strict_vulkan": {
-        "commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
-        "host_threads": 8,
-        "conditioning_s": 94.075,
-        "denoise_s": 593.224,
-        "decode_s": 124.872,
-        "wall_s": 819.027,
-        "cumulative_submissions": 6015,
-        "official_cpu_f32_denoise_s": 539.496,
-        "official_cpu_f32_decode_s": 121.249,
-        "context": "The pack used the temporary Linux search implementation. Other CPU and device workloads were active."
       },
       "q6_k_repository_pack": {
         "host_threads": 6,
@@ -398,26 +323,6 @@
         "wall_s": 6133.374,
         "context": "One-step 1024 x 1024 edit with the original Safetensors and concurrent workloads."
       },
-      "cli_native_edit_auto_vision_rope_fixed": {
-        "commit": "c6ac6d0a4d4c95c7087263595f5fa4889f49350f",
-        "host_threads": 8,
-        "conditioning_s": 325.504,
-        "denoise_s": 759.417,
-        "decode_s": 56.240,
-        "wall_s": 1145.688,
-        "cumulative_submissions": 11704
-      },
-      "cli_native_gguf_auto": {
-        "commit": "63dd4e9eb6847f93b438749abcc60d9b6b087874",
-        "host_threads": 8,
-        "wall_s": 369.755,
-        "cumulative_submissions": 5912,
-        "official_cpu_host_threads": 6,
-        "official_bf16_text_load_s": 8.586,
-        "official_bf16_text_s": 14.753,
-        "official_f32_denoise_s": 135.281,
-        "context": "Same EPYC 9334 host, seed 42, one step, 1024 x 1024. Remote exports and parity tracing were active."
-      },
       "cli_native_gguf_cpu_shared_conditioning": {
         "commit": "edbf2de67f403c42bdfcb96cb089d4dfd4642927",
         "host_threads": 4,
@@ -432,15 +337,6 @@
         "context": "Concurrent one-step 1024 x 1024 generation with parity tracing and shared conditioning. The pinned reference loaded the matching source Safetensors."
       }
     }
-  },
-  "text_to_image_1024_seed42_2026_12_01": {
-    "official_bf16_text_load_s": 1061.494,
-    "official_bf16_text_s": 20.711,
-    "rust_cpu_conditioning_s": 325.181,
-    "rust_cpu_threads": 12,
-    "rust_tiled_vulkan_cpu_conditioning_s": 539.390,
-    "rust_tiled_vulkan_host_threads": 8,
-    "context": "The fixed prompt was traced on the same shared EPYC 9334 and NAVI31 host with concurrent workloads."
   },
   "macos_text_to_image_2026_12_02": {
     "hardware": "Apple M3 Max, 64 GiB, MoltenVK 1.4.2",
@@ -498,29 +394,6 @@
       "device_vae_convolutions": 37,
       "gguf_sha256": "d48e1ec3ef371b74fb644f635f0befe2a41d39dd09b93f967a624fd1e4a37d00"
     },
-    "rust_f32_auto_cli": {
-      "host_threads": 12,
-      "conditioning_s": 121.653,
-      "denoise_s": 480.222,
-      "decode_s": 32.230,
-      "wall_s": 645.476,
-      "cumulative_submissions": 5672,
-      "device_attention_calls": 34,
-      "device_vae_convolutions": 37,
-      "gguf_sha256": "bef45219b5862c26d6898eedf76dd3a720020cce7e2ef27761db1e60f6b4e166",
-      "context": "Observed while exporting Q6_K on the same host."
-    },
-    "rust_q6_k_cpu_http": {
-      "host_threads": 12,
-      "conditioning_s": 9.485,
-      "denoise_s": 1004.525,
-      "decode_s": 82.830,
-      "request_s": 1096.980,
-      "wall_s": 1097.911,
-      "host_attention_calls": 34,
-      "cumulative_submissions": 0,
-      "gguf_sha256": "17626f007b8eb8ddadc01dfbbd568a50c0ed5e6e5672a10d45c1c5ea15e4c232"
-    },
     "context": "Local runs on the same Mac. Each runtime computed its own text conditioning. The native comparison used the original mixed BF16/F32 Safetensors and recorded full parity traces. The Q8_0 runs used the same converted pack. Wall time includes checkpoint startup and PNG output."
   },
   "macos_reference_edit_2026_12_02": {
@@ -570,23 +443,6 @@
       "device_vae_convolutions": 37
     },
     "context": "Observed runtime under local workloads. The CPU HTTP request overlapped with separate PyTorch diagnostics."
-  },
-  "macos_reference_edit_2026_12_03": {
-    "hardware": "Apple M3 Max",
-    "rust_commit": "7dda7d630de9d1504d2083c4b951cc95f15be0f4",
-    "input": "Blue-circle RGBA reference, orange-circle edit prompt, 1024 x 1024 output, seed 42, one step",
-    "gguf_sha256": "17626f007b8eb8ddadc01dfbbd568a50c0ed5e6e5672a10d45c1c5ea15e4c232",
-    "rust_q6_k_cpu_http": {
-      "host_threads": 12,
-      "conditioning_s": 158.671,
-      "denoise_s": 1814.157,
-      "decode_s": 61.900,
-      "request_s": 2034.904,
-      "wall_s": 2036.800,
-      "host_attention_calls": 34,
-      "cumulative_submissions": 0
-    },
-    "context": "Observed runtime under concurrent local validation workloads."
   },
   "macos_f32_auto_2026_12_03": {
     "hardware": "Apple M3 Max, MoltenVK",
