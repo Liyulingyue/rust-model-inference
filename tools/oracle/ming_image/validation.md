@@ -92,9 +92,15 @@ channel error of one byte.
 Original Safetensors CPU CLI editing on the Mac matched Native GGUF Auto
 with the same source tensor payloads and reference image. The 1024 × 1024,
 one-step edit had PNG MAE `0.003596` and maximum channel error of one byte.
-The Q8_0 CPU CLI edit pixel comparison and the default 2048 × 2048,
-12-step generation are in progress. JEV and image streaming are
-inapplicable to this checkpoint.
+Q8_0 CPU CLI editing on the Mac matched Auto on the same GGUF and
+reference image at PNG MAE `0.001177` and maximum channel error of one
+byte.
+
+The default CLI generation with the original Safetensors ran all 12
+steps on the Mac and returned a 2048 × 2048 RGBA PNG. Auto recorded 408
+Vulkan DiT attention calls and 36 Vulkan VAE convolutions. The run took
+8345.24 seconds wall time and overlapped the CPU edit validations. JEV
+and image streaming are inapplicable to this checkpoint.
 
 ## Same-weight numerical checks
 
