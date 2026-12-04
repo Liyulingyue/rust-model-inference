@@ -20,6 +20,9 @@ pub(crate) fn validate_options(options: &CliOptions) -> Result<(), String> {
             }
         }
     }
+    if let Some(flag) = &options.invalid_budget_flag {
+        return Err(format!("{flag} requires a positive integer"));
+    }
     if options
         .temperature
         .is_some_and(|temperature| temperature != 0.0)

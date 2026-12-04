@@ -123,15 +123,21 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
                 options.negative_prompt = Some(value.clone());
                 i += 1;
             }
-            "--max-tokens" | "--n-gen" => {
-                if i + 1 < args.len() {
-                    options.max_tokens = Some(args[i + 1].parse().unwrap_or(128));
-                    i += 1;
+            flag @ ("--max-tokens" | "--n-gen" | "--max-context") => {
+                let argument = args.get(i + 1);
+                let parsed = argument.and_then(|value| value.parse::<usize>().ok());
+                if parsed.is_none_or(|value| value == 0) {
+                    options
+                        .invalid_budget_flag
+                        .get_or_insert_with(|| flag.to_owned());
                 }
-            }
-            "--max-context" => {
-                if i + 1 < args.len() {
-                    options.max_context = Some(args[i + 1].parse().unwrap_or(8192));
+                if argument.is_some() {
+                    if flag == "--max-context" {
+                        options.max_context =
+                            Some(parsed.unwrap_or(CliOptions::DEFAULT_MAX_CONTEXT));
+                    } else {
+                        options.max_tokens = Some(parsed.unwrap_or(128));
+                    }
                     i += 1;
                 }
             }
@@ -776,16 +782,6 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
             }
         }
         i += 1;
-    }
-    if let Some(&index) = parsed_flags.iter().find(|&&index| {
-        matches!(args[index].as_str(), "--max-tokens" | "--n-gen")
-            && args
-                .get(index + 1)
-                .is_none_or(|value| value.parse::<usize>().is_err())
-    }) {
-        if crate::models::unlimited_svg::matches_model(&options.model) {
-            return Err(format!("{} requires a positive integer", args[index]));
-        }
     }
     options.supplied_flags = parsed_flags
         .iter()

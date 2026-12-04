@@ -29,11 +29,42 @@ fn native_svg_dispatch_validates_the_task_and_config() {
             "--max-tokens requires a positive integer",
         ),
         (
-            &["--image", "input.png", "--max-tokens", "8"][..],
+            &["--image", "input.png", "--max-context", "abc"][..],
+            "--max-context requires a positive integer",
+        ),
+        (
+            &["--image", "input.png", "--max-context"][..],
+            "--max-context requires a positive integer",
+        ),
+        (
+            &["--image", "input.png", "--max-context", "0"][..],
+            "--max-context requires a positive integer",
+        ),
+        (
+            &["--image", "input.png", "--max-tokens", "0"][..],
+            "--max-tokens requires a positive integer",
+        ),
+        (
+            &["--image", "input.png", "--n-gen", "0"][..],
+            "--n-gen requires a positive integer",
+        ),
+        (
+            &[
+                "--image",
+                "input.png",
+                "--max-tokens",
+                "8",
+                "--max-context",
+                "8192",
+            ][..],
             "Unlimited-SVG config",
         ),
         (&["--image", "input.png"][..], "Unlimited-SVG config"),
         (&["--serve"][..], "Unlimited-SVG config"),
+        (
+            &["--serve", "--max-context", "abc"][..],
+            "--max-context requires a positive integer",
+        ),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_rust-model-inference"))
             .args(["--model", root.to_str().unwrap()])

@@ -72,6 +72,8 @@ pub struct CliOptions {
     pub language: Option<String>,
     pub max_tokens: Option<usize>,
     pub max_context: Option<usize>,
+    /// First token or context budget flag without a positive integer value.
+    pub invalid_budget_flag: Option<String>,
     pub prefill_batch_size: Option<usize>,
     /// Number of tokens the MTP draft head proposes per speculative
     /// decoding round. `None` (or zero) keeps the plain one-token-at-a-time

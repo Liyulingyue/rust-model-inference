@@ -104,7 +104,7 @@ eefb54167764ca8344c7379af82bc3e20359ed0fdb00f057542558eef321e341  Unlimited-SVG.
 
 The CLI and server use the same model implementation for preprocessing, loading and generation. The shared DeepEncoder keeps the 1024px Unlimited-OCR path. The packed-weight F32 activation mode is selected by Unlimited-SVG, and the common `Linear` constructor still selects the existing prepared path. The post-repair Unlimited-OCR-2 comparison exercised the shared code with real weights and reproduced the earlier output bytes.
 
-The entry-point regression is `cargo test --locked --test unlimited_svg_cli`. It covers CLI dispatch, malformed and missing values for the token budget, and a valid explicit budget.
+The entry-point regression is `cargo test --locked --test unlimited_svg_cli`. It covers CLI dispatch, malformed, missing and zero token or context budgets, and valid explicit budgets. It also checks that server startup rejects a malformed `--max-context`.
 
 The macOS arm64 `cargo test --locked --offline --lib` comparison used PR base `5412f7f868009608e088e5d1d33376504258ae8b`. The base had 1,899 passed, 12 failed and 129 ignored. The adaptation had 1,906 passed, 12 failed and 129 ignored. The failure names were identical across Qwen Drive's scalar fixture, the K-quant NEON tests and the RoPE bitwise tests. All four CLI integration tests passed. The two binaries passed `cargo check` with `vulkan,parity-trace`, and Cargo metadata reported the same nine binary targets as the base.
 
