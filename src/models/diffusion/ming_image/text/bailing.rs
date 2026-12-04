@@ -501,8 +501,8 @@ mod tests {
         assert_eq!(expected.len(), hidden.len());
 
         let (sources, _) = Sources::open(&model).unwrap();
-        let mllm = sources.mllm();
-        let block = Layer::load(&mllm, layer - 1).unwrap();
+        let mllm = &sources.mllm;
+        let block = Layer::load(mllm, layer - 1).unwrap();
         let _scope = ComputePolicy::Cpu.configure_cli().unwrap();
         let pool = ComputePool::new(8);
         let mut scratch = PreparedRows::new(ids.len(), DENSE_FFN);
@@ -517,7 +517,7 @@ mod tests {
             )
             .unwrap();
         if layer == LAYERS {
-            let weight = norm_weight(&mllm, "model.model.norm", HIDDEN).unwrap();
+            let weight = norm_weight(mllm, "model.model.norm", HIDDEN).unwrap();
             normalize(&mut hidden, &weight, RMS_EPS);
         }
         super::super::super::trace(&output_name, &hidden, &[ids.len(), HIDDEN]).unwrap();

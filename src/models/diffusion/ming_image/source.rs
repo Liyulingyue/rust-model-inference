@@ -1,3 +1,4 @@
+use super::text::Bf16Source;
 use crate::core::tensor::{MetaValue, TensorInfo, TensorSource};
 use crate::format::{
     ggufrs::{open_model_source, ComponentRole},
@@ -7,6 +8,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 use tokenizers::Tokenizer;
 
 pub fn is_arch(source: &dyn TensorSource) -> bool {
@@ -24,16 +26,19 @@ pub fn is_checkpoint_directory(path: &Path) -> bool {
 }
 
 pub(super) struct Sources {
-    gguf: Option<Box<dyn TensorSource>>,
-    native: Vec<SafetensorSource>,
+    pub(super) mllm: Component,
+    pub(super) connector: Bf16Source<Component>,
+    pub(super) mlp: Bf16Source<Component>,
+    pub(super) transformer: Component,
+    pub(super) vae: Component,
 }
 
-pub(super) struct Component<'a> {
-    source: &'a dyn TensorSource,
+pub(super) struct Component {
+    source: Arc<dyn TensorSource>,
     prefix: Option<&'static str>,
 }
 
-impl TensorSource for Component<'_> {
+impl TensorSource for Component {
     fn metadata(&self, key: &str) -> Option<&MetaValue> {
         self.source.metadata(key)
     }
@@ -53,18 +58,24 @@ impl TensorSource for Component<'_> {
 
 impl Sources {
     pub(super) fn open(path: &Path) -> Result<(Self, Tokenizer), String> {
-        let (sources, tokenizer) = if path.is_dir() {
+        let ([mllm, connector, mlp, transformer, vae], tokenizer) = if path.is_dir() {
             validate_configs(path)?;
             let tokenizer = fs::read(path.join("mllm/tokenizer.json"))
                 .map_err(|e| format!("Read Ming Image mllm/tokenizer.json: {e}"))?;
-            let native = vec![
-                open_shards(&path.join("mllm"), "model")?,
-                open_shards(&path.join("connector"), "model")?,
-                open_shards(&path.join("mlp"), "model")?,
-                open_shards(&path.join("transformer"), "diffusion_pytorch_model")?,
-                open_shards(&path.join("vae"), "diffusion_pytorch_model")?,
+            let native = |name: &str, stem| -> Result<_, String> {
+                Ok(Component {
+                    source: Arc::new(open_shards(&path.join(name), stem)?),
+                    prefix: None,
+                })
+            };
+            let components = [
+                native("mllm", "model")?,
+                native("connector", "model")?,
+                native("mlp", "model")?,
+                native("transformer", "diffusion_pytorch_model")?,
+                native("vae", "diffusion_pytorch_model")?,
             ];
-            (Self { gguf: None, native }, tokenizer)
+            (components, tokenizer)
         } else {
             let source = open_model_source(path, ComponentRole::Llm).map_err(|e| e.to_string())?;
             if !is_arch(source.as_ref())
@@ -81,47 +92,26 @@ impl Sources {
                 .ok_or("Ming Image GGUF needs ming_image.tokenizer_json")?
                 .as_bytes()
                 .to_vec();
-            (
-                Self {
-                    gguf: Some(source),
-                    native: vec![],
-                },
-                tokenizer,
-            )
+            let source: Arc<dyn TensorSource> = Arc::from(source);
+            let components =
+                ["mllm", "connector", "mlp", "transformer", "vae"].map(|prefix| Component {
+                    source: Arc::clone(&source),
+                    prefix: Some(prefix),
+                });
+            (components, tokenizer)
         };
+        let tokenizer = Tokenizer::from_bytes(tokenizer)
+            .map_err(|e| format!("Invalid Ming Image tokenizer: {e}"))?;
         Ok((
-            sources,
-            Tokenizer::from_bytes(tokenizer)
-                .map_err(|e| format!("Invalid Ming Image tokenizer: {e}"))?,
+            Self {
+                mllm,
+                connector: Bf16Source::connector(connector)?,
+                mlp: Bf16Source::conditioning(mlp)?,
+                transformer,
+                vae,
+            },
+            tokenizer,
         ))
-    }
-
-    fn component(&self, index: usize, name: &'static str) -> Component<'_> {
-        match self.gguf.as_deref() {
-            Some(source) => Component {
-                source,
-                prefix: Some(name),
-            },
-            None => Component {
-                source: &self.native[index],
-                prefix: None,
-            },
-        }
-    }
-    pub(super) fn mllm(&self) -> Component<'_> {
-        self.component(0, "mllm")
-    }
-    pub(super) fn connector(&self) -> Component<'_> {
-        self.component(1, "connector")
-    }
-    pub(super) fn mlp(&self) -> Component<'_> {
-        self.component(2, "mlp")
-    }
-    pub(super) fn transformer(&self) -> Component<'_> {
-        self.component(3, "transformer")
-    }
-    pub(super) fn vae(&self) -> Component<'_> {
-        self.component(4, "vae")
     }
 }
 
@@ -321,6 +311,66 @@ fn open_shards(directory: &Path, stem: &str) -> Result<SafetensorSource, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gguf_conditioning_sources_cast_float_and_keep_packed_weights() {
+        use crate::core::tensor::GGMLType;
+        use crate::format::ggufrs::test_support::{write_test_gguf, SourceTensor};
+
+        let path =
+            std::env::temp_dir().join(format!("rmi-ming-sources-{}.gguf", std::process::id()));
+        let tokenizer =
+            json!({"model":{"type":"WordLevel","vocab":{"<unk>":0},"unk_token":"<unk>"}});
+        let packed = vec![0; 34];
+        write_test_gguf(
+            &path,
+            &[
+                (
+                    "general.architecture".into(),
+                    MetaValue::String("ming_image".into()),
+                ),
+                ("ming_image.contract".into(), MetaValue::Uint32(1)),
+                (
+                    "ming_image.tokenizer_json".into(),
+                    MetaValue::String(tokenizer.to_string()),
+                ),
+            ],
+            &[
+                SourceTensor {
+                    name: "connector.model.norm.weight",
+                    dims: vec![1],
+                    ggml_type: GGMLType::F32,
+                    bytes: 1.5_f32.to_le_bytes().to_vec(),
+                },
+                SourceTensor {
+                    name: "mlp.proj_in.weight",
+                    dims: vec![32, 1],
+                    ggml_type: GGMLType::Q8_0,
+                    bytes: packed.clone(),
+                },
+            ],
+        );
+        let (sources, _) = Sources::open(&path).unwrap();
+        let norm = "model.norm.weight";
+        assert_eq!(
+            sources.connector.tensor_info(norm).unwrap().ggml_type,
+            GGMLType::BF16
+        );
+        assert_eq!(
+            sources.connector.tensor_slice(norm),
+            Some(&0x3fc0_u16.to_le_bytes()[..])
+        );
+        assert_eq!(
+            sources.mlp.tensor_info("proj_in.weight").unwrap().ggml_type,
+            GGMLType::Q8_0
+        );
+        assert_eq!(
+            sources.mlp.tensor_slice("proj_in.weight"),
+            Some(packed.as_slice())
+        );
+        drop(sources);
+        fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn requires_nested_model_contract_fields() {

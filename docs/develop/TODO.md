@@ -570,6 +570,11 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
 
 ## Low Priority
 
+- [ ] **Ming Image 的 BF16 MoE 并列顺序**。Rust 用较小的专家索引打破分数并列。
+      官方 PyTorch 对照固定了 router logits 与扩散噪声，只改变并列顺序。
+      256 个图像行中有 232 行的专家集合发生变化，PNG MAE 为 11.36。
+      上游固定并列规则后再复核独立端到端对齐。 [验证记录](../../tools/oracle/ming_image/validation.md#independent-end-to-end-limits)
+
 - [ ] 更多量化格式支持（Q4_K, Q5_K 等）
 - [ ] 完善 GGUfRS 导出功能
 - [ ] GGUF 导出支持

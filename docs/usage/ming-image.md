@@ -30,6 +30,10 @@ to the reference aspect ratio and rounds normalized reference pixels to
 BF16 before VAE encoding. `--cfg` above 1 applies zero-conditioned
 guidance, as in the official pipeline.
 
+With `--steps N` for `N > 1`, the first `N - 1` scheduler pairs update
+the latent. The final pair is `0 → 0`, and Ming still runs its denoiser
+pass to match the official pipeline. A one-step run uses `1 → 0`.
+
 `--compute cpu` uses SIMD and the host thread pool. `--compute auto` may move
 eligible DiT projections, attention, and VAE decoder convolutions to Vulkan.
 `--compute vulkan` requires an accelerated Vulkan device and device execution
@@ -51,7 +55,8 @@ curl -fsS http://127.0.0.1:8080/v1/images/generations \
 or an image data URI. Both routes return one PNG in `data[0].b64_json`.
 The edits route derives size from the reference image. Request seed, steps,
 and guidance are optional on both routes.
-Invalid prompt token layouts and unsupported reference geometry return HTTP 400.
+Unknown JSON fields, invalid prompt token layouts, and unsupported reference
+geometry return HTTP 400.
 
 ## Conversion and validation
 

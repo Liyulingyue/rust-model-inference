@@ -1,11 +1,7 @@
 use super::*;
 
 #[test]
-fn prompt_layout_errors_precede_inference() {
-    use crate::core::tensor::MetaValue;
-    use crate::format::ggufrs::test_support::write_test_gguf;
-
-    let file = std::env::temp_dir().join(format!("rmi-ming-prompt-{}.gguf", std::process::id()));
+fn prompt_layout_errors_are_invalid_input() {
     let tokenizer = serde_json::json!({
         "model": {
             "type": "WordLevel",
@@ -14,46 +10,9 @@ fn prompt_layout_errors_precede_inference() {
         },
         "pre_tokenizer": { "type": "WhitespaceSplit" }
     });
-    write_test_gguf(
-        &file,
-        &[
-            (
-                "general.architecture".into(),
-                MetaValue::String("ming_image".into()),
-            ),
-            ("ming_image.contract".into(), MetaValue::Uint32(1)),
-            (
-                "ming_image.tokenizer_json".into(),
-                MetaValue::String(tokenizer.to_string()),
-            ),
-        ],
-        &[],
-    );
-    let (sources, tokenizer) = Sources::open(&file).unwrap();
-    let pipeline = Pipeline {
-        sources,
-        tokenizer,
-        pool: Arc::new(ComputePool::new(1)),
-    };
-    let options = Options::default().with_resolution(1024).unwrap();
-    let reference = DynamicImage::new_rgba8(56, 56);
-    let duplicate = pipeline.generate(
-        "<IMAGE><IMAGE>",
-        options,
-        Some(&reference),
-        None,
-        ComputePolicy::Cpu,
-    );
-    let video = pipeline.generate(
-        "A <framePatch> example",
-        options,
-        None,
-        None,
-        ComputePolicy::Cpu,
-    );
-    let ordinary = pipeline.generate("A paper fox", options, None, None, ComputePolicy::Cpu);
-    drop(pipeline);
-    std::fs::remove_file(file).unwrap();
+    let tokenizer = Tokenizer::from_bytes(tokenizer.to_string()).unwrap();
+    let duplicate = text::PromptTokens::new(&tokenizer, "<IMAGE><IMAGE>", Some([2, 2]));
+    let video = text::PromptTokens::new(&tokenizer, "A <framePatch> example", None);
 
     assert!(
         matches!(duplicate, Err(GenerateError::InvalidInput(message)) if message.contains("one reference"))
@@ -61,7 +20,7 @@ fn prompt_layout_errors_precede_inference() {
     assert!(
         matches!(video, Err(GenerateError::InvalidInput(message)) if message.contains("still-image"))
     );
-    assert!(matches!(ordinary, Err(GenerateError::Inference(_))));
+    assert!(text::PromptTokens::new(&tokenizer, "A paper fox", None).is_ok());
 }
 
 #[test]
@@ -96,6 +55,8 @@ fn aspect_buckets_match_the_design_profile() {
 
 #[test]
 fn scheduler_matches_pinned_diffusers() {
+    // inclusionAI/Ming-Image d5615110 sets sigma_min = 0 before calling
+    // retrieve_timesteps. The fixtures include the zero appended by Diffusers 0.36.0.
     assert_eq!(sigmas(1), [1.0, 0.0]);
     assert_eq!(sigmas(3), [1.0, 0.85714287, 0.0, 0.0]);
     assert_eq!(sigmas(12)[10..], [0.375, 0.0, 0.0]);
@@ -200,8 +161,7 @@ fn same_input_dit_and_vae_match_the_f32_oracle() {
     };
     let _scope = policy.configure_cli().unwrap();
     let noise = read(&sample, "initial_noise");
-    let weights = sources.transformer();
-    let dit = dit::Dit::load(&weights).unwrap();
+    let dit = dit::Dit::load(&sources.transformer).unwrap();
     let velocity = dit
         .predict(
             &pool,
@@ -223,8 +183,7 @@ fn same_input_dit_and_vae_match_the_f32_oracle() {
         *value -= (last - first) * velocity;
     }
     assert_tensor_close(&latent, &read(&sample, "latent_0"), 0.9995, 0.03);
-    let vae_weights = sources.vae();
-    let vae = vae::Vae::load(&vae_weights).unwrap();
+    let vae = vae::Vae::load(&sources.vae).unwrap();
     let decoded = vae
         .decode(&pool, &read(&sample, "latent_0"), [height, width])
         .unwrap();

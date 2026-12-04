@@ -183,8 +183,10 @@ fn edit_shape(width: usize, height: usize) -> RenderShape {
     RenderShape { internal, output }
 }
 
-// The released Diffusers 0.36 scheduler reads the original FrozenDict
-// attribute, so the pipeline's mapping update does not enable dynamic shift.
+// Ming's diffusion/pipeline.py sets scheduler.sigma_min to zero before
+// retrieve_timesteps. Diffusers 0.36.0 then builds the grid from one to zero,
+// applies the checkpoint's shift of six and appends the terminal zero.
+// The original FrozenDict attribute keeps dynamic shifting disabled.
 fn sigmas(steps: usize) -> Vec<f32> {
     let mut values = Vec::with_capacity(steps + 1);
     for index in 0..steps {
@@ -196,9 +198,17 @@ fn sigmas(steps: usize) -> Vec<f32> {
 }
 
 pub struct Pipeline {
-    sources: Sources,
+    models: yoke::Yoke<Models<'static>, Box<Sources>>,
     tokenizer: Tokenizer,
     pool: Arc<ComputePool>,
+}
+
+#[derive(yoke::Yokeable)]
+struct Models<'a> {
+    text: text::TextConditioner<'a>,
+    dit: dit::Dit<'a>,
+    vae: vae::Vae<'a>,
+    vision: vision::Vision<'a>,
 }
 
 #[derive(Clone)]
@@ -210,18 +220,22 @@ struct Condition {
 impl Pipeline {
     pub fn open(path: &Path, threads: usize) -> Result<Self, String> {
         let (sources, tokenizer) = Sources::open(path)?;
-        // Check component compatibility at start-up, including the tokenizer.
-        let mllm = sources.mllm();
-        let connector = sources.connector();
-        let mlp = sources.mlp();
-        let transformer = sources.transformer();
-        let vae = sources.vae();
-        text::TextConditioner::load(&mllm, &connector, &mlp, &tokenizer)?;
-        dit::Dit::load(&transformer)?;
-        vae::Vae::load(&vae)?;
-        vision::Vision::load(&mllm)?;
+        // The bindings borrow the mapped weights and the one-time BF16 copies.
+        let models = yoke::Yoke::try_attach_to_cart(Box::new(sources), |sources| {
+            Ok::<_, String>(Models {
+                text: text::TextConditioner::load(
+                    &sources.mllm,
+                    &sources.connector,
+                    &sources.mlp,
+                    &tokenizer,
+                )?,
+                dit: dit::Dit::load(&sources.transformer)?,
+                vae: vae::Vae::load(&sources.vae)?,
+                vision: vision::Vision::load(&sources.mllm)?,
+            })
+        })?;
         Ok(Self {
-            sources,
+            models,
             tokenizer,
             pool: Arc::new(ComputePool::new(threads.max(1))),
         })
@@ -276,33 +290,20 @@ impl Pipeline {
         let schedule = sigmas(options.steps);
         trace("sigmas", &schedule, &[schedule.len()])?;
         trace("initial_noise", &latent, &[LATENT_CHANNELS, lh, lw])?;
-        let mllm = self.sources.mllm();
-        let connector = self.sources.connector();
-        let mlp = self.sources.mlp();
-        let dit_weights = self.sources.transformer();
-        let vae_weights = self.sources.vae();
-        let vae = vae::Vae::load(&vae_weights)?;
+        let models = self.models.get();
 
         let start = std::time::Instant::now();
         let (condition, ref_latent) = {
             let _cpu = ComputePolicy::Cpu.enter_legacy_scope();
             let vision = reference
-                .map(|(image, resize)| {
-                    vision::Vision::load(&mllm)?.encode(&self.pool, image, resize)
-                })
+                .map(|(image, resize)| models.vision.encode(&self.pool, image, resize))
                 .transpose()?;
-            let condition = text::TextConditioner::with_bf16_conditioning(
-                &mllm,
-                &connector,
-                &mlp,
-                &self.tokenizer,
-                |text| text.encode(&self.pool, &tokens, vision.as_deref()),
-            )?;
+            let condition = models.text.encode(&self.pool, &tokens, vision.as_deref())?;
             let ref_latent = reference
                 .map(|(image, _)| {
                     let input = resize_reference(image, geometry.internal);
                     trace("reference_pixels", &input, &[4, height, width])?;
-                    vae.encode(&self.pool, &input, geometry.internal)
+                    models.vae.encode(&self.pool, &input, geometry.internal)
                 })
                 .transpose()?;
             (condition, ref_latent)
@@ -311,15 +312,14 @@ impl Pipeline {
             "Ming Image conditioning took {:.3}s",
             start.elapsed().as_secs_f64()
         );
-        let dit = dit::Dit::load(&dit_weights)?;
         let zero = (options.cfg > 1.0).then(|| Condition {
             connector: vec![0.0; condition.connector.len()],
             direct: vec![0.0; condition.direct.len()],
         });
         for (index, pair) in schedule.windows(2).enumerate() {
             let start = std::time::Instant::now();
-            let timestep = (1000.0 - pair[0] * 1000.0) / 1000.0 * 1000.0;
-            let velocity = dit.predict(
+            let timestep = 1000.0 * (1.0 - pair[0]);
+            let velocity = models.dit.predict(
                 &self.pool,
                 policy,
                 &latent,
@@ -331,7 +331,7 @@ impl Pipeline {
             let negative = zero
                 .as_ref()
                 .map(|empty| {
-                    dit.predict(
+                    models.dit.predict(
                         &self.pool,
                         policy,
                         &latent,
@@ -363,7 +363,7 @@ impl Pipeline {
         }
         let start = std::time::Instant::now();
         let _scope = policy.enter_legacy_scope();
-        let decoded = vae.decode(&self.pool, &latent, latent_shape)?;
+        let decoded = models.vae.decode(&self.pool, &latent, latent_shape)?;
         let image = rgba(&decoded, geometry.internal)?;
         eprintln!(
             "Ming Image RGBA decode took {:.3}s",

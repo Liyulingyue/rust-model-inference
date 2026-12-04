@@ -161,7 +161,7 @@ fn direct_projection_matches_pytorch_bf16_fixture() {
     ];
     let pool = ComputePool::new(1);
     let mut scratch = PreparedRows::new(2, 4);
-    for (stored, expected) in [(&source, f32_expected), (&f16_source, f16_expected)] {
+    for (stored, expected) in [(source, f32_expected), (f16_source, f16_expected)] {
         let kind = stored.0[0].0.ggml_type;
         let source = Bf16Source::conditioning(stored).unwrap();
         let norm = norm_weight(&source, "proj_directvlm.0", 4).unwrap();

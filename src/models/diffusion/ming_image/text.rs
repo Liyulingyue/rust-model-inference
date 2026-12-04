@@ -38,16 +38,13 @@ const IMAGE_END: u32 = 157159;
 const VIDEO_PATCH: u32 = 157175;
 
 // The official BF16 loader casts the connector and conditioning projection parameters.
-struct Bf16Source<'a> {
-    inner: &'a dyn TensorSource,
+pub(super) struct Bf16Source<S> {
+    inner: S,
     packed: HashMap<String, (TensorInfo, Vec<u16>)>,
 }
 
-impl<'a> Bf16Source<'a> {
-    fn new(
-        inner: &'a dyn TensorSource,
-        names: impl IntoIterator<Item = String>,
-    ) -> Result<Self, String> {
+impl<S: TensorSource> Bf16Source<S> {
+    fn new(inner: S, names: impl IntoIterator<Item = String>) -> Result<Self, String> {
         let mut packed = HashMap::new();
         for name in names {
             let Some(info) = inner
@@ -81,7 +78,7 @@ impl<'a> Bf16Source<'a> {
         Ok(Self { inner, packed })
     }
 
-    fn connector(inner: &'a dyn TensorSource) -> Result<Self, String> {
+    pub(super) fn connector(inner: S) -> Result<Self, String> {
         let layers = (0..CONNECTOR_LAYERS).flat_map(|i| {
             [
                 "input_layernorm.weight",
@@ -103,7 +100,7 @@ impl<'a> Bf16Source<'a> {
         Self::new(inner, layers.chain(["model.norm.weight".into()]))
     }
 
-    fn conditioning(inner: &'a dyn TensorSource) -> Result<Self, String> {
+    pub(super) fn conditioning(inner: S) -> Result<Self, String> {
         Self::new(
             inner,
             [
@@ -120,7 +117,7 @@ impl<'a> Bf16Source<'a> {
     }
 }
 
-impl TensorSource for Bf16Source<'_> {
+impl<S: TensorSource> TensorSource for Bf16Source<S> {
     fn metadata(&self, key: &str) -> Option<&MetaValue> {
         self.inner.metadata(key)
     }
@@ -187,19 +184,6 @@ impl<'a> TextConditioner<'a> {
             connector_norm: norm_weight(connector, "model.norm", CONNECTOR_HIDDEN)?,
             connector_out: linear(mlp, "proj_out", CONNECTOR_HIDDEN, CONNECTOR_OUT, true)?,
         })
-    }
-
-    pub(super) fn with_bf16_conditioning<T>(
-        mllm: &'a dyn TensorSource,
-        connector: &dyn TensorSource,
-        mlp: &dyn TensorSource,
-        tokenizer: &Tokenizer,
-        run: impl FnOnce(&TextConditioner<'_>) -> Result<T, String>,
-    ) -> Result<T, String> {
-        let connector = Bf16Source::connector(connector)?;
-        let mlp = Bf16Source::conditioning(mlp)?;
-        let text = TextConditioner::load(mllm, &connector, &mlp, tokenizer)?;
-        run(&text)
     }
 
     pub(super) fn encode(

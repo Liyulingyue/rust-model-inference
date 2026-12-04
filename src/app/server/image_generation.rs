@@ -16,7 +16,7 @@ use crate::{
     },
 };
 use axum::{
-    extract::State,
+    extract::{rejection::JsonRejection, State},
     http::StatusCode,
     response::{
         sse::{Event, KeepAlive, Sse},
@@ -272,14 +272,15 @@ impl Request {
 /// What the request resolved to, per backend.
 enum Plan {
     Pjit(PjitOptions),
-    MingImage(MingOptions, Option<String>),
+    MingImage(MingOptions, Option<image::DynamicImage>),
     Diffusion(super::diffusion::DiffusionPlan),
 }
 
 pub(super) async fn generate(
     State(state): State<AppState>,
-    Json(request): Json<Request>,
+    request: Result<Json<Request>, JsonRejection>,
 ) -> Result<Response, ApiError> {
+    let Json(request) = request.map_err(json_error)?;
     validate_model(&state, request.model.as_deref())?;
     // Resolve the request before taking the slot, so a bad request never
     // queues behind a running generation.
@@ -316,8 +317,9 @@ pub(super) struct EditRequest {
 
 pub(super) async fn edit(
     State(state): State<AppState>,
-    Json(edit): Json<EditRequest>,
+    edit: Result<Json<EditRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
+    let Json(edit) = edit.map_err(json_error)?;
     let Backend::MingImage(backend) = state.model.as_ref() else {
         return Err(error(StatusCode::NOT_FOUND, "Image editing unavailable"));
     };
@@ -341,7 +343,14 @@ pub(super) async fn edit(
     let options = request
         .ming_options(backend.defaults, true)
         .map_err(bad_request)?;
-    run(state, Plan::MingImage(options, Some(edit.image)), request).await
+    let reference = tokio::task::spawn_blocking(move || decode_edit(edit.image.trim()))
+        .await
+        .map_err(internal_error)?
+        .map_err(bad_request)?;
+    options
+        .validate_edit(reference.width(), reference.height())
+        .map_err(bad_request)?;
+    run(state, Plan::MingImage(options, Some(reference)), request).await
 }
 
 fn decode_edit(source: &str) -> Result<image::DynamicImage, String> {
@@ -386,6 +395,15 @@ fn bad_request(message: impl ToString) -> ApiError {
     error(StatusCode::BAD_REQUEST, message)
 }
 
+fn json_error(rejection: JsonRejection) -> ApiError {
+    let status = if matches!(rejection, JsonRejection::JsonDataError(_)) {
+        StatusCode::BAD_REQUEST
+    } else {
+        rejection.status()
+    };
+    error(status, rejection.body_text())
+}
+
 async fn run(state: AppState, plan: Plan, request: Request) -> Result<Response, ApiError> {
     let stream = request.stream.unwrap_or(false);
     let permit = state
@@ -417,12 +435,6 @@ async fn run(state: AppState, plan: Plan, request: Request) -> Result<Response, 
                 .generate(plan, &prompts, preview)
                 .map_err(internal_error)?,
             (Backend::MingImage(backend), Plan::MingImage(options, reference)) => {
-                let reference = reference
-                    .as_deref()
-                    .map(str::trim)
-                    .map(decode_edit)
-                    .transpose()
-                    .map_err(bad_request)?;
                 let rgba = backend
                     .pipeline
                     .generate(prompts[0], *options, reference.as_ref(), None, policy)
@@ -484,6 +496,31 @@ fn encode_png(image: &image::DynamicImage) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn unknown_image_request_fields_are_bad_requests() {
+        use axum::extract::FromRequest;
+
+        let request = |body: &'static str| {
+            axum::http::Request::post("/")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body))
+                .unwrap()
+        };
+        let generation =
+            Json::<Request>::from_request(request(r#"{"prompt":"test","unexpected":true}"#), &())
+                .await;
+        let edit = Json::<EditRequest>::from_request(
+            request(r#"{"prompt":"test","image":"!","unexpected":true}"#),
+            &(),
+        )
+        .await;
+        assert_eq!(
+            json_error(generation.err().unwrap()).0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(json_error(edit.err().unwrap()).0, StatusCode::BAD_REQUEST);
+    }
 
     #[test]
     fn ming_accepts_rectangles_and_rejects_unsupported_overrides() {

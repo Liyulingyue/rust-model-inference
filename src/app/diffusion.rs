@@ -2227,6 +2227,8 @@ pub(crate) fn ming_image_options(
     server: bool,
 ) -> Result<crate::models::diffusion::ming_image::Options, String> {
     use crate::models::diffusion::ming_image::Options;
+    // main dispatches Ming checkpoint directories before shared task validation.
+    // Keep this allowlist in sync when the CLI adds flags or tasks.
     for flag in &options.supplied_flags {
         match flag.as_str() {
             "--model" | "--width" | "--height" | "--resolution" | "--size" | "--steps"
