@@ -398,6 +398,10 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
 
 ## Medium Priority
 
+- [ ] **复用 Unlimited-SVG 服务的视觉位置表** — 启动时的 `Model::load` 会完整校验
+      `Vision` 和 `Decoder`，请求处理时会重新构建两者。2048px 路径每次重新插值 SAM 和
+      CLIP 的绝对位置表，原始 SAM F32 表和两张放大表合计约 64 MiB 的分配，另有插值临时缓冲。
+      让模型持有已计算的位置表并保留启动校验。用连续请求分别测位置表构建和 Vulkan 权重上传。
 - [ ] **PhysBrain 文本 logits oracle 的界限不可跨主机迁移** — `tools/oracle/physbrain` 的
       文本对照用固定提示 `What is 2+2?`、8 步 greedy、relative L2 ≤ 0.05 的界限。
       step 0 是**近似平局**（token 17 与 785 相差 0.075 logits），而记录的 0.0488
@@ -5785,3 +5789,174 @@ TODO-080 那类「项顺序」问题正是浮点侧的。）
 2. 用 `ops::quant::kquant_i32_first::tests::` 的逐位基线守住「换前后逐位相同」。
 3. 注意**不要**顺手把整数路径改成浮点等价物（整数精确性正是这里的关键）；也注意
    `hsum_epi32_*` 可能被其它算子共用，改前先确认调用面。
+
+### TODO-084: `ops::nn::Linear` 的 weight-only 路径没有类型白名单，装不下的格式会 panic
+
+**现状**（2026-12-04 review Unlimited-SVG 时查证）：`src/ops/nn.rs` 的 `Linear` 有两条
+加载路径。`from_source` 有一条自己的允许列表（`src/ops/nn.rs` 的
+`GGMLType::F32 | F16 | BF16 | Q8_0 | Q6K | Q2K | Q3K | IQ4_NL | IQ2_XXS | IQ2_S |
+IQ2_XS | IQ3_XXS | IQ3_S | IQ4_XS | IQ1_M | IQ1_S | Q4_0 | Q4_1 | Q4K | Q5K`），
+它比 `core::tensor::load_weight_any` 的白名单宽——后者（#268 引入的
+`QuantizedTensor::supports`）只收内核构造器真能装的格式。
+
+`with_weight_only()` 把任何块量化类型（`type_traits().0 > 1`）标成
+`LinearMode::WeightOnly`，CPU 侧于是走 `Weight::matmul_weight_only` →
+`self.embedding_lookup(col, &mut unpacked)`。而 `embedding_lookup` 只有一部分类型
+实现了：Q8_0 / Q4_0 / Q4_1 / Q5_0 / Q5_1 / Q4_K / Q5_K / Q6_K / IQ4_NL / IQ4_XS。
+**Q2_K 与 Q3_K 没有实现**，落到 `src/ops/kernel/trait_.rs` 的基类默认版本，
+那里是 `panic!("embedding_lookup not implemented for this kernel type")`。
+
+也就是说：**执行器路径**（`src/compute/linear.rs` 里
+`unsupported packed weight-only projection` 那道门）把 Q2_K / Q3_K / Q5_0 / Q5_1 挡在
+外面并返回 `Err`，**模型侧的 CPU 路径没有对应的一道门**，撞上去是 panic 而不是错误。
+
+**为什么现在不做**：今天触发不到。Unlimited-SVG 与 Unlimited-OCR 的转换器只导出
+Q8_0 / Q4_0 / Q4_1 / Q4_K / Q5_K / Q6_K 六种，全部有 `embedding_lookup` 实现；
+`with_weight_only()` 只有 Unlimited-SVG 的解码器投影和 2048px 视觉塔在调。所以这是
+一个**潜伏**问题：给转换器加一个 `--type q2_k`，或者让别的模型用上
+`with_weight_only()`，就会在**加载用户模型文件**的路径上 panic，而仓库的 loader
+约定是「不支持的类型 ⇒ 报错/警告」。
+
+**待做**：
+
+1. 把 `src/compute/linear.rs` 里那份 weight-only 类型白名单复制到
+   `ops::nn::Linear::with_weight_only()`（或 CPU weight-only 入口）上，不支持的类型
+   返回 `Err` 而不是让 `embedding_lookup` 去 panic。
+2. 更彻底的做法：让 `ops::nn::Linear::from_source` 改走
+   `core::tensor::load_weight_any`，这样两个入口共用一份白名单，不会再分叉。
+3. 用 `QuantizedTensor::supports`（#268 已加，`src/ops/kernel/quantized_tensor.rs`）
+   作为唯一事实源，不要再手写第二份类型列表。
+4. 加一条单测：拿一个没有 `embedding_lookup` 的类型（Q2_K）构造 `Linear`，断言得到
+   `Err` 而不是 panic（用 `catch_unwind` 断言没有 unwind）。
+
+### TODO-085: `hy.rs` 的 expert 格式门禁比共享层窄，注释还写着「镜像共享门禁」
+
+**现状**（2026-12-04 review Unlimited-SVG 时查证）：共享的 MoE expert 选择门禁
+（`src/vulkan/ops.rs` 的 `record_selected_weight_matmul_rows`）在本分支被**放宽**了：
+白名单从 `Q8_0 | Q5_0 | Q5_1 | Q4_K | Q6_K | F32` 增加到再加 `F16 | BF16`，并且
+weight-only 模式直接绕过整个白名单（`!weight_only && !matches!(...)`）。
+
+`src/vulkan/hy.rs` 的 `check_expert_format` 门禁**没有跟着放宽**，它的注释写着：
+
+> Whether a weight format has a device kernel that can read the expert the routing
+> chose. **Mirrors the gate in `record_selected_weight_matmul_rows`.**
+
+这句已经不成立了——共享层现在比 hy 自己的门禁宽。`src/vulkan/nemotron_h.rs` 里的
+那道门禁同样更窄，只是没写这句注释。现有 MoE 模型的行为没变（它们自己更严，等于
+多了一道闸），但共享层与模型层的门禁已经分叉，注释还在说它们是同一份。
+
+**为什么现在不做**：这是注释与门禁收敛，不影响任何现有模型的行为；而 hy / nemotron_h
+是否要跟随共享层放宽，是一个**需要设备实测**的问题（放宽了之后 F16/BF16 的 expert
+在设备上的数值是否仍与 CPU 对齐，没有证据）。
+
+**待做**：
+
+1. 先把 `src/vulkan/hy.rs` 的那句注释改准——要么删掉「Mirrors the gate in ...」，
+   要么改成「比共享门禁更窄，见 TODO-085」。
+2. 决定 hy / nemotron_h 是否跟随共享门禁放宽。若跟随，需要先在真机上验证 F16/BF16
+   expert 的 GPU 与 CPU 一致（相对 RMSE + cosine），再改门禁。
+3. 如果不跟随，在共享层写明「模型层可以有更窄的门禁」，避免下一个模型再照着注释
+   以为两者是同一份。
+
+### TODO-086: 共享的 Vulkan dense 层反向依赖了模型侧的 `ops::nn::Linear`
+
+**现状**（2026-12-04 review Unlimited-SVG 时查证）：`src/vulkan/dense.rs` 现在
+`use crate::ops::nn::Linear;` 与 `use crate::compute::linear::LinearMode;`，为的是
+承载 `ResidentLinear`——一个「权重常驻设备、按次记录 matmul」的原语，可带
+`ExpertSelection`。
+
+`ResidentLinear` 的调用方只有两个，都是模型专属的设备路径：
+`src/models/unlimited_ocr/vision/device.rs` 与
+`src/models/unlimited_svg/decoder/device.rs`。`src/vulkan/dense.rs` 里既有的
+`DenseWeights` / `DenseShape` / `run_dense_layer` 路径一行未动。
+
+问题是**依赖方向**：共享的 Vulkan 层为了服务一条模型专属的设备路径，反过来依赖了
+模型面向的 `ops::nn::Linear` 类型（`resident_weight` 用
+`linear.binding().mode` 决定 `GpuMatmulSpec`）。这与仓库「models 实现模型、
+shared 提供能力」的分工相反。
+
+**为什么现在不做**：搬迁会动 `src/vulkan/dense.rs`、`src/models/unlimited_ocr/vision/device.rs`
+与 `src/models/unlimited_svg/decoder/device.rs` 三个文件，且共享层要跟着改——纯搬迁
+混进这条模型适配的 PR 会让 diff 难 review。
+
+**待做**：
+
+1. 把 `ResidentLinear` 移到模型侧（两个模型共用的话，提到 `src/models/` 下的一个
+   共享模块），或独立成 `src/vulkan/resident_linear.rs` 并在文件头写明它服务哪条
+   路径。
+2. 若留在 `src/vulkan/dense.rs`，让它不依赖 `ops::nn::Linear`：把
+   `resident_weight` 的入参改成 `(GpuMatmulSpec, DenseWeight)`，由调用方自己做
+   `LinearMode` → `GpuMatmulSpec` 的映射（模型侧本来就知道自己的权重格式）。
+3. 搬迁后跑一遍 Unlimited-SVG 的设备路径数值对照，确认 `ResidentLinear` 的
+   `Prepared` 与 `WeightOnly` 两种模式都逐位不变。
+
+### TODO-087: 共享的 `routed_mlp` 硬编码了 64 个专家 / top-6，SVG 的常量没跟它交叉校验
+
+**现状**（2026-12-04 review Unlimited-SVG 时查证）：
+`src/models/unlimited_ocr/decoder.rs` 的 `routed_mlp` 被提升为
+`pub(in crate::models)` 后，Unlimited-SVG 的解码器直接复用了它。但它把拓扑写死了：
+
+```rust
+let mut assignments: Vec<Vec<(usize, f32)>> = (0..64).map(|_| Vec::new()).collect();
+for (row, logits) in scores.chunks_exact(64).enumerate() {
+    ...
+    for expert in ranked.into_iter().take(6) {
+```
+
+64 个专家、top-6。Unlimited-SVG 的 config 恰好断言 `n_routed_experts: 64` 与
+`num_experts_per_tok: 6`（`src/models/unlimited_svg/mod.rs`），所以今天数值一致，
+**但两边没有交叉校验**：SVG 自己的 `EXPERTS = 64` 常量（`src/models/unlimited_svg/decoder.rs`）
+和 `routed_mlp` 里的 `64` 是两个各自独立的数字。
+
+将来出一个专家数不同的 SVG 变体，`routed_mlp` 会**静默算错路由**（按 64 切分
+logits、按 top-6 选专家），而不是报错。
+
+**为什么现在不做**：今天不是缺陷，且改成参数会动到 Unlimited-OCR 的调用点——两个模型
+的专家数现在相同，参数化暂时没有收益。
+
+**待做**：
+
+1. 给 `routed_mlp` 加上专家数与 top-k 参数（`experts.len()` 与 `scores.len() / rows`），
+   或者至少在函数入口断言 `scores` 的每行长度等于专家数、`experts.len()` 与之相等，
+   不等就返回 `Err`。
+2. 在 Unlimited-SVG 的解码器加载处断言 `EXPERTS == EXPERT_WIDTH` 之类的既有契约，
+   并把 `routed_mlp` 的拓扑与 `config` 的 `n_routed_experts` / `num_experts_per_tok`
+   放在一起校验。
+3. 设备路径的 `usvg_moe_route.comp` 有同样的问题：它按 `USED_EXPERTS = 6` 与
+   `EXPERTS = 64` 常量走，CPU 与设备两侧的常量要一起改，否则会一边选 6 个专家、
+   另一边按 64 切 logits。
+
+### TODO-088: `vision_*` 与 `usvg_*` 两套 shader 命名并存，前者其实只服务 Unlimited-SVG/OCR
+
+**现状**（2026-12-04 review Unlimited-SVG 时查证）：本分支新增了六个 shader：
+
+| shader | 命名空间 | 谁在用 |
+|---|---|---|
+| `usvg_moe_route.comp` / `usvg_argmax.comp` | `usvg_*` | Unlimited-SVG 解码器设备路径 |
+| `usvg_vision_layout.comp` / `usvg_vision_norm.comp` | `usvg_*` | Unlimited-OCR 视觉设备路径 |
+| `vision_attention_online.comp` / `vision_relative_bias.comp` | `vision_*` | Unlimited-OCR 视觉设备路径 |
+
+后两个用的是**通用视觉设施的命名**，但它们**只**被
+`src/models/unlimited_ocr/vision/device/attention.rs` 使用。其它视觉模型
+（qwen3-vl、minicpmv 等）用的是本分支**未改动**的既有
+`attention_online.comp` / `attention_online_wide.comp` / `cached_attention.comp`。
+
+命名分两套、且通用名字那套其实只服务一个模型家族，读者会误以为
+`vision_attention_online.comp` 是所有视觉模型共用的那条路径。
+
+**为什么现在不做**：改名要动 `shaders/manifest.sha256`（222 条）、`scripts/vulkan-shaders.sh`
+的构建列表、以及 `include_bytes!` 的路径，是纯 churn，混进这条模型适配的 PR 只会让
+diff 更难 review。
+
+**待做**：
+
+1. 把 `vision_attention_online.comp` / `vision_relative_bias.comp` 改名成
+   `usvg_vision_attention.comp` / `usvg_vision_relative_bias.comp`，与同批的
+   `usvg_*` 对齐。
+2. 同步更新 `shaders/manifest.sha256`（含 `.comp` 与 `.spv` 两份哈希）、
+   `scripts/vulkan-shaders.sh` 的 `shader_names`，以及
+   `src/models/unlimited_ocr/vision/device/attention.rs` 里的 `include_bytes!`。
+3. 改名后跑一遍 CI 的 shader 步骤（重建 + `cmp` + SPIR-V 校验），确认 manifest 与
+   提交的 `.spv` 一致。
+4. 如果这两个 shader 之后会被别的模型共用，改为通用命名并在文件头写明「哪些模型
+   走这条路径」；否则保持 `usvg_*` 前缀。

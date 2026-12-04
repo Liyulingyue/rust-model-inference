@@ -24,6 +24,7 @@ pub fn checked_len(name: &str, dimensions: &[usize]) -> Result<usize, String> {
 pub struct Linear<'a> {
     weight: Weight<'a>,
     bias: Option<Vec<f32>>,
+    mode: LinearMode,
 }
 
 impl<'a> Linear<'a> {
@@ -34,7 +35,11 @@ impl<'a> Linear<'a> {
         if bias.as_ref().is_some_and(|bias| bias.len() != weight.n_out) {
             return Err("linear bias width mismatch".into());
         }
-        Ok(Self { weight, bias })
+        Ok(Self {
+            weight,
+            bias,
+            mode: LinearMode::Prepared,
+        })
     }
 
     pub fn from_source(
@@ -124,10 +129,15 @@ impl<'a> Linear<'a> {
         self.weight.n_out
     }
 
+    pub(crate) fn with_weight_only(mut self) -> Self {
+        self.mode = LinearBinding::weight_only(&self.weight).mode;
+        self
+    }
+
     pub(crate) fn binding(&self) -> LinearBinding<'_, 'a> {
         LinearBinding {
             weight: &self.weight,
-            mode: LinearMode::Prepared,
+            mode: self.mode,
         }
     }
 
@@ -209,6 +219,15 @@ impl<'a> Linear<'a> {
             return Err("Invalid linear input shape".into());
         }
         let mut output = vec![0.0; checked_len("linear output", &[rows, self.n_out()])?];
+        if self.mode == LinearMode::WeightOnly {
+            self.weight.matmul_weight_only(input, &mut output, pool);
+            if let Some(bias) = &self.bias {
+                for row in output.chunks_exact_mut(self.n_out()) {
+                    vec_add_into(bias, row);
+                }
+            }
+            return Ok(output);
+        }
         #[cfg(feature = "vulkan")]
         if self.weight.try_vulkan_rows(input, &mut output, rows) {
             // `RMI_GPU_CPU_CHECK=1` compares every GPU projection with the CPU
@@ -2648,6 +2667,27 @@ mod tests {
             .forward(&ComputePool::new(2), &[1.0, 0.0, -1.0, 2.0, 1.0, 0.0], 2)
             .unwrap();
         assert_close(&output, &[-1.5, -2.5, 4.5, 12.5], 1e-6);
+    }
+
+    #[test]
+    fn weight_only_linear_preserves_small_activations_and_bias() {
+        let mut block = [0; 34];
+        block[..2].copy_from_slice(&crate::ops::f32_to_f16(0.5).to_le_bytes());
+        block[2] = 6;
+        let weight =
+            Weight::from_quantized(QuantizedTensor::from_bytes(&block, GGMLType::Q8_0, 32, 1));
+        let linear = Linear::from_weight(weight, Some(vec![0.125]))
+            .unwrap()
+            .with_weight_only();
+        let mut input = [0.0; 64];
+        input[0] = 0.003;
+        input[31] = 20.0;
+        input[32] = -0.004;
+        input[63] = 20.0;
+        let result = linear
+            .forward_verified(&ComputePool::new(2), &input, 2)
+            .unwrap();
+        assert_close(&result, &[0.134, 0.113], 1e-6);
     }
 
     #[test]
