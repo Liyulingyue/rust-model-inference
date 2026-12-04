@@ -1079,8 +1079,8 @@ passing shared-conditioning generation comparison against the reference.
 | F16 GGUF | CLI and HTTP completed generation and editing. Same-pack PNG comparisons against Auto passed, and the Mac edit PNG matched across both CPU entry points. | CLI and HTTP completed generation and editing across both hosts. HTTP generation on RADV passed against CPU CLI, and the Mac edit PNGs matched across CLI and HTTP. | CLI generation passed 45 checks. CLI and HTTP editing each passed 47 checks with common conditioning. Both CLI and HTTP capabilities completed on RADV with matching PNGs for each capability. Independent text and image exceeded their gates. |
 | BF16 GGUF | CLI and HTTP completed generation and editing with zero Vulkan submissions. The PNGs matched across CPU entry points and passed the comparisons against Auto for both tasks. | CLI and HTTP completed generation and editing across both hosts. CLI generation passed all 45 same-pack diffusion and image checks with common conditioning. The Mac edit PNG matched across CLI and HTTP. | CLI and HTTP completed both tasks on MoltenVK. Within strict Vulkan, the CLI and HTTP PNGs matched. The same-pack comparison against Auto passed for both tasks. |
 | Q8_0 GGUF | CLI generation passed the same-GGUF DiT and decoder checks with common conditioning. CLI edit returned a 1024 × 1024 RGBA PNG. Both HTTP routes passed the same-pack Mac Auto CLI pixel comparisons. The CPU CLI edit pixel comparison is pending. | HTTP generation and edit completed on RADV at `63acd4c`. The edit passed all 47 same-pack diffusion and image checks with common conditioning. Auto CLI generation and editing completed on MoltenVK with the same GGUF. Independent text replay exceeded the gate. | CLI and HTTP generation and editing completed on RADV or MoltenVK. The strict Mac CLI and HTTP edits matched by SHA-256. CLI generation passed the same-GGUF DiT and decoder checks with common conditioning. The image gate against unquantized weights failed. |
-| Q4_0 GGUF | Implemented / not run | CLI and HTTP completed generation and editing on MoltenVK. The PNGs matched across entry points for both tasks. | CLI and HTTP completed both tasks across the two hosts. CLI generation passed all 45 same-pack checks with common conditioning. The Mac edit PNGs matched across entry points, and both strict HTTP PNGs passed against Auto. |
-| Q4_1 GGUF | Implemented / not run | Implemented / not run | CLI generation passed all 45 same-pack checks with common conditioning. CLI edit and HTTP pending. |
+| Q4_0 GGUF | CLI and HTTP completed generation and editing with zero Vulkan submissions. The PNGs matched across CPU entry points and passed against Auto. | CLI and HTTP completed generation and editing on MoltenVK. The PNGs matched across entry points for both tasks. | CLI and HTTP completed both tasks across the two hosts. CLI generation passed all 45 same-pack checks with common conditioning. The Mac edit PNGs matched across entry points, and both strict HTTP PNGs passed against Auto. |
+| Q4_1 GGUF | Implemented / not run | Both CLI and HTTP tasks completed with the verified Mac pack. Each PNG matched across entry points. | The Linux pack passed all 45 same-pack generation checks with common conditioning. Both Mac CLI tasks passed against Auto using the Mac pack. HTTP pending. |
 | Q4_K GGUF | CLI and HTTP completed generation and editing. Each CPU PNG matched across entry points and passed against the Auto PNG. | CLI and HTTP completed generation and editing across both hosts. HTTP generation on RADV passed against strict CLI, and the Mac edit PNG matched across CLI and HTTP. | CLI and HTTP completed generation and editing across both hosts. CLI generation passed all 45 same-pack diffusion and image checks with common conditioning. Mac edit PNGs matched across strict entry points. Chained Bailing replay exceeded the text gate. |
 | Q5_K GGUF | Linux CLI generation and editing passed the PNG comparisons against strict Vulkan. Both CPU HTTP routes returned 200 with the Mac pack and passed against its Auto CLI PNGs. | CLI and HTTP generation and editing ran on RADV with matching PNGs for each capability. Both tasks passed the PNG comparisons against strict Vulkan. The Mac pack also completed both CLI tasks on MoltenVK. | CLI and HTTP generation and editing ran on RADV with matching PNGs for each capability. CLI generation passed all 45 same-pack checks with common conditioning. |
 | Q6_K GGUF | CLI generation and editing completed on CPU and passed the PNG comparisons against strict Vulkan. Both HTTP requests returned 200 on the Mac. | CLI and HTTP generation and editing ran on RADV with matching PNGs for each capability. Both tasks passed the PNG comparisons against strict Vulkan. | CLI and HTTP generation and editing ran on RADV with matching PNGs for each capability. CLI generation passed all 45 same-pack checks with common conditioning. |
@@ -1264,6 +1264,29 @@ Against Auto, strict HTTP PNG MAE was `0.0000574589` for generation and
 All seven Mac device runs used 12 host threads and recorded 34 DiT attention
 calls and 37 decoder convolutions. Q4_0 completed all eight Auto and strict
 Vulkan combinations across both hosts. The runtime matrix reached 107 of 132.
+
+On the same Q4_0 pack, explicit CPU generation and editing finished in
+485.982 and 2,034.496 seconds in the CLI. The CPU HTTP routes returned 200 in
+769.896 and 2,253.005 seconds and reproduced the corresponding CLI PNGs.
+Each run recorded 34 CPU DiT attention calls and zero Vulkan submissions.
+Against Auto, PNG MAE was `0.000174761` for generation and `0.000573158`
+for editing, with a maximum channel difference of one byte. The CPU CLI edit
+and both CPU HTTP runs overlapped with Q4_1 device runs. Q4_0 completed all 12
+combinations.
+
+The Mac Q4_1 export used the same source revision and produced
+16,842,652,160 bytes with SHA-256
+`8172f4d9f4ae6deeb91a93f152d828286d4d1f454e75e2d38201f2ec2bf18453`.
+The readback matched the tokenizer and the names, shapes, and storage types
+of all 16,302 retained tensors. An independent decoder checked 36 finite
+Q4_1 blocks across Bailing, the connector, the projections, and DiT.
+With six host threads and concurrent Q4_0 CPU validation, Auto CLI generation
+and editing took 451.610 and 1,132.472 seconds. The HTTP routes returned 200 in
+445.174 and 1,097.589 seconds. Each Auto CLI PNG matched the corresponding
+HTTP PNG by SHA-256. Both strict Vulkan CLI PNGs passed against Auto, with
+MAE `0.0000500679` for generation and `0.0000913143` for editing and a maximum
+channel difference of one byte. The matrix reached 116 of 132 across verified
+exports.
 
 The matrix applies to both text-to-image and reference editing. The official
 reference produced 1024 × 1024 RGBA outputs for both. The native edit entry
