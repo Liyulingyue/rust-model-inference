@@ -1074,7 +1074,7 @@ passing shared-conditioning generation comparison against the reference.
 | Weight | CPU, CLI / HTTP | Auto, CLI / HTTP | Strict Vulkan, CLI / HTTP |
 | --- | --- | --- | --- |
 | Original mixed BF16/F32 safetensors | CLI and HTTP each completed generation and editing. Generation PNGs matched, and the HTTP edit passed the comparison against strict Vulkan. CLI edit pixel comparison is pending. The full-stack text gate failed. | HTTP generation and edit used RADV and passed comparison against their CLI outputs. The fixed CLI edit also completed on RADV. Mac Auto CLI generation completed on MoltenVK. The independent BF16 text and final image gates failed. Fallback check pending. | CLI generation and edit passed when supplied common conditioning. HTTP generation passed comparison against CPU, and HTTP edit matched CLI pixels. Independent BF16 edit vision alignment remains above the gate. |
-| Native GGUF | CLI generation passed all 45 diffusion and image checks with common conditioning. CLI edit and HTTP pending. | CLI and HTTP completed generation and editing on MoltenVK with matching PNGs across entry points. Independent text and image gates failed on Linux. | Both CLI tasks passed against Auto on the Mac. HTTP pending. |
+| Native GGUF | CLI and HTTP completed generation and editing. Linux CLI generation passed all 45 diffusion and image checks with common conditioning. On the Mac, CPU CLI and HTTP editing produced identical PNGs, and both CPU HTTP PNGs passed against Auto. | CLI and HTTP completed generation and editing on MoltenVK with matching PNGs across entry points. Independent text and image gates failed on Linux. | Both CLI and HTTP tasks passed against Auto on the Mac. The strict PNGs matched across entry points for each task. |
 | F32 GGUF | CLI and HTTP completed generation and editing with zero Vulkan submissions. The PNGs matched across entry points and passed the comparisons against Auto for both tasks. | CLI and HTTP completed generation and editing on MoltenVK. The PNGs matched across entry points for both tasks. CLI without a Vulkan driver fell back to CPU and passed the image comparison against strict Vulkan. | CLI and HTTP completed generation and editing. CLI generation passed all 45 same-pack diffusion and image checks with common conditioning. The strict edit PNG matched across CLI and HTTP on the Mac. |
 | F16 GGUF | CLI and HTTP completed generation and editing. Same-pack PNG comparisons against Auto passed, and the Mac edit PNG matched across both CPU entry points. | CLI and HTTP completed generation and editing across both hosts. HTTP generation on RADV passed against CPU CLI, and the Mac edit PNGs matched across CLI and HTTP. | CLI generation passed 45 checks. CLI and HTTP editing each passed 47 checks with common conditioning. Both CLI and HTTP capabilities completed on RADV with matching PNGs for each capability. Independent text and image exceeded their gates. |
 | BF16 GGUF | CLI and HTTP completed generation and editing with zero Vulkan submissions. The PNGs matched across CPU entry points and passed the comparisons against Auto for both tasks. | CLI and HTTP completed generation and editing across both hosts. CLI generation passed all 45 same-pack diffusion and image checks with common conditioning. The Mac edit PNG matched across CLI and HTTP. | CLI and HTTP completed both tasks on MoltenVK. Within strict Vulkan, the CLI and HTTP PNGs matched. The same-pack comparison against Auto passed for both tasks. |
@@ -1322,6 +1322,26 @@ six Mac device requests used six host threads and ran alongside Q4_1 CPU
 validation. Each recorded 34 DiT attention calls and 37 decoder convolutions.
 The runtime matrix reached 127 of 132 across verified exports.
 
+The strict Vulkan HTTP routes returned 200 in
+175.327 and 341.601 seconds and reproduced their matching CLI PNGs
+by SHA-256. They recorded 34 device DiT attention calls and 37 decoder
+convolutions, with 5,739 and 11,531 submissions for generation and editing.
+
+Explicit CPU CLI editing finished in 2,183.701 seconds. CPU HTTP generation and
+editing returned 200 in 716.266 and 2,340.422 seconds. The CPU edit PNG
+matched across CLI and HTTP by SHA-256. Against Auto, CPU HTTP PNG MAE was
+0.0024626255 for generation and 0.00359606743 for editing, with a maximum channel
+difference of one byte. Each CPU request recorded 34 host DiT attention calls
+and zero Vulkan submissions. Both strict Vulkan HTTP requests and the three
+explicit CPU runs on the Mac used 12 host threads.
+
+All 132 entry-point combinations completed across Linux RADV and macOS
+MoltenVK. The original Safetensors and GGUF files matching the Linux export
+hashes cover 119 combinations. The separately verified Mac exports cover
+the remaining 11 Q4_1 and two Q5_K combinations. The matrix uses fixed
+1024 × 1024, seed-42, one-step generation and edit requests. The separate
+F32 Auto CPU fallback also completed.
+
 The matrix applies to both text-to-image and reference editing. The official
 reference produced 1024 × 1024 RGBA outputs for both. The native edit entry
 validates the reference input in the HTTP handler, and its Vision tests
@@ -1332,11 +1352,12 @@ are inapplicable.
 ## Reproduction and gaps
 
 See the [commands](README.md) and [CLI and HTTP usage](../../../docs/usage/ming-image.md).
-The full-stack text gate still fails after layer 16 in the pinned ROCm run.
-Run native and mixed quantized formats under CPU, Auto, and strict Vulkan
-through both entry points, compare the exact stage ordering and numerical
-gates, and record actual backend counters and same-host performance. The
-reference 1024 × 1024 timings are in [performance.json](performance.json).
+The independent full-stack text gate still fails after layer 16 in the
+pinned ROCm run. On the Mac, native generation with independent conditioning
+exceeds the PNG and alpha gates, and the independently evaluated BF16 edit
+vision embedding exceeds the vision gate. See the component replays and
+router controls above. The 1024 × 1024 timings are in
+[performance.json](performance.json).
 
 For the same-GGUF comparison, the [reference command](README.md#compare-a-gguf-against-the-official-pipeline)
 reconstructs the official safetensors layout with upstream block decoding.

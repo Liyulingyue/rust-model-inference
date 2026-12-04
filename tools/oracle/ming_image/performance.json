@@ -1276,6 +1276,49 @@
       "decode_s": 47.987,
       "wall_s": 326.924,
       "cumulative_submissions": 5739
+    },
+    "host_threads_later_requests": 12,
+    "cpu_cli_edit": {
+      "conditioning_s": 79.42,
+      "denoise_s": 2072.634,
+      "decode_s": 30.163,
+      "wall_s": 2183.701,
+      "cumulative_submissions": 0,
+      "host_attention_calls": 34
+    },
+    "cpu_http_edit": {
+      "conditioning_s": 86.535,
+      "denoise_s": 2212.46,
+      "decode_s": 41.254,
+      "request_s": 2340.422,
+      "wall_s": 2341.624,
+      "cumulative_submissions": 0,
+      "host_attention_calls": 34
+    },
+    "cpu_http_generate": {
+      "conditioning_s": 41.271,
+      "denoise_s": 640.692,
+      "decode_s": 34.136,
+      "request_s": 716.266,
+      "wall_s": 717.823,
+      "cumulative_submissions": 0,
+      "host_attention_calls": 34
+    },
+    "vulkan_http_edit": {
+      "conditioning_s": 78.991,
+      "denoise_s": 235.67,
+      "decode_s": 26.794,
+      "request_s": 341.601,
+      "wall_s": 342.953,
+      "cumulative_submissions": 11531
+    },
+    "vulkan_http_generate": {
+      "conditioning_s": 32.747,
+      "denoise_s": 114.446,
+      "decode_s": 27.998,
+      "request_s": 175.327,
+      "wall_s": 176.957,
+      "cumulative_submissions": 5739
     }
   }
 }
