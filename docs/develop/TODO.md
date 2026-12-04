@@ -506,15 +506,15 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       （与 CLI 实际想要的 F16 相反）：**`Default` 的零值不成立时才真该用 `new()`**
       或干脆不给 `Default`。
 
-- [ ] **K-quant 的 CPU 侧 parity 模拟只覆盖 tiled shader，默认 row 与 cooperative 两条路径没有对照** —
+- [x] **K-quant 的 CPU 侧 parity 模拟只覆盖 tiled shader，默认 row 与 cooperative 两条路径没有对照** —
       `src/vulkan/kquant_parity.rs` 只对 `*_matmul_tiled_dp4a.comp` 两份 shader 做了 CPU 侧
       算术模拟；默认的 `q4_k_matmul.comp` / `q5_k_matmul.comp`（row）与 rows=1 decode 走的
       `*_cooperative.comp` **没有**任何 CPU 侧对照，而 CI 的 x86 runner 上没有 GPU。
       后果：这三条路径的位级一致性目前只靠 aarch64 真机 + Intel iGPU 的手工对拍保证，
       以后再改 shader 就没有回归网。
-      待做：把模拟矩阵扩到 Q4_K/Q5_K × {row, cooperative, tiled} × {NEON 模式, 可移植模式}，
-      全部逐位等于 `src/ops/quant/kquant_i32_first.rs` 的规范顺序；或者在 CI 里加一个软件
-      Vulkan runner 跑真机 shader。
+      已完成：模拟矩阵扩到 Q4_K/Q5_K × {row, cooperative, tiled}，全部逐位等于
+      `src/ops/quant/kquant_i32_first.rs` 的规范顺序，外加突变敏感性测试保证比较有牙齿
+      （`--features vulkan` 下 `cargo test --lib kquant_parity`）。
       详见 [TODO-082](#todo-082-k-quant-的-cpu-侧-parity-模拟只覆盖-tiled-shader默认-row-与-cooperative-两条路径没有对照)。
 
 ### K-quant multi-row tile（vec_dot_q4k_q8k_avx2 / vec_dot_q6k_q8k_avx2）
@@ -5731,6 +5731,23 @@ CPU 内核各自只有一种实现（标量 / NEON），没有「两个架构各
 
 
 ### TODO-082: K-quant 的 CPU 侧 parity 模拟只覆盖 tiled shader，默认 row 与 cooperative 两条路径没有对照
+
+**状态**（2026-12-04）：已完成——`src/vulkan/kquant_parity.rs` 现在转写了全部六份
+Q4_K/Q5_K shader（row / cooperative / tiled 各两份），`vulkan::kquant_parity::tests` 里
+Q4_K/Q5_K × {row, cooperative, tiled} 六个用例全部逐位等于 `src/ops/quant/kquant_i32_first.rs`
+的规范顺序；`the_simulations_are_sensitive_to_a_shuffled_order` 用五个刻意打乱（Q4_K：main
+先加、两项先相加；Q5_K：线性树、去 FMA、融合 correction——最后一个用 header 定死
+d/dmin 的数据集才能透过最终结果观测到）验证比较对顺序敏感，即验收里的「必须变红」。
+两条附注：
+
+- 待做第 1 条里的 `{NEON 模式, 可移植模式}` 维度在 #293 之后已经不存在：四份
+  Q4_K/Q5_K shader 都是单形态、无架构开关（shader 注释原话 "one form and no
+  architecture switch"）；剩下的模式分裂在 Q2_K/Q3_K/Q6_K 的 shader 里，那是 TODO-081
+  的地盘。待做第 2 条（CI 软件 Vulkan runner）未做，作为备选继续挂着。
+- Q4_K row/coop shader 把取负折进乘积（`(-q4_min * q8_scale) * minimum_dot` 再加），
+  CPU 规范顺序是减一个正项——**有限值上逐位相同**，只在 NaN 传播的符号位上分歧
+  （真实权重的 f16 scale 永远有限）；转写沿用 CPU 的减法形式（与 tiled 模拟的先例
+  一致），`q4_k_accumulate` 的文档里注明了这唯一的刻意分歧。
 
 **现状**（2026-12-02 review `#293` 时查证）：`src/vulkan/kquant_parity.rs` 只对两份
 tiled DP4A shader（`q4_k_matmul_tiled_dp4a.comp` / `q5_k_matmul_tiled_dp4a.comp`）
