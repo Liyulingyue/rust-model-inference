@@ -141,6 +141,14 @@ impl<'a> Linear<'a> {
         }
     }
 
+    pub(crate) fn weight_only_binding(&self) -> LinearBinding<'_, 'a> {
+        let mut binding = LinearBinding::weight_only(&self.weight);
+        if self.weight.ggml_type == GGMLType::F16 {
+            binding.mode = LinearMode::WeightOnly;
+        }
+        binding
+    }
+
     pub(crate) fn forward_group<const N: usize>(
         linears: [&Self; N],
         executor: &mut LinearExecutor<'_, 'a>,
@@ -1568,17 +1576,20 @@ fn conv3d_matches_cpu(
         .fold(0.0f32, |peak, value| peak.max(value.abs()))
         .max(1.0);
     let tolerance = 1.0e-4 * scale;
+    let samples = GPU_CONV_CHECK_SAMPLES.min(output_len);
     if std::env::var_os("RMI_GPU_VERIFY_TRACE").is_some() {
         eprintln!(
-            "[GPU-VERIFY] conv check 输出长度={output_len} 形状={output_shape:?} 采样={GPU_CONV_CHECK_SAMPLES} 容差={tolerance:.3e}"
+            "[GPU-VERIFY] conv check 输出长度={output_len} 形状={output_shape:?} 采样={samples} 容差={tolerance:.3e}"
         );
     }
     let reference = vec![0.0f32; output_len];
-    for sample in 0..GPU_CONV_CHECK_SAMPLES {
-        // The golden ratio spreads the samples over the whole output
-        // whatever its size is.
-        let index =
-            ((sample as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) % output_len as u64) as usize;
+    for sample in 0..samples {
+        // Small outputs can be checked exhaustively without revisiting elements.
+        let index = if samples == output_len {
+            sample
+        } else {
+            ((sample as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) % output_len as u64) as usize
+        };
         let value = conv3d_element(
             input,
             weight,
