@@ -10,7 +10,7 @@ use std::sync::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LinearMode {
     Prepared,
-    /// Decode packed weights while keeping the incoming activations in F32.
+    /// Decode stored weights while keeping the incoming activations in F32.
     WeightOnly,
     Forward,
     F16Strict,
@@ -124,12 +124,12 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
                 ));
             }
             if binding.mode == LinearMode::WeightOnly {
-                use crate::GGMLType::{Q4K, Q4_0, Q4_1, Q5K, Q6K, Q8_0};
-                if !matches!(w.ggml_type, Q8_0 | Q4_0 | Q4_1 | Q4K | Q5K | Q6K)
+                use crate::GGMLType::{F16, Q4K, Q4_0, Q4_1, Q5K, Q6K, Q8_0};
+                if !matches!(w.ggml_type, F16 | Q8_0 | Q4_0 | Q4_1 | Q4K | Q5K | Q6K)
                     || w.n_out > u32::MAX as usize
                 {
                     return Err(ComputeError::Unsupported(
-                        "unsupported packed weight-only projection".into(),
+                        "unsupported weight-only projection format".into(),
                     ));
                 }
             }
@@ -544,6 +544,7 @@ fn checked_elements(rows: usize, width: usize) -> Result<usize, ComputeError> {
 fn gpu_compatible(binding: LinearBinding<'_, '_>) -> Result<(), ComputeError> {
     use crate::GGMLType;
     if binding.weight.ggml_type == GGMLType::F16
+        && binding.mode != LinearMode::WeightOnly
         && crate::ops::f16_uses_neon_accumulators(binding.weight.n_in)
         && !binding.weight.n_in.is_multiple_of(32)
     {
@@ -1050,6 +1051,34 @@ mod tests {
             .iter()
             .zip(&expected)
             .any(|(a, b)| a.to_bits() != b.to_bits()));
+    }
+
+    #[test]
+    fn f16_weight_only_linear_preserves_wide_activations() {
+        let bytes: Vec<_> = [0.5, -0.25]
+            .into_iter()
+            .flat_map(|value| crate::ops::f32_to_f16(value).to_le_bytes())
+            .collect();
+        let weight = Weight::from_quantized(QuantizedTensor::F16(F16Weight {
+            bytes: &bytes,
+            n_in: 2,
+            n_out: 1,
+        }));
+        let mut executor = LinearExecutor::new(
+            ComputePolicy::Cpu,
+            vec![LinearBinding {
+                weight: &weight,
+                mode: LinearMode::WeightOnly,
+            }],
+            1,
+            pool(),
+        )
+        .unwrap();
+        let mut output = [f32::NAN];
+        executor
+            .run(executor.id(0).unwrap(), &[131_072.0, 4.0], 1, &mut output)
+            .unwrap();
+        assert!((output[0] - 65_535.0).abs() <= 1e-3, "{output:?}");
     }
 
     #[test]

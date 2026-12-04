@@ -39,6 +39,7 @@ use crate::core::tokenizer::BPETokenizer;
 use crate::format::ggufrs::ComponentRole;
 use crate::format::wav::encode_wav_pcm16_channels;
 use crate::models::audio8::streaming as audio8_streaming;
+use crate::models::diffusion::ming_image;
 use crate::models::qwen3::asr::model::{
     open_bundled_audio_source, AsrRuntime, TranscriptionOptions,
 };
@@ -47,7 +48,7 @@ use crate::models::qwen3::tts::speaker::{reference_wav_to_mel, Qwen3TtsSpeakerEn
 use crate::models::qwen3::tts::{predictor_top_k, Qwen3TtsTalker, TtsPrompt, TtsSession};
 use crate::models::qwen3::Qwen3Model;
 
-const USAGE: &str = "Usage: rust-model-server --model <path.gguf-or-ggufrs> [--mmproj ...] [--audio ...] [--image ...] [--tts] [--enhance (RE-USE safetensors; POST /v1/audio/enhancements)] [--embedding] [--host 0.0.0.0] [--port 8080] [--threads 4] [--compute cpu|auto|vulkan (default cpu); --gpu aliases auto] [--kv-cache f16|f32] [--prefill-batch-size N (default 64)] [--allow-remote-images] [--vae ... --text-encoder ... selects the AuK audio backend: /v1/audio/speech and /v1/audio/generations] [--model <dit.gguf> --text-encoder <text.gguf> --vae <vae.gguf> selects the image-generation backend (P-JiT, Z-Image, ERNIE-Image): POST /v1/images/generations] [--components <models root> with --model <Idol directory> selects the image-to-3D backend: POST /v1/3d/generations with {\"image\":\"object.png\",\"options\":{...}} returns a binary Gaussian PLY and an x-camera header]\nTHX-02: --model <thx02.gguf> [--decision-thinker thinker.gguf] [--max-context N] selects /v1/decide, /v1/decide/batch and applicable /v1/jev/* routes; generation options are unsupported";
+const USAGE: &str = "Usage: rust-model-server --model <path.gguf-or-ggufrs> [--mmproj ...] [--audio ...] [--image ...] [--tts] [--enhance (RE-USE safetensors; POST /v1/audio/enhancements)] [--embedding] [--host 0.0.0.0] [--port 8080] [--threads 4] [--compute cpu|auto|vulkan (default cpu); --gpu aliases auto] [--kv-cache f16|f32] [--prefill-batch-size N (default 64)] [--allow-remote-images] [--vae ... --text-encoder ... selects the AuK audio backend: /v1/audio/speech and /v1/audio/generations] [Ming Image Design checkpoint directory or GGUF serves /v1/images/generations and /v1/images/edits] [--model <dit.gguf> --text-encoder <text.gguf> --vae <vae.gguf> selects the image-generation backend (P-JiT, Z-Image, ERNIE-Image): POST /v1/images/generations] [--components <models root> with --model <Idol directory> selects the image-to-3D backend: POST /v1/3d/generations with {\"image\":\"object.png\",\"options\":{...}} returns a binary Gaussian PLY and an x-camera header]\nTHX-02: --model <thx02.gguf> [--decision-thinker thinker.gguf] [--max-context N] selects /v1/decide, /v1/decide/batch and applicable /v1/jev/* routes; generation options are unsupported";
 
 // =============================================================================
 // Backend types
@@ -88,6 +89,7 @@ fn hy_transcription_task<T: Send + 'static>(
 enum Backend {
     Text(TextBackend),
     Pjit(image_generation::PjitBackend),
+    MingImage(image_generation::MingBackend),
     Video(video_generation::VideoBackend),
     /// The text-to-image diffusion models: Z-Image, ERNIE-Image and Tessera. They
     /// share the image-generation route with P-JiT and differ only in the
@@ -143,6 +145,7 @@ impl Backend {
             Self::ArkTts(_) => "arktts",
             Self::Auk(_) => "auk",
             Self::Pjit(_) => "pjit",
+            Self::MingImage(_) => "ming-image",
             Self::Video(_) => "video-generation",
             Self::Diffusion(backend) => backend.label(),
             Self::Rerank(_) => "rerank",
@@ -2242,43 +2245,45 @@ pub fn run_server() {
             options.max_tokens = Some(128);
         }
     }
-    // The AuK DiT needs its own VAE GGUF, so the architecture of the
-    // `--model` file identifies the invocation. The diff-model validators
-    // (Z-Image and friends) want `--out` and would reject the AuK
-    // invocation, so they are skipped for it, exactly like the main binary
-    // does.
-    let auk_source = auk::probe_invocation(&options);
-    let source = crate::format::ggufrs::open_model_source(&options.model, ComponentRole::Llm).ok();
+    let ming_directory = ming_image::is_checkpoint_directory(&options.model);
+    let source = if ming_directory {
+        None
+    } else {
+        crate::format::ggufrs::open_model_source(&options.model, ComponentRole::Llm).ok()
+    };
     let image_arch = source.as_deref().map(crate::app::arch_of);
     let video_invocation = source
         .as_deref()
         .is_some_and(crate::models::diffusion::fastframes_l::matches_model);
     let diffusion_kind = source.as_deref().and_then(diffusion::DiffusionKind::detect);
-    drop(source);
-    if video_invocation {
-        if let Err(error) = crate::app::video_generation::options(&options, true) {
+    let ming_invocation = ming_directory || source.as_deref().is_some_and(ming_image::is_arch);
+    // AuK requires a separate VAE GGUF and its options skip the image validators.
+    let auk_invocation = options.vae.is_some() && source.as_deref().is_some_and(auk::matches_auk);
+    let ming_defaults = if ming_invocation {
+        Some(
+            crate::app::diffusion::ming_image_options(&options, true).unwrap_or_else(|error| {
+                eprintln!("{error}");
+                std::process::exit(2);
+            }),
+        )
+    } else {
+        let validation = if video_invocation {
+            crate::app::video_generation::options(&options, true).map(|_| ())
+        } else if image_arch.as_deref() == Some("pjit") {
+            crate::app::diffusion::pjit_options(&options).map(|_| ())
+        } else if let Some(kind) = diffusion_kind {
+            diffusion::validate_server_options(kind, &options)
+        } else if auk_invocation {
+            auk::validate_server_options(&options)
+        } else {
+            validate_cli_options(&options)
+        };
+        if let Err(error) = validation {
             eprintln!("{error}");
             std::process::exit(2);
         }
-    } else if image_arch.as_deref() == Some("pjit") {
-        if let Err(error) = crate::app::diffusion::pjit_options(&options) {
-            eprintln!("{error}");
-            std::process::exit(2);
-        }
-    } else if let Some(kind) = diffusion_kind {
-        if let Err(error) = diffusion::validate_server_options(kind, &options) {
-            eprintln!("{error}");
-            std::process::exit(2);
-        }
-    } else if auk_source.is_some() {
-        if let Err(error) = auk::validate_server_options(&options) {
-            eprintln!("{error}");
-            std::process::exit(2);
-        }
-    } else if let Err(error) = validate_cli_options(&options) {
-        eprintln!("{error}");
-        std::process::exit(2);
-    }
+        None
+    };
     if !options.tts
         && options.audio.is_none()
         && !options.embedding
@@ -2301,19 +2306,29 @@ pub fn run_server() {
         options.threads,
         available,
     ));
-    let backend = match build_backend(&options, auk_source) {
+    let backend = if let Some(defaults) = ming_defaults {
+        image_generation::build_ming(&options, source, defaults)
+            .map(|model| Arc::new(Backend::MingImage(model)))
+    } else {
+        let auk_source = source.filter(|_| auk_invocation).map(Arc::from);
+        build_backend(&options, auk_source)
+    };
+    let backend = match backend {
         Ok(value) => value,
         Err(error) => {
             eprintln!("Failed to build model backend: {error}");
             std::process::exit(1);
         }
     };
-    let model_name = options
-        .model
-        .file_stem()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_string();
+    let model_name = if matches!(backend.as_ref(), Backend::MingImage(_)) && options.model.is_dir()
+    {
+        options.model.file_name()
+    } else {
+        options.model.file_stem()
+    }
+    .unwrap_or_default()
+    .to_string_lossy()
+    .into_owned();
 
     let mode_label = backend.label();
     eprintln!(
@@ -2353,6 +2368,16 @@ pub fn run_server() {
             "/v1/videos/generations",
             post(video_generation::generate).layer(DefaultBodyLimit::max(256 * 1024)),
         ),
+        Backend::MingImage(_) => router
+            .route(
+                // A base64 latent at the 2048-level bucket can exceed 5 MiB.
+                "/v1/images/generations",
+                post(image_generation::generate).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
+            )
+            .route(
+                "/v1/images/edits",
+                post(image_generation::edit).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+            ),
         Backend::Pjit(_) | Backend::Diffusion(_) => {
             router.route("/v1/images/generations", post(image_generation::generate))
         }

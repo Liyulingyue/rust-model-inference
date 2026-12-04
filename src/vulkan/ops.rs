@@ -879,7 +879,7 @@ pub(crate) enum GpuMatmulMode {
     RoundedInputF32,
     /// Round BF16 activations; F32 products use a compensated wide sum.
     RoundedBf16,
-    /// Keep F32 activations and decode packed GGUF weights inside the matmul.
+    /// Keep F32 activations and decode GGUF weights inside the matmul.
     WeightOnly,
     /// Match dot_f16_f16_bytes / dot_bf16_f32 reduction.
     Dot,
@@ -910,7 +910,8 @@ impl GpuMatmulSpec {
         match (self.format, self.mode) {
             (_, GpuMatmulMode::Prepared)
             | (
-                GpuWeightFormat::Q8_0
+                GpuWeightFormat::F16
+                | GpuWeightFormat::Q8_0
                 | GpuWeightFormat::Q4_0
                 | GpuWeightFormat::Q4_1
                 | GpuWeightFormat::Q4_K
@@ -938,7 +939,11 @@ impl GpuMatmulSpec {
     }
 
     pub(crate) fn uses_tiled_f16(self) -> bool {
-        self.format == GpuWeightFormat::F16 && self.mode != GpuMatmulMode::Dot
+        self.format == GpuWeightFormat::F16
+            && matches!(
+                self.mode,
+                GpuMatmulMode::Prepared | GpuMatmulMode::RoundedInputF32
+            )
     }
 }
 
@@ -3743,6 +3748,41 @@ impl AttentionRuntime {
         self.forward_windowed(q, k, v, output, spec, 0, 0)
     }
 
+    /// Submit noncausal queries in arena-sized tiles that share one K/V upload.
+    pub(crate) fn forward_noncausal_tiled(
+        &mut self,
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        output: &mut [f32],
+        spec: crate::ops::nn::AttentionSpec,
+    ) -> Result<(), VulkanError> {
+        let query_len = product(
+            "attention Q",
+            &[spec.query_tokens, spec.query_heads, spec.head_dim],
+        )?;
+        if spec.causal || query_len == 0 || q.len() != query_len || output.len() != query_len {
+            return Err(VulkanError::UnsupportedShape(
+                "invalid tiled noncausal attention geometry".into(),
+            ));
+        }
+        let row_width = query_len / spec.query_tokens;
+        let tile = self.capacity.0 / row_width * row_width;
+        if tile == 0 {
+            return Err(VulkanError::UnsupportedShape(
+                "the query arena cannot hold an attention row".into(),
+            ));
+        }
+        for (index, (query, target)) in q.chunks(tile).zip(output.chunks_mut(tile)).enumerate() {
+            let spec = crate::ops::nn::AttentionSpec {
+                query_tokens: query.len() / row_width,
+                ..spec
+            };
+            self.forward_tile(query, k, v, target, spec, (0, 0), index == 0)?;
+        }
+        Ok(())
+    }
+
     /// Full attention when `window == 0`. Otherwise query `p` only sees keys in
     /// the same `window x window` block of a `grid`-wide patch grid, which is
     /// the block-diagonal mask the vit_merger applies after its window-major
@@ -3756,6 +3796,19 @@ impl AttentionRuntime {
         spec: crate::ops::nn::AttentionSpec,
         window: u32,
         grid: u32,
+    ) -> Result<(), VulkanError> {
+        self.forward_tile(q, k, v, output, spec, (window, grid), true)
+    }
+
+    fn forward_tile(
+        &mut self,
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        output: &mut [f32],
+        spec: crate::ops::nn::AttentionSpec,
+        (window, grid): (u32, u32),
+        upload_kv: bool,
     ) -> Result<(), VulkanError> {
         let q_len = product(
             "attention Q",
@@ -3778,8 +3831,10 @@ impl AttentionRuntime {
         }
         let commands = TokenCommands::begin(self.ops.context)?;
         self.ops.write_f32(self.q, q)?;
-        self.ops.write_f32(self.k, k)?;
-        self.ops.write_f32(self.v, v)?;
+        if upload_kv {
+            self.ops.write_f32(self.k, k)?;
+            self.ops.write_f32(self.v, v)?;
+        }
         self.ops.record_online_attention(
             &commands,
             self.q,
@@ -8760,7 +8815,7 @@ fn matmul_rows_push(
     }
     // BF16 dot streams occupy 4/8 lanes; use the rest for independent outputs.
     let output_groups = if weight_only {
-        // The six native GGUF layouts have distinct block sizes. The shader
+        // The supported GGUF layouts have distinct block sizes. The shader
         // uses that size both to address the block and to select its decoder.
         push[1] = block_bytes as u32;
         max_output_rows
@@ -14138,6 +14193,31 @@ mod tests {
 
     #[test]
     #[ignore = "requires Vulkan; also run on Lavapipe in CI"]
+    fn batched_linear_device_review_f16_weight_only_preserves_wide_activations() {
+        use super::{BatchedLinearRuntime, GpuMatmulMode::WeightOnly, GpuWeightFormat::F16};
+        let context = Box::leak(Box::new(super::VulkanContext::new().unwrap()));
+        let mut runtime = BatchedLinearRuntime::new(context, 5, 2, 1, 3).unwrap();
+        let weight = [0.5, -0.25]
+            .into_iter()
+            .flat_map(|value| crate::ops::f32_to_f16(value).to_le_bytes())
+            .collect::<Vec<_>>();
+        let mut output = [f32::NAN; 5];
+        runtime
+            .matmul_rows_group(
+                &[(&weight, F16.with_mode(WeightOnly), 2, 1)],
+                &[131_072.0, 4.0].repeat(5),
+                5,
+                &mut [&mut output],
+            )
+            .unwrap();
+        assert!(
+            output.iter().all(|value| (value - 65_535.0).abs() <= 1e-3),
+            "{output:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan; also run on Lavapipe in CI"]
     fn batched_linear_device_review_f32_group_keeps_single_projection_semantics() {
         use super::{BatchedLinearRuntime, GpuWeightFormat::F32};
         let context = Box::leak(Box::new(super::VulkanContext::new().unwrap()));
@@ -14789,7 +14869,7 @@ mod tests {
         let context = Box::leak(Box::new(VulkanContext::new().unwrap()));
         // Five tokens exercise the four-row tile and its one-row tail.
         let (tokens, width) = (5, 768);
-        let input: Vec<_> = (0..tokens * width)
+        let inputs: Vec<_> = (0..tokens * width)
             .map(|i| ((i * 37 % 149) as f32 - 73.0) / 113.0)
             .collect();
         for dtype in [
@@ -14799,7 +14879,12 @@ mod tests {
             crate::GGMLType::Q4K,
             crate::GGMLType::Q5K,
             crate::GGMLType::Q6K,
+            crate::GGMLType::F16,
         ] {
+            let mut input = inputs.clone();
+            if dtype == crate::GGMLType::F16 {
+                input[width - 1] = 131_072.0;
+            }
             let format = GpuWeightFormat::from_ggml_type(dtype).unwrap();
             let spec = format.with_mode(GpuMatmulMode::WeightOnly);
             let widths = [3, 7];

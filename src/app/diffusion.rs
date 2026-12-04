@@ -1432,10 +1432,16 @@ pub fn read_f32_file(path: &Path) -> Result<Vec<f32>, String> {
     }
     let bytes = std::fs::read(&resolved)
         .map_err(|error| format!("Read {}: {error}", resolved.display()))?;
+    decode_f32_bytes(&bytes, resolved.display())
+}
+
+pub(crate) fn decode_f32_bytes(
+    bytes: &[u8],
+    label: impl std::fmt::Display,
+) -> Result<Vec<f32>, String> {
     if bytes.len() % 4 != 0 {
         return Err(format!(
-            "{} must hold whole f32 values ({} bytes)",
-            resolved.display(),
+            "{label} must hold whole f32 values ({} bytes)",
             bytes.len()
         ));
     }
@@ -1446,7 +1452,7 @@ pub fn read_f32_file(path: &Path) -> Result<Vec<f32>, String> {
     if values.iter().all(|value| value.is_finite()) {
         Ok(values)
     } else {
-        Err(format!("{} contains NaN or infinity", resolved.display()))
+        Err(format!("{label} contains NaN or infinity"))
     }
 }
 
@@ -2212,4 +2218,113 @@ mod pjit_tests {
         let options = pjit_options(&crate::app::parse_cli_options(&args).unwrap()).unwrap();
         assert_eq!((options.width, options.height, options.steps), (33, 35, 7));
     }
+}
+
+pub(crate) fn ming_image_options(
+    options: &crate::app::CliOptions,
+    server: bool,
+) -> Result<crate::models::diffusion::ming_image::Options, String> {
+    use crate::models::diffusion::ming_image::Options;
+    // main dispatches Ming checkpoint directories before shared task validation.
+    // Keep this allowlist in sync when the CLI adds flags or tasks.
+    for flag in &options.supplied_flags {
+        match flag.as_str() {
+            "--model" | "--width" | "--height" | "--resolution" | "--size" | "--steps"
+            | "--seed" | "--cfg" | "--cfg-scale" | "--threads" | "--compute" | "--gpu" => {}
+            "--serve" if server => {}
+            "--prompt" | "--out" | "--overwrite" | "--noise" | "--image" if !server => {}
+            _ => {
+                return Err(format!(
+                    "Ming Image does not support {flag} {}",
+                    if server {
+                        "at server startup"
+                    } else {
+                        "in the CLI"
+                    }
+                ))
+            }
+        }
+    }
+    if options.cfg.is_some() && options.cfg_scale.is_some() {
+        return Err("Choose one of --cfg and --cfg-scale".into());
+    }
+    if options.seed.is_some_and(|value| value < 0) {
+        return Err("Ming Image --seed must be nonnegative".into());
+    }
+    if options.image.is_some()
+        && [options.resolution, options.width, options.height]
+            .iter()
+            .any(Option::is_some)
+    {
+        return Err(
+            "Ming Image edits choose the official 1024-level bucket from the reference image"
+                .into(),
+        );
+    }
+    let mut defaults = Options::default();
+    if server {
+        defaults.width = 1024;
+        defaults.height = 1024;
+    }
+    let mut result = Options {
+        steps: options.steps.unwrap_or(defaults.steps),
+        cfg: options.cfg.or(options.cfg_scale).unwrap_or(defaults.cfg),
+        seed: options.seed.map_or(defaults.seed, |value| value as u64),
+        ..defaults
+    };
+    match (options.resolution, options.width, options.height) {
+        (Some(side), None, None) => result = result.with_resolution(side)?,
+        (None, Some(width), Some(height)) => {
+            result.width = width;
+            result.height = height;
+        }
+        (None, None, None) => {}
+        _ => return Err("Supply --width and --height together, or use --resolution".into()),
+    }
+    result.validate_generation()?;
+    Ok(result)
+}
+
+pub fn run_ming_image_cli(
+    options: &crate::app::CliOptions,
+    source: Option<Box<dyn TensorSource>>,
+    threads: usize,
+) -> Result<(), String> {
+    use crate::models::diffusion::ming_image::{validate_prompt, Pipeline};
+    let settings = ming_image_options(options, false)?;
+    let prompt = options
+        .prompt
+        .as_deref()
+        .ok_or("Ming Image requires --prompt")?;
+    validate_prompt(prompt)?;
+    options.validate_compute_mode()?;
+    let _scope = options.compute_policy().configure_cli()?;
+    let out = options.out.as_deref().ok_or("Ming Image requires --out")?;
+    if out.exists() && !options.overwrite {
+        return Err(format!("Output already exists: {}", out.display()));
+    }
+    let reference = options
+        .image
+        .as_deref()
+        .map(crate::app::media::decode_image)
+        .transpose()?;
+    if let Some(image) = &reference {
+        settings.validate_edit(image.width(), image.height())?;
+    }
+    let noise = options.noise.as_deref().map(read_f32_file).transpose()?;
+    crate::app::init_rayon_global_pool(threads);
+    let pipeline = Pipeline::open_with_source(&options.model, source, threads)?;
+    let image = pipeline
+        .generate(
+            prompt,
+            settings,
+            reference.as_ref(),
+            noise.as_deref(),
+            options.compute_policy(),
+        )
+        .map_err(|error| error.to_string())?;
+    let png = encode_image_png(&image::DynamicImage::ImageRgba8(image))?;
+    write_output_atomically(out, &png, options.overwrite)?;
+    println!("Ming Image saved to {}", out.display());
+    Ok(())
 }
