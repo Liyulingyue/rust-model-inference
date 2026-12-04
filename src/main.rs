@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use rust_model_inference::app;
 use rust_model_inference::format::ggufrs::ComponentRole;
+use rust_model_inference::models::diffusion::ming_image;
 use rust_model_inference::models::diffusion::qwen_image_2_1::matches_signature;
 use rust_model_inference::models::qwen3::embedding::print_embedding;
 use rust_model_inference::open_model_source;
@@ -124,13 +125,13 @@ fn main() {
             std::process::exit(2);
         }
     }
-    if rust_model_inference::models::diffusion::ming_image::is_checkpoint_directory(&options.model)
-    {
+    if ming_image::is_checkpoint_directory(&options.model) {
         let available = std::thread::available_parallelism()
             .map(usize::from)
             .unwrap_or(1);
         app::run_or_exit(app::run_ming_image_cli(
             &options,
+            None,
             app::resolve_thread_count(options.threads, available),
         ));
         return;
@@ -178,9 +179,8 @@ fn main() {
         return;
     }
     if let Ok(source) = open_model_source(&options.model, ComponentRole::Llm) {
-        if rust_model_inference::models::diffusion::ming_image::is_arch(source.as_ref()) {
-            drop(source);
-            app::run_or_exit(app::run_ming_image_cli(&options, n_threads));
+        if ming_image::is_arch(source.as_ref()) {
+            app::run_or_exit(app::run_ming_image_cli(&options, Some(source), n_threads));
             return;
         }
         if rust_model_inference::models::tessera::matches(source.as_ref()) {

@@ -57,8 +57,13 @@ impl TensorSource for Component {
 }
 
 impl Sources {
-    pub(super) fn open(path: &Path) -> Result<(Self, Tokenizer), String> {
-        let ([mllm, connector, mlp, transformer, vae], tokenizer) = if path.is_dir() {
+    pub(super) fn open(
+        path: &Path,
+        source: Option<Box<dyn TensorSource>>,
+    ) -> Result<(Self, Tokenizer), String> {
+        let ([mllm, connector, mlp, transformer, vae], tokenizer) = if source.is_none()
+            && path.is_dir()
+        {
             validate_configs(path)?;
             let tokenizer = fs::read(path.join("mllm/tokenizer.json"))
                 .map_err(|e| format!("Read Ming Image mllm/tokenizer.json: {e}"))?;
@@ -77,7 +82,10 @@ impl Sources {
             ];
             (components, tokenizer)
         } else {
-            let source = open_model_source(path, ComponentRole::Llm).map_err(|e| e.to_string())?;
+            let source = match source {
+                Some(source) => source,
+                None => open_model_source(path, ComponentRole::Llm).map_err(|e| e.to_string())?,
+            };
             if !is_arch(source.as_ref())
                 || source
                     .metadata("ming_image.contract")
@@ -350,7 +358,8 @@ mod tests {
                 },
             ],
         );
-        let (sources, _) = Sources::open(&path).unwrap();
+        let source = open_model_source(&path, ComponentRole::Llm).unwrap();
+        let (sources, _) = Sources::open(&path.with_extension("missing"), Some(source)).unwrap();
         let norm = "model.norm.weight";
         assert_eq!(
             sources.connector.tensor_info(norm).unwrap().ggml_type,

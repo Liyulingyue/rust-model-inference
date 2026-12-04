@@ -11,6 +11,7 @@ mod vision;
 
 use crate::compute::ComputePolicy;
 use crate::core::rng::TorchMt19937;
+use crate::core::tensor::TensorSource;
 use crate::core::thread_pool::ComputePool;
 use crate::models::diffusion::common::require_finite;
 use crate::ops::bf16_round_inplace;
@@ -66,13 +67,24 @@ impl Options {
         if resolution == 0 {
             return Err("Ming Image resolution must be positive".into());
         }
-        self.width = square_bucket(resolution);
-        self.height = self.width;
+        self.width = resolution;
+        self.height = resolution;
         Ok(self)
     }
 
     pub fn validate_edit(&self, width: u32, height: u32) -> Result<(), String> {
         self.edit_shape(width, height).map(|_| ())
+    }
+
+    pub(crate) fn noise_len(&self, reference: Option<&DynamicImage>) -> Result<usize, String> {
+        Ok(self.render_shape(reference)?.noise_len())
+    }
+
+    fn render_shape(&self, reference: Option<&DynamicImage>) -> Result<RenderShape, String> {
+        match reference {
+            Some(image) => self.edit_shape(image.width(), image.height()),
+            None => self.generation_shape(),
+        }
     }
 
     fn edit_shape(&self, width: u32, height: u32) -> Result<RenderShape, String> {
@@ -150,6 +162,17 @@ struct RenderShape {
     output: [usize; 2],
 }
 
+impl RenderShape {
+    fn latent_shape(&self) -> [usize; 2] {
+        self.internal.map(|side| side / VAE_SCALE)
+    }
+
+    fn noise_len(&self) -> usize {
+        let [height, width] = self.latent_shape();
+        LATENT_CHANNELS * height * width
+    }
+}
+
 fn square_bucket(side: usize) -> usize {
     if side <= 1536 {
         1024
@@ -219,7 +242,15 @@ struct Condition {
 
 impl Pipeline {
     pub fn open(path: &Path, threads: usize) -> Result<Self, String> {
-        let (sources, tokenizer) = Sources::open(path)?;
+        Self::open_with_source(path, None, threads)
+    }
+
+    pub(crate) fn open_with_source(
+        path: &Path,
+        source: Option<Box<dyn TensorSource>>,
+        threads: usize,
+    ) -> Result<Self, String> {
+        let (sources, tokenizer) = Sources::open(path, source)?;
         // The bindings borrow the mapped weights and the one-time BF16 copies.
         let models = yoke::Yoke::try_attach_to_cart(Box::new(sources), |sources| {
             Ok::<_, String>(Models {
@@ -250,11 +281,9 @@ impl Pipeline {
         policy: ComputePolicy,
     ) -> Result<RgbaImage, GenerateError> {
         validate_prompt(prompt).map_err(GenerateError::InvalidInput)?;
-        let geometry = match reference {
-            Some(image) => options.edit_shape(image.width(), image.height()),
-            None => options.generation_shape(),
-        }
-        .map_err(GenerateError::InvalidInput)?;
+        let geometry = options
+            .render_shape(reference)
+            .map_err(GenerateError::InvalidInput)?;
         let reference = reference
             .map(|image| vision::ReferenceResize::new(image).map(|resize| (image, resize)))
             .transpose()
@@ -270,10 +299,10 @@ impl Pipeline {
             policy.context().map_err(|e| e.to_string())?;
         }
         let [height, width] = geometry.internal;
-        let latent_shape = [height / VAE_SCALE, width / VAE_SCALE];
+        let latent_shape = geometry.latent_shape();
         let [lh, lw] = latent_shape;
 
-        let mut latent = vec![0.0; LATENT_CHANNELS * lh * lw];
+        let mut latent = vec![0.0; geometry.noise_len()];
         if let Some(noise) = noise {
             if noise.len() != latent.len() {
                 return Err(GenerateError::InvalidInput(format!(

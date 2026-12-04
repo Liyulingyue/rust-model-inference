@@ -38,6 +38,7 @@ use crate::core::tokenizer::BPETokenizer;
 use crate::format::ggufrs::ComponentRole;
 use crate::format::wav::encode_wav_pcm16_channels;
 use crate::models::audio8::streaming as audio8_streaming;
+use crate::models::diffusion::ming_image;
 use crate::models::qwen3::asr::model::{
     open_bundled_audio_source, AsrRuntime, TranscriptionOptions,
 };
@@ -1185,11 +1186,6 @@ fn build_backend(
     options: &CliOptions,
     auk_source: Option<Arc<dyn TensorSource>>,
 ) -> Result<Arc<Backend>, String> {
-    if crate::app::diffusion::is_ming_image(&options.model) {
-        return Ok(Arc::new(Backend::MingImage(image_generation::build_ming(
-            options,
-        )?)));
-    }
     if crate::app::geometry::selected(options) {
         return Ok(Arc::new(Backend::Idol(IdolBackend {
             model: Arc::new(crate::app::geometry::load(options)?),
@@ -2239,52 +2235,45 @@ pub fn run_server() {
             options.max_tokens = Some(128);
         }
     }
-    // The AuK DiT needs its own VAE GGUF, so the architecture of the
-    // `--model` file identifies the invocation. The diff-model validators
-    // (Z-Image and friends) want `--out` and would reject the AuK
-    // invocation, so they are skipped for it, exactly like the main binary
-    // does.
-    let auk_source = auk::probe_invocation(&options);
-    let source = crate::format::ggufrs::open_model_source(&options.model, ComponentRole::Llm).ok();
+    let ming_directory = ming_image::is_checkpoint_directory(&options.model);
+    let source = if ming_directory {
+        None
+    } else {
+        crate::format::ggufrs::open_model_source(&options.model, ComponentRole::Llm).ok()
+    };
     let image_arch = source.as_deref().map(crate::app::arch_of);
     let video_invocation = source
         .as_deref()
         .is_some_and(crate::models::diffusion::fastframes_l::matches_model);
     let diffusion_kind = source.as_deref().and_then(diffusion::DiffusionKind::detect);
-    let ming_invocation = source
-        .as_deref()
-        .is_some_and(crate::models::diffusion::ming_image::is_arch)
-        || crate::models::diffusion::ming_image::is_checkpoint_directory(&options.model);
-    drop(source);
-    if ming_invocation {
-        if let Err(error) = crate::app::diffusion::ming_image_options(&options, true) {
+    let ming_invocation = ming_directory || source.as_deref().is_some_and(ming_image::is_arch);
+    // AuK requires a separate VAE GGUF and its options skip the image validators.
+    let auk_invocation = options.vae.is_some() && source.as_deref().is_some_and(auk::matches_auk);
+    let ming_defaults = if ming_invocation {
+        Some(
+            crate::app::diffusion::ming_image_options(&options, true).unwrap_or_else(|error| {
+                eprintln!("{error}");
+                std::process::exit(2);
+            }),
+        )
+    } else {
+        let validation = if video_invocation {
+            crate::app::video_generation::options(&options, true).map(|_| ())
+        } else if image_arch.as_deref() == Some("pjit") {
+            crate::app::diffusion::pjit_options(&options).map(|_| ())
+        } else if let Some(kind) = diffusion_kind {
+            diffusion::validate_server_options(kind, &options)
+        } else if auk_invocation {
+            auk::validate_server_options(&options)
+        } else {
+            validate_cli_options(&options)
+        };
+        if let Err(error) = validation {
             eprintln!("{error}");
             std::process::exit(2);
         }
-    } else if video_invocation {
-        if let Err(error) = crate::app::video_generation::options(&options, true) {
-            eprintln!("{error}");
-            std::process::exit(2);
-        }
-    } else if image_arch.as_deref() == Some("pjit") {
-        if let Err(error) = crate::app::diffusion::pjit_options(&options) {
-            eprintln!("{error}");
-            std::process::exit(2);
-        }
-    } else if let Some(kind) = diffusion_kind {
-        if let Err(error) = diffusion::validate_server_options(kind, &options) {
-            eprintln!("{error}");
-            std::process::exit(2);
-        }
-    } else if auk_source.is_some() {
-        if let Err(error) = auk::validate_server_options(&options) {
-            eprintln!("{error}");
-            std::process::exit(2);
-        }
-    } else if let Err(error) = validate_cli_options(&options) {
-        eprintln!("{error}");
-        std::process::exit(2);
-    }
+        None
+    };
     if !options.tts
         && options.audio.is_none()
         && !options.embedding
@@ -2307,7 +2296,14 @@ pub fn run_server() {
         options.threads,
         available,
     ));
-    let backend = match build_backend(&options, auk_source) {
+    let backend = if let Some(defaults) = ming_defaults {
+        image_generation::build_ming(&options, source, defaults)
+            .map(|model| Arc::new(Backend::MingImage(model)))
+    } else {
+        let auk_source = source.filter(|_| auk_invocation).map(Arc::from);
+        build_backend(&options, auk_source)
+    };
+    let backend = match backend {
         Ok(value) => value,
         Err(error) => {
             eprintln!("Failed to build model backend: {error}");
@@ -2363,7 +2359,11 @@ pub fn run_server() {
             post(video_generation::generate).layer(DefaultBodyLimit::max(256 * 1024)),
         ),
         Backend::MingImage(_) => router
-            .route("/v1/images/generations", post(image_generation::generate))
+            .route(
+                // A base64 latent at the 2048-level bucket can exceed 5 MiB.
+                "/v1/images/generations",
+                post(image_generation::generate).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
+            )
             .route(
                 "/v1/images/edits",
                 post(image_generation::edit).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),

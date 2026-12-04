@@ -1432,10 +1432,16 @@ pub fn read_f32_file(path: &Path) -> Result<Vec<f32>, String> {
     }
     let bytes = std::fs::read(&resolved)
         .map_err(|error| format!("Read {}: {error}", resolved.display()))?;
+    decode_f32_bytes(&bytes, resolved.display())
+}
+
+pub(crate) fn decode_f32_bytes(
+    bytes: &[u8],
+    label: impl std::fmt::Display,
+) -> Result<Vec<f32>, String> {
     if bytes.len() % 4 != 0 {
         return Err(format!(
-            "{} must hold whole f32 values ({} bytes)",
-            resolved.display(),
+            "{label} must hold whole f32 values ({} bytes)",
             bytes.len()
         ));
     }
@@ -1446,7 +1452,7 @@ pub fn read_f32_file(path: &Path) -> Result<Vec<f32>, String> {
     if values.iter().all(|value| value.is_finite()) {
         Ok(values)
     } else {
-        Err(format!("{} contains NaN or infinity", resolved.display()))
+        Err(format!("{label} contains NaN or infinity"))
     }
 }
 
@@ -2214,14 +2220,6 @@ mod pjit_tests {
     }
 }
 
-pub(crate) fn is_ming_image(path: &Path) -> bool {
-    use crate::models::diffusion::ming_image::{is_arch, is_checkpoint_directory};
-    is_checkpoint_directory(path)
-        || (path.is_file()
-            && open_model_source(path, ComponentRole::Llm)
-                .is_ok_and(|source| is_arch(source.as_ref())))
-}
-
 pub(crate) fn ming_image_options(
     options: &crate::app::CliOptions,
     server: bool,
@@ -2263,7 +2261,11 @@ pub(crate) fn ming_image_options(
                 .into(),
         );
     }
-    let defaults = Options::default();
+    let mut defaults = Options::default();
+    if server {
+        defaults.width = 1024;
+        defaults.height = 1024;
+    }
     let mut result = Options {
         steps: options.steps.unwrap_or(defaults.steps),
         cfg: options.cfg.or(options.cfg_scale).unwrap_or(defaults.cfg),
@@ -2283,7 +2285,11 @@ pub(crate) fn ming_image_options(
     Ok(result)
 }
 
-pub fn run_ming_image_cli(options: &crate::app::CliOptions, threads: usize) -> Result<(), String> {
+pub fn run_ming_image_cli(
+    options: &crate::app::CliOptions,
+    source: Option<Box<dyn TensorSource>>,
+    threads: usize,
+) -> Result<(), String> {
     use crate::models::diffusion::ming_image::{validate_prompt, Pipeline};
     let settings = ming_image_options(options, false)?;
     let prompt = options
@@ -2307,7 +2313,7 @@ pub fn run_ming_image_cli(options: &crate::app::CliOptions, threads: usize) -> R
     }
     let noise = options.noise.as_deref().map(read_f32_file).transpose()?;
     crate::app::init_rayon_global_pool(threads);
-    let pipeline = Pipeline::open(&options.model, threads)?;
+    let pipeline = Pipeline::open_with_source(&options.model, source, threads)?;
     let image = pipeline
         .generate(
             prompt,

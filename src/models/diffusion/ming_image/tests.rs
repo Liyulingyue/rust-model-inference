@@ -54,6 +54,20 @@ fn aspect_buckets_match_the_design_profile() {
 }
 
 #[test]
+fn noise_uses_the_internal_bucket_in_both_modes() {
+    let options = Options::default().with_resolution(1280).unwrap();
+    assert_eq!(options.generation_shape().unwrap().output, [1280, 1280]);
+    assert_eq!(options.noise_len(None).unwrap(), 16 * 128 * 128);
+
+    let reference = DynamicImage::new_rgba8(160, 90);
+    assert_eq!(Options::default().noise_len(None).unwrap(), 16 * 256 * 256);
+    assert_eq!(
+        Options::default().noise_len(Some(&reference)).unwrap(),
+        16 * 90 * 160
+    );
+}
+
+#[test]
 fn scheduler_matches_pinned_diffusers() {
     // inclusionAI/Ming-Image d5615110 sets sigma_min = 0 before calling
     // retrieve_timesteps. The fixtures include the zero appended by Diffusers 0.36.0.
@@ -138,7 +152,7 @@ fn same_input_dit_and_vae_match_the_f32_oracle() {
         panic!("expected an official CHW noise trace, got {shape:?}");
     };
 
-    let (sources, _) = Sources::open(&model).unwrap();
+    let (sources, _) = Sources::open(&model, None).unwrap();
     let pool = Arc::new(ComputePool::new(
         std::env::var("RMI_MING_THREADS")
             .ok()

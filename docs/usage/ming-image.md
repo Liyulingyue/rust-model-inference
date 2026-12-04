@@ -24,11 +24,14 @@ target/release-fast/rust-model-inference \
 ```
 
 Generation defaults to 2048 × 2048, 12 steps, CFG 1 and seed 42. Pass both
-`--width` and `--height` for a requested output size. `--resolution` picks a
-square working size of 1024 or 2048. An edit uses the 1024-level bucket closest
-to the reference aspect ratio and rounds normalized reference pixels to
-BF16 before VAE encoding. `--cfg` above 1 applies zero-conditioned
-guidance, as in the official pipeline.
+`--width` and `--height` for an exact rectangular size or `--resolution N`
+for an exact N × N output. The model still samples in a 1024- or 2048-level
+bucket before resizing. An edit uses the 1024-level bucket closest to the
+reference aspect ratio and rounds normalized reference pixels to BF16 before
+VAE encoding. `--cfg` above 1 applies zero-conditioned guidance, as in the
+official pipeline. `--noise FILE` supplies raw little-endian F32 values in
+channel-first order with shape `[16, bucket_height/8, bucket_width/8]` and
+takes precedence over the seed.
 
 With `--steps N` for `N > 1`, the first `N - 1` scheduler pairs update
 the latent. The final pair is `0 → 0`, and Ming still runs its denoiser
@@ -51,10 +54,16 @@ curl -fsS http://127.0.0.1:8080/v1/images/generations \
   --data '{"prompt":"A paper fox with a WELCOME sign","size":"1280x720","seed":42}'
 ```
 
-`POST /v1/images/edits` takes JSON with `prompt` and one `image` as base64
-or an image data URI. Both routes return one PNG in `data[0].b64_json`.
-The edits route derives size from the reference image. Request seed, steps,
-and guidance are optional on both routes.
+`POST /v1/images/generations` defaults to 1024 × 1024. Set the server default
+with `--resolution N` or `--width N --height N`, or override it per request
+with `size` or a `width` and `height` pair.
+
+`POST /v1/images/edits` takes JSON with `prompt` and one PNG or JPEG `image`
+as base64 or an image data URI. The edit derives its size from the reference
+image. Both routes return one PNG in `data[0].b64_json` and take optional
+`seed`, `steps`, and `guidance`. To supply the same explicit noise as the
+CLI, put the file's raw bytes in the `noise` field as standard base64.
+The generation and edit JSON body limits are 8 MiB and 16 MiB, respectively.
 Unknown JSON fields, invalid prompt token layouts, and unsupported reference
 geometry return HTTP 400.
 

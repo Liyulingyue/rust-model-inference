@@ -1,8 +1,12 @@
 //! Image-generation HTTP transport. Model computation stays in models/diffusion.
-use super::{compute_task, AppState, Backend};
+use super::{
+    compute_task,
+    encoding::{base64_decode, decode_data_url},
+    AppState, Backend,
+};
 use crate::{
     app::{
-        diffusion::{ming_image_options, pjit_options},
+        diffusion::{decode_f32_bytes, pjit_options},
         CliOptions,
     },
     core::tensor::TensorSource,
@@ -68,8 +72,11 @@ pub(super) struct MingBackend {
     defaults: MingOptions,
 }
 
-pub(super) fn build_ming(options: &CliOptions) -> Result<MingBackend, String> {
-    let defaults = ming_image_options(options, true)?;
+pub(super) fn build_ming(
+    options: &CliOptions,
+    source: Option<Box<dyn TensorSource>>,
+    defaults: MingOptions,
+) -> Result<MingBackend, String> {
     let threads = crate::app::resolve_thread_count(
         options.threads,
         std::thread::available_parallelism()
@@ -77,7 +84,7 @@ pub(super) fn build_ming(options: &CliOptions) -> Result<MingBackend, String> {
             .unwrap_or(1),
     );
     Ok(MingBackend {
-        pipeline: MingPipeline::open(&options.model, threads)?,
+        pipeline: MingPipeline::open_with_source(&options.model, source, threads)?,
         defaults,
     })
 }
@@ -114,6 +121,7 @@ pub(super) struct Request {
     pub(super) negative_prompt: Option<String>,
     pub(super) temperature: Option<f32>,
     pub(super) pixel_options: Option<tessera::PixelOptions>,
+    noise: Option<String>,
 }
 type ApiError = (StatusCode, Json<serde_json::Value>);
 fn error(status: StatusCode, message: impl ToString) -> ApiError {
@@ -272,7 +280,11 @@ impl Request {
 /// What the request resolved to, per backend.
 enum Plan {
     Pjit(PjitOptions),
-    MingImage(MingOptions, Option<image::DynamicImage>),
+    MingImage {
+        options: MingOptions,
+        reference: Option<image::DynamicImage>,
+        noise: Option<Vec<f32>>,
+    },
     Diffusion(super::diffusion::DiffusionPlan),
 }
 
@@ -280,20 +292,38 @@ pub(super) async fn generate(
     State(state): State<AppState>,
     request: Result<Json<Request>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    let Json(request) = request.map_err(json_error)?;
+    let Json(mut request) = request.map_err(json_error)?;
     validate_model(&state, request.model.as_deref())?;
+    if request.noise.is_some() && !matches!(state.model.as_ref(), Backend::MingImage(_)) {
+        return Err(bad_request("noise is only supported by Ming Image"));
+    }
     // Resolve the request before taking the slot, so a bad request never
     // queues behind a running generation.
     let plan = match state.model.as_ref() {
         Backend::Pjit(backend) => {
             Plan::Pjit(request.options(&backend.defaults).map_err(bad_request)?)
         }
-        Backend::MingImage(backend) => Plan::MingImage(
-            request
+        Backend::MingImage(backend) => {
+            let options = request
                 .ming_options(backend.defaults, false)
-                .map_err(bad_request)?,
-            None,
-        ),
+                .map_err(bad_request)?;
+            let noise = if let Some(encoded) = request.noise.take() {
+                let expected = options.noise_len(None).map_err(bad_request)?;
+                Some(
+                    tokio::task::spawn_blocking(move || decode_noise(&encoded, expected))
+                        .await
+                        .map_err(internal_error)?
+                        .map_err(bad_request)?,
+                )
+            } else {
+                None
+            };
+            Plan::MingImage {
+                options,
+                reference: None,
+                noise,
+            }
+        }
         Backend::Diffusion(backend) => {
             Plan::Diffusion(backend.plan(&request).map_err(bad_request)?)
         }
@@ -313,6 +343,7 @@ pub(super) struct EditRequest {
     guidance: Option<f32>,
     n: Option<usize>,
     response_format: Option<String>,
+    noise: Option<String>,
 }
 
 pub(super) async fn edit(
@@ -338,38 +369,41 @@ pub(super) async fn edit(
         stream: None,
         temperature: None,
         pixel_options: None,
+        noise: None,
     };
     validate_model(&state, request.model.as_deref())?;
     let options = request
         .ming_options(backend.defaults, true)
         .map_err(bad_request)?;
-    let reference = tokio::task::spawn_blocking(move || decode_edit(edit.image.trim()))
-        .await
-        .map_err(internal_error)?
-        .map_err(bad_request)?;
-    options
-        .validate_edit(reference.width(), reference.height())
-        .map_err(bad_request)?;
-    run(state, Plan::MingImage(options, Some(reference)), request).await
+    let (reference, noise) = tokio::task::spawn_blocking(move || {
+        let reference = decode_edit(edit.image.trim())?;
+        let expected = options.noise_len(Some(&reference))?;
+        let noise = edit
+            .noise
+            .as_deref()
+            .map(|encoded| decode_noise(encoded, expected))
+            .transpose()?;
+        Ok::<_, String>((reference, noise))
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(bad_request)?;
+    let plan = Plan::MingImage {
+        options,
+        reference: Some(reference),
+        noise,
+    };
+    run(state, plan, request).await
 }
 
 fn decode_edit(source: &str) -> Result<image::DynamicImage, String> {
-    // Accept only a base64 payload or an image data URI at the transport boundary.
-    let encoded = if source.starts_with("data:") {
-        source
-            .split_once(";base64,")
-            .ok_or("expected a base64 image data URI")?
-            .1
-    } else {
-        source
-    };
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(encoded)
-        .map_err(|_| "expected a base64 reference image")?;
+    let bytes = decode_data_url(source)?.bytes;
+    let format = image::guess_format(&bytes)
+        .ok()
+        .filter(|format| matches!(format, image::ImageFormat::Png | image::ImageFormat::Jpeg))
+        .ok_or("Ming Image reference must be PNG or JPEG")?;
     const MAX_DIMENSION: u32 = 4096;
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|e| e.to_string())?;
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_DIMENSION);
     limits.max_image_height = Some(MAX_DIMENSION);
@@ -378,6 +412,14 @@ fn decode_edit(source: &str) -> Result<image::DynamicImage, String> {
     reader
         .decode()
         .map_err(|e| format!("Invalid reference image: {e}"))
+}
+
+fn decode_noise(encoded: &str, expected: usize) -> Result<Vec<f32>, String> {
+    let bytes = base64_decode(encoded)?;
+    if bytes.len() != expected * size_of::<f32>() {
+        return Err(format!("Ming Image noise requires {expected} F32 values"));
+    }
+    decode_f32_bytes(&bytes, "Ming Image noise")
 }
 
 fn validate_model(state: &AppState, model: Option<&str>) -> Result<(), ApiError> {
@@ -434,10 +476,23 @@ async fn run(state: AppState, plan: Plan, request: Request) -> Result<Response, 
             (Backend::Diffusion(backend), Plan::Diffusion(plan)) => backend
                 .generate(plan, &prompts, preview)
                 .map_err(internal_error)?,
-            (Backend::MingImage(backend), Plan::MingImage(options, reference)) => {
+            (
+                Backend::MingImage(backend),
+                Plan::MingImage {
+                    options,
+                    reference,
+                    noise,
+                },
+            ) => {
                 let rgba = backend
                     .pipeline
-                    .generate(prompts[0], *options, reference.as_ref(), None, policy)
+                    .generate(
+                        prompts[0],
+                        *options,
+                        reference.as_ref(),
+                        noise.as_deref(),
+                        policy,
+                    )
                     .map_err(|error| match error {
                         GenerateError::InvalidInput(message) => bad_request(message),
                         GenerateError::Inference(message) => internal_error(message),
@@ -496,6 +551,7 @@ fn encode_png(image: &image::DynamicImage) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::diffusion::ming_image_options;
 
     #[tokio::test]
     async fn unknown_image_request_fields_are_bad_requests() {
@@ -555,12 +611,79 @@ mod tests {
             1,
             image::Rgba([1, 2, 3, 4]),
         ));
-        let source = format!("data:image/png;base64,{}", encode_png(&image).unwrap());
+        let png = encode_png(&image).unwrap();
+        assert!(png.ends_with('='));
+        let strip = png.trim_end_matches('=');
+        let source = format!("data:image/png;base64,{}\r\n{}", &strip[..76], &strip[76..]);
         assert_eq!(
             decode_edit(&source).unwrap().into_rgba8(),
-            image.into_rgba8()
+            image.clone().into_rgba8()
         );
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        image
+            .to_rgb8()
+            .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+            .unwrap();
+        let jpeg = base64::engine::general_purpose::STANDARD.encode(jpeg.into_inner());
+        let decoded = decode_edit(&jpeg).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (1, 1));
         assert!(decode_edit("file:///tmp/reference.png").is_err());
+    }
+
+    #[test]
+    fn edit_rejects_other_image_formats() {
+        for format in [
+            image::ImageFormat::Gif,
+            image::ImageFormat::Bmp,
+            image::ImageFormat::Tiff,
+        ] {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            image::RgbImage::new(1, 1)
+                .write_to(&mut bytes, format)
+                .unwrap();
+            let encoded = base64::engine::general_purpose::STANDARD.encode(bytes.into_inner());
+            assert!(
+                decode_edit(&encoded).unwrap_err().contains("PNG or JPEG"),
+                "{format:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ming_cli_and_http_use_exact_sizes_with_separate_defaults() {
+        let args = ["rmi", "--model", "ming.gguf"].map(String::from);
+        let defaults = crate::app::parse_cli_options(&args).unwrap();
+        let cli = ming_image_options(&defaults, false).unwrap();
+        let http = ming_image_options(&defaults, true).unwrap();
+        assert_eq!((cli.width, cli.height), (2048, 2048));
+        let args = ["rmi", "--model", "ming.gguf", "--resolution", "1280"].map(String::from);
+        let override_options = crate::app::parse_cli_options(&args).unwrap();
+        for server in [false, true] {
+            let options = ming_image_options(&override_options, server).unwrap();
+            assert_eq!((options.width, options.height), (1280, 1280));
+        }
+        assert_eq!((http.width, http.height), (1024, 1024));
+        let request: Request =
+            serde_json::from_str(r#"{"prompt":"test","size":"1280x1280"}"#).unwrap();
+        let options = request.ming_options(http, false).unwrap();
+        assert_eq!((options.width, options.height), (1280, 1280));
+    }
+
+    #[test]
+    fn ming_noise_requires_whole_finite_f32_values() {
+        let encode =
+            |value: f32| base64::engine::general_purpose::STANDARD.encode(value.to_le_bytes());
+        assert_eq!(decode_noise(&encode(-1.25), 1).unwrap(), [-1.25]);
+        assert!(decode_noise(&encode(1.0), 2)
+            .unwrap_err()
+            .contains("2 F32 values"));
+        assert!(decode_noise("AA", 1).is_err());
+        assert!(decode_noise("noise.f32", 1).is_err());
+        for value in [f32::NAN, f32::INFINITY] {
+            assert!(decode_noise(&encode(value), 1)
+                .unwrap_err()
+                .contains("NaN or infinity"));
+        }
     }
 
     #[test]

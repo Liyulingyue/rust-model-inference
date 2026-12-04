@@ -500,7 +500,7 @@ mod tests {
         assert_eq!(hidden.len(), ids.len() * HIDDEN);
         assert_eq!(expected.len(), hidden.len());
 
-        let (sources, _) = Sources::open(&model).unwrap();
+        let (sources, _) = Sources::open(&model, None).unwrap();
         let mllm = &sources.mllm;
         let block = Layer::load(mllm, layer - 1).unwrap();
         let _scope = ComputePolicy::Cpu.configure_cli().unwrap();
