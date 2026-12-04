@@ -186,8 +186,109 @@ Both means TAEW2.2 and FantasyDecoder. F32 TAEW2.2 CPU generated 25 frames
 and awaited its same-weight reference. Q5_K export was in progress. The 15
 focused Rust tests and two converter tests passed, along with the startup
 checks and the Auto CPU fallback. The eight-block CPU rollout decoded to
-97 frames at 64 × 32. The remaining matrix and the default 1280 × 704 run
-await readback after the SSH connection closed.
+97 frames at 64 × 32. The SSH connection closed before the remaining cases
+and the default 1280 × 704 run could be read back. The macOS follow-up below
+completed the outstanding coverage.
+
+### December 5 macOS run
+
+The local download verified all 19 selected files from ModelScope revision
+`b6476ea74e556817bfa2a2b2496a9aa6dbe4814b` by byte count and SHA-256.
+The Apple M3 Max ran MoltenVK 1.4.2 and the official CPU reference with
+PyTorch 2.9.1. The timed reference used F32 computation and took 60.97 s.
+
+The first local build at `6a310d2293fb08f25b1c1bf290dace6536315fdc` used
+BF16 DiT and TAEW2.2 for the two-block fixture.
+
+| Backend | CLI checks | Max relative RMSE | Max RGB RMSE | CLI seconds | CLI Vulkan submissions |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| CPU | 86/86 | 7.60e-5 | 1.07e-5 | 70.62 | 0 |
+| Auto | 86/86 | 9.07e-5 | 3.00e-5 | 89.79 | 4,155 |
+| Strict Vulkan | 86/86 | 5.43e-5 | 2.73e-5 | 99.25 | 4,237 |
+
+All three runs matched the three token ID sequences and produced a decoded
+25-frame MP4. Their HTTP runs also returned 25 decoded MP4 frames and 25
+indexed SSE frames. The SSE RGB RMSE against the same F32 reference reached
+0.00228 after PNG pixel conversion. With an unavailable Vulkan ICD, Auto ran
+on CPU and passed 86/86 checkpoints with a decoded 25-frame MP4.
+
+The subsequent merge with upstream `efebbb9721546c07673505d3e032a60d291321ad`
+uses the shared PyTorch RNG and retains the upstream shader's expert routing.
+Iris selects the F32-activation F16 binding explicitly. The merged build at
+`46ed080fb0f0b83d88b73c6a9c479a85c1b8d892` passed all 15 focused checks,
+including the grouped Vulkan projections and Conv3D on the M3 Max. The
+existing F16 prepared path and Unlimited-SVG device router passed their device
+checks. The CLI and server also passed the missing-component, mismatched-component
+and unavailable-device checks. The CLI rejected a missing video request and a
+conflicting prompt flag. Both converter tests passed.
+
+With an unavailable Vulkan ICD, the complete library suite reported 2,122
+passes on the merge and 2,114 on the exact upstream base. Both runs reported
+301 ignored tests and the same 12 failed test names. The changed SPIR-V shader
+rebuilt byte-for-byte and passed `spirv-val`. The full local shader script hit
+the same `nemotron_moe_route.spv` compiler difference on the upstream base.
+
+The merged BF16 CPU build passed the two-block fixture from stdin. HTTP returned
+25 MP4 frames, 25 SSE frames and a 429 response to a concurrent request. The
+Auto fallback passed 86/86 checks with an unavailable Vulkan ICD. Its MP4
+decoded to 25 frames. The eight-block CPU rollout decoded to 97 frames and
+595,968 RGB bytes at 64 × 32, exercising the 21-latent rolling cache.
+
+The default 1280 × 704 request used BF16 and TAEW2.2 with strict Vulkan on
+`6a310d2293fb08f25b1c1bf290dace6536315fdc`. It published a 13-frame MP4
+at 16 FPS and FFmpeg decoded 35,143,680 RGB bytes. The CLI took 12,044.75 s
+from process start to output publication and recorded 29,565 Vulkan submissions
+with 20.82 GB peak tracked allocation. The shared attention path spent
+substantial time in its CPU reference check. The original timeout wrapper
+returned 124 after its watchdog resumed. The CLI result and completed MP4
+passed independent verification before the watchdog resumed.
+
+### Completed format and transport matrix
+
+The December 2 AMD receipt and the December 5 macOS run cover all 54 CLI and
+54 HTTP combinations of nine DiT formats, two decoders, and CPU, Auto and
+strict Vulkan. The macOS build at `46ed080fb0f0b83d88b73c6a9c479a85c1b8d892`
+passed 31 CLI and 34 HTTP cases, including five configurations repeated after
+the upstream merge. Every CLI case passed 86/86 checkpoints and every HTTP
+case returned 25 decoded MP4 frames and 25 indexed SSE frames. Auto and strict
+Vulkan recorded actual device work. The macOS SSE frames also passed the
+same-weight RGB RMSE thresholds.
+
+| DiT storage | macOS CLI | macOS HTTP | Max relative RMSE | Max RGB RMSE | Max SSE RGB RMSE |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| BF16 | 3 | 3 | 9.07e-5 | 3.00e-5 | 0.00227 |
+| F16 | 3 | 4 | 9.16e-5 | 3.13e-5 | 0.00230 |
+| F32 | 6 | 6 | 8.70e-5 | 2.77e-5 | 0.00230 |
+| Q8_0 | 4 | 4 | 1.20e-4 | 2.52e-5 | 0.00228 |
+| Q4_0 | 2 | 3 | 4.25e-4 | 1.42e-4 | 0.00228 |
+| Q4_1 | 1 | 1 | 1.51e-4 | 3.13e-5 | 0.00230 |
+| Q4_K | 4 | 4 | 1.57e-4 | 3.34e-5 | 0.00229 |
+| Q5_K | 6 | 6 | 1.68e-4 | 8.51e-5 | 0.00229 |
+| Q6_K | 2 | 3 | 2.39e-4 | 6.82e-5 | 0.00229 |
+
+The maximum relative RMSE across both hosts was 9.16e-5 for float storage
+and 4.25e-4 for packed storage. The per-case timing, device counters and
+export digests are recorded in the [performance data](performance.json).
+
+### Effect of weight storage
+
+The same CPU reference ran each DiT export with F32 computation and decoded
+the latents with TAEW2.2. This compares weight storage formats using the
+original released weights and F32 computation as the baseline. The maximum
+latent relative RMSE covers both output blocks. RGB values are scaled to
+`[0, 1]` and the RGB RMSE columns cover all 25 frames.
+
+| DiT storage | Max latent relative RMSE | Max frame RGB RMSE | Mean frame RGB RMSE |
+| --- | ---: | ---: | ---: |
+| F32 | 0 | 0 | 0 |
+| BF16 | 0 | 0 | 0 |
+| F16 | 2.65e-5 | 3.26e-5 | 6.11e-6 |
+| Q8_0 | 0.08289 | 0.03676 | 0.01681 |
+| Q4_0 | 0.25835 | 0.11347 | 0.05313 |
+| Q4_1 | 0.22361 | 0.09165 | 0.04573 |
+| Q4_K | 0.19544 | 0.09839 | 0.04536 |
+| Q5_K | 0.17096 | 0.05040 | 0.02933 |
+| Q6_K | 0.13711 | 0.08803 | 0.02852 |
 
 ## Timing
 

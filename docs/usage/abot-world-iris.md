@@ -79,9 +79,10 @@ returns SSE `frame` events with zero-based `index` and base64 `png`, followed by
 `done` with `frames` and `fps`. An inference failure after streaming has started
 produces an `error` event. The server runs one Iris generation at a time.
 
-See the [validation record](../../tools/oracle/abot_world_iris/validation.md) for
-measured quality and backend coverage. Even at small resolutions, CPU generation
-can take substantially longer than real time.
+CPU generation can take substantially longer than real time even at small
+resolutions. The default-resolution BF16 rollout with TAEW2.2 took about
+3 h 21 min for 13 frames on an Apple M3 Max using strict Vulkan.
+[Validation and timings](../../tools/oracle/abot_world_iris/validation.md)
 
 ## Attribution
 
