@@ -1,0 +1,25 @@
+#version 450
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) buffer Arena { float data[]; } arena;
+layout(push_constant) uniform PC {
+    uint activation_word;
+    uint bias_word;
+    uint width;
+} pc;
+
+void main() {
+    uint group = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    uint column = group * 64u + gl_LocalInvocationID.x;
+    if (column >= pc.width) return;
+    uint index = pc.activation_word + gl_WorkGroupID.z * pc.width + column;
+    float x = arena.data[index] + arena.data[pc.bias_word + column];
+
+    // Abramowitz-Stegun 7.1.26, as used in arktts.comp.
+    float z = abs(x) * 0.7071067811865476;
+    float t = 1.0 / (1.0 + 0.3275911 * z);
+    float tail = (((((1.061405429 * t - 1.453152027) * t + 1.421413741)
+                   * t - 0.284496736) * t + 0.254829592) * t) * exp(-z * z);
+    arena.data[index] = 0.5 * x * (x < 0.0 ? tail : 2.0 - tail);
+}

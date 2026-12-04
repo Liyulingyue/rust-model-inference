@@ -372,21 +372,6 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
         rows: usize,
         outputs: &mut [&mut [f32]; N],
     ) -> Result<(), ComputeError> {
-        use crate::vulkan::ops::{GpuMatmulMode, GpuMatmulSpec, GpuWeightFormat};
-        let dot_contract = self.dot_contract;
-        let gpu_spec = |binding: &LinearBinding<'_, '_>| -> Result<GpuMatmulSpec, ComputeError> {
-            let weight = binding.weight;
-            if binding.mode == LinearMode::WeightOnly {
-                let format = GpuWeightFormat::from_ggml_type(weight.ggml_type)?;
-                return Ok(format.with_mode(GpuMatmulMode::WeightOnly));
-            }
-            let dot_capable = (crate::ops::has_avx2_fma() && weight.n_in >= 8)
-                || (crate::ops::has_neon() && weight.n_in >= 4);
-            if dot_contract && dot_capable && weight.ggml_type == crate::GGMLType::BF16 {
-                return Ok(GpuWeightFormat::BF16.with_mode(GpuMatmulMode::Dot));
-            }
-            Ok(GpuMatmulSpec::prepared(weight)?)
-        };
         let runtime = self.runtime.as_mut().unwrap();
         let mut total = 0usize;
         // Validate the entire group before the first upload or output write.
@@ -409,7 +394,7 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
             }
             runtime.validate(
                 bytes,
-                gpu_spec(binding)?,
+                gpu_spec(*binding, self.dot_contract)?,
                 input.len(),
                 rows,
                 w.n_in,
@@ -429,7 +414,7 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
                         binding.weight.kernel.weight_bytes().ok_or_else(|| {
                             ComputeError::Unsupported("kernel has no immutable storage view".into())
                         })?,
-                        gpu_spec(binding)?,
+                        gpu_spec(*binding, self.dot_contract)?,
                         binding.weight.n_in,
                         binding.weight.n_out,
                     ))
@@ -458,7 +443,7 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
             let w = binding.weight;
             group.push((
                 w.kernel.weight_bytes().unwrap(),
-                gpu_spec(binding)?,
+                gpu_spec(*binding, self.dot_contract)?,
                 rows,
                 w.n_out,
             ));
@@ -514,6 +499,25 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
         }
         Ok(())
     }
+}
+
+#[cfg(feature = "vulkan")]
+fn gpu_spec(
+    binding: LinearBinding<'_, '_>,
+    dot_contract: bool,
+) -> Result<crate::vulkan::ops::GpuMatmulSpec, ComputeError> {
+    use crate::vulkan::ops::{GpuMatmulMode, GpuMatmulSpec, GpuWeightFormat};
+    let weight = binding.weight;
+    if binding.mode == LinearMode::WeightOnly {
+        let format = GpuWeightFormat::from_ggml_type(weight.ggml_type)?;
+        return Ok(format.with_mode(GpuMatmulMode::WeightOnly));
+    }
+    let dot_capable = (crate::ops::has_avx2_fma() && weight.n_in >= 8)
+        || (crate::ops::has_neon() && weight.n_in >= 4);
+    if dot_contract && dot_capable && weight.ggml_type == crate::GGMLType::BF16 {
+        return Ok(GpuWeightFormat::BF16.with_mode(GpuMatmulMode::Dot));
+    }
+    Ok(GpuMatmulSpec::prepared(weight)?)
 }
 
 #[cfg(feature = "vulkan")]
@@ -1051,6 +1055,20 @@ mod tests {
 
     #[test]
     fn f16_weight_only_linear_preserves_wide_activations() {
+        check_f16_weight_only_wide_activations(ComputePolicy::Cpu, UsedBackend::Cpu);
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn batched_linear_device_review_f16_weight_only_preserves_wide_activations() {
+        check_f16_weight_only_wide_activations(ComputePolicy::Vulkan, UsedBackend::Vulkan);
+    }
+
+    fn check_f16_weight_only_wide_activations(
+        policy: ComputePolicy,
+        expected_backend: UsedBackend,
+    ) {
         let bytes: Vec<_> = [0.5, -0.25]
             .into_iter()
             .flat_map(|value| crate::ops::f32_to_f16(value).to_le_bytes())
@@ -1061,7 +1079,7 @@ mod tests {
             n_out: 1,
         }));
         let mut executor = LinearExecutor::new(
-            ComputePolicy::Cpu,
+            policy,
             vec![LinearBinding {
                 weight: &weight,
                 mode: LinearMode::WeightOnly,
@@ -1071,9 +1089,10 @@ mod tests {
         )
         .unwrap();
         let mut output = [f32::NAN];
-        executor
+        let backend = executor
             .run(executor.id(0).unwrap(), &[131_072.0, 4.0], 1, &mut output)
             .unwrap();
+        assert_eq!(backend, expected_backend);
         assert!((output[0] - 65_535.0).abs() <= 1e-3, "{output:?}");
     }
 

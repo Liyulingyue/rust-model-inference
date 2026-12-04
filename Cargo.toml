@@ -20,6 +20,7 @@ memmap2 = "0.9"
 half = "2.4"
 rayon = "1.10"
 image = "0.25"
+xml-rs = "0.8"
 ash = { version = "0.37", optional = true }
 raw-window-handle = { version = "0.6", optional = true }
 bytemuck = "1.0"

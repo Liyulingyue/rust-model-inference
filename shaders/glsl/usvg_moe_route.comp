@@ -1,0 +1,73 @@
+#version 450
+
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer Arena { uint data[]; } arena;
+layout(push_constant) uniform PC {
+    uint logits;
+    uint ids;
+    uint weights;
+} pc;
+
+const uint EXPERTS = 64u;
+const uint USED = 6u;
+shared float reduction[EXPERTS];
+shared float probability[EXPERTS];
+
+void main() {
+    uint row = gl_WorkGroupID.z;
+    uint lane = gl_LocalInvocationID.x;
+    float logit = uintBitsToFloat(arena.data[pc.logits + row * EXPERTS + lane]);
+    bool finite = !isnan(logit) && !isinf(logit);
+    reduction[lane] = finite ? logit : 1.0 / 0.0;
+    barrier();
+    for (uint stride = EXPERTS / 2u; stride > 0u; stride /= 2u) {
+        if (lane < stride) reduction[lane] = max(reduction[lane], reduction[lane + stride]);
+        barrier();
+    }
+    float maximum = reduction[0];
+    barrier();
+    if (isinf(maximum)) {
+        // Invalid rows poison the result but still produce in-range expert IDs.
+        if (lane < USED) {
+            arena.data[pc.ids + row * USED + lane] = lane;
+            arena.data[pc.weights + row * USED + lane] = 0x7fc00000u;
+        }
+        return;
+    }
+
+    float numerator = exp(logit - maximum);
+    reduction[lane] = numerator;
+    barrier();
+    for (uint stride = EXPERTS / 2u; stride > 0u; stride /= 2u) {
+        if (lane < stride) reduction[lane] += reduction[lane + stride];
+        barrier();
+    }
+    probability[lane] = numerator * (1.0 / reduction[0]);
+    barrier();
+    if (lane != 0u) return;
+
+    uint selected[USED];
+    float weights[USED];
+    for (uint slot = 0u; slot < USED; slot++) {
+        uint best = 0u;
+        for (uint expert = 1u; expert < EXPERTS; expert++) {
+            if (probability[expert] > probability[best]) best = expert;
+        }
+        float weight = probability[best];
+        probability[best] = -1.0;
+
+        // The CPU reducer sums the selected contributions in expert ID order.
+        uint position = slot;
+        while (position > 0u && selected[position - 1u] > best) {
+            selected[position] = selected[position - 1u];
+            weights[position] = weights[position - 1u];
+            position--;
+        }
+        selected[position] = best;
+        weights[position] = weight;
+    }
+    for (uint slot = 0u; slot < USED; slot++) {
+        arena.data[pc.ids + row * USED + slot] = selected[slot];
+        arena.data[pc.weights + row * USED + slot] = floatBitsToUint(weights[slot]);
+    }
+}

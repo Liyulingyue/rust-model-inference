@@ -8,6 +8,7 @@ mod encoding;
 mod forecast;
 mod geometry;
 mod image_generation;
+mod image_vectorization;
 mod page_ocr;
 mod prediction;
 mod rerank;
@@ -99,6 +100,7 @@ enum Backend {
     /// text routes and adds the image prediction route.
     WeVisOne(WeVisOneBackend),
     UnlimitedOcr(UnlimitedOcrBackend),
+    UnlimitedSvg(Arc<crate::models::unlimited_svg::Model>),
     Idol(IdolBackend),
     Embedding(EmbeddingBackend),
     Asr(AsrBackend),
@@ -133,6 +135,7 @@ impl Backend {
         match self {
             Self::Text(_) | Self::WeVisOne(_) => "text",
             Self::UnlimitedOcr(_) => "unlimited-ocr",
+            Self::UnlimitedSvg(_) => "unlimited-svg",
             Self::Embedding(_) => "embedding",
             Self::Asr(_) => "asr",
             Self::HySimulMt(_) => "hy-simulmt",
@@ -1186,6 +1189,12 @@ fn build_backend(
     options: &CliOptions,
     auk_source: Option<Arc<dyn TensorSource>>,
 ) -> Result<Arc<Backend>, String> {
+    if crate::models::unlimited_svg::matches_model(&options.model) {
+        crate::app::image_vectorization::validate_options(options)?;
+        return Ok(Arc::new(Backend::UnlimitedSvg(Arc::new(
+            crate::app::image_vectorization::load(options)?,
+        ))));
+    }
     if crate::app::geometry::selected(options) {
         return Ok(Arc::new(Backend::Idol(IdolBackend {
             model: Arc::new(crate::app::geometry::load(options)?),
@@ -2159,6 +2168,7 @@ pub fn run_server() {
         .any(|argument| argument == "--help" || argument == "-h")
     {
         println!("{USAGE}");
+        println!("Unlimited-SVG exposes POST /v1/images/vectorizations with image_base64 and optional max_tokens.");
         return;
     }
 
@@ -2376,6 +2386,10 @@ pub fn run_server() {
             post(prediction::prediction).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
         ),
         Backend::UnlimitedOcr(_) => router.merge(api::routes()),
+        Backend::UnlimitedSvg(_) => router.route(
+            "/v1/images/vectorizations",
+            post(image_vectorization::generate).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        ),
         Backend::Embedding(_) => router.route(
             "/v1/embeddings",
             post(embeddings).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
