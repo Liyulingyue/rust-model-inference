@@ -6,7 +6,7 @@ The vision graph uploads the normalized image once. SAM's global attention compu
 
 On December 4, 2026 (Asia/Shanghai), an original-BF16 strict-Vulkan CLI run on Apple M3 Max and MoltenVK 1.4.2 finished in 178.60 s with parity tracing. It used the same `shapes` image, eight threads, `release-fast` and a 384-token budget as the previous traced strict-Vulkan run below. Device submissions dropped from 3,529 to 681. The measured stages took 39.25 s for Vulkan setup, 15.72 s for vision and 84.08 s for the decoder. The previous run took 1,061.85 s. Other workloads shared this Mac during both runs, so the wall-time delta includes host-load variation. [Numerical validation](../../tools/oracle/unlimited_svg/validation.md)
 
-With parity tracing disabled, serial runs of the same binary took 38.96 s with strict Vulkan and 552.12 s on CPU. Both generated the reference SVG bytes. Device setup took 23.72 s, vision 5.45 s and the decoder 9.02 s. Vision wrote 50,331,648 bytes for the input image and recorded zero host readback. The decoder wrote 721,920 bytes of text embeddings and read 556 bytes for its 139 decisions, including EOS. The BF16 request peaked at 6.66 GiB of tracked device buffers. Setup uploads the resident weights for each request. [Machine-readable measurements](../../tools/oracle/unlimited_svg/performance.json)
+With parity tracing disabled, serial runs of the same binary took 38.96 s with strict Vulkan and 552.12 s on CPU. Both generated the reference SVG bytes. Device setup took 23.72 s, vision 5.45 s and the decoder 9.02 s. Vision wrote 50,331,648 bytes for the input image and recorded zero host readback. The decoder wrote 721,920 bytes of text embeddings and read 556 bytes for its 139 decisions, including EOS. The BF16 request peaked at 6.66 GiB of tracked device buffers. Setup uploads the resident weights for each request.
 
 ## Previous fused SAM feed-forward offload
 
@@ -29,7 +29,7 @@ The serial CLI runs used macOS arm64, MoltenVK 1.4.2, the same original BF16 che
 
 All four CLI runs and PyTorch produced identical SVG bytes. The Auto runs offloaded 24 decoder prefill projections and kept single-token decoder projections on CPU. The strict run also offloaded 3,312 single-token decoder projections and wrote numerical checkpoint traces. With Auto, SAM submissions went from 384 to 192. SAM readback dropped by 2,415,919,104 bytes and host writes by 2,413,559,808 bytes. The median interval between consecutive FFN batch completions within a SAM block fell from 47.39 ms to 10.22 ms across 180 intervals per run. The interval includes command submission, synchronization and host processing.
 
-Other processes saturated this Mac during the comparison. A stack sample of the CPU run spent most active samples in SAM attention's NEON value reduction. The split and fused Auto runs spent substantially different times in vision and decode. Their 5.85 s wall-time difference is a single observation under shared load. [Machine-readable measurements](../../tools/oracle/unlimited_svg/performance.json)
+Other processes saturated this Mac during the comparison. A stack sample of the CPU run spent most active samples in SAM attention's NEON value reduction. The split and fused Auto runs spent substantially different times in vision and decode. Their 5.85 s wall-time difference is a single observation under shared load.
 
 ## Split SAM feed-forward projection offload
 
@@ -45,7 +45,7 @@ Four runs on the AMD EPYC 9334 / RADV NAVI31 host used the same `release-fast` b
 
 The host ran other workloads during all four runs. The vision interval spans the vision entry log through the first decoder prefill projection. Decode also varied across runs, so the end-to-end difference includes that variation. Vulkan submitted 384 additional SAM projections and uploaded 24 SAM weights. Tracked peak device allocation went from 204.3 MiB to 275.4 MiB.
 
-To reproduce the comparison, use `--compute vulkan --threads 8 --max-tokens 384` and a fresh `--out` for each run. Set `RMI_COMPUTE_TRACE=1` and `RUST_GPU_SUBMIT_TRACE=1`. Leave `RMI_PARITY_TRACE` unset. Use `RUST_GPU_MIN_OUTPUTS=3145729` for the control run and the default threshold for the enabled run. The threshold applies to Auto, and 3,145,729 exceeds the largest SAM batch output by one element. [Machine-readable measurements](../../tools/oracle/unlimited_svg/performance.json)
+To reproduce the comparison, use `--compute vulkan --threads 8 --max-tokens 384` and a fresh `--out` for each run. Set `RMI_COMPUTE_TRACE=1` and `RUST_GPU_SUBMIT_TRACE=1`. Leave `RMI_PARITY_TRACE` unset. Use `RUST_GPU_MIN_OUTPUTS=3145729` for the control run and the default threshold for the enabled run. The threshold applies to Auto, and 3,145,729 exceeds the largest SAM batch output by one element.
 
 ## Initial decoder-only offload
 
@@ -59,4 +59,4 @@ One serial CPU CLI run, one serial strict Vulkan CLI run, and the Baidu PyTorch 
 
 The measurements include process startup, model loading and trace output. Rust used `release-fast` with `vulkan,parity-trace`. The PyTorch reference measured 9.34 s for model loading, 3.63 s for vision and 4.62 s for decoding within its wall time.
 
-Rust strict Vulkan took about 21% longer than the CPU run. That Vulkan path handled the decoder's Q/K/V/O projections and returned their values to the host. The 2048px SAM/CLIP vision tower, MoE, attention and F32 KV ran on the CPU. The figures are single runs for this fixture. [Machine-readable measurements](../../tools/oracle/unlimited_svg/performance.json) · [Numerical validation](../../tools/oracle/unlimited_svg/validation.md)
+Rust strict Vulkan took about 21% longer than the CPU run. That Vulkan path handled the decoder's Q/K/V/O projections and returned their values to the host. The 2048px SAM/CLIP vision tower, MoE, attention and F32 KV ran on the CPU. The figures are single runs for this fixture. [Numerical validation](../../tools/oracle/unlimited_svg/validation.md)
