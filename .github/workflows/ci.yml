@@ -81,6 +81,8 @@ jobs:
       - run: RMI_SCALAR=1 cargo test --locked --lib hy_
       - run: 'cargo test --locked --lib ops::audio::'
       - run: cargo test --locked --lib unlimited_ocr
+      - run: cargo test --locked --lib unlimited_svg
+      - run: cargo test --locked --lib image_vectorization
       - run: cargo test --locked --lib pivo
       - run: cargo test --locked --lib woof
       - name: Woof conversion and download regressions
