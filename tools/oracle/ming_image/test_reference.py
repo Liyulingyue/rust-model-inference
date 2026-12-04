@@ -2,12 +2,36 @@ import struct
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 import torch
 
 from tools.converter.utils import gguf
-from tools.oracle.ming_image.reference import load_bailing_pack
+from tools.oracle.ming_image.reference import load_bailing_pack, trace_bailing_router
 from tools.oracle.ming_image.same_weights import read_pack
+
+
+class StableBailingRouterTests(unittest.TestCase):
+    def test_stable_router_uses_bf16_logits_without_autocast(self):
+        gate = torch.nn.Linear(2, 4, bias=False)
+        torch.nn.init.zeros_(gate.weight)
+        gate.expert_bias = torch.zeros(4, dtype=torch.bfloat16)
+        gate.routed_scaling_factor = 2.5
+        gate.forward = lambda hidden: (
+            torch.tensor([[0, 1]]), torch.tensor([[1.25, 1.25]]),
+            torch.nn.functional.linear(hidden.float(), gate.weight),
+        )
+        config = SimpleNamespace(n_group=2, topk_group=1, num_experts=4, num_experts_per_tok=2)
+        mlp = SimpleNamespace(config=config, gate=gate, image_gate=gate, audio_gate=gate)
+        out = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        trace_bailing_router(out, SimpleNamespace(mlp=mlp), 0, stable=True)
+
+        ids, weights, logits = gate(torch.ones((1, 2), dtype=torch.bfloat16))
+
+        self.assertEqual(logits.dtype, torch.bfloat16)
+        self.assertEqual(ids.tolist(), [[0, 1]])
+        self.assertEqual(weights.dtype, torch.float32)
+        torch.testing.assert_close(weights, torch.tensor([[1.25, 1.25]]))
 
 
 class BailingPackTests(unittest.TestCase):

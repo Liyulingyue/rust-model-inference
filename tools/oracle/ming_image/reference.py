@@ -22,10 +22,9 @@ def dump(directory, name, values, kind="f32"):
     (directory / f"{name}.shape").write_text(shape + "\n")
 
 
-def cpu_bf16_gate(gate, hidden_states):
-    hidden = hidden_states.reshape(-1, hidden_states.shape[-1])
-    with torch.autocast("cpu", dtype=torch.bfloat16):
-        logits = torch.nn.functional.linear(hidden.float(), gate.weight.float())
+def bf16_gate(gate, hidden_states):
+    hidden = hidden_states.reshape(-1, hidden_states.shape[-1]).bfloat16()
+    logits = torch.nn.functional.linear(hidden, gate.weight.bfloat16())
     scores = logits.sigmoid()
     _, indices = gate.group_limited_topk(scores + gate.expert_bias)
     selected = scores.gather(1, indices).float()
@@ -33,7 +32,7 @@ def cpu_bf16_gate(gate, hidden_states):
     return indices, weights * gate.routed_scaling_factor, logits
 
 
-def trace_bailing_router(out, block, index, stable, dtypes=None, *, cpu_autocast=False):
+def trace_bailing_router(out, block, index, stable, dtypes=None):
     mlp = block.mlp
     if stable:
         from tools.oracle.ming_image.router_probe import stable_experts
@@ -48,9 +47,8 @@ def trace_bailing_router(out, block, index, stable, dtypes=None, *, cpu_autocast
 
         for gate in (mlp.gate, mlp.image_gate, mlp.audio_gate):
             gate.group_limited_topk = stable_topk
-            if cpu_autocast:
-                # The published CUDA autocast path uses BF16 logits and F32 weight normalization.
-                gate.forward = lambda hidden_states, gate=gate: cpu_bf16_gate(gate, hidden_states)
+            # Preserve the released CUDA autocast precision on other devices as well.
+            gate.forward = lambda hidden_states, gate=gate: bf16_gate(gate, hidden_states)
 
     def capture(gate, inputs, result, name):
         indices, weights, logits = result
@@ -188,9 +186,7 @@ def run_bailing(args):
             block = BailingMoeV2DecoderLayer(config, block_index)
         load_weights(block, f"model.model.layers.{block_index}.")
         if block_index >= config.first_k_dense_replace:
-            trace_bailing_router(
-                args.out, block, block_index, args.stable_router, cpu_autocast=device.type == "cpu",
-            )
+            trace_bailing_router(args.out, block, block_index, args.stable_router)
         with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
             hidden, = block(
                 hidden, attention_mask=causal, position_embeddings=rotary(hidden, positions),
@@ -283,11 +279,9 @@ def run_text(args):
     mllm.rotary_emb.register_forward_pre_hook(rotary_input)
     first_moe = mllm.config.first_k_dense_replace
     router_dtypes = {}
-    cpu_autocast = torch.device(args.device).type == "cpu"
     for layer, block in enumerate(mllm.layers[first_moe:], start=first_moe):
         trace_bailing_router(
             args.out, block, layer, args.stable_router, router_dtypes if layer == first_moe else None,
-            cpu_autocast=cpu_autocast,
         )
     model.proj_in.register_forward_hook(lambda _, inputs, result: dump(args.out, "text_connector_in", result[0]))
     model.proj_out.register_forward_pre_hook(lambda _, inputs: dump(args.out, "text_connector_hidden", inputs[0][0]))
