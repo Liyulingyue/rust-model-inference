@@ -20,6 +20,15 @@ For an F16 GGUF, use `--gguf` to compare the stored weights with F32
 activations. The optional `--match-f16-inputs` flag reproduces the earlier
 rounded-input Iris runs, including the patch convolution stored as a matrix.
 
+For a CPU-only PyTorch build, apply the patch to the pinned scratch checkout
+and pass `--device cpu` to `run_reference.py`. The patch moves Triton imports
+into the sparse-attention path and defers CUDA device selection in the CPU
+oracle's dependencies. [Oracle patch](oracle-cpu.patch)
+
+```sh
+git -C "$ORACLE" apply "$PWD/tools/oracle/abot_world_iris/oracle-cpu.patch"
+```
+
 ```sh
 python tools/oracle/abot_world_iris/run_reference.py --oracle "$ORACLE" \
   --weights "$IRIS_RELEASE" --inputs "$PWD/target/iris-inputs" \
