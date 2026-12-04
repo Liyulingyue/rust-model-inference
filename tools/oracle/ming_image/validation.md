@@ -137,9 +137,11 @@ and alpha MAE 56.952. Its same-pack comparison is in the table above.
 | Original weights, independent generation on macOS | Bailing layer 18 cosine 0.998807. The comparison passed 55/72 checkpoints. PNG MAE 16.3003 and alpha MAE 39.7845. |
 | Original weights, stable routing on Linux ROCm | Bailing layer 17 cosine 0.998780. The final direct condition had relative RMSE 0.058397. |
 | Original BF16 edit vision | Final relative RMSE 0.0941103 and cosine 0.995571442. Shared-input replay passed 34/34 checkpoints with worst relative RMSE 0.00132605. |
+| Native GGUF, Linux Auto generation | The independent CPU reference first failed at Bailing layer 18. Final latent relative RMSE was 0.0814524 and PNG MAE was 15.5072. |
 | F16 independent generation | Bailing layer 18 cosine 0.998935 and final text relative RMSE 0.224591. PNG MAE 7.51604 and alpha MAE 16.3172. |
 | Q8_0 chained text replay | Layer 18 cosine 0.998796 and final relative RMSE 0.242219. Shared-input replay passed 20/20 blocks. |
 | Q4_K chained text replay | First failure at block 19 and final relative RMSE 0.218476. Shared-input replay passed 20/20 blocks. |
+| Q5_K chained text replay | The pinned normalization first failed at sampled layer 17 and ended at relative RMSE 0.233035. Every tested RMSNorm variant exceeded the 0.05 final-state gate. |
 
 Replaying Bailing layer 18 on the Mac with the same input gave relative
 RMSE `0.000676221`. Swapping only the direct condition into official
