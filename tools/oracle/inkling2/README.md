@@ -20,7 +20,8 @@ From the Rust repository, with the reference source in `$ORACLE` and weights on 
 
 ```bash
 cmake -S "$ORACLE" -B "$ORACLE/build" -DCMAKE_BUILD_TYPE=Release \
-  -DLLAMA_CURL=OFF -DGGML_BLAS=OFF -DLLAMA_BUILD_TESTS=OFF
+  -DLLAMA_CURL=OFF -DGGML_BLAS=OFF -DGGML_ACCELERATE=OFF -DGGML_METAL=OFF \
+  -DLLAMA_BUILD_TESTS=OFF
 cmake --build "$ORACLE/build" --target llama -j 8
 c++ -std=c++17 -O2 -Wno-deprecated-declarations \
   -I"$ORACLE/include" -I"$ORACLE/ggml/include" \
@@ -59,6 +60,8 @@ python3 tools/oracle/inkling2/compare.py /tmp/inkling-reference.ids \
 ```
 
 The Rust test checks exact prompt IDs, then feeds the reference's greedy tokens back for subsequent steps. This keeps every logit comparison on the same context even if a prediction changes. A second tokenizer fixture can be checked using `RMI_INKLING_TOKENIZER_PROBE` and `RMI_INKLING_TOKENIZER_IDS`. Capture tokenizer-only IDs with the C++ probe's step count set to zero. The comparator checks all 200,058 values at each step. It reports `greedy_match` and `numeric_pass` separately. The numeric limits are relative L2 ≤ 0.02 and reference-to-Rust KL ≤ 0.01. The combined `pass` field and exit status require both checks. Quantized projections and floating-point reductions are assessed with tolerances.
+
+The six-step short replay uses `The capital of France is`, `The atomic number of oxygen is`, and `请用一句话解释为什么白天的天空通常是蓝色的。`. Store each prompt without a final newline.
 
 The tokenizer fixture is `  中文 Ελληνικά can't é 12345 <|message_model|><|content_text|>`. It starts with two spaces and uses `e` followed by U+0301. The long-context probe uses `" Paris" * 1280 + "."` with no final newline and requests two decode steps. This yields 1,281 prompt tokens and crosses the 1,024-token sliding window.
 

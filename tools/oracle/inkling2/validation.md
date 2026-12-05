@@ -189,6 +189,12 @@ On the single-token IQ4_NL-16GB F16 probe at visit 4, the normalized FFN inputs 
 
 Auto and strict Vulkan ran the IQ4_NL-16GB F32 output projection on MoltenVK and matched all six CPU greedy IDs with at most 9.39 × 10⁻⁸ relative L2. The IQ4_NL F32 Vulkan capital fixture also matched all six CPU greedy IDs, with zero relative L2 between those two outputs. Both IQ4 files passed CLI, JSON HTTP, SSE, and context overflow checks on CPU, Auto, and strict Vulkan with both KV formats. They passed single and grouped text JEV in F32 with each policy. The IQ4_NL-16GB CPU HTTP tool call, SSE deltas, and tool result round trip were verified after the rollback fix.
 
+#### Same-input projection diagnosis
+
+On the M3 Max, the pinned GGML dot kernels and Rust consumed the same packed Q8_0 input. On 512 real NVFP4 weight rows, relative L2 against the reference was 2.22 × 10⁻⁷ for scalar accumulation and zero for a diagnostic NEON implementation. On 512 real IQ4_NL rows at each of widths 2,304 and 1,152, Rust's sequential accumulation was within 1.91 × 10⁻⁷ and pairing the block terms as in the pinned reference reached zero relative L2 in both samples.
+
+Full fixed-token replay showed prompt-dependent results. For legacy F32, the NVFP4 candidate reduced the capital peak from 2.700% to 2.025% and increased the oxygen peak from 1.942% to 2.184%. Each build passed 15 of 18 F32 numeric steps and matched all 18 greedy IDs. On legacy F16 oxygen, the peak rose from 2.324% to 5.481%. On IQ4_NL-16GB F32 capital, paired accumulation changed numeric passes from 4/6 to 1/6, with peaks of 6.703% relative L2 and 0.015360 KL. These arithmetic variants were evaluated in a diagnostic build.
+
 ## Coverage and remaining work
 
 | Capability | Weight / KV | CPU | Auto | Strict Vulkan |
