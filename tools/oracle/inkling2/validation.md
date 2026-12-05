@@ -172,16 +172,22 @@ Receipts, captures and diagnostic builds are under `/root/rmi-inkling-36206`.
 
 ### Apple M3 Max
 
-On 2026-12-05, macOS ARM64 built the adapters from upstream `18290ff32` and the pinned mainline llama.cpp reference. The reference used CPU-only execution with Accelerate, weight repacking, and flash attention disabled. Both runtimes used eight threads. The local IQ4_NL-16GB file matched the publisher SHA-256 and both runtimes matched the prompt and Unicode tokenizer fixtures.
+On 2026-12-05, macOS ARM64 ran the adapter based on upstream `18290ff32` against the pinned mainline and legacy llama.cpp references. All three local GGUFs matched the publisher's SHA-256 for the pinned ModelScope revision. The references used CPU-only execution with Accelerate, weight repacking, and flash attention disabled. Both runtimes used eight threads. The three prompts use the same fixtures as port 36206 and retain the 2% relative L2 and 0.01 KL limits. [Reference builds and hashes](README.md)
 
-| IQ4_NL-16GB KV | Numeric steps passed | Greedy IDs matched | Peak relative L2 | Peak KL |
-| --- | ---: | ---: | ---: | ---: |
-| F32 | 11/18 | 18/18 | 5.721% | 0.007023 |
-| F16 | 11/18 | 18/18 | 5.427% | 0.004262 |
+| GGUF | KV | Numeric steps passed | Greedy IDs matched | Peak relative L2 | Peak KL |
+| --- | --- | ---: | ---: | ---: | ---: |
+| IQ4_NL-16GB | F32 | 11/18 | 18/18 | 5.721% | 0.007023 |
+| IQ4_NL-16GB | F16 | 11/18 | 18/18 | 5.427% | 0.004262 |
+| IQ4_NL | F32 | 11/18 | 16/18 | 5.034% | 0.007514 |
+| IQ4_NL | F16 | 11/18 | 18/18 | 17.119% | 0.022408 |
+| UD-Q8_K_XL | F32 | 15/18 | 18/18 | 2.724% | 0.001949 |
+| UD-Q8_K_XL | F16 | 10/18 | 18/18 | 2.405% | 0.002729 |
 
-The three prompts use the same fixtures as port 36206 and retain the 2% relative L2 and 0.01 KL limits. On the single-token F16 probe, the four attention projections at visit 4 agreed within 2.1 × 10⁻⁷ relative L2 and the FFN output at that visit reached 7.58 × 10⁻⁴. Auto and strict Vulkan ran the IQ4_NL-16GB F32 output projection on MoltenVK and matched all six CPU greedy IDs with at most 9.39 × 10⁻⁸ relative L2. CLI, JSON HTTP, SSE, context overflow, and single and grouped text JEV passed on CPU and strict Vulkan for that weight and KV combination.
+The IQ4_NL F32 greedy differences were at capital step 5 (`220` → `161721`) and Chinese step 1 (`18159` → `68111`), with zero-based step numbers and llama.cpp IDs first. The IQ4_NL-16GB F32 CPU replay after 1,281 prompt tokens matched one of two greedy IDs. The first step picked `68014` in Rust and `152717` in llama.cpp. Both steps exceeded at least one numeric limit, with peaks of 7.182% relative L2 and 0.021845 KL. A separate replay after 1,022 through 1,027 tokens matched all six greedy IDs. Relative L2 was already 6.981% after 1,022 tokens and reached 10.026% after 1,027.
 
-The IQ4_NL-16GB F32 CPU replay after 1,281 prompt tokens matched one of two greedy IDs. The peaks were 7.182% relative L2 and 0.021845 KL. Both steps exceeded at least one numeric limit.
+On the single-token IQ4_NL-16GB F16 probe at visit 4, the normalized FFN inputs differed by 1.42 × 10⁻⁷ relative L2. The pinned Q8_0 quantizer changed one of 2,304 activation codes, from −30 to −31, with identical block scales. Feeding the two inputs through the same pinned IQ4_NL gate/up projection gave 2.85 × 10⁻⁴ relative L2 and reproduced each runtime's output within 1.85 × 10⁻⁷. On the 36-step short replay, enabling llama.cpp weight repacking on the same histories changed logits by up to 5.471% relative L2, with all 36 greedy IDs matching. Using a 128-token microbatch reproduced the original short captures.
+
+Auto and strict Vulkan ran the IQ4_NL-16GB F32 output projection on MoltenVK and matched all six CPU greedy IDs with at most 9.39 × 10⁻⁸ relative L2. The IQ4_NL F32 Vulkan capital fixture also matched all six CPU greedy IDs, with zero relative L2 between those two outputs. Both IQ4 files passed CLI, JSON HTTP, SSE, and context overflow checks on CPU, Auto, and strict Vulkan with both KV formats. They passed single and grouped text JEV in F32 with each policy. The IQ4_NL-16GB CPU HTTP tool call, SSE deltas, and tool result round trip were verified after the rollback fix.
 
 ## Coverage and remaining work
 
@@ -316,6 +322,8 @@ numbering).
 ### Rejection across a wrapped KV cache
 
 A two-slot sliding-window regression on Apple M3 Max forced rejected drafts to overwrite already committed KV rows. With the original snapshot timing, one accepted draft produced a 0.24618 maximum absolute difference in the next logits. The fix snapshots each draft row's KV slots before writing them, then restores rejected rows in reverse order. The regression matches plain decoding within 10⁻⁶ for F16 and F32 KV with zero or one accepted draft. The local library run gained one passing test and had the same seven baseline failures.
+
+On the same Mac, the published sidecar converted for IQ4_NL accepted 35 of 203 drafts with a 20-token prompt and 17 of 49 drafts with a 1,050-token prompt, past the 1,024-token window. Both CLI outputs matched plain greedy decoding byte for byte. The real-weight short regression also matched the exact token IDs. Plain and speculative CPU HTTP returned `Blue.` through JSON and SSE with three completion tokens. The speculative verifier accepted 11 of 35 drafts.
 
 ```bash
 cargo test --locked --profile release-fast --lib \
