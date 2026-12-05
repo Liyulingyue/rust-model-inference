@@ -460,6 +460,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn wrapper_preserves_cpu_token_tiled_batching() {
+        let (n_in, n_out, rows) = (16, 3, 2);
+        let inner = super::super::f32::F32Kernel::new(vec![1.0; n_in * n_out], n_in, n_out);
+        let supported = inner.supports_token_tiled_batching(n_in);
+        let mut wrapped = VulkanKernel::wrap(Box::new(inner), GGMLType::F32);
+        assert_eq!(wrapped.supports_token_tiled_batching(n_in), supported);
+        if supported {
+            let input = [2.0; 32];
+            let mut output = [0.0; 6];
+            assert!(wrapped.forward_batched_rows(&input, &mut output, n_in, n_out, rows, 1, 3));
+            assert_eq!(output, [0.0, 32.0, 32.0, 0.0, 32.0, 32.0]);
+        }
+        wrapped.use_scalar_reference();
+        assert!(!wrapped.supports_token_tiled_batching(n_in));
+    }
+
+    #[test]
     fn offload_enabled_tracks_explicit_policy_scopes() {
         use crate::compute::ComputePolicy;
         let original = ComputePolicy::legacy();
@@ -1914,6 +1931,24 @@ impl Kernel for VulkanKernel<'_> {
     }
     fn forward_batched(&self, input: &[f32], output: &mut [f32], n_in: usize, n_out: usize) {
         self.inner.forward_batched(input, output, n_in, n_out);
+    }
+    fn supports_token_tiled_batching(&self, n_in: usize) -> bool {
+        !self.scalar_reference && self.inner.supports_token_tiled_batching(n_in)
+    }
+    fn forward_batched_rows(
+        &self,
+        input: &[f32],
+        output: &mut [f32],
+        n_in: usize,
+        n_out: usize,
+        n_tokens: usize,
+        row_start: usize,
+        row_end: usize,
+    ) -> bool {
+        !self.scalar_reference
+            && self
+                .inner
+                .forward_batched_rows(input, output, n_in, n_out, n_tokens, row_start, row_end)
     }
     fn embedding_lookup(&self, token_id: u32, n_embd: usize, output: &mut [f32]) {
         self.inner.embedding_lookup(token_id, n_embd, output);

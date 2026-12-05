@@ -63,6 +63,7 @@ pub mod thx02;
 pub mod timestral;
 pub mod underdog_woof;
 pub mod unlimited_ocr;
+pub mod unlimited_svg;
 pub mod vela3;
 pub mod vibevoice_asr;
 pub mod wevisone_vl;

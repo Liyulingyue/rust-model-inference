@@ -21,6 +21,13 @@ pub(crate) mod matmul_iq;
 pub(crate) mod matmul_iq4_xs;
 #[cfg(feature = "vulkan")]
 pub(crate) mod matmul_q4k;
+// The K-quant shader arithmetic, simulated on the CPU. It needs no device
+// and no GPU feature beyond the module it lives in, and it is not
+// architecture-specific: the shader transcribes the shared K-quant order
+// (`src/ops/quant/kquant_i32_first.rs`), so the check runs wherever the
+// tests run.
+#[cfg(feature = "vulkan")]
+pub(crate) mod kquant_parity;
 #[cfg(feature = "vulkan")]
 pub(crate) mod nemotron_h;
 #[cfg(feature = "vulkan")]
@@ -2671,26 +2678,27 @@ mod tests {
 
     #[test]
     fn prebroken_legacy_q8_uses_every_cpu_worker_partition() {
-        const CHILD: &str = "RMI_PREBROKEN_LEGACY_Q8_CHILD";
+        // The breaker is process-wide and other tests read it concurrently.
+        const CHILD: &str = "RMI_VULKAN_PREBROKEN_Q8_CHILD";
         if std::env::var_os(CHILD).is_none() {
-            // The breaker is process-wide, including for parallel tests.
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
                     "vulkan::tests::prebroken_legacy_q8_uses_every_cpu_worker_partition",
-                    "--nocapture",
                 ])
                 .env(CHILD, "1")
                 .output()
                 .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
             assert!(
-                output.status.success(),
-                "{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
                 String::from_utf8_lossy(&output.stderr)
             );
             return;
         }
+
+        assert!(!gpu_broken());
         crate::ops::mark_gpu_broken("test pre-broken legacy Q8 state");
         assert!(
             gpu_broken(),

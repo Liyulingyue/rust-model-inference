@@ -74,6 +74,8 @@ pub struct CliOptions {
     pub language: Option<String>,
     pub max_tokens: Option<usize>,
     pub max_context: Option<usize>,
+    /// First token or context budget flag without a positive integer value.
+    pub invalid_budget_flag: Option<String>,
     pub prefill_batch_size: Option<usize>,
     /// Number of tokens the MTP draft head proposes per speculative
     /// decoding round. `None` (or zero) keeps the plain one-token-at-a-time
@@ -244,11 +246,16 @@ impl CliOptions {
         })
     }
 
-    pub fn validate_compute_mode(&self) -> Result<(), String> {
-        use crate::compute::ComputePolicy;
+    pub(crate) fn validate_compute_flags(&self) -> Result<(), String> {
         if self.gpu && self.compute.is_some() {
             return Err("--gpu and --compute cannot be combined".into());
         }
+        Ok(())
+    }
+
+    pub fn validate_compute_mode(&self) -> Result<(), String> {
+        use crate::compute::ComputePolicy;
+        self.validate_compute_flags()?;
         if self.compute_policy() == ComputePolicy::Vulkan {
             // `--tts` is decided per model: some archs (Audio8) put the
             // whole graph on the device, so the frontend reports the path

@@ -7,20 +7,42 @@ use crate::ops::nn::{rms_norm_rows, Linear};
 use crate::{ComputePool, TensorSource};
 use rayon::prelude::*;
 
-struct Mlp<'a> {
+pub(in crate::models) struct Mlp<'a> {
     gate: Linear<'a>,
     up: Linear<'a>,
     down: Linear<'a>,
 }
 impl<'a> Mlp<'a> {
-    fn load(s: &'a dyn TensorSource, p: &str, width: usize) -> Result<Self, String> {
+    pub(in crate::models) fn load(
+        s: &'a dyn TensorSource,
+        p: &str,
+        width: usize,
+    ) -> Result<Self, String> {
         Ok(Self {
             gate: linear(s, &format!("{p}.gate_proj"), HIDDEN, width, false)?,
             up: linear(s, &format!("{p}.up_proj"), HIDDEN, width, false)?,
             down: linear(s, &format!("{p}.down_proj"), width, HIDDEN, false)?,
         })
     }
-    fn forward(&self, pool: &ComputePool, x: &[f32]) -> Result<Vec<f32>, String> {
+
+    pub(in crate::models) fn with_weight_only(self) -> Self {
+        Self {
+            gate: self.gate.with_weight_only(),
+            up: self.up.with_weight_only(),
+            down: self.down.with_weight_only(),
+        }
+    }
+
+    #[cfg(feature = "vulkan")]
+    pub(in crate::models) fn projections(&self) -> [&Linear<'a>; 3] {
+        [&self.gate, &self.up, &self.down]
+    }
+
+    pub(in crate::models) fn forward(
+        &self,
+        pool: &ComputePool,
+        x: &[f32],
+    ) -> Result<Vec<f32>, String> {
         let rows = x.len() / HIDDEN;
         let gate = self.gate.forward_verified(pool, x, rows)?;
         let mut up = self.up.forward_verified(pool, x, rows)?;
@@ -363,6 +385,23 @@ fn moe(
         .unwrap()
         .forward_verified(pool, x, rows)?;
     trace("uocr.moe_gate", Some(layer_index), &[rows, 64], &scores);
+    routed_mlp(
+        pool,
+        x,
+        &scores,
+        &layer.experts,
+        layer.shared.as_ref().unwrap(),
+    )
+}
+
+// The DeepSeek-OCR trunk uses unnormalized top-six softmax weights and a shared SwiGLU.
+pub(in crate::models) fn routed_mlp(
+    pool: &ComputePool,
+    x: &[f32],
+    scores: &[f32],
+    experts: &[Mlp<'_>],
+    shared: &Mlp<'_>,
+) -> Result<Vec<f32>, String> {
     let mut assignments: Vec<Vec<(usize, f32)>> = (0..64).map(|_| Vec::new()).collect();
     for (row, logits) in scores.chunks_exact(64).enumerate() {
         let mut prob = logits.to_vec();
@@ -374,7 +413,7 @@ fn moe(
         }
     }
     let mut routed = vec![0.0; x.len()];
-    for (expert, selected) in layer.experts.iter().zip(assignments) {
+    for (expert, selected) in experts.iter().zip(assignments) {
         if selected.is_empty() {
             continue;
         }
@@ -389,7 +428,7 @@ fn moe(
             }
         }
     }
-    let shared = layer.shared.as_ref().unwrap().forward(pool, x)?;
+    let shared = shared.forward(pool, x)?;
     for (x, y) in routed.iter_mut().zip(shared) {
         *x += y;
     }

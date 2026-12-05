@@ -1,0 +1,102 @@
+#version 450
+
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer Arena { float data[]; } arena;
+layout(push_constant) uniform PC {
+    uint op;
+    uint source;
+    uint target;
+    uint extra;
+    uint bias;
+    uint width;
+    uint count;
+    uint side;
+    uint kernel;
+    uint stride;
+    uint pad;
+} pc;
+
+const uint IM2COL = 0u;
+const uint PACK_WINDOWS = 1u;
+const uint ADD_WINDOWS = 2u;
+const uint ADD_RESIDUAL = 3u;
+const uint ADD_BIAS = 4u;
+const uint QUICK_GELU = 5u;
+const uint ADD_POSITION = 6u;
+const uint CLIP_EMBED = 7u;
+const uint JOIN_FEATURES = 8u;
+const uint PACK_VISUAL = 9u;
+
+void main() {
+    uint group = gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.y;
+    uint i = group * 64u + gl_LocalInvocationID.x;
+    if (i >= pc.count) return;
+    uint row = i / pc.width;
+    uint col = i % pc.width;
+    switch (pc.op) {
+        case IM2COL: {
+            // The stored convolution weight has dimensions [kx, ky, channel, out].
+            uint out_side = (pc.side + 2u * pc.pad - pc.kernel) / pc.stride + 1u;
+            uint channel = col / (pc.kernel * pc.kernel);
+            uint channels = pc.width / (pc.kernel * pc.kernel);
+            int y = int(row / out_side * pc.stride + col / pc.kernel % pc.kernel) - int(pc.pad);
+            int x = int(row % out_side * pc.stride + col % pc.kernel) - int(pc.pad);
+            arena.data[pc.target + i] = x >= 0 && y >= 0 && x < int(pc.side) && y < int(pc.side)
+                ? arena.data[pc.source + (uint(y) * pc.side + uint(x)) * channels + channel] : 0.0;
+            break;
+        }
+        case PACK_WINDOWS:
+        case ADD_WINDOWS: {
+            uint windows = (pc.side + pc.kernel - 1u) / pc.kernel;
+            uint window = row / (pc.kernel * pc.kernel);
+            uint inner = row % (pc.kernel * pc.kernel);
+            uint y = window / windows * pc.kernel + inner / pc.kernel;
+            uint x = window % windows * pc.kernel + inner % pc.kernel;
+            bool valid = y < pc.side && x < pc.side;
+            uint pixel = (y * pc.side + x) * pc.width + col;
+            if (pc.op == PACK_WINDOWS) {
+                arena.data[pc.target + i] = valid ? arena.data[pc.source + pixel] : 0.0;
+            } else if (valid) {
+                arena.data[pc.target + pixel] += arena.data[pc.source + i] + arena.data[pc.bias + col];
+            }
+            break;
+        }
+        case ADD_RESIDUAL:
+            arena.data[pc.target + i] += arena.data[pc.source + i] + arena.data[pc.bias + col];
+            break;
+        case ADD_BIAS:
+            arena.data[pc.target + i] += arena.data[pc.bias + col];
+            break;
+        case QUICK_GELU: {
+            float x = arena.data[pc.target + i] + arena.data[pc.bias + col];
+            arena.data[pc.target + i] = x / (1.0 + exp(-1.702 * x));
+            break;
+        }
+        case ADD_POSITION:
+            arena.data[pc.target + i] = (arena.data[pc.target + i] + arena.data[pc.bias + col])
+                + arena.data[pc.extra + i];
+            break;
+        case CLIP_EMBED: {
+            float embedding = i < pc.width ? arena.data[pc.extra + i] : arena.data[pc.source + i - pc.width];
+            arena.data[pc.target + i] = embedding + arena.data[pc.bias + i];
+            break;
+        }
+        case JOIN_FEATURES: {
+            uint channels = pc.width / 2u;
+            arena.data[pc.target + i] = col < channels
+                ? arena.data[pc.source + (row + 1u) * channels + col]
+                : arena.data[pc.extra + row * channels + col - channels];
+            break;
+        }
+        case PACK_VISUAL: {
+            uint y = row / (pc.side + 1u);
+            uint x = row % (pc.side + 1u);
+            float embedding;
+            if (y == pc.side) embedding = arena.data[pc.bias + col];
+            else if (x == pc.side) embedding = arena.data[pc.extra + col];
+            else embedding = arena.data[pc.source + (y * pc.side + x) * pc.width + col];
+            arena.data[pc.target + i] = embedding;
+            break;
+        }
+    }
+}

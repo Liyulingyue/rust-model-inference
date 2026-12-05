@@ -66,7 +66,7 @@ pub(super) enum DiffusionPlan {
 fn plan(defaults: DiffusionPlan, request: &Request) -> Result<DiffusionPlan, String> {
     if !matches!(defaults, DiffusionPlan::Tessera(_)) {
         request.single_image()?;
-        request.validate_rgb_inputs()?;
+        request.validate_single_prompt()?;
     }
     match defaults {
         DiffusionPlan::Tessera(mut options) => {

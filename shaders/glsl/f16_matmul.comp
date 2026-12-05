@@ -34,6 +34,7 @@ layout(push_constant) uniform PC {
     uint output1_word; uint rows1; uint output1_stride;
     uint output2_word; uint rows2; uint output2_stride;
     uint group_count; uint input_sum_word; uint input_stride; uint q8_stride; uint scales_stride; uint input_sum_stride; uint q8k_stride; uint q8k_scales_stride; uint token_rows;
+    uint expert_count; uint expert_ids_word; uint expert_used; uint expert_slot;
 } pc;
 
 uint weight_word(uint slot, uint index) {
@@ -86,6 +87,10 @@ void main() {
 
     precise float sum = 0.0;
     uint row_base = row * pc.elements_per_row;
+    if (pc.expert_count != 0u) {
+        uint expert = arena.data[pc.expert_ids_word + token_row * pc.expert_used + pc.expert_slot];
+        row_base += min(expert, pc.expert_count - 1u) * rows * pc.elements_per_row;
+    }
     if (pc.reduction_mode == 1u) {
         if (local < 32u && valid_row) {
             for (uint index = local; index < pc.n_in; index += 32u) {

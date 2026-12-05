@@ -14,6 +14,7 @@ layout(push_constant) uniform PC {
     uint output2_word; uint rows2; uint stride2;
     uint group_count; uint unused; uint input_stride;
     uint reserved[5]; uint token_rows;
+    uint expert_count; uint expert_ids_word; uint expert_used; uint expert_slot;
 } pc;
 
 uint weight_word(uint slot, uint word) {
@@ -38,6 +39,7 @@ int signed_byte(uint b) {
 
 float decode(uint slot, uint base, uint i) {
     uint size = pc.block_bytes;
+    if (size == 2u) return half_at(slot, base); // F16
     if (size == 34u) { // Q8_0
         return half_at(slot, base) * float(signed_byte(byte_at(slot, base + 2u + i)));
     }
@@ -109,20 +111,26 @@ shared vec4 trailing[64];
 
 void main() {
     uint slot = gl_WorkGroupID.z % pc.group_count;
-    uint token = 4u * (gl_WorkGroupID.z / pc.group_count);
+    uint batch = pc.expert_count == 0u ? 4u : 1u;
+    uint token = batch * (gl_WorkGroupID.z / pc.group_count);
     uint row = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
     uint rows = slot == 0u ? pc.rows0 : (slot == 1u ? pc.rows1 : pc.rows2);
     if (row >= rows) return;
     uint lane = gl_LocalInvocationID.x;
-    uint inputs = min(4u, pc.token_rows - token);
-    uint width = pc.block_bytes <= 34u ? 32u : 256u;
+    uint inputs = min(batch, pc.token_rows - token);
+    uint weight_row = row;
+    if (pc.expert_count != 0u) {
+        uint expert = arena.data[pc.expert_ids_word + token * pc.expert_used + pc.expert_slot];
+        weight_row += min(expert, pc.expert_count - 1u) * rows;
+    }
+    uint width = pc.block_bytes == 2u ? 1u : (pc.block_bytes <= 34u ? 32u : 256u);
     vec4 sum = vec4(0.0);
     vec4 low = vec4(0.0);
 #ifdef WEIGHT_ONLY_EXTENDED_ACCUMULATION
     vec4 tail = vec4(0.0);
 #endif
     for (uint k = lane; k < pc.n_in; k += 64u) {
-        uint base = (row * pc.blocks_per_row + k / width) * pc.block_bytes;
+        uint base = (weight_row * pc.blocks_per_row + k / width) * pc.block_bytes;
         float w = decode(slot, base, k % width);
         for (uint t = 0u; t < inputs; ++t) {
             float x = uintBitsToFloat(arena.data[pc.input_word + (token + t) * pc.input_stride + k]);
