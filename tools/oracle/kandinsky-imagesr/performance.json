@@ -501,6 +501,7 @@
     "reference_load_s": 3.8233,
     "reference_inference_s": 27.1143,
     "cpu_cli_wall_s": 3894.350,
+    "cpu_http_s": 4168.2258,
     "auto_cli_wall_s": 300.242,
     "auto_http_s": 306.0968,
     "auto_device_submissions_per_render": 23129,
