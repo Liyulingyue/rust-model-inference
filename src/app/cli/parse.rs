@@ -474,12 +474,7 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
                 }
             }
             "--audio-mmproj" => {
-                let path = args
-                    .get(i + 1)
-                    .filter(|path| !path.is_empty() && !path.starts_with("--"))
-                    .ok_or("--audio-mmproj requires a path")?;
-                options.audio_mmproj = Some(path.into());
-                i += 1;
+                options.audio_mmproj = Some(required_path_value(args, &mut i, "--audio-mmproj")?);
             }
             "--clm-head" => {
                 if i + 1 < args.len() {
@@ -501,9 +496,6 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
                     i += 1;
                 }
             }
-            "--voice" => {
-                options.voice = Some(required_string_value(args, &mut i, "--voice")?);
-            }
             "--tts-mmproj" => {
                 if i + 1 < args.len() {
                     options.tts_mmproj = Some(args[i + 1].as_str().into());
@@ -511,8 +503,7 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
                 }
             }
             "--realtime-vad" => {
-                options.realtime_vad =
-                    Some(required_string_value(args, &mut i, "--realtime-vad")?.into());
+                options.realtime_vad = Some(required_path_value(args, &mut i, "--realtime-vad")?);
             }
             "--qwen-omni-bf16" => {
                 if i + 1 < args.len() {
