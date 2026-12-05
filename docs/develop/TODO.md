@@ -123,8 +123,11 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       2026-12-05 在 x86 上实测定案：**选项 ③，不改内核**。
       三方原本就是三种结构：x86 CPU 路径用 clamp（`src/ops/math/exp.rs` 的 `FAST_EXP_CLAMP`，
       现为 ±88.0），ARM NEON 路径用的是上游 llama.cpp 的结构（`|n| > 126` 走慢路径，
-      **没有 clamp**），Vulkan shader 用 ±80（补偿算法需要 `1/den` 保持正规数，见
-      [TODO-020](#todo-020-vulkan-silu-的-f32-次正规数缺陷---已修复但饱和边界不可回退)）。
+      **没有 clamp**），Vulkan shader 的 SiLU 路径 mode 0 用 ±80（补偿算法需要 `1/den` 保持
+      正规数，见 [TODO-020](#todo-020-vulkan-silu-的-f32-次正规数缺陷---已修复但饱和边界不可回退)；
+      该路径的 mode 1 就是上面的 NEON 结构、mode 2 是精确 `exp`，不足一个整向量的 lane 一律走
+      mode 2。shader 侧另一个函数 `exp_accurate` 是 softmax / attention 路径用的高精度 exp，
+      不在这套比较里）。
       实测的饱和边界（x86 与核显两列是本机 AVX2 / Intel iGPU 实测；NEON 一列是 aarch64 上的
       既有记录，本次没有重测）：
 

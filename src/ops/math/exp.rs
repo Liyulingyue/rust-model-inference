@@ -2,11 +2,12 @@
 //!
 //! # Where the fast paths stop following `exp`
 //!
-//! There are three fast exponentials in the crate and they do not saturate at
-//! the same argument. The x86 and the shader columns were measured on
-//! 2026-12-05: AVX2 on an Intel Core Ultra, and the shaders' SiLU on its iGPU
-//! and on Lavapipe. The NEON column is the behaviour recorded on aarch64,
-//! not re-measured.
+//! The fast exponential that softmax, tanh and SiLU use exists in three
+//! structures, and they do not saturate at the same argument: the x86 AVX2
+//! kernel, the aarch64 NEON kernel, and the shaders' `exp_approx`.
+//! Measured on 2026-12-05: AVX2 on an Intel Core Ultra, and the shaders' SiLU
+//! on its iGPU and on Lavapipe. The NEON column is the behaviour recorded on
+//! aarch64, not re-measured.
 //!
 //! | | `exp_approx_avx2` | `exp_approx_neon` | the shaders' `exp_approx` |
 //! |---|---|---|---|
@@ -14,6 +15,12 @@
 //! | any argument from 88.0 up | 1.6516363e38 | follows `exp` to the last finite f32 | 5.5406225e34, already from 80.0 |
 //! | `exp(88.2)`, truly 2.017e38 | 1.6516363e38 | close to `exp` | 5.5406225e34 |
 //! | any argument at or below -87.68312 | 0 | follows `exp` down to -103.97 | 1.8048513e-35, already from -80.0 |
+//!
+//! The shaders' column is the SiLU path's mode 0, the one an x86 host picks.
+//! Mode 1 is the NEON structure above, and mode 2 is the exact `exp`; the
+//! lanes past the last full vector take mode 2 in every mode. The shaders'
+//! separate `exp_accurate` is a different function -- a more accurate one, on
+//! the softmax and attention paths -- and is not part of this comparison.
 //!
 //! The lower half of the x86 clamp never binds: the kernel flushes its scale
 //! to zero once `n` drops below -126, which is every argument at or below
