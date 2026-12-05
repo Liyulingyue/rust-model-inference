@@ -67,6 +67,16 @@ impl Kernel for Nvfp4<'_> {
             }
             return;
         }
+        #[cfg(target_arch = "aarch64")]
+        if crate::ops::has_neon() && std::arch::is_aarch64_feature_detected!("dotprod") {
+            for (out, row) in output[start..end]
+                .iter_mut()
+                .zip(self.0.chunks_exact(row_bytes).skip(start))
+            {
+                *out = unsafe { dot_neon(row, q8, scales) };
+            }
+            return;
+        }
         for (out, row) in output[start..end]
             .iter_mut()
             .zip(self.0.chunks_exact(row_bytes).skip(start))
@@ -91,6 +101,40 @@ fn dot(w: &[u8], q8: &[u8], scales: &[f32]) -> f32 {
         }
     }
     out
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn dot_neon(w: &[u8], q8: &[u8], scales: &[f32]) -> f32 {
+    use std::arch::aarch64::*;
+
+    let lut = vld1q_s8(E2M1_DOUBLED.as_ptr());
+    let mask = vdupq_n_u8(15);
+    let mut acc = vdupq_n_f32(0.0);
+    for (index, (weights, activations)) in w.chunks_exact(36).zip(q8.chunks_exact(64)).enumerate() {
+        let products = |offset: usize| {
+            let codes = vld1q_u8(weights.as_ptr().add(4 + offset));
+            let low = vqtbl1q_s8(lut, vandq_u8(codes, mask));
+            let high = vqtbl1q_s8(lut, vshrq_n_u8::<4>(codes));
+            let input = activations.as_ptr().add(offset * 2).cast();
+            let first = vld1q_s8(input);
+            let second = vld1q_s8(input.add(16));
+            let a = vcombine_s8(vget_low_s8(first), vget_low_s8(second));
+            let b = vcombine_s8(vget_high_s8(first), vget_high_s8(second));
+            vdotq_s32(vdotq_s32(vdupq_n_s32(0), low, a), high, b)
+        };
+        let sums = vpaddq_s32(products(0), products(16));
+        let first = scales[index * 2];
+        let second = scales[index * 2 + 1];
+        let scaled = [
+            SCALES[weights[0] as usize] * first,
+            SCALES[weights[1] as usize] * first,
+            SCALES[weights[2] as usize] * second,
+            SCALES[weights[3] as usize] * second,
+        ];
+        acc = vfmaq_f32(acc, vcvtq_f32_s32(sums), vld1q_f32(scaled.as_ptr()));
+    }
+    vaddvq_f32(acc)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -142,5 +186,23 @@ mod tests {
         if crate::ops::has_avx2_fma() {
             assert_eq!(unsafe { dot_avx2(&block, &[1; 64], &[1.0, 0.5]) }, 260.0);
         }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn nvfp4_neon_preserves_each_subblock_across_weight_blocks() {
+        if !crate::ops::has_neon() || !std::arch::is_aarch64_feature_detected!("dotprod") {
+            return;
+        }
+        let mut weights: Vec<u8> = (0..108).map(|index| (index * 97 + 37) as u8).collect();
+        for (index, block) in weights.chunks_exact_mut(36).enumerate() {
+            block[..4].copy_from_slice(&[0x20 + (index * 3) as u8, 0x31, 0x48, 0x7f]);
+        }
+        let input: Vec<u8> = (0..192).map(|index| (index * 19 + 11) as u8).collect();
+        let scales = [0.015, 0.013, 0.03, 0.021, 0.0095, 0.041];
+        let expected = dot(&weights, &input, &scales);
+        let actual = unsafe { dot_neon(&weights, &input, &scales) };
+        assert!(expected.abs() > 1.0);
+        assert!((actual - expected).abs() <= 1e-6 * expected.abs());
     }
 }

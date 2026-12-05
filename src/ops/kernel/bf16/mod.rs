@@ -22,17 +22,32 @@ pub mod neon;
 pub mod neon_q8;
 pub mod scalar;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActivationMode {
+    F32,
+    RoundedBf16,
+    ScalarReference,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct BF16Kernel<'a> {
     pub weight: &'a [u8],
-    bf16_input: bool,
+    activation: ActivationMode,
 }
 
 impl<'a> BF16Kernel<'a> {
     pub fn new(weight: &'a [u8]) -> Self {
         Self {
             weight,
-            bf16_input: false,
+            activation: ActivationMode::F32,
+        }
+    }
+
+    /// Round activations to BF16 before the normal projection dispatch.
+    pub(crate) fn with_rounded_input(weight: &'a [u8]) -> Self {
+        Self {
+            weight,
+            activation: ActivationMode::RoundedBf16,
         }
     }
 
@@ -47,7 +62,7 @@ impl<'a> BF16Kernel<'a> {
     pub fn with_bf16_input(weight: &'a [u8]) -> Self {
         Self {
             weight,
-            bf16_input: true,
+            activation: ActivationMode::ScalarReference,
         }
     }
 
@@ -70,7 +85,7 @@ impl<'a> BF16Kernel<'a> {
         ith: usize,
         nth: usize,
     ) {
-        if self.bf16_input {
+        if self.activation == ActivationMode::ScalarReference {
             // ponytail: per-worker scratch; share prepared BF16 input if conversion becomes costly.
             let rounded: Vec<u8> = input[..n_in]
                 .iter()
@@ -83,6 +98,14 @@ impl<'a> BF16Kernel<'a> {
             }
             return;
         }
+        let mut rounded;
+        let input = if self.activation == ActivationMode::RoundedBf16 {
+            rounded = input[..n_in].to_vec();
+            crate::ops::bf16_round_inplace(&mut rounded);
+            &rounded[..]
+        } else {
+            input
+        };
         #[cfg(target_arch = "x86_64")]
         {
             if n_in % 16 == 0 && crate::ops::has_avx512_fma() && crate::ops::has_avx512bw() {
@@ -258,11 +281,11 @@ pub fn matmul_bf16_vs_f32_range(
 
 impl<'a> Kernel for BF16Kernel<'a> {
     fn use_scalar_reference(&mut self) {
-        self.bf16_input = true;
+        self.activation = ActivationMode::ScalarReference;
     }
 
     fn rounds_bf16_input(&self) -> bool {
-        self.bf16_input
+        self.activation != ActivationMode::F32
     }
     fn bf16_bytes(&self) -> Option<&[u8]> {
         Some(self.weight)
@@ -332,10 +355,7 @@ impl<'a> Kernel for BF16Kernel<'a> {
     }
 
     fn supports_token_tiled_batching(&self, n_in: usize) -> bool {
-        if self.bf16_input {
-            return false;
-        }
-        if self.bf16_input {
+        if self.rounds_bf16_input() {
             return false;
         }
         #[cfg(target_arch = "x86_64")]
@@ -356,8 +376,7 @@ impl<'a> Kernel for BF16Kernel<'a> {
 
     /// Token-tiled batching for the standard f32-input path: the AVX-512
     /// (zmm) kernel when `n_in % 16 == 0`, otherwise the AVX2 kernel. The
-    /// bf16-input rounding contract (`use_scalar_reference`) keeps the
-    /// per-token path.
+    /// BF16 activation modes round inputs in the per-token path.
     fn forward_batched_rows(
         &self,
         input: &[f32],
@@ -368,7 +387,7 @@ impl<'a> Kernel for BF16Kernel<'a> {
         row_start: usize,
         row_end: usize,
     ) -> bool {
-        if self.bf16_input {
+        if self.rounds_bf16_input() {
             return false;
         }
         #[cfg(target_arch = "x86_64")]
@@ -446,6 +465,24 @@ mod tests {
         let mut output = [0.0f32; 2];
         kernel.forward(&[1.0, 2.0, 3.0], &mut output, 3, 2);
         assert_eq!(output, [14.0, 32.0]);
+    }
+
+    #[test]
+    fn bf16_kernel_rounds_input_for_single_and_batched_projection() {
+        const WIDTH: usize = 16;
+        let weight = bf16_bytes(&[1.0; WIDTH]);
+        let kernel = BF16Kernel::with_rounded_input(&weight);
+        let input = [[1.003; WIDTH], [1.006; WIDTH]];
+
+        let mut single = [0.0f32];
+        kernel.forward_prepared(&input[0], &[], &[], None, &mut single, WIDTH, 1, 0, 1);
+        assert!((single[0] - 16.0).abs() < 1e-6);
+
+        let mut batch = [0.0f32; 2];
+        kernel.forward_batched(input.as_flattened(), &mut batch, WIDTH, 1);
+        assert!((batch[0] - 16.0).abs() < 1e-6);
+        assert!((batch[1] - 16.125).abs() < 1e-6);
+        assert!(kernel.rounds_bf16_input());
     }
 
     #[test]

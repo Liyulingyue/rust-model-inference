@@ -1,6 +1,6 @@
 # LuceLoop 26B Fast validation
 
-Status on 2026-12-01 is **experimental**. The weight hashes, reference commits, and reproduction commands are in [README.md](README.md).
+Status on 2026-12-05 is **experimental**. The weight hashes, reference commits, and reproduction commands are in [README.md](README.md).
 
 ## Remote results
 
@@ -170,19 +170,40 @@ With weight repacking enabled, the same pinned mainline reference replayed IQ4_N
 
 Receipts, captures and diagnostic builds are under `/root/rmi-inkling-36206`.
 
+### Apple M3 Max
+
+On 2026-12-05, all three local GGUFs matched the pinned ModelScope SHA-256 hashes. The pinned mainline and legacy llama.cpp references used eight CPU threads with Accelerate, weight repacking, and flash attention disabled. Rust also used eight threads. The gates were relative L2 ≤ 2% and KL ≤ 0.01. [Reference builds, prompts, and hashes](README.md)
+
+#### Projection and attention follow-up
+
+Inkling 2 uses the default projection, softmax, and attention arithmetic. BF16 projections round activations inside the kernel before entering the standard SIMD dispatch. The F32 worker row-range, Vulkan wrapper dispatch, KV rollback, and NVFP4 NEON fixes retain their regressions.
+
+| Fixed-token replay | Numeric steps passed | Greedy IDs matched | Peak relative L2 | Peak KL |
+| --- | ---: | ---: | ---: | ---: |
+| CPU vs llama.cpp, three GGUFs and F16/F32 KV | 69/108 | 106/108 | 17.119% | 0.022408 |
+| CPU vs llama.cpp, IQ4_NL-16GB F32 KV, 1,281-token prompt | 0/2 | 1/2 | 7.182% | 0.021845 |
+| Strict MoltenVK vs CPU, capital prompt for all three GGUFs and both KV formats | 36/36 | 36/36 | `1.4720e-7` | `3.1446e-12` |
+
+In the reference diagnosis, a normalized FFN input difference of about `1.42e-7` relative L2 moved one Q8_0 activation code from −30 to −31. Expert routing can amplify that rounding change across repeated visits. The ARM-specific arithmetic at `fcdaedda5` passed 108/108 short steps and both sliding-window steps on the M3 Max. The pinned replay and tensor traces retain that diagnosis for comparison with the default path.
+
+CLI, JSON HTTP, SSE, and context overflow passed all 18 weight, KV, and compute-policy combinations. Single and grouped JEV passed all nine F32 combinations. With F32 KV and CPU, all three GGUFs answered Paris and 8 and attributed the blue sky to atmospheric scattering. The IQ4_NL-16GB tool fixture returned a tool call through JSON and SSE and used its result in the next turn. With the ICD disabled, strict Vulkan reported a missing device and Auto passed generation, SSE, and overflow on CPU.
+
+The library run had 2,154 passes, 306 ignored, and the same seven failures as the local baseline. Rustfmt and the Vulkan/parity-trace all-targets check passed. The GGUF replay and performance figures cover Apple ARM64.
+
+With UD-Q8_K_XL and F32 KV, the five-token capital prompt and six fixed output steps took 4.522 s on pinned llama.cpp CPU, 2.872 s on Rust CPU, and 3.154 s with MoltenVK output projection. The earlier Rust CPU path took 4.553 s in the same comparison. These are four-run medians after warmup on M3 Max with eight inference threads and other local workloads active.
+
 ## Coverage and remaining work
 
 | Capability | Weight / KV | CPU | Auto | Strict Vulkan |
 | --- | --- | --- | --- | --- |
-| Generation and independent same-weight logits | IQ4_NL / F32 and F16 | CLI, JSON and SSE passed. Numeric and greedy gates failed. | CLI, JSON and SSE passed with Vulkan submissions. Numeric and greedy gates failed. | CLI, JSON and SSE passed with Vulkan submissions. Numeric and greedy gates failed. |
-| Generation and independent same-weight logits | IQ4_NL-16GB / F32 and F16 | CLI, JSON and SSE passed. The numeric gate failed for both KV modes. F32 also missed one greedy ID. | Same results with Vulkan submissions. | Same results with Vulkan submissions. |
-| Generation and independent same-weight logits | Legacy BF16/NVFP4 / F32 and F16 | CLI, JSON and SSE passed. Greedy IDs matched. The numeric gate failed. | Same results with Vulkan submissions. | Same results with Vulkan submissions. |
-| Single and grouped text JEV | All three / F32 | Both passed for all three files. | Both passed for all three files with Vulkan submissions. | Both passed for all three files with Vulkan submissions. |
-| Replay across the sliding window | IQ4_NL-16GB / F32 | Both greedy IDs matched after 1,281 tokens. One step exceeded the relative L2 limit. | Unmeasured at this input length | Unmeasured at this input length |
+| Generation on Apple M3 Max | All three / F32 and F16 | CLI, JSON HTTP, SSE and context overflow passed | Same checks passed with Vulkan submissions | Same checks passed with Vulkan submissions |
+| Single and grouped text JEV on Apple M3 Max | All three / F32 | Both passed | Both passed with Vulkan submissions | Both passed with Vulkan submissions |
+| Short fixed-token replay on Apple M3 Max | All three / F32 and F16 | 69/108 numeric steps passed and 106/108 greedy IDs matched | Fixed-token replay unmeasured | Capital replay matched all 36 CPU greedy IDs and passed both numeric limits |
+| Replay across the sliding window on Apple M3 Max | IQ4_NL-16GB / F32 | 0/2 numeric steps passed and 1/2 greedy IDs matched after 1,281 tokens | Unmeasured at this input length | Unmeasured at this input length |
 | Batched prompt, full-model Vulkan | All three | Prefill currently visits one token at a time | CPU layer visits | CPU layer visits |
-| Optional DSpark draft | BF16 `mtp.safetensors` | Downloaded and verified, runtime pending | Runtime pending | Runtime pending |
+| Optional DSpark draft | IQ4_NL with converted `mtp.safetensors` | [CLI, HTTP and SSE matched plain greedy output](#the-runtime-side) | Unmeasured | Unmeasured |
 
-The Vulkan path uses the shared output linear kernel. For an IQ4_NL head, it widens codebook values to signed bytes while preserving the original FP16 block scales. The CPU executes relative-position attention, short convolution, loop state, routing and expert projections. Reusing the existing Qwen35 DSpark verifier requires a different state interface. Inkling 2 will need draft inputs from its target-layer taps and rollback of per-visit KV and convolution state. Tool calls and external vision projectors remain unimplemented. The replay probes the sliding-window boundary at one prompt length with IQ4_NL-16GB and F32 KV.
+The Vulkan path uses the shared output linear kernel. For an IQ4_NL head, it widens codebook values to signed bytes while preserving the original FP16 block scales. The CPU executes relative-position attention, short convolution, loop state, routing and expert projections. See the tool calling and DSpark results below. The replay probes the sliding-window boundary at one prompt length with IQ4_NL-16GB and F32 KV.
 
 The review checked the legacy visit-to-layer fold, separated the replay caches, corrected the Q8_0 activation block contract for 1,152-wide IQ4_NL experts, and handled output reasoning and stop tokens. The first remote library baseline was 1,848 passed, 9 failed and 132 ignored. A Vulkan/parity-trace all-targets check passed before the last review edits. The macOS ARM64 release-fast library run completed with 1,865 passed, 0 failed, and 129 ignored. This included the synthetic IQ4_NL tail-block, NVFP4 scale, depth mix, short convolution, and reasoning tests. The pre-merge source passed the Vulkan/parity-trace all-targets compile check on macOS.
 
@@ -299,6 +320,17 @@ The upstream reference for the whole path is
 `ggml-org/llama.cpp@master` (`src/models/dflash.cpp::build_inject_ctx_mix`,
 `src/models/dspark.cpp`, `src/models/inkling2-loop.cpp` for the visit
 numbering).
+
+### Rejection across a wrapped KV cache
+
+The verifier saves KV slots before draft writes and restores rejected rows in reverse order. The two-slot regression matched the next plain logits within 10⁻⁶ with F16 and F32 KV and zero or one accepted draft.
+
+The real-weight IQ4_NL CLI matched plain greedy output on 20-token and 1,050-token prompts, including rejections past the 1,024-token window. Plain and speculative CPU HTTP also matched through JSON and SSE.
+
+```bash
+cargo test --locked --profile release-fast --lib \
+  models::inkling2::forward::tests::rejected_drafts_restore_wrapped_kv_rows -- --exact
+```
 
 **Known limitation**: the Inkling 2 forward visits one token at a time
 (the loop's short convolution state and the per-visit caches are

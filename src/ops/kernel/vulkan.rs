@@ -477,6 +477,45 @@ mod tests {
     }
 
     #[test]
+    fn wrapper_preserves_ggml_prepared_dispatch() {
+        struct Probe;
+        impl Kernel for Probe {
+            fn forward_prequantized(
+                &self,
+                _: &[u8],
+                _: &[f32],
+                _: &mut [f32],
+                _: usize,
+                _: usize,
+                _: usize,
+                _: usize,
+            ) {
+                panic!("expected the GGML prepared path");
+            }
+
+            fn forward_prepared_ggml(
+                &self,
+                input: &[f32],
+                _: &[u8],
+                _: &[f32],
+                _: Option<&[BlockQ8K]>,
+                output: &mut [f32],
+                _: usize,
+                _: usize,
+                _: usize,
+                _: usize,
+            ) {
+                output.copy_from_slice(input);
+            }
+        }
+
+        let wrapped = VulkanKernel::wrap(Box::new(Probe), GGMLType::F32);
+        let mut output = [0.0];
+        wrapped.forward_prepared_ggml(&[3.0], &[], &[], None, &mut output, 1, 1, 0, 1);
+        assert_eq!(output, [3.0]);
+    }
+
+    #[test]
     fn offload_enabled_tracks_explicit_policy_scopes() {
         use crate::compute::ComputePolicy;
         let original = ComputePolicy::legacy();
@@ -1916,6 +1955,21 @@ impl Kernel for VulkanKernel<'_> {
     ) {
         self.inner
             .forward_prepared(input, q8, scales, q8k, output, n_in, n_out, ith, nth);
+    }
+    fn forward_prepared_ggml(
+        &self,
+        input: &[f32],
+        q8: &[u8],
+        scales: &[f32],
+        q8k: Option<&[BlockQ8K]>,
+        output: &mut [f32],
+        n_in: usize,
+        n_out: usize,
+        ith: usize,
+        nth: usize,
+    ) {
+        self.inner
+            .forward_prepared_ggml(input, q8, scales, q8k, output, n_in, n_out, ith, nth);
     }
     fn forward_f16_strict(
         &self,
