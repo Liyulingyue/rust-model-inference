@@ -1,6 +1,22 @@
 use super::Weight;
 use crate::core::thread_pool::ComputePool;
-use crate::ops::dot_f32;
+
+fn dot_wide(a: &[f32], b: &[f32]) -> f32 {
+    let (a, a_tail) = a.as_chunks::<8>();
+    let (b, b_tail) = b.as_chunks::<8>();
+    // Independent F64 sums let the compiler vectorize the widened accumulation.
+    let mut sums = [0.0f64; 8];
+    for (a, b) in a.iter().zip(b) {
+        for i in 0..8 {
+            sums[i] += f64::from(a[i] * b[i]);
+        }
+    }
+    let mut sum = sums.into_iter().sum::<f64>();
+    for (&a, &b) in a_tail.iter().zip(b_tail) {
+        sum += f64::from(a * b);
+    }
+    sum as f32
+}
 
 impl Weight<'_> {
     /// Multiply packed weights by unrounded F32 activations. Decode a weight
@@ -22,7 +38,7 @@ impl Weight<'_> {
             for col in start..end {
                 self.embedding_lookup(col as u32, &mut unpacked);
                 for (row, x) in input.chunks_exact(width).enumerate() {
-                    let value = dot_f32(x, &unpacked, width);
+                    let value = dot_wide(x, &unpacked);
                     // Each worker owns disjoint columns in every output row.
                     // The checked shapes bound the offset and compute joins all workers.
                     unsafe { out.add(row * columns + col).write(value) }

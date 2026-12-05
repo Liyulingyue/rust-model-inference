@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 #[cfg(feature = "vulkan")]
 thread_local! {
@@ -126,6 +126,8 @@ pub struct ComputePool {
     n_threads: usize,
     inner: Arc<Inner>,
     threads: Vec<std::thread::JoinHandle<()>>,
+    // The workers read one shared job slot until the dispatcher reclaims it.
+    dispatch: Mutex<()>,
 }
 
 struct Inner {
@@ -200,6 +202,7 @@ impl ComputePool {
                     gpu_disabled_workers: AtomicUsize::new(0),
                 }),
                 threads: Vec::new(),
+                dispatch: Mutex::new(()),
             };
         }
 
@@ -239,6 +242,7 @@ impl ComputePool {
             n_threads,
             inner,
             threads,
+            dispatch: Mutex::new(()),
         }
     }
 
@@ -299,6 +303,7 @@ impl ComputePool {
             return;
         }
 
+        let _dispatch = self.dispatch.lock().expect("ComputePool dispatch panicked");
         let boxed = Box::new(f);
         let data_ptr = Box::into_raw(boxed) as usize;
 
@@ -367,6 +372,7 @@ impl ComputePool {
             return;
         }
 
+        let _dispatch = self.dispatch.lock().expect("ComputePool dispatch panicked");
         wait_while(|| self.inner.n_complete.load(Ordering::Acquire) < self.n_threads as i32);
         std::sync::atomic::fence(Ordering::SeqCst);
 
@@ -567,5 +573,34 @@ mod tests {
         let mut seen = seen.lock().unwrap().clone();
         seen.sort_unstable();
         assert_eq!(seen, (0..7).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn concurrent_dispatches_keep_their_own_work() {
+        let pool = ComputePool::new(4);
+        let ready = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..128 {
+                    let calls = AtomicUsize::new(0);
+                    ready.wait();
+                    pool.compute(|_, _| {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                    });
+                    assert_eq!(calls.load(Ordering::Relaxed), pool.n_threads());
+                }
+            });
+            scope.spawn(|| {
+                for _ in 0..128 {
+                    let calls = Arc::new(AtomicUsize::new(0));
+                    let worker_calls = Arc::clone(&calls);
+                    ready.wait();
+                    pool.compute_with_chunks(8, move |_, _| {
+                        worker_calls.fetch_add(1, Ordering::Relaxed);
+                    });
+                    assert_eq!(calls.load(Ordering::Relaxed), 8);
+                }
+            });
+        });
     }
 }
