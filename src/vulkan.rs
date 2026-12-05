@@ -21,12 +21,13 @@ pub(crate) mod matmul_iq;
 pub(crate) mod matmul_iq4_xs;
 #[cfg(feature = "vulkan")]
 pub(crate) mod matmul_q4k;
-// The K-quant shader arithmetic, simulated on the CPU. It needs no device
-// and no GPU feature beyond the module it lives in, and it is not
-// architecture-specific: the shader transcribes the shared K-quant order
-// (`src/ops/quant/kquant_i32_first.rs`), so the check runs wherever the
-// tests run.
-#[cfg(feature = "vulkan")]
+// The K-quant shader arithmetic, simulated on the CPU, for the tests only:
+// nothing outside the tests calls it, so a non-test build would only warn
+// about it. It needs no device and no GPU feature beyond the module it lives
+// in, and it is not architecture-specific: the shader transcribes the shared
+// K-quant order (`src/ops/quant/kquant_i32_first.rs`), so the check runs
+// wherever the tests run.
+#[cfg(all(test, feature = "vulkan"))]
 pub(crate) mod kquant_parity;
 #[cfg(feature = "vulkan")]
 pub(crate) mod nemotron_h;

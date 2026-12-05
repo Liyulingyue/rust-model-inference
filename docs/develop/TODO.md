@@ -510,16 +510,17 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       （与 CLI 实际想要的 F16 相反）：**`Default` 的零值不成立时才真该用 `new()`**
       或干脆不给 `Default`。
 
-- [ ] **K-quant 的 CPU 侧 parity 模拟只覆盖 tiled shader，默认 row 与 cooperative 两条路径没有对照** —
-      `src/vulkan/kquant_parity.rs` 只对 `*_matmul_tiled_dp4a.comp` 两份 shader 做了 CPU 侧
-      算术模拟；默认的 `q4_k_matmul.comp` / `q5_k_matmul.comp`（row）与 rows=1 decode 走的
-      `*_cooperative.comp` **没有**任何 CPU 侧对照，而 CI 的 x86 runner 上没有 GPU。
-      后果：这三条路径的位级一致性目前只靠 aarch64 真机 + Intel iGPU 的手工对拍保证，
-      以后再改 shader 就没有回归网。
-      待做：把模拟矩阵扩到 Q4_K/Q5_K × {row, cooperative, tiled} × {NEON 模式, 可移植模式}，
-      全部逐位等于 `src/ops/quant/kquant_i32_first.rs` 的规范顺序；或者在 CI 里加一个软件
-      Vulkan runner 跑真机 shader。
-      详见 [TODO-082](#todo-082-k-quant-的-cpu-侧-parity-模拟只覆盖-tiled-shader默认-row-与-cooperative-两条路径没有对照)。
+- [x] **K-quant 的 CPU 侧 parity 模拟只覆盖 tiled shader，默认 row 与 cooperative 两条路径没有对照** —
+      2026-12-05 完成。两层，互补。`src/vulkan/kquant_parity.rs` 转写全部六份 K-quant
+      shader（Q4_K/Q5_K × {row, cooperative, tiled}），每份都与 `kquant_i32_first.rs` 的规范
+      顺序逐位对拍，并且每份的 F32 语句序列都与 shader 源码绑定——改一条语句测试就红，
+      它管的是**舍入顺序**。新的设备测试 `k_quant_gpu_matches_cpu_bitwise_on_synthetic_weights`
+      让真 shader 跑合成权重，CI 的 `vulkan` job 在 Lavapipe 上跑它两遍（默认、tiled）——
+      它管的是绑定看不见的**整数部分**（取错 nibble、用错 scale、`qh` 的位、尾块寻址）。
+      在 shader 里注入整数错误试过：绑定全绿，设备测试变红。注意 Lavapipe 把 `fma` 编成
+      先乘后加，所以那里 Q5_K 只验到容差，Q4_K 逐位。原条目里「× {NEON 模式, 可移植模式}」
+      一维已过时（规范顺序统一后 shader 不分模式）。
+      详见 [TODO-082](#todo-082-k-quant-的-cpu-侧-parity-模拟只覆盖-tiled-shader默认-row-与-cooperative-两条路径没有对照---已完成2026-12-05)。
 
 ### K-quant multi-row tile（vec_dot_q4k_q8k_avx2 / vec_dot_q6k_q8k_avx2）
 
@@ -5736,7 +5737,118 @@ CPU 内核各自只有一种实现（标量 / NEON），没有「两个架构各
 本条目还没做。
 
 
-### TODO-082: K-quant 的 CPU 侧 parity 模拟只覆盖 tiled shader，默认 row 与 cooperative 两条路径没有对照
+### TODO-082: K-quant 的 CPU 侧 parity 模拟只覆盖 tiled shader，默认 row 与 cooperative 两条路径没有对照 — ✅ 已完成（2026-12-05）
+
+**状态：已完成**（2026-12-05）。两层，互补：
+
+* `src/vulkan/kquant_parity.rs` 的模拟矩阵是 Q4_K/Q5_K × {row, cooperative, tiled} 六份
+  shader，每份逐位等于 `kquant_i32_first.rs` 的规范顺序，并且每份的 F32 语句序列都与
+  shader 源码绑定——改一条语句测试就红。它管的是**舍入顺序**。
+* 设备测试 `k_quant_gpu_matches_cpu_bitwise_on_synthetic_weights` 让真 shader 跑合成权重，
+  不依赖模型文件、不跳过软件 Vulkan。CI 的 `vulkan` job 在 Lavapipe 上跑它两遍（默认一遍、
+  `RMI_GPU_KQUANT_TILED=1` 一遍），六份 shader 都到。它管的是源码绑定看不见的**整数部分**：
+  取错 nibble、用错 scale、`qh` 的位对应错、尾块寻址错。
+
+#### 完成记录（2026-12-05）
+
+动了三处：`src/vulkan/kquant_parity.rs`（转写、绑定、测试向量）、`src/vulkan/matmul_iq.rs`
+（新测试，外加两处注释更正）、`.github/workflows/ci.yml`（一步），以及 `src/vulkan.rs` 里
+模块声明的一行（见下面「只给测试用」）。shader、SPIR-V、非测试代码的逻辑都没改。
+
+**做了什么**：
+
+- **转写**：row 两份（`q4_k_matmul.comp` / `q5_k_matmul.comp`）的整数部分按 shader 的 lane
+  布局重放——每个 lane 持有每个 32 值组里的 4 个位置；Q4_K 的一个 word 同时装着一对组的
+  低 / 高 nibble，Q5_K 的第 5 位来自 `qh`——F32 语句逐条照抄。cooperative 两份等于 row 的
+  转写：八个 lane 交换的是同样的整数，之后执行的是同样的语句，所以写成带说明的薄包装。
+  tiled 两份只改名（`q4_k_tiled_shader_dot` / `q5_k_tiled_shader_dot`），函数体没动。
+- **源码绑定**：`float_statements` 按顺序取出每份 shader 里所有涉及 F32 的行，测试断言它与
+  转写时固定的语句序列完全相同（六份分别是 12 / 14 / 15 / 22 / 20 / 24 条）。失败消息指出
+  是第几条、现在读作什么。
+- **变异测试**：对每份 shader 施加会改变累加顺序的改动——交换两条加法、把乘法融进加法、
+  先把 lane 转成浮点再求和、重新结合两个乘积——共 22 处，绑定都必须变红。
+- **被固定的语句确实决定位值**：每种被打乱的顺序都要在至少一个测试向量上与规范顺序逐位
+  不同，否则绑定固定的就是一句摆设。为了做到这一点踩了三个坑，都记在测试的注释里：
+  - 差异会在中途出现、又在结尾前「愈合」。只比较整条向量的最终值时，「主项融合」在
+    seed 1–5 上都与规范顺序相同；逐个前缀（1 到 16 个 super-block）比较，6 个 seed 里
+    才有 13 处不同。所以测试比较每一个前缀。
+  - 「每条 lane 先转 F32 再求和」在随机数据上看不出来：每条 lane 的部分和与浮点累加都
+    小于 2^24 时两种做法都是精确的。要一个饱和向量（nibble 全 15、scale 全 63、激活全
+    127，再压低两个 nibble）才差出 1 ulp。
+  - 余量最薄的是「两个乘积重新结合」：约 1% 的 super-block 上才改变舍入。
+- **NaN 不能逐位比**：原始随机字节流里 1/32 的 f16 是 inf 或 NaN。seed 4 的 `dmin` 是个
+  sNaN 时，参考实现得到 `-NaN`、转写得到 `+NaN`。两段源码的语句相同，但 LLVM 把转写里的
+  「加上取负后的项」编成了 `vsubss`（减去未取负的项），而参考实现里取负是独立的一步；
+  x86 的减法不翻 NaN 的符号位，IEEE 754 也不规定运算产生的 NaN 的符号。所以原始字节流
+  那一族按「相同，或两边都是 NaN」比，有限 scale 那一族严格逐位（并断言结果有限）。
+- **设备测试**：`matmul_iq.rs` 的 `k_quant_gpu_matches_cpu_bitwise_on_synthetic_weights`。
+  权重来自 `kquant_parity::vectors`（测试专用的合成权重，f16 scale 都是有限值）。rows=1
+  走 cooperative，rows=4 走 row；设了 `RMI_GPU_KQUANT_TILED=1` 之后两遍都走 tiled。三种
+  行宽——256（单个 super-block）、2048（刚好一个满块）、3072（8 + 4，带尾块）——列数 250
+  （不是 8 的倍数，最后一个 workgroup 不完整）。
+- **Lavapipe 上 Q5_K 不逐位**：Q4_K 在 llvmpipe 上条条路径逐位；Q5_K 在 `n_in=2048` 上有
+  119/250（cooperative）、416/1000（row）个值与 CPU 不同，差 1–16 ulp（`n_in=256` 时逐位：
+  只有一块时 `fma(a, b, 0)` 与先乘后加相同）。llvmpipe 把 `fma(a, b, c)` 编成先乘后加：
+  它的输出与 CPU 的「不融合」算法逐位比，256/256、1024/1024 全等；相对「各项绝对值之和」
+  的偏差最大 1.1e-7。所以软件设备上只有 Q5_K 给容差——各项绝对值之和的 2^-20，比实测高
+  约 8 倍——其余一律逐位。「shader 里保留 fma」归源码绑定管。
+- **`kquant_parity` 模块改成只给测试用**（`#[cfg(all(test, feature = "vulkan"))]`）：它的
+  函数在非测试构建里本来就没被调用，`cargo check --features vulkan --lib` 为它报 14 条
+  "never used"，改后 0 条。
+- **clippy**（`cargo clippy --features vulkan --profile test --lib`；CI 不跑它）：整个 crate
+  约 2400 条警告、20 个 error，都在别的文件里，原来就有。新代码上只有风格提示；转写里
+  `block_total = block_total + minimum_term;` 这种写法是有意的——逐行对应 shader 的语句，
+  不写成 `+=`——加了带理由的 `#[allow(clippy::assign_op_pattern)]`。
+
+**验收**：
+
+- CI 等价的过滤串 `vulkan::kquant_parity::tests::`：4/4 通过
+  （`cargo test --profile release-fast --features vulkan --lib`）。
+- 在真实文件上对调 `q4_k_matmul.comp` 的两条累加语句、重新编译：
+  `every_shader_s_float_statements_are_the_transcribed_ones` 变红，消息是
+  「statement 8 reads `block_total = block_total + main_term;`, not
+  `block_total = block_total + minimum_term;`」。已还原。
+- 真机（Intel Graphics (MTL)，`Qwen3-0.6B-UD-Q3_K_XL.gguf`）：
+  `vulkan::matmul_iq::gpu_cpu_parity::iq_and_k_quant_gpu_matches_cpu_bitwise_on_real_weights`
+  通过，Q4_K / Q5_K 的 rows=1（cooperative）与 rows=2（row kernel）都与 CPU 逐位相同。
+  这是改动前就有的基线，转写与它一致。
+- 合成权重的设备测试，四种组合都通过（`--profile release-fast`）：核显默认 / 核显
+  `RMI_GPU_KQUANT_TILED=1` 三种行宽全部逐位；Lavapipe 默认 / Lavapipe tiled 上 Q4_K 逐位、
+  Q5_K 在容差内。
+- **注入整数错误**：在 `q5_k_matmul.comp` 的整数行里把 `qh` 的位移错一位，在
+  `q4_k_matmul_tiled_dp4a.comp` 里把低 nibble 掩码 `0x0f` 改成 `0x07`，重新生成 SPIR-V 后
+  编译（本机 `glslangValidator` 重建的 SPIR-V 与仓库里的逐字节相同）。源码绑定 4/4 仍然
+  全绿——它只看浮点行；设备测试在核显和 Lavapipe 上都变红：默认那遍
+  `q5_k rows=4: GPU vs CPU 1024/1024 values differ`，tiled 那遍在 `q4_k rows=1` 就红
+  （做这一步时测试还只有一种行宽）。已还原，`bash scripts/vulkan-shaders.sh check` 通过。
+- CI 的原样命令（dev profile、`--locked`、`--ignored`）在本机 Lavapipe 上两遍都跑通，每遍
+  约 3.7 秒；同一个 dev profile 二进制在核显上两遍也通过。
+
+**对原条目的更正**：
+
+- 「× {NEON 模式, 可移植模式}」这一维已过时：规范顺序（TODO-080）统一之后 shader 不再
+  分模式。现在的矩阵是 2 个格式 × 3 条路径。
+- 第 3 点（cooperative 的 per-block barrier）落到转写上，就是「整数在 barrier 之后才乘
+  block scale」——也就是 cooperative 转写等于 row 转写这件事本身，不需要单独的顺序。
+- 第 2 项「给 CI 加一个软件 Vulkan runner」也过时了：CI 的 `vulkan` job 早就装了 Lavapipe
+  （`mesa-vulkan-drivers`），并在上面跑别的算子的设备测试（`batched_linear_device_review_`、
+  idol 的 device attention、RMS norm 的两条）。缺的只是把 K-quant 的一条放进去。
+- 「rows=1 走 cooperative」只在没有设 `RMI_GPU_KQUANT_TILED` 时成立。设了之后 tiled kernel
+  不等第二行，单行也走它——cooperative 的切换发生在普通路径里，开了 tiled 根本不进普通
+  路径；注入实验里 tiled 那遍在 `q4_k rows=1` 就红，是直接证据。`matmul_iq.rs` 里原来两个
+  tiled 测试的注释写的是「tiled 只在多于一行时才走」，已改正。
+
+**没做的 / 仍然缺的**：
+
+- **Lavapipe 上 Q5_K 只能验到容差。**llvmpipe 不做真正的融合乘加，所以「把 `fma` 拆成乘加」
+  这种改动在 CI 的设备测试上看不出来（只差 1–2 ulp）——那归源码绑定管。硬件设备上仍是逐位。
+- `iq_and_k_quant_gpu_matches_cpu_bitwise_on_real_weights` 没动：它仍然跳过软件 ICD 并报
+  `ok`，依赖本地模型文件，只在有 GPU 的机器上有意义。CI 上跑的是合成权重，不是真实张量。
+- 源码绑定只读 GLSL 文本的 F32 层。整数部分现在由 CI 上的设备测试查；它查不到的仍有
+  两类：真实模型特有的形状（合成测试覆盖的是 256 / 2048 / 3072 三种行宽），以及只在
+  硬件设备上才出现的驱动行为。
+
+#### 原条目的记录（2026-12-02）
 
 **现状**（2026-12-02 review `#293` 时查证）：`src/vulkan/kquant_parity.rs` 只对两份
 tiled DP4A shader（`q4_k_matmul_tiled_dp4a.comp` / `q5_k_matmul_tiled_dp4a.comp`）
