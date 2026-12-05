@@ -108,8 +108,8 @@ impl<'a> Projection<'a> {
 
 fn finish_projection(output: &mut [f32], bias: Option<&[f32]>, convolution: bool) {
     if let Some(bias) = bias {
-        // PyTorch's device Conv2d adds bias to an already materialized BF16 convolution.
-        if convolution {
+        // PyTorch on CUDA and ROCm materializes the BF16 convolution before adding bias.
+        if convolution && !cfg!(target_os = "macos") {
             round(output);
         }
         for row in output.chunks_exact_mut(bias.len()) {
@@ -226,13 +226,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn convolution_adds_bias_after_rounding_the_accumulator() {
-        // 1.003 rounds to 1 in BF16. The BF16 bias then cancels it.
+    fn convolution_matches_the_reference_bias_cast() {
         let mut conv = [1.003];
         let mut linear = conv;
         finish_projection(&mut conv, Some(&[-1.0]), true);
         finish_projection(&mut linear, Some(&[-1.0]), false);
-        assert_eq!(conv, [0.0]);
+        let expected = if cfg!(target_os = "macos") {
+            linear[0]
+        } else {
+            0.0
+        };
+        assert!((conv[0] - expected).abs() < 1e-5, "{conv:?}");
         assert!(linear[0] > 0.0029);
     }
 }

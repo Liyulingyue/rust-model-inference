@@ -19,7 +19,7 @@ Tile indices, replication, patch permutations, baked row selection, checkpoint s
 
 ### Reproduce
 
-Install the reference wheel and Diffusers in a local virtual environment with a ROCm or CUDA PyTorch. The scripts below use the published reference without changing its inference operators. Set `bundle` to the Diffusers snapshot directory and `tool` to `tools/oracle/kandinsky-imagesr`.
+Install the reference wheel and Diffusers in a local virtual environment with PyTorch. Select the official reference backend with `--device cuda` for CUDA or ROCm, `--device mps` for Apple Silicon, or `--device cpu`. Set `bundle` to the Diffusers snapshot directory and `tool` to `tools/oracle/kandinsky-imagesr`.
 
 ```sh
 tool=tools/oracle/kandinsky-imagesr

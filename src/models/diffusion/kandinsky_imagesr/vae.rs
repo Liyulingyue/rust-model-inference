@@ -25,16 +25,21 @@ impl Norm {
 
     fn forward(&self, run: &Run<'_, '_, '_>, x: &[f32], side: usize) -> Result<Vec<f32>, String> {
         let channels = self.weight.len();
-        if !run.bf16_stats {
-            // Decoder GroupNorm runs in F32 under autocast.
-            return group_norm_ncthw(
+        let bf16_output = cfg!(target_os = "macos");
+        if bf16_output || !run.bf16_stats {
+            // The macOS reference keeps F32 moments and writes BF16 before SiLU.
+            let mut output = group_norm_ncthw(
                 x,
                 [channels, 1, side, side],
                 GROUPS,
                 &self.weight,
                 &self.bias,
                 GROUP_NORM_EPS,
-            );
+            )?;
+            if bf16_output {
+                round(&mut output);
+            }
+            return Ok(output);
         }
         let plane = side * side;
         if plane == 0 || x.len() != channels * plane || channels % GROUPS != 0 {
@@ -488,4 +493,51 @@ fn upsample(x: &[f32], side: usize, pool: &rayon::ThreadPool) -> Vec<f32> {
             });
     });
     out
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use crate::compute::ComputePolicy;
+    use crate::core::thread_pool::ComputePool;
+    use crate::ops::kernel::{QuantizedTensor, Weight};
+    use std::sync::Arc;
+
+    #[test]
+    fn encoder_group_norm_matches_the_macos_reference() {
+        let cpu = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let weight = Weight::from_quantized(QuantizedTensor::F32 {
+            data: vec![1.0],
+            n_in: 1,
+            n_out: 1,
+        });
+        let mut linear = LinearExecutor::new(
+            ComputePolicy::Cpu,
+            vec![LinearBinding::weight_only(&weight)],
+            1,
+            Arc::new(ComputePool::new(1)),
+        )
+        .unwrap();
+        let mut attention = Attention::new(&cpu, ComputePolicy::Cpu).unwrap();
+        let run = Run {
+            linear: &mut linear,
+            attention: &mut attention,
+            cpu: &cpu,
+            bf16_stats: true,
+        };
+        let norm = Norm {
+            weight: vec![1.0; GROUPS],
+            bias: vec![0.0; GROUPS],
+        };
+        let input = [0.25, 1.25, 3.5, 0.03515625].repeat(GROUPS);
+        let output = norm.forward(&run, &input, 2).unwrap();
+        // BF16 PyTorch GroupNorm on macOS, with one channel per group.
+        let expected = [-0.734375, -0.0064086914, 1.6328125, -0.890625];
+        for (&value, expected) in output.iter().zip(expected.into_iter().cycle()) {
+            assert!((value - expected).abs() < 1e-4, "{value} versus {expected}");
+        }
+    }
 }

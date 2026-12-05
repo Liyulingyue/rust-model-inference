@@ -51,6 +51,7 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--scale", type=int, choices=(1, 2, 4), required=True)
     parser.add_argument("--image", type=Path)
+    parser.add_argument("--device", choices=("cuda", "mps", "cpu"), default="cuda")
     parser.add_argument("--trace", action="store_true")
     parser.add_argument("--repeat", type=int, default=1)
     args = parser.parse_args()
@@ -58,14 +59,16 @@ def main():
         parser.error("--repeat must be positive")
     args.out.mkdir(parents=True, exist_ok=True)
     torch.set_num_threads(4)
+    synchronize = {"cuda": torch.cuda.synchronize, "mps": torch.mps.synchronize}.get(args.device)
     start = time.perf_counter()
     if args.gguf:
-        pipe = load_quantized_pipeline(str(args.bundle), args.gguf, "cuda")
+        pipe = load_quantized_pipeline(str(args.bundle), args.gguf, args.device)
     else:
         pipe = KandinskyImageSRPipeline.from_pretrained(
             str(args.bundle), dtype=torch.bfloat16, local_files_only=True,
-        ).to("cuda")
-    torch.cuda.synchronize()
+        ).to(args.device)
+    if synchronize:
+        synchronize()
     load_time = time.perf_counter() - start
     source = args.image or args.out / "input.png"
     if args.image is None:
@@ -119,11 +122,13 @@ def main():
         start = time.perf_counter()
         with torch.no_grad():
             result = pipe(str(source), upscale_factor=args.scale).images[0]
-            torch.cuda.synchronize()
+            if synchronize:
+                synchronize()
         timings.append(time.perf_counter() - start)
     result.save(args.out / "oracle.png")
     (args.out / "oracle.json").write_text(json.dumps({
-        "torch": torch.__version__, "device": torch.cuda.get_device_name(),
+        "torch": torch.__version__,
+        "device": torch.cuda.get_device_name() if args.device == "cuda" else args.device,
         "load_s": load_time, "inference_s": timings, "output": result.size,
     }, indent=2) + "\n")
 
