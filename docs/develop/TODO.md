@@ -119,20 +119,64 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       GPU 与 CPU 路径的取舍定下来再改。
       **仍待做**：评估 Q4_0 NEON kernel（`q4_0/neon.rs`，逐 block 标量点积 +
       逐行累加、无行分块）是否按 TODO-001 的 x86 重写思路同步改造。
-- [ ] **AVX2 的 `exp_approx` clamp 与 shader 的 ±80、与上游的无 clamp 结构三者不一致** —
-      x86 CPU 路径用 clamp（`src/ops/math/exp.rs` 的 `FAST_EXP_CLAMP`，现为 ±88.0），
-      ARM NEON 路径用的是上游 llama.cpp 的结构（`|n| > 126` 走慢路径，**没有 clamp**），
-      Vulkan shader 用 ±80（补偿算法需要 `1/den` 保持正规数，见
+- [x] **AVX2 的 `exp_approx` clamp 与 shader 的 ±80、与上游的无 clamp 结构三者不一致** —
+      2026-12-05 在 x86 上实测定案：**选项 ③，不改内核**。
+      三方原本就是三种结构：x86 CPU 路径用 clamp（`src/ops/math/exp.rs` 的 `FAST_EXP_CLAMP`，
+      现为 ±88.0），ARM NEON 路径用的是上游 llama.cpp 的结构（`|n| > 126` 走慢路径，
+      **没有 clamp**），Vulkan shader 用 ±80（补偿算法需要 `1/den` 保持正规数，见
       [TODO-020](#todo-020-vulkan-silu-的-f32-次正规数缺陷---已修复但饱和边界不可回退)）。
-      三者的饱和边界因此不同：`x = 88.2` 时 NEON 走慢路径给出接近真值的 2.4e38，
-      x86 给 1.65e38（31% 偏差），GPU 给 exp(80) 的饱和值。
-      现状：x86 至少不再返回 `+inf`（旧 clamp `88.376_26` 会），并且
-      `FAST_EXP_CLAMP * log2(e) <= 127` 这个不变式由
-      `fast_exp_clamp_keeps_the_exponent_inside_the_f32_exponent_field` 守住。
-      选项：① 把 AVX2 改成镜像上游的 `|n| > 126 → 慢路径`（最彻底，x86 与 ARM 对齐，
-      但需要 x86 机器实测）；② 把 CPU clamp 收到 ±80 与 shader 对齐（牺牲 [80, 88.4]
-      的精度，换 CPU↔GPU 一致）；③ 维持现状，把三者的边界写进文档。
-       **必须在 x86 上实测才能定，不能在 aarch64 上单方面决定。**
+      实测的饱和边界（x86 与核显两列是本机 AVX2 / Intel iGPU 实测；NEON 一列是 aarch64 上的
+      既有记录，本次没有重测）：
+
+      | | x86 `exp_approx_avx2` | ARM NEON | Vulkan shader |
+      |---|---|---|---|
+      | 入参 | clamp ±88 | 不 clamp | clamp ±80 |
+      | 88.0 及以上的任何入参 | 一律 `1.6516363e38` | 跟随 `exp` 到最后一个有限 f32 | `5.5406225e34`（80.0 起） |
+      | `exp(88.2)`，真值 2.017e38 | `1.6516363e38` | 接近真值 | `5.5406225e34` |
+      | −87.68312 及以下 | 一律 `0` | 跟随 `exp` 到 −103.97 | `1.8048513e-35`（−80.0 起） |
+
+      **为什么 clamp 可以不动**：`exp_approx_avx2` 只有四个调用点、三个函数。
+      `softmax` 先减行最大值，入参恒 ≤ 0；`tanh` 先 clamp 到 ±10 再乘 2，入参恒在 ±20 内；
+      `silu` / `silu_mul` 的入参是 `−x`，无界，但只在 `x < −88` 处碰到 clamp，结果从 `-0`
+      （或离 `-0` 不超过 3.3e-37 的值）变成 `x · 6.0546e-39`（`x = −100` 时 6.05e-37，
+      `x = −1e30` 时 6.05e-9），即门控值自身的 2^-127——这是 x86 clamp 全部的可见代价。
+      另：x86 的下限 −88 实际碰不到，内核在
+      −87.68312 就把 scale flush 成 0 了；NaN 入参在 x86 上会被 clamp 成 `exp(88)`；
+      不足 8 个的尾部 lane 走精确 `exp`，所以同一次调用里 `exp(89)` 在向量 lane 是 `1.65e38`、
+      在尾部 lane 是 `inf`。
+      原条目说的「x = 88.2 时 31% 偏差」对应的是最后一个可表示点 88.376（真值 2.406e38）；
+      88.2 处的真值是 2.017e38，偏差 18%。
+      **不选 ①② 的理由**：② 把 x86 也收到 ±80，大概率能让 x86 在 `gate < −80` 也与 shader
+      逐位一致（`|gate| < 80` 时本来就一致：核显与 Lavapipe 上各 32 个 lane 与 x86 内核逐位
+      相同），但代价是 (−88, −80) 里 x86 SiLU lane 的相对误差从 −81 处的约 2 倍涨到 −88 处的
+      约 3000 倍；而它换来的「一致」只发生在双方结果都不超过 `|x| · 1.8e-35` 的区间。
+      ① 镜像 NEON 慢路径，只是把那些 `x · 6e-39` 的 lane 变成标量尾部 lane 已经给出的 `-0`。
+      两种差异在模型里都看不见，所以内核不动。
+      **顺带查出、已修的两件事**：
+      ① 原守卫 `avx2_exp_stays_finite_above_the_clamp` 在 x86 上是红的（本次在未改动的代码上
+      观察到）：它的 12 个参数里后 4 个落在标量尾部、走精确 `exp`，`exp(100) = inf` 触发
+      它自己的断言。这个模块只在 x86_64 编译，CI 的过滤串又没跑到它（下一条），所以一直
+      没被发现。列表补到 16 个后转绿。
+      ② CI 在 x86 上只跑 `ops::math::exp::tests::`，匹配不到 `avx2_tests` 和 `clamp_tests`，
+      所以原条目里「`FAST_EXP_CLAMP * log2(e) <= 127` 这个不变式由
+      `fast_exp_clamp_keeps_the_exponent_inside_the_f32_exponent_field` 守住」这句，在 CI 里
+      原本是空的。过滤串已放宽到 `ops::math::exp::`。
+      **新增的守卫**（都在 `src/ops/math/exp.rs`，除非另注）：
+      `the_fast_exp_has_no_caller_beyond_the_audited_ones` 扫源码树，出现第五个调用点、
+      或有人在模块外调用 `exp_approx_inplace` 就失败；
+      `softmax_never_hands_the_fast_exp_a_positive_argument`、
+      `tanh_stays_exact_at_inputs_far_past_the_clamp`、
+      `silu_reaches_the_clamp_only_where_the_result_is_negligible` 钉住三个调用点的入参范围；
+      `avx2_exp_saturates_at_the_clamp_for_everything_above_it`、
+      `avx2_exp_flushes_to_zero_before_the_lower_clamp_is_reached`、
+      `avx2_tail_lanes_take_the_exact_exponential` 钉住 x86 一列的数值；
+      `vulkan::ops::tests::silu_approximate_saturates_at_exp_of_80_on_the_device`（需设备，
+      CI 在 Lavapipe 上跑）钉住 shader 一列。
+      三方边界的表以 `src/ops/math/exp.rs` 的模块文档为准；`silu_exp.glsl` 里
+      「CPU SiLU 不 clamp」的 PARITY NOTE 已更正为 x86 / aarch64 两条路径。
+      **没有验证的**：NEON 一列没有重测，新增的三个调用点范围测试在 aarch64 上也没有跑过
+      （本机是 x86，没有模拟器）——它们只调用公开算子，按代码推断在 NEON 上同样成立。
+      在 aarch64 机器上跑 `cargo test --lib ops::math::exp::` 即可补上。
 - [x] **两份 F16 shader 改动缺 aarch64 / 真实权重验证（Timestral F16 路径 + NEON 回退）** —
       合并 `e0d01a7` 的解算对 `shaders/glsl/f16_matmul_tiled.comp` 加了
       `transposed = (group_count != CONV_GROUP) && (q8_stride == 2)` 分派（同时保住
@@ -1687,6 +1731,12 @@ SILU_ONLY=1 ./target/release/examples/vk_ops_check   # 只跑这一项
 **CPU 在这个区间自己也是错的**（数学上 `silu(gate) → 0`，`-0` 是"意外对"），两边只是以
 不同方式失效。1e-33 在 f32 里是噪声底，不会污染下游 matmul，但**任何拿 GPU 与 CPU
 比对这个区间的测试必须用绝对容差**，用相对容差会误报。
+
+> **2026-12-05 更正**：上表「CPU」一列写的是 aarch64（NEON）和各平台标量尾部 lane 的行为。
+> x86 的 AVX2 向量 lane 把 exp clamp 在 ±88，`gate ≤ -88` 时落在 `gate · 6.05e-39`
+> （`gate = -103` 时约 `-6.2e-37`），不是 `-0`。第一行在 x86 上也成立：Intel iGPU 与
+> Lavapipe 上各 32 个 `|gate| < 80` 的 lane 与 x86 内核逐位相同。三方的饱和边界见顶部清单的
+> 「AVX2 的 `exp_approx` clamp 与 shader 的 ±80 …」条目和 `src/ops/math/exp.rs` 的模块文档。
 
 实测代价（全部来自边界区间）：Z-Image 512×512 与 CPU 路径的 PSNR 从
 **33.34 dB 降到 31.52 dB**（mean|Δ| 2.81 → 3.61）。人眼核查差异不可见。

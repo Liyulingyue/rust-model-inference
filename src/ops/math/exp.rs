@@ -1,4 +1,63 @@
 //! Exact and approximate exponential helpers.
+//!
+//! # Where the fast paths stop following `exp`
+//!
+//! There are three fast exponentials in the crate and they do not saturate at
+//! the same argument. The x86 and the shader columns were measured on
+//! 2026-12-05: AVX2 on an Intel Core Ultra, and the shaders' SiLU on its iGPU
+//! and on Lavapipe. The NEON column is the behaviour recorded on aarch64,
+//! not re-measured.
+//!
+//! | | `exp_approx_avx2` | `exp_approx_neon` | the shaders' `exp_approx` |
+//! |---|---|---|---|
+//! | argument | clamped to `±FAST_EXP_CLAMP` | never clamped, slow path once \|n\| > 126 | clamped to ±80 |
+//! | any argument from 88.0 up | 1.6516363e38 | follows `exp` to the last finite f32 | 5.5406225e34, already from 80.0 |
+//! | `exp(88.2)`, truly 2.017e38 | 1.6516363e38 | close to `exp` | 5.5406225e34 |
+//! | any argument at or below -87.68312 | 0 | follows `exp` down to -103.97 | 1.8048513e-35, already from -80.0 |
+//!
+//! The lower half of the x86 clamp never binds: the kernel flushes its scale
+//! to zero once `n` drops below -126, which is every argument at or below
+//! -87.68312, so -88 in the clamp is inert and what callers see is "zero
+//! below -87.683".
+//!
+//! On x86 even NaN is clamped, to `exp(88)`, where the exact `exp` returns
+//! NaN. And the lanes past the last full vector (fewer than 8 on x86, fewer
+//! than 4 on aarch64) always take the exact `exp`, so at the boundary one call
+//! can hold both answers: 89 is the saturated 1.65e38 in a vector lane and
+//! the true `inf` in a tail lane.
+//!
+//! # Why the x86 clamp stays at 88
+//!
+//! The clamp can only show in a result when a caller hands the kernel an
+//! argument from 88 up. `exp_approx_avx2` has four call sites, in three
+//! functions, and none of them gets there with a result that moves by more
+//! than 2^-127 of the value it is computed from:
+//!
+//! | caller | argument handed to the kernel | the clamp |
+//! |---|---|---|
+//! | `softmax_approx_inplace` | `x - row max`, so at most 0 | out of reach |
+//! | `tanh_approx_inplace` | `2 * clamp(x, -10, 10)`, so within ±20 | out of reach |
+//! | `silu_approx_inplace`, `silu_mul_approx_inplace` | `-x` | reached for `x < -88` |
+//!
+//! A SiLU lane below -88 comes back as `x / (1 + exp(88))` where the exact
+//! lane is `-0`, or within 3.3e-37 of it: an absolute gap of at most
+//! `|x| * 6.0546e-39` (6.05e-37 at `x = -100`, 6.05e-9 at `x = -1e30`).
+//! That is the whole visible cost of the clamp, and it is why the bounds were
+//! left apart rather than aligned. Clamping x86 to ±80 as well would most
+//! likely make it agree with the shader bit for bit below -80 -- inside ±80
+//! it already does, 32 lanes checked on the iGPU and on Lavapipe -- but only
+//! by taking the x86 SiLU lanes in (-88, -80) from within a couple of ulp of
+//! `exp` to a relative error that grows from about 2 at -81 to about 3000 at
+//! -88. All of that is in a range where the x86 and the shader result both
+//! stay below `|x| * 1.8e-35` anyway. Mirroring the NEON slow path would only
+//! turn those `|x| * 6e-39` lanes into the `-0` the scalar tail already
+//! gives. Neither difference can show in a model, so the kernel stays as it
+//! is.
+//!
+//! `exp_approx_inplace` has no caller outside this file. A new caller, of it
+//! or of `exp_approx_avx2`, has to be checked against the ranges above before
+//! it is added; the test `the_fast_exp_has_no_caller_beyond_the_audited_ones`
+//! is what makes that check hard to skip.
 
 /// The bound the fast paths clamp their argument to.
 ///
@@ -9,6 +68,13 @@
 /// finite (2.4e38 at `x = 88.376`). The bound has to keep `n` at or below 127,
 /// and `127 / log2(e) = 88.0296`, so 88.0 is the largest round value that
 /// stays inside the field.
+///
+/// What the bound costs, measured on x86: every argument from 88.0 up, NaN
+/// included, comes back as `exp(88)` = 1.6516363e38, where `exp` gives
+/// 2.017e38 at 88.2, 2.406e38 at 88.376 and `inf` beyond. The other half of
+/// the clamp, -88, never binds: the kernel is already flushing its scale to
+/// zero at -87.68312. No caller reaches the bound with a result that shows;
+/// see the module doc.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) const FAST_EXP_CLAMP: f32 = 88.0;
 
@@ -19,6 +85,12 @@ pub fn exp_inplace(values: &mut [f32]) {
     }
 }
 
+/// `exp` of every value, by the target's fast path when it has one.
+///
+/// Nothing outside this module calls this: softmax, tanh and SiLU call the
+/// vector kernels directly. A new caller has to check its argument against
+/// the ranges in the module doc first, because the fast paths stop following
+/// `exp` at 88 (x86) and well below zero.
 #[inline(always)]
 pub fn exp_approx_inplace(values: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
@@ -240,6 +312,149 @@ mod clamp_tests {
             }
         }
     }
+
+    /// The clamp can only show in a caller's result if the caller hands the
+    /// fast exponential an argument from 88 up. Softmax subtracts the row
+    /// maximum first, so its argument is at most 0 whatever the logits are;
+    /// this pins that with logits far past the clamp.
+    #[test]
+    fn softmax_never_hands_the_fast_exp_a_positive_argument() {
+        let logits = [
+            1e30,
+            1e30 - 1e24,
+            0.0,
+            -1e30,
+            1e30,
+            999.0,
+            -1000.0,
+            1e30,
+            88.2,
+            88.0,
+            0.0,
+            -88.0,
+            100.0,
+            -100.0,
+            50.0,
+            20.0,
+        ];
+        let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let weights: Vec<f64> = logits.iter().map(|&x| (f64::from(x - max)).exp()).collect();
+        let total: f64 = weights.iter().sum();
+        let mut row = logits;
+        crate::ops::softmax_approx_inplace(&mut row);
+        for ((&x, &got), &weight) in logits.iter().zip(&row).zip(&weights) {
+            let expected = (weight / total) as f32;
+            assert!(
+                (got - expected).abs() <= expected.abs() * 1e-6,
+                "softmax({x}) = {got}, expected {expected}"
+            );
+        }
+    }
+
+    /// tanh hands the kernel `2 * clamp(x, -10, 10)`, so the clamp is out of
+    /// reach for any input. What can be seen from the outside is the
+    /// consequence: inputs far past the clamp come back as the exact `tanh`
+    /// of themselves.
+    #[test]
+    fn tanh_stays_exact_at_inputs_far_past_the_clamp() {
+        let inputs = [
+            -1e30, -1000.0, -20.0, -10.5, -10.0, -0.0, 0.0, 10.0, 10.5, 20.0, 1000.0, 1e30,
+        ];
+        let mut values = inputs;
+        crate::ops::math::tanh_approx_inplace(&mut values);
+        for (&x, &got) in inputs.iter().zip(&values) {
+            assert_eq!(got, x.tanh(), "tanh({x})");
+        }
+    }
+
+    /// SiLU is the one caller whose argument, `-x`, has no bound. Below -88
+    /// the saturated exponential stands in for the true one and the lane comes
+    /// back as `x * 6.05e-39` where `exp` gives `-0`. That gap, 2^-127 of the
+    /// gate, is the whole visible cost of the x86 clamp; on aarch64, and in
+    /// the scalar tail lanes everywhere, the kernel is not clamped and the
+    /// lane is that `-0`. Both have to stay within the gap.
+    #[test]
+    fn silu_reaches_the_clamp_only_where_the_result_is_negligible() {
+        for x in [-88.5, -89.0, -100.0, -1000.0, -1e6, -1e30] {
+            let exact = f64::from(x) / (1.0 + (-f64::from(x)).exp());
+            let bound = f64::from(x).abs() * (-88f64).exp() * 1.01;
+            // 8 lanes are one full vector on every target; 12 leaves the last
+            // four in the scalar tail on x86.
+            for lanes in [8usize, 12] {
+                let mut values = vec![x; lanes];
+                crate::ops::silu_approx_inplace(&mut values);
+                for (lane, &got) in values.iter().enumerate() {
+                    let gap = (f64::from(got) - exact).abs();
+                    assert!(
+                        gap <= bound,
+                        "SiLU({x}), lane {lane} of {lanes} = {got}, exact {exact}"
+                    );
+                }
+            }
+        }
+        // A positive gate reaches the flush, not the clamp, and comes back as it went in.
+        let mut positive = [89.0f32, 100.0, 1e30];
+        crate::ops::silu_approx_inplace(&mut positive);
+        assert_eq!(positive, [89.0, 100.0, 1e30]);
+    }
+
+    /// The list the three tests above are checked against. A fifth call site
+    /// of the x86 kernel, or a first caller of `exp_approx_inplace` outside
+    /// its own module, has to be checked against the ranges in the module doc
+    /// before it is added: the clamp is only harmless while every argument
+    /// stays in one of them.
+    #[test]
+    fn the_fast_exp_has_no_caller_beyond_the_audited_ones() {
+        use std::path::{Path, PathBuf};
+
+        fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).expect("the source tree is next to the test") {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    rust_files(&path, out);
+                } else if path.extension().is_some_and(|extension| extension == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        rust_files(&root, &mut files);
+        files.sort();
+        let mut callers = Vec::new();
+        for file in &files {
+            let relative = file.strip_prefix(&root).unwrap().to_string_lossy();
+            if relative == "ops/math/exp.rs" {
+                continue;
+            }
+            // A comment does not call anything: a doc line that names the
+            // kernel is not a fifth call site.
+            let code = std::fs::read_to_string(file)
+                .unwrap()
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            for name in ["exp_approx_avx2", "exp_approx_inplace"] {
+                let needle = format!("{name}(");
+                let count = code.matches(&needle).count();
+                if count > 0 {
+                    callers.push((relative.to_string(), name, count));
+                }
+            }
+        }
+        assert_eq!(
+            callers,
+            [
+                ("ops/activation/silu.rs".to_string(), "exp_approx_avx2", 2),
+                ("ops/math/tanh.rs".to_string(), "exp_approx_avx2", 1),
+                ("ops/softmax.rs".to_string(), "exp_approx_avx2", 1),
+            ],
+            "the fast exponential has a caller the module doc of src/ops/math/exp.rs \
+             does not list"
+        );
+    }
 }
 
 #[cfg(all(test, target_arch = "x86_64"))]
@@ -288,5 +503,93 @@ mod avx2_tests {
                 "exp({x}) = {got}, the fast path overflowed the exponent field"
             );
         }
+    }
+
+    /// `exp` of one argument through the AVX2 kernel, in a vector lane.
+    fn fast_exp(x: f32) -> f32 {
+        let mut lanes = [x; 8];
+        exp_approx_inplace(&mut lanes);
+        lanes[0]
+    }
+
+    /// The upper edge of the module doc's x86 column, pinned: from 88.0 up
+    /// every argument, NaN included, is `exp(88)`, and the last argument
+    /// below the clamp still follows `exp`. A change to `FAST_EXP_CLAMP`
+    /// moves both.
+    #[test]
+    fn avx2_exp_saturates_at_the_clamp_for_everything_above_it() {
+        if !crate::ops::has_avx2_fma() {
+            return;
+        }
+        let top = fast_exp(88.0);
+        let exact = 88.0f32.exp();
+        assert!(
+            (top - exact).abs() <= exact * 1e-6,
+            "exp_approx(88.0) = {top}, exp(88.0) = {exact}"
+        );
+        for x in [
+            88.0 + 1e-5,
+            88.2,
+            88.376_26,
+            89.0,
+            100.0,
+            1000.0,
+            f32::INFINITY,
+            f32::NAN,
+        ] {
+            assert_eq!(fast_exp(x).to_bits(), top.to_bits(), "exp_approx({x})");
+        }
+        let below = fast_exp(87.99);
+        let exact = 87.99f32.exp();
+        assert!(
+            (below - exact).abs() <= exact * 1e-6,
+            "exp_approx(87.99) = {below}, exp(87.99) = {exact}"
+        );
+    }
+
+    /// The lower edge of the x86 column of the module doc's table, pinned. The
+    /// kernel flushes its scale to zero once `n` drops below -126, which is
+    /// every argument at or below -87.68312, so the -88 half of the clamp is
+    /// inert and what the callers see is "zero below -87.683". Up to that
+    /// point the kernel follows `exp` into the subnormals.
+    #[test]
+    fn avx2_exp_flushes_to_zero_before_the_lower_clamp_is_reached() {
+        if !crate::ops::has_avx2_fma() {
+            return;
+        }
+        // The last f32 that still gets a value, and the next one down.
+        const LAST_WITH_A_VALUE: f32 = -87.68311;
+        const FIRST_ZERO: f32 = -87.68312;
+        assert_eq!(LAST_WITH_A_VALUE.to_bits() + 1, FIRST_ZERO.to_bits());
+
+        for x in [LAST_WITH_A_VALUE, -87.5] {
+            let got = fast_exp(x);
+            let exact = f64::from(x).exp();
+            assert!(
+                ((f64::from(got) - exact) / exact).abs() <= 1e-6,
+                "exp_approx({x}) = {got}, exp({x}) = {exact}"
+            );
+            assert!(
+                got > 0.0 && got < f32::MIN_POSITIVE,
+                "exp_approx({x}) = {got}, expected a subnormal"
+            );
+        }
+        for x in [FIRST_ZERO, -88.0, -1000.0, f32::NEG_INFINITY] {
+            assert_eq!(fast_exp(x).to_bits(), 0, "exp_approx({x})");
+        }
+    }
+
+    /// The lanes past the last full vector take the exact `exp`, so one call
+    /// can hold both answers at the boundary: 89 is the saturated `exp(88)` in
+    /// a vector lane and the true `inf` in a tail lane.
+    #[test]
+    fn avx2_tail_lanes_take_the_exact_exponential() {
+        if !crate::ops::has_avx2_fma() {
+            return;
+        }
+        let mut lanes = [89.0f32; 9];
+        exp_approx_inplace(&mut lanes);
+        assert_eq!(lanes[0].to_bits(), fast_exp(88.0).to_bits());
+        assert!(lanes[8].is_infinite(), "the tail lane gave {}", lanes[8]);
     }
 }
