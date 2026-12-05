@@ -574,6 +574,16 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
 
 ## Low Priority
 
+- [ ] **集中解析 Qwen3-VL 推理开关**。模型加载时将
+      `qwen3vl.weight_only_projections`、`qwen3vl.vulkan_f32_kv` 和
+      `qwen3vl.compensated_rms_norm` 一次解析到类型化配置，供 prefill、session
+      和 Vulkan 的 `dense_shape`、权重及投影路径使用。保留仅布尔值 true 启用的语义。
+
+- [ ] **补齐 Sophon Talker 的 F16 投影回归测试**。构造覆盖注意力、FFN、可选 MoE
+      专家、输出投影和 `cls_score` 的 F16 测试数据，调用
+      `Qwen3Model::use_f32_f16_activations()` 后逐项断言 `keeps_f32_activation()`。
+      穷尽解构 `Qwen3LayerWeights`，让新增字段触发编译期检查。
+
 - [ ] **Ming Image 的 BF16 MoE 并列顺序**。Rust 用较小的专家索引打破分数并列。
       官方 PyTorch 对照固定了 router logits 与扩散噪声，只改变并列顺序。
       256 个图像行中有 232 行的专家集合发生变化，PNG MAE 为 11.36。

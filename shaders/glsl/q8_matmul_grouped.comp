@@ -98,9 +98,13 @@ void main() {
             for (uint group = 0u; group < 8u; group++) {
                 uint group_offset = body + group * 4u;
                 uint first = weight_word(slot, group_offset >> 2u);
-                uint second = weight_word(slot, (group_offset >> 2u) + 1u);
                 uint shift = (group_offset & 3u) * 8u;
-                uint packed = shift == 0u ? first : ((first >> shift) | (second << (32u - shift)));
+                uint packed = first;
+                // An aligned final group has no following word in the buffer.
+                if (shift != 0u) {
+                    uint second = weight_word(slot, (group_offset >> 2u) + 1u);
+                    packed = (first >> shift) | (second << (32u - shift));
+                }
                 uint input_value = input_words[local_block * 8u + group];
                 int dot = i8_of(packed, 0u) * i8_of(input_value, 0u)
                     + i8_of(packed, 1u) * i8_of(input_value, 1u)
