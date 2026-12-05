@@ -21,7 +21,7 @@ import numpy as np
 
 from .oracle import GATES, metrics, reference_weight, sha256
 from .audio_oracle import runtime_activation_roundtrip
-from tools.oracle.thx02.oracle import q8_0_activation_blocks
+from tools.oracle.shared.q8_0_activation import q8_0_activation_blocks
 
 REVISION = "990d6a74bbf15c1765a6f7736fa839f423fd5b59"
 ROTARY_PIN = "0cc071b1120ac391455540200ed78ee2390281a97f301eb99710f042f6586602"

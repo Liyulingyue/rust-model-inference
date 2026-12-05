@@ -320,7 +320,8 @@ struct TextBackend {
 }
 
 impl TextBackend {
-    fn uses_runtime_scoring(&self) -> bool {
+    /// Whether startup validated this model's media capabilities.
+    fn has_media_capabilities(&self) -> bool {
         self.media.is_some()
     }
 }
