@@ -225,9 +225,11 @@ The full library run had 2,153 passes, seven failures and 306 ignored, with the 
 
 Strict MoltenVK matched all 36 CPU greedy IDs on the capital prompt across the three GGUFs and both KV formats. The peak device-to-CPU relative L2 was `1.7113e-7` and peak KL was `3.4249e-12`. With the Vulkan ICD disabled, strict Vulkan reported that a usable device was required. Auto used CPU for both the CLI and HTTP paths and passed the IQ4_NL-16GB F32 generation, SSE and overflow checks.
 
-## Coverage and remaining work
+The final CLI and server builds passed generation, JSON HTTP, SSE, and context overflow in all 18 combinations of the three GGUFs, F16/F32 KV, and CPU, Auto, or strict Vulkan. Single and grouped JEV matched across the CLI and HTTP in all nine F32 combinations. Auto and strict Vulkan recorded device submissions for both CLI and HTTP. The original IQ4_NL-16GB F32 CPU tool fixture returned `get_weather` for Beijing through JSON and SSE, then used the supplied weather result in the next turn.
 
-The generation and JEV rows record the original local coverage. The fixed-token rows include the follow-up measurements.
+For the five-token capital prompt plus six fixed-history output steps, IQ4_NL-16GB F32 KV measured 1.886 s on pinned llama.cpp CPU, 8.351 s on Rust CPU, and 6.790 s on Rust with the MoltenVK output projection. Each run used eight inference threads on the M3 Max. These elapsed times cover prefill and decoding and were measured during other local workloads. Loop visits, attention, convolution and expert projections use CPU in both Rust runs.
+
+## Coverage and remaining work
 
 | Capability | Weight / KV | CPU | Auto | Strict Vulkan |
 | --- | --- | --- | --- | --- |
