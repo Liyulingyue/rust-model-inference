@@ -78,4 +78,4 @@ The harness uses an ephemeral local port and checks the same direct answer with 
 
 The provided GGUF files require no conversion. The mainline reference includes the `Inkling2LoopModel` converter for original checkpoints. Layer widths and tensor types still need checking when exporting additional quantizations, especially the 1,152-wide expert down projection, which cannot use a 256-element quantization block.
 
-See [validation.md](validation.md) for results and current feature coverage.
+See the [validation record](validation.md) for feature coverage and the [local fixed-token replay results](validation.md#projection-and-attention-follow-up).

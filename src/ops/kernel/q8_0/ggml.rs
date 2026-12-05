@@ -4,7 +4,7 @@
 //! `neon_nrc1` fallback) reduce each block's integer dot to a scalar before
 //! the F32 multiply-add. llama.cpp's `ggml_vec_dot_q8_0_q8_0` keeps a
 //! 4-lane accumulator per block pair: it converts the *per-lane* integer
-//! sums to F32 and applies `vmlaq_n_f32`, then reduces the two vector
+//! sums to F32 and applies fused `vfmaq_n_f32`, then reduces the two vector
 //! accumulators at the very end. The per-lane grouping of the integer dot
 //! (native `vdotq_s32`: elements `4i..4i+3`) therefore changes the final
 //! rounding.
@@ -195,7 +195,7 @@ pub mod neon {
                 let d1 = f16_to_f32(u16::from_le_bytes([weight[off1], weight[off1 + 1]]))
                     * input_scales[ib + 1];
 
-                sumv0 = vmlaq_n_f32(
+                sumv0 = vfmaq_n_f32(
                     sumv0,
                     vcvtq_f32_s32(vaddq_s32(
                         dot_lanes_dotprod(x0_0, y0_0),
@@ -203,7 +203,7 @@ pub mod neon {
                     )),
                     d0,
                 );
-                sumv1 = vmlaq_n_f32(
+                sumv1 = vfmaq_n_f32(
                     sumv1,
                     vcvtq_f32_s32(vaddq_s32(
                         dot_lanes_dotprod(x1_0, y1_0),
@@ -265,7 +265,7 @@ pub mod neon {
                 let d1 = f16_to_f32(u16::from_le_bytes([weight[off1], weight[off1 + 1]]))
                     * input_scales[ib + 1];
 
-                sumv0 = vmlaq_n_f32(
+                sumv0 = vfmaq_n_f32(
                     sumv0,
                     vcvtq_f32_s32(vaddq_s32(
                         dot_lanes_fallback(x0_0, y0_0),
@@ -273,7 +273,7 @@ pub mod neon {
                     )),
                     d0,
                 );
-                sumv1 = vmlaq_n_f32(
+                sumv1 = vfmaq_n_f32(
                     sumv1,
                     vcvtq_f32_s32(vaddq_s32(
                         dot_lanes_fallback(x1_0, y1_0),

@@ -209,16 +209,32 @@ The full intervention reduced step 4 from 3.939% to 0.312% relative L2, with zer
 
 At visit 1 on the first token, both versions of the depth mix produced identical Q8_0 activation codes and scales when given the reference residual. With the Rust residual from visit 0, one FP16 scale rounded from 0.013317106292 to 0.013313293457. The reference scale landed on the midpoint 0.013317108154 and rounded to 0.013320922852. The Q8_0 codes stayed identical. Both the separate and fused depth-mix arithmetic reproduced the scale difference with the Rust residual. Running both packed rows through the pinned IQ4_NL Q projection and clipping gave 4.46 × 10⁻⁵ relative L2 between the outputs and reproduced each runtime's captured Q within 1.96 × 10⁻⁷ relative L2.
 
-The fused depth-mix candidate passed 12 of 18 numeric steps on the IQ4_NL-16GB F32 short suite, compared with 11 for the baseline. On the Chinese prompt, passes fell from 3/6 to 1/6. Both builds matched all 18 greedy IDs. The candidate failed the full short suite. Production uses the existing depth mix.
+The fused depth-mix candidate passed 12 of 18 numeric steps on the IQ4_NL-16GB F32 short suite, compared with 11 for the baseline. On the Chinese prompt, passes fell from 3/6 to 1/6. Both builds matched all 18 greedy IDs. The candidate failed the full short suite.
+
+#### Projection and attention follow-up
+
+The F32 projection passed the entire output buffer to each worker, so workers wrote over the first partition. In the eight-worker trace with 128 router outputs, 112 outputs remained zero. The Vulkan wrapper also discarded the requested GGML CPU projection method when dispatching to the wrapped kernel. The two dispatch tests verify the output partition and delegated method.
+
+The Inkling 2 forward path selects the prepared projection method explicitly. The legacy BF16 layers use the existing BF16 activation kernel, and the NVFP4 expert rows use an ARM dot-product kernel when available. The attention sink contributes to the denominator and masked values contribute zero. The replay checks use the original relative L2 ≤ 2% and KL ≤ 0.01 limits, with greedy IDs counted independently.
+
+On Apple M3 Max on 2026-12-05, the integrated CPU build passed all 108 short steps for the three GGUFs with F16 and F32 KV across the capital, oxygen, and Chinese prompts. All 108 greedy IDs matched the pinned llama.cpp runs. Peak relative L2 was `6.8491e-8` and peak KL was `4.5364e-13`.
+
+The build that compacted live sliding-window rows passed one of two steps of the 1,281-token IQ4_NL-16GB F32 CPU replay, with peak relative L2 of 3.271% and peak KL of 0.002208. Both greedy IDs matched. The updated attention path keeps the leading masked offset inside a reduction group. This keeps the live values in the same lanes as the pinned reference, which retains the masked cache cells. The final replay passed both steps with peak relative L2 of `6.6990e-8` and peak KL of `2.2664e-13`. Both greedy IDs were 152717 in both runtimes.
+
+The full library run had 2,153 passes, seven failures and 306 ignored, with the same seven failure names as the local baseline. The real-weight DSpark regression matched the plain greedy token IDs and accepted 11 of 49 draft tokens. Rustfmt and the Vulkan/parity-trace all-targets check passed.
+
+Strict MoltenVK matched all 36 CPU greedy IDs on the capital prompt across the three GGUFs and both KV formats. The peak device-to-CPU relative L2 was `1.7113e-7` and peak KL was `3.4249e-12`. With the Vulkan ICD disabled, strict Vulkan reported that a usable device was required. Auto used CPU for both the CLI and HTTP paths and passed the IQ4_NL-16GB F32 generation, SSE and overflow checks.
 
 ## Coverage and remaining work
+
+The generation and JEV rows record the original local coverage. The fixed-token rows include the follow-up measurements.
 
 | Capability | Weight / KV | CPU | Auto | Strict Vulkan |
 | --- | --- | --- | --- | --- |
 | Generation on Apple M3 Max | All three / F32 and F16 | CLI, JSON HTTP, SSE and context overflow passed | Same checks passed with Vulkan submissions | Same checks passed with Vulkan submissions |
 | Single and grouped text JEV on Apple M3 Max | All three / F32 | Both passed | Both passed with Vulkan submissions | Both passed with Vulkan submissions |
-| Short fixed-token replay on Apple M3 Max | All three / F32 and F16 | 69/108 numeric steps passed and 106/108 greedy IDs matched | IQ4_NL-16GB F32 capital compared against CPU | F32 capital compared against CPU |
-| Replay across the sliding window on Apple M3 Max | IQ4_NL-16GB / F32 | 0/2 numeric steps passed and 1/2 greedy IDs matched after 1,281 tokens | Unmeasured at this input length | Unmeasured at this input length |
+| Short fixed-token replay on Apple M3 Max | All three / F32 and F16 | 108/108 numeric steps passed and 108/108 greedy IDs matched after the projection and attention changes | IQ4_NL-16GB F32 capital compared against CPU on the baseline | Capital replay matched all 36 CPU greedy IDs and passed both numeric limits |
+| Replay across the sliding window on Apple M3 Max | IQ4_NL-16GB / F32 | 2/2 numeric steps passed and 2/2 greedy IDs matched after 1,281 tokens | Unmeasured at this input length | Unmeasured at this input length |
 | Batched prompt, full-model Vulkan | All three | Prefill currently visits one token at a time | CPU layer visits | CPU layer visits |
 | Optional DSpark draft | IQ4_NL with converted `mtp.safetensors` | [CLI, HTTP and SSE matched plain greedy output](#the-runtime-side) | Unmeasured | Unmeasured |
 

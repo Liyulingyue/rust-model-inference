@@ -202,15 +202,26 @@ unsafe fn dot_q8_0_neon(weight: &[u8], q8: &[u8], scales: &[f32]) -> f32 {
     let lut = vld1q_s8(crate::ops::quant::iq_tables::KVALUES_IQ4NL.as_ptr());
     let mask = vdupq_n_u8(15);
     let mut out = 0.0;
-    for ((block, q), &scale) in weight.chunks_exact(18).zip(q8.chunks_exact(32)).zip(scales) {
-        let nibbles = vld1q_u8(block.as_ptr().add(2));
-        let lo = vqtbl1q_s8(lut, vandq_u8(nibbles, mask));
-        let hi = vqtbl1q_s8(lut, vshrq_n_u8::<4>(nibbles));
-        let lo_q = vld1q_s8(q.as_ptr().cast());
-        let hi_q = vld1q_s8(q.as_ptr().add(16).cast());
-        let sum = vdotq_s32(vdotq_s32(vdupq_n_s32(0), lo, lo_q), hi, hi_q);
-        let d = crate::ops::f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
-        out += d * scale * vaddvq_s32(sum) as f32;
+    let mut terms = weight
+        .chunks_exact(18)
+        .zip(q8.chunks_exact(32))
+        .zip(scales)
+        .map(|((block, q), &scale)| {
+            let nibbles = vld1q_u8(block.as_ptr().add(2));
+            let lo = vqtbl1q_s8(lut, vandq_u8(nibbles, mask));
+            let hi = vqtbl1q_s8(lut, vshrq_n_u8::<4>(nibbles));
+            let lo_q = vld1q_s8(q.as_ptr().cast());
+            let hi_q = vld1q_s8(q.as_ptr().add(16).cast());
+            let sum = vdotq_s32(vdotq_s32(vdupq_n_s32(0), lo, lo_q), hi, hi_q);
+            let d = crate::ops::f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+            (d * scale, vaddvq_s32(sum) as f32)
+        });
+    while let Some((scale, dot)) = terms.next() {
+        if let Some((next_scale, next_dot)) = terms.next() {
+            out += scale.mul_add(dot, next_scale * next_dot);
+        } else {
+            out = scale.mul_add(dot, out);
+        }
     }
     out
 }

@@ -2,8 +2,8 @@ use super::{device::OutputProjection, AttentionInput, Config, Control, Layer, Mo
 use crate::core::scratchpad::{KvCache, KvFormat};
 use crate::ops::kernel::{PreparedRows, Weight};
 use crate::ops::{
-    dot_f32, f16_slice_to_f32, f32_slice_to_f16, math::sigmoid_inplace, rms_norm_inplace,
-    rms_unit_inplace, softmax_inplace,
+    dot_f32, f16_slice_to_f32, f16_to_f32, f32_slice_to_f16, math::sigmoid_inplace,
+    rms_norm_inplace, rms_unit_inplace, softmax_ggml_inplace, softmax_ggml_with_sink, sum_sq_f32,
 };
 use crate::GGMLType;
 
@@ -145,10 +145,21 @@ fn convolve(
     let scale = (1.0 + (if dynamic.is_some() { 2 } else { 1 } * taps) as f32)
         .sqrt()
         .recip();
+    // The reference CPU path rounds groups of four products before summing.
+    let whole_blocks = taps / 4 * 4;
     for (channel, value) in x.iter_mut().enumerate() {
         let weights = &kernel[channel * taps..(channel + 1) * taps];
         let past = &mut history[channel * (taps - 1)..(channel + 1) * (taps - 1)];
-        let mut total = dot_f32(weights, past, taps - 1) + weights[taps - 1] * *value;
+        let mut total = 0.0;
+        for (index, (weight, sample)) in
+            weights.iter().zip(past.iter().chain([&*value])).enumerate()
+        {
+            total = if index < whole_blocks {
+                total + weight * sample
+            } else {
+                weight.mul_add(*sample, total)
+            };
+        }
         if let Some((weights, head_dim)) = dynamic {
             let offset = channel / head_dim * taps;
             total += weights[offset] * *value;
@@ -176,6 +187,7 @@ fn mix(blocks: &[Vec<f32>], cur: &[f32], queries: &[f32]) -> Vec<Vec<f32>> {
             x
         })
         .collect();
+    let whole_blocks = states.len() / 4 * 4;
     queries
         .chunks_exact(width)
         .map(|q| {
@@ -184,11 +196,15 @@ fn mix(blocks: &[Vec<f32>], cur: &[f32], queries: &[f32]) -> Vec<Vec<f32>> {
                 .iter()
                 .map(|x| dot_f32(x, q, width) * factor)
                 .collect();
-            softmax_inplace(&mut scores);
+            softmax_ggml_inplace(&mut scores);
             let mut out = vec![0.0; width];
-            for (row, score) in states.iter().zip(scores) {
+            for (index, (row, score)) in states.iter().zip(scores).enumerate() {
                 for (v, x) in out.iter_mut().zip(row) {
-                    *v += score * x;
+                    *v = if index < whole_blocks {
+                        *v + score * x
+                    } else {
+                        score.mul_add(*x, *v)
+                    };
                 }
             }
             out
@@ -196,15 +212,23 @@ fn mix(blocks: &[Vec<f32>], cur: &[f32], queries: &[f32]) -> Vec<Vec<f32>> {
         .collect()
 }
 
-fn clip(x: &mut [f32], scale: Option<&[f32]>, limit: f32) {
+fn clip(x: &mut [f32], scale: Option<&[f32]>, limit: f32, legacy: bool) {
     if let Some(scale) = scale {
         for (v, s) in x.iter_mut().zip(scale) {
             *v *= s;
         }
     }
-    let gain = (limit / (dot_f32(x, x, x.len()).sqrt() + 1e-6)).min(1.0);
-    for v in x {
-        *v *= gain;
+    let norm = (sum_sq_f32(x) as f32).sqrt();
+    if legacy {
+        let inverse = norm.max(limit).recip();
+        for value in x {
+            *value = (*value * inverse) * limit;
+        }
+    } else {
+        let gain = (limit / (norm + 1e-6)).min(1.0);
+        for value in x {
+            *value *= gain;
+        }
     }
 }
 
@@ -502,15 +526,6 @@ impl<'m, 'a> Session<'m, 'a> {
         x: &[f32],
         projection: Option<&mut OutputProjection>,
     ) -> Result<Vec<f32>, String> {
-        let mut rounded;
-        let x = if weight.ggml_type == GGMLType::BF16 {
-            // The legacy BF16 projections consume BF16 activations on both backends.
-            rounded = x.to_vec();
-            crate::ops::bf16_round_inplace(&mut rounded);
-            &rounded[..]
-        } else {
-            x
-        };
         if let Some(projection) = projection {
             if let Some(logits) = projection.try_forward(weight, x)? {
                 return Ok(logits);
@@ -537,7 +552,7 @@ impl<'m, 'a> Session<'m, 'a> {
                 weight.uses_q8_k(),
             )?;
             self.prepared
-                .matmul(weight, x, &mut out, &self.model.pool)?;
+                .matmul_ggml(weight, x, &mut out, &self.model.pool)?;
         }
         Ok(out)
     }
@@ -638,15 +653,16 @@ impl<'m, 'a> Session<'m, 'a> {
             1.0 + cfg.log_alpha
                 * (((self.position + 1) as f32 / cfg.log_floor as f32).max(1.0)).ln()
         };
+        let legacy_clip = model.arch == super::LEGACY_ARCH;
         for (head, scale) in q
             .chunks_exact_mut(cfg.head_dim)
             .zip(layer.q_scale.chunks_exact(cfg.head_dim))
         {
-            clip(head, Some(scale), cfg.qk_clip);
+            clip(head, Some(scale), cfg.qk_clip, legacy_clip);
             head.iter_mut().for_each(|x| *x *= tau);
         }
         for head in k.chunks_exact_mut(cfg.head_dim) {
-            clip(head, None, cfg.qk_clip);
+            clip(head, None, cfg.qk_clip, legacy_clip);
         }
         for head in v.chunks_exact_mut(cfg.head_dim) {
             rms_unit_inplace(head, cfg.eps);
@@ -655,7 +671,7 @@ impl<'m, 'a> Session<'m, 'a> {
             .chunks_exact_mut(cfg.relative)
             .zip(layer.r_scale.chunks_exact(cfg.relative))
         {
-            clip(head, Some(scale), cfg.rel_clip);
+            clip(head, Some(scale), cfg.rel_clip, legacy_clip);
             head.iter_mut().for_each(|x| *x *= tau);
         }
         trace("inkling2.q", Some(slot), &q);
@@ -705,7 +721,13 @@ impl<'m, 'a> Session<'m, 'a> {
             .collect();
         experts.sort_unstable_by(|(i, x), (j, y)| y.total_cmp(x).then_with(|| i.cmp(j)));
         let chosen = &experts[..cfg.routes];
-        let total = chosen.iter().map(|(i, _)| scores[*i]).sum::<f32>() + 1e-20;
+        let total = chosen
+            .iter()
+            .map(|(i, _)| f64::from(scores[*i]))
+            .sum::<f64>() as f32
+            + 1e-20;
+        let inv_beta = cfg.beta.recip();
+        let inv_up_beta = cfg.up_beta.recip();
         let mut ffn = vec![0.0; cfg.width];
         for &(i, _) in chosen {
             let mut gate_up = self.project(&layer.gate_up[i], &ff)?;
@@ -716,14 +738,14 @@ impl<'m, 'a> Session<'m, 'a> {
             for (g, u) in gate.iter_mut().zip(up) {
                 let sigmoid = 1.0 / (1.0 + (-*g).exp());
                 *g = cfg.beta
-                    * (*g / cfg.beta).tanh()
+                    * (*g * inv_beta).tanh()
                     * sigmoid
-                    * (cfg.up_beta * (*u / cfg.up_beta).tanh());
+                    * (cfg.up_beta * (*u * inv_up_beta).tanh());
             }
             let down = self.project(&layer.down[i], gate)?;
-            let weight = (scores[i] / total) * cfg.route_scale * layer.down_scale[i];
+            let weight = (scores[i] / total) * cfg.route_scale;
             for (out, v) in ffn.iter_mut().zip(down) {
-                *out += weight * v;
+                *out += (v * layer.down_scale[i]) * weight;
             }
         }
         convolve(
@@ -851,6 +873,14 @@ impl<'m, 'a> Session<'m, 'a> {
     }
 }
 
+// The reference widens F16 KV values in chunks and sums the chunk dots in F64.
+fn dot_widened_f16(a: &[f32], b: &[f32]) -> f32 {
+    a.chunks(64)
+        .zip(b.chunks(64))
+        .map(|(a, b)| f64::from(dot_f32(a, b, a.len())))
+        .sum::<f64>() as f32
+}
+
 #[allow(clippy::too_many_arguments)]
 fn attention(
     cfg: &Config,
@@ -876,27 +906,38 @@ fn attention(
         }
     }
     let count = (position + 1).min(state.slots);
+    let half_kv = matches!(state.kv, KvCache::F16(_));
+    let first = position + 1 - count;
+    // Keep live rows in their original reduction lanes after the window moves.
+    let group = if half_kv { 64 } else { 16 };
+    let prefix = first % group;
+    let active = prefix..prefix + count;
+    let padded = active.end.next_multiple_of(group);
+    let offsets: Vec<_> = (first..=position)
+        .map(|position| (position % state.slots) * width)
+        .collect();
     let mut result = vec![0.0; q.len()];
-    let mut scores = vec![0.0; count + 1];
+    let mut scores = vec![f32::NEG_INFINITY; padded];
+    let mut values = vec![0.0; padded];
     let mut scratch = vec![0.0; cfg.head_dim];
     let extent = layer.bias.len() / cfg.relative;
     let scale = (cfg.head_dim as f32).sqrt().recip();
     for (head, query) in q.chunks_exact(cfg.head_dim).enumerate() {
-        let kv_head = head / (layer.heads / layer.kv_heads);
+        let head_offset = head / (layer.heads / layer.kv_heads) * cfg.head_dim;
         let r = &relative[head * cfg.relative..(head + 1) * cfg.relative];
         let out = &mut result[head * cfg.head_dim..(head + 1) * cfg.head_dim];
-        let kv_range = |lag| {
-            let base = ((position - lag) % state.slots) * width + kv_head * cfg.head_dim;
-            base..base + cfg.head_dim
-        };
-        for (lag, score) in scores[..count].iter_mut().enumerate() {
-            let key = match &state.kv {
-                KvCache::F32(cache) => &cache.k[kv_range(lag)],
+        for (index, (score, &offset)) in scores[active.clone()].iter_mut().zip(&offsets).enumerate()
+        {
+            let start = offset + head_offset;
+            let range = start..start + cfg.head_dim;
+            let qk = match &state.kv {
+                KvCache::F32(cache) => dot_f32(query, &cache.k[range], cfg.head_dim),
                 KvCache::F16(cache) => {
-                    f16_slice_to_f32(&cache.k[kv_range(lag)], &mut scratch);
-                    &scratch
+                    f16_slice_to_f32(&cache.k[range], &mut scratch);
+                    dot_widened_f16(query, &scratch)
                 }
             };
+            let lag = count - 1 - index;
             let bias = if lag < extent {
                 dot_f32(
                     r,
@@ -906,21 +947,27 @@ fn attention(
             } else {
                 0.0
             };
-            *score = dot_f32(query, key, cfg.head_dim) * scale + (bias - sink[head]);
+            *score = qk * scale + (bias - sink[head]);
         }
-        scores[count] = 0.0;
-        softmax_inplace(&mut scores);
-        for (lag, &score) in scores[..count].iter().enumerate() {
-            let value = match &state.kv {
-                KvCache::F32(cache) => &cache.v[kv_range(lag)],
+        scores[..active.start].fill(f32::NEG_INFINITY);
+        scores[active.end..].fill(f32::NEG_INFINITY);
+        softmax_ggml_with_sink(&mut scores, 0.0);
+        for (dim, destination) in out.iter_mut().enumerate() {
+            let column = head_offset + dim;
+            *destination = match &state.kv {
+                KvCache::F32(cache) => {
+                    for (value, &offset) in values[active.clone()].iter_mut().zip(&offsets) {
+                        *value = cache.v[offset + column];
+                    }
+                    dot_f32(&values, &scores, padded)
+                }
                 KvCache::F16(cache) => {
-                    f16_slice_to_f32(&cache.v[kv_range(lag)], &mut scratch);
-                    &scratch
+                    for (value, &offset) in values[active.clone()].iter_mut().zip(&offsets) {
+                        *value = f16_to_f32(cache.v[offset + column]);
+                    }
+                    dot_widened_f16(&values, &scores)
                 }
             };
-            for (x, v) in out.iter_mut().zip(value) {
-                *x += score * v;
-            }
         }
     }
     result
