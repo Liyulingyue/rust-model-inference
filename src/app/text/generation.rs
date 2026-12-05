@@ -625,6 +625,7 @@ fn run_hy_v3_text_inference(
             pool,
             tokenizer,
             mmproj: None,
+            audio_mmproj: None,
             mtp_draft: 0,
             // Hy-MT3's GGUFs ship no `nextn.*` tensors, so there is nothing to
             // draft from: keep the plain one-token-at-a-time decode.

@@ -1,0 +1,4 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define RMS_NORM_DIVIDE_RESIDUAL
+#include "rms_norm.glsl"

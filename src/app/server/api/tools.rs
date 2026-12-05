@@ -429,10 +429,15 @@ pub fn build_prompt(
     {
         return Err("Image input is supported only in the final user message".into());
     }
-    // SenseNova's template emits one image marker; the runtime expands it after resize.
-    // Tool-bearing requests retain the existing renderer until Jinja supports tools.
+    // The vision runtime expands one image marker per attachment after resize.
+    // Sophon conversations with tool history still need the tool-aware renderer.
     let has_images = messages.iter().any(|m| !m.images.is_empty());
-    if tools.is_empty() && (!has_images || arch == crate::models::sensenova_loop::ARCH) {
+    let template_handles_images = arch == crate::models::sensenova_loop::ARCH
+        || (crate::models::sophon_realtime::is_thinker(source)
+            && messages
+                .iter()
+                .all(|m| m.calls.is_empty() && m.role != "tool"));
+    if tools.is_empty() && (!has_images || template_handles_images) {
         let attached_images: Vec<Vec<u8>> = messages
             .iter()
             .flat_map(|m| m.images.iter().map(|i| i.bytes.clone()))
@@ -2001,12 +2006,11 @@ mod tests {
         BPETokenizer::from_gguf_metadata(|k| metadata.get(k).cloned()).unwrap()
     }
 
-    struct TestSource(Option<MetaValue>);
+    struct TestSource(Option<(&'static str, MetaValue)>);
     impl crate::core::tensor::TensorSource for TestSource {
         fn metadata(&self, key: &str) -> Option<&crate::core::tensor::MetaValue> {
-            (key == crate::models::qwen3::WEVISONE_SOURCE_REVISION_KEY)
-                .then_some(self.0.as_ref())
-                .flatten()
+            let (name, value) = self.0.as_ref()?;
+            (*name == key).then_some(value)
         }
         fn tensor_info(&self, _name: &str) -> Option<&crate::core::tensor::TensorInfo> {
             None
@@ -2030,7 +2034,7 @@ mod tests {
     }
 
     #[test]
-    fn sensenova_image_template_matches_cli_and_preserves_attachments() {
+    fn image_templates_match_cli_and_preserve_attachments() {
         let tokenizer = tokenizer();
         let template = crate::prompt::jinja::JinjaChatTemplate::compile(
             "custom: {% for m in messages %}{{m.role}}:{% if m.content is string %}{{m.content}}{% else %}{% for p in m.content %}{% if p.type == 'image' %}<|vision_start|><|image_pad|><|vision_end|>{% else %}{{p.text}}{% endif %}{% endfor %}{% endif %}{% endfor %}", "image test",
@@ -2042,11 +2046,14 @@ mod tests {
                 vec![1, 2],
                 "image",
             ));
-        let render = |messages: &[Message], template: &crate::prompt::jinja::JinjaChatTemplate| {
+        let render = |source: &dyn TensorSource,
+                      arch: &str,
+                      messages: &[Message],
+                      template: &crate::prompt::jinja::JinjaChatTemplate| {
             build_prompt(
-                source().as_ref(),
+                source,
                 &tokenizer,
-                "sensenova_loop",
+                arch,
                 messages,
                 &[],
                 &ToolChoice::None,
@@ -2055,7 +2062,11 @@ mod tests {
                 Some(template),
             )
         };
-        let (ids, images) = render(&messages, &template).unwrap();
+        let sense_nova = TestSource(None);
+        let render_sensenova = |messages: &[Message], template| {
+            render(&sense_nova, "sensenova_loop", messages, template)
+        };
+        let (ids, images) = render_sensenova(&messages, &template).unwrap();
         assert_eq!(images, vec![vec![1, 2]]);
         let marker = tokenizer.special_token_id("image_pad").unwrap();
         let cli = crate::prompt::jinja::media_conversation_tokens(
@@ -2070,22 +2081,30 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(ids, cli);
+        let sophon = TestSource(Some((
+            "sophon_realtime.component",
+            MetaValue::String("thinker".into()),
+        )));
+        assert_eq!(
+            render(&sophon, "qwen3vl", &messages, &template).unwrap(),
+            (ids, images),
+        );
         messages[0].images[0].text_offset = Some(3);
-        let ordered = render(&messages, &template).unwrap().0;
+        let ordered = render_sensenova(&messages, &template).unwrap().0;
         assert!(tokenizer
             .decode(&ordered, true)
             .contains("que<|vision_start|><|image_pad|><|vision_end|>stion"));
         messages[0].images[0].text_offset = Some(usize::MAX);
-        assert!(render(&messages, &template)
+        assert!(render_sensenova(&messages, &template)
             .unwrap_err()
             .contains("ordering"));
         messages[0].images[0].text_offset = None;
         let dropped = crate::prompt::jinja::JinjaChatTemplate::compile("dropped", "bad").unwrap();
-        assert!(render(&messages, &dropped)
+        assert!(render_sensenova(&messages, &dropped)
             .unwrap_err()
             .contains("one image placeholder"));
         messages.push(user_message().remove(0));
-        assert!(render(&messages, &template)
+        assert!(render_sensenova(&messages, &template)
             .unwrap_err()
             .contains("final user message"));
     }
@@ -2224,7 +2243,12 @@ mod tests {
     fn wevisone_assistant_prefix_has_no_thinking_markers() {
         let tokenizer = tokenizer();
         for marked in [false, true] {
-            let source = TestSource(marked.then(|| MetaValue::String("released".into())));
+            let source = TestSource(marked.then(|| {
+                (
+                    crate::models::qwen3::WEVISONE_SOURCE_REVISION_KEY,
+                    MetaValue::String("released".into()),
+                )
+            }));
             let (ids, _) = build_prompt(
                 &source,
                 &tokenizer,

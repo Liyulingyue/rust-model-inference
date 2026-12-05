@@ -2443,7 +2443,7 @@ impl From<VulkanError> for String {
 mod tests {
     use super::{
         dispatch_grid, gpu_broken, rank_supported, rejection_reason, DeviceCandidate, GpuBuffer,
-        PipelineVariant, VulkanContext, GPU_BROKEN,
+        PipelineVariant, VulkanContext,
     };
     use ash::vk;
     use std::sync::atomic::Ordering;
