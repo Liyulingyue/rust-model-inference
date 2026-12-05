@@ -283,7 +283,7 @@ impl InklingTextRuntime {
             session.set_collect_all_logits(true);
             let last_logits = session.forward(&batch, &mut self.output)?;
             session.set_collect_all_logits(false);
-            let rollback = session.save_rollback(&positions);
+            let rollback = session.take_rollback();
 
             if debug {
                 let texts: Vec<String> = drafts
