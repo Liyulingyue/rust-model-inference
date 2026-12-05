@@ -1,7 +1,8 @@
 //! Image super-resolution CLI, plus the image codec used by HTTP.
 use super::CliOptions;
 use crate::models::diffusion::kandinsky_imagesr::{Model, Options};
-use image::{ImageDecoder, ImageReader, RgbImage};
+use image::{DynamicImage, ImageDecoder, ImageReader, RgbImage};
+use moxcms::{ColorProfile, DataColorSpace, Layout, RenderingIntent, TransformOptions};
 use std::io::{Cursor, Read};
 use std::path::Path;
 
@@ -62,6 +63,29 @@ pub(super) fn load(o: &CliOptions) -> Result<Model, String> {
     Model::open(&o.model, o.vae.as_deref(), threads, o.compute_policy())
 }
 
+fn convert_to_srgb(image: &DynamicImage, icc_profile: &[u8]) -> Option<RgbImage> {
+    let profile = ColorProfile::new_from_slice(icc_profile).ok()?;
+    let (input, layout) = match (profile.color_space, image.color().has_color()) {
+        (DataColorSpace::Rgb, true) => (image.to_rgb8().into_raw(), Layout::Rgb),
+        (DataColorSpace::Gray, false) => (image.to_luma8().into_raw(), Layout::Gray),
+        _ => return None,
+    };
+    let transform = profile
+        .create_transform_8bit(
+            layout,
+            &ColorProfile::new_srgb(),
+            Layout::Rgb,
+            TransformOptions {
+                rendering_intent: RenderingIntent::RelativeColorimetric,
+                ..Default::default()
+            },
+        )
+        .ok()?;
+    let mut rgb = RgbImage::new(image.width(), image.height());
+    transform.transform(&input, &mut rgb).ok()?;
+    Some(rgb)
+}
+
 pub(super) fn decode(bytes: &[u8], options: Options) -> Result<RgbImage, String> {
     if bytes.len() > IMAGE_BYTES {
         return Err("Image exceeds the 16 MiB input limit".into());
@@ -74,10 +98,13 @@ pub(super) fn decode(bytes: &[u8], options: Options) -> Result<RgbImage, String>
     let (width, height) = decoder.dimensions();
     options.dimensions(width, height)?;
     let orientation = decoder.orientation().map_err(|e| e.to_string())?;
-    let mut image = image::DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
+    let profile = decoder.icc_profile().ok().flatten();
+    let mut image = DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
     image.apply_orientation(orientation);
-    // shortcut: treat decoded RGB values as sRGB until the image stack supports embedded ICC transforms.
-    Ok(image.to_rgb8())
+    let converted = profile
+        .as_deref()
+        .and_then(|bytes| convert_to_srgb(&image, bytes));
+    Ok(converted.unwrap_or_else(|| image.into_rgb8()))
 }
 
 pub fn run_cli(o: &CliOptions) -> Result<(), String> {
@@ -116,6 +143,53 @@ pub fn run_cli(o: &CliOptions) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::ImageEncoder;
+
+    #[test]
+    fn decodes_profiled_images_in_srgb() {
+        use image::ExtendedColorType::{Rgb8, L8};
+        let pixels = [192_u8, 100, 64, 64, 128, 212, 36, 180, 132];
+        let gray = [64_u8, 128, 192];
+        // Pillow's relative-colorimetric Display P3 to sRGB conversion.
+        let expected_p3 = [206, 93, 53, 32, 130, 219, 0, 183, 128];
+        for (color, input, profile, expected) in [
+            (Rgb8, pixels.as_slice(), None, pixels),
+            (
+                Rgb8,
+                pixels.as_slice(),
+                Some(ColorProfile::new_srgb()),
+                pixels,
+            ),
+            (
+                Rgb8,
+                pixels.as_slice(),
+                Some(ColorProfile::new_display_p3()),
+                expected_p3,
+            ),
+            (
+                L8,
+                gray.as_slice(),
+                Some(ColorProfile::new_gray_with_gamma(1.0)),
+                [137, 137, 137, 188, 188, 188, 225, 225, 225],
+            ),
+        ] {
+            let mut bytes = Vec::new();
+            let mut encoder = image::codecs::png::PngEncoder::new(&mut bytes);
+            let tolerance = u8::from(profile.is_some());
+            if let Some(profile) = profile {
+                encoder.set_icc_profile(profile.encode().unwrap()).unwrap();
+            }
+            encoder.write_image(input, 3, 1, color).unwrap();
+            let decoded = decode(&bytes, Options::default()).unwrap();
+            assert_eq!(decoded.dimensions(), (3, 1));
+            for (actual, expected) in decoded.into_raw().into_iter().zip(expected) {
+                assert!(
+                    actual.abs_diff(expected) <= tolerance,
+                    "{actual} != {expected}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn validates_mode_and_strength_before_loading() {

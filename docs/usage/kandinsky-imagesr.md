@@ -29,7 +29,7 @@ python3 -c 'import base64,json,sys; print(json.dumps({
     -H 'Content-Type: application/json' --data-binary @- -o output.png
 ```
 
-The route takes inline base64 or a base64 data URL and returns `image/png`. Request options are `upscale_factor`, `creativity`, and `one_step_t`. A server in this mode allows one active render and responds with HTTP 429 while it is busy. The CLI and HTTP limits are 16 MiB for the encoded input and 64 Mi pixels for the output. The decoder applies EXIF orientation and uses decoded RGB values as sRGB. Embedded ICC profiles require conversion to sRGB before upload.
+The route takes inline base64 or a base64 data URL and returns `image/png`. Request options are `upscale_factor`, `creativity`, and `one_step_t`. A server in this mode allows one active render and responds with HTTP 429 while it is busy. The CLI and HTTP limits are 16 MiB for the encoded input and 64 Mi pixels for the output. The decoder applies EXIF orientation and converts embedded RGB and grayscale ICC profiles to sRGB. Convert CMYK inputs to sRGB before submitting them.
 
 ## Weights and compute
 
