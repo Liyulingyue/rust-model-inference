@@ -2403,7 +2403,7 @@ pub async fn jev_score(
     if state
         .model
         .text_backend()
-        .is_some_and(TextBackend::uses_runtime_scoring)
+        .is_some_and(TextBackend::has_media_capabilities)
     {
         if let Err(e) = crate::app::jev::prepare_jev_questions(&questions, positive) {
             return jev_error(StatusCode::BAD_REQUEST, e);
@@ -2530,7 +2530,7 @@ async fn jev_grouped(
     if state
         .model
         .text_backend()
-        .is_some_and(TextBackend::uses_runtime_scoring)
+        .is_some_and(TextBackend::has_media_capabilities)
     {
         return runtime_grouped_jev(state, req.context, questions, mode, None, None).await;
     }
@@ -2748,7 +2748,7 @@ async fn jev_image_score(
     if state
         .model
         .text_backend()
-        .is_some_and(TextBackend::uses_runtime_scoring)
+        .is_some_and(TextBackend::has_media_capabilities)
     {
         let permit = match state.generation_slot.clone().try_acquire_owned() {
             Ok(permit) => permit,
@@ -2887,7 +2887,7 @@ async fn jev_image_grouped(
     if state
         .model
         .text_backend()
-        .is_some_and(TextBackend::uses_runtime_scoring)
+        .is_some_and(TextBackend::has_media_capabilities)
     {
         let mode = if req.mode == "multi_select" {
             crate::app::JevMode::MultiSelect
@@ -3294,7 +3294,7 @@ async fn run_multimodal_text_only(
     if state
         .model
         .text_backend()
-        .is_some_and(TextBackend::uses_runtime_scoring)
+        .is_some_and(TextBackend::has_media_capabilities)
     {
         let model = Arc::clone(&state.model);
         return super::compute_task(state.compute, move || {
