@@ -208,6 +208,21 @@ fn vulkan_allows_images(arch: &str) -> bool {
     crate::compute::ComputePolicy::supports_vision(arch)
 }
 
+/// The targets that supply the layer captures the DSpark verification needs.
+///
+/// The dense Qwen3.5 trunk captures the input hidden state of its layers,
+/// and the Inkling 2 loop captures the input hidden state of its visits
+/// (the loop's own cache slots) plus the model's final output.
+pub fn validate_dspark_arch(arch: &str) -> Result<(), String> {
+    if arch == "qwen35" || crate::models::inkling2::is_arch(arch) {
+        return Ok(());
+    }
+    Err(format!(
+        "--dspark-model needs the qwen35 trunk or the inkling2 loop target; architecture \
+         {arch} has no DSpark verify path"
+    ))
+}
+
 /// Build the per-arch runtime. Returns `None` for archs this pass does not
 /// cover (the server keeps its `Fallback` 501 for those).
 pub fn build_text_runtime(
@@ -226,22 +241,15 @@ pub fn build_text_runtime(
         ));
     }
     if options.dspark_model.is_some() {
-        // The DSpark verify path is the qwen35 trunk session's per-layer
-        // capture; an arch without it would silently drop the flag, so it is
-        // rejected here — this is the single dispatch point every entry
-        // (CLI / HTTP / tests) goes through. The verified target is the
-        // dense `qwen35` trunk; `qwen35moe` rides the same trunk forward but
-        // has no verified sidecar pairing yet.
-        if arch != "qwen35" {
-            return Err(format!(
-                "--dspark-model needs the qwen35 trunk target; architecture {arch} has no \
-                 DSpark verify path"
-            ));
-        }
+        validate_dspark_arch(arch)?;
         // The device forward does not capture the per-layer inputs the
         // draft's encoder needs (the device-parity TODO), so the strict
         // device policy with a sidecar is an error, not a fallback.
-        if policy == crate::compute::ComputePolicy::Vulkan {
+        // The Inkling 2 loop is the exception: its layer visits always run
+        // on the CPU, and only its LM head is on the device.
+        if policy == crate::compute::ComputePolicy::Vulkan
+            && !crate::models::inkling2::is_arch(arch)
+        {
             return Err(
                 "--dspark-model needs the CPU target path: the Vulkan forward does not \
                  capture the per-layer hidden states the draft encodes"
@@ -305,6 +313,10 @@ pub fn build_text_runtime(
         Box::new(Lfm2MoeTextRuntime::new(options)?)
     } else if arch == "aion_instruct" {
         Box::new(crate::models::aion::runtime::AionTextRuntime::new(options)?)
+    } else if crate::models::inkling2::is_arch(arch) {
+        Box::new(crate::models::inkling2::runtime::InklingTextRuntime::new(
+            options,
+        )?)
     } else if arch == "lfm3" {
         Box::new(crate::models::lfm3::runtime::Lfm3TextRuntime::new(options)?)
     } else if arch == "falcon-h1" {
@@ -1295,6 +1307,7 @@ impl TextRuntime for HybridTextRuntime {
             let mut dflash = crate::models::dflash::DflashSession::new(
                 dflash_weights,
                 token_embd,
+                None,
                 self.pool.n_threads(),
                 capacity,
                 self.prefill_batch_size.max(dspark_drafts + 1),
@@ -1697,6 +1710,15 @@ mod tests {
                 "arch {arch}: {error}"
             );
         }
+    }
+
+    /// The Inkling 2 loop captures the taps the DSpark draft encodes (the
+    /// tapped visits' input hidden states and the model's final output),
+    /// so the sidecar is accepted there.
+    #[test]
+    fn dspark_sidecar_is_accepted_for_the_inkling2_loop() {
+        assert!(super::validate_dspark_arch("inkling2_loop").is_ok());
+        assert!(super::validate_dspark_arch("inkling2").is_ok());
     }
 
     /// Same entry-coverage rule for the n-gram draft: the flag may never be

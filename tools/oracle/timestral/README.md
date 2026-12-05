@@ -57,7 +57,7 @@ F32 权重可以再量化成更小的 GGUF。逐张量决定：行宽（`dims[0]
 |---|---|---|---|---|---|---|
 | F32 | — | 799 MB | 827 MB | 0.31 s | 有（转置浮点 matmul） | — |
 | BF16 | — | 400 MB | 419 MB | 0.21 s | 有（半精度转置上传） | 0.2% |
-| F16 | — | 400 MB | 419 MB | 0.26 s | 无（无 F16 设备 kernel） | 0.1% |
+| F16 | — | 400 MB | 419 MB | 0.26 s | 有（半精度转置上传） | 0.1% |
 | Q8_0 | 32 | 213 MB | 227 MB | **0.14 s** | 有（Q8_0 激活 + 权重 matmul） | 0.6% |
 | Q6_K | 256 | 165 MB | 179 MB | 0.23 s | 无（无向量化设备 kernel） | 1.4% |
 | Q4_K | 256 | 114 MB | 126 MB | 0.14 s | 无 | 3.5% |
@@ -166,6 +166,8 @@ cargo test --profile release-fast --test timestral_cli
 上一版 F32 分块投影路径另见 [gpu_optimization_verification.json](gpu_optimization_verification.json)：M3 Max 上 10 个用例 × Vulkan/Auto，共 20 次 GPU 执行、6,788 个检查点，沿用原误差界全部通过；最差最终 NRMSE 为 `2.9871e-6`。两次关闭运行时 trace 的普通 CLI 输出与插桩结果精确一致。
 
 当前显存驻留与小批次 F32 协作归约路径见 [gpu_small_input_verification.json](gpu_small_input_verification.json)：M3 Max 上 10 个用例 × Vulkan/Auto、6,788 个检查点全部通过原有误差界，最差最终 NRMSE 为 `3.1853e-6`。Vulkan/Auto 的预测精确一致；两次关闭运行时 trace 的普通入口也与对应插桩结果一致。权重仍按位模式检查，浮点归约允许上述误差。3 个 GPU/打包检查覆盖部分分块、padding、19/32/33 行边界及大幅值 F32/BF16 投影；8 个未改动的模型单测和 5 个 Python 检查通过。独显的最终预测和性能单独在 NAVI31 上验证。
+
+**F16 的设备路径**见 [gpu_f16_verification.json](gpu_f16_verification.json)：aarch64 主机（NVIDIA GB10，驱动 580.173.02）上 10 个用例 × Vulkan/SIMD，两个后端各 3,394 个检查点（共 6,788），全部通过 F16 容差带（atol `4e-2` / rtol `1e-1` / rms_rtol `6e-2`），每个 Transformer 块实际记录 252 个投影/Timestral dispatch。F16 的权重以半精度**转置**上传，设备侧由 `f16_matmul_tiled.comp` 的转置分支读取（`q8_stride == 2`），因此这条路径同时验证了那次转置分派改动。最差最终 NRMSE `7.04e-3`（多变量用例），同一用例的 CPU（SIMD）为 `4.80e-3`，两者同量级——差异来自 F16 权重本身，不是 GPU 与 CPU 的分歧。此前"F16 没有设备 kernel"的说法在本次实测后不再成立：仓库里 `gpu_supports()` 对 F16 的拒绝与 harness 的 `NO_DEVICE_KERNEL` 一并改掉。
 
 ## 性能复现
 

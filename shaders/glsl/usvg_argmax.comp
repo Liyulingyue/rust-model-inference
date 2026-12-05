@@ -1,0 +1,47 @@
+#version 450
+
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer Arena { uint data[]; } arena;
+layout(push_constant) uniform PC {
+    uint logits;
+    uint count;
+    uint output_word;
+} pc;
+
+const uint LANES = 64u;
+shared float scores[LANES];
+shared uint ids[LANES];
+shared uint invalid[LANES];
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    float best = -1.0 / 0.0;
+    uint id = pc.count;
+    uint bad = 0u;
+    for (uint index = lane; index < pc.count; index += LANES) {
+        float value = uintBitsToFloat(arena.data[pc.logits + index]);
+        if (isnan(value) || isinf(value)) bad = 1u;
+        if (value > best) {
+            best = value;
+            id = index;
+        }
+    }
+    scores[lane] = best;
+    ids[lane] = id;
+    invalid[lane] = bad;
+    barrier();
+    for (uint stride = LANES / 2u; stride > 0u; stride /= 2u) {
+        if (lane < stride) {
+            uint other = lane + stride;
+            invalid[lane] |= invalid[other];
+            if (scores[other] > scores[lane] || (scores[other] == scores[lane] && ids[other] < ids[lane])) {
+                scores[lane] = scores[other];
+                ids[lane] = ids[other];
+            }
+        }
+        barrier();
+    }
+    if (lane == 0u) {
+        arena.data[pc.output_word] = floatBitsToUint(invalid[0] == 0u ? float(ids[0]) : -1.0);
+    }
+}

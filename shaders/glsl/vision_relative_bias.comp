@@ -1,0 +1,32 @@
+#version 450
+layout(local_size_x = 32) in;
+layout(std430, binding = 0) buffer Arena { float data[]; } arena;
+layout(push_constant) uniform PC {
+    uint qkv_word;
+    uint rel_h_word;
+    uint rel_w_word;
+    uint bias_word;
+    uint side;
+    uint heads;
+} pc;
+
+// Each query stores its dot products against the two relative-position axes.
+void main() {
+    uint key_coordinate = gl_GlobalInvocationID.x;
+    if (key_coordinate >= pc.side) return;
+    uint query = gl_WorkGroupID.y;
+    uint batch = gl_WorkGroupID.z / pc.heads;
+    uint head = gl_WorkGroupID.z % pc.heads;
+    uint token = batch * pc.side * pc.side + query;
+    uint query_word = pc.qkv_word + (token * 3u * pc.heads + head) * 64u;
+    uint h_word = pc.rel_h_word + (query / pc.side + pc.side - 1u - key_coordinate) * 64u;
+    uint w_word = pc.rel_w_word + (query % pc.side + pc.side - 1u - key_coordinate) * 64u;
+    vec2 bias = vec2(0.0);
+    for (uint d = 0u; d < 64u; ++d) {
+        float q = arena.data[query_word + d];
+        bias = fma(vec2(q), vec2(arena.data[h_word + d], arena.data[w_word + d]), bias);
+    }
+    uint output_word = pc.bias_word + (token * pc.heads + head) * (2u * pc.side) + key_coordinate;
+    arena.data[output_word] = bias.x;
+    arena.data[output_word + pc.side] = bias.y;
+}

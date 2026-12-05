@@ -84,7 +84,7 @@ fn draft_block_runs_after_an_injection() {
     let capacity = 512usize;
     // The scratchpad is sized for the larger of the injection chunk and the
     // block; here the injection (12 rows) dominates the block (8).
-    let mut session = DflashSession::new(weights, token_embd, 4, capacity, 16);
+    let mut session = DflashSession::new(weights, token_embd, None, 4, capacity, 16);
 
     // A fake encoder injection: deterministic pseudo-random values stand in
     // for the target's hidden states. All-zero rows would be a degenerate
@@ -118,4 +118,57 @@ fn draft_block_runs_after_an_injection() {
     }
     // The block's own positions were written, on top of the injected ones.
     assert!(session.kv_n_filled() >= rows - 1 + 8);
+}
+
+#[test]
+#[ignore = "requires RMI_DFLASH_SIDECAR and RMI_DFLASH_TARGET"]
+fn inkling2_sidecar_loads_with_its_variant_shapes() {
+    let sidecar = GGUFLoader::from_file(sidecar_path()).expect("sidecar GGUF must parse");
+    let target = GGUFLoader::from_file(target_path()).expect("target GGUF must parse");
+    let weights = load_weights(&sidecar).expect("sidecar weights must load");
+    let config = &weights.config;
+
+    assert_eq!(config.n_layer, 3);
+    assert_eq!(config.n_embd, 2304);
+    assert_eq!(config.n_ff, 9216);
+    assert_eq!(config.n_head, 24);
+    assert_eq!(config.n_head_kv, 8);
+    assert_eq!(config.n_embd_head_k, 128);
+    assert_eq!(config.block_size, 8);
+    assert_eq!(config.target_layers, vec![5, 23, 41, 48]);
+    assert!(!config.sample_from_anchor);
+    assert!(!config.has_confidence_head);
+    assert!(config.has_markov_context);
+    assert_eq!(config.markov_rank, 256);
+    assert_eq!(config.n_vocab, 200_058);
+    assert_eq!(config.n_vocab_draft, 200_058);
+
+    // The Inkling variant has no fc encoder: every layer mixes the taps.
+    assert!(weights.fc.is_none());
+    assert!(weights.markov_ctx_mix.is_some());
+    assert!(weights.joint_proj.is_some());
+    assert_eq!(weights.joint_proj_bias.len(), 3 * 256);
+    assert!(weights.mask_embd.is_some());
+    // The draft shares the target's output projection.
+    assert!(weights.output.is_none());
+    assert!(weights.token_embd_norm.is_some());
+    for layer in &weights.layers {
+        assert!(layer.ctx_mix.is_some());
+        assert!(layer.wk_ctx.is_some());
+        assert!(layer.wv_ctx.is_some());
+        assert!(layer.k_ctx_norm.is_some());
+    }
+
+    // The joint projection reads the state, the Markov row, the hidden state
+    // and the mixed target context.
+    let joint = weights.joint_proj.as_ref().unwrap();
+    assert_eq!(joint.n_in, 2 * 256 + 2 * 2304);
+    assert_eq!(joint.n_out, 3 * 256);
+
+    let token_embd = super::weights::load_weight(&target, "token_embd.weight")
+        .expect("the target must carry token_embd.weight");
+    let head = super::weights::load_weight(&target, "output.weight")
+        .expect("the target must carry output.weight");
+    assert_eq!(token_embd.n_out, 201_024);
+    assert_eq!(head.n_out, 201_024);
 }

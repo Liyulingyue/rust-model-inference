@@ -10,7 +10,7 @@ use std::sync::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LinearMode {
     Prepared,
-    /// Decode packed weights while keeping the incoming activations in F32.
+    /// Decode stored weights while keeping the incoming activations in F32.
     WeightOnly,
     Forward,
     F16Strict,
@@ -124,12 +124,12 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
                 ));
             }
             if binding.mode == LinearMode::WeightOnly {
-                use crate::GGMLType::{Q4K, Q4_0, Q4_1, Q5K, Q6K, Q8_0};
-                if !matches!(w.ggml_type, Q8_0 | Q4_0 | Q4_1 | Q4K | Q5K | Q6K)
+                use crate::GGMLType::{F16, Q4K, Q4_0, Q4_1, Q5K, Q6K, Q8_0};
+                if !matches!(w.ggml_type, F16 | Q8_0 | Q4_0 | Q4_1 | Q4K | Q5K | Q6K)
                     || w.n_out > u32::MAX as usize
                 {
                     return Err(ComputeError::Unsupported(
-                        "unsupported packed weight-only projection".into(),
+                        "unsupported weight-only projection format".into(),
                     ));
                 }
             }
@@ -372,21 +372,6 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
         rows: usize,
         outputs: &mut [&mut [f32]; N],
     ) -> Result<(), ComputeError> {
-        use crate::vulkan::ops::{GpuMatmulMode, GpuMatmulSpec, GpuWeightFormat};
-        let dot_contract = self.dot_contract;
-        let gpu_spec = |binding: &LinearBinding<'_, '_>| -> Result<GpuMatmulSpec, ComputeError> {
-            let weight = binding.weight;
-            if binding.mode == LinearMode::WeightOnly {
-                let format = GpuWeightFormat::from_ggml_type(weight.ggml_type)?;
-                return Ok(format.with_mode(GpuMatmulMode::WeightOnly));
-            }
-            let dot_capable = (crate::ops::has_avx2_fma() && weight.n_in >= 8)
-                || (crate::ops::has_neon() && weight.n_in >= 4);
-            if dot_contract && dot_capable && weight.ggml_type == crate::GGMLType::BF16 {
-                return Ok(GpuWeightFormat::BF16.with_mode(GpuMatmulMode::Dot));
-            }
-            Ok(GpuMatmulSpec::prepared(weight)?)
-        };
         let runtime = self.runtime.as_mut().unwrap();
         let mut total = 0usize;
         // Validate the entire group before the first upload or output write.
@@ -409,7 +394,7 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
             }
             runtime.validate(
                 bytes,
-                gpu_spec(binding)?,
+                gpu_spec(*binding, self.dot_contract)?,
                 input.len(),
                 rows,
                 w.n_in,
@@ -429,7 +414,7 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
                         binding.weight.kernel.weight_bytes().ok_or_else(|| {
                             ComputeError::Unsupported("kernel has no immutable storage view".into())
                         })?,
-                        gpu_spec(binding)?,
+                        gpu_spec(*binding, self.dot_contract)?,
                         binding.weight.n_in,
                         binding.weight.n_out,
                     ))
@@ -458,7 +443,7 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
             let w = binding.weight;
             group.push((
                 w.kernel.weight_bytes().unwrap(),
-                gpu_spec(binding)?,
+                gpu_spec(*binding, self.dot_contract)?,
                 rows,
                 w.n_out,
             ));
@@ -517,6 +502,25 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
 }
 
 #[cfg(feature = "vulkan")]
+fn gpu_spec(
+    binding: LinearBinding<'_, '_>,
+    dot_contract: bool,
+) -> Result<crate::vulkan::ops::GpuMatmulSpec, ComputeError> {
+    use crate::vulkan::ops::{GpuMatmulMode, GpuMatmulSpec, GpuWeightFormat};
+    let weight = binding.weight;
+    if binding.mode == LinearMode::WeightOnly {
+        let format = GpuWeightFormat::from_ggml_type(weight.ggml_type)?;
+        return Ok(format.with_mode(GpuMatmulMode::WeightOnly));
+    }
+    let dot_capable = (crate::ops::has_avx2_fma() && weight.n_in >= 8)
+        || (crate::ops::has_neon() && weight.n_in >= 4);
+    if dot_contract && dot_capable && weight.ggml_type == crate::GGMLType::BF16 {
+        return Ok(GpuWeightFormat::BF16.with_mode(GpuMatmulMode::Dot));
+    }
+    Ok(GpuMatmulSpec::prepared(weight)?)
+}
+
+#[cfg(feature = "vulkan")]
 fn use_vulkan_for_outputs(policy: ComputePolicy, outputs: usize) -> bool {
     match policy {
         ComputePolicy::Cpu => false,
@@ -540,6 +544,7 @@ fn checked_elements(rows: usize, width: usize) -> Result<usize, ComputeError> {
 fn gpu_compatible(binding: LinearBinding<'_, '_>) -> Result<(), ComputeError> {
     use crate::GGMLType;
     if binding.weight.ggml_type == GGMLType::F16
+        && binding.mode != LinearMode::WeightOnly
         && crate::ops::f16_uses_neon_accumulators(binding.weight.n_in)
         && !binding.weight.n_in.is_multiple_of(32)
     {
@@ -1046,6 +1051,34 @@ mod tests {
             .iter()
             .zip(&expected)
             .any(|(a, b)| a.to_bits() != b.to_bits()));
+    }
+
+    #[test]
+    fn f16_weight_only_linear_preserves_wide_activations() {
+        let bytes: Vec<_> = [0.5, -0.25]
+            .into_iter()
+            .flat_map(|value| crate::ops::f32_to_f16(value).to_le_bytes())
+            .collect();
+        let weight = Weight::from_quantized(QuantizedTensor::F16(F16Weight {
+            bytes: &bytes,
+            n_in: 2,
+            n_out: 1,
+        }));
+        let mut executor = LinearExecutor::new(
+            ComputePolicy::Cpu,
+            vec![LinearBinding {
+                weight: &weight,
+                mode: LinearMode::WeightOnly,
+            }],
+            1,
+            pool(),
+        )
+        .unwrap();
+        let mut output = [f32::NAN];
+        executor
+            .run(executor.id(0).unwrap(), &[131_072.0, 4.0], 1, &mut output)
+            .unwrap();
+        assert!((output[0] - 65_535.0).abs() <= 1e-3, "{output:?}");
     }
 
     #[test]

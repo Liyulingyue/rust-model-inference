@@ -5,23 +5,46 @@ int dotPacked4x8EXT(int a, int b, spirv_literal uint format);
 
 // Register-tiled Q4_K matmul: one lane owns an output column for the whole k
 // walk, weights are loaded once per super-block and reused across a tile of
-// tokens, and the integer dot runs on DP4A. This is the k-quant sibling of
-// q8_matmul_tiled_dp4a.comp, with two k-quant-specific wrinkles:
+// tokens, and the integer dot runs on DP4A.
 //
-//   * The 8-lane integer partial and the f32 fma/tree epilogue must match
-//     vec_dot_q4k_q8k_avx2 bit for bit: per super-block, CPU lane k folds
-//     scale(2j)*dot4(low stream) + scale(2j+1)*dot4(high stream) for the four
-//     64-value chunks j, takes ONE fma(d, sumi_lane, acc_lane) per block, and
-//     reduces the 8 lanes with hsum_ps's wide-pair tree
-//     ((x4+x0)+(x5+x1)) + ((x6+x2)+(x7+x3)). The dmin term is a separate
-//     4-lane accumulator (min(2k') * sum(q8 of sub-block 2k') + min(2k'+1) *
-//     sum(q8 of sub-block 2k'+1)), reduced with (m0+m2)+(m1+m3), and added to
-//     the main value once.
-//   * The 4-bit nibble streams are already dp4a-shaped: byte m of a packed
-//     word holds the low nibble of element 2m and the high nibble of element
-//     2m+16, so `word & 0x0f0f0f0f` and `(word >> 4) & 0x0f0f0f0f` produce the
-//     two aligned 4-value streams the CPU kernel pairs with the staged q8_K
-//     words at value offsets 64j+4k and 64j+32+4k.
+// This is the k-quant sibling of q8_matmul_tiled_dp4a.comp.
+//
+// The shader transcribes the **shared** K-quant order (see
+// `src/ops/quant/kquant_i32_first.rs`), which every architecture's CPU kernel
+// implements. What the CPU kernel does per super-block:
+//
+//     total -= dmin * min_sum
+//     total += d    * main_sum
+//
+// One F32 accumulator for the whole row, the minimum correction subtracted
+// first, then the main term added. Both are separate multiplications and
+// separate additions -- the CPU kernel does not use a fused multiply-add
+// here, so the shader must not either (`precise` keeps the compiler from
+// contracting them).
+//
+// The two sums are integers, and that is what makes the transcription
+// possible:
+//
+//   * `main_sum` is the sum of scale(g) * group_sum(g) over the eight
+//     32-value groups, where group g is the low (even g) or high (odd g)
+//     nibble stream of chunk g/2. Folding the scales in before the sum is
+//     exact -- the products are integers -- so the shader's eight four-value
+//     lanes can be summed into one integer exactly the way the CPU kernel's
+//     eight groups are.
+//   * `min_sum` is the sum of min(k) * (sum of the block's activations over
+//     the 32 values of group k), which is the same set of products as the
+//     CPU kernel's `bsums` (sixteen sums of sixteen activations), grouped
+//     differently.
+//
+// The 4-bit nibble streams are already dp4a-shaped: byte m of a packed word
+// holds the low nibble of element 2m and the high nibble of element 2m+16, so
+// `word & 0x0f0f0f0f` and `(word >> 4) & 0x0f0f0f0f` produce the two aligned
+// 4-value streams the CPU kernel pairs with the staged q8_K words at value
+// offsets 64j+4k and 64j+32+4k.
+//
+// `src/vulkan/kquant_parity.rs` simulates this arithmetic on the CPU and
+// compares it against the shared-order reference bit for bit, so the
+// transcription is checkable without a device.
 
 layout(local_size_x = 64) in;
 
@@ -112,15 +135,15 @@ void main() {
     // so clamp the read to an existing column and let the store drop it.
     uint read_column = min(column, output_rows - 1u);
 
-    precise float acc_main[MAX_TOKENS * 8u];
-    precise float acc_min[MAX_TOKENS * 4u];
+    // One F32 accumulator per token: the CPU kernel keeps a single `total`
+    // for the whole row and folds the two terms into it per super-block.
+    precise float total[MAX_TOKENS];
     int sumi[MAX_TOKENS * 8u];
-    for (uint i = 0u; i < MAX_TOKENS * 8u; i++) {
-        acc_main[i] = 0.0;
-        sumi[i] = 0;
+    for (uint i = 0u; i < MAX_TOKENS; i++) {
+        total[i] = 0.0;
     }
-    for (uint i = 0u; i < MAX_TOKENS * 4u; i++) {
-        acc_min[i] = 0.0;
+    for (uint i = 0u; i < MAX_TOKENS * 8u; i++) {
+        sumi[i] = 0;
     }
 
     uint weight_row = read_column * pc.blocks_per_row * 144u;
@@ -169,7 +192,10 @@ void main() {
             uint block = chunk + b;
             uint byte_offset = weight_row + block * 144u;
             float d = f16_decode(weight_word_at(slot, byte_offset) & 0xffffu);
-            float dmin = -f16_decode((weight_word_at(slot, byte_offset) >> 16u) & 0xffffu);
+            // Positive here: the CPU kernel
+            // *subtracts* the minimum correction instead of adding a negated
+            // one.
+            float dmin = f16_decode((weight_word_at(slot, byte_offset) >> 16u) & 0xffffu);
 
             // 12 scale bytes -> 8 scale / 8 min 6-bit values, the exact kmask
             // surgery vec_dot_q4k_q8k_avx2 performs on utmp[0..3].
@@ -225,15 +251,32 @@ void main() {
 
             for (uint t = 0u; t < live; t++) {
                 float q8_scale = scale_stage[t * CHUNK_BLOCKS + b];
+                // The lane sums are integers and the scales are folded into
+                // them, so the eight lanes sum into the CPU kernel's
+                // `main_sum` exactly.
+                int main_sum = 0;
                 for (uint k = 0u; k < 8u; k++) {
-                    acc_main[t * 8u + k] = fma(d * q8_scale, float(sumi[t * 8u + k]), acc_main[t * 8u + k]);
+                    main_sum += sumi[t * 8u + k];
                 }
+                // The minimum correction: the same products as the CPU
+                // kernel's `bsums`, grouped into eight sums of 32
+                // activations.
+                int min_sum = 0;
                 for (uint kp = 0u; kp < 4u; kp++) {
                     int s_lo = subblock_sum_stage[t * CHUNK_BLOCKS * SUBBLOCKS + b * SUBBLOCKS + 2u * kp];
                     int s_hi = subblock_sum_stage[t * CHUNK_BLOCKS * SUBBLOCKS + b * SUBBLOCKS + 2u * kp + 1u];
-                    int prod = int(mn_bytes[2u * kp]) * s_lo + int(mn_bytes[2u * kp + 1u]) * s_hi;
-                    acc_min[t * 4u + kp] = fma(dmin * q8_scale, float(prod), acc_min[t * 4u + kp]);
+                    min_sum += int(mn_bytes[2u * kp]) * s_lo + int(mn_bytes[2u * kp + 1u]) * s_hi;
                 }
+                // The CPU kernel multiplies by `d` (the block's f16 scale
+                // times the activation's block scale) and then adds, as two
+                // separate rounded operations; `precise` keeps the compiler
+                // from fusing them.
+                precise float d_scaled = d * q8_scale;
+                precise float dmin_scaled = dmin * q8_scale;
+                precise float min_term = dmin_scaled * float(min_sum);
+                precise float main_term = d_scaled * float(main_sum);
+                total[t] = total[t] - min_term;
+                total[t] = total[t] + main_term;
             }
         }
         barrier();
@@ -241,15 +284,8 @@ void main() {
 
     if (column < output_rows) {
         for (uint t = 0u; t < live; t++) {
-            precise float s0 = acc_main[t * 8u + 4u] + acc_main[t * 8u + 0u];
-            precise float s1 = acc_main[t * 8u + 5u] + acc_main[t * 8u + 1u];
-            precise float s2 = acc_main[t * 8u + 6u] + acc_main[t * 8u + 2u];
-            precise float s3 = acc_main[t * 8u + 7u] + acc_main[t * 8u + 3u];
-            precise float main_val = (s0 + s1) + (s2 + s3);
-            precise float min_val = (acc_min[t * 4u + 0u] + acc_min[t * 4u + 2u])
-                + (acc_min[t * 4u + 1u] + acc_min[t * 4u + 3u]);
             arena.data[output_word + (token_base + t) * output_stride + column] =
-                floatBitsToUint(main_val + min_val);
+                floatBitsToUint(total[t]);
         }
     }
 }

@@ -1,7 +1,7 @@
 //! Unlimited-OCR-2: original safetensors, 1024px base views, native F32 compute with shared SIMD/hybrid offload.
-mod decoder;
+pub(super) mod decoder;
 mod sparse;
-mod vision;
+pub(super) mod vision;
 
 use crate::app::CliOptions;
 use crate::core::tensor::TensorSource;
@@ -94,11 +94,15 @@ fn require_value(actual: &Value, expected: &Value, name: &str) -> Result<(), Str
     }
 }
 
-fn vector(source: &dyn TensorSource, name: &str, width: usize) -> Result<Vec<f32>, String> {
+pub(super) fn vector(
+    source: &dyn TensorSource,
+    name: &str,
+    width: usize,
+) -> Result<Vec<f32>, String> {
     load_float_values(source, name, &[width as u64])
 }
 
-fn linear<'a>(
+pub(super) fn linear<'a>(
     source: &'a dyn TensorSource,
     name: &str,
     input: usize,
