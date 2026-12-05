@@ -186,19 +186,23 @@ The released BF16 ×1 fixture produced 157 × 113 output. Both strict Vulkan ent
 | Converted BF16 | 2 | CPU | Pass / Pass | 0 | 0.01587297 | 0.04861877 | 0.01729868 | 54.85756 dB |
 | Converted Q8_0 | 2 | Vulkan | Pass / Pass | 0 | 0.01396116 | 0.05334234 | 0.01601154 | 55.41892 dB |
 | Converted Q8_0 | 2 | Auto | Pass / Pass | 0 | 0.01396116 | 0.05334234 | 0.01601154 | 55.41881 dB |
+| Converted Q8_0 | 2 | CPU | Pass / Pass | 0 | 0.01587297 | 0.04857435 | 0.01730103 | 54.75368 dB |
 | Converted Q4_0 | 2 | Vulkan | Pass / Pass | 0 | 0.01396116 | 0.05130935 | 0.01605090 | 55.65117 dB |
 | Converted Q4_0 | 2 | Auto | Pass / Pass | 0 | 0.01396116 | 0.05130935 | 0.01605090 | 55.65106 dB |
+| Converted Q4_0 | 2 | CPU | Pass / Pass | 0 | 0.01587297 | 0.05523837 | 0.01777050 | 55.28700 dB |
 | Converted Q4_1 | 2 | Vulkan | Pass / Pass | 0 | 0.01396116 | 0.05153989 | 0.01613202 | 55.61902 dB |
 | Converted Q4_1 | 2 | Auto | Pass / Pass | 0 | 0.01396116 | 0.05153989 | 0.01613202 | 55.61902 dB |
+| Converted Q4_1 | 2 | CPU | Pass / Pass | 0 | 0.01587297 | 0.04676499 | 0.01746838 | 54.49964 dB |
 | Converted F32 | 2 | Vulkan | Pass / Pass | 0 | 0.01396116 | 0.05310116 | 0.01599957 | 55.53439 dB |
 | Converted F32 | 2 | Auto | Pass / Pass | 0 | 0.01396116 | 0.05310116 | 0.01599957 | 55.53439 dB |
+| Converted F32 | 2 | CPU | Pass / Pass | 0 | 0.01587297 | 0.04864045 | 0.01729747 | 54.76166 dB |
 | Released BF16 | 4 | Vulkan | Fail / Fail | 0 | 0.03030858 | 0.09384789 | 0.03899509 | 55.79192 dB |
 
-With CPU execution, the precision fix reduced BF16 ×2 encoded latent relative RMSE from 0.06204744 to 0.01587297. Both corrected CPU entry points produced 314 × 226 RGB with SHA-256 `ee797b18737c40c43e82599c71b06f3a573e3bbd88dcc369b1a292c47fbc8864` and passed every gate. The HTTP RGB digest matched the value captured before the CLI scratch output was removed. The CPU CLI PNG measured 54.67519 dB against the strict Vulkan CLI PNG, with a maximum pixel error of 20. The strict Vulkan render wrote about 146 GB of data to device buffers and read 35 GB back. VAE convolution packs its patches on the host and transfers them for each projection. The last table column compares each row with its own MPS reference.
+With CPU execution, the precision fix reduced BF16 ×2 encoded latent relative RMSE from 0.06204744 to 0.01587297. Both corrected CPU entry points produced 314 × 226 RGB with SHA-256 `ee797b18737c40c43e82599c71b06f3a573e3bbd88dcc369b1a292c47fbc8864` and passed every gate. The HTTP RGB digest matched the value captured before the CLI scratch output was removed. The strict Vulkan render wrote about 146 GB of data to device buffers and read 35 GB back. VAE convolution packs its patches on the host and transfers them for each projection. The last table column compares each row with its own MPS reference.
 
 The released Q8_0 Auto CLI and HTTP each recorded 11,565 Vulkan submissions and used CPU and Vulkan operators. The decoded 314 × 226 RGB output matched across both entry points with SHA-256 `f49a85a920735c1a040b83c10d524828b7440e9c0977df5f43edfad3aca7030b`. The HTTP probe confirmed health and returned 400 for scale 3 and a file URI, 422 for an unknown option, and 404 on the text-to-image route.
 
-The released Q8_0 strict Vulkan CLI and HTTP each recorded 12,077 Vulkan submissions and passed every gate. Their 314 × 226 decoded RGB shared SHA-256 `53f4bdb4070c7db8320ee68df38d111357414b445fb502bc872d3c6905fa99c9`. Both CPU entry points also passed every gate with matching decoded RGB SHA-256 `0fd8c8bd7dfa19e639279db9f25429bdb9d91d8501a996d15b3c5c76e37805f5`. The CPU and strict Vulkan CLI PNGs scored 54.69049 dB against each other with a maximum pixel error of 21.
+The released Q8_0 strict Vulkan CLI and HTTP each recorded 12,077 Vulkan submissions and passed every gate. Their 314 × 226 decoded RGB shared SHA-256 `53f4bdb4070c7db8320ee68df38d111357414b445fb502bc872d3c6905fa99c9`. Both CPU entry points also passed every gate with matching decoded RGB SHA-256 `0fd8c8bd7dfa19e639279db9f25429bdb9d91d8501a996d15b3c5c76e37805f5`.
 
 The released BF16 ×2 Auto pair passed every gate and used both CPU and Vulkan operators, with 11,565 device submissions each. Both entry points produced RGB with SHA-256 `6e80788584387b46c4affc66b35fc3044b69b4bd2b393645c0f9b2625aabf3fd`. During the valid HTTP render, a second valid request received 429.
 
@@ -210,7 +214,7 @@ For the first ×4 tile, the Rust CPU encoder's first down block differed from th
 
 All nine converter exports were produced locally and inspected with a GGUF reader. Each contained 707 tensors and stored the 300 repeated projection matrices in the selected type. The Q4_K, Q5_K and Q6_K exports passed CPU server startup and returned 400 for scale 3.
 
-The converted Q4_K strict Vulkan pair passed all gates against its own MPS reference, with 12,077 Vulkan submissions in each render. Its decoded 314 × 226 RGB matched across the two entry points with SHA-256 `ef0ef29ed92fe3092161c52986f1026760156f8195134bcb1b88195394af1650`. The Auto pair produced the same RGB digest on both entry points with 11,565 Vulkan submissions per render. The CPU pair also passed with matching RGB SHA-256 `92e0cec5276375f0be9229ab9cb50cd898c0efaed932cab242e177504d34d111`. The CPU CLI and strict Vulkan CLI outputs scored 54.13601 dB against each other with a maximum pixel error of 23.
+The converted Q4_K strict Vulkan pair passed all gates against its own MPS reference, with 12,077 Vulkan submissions in each render. Its decoded 314 × 226 RGB matched across the two entry points with SHA-256 `ef0ef29ed92fe3092161c52986f1026760156f8195134bcb1b88195394af1650`. The Auto pair produced the same RGB digest on both entry points with 11,565 Vulkan submissions per render. The CPU pair also passed with matching RGB SHA-256 `92e0cec5276375f0be9229ab9cb50cd898c0efaed932cab242e177504d34d111`.
 
 The converted Q5_K strict Vulkan CLI and HTTP each recorded 12,077 device submissions and passed all gates, returning matching 314 × 226 RGB with SHA-256 `aff7c457f0849351088abc64ce78332c8ef9084425911534882b0df277dab213`. The Auto pair passed every gate with 11,565 Vulkan submissions per render and matching RGB SHA-256 `9fff1e3ddd9f4d00abd08276c94817b2fa12be3f40e33a186e71d52a19ddbc3f`. The CPU pair passed with matching RGB SHA-256 `53ebce15b28d8faaeecbfc9754ed688d37d43b756611f3c292d0656522b78e25`.
 
@@ -220,13 +224,13 @@ The converted F16 strict Vulkan pair passed all gates and recorded 12,077 submis
 
 The converted BF16 CPU, strict Vulkan and Auto pairs passed all gates and matched the released BF16 RGB digest for their respective backends. Each strict Vulkan render recorded 12,077 device submissions and each Auto render recorded 11,565.
 
-The converted Q8_0 strict Vulkan pair passed all gates and returned matching RGB with SHA-256 `bf14070de5f8162ecd744cab955b4627c868363c9835db25ad04042f36486eaa`. Each render recorded 12,077 device submissions. Its Auto pair passed every gate with 11,565 submissions per render and matching RGB SHA-256 `15f745560a8caaa65988dfbc250dfefa85e5ac9f11cf7dea5538c3783090cdf0`.
+The converted Q8_0 strict Vulkan pair passed all gates and returned matching RGB with SHA-256 `bf14070de5f8162ecd744cab955b4627c868363c9835db25ad04042f36486eaa`. Each render recorded 12,077 device submissions. Its Auto pair passed every gate with 11,565 submissions per render and matching RGB SHA-256 `15f745560a8caaa65988dfbc250dfefa85e5ac9f11cf7dea5538c3783090cdf0`. The CPU pair passed with matching RGB SHA-256 `819c47537fe43868353fa03ea1e73adadea369d671a1fde470704145b591705b`.
 
-The converted Q4_0 strict Vulkan pair passed all gates and returned matching RGB with SHA-256 `9f251aa949635f4c9abe3ac1dd072a2507ab4dd14de6b9064eebec92b37f2362`. Each render recorded 12,077 device submissions. The Auto pair also passed with 11,565 submissions per render and matching RGB SHA-256 `d88cab1b732486513f90f09f54973513fa8fe2cf7a12df65ff45a14d7068eb72`.
+The converted Q4_0 strict Vulkan pair passed all gates and returned matching RGB with SHA-256 `9f251aa949635f4c9abe3ac1dd072a2507ab4dd14de6b9064eebec92b37f2362`. Each render recorded 12,077 device submissions. The Auto pair also passed with 11,565 submissions per render and matching RGB SHA-256 `d88cab1b732486513f90f09f54973513fa8fe2cf7a12df65ff45a14d7068eb72`. The CPU pair passed and matched internally with RGB SHA-256 `4b7d15c723d9f702344ee115e8756a1a88c7b27fe4d80181e41fbecffc8f31ee`.
 
-The converted Q4_1 strict Vulkan and Auto pairs passed all gates and matched across their respective entry points. Strict Vulkan recorded 12,077 device submissions per render with RGB SHA-256 `506e99c9dc48c7adc1d04f1a3d43aa3933a7a4e995990f3f7f57162b0b86f`. Auto recorded 11,565 per render with RGB SHA-256 `4abd0d0abe8fdf90df1138b3b46536e584e6b31dc50d7e6f51a33da5f2c97604`.
+The converted Q4_1 strict Vulkan, Auto and CPU pairs passed all gates and matched across their respective entry points. Strict Vulkan recorded 12,077 device submissions per render with RGB SHA-256 `506e99c9dc48c7adc1d04f1a3d43aa3933a7a4e995990f3f7f57162b0b86f`. Auto recorded 11,565 per render with RGB SHA-256 `4abd0d0abe8fdf90df1138b3b46536e584e6b31dc50d7e6f51a33da5f2c97604`. The CPU pair shared RGB SHA-256 `5df758d4bc69d711fe2f93f2790eb0da141dc2bc384b74195e852cd7802cd95f`.
 
-The converted F32 strict Vulkan and Auto pairs passed all gates and matched the released BF16 RGB digest for their respective backends. Each strict Vulkan render recorded 12,077 device submissions and each Auto render recorded 11,565.
+The converted F32 strict Vulkan and Auto pairs passed all gates and matched the released BF16 RGB digest for their respective backends. Each strict Vulkan render recorded 12,077 device submissions and each Auto render recorded 11,565. The CPU pair also passed with matching RGB SHA-256 `53941fe230acc64bcec2b30555dc143cadac9017d65f47386b59b9128df18f9e`.
 
 The released Q8_0 MPS reference scored 55.80735 dB against the released BF16 MPS reference, with a maximum pixel error of 7. On the same ×2 fixture, converted F32 and BF16 references matched the released BF16 reference's RGB byte for byte. Converted F16, Q8_0, Q4_0, Q4_1, Q4_K, Q5_K and Q6_K references scored 56.97492, 56.00260, 44.43541, 46.30825, 46.47869, 51.32516 and 52.75656 dB against it.
 
@@ -234,19 +238,23 @@ With Vulkan driver discovery disabled on the Mac, the strict CLI and server exit
 
 ### macOS ×2 precision coverage
 
-| Transformer | CPU CLI / HTTP | Auto CLI / HTTP | Vulkan CLI / HTTP |
-| --- | --- | --- | --- |
-| Released BF16 safetensors | Pass / Pass | Pass / Pass | Pass / Pass |
-| Released Q8_0 GGUF | Pass / Pass | Pass / Pass | Pass / Pass |
-| Converted F32 GGUF | Pending / Pending | Pass / Pass | Pass / Pass |
-| Converted F16 GGUF | Pass / Pass | Pass / Pass | Pass / Pass |
-| Converted BF16 GGUF | Pass / Pass | Pass / Pass | Pass / Pass |
-| Converted Q8_0 GGUF | Pending / Pending | Pass / Pass | Pass / Pass |
-| Converted Q4_0 GGUF | Pending / Pending | Pass / Pass | Pass / Pass |
-| Converted Q4_1 GGUF | Pending / Pending | Pass / Pass | Pass / Pass |
-| Converted Q4_K GGUF | Pass / Pass | Pass / Pass | Pass / Pass |
-| Converted Q5_K GGUF | Pass / Pass | Pass / Pass | Pass / Pass |
-| Converted Q6_K GGUF | Pass / Pass | Pass / Pass | Pass / Pass |
+All 33 weight and backend combinations passed through both CLI and HTTP on the 157 × 113 fixture. Each entry passed the four stage gates and the final PNG gate against the same-weight MPS reference. Each CLI/HTTP pair matched in decoded RGB.
+
+The final column directly compares CPU and strict Vulkan RGB from the same transformer weights. The released BF16 comparison uses the retained converted BF16 strict Vulkan PNG, which has the recorded released BF16 strict Vulkan RGB digest.
+
+| Transformer | CPU CLI / HTTP | Auto CLI / HTTP | Vulkan CLI / HTTP | CPU vs. strict Vulkan PSNR / max RGB error |
+| --- | --- | --- | --- | --- |
+| Released BF16 safetensors | Pass / Pass | Pass / Pass | Pass / Pass | 54.67519 dB / 20 |
+| Released Q8_0 GGUF | Pass / Pass | Pass / Pass | Pass / Pass | 54.69049 dB / 21 |
+| Converted F32 GGUF | Pass / Pass | Pass / Pass | Pass / Pass | 54.58679 dB / 21 |
+| Converted F16 GGUF | Pass / Pass | Pass / Pass | Pass / Pass | 54.72686 dB / 20 |
+| Converted BF16 GGUF | Pass / Pass | Pass / Pass | Pass / Pass | 54.67519 dB / 20 |
+| Converted Q8_0 GGUF | Pass / Pass | Pass / Pass | Pass / Pass | 54.64418 dB / 21 |
+| Converted Q4_0 GGUF | Pass / Pass | Pass / Pass | Pass / Pass | 55.18673 dB / 9 |
+| Converted Q4_1 GGUF | Pass / Pass | Pass / Pass | Pass / Pass | 54.54577 dB / 23 |
+| Converted Q4_K GGUF | Pass / Pass | Pass / Pass | Pass / Pass | 54.13601 dB / 23 |
+| Converted Q5_K GGUF | Pass / Pass | Pass / Pass | Pass / Pass | 54.85832 dB / 20 |
+| Converted Q6_K GGUF | Pass / Pass | Pass / Pass | Pass / Pass | 54.40830 dB / 22 |
 
 ## Engineering checks
 
