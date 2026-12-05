@@ -1,7 +1,7 @@
 pub mod clip_config;
 pub mod media;
 
-use crate::core::tensor::{optional_f32_tensor_bytes, GGMLType, TensorSource};
+use crate::core::tensor::{optional_f32_tensor_bytes, GGMLType, MetaValue, TensorSource};
 use crate::core::thread_pool::ComputePool;
 use crate::ops::{
     gelu_inplace, rope_vision, softmax_inplace, sum_f32, sum_sq_centered_f32, vec_add, vec_add_into,
@@ -650,7 +650,10 @@ impl<'a> VisionEncoder<'a> {
             mm_2_weight,
             mm_2_bias,
             precomputed: None,
-            preserve_f32: crate::models::qwen3::is_wevisone(source),
+            preserve_f32: matches!(
+                source.metadata("clip.vision.preserve_f32"),
+                Some(MetaValue::Bool(true))
+            ) || crate::models::qwen3::is_wevisone(source),
             pool,
             #[cfg(feature = "vulkan")]
             device: std::cell::RefCell::new(None),
@@ -2455,6 +2458,106 @@ mod tests {
     use crate::core::thread_pool::ComputePool;
     use std::collections::HashMap;
     use std::sync::Arc;
+
+    #[test]
+    fn f32_metadata_opt_in_keeps_linears_lossless_and_defaults_quantized() {
+        struct Source {
+            metadata: std::collections::HashMap<&'static str, MetaValue>,
+            matrix: Vec<u8>,
+            patch: Vec<u8>,
+            info: [TensorInfo; 3],
+        }
+        impl TensorSource for Source {
+            fn metadata(&self, key: &str) -> Option<&MetaValue> {
+                self.metadata.get(key)
+            }
+            fn tensor_info(&self, name: &str) -> Option<&TensorInfo> {
+                self.info.iter().find(|info| info.name == name)
+            }
+            fn tensor_slice(&self, name: &str) -> Option<&[u8]> {
+                match name {
+                    "v.patch_embd.weight" => Some(&self.patch),
+                    "mm.0.weight" | "mm.2.weight" => Some(&self.matrix),
+                    _ => None,
+                }
+            }
+        }
+        let mut source = Source {
+            metadata: [
+                ("clip.vision.image_size", 1),
+                ("clip.vision.patch_size", 1),
+                ("clip.vision.embedding_length", 32),
+                ("clip.vision.feed_forward_length", 32),
+                ("clip.vision.block_count", 0),
+                ("clip.vision.attention.head_count", 1),
+                ("clip.vision.spatial_merge_size", 1),
+            ]
+            .into_iter()
+            .map(|(key, value)| (key, MetaValue::Uint32(value)))
+            .chain([(
+                "clip.vision.attention.layer_norm_epsilon",
+                MetaValue::Float32(1e-6),
+            )])
+            .collect(),
+            matrix: (0..32 * 32)
+                .flat_map(|i| if i / 32 == i % 32 { 1.0003f32 } else { 0.0 }.to_le_bytes())
+                .collect(),
+            patch: vec![0; 32 * 3 * 4],
+            info: [
+                ("v.patch_embd.weight", vec![1, 1, 3, 32]),
+                ("mm.0.weight", vec![32, 32]),
+                ("mm.2.weight", vec![32, 32]),
+            ]
+            .map(|(name, dims)| TensorInfo {
+                name: name.into(),
+                dims,
+                ggml_type: GGMLType::F32,
+                offset: 0,
+            }),
+        };
+        let pool = std::sync::Arc::new(crate::core::thread_pool::ComputePool::new(1));
+        let linear = |encoder: &super::VisionEncoder<'_>| {
+            let mut output = [0.0; 32];
+            encoder
+                .precomputed
+                .as_ref()
+                .unwrap()
+                .mm_0_weight
+                .matmul_single(&pool, &[0.8; 32], &mut output, &mut [0; 32], &mut [0.0; 1]);
+            output
+        };
+        for (value, lossless) in [
+            (None, false),
+            (Some(MetaValue::Bool(false)), false),
+            (Some(MetaValue::String("true".into())), false),
+            (Some(MetaValue::Uint32(1)), false),
+            (Some(MetaValue::Bool(true)), true),
+        ] {
+            source.metadata.remove("clip.vision.preserve_f32");
+            if let Some(value) = value {
+                source.metadata.insert("clip.vision.preserve_f32", value);
+            }
+            let mut encoder = super::VisionEncoder::from_source(&source, pool.clone()).unwrap();
+            encoder.precompute();
+            assert_eq!(encoder.precomputed.as_ref().unwrap().lossless, lossless);
+            let output = linear(&encoder);
+            if lossless {
+                assert!(output.iter().all(|&v| (v - 0.80024).abs() < 1e-7));
+                encoder.precompute_lossless();
+                assert_eq!(output, linear(&encoder));
+            } else {
+                assert!(output.iter().all(|&v| (v - 0.80024).abs() > 1e-5));
+            }
+        }
+        source.metadata.remove("clip.vision.preserve_f32");
+        source.metadata.insert(
+            crate::models::qwen3::WEVISONE_SOURCE_REVISION_KEY,
+            MetaValue::String("legacy".into()),
+        );
+        let mut encoder = super::VisionEncoder::from_source(&source, pool.clone()).unwrap();
+        encoder.precompute();
+        assert!(linear(&encoder).iter().all(|&v| (v - 0.80024).abs() < 1e-7));
+    }
 
     struct TensorNames(Vec<String>);
 

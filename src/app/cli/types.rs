@@ -39,6 +39,8 @@ pub struct CliOptions {
     pub output: Option<PathBuf>,
     pub model: PathBuf,
     pub mmproj: Option<PathBuf>,
+    /// Audio projector paired with a vision `--mmproj` for mixed input.
+    pub audio_mmproj: Option<PathBuf>,
     /// CLM projection-head GGUF. Pairs with `--model` (the encoder) and
     /// only means anything together with `--jev`.
     pub clm_head: Option<PathBuf>,
@@ -180,6 +182,7 @@ pub struct CliOptions {
     pub out: Option<PathBuf>,
     pub tts_model: Option<PathBuf>,
     pub tts_mmproj: Option<PathBuf>,
+    pub realtime_vad: Option<PathBuf>,
     pub qwen_omni_bf16: Option<PathBuf>,
     pub jev: bool,
     pub laya_request: Option<PathBuf>,

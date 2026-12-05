@@ -781,7 +781,13 @@ fn text_encode_vulkan(
     let Some(precision) = super::session::resolve_gpu_precision(context, false) else {
         return Ok(None);
     };
-    let Some(mut session) = Qwen3VulkanSession::try_new(model, n_tokens, context, precision)?
+    let Some(mut session) = Qwen3VulkanSession::try_new(
+        model,
+        n_tokens,
+        context,
+        precision,
+        crate::core::scratchpad::KvFormat::F16,
+    )?
     else {
         return Ok(None);
     };
