@@ -232,6 +232,24 @@
     "strict_vulkan_host_read_bytes_per_render": 35122053248,
     "conditions": "Traced runs on the same Mac. The CLI includes startup and PNG writing, and HTTP starts after startup. Other validation jobs overlapped these runs."
   },
+  "macos_released_q8_x1": {
+    "date": "2026-12-06",
+    "source": "f1ef1082f0cb0e56540239d3e3560142cc0f4dc7",
+    "host": "Apple M3 Max, macOS 27.2.1, MoltenVK 1.4.2",
+    "profile": "release-fast",
+    "weights": "released Q8_0",
+    "factor": 1,
+    "input": [157, 113],
+    "tiles": 1,
+    "threads": 8,
+    "reference_torch": "2.10.0, MPS",
+    "reference_load_s": 9.5049,
+    "reference_inference_s": 13.1679,
+    "auto_cli_wall_s": 693.854,
+    "auto_http_s": 765.8376,
+    "auto_device_submissions_per_render": 11565,
+    "conditions": "Traced runs on the same Mac. The CLI includes startup and PNG writing, and HTTP starts after startup. Other validation jobs overlapped these runs."
+  },
   "macos_released_q8_x2": {
     "date": "2026-12-05",
     "source": "e9051fb8aa211f07a2a6519cfd63fcc7de7689cb",

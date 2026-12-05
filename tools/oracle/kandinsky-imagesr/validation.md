@@ -165,6 +165,7 @@ The released BF16 ×1 fixture produced 157 × 113 output. Both strict Vulkan ent
 | Released BF16 | 1 | CPU | Fail / Fail | 0 | 0.02282799 | 0.06059243 | 0.02318236 | 53.51518 dB |
 | Released BF16 | 1 | Auto | Pass / Pass | 0 | 0.00479139 | 0.04277196 | 0.00516858 | 54.50123 dB |
 | Released BF16 | 1 | Vulkan | Pass / Pass | 0 | 0.00479139 | 0.04277196 | 0.00516858 | 54.50123 dB |
+| Released Q8_0 | 1 | Auto | Pass / Pass | 0 | 0.00479139 | 0.04251780 | 0.00517613 | 54.28792 dB |
 | Released BF16 | 2 | Vulkan | Pass / Pass | 0 | 0.01396116 | 0.05310116 | 0.01599957 | 55.53439 dB |
 | Released BF16 | 2 | Auto | Pass / Pass | 0 | 0.01396116 | 0.05310116 | 0.01599957 | 55.53439 dB |
 | Released BF16 | 2 | CPU | Pass / Pass | 0 | 0.01587297 | 0.04861877 | 0.01729868 | 54.85756 dB |
@@ -215,11 +216,15 @@ The BF16 ×4 Auto pair reproduced the strict Vulkan stage errors on both tiles a
 
 The BF16 ×1 CPU pair returned matching 157 × 113 RGB with SHA-256 `a64fb46f5315699f29bb09fa774d4b5de8c47166aa11642713f66f62e84c21ce`. Its DiT prediction was the only failed gate. With the Rust CPU encoded latent as input, the ×1 MPS DiT prediction differed from Rust by relative RMSE 0.02286294. Changing only the latent moved the MPS prediction by 0.05970471.
 
+On 2026-12-06 the released Q8_0 ×1 Auto CLI and HTTP completed on the same Mac. Both passed every gate, recorded 11,565 Vulkan submissions and returned matching 157 × 113 RGB with SHA-256 `dff0139269d18ac18d335ec5da8dd1970dcf4a3c740c5250c6f518e982b34dcd`.
+
 Feeding the Rust ×4 encoded latents to the same MPS DiT reduced the prediction error to 0.03041331 and 0.01777472. That input change moved the MPS predictions by 0.09419220 and 0.07149935 relative RMSE. The two PNGs with the same encoded latents scored 58.31998 dB against each other. On the original tiles, replacing only the MPS GroupNorm with F32 mean and a centered two-pass variance moved the reference VAE latent by 0.01735215 and 0.01829004. The substituted-latent comparison locates most of the ×4 prediction error in VAE encoding. The full pipeline uses the original reference and gates.
 
 For the first ×4 tile, the Rust CPU encoder's first down block differed from the MPS block by relative RMSE 0.00067416. Rust CPU's final encoded latent differed by 0.03012343. Passing the CPU block output to the rest of the MPS encoder moved its latent by 0.03005191. With that shared block output, the remaining CPU and MPS encoder relative RMSE was 0.01000857. This isolates the amplification from a small early VAE difference on CPU as well as the end-to-end effect observed on Vulkan.
 
 On the first ×4 tile, the first convolution outputs from Vulkan and MPS were within relative RMSE 2.1499e-5 and 2.1542e-5 of a direct F64 convolution rounded to BF16. At the first residual convolution, replacing its input with the Rust activation gave relative RMSE 6.86e-5 between Vulkan and MPS. Replaying the first convolution output from F64 or MPS through the rest of the Vulkan encoder gave latent relative RMSE 0.03649 and 0.03459, respectively, against the unmodified MPS latent. The unmodified Vulkan encoder measured 0.03031. The errors accumulate across the BF16 encoder.
+
+In a sensitivity probe on MPS, the input convolution and first down block split their convolution sums into 32-channel groups with compensated summation in F32 and a BF16 output cast. On the first ×4 tile this changed the first down block by relative RMSE 0.00063335 and that backend's final encoded latent by 0.02623460.
 
 All nine converter exports were produced locally and inspected with a GGUF reader. Each contained 707 tensors and stored the 300 repeated projection matrices in the selected type. The Q4_K, Q5_K and Q6_K exports passed CPU server startup and returned 400 for scale 3.
 
@@ -264,6 +269,23 @@ The final column directly compares CPU and strict Vulkan RGB from the same trans
 | Converted Q4_K GGUF | Pass / Pass | Pass / Pass | Pass / Pass | 54.13601 dB / 23 |
 | Converted Q5_K GGUF | Pass / Pass | Pass / Pass | Pass / Pass | 54.85832 dB / 20 |
 | Converted Q6_K GGUF | Pass / Pass | Pass / Pass | Pass / Pass | 54.40830 dB / 22 |
+
+### macOS ×1 and ×4 reference precision
+
+The same-host MPS references completed both scales for all 11 checkpoint files. Their VAE encodings agreed within each scale. The table measures the effect of transformer storage on the decoded RGB versus the released BF16, as PSNR and the largest 8-bit RGB error. Native runs use their own same-weight references for acceptance.
+
+| Transformer | ×1 PSNR / max RGB error | ×4 PSNR / max RGB error |
+| --- | --- | --- |
+| Released Q8_0 GGUF | 56.02817 dB / 2 | 57.33596 dB / 7 |
+| Converted F32 GGUF | Identical RGB | Identical RGB |
+| Converted F16 GGUF | 56.66266 dB / 3 | 58.36634 dB / 2 |
+| Converted BF16 GGUF | Identical RGB | Identical RGB |
+| Converted Q8_0 GGUF | 56.07722 dB / 4 | 57.39528 dB / 4 |
+| Converted Q4_0 GGUF | 45.70249 dB / 21 | 47.29629 dB / 13 |
+| Converted Q4_1 GGUF | 48.23937 dB / 19 | 48.47702 dB / 19 |
+| Converted Q4_K GGUF | 48.99474 dB / 22 | 47.88059 dB / 17 |
+| Converted Q5_K GGUF | 52.11412 dB / 7 | 52.03344 dB / 11 |
+| Converted Q6_K GGUF | 53.70388 dB / 9 | 55.07039 dB / 8 |
 
 ## Engineering checks
 
