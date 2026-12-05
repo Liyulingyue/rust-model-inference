@@ -172,62 +172,23 @@ Receipts, captures and diagnostic builds are under `/root/rmi-inkling-36206`.
 
 ### Apple M3 Max
 
-On 2026-12-05, macOS ARM64 ran the adapter based on upstream `18290ff32` against the pinned mainline and legacy llama.cpp references. All three local GGUFs matched the publisher's SHA-256 for the pinned ModelScope revision. The references used CPU-only execution with Accelerate, weight repacking, and flash attention disabled. Both runtimes used eight threads. The three prompts use the same fixtures as port 36206 and retain the 2% relative L2 and 0.01 KL limits. [Reference builds and hashes](README.md)
-
-| GGUF | KV | Numeric steps passed | Greedy IDs matched | Peak relative L2 | Peak KL |
-| --- | --- | ---: | ---: | ---: | ---: |
-| IQ4_NL-16GB | F32 | 11/18 | 18/18 | 5.721% | 0.007023 |
-| IQ4_NL-16GB | F16 | 11/18 | 18/18 | 5.427% | 0.004262 |
-| IQ4_NL | F32 | 11/18 | 16/18 | 5.034% | 0.007514 |
-| IQ4_NL | F16 | 11/18 | 18/18 | 17.119% | 0.022408 |
-| UD-Q8_K_XL | F32 | 15/18 | 18/18 | 2.724% | 0.001949 |
-| UD-Q8_K_XL | F16 | 10/18 | 18/18 | 2.405% | 0.002729 |
-
-The IQ4_NL F32 greedy differences were at capital step 5 (`220` → `161721`) and Chinese step 1 (`18159` → `68111`), with zero-based step numbers and llama.cpp IDs first. The IQ4_NL-16GB F32 CPU replay after 1,281 prompt tokens matched one of two greedy IDs. The first step picked `68014` in Rust and `152717` in llama.cpp. Both steps exceeded at least one numeric limit, with peaks of 7.182% relative L2 and 0.021845 KL. A separate replay after 1,022 through 1,027 tokens matched all six greedy IDs. Relative L2 was already 6.981% after 1,022 tokens and reached 10.026% after 1,027.
-
-On the single-token IQ4_NL-16GB F16 probe at visit 4, the normalized FFN inputs differed by 1.42 × 10⁻⁷ relative L2. The pinned Q8_0 quantizer changed one of 2,304 activation codes, from −30 to −31, with identical block scales. Feeding the two inputs through the same pinned IQ4_NL gate/up projection gave 2.85 × 10⁻⁴ relative L2 and reproduced each runtime's output within 1.85 × 10⁻⁷. On the 36-step short replay, enabling llama.cpp weight repacking on the same histories changed logits by up to 5.471% relative L2, with all 36 greedy IDs matching. Using a 128-token microbatch reproduced the original short captures.
-
-Auto and strict Vulkan ran the IQ4_NL-16GB F32 output projection on MoltenVK and matched all six CPU greedy IDs with at most 9.39 × 10⁻⁸ relative L2. The IQ4_NL F32 Vulkan capital fixture also matched all six CPU greedy IDs, with zero relative L2 between those two outputs. All three GGUFs passed CLI, JSON HTTP, SSE, and context overflow checks on CPU, Auto, and strict Vulkan with both KV formats. All three passed single and grouped text JEV in F32 with each policy. The legacy Auto and strict Vulkan CLI captures each recorded five output-projection submissions. Their server captures recorded nine in F16 and eleven in F32 with JEV enabled. The IQ4_NL-16GB CPU HTTP tool call, SSE deltas, and tool result round trip were verified after the rollback fix.
-
-#### Same-input projection diagnosis
-
-On the M3 Max, the pinned GGML dot kernels and Rust consumed the same packed Q8_0 input. On 512 real NVFP4 weight rows, relative L2 against the reference was 2.22 × 10⁻⁷ for scalar accumulation and zero for a diagnostic NEON implementation. On 512 real IQ4_NL rows at each of widths 2,304 and 1,152, Rust's sequential accumulation was within 1.91 × 10⁻⁷ and pairing the block terms as in the pinned reference reached zero relative L2 in both samples.
-
-Full fixed-token replay showed prompt-dependent results. For legacy F32, the NVFP4 candidate reduced the capital peak from 2.700% to 2.025% and increased the oxygen peak from 1.942% to 2.184%. Each build passed 15 of 18 F32 numeric steps and matched all 18 greedy IDs. On legacy F16 oxygen, the peak rose from 2.324% to 5.481%. On IQ4_NL-16GB F32 capital, paired accumulation changed numeric passes from 4/6 to 1/6, with peaks of 6.703% relative L2 and 0.015360 KL. These arithmetic variants were evaluated in a diagnostic build.
-
-#### FFN input intervention
-
-The IQ4_NL-16GB F32 capital probe replayed five logit steps over nine input positions, with 48 normalized FFN input rows captured per position. The reference capture reproduced all five original logit vectors. The diagnostic Rust build consumed the captured FFN inputs either through visit 6 or through all 48 visits.
-
-| FFN inputs | Numeric steps passed | Greedy IDs matched | Peak relative L2 | Peak KL |
-| --- | ---: | ---: | ---: | ---: |
-| Rust throughout | 4/5 | 5/5 | 3.939% | 0.007023 |
-| Reference through visit 6 | 2/5 | 5/5 | 2.745% | 0.002309 |
-| Reference at every visit | 5/5 | 5/5 | 0.544% | 0.000123 |
-
-The full intervention reduced step 4 from 3.939% to 0.312% relative L2, with zero-based step numbers. The shorter intervention improved that step and introduced two earlier tolerance failures. Both runs used injected reference data.
-
-At visit 1 on the first token, both versions of the depth mix produced identical Q8_0 activation codes and scales when given the reference residual. With the Rust residual from visit 0, one FP16 scale rounded from 0.013317106292 to 0.013313293457. The reference scale landed on the midpoint 0.013317108154 and rounded to 0.013320922852. The Q8_0 codes stayed identical. Both the separate and fused depth-mix arithmetic reproduced the scale difference with the Rust residual. Running both packed rows through the pinned IQ4_NL Q projection and clipping gave 4.46 × 10⁻⁵ relative L2 between the outputs and reproduced each runtime's captured Q within 1.96 × 10⁻⁷ relative L2.
-
-The fused depth-mix candidate passed 12 of 18 numeric steps on the IQ4_NL-16GB F32 short suite, compared with 11 for the baseline. On the Chinese prompt, passes fell from 3/6 to 1/6. Both builds matched all 18 greedy IDs. The candidate failed the full short suite.
+On 2026-12-05, all three local GGUFs matched the pinned ModelScope SHA-256 hashes. The pinned mainline and legacy llama.cpp references used eight CPU threads with Accelerate, weight repacking, and flash attention disabled. Rust also used eight threads. The gates were relative L2 ≤ 2% and KL ≤ 0.01. [Reference builds, prompts, and hashes](README.md)
 
 #### Projection and attention follow-up
 
-The F32 projection passed the entire output buffer to each worker, so workers wrote over the first partition. In the eight-worker trace with 128 router outputs, 112 outputs remained zero. The Vulkan wrapper also discarded the requested GGML CPU projection method when dispatching to the wrapped kernel. The two dispatch tests verify the output partition and delegated method.
+F32 workers write to their assigned output rows, and the Vulkan wrapper honors the requested GGML CPU method. The sliding-window attention path retains the leading masked offset within the reduction group. Before these fixes, the local CPU baseline at `18290ff32` passed 69/108 short steps and 0/2 sliding-window steps.
 
-The Inkling 2 forward path selects the prepared projection method explicitly. The legacy BF16 layers use the existing BF16 activation kernel, and the NVFP4 expert rows use an ARM dot-product kernel when available. The attention sink contributes to the denominator and masked values contribute zero. The replay checks use the original relative L2 ≤ 2% and KL ≤ 0.01 limits, with greedy IDs counted independently.
+| Fixed-token replay | Numeric steps passed | Greedy IDs matched | Peak relative L2 | Peak KL |
+| --- | ---: | ---: | ---: | ---: |
+| CPU vs llama.cpp, three GGUFs and F16/F32 KV | 108/108 | 108/108 | `6.8491e-8` | `4.5364e-13` |
+| CPU vs llama.cpp, IQ4_NL-16GB F32 KV, 1,281-token prompt | 2/2 | 2/2 | `6.6990e-8` | `2.2664e-13` |
+| Strict MoltenVK vs CPU, capital prompt for all three GGUFs and both KV formats | 36/36 | 36/36 | `1.7113e-7` | `3.4249e-12` |
 
-On Apple M3 Max on 2026-12-05, the integrated CPU build passed all 108 short steps for the three GGUFs with F16 and F32 KV across the capital, oxygen, and Chinese prompts. All 108 greedy IDs matched the pinned llama.cpp runs. Peak relative L2 was `6.8491e-8` and peak KL was `4.5364e-13`.
+CLI, JSON HTTP, SSE, and context overflow passed in all 18 weight, KV, and compute-policy combinations. CLI and HTTP agreed on single and grouped JEV in all nine F32 combinations. The IQ4_NL-16GB F32 CPU fixture returned a tool call through JSON and SSE and used the result in the next turn. With the ICD disabled, strict Vulkan reported a missing device and Auto passed generation, SSE, and overflow using CPU.
 
-The build that compacted live sliding-window rows passed one of two steps of the 1,281-token IQ4_NL-16GB F32 CPU replay, with peak relative L2 of 3.271% and peak KL of 0.002208. Both greedy IDs matched. The updated attention path keeps the leading masked offset inside a reduction group. This keeps the live values in the same lanes as the pinned reference, which retains the masked cache cells. The final replay passed both steps with peak relative L2 of `6.6990e-8` and peak KL of `2.2664e-13`. Both greedy IDs were 152717 in both runtimes.
+The library run had 2,153 passes, 306 ignored, and the same seven failures as the local baseline. Rustfmt and the Vulkan/parity-trace all-targets check passed.
 
-The full library run had 2,153 passes, seven failures and 306 ignored, with the same seven failure names as the local baseline. The real-weight DSpark regression matched the plain greedy token IDs and accepted 11 of 49 draft tokens. Rustfmt and the Vulkan/parity-trace all-targets check passed.
-
-Strict MoltenVK matched all 36 CPU greedy IDs on the capital prompt across the three GGUFs and both KV formats. The peak device-to-CPU relative L2 was `1.7113e-7` and peak KL was `3.4249e-12`. With the Vulkan ICD disabled, strict Vulkan reported that a usable device was required. Auto used CPU for both the CLI and HTTP paths and passed the IQ4_NL-16GB F32 generation, SSE and overflow checks.
-
-The final CLI and server builds passed generation, JSON HTTP, SSE, and context overflow in all 18 combinations of the three GGUFs, F16/F32 KV, and CPU, Auto, or strict Vulkan. Single and grouped JEV matched across the CLI and HTTP in all nine F32 combinations. Auto and strict Vulkan recorded device submissions for both CLI and HTTP. The original IQ4_NL-16GB F32 CPU tool fixture returned `get_weather` for Beijing through JSON and SSE, then used the supplied weather result in the next turn.
-
-For the five-token capital prompt plus six fixed-history output steps, IQ4_NL-16GB F32 KV measured 1.886 s on pinned llama.cpp CPU, 8.351 s on Rust CPU, and 6.790 s on Rust with the MoltenVK output projection. Each run used eight inference threads on the M3 Max. These elapsed times cover prefill and decoding and were measured during other local workloads. Loop visits, attention, convolution and expert projections use CPU in both Rust runs.
+For the five-token capital prompt and six fixed output steps with F32 KV, Rust CPU/MoltenVK elapsed times were 1.330/1.277 s (IQ4_NL-16GB), 1.370/1.203 s (IQ4_NL), and 5.588/5.408 s (UD-Q8_K_XL). Each figure is the median of four timed runs per backend, alternating after warmup with other workloads active.
 
 ## Coverage and remaining work
 
@@ -360,9 +321,9 @@ numbering).
 
 ### Rejection across a wrapped KV cache
 
-A two-slot sliding-window regression on Apple M3 Max forced rejected drafts to overwrite already committed KV rows. With the original snapshot timing, one accepted draft produced a 0.24618 maximum absolute difference in the next logits. The fix snapshots each draft row's KV slots before writing them, then restores rejected rows in reverse order. The regression matches plain decoding within 10⁻⁶ for F16 and F32 KV with zero or one accepted draft. The local library run gained one passing test and had the same seven baseline failures.
+The verifier saves KV slots before draft writes and restores rejected rows in reverse order. The two-slot regression matched the next plain logits within 10⁻⁶ with F16 and F32 KV and zero or one accepted draft.
 
-On the same Mac, the published sidecar converted for IQ4_NL accepted 35 of 203 drafts with a 20-token prompt and 17 of 49 drafts with a 1,050-token prompt, past the 1,024-token window. Both CLI outputs matched plain greedy decoding byte for byte. The real-weight short regression also matched the exact token IDs. Plain and speculative CPU HTTP returned `Blue.` through JSON and SSE with three completion tokens. The speculative verifier accepted 11 of 35 drafts.
+The real-weight IQ4_NL CLI matched plain greedy output on 20-token and 1,050-token prompts, including rejections past the 1,024-token window. Plain and speculative CPU HTTP also matched through JSON and SSE.
 
 ```bash
 cargo test --locked --profile release-fast --lib \
