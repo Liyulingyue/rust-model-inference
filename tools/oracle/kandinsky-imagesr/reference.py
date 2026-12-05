@@ -1,10 +1,13 @@
 """Generate pinned Diffusers PNGs and checkpoint dumps on the validation host."""
 
 import argparse
+import inspect
 import json
 import time
 from collections import defaultdict
 from pathlib import Path
+from textwrap import dedent
+from types import MethodType
 from unittest.mock import patch
 
 import numpy as np
@@ -31,6 +34,32 @@ def load_quantized_pipeline(bundle, weights, device):
     # The pinned ImageSR loader reserves GGUFParameters for packed Linear weights.
     with patch.object(model_loading_utils, "load_gguf_checkpoint", read_native_bf16):
         return load_official_pipeline(bundle, weights, device)
+
+
+def enable_baked_autocast(transformer, device):
+    original = type(transformer).forward
+    source = dedent(inspect.getsource(original))
+    # The pinned release guards for CUDA even when BF16 autocast is active on this device.
+    checks = (
+        'hidden_states.device.type != "cuda"',
+        'torch.is_autocast_enabled("cuda")',
+        'torch.get_autocast_dtype("cuda")',
+    )
+    for check in checks:
+        if source.count(check) != 1:
+            raise RuntimeError("Expected the pinned ImageSR 1.1.1 BF16 CUDA guard")
+        source = source.replace(check, check.replace('"cuda"', repr(device)))
+    source = source.replace("BF16 CUDA autocast", f"BF16 {device} autocast")
+    scope = original.__globals__.copy()
+    code = compile("from __future__ import annotations\n" + source, original.__code__.co_filename, "exec")
+    exec(code, scope)
+    baked_forward = scope["forward"]
+
+    def forward(self, *args, **kwargs):
+        with torch.autocast(device_type=device, dtype=torch.bfloat16):
+            return baked_forward(self, *args, **kwargs)
+
+    transformer.forward = MethodType(forward, transformer)
 
 
 def fixture(path, width, height):
@@ -67,6 +96,8 @@ def main():
         pipe = KandinskyImageSRPipeline.from_pretrained(
             str(args.bundle), dtype=torch.bfloat16, local_files_only=True,
         ).to(args.device)
+    if args.device != "cuda":
+        enable_baked_autocast(pipe.transformer, args.device)
     if synchronize:
         synchronize()
     load_time = time.perf_counter() - start

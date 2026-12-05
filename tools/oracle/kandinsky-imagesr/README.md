@@ -21,6 +21,8 @@ Tile indices, replication, patch permutations, baked row selection, checkpoint s
 
 Install the reference wheel and Diffusers in a local virtual environment with PyTorch. Select the official reference backend with `--device cuda` for CUDA or ROCm, `--device mps` for Apple Silicon, or `--device cpu`. Set `bundle` to the Diffusers snapshot directory and `tool` to `tools/oracle/kandinsky-imagesr`.
 
+For MPS and CPU, the verifier adapts the pinned transformer’s CUDA guard to the selected device and enters BF16 autocast for the transformer call. This runs the published weights and operators on the selected PyTorch backend. The VAE follows the pipeline’s device-specific behavior.
+
 ```sh
 tool=tools/oracle/kandinsky-imagesr
 bundle=models/Kandinsky-ImageSR-2.0

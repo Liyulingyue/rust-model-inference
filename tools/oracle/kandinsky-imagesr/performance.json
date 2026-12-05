@@ -180,5 +180,25 @@
     "http_s": 665.8986,
     "device_submissions_per_render": 12449,
     "conditions": "Same shared host and fixture as the Q8_0 Auto pair. The traced CLI includes startup and file output. The traced HTTP timing starts after startup."
+  },
+  "macos_bf16_x2": {
+    "date": "2026-12-05",
+    "source": "e9051fb8aa211f07a2a6519cfd63fcc7de7689cb",
+    "host": "Apple M3 Max, macOS 27.2.1, MoltenVK 1.4.2",
+    "profile": "release-fast",
+    "weights": "released BF16",
+    "factor": 2,
+    "input": [157, 113],
+    "tiles": 1,
+    "threads": 8,
+    "reference_torch": "2.10.0, MPS",
+    "reference_load_s": 21.1311,
+    "reference_inference_s": 30.4946,
+    "strict_vulkan_cli_wall_s": 353.689,
+    "strict_vulkan_http_s": 340.5943,
+    "strict_vulkan_device_submissions_per_render": 12077,
+    "strict_vulkan_host_write_bytes_per_render": 145993236516,
+    "strict_vulkan_host_read_bytes_per_render": 35122053248,
+    "conditions": "Traced runs on the same Mac. The CLI includes startup and PNG writing, and HTTP starts after startup. Other validation jobs overlapped these runs."
   }
 }

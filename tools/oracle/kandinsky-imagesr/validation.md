@@ -140,6 +140,26 @@ The released Q8_0 ×2 strict Vulkan CLI and HTTP renders from `97fe230b0` produc
 
 On 2026-12-02, the Linux server built from `75084bfb` opened the real F32, F16, BF16, Q8_0, Q4_0 and Q4_1 converter exports with the released VAE and `--compute cpu`. For each file, `/health` returned `ok` and `POST /v1/images/upscale` returned 400 for factor 3. These startup checks validate that the server accepts the converted checkpoint and exposes the right route. The full renders for those format rows are pending.
 
+## macOS on Apple M3 Max
+
+On 2026-12-05 the Mac downloaded and verified all three published ModelScope weight files. PyTorch 2.10.0 and Diffusers 0.41.0 produced the local MPS references. The reference wrapper uses BF16 autocast on MPS for the baked DiT, whose released implementation guards for CUDA. The VAE uses the package's native MPS execution.
+
+With the same BF16 VAE input tile, the MPS and ROCm reference latents differed by relative RMSE 0.06432851. On macOS, a probe of the first VAE convolution measured relative RMSE 0.00244281 when the accumulator was rounded before adding bias. Adding bias before the BF16 cast measured 0 on MPS and 3.35e-9 on CPU. Keeping GroupNorm moments in F32 moved the MPS encoder latent by 0.00678143 relative RMSE, compared with 0.05285374 after storing its moments in BF16. The macOS adapter now adds the convolution bias before casting and materializes the BF16 GroupNorm result from F32 statistics.
+
+The 157 × 113 ×2 fixture produced a 314 × 226 PNG. The Rust CLI used strict Vulkan through MoltenVK on the same Mac as the PyTorch MPS reference.
+
+| BF16 ×2 checkpoint | Original CLI `3ddd393e` | Corrected CLI `e9051fb8` | Gate |
+| --- | ---: | ---: | ---: |
+| Tile maximum absolute error | 0 | 0 | ≤ 2e-6 |
+| VAE encoded latent relative RMSE | 0.06475806 | 0.01396116 | ≤ 0.025 |
+| DiT prediction relative RMSE | 0.10115160 | 0.05310116 | ≤ 0.06 |
+| Corrected latent relative RMSE | 0.06928343 | 0.01599957 | ≤ 0.04 |
+| Final PNG PSNR | 52.91661 dB | 55.53439 dB | ≥ 32 dB |
+
+The corrected CLI and HTTP returned identical RGB pixels with SHA-256 `f026a3bbc6833166ee3ce12edc2b9391ec9dcb8cee4714455c79a22762a83ab7`. Each recorded 12,077 Vulkan submissions and passed all four stage checks and the PNG gate. The maximum RGB pixel error against the MPS reference was 10. The HTTP probe passed health and request validation.
+
+With CPU execution, the same correction reduced the encoded latent relative RMSE against the MPS reference from 0.06204744 to 0.01587297. The full CPU pair is still running. The locally generated MPS references for ×1 and ×4 used 157 × 113 and 257 × 113 inputs and produced 157 × 113 and 1028 × 452 PNGs.
+
 ## Engineering checks
 
 The reviewed macOS arm64 build passed 1,867 library tests with 129 ignored. The Vulkan and parity-trace all-targets check, Rustfmt, and the nine-format converter fixture passed. Cargo retained the same nine binary targets. The new model uses shared linear, attention, activation and reduction operators without editing their implementations. The only existing code paths changed are model registration and mode dispatch.
