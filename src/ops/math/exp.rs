@@ -251,6 +251,12 @@ mod avx2_tests {
     /// not run on an ARM host. The argument above the clamp is the point --
     /// with the old bound of 88.376_26 the fast path returned `+inf` for it
     /// even though the true value (2.4e38) is an f32.
+    ///
+    /// The list has to stay a multiple of eight long, so that every argument
+    /// lands in a vector lane. The lanes past the last full vector take the
+    /// exact `exp`, which is `+inf` for 100: with twelve arguments this test
+    /// failed on its own tail (that tail is pinned separately, by
+    /// `avx2_tail_lanes_take_the_exact_exponential`).
     #[test]
     fn avx2_exp_stays_finite_above_the_clamp() {
         if !crate::ops::has_avx2_fma() {
@@ -269,6 +275,10 @@ mod avx2_tests {
             100.0,
             1000.0,
             f32::INFINITY,
+            -89.0,
+            89.0,
+            -1e6,
+            1e6,
         ];
         let mut actual = inputs;
         exp_approx_inplace(&mut actual);

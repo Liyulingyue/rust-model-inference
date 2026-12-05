@@ -34,7 +34,12 @@ jobs:
             grep -qw "$feature" /proc/cpuinfo
           done
       - run: cargo test --locked --lib ops::softmax::tests::softmax_approx_avx2_
-      - run: 'cargo test --locked --lib ops::math::exp::tests::'
+      # The whole module, not only `exp::tests::`: the clamp's guards live in
+      # `avx2_tests` and `clamp_tests`, which that narrower filter never
+      # matched -- and the x86 kernel is the only place they can run. They
+      # pin where the fast paths saturate and the argument range of every
+      # caller of the fast exponential (see the module doc).
+      - run: 'cargo test --locked --lib ops::math::exp::'
       - run: 'cargo test --locked --lib ops::kernel::q8_0::'
       - run: 'cargo test --locked --lib ops::kernel::q4_0::'
       # The K-quant kernels implement the shared order (the integers first,
