@@ -170,6 +170,19 @@ With weight repacking enabled, the same pinned mainline reference replayed IQ4_N
 
 Receipts, captures and diagnostic builds are under `/root/rmi-inkling-36206`.
 
+### Apple M3 Max
+
+On 2026-12-05, macOS ARM64 built the adapters from upstream `18290ff32` and the pinned mainline llama.cpp reference. The reference used CPU-only execution with Accelerate, weight repacking, and flash attention disabled. Both runtimes used eight threads. The local IQ4_NL-16GB file matched the publisher SHA-256 and both runtimes matched the prompt and Unicode tokenizer fixtures.
+
+| IQ4_NL-16GB KV | Numeric steps passed | Greedy IDs matched | Peak relative L2 | Peak KL |
+| --- | ---: | ---: | ---: | ---: |
+| F32 | 11/18 | 18/18 | 5.721% | 0.007023 |
+| F16 | 11/18 | 18/18 | 5.427% | 0.004262 |
+
+The three prompts use the same fixtures as port 36206 and retain the 2% relative L2 and 0.01 KL limits. On the single-token F16 probe, the four attention projections at visit 4 agreed within 2.1 × 10⁻⁷ relative L2 and the FFN output at that visit reached 7.58 × 10⁻⁴. Auto and strict Vulkan ran the IQ4_NL-16GB F32 output projection on MoltenVK and matched all six CPU greedy IDs with at most 9.39 × 10⁻⁸ relative L2. CLI, JSON HTTP, SSE, context overflow, and single and grouped text JEV passed on CPU and strict Vulkan for that weight and KV combination.
+
+The IQ4_NL-16GB F32 CPU replay after 1,281 prompt tokens matched one of two greedy IDs. The peaks were 7.182% relative L2 and 0.021845 KL. Both steps exceeded at least one numeric limit.
+
 ## Coverage and remaining work
 
 | Capability | Weight / KV | CPU | Auto | Strict Vulkan |
@@ -180,9 +193,9 @@ Receipts, captures and diagnostic builds are under `/root/rmi-inkling-36206`.
 | Single and grouped text JEV | All three / F32 | Both passed for all three files. | Both passed for all three files with Vulkan submissions. | Both passed for all three files with Vulkan submissions. |
 | Replay across the sliding window | IQ4_NL-16GB / F32 | Both greedy IDs matched after 1,281 tokens. One step exceeded the relative L2 limit. | Unmeasured at this input length | Unmeasured at this input length |
 | Batched prompt, full-model Vulkan | All three | Prefill currently visits one token at a time | CPU layer visits | CPU layer visits |
-| Optional DSpark draft | BF16 `mtp.safetensors` | Downloaded and verified, runtime pending | Runtime pending | Runtime pending |
+| Optional DSpark draft | IQ4_NL with converted `mtp.safetensors` | [CLI, HTTP and SSE matched plain greedy output](#the-runtime-side) | Unmeasured | Unmeasured |
 
-The Vulkan path uses the shared output linear kernel. For an IQ4_NL head, it widens codebook values to signed bytes while preserving the original FP16 block scales. The CPU executes relative-position attention, short convolution, loop state, routing and expert projections. Reusing the existing Qwen35 DSpark verifier requires a different state interface. Inkling 2 will need draft inputs from its target-layer taps and rollback of per-visit KV and convolution state. Tool calls and external vision projectors remain unimplemented. The replay probes the sliding-window boundary at one prompt length with IQ4_NL-16GB and F32 KV.
+The Vulkan path uses the shared output linear kernel. For an IQ4_NL head, it widens codebook values to signed bytes while preserving the original FP16 block scales. The CPU executes relative-position attention, short convolution, loop state, routing and expert projections. See the tool calling and DSpark results below. The replay probes the sliding-window boundary at one prompt length with IQ4_NL-16GB and F32 KV.
 
 The review checked the legacy visit-to-layer fold, separated the replay caches, corrected the Q8_0 activation block contract for 1,152-wide IQ4_NL experts, and handled output reasoning and stop tokens. The first remote library baseline was 1,848 passed, 9 failed and 132 ignored. A Vulkan/parity-trace all-targets check passed before the last review edits. The macOS ARM64 release-fast library run completed with 1,865 passed, 0 failed, and 129 ignored. This included the synthetic IQ4_NL tail-block, NVFP4 scale, depth mix, short convolution, and reasoning tests. The pre-merge source passed the Vulkan/parity-trace all-targets compile check on macOS.
 
@@ -299,6 +312,15 @@ The upstream reference for the whole path is
 `ggml-org/llama.cpp@master` (`src/models/dflash.cpp::build_inject_ctx_mix`,
 `src/models/dspark.cpp`, `src/models/inkling2-loop.cpp` for the visit
 numbering).
+
+### Rejection across a wrapped KV cache
+
+A two-slot sliding-window regression on Apple M3 Max forced rejected drafts to overwrite already committed KV rows. With the original snapshot timing, one accepted draft produced a 0.24618 maximum absolute difference in the next logits. The fix snapshots each draft row's KV slots before writing them, then restores rejected rows in reverse order. The regression matches plain decoding within 10⁻⁶ for F16 and F32 KV with zero or one accepted draft. The local library run gained one passing test and had the same seven baseline failures.
+
+```bash
+cargo test --locked --profile release-fast --lib \
+  models::inkling2::forward::tests::rejected_drafts_restore_wrapped_kv_rows -- --exact
+```
 
 **Known limitation**: the Inkling 2 forward visits one token at a time
 (the loop's short convolution state and the per-visit caches are
