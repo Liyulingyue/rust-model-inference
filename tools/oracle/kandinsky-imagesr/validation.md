@@ -20,7 +20,7 @@ The release Q8_0 oracle itself differed from the BF16 oracle by `55.96 dB` PSNR 
 
 The BF16 transformer has 707 tensors (654 BF16, 53 F32). The released GGUF declares `general.architecture=kandinsky-imagesr` with 300 Q8_0, 354 F16 and 53 F32 tensors. Example dimensions in GGUF order are `[64, 2560]` for `visual_embeddings.in_layer.weight`, `[2560, 10240]` for each FFN up projection and `[15360, 26]` for each visual modulation table. The separate FLUX.1 VAE has 244 BF16 tensors. There is no tokenizer or JEV path, since this pipeline consumes an image and returns an image.
 
-## Coverage
+## Linux coverage
 
 CPU, Auto, and strict Vulkan are implemented for the format rows below. All rows use BF16 activation boundaries and F32 accumulation. The released Q8_0 ×2 Auto run confirmed identical RGB output through the CLI and HTTP on the same host. The final PNG passed the pixel gate and the DiT prediction exceeded its relative RMSE gate on both entry points.
 
@@ -158,7 +158,22 @@ The 157 × 113 ×2 fixture produced a 314 × 226 PNG. The Rust CLI used strict V
 
 The corrected CLI and HTTP returned identical RGB pixels with SHA-256 `f026a3bbc6833166ee3ce12edc2b9391ec9dcb8cee4714455c79a22762a83ab7`. Each recorded 12,077 Vulkan submissions and passed all four stage checks and the PNG gate. The maximum RGB pixel error against the MPS reference was 10. The HTTP probe passed health and request validation.
 
-With CPU execution, the same correction reduced the encoded latent relative RMSE against the MPS reference from 0.06204744 to 0.01587297. The full CPU pair is still running. The locally generated MPS references for ×1 and ×4 used 157 × 113 and 257 × 113 inputs and produced 157 × 113 and 1028 × 452 PNGs.
+The released BF16 ×1 fixture produced 157 × 113 output. Both strict Vulkan entry points recorded 12,077 device submissions and passed all gates. The decoded RGB matched across the two entry points with SHA-256 `d3af3b8de052ab9f47d4f9ca5236df40b9ff406e4a3f954f0edfea94f5513d4a`. The ×4 reference used a 257 × 113 input and produced a 1028 × 452 output with two overlapping tiles.
+
+| Weights | Scale | Requested backend | CLI / HTTP gates | Tile max abs | VAE encode relative RMSE | DiT relative RMSE | Corrected latent relative RMSE | PNG PSNR |
+| --- | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Released BF16 | 1 | Vulkan | Pass / Pass | 0 | 0.00479139 | 0.04277196 | 0.00516858 | 54.50123 dB |
+| Released BF16 | 2 | Vulkan | Pass / Pass | 0 | 0.01396116 | 0.05310116 | 0.01599957 | 55.53439 dB |
+| Released BF16 | 2 | CPU | Pass / pending | 0 | 0.01587297 | 0.04861877 | 0.01729868 | 54.85756 dB |
+| Released Q8_0 | 2 | Auto | Pass / Pass | 0 | 0.01396116 | 0.05285286 | 0.01598759 | 55.41433 dB |
+
+With CPU execution, the precision fix reduced BF16 ×2 encoded latent relative RMSE from 0.06204744 to 0.01587297. The corrected CPU CLI PNG measured 54.67519 dB against the corrected strict Vulkan CLI PNG, with a maximum pixel error of 20. The strict Vulkan render wrote about 146 GB of data to device buffers and read 35 GB back. VAE convolution packs its patches on the host and transfers them for each projection. The last table column compares each row with its own MPS reference.
+
+The released Q8_0 Auto CLI and HTTP each recorded 11,565 Vulkan submissions and used CPU and Vulkan operators. The decoded 314 × 226 RGB output matched across both entry points with SHA-256 `f49a85a920735c1a040b83c10d524828b7440e9c0977df5f43edfad3aca7030b`. The HTTP probe confirmed health and returned 400 for scale 3 and a file URI, 422 for an unknown option, and 404 on the text-to-image route.
+
+The released Q8_0 MPS reference scored 55.80735 dB against the released BF16 MPS reference, with a maximum pixel error of 7. On the same ×2 fixture, converted F32 and BF16 references matched the released BF16 reference's RGB byte for byte. Converted F16, Q8_0, Q4_0, Q4_1, Q4_K and Q5_K references scored 56.97492, 56.00260, 44.43541, 46.30825, 46.47869 and 51.32516 dB against it. The real Q4_K and Q5_K exports also passed CPU server startup and returned 400 for scale 3.
+
+With Vulkan driver discovery disabled on the Mac, the strict CLI and server exited with codes 1 and 2 and reported that a usable Vulkan device was required. The CLI rejected a missing VAE with an explicit component error before rendering.
 
 ## Engineering checks
 

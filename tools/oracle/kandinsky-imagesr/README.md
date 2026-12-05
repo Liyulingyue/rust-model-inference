@@ -23,15 +23,20 @@ Install the reference wheel and Diffusers in a local virtual environment with Py
 
 For MPS and CPU, the verifier adapts the pinned transformer’s CUDA guard to the selected device and enters BF16 autocast for the transformer call. This runs the published weights and operators on the selected PyTorch backend. The VAE follows the pipeline’s device-specific behavior.
 
+Use fresh output directories for each fixture and weight format so the checkpoint count reflects that render.
+
 ```sh
 tool=tools/oracle/kandinsky-imagesr
 bundle=models/Kandinsky-ImageSR-2.0
 oracle=target/imagesr-reference
 native=target/imagesr-native
+reference_device=mps  # Use cuda for CUDA or ROCm, or cpu for a CPU reference.
 mkdir -p "$native"
-python "$tool/reference.py" --bundle "$bundle" --scale 2 --out "$oracle" --trace
+python "$tool/reference.py" --bundle "$bundle" --device "$reference_device" \
+  --scale 2 --out "$oracle" --trace
 cargo build --locked --profile release-fast --features vulkan,parity-trace \
   --bin rust-model-inference --bin rust-model-server
+export RMI_PARITY_FILTER=kandinsky_imagesr.tile,kandinsky_imagesr.vae.encoded,kandinsky_imagesr.dit.prediction,kandinsky_imagesr.latent.corrected
 RMI_COMPUTE_TRACE=1 RMI_PARITY_TRACE="$PWD/$native/trace.jsonl" \
   target/release-fast/rust-model-inference --image-upscale --model "$bundle" \
   --image "$oracle/input.png" --out "$native/cli.png" --upscale-factor 2 \
@@ -42,11 +47,21 @@ python "$tool/compare.py" --oracle "$oracle" --png "$native/cli.png" \
 
 For the published quantized checkpoint or a converted GGUF, pass `--gguf <file>` to `reference.py` and `--model <file> --vae "$bundle/vae"` to Rust. The reference script materializes the converter's plain BF16 tensors before handing the checkpoint to the official ImageSR loader. Its `GGUFLinear` consumes the packed matrices.
 
-For HTTP, start `rust-model-server` on localhost with the same weights, policy and thread count, then run the probe.
+For HTTP, start the server with the same weights, policy, thread count, and parity filter.
+
+```sh
+RMI_COMPUTE_TRACE=1 RMI_PARITY_TRACE="$PWD/$native/http.trace.jsonl" \
+  target/release-fast/rust-model-server --host 127.0.0.1 --port 8080 \
+  --image-upscale --model "$bundle" --compute vulkan --threads 8
+```
+
+From a second terminal, set the same paths and run the probe and checkpoint verifier.
 
 ```sh
 python "$tool/probe_http.py" --image "$oracle/input.png" --scale 2 \
   --cli-png "$native/cli.png" --out "$native/http.png"
+python "$tool/compare.py" --oracle "$oracle" --png "$native/http.png" \
+  --trace "$native/http.trace.jsonl" --scale 2
 ```
 
 Use `--scale 1` to reproduce the lossless tile extraction check and `--scale 4` for two overlapped tiles on the 257 × 113 fixture. The [validation matrix](validation.md) records which real-weight runs were exercised.
