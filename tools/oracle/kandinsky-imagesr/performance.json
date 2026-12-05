@@ -432,6 +432,27 @@
     "strict_vulkan_device_submissions_per_render": 12077,
     "conditions": "Traced runs on the same Mac. The CLI includes startup and PNG writing, and HTTP starts after startup. Other validation jobs overlapped these runs."
   },
+  "macos_converted_q6_k_x1": {
+    "date": "2026-12-06",
+    "source": "26ffc582f1426d63df40fc04cfaa64996c6f8819",
+    "host": "Apple M3 Max, macOS 27.2.1, MoltenVK 1.4.2",
+    "profile": "release-fast",
+    "weights": "converted Q6_K",
+    "factor": 1,
+    "input": [157, 113],
+    "tiles": 1,
+    "threads": 8,
+    "reference_torch": "2.10.0, MPS",
+    "reference_load_s": 6.3597,
+    "reference_inference_s": 16.3706,
+    "auto_cli_wall_s": 478.471,
+    "auto_http_s": 467.1623,
+    "auto_device_submissions_per_render": 11565,
+    "strict_vulkan_cli_wall_s": 446.626,
+    "strict_vulkan_http_s": 447.8361,
+    "strict_vulkan_device_submissions_per_render": 12077,
+    "conditions": "Traced runs on the same Mac. The CLI includes startup and PNG writing, and HTTP starts after startup. Other validation jobs overlapped these runs."
+  },
   "macos_released_q8_x2": {
     "date": "2026-12-05",
     "source": "e9051fb8aa211f07a2a6519cfd63fcc7de7689cb",
@@ -710,6 +731,16 @@
     "strict_vulkan_device_submissions_per_render": 24153,
     "strict_vulkan_host_write_bytes_per_render": 291986472996,
     "strict_vulkan_host_read_bytes_per_render": 70244106368,
+    "pytorch_cpu_first_tile_vae_probe": {
+      "date": "2026-12-06",
+      "threads": 4,
+      "torch": "2.10.0",
+      "seconds": 18540.1606,
+      "cpu_vs_mps_relative_rmse": 0.02828363,
+      "cpu_vs_mps_visible_rows_relative_rmse": 0.02692753,
+      "rust_cpu_vs_pytorch_cpu_relative_rmse": 0.01935526,
+      "rust_vulkan_vs_pytorch_cpu_relative_rmse": 0.03633179
+    },
     "conditions": "Traced runs on the same Mac. The CLI includes startup and PNG writing, and HTTP starts after startup. Other validation jobs overlapped these runs."
   }
 }

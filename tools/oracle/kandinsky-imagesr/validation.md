@@ -266,9 +266,13 @@ The converted Q4_1 ×1 Auto and strict Vulkan pairs passed every gate and return
 
 The converted Q5_K ×1 Auto and strict Vulkan pairs passed all gates and shared decoded RGB with SHA-256 `98ccf89a2f7c7e80e37398227cdcc784130d5f8a39baab75cacf930ef97090c1`. Each Auto render recorded 11,565 Vulkan submissions and each strict Vulkan render recorded 12,077.
 
+The converted Q6_K ×1 Auto and strict Vulkan pairs passed all gates at 54.44394 and 54.44429 dB. Both entry points matched in decoded RGB within each policy. Auto recorded 11,565 Vulkan submissions per render and RGB SHA-256 `ae1b4f68712c2b006843e20427d774cc457f4b253a9392539e913bbbc7ccb517`. Strict Vulkan recorded 12,077 submissions per render and RGB SHA-256 `bebee27f1421fc0f1695a2752fa6a97242de7823a071680110744c571078ccd4`.
+
 Feeding the Rust ×4 encoded latents to the same MPS DiT reduced the prediction error to 0.03041331 and 0.01777472. That input change moved the MPS predictions by 0.09419220 and 0.07149935 relative RMSE. The two PNGs with the same encoded latents scored 58.31998 dB against each other. On the original tiles, replacing only the MPS GroupNorm with F32 mean and a centered two-pass variance moved the reference VAE latent by 0.01735215 and 0.01829004. The substituted-latent comparison locates most of the ×4 prediction error in VAE encoding. The full pipeline uses the original reference and gates.
 
 For the first ×4 tile, the Rust CPU encoder's first down block differed from the MPS block by relative RMSE 0.00067416. Rust CPU's final encoded latent differed by 0.03012343. Passing the CPU block output to the rest of the MPS encoder moved its latent by 0.03005191. With that shared block output, the remaining CPU and MPS encoder relative RMSE was 0.01000857. This isolates the amplification from a small early VAE difference on CPU as well as the end-to-end effect observed on Vulkan.
+
+An independent PyTorch 2.10.0 CPU probe used the published BF16 VAE and the exact first ×4 tile from the MPS trace. With the pinned pipeline's BF16 input cast, posterior mode and 0.3611 scale, the PyTorch CPU and MPS latents differed by relative RMSE 0.02828363 over the full tile and 0.02692753 over the first 57 rows that intersect the output. Against the PyTorch CPU latent, Rust CPU measured 0.01935526 and Rust Vulkan measured 0.03633179 over the full tile. This probe covered one encoder invocation. Full-pipeline acceptance still uses the same-weight MPS reference and the fixed gates.
 
 On the second ×4 tile, replaying the MPS first down block through the remainder of the Vulkan encoder reduced its latent relative RMSE from 0.02912013 to 0.01742081. The encoder-only replay verified the exact tile and the injected block output before comparing latents.
 
@@ -328,7 +332,7 @@ The final column directly compares CPU and strict Vulkan RGB from the same trans
 
 ### macOS ×1 and ×4 native coverage
 
-Each cell gives the CLI and HTTP gate results in that order. Pending entries await a complete render and comparison.
+Each cell gives the CLI and HTTP gate results in that order. Across all three scales, 67 of the 99 pairs have results. All 67 matched in decoded RGB within the pair and passed the PNG gate. Fifty-eight passed the stage gates as well. The remaining nine exceeded at least one stage gate.
 
 | Transformer | ×1 CPU | ×1 Auto | ×1 Vulkan | ×4 CPU | ×4 Auto | ×4 Vulkan |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -342,7 +346,7 @@ Each cell gives the CLI and HTTP gate results in that order. Pending entries awa
 | Converted Q4_1 | Pending / Pending | Pass / Pass | Pass / Pass | Pending / Pending | Pending / Pending | Pending / Pending |
 | Converted Q4_K | Pending / Pending | Pass / Pass | Pass / Pass | Pending / Pending | Pending / Pending | Pending / Pending |
 | Converted Q5_K | Pending / Pending | Pass / Pass | Pass / Pass | Pending / Pending | Pending / Pending | Pending / Pending |
-| Converted Q6_K | Pending / Pending | Pending / Pending | Pending / Pending | Pending / Pending | Pending / Pending | Pending / Pending |
+| Converted Q6_K | Pending / Pending | Pass / Pass | Pass / Pass | Pending / Pending | Pending / Pending | Pending / Pending |
 
 ### macOS ×1 and ×4 reference precision
 
@@ -383,4 +387,4 @@ The nine focused Rust model and CLI tests, two Python oracle tests and the conve
 
 The 27 creativity presets and the three scale defaults matched the pinned official bundle. The CLI and HTTP endpoint rejected simultaneous creativity and timestep options, creativity outside 0–8 and a timestep outside the baked schedule. During the converted Q8_0 ×1 CPU render, the endpoint returned HTTP 400 for an invalid scale and HTTP 429 for a second request with an allowed scale.
 
-A local readback reran the stage and pixel comparisons from both outputs of 52 completed pairs. It also reran the released BF16 ×2 CPU HTTP comparison and checked its RGB against the retained CLI digest. Three older device pairs have recorded results and are queued to regenerate their raw artifacts.
+A local readback reran the stage and pixel comparisons from both outputs of 63 completed pairs. It also reran the released BF16 ×2 CPU HTTP comparison and checked its RGB against the retained CLI digest. Three older device pairs have recorded results and are queued to regenerate their raw artifacts.
