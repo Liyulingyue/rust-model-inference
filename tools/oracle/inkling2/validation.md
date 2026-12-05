@@ -176,19 +176,21 @@ On 2026-12-05, all three local GGUFs matched the pinned ModelScope SHA-256 hashe
 
 #### Projection and attention follow-up
 
-F32 workers write to their assigned output rows, and the Vulkan wrapper honors the requested GGML CPU method. The sliding-window attention path retains the leading masked offset within the reduction group. Before these fixes, the local CPU baseline at `18290ff32` passed 69/108 short steps and 0/2 sliding-window steps.
+Inkling 2 uses the default projection, softmax, and attention arithmetic. BF16 projections round activations inside the kernel before entering the standard SIMD dispatch. The F32 worker row-range, Vulkan wrapper dispatch, KV rollback, and NVFP4 NEON fixes retain their regressions.
 
 | Fixed-token replay | Numeric steps passed | Greedy IDs matched | Peak relative L2 | Peak KL |
 | --- | ---: | ---: | ---: | ---: |
-| CPU vs llama.cpp, three GGUFs and F16/F32 KV | 108/108 | 108/108 | `6.8491e-8` | `4.5364e-13` |
-| CPU vs llama.cpp, IQ4_NL-16GB F32 KV, 1,281-token prompt | 2/2 | 2/2 | `6.6990e-8` | `2.2664e-13` |
-| Strict MoltenVK vs CPU, capital prompt for all three GGUFs and both KV formats | 36/36 | 36/36 | `1.7113e-7` | `3.4249e-12` |
+| CPU vs llama.cpp, three GGUFs and F16/F32 KV | 69/108 | 106/108 | 17.119% | 0.022408 |
+| CPU vs llama.cpp, IQ4_NL-16GB F32 KV, 1,281-token prompt | 0/2 | 1/2 | 7.182% | 0.021845 |
+| Strict MoltenVK vs CPU, capital prompt for all three GGUFs and both KV formats | 36/36 | 36/36 | `1.4720e-7` | `3.1446e-12` |
 
-CLI, JSON HTTP, SSE, and context overflow passed in all 18 weight, KV, and compute-policy combinations. CLI and HTTP agreed on single and grouped JEV in all nine F32 combinations. The IQ4_NL-16GB F32 CPU fixture returned a tool call through JSON and SSE and used the result in the next turn. With the ICD disabled, strict Vulkan reported a missing device and Auto passed generation, SSE, and overflow using CPU.
+In the reference diagnosis, a normalized FFN input difference of about `1.42e-7` relative L2 moved one Q8_0 activation code from −30 to −31. Expert routing can amplify that rounding change across repeated visits. The ARM-specific arithmetic at `fcdaedda5` passed 108/108 short steps and both sliding-window steps on the M3 Max. The pinned replay and tensor traces retain that diagnosis for comparison with the default path.
 
-The library run had 2,153 passes, 306 ignored, and the same seven failures as the local baseline. Rustfmt and the Vulkan/parity-trace all-targets check passed.
+CLI, JSON HTTP, SSE, and context overflow passed all 18 weight, KV, and compute-policy combinations. Single and grouped JEV passed all nine F32 combinations. With F32 KV and CPU, all three GGUFs answered Paris and 8 and attributed the blue sky to atmospheric scattering. The IQ4_NL-16GB tool fixture returned a tool call through JSON and SSE and used its result in the next turn. With the ICD disabled, strict Vulkan reported a missing device and Auto passed generation, SSE, and overflow on CPU.
 
-For the five-token capital prompt and six fixed output steps with F32 KV, Rust CPU/MoltenVK elapsed times were 1.330/1.277 s (IQ4_NL-16GB), 1.370/1.203 s (IQ4_NL), and 5.588/5.408 s (UD-Q8_K_XL). Each figure is the median of four timed runs per backend, alternating after warmup with other workloads active.
+The library run had 2,154 passes, 306 ignored, and the same seven failures as the local baseline. Rustfmt and the Vulkan/parity-trace all-targets check passed. The GGUF replay and performance figures cover Apple ARM64.
+
+With UD-Q8_K_XL and F32 KV, the five-token capital prompt and six fixed output steps took 4.522 s on pinned llama.cpp CPU, 2.872 s on Rust CPU, and 3.154 s with MoltenVK output projection. The earlier Rust CPU path took 4.553 s in the same comparison. These are four-run medians after warmup on M3 Max with eight inference threads and other local workloads active.
 
 ## Coverage and remaining work
 
@@ -196,8 +198,8 @@ For the five-token capital prompt and six fixed output steps with F32 KV, Rust C
 | --- | --- | --- | --- | --- |
 | Generation on Apple M3 Max | All three / F32 and F16 | CLI, JSON HTTP, SSE and context overflow passed | Same checks passed with Vulkan submissions | Same checks passed with Vulkan submissions |
 | Single and grouped text JEV on Apple M3 Max | All three / F32 | Both passed | Both passed with Vulkan submissions | Both passed with Vulkan submissions |
-| Short fixed-token replay on Apple M3 Max | All three / F32 and F16 | 108/108 numeric steps passed and 108/108 greedy IDs matched after the projection and attention changes | IQ4_NL-16GB F32 capital compared against CPU on the baseline | Capital replay matched all 36 CPU greedy IDs and passed both numeric limits |
-| Replay across the sliding window on Apple M3 Max | IQ4_NL-16GB / F32 | 2/2 numeric steps passed and 2/2 greedy IDs matched after 1,281 tokens | Unmeasured at this input length | Unmeasured at this input length |
+| Short fixed-token replay on Apple M3 Max | All three / F32 and F16 | 69/108 numeric steps passed and 106/108 greedy IDs matched | Fixed-token replay unmeasured | Capital replay matched all 36 CPU greedy IDs and passed both numeric limits |
+| Replay across the sliding window on Apple M3 Max | IQ4_NL-16GB / F32 | 0/2 numeric steps passed and 1/2 greedy IDs matched after 1,281 tokens | Unmeasured at this input length | Unmeasured at this input length |
 | Batched prompt, full-model Vulkan | All three | Prefill currently visits one token at a time | CPU layer visits | CPU layer visits |
 | Optional DSpark draft | IQ4_NL with converted `mtp.safetensors` | [CLI, HTTP and SSE matched plain greedy output](#the-runtime-side) | Unmeasured | Unmeasured |
 

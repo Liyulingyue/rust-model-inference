@@ -103,15 +103,10 @@ Rust 的精确 exp 不劣于 ggml 的向量近似，近似换不来一致性，�
 | `dot_f32_ggml` / `_stride` / `_stride_padded` | `src/ops/kernel/f32/ggml.rs` | nemotron trunk 的 attention 需要 stride/padding 语义 | 随 nemotron 评估 |
 | `matmul_q8_0_vs_q8_0_ggml` | `src/ops/kernel/q8_0/ggml.rs` | 挂在 `forward_prepared_ggml` 默认 trait 方法上 | 见下方「注意」 |
 | `silu_ggml` / `silu_ggml_inplace` | `src/ops/activation/silu.rs` | ggml 的多项式 `exp`，影响 softmax 掩码列是否恰好为 0 | nemotron 专属 |
-| `softmax_ggml_inplace` | `src/ops/softmax.rs` | nemotron 和 Inkling 2 的归一化入口。Inkling 2 的深度残差经过激活量化，舍入变化可影响后续的专家选择 | 按调用方实测评估 |
-| `forward_prepared_ggml` | `src/ops/kernel/trait_.rs` | nemotron 和 Inkling 2 显式选择的投影入口 | 按调用方实测评估 |
+| `softmax_ggml_inplace` | `src/ops/softmax.rs` | 同上 | nemotron 专属 |
+| `forward_prepared_ggml` | `src/ops/kernel/trait_.rs` | nemotron trunk 的 matmul 入口 | nemotron 专属 |
 | `q5_0::neon::*` / `q5_1::neon::*` | `src/ops/kernel/q5_{0,1}/neon.rs` | **生产 kernel 本身**，被重写成 ggml 结构 | 见下方「注意」 |
 | `exp_ggml4` / `silu_ggml4` | `shaders/glsl/exp_ggml.glsl` | ggml 的 `ggml_v_expf`，Mamba-2 的 conv/gate 的 SiLU 必须与 CPU 的 `silu_ggml_inplace` 同一位，否则 1 ULP 会被 Mamba-2 递归放大。仓库自带的 `exp_approx_neon.glsl`（求值顺序不同）与 `exp_accurate.glsl`（更高阶多项式）都不是 ggml 的那一个 | nemotron 专属 |
-
-### Inkling 2
-
-- `PreparedRows::matmul_ggml` 将已准备的激活交给现有的 `forward_prepared_ggml`。投影舍入经过多次循环和量化边界后会改变专家选择，普通投影路径的短回放曾超过相对 L2 和 KL 门槛。
-- `softmax_ggml_with_sink` 把注意力 sink 加到归一化分母，并保留掩码行的零权重。运行结果使用相对 L2 和 KL 验收，greedy token ID 单独记录。[Inkling 2 回放记录](../../tools/oracle/inkling2/validation.md)
 
 ### 注意：Q5_0/Q5_1 的 NEON kernel 是生产代码
 

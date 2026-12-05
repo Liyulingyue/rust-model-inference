@@ -239,31 +239,11 @@ impl PreparedRows {
         self.matmul_group(input, [(weight, output)], pool)
     }
 
-    pub(crate) fn matmul_ggml(
-        &self,
-        weight: &Weight<'_>,
-        input: &[f32],
-        output: &mut [f32],
-        pool: &crate::core::thread_pool::ComputePool,
-    ) -> Result<(), String> {
-        self.matmul_group_with(input, [(weight, output)], pool, true)
-    }
-
     pub(crate) fn matmul_group<const N: usize>(
-        &self,
-        input: &[f32],
-        projections: [(&Weight<'_>, &mut [f32]); N],
-        pool: &crate::core::thread_pool::ComputePool,
-    ) -> Result<(), String> {
-        self.matmul_group_with(input, projections, pool, false)
-    }
-
-    fn matmul_group_with<const N: usize>(
         &self,
         input: &[f32],
         mut projections: [(&Weight<'_>, &mut [f32]); N],
         pool: &crate::core::thread_pool::ComputePool,
-        ggml: bool,
     ) -> Result<(), String> {
         let input_len = self
             .rows
@@ -326,8 +306,7 @@ impl PreparedRows {
         let _cpu_scope = crate::core::thread_pool::ComputePool::disable_gpu_matmul_for_scope();
         // ARM Q4_0 uses the scalar dot contract. Other kernels, including the
         // x86 AVX2 contract, retain their original per-row execution.
-        let batched_q4 = !ggml
-            && self.rows >= 4
+        let batched_q4 = self.rows >= 4
             && self.need_q8
             && projections
                 .iter()
@@ -337,19 +316,13 @@ impl PreparedRows {
         // rows of a batch. Without that a batched forward pass reads the
         // whole weight matrix once per token, which is what makes a batch
         // cost as much traffic as that many token-at-a-time passes.
-        let batched_q8 = !ggml
-            && !batched_q4
+        let batched_q8 = !batched_q4
             && self.rows >= 2
             && self.need_q8
             && projections
                 .iter()
                 .filter(|(_, _, done)| !done)
                 .all(|(weight, _, _)| weight.kernel.batchable_q8_0_bytes().is_some());
-        let forward = if ggml {
-            Kernel::forward_prepared_ggml
-        } else {
-            Kernel::forward_prepared
-        };
         pool.compute(|ith, nth| {
             if batched_q4 {
                 for (weight, output_ptr, gpu_done) in projections {
@@ -406,8 +379,7 @@ impl PreparedRows {
             // token) values are bit-identical to the per-token loop below —
             // only the loop order changes. Single-token calls (decode) keep
             // the generic loop.
-            let tiled_batched = !ggml
-                && !batched_q4
+            let tiled_batched = !batched_q4
                 && !batched_q8
                 && self.rows >= 2
                 && projections
@@ -480,8 +452,7 @@ impl PreparedRows {
                     // `docs/develop/PARALLEL_MATMUL_SAFETY.md` §4.
                     let output_row =
                         unsafe { std::slice::from_raw_parts_mut(*output_ptr, weight.n_out) };
-                    forward(
-                        weight.kernel.as_ref(),
+                    weight.kernel.forward_prepared(
                         input_row,
                         q8,
                         scales,

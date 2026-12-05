@@ -77,25 +77,6 @@ pub fn softmax_inplace(x: &mut [f32]) {
     }
 }
 
-/// Normalize attention scores with an extra sink in the denominator.
-pub(crate) fn softmax_ggml_with_sink(x: &mut [f32], sink: f32) {
-    let max = x.iter().copied().fold(sink, f32::max);
-    #[cfg(target_arch = "aarch64")]
-    let sum = if crate::ops::has_neon() {
-        // SAFETY: the runtime probe enabled the same NEON path as softmax_ggml_inplace.
-        unsafe { softmax_ggml_neon(x, max) }
-    } else {
-        softmax_exp_sum(x, max)
-    };
-    #[cfg(not(target_arch = "aarch64"))]
-    let sum = softmax_exp_sum(x, max);
-
-    let scale = (1.0 / (sum + f64::from((sink - max).exp()))) as f32;
-    for value in x {
-        *value *= scale;
-    }
-}
-
 #[inline(always)]
 pub fn softmax_approx_inplace(x: &mut [f32]) {
     if x.is_empty() {
