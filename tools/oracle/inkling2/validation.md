@@ -1,6 +1,6 @@
 # LuceLoop 26B Fast validation
 
-Status on 2026-12-01 is **experimental**. The weight hashes, reference commits, and reproduction commands are in [README.md](README.md).
+Status on 2026-12-05 is **experimental**. The weight hashes, reference commits, and reproduction commands are in [README.md](README.md).
 
 ## Remote results
 
@@ -187,7 +187,7 @@ The IQ4_NL F32 greedy differences were at capital step 5 (`220` → `161721`) an
 
 On the single-token IQ4_NL-16GB F16 probe at visit 4, the normalized FFN inputs differed by 1.42 × 10⁻⁷ relative L2. The pinned Q8_0 quantizer changed one of 2,304 activation codes, from −30 to −31, with identical block scales. Feeding the two inputs through the same pinned IQ4_NL gate/up projection gave 2.85 × 10⁻⁴ relative L2 and reproduced each runtime's output within 1.85 × 10⁻⁷. On the 36-step short replay, enabling llama.cpp weight repacking on the same histories changed logits by up to 5.471% relative L2, with all 36 greedy IDs matching. Using a 128-token microbatch reproduced the original short captures.
 
-Auto and strict Vulkan ran the IQ4_NL-16GB F32 output projection on MoltenVK and matched all six CPU greedy IDs with at most 9.39 × 10⁻⁸ relative L2. The IQ4_NL F32 Vulkan capital fixture also matched all six CPU greedy IDs, with zero relative L2 between those two outputs. Both IQ4 files passed CLI, JSON HTTP, SSE, and context overflow checks on CPU, Auto, and strict Vulkan with both KV formats. They passed single and grouped text JEV in F32 with each policy. The IQ4_NL-16GB CPU HTTP tool call, SSE deltas, and tool result round trip were verified after the rollback fix.
+Auto and strict Vulkan ran the IQ4_NL-16GB F32 output projection on MoltenVK and matched all six CPU greedy IDs with at most 9.39 × 10⁻⁸ relative L2. The IQ4_NL F32 Vulkan capital fixture also matched all six CPU greedy IDs, with zero relative L2 between those two outputs. All three GGUFs passed CLI, JSON HTTP, SSE, and context overflow checks on CPU, Auto, and strict Vulkan with both KV formats. All three passed single and grouped text JEV in F32 with each policy. The legacy Auto and strict Vulkan CLI captures each recorded five output-projection submissions. Their server captures recorded nine in F16 and eleven in F32 with JEV enabled. The IQ4_NL-16GB CPU HTTP tool call, SSE deltas, and tool result round trip were verified after the rollback fix.
 
 #### Same-input projection diagnosis
 
@@ -195,15 +195,30 @@ On the M3 Max, the pinned GGML dot kernels and Rust consumed the same packed Q8_
 
 Full fixed-token replay showed prompt-dependent results. For legacy F32, the NVFP4 candidate reduced the capital peak from 2.700% to 2.025% and increased the oxygen peak from 1.942% to 2.184%. Each build passed 15 of 18 F32 numeric steps and matched all 18 greedy IDs. On legacy F16 oxygen, the peak rose from 2.324% to 5.481%. On IQ4_NL-16GB F32 capital, paired accumulation changed numeric passes from 4/6 to 1/6, with peaks of 6.703% relative L2 and 0.015360 KL. These arithmetic variants were evaluated in a diagnostic build.
 
+#### FFN input intervention
+
+The IQ4_NL-16GB F32 capital probe replayed five logit steps over nine input positions, with 48 normalized FFN input rows captured per position. The reference capture reproduced all five original logit vectors. The diagnostic Rust build consumed the captured FFN inputs either through visit 6 or through all 48 visits.
+
+| FFN inputs | Numeric steps passed | Greedy IDs matched | Peak relative L2 | Peak KL |
+| --- | ---: | ---: | ---: | ---: |
+| Rust throughout | 4/5 | 5/5 | 3.939% | 0.007023 |
+| Reference through visit 6 | 2/5 | 5/5 | 2.745% | 0.002309 |
+| Reference at every visit | 5/5 | 5/5 | 0.544% | 0.000123 |
+
+The full intervention reduced step 4 from 3.939% to 0.312% relative L2, with zero-based step numbers. The shorter intervention improved that step and introduced two earlier tolerance failures. Both runs used injected reference data.
+
+At visit 1 on the first token, both versions of the depth mix produced identical Q8_0 activation codes and scales when given the reference residual. With the Rust residual from visit 0, one FP16 scale rounded from 0.013317106292 to 0.013313293457. The reference scale landed on the midpoint 0.013317108154 and rounded to 0.013320922852. The Q8_0 codes stayed identical. Both the separate and fused depth-mix arithmetic reproduced the scale difference with the Rust residual. Running both packed rows through the pinned IQ4_NL Q projection and clipping gave 4.46 × 10⁻⁵ relative L2 between the outputs and reproduced each runtime's captured Q within 1.96 × 10⁻⁷ relative L2.
+
+The fused depth-mix candidate passed 12 of 18 numeric steps on the IQ4_NL-16GB F32 short suite, compared with 11 for the baseline. On the Chinese prompt, passes fell from 3/6 to 1/6. Both builds matched all 18 greedy IDs. The candidate failed the full short suite. Production uses the existing depth mix.
+
 ## Coverage and remaining work
 
 | Capability | Weight / KV | CPU | Auto | Strict Vulkan |
 | --- | --- | --- | --- | --- |
-| Generation and independent same-weight logits | IQ4_NL / F32 and F16 | CLI, JSON and SSE passed. Numeric and greedy gates failed. | CLI, JSON and SSE passed with Vulkan submissions. Numeric and greedy gates failed. | CLI, JSON and SSE passed with Vulkan submissions. Numeric and greedy gates failed. |
-| Generation and independent same-weight logits | IQ4_NL-16GB / F32 and F16 | CLI, JSON and SSE passed. The numeric gate failed for both KV modes. F32 also missed one greedy ID. | Same results with Vulkan submissions. | Same results with Vulkan submissions. |
-| Generation and independent same-weight logits | Legacy BF16/NVFP4 / F32 and F16 | CLI, JSON and SSE passed. Greedy IDs matched. The numeric gate failed. | Same results with Vulkan submissions. | Same results with Vulkan submissions. |
-| Single and grouped text JEV | All three / F32 | Both passed for all three files. | Both passed for all three files with Vulkan submissions. | Both passed for all three files with Vulkan submissions. |
-| Replay across the sliding window | IQ4_NL-16GB / F32 | Both greedy IDs matched after 1,281 tokens. One step exceeded the relative L2 limit. | Unmeasured at this input length | Unmeasured at this input length |
+| Generation on Apple M3 Max | All three / F32 and F16 | CLI, JSON HTTP, SSE and context overflow passed | Same checks passed with Vulkan submissions | Same checks passed with Vulkan submissions |
+| Single and grouped text JEV on Apple M3 Max | All three / F32 | Both passed | Both passed with Vulkan submissions | Both passed with Vulkan submissions |
+| Short fixed-token replay on Apple M3 Max | All three / F32 and F16 | 69/108 numeric steps passed and 106/108 greedy IDs matched | IQ4_NL-16GB F32 capital compared against CPU | F32 capital compared against CPU |
+| Replay across the sliding window on Apple M3 Max | IQ4_NL-16GB / F32 | 0/2 numeric steps passed and 1/2 greedy IDs matched after 1,281 tokens | Unmeasured at this input length | Unmeasured at this input length |
 | Batched prompt, full-model Vulkan | All three | Prefill currently visits one token at a time | CPU layer visits | CPU layer visits |
 | Optional DSpark draft | IQ4_NL with converted `mtp.safetensors` | [CLI, HTTP and SSE matched plain greedy output](#the-runtime-side) | Unmeasured | Unmeasured |
 
