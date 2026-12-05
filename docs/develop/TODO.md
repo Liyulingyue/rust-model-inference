@@ -596,15 +596,12 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       文档里保留差异说明（当前做法）；③ 向上游/GGUF 转换作者反馈。
       证据：[oracle 记录](../../tools/oracle/zdt/README.md)。
 
-- [ ] **K-quant 的整数水平求和还是写回内存再读，可以换成 shuffle 链** —
-      `src/ops/quant/mod.rs` 的 `hsum_epi32_128` / `hsum_epi32_256` 把 4/8 个 i32 lane 写回
-      内存再读出来求和。整数加法**精确且可结合** ⇒ 换成 `_mm256_hadd_epi32` /
-      shuffle+add 链，结果**逐位相同**，只是少了内存往返。
-      这是纯性能项（AVX2 的 Q4_K/Q5_K 内核现在比 main 快 22%–32%，见 TODO-080 的实测），
-      但水平求和仍是热点之一。
-      待做：换掉实现，并用 `ops::quant::kquant_i32_first::tests::` 的逐位基线守住
-      「换前后逐位相同」；注意不要顺手改成浮点等价物（整数精确性是这里的关键）。
-      详见 [TODO-083](#todo-083-k-quant-的整数水平求和还是写回内存再读可以换成-shuffle-链)。
+- [x] **K-quant 的整数水平求和还是写回内存再读，可以换成 shuffle 链** — 2026-12-05 结案，
+      **无需改代码**。那两处 store + reload 在机器码里本来就是寄存器内的 shuffle 链，
+      没有内存往返可省。手写链试过：结果逐位相同，但在 `release-fast` 与 `release` 的
+      LTO 设置下都没有收益（旧代码已经是打包形式），所以没有保留；只修正了 helper 上
+      「shuffle 链更快」的注释。
+      详见 [TODO-083](#todo-083-k-quant-的整数水平求和还是写回内存再读可以换成-shuffle-链---已结案2026-12-05)。
 
 ---
 
@@ -5773,7 +5770,62 @@ tiled 就以为全绿」的直接后果。
 **验收**：模拟矩阵全绿，且新加的用例在故意打乱一项 shader 累加顺序时必须变红
 （否则说明模拟没有真的约束住顺序）。
 
-### TODO-083: K-quant 的整数水平求和还是写回内存再读，可以换成 shuffle 链
+### TODO-083: K-quant 的整数水平求和还是写回内存再读，可以换成 shuffle 链 — ✅ 已结案（2026-12-05）
+
+**状态：无需改代码**（2026-12-05，x86 实测）。原条目的前提不成立——那两处 store + reload
+在机器码里本来就是寄存器内的 shuffle 链，没有内存往返可省。手写 shuffle 链试过：结果
+逐位相同，但在仓库的两种构建配置下都没有收益，所以**没有保留**；只把
+`hsum_epi32_128` / `hsum_epi32_256` 上「shuffle 链更快」的注释改成了实际情况。
+
+#### 结案记录（2026-12-05）
+
+**前提不成立**：改动之前就反汇编看过——in-crate（rustc 1.100，`release-fast`）与独立程序
+（rustc 1.75）里，`hsum_epi32_128` / `hsum_epi32_256` 的 store + reload 都被编译成寄存器内的
+`vpshufd` + `vpaddd` 链，收尾一条 `vcvtdq2ps`；两个内核的循环里只有加载、没有存储。
+「写回内存再读」是读源码得出的印象。
+
+**手写链试过，in-crate 没有收益。** 两个 helper 换成 `avx2_k.rs` 的 `hsum_i32` 那种写法，
+调用点不动，逐位对拍全过。调用面核实过：两个 helper 是模块私有的，只有 Q4_K / Q5_K
+两个 AVX2 内核里的 3 处调用，没有别的算子在用。用同一个 rustc 1.100 对比改动前后的
+二进制：
+
+| 构建 | Q4_K 点积循环尾部 | Q5_K |
+|---|---|---|
+| `release-fast`（thin LTO，16 CGU） | 机器码相同：循环体各 177 条指令，指令的多重集合一致 | 相同 |
+| `release` 的 LTO 设置（fat LTO，CGU=1） | 旧代码**本来就是打包形式**；手写链只是把收尾的 `vpunpckldq` + `vpaddd` 换成一条 `vphaddd`，所在函数 657 → 654 条指令 | 指令流逐条相同（396 条） |
+
+第二行是在 `release-fast` profile 上给主 CLI 二进制加 `-C lto=fat -C codegen-units=1`
+链接得到的——`--lib` 配 fat LTO 时 rlib 里只有 bitcode，拿不到机器码——与 `release`
+profile 的 LTO / CGU 设置相同；没有单独跑完整的 `--release` 构建。
+
+「打包形式」指编译器已经把每个超块里 `d` / `dmin` 的解码并成一条 `vcvtph2ps`、两个
+scale 乘积并成一条 `vmulps`、两个整数和的转换并成一条 `vcvtdq2ps`。也就是说，在
+`release` 的 LTO 设置下旧代码就是紧凑的，手写链没有可省的东西。
+
+**一个要记住的坑：独立程序不能代表 in-crate 的代码生成。** 中途把内核逐字提取到独立
+程序里（同样的 `opt-level` / LTO / CGU 参数）做交错计时，手写链比现状快 5–6%（权重
+常驻缓存时，20 轮里 19–20 轮更快）。但同样在 `release-fast` 参数下，独立程序里的手写
+链是打包的而 in-crate 里不是；反过来，in-crate 的 release LTO 构建里旧代码是打包的而
+独立程序里不是。那 5–6% 来自「旧代码在独立程序里拿到了较差的编译结果」，在仓库里不存在。
+**内核级的性能结论要以 in-crate 的反汇编或计时为准。**
+
+同一个道理还有一处：`release-fast` 的 Q4_K 循环里有 16 次各带边界检查的逐字节读取，
+`release` 的 LTO 设置下是 3 次 32 位加载、没有边界检查。那也只是 `release-fast` 的
+产物，不是可优化项。
+
+**另外两条更正**：
+
+- 只有 x86 一侧。aarch64 的 NEON 内核本来就用 `vaddvq_s32`，没有对应的改动（原条目
+  写的是「x86 与 aarch64 两侧各一份」）。
+- 原条目还提了 `_mm256_hadd_epi32`，没有采用：手写链在 in-crate 里生成的 `vphaddd`
+  并不比编译器自己给旧代码的 `vpunpckldq` + `vpaddd` 更省。
+
+**验证**：手写链版本上 `ops::quant::kquant_i32_first::tests::` 的逐位基线 4/4 通过
+（`q4k_avx2_matches_the_i32_first_order`、`q5k_avx2_matches_the_i32_first_order`），
+`ops::quant::` 54 通过 / 0 失败 / 1 忽略，逐项判定与改动前一致。最终保留的 diff 只有
+注释，没有改任何代码。
+
+#### 原条目的记录（2026-12-04）
 
 **现状**：`src/ops/quant/mod.rs` 里 `hsum_epi32_128` / `hsum_epi32_256` 把 4/8 个
 i32 lane **写回内存**再读出来求和（store + reload），是 AVX2 Q4_K/Q5_K 内核里
