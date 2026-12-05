@@ -119,20 +119,67 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       GPU 与 CPU 路径的取舍定下来再改。
       **仍待做**：评估 Q4_0 NEON kernel（`q4_0/neon.rs`，逐 block 标量点积 +
       逐行累加、无行分块）是否按 TODO-001 的 x86 重写思路同步改造。
-- [ ] **AVX2 的 `exp_approx` clamp 与 shader 的 ±80、与上游的无 clamp 结构三者不一致** —
-      x86 CPU 路径用 clamp（`src/ops/math/exp.rs` 的 `FAST_EXP_CLAMP`，现为 ±88.0），
-      ARM NEON 路径用的是上游 llama.cpp 的结构（`|n| > 126` 走慢路径，**没有 clamp**），
-      Vulkan shader 用 ±80（补偿算法需要 `1/den` 保持正规数，见
-      [TODO-020](#todo-020-vulkan-silu-的-f32-次正规数缺陷---已修复但饱和边界不可回退)）。
-      三者的饱和边界因此不同：`x = 88.2` 时 NEON 走慢路径给出接近真值的 2.4e38，
-      x86 给 1.65e38（31% 偏差），GPU 给 exp(80) 的饱和值。
-      现状：x86 至少不再返回 `+inf`（旧 clamp `88.376_26` 会），并且
-      `FAST_EXP_CLAMP * log2(e) <= 127` 这个不变式由
-      `fast_exp_clamp_keeps_the_exponent_inside_the_f32_exponent_field` 守住。
-      选项：① 把 AVX2 改成镜像上游的 `|n| > 126 → 慢路径`（最彻底，x86 与 ARM 对齐，
-      但需要 x86 机器实测）；② 把 CPU clamp 收到 ±80 与 shader 对齐（牺牲 [80, 88.4]
-      的精度，换 CPU↔GPU 一致）；③ 维持现状，把三者的边界写进文档。
-       **必须在 x86 上实测才能定，不能在 aarch64 上单方面决定。**
+- [x] **AVX2 的 `exp_approx` clamp 与 shader 的 ±80、与上游的无 clamp 结构三者不一致** —
+      2026-12-05 在 x86 上实测定案：**选项 ③，不改内核**。
+      三方原本就是三种结构：x86 CPU 路径用 clamp（`src/ops/math/exp.rs` 的 `FAST_EXP_CLAMP`，
+      现为 ±88.0），ARM NEON 路径用的是上游 llama.cpp 的结构（`|n| > 126` 走慢路径，
+      **没有 clamp**），Vulkan shader 的 SiLU 路径 mode 0 用 ±80（补偿算法需要 `1/den` 保持
+      正规数，见 [TODO-020](#todo-020-vulkan-silu-的-f32-次正规数缺陷---已修复但饱和边界不可回退)；
+      该路径的 mode 1 就是上面的 NEON 结构、mode 2 是精确 `exp`，不足一个整向量的 lane 一律走
+      mode 2。shader 侧另一个函数 `exp_accurate` 是 softmax / attention 路径用的高精度 exp，
+      不在这套比较里）。
+      实测的饱和边界（x86 与核显两列是本机 AVX2 / Intel iGPU 实测；NEON 一列是 aarch64 上的
+      既有记录，本次没有重测）：
+
+      | | x86 `exp_approx_avx2` | ARM NEON | Vulkan shader |
+      |---|---|---|---|
+      | 入参 | clamp ±88 | 不 clamp | clamp ±80 |
+      | 88.0 及以上的任何入参 | 一律 `1.6516363e38` | 跟随 `exp` 到最后一个有限 f32 | `5.5406225e34`（80.0 起） |
+      | `exp(88.2)`，真值 2.017e38 | `1.6516363e38` | 接近真值 | `5.5406225e34` |
+      | −87.68312 及以下 | 一律 `0` | 跟随 `exp` 到 −103.97 | `1.8048513e-35`（−80.0 起） |
+
+      **为什么 clamp 可以不动**：`exp_approx_avx2` 只有四个调用点、三个函数。
+      `softmax` 先减行最大值，入参恒 ≤ 0；`tanh` 先 clamp 到 ±10 再乘 2，入参恒在 ±20 内；
+      `silu` / `silu_mul` 的入参是 `−x`，无界，但只在 `x < −88` 处碰到 clamp，结果从 `-0`
+      （或离 `-0` 不超过 3.3e-37 的值）变成 `x · 6.0546e-39`（`x = −100` 时 6.05e-37，
+      `x = −1e30` 时 6.05e-9），即门控值自身的 2^-127——这是 x86 clamp 全部的可见代价。
+      另：x86 的下限 −88 实际碰不到，内核在
+      −87.68312 就把 scale flush 成 0 了；NaN 入参在 x86 上会被 clamp 成 `exp(88)`；
+      不足 8 个的尾部 lane 走精确 `exp`，所以同一次调用里 `exp(89)` 在向量 lane 是 `1.65e38`、
+      在尾部 lane 是 `inf`。
+      原条目说的「x = 88.2 时 31% 偏差」对应的是最后一个可表示点 88.376（真值 2.406e38）；
+      88.2 处的真值是 2.017e38，偏差 18%。
+      **不选 ①② 的理由**：② 把 x86 也收到 ±80，大概率能让 x86 在 `gate < −80` 也与 shader
+      逐位一致（`|gate| < 80` 时本来就一致：核显与 Lavapipe 上各 32 个 lane 与 x86 内核逐位
+      相同），但代价是 (−88, −80) 里 x86 SiLU lane 的相对误差从 −81 处的约 2 倍涨到 −88 处的
+      约 3000 倍；而它换来的「一致」只发生在双方结果都不超过 `|x| · 1.8e-35` 的区间。
+      ① 镜像 NEON 慢路径，只是把那些 `x · 6e-39` 的 lane 变成标量尾部 lane 已经给出的 `-0`。
+      两种差异在模型里都看不见，所以内核不动。
+      **顺带查出、已修的两件事**：
+      ① 原守卫 `avx2_exp_stays_finite_above_the_clamp` 在 x86 上是红的（本次在未改动的代码上
+      观察到）：它的 12 个参数里后 4 个落在标量尾部、走精确 `exp`，`exp(100) = inf` 触发
+      它自己的断言。这个模块只在 x86_64 编译，CI 的过滤串又没跑到它（下一条），所以一直
+      没被发现。列表补到 16 个后转绿。
+      ② CI 在 x86 上只跑 `ops::math::exp::tests::`，匹配不到 `avx2_tests` 和 `clamp_tests`，
+      所以原条目里「`FAST_EXP_CLAMP * log2(e) <= 127` 这个不变式由
+      `fast_exp_clamp_keeps_the_exponent_inside_the_f32_exponent_field` 守住」这句，在 CI 里
+      原本是空的。过滤串已放宽到 `ops::math::exp::`。
+      **新增的守卫**（都在 `src/ops/math/exp.rs`，除非另注）：
+      `the_fast_exp_has_no_caller_beyond_the_audited_ones` 扫源码树，出现第五个调用点、
+      或有人在模块外调用 `exp_approx_inplace` 就失败；
+      `softmax_never_hands_the_fast_exp_a_positive_argument`、
+      `tanh_stays_exact_at_inputs_far_past_the_clamp`、
+      `silu_reaches_the_clamp_only_where_the_result_is_negligible` 钉住三个调用点的入参范围；
+      `avx2_exp_saturates_at_the_clamp_for_everything_above_it`、
+      `avx2_exp_flushes_to_zero_before_the_lower_clamp_is_reached`、
+      `avx2_tail_lanes_take_the_exact_exponential` 钉住 x86 一列的数值；
+      `vulkan::ops::tests::silu_approximate_saturates_at_exp_of_80_on_the_device`（需设备，
+      CI 在 Lavapipe 上跑）钉住 shader 一列。
+      三方边界的表以 `src/ops/math/exp.rs` 的模块文档为准；`silu_exp.glsl` 里
+      「CPU SiLU 不 clamp」的 PARITY NOTE 已更正为 x86 / aarch64 两条路径。
+      **没有验证的**：NEON 一列没有重测，新增的三个调用点范围测试在 aarch64 上也没有跑过
+      （本机是 x86，没有模拟器）——它们只调用公开算子，按代码推断在 NEON 上同样成立。
+      在 aarch64 机器上跑 `cargo test --lib ops::math::exp::` 即可补上。
 - [x] **两份 F16 shader 改动缺 aarch64 / 真实权重验证（Timestral F16 路径 + NEON 回退）** —
       合并 `e0d01a7` 的解算对 `shaders/glsl/f16_matmul_tiled.comp` 加了
       `transposed = (group_count != CONV_GROUP) && (q8_stride == 2)` 分派（同时保住
@@ -510,16 +557,17 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       （与 CLI 实际想要的 F16 相反）：**`Default` 的零值不成立时才真该用 `new()`**
       或干脆不给 `Default`。
 
-- [ ] **K-quant 的 CPU 侧 parity 模拟只覆盖 tiled shader，默认 row 与 cooperative 两条路径没有对照** —
-      `src/vulkan/kquant_parity.rs` 只对 `*_matmul_tiled_dp4a.comp` 两份 shader 做了 CPU 侧
-      算术模拟；默认的 `q4_k_matmul.comp` / `q5_k_matmul.comp`（row）与 rows=1 decode 走的
-      `*_cooperative.comp` **没有**任何 CPU 侧对照，而 CI 的 x86 runner 上没有 GPU。
-      后果：这三条路径的位级一致性目前只靠 aarch64 真机 + Intel iGPU 的手工对拍保证，
-      以后再改 shader 就没有回归网。
-      待做：把模拟矩阵扩到 Q4_K/Q5_K × {row, cooperative, tiled} × {NEON 模式, 可移植模式}，
-      全部逐位等于 `src/ops/quant/kquant_i32_first.rs` 的规范顺序；或者在 CI 里加一个软件
-      Vulkan runner 跑真机 shader。
-      详见 [TODO-082](#todo-082-k-quant-的-cpu-侧-parity-模拟只覆盖-tiled-shader默认-row-与-cooperative-两条路径没有对照)。
+- [x] **K-quant 的 CPU 侧 parity 模拟只覆盖 tiled shader，默认 row 与 cooperative 两条路径没有对照** —
+      2026-12-05 完成。两层，互补。`src/vulkan/kquant_parity.rs` 转写全部六份 K-quant
+      shader（Q4_K/Q5_K × {row, cooperative, tiled}），每份都与 `kquant_i32_first.rs` 的规范
+      顺序逐位对拍，并且每份的 F32 语句序列都与 shader 源码绑定——改一条语句测试就红，
+      它管的是**舍入顺序**。新的设备测试 `k_quant_gpu_matches_cpu_bitwise_on_synthetic_weights`
+      让真 shader 跑合成权重，CI 的 `vulkan` job 在 Lavapipe 上跑它两遍（默认、tiled）——
+      它管的是绑定看不见的**整数部分**（取错 nibble、用错 scale、`qh` 的位、尾块寻址）。
+      在 shader 里注入整数错误试过：绑定全绿，设备测试变红。注意 Lavapipe 把 `fma` 编成
+      先乘后加，所以那里 Q5_K 只验到容差，Q4_K 逐位。原条目里「× {NEON 模式, 可移植模式}」
+      一维已过时（规范顺序统一后 shader 不分模式）。
+      详见 [TODO-082](#todo-082-k-quant-的-cpu-侧-parity-模拟只覆盖-tiled-shader默认-row-与-cooperative-两条路径没有对照---已完成2026-12-05)。
 
 ### K-quant multi-row tile（vec_dot_q4k_q8k_avx2 / vec_dot_q6k_q8k_avx2）
 
@@ -606,15 +654,12 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       文档里保留差异说明（当前做法）；③ 向上游/GGUF 转换作者反馈。
       证据：[oracle 记录](../../tools/oracle/zdt/README.md)。
 
-- [ ] **K-quant 的整数水平求和还是写回内存再读，可以换成 shuffle 链** —
-      `src/ops/quant/mod.rs` 的 `hsum_epi32_128` / `hsum_epi32_256` 把 4/8 个 i32 lane 写回
-      内存再读出来求和。整数加法**精确且可结合** ⇒ 换成 `_mm256_hadd_epi32` /
-      shuffle+add 链，结果**逐位相同**，只是少了内存往返。
-      这是纯性能项（AVX2 的 Q4_K/Q5_K 内核现在比 main 快 22%–32%，见 TODO-080 的实测），
-      但水平求和仍是热点之一。
-      待做：换掉实现，并用 `ops::quant::kquant_i32_first::tests::` 的逐位基线守住
-      「换前后逐位相同」；注意不要顺手改成浮点等价物（整数精确性是这里的关键）。
-      详见 [TODO-083](#todo-083-k-quant-的整数水平求和还是写回内存再读可以换成-shuffle-链)。
+- [x] **K-quant 的整数水平求和还是写回内存再读，可以换成 shuffle 链** — 2026-12-05 结案，
+      **无需改代码**。那两处 store + reload 在机器码里本来就是寄存器内的 shuffle 链，
+      没有内存往返可省。手写链试过：结果逐位相同，但在 `release-fast` 与 `release` 的
+      LTO 设置下都没有收益（旧代码已经是打包形式），所以没有保留；只修正了 helper 上
+      「shuffle 链更快」的注释。
+      详见 [TODO-083](#todo-083-k-quant-的整数水平求和还是写回内存再读可以换成-shuffle-链---已结案2026-12-05)。
 
 ---
 
@@ -1699,6 +1744,12 @@ SILU_ONLY=1 ./target/release/examples/vk_ops_check   # 只跑这一项
 **CPU 在这个区间自己也是错的**（数学上 `silu(gate) → 0`，`-0` 是"意外对"），两边只是以
 不同方式失效。1e-33 在 f32 里是噪声底，不会污染下游 matmul，但**任何拿 GPU 与 CPU
 比对这个区间的测试必须用绝对容差**，用相对容差会误报。
+
+> **2026-12-05 更正**：上表「CPU」一列写的是 aarch64（NEON）和各平台标量尾部 lane 的行为。
+> x86 的 AVX2 向量 lane 把 exp clamp 在 ±88，`gate ≤ -88` 时落在 `gate · 6.05e-39`
+> （`gate = -103` 时约 `-6.2e-37`），不是 `-0`。第一行在 x86 上也成立：Intel iGPU 与
+> Lavapipe 上各 32 个 `|gate| < 80` 的 lane 与 x86 内核逐位相同。三方的饱和边界见顶部清单的
+> 「AVX2 的 `exp_approx` clamp 与 shader 的 ±80 …」条目和 `src/ops/math/exp.rs` 的模块文档。
 
 实测代价（全部来自边界区间）：Z-Image 512×512 与 CPU 路径的 PSNR 从
 **33.34 dB 降到 31.52 dB**（mean|Δ| 2.81 → 3.61）。人眼核查差异不可见。
@@ -5749,7 +5800,118 @@ CPU 内核各自只有一种实现（标量 / NEON），没有「两个架构各
 本条目还没做。
 
 
-### TODO-082: K-quant 的 CPU 侧 parity 模拟只覆盖 tiled shader，默认 row 与 cooperative 两条路径没有对照
+### TODO-082: K-quant 的 CPU 侧 parity 模拟只覆盖 tiled shader，默认 row 与 cooperative 两条路径没有对照 — ✅ 已完成（2026-12-05）
+
+**状态：已完成**（2026-12-05）。两层，互补：
+
+* `src/vulkan/kquant_parity.rs` 的模拟矩阵是 Q4_K/Q5_K × {row, cooperative, tiled} 六份
+  shader，每份逐位等于 `kquant_i32_first.rs` 的规范顺序，并且每份的 F32 语句序列都与
+  shader 源码绑定——改一条语句测试就红。它管的是**舍入顺序**。
+* 设备测试 `k_quant_gpu_matches_cpu_bitwise_on_synthetic_weights` 让真 shader 跑合成权重，
+  不依赖模型文件、不跳过软件 Vulkan。CI 的 `vulkan` job 在 Lavapipe 上跑它两遍（默认一遍、
+  `RMI_GPU_KQUANT_TILED=1` 一遍），六份 shader 都到。它管的是源码绑定看不见的**整数部分**：
+  取错 nibble、用错 scale、`qh` 的位对应错、尾块寻址错。
+
+#### 完成记录（2026-12-05）
+
+动了三处：`src/vulkan/kquant_parity.rs`（转写、绑定、测试向量）、`src/vulkan/matmul_iq.rs`
+（新测试，外加两处注释更正）、`.github/workflows/ci.yml`（一步），以及 `src/vulkan.rs` 里
+模块声明的一行（见下面「只给测试用」）。shader、SPIR-V、非测试代码的逻辑都没改。
+
+**做了什么**：
+
+- **转写**：row 两份（`q4_k_matmul.comp` / `q5_k_matmul.comp`）的整数部分按 shader 的 lane
+  布局重放——每个 lane 持有每个 32 值组里的 4 个位置；Q4_K 的一个 word 同时装着一对组的
+  低 / 高 nibble，Q5_K 的第 5 位来自 `qh`——F32 语句逐条照抄。cooperative 两份等于 row 的
+  转写：八个 lane 交换的是同样的整数，之后执行的是同样的语句，所以写成带说明的薄包装。
+  tiled 两份只改名（`q4_k_tiled_shader_dot` / `q5_k_tiled_shader_dot`），函数体没动。
+- **源码绑定**：`float_statements` 按顺序取出每份 shader 里所有涉及 F32 的行，测试断言它与
+  转写时固定的语句序列完全相同（六份分别是 12 / 14 / 15 / 22 / 20 / 24 条）。失败消息指出
+  是第几条、现在读作什么。
+- **变异测试**：对每份 shader 施加会改变累加顺序的改动——交换两条加法、把乘法融进加法、
+  先把 lane 转成浮点再求和、重新结合两个乘积——共 22 处，绑定都必须变红。
+- **被固定的语句确实决定位值**：每种被打乱的顺序都要在至少一个测试向量上与规范顺序逐位
+  不同，否则绑定固定的就是一句摆设。为了做到这一点踩了三个坑，都记在测试的注释里：
+  - 差异会在中途出现、又在结尾前「愈合」。只比较整条向量的最终值时，「主项融合」在
+    seed 1–5 上都与规范顺序相同；逐个前缀（1 到 16 个 super-block）比较，6 个 seed 里
+    才有 13 处不同。所以测试比较每一个前缀。
+  - 「每条 lane 先转 F32 再求和」在随机数据上看不出来：每条 lane 的部分和与浮点累加都
+    小于 2^24 时两种做法都是精确的。要一个饱和向量（nibble 全 15、scale 全 63、激活全
+    127，再压低两个 nibble）才差出 1 ulp。
+  - 余量最薄的是「两个乘积重新结合」：约 1% 的 super-block 上才改变舍入。
+- **NaN 不能逐位比**：原始随机字节流里 1/32 的 f16 是 inf 或 NaN。seed 4 的 `dmin` 是个
+  sNaN 时，参考实现得到 `-NaN`、转写得到 `+NaN`。两段源码的语句相同，但 LLVM 把转写里的
+  「加上取负后的项」编成了 `vsubss`（减去未取负的项），而参考实现里取负是独立的一步；
+  x86 的减法不翻 NaN 的符号位，IEEE 754 也不规定运算产生的 NaN 的符号。所以原始字节流
+  那一族按「相同，或两边都是 NaN」比，有限 scale 那一族严格逐位（并断言结果有限）。
+- **设备测试**：`matmul_iq.rs` 的 `k_quant_gpu_matches_cpu_bitwise_on_synthetic_weights`。
+  权重来自 `kquant_parity::vectors`（测试专用的合成权重，f16 scale 都是有限值）。rows=1
+  走 cooperative，rows=4 走 row；设了 `RMI_GPU_KQUANT_TILED=1` 之后两遍都走 tiled。三种
+  行宽——256（单个 super-block）、2048（刚好一个满块）、3072（8 + 4，带尾块）——列数 250
+  （不是 8 的倍数，最后一个 workgroup 不完整）。
+- **Lavapipe 上 Q5_K 不逐位**：Q4_K 在 llvmpipe 上条条路径逐位；Q5_K 在 `n_in=2048` 上有
+  119/250（cooperative）、416/1000（row）个值与 CPU 不同，差 1–16 ulp（`n_in=256` 时逐位：
+  只有一块时 `fma(a, b, 0)` 与先乘后加相同）。llvmpipe 把 `fma(a, b, c)` 编成先乘后加：
+  它的输出与 CPU 的「不融合」算法逐位比，256/256、1024/1024 全等；相对「各项绝对值之和」
+  的偏差最大 1.1e-7。所以软件设备上只有 Q5_K 给容差——各项绝对值之和的 2^-20，比实测高
+  约 8 倍——其余一律逐位。「shader 里保留 fma」归源码绑定管。
+- **`kquant_parity` 模块改成只给测试用**（`#[cfg(all(test, feature = "vulkan"))]`）：它的
+  函数在非测试构建里本来就没被调用，`cargo check --features vulkan --lib` 为它报 14 条
+  "never used"，改后 0 条。
+- **clippy**（`cargo clippy --features vulkan --profile test --lib`；CI 不跑它）：整个 crate
+  约 2400 条警告、20 个 error，都在别的文件里，原来就有。新代码上只有风格提示；转写里
+  `block_total = block_total + minimum_term;` 这种写法是有意的——逐行对应 shader 的语句，
+  不写成 `+=`——加了带理由的 `#[allow(clippy::assign_op_pattern)]`。
+
+**验收**：
+
+- CI 等价的过滤串 `vulkan::kquant_parity::tests::`：4/4 通过
+  （`cargo test --profile release-fast --features vulkan --lib`）。
+- 在真实文件上对调 `q4_k_matmul.comp` 的两条累加语句、重新编译：
+  `every_shader_s_float_statements_are_the_transcribed_ones` 变红，消息是
+  「statement 8 reads `block_total = block_total + main_term;`, not
+  `block_total = block_total + minimum_term;`」。已还原。
+- 真机（Intel Graphics (MTL)，`Qwen3-0.6B-UD-Q3_K_XL.gguf`）：
+  `vulkan::matmul_iq::gpu_cpu_parity::iq_and_k_quant_gpu_matches_cpu_bitwise_on_real_weights`
+  通过，Q4_K / Q5_K 的 rows=1（cooperative）与 rows=2（row kernel）都与 CPU 逐位相同。
+  这是改动前就有的基线，转写与它一致。
+- 合成权重的设备测试，四种组合都通过（`--profile release-fast`）：核显默认 / 核显
+  `RMI_GPU_KQUANT_TILED=1` 三种行宽全部逐位；Lavapipe 默认 / Lavapipe tiled 上 Q4_K 逐位、
+  Q5_K 在容差内。
+- **注入整数错误**：在 `q5_k_matmul.comp` 的整数行里把 `qh` 的位移错一位，在
+  `q4_k_matmul_tiled_dp4a.comp` 里把低 nibble 掩码 `0x0f` 改成 `0x07`，重新生成 SPIR-V 后
+  编译（本机 `glslangValidator` 重建的 SPIR-V 与仓库里的逐字节相同）。源码绑定 4/4 仍然
+  全绿——它只看浮点行；设备测试在核显和 Lavapipe 上都变红：默认那遍
+  `q5_k rows=4: GPU vs CPU 1024/1024 values differ`，tiled 那遍在 `q4_k rows=1` 就红
+  （做这一步时测试还只有一种行宽）。已还原，`bash scripts/vulkan-shaders.sh check` 通过。
+- CI 的原样命令（dev profile、`--locked`、`--ignored`）在本机 Lavapipe 上两遍都跑通，每遍
+  约 3.7 秒；同一个 dev profile 二进制在核显上两遍也通过。
+
+**对原条目的更正**：
+
+- 「× {NEON 模式, 可移植模式}」这一维已过时：规范顺序（TODO-080）统一之后 shader 不再
+  分模式。现在的矩阵是 2 个格式 × 3 条路径。
+- 第 3 点（cooperative 的 per-block barrier）落到转写上，就是「整数在 barrier 之后才乘
+  block scale」——也就是 cooperative 转写等于 row 转写这件事本身，不需要单独的顺序。
+- 第 2 项「给 CI 加一个软件 Vulkan runner」也过时了：CI 的 `vulkan` job 早就装了 Lavapipe
+  （`mesa-vulkan-drivers`），并在上面跑别的算子的设备测试（`batched_linear_device_review_`、
+  idol 的 device attention、RMS norm 的两条）。缺的只是把 K-quant 的一条放进去。
+- 「rows=1 走 cooperative」只在没有设 `RMI_GPU_KQUANT_TILED` 时成立。设了之后 tiled kernel
+  不等第二行，单行也走它——cooperative 的切换发生在普通路径里，开了 tiled 根本不进普通
+  路径；注入实验里 tiled 那遍在 `q4_k rows=1` 就红，是直接证据。`matmul_iq.rs` 里原来两个
+  tiled 测试的注释写的是「tiled 只在多于一行时才走」，已改正。
+
+**没做的 / 仍然缺的**：
+
+- **Lavapipe 上 Q5_K 只能验到容差。**llvmpipe 不做真正的融合乘加，所以「把 `fma` 拆成乘加」
+  这种改动在 CI 的设备测试上看不出来（只差 1–2 ulp）——那归源码绑定管。硬件设备上仍是逐位。
+- `iq_and_k_quant_gpu_matches_cpu_bitwise_on_real_weights` 没动：它仍然跳过软件 ICD 并报
+  `ok`，依赖本地模型文件，只在有 GPU 的机器上有意义。CI 上跑的是合成权重，不是真实张量。
+- 源码绑定只读 GLSL 文本的 F32 层。整数部分现在由 CI 上的设备测试查；它查不到的仍有
+  两类：真实模型特有的形状（合成测试覆盖的是 256 / 2048 / 3072 三种行宽），以及只在
+  硬件设备上才出现的驱动行为。
+
+#### 原条目的记录（2026-12-02）
 
 **现状**（2026-12-02 review `#293` 时查证）：`src/vulkan/kquant_parity.rs` 只对两份
 tiled DP4A shader（`q4_k_matmul_tiled_dp4a.comp` / `q5_k_matmul_tiled_dp4a.comp`）
@@ -5783,7 +5945,62 @@ tiled 就以为全绿」的直接后果。
 **验收**：模拟矩阵全绿，且新加的用例在故意打乱一项 shader 累加顺序时必须变红
 （否则说明模拟没有真的约束住顺序）。
 
-### TODO-083: K-quant 的整数水平求和还是写回内存再读，可以换成 shuffle 链
+### TODO-083: K-quant 的整数水平求和还是写回内存再读，可以换成 shuffle 链 — ✅ 已结案（2026-12-05）
+
+**状态：无需改代码**（2026-12-05，x86 实测）。原条目的前提不成立——那两处 store + reload
+在机器码里本来就是寄存器内的 shuffle 链，没有内存往返可省。手写 shuffle 链试过：结果
+逐位相同，但在仓库的两种构建配置下都没有收益，所以**没有保留**；只把
+`hsum_epi32_128` / `hsum_epi32_256` 上「shuffle 链更快」的注释改成了实际情况。
+
+#### 结案记录（2026-12-05）
+
+**前提不成立**：改动之前就反汇编看过——in-crate（rustc 1.100，`release-fast`）与独立程序
+（rustc 1.75）里，`hsum_epi32_128` / `hsum_epi32_256` 的 store + reload 都被编译成寄存器内的
+`vpshufd` + `vpaddd` 链，收尾一条 `vcvtdq2ps`；两个内核的循环里只有加载、没有存储。
+「写回内存再读」是读源码得出的印象。
+
+**手写链试过，in-crate 没有收益。** 两个 helper 换成 `avx2_k.rs` 的 `hsum_i32` 那种写法，
+调用点不动，逐位对拍全过。调用面核实过：两个 helper 是模块私有的，只有 Q4_K / Q5_K
+两个 AVX2 内核里的 3 处调用，没有别的算子在用。用同一个 rustc 1.100 对比改动前后的
+二进制：
+
+| 构建 | Q4_K 点积循环尾部 | Q5_K |
+|---|---|---|
+| `release-fast`（thin LTO，16 CGU） | 机器码相同：循环体各 177 条指令，指令的多重集合一致 | 相同 |
+| `release` 的 LTO 设置（fat LTO，CGU=1） | 旧代码**本来就是打包形式**；手写链只是把收尾的 `vpunpckldq` + `vpaddd` 换成一条 `vphaddd`，所在函数 657 → 654 条指令 | 指令流逐条相同（396 条） |
+
+第二行是在 `release-fast` profile 上给主 CLI 二进制加 `-C lto=fat -C codegen-units=1`
+链接得到的——`--lib` 配 fat LTO 时 rlib 里只有 bitcode，拿不到机器码——与 `release`
+profile 的 LTO / CGU 设置相同；没有单独跑完整的 `--release` 构建。
+
+「打包形式」指编译器已经把每个超块里 `d` / `dmin` 的解码并成一条 `vcvtph2ps`、两个
+scale 乘积并成一条 `vmulps`、两个整数和的转换并成一条 `vcvtdq2ps`。也就是说，在
+`release` 的 LTO 设置下旧代码就是紧凑的，手写链没有可省的东西。
+
+**一个要记住的坑：独立程序不能代表 in-crate 的代码生成。** 中途把内核逐字提取到独立
+程序里（同样的 `opt-level` / LTO / CGU 参数）做交错计时，手写链比现状快 5–6%（权重
+常驻缓存时，20 轮里 19–20 轮更快）。但同样在 `release-fast` 参数下，独立程序里的手写
+链是打包的而 in-crate 里不是；反过来，in-crate 的 release LTO 构建里旧代码是打包的而
+独立程序里不是。那 5–6% 来自「旧代码在独立程序里拿到了较差的编译结果」，在仓库里不存在。
+**内核级的性能结论要以 in-crate 的反汇编或计时为准。**
+
+同一个道理还有一处：`release-fast` 的 Q4_K 循环里有 16 次各带边界检查的逐字节读取，
+`release` 的 LTO 设置下是 3 次 32 位加载、没有边界检查。那也只是 `release-fast` 的
+产物，不是可优化项。
+
+**另外两条更正**：
+
+- 只有 x86 一侧。aarch64 的 NEON 内核本来就用 `vaddvq_s32`，没有对应的改动（原条目
+  写的是「x86 与 aarch64 两侧各一份」）。
+- 原条目还提了 `_mm256_hadd_epi32`，没有采用：手写链在 in-crate 里生成的 `vphaddd`
+  并不比编译器自己给旧代码的 `vpunpckldq` + `vpaddd` 更省。
+
+**验证**：手写链版本上 `ops::quant::kquant_i32_first::tests::` 的逐位基线 4/4 通过
+（`q4k_avx2_matches_the_i32_first_order`、`q5k_avx2_matches_the_i32_first_order`），
+`ops::quant::` 54 通过 / 0 失败 / 1 忽略，逐项判定与改动前一致。最终保留的 diff 只有
+注释，没有改任何代码。
+
+#### 原条目的记录（2026-12-04）
 
 **现状**：`src/ops/quant/mod.rs` 里 `hsum_epi32_128` / `hsum_epi32_256` 把 4/8 个
 i32 lane **写回内存**再读出来求和（store + reload），是 AVX2 Q4_K/Q5_K 内核里

@@ -16184,6 +16184,45 @@ mod tests {
         }
     }
 
+    /// The shader column of the table in `src/ops/math/exp.rs`: `exp_approx`
+    /// clamps at ±80, so a gate at or below -80 comes back as `gate / exp(80)`
+    /// instead of the exact value, which is `-0` from about -89 on. Pinned on
+    /// the device so that the table and the shader cannot drift apart quietly.
+    #[test]
+    #[ignore = "requires a Vulkan device; also run on Lavapipe in CI"]
+    fn silu_approximate_saturates_at_exp_of_80_on_the_device() {
+        use super::*;
+        let context = VulkanContext::new().unwrap();
+        let layout = ArenaLayout::for_dims(32, 32, 1, 1, 32).unwrap();
+        let ops = Qwen3Ops::new(&context, layout, 1).unwrap();
+        let gates = [
+            -1.0, -79.5, -80.0, -80.5, -88.5, -100.0, -1000.0, -1e6, -1e30, 1.0, 79.5, 80.0, 100.0,
+            1e30,
+        ];
+        let gate = std::array::from_fn::<_, 32, _>(|i| gates[i % gates.len()]);
+        ops.write_f32(layout.gate, &gate).unwrap();
+        ops.write_f32(layout.up, &[1.0; 32]).unwrap();
+        let commands = TokenCommands::begin(&context).unwrap();
+        ops.record_silu_mul_rows_into(&commands, layout.gate, layout.up, layout.down, 32, 1, true)
+            .unwrap();
+        commands.submit_and_wait().unwrap();
+        // Mode 0 is the clamped `exp_approx`; the other modes are not clamped.
+        let clamped = silu_exp_mode(true) == 0;
+        let device = ops.read_f32(layout.down, 32).unwrap();
+        for (&got, &x) in device.iter().zip(gate.iter()) {
+            let exponential = if clamped && x <= -80.0 {
+                80.0f32.exp()
+            } else {
+                (-x).exp()
+            };
+            let expected = x / (1.0 + exponential);
+            assert!(
+                (got - expected).abs() <= expected.abs() * 1e-6,
+                "SiLU({x}) on the device: {got} vs {expected}"
+            );
+        }
+    }
+
     #[test]
     #[ignore = "requires a Vulkan device"]
     fn q4_k_cooperative_matches_row_kernel_in_both_reductions() {
