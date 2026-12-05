@@ -179,7 +179,14 @@ impl Kernel for F32Kernel<'_> {
         if input_f32.len() >= n_in {
             let (start, end) = scalar::row_range(n_out, ith, nth);
             if start < end {
-                ggml::forward_f32_rows_ggml(&self.weight, input_f32, output, n_in, start, end);
+                ggml::forward_f32_rows_ggml(
+                    &self.weight,
+                    input_f32,
+                    &mut output[start..end],
+                    n_in,
+                    start,
+                    end,
+                );
             }
         } else {
             self.forward_prepared(
@@ -420,6 +427,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn ggml_prepared_f32_writes_only_assigned_rows() {
+        let kernel = F32Kernel::new(vec![1.0; 16 * 4], 16, 4);
+        let mut output = [-1.0; 4];
+
+        kernel.forward_prepared_ggml(&[2.0; 16], &[], &[], None, &mut output, 16, 4, 1, 2);
+
+        assert_eq!(output, [-1.0, -1.0, 32.0, 32.0]);
     }
 
     #[test]
