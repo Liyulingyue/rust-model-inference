@@ -245,9 +245,14 @@
     "reference_torch": "2.10.0, MPS",
     "reference_load_s": 9.5049,
     "reference_inference_s": 13.1679,
+    "cpu_cli_wall_s": 1928.592,
+    "cpu_http_s": 1970.1345,
     "auto_cli_wall_s": 693.854,
     "auto_http_s": 765.8376,
     "auto_device_submissions_per_render": 11565,
+    "strict_vulkan_cli_wall_s": 721.406,
+    "strict_vulkan_http_s": 595.9047,
+    "strict_vulkan_device_submissions_per_render": 12077,
     "conditions": "Traced runs on the same Mac. The CLI includes startup and PNG writing, and HTTP starts after startup. Other validation jobs overlapped these runs."
   },
   "macos_released_q8_x2": {
@@ -495,6 +500,7 @@
     "reference_torch": "2.10.0, MPS",
     "reference_load_s": 3.8233,
     "reference_inference_s": 27.1143,
+    "cpu_cli_wall_s": 3894.350,
     "auto_cli_wall_s": 300.242,
     "auto_http_s": 306.0968,
     "auto_device_submissions_per_render": 23129,

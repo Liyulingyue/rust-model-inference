@@ -165,7 +165,9 @@ The released BF16 ×1 fixture produced 157 × 113 output. Both strict Vulkan ent
 | Released BF16 | 1 | CPU | Fail / Fail | 0 | 0.02282799 | 0.06059243 | 0.02318236 | 53.51518 dB |
 | Released BF16 | 1 | Auto | Pass / Pass | 0 | 0.00479139 | 0.04277196 | 0.00516858 | 54.50123 dB |
 | Released BF16 | 1 | Vulkan | Pass / Pass | 0 | 0.00479139 | 0.04277196 | 0.00516858 | 54.50123 dB |
+| Released Q8_0 | 1 | CPU | Pass / Pass | 0 | 0.02282799 | 0.05814144 | 0.02312902 | 53.67395 dB |
 | Released Q8_0 | 1 | Auto | Pass / Pass | 0 | 0.00479139 | 0.04251780 | 0.00517613 | 54.28792 dB |
+| Released Q8_0 | 1 | Vulkan | Pass / Pass | 0 | 0.00479139 | 0.04251780 | 0.00517613 | 54.28792 dB |
 | Released BF16 | 2 | Vulkan | Pass / Pass | 0 | 0.01396116 | 0.05310116 | 0.01599957 | 55.53439 dB |
 | Released BF16 | 2 | Auto | Pass / Pass | 0 | 0.01396116 | 0.05310116 | 0.01599957 | 55.53439 dB |
 | Released BF16 | 2 | CPU | Pass / Pass | 0 | 0.01587297 | 0.04861877 | 0.01729868 | 54.85756 dB |
@@ -199,6 +201,7 @@ The released BF16 ×1 fixture produced 157 × 113 output. Both strict Vulkan ent
 | Converted F32 | 2 | Vulkan | Pass / Pass | 0 | 0.01396116 | 0.05310116 | 0.01599957 | 55.53439 dB |
 | Converted F32 | 2 | Auto | Pass / Pass | 0 | 0.01396116 | 0.05310116 | 0.01599957 | 55.53439 dB |
 | Converted F32 | 2 | CPU | Pass / Pass | 0 | 0.01587297 | 0.04864045 | 0.01729747 | 54.76166 dB |
+| Released BF16 | 4 | CPU | Fail / Pending | 0 | 0.03419765 | 0.08057599 | 0.04115970 | 55.73324 dB |
 | Released BF16 | 4 | Auto | Fail / Fail | 0 | 0.03030858 | 0.09384789 | 0.03899509 | 55.79202 dB |
 | Released BF16 | 4 | Vulkan | Fail / Fail | 0 | 0.03030858 | 0.09384789 | 0.03899509 | 55.79192 dB |
 
@@ -214,9 +217,13 @@ The BF16 ×4 strict Vulkan CLI and HTTP returned matching 1028 × 452 RGB with S
 
 The BF16 ×4 Auto pair reproduced the strict Vulkan stage errors on both tiles and recorded 23,129 Vulkan submissions per render. Its matching 1028 × 452 RGB had SHA-256 `3fab40cb3c19a2bc5b5bbcaa996da7a9448ccb1f797d1eb2845d19b1608923a9`. Overlap PSNR was 55.79559 dB. The BF16 ×1 Auto pair passed all gates, reproduced the strict Vulkan RGB digest and recorded 11,565 device submissions per render.
 
+On 2026-12-06 the BF16 ×4 CPU CLI rendered both tiles in 3,894.350 seconds while other local validation ran. The 1028 × 452 output measured 55.73324 dB overall and 55.73867 dB in the overlap. The tile extraction and PNG gates passed. The VAE encode and DiT gates failed on both tiles, and the corrected latent exceeded its 0.04 gate on the second tile. The CPU HTTP render is in progress.
+
+Giving the MPS DiT the two Rust CPU encoded latents reduced prediction relative RMSE from 0.08057599 and 0.07601661 to 0.03350547 and 0.01989696. The Rust CPU PNG and that substituted-input MPS PNG measured 58.30316 dB against each other.
+
 The BF16 ×1 CPU pair returned matching 157 × 113 RGB with SHA-256 `a64fb46f5315699f29bb09fa774d4b5de8c47166aa11642713f66f62e84c21ce`. Its DiT prediction was the only failed gate. With the Rust CPU encoded latent as input, the ×1 MPS DiT prediction differed from Rust by relative RMSE 0.02286294. Changing only the latent moved the MPS prediction by 0.05970471.
 
-On 2026-12-06 the released Q8_0 ×1 Auto CLI and HTTP completed on the same Mac. Both passed every gate, recorded 11,565 Vulkan submissions and returned matching 157 × 113 RGB with SHA-256 `dff0139269d18ac18d335ec5da8dd1970dcf4a3c740c5250c6f518e982b34dcd`.
+On 2026-12-06 the released Q8_0 ×1 CPU, Auto and strict Vulkan CLI and HTTP completed on the same Mac. All six renders passed every gate. The 157 × 113 decoded RGB matched across the two entry points for each policy. The CPU pair produced SHA-256 `5179cb1b6c85e485288f8ee31c93bc19c7f0d9d8e24ff7b70428602f861c9a21`. Auto and strict Vulkan produced `dff0139269d18ac18d335ec5da8dd1970dcf4a3c740c5250c6f518e982b34dcd`, with 11,565 and 12,077 device submissions per render, respectively.
 
 Feeding the Rust ×4 encoded latents to the same MPS DiT reduced the prediction error to 0.03041331 and 0.01777472. That input change moved the MPS predictions by 0.09419220 and 0.07149935 relative RMSE. The two PNGs with the same encoded latents scored 58.31998 dB against each other. On the original tiles, replacing only the MPS GroupNorm with F32 mean and a centered two-pass variance moved the reference VAE latent by 0.01735215 and 0.01829004. The substituted-latent comparison locates most of the ×4 prediction error in VAE encoding. The full pipeline uses the original reference and gates.
 
