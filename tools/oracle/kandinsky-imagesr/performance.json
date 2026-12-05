@@ -213,6 +213,8 @@
     "reference_load_s": 21.1311,
     "reference_inference_s": 30.4946,
     "cpu_cli_wall_s": 1424.144,
+    "cpu_http_s": 1708.3063,
+    "cpu_http_source": "f1ef1082f0cb0e56540239d3e3560142cc0f4dc7",
     "strict_vulkan_cli_wall_s": 353.689,
     "strict_vulkan_http_s": 340.5943,
     "strict_vulkan_device_submissions_per_render": 12077,
@@ -236,6 +238,26 @@
     "auto_cli_wall_s": 381.940,
     "auto_http_s": 519.3187,
     "auto_device_submissions_per_render": 11565,
+    "conditions": "Traced runs on the same Mac. The CLI includes startup and PNG writing, and HTTP starts after startup. Other validation jobs overlapped these runs."
+  },
+  "macos_bf16_x4": {
+    "date": "2026-12-05",
+    "source": "f1ef1082f0cb0e56540239d3e3560142cc0f4dc7",
+    "host": "Apple M3 Max, macOS 27.2.1, MoltenVK 1.4.2",
+    "profile": "release-fast",
+    "weights": "released BF16",
+    "factor": 4,
+    "input": [257, 113],
+    "tiles": 2,
+    "threads": 8,
+    "reference_torch": "2.10.0, MPS",
+    "reference_load_s": 3.8233,
+    "reference_inference_s": 27.1143,
+    "strict_vulkan_cli_wall_s": 837.594,
+    "strict_vulkan_http_s": 607.5518,
+    "strict_vulkan_device_submissions_per_render": 24153,
+    "strict_vulkan_host_write_bytes_per_render": 291986472996,
+    "strict_vulkan_host_read_bytes_per_render": 70244106368,
     "conditions": "Traced runs on the same Mac. The CLI includes startup and PNG writing, and HTTP starts after startup. Other validation jobs overlapped these runs."
   }
 }
