@@ -1,0 +1,305 @@
+# Kandinsky ImageSR 2.0 validation
+
+Validation host on 2026-11-30 was Linux x86_64 with AMD EPYC 9334 and AMD Radeon Graphics (RADV NAVI31, Mesa 25.2.8). The fixed PyTorch reference ran on the same GPU with ROCm 7.2.4. Model weights and trace blobs were stored on the validation host. See [weights and reproduction](README.md).
+
+## Calibration and review fixes
+
+The first ×2 BF16 run matched bicubic tile preprocessing to `1.79e-7` max abs. VAE encoder stage 0 relative RMSE was `0.00602` on CPU and Vulkan. The error grew to `0.06437` CPU and `0.06590` Vulkan at the encoded latent. The first Vulkan output scored `52.78 dB` PSNR while the three internal stage gates failed.
+
+The oracle's first Conv2d was identical to a BF16 convolution followed by the bias add. Fusing the bias before the BF16 conversion gave a relative RMSE of `0.00318` at that operation. The VAE convolution epilogue now stores the intermediate in BF16 before adding bias, matching the CUDA and ROCm execution order. The projection test covers this rounding boundary. The acceptance gates stay fixed.
+
+Matching the convolution epilogue reduced the Vulkan encoder error to `0.04125`. A probe on the same GroupNorm inputs found `0.00285–0.00304` relative RMSE when the statistics stayed in F32. The BF16 encoder stores the group mean and inverse standard deviation in BF16 before applying the affine transform. A dtype hook confirmed that decoder GroupNorm and SiLU produce F32 under autocast and the decoder convolutions produce BF16. The reviewed implementation preserves these cast points.
+
+After both fixes, the Vulkan ×2 encoder stage 0 relative RMSE was `0.00305125` and the encoded latent was `0.01689068`, passing the `0.025` gate. CPU stage 0 relative RMSE was `0.00061183`. These are full-array comparisons against the released BF16 oracle. The target closed SSH before key exchange while the reviewed jobs were running, so their final stage results could not yet be retrieved.
+
+The pre-GroupNorm-fix Q8_0 Auto HTTP smoke returned a 314 × 226 PNG at `53.55 dB` against the same-weight reference. It also returned 400 for an unsupported factor and a file URI, 422 for an unknown option, and 404 on the text-to-image route. These results establish the transport and output shape for that build.
+
+The release Q8_0 oracle itself differed from the BF16 oracle by `55.96 dB` PSNR with max absolute error 4 at ×2. This measures the effect of changing weight storage. The implementation comparison uses the release Q8_0 oracle.
+
+## Artifact contract
+
+The BF16 transformer has 707 tensors (654 BF16, 53 F32). The released GGUF declares `general.architecture=kandinsky-imagesr` with 300 Q8_0, 354 F16 and 53 F32 tensors. Example dimensions in GGUF order are `[64, 2560]` for `visual_embeddings.in_layer.weight`, `[2560, 10240]` for each FFN up projection and `[15360, 26]` for each visual modulation table. The separate FLUX.1 VAE has 244 BF16 tensors. There is no tokenizer or JEV path, since this pipeline consumes an image and returns an image.
+
+## Linux coverage
+
+CPU, Auto, and strict Vulkan are implemented for the format rows below. All rows use BF16 activation boundaries and F32 accumulation. The released Q8_0 ×2 Auto run confirmed identical RGB output through the CLI and HTTP on the same host. The final PNG passed the pixel gate and the DiT prediction exceeded its relative RMSE gate on both entry points.
+
+| Transformer | CPU CLI / HTTP | Auto CLI / HTTP | Vulkan CLI / HTTP |
+| --- | --- | --- | --- |
+| Released BF16 safetensors | CLI PNG gate passed, VAE encode and DiT gates failed / Pending | Pending / Pending | Identical RGB across both entries, PNG gates passed, DiT gates failed |
+| Released Q8_0 GGUF | Pending / Pending | Identical RGB across both entries, PNG gates passed, DiT gates failed | Identical RGB across both entries, PNG gates passed, DiT gates failed |
+| Converted F32 GGUF | Pending / Startup passed, render pending | Pending / Pending | Pending / Pending |
+| Converted F16 GGUF | Pending / Startup passed, render pending | Pending / Pending | Pending / Pending |
+| Converted BF16 GGUF | Pending / Startup passed, render pending | Pending / Pending | Pending / Pending |
+| Converted Q8_0 GGUF | Pending / Startup passed, render pending | Pending / Pending | Pending / Pending |
+| Converted Q4_0 GGUF | Pending / Startup passed, render pending | Pending / Pending | Pending / Pending |
+| Converted Q4_1 GGUF | Pending / Startup passed, render pending | Pending / Pending | Pending / Pending |
+| Converted Q4_K GGUF | Pending / Pending | Pending / Pending | Pending / Pending |
+| Converted Q5_K GGUF | Pending / Pending | Pending / Pending | Pending / Pending |
+| Converted Q6_K GGUF | Pending / Pending | Pending / Pending | Pending / Pending |
+
+The first host completed F32, F16, BF16, Q8_0, Q4_0 and Q4_1 exports. The nine-format unit fixture covers the format selection and preserves the unquantized modulation payload. The [performance log](performance.json) contains same-host reference and calibration timings.
+
+Diffusers 0.41.0 presented the converter's BF16 bias as a packed parameter, which the official ImageSR loader rejected. The reference script now materializes BF16 tensors while reading the GGUF. A synthetic checkpoint verified native BF16 bias, projection and modulation tensors, the F32 time table, and retention of the Q8_0 projection bytes through the pinned loader.
+
+## References on the replacement host
+
+On 2026-11-30 a replacement Ubuntu 24.04.4 host with AMD EPYC 9334 and Radeon Graphics downloaded and verified all three weight SHA-256 hashes directly from ModelScope. The official reference ran on ROCm 7.2.4 with Diffusers 0.41.0. The replacement wheel was built from the same pinned source commit. Its SHA-256 was `aec91a4207ca9abb399e8f45bac5f7e6406a27949c9244e3fbf2abcc0dd4b6b6`.
+
+The BF16 reference returned 157 × 113 at ×1, 314 × 226 at ×2 and 1028 × 452 at ×4. The ×4 fixture crosses a tile seam. The ×2 reference comparisons below measure the effect of weight storage. Native comparisons use each row's own reference PNG and checkpoints.
+
+| Reference transformer | ×2 PSNR versus released BF16 | Pixel max abs |
+| --- | ---: | ---: |
+| Released Q8_0 | 55.96 dB | 4 |
+| Converted F32 | Identical RGB | 0 |
+| Converted F16 | 57.06 dB | 2 |
+| Converted BF16 | Identical RGB | 0 |
+| Converted Q8_0 | 55.90 dB | 3 |
+| Converted Q4_0 | 44.17 dB | 22 |
+| Converted Q4_1 | 46.38 dB | 21 |
+
+Weight files, reference checkpoints and results are under `/workspace/rmi-kandinsky-imagesr` on the replacement host. The converted weight files are under `/root/rmi-kandinsky-imagesr-derived`.
+
+The replacement host completed the six exports above and Q6_K. Q4_K and Q5_K were still exporting at the last observation. The Linux `release-fast` build of `ce7aa6a18b3f0b276fe17b8f7efed556faf5793d` reached compilation of the main crate. SSH closed before key exchange again, so the final build and queued native CLI and HTTP results are pending readback.
+
+## Native runs on the third host
+
+On 2026-11-30 the third Linux host verified the three release files and ran the cross-built `release-fast` CLI from `edc1cf4ea14c7f6e2747456e17448c22563b1853` against the same-weight ROCm reference. The archived binaries' SHA-256 hashes were checked after the upload. The CLI also rejected factor 3 at argument validation.
+
+The released BF16 ×2 strict Vulkan CLI produced a 314 × 226 image at 54.67 dB PSNR with pixel max absolute error 6. It passed the VAE encode gate with relative RMSE 0.01689068 and the corrected-latent gate with 0.01805455. The DiT prediction relative RMSE was 0.06252397 against a 0.06 gate. The CPU VAE encode relative RMSE was 0.02573452 against a 0.025 gate.
+
+Feeding the native Vulkan encoded latent to the official DiT reduced the relative RMSE against the native prediction to 0.02135651. The official DiT's own prediction changed by 0.06285203 from the different encoded latent. For CPU, the native continuation and official encoder continuation had the same stage-0 input and differed by 0.01098025 at the encoded latent. The difference from replacing just the stage-0 input in the official continuation was 0.02223014 at the latent. These controlled comparisons localize the largest propagated errors to the VAE encoder. The full-pipeline comparisons retain the original input and gates.
+
+The third host's SSH endpoint closed before key exchange during the HTTP comparison and the next encoder probe. The CPU end-to-end output, HTTP result, and further precision rows are pending readback.
+
+## First encoder block and bicubic accumulation
+
+The fourth Linux host verified all three release weight hashes. Its official VAE produced relative RMSE 0.00243888 at the encoded latent when fed the native bicubic tile. With that same tile, the native first encoder block had relative RMSE 0.00061109 on CPU and 0.00305118 on strict Vulkan. On identical BF16 activations, the first three GroupNorm probes reproduced the reference output. The fourth had one differently rounded group mean and relative RMSE 0.00019210.
+
+Using fused multiply-add for both bicubic passes reduced the reference-encoder input perturbation at ×2 from relative RMSE 1.64157e-6 to 2.03899e-7. The official encoder's latent error caused by substituting that tile decreased from 0.00243887 to 0.00146219. At ×4, the first tile's input error decreased from 9.88647e-6 to 7.96446e-6. Rust now uses one rounding per interpolation tap. A three-crop regression measured RMSE 0.00056390 before the change and passes a 0.00035 tolerance after it.
+
+With the earlier build, the released Q8_0 ×2 Auto CLI used Vulkan and CPU operators and produced a 314 × 226 image at 54.44 dB PSNR. VAE encode and corrected latent passed at relative RMSE 0.01689068 and 0.01809243. DiT prediction relative RMSE was 0.06312880 against 0.06. The SSH port began refusing connections during the HTTP comparison. That comparison and the new Rust build's end-to-end parity are pending.
+
+## Native encoder rerun with fused bicubic
+
+On 2026-12-01 China Standard Time, a fresh Ubuntu 24.04.4 x86_64 host downloaded and verified all three release weights directly from ModelScope. Both Linux binaries from `0cbee385aff9332ec9286b00e565adb0a4950efc` passed SHA-256 verification after transfer. The pinned ROCm reference produced the 314 × 226 BF16 ×2 image and checkpoints.
+
+| BF16 ×2 checkpoint | CPU CLI | Strict Vulkan CLI | Gate |
+| --- | ---: | ---: | ---: |
+| Bicubic tile max absolute error | 1.78814e-7 | 1.78814e-7 | 2e-6 |
+| VAE stage 0 relative RMSE | 0.00061120 | 0.00305118 | Diagnostic |
+| VAE encoded latent relative RMSE | 0.02567075 (failed) | 0.01706157 (passed) | 0.025 |
+
+The strict run recorded Vulkan dispatches. With Vulkan discovery disabled, the strict CLI and server exited with codes 1 and 2 and reported that a usable Vulkan device was required. The CLI rejected factor 3 before model loading.
+
+The host completed and hashed F32, F16, BF16, Q8_0, Q4_0 and Q4_1 transformer exports. Both native BF16 ×2 runs reached DiT before SSH closed. Their final PNGs and HTTP results, the same-input encoder diagnostics, and the remaining format matrix are pending readback.
+
+## Released Q8_0 HTTP with fused bicubic
+
+On 2026-12-01, another Ubuntu 24.04.4 x86_64 host verified all three release weights and ran the pinned BF16 and Q8_0 references on the Radeon GPU. Both produced 314 × 226 PNGs. The same-host Q8_0 versus BF16 reference comparison measured 55.96292 dB PSNR and maximum pixel error 4. The VAE encoded latents agreed with relative RMSE 0. The Q8_0 DiT prediction and corrected latent differed from BF16 by relative RMSE 0.02750150 and 0.00290104, respectively. The native Q8_0 comparison uses the Q8_0 reference.
+
+The fused bicubic server returned `ok` on health. It returned 400 for factor 3, 422 for an unknown option, 404 for the text-to-image route, and 429 for a second request while the valid request was rendering. The valid Auto request dispatched Vulkan work. Against the Q8_0 reference, its bicubic tile had maximum absolute error 1.78814e-7 and its encoded latent had relative RMSE 0.01706157 against 0.025.
+
+The reference PNG and mandatory checkpoints for each released precision were archived with checksums for reuse across validation hosts. The last native HTTP snapshot on that host recorded 40 attention calls and a DiT block 24 checkpoint before SSH began refusing connections. The merged build completed the HTTP comparison on a later host.
+
+## Merged build with released Q8_0 on the Radeon host
+
+On 2026-12-01, the Linux x86_64 Radeon host verified all three ModelScope weight hashes and both `release-fast` binaries from `95398312952aeee27f6aea13c08184df8031b9b8`. The official ×2 reference PNG and required checkpoints were restored from the verified Q8_0 archive. The 157 × 113 fixture produced a 314 × 226 PNG through `POST /v1/images/upscale` with `--threads 8 --compute auto`. The request took 403.19 s with tracing and recorded 11,936 Vulkan submissions. The logs show Vulkan and CPU operators.
+
+| Q8_0 ×2 HTTP comparison | Observed | Gate | Result |
+| --- | ---: | ---: | --- |
+| Tile maximum absolute error | 1.78814e-7 | ≤ 2e-6 | Pass |
+| VAE encoded latent relative RMSE | 0.01706157 | ≤ 0.025 | Pass |
+| DiT prediction relative RMSE | 0.06254117 | ≤ 0.06 | Fail |
+| Corrected latent relative RMSE | 0.01829585 | ≤ 0.04 | Pass |
+| Final PNG PSNR | 54.63633 dB | ≥ 32 dB | Pass |
+
+The maximum absolute pixel error was 8 on the 8-bit RGB output. The health check passed. The server returned 400 for an unsupported factor and a file URI, 422 for an unknown option, and 404 on the text-to-image route. The matching CLI run reached DiT before the SSH connection closed. CLI and HTTP RGB equality and the queued precision and backend runs are pending readback.
+
+## Released Q8_0 CLI and HTTP on the same host
+
+On 2026-12-02, a Linux x86_64 host with an AMD EPYC 9334 and Radeon Graphics verified the three published weight hashes and both binaries built from `97fe230b00843aa847636e8d372ace2dc207612b`. It generated new official BF16 and Q8_0 ×2 references with PyTorch `2.10.0+rocm7.2.4.git3d3aa833` and Diffusers 0.41.0. The official Q8_0 path used the native Diffusers GGUF decoder.
+
+With the released Q8_0 GGUF, `--threads 8 --compute auto` and a 157 × 113 input, both Rust entry points produced identical 314 × 226 RGB pixels. The decoded RGB SHA-256 was `9f4123f081a8fceb5c71dade38e6deb3e5bc0503f5eb6a32de3babeaa66d4b6d`. Each run recorded 11,936 Vulkan submissions and used CPU and Vulkan operators. The server passed the health check. It returned 400 for an unsupported factor and a file URI, 422 for an unknown option, and 404 on the text-to-image route.
+
+Both entry points reproduced the four stage measurements in the preceding table against the fresh same-weight reference. The final PNG passed at 54.63633 dB. The verifier returned exit status 1 on both entry points because the DiT prediction relative RMSE was 0.06254117 against the 0.06 gate.
+
+Feeding the official Q8_0 DiT the Rust VAE latent reduced the prediction relative RMSE to 0.02256251 against the Rust DiT. Changing only the latent in the official Q8_0 pipeline moved its own DiT prediction by relative RMSE 0.06252566.
+
+On the exact official input tile and with the same released VAE, the official PyTorch CPU encoder differed from the official ROCm encoder by relative RMSE 0.06540107. Rust CPU differed from the official ROCm encoder by 0.02567075 on the pipeline input.
+
+The BF16 ×2 strict Vulkan CLI and HTTP runs on the same host produced identical RGB pixels with SHA-256 `5344768307faa4bd6dc56da9ceeaf942c310480ec25d00f9ccc34be1dbbb300d`. Both scored 54.74684 dB with a maximum pixel error of 7 and recorded 12,449 Vulkan submissions per render. They passed VAE encode and corrected latent at relative RMSE 0.01706157 and 0.01828621. DiT measured 0.06259452 against the 0.06 gate. With Vulkan discovery disabled, both CLI and server rejected startup in strict mode.
+
+On the same reference tile, replacing the official ROCm encoder's 22 GroupNorm calls with two-pass F64 accumulation and the same BF16 statistics boundaries moved the stage 0 output by relative RMSE 0.00074865 and the final encoded latent by 0.01398980. Two-pass F32 produced the same measured displacement. Using PyTorch's F32 Welford reduction or the statistics returned by the official GroupNorm kernel reduced the final displacement to 0.00045131 in the same probe. Convolutions, activations and attention stayed on the official path.
+
+The BF16 ×2 CPU CLI completed in 4,415.8 s. The 314 × 226 PNG measured 55.08287 dB against the same-host ROCm reference with a maximum pixel error of 7. The VAE encode and DiT prediction gates failed at relative RMSE 0.02567075 and 0.06465058. The corrected latent passed at 0.02808005. Compared directly to the strict Vulkan CLI PNG, the CPU PNG measured 54.35778 dB with a maximum pixel error of 8. The HTTP probe allows four hours for a valid CPU render. Its rejection checks still use a short timeout.
+
+After merging upstream at `19193c173`, the Linux CLI built from `75084bfb` reran the released Q8_0 ×2 Auto case in 705.7 s. It reproduced the RGB digest and all four checkpoint measurements from `97fe230b0`.
+
+The released Q8_0 ×2 strict Vulkan CLI and HTTP renders from `97fe230b0` produced identical RGB with SHA-256 `f0c331e0e6e4a4f9dfeebedcf2e718c5f997e838aa62822c54a61be27df5fd3a`. Each recorded 12,449 Vulkan submissions. The PNGs scored 54.63615 dB with a maximum pixel error of 8. The four stage measurements agreed with the Q8_0 Auto case, including the 0.06254117 DiT result against the 0.06 gate.
+
+On 2026-12-02, the Linux server built from `75084bfb` opened the real F32, F16, BF16, Q8_0, Q4_0 and Q4_1 converter exports with the released VAE and `--compute cpu`. For each file, `/health` returned `ok` and `POST /v1/images/upscale` returned 400 for factor 3. These startup checks validate that the server accepts the converted checkpoint and exposes the right route. The full renders for those format rows are pending.
+
+## macOS on Apple M3 Max
+
+On 2026-12-05 the Mac downloaded and verified all three published ModelScope weight files. PyTorch 2.10.0 and Diffusers 0.41.0 produced the local MPS references. The reference wrapper uses BF16 autocast on MPS for the baked DiT, whose released implementation guards for CUDA. The VAE uses the package's native MPS execution.
+
+With the same BF16 VAE input tile, the MPS and ROCm reference latents differed by relative RMSE 0.06432851. On macOS, a probe of the first VAE convolution measured relative RMSE 0.00244281 when the accumulator was rounded before adding bias. Adding bias before the BF16 cast measured 0 on MPS and 3.35e-9 on CPU. Keeping GroupNorm moments in F32 moved the MPS encoder latent by 0.00678143 relative RMSE, compared with 0.05285374 after storing its moments in BF16. The macOS adapter now adds the convolution bias before casting and materializes the BF16 GroupNorm result from F32 statistics.
+
+The 157 × 113 ×2 fixture produced a 314 × 226 PNG. The Rust CLI used strict Vulkan through MoltenVK on the same Mac as the PyTorch MPS reference.
+
+| BF16 ×2 checkpoint | Original CLI `3ddd393e` | Corrected CLI `e9051fb8` | Gate |
+| --- | ---: | ---: | ---: |
+| Tile maximum absolute error | 0 | 0 | ≤ 2e-6 |
+| VAE encoded latent relative RMSE | 0.06475806 | 0.01396116 | ≤ 0.025 |
+| DiT prediction relative RMSE | 0.10115160 | 0.05310116 | ≤ 0.06 |
+| Corrected latent relative RMSE | 0.06928343 | 0.01599957 | ≤ 0.04 |
+| Final PNG PSNR | 52.91661 dB | 55.53439 dB | ≥ 32 dB |
+
+The corrected CLI and HTTP returned identical RGB pixels with SHA-256 `f026a3bbc6833166ee3ce12edc2b9391ec9dcb8cee4714455c79a22762a83ab7`. Each recorded 12,077 Vulkan submissions and passed all four stage checks and the PNG gate. The maximum RGB pixel error against the MPS reference was 10. The HTTP probe passed health and request validation.
+
+The released BF16 ×1 fixture produced 157 × 113 output. Both strict Vulkan entry points recorded 12,077 device submissions and passed all gates. The decoded RGB matched across the two entry points with SHA-256 `d3af3b8de052ab9f47d4f9ca5236df40b9ff406e4a3f954f0edfea94f5513d4a`. The ×4 reference used a 257 × 113 input and produced a 1028 × 452 output with two overlapping tiles.
+
+| Weights | Scale | Requested backend | CLI / HTTP gates | Tile max abs | VAE encode relative RMSE | DiT relative RMSE | Corrected latent relative RMSE | PNG PSNR |
+| --- | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Released BF16 | 1 | CPU | Fail / Fail | 0 | 0.02282799 | 0.06059243 | 0.02318236 | 53.51518 dB |
+| Released BF16 | 1 | Auto | Pass / Pass | 0 | 0.00479139 | 0.04277196 | 0.00516858 | 54.50123 dB |
+| Released BF16 | 1 | Vulkan | Pass / Pass | 0 | 0.00479139 | 0.04277196 | 0.00516858 | 54.50123 dB |
+| Released Q8_0 | 1 | CPU | Pass / Pass | 0 | 0.02282799 | 0.05814144 | 0.02312902 | 53.67395 dB |
+| Released Q8_0 | 1 | Auto | Pass / Pass | 0 | 0.00479139 | 0.04251780 | 0.00517613 | 54.28792 dB |
+| Released Q8_0 | 1 | Vulkan | Pass / Pass | 0 | 0.00479139 | 0.04251780 | 0.00517613 | 54.28792 dB |
+| Released BF16 | 2 | Vulkan | Pass / Pass | 0 | 0.01396116 | 0.05310116 | 0.01599957 | 55.53439 dB |
+| Released BF16 | 2 | Auto | Pass / Pass | 0 | 0.01396116 | 0.05310116 | 0.01599957 | 55.53439 dB |
+| Released BF16 | 2 | CPU | Pass / Pass | 0 | 0.01587297 | 0.04861877 | 0.01729868 | 54.85756 dB |
+| Released Q8_0 | 2 | Auto | Pass / Pass | 0 | 0.01396116 | 0.05285286 | 0.01598759 | 55.41433 dB |
+| Released Q8_0 | 2 | Vulkan | Pass / Pass | 0 | 0.01396116 | 0.05285286 | 0.01598759 | 55.41411 dB |
+| Released Q8_0 | 2 | CPU | Pass / Pass | 0 | 0.01587297 | 0.04848090 | 0.01729735 | 54.60895 dB |
+| Converted Q4_K | 2 | Vulkan | Pass / Pass | 0 | 0.01396116 | 0.05221532 | 0.01589115 | 55.58676 dB |
+| Converted Q4_K | 2 | Auto | Pass / Pass | 0 | 0.01396116 | 0.05221532 | 0.01589115 | 55.58676 dB |
+| Converted Q4_K | 2 | CPU | Pass / Pass | 0 | 0.01587297 | 0.04682746 | 0.01715378 | 54.31139 dB |
+| Converted Q5_K | 2 | Vulkan | Pass / Pass | 0 | 0.01396116 | 0.05319853 | 0.01603013 | 55.60132 dB |
+| Converted Q5_K | 2 | Auto | Pass / Pass | 0 | 0.01396116 | 0.05319853 | 0.01603013 | 55.60144 dB |
+| Converted Q5_K | 2 | CPU | Pass / Pass | 0 | 0.01587297 | 0.04851153 | 0.01732860 | 54.75115 dB |
+| Converted Q6_K | 2 | Vulkan | Pass / Pass | 0 | 0.01396116 | 0.05300033 | 0.01597082 | 55.52128 dB |
+| Converted Q6_K | 2 | Auto | Pass / Pass | 0 | 0.01396116 | 0.05300033 | 0.01597082 | 55.52106 dB |
+| Converted Q6_K | 2 | CPU | Pass / Pass | 0 | 0.01587297 | 0.04859573 | 0.01728181 | 54.66700 dB |
+| Converted F16 | 2 | Vulkan | Pass / Pass | 0 | 0.01396116 | 0.05295203 | 0.01599609 | 55.47234 dB |
+| Converted F16 | 2 | Auto | Pass / Pass | 0 | 0.01396116 | 0.05295203 | 0.01599609 | 55.47223 dB |
+| Converted F16 | 2 | CPU | Pass / Pass | 0 | 0.01587297 | 0.04855215 | 0.01728936 | 54.77642 dB |
+| Converted BF16 | 2 | Vulkan | Pass / Pass | 0 | 0.01396116 | 0.05310116 | 0.01599957 | 55.53439 dB |
+| Converted BF16 | 2 | Auto | Pass / Pass | 0 | 0.01396116 | 0.05310116 | 0.01599957 | 55.53439 dB |
+| Converted BF16 | 2 | CPU | Pass / Pass | 0 | 0.01587297 | 0.04861877 | 0.01729868 | 54.85756 dB |
+| Converted Q8_0 | 2 | Vulkan | Pass / Pass | 0 | 0.01396116 | 0.05334234 | 0.01601154 | 55.41892 dB |
+| Converted Q8_0 | 2 | Auto | Pass / Pass | 0 | 0.01396116 | 0.05334234 | 0.01601154 | 55.41881 dB |
+| Converted Q8_0 | 2 | CPU | Pass / Pass | 0 | 0.01587297 | 0.04857435 | 0.01730103 | 54.75368 dB |
+| Converted Q4_0 | 2 | Vulkan | Pass / Pass | 0 | 0.01396116 | 0.05130935 | 0.01605090 | 55.65117 dB |
+| Converted Q4_0 | 2 | Auto | Pass / Pass | 0 | 0.01396116 | 0.05130935 | 0.01605090 | 55.65106 dB |
+| Converted Q4_0 | 2 | CPU | Pass / Pass | 0 | 0.01587297 | 0.05523837 | 0.01777050 | 55.28700 dB |
+| Converted Q4_1 | 2 | Vulkan | Pass / Pass | 0 | 0.01396116 | 0.05153989 | 0.01613202 | 55.61902 dB |
+| Converted Q4_1 | 2 | Auto | Pass / Pass | 0 | 0.01396116 | 0.05153989 | 0.01613202 | 55.61902 dB |
+| Converted Q4_1 | 2 | CPU | Pass / Pass | 0 | 0.01587297 | 0.04676499 | 0.01746838 | 54.49964 dB |
+| Converted F32 | 2 | Vulkan | Pass / Pass | 0 | 0.01396116 | 0.05310116 | 0.01599957 | 55.53439 dB |
+| Converted F32 | 2 | Auto | Pass / Pass | 0 | 0.01396116 | 0.05310116 | 0.01599957 | 55.53439 dB |
+| Converted F32 | 2 | CPU | Pass / Pass | 0 | 0.01587297 | 0.04864045 | 0.01729747 | 54.76166 dB |
+| Released BF16 | 4 | CPU | Fail / Pending | 0 | 0.03419765 | 0.08057599 | 0.04115970 | 55.73324 dB |
+| Released BF16 | 4 | Auto | Fail / Fail | 0 | 0.03030858 | 0.09384789 | 0.03899509 | 55.79202 dB |
+| Released BF16 | 4 | Vulkan | Fail / Fail | 0 | 0.03030858 | 0.09384789 | 0.03899509 | 55.79192 dB |
+
+With CPU execution, the precision fix reduced BF16 ×2 encoded latent relative RMSE from 0.06204744 to 0.01587297. Both corrected CPU entry points produced 314 × 226 RGB with SHA-256 `ee797b18737c40c43e82599c71b06f3a573e3bbd88dcc369b1a292c47fbc8864` and passed every gate. The HTTP RGB digest matched the value captured before the CLI scratch output was removed. The strict Vulkan render wrote about 146 GB of data to device buffers and read 35 GB back. VAE convolution packs its patches on the host and transfers them for each projection. The last table column compares each row with its own MPS reference.
+
+The released Q8_0 Auto CLI and HTTP each recorded 11,565 Vulkan submissions and used CPU and Vulkan operators. The decoded 314 × 226 RGB output matched across both entry points with SHA-256 `f49a85a920735c1a040b83c10d524828b7440e9c0977df5f43edfad3aca7030b`. The HTTP probe confirmed health and returned 400 for scale 3 and a file URI, 422 for an unknown option, and 404 on the text-to-image route.
+
+The released Q8_0 strict Vulkan CLI and HTTP each recorded 12,077 Vulkan submissions and passed every gate. Their 314 × 226 decoded RGB shared SHA-256 `53f4bdb4070c7db8320ee68df38d111357414b445fb502bc872d3c6905fa99c9`. Both CPU entry points also passed every gate with matching decoded RGB SHA-256 `0fd8c8bd7dfa19e639279db9f25429bdb9d91d8501a996d15b3c5c76e37805f5`.
+
+The released BF16 ×2 Auto pair passed every gate and used both CPU and Vulkan operators, with 11,565 device submissions each. Both entry points produced RGB with SHA-256 `6e80788584387b46c4affc66b35fc3044b69b4bd2b393645c0f9b2625aabf3fd`. During the valid HTTP render, a second valid request received 429.
+
+The BF16 ×4 strict Vulkan CLI and HTTP returned matching 1028 × 452 RGB with SHA-256 `c25b68a9488404a16e5ad8422654564a54e84dc0d7ff2df428ae001af2322896`. Each recorded 24,153 device submissions. The overlapping pixels scored 55.79548 dB. The table reports the largest error observed across the two tiles. The second tile also exceeded the VAE and DiT gates at relative RMSE 0.02912013 and 0.07136221.
+
+The BF16 ×4 Auto pair reproduced the strict Vulkan stage errors on both tiles and recorded 23,129 Vulkan submissions per render. Its matching 1028 × 452 RGB had SHA-256 `3fab40cb3c19a2bc5b5bbcaa996da7a9448ccb1f797d1eb2845d19b1608923a9`. Overlap PSNR was 55.79559 dB. The BF16 ×1 Auto pair passed all gates, reproduced the strict Vulkan RGB digest and recorded 11,565 device submissions per render.
+
+On 2026-12-06 the BF16 ×4 CPU CLI rendered both tiles in 3,894.350 seconds while other local validation ran. The 1028 × 452 output measured 55.73324 dB overall and 55.73867 dB in the overlap. The tile extraction and PNG gates passed. The VAE encode and DiT gates failed on both tiles, and the corrected latent exceeded its 0.04 gate on the second tile. The CPU HTTP render is in progress.
+
+Giving the MPS DiT the two Rust CPU encoded latents reduced prediction relative RMSE from 0.08057599 and 0.07601661 to 0.03350547 and 0.01989696. The Rust CPU PNG and that substituted-input MPS PNG measured 58.30316 dB against each other.
+
+The BF16 ×1 CPU pair returned matching 157 × 113 RGB with SHA-256 `a64fb46f5315699f29bb09fa774d4b5de8c47166aa11642713f66f62e84c21ce`. Its DiT prediction was the only failed gate. With the Rust CPU encoded latent as input, the ×1 MPS DiT prediction differed from Rust by relative RMSE 0.02286294. Changing only the latent moved the MPS prediction by 0.05970471.
+
+On 2026-12-06 the released Q8_0 ×1 CPU, Auto and strict Vulkan CLI and HTTP completed on the same Mac. All six renders passed every gate. The 157 × 113 decoded RGB matched across the two entry points for each policy. The CPU pair produced SHA-256 `5179cb1b6c85e485288f8ee31c93bc19c7f0d9d8e24ff7b70428602f861c9a21`. Auto and strict Vulkan produced `dff0139269d18ac18d335ec5da8dd1970dcf4a3c740c5250c6f518e982b34dcd`, with 11,565 and 12,077 device submissions per render, respectively.
+
+Feeding the Rust ×4 encoded latents to the same MPS DiT reduced the prediction error to 0.03041331 and 0.01777472. That input change moved the MPS predictions by 0.09419220 and 0.07149935 relative RMSE. The two PNGs with the same encoded latents scored 58.31998 dB against each other. On the original tiles, replacing only the MPS GroupNorm with F32 mean and a centered two-pass variance moved the reference VAE latent by 0.01735215 and 0.01829004. The substituted-latent comparison locates most of the ×4 prediction error in VAE encoding. The full pipeline uses the original reference and gates.
+
+For the first ×4 tile, the Rust CPU encoder's first down block differed from the MPS block by relative RMSE 0.00067416. Rust CPU's final encoded latent differed by 0.03012343. Passing the CPU block output to the rest of the MPS encoder moved its latent by 0.03005191. With that shared block output, the remaining CPU and MPS encoder relative RMSE was 0.01000857. This isolates the amplification from a small early VAE difference on CPU as well as the end-to-end effect observed on Vulkan.
+
+On the first ×4 tile, the first convolution outputs from Vulkan and MPS were within relative RMSE 2.1499e-5 and 2.1542e-5 of a direct F64 convolution rounded to BF16. At the first residual convolution, replacing its input with the Rust activation gave relative RMSE 6.86e-5 between Vulkan and MPS. Replaying the first convolution output from F64 or MPS through the rest of the Vulkan encoder gave latent relative RMSE 0.03649 and 0.03459, respectively, against the unmodified MPS latent. The unmodified Vulkan encoder measured 0.03031. The errors accumulate across the BF16 encoder.
+
+In a sensitivity probe on MPS, the input convolution and first down block split their convolution sums into 32-channel groups with compensated summation in F32 and a BF16 output cast. On the first ×4 tile this changed the first down block by relative RMSE 0.00063335 and that backend's final encoded latent by 0.02623460.
+
+All nine converter exports were produced locally and inspected with a GGUF reader. Each contained 707 tensors and stored the 300 repeated projection matrices in the selected type. The Q4_K, Q5_K and Q6_K exports passed CPU server startup and returned 400 for scale 3.
+
+The converted Q4_K strict Vulkan pair passed all gates against its own MPS reference, with 12,077 Vulkan submissions in each render. Its decoded 314 × 226 RGB matched across the two entry points with SHA-256 `ef0ef29ed92fe3092161c52986f1026760156f8195134bcb1b88195394af1650`. The Auto pair produced the same RGB digest on both entry points with 11,565 Vulkan submissions per render. The CPU pair also passed with matching RGB SHA-256 `92e0cec5276375f0be9229ab9cb50cd898c0efaed932cab242e177504d34d111`.
+
+The converted Q5_K strict Vulkan CLI and HTTP each recorded 12,077 device submissions and passed all gates, returning matching 314 × 226 RGB with SHA-256 `aff7c457f0849351088abc64ce78332c8ef9084425911534882b0df277dab213`. The Auto pair passed every gate with 11,565 Vulkan submissions per render and matching RGB SHA-256 `9fff1e3ddd9f4d00abd08276c94817b2fa12be3f40e33a186e71d52a19ddbc3f`. The CPU pair passed with matching RGB SHA-256 `53ebce15b28d8faaeecbfc9754ed688d37d43b756611f3c292d0656522b78e25`.
+
+The converted Q6_K CLI and HTTP pairs passed all gates and matched internally on CPU, strict Vulkan and Auto. The CPU RGB SHA-256 was `34ec86c6430e53ab3fb86c6ae6475bd11efc5fae23f0035736f90ef4cc2ceff5`. The strict pair recorded 12,077 submissions per render and RGB SHA-256 `780166396aa42cadbb37f014549e6828cec28dc7bd5ba663b8713dcc0ffb2863`. The Auto pair recorded 11,565 submissions per render and RGB SHA-256 `0fbfc6e11aca1367d432725f861e975e24c70506cd75b96f0050e5247d6a81c9`.
+
+The converted F16 strict Vulkan pair passed all gates and recorded 12,077 submissions per render. Both entries returned the same RGB with SHA-256 `ec54a2c87306613f8c24bfb8578d0c91b45047e5a94b488bf98e5c0478c09344`. The Auto pair passed all gates with 11,565 submissions per render and matching RGB SHA-256 `a682242df10bdade4a73ceb8d65ed7f582fcfbd8daec8910649ae71e121bf75e`. The CPU pair passed with matching RGB SHA-256 `690aadeb8d2791a5eeda83e89a5cb15c1c59fd11e8efc2592a7ecddaa6633424`.
+
+The converted BF16 CPU, strict Vulkan and Auto pairs passed all gates and matched the released BF16 RGB digest for their respective backends. Each strict Vulkan render recorded 12,077 device submissions and each Auto render recorded 11,565.
+
+The converted Q8_0 strict Vulkan pair passed all gates and returned matching RGB with SHA-256 `bf14070de5f8162ecd744cab955b4627c868363c9835db25ad04042f36486eaa`. Each render recorded 12,077 device submissions. Its Auto pair passed every gate with 11,565 submissions per render and matching RGB SHA-256 `15f745560a8caaa65988dfbc250dfefa85e5ac9f11cf7dea5538c3783090cdf0`. The CPU pair passed with matching RGB SHA-256 `819c47537fe43868353fa03ea1e73adadea369d671a1fde470704145b591705b`.
+
+The converted Q4_0 strict Vulkan pair passed all gates and returned matching RGB with SHA-256 `9f251aa949635f4c9abe3ac1dd072a2507ab4dd14de6b9064eebec92b37f2362`. Each render recorded 12,077 device submissions. The Auto pair also passed with 11,565 submissions per render and matching RGB SHA-256 `d88cab1b732486513f90f09f54973513fa8fe2cf7a12df65ff45a14d7068eb72`. The CPU pair passed and matched internally with RGB SHA-256 `4b7d15c723d9f702344ee115e8756a1a88c7b27fe4d80181e41fbecffc8f31ee`.
+
+The converted Q4_1 strict Vulkan, Auto and CPU pairs passed all gates and matched across their respective entry points. Strict Vulkan recorded 12,077 device submissions per render with RGB SHA-256 `506e99c9dc48c7adc1d04f1a3d43aa3933a7a4e995990f3f7f57162b0b86f`. Auto recorded 11,565 per render with RGB SHA-256 `4abd0d0abe8fdf90df1138b3b46536e584e6b31dc50d7e6f51a33da5f2c97604`. The CPU pair shared RGB SHA-256 `5df758d4bc69d711fe2f93f2790eb0da141dc2bc384b74195e852cd7802cd95f`.
+
+The converted F32 strict Vulkan and Auto pairs passed all gates and matched the released BF16 RGB digest for their respective backends. Each strict Vulkan render recorded 12,077 device submissions and each Auto render recorded 11,565. The CPU pair also passed with matching RGB SHA-256 `53941fe230acc64bcec2b30555dc143cadac9017d65f47386b59b9128df18f9e`.
+
+The released Q8_0 MPS reference scored 55.80735 dB against the released BF16 MPS reference, with a maximum pixel error of 7. On the same ×2 fixture, converted F32 and BF16 references matched the released BF16 reference's RGB byte for byte. Converted F16, Q8_0, Q4_0, Q4_1, Q4_K, Q5_K and Q6_K references scored 56.97492, 56.00260, 44.43541, 46.30825, 46.47869, 51.32516 and 52.75656 dB against it.
+
+With Vulkan driver discovery disabled on the Mac, the strict CLI and server exited with codes 1 and 2 and reported that a usable Vulkan device was required. The Auto CLI reported the missing driver and dispatched its first VAE projections on CPU in a diagnostic stopped during encoding. The CLI rejected a missing VAE with an explicit component error before rendering.
+
+### macOS ×2 precision coverage
+
+All 33 weight and backend combinations passed through both CLI and HTTP on the 157 × 113 fixture. Each entry passed the four stage gates and the final PNG gate against the same-weight MPS reference. Each CLI/HTTP pair matched in decoded RGB.
+
+The final column directly compares CPU and strict Vulkan RGB from the same transformer weights. The released BF16 comparison uses the retained converted BF16 strict Vulkan PNG, which has the recorded released BF16 strict Vulkan RGB digest.
+
+| Transformer | CPU CLI / HTTP | Auto CLI / HTTP | Vulkan CLI / HTTP | CPU vs. strict Vulkan PSNR / max RGB error |
+| --- | --- | --- | --- | --- |
+| Released BF16 safetensors | Pass / Pass | Pass / Pass | Pass / Pass | 54.67519 dB / 20 |
+| Released Q8_0 GGUF | Pass / Pass | Pass / Pass | Pass / Pass | 54.69049 dB / 21 |
+| Converted F32 GGUF | Pass / Pass | Pass / Pass | Pass / Pass | 54.58679 dB / 21 |
+| Converted F16 GGUF | Pass / Pass | Pass / Pass | Pass / Pass | 54.72686 dB / 20 |
+| Converted BF16 GGUF | Pass / Pass | Pass / Pass | Pass / Pass | 54.67519 dB / 20 |
+| Converted Q8_0 GGUF | Pass / Pass | Pass / Pass | Pass / Pass | 54.64418 dB / 21 |
+| Converted Q4_0 GGUF | Pass / Pass | Pass / Pass | Pass / Pass | 55.18673 dB / 9 |
+| Converted Q4_1 GGUF | Pass / Pass | Pass / Pass | Pass / Pass | 54.54577 dB / 23 |
+| Converted Q4_K GGUF | Pass / Pass | Pass / Pass | Pass / Pass | 54.13601 dB / 23 |
+| Converted Q5_K GGUF | Pass / Pass | Pass / Pass | Pass / Pass | 54.85832 dB / 20 |
+| Converted Q6_K GGUF | Pass / Pass | Pass / Pass | Pass / Pass | 54.40830 dB / 22 |
+
+### macOS ×1 and ×4 reference precision
+
+The same-host MPS references completed both scales for all 11 checkpoint files. Their VAE encodings agreed within each scale. The table measures the effect of transformer storage on the decoded RGB versus the released BF16, as PSNR and the largest 8-bit RGB error. Native runs use their own same-weight references for acceptance.
+
+| Transformer | ×1 PSNR / max RGB error | ×4 PSNR / max RGB error |
+| --- | --- | --- |
+| Released Q8_0 GGUF | 56.02817 dB / 2 | 57.33596 dB / 7 |
+| Converted F32 GGUF | Identical RGB | Identical RGB |
+| Converted F16 GGUF | 56.66266 dB / 3 | 58.36634 dB / 2 |
+| Converted BF16 GGUF | Identical RGB | Identical RGB |
+| Converted Q8_0 GGUF | 56.07722 dB / 4 | 57.39528 dB / 4 |
+| Converted Q4_0 GGUF | 45.70249 dB / 21 | 47.29629 dB / 13 |
+| Converted Q4_1 GGUF | 48.23937 dB / 19 | 48.47702 dB / 19 |
+| Converted Q4_K GGUF | 48.99474 dB / 22 | 47.88059 dB / 17 |
+| Converted Q5_K GGUF | 52.11412 dB / 7 | 52.03344 dB / 11 |
+| Converted Q6_K GGUF | 53.70388 dB / 9 | 55.07039 dB / 8 |
+
+## Engineering checks
+
+The reviewed macOS arm64 build passed 1,867 library tests with 129 ignored. The Vulkan and parity-trace all-targets check, Rustfmt, and the nine-format converter fixture passed. Cargo retained the same nine binary targets. The new model uses shared linear, attention, activation and reduction operators without editing their implementations. The only existing code paths changed are model registration and mode dispatch.
+
+After the upstream merge, the focused Linux x86_64 tests passed six model checks and one CLI validation check. The checkpoint comparison regression rejects transposed dimensions with the same element count and the saved Q8_0 traces still reproduce the reported metrics.
+
+The current `cargo test --locked --lib` suite on macOS passed 1,987 tests, with 13 failures and 136 ignored. The pinned upstream base `18290ff32` passed 1,979 tests, with the same 13 named failures and 136 ignored. All eight ImageSR and CLI validation tests passed. The shared K-quantization, RoPE, RNG, and Qwen-Drive failures appear on the base with the same local build settings.
+
+The comparator also derives the required checkpoint count from the output tile grid. A two-tile fixture whose reference and native traces both omitted the second tile reproduced a false pass before the fix and is rejected now. The saved ×4 Auto and strict Vulkan runs each contain both tiles for both entry points. The real BF16 ×4 reference with `--trace --repeat 2` wrote two timing samples and one complete two-tile trace.

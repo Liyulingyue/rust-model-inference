@@ -8,6 +8,7 @@ mod encoding;
 mod forecast;
 mod geometry;
 mod image_generation;
+mod image_upscale;
 mod image_vectorization;
 mod page_ocr;
 mod prediction;
@@ -89,6 +90,7 @@ fn hy_transcription_task<T: Send + 'static>(
 enum Backend {
     Text(TextBackend),
     Pjit(image_generation::PjitBackend),
+    ImageUpscale(Arc<crate::models::diffusion::kandinsky_imagesr::Model>),
     MingImage(image_generation::MingBackend),
     Video(video_generation::VideoBackend),
     /// The text-to-image diffusion models: Z-Image, ERNIE-Image and Tessera. They
@@ -145,6 +147,7 @@ impl Backend {
             Self::ArkTts(_) => "arktts",
             Self::Auk(_) => "auk",
             Self::Pjit(_) => "pjit",
+            Self::ImageUpscale(_) => "image-upscale",
             Self::MingImage(_) => "ming-image",
             Self::Video(_) => "video-generation",
             Self::Diffusion(backend) => backend.label(),
@@ -1189,6 +1192,11 @@ fn build_backend(
     options: &CliOptions,
     auk_source: Option<Arc<dyn TensorSource>>,
 ) -> Result<Arc<Backend>, String> {
+    if options.image_upscale {
+        return Ok(Arc::new(Backend::ImageUpscale(Arc::new(
+            crate::app::image_upscale::load(options)?,
+        ))));
+    }
     if crate::models::unlimited_svg::matches_model(&options.model) {
         crate::app::image_vectorization::validate_options(options)?;
         return Ok(Arc::new(Backend::UnlimitedSvg(Arc::new(
@@ -2168,6 +2176,7 @@ pub fn run_server() {
         .any(|argument| argument == "--help" || argument == "-h")
     {
         println!("{USAGE}");
+        println!("\nImage super-resolution: --image-upscale --model <ImageSR directory|GGUF> [--vae <VAE directory>] serves POST /v1/images/upscale with an inline base64 image");
         println!("Unlimited-SVG exposes POST /v1/images/vectorizations with image_base64 and optional max_tokens.");
         return;
     }
@@ -2245,8 +2254,9 @@ pub fn run_server() {
             options.max_tokens = Some(128);
         }
     }
-    let ming_directory = ming_image::is_checkpoint_directory(&options.model);
-    let source = if ming_directory {
+    let ming_directory =
+        !options.image_upscale && ming_image::is_checkpoint_directory(&options.model);
+    let source = if options.image_upscale || ming_directory {
         None
     } else {
         crate::format::ggufrs::open_model_source(&options.model, ComponentRole::Llm).ok()
@@ -2381,6 +2391,12 @@ pub fn run_server() {
         Backend::Pjit(_) | Backend::Diffusion(_) => {
             router.route("/v1/images/generations", post(image_generation::generate))
         }
+        Backend::ImageUpscale(_) => router.route(
+            "/v1/images/upscale",
+            post(image_upscale::upscale).layer(DefaultBodyLimit::max(
+                crate::app::image_upscale::IMAGE_BYTES * 4 / 3 + 4096,
+            )),
+        ),
         Backend::WeVisOne(_) => router.merge(api::routes()).route(
             "/v1/prediction",
             post(prediction::prediction).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),

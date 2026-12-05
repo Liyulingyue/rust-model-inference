@@ -4,6 +4,7 @@ pub mod cli;
 pub mod decision;
 pub(crate) mod diffusion;
 pub mod geometry;
+pub mod image_upscale;
 pub mod image_vectorization;
 pub(crate) mod jev;
 pub(crate) mod media;
