@@ -42,6 +42,53 @@ pub(crate) fn is_audio_component(source: &dyn TensorSource) -> bool {
         == Some("audio")
 }
 
+pub(crate) fn matches_thinker_arch(source: &dyn TensorSource) -> bool {
+    source
+        .metadata("general.architecture")
+        .and_then(MetaValue::to_string_val)
+        == Some(ARCH)
+}
+
+/// The validated inputs served by the media-aware text runtime.
+#[derive(Clone, Copy)]
+pub(crate) struct MediaCapabilities {
+    pub audio: bool,
+    pub video: bool,
+}
+
+impl MediaCapabilities {
+    pub(crate) fn load(
+        source: &dyn TensorSource,
+        projector: Option<&dyn TensorSource>,
+        audio_projector: Option<&dyn TensorSource>,
+    ) -> Result<Option<Self>, String> {
+        if !is_thinker(source) {
+            return if audio_projector.is_some() {
+                Err("--audio-mmproj requires a Sophon thinker".into())
+            } else {
+                Ok(None)
+            };
+        }
+        let primary_is_audio = projector.is_some_and(is_audio_component);
+        if let Some(audio_projector) = audio_projector {
+            validate_vision(
+                projector.ok_or("--audio-mmproj requires --mmproj with the vision component")?,
+            )?;
+            audio::AudioEncoder::from_source(audio_projector)?;
+        } else if let Some(projector) = projector {
+            if primary_is_audio {
+                audio::AudioEncoder::from_source(projector)?;
+            } else {
+                validate_vision(projector)?;
+            }
+        }
+        Ok(Some(Self {
+            audio: primary_is_audio || audio_projector.is_some(),
+            video: projector.is_some() && !primary_is_audio,
+        }))
+    }
+}
+
 fn require_string(source: &dyn TensorSource, key: &str, expected: &str) -> Result<(), String> {
     if source.metadata(key).and_then(MetaValue::to_string_val) != Some(expected) {
         return Err(format!("Sophon requires {key}={expected}"));
@@ -58,11 +105,7 @@ fn require_u64(source: &dyn TensorSource, key: &str, expected: u64) -> Result<()
 
 /// Only the pinned, fully checked thinker is equivalent to this decoder.
 pub fn decoder_source(source: Arc<dyn TensorSource>) -> Result<Arc<dyn TensorSource>, String> {
-    if source
-        .metadata("general.architecture")
-        .and_then(MetaValue::to_string_val)
-        != Some(ARCH)
-    {
+    if !matches_thinker_arch(source.as_ref()) {
         return Ok(source);
     }
     require_string(source.as_ref(), "sophon_realtime.component", "thinker")?;
@@ -215,6 +258,7 @@ impl TensorSource for DecoderSource {
         match key {
             "general.architecture" => self.architecture.as_ref(),
             "qwen3vl.weight_only_projections" => Some(&ENABLED),
+            "qwen3vl.compensated_rms_norm" if self.architecture.is_some() => Some(&ENABLED),
             "qwen3vl.vulkan_f32_kv" if self.architecture.is_some() => Some(&ENABLED),
             "tokenizer.chat_template" => self.template.as_ref(),
             _ => None,

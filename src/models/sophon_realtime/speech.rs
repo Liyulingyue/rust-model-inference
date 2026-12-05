@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 const MAX_TEXT_BYTES: usize = 65_536;
 const MIN_STABLE_TEXT_TOKENS: usize = 5;
+const CODEC_ARCH: &str = "sophon_realtime_code2wav";
 const INVALID_REQUEST: &str =
     "speech requires nonempty text up to 64 KiB, 1..=1250 tokens and finite temperature in [0,2]";
 
@@ -42,6 +43,19 @@ pub struct SpeechOutput {
     pub cancelled: bool,
 }
 
+pub(crate) fn is_talker_arch(arch: &str) -> bool {
+    arch == super::talker::ARCH
+}
+
+pub(crate) fn matches_tag_speech_pair(talker: &str, codec: &str) -> Result<bool, String> {
+    let talker = is_talker_arch(talker);
+    let codec = codec == CODEC_ARCH;
+    if talker != codec {
+        return Err("tag speech requires a matching talker and code2wav --mmproj".into());
+    }
+    Ok(talker)
+}
+
 impl SpeechEngine {
     pub fn new(
         talker: Arc<dyn TensorSource>,
@@ -53,11 +67,7 @@ impl SpeechEngine {
             return Err("speech requires at least one thread".into());
         }
         compute.check_build().map_err(|e| e.to_string())?;
-        super::require_string(
-            code2wav.as_ref(),
-            "general.architecture",
-            "sophon_realtime_code2wav",
-        )?;
+        super::require_string(code2wav.as_ref(), "general.architecture", CODEC_ARCH)?;
         super::require_string(code2wav.as_ref(), "sophon_realtime.component", "code2wav")?;
         super::require_string(
             code2wav.as_ref(),

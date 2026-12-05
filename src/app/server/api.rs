@@ -136,7 +136,7 @@ impl ResponsesStore {
     }
 }
 
-use super::{AppState, Backend};
+use super::{AppState, Backend, TextBackend};
 use crate::core::tokenizer::{BPETokenizer, EncodeOptions};
 use crate::ops::generation_runtime::{Flow, GenerationRequest, SamplingParams, TokenSink};
 use axum::{
@@ -173,9 +173,7 @@ pub fn routes() -> Router<AppState> {
         .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024))
 }
 
-/// Audio routes require a text runtime with the Sophon audio component.
-/// They are mounted only for `Backend::AudioChat`, so text-only and
-/// vision-only backends answer 404 instead of decoding an upload first.
+/// Mount for text runtimes with a validated audio projector.
 pub(super) fn audio_routes() -> Router<AppState> {
     Router::new()
         .route("/v1/audio/chat", post(super::audio_chat::handle))
@@ -1102,6 +1100,7 @@ mod http_tests {
                 mmproj: None,
                 mmproj_path: None,
                 runtime: None,
+                media: None,
             })),
             model_name: "local".into(),
             responses: std::sync::Arc::new(std::sync::Mutex::new(ResponsesStore::default())),
@@ -1288,6 +1287,10 @@ mod http_tests {
         text.source = Arc::new(Source {
             component: crate::MetaValue::String("thinker".into()),
             arch: crate::MetaValue::String("qwen3vl".into()),
+        });
+        text.media = Some(crate::models::sophon_realtime::MediaCapabilities {
+            audio: true,
+            video: true,
         });
         text.compiled_chat_template = Arc::new(Some(
             crate::prompt::jinja::JinjaChatTemplate::compile(
@@ -2397,7 +2400,11 @@ pub async fn jev_score(
         .collect();
     let positive = req.positive.as_deref();
 
-    if crate::models::sophon_realtime::is_thinker(source.as_ref()) {
+    if state
+        .model
+        .text_backend()
+        .is_some_and(TextBackend::uses_runtime_scoring)
+    {
         if let Err(e) = crate::app::jev::prepare_jev_questions(&questions, positive) {
             return jev_error(StatusCode::BAD_REQUEST, e);
         }
@@ -2520,8 +2527,12 @@ async fn jev_grouped(
     };
 
     let questions = grouped_inputs(req.questions);
-    if crate::models::sophon_realtime::is_thinker(source.as_ref()) {
-        return sophon_grouped(state, req.context, questions, mode, None, None).await;
+    if state
+        .model
+        .text_backend()
+        .is_some_and(TextBackend::uses_runtime_scoring)
+    {
+        return runtime_grouped_jev(state, req.context, questions, mode, None, None).await;
     }
 
     let _compute_scope = state.compute.enter_legacy_scope();
@@ -2580,7 +2591,7 @@ fn grouped_inputs(
         .collect()
 }
 
-async fn sophon_grouped(
+async fn runtime_grouped_jev(
     state: AppState,
     context: String,
     questions: Vec<crate::app::JevGroupedQuestionInput>,
@@ -2737,7 +2748,7 @@ async fn jev_image_score(
     if state
         .model
         .text_backend()
-        .is_some_and(|text| crate::models::sophon_realtime::is_thinker(text.source.as_ref()))
+        .is_some_and(TextBackend::uses_runtime_scoring)
     {
         let permit = match state.generation_slot.clone().try_acquire_owned() {
             Ok(permit) => permit,
@@ -2876,14 +2887,14 @@ async fn jev_image_grouped(
     if state
         .model
         .text_backend()
-        .is_some_and(|text| crate::models::sophon_realtime::is_thinker(text.source.as_ref()))
+        .is_some_and(TextBackend::uses_runtime_scoring)
     {
         let mode = if req.mode == "multi_select" {
             crate::app::JevMode::MultiSelect
         } else {
             crate::app::JevMode::BlockChoice
         };
-        return sophon_grouped(
+        return runtime_grouped_jev(
             state,
             req.context,
             grouped_inputs(req.questions),
@@ -3283,7 +3294,7 @@ async fn run_multimodal_text_only(
     if state
         .model
         .text_backend()
-        .is_some_and(|text| crate::models::sophon_realtime::is_thinker(text.source.as_ref()))
+        .is_some_and(TextBackend::uses_runtime_scoring)
     {
         let model = Arc::clone(&state.model);
         return super::compute_task(state.compute, move || {

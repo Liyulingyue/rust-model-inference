@@ -203,6 +203,7 @@ pub(super) fn gpu_shape(s: &LlamaSession<'_>) -> crate::vulkan::dense::DenseShap
         n_deepstack_layers: 0,
         approximate_silu_multiline: false,
         attention_mode: crate::vulkan::ops::AttentionMode::OnlineF32,
+        compensated_rms_norm: false,
     }
 }
 

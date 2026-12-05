@@ -231,6 +231,10 @@ fn thinker_explicitly_exposes_the_matching_decoder_contract() {
         source.metadata("qwen3vl.weight_only_projections"),
         Some(MetaValue::Bool(true))
     ));
+    assert!(matches!(
+        source.metadata("qwen3vl.compensated_rms_norm"),
+        Some(MetaValue::Bool(true))
+    ));
     assert_eq!(
         source
             .metadata("general.architecture")
@@ -264,6 +268,7 @@ fn unrelated_model_source_is_preserved() {
     let original: Arc<dyn TensorSource> = Arc::new(fixture);
     let resolved = decoder_source(original.clone()).unwrap();
     assert!(Arc::ptr_eq(&original, &resolved));
+    assert!(resolved.metadata("qwen3vl.compensated_rms_norm").is_none());
 }
 
 #[test]

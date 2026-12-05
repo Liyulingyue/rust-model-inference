@@ -20,6 +20,7 @@
 use crate::app::cli::KvFormat;
 use crate::core::tensor::TensorSource;
 use crate::models::llama::trunk::{build_prompt_tokens, LlamaSession};
+use crate::models::sophon_realtime::MediaCapabilities;
 use crate::ops::generation_runtime::StepAction;
 use crate::ops::generation_runtime::{
     Finish, Flow, GeneratedText, GenerationRequest, TextRuntime, TokenSink,
@@ -206,6 +207,14 @@ impl RuntimeOptions {
     pub fn capacity_for(&self, model_n_ctx: usize) -> usize {
         model_n_ctx.min(self.max_context).max(1)
     }
+
+    fn media_capabilities(&self) -> Result<Option<MediaCapabilities>, String> {
+        MediaCapabilities::load(
+            self.source.as_ref(),
+            self.mmproj.as_deref(),
+            self.audio_mmproj.as_deref(),
+        )
+    }
 }
 
 /// Whether a Vulkan request may carry images for `arch`.
@@ -245,22 +254,18 @@ pub fn build_text_runtime(
     arch: &str,
     options: RuntimeOptions,
 ) -> Result<Box<dyn TextRuntime>, String> {
+    let media = options.media_capabilities()?;
+    build_text_runtime_with_media(arch, options, media)
+}
+
+pub(crate) fn build_text_runtime_with_media(
+    arch: &str,
+    options: RuntimeOptions,
+    media: Option<MediaCapabilities>,
+) -> Result<Box<dyn TextRuntime>, String> {
     let policy = options.compute;
     policy.check_build()?;
     policy.validate_text_arch(arch)?;
-    if let Some(audio) = options.audio_mmproj.as_deref() {
-        use crate::models::sophon_realtime;
-        if !sophon_realtime::is_thinker(options.source.as_ref()) {
-            return Err("--audio-mmproj requires a Sophon thinker".into());
-        }
-        sophon_realtime::validate_vision(
-            options
-                .mmproj
-                .as_deref()
-                .ok_or("--audio-mmproj requires --mmproj with the vision component")?,
-        )?;
-        sophon_realtime::audio::AudioEncoder::from_source(audio)?;
-    }
     if policy == crate::compute::ComputePolicy::Vulkan
         && options.mmproj.is_some()
         && !vulkan_allows_images(arch)
@@ -335,7 +340,7 @@ pub fn build_text_runtime(
         // qwen3moe shares the Qwen3 model + session + Qwen3Input surface with
         // qwen3, minus the vision path. qwen2vl / qwen3vlmoe add their own
         // projector family, which the image path handles.
-        Box::new(Qwen3TextRuntime::new(options)?)
+        Box::new(Qwen3TextRuntime::new_with_media(options, media)?)
     } else if matches!(arch, "qwen35" | "qwen35moe" | "edge0" | "sensenova_loop") {
         Box::new(HybridTextRuntime::new(options)?)
     } else if arch == "lfm2moe" {
@@ -675,6 +680,7 @@ pub struct Qwen3TextRuntime {
     /// Held so capacity / batch come from the one place that owns them.
     options: RuntimeOptions,
     arch: String,
+    media: Option<MediaCapabilities>,
     audio_cache: Option<(
         u64,
         Vec<crate::models::sophon_realtime::audio::AudioEmbeddings>,
@@ -683,6 +689,14 @@ pub struct Qwen3TextRuntime {
 
 impl Qwen3TextRuntime {
     pub fn new(options: RuntimeOptions) -> Result<Self, String> {
+        let media = options.media_capabilities()?;
+        Self::new_with_media(options, media)
+    }
+
+    fn new_with_media(
+        options: RuntimeOptions,
+        media: Option<MediaCapabilities>,
+    ) -> Result<Self, String> {
         options.compute.check_build()?;
         options
             .compute
@@ -719,6 +733,7 @@ impl Qwen3TextRuntime {
             threads: options.threads,
             options,
             arch,
+            media,
             audio_cache: None,
         })
     }
@@ -730,9 +745,7 @@ impl TextRuntime for Qwen3TextRuntime {
     }
 
     fn fork_audio_scorer(&self) -> Option<Box<dyn TextRuntime>> {
-        if !crate::models::sophon_realtime::is_thinker(self.options.source.as_ref()) {
-            return None;
-        }
+        self.media?;
         Some(Box::new(Self {
             model: self.model.clone(),
             tokenizer: self.tokenizer.clone(),
@@ -741,14 +754,13 @@ impl TextRuntime for Qwen3TextRuntime {
             threads: self.threads,
             options: self.options.clone(),
             arch: self.arch.clone(),
+            media: self.media,
             audio_cache: None,
         }))
     }
 
     fn context_length(&self) -> usize {
-        if self.arch == "mage_vl"
-            || crate::models::sophon_realtime::is_thinker(self.options.source.as_ref())
-        {
+        if self.arch == "mage_vl" || self.media.is_some() {
             self.options.capacity_for(self.model.config().n_ctx)
         } else {
             self.model.config().n_ctx
@@ -771,15 +783,14 @@ impl TextRuntime for Qwen3TextRuntime {
         images: &[Vec<u8>],
         max_new_tokens: usize,
     ) -> Result<Option<usize>, String> {
-        if !crate::models::sophon_realtime::is_thinker(self.options.source.as_ref()) {
+        let Some(media) = self.media else {
             return Ok(None);
-        }
+        };
         let mut prompt_len = token_ids.len();
         if !images.is_empty() {
-            let source = self.mmproj.as_ref().ok_or(
+            let source = self.mmproj.as_ref().filter(|_| media.video).ok_or(
                 "image input requires a vision projector; start the server with --mmproj <path>",
             )?;
-            crate::models::sophon_realtime::validate_vision(source.as_ref())?;
             let config = crate::models::qwen3::vision::clip_config::ClipVisionConfig::from_source(
                 source.as_ref(),
             )?;
@@ -1058,14 +1069,12 @@ impl Qwen3TextRuntime {
         ids: &[u32],
     ) -> Result<(), String> {
         use crate::models::sophon_realtime;
-        if !sophon_realtime::is_thinker(self.options.source.as_ref()) {
-            return Err("this text runtime does not support video input".into());
+        let media = self
+            .media
+            .ok_or("this text runtime does not support video input")?;
+        if !media.video {
+            return Err("video input requires --mmproj with the vision component".into());
         }
-        let source = self
-            .mmproj
-            .as_deref()
-            .ok_or("video input requires --mmproj with the vision component")?;
-        sophon_realtime::validate_vision(source)?;
         let video = request.video.as_deref().ok_or("missing video input")?;
         let ids = sophon_realtime::video::expand_ids(&self.tokenizer, ids, video)?;
         self.validate_request(&ids, &request.images, request.max_new_tokens)
@@ -1333,8 +1342,8 @@ impl Qwen3TextRuntime {
         base_ids.extend_from_slice(prompt_ids);
         let prompt_ids = &base_ids[..];
 
-        let sophon = crate::models::sophon_realtime::is_thinker(self.options.source.as_ref());
-        let token_ids = if sophon && prompt_ids.contains(&image_pad) {
+        let separate_images = self.media.is_some();
+        let token_ids = if separate_images && prompt_ids.contains(&image_pad) {
             let counts: Vec<_> = grid_shapes.iter().map(|(h, w)| h * w).collect();
             crate::prompt::jinja::expand_vision_placeholders(prompt_ids, image_pad, &counts)?
         } else {
@@ -1348,7 +1357,7 @@ impl Qwen3TextRuntime {
                 .ok_or("Image prompt requires a user turn")?;
             let mut ids = Vec::with_capacity(prompt_ids.len() + rows_total + 2);
             ids.extend_from_slice(&prompt_ids[..insert_at]);
-            if sophon {
+            if separate_images {
                 for (h, w) in &grid_shapes {
                     ids.push(vision_start);
                     ids.extend(std::iter::repeat_n(image_pad, h * w));
@@ -2357,6 +2366,10 @@ mod tests {
             threads: 1,
             options,
             arch: "qwen3vl".into(),
+            media: Some(MediaCapabilities {
+                audio: false,
+                video: false,
+            }),
             audio_cache: None,
         };
         assert_eq!(runtime.context_length(), 64);
@@ -2417,6 +2430,12 @@ mod tests {
             ),
         );
         runtime.mmproj = Some(Arc::new(Source(metadata)));
+        runtime.media = MediaCapabilities::load(
+            runtime.options.source.as_ref(),
+            runtime.mmproj.as_deref(),
+            None,
+        )
+        .unwrap();
         assert_eq!(
             runtime.validate_request(&[0; 14], &images, 2).unwrap_err(),
             "request needs 82 tokens, exceeds context limit 64"

@@ -1,5 +1,5 @@
 {
-  "result_archive": "https://github.com/gouzil/rust-model-inference/tree/1b5e1cb6b1f185e888f20aa61ee245ce568e5510/tools/oracle/sophon_realtime",
+  "evidence_index": "coverage.json#/evidence_index",
   "status": "experimental validation timings, not deployment capacity",
   "date": "2026-11-11",
   "host": "authorized remote Linux x86_64 EPYC 9334; container about 16 CPU cores / 55 GiB RAM; AMD gfx1100 visible",

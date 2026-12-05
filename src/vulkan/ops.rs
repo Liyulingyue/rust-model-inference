@@ -109,6 +109,8 @@ const BF16_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/bf16_matmul.
 const F32_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/f32_matmul.spv");
 const MLX_AFFINE_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/mlx_affine_matmul.spv");
 const RMS_NORM_SHADER: &[u8] = include_bytes!("../../shaders/bin/rms_norm.spv");
+const RMS_NORM_COMPENSATED_SHADER: &[u8] =
+    include_bytes!("../../shaders/bin/rms_norm_compensated.spv");
 /// The aligned tier: the F64 transcription of the CPU's reduction order.
 ///
 /// `rms_norm.comp` (the F32 tier) accumulates the sum of squares in a 64-lane
@@ -4107,6 +4109,7 @@ pub(crate) struct Qwen3Ops<'a> {
     arena_bindings: OperatorBindings,
     pipelines: Vec<vk::Pipeline>,
     weight_only_pipeline: usize,
+    rms_norm_fast_pipeline: usize,
     q8_tiled: bool,
     /// The numeric tier this arena's reduction kernels run in.
     ///
@@ -4388,6 +4391,7 @@ impl<'a> Qwen3Ops<'a> {
             trellis: Default::default(),
             pipelines,
             weight_only_pipeline: WEIGHT_ONLY_MATMUL,
+            rms_norm_fast_pipeline: RMS_NORM,
             q8_tiled: std::env::var("RUST_GPU_DP4A")
                 .map(|value| value != "0")
                 .unwrap_or(context.supports_integer_dot_product())
@@ -4406,6 +4410,13 @@ impl<'a> Qwen3Ops<'a> {
             .create_pipeline(self.context.pipeline_layout, shader)?;
         self.pipelines.push(pipeline);
         Ok(self.pipelines.len() - 1)
+    }
+
+    pub(crate) fn enable_compensated_rms_norm(&mut self) -> Result<(), VulkanError> {
+        if self.precision == GpuPrecision::Fast && self.rms_norm_fast_pipeline == RMS_NORM {
+            self.rms_norm_fast_pipeline = self.add_shader(RMS_NORM_COMPENSATED_SHADER)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn record_custom(
@@ -4932,12 +4943,10 @@ impl<'a> Qwen3Ops<'a> {
         ];
         let (x, y) = super::dispatch_grid(rows, &self.context.limits)?;
         // The aligned tier accumulates the sum of squares in F64, in the CPU's
-        // order; the fast tier is the F32 tree that was already in the table.
-        // Both are compiled into the same pipeline table, so the tier only
-        // picks the slot.
+        // order. Models can opt into residual division for the F32 tier.
         let pipeline = match self.precision {
             GpuPrecision::Exact => RMS_NORM_EXACT,
-            GpuPrecision::Fast => RMS_NORM,
+            GpuPrecision::Fast => self.rms_norm_fast_pipeline,
         };
         unsafe {
             commands.bind(
@@ -11088,6 +11097,7 @@ fn rms_norm_non_power_of_two_preserves_quantization() {
     let buffer = unsafe { context.upload_static(bytemuck::cast_slice(&weight)) }.unwrap();
     {
         let mut ops = Qwen3Ops::new(&context, layout, 2).unwrap();
+        ops.enable_compensated_rms_norm().unwrap();
         let binding = ops.bind_buffers(&[buffer]).unwrap();
         ops.write_f32(layout.x, &input).unwrap();
         let commands = TokenCommands::begin(&context).unwrap();
@@ -12449,21 +12459,32 @@ mod tests {
     #[ignore = "requires a Vulkan device"]
     fn rms_norm_fast_tier_stays_close_to_the_cpu() {
         use super::*;
-        const WIDTH: usize = 2560;
+        let context = VulkanContext::new().unwrap();
+        for width in [1024, 2560, 3072, 3584] {
+            for compensated in [false, true] {
+                check_rms_norm_fast_width(&context, width, compensated);
+            }
+        }
+    }
+
+    fn check_rms_norm_fast_width(context: &super::VulkanContext, width: usize, compensated: bool) {
+        use super::*;
         const ROWS: usize = 33;
-        let context = Box::leak(Box::new(VulkanContext::new().unwrap()));
-        let layout = ArenaLayout::build_rows(WIDTH, WIDTH, 1, 1, 32, 1, 1, 1, ROWS, 0).unwrap();
-        let input = rms_norm_probe_input(WIDTH, ROWS);
-        let weight: Vec<_> = (0..WIDTH).map(|i| 0.75 + (i % 31) as f32 / 32.0).collect();
+        let layout = ArenaLayout::build_rows(width, width, 1, 1, 32, 1, 1, 1, ROWS, 0).unwrap();
+        let input = rms_norm_probe_input(width, ROWS);
+        let weight: Vec<_> = (0..width).map(|i| 0.75 + (i % 31) as f32 / 32.0).collect();
         let mut expected = vec![0.0f32; input.len()];
         for (row, output) in input
-            .chunks_exact(WIDTH)
-            .zip(expected.chunks_exact_mut(WIDTH))
+            .chunks_exact(width)
+            .zip(expected.chunks_exact_mut(width))
         {
             crate::ops::rms_norm(row, &weight, output, 1e-6);
         }
         let buffer = unsafe { context.upload_static(bytemuck::cast_slice(&weight)) }.unwrap();
         let mut ops = Qwen3Ops::new_with_precision(context, layout, 2, GpuPrecision::Fast).unwrap();
+        if compensated {
+            ops.enable_compensated_rms_norm().unwrap();
+        }
         let binding = ops.bind_buffers(&[buffer]).unwrap();
         ops.write_f32(layout.x, &input).unwrap();
         let commands = TokenCommands::begin(context).unwrap();
@@ -12472,29 +12493,33 @@ mod tests {
             binding,
             layout.x,
             layout.normed,
-            WIDTH,
+            width,
             1e-6,
             ROWS,
-            WIDTH,
-            WIDTH,
+            width,
+            width,
         )
         .unwrap();
         commands.submit_and_wait().unwrap();
         let actual = ops.read_f32(layout.normed, input.len()).unwrap();
         let mut difference = 0.0f64;
         let mut reference = 0.0f64;
+        let mut max_abs = 0.0_f64;
         for (actual, expected) in actual.iter().zip(&expected) {
-            let delta = f64::from(*actual - *expected);
+            let delta = f64::from(*actual) - f64::from(*expected);
+            max_abs = max_abs.max(delta.abs());
             difference += delta * delta;
             let value = f64::from(*expected);
             reference += value * value;
         }
+        drop(ops);
+        unsafe { context.destroy_completed_buffers(&[buffer]) }.unwrap();
         let relative_l2 = (difference / reference).sqrt();
         assert!(
             relative_l2 <= 1e-3,
-            "the fast tier's rms_norm drifts too far from the CPU: relative_l2={relative_l2:e}"
+            "the fast tier's rms_norm drifts too far at width {width}: relative_l2={relative_l2:e}"
         );
-        println!("operator=rms_norm tier=fast relative_l2={relative_l2:e}");
+        println!("operator=rms_norm tier=fast compensated={compensated} width={width} rows={ROWS} relative_l2={relative_l2:e} max_abs={max_abs:e}");
     }
 
     /// The tier is resolved from the model's declaration and the device's

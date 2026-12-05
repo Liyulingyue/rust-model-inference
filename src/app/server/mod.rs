@@ -50,6 +50,7 @@ use crate::models::qwen3::tts::codec::{Code2WavDecoder, CodePredictor, WAVEFORM_
 use crate::models::qwen3::tts::speaker::{reference_wav_to_mel, Qwen3TtsSpeakerEncoder};
 use crate::models::qwen3::tts::{predictor_top_k, Qwen3TtsTalker, TtsPrompt, TtsSession};
 use crate::models::qwen3::Qwen3Model;
+use crate::models::sophon_realtime::MediaCapabilities;
 
 const USAGE: &str = "Usage: rust-model-server --model <path.gguf-or-ggufrs> [--mmproj ...] [--audio ...] [--image ...] [--tts] [--enhance (RE-USE safetensors; POST /v1/audio/enhancements)] [--embedding] [--host 0.0.0.0] [--port 8080] [--threads 4] [--compute cpu|auto|vulkan (default cpu); --gpu aliases auto] [--kv-cache f16|f32] [--prefill-batch-size N (default 64)] [--allow-remote-images] [--vae ... --text-encoder ... selects the AuK audio backend: /v1/audio/speech and /v1/audio/generations] [Ming Image Design checkpoint directory or GGUF serves /v1/images/generations and /v1/images/edits] [--model <dit.gguf> --text-encoder <text.gguf> --vae <vae.gguf> selects the image-generation backend (P-JiT, Z-Image, ERNIE-Image): POST /v1/images/generations] [--components <models root> with --model <Idol directory> selects the image-to-3D backend: POST /v1/3d/generations with {\"image\":\"object.png\",\"options\":{...}} returns a binary Gaussian PLY and an x-camera header]\nSophon live voice uses --realtime-vad <silero.gguf> with the audio projector, --tts-model and --tts-mmproj.\nTHX-02: --model <thx02.gguf> [--decision-thinker thinker.gguf] [--max-context N] selects /v1/decide, /v1/decide/batch and applicable /v1/jev/* routes; generation options are unsupported";
 
@@ -297,6 +298,8 @@ struct TextBackend {
     /// Per-arch generation adapter. `None` = arch has no adapter yet; those
     /// models still load but `/v1/chat/completions` answers 501.
     runtime: Option<crate::ops::TextRuntimeHandle>,
+    /// Input capabilities validated with the model's projectors at startup.
+    media: Option<MediaCapabilities>,
     /// `TensorSource` for the loaded LLM. Used by the JEV scoring
     /// endpoints (`/v1/jev/score`, `/v1/jev/grouped`) so they can
     /// run the existing CLI JEV pipeline without re-loading the model
@@ -314,6 +317,12 @@ struct TextBackend {
     /// source because the existing multimodal CLI helper expects
     /// `&Path` for both the model and the vision encoder).
     pub(crate) mmproj_path: Option<std::path::PathBuf>,
+}
+
+impl TextBackend {
+    fn uses_runtime_scoring(&self) -> bool {
+        self.media.is_some()
+    }
 }
 
 unsafe impl Send for TextBackend {}
@@ -1323,7 +1332,11 @@ fn build_backend(
             crate::format::ggufrs::open_model_source(&options.model, ComponentRole::Llm)
                 .map_err(|e| e.to_string())?,
         );
-        if crate::app::arch_of(source.as_ref()) == "sophon_realtime_talker" {
+        if source
+            .metadata("general.architecture")
+            .and_then(MetaValue::to_string_val)
+            .is_some_and(crate::models::sophon_realtime::speech::is_talker_arch)
+        {
             return Ok(Arc::new(Backend::TagSpeech(speech_output::build(
                 options, source,
             )?)));
@@ -1385,7 +1398,7 @@ fn build_backend(
         && crate::format::ggufrs::open_model_source(&options.model, ComponentRole::Llm)
             .ok()
             .is_some_and(|source| {
-                crate::app::arch_of(source.as_ref()) == crate::models::sophon_realtime::ARCH
+                crate::models::sophon_realtime::matches_thinker_arch(source.as_ref())
             });
     if options.audio.is_some() && !audio_chat {
         if is_hy_simulmt_gguf(&options.model) {
@@ -1444,7 +1457,7 @@ fn build_backend(
     }
     let (text, wevisone) = build_text(options)?;
     if options.tts_model.is_some() {
-        if !crate::models::sophon_realtime::is_thinker(text.source.as_ref()) {
+        if text.media.is_none() {
             return Err(
                 "--tts-model requires a Sophon realtime thinker model with --tts-mmproj".into(),
             );
@@ -1789,10 +1802,6 @@ fn build_text(options: &CliOptions) -> Result<(TextBackend, Option<WeVisOneExtra
     let raw_source: Arc<dyn TensorSource> =
         Arc::from(open_or_exit(&options.model, ComponentRole::Llm));
     let raw_source = crate::models::sophon_realtime::decoder_source(raw_source)?;
-    let sophon = crate::models::sophon_realtime::is_thinker(raw_source.as_ref());
-    if options.audio_mmproj.is_some() && !sophon {
-        return Err("--audio-mmproj requires a Sophon thinker".into());
-    }
     let model_path: std::path::PathBuf = options.model.clone();
     // Snapshot the few metadata fields we need before moving `raw_source`
     // into the (optional) Phi3Source wrapper. Reading them through `&raw_source`
@@ -1874,15 +1883,8 @@ fn build_text(options: &CliOptions) -> Result<(TextBackend, Option<WeVisOneExtra
         .audio_mmproj
         .as_deref()
         .map(|path| Arc::from(open_or_exit(path, ComponentRole::Mmproj)));
-    if sophon {
-        if let Some(vision) = &mmproj {
-            if crate::models::sophon_realtime::is_audio_component(vision.as_ref()) {
-                crate::models::sophon_realtime::audio::AudioEncoder::from_source(vision.as_ref())?;
-            } else {
-                crate::models::sophon_realtime::validate_vision(vision.as_ref())?;
-            }
-        }
-    }
+    let media =
+        MediaCapabilities::load(source.as_ref(), mmproj.as_deref(), audio_mmproj.as_deref())?;
     if arch == "mage_vl" {
         if let Some(vision) = &mmp {
             crate::models::mage_vl::validate_components(source.as_ref(), vision.as_ref())?;
@@ -1926,30 +1928,33 @@ fn build_text(options: &CliOptions) -> Result<(TextBackend, Option<WeVisOneExtra
     .with_audio_mmproj(audio_mmproj);
     // A requested draft that the runtime cannot build is a startup error.
     let ngram_requested = options.effective_ngram_draft() > 0;
-    let (runtime, context_length) =
-        match crate::app::text::build_text_runtime(&arch, runtime_options) {
-            Ok(runtime) => {
-                let context = runtime.context_length();
-                (Some(std::sync::Mutex::new(runtime)), context)
-            }
-            Err(error)
-                if options.compute_policy() == crate::compute::ComputePolicy::Vulkan
-                    || matches!(
-                        arch.as_str(),
-                        crate::models::sensenova_loop::ARCH | "aion_instruct"
-                    )
-                    || crate::models::inkling2::is_arch(&arch)
-                    || dspark_path.is_some()
-                    || ngram_requested
-                    || options.audio_mmproj.is_some() =>
-            {
-                return Err(error)
-            }
-            Err(error) => {
-                log::info!("text runtime unavailable: {error}");
-                (None, 0)
-            }
-        };
+    let (runtime, context_length) = match crate::app::text::runtime::build_text_runtime_with_media(
+        &arch,
+        runtime_options,
+        media,
+    ) {
+        Ok(runtime) => {
+            let context = runtime.context_length();
+            (Some(std::sync::Mutex::new(runtime)), context)
+        }
+        Err(error)
+            if options.compute_policy() == crate::compute::ComputePolicy::Vulkan
+                || matches!(
+                    arch.as_str(),
+                    crate::models::sensenova_loop::ARCH | "aion_instruct"
+                )
+                || crate::models::inkling2::is_arch(&arch)
+                || dspark_path.is_some()
+                || ngram_requested
+                || options.audio_mmproj.is_some() =>
+        {
+            return Err(error)
+        }
+        Err(error) => {
+            log::info!("text runtime unavailable: {error}");
+            (None, 0)
+        }
+    };
     // Built once: the `Options` and the compiled template below must always
     // agree, and constructing both from separate literals is how a new flag
     // would end up on one and not the other.
@@ -1966,7 +1971,7 @@ fn build_text(options: &CliOptions) -> Result<(TextBackend, Option<WeVisOneExtra
     // `mage_vl` is here for the same reason: no hand-written renderer matches.
     let chat_template = std::sync::Arc::new(crate::prompt::jinja::Options {
         jinja: options.jinja
-            || sophon
+            || media.is_some()
             || matches!(arch.as_str(), "mage_vl" | "aion_instruct" | "hy_v3")
             || crate::models::inkling2::is_arch(&arch),
         file: options.chat_template_file.clone(),
@@ -2019,6 +2024,7 @@ fn build_text(options: &CliOptions) -> Result<(TextBackend, Option<WeVisOneExtra
         prefill_batch_size,
         context_length,
         runtime,
+        media,
         source,
         model_path: Some(model_path),
         mmproj,
@@ -2519,25 +2525,11 @@ pub fn run_server() {
         ),
         Backend::Decision(_) => router.merge(decision::routes()),
     };
-    if let Some(text) = state
-        .model
-        .text_backend()
-        .filter(|text| crate::models::sophon_realtime::is_thinker(text.source.as_ref()))
-    {
-        use crate::models::sophon_realtime;
-        if options.audio_mmproj.is_some()
-            || text
-                .mmproj
-                .as_deref()
-                .is_some_and(sophon_realtime::is_audio_component)
-        {
+    if let Some(media) = state.model.text_backend().and_then(|text| text.media) {
+        if media.audio {
             router = router.merge(api::audio_routes());
         }
-        if text
-            .mmproj
-            .as_deref()
-            .is_some_and(|source| sophon_realtime::validate_vision(source).is_ok())
-        {
+        if media.video {
             router = router.merge(api::video_routes());
         }
     }

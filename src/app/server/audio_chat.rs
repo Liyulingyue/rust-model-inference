@@ -262,11 +262,9 @@ fn decode_video(
     let Some(video) = video else {
         return Ok(None);
     };
-    let projector = text
-        .mmproj
-        .as_deref()
-        .ok_or("video input requires --mmproj with the vision component")?;
-    crate::models::sophon_realtime::validate_vision(projector)?;
+    if !text.media.is_some_and(|media| media.video) {
+        return Err("video input requires --mmproj with the vision component".into());
+    }
     let bytes = upload_bytes(video, "video")?;
     crate::app::media::video::decode_upload(&bytes)
         .map(Arc::new)

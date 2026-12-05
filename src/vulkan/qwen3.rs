@@ -205,6 +205,10 @@ fn dense_shape(model: &Qwen3Model, kv_format: KvFormat) -> DenseShape {
             KvFormat::F16 => AttentionMode::PreparedF16,
             KvFormat::F32 => AttentionMode::F32Kv,
         },
+        compensated_rms_norm: matches!(
+            model.source.metadata("qwen3vl.compensated_rms_norm"),
+            Some(crate::MetaValue::Bool(true))
+        ),
     }
 }
 fn dense_weights(model: &Qwen3Model) -> Result<DenseWeights<'_>, VulkanError> {

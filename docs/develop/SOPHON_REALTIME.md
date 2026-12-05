@@ -89,13 +89,13 @@ Sophon 默认启用其固定 Jinja 模板。文本、图像、音频和视频 CL
 
 RADV 36206 的 Q4_0 thinker/audio 加 F32 视觉组件和 F16 KV，通过 CPU、Auto 和严格 Vulkan 上的组合输入 CLI、HTTP 批量、SSE、单项及分组 JEV。独立参考的 93 个 prompt ID 和三步 greedy ID 全部一致，最差 logits rRMSE 为 `1.151e-3`，门槛为 `0.03`。[组合输入验证](../../tools/oracle/sophon_realtime/validation.md#2026-12-01-radv-image-and-audio-in-one-thinker-request)
 
-同一图像和录音配合 Q8_0 Talker 及 code2wav，可通过 `--tts-model`、`--tts-mmproj` 和 `--out` 输出语音。三种计算策略的 CLI 和 HTTP 批量、SSE 都回答 `red`，输出 12,480 个 24 kHz 采样点。设备相对 CPU 的最大波形 rRMSE 为 `3.23e-5`，门槛为 `0.01`。[语音输出记录](https://github.com/gouzil/rust-model-inference/blob/1b5e1cb6b1f185e888f20aa61ee245ce568e5510/tools/oracle/sophon_realtime/entrypoint-results.json)
+同一图像和录音配合 Q8_0 Talker 及 code2wav，可通过 `--tts-model`、`--tts-mmproj` 和 `--out` 输出语音。三种计算策略的 CLI 和 HTTP 批量、SSE 都回答 `red`，输出 12,480 个 24 kHz 采样点。设备相对 CPU 的最大波形 rRMSE 为 `3.23e-5`，门槛为 `0.01`。[语音输出记录](../../tools/oracle/sophon_realtime/validation.md#coverage-matrix)
 
 M3 Max 的 Q4_0 Thinker 和音频组件配 F32 视觉组件与 F32 KV，在 CPU 和 Auto 上均通过图像与音频联合输入的独立对齐。99 个 prompt ID、两步 greedy ID 完全一致，logits 最大 rRMSE 为 `1.59e-5`。两种策略的 CLI、HTTP 批量和 SSE 均返回 `red` 和 token `1151`，单项和分组 JEV 的 CLI/HTTP 概率分别一致。这次默认 Auto 回放把音频投影交给 Vulkan，Thinker 使用 CPU。 [F32 KV 联合输入验证](../../tools/oracle/sophon_realtime/validation.md#2026-12-02-q4_0-image-and-audio-with-f32-kv)
 
 Grouped JEV 的 `描述:分值` 语法要求分值有限；CLI 与 HTTP 都在推理前拒绝 NaN、正负无穷和溢出值。音频单模式协议继续使用 `/v1/jev/audio`。
 
-替换机 31344 的 Q6_K thinker + F32 audio、CPU/F32 KV 实测通过单模式、block_choice 和默认 multi_select 的 CLI/HTTP 对照，三项概率最大差均为 0；七类无效请求返回 400。输入为 250ms 合成音，仅证明入口协议和概率一致性，不代表语音理解质量、全 Q6 组件或 GPU 数值验收。具体二进制与输入身份见 [入口记录](https://github.com/gouzil/rust-model-inference/blob/1b5e1cb6b1f185e888f20aa61ee245ce568e5510/tools/oracle/sophon_realtime/entrypoint-results.json)。
+替换机 31344 的 Q6_K thinker + F32 audio、CPU/F32 KV 实测通过单模式、block_choice 和默认 multi_select 的 CLI/HTTP 对照，三项概率最大差均为 0；七类无效请求返回 400。输入为 250ms 合成音，仅证明入口协议和概率一致性，不代表语音理解质量、全 Q6 组件或 GPU 数值验收。具体二进制与输入身份见 [入口记录](../../tools/oracle/sophon_realtime/validation.md#coverage-matrix)。
 
 ## 实时语音 WebSocket
 
@@ -137,7 +137,7 @@ Thinker 的文本前缀送入可续写的 Talker。服务通过 `response.output
 
 Tokenizer、shape、控制 token、版本和 stream ordering 精确检查。F32/SIMD/F16/BF16/量化以事先固定的 rRMSE、cosine、max_abs 等指标比较，不要求有损路径逐位相同。原始 FP8 激活损失、导出精度损失和同文件实现误差分别报告。
 
-早期 CPU/F32-KV 对照中，F32/F16/BF16 通过，六档块量化结果超出原数值门槛。31664 上使用当前 F32 激活路径复测 Q4_K，15 个 prompt token 和 8 步 greedy ID 全部一致，logits 最大相对 RMSE 为 `3.14e-6`，门槛为 `0.03`。CPU 与 Auto 回退的文本 CLI、HTTP 批量/SSE 和两种 JEV 均通过，两种策略的 JEV 概率一致。匹配 Q4_K 音频组件的 F32 KV 转写、批量/SSE 和两种音频 JEV 在 CPU 与 Auto 上均通过。Auto 的音频投影使用 Vulkan，Thinker 使用 CPU。两种策略的音频 JEV 概率差超过历史门槛，选项一致。31344 的历史 Q6_K 对照有 7/8 行超差，最大 rRMSE `0.1524552110`、最低 cosine `0.9883425540`，同文件 greedy 8/8 一致。33367 的最后一项 Q6 对照结果仍未取回。 [逐项记录](https://github.com/gouzil/rust-model-inference/blob/1b5e1cb6b1f185e888f20aa61ee245ce568e5510/tools/oracle/sophon_realtime/thinker-results.json)
+早期 CPU/F32-KV 对照中，F32/F16/BF16 通过，六档块量化结果超出原数值门槛。31664 上使用当前 F32 激活路径复测 Q4_K，15 个 prompt token 和 8 步 greedy ID 全部一致，logits 最大相对 RMSE 为 `3.14e-6`，门槛为 `0.03`。CPU 与 Auto 回退的文本 CLI、HTTP 批量/SSE 和两种 JEV 均通过，两种策略的 JEV 概率一致。匹配 Q4_K 音频组件的 F32 KV 转写、批量/SSE 和两种音频 JEV 在 CPU 与 Auto 上均通过。Auto 的音频投影使用 Vulkan，Thinker 使用 CPU。两种策略的音频 JEV 概率差超过历史门槛，选项一致。31344 的历史 Q6_K 对照有 7/8 行超差，最大 rRMSE `0.1524552110`、最低 cosine `0.9883425540`，同文件 greedy 8/8 一致。33367 的最后一项 Q6 对照结果仍未取回。 [逐项记录](../../tools/oracle/sophon_realtime/validation.md#numerical-evidence)
 
 CPU 走仓库线程池与 SIMD/量化算子。Auto 复用现有分发，须按真实 backend/submission 证据判断；回退 CPU 不代表 GPU 通过。Sophon 的 Qwen3-VL 常驻解码器支持 interleaved M-RoPE、DeepStack 和 F16/F32 KV。设备需支持相应权重格式。M3 Max 的 Q4_0、Q4_1、Q4_K、Q5_K、Q6_K 和 Q8_0 在严格 Vulkan/F32 KV 下通过文本 CLI、HTTP 批量、SSE 和单项 JEV。 [F32 KV 设备验证](../../tools/oracle/sophon_realtime/validation.md#2026-12-03-resident-vulkan-with-f32-kv)早期 Q8_0 文本调试有 714 次设备提交且未过当时的数值门槛。后续 35709 实测的 F16 KV 短文本通过独立参考与设备入口检查。2026-11-19 已补音频 block attention/frontend、causal convolution 与 HiFT STFT/iSTFT 的模型局部混合 Vulkan 路径，取代先前的统一拒绝。布局、归一化、pointwise、采样仍在 CPU；Talker 投影在 GPU，带 bias 的 Qwen2 attention/RoPE/F32 KV 与输出 head 保留 CPU。严格设备错误返回，Auto 丢弃失败结果并重算 CPU。完整模型的设备数值失败仍保留。
 
@@ -147,7 +147,7 @@ Q8_0 thinker 配 F16 KV 的 CPU 文本、图像及单/分组 JEV 已跑通，CLI
 
 M3 Max 的匹配 Q4_0 audio 和 thinker（F16 KV）通过 CPU、默认 Auto 和严格 Vulkan 的 CLI 音频理解、HTTP 批量与 SSE、单项与分组 JEV。两行 logits 的最大 rRMSE 为 `3.29616e-4`（门槛 `0.03`），生成与停止 token 一致。默认 Auto 执行 Vulkan 音频投影和 CPU thinker。音频 JEV 在每种策略内的 CLI/HTTP 概率差为零，策略间的最大概率差 `1.84507e-6` 高于历史门槛 `1e-7`，选项保持一致。 [音频对齐记录](../../tools/oracle/sophon_realtime/validation.md#2026-12-01-same-gguf-q4_0-audio-to-thinker-reference)
 
-新 lossless F32 vision 已用官方 Transformers 4.57.6 `Qwen3VLVisionModel`、相同导出权重、CPU 四线程独立验证，不加载 thinker。固定 32×32 红图按源配置放大到 256×256，得到 64 行、每行 5120 维；1152 宽、27 层视觉塔的 input、27 个 block、三层 DeepStack（8/16/24）及最终投影共 **32/32 通过**，最差 rRMSE `1.26997018e-5`、最低 cosine `0.9999999999195905`，无首分叉；原门槛仍为 `0.001 / 0.999999`。历史默认资产的投影与三层 DeepStack 位哈希也在改动前后完全一致。证据见 [vision-results.json](https://github.com/gouzil/rust-model-inference/blob/1b5e1cb6b1f185e888f20aa61ee245ce568e5510/tools/oracle/sophon_realtime/vision-results.json)；其他模型的真实 vision 资产缺失，未声称其真实回归通过。新 lossless 图像组件已配合 Q8_0 thinker/F16 KV，在最新构建通过 CLI/HTTP 的 9 项检查：图像 chat、单/分组 JEV、batch/SSE 与上下文预检；两项 CLI/HTTP 概率差均为 0。M3 Max 严格 Vulkan 后续通过 32 个视觉检查点，Q8_0 Thinker 的单图 CLI/HTTP 均返回相同文本，单项和两种分组 JEV 的对应概率一致。 [Vulkan 单图对照](../../tools/oracle/sophon_realtime/validation.md#2026-12-03-q8_0-still-image-alignment-and-http-usage)
+新 lossless F32 vision 已用官方 Transformers 4.57.6 `Qwen3VLVisionModel`、相同导出权重、CPU 四线程独立验证，不加载 thinker。固定 32×32 红图按源配置放大到 256×256，得到 64 行、每行 5120 维；1152 宽、27 层视觉塔的 input、27 个 block、三层 DeepStack（8/16/24）及最终投影共 **32/32 通过**，最差 rRMSE `1.26997018e-5`、最低 cosine `0.9999999999195905`，无首分叉；原门槛仍为 `0.001 / 0.999999`。历史默认资产的投影与三层 DeepStack 位哈希也在改动前后完全一致。证据见 [vision-results.json](../../tools/oracle/sophon_realtime/validation.md#2026-12-03-q8_0-still-image-alignment-and-http-usage)；其他模型的真实 vision 资产缺失，未声称其真实回归通过。新 lossless 图像组件已配合 Q8_0 thinker/F16 KV，在最新构建通过 CLI/HTTP 的 9 项检查：图像 chat、单/分组 JEV、batch/SSE 与上下文预检；两项 CLI/HTTP 概率差均为 0。M3 Max 严格 Vulkan 后续通过 32 个视觉检查点，Q8_0 Thinker 的单图 CLI/HTTP 均返回相同文本，单项和两种分组 JEV 的对应概率一致。 [Vulkan 单图对照](../../tools/oracle/sophon_realtime/validation.md#2026-12-03-q8_0-still-image-alignment-and-http-usage)
 
 M3 Max 上，匹配 Q8_0 Thinker 和音频组件、F16 KV 的固定图音样例通过 CPU、Auto 和严格 Vulkan 的独立参考。99 个输入 token、输出 token 及 EOS 一致，三种策略的 CLI、HTTP 批量和 SSE 均返回 `red`。Auto 的音频投影使用 Vulkan，Thinker 使用 CPU。两种 JEV 在每种策略内的 CLI/HTTP 概率一致。分组 JEV 相对 CPU 的最大概率差为 `1.19e-7`，略高于历史 `1e-7` 门槛，选项一致。 [图音联合对照](../../tools/oracle/sophon_realtime/validation.md#2026-12-03-q8_0-image-and-audio-with-f16-kv)
 
@@ -156,13 +156,13 @@ M3 Max 上，匹配 Q8_0 Thinker 和音频组件、F16 KV 的固定图音样例�
 
 ## 2026-11-19 Vulkan 补充
 
-M3 Max / 64 GiB / MoltenVK，`release-fast`、四线程。当前分支已合入主线 `28788d19a`。九种导出精度 × CPU/Auto/Vulkan × audio、Talker、Flow/HiFT，共 **81 个组件组合实际执行**，29 个通过：F32/F16/BF16 的 27 个组合全部通过，另外 Q4_K Talker 的 CPU/严格 Vulkan 两项通过，其 Auto 仍失败。浮点/量化按原容差，Tokenizer/control IDs 精确比较。[vulkan-results.json](https://github.com/gouzil/rust-model-inference/blob/1b5e1cb6b1f185e888f20aa61ee245ce568e5510/tools/oracle/sophon_realtime/vulkan-results.json) 记录首个失败、误差、实际设备调用与各构建 SHA256。
+M3 Max / 64 GiB / MoltenVK，`release-fast`、四线程。当前分支已合入主线 `28788d19a`。九种导出精度 × CPU/Auto/Vulkan × audio、Talker、Flow/HiFT，共 **81 个组件组合实际执行**，29 个通过：F32/F16/BF16 的 27 个组合全部通过，另外 Q4_K Talker 的 CPU/严格 Vulkan 两项通过，其 Auto 仍失败。浮点/量化按原容差，Tokenizer/control IDs 精确比较。[vulkan-results.json](../../tools/oracle/sophon_realtime/validation.md#2026-11-19-m3-max-vulkan-implementation-and-self-review) 记录首个失败、误差、实际设备调用与各构建 SHA256。
 
 F16 Flow 显式保留 F32 激活/累加，修复了先前最后一步 velocity rRMSE `0.001005 > 0.001` 的失败；现有 Oracle 使用对应的 `--activation f32`，没有放宽门槛。其他模型默认 F16 prepared 行为保留。
 
 2026-11-20 在 M3 Max / MoltenVK 上复测连接后的完整语音链路。F32、F16、BF16 严格 Vulkan 的非流式波形 rRMSE 分别为 `4.6249149e-5`、`4.8784055e-5`、`5.6769100e-3`，均通过 `0.01 / 0.9999 / 0.01` 门槛。CLI、HTTP WAV/PCM 和 SSE 均通过功能检查。27 个 F32/F16/BF16 组件组合与 54 个优化后 Vulkan/Auto 回放都有独立记录。EPYC / RADV 复测按构建记录在 [验证记录](../../tools/oracle/sophon_realtime/validation.md#2026-11-30-epyc--radv-cross-validation)。
 
-2026-11-30 的 Flow 改用现有块量化权重和 F32 激活投影。M3 Max 上九档权重各跑 CPU、Auto、严格 Vulkan，共 27 个短组件组合通过，即每组 15 个检查点。Flow 最差 rRMSE 为 `5.66952e-4`，原门槛为 `0.001`。每次 Auto 和严格 Vulkan 组件执行记录 639 次设备投影。[精度、后端和耗时记录](https://github.com/gouzil/rust-model-inference/blob/1b5e1cb6b1f185e888f20aa61ee245ce568e5510/tools/oracle/sophon_realtime/flow-activation-results.json)
+2026-11-30 的 Flow 改用现有块量化权重和 F32 激活投影。M3 Max 上九档权重各跑 CPU、Auto、严格 Vulkan，共 27 个短组件组合通过，即每组 15 个检查点。Flow 最差 rRMSE 为 `5.66952e-4`，原门槛为 `0.001`。每次 Auto 和严格 Vulkan 组件执行记录 639 次设备投影。[精度、后端和耗时记录](../../tools/oracle/sophon_realtime/validation.md#2026-12-01-packed-vulkan-flow-projections)
 
 共享 `rms_norm.comp` 的补偿除法影响所有使用该 F32 shader 的设备模型。F16 的 F32 激活模式由组件显式启用，Qwen3 session 通过显式构造器启用投影 offload。缺少 shaderFloat64 的设备跳过 PiVo 的可选 FP64 pipeline，并在 PiVo 请求时返回能力错误。完整测试的历史失败、共享模型回归和同机组件性能见 [验证记录](../../tools/oracle/sophon_realtime/validation.md)。
 
@@ -180,7 +180,7 @@ RADV 36206 复测通过 F32 和 Q8_0 短语音的 CLI、HTTP WAV、PCM、SSE 与
 
 RADV 36206 上，Q4_0 和 Q8_0 音频配同档 Thinker 和 F16 KV，通过三种策略的独立 logits 对齐、CLI、HTTP 批量和 SSE。Q8_0 音频保留首层 `fc2.weight` 的源 BF16，导出后最差张量抽样 rRMSE 为 `0.00974449`，低于 `0.01`。两档单项、分组 JEV 的选项均一致，各策略内的 CLI/HTTP 概率差为零。CPU 与设备策略的最大概率差为 `1.192e-6`，高于原 `1e-7` 比较门槛。[音频对齐与入口验证](../../tools/oracle/sophon_realtime/validation.md#2026-12-01-radv-audio-understanding-with-matching-thinker-weights)
 
-音频编码器和 projector 的 F16 与打包投影保留 F32 激活。在同一短音频输入上，九档 GGUF 各跑 CPU、Auto 和严格 Vulkan，共 27 组通过 mel、encoder 和 projector 的原数值门槛。Auto 和严格 Vulkan 每组执行 246 次设备投影。[音频验证](https://github.com/gouzil/rust-model-inference/blob/1b5e1cb6b1f185e888f20aa61ee245ce568e5510/tools/oracle/sophon_realtime/audio-results.json)
+音频编码器和 projector 的 F16 与打包投影保留 F32 激活。在同一短音频输入上，九档 GGUF 各跑 CPU、Auto 和严格 Vulkan，共 27 组通过 mel、encoder 和 projector 的原数值门槛。Auto 和严格 Vulkan 每组执行 246 次设备投影。[音频验证](../../tools/oracle/sophon_realtime/validation.md#2026-12-01-audio-encoder-and-projector-activations)
 
 Q4_0 thinker 配 F16 KV 和 lossless F32 视觉组件的图像聊天已通过 CPU、Auto 和严格 Vulkan 验证。CLI、HTTP 非流式和 SSE 输出一致，各策略内的单项与分组 JEV 概率也一致。CPU 下两条入口的 82 个 prompt token ID 与 Transformers 参考完全一致。[图像入口验证](../../tools/oracle/sophon_realtime/validation.md#2026-12-01-image-chat-template-and-http-preflight)
 

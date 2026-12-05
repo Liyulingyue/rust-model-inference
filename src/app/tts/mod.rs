@@ -169,10 +169,7 @@ fn tts_frontend<'a>(
     codec_arch: &str,
     is_dots_mmproj: bool,
 ) -> Result<TtsFrontend<'a>, String> {
-    if model_arch == "sophon_realtime_talker" || codec_arch == "sophon_realtime_code2wav" {
-        if model_arch != "sophon_realtime_talker" || codec_arch != "sophon_realtime_code2wav" {
-            return Err("tag speech requires a matching talker and code2wav --mmproj".into());
-        }
+    if crate::models::sophon_realtime::speech::matches_tag_speech_pair(model_arch, codec_arch)? {
         validate_tag_speech_options(options)?;
         return Ok(TtsFrontend::TagSpeech);
     }

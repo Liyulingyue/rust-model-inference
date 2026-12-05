@@ -1854,8 +1854,8 @@ fn supports_camera(state: &AppState) -> bool {
     state
         .model
         .text_backend()
-        .and_then(|text| text.mmproj.as_deref())
-        .is_some_and(|source| crate::models::sophon_realtime::validate_vision(source).is_ok())
+        .and_then(|text| text.media)
+        .is_some_and(|media| media.video)
 }
 
 #[cfg(test)]
@@ -1924,6 +1924,10 @@ mod tests {
                 prefill_batch_size: 1,
                 context_length: 256,
                 runtime: None,
+                media: Some(crate::models::sophon_realtime::MediaCapabilities {
+                    audio: false,
+                    video: true,
+                }),
                 source: source.clone(),
                 model_path: None,
                 mmproj: Some(source),

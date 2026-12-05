@@ -153,16 +153,14 @@ pub(crate) struct TalkerSession<'a> {
     pending: Vec<Feed>,
 }
 
+pub(super) const ARCH: &str = "sophon_realtime_talker";
+
 impl Talker {
     pub fn from_source(
         source: Arc<dyn TensorSource>,
         pool: Arc<ComputePool>,
     ) -> Result<Self, String> {
-        super::require_string(
-            source.as_ref(),
-            "general.architecture",
-            "sophon_realtime_talker",
-        )?;
+        super::require_string(source.as_ref(), "general.architecture", ARCH)?;
         super::require_string(source.as_ref(), "sophon_realtime.component", "talker")?;
         super::require_string(
             source.as_ref(),

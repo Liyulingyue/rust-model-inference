@@ -34,6 +34,7 @@ pub(crate) struct DenseShape {
     pub n_deepstack_layers: usize,
     pub approximate_silu_multiline: bool,
     pub attention_mode: AttentionMode,
+    pub compensated_rms_norm: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -950,6 +951,9 @@ impl DenseVulkanSession {
             .ok_or(VulkanError::OutOfMemory)?;
         let mut ops =
             Qwen3Ops::new_with_precision(context, layout, descriptor_capacity, precision)?;
+        if config.compensated_rms_norm {
+            ops.enable_compensated_rms_norm()?;
+        }
         let mut buffers = UploadedBuffers::new(context);
         let mut layers = Vec::with_capacity(config.n_layer);
         let bind = |ops: &mut Qwen3Ops<'_>, buffers: &[GpuBuffer], kinds: &[GGMLType]| {
@@ -1403,6 +1407,7 @@ fn weight_only_dense_batches_layer_submissions() {
         n_deepstack_layers: 0,
         approximate_silu_multiline: true,
         attention_mode: super::ops::AttentionMode::PreparedF16,
+        compensated_rms_norm: false,
     };
     let norm = [1.0; WIDTH];
     let values = [1.0_f32 / 64.0; WIDTH * WIDTH];

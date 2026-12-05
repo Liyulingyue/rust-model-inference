@@ -39,6 +39,7 @@ shader_names=(
     f32_matmul
     mlx_affine_matmul
     rms_norm
+    rms_norm_compensated
     rms_norm_exact
     qk_norm_rope
     qk_norm_rope_interleaved
