@@ -9,8 +9,8 @@ import unittest
 from PIL import Image
 
 
-class CheckpointShapeTest(unittest.TestCase):
-    def test_rejects_transposed_checkpoint_even_when_length_matches(self):
+class CheckpointTest(unittest.TestCase):
+    def test_requires_correct_checkpoint_shapes_for_every_tile(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             png = root / "oracle.png"
@@ -34,3 +34,11 @@ class CheckpointShapeTest(unittest.TestCase):
             mismatch = subprocess.run(cmd, capture_output=True, text=True)
             self.assertEqual(mismatch.returncode, 1)
             self.assertIn("dit.prediction.0 expected shape [16, 128, 128]", mismatch.stderr)
+
+            records[2]["shape"] = [16, 128, 128]
+            trace.write_text("".join(json.dumps(record) + "\n" for record in records))
+            Image.new("RGB", (1028, 452)).save(png)
+            cmd[-1] = "4"
+            missing = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertEqual(missing.returncode, 1)
+            self.assertIn("compared 1 of 2 tiles", missing.stderr)

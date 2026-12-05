@@ -33,9 +33,12 @@ def metrics(actual, expected):
     return peak, rmse, rmse / max(1e-12, rms)
 
 
-def overlap_pixels(length):
+def tile_starts(length):
     end = max(0, length - 1024)
-    positions = list(range(0, end, 768)) + [end]
+    return list(range(0, end, 768)) + [end]
+
+
+def overlap_pixels(length, positions):
     overlap = np.zeros(length, dtype=bool)
     for first, second in zip(positions, positions[1:]):
         overlap[second:first + 1024] = True
@@ -60,7 +63,9 @@ def main():
     if oracle.shape != png.shape:
         raise SystemExit(f"PNG dimensions differ {oracle.shape} != {png.shape}")
     result = {"pixels": pixel_metrics(png, oracle)}
-    overlap = overlap_pixels(png.shape[0])[:, None] | overlap_pixels(png.shape[1])[None, :]
+    height, width = png.shape[:2]
+    rows, columns = tile_starts(height), tile_starts(width)
+    overlap = overlap_pixels(height, rows)[:, None] | overlap_pixels(width, columns)[None, :]
     if overlap.any():
         result["overlap_pixels"] = pixel_metrics(png[overlap], oracle[overlap])
     failed = any(m["psnr_db"] is not None and m["psnr_db"] < PSNR_LIMIT for m in result.values())
@@ -95,11 +100,13 @@ def main():
         missing = (set(RELATIVE_LIMITS) | {"tile"}) - {k.rsplit(".", 1)[0] for k in traces}
         if missing:
             raise SystemExit(f"Missing required stage comparisons {sorted(missing)}")
+        tile_count = len(rows) * len(columns)
         for name in (*RELATIVE_LIMITS, "tile"):
             expected_count = len(list(args.oracle.glob(f"{name}.*.f32")))
             actual_count = sum(key.rsplit(".", 1)[0] == name for key in traces)
-            if not expected_count or expected_count != actual_count or indices[name] != actual_count:
-                raise SystemExit(f"{name}: compared {actual_count} checkpoints, expected {expected_count}")
+            if (actual_count, expected_count, indices[name]) != (tile_count,) * 3:
+                raise SystemExit(f"{name}: compared {actual_count} of {tile_count} tiles "
+                                 f"with {expected_count} reference and {indices[name]} native checkpoints")
         result["stages"] = traces
     print(json.dumps(result, indent=2))
     if failed:

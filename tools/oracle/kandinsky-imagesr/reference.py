@@ -108,6 +108,8 @@ def main():
     records = defaultdict(int)
 
     def dump(name, value):
+        if render_index != 0:
+            return
         index = records[name]
         records[name] += 1
         path = args.out / f"{name}.{index}.f32"
@@ -149,14 +151,15 @@ def main():
         )
 
     timings = []
-    for _ in range(args.repeat):
+    for render_index in range(args.repeat):
         start = time.perf_counter()
         with torch.no_grad():
             result = pipe(str(source), upscale_factor=args.scale).images[0]
             if synchronize:
                 synchronize()
         timings.append(time.perf_counter() - start)
-    result.save(args.out / "oracle.png")
+        if render_index == 0:
+            result.save(args.out / "oracle.png")
     (args.out / "oracle.json").write_text(json.dumps({
         "torch": torch.__version__,
         "device": torch.cuda.get_device_name() if args.device == "cuda" else args.device,

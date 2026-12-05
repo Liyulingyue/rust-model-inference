@@ -23,7 +23,7 @@ Install the reference wheel and Diffusers in a local virtual environment with Py
 
 For MPS and CPU, the verifier adapts the pinned transformer’s CUDA guard to the selected device and enters BF16 autocast for the transformer call. This runs the published weights and operators on the selected PyTorch backend. The VAE follows the pipeline’s device-specific behavior.
 
-Use fresh output directories for each fixture and weight format so the checkpoint count reflects that render.
+Use fresh output directories for each fixture and weight format. When timing repeated renders with `--repeat`, the reference saves the first render's PNG and checkpoints. The verifier requires every mandatory checkpoint for each output tile.
 
 ```sh
 tool=tools/oracle/kandinsky-imagesr
