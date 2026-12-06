@@ -391,7 +391,10 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       加载期转一次并复用。详见
       [TODO-065](#todo-065-vela3-的-f32-权重路径每次投影都整份拷贝)。
 - [x] **x86 上跑全量 lib 测试套件有 13 个失败（origin/main 上同样失败）** —
-      2026-12-05 结案：**13 个全部清掉**，另外记下一条新问题（见下条）。
+      2026-12-05 结案：**12 个已修**；第 13 个
+      （`models::qwen35::trunk::tests::later_gpu_failure_...`）不属于这一类——它在模块内
+      单独跑通过、在全量套件里失败，是下面「GPU 测试共享 VulkanContext」那条的症状，
+      已挪到那里跟踪。
       起点是 SIGILL：三个 AVX-512 测试模块（`ops/kernel/{bf16,f16,f32}/avx512.rs`，共
       12 个测试）**无条件**调用 `#[target_feature(enable = "avx512f", ...)]` 的内核；
       本机（Core Ultra 5 125H，Meteor Lake）没有 AVX-512，第一条 zmm 指令即 SIGILL，
