@@ -383,7 +383,7 @@ PR / commit：
 **2026-12-01 更正**：Q5_K 的 kernel parity 现在是**逐位**的（不只是容差），而且
 不再按架构分叉 —— CPU 侧的 AVX2 与 NEON 内核实现同一套「规范顺序」
 （`src/ops/quant/kquant_i32_first.rs`），Vulkan shader 收敛成**一份**、与本机
-CPU 逐位一致。详见 [TODO-080](TODO.md#todo-080-aarch64-的-q4_k-有两套互不相同的实现gpu-落在中间)。
+CPU 逐位一致。详见 `src/ops/quant/kquant_i32_first.rs` 与 git history 里的 Q4_K 记录。
 
 详见 [`VULKAN.md`](VULKAN.md)（含设计取舍与历史硬件矩阵；2026-09 的
 `VULKAN_INFERENCE_{DESIGN,PLAN}.md` 已被其吸收并删除）。

@@ -42,3 +42,5 @@ target-fast/
 # IQ 类型点积 oracle 可执行文件：由 tools/oracle/iq_types/build.sh 从 pin 住的
 # llama.cpp 构建，不入库（仓库只保留源码、构建脚本与协议说明）。
 /tools/oracle/iq_types/iq_types_oracle
+
+/.tmp_review
