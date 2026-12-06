@@ -4,7 +4,6 @@ use super::{linear, vector, HIDDEN};
 use crate::ops::kernel::{QuantizedTensor, Weight};
 use crate::ops::nn::{layer_norm_rows, load_float_values, Linear};
 use crate::{ComputePool, GGMLType, TensorSource};
-use rayon::prelude::*;
 use std::path::Path;
 
 #[cfg(feature = "vulkan")]
@@ -162,11 +161,21 @@ impl<'a> Conv<'a> {
         }
         let out = (side + 2 * self.pad - self.k) / self.stride + 1;
         let width = self.cin * self.k * self.k;
-        let mut patches = vec![0.0; out * out * width];
-        patches
-            .par_chunks_mut(width)
-            .enumerate()
-            .for_each(|(row, patch)| {
+        let rows = out * out;
+        let mut patches = vec![0.0; rows * width];
+        // Row-partitioned patch extraction: every row writes a disjoint
+        // `width`-element slice and the per-element arithmetic is unchanged,
+        // so the output is bit-identical to the old rayon `par_chunks_mut`.
+        let patches_ptr = patches.as_mut_ptr();
+        pool.compute(move |ith, nth| {
+            let per_worker = rows.div_ceil(nth);
+            let start = (ith * per_worker).min(rows);
+            let end = (start + per_worker).min(rows);
+            for row in start..end {
+                // SAFETY: `start..end` partitions `0..rows` across the pool's
+                // workers, so no two workers alias one patch row.
+                let patch =
+                    unsafe { std::slice::from_raw_parts_mut(patches_ptr.add(row * width), width) };
                 for c in 0..self.cin {
                     for ky in 0..self.k {
                         for kx in 0..self.k {
@@ -179,7 +188,8 @@ impl<'a> Conv<'a> {
                         }
                     }
                 }
-            });
+            }
+        });
         Ok((
             self.linear.forward_verified(pool, &patches, out * out)?,
             out,
@@ -394,7 +404,7 @@ impl<'a> Vision<'a> {
                         }
                     }
                     let qkv = b.qkv.forward_verified(pool, &window, w * w)?;
-                    let attn = attention(&qkv, w * w, 12, Some((&b.rel_h, &b.rel_w, w)));
+                    let attn = attention(pool, &qkv, w * w, 12, Some((&b.rel_h, &b.rel_w, w)));
                     let values = b.proj.forward_verified(pool, &attn, w * w)?;
                     for y in 0..w {
                         for xx in 0..w {
@@ -447,7 +457,7 @@ impl<'a> Vision<'a> {
         for (i, b) in self.clip.iter().enumerate() {
             let norm = b.n1.forward(&x)?;
             let qkv = b.qkv.forward_verified(pool, &norm, clip_tokens)?;
-            let attn = attention(&qkv, clip_tokens, 16, None);
+            let attn = attention(pool, &qkv, clip_tokens, 16, None);
             let projected = b.proj.forward_verified(pool, &attn, clip_tokens)?;
             for (v, a) in x.iter_mut().zip(projected) {
                 *v += a;
@@ -562,6 +572,7 @@ fn resize_abs_pos_2x(values: &[f32], side: usize, channels: usize) -> Vec<f32> {
     out
 }
 fn attention(
+    pool: &ComputePool,
     qkv: &[f32],
     tokens: usize,
     heads: usize,
@@ -585,41 +596,54 @@ fn attention(
         (keys, values)
     });
     let mut out = vec![0.0; tokens * width];
-    out.par_chunks_mut(64).enumerate().for_each(|(i, output)| {
-        let row = i / heads;
-        let head = i % heads;
-        let qoff = row * width * 3 + head * 64;
-        let query = &qkv[qoff..qoff + 64];
-        let (mut rh, mut rw) = (Vec::new(), Vec::new());
-        if let Some((h, w, side)) = rel {
-            for k in 0..side {
-                let ih = (row / side + side - 1 - k) * 64;
-                let iw = (row % side + side - 1 - k) * 64;
-                rh.push(crate::ops::dot_f32(query, &h[ih..ih + 64], 64));
-                rw.push(crate::ops::dot_f32(query, &w[iw..iw + 64], 64));
+    // Head-partitioned attention: every `(row, head)` writes a disjoint
+    // 64-element output slice and the per-element arithmetic is unchanged,
+    // so the output is bit-identical to the old rayon `par_chunks_mut`.
+    let chunks = tokens * heads;
+    let out_ptr = out.as_mut_ptr();
+    pool.compute(|ith, nth| {
+        let per_worker = chunks.div_ceil(nth);
+        let start = (ith * per_worker).min(chunks);
+        let end = (start + per_worker).min(chunks);
+        for i in start..end {
+            // SAFETY: `start..end` partitions `0..chunks` across the pool's
+            // workers, so no two workers alias one 64-element output slice.
+            let output = unsafe { std::slice::from_raw_parts_mut(out_ptr.add(i * 64), 64) };
+            let row = i / heads;
+            let head = i % heads;
+            let qoff = row * width * 3 + head * 64;
+            let query = &qkv[qoff..qoff + 64];
+            let (mut rh, mut rw) = (Vec::new(), Vec::new());
+            if let Some((h, w, side)) = rel {
+                for k in 0..side {
+                    let ih = (row / side + side - 1 - k) * 64;
+                    let iw = (row % side + side - 1 - k) * 64;
+                    rh.push(crate::ops::dot_f32(query, &h[ih..ih + 64], 64));
+                    rw.push(crate::ops::dot_f32(query, &w[iw..iw + 64], 64));
+                }
             }
-        }
-        let (keys, key_base, key_stride) = match &packed {
-            Some((keys, _)) => (keys.as_slice(), head * tokens * 64, 64),
-            None => (qkv, width + head * 64, 3 * width),
-        };
-        let mut scores: Vec<_> = (0..tokens)
-            .map(|key| {
-                let koff = key_base + key * key_stride;
-                let score = crate::ops::dot_f32(query, &keys[koff..koff + 64], 64) * 0.125;
-                score + rel.map_or(0.0, |(_, _, side)| rh[key / side] + rw[key % side])
-            })
-            .collect();
-        crate::ops::softmax_inplace(&mut scores);
-        if let Some((_, values)) = &packed {
-            crate::ops::attention_value_reduce(
-                values, &scores, output, key_base, 64, 0, tokens, 64,
-            );
-        } else {
-            for (key, p) in scores.into_iter().enumerate() {
-                let voff = key * width * 3 + width * 2 + head * 64;
-                for d in 0..64 {
-                    output[d] += p * qkv[voff + d];
+            let (keys, key_base, key_stride) = match &packed {
+                Some((keys, _)) => (keys.as_slice(), head * tokens * 64, 64),
+                None => (qkv, width + head * 64, 3 * width),
+            };
+            let mut scores: Vec<_> = (0..tokens)
+                .map(|key| {
+                    let koff = key_base + key * key_stride;
+                    let score = crate::ops::dot_f32(query, &keys[koff..koff + 64], 64) * 0.125;
+                    score + rel.map_or(0.0, |(_, _, side)| rh[key / side] + rw[key % side])
+                })
+                .collect();
+            crate::ops::softmax_inplace(&mut scores);
+            if let Some((_, values)) = &packed {
+                crate::ops::attention_value_reduce(
+                    values, &scores, output, key_base, 64, 0, tokens, 64,
+                );
+            } else {
+                for (key, p) in scores.into_iter().enumerate() {
+                    let voff = key * width * 3 + width * 2 + head * 64;
+                    for d in 0..64 {
+                        output[d] += p * qkv[voff + d];
+                    }
                 }
             }
         }
@@ -721,9 +745,54 @@ mod tests {
         let mut rh = vec![0.0; 3 * 64];
         rh[64] = 2_f32.ln();
         let rw = vec![0.0; 3 * 64];
-        let out = attention(&qkv, 4, 1, Some((&rh, &rw, 2)));
+        let out = attention(&ComputePool::new(1), &qkv, 4, 1, Some((&rh, &rw, 2)));
         // Same-row keys receive twice the probability of the other row.
         assert!((out[0] - 13.0 / 6.0).abs() < 1e-6);
         assert!((out[128] - 17.0 / 6.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn visual_attention_is_bit_identical_across_pool_sizes() {
+        let mut qkv = vec![0.0; 4 * 384];
+        for (index, value) in qkv.iter_mut().enumerate() {
+            *value = ((index * 37 + 11) % 101) as f32 / 32.0 - 1.5;
+        }
+        let mut rh = vec![0.0; 3 * 64];
+        let mut rw = vec![0.0; 3 * 64];
+        for (index, value) in rh.iter_mut().enumerate() {
+            *value = ((index * 13 + 5) % 71) as f32 / 64.0;
+        }
+        for (index, value) in rw.iter_mut().enumerate() {
+            *value = ((index * 17 + 3) % 67) as f32 / 64.0;
+        }
+        let serial = attention(&ComputePool::new(1), &qkv, 4, 2, Some((&rh, &rw, 2)));
+        let parallel = attention(&ComputePool::new(4), &qkv, 4, 2, Some((&rh, &rw, 2)));
+        assert_eq!(serial.len(), parallel.len());
+        for (index, (a, b)) in serial.iter().zip(&parallel).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "element {index}: {a} != {b}");
+        }
+    }
+
+    #[test]
+    fn convolution_patch_fill_is_bit_identical_across_pool_sizes() {
+        let values = [1_f32, 2., 3., 4., 10., 20., 30., 40.];
+        let bytes: Vec<_> = values.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let weight =
+            Weight::from_quantized(QuantizedTensor::from_bytes(&bytes, GGMLType::F32, 8, 1));
+        let conv = Conv {
+            linear: Linear::from_weight(weight, Some(vec![0.5])).unwrap(),
+            cin: 2,
+            k: 2,
+            stride: 1,
+            pad: 1,
+        };
+        let input = [1., 5., 2., 6., 3., 7., 4., 8.];
+        let (serial, serial_side) = conv.forward(&ComputePool::new(1), &input, 2).unwrap();
+        let (parallel, parallel_side) = conv.forward(&ComputePool::new(4), &input, 2).unwrap();
+        assert_eq!(serial_side, parallel_side);
+        assert_eq!(serial.len(), parallel.len());
+        for (index, (a, b)) in serial.iter().zip(&parallel).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "element {index}: {a} != {b}");
+        }
     }
 }
