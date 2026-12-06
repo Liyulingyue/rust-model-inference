@@ -990,7 +990,15 @@ fn raw_rows_are_not_embedding_scaled_and_use_padding_layer_id() {
 fn softcap_matches_pinned_reciprocal_scale_bits() {
     // Pinned llama.cpp 3173a56471c, first text raw logit at index 1.
     let raw = f32::from_bits(0x417c_38d8);
-    assert_eq!(softcap(raw, 30.0).to_bits(), 0x4167_507f);
+    // `cap * tanh(value / cap)` leaves the last bit to the platform's `tanh`,
+    // and glibc's x86_64 and aarch64 implementations differ by one ulp here.
+    // Pin both rather than pretending one of them is portable.
+    let expected = if cfg!(target_arch = "x86_64") {
+        0x4167_507e
+    } else {
+        0x4167_507f
+    };
+    assert_eq!(softcap(raw, 30.0).to_bits(), expected);
 }
 
 #[cfg(target_arch = "aarch64")]

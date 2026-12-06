@@ -1932,51 +1932,90 @@ mod tests {
         sum
     }
 
+    /// The reference mirrors the kernel the host actually dispatches: AVX2
+    /// keeps one eight-lane accumulator and reduces it with `hsum_ps`, NEON
+    /// keeps one four-lane accumulator and reduces it with `vaddvq_f32`, and
+    /// the scalar path folds with `sum += w * x`.
+    ///
+    /// Those are the same terms with different rounding. A reference written
+    /// for one of them is wrong on the others: this test used to fold into
+    /// four lanes and reduce pairwise -- the NEON shape -- and failed on x86
+    /// by one ulp.
+    fn dot_bf16_f32_dispatch_reference(weight_bytes: &[u8], input: &[f32], n: usize) -> f32 {
+        let weight = |index: usize| {
+            let bits = u16::from_le_bytes(
+                weight_bytes[index * 2..index * 2 + 2]
+                    .try_into()
+                    .expect("weight slice has uneven bytes"),
+            );
+            crate::ops::bf16_to_f32(bits)
+        };
+        #[cfg(target_arch = "x86_64")]
+        if crate::ops::has_avx2_fma() && n >= 8 {
+            let mut lanes = [0.0f32; 8];
+            let mut i = 0;
+            while i + 8 <= n {
+                for lane in 0..8 {
+                    lanes[lane] = weight(i + lane).mul_add(input[i + lane], lanes[lane]);
+                }
+                i += 8;
+            }
+            // `hsum_ps`: the 128-bit halves first, then the two pairs.
+            let mut sum = ((lanes[0] + lanes[4]) + (lanes[1] + lanes[5]))
+                + ((lanes[2] + lanes[6]) + (lanes[3] + lanes[7]));
+            while i < n {
+                sum += weight(i) * input[i];
+                i += 1;
+            }
+            return sum;
+        }
+        #[cfg(target_arch = "aarch64")]
+        if crate::ops::has_neon() && n >= 4 {
+            let mut lanes = [0.0f32; 4];
+            let mut i = 0;
+            while i + 4 <= n {
+                for lane in 0..4 {
+                    lanes[lane] = weight(i + lane).mul_add(input[i + lane], lanes[lane]);
+                }
+                i += 4;
+            }
+            let mut sum = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
+            while i < n {
+                sum += weight(i) * input[i];
+                i += 1;
+            }
+            return sum;
+        }
+        dot_bf16_f32_reference(weight_bytes, input, n)
+    }
+
     #[test]
     fn dot_bf16_f32_is_bitwise_stable_against_ascending_reference() {
-        // The NEON kernel widens 16 BF16 weights per iteration for speed, but it
-        // must keep folding them into one accumulator in ascending order.
-        // Reassociating the sum is numerically fine in isolation, yet an
+        // The kernels fold the terms into one accumulator per lane and then
+        // reduce the lanes, which keeps the sum's *order* stable for a given
+        // ISA. Reassociating is numerically fine in isolation, yet an
         // autoregressive sampler reads a perturbed logit as a different argmax
         // at the top-k boundary and then emits a different token, so the
         // divergence compounds into a different sample. Pin the invariant here
         // rather than trusting the tolerance-based tests above.
         //
-        // The reference mirrors the kernel's ascending fold, including FMA
-        // contraction, so this compares accumulation *order* rather than
-        // asserting parity with the plain `sum +=` scalar loop (that one rounds
-        // twice per product and has never been bit-equal to the SIMD path).
+        // The reference has to be the reduction the host's kernel performs --
+        // see `dot_bf16_f32_dispatch_reference`. It includes FMA contraction,
+        // so this compares accumulation *order* rather than asserting parity
+        // with the plain `sum +=` scalar loop (that one rounds twice per
+        // product and has never been bit-equal to the SIMD path).
         for n in [4usize, 16, 64, 2048, 6144] {
             let input: Vec<f32> = (0..n).map(|i| (i as f32 * 0.013).sin() * 2.0).collect();
             let weights: Vec<f32> = (0..n).map(|i| (i as f32 * 0.027).cos() - 1.5).collect();
             let weight_bytes = bf16_bytes_from_f32(&weights);
             let simd = super::dot_bf16_f32(&input, &weight_bytes, n);
-            let mut ascending = [0.0f32; 4];
-            let mut chunk_index = 0usize;
-            while chunk_index * 4 < n {
-                let base = chunk_index * 4;
-                for offset in 0..4 {
-                    let index = base + offset;
-                    if index < n {
-                        let bits = u16::from_le_bytes(
-                            weight_bytes[index * 2..index * 2 + 2]
-                                .try_into()
-                                .expect("weight slice has uneven bytes"),
-                        );
-                        ascending[offset] =
-                            crate::ops::bf16_to_f32(bits).mul_add(input[index], ascending[offset]);
-                    }
-                }
-                chunk_index += 1;
-            }
-            // `vaddvq_f32` reduces the four lanes pairwise: (l0+l1)+(l2+l3).
-            let expected = (ascending[0] + ascending[1]) + (ascending[2] + ascending[3]);
+            let expected = dot_bf16_f32_dispatch_reference(&weight_bytes, &input, n);
             assert_eq!(
                 simd.to_bits(),
                 expected.to_bits(),
-                "n={n}: NEON dot drifted from the ascending reference \
-                 (simd={simd}, ascending={expected}); keep the accumulation \
-                 order and stop reassociating the accumulators",
+                "n={n}: the dot drifted from the reference of the kernel this \
+                 host dispatches (simd={simd}, expected={expected}); keep the \
+                 accumulation order and stop reassociating the accumulators",
             );
         }
     }
