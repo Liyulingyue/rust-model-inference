@@ -6,11 +6,11 @@
 //! TODO-005: once a CI target exposes aarch64, validate against the
 //! scalar reference in `super::scalar`.
 
-#![cfg(target_arch = "aarch64")]
+#![cfg(all(target_arch = "aarch64", target_endian = "little"))]
 
 #[target_feature(enable = "neon")]
 pub unsafe fn matmul_f32_vs_f32_neon(
-    weight: &[f32],
+    weight: &[u8],
     input: &[f32],
     output: &mut [f32],
     n_in: usize,
@@ -33,7 +33,7 @@ pub unsafe fn matmul_f32_vs_f32_neon(
         // boundaries in the autoregressive depth decoder.
         while index + 4 <= n_in {
             let product = vmulq_f32(
-                vld1q_f32(weight_ptr.add(row_off + index)),
+                vld1q_f32(weight_ptr.add((row_off + index) * 4) as *const f32),
                 vld1q_f32(input_ptr.add(index)),
             );
             total += vget_lane_f32(vget_low_f32(product), 0);
@@ -43,7 +43,7 @@ pub unsafe fn matmul_f32_vs_f32_neon(
             index += 4;
         }
         while index < n_in {
-            total += *weight_ptr.add(row_off + index) * *input_ptr.add(index);
+            total += *(weight_ptr.add((row_off + index) * 4) as *const f32) * *input_ptr.add(index);
             index += 1;
         }
         *output_ptr.add(output_index) = total;
@@ -75,7 +75,7 @@ pub unsafe fn matmul_f32_vs_f32_neon(
 /// (docs/develop/PARALLEL_MATMUL_SAFETY.md §4).
 #[target_feature(enable = "neon")]
 pub unsafe fn matmul_f32_vs_f32_neon_tiled(
-    weight: &[f32],
+    weight: &[u8],
     input: &[f32],
     output: &mut [f32],
     n_in: usize,
@@ -90,7 +90,7 @@ pub unsafe fn matmul_f32_vs_f32_neon_tiled(
     const TOKEN_TILE: usize = 32;
     const TOKEN_GROUP: usize = 4;
 
-    debug_assert_eq!(weight.len(), n_in * n_out);
+    debug_assert_eq!(weight.len(), n_in * n_out * 4);
     debug_assert_eq!(input.len(), n_tokens * n_in);
     debug_assert_eq!(output.len(), n_tokens * n_out);
     debug_assert!(row_start <= row_end && row_end <= n_out);
@@ -115,7 +115,7 @@ pub unsafe fn matmul_f32_vs_f32_neon_tiled(
 
                     while index + 4 <= n_in {
                         // One weight load, four tokens.
-                        let w = vld1q_f32(weight_ptr.add(row_off + index));
+                        let w = vld1q_f32(weight_ptr.add((row_off + index) * 4) as *const f32);
                         for token in 0..group_len {
                             let x = vld1q_f32(input_ptr.add((token_group + token) * n_in + index));
                             let product = vmulq_f32(w, x);
@@ -128,7 +128,7 @@ pub unsafe fn matmul_f32_vs_f32_neon_tiled(
                     }
                     // The scalar tail: the same order as the per-token kernel.
                     while index < n_in {
-                        let w = *weight_ptr.add(row_off + index);
+                        let w = *(weight_ptr.add((row_off + index) * 4) as *const f32);
                         for token in 0..group_len {
                             totals[token] +=
                                 w * *input_ptr.add((token_group + token) * n_in + index);
@@ -153,6 +153,13 @@ mod tests {
     use super::{matmul_f32_vs_f32_neon, matmul_f32_vs_f32_neon_tiled};
     use crate::ops::kernel::f32::scalar::forward_f32_rows;
 
+    fn f32_bytes(values: &[f32]) -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect()
+    }
+
     #[test]
     fn neon_matches_scalar_with_tail() {
         let n_in = 13;
@@ -160,14 +167,15 @@ mod tests {
         let weight: Vec<f32> = (0..n_in * n_out)
             .map(|i| ((i % 17) as f32 - 8.0) * 0.125)
             .collect();
+        let weight_bytes = f32_bytes(&weight);
         let input: Vec<f32> = (0..n_in).map(|i| ((i % 7) as f32 - 3.0) * 0.25).collect();
         let mut actual = vec![0.0; n_out];
         let mut expected = vec![0.0; n_out];
 
         unsafe {
-            matmul_f32_vs_f32_neon(&weight, &input, &mut actual, n_in, 0, n_out);
+            matmul_f32_vs_f32_neon(&weight_bytes, &input, &mut actual, n_in, 0, n_out);
         }
-        forward_f32_rows(&weight, &input, &mut expected, n_in, n_out, 0, 1);
+        forward_f32_rows(&weight_bytes, &input, &mut expected, n_in, n_out, 0, 1);
 
         for (a, e) in actual.into_iter().zip(expected) {
             assert!((a - e).abs() < 1e-5, "{a} != {e}");
@@ -193,6 +201,7 @@ mod tests {
             let weight: Vec<f32> = (0..n_in * n_out)
                 .map(|i| (((i * 17 + 11) % 101) as f32 - 50.0) * 0.013)
                 .collect();
+            let weight_bytes = f32_bytes(&weight);
             let input: Vec<f32> = (0..n_tokens * n_in)
                 .map(|i| (((i * 29 + 7) % 73) as f32 - 36.0) * 0.017)
                 .collect();
@@ -201,7 +210,7 @@ mod tests {
 
             unsafe {
                 matmul_f32_vs_f32_neon_tiled(
-                    &weight,
+                    &weight_bytes,
                     &input,
                     &mut actual,
                     n_in,
@@ -212,7 +221,7 @@ mod tests {
                 );
                 for token in 0..n_tokens {
                     matmul_f32_vs_f32_neon(
-                        &weight,
+                        &weight_bytes,
                         &input[token * n_in..(token + 1) * n_in],
                         &mut expected[token * n_out..(token + 1) * n_out],
                         n_in,
@@ -243,6 +252,7 @@ mod tests {
         let weight: Vec<f32> = (0..n_in * n_out)
             .map(|i| (((i * 17 + 11) % 101) as f32 - 50.0) * 0.013)
             .collect();
+        let weight_bytes = f32_bytes(&weight);
         let input: Vec<f32> = (0..n_tokens * n_in)
             .map(|i| (((i * 29 + 7) % 73) as f32 - 36.0) * 0.017)
             .collect();
@@ -251,9 +261,25 @@ mod tests {
 
         unsafe {
             matmul_f32_vs_f32_neon_tiled(
-                &weight, &input, &mut full, n_in, n_out, n_tokens, 0, n_out,
+                &weight_bytes,
+                &input,
+                &mut full,
+                n_in,
+                n_out,
+                n_tokens,
+                0,
+                n_out,
             );
-            matmul_f32_vs_f32_neon_tiled(&weight, &input, &mut part, n_in, n_out, n_tokens, 2, 5);
+            matmul_f32_vs_f32_neon_tiled(
+                &weight_bytes,
+                &input,
+                &mut part,
+                n_in,
+                n_out,
+                n_tokens,
+                2,
+                5,
+            );
         }
 
         for token in 0..n_tokens {
@@ -279,15 +305,16 @@ mod tests {
             let weight: Vec<f32> = (0..n_in * n_out)
                 .map(|i| (((i * 17 + 11) % 101) as f32 - 50.0) * 0.013)
                 .collect();
+            let weight_bytes = f32_bytes(&weight);
             let input: Vec<f32> = (0..n_in)
                 .map(|i| (((i * 29 + 7) % 73) as f32 - 36.0) * 0.017)
                 .collect();
             let mut actual = vec![0.0f32; n_out];
             let mut expected = vec![0.0f32; n_out];
             unsafe {
-                matmul_f32_vs_f32_neon(&weight, &input, &mut actual, n_in, 0, n_out);
+                matmul_f32_vs_f32_neon(&weight_bytes, &input, &mut actual, n_in, 0, n_out);
             }
-            forward_f32_rows(&weight, &input, &mut expected, n_in, n_out, 0, 1);
+            forward_f32_rows(&weight_bytes, &input, &mut expected, n_in, n_out, 0, 1);
             for (a, e) in actual.into_iter().zip(expected) {
                 assert_eq!(a.to_bits(), e.to_bits(), "n_in={n_in}: {a} != {e}");
             }
@@ -311,6 +338,10 @@ mod microbench {
         let weight: Vec<f32> = (0..n_in * n_out)
             .map(|i| (((i * 17 + 11) % 101) as f32 - 50.0) * 0.0001)
             .collect();
+        let weight_bytes: Vec<u8> = weight
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
         let input: Vec<f32> = (0..n_tokens * n_in)
             .map(|i| (((i * 29 + 7) % 73) as f32 - 36.0) * 0.001)
             .collect();
@@ -323,7 +354,7 @@ mod microbench {
             unsafe {
                 for token in 0..n_tokens {
                     matmul_f32_vs_f32_neon(
-                        &weight,
+                        &weight_bytes,
                         &input[token * n_in..(token + 1) * n_in],
                         &mut output[token * n_out..(token + 1) * n_out],
                         n_in,
@@ -336,7 +367,7 @@ mod microbench {
             let start = Instant::now();
             unsafe {
                 matmul_f32_vs_f32_neon_tiled(
-                    &weight,
+                    &weight_bytes,
                     &input,
                     &mut output,
                     n_in,

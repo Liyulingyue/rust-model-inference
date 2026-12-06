@@ -64,7 +64,7 @@ mod tests {
         unsafe {
             matmul_f32_vs_f32_avx512(weight_bytes, input, &mut avx512_out, n_in, 0, n_out);
         }
-        forward_f32_rows(weight, input, &mut scalar_out, n_in, n_out, 0, 1);
+        forward_f32_rows(weight_bytes, input, &mut scalar_out, n_in, n_out, 0, 1);
         for (i, (a, s)) in avx512_out.iter().zip(scalar_out.iter()).enumerate() {
             let denom = s.abs().max(1e-3);
             let rel = (a - s).abs() / denom;

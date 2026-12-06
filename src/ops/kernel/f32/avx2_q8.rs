@@ -22,7 +22,7 @@ const Q8_BLOCK: usize = 32;
 /// F32 × Q8_0 packed matmul.  Layout mirrors `scalar::forward_q8_rows_scalar`.
 #[target_feature(enable = "avx2", enable = "fma")]
 pub unsafe fn matmul_f32_vs_q8_avx2(
-    weight: &[f32],
+    weight: &[u8],
     input_q8: &[u8],
     input_scales: &[f32],
     output: &mut [f32],
@@ -66,7 +66,7 @@ pub unsafe fn matmul_f32_vs_q8_avx2(
             );
             let scale = _mm256_insertf128_ps(_mm256_castps128_ps256(scale_lo), scale_128, 1);
 
-            let w_f32 = _mm256_loadu_ps(w_ptr.add(row_off + col));
+            let w_f32 = _mm256_loadu_ps(w_ptr.add((row_off + col) * 4) as *const f32);
 
             let q_raw = _mm_loadl_epi64(q_ptr.add(col) as *const __m128i);
             let q_i32 = _mm256_cvtepi8_epi32(q_raw);
@@ -77,7 +77,7 @@ pub unsafe fn matmul_f32_vs_q8_avx2(
         }
 
         while col < n_in {
-            let w_val = *w_ptr.add(row_off + col);
+            let w_val = *(w_ptr.add((row_off + col) * 4) as *const f32);
             let q_val = *q_ptr.add(col) as i8 as f32;
             let scale = *s_ptr.add(col / Q8_BLOCK);
             acc = _mm256_fmadd_ps(
@@ -116,9 +116,10 @@ mod tests {
         let mut input_q8 = vec![0u8; n_in];
         let mut input_scales = vec![0.0f32; n_in.div_ceil(32)];
         crate::ops::quantize_q8_0_into(input, n_in, &mut input_q8, &mut input_scales);
+        let weight_bytes: Vec<u8> = weight.iter().flat_map(|v| v.to_le_bytes()).collect();
         unsafe {
             matmul_f32_vs_q8_avx2(
-                weight,
+                &weight_bytes,
                 &input_q8,
                 &input_scales,
                 &mut avx2_out,
@@ -129,7 +130,7 @@ mod tests {
             );
         }
         forward_q8_rows_scalar(
-            weight,
+            &weight_bytes,
             &input_q8,
             &input_scales,
             &mut scalar_out,
