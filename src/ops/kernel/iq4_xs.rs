@@ -244,6 +244,10 @@ impl<'a> Kernel for IQ4XSKernel<'a> {
 macro_rules! iq_kernel_impl {
     ($name:ident, $block_bytes:expr, $vec_dot:ident, $dequant_row:ident, $gpu_format:ident) => {
         impl<'a> Kernel for $name<'a> {
+            fn weight_bytes(&self) -> Option<&[u8]> {
+                Some(self.weight)
+            }
+
             fn forward_prequantized(
                 &self,
                 input_q8: &[u8],

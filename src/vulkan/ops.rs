@@ -922,12 +922,15 @@ impl GpuMatmulSpec {
                 | GpuWeightFormat::Q8_0
                 | GpuWeightFormat::Q4_0
                 | GpuWeightFormat::Q4_1
+                | GpuWeightFormat::Q5_0
                 | GpuWeightFormat::Q5_1
                 | GpuWeightFormat::Q4_K
                 | GpuWeightFormat::Q5_K
                 | GpuWeightFormat::Q6_K
                 | GpuWeightFormat::Q2_K
                 | GpuWeightFormat::Q3_K
+                | GpuWeightFormat::IQ2_XXS
+                | GpuWeightFormat::IQ3_XXS
                 | GpuWeightFormat::IQ2_XS
                 | GpuWeightFormat::IQ4_XS,
                 GpuMatmulMode::WeightOnly,
@@ -15271,6 +15274,8 @@ mod tests {
                 Q5_1 => width / 32 * 24,
                 Q2K => width / 256 * 84,
                 Q3K => width / 256 * 110,
+                IQ2_XXS => width / 256 * 66,
+                IQ3_XXS => width / 256 * 98,
                 IQ2_XS => width / 256 * 74,
                 IQ4_XS => width / 256 * 136,
                 _ => {
@@ -15286,6 +15291,8 @@ mod tests {
                 Q5_1 => crate::ops::quant::dequantize_row_q5_1(slice, &mut row),
                 Q2K => crate::ops::quant::dequantize_row_q2_k(slice, &mut row),
                 Q3K => crate::ops::quant::dequantize_row_q3_k(slice, &mut row),
+                IQ2_XXS => crate::ops::quant::dequantize_row_iq2_xxs(slice, &mut row),
+                IQ3_XXS => crate::ops::quant::dequantize_row_iq3_xxs(slice, &mut row),
                 IQ2_XS => crate::ops::quant::dequantize_row_iq2_xs(slice, &mut row),
                 IQ4_XS => crate::ops::quant::dequantize_row_iq4_xs(slice, &mut row),
                 _ => unreachable!(),
@@ -15303,12 +15310,15 @@ mod tests {
             crate::GGMLType::Q8_0,
             crate::GGMLType::Q4_0,
             crate::GGMLType::Q4_1,
+            crate::GGMLType::Q5_0,
             crate::GGMLType::Q5_1,
             crate::GGMLType::Q2K,
             crate::GGMLType::Q3K,
             crate::GGMLType::Q4K,
             crate::GGMLType::Q5K,
             crate::GGMLType::Q6K,
+            crate::GGMLType::IQ2_XXS,
+            crate::GGMLType::IQ3_XXS,
             crate::GGMLType::IQ2_XS,
             crate::GGMLType::IQ4_XS,
             crate::GGMLType::F16,

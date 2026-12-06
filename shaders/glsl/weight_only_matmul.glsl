@@ -1,5 +1,7 @@
 #include "f32_dot.glsl"
 #include "iq2xs_tables.glsl"
+#include "iq2xxs_tables.glsl"
+#include "iq3xxs_tables.glsl"
 
 // Each workgroup decodes one GGUF weight row against up to four F32 tokens.
 // Keep weights packed across the upload, cache and dispatch.
@@ -42,6 +44,11 @@ uint wshort(uint slot, uint offset) {
     return byte_at(slot, offset) | (byte_at(slot, offset + 1u) << 8u);
 }
 
+uint wword4(uint slot, uint offset) {
+    return byte_at(slot, offset) | (byte_at(slot, offset + 1u) << 8u)
+         | (byte_at(slot, offset + 2u) << 16u) | (byte_at(slot, offset + 3u) << 24u);
+}
+
 int i8v(uint b) {
     return b >= 128u ? int(b) - 256 : int(b);
 }
@@ -62,6 +69,17 @@ float decode(uint slot, uint base, uint i) {
         if (size == 18u) return half_at(slot, base) * float(code - 8);
         return half_at(slot, base) * float(code) + half_at(slot, base + 2u);
     }
+    if (size == 22u) { // Q5_0
+        uint j = i % 16u;
+        uint qh = wshort(slot, base + 2u) | (wshort(slot, base + 4u) << 16u);
+        uint code;
+        if (i < 16u) {
+            code = (byte_at(slot, base + 6u + j) & 15u) | (((qh >> j) << 4u) & 0x10u);
+        } else {
+            code = (byte_at(slot, base + 6u + j) >> 4u) | ((qh >> (j + 12u)) & 0x10u);
+        }
+        return half_at(slot, base) * float(int(code) - 16);
+    }
     if (size == 24u) { // Q5_1
         uint j = i % 16u;
         uint qh = wshort(slot, base + 4u) | (wshort(slot, base + 6u) << 16u);
@@ -72,6 +90,36 @@ float decode(uint slot, uint base, uint i) {
             code = (byte_at(slot, base + 8u + j) >> 4u) | ((qh >> (j + 12u)) & 0x10u);
         }
         return half_at(slot, base) * float(code) + half_at(slot, base + 2u);
+    }
+    if (size == 66u) { // IQ2_XXS
+        uint ib = i / 32u;
+        uint pos = i % 32u;
+        uint l = pos / 8u;
+        uint j = pos % 8u;
+        uint aux_off = base + 2u + ib * 8u;
+        uint aux0 = wword4(slot, aux_off);
+        uint aux1 = wword4(slot, aux_off + 4u);
+        uint gidx = byte_at(slot, aux_off + l);
+        uint g = j < 4u ? (IQ2XXS_GRID_LO[gidx] >> (8u * j)) & 0xffu
+                        : (IQ2XXS_GRID_HI[gidx] >> (8u * (j - 4u))) & 0xffu;
+        uint sb = ksigns((aux1 >> (7u * l)) & 127u);
+        int sign = ((sb >> j) & 1u) == 1u ? -1 : 1;
+        float db = half_at(slot, base) * (0.5 + float(aux1 >> 28u)) * 0.25;
+        return db * float(i8v(g) * sign);
+    }
+    if (size == 98u) { // IQ3_XXS
+        uint ib = i / 32u;
+        uint pos = i % 32u;
+        uint l = pos / 8u;
+        uint j = pos % 8u;
+        uint aux = wword4(slot, base + 66u + ib * 4u);
+        uint qs_idx = base + 2u + ib * 8u + 2u * l + (j >= 4u ? 1u : 0u);
+        uint gidx = byte_at(slot, qs_idx);
+        uint g = (IQ3XXS_GRID[gidx] >> (8u * (j % 4u))) & 0xffu;
+        uint sb = ksigns((aux >> (7u * l)) & 127u);
+        int sign = ((sb >> j) & 1u) == 1u ? -1 : 1;
+        float db = half_at(slot, base) * (0.5 + float(aux >> 28u)) * 0.5;
+        return db * float(i8v(g) * sign);
     }
     if (size == 84u) { // Q2_K
         uint n = i / 128u;

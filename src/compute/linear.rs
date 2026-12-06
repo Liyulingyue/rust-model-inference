@@ -129,16 +129,30 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
             }
             if binding.mode == LinearMode::WeightOnly {
                 // The executor serves the formats with a device weight-only
-                // decoder. CPU-only weight-only formats (Q5_0, IQ4_NL, Q1_0,
-                // NVFP4, Trellis) still go through `Linear::forward`. The
-                // model-side `Linear::with_weight_only` gate is broader: every
-                // packed format except I2_S.
+                // decoder. CPU-only weight-only formats (IQ4_NL, Q1_0, NVFP4,
+                // Trellis) still go through `Linear::forward`. The model-side
+                // `Linear::with_weight_only` gate is broader: every packed
+                // format except I2_S.
                 use crate::GGMLType::{
-                    F16, IQ2_XS, IQ4_XS, Q2K, Q3K, Q4K, Q4_0, Q4_1, Q5K, Q5_1, Q6K, Q8_0,
+                    F16, IQ2_XS, IQ2_XXS, IQ3_XXS, IQ4_XS, Q2K, Q3K, Q4K, Q4_0, Q4_1, Q5K, Q5_0,
+                    Q5_1, Q6K, Q8_0,
                 };
                 if !matches!(
                     w.ggml_type,
-                    F16 | Q8_0 | Q4_0 | Q4_1 | Q5_1 | Q4K | Q5K | Q6K | Q2K | Q3K | IQ2_XS | IQ4_XS
+                    F16 | Q8_0
+                        | Q4_0
+                        | Q4_1
+                        | Q5_0
+                        | Q5_1
+                        | Q4K
+                        | Q5K
+                        | Q6K
+                        | Q2K
+                        | Q3K
+                        | IQ2_XXS
+                        | IQ3_XXS
+                        | IQ2_XS
+                        | IQ4_XS
                 ) || w.n_out > u32::MAX as usize
                 {
                     return Err(ComputeError::Unsupported(
@@ -585,7 +599,12 @@ fn gpu_compatible(binding: LinearBinding<'_, '_>) -> Result<(), ComputeError> {
     let weight_only_lowbit = binding.mode == LinearMode::WeightOnly
         && matches!(
             binding.weight.ggml_type,
-            GGMLType::Q2K | GGMLType::Q3K | GGMLType::IQ2_XS | GGMLType::IQ4_XS
+            GGMLType::Q2K
+                | GGMLType::Q3K
+                | GGMLType::IQ2_XXS
+                | GGMLType::IQ3_XXS
+                | GGMLType::IQ2_XS
+                | GGMLType::IQ4_XS
         );
     if !weight_only_lowbit
         && !matches!(
@@ -625,6 +644,8 @@ mod tests {
         for kind in [
             GGMLType::Q2K,
             GGMLType::Q3K,
+            GGMLType::IQ2_XXS,
+            GGMLType::IQ3_XXS,
             GGMLType::IQ2_XS,
             GGMLType::IQ4_XS,
         ] {
@@ -654,9 +675,12 @@ mod tests {
     fn weight_only_executor_accepts_device_decoder_formats() {
         use crate::GGMLType;
         for kind in [
+            GGMLType::Q5_0,
             GGMLType::Q5_1,
             GGMLType::Q2K,
             GGMLType::Q3K,
+            GGMLType::IQ2_XXS,
+            GGMLType::IQ3_XXS,
             GGMLType::IQ2_XS,
             GGMLType::IQ4_XS,
         ] {
