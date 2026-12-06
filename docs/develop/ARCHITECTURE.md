@@ -336,6 +336,9 @@ pub fn load_logical_cpu(...) -> Result<LogicalCpuDeviceLoad, ...>
 
 两池线程数在 `main.rs:102-106` 对齐到 `--threads` 解析值。
 
+ComputePool 的 worker 在两次 `compute()` 之间怎么等（yield 还是 park、阈值取多少）见
+§8.5——那里有实测数据和复现命令。
+
 ### 8.2 LLM 每层 BSP 流水线（以 qwen3 trunk 为例）
 
 | Step | 执行者 | 操作 |
@@ -357,6 +360,50 @@ pub fn load_logical_cpu(...) -> Result<LogicalCpuDeviceLoad, ...>
 ### 8.4 ComputePool Epoch 竞态修复
 
 Worker 的 `my_epoch` 必须从 `0` 初始化，**不能**读 `inner.epoch.load(Acquire)`，否则 start_barrier 后到 spin-loop 之间的延迟会让 worker 读到已递增的 epoch，跳过当前计算轮次。详见 `src/core/thread_pool.rs`。
+
+### 8.5 空闲 worker 的停车策略（yield vs park）
+
+池里的 worker 在两次 `compute()` 之间有两种状态，`PARK_AFTER` 决定它在哪一种：
+
+| 状态 | CPU | 被叫醒的代价 |
+|---|---|---|
+| **yield**（空闲时间 < `PARK_AFTER`） | 仍然占着核，只是让出调度 | ~0 |
+| **park**（空闲时间 ≥ `PARK_AFTER`） | 睡在 `park_signal` 上，不占核 | 几十 µs（futex 唤醒） |
+
+所以这个阈值必须卡在**两种负载的调用间隔之间**，而这两者差了四个数量级：
+
+| 负载 | pool 调用间隔 | 说明 |
+|---|---|---|
+| CPU decode | 微秒级（投影背靠背） | 阈值远大于它 → 一直 yield，不付唤醒代价 |
+| 设备（Vulkan）decode | 约 100 ms（一个 token 一次） | 阈值远小于它 → 停几毫秒就睡，不烧核 |
+
+**踩过的坑**：`PARK_AFTER` 原来取 250 ms，是照「AuK 设备路径整段 denoise 都不碰 pool」
+这种**长空闲**定的。它漏掉了中间态——**设备模式但每 100 ms 调一次 pool**——于是 worker
+永远等不到 250 ms，整个生成过程都在 yield。2026-12-05 实测（Core Ultra 5 125H + 核显，
+Qwen3.5-0.8B Q8_0，32 token，`--compute vulkan`）：8 线程的 `sys` 时间 2.01 s，1 线程对照
+0.45 s，七个空闲 worker 合起来烧掉约 1.5 s 内核时间；GPU 提交本身没被拖慢
+（`wait_for_fences` 8.6 ms/次 vs 9.0 ms/次）。
+
+**现在的取值**：`PARK_AFTER = 2 ms`。同一个运行 `sys` 降到 0.52 s（1 线程 0.45 s），
+生成速度不变；CPU decode 的间隔是微秒级，够不到 2 ms 的窗口，行为不变（8 线程 35 t/s
+对 1 线程 18.8 t/s）。守卫：`idle_workers_park_within_a_device_dispatch_interval`
+（把阈值改回 250 ms 就失败）。
+
+**复现**：
+
+```sh
+# 空闲 worker 是否在烧核：看 sys 时间随线程数线性增长
+/usr/bin/time -f "sys=%S user=%U" ./target/release-fast/rust-model-inference \
+  --model models/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q8_0.gguf --compute vulkan \
+  --threads 8 --max-tokens 32 --prompt "The capital of France is" --temp 0
+# worker 的状态：Sl = 已停车，R = 在自旋
+ps -L -o tid,pcpu,stat -p <pid>
+# GPU 提交耗时（确认没有拖慢设备）
+RUST_GPU_SUBMIT_TRACE=1 ... 同上
+```
+
+**排查口诀**：`sys` 随线程数线性增长、而 `user` 和 GPU 提交耗时不变 → 是空闲 worker 的
+yield 窗口太长，不是任务太重。
 
 ---
 
