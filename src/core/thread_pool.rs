@@ -102,7 +102,15 @@ const WAIT_SPINS: usize = 256;
 /// the AuK device path, for example, leaves the pool untouched for the
 /// whole denoise and would otherwise starve its own attention loop of
 /// cores.
-const PARK_AFTER: std::time::Duration = std::time::Duration::from_millis(250);
+///
+/// It has to stay well below the gap between dispatches of a *device* run,
+/// though: a GPU token calls the pool every ~100 ms, so a 250 ms window kept
+/// the workers yielding for the whole generation (measured: 1.93 s of system
+/// time over a 12 s Vulkan run at `--threads 8`, against 0.45 s at one
+/// thread, with the workers never reaching the park). Two milliseconds is
+/// still far above the microseconds between CPU decode dispatches, so that
+/// path keeps its yield-and-wake latency.
+const PARK_AFTER: std::time::Duration = std::time::Duration::from_millis(2);
 
 /// Upper bound on how long a parked worker sleeps before it re-checks the
 /// epoch. The dispatcher always signals the condition variable, so this is
@@ -549,6 +557,30 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    /// A device run calls the pool about once per token -- every ~100 ms --
+    /// so an idle worker has to park well inside that window or it yields for
+    /// the whole generation. With `PARK_AFTER` back at 250 ms this fails, and
+    /// the same Vulkan run cost about 1.5 s of extra system time.
+    #[test]
+    fn idle_workers_park_within_a_device_dispatch_interval() {
+        let pool = ComputePool::new(4);
+        // One dispatch, so every worker has seen an epoch and entered the
+        // idle loop.
+        pool.compute(|_, _| {});
+        // The parked count dips while a parked worker wakes on `PARK_TIMEOUT`
+        // and re-parks, so poll instead of sampling once.
+        let deadline = std::time::Instant::now() + Duration::from_millis(200);
+        while pool.inner.parked.load(Ordering::Relaxed) != 3 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the workers have not parked 200 ms after going idle \
+                 (PARK_AFTER = {} ms)",
+                PARK_AFTER.as_millis()
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
 
     #[test]
     fn single_thread_pool_drops_without_spinning() {

@@ -329,23 +329,30 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       输出与 CPU 逐字节相同，却慢 8.4–9.25×，瓶颈是权重过内存总线）。真要做应在独显上
       做，优先滑窗 attention、q/k norm+RoPE 合并、RMSNorm 融合、sigmoid head gate，
       shortconv 最后。
-- [ ] **ComputePool 的空闲 worker 在 GPU 模式下空转，抢占驱动线程** —
-      `src/core/thread_pool.rs` 的 `worker_loop` 空闲分支是「自旋 `WAIT_SPINS` 次 →
-      `yield_now()`」。`yield_now()` 只让出调度，线程仍是 runnable，会被立刻重新调度，
-      所以持有 ComputePool 的模型在 GPU 模式下会持续烧掉 N-1 个核。
-      2026-10-25 在 Timestral 上量化过：Vulkan 跑 4096-token 长上下文，
-      `--threads 4` 时 driver 侧 `wait_for_fences` 每次提交要 18.5 ms，
-      同一份 GPU 命令流（dispatch 序列、push constants、descriptor 绑定逐条比对全同）
-      在不持有 ComputePool 时只要 14.5 ms（快 30%）；`--threads 1` 时两者完全一致
-      （14.73 vs 14.78 ms），说明差异与并发线程数成正比而非 GPU 工作量。
-      CPU 侧同步观察到 `user` 时间 0.63 s → 5.24 s、占用率 64% → 353%。
-      修法有两个方向：(a) GPU 活跃时让 idle worker 真正 park（`Condvar` 或
-      `park_timeout`）而不是 yield —— 但这会改变 LLM 热路径的唤醒延迟，
-      需要按模型分别评估；(b) 不在 GPU 场景持有 ComputePool。
-      Timestral 目前走 (b)：CPU 投影与 attention 继续用 rayon global pool
-      （`app::init_rayon_global_pool` 已按 `--threads N` 对齐，语义等价），
-      transformer 图本身则由 `src/models/timestral/ops.rs` 的 op 列表统一描述，
-      CPU / Vulkan 两个执行器消费同一份列表。
+- [x] **ComputePool 的空闲 worker 在 GPU 模式下空转，抢占驱动线程** —
+      2026-12-05 结案：**描述的代码已经不在了**，本条过时。
+      **前提已变**：条目写的是「自旋 `WAIT_SPINS` 次 → `yield_now()`」，而
+      **2026-11-04 的 #198（Fix Timestral/AUK）**已经给空闲 worker 加了停车：
+      自旋 → 短暂 yield（`PARK_AFTER = 250ms`）→ 在 `park_signal` 上
+      `wait_timeout` 停车，dispatcher 用 epoch + `notify_all` 唤醒。
+      **本机实测（2026-12-05，Core Ultra 5 125H + 核显，Qwen3.5-0.8B Q8_0，
+      32 token，`--compute vulkan`）**：
+      - worker 是**停车**状态（`ps -L` 显示 `Sl`），不是自旋；8 线程时每个
+        worker 只占 3–5% CPU；
+      - **GPU 提交没有变慢**：`RUST_GPU_SUBMIT_TRACE=1` 下 `wait_for_fences`
+        每次提交 8.6 ms（`--threads 8`）对 9.0 ms（`--threads 1`），差异在噪声内；
+      - 残余开销是**按 worker 数线性**的 `sys` 时间：1 线程 0.45 s、2 线程 0.66 s、
+        4 线程 1.08 s、8 线程 1.93 s（每次 12 s 的运行），即每个 worker 约 0.21 s。
+        **已修**：根因是 `PARK_AFTER = 250 ms` 的 yield 窗口——设备模式下一次 token 才调一次
+        pool（间隔约 100 ms），worker 永远等不到 250 ms，于是一路 `yield` 烧核。把窗口降到
+        **2 ms** 后，同一个 8 线程 Vulkan 运行的 `sys` 从 2.01 s 降到 **0.52 s**（1 线程对照
+        0.45 s），生成速度不变（3.1–3.3 t/s）；CPU 模式不受影响，因为那里的 dispatch 间隔是
+        微秒级，够不到 2 ms 的窗口（实测 8 线程 35 t/s 对 1 线程 18.8 t/s，池照常并行）。
+        顺带确认 `PARK_TIMEOUT` 不是瓶颈：20 ms 试到 250 ms 只把 `sys` 从 2.01 s 动到 1.93 s，
+        已回退。
+      **没有复核的**：原条目在 Timestral + 4096-token + L20 上测到的「提交慢 30%」。
+      本机没有那套硬件组合，无法确认当时的具体机制；如果那条路径上仍有问题，
+      需要在原硬件上重测——但按代码看，`PARK_AFTER` 之后的空闲 worker 不会再烧核。
 - [ ] **Q8_0 与 Q8_K 量化路径按需量化（消除冗余计算，保留两份 buffer）** — dispatch 按 layer 权重格式，省一次量化 pass
 - [ ] **Qwen3.5：借用权重与 FFN gate/up 输入量化复用的取舍** — 中期重构，不阻塞局部 FFN 优化
 - [ ] **删掉三个纯转发的无参 `new()`** — `CollectSink`（`src/ops/generation_runtime.rs:158`）、
@@ -2838,6 +2845,13 @@ barrier 与常驻 worker 不兼容而不可用），收益 1.66× → 1.8×，�
 这条对**所有模型**都成立（任何走 `pool.compute` 做逐投影 dispatch 的 trunk），不只 Mellum。
 改的时候顺带把接口设计成能同时喂给 CPU 和设备（照 `record_group_matmul` 的形状：一层一次、
 多个权重共用一个 command buffer），以后接设备就只是换个 backend，而不是再改一遍 trunk。
+
+**2026-12-05 补测（本机，Qwen3.5-0.8B Q8_0 + 核显，`--compute vulkan`，32 token）**：
+GPU 模式下 `compute()` 的固定开销同样按 worker 数线性增长，每 worker 约 0.21 s 的
+`sys` 时间（每次 12 s 的运行）：1 线程 0.45 s、2 线程 0.66 s、4 线程 1.08 s、
+8 线程 1.93 s。`user` 时间不变、GPU 提交耗时也不变（`wait_for_fences` 8.6 ms/次对
+9.0 ms），所以它在这台 16 核机器上不拖慢设备——但它是同一条账：**每个小任务都把
+N-1 个 worker 全部叫醒**。CPU 侧同一现象的可观测后果见上面的线程曲线（8→16 线程倒退）。
 
 ### TODO-053: Nemotron-3-Nano 30B-A3B（`nemotron_h_moe`）—— 已支持，剩按类型家族抽样复验
 
