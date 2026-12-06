@@ -523,6 +523,9 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       需要选一个方向：① 用 4 字节对齐的 owned bytes；② 加 owned-f32 快路径；
       ③ 把 owned bytes 移到 kernel 外，让 `F32Kernel` 变成裸 `&'a [u8]`（与 F16/BF16
       完全同构，但要改 `new` 的调用方与所有权模型）。
+      另外 `QuantizedTensor` 直接作为 `Kernel` 用时，`clone_to_kernel` 对 `F32` 仍会
+      clone 整个 `Vec<f32>`（少见路径；`QTensorOwned` 的每-forward clone 已在
+      2026-12-06 用 `from_f32_slice` 修掉）。
 - [ ] **F32 bytes-only 路径的 aarch64 / BE 验证** — 本机没有 aarch64 target / 交叉
       gcc，NEON 的 `matmul_f32_vs_f32_neon` / `matmul_f32_vs_q8_neon` /
       `matmul_f32_vs_f32_ggml` 只做了代码审查，没有本地交叉编译；BE 也没有实跑。
