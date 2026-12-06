@@ -23,7 +23,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (weight, rest) = rest.split_at(n);
     let (bias, other) = rest.split_at(n);
     let mut matmul = vec![0.; rows];
-    ops::kernel::f32::scalar::forward_f32_rows(matrix, x, &mut matmul, n, rows, 0, 1);
+    let matrix_bytes: Vec<u8> = matrix.iter().flat_map(|v| v.to_le_bytes()).collect();
+    ops::kernel::f32::scalar::forward_f32_rows(&matrix_bytes, x, &mut matmul, n, rows, 0, 1);
     let mut norm = vec![0.; n];
     ops::layer_norm(x, weight, bias, 1e-5, &mut norm);
     let mut rms = vec![0.; n];

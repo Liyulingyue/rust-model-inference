@@ -1,5 +1,7 @@
 use super::config::Qwen3Rope;
 use super::forward::{forward_moe_token, Qwen3Input};
+#[cfg(feature = "vulkan")]
+use super::session::RESIDENT_LOGITS_TRACE;
 use super::session::{
     validate_model_kv, validate_model_kv_range, validate_model_logits, Qwen3Session,
 };
@@ -128,6 +130,10 @@ fn matmul_rows(
     n_in: usize,
     model: &Qwen3Model,
 ) -> Result<(), String> {
+    if model.uses_weight_only_projections() && weight.ggml_type.type_traits().0 > 1 {
+        weight.matmul_weight_only(input, output, &model.pool)?;
+        return Ok(());
+    }
     let requirements = (n_in, weight.needs_q8_0_activation(), weight.uses_q8_k());
     if *prepared_for != Some(requirements) {
         prepared.prepare(input, rows, n_in, requirements.1, requirements.2)?;
@@ -182,9 +188,8 @@ impl Qwen3Session<'_> {
                 ));
             }
         }
-        let final_len = self
-            .kv_state
-            .seq_len
+        let prefill_base = self.kv_state.seq_len;
+        let final_len = prefill_base
             .checked_add(input.token_ids.len())
             .ok_or_else(|| "Qwen3 prompt length overflow".to_string())?;
         if final_len > self.capacity {
@@ -199,6 +204,10 @@ impl Qwen3Session<'_> {
         let trace_each_token = std::env::var_os("RMI_PARITY_TRACE").is_some();
         #[cfg(not(feature = "parity-trace"))]
         let trace_each_token = false;
+        #[cfg(feature = "vulkan")]
+        let trace_resident_logits = trace_each_token
+            && std::env::var("RMI_PARITY_FILTER")
+                .is_ok_and(|filter| filter.split(',').any(|name| name == RESIDENT_LOGITS_TRACE));
         let chunk_size = batch_size;
         #[cfg(feature = "vulkan")]
         let chunk_size = if self.gpu.is_some() {
@@ -207,7 +216,9 @@ impl Qwen3Session<'_> {
             chunk_size
         };
         let max_rows = chunk_size.min(self.capacity);
-        if (self.hidden_linear.is_some()
+        let weight_only = self.model.uses_weight_only_projections();
+        if (weight_only
+            || self.hidden_linear.is_some()
             || (self.compute_policy == crate::compute::ComputePolicy::Auto
                 && crate::models::qwen3::is_wevisone(self.model.source.as_ref())))
             && self
@@ -215,7 +226,15 @@ impl Qwen3Session<'_> {
                 .as_ref()
                 .is_none_or(|linear| linear.max_rows() < max_rows)
         {
-            self.enable_projection_offload(self.compute_policy, max_rows)?;
+            let projection_policy = if weight_only {
+                self.hidden_linear.as_ref().map_or(
+                    crate::compute::ComputePolicy::Cpu,
+                    crate::compute::linear::LinearExecutor::policy,
+                )
+            } else {
+                self.compute_policy
+            };
+            self.enable_projection_offload(projection_policy, max_rows)?;
         }
         self.prefill_scratch.reset_for(max_rows, self.model);
         #[cfg(feature = "vulkan")]
@@ -226,10 +245,9 @@ impl Qwen3Session<'_> {
         let started = Instant::now();
         for range in prefill_chunks(input.token_ids.len(), chunk_size) {
             let base = self.kv_state.seq_len;
-            let project_logits =
-                need_logits && (trace_each_token || range.end == input.token_ids.len());
+            let project_last_logits = need_logits && range.end == input.token_ids.len();
             #[cfg(feature = "vulkan")]
-            let gpu_error = if let Some(gpu) = &mut self.gpu {
+            if let Some(gpu) = &mut self.gpu {
                 let rows = range.len();
                 let width = self.model.config.n_embd;
                 for row in 0..rows {
@@ -244,8 +262,10 @@ impl Qwen3Session<'_> {
                     }
                 }
                 let result = (|| -> Result<(), String> {
-                    if trace_each_token {
-                        return Err("Qwen3 Vulkan prefill requires no active parity trace".into());
+                    if trace_each_token && !trace_resident_logits {
+                        return Err(format!(
+                            "Qwen3 Vulkan prefill supports only {RESIDENT_LOGITS_TRACE}; select it explicitly in RMI_PARITY_FILTER"
+                        ));
                     }
                     gpu.reserve_rows(self.model, max_rows)
                         .map_err(|error| error.to_string())?;
@@ -277,7 +297,7 @@ impl Qwen3Session<'_> {
                                 deepstack: deepstack.as_deref(),
                             },
                             rows,
-                            project_logits,
+                            project_last_logits,
                         )
                         .map_err(|error| error.to_string())?;
                     crate::vulkan::qwen3::commit_shadow_kv_chunk(
@@ -287,7 +307,7 @@ impl Qwen3Session<'_> {
                         result.k_delta,
                         result.v_delta,
                     )?;
-                    if project_logits {
+                    if project_last_logits {
                         self.scratch.logits.copy_from_slice(result.logits);
                     }
                     gpu.commit_token();
@@ -309,22 +329,23 @@ impl Qwen3Session<'_> {
                         if self.compute_policy == crate::compute::ComputePolicy::Vulkan {
                             return Err(error);
                         }
-                        eprintln!("[GPU] Qwen3 Vulkan chunk {}..{} failed: {error}. Recomputing the whole chunk on CPU.", range.start, range.end);
-                        Some(error)
+                        eprintln!("[GPU] Qwen3 Vulkan chunk {}..{} failed: {error}. Recomputing this entire input on CPU.", range.start, range.end);
+                        return self.replay_prefill_on_cpu(
+                            input,
+                            batch_size,
+                            need_logits,
+                            prefill_base,
+                            &error,
+                        );
                     }
                 }
-            } else {
-                None
-            };
+            }
+            let project_logits = project_last_logits || (need_logits && trace_each_token);
             if let Err(error) = self
                 .forward_cpu_chunk(input, range.clone(), project_logits)
                 .and_then(|()| self.validate_cpu_chunk(base, range.len(), project_logits))
             {
                 self.kv_state.seq_len = base;
-                #[cfg(feature = "vulkan")]
-                if let Some(gpu_error) = gpu_error {
-                    return Err(format!("{error}; original Vulkan error: {gpu_error}"));
-                }
                 return Err(error);
             }
             self.kv_state.seq_len = base + range.len();
@@ -334,46 +355,61 @@ impl Qwen3Session<'_> {
         }
         #[cfg(feature = "vulkan")]
         if validate_gpu_contract && self.gpu.is_some() {
-            // The contract is an **offline / debug** check: it runs a full CPU
-            // reference prefill (plus 16 CPU decode steps), which costs the
-            // first prefill an order of magnitude (Qwen3-4B Q8_0 measured:
-            // 7.6 t/s with the contract, 191.3 t/s without). So it does not run
-            // by default -- `RMI_MODEL_CONTRACT=1` asks for it. Alignment is
-            // guarded by CI's operator probe and by the CPU-side
-            // reduction-order test, not by a runtime gate.
-            //
-            // When it does run: in auto mode a failure falls back to the CPU
-            // (it blocks a device path that has not been verified), and under
-            // `--compute vulkan` it only warns and keeps running on the GPU --
-            // the user asked for the GPU.
+            // The opt-in contract runs a separate CPU prefill and decode probe.
             if std::env::var("RMI_MODEL_CONTRACT").is_ok() {
                 if let Err(error) = self.validate_gpu_prefill(input, batch_size) {
                     if self.compute_policy == crate::compute::ComputePolicy::Vulkan {
+                        let Some(gpu) = &mut self.gpu else {
+                            return Err(format!("Qwen3 Vulkan model contract failed: {error}"));
+                        };
+                        // A failed decode probe can leave its tokens in the live session.
+                        if self.kv_state.seq_len != final_len {
+                            gpu.reset();
+                            self.kv_state.reset();
+                            self.gpu_contract_validated = true;
+                            self.prefill(input, batch_size, need_logits)?;
+                        }
                         eprintln!(
                             "[GPU] Qwen3 Vulkan model contract failed: {error}. \
                              Continuing on the GPU because the Vulkan backend was requested \
                              explicitly."
                         );
                     } else {
-                        if let Some(gpu) = &mut self.gpu {
-                            gpu.reset();
-                        }
-                        self.kv_state.reset();
                         eprintln!(
                             "[GPU] Qwen3 Vulkan model contract failed: {error}. \
                              Falling back to CPU."
                         );
                         self.gpu = None;
                         self.full_model_gpu_failed = true;
-                        return self.prefill(input, batch_size, need_logits);
+                        return self.replay_prefill_on_cpu(
+                            input,
+                            batch_size,
+                            need_logits,
+                            prefill_base,
+                            &error,
+                        );
                     }
-                } else {
-                    self.gpu_contract_validated = true;
                 }
             }
+            self.gpu_contract_validated = true;
         }
         let elapsed = started.elapsed();
         Ok(elapsed)
+    }
+
+    #[cfg(any(test, feature = "vulkan"))]
+    fn replay_prefill_on_cpu(
+        &mut self,
+        input: &Qwen3Input<'_>,
+        batch_size: usize,
+        need_logits: bool,
+        prefill_base: usize,
+        gpu_error: &str,
+    ) -> Result<Duration, String> {
+        // Earlier device chunks from this call have not passed the model contract.
+        self.kv_state.seq_len = prefill_base;
+        self.prefill(input, batch_size, need_logits)
+            .map_err(|error| format!("{error}; original Vulkan error: {gpu_error}"))
     }
 
     #[cfg(feature = "vulkan")]
@@ -1164,5 +1200,69 @@ mod tests {
         let mut hidden = [10.0, 20.0];
         add_deepstack_embedding(&mut hidden, &deepstack, 1, 0, 2, 2);
         assert_eq!(hidden, [15.0, 26.0]);
+    }
+
+    #[test]
+    fn cpu_prefill_replay_discards_partial_device_kv_and_preserves_committed_prefix() {
+        use crate::compute::ComputePolicy;
+        use crate::core::scratchpad::KvCache;
+        use crate::models::qwen3::trunk::{Qwen3Input, Qwen3Session};
+
+        let _scope = ComputePolicy::Cpu.enter_legacy_scope();
+        let model = super::super::tests::deterministic_session_model(16);
+        for prefix in [0, 2] {
+            let session = || {
+                Qwen3Session::new_with_kv_state(
+                    &model,
+                    16,
+                    crate::core::scratchpad::KvFormat::F32,
+                    crate::core::scratchpad::KvLifecycle::Ephemeral,
+                )
+                .unwrap()
+            };
+            let mut expected = session();
+            let mut replay = session();
+            let tokens = [0, 1, 2, 3, 4, 5];
+            let positions: Vec<_> = (0..tokens.len()).map(|i| [i, 0, 0, 0]).collect();
+            let request = |start, end| Qwen3Input {
+                token_ids: &tokens[start..end],
+                positions: &positions[start..end],
+                embeddings: None,
+                deepstack_embeddings: None,
+            };
+            if prefix != 0 {
+                for session in [&mut expected, &mut replay] {
+                    session.prefill(&request(0, prefix), 2, true).unwrap();
+                }
+            }
+            expected.prefill(&request(prefix, 6), 2, true).unwrap();
+            replay
+                .prefill(&request(prefix, prefix + 2), 2, true)
+                .unwrap();
+            if let KvCache::F32(cache) = &mut replay.kv_state.cache {
+                cache.k[prefix * 32] = f32::NAN;
+                cache.v[prefix * 32] = f32::NAN;
+            } else {
+                panic!("fixture must have F32 KV");
+            }
+            replay
+                .replay_prefill_on_cpu(&request(prefix, 6), 2, true, prefix, "injected device loss")
+                .unwrap();
+            assert_eq!(replay.kv_state.seq_len, 6);
+            assert_eq!(replay.last_logits(), expected.last_logits());
+            match (&replay.kv_state.cache, &expected.kv_state.cache) {
+                (KvCache::F32(actual), KvCache::F32(expected)) => {
+                    assert_eq!(actual.k, expected.k);
+                    assert_eq!(actual.v, expected.v);
+                }
+                _ => unreachable!(),
+            }
+            replay.fail_cpu_prefill_after_layer_for_test(0);
+            let error = replay
+                .replay_prefill_on_cpu(&request(prefix, 6), 2, true, prefix, "injected device loss")
+                .unwrap_err();
+            assert!(error.contains("original Vulkan error: injected device loss"));
+            assert_eq!(replay.kv_state.seq_len, prefix);
+        }
     }
 }

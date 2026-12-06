@@ -165,9 +165,14 @@ impl<'a> Kernel for Q5_1Kernel<'a> {
         );
     }
 
+    fn supports_embedding_lookup(&self) -> bool {
+        true
+    }
+
     fn embedding_lookup(&self, token_id: u32, n_embd: usize, out: &mut [f32]) {
-        let _ = (token_id, n_embd, out);
-        unimplemented!("Q5_1 embedding_lookup is not implemented");
+        let row_bytes = n_embd / Self::BLOCK_ELEMENTS * Self::BLOCK_BYTES;
+        let offset = token_id as usize * row_bytes;
+        crate::ops::quant::dequantize_row_q5_1(&self.weight[offset..offset + row_bytes], out);
     }
 }
 

@@ -136,16 +136,18 @@ pub fn validate_cli_options(options: &CliOptions) -> Result<(), String> {
     if !options.tts && crate::models::pivo::matches_model(&options.model) {
         return Err("PiVo requires --tts; it is an English speech synthesis model".into());
     }
-    if options.voice.is_some() || options.speed.is_some() || options.pronunciations.is_some() {
-        if !options.tts {
-            return Err("--voice/--speed require --tts (as does --pronunciations)".into());
-        }
-        if options
-            .speed
-            .is_some_and(|v| !v.is_finite() || !(0.5..=2.0).contains(&v))
-        {
-            return Err("--speed must be finite and between 0.5 and 2.0".into());
-        }
+    if !options.tts
+        && (options.speed.is_some()
+            || options.pronunciations.is_some()
+            || (options.voice.is_some() && options.tts_model.is_none()))
+    {
+        return Err("--voice/--speed require --tts (as does --pronunciations)".into());
+    }
+    if options
+        .speed
+        .is_some_and(|v| !v.is_finite() || !(0.5..=2.0).contains(&v))
+    {
+        return Err("--speed must be finite and between 0.5 and 2.0".into());
     }
     if options.adapter.is_some() && options.system_one_request.is_none() {
         return Err("--adapter requires --system-one-request".into());
@@ -407,6 +409,22 @@ pub fn validate_cli_options(options: &CliOptions) -> Result<(), String> {
     }
     if options.edit && !options.tts {
         return Err("--edit requires --tts".into());
+    }
+    if options.tts_model.is_some() != options.tts_mmproj.is_some() {
+        return Err("--tts-model and --tts-mmproj must be supplied together".into());
+    }
+    if options.realtime_vad.is_some()
+        && (!options.serve || options.tts || options.tts_model.is_none())
+    {
+        return Err(
+            "--realtime-vad requires a Sophon server with --tts-model and --tts-mmproj".into(),
+        );
+    }
+    if options.audio_mmproj.is_some() && options.mmproj.is_none() {
+        return Err("--audio-mmproj requires --mmproj with the vision component".into());
+    }
+    if options.jev && options.tts_model.is_some() {
+        return Err("--tts-model cannot be combined with --jev".into());
     }
     z_image_cli_options(options)?;
     // The Omni -> TTS post-processor only runs inside the multimodal branch,

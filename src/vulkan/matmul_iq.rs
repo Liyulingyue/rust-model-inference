@@ -19,6 +19,10 @@
 //! implement the shared order (`src/ops/quant/kquant_i32_first.rs`), which
 //! every architecture implements, so the device agrees with the CPU
 //! everywhere -- not only on the architecture the shader was written on.
+//! That one needs the model files;
+//! `k_quant_gpu_matches_cpu_bitwise_on_synthetic_weights` does the same for
+//! Q4_K/Q5_K on made-up weights and on whatever device there is, and CI runs
+//! it on Lavapipe.
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
@@ -400,9 +404,170 @@ mod gpu_cpu_parity {
         }
     }
 
+    /// What a software device's `fma` may cost a Q5_K output, relative to the
+    /// sum of its term magnitudes. Lavapipe computes a fused multiply-add as
+    /// a multiply and an add, and the two roundings were measured at 1.2e-7 of
+    /// that sum; a wrong nibble or scale moves an output by orders of
+    /// magnitude more.
+    const SOFTWARE_FMA_TOLERANCE: f32 = 1.0 / 1_048_576.0;
+
+    /// The K-quant shaders against the CPU kernels on synthetic weights.
+    ///
+    /// `iq_and_k_quant_gpu_matches_cpu_bitwise_on_real_weights` needs the
+    /// model files and skips a software ICD, so CI never gets to run it. This
+    /// one needs neither: its weights come from `kquant_parity::vectors`, and
+    /// a software device is a device. It is what catches what the source tie
+    /// in `kquant_parity` cannot see -- a wrong nibble, a wrong scale, a `qh`
+    /// bit read off the wrong group. Those are integer lines; only a shader
+    /// that has actually run shows them.
+    ///
+    /// On a hardware device every value is the CPU kernel's, bit for bit, and
+    /// on a software device so is Q4_K, whose every product and sum is
+    /// rounded on its own. Q5_K is the one K-quant that fuses: its CPU kernel
+    /// and its shaders both use a fused multiply-add, and Lavapipe computes
+    /// one as a multiply and an add -- two roundings where the CPU takes one.
+    /// Measured on llvmpipe, every Q5_K output is bit for bit what the CPU
+    /// gives without the fusion, and at most 1.2e-7 of its term magnitudes
+    /// off the CPU kernel. So there, and only there, Q5_K is held to
+    /// `SOFTWARE_FMA_TOLERANCE`; that the shader keeps the fusion is the
+    /// source tie's to check, not this test's.
+    ///
+    /// One row takes the cooperative kernel and four the row kernel. While
+    /// `RMI_GPU_KQUANT_TILED` is set the tiled DP4A kernel takes both -- it
+    /// does not wait for a second row -- which is how CI reaches it, with a
+    /// second run of this test.
+    ///
+    /// Three row widths, so that the kernels see a lone super-block, one full
+    /// chunk of eight -- the tiled kernel's -- and a full chunk with a
+    /// four-block tail; and a column count that is not a multiple of eight, so
+    /// that their last workgroup is a partial one.
+    #[test]
+    #[ignore = "requires Vulkan; also run on Lavapipe in CI"]
+    fn k_quant_gpu_matches_cpu_bitwise_on_synthetic_weights() {
+        let context =
+            VulkanContext::new().unwrap_or_else(|error| panic!("needs a Vulkan device: {error}"));
+        let tiled = std::env::var_os("RMI_GPU_KQUANT_TILED").is_some();
+        eprintln!(
+            "[iq-gpu] synthetic weights on {}{}",
+            context.device_name(),
+            if tiled { ", tiled DP4A requested" } else { "" }
+        );
+        const ROWS: usize = 4;
+        const N_OUT: usize = 250;
+        for n_in in [256usize, 2048, 3072] {
+            for (label, format) in [
+                ("q4_k", GpuWeightFormat::Q4_K),
+                ("q5_k", GpuWeightFormat::Q5_K),
+            ] {
+                let (block_elements, block_bytes, _) = format.layout();
+                let row_bytes = n_in / block_elements * block_bytes;
+                let weight = crate::vulkan::kquant_parity::vectors::usable_weights(
+                    7,
+                    block_bytes,
+                    N_OUT * n_in / block_elements,
+                );
+                // Every input row of its own, so that the multi-row kernels see
+                // rows that differ.
+                let inputs: Vec<Vec<f32>> = (0..ROWS)
+                    .map(|row| {
+                        crate::vulkan::kquant_parity::vectors::activations(row as u64 + 1, n_in)
+                    })
+                    .collect();
+                let cpu_fn = cpu_iq_vec_dot(format);
+                let unfused_fma = context.is_software_icd() && format == GpuWeightFormat::Q5_K;
+                let case = format!("{label} n_in={n_in}");
+
+                for rows in [1, ROWS] {
+                    let input: Vec<f32> = inputs[..rows].iter().flatten().copied().collect();
+                    let mut gpu_output = vec![0.0f32; rows * N_OUT];
+                    matmul_iq(
+                        &context,
+                        format,
+                        &weight,
+                        &input,
+                        rows,
+                        n_in,
+                        N_OUT,
+                        &mut gpu_output,
+                    )
+                    .unwrap_or_else(|error| {
+                        panic!("{case} rows={rows} GPU matmul failed: {error}")
+                    });
+
+                    let mut mismatches = 0usize;
+                    let mut tolerated = 0usize;
+                    let mut largest_gap = 0.0f32;
+                    for (row, gpu_row) in gpu_output.chunks_exact(N_OUT).enumerate() {
+                        // The CPU kernel, row by row, on the same input.
+                        let q8k = crate::ops::quant::quantize_row_q8_k(&inputs[row]);
+                        let cpu_row: Vec<f32> = (0..N_OUT)
+                            .map(|out| {
+                                cpu_fn(&weight[out * row_bytes..(out + 1) * row_bytes], &q8k)
+                            })
+                            .collect();
+                        for (out, (g, c)) in gpu_row.iter().zip(cpu_row.iter()).enumerate() {
+                            if g.to_bits() == c.to_bits() {
+                                continue;
+                            }
+                            let gap = (g - c).abs();
+                            largest_gap = largest_gap.max(gap);
+                            if unfused_fma {
+                                let terms =
+                                    crate::vulkan::kquant_parity::vectors::q5_k_term_magnitudes(
+                                        &weight[out * row_bytes..(out + 1) * row_bytes],
+                                        &q8k,
+                                    );
+                                if gap <= SOFTWARE_FMA_TOLERANCE * terms {
+                                    tolerated += 1;
+                                    continue;
+                                }
+                            }
+                            mismatches += 1;
+                            if mismatches <= 4 {
+                                eprintln!(
+                                    "{case} rows={rows} row {row} out {out}: gpu={g:e} ({:08x}) \
+                                     cpu={c:e} ({:08x}), a gap of {gap:e}",
+                                    g.to_bits(),
+                                    c.to_bits()
+                                );
+                            }
+                        }
+                    }
+                    assert_eq!(
+                        mismatches,
+                        0,
+                        "{case} rows={rows}: GPU vs CPU {mismatches}/{} values differ",
+                        rows * N_OUT
+                    );
+                    let kernel = if tiled {
+                        "the tiled DP4A kernel"
+                    } else if rows == 1 {
+                        "the cooperative kernel"
+                    } else {
+                        "the row kernel"
+                    };
+                    let agreement = if tolerated == 0 {
+                        "bit for bit".to_string()
+                    } else {
+                        format!(
+                            "{tolerated} of them only within {SOFTWARE_FMA_TOLERANCE:e} of their \
+                             term magnitudes, the largest gap {largest_gap:e}"
+                        )
+                    };
+                    eprintln!(
+                        "[iq-gpu] {case}: rows={rows}, {kernel}: {} values agree with the CPU \
+                         kernel, {agreement}",
+                        rows * N_OUT
+                    );
+                }
+            }
+        }
+    }
+
     /// The Q4_K tiled DP4A kernel (four tokens per column, weights reused
-    /// across the tile). The tiled path is only taken for more than one row,
-    /// so the comparison runs four rows at once and compares every row.
+    /// across the tile). `RMI_GPU_KQUANT_TILED=1` selects it for any number of
+    /// rows; four rows fill the tile, so the comparison runs four at once and
+    /// compares every row.
     #[test]
     fn q4_k_tiled_gpu_matches_cpu_bitwise() {
         let context = match VulkanContext::new() {
@@ -497,8 +662,8 @@ mod gpu_cpu_parity {
         );
     }
 
-    /// The Q5_K tiled DP4A kernel. Same shape as the Q4_K test: the tiled
-    /// path needs more than one row to be taken.
+    /// The Q5_K tiled DP4A kernel. Same shape as the Q4_K test: four rows
+    /// fill the tile.
     #[test]
     fn q5_k_tiled_gpu_matches_cpu_bitwise() {
         let context = match VulkanContext::new() {

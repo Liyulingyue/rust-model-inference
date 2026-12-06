@@ -22,6 +22,7 @@ from pathlib import Path
 import numpy as np
 
 from tools.converter.utils.gguf import _read_gguf
+from tools.oracle.shared.q8_0_activation import q8_0_activation_blocks
 
 REVISION = "f17dca262dcd1d115e591424ce9cd012b51fc0db"
 MODEL_SHA256 = "2e6585fe35a7c00afde5407b813f60f13cb7dbe0262a7a40e93bff12fb78976a"
@@ -192,18 +193,7 @@ def activation_roundtrip(values, weight_kind):
         raise ValueError(f"activation input must be finite with last dimension divisible by {width}")
     blocks = values.reshape(-1, width)
     if weight_kind in (2, 8):
-        maximum = np.max(np.abs(blocks), axis=1, keepdims=True)
-        scale = maximum / np.float32(127)
-        machine = platform.machine().lower()
-        if machine in ("x86_64", "amd64"):
-            inverse = np.divide(np.float32(127), maximum, out=np.zeros_like(scale), where=maximum != 0)
-        else:
-            inverse = np.divide(np.float32(1), scale, out=np.zeros_like(scale), where=scale != 0)
-        codes = blocks * inverse
-        if machine in ("arm64", "aarch64", "x86_64", "amd64"):
-            codes = np.rint(np.clip(codes, -127, 127))
-        else:
-            codes = np.copysign(np.floor(np.abs(codes) + np.float32(0.5)), codes)
+        codes, scale = q8_0_activation_blocks(blocks)
         scale = scale.astype(np.float16).astype(np.float32)
     else:
         maximum = np.take_along_axis(blocks, np.argmax(np.abs(blocks), axis=1)[:, None], axis=1)

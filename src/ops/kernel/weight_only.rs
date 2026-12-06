@@ -1,11 +1,42 @@
 use super::Weight;
 use crate::core::thread_pool::ComputePool;
-use crate::ops::dot_f32;
+
+fn dot_wide(a: &[f32], b: &[f32]) -> f32 {
+    let (a, a_tail) = a.as_chunks::<8>();
+    let (b, b_tail) = b.as_chunks::<8>();
+    // Independent F64 sums let the compiler vectorize the widened accumulation.
+    let mut sums = [0.0f64; 8];
+    for (a, b) in a.iter().zip(b) {
+        for i in 0..8 {
+            sums[i] += f64::from(a[i] * b[i]);
+        }
+    }
+    let mut sum = sums.into_iter().sum::<f64>();
+    for (&a, &b) in a_tail.iter().zip(b_tail) {
+        sum += f64::from(a * b);
+    }
+    sum as f32
+}
 
 impl Weight<'_> {
     /// Multiply packed weights by unrounded F32 activations. Decode a weight
     /// row once per batch and keep only one unpacked row per active worker.
-    pub(crate) fn matmul_weight_only(&self, input: &[f32], output: &mut [f32], pool: &ComputePool) {
+    ///
+    /// Returns an error for formats whose kernel has no `embedding_lookup`.
+    /// The loader rejects those before this point, but direct callers of this
+    /// method must not reach the trait's panicking default.
+    pub(crate) fn matmul_weight_only(
+        &self,
+        input: &[f32],
+        output: &mut [f32],
+        pool: &ComputePool,
+    ) -> Result<(), String> {
+        if !self.supports_embedding_lookup() {
+            return Err(format!(
+                "weight-only projection does not support {:?}",
+                self.ggml_type
+            ));
+        }
         let (width, columns) = (self.n_in, self.n_out);
         assert!(width > 0 && columns > 0 && columns <= u32::MAX as usize);
         assert!(input.len().is_multiple_of(width) && output.len().is_multiple_of(columns));
@@ -22,13 +53,14 @@ impl Weight<'_> {
             for col in start..end {
                 self.embedding_lookup(col as u32, &mut unpacked);
                 for (row, x) in input.chunks_exact(width).enumerate() {
-                    let value = dot_f32(x, &unpacked, width);
+                    let value = dot_wide(x, &unpacked);
                     // Each worker owns disjoint columns in every output row.
                     // The checked shapes bound the offset and compute joins all workers.
                     unsafe { out.add(row * columns + col).write(value) }
                 }
             }
         });
+        Ok(())
     }
 }
 
@@ -61,7 +93,9 @@ mod tests {
         }
         for workers in [1, 3, 8] {
             let mut output = vec![f32::NAN; 3 * columns];
-            weight.matmul_weight_only(&input, &mut output, &ComputePool::new(workers));
+            weight
+                .matmul_weight_only(&input, &mut output, &ComputePool::new(workers))
+                .unwrap();
             for (x, y) in input.chunks_exact(width).zip(output.chunks_exact(columns)) {
                 for (actual, input) in y.iter().zip(x) {
                     assert!((actual - 3.0 * input).abs() < 1e-7);

@@ -758,7 +758,13 @@ fn linear_into_scaled_impl(
                 let weight =
                     unsafe { std::slice::from_raw_parts(weight_ptr as *const f32, weight_len) };
                 crate::ops::kernel::f32::forward_f32_rows_dispatch(
-                    weight, values, out, n_in, n_out, ith, nth,
+                    bytemuck::cast_slice(weight),
+                    values,
+                    out,
+                    n_in,
+                    n_out,
+                    ith,
+                    nth,
                 );
             });
             if scale != 1.0 {

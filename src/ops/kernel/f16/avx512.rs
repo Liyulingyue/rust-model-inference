@@ -43,6 +43,16 @@ mod tests {
     use super::matmul_f16_vs_f32_avx512;
     use crate::ops::kernel::f16::scalar::forward_f16_rows;
 
+    /// The kernel is `#[target_feature(enable = "avx512f", enable = "f16c")]`,
+    /// so calling it on a CPU without those features is an illegal
+    /// instruction, not a slow path. Production dispatch checks the same
+    /// flags before it calls it; these tests used to call it
+    /// unconditionally, which killed the whole test process with SIGILL on a
+    /// host without AVX-512 -- and with it every test after them.
+    fn avx512_available() -> bool {
+        crate::ops::has_avx512_fma() && crate::ops::has_f16c()
+    }
+
     fn assert_avx512_eq_scalar(
         label: &str,
         weight: &[u8],
@@ -50,6 +60,9 @@ mod tests {
         n_in: usize,
         n_out: usize,
     ) {
+        if !avx512_available() {
+            return;
+        }
         let mut avx512_out = vec![0.0f32; n_out];
         let mut scalar_out = vec![0.0f32; n_out];
         unsafe {

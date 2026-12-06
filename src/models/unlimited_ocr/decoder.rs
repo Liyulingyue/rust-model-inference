@@ -25,12 +25,12 @@ impl<'a> Mlp<'a> {
         })
     }
 
-    pub(in crate::models) fn with_weight_only(self) -> Self {
-        Self {
-            gate: self.gate.with_weight_only(),
-            up: self.up.with_weight_only(),
-            down: self.down.with_weight_only(),
-        }
+    pub(in crate::models) fn with_weight_only(self) -> Result<Self, String> {
+        Ok(Self {
+            gate: self.gate.with_weight_only()?,
+            up: self.up.with_weight_only()?,
+            down: self.down.with_weight_only()?,
+        })
     }
 
     #[cfg(feature = "vulkan")]

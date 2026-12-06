@@ -17,6 +17,7 @@ const USAGE: &str = "Usage: rust-model-inference --model <path.gguf-or-ggufrs> [
 
 Chat template: --jinja renders the GGUF's own `tokenizer.chat_template` (a Jinja2 program) with minijinja instead of the built-in per-architecture builder; --chat-template-file <path.jinja> overrides it and implies --jinja. --chat-template <name> still selects a built-in preset (chatml/llama3/gemma/lfm2/glm4/exaone/phi/none). Both are off by default, so token ids are unchanged unless you ask. tests/jinja_chat_template_ab.rs compares the two paths on real GGUFs: Qwen3 is asserted to match token for token, and LFM2.5 records a known divergence where the template is the correct one.\n\nLongCat Image Edit: --kind edit|turbo --model <transformer.gguf> --components <dir> --input <image.png> --instruction TEXT --out edited.png [--side 1024] [--steps N] [--guidance F32] [--seed N]; <dir> holds text_encoder/, vae/ and tokenizer/ safetensors, shared by both kinds; the two kinds use different Flux schedules so the step/guidance defaults differ (Edit 50/4.5, Turbo 8/1.0)\n\nQwen-Image-2.1 / Turbo: add --qwen-image-turbo for the Turbo checkpoint (fixed 8-step schedule, CFG 1); --model <qwen-image-2.1-Q8_0.gguf> --text-encoder <Qwen3-VL-8B.gguf> --vae <Qwen-Image-2.1/vae/diffusion_pytorch_model.safetensors> --prompt TEXT --out image.png [--width N --height N --steps N --cfg N --seed N] [--image reference.png --mmproj vision.gguf --reference another.png]\nAstronex-World: --astronex --model <Astronex-World-BF16.gguf> --mmproj <mmproj-Astronex-World.gguf> --prompt TEXT --out video.mp4 [--width N --height N --video-frames N --fps N --steps 8 --cfg-scale N --seed N] [--image first-frame.png] | T2V or first-frame I2V; causal 8-frame blocks, 20-frame KV window, 8-step Flow-UniPC; add --gpu with the Vulkan build; writing the video needs ffmpeg on PATH\n\nUnlimited-OCR-2: --model <official-safetensors-directory-or-native.gguf> --image first.png [--reference next.png ...] [--prompt TEXT] [--max-tokens N] [--max-context N] [--out result.txt --overwrite] | 1024px base, greedy OCR; --compute auto / --gpu hybrid offload; --compute vulkan requires a usable device and moves the linear projections only; CLI/HTTP OCR; see tools/oracle/unlimited_ocr/README.md\n\nMage-Flow: --model <dit.gguf> --text-encoder <text.gguf> --vae <vae.gguf> --prompt TEXT --out image.png [--resolution N | --width N --height N] [--steps N --cfg N --seed N --noise fixed.f32] [--image reference.png --mmproj vision.gguf --reference another.png]\n\nSenseNova-U1.6-8B-MoT: --model <dir>/SenseNova-U1.6-8B-MoT-Q8_0.gguf --prompt TEXT --out image.png [--width N --height N (multiples of 32) --steps N --cfg F32 --seed N] | single unified GGUF (Qwen3-8B dual-branch trunk + two vision embedding towers + pixel-space ConvDecoder head, no VAE); the tokenizer files (vocab.json/merges.txt) are read from the directory holding --model; --compute auto / --gpu with the Vulkan build offloads the linear projections to the device (attention/conv/decoder stay on the host); text-to-image only (no --image/--reference, no think mode)\n\nRerank mode: --rerank --rerank-query <TEXT> [--rerank-doc <TEXT> ...] | [--rerank-documents <FILE>] [--rerank-instruction <TEXT>] [--rerank-max-tokens N] | cross-encoder scoring; backend picked by GGUF arch (jina-bert-v2 + cls.weight/cls.bias → bert forward, qwen3 + cls.output.weight + pooling_type=4 → qwen3 trunk + 2-class head); one sigmoid'd score per document in [0, 1]\n\nJEV mode: --jev --jev-context <text> --jev-question <text> --jev-option <a> [--jev-option <b> ...] | single-forward-pass decision scoring over candidate labels A/B/C/…\n\nJEV grouped: --jev --jev-multi [--jev-option <pos> --jev-option <neg> ...] (pairs) or --jev-block <label> --jev-option <a> [--jev-option <b> ...] (blocks)\n\nServer mode: --serve [--host 0.0.0.0] [--port 8080] --model <path> [--mmproj ...] [--tts] [--embedding] | Image generation (P-JiT, Z-Image, ERNIE-Image): --serve --model <dit.gguf> --text-encoder <text.gguf> --vae <vae.gguf> serves POST /v1/images/generations; the model is recognized by its weights, and the prompt comes with the request\n\nCLM mode: --jev --clm-head <clm-heads.gguf> --jev-context <text> --jev-question <text> --jev-option <a> [--jev-option <b> ...] | cosine scoring via CLM projection heads on the chosen encoder (state = context, blank line, question; candidates verbatim\n\nGLiNER2 mode: --jev --gliner2-decide --model <gliner2-decide.gguf> --jev-context <text> [--gliner2-schema <json> | --jev-question <name> --jev-option <a> [--jev-option <b> ...]] | one DeBERTa-v3 pass scores every label of every task; --gliner2-schema takes a classify_text-shaped mapping: {intent: [a, b], aspects: {labels: [x], multi_label: true, cls_threshold: 0.4}}
 
+Sophon Thinker audio input uses --audio-mmproj <audio-projector.gguf>.\n\n
 PiVo-1.4M: --tts --model pivo-F32.gguf --prompt TEXT --out speech.wav [--voice Pi|Vo] [--speed 0.5..2] [--pronunciations JSON] | English, 16 kHz mono; bundled vocoder, no --mmproj; CPU/Auto; HTTP /v1/audio/speech; see tools/oracle/pivo/README.md
 
 Underdog-Woof: --tts --model woof-f32.gguf --prompt TEXT --out speech.wav [--voice juno|mira] [--seed U32] [--temperature 0.5] | English, 24 kHz mono; bundled decoder, no --mmproj; HTTP /v1/audio/speech accepts voice, seed, temperature, normalize and response_format wav|pcm
@@ -52,6 +53,31 @@ fn dispatch_mode(options: &app::CliOptions) -> DispatchMode {
     } else {
         DispatchMode::Model
     }
+}
+
+/// `--mmproj` without a prompt or media is the interactive entry, but the
+/// REPL only reads text lines: it has no way to attach an image per turn.
+/// Before this check the generic multimodal branch caught the bare
+/// projector, ran one empty-prompt generation and exited, silently dropping
+/// both the REPL and the projector (TODO-056).  There is no sensible silent
+/// choice between "text-only REPL" and "one empty multimodal turn", so fail
+/// loudly and let the user pick.
+fn validate_interactive_mmproj(
+    arch: &str,
+    prompt: &str,
+    has_media: bool,
+    has_mmproj: bool,
+) -> Result<(), String> {
+    // qwen3vl already rejects interactive mode in its own decoder validator,
+    // with a message that names the architecture rather than the projector.
+    if !has_mmproj || !prompt.is_empty() || has_media || arch == "qwen3vl" {
+        return Ok(());
+    }
+    Err(
+        "--mmproj requires --prompt or media input; the interactive REPL has no \
+         image input, so the projector would be ignored (omit --mmproj for text chat)"
+            .into(),
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -774,6 +800,18 @@ fn main() {
     let model_path = options.model.as_path();
     let source: Arc<dyn TensorSource> =
         early_source.unwrap_or_else(|| Arc::from(open_or_exit(model_path, ComponentRole::Llm)));
+    let source = match rust_model_inference::models::sophon_realtime::decoder_source(source) {
+        Ok(source) => source,
+        Err(error) => {
+            app::run_or_exit(Err(error));
+            return;
+        }
+    };
+    let sophon = rust_model_inference::models::sophon_realtime::is_thinker(source.as_ref());
+    if options.audio_mmproj.is_some() && !sophon {
+        app::run_or_exit(Err("--audio-mmproj requires a Sophon thinker".into()));
+        return;
+    }
     if rust_model_inference::models::decision::is_arch(&app::arch_of(source.as_ref())) {
         app::run_or_exit(app::decision::jev::run_jev_cli(
             Some(source.clone()),
@@ -827,7 +865,7 @@ fn main() {
     // `--jinja` / `--chat-template-file`. Off unless asked for, so the
     // hand-written builders keep producing today's exact token ids.
     let jinja_options = rust_model_inference::prompt::jinja::Options {
-        jinja: options.jinja,
+        jinja: options.jinja || sophon,
         file: options.chat_template_file.clone(),
     };
 
@@ -835,6 +873,14 @@ fn main() {
         .mmproj
         .as_deref()
         .filter(|path| !path.as_os_str().is_empty());
+    if sophon && options.audio.is_none() {
+        if let Some(path) = explicit_mmproj {
+            let vision = open_or_exit(path, ComponentRole::Mmproj);
+            app::run_or_exit(
+                rust_model_inference::models::sophon_realtime::validate_vision(vision.as_ref()),
+            );
+        }
+    }
     let tts_model = options
         .tts_model
         .as_deref()
@@ -843,6 +889,12 @@ fn main() {
         .tts_mmproj
         .as_deref()
         .filter(|path| !path.as_os_str().is_empty());
+    if options.voice.is_some() && tts_model.is_some() && !sophon {
+        app::run_or_exit(Err(
+            "--voice with --tts-model requires a packaged-voice speech model".into(),
+        ));
+        return;
+    }
     let image = options
         .image
         .as_deref()
@@ -855,6 +907,22 @@ fn main() {
         .video
         .as_deref()
         .filter(|path| !path.as_os_str().is_empty());
+
+    if sophon
+        && (audio.is_some()
+            || video.is_some()
+            || options.audio_mmproj.is_some()
+            || tts_model.is_some()
+            || options.jev)
+        && !options.embedding
+    {
+        app::run_or_exit(app::audio_chat::run_cli(
+            source.clone(),
+            &options,
+            n_threads,
+        ));
+        return;
+    }
 
     if arch == "aion_instruct"
         && (explicit_mmproj.is_some()
@@ -1062,15 +1130,17 @@ fn main() {
         }
     }
 
-    if arch == "mage_vl" && !options.jev {
-        if video.is_some()
-            || audio.is_some()
-            || prompt.is_empty()
-            || options.embedding
-            || options.bench
-            || options.profile
-            || options.dump_logits
-            || options.chat_template.is_some()
+    let sophon_image = sophon && image.is_some() && video.is_none() && !options.embedding;
+    if !options.jev && (arch == "mage_vl" || sophon_image) {
+        if arch == "mage_vl"
+            && (video.is_some()
+                || audio.is_some()
+                || prompt.is_empty()
+                || options.embedding
+                || options.bench
+                || options.profile
+                || options.dump_logits
+                || options.chat_template.is_some())
         {
             app::run_or_exit(Err("Mage-VL-Cowork requires --prompt with text/image generation; video, audio, embedding, bench/profile, dump-logits and built-in template presets are unsupported".into()));
             return;
@@ -1130,6 +1200,12 @@ fn main() {
             // qwen3vl. Route those models to the text path instead.
             || (explicit_mmproj.is_some() && arch != "qwen3vl"))
     {
+        app::run_or_exit(validate_interactive_mmproj(
+            &arch,
+            prompt,
+            image.is_some() || video.is_some() || audio.is_some(),
+            explicit_mmproj.is_some(),
+        ));
         // Omni → TTS post-processor pipeline: when both the multimodal
         // media path AND a TTS model + mmproj are present, route the
         // generated reply through the TTS model (Qwen3-TTS or
@@ -1450,6 +1526,7 @@ fn main() {
                 options.embedding_output,
             );
         } else if arch == "qwen3vl"
+            && !sophon
             && (!rust_model_inference::models::qwen3::is_wevisone(source.as_ref())
                 || options.dump_logits
                 || options.bench
@@ -1685,5 +1762,25 @@ mod tests {
             dispatch_mode(&app::CliOptions::default()),
             DispatchMode::Model
         );
+    }
+
+    #[test]
+    fn interactive_entry_rejects_mmproj_instead_of_dropping_it() {
+        // TODO-056 entry matrix: no prompt + no media is the interactive
+        // REPL.  A bare projector used to be swallowed by the multimodal
+        // branch and turn into one empty-prompt generation.
+        let error = validate_interactive_mmproj("qwen35", "", false, true).unwrap_err();
+        assert!(error.contains("--mmproj"), "{error}");
+        assert!(error.contains("interactive"), "{error}");
+
+        // Prompt or media means this is a one-shot multimodal request, which
+        // the multimodal pipeline serves with the projector.
+        assert!(validate_interactive_mmproj("qwen35", "hello", false, true).is_ok());
+        assert!(validate_interactive_mmproj("qwen35", "", true, true).is_ok());
+        // Without a projector there is nothing to drop.
+        assert!(validate_interactive_mmproj("qwen35", "", false, false).is_ok());
+        // qwen3vl has its own interactive-mode rejection, so keep that path's
+        // existing error rather than shadowing it with this one.
+        assert!(validate_interactive_mmproj("qwen3vl", "", false, true).is_ok());
     }
 }

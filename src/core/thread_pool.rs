@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 #[cfg(feature = "vulkan")]
 thread_local! {
@@ -42,41 +42,44 @@ impl Drop for GpuMatmulScope {
 //      low-latency scheduling. One ComputePool per inference task (Arc-shared
 //      within a request), explicit row-partitioned work via (ith, nth).
 //
-//   2. rayon global pool: third-party library with work-stealing. Used by
-//      audio conv chunks (src/models/qwen3/asr/model.rs), vision patch encoding
-//      (src/models/vision.rs), and qwen35 SSM (src/models/qwen35.rs).
+//   2. rayon global pool: third-party library with work-stealing. Still used
+//      by audio and diffusion batch loops (qwen3 ASR mel encoder / TTS codec,
+//      FunASR VAD, Idol, Breeze, LongCat, Qwen-Image VAE, ...). Vision no
+//      longer uses it: qwen3/qwen35 (PR #131) and Unlimited-OCR/SVG keep a
+//      ComputePool on the encoder and partition patch extraction/attention
+//      with `pool.compute`.
 //
 // The two pools are kept in lock-step via `app::init_rayon_global_pool(n)` at
 // startup (see src/main.rs and src/app/cli.rs), which calls
 // `rayon::ThreadPoolBuilder::num_threads(n).build_global()` to size rayon's
-// global pool to match the resolved `--threads N`.
+// global pool to match the resolved `--threads N`. The server does this too
+// (added for Timestral in #181).
 //
 // ## Current rationale (why two pools, not one)
 //   - LLM is the hot path: per-task lifecycle, byte-exact output, no
 //     work-stealing reordering. ComputePool gives this for free.
 //   - Other parallel work is stateless batch processing: rayon is simpler
 //     and avoids boilerplate.
-//   - They never run concurrently today (audio conv finishes before LLM
-//     prefill starts), so oversubscription is not an issue.
+//   - In a CLI run audio/diffusion finishes before LLM prefill starts, so
+//     oversubscription is not an issue. In the server two requests can overlap,
+//     and the two pools then run 2×N threads.
 //
-// ## Future unification — preferred direction: migrate audio/vision/qwen35
+// ## Future unification — preferred direction: migrate audio/diffusion
 //    TO ComputePool, NOT LLM to rayon
 //   - LLM is the riskiest surface to change (byte-exact requirement,
 //     every model goes through it). Migrating LLM would require parity
 //     testing across all model variants.
 //   - ComputePool's `compute_with_chunks(n, f)` is a drop-in replacement
 //     for `(0..n).into_par_iter().for_each(...)` — minimal API churn.
-//   - Single-pool architecture would remove the `init_rayon_global_pool`
-//     workaround and the risk of two-pool thread-count drift.
+//   - A single pool would remove the `init_rayon_global_pool` workaround and
+//     the 2×N oversubscription when two server requests overlap.
 //
-//   Affected files when migrating:
-//     src/models/qwen3/asr/model.rs   — encode_convolution (8 Mel chunks)
-//     src/models/qwen3/asr/model.rs   — audio 18 transformer layers (if MT'd)
-//     src/models/vision.rs         — patch parallel (image encoder)
-//     src/models/qwen35.rs         — SSM chunks (2 sites)
+//   Vision is done. Remaining examples:
+//     src/models/qwen3/asr/mel_encoder.rs — mel chunks + F16 projection
+//     src/models/qwen3/tts/codec/conv.rs  — codec convolution
+//     src/models/funasr/vad.rs, src/models/idol/*, src/models/breeze/*
 //
-//   When this work happens, the rayon dependency can be dropped from
-//   Cargo.toml.
+//   Rayon cannot be dropped from Cargo.toml until those paths are migrated.
 // ============================================================================
 
 /// How many times a waiter spins before it lets the core go.
@@ -126,6 +129,8 @@ pub struct ComputePool {
     n_threads: usize,
     inner: Arc<Inner>,
     threads: Vec<std::thread::JoinHandle<()>>,
+    // The workers read one shared job slot until the dispatcher reclaims it.
+    dispatch: Mutex<()>,
 }
 
 struct Inner {
@@ -200,6 +205,7 @@ impl ComputePool {
                     gpu_disabled_workers: AtomicUsize::new(0),
                 }),
                 threads: Vec::new(),
+                dispatch: Mutex::new(()),
             };
         }
 
@@ -239,6 +245,7 @@ impl ComputePool {
             n_threads,
             inner,
             threads,
+            dispatch: Mutex::new(()),
         }
     }
 
@@ -299,6 +306,7 @@ impl ComputePool {
             return;
         }
 
+        let _dispatch = self.dispatch.lock().expect("ComputePool dispatch panicked");
         let boxed = Box::new(f);
         let data_ptr = Box::into_raw(boxed) as usize;
 
@@ -367,6 +375,7 @@ impl ComputePool {
             return;
         }
 
+        let _dispatch = self.dispatch.lock().expect("ComputePool dispatch panicked");
         wait_while(|| self.inner.n_complete.load(Ordering::Acquire) < self.n_threads as i32);
         std::sync::atomic::fence(Ordering::SeqCst);
 
@@ -567,5 +576,34 @@ mod tests {
         let mut seen = seen.lock().unwrap().clone();
         seen.sort_unstable();
         assert_eq!(seen, (0..7).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn concurrent_dispatches_keep_their_own_work() {
+        let pool = ComputePool::new(4);
+        let ready = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..128 {
+                    let calls = AtomicUsize::new(0);
+                    ready.wait();
+                    pool.compute(|_, _| {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                    });
+                    assert_eq!(calls.load(Ordering::Relaxed), pool.n_threads());
+                }
+            });
+            scope.spawn(|| {
+                for _ in 0..128 {
+                    let calls = Arc::new(AtomicUsize::new(0));
+                    let worker_calls = Arc::clone(&calls);
+                    ready.wait();
+                    pool.compute_with_chunks(8, move |_, _| {
+                        worker_calls.fetch_add(1, Ordering::Relaxed);
+                    });
+                    assert_eq!(calls.load(Ordering::Relaxed), 8);
+                }
+            });
+        });
     }
 }

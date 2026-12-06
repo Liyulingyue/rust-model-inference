@@ -245,6 +245,7 @@ fn http_text(
             ..SamplingParams::default()
         },
         images: images.to_vec(),
+        video: None,
     };
     let mut sink = CollectSink::new();
     runtime

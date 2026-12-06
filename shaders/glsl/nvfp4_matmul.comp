@@ -1,0 +1,72 @@
+#version 450
+// NVFP4 (64 elements, 36 B) × Q8_0 activation.
+// Four 16-element groups per block, each with a UE4M3 scale.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer Arena { uint data[]; } arena;
+layout(std430, binding = 1) readonly buffer W0 { uint data[]; } w0;
+layout(std430, binding = 2) readonly buffer W1 { uint data[]; } w1;
+layout(std430, binding = 3) readonly buffer W2 { uint data[]; } w2;
+layout(push_constant) uniform PC {
+    uint q8_word; uint scales_word; uint n_in; uint blocks_per_row;
+    uint output0_word; uint rows0; uint output0_stride;
+    uint output1_word; uint rows1; uint output1_stride;
+    uint output2_word; uint rows2; uint output2_stride;
+    uint group_count; uint reduction_mode; uint input_stride;
+    uint q8_stride; uint scales_stride; uint input_sum_stride;
+    uint q8k_stride; uint q8k_scales_stride; uint token_rows;
+} pc;
+
+const int E2M1_DOUBLED[16] = int[16](0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+
+float nvfp4_scale(uint code) {
+    if (code == 0u || code == 127u) return 0.0;
+    uint exponent = (code >> 3u) & 15u;
+    uint mantissa = code & 7u;
+    if (exponent == 0u) return float(mantissa) / 1024.0;
+    return float((8u + mantissa) << exponent) / 2048.0;
+}
+
+uint weight_word(uint slot, uint index) {
+    return slot == 0u ? w0.data[index] : (slot == 1u ? w1.data[index] : w2.data[index]);
+}
+
+uint weight_byte(uint slot, uint index) {
+    return (weight_word(slot, index >> 2u) >> ((index & 3u) * 8u)) & 0xffu;
+}
+
+int q8(uint index) {
+    uint value = (arena.data[pc.q8_word + (gl_WorkGroupID.z / pc.group_count) * pc.q8_stride + (index >> 2u)]
+        >> ((index & 3u) * 8u)) & 0xffu;
+    return value >= 128u ? int(value) - 256 : int(value);
+}
+
+void main() {
+    uint token_row = gl_WorkGroupID.z / pc.group_count;
+    uint slot = gl_WorkGroupID.z % pc.group_count;
+    uint row = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * 64u
+        + gl_LocalInvocationID.x;
+    uint rows = slot == 0u ? pc.rows0 : (slot == 1u ? pc.rows1 : pc.rows2);
+    if (slot >= pc.group_count || row >= rows) return;
+
+    precise float sum = 0.0;
+    for (uint block = 0u; block < pc.blocks_per_row; ++block) {
+        uint offset = row * pc.blocks_per_row * 36u + block * 36u;
+        for (uint group = 0u; group < 4u; ++group) {
+            int dot = 0;
+            for (uint j = 0u; j < 8u; ++j) {
+                uint packed = weight_byte(slot, offset + 4u + group * 8u + j);
+                dot += E2M1_DOUBLED[packed & 15u] * q8(block * 64u + group * 16u + j);
+                dot += E2M1_DOUBLED[packed >> 4u] * q8(block * 64u + group * 16u + 8u + j);
+            }
+            precise float scale_q8 = uintBitsToFloat(
+                arena.data[pc.scales_word + token_row * pc.scales_stride + block * 2u + group / 2u]);
+            precise float scale_w = nvfp4_scale(weight_byte(slot, offset + group));
+            sum += scale_q8 * scale_w * float(dot);
+        }
+    }
+
+    uint output_word = slot == 0u ? pc.output0_word : (slot == 1u ? pc.output1_word : pc.output2_word);
+    uint output_stride = slot == 0u ? pc.output0_stride
+        : (slot == 1u ? pc.output1_stride : pc.output2_stride);
+    arena.data[output_word + token_row * output_stride + row] = floatBitsToUint(sum);
+}

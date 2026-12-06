@@ -476,6 +476,9 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
                     i += 1;
                 }
             }
+            "--audio-mmproj" => {
+                options.audio_mmproj = Some(required_path_value(args, &mut i, "--audio-mmproj")?);
+            }
             "--clm-head" => {
                 if i + 1 < args.len() {
                     options.clm_head = Some(args[i + 1].as_str().into());
@@ -501,6 +504,9 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
                     options.tts_mmproj = Some(args[i + 1].as_str().into());
                     i += 1;
                 }
+            }
+            "--realtime-vad" => {
+                options.realtime_vad = Some(required_path_value(args, &mut i, "--realtime-vad")?);
             }
             "--qwen-omni-bf16" => {
                 if i + 1 < args.len() {

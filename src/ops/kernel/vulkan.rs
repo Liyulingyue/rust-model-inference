@@ -477,6 +477,45 @@ mod tests {
     }
 
     #[test]
+    fn wrapper_preserves_ggml_prepared_dispatch() {
+        struct Probe;
+        impl Kernel for Probe {
+            fn forward_prequantized(
+                &self,
+                _: &[u8],
+                _: &[f32],
+                _: &mut [f32],
+                _: usize,
+                _: usize,
+                _: usize,
+                _: usize,
+            ) {
+                panic!("expected the GGML prepared path");
+            }
+
+            fn forward_prepared_ggml(
+                &self,
+                input: &[f32],
+                _: &[u8],
+                _: &[f32],
+                _: Option<&[BlockQ8K]>,
+                output: &mut [f32],
+                _: usize,
+                _: usize,
+                _: usize,
+                _: usize,
+            ) {
+                output.copy_from_slice(input);
+            }
+        }
+
+        let wrapped = VulkanKernel::wrap(Box::new(Probe), GGMLType::F32);
+        let mut output = [0.0];
+        wrapped.forward_prepared_ggml(&[3.0], &[], &[], None, &mut output, 1, 1, 0, 1);
+        assert_eq!(output, [3.0]);
+    }
+
+    #[test]
     fn offload_enabled_tracks_explicit_policy_scopes() {
         use crate::compute::ComputePolicy;
         let original = ComputePolicy::legacy();
@@ -1841,6 +1880,14 @@ impl Kernel for VulkanKernel<'_> {
         self.scalar_reference = true;
     }
 
+    fn use_f32_activation(&mut self) {
+        self.inner.use_f32_activation();
+    }
+
+    fn keeps_f32_activation(&self) -> bool {
+        self.inner.keeps_f32_activation()
+    }
+
     fn supports_f16_strict(&self) -> bool {
         self.inner.supports_f16_strict()
     }
@@ -1909,6 +1956,21 @@ impl Kernel for VulkanKernel<'_> {
         self.inner
             .forward_prepared(input, q8, scales, q8k, output, n_in, n_out, ith, nth);
     }
+    fn forward_prepared_ggml(
+        &self,
+        input: &[f32],
+        q8: &[u8],
+        scales: &[f32],
+        q8k: Option<&[BlockQ8K]>,
+        output: &mut [f32],
+        n_in: usize,
+        n_out: usize,
+        ith: usize,
+        nth: usize,
+    ) {
+        self.inner
+            .forward_prepared_ggml(input, q8, scales, q8k, output, n_in, n_out, ith, nth);
+    }
     fn forward_f16_strict(
         &self,
         input: &[f32],
@@ -1941,6 +2003,9 @@ impl Kernel for VulkanKernel<'_> {
             && self
                 .inner
                 .forward_batched_rows(input, output, n_in, n_out, n_tokens, row_start, row_end)
+    }
+    fn supports_embedding_lookup(&self) -> bool {
+        self.inner.supports_embedding_lookup()
     }
     fn embedding_lookup(&self, token_id: u32, n_embd: usize, output: &mut [f32]) {
         self.inner.embedding_lookup(token_id, n_embd, output);

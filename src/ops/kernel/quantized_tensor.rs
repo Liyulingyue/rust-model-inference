@@ -1,10 +1,12 @@
 //! Borrowed weight enum `QuantizedTensor<'a>`: zero-copy from mmap'd GGUF.
 //!
-//! Each variant holds `&'a [u8]` (or `&'a [f32]` for F32) instead of owning
-//! bytes, so models can mmap the GGUF file and dispatch matmul against
-//! the borrowed bytes directly. The companion `QTensorOwned` (in
-//! `qtensor_owned.rs`) is used for cases that need to own bytes — chiefly
-//! `fuse_vstack` for FFN gate+up fusion.
+//! Each variant holds borrowed bytes (`&'a [u8]`) instead of owning them,
+//! so models can mmap the GGUF file and dispatch matmul against the borrowed
+//! bytes directly. `F32` additionally has an in-memory `Vec<f32>` form for
+//! callers that build a matrix at runtime; `F32Bytes` is the zero-copy form
+//! used by `from_bytes`. The companion `QTensorOwned` (in `qtensor_owned.rs`)
+//! is used for cases that need to own bytes — chiefly `fuse_vstack` for FFN
+//! gate+up fusion.
 //!
 //! Construction: prefer `QuantizedTensor::from_bytes(bytes, ggml_type, ...)`
 //! at the GGUF loader layer. Dispatch: `Kernel::forward_prequantized`
@@ -37,8 +39,17 @@ pub struct BF16Weight<'a> {
 /// uses the dequantize-to-f32 path — they do not benefit from the
 /// Q8_0-prequantized fast path.
 pub enum QuantizedTensor<'a> {
+    /// In-memory F32 rows. Used by callers that build a matrix at runtime;
+    /// the kernel converts it to little-endian bytes once.
     F32 {
         data: Vec<f32>,
+        n_in: usize,
+        n_out: usize,
+    },
+    /// F32 weights borrowed from a GGUF or another stable byte slice.
+    /// This is the zero-copy path: the kernel reads the bytes directly.
+    F32Bytes {
+        data: &'a [u8],
         n_in: usize,
         n_out: usize,
     },
@@ -212,6 +223,10 @@ impl<'a> QuantizedTensor<'a> {
             Self::F32 { data, n_in, n_out } => {
                 Box::new(f32::F32Kernel::new(data.clone(), *n_in, *n_out))
             }
+            Self::F32Bytes { data, n_in, n_out } => Box::new(
+                f32::F32Kernel::from_le_bytes(data, *n_in, *n_out)
+                    .expect("F32 byte length must match n_in * n_out * 4"),
+            ),
             Self::F16(w) => Box::new(f16::F16Kernel::new(w.bytes)),
             Self::BF16(w) => Box::new(bf16::BF16Kernel::new(w.bytes)),
             Self::Q8_0 { data, .. } => Box::new(q8_0::Q8Kernel::new(data)),
@@ -436,17 +451,7 @@ impl<'a> QuantizedTensor<'a> {
     /// [`supports`]: QuantizedTensor::supports
     pub fn from_bytes(data: &'a [u8], ggml_type: GGMLType, n_in: usize, n_out: usize) -> Self {
         match ggml_type {
-            GGMLType::F32 => {
-                let f32_data: Vec<f32> = data
-                    .chunks_exact(4)
-                    .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
-                    .collect();
-                Self::F32 {
-                    data: f32_data,
-                    n_in,
-                    n_out,
-                }
-            }
+            GGMLType::F32 => Self::F32Bytes { data, n_in, n_out },
             GGMLType::F16 => Self::F16(F16Weight {
                 bytes: data,
                 n_in,
@@ -568,7 +573,7 @@ impl<'a> QuantizedTensor<'a> {
 
     pub fn ggml_type(&self) -> GGMLType {
         match self {
-            Self::F32 { .. } => GGMLType::F32,
+            Self::F32 { .. } | Self::F32Bytes { .. } => GGMLType::F32,
             Self::F16(_) => GGMLType::F16,
             Self::BF16(_) => GGMLType::BF16,
             Self::Q8_0 { .. } => GGMLType::Q8_0,
@@ -609,6 +614,13 @@ impl<'a> QuantizedTensor<'a> {
                     data.len()
                 }
             }
+            Self::F32Bytes { data, n_in, .. } => {
+                if *n_in != 0 {
+                    *n_in
+                } else {
+                    data.len() / 4
+                }
+            }
             Self::F16(w) => w.n_in,
             Self::BF16(w) => w.n_in,
             Self::Q8_0 { n_cols, .. } => *n_cols,
@@ -643,6 +655,10 @@ impl<'a> QuantizedTensor<'a> {
         };
         match self {
             Self::F32 { data, n_in, n_out } => Box::new(f32::F32Kernel::new(data, n_in, n_out)),
+            Self::F32Bytes { data, n_in, n_out } => Box::new(
+                f32::F32Kernel::from_le_bytes(data, n_in, n_out)
+                    .expect("F32 byte length must match n_in * n_out * 4"),
+            ),
             Self::F16(w) => Box::new(f16::F16Kernel::new(w.bytes)),
             Self::BF16(w) => Box::new(bf16::BF16Kernel::new(w.bytes)),
             Self::Q8_0 { data, .. } => Box::new(q8_0::Q8Kernel::new(data)),
@@ -756,6 +772,13 @@ impl<'a> QuantizedTensor<'a> {
     pub fn n_rows(&self) -> usize {
         match self {
             Self::F32 { data, n_out, .. } => {
+                if *n_out != 0 {
+                    *n_out
+                } else {
+                    usize::from(!data.is_empty())
+                }
+            }
+            Self::F32Bytes { data, n_out, .. } => {
                 if *n_out != 0 {
                     *n_out
                 } else {
@@ -955,6 +978,19 @@ mod tests {
         };
         assert_eq!(q.ggml_type(), GGMLType::Q8_0);
         assert_eq!(q.n_in(), 32);
+    }
+
+    #[test]
+    fn f32_from_bytes_keeps_the_input_slice() {
+        use crate::ops::kernel::Kernel;
+
+        let values = [1.0f32, -2.0, 3.5, 4.0];
+        let bytes = bytemuck::cast_slice(&values);
+        let tensor = QuantizedTensor::from_bytes(bytes, GGMLType::F32, 2, 2);
+        assert!(matches!(&tensor, QuantizedTensor::F32Bytes { .. }));
+        let kernel = tensor.into_kernel();
+        assert_eq!(kernel.weight_bytes().unwrap().as_ptr(), bytes.as_ptr());
+        assert_eq!(kernel.f32_slice().unwrap(), values);
     }
 
     /// After `Q*KWeight<'a>` newtype removal, the K-quant variants are
