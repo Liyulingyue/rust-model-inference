@@ -33,5 +33,30 @@ mod tests {
         assert_eq!(IQ3XXS_GRID.len(), 256);
         assert_eq!(IQ1S_GRID.len(), 2048);
         assert_eq!(KVALUES_IQ4NL.len(), 16);
+        assert_eq!(KEVEN_SIGNS_Q2XS.len(), 1024);
+    }
+
+    /// The expanded sign table and the bitmask table are the same table in
+    /// two encodings, so they have to agree entry by entry.
+    ///
+    /// The scalar kernels read the bitmask form: entry `e` holds one bit per
+    /// value, least significant bit first, and bit `j` is the sign of value
+    /// `j`. The aarch64 NEON kernels read the expanded form, because the
+    /// sign has to be a byte per lane for the vector multiply. This test
+    /// pins the two together, so a table regenerated on one side cannot
+    /// drift away from the other.
+    #[test]
+    fn the_expanded_sign_table_matches_the_bitmask() {
+        for entry in 0..IQ2XS_SIGNS.len() {
+            let mask = IQ2XS_SIGNS[entry];
+            for j in 0..8 {
+                let expanded = KEVEN_SIGNS_Q2XS[entry * 8 + j];
+                let expected = if mask >> j & 1 != 0 { -1 } else { 1 };
+                assert_eq!(
+                    expanded, expected,
+                    "entry {entry} value {j}: the expanded and the bitmask sign tables disagree"
+                );
+            }
+        }
     }
 }

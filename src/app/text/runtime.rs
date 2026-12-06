@@ -20,12 +20,14 @@
 use crate::app::cli::KvFormat;
 use crate::core::tensor::TensorSource;
 use crate::models::llama::trunk::{build_prompt_tokens, LlamaSession};
+use crate::models::sophon_realtime::MediaCapabilities;
 use crate::ops::generation_runtime::StepAction;
 use crate::ops::generation_runtime::{
     Finish, Flow, GeneratedText, GenerationRequest, TextRuntime, TokenSink,
 };
 use crate::ops::sampling::sample_greedy_or_temperature;
 use crate::ops::sampling::{Lfm2MoeSampler, LlamaSampler};
+use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
 
 /// Runtime-level defaults, kept in ONE place.
@@ -59,11 +61,19 @@ pub mod defaults {
 /// 2048 keeps normal images (the docs' apple.png is 117) working while making
 /// the failure explicit instead of a multi-minute hang.
 const MAX_VISION_TOKENS: usize = 2048;
+type Qwen3Prefill = (
+    Vec<u32>,
+    Option<Vec<f32>>,
+    Option<Vec<f32>>,
+    Vec<[usize; 4]>,
+);
+
 /// What a caller needs to construct a runtime.
 ///
 /// Build it with [`RuntimeOptions::from_model`] and override only what the
 /// caller actually wants to change; the remaining fields carry the defaults
 /// above, so the server, tests, and any future front-end cannot disagree.
+#[derive(Clone)]
 pub struct RuntimeOptions {
     pub compute: crate::compute::ComputePolicy,
     pub threads: usize,
@@ -80,6 +90,7 @@ pub struct RuntimeOptions {
     /// image input; without it an image-bearing request fails with a clear
     /// error instead of silently dropping the images.
     pub mmproj: Option<Arc<dyn TensorSource>>,
+    pub audio_mmproj: Option<Arc<dyn TensorSource>>,
     /// How many tokens the MTP draft head may propose per speculative
     /// decoding round. Zero keeps the one-token-at-a-time decode.
     pub mtp_draft: usize,
@@ -116,6 +127,7 @@ impl RuntimeOptions {
             pool,
             tokenizer,
             mmproj: None,
+            audio_mmproj: None,
             mtp_draft: 0,
             dspark_model: None,
             ngram_draft: 0,
@@ -161,6 +173,11 @@ impl RuntimeOptions {
         self
     }
 
+    pub fn with_audio_mmproj(mut self, audio: Option<Arc<dyn TensorSource>>) -> Self {
+        self.audio_mmproj = audio;
+        self
+    }
+
     pub fn with_threads(mut self, threads: usize) -> Self {
         self.threads = threads;
         self
@@ -190,6 +207,14 @@ impl RuntimeOptions {
     pub fn capacity_for(&self, model_n_ctx: usize) -> usize {
         model_n_ctx.min(self.max_context).max(1)
     }
+
+    fn media_capabilities(&self) -> Result<Option<MediaCapabilities>, String> {
+        MediaCapabilities::load(
+            self.source.as_ref(),
+            self.mmproj.as_deref(),
+            self.audio_mmproj.as_deref(),
+        )
+    }
 }
 
 /// Whether a Vulkan request may carry images for `arch`.
@@ -208,11 +233,35 @@ fn vulkan_allows_images(arch: &str) -> bool {
     crate::compute::ComputePolicy::supports_vision(arch)
 }
 
+/// The targets that supply the layer captures the DSpark verification needs.
+///
+/// The dense Qwen3.5 trunk captures the input hidden state of its layers,
+/// and the Inkling 2 loop captures the input hidden state of its visits
+/// (the loop's own cache slots) plus the model's final output.
+pub fn validate_dspark_arch(arch: &str) -> Result<(), String> {
+    if arch == "qwen35" || crate::models::inkling2::is_arch(arch) {
+        return Ok(());
+    }
+    Err(format!(
+        "--dspark-model needs the qwen35 trunk or the inkling2 loop target; architecture \
+         {arch} has no DSpark verify path"
+    ))
+}
+
 /// Build the per-arch runtime. Returns `None` for archs this pass does not
 /// cover (the server keeps its `Fallback` 501 for those).
 pub fn build_text_runtime(
     arch: &str,
     options: RuntimeOptions,
+) -> Result<Box<dyn TextRuntime>, String> {
+    let media = options.media_capabilities()?;
+    build_text_runtime_with_media(arch, options, media)
+}
+
+pub(crate) fn build_text_runtime_with_media(
+    arch: &str,
+    options: RuntimeOptions,
+    media: Option<MediaCapabilities>,
 ) -> Result<Box<dyn TextRuntime>, String> {
     let policy = options.compute;
     policy.check_build()?;
@@ -226,22 +275,15 @@ pub fn build_text_runtime(
         ));
     }
     if options.dspark_model.is_some() {
-        // The DSpark verify path is the qwen35 trunk session's per-layer
-        // capture; an arch without it would silently drop the flag, so it is
-        // rejected here — this is the single dispatch point every entry
-        // (CLI / HTTP / tests) goes through. The verified target is the
-        // dense `qwen35` trunk; `qwen35moe` rides the same trunk forward but
-        // has no verified sidecar pairing yet.
-        if arch != "qwen35" {
-            return Err(format!(
-                "--dspark-model needs the qwen35 trunk target; architecture {arch} has no \
-                 DSpark verify path"
-            ));
-        }
+        validate_dspark_arch(arch)?;
         // The device forward does not capture the per-layer inputs the
         // draft's encoder needs (the device-parity TODO), so the strict
         // device policy with a sidecar is an error, not a fallback.
-        if policy == crate::compute::ComputePolicy::Vulkan {
+        // The Inkling 2 loop is the exception: its layer visits always run
+        // on the CPU, and only its LM head is on the device.
+        if policy == crate::compute::ComputePolicy::Vulkan
+            && !crate::models::inkling2::is_arch(arch)
+        {
             return Err(
                 "--dspark-model needs the CPU target path: the Vulkan forward does not \
                  capture the per-layer hidden states the draft encodes"
@@ -298,13 +340,17 @@ pub fn build_text_runtime(
         // qwen3moe shares the Qwen3 model + session + Qwen3Input surface with
         // qwen3, minus the vision path. qwen2vl / qwen3vlmoe add their own
         // projector family, which the image path handles.
-        Box::new(Qwen3TextRuntime::new(options)?)
+        Box::new(Qwen3TextRuntime::new_with_media(options, media)?)
     } else if matches!(arch, "qwen35" | "qwen35moe" | "edge0" | "sensenova_loop") {
         Box::new(HybridTextRuntime::new(options)?)
     } else if arch == "lfm2moe" {
         Box::new(Lfm2MoeTextRuntime::new(options)?)
     } else if arch == "aion_instruct" {
         Box::new(crate::models::aion::runtime::AionTextRuntime::new(options)?)
+    } else if crate::models::inkling2::is_arch(arch) {
+        Box::new(crate::models::inkling2::runtime::InklingTextRuntime::new(
+            options,
+        )?)
     } else if arch == "lfm3" {
         Box::new(crate::models::lfm3::runtime::Lfm3TextRuntime::new(options)?)
     } else if arch == "falcon-h1" {
@@ -347,12 +393,27 @@ impl TextRuntime for ComputeTextRuntime {
     fn context_length(&self) -> usize {
         self.inner.context_length()
     }
+    fn fork_audio_scorer(&self) -> Option<Box<dyn TextRuntime>> {
+        Some(Box::new(Self {
+            inner: self.inner.fork_audio_scorer()?,
+            policy: self.policy,
+        }))
+    }
     fn validate_request(
         &self,
         token_ids: &[u32],
         images: &[Vec<u8>],
         max_new_tokens: usize,
     ) -> Result<(), String> {
+        self.preflight_prompt(token_ids, images, max_new_tokens)?;
+        Ok(())
+    }
+    fn preflight_prompt(
+        &self,
+        token_ids: &[u32],
+        images: &[Vec<u8>],
+        max_new_tokens: usize,
+    ) -> Result<Option<usize>, String> {
         if self.policy == crate::compute::ComputePolicy::Vulkan
             && !images.is_empty()
             && !vulkan_allows_images(self.inner.arch())
@@ -363,7 +424,10 @@ impl TextRuntime for ComputeTextRuntime {
             ));
         }
         self.inner
-            .validate_request(token_ids, images, max_new_tokens)
+            .preflight_prompt(token_ids, images, max_new_tokens)
+    }
+    fn validate_video_request(&self, request: &GenerationRequest) -> Result<(), String> {
+        self.inner.validate_video_request(request)
     }
     fn generate(
         &mut self,
@@ -382,6 +446,49 @@ impl TextRuntime for ComputeTextRuntime {
         let _scope = self.policy.enter_legacy_scope();
         self.inner.generate(request, sink)
     }
+
+    fn validate_audio_capability(&self) -> Result<(), String> {
+        let _scope = self.policy.enter_legacy_scope();
+        self.inner.validate_audio_capability()
+    }
+
+    fn validate_audio_request(
+        &self,
+        request: &GenerationRequest,
+        audio: &[Vec<f32>],
+    ) -> Result<(), String> {
+        let _scope = self.policy.enter_legacy_scope();
+        self.inner.validate_audio_request(request, audio)
+    }
+
+    fn generate_audio(
+        &mut self,
+        request: &GenerationRequest,
+        audio: &[Vec<f32>],
+        sink: &mut dyn TokenSink,
+    ) -> Result<GeneratedText, String> {
+        let _scope = self.policy.enter_legacy_scope();
+        self.inner.generate_audio(request, audio, sink)
+    }
+
+    fn audio_logits(&mut self, ids: &[u32], audio: &[Vec<f32>]) -> Result<Vec<f32>, String> {
+        let _scope = self.policy.enter_legacy_scope();
+        self.inner.audio_logits(ids, audio)
+    }
+
+    fn audio_request_logits(
+        &mut self,
+        request: &GenerationRequest,
+        audio: &[Vec<f32>],
+    ) -> Result<Vec<f32>, String> {
+        let _scope = self.policy.enter_legacy_scope();
+        self.inner.audio_request_logits(request, audio)
+    }
+
+    fn logits(&mut self, request: &GenerationRequest) -> Result<Vec<f32>, String> {
+        let _scope = self.policy.enter_legacy_scope();
+        self.inner.logits(request)
+    }
 }
 
 /// Read `general.architecture` as an owned string, defaulting to empty.
@@ -391,6 +498,18 @@ fn arch_of(source: &Arc<dyn TensorSource>) -> String {
         .and_then(|v| v.to_string_val())
         .map(|value| value.to_string())
         .unwrap_or_default()
+}
+
+fn audio_fingerprint(audio: &[Vec<f32>]) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    audio.len().hash(&mut hasher);
+    for samples in audio {
+        samples.len().hash(&mut hasher);
+        for value in samples {
+            value.to_bits().hash(&mut hasher);
+        }
+    }
+    hasher.finish()
 }
 
 /// Shared decode helpers used by the adapters below.
@@ -561,10 +680,23 @@ pub struct Qwen3TextRuntime {
     /// Held so capacity / batch come from the one place that owns them.
     options: RuntimeOptions,
     arch: String,
+    media: Option<MediaCapabilities>,
+    audio_cache: Option<(
+        u64,
+        Vec<crate::models::sophon_realtime::audio::AudioEmbeddings>,
+    )>,
 }
 
 impl Qwen3TextRuntime {
     pub fn new(options: RuntimeOptions) -> Result<Self, String> {
+        let media = options.media_capabilities()?;
+        Self::new_with_media(options, media)
+    }
+
+    fn new_with_media(
+        options: RuntimeOptions,
+        media: Option<MediaCapabilities>,
+    ) -> Result<Self, String> {
         options.compute.check_build()?;
         options
             .compute
@@ -601,6 +733,8 @@ impl Qwen3TextRuntime {
             threads: options.threads,
             options,
             arch,
+            media,
+            audio_cache: None,
         })
     }
 }
@@ -610,12 +744,99 @@ impl TextRuntime for Qwen3TextRuntime {
         &self.arch
     }
 
+    fn fork_audio_scorer(&self) -> Option<Box<dyn TextRuntime>> {
+        self.media?;
+        Some(Box::new(Self {
+            model: self.model.clone(),
+            tokenizer: self.tokenizer.clone(),
+            pool: self.pool.clone(),
+            mmproj: self.mmproj.clone(),
+            threads: self.threads,
+            options: self.options.clone(),
+            arch: self.arch.clone(),
+            media: self.media,
+            audio_cache: None,
+        }))
+    }
+
     fn context_length(&self) -> usize {
-        if self.arch == "mage_vl" {
+        if self.arch == "mage_vl" || self.media.is_some() {
             self.options.capacity_for(self.model.config().n_ctx)
         } else {
             self.model.config().n_ctx
         }
+    }
+
+    fn validate_request(
+        &self,
+        token_ids: &[u32],
+        images: &[Vec<u8>],
+        max_new_tokens: usize,
+    ) -> Result<(), String> {
+        self.preflight_prompt(token_ids, images, max_new_tokens)?;
+        Ok(())
+    }
+
+    fn preflight_prompt(
+        &self,
+        token_ids: &[u32],
+        images: &[Vec<u8>],
+        max_new_tokens: usize,
+    ) -> Result<Option<usize>, String> {
+        let Some(media) = self.media else {
+            return Ok(None);
+        };
+        let mut prompt_len = token_ids.len();
+        if !images.is_empty() {
+            let source = self.mmproj.as_ref().filter(|_| media.video).ok_or(
+                "image input requires a vision projector; start the server with --mmproj <path>",
+            )?;
+            let config = crate::models::qwen3::vision::clip_config::ClipVisionConfig::from_source(
+                source.as_ref(),
+            )?;
+            let mut rows = 0usize;
+            for bytes in images {
+                let image = crate::app::media::decode_image_bytes(bytes)?;
+                let grid = crate::models::qwen3::vision::qwen_smart_resize(
+                    image.width() as usize,
+                    image.height() as usize,
+                    &config,
+                )?;
+                rows = rows
+                    .checked_add(grid.token_count())
+                    .ok_or("vision token count overflow")?;
+            }
+            if rows > MAX_VISION_TOKENS {
+                return Err(format!("image(s) expand to {rows} vision tokens, over the {MAX_VISION_TOKENS} token budget; downscale the image before sending"));
+            }
+            let placeholders = self
+                .tokenizer
+                .special_token_id("image_pad")
+                .map_or(0, |pad| token_ids.iter().filter(|&&id| id == pad).count());
+            prompt_len = if placeholders == 0 {
+                images
+                    .len()
+                    .checked_mul(2)
+                    .and_then(|markers| prompt_len.checked_add(markers))
+                    .and_then(|len| len.checked_add(rows))
+            } else {
+                if placeholders != images.len() {
+                    return Err("Image placeholder count does not match attached images".into());
+                }
+                (prompt_len - placeholders).checked_add(rows)
+            }
+            .ok_or("context length overflow")?;
+        }
+        let capacity = prompt_len
+            .checked_add(max_new_tokens)
+            .ok_or("context length overflow")?;
+        if capacity > self.context_length() {
+            return Err(format!(
+                "request needs {capacity} tokens, exceeds context limit {}",
+                self.context_length()
+            ));
+        }
+        Ok(Some(prompt_len))
     }
 
     fn generate(
@@ -624,6 +845,21 @@ impl TextRuntime for Qwen3TextRuntime {
         sink: &mut dyn TokenSink,
     ) -> Result<GeneratedText, String> {
         let _scope = self.options.compute.enter_legacy_scope();
+        if request.video.is_some() {
+            let (ids, embeddings, deepstack, positions) =
+                self.prepare_video_prefill(request, &[])?;
+            return self.generate_input(
+                request,
+                sink,
+                crate::models::qwen3::Qwen3Input {
+                    token_ids: &ids,
+                    positions: &positions,
+                    embeddings: embeddings.as_deref(),
+                    deepstack_embeddings: deepstack.as_deref(),
+                },
+            );
+        }
+        self.validate_request(&request.token_ids, &request.images, request.max_new_tokens)?;
         if self.options.compute == crate::compute::ComputePolicy::Vulkan
             && !request.images.is_empty()
             && !vulkan_allows_images(&self.arch)
@@ -634,13 +870,6 @@ impl TextRuntime for Qwen3TextRuntime {
             ));
         }
         let capacity = self.options.capacity_for(self.model.config().n_ctx);
-        let mut session = crate::models::qwen3::Qwen3Session::new_with_compute(
-            &self.model,
-            capacity,
-            self.options.kv_format,
-            crate::KvLifecycle::Ephemeral,
-            self.options.compute,
-        )?;
         // Image path for qwen3vl: encode through the Qwen3-VL projector, splice
         // the placeholder run into the user turn, then inject the projected
         // embeddings AND the per-layer deepstack features. Mirrors
@@ -686,12 +915,285 @@ impl TextRuntime for Qwen3TextRuntime {
                 self.prepare_qwen3vl_image_prefill(&request.token_ids, &request.images)?
             }
         };
-        let input = crate::models::qwen3::Qwen3Input {
-            token_ids: &token_ids,
+        self.generate_input(
+            request,
+            sink,
+            crate::models::qwen3::Qwen3Input {
+                token_ids: &token_ids,
+                positions: &positions,
+                embeddings: embeddings.as_deref(),
+                deepstack_embeddings: deepstack.as_deref(),
+            },
+        )
+    }
+
+    fn validate_audio_capability(&self) -> Result<(), String> {
+        self.audio_decoder().map(|_| ())
+    }
+
+    fn validate_video_request(&self, request: &GenerationRequest) -> Result<(), String> {
+        self.validate_video_context(request, &request.token_ids)
+    }
+
+    fn validate_audio_request(
+        &self,
+        request: &GenerationRequest,
+        audio: &[Vec<f32>],
+    ) -> Result<(), String> {
+        let ids =
+            self.audio_decoder()?
+                .validate(&request.token_ids, audio, request.max_new_tokens)?;
+        if request.video.is_some() {
+            self.validate_video_context(request, &ids)
+        } else {
+            self.validate_request(&ids, &request.images, request.max_new_tokens)
+        }
+    }
+
+    fn generate_audio(
+        &mut self,
+        request: &GenerationRequest,
+        audio: &[Vec<f32>],
+        sink: &mut dyn TokenSink,
+    ) -> Result<GeneratedText, String> {
+        let _scope = self.options.compute.enter_legacy_scope();
+        let (ids, embeddings, deepstack, positions) = if request.video.is_some() {
+            self.prepare_video_prefill(request, audio)?
+        } else if request.images.is_empty() {
+            let input =
+                self.audio_decoder()?
+                    .prepare(&request.token_ids, audio, request.max_new_tokens)?;
+            (
+                input.token_ids,
+                Some(input.embeddings),
+                None,
+                input.positions,
+            )
+        } else {
+            self.prepare_audio_image_prefill(request, audio)?
+        };
+        self.generate_input(
+            request,
+            sink,
+            crate::models::qwen3::Qwen3Input {
+                token_ids: &ids,
+                positions: &positions,
+                embeddings: embeddings.as_deref(),
+                deepstack_embeddings: deepstack.as_deref(),
+            },
+        )
+    }
+
+    fn audio_logits(&mut self, ids: &[u32], audio: &[Vec<f32>]) -> Result<Vec<f32>, String> {
+        let _scope = self.options.compute.enter_legacy_scope();
+        let fingerprint = audio_fingerprint(audio);
+        let cached = match self.audio_cache.take() {
+            Some((hash, encoded)) if hash == fingerprint => Some(encoded),
+            _ => None,
+        };
+        let mut cache_entry = None;
+        let result = {
+            let decoder = self.audio_decoder()?;
+            let encoded = match cached {
+                Some(encoded) => encoded,
+                None => decoder.encode_audio(audio)?,
+            };
+            let result = decoder.logits_encoded(
+                ids,
+                &encoded,
+                self.options.kv_format,
+                self.options.prefill_batch_size,
+                self.options.compute,
+            );
+            if result.is_ok() {
+                cache_entry = Some(encoded);
+            }
+            result
+        };
+        if let Some(encoded) = cache_entry {
+            self.audio_cache = Some((fingerprint, encoded));
+        }
+        result
+    }
+
+    fn logits(&mut self, request: &GenerationRequest) -> Result<Vec<f32>, String> {
+        let _scope = self.options.compute.enter_legacy_scope();
+        self.validate_request(&request.token_ids, &request.images, 1)?;
+        let (ids, embeddings, deepstack, positions) = if request.video.is_some() {
+            self.prepare_video_prefill(request, &[])?
+        } else if request.images.is_empty() {
+            (
+                request.token_ids.clone(),
+                None,
+                None,
+                crate::models::qwen3::trunk::qwen_text_positions(request.token_ids.len()),
+            )
+        } else {
+            self.prepare_qwen3vl_image_prefill(&request.token_ids, &request.images)?
+        };
+        self.prefill_logits(crate::models::qwen3::Qwen3Input {
+            token_ids: &ids,
             positions: &positions,
             embeddings: embeddings.as_deref(),
             deepstack_embeddings: deepstack.as_deref(),
+        })
+    }
+
+    fn audio_request_logits(
+        &mut self,
+        request: &GenerationRequest,
+        audio: &[Vec<f32>],
+    ) -> Result<Vec<f32>, String> {
+        if request.images.is_empty() && request.video.is_none() {
+            return self.audio_logits(&request.token_ids, audio);
+        }
+        let _scope = self.options.compute.enter_legacy_scope();
+        let (ids, embeddings, deepstack, positions) = if request.video.is_some() {
+            self.prepare_video_prefill(request, audio)?
+        } else {
+            self.prepare_audio_image_prefill(request, audio)?
         };
+        self.prefill_logits(crate::models::qwen3::Qwen3Input {
+            token_ids: &ids,
+            positions: &positions,
+            embeddings: embeddings.as_deref(),
+            deepstack_embeddings: deepstack.as_deref(),
+        })
+    }
+}
+
+impl Qwen3TextRuntime {
+    fn validate_video_context(
+        &self,
+        request: &GenerationRequest,
+        ids: &[u32],
+    ) -> Result<(), String> {
+        use crate::models::sophon_realtime;
+        let media = self
+            .media
+            .ok_or("this text runtime does not support video input")?;
+        if !media.video {
+            return Err("video input requires --mmproj with the vision component".into());
+        }
+        let video = request.video.as_deref().ok_or("missing video input")?;
+        let ids = sophon_realtime::video::expand_ids(&self.tokenizer, ids, video)?;
+        self.validate_request(&ids, &request.images, request.max_new_tokens)
+    }
+
+    fn prepare_video_prefill(
+        &self,
+        request: &GenerationRequest,
+        audio: &[Vec<f32>],
+    ) -> Result<Qwen3Prefill, String> {
+        use crate::models::sophon_realtime;
+        let decoder = (!audio.is_empty())
+            .then(|| self.audio_decoder())
+            .transpose()?;
+        let expanded = decoder
+            .as_ref()
+            .map(|decoder| decoder.validate(&request.token_ids, audio, request.max_new_tokens))
+            .transpose()?;
+        let ids = expanded.as_deref().unwrap_or(&request.token_ids);
+        self.validate_video_context(request, ids)?;
+        let images = request
+            .images
+            .iter()
+            .map(|bytes| crate::app::media::decode_image_bytes(bytes))
+            .collect::<Result<Vec<_>, _>>()?;
+        let source = self.mmproj.as_deref().ok_or("missing video projector")?;
+        let video = request.video.as_deref().ok_or("missing video input")?;
+        let mut input = sophon_realtime::video::prepare(
+            &self.model,
+            source,
+            self.pool.clone(),
+            ids,
+            &images,
+            video,
+        )?;
+        if let Some(decoder) = decoder {
+            let audio = decoder.encode_audio(audio)?;
+            sophon_realtime::audio::inject_audio_rows(
+                &self.model,
+                &input.ids,
+                &audio,
+                &mut input.embeddings,
+            )?;
+        }
+        Ok((
+            input.ids,
+            Some(input.embeddings),
+            Some(input.deepstack),
+            input.positions,
+        ))
+    }
+
+    fn prefill_logits(
+        &self,
+        input: crate::models::qwen3::Qwen3Input<'_>,
+    ) -> Result<Vec<f32>, String> {
+        let mut session = crate::models::qwen3::Qwen3Session::new_with_compute(
+            &self.model,
+            self.options.capacity_for(self.model.config().n_ctx),
+            self.options.kv_format,
+            crate::KvLifecycle::Ephemeral,
+            self.options.compute,
+        )?;
+        session
+            .forward_logits(input, self.options.prefill_batch_size)
+            .map(|(logits, _)| logits)
+    }
+
+    fn prepare_audio_image_prefill(
+        &self,
+        request: &GenerationRequest,
+        audio: &[Vec<f32>],
+    ) -> Result<Qwen3Prefill, String> {
+        let decoder = self.audio_decoder()?;
+        let ids = decoder.validate(&request.token_ids, audio, request.max_new_tokens)?;
+        self.validate_request(&ids, &request.images, request.max_new_tokens)?;
+        let (ids, mut embeddings, deepstack, positions) =
+            self.prepare_qwen3vl_image_prefill(&ids, &request.images)?;
+        let encoded = decoder.encode_audio(audio)?;
+        crate::models::sophon_realtime::audio::inject_audio_rows(
+            &self.model,
+            &ids,
+            &encoded,
+            embeddings
+                .as_deref_mut()
+                .ok_or("missing vision embeddings")?,
+        )?;
+        Ok((ids, embeddings, deepstack, positions))
+    }
+
+    fn audio_decoder(
+        &self,
+    ) -> Result<crate::models::sophon_realtime::audio::AudioDecoder<'_>, String> {
+        crate::models::sophon_realtime::audio::AudioDecoder::new(
+            self.options.source.as_ref(),
+            &self.model,
+            self.options
+                .audio_mmproj
+                .as_deref()
+                .or(self.mmproj.as_deref()),
+            self.options.capacity_for(self.model.config().n_ctx),
+            self.options.compute,
+        )
+    }
+
+    fn generate_input(
+        &self,
+        request: &GenerationRequest,
+        sink: &mut dyn TokenSink,
+        input: crate::models::qwen3::Qwen3Input<'_>,
+    ) -> Result<GeneratedText, String> {
+        let capacity = self.options.capacity_for(self.model.config().n_ctx);
+        let mut session = crate::models::qwen3::Qwen3Session::new_with_compute(
+            &self.model,
+            capacity,
+            self.options.kv_format,
+            crate::KvLifecycle::Ephemeral,
+            self.options.compute,
+        )?;
         let options_qwen3 = crate::models::qwen3::Qwen3GenerateOptions {
             max_new_tokens: request.max_new_tokens,
             temperature: request.sampling.temperature,
@@ -740,15 +1242,7 @@ impl Qwen3TextRuntime {
         &self,
         prompt_ids: &[u32],
         images: &[Vec<u8>],
-    ) -> Result<
-        (
-            Vec<u32>,
-            Option<Vec<f32>>,
-            Option<Vec<f32>>,
-            Vec<[usize; 4]>,
-        ),
-        String,
-    > {
+    ) -> Result<Qwen3Prefill, String> {
         let mmproj = self.mmproj.as_ref().ok_or_else(|| {
             "image input requires a vision projector; start the server with --mmproj <path>"
                 .to_string()
@@ -819,12 +1313,6 @@ impl Qwen3TextRuntime {
         }
         if rows_total == 0 {
             return Err("Vision encoder produced zero image tokens".into());
-            if rows_total > MAX_VISION_TOKENS {
-                return Err(format!(
-                    "image(s) expand to {rows_total} vision tokens, over the {MAX_VISION_TOKENS} \
-            token budget; downscale the image before sending"
-                ));
-            }
         }
 
         // Qwen2.5-Omni requires the modality-aware system turn before the user
@@ -854,21 +1342,35 @@ impl Qwen3TextRuntime {
         base_ids.extend_from_slice(prompt_ids);
         let prompt_ids = &base_ids[..];
 
-        // Splice `[vision_start][image_pad x rows][vision_end]` right after the
-        // user turn's role tokens.
-        let mut user_prefix = vec![im_start];
-        user_prefix.extend(self.tokenizer.encode("user\n", Default::default()));
-        let insert_at = prompt_ids
-            .windows(user_prefix.len())
-            .rposition(|window| window == user_prefix)
-            .map(|start| start + user_prefix.len())
-            .ok_or("Image prompt requires a user turn")?;
-        let mut token_ids = Vec::with_capacity(prompt_ids.len() + rows_total + 2);
-        token_ids.extend_from_slice(&prompt_ids[..insert_at]);
-        token_ids.push(vision_start);
-        token_ids.extend(std::iter::repeat(image_pad).take(rows_total));
-        token_ids.push(vision_end);
-        token_ids.extend_from_slice(&prompt_ids[insert_at..]);
+        let separate_images = self.media.is_some();
+        let token_ids = if separate_images && prompt_ids.contains(&image_pad) {
+            let counts: Vec<_> = grid_shapes.iter().map(|(h, w)| h * w).collect();
+            crate::prompt::jinja::expand_vision_placeholders(prompt_ids, image_pad, &counts)?
+        } else {
+            // With ChatML, insert the vision span inside the last user turn.
+            let mut user_prefix = vec![im_start];
+            user_prefix.extend(self.tokenizer.encode("user\n", Default::default()));
+            let insert_at = prompt_ids
+                .windows(user_prefix.len())
+                .rposition(|window| window == user_prefix)
+                .map(|start| start + user_prefix.len())
+                .ok_or("Image prompt requires a user turn")?;
+            let mut ids = Vec::with_capacity(prompt_ids.len() + rows_total + 2);
+            ids.extend_from_slice(&prompt_ids[..insert_at]);
+            if separate_images {
+                for (h, w) in &grid_shapes {
+                    ids.push(vision_start);
+                    ids.extend(std::iter::repeat_n(image_pad, h * w));
+                    ids.push(vision_end);
+                }
+            } else {
+                ids.push(vision_start);
+                ids.extend(std::iter::repeat_n(image_pad, rows_total));
+                ids.push(vision_end);
+            }
+            ids.extend_from_slice(&prompt_ids[insert_at..]);
+            ids
+        };
 
         // Embedding lookup + media injection + media positions, in that order.
         let mut embeddings = self.model.embed_tokens(&token_ids)?;
@@ -1295,6 +1797,7 @@ impl TextRuntime for HybridTextRuntime {
             let mut dflash = crate::models::dflash::DflashSession::new(
                 dflash_weights,
                 token_embd,
+                None,
                 self.pool.n_threads(),
                 capacity,
                 self.prefill_batch_size.max(dspark_drafts + 1),
@@ -1554,6 +2057,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn audio_fingerprint_reuses_equal_audio_and_separates_changes() {
+        let audio = vec![vec![0.0f32; 8], vec![1.0, -1.0, 0.5]];
+        assert_eq!(
+            super::audio_fingerprint(&audio),
+            super::audio_fingerprint(&audio.clone())
+        );
+        let mut changed = audio.clone();
+        changed[1][1] = -2.0;
+        assert_ne!(
+            super::audio_fingerprint(&audio),
+            super::audio_fingerprint(&changed)
+        );
+        assert_ne!(
+            super::audio_fingerprint(&audio),
+            super::audio_fingerprint(&[vec![0.0f32; 8]])
+        );
+    }
+
     /// The whole point of `RuntimeOptions::defaults`: they must equal what the
     /// CLI resolves for the same (absent) flags. If the CLI changes a default,
     /// this test fails and forces both to move together.
@@ -1624,7 +2146,14 @@ mod tests {
         // The gate is capability, not device path: an arch with a vision path
         // takes images on every policy, and one without it is rejected with a
         // message that says so.
-        for arch in ["qwen35", "edge0", "sensenova_loop"] {
+        for arch in [
+            "qwen3vl",
+            "qwen3vlmoe",
+            "qwen2vl",
+            "qwen35",
+            "edge0",
+            "sensenova_loop",
+        ] {
             runtime.inner = Box::new(Probe(arch, ComputePolicy::Vulkan));
             assert_eq!(
                 runtime
@@ -1697,6 +2226,15 @@ mod tests {
                 "arch {arch}: {error}"
             );
         }
+    }
+
+    /// The Inkling 2 loop captures the taps the DSpark draft encodes (the
+    /// tapped visits' input hidden states and the model's final output),
+    /// so the sidecar is accepted there.
+    #[test]
+    fn dspark_sidecar_is_accepted_for_the_inkling2_loop() {
+        assert!(super::validate_dspark_arch("inkling2_loop").is_ok());
+        assert!(super::validate_dspark_arch("inkling2").is_ok());
     }
 
     /// Same entry-coverage rule for the n-gram draft: the flag may never be
@@ -1787,6 +2325,147 @@ mod tests {
             ngram_draft: 0,
             ngram_lookup: crate::core::ngram::NGRAM_SIMPLE_SIZE_N,
         }
+    }
+
+    #[test]
+    fn sophon_preflight_counts_image_tokens_before_inference() {
+        use super::*;
+        use crate::core::tensor::{MetaValue, MetaValueType};
+        struct Source(std::collections::HashMap<String, MetaValue>);
+        impl TensorSource for Source {
+            fn metadata(&self, key: &str) -> Option<&MetaValue> {
+                self.0.get(key)
+            }
+            fn tensor_info(&self, _: &str) -> Option<&crate::core::tensor::TensorInfo> {
+                None
+            }
+            fn tensor_slice(&self, _: &str) -> Option<&[u8]> {
+                panic!("preflight must not run inference")
+            }
+        }
+        let tokenizer = Arc::new(stub_tokenizer());
+        let pool = Arc::new(crate::core::thread_pool::ComputePool::new(1));
+        let source = Arc::new(Source(
+            [(
+                "sophon_realtime.component".into(),
+                MetaValue::String("thinker".into()),
+            )]
+            .into(),
+        ));
+        let options = RuntimeOptions::from_model(source, pool.clone(), tokenizer.clone())
+            .with_max_context(64);
+        let mut runtime = Qwen3TextRuntime {
+            model: Arc::new(crate::models::qwen3::trunk::tests::test_model(
+                tokenizer.clone(),
+                128,
+                32,
+            )),
+            tokenizer,
+            pool,
+            mmproj: None,
+            threads: 1,
+            options,
+            arch: "qwen3vl".into(),
+            media: Some(MediaCapabilities {
+                audio: false,
+                video: false,
+            }),
+            audio_cache: None,
+        };
+        assert_eq!(runtime.context_length(), 64);
+        assert!(runtime
+            .validate_request(&[0; 63], &[], 2)
+            .unwrap_err()
+            .contains("exceeds context limit 64"));
+        assert!(runtime
+            .validate_request(&[0], &[], usize::MAX)
+            .unwrap_err()
+            .contains("overflow"));
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(256, 256)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let images = vec![png.into_inner()];
+        assert!(runtime
+            .validate_request(&[0; 14], &images, 2)
+            .unwrap_err()
+            .contains("requires a vision projector"));
+        let mut metadata: std::collections::HashMap<String, MetaValue> = [
+            ("general.architecture", "clip"),
+            ("sophon_realtime.component", "vision"),
+            (
+                "sophon_realtime.source_revision",
+                crate::models::sophon_realtime::SOURCE_REVISION,
+            ),
+            ("clip.projector_type", "qwen3vl_merger"),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.into(), MetaValue::String(value.into())))
+        .collect();
+        metadata.extend(
+            [
+                ("image_size", 256),
+                ("patch_size", 16),
+                ("spatial_merge_size", 2),
+                ("embedding_length", 1152),
+                ("feed_forward_length", 4304),
+                ("block_count", 27),
+                ("attention.head_count", 16),
+                ("projection_dim", 5120),
+            ]
+            .into_iter()
+            .map(|(key, value)| (format!("clip.vision.{key}"), MetaValue::Uint32(value))),
+        );
+        metadata.insert(
+            "clip.vision.attention.layer_norm_epsilon".into(),
+            MetaValue::Float32(1e-6),
+        );
+        metadata.insert(
+            "clip.vision.is_deepstack_layers".into(),
+            MetaValue::Array(
+                MetaValueType::Bool,
+                (0..27)
+                    .map(|i| MetaValue::Bool([8, 16, 24].contains(&i)))
+                    .collect(),
+            ),
+        );
+        runtime.mmproj = Some(Arc::new(Source(metadata)));
+        runtime.media = MediaCapabilities::load(
+            runtime.options.source.as_ref(),
+            runtime.mmproj.as_deref(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            runtime.validate_request(&[0; 14], &images, 2).unwrap_err(),
+            "request needs 82 tokens, exceeds context limit 64"
+        );
+        let marker = runtime.tokenizer.special_token_id("image_pad").unwrap();
+        assert_eq!(
+            runtime.preflight_prompt(&[marker], &images, 0).unwrap(),
+            Some(64)
+        );
+        assert_eq!(
+            runtime.preflight_prompt(&[], &images, 0).unwrap_err(),
+            "request needs 66 tokens, exceeds context limit 64"
+        );
+        assert!(runtime
+            .validate_request(&[marker, marker], &images, 0)
+            .unwrap_err()
+            .contains("placeholder count"));
+        let mut request = GenerationRequest::new(vec![0; 14], 2);
+        request.images = images;
+        assert!(runtime
+            .logits(&request)
+            .unwrap_err()
+            .contains("exceeds context limit 64"));
+        assert!(runtime
+            .generate(
+                &request,
+                &mut crate::ops::generation_runtime::CollectSink::new()
+            )
+            .unwrap_err()
+            .contains("exceeds context limit 64"));
     }
 
     #[test]

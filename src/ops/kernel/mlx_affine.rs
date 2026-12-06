@@ -238,6 +238,10 @@ impl Kernel for MlxAffineKernel<'_> {
         }
     }
 
+    fn supports_embedding_lookup(&self) -> bool {
+        true
+    }
+
     fn embedding_lookup(&self, token_id: u32, n_embd: usize, out: &mut [f32]) {
         assert_eq!(n_embd, self.n_in);
         assert!((token_id as usize) < self.n_out);

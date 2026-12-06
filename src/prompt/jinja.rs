@@ -185,11 +185,49 @@ impl JinjaChatTemplate {
         let mut env = self.env.clone();
         env.add_filter(
             "tojson",
-            |value: minijinja::Value| -> Result<String, minijinja::Error> {
+            |value: minijinja::Value,
+             args: minijinja::value::Kwargs|
+             -> Result<String, minijinja::Error> {
+                // The official Inkling 2 template asks for Python's
+                // `json.dumps` options: `sort_keys=true` and
+                // `separators=(",", ":")`. Without them the tool declaration
+                // block cannot be rendered. The defaults keep the previous
+                // output byte for byte.
+                let sort_keys = match args.get::<Option<minijinja::Value>>("sort_keys")? {
+                    Some(value) => value.is_true(),
+                    None => false,
+                };
+                let separators = args.get::<Option<minijinja::Value>>("separators")?;
+                args.assert_all_used()?;
                 let value = serde_json::to_value(value).map_err(|e| {
                     minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, e.to_string())
                 })?;
-                serialize_json(&value, true)
+                let (item, key) = match separators {
+                    Some(value) => {
+                        let invalid = || {
+                            minijinja::Error::new(
+                                minijinja::ErrorKind::InvalidOperation,
+                                "tojson: separators must be a pair of strings",
+                            )
+                        };
+                        let pair = serde_json::to_value(value).map_err(|_| invalid())?;
+                        let items = pair.as_array().ok_or_else(invalid)?;
+                        if items.len() != 2 {
+                            return Err(invalid());
+                        }
+                        (
+                            items[0].as_str().unwrap_or(", ").to_owned(),
+                            items[1].as_str().unwrap_or(": ").to_owned(),
+                        )
+                    }
+                    None => (", ".to_owned(), ": ".to_owned()),
+                };
+                let value = if sort_keys {
+                    sorted_keys(&value)
+                } else {
+                    value
+                };
+                serialize_json_with(&value, true, &item, &key)
                     .map_err(|e| minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, e))
             },
         );
@@ -210,21 +248,59 @@ pub(crate) fn python_json(value: &Value) -> Result<String, String> {
     serialize_json(value, false)
 }
 
+/// Sort every object's keys, the way Python's `json.dumps(sort_keys=True)`
+/// does.
+fn sorted_keys(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut sorted = serde_json::Map::new();
+            for key in keys {
+                sorted.insert(key.clone(), sorted_keys(&map[key]));
+            }
+            Value::Object(sorted)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(sorted_keys).collect()),
+        other => other.clone(),
+    }
+}
+
 fn serialize_json(value: &Value, python_floats: bool) -> Result<String, String> {
+    serialize_json_with(value, python_floats, ", ", ": ")
+}
+
+/// Serialize with explicit separators, like Python's `json.dumps(separators=…)`.
+fn serialize_json_with(
+    value: &Value,
+    python_floats: bool,
+    item: &str,
+    key: &str,
+) -> Result<String, String> {
     let mut bytes = Vec::new();
-    let mut serializer =
-        Serializer::with_formatter(&mut bytes, PythonJsonFormatter { python_floats });
+    let mut serializer = Serializer::with_formatter(
+        &mut bytes,
+        PythonJsonFormatter {
+            python_floats,
+            item,
+            key,
+        },
+    );
     value
         .serialize(&mut serializer)
         .map_err(|error| error.to_string())?;
     String::from_utf8(bytes).map_err(|error| error.to_string())
 }
 
-struct PythonJsonFormatter {
+struct PythonJsonFormatter<'a> {
     python_floats: bool,
+    /// Between two array items or two object entries.
+    item: &'a str,
+    /// Between an object key and its value.
+    key: &'a str,
 }
 
-impl Formatter for PythonJsonFormatter {
+impl<'a> Formatter for PythonJsonFormatter<'a> {
     fn write_f64<W: ?Sized + io::Write>(&mut self, writer: &mut W, value: f64) -> io::Result<()> {
         if self.python_floats && value != 0.0 && (value.abs() < 1e-4 || value.abs() >= 1e16) {
             let number = format!("{value:e}");
@@ -242,7 +318,7 @@ impl Formatter for PythonJsonFormatter {
         W: ?Sized + io::Write,
     {
         if !first {
-            writer.write_all(b", ")?;
+            writer.write_all(self.item.as_bytes())?;
         }
         Ok(())
     }
@@ -252,7 +328,7 @@ impl Formatter for PythonJsonFormatter {
         W: ?Sized + io::Write,
     {
         if !first {
-            writer.write_all(b", ")?;
+            writer.write_all(self.item.as_bytes())?;
         }
         Ok(())
     }
@@ -261,7 +337,7 @@ impl Formatter for PythonJsonFormatter {
     where
         W: ?Sized + io::Write,
     {
-        writer.write_all(b": ")
+        writer.write_all(self.key.as_bytes())
     }
 }
 
@@ -325,8 +401,28 @@ pub fn render_tokens(
     add_generation_prompt: bool,
     enable_thinking: Option<bool>,
 ) -> Result<Vec<u32>, String> {
+    render_tokens_with_suffix(
+        tokenizer,
+        template,
+        messages,
+        add_generation_prompt,
+        enable_thinking,
+        "",
+    )
+}
+
+/// Encode a rendered prompt and suffix together so BPE can merge across the boundary.
+pub(crate) fn render_tokens_with_suffix(
+    tokenizer: &dyn crate::core::tokenizer::Tokenizer,
+    template: &JinjaChatTemplate,
+    messages: &[ChatMessage],
+    add_generation_prompt: bool,
+    enable_thinking: Option<bool>,
+    suffix: &str,
+) -> Result<Vec<u32>, String> {
     let special = special_tokens_from_tokenizer(tokenizer);
-    let text = template.render(messages, add_generation_prompt, enable_thinking, &special)?;
+    let mut text = template.render(messages, add_generation_prompt, enable_thinking, &special)?;
+    text.push_str(suffix);
     let options = crate::core::tokenizer::EncodeOptions {
         // Never let `add_special` decide: it would add BOS to models whose
         // template already emitted one. The tokenizer's intent is honoured
@@ -741,6 +837,33 @@ mod tests {
     use super::*;
     use crate::core::tensor::MetaValue;
     use crate::core::tokenizer::MockTokenizer;
+
+    #[test]
+    fn render_tokens_with_suffix_merges_across_the_assistant_opening() {
+        use crate::core::tokenizer::{BPETokenizer, EncodeOptions};
+
+        let tokenizer = BPETokenizer::from_qwen3_embedded_merges().unwrap();
+        let template = JinjaChatTemplate::compile(
+            "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}",
+            "assistant-continuation",
+        )
+        .unwrap();
+        let suffix = "\n续播";
+        let options = EncodeOptions {
+            add_special: false,
+            parse_special: true,
+        };
+        let ids = render_tokens_with_suffix(&tokenizer, &template, &[], true, Some(false), suffix)
+            .unwrap();
+        assert_eq!(
+            ids,
+            tokenizer.encode("<|im_start|>assistant\n\n续播", options)
+        );
+
+        let mut split = render_tokens(&tokenizer, &template, &[], true, Some(false)).unwrap();
+        split.extend(tokenizer.encode(suffix, options));
+        assert_ne!(ids, split);
+    }
 
     fn render(src: &str, agp: bool, thinking: bool) -> String {
         let t = JinjaChatTemplate::compile(src, "test").unwrap();

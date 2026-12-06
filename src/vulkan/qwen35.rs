@@ -1848,9 +1848,15 @@ impl Qwen35VulkanSession {
         )
     }
 
+    /// Read a region back and record it as a checkpoint.
+    ///
+    /// The read goes through the command buffer the caller is recording into:
+    /// the submission lock is not reentrant, so a read that began a second
+    /// command buffer would be a self-deadlock (it used to hang the process).
     #[cfg(feature = "parity-trace")]
     fn trace_region(
         &self,
+        commands: &mut TokenCommands<'_>,
         name: &str,
         layer: Option<usize>,
         step: usize,
@@ -1860,7 +1866,7 @@ impl Qwen35VulkanSession {
     ) -> Result<(), VulkanError> {
         if crate::parity_trace::enabled(name) {
             let mut values = vec![0.0; count];
-            self.ops.read_f32_into(region, &mut values)?;
+            commands.read_f32_region(&self.ops, region, &mut values)?;
             if ids {
                 for value in &mut values {
                     *value = value.to_bits() as f32;
@@ -1875,6 +1881,7 @@ impl Qwen35VulkanSession {
     #[cfg(feature = "parity-trace")]
     fn trace_rows(
         &self,
+        commands: &mut TokenCommands<'_>,
         name: &str,
         layer: Option<usize>,
         region: ArenaRegion,
@@ -1882,7 +1889,7 @@ impl Qwen35VulkanSession {
         width: usize,
     ) -> Result<(), VulkanError> {
         let mut values = vec![0.; rows * width];
-        self.ops.read_f32_into(region, &mut values)?;
+        commands.read_f32_region(&self.ops, region, &mut values)?;
         crate::parity_trace::report(crate::parity_trace::checkpoint_rows(
             name,
             layer,
@@ -2045,7 +2052,9 @@ impl Qwen35VulkanSession {
         let value_heads = config.ssm_dt_rank;
         let recurrent_head_dim = config.head_v_dim();
 
-        // Staged transfers take the submission guard themselves, before recording.
+        // Staged transfers take the submission guard themselves, before
+        // recording, so they happen before this chunk's command buffer is
+        // taken.
         self.ops.write_f32(self.layout.x, input)?;
         self.ops.zero_region(self.layout.moe_status)?;
         // Recurrent layers have no dense delta; active rows change its layer stride.
@@ -2215,13 +2224,13 @@ impl Qwen35VulkanSession {
                         && rows == 1
                         && std::env::var_os("RMI_PARITY_TRACE").is_some()
                     {
-                        commands.submit_and_wait()?;
                         for (name, region, count) in [
                             ("q_conv_predelta", self.layout.q, key_dim),
                             ("k_conv_predelta", self.layout.k, key_dim),
                             ("final_output", self.layout.attn, value_dim),
                         ] {
                             self.trace_region(
+                                &mut commands,
                                 &format!("{name}-{layer_index}"),
                                 Some(layer_index),
                                 cache_position,
@@ -2230,7 +2239,6 @@ impl Qwen35VulkanSession {
                                 false,
                             )?;
                         }
-                        commands = TokenCommands::begin(self.context)?;
                     }
                     #[cfg(test)]
                     if let Some(row) = failure {
@@ -2281,12 +2289,12 @@ impl Qwen35VulkanSession {
             )?;
             #[cfg(feature = "parity-trace")]
             if self.mhc.is_none() && rows == 1 && std::env::var_os("RMI_PARITY_TRACE").is_some() {
-                commands.submit_and_wait()?;
                 for (name, region) in [
                     ("attn_residual", self.layout.x),
                     ("attn_post_norm", self.layout.normed),
                 ] {
                     self.trace_region(
+                        &mut commands,
                         &format!("{name}-{layer_index}"),
                         Some(layer_index),
                         cache_position,
@@ -2295,7 +2303,6 @@ impl Qwen35VulkanSession {
                         false,
                     )?;
                 }
-                commands = TokenCommands::begin(self.context)?;
             }
             match &bindings.ffn {
                 FfnBindings::Moe(moe) => self.record_moe(&commands, *moe, rows)?,
@@ -2366,15 +2373,12 @@ impl Qwen35VulkanSession {
             if self.mhc.is_some() {
                 let name = format!("loop.visit.{layer_index}");
                 if crate::parity_trace::enabled(&name) {
-                    // Staged readback acquires the submission lock itself.
-                    commands.submit_and_wait()?;
                     let (region, width) = routed
                         .filter(|m| physical + 1 != m.end)
                         .map_or((self.layout.x, config.n_embd), |m| {
                             (self.layout.mhc_residual, config.n_embd * m.shape.streams)
                         });
-                    self.trace_rows(&name, None, region, rows, width)?;
-                    commands = TokenCommands::begin(self.context)?;
+                    self.trace_rows(&mut commands, &name, None, region, rows, width)?;
                 }
             }
             #[cfg(feature = "parity-trace")]
@@ -2384,9 +2388,9 @@ impl Qwen35VulkanSession {
                         "Vulkan parity tracing requires single-token chunks".into(),
                     ));
                 }
-                commands.submit_and_wait()?;
                 let name = format!("l_out-{layer_index}");
                 self.trace_region(
+                    &mut commands,
                     &name,
                     Some(layer_index),
                     cache_position,
@@ -2422,6 +2426,7 @@ impl Qwen35VulkanSession {
                         ),
                     ] {
                         self.trace_region(
+                            &mut commands,
                             name,
                             Some(layer_index),
                             cache_position,
@@ -2432,9 +2437,15 @@ impl Qwen35VulkanSession {
                     }
                 }
                 if crate::parity_trace::enabled(&name) {
-                    self.trace_rows(&name, Some(layer_index), self.layout.x, rows, config.n_embd)?;
+                    self.trace_rows(
+                        &mut commands,
+                        &name,
+                        Some(layer_index),
+                        self.layout.x,
+                        rows,
+                        config.n_embd,
+                    )?;
                 }
-                commands = TokenCommands::begin(self.context)?;
             }
         }
 
@@ -2486,9 +2497,13 @@ impl Qwen35VulkanSession {
             self.layout.normed
         };
         let projection_rows = if collect_logits { rows } else { 1 };
-        commands.submit_and_wait()?;
+        // Submit the chunk and keep the guard: the trace reads below go
+        // through this command buffer, and the submission lock is not
+        // reentrant.
+        commands.submit_and_reopen()?;
         #[cfg(feature = "parity-trace")]
         self.trace_region(
+            &mut commands,
             "result_norm",
             None,
             cache_position,
@@ -2504,9 +2519,15 @@ impl Qwen35VulkanSession {
         )?;
         #[cfg(feature = "parity-trace")]
         if self.mhc.is_some() && crate::parity_trace::enabled("loop.norm") {
-            self.trace_rows("loop.norm", None, self.layout.normed, rows, config.n_embd)?;
+            self.trace_rows(
+                &mut commands,
+                "loop.norm",
+                None,
+                self.layout.normed,
+                rows,
+                config.n_embd,
+            )?;
         }
-        let commands = TokenCommands::begin(self.context)?;
         // One projection for the whole chunk, or one for its last row. The
         // vocabulary matrix is the same either way; the batched form reads
         // it once instead of once per row.
@@ -2523,7 +2544,7 @@ impl Qwen35VulkanSession {
             config.n_embd,
             projection_rows,
         )?;
-        commands.submit_and_wait()?;
+        commands.submit_and_reopen()?;
 
         #[cfg(feature = "parity-trace")]
         {
@@ -2536,6 +2557,7 @@ impl Qwen35VulkanSession {
                 self.layout.logits
             };
             self.trace_region(
+                &mut commands,
                 "result_output",
                 None,
                 cache_position,
@@ -2546,19 +2568,22 @@ impl Qwen35VulkanSession {
         }
         if collect_logits {
             let logits_count = qwen35_product("row logits", &[rows, config.vocab_size])?;
-            self.ops.read_f32_into(
+            commands.read_f32_region(
+                &self.ops,
                 self.layout.logits_rows,
                 &mut self.logits_rows[..logits_count],
             )?;
             self.logits
                 .copy_from_slice(&self.logits_rows[(rows - 1) * config.vocab_size..logits_count]);
         } else {
-            self.ops
-                .read_f32_into(self.layout.logits, &mut self.logits)?;
+            commands.read_f32_region(&self.ops, self.layout.logits, &mut self.logits)?;
         }
         if normalize_rows {
-            self.ops
-                .read_f32_into(self.layout.normed, &mut self.normed_rows[..input_count])?;
+            commands.read_f32_region(
+                &self.ops,
+                self.layout.normed,
+                &mut self.normed_rows[..input_count],
+            )?;
         }
         #[cfg(feature = "parity-trace")]
         if self.mhc.is_some() {
@@ -2571,19 +2596,22 @@ impl Qwen35VulkanSession {
             ));
         }
         let delta_count = qwen35_product("KV delta", &[layer_count, rows, dense_kv])?;
-        self.ops
-            .read_f32_into(self.layout.kv_delta_k, &mut self.k_delta[..delta_count])?;
-        self.ops
-            .read_f32_into(self.layout.kv_delta_v, &mut self.v_delta[..delta_count])?;
-        self.ops
-            .read_f32_into(self.layout.conv_state, &mut self.conv_state)?;
-        self.ops
-            .read_f32_into(self.layout.ssm_state, &mut self.ssm_state)?;
+        commands.read_f32_region(
+            &self.ops,
+            self.layout.kv_delta_k,
+            &mut self.k_delta[..delta_count],
+        )?;
+        commands.read_f32_region(
+            &self.ops,
+            self.layout.kv_delta_v,
+            &mut self.v_delta[..delta_count],
+        )?;
+        commands.read_f32_region(&self.ops, self.layout.conv_state, &mut self.conv_state)?;
+        commands.read_f32_region(&self.ops, self.layout.ssm_state, &mut self.ssm_state)?;
         let mut hidden = vec![0.0; input_count];
-        self.ops.read_f32_into(self.layout.x, &mut hidden)?;
+        commands.read_f32_region(&self.ops, self.layout.x, &mut hidden)?;
         let mut moe_status = [0.0];
-        self.ops
-            .read_f32_into(self.layout.moe_status, &mut moe_status)?;
+        commands.read_f32_region(&self.ops, self.layout.moe_status, &mut moe_status)?;
         if moe_status[0].to_bits() != 0
             || self
                 .logits

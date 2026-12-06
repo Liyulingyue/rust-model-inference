@@ -30,10 +30,13 @@ pub struct CliOptions {
     pub frames: Option<PathBuf>,
     pub planning_mode: Option<String>,
     pub num_samples: Option<usize>,
+    pub preview_dir: Option<PathBuf>,
     pub num_steps: Option<usize>,
     pub output: Option<PathBuf>,
     pub model: PathBuf,
     pub mmproj: Option<PathBuf>,
+    /// Audio projector paired with a vision `--mmproj` for mixed input.
+    pub audio_mmproj: Option<PathBuf>,
     /// CLM projection-head GGUF. Pairs with `--model` (the encoder) and
     /// only means anything together with `--jev`.
     pub clm_head: Option<PathBuf>,
@@ -71,6 +74,8 @@ pub struct CliOptions {
     pub language: Option<String>,
     pub max_tokens: Option<usize>,
     pub max_context: Option<usize>,
+    /// First token or context budget flag without a positive integer value.
+    pub invalid_budget_flag: Option<String>,
     pub prefill_batch_size: Option<usize>,
     /// Number of tokens the MTP draft head proposes per speculative
     /// decoding round. `None` (or zero) keeps the plain one-token-at-a-time
@@ -173,6 +178,7 @@ pub struct CliOptions {
     pub out: Option<PathBuf>,
     pub tts_model: Option<PathBuf>,
     pub tts_mmproj: Option<PathBuf>,
+    pub realtime_vad: Option<PathBuf>,
     pub qwen_omni_bf16: Option<PathBuf>,
     pub jev: bool,
     pub laya_request: Option<PathBuf>,
@@ -240,11 +246,16 @@ impl CliOptions {
         })
     }
 
-    pub fn validate_compute_mode(&self) -> Result<(), String> {
-        use crate::compute::ComputePolicy;
+    pub(crate) fn validate_compute_flags(&self) -> Result<(), String> {
         if self.gpu && self.compute.is_some() {
             return Err("--gpu and --compute cannot be combined".into());
         }
+        Ok(())
+    }
+
+    pub fn validate_compute_mode(&self) -> Result<(), String> {
+        use crate::compute::ComputePolicy;
+        self.validate_compute_flags()?;
         if self.compute_policy() == ComputePolicy::Vulkan {
             // `--tts` is decided per model: some archs (Audio8) put the
             // whole graph on the device, so the frontend reports the path

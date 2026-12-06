@@ -169,7 +169,7 @@ impl PjitPipeline {
             noise.to_vec()
         } else {
             let mut noise = vec![0.; count];
-            super::z_image::dit::TorchMt19937::new(options.seed).fill_normal(&mut noise);
+            crate::core::rng::TorchMt19937::new(options.seed).fill_normal(&mut noise);
             for x in &mut noise {
                 *x *= 4.;
             }

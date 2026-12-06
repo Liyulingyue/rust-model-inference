@@ -26,6 +26,7 @@ pub mod i2_s;
 pub mod iq4_nl;
 pub mod iq4_xs;
 pub mod mlx_affine;
+pub(crate) mod nvfp4;
 pub mod q1_0;
 pub mod q2_k;
 pub mod q3_k;
@@ -567,6 +568,7 @@ impl<'a> Weight<'a> {
                 | crate::core::tensor::GGMLType::Q5_1
                 | crate::core::tensor::GGMLType::Q8_0
                 | crate::core::tensor::GGMLType::Q1_0
+                | crate::core::tensor::GGMLType::NVFP4
         )
     }
 
@@ -700,7 +702,20 @@ impl<'a> Weight<'a> {
         });
     }
 
+    /// Whether this weight can serve [`embedding_lookup`] and therefore
+    /// `LinearMode::WeightOnly`. See [`Kernel::supports_embedding_lookup`].
+    ///
+    /// [`embedding_lookup`]: Weight::embedding_lookup
+    pub fn supports_embedding_lookup(&self) -> bool {
+        self.kernel.supports_embedding_lookup()
+    }
+
     pub fn embedding_lookup(&self, token_id: u32, out: &mut [f32]) {
+        assert!(
+            self.supports_embedding_lookup(),
+            "embedding lookup does not support {:?}",
+            self.ggml_type
+        );
         self.kernel.embedding_lookup(token_id, self.n_in, out);
     }
 }

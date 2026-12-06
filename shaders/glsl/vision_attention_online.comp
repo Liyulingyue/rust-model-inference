@@ -1,0 +1,122 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 32) in;
+layout(std430, binding = 0) buffer Arena { float data[]; } arena;
+layout(push_constant) uniform PC {
+    uint qkv_word;
+    uint output_word;
+    uint bias_word;
+    uint tokens;
+    uint heads;
+    uint side;
+    uint query_start;
+} pc;
+
+const uint QUERIES = 16u;
+const uint KEYS = 32u;
+const uint DIM = 64u;
+shared float queries[QUERIES][DIM];
+// Pad the transpose so lanes staging adjacent dimensions address distinct banks.
+shared float keys[DIM][KEYS + 1u];
+shared float scores[QUERIES][KEYS];
+shared float maximum[QUERIES];
+shared float normalizer[QUERIES];
+shared float rescale[QUERIES];
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint first_query = pc.query_start + gl_WorkGroupID.x * QUERIES;
+    uint head = gl_WorkGroupID.z % pc.heads;
+    uint batch = gl_WorkGroupID.z / pc.heads;
+    uint first_token = batch * pc.tokens;
+    uint packed_stride = 3u * pc.heads * DIM;
+    uint query_word = pc.qkv_word + first_token * packed_stride + head * DIM;
+    uint key_word = query_word + pc.heads * DIM;
+    uint value_word = key_word + pc.heads * DIM + 2u * lane;
+
+    for (uint i = lane; i < QUERIES * DIM; i += 32u) {
+        uint query = first_query + i / DIM;
+        uint d = i % DIM;
+        queries[i / DIM][d] = query < pc.tokens ? arena.data[query_word + query * packed_stride + d] : 0.0;
+    }
+    if (lane < QUERIES) {
+        maximum[lane] = -3.402823466e38;
+        normalizer[lane] = 0.0;
+    }
+    vec2 output_value[QUERIES];
+    [[unroll]] for (uint q = 0u; q < QUERIES; ++q) output_value[q] = vec2(0.0);
+    barrier();
+
+    uint first_key_in_lane = 4u * (lane % 8u);
+    uint first_query_in_lane = 4u * (lane / 8u);
+    for (uint start = 0u; start < pc.tokens; start += KEYS) {
+        uint live = min(KEYS, pc.tokens - start);
+        for (uint i = lane; i < KEYS * DIM; i += 32u) {
+            uint key = i / DIM;
+            uint d = i % DIM;
+            keys[d][key] = key < live ? arena.data[key_word + (start + key) * packed_stride + d] : 0.0;
+        }
+        barrier();
+
+        vec4 dot_product[4];
+        [[unroll]] for (uint q = 0u; q < 4u; ++q) dot_product[q] = vec4(0.0);
+        for (uint d = 0u; d < DIM; ++d) {
+            uint k = first_key_in_lane;
+            vec4 key = vec4(keys[d][k], keys[d][k + 1u], keys[d][k + 2u], keys[d][k + 3u]);
+            [[unroll]] for (uint q = 0u; q < 4u; ++q) {
+                dot_product[q] = fma(vec4(queries[first_query_in_lane + q][d]), key, dot_product[q]);
+            }
+        }
+        [[unroll]] for (uint q = 0u; q < 4u; ++q) {
+            uint query = first_query_in_lane + q;
+            uint query_row = first_query + query;
+            [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+                uint key = first_key_in_lane + k;
+                float score = 0.125 * dot_product[q][k];
+                if (pc.side != 0u && query_row < pc.tokens && key < live) {
+                    uint bias = pc.bias_word + ((first_token + query_row) * pc.heads + head) * (2u * pc.side);
+                    uint key_row = start + key;
+                    score += arena.data[bias + key_row / pc.side] + arena.data[bias + pc.side + key_row % pc.side];
+                }
+                scores[query][key] = score;
+            }
+        }
+        barrier();
+
+        if (lane < QUERIES) {
+            float next_max = maximum[lane];
+            for (uint k = 0u; k < live; ++k) next_max = max(next_max, scores[lane][k]);
+            float old_scale = exp(maximum[lane] - next_max);
+            float sum = normalizer[lane] * old_scale;
+            for (uint k = 0u; k < live; ++k) {
+                float p = exp(scores[lane][k] - next_max);
+                scores[lane][k] = p;
+                sum += p;
+            }
+            maximum[lane] = next_max;
+            normalizer[lane] = sum;
+            rescale[lane] = old_scale;
+        }
+        barrier();
+
+        [[unroll]] for (uint q = 0u; q < QUERIES; ++q) output_value[q] *= rescale[q];
+        for (uint k = 0u; k < live; ++k) {
+            uint offset = value_word + (start + k) * packed_stride;
+            vec2 value = vec2(arena.data[offset], arena.data[offset + 1u]);
+            [[unroll]] for (uint q = 0u; q < QUERIES; ++q) {
+                output_value[q] = fma(vec2(scores[q][k]), value, output_value[q]);
+            }
+        }
+        barrier();
+    }
+
+    [[unroll]] for (uint q = 0u; q < QUERIES; ++q) {
+        uint query = first_query + q;
+        if (query < pc.tokens) {
+            uint offset = pc.output_word + ((first_token + query) * pc.heads + head) * DIM + 2u * lane;
+            vec2 normalized = output_value[q] / normalizer[q];
+            arena.data[offset] = normalized.x;
+            arena.data[offset + 1u] = normalized.y;
+        }
+    }
+}

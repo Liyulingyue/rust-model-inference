@@ -4,6 +4,7 @@ set -euo pipefail
 root_dir=$(cd "$(dirname "$0")/.." && pwd)
 shader_names=(
     arktts
+    bias_gelu
     dory
     dory_matmul
     q8_matmul
@@ -17,6 +18,7 @@ shader_names=(
     q3_k_matmul
     trellis
     weight_only_matmul
+    weight_only_matmul_extended
     cached_attention
     q4_0_matmul
     q4_0_matmul_tiled_dp4a
@@ -29,9 +31,13 @@ shader_names=(
     q4_k_matmul_cooperative
     q5_0_matmul
     q5_1_matmul
+    q1_0_matmul
+    nvfp4_matmul
+    iq4_nl_matmul
     nemotron_moe_route
     nemotron_moe_reduce
     q5_k_matmul
+    q5_k_matmul_tiled_dp4a
     q5_k_matmul_cooperative
     q6_k_matmul
     f16_matmul
@@ -39,6 +45,7 @@ shader_names=(
     f32_matmul
     mlx_affine_matmul
     rms_norm
+    rms_norm_compensated
     rms_norm_exact
     qk_norm_rope
     qk_norm_rope_interleaved
@@ -73,6 +80,12 @@ shader_names=(
     float_matmul_small
     attention_online
     attention_online_wide
+    vision_attention_online
+    vision_relative_bias
+    usvg_vision_layout
+    usvg_vision_norm
+    usvg_moe_route
+    usvg_argmax
     conv3d_tiled
     sensenova_mhc
     conv1d_tiled
@@ -99,10 +112,15 @@ shader_names=(
     pivo_conv1d
     pivo_swiglu
     pivo_silu
+    sophon_audio
+    tessera_block
+    tessera_clip
+    tessera_sample
+    tessera_commit
 )
 manifest="$root_dir/shaders/manifest.sha256"
 
-for tool in glslangValidator spirv-dis spirv-val; do
+for tool in glslangValidator spirv-dis spirv-val spirv-opt; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "missing required tool: $tool" >&2
         exit 1
@@ -111,7 +129,32 @@ done
 
 compile_shader() {
     glslangValidator -V --target-env vulkan1.1 \
-        "$root_dir/shaders/glsl/$1.comp" -o "$2"
+        "$root_dir/shaders/glsl/$1.comp" -o "$2" || return
+    if [[ "$1" == "sophon_audio" ]]; then
+        # Regenerate this optimized module with the same toolchain as Vulkan CI.
+        spirv-opt -O --strip-debug "$2" -o "$2"
+    fi
+}
+
+compare_spirv_modules() {
+    python3 - "$1" "$2" <<'PY'
+import pathlib
+import struct
+import sys
+
+left = bytearray(pathlib.Path(sys.argv[1]).read_bytes())
+right = bytearray(pathlib.Path(sys.argv[2]).read_bytes())
+if len(left) < 20 or len(right) < 20:
+    raise SystemExit("SPIR-V module is missing its header")
+if left[:4] != right[:4] or left[:4] != b'\x03\x02\x23\x07':
+    raise SystemExit("SPIR-V magic mismatch")
+# glslang and spirv-opt identify themselves in the generator word and may
+# choose different valid ID bounds. The module body must remain identical.
+struct.pack_into('<II', left, 8, 0, 0)
+struct.pack_into('<II', right, 8, 0, 0)
+if left != right:
+    raise SystemExit("SPIR-V module bodies differ")
+PY
 }
 
 # Compile `name` into `out`, keeping the already checked-in SPIR-V when the
@@ -163,7 +206,7 @@ check_workgroup_limit() {
     local shader="$1" limit=64
     # Optional attention kernels check device limits before dispatch.
     case "${shader##*/}" in
-        attention_scores_tiled.spv|attention_online.spv|attention_online_wide.spv|qwen35_attention_online.spv) limit=256 ;;
+        attention_scores_tiled.spv|attention_online.spv|attention_online_wide.spv|qwen35_attention_online.spv|tessera_commit.spv) limit=256 ;;
     esac
     spirv-dis "$shader" -o - | awk -v shader="$shader" -v limit="$limit" '
         $1 == "OpExecutionMode" && $3 == "LocalSize" {
@@ -209,7 +252,7 @@ case "${1:-check}" in
             # is the one under test, so there is nothing to byte-compare.
             if [[ -f "$rebuilt" ]]; then
                 spirv-val --target-env vulkan1.1 "$rebuilt"
-                cmp "$rebuilt" "$checked_in"
+                compare_spirv_modules "$rebuilt" "$checked_in"
             fi
         done
         ;;

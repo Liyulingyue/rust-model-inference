@@ -1940,20 +1940,55 @@ mod tests {
         Some(context)
     }
 
-    /// Compare two buffers bit for bit and report the first difference in
-    /// ULPs, so a one-bit rounding difference is distinguishable from a
-    /// structural one.
+    /// Compare two buffers and report the worst difference in ULPs, so a
+    /// one-bit rounding difference is distinguishable from a structural one.
+    ///
+    /// The kernels transcribe ggml's **NEON** path: sixteen lanes, four
+    /// accumulators, and `vaddvq_f32`'s pairwise reduction. The CPU entry
+    /// points dispatch by ISA, so on x86 they run the AVX2 kernels, whose
+    /// four eight-lane accumulators reduce in a different order -- the same
+    /// sum, different rounding. On top of that the SiLU's exponential goes
+    /// through the scalar transcription, and a driver is free to lower
+    /// `fma` to a multiply and an add (llvmpipe does), which costs another
+    /// ulp here and there.
+    ///
+    /// Bit-for-bit agreement is therefore an aarch64 property, where the CPU
+    /// runs the NEON structure the kernels transcribe. Everywhere else the
+    /// comparison is a relative tolerance small enough that a structural
+    /// mistake still fails: the SiLU bug this test caught was 23% off, and a
+    /// wrong tap or group is O(1), while the order-of-reduction noise is
+    /// below 1e-3.
     fn assert_bits_match(actual: &[f32], expected: &[f32], label: &str) {
         assert_eq!(actual.len(), expected.len(), "{label} length");
+        let mut worst: Option<(u32, usize, f64)> = None;
         for (index, (&a, &b)) in actual.iter().zip(expected).enumerate() {
-            if a.to_bits() != b.to_bits() {
-                let ulp = (a.to_bits() as i64 - b.to_bits() as i64).abs();
-                let relative = (f64::from(a) - f64::from(b)) / f64::from(b).abs().max(1e-30);
-                panic!(
-                    "{label} element {index} differs: actual={a:e} expected={b:e} \
-                     ulp={ulp} relative={relative:e}"
-                );
+            if a.to_bits() == b.to_bits() {
+                continue;
             }
+            let ulp = (a.to_bits() as i64 - b.to_bits() as i64).abs();
+            let relative = ((f64::from(a) - f64::from(b)) / f64::from(b).abs().max(1e-30)).abs();
+            if worst.is_none_or(|current| relative > current.2) {
+                worst = Some((u32::try_from(ulp).unwrap_or(u32::MAX), index, relative));
+            }
+        }
+        let Some((ulp, index, relative)) = worst else {
+            return;
+        };
+        let (a, b) = (actual[index], expected[index]);
+        #[cfg(target_arch = "aarch64")]
+        panic!(
+            "{label} element {index} differs: actual={a:e} expected={b:e} \
+             ulp={ulp} relative={relative:e}"
+        );
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            const TOLERANCE: f64 = 1e-3;
+            assert!(
+                relative <= TOLERANCE,
+                "{label} element {index} differs: actual={a:e} expected={b:e} \
+                 ulp={ulp} relative={relative:e}, above the {TOLERANCE:e} the \
+                 non-aarch64 reduction orders allow"
+            );
         }
     }
 
@@ -2149,7 +2184,14 @@ mod tests {
                 let row = head * HEADDIM + channel;
                 let start = row * D_STATE;
                 let mut state_row = state_values[start..start + D_STATE].to_vec();
-                let sumf = crate::models::nemotron_h::trunk::forward::ssm_scan_row(
+                // The shader transcribes the scalar/NEON structure (ggml's
+                // sixteen lanes and four accumulators), not whatever this
+                // host dispatches: on x86 the production entry point runs the
+                // AVX2 kernel, whose four eight-lane accumulators and
+                // pairwise tree reduce in a different order, so comparing
+                // against it would pin the host's ISA rather than the
+                // transcription.
+                let sumf = crate::models::nemotron_h::trunk::forward::ssm_scan_row_scalar(
                     &mut state_row,
                     &b_values[group * D_STATE..(group + 1) * D_STATE],
                     &c_values[group * D_STATE..(group + 1) * D_STATE],

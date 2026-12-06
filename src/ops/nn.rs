@@ -24,6 +24,7 @@ pub fn checked_len(name: &str, dimensions: &[usize]) -> Result<usize, String> {
 pub struct Linear<'a> {
     weight: Weight<'a>,
     bias: Option<Vec<f32>>,
+    mode: LinearMode,
 }
 
 impl<'a> Linear<'a> {
@@ -34,7 +35,11 @@ impl<'a> Linear<'a> {
         if bias.as_ref().is_some_and(|bias| bias.len() != weight.n_out) {
             return Err("linear bias width mismatch".into());
         }
-        Ok(Self { weight, bias })
+        Ok(Self {
+            weight,
+            bias,
+            mode: LinearMode::Prepared,
+        })
     }
 
     pub fn from_source(
@@ -124,10 +129,27 @@ impl<'a> Linear<'a> {
         self.weight.n_out
     }
 
+    pub(crate) fn with_f32_activations(mut self) -> Self {
+        self.weight.kernel.use_f32_activation();
+        self
+    }
+
+    pub(crate) fn with_weight_only(mut self) -> Result<Self, String> {
+        let mode = LinearBinding::weight_only(&self.weight).mode;
+        if mode == LinearMode::WeightOnly && !self.weight.supports_embedding_lookup() {
+            return Err(format!(
+                "weight-only projection does not support {:?}",
+                self.weight.ggml_type
+            ));
+        }
+        self.mode = mode;
+        Ok(self)
+    }
+
     pub(crate) fn binding(&self) -> LinearBinding<'_, 'a> {
         LinearBinding {
             weight: &self.weight,
-            mode: LinearMode::Prepared,
+            mode: self.mode,
         }
     }
 
@@ -167,6 +189,12 @@ impl<'a> Linear<'a> {
     pub fn embedding_lookup(&self, token_id: u32, output: &mut [f32]) -> Result<(), String> {
         if token_id as usize >= self.n_out() || output.len() != self.n_in() {
             return Err("Invalid embedding lookup".into());
+        }
+        if !self.weight.supports_embedding_lookup() {
+            return Err(format!(
+                "embedding lookup does not support {:?}",
+                self.weight.ggml_type
+            ));
         }
         self.weight.embedding_lookup(token_id, output);
         Ok(())
@@ -209,6 +237,21 @@ impl<'a> Linear<'a> {
             return Err("Invalid linear input shape".into());
         }
         let mut output = vec![0.0; checked_len("linear output", &[rows, self.n_out()])?];
+        if self.mode == LinearMode::WeightOnly {
+            if !self.weight.supports_embedding_lookup() {
+                return Err(format!(
+                    "weight-only projection does not support {:?}",
+                    self.weight.ggml_type
+                ));
+            }
+            self.weight.matmul_weight_only(input, &mut output, pool)?;
+            if let Some(bias) = &self.bias {
+                for row in output.chunks_exact_mut(self.n_out()) {
+                    vec_add_into(bias, row);
+                }
+            }
+            return Ok(output);
+        }
         #[cfg(feature = "vulkan")]
         if self.weight.try_vulkan_rows(input, &mut output, rows) {
             // `RMI_GPU_CPU_CHECK=1` compares every GPU projection with the CPU
@@ -911,8 +954,28 @@ pub fn attention_on_cpu(
     value: &[f32],
     spec: AttentionSpec,
 ) -> Result<Vec<f32>, String> {
+    attention_on_cpu_with_exp(query, key, value, spec, f32::exp)
+}
+
+/// F64 exponential rounded once to F32, for numerically sensitive synthesis.
+pub(crate) fn attention_on_cpu_with_f64_exp(
+    query: &[f32],
+    key: &[f32],
+    value: &[f32],
+    spec: AttentionSpec,
+) -> Result<Vec<f32>, String> {
+    attention_on_cpu_with_exp(query, key, value, spec, |x| f64::from(x).exp() as f32)
+}
+
+fn attention_on_cpu_with_exp(
+    query: &[f32],
+    key: &[f32],
+    value: &[f32],
+    spec: AttentionSpec,
+    exp: fn(f32) -> f32,
+) -> Result<Vec<f32>, String> {
     ATTENTION_ON_CPU.with(|flag| flag.set(true));
-    let result = attention_scalar_with_dot(query, key, value, spec, dot_f32);
+    let result = attention_scalar_with_bias_exp(query, key, value, None, spec, dot_f32, exp);
     ATTENTION_ON_CPU.with(|flag| flag.set(false));
     result
 }
@@ -1126,6 +1189,18 @@ fn attention_scalar_with_bias(
     spec: AttentionSpec,
     dot: fn(&[f32], &[f32], usize) -> f32,
 ) -> Result<Vec<f32>, String> {
+    attention_scalar_with_bias_exp(query, key, value, bias, spec, dot, f32::exp)
+}
+
+fn attention_scalar_with_bias_exp(
+    query: &[f32],
+    key: &[f32],
+    value: &[f32],
+    bias: Option<&[f32]>,
+    spec: AttentionSpec,
+    dot: fn(&[f32], &[f32], usize) -> f32,
+    exp: fn(f32) -> f32,
+) -> Result<Vec<f32>, String> {
     spec.validate(query, key, value)?;
     #[cfg(feature = "vulkan")]
     if bias.is_none() && !attention_is_on_cpu() {
@@ -1172,7 +1247,7 @@ fn attention_scalar_with_bias(
             let mut normalizer = 0.0;
             for &score in &scores {
                 if score.is_finite() {
-                    normalizer += (score - maximum).exp();
+                    normalizer += exp(score - maximum);
                 }
             }
             let output_row = &mut output[query_start..query_start + spec.head_dim];
@@ -1180,7 +1255,7 @@ fn attention_scalar_with_bias(
                 if !score.is_finite() {
                     continue;
                 }
-                let probability = (score - maximum).exp() / normalizer;
+                let probability = exp(score - maximum) / normalizer;
                 let value_start = (key_token * spec.key_value_heads + key_head) * spec.head_dim;
                 for dimension in 0..spec.head_dim {
                     output_row[dimension] += probability * value[value_start + dimension];
@@ -2568,6 +2643,33 @@ mod tests {
     }
 
     #[test]
+    fn attention_f64_exp_preserves_cancellation_without_changing_default() {
+        let score = f32::from_bits(0xc092_bba5);
+        let exp = f64::from(score).exp() as f32;
+        let values = [1e7, -exp * 1e7, 2.0];
+        let spec = AttentionSpec {
+            query_tokens: 1,
+            key_tokens: 3,
+            query_heads: 1,
+            key_value_heads: 1,
+            head_dim: 1,
+            causal: false,
+            scale: 1.0,
+        };
+        let expected = |exp: f32| {
+            let denominator = (exp + 1.0) + 1.0;
+            (exp / denominator * values[0] + 1.0 / denominator * values[1])
+                + 1.0 / denominator * values[2]
+        };
+        let q = [1.0];
+        let k = [score, 0.0, 0.0];
+        let actual = attention_on_cpu_with_f64_exp(&q, &k, &values, spec).unwrap();
+        assert!((actual[0] - expected(exp)).abs() <= 1e-3);
+        let legacy = attention_on_cpu(&q, &k, &values, spec).unwrap();
+        assert_eq!(legacy, [expected(std::hint::black_box(score).exp())]);
+    }
+
+    #[test]
     fn scalar_rms_norm_uses_f32_sum_of_squares() {
         if !crate::ops::scalar_mode() {
             return;
@@ -2648,6 +2750,165 @@ mod tests {
             .forward(&ComputePool::new(2), &[1.0, 0.0, -1.0, 2.0, 1.0, 0.0], 2)
             .unwrap();
         assert_close(&output, &[-1.5, -2.5, 4.5, 12.5], 1e-6);
+    }
+
+    #[test]
+    fn weight_only_linear_preserves_small_activations_and_bias() {
+        let mut block = [0; 34];
+        block[..2].copy_from_slice(&crate::ops::f32_to_f16(0.5).to_le_bytes());
+        block[2] = 6;
+        let weight =
+            Weight::from_quantized(QuantizedTensor::from_bytes(&block, GGMLType::Q8_0, 32, 1));
+        let linear = Linear::from_weight(weight, Some(vec![0.125]))
+            .unwrap()
+            .with_weight_only()
+            .unwrap();
+        let mut input = [0.0; 64];
+        input[0] = 0.003;
+        input[31] = 20.0;
+        input[32] = -0.004;
+        input[63] = 20.0;
+        let result = linear
+            .forward_verified(&ComputePool::new(2), &input, 2)
+            .unwrap();
+        assert_close(&result, &[0.134, 0.113], 1e-6);
+    }
+
+    /// A packed weight with one row and one block per row. All-zero bytes are
+    /// a valid (if degenerate) block for every quantizer.
+    fn zero_packed_weight(kind: GGMLType, n_out: usize) -> (Vec<u8>, usize) {
+        let (block, bytes) = kind.type_traits();
+        (vec![0u8; bytes * n_out], block)
+    }
+
+    #[test]
+    fn weight_only_rejects_formats_without_embedding_lookup() {
+        // I2_S is the only constructible packed format without a row
+        // dequantizer; BitNet reads its raw bytes through a noop kernel.
+        let kind = GGMLType::I2_S;
+        let (data, block) = zero_packed_weight(kind, 1);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let weight = Weight::from_quantized(QuantizedTensor::from_bytes(&data, kind, block, 1));
+            Linear::from_weight(weight, None)
+                .unwrap()
+                .with_weight_only()
+        }));
+        let error = match result.expect("the unsupported format must not panic") {
+            Ok(_) => panic!("the unsupported format must be rejected"),
+            Err(error) => error,
+        };
+        assert!(error.contains("I2_S"), "{error}");
+    }
+
+    #[test]
+    fn weight_only_accepts_formats_with_embedding_lookup() {
+        let (data, block) = zero_packed_weight(GGMLType::Q4K, 1);
+        let weight =
+            Weight::from_quantized(QuantizedTensor::from_bytes(&data, GGMLType::Q4K, block, 1));
+        let linear = Linear::from_weight(weight, None)
+            .unwrap()
+            .with_weight_only()
+            .unwrap();
+        let mut row = vec![f32::NAN; block];
+        linear.embedding_lookup(0, &mut row).unwrap();
+        assert!(row.iter().all(|value| *value == 0.0));
+    }
+
+    #[test]
+    fn direct_weight_only_matmul_returns_an_error_for_unsupported_formats() {
+        let (data, block) = zero_packed_weight(GGMLType::I2_S, 1);
+        let weight =
+            Weight::from_quantized(QuantizedTensor::from_bytes(&data, GGMLType::I2_S, block, 1));
+        let input = vec![0.0f32; block];
+        let mut output = vec![0.0f32; 1];
+        let error = weight
+            .matmul_weight_only(&input, &mut output, &ComputePool::new(1))
+            .unwrap_err();
+        assert!(error.contains("I2_S"), "{error}");
+    }
+
+    #[test]
+    fn weight_only_forward_returns_an_error_for_unsupported_formats() {
+        let (data, block) = zero_packed_weight(GGMLType::I2_S, 1);
+        let weight =
+            Weight::from_quantized(QuantizedTensor::from_bytes(&data, GGMLType::I2_S, block, 1));
+        let mut linear = Linear::from_weight(weight, None).unwrap();
+        // Bypass the loader gate to exercise the defensive check in forward.
+        linear.mode = LinearMode::WeightOnly;
+        let error = linear
+            .forward(&ComputePool::new(1), &vec![0.0f32; block], 1)
+            .unwrap_err();
+        assert!(error.contains("I2_S"), "{error}");
+    }
+
+    /// The row-dequantization capability is the single source of truth for
+    /// `LinearMode::WeightOnly`. Lock the matrix so a kernel that gains or
+    /// loses `embedding_lookup` cannot drift silently.
+    #[test]
+    fn embedding_lookup_capabilities_match_the_implemented_formats() {
+        use GGMLType::*;
+        let expected = [
+            (F32, true),
+            (F16, true),
+            (BF16, true),
+            (Q4_0, true),
+            (Q4_1, true),
+            (Q5_0, true),
+            (Q5_1, true),
+            (Q8_0, true),
+            (Q2K, true),
+            (Q3K, true),
+            (Q4K, true),
+            (Q5K, true),
+            (Q6K, true),
+            (IQ2_XXS, true),
+            (IQ2_XS, true),
+            (IQ2_S, true),
+            (IQ3_XXS, true),
+            (IQ3_S, true),
+            (IQ4_NL, true),
+            (IQ4_XS, true),
+            (IQ1_S, true),
+            (IQ1_M, true),
+            (Q1_0, true),
+            (I2_S, false),
+        ];
+        for (kind, expected) in expected {
+            let (block, bytes) = kind.type_traits();
+            let data = vec![0u8; bytes];
+            let weight = Weight::from_quantized(QuantizedTensor::from_bytes(&data, kind, block, 1));
+            assert_eq!(
+                weight.supports_embedding_lookup(),
+                expected,
+                "{kind:?} row-dequantization capability"
+            );
+        }
+    }
+
+    /// The formats that gained `embedding_lookup` in TODO-084 must dequantize
+    /// the row `token_id` points at, not the first row.
+    #[test]
+    fn row_dequantization_uses_the_requested_row() {
+        fn assert_row(kind: GGMLType, dequantize: fn(&[u8], &mut [f32])) {
+            let (block, bytes) = kind.type_traits();
+            let mut data = vec![0u8; bytes * 2];
+            for (index, byte) in data[bytes..].iter_mut().enumerate() {
+                *byte = ((index * 37 + 11) % 251) as u8;
+            }
+            let weight = Weight::from_quantized(QuantizedTensor::from_bytes(&data, kind, block, 2));
+            let mut actual = vec![0.0f32; block];
+            weight.embedding_lookup(1, &mut actual);
+            let mut expected = vec![0.0f32; block];
+            dequantize(&data[bytes..], &mut expected);
+            for (actual, expected) in actual.iter().zip(&expected) {
+                assert_eq!(actual.to_bits(), expected.to_bits(), "{kind:?}");
+            }
+        }
+        assert_row(GGMLType::Q2K, crate::ops::quant::dequantize_row_q2_k);
+        assert_row(GGMLType::Q3K, crate::ops::quant::dequantize_row_q3_k);
+        assert_row(GGMLType::Q5_1, crate::ops::quant::dequantize_row_q5_1);
+        assert_row(GGMLType::IQ2_XS, crate::ops::quant::dequantize_row_iq2_xs);
+        assert_row(GGMLType::IQ4_XS, crate::ops::quant::dequantize_row_iq4_xs);
     }
 
     #[test]

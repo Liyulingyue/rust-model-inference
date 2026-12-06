@@ -41,6 +41,17 @@ mod tests {
     use super::{matmul_bf16_vs_f32_avx512, matmul_bf16_vs_f32_avx512_tiled};
     use crate::ops::kernel::bf16::scalar::forward_f32_rows_scalar;
 
+    /// The kernels below are `#[target_feature(enable = "avx512f", ...)]`, so
+    /// calling them on a CPU without those features is an illegal
+    /// instruction, not a slow path. Production dispatch checks the same
+    /// flags before it calls them (`bf16/mod.rs`); these tests used to call
+    /// them unconditionally, which killed the whole test process with SIGILL
+    /// on a host without AVX-512 -- and with it every test that would have
+    /// run afterwards.
+    fn avx512_available() -> bool {
+        crate::ops::has_avx512_fma() && crate::ops::has_avx512bw()
+    }
+
     fn assert_avx512_eq_scalar(
         label: &str,
         weight: &[u8],
@@ -48,6 +59,9 @@ mod tests {
         n_in: usize,
         n_out: usize,
     ) {
+        if !avx512_available() {
+            return;
+        }
         let mut avx512_out = vec![0.0f32; n_out];
         let mut scalar_out = vec![0.0f32; n_out];
         unsafe {
@@ -117,6 +131,9 @@ mod tests {
     /// 32-row and 32-token tile boundaries with `n_in` a multiple of 16.
     #[test]
     fn avx512_tiled_matches_per_token_bits() {
+        if !avx512_available() {
+            return;
+        }
         let n_in = 192usize;
         let n_out = 70usize;
         let rows = 33usize;

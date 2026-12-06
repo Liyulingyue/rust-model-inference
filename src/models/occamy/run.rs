@@ -93,6 +93,7 @@ pub fn run_inference(
             pool,
             tokenizer: tokenizer.clone(),
             mmproj: None,
+            audio_mmproj: None,
             mtp_draft: 0,
             dspark_model: None,
             ngram_draft: 0,

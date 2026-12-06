@@ -29,9 +29,15 @@ pub mod neon;
 pub mod neon_q8;
 pub mod scalar;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct F32Kernel<'a> {
-    weight: Cow<'a, [f32]>,
+    /// Raw little-endian f32 bytes. Always borrowed when the weight comes
+    /// from a GGUF; the owned variant is only for callers that build a
+    /// matrix in memory.
+    weight: Cow<'a, [u8]>,
+    /// Decoded rows for `Kernel::f32_slice` when the bytes cannot be cast
+    /// directly (BE hosts or an unaligned slice). Matmul never uses this.
+    decoded: std::sync::OnceLock<Vec<f32>>,
     n_in: usize,
     n_out: usize,
 }
@@ -39,7 +45,8 @@ pub struct F32Kernel<'a> {
 impl<'a> F32Kernel<'a> {
     pub fn new(weight: Vec<f32>, n_in: usize, n_out: usize) -> Self {
         Self {
-            weight: Cow::Owned(weight),
+            weight: Cow::Owned(f32_slice_to_le_bytes(&weight)),
+            decoded: std::sync::OnceLock::new(),
             n_in,
             n_out,
         }
@@ -49,34 +56,90 @@ impl<'a> F32Kernel<'a> {
         if bytes.len() != n_in.checked_mul(n_out)?.checked_mul(4)? {
             return None;
         }
-        let weight = if cfg!(target_endian = "little") {
-            bytemuck::try_cast_slice(bytes).ok().map(Cow::Borrowed)
-        } else {
-            None
-        }
-        .unwrap_or_else(|| {
-            Cow::Owned(
-                bytes
-                    .chunks_exact(4)
-                    .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
-                    .collect(),
-            )
-        });
         Some(Self {
-            weight,
+            weight: Cow::Borrowed(bytes),
+            decoded: std::sync::OnceLock::new(),
             n_in,
             n_out,
         })
     }
+
+    /// Borrow an existing `&[f32]` without copying on little-endian hosts.
+    ///
+    /// `QTensorOwned` holds an in-memory `Vec<f32>` and calls its kernel on
+    /// every forward; `new(data.clone(), ..)` would copy the whole matrix
+    /// each time. This constructor lets that path borrow the Vec for the
+    /// duration of the call. On big-endian hosts the bytes must be swapped,
+    /// so it falls back to an owned little-endian copy (BE is rare; the
+    /// per-call cost there is accepted until QTensorOwned stores bytes).
+    pub fn from_f32_slice(values: &'a [f32], n_in: usize, n_out: usize) -> Self {
+        #[cfg(target_endian = "little")]
+        {
+            Self {
+                weight: Cow::Borrowed(bytemuck::cast_slice(values)),
+                decoded: std::sync::OnceLock::new(),
+                n_in,
+                n_out,
+            }
+        }
+        #[cfg(target_endian = "big")]
+        {
+            Self {
+                weight: Cow::Owned(f32_slice_to_le_bytes(values)),
+                decoded: std::sync::OnceLock::new(),
+                n_in,
+                n_out,
+            }
+        }
+    }
+}
+
+/// Decode little-endian f32 bytes. Every read path funnels through this
+/// (or an equivalent `f32::from_le_bytes`), so the byte order is explicit
+/// on both endiannesses and cannot be silently dropped by deleting a
+/// `cfg!` branch.
+#[inline]
+pub(crate) fn f32_at(bytes: &[u8], index: usize) -> f32 {
+    let offset = index * 4;
+    f32::from_le_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+    ])
+}
+
+fn f32_slice_to_le_bytes(values: &[f32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(values.len() * 4);
+    for value in values {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    bytes
+}
+
+fn decode_f32_le(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .chunks_exact(4)
+        .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
+        .collect()
 }
 
 impl Kernel for F32Kernel<'_> {
+    /// On little-endian hosts with 4-byte aligned bytes this is a zero-copy
+    /// view of the original slice. Otherwise (BE, or an unaligned runtime
+    /// buffer) the first call decodes once into `decoded`; the returned
+    /// pointer is stable for the kernel's lifetime, but it is not the input
+    /// byte pointer. Matmul paths never call this.
     fn f32_slice(&self) -> Option<&[f32]> {
-        Some(&self.weight)
+        #[cfg(target_endian = "little")]
+        if let Ok(slice) = bytemuck::try_cast_slice(&self.weight) {
+            return Some(slice);
+        }
+        Some(self.decoded.get_or_init(|| decode_f32_le(&self.weight)))
     }
 
     fn weight_bytes(&self) -> Option<&[u8]> {
-        Some(bytemuck::cast_slice(&self.weight))
+        Some(&self.weight)
     }
 
     fn forward_prequantized(
@@ -111,7 +174,7 @@ impl Kernel for F32Kernel<'_> {
                 return;
             }
         }
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         {
             if crate::ops::has_neon() {
                 unsafe {
@@ -179,7 +242,14 @@ impl Kernel for F32Kernel<'_> {
         if input_f32.len() >= n_in {
             let (start, end) = scalar::row_range(n_out, ith, nth);
             if start < end {
-                ggml::forward_f32_rows_ggml(&self.weight, input_f32, output, n_in, start, end);
+                ggml::forward_f32_rows_ggml(
+                    &self.weight,
+                    input_f32,
+                    &mut output[start..end],
+                    n_in,
+                    start,
+                    end,
+                );
             }
         } else {
             self.forward_prepared(
@@ -230,7 +300,16 @@ impl Kernel for F32Kernel<'_> {
         if cfg!(target_arch = "x86_64") && crate::ops::has_avx512_fma() && n_in % 16 == 0 {
             return true;
         }
-        n_in % 8 == 0 && cfg!(target_arch = "x86_64") && crate::ops::has_avx2_fma()
+        if cfg!(target_arch = "x86_64") && n_in % 8 == 0 && crate::ops::has_avx2_fma() {
+            return true;
+        }
+        // The NEON kernel handles any `n_in` (it has a 4-wide tail), like the
+        // BF16 NEON path.
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if crate::ops::has_neon() {
+            return true;
+        }
+        false
     }
 
     /// Token-tiled batching: the AVX-512 (zmm) path when `n_in % 16 == 0`,
@@ -248,7 +327,7 @@ impl Kernel for F32Kernel<'_> {
         #[cfg(target_arch = "x86_64")]
         {
             if n_in % 16 == 0 && crate::ops::has_avx512_fma() {
-                let weight_bytes: &[u8] = bytemuck::cast_slice(&self.weight);
+                let weight_bytes: &[u8] = &self.weight;
                 unsafe {
                     avx512::matmul_f32_vs_f32_avx512_tiled(
                         weight_bytes,
@@ -264,7 +343,7 @@ impl Kernel for F32Kernel<'_> {
                 return true;
             }
             if n_in % 8 == 0 && crate::ops::has_avx2_fma() {
-                let weight_bytes: &[u8] = bytemuck::cast_slice(&self.weight);
+                let weight_bytes: &[u8] = &self.weight;
                 unsafe {
                     avx2::matmul_f32_vs_f32_avx2_tiled(
                         weight_bytes,
@@ -280,7 +359,27 @@ impl Kernel for F32Kernel<'_> {
                 return true;
             }
         }
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        if crate::ops::has_neon() {
+            unsafe {
+                neon::matmul_f32_vs_f32_neon_tiled(
+                    &self.weight,
+                    input,
+                    output,
+                    n_in,
+                    n_out,
+                    n_tokens,
+                    row_start,
+                    row_end,
+                );
+            }
+            return true;
+        }
         false
+    }
+
+    fn supports_embedding_lookup(&self) -> bool {
+        true
     }
 
     fn embedding_lookup(&self, token_id: u32, n_embd: usize, output: &mut [f32]) {
@@ -291,10 +390,16 @@ impl Kernel for F32Kernel<'_> {
             "F32 embedding_lookup output buffer too small"
         );
         debug_assert!(
-            offset + n_embd <= self.weight.len(),
+            (offset + n_embd) * 4 <= self.weight.len(),
             "F32 embedding_lookup token_id {token_id} out of range"
         );
-        output.copy_from_slice(&self.weight[offset..offset + n_embd]);
+        let start = offset * 4;
+        for (value, chunk) in output
+            .iter_mut()
+            .zip(self.weight[start..start + n_embd * 4].chunks_exact(4))
+        {
+            *value = f32::from_le_bytes(chunk.try_into().unwrap());
+        }
     }
 }
 
@@ -303,7 +408,7 @@ impl Kernel for F32Kernel<'_> {
 /// F32 SIMD paths stay symmetric and can later converge into a single
 /// `matmul_f32_vs_f32_simd` core (TODO-005).
 pub(crate) fn forward_f32_rows_dispatch(
-    weight: &[f32],
+    weight: &[u8],
     input: &[f32],
     output: &mut [f32],
     n_in: usize,
@@ -311,15 +416,14 @@ pub(crate) fn forward_f32_rows_dispatch(
     ith: usize,
     nth: usize,
 ) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
     {
         if n_in % 16 == 0 && crate::ops::has_avx512_fma() {
             let (start, end) = scalar::row_range(n_out, ith, nth);
             if end > start {
                 let my_out = &mut output[start..end];
-                let weight_bytes: &[u8] = bytemuck::cast_slice(weight);
                 unsafe {
-                    avx512::matmul_f32_vs_f32_avx512(weight_bytes, input, my_out, n_in, start, end);
+                    avx512::matmul_f32_vs_f32_avx512(weight, input, my_out, n_in, start, end);
                     return;
                 }
             }
@@ -328,15 +432,14 @@ pub(crate) fn forward_f32_rows_dispatch(
             let (start, end) = scalar::row_range(n_out, ith, nth);
             if end > start {
                 let my_out = &mut output[start..end];
-                let weight_bytes: &[u8] = bytemuck::cast_slice(weight);
                 unsafe {
-                    avx2::matmul_f32_vs_f32_avx2(weight_bytes, input, my_out, n_in, start, end);
+                    avx2::matmul_f32_vs_f32_avx2(weight, input, my_out, n_in, start, end);
                     return;
                 }
             }
         }
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     {
         if crate::ops::has_neon() {
             let (start, end) = scalar::row_range(n_out, ith, nth);
@@ -360,7 +463,7 @@ pub(crate) fn forward_f32_rows_dispatch(
 /// containing an F32 kernel still produces something deterministic rather
 /// than zeros in the LayerWeights hot path.
 pub fn matmul_f32_scalar_range(
-    weight: &[f32],
+    weight: &[u8],
     output: &mut [f32],
     n_in: usize,
     n_out: usize,
@@ -395,6 +498,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn ggml_prepared_f32_writes_only_assigned_rows() {
+        let kernel = F32Kernel::new(vec![1.0; 16 * 4], 16, 4);
+        let mut output = [-1.0; 4];
+
+        kernel.forward_prepared_ggml(&[2.0; 16], &[], &[], None, &mut output, 16, 4, 1, 2);
+
+        assert_eq!(output, [-1.0, -1.0, 32.0, 32.0]);
     }
 
     #[test]
@@ -448,6 +561,28 @@ mod tests {
         unaligned.extend_from_slice(bytes);
         let fallback = F32Kernel::from_le_bytes(&unaligned[1..], 16, 4).unwrap();
         assert_eq!(fallback.f32_slice().unwrap(), values);
+    }
+
+    #[test]
+    fn from_le_bytes_borrows_the_gguf_slice() {
+        let values: Vec<f32> = (0..16).map(|i| i as f32 * 0.25).collect();
+        let bytes = bytemuck::cast_slice(&values);
+        let kernel = F32Kernel::from_le_bytes(bytes, 4, 4).unwrap();
+        assert_eq!(kernel.weight_bytes().unwrap().as_ptr(), bytes.as_ptr());
+        #[cfg(target_endian = "little")]
+        assert_eq!(kernel.f32_slice().unwrap().as_ptr(), values.as_ptr());
+    }
+
+    #[test]
+    fn from_f32_slice_borrows_the_in_memory_values() {
+        let values: Vec<f32> = (0..16).map(|i| i as f32 * 0.5).collect();
+        let kernel = F32Kernel::from_f32_slice(&values, 4, 4);
+        #[cfg(target_endian = "little")]
+        assert_eq!(
+            kernel.weight_bytes().unwrap().as_ptr(),
+            values.as_ptr() as *const u8
+        );
+        assert_eq!(kernel.f32_slice().unwrap(), values);
     }
 
     #[test]

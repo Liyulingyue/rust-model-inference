@@ -330,6 +330,12 @@ cargo run --release --features parity-trace --bin rust-model-inference -- \
   --dump-logits
 ```
 
+### 常驻 Vulkan 解码的 logits trace
+
+使用 `vulkan,parity-trace` 构建，将 `RMI_PARITY_TRACE` 设为输出文件，并设置 `RMI_PARITY_FILTER=prompt_ids,qwen3.resident_logits,generated_ids`。常驻路径的第一行是 prefill 的最后位置，用于预测第一个生成 token。后续各行在采样前记录，按预测步与生成 token 对齐。EOS 的预测也会记录。达到生成上限或回调停止时，最后一个返回的 token 不再执行额外的前向，因此没有消费该 token 后的 logits。
+
+旧常驻路径在 decode forward 之后记录 `result_output`，同一输入位置的记录相差一步。CPU 路径仍用 `result_output`，包括逐 token 的 prefill 记录。
+
 ### Qwen3.5 / Qwen3.8 / Qwen3-TTS 的固定 Oracle
 
 详见 `docs/REFERENCE_IMPLEMENTATIONS.md`：
@@ -432,7 +438,7 @@ cargo run --release --bin server -- \
 
 `--jev` 是 OpenJEV 风格的 single-forward-pass 决策评分模式 —— 完整协议、
 跨 trunk 实现现状、chat template 差异、限制等全局性内容见
-[`docs/develop/jev.md`](../develop/jev.md)。
+[`docs/usage/jev.md`](jev.md)。
 
 Qwen3 上 `--jev` 的具体用法：
 

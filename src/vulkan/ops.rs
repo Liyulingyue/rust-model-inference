@@ -100,6 +100,8 @@ const Q5_K_MATMUL_COOPERATIVE_SHADER: &[u8] =
 const Q6_K_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/q6_k_matmul.spv");
 const Q2_K_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/q2_k_matmul.spv");
 const WEIGHT_ONLY_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/weight_only_matmul.spv");
+const EXTENDED_WEIGHT_ONLY_MATMUL_SHADER: &[u8] =
+    include_bytes!("../../shaders/bin/weight_only_matmul_extended.spv");
 const CACHED_ATTENTION_SHADER: &[u8] = include_bytes!("../../shaders/bin/cached_attention.spv");
 const Q3_K_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/q3_k_matmul.spv");
 const Q4_K_MATMUL_TILED_DP4A_SHADER: &[u8] =
@@ -111,6 +113,8 @@ const BF16_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/bf16_matmul.
 const F32_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/f32_matmul.spv");
 const MLX_AFFINE_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/mlx_affine_matmul.spv");
 const RMS_NORM_SHADER: &[u8] = include_bytes!("../../shaders/bin/rms_norm.spv");
+const RMS_NORM_COMPENSATED_SHADER: &[u8] =
+    include_bytes!("../../shaders/bin/rms_norm_compensated.spv");
 /// The aligned tier: the F64 transcription of the CPU's reduction order.
 ///
 /// `rms_norm.comp` (the F32 tier) accumulates the sum of squares in a 64-lane
@@ -122,6 +126,9 @@ const RMS_NORM_EXACT_SHADER: &[u8] = include_bytes!("../../shaders/bin/rms_norm_
 const SOFTMAX_EXACT_SHADER: &[u8] = include_bytes!("../../shaders/bin/softmax_exact.spv");
 /// The aligned tier of the softmax with F32 probabilities.
 const SOFTMAX_F32_EXACT_SHADER: &[u8] = include_bytes!("../../shaders/bin/softmax_f32_exact.spv");
+const Q1_0_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/q1_0_matmul.spv");
+const NVFP4_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/nvfp4_matmul.spv");
+const IQ4_NL_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/iq4_nl_matmul.spv");
 const QK_NORM_ROPE_SHADER: &[u8] = include_bytes!("../../shaders/bin/qk_norm_rope.spv");
 const QK_NORM_ROPE_INTERLEAVED_SHADER: &[u8] =
     include_bytes!("../../shaders/bin/qk_norm_rope_interleaved.spv");
@@ -387,9 +394,12 @@ const CACHED_ATTENTION: usize = 88;
 const RMS_NORM_EXACT: usize = 89;
 const SOFTMAX_EXACT: usize = 90;
 const SOFTMAX_F32_EXACT: usize = 91;
-const Q4_0_MATVEC_DP4A: usize = 92;
-const QWEN35_ATTENTION_ONLINE: usize = 93;
-const Q4_0_FOLDED_MATMUL: usize = 94;
+const Q1_0_MATMUL: usize = 92;
+const NVFP4_MATMUL: usize = 93;
+const IQ4_NL_MATMUL: usize = 94;
+const Q4_0_MATVEC_DP4A: usize = 95;
+const QWEN35_ATTENTION_ONLINE: usize = 96;
+const Q4_0_FOLDED_MATMUL: usize = 97;
 
 fn silu_exp_mode(approximate: bool) -> u32 {
     if !approximate {
@@ -426,7 +436,7 @@ pub(crate) fn require_tiled_attention(context: &VulkanContext) -> Result<(), Vul
     Ok(())
 }
 
-fn require_online_attention(context: &VulkanContext) -> Result<(), VulkanError> {
+pub(crate) fn require_online_attention(context: &VulkanContext) -> Result<(), VulkanError> {
     require_tiled_attention(context)?;
     // Sixteen queries plus 32 staged keys/values and their online softmax state.
     if context.limits.max_compute_shared_memory_size < 27 * 1024 {
@@ -577,6 +587,9 @@ const OPERATOR_SHADER_NAMES: [&str; OPERATOR_SHADERS.len()] = [
     "rms_norm_exact",
     "softmax_exact",
     "softmax_f32_exact",
+    "q1_0_matmul",
+    "nvfp4_matmul",
+    "iq4_nl_matmul",
     "q4_0_matvec_dp4a",
     "qwen35_attention_online",
     "q4_0_folded_matmul",
@@ -705,7 +718,7 @@ pub fn dump_dispatch_trace() {
     }
 }
 
-const OPERATOR_SHADERS: [&[u8]; 95] = [
+const OPERATOR_SHADERS: [&[u8]; 98] = [
     QUANTIZE_Q8_0_SHADER,
     QUANTIZE_Q8_K_SHADER,
     Q8_MATMUL_GROUPED_SHADER,
@@ -798,6 +811,9 @@ const OPERATOR_SHADERS: [&[u8]; 95] = [
     RMS_NORM_EXACT_SHADER,
     SOFTMAX_EXACT_SHADER,
     SOFTMAX_F32_EXACT_SHADER,
+    Q1_0_MATMUL_SHADER,
+    NVFP4_MATMUL_SHADER,
+    IQ4_NL_MATMUL_SHADER,
     Q4_0_MATVEC_DP4A_SHADER,
     QWEN35_ATTENTION_ONLINE_SHADER,
     Q4_0_FOLDED_MATMUL_SHADER,
@@ -806,6 +822,7 @@ const OPERATOR_SHADERS: [&[u8]; 95] = [
 #[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
 pub(crate) enum GpuWeightFormat {
     Q8_0,
+    IQ4_NL,
     IQ4_XS,
     IQ2_XXS,
     IQ2_XS,
@@ -818,6 +835,8 @@ pub(crate) enum GpuWeightFormat {
     Q4_1,
     Q5_0,
     Q5_1,
+    Q1_0,
+    NVFP4,
     Q4_K,
     Q5_K,
     Q6_K,
@@ -916,10 +935,12 @@ pub(crate) enum GpuMatmulMode {
     RoundedInputF32,
     /// Round BF16 activations; F32 products use a compensated wide sum.
     RoundedBf16,
-    /// Keep F32 activations and decode packed GGUF weights inside the matmul.
+    /// Keep F32 activations and decode GGUF weights inside the matmul.
     WeightOnly,
-    /// Match dot_f16_f16_bytes / dot_bf16_f32 reduction.
+    /// Keep the CPU dot reduction instead of using transposed float tiling.
     Dot,
+    /// F16 storage with F32 activations and accumulation, without input rounding.
+    F32Activation,
 }
 
 impl GpuMatmulMode {
@@ -943,7 +964,9 @@ impl From<GpuWeightFormat> for GpuMatmulSpec {
 impl GpuMatmulSpec {
     pub(crate) fn prepared(weight: &crate::ops::kernel::Weight<'_>) -> Result<Self, VulkanError> {
         let format = GpuWeightFormat::from_ggml_type(weight.ggml_type)?;
-        Ok(format.with_mode(if weight.kernel.rounds_bf16_input() {
+        Ok(format.with_mode(if weight.kernel.keeps_f32_activation() {
+            GpuMatmulMode::F32Activation
+        } else if weight.kernel.rounds_bf16_input() {
             GpuMatmulMode::RoundedBf16
         } else if weight.kernel.q4_0_uses_q8_k_input() {
             GpuMatmulMode::Q8KInput
@@ -953,26 +976,49 @@ impl GpuMatmulSpec {
             GpuMatmulMode::Prepared
         }))
     }
-    fn validate(self) -> Result<(), VulkanError> {
+    pub(super) fn validate(self) -> Result<(), VulkanError> {
         match (self.format, self.mode) {
-            (_, GpuMatmulMode::Prepared)
-            | (
-                GpuWeightFormat::Q8_0
+            (format, GpuMatmulMode::Prepared) if format.supports_prepared() => Ok(()),
+            (
+                GpuWeightFormat::F16
+                | GpuWeightFormat::Q8_0
                 | GpuWeightFormat::Q4_0
                 | GpuWeightFormat::Q4_1
+                | GpuWeightFormat::Q5_0
+                | GpuWeightFormat::Q5_1
+                | GpuWeightFormat::Q1_0
+                | GpuWeightFormat::NVFP4
                 | GpuWeightFormat::Q4_K
                 | GpuWeightFormat::Q5_K
-                | GpuWeightFormat::Q6_K,
+                | GpuWeightFormat::Q6_K
+                | GpuWeightFormat::Q2_K
+                | GpuWeightFormat::Q3_K
+                | GpuWeightFormat::IQ2_XXS
+                | GpuWeightFormat::IQ3_XXS
+                | GpuWeightFormat::IQ2_XS
+                | GpuWeightFormat::IQ2_S
+                | GpuWeightFormat::IQ3_S
+                | GpuWeightFormat::IQ1_S
+                | GpuWeightFormat::IQ1_M
+                | GpuWeightFormat::IQ4_NL
+                | GpuWeightFormat::IQ4_XS
+                | GpuWeightFormat::MlxAffine4
+                | GpuWeightFormat::MlxAffine8,
                 GpuMatmulMode::WeightOnly,
             )
             | (GpuWeightFormat::Q4_0, GpuMatmulMode::Q8KInput | GpuMatmulMode::FoldedQ8_0)
-            | (GpuWeightFormat::F16, GpuMatmulMode::RoundedInputF32 | GpuMatmulMode::Dot)
-            | (GpuWeightFormat::BF16, GpuMatmulMode::Dot | GpuMatmulMode::RoundedBf16) => Ok(()),
+            | (
+                GpuWeightFormat::F16,
+                GpuMatmulMode::RoundedInputF32 | GpuMatmulMode::Dot | GpuMatmulMode::F32Activation,
+            )
+            | (GpuWeightFormat::BF16, GpuMatmulMode::Dot | GpuMatmulMode::RoundedBf16)
+            | (GpuWeightFormat::F32, GpuMatmulMode::Dot) => Ok(()),
             _ => Err(VulkanError::UnsupportedShape(
                 "unsupported weight storage/numerical mode combination".into(),
             )),
         }
     }
+
     fn uses_f32_input(self) -> bool {
         self.mode == GpuMatmulMode::WeightOnly || self.format.uses_f32_input()
     }
@@ -986,11 +1032,41 @@ impl GpuMatmulSpec {
     }
 
     pub(crate) fn uses_tiled_f16(self) -> bool {
-        self.format == GpuWeightFormat::F16 && self.mode != GpuMatmulMode::Dot
+        self.format == GpuWeightFormat::F16
+            && matches!(
+                self.mode,
+                GpuMatmulMode::Prepared | GpuMatmulMode::RoundedInputF32
+            )
     }
 }
 
 impl GpuWeightFormat {
+    fn supports_prepared(self) -> bool {
+        // Every format now has either a prepared shader or a weight-only
+        // decoder; prepared mode is still gated per format in `validate`.
+        true
+    }
+
+    fn uses_q8k_activation(self) -> bool {
+        matches!(
+            self,
+            Self::Q4_K
+                | Self::Q5_K
+                | Self::Q6_K
+                | Self::Q2_K
+                | Self::Q3_K
+                | Self::IQ4_NL
+                | Self::IQ4_XS
+                | Self::IQ2_XXS
+                | Self::IQ2_XS
+                | Self::IQ2_S
+                | Self::IQ3_XXS
+                | Self::IQ3_S
+                | Self::IQ1_S
+                | Self::IQ1_M
+        )
+    }
+
     pub(crate) fn with_mode(self, mode: GpuMatmulMode) -> GpuMatmulSpec {
         GpuMatmulSpec { format: self, mode }
     }
@@ -1000,10 +1076,13 @@ impl GpuWeightFormat {
     ) -> Result<Self, VulkanError> {
         match value {
             crate::core::tensor::GGMLType::Q8_0 => Ok(Self::Q8_0),
+            crate::core::tensor::GGMLType::IQ4_NL => Ok(Self::IQ4_NL),
             crate::core::tensor::GGMLType::Q4_0 => Ok(Self::Q4_0),
             crate::core::tensor::GGMLType::Q4_1 => Ok(Self::Q4_1),
             crate::core::tensor::GGMLType::Q5_0 => Ok(Self::Q5_0),
             crate::core::tensor::GGMLType::Q5_1 => Ok(Self::Q5_1),
+            crate::core::tensor::GGMLType::Q1_0 => Ok(Self::Q1_0),
+            crate::core::tensor::GGMLType::NVFP4 => Ok(Self::NVFP4),
             crate::core::tensor::GGMLType::Q4K => Ok(Self::Q4_K),
             crate::core::tensor::GGMLType::Q5K => Ok(Self::Q5_K),
             crate::core::tensor::GGMLType::Q6K => Ok(Self::Q6_K),
@@ -1029,10 +1108,13 @@ impl GpuWeightFormat {
     pub(crate) fn layout(self) -> (usize, usize, usize) {
         match self {
             Self::Q8_0 => (32, 34, Q8_MATMUL_GROUPED),
+            Self::IQ4_NL => (32, 18, IQ4_NL_MATMUL),
             Self::Q4_0 => (32, 18, Q4_0_MATMUL),
             Self::Q4_1 => (32, 20, Q4_1_MATMUL),
             Self::Q5_0 => (32, 22, Q5_0_MATMUL),
             Self::Q5_1 => (32, 24, Q5_1_MATMUL),
+            Self::Q1_0 => (128, 18, Q1_0_MATMUL),
+            Self::NVFP4 => (64, 36, NVFP4_MATMUL),
             Self::Q4_K => (256, 144, Q4_K_MATMUL),
             Self::Q5_K => (256, 176, Q5_K_MATMUL),
             Self::Q6_K => (256, 210, Q6_K_MATMUL),
@@ -1085,7 +1167,9 @@ pub(crate) fn required_activation_contracts(
             | GpuWeightFormat::Q4_0
             | GpuWeightFormat::Q4_1
             | GpuWeightFormat::Q5_0
-            | GpuWeightFormat::Q5_1 => {
+            | GpuWeightFormat::Q5_1
+            | GpuWeightFormat::Q1_0
+            | GpuWeightFormat::NVFP4 => {
                 contracts.q8_0 = true;
             }
             GpuWeightFormat::Q4_K
@@ -1093,6 +1177,7 @@ pub(crate) fn required_activation_contracts(
             | GpuWeightFormat::Q6_K
             | GpuWeightFormat::Q2_K
             | GpuWeightFormat::Q3_K
+            | GpuWeightFormat::IQ4_NL
             | GpuWeightFormat::IQ4_XS
             | GpuWeightFormat::IQ2_XXS
             | GpuWeightFormat::IQ2_XS
@@ -1544,10 +1629,44 @@ pub(crate) struct TokenCommands<'a> {
     context: &'a VulkanContext,
     command: vk::CommandBuffer,
     guard: MutexGuard<'a, super::CommandSubmission>,
+    held: HeldGuard,
+}
+
+thread_local! {
+    /// How many submission guards this thread holds.
+    ///
+    /// The submission lock is a plain `std::sync::Mutex`, so it is not
+    /// reentrant: a second `TokenCommands` on a thread that already holds one
+    /// would wait for a lock it will never release, and the process would
+    /// hang with no error. `begin` refuses that instead.
+    static HELD_GUARDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts the guards a thread holds, and gives them up when the guard does.
+struct HeldGuard;
+
+impl HeldGuard {
+    fn take() -> Self {
+        HELD_GUARDS.with(|held| held.set(held.get() + 1));
+        Self
+    }
+}
+
+impl Drop for HeldGuard {
+    fn drop(&mut self) {
+        HELD_GUARDS.with(|held| held.set(held.get().saturating_sub(1)));
+    }
 }
 
 impl<'a> TokenCommands<'a> {
     pub(crate) fn begin(context: &'a VulkanContext) -> Result<Self, VulkanError> {
+        if HELD_GUARDS.with(|held| held.get()) > 0 {
+            return Err(VulkanError::InitFailed(
+                "a second Vulkan command buffer on one thread would wait on the submission \
+                 lock that thread already holds"
+                    .into(),
+            ));
+        }
         let mut guard = context
             .mutex
             .lock()
@@ -1557,6 +1676,7 @@ impl<'a> TokenCommands<'a> {
             context,
             command: context.command_buffer,
             guard,
+            held: HeldGuard::take(),
         })
     }
 
@@ -1604,6 +1724,18 @@ impl<'a> TokenCommands<'a> {
         self.context.submit_commands(&mut self.guard)
     }
 
+    /// Submit what has been recorded, wait for it, and start a fresh command
+    /// buffer, keeping the submission guard.
+    ///
+    /// This is the cycle `flush` performs, without handing the command buffer
+    /// over: a caller that is recording a chunk and needs the device to run
+    /// what it has recorded so far (a host read, say) uses this.
+    pub(crate) fn submit_and_reopen(&mut self) -> Result<(), VulkanError> {
+        self.context.submit_commands(&mut self.guard)?;
+        self.context.begin_commands(&mut self.guard)?;
+        Ok(())
+    }
+
     /// Submit the recorded dispatches, wait for them, and start a fresh
     /// command buffer while still holding the context submission guard.
     ///
@@ -1611,13 +1743,83 @@ impl<'a> TokenCommands<'a> {
     /// the trailing dispatches of a very long command buffer, so each chunk
     /// stays short enough to execute in full.
     pub(crate) fn flush(mut self) -> Result<Self, VulkanError> {
-        self.context.submit_commands(&mut self.guard)?;
-        self.context.begin_commands(&mut self.guard)?;
+        self.submit_and_reopen()?;
         Ok(Self {
             context: self.context,
             command: self.context.command_buffer,
             guard: self.guard,
+            held: self.held,
         })
+    }
+
+    /// Read a region of the arena back into `output`, through this command
+    /// buffer.
+    ///
+    /// The caller is recording a chunk, so it already holds the submission
+    /// guard. Beginning a second command buffer to do the read would wait on
+    /// that same lock -- the lock is not reentrant, so that is a self-deadlock
+    /// (it used to hang the whole process, with no error). Instead the copy
+    /// is recorded into the live command buffer and submitted with the same
+    /// submit/wait/reopen cycle `flush` performs: the guard stays held
+    /// throughout, and the read is just one more chunk boundary.
+    pub(crate) fn read_f32_region(
+        &mut self,
+        ops: &Qwen3Ops<'_>,
+        region: ArenaRegion,
+        output: &mut [f32],
+    ) -> Result<(), VulkanError> {
+        match ops.staging.as_ref() {
+            Some(staging) => self.read_f32_region_staged(ops.arena, staging, region, output),
+            // The arena is mapped host memory: the read is a plain host copy.
+            None => {
+                output.copy_from_slice(ops.read_f32(region, output.len())?);
+                Ok(())
+            }
+        }
+    }
+
+    /// The staged read: the region is copied into `staging` by the device and
+    /// then read back by the host.
+    ///
+    /// This is the read that needs a command buffer, and therefore the one
+    /// that used to deadlock: it ran while the caller held the submission
+    /// lock, and beginning a command buffer of its own meant waiting for a
+    /// lock the same thread would never release.
+    pub(crate) fn read_f32_region_staged(
+        &mut self,
+        arena: GpuBuffer,
+        staging: &GpuBuffer,
+        region: ArenaRegion,
+        output: &mut [f32],
+    ) -> Result<(), VulkanError> {
+        unsafe {
+            self.context.record_buffer_copy(
+                self.command,
+                arena,
+                *staging,
+                region.offset as u64,
+                0,
+                f32_bytes(output.len())? as u64,
+            );
+        }
+        self.context.submit_transfer_commands(&mut self.guard)?;
+        // The guard is still held, so the fresh command buffer has to be
+        // opened before the caller records into it again.
+        self.context.begin_commands(&mut self.guard)?;
+        self.context
+            .counters
+            .host_read_bytes
+            .fetch_add((output.len() * 4) as u64, Ordering::Relaxed);
+        // Keep the guard through the host copy, so another transfer cannot
+        // reuse staging between the fence and this read.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                staging.mapped.cast::<f32>(),
+                output.as_mut_ptr(),
+                output.len(),
+            );
+        }
+        Ok(())
     }
 }
 
@@ -1801,7 +2003,11 @@ impl BatchedLinearLayout {
                 "batched linear input/output slice length mismatch".into(),
             ));
         }
-        let (block, _, _) = format.layout();
+        let block = if format.uses_q8k_activation() {
+            256
+        } else {
+            32
+        };
         if !spec.uses_f32_input() {
             quantize_rows_push(
                 self.size,
@@ -1870,6 +2076,14 @@ pub(crate) struct BatchedLinearRuntime {
 }
 
 impl BatchedLinearRuntime {
+    pub(crate) fn extend_weight_only_accumulation(&mut self) -> Result<(), VulkanError> {
+        if self.ops.weight_only_pipeline == WEIGHT_ONLY_MATMUL {
+            self.ops.weight_only_pipeline =
+                self.ops.add_shader(EXTENDED_WEIGHT_ONLY_MATMUL_SHADER)?;
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn validate(
         &self,
@@ -2363,46 +2577,63 @@ impl BatchedLinearRuntime {
             cached_bindings.iter().zip(group.iter()).enumerate()
         {
             let output_region = self.layout.output_slot(slot)?;
-            let outputs = [(output_region, *n_out, f32_bytes(*n_out)?)];
-            if n_in % 2 == 0
-                && matches!(spec.format, GpuWeightFormat::BF16 | GpuWeightFormat::F32)
-                && spec.mode == GpuMatmulMode::Prepared
-            {
-                self.ops.record_transposed_float_matmul_rows(
-                    &commands,
-                    *bindings,
-                    self.layout.input,
-                    &outputs,
-                    n_in,
-                    *rows,
-                    n_in,
-                )?;
-            } else {
-                let recorder = if spec.uses_tiled_f16() && n_in % 2 == 0 && *rows >= 32 {
-                    Qwen3Ops::record_weight_matmul_tiled_rows
-                } else {
-                    Qwen3Ops::record_weight_matmul_rows
-                };
-                recorder(
-                    &self.ops,
-                    &commands,
-                    *bindings,
-                    self.layout.input,
-                    self.layout.q8,
-                    self.layout.scales,
-                    self.layout.sums,
-                    self.layout.q8,
-                    self.layout.scales,
-                    &outputs,
-                    n_in,
-                    *rows,
-                    n_in,
-                )?;
-            }
+            self.record_projection(
+                &commands,
+                *bindings,
+                *spec,
+                self.layout.input,
+                output_region,
+                *rows,
+                n_in,
+                *n_out,
+            )?;
             output_regions.push(output_region);
         }
         commands.submit_and_wait()?;
         Ok(output_regions)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_projection(
+        &self,
+        commands: &TokenCommands<'_>,
+        bindings: OperatorBindings,
+        spec: GpuMatmulSpec,
+        input: ArenaRegion,
+        output: ArenaRegion,
+        rows: usize,
+        n_in: usize,
+        n_out: usize,
+    ) -> Result<(), VulkanError> {
+        let outputs = [(output, n_out, f32_bytes(n_out)?)];
+        if n_in % 2 == 0
+            && matches!(spec.format, GpuWeightFormat::BF16 | GpuWeightFormat::F32)
+            && spec.mode == GpuMatmulMode::Prepared
+        {
+            return self.ops.record_transposed_float_matmul_rows(
+                commands, bindings, input, &outputs, n_in, rows, n_in,
+            );
+        }
+        let recorder = if spec.uses_tiled_f16() && n_in % 2 == 0 && rows >= 32 {
+            Qwen3Ops::record_weight_matmul_tiled_rows
+        } else {
+            Qwen3Ops::record_weight_matmul_rows
+        };
+        recorder(
+            &self.ops,
+            commands,
+            bindings,
+            input,
+            self.layout.q8,
+            self.layout.scales,
+            self.layout.sums,
+            self.layout.q8,
+            self.layout.scales,
+            &outputs,
+            n_in,
+            rows,
+            n_in,
+        )
     }
 
     /// Write the input activation to the shared input region. Must be called
@@ -3010,6 +3241,7 @@ impl PivoRuntime {
         context: &'static VulkanContext,
         capacity: PivoCapacity,
     ) -> Result<Self, VulkanError> {
+        // The acoustic attention shader accumulates softmax probabilities in F64.
         if !context.shader_float64 {
             return Err(VulkanError::UnsupportedShape(
                 "PiVo attention requires shaderFloat64".into(),
@@ -3777,6 +4009,41 @@ impl AttentionRuntime {
         self.forward_windowed(q, k, v, output, spec, 0, 0)
     }
 
+    /// Submit noncausal queries in arena-sized tiles that share one K/V upload.
+    pub(crate) fn forward_noncausal_tiled(
+        &mut self,
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        output: &mut [f32],
+        spec: crate::ops::nn::AttentionSpec,
+    ) -> Result<(), VulkanError> {
+        let query_len = product(
+            "attention Q",
+            &[spec.query_tokens, spec.query_heads, spec.head_dim],
+        )?;
+        if spec.causal || query_len == 0 || q.len() != query_len || output.len() != query_len {
+            return Err(VulkanError::UnsupportedShape(
+                "invalid tiled noncausal attention geometry".into(),
+            ));
+        }
+        let row_width = query_len / spec.query_tokens;
+        let tile = self.capacity.0 / row_width * row_width;
+        if tile == 0 {
+            return Err(VulkanError::UnsupportedShape(
+                "the query arena cannot hold an attention row".into(),
+            ));
+        }
+        for (index, (query, target)) in q.chunks(tile).zip(output.chunks_mut(tile)).enumerate() {
+            let spec = crate::ops::nn::AttentionSpec {
+                query_tokens: query.len() / row_width,
+                ..spec
+            };
+            self.forward_tile(query, k, v, target, spec, (0, 0), index == 0)?;
+        }
+        Ok(())
+    }
+
     /// Full attention when `window == 0`. Otherwise query `p` only sees keys in
     /// the same `window x window` block of a `grid`-wide patch grid, which is
     /// the block-diagonal mask the vit_merger applies after its window-major
@@ -3791,6 +4058,75 @@ impl AttentionRuntime {
         window: u32,
         grid: u32,
     ) -> Result<(), VulkanError> {
+        self.forward_tile(q, k, v, output, spec, (window, grid), true)
+    }
+
+    fn forward_tile(
+        &mut self,
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        output: &mut [f32],
+        spec: crate::ops::nn::AttentionSpec,
+        (window, grid): (u32, u32),
+        upload_kv: bool,
+    ) -> Result<(), VulkanError> {
+        let q_len = product(
+            "attention Q",
+            &[spec.query_tokens, spec.query_heads, spec.head_dim],
+        )?;
+        let kv_len = product(
+            "attention KV",
+            &[spec.key_tokens, spec.key_value_heads, spec.head_dim],
+        )?;
+        if q.len() != q_len
+            || k.len() != kv_len
+            || v.len() != kv_len
+            || output.len() != q_len
+            || q_len > self.capacity.0
+            || kv_len > self.capacity.1
+        {
+            return Err(VulkanError::UnsupportedShape(
+                "invalid online attention tensor lengths".into(),
+            ));
+        }
+        let commands = TokenCommands::begin(self.ops.context)?;
+        self.ops.write_f32(self.q, q)?;
+        if upload_kv {
+            self.ops.write_f32(self.k, k)?;
+            self.ops.write_f32(self.v, v)?;
+        }
+        self.ops.record_online_attention(
+            &commands,
+            self.q,
+            self.k,
+            self.v,
+            self.output,
+            spec,
+            window,
+            grid,
+        )?;
+        commands.submit_and_wait()?;
+        output.copy_from_slice(self.ops.read_f32(self.output, output.len())?);
+        Ok(())
+    }
+}
+
+impl Qwen3Ops<'_> {
+    /// Record online softmax attention on F32 regions in the same arena.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_online_attention(
+        &self,
+        commands: &TokenCommands<'_>,
+        q: ArenaRegion,
+        k: ArenaRegion,
+        v: ArenaRegion,
+        output: ArenaRegion,
+        spec: crate::ops::nn::AttentionSpec,
+        window: u32,
+        grid: u32,
+    ) -> Result<(), VulkanError> {
+        require_online_attention(self.context)?;
         if spec.query_tokens == 0
             || spec.key_tokens == 0
             || spec.head_dim == 0
@@ -3798,17 +4134,6 @@ impl AttentionRuntime {
             || spec.query_heads == 0
             || spec.key_value_heads == 0
             || spec.query_heads % spec.key_value_heads != 0
-            || q.len()
-                != product(
-                    "attention Q",
-                    &[spec.query_tokens, spec.query_heads, spec.head_dim],
-                )?
-            || k.len()
-                != product(
-                    "attention K",
-                    &[spec.key_tokens, spec.key_value_heads, spec.head_dim],
-                )?
-            || v.len() != k.len()
             || !spec.scale.is_finite()
             || (spec.causal && spec.query_tokens > spec.key_tokens)
             || (window != 0 && (grid == 0 || grid < window))
@@ -3817,12 +4142,19 @@ impl AttentionRuntime {
                 "invalid online attention geometry".into(),
             ));
         }
+        let q_len = product(
+            "attention Q",
+            &[spec.query_tokens, spec.query_heads, spec.head_dim],
+        )?;
+        let kv_len = product(
+            "attention KV",
+            &[spec.key_tokens, spec.key_value_heads, spec.head_dim],
+        )?;
         let push = [
-            self.ops.f32_word(self.q, q.len(), "attention Q")?,
-            self.ops.f32_word(self.k, k.len(), "attention K")?,
-            self.ops.f32_word(self.v, v.len(), "attention V")?,
-            self.ops
-                .f32_word(self.output, q.len(), "attention output")?,
+            self.f32_word(q, q_len, "attention Q")?,
+            self.f32_word(k, kv_len, "attention K")?,
+            self.f32_word(v, kv_len, "attention V")?,
+            self.f32_word(output, q_len, "attention output")?,
             as_u32(spec.query_tokens, "attention queries")?,
             as_u32(spec.key_tokens, "attention keys")?,
             as_u32(spec.query_heads, "attention heads")?,
@@ -3831,32 +4163,25 @@ impl AttentionRuntime {
             spec.scale.to_bits(),
             u32::from(spec.causal),
             window,
-            // The shader divides by the grid only when `window != 0`.
             if window == 0 { 1 } else { grid },
         ];
         let dispatch = row_dispatch(
             spec.query_tokens
                 .div_ceil(if spec.head_dim <= 128 { 16 } else { 8 }),
             spec.query_heads,
-            &self.ops.context.limits,
+            &self.context.limits,
         )?;
-        let commands = TokenCommands::begin(self.ops.context)?;
-        self.ops.write_f32(self.q, q)?;
-        self.ops.write_f32(self.k, k)?;
-        self.ops.write_f32(self.v, v)?;
-        self.ops.record_linear_dispatch(
-            &commands,
+        self.record_linear_dispatch(
+            commands,
             if spec.head_dim <= 128 {
                 ATTENTION_ONLINE
             } else {
                 ATTENTION_ONLINE_WIDE
             },
-            self.ops.arena_bindings,
+            self.arena_bindings,
             &push,
             dispatch,
         );
-        commands.submit_and_wait()?;
-        output.copy_from_slice(self.ops.read_f32(self.output, output.len())?);
         Ok(())
     }
 }
@@ -4024,6 +4349,8 @@ pub(crate) struct Qwen3Ops<'a> {
     descriptor_pool: vk::DescriptorPool,
     arena_bindings: OperatorBindings,
     pipelines: Vec<vk::Pipeline>,
+    weight_only_pipeline: usize,
+    rms_norm_fast_pipeline: usize,
     q8_tiled: bool,
     /// The numeric tier this arena's reduction kernels run in.
     ///
@@ -4314,6 +4641,8 @@ impl<'a> Qwen3Ops<'a> {
             arena_bindings,
             trellis: Default::default(),
             pipelines,
+            weight_only_pipeline: WEIGHT_ONLY_MATMUL,
+            rms_norm_fast_pipeline: RMS_NORM,
             q8_tiled: std::env::var("RUST_GPU_DP4A")
                 .map(|value| value != "0")
                 .unwrap_or(context.supports_integer_dot_product())
@@ -4332,6 +4661,13 @@ impl<'a> Qwen3Ops<'a> {
             .create_pipeline(self.context.pipeline_layout, shader)?;
         self.pipelines.push(pipeline);
         Ok(self.pipelines.len() - 1)
+    }
+
+    pub(crate) fn enable_compensated_rms_norm(&mut self) -> Result<(), VulkanError> {
+        if self.precision == GpuPrecision::Fast && self.rms_norm_fast_pipeline == RMS_NORM {
+            self.rms_norm_fast_pipeline = self.add_shader(RMS_NORM_COMPENSATED_SHADER)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn record_custom(
@@ -4452,6 +4788,12 @@ impl<'a> Qwen3Ops<'a> {
         )
     }
 
+    /// Write host values into the arena.
+    ///
+    /// A staged arena (a discrete device) needs a command buffer for the
+    /// copy, so this takes the submission guard itself: call it before
+    /// `TokenCommands::begin`, not while a command buffer is held. A mapped
+    /// arena is written in place and takes no lock.
     pub(crate) fn write_f32(&self, region: ArenaRegion, values: &[f32]) -> Result<(), VulkanError> {
         self.f32_word(region, values.len(), "host write")?;
         if values.is_empty() {
@@ -4504,6 +4846,52 @@ impl<'a> Qwen3Ops<'a> {
         Ok(())
     }
 
+    /// Move an activation between arenas while the command buffer is recording.
+    pub(crate) fn record_copy_from(
+        &self,
+        commands: &TokenCommands<'_>,
+        source: &Self,
+        input: ArenaRegion,
+        output: ArenaRegion,
+    ) -> Result<(), VulkanError> {
+        if !std::ptr::eq(self.context, source.context)
+            || !std::ptr::eq(self.context, commands.context)
+            || input.size == 0
+            || input.size % 4 != 0
+        {
+            return Err(VulkanError::UnsupportedShape("invalid arena copy".into()));
+        }
+        source.byte_word(input, input.size, "arena copy source")?;
+        self.byte_word(output, input.size, "arena copy target")?;
+        if self.arena.buffer == source.arena.buffer
+            && input.offset < output.offset + input.size
+            && output.offset < input.end()
+        {
+            return Err(VulkanError::UnsupportedShape(
+                "overlapping arena copy".into(),
+            ));
+        }
+        unsafe {
+            self.context.record_buffer_copy(
+                commands.command,
+                source.arena,
+                self.arena,
+                input.offset as u64,
+                output.offset as u64,
+                input.size as u64,
+            );
+        }
+        Ok(())
+    }
+
+    /// Read the arena in place.
+    ///
+    /// The mapped arena is read in place, so this needs no command buffer.
+    /// The staged arena does not: the region has to be copied into the staging
+    /// buffer by the device first, so it goes through `read_f32_into`.
+    ///
+    /// Copy into caller-owned memory: staging must never escape as a borrowed
+    /// slice that a later download could overwrite. Call outside a recording.
     pub(crate) fn read_f32(
         &self,
         region: ArenaRegion,
@@ -4534,8 +4922,13 @@ impl<'a> Qwen3Ops<'a> {
         })
     }
 
-    /// Copy into caller-owned memory: staging must never escape as a borrowed
-    /// slice that a later download could overwrite. Call outside a recording.
+    /// Read a region of the arena back into `output`.
+    ///
+    /// This begins its own command buffer, so it must not be called while the
+    /// caller holds one: the submission lock is not reentrant, and that would
+    /// be a self-deadlock. A caller that is recording a chunk reads through
+    /// its command buffer instead -- `TokenCommands::read_f32_region` -- which
+    /// is the same copy, recorded into the buffer the caller already holds.
     pub(crate) fn read_f32_into(
         &self,
         region: ArenaRegion,
@@ -4545,36 +4938,14 @@ impl<'a> Qwen3Ops<'a> {
         if output.is_empty() {
             return Ok(());
         }
-        if let Some(staging) = self.staging {
-            let mut commands = TokenCommands::begin(self.context)?;
-            unsafe {
-                self.context.record_buffer_copy(
-                    commands.command,
-                    self.arena,
-                    staging,
-                    region.offset as u64,
-                    0,
-                    f32_bytes(output.len())? as u64,
-                );
-            }
-            self.context.submit_transfer_commands(&mut commands.guard)?;
-            self.context
-                .counters
-                .host_read_bytes
-                .fetch_add((output.len() * 4) as u64, Ordering::Relaxed);
-            // Keep the guard through the host copy, so another transfer cannot
-            // reuse staging between the fence and this read.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    staging.mapped.cast::<f32>(),
-                    output.as_mut_ptr(),
-                    output.len(),
-                );
-            }
-        } else {
+        if self.staging.is_none() {
+            // No staging buffer: the arena is mapped, so the read is a plain
+            // host copy and needs no command buffer at all.
             output.copy_from_slice(self.read_f32(region, output.len())?);
+            return Ok(());
         }
-        Ok(())
+        let mut commands = TokenCommands::begin(self.context)?;
+        commands.read_f32_region(self, region, output)
     }
 
     pub(crate) fn read_bytes(
@@ -4801,9 +5172,14 @@ impl<'a> Qwen3Ops<'a> {
                 }
             }
         }
+        let shader = if pipeline == WEIGHT_ONLY_MATMUL {
+            self.weight_only_pipeline
+        } else {
+            pipeline
+        };
         unsafe {
             commands.bind(
-                self.pipelines[pipeline],
+                self.pipelines[shader],
                 self.context.pipeline_layout,
                 &[bindings.descriptor_set],
                 bytemuck::cast_slice(push),
@@ -4879,12 +5255,10 @@ impl<'a> Qwen3Ops<'a> {
         ];
         let (x, y) = super::dispatch_grid(rows, &self.context.limits)?;
         // The aligned tier accumulates the sum of squares in F64, in the CPU's
-        // order; the fast tier is the F32 tree that was already in the table.
-        // Both are compiled into the same pipeline table, so the tier only
-        // picks the slot.
+        // order. Models can opt into residual division for the F32 tier.
         let pipeline = match self.precision {
             GpuPrecision::Exact => RMS_NORM_EXACT,
-            GpuPrecision::Fast => RMS_NORM,
+            GpuPrecision::Fast => self.rms_norm_fast_pipeline,
         };
         unsafe {
             commands.bind(
@@ -4989,23 +5363,23 @@ impl<'a> Qwen3Ops<'a> {
         )? {
             return Ok(());
         }
-        let format = bindings.weight_format(outputs.len())?;
         if bindings.weight_mode == GpuMatmulMode::WeightOnly {
-            let (push, dispatch) = matmul_rows_push(
-                self.arena.size as usize,
-                &self.context.limits,
+            return self.record_weight_matmul_ordinary_rows(
+                commands,
                 bindings,
                 input,
+                q8,
                 q8_scales,
-                None,
+                q4_1_input_sums,
+                q8k,
+                q8k_scales,
                 outputs,
                 n_in,
                 token_rows,
                 input_stride,
-            )?;
-            self.record_linear_dispatch(commands, WEIGHT_ONLY_MATMUL, bindings, &push, dispatch);
-            return Ok(());
+            );
         }
+        let format = bindings.weight_format(outputs.len())?;
         // The Q8_0 kernel is the tiled one for a multi-row forward: the
         // tiled kernel shares the weight across the rows of a tile, and the
         // per-row kernel reads it once per row.
@@ -5109,7 +5483,9 @@ impl<'a> Qwen3Ops<'a> {
         selection: Option<ExpertSelection>,
     ) -> Result<(), VulkanError> {
         let format = bindings.weight_format(outputs.len())?;
+        let weight_only = bindings.weight_mode == GpuMatmulMode::WeightOnly;
         let (activation, scales, quantize) = match format {
+            _ if weight_only => (input, q8_scales, None),
             GpuWeightFormat::F16
             | GpuWeightFormat::BF16
             | GpuWeightFormat::F32
@@ -5120,6 +5496,7 @@ impl<'a> Qwen3Ops<'a> {
             | GpuWeightFormat::Q6_K
             | GpuWeightFormat::Q2_K
             | GpuWeightFormat::Q3_K
+            | GpuWeightFormat::IQ4_NL
             | GpuWeightFormat::IQ4_XS
             | GpuWeightFormat::IQ2_XXS
             | GpuWeightFormat::IQ2_XS
@@ -5156,7 +5533,7 @@ impl<'a> Qwen3Ops<'a> {
                 (q8, q8_scales, Some(quantize))
             }
         };
-        let (mut push, dispatch) = matmul_rows_push(
+        let (mut push, mut dispatch) = matmul_rows_push(
             self.arena.size as usize,
             &self.context.limits,
             bindings,
@@ -5169,18 +5546,19 @@ impl<'a> Qwen3Ops<'a> {
             input_stride,
         )?;
         if let Some(selection) = selection {
-            // The formats whose kernels read the selected expert id from
-            // the arena: the Q8_0 group, the two 5-bit block formats, the
-            // two K-quant block formats and the F32 kernel.
-            if !matches!(
-                format,
-                GpuWeightFormat::Q8_0
-                    | GpuWeightFormat::Q5_0
-                    | GpuWeightFormat::Q5_1
-                    | GpuWeightFormat::Q4_K
-                    | GpuWeightFormat::Q6_K
-                    | GpuWeightFormat::F32
-            ) || selection.count == 0
+            if (!weight_only
+                && !matches!(
+                    format,
+                    GpuWeightFormat::Q8_0
+                        | GpuWeightFormat::Q5_0
+                        | GpuWeightFormat::Q5_1
+                        | GpuWeightFormat::Q4_K
+                        | GpuWeightFormat::Q6_K
+                        | GpuWeightFormat::F32
+                        | GpuWeightFormat::F16
+                        | GpuWeightFormat::BF16
+                ))
+                || selection.count == 0
                 || selection.used == 0
                 || selection.used > selection.count
                 || selection.slot >= selection.used
@@ -5199,6 +5577,11 @@ impl<'a> Qwen3Ops<'a> {
             )?;
             push[24] = as_u32(selection.used, "selected experts")?;
             push[25] = as_u32(selection.slot, "expert slot")?;
+            if weight_only || format == GpuWeightFormat::BF16 {
+                // Adjacent tokens can select different matrices.
+                dispatch[2] =
+                    matmul_dispatch(1, token_rows, outputs.len(), &self.context.limits)?[2];
+            }
             let (elements, bytes, _) = format.layout();
             for (slot, &(_, n_out, _)) in outputs.iter().enumerate() {
                 let span = (n_in / elements)
@@ -5216,7 +5599,9 @@ impl<'a> Qwen3Ops<'a> {
         }
         // The transposed kernel reads the transposed layout, so the layout
         // of the binding -- not a global flag -- decides which kernel runs.
-        let pipeline = if bindings.weight_mode.folded_q4() {
+        let pipeline = if weight_only {
+            WEIGHT_ONLY_MATMUL
+        } else if bindings.weight_mode.folded_q4() {
             Q4_0_FOLDED_MATMUL
         } else if format == GpuWeightFormat::Q8_0
             && bindings.weight_layout == GpuWeightLayout::Transposed
@@ -5446,10 +5831,12 @@ impl<'a> Qwen3Ops<'a> {
                 &quantize_push,
                 quantize_dispatch,
             );
-            let pipeline = if format == GpuWeightFormat::Q4_K {
-                Q4_K_MATMUL_TILED_DP4A
-            } else {
-                Q5_K_MATMUL_TILED_DP4A
+            // The shader transcribes the shared K-quant order, which every
+            // architecture's CPU kernel implements, so there is one shader
+            // per format and no architecture switch.
+            let pipeline = match format {
+                GpuWeightFormat::Q4_K => Q4_K_MATMUL_TILED_DP4A,
+                _ => Q5_K_MATMUL_TILED_DP4A,
             };
             self.record_linear_dispatch(commands, pipeline, bindings, &push, dispatch);
             return Ok(());
@@ -6169,6 +6556,22 @@ impl<'a> Qwen3Ops<'a> {
         rows: usize,
         mode: AttentionMode,
     ) -> Result<(), VulkanError> {
+        if matches!(mode, AttentionMode::F32Kv) {
+            return self.record_attention_scores_f32_rows(
+                commands,
+                q,
+                cache_k,
+                scores,
+                layer,
+                layer_count,
+                base_position,
+                capacity,
+                q_heads,
+                kv_heads,
+                head_dim,
+                rows,
+            );
+        }
         let sequence_length = base_position
             .checked_add(rows)
             .ok_or(VulkanError::OutOfMemory)?;
@@ -6684,6 +7087,23 @@ impl<'a> Qwen3Ops<'a> {
         mode: AttentionMode,
         full_attention: bool,
     ) -> Result<(), VulkanError> {
+        if matches!(mode, AttentionMode::F32Kv) {
+            return self.record_attention_values_f32_kv_rows(
+                commands,
+                scores,
+                cache_v,
+                output,
+                layer,
+                layer_count,
+                base_position,
+                capacity,
+                q_heads,
+                kv_heads,
+                head_dim,
+                rows,
+                full_attention,
+            );
+        }
         let sequence_length = base_position
             .checked_add(rows)
             .ok_or(VulkanError::OutOfMemory)?;
@@ -7057,8 +7477,21 @@ impl<'a> Qwen3Ops<'a> {
             rows,
             mode,
         )?;
-        if matches!(mode, AttentionMode::PreparedF16) {
-            self.record_softmax_rows(commands, scores, q_heads, base_position, rows, false)?;
+        match mode {
+            AttentionMode::PreparedF16 => {
+                self.record_softmax_rows(commands, scores, q_heads, base_position, rows, false)?;
+            }
+            AttentionMode::F32Kv => {
+                self.record_softmax_f32_rows(
+                    commands,
+                    scores,
+                    q_heads,
+                    base_position,
+                    rows,
+                    false,
+                )?;
+            }
+            AttentionMode::OnlineF32 => {}
         }
         self.record_attention_values_rows(
             commands,
@@ -8073,6 +8506,10 @@ impl<'a> Qwen3Ops<'a> {
         Ok(())
     }
 
+    /// Zero a region of the arena.
+    ///
+    /// Like `write_f32`, a staged arena needs a command buffer for the fill,
+    /// so call this before `TokenCommands::begin`.
     pub(crate) fn zero_region(&self, region: ArenaRegion) -> Result<(), VulkanError> {
         self.byte_word(region, region.size, "zeroed Vulkan arena region")?;
         if let Some(staging) = self.staging {
@@ -8120,7 +8557,7 @@ impl<'a> Qwen3Ops<'a> {
         )
     }
 
-    pub(super) fn f32_word(
+    pub(crate) fn f32_word(
         &self,
         region: ArenaRegion,
         count: usize,
@@ -8427,8 +8864,14 @@ fn row_word(
 /// | Q5_K_M | generation | 19.1-19.3 t/s | 15.3-15.4 t/s |
 ///
 /// The row kernel therefore stays the default. `RMI_GPU_KQUANT_TILED=1`
-/// opts into the tiled kernel for measurement; the shaders are bit-exact
-/// against the CPU AVX2 kernels either way.
+/// opts into the tiled kernel for measurement.
+///
+/// The tiled shaders transcribe the **shared** K-quant order (see
+/// `src/ops/quant/kquant_i32_first.rs`), and the CPU kernels of both
+/// architectures follow that same order now: the x86 AVX2 one
+/// (`vec_dot_q4k_q8k_avx2`) and the aarch64 NEON one
+/// (`vec_dot_q4k_q8k_neon`) both implement it. So there is a single
+/// transcription, and the shader has no architecture switch.
 fn kquant_tiled_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -8485,9 +8928,9 @@ fn quantize_rows_push(
     block_elements: usize,
 ) -> Result<[u32; 11], VulkanError> {
     if !matches!(block_elements, 32 | 256) || count == 0 || count % block_elements != 0 {
-        return Err(VulkanError::UnsupportedShape(
-            "invalid Vulkan quantization width".into(),
-        ));
+        return Err(VulkanError::UnsupportedShape(format!(
+            "invalid Vulkan quantization width: count={count} block={block_elements}"
+        )));
     }
     let blocks = count / block_elements;
     let input_word = row_word(
@@ -8557,12 +9000,15 @@ fn quantize_rows_push(
 pub(crate) enum AttentionMode {
     PreparedF16,
     OnlineF32,
+    /// Keep the KV cache and attention operands in F32.
+    F32Kv,
 }
 
 impl AttentionMode {
     fn reduction(self, width: usize) -> u32 {
         match self {
             Self::PreparedF16 => attention_dot_mode(width),
+            Self::F32Kv => 0,
             Self::OnlineF32 => {
                 256 | if crate::ops::has_avx2_fma() && crate::ops::has_f16c() {
                     8
@@ -8596,6 +9042,16 @@ pub(super) fn q8_dot_mode() -> u32 {
         8
     } else if crate::ops::has_neon() {
         1
+    } else {
+        0
+    }
+}
+
+pub(crate) fn f32_dot_lanes() -> u32 {
+    if crate::ops::has_avx2_fma() {
+        8
+    } else if crate::ops::has_neon() {
+        16
     } else {
         0
     }
@@ -8635,7 +9091,12 @@ fn matmul_rows_push(
     let mut push = [0; 26];
     if format == GpuWeightFormat::F32 {
         // F32 has no activation scales; scalar Oracle mode sums rounded products widely.
-        push[1] = if n_in.is_multiple_of(8) && crate::ops::has_avx2_fma() {
+        push[1] = if bindings.weight_mode == GpuMatmulMode::Dot
+            && n_in.is_multiple_of(16)
+            && crate::ops::has_avx512_fma()
+        {
+            32
+        } else if n_in.is_multiple_of(8) && crate::ops::has_avx2_fma() {
             16
         } else {
             u32::from(crate::ops::scalar_mode())
@@ -8673,16 +9134,22 @@ fn matmul_rows_push(
         )?
     };
     if !is_float {
+        // Q8_K stores one d per 256 values; Q8_0 stores one scale per 32.
+        let scale_columns = if format.uses_q8k_activation() {
+            n_in / 256
+        } else {
+            n_in / 32
+        };
         push[1] = row_word(
             arena_size,
             scales,
             token_rows,
-            f32_bytes(blocks)?,
-            f32_bytes(blocks)?,
+            f32_bytes(scale_columns)?,
+            f32_bytes(scale_columns)?,
             "matmul scales",
         )?;
         push[16] = as_u32(n_in / 4, "matmul Q8 stride")?;
-        push[17] = as_u32(blocks, "matmul scale stride")?;
+        push[17] = as_u32(scale_columns, "matmul scale stride")?;
         push[18] = push[17];
         push[19] = push[16];
         push[20] = push[17];
@@ -8694,6 +9161,19 @@ fn matmul_rows_push(
             ));
         }
         push[1] = 8;
+    }
+    if format == GpuWeightFormat::F16 && bindings.weight_mode == GpuMatmulMode::F32Activation {
+        push[1] =
+            if n_in.is_multiple_of(16) && crate::ops::has_avx512_fma() && crate::ops::has_f16c() {
+                64
+            } else if n_in.is_multiple_of(8) && crate::ops::has_avx2_fma() && crate::ops::has_f16c()
+            {
+                16
+            } else if crate::ops::has_neon() {
+                4
+            } else {
+                32
+            };
     }
     if format == GpuWeightFormat::BF16 && bindings.weight_mode != GpuMatmulMode::RoundedBf16 {
         push[1] = if crate::ops::has_avx2_fma() && n_in >= 8 {
@@ -8712,14 +9192,6 @@ fn matmul_rows_push(
         GpuWeightFormat::MlxAffine4 => push[16] = 4,
         GpuWeightFormat::MlxAffine8 => push[16] = 8,
         _ => {}
-    }
-    #[cfg(target_arch = "aarch64")]
-    if format == GpuWeightFormat::Q4_K
-        && crate::ops::has_neon()
-        && std::arch::is_aarch64_feature_detected!("dotprod")
-    {
-        // This word is unused by K-quants; NEON reduces each integer block first.
-        push[14] = 1;
     }
     if format == GpuWeightFormat::Q6_K {
         // The portable CPU kernel uses modulo-eight integer streams and unfused adds.
@@ -8800,14 +9272,28 @@ fn matmul_rows_push(
     }
     // BF16 dot streams occupy 4/8 lanes; use the rest for independent outputs.
     let output_groups = if weight_only {
-        // The six native GGUF layouts have distinct block sizes. The shader
-        // uses that size both to address the block and to select its decoder.
+        // Most layouts have distinct block sizes; IQ3_S shares 110 with
+        // Q3_K and Q1_0 shares 18 with Q4_0, so reserved[0] carries an
+        // explicit format tag. reserved[1] carries the block element count
+        // because Q1_0 (128/18 B) and NVFP4 (64/36 B) break the size-based
+        // width heuristic.
         push[1] = block_bytes as u32;
+        push[16] = match format {
+            GpuWeightFormat::IQ3_S => 1,
+            GpuWeightFormat::Q1_0 => 2,
+            GpuWeightFormat::NVFP4 => 3,
+            GpuWeightFormat::MlxAffine4 => 4,
+            GpuWeightFormat::MlxAffine8 => 5,
+            GpuWeightFormat::IQ4_NL => 6,
+            _ => 0,
+        };
+        push[17] = block_elements as u32;
         max_output_rows
     } else if bindings.weight_mode.folded_q4() {
         max_output_rows.div_ceil(8)
     } else if format == GpuWeightFormat::F32 {
-        max_output_rows.div_ceil(if push[1] == 16 { 4 } else { 64 })
+        let lanes = push[1].max(1) as usize;
+        max_output_rows.div_ceil(64 / lanes)
     } else if format == GpuWeightFormat::BF16 && push[1] != 0 {
         max_output_rows.div_ceil(64 / push[1] as usize)
     } else if format == GpuWeightFormat::Q6_K {
@@ -8818,6 +9304,9 @@ fn matmul_rows_push(
             | GpuWeightFormat::Q4_1
             | GpuWeightFormat::Q5_0
             | GpuWeightFormat::Q5_1
+            | GpuWeightFormat::Q1_0
+            | GpuWeightFormat::NVFP4
+            | GpuWeightFormat::IQ4_NL
             | GpuWeightFormat::Q4_K
             | GpuWeightFormat::Q5_K
             | GpuWeightFormat::Q2_K
@@ -8829,10 +9318,11 @@ fn matmul_rows_push(
     } else if format == GpuWeightFormat::F16 {
         // f16_matmul packs output rows into one workgroup so that all 64
         // threads work. Each row uses as many lanes as its CPU reduction:
-        // 32 for the parity tree, 16 for NEON, 8 for AVX2/F16C, 1 for scalar.
+        // F32 activations use 4 NEON, 16 AVX2 or 32 AVX-512 lanes.
         let rows_per_group = match push[1] {
-            1 => 2,
-            2 => 4,
+            1 | 64 => 2,
+            2 | 16 => 4,
+            4 => 16,
             8 => 8,
             _ => 64,
         };
@@ -9052,6 +9542,8 @@ fn check_large_output_matmul(
             | GpuWeightFormat::Q4_1
             | GpuWeightFormat::Q5_0
             | GpuWeightFormat::Q5_1
+            | GpuWeightFormat::Q1_0
+            | GpuWeightFormat::NVFP4
     ) {
         return Ok(());
     }
@@ -9898,11 +10390,14 @@ fn check_weight_format(context: &VulkanContext, name: &str) -> Result<(), String
         GpuWeightFormat::Q4_1 => 3072,
         GpuWeightFormat::Q5_0 => 1024,
         GpuWeightFormat::Q5_1 => 3072,
+        GpuWeightFormat::Q1_0 => 1024,
+        GpuWeightFormat::NVFP4 => 1024,
         GpuWeightFormat::Q4_K => 1024,
         GpuWeightFormat::Q5_K => 1024,
         GpuWeightFormat::Q6_K => 1024,
         GpuWeightFormat::Q2_K => 1024,
         GpuWeightFormat::Q3_K => 1024,
+        GpuWeightFormat::IQ4_NL => 1024,
         GpuWeightFormat::IQ4_XS => 1024,
         GpuWeightFormat::IQ2_XXS => 1024,
         GpuWeightFormat::IQ2_XS => 1024,
@@ -10241,6 +10736,39 @@ fn synthetic_weight(format: GpuWeightFormat, n_in: usize, n_out: usize) -> Vec<u
                         *value = low | (high << 4);
                     }
                 }
+                GpuWeightFormat::IQ4_NL => {
+                    data[offset..offset + 2].copy_from_slice(
+                        &crate::ops::f32_to_f16(if row == 0 && block == 0 {
+                            0.0
+                        } else {
+                            (row as f32 + block as f32 + 1.0) / 64.0
+                        })
+                        .to_le_bytes(),
+                    );
+                    for (index, value) in data[offset + 2..offset + 18].iter_mut().enumerate() {
+                        let low = ((row * 11 + block * 7 + index * 3 + 1) & 15) as u8;
+                        let high = ((row * 5 + block * 13 + index * 9 + 6) & 15) as u8;
+                        *value = low | (high << 4);
+                    }
+                }
+                GpuWeightFormat::Q1_0 => {
+                    data[offset..offset + 2].copy_from_slice(
+                        &crate::ops::f32_to_f16(if row == 0 && block == 0 {
+                            0.0
+                        } else {
+                            (row as f32 + block as f32 + 1.0) / 64.0
+                        })
+                        .to_le_bytes(),
+                    );
+                    for (index, value) in data[offset + 2..offset + 18].iter_mut().enumerate() {
+                        *value = ((row * 17 + block * 11 + index * 37 + 3) & 255) as u8;
+                    }
+                }
+                GpuWeightFormat::NVFP4 => {
+                    for (index, value) in data[offset..offset + 36].iter_mut().enumerate() {
+                        *value = ((row * 37 + block * 17 + index * 11 + 3) & 255) as u8;
+                    }
+                }
                 GpuWeightFormat::Q4_K => {
                     data[offset..offset + 2].copy_from_slice(
                         &crate::ops::f32_to_f16(if row == 0 && block == 0 {
@@ -10560,6 +11088,35 @@ fn cpu_weight_matvec(
                 0,
                 1,
             );
+        }
+        GpuWeightFormat::Q1_0 => {
+            let kernel = crate::ops::kernel::q1_0::Q1_0Kernel::new(weight, n_in, n_out);
+            crate::ops::kernel::Kernel::forward_prequantized(
+                &kernel,
+                q8,
+                scales,
+                &mut output,
+                n_in,
+                n_out,
+                0,
+                1,
+            );
+        }
+        GpuWeightFormat::NVFP4 => {
+            let kernel = crate::ops::kernel::nvfp4::Nvfp4(weight);
+            crate::ops::kernel::Kernel::forward_prequantized(
+                &kernel,
+                q8,
+                scales,
+                &mut output,
+                n_in,
+                n_out,
+                0,
+                1,
+            );
+        }
+        GpuWeightFormat::IQ4_NL => {
+            unreachable!("IQ4_NL has no prepared matvec reference")
         }
         GpuWeightFormat::Q4_K => {
             let q8k = crate::ops::quant::quantize_row_q8_k(input);
@@ -10945,6 +11502,76 @@ fn check_rms_norm_exact_width(
     })();
     let cleanup = unsafe { context.destroy_completed_buffers(&[buffer]) };
     result.and(cleanup).map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn rms_norm_non_power_of_two_preserves_quantization() {
+    const WIDTH: usize = 5120;
+    const ROWS: usize = 3;
+    let mut input: Vec<_> = (0..WIDTH * ROWS)
+        .map(|index| {
+            let bits = 0x3f00_0000 + (index as u32).wrapping_mul(2654435761) % 0x0400_0000;
+            f32::from_bits(bits) * if index % 3 == 0 { -1.0 } else { 1.0 }
+        })
+        .collect();
+    for row in input.chunks_exact_mut(WIDTH) {
+        row[..32].fill(1.0);
+    }
+    let mut weight = vec![1.0; WIDTH];
+    // Put the first block near quantization boundaries to expose early mean rounding.
+    for (index, value) in weight.iter_mut().enumerate().take(32).skip(1) {
+        *value = (index as f32 - 0.5) / 127.0;
+    }
+    let context = VulkanContext::new().unwrap();
+    let layout = ArenaLayout::build_rows(WIDTH, WIDTH, 1, 1, 32, 1, 1, 1, ROWS, 0).unwrap();
+    let buffer = unsafe { context.upload_static(bytemuck::cast_slice(&weight)) }.unwrap();
+    {
+        let mut ops = Qwen3Ops::new(&context, layout, 2).unwrap();
+        ops.enable_compensated_rms_norm().unwrap();
+        let binding = ops.bind_buffers(&[buffer]).unwrap();
+        ops.write_f32(layout.x, &input).unwrap();
+        let commands = TokenCommands::begin(&context).unwrap();
+        ops.record_rms_norm_rows(
+            &commands,
+            binding,
+            layout.x,
+            layout.normed,
+            WIDTH,
+            1e-6,
+            ROWS,
+            WIDTH,
+            WIDTH,
+        )
+        .unwrap();
+        commands.submit_and_wait().unwrap();
+        let actual = ops.read_f32(layout.normed, input.len()).unwrap();
+        let mut expected = vec![0.0; WIDTH];
+        let mut actual_codes = vec![0; WIDTH];
+        let mut expected_codes = vec![0; WIDTH];
+        let mut scales = vec![0.0; WIDTH / 32];
+        for (row, (input, actual)) in input
+            .chunks_exact(WIDTH)
+            .zip(actual.chunks_exact(WIDTH))
+            .enumerate()
+        {
+            crate::ops::rms_norm(input, &weight, &mut expected, 1e-6);
+            check_close("rms_norm_5120", actual, &expected, 1e-6, 1e-6).unwrap();
+            crate::ops::quantize_q8_0_into(actual, WIDTH, &mut actual_codes, &mut scales);
+            crate::ops::quantize_q8_0_into(&expected, WIDTH, &mut expected_codes, &mut scales);
+            let changed = actual_codes
+                .iter()
+                .zip(&expected_codes)
+                .filter(|(a, b)| a != b)
+                .count();
+            assert_eq!(
+                changed, 0,
+                "row {row}: normalization changed quantization codes"
+            );
+        }
+    }
+    unsafe { context.destroy_completed_buffers(&[buffer]) }.unwrap();
 }
 
 fn check_qwen35_conv_exact(context: &VulkanContext) -> Result<(), String> {
@@ -11812,6 +12439,78 @@ fn silu_probe_uses_the_production_ffn_width() {
 
 #[cfg(test)]
 mod tests {
+    /// The K-quant shaders have no architecture switch, and their barriers
+    /// have to be in uniform control flow.
+    ///
+    /// Two mistakes are cheap to make and hard to see:
+    ///
+    ///   * a `push[14]`-selected mode would give the shader two reduction
+    ///     orders again -- the one the CPU kernel of the build's
+    ///     architecture performs -- which is the thing this whole change
+    ///     removed;
+    ///   * a barrier inside `if (valid_row)` is a barrier in **non-uniform**
+    ///     control flow. `valid_row` differs between the invocations of one
+    ///     workgroup (64 invocations cover 8 rows, and the last group can be
+    ///     short), so some invocations would wait at it and some would not,
+    ///     and the shared-memory slots would be read before they were
+    ///     written. The Q5_K cooperative kernel had exactly that, and the
+    ///     symptom was a 20x wrong value that only showed up when the row
+    ///     kernel and the cooperative kernel were compared with each other.
+    ///
+    /// Both are properties of the shader source, so they are checked here
+    /// rather than left to a device test.
+    #[test]
+    fn the_k_quant_shaders_have_no_mode_switch_and_no_barrier_in_non_uniform_flow() {
+        const SHADERS: [&str; 4] = [
+            include_str!("../../shaders/glsl/q4_k_matmul.comp"),
+            include_str!("../../shaders/glsl/q4_k_matmul_cooperative.comp"),
+            include_str!("../../shaders/glsl/q5_k_matmul.comp"),
+            include_str!("../../shaders/glsl/q5_k_matmul_cooperative.comp"),
+        ];
+        for source in SHADERS {
+            assert!(
+                !source.contains("input_sum_word == 1u"),
+                "a K-quant shader still selects its reduction by push[14]; the \
+                 shared order leaves no mode to select"
+            );
+
+            // Walk the braces of `main` and report a barrier that sits inside
+            // a branch over the per-row predicate. Every spelling counts --
+            // `if (valid_row)`, `if (!valid_row)`,
+            // `if (lane == 0u && valid_row)` -- because the predicate differs
+            // between the invocations of one workgroup either way.
+            let mut depth = 0usize;
+            let mut valid_row_depth: Option<usize> = None;
+            let mut in_main = false;
+            for (number, line) in source.lines().enumerate() {
+                let trimmed = line.trim();
+                if trimmed.starts_with("void main()") {
+                    in_main = true;
+                }
+                if in_main {
+                    if trimmed.starts_with("if (") && trimmed.contains("valid_row") {
+                        valid_row_depth = Some(depth);
+                    }
+                    if trimmed.contains("barrier()") {
+                        if let Some(branch) = valid_row_depth {
+                            panic!(
+                                "a K-quant shader has a barrier inside a `valid_row` \
+                                 branch (line {}): a barrier in non-uniform control flow \
+                                 is undefined",
+                                number + 1
+                            );
+                        }
+                    }
+                }
+                depth += line.matches('{').count();
+                depth -= line.matches('}').count();
+                if valid_row_depth == Some(depth) {
+                    valid_row_depth = None;
+                }
+            }
+        }
+    }
+
     /// Every pipeline constant has to name the shader it selects.
     ///
     /// The constants are indices into `OPERATOR_SHADERS`, and the table is
@@ -12093,6 +12792,9 @@ mod tests {
                 "softmax_f32_exact",
                 SOFTMAX_F32_EXACT_SHADER,
             ),
+            (Q1_0_MATMUL, "q1_0_matmul", Q1_0_MATMUL_SHADER),
+            (NVFP4_MATMUL, "nvfp4_matmul", NVFP4_MATMUL_SHADER),
+            (IQ4_NL_MATMUL, "iq4_nl_matmul", IQ4_NL_MATMUL_SHADER),
             (
                 Q4_0_MATVEC_DP4A,
                 "q4_0_matvec_dp4a",
@@ -12207,21 +12909,32 @@ mod tests {
     #[ignore = "requires a Vulkan device"]
     fn rms_norm_fast_tier_stays_close_to_the_cpu() {
         use super::*;
-        const WIDTH: usize = 2560;
+        let context = VulkanContext::new().unwrap();
+        for width in [1024, 2560, 3072, 3584] {
+            for compensated in [false, true] {
+                check_rms_norm_fast_width(&context, width, compensated);
+            }
+        }
+    }
+
+    fn check_rms_norm_fast_width(context: &super::VulkanContext, width: usize, compensated: bool) {
+        use super::*;
         const ROWS: usize = 33;
-        let context = Box::leak(Box::new(VulkanContext::new().unwrap()));
-        let layout = ArenaLayout::build_rows(WIDTH, WIDTH, 1, 1, 32, 1, 1, 1, ROWS, 0).unwrap();
-        let input = rms_norm_probe_input(WIDTH, ROWS);
-        let weight: Vec<_> = (0..WIDTH).map(|i| 0.75 + (i % 31) as f32 / 32.0).collect();
+        let layout = ArenaLayout::build_rows(width, width, 1, 1, 32, 1, 1, 1, ROWS, 0).unwrap();
+        let input = rms_norm_probe_input(width, ROWS);
+        let weight: Vec<_> = (0..width).map(|i| 0.75 + (i % 31) as f32 / 32.0).collect();
         let mut expected = vec![0.0f32; input.len()];
         for (row, output) in input
-            .chunks_exact(WIDTH)
-            .zip(expected.chunks_exact_mut(WIDTH))
+            .chunks_exact(width)
+            .zip(expected.chunks_exact_mut(width))
         {
             crate::ops::rms_norm(row, &weight, output, 1e-6);
         }
         let buffer = unsafe { context.upload_static(bytemuck::cast_slice(&weight)) }.unwrap();
         let mut ops = Qwen3Ops::new_with_precision(context, layout, 2, GpuPrecision::Fast).unwrap();
+        if compensated {
+            ops.enable_compensated_rms_norm().unwrap();
+        }
         let binding = ops.bind_buffers(&[buffer]).unwrap();
         ops.write_f32(layout.x, &input).unwrap();
         let commands = TokenCommands::begin(context).unwrap();
@@ -12230,29 +12943,33 @@ mod tests {
             binding,
             layout.x,
             layout.normed,
-            WIDTH,
+            width,
             1e-6,
             ROWS,
-            WIDTH,
-            WIDTH,
+            width,
+            width,
         )
         .unwrap();
         commands.submit_and_wait().unwrap();
         let actual = ops.read_f32(layout.normed, input.len()).unwrap();
         let mut difference = 0.0f64;
         let mut reference = 0.0f64;
+        let mut max_abs = 0.0_f64;
         for (actual, expected) in actual.iter().zip(&expected) {
-            let delta = f64::from(*actual - *expected);
+            let delta = f64::from(*actual) - f64::from(*expected);
+            max_abs = max_abs.max(delta.abs());
             difference += delta * delta;
             let value = f64::from(*expected);
             reference += value * value;
         }
+        drop(ops);
+        unsafe { context.destroy_completed_buffers(&[buffer]) }.unwrap();
         let relative_l2 = (difference / reference).sqrt();
         assert!(
             relative_l2 <= 1e-3,
-            "the fast tier's rms_norm drifts too far from the CPU: relative_l2={relative_l2:e}"
+            "the fast tier's rms_norm drifts too far at width {width}: relative_l2={relative_l2:e}"
         );
-        println!("operator=rms_norm tier=fast relative_l2={relative_l2:e}");
+        println!("operator=rms_norm tier=fast compensated={compensated} width={width} rows={ROWS} relative_l2={relative_l2:e} max_abs={max_abs:e}");
     }
 
     /// The tier is resolved from the model's declaration and the device's
@@ -13182,6 +13899,100 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan device; compares wide Q8 matmul to the production CPU kernel"]
+    fn vulkan_q8_wide_dot_and_prepared_match_cpu() {
+        use super::{BatchedLinearLayout, BatchedLinearRuntime, GpuWeightFormat::Q8_0};
+        const WIDTH: usize = 25_600;
+        const OUTPUTS: usize = 65;
+        const ROWS: usize = 33;
+        let context = Box::leak(Box::new(super::VulkanContext::new().unwrap()));
+        let weight = super::synthetic_q8_weight(WIDTH, OUTPUTS, 7);
+        let input: Vec<_> = (0..ROWS * WIDTH)
+            .map(|i| ((i * 29 % 251) as f32 - 125.0) / 97.0)
+            .collect();
+        let mut expected = vec![0.0; ROWS * OUTPUTS];
+        let mut q8 = vec![0; WIDTH];
+        let mut scales = vec![0.0; WIDTH / 32];
+        for (input, expected) in input
+            .chunks_exact(WIDTH)
+            .zip(expected.chunks_exact_mut(OUTPUTS))
+        {
+            crate::ops::quantize_q8_0_into(input, WIDTH, &mut q8, &mut scales);
+            crate::ops::kernel::q8_0::dispatch::matmul_q8_0_quantized_range(
+                &weight, &q8, &scales, expected, WIDTH, 0, OUTPUTS,
+            );
+        }
+        // Exercise the prequantized dot recorder as well as the runtime's
+        // activation preparation. Q8_0 does not use the float-only Dot mode.
+        {
+            let layout = BatchedLinearLayout::new(1, WIDTH, OUTPUTS).unwrap();
+            let mut ops = super::Qwen3Ops::new_with_size(context, layout.size, 2).unwrap();
+            let buffer = unsafe { context.upload_static(&weight) }.unwrap();
+            let bindings = ops.bind_weight_buffers(&[buffer], &[Q8_0]).unwrap();
+            crate::ops::quantize_q8_0_into(&input[..WIDTH], WIDTH, &mut q8, &mut scales);
+            let packed: Vec<_> = q8
+                .chunks_exact(4)
+                .map(|word| f32::from_ne_bytes(word.try_into().unwrap()))
+                .collect();
+            ops.write_f32(layout.q8, &packed).unwrap();
+            ops.write_f32(layout.scales, &scales).unwrap();
+            ops.write_f32(layout.output, &vec![f32::NAN; OUTPUTS])
+                .unwrap();
+            let before = context.submission_count();
+            let commands = super::TokenCommands::begin(context).unwrap();
+            ops.record_q8_matvec_group(
+                &commands,
+                bindings,
+                layout.q8,
+                layout.scales,
+                &[(layout.output, OUTPUTS)],
+                WIDTH,
+                None,
+            )
+            .unwrap();
+            commands.submit_and_wait().unwrap();
+            assert_eq!(context.submission_count(), before + 1);
+            super::check_close(
+                "q8_wide_dot",
+                ops.read_f32(layout.output, OUTPUTS).unwrap(),
+                &expected[..OUTPUTS],
+                2e-4,
+                2e-5,
+            )
+            .unwrap();
+            unsafe { context.destroy_completed_buffers(&[buffer]) }.unwrap();
+        }
+        let mut runtime = BatchedLinearRuntime::new(context, ROWS, WIDTH, OUTPUTS, 2).unwrap();
+        // Include decode, small prefill and a partial second 32-token tile.
+        for rows in [1, 3, ROWS] {
+            let mut actual = vec![f32::NAN; rows * OUTPUTS];
+            let before = context.submission_count();
+            runtime
+                .matmul_rows(
+                    &weight,
+                    Q8_0,
+                    &input[..rows * WIDTH],
+                    rows,
+                    WIDTH,
+                    OUTPUTS,
+                    &mut actual,
+                )
+                .unwrap();
+            assert_eq!(context.submission_count(), before + 1);
+            // Allow FP32 reduction roundoff across 800 blocks, without
+            // changing the existing bitwise Q8 reduction tests.
+            super::check_close(
+                &format!("q8_wide_prepared_rows_{rows}"),
+                &actual,
+                &expected[..rows * OUTPUTS],
+                2e-4,
+                2e-5,
+            )
+            .unwrap();
         }
     }
 
@@ -14236,6 +15047,31 @@ mod tests {
 
     #[test]
     #[ignore = "requires Vulkan; also run on Lavapipe in CI"]
+    fn batched_linear_device_review_f16_weight_only_preserves_wide_activations() {
+        use super::{BatchedLinearRuntime, GpuMatmulMode::WeightOnly, GpuWeightFormat::F16};
+        let context = Box::leak(Box::new(super::VulkanContext::new().unwrap()));
+        let mut runtime = BatchedLinearRuntime::new(context, 5, 2, 1, 3).unwrap();
+        let weight = [0.5, -0.25]
+            .into_iter()
+            .flat_map(|value| crate::ops::f32_to_f16(value).to_le_bytes())
+            .collect::<Vec<_>>();
+        let mut output = [f32::NAN; 5];
+        runtime
+            .matmul_rows_group(
+                &[(&weight, F16.with_mode(WeightOnly), 2, 1)],
+                &[131_072.0, 4.0].repeat(5),
+                5,
+                &mut [&mut output],
+            )
+            .unwrap();
+        assert!(
+            output.iter().all(|value| (value - 65_535.0).abs() <= 1e-3),
+            "{output:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan; also run on Lavapipe in CI"]
     fn batched_linear_device_review_f32_group_keeps_single_projection_semantics() {
         use super::{BatchedLinearRuntime, GpuWeightFormat::F32};
         let context = Box::leak(Box::new(super::VulkanContext::new().unwrap()));
@@ -14288,6 +15124,101 @@ mod tests {
                             "rows={rows}, width={width}, index={i}"
                         );
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan; also run on Lavapipe in CI"]
+    fn batched_linear_device_review_avx512_reduction_preserves_cancellation() {
+        use super::*;
+
+        const WIDTH: usize = 48;
+        const ROWS: usize = 3;
+        const OUTPUTS: usize = 3;
+        let context = VulkanContext::new().unwrap();
+        let layout = BatchedLinearLayout::new(ROWS, WIDTH, OUTPUTS).unwrap();
+        let mut ops = Qwen3Ops::new_with_size(&context, layout.size, 3).unwrap();
+        let mut input = [0.0; ROWS * WIDTH];
+        for row in input.chunks_exact_mut(WIDTH) {
+            row[0] = 1e8;
+            row[16] = 1.0;
+            row[32] = -1e8;
+            row[47] = 1.0;
+        }
+        ops.write_f32(layout.input, &input).unwrap();
+        for (spec, weight, mode) in [
+            (
+                GpuWeightFormat::F32.with_mode(GpuMatmulMode::Dot),
+                1.0f32.to_le_bytes().repeat(WIDTH * OUTPUTS),
+                32,
+            ),
+            (
+                GpuWeightFormat::F16.with_mode(GpuMatmulMode::F32Activation),
+                crate::ops::f32_to_f16(1.0)
+                    .to_le_bytes()
+                    .repeat(WIDTH * OUTPUTS),
+                64,
+            ),
+        ] {
+            let buffer = unsafe { context.upload_static(&weight) }.unwrap();
+            let bindings = ops
+                .bind_weight_buffers_mode(&[buffer], &[spec.format], spec.mode)
+                .unwrap();
+            let (mut push, _) = matmul_rows_push(
+                layout.size,
+                &context.limits,
+                bindings,
+                layout.input,
+                layout.scales,
+                None,
+                &[(layout.output, OUTPUTS, OUTPUTS * 4)],
+                WIDTH,
+                ROWS,
+                WIDTH,
+            )
+            .unwrap();
+            // Exercise the 32-lane shader branches even on hosts without AVX-512.
+            push[1] = mode;
+            let grid = matmul_dispatch(OUTPUTS.div_ceil(2), ROWS, 1, &context.limits).unwrap();
+            let commands = TokenCommands::begin(&context).unwrap();
+            ops.record_linear_dispatch(&commands, spec.format.layout().2, bindings, &push, grid);
+            commands.submit_and_wait().unwrap();
+            for &value in ops.read_f32(layout.output, ROWS * OUTPUTS).unwrap() {
+                assert!((value - 2.0).abs() < 1e-4, "{spec:?}: {value}");
+            }
+            unsafe { context.destroy_completed_buffers(&[buffer]) }.unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan; also run on Lavapipe in CI"]
+    fn batched_linear_device_review_q8_projection_is_reproducible() {
+        use super::{BatchedLinearRuntime, GpuWeightFormat::Q8_0};
+
+        const ROWS: usize = 32;
+        const WIDTH: usize = 320;
+        const OUTPUTS: usize = 1024;
+        let context = Box::leak(Box::new(super::VulkanContext::new().unwrap()));
+        let weight = super::synthetic_weight(Q8_0, WIDTH, OUTPUTS);
+        let input: Vec<_> = (0..ROWS * WIDTH)
+            .map(|i| ((i * 29 % 251) as f32 - 125.0) / 97.0)
+            .collect();
+        let mut expected = None;
+        let mut actual = vec![f32::NAN; ROWS * OUTPUTS];
+        for round in 0..4 {
+            let mut runtime = BatchedLinearRuntime::new(context, ROWS, WIDTH, OUTPUTS, 2).unwrap();
+            runtime.ops.q8_tiled = false;
+            for replay in 0..2 {
+                runtime
+                    .matmul_rows(&weight, Q8_0, &input, ROWS, WIDTH, OUTPUTS, &mut actual)
+                    .unwrap();
+                assert!(actual.iter().all(|value| value.is_finite()));
+                assert!(actual.iter().any(|&value| value != 0.0));
+                let expected = expected.get_or_insert_with(|| actual.clone());
+                if let Some(index) = actual.iter().zip(expected.iter()).position(|(a, b)| a != b) {
+                    panic!("Q8_0 projection changed at {index} in round {round} replay {replay}");
                 }
             }
         }
@@ -14884,20 +15815,94 @@ mod tests {
         use super::*;
         use crate::ops::kernel::{QuantizedTensor, Weight};
 
+        fn decoded_weight_row(
+            dtype: crate::GGMLType,
+            data: &[u8],
+            width: usize,
+            n_out: usize,
+            col: usize,
+        ) -> Vec<f32> {
+            use crate::GGMLType::*;
+            let mut row = vec![0.0f32; width];
+            let row_bytes = match dtype {
+                Q5_1 => width / 32 * 24,
+                Q2K => width / 256 * 84,
+                Q3K => width / 256 * 110,
+                IQ2_XXS => width / 256 * 66,
+                IQ3_XXS => width / 256 * 98,
+                IQ2_XS => width / 256 * 74,
+                IQ2_S => width / 256 * 82,
+                IQ3_S => width / 256 * 110,
+                IQ1_S => width / 256 * 50,
+                IQ1_M => width / 256 * 56,
+                NVFP4 => width / 64 * 36,
+                IQ4_XS => width / 256 * 136,
+                _ => {
+                    let weight = Weight::from_quantized(QuantizedTensor::from_bytes(
+                        data, dtype, width, n_out,
+                    ));
+                    weight.embedding_lookup(col as u32, &mut row);
+                    return row;
+                }
+            };
+            let slice = &data[col * row_bytes..(col + 1) * row_bytes];
+            match dtype {
+                Q5_1 => crate::ops::quant::dequantize_row_q5_1(slice, &mut row),
+                Q2K => crate::ops::quant::dequantize_row_q2_k(slice, &mut row),
+                Q3K => crate::ops::quant::dequantize_row_q3_k(slice, &mut row),
+                IQ2_XXS => crate::ops::quant::dequantize_row_iq2_xxs(slice, &mut row),
+                IQ3_XXS => crate::ops::quant::dequantize_row_iq3_xxs(slice, &mut row),
+                IQ2_XS => crate::ops::quant::dequantize_row_iq2_xs(slice, &mut row),
+                IQ2_S => crate::ops::quant::dequantize_row_iq2_s(slice, &mut row),
+                IQ3_S => crate::ops::quant::dequantize_row_iq3_s(slice, &mut row),
+                IQ1_S => crate::ops::quant::dequantize_row_iq1_s(slice, &mut row),
+                IQ1_M => crate::ops::quant::dequantize_row_iq1_m(slice, &mut row),
+                NVFP4 => crate::ops::kernel::Kernel::embedding_lookup(
+                    &crate::ops::kernel::nvfp4::Nvfp4(slice),
+                    0,
+                    width,
+                    &mut row,
+                ),
+                IQ4_XS => crate::ops::quant::dequantize_row_iq4_xs(slice, &mut row),
+                _ => unreachable!(),
+            }
+            row
+        }
+
         let context = Box::leak(Box::new(VulkanContext::new().unwrap()));
         // Five tokens exercise the four-row tile and its one-row tail.
         let (tokens, width) = (5, 768);
-        let input: Vec<_> = (0..tokens * width)
+        let inputs: Vec<_> = (0..tokens * width)
             .map(|i| ((i * 37 % 149) as f32 - 73.0) / 113.0)
             .collect();
         for dtype in [
             crate::GGMLType::Q8_0,
             crate::GGMLType::Q4_0,
             crate::GGMLType::Q4_1,
+            crate::GGMLType::Q5_0,
+            crate::GGMLType::Q5_1,
+            crate::GGMLType::Q2K,
+            crate::GGMLType::Q3K,
             crate::GGMLType::Q4K,
             crate::GGMLType::Q5K,
             crate::GGMLType::Q6K,
+            crate::GGMLType::IQ2_XXS,
+            crate::GGMLType::IQ3_XXS,
+            crate::GGMLType::IQ2_XS,
+            crate::GGMLType::IQ2_S,
+            crate::GGMLType::IQ3_S,
+            crate::GGMLType::IQ1_S,
+            crate::GGMLType::IQ1_M,
+            crate::GGMLType::Q1_0,
+            crate::GGMLType::NVFP4,
+            crate::GGMLType::IQ4_NL,
+            crate::GGMLType::IQ4_XS,
+            crate::GGMLType::F16,
         ] {
+            let mut input = inputs.clone();
+            if dtype == crate::GGMLType::F16 {
+                input[width - 1] = 131_072.0;
+            }
             let format = GpuWeightFormat::from_ggml_type(dtype).unwrap();
             let spec = format.with_mode(GpuMatmulMode::WeightOnly);
             let widths = [3, 7];
@@ -14920,11 +15925,8 @@ mod tests {
             )
             .unwrap();
             for ((data, cols), out) in weights.iter().zip(widths).zip(outputs) {
-                let weight =
-                    Weight::from_quantized(QuantizedTensor::from_bytes(data, dtype, width, cols));
-                let mut decoded = vec![0.0; width];
                 for col in 0..cols {
-                    weight.embedding_lookup(col as u32, &mut decoded);
+                    let decoded = decoded_weight_row(dtype, data, width, cols, col);
                     for (token, x) in input.chunks_exact(width).enumerate() {
                         let want: f64 = decoded
                             .iter()
@@ -14935,6 +15937,213 @@ mod tests {
                         assert!(
                             (got - want).abs() <= 1e-3 + 1e-5 * want.abs(),
                             "{dtype:?} {token} {col}: {got} != {want}"
+                        );
+                    }
+                }
+            }
+
+            // The extended-accumulation pipeline shares the same decoder;
+            // run the same weights through it so the extra rounding path
+            // cannot hide a decode error.
+            gpu.extend_weight_only_accumulation().unwrap();
+            let mut extended = widths.map(|n| vec![f32::NAN; tokens * n]);
+            gpu.matmul_rows_group(
+                &specs,
+                &input,
+                tokens,
+                &mut extended.each_mut().map(Vec::as_mut_slice),
+            )
+            .unwrap();
+            for ((data, cols), out) in weights.iter().zip(widths).zip(extended) {
+                for col in 0..cols {
+                    let decoded = decoded_weight_row(dtype, data, width, cols, col);
+                    for (token, x) in input.chunks_exact(width).enumerate() {
+                        let want: f64 = decoded
+                            .iter()
+                            .zip(x)
+                            .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                            .sum();
+                        let got = f64::from(out[token * cols + col]);
+                        assert!(
+                            (got - want).abs() <= 1e-3 + 1e-5 * want.abs(),
+                            "{dtype:?} extended {token} {col}: {got} != {want}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn weight_only_mlx_affine_matches_decoded_weights() {
+        use super::*;
+        use crate::ops::kernel::{mlx_affine::MlxAffineKernel, Kernel};
+
+        let context = Box::leak(Box::new(VulkanContext::new().unwrap()));
+        let (tokens, width) = (5, 768);
+        let inputs: Vec<_> = (0..tokens * width)
+            .map(|i| ((i * 37 % 149) as f32 - 73.0) / 113.0)
+            .collect();
+        for format in [GpuWeightFormat::MlxAffine4, GpuWeightFormat::MlxAffine8] {
+            let bits = if format == GpuWeightFormat::MlxAffine4 {
+                4
+            } else {
+                8
+            };
+            let spec = format.with_mode(GpuMatmulMode::WeightOnly);
+            let widths = [3, 7];
+            let weights = widths.map(|n| synthetic_weight(format, width, n));
+            let mut gpu =
+                BatchedLinearRuntime::with_output_slots(context, tokens, width, 7, 5, 2).unwrap();
+            let specs = [0, 1].map(|i| (weights[i].as_slice(), spec, width, widths[i]));
+            for extended in [false, true] {
+                if extended {
+                    gpu.extend_weight_only_accumulation().unwrap();
+                }
+                let mut outputs = widths.map(|n| vec![f32::NAN; tokens * n]);
+                gpu.matmul_rows_group(
+                    &specs,
+                    &inputs,
+                    tokens,
+                    &mut outputs.each_mut().map(Vec::as_mut_slice),
+                )
+                .unwrap();
+                for ((data, cols), out) in weights.iter().zip(widths).zip(outputs) {
+                    let groups = width / 64;
+                    let packed_len = width * cols * bits / 8;
+                    let scales = &data[packed_len..packed_len + cols * groups * 2];
+                    let biases = &data[packed_len + cols * groups * 2..];
+                    let kernel = MlxAffineKernel::new(
+                        &data[..packed_len],
+                        scales,
+                        biases,
+                        width,
+                        cols,
+                        bits,
+                        None,
+                    )
+                    .unwrap();
+                    for col in 0..cols {
+                        let mut decoded = vec![0.0f32; width];
+                        kernel.embedding_lookup(col as u32, width, &mut decoded);
+                        for (token, x) in inputs.chunks_exact(width).enumerate() {
+                            let want: f64 = decoded
+                                .iter()
+                                .zip(x)
+                                .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                                .sum();
+                            let got = f64::from(out[token * cols + col]);
+                            assert!(
+                                (got - want).abs() <= 1e-3 + 1e-5 * want.abs(),
+                                "{format:?} extended={extended} {token} {col}: {got} != {want}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn iq4_nl_prepared_matmul_matches_q8k_reference() {
+        use super::*;
+
+        let context = Box::leak(Box::new(VulkanContext::new().unwrap()));
+        let (tokens, width) = (5, 768);
+        let inputs: Vec<_> = (0..tokens * width)
+            .map(|i| ((i * 37 % 149) as f32 - 73.0) / 113.0)
+            .collect();
+        let format = GpuWeightFormat::IQ4_NL;
+        let spec = format.with_mode(GpuMatmulMode::Prepared);
+        let widths = [3, 7];
+        let weights = widths.map(|n| synthetic_weight(format, width, n));
+        let mut gpu =
+            BatchedLinearRuntime::with_output_slots(context, tokens, width, 7, 5, 2).unwrap();
+        let specs = [0, 1].map(|i| (weights[i].as_slice(), spec, width, widths[i]));
+        let mut outputs = widths.map(|n| vec![f32::NAN; tokens * n]);
+        gpu.matmul_rows_group(
+            &specs,
+            &inputs,
+            tokens,
+            &mut outputs.each_mut().map(Vec::as_mut_slice),
+        )
+        .unwrap();
+        let row_bytes = width / 32 * 18;
+        for ((data, cols), out) in weights.iter().zip(widths).zip(outputs) {
+            for col in 0..cols {
+                let row = &data[col * row_bytes..(col + 1) * row_bytes];
+                for (token, x) in inputs.chunks_exact(width).enumerate() {
+                    let q8k = crate::ops::quant::quantize_row_q8_k(x);
+                    let want = crate::ops::quant::vec_dot_iq4_nl_q8k(row, &q8k);
+                    let got = out[token * cols + col];
+                    assert!(
+                        (got - want).abs() <= 1e-3 + 1e-5 * want.abs(),
+                        "IQ4_NL prepared {token} {col}: {got} != {want}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn q1_0_and_nvfp4_prepared_matmul_match_q8_0_reference() {
+        use super::*;
+        use crate::ops::kernel::Kernel;
+
+        let context = Box::leak(Box::new(VulkanContext::new().unwrap()));
+        let (tokens, width) = (5, 768);
+        let inputs: Vec<_> = (0..tokens * width)
+            .map(|i| ((i * 37 % 149) as f32 - 73.0) / 113.0)
+            .collect();
+        for (format, block_elements, block_bytes) in [
+            (GpuWeightFormat::Q1_0, 128usize, 18usize),
+            (GpuWeightFormat::NVFP4, 64usize, 36usize),
+        ] {
+            let spec = format.with_mode(GpuMatmulMode::Prepared);
+            let widths = [3, 7];
+            let weights = widths.map(|n| synthetic_weight(format, width, n));
+            let mut gpu =
+                BatchedLinearRuntime::with_output_slots(context, tokens, width, 7, 5, 2).unwrap();
+            let specs = [0, 1].map(|i| (weights[i].as_slice(), spec, width, widths[i]));
+            let mut outputs = widths.map(|n| vec![f32::NAN; tokens * n]);
+            gpu.matmul_rows_group(
+                &specs,
+                &inputs,
+                tokens,
+                &mut outputs.each_mut().map(Vec::as_mut_slice),
+            )
+            .unwrap();
+            let row_bytes = width / block_elements * block_bytes;
+            for ((data, cols), out) in weights.iter().zip(widths).zip(outputs) {
+                for col in 0..cols {
+                    let row = &data[col * row_bytes..(col + 1) * row_bytes];
+                    for (token, x) in inputs.chunks_exact(width).enumerate() {
+                        let mut q8 = vec![0u8; width];
+                        let mut scales = vec![0.0f32; width / 32];
+                        crate::ops::quantize_q8_0_into(x, width, &mut q8, &mut scales);
+                        let mut want = [0.0f32];
+                        match format {
+                            GpuWeightFormat::Q1_0 => {
+                                let kernel =
+                                    crate::ops::kernel::q1_0::Q1_0Kernel::new(row, width, 1);
+                                kernel
+                                    .forward_prequantized(&q8, &scales, &mut want, width, 1, 0, 1);
+                            }
+                            GpuWeightFormat::NVFP4 => {
+                                let kernel = crate::ops::kernel::nvfp4::Nvfp4(row);
+                                kernel
+                                    .forward_prequantized(&q8, &scales, &mut want, width, 1, 0, 1);
+                            }
+                            _ => unreachable!(),
+                        }
+                        let got = out[token * cols + col];
+                        assert!(
+                            (got - want[0]).abs() <= 1e-3 + 1e-5 * want[0].abs(),
+                            "{format:?} {token} {col}: {got} != {}",
+                            want[0]
                         );
                     }
                 }
@@ -15414,6 +16623,38 @@ mod tests {
     }
 
     #[test]
+    fn batched_matmul_accepts_wide_q8() {
+        use super::{BatchedLinearLayout, GpuWeightFormat::Q8_0};
+        const WIDTH: usize = 25_600;
+        const OUTPUTS: usize = 65;
+        const ROWS: usize = 33;
+        let limits = super::vk::PhysicalDeviceLimits {
+            max_storage_buffer_range: u32::MAX,
+            max_compute_work_group_count: [65535; 3],
+            ..Default::default()
+        };
+        let layout = BatchedLinearLayout::new(ROWS, WIDTH, OUTPUTS).unwrap();
+        let weight_len = WIDTH / 32 * 34 * OUTPUTS;
+        for rows in [1, 3, ROWS] {
+            assert_eq!(
+                layout
+                    .validate(
+                        &limits,
+                        weight_len,
+                        Q8_0,
+                        rows * WIDTH,
+                        rows,
+                        WIDTH,
+                        OUTPUTS,
+                        rows * OUTPUTS,
+                    )
+                    .unwrap(),
+                rows * OUTPUTS,
+            );
+        }
+    }
+
+    #[test]
     fn batched_matmul_span_rejects_gpu_address_overflow() {
         use super::{row_word, ArenaRegion};
         assert!(row_word(
@@ -15510,7 +16751,9 @@ mod tests {
     fn wide_quantized_matvec_runs_on_vulkan() {
         use super::GpuWeightFormat::*;
         let context = super::VulkanContext::new().unwrap();
-        for format in [Q4_0, Q4_1, Q5_0, Q5_1, Q4_K, Q5_K, Q6_K, Q2_K, Q3_K] {
+        for format in [
+            Q4_0, Q4_1, Q5_0, Q5_1, Q1_0, NVFP4, Q4_K, Q5_K, Q6_K, Q2_K, Q3_K,
+        ] {
             super::check_weight_matvec(
                 &context,
                 &format!("{format:?} width=17408"),
@@ -15775,6 +17018,108 @@ mod tests {
                     "SiLU({x}): {actual} vs {expected}"
                 );
             }
+        }
+    }
+
+    /// A host read has to work while the caller holds the submission lock.
+    ///
+    /// The staged read -- the one a discrete GPU's arena needs, where the
+    /// region is copied into a staging buffer by the device -- used to begin a
+    /// command buffer of its own. The lock is not reentrant, so on a
+    /// discrete GPU that was a self-deadlock: the process hung with no
+    /// error. The read now goes through the command buffer the caller holds.
+    ///
+    /// The staging buffer is this test's own, because an arena is only
+    /// staged on a discrete device; this way the staged path runs wherever
+    /// the test does.
+    #[test]
+    #[ignore = "requires a Vulkan device; also run on Lavapipe in CI"]
+    fn a_host_read_works_while_the_submission_guard_is_held() {
+        use super::*;
+        let context = VulkanContext::new().unwrap();
+        let layout = ArenaLayout::for_dims(32, 32, 1, 1, 32).unwrap();
+        let ops = Qwen3Ops::new(&context, layout, 1).unwrap();
+        let values: Vec<f32> = (0..32).map(|index| index as f32 * 0.5 - 8.0).collect();
+        ops.write_f32(layout.gate, &values).unwrap();
+        let staging = unsafe { context.allocate_session_buffer(values.len() * 4) }.unwrap();
+
+        let mut read = vec![0.0f32; 32];
+        let mut commands = TokenCommands::begin(&context).unwrap();
+        commands
+            .read_f32_region_staged(ops.arena, &staging, layout.gate, &mut read)
+            .unwrap();
+        assert_eq!(
+            read, values,
+            "the read did not come back through the buffer"
+        );
+
+        // The read submitted the recording and reopened the buffer, so the
+        // command buffer is still usable.
+        commands.submit_and_wait().unwrap();
+        unsafe { context.destroy_buffer(&staging) };
+    }
+
+    /// A second command buffer on a thread that already holds one has to be
+    /// refused, not waited on.
+    ///
+    /// The submission lock is a plain mutex, so waiting for it on the thread
+    /// that holds it never returns: the process hangs with no error and no
+    /// output. That is what the staged host read used to do.
+    #[test]
+    #[ignore = "requires a Vulkan device; also run on Lavapipe in CI"]
+    fn a_second_command_buffer_on_one_thread_is_refused() {
+        use super::*;
+        let context = VulkanContext::new().unwrap();
+        let commands = TokenCommands::begin(&context).unwrap();
+        let error = match TokenCommands::begin(&context) {
+            Ok(_) => panic!("a second command buffer on one thread was allowed"),
+            Err(error) => error,
+        };
+        let message = error.to_string();
+        assert!(
+            message.contains("would wait on the submission lock"),
+            "unexpected error: {message}"
+        );
+        // The first command buffer is still the caller's to use.
+        commands.submit_and_wait().unwrap();
+    }
+
+    /// The shader column of the table in `src/ops/math/exp.rs`: `exp_approx`
+    /// clamps at ±80, so a gate at or below -80 comes back as `gate / exp(80)`
+    /// instead of the exact value, which is `-0` from about -89 on. Pinned on
+    /// the device so that the table and the shader cannot drift apart quietly.
+    #[test]
+    #[ignore = "requires a Vulkan device; also run on Lavapipe in CI"]
+    fn silu_approximate_saturates_at_exp_of_80_on_the_device() {
+        use super::*;
+        let context = VulkanContext::new().unwrap();
+        let layout = ArenaLayout::for_dims(32, 32, 1, 1, 32).unwrap();
+        let ops = Qwen3Ops::new(&context, layout, 1).unwrap();
+        let gates = [
+            -1.0, -79.5, -80.0, -80.5, -88.5, -100.0, -1000.0, -1e6, -1e30, 1.0, 79.5, 80.0, 100.0,
+            1e30,
+        ];
+        let gate = std::array::from_fn::<_, 32, _>(|i| gates[i % gates.len()]);
+        ops.write_f32(layout.gate, &gate).unwrap();
+        ops.write_f32(layout.up, &[1.0; 32]).unwrap();
+        let commands = TokenCommands::begin(&context).unwrap();
+        ops.record_silu_mul_rows_into(&commands, layout.gate, layout.up, layout.down, 32, 1, true)
+            .unwrap();
+        commands.submit_and_wait().unwrap();
+        // Mode 0 is the clamped `exp_approx`; the other modes are not clamped.
+        let clamped = silu_exp_mode(true) == 0;
+        let device = ops.read_f32(layout.down, 32).unwrap();
+        for (&got, &x) in device.iter().zip(gate.iter()) {
+            let exponential = if clamped && x <= -80.0 {
+                80.0f32.exp()
+            } else {
+                (-x).exp()
+            };
+            let expected = x / (1.0 + exponential);
+            assert!(
+                (got - expected).abs() <= expected.abs() * 1e-6,
+                "SiLU({x}) on the device: {got} vs {expected}"
+            );
         }
     }
 

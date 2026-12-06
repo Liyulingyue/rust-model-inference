@@ -26,16 +26,16 @@ pub(crate) struct Transformer {
 
 /// Whether the device path can run a weight format.
 ///
-/// The K-quant formats have no vectorised kernel, and F16 has no
-/// device kernel at all, so a checkpoint that mixes them in cannot run
-/// on the device.
+/// The K-quant formats have no vectorised kernel, so a checkpoint that
+/// mixes them in cannot run on the device. F16 and BF16 do have one: the
+/// transposed float matmul reads the half weights the device uploaded
+/// (`f16_matmul_tiled.comp` / `bf16_matmul_tiled.comp`).
 pub(crate) fn gpu_supports(format: crate::core::tensor::GGMLType) -> bool {
     !matches!(
         format,
         crate::core::tensor::GGMLType::Q4K
             | crate::core::tensor::GGMLType::Q5K
             | crate::core::tensor::GGMLType::Q6K
-            | crate::core::tensor::GGMLType::F16
     )
 }
 
@@ -286,24 +286,27 @@ impl Transformer {
         }
     }
 
+    /// Read a region back and record it as a checkpoint.
+    ///
+    /// The read goes through the command buffer the caller is recording into:
+    /// the submission lock is not reentrant, so a read that began a second
+    /// command buffer would be a self-deadlock. The read submits what has
+    /// been recorded and reopens the buffer, so the caller keeps recording.
     #[cfg(feature = "parity-trace")]
     pub(crate) fn checkpoint<'a>(
         &self,
-        commands: TokenCommands<'a>,
+        commands: &mut TokenCommands<'a>,
         name: &str,
         shape: &[usize],
         region: ArenaRegion,
-    ) -> Result<TokenCommands<'a>, VulkanError> {
-        #[cfg(feature = "parity-trace")]
+    ) -> Result<(), VulkanError> {
         if std::env::var_os("RMI_PARITY_TRACE").is_some() {
-            commands.submit_and_wait()?;
             let mut values = vec![0.0; shape.iter().product()];
-            self.ops.read_f32_into(region, &mut values)?;
+            commands.read_f32_region(&self.ops, region, &mut values)?;
             trace(name, shape, &values).map_err(VulkanError::InitFailed)?;
-            return TokenCommands::begin(self.context);
         }
         let _ = (name, shape, region);
-        Ok(commands)
+        Ok(())
     }
 
     pub(crate) fn forward(&self, input: &[f32], layout: &Layout) -> Result<Vec<f32>, VulkanError> {
@@ -379,8 +382,7 @@ impl Transformer {
                             }
                             _ => vec![geometry[0], geometry[2], self.config.d_model],
                         };
-                        commands =
-                            self.checkpoint(commands, &name, &shape, self.region(slot, count))?;
+                        self.checkpoint(&mut commands, &name, &shape, self.region(slot, count))?;
                     }
                 }
             }
@@ -400,7 +402,7 @@ impl Transformer {
         if std::env::var_os("RMI_PARITY_TRACE").is_some() {
             for (name, slot) in final_norm.trace {
                 let shape = vec![geometry[0], geometry[2], self.config.d_model];
-                commands = self.checkpoint(commands, &name, &shape, self.region(slot, count))?;
+                self.checkpoint(&mut commands, &name, &shape, self.region(slot, count))?;
             }
         }
         commands.submit_and_wait()?;

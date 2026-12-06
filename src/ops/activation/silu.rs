@@ -69,16 +69,29 @@ mod ggml_exp_consts {
 #[inline]
 fn exp_ggml_scalar(x: f32) -> f32 {
     use ggml_exp_consts::*;
-    let z = R.mul_add(x, LOG2E);
+    // This is ggml's `ggml_v_expf` (the ACLE/NEON form) transcribed to
+    // scalars. The ACLE `fma(a, b, c)` is `a + b * c`, while Rust's
+    // `a.mul_add(b, c)` is `a * b + c`: every fma below is written as
+    // `b.mul_add(c, a)` for `fma(a, b, c)`. Getting that backwards is easy
+    // -- the first version of this function had `z = R * x + LOG2E` instead
+    // of `x * log2(e) + R`, and the four polynomial terms were reversed the
+    // same way, so the CPU applied no SiLU at all where the exponent
+    // overflowed and a slightly wrong one everywhere else.
+    //
+    // The shader's `exp_ggml.glsl` is the same sequence; the two must agree
+    // bit for bit, which `vulkan::nemotron_h::tests::ssm_*_matches_cpu_bits`
+    // checks on a device.
+    let z = x.mul_add(LOG2E, R);
     let n = z - R;
     let b = (-n).mul_add(C2, (-n).mul_add(C1, x));
     let e = z.to_bits() << 23;
     let k = f32::from_bits(e.wrapping_add(0x3f80_0000));
     let u = b * b;
-    let inner1 = P1.mul_add(P2, b);
-    let inner2 = P3.mul_add(b, P4);
-    let d = inner1.mul_add(inner2, u);
-    let j = (P0 * b).mul_add(d, u);
+    // ggml: `j = fma(P0*b, fma(fma(P1,P2,b), fma(P3,b,P4), u), u)`.
+    let inner1 = P2.mul_add(b, P1);
+    let inner2 = P4.mul_add(b, P3);
+    let d = inner2.mul_add(u, inner1);
+    let j = d.mul_add(u, P0 * b);
     if n.abs() > 126.0 {
         let mask = if n <= 0.0 { 0x8200_0000u32 } else { 0 };
         let s1 = f32::from_bits(mask.wrapping_add(0x7f00_0000));
@@ -86,7 +99,9 @@ fn exp_ggml_scalar(x: f32) -> f32 {
         if n.abs() > 192.0 {
             s1 * s1
         } else {
-            s2.mul_add(s2, j) * s1
+            // ggml: `vmulq_f32(fma(s2, s2, j), s1)` -- `s2 + s2*j` under
+            // the ACLE convention.
+            s2.mul_add(j, s2) * s1
         }
     } else {
         k.mul_add(j, k)
@@ -411,7 +426,49 @@ unsafe fn silu_mul_approx_inplace_neon(gate: &[f32], up: &mut [f32]) {
 #[cfg(test)]
 mod tests {
     use super::silu;
+    use super::silu_ggml;
+    use super::silu_ggml_inplace;
     use super::silu_inplace;
+
+    /// ggml's SiLU has to be the SiLU.
+    ///
+    /// The scalar exponential behind it is ggml's approximation, so this is a
+    /// tolerance rather than a bit comparison -- what it pins is that the
+    /// activation is applied at all. The first version of
+    /// `exp_ggml_scalar` had `mul_add`'s arguments reversed in six places,
+    /// which made the exponent overflow to zero for a wide range of inputs
+    /// and left `silu_ggml(x) == x`: the Nemotron-H CPU path then ran with no
+    /// activation, and the device kernels -- which are independent
+    /// transcriptions -- disagreed with it by 23% until this was fixed.
+    #[test]
+    fn silu_ggml_applies_the_activation_on_both_sides_of_the_overflow_boundary() {
+        // The boundary is |x * log2(e)| = 126, i.e. |x| ~ 87.3.
+        for x in [
+            -100.0f32, -90.0, -88.0, -10.0, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0, 10.0, 88.0, 90.0, 100.0,
+        ] {
+            let expected = x / (1.0 + (-x).exp());
+            let actual = silu_ggml(x);
+            if expected == 0.0 {
+                assert_eq!(actual, 0.0, "silu_ggml({x})");
+                continue;
+            }
+            let relative = ((actual - expected) / expected).abs();
+            assert!(
+                relative < 1e-6,
+                "silu_ggml({x}) = {actual}, expected {expected}, relative {relative:e}"
+            );
+        }
+
+        let mut values = [-1.0f32, 0.0, 1.0, 100.0];
+        silu_ggml_inplace(&mut values);
+        for (value, x) in values.iter().zip([-1.0f32, 0.0, 1.0, 100.0]) {
+            let expected = x / (1.0 + (-x).exp());
+            assert!(
+                (value - expected).abs() <= expected.abs() * 1e-6,
+                "silu_ggml_inplace({x}) = {value}, expected {expected}"
+            );
+        }
+    }
 
     fn assert_inplace_matches_scalar(values: &[f32]) {
         let mut simd = values.to_vec();

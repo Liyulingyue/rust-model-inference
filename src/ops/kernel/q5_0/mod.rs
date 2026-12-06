@@ -157,6 +157,10 @@ impl<'a> Kernel for Q5_0Kernel<'a> {
         );
     }
 
+    fn supports_embedding_lookup(&self) -> bool {
+        true
+    }
+
     fn embedding_lookup(&self, token_id: u32, n_embd: usize, out: &mut [f32]) {
         // The 30B's `token_embd.weight` is Q5_0, so this path is on the
         // critical path rather than a fallback.

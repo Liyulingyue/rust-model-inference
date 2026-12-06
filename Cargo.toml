@@ -20,6 +20,7 @@ memmap2 = "0.9"
 half = "2.4"
 rayon = "1.10"
 image = "0.25"
+xml-rs = "0.8"
 ash = { version = "0.37", optional = true }
 raw-window-handle = { version = "0.6", optional = true }
 bytemuck = "1.0"
@@ -45,6 +46,7 @@ unicode-bidi = "0.3"
 sha2 = "0.10"
 base64 = "0.22"
 tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"] }
+yoke = { version = "0.8", features = ["derive"] }
 regex = "1.13"
 fancy-regex = "0.17"
 unicode-normalization = "0.1.26"

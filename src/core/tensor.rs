@@ -68,6 +68,7 @@ pub enum GGMLType {
     /// `bitnet-embedding-270m` BitNet 1.58 GGUF conversions)
     /// cannot forward through the existing engine trunk yet.
     I2_S = 36,
+    NVFP4 = 40,
     Q1_0 = 41,
     Q2_0 = 42,
     // Fork-specific NariQ v1 types. Blocks span 16 rows; a row is not independently coded.
@@ -114,6 +115,7 @@ impl GGMLType {
             29 => Some(Self::IQ1_M),
             30 => Some(Self::BF16),
             36 => Some(Self::I2_S),
+            40 => Some(Self::NVFP4),
             41 => Some(Self::Q1_0),
             42 => Some(Self::Q2_0),
             44 => Some(Self::Trl1),
@@ -169,6 +171,7 @@ impl GGMLType {
             Self::F64 => (1, 8),
             Self::BF16 => (1, 2),
             Self::I2_S => (128, 32),
+            Self::NVFP4 => (64, 36),
             Self::Q1_0 => (128, 18),
             Self::Q2_0 => (64, 18),
             Self::PQ2_0 => (128, 34),
@@ -342,6 +345,11 @@ pub trait TensorSource: Send + Sync {
     fn metadata(&self, key: &str) -> Option<&MetaValue>;
     fn tensor_info(&self, name: &str) -> Option<&TensorInfo>;
     fn tensor_slice(&self, name: &str) -> Option<&[u8]>;
+
+    /// Opt in only when every static-weight consumer retains this source for its whole lifetime.
+    fn borrowed_static_f32_weights(&self) -> bool {
+        false
+    }
 
     fn model_config(&self) -> Result<crate::core::traits::ModelConfig, String> {
         crate::core::loader::model_config_from_source(self)
@@ -831,6 +839,17 @@ pub fn load_weight_any<'a, S: TensorSource + ?Sized>(
     // F32 keeps the borrowed bytes and the matrix shape. The block-quantized
     // formats keep their bytes too, but their tensor does not carry the
     // shape, so it is set below.
+    //
+    // `Kernel::f32_slice` exposes the borrowed bytes as `&[f32]` on LE, so an
+    // F32 tensor whose data starts on a non-4-byte boundary would either need
+    // a full copy or return `None` from that accessor. GGUF alignment is 32 by
+    // default, but a third-party file may not follow it: reject it here rather
+    // than silently copying a multi-GB weight.
+    if info.ggml_type == GGMLType::F32 && bytes.as_ptr() as usize % 4 != 0 {
+        return Err(format!(
+            "Invalid F32 matrix {name}: tensor data is not 4-byte aligned"
+        ));
+    }
     let mut weight =
         if info.ggml_type == GGMLType::F32 {
             crate::ops::kernel::Weight::from_f32_bytes(bytes, n_in, n_out)
