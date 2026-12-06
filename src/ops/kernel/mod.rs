@@ -733,6 +733,107 @@ mod prepared_rows_dequant_tests {
     use crate::core::tensor::GGMLType;
     use crate::core::thread_pool::ComputePool;
 
+    /// Does `compute()` actually run the closure on every worker?
+    ///
+    /// The matmul probes above show no scaling at all, which is either the
+    /// kernel refusing to split or the pool running one worker. This removes
+    /// the kernel from the question: a fixed amount of work is split by
+    /// `(ith, nth)` the way a kernel splits its rows, so the wall time should
+    /// fall with the thread count.
+    ///
+    /// Run with `cargo test --profile release-fast --lib pool_parallelism
+    /// -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing probe; needs a release build and --nocapture"]
+    fn pool_parallelism_probe() {
+        const TOTAL: u64 = 16_000_000;
+        for threads in [1usize, 2, 4, 8] {
+            let pool = ComputePool::new(threads);
+            // Warm the workers up so the measurement is not the first wake.
+            pool.compute(|_, _| {});
+            let t = std::time::Instant::now();
+            pool.compute(|ith, nth| {
+                let mut x = 0.0f64;
+                let mut i = ith as u64;
+                while i < TOTAL {
+                    x += ((i as f64) * 0.5).sqrt();
+                    i += nth as u64;
+                }
+                std::hint::black_box(x);
+            });
+            eprintln!(
+                "PROBE threads={threads:2}: {:?} ({:.2}x vs one thread)",
+                t.elapsed(),
+                6.7 / t.elapsed().as_secs_f64().max(1e-9)
+            );
+        }
+    }
+
+    /// How the pool's matmul throughput scales with the thread count.
+    ///
+    /// A decode step is one row against every weight in the model, so this is
+    /// bandwidth, not arithmetic: the question is how close `n` threads get
+    /// to the memory system's limit. The weight is Q8_0 and the activation is
+    /// prepared as Q8_0 -- the real decode path. (An F32 weight takes
+    /// `matmul_group`'s dequant branch, which is sequential on purpose, and
+    /// measures the reference path instead.)
+    ///
+    /// Run with `cargo test --profile release-fast --lib thread_scaling
+    /// -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing probe; needs a release build and --nocapture"]
+    fn thread_scaling_probe() {
+        let (n_in, n_out, rows) = (2048usize, 2048usize, 1usize);
+        // Q8_0: one f16 scale plus 32 i8 per 32 values.
+        let blocks = n_in * n_out / 32;
+        let mut bytes = Vec::with_capacity(blocks * 34);
+        for block in 0..blocks {
+            bytes.extend_from_slice(&crate::ops::f32_to_f16(0.01).to_le_bytes());
+            for lane in 0..32 {
+                bytes.push((((block * 32 + lane) * 7 % 127) as i8) as u8);
+            }
+        }
+        let weight = Weight::from_quantized(QuantizedTensor::from_bytes(
+            &bytes,
+            GGMLType::Q8_0,
+            n_in,
+            n_out,
+        ));
+        let input: Vec<f32> = (0..rows * n_in).map(|i| (i as f32 * 0.011).cos()).collect();
+        let mut prepared = PreparedRows::new(rows, n_in);
+        prepared
+            .prepare(&input, rows, n_in, true, false)
+            .expect("prepare");
+        let weight_bytes = bytes.len() as f64;
+        let mut best = f64::INFINITY;
+        for threads in [1usize, 2, 4, 8, 12, 16] {
+            let pool = ComputePool::new(threads);
+            let mut out = vec![0.0f32; rows * n_out];
+            for _ in 0..8 {
+                prepared
+                    .matmul_group(&input, [(&weight, &mut out[..])], &pool)
+                    .unwrap();
+            }
+            let reps = 100u32;
+            let mut fastest = f64::INFINITY;
+            for _ in 0..reps {
+                let t = std::time::Instant::now();
+                prepared
+                    .matmul_group(&input, [(&weight, &mut out[..])], &pool)
+                    .unwrap();
+                fastest = fastest.min(t.elapsed().as_secs_f64());
+            }
+            let gbs = weight_bytes / fastest / 1e9;
+            best = best.min(fastest);
+            eprintln!(
+                "PROBE threads={threads:2}: {:.3} ms/projection, {gbs:.1} GB/s \
+                 ({:.2}x vs one thread)",
+                fastest * 1e3,
+                best / fastest,
+            );
+        }
+    }
+
     /// What one `compute()` dispatch costs on this machine, and what grouping
     /// four projections into it buys, at three projection sizes.
     ///

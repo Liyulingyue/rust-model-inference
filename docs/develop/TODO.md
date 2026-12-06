@@ -322,6 +322,26 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       F-2 `entity_attributes`（两套机制、零 ground truth）、
       F-3 长文本 `*_long` chunk+merge、F-4 relation 4 阶段 dedup。
 - [ ] **讨论：两套线程调度统一** — ComputePool vs rayon。暂不统一（LLM 热路径不应轻易改动）
+- [ ] **默认线程数上限 8 在混合核机器上不是最优（本机 12 快约 10%，16 反而更慢）** —
+      2026-12-06 实测。`DEFAULT_THREAD_CAP = 8`（`src/app/cli/helpers.rs:37`），
+      `--threads` 不指定时取 `available.clamp(1, 8)`。本机（Core Ultra 5 125H：
+      4 P 核 + 8 E 核 + 2 LP，18 逻辑核）上 Qwen3-0.6B Q2_K_L 解码 64 token：
+
+      | 线程 | 1 | 2 | 4 | 8（默认） | 12 | 16 |
+      |---|---|---|---|---|---|---|
+      | t/s | 26.8 | 45.2 | 74.6 | 73.6–77.0 | **81.2–86.4** | 62.6–72.1 |
+
+      12 线程比默认的 8 快约 10%，而 16 线程掉到 8 以下。**不是 matmul 的问题**：
+      `thread_scaling_probe` 用 Q8_0 权重测同一条 decode 路径，8 线程缩放到 6.1×
+      （93 GB/s），12/16 线程反而退化（61/49 GB/s）——模型在 12 线程最优来自串行段
+      （attention、采样、同步）与并行段的混合，不是更多线程算得更快。
+      **为什么不能直接改成 12**：上限 8 是对着超订定的（TODO-052 的 aarch64 20 核表：
+      16 线程 3669 ms、20 线程 4212 ms，都慢于 8 线程的 2833 ms）。缺的是一个**认识机器**
+      的策略（P 核数、或 `available × 2/3` 之类），而不是把 8 换成另一个常数。
+      **待办**：先在 2–3 台不同拓扑的机器上扫线程曲线（`--threads` 已经能手动指定，
+      不需要改代码），再决定策略；顺带把 `DEFAULT_THREAD_CAP` 的来历写进注释。
+      复现：`thread_scaling_probe` / `pool_parallelism_probe`（`#[ignore]`，release-fast
+      + `--nocapture`），以及直接跑 CLI 扫 `--threads`。
 - [ ] **LFM3 的 GPU 路径只搬了 matmul，剩余算子占 CPU 解码时间 18%** — 详见
       [TODO-045](#todo-045-lfm3-的-gpu-路径只搬了-matmul剩余算子占-cpu-时间-18集显上-auto-比-cpu-慢-84925)。
       现状：GPU 只做线性投影，attention / shortconv / KV 留在 host。测算表明投影占 CPU
