@@ -524,6 +524,12 @@
     "strict_vulkan_http_s": 384.9245,
     "strict_vulkan_device_submissions_per_render": 12077,
     "merged_replays": {
+      "cpu": {
+        "date": "2026-12-06",
+        "source": "63d3d421e1d77c2dcd412f8ad703ba1857177866",
+        "cli_wall_s": 1582.692,
+        "http_s": 1564.6769
+      },
       "vulkan": {
         "date": "2026-12-06",
         "source": "63d3d421e1d77c2dcd412f8ad703ba1857177866",
@@ -555,6 +561,14 @@
     "strict_vulkan_cli_wall_s": 400.584,
     "strict_vulkan_http_s": 471.2748,
     "strict_vulkan_device_submissions_per_render": 12077,
+    "merged_replays": {
+      "cpu": {
+        "date": "2026-12-06",
+        "source": "63d3d421e1d77c2dcd412f8ad703ba1857177866",
+        "cli_wall_s": 1612.475,
+        "http_s": 1640.8608
+      }
+    },
     "conditions": "Traced runs on the same Mac. The CLI includes startup and PNG writing, and HTTP starts after startup. Other validation jobs overlapped these runs."
   },
   "macos_converted_q6_k_x2": {
@@ -897,6 +911,27 @@
     "auto_device_submissions_per_render": 23129,
     "strict_vulkan_cli_wall_s": 1268.817,
     "strict_vulkan_http_s": 1338.6718,
+    "strict_vulkan_device_submissions_per_render": 24153,
+    "conditions": "Traced runs on the same Mac. The CLI includes startup and PNG writing, and HTTP starts after startup. Other validation jobs overlapped these runs."
+  },
+  "macos_converted_q5_k_x4": {
+    "date": "2026-12-06",
+    "source": "63d3d421e1d77c2dcd412f8ad703ba1857177866",
+    "host": "Apple M3 Max, macOS 27.2.1, MoltenVK 1.4.2",
+    "profile": "release-fast",
+    "weights": "converted Q5_K",
+    "factor": 4,
+    "input": [257, 113],
+    "tiles": 2,
+    "threads": 8,
+    "reference_torch": "2.10.0, MPS",
+    "reference_load_s": 6.4065,
+    "reference_inference_s": 75.7471,
+    "auto_cli_wall_s": 1254.949,
+    "auto_http_s": 1337.9710,
+    "auto_device_submissions_per_render": 23129,
+    "strict_vulkan_cli_wall_s": 1315.304,
+    "strict_vulkan_http_s": 1298.1866,
     "strict_vulkan_device_submissions_per_render": 24153,
     "conditions": "Traced runs on the same Mac. The CLI includes startup and PNG writing, and HTTP starts after startup. Other validation jobs overlapped these runs."
   },
