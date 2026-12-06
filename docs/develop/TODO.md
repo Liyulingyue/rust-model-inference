@@ -66,7 +66,7 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       `[9419,0,2500,513,488,3604,3242,30]`；case1 一致 `[109430]`；case2 GPU `40` vs CPU `34`。
       GPU 侧激活走 Q8_0 int8，误差经 mHC 路由放大后 argmax 翻转。**需要 parity trace 逐层
       定位**；parity-trace 死锁已修（#305），可以复跑逐层比对。
-- [ ] **F32 权重的字节序防线要从运行时 cfg 变成编译期分支** — `src/ops/kernel/f32/mod.rs` 的
+- [x] **F32 权重的字节序防线要从运行时 cfg 变成编译期分支** — `src/ops/kernel/f32/mod.rs` 的
       `from_le_bytes` 用 `cfg!(target_endian = "little")` 决定是否把 GGUF 字节重解释成 `&[f32]`；
       而 `bytemuck::try_cast_slice` **只校验长度和对齐、不看字节序**，所以那个 `cfg!` 是**唯一**的
       字节序防线 —— 被重构误删后，BE 平台会**静默**产出字节序颠倒的浮点数（不崩溃、只是数值全错，
@@ -78,7 +78,10 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       **数值一致性现状已 OK**：BE 走 owned 时用 `f32::from_le_bytes`，与 LE 位级相同；
       `borrowed_f32_preserves_owned_kernel_bits_without_copying` 已断言 borrowed 与 owned 的输出
       逐位相同，且已覆盖未对齐回退分支。
-- [ ] **F32 内核改成"永远借字节"，与 F16/BF16 同构，删掉 `Cow`** — `F32Kernel<'a>` 是全仓唯一
+      **2026-12-06 完成**：已拆成 `#[cfg(target_endian = "little")]` / `#[cfg(target_endian = "big")]`
+      两块；BE 上删掉分支会编译失败。`load_weight_any` 与 `load_static_weight` 现在拒绝未
+      4 字节对齐的 F32 张量，不再静默整份拷贝。commit `9ab08693`。
+- [x] **F32 内核改成"永远借字节"，与 F16/BF16 同构，删掉 `Cow`** — `F32Kernel<'a>` 是全仓唯一
       带 `Cow` 的权重类型（`Cow<'a, [f32]>`，因为要同时支持"借 GGUF 字节"和"拥有拷贝"），而
       `F16Weight<'a>`/`BF16Weight<'a>`/`F16Kernel<'a>`/`BF16Kernel<'a>` 全都是 `weight: &'a [u8]`
       —— **永远只借**。目标：改成 `pub struct F32Kernel<'a> { pub weight: &'a [u8] }`，转换挪进
@@ -94,6 +97,12 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       （无论最终是 `Cow` 版还是 bytes-only 版）单独拆一个 PR 回 main。
       另注：**跨平台一致性 ≠ 跨架构一致性** —— AVX2 / NEON / scalar 的浮点累加顺序差异是另一个
       话题（见上面「两份 F16 shader 改动缺 aarch64 验证」那条）。
+      **2026-12-06 完成（Cow 版）**：`F32Kernel` 改为 `Cow<'a, [u8]>`，f32 的 `Cow` 已删除；
+      `QuantizedTensor::from_bytes(F32)` 走新的 `F32Bytes` 借用变体，GGUF 路径零拷贝；
+      scalar/ggml/AVX2-Q8/NEON/NEON-Q8 全部改成 `&[u8]`，SIMD 只在 little-endian 编译，
+      BE 回落 scalar。`f32_slice` 在对齐 LE 上仍零拷贝，否则一次性解码到 `OnceLock`。
+      commit `75c30fd3`。字节的 `Cow` 仍保留给 `F32Kernel::new(Vec<f32>)` / `QTensorOwned`
+      这类内存所有权调用方；如果要求与 F16/BF16 的裸 `&[u8]` 完全同构，见下面的 follow-up。
 - [ ] **`_ggml` 后缀函数的收口** — 仓库原则是「实现并采用 `dot_f32` 这样的函数，
       尽量不采用 `dot_f32_ggml` 这样的函数，仅当无法绕开时才使用」（浮点加法不满足
       结合律，ggml 的累加结构既不是精度最优也不是速度最优）。当前仓库里已有一批
@@ -500,6 +509,26 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       `align_corners=False` 插值并只归一化一次，让引擎与上游对齐；② 维持现状并在
       文档里保留差异说明（当前做法）；③ 向上游/GGUF 转换作者反馈。
       证据：[oracle 记录](../../tools/oracle/zdt/README.md)。
+
+- [ ] **F32 bytes-only 的 scalar/ggml 回退路径要 benchmark** — `f32_at` 现在逐元素走
+      `f32::from_le_bytes`；LE 上编译器应把它降成 unaligned load，但本机没有做过
+      microbenchmark。AVX2/AVX-512/NEON 路径的内层循环结构没变，只有标量 / ggml 回退
+      多了一次按字节取值的读。任务：对 `forward_f32_rows` 的 scalar 与 ggml 路径做
+      改动前后 microbenchmark；如果非 AVX2 主机或 BE 上明显变慢，再加
+      `read_unaligned` / 对齐快路径。当前只记录，不阻塞。
+- [ ] **`F32Kernel::new(Vec<f32>)` 的额外 bytes 拷贝与 `f32_slice` 二次解码** —
+      内存构造路径现在先把 `Vec<f32>` 转成 LE `Vec<u8>`（瞬时 2×），如果这个 `Vec<u8>`
+      不是 4 字节对齐，`f32_slice()` 还会再解码一份 `Vec<f32>`（稳态 2×）。当前调用方
+      都是测试 / 小型运行时生成权重，影响小；如果以后出现大型运行时构造的 F32 权重，
+      需要选一个方向：① 用 4 字节对齐的 owned bytes；② 加 owned-f32 快路径；
+      ③ 把 owned bytes 移到 kernel 外，让 `F32Kernel` 变成裸 `&'a [u8]`（与 F16/BF16
+      完全同构，但要改 `new` 的调用方与所有权模型）。
+- [ ] **F32 bytes-only 路径的 aarch64 / BE 验证** — 本机没有 aarch64 target / 交叉
+      gcc，NEON 的 `matmul_f32_vs_f32_neon` / `matmul_f32_vs_q8_neon` /
+      `matmul_f32_vs_f32_ggml` 只做了代码审查，没有本地交叉编译；BE 也没有实跑。
+      任务：依赖 CI 的 aarch64 作业（`cargo check --target aarch64-unknown-linux-gnu`
+      和 QEMU 测试）确认 NEON 分支；BE 至少加一次 `cargo check --target` 的编译门禁，
+      并在文档里写明 `f32_slice` 在 BE 上会解码一次。
 
 ---
 

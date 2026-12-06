@@ -96,9 +96,12 @@ fn decode_f32_le(bytes: &[u8]) -> Vec<f32> {
 }
 
 impl Kernel for F32Kernel<'_> {
+    /// On little-endian hosts with 4-byte aligned bytes this is a zero-copy
+    /// view of the original slice. Otherwise (BE, or an unaligned runtime
+    /// buffer) the first call decodes once into `decoded`; the returned
+    /// pointer is stable for the kernel's lifetime, but it is not the input
+    /// byte pointer. Matmul paths never call this.
     fn f32_slice(&self) -> Option<&[f32]> {
-        // LE + aligned: expose the borrowed bytes with no copy. Otherwise
-        // decode once; matmul paths never touch this cache.
         #[cfg(target_endian = "little")]
         if let Ok(slice) = bytemuck::try_cast_slice(&self.weight) {
             return Some(slice);
