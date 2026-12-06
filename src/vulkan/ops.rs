@@ -922,9 +922,14 @@ impl GpuMatmulSpec {
                 | GpuWeightFormat::Q8_0
                 | GpuWeightFormat::Q4_0
                 | GpuWeightFormat::Q4_1
+                | GpuWeightFormat::Q5_1
                 | GpuWeightFormat::Q4_K
                 | GpuWeightFormat::Q5_K
-                | GpuWeightFormat::Q6_K,
+                | GpuWeightFormat::Q6_K
+                | GpuWeightFormat::Q2_K
+                | GpuWeightFormat::Q3_K
+                | GpuWeightFormat::IQ2_XS
+                | GpuWeightFormat::IQ4_XS,
                 GpuMatmulMode::WeightOnly,
             )
             | (
@@ -15253,6 +15258,41 @@ mod tests {
         use super::*;
         use crate::ops::kernel::{QuantizedTensor, Weight};
 
+        fn decoded_weight_row(
+            dtype: crate::GGMLType,
+            data: &[u8],
+            width: usize,
+            n_out: usize,
+            col: usize,
+        ) -> Vec<f32> {
+            use crate::GGMLType::*;
+            let mut row = vec![0.0f32; width];
+            let row_bytes = match dtype {
+                Q5_1 => width / 32 * 24,
+                Q2K => width / 256 * 84,
+                Q3K => width / 256 * 110,
+                IQ2_XS => width / 256 * 74,
+                IQ4_XS => width / 256 * 136,
+                _ => {
+                    let weight = Weight::from_quantized(QuantizedTensor::from_bytes(
+                        data, dtype, width, n_out,
+                    ));
+                    weight.embedding_lookup(col as u32, &mut row);
+                    return row;
+                }
+            };
+            let slice = &data[col * row_bytes..(col + 1) * row_bytes];
+            match dtype {
+                Q5_1 => crate::ops::quant::dequantize_row_q5_1(slice, &mut row),
+                Q2K => crate::ops::quant::dequantize_row_q2_k(slice, &mut row),
+                Q3K => crate::ops::quant::dequantize_row_q3_k(slice, &mut row),
+                IQ2_XS => crate::ops::quant::dequantize_row_iq2_xs(slice, &mut row),
+                IQ4_XS => crate::ops::quant::dequantize_row_iq4_xs(slice, &mut row),
+                _ => unreachable!(),
+            }
+            row
+        }
+
         let context = Box::leak(Box::new(VulkanContext::new().unwrap()));
         // Five tokens exercise the four-row tile and its one-row tail.
         let (tokens, width) = (5, 768);
@@ -15263,9 +15303,14 @@ mod tests {
             crate::GGMLType::Q8_0,
             crate::GGMLType::Q4_0,
             crate::GGMLType::Q4_1,
+            crate::GGMLType::Q5_1,
+            crate::GGMLType::Q2K,
+            crate::GGMLType::Q3K,
             crate::GGMLType::Q4K,
             crate::GGMLType::Q5K,
             crate::GGMLType::Q6K,
+            crate::GGMLType::IQ2_XS,
+            crate::GGMLType::IQ4_XS,
             crate::GGMLType::F16,
         ] {
             let mut input = inputs.clone();
@@ -15294,11 +15339,8 @@ mod tests {
             )
             .unwrap();
             for ((data, cols), out) in weights.iter().zip(widths).zip(outputs) {
-                let weight =
-                    Weight::from_quantized(QuantizedTensor::from_bytes(data, dtype, width, cols));
-                let mut decoded = vec![0.0; width];
                 for col in 0..cols {
-                    weight.embedding_lookup(col as u32, &mut decoded);
+                    let decoded = decoded_weight_row(dtype, data, width, cols, col);
                     for (token, x) in input.chunks_exact(width).enumerate() {
                         let want: f64 = decoded
                             .iter()

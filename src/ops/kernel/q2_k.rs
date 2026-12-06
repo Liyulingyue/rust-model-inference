@@ -26,6 +26,10 @@ impl<'a> Q2_KKernel<'a> {
 }
 
 impl<'a> Kernel for Q2_KKernel<'a> {
+    fn weight_bytes(&self) -> Option<&[u8]> {
+        Some(self.weight)
+    }
+
     fn supports_embedding_lookup(&self) -> bool {
         true
     }

@@ -128,15 +128,18 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
                 ));
             }
             if binding.mode == LinearMode::WeightOnly {
-                // The executor can serve this subset on both the CPU row
-                // dequantizer and the device weight-only kernels. The model-side
-                // `Linear::with_weight_only` gates on the kernel's
-                // `supports_embedding_lookup`, which is broader (every packed
-                // format except I2_S): those work through `Linear::forward` but
-                // not through this executor yet.
-                use crate::GGMLType::{F16, Q4K, Q4_0, Q4_1, Q5K, Q6K, Q8_0};
-                if !matches!(w.ggml_type, F16 | Q8_0 | Q4_0 | Q4_1 | Q4K | Q5K | Q6K)
-                    || w.n_out > u32::MAX as usize
+                // The executor serves the formats with a device weight-only
+                // decoder. CPU-only weight-only formats (Q5_0, IQ4_NL, Q1_0,
+                // NVFP4, Trellis) still go through `Linear::forward`. The
+                // model-side `Linear::with_weight_only` gate is broader: every
+                // packed format except I2_S.
+                use crate::GGMLType::{
+                    F16, IQ2_XS, IQ4_XS, Q2K, Q3K, Q4K, Q4_0, Q4_1, Q5K, Q5_1, Q6K, Q8_0,
+                };
+                if !matches!(
+                    w.ggml_type,
+                    F16 | Q8_0 | Q4_0 | Q4_1 | Q5_1 | Q4K | Q5K | Q6K | Q2K | Q3K | IQ2_XS | IQ4_XS
+                ) || w.n_out > u32::MAX as usize
                 {
                     return Err(ComputeError::Unsupported(
                         "unsupported weight-only projection format".into(),
@@ -576,20 +579,30 @@ fn gpu_compatible(binding: LinearBinding<'_, '_>) -> Result<(), ComputeError> {
             "kernel has no immutable storage view".into(),
         ));
     }
-    if !matches!(
-        binding.weight.ggml_type,
-        GGMLType::F32
-            | GGMLType::F16
-            | GGMLType::BF16
-            | GGMLType::Q8_0
-            | GGMLType::Q4_0
-            | GGMLType::Q4_1
-            | GGMLType::Q5_0
-            | GGMLType::Q5_1
-            | GGMLType::Q4K
-            | GGMLType::Q5K
-            | GGMLType::Q6K
-    ) {
+    // Q2_K / Q3_K / IQ2_XS / IQ4_XS have device weight-only decoders but no
+    // verified prepared-mode executor path yet; allow them only in the mode
+    // whose shader decodes the packed row on the device.
+    let weight_only_lowbit = binding.mode == LinearMode::WeightOnly
+        && matches!(
+            binding.weight.ggml_type,
+            GGMLType::Q2K | GGMLType::Q3K | GGMLType::IQ2_XS | GGMLType::IQ4_XS
+        );
+    if !weight_only_lowbit
+        && !matches!(
+            binding.weight.ggml_type,
+            GGMLType::F32
+                | GGMLType::F16
+                | GGMLType::BF16
+                | GGMLType::Q8_0
+                | GGMLType::Q4_0
+                | GGMLType::Q4_1
+                | GGMLType::Q5_0
+                | GGMLType::Q5_1
+                | GGMLType::Q4K
+                | GGMLType::Q5K
+                | GGMLType::Q6K
+        )
+    {
         return Err(ComputeError::Unsupported(
             "weight format has no Vulkan kernel".into(),
         ));
@@ -604,6 +617,68 @@ mod tests {
 
     fn pool() -> Arc<ComputePool> {
         Arc::new(ComputePool::new(2))
+    }
+
+    #[test]
+    fn gpu_compatible_allows_lowbit_weight_only_but_not_prepared() {
+        use crate::GGMLType;
+        for kind in [
+            GGMLType::Q2K,
+            GGMLType::Q3K,
+            GGMLType::IQ2_XS,
+            GGMLType::IQ4_XS,
+        ] {
+            let (block, bytes) = kind.type_traits();
+            let data = vec![0u8; bytes];
+            let weight = Weight::from_quantized(QuantizedTensor::from_bytes(&data, kind, block, 1));
+            assert!(
+                gpu_compatible(LinearBinding {
+                    weight: &weight,
+                    mode: LinearMode::WeightOnly,
+                })
+                .is_ok(),
+                "{kind:?} weight-only"
+            );
+            assert!(
+                gpu_compatible(LinearBinding {
+                    weight: &weight,
+                    mode: LinearMode::Prepared,
+                })
+                .is_err(),
+                "{kind:?} prepared"
+            );
+        }
+    }
+
+    #[test]
+    fn weight_only_executor_accepts_device_decoder_formats() {
+        use crate::GGMLType;
+        for kind in [
+            GGMLType::Q5_1,
+            GGMLType::Q2K,
+            GGMLType::Q3K,
+            GGMLType::IQ2_XS,
+            GGMLType::IQ4_XS,
+        ] {
+            let (block, bytes) = kind.type_traits();
+            let data = vec![0u8; bytes];
+            let weight = Weight::from_quantized(QuantizedTensor::from_bytes(&data, kind, block, 1));
+            let binding = LinearBinding {
+                weight: &weight,
+                mode: LinearMode::WeightOnly,
+            };
+            let executor = LinearExecutor::new(ComputePolicy::Cpu, vec![binding], 1, pool());
+            assert!(executor.is_ok(), "{kind:?}: {:?}", executor.err());
+        }
+
+        let data = vec![0u8; 32];
+        let weight =
+            Weight::from_quantized(QuantizedTensor::from_bytes(&data, GGMLType::I2_S, 128, 1));
+        let binding = LinearBinding {
+            weight: &weight,
+            mode: LinearMode::WeightOnly,
+        };
+        assert!(LinearExecutor::new(ComputePolicy::Cpu, vec![binding], 1, pool()).is_err());
     }
 
     #[test]

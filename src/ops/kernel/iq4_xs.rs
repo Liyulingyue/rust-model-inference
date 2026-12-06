@@ -110,6 +110,10 @@ impl<'a> IQ1SKernel<'a> {
 }
 
 impl<'a> Kernel for IQ4XSKernel<'a> {
+    fn weight_bytes(&self) -> Option<&[u8]> {
+        Some(self.weight)
+    }
+
     fn supports_embedding_lookup(&self) -> bool {
         true
     }
@@ -390,6 +394,10 @@ impl<'a> IQ2XSKernel<'a> {
 }
 
 impl<'a> Kernel for IQ2XSKernel<'a> {
+    fn weight_bytes(&self) -> Option<&[u8]> {
+        Some(self.weight)
+    }
+
     fn supports_embedding_lookup(&self) -> bool {
         true
     }

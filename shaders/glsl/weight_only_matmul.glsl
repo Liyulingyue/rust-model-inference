@@ -1,4 +1,5 @@
 #include "f32_dot.glsl"
+#include "iq2xs_tables.glsl"
 
 // Each workgroup decodes one GGUF weight row against up to four F32 tokens.
 // Keep weights packed across the upload, cache and dispatch.
@@ -37,6 +38,18 @@ int signed_byte(uint b) {
     return bitfieldExtract(int(b), 0, 8);
 }
 
+uint wshort(uint slot, uint offset) {
+    return byte_at(slot, offset) | (byte_at(slot, offset + 1u) << 8u);
+}
+
+int i8v(uint b) {
+    return b >= 128u ? int(b) - 256 : int(b);
+}
+
+// IQ4_NL's 4-bit codebook (same values as `KVALUES_IQ4NL` in iq_tables.rs).
+const int KVALUES_IQ4NL[16] = int[16](
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113);
+
 float decode(uint slot, uint base, uint i) {
     uint size = pc.block_bytes;
     if (size == 2u) return half_at(slot, base); // F16
@@ -48,6 +61,101 @@ float decode(uint slot, uint base, uint i) {
         int code = int((byte_at(slot, qs + i % 16u) >> (4u * (i / 16u))) & 15u);
         if (size == 18u) return half_at(slot, base) * float(code - 8);
         return half_at(slot, base) * float(code) + half_at(slot, base + 2u);
+    }
+    if (size == 24u) { // Q5_1
+        uint j = i % 16u;
+        uint qh = wshort(slot, base + 4u) | (wshort(slot, base + 6u) << 16u);
+        uint code;
+        if (i < 16u) {
+            code = (byte_at(slot, base + 8u + j) & 15u) | (((qh >> j) << 4u) & 0x10u);
+        } else {
+            code = (byte_at(slot, base + 8u + j) >> 4u) | ((qh >> (j + 12u)) & 0x10u);
+        }
+        return half_at(slot, base) * float(code) + half_at(slot, base + 2u);
+    }
+    if (size == 84u) { // Q2_K
+        uint n = i / 128u;
+        uint within = i % 128u;
+        uint j = within / 32u;
+        uint pos = within % 32u;
+        uint l = pos % 16u;
+        uint sub = pos / 16u;
+        uint scale_idx = n * 8u + j * 2u + sub;
+        uint sc = byte_at(slot, base + scale_idx);
+        uint qs_idx = n * 32u + sub * 16u + l;
+        uint q = (byte_at(slot, base + 16u + qs_idx) >> (j * 2u)) & 3u;
+        return half_at(slot, base + 80u) * float(sc & 15u) * float(q)
+             - half_at(slot, base + 82u) * float(sc >> 4u);
+    }
+    if (size == 110u) { // Q3_K
+        // 110 is also IQ3_S's block size; the weight-only spec does not
+        // enable IQ3_S, so this branch is Q3_K only.
+        uint n = i / 128u;
+        uint within = i % 128u;
+        uint j = within / 32u;
+        uint pos = within % 32u;
+        uint l = pos % 16u;
+        uint sub = pos / 16u;
+        uint is = n * 8u + j * 2u + sub;
+
+        // 12 packed scale bytes -> 16 signed 6-bit scales.
+        uint b0 = byte_at(slot, base + 96u);
+        uint b1 = byte_at(slot, base + 97u);
+        uint b2 = byte_at(slot, base + 98u);
+        uint b3 = byte_at(slot, base + 99u);
+        uint b4 = byte_at(slot, base + 100u);
+        uint b5 = byte_at(slot, base + 101u);
+        uint b6 = byte_at(slot, base + 102u);
+        uint b7 = byte_at(slot, base + 103u);
+        uint b8 = byte_at(slot, base + 104u);
+        uint b9 = byte_at(slot, base + 105u);
+        uint b10 = byte_at(slot, base + 106u);
+        uint b11 = byte_at(slot, base + 107u);
+        uint aux0 = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+        uint aux1 = b4 | (b5 << 8u) | (b6 << 16u) | (b7 << 24u);
+        uint tmp = b8 | (b9 << 8u) | (b10 << 16u) | (b11 << 24u);
+        uint a0 = (aux0 & 0x0f0f0f0fu) | (((tmp >> 0u) & 0x03030303u) << 4u);
+        uint a1 = (aux1 & 0x0f0f0f0fu) | (((tmp >> 2u) & 0x03030303u) << 4u);
+        uint a2 = ((aux0 >> 4u) & 0x0f0f0f0fu) | (((tmp >> 4u) & 0x03030303u) << 4u);
+        uint a3 = ((aux1 >> 4u) & 0x0f0f0f0fu) | (((tmp >> 6u) & 0x03030303u) << 4u);
+        uint scale_word = is < 4u ? a0 : (is < 8u ? a1 : (is < 12u ? a2 : a3));
+        int scale = i8v((scale_word >> (8u * (is % 4u))) & 0xffu) - 32;
+
+        uint q_off = n * 32u + sub * 16u + l;
+        uint q_low = byte_at(slot, base + 32u + q_off) & 3u;
+        uint hmask = byte_at(slot, base + sub * 16u + l);
+        int q_signed = int(q_low) - ((hmask & (1u << (n * 4u + j))) != 0u ? 0 : 4);
+        return half_at(slot, base + 108u) * float(scale * q_signed);
+    }
+    if (size == 74u) { // IQ2_XS
+        uint ib = i / 32u;
+        uint pos = i % 32u;
+        uint l = pos / 8u;
+        uint j = pos % 8u;
+        uint q = wshort(slot, base + 2u + (ib * 4u + l) * 2u);
+        uint gidx = q & 511u;
+        uint sb = ksigns((q >> 9u) & 0x7fu);
+        uint g = j < 4u ? (IQ2XS_GRID_LO[gidx] >> (8u * j)) & 0xffu
+                        : (IQ2XS_GRID_HI[gidx] >> (8u * (j - 4u))) & 0xffu;
+        int sign = ((sb >> j) & 1u) == 1u ? -1 : 1;
+        uint sc = byte_at(slot, base + 66u + ib);
+        uint ls = l < 2u ? (sc & 15u) : (sc >> 4u);
+        float dl = half_at(slot, base) * (0.5 + float(ls)) * 0.25;
+        return dl * float(i8v(g) * sign);
+    }
+    if (size == 136u) { // IQ4_XS
+        uint ib = i / 32u;
+        uint pos = i % 32u;
+        uint j = pos % 16u;
+        uint code = pos < 16u ? (byte_at(slot, base + 8u + ib * 16u + j) & 15u)
+                              : (byte_at(slot, base + 8u + ib * 16u + j) >> 4u);
+        uint scales_h = wshort(slot, base + 2u);
+        uint sl = byte_at(slot, base + 4u + ib / 2u);
+        uint sl_lo = (sl >> (4u * (ib % 2u))) & 15u;
+        uint sh_hi = ((scales_h >> (2u * ib)) & 3u) << 4u;
+        int ls = int(sl_lo | sh_hi);
+        float dl = half_at(slot, base) * float(ls - 32);
+        return dl * float(KVALUES_IQ4NL[code]);
     }
     uint group = i / 32u, lane = i % 32u;
     if (size == 210u) { // Q6_K
