@@ -320,23 +320,27 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       输出与 CPU 逐字节相同，却慢 8.4–9.25×，瓶颈是权重过内存总线）。真要做应在独显上
       做，优先滑窗 attention、q/k norm+RoPE 合并、RMSNorm 融合、sigmoid head gate，
       shortconv 最后。
-- [ ] **ComputePool 的空闲 worker 在 GPU 模式下空转，抢占驱动线程** —
-      `src/core/thread_pool.rs` 的 `worker_loop` 空闲分支是「自旋 `WAIT_SPINS` 次 →
-      `yield_now()`」。`yield_now()` 只让出调度，线程仍是 runnable，会被立刻重新调度，
-      所以持有 ComputePool 的模型在 GPU 模式下会持续烧掉 N-1 个核。
-      2026-10-25 在 Timestral 上量化过：Vulkan 跑 4096-token 长上下文，
-      `--threads 4` 时 driver 侧 `wait_for_fences` 每次提交要 18.5 ms，
-      同一份 GPU 命令流（dispatch 序列、push constants、descriptor 绑定逐条比对全同）
-      在不持有 ComputePool 时只要 14.5 ms（快 30%）；`--threads 1` 时两者完全一致
-      （14.73 vs 14.78 ms），说明差异与并发线程数成正比而非 GPU 工作量。
-      CPU 侧同步观察到 `user` 时间 0.63 s → 5.24 s、占用率 64% → 353%。
-      修法有两个方向：(a) GPU 活跃时让 idle worker 真正 park（`Condvar` 或
-      `park_timeout`）而不是 yield —— 但这会改变 LLM 热路径的唤醒延迟，
-      需要按模型分别评估；(b) 不在 GPU 场景持有 ComputePool。
-      Timestral 目前走 (b)：CPU 投影与 attention 继续用 rayon global pool
-      （`app::init_rayon_global_pool` 已按 `--threads N` 对齐，语义等价），
-      transformer 图本身则由 `src/models/timestral/ops.rs` 的 op 列表统一描述，
-      CPU / Vulkan 两个执行器消费同一份列表。
+- [x] **ComputePool 的空闲 worker 在 GPU 模式下空转，抢占驱动线程** —
+      2026-12-05 结案：**描述的代码已经不在了**，本条过时。
+      **前提已变**：条目写的是「自旋 `WAIT_SPINS` 次 → `yield_now()`」，而
+      **2026-11-04 的 #198（Fix Timestral/AUK）**已经给空闲 worker 加了停车：
+      自旋 → 短暂 yield（`PARK_AFTER = 250ms`）→ 在 `park_signal` 上
+      `wait_timeout` 停车，dispatcher 用 epoch + `notify_all` 唤醒。
+      **本机实测（2026-12-05，Core Ultra 5 125H + 核显，Qwen3.5-0.8B Q8_0，
+      32 token，`--compute vulkan`）**：
+      - worker 是**停车**状态（`ps -L` 显示 `Sl`），不是自旋；8 线程时每个
+        worker 只占 3–5% CPU；
+      - **GPU 提交没有变慢**：`RUST_GPU_SUBMIT_TRACE=1` 下 `wait_for_fences`
+        每次提交 8.6 ms（`--threads 8`）对 9.0 ms（`--threads 1`），差异在噪声内；
+      - 残余开销是**按 worker 数线性**的 `sys` 时间：1 线程 0.45 s、2 线程 0.66 s、
+        4 线程 1.08 s、8 线程 1.93 s（每次 12 s 的运行），即每个 worker 约 0.21 s。
+        它来自 dispatch 唤醒**每一个** worker（小任务也要全叫醒），不是停车超时——
+        把 `PARK_TIMEOUT` 从 20 ms 试到 250 ms 后 `sys` 只从 2.01 s 降到 1.93 s
+        （无意义，已回退）。这条残余属于 [TODO-052](#todo-052-decode-每个投影一次-pool-dispatch784-次里-26-次的开销大于活)
+        那一类「小任务的 dispatch 固定开销」，不是本条。
+      **没有复核的**：原条目在 Timestral + 4096-token + L20 上测到的「提交慢 30%」。
+      本机没有那套硬件组合，无法确认当时的具体机制；如果那条路径上仍有问题，
+      需要在原硬件上重测——但按代码看，`PARK_AFTER` 之后的空闲 worker 不会再烧核。
 - [ ] **Q8_0 与 Q8_K 量化路径按需量化（消除冗余计算，保留两份 buffer）** — dispatch 按 layer 权重格式，省一次量化 pass
 - [ ] **Qwen3.5：借用权重与 FFN gate/up 输入量化复用的取舍** — 中期重构，不阻塞局部 FFN 优化
 - [ ] **删掉三个纯转发的无参 `new()`** — `CollectSink`（`src/ops/generation_runtime.rs:158`）、
