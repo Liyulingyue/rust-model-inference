@@ -51,6 +51,11 @@ uint wshort(uint slot, uint offset) {
     return byte_at(slot, offset) | (byte_at(slot, offset + 1u) << 8u);
 }
 
+float bf16_at(uint slot, uint plane_byte, uint index) {
+    uint byte = plane_byte + index * 2u;
+    return uintBitsToFloat(wshort(slot, byte) << 16u);
+}
+
 uint wword4(uint slot, uint offset) {
     return byte_at(slot, offset) | (byte_at(slot, offset + 1u) << 8u)
          | (byte_at(slot, offset + 2u) << 16u) | (byte_at(slot, offset + 3u) << 24u);
@@ -144,7 +149,25 @@ float decode(uint slot, uint base, uint i) {
         float db = half_at(slot, base) * (0.5 + float(aux >> 28u)) * 0.5;
         return db * float(i8v(g) * sign);
     }
-    if (size == 36u) { // NVFP4
+    if (size == 36u || size == 68u) {
+        if (pc.reserved[0] == 4u || pc.reserved[0] == 5u) { // MLX affine
+            uint bits = pc.reserved[0] == 4u ? 4u : 8u;
+            uint block_index = base / pc.block_bytes;
+            uint row = block_index / pc.blocks_per_row;
+            uint group = block_index % pc.blocks_per_row;
+            uint col = group * 64u + i;
+            uint rows = slot == 0u ? pc.rows0 : (slot == 1u ? pc.rows1 : pc.rows2);
+            uint packed_bytes = rows * (pc.n_in * bits / 8u);
+            uint bias_byte = packed_bytes + rows * pc.blocks_per_row * 2u;
+            uint code_byte = row * (pc.n_in * bits / 8u) + (col * bits / 8u);
+            uint packed = byte_at(slot, code_byte);
+            uint code = bits == 4u ? ((packed >> ((col & 1u) * 4u)) & 15u) : packed;
+            uint scale_idx = row * pc.blocks_per_row + group;
+            float scale = bf16_at(slot, packed_bytes, scale_idx);
+            float bias = bf16_at(slot, bias_byte, scale_idx);
+            return scale * float(code) + bias;
+        }
+        // NVFP4 (36 B)
         uint group = i / 16u;
         uint pos = i % 16u;
         uint j = pos % 8u;

@@ -940,7 +940,9 @@ impl GpuMatmulSpec {
                 | GpuWeightFormat::IQ3_S
                 | GpuWeightFormat::IQ1_S
                 | GpuWeightFormat::IQ1_M
-                | GpuWeightFormat::IQ4_XS,
+                | GpuWeightFormat::IQ4_XS
+                | GpuWeightFormat::MlxAffine4
+                | GpuWeightFormat::MlxAffine8,
                 GpuMatmulMode::WeightOnly,
             )
             | (
@@ -8965,6 +8967,8 @@ fn matmul_rows_push(
             GpuWeightFormat::IQ3_S => 1,
             GpuWeightFormat::Q1_0 => 2,
             GpuWeightFormat::NVFP4 => 3,
+            GpuWeightFormat::MlxAffine4 => 4,
+            GpuWeightFormat::MlxAffine8 => 5,
             _ => 0,
         };
         push[17] = block_elements as u32;
@@ -15467,6 +15471,77 @@ mod tests {
                             (got - want).abs() <= 1e-3 + 1e-5 * want.abs(),
                             "{dtype:?} extended {token} {col}: {got} != {want}"
                         );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn weight_only_mlx_affine_matches_decoded_weights() {
+        use super::*;
+        use crate::ops::kernel::{mlx_affine::MlxAffineKernel, Kernel};
+
+        let context = Box::leak(Box::new(VulkanContext::new().unwrap()));
+        let (tokens, width) = (5, 768);
+        let inputs: Vec<_> = (0..tokens * width)
+            .map(|i| ((i * 37 % 149) as f32 - 73.0) / 113.0)
+            .collect();
+        for format in [GpuWeightFormat::MlxAffine4, GpuWeightFormat::MlxAffine8] {
+            let bits = if format == GpuWeightFormat::MlxAffine4 {
+                4
+            } else {
+                8
+            };
+            let spec = format.with_mode(GpuMatmulMode::WeightOnly);
+            let widths = [3, 7];
+            let weights = widths.map(|n| synthetic_weight(format, width, n));
+            let mut gpu =
+                BatchedLinearRuntime::with_output_slots(context, tokens, width, 7, 5, 2).unwrap();
+            let specs = [0, 1].map(|i| (weights[i].as_slice(), spec, width, widths[i]));
+            for extended in [false, true] {
+                if extended {
+                    gpu.extend_weight_only_accumulation().unwrap();
+                }
+                let mut outputs = widths.map(|n| vec![f32::NAN; tokens * n]);
+                gpu.matmul_rows_group(
+                    &specs,
+                    &inputs,
+                    tokens,
+                    &mut outputs.each_mut().map(Vec::as_mut_slice),
+                )
+                .unwrap();
+                for ((data, cols), out) in weights.iter().zip(widths).zip(outputs) {
+                    let groups = width / 64;
+                    let packed_len = width * cols * bits / 8;
+                    let scales = &data[packed_len..packed_len + cols * groups * 2];
+                    let biases = &data[packed_len + cols * groups * 2..];
+                    let kernel = MlxAffineKernel::new(
+                        &data[..packed_len],
+                        scales,
+                        biases,
+                        width,
+                        cols,
+                        bits,
+                        None,
+                    )
+                    .unwrap();
+                    for col in 0..cols {
+                        let mut decoded = vec![0.0f32; width];
+                        kernel.embedding_lookup(col as u32, width, &mut decoded);
+                        for (token, x) in inputs.chunks_exact(width).enumerate() {
+                            let want: f64 = decoded
+                                .iter()
+                                .zip(x)
+                                .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                                .sum();
+                            let got = f64::from(out[token * cols + col]);
+                            assert!(
+                                (got - want).abs() <= 1e-3 + 1e-5 * want.abs(),
+                                "{format:?} extended={extended} {token} {col}: {got} != {want}"
+                            );
+                        }
                     }
                 }
             }
