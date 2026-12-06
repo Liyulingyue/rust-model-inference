@@ -1,0 +1,58 @@
+diff --git a/abot_world/iris/utils/memory.py b/abot_world/iris/utils/memory.py
+index c9758df..613881a 100755
+--- a/abot_world/iris/utils/memory.py
++++ b/abot_world/iris/utils/memory.py
+@@ -6,7 +6,8 @@ import torch
+
+
+ cpu = torch.device('cpu')
+-gpu = torch.device(f'cuda:{torch.cuda.current_device()}')
++gpu = (torch.device(f'cuda:{torch.cuda.current_device()}')
++       if torch.cuda.is_available() else torch.device('cuda'))
+ gpu_complete_modules = []
+
+
+diff --git a/abot_world/iris/wan/modules/attention.py b/abot_world/iris/wan/modules/attention.py
+index 115fb6c..de6ce74 100644
+--- a/abot_world/iris/wan/modules/attention.py
++++ b/abot_world/iris/wan/modules/attention.py
+@@ -37,10 +37,6 @@ try:
+ except ModuleNotFoundError:
+     SAGE_ATTN_3_BLACKWELL_AVAILABLE = False
+
+-from .sla_attn import get_block_map
+-from .sla_kernel import _attention
+-
+-
+ # FLASH_ATTN_3_AVAILABLE = False
+
+ import warnings
+@@ -383,6 +379,9 @@ def sla_triton(
+     k = k.transpose(1, 2).contiguous()
+     v = v.transpose(1, 2).contiguous()
+
++    from .sla_attn import get_block_map
++    from .sla_kernel import _attention
++
+     sparse_map, lut, real_topk = get_block_map(q, k, topk_ratio=topk, BLKQ=BLKQ, BLKK=BLKK)
+
+     out = _attention.apply(q, k, v, sparse_map, lut, real_topk, BLKQ, BLKK)
+diff --git a/abot_world/iris/wan/modules/t5.py b/abot_world/iris/wan/modules/t5.py
+index c841b04..026288b 100755
+--- a/abot_world/iris/wan/modules/t5.py
++++ b/abot_world/iris/wan/modules/t5.py
+@@ -475,11 +475,13 @@ class T5EncoderModel:
+         self,
+         text_len,
+         dtype=torch.bfloat16,
+-        device=torch.cuda.current_device(),
++        device=None,
+         checkpoint_path=None,
+         tokenizer_path=None,
+         shard_fn=None,
+     ):
++        if device is None:
++            device = torch.cuda.current_device()
+         self.text_len = text_len
+         self.dtype = dtype
+         self.device = device

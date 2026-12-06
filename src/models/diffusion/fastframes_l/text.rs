@@ -246,7 +246,7 @@ fn html_numeric(value: u32) -> String {
         .to_string()
 }
 
-pub(super) fn clean(text: &str) -> String {
+pub(in crate::models::diffusion) fn clean(text: &str) -> String {
     let mut text = text.to_owned();
     // ftfy's automatic HTML repair is disabled when the original text contains markup.
     if !text.contains('<') {

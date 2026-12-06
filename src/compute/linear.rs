@@ -1268,7 +1268,7 @@ mod tests {
                             .forward_prepared(input, &[], &[], None, output, 32, 2, 0, 1)
                     }
                     LinearMode::Forward => weight.kernel.forward(input, output, 32, 2),
-                    LinearMode::WeightOnly => unreachable!("packed weights only"),
+                    LinearMode::WeightOnly => unreachable!(),
                     LinearMode::F16Strict => {
                         assert!(weight.kernel.forward_f16_strict(input, output, 32, 2))
                     }
@@ -1286,6 +1286,36 @@ mod tests {
                 "{mode:?}"
             );
         }
+    }
+
+    #[test]
+    fn f16_weight_only_keeps_f32_activations() {
+        let (width, rows) = (32, 3);
+        let bytes = [crate::ops::f32_to_f16(1.0).to_le_bytes(); 32].concat();
+        let weight = Weight::from_quantized(QuantizedTensor::F16(F16Weight {
+            bytes: &bytes,
+            n_in: width,
+            n_out: 1,
+        }));
+        let linear = crate::ops::nn::Linear::from_weight(weight, None).unwrap();
+        let mut executor = LinearExecutor::new(
+            ComputePolicy::Cpu,
+            vec![linear.weight_only_binding()],
+            rows,
+            pool(),
+        )
+        .unwrap();
+        let value = 1.0 + 1.0 / 4096.0;
+        let input = vec![value; width * rows];
+        let mut output = [0.0; 3];
+        executor
+            .run(executor.id(0).unwrap(), &input, rows, &mut output)
+            .unwrap();
+        let expected = value * width as f32;
+        assert!(
+            output.iter().all(|&v| (v - expected).abs() < 1e-6),
+            "{output:?}"
+        );
     }
 
     #[test]
