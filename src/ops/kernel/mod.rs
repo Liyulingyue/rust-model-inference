@@ -702,7 +702,20 @@ impl<'a> Weight<'a> {
         });
     }
 
+    /// Whether this weight can serve [`embedding_lookup`] and therefore
+    /// `LinearMode::WeightOnly`. See [`Kernel::supports_embedding_lookup`].
+    ///
+    /// [`embedding_lookup`]: Weight::embedding_lookup
+    pub fn supports_embedding_lookup(&self) -> bool {
+        self.kernel.supports_embedding_lookup()
+    }
+
     pub fn embedding_lookup(&self, token_id: u32, out: &mut [f32]) {
+        assert!(
+            self.supports_embedding_lookup(),
+            "embedding lookup does not support {:?}",
+            self.ggml_type
+        );
         self.kernel.embedding_lookup(token_id, self.n_in, out);
     }
 }

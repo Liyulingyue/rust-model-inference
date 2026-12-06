@@ -128,6 +128,12 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
                 ));
             }
             if binding.mode == LinearMode::WeightOnly {
+                // The executor can serve this subset on both the CPU row
+                // dequantizer and the device weight-only kernels. The model-side
+                // `Linear::with_weight_only` gates on the kernel's
+                // `supports_embedding_lookup`, which is broader (every packed
+                // format except I2_S): those work through `Linear::forward` but
+                // not through this executor yet.
                 use crate::GGMLType::{F16, Q4K, Q4_0, Q4_1, Q5K, Q6K, Q8_0};
                 if !matches!(w.ggml_type, F16 | Q8_0 | Q4_0 | Q4_1 | Q4K | Q5K | Q6K)
                     || w.n_out > u32::MAX as usize
@@ -335,7 +341,9 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
                         .prepared
                         .matmul(weight, input, output, &self.pool)
                         .map_err(ComputeError::InvalidInput)?,
-                    LinearMode::WeightOnly => weight.matmul_weight_only(input, output, &self.pool),
+                    LinearMode::WeightOnly => weight
+                        .matmul_weight_only(input, output, &self.pool)
+                        .map_err(ComputeError::Unsupported)?,
                     mode => {
                         for (x, y) in input
                             .chunks_exact(weight.n_in)

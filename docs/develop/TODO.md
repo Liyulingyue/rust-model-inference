@@ -6022,7 +6022,79 @@ TODO-080 那类「项顺序」问题正是浮点侧的。）
 3. 注意**不要**顺手把整数路径改成浮点等价物（整数精确性正是这里的关键）；也注意
    `hsum_epi32_*` 可能被其它算子共用，改前先确认调用面。
 
-### TODO-084: `ops::nn::Linear` 的 weight-only 路径没有类型白名单，装不下的格式会 panic
+### TODO-084: `ops::nn::Linear` 的 weight-only 路径没有类型白名单，装不下的格式会 panic — ✅ 已完成（2026-12-06）
+
+**状态：已完成**（2026-12-06，分支 `fix/todo-084-weight-only-format-gate`）。
+
+**做法**：把「能不能做 weight-only」从类型列表改成**内核自己的能力**，单一事实源：
+
+- `Kernel::supports_embedding_lookup()`（默认 `false`）：每个实现了
+  `embedding_lookup` 的内核在方法旁边声明 `true`；`VulkanKernel` 转发给内层。
+  `Weight::supports_embedding_lookup()` 是给调用方的入口。
+- `Linear::with_weight_only()` 改成 `Result<Self, String>`：块量化类型
+  （`type_traits().0 > 1`）在**加载期**先问这个能力，不支持就返回
+  `weight-only projection does not support <type>`，不再等到第一次 forward。
+- 防御层：`Linear::forward_impl` 与 `Linear::embedding_lookup` 再查一次并返回
+  `Err`；`Weight::matmul_weight_only` 也返回 `Result`，入口处检查能力，所有直接
+  调用方（`compute::linear`、`qwen3::prefill`、`ming_image`、`sophon_realtime`
+  两处）都改成传播错误。
+- `Weight::embedding_lookup` 在调用内核前加了一条断言，把原来的
+  「embedding_lookup not implemented」深水 panic 变成带格式名的清楚信息。
+
+**与条目原建议的差异**（原建议第 1/3 条不能直接用）：
+
+- `QuantizedTensor::supports` **不能**当白名单：它包含 Q2_K/Q3_K，正是会 panic 的
+  两个格式。
+- 执行器那份白名单又**太窄**：Q5_0 / IQ4_NL / Q1_0 以及 IQ2_XXS / IQ2_S /
+  IQ3_XXS / IQ3_S / IQ1_S / IQ1_M 实际实现了 `embedding_lookup`，但不在执行器
+  列表里。
+- 原条目对「哪些类型有实现」的列举也不准：Q5_1 在 `main` 里是
+  `unimplemented!()`；IQ4_XS 与 IQ2_XS 的独立 `impl Kernel` 根本没有
+  `embedding_lookup`（只有宏生成的那六个 IQ 类型有）。**这五个格式本轮一并补上了**
+  （Q2_K / Q3_K / Q5_1 / IQ2_XS / IQ4_XS），各自转发到已有的
+  `dequantize_row_*`，并按行偏移取 `token_id` 指向的那一行。现在 24 个
+  `QuantizedTensor` 可构造格式里只剩 **I2_S** 是 `false`（BitNet 走原始字节，
+  noop kernel，by design）。
+- 所以最终没有复制任何一份列表，而是让内核自己声明能力。执行器的静态列表保留为
+  「CPU + 设备都能服务的子集」，并在 `src/compute/linear.rs` 写明它与模型侧门禁的
+  关系（模型侧更宽，`Linear::forward` 能走，执行器暂时不接）。
+
+**测试**（`src/ops/nn.rs`，6 条）：
+
+- `weight_only_rejects_formats_without_embedding_lookup`：I2_S 经 `catch_unwind`
+  断言不 panic、返回 `Err`；
+- `weight_only_accepts_formats_with_embedding_lookup`：Q4_K 接受，且
+  `embedding_lookup` 真能解出一行（全零块 → 全零）；
+- `direct_weight_only_matmul_returns_an_error_for_unsupported_formats`：直接调
+  `Weight::matmul_weight_only` 对 I2_S 返回 `Err`；
+- `weight_only_forward_returns_an_error_for_unsupported_formats`：绕过加载门禁、
+  把 mode 直接设成 `WeightOnly` 时，`forward` 对 I2_S 仍返回 `Err`；
+- `embedding_lookup_capabilities_match_the_implemented_formats`：对 24 个
+  `QuantizedTensor` 可构造格式逐条钉住能力矩阵（只有 I2_S 为 `false`），防止内核
+  以后新增或丢失 `embedding_lookup` 时静默漂移；
+- `row_dequantization_uses_the_requested_row`：对新补的五个格式，用两行权重
+  （第一行全零、第二行非零）断言 `embedding_lookup(1, ..)` 解的是第二行，并与
+  `dequantize_row_*` 逐位一致。
+
+**验证**（Windows x86_64，i7-13700K）：
+
+- `cargo test --locked --lib ops::nn::tests::` → 22 passed；
+- `cargo test --locked --lib ops::kernel:: -- --skip avx512 --skip
+  bf16_kernel_batched_rows_respects_row_range` → 121 passed / 1 ignored；
+- `cargo test --locked --lib compute::linear` → 6 passed / 1 ignored；
+- `models::unlimited_ocr::` 13 passed / 2 ignored，`models::unlimited_svg::` 4 passed；
+- `cargo check --locked --lib --features vulkan` 通过（`VulkanKernel` 的能力转发编译）；
+- `cargo fmt --check` 通过。
+
+两个 `--skip` 是这台 x86 机器上的既有平台问题，与本次改动无关：
+`avx512::*` 在无 AVX-512 的 CPU 上直接 SIGILL；`bf16_kernel_batched_rows_*`
+用 `n_in=13` 断言 tiled 路径必须被接受，而 x86 的 gate 要求 `n_in % 8 == 0`
+（该测试在 aarch64 NEON 上才成立）。
+
+**没有覆盖**：真实 Unlimited-SVG/OCR 权重不在本机，`with_weight_only` 的真实
+加载路径只用合成块验证；设备侧 weight-only 的数值没有重跑（本次不改算术）。
+
+#### 原条目的记录（2026-12-04）
 
 **现状**（2026-12-04 review Unlimited-SVG 时查证）：`src/ops/nn.rs` 的 `Linear` 有两条
 加载路径。`from_source` 有一条自己的允许列表（`src/ops/nn.rs` 的

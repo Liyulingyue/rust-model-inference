@@ -315,6 +315,10 @@ impl Kernel for F32Kernel<'_> {
         false
     }
 
+    fn supports_embedding_lookup(&self) -> bool {
+        true
+    }
+
     fn embedding_lookup(&self, token_id: u32, n_embd: usize, output: &mut [f32]) {
         let stride = if self.n_in != 0 { self.n_in } else { n_embd };
         let offset = token_id as usize * stride;

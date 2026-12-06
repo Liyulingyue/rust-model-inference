@@ -134,9 +134,16 @@ impl<'a> Linear<'a> {
         self
     }
 
-    pub(crate) fn with_weight_only(mut self) -> Self {
-        self.mode = LinearBinding::weight_only(&self.weight).mode;
-        self
+    pub(crate) fn with_weight_only(mut self) -> Result<Self, String> {
+        let mode = LinearBinding::weight_only(&self.weight).mode;
+        if mode == LinearMode::WeightOnly && !self.weight.supports_embedding_lookup() {
+            return Err(format!(
+                "weight-only projection does not support {:?}",
+                self.weight.ggml_type
+            ));
+        }
+        self.mode = mode;
+        Ok(self)
     }
 
     pub(crate) fn binding(&self) -> LinearBinding<'_, 'a> {
@@ -183,6 +190,12 @@ impl<'a> Linear<'a> {
         if token_id as usize >= self.n_out() || output.len() != self.n_in() {
             return Err("Invalid embedding lookup".into());
         }
+        if !self.weight.supports_embedding_lookup() {
+            return Err(format!(
+                "embedding lookup does not support {:?}",
+                self.weight.ggml_type
+            ));
+        }
         self.weight.embedding_lookup(token_id, output);
         Ok(())
     }
@@ -225,7 +238,13 @@ impl<'a> Linear<'a> {
         }
         let mut output = vec![0.0; checked_len("linear output", &[rows, self.n_out()])?];
         if self.mode == LinearMode::WeightOnly {
-            self.weight.matmul_weight_only(input, &mut output, pool);
+            if !self.weight.supports_embedding_lookup() {
+                return Err(format!(
+                    "weight-only projection does not support {:?}",
+                    self.weight.ggml_type
+                ));
+            }
+            self.weight.matmul_weight_only(input, &mut output, pool)?;
             if let Some(bias) = &self.bias {
                 for row in output.chunks_exact_mut(self.n_out()) {
                     vec_add_into(bias, row);
@@ -2742,7 +2761,8 @@ mod tests {
             Weight::from_quantized(QuantizedTensor::from_bytes(&block, GGMLType::Q8_0, 32, 1));
         let linear = Linear::from_weight(weight, Some(vec![0.125]))
             .unwrap()
-            .with_weight_only();
+            .with_weight_only()
+            .unwrap();
         let mut input = [0.0; 64];
         input[0] = 0.003;
         input[31] = 20.0;
@@ -2752,6 +2772,143 @@ mod tests {
             .forward_verified(&ComputePool::new(2), &input, 2)
             .unwrap();
         assert_close(&result, &[0.134, 0.113], 1e-6);
+    }
+
+    /// A packed weight with one row and one block per row. All-zero bytes are
+    /// a valid (if degenerate) block for every quantizer.
+    fn zero_packed_weight(kind: GGMLType, n_out: usize) -> (Vec<u8>, usize) {
+        let (block, bytes) = kind.type_traits();
+        (vec![0u8; bytes * n_out], block)
+    }
+
+    #[test]
+    fn weight_only_rejects_formats_without_embedding_lookup() {
+        // I2_S is the only constructible packed format without a row
+        // dequantizer; BitNet reads its raw bytes through a noop kernel.
+        let kind = GGMLType::I2_S;
+        let (data, block) = zero_packed_weight(kind, 1);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let weight = Weight::from_quantized(QuantizedTensor::from_bytes(&data, kind, block, 1));
+            Linear::from_weight(weight, None)
+                .unwrap()
+                .with_weight_only()
+        }));
+        let error = match result.expect("the unsupported format must not panic") {
+            Ok(_) => panic!("the unsupported format must be rejected"),
+            Err(error) => error,
+        };
+        assert!(error.contains("I2_S"), "{error}");
+    }
+
+    #[test]
+    fn weight_only_accepts_formats_with_embedding_lookup() {
+        let (data, block) = zero_packed_weight(GGMLType::Q4K, 1);
+        let weight =
+            Weight::from_quantized(QuantizedTensor::from_bytes(&data, GGMLType::Q4K, block, 1));
+        let linear = Linear::from_weight(weight, None)
+            .unwrap()
+            .with_weight_only()
+            .unwrap();
+        let mut row = vec![f32::NAN; block];
+        linear.embedding_lookup(0, &mut row).unwrap();
+        assert!(row.iter().all(|value| *value == 0.0));
+    }
+
+    #[test]
+    fn direct_weight_only_matmul_returns_an_error_for_unsupported_formats() {
+        let (data, block) = zero_packed_weight(GGMLType::I2_S, 1);
+        let weight =
+            Weight::from_quantized(QuantizedTensor::from_bytes(&data, GGMLType::I2_S, block, 1));
+        let input = vec![0.0f32; block];
+        let mut output = vec![0.0f32; 1];
+        let error = weight
+            .matmul_weight_only(&input, &mut output, &ComputePool::new(1))
+            .unwrap_err();
+        assert!(error.contains("I2_S"), "{error}");
+    }
+
+    #[test]
+    fn weight_only_forward_returns_an_error_for_unsupported_formats() {
+        let (data, block) = zero_packed_weight(GGMLType::I2_S, 1);
+        let weight =
+            Weight::from_quantized(QuantizedTensor::from_bytes(&data, GGMLType::I2_S, block, 1));
+        let mut linear = Linear::from_weight(weight, None).unwrap();
+        // Bypass the loader gate to exercise the defensive check in forward.
+        linear.mode = LinearMode::WeightOnly;
+        let error = linear
+            .forward(&ComputePool::new(1), &vec![0.0f32; block], 1)
+            .unwrap_err();
+        assert!(error.contains("I2_S"), "{error}");
+    }
+
+    /// The row-dequantization capability is the single source of truth for
+    /// `LinearMode::WeightOnly`. Lock the matrix so a kernel that gains or
+    /// loses `embedding_lookup` cannot drift silently.
+    #[test]
+    fn embedding_lookup_capabilities_match_the_implemented_formats() {
+        use GGMLType::*;
+        let expected = [
+            (F32, true),
+            (F16, true),
+            (BF16, true),
+            (Q4_0, true),
+            (Q4_1, true),
+            (Q5_0, true),
+            (Q5_1, true),
+            (Q8_0, true),
+            (Q2K, true),
+            (Q3K, true),
+            (Q4K, true),
+            (Q5K, true),
+            (Q6K, true),
+            (IQ2_XXS, true),
+            (IQ2_XS, true),
+            (IQ2_S, true),
+            (IQ3_XXS, true),
+            (IQ3_S, true),
+            (IQ4_NL, true),
+            (IQ4_XS, true),
+            (IQ1_S, true),
+            (IQ1_M, true),
+            (Q1_0, true),
+            (I2_S, false),
+        ];
+        for (kind, expected) in expected {
+            let (block, bytes) = kind.type_traits();
+            let data = vec![0u8; bytes];
+            let weight = Weight::from_quantized(QuantizedTensor::from_bytes(&data, kind, block, 1));
+            assert_eq!(
+                weight.supports_embedding_lookup(),
+                expected,
+                "{kind:?} row-dequantization capability"
+            );
+        }
+    }
+
+    /// The formats that gained `embedding_lookup` in TODO-084 must dequantize
+    /// the row `token_id` points at, not the first row.
+    #[test]
+    fn row_dequantization_uses_the_requested_row() {
+        fn assert_row(kind: GGMLType, dequantize: fn(&[u8], &mut [f32])) {
+            let (block, bytes) = kind.type_traits();
+            let mut data = vec![0u8; bytes * 2];
+            for (index, byte) in data[bytes..].iter_mut().enumerate() {
+                *byte = ((index * 37 + 11) % 251) as u8;
+            }
+            let weight = Weight::from_quantized(QuantizedTensor::from_bytes(&data, kind, block, 2));
+            let mut actual = vec![0.0f32; block];
+            weight.embedding_lookup(1, &mut actual);
+            let mut expected = vec![0.0f32; block];
+            dequantize(&data[bytes..], &mut expected);
+            for (actual, expected) in actual.iter().zip(&expected) {
+                assert_eq!(actual.to_bits(), expected.to_bits(), "{kind:?}");
+            }
+        }
+        assert_row(GGMLType::Q2K, crate::ops::quant::dequantize_row_q2_k);
+        assert_row(GGMLType::Q3K, crate::ops::quant::dequantize_row_q3_k);
+        assert_row(GGMLType::Q5_1, crate::ops::quant::dequantize_row_q5_1);
+        assert_row(GGMLType::IQ2_XS, crate::ops::quant::dequantize_row_iq2_xs);
+        assert_row(GGMLType::IQ4_XS, crate::ops::quant::dequantize_row_iq4_xs);
     }
 
     #[test]

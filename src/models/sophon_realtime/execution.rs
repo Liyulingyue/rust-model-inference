@@ -167,7 +167,9 @@ impl Execution {
                 }
                 let mut output =
                     vec![0.0; checked_len("Sophon projection output", &[rows, linear.n_out()])?];
-                binding.weight.matmul_weight_only(input, &mut output, pool);
+                binding
+                    .weight
+                    .matmul_weight_only(input, &mut output, pool)?;
                 output
             }
             None => {

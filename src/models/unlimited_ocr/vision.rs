@@ -260,7 +260,7 @@ impl<'a> Vision<'a> {
             let projection = linear(s, name, input, output, bias)?;
             // The SVG tower amplifies SAM errors from rounding packed-weight activations.
             Ok::<_, String>(if pixel_side == 2048 {
-                projection.with_weight_only()
+                projection.with_weight_only()?
             } else {
                 projection
             })

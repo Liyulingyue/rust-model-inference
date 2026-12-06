@@ -2004,6 +2004,9 @@ impl Kernel for VulkanKernel<'_> {
                 .inner
                 .forward_batched_rows(input, output, n_in, n_out, n_tokens, row_start, row_end)
     }
+    fn supports_embedding_lookup(&self) -> bool {
+        self.inner.supports_embedding_lookup()
+    }
     fn embedding_lookup(&self, token_id: u32, n_embd: usize, output: &mut [f32]) {
         self.inner.embedding_lookup(token_id, n_embd, output);
     }

@@ -131,7 +131,7 @@ fn matmul_rows(
     model: &Qwen3Model,
 ) -> Result<(), String> {
     if model.uses_weight_only_projections() && weight.ggml_type.type_traits().0 > 1 {
-        weight.matmul_weight_only(input, output, &model.pool);
+        weight.matmul_weight_only(input, output, &model.pool)?;
         return Ok(());
     }
     let requirements = (n_in, weight.needs_q8_0_activation(), weight.uses_q8_k());

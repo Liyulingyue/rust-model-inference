@@ -26,6 +26,16 @@ impl<'a> Q2_KKernel<'a> {
 }
 
 impl<'a> Kernel for Q2_KKernel<'a> {
+    fn supports_embedding_lookup(&self) -> bool {
+        true
+    }
+
+    fn embedding_lookup(&self, token_id: u32, n_embd: usize, out: &mut [f32]) {
+        let row_bytes = n_embd / Self::BLOCK_ELEMENTS * Self::BLOCK_BYTES;
+        let offset = token_id as usize * row_bytes;
+        crate::ops::quant::dequantize_row_q2_k(&self.weight[offset..offset + row_bytes], out);
+    }
+
     fn forward_prequantized(
         &self,
         input_q8: &[u8],
