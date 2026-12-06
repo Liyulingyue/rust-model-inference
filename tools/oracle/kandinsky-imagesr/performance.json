@@ -203,6 +203,15 @@
     "strict_vulkan_cli_wall_s": 358.844,
     "strict_vulkan_http_s": 433.2295,
     "strict_vulkan_device_submissions_per_render": 12077,
+    "merged_replays": {
+      "vulkan": {
+        "date": "2026-12-06",
+        "source": "63d3d421e1d77c2dcd412f8ad703ba1857177866",
+        "cli_wall_s": 252.92,
+        "http_s": 322.3739,
+        "device_submissions_per_render": 12077
+      }
+    },
     "conditions": "Traced runs on the same Mac. The CLI includes startup and PNG writing, and HTTP starts after startup. Other validation jobs overlapped these runs."
   },
   "macos_bf16_x2": {
@@ -230,6 +239,15 @@
     "strict_vulkan_device_submissions_per_render": 12077,
     "strict_vulkan_host_write_bytes_per_render": 145993236516,
     "strict_vulkan_host_read_bytes_per_render": 35122053248,
+    "merged_replays": {
+      "vulkan": {
+        "date": "2026-12-06",
+        "source": "63d3d421e1d77c2dcd412f8ad703ba1857177866",
+        "cli_wall_s": 338.242,
+        "http_s": 299.8012,
+        "device_submissions_per_render": 12077
+      }
+    },
     "conditions": "Traced runs on the same Mac. The CLI includes startup and PNG writing, and HTTP starts after startup. Other validation jobs overlapped these runs."
   },
   "macos_released_q8_x1": {
@@ -253,6 +271,14 @@
     "strict_vulkan_cli_wall_s": 721.406,
     "strict_vulkan_http_s": 595.9047,
     "strict_vulkan_device_submissions_per_render": 12077,
+    "merged_replays": {
+      "cpu": {
+        "date": "2026-12-06",
+        "source": "63d3d421e1d77c2dcd412f8ad703ba1857177866",
+        "cli_wall_s": 1601.307,
+        "http_s": 1375.5714
+      }
+    },
     "conditions": "Traced runs on the same Mac. The CLI includes startup and PNG writing, and HTTP starts after startup. Other validation jobs overlapped these runs."
   },
   "macos_converted_f32_x1": {
@@ -346,6 +372,14 @@
     "strict_vulkan_cli_wall_s": 681.195,
     "strict_vulkan_http_s": 644.1448,
     "strict_vulkan_device_submissions_per_render": 12077,
+    "merged_replays": {
+      "cpu": {
+        "date": "2026-12-06",
+        "source": "63d3d421e1d77c2dcd412f8ad703ba1857177866",
+        "cli_wall_s": 1414.792,
+        "http_s": 1573.4018
+      }
+    },
     "conditions": "Traced runs on the same Mac. The CLI includes startup and PNG writing, and HTTP starts after startup. Other validation jobs overlapped these runs."
   },
   "macos_converted_q4_0_x1": {
@@ -498,6 +532,20 @@
         "reference_inference_s": 13.9259,
         "cli_wall_s": 1662.577,
         "http_s": 1579.5287
+      },
+      "auto": {
+        "date": "2026-12-06",
+        "source": "63d3d421e1d77c2dcd412f8ad703ba1857177866",
+        "cli_wall_s": 566.533,
+        "http_s": 608.4074,
+        "device_submissions_per_render": 11565
+      },
+      "vulkan": {
+        "date": "2026-12-06",
+        "source": "63d3d421e1d77c2dcd412f8ad703ba1857177866",
+        "cli_wall_s": 557.424,
+        "http_s": 572.6306,
+        "device_submissions_per_render": 12077
       }
     },
     "conditions": "Traced runs on the same Mac. The CLI includes startup and PNG writing, and HTTP starts after startup. Other validation jobs overlapped these runs."
@@ -916,6 +964,8 @@
     "reference_torch": "2.10.0, MPS",
     "reference_load_s": 6.5594,
     "reference_inference_s": 41.4503,
+    "cpu_cli_wall_s": 3188.343,
+    "cpu_http_s": 2944.5444,
     "auto_cli_wall_s": 1559.852,
     "auto_http_s": 1342.8504,
     "auto_device_submissions_per_render": 23129,
@@ -961,6 +1011,9 @@
     "auto_cli_wall_s": 1138.636,
     "auto_http_s": 1328.0300,
     "auto_device_submissions_per_render": 23129,
+    "strict_vulkan_cli_wall_s": 1120.159,
+    "strict_vulkan_http_s": 1142.3162,
+    "strict_vulkan_device_submissions_per_render": 24153,
     "conditions": "Traced runs on the same Mac. The CLI includes startup and PNG writing, and HTTP starts after startup. Other validation jobs overlapped these runs."
   },
   "macos_released_q8_x4": {
