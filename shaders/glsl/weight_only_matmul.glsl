@@ -2,6 +2,9 @@
 #include "iq2xs_tables.glsl"
 #include "iq2xxs_tables.glsl"
 #include "iq3xxs_tables.glsl"
+#include "iq2s_tables.glsl"
+#include "iq3s_tables.glsl"
+#include "iq1s_tables.glsl"
 
 // Each workgroup decodes one GGUF weight row against up to four F32 tokens.
 // Keep weights packed across the upload, cache and dispatch.
@@ -36,6 +39,10 @@ float half_at(uint slot, uint offset) {
     return pair[(offset / 2u) % 2u];
 }
 
+float half_from_u16(uint bits) {
+    return unpackHalf2x16(bits).x;
+}
+
 int signed_byte(uint b) {
     return bitfieldExtract(int(b), 0, 8);
 }
@@ -57,11 +64,27 @@ int i8v(uint b) {
 const int KVALUES_IQ4NL[16] = int[16](
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113);
 
+// NVFP4's E2M1 codebook and UE4M3 scale decoding.
+const int E2M1_DOUBLED[16] = int[16](0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+
+float nvfp4_scale(uint code) {
+    if (code == 0u || code == 127u) return 0.0;
+    uint exponent = (code >> 3u) & 15u;
+    uint mantissa = code & 7u;
+    if (exponent == 0u) return float(mantissa) / 1024.0;
+    return float((8u + mantissa) << exponent) / 2048.0;
+}
+
 float decode(uint slot, uint base, uint i) {
     uint size = pc.block_bytes;
     if (size == 2u) return half_at(slot, base); // F16
     if (size == 34u) { // Q8_0
         return half_at(slot, base) * float(signed_byte(byte_at(slot, base + 2u + i)));
+    }
+    if (size == 18u && pc.reserved[0] == 2u) { // Q1_0
+        float d = half_at(slot, base);
+        uint bit = (byte_at(slot, base + 2u + i / 8u) >> (i % 8u)) & 1u;
+        return bit != 0u ? d : -d;
     }
     if (size == 18u || size == 20u) { // Q4_0, Q4_1
         uint qs = base + size - 16u;
@@ -121,6 +144,91 @@ float decode(uint slot, uint base, uint i) {
         float db = half_at(slot, base) * (0.5 + float(aux >> 28u)) * 0.5;
         return db * float(i8v(g) * sign);
     }
+    if (size == 36u) { // NVFP4
+        uint group = i / 16u;
+        uint pos = i % 16u;
+        uint j = pos % 8u;
+        uint q = byte_at(slot, base + 4u + group * 8u + j);
+        uint code = pos < 8u ? (q & 15u) : (q >> 4u);
+        return nvfp4_scale(byte_at(slot, base + group)) * float(E2M1_DOUBLED[code]);
+    }
+    if (size == 50u) { // IQ1_S
+        uint ib = i / 32u;
+        uint pos = i % 32u;
+        uint l = pos / 8u;
+        uint j = pos % 8u;
+        uint qh = wshort(slot, base + 34u + ib * 2u);
+        uint idx = byte_at(slot, base + 2u + ib * 4u + l)
+                 | (((qh >> (3u * l)) & 7u) << 8u);
+        uint g = j < 4u ? (IQ1S_GRID_LO[idx] >> (8u * j)) & 0xffu
+                        : (IQ1S_GRID_HI[idx] >> (8u * (j - 4u))) & 0xffu;
+        float dl = half_at(slot, base) * (2.0 * float((qh >> 12u) & 7u) + 1.0);
+        float delta = (qh & 0x8000u) != 0u ? -0.125 : 0.125;
+        return dl * (float(i8v(g)) + delta);
+    }
+    if (size == 56u) { // IQ1_M
+        uint sc0 = wshort(slot, base + 48u);
+        uint sc1 = wshort(slot, base + 50u);
+        uint sc2 = wshort(slot, base + 52u);
+        uint sc3 = wshort(slot, base + 54u);
+        uint scale_u16 = (sc0 >> 12u) | ((sc1 >> 8u) & 0x00f0u)
+                       | ((sc2 >> 4u) & 0x0f00u) | (sc3 & 0xf000u);
+        float d = half_from_u16(scale_u16);
+
+        uint ib = i / 32u;
+        uint pos = i % 32u;
+        uint group = pos / 8u;
+        uint j = pos % 8u;
+        uint sc = ib / 2u == 0u ? sc0 : (ib / 2u == 1u ? sc1 : (ib / 2u == 2u ? sc2 : sc3));
+        uint ib_off = ib % 2u;
+        float dl1 = d * (2.0 * float((sc >> (6u * ib_off)) & 7u) + 1.0);
+        float dl2 = d * (2.0 * float((sc >> (6u * ib_off + 3u)) & 7u) + 1.0);
+        uint qs_off = ib * 4u;
+        uint qh_off = ib * 2u;
+        uint qh0 = byte_at(slot, base + 32u + qh_off);
+        uint qh1 = byte_at(slot, base + 32u + qh_off + 1u);
+        uint qs0 = byte_at(slot, base + qs_off);
+        uint qs1 = byte_at(slot, base + qs_off + 1u);
+        uint qs2 = byte_at(slot, base + qs_off + 2u);
+        uint qs3 = byte_at(slot, base + qs_off + 3u);
+        uint idx;
+        float delta;
+        if (group == 0u) {
+            idx = qs0 | ((qh0 << 8u) & 0x700u);
+            delta = (qh0 & 0x08u) != 0u ? -0.125 : 0.125;
+        } else if (group == 1u) {
+            idx = qs1 | ((qh0 << 4u) & 0x700u);
+            delta = (qh0 & 0x80u) != 0u ? -0.125 : 0.125;
+        } else if (group == 2u) {
+            idx = qs2 | ((qh1 << 8u) & 0x700u);
+            delta = (qh1 & 0x08u) != 0u ? -0.125 : 0.125;
+        } else {
+            idx = qs3 | ((qh1 << 4u) & 0x700u);
+            delta = (qh1 & 0x80u) != 0u ? -0.125 : 0.125;
+        }
+        uint g = j < 4u ? (IQ1S_GRID_LO[idx] >> (8u * j)) & 0xffu
+                        : (IQ1S_GRID_HI[idx] >> (8u * (j - 4u))) & 0xffu;
+        float dl = group < 2u ? dl1 : dl2;
+        return dl * (float(i8v(g)) + delta);
+    }
+    if (size == 82u) { // IQ2_S
+        uint ib = i / 32u;
+        uint pos = i % 32u;
+        uint l = pos / 8u;
+        uint j = pos % 8u;
+        uint lane = ib * 4u + l;
+        uint qh_byte = byte_at(slot, base + 66u + ib);
+        uint gidx = byte_at(slot, base + 2u + lane)
+                  | ((qh_byte << (8u - 2u * l)) & 0x300u);
+        uint g = j < 4u ? (IQ2S_GRID_LO[gidx] >> (8u * j)) & 0xffu
+                        : (IQ2S_GRID_HI[gidx] >> (8u * (j - 4u))) & 0xffu;
+        uint s = byte_at(slot, base + 34u + lane);
+        int sign = ((s >> j) & 1u) == 1u ? -1 : 1;
+        uint sc = byte_at(slot, base + 74u + ib);
+        uint ls = l < 2u ? (sc & 15u) : (sc >> 4u);
+        float dl = half_at(slot, base) * (0.5 + float(ls)) * 0.25;
+        return dl * float(i8v(g) * sign);
+    }
     if (size == 84u) { // Q2_K
         uint n = i / 128u;
         uint within = i % 128u;
@@ -135,7 +243,31 @@ float decode(uint slot, uint base, uint i) {
         return half_at(slot, base + 80u) * float(sc & 15u) * float(q)
              - half_at(slot, base + 82u) * float(sc >> 4u);
     }
-    if (size == 110u) { // Q3_K
+    if (size == 110u) {
+        if (pc.reserved[0] == 1u) { // IQ3_S (110 B collides with Q3_K)
+            uint ib = i / 32u;
+            uint pos = i % 32u;
+            uint l = pos / 8u;
+            uint j = pos % 8u;
+            uint qh_byte = byte_at(slot, base + 66u + ib);
+            uint qs_off = ib * 8u;
+            uint gidx;
+            if (j < 4u) {
+                gidx = byte_at(slot, base + 2u + qs_off + 2u * l)
+                     | ((qh_byte << (8u - 2u * l)) & 256u);
+            } else {
+                gidx = byte_at(slot, base + 2u + qs_off + 2u * l + 1u)
+                     | ((qh_byte << (7u - 2u * l)) & 256u);
+            }
+            uint g = (IQ3S_GRID[gidx] >> (8u * (j % 4u))) & 0xffu;
+            uint sgn = byte_at(slot, base + 74u + ib * 4u + l);
+            int sign = ((sgn >> j) & 1u) == 1u ? -1 : 1;
+            uint sc = byte_at(slot, base + 106u + ib / 2u);
+            uint ls = (ib % 2u) == 0u ? (sc & 15u) : (sc >> 4u);
+            float dl = half_at(slot, base) * (1.0 + 2.0 * float(ls));
+            return dl * float(i8v(g) * sign);
+        }
+        // Q3_K
         // 110 is also IQ3_S's block size; the weight-only spec does not
         // enable IQ3_S, so this branch is Q3_K only.
         uint n = i / 128u;
@@ -279,7 +411,9 @@ void main() {
         uint expert = arena.data[pc.expert_ids_word + token * pc.expert_used + pc.expert_slot];
         weight_row += min(expert, pc.expert_count - 1u) * rows;
     }
-    uint width = pc.block_bytes == 2u ? 1u : (pc.block_bytes <= 34u ? 32u : 256u);
+    uint width = pc.reserved[1] != 0u
+        ? pc.reserved[1]
+        : (pc.block_bytes == 2u ? 1u : (pc.block_bytes <= 34u ? 32u : 256u));
     vec4 sum = vec4(0.0);
     vec4 low = vec4(0.0);
 #ifdef WEIGHT_ONLY_EXTENDED_ACCUMULATION

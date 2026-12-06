@@ -134,8 +134,8 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
                 // `Linear::with_weight_only` gate is broader: every packed
                 // format except I2_S.
                 use crate::GGMLType::{
-                    F16, IQ2_XS, IQ2_XXS, IQ3_XXS, IQ4_XS, Q2K, Q3K, Q4K, Q4_0, Q4_1, Q5K, Q5_0,
-                    Q5_1, Q6K, Q8_0,
+                    F16, IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_XS, NVFP4, Q1_0,
+                    Q2K, Q3K, Q4K, Q4_0, Q4_1, Q5K, Q5_0, Q5_1, Q6K, Q8_0,
                 };
                 if !matches!(
                     w.ggml_type,
@@ -144,6 +144,8 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
                         | Q4_1
                         | Q5_0
                         | Q5_1
+                        | Q1_0
+                        | NVFP4
                         | Q4K
                         | Q5K
                         | Q6K
@@ -152,6 +154,10 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
                         | IQ2_XXS
                         | IQ3_XXS
                         | IQ2_XS
+                        | IQ2_S
+                        | IQ3_S
+                        | IQ1_S
+                        | IQ1_M
                         | IQ4_XS
                 ) || w.n_out > u32::MAX as usize
                 {
@@ -604,6 +610,12 @@ fn gpu_compatible(binding: LinearBinding<'_, '_>) -> Result<(), ComputeError> {
                 | GGMLType::IQ2_XXS
                 | GGMLType::IQ3_XXS
                 | GGMLType::IQ2_XS
+                | GGMLType::IQ2_S
+                | GGMLType::IQ3_S
+                | GGMLType::IQ1_S
+                | GGMLType::IQ1_M
+                | GGMLType::Q1_0
+                | GGMLType::NVFP4
                 | GGMLType::IQ4_XS
         );
     if !weight_only_lowbit
@@ -638,6 +650,19 @@ mod tests {
         Arc::new(ComputePool::new(2))
     }
 
+    fn weight_for<'a>(kind: crate::GGMLType, block: usize, data: &'a [u8]) -> Weight<'a> {
+        if kind == crate::GGMLType::NVFP4 {
+            Weight {
+                kernel: Box::new(crate::ops::kernel::nvfp4::Nvfp4(data)),
+                ggml_type: kind,
+                n_in: block,
+                n_out: 1,
+            }
+        } else {
+            Weight::from_quantized(QuantizedTensor::from_bytes(data, kind, block, 1))
+        }
+    }
+
     #[test]
     fn gpu_compatible_allows_lowbit_weight_only_but_not_prepared() {
         use crate::GGMLType;
@@ -647,11 +672,17 @@ mod tests {
             GGMLType::IQ2_XXS,
             GGMLType::IQ3_XXS,
             GGMLType::IQ2_XS,
+            GGMLType::IQ2_S,
+            GGMLType::IQ3_S,
+            GGMLType::IQ1_S,
+            GGMLType::IQ1_M,
+            GGMLType::Q1_0,
+            GGMLType::NVFP4,
             GGMLType::IQ4_XS,
         ] {
             let (block, bytes) = kind.type_traits();
             let data = vec![0u8; bytes];
-            let weight = Weight::from_quantized(QuantizedTensor::from_bytes(&data, kind, block, 1));
+            let weight = weight_for(kind, block, &data);
             assert!(
                 gpu_compatible(LinearBinding {
                     weight: &weight,
@@ -682,11 +713,17 @@ mod tests {
             GGMLType::IQ2_XXS,
             GGMLType::IQ3_XXS,
             GGMLType::IQ2_XS,
+            GGMLType::IQ2_S,
+            GGMLType::IQ3_S,
+            GGMLType::IQ1_S,
+            GGMLType::IQ1_M,
+            GGMLType::Q1_0,
+            GGMLType::NVFP4,
             GGMLType::IQ4_XS,
         ] {
             let (block, bytes) = kind.type_traits();
             let data = vec![0u8; bytes];
-            let weight = Weight::from_quantized(QuantizedTensor::from_bytes(&data, kind, block, 1));
+            let weight = weight_for(kind, block, &data);
             let binding = LinearBinding {
                 weight: &weight,
                 mode: LinearMode::WeightOnly,
