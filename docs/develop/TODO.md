@@ -5,6 +5,8 @@ TODO-001…TODO-018) and the roadmap-style `docs/develop/TODO.md`
 (checklist of upcoming work). The bottom half carries the detailed
 investigation notes; the top half carries the at-a-glance priority list.
 
+> 已完成的 TODO 条目已从本文档移除，细节见 git history；本文档只保留未完成项。
+
 CPU SIMD capability assumed throughout: see [SIMD extension inventory](#simd-extension-inventory)
 at the bottom of this file (AVX2 + FMA + F16C + AVX-VNNI on Intel Core Ultra 5 125H;
 NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运行时 gate
@@ -59,205 +61,11 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       无 AVX-512，它是那里唯一可用的单指令 int8 dot）、Granite Rapids / Zen 5（那里更优的
       是 zmm 版 `_mm512_dpbssd_epi32`）。前置：需要一台 `avxvnniint8` 机器实跑 parity
       测试（复用 `avxvnni.rs` 的 3 测试模板），本机无法验证，不能盲接 dispatch。
-- [x] **IQ2/IQ3/IQ1 × Q8_K 的 NEON kernel（aarch64）** — 2026-12-03 完成。
-      七个类型（iq2_xxs / iq2_xs / iq2_s / iq3_xxs / iq3_s / iq1_s / iq1_m）全部按
-      pinned llama.cpp `b96806d9` 的 `ggml-cpu/arch/arm/quants.c` 的 **ARM** 版结构移植到
-      `src/ops/quant/neon_k.rs`，并接入 dispatch（`#[cfg(target_arch = "aarch64")]` +
-      `has_neon()` + `is_aarch64_feature_detected!("dotprod")`）。
-      **对齐目标是 llama.cpp 的 ARM kernel，不是 x86 AVX2 版**——两者浮点归约顺序本就不同，
-      各架构只与同架构的 llama.cpp kernel 逐位一致。
-      逐位对拍：新测试 `iq_neon_matches_llama_cpp_oracle_bitwise` 用 ARM 版 oracle harness
-      （`tools/oracle/iq_types/`，`RMI_LLAMA_ORACLE`）跑随机 super-block，七个类型全部
-      bit-exact；另有 `iq_*_neon_matches_scalar_random_superblocks`（无需外部依赖）与
-      `iq_dispatch_reaches_the_neon_kernels`（确认 dispatch 真的走到 NEON 而不是落到标量）。
-      **踩到的坑**（都写进了 kernel 的注释）：① C 编译器默认把 `a += b*c` 收缩成 FMA，
-      Rust 不会——必须用 `mul_add`，否则差一个舍入、逐位对不上；② llama.cpp 的 sign 表是
-      「每条 8 字节 ±1」，仓库原表是「每条 1 字节 bitmask」，二者是 LSB-first 等价，新增
-      `KEVEN_SIGNS_Q2XS` 并用 `the_expanded_sign_table_matches_the_bitmask` 锁住关系。
-      **CI 门禁**（前置项，已补）：新增 `aarch64` 作业——交叉编译
-      `cargo check --target aarch64-unknown-linux-gnu`，再用 qemu-user 跑
-      `ops::quant::neon_parity`。`-C target-feature=-dotprod` 让 dotprod 保持运行时探测，
-      `RMI_REQUIRE_DOTPROD=1` 让「模拟器跑不了这些 kernel」变成作业失败而不是静默跳过。
-      **实测**（kernel 级，`examples/bench_kquant_dot`，本机 aarch64）：scalar → NEON
-      3.9×–6.1×（iq2_xxs 6.1× / iq2_xs 5.4× / iq2_s 5.4× / iq3_xxs 5.3× / iq3_s 3.9× /
-      iq1_s 4.0× / iq1_m 4.4×）。
-      **更正本条目原话**：「本机是 x86」已过时——开发机现在是 aarch64（20 核，gcc 13.3，
-      `asimddp` 可用），七个 kernel 都在真机上跑过并与 llama.cpp 逐位对齐；「仓库当前无
-      aarch64 CI 作业」也已过时，本次新增了 `aarch64` 作业（qemu 跑测试，不是原生 runner）。
-      **未覆盖**：端到端真实权重（`models/Qwen3-0.6B-GGUF/*.gguf`）的 aarch64 吞吐没测——
-      本机没有这些 IQ 权重；x86 的 AVX2 kernel 未动（仍与 llama.cpp 的 x86 kernel 对齐）。
-- [x] **BF16 / F32 的 NEON token-tiled batched（TODO-019 的 aarch64 侧）** —
-      BF16 的 aarch64 NEON tiled 路径已接入并完成逐位回归；F32 的 NEON tiled
-      kernel 已补齐（2026-12-03）。token 分块的 x86 AVX2 版已落地（见
-      TODO-019），aarch64 的 BF16 / F32 现已复用同一
-      `supports_token_tiled_batching` / `forward_batched_rows` 入口。F16 不缺：其
-      tiled 实现是可移植的标量嵌套循环（`dot_f16_f16_bytes` 自带 NEON dispatch），
-      在 aarch64 上已生效。
-      F32 的实现（`src/ops/kernel/f32/neon.rs::matmul_f32_vs_f32_neon_tiled`）：
-      2D blocking（row tile × token tile，各 32），token tile 内每 4 个 token
-      复用一次权重向量（`vld1q_f32`），逐行的算术与逐 token kernel 完全一致
-      （4 路的乘积按 lane 顺序加进**标量**累加器）——F32 的 NEON 路径必须保持
-      标量左到右累加契约（向量累加器会改变求和次序、越过自回归深度解码器的
-      BF16 边界），所以 tiled 版也只能逐块重排加载、不重排加法。
-      **位级回归**：`tiled_batched_matches_per_token_loop_bits` 的 F32 分支在
-      aarch64 上真的走到了新 kernel（把 kernel 的输出加 `1e-7` 就会让该测试
-      失败），逐位一致；另有
-      `ops::kernel::f32::neon::tests::neon_tiled_matches_per_token_loop_bits`
-      （跨 32-row / 32-token / 4-token 分组边界与 4 路尾巴）与
-      `neon_tiled_writes_only_its_row_range`（行分区契约）。CI 的 aarch64
-      作业（QEMU）也加上了 `ops::kernel::f32::neon` 这一组测试。
-      **吞吐**：本机（20 核 aarch64，release-fast）kernel microbenchmark
-      （32 token × 2048 × 2048，10 次中位数）：逐 token 0.0660 s、tiled
-      0.0179 s，**3.69×**（BF16 NEON 在 M3 Max 上是 3.48×）。
-      复现：`cargo test --lib ops::kernel::f32::neon::microbench -- --ignored
-      --nocapture`。
-      **注意**：带 `vulkan` feature 构建时，`Weight::from_quantized` 会把
-      F32/BF16/F16 的 kernel 包进 `VulkanKernel`，而该包装**没有转发**
-      `supports_token_tiled_batching` / `forward_batched_rows`（走 trait 默认的
-      `false`），所以 token-tiled 路径在 vulkan 构建里是**关闭**的——上面的
-      回归与吞吐数字都来自默认（无 vulkan）构建。这条包装要不要转发，等
-      GPU 与 CPU 路径的取舍定下来再改。
-      **仍待做**：评估 Q4_0 NEON kernel（`q4_0/neon.rs`，逐 block 标量点积 +
-      逐行累加、无行分块）是否按 TODO-001 的 x86 重写思路同步改造。
-- [x] **AVX2 的 `exp_approx` clamp 与 shader 的 ±80、与上游的无 clamp 结构三者不一致** —
-      2026-12-05 在 x86 上实测定案：**选项 ③，不改内核**。
-      三方原本就是三种结构：x86 CPU 路径用 clamp（`src/ops/math/exp.rs` 的 `FAST_EXP_CLAMP`，
-      现为 ±88.0），ARM NEON 路径用的是上游 llama.cpp 的结构（`|n| > 126` 走慢路径，
-      **没有 clamp**），Vulkan shader 的 SiLU 路径 mode 0 用 ±80（补偿算法需要 `1/den` 保持
-      正规数，见 [TODO-020](#todo-020-vulkan-silu-的-f32-次正规数缺陷---已修复但饱和边界不可回退)；
-      该路径的 mode 1 就是上面的 NEON 结构、mode 2 是精确 `exp`，不足一个整向量的 lane 一律走
-      mode 2。shader 侧另一个函数 `exp_accurate` 是 softmax / attention 路径用的高精度 exp，
-      不在这套比较里）。
-      实测的饱和边界（x86 与核显两列是本机 AVX2 / Intel iGPU 实测；NEON 一列是 aarch64 上的
-      既有记录，本次没有重测）：
-
-      | | x86 `exp_approx_avx2` | ARM NEON | Vulkan shader |
-      |---|---|---|---|
-      | 入参 | clamp ±88 | 不 clamp | clamp ±80 |
-      | 88.0 及以上的任何入参 | 一律 `1.6516363e38` | 跟随 `exp` 到最后一个有限 f32 | `5.5406225e34`（80.0 起） |
-      | `exp(88.2)`，真值 2.017e38 | `1.6516363e38` | 接近真值 | `5.5406225e34` |
-      | −87.68312 及以下 | 一律 `0` | 跟随 `exp` 到 −103.97 | `1.8048513e-35`（−80.0 起） |
-
-      **为什么 clamp 可以不动**：`exp_approx_avx2` 只有四个调用点、三个函数。
-      `softmax` 先减行最大值，入参恒 ≤ 0；`tanh` 先 clamp 到 ±10 再乘 2，入参恒在 ±20 内；
-      `silu` / `silu_mul` 的入参是 `−x`，无界，但只在 `x < −88` 处碰到 clamp，结果从 `-0`
-      （或离 `-0` 不超过 3.3e-37 的值）变成 `x · 6.0546e-39`（`x = −100` 时 6.05e-37，
-      `x = −1e30` 时 6.05e-9），即门控值自身的 2^-127——这是 x86 clamp 全部的可见代价。
-      另：x86 的下限 −88 实际碰不到，内核在
-      −87.68312 就把 scale flush 成 0 了；NaN 入参在 x86 上会被 clamp 成 `exp(88)`；
-      不足 8 个的尾部 lane 走精确 `exp`，所以同一次调用里 `exp(89)` 在向量 lane 是 `1.65e38`、
-      在尾部 lane 是 `inf`。
-      原条目说的「x = 88.2 时 31% 偏差」对应的是最后一个可表示点 88.376（真值 2.406e38）；
-      88.2 处的真值是 2.017e38，偏差 18%。
-      **不选 ①② 的理由**：② 把 x86 也收到 ±80，大概率能让 x86 在 `gate < −80` 也与 shader
-      逐位一致（`|gate| < 80` 时本来就一致：核显与 Lavapipe 上各 32 个 lane 与 x86 内核逐位
-      相同），但代价是 (−88, −80) 里 x86 SiLU lane 的相对误差从 −81 处的约 2 倍涨到 −88 处的
-      约 3000 倍；而它换来的「一致」只发生在双方结果都不超过 `|x| · 1.8e-35` 的区间。
-      ① 镜像 NEON 慢路径，只是把那些 `x · 6e-39` 的 lane 变成标量尾部 lane 已经给出的 `-0`。
-      两种差异在模型里都看不见，所以内核不动。
-      **顺带查出、已修的两件事**：
-      ① 原守卫 `avx2_exp_stays_finite_above_the_clamp` 在 x86 上是红的（本次在未改动的代码上
-      观察到）：它的 12 个参数里后 4 个落在标量尾部、走精确 `exp`，`exp(100) = inf` 触发
-      它自己的断言。这个模块只在 x86_64 编译，CI 的过滤串又没跑到它（下一条），所以一直
-      没被发现。列表补到 16 个后转绿。
-      ② CI 在 x86 上只跑 `ops::math::exp::tests::`，匹配不到 `avx2_tests` 和 `clamp_tests`，
-      所以原条目里「`FAST_EXP_CLAMP * log2(e) <= 127` 这个不变式由
-      `fast_exp_clamp_keeps_the_exponent_inside_the_f32_exponent_field` 守住」这句，在 CI 里
-      原本是空的。过滤串已放宽到 `ops::math::exp::`。
-      **新增的守卫**（都在 `src/ops/math/exp.rs`，除非另注）：
-      `the_fast_exp_has_no_caller_beyond_the_audited_ones` 扫源码树，出现第五个调用点、
-      或有人在模块外调用 `exp_approx_inplace` 就失败；
-      `softmax_never_hands_the_fast_exp_a_positive_argument`、
-      `tanh_stays_exact_at_inputs_far_past_the_clamp`、
-      `silu_reaches_the_clamp_only_where_the_result_is_negligible` 钉住三个调用点的入参范围；
-      `avx2_exp_saturates_at_the_clamp_for_everything_above_it`、
-      `avx2_exp_flushes_to_zero_before_the_lower_clamp_is_reached`、
-      `avx2_tail_lanes_take_the_exact_exponential` 钉住 x86 一列的数值；
-      `vulkan::ops::tests::silu_approximate_saturates_at_exp_of_80_on_the_device`（需设备，
-      CI 在 Lavapipe 上跑）钉住 shader 一列。
-      三方边界的表以 `src/ops/math/exp.rs` 的模块文档为准；`silu_exp.glsl` 里
-      「CPU SiLU 不 clamp」的 PARITY NOTE 已更正为 x86 / aarch64 两条路径。
-      **没有验证的**：NEON 一列没有重测，新增的三个调用点范围测试在 aarch64 上也没有跑过
-      （本机是 x86，没有模拟器）——它们只调用公开算子，按代码推断在 NEON 上同样成立。
-      在 aarch64 机器上跑 `cargo test --lib ops::math::exp::` 即可补上。
-- [x] **两份 F16 shader 改动缺 aarch64 / 真实权重验证（Timestral F16 路径 + NEON 回退）** —
-      合并 `e0d01a7` 的解算对 `shaders/glsl/f16_matmul_tiled.comp` 加了
-      `transposed = (group_count != CONV_GROUP) && (q8_stride == 2)` 分派（同时保住
-      Timestral 的转置权重与 Z-Image conv / 行主序 F16 的行主序权重），并把
-      `f16_matmul.comp` 的 NEON「连续 64 元素块」加载**回退**成 stride-16。
-      两条路径都已实测（2026-12-03，aarch64 主机 + NVIDIA GB10，驱动 580.173.02）：
-      - **Timestral F16（真权重 + 官方 oracle）**：`models/Timestral-209M-f16.gguf`
-        走 `--compute vulkan`，`src/vulkan/timestral.rs:226` 的
-        `record_transposed_float_matmul_rows`（F16 置 `q8_stride=2`）确实命中转置分支。
-        `tools/oracle/timestral/parity.py`（oracle = 上游 `a534bdbd`，PyTorch 2.15）
-        10 个用例 × Vulkan/SIMD，两个后端各 **3,394 个检查点**全部通过 F16 容差带
-        （atol `4e-2` / rtol `1e-1` / rms_rtol `6e-2`），每个 Transformer 块实际记录
-        **252 个投影/Timestral dispatch**（CPU 回退不算通过）。最差最终 NRMSE
-        `7.04e-3`（多变量用例），同一用例 CPU（SIMD）`4.80e-3`——同量级，差异来自
-        F16 权重本身而非 GPU/CPU 分歧。证据：[gpu_f16_verification.json](../../tools/oracle/timestral/gpu_f16_verification.json)。
-        **附带结论**：此前"F16 没有设备 kernel"的说法不成立——F16 权重以半精度转置
-        上传、`f16_matmul_tiled.comp` 的转置分支读它，仓库里 `gpu_supports()` 对 F16
-        的拒绝与 harness 的 `NO_DEVICE_KERNEL` 一并改掉。
-      - **`f16_matmul.comp` 的 NEON 回退（模式 2）**：仓库里已有逐位对拍的设备测试
-        `vulkan::ops::tests::vulkan_f16_neon_prepared_matches_cpu_bits`（aarch64 专用、
-        `#[ignore]` 需要设备），它把 GPU 的 F16 prepared matmul 与 CPU 的
-        `dot_f16_f16_bytes` 逐位比对；本机（aarch64 + fhm，`attention_dot_mode()`
-        选模式 2）**逐位通过**（`max_abs=0.000e0 max_rel=0.000e0`），即 stride-16
-        加载回退后的行为与 CPU 的 NEON 累加顺序一致。复现：
-        `cargo test --features vulkan --lib vulkan_f16_neon_prepared_matches_cpu_bits -- --ignored --nocapture`。
-      - **CI（选项①）**：aarch64 作业新增 `cargo check --features vulkan --target
-        aarch64-unknown-linux-gnu --lib`——设备路径的 aarch64 分支（`attention_dot_mode()`
-        的模式 2/4 选择）此前从未在 CI 编译过。顺带修好该作业的第一步：交叉工具链原本
-        装在**下一步**，而 `reqwest -> rustls -> ring` 的 build script 要为目标编译
-        C/汇编 → `cargo check --target` 以 101 退出 → QEMU 那步从来没跑过，aarch64
-        kernel 在 CI 上零覆盖。
-      - **选项③已过期**：转置分派来自 #189、conv 修复来自 #198，两者都已在 main；
-        缺的只是验证，本次补齐。
-      已实证的部分保持不变：conv 侧 main 偏差 **9.01** → 本分支 **~1e-6**
-      （`RUST_GPU_MIN_OUTPUTS=0` 下 `vulkan_vae_convolution_matches_cpu_across_tiles` 通过）；
-      行主序 F16 tiled 由 `batched_linear_device_f16_tiled_preserves_storage_layouts` 覆盖。
-      **未覆盖**：CI 的 QEMU 步骤至今没有真正执行过（本次修好顺序后它才第一次会跑），
-      IQ NEON 的两个 QEMU 过滤器与新增的 F32 NEON 过滤器是否在模拟器下通过仍待观察；
-      QEMU 下没有 Vulkan 设备，模式 2 的逐位测试无法进 CI。
-- [x] **parity-trace 路径在 GPU 上自死锁（`RMI_PARITY_TRACE` 一开就永久挂起）** —
-      2026-12-05 结案：**按推荐项 ② 改了结构，并把挂起变成明确报错**。
-      **先更正前提**：这条写于 2026-11-09、复核于 11-21，而 11-28 的 `cc484bad`
-      （SenseNova Loop 9B 那次）已经给每个 trace 点加了「先 `submit_and_wait()` 释放
-      guard」的绕行，所以**症状当时已经不复现**——现在挂不起来靠的是逐点约定，不是
-      结构。约定就是脆弱：新增 trace 点忘了释放就死锁，而且每个 trace 点强制一次
-      submit+fence，把 chunk 边界打断。
-      **根因（复核无误）**：`TokenCommands` 持有 `context.mutex` 的 guard；`flush()` 保留
-      guard，而 `Qwen3Ops::read_f32_into()` 在有 staging buffer 时会
-      `TokenCommands::begin()` 再抢同一把 **`std::sync::Mutex`（不可重入）** → 同线程
-      自死锁。**只在独显上触发**：staging buffer 只在 `is_discrete()` 时存在
-      （`allocate_operator_arena`），统一内存的核显走映射内存的旁路，不碰这把锁。
-      这解释了为什么证据都在 L20 上。
-      **改法**（即原条目的推荐项 ②，形态照办）：读回做成 `TokenCommands` 自身的方法
-      `read_f32_region` / `read_f32_region_staged`——把 `record_buffer_copy` 记进**当前**
-      命令缓冲，复用 `flush()` 的 submit+wait+重开语义，guard 全程持有，读回只是多一个
-      chunk 边界。`qwen35.rs` / `timestral.rs` / `dory.rs` 三处 trace 路径都改成走它，
-      「释放 → 读 → 重拿」那套绕行删掉。**不是**平行的自由函数：只有一份实现，
-      差别只在于谁持有 guard。
-      **顺带加了安全网**：`TokenCommands::begin` 现在数本线程持有的 guard，同线程再开
-      一个命令缓冲**直接报错**（「would wait on the submission lock that thread already
-      holds」）而不是等下去——这把「静默挂起」变成可诊断的失败，也让将来误用不会挂死
-      CI。
-      **守卫**（设备测试，CI 在 Lavapipe 上跑）：
-      `a_host_read_works_while_the_submission_guard_is_held`（自己造 staging buffer，
-      所以映射内存的设备也走 staged 那条路径——原来会死锁的就是它）；
-      `a_second_command_buffer_on_one_thread_is_refused`（安全网本身）。
-      **变异验证**：把 staged 读回改回「自己开命令缓冲」，测试立刻失败并给出上面那句
-      错误，而不是挂起。
-      **③ 顺手一行也做了**：`parity_trace` 的 `var_os().is_some()` 改成 `var()` + 非空
-      判断（空字符串过去也算启用，trace 文件名由这个路径拼出来）。
-      **仍然没做**：端到端的 sensenova Loop 9B parity 对拍需要那套权重，本机没有；
-      下一条（GPU 与 CPU 的 greedy 输出不一致）依旧等权重。
-      **影响面**：所有 `qwen35` / sensenova GPU 会话的 parity 比对——工具本身现在可用。
 - [ ] **sensenova GPU 与 CPU 的 greedy 输出不一致** — 2026-11-09，SenseNova Loop 9B Q4_0
       （同一批 oracle fixture）：case0 GPU `[9419,0,2500,628,353,1438,488,3242]` vs CPU
       `[9419,0,2500,513,488,3604,3242,30]`；case1 一致 `[109430]`；case2 GPU `40` vs CPU `34`。
       GPU 侧激活走 Q8_0 int8，误差经 mHC 路由放大后 argmax 翻转。**需要 parity trace 逐层
-      定位，但当前被上一条死锁阻塞**；先修死锁，再复跑逐层比对。
+      定位**；parity-trace 死锁已修（#305），可以复跑逐层比对。
 - [ ] **F32 权重的字节序防线要从运行时 cfg 变成编译期分支** — `src/ops/kernel/f32/mod.rs` 的
       `from_le_bytes` 用 `cfg!(target_endian = "little")` 决定是否把 GGUF 字节重解释成 `&[f32]`；
       而 `bytemuck::try_cast_slice` **只校验长度和对齐、不看字节序**，所以那个 `cfg!` 是**唯一**的
@@ -529,15 +337,6 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       （`app::init_rayon_global_pool` 已按 `--threads N` 对齐，语义等价），
       transformer 图本身则由 `src/models/timestral/ops.rs` 的 op 列表统一描述，
       CPU / Vulkan 两个执行器消费同一份列表。
-- [x] **`src/models/diffusion/auk/mod.rs` 的单测泄漏 `RMI_PARITY_TRACE=1`** —
-      2026-12-05 结案。**原描述有一处不准**：那个测试**有** `remove_var`（在
-      `linear_into(...).unwrap()` 之后），只是那条路径不 panic 时才走到。真正的问题是
-      **trace 路径本身**：`set_var("RMI_PARITY_TRACE", "1")` 把路径设成相对名 "1"，
-      而 `parity_trace::full_f32` 用 `format!("{trace}.{name}.f32")` 拼文件名 →
-      `1.timestral.*.f32` 落在**当前工作目录**（仓库根目录），与有没有 remove 无关。
-      修法：trace 路径改用 `std::env::temp_dir()` 下的绝对路径（仓库里
-      `parity_trace` 自己的测试就是这个写法），测试结束删掉该文件。
-      附带：同批把 `parity_trace` 的空字符串判定改成「空即关闭」，见上一条。
 - [ ] **Q8_0 与 Q8_K 量化路径按需量化（消除冗余计算，保留两份 buffer）** — dispatch 按 layer 权重格式，省一次量化 pass
 - [ ] **Qwen3.5：借用权重与 FFN gate/up 输入量化复用的取舍** — 中期重构，不阻塞局部 FFN 优化
 - [ ] **删掉三个纯转发的无参 `new()`** — `CollectSink`（`src/ops/generation_runtime.rs:158`）、
@@ -557,18 +356,6 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       反向教训见 `docs/develop/OPTIMIZATION.md:215` 记的 `KvFormat::default() = F32`
       （与 CLI 实际想要的 F16 相反）：**`Default` 的零值不成立时才真该用 `new()`**
       或干脆不给 `Default`。
-
-- [x] **K-quant 的 CPU 侧 parity 模拟只覆盖 tiled shader，默认 row 与 cooperative 两条路径没有对照** —
-      2026-12-05 完成。两层，互补。`src/vulkan/kquant_parity.rs` 转写全部六份 K-quant
-      shader（Q4_K/Q5_K × {row, cooperative, tiled}），每份都与 `kquant_i32_first.rs` 的规范
-      顺序逐位对拍，并且每份的 F32 语句序列都与 shader 源码绑定——改一条语句测试就红，
-      它管的是**舍入顺序**。新的设备测试 `k_quant_gpu_matches_cpu_bitwise_on_synthetic_weights`
-      让真 shader 跑合成权重，CI 的 `vulkan` job 在 Lavapipe 上跑它两遍（默认、tiled）——
-      它管的是绑定看不见的**整数部分**（取错 nibble、用错 scale、`qh` 的位、尾块寻址）。
-      在 shader 里注入整数错误试过：绑定全绿，设备测试变红。注意 Lavapipe 把 `fma` 编成
-      先乘后加，所以那里 Q5_K 只验到容差，Q4_K 逐位。原条目里「× {NEON 模式, 可移植模式}」
-      一维已过时（规范顺序统一后 shader 不分模式）。
-      详见 [TODO-082](#todo-082-k-quant-的-cpu-侧-parity-模拟只覆盖-tiled-shader默认-row-与-cooperative-两条路径没有对照---已完成2026-12-05)。
 
 ### K-quant multi-row tile（vec_dot_q4k_q8k_avx2 / vec_dot_q6k_q8k_avx2）
 
@@ -603,29 +390,6 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       方向：让 `QuantizedTensor::F32` 也借用字节切片（共享算子改动），或在 Vela3 侧
       加载期转一次并复用。详见
       [TODO-065](#todo-065-vela3-的-f32-权重路径每次投影都整份拷贝)。
-- [x] **`silu_ggml` 在 x86 上根本没做 SiLU（`exp_ggml_scalar` 的 `mul_add` 参数顺序反了）** —
-      2026-12-05 修。`exp_ggml_scalar` 把 ACLE 的 `fma(a, b, c)`（= `a + b*c`）直接照抄成
-      了 Rust 的 `a.mul_add(b, c)`（= `a*b + c`），**6 处全反**：
-      `R.mul_add(x, LOG2E)` 算的是 `R*x + log2(e)` 而不是 `x*log2(e) + R`，指数直接冲进
-      溢出分支、`exp` 返回 0，于是 `silu(x) = x/(1+0) = x`——**激活被整个跳过**；多项式
-      的 4 项（`t1..t4`）和溢出分支的 `s2` 是同一个错误。
-      **影响面**：`silu_ggml` / `silu_ggml_inplace` 的生产调用点只有 Nemotron-H 的 CPU
-      路径（`src/models/nemotron_h/trunk/forward.rs:876,1043`），所以 **x86 上的
-      Nemotron-H CPU 推理从 #205（2026-10）起一直在跑没有 SiLU 的前向**。aarch64 走
-      `silu_ggml_inplace_neon`，不受影响。
-      **为什么一直没被发现**：`silu_ggml` 没有任何单测（`silu_inplace` 有，但那是另一个
-      函数），唯一会暴露它的 `vulkan::nemotron_h::tests::ssm_*_matches_cpu_bits` 又被
-      AVX-512 的 SIGILL 挡在套件之外、从没跑过（见下一条）。
-      **怎么发现的**：修完 AVX-512 gate 后这三条第一次执行，GPU 与 CPU 差 23%；探针打出
-      `silu_ggml(1.1819) == 1.1819`，再用精确 FMA 模拟确认 CPU 侧偏离了它自己的算法。
-      **修法与守卫**：6 处 `mul_add` 换回正确顺序；新增单测
-      `silu_ggml_applies_the_activation_on_both_sides_of_the_overflow_boundary`
-      （变异验证：把 `z` 那一行改回错误写法，单测立刻在 `x = -88` 失败）。
-      修完后三条 SSM 测试的 GPU/CPU 差异从 23% / 18% 降到 1–3 ulp。
-      **端到端验证**（本机 `models/NVIDIA-Nemotron-3-Nano-4B-GGUF/…-Q4_0.gguf`，
-      同一 prompt、greedy、8 token、`--compute cpu`）：修复前输出
-      `luel seh platforms Lorraine™.`，修复后 `The capital of France is Paris. (`——
-      这个 bug 不是只存在于测试里，它一直在破坏真实的 CPU 推理输出。
 - [ ] **x86 上跑全量 lib 测试套件还有 13 个失败（origin/main 上同样失败）** —
       2026-12-05 实测。`cargo test --locked --features vulkan --lib`（不加任何过滤）在
       **origin/main 上同样**失败——把改动 stash 掉在 main 上跑，清单逐个相同，所以与
@@ -737,13 +501,6 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       文档里保留差异说明（当前做法）；③ 向上游/GGUF 转换作者反馈。
       证据：[oracle 记录](../../tools/oracle/zdt/README.md)。
 
-- [x] **K-quant 的整数水平求和还是写回内存再读，可以换成 shuffle 链** — 2026-12-05 结案，
-      **无需改代码**。那两处 store + reload 在机器码里本来就是寄存器内的 shuffle 链，
-      没有内存往返可省。手写链试过：结果逐位相同，但在 `release-fast` 与 `release` 的
-      LTO 设置下都没有收益（旧代码已经是打包形式），所以没有保留；只修正了 helper 上
-      「shuffle 链更快」的注释。
-      详见 [TODO-083](#todo-083-k-quant-的整数水平求和还是写回内存再读可以换成-shuffle-链---已结案2026-12-05)。
-
 ---
 
 ## Detailed TODOs (merged from legacy docs/TODO.md)
@@ -778,121 +535,6 @@ AVX2+F16C SIMD 版本原型写过又回退了，注释详细记录在函数体�
 #### 关联文件
 
 - `src/models/gemma4/trunk/forward.rs:858` — 当前 scalar + 详细 doc-comment
-
----
-
-### TODO-003: 统一 5 个 `load_weight` / `load_weight_any` 到单一 `core::load_weight_any` — ✅ 已完成（2026-11-22）
-
-**做完了**：五个 loader 全部改为调用 `core::tensor::load_weight_any`，各模型的
-**公开签名不变**（调用方一处没动）。
-
-#### 当时的五份实现
-
-| 实现 | 签名 | 接受类型 | dims 校验 | 错误返回 |
-|---|---|---|---|---|
-| `dots/weights.rs::load_weight` | `(source, name, dims)` | F32/F16/BF16/Q8_0 | 严格 | `Result<_, String>` |
-| `qwen35/trunk/weights.rs::load_weight` | `(source, name)` | 8 种 | 不校 | `Option<Weight>` |
-| `qwen35/trunk/weights.rs::load_weight_f32` | `(source, name) → Vec<f32>` | F32/F16/BF16 | n_elements | `Option<Vec<f32>>` |
-| `gemma4/trunk/weights.rs::load_weight` | `(source, name, dims, ggml_type)` | 单一类型 | 严格 dims+type | `Result<_, String>` |
-| `gemma4/trunk/weights.rs::load_weight_any` | `(source, name, dims, &[GGMLType])` | 白名单 | 严格 dims+白名单 | `Result<_, String>` |
-
-`qwen3` 干脆没有 `load_weight` —— 直接展开
-`Weight::from_quantized(QuantizedTensor::from_bytes(...))`，天然支持全部 20+ 类型。
-
-#### 现在的形态
-
-`core::tensor::load_weight_any(source, name, n_in, n_out, allowed)` —— 一个入口负责
-**格式来自头部**、**白名单**、**字节长度校验**、**F32 零拷贝**、**矩阵形状写回**；
-`allowed = None` 表示「`QuantizedTensor` 能装的都收」。五个 loader 变成薄包装：
-形状怎么拆、dims 怎么校、各自的特殊情况，都留在模型侧。
-
-**签名和条目里提议的不一样，是有原因的**：条目设想的是
-`(source, name, dims: &[u64], allowed)`，即由 core 统一拆 dims。实际做不到 ——
-仓库里**两套 dims 约定都是对的**：
-
-- **GGUF 自己的**：第一个维度是行长度（块量化的块轴就在这里），其余维度的乘积是行数。
-  qwen35 / gemma4 用这套。
-- **dots 声码器的**：**除了最后一个维度，其余全是输入宽度**。它的卷积权重按
-  `[kernel, in_ch, out_ch]` 存（`[5, 128, 1536]` → 一个 640×1536 的矩阵），按 GGUF
-  那套拆会得到 n_in=5、n_out=128×1536 ✗。
-
-强行统一成一套，就是把 dots 的卷积权重悄悄reshape错。所以**形状由调用方给出**
-（`n_in` / `n_out` 两个数），core 只管「把这份字节变成一个 Weight」。真正被统一的
-是那份**到处复制的核心**：格式判定、字节长度算术、F32 的零拷贝路径、以及
-「F32 变体不携带矩阵形状」导致的那次 `n_in`/`n_out` 补写。
-
-#### 顺带修好的三件事
-
-1. **F32 权重不再整份拷贝**。原来的 F32 路径走
-   `QuantizedTensor::from_bytes` → `collect()` 成一份 `Vec<f32>`（而且丢掉矩阵形状，
-   所以每个 loader 都要补写 `n_in`/`n_out`）。统一入口对 F32 走
-   `Weight::from_f32_bytes`，**借字节、不拷贝、形状还在**。这与 roadmap 里
-   「F32 内核改成永远借字节」那条同向。
-2. **qwen35 的 norm / bias 读取不再把短向量补零**。原来的 `load_weight_f32` 在数据
-   不足时**默默补 0.0**（一个坏文件被当成好文件）。现在走
-   `core::tensor::optional_f32_values`：长度不符就是一条 WARNING。
-3. **`qwen35::trunk::util` 里的 `f16_at` / `f16_bits_to_f32` 变成死代码**（只有旧的
-   `load_weight_f32` 用），随本次改动删除。
-
-#### 两处行为变化（不是修复，是口径变了）
-
-1. **qwen35 的 `n_out` 从 `dims[1]` 变成 `dims[1..]` 的乘积**。二维张量完全一样；
-   三维及以上的**矩阵**张量形状会变。旧口径把三维张量读成 `dims[0] × dims[1]`，
-   **丢掉了剩下的行** —— 那是错的，不是另一种约定，所以统一入口按 GGUF 的口径
-   （第一维是行长，其余维度的乘积是行数）读。
-   现在的 qwen35 家族没有受影响的张量：本仓库所有 `arch=qwen35` 的模型
-   （OvisOCR3 / Intern-Decision-0.8B / LensVLM-9B / MiniCPM-V-4.7-1B /
-   ZDTaichu5.0-9B）矩阵都是二维的；`arch=qwen35moe`（Occamy-1.0 /
-   MiniCPM-V-4.7-35B-A3B）确实有三维张量，但那是 MoE 专家权重，走的是另一个函数
-   `load_moe_weights`（读原始字节，不经过 `load_weight`）。
-2. **qwen35 新增了字节长度校验**。旧的 `load_weight` 不看载荷长度，一个截断或
-   格式不符的 GGUF 张量以前能加载（然后在内核里读越界），现在被拒（WARNING +
-   `None`）。这是修复，但确实改变了「哪些文件能加载」。
-
-#### 保留在模型侧的东西（各自有理由）
-
-- **qwen35 的 BF16 激活契约**：qwen35 要 llama.cpp 的 BF16 输入与累加契约
-  （`BF16Kernel::with_bf16_input`），默认 kernel 不是 —— 统一入口不碰它，qwen35
-  在拿到 Weight 之后自己换 kernel。
-- **qwen35 的 I32 分支**：仿射张量不是矩阵，走 `load_affine` 自己的布局。
-- **gemma4 的 `'static` 生命周期**：它的 model 持有 source 的 Arc，所以权重是
-  `'static` 的；统一入口返回借用生命周期的 Weight，gemma4 在包装层做原来那个
-  transmute（ SAFETY 注释照旧）。
-- **各模型的 dims 校验严格度**：dots 允许 Q8_0 的行被摊平（`[.., n_in, n_out]`），
-  gemma4 要求 dims 完全一致，qwen35 不校 —— 这些差异是模型自己的契约。
-
-#### 验证
-
-- **core 单测**（8 条，`cargo test --locked --lib core::tensor::tests::` 在 CI 里跑）：
-  `load_weight_any` 按声明格式解码（BF16 不会被当 F16）、**F32 权重确实借的是
-  原始字节**（指针相等）、白名单外的格式被拒、字节长度不符被拒、块对齐的行被拒、
-  **没有内核的格式被拒而不是 panic**（I8/I16/I32/I64/F64/Q8_1/Q8K）、
-  **`QuantizedTensor::supports` 与内核构造器的可接受集合逐条一致**（防止两个
-  列表脱节后又走回 panic）。
-- **差分测试** `tests/todo003_loader_diff.rs` 分两层：
-  - **合成层**（不需要任何权重，**CI 里跑**）：五个 loader 各自的旧实现被逐行
-    抄在测试文件里（抄自 `fd6f1b7d`），在一个测试自己造的 `TensorSource` 上
-    逐张量对比 —— 格式、形状、内核看到的字节、算出来的数。覆盖 qwen35 的九种
-    格式、dots 的 `[.., n_in, n_out]` 形状约定、gemma4 的单类型与白名单两个入口、
-    以及 norm/bias 的 F32/F16/BF16 读取。F16 解码器换了实现，所以**全部 65536 个
-    F16 位型逐个比过**（真实数字 0 差异，只有 NaN 载荷不同）。
-  - **真实权重层**（`#[ignore]`，用 `--ignored` 跑）：`OvisOCR3.Q8_0.gguf` 与
-    `OvisOCR3-BF16.gguf`（qwen35 家族，**187 个矩阵张量 / 187 次 matmul**）、
-    `dots-tts-base`（**946 个矩阵张量 / 925 次 matmul**，含 631 个三维与 12 个
-    四维张量）、`gemma-4-12b-it-Q8_0.gguf`（**329 个矩阵张量 / 273 次 matmul**）。
-    三档都是**逐字节相同**。
-- **真实模型**：`OvisOCR3.Q8_0.gguf`（qwen35 家族，Q8_0）与
-  `OvisOCR3-BF16.gguf`（BF16）各跑一次贪心生成，**输出与改动前逐字相同**
-  （"The ocean is a vast and mysterious place that holds the secrets of the
-  world."）—— 覆盖了 qwen35 loader 的 Q8_0 与 BF16 两条路径。
-- `cargo test --profile release-fast --lib` 失败集合与改动前逐条相同（本机预存失败
-  39 条），新增测试全过。
-
-**关联**：`src/core/tensor.rs`（`load_weight_any`）、
-`src/ops/kernel/quantized_tensor.rs`（`QuantizedTensor::supports`）、
-`src/models/dots/weights.rs`、`src/models/qwen35/trunk/weights.rs`、
-`src/models/gemma4/trunk/weights.rs`、`src/models/qwen35/trunk/util.rs`、
-`tests/todo003_loader_diff.rs`。
 
 ---
 
@@ -1474,8 +1116,7 @@ tiled kernel 于 2026-12-03 补齐（2D blocking + 4-token 权重复用），本
   （QKV 从 1 次变 3 次）。需要权衡 dispatch 开销与流量节省，NR=4 时预计净收益为正。
 - Q8_0 路径（`q8_0::dispatch`）已经按 NRC4 一次算 4 个**输出行**，思路相同；
   缺的是复用同一权重的**多个输入行**，两者是正交的分块维度。
-- 与 [TODO-018](#todo-018-server-的两池超售visionaudio-仍走-rayron) 第 3 条
-  （vision 迁到 ComputePool）相关但**不同**：那条解决线程池归属，这条解决权重流量。
+- 与 vision 迁到 ComputePool 的工作相关但**不同**：那条解决线程池归属，这条解决权重流量。
   建议先做这条——它不依赖线程池迁移。
 - AuK 那边已记了同类问题（"Per-token matmul batching（`linear_into` 一调一次 token，
   瓶颈）"），两条应共用同一个 kernel 侧分块实现。
@@ -1790,197 +1431,6 @@ rough scope: ~400-500 LOC（取决于要不要 KV cache / generation），
 
 ---
 
-### TODO-020: Vulkan SiLU 的 f32 次正规数缺陷 — ✅ 已修复，但饱和边界不可回退
-
-#### 现象
-
-`record_silu_mul` 一旦被写进同一 command buffer 的 dispatch 链（Z-Image DiT 的 FFN
-合批），整幅渲染产出全 `-inf`：
-
-```
-Inference error: Non-finite Z-Image predicted flow: len=65536, nan=65536, -inf=65536
-```
-
-而同样的算子在**分开提交**时完全正确。历史上这个失败被归因为「descriptor set 与
-pipeline 布局在跨 dispatch 复用时的状态」，并标注「根因未定位」——**那个归因是错的**。
-
-#### 根因
-
-`shaders/glsl/silu_mul.comp` 的 `exp_approx` 把 exp 输入 clamp 在 `±88.376`
-（exp 的溢出点）。但 silu 的补偿算法需要 `1/denominator` 落在 f32 **正规数**范围：
-
-```glsl
-den = 1 + exp(-gate);
-act = gate / den;
-res = fma(-den, act, gate);     // 灾难性抵消，res 是残差
-act = fma(res, 1/den, act);     // 用 1/den 修正
-```
-
-| clamp | `den` | `1/den` | 状态 |
-|---|---|---|---|
-| 88.376 | 2.406e38 | **4.157e-39** | **低于正规数下限 1.175e-38** → 修正项退化 |
-| 80 | 5.541e34 | 1.805e-35 | 正规数 → 精确 |
-
-`gate ≤ -88` 时修正项产生 NaN。Z-Image FFN 的 gate 实测 amax 到 962、
-min 到 -197，所以必然踩中。
-
-**为什么藏了这么久**：自检 `check_operator_chain` 用 `N_FF = 96` 覆盖这个 shader，
-而真实 FFN 是 `3840 × 9728 = 37 324 800`——**38.9 万倍**，且小 fixture 的输入从未
-接近边界。**这个算子在生产规模下从未被验证过**，任何模型在 GPU 上调用它都会中招
-（`record_silu_mul` 是共享算子，不只 Z-Image 用）。
-
-#### 修复
-
-clamp 从 `±88.376` 改为 `±80`，让 `1/den` 保持正规数。新增
-`silu_ffn_scale_probe`（`src/vulkan/ops.rs`）用 FFN 真实规模跑，断言零非有限，
-并挂进 `run_qwen3_operator_check` 作为常规门禁。
-
-修复前 `16 009 509 / 37 324 800` 非有限（43% 损坏），修复后为 0。
-
-```bash
-SILU_ONLY=1 ./target/release/examples/vk_ops_check   # 只跑这一项
-```
-
-#### ⚠️ 风险 1：与 CPU SiLU 不再逐位一致（已发生）
-
-分两个区间，不是统一说法：
-
-| 区间 | CPU | GPU（clamp=80）| 一致性 |
-|---|---|---|---|
-| `\|gate\| < 80`（绝大多数激活）| `x/(1+exp(-x))` | 同式，无 clamp | **逐位一致**，相对差 0 |
-| `gate ≤ -88`（极少数）| `1+exp(103)` 溢出 f32 → `x/inf` = **-0** | 饱和在 `exp(80)` → **≈ -1.9e-33** | **绝对差 ~1e-33，相对差不成立** |
-
-**CPU 在这个区间自己也是错的**（数学上 `silu(gate) → 0`，`-0` 是"意外对"），两边只是以
-不同方式失效。1e-33 在 f32 里是噪声底，不会污染下游 matmul，但**任何拿 GPU 与 CPU
-比对这个区间的测试必须用绝对容差**，用相对容差会误报。
-
-> **2026-12-05 更正**：上表「CPU」一列写的是 aarch64（NEON）和各平台标量尾部 lane 的行为。
-> x86 的 AVX2 向量 lane 把 exp clamp 在 ±88，`gate ≤ -88` 时落在 `gate · 6.05e-39`
-> （`gate = -103` 时约 `-6.2e-37`），不是 `-0`。第一行在 x86 上也成立：Intel iGPU 与
-> Lavapipe 上各 32 个 `|gate| < 80` 的 lane 与 x86 内核逐位相同。三方的饱和边界见顶部清单的
-> 「AVX2 的 `exp_approx` clamp 与 shader 的 ±80 …」条目和 `src/ops/math/exp.rs` 的模块文档。
-
-实测代价（全部来自边界区间）：Z-Image 512×512 与 CPU 路径的 PSNR 从
-**33.34 dB 降到 31.52 dB**（mean|Δ| 2.81 → 3.61）。人眼核查差异不可见。
-
-**若要两边数学同解**：对 `gate < -80` 直接返回 0（真值就是 0），`|gate| < 80` 的
-精确路径不动，这样边界区变成逐位的 `-0`。**未做**——当前状态已足够，
-且这是额外改动而非修 bug。
-
-#### ⚠️ 风险 2：clamp 值不可随手调高
-
-看到「88.376 是 exp 溢出点，调回去更精确」是很自然的直觉——**那正是这个 bug**。
-`1/den` 必须是正规数，这是硬约束，不是保守取值。
-
-#### ⚠️ 风险 3：任何模型在 GPU 上用 SiLU 都继承这个饱和
-
-`record_silu_mul` 是共享算子。新增模型或新路径调用它时，**不能假设它与 CPU SiLU
-等价**。代码注释（`silu_mul.comp` 的 PARITY NOTE）已写明。
-
-#### 关联文件
-
-- `shaders/glsl/silu_mul.comp` — `exp_approx` 的 clamp + SATURATION BOUNDARY 注释
-- `src/vulkan/ops.rs` — `silu_ffn_scale_probe`（生产规模门禁）
-- `src/models/diffusion/z_image/dit_gpu.rs` — `record_ffn`（FFN 合批，依赖本修复）
-- `docs/usage/z-image.md` — 「FFN 合批的 `-inf`：已定位」记录排查全过程
-
----
-
-### TODO-025: `dot_f16` 在 aarch64 上用 f16 累加 — ✅ 已改，`ggml-f16-dot-parity` 保留旧行为
-
-新增 Cargo feature `ggml-f16-dot-parity`（默认关闭）：
-
-| | 累加 | 指令 | 吞吐(n=4096) | 相对误差 |
-|---|---|---|---|---|
-| 默认 | **f32** | `FMLAL` | 31 GFLOP/s | **8.5e-08** |
-| `--features ggml-f16-dot-parity` | f16 | `fmla .8h` | **122 GFLOP/s** | 2.3e-03 ~ 3.4e-03 |
-
-**吞吐代价实测约 4 倍**，这台机器的 FP16 单元确实比 f32 宽。所以这不是免费的
-正确性提升，而是一个需要按调用点分别权衡的取舍——feature 就是为此留的：
-校验/参考路径用默认档，吞吐敏感的推理路径可以显式打开旧行为。
-
-（测量用的是逐点测试，n=4096、2 万次迭代；FMLAL 档每 32 元素用 8 次 `.4h`
-装载而非 4 次 `.8h`，装载指令是 2 倍，因此其中一部分差距可能来自装载而非
-FMLAL 本身吞吐。）
-
-#### 「保留 16 精度」不等于「保留 16 位累加」
-
-现状把两件事捆在一起了，但它们可以分开：
-
-- **f16 存储**：模型格式与 ggml 对齐的要求，**任何配置下都不变**，带宽与显存
-  收益完全保留。
-- **f16 累加**：实现细节，**不是对齐要求**。决定性证据是 x86 路径
-  （`_mm256_cvtph_ps` + `_mm256_fmadd_ps`）**从来不**做 f16 累加。同一份 ggml
-  语义，两个架构行为不一致，说明这从来不是「对齐 ggml」，而是各自挑了个实现，
-  再被一个逐位测试冻住。把 `fmla .8h` 当作对齐的代价保留下来，等于主动接受一个
-  和 x86、和 GPU shader 都不一致的数值行为，只因为它先被写下来了。
-
-`FMLAL` 是 Armv8.2 里「f16 乘、f32 累加」的正规指令，与 `fmla .8h` 同属 FEAT_FP16，
-**不引入新的架构要求**。
-
-#### 顺带修好的：自检参考不再依赖 build flag
-
-原先 `cpu_attention_scores` / `cpu_attention_values` / `check_attention_scores_match_cpu_reduction`
-拿 `dot_f16` 当 oracle——也就是拿一个「快速实现」当标准答案。累加器宽度一旦变成
-构建选项，**打开 flag 就会让检查自动变弱**，而且它问的本来就不是「shader 对不对」，
-而是「两个有损实现会不会碰巧对上」。
-
-现在统一改用 `reference_dot_f16`（f64 精确求和）。结果：
-
-| 检查 | 改前 | 改后 |
-|---|---|---|
-| attention_score_reduction | 容差被迫放大到 2e-3（现收回 3e-5）| **max_rel 0.000e0** |
-| attention_scores | 容差 3e-5，实测 6.6e-3 失败 | **max_rel 3.4e-07** |
-| attention_values | — | **max_rel 0.000e0** |
-| quantize_tie_even | 自 621c622 起一直红 | exact=true |
-
-`vk_ops_check` 现在 **exit 0、25 个算子全过**（连跑多次稳定）。
-
-#### 被推翻的 pinned 测试
-
-以下测试原本钉死 ggml 的 f16 累加结果，现改为按 feature 钉两套值，并补上
-**对 f64 参考的精度断言**（只钉 bit 只能证明可复现，证明不了正确）：
-
-- `neon_f16_attention_dot_matches_ggml_four_accumulator_reduction`
-  → 仅在 `ggml-f16-dot-parity` 下编译；新增
-  `neon_f16_attention_dot_accumulates_in_f32`（默认档，对 f64 参考 rel < 1e-6）
-- `f16_dot_dispatch_matches_platform_reduction_contract` → 两套值 + f64 精度断言
-- `f16_kernel_matches_ggml_scaled_input_contract`、
-  `f16_kernel_scaled_path_matches_ggml_f16_input_and_native_accumulation`
-  → 两套值 + 新增 `assert_f32_accumulated` helper
-- `z_image::vae::conv_f16_matches_pinned_ggml_im2col_dot_and_post_bias`
-  → 两套值（该测试**只**钉了值未补 f64 断言；精度由上一层的 dot 级测试保证）
-
-#### 回归
-
-`cargo test --lib`：默认与 `ggml-f16-dot-parity` 两个配置均为
-**1137 passed / 29 failed**，与父提交**完全一致**，零新增失败。
-
-#### 端到端代价（512×512 8 步，Z-Image）
-
-| 阶段 | 改动前 | 改动后 |
-|---|---|---|
-| CPU vae_decode | 11.6 s | **15.2 / 15.9 s（+34%）** |
-| CPU denoise | 波动极大 | 无关（本就不走 `dot_f16`）|
-| GPU 端到端 | 48.99 s | 48.59 s（不变）|
-
-**VAE 的 +34% 是真实回退**，两次复测都稳定复现：VAE 的 f16 conv 走
-`F16Kernel::forward_scaled` → `dot_f16`，正好落在 FMLAL 慢 4 倍的那一档。
-GPU 端到端不受影响，因为 DiT 走 Q8_0 matmul。
-
-同时 **GPU/CPU 一致性改善**：PSNR 32.21 → **33.50 dB**，mean|Δ| 3.01 → **2.87**。
-CPU 侧少了一个 f16 累加的误差源，自然更靠近 GPU。
-
-所以这一档的取舍是明确的：**CPU VAE 多花 34% 时间，换 CPU/GPU 差 1.3 dB**。
-两次 CPU 渲染逐字节一致，结果可复现。
-
-#### 尚未验证
-
-- ASR（gemma4 / qwen3 mel encoder）与 MLX LoRA 的端到端数值未跑（缺模型）。
-  这些是 `dot_f16` 的真实调用方，其中 ASR 的 mel encoder 可能落在算力敏感区，
-  4 倍差距是否可接受需要实测决定。
-- FMLAL 档的装载指令数是否为瓶颈（见上）。
-
 ### TODO-026: 测试套件在满负载下有 flaky，且 CI 根本不跑测试
 
 #### 现象
@@ -2103,7 +1553,7 @@ if let Some(mut session) = take_gpu_session(scratch, total_tokens, &mut gpu_enab
 #### 还有一个没定位的错误
 
 修完上面四个，PSNR 仍是 10.03 dB。**没有找到根因**，不排除还有第五个接线问题。
-没有继续猜下去——按前面 TODO-025 的教训，猜测式修复在这里已经失败过一次。
+没有继续猜下去——按前面 `dot_f16` 的 f16 累加那条的教训，猜测式修复在这里已经失败过一次。
 
 已确认与改动无关的对照：CPU 路径正常（459.7 s 出图正常）。
 
@@ -2440,105 +1890,6 @@ dense 路径强。
 - **8B-Q8_0 的 GPU 运行峰值 RSS 约 18.7 GB**，超过 15 GiB 预算；
   一次性 CLI 同时持有 mmap 权重和显存副本是原因之一。
 
-### TODO-032: Q4_K/Q5_K/Q6_K 在 GPU 上没有 DP4A kernel，8B Q4_K_M 比 CPU 慢 17.6 倍 — ✅ 已完成（2026-11-23）
-
-接着 TODO-031 往下挖，发现 Q4_K 家族在 dense Vulkan 路径上缺少向量化 kernel，
-这是 Q4_K_M 特别慢的**结构性**原因。
-
-在 `src/vulkan/ops.rs` 的 operator 表里：
-
-- **Q8_0** 有两个 kernel：
-  - `Q8_MATMUL_GROUPED`，其 index 会被 `Q8_MATMUL_GROUPED_DP4A` 顶替
-    （`force_dp4a && context.supports_integer_dot_product()`，约 1423 行）；
-  - 外加 `Q8_MATMUL_TILED_DP4A`（`rows > 1` 时 `record_weight_matmul_rows`
-    自动切到 `record_weight_matmul_tiled_rows`，约 1960 行）。
-  两者都吃设备 int8 dot-product，8B Q8_0 生成能持平 CPU。
-
-- **Q4_K / Q5_K / Q6_K** 只有**一个**标量 kernel（`q4_k_matmul.comp` 等，
-  表项见约 392 行），既没有 dp4a 变体，也没有 tiled 变体。
-  8B Q4_K_M 实测 prefill 0.4 t/s、生成 1.3 t/s，wall 45.8s，
-  同机 CPU 2.6s —— **慢 17.6 倍**，是所有测过的组合里最差的。
-
-`q4_k_matmul.comp` 主循环（每 block）：
-
-```glsl
-int value = int((group & 1u) == 0u ? packed & 15u : packed >> 4u);  // 解 4-bit nibble
-int activation = q8(block * 256u + local);
-partial[(local & 31u) >> 2u] += int(scale(slot, offset, group)) * activation * value;
-```
-
-单块累加值量级 = `scale(≤63) * activation(≤127) * value(≤15)`，
-再在 8 个 lane 上求和，落到 int32。这种**块缩放的 int32 乘加不能直接套
-Q8_0 的 dp4a 路径**（Q8_0 的量化把乘积压在 int8 内）。所以 Q4_K 想吃
-DP4A，得写一个自己的「块缩放 + int32 提升」的 int8 dot kernel，或者
-把激活缩放到能进 int8 的范围 —— 这是一个完整的 shader 项目，不适合随手做。
-
-结论与 TODO-031 合并看：**GPU dense 路径目前只有 Q8_0 勉强可用（持平 CPU），
-Q4_K 家族完全不能用（慢 17.6 倍）。** 在补出 Q4_K 的向量化 kernel 之前，
-Q4_K 模型应该明确走 CPU，而不是靠一条经验阈值去猜。
-
-**完成记录（2026-11-23）**：五个 shader（`q4_k_matmul.comp`、
-`q4_k_matmul_cooperative.comp`、`q5_k_matmul.comp`、
-`q5_k_matmul_cooperative.comp`、`q6_k_matmul.comp`）的权重读取全部重写为
-u32 word 级向量化（寄存器内 nibble/字节提取，没有用 buffer 声明，SSBO
-对齐风险为零），q5_k row 从每块 512 次字节载降到 44 个 word。AVX2
-oracle 位级公式逐 lane 派生并保留（含 Q6_K 的 correction 错位复刻、
-`hsum_ps` 树、浮点表达式顺序）。验证：`matmul_iq` 12-case 位级一致
-（真实权重，含 151936 行 token_embd）、`q4_k_cooperative_matches_row_kernel`
-两种 reduction 位级一致、`vk_ops_check --formats q4_k,q5_k,q6_k`
-`max_abs=0`、全量 lib 测试与基线一致（1814/25 预存）。E2E（0.6B
-UD-Q3_K_XL）：GPU 常驻生成 54.8 t/s vs CPU 62.3 t/s（17.6x 病理消除）；
-`qwen3.rs` eligibility 黑名单删除，UD-Q3_K_XL / UD-Q2_K_XL（5×Q4K
-attn_v）首次全常驻。已知边界：长 prompt（Q3_K_XL 约 >380 token）+ f16
-KV 时 admission contract 会保守回退 CPU——这是预存的 GPU f16-KV
-attention 数值发散（UD-IQ1_S 在 1400 token 同样触发，与本次 kernel 无关），
-f32 KV 或短 prompt 全通过。
-
-### TODO-033: Q4_K split-K GEMV 试过，行度不够；真正的瓶颈是单字节权重访问效率 — ✅ 已完成（2026-11-23，并入 TODO-032）
-
-接着 TODO-032，真的去写了一个 rows==1 的 split-K GEMV（`q4_k_matmul.comp`
-里新增分支：rows==1 时不让 64 个 lane 各领一个输出行，而是让 64 个 lane
-合作同一个输出行，按 32 元素一个 scale/min 小组切 K，最后树形归约）。
-256 元素的 Q4_K block 正好切成 8 个 32 元素组共享一个 scale 和一个 minimum，
-所以 lane 之间不需要交换 scale，每个 lane 内部就能把该组的 dot 算完。
-
-结果：
-
-- **数值**：对真实权重（Qwen3-8B-Q4_K_M 的 blk.0.ffn_gate），
-  GEMV 输出与已提交（对 CPU 位精确）的 batched 路径 **逐字节一致**。
-- **性能**：rows=1 只从 2.33ms 降到 2.11ms（~10%），LFM2.5 MoE 端到端
-  1.1 t/s → 1.2 t/s，**基本没动**。因此这个分支没有保留（回退了）。
-
-**为什么并行度不是瓶颈。** 8B prefill 每次提交 GPU 等 188ms（vs 驱动
-35µs），整趟 forward 对 8GB 权重只跑出 ~1.2 GB/s；而同卡 LM head
-（rows=1、n_out 很大）能到 22 GB/s。差异在于**单次权重字节的访问效率**，
-不是 lane 数：
-
-```
-Q4_K rows=1:  2.06 MB 权重，实测 2.11 ms  →  0.98 GB/s
-理论下限:     若能到 25 GB/s，只需 0.08 ms   →  差 25 倍
-```
-
-根源在 shader 的 `weight_byte()` / `q8()`：一次取一个字节
-（`w.data[index>>2] >> ((index&3)*8)` 再掩码），nibble 再逐个拆
-（`packed & 15` / `packed >> 4`）。加多少 lane 都还是在做字节级提取。
-
-**真正要做的**：把权重读取向量化——用 `uint4`/`int4` 一次搬 16 字节，
-在寄存器里用位运算拆 nibble 和 scale，让一次内存事务服务 16 个元素。
-这是重写 Q4_K 读取路径的量级，和 TODO-032 是同一个大工程，建议合并做。
-在那之前：
-- batched（rows>1）的 Q4_K 已经被 `7747f07` 的 shared-memory staging +
-  scale 提取外提提速 2.3~2.6 倍（位精确）；
-- rows=1 的 Q4_K（MoE decode、单 token）仍然只有 0.98 GB/s，
-  继续走 `7750eeb` 的 CPU 门控。
-
-**完成记录（2026-11-23）**：按本条诊断的方向（weight 读取向量化）与
-TODO-032 合并实施——所有 Q4_K/Q5_K/Q6_K kernel 的 `weight_byte()`
-逐字节提取已消灭，改为 u32 word 载 + 寄存器级提取（Q6_K 用两词滑窗
-处理 210B 块的 mod4 错位）。单发 matvec 的 wall 现在被提交延迟主导
-（~0.35ms），不再是 2.11ms 的字节级访问病理；0.98 GB/s 指标对应的
-kernel 已不存在。位级对齐见 TODO-032 的完成记录。
-
 ### TODO-034: Z-Image GPU 路径罕见地不可复现（同 seed 约 1/20 次输出不同）
 
 在 aarch64 上交替跑同 seed 的 Z-Image 256×256 八步，**大约每 20 次有一次输出不同**。
@@ -2579,410 +1930,6 @@ HOST→COMPUTE barrier 时能否看见写入只取决于速度；旧 kernel 每�
 
 复现数据与完整推导见 `docs/develop/ZIMAGE_OPTIMIZATION.md`。
 
-### TODO-036: Qwen3-4B Q8_0 过不了 model contract，而 0.6B 与 8B 能过
-
-**状态：已修复并验证**（2026-11-23 softmax 的 glibc expf 逐位转录 +
-2026-11-27 rms_norm 的 CPU f64 求和顺序转录，4B/0.6B 全部合同通过）。
-
-`test-unified3`（unified-compute）上用 `--gpu --kv-cache f16` 跑 Qwen3 的三个
-Q8_0 尺寸，model contract（`src/models/qwen3/trunk/session.rs`，
-abs 2e-3 + rel 2e-3）的结果**按尺寸分裂**：
-
-| 模型 | contract | 实测（Generation t/s，同会话） |
-|---|---|---|
-| Qwen3-0.6B Q8_0 | 通过 | 25.6 / 25.7 / 26.6 |
-| Qwen3-4B Q8_0 | **失败**：`model logit mismatch at 0: gpu=9.235686 cpu=9.315228 rel=0.008538938` | 走 CPU，10.6 / 11.6 t/s |
-| Qwen3-8B Q8_0 | 通过 | 4.7 / 5.0 / 5.1 / 5.3 / 5.5 |
-
-4B 的相对偏差 8.5e-3 是容差的 4.3 倍，于是整条 GPU 路径被拒并回退 CPU。
-**同一个模型家族、同一种量化，只换尺寸就翻脸**，说明这不是「Q8 路径整体不精确」，
-而是某个尺寸触发了特定形状的偏差（4B 的 hidden 2560 / 36 层与 8B 的 4096 / 36 层
-在 n_in 上不整除某些 chunk 边界，是第一个该查的方向）。
-
-补充两点，避免重复劳动：
-
-- 这个失败**与 push constant 特化无关**：修复前后的 contract 数值逐位相同
-  （gpu=9.235686 cpu=9.315228），greedy 输出也逐字相同。
-- `main` 没有这道 contract 门，4B 直接跑 GPU，但只有 1.4 t/s generation，
-  比 CPU 回退的 10.6 t/s 慢 7 倍——**门是合理的**，问题在于 4B 的 GPU 数值
-  偏差太大而不是 GPU 太慢。
-
-同时记录：unified 分支的 decoder 路径比 `main` 快 6 倍以上
-（8B Q8_0 generation 5.1 t/s vs 0.8 t/s），这是该分支的目标，回归要盯住这条线。
-
-**2026-11-23 新证据（来自 TODO-032 收尾时的 E2E）**：长 prompt + f16 KV 的
-admission contract 失败是**可稳定复现、与权重量化格式无关**的——0.6B 上
-三档量化（UD-IQ1_S / UD-Q2_K_XL / UD-Q3_K_XL）在长 prompt 下全部触发
-`model logit mismatch`，误差随 prompt 长度近似线性增长：
-
-| 模型（0.6B） | prompt 长度 | KV | contract | rel |
-|---|---|---|---|---|
-| UD-Q3_K_XL | ~700 tok | f16 | 失败 | 2.4e-2 |
-| UD-Q3_K_XL | ~380 tok | f16 | 失败 | 1.2e-2 |
-| UD-Q3_K_XL | ~120 tok | f16 | 通过 | - |
-| UD-Q3_K_XL | ~700 tok | **f32** | **通过** | - |
-| UD-Q2_K_XL | ~1400 tok | f16 | 失败 | 2.5e-2 |
-| UD-IQ1_S（不含 Q4/5/6_K dense） | ~1400 tok | f16 | 失败 | 3.9e-3 |
-
-UD-IQ1_S 在改动前就是全常驻合格模型，其 dense 投影不含 Q4_K/Q5_K/Q6_K，
-**说明发散源不在 k-quant matmul，而在 GPU 的 f16-KV attention 计算路径**。
-疑点落点：GPU 恒走 `AttentionMode::PreparedF16`（`src/vulkan/qwen3.rs:199`），
-CPU 参考会话硬编码 `KvFormat::F16`（`src/models/qwen3/trunk/prefill.rs:367`），
-`attention_dot_mode`（`src/vulkan/ops.rs:8044`）在 x86+AVX2+F16C 走模式 8，
-另有 `ggml-f16-dot-parity` feature 分支——f16 dot 归约的舍入差随序列长度
-复利，是第一假设。TODO-036 的 4B（hidden 2560/36 层）大概率是同一根因
-在另一个形状上的放大。诊断工具已就绪：f32/f16-KV 对照、prompt 长度二分、
-`vk_ops_check` 算子级对拍。
-
-**2026-11-23 根因定位并修复（softmax 的 exp 精度差，不是 f16 dot）**：逐层
-trace + 算子重放（`check_attention_replay_dumped`，`src/vulkan/ops.rs`，
-`RMI_ATTENTION_REPLAY_DIR` 触发）把发散收敛到**单个 softmax 概率位翻转**：
-
-- 层 22、chunk base=128、row 28、head 15、token 41：score−max 后的
-  e^x（Decimal 80 位真值）落在 f32 中点下方 7.7e-5 ULP——正确舍入值是
-  `0x3990aee9`（GPU `exp_accurate` 算的就是它），而 CPU 参考用的 glibc
-  `expf` 有 0.502 ULP 误差、返回 `0x3990aeea`。两者差 1 ULP。
-- 该概率 `exp × scale` 的 f32 积恰好落在 **F16 舍入中点**（`0x39348000`），
-  RTE 下 GPU 翻到 `09a4`、CPU 翻到 `09a5`。这个 1-ULP 概率翻转经后续层
-  复利成全部 123 处 attention 输出差异，直至 logit mismatch。
-- 即：**GPU 的 `exp_accurate` 数学上是对的，但 contract 要求它逐位复现
-  CPU 的 glibc `expf`**。上文「f16 dot 归约舍入差复利」的假设被证伪
-  （scores 阶段 0 差异；f16 dot 逐位一致）。
-
-修复：`shaders/glsl/glibc_expf.glsl`（从 `nemotron_h_ssm_libm.glsl` 提取的
-glibc `e_expf` 精确转录，真 GLSL `double`，Python 对拍 glibc 0/200000 差异），
-`softmax.comp` / `softmax_f32.comp` 的 `exp_accurate` 全部换成 `glibc_expf`；
-`nemotron_h_ssm_libm.glsl` 改为 include 共享同一份转录（SPIR-V 指令流验证
-逐位等价）。两个 softmax record 管线随之需要 `shaderFloat64`，按 Nemotron
-SSM 的既有模式加了 pipeline 占位 + recorder 拒绝（不支持 f64 的设备会走
-contract 失败 → CPU 回退，而不是 pipeline 创建整体失败）。
-
-验证：重放四级全部 0 差异；381-token UD-Q3_K_XL 与 UD-Q2_K_XL 端到端
-contract 通过（`[contract] KV bit-exact across all layers`）；lib 套件
-1815 pass / 25 pre-existing fail（与基线同名集合）。
-
-**2026-11-27 4B 剩余偏差收口（rms_norm 的 f32 归约 vs CPU 的 f64 累加）**：
-softmax 修复后 4B Q8_0 仍失败（rel 0.0058），首发散收敛到 layer 0、row 2 的
-q（qkv 链），行 0-1 逐位一致。两级证据把根因钉死：
-
-- **q8 量化与 matmul 双双无罪**：新增 Q8_0 replay harness
-  （`src/vulkan/matmul_iq.rs`，
-  `q8_0_projection_replays_dumped_activations_bitwise`，
-  `RMI_Q8_REPLAY_DIR`/`RMI_Q8_REPLAY_LAYER` 指向 t4b 的 CPU normed dump，
-  真实 4B `blk.0.attn_q.weight` 权重）：GPU（片上量化 + grouped dp4a mode 8）
-  与 CPU（`quantize_q8_0_into` + AVX2 kernel）在全部 381 行 × 4096 输出
-  **逐位一致**。顺带证伪了 chunk 嫌疑：80 块 = 64+16 分块只是 staging，
-  `acc[8]` 跨 chunk 顺序累加无重结合；avxvnni kernel 本就不在生产链
-  （dispatch 文档：比 AVX2 慢 2.2-2.4×，故意的）。
-- **根因在 rms_norm**：GPU 侧补了 `RmsNorm(Attn)` 后的 normed 快照
-  （`dense.rs` + `TokenCommands::flush_in_place`；FFN norm 会覆盖同一 arena
-  区域，attention-normed 只有两次 norm 之间可观测）：layer 0 normed 有 24% 值
-  差 1 ULP——**GPU 的 64-lane f32 Kahan 树与 CPU `sum_sq_f32_avx2` 的
-  f64 顺序累加是不同的求和**。多数 ULP 差被 q8 量化吸收（所以行 0-1 的 q
-  仍逐位一致），row 2 越过一个量化 tie、翻转一个字节 → 整数点积变化 →
-  rel 6e-4 随 36 层复利成 KV/logit mismatch。宽度 1024（0.6B）时两种求和
-  恰好一致，所以 0.6B 全过——「4B 特有」的真相是宽度 2560 才暴露。
-
-修复：`rms_norm.comp` 归约改为 lane 0 串行复刻 CPU AVX2 kernel 的精确顺序
-（f32 平方 widen 到 double、每 8 元组 `((s0+s2)+(s1+s3))+((s4+s6)+(s5+s7))`、
-组贡献顺序累加进单一 double acc、f64 除法后一次舍入到 f32、再加 eps）；
-`shaderFloat64` gate（pipeline 占位 + recorder 拒绝）与 softmax 同模式；
-`check_rms_norm_exact` 扩到 1024/2560 双宽度（4B 形状此前无覆盖）。
-
-验证：4B Q8_0 `[contract] KV bit-exact across all layers` 且 logits 通过
-（修复前 rel 0.0058）；layer 0 normed/q/x dump 全部 0 差异；0.6B
-Q8_0 / UD-Q3_K_XL / UD-Q2_K_XL 合同保持通过；lib 套件 1829 pass /
-21 pre-existing fail（新增 harness 无 env 时跳过）；`cargo fmt` 干净。
-perf 代价：归约回到 lane 0 串行（64-lane 树曾是 perf 优化但破坏位对齐），
-每行约 320 个 double 加法，相对层内 matmul 可忽略。
-
-遗留更新：原「`q8_matvec` 5.96e-8 真实 kernel 差异」一项被 harness 证伪为
-grouped-vs-scalar-oracle 的重结合差（生产 GPU mode 8 与生产 CPU AVX2 逐位
-一致），从清单移除；另记 lib 测试进程**退出时**段错误（驱动 teardown 竞态，
-约 1/5~2/8 概率）在基线与修复版同样出现（gdb 显示崩溃在驱动内部线程），
-预存问题、与本次无关。其余遗留（attention_values/timestral 的 exp_accurate、
-silu 尾部 exp_reference）不变。
-
-TODO-036 收口前的两条待办（2026-11-27 记）：
-
-1. **aarch64 GPU 盒未验证，且有结构性风险**：`rms_norm.comp` 转录的是
-   x86 AVX2 kernel 的 f64 求和顺序；aarch64 的 CPU 生产归约是
-   `sum_sq_f32_neon`（16 元素批的 f64 FMA 累加，注释声称与标量顺序
-   逐位一致）。若 NEON 顺序 ≠ AVX2 顺序，两架构的 CPU 参考本身就是
-   不同的求和——同宽 2560 的 ULP 漂移会在那台机器（test-unified3，
-   原报告 4B 失败的盒子）重现。需要在其上跑一次 4B Q8_0 合同确认；
-   若失败，修法是把两侧 CPU 归约统一成同一种顺序（或 shader 按
-   架构特化，前者更可取）。
-2. **perf 未复测**：归约换回 lane 0 串行（64-lane 树曾是 perf 优化，
-   但破坏位对齐）。每行约 320 个 double 加法，理论相对层内 matmul
-   可忽略，但 4B 的 generation t/s 前后对比没有实测。顺带可复核
-   0.6B 的数字没回退。
-
-### TODO-036 的 aarch64 结论（2026-11-30 在 aarch64 实测）
-
-上面两条待办都已收口，结论与作者的预期**不完全一致**，逐条更正。
-
-**（1）合同在 aarch64 上确实会失败，转录确实修好了它** —— main（`5214caef`）
-在本机跑 Qwen3-4B Q8_0（`--gpu --kv-cache f16`）时**两条合同都失败**：
-
-- `model logit mismatch at 0: gpu=8.6251 cpu=8.500559 abs=0.12454128
-  rel=0.014650952`（容差 abs 2e-3 + rel 2e-3）
-- `model KV mismatch at layer 0 K index 2049: gpu=16737 cpu=16736`
-
-转录后的分支两条都过，输出 `The capital of France is **Paris**`。所以作者
-担心的「ULP 漂移会在那台机器重现」**成立**，而这个修法有效。
-
-**但「两侧 CPU 归约是同一个求和」在 aarch64 上原本并不成立**：
-`sum_sq_f32_neon`（16 元素批 → 8 条 f64 lane 累加 → 末尾横向归约）与
-shader 转录的 AVX2 顺序（每 8 元组一棵树 → 组贡献顺序累进单一 acc）不是
-同一个求和。实测（每宽度 20 000 行 × 三种数据分布）：
-
-| 宽度 | f64 和不同的行 | 最大 f64 ULP | f32 `mean_sq` 翻转 | normed 输出不同的元素 |
-|---|---|---|---|---|
-| 1024（0.6B） | 661（3.31%） | 2 | **0** | **0** |
-| 2560（4B） | 3 077（15.38%） | 3 | **0** | **0** |
-| 4096（8B） | 5 117（25.59%） | 3 | **0** | **0** |
-
-用 massive activation 形状（少数维度大很多，LLM 里真实存在）时更极端：
-67% / 82% / 90% 的行不同，最大 17 ULP。
-
-**这个差不会传导**：唯一的耦合点是 `mean_sq = (sum/n) as f32` 的 f32 舍入，
-6 万行（三种分布 × 三个宽度 × 20 000 行）实测**零翻转**，最终 normed 输出
-逐元素相同 —— 这正是转录后 ARM 合同能过的原因。但那是概率（f64 相对差
-~3e-16 vs f32 粒度 6e-8 ⇒ 每行 ~5e-9），不是保证。
-
-**已修（把统计成立变成结构成立）**：`sum_sq_f32` 现在在 AVX2 / NEON / 标量
-fallback 三条路径上是**同一个顺序**（`sum_sq_f32_reference_order`，
-`src/ops/dot.rs`），NEON 内核照抄 shader 的每 8 元组树。于是 GPU 与 CPU 的
-`mean_sq` 是**同一个 f64**，位对齐不再依赖 f32 舍入吸收。附带收益：NEON 的
-累加链从 n/4 缩到 n/8，微基准（宽度 1024 / 2560 / 4096）**快 34% / 40% /
-41%**（77.2 vs 117.7、189.1 vs 315.4、301.4 vs 514.9 ns/行）。
-
-**顺带发现一处「验证空测」并修掉**：`check_rms_norm_exact` 原来的输入幅度
-只有 [0.5, 1.5)，f64 的和可精确表示 ⇒ 任何归约顺序都给出同一个结果，那条
-「GPU 与 CPU 逐位一致」**根本没测顺序**（aarch64 上通过与顺序无关）。已换成
-跨 ~21 个 binade 的幅度分布（116/129 与 121/129 行的 f64 和对顺序敏感）并
-加敏感度自检。**但要注意这条 GPU 探针在原理上仍不是顺序守卫**：可观测量
-是 normed 输出，f64 的顺序差在 `mean_sq` 的 f32 舍入处被吸收。顺序的守卫
-放在 CPU 侧：`ops::matmul_tests::sum_sq_f32_matches_the_shared_reduction_order`
-（把旧 NEON 顺序换回去它会失败，已实测）。
-
-**（2）perf 不是「可忽略」，是 20–25%** —— aarch64，`--gpu --kv-cache
-f16`，greedy 64 token，generation t/s 中位数：
-
-| 变体 | rms_norm | softmax | 0.6B Q8_0 | 4B Q8_0 |
-|---|---|---|---|---|
-| main `5214caef` | 64-lane Kahan 树 | main | **78.9** | **20.3** |
-| 分支（lane 0 串行） | 分支 | 分支 | **59.3** | **16.2** |
-| 变体 A | **main** | 分支 | **78.2** | — |
-| 变体 B | 分支 | **main** | **58.8** | — |
-
-（main 的 4B 需要一个**只用于测量**的构建关掉合同检查才能留在 GPU 路径上；
-它本身两条合同都失败，跑的是 CPU 回退路径，数字不可直接比。）
-
-⇒ 代价 **100% 来自 `rms_norm.comp` 的 lane 0 串行归约**：变体 A 换回 main
-的 rms_norm 就回到 78.2 t/s，变体 B 换回 main 的 softmax 仍是 58.8 t/s。
-softmax 的 glibc expf 转录只占 0.9%（78.2 vs 78.9）。作者的「每行约 320 个
-double 加法，理论相对层内 matmul 可忽略」判断**不成立**：代价不是加法次数，
-而是**整行归约被压到单个 lane**（64 个 lane 里 63 个空转，行读不合并）。
-
-**已修（两阶段，顺序不变）**：phase 1 让 64 个 lane 并行算各组的树（读合并，
-表达式与串行版逐字相同）并把 f64 的组值放进 shared memory；phase 2 只让
-lane 0 按 CPU 的顺序把组值累进单一 acc —— 唯一必须串行的是每 8 元素一次
-的加法。结果与串行版**逐位相同**（`operator=rms_norm exact_bits=true`，在
-顺序敏感数据上），而 0.6B 回到 **76.7 t/s**、4B 回到 **19.9 t/s**
-（分别收回 95% / 97%）。宽度超过 `MAX_GROUPS * 8`（>4096 元素）的行退回
-串行路径。
-
-**（3）顺带发现 main 上一个与架构无关的真 bug（已修）**：`#281` 往
-`OPERATOR_SHADERS` 里插了两个 DP4A shader（索引 85 / 86），但没把
-`WEIGHT_ONLY_MATMUL`（85）与 `CACHED_ATTENTION`（86）后移 ⇒ **weight-only
-linear 路径与 cached-attention 路径在任何设备上都会拿错 SPIR-V**（跑的是
-Q4_K / Q5_K tiled DP4A 的 kernel）。守卫测试
-`vulkan::ops::tests::operator_indices_match_shader_modules` 能抓到，但它
-需要 Vulkan 设备，CI 无 GPU 时不跑 ⇒ #281 的 CI 是绿的。已修（常量改 87 /
-88，守卫测试表补上两个新 shader）。
-
-### TODO-036 的合同模型改写与双档位（2026-11-30，分几个小 PR 合入）
-
-上面三条结论是**数值**层面的（谁和谁逐位一致、快多少）。这一节改的是**制度**
-层面：合同原来拿「是否逐位一致」当可用性门，把「舍入漂移」翻译成「GPU 整条
-路径作废」；而对齐档与快速档的关系也从来不是二选一 —— 两条路都该支持，档位
-该在加模型时就定下来，不该由运行时评估。
-
-对应的改动分在几个小 PR 里（CPU 归约顺序统一 / 对齐档 shader 与档位机制 /
-Qwen3 声明对齐档 / 合同模型改写），本节是它们的记录。
-
-#### （4）不对齐不会崩溃，是静默漂移 —— 所以合同不该是可用性门
-
-main 的 f32 归约树（x86 的 64-lane Kahan 树）在 Qwen3-4B Q8_0 上的实测形态：
-
-| 量 | 值 |
-|---|---|
-| logits relative L2 | **2.608e-2** |
-| logits max_abs | 0.629 |
-| 超出逐元素容差（abs 2e-3 + rel 2e-3）的元素 | **139651 / 151936（92%）** |
-| KV（layer 0 K） | 差 1 个 f16 单位 |
-| 输出 | `The capital of France is **Paris**` —— 正确，没有崩溃、没有乱码、没有 NaN |
-
-⇒ 失败形态是「**数值不同**」，不是崩溃。后果是 greedy token 在某些输入/某些
-步上可能与 CPU 参考分叉（本次 16 步 decode 探针里没有分叉）。
-
-而旧合同的判据是「逐元素 abs 2e-3 + rel 2e-3」+「KV 逐位」+「greedy token 逐
-token 相同」：前两条量的是「有没有逐位一致」，不是「算得对不对」。把它当可用
-性门，等于把 2.6e-2 的 L2 翻译成「整条 GPU 路径作废」—— 这正是 TODO-036 之
-前 4B 在 x86 上丢掉设备路径的原因。
-
-**改法：两层，各管各的。**
-
-| 层 | 判据 | 作用 | 在哪跑 |
-|---|---|---|---|
-| **对齐层** | 逐元素 abs 2e-3 + rel 2e-3 | **只报告、不拦**（`report_alignment`）：偏离多少、相对 L2 多少 | 合同里（opt-in） |
-| **质量门** | logits 与 KV 的 **relative L2 ≤ 0.05** + greedy token 逐 token 相同（16 步） | 拦「算错了」，放行「舍入漂移」 | 合同里（opt-in） |
-
-0.05 这个量纲不是新发明的：仓库的 oracle 对照早就在用「greedy token 逐 token
-相同 + relative L2 ≤ 0.03（`tools/oracle/intern_decision`）/ ≤ 0.05
-（`tools/oracle/physbrain`）」。⇒ 合同从「另一套、更严的判据」收敛回**仓库既有
-的惯例**。
-
-余量（本机实测，Qwen3 Q8_0，151 936 个 logits）：
-
-| 状态 | logits relative L2 | KV relative L2 | 逐元素超容差 |
-|---|---|---|---|
-| 对齐档（f64 转录，CPU 与 GPU 同一顺序） | **0**（逐位一致） | **0** | 0 |
-| 快速档（f32 树），**0.6B**（宽 1024） | **0**（逐位一致） | **0** | 0 |
-| 快速档（f32 树），**4B**（宽 2560） | 1.33e-2 ~ **2.61e-2** | 8.97e-3 ~ **1.30e-2** | 139651/151936（92%） |
-| 算错了（kernel 绑错、数值垃圾） | **1.206e+00**（见下） | O(1) | ~100% |
-
-「算错了」那一档的实测口径：同一个模型、同一段代码，两个**不同提示**的 CPU
-参考 logits 之间的 relative L2 —— 那是「两边算的根本不是一回事」的量级
-（两个结果各自都对，但毫不相干）：实测 **1.206e+00**。0.05 落在「已知的次优
-实现」之上约 2× 余量、在「算错了」之下留 **24×** 的余量。
-
-**运行时代价为零**：合同要跑一次完整的 CPU 参考 prefill（外加 16 步 CPU
-decode），代价是首次 prefill 慢一个数量级 —— 4B Q8_0 实测 prompt **7.6 t/s
-vs 191.3 t/s**（25×），0.6B 是 25.0 vs 638.3 t/s。所以合同改成 **opt-in**
-（`RMI_MODEL_CONTRACT=1` 才跑），默认一次都不跑。对齐由 CI 的算子探针
-（`vulkan::ops::tests::rms_norm_agrees_with_the_cpu_on_the_device`）与 CPU 侧
-的顺序守卫（`ops::matmul_tests::sum_sq_f32_matches_the_shared_reduction_order`）
-守住，不靠运行时。
-
-**合同失败时的处理也改了**：auto 模式下失败回退 CPU（挡住一条没验证过的设备路
-径），显式 `--compute vulkan` 下**只告警、继续用 GPU** —— 用户明确要了 GPU，
-合同失败不该把它变成硬错误。
-
-#### （5）双档位：对齐档（f64）+ 快速档（f32），档位静态确定
-
-两条档位都实现、都能跑：
-
-| 档位 | shader | 需要 `shaderFloat64` | 与 CPU 参考 |
-|---|---|---|---|
-| **对齐档 `Exact`** | `rms_norm.comp` / `softmax.comp` / `softmax_f32.comp`（转录 CPU 的 F64 顺序） | 是 | 逐位一致 |
-| **快速档 `Fast`** | `rms_norm_fast.comp` / `softmax_fast.comp` / `softmax_f32_fast.comp`（main 的 F32 树 + 近似 `exp_accurate`） | 否 | 末位不同（见上表） |
-
-档位**静态**确定，不在运行时评估：
-
-1. **模型声明**：加模型时就写死（Qwen3 声明 `Exact` ——
-   `QWEN3_GPU_PRECISION`，`src/models/qwen3/trunk/session.rs`）。CPU 参考用
-   F64 累加器（`sum_sq_f32_reference_order`），对齐档转录的正是这个顺序。
-2. **设备能力**：`GpuPrecision::resolve(declared, shader_float64)` 一次解析 ——
-   设备支持 `shaderFloat64` 就用声明的档位，不支持就回落到快速档。这是**能力
-   检查**，不是测量。
-3. **不评估**：运行时不会为了「哪个快」改主意。要换档位就改声明（或用下面的
-   显式覆盖）。
-
-`RMI_GPU_PRECISION=exact|fast` 可以把档位钉死（诊断与 A/B 测量用），性质与
-仓库已有的 `RUST_GPU_DP4A=0` 一样：**显式配置，不是运行时评估**。
-
-性能代价（本机 aarch64，`--gpu --kv-cache f16`，greedy 64 token，两档**交错**
-测量取 generation t/s 中位数 —— 顺序式测量会被页缓存与频率漂移污染）：
-
-| 模型 | 对齐档 | 快速档 | 快速/对齐 |
-|---|---|---|---|
-| Qwen3-0.6B Q8_0 | **76.7** | 77.4 | 1.009 |
-| Qwen3-4B Q8_0 | **19.9** | 20.2 | 1.013 |
-
-⇒ 在这台设备上，对齐档只比快速档慢约 **1%**（作者最初那版 lane 0 串行归约是
--25%，两阶段归约收回 95%/97% 后就是这个数）。设备上没有硬件 F64 时差距会拉
-大，那时快速档就是那条能跑的路。
-
-#### （6）auto 模式屏蔽未验证的档位，显式 `--compute vulkan` 才走
-
-「支持了 CPU 和 GPU」不等于「auto 模式必须把所有 GPU 路径都打开」。本分支按
-这个原则处理**快速档**：
-
-* **auto**（默认）：设备没有 `shaderFloat64` ⇒ 对齐档跑不了，快速档对 Qwen3
-  **没有被验证过**（上表 4B 的 2.61e-2）⇒ GPU 路径不启用，留在 CPU。
-* **显式 `--compute vulkan`**：用户明确要 GPU ⇒ 启用快速档，并把偏差说清楚
-  （`[GPU] Qwen3 Vulkan: ... using the fast (F32) tier instead`）。
-
-这与合同失败时的处理是同一条原则：**auto 挡未验证的路径，显式模式不挡。**
-
-**本机（CPU 很快的 aarch64）上「回退 CPU」不是损失**：
-
-| 模型 | GPU 路径（对齐档） | CPU 路径 |
-|---|---|---|
-| Qwen3-0.6B Q8_0 | 76.8 t/s | **126.9 t/s**（快 1.65×） |
-| Qwen3-4B Q8_0 | 19.8 t/s | 21.3 t/s（略快） |
-
-⇒ 合同门与 auto 屏蔽在**这台机器**上都不是可用性损失（0.6B 的 CPU 路径反而
-快 1.66×）；在桌面独显机上同一个门就是 5–10× 的损失，所以「显式模式不挡」
-这一条是必要的。
-
-### TODO-037: `--threads` 等于核数时 CPU 吞吐塌 29 倍
-
-Qwen3-0.6B Q8_0，20 核 aarch64，greedy，64 token：
-
-| `--threads` | prefill t/s | generation t/s |
-|---|---|---|
-| 12 | 280–335 | 82.8–88.4 |
-| 16 | 303–347 | 67.5–97.2 |
-| 17 | 281 | 52.2 |
-| 18 | 295 | 69.3 |
-| 19 | 312 | 69.0 |
-| **20** | **46–48** | **2.4** |
-
-悬崖正好落在 `threads == nproc`，可复现 3/3，且不是偶发：20 线程的 prefill 也只有
-1/6。默认线程数是 8，所以平时碰不到，只有显式 `--threads $(nproc)` 才会踩到。
-
-机制（`src/core/thread_pool.rs`）：`ComputePool::new(n)` 起 `n - 1` 个 worker，
-调用线程也参与，总参与者 = n。worker 在空闲时是 `spin_loop()` 忙等（CPU 模式，
-GPU 模式才 yield），而 `compute()` 的收尾是「自旋等 `n_complete == n_threads`」。
-在 20 核机器上再叠一个别的租户进程占着核，参与者一多，barrier 就开始等调度器，
-一个 token 被放大到 0.4 s。
-
-**已修**（`src/core/thread_pool.rs`）：等待循环与空闲 worker 都不再硬自旋。
-
-1. 新增 `wait_while`：先自旋 `WAIT_SPINS` 次（覆盖一次 hand-off 的微秒级窗口），
-   之后改成 `yield_now()`。原来的 `spin_loop()` 无限自旋会让每个参与者一直处于
-   runnable 状态。
-2. 空闲 worker 同样改成「有界自旋 + `yield_now()`」。这条更关键：
-   `compute_with_chunks` 每次调用都新起 `n_threads - 1` 个线程，20 线程时进程里
-   同时有 42 个线程挤在 20 核上，而常驻 worker 的热自旋正好在抢这些线程要用的核。
-3. `cargo test --lib core::thread_pool` 的两个用例覆盖了 Drop 与 chunk 语义
-   （`single_thread_pool_drops_without_spinning`、`chunks_begin_at_zero_and_execute_exactly_once`）。
-
-修完的效果（Qwen3-0.6B Q8_0，`--threads 20`，同会话交替）：
-
-| | generation t/s |
-|---|---|
-| 修复前 | 2.5 / 2.4 / 2.9 |
-| 修复后 | 65.1 / 53.8 / 41.4 |
-
-**20×**。顺带：`--threads 8` 的 CPU 生成从 41–56 t/s 到 83 t/s，
-Z-Image 的 **CPU** 路径 denoise 从 139.7 s 降到 126.4 s（−9.5%），GPU 路径不变
-（block profile 20.0 s vs 19.5 s，输出逐字节相同）。
-
-没做的：把 worker 数夹到 `min(requested, nproc - 1)`。修完等待逻辑后
-`--threads 20` 已经不再塌，这条就没有必要了——但默认线程数仍是 8，
-因为 12–20 线程在 0.6B 上没有稳定收益。
-
-顺带记一条同源结论：**Qwen3 的 GPU 常驻解码在这台机器上全面输给 CPU**
-（0.6B：CPU 67–97 t/s vs GPU 26 t/s；8B：CPU 12.6–13.5 t/s vs GPU 5.1 t/s），
-原因与 TODO-031 一致，只是这次把尺寸补全了。GPU 真正赢的是高算术强度的大矩阵
-（Z-Image DiT 权重 1.3 GB/层、rows 数百），而 decode 是 rows=1 的 GEMV——正是
-`docs/usage/z-image.md` 里点名会误导的那类形状。
-
 ### TODO-038: CPU/GPU 自动分发应该按实测选后端，而不是按模型大小
 
 在 aarch64 上把 Qwen3 的 Q8_0 从 0.6B 扫到 8B（同 prompt、greedy、16 线程，
@@ -3020,11 +1967,11 @@ Z-Image 的 **CPU** 路径 denoise 从 139.7 s 降到 126.4 s（−9.5%），GPU
 2. **把 setup 成本算进去**。host→device 上传实测只有 5–9 GB/s（PCIe 路径在这台
    统一内存机器上不快），8B 的 7.5 GB 权重上传就要 1 s 起步；一次性的 CLI 短跑
    永远摊不平，serving 才能。策略需要知道预期 token 数。
-3. **contract 门先修**。4B 现在直接被拒（TODO-036），在数值对齐修好之前，
+3. **contract 门先修**。4B 现在直接被拒（合同门），在数值对齐修好之前，
    任何尺寸相关的策略表都是空谈。
 
 顺带记一条实测的坑：这台机器上任何「GPU 更快/更慢」的结论都必须附带
-**当次测量的 GPU 利用率**，否则数据没有可比性——TODO-036/037/038 里的数字都受此影响。
+**当次测量的 GPU 利用率**，否则数据没有可比性——合同门/线程等待/自动分发这几条里的数字都受此影响。
 
 ### TODO-039: PyTorch 参照证明 GPU 路径不是「实现得不好」，是设备被占着
 
@@ -3051,7 +1998,7 @@ CPU 直接吃 LPDDR），8B 以上在设备空闲时才可能赢——这两个�
 
 顺带把 PyTorch 的输出也记下来：Q8_0 的 greedy 文本与 bf16 参考在十几个 token 后
 就分叉（CPU 路径与 GPU 路径之间也分叉），这是量化 + 非逐位一致的正常表现，
-不是 bug 的证据；要判对错得用同权重的 llama.cpp 参照（TODO-036 的 4B contract
+不是 bug 的证据；要判对错得用同权重的 llama.cpp 参照（4B 的 contract
 失败同理）。
 
 ### TODO-040: Astronex GPU 路径在同 seed 下不可复现（aarch64，2026-10-21）
@@ -3423,102 +2370,6 @@ Mage-Flow 缺的仍然是根因，不是证据。
 
 ---
 
-### TODO-046: qwen3 的 CPU 与 Vulkan 输出差一个 token（arch 白名单里的模型也不对齐） — ✅ 已完成（2026-12-06，shaderFloat64 设备）
-
-**现状**：`qwen3` 在 `ComputePolicy::has_complete_device_path()` 的 arch 白名单里
-（`llama|qwen3|qwen35|qwen35moe|dory`），所以 `--compute vulkan` 一直放行，走的是
-`Qwen3VulkanSession` 那条「整个解码驻留设备」的路径。
-
-但同一条 prompt 下，**CPU 与 Vulkan 的 greedy 输出不一致**。本机（Qwen3-0.6B-Q8_0，
-Intel 集显，`--kv-cache f16`）：
-
-| 路径 | 输出 |
-| --- | --- |
-| CPU | `Hello! How can I assist you today? 😊`（11 token） |
-| Vulkan | `Hello! How can I assist you today?`（9 token） |
-
-差的是末尾那个 emoji token —— **典型的数值边界翻转**：两条路径的 logits 排序在
-某一个 token 上几乎持平，谁赢取决于累加顺序与舍入。
-
-**这不是「去掉白名单」那次改动引入的**：把改动 stash 掉、退回改动前的 HEAD 重编译，
-同样的命令输出**完全相同**（同样少一个 emoji）。而且在 `--prompt hello` 这种单
-token prompt 下差异更大（CPU 出英文、Vulkan 出韩文），说明**偏离不止在最后一步**。
-
-**仓库里其实已经记过一次同样的事**：`docs/develop/UNIFIED_COMPUTE_VALIDATION.md`
-写的是远程 AMD RADV NAVI31 上 `Qwen3-0.6B-Q8_0.gguf` 的**模型准入门禁在 token 0
-就失败**（GPU `4.476106`、CPU `4.4538846`、abs `0.022221565`，门槛
-`MODEL_LOGIT_ABS_TOLERANCE = 2e-3`）→ `--compute vulkan` 以此 exit 1。
-**本机（Intel 集显）过得了 token 0 的门禁，却在后面对齐时翻了一个 token** ——
-同一类数值偏离，两台机器上表现不同。
-
-**JEV 也踩到同一件事**：qwen3 的 JEV 在 Vulkan 下被模型自己的契约门禁拦下
-（`model logit mismatch at 0: gpu=5.6980243 cpu=3.4995377 abs=2.1984866`）→ HTTP 500；
-而 llama-1B 的 JEV 在 Vulkan 下与 CPU **逐位相同**。**同一个 Vulkan 策略下，两个
-白名单里的 arch 一个能过门禁、一个过不了** —— 又一次说明白名单不是能力证明。
-
-**一个可能相关的实现细节**：`src/models/qwen3/trunk/prefill.rs:195` 的
-`validate_gpu_contract` 要求 `need_logits` 为真，而常规 prompt prefill
-（`need_logits = false`）**不会**跑那个 16 步 decode 契约探针
-（`MODEL_CONTRACT_DECODE_STEPS = 16`）。所以**真实生成路径上的 token 偏离没有被
-任何门禁看着**。这条线索没验证，只是探针的触发条件摆在那里。
-
-**为什么值得单列一条**：
-
-1. **白名单的含义被高估了。** `has_complete_device_path()` 现在只用来决定「要不要
-   打印警告」，但名字读起来像「这些架构的设备路径是对的」。实际上 `qwen3` 的设备
-   路径与 CPU 不对齐 —— 白名单里至少有一个成员不满足它字面上的意思。
-2. **LFM3 与 OCR 的同项对比是干净的**（Auto/Vulkan 与 CPU 逐字节相同），所以这不是
-   「设备算错了」，而是 **qwen3 这条驻留式 Vulkan 解码路径自己的累加顺序**与 CPU
-   kernel 不同。
-
-**待查（原始问题，结论见下）**：
-
-1. `src/models/qwen3/trunk/session.rs` 的 `Qwen3VulkanSession` 与 CPU kernel 在
-   **RMSNorm / softmax / silu** 上的归约顺序是否一致（设备端若用并行归约，累加顺序
-   就和 CPU 的顺序归约不同）。
-2. 差异是**只在边界处翻转**，还是会在长输出里放大？本机只看了 24 token 的短输出。
-3. `src/models/llama/trunk/session.rs` 有同构的 `dense Vulkan currently requires F16 KV`
-   守卫，llama 也在白名单里 —— **llama 是否也有同样的 token 差异**，本轮没测
-   （没有在本机跑 llama 的 CPU/Vulkan 对比）。
-
-**结论（2026-12-06）**：根因（设备归约顺序与 CPU 的 F64 顺序不同）已由 #286 的
-aligned tier 修掉。`QWEN3_GPU_PRECISION = GpuPrecision::Exact` 把 Qwen3 的设备
-归约转录成 CPU 的 `sum_sq_f32_reference_order`：设备支持 `shaderFloat64` 且 CPU
-内核走同一参考顺序时两边逐位一致；不支持时 `resolve_gpu_precision` 只在显式
-`--compute vulkan` 下回落到 Fast，并打印「与 CPU 的最后几位不同」的警告。
-
-本机验证（RTX 3060 Ti，Vulkan 1.4，Qwen3-0.6B-Q8_0，`--kv-cache f16 --temp 0`，
-debug + `--features vulkan`）：
-
-- 启动日志：`[GPU] Qwen3 Vulkan: aligned (F64) tier.`
-- `--prompt hello --max-tokens 24`：CPU 与 Vulkan 的 `Output:` 行逐字节相同，
-  都是 `Hello! How can I assist you today?`（9 token）。
-- 另外 4 条 prompt（`What is 2+2?`、`The capital of France is`、
-  `Write a haiku about winter.`、`你好`，32 token）也逐字节相同。
-- `RMI_MODEL_CONTRACT=1 --prompt hello`：16 步 decode 探针通过，没有
-  `model decode token mismatch`；logits 的 `report_alignment` 没有打印
-  （`worst == 0`，即逐位一致）；KV 与 replay 同样通过。探针把首次 prefill
-  从 75.8 t/s 拖到 1.1 t/s，所以默认仍是 opt-in（`RMI_MODEL_CONTRACT`）。
-
-**仍成立的部分**：没有 `shaderFloat64` 的设备（原文的 Intel 集显、部分移动端）
-只能跑 Fast (F32) tier，和 CPU 的 F64 归约不逐位一致 —— 这是设备能力回落，
-不是 qwen3 路径的 bug。`Auto` 不启用未验证的 Fast；只有显式 `--compute vulkan`
-才启用并打印警告。原文「白名单含义被高估」仍然对：`has_complete_device_path()`
-只表示「有完整的设备路径」，不表示「与 CPU 逐位一致」；逐位一致由 tier 声明 +
-设备 fp64 能力决定。跨 ISA 的逐位一致性还取决于 CPU 内核的归约顺序
-（[TODO-081](#todo-081-aarch64-的-q2_kq3_kq6_k-仍与本机-cpu-内核不逐位一致)
-记录了 aarch64 的 Q2_K/Q3_K/Q6_K 与 GPU 不逐位一致）；本轮只验证了
-x86_64 + Q8_0。
-
-**未覆盖**：llama 的 CPU/Vulkan 对比本轮没跑（原「待查」第 3 条），仍没有本机
-证据。它和 qwen3 共用 dense Vulkan 基础设施，但 tier 声明不同；要回答需单独测
-llama 的 `--kv-cache f16` CPU vs Vulkan。
-
-**关联**：[TODO-038](#todo-038-cpugpu-自动分发应该按实测选后端而不是按模型大小)、
-[TODO-045](#todo-045-lfm3-的-gpu-路径只搬了-matmul剩余算子占-cpu-时间-18集显上-auto-比-cpu-慢-84925)、
-`docs/develop/UNIFIED_COMPUTE_VALIDATION.md`（远程 AMD 上 qwen3 token 0 门禁失败）、
-`docs/develop/UNLIMITED_OCR_2_REVIEW.md` §7.5。
-
 ### TODO-048: `--mmproj` + 纯文本仍会把 qwen2vl / qwen3vlmoe 送进 hybrid 分支报错
 
 **现状**：`src/main.rs` 的多模态分支条件原本是「有没有 `--mmproj`」，而 qwen3vl 的
@@ -3804,7 +2655,7 @@ CPU 5672–5742 ms、设备转置 5134–5951 ms，**打平**。原因：
    比 kernel 本身还贵。仓库里已有 `record_group_matmul`（多权重共用一个
    command buffer），Mellum 的 trunk 还没用。
 3. **decode 阶段仍然是单行**（每 token 785 次 pool dispatch，20 线程比 8 线程慢：
-   1426–1711 ms vs 1006–1119 ms）。TODO-037 已经改过一次等待逻辑（自旋 → yield），
+   1426–1711 ms vs 1006–1119 ms）。等待逻辑已经改过一次（自旋 → yield），
    但 Mellum 这个规模仍然不划算。**小投影不该扇出整个线程池**——1 行的 matmul 分给
    8 个 worker，唤醒成本可能超过计算本身。
 2. **设备端 Q8_0 kernel 的带宽（最高优先级）**。PyTorch CUDA 在同一台机器上跑到
@@ -4074,55 +2925,6 @@ host 之间的近似差异足以翻这一步的 token（记录那次就翻了）
 
 ---
 
-### TODO-056: `--mmproj` + `--interactive` 会静默丢掉交互 REPL，按空提示跑一次 — ✅ 已完成（2026-12-06）
-
-**现象**：
-
-```sh
-printf 'What is 2+2?\n' | rust-model-inference --model occamy-Q8_0.gguf \
-    --mmproj mmproj-occamy-F16.gguf --interactive
-```
-
-不报错、不进 REPL，直接按**空的** `--prompt` 生成一次。模型回
-`Hello! How can I help you today?` —— 因为它根本没看到问题。
-同样的命令去掉 `--mmproj` 就正常（进 REPL、提示 19 token、答 `2 + 2 = 4`）。
-
-**根因**：`src/main.rs` 的分支顺序。带 `--mmproj`（且 arch 不是 `qwen3vl`）时，
-`else if !options.jev && (image.is_some() || … || (explicit_mmproj.is_some() && arch != "qwen3vl"))`
-先命中 → 走 `run_multimodal_with_video(..., prompt = options.prompt, ...)`，
-而 `--prompt` 为空 → 空提示跑一次就结束。交互分支在后面的 `else` 里，
-永远轮不到。`run_interactive_qwen35` 里也把 `mmproj_path` 写死成 `None`，
-所以即使进了 REPL 也用不上 mmproj。
-
-**归属**：main 既有（该分支与 Occamy 工作无关），影响所有带 mmproj 的
-qwen35 / qwen35moe / edge0 / qwen3vlmoe 家族。ZDTaichu5.0、Intern-Decision、
-PhysBrain 的入口矩阵都没有覆盖"交互 + mmproj"这一格，所以没被发现。
-
-**修复（2026-12-06）**：选择了「明确报错」而不是把 mmproj 塞进 REPL ——
-REPL 只读文本行，没有逐轮附加图片的输入方式，传进去也只能闲置。现在
-`src/main.rs::validate_interactive_mmproj` 在通用多模态分支入口检查
-`--mmproj` + 空 prompt + 无媒体，命中时在加载 mmproj 之前退出：
-
-```
-Inference error: --mmproj requires --prompt or media input; the interactive REPL
-has no image input, so the projector would be ignored (omit --mmproj for text chat)
-```
-
-（exit 1；`--prompt`、`--image`、`--video`、`--audio` 任一存在时行为不变。）
-`qwen3vl` 仍走它自己的 interactive 拒绝消息，不被这条覆盖。入口矩阵的回归
-测试是 `src/main.rs::tests::interactive_entry_rejects_mmproj_instead_of_dropping_it`，
-覆盖 prompt / 媒体 / mmproj / arch 的组合。
-
-本机验证（Qwen3-0.6B-Q8_0）：带 `--mmproj` + `--interactive` 现在 exit 1 并打印
-上面的错误；去掉 `--mmproj` 后同一份 stdin 仍正常进 REPL（19 token prompt，
-答 `2 + 2 = 4.`）。
-
-**关联**：`src/main.rs`（`validate_interactive_mmproj` + 多模态分支入口）、
-`src/app/text/generation.rs::run_interactive_qwen35`（mmproj 仍写死 None；本轮
-不扩展 REPL 的媒体输入）。
-
----
-
 ### TODO-057: qwen35moe（Occamy-1.0）的设备 decode 比 CPU 慢 4 倍 —— 每 token 320 次专家投影太碎
 
 **实测**（aarch64，Q8_0，8 线程，`--temperature 0`）：
@@ -4240,14 +3042,14 @@ PhysBrain1.5-2B、Qwen-Drive、LongCat 图像、Omni、BGE-VL-Screenshot，≥12
 | Vulkan | 762 ms | **没有任何 `scope=` 行** ✓ |
 
 CLI 接受 `--compute vulkan` 并如实报 `backend=partial mode=embedding` ✓，但耗时与 CPU 一样 ✓ →
-塔的 matmul 直接调 `Weight::forward` ✗，没有 `try_vulkan_rows` 分支 ✗（与 TODO-056 的
+塔的 matmul 直接调 `Weight::forward` ✗，没有 `try_vulkan_rows` 分支 ✗（与 TODO-058 的
 qwen35 CLIP 塔同一类缺口 ✓）。权重是 Q8_0/BF16/F32 ✓，设备侧格式都支持 ✓ → 补分支即可 ✓。
 
 **收益预估**：文本路径本来就快（0.8 s ✓ → 收益小 ✓）；媒体路径 50.8 s ✗ → 收益大 ✓，
 但要先做上面的批量化 ✓（否则单线程 + 设备提交开销会互相拖累 ✓）。
 
 **关联**：`src/models/embeddinggemma2/text.rs`、`src/models/embeddinggemma2/mod.rs`
-（`compute_media_embedding`）、`tests/embeddinggemma_2_vision_smoke.rs`、TODO-056。
+（`compute_media_embedding`）、`tests/embeddinggemma_2_vision_smoke.rs`、TODO-058。
 
 ---
 
@@ -4263,7 +3065,7 @@ qwen35 CLIP 塔同一类缺口 ✓）。权重是 Q8_0/BF16/F32 ✓，设备侧�
 | CPU kernel vs 上游 HF transformers 参考 | 0.05069 | 0.99873 |
 
 即：**设备的量化 matmul 与 CPU 的量化 matmul 本身就不一致** ✗（0.033 ✓），
-这与 TODO-056 的 F16 契约缺口同类 ✓ —— 设备侧的 Q8_0/BF16 归约（shader 的
+这与 F16 契约缺口同类 ✓ —— 设备侧的 Q8_0/BF16 归约（shader 的
 累加顺序/中间精度 ✓）与 CPU kernel 不同 ✓。
 
 **影响**：嵌入模型对向量敏感 ✓ —— 同一提示在 CPU 与 GPU 上会得到不同的 768 维向量 ✓
@@ -4288,7 +3090,7 @@ Gemma4 的单位 scale ✓），两边一致到 1e-5 ✓。
 把激活舍入到 F16（`round_f16_rte` ✓，对齐 ggml ✓），而 CPU 的 F16 kernel ✓
 （`src/ops/kernel/f16/neon.rs` ✓）只把**权重**转成 F32 ✓、激活保持 F32 ✓。
 也就是说**设备侧才是 ggml 语义 ✓，CPU 侧更精确 ✓** —— 差 0.0089 的方向与
-TODO-056 的 F16 契约缺口一致 ✓。
+F16 契约缺口一致 ✓。
 
 **待办**：
 
@@ -4303,7 +3105,7 @@ TODO-056 的 F16 契约缺口一致 ✓。
 **关联**：`src/ops/kernel/vulkan.rs`（`try_matmul` ✓）、
 `shaders/glsl/f16_matmul.comp`、`src/ops/kernel/f16/neon.rs`、
 `src/models/embeddinggemma2/text.rs`、`src/models/embeddinggemma2/vision.rs`
-（设备注意力 ✓）、`tests/embeddinggemma_2_device_parity.rs` ✓、TODO-056。
+（设备注意力 ✓）、`tests/embeddinggemma_2_device_parity.rs` ✓。
 ---
 
 ### TODO-061: Nemotron-3 Nano 4B 的 Mamba-2 SSM 层还没上设备
@@ -4776,39 +3578,6 @@ greedy byte 级一致——同一契约两侧成立，fresh 跨引擎对拍被 c
 `src/models/dflash/`、`src/models/qwen35/trunk/session.rs`、
 `src/app/text/runtime.rs`、TODO-072。
 
-### TODO-070: Qwen3.8-27B 的 Vulkan 路径在 Q8_0 档下不可用（FFN 太宽）
-
-**状态**：✅ 已修（#238）。
-
-**现象**：`--compute vulkan` 跑 `Qwen3.8-27B-Q8_0.gguf` 直接报
-
-```
-Inference error: Unsupported shape: invalid Vulkan matmul input width/stride
-```
-
-**原因**：Vulkan 的 Q8_0 matmul 有 `n_in > 16_384` 的上限
-（`src/vulkan/ops.rs` 的 `matmul_rows_push` 与 `src/vulkan.rs` 的
-`matmul_q8_0`）。Qwen3.8-27B 的 MLP down 投影是 `blk.N.ffn_down.weight` =
-17408×5120 的 Q8_0，即 `n_in = 17408`，超限。Holo4-27B 同样的 FFN 宽度没问题，
-因为它是 Q4_K/Q6_K，那个上限只针对 Q8_0。
-
-**根因是过期的守卫**：16384 来自旧 kernel —— 它把整行输入一次性放进 shared
-memory（`shared uint s_input[4096]`，512 个 block）。#166 起 Q8_0 的 kernel
-都按 64 个 block 分块暂存，shared memory 不再是约束，但 host 侧两处守卫没删。
-所以不需要改 shader，删掉守卫即可。
-
-**结果**（#238，本机 aarch64）：设备 Q8_0 kernel 对 CPU 归约（宽度 17408）逐位
-一致；16 步 greedy 的 15 个 token（含 EOS）CPU 与设备逐个相同；logits
-（248320 维）逐位一致（relative L2 = 0）。详见
-[UNIFIED_COMPUTE_VALIDATION.md](UNIFIED_COMPUTE_VALIDATION.md) 的
-「Q8_0 宽投影与 Qwen3.8-27B 的设备路径」一节。
-
-**仍未覆盖**：batch=64 的长行预填、图像路径（视觉塔仍在 CPU）、长上下文、
-AMD/Apple 驱动，以及 27B 以外的 Q8_0 宽投影模型。
-
-**关联**：#238、`src/vulkan/ops.rs`、`src/vulkan.rs`、
-`docs/develop/SUPPORTED_MODELS.md` 的 Qwen3.8 行。
-
 ### TODO-071: qwen35 家族的量化档与 llama.cpp 差约 1 ULP（默认 Q8_0 kernel 的累加顺序）
 
 **状态**：⚠️ 已定位，按误差界接受，未改默认 kernel。
@@ -5171,7 +3940,7 @@ Q8_0 的结果：与 CPU 的 PNG 差异 PSNR **69.78 dB**（max_abs 1/255），�
 与 `Q8_MATMUL_TILED_DP4A` 吃设备 int8 dot-product ✓✓。K-quant 家族只有一个标量
 kernel：它的**块缩放 int32 累加塞不进 int8 dot product** ✓✓（Q8_0 的量化把乘积
 压在 int8 内 ✓✓），要吃 DP4A 得写一个「块缩放 + int32 提升」的 int8 dot
-kernel —— 那是 TODO-032 量过的完整 shader 项目 ✓✓。
+kernel —— 那是 Q4_K/Q5_K/Q6_K DP4A 量过的完整 shader 项目 ✓✓。
 
 ⇒ **模型层按权重量化格式选后端** ✓✓：Q8_0 的 DiT 走设备 ✓✓，K-quant 的 DiT 留在
 CPU 范围 ✓✓。
@@ -5189,7 +3958,7 @@ CPU 范围 ✓✓。
 CPU kernel 不变 ✓✓），**整批投影走设备** ✓✓ ✓✓。
 
 **仍然剩下的缺口**：K-quant 的 DiT 在设备上没有优势 ✓✓ ⇒ 要么给 K-quant 写设备
-kernel（TODO-032 ✓✓），要么这类模型就该留在 CPU ✓✓。
+kernel（Q4_K/Q5_K/Q6_K DP4A 的结论 ✓✓），要么这类模型就该留在 CPU ✓✓。
 
 **踩过的两个坑，记下来**：
 
@@ -5203,7 +3972,7 @@ kernel（TODO-032 ✓✓），要么这类模型就该留在 CPU ✓✓。
 **关联**：`src/models/diffusion/ernie_image/{gpu.rs,dit.rs,mod.rs}`、
 `src/models/diffusion/ernie_image/text.rs`（文本编码器留在 CPU ✓✓）、
 `src/ops/kernel/q4_k.rs`、`src/ops/kernel/q8_0/parallel.rs`、
-[TODO-032](#todo-032-q4_kq5_kq6_k-在-gpu-上没有-dp4a-kernel8b-q4_k_m-比-cpu-慢-176-倍---已完成2026-11-23)。
+Q4_K/Q5_K/Q6_K 的 DP4A 工作（已完成）。
 
 ### TODO-075: Qwen-Image-2.1 的基础版设备路径 —— 现在能跑了，但与 CPU 的差异和那个偶发的首轮差异都还没定位
 
@@ -5682,238 +4451,6 @@ let host_writes_early = self.ops.staging.is_none();
 `src/vulkan/ops.rs`（`BatchedLinearRuntime::matmul_rows`）、
 [SUPPORTED_MODELS.md](SUPPORTED_MODELS.md)（Idol 行）。
 
-### TODO-080: aarch64 的 Q4_K 有两套互不相同的实现，GPU 落在中间 — ✅ 已完成（2026-12-01）
-
-**状态：Q4_K / Q5_K 已修复并验证**（2026-12-01，aarch64 实测 + x86 交叉编译执行
-验证）。Q4_K 与 Q5_K 的 GPU 路径现在与**本机**的 CPU 内核逐位一致 —— 普通路径、
-cooperative 路径、tiled DP4A 路径三条都一致；而且**不再按架构分叉**：CPU 侧的
-AVX2 与 NEON 两个内核现在实现同一套「规范顺序」，GPU 只有一份 shader。
-
-Q2_K / Q3_K / Q6_K 仍未一致，另立 [TODO-081](#todo-081-aarch64-的-q2_kq3_kq6_k-仍与本机-cpu-内核不逐位一致)。
-
-#### 原条目的记录（2026-11-30）
-
-2026-11-30 在 aarch64 上跑全量 lib 套件时发现，与 #281 的
-Q4_K/Q5_K tiled DP4A 路径相关。**这是 main 上已存在的问题，不是 TODO-036
-引入的**：在 `5214caef` 上单独跑同一个测试，失败数字完全一样。
-
-**现象**：合成权重（Q4_K，n_in=1024，rows=4）下，GPU 输出与 CPU 的
-`vec_dot_q4k_q8k` **872/2048 不同**，最大差 **416 ULP**（绝对差 1.14e-5）——
-不是舍入差，是算法不同。
-
-**三方的关系**（同一批数据）：
-
-| 比较 | 不同数 | 最大 ULP |
-|---|---|---|
-| GPU vs aarch64 的 NEON 参考 | 872/2048 | 416 |
-| GPU vs 标量参考 | 1566/2048 | 4096 |
-| **aarch64 的 NEON 内核 vs 标量参考** | **1586/2048** | **3680** |
-
-⇒ 根因是 **aarch64 上有两套互不相同的 Q4_K 实现**：
-`vec_dot_q4k_q8k` 在 aarch64 上派发到 `neon_k::vec_dot_q4k_q8k_neon`
-（`src/ops/quant/mod.rs`），而标量/AVX2 版本是另一套归约；基线里
-`ops::quant::neon_k::tests::q4k_neon_matches_scalar_multi_block` /
-`_single_block` 两条失败说的就是这件事。GPU 的 Q4_K 路径用
-`push[14] = 1`（`src/vulkan/ops.rs` 的 aarch64 分支）切到「每块先整数归约」
-模式，本来是为了跟 NEON 内核对齐，但两边的**结构**仍不同。
-
-**为什么它现在才炸**：`#281` 的 `q4_k_matmul_tiled_dp4a.comp` 注释里明写
-「must match `vec_dot_q4k_q8k_avx2` bit for bit」，即它转录的是 **x86 AVX2**
-的 CPU 内核（8 lane f32 fma + `hsum_ps` 宽对树）。在 aarch64 上 CPU 内核是
-NEON 版 ⇒ 新的 tiled 路径与 CPU **结构上**就不可能一致。该路径默认关闭
-（`RMI_GPU_KQUANT_TILED=1` 才开），但 `ops.rs` 里那句注释「the shaders are
-bit-exact against the CPU AVX2 kernels either way」在 aarch64 上是错的
-（对的是 AVX2 内核，不是本机内核）。
-
-#### 三处更正（2026-12-01 实测）
-
-1. **归因错了**：失败的不是 `#281` 的 tiled DP4A 路径，而是**默认的普通路径**
-   （`q4_k_matmul.comp`）。`src/vulkan/matmul_iq.rs` 的
-   `q4_k_tiled_tail_chunk_bitwise` 走的是普通路径（`RMI_GPU_KQUANT_TILED`
-   默认关闭），实测失败 872/2048 —— tiled 路径当时根本没被这个测试碰到。
-   把 `RMI_GPU_KQUANT_TILED=1` 打开后，失败数字变成 0/2048（新的 NEON 转录
-   之前是同样的 872/2048，说明它也是错的）。
-2. **「每块先整数归约」模式确实存在，缺的是项的顺序**：普通路径的 NEON 模式
-   （`push[14] = 1`）把 main 项与 min 项**先相加**再累加，而 CPU 的 NEON 内核
-   是**先减 min 项、再加 main 项**（两次独立的舍入）⇒ 差 1 ULP。整数部分
-   （`main_sum`、`min_sum`）两边完全一致，差的只有这两步浮点运算的**次序**。
-3. **rows=1 走的是另一个 kernel**：`token_rows == 1` 时 `record_linear_dispatch`
-   换成 cooperative kernel（`q4_k_matmul_cooperative.comp`），它的 NEON 模式有
-   **同样的项顺序问题**，而且 **Q5_K 的 cooperative kernel 根本没有 NEON 模式**
-   （只有 x86 结构）⇒ rows=1 的 Q5_K 与 CPU 差得更多。这一条只有把 rows=1
-   单独测才看得出来：rows≥2 全对、rows=1 全错，而两者用的是不同的 shader。
-
-#### 第二阶段：统一到一份「规范顺序」（2026-12-01）
-
-第一阶段（`#293` 的前三个提交）是**按架构分叉**修的：aarch64 用一份转写、
-x86 用另一份，shader 按 `cfg!(target_arch)` 在编译期选 slot。这能修好「GPU 与
-**本机** CPU 不一致」，但留下了两个问题：
-
-* GPU 侧要维护**两份** K-quant shader（`*_neon.comp` 与原文件），改动要同步两
-  遍，而两遍的差别只是 F32 运算的**次序** —— 这种差别肉眼 review 看不出来，
-  只有逐位比较能查。
-* CPU 侧仍是**两套**内核（AVX2 8-lane 宽对树 vs NEON 单累加器），它们彼此**不
-  逐位一致**。于是「GPU 对上谁」这个问题没有答案：x86 上 GPU 对 AVX2，
-  aarch64 上 GPU 对 NEON。
-
-第二阶段的做法是**反过来定规范**：先在 CPU 侧定一份两边都实现的「规范顺序」，
-GPU 再去转录它，于是**只有一份 shader**、**没有架构分支**。
-
-**规范顺序 = i32-first**（`src/ops/quant/kquant_i32_first.rs`，与平台无关）：
-
-* 每 super-block 先在**整数**里把 8 个 group 的 scaled 乘积精确求和
-  （整数和与 SIMD 宽度无关 ⇒ 任何宽度算出同一批 bit），再乘 scale、逐块累加；
-* **min 修正先减**、**main 项后加**，各自独立舍入（不融合）；
-* Q5_K 另有 4 个 position class 的 f32 累加器（用 fused multiply-add）+ 一个
-  独立的 correction 累加器，收尾用成对树 `((s0+s1)+(s2+s3))`。
-
-这份参考实现的**可执行定义**是：它与**现有** aarch64 NEON 内核**逐位一致**
-（本机实测），所以它不是新发明，而是把已有内核用普通 Rust 写出来。
-
-**CPU 侧的改动**：
-
-| 内核 | 改动 |
-|---|---|
-| aarch64 NEON | 不动（本来就是规范顺序；它是这份规范的事实来源） |
-| x86 AVX2（Q4_K） | 改成规范顺序：单累加器 + 每块先整数求和 + min 先减 main 后加 |
-| x86 AVX2（Q5_K） | 改成规范顺序：4 个 class 累加器（fma）+ 独立 correction |
-| 标量 | 不动（它是 llama.cpp 对齐的参考；oracle 全跑 `RMI_SCALAR=1`） |
-
-AVX2 改写后**浮点工作量变少**：8-lane 向量 fma + 末尾宽对树 ⇒ 1 次标量 fma，
-末尾树消失。
-
-**x86 的 CPU 数值会变，aarch64 的不会**：AVX2 改写成规范顺序后，x86 上 CPU 的
-结果不再与 `main` 逐位相同（aarch64 上 CPU 一个字节都没动，因为 NEON 内核本来
-就是规范顺序的事实来源）。长文本的 greedy 解码因此可能在某个 token 上分叉：
-2026-12-03 在 x86_64 上实测，同一个 prompt（96 token）下 `main` 的 CPU 输出与
-本分支的 CPU 输出在第一句之后就分叉——两边都是通顺的文本，只是选词不同。
-
-**x86_64 + NVIDIA L20 的复核**（2026-12-03，真权重 `Qwen3-0.6B-Q4_K_M.gguf` /
-`Qwen3-0.6B-Q5_K_M.gguf`，取自 ModelScope `unsloth/Qwen3-0.6B-GGUF`）：
-
-| 检查 | 结果 |
-|---|---|
-| `vulkan::matmul_iq::gpu_cpu_parity` | 9 passed / 0 failed；Q2_K / Q3_K / Q4_K / Q5_K / Q6_K 的投影 GPU↔CPU **逐位一致**（q6_k 151936 行） |
-| `q4_k_tiled_all_shapes_bitwise` | 四种形状 × rows=1/4 全部 0/N differ |
-| `q4_k_tiled_tail_chunk_bitwise` | n_in=3072 尾块：Q4_K / Q5_K 各 0/16192 differ（rows=253） |
-| `q5_k_tiled_gpu_matches_cpu_bitwise` | 607744 个值逐位一致 |
-| E2E `Qwen3-0.6B-Q4_K_M --compute vulkan --kv-cache f16` | 与同次运行的 CPU 输出逐 token 相同；`vk_ops_check` 的 K-quant 算子 `max_abs=0.000e0` |
-
-**GPU 侧的改动**：
-
-* 普通路径（`q4_k_matmul.comp` / `q5_k_matmul.comp`）：删掉 `push[14]` 的模式
-  分支，只留规范顺序那一支。
-* cooperative 路径（`q4_k_matmul_cooperative.comp` /
-  `q5_k_matmul_cooperative.comp`）：同样删掉模式分支。
-* tiled DP4A 路径：`*_neon.comp` 的内容**取代**原文件（那份本来就是规范顺序
-  的转录），`_neon` 文件删除 ⇒ 算子表从 94 回到 **92**，`cfg!(target_arch)` 选
-  slot 的分支删除。
-* `src/vulkan/kquant_neon_parity.rs` → `src/vulkan/kquant_parity.rs`：对照的
-  对象从「本机 NEON 内核」改成**规范顺序参考实现**，且去掉
-  `target_arch = "aarch64"` 限制 ⇒ x86 CI 也能跑这条转录检查。
-
-#### 第三处更正：#293 的 cooperative 路径把 barrier 放在非统一控制流里
-
-第二阶段开工时先跑了一遍 `vk_ops_check --formats q5_k --rows 4`，**失败**：
-`rows=4 slot=0 index=32 batched=0xc2645c5c single=0xc490d7f8` —— 两条 GPU
-路径（普通路径与 cooperative 路径）差了 20 倍，不是舍入差。
-
-**这不是第二阶段引入的**：`git stash` 掉第二阶段的全部改动，回到 #293 的
-提交 `cfdf85b1`，同一条命令同样失败；而 main（`2599e25e`）通过 ⇒ **#293 的
-第一个提交 `1750fdb5` 引入了这个回归**。
-
-**根因**：#293 给 **Q5_K 的 cooperative** kernel 新增的「NEON 模式」把
-`barrier()` 放在了 `if (valid_row)` **里面**：
-
-```glsl
-if (valid_row) {
-    ...
-    if (pc.input_sum_word == 1u) {
-        main_parts[invocation] = partial;
-        barrier();                       // <- 非统一控制流里的 barrier
-```
-
-`valid_row` 因 invocation 而异（一个 workgroup 的 64 个 invocation 覆盖 8 行，
-行数不够时后面的行没有行可算）⇒ **部分 invocation 执行 barrier、部分不执行** ⇒
-同步错乱，`main_parts` 里读到的是别的 super-block 残留的值。Q4_K 的
-cooperative kernel 里 barrier 恰好在 `valid_row` 之外，所以 Q4_K 没炸 ——
-**Q4_K 的正确是巧合，不是设计**。
-
-**修法**：把 shared memory 的写入与 barrier 一起移出 `valid_row`，并让没有
-自己那一行的 invocation 写 0：
-
-```glsl
-main_parts[invocation] = valid_row ? partial : 0;
-barrier();                               // <- 统一控制流
-```
-
-两个 cooperative kernel 现在都是这个写法。
-
-**这个回归为什么 CI 没抓到**：`vk_ops_check` 是 example，CI 只编译它、不运行
-（需要 Vulkan 设备）；而 #293 的验证只查了「Q5_K rows=1」（走 cooperative 路径
-的**成功**用例），没查 rows=4（普通路径与 cooperative 路径的**一致性**）——
-两者不一致时，只有把两条路径放在一起比才会露出来。
-
-#### 修完的实测
-
-aarch64（本机，真 GPU 设备）：
-
-| 检查 | 修前 | 修后 |
-|---|---|---|
-| Q4_K 合成权重 rows=4（普通路径） | 872/2048 不同 | **0/2048** |
-| Q4_K 真实权重 rows=1 / rows=4（cooperative 路径） | 898/2048 不同 | **0/2048、0/8192** |
-| Q5_K 合成权重 rows=1（cooperative 路径） | 与 CPU 不一致 | **0/512** |
-| Q4_K / Q5_K tiled DP4A（`RMI_GPU_KQUANT_TILED=1`） | 与 CPU 不一致 | **0/2048、0/16192** |
-| 全量 lib | 23 failed | **22 failed**（零新增，且 `q4_k_tiled_tail_chunk_bitwise` 由失败转为通过） |
-
-第二阶段（统一到规范顺序）之后的实测：
-
-| 检查 | 结果 |
-|---|---|
-| `vk_ops_check --all-formats --rows 4`（普通路径 vs cooperative 路径） | 全格式通过；Q4_K 与 Q5_K 的 `max_abs=0`（逐位一致） |
-| `vulkan::matmul_iq::gpu_cpu_parity`（真模型权重，真 GPU） | **9 passed / 0 failed**；Q4_K/Q5_K 的 rows=1/rows=4/尾块全部 `0/N differ` |
-| 全量 lib | **1993 passed / 22 failed**，与基线失败集**零新增** |
-| 真模型端到端（Qwen3-0.6B-Q4_K_M，CPU vs Vulkan） | CPU 侧输出与基线**逐 token 相同**（数值未变）；GPU↔CPU 的 logits 相对 L2 从 **1.427194e-1** 降到 **6.678198e-2**（缩小 2.14 倍），仍超合同门限 5e-2 |
-
-**关于最后一行**：K-quant 的**投影**现在逐位一致了，剩余的 GPU↔CPU 差异来自
-K-quant 之外的算子（attention 的归约顺序、softmax 等，见
-[TODO-036](#todo-036-的-close-out-2026-11-30)）。合同门限（5e-2）超得不多，
-但**本条目不负责把它压下去** —— 那是 TODO-036 的范围。
-
-CPU↔GPU 的**文本**输出在两个分支上都会分叉（例如 "Water boils at" 这条
-prompt，CPU 与 Vulkan 在第 8 个 token 后就不同），这在 main 上**同样**存在
-（基线的 Vulkan 输出是 "...at standard atmospheric pressure."，本分支是
-"...at standard atmospheric pressure. At higher pressures..."）⇒ 不是本条目
-引入的，而是 greedy 解码在浮点尾数上的分叉。
-
-x86_64（交叉编译后用 qemu 执行，AVX2/FMA 可用）：
-
-| 检查 | 结果 |
-|---|---|
-| `q4k_avx2_matches_the_i32_first_order`（AVX2 vs 规范顺序，逐位） | **通过** |
-| `q5k_avx2_matches_the_i32_first_order`（AVX2 vs 规范顺序，逐位） | **通过** |
-| `q4_k_shader_arithmetic_matches_the_shared_order`（转录 vs 规范顺序，逐位） | **通过** |
-| `q5_k_shader_arithmetic_matches_the_shared_order`（转录 vs 规范顺序，逐位） | **通过** |
-| `q4k_shared_order_is_close_to_the_scalar_kernel`（规范顺序 vs 标量，容差 1e-3） | **通过** |
-| `q5k_shared_order_is_close_to_the_scalar_kernel`（规范顺序 vs 标量，容差 1e-3） | **通过** |
-| 全量 lib（排除 qemu 的 TCG 不支持的 AVX512 模块） | 1929 passed / 24 failed，与 main 的**失败集完全相同**（零新增、零减少） |
-
-⇒ x86 的 AVX2 内核与 aarch64 的 NEON 内核现在**逐位一致**（都等于规范顺序），
-GPU 也等于它们。这是本条目第一次有跨架构的结论。
-
-**规范顺序 vs 标量内核**：标量内核是 llama.cpp 对齐的那个，它与规范顺序**不逐位
-一致**（标量每组一个 f32 累加器、最后才把八个加起来；规范顺序先在整数里求和、
-每块舍入一次），差的正是最后几位。但两者必须**数值接近** —— 这条检查是「计算
-正确性」的独立证据：一条只与 NEON 内核对齐的参考实现，只能证明「参考与实现互相
-一致」，证明不了顺序本身对（一个错的 scale 或错的分组同样自洽）。
-
-**权重数据**：这些测试用的 f16 权重必须落在**可用范围**里 —— 原始字节流不行：
-65536 个 f16 位型里有一半是 inf/NaN，剩下的跨 2^-24 到 2^15，拿来当权重会让点积
-溢出成 NaN，而 NaN 说明不了任何归约顺序的事。
-
-**与 TODO-036 的关系**：无。本条目属 K-quant 的 GPU↔CPU 位对齐，与
-rms_norm / softmax 的归约顺序无关；TODO-036 的结论不依赖它。
-
 ### TODO-081: aarch64 的 Q2_K/Q3_K/Q6_K 仍与本机 CPU 内核不逐位一致
 
 2026-12-01 在 aarch64 上实测（合成权重，n_in=1024、rows=4、n_out=128，
@@ -5942,354 +4479,23 @@ Q4_K/Q5_K 之外的三个 K-quant 格式）：
 本身是正确的（差 1–18 ULP，不崩溃、不出乱码），但「Q4_K/Q5_K 之外的 K-quant
 在 GPU 上与 CPU 逐位一致」这句话现在**不成立**，不要那样写。
 
-**与 TODO-080 的关系**：TODO-080 收的是 Q4_K / Q5_K（两个格式、三条 GPU 路径
+**与 Q4_K/Q5_K 工作的关系**：那部分收的是 Q4_K / Q5_K（两个格式、三条 GPU 路径
 ——普通路径、cooperative 路径与 tiled DP4A 路径）；本条目是剩下三个格式。
 
-TODO-080 第二阶段确立的「规范顺序」（i32-first，见
-`src/ops/quant/kquant_i32_first.rs`）给了这三个格式一条可复制的路子：把本机
+`src/ops/quant/kquant_i32_first.rs` 里确立的「规范顺序」（i32-first）
+给了这三个格式一条可复制的路子：把本机
 CPU 内核的结构（Q2_K/Q3_K 是标量结构、Q6_K 是 NEON 结构）写成一份**与平台
 无关**的参考实现，再让 CPU 内核与 GPU shader 都对着它对齐。但这三个格式的
 CPU 内核各自只有一种实现（标量 / NEON），没有「两个架构各一种」的矛盾要
-消，所以做法与 TODO-080 不同：不是统一两份，而是**把现有那一份**定成规范。
+消，所以做法与 Q4_K/Q5_K 的统一不同：不是统一两份，而是**把现有那一份**定成规范。
 本条目还没做。
 
+**TODO-082 结案后仍留的测试缺口**（2026-12-05）：
 
-### TODO-082: K-quant 的 CPU 侧 parity 模拟只覆盖 tiled shader，默认 row 与 cooperative 两条路径没有对照 — ✅ 已完成（2026-12-05）
+- Lavapipe 上 Q5_K 只能验到容差（llvmpipe 不做融合乘加）；硬件设备上仍逐位。
+- `iq_and_k_quant_gpu_matches_cpu_bitwise_on_real_weights` 仍跳过软件 ICD、依赖本地模型。
+- 源码绑定只读 GLSL 的 F32 层；真实模型形状与只在硬件上出现的驱动行为仍有盲区。
 
-**状态：已完成**（2026-12-05）。两层，互补：
-
-* `src/vulkan/kquant_parity.rs` 的模拟矩阵是 Q4_K/Q5_K × {row, cooperative, tiled} 六份
-  shader，每份逐位等于 `kquant_i32_first.rs` 的规范顺序，并且每份的 F32 语句序列都与
-  shader 源码绑定——改一条语句测试就红。它管的是**舍入顺序**。
-* 设备测试 `k_quant_gpu_matches_cpu_bitwise_on_synthetic_weights` 让真 shader 跑合成权重，
-  不依赖模型文件、不跳过软件 Vulkan。CI 的 `vulkan` job 在 Lavapipe 上跑它两遍（默认一遍、
-  `RMI_GPU_KQUANT_TILED=1` 一遍），六份 shader 都到。它管的是源码绑定看不见的**整数部分**：
-  取错 nibble、用错 scale、`qh` 的位对应错、尾块寻址错。
-
-#### 完成记录（2026-12-05）
-
-动了三处：`src/vulkan/kquant_parity.rs`（转写、绑定、测试向量）、`src/vulkan/matmul_iq.rs`
-（新测试，外加两处注释更正）、`.github/workflows/ci.yml`（一步），以及 `src/vulkan.rs` 里
-模块声明的一行（见下面「只给测试用」）。shader、SPIR-V、非测试代码的逻辑都没改。
-
-**做了什么**：
-
-- **转写**：row 两份（`q4_k_matmul.comp` / `q5_k_matmul.comp`）的整数部分按 shader 的 lane
-  布局重放——每个 lane 持有每个 32 值组里的 4 个位置；Q4_K 的一个 word 同时装着一对组的
-  低 / 高 nibble，Q5_K 的第 5 位来自 `qh`——F32 语句逐条照抄。cooperative 两份等于 row 的
-  转写：八个 lane 交换的是同样的整数，之后执行的是同样的语句，所以写成带说明的薄包装。
-  tiled 两份只改名（`q4_k_tiled_shader_dot` / `q5_k_tiled_shader_dot`），函数体没动。
-- **源码绑定**：`float_statements` 按顺序取出每份 shader 里所有涉及 F32 的行，测试断言它与
-  转写时固定的语句序列完全相同（六份分别是 12 / 14 / 15 / 22 / 20 / 24 条）。失败消息指出
-  是第几条、现在读作什么。
-- **变异测试**：对每份 shader 施加会改变累加顺序的改动——交换两条加法、把乘法融进加法、
-  先把 lane 转成浮点再求和、重新结合两个乘积——共 22 处，绑定都必须变红。
-- **被固定的语句确实决定位值**：每种被打乱的顺序都要在至少一个测试向量上与规范顺序逐位
-  不同，否则绑定固定的就是一句摆设。为了做到这一点踩了三个坑，都记在测试的注释里：
-  - 差异会在中途出现、又在结尾前「愈合」。只比较整条向量的最终值时，「主项融合」在
-    seed 1–5 上都与规范顺序相同；逐个前缀（1 到 16 个 super-block）比较，6 个 seed 里
-    才有 13 处不同。所以测试比较每一个前缀。
-  - 「每条 lane 先转 F32 再求和」在随机数据上看不出来：每条 lane 的部分和与浮点累加都
-    小于 2^24 时两种做法都是精确的。要一个饱和向量（nibble 全 15、scale 全 63、激活全
-    127，再压低两个 nibble）才差出 1 ulp。
-  - 余量最薄的是「两个乘积重新结合」：约 1% 的 super-block 上才改变舍入。
-- **NaN 不能逐位比**：原始随机字节流里 1/32 的 f16 是 inf 或 NaN。seed 4 的 `dmin` 是个
-  sNaN 时，参考实现得到 `-NaN`、转写得到 `+NaN`。两段源码的语句相同，但 LLVM 把转写里的
-  「加上取负后的项」编成了 `vsubss`（减去未取负的项），而参考实现里取负是独立的一步；
-  x86 的减法不翻 NaN 的符号位，IEEE 754 也不规定运算产生的 NaN 的符号。所以原始字节流
-  那一族按「相同，或两边都是 NaN」比，有限 scale 那一族严格逐位（并断言结果有限）。
-- **设备测试**：`matmul_iq.rs` 的 `k_quant_gpu_matches_cpu_bitwise_on_synthetic_weights`。
-  权重来自 `kquant_parity::vectors`（测试专用的合成权重，f16 scale 都是有限值）。rows=1
-  走 cooperative，rows=4 走 row；设了 `RMI_GPU_KQUANT_TILED=1` 之后两遍都走 tiled。三种
-  行宽——256（单个 super-block）、2048（刚好一个满块）、3072（8 + 4，带尾块）——列数 250
-  （不是 8 的倍数，最后一个 workgroup 不完整）。
-- **Lavapipe 上 Q5_K 不逐位**：Q4_K 在 llvmpipe 上条条路径逐位；Q5_K 在 `n_in=2048` 上有
-  119/250（cooperative）、416/1000（row）个值与 CPU 不同，差 1–16 ulp（`n_in=256` 时逐位：
-  只有一块时 `fma(a, b, 0)` 与先乘后加相同）。llvmpipe 把 `fma(a, b, c)` 编成先乘后加：
-  它的输出与 CPU 的「不融合」算法逐位比，256/256、1024/1024 全等；相对「各项绝对值之和」
-  的偏差最大 1.1e-7。所以软件设备上只有 Q5_K 给容差——各项绝对值之和的 2^-20，比实测高
-  约 8 倍——其余一律逐位。「shader 里保留 fma」归源码绑定管。
-- **`kquant_parity` 模块改成只给测试用**（`#[cfg(all(test, feature = "vulkan"))]`）：它的
-  函数在非测试构建里本来就没被调用，`cargo check --features vulkan --lib` 为它报 14 条
-  "never used"，改后 0 条。
-- **clippy**（`cargo clippy --features vulkan --profile test --lib`；CI 不跑它）：整个 crate
-  约 2400 条警告、20 个 error，都在别的文件里，原来就有。新代码上只有风格提示；转写里
-  `block_total = block_total + minimum_term;` 这种写法是有意的——逐行对应 shader 的语句，
-  不写成 `+=`——加了带理由的 `#[allow(clippy::assign_op_pattern)]`。
-
-**验收**：
-
-- CI 等价的过滤串 `vulkan::kquant_parity::tests::`：4/4 通过
-  （`cargo test --profile release-fast --features vulkan --lib`）。
-- 在真实文件上对调 `q4_k_matmul.comp` 的两条累加语句、重新编译：
-  `every_shader_s_float_statements_are_the_transcribed_ones` 变红，消息是
-  「statement 8 reads `block_total = block_total + main_term;`, not
-  `block_total = block_total + minimum_term;`」。已还原。
-- 真机（Intel Graphics (MTL)，`Qwen3-0.6B-UD-Q3_K_XL.gguf`）：
-  `vulkan::matmul_iq::gpu_cpu_parity::iq_and_k_quant_gpu_matches_cpu_bitwise_on_real_weights`
-  通过，Q4_K / Q5_K 的 rows=1（cooperative）与 rows=2（row kernel）都与 CPU 逐位相同。
-  这是改动前就有的基线，转写与它一致。
-- 合成权重的设备测试，四种组合都通过（`--profile release-fast`）：核显默认 / 核显
-  `RMI_GPU_KQUANT_TILED=1` 三种行宽全部逐位；Lavapipe 默认 / Lavapipe tiled 上 Q4_K 逐位、
-  Q5_K 在容差内。
-- **注入整数错误**：在 `q5_k_matmul.comp` 的整数行里把 `qh` 的位移错一位，在
-  `q4_k_matmul_tiled_dp4a.comp` 里把低 nibble 掩码 `0x0f` 改成 `0x07`，重新生成 SPIR-V 后
-  编译（本机 `glslangValidator` 重建的 SPIR-V 与仓库里的逐字节相同）。源码绑定 4/4 仍然
-  全绿——它只看浮点行；设备测试在核显和 Lavapipe 上都变红：默认那遍
-  `q5_k rows=4: GPU vs CPU 1024/1024 values differ`，tiled 那遍在 `q4_k rows=1` 就红
-  （做这一步时测试还只有一种行宽）。已还原，`bash scripts/vulkan-shaders.sh check` 通过。
-- CI 的原样命令（dev profile、`--locked`、`--ignored`）在本机 Lavapipe 上两遍都跑通，每遍
-  约 3.7 秒；同一个 dev profile 二进制在核显上两遍也通过。
-
-**对原条目的更正**：
-
-- 「× {NEON 模式, 可移植模式}」这一维已过时：规范顺序（TODO-080）统一之后 shader 不再
-  分模式。现在的矩阵是 2 个格式 × 3 条路径。
-- 第 3 点（cooperative 的 per-block barrier）落到转写上，就是「整数在 barrier 之后才乘
-  block scale」——也就是 cooperative 转写等于 row 转写这件事本身，不需要单独的顺序。
-- 第 2 项「给 CI 加一个软件 Vulkan runner」也过时了：CI 的 `vulkan` job 早就装了 Lavapipe
-  （`mesa-vulkan-drivers`），并在上面跑别的算子的设备测试（`batched_linear_device_review_`、
-  idol 的 device attention、RMS norm 的两条）。缺的只是把 K-quant 的一条放进去。
-- 「rows=1 走 cooperative」只在没有设 `RMI_GPU_KQUANT_TILED` 时成立。设了之后 tiled kernel
-  不等第二行，单行也走它——cooperative 的切换发生在普通路径里，开了 tiled 根本不进普通
-  路径；注入实验里 tiled 那遍在 `q4_k rows=1` 就红，是直接证据。`matmul_iq.rs` 里原来两个
-  tiled 测试的注释写的是「tiled 只在多于一行时才走」，已改正。
-
-**没做的 / 仍然缺的**：
-
-- **Lavapipe 上 Q5_K 只能验到容差。**llvmpipe 不做真正的融合乘加，所以「把 `fma` 拆成乘加」
-  这种改动在 CI 的设备测试上看不出来（只差 1–2 ulp）——那归源码绑定管。硬件设备上仍是逐位。
-- `iq_and_k_quant_gpu_matches_cpu_bitwise_on_real_weights` 没动：它仍然跳过软件 ICD 并报
-  `ok`，依赖本地模型文件，只在有 GPU 的机器上有意义。CI 上跑的是合成权重，不是真实张量。
-- 源码绑定只读 GLSL 文本的 F32 层。整数部分现在由 CI 上的设备测试查；它查不到的仍有
-  两类：真实模型特有的形状（合成测试覆盖的是 256 / 2048 / 3072 三种行宽），以及只在
-  硬件设备上才出现的驱动行为。
-
-#### 原条目的记录（2026-12-02）
-
-**现状**（2026-12-02 review `#293` 时查证）：`src/vulkan/kquant_parity.rs` 只对两份
-tiled DP4A shader（`q4_k_matmul_tiled_dp4a.comp` / `q5_k_matmul_tiled_dp4a.comp`）
-做了 CPU 侧算术模拟——把 GLSL 里的整数/浮点序列用 Rust 重放，再与 CPU 内核逐位比对。
-这份模拟的价值在于：**CI 的 x86 runner 上没有 GPU**，真机 shader 的位级一致性没法在
-CI 里验；能在 CPU 上重放的 shader，至少能挡住「改了 shader 里的项顺序」这类回归。
-
-**缺口**：另外两条 K-quant GPU 路径**没有**任何 CPU 侧对照：
-
-| 路径 | shader | 谁在用 | CPU 侧模拟 |
-|---|---|---|---|
-| row（默认） | `q4_k_matmul.comp` / `q5_k_matmul.comp` | rows ≥ 2 的投影 | **没有** |
-| cooperative | `q4_k_matmul_cooperative.comp` / `q5_k_matmul_cooperative.comp` | rows = 1（`forward_token` 每步只提交 1 个 token ⇒ resident decode 的常态） | **没有** |
-| tiled DP4A | `*_matmul_tiled_dp4a.comp` | `RMI_GPU_KQUANT_TILED=1`（默认关） | 有 |
-
-也就是说，**默认路径**与**resident decode 实际走的那条路径**都没有回归网；而
-TODO-080 那次翻车（默认 row 路径错、rows=1 走的是另一个 kernel）恰恰是「只测了
-tiled 就以为全绿」的直接后果。
-
-**待做**：
-
-1. 在 `src/vulkan/kquant_parity.rs` 里把模拟扩到 row 与 cooperative 两份 shader，
-   矩阵为 Q4_K/Q5_K × {row, cooperative, tiled} × {NEON 模式, 可移植模式}，每格都要
-   逐位等于 `src/ops/quant/kquant_i32_first.rs` 的规范顺序。
-2. 或者（更彻底）给 CI 加一个软件 Vulkan runner（lavapipe / SwiftShader）跑真机
-   shader，让 `vk_ops_check` 的算术对拍也能进 CI。
-3. 扩模拟时注意 cooperative shader 的 **per-block barrier**：`q*_matmul_cooperative.comp`
-   在同一 super-block 内必须等齐 8 个 lane 的整数部分才能乘 block scale，这是
-   「共享顺序」的必然代价（见 TODO-080），不是实现疏忽——模拟要按这个顺序重放。
-
-**验收**：模拟矩阵全绿，且新加的用例在故意打乱一项 shader 累加顺序时必须变红
-（否则说明模拟没有真的约束住顺序）。
-
-### TODO-083: K-quant 的整数水平求和还是写回内存再读，可以换成 shuffle 链 — ✅ 已结案（2026-12-05）
-
-**状态：无需改代码**（2026-12-05，x86 实测）。原条目的前提不成立——那两处 store + reload
-在机器码里本来就是寄存器内的 shuffle 链，没有内存往返可省。手写 shuffle 链试过：结果
-逐位相同，但在仓库的两种构建配置下都没有收益，所以**没有保留**；只把
-`hsum_epi32_128` / `hsum_epi32_256` 上「shuffle 链更快」的注释改成了实际情况。
-
-#### 结案记录（2026-12-05）
-
-**前提不成立**：改动之前就反汇编看过——in-crate（rustc 1.100，`release-fast`）与独立程序
-（rustc 1.75）里，`hsum_epi32_128` / `hsum_epi32_256` 的 store + reload 都被编译成寄存器内的
-`vpshufd` + `vpaddd` 链，收尾一条 `vcvtdq2ps`；两个内核的循环里只有加载、没有存储。
-「写回内存再读」是读源码得出的印象。
-
-**手写链试过，in-crate 没有收益。** 两个 helper 换成 `avx2_k.rs` 的 `hsum_i32` 那种写法，
-调用点不动，逐位对拍全过。调用面核实过：两个 helper 是模块私有的，只有 Q4_K / Q5_K
-两个 AVX2 内核里的 3 处调用，没有别的算子在用。用同一个 rustc 1.100 对比改动前后的
-二进制：
-
-| 构建 | Q4_K 点积循环尾部 | Q5_K |
-|---|---|---|
-| `release-fast`（thin LTO，16 CGU） | 机器码相同：循环体各 177 条指令，指令的多重集合一致 | 相同 |
-| `release` 的 LTO 设置（fat LTO，CGU=1） | 旧代码**本来就是打包形式**；手写链只是把收尾的 `vpunpckldq` + `vpaddd` 换成一条 `vphaddd`，所在函数 657 → 654 条指令 | 指令流逐条相同（396 条） |
-
-第二行是在 `release-fast` profile 上给主 CLI 二进制加 `-C lto=fat -C codegen-units=1`
-链接得到的——`--lib` 配 fat LTO 时 rlib 里只有 bitcode，拿不到机器码——与 `release`
-profile 的 LTO / CGU 设置相同；没有单独跑完整的 `--release` 构建。
-
-「打包形式」指编译器已经把每个超块里 `d` / `dmin` 的解码并成一条 `vcvtph2ps`、两个
-scale 乘积并成一条 `vmulps`、两个整数和的转换并成一条 `vcvtdq2ps`。也就是说，在
-`release` 的 LTO 设置下旧代码就是紧凑的，手写链没有可省的东西。
-
-**一个要记住的坑：独立程序不能代表 in-crate 的代码生成。** 中途把内核逐字提取到独立
-程序里（同样的 `opt-level` / LTO / CGU 参数）做交错计时，手写链比现状快 5–6%（权重
-常驻缓存时，20 轮里 19–20 轮更快）。但同样在 `release-fast` 参数下，独立程序里的手写
-链是打包的而 in-crate 里不是；反过来，in-crate 的 release LTO 构建里旧代码是打包的而
-独立程序里不是。那 5–6% 来自「旧代码在独立程序里拿到了较差的编译结果」，在仓库里不存在。
-**内核级的性能结论要以 in-crate 的反汇编或计时为准。**
-
-同一个道理还有一处：`release-fast` 的 Q4_K 循环里有 16 次各带边界检查的逐字节读取，
-`release` 的 LTO 设置下是 3 次 32 位加载、没有边界检查。那也只是 `release-fast` 的
-产物，不是可优化项。
-
-**另外两条更正**：
-
-- 只有 x86 一侧。aarch64 的 NEON 内核本来就用 `vaddvq_s32`，没有对应的改动（原条目
-  写的是「x86 与 aarch64 两侧各一份」）。
-- 原条目还提了 `_mm256_hadd_epi32`，没有采用：手写链在 in-crate 里生成的 `vphaddd`
-  并不比编译器自己给旧代码的 `vpunpckldq` + `vpaddd` 更省。
-
-**验证**：手写链版本上 `ops::quant::kquant_i32_first::tests::` 的逐位基线 4/4 通过
-（`q4k_avx2_matches_the_i32_first_order`、`q5k_avx2_matches_the_i32_first_order`），
-`ops::quant::` 54 通过 / 0 失败 / 1 忽略，逐项判定与改动前一致。最终保留的 diff 只有
-注释，没有改任何代码。
-
-#### 原条目的记录（2026-12-04）
-
-**现状**：`src/ops/quant/mod.rs` 里 `hsum_epi32_128` / `hsum_epi32_256` 把 4/8 个
-i32 lane **写回内存**再读出来求和（store + reload），是 AVX2 Q4_K/Q5_K 内核里
-少数几处明显的内存往返。
-
-**为什么可以换**：这里求的是**整数**和。整数加法精确、可结合 ⇒ 水平求和的**结果与
-求和顺序无关** ⇒ 换成 `_mm256_hadd_epi32`（AVX2）或 shuffle + add 链，**结果逐位
-相同**，不存在「换了就漂移」的风险。（对比：浮点的归约顺序会改舍入结果，那才不能随便换；
-TODO-080 那类「项顺序」问题正是浮点侧的。）
-
-**为什么现在不做**：这是**纯性能**项，不影响正确性，而这条 PR 的正确性改动已经够多，
-混进来会让 diff 难 review。等这条 PR 合了之后单独做更干净。
-
-**待做**：
-
-1. 把 `hsum_epi32_128` / `hsum_epi32_256` 换成 shuffle / hadd 链（x86 与 aarch64 两侧
-   各自一份，保持 `cfg` 分派结构不变）。
-2. 用 `ops::quant::kquant_i32_first::tests::` 的逐位基线守住「换前后逐位相同」。
-3. 注意**不要**顺手把整数路径改成浮点等价物（整数精确性正是这里的关键）；也注意
-   `hsum_epi32_*` 可能被其它算子共用，改前先确认调用面。
-
-### TODO-084: `ops::nn::Linear` 的 weight-only 路径没有类型白名单，装不下的格式会 panic — ✅ 已完成（2026-12-06）
-
-**状态：已完成**（2026-12-06，分支 `fix/todo-084-weight-only-format-gate`）。
-
-**做法**：把「能不能做 weight-only」从类型列表改成**内核自己的能力**，单一事实源：
-
-- `Kernel::supports_embedding_lookup()`（默认 `false`）：每个实现了
-  `embedding_lookup` 的内核在方法旁边声明 `true`；`VulkanKernel` 转发给内层。
-  `Weight::supports_embedding_lookup()` 是给调用方的入口。
-- `Linear::with_weight_only()` 改成 `Result<Self, String>`：块量化类型
-  （`type_traits().0 > 1`）在**加载期**先问这个能力，不支持就返回
-  `weight-only projection does not support <type>`，不再等到第一次 forward。
-- 防御层：`Linear::forward_impl` 与 `Linear::embedding_lookup` 再查一次并返回
-  `Err`；`Weight::matmul_weight_only` 也返回 `Result`，入口处检查能力，所有直接
-  调用方（`compute::linear`、`qwen3::prefill`、`ming_image`、`sophon_realtime`
-  两处）都改成传播错误。
-- `Weight::embedding_lookup` 在调用内核前加了一条断言，把原来的
-  「embedding_lookup not implemented」深水 panic 变成带格式名的清楚信息。
-
-**与条目原建议的差异**（原建议第 1/3 条不能直接用）：
-
-- `QuantizedTensor::supports` **不能**当白名单：它包含 Q2_K/Q3_K，正是会 panic 的
-  两个格式。
-- 执行器那份白名单又**太窄**：Q5_0 / IQ4_NL / Q1_0 以及 IQ2_XXS / IQ2_S /
-  IQ3_XXS / IQ3_S / IQ1_S / IQ1_M 实际实现了 `embedding_lookup`，但不在执行器
-  列表里。
-- 原条目对「哪些类型有实现」的列举也不准：Q5_1 在 `main` 里是
-  `unimplemented!()`；IQ4_XS 与 IQ2_XS 的独立 `impl Kernel` 根本没有
-  `embedding_lookup`（只有宏生成的那六个 IQ 类型有）。**这五个格式本轮一并补上了**
-  （Q2_K / Q3_K / Q5_1 / IQ2_XS / IQ4_XS），各自转发到已有的
-  `dequantize_row_*`，并按行偏移取 `token_id` 指向的那一行。现在 24 个
-  `QuantizedTensor` 可构造格式里只剩 **I2_S** 是 `false`（BitNet 走原始字节，
-  noop kernel，by design）。
-- 所以最终没有复制任何一份列表，而是让内核自己声明能力。执行器的静态列表保留为
-  「CPU + 设备都能服务的子集」，并在 `src/compute/linear.rs` 写明它与模型侧门禁的
-  关系（模型侧更宽，`Linear::forward` 能走，执行器暂时不接）。
-
-**测试**（`src/ops/nn.rs`，6 条）：
-
-- `weight_only_rejects_formats_without_embedding_lookup`：I2_S 经 `catch_unwind`
-  断言不 panic、返回 `Err`；
-- `weight_only_accepts_formats_with_embedding_lookup`：Q4_K 接受，且
-  `embedding_lookup` 真能解出一行（全零块 → 全零）；
-- `direct_weight_only_matmul_returns_an_error_for_unsupported_formats`：直接调
-  `Weight::matmul_weight_only` 对 I2_S 返回 `Err`；
-- `weight_only_forward_returns_an_error_for_unsupported_formats`：绕过加载门禁、
-  把 mode 直接设成 `WeightOnly` 时，`forward` 对 I2_S 仍返回 `Err`；
-- `embedding_lookup_capabilities_match_the_implemented_formats`：对 24 个
-  `QuantizedTensor` 可构造格式逐条钉住能力矩阵（只有 I2_S 为 `false`），防止内核
-  以后新增或丢失 `embedding_lookup` 时静默漂移；
-- `row_dequantization_uses_the_requested_row`：对新补的五个格式，用两行权重
-  （第一行全零、第二行非零）断言 `embedding_lookup(1, ..)` 解的是第二行，并与
-  `dequantize_row_*` 逐位一致。
-
-**验证**（Windows x86_64，i7-13700K）：
-
-- `cargo test --locked --lib ops::nn::tests::` → 22 passed；
-- `cargo test --locked --lib ops::kernel:: -- --skip avx512 --skip
-  bf16_kernel_batched_rows_respects_row_range` → 121 passed / 1 ignored；
-- `cargo test --locked --lib compute::linear` → 6 passed / 1 ignored；
-- `models::unlimited_ocr::` 13 passed / 2 ignored，`models::unlimited_svg::` 4 passed；
-- `cargo check --locked --lib --features vulkan` 通过（`VulkanKernel` 的能力转发编译）；
-- `cargo fmt --check` 通过。
-
-两个 `--skip` 是这台 x86 机器上的既有平台问题，与本次改动无关：
-`avx512::*` 在无 AVX-512 的 CPU 上直接 SIGILL；`bf16_kernel_batched_rows_*`
-用 `n_in=13` 断言 tiled 路径必须被接受，而 x86 的 gate 要求 `n_in % 8 == 0`
-（该测试在 aarch64 NEON 上才成立）。
-
-**没有覆盖**：真实 Unlimited-SVG/OCR 权重不在本机，`with_weight_only` 的真实
-加载路径只用合成块验证。
-
-**后续（同一分支的 GPU 提交）**：设备侧 weight-only 已补到 22 个 GGUF 格式 +
-MLX4/8，prepared 补了 Q1_0/NVFP4/IQ4_NL，并修了多 token 的 scale stride；
-I2_S 仍是唯一没有设备路径的量化格式，见 [TODO-089](#todo-089-bitnet-i2_s-的-gpu-路径w158a8-契约--未做)。
-
-#### 原条目的记录（2026-12-04）
-
-**现状**（2026-12-04 review Unlimited-SVG 时查证）：`src/ops/nn.rs` 的 `Linear` 有两条
-加载路径。`from_source` 有一条自己的允许列表（`src/ops/nn.rs` 的
-`GGMLType::F32 | F16 | BF16 | Q8_0 | Q6K | Q2K | Q3K | IQ4_NL | IQ2_XXS | IQ2_S |
-IQ2_XS | IQ3_XXS | IQ3_S | IQ4_XS | IQ1_M | IQ1_S | Q4_0 | Q4_1 | Q4K | Q5K`），
-它比 `core::tensor::load_weight_any` 的白名单宽——后者（#268 引入的
-`QuantizedTensor::supports`）只收内核构造器真能装的格式。
-
-`with_weight_only()` 把任何块量化类型（`type_traits().0 > 1`）标成
-`LinearMode::WeightOnly`，CPU 侧于是走 `Weight::matmul_weight_only` →
-`self.embedding_lookup(col, &mut unpacked)`。而 `embedding_lookup` 只有一部分类型
-实现了：Q8_0 / Q4_0 / Q4_1 / Q5_0 / Q5_1 / Q4_K / Q5_K / Q6_K / IQ4_NL / IQ4_XS。
-**Q2_K 与 Q3_K 没有实现**，落到 `src/ops/kernel/trait_.rs` 的基类默认版本，
-那里是 `panic!("embedding_lookup not implemented for this kernel type")`。
-
-也就是说：**执行器路径**（`src/compute/linear.rs` 里
-`unsupported packed weight-only projection` 那道门）把 Q2_K / Q3_K / Q5_0 / Q5_1 挡在
-外面并返回 `Err`，**模型侧的 CPU 路径没有对应的一道门**，撞上去是 panic 而不是错误。
-
-**为什么现在不做**：今天触发不到。Unlimited-SVG 与 Unlimited-OCR 的转换器只导出
-Q8_0 / Q4_0 / Q4_1 / Q4_K / Q5_K / Q6_K 六种，全部有 `embedding_lookup` 实现；
-`with_weight_only()` 只有 Unlimited-SVG 的解码器投影和 2048px 视觉塔在调。所以这是
-一个**潜伏**问题：给转换器加一个 `--type q2_k`，或者让别的模型用上
-`with_weight_only()`，就会在**加载用户模型文件**的路径上 panic，而仓库的 loader
-约定是「不支持的类型 ⇒ 报错/警告」。
-
-**待做**：
-
-1. 把 `src/compute/linear.rs` 里那份 weight-only 类型白名单复制到
-   `ops::nn::Linear::with_weight_only()`（或 CPU weight-only 入口）上，不支持的类型
-   返回 `Err` 而不是让 `embedding_lookup` 去 panic。
-2. 更彻底的做法：让 `ops::nn::Linear::from_source` 改走
-   `core::tensor::load_weight_any`，这样两个入口共用一份白名单，不会再分叉。
-3. 用 `QuantizedTensor::supports`（#268 已加，`src/ops/kernel/quantized_tensor.rs`）
-   作为唯一事实源，不要再手写第二份类型列表。
-4. 加一条单测：拿一个没有 `embedding_lookup` 的类型（Q2_K）构造 `Linear`，断言得到
-   `Err` 而不是 panic（用 `catch_unwind` 断言没有 unwind）。
 
 ### TODO-085: `hy.rs` 的 expert 格式门禁比共享层窄，注释还写着「镜像共享门禁」
 
