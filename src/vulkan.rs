@@ -139,6 +139,13 @@ pub fn mark_gpu_broken(reason: &str) {
     }
 }
 
+/// Clear the process-wide breaker so a test that deliberately failed the
+/// device does not force every later test onto the CPU.
+#[cfg(all(test, feature = "vulkan"))]
+pub fn reset_gpu_broken_for_test() {
+    GPU_BROKEN.store(false, Ordering::Relaxed);
+}
+
 /// The validation layer reports through this callback; without it the layer
 /// keeps quiet and the hazards we are hunting stay invisible.
 #[cfg(feature = "vulkan")]
@@ -2214,6 +2221,19 @@ impl Copy for GpuBuffer {}
 
 #[cfg(feature = "vulkan")]
 impl VulkanContext {
+    /// Drain a submission that a failure-injection test left uncertain, so the
+    /// next test starts from a known-idle command buffer. Test-only: a real
+    /// run must never pretend the device is healthy after an uncertain submit.
+    #[cfg(test)]
+    pub(crate) fn reset_uncertain_for_test(&self) {
+        if let Ok(mut submission) = self.mutex.lock() {
+            if submission.uncertain {
+                let _ = self.recover_commands(&mut submission);
+                submission.uncertain = false;
+            }
+        }
+    }
+
     pub(crate) fn shutdown(&self) -> Result<(), VulkanError> {
         let mut submission = self
             .mutex

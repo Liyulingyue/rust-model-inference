@@ -2479,11 +2479,24 @@ fn later_gpu_failure_recomputes_from_committed_cpu_shadow_and_stays_session_loca
     if std::env::var_os("RMI_PARITY_TRACE").is_some() {
         return;
     }
+    // The device is process-wide, so whether this test sees a GPU session
+    // depends on which test ran first. Hold the device lock and opt in
+    // explicitly; the reference session below is pinned to the CPU policy so
+    // the comparison always has a CPU baseline.
+    let _device = crate::ops::float::gpu_test_guard();
+    crate::ops::enable_gpu();
     let mut model = tiny_q8_session_model();
     let mut cpu_model = tiny_q8_session_model();
     let fallback_pool = Arc::new(ComputePool::new(2));
     let mut fallback = Qwen35Session::new(&mut model, 3, fallback_pool.clone()).unwrap();
-    let mut cpu = Qwen35Session::new(&mut cpu_model, 3, Arc::new(ComputePool::new(2))).unwrap();
+    let mut cpu = Qwen35Session::new_with_compute(
+        &mut cpu_model,
+        3,
+        crate::core::prefill::DEFAULT_PREFILL_BATCH_SIZE,
+        Arc::new(ComputePool::new(2)),
+        ComputePolicy::Cpu,
+    )
+    .unwrap();
 
     let first = fallback.embed_tokens(&[0]).unwrap();
     let second = fallback.embed_tokens(&[1]).unwrap();

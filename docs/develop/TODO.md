@@ -446,25 +446,48 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       **顺带发现（未改）**：`ops/kernel/{bf16,f16,f32}/avx2*.rs` 的测试同样没有
       `has_avx2_fma()` 早退；AVX2 在 x86_64 上几乎普及，本机与 CI 都不会触发。
       **注意**：本条只覆盖 lib 套件；integration test 另算。
-- [ ] **vulkan feature 的 GPU 测试共享一个 `VulkanContext`，互相干扰（结果非确定）** —
-      2026-12-05 实测。`cargo test --locked --features vulkan --lib models::` 连跑两次，
-      失败集合**不同**：第一次 `z_image::dit::gpu_interleaved_qk_norm_rope_...` +
-      `yue2::tests::batched_matmul_...`，第二次那两条加 `yue2::tests::per_row_and_direct_...`
-      + `yue2::vae::tests::convolution_...`；同样的测试在完整套件里又能通过。origin/main
-      上同样如此，所以不是某次改动引入的。
-      **根因方向**：`crate::ops::get_vulkan_context()` 返回的是
-      `shared_vulkan_context()`——**进程级单例**。每个测试各自建 `Qwen35Session` /
-      arena，但命令缓冲、fence 和 `CommandSubmission` 是同一份；测试并行跑时，
-      `gpu_disabled_workers`、`GPU_BROKEN`、上下文里的 `uncertain` 标志都是跨测试可见的。
-      **第一个已知受害者**：`models::qwen35::trunk::tests::later_gpu_failure_...`
-      **目前仍在全量套件里失败**（`kv_cache` 与纯 CPU 会话不一致），而它在模块内单独跑
-      通过——这一条不要当成已修。它有两个触发源：共享设备本身（本条），以及别的测试设的
-      `RMI_PARITY_TRACE` 会改变 `moe.rs` 的 `host_reduce` 归约路径（后者已加早退，
-      覆盖不了前者）。
-      **待办**：给 GPU 测试一条隔离策略——每个测试一个 context（创建成本高），或给所有
-      用到共享 context 的测试加一把进程级设备锁，或把 GPU 测试统一放到
-      `--test-threads=1` 的独立步骤。**在这之前，「vulkan 构建下跑全量套件」的结果不可
-      作为门禁**。
+- [x] **vulkan feature 的 GPU 测试共享一个 `VulkanContext`，互相干扰（结果非确定）** —
+      2026-12-05 实测：`cargo test --locked --features vulkan --lib models::` 连跑两次，
+      失败集合不同（`z_image::dit::gpu_interleaved_qk_norm_rope_...`、
+      `yue2::tests::batched_matmul_...`、`yue2::vae::tests::convolution_...` 交替出现）；
+      已知受害者 `qwen35::trunk::tests::later_gpu_failure_...` 单独跑通过、全量套件里
+      `kv_cache` 与纯 CPU 会话不一致。根因是 `get_vulkan_context()` 返回进程级单例，
+      命令缓冲/fence/`CommandSubmission`、`GPU_BROKEN`、`uncertain` 都跨测试可见。
+      **已修（2026-12-06）**，两层隔离：
+      ① **设备锁**：lib 测试构建里 `ops::float::enable_gpu()` 先取进程级
+      `GPU_TEST_LOCK`，guard 存进测试线程 TLS——libtest 每个测试一个线程，线程退出即
+      释放，于是所有 GPU 测试被串行化。进入/退出时 `reset_gpu_globals_for_test()` 清
+      `GPU_BROKEN`、共享 attention/conv3d/q4k/iq runtime，并对
+      `CommandSubmission::uncertain` 先 `device_wait_idle` 排空（`reset_uncertain_for_test`）。
+      需要 CPU 确定性的测试用 `ops::float::gpu_test_guard()` 取同一把锁。
+      ② **线程级策略**：单靠设备锁不够——并发的 CPU 平价测试仍会看到别的 GPU 测试设的
+      全局 `GPU_ENABLED`（实测 `qwen3_cpu_prefill_...` / `qwen35_dense_prefill_...`
+      因此在两次全量跑里交替失败）。现在测试构建的 `gpu_requested()` 读线程级
+      `GPU_ENABLED_TLS`（全局 flag 只留给 wgpu/集成测试这类裸读者）；`ComputePool`
+      在 `compute_dispatch` / `compute_with_chunks` 时把发起线程的请求快照给 worker
+      （worker 每次派发重设 TLS），所以 session 与 worker 看到的后端一致，CPU 测试
+      不再被邻居带跑。
+      `later_gpu_failure_...` 改为显式 `enable_gpu()` + 参考会话固定
+      `ComputePolicy::Cpu`，不再依赖测试顺序。
+      **验证**：`cargo test --lib --features vulkan models::` 连跑两次均为
+      1188 passed、失败集合相同（3 个 Windows 宿主问题：两个 libm 位差 +
+      `vela3::d3` 文件映射 1224）；此前 flaky 的三条 GPU 测试连跑三次全过。
+      完整 lib 套件在最终代码上连跑两次，失败集合**逐条相同**（27 个，均为 Windows
+      宿主问题：`format::*` 目录 fsync、`ops::math::exp` 路径分隔符、上述 3 个、
+      `mage_template` 文本等），通过数 2215 / 2217（第二次多出的两条是新增的
+      `gpu_request_is_scoped_to_the_test_thread` /
+      `compute_pool_copies_the_test_gpu_request_to_workers`）。
+      `vulkan::tests:: --include-ignored --test-threads=1`（CI 同款串行模式）29 passed，
+      唯一失败是 `tracing_preserves_requested_gpu_attention` 未设 `RMI_PARITY_TRACE`
+      的预期断言，无锁死锁。
+      **残余限制**：① 集成测试（`tests/`）里的 `enable_gpu()` 走非 `cfg(test)` 路径，
+      不受设备锁保护；② `--test-threads=1` 时 libtest 复用主线程，TLS 策略会留到下一个
+      测试（下一个 `enable_gpu`/`gpu_test_guard` 会重置），所以串行模式仍建议只跑 GPU
+      过滤集；默认并行模式是确定性的。③ 线程级策略只覆盖测试线程与 ComputePool worker：
+      `gpu_requested()` 从 rayon worker 查询、以及 `enable_gpu()` 在 ComputePool/rayon
+      worker 上调用，测试构建里都会 `debug_assert`（前者否则静默退回 CPU，后者会持锁到
+      线程退出 → 套件死锁）。当前审计无违规；剩余 rayon → ComputePool 的迁移计划见
+      TODO-018。
 - [ ] **Q8_0 激活量化器：标量与 SIMD 对 ties 的舍入不同（复刻自 ggml，但影响逐位口径）** —
       2026-12-05 查证。`src/ops/quant/q8_0.rs` 里三条路径对 `.5` 的舍入是两种：
       标量 `quantize_q8_0_into_scalar_range` 用 `.round()`（ties 远离零），
@@ -1098,6 +1121,15 @@ HTTP JSON 与其 trace 1024/1024 位一致、CLI 文本与其 trace 1024/1024 �
 `src/models/idol/*`、`src/models/breeze/*`。这些路径没有一起迁，所以
 `rayon` 依赖暂时不能从 `Cargo.toml` 移除；本条从“vision/audio 两池”收窄为
 “audio/diffusion 两池”，vision 部分关闭。
+
+**与 GPU 测试隔离契约的关系（2026-12-06）**：测试构建的 GPU 请求是线程级的
+（`GPU_ENABLED_TLS`），只有测试线程和 ComputePool worker 会继承；rayon worker
+看不到，查询 GPU 策略会静默退回 CPU（现在有 test-only `debug_assert` 兜底）。
+所以剩余 rayon 路径不只是“两池统一”问题，也是“GPU 后端选择可预测”的前置条件。
+优先级：① 与 GPU 分支共存的 CPU 回退（`idol/*`、`yue2/vae.rs`、`thx02/forward.rs`、
+`qwen_image_2_1/{dit,vae}.rs`、`longcat/dit.rs`、`timestral/*`、`arktts/*`）——
+保证 GPU 决策只发生在调用线程或 ComputePool；② 纯 CPU 批处理（mel encoder、
+TTS codec conv、FunASR VAD、Breeze）——按原计划迁。
 
 注意：**这一条不修第 2 条**（vision 输出已证逐位相同）。
 
