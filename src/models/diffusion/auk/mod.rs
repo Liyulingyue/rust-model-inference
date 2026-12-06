@@ -1260,7 +1260,18 @@ mod vulkan_tests {
                 // projection may offload here (the threshold is lowered for
                 // this test), so pin the values rather than the submission
                 // count.
-                std::env::set_var("RMI_PARITY_TRACE", "1");
+                //
+                // The trace path is a file name, and the trace files are
+                // named after it: a relative name put them in the working
+                // directory, which is the repository root. Point it at a
+                // temporary file instead.
+                let trace_path = std::env::temp_dir().join(format!(
+                    "rmi-auk-parity-trace-{}-{}.jsonl",
+                    std::process::id(),
+                    line!()
+                ));
+                let _ = std::fs::remove_file(&trace_path);
+                std::env::set_var("RMI_PARITY_TRACE", &trace_path);
                 let mut traced = vec![f32::NAN; 65];
                 linear_into(
                     &source,
@@ -1274,6 +1285,7 @@ mod vulkan_tests {
                 )
                 .unwrap();
                 std::env::remove_var("RMI_PARITY_TRACE");
+                let _ = std::fs::remove_file(&trace_path);
                 assert_eq!(
                     traced.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                     expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),

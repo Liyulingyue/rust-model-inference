@@ -219,41 +219,40 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       **未覆盖**：CI 的 QEMU 步骤至今没有真正执行过（本次修好顺序后它才第一次会跑），
       IQ NEON 的两个 QEMU 过滤器与新增的 F32 NEON 过滤器是否在模拟器下通过仍待观察；
       QEMU 下没有 Vulkan 设备，模式 2 的逐位测试无法进 CI。
-- [ ] **parity-trace 路径在 GPU 上自死锁（`RMI_PARITY_TRACE` 一开就永久挂起）** — 2026-11-09 定位；
-      **main 与本分支都有**（共享代码 `src/vulkan/qwen35.rs`），不是某条分支引入的。
-      **现象**：编译了 `parity-trace` feature 且设置了 `RMI_PARITY_TRACE`（**空字符串也算** ——
-      判定用的是 `var_os().is_some()`）时，Vulkan 推理在第一个 chunk 的 trace 点永久挂起：
-      所有线程停在 futex、**GPU 利用率 0%**、显存已正常上传 → 纯宿主端锁死，**不是 GPU 挂死**。
-      **根因**：`TokenCommands` 持有 `context.mutex` 的 guard；`submit_and_wait()` 消费 `self`
-      因而释放锁，而 `flush()` **保留** guard（只提交并重开命令缓冲）。`forward_chunk_inner` 里
-      `commands = commands.flush()?` 之后紧接 `trace_rows()` / `trace_region()` →
-      `Qwen3Ops::read_f32_into()` → `TokenCommands::begin()` 再抢同一把
-      **`std::sync::Mutex`（不可重入）** → 同线程自死锁。
-      **证据**：gdb 栈 `Mutex::lock_contended` ← `TokenCommands::begin` ← `read_f32_into` ←
-      `trace_rows` ← `forward_chunk`；`/proc/<pid>/task/*/wchan` 全为 `futex_wait_queue`；
-      main 上是同一模式（`src/vulkan/qwen35.rs` 的 `flush()` + `read_f32()` 相邻）。
-      **对照**：不带 `parity-trace` feature 的构建同权重同卡**完整跑通**（SenseNova Loop 9B
-      Q4_0 在 L20 上输出 greedy tokens），独立 `vk_ops_check` 全过 → GPU 路径本身可用，
-      此前「GPU 路径挂死」的结论是这条死锁造成的假象。
-      **修法选项**（2026-11-21 复核，代码逐行核实过死锁链；暂缓实施，理由见下）：
-      ② 为推荐项，但**形态很关键**——读回应做成 **`TokenCommands` 自身的方法**
-      （如 `commands.read_region(region, output)`：把 `record_buffer_copy` 记进当前
-      命令缓冲，复用既有 `flush()` 的 submit+wait+重开语义——guard 全程持有，读回
-      本质只是多一个 chunk 边界），而**不是**平行的自由函数
-      `read_f32_into_with(&mut TokenCommands)`：后者造成"同一操作两套入口"，未来任何
-      chunk 录制中途的读回功能都得自行判断持锁状态选入口，选错即同一死锁——
-      对扩展有损伤。①（`flush()` 交还 guard）不推荐：guard 跨 chunk 保留是防其它
-      会话插队提交的**有意设计**，交还会引入提交竞争。③ 顺手一行：
-      `parity_trace::enabled()` 的 `var_os().is_some()` 改为 `var()` + 非空判断。
-      **暂缓理由**：本条是编译期 feature 的诊断工具，生产路径完全不经过；修复需要
-      端到端验证（复现挂起 → 打补丁 → 跑通），而真实目标场景（sensenova Loop 9B
-      parity 对拍）不在本机——只验一半就接线违反"没实测过不接线"纪律。**最佳时机
-      是做 GPU parity 工作的会话**（顺带解锁下一条 sensenova 不一致 TODO 的定位）。
-      本机复现可行性已确认：Intel iGPU ICD（`intel_icd.json`）+ `/dev/dri` 渲染节点
-      在位，可用 Qwen3.5-0.8B + `--features vulkan,parity-trace` +
-      `RMI_PARITY_TRACE=1` 复现。
-      **影响面**：所有 `qwen35` / sensenova GPU 会话的 parity 比对 —— 即**当前无法用 parity trace
-      定位 GPU 与 CPU 的数值差异**（见下条）。
+- [x] **parity-trace 路径在 GPU 上自死锁（`RMI_PARITY_TRACE` 一开就永久挂起）** —
+      2026-12-05 结案：**按推荐项 ② 改了结构，并把挂起变成明确报错**。
+      **先更正前提**：这条写于 2026-11-09、复核于 11-21，而 11-28 的 `cc484bad`
+      （SenseNova Loop 9B 那次）已经给每个 trace 点加了「先 `submit_and_wait()` 释放
+      guard」的绕行，所以**症状当时已经不复现**——现在挂不起来靠的是逐点约定，不是
+      结构。约定就是脆弱：新增 trace 点忘了释放就死锁，而且每个 trace 点强制一次
+      submit+fence，把 chunk 边界打断。
+      **根因（复核无误）**：`TokenCommands` 持有 `context.mutex` 的 guard；`flush()` 保留
+      guard，而 `Qwen3Ops::read_f32_into()` 在有 staging buffer 时会
+      `TokenCommands::begin()` 再抢同一把 **`std::sync::Mutex`（不可重入）** → 同线程
+      自死锁。**只在独显上触发**：staging buffer 只在 `is_discrete()` 时存在
+      （`allocate_operator_arena`），统一内存的核显走映射内存的旁路，不碰这把锁。
+      这解释了为什么证据都在 L20 上。
+      **改法**（即原条目的推荐项 ②，形态照办）：读回做成 `TokenCommands` 自身的方法
+      `read_f32_region` / `read_f32_region_staged`——把 `record_buffer_copy` 记进**当前**
+      命令缓冲，复用 `flush()` 的 submit+wait+重开语义，guard 全程持有，读回只是多一个
+      chunk 边界。`qwen35.rs` / `timestral.rs` / `dory.rs` 三处 trace 路径都改成走它，
+      「释放 → 读 → 重拿」那套绕行删掉。**不是**平行的自由函数：只有一份实现，
+      差别只在于谁持有 guard。
+      **顺带加了安全网**：`TokenCommands::begin` 现在数本线程持有的 guard，同线程再开
+      一个命令缓冲**直接报错**（「would wait on the submission lock that thread already
+      holds」）而不是等下去——这把「静默挂起」变成可诊断的失败，也让将来误用不会挂死
+      CI。
+      **守卫**（设备测试，CI 在 Lavapipe 上跑）：
+      `a_host_read_works_while_the_submission_guard_is_held`（自己造 staging buffer，
+      所以映射内存的设备也走 staged 那条路径——原来会死锁的就是它）；
+      `a_second_command_buffer_on_one_thread_is_refused`（安全网本身）。
+      **变异验证**：把 staged 读回改回「自己开命令缓冲」，测试立刻失败并给出上面那句
+      错误，而不是挂起。
+      **③ 顺手一行也做了**：`parity_trace` 的 `var_os().is_some()` 改成 `var()` + 非空
+      判断（空字符串过去也算启用，trace 文件名由这个路径拼出来）。
+      **仍然没做**：端到端的 sensenova Loop 9B parity 对拍需要那套权重，本机没有；
+      下一条（GPU 与 CPU 的 greedy 输出不一致）依旧等权重。
+      **影响面**：所有 `qwen35` / sensenova GPU 会话的 parity 比对——工具本身现在可用。
 - [ ] **sensenova GPU 与 CPU 的 greedy 输出不一致** — 2026-11-09，SenseNova Loop 9B Q4_0
       （同一批 oracle fixture）：case0 GPU `[9419,0,2500,628,353,1438,488,3242]` vs CPU
       `[9419,0,2500,513,488,3604,3242,30]`；case1 一致 `[109430]`；case2 GPU `40` vs CPU `34`。
@@ -530,13 +529,15 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       （`app::init_rayon_global_pool` 已按 `--threads N` 对齐，语义等价），
       transformer 图本身则由 `src/models/timestral/ops.rs` 的 op 列表统一描述，
       CPU / Vulkan 两个执行器消费同一份列表。
-- [ ] **`src/models/diffusion/auk/mod.rs` 的单测泄漏 `RMI_PARITY_TRACE=1`** —
-      该测试 `set_var("RMI_PARITY_TRACE", "1")` 后没有 `remove_var`，同一测试进程里
-      后续任何会打 trace 的用例都会把 `<name>.f32` 写到**当前工作目录**，
-      仓库根目录因此被塞进几百个 `1.timestral.*.f32` 之类的垃圾文件
-      （`parity_trace::full_f32` 用 `format!("{trace}.{name}.f32")`，
-      trace 路径是 "1" 时就落在 cwd）。修法：测试结束时恢复原值，
-      或改用 `TempDir` 下的绝对路径。
+- [x] **`src/models/diffusion/auk/mod.rs` 的单测泄漏 `RMI_PARITY_TRACE=1`** —
+      2026-12-05 结案。**原描述有一处不准**：那个测试**有** `remove_var`（在
+      `linear_into(...).unwrap()` 之后），只是那条路径不 panic 时才走到。真正的问题是
+      **trace 路径本身**：`set_var("RMI_PARITY_TRACE", "1")` 把路径设成相对名 "1"，
+      而 `parity_trace::full_f32` 用 `format!("{trace}.{name}.f32")` 拼文件名 →
+      `1.timestral.*.f32` 落在**当前工作目录**（仓库根目录），与有没有 remove 无关。
+      修法：trace 路径改用 `std::env::temp_dir()` 下的绝对路径（仓库里
+      `parity_trace` 自己的测试就是这个写法），测试结束删掉该文件。
+      附带：同批把 `parity_trace` 的空字符串判定改成「空即关闭」，见上一条。
 - [ ] **Q8_0 与 Q8_K 量化路径按需量化（消除冗余计算，保留两份 buffer）** — dispatch 按 layer 权重格式，省一次量化 pass
 - [ ] **Qwen3.5：借用权重与 FFN gate/up 输入量化复用的取舍** — 中期重构，不阻塞局部 FFN 优化
 - [ ] **删掉三个纯转发的无参 `new()`** — `CollectSink`（`src/ops/generation_runtime.rs:158`）、
