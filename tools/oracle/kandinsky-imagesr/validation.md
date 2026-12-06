@@ -336,7 +336,7 @@ The final column directly compares CPU and strict Vulkan RGB from the same trans
 
 ### macOS ×1 and ×4 native coverage
 
-Each cell gives the CLI and HTTP gate results in that order. Across all three scales, 86 of the 99 pairs have results. All 86 matched in decoded RGB within the pair and passed the PNG gate. Of these, 63 passed every stage gate and 23 exceeded at least one stage gate.
+Each cell gives the CLI and HTTP gate results in that order. Across all three scales, 88 of the 99 pairs have results. All 88 matched in decoded RGB within the pair and passed the PNG gate. Of these, 63 passed every stage gate and 25 exceeded at least one stage gate.
 
 | Transformer | ×1 CPU | ×1 Auto | ×1 Vulkan | ×4 CPU | ×4 Auto | ×4 Vulkan |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -345,9 +345,9 @@ Each cell gives the CLI and HTTP gate results in that order. Across all three sc
 | Converted F32 | Pass / Pass | Pass / Pass | Pass / Pass | Fail / Fail | Fail / Fail | Fail / Fail |
 | Converted F16 | Fail / Fail | Pass / Pass | Pass / Pass | Fail / Fail | Fail / Fail | Fail / Fail |
 | Converted BF16 | Fail / Fail | Pass / Pass | Pass / Pass | Fail / Fail | Fail / Fail | Fail / Fail |
-| Converted Q8_0 | Pass / Pass | Pass / Pass | Pass / Pass | Pending / Pending | Fail / Fail | Fail / Fail |
+| Converted Q8_0 | Pass / Pass | Pass / Pass | Pass / Pass | Fail / Fail | Fail / Fail | Fail / Fail |
 | Converted Q4_0 | Pass / Pass | Pass / Pass | Pass / Pass | Pending / Pending | Fail / Fail | Fail / Fail |
-| Converted Q4_1 | Pass / Pass | Pass / Pass | Pass / Pass | Pending / Pending | Fail / Fail | Pending / Pending |
+| Converted Q4_1 | Pass / Pass | Pass / Pass | Pass / Pass | Pending / Pending | Fail / Fail | Fail / Fail |
 | Converted Q4_K | Pass / Pass | Pass / Pass | Pass / Pass | Pending / Pending | Pending / Pending | Pending / Pending |
 | Converted Q5_K | Pass / Pass | Pass / Pass | Pass / Pass | Pending / Pending | Pending / Pending | Pending / Pending |
 | Converted Q6_K | Pass / Pass | Pass / Pass | Pass / Pass | Pending / Pending | Pending / Pending | Pending / Pending |
@@ -356,7 +356,7 @@ The converted F32 ×4 Auto and strict Vulkan pairs reproduced the released BF16 
 
 The converted F32 ×4 CPU pair matched in decoded RGB with SHA-256 `a4eaf4fe4901db75f67c69cddcd57f51c2338124ce5e7cef231f8ab01d18a88a` and scored 55.70283 dB overall and 55.70899 dB in the overlap. Both tiles exceeded the VAE encode and DiT prediction gates. The second tile also exceeded the corrected-latent gate at relative RMSE 0.04116393.
 
-Comparing strict Vulkan directly with CPU on the two released ×4 weights and converted F32 and F16 gave 55.48–55.53 dB overall and 55.49–55.55 dB in the overlap, with a maximum difference of seven RGB code values.
+Comparing strict Vulkan directly with CPU on the two released ×4 weights and converted F32, F16, BF16 and Q8_0 gave 55.48–55.53 dB overall and 55.49–55.55 dB in the overlap, with a maximum difference of seven RGB code values.
 
 The converted F16 ×4 Auto pair matched in decoded RGB at 55.76984 dB overall and 55.77376 dB in the overlap. The strict Vulkan pair used merge `63d3d421` and matched in decoded RGB at 55.76992 dB overall and 55.77383 dB in the overlap. Both tiles exceeded the VAE encode and DiT prediction gates on both policies. Each entry recorded 23,129 Vulkan submissions on Auto and 24,153 on strict Vulkan.
 
@@ -366,9 +366,11 @@ The converted BF16 ×4 pairs used merge `63d3d421` and reproduced the released B
 
 On merge `63d3d421`, the converted Q8_0 ×4 Auto and strict Vulkan pairs matched in decoded RGB within each policy. Auto recorded 23,129 Vulkan submissions per render and RGB SHA-256 `220645a01083ad770d1118ac32c08ca7c0bb48414b24c625bad8f44a9806eaed`. Strict Vulkan recorded 24,153 submissions and RGB SHA-256 `843195b4e168cd966f3c65df7c6a74a7aab2567a1373a07e960d032c3293ef04`. Both policies scored about 55.73 dB overall and in the overlap. Both tiles exceeded the VAE encode and DiT prediction gates.
 
+The converted Q8_0 ×4 CPU pair matched in decoded RGB with SHA-256 `76d15396d66d1e26462ceaaff09d2eaddf266dc46467037187fc90f8612a035b` and scored 55.72199 dB overall and 55.73291 dB in the overlap. Both tiles exceeded the VAE encode and DiT prediction gates, and the second tile exceeded the corrected-latent gate at relative RMSE 0.04117485.
+
 The converted Q4_0 ×4 Auto and strict Vulkan pairs on merge `63d3d421` matched in decoded RGB within each policy and scored about 56.13 dB overall and in the overlap. Each render recorded 23,129 Vulkan submissions on Auto and 24,153 on strict Vulkan. Both tiles exceeded the VAE encode and DiT prediction gates.
 
-The converted Q4_1 ×4 Auto pair on merge `63d3d421` matched in decoded RGB at 55.81194 dB overall and 55.81581 dB in the overlap. It recorded 23,129 Vulkan submissions per render. Both tiles exceeded the VAE encode and DiT prediction gates.
+The converted Q4_1 ×4 Auto and strict Vulkan pairs on merge `63d3d421` matched in decoded RGB within each policy at about 55.81 dB overall and 55.82 dB in the overlap. They recorded 23,129 and 24,153 Vulkan submissions per render, respectively. Both tiles exceeded the VAE encode and DiT prediction gates.
 
 ### macOS ×1 and ×4 reference precision
 
@@ -409,7 +411,7 @@ The two Python oracle tests and the converter test passed on the Mac.
 
 The 27 creativity presets and the three scale defaults matched the pinned official bundle. The CLI and HTTP endpoint rejected simultaneous creativity and timestep options, creativity outside 0–8 and a timestep outside the baked schedule. During the converted Q8_0 ×1 CPU render, the endpoint returned HTTP 400 for an invalid scale and HTTP 429 for a second request with an allowed scale.
 
-A local readback reran the stage and pixel comparisons from both outputs of 82 completed pairs. It also reran the released BF16 ×2 CPU HTTP comparison and checked its RGB against the retained CLI digest. Three older device pairs have recorded results and are queued to regenerate their raw artifacts.
+A local readback reran the stage and pixel comparisons from both outputs of 84 completed pairs. It also reran the released BF16 ×2 CPU HTTP comparison and checked its RGB against the retained CLI digest. Three older device pairs have recorded results and are queued to regenerate their raw artifacts.
 
 ## Upstream Sophon integration
 
@@ -422,5 +424,7 @@ The first packed replay used converted Q4_K at ×2 on strict Vulkan. CLI and HTT
 The released Q8_0 ×2 CPU replay passed every gate at 54.80071 dB and matched in decoded RGB between CLI and HTTP. The merged and earlier renders measured 56.94470 dB against each other with a maximum RGB difference of three code values. The encoded VAE latent matched between builds and the DiT prediction moved by relative RMSE 0.01880918.
 
 The converted Q8_0 ×2 CPU replay passed every gate at 54.72798 dB with matching CLI and HTTP RGB. Its merged and earlier renders measured 57.00158 dB against each other with a maximum RGB difference of five code values. The encoded VAE latent matched between builds, and the DiT prediction moved by relative RMSE 0.01815999.
+
+The converted Q4_0 ×2 CPU replay passed every gate at 55.21104 dB with matching CLI and HTTP RGB. Its merged and earlier renders measured 56.90637 dB against each other with a maximum RGB difference of four code values. The encoded VAE latent matched between builds, and the DiT prediction moved by relative RMSE 0.01712872.
 
 With `cargo test --locked --offline --lib -- --test-threads=4`, the merged build passed 2,074 tests, including all nine ImageSR tests. Upstream `21506a81` passed 2,065. Both runs had 144 ignored tests and the same 13 named failures.
