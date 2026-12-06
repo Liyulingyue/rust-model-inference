@@ -770,16 +770,18 @@ mod tests {
             class_embd: None,
             layers: Vec::new(),
             mm_0_weight: Vec::new(),
-            mm_1_weight: empty_weight(),
-            mm_3_weight: empty_weight(),
+            mm_1_weight: placeholder_weight(),
+            mm_3_weight: placeholder_weight(),
             scratch: RefCell::new(None),
         }
     }
 
-    /// An empty F32 weight, for the tests that only exercise the merge and
-    /// the activation, not a projection.
-    fn empty_weight() -> Weight<'static> {
-        f32_weight(Vec::new(), 1, 1)
+    /// A placeholder F32 weight, for the tests that only exercise the merge
+    /// and the activation, not a projection. The kernel validates
+    /// `n_in * n_out * 4`, so this is one zero element rather than an empty
+    /// buffer.
+    fn placeholder_weight() -> Weight<'static> {
+        f32_weight(vec![0.0], 1, 1)
     }
 
     /// An F32 weight holding the given values.
@@ -1014,8 +1016,8 @@ mod tests {
             class_embd: None,
             layers: Vec::new(),
             mm_0_weight: Vec::new(),
-            mm_1_weight: empty_weight(),
-            mm_3_weight: empty_weight(),
+            mm_1_weight: placeholder_weight(),
+            mm_3_weight: placeholder_weight(),
             scratch: RefCell::new(None),
         };
         // 2 tokens, head 0, d_head 2. Q|K|V laid out contiguously per token.
