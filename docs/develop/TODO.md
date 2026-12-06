@@ -1255,11 +1255,15 @@ jina_audio / qwen3_tts 都有完整的 `dump_*.py` + `fixtures/` + `compare.py`�
 在触发前，`docs/MODEL_LIST.md` 对应行的口径保持"语义验证 + CLI/HTTP bit 一致"，**不写**
 "逐位对齐 llama.cpp"。
 
-### TODO-018: server 的两池超售（vision/audio 仍走 rayron）
+### TODO-018: server 的两池超售（audio/diffusion 仍走 rayon；vision 已完成 2026-12-06）
+
+**2026-12-06 状态**：vision 已经全部迁到 `ComputePool`，本条只剩 audio/diffusion 的
+rayon 路径；详见第 3 节的更新。第 2 节是已结案的测量误报，保留作教训。
 
 核对 jina-embeddings-v5-omni 的 image 路径时发现两件事，都还没修。共同背景是
 `src/core/thread_pool.rs:45-72` 记录的双池设计：LLM 走 `ComputePool`（显式分区、
-无 work-stealing），vision/audio/qwen35 走 **rayron 全局池**（`into_par_iter` / `par_chunks_mut`）。
+无 work-stealing），audio/diffusion 仍走 **rayon 全局池**（`into_par_iter` /
+`par_chunks_mut`）；vision 最初也走 rayon，现已迁到 `ComputePool`（见第 3 节）。
 文档说两池靠 `src/main.rs:130` 的 `init_rayon_global_pool(n)` 对齐线程数，且
 "never run concurrently ... so oversubscription is not an issue"。
 
@@ -1270,7 +1274,7 @@ CLI 在 main.rs 解析 `--threads` 后就建好 rayron 池；**`src/app/server/m
 自己的默认（本机 `num_cpus`=18），而 ComputePool 是 `resolve_thread_count(--threads, 18)`
 = clamp 到 `DEFAULT_THREAD_CAP=8`。
 
-在 CLI 里这无害（vision 与 LLM 不并发）。在 server 里并发请求可以让 vision（rayron）
+在 CLI 里这无害（audio 与 LLM 不并发）。在 server 里并发请求可以让 audio（rayon）
 与 LLM（ComputePool）真正重叠，于是 18+8 个线程抢 8 核。
 
 曾试过在 server 里补 `init_rayon_global_pool(8)`（2 行），**已撤回**，原因是：
@@ -1279,6 +1283,11 @@ CLI 在 main.rs 解析 `--threads` 后就建好 rayron 池；**`src/app/server/m
   (c) `rayon::ThreadPoolBuilder::build_global` 只能成功一次，若别处先建了池则我的
       调用静默失效，属于脆弱写法。
 根治手段是第 3 条。
+
+**2026-12-06 更正**：`run_server` 现在会调用 `init_rayon_global_pool`（#181，最初为
+Timestral 加的），所以“线程数不可控”这一半已经解决；剩下的只是 audio/diffusion 与
+LLM 并发时的 2×N 超售。vision 已不再走 rayon（见第 3 节），所以这一条不再包含
+vision。
 
 #### 2. 〔已结案：误报〕jina-v5-omni image 路径 CLI/HTTP "1 ULP 分歧"是测量假象
 
@@ -1306,18 +1315,35 @@ HTTP JSON 与其 trace 1024/1024 位一致、CLI 文本与其 trace 1024/1024 �
 又直接 format f64，顺着错方向排查了很多轮（rayron 线程数 / `--threads` /
 `--max-context` / 图片路径 / vision 逐位比对都做了，全是白工）。
 
-#### 3. vision 迁到 ComputePool（`thread_pool.rs` 已登记的优选方向）
+#### 3. vision 迁到 ComputePool — ✅ 已完成（2026-12-06）
 
-`src/core/thread_pool.rs:66-72`：未来统一方向是"把 audio/vision/qwen35 迁到
-ComputePool，不是把 LLM 迁去 rayron"。迁移面：
-- rayron 用点：`src/models/qwen3/vision/mod.rs` 3 处（1094 attention 的
-  `into_par_iter`、213/278 两个 `par_chunks_mut`）、`src/models/qwen35/vision/mod.rs` 1 处；
-- 需要穿 `pool` 的公共 API：`encode_pair` / `encode_image`（13 个调用点，分布在
-  `app/qwen_drive.rs`、`app/omni.rs`、`app/text/multimodal.rs`、`app/text/vision.rs`）
-  与 `VisionEncoder::from_source` / `VisionEncoder35::from_source`（10 个构造点）；
-- 迁移后 rayron 依赖可整体从 Cargo.toml 移除，第 1 条的"两池对齐"问题随之消失。
+原计划的迁移面已经过时，实际分两步完成：
 
-注意：**这一条不修第 2 条**（vision 输出已证逐位相同）。它是第 1 条的根治手段。
+- **qwen3 / qwen35 vision**：PR #131（2026-10-01）已经把 `VisionEncoder` 的
+  `pool` 字段化，attention 与 patch 编码改用 `pool.compute`；这两个文件里已无
+  rayon 引用。
+- **Unlimited-OCR / Unlimited-SVG 共用的 `Vision::encode`**：本分支把
+  `Conv::forward` 的 patch 填充与 `attention` 的 head 分块从 rayon 改成
+  `pool.compute`，并加了两条池大小逐位一致测试：
+  `convolution_patch_fill_is_bit_identical_across_pool_sizes`、
+  `visual_attention_is_bit_identical_across_pool_sizes`。设备 parity 测试
+  `packed_vision_attention_matches_cpu_with_partial_tiles` 在 RTX 3060 Ti 上通过。
+- 迁移没有改 `encode_pair` / `encode_image` 的签名：pool 已经挂在 encoder 上
+  （qwen3）或由调用方传入（qwen35 / Unlimited-OCR），所以原估的 13 个调用点不用动。
+- 真实权重验收（2026-12-06）：本机下载官方 BF16 权重（`models/Unlimited-OCR-2`，
+  6.5GB），`--compute cpu --threads 8` 跑 1024×1024 合成发票页：16 token 31s、
+  64 token 40s（同命令连跑两次输出逐字节相同），输出
+  `<PAGE><BLOCK>title...UNLIMITED OCR TEST / Invoice 2026-1028 / Item...`，
+  说明迁移后的 CPU vision 路径在真实权重上正常。SVG 的真实权重本机没有。
+
+**仍开放的部分**：rayon 还服务 audio/diffusion，例如
+`src/models/qwen3/asr/mel_encoder.rs`（mel chunks + F16 projection）、
+`src/models/qwen3/tts/codec/conv.rs`、`src/models/funasr/vad.rs`、
+`src/models/idol/*`、`src/models/breeze/*`。这些路径没有一起迁，所以
+`rayon` 依赖暂时不能从 `Cargo.toml` 移除；本条从“vision/audio 两池”收窄为
+“audio/diffusion 两池”，vision 部分关闭。
+
+注意：**这一条不修第 2 条**（vision 输出已证逐位相同）。
 
 ### TODO-019: token 维寄存器分块，消除 per-token 权重重读
 
