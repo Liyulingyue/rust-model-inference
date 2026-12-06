@@ -622,6 +622,10 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       `silu_ggml_applies_the_activation_on_both_sides_of_the_overflow_boundary`
       （变异验证：把 `z` 那一行改回错误写法，单测立刻在 `x = -88` 失败）。
       修完后三条 SSM 测试的 GPU/CPU 差异从 23% / 18% 降到 1–3 ulp。
+      **端到端验证**（本机 `models/NVIDIA-Nemotron-3-Nano-4B-GGUF/…-Q4_0.gguf`，
+      同一 prompt、greedy、8 token、`--compute cpu`）：修复前输出
+      `luel seh platforms Lorraine™.`，修复后 `The capital of France is Paris. (`——
+      这个 bug 不是只存在于测试里，它一直在破坏真实的 CPU 推理输出。
 - [ ] **x86 上跑全量 lib 测试套件还有 13 个失败（origin/main 上同样失败）** —
       2026-12-05 实测。`cargo test --locked --features vulkan --lib`（不加任何过滤）在
       **origin/main 上同样**失败——把改动 stash 掉在 main 上跑，清单逐个相同，所以与
