@@ -603,6 +603,36 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       方向：让 `QuantizedTensor::F32` 也借用字节切片（共享算子改动），或在 Vela3 侧
       加载期转一次并复用。详见
       [TODO-065](#todo-065-vela3-的-f32-权重路径每次投影都整份拷贝)。
+- [ ] **x86 上跑全量 lib 测试套件有 10 个失败 + 一个 SIGILL（origin/main 上同样失败）** —
+      2026-12-05 实测。`cargo test --locked --features vulkan --lib`（不加任何过滤）在
+      **origin/main（`04df8db7`）上同样**失败 10 个、并以 signal 4（SIGILL）杀掉测试
+      进程——把本次改动 stash 掉在 main 上跑，失败清单**逐个相同**，所以与最近的改动
+      无关，是长期存在的状态。**CI 看不见它们**：CI 从不跑无过滤的全量 lib 套件，
+      只跑各个模块的过滤串。
+      **第一类：4 个单跑也失败**——把 aarch64 的逐位期望钉死在本机 x86 上，差 1 ULP：
+      `ops::dot::tests::dot_bf16_f32_is_bitwise_stable_against_ascending_reference`
+      （期望按 **NEON** 的 4 累加器 + `(l0+l1)+(l2+l3)` 归约算参考值，而本机走 AVX2，
+      归约顺序不同；断言消息里也仍写着 "NEON dot drifted"，是跨架构复制时留下的）、
+      `models::gemma4::trunk::tests::softcap_matches_pinned_reciprocal_scale_bits`
+      （钉的是 llama.cpp `3173a56471c` 在 aarch64 上的位模式 `0x4167_507f`，x86 算出
+      `0x4167_507e`）、
+      `core::rng::tests::torch_mt19937_recomputes_the_final_sixteen_values`、
+      `format::ggufrs::tests::open_does_not_map_sparse_segment_region`。
+      **第二类：6 个单跑通过、同模块一起跑就失败**——`models::gemma4::trunk::` 的
+      另两个、`models::dots::vocoder`、`models::qwen_drive`、`models::yue2`、
+      `models::diffusion::z_image::dit`、
+      `models::qwen35::trunk::tests::later_gpu_failure_...`；`--test-threads=1` 串行
+      **不**能消除，所以不是并行干扰，而是同模块内某个兄弟测试改变了全局状态
+      （嫌疑：`ScalarDispatchScope` 是 thread-local 的，而 `ComputePool` 的 worker
+      线程共享；机制未定位）。
+      **第三个问题：SIGILL**——套件在 `ops::kernel::bf16::avx2_q8` 之后的某个测试上
+      被 signal 4 杀掉，测试进程直接终止（不是断言失败），所以**后面的测试根本没跑**，
+      失败清单本身就不完整。哪个测试用了本机没有的指令集尚未定位。
+      **为什么要记**：这批失败会让「本地跑全量套件」失去参考价值——看不出新增的失败是
+      新引入的还是本来就在。修法分三块：① 逐位钉死的期望按架构分别给（x86 与 aarch64
+      各一份，或把期望改成「与本架构的参考实现一致」而不是钉某个位模式）；
+      ② 定位第二类的全局状态来源；③ 定位 SIGILL。
+      **注意**：本条只覆盖 lib 套件；integration test 另算。
 - [ ] **严格 Vulkan 抓不到「投影静默回落 CPU」** — `--compute vulkan` 的语义是
       「请求真的在设备上」。共享投影器在若干情况下静默回落 CPU 且**不**把设备标记为
       故障：输出元素数小于 `RUST_GPU_MIN_OUTPUTS`（默认 16K）时、`RUST_GPU_MAX_ROWS`
