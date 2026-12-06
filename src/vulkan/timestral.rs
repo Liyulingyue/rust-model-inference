@@ -286,24 +286,27 @@ impl Transformer {
         }
     }
 
+    /// Read a region back and record it as a checkpoint.
+    ///
+    /// The read goes through the command buffer the caller is recording into:
+    /// the submission lock is not reentrant, so a read that began a second
+    /// command buffer would be a self-deadlock. The read submits what has
+    /// been recorded and reopens the buffer, so the caller keeps recording.
     #[cfg(feature = "parity-trace")]
     pub(crate) fn checkpoint<'a>(
         &self,
-        commands: TokenCommands<'a>,
+        commands: &mut TokenCommands<'a>,
         name: &str,
         shape: &[usize],
         region: ArenaRegion,
-    ) -> Result<TokenCommands<'a>, VulkanError> {
-        #[cfg(feature = "parity-trace")]
+    ) -> Result<(), VulkanError> {
         if std::env::var_os("RMI_PARITY_TRACE").is_some() {
-            commands.submit_and_wait()?;
             let mut values = vec![0.0; shape.iter().product()];
-            self.ops.read_f32_into(region, &mut values)?;
+            commands.read_f32_region(&self.ops, region, &mut values)?;
             trace(name, shape, &values).map_err(VulkanError::InitFailed)?;
-            return TokenCommands::begin(self.context);
         }
         let _ = (name, shape, region);
-        Ok(commands)
+        Ok(())
     }
 
     pub(crate) fn forward(&self, input: &[f32], layout: &Layout) -> Result<Vec<f32>, VulkanError> {
@@ -379,8 +382,7 @@ impl Transformer {
                             }
                             _ => vec![geometry[0], geometry[2], self.config.d_model],
                         };
-                        commands =
-                            self.checkpoint(commands, &name, &shape, self.region(slot, count))?;
+                        self.checkpoint(&mut commands, &name, &shape, self.region(slot, count))?;
                     }
                 }
             }
@@ -400,7 +402,7 @@ impl Transformer {
         if std::env::var_os("RMI_PARITY_TRACE").is_some() {
             for (name, slot) in final_norm.trace {
                 let shape = vec![geometry[0], geometry[2], self.config.d_model];
-                commands = self.checkpoint(commands, &name, &shape, self.region(slot, count))?;
+                self.checkpoint(&mut commands, &name, &shape, self.region(slot, count))?;
             }
         }
         commands.submit_and_wait()?;

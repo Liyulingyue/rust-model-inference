@@ -266,6 +266,16 @@ jobs:
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
           test -n "$VK_DRIVER_FILES"
           cargo test --locked --features vulkan --lib silu_approximate_saturates_at_exp_of_80_on_the_device -- --ignored --test-threads=1
+      # A host read has to work while the caller holds the submission lock:
+      # the lock is not reentrant, so the staged read used to deadlock the
+      # process (it hung with no error). The second test is the safety net:
+      # a second command buffer on one thread is refused, not waited on.
+      - name: A host read works while the submission guard is held
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_DRIVER_FILES"
+          cargo test --locked --features vulkan --lib a_host_read_works_while_the_submission_guard_is_held -- --ignored --test-threads=1
+          cargo test --locked --features vulkan --lib a_second_command_buffer_on_one_thread_is_refused -- --ignored --test-threads=1
       # The numeric tier is resolved from the model's declaration and the
       # device's capabilities -- a capability check, never a measurement. It
       # needs no device.

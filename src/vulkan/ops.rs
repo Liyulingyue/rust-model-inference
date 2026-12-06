@@ -1513,10 +1513,44 @@ pub(crate) struct TokenCommands<'a> {
     context: &'a VulkanContext,
     command: vk::CommandBuffer,
     guard: MutexGuard<'a, super::CommandSubmission>,
+    held: HeldGuard,
+}
+
+thread_local! {
+    /// How many submission guards this thread holds.
+    ///
+    /// The submission lock is a plain `std::sync::Mutex`, so it is not
+    /// reentrant: a second `TokenCommands` on a thread that already holds one
+    /// would wait for a lock it will never release, and the process would
+    /// hang with no error. `begin` refuses that instead.
+    static HELD_GUARDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts the guards a thread holds, and gives them up when the guard does.
+struct HeldGuard;
+
+impl HeldGuard {
+    fn take() -> Self {
+        HELD_GUARDS.with(|held| held.set(held.get() + 1));
+        Self
+    }
+}
+
+impl Drop for HeldGuard {
+    fn drop(&mut self) {
+        HELD_GUARDS.with(|held| held.set(held.get().saturating_sub(1)));
+    }
 }
 
 impl<'a> TokenCommands<'a> {
     pub(crate) fn begin(context: &'a VulkanContext) -> Result<Self, VulkanError> {
+        if HELD_GUARDS.with(|held| held.get()) > 0 {
+            return Err(VulkanError::InitFailed(
+                "a second Vulkan command buffer on one thread would wait on the submission \
+                 lock that thread already holds"
+                    .into(),
+            ));
+        }
         let mut guard = context
             .mutex
             .lock()
@@ -1526,6 +1560,7 @@ impl<'a> TokenCommands<'a> {
             context,
             command: context.command_buffer,
             guard,
+            held: HeldGuard::take(),
         })
     }
 
@@ -1573,6 +1608,18 @@ impl<'a> TokenCommands<'a> {
         self.context.submit_commands(&mut self.guard)
     }
 
+    /// Submit what has been recorded, wait for it, and start a fresh command
+    /// buffer, keeping the submission guard.
+    ///
+    /// This is the cycle `flush` performs, without handing the command buffer
+    /// over: a caller that is recording a chunk and needs the device to run
+    /// what it has recorded so far (a host read, say) uses this.
+    pub(crate) fn submit_and_reopen(&mut self) -> Result<(), VulkanError> {
+        self.context.submit_commands(&mut self.guard)?;
+        self.context.begin_commands(&mut self.guard)?;
+        Ok(())
+    }
+
     /// Submit the recorded dispatches, wait for them, and start a fresh
     /// command buffer while still holding the context submission guard.
     ///
@@ -1580,13 +1627,83 @@ impl<'a> TokenCommands<'a> {
     /// the trailing dispatches of a very long command buffer, so each chunk
     /// stays short enough to execute in full.
     pub(crate) fn flush(mut self) -> Result<Self, VulkanError> {
-        self.context.submit_commands(&mut self.guard)?;
-        self.context.begin_commands(&mut self.guard)?;
+        self.submit_and_reopen()?;
         Ok(Self {
             context: self.context,
             command: self.context.command_buffer,
             guard: self.guard,
+            held: self.held,
         })
+    }
+
+    /// Read a region of the arena back into `output`, through this command
+    /// buffer.
+    ///
+    /// The caller is recording a chunk, so it already holds the submission
+    /// guard. Beginning a second command buffer to do the read would wait on
+    /// that same lock -- the lock is not reentrant, so that is a self-deadlock
+    /// (it used to hang the whole process, with no error). Instead the copy
+    /// is recorded into the live command buffer and submitted with the same
+    /// submit/wait/reopen cycle `flush` performs: the guard stays held
+    /// throughout, and the read is just one more chunk boundary.
+    pub(crate) fn read_f32_region(
+        &mut self,
+        ops: &Qwen3Ops<'_>,
+        region: ArenaRegion,
+        output: &mut [f32],
+    ) -> Result<(), VulkanError> {
+        match ops.staging.as_ref() {
+            Some(staging) => self.read_f32_region_staged(ops.arena, staging, region, output),
+            // The arena is mapped host memory: the read is a plain host copy.
+            None => {
+                output.copy_from_slice(ops.read_f32(region, output.len())?);
+                Ok(())
+            }
+        }
+    }
+
+    /// The staged read: the region is copied into `staging` by the device and
+    /// then read back by the host.
+    ///
+    /// This is the read that needs a command buffer, and therefore the one
+    /// that used to deadlock: it ran while the caller held the submission
+    /// lock, and beginning a command buffer of its own meant waiting for a
+    /// lock the same thread would never release.
+    pub(crate) fn read_f32_region_staged(
+        &mut self,
+        arena: GpuBuffer,
+        staging: &GpuBuffer,
+        region: ArenaRegion,
+        output: &mut [f32],
+    ) -> Result<(), VulkanError> {
+        unsafe {
+            self.context.record_buffer_copy(
+                self.command,
+                arena,
+                *staging,
+                region.offset as u64,
+                0,
+                f32_bytes(output.len())? as u64,
+            );
+        }
+        self.context.submit_transfer_commands(&mut self.guard)?;
+        // The guard is still held, so the fresh command buffer has to be
+        // opened before the caller records into it again.
+        self.context.begin_commands(&mut self.guard)?;
+        self.context
+            .counters
+            .host_read_bytes
+            .fetch_add((output.len() * 4) as u64, Ordering::Relaxed);
+        // Keep the guard through the host copy, so another transfer cannot
+        // reuse staging between the fence and this read.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                staging.mapped.cast::<f32>(),
+                output.as_mut_ptr(),
+                output.len(),
+            );
+        }
+        Ok(())
     }
 }
 
@@ -4537,6 +4654,12 @@ impl<'a> Qwen3Ops<'a> {
         )
     }
 
+    /// Write host values into the arena.
+    ///
+    /// A staged arena (a discrete device) needs a command buffer for the
+    /// copy, so this takes the submission guard itself: call it before
+    /// `TokenCommands::begin`, not while a command buffer is held. A mapped
+    /// arena is written in place and takes no lock.
     pub(crate) fn write_f32(&self, region: ArenaRegion, values: &[f32]) -> Result<(), VulkanError> {
         self.f32_word(region, values.len(), "host write")?;
         if values.is_empty() {
@@ -4627,6 +4750,14 @@ impl<'a> Qwen3Ops<'a> {
         Ok(())
     }
 
+    /// Read the arena in place.
+    ///
+    /// The mapped arena is read in place, so this needs no command buffer.
+    /// The staged arena does not: the region has to be copied into the staging
+    /// buffer by the device first, so it goes through `read_f32_into`.
+    ///
+    /// Copy into caller-owned memory: staging must never escape as a borrowed
+    /// slice that a later download could overwrite. Call outside a recording.
     pub(crate) fn read_f32(
         &self,
         region: ArenaRegion,
@@ -4657,8 +4788,13 @@ impl<'a> Qwen3Ops<'a> {
         })
     }
 
-    /// Copy into caller-owned memory: staging must never escape as a borrowed
-    /// slice that a later download could overwrite. Call outside a recording.
+    /// Read a region of the arena back into `output`.
+    ///
+    /// This begins its own command buffer, so it must not be called while the
+    /// caller holds one: the submission lock is not reentrant, and that would
+    /// be a self-deadlock. A caller that is recording a chunk reads through
+    /// its command buffer instead -- `TokenCommands::read_f32_region` -- which
+    /// is the same copy, recorded into the buffer the caller already holds.
     pub(crate) fn read_f32_into(
         &self,
         region: ArenaRegion,
@@ -4668,36 +4804,14 @@ impl<'a> Qwen3Ops<'a> {
         if output.is_empty() {
             return Ok(());
         }
-        if let Some(staging) = self.staging {
-            let mut commands = TokenCommands::begin(self.context)?;
-            unsafe {
-                self.context.record_buffer_copy(
-                    commands.command,
-                    self.arena,
-                    staging,
-                    region.offset as u64,
-                    0,
-                    f32_bytes(output.len())? as u64,
-                );
-            }
-            self.context.submit_transfer_commands(&mut commands.guard)?;
-            self.context
-                .counters
-                .host_read_bytes
-                .fetch_add((output.len() * 4) as u64, Ordering::Relaxed);
-            // Keep the guard through the host copy, so another transfer cannot
-            // reuse staging between the fence and this read.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    staging.mapped.cast::<f32>(),
-                    output.as_mut_ptr(),
-                    output.len(),
-                );
-            }
-        } else {
+        if self.staging.is_none() {
+            // No staging buffer: the arena is mapped, so the read is a plain
+            // host copy and needs no command buffer at all.
             output.copy_from_slice(self.read_f32(region, output.len())?);
+            return Ok(());
         }
-        Ok(())
+        let mut commands = TokenCommands::begin(self.context)?;
+        commands.read_f32_region(self, region, output)
     }
 
     pub(crate) fn read_bytes(
@@ -8170,6 +8284,10 @@ impl<'a> Qwen3Ops<'a> {
         Ok(())
     }
 
+    /// Zero a region of the arena.
+    ///
+    /// Like `write_f32`, a staged arena needs a command buffer for the fill,
+    /// so call this before `TokenCommands::begin`.
     pub(crate) fn zero_region(&self, region: ArenaRegion) -> Result<(), VulkanError> {
         self.byte_word(region, region.size, "zeroed Vulkan arena region")?;
         if let Some(staging) = self.staging {
@@ -16182,6 +16300,69 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A host read has to work while the caller holds the submission lock.
+    ///
+    /// The staged read -- the one a discrete GPU's arena needs, where the
+    /// region is copied into a staging buffer by the device -- used to begin a
+    /// command buffer of its own. The lock is not reentrant, so on a
+    /// discrete GPU that was a self-deadlock: the process hung with no
+    /// error. The read now goes through the command buffer the caller holds.
+    ///
+    /// The staging buffer is this test's own, because an arena is only
+    /// staged on a discrete device; this way the staged path runs wherever
+    /// the test does.
+    #[test]
+    #[ignore = "requires a Vulkan device; also run on Lavapipe in CI"]
+    fn a_host_read_works_while_the_submission_guard_is_held() {
+        use super::*;
+        let context = VulkanContext::new().unwrap();
+        let layout = ArenaLayout::for_dims(32, 32, 1, 1, 32).unwrap();
+        let ops = Qwen3Ops::new(&context, layout, 1).unwrap();
+        let values: Vec<f32> = (0..32).map(|index| index as f32 * 0.5 - 8.0).collect();
+        ops.write_f32(layout.gate, &values).unwrap();
+        let staging = unsafe { context.allocate_session_buffer(values.len() * 4) }.unwrap();
+
+        let mut read = vec![0.0f32; 32];
+        let mut commands = TokenCommands::begin(&context).unwrap();
+        commands
+            .read_f32_region_staged(ops.arena, &staging, layout.gate, &mut read)
+            .unwrap();
+        assert_eq!(
+            read, values,
+            "the read did not come back through the buffer"
+        );
+
+        // The read submitted the recording and reopened the buffer, so the
+        // command buffer is still usable.
+        commands.submit_and_wait().unwrap();
+        unsafe { context.destroy_buffer(&staging) };
+    }
+
+    /// A second command buffer on a thread that already holds one has to be
+    /// refused, not waited on.
+    ///
+    /// The submission lock is a plain mutex, so waiting for it on the thread
+    /// that holds it never returns: the process hangs with no error and no
+    /// output. That is what the staged host read used to do.
+    #[test]
+    #[ignore = "requires a Vulkan device; also run on Lavapipe in CI"]
+    fn a_second_command_buffer_on_one_thread_is_refused() {
+        use super::*;
+        let context = VulkanContext::new().unwrap();
+        let commands = TokenCommands::begin(&context).unwrap();
+        let error = match TokenCommands::begin(&context) {
+            Ok(_) => panic!("a second command buffer on one thread was allowed"),
+            Err(error) => error,
+        };
+        let message = error.to_string();
+        assert!(
+            message.contains("would wait on the submission lock"),
+            "unexpected error: {message}"
+        );
+        // The first command buffer is still the caller's to use.
+        commands.submit_and_wait().unwrap();
     }
 
     /// The shader column of the table in `src/ops/math/exp.rs`: `exp_approx`
