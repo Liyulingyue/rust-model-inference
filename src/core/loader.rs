@@ -1098,12 +1098,29 @@ pub fn load_static_weight(
     // SAFETY: see function-level docstring. The caller (a model struct
     // holding an Arc to the TensorSource) guarantees the source outl
     let bytes_static: &'static [u8] = unsafe { std::mem::transmute(bytes) };
-    if ggml_type == GGMLType::F32 && bytes_static.as_ptr() as usize % 4 != 0 {
-        panic!("invalid F32 matrix {name}: tensor data is not 4-byte aligned");
-    }
-    if ggml_type == GGMLType::F32 && source.borrowed_static_f32_weights() {
-        return Weight::from_f32_bytes(bytes_static, rows, cols)
-            .unwrap_or_else(|| panic!("invalid F32 matrix {name}: {rows}x{cols}"));
+    if ggml_type == GGMLType::F32 {
+        if source.borrowed_static_f32_weights() {
+            // The bytes-only kernel borrows the payload and reads it as
+            // `f32`, so the source has to keep it 4-byte aligned.
+            if bytes_static.as_ptr() as usize % 4 != 0 {
+                panic!("invalid F32 matrix {name}: tensor data is not 4-byte aligned");
+            }
+            return Weight::from_f32_bytes(bytes_static, rows, cols)
+                .unwrap_or_else(|| panic!("invalid F32 matrix {name}: {rows}x{cols}"));
+        }
+        // The source does not promise to outlive the weight, so the erased
+        // lifetime above is not safe here. Decode into owned storage; the
+        // bytes-only kernel borrows its payload and would otherwise read
+        // freed memory once the source is dropped.
+        let data: Vec<f32> = bytes
+            .chunks_exact(4)
+            .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+            .collect();
+        return Weight::from_quantized(QuantizedTensor::F32 {
+            data,
+            n_in: rows,
+            n_out: cols,
+        });
     }
     Weight::from_quantized(QuantizedTensor::from_bytes(
         bytes_static,
