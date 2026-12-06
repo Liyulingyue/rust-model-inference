@@ -422,15 +422,12 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
 "已下载并验证的 GGUF" 提示兼容性受限。**没有自动对齐上游的工作；等上游 merge 或社区分流后再调整。**
 
 
-- [ ] **Vela3 的 F32 权重路径每次投影都整份拷贝** — `models/vela3/tensor.rs` 的
-      `linear()` 用 `QuantizedTensor::from_bytes` 交权重：F16/BF16 借用 mmap 字节切片，
-      **F32 会把整份权重 `collect()` 成 `Vec<f32>`**（`ops/kernel/quantized_tensor.rs`）。
-      而 `linear()` 在 `d3.rs` 的 `project()` 里每层每投影调一次 → F32 诊断变体
-      （`vela3-d3-lite-f32` 等）反复拷贝整份权重。发布的 Vela3 权重是 BF16，走零拷贝，
-      **生产默认不受影响**，只有 F32 变体慢。
-      方向：让 `QuantizedTensor::F32` 也借用字节切片（共享算子改动），或在 Vela3 侧
-      加载期转一次并复用。详见
-      [TODO-065](#todo-065-vela3-的-f32-权重路径每次投影都整份拷贝)。
+- [x] **Vela3 的 F32 权重路径每次投影都整份拷贝** —
+      2026-12-05 结案：**#309 已经修掉**。`QuantizedTensor::from_bytes` 对 F32 现在返回
+      **`F32Bytes`**（借用 `&[u8]`，零拷贝），不再 `collect()` 成 `Vec<f32>`；
+      Vela3 的 `tensor.rs:155/215` 走的正是 `from_bytes`，所以 `d3.rs` 的
+      `project()` 每层每投影不再拷贝整份权重。`F32 { data: Vec<f32> }` 只剩给"运行时
+      构造矩阵"的调用方用。
 - [x] **x86 上跑全量 lib 测试套件有 13 个失败（origin/main 上同样失败）** —
       2026-12-05 结案：**12 个已修**；第 13 个
       （`models::qwen35::trunk::tests::later_gpu_failure_...`）不属于这一类——它在模块内
