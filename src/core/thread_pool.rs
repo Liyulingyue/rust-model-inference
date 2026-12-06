@@ -102,7 +102,15 @@ const WAIT_SPINS: usize = 256;
 /// the AuK device path, for example, leaves the pool untouched for the
 /// whole denoise and would otherwise starve its own attention loop of
 /// cores.
-const PARK_AFTER: std::time::Duration = std::time::Duration::from_millis(250);
+///
+/// It has to stay well below the gap between dispatches of a *device* run,
+/// though: a GPU token calls the pool every ~100 ms, so a 250 ms window kept
+/// the workers yielding for the whole generation (measured: 1.93 s of system
+/// time over a 12 s Vulkan run at `--threads 8`, against 0.45 s at one
+/// thread, with the workers never reaching the park). Two milliseconds is
+/// still far above the microseconds between CPU decode dispatches, so that
+/// path keeps its yield-and-wake latency.
+const PARK_AFTER: std::time::Duration = std::time::Duration::from_millis(2);
 
 /// Upper bound on how long a parked worker sleeps before it re-checks the
 /// epoch. The dispatcher always signals the condition variable, so this is

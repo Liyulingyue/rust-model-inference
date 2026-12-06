@@ -334,10 +334,13 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
         每次提交 8.6 ms（`--threads 8`）对 9.0 ms（`--threads 1`），差异在噪声内；
       - 残余开销是**按 worker 数线性**的 `sys` 时间：1 线程 0.45 s、2 线程 0.66 s、
         4 线程 1.08 s、8 线程 1.93 s（每次 12 s 的运行），即每个 worker 约 0.21 s。
-        它来自 dispatch 唤醒**每一个** worker（小任务也要全叫醒），不是停车超时——
-        把 `PARK_TIMEOUT` 从 20 ms 试到 250 ms 后 `sys` 只从 2.01 s 降到 1.93 s
-        （无意义，已回退）。这条残余属于 [TODO-052](#todo-052-decode-每个投影一次-pool-dispatch784-次里-26-次的开销大于活)
-        那一类「小任务的 dispatch 固定开销」，不是本条。
+        **已修**：根因是 `PARK_AFTER = 250 ms` 的 yield 窗口——设备模式下一次 token 才调一次
+        pool（间隔约 100 ms），worker 永远等不到 250 ms，于是一路 `yield` 烧核。把窗口降到
+        **2 ms** 后，同一个 8 线程 Vulkan 运行的 `sys` 从 2.01 s 降到 **0.52 s**（1 线程对照
+        0.45 s），生成速度不变（3.1–3.3 t/s）；CPU 模式不受影响，因为那里的 dispatch 间隔是
+        微秒级，够不到 2 ms 的窗口（实测 8 线程 35 t/s 对 1 线程 18.8 t/s，池照常并行）。
+        顺带确认 `PARK_TIMEOUT` 不是瓶颈：20 ms 试到 250 ms 只把 `sys` 从 2.01 s 动到 1.93 s，
+        已回退。
       **没有复核的**：原条目在 Timestral + 4096-token + L20 上测到的「提交慢 30%」。
       本机没有那套硬件组合，无法确认当时的具体机制；如果那条路径上仍有问题，
       需要在原硬件上重测——但按代码看，`PARK_AFTER` 之后的空闲 worker 不会再烧核。
