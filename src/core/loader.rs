@@ -1080,6 +1080,12 @@ pub(crate) fn read_i32_array<S: TensorSource + ?Sized>(
 /// `Arc<dyn TensorSource>` for their full lifetime, so the bytes can
 /// never be unmapped underneath the weight slice.
 ///
+/// F32 is the one format with an ownership escape hatch: when
+/// [`TensorSource::borrowed_static_f32_weights`] is false (the default),
+/// the tensor is decoded into an owned buffer and the returned weight may
+/// outlive `source`. Every other format always borrows, so the contract
+/// above applies to them unconditionally.
+///
 /// Panics if the tensor is missing — this indicates a malformed GGUF,
 /// not a recoverable runtime condition.
 pub fn load_static_weight(

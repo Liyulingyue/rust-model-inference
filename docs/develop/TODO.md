@@ -80,7 +80,8 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       逐位相同，且已覆盖未对齐回退分支。
       **2026-12-06 完成**：已拆成 `#[cfg(target_endian = "little")]` / `#[cfg(target_endian = "big")]`
       两块；BE 上删掉分支会编译失败。`load_weight_any` 拒绝未 4 字节对齐的 F32；
-      `load_static_weight` 只在借用路径（source 声明 `'static`）要求对齐，非借用路径
+      `load_static_weight` 只在借用路径（source 声明
+      `borrowed_static_f32_weights() == true`）要求对齐，非借用路径
       解码成 owned `QuantizedTensor::F32`，不再依赖 source 生命周期。commit `9ab08693`。
 - [x] **F32 内核改成"永远借字节"，与 F16/BF16 同构，删掉 `Cow`** — `F32Kernel<'a>` 是全仓唯一
       带 `Cow` 的权重类型（`Cow<'a, [f32]>`，因为要同时支持"借 GGUF 字节"和"拥有拷贝"），而
