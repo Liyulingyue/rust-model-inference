@@ -432,6 +432,9 @@
     "reference_torch": "2.10.0, MPS",
     "reference_load_s": 5.3189,
     "reference_inference_s": 14.8929,
+    "cpu_cli_wall_s": 1450.694,
+    "cpu_http_s": 1448.0609,
+    "cpu_source": "63d3d421e1d77c2dcd412f8ad703ba1857177866",
     "auto_cli_wall_s": 504.969,
     "auto_http_s": 488.0817,
     "auto_device_submissions_per_render": 11565,
@@ -738,6 +741,8 @@
     "reference_torch": "2.10.0, MPS",
     "reference_load_s": 19.5763,
     "reference_inference_s": 31.0042,
+    "cpu_cli_wall_s": 3312.411,
+    "cpu_http_s": 2622.4133,
     "auto_cli_wall_s": 955.258,
     "auto_http_s": 1288.5302,
     "auto_device_submissions_per_render": 23129,
@@ -763,6 +768,9 @@
     "auto_cli_wall_s": 708.818,
     "auto_http_s": 468.4409,
     "auto_device_submissions_per_render": 23129,
+    "strict_vulkan_cli_wall_s": 696.482,
+    "strict_vulkan_http_s": 571.6365,
+    "strict_vulkan_device_submissions_per_render": 24153,
     "conditions": "Traced runs on the same Mac. The CLI includes startup and PNG writing, and HTTP starts after startup. Other validation jobs overlapped these runs."
   },
   "macos_released_q8_x4": {
