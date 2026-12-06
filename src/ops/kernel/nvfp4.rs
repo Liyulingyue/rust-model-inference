@@ -28,6 +28,10 @@ impl Kernel for Nvfp4<'_> {
         Some(self.0)
     }
 
+    fn supports_embedding_lookup(&self) -> bool {
+        true
+    }
+
     fn embedding_lookup(&self, token_id: u32, n_embd: usize, out: &mut [f32]) {
         let bytes = n_embd / 64 * 36;
         let row = &self.0[token_id as usize * bytes..][..bytes];

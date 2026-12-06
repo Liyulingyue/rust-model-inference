@@ -552,7 +552,7 @@ pub(super) fn project<const N: usize>(
                     return Err("prepared rows do not match weight input width".into());
                 }
                 // Requantizing activations can change the expert routing.
-                binding.weight.matmul_weight_only(input, output, pool);
+                binding.weight.matmul_weight_only(input, output, pool)?;
             } else {
                 scratch.matmul(binding.weight, input, output, pool)?;
             }

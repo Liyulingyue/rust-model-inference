@@ -256,6 +256,18 @@ pub trait Kernel: Send + Sync {
         }
     }
 
+    /// Whether [`embedding_lookup`] is implemented.
+    ///
+    /// `LinearMode::WeightOnly` and embedding lookups dequantize one row at a
+    /// time through that method. Loaders must ask this before selecting the
+    /// mode: the default implementation panics, and a model file that asks for
+    /// an unsupported format has to fail with an error instead.
+    ///
+    /// [`embedding_lookup`]: Kernel::embedding_lookup
+    fn supports_embedding_lookup(&self) -> bool {
+        false
+    }
+
     fn embedding_lookup(&self, _token_id: u32, _n_embd: usize, _out: &mut [f32]) {
         panic!("embedding_lookup not implemented for this kernel type");
     }

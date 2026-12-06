@@ -1464,9 +1464,10 @@ pub fn dequantize_row_iq2_s(block_bytes: &[u8], output: &mut [f32]) {
             for l in 0..4usize {
                 let dl = if l < 2 { db0 } else { db1 };
                 let qh_shift = 8 - 2 * l;
-                let grid_idx = (qs[l] as u32 | ((qh_byte as u32) << qh_shift) & 0x300) as usize;
+                let lane = ib32 * 4 + l;
+                let grid_idx = (qs[lane] as u32 | ((qh_byte as u32) << qh_shift) & 0x300) as usize;
                 let grid_bytes = grid[grid_idx].to_le_bytes();
-                let s = signs[l];
+                let s = signs[lane];
                 for j in 0..8usize {
                     let sign = if s & mask[j] != 0 { -1.0 } else { 1.0 };
                     output[out_base + l * 8 + j] = dl * (grid_bytes[j] as i8 as f32) * sign;

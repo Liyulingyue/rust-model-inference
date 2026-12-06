@@ -94,6 +94,10 @@ impl Kernel for ZeroKernel {
         output[..n_out].fill(0.0);
     }
 
+    fn supports_embedding_lookup(&self) -> bool {
+        true
+    }
+
     fn embedding_lookup(&self, _token_id: u32, n_embd: usize, output: &mut [f32]) {
         assert_eq!(output.len(), n_embd);
         output.fill(0.0);
@@ -137,6 +141,10 @@ impl Kernel for DeterministicKernel {
                 * input_scales[input / 32]
                 * (1.0 + (self.seed % 7) as f32 / 16.0);
         }
+    }
+
+    fn supports_embedding_lookup(&self) -> bool {
+        true
     }
 
     fn embedding_lookup(&self, token_id: u32, n_embd: usize, output: &mut [f32]) {

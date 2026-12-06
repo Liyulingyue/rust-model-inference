@@ -144,6 +144,10 @@ impl Kernel for TrellisWeight<'_> {
         self.forward_prepared(&x, &[], &[], None, output, n_in, n_out, ith, nth);
     }
 
+    fn supports_embedding_lookup(&self) -> bool {
+        true
+    }
+
     fn embedding_lookup(&self, token: u32, _: usize, out: &mut [f32]) {
         let mut row = self
             .vocab_gather

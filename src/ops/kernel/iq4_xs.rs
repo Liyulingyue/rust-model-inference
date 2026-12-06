@@ -110,6 +110,20 @@ impl<'a> IQ1SKernel<'a> {
 }
 
 impl<'a> Kernel for IQ4XSKernel<'a> {
+    fn weight_bytes(&self) -> Option<&[u8]> {
+        Some(self.weight)
+    }
+
+    fn supports_embedding_lookup(&self) -> bool {
+        true
+    }
+
+    fn embedding_lookup(&self, token_id: u32, n_embd: usize, out: &mut [f32]) {
+        let row_bytes = n_embd / Self::BLOCK_ELEMENTS * Self::BLOCK_BYTES;
+        let offset = token_id as usize * row_bytes;
+        crate::ops::quant::dequantize_row_iq4_xs(&self.weight[offset..offset + row_bytes], out);
+    }
+
     fn forward_prequantized(
         &self,
         input_q8: &[u8],
@@ -230,6 +244,10 @@ impl<'a> Kernel for IQ4XSKernel<'a> {
 macro_rules! iq_kernel_impl {
     ($name:ident, $block_bytes:expr, $vec_dot:ident, $dequant_row:ident, $gpu_format:ident) => {
         impl<'a> Kernel for $name<'a> {
+            fn weight_bytes(&self) -> Option<&[u8]> {
+                Some(self.weight)
+            }
+
             fn forward_prequantized(
                 &self,
                 input_q8: &[u8],
@@ -304,6 +322,10 @@ macro_rules! iq_kernel_impl {
                 }
             }
 
+            fn supports_embedding_lookup(&self) -> bool {
+                true
+            }
+
             fn embedding_lookup(&self, token_id: u32, n_embd: usize, out: &mut [f32]) {
                 let row_bytes = n_embd / 256 * $block_bytes;
                 let offset = token_id as usize * row_bytes;
@@ -376,6 +398,20 @@ impl<'a> IQ2XSKernel<'a> {
 }
 
 impl<'a> Kernel for IQ2XSKernel<'a> {
+    fn weight_bytes(&self) -> Option<&[u8]> {
+        Some(self.weight)
+    }
+
+    fn supports_embedding_lookup(&self) -> bool {
+        true
+    }
+
+    fn embedding_lookup(&self, token_id: u32, n_embd: usize, out: &mut [f32]) {
+        let row_bytes = n_embd / Self::BLOCK_ELEMENTS * Self::BLOCK_BYTES;
+        let offset = token_id as usize * row_bytes;
+        crate::ops::quant::dequantize_row_iq2_xs(&self.weight[offset..offset + row_bytes], out);
+    }
+
     fn forward_prequantized(
         &self,
         input_q8: &[u8],

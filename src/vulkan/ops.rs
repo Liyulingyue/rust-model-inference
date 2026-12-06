@@ -122,6 +122,9 @@ const RMS_NORM_EXACT_SHADER: &[u8] = include_bytes!("../../shaders/bin/rms_norm_
 const SOFTMAX_EXACT_SHADER: &[u8] = include_bytes!("../../shaders/bin/softmax_exact.spv");
 /// The aligned tier of the softmax with F32 probabilities.
 const SOFTMAX_F32_EXACT_SHADER: &[u8] = include_bytes!("../../shaders/bin/softmax_f32_exact.spv");
+const Q1_0_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/q1_0_matmul.spv");
+const NVFP4_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/nvfp4_matmul.spv");
+const IQ4_NL_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/iq4_nl_matmul.spv");
 const QK_NORM_ROPE_SHADER: &[u8] = include_bytes!("../../shaders/bin/qk_norm_rope.spv");
 const QK_NORM_ROPE_INTERLEAVED_SHADER: &[u8] =
     include_bytes!("../../shaders/bin/qk_norm_rope_interleaved.spv");
@@ -383,6 +386,9 @@ const CACHED_ATTENTION: usize = 88;
 const RMS_NORM_EXACT: usize = 89;
 const SOFTMAX_EXACT: usize = 90;
 const SOFTMAX_F32_EXACT: usize = 91;
+const Q1_0_MATMUL: usize = 92;
+const NVFP4_MATMUL: usize = 93;
+const IQ4_NL_MATMUL: usize = 94;
 
 fn silu_exp_mode(approximate: bool) -> u32 {
     if !approximate {
@@ -554,6 +560,9 @@ const OPERATOR_SHADER_NAMES: [&str; OPERATOR_SHADERS.len()] = [
     "rms_norm_exact",
     "softmax_exact",
     "softmax_f32_exact",
+    "q1_0_matmul",
+    "nvfp4_matmul",
+    "iq4_nl_matmul",
 ];
 
 /// True when the ordered dispatch log is being collected.
@@ -679,7 +688,7 @@ pub fn dump_dispatch_trace() {
     }
 }
 
-const OPERATOR_SHADERS: [&[u8]; 92] = [
+const OPERATOR_SHADERS: [&[u8]; 95] = [
     QUANTIZE_Q8_0_SHADER,
     QUANTIZE_Q8_K_SHADER,
     Q8_MATMUL_GROUPED_SHADER,
@@ -772,11 +781,15 @@ const OPERATOR_SHADERS: [&[u8]; 92] = [
     RMS_NORM_EXACT_SHADER,
     SOFTMAX_EXACT_SHADER,
     SOFTMAX_F32_EXACT_SHADER,
+    Q1_0_MATMUL_SHADER,
+    NVFP4_MATMUL_SHADER,
+    IQ4_NL_MATMUL_SHADER,
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
 pub(crate) enum GpuWeightFormat {
     Q8_0,
+    IQ4_NL,
     IQ4_XS,
     IQ2_XXS,
     IQ2_XS,
@@ -789,6 +802,8 @@ pub(crate) enum GpuWeightFormat {
     Q4_1,
     Q5_0,
     Q5_1,
+    Q1_0,
+    NVFP4,
     Q4_K,
     Q5_K,
     Q6_K,
@@ -916,15 +931,32 @@ impl GpuMatmulSpec {
     }
     pub(super) fn validate(self) -> Result<(), VulkanError> {
         match (self.format, self.mode) {
-            (_, GpuMatmulMode::Prepared)
-            | (
+            (format, GpuMatmulMode::Prepared) if format.supports_prepared() => Ok(()),
+            (
                 GpuWeightFormat::F16
                 | GpuWeightFormat::Q8_0
                 | GpuWeightFormat::Q4_0
                 | GpuWeightFormat::Q4_1
+                | GpuWeightFormat::Q5_0
+                | GpuWeightFormat::Q5_1
+                | GpuWeightFormat::Q1_0
+                | GpuWeightFormat::NVFP4
                 | GpuWeightFormat::Q4_K
                 | GpuWeightFormat::Q5_K
-                | GpuWeightFormat::Q6_K,
+                | GpuWeightFormat::Q6_K
+                | GpuWeightFormat::Q2_K
+                | GpuWeightFormat::Q3_K
+                | GpuWeightFormat::IQ2_XXS
+                | GpuWeightFormat::IQ3_XXS
+                | GpuWeightFormat::IQ2_XS
+                | GpuWeightFormat::IQ2_S
+                | GpuWeightFormat::IQ3_S
+                | GpuWeightFormat::IQ1_S
+                | GpuWeightFormat::IQ1_M
+                | GpuWeightFormat::IQ4_NL
+                | GpuWeightFormat::IQ4_XS
+                | GpuWeightFormat::MlxAffine4
+                | GpuWeightFormat::MlxAffine8,
                 GpuMatmulMode::WeightOnly,
             )
             | (
@@ -938,6 +970,7 @@ impl GpuMatmulSpec {
             )),
         }
     }
+
     fn uses_f32_input(self) -> bool {
         self.mode == GpuMatmulMode::WeightOnly || self.format.uses_f32_input()
     }
@@ -960,6 +993,32 @@ impl GpuMatmulSpec {
 }
 
 impl GpuWeightFormat {
+    fn supports_prepared(self) -> bool {
+        // Every format now has either a prepared shader or a weight-only
+        // decoder; prepared mode is still gated per format in `validate`.
+        true
+    }
+
+    fn uses_q8k_activation(self) -> bool {
+        matches!(
+            self,
+            Self::Q4_K
+                | Self::Q5_K
+                | Self::Q6_K
+                | Self::Q2_K
+                | Self::Q3_K
+                | Self::IQ4_NL
+                | Self::IQ4_XS
+                | Self::IQ2_XXS
+                | Self::IQ2_XS
+                | Self::IQ2_S
+                | Self::IQ3_XXS
+                | Self::IQ3_S
+                | Self::IQ1_S
+                | Self::IQ1_M
+        )
+    }
+
     pub(crate) fn with_mode(self, mode: GpuMatmulMode) -> GpuMatmulSpec {
         GpuMatmulSpec { format: self, mode }
     }
@@ -969,10 +1028,13 @@ impl GpuWeightFormat {
     ) -> Result<Self, VulkanError> {
         match value {
             crate::core::tensor::GGMLType::Q8_0 => Ok(Self::Q8_0),
+            crate::core::tensor::GGMLType::IQ4_NL => Ok(Self::IQ4_NL),
             crate::core::tensor::GGMLType::Q4_0 => Ok(Self::Q4_0),
             crate::core::tensor::GGMLType::Q4_1 => Ok(Self::Q4_1),
             crate::core::tensor::GGMLType::Q5_0 => Ok(Self::Q5_0),
             crate::core::tensor::GGMLType::Q5_1 => Ok(Self::Q5_1),
+            crate::core::tensor::GGMLType::Q1_0 => Ok(Self::Q1_0),
+            crate::core::tensor::GGMLType::NVFP4 => Ok(Self::NVFP4),
             crate::core::tensor::GGMLType::Q4K => Ok(Self::Q4_K),
             crate::core::tensor::GGMLType::Q5K => Ok(Self::Q5_K),
             crate::core::tensor::GGMLType::Q6K => Ok(Self::Q6_K),
@@ -998,10 +1060,13 @@ impl GpuWeightFormat {
     pub(crate) fn layout(self) -> (usize, usize, usize) {
         match self {
             Self::Q8_0 => (32, 34, Q8_MATMUL_GROUPED),
+            Self::IQ4_NL => (32, 18, IQ4_NL_MATMUL),
             Self::Q4_0 => (32, 18, Q4_0_MATMUL),
             Self::Q4_1 => (32, 20, Q4_1_MATMUL),
             Self::Q5_0 => (32, 22, Q5_0_MATMUL),
             Self::Q5_1 => (32, 24, Q5_1_MATMUL),
+            Self::Q1_0 => (128, 18, Q1_0_MATMUL),
+            Self::NVFP4 => (64, 36, NVFP4_MATMUL),
             Self::Q4_K => (256, 144, Q4_K_MATMUL),
             Self::Q5_K => (256, 176, Q5_K_MATMUL),
             Self::Q6_K => (256, 210, Q6_K_MATMUL),
@@ -1054,7 +1119,9 @@ pub(crate) fn required_activation_contracts(
             | GpuWeightFormat::Q4_0
             | GpuWeightFormat::Q4_1
             | GpuWeightFormat::Q5_0
-            | GpuWeightFormat::Q5_1 => {
+            | GpuWeightFormat::Q5_1
+            | GpuWeightFormat::Q1_0
+            | GpuWeightFormat::NVFP4 => {
                 contracts.q8_0 = true;
             }
             GpuWeightFormat::Q4_K
@@ -1062,6 +1129,7 @@ pub(crate) fn required_activation_contracts(
             | GpuWeightFormat::Q6_K
             | GpuWeightFormat::Q2_K
             | GpuWeightFormat::Q3_K
+            | GpuWeightFormat::IQ4_NL
             | GpuWeightFormat::IQ4_XS
             | GpuWeightFormat::IQ2_XXS
             | GpuWeightFormat::IQ2_XS
@@ -1770,7 +1838,11 @@ impl BatchedLinearLayout {
                 "batched linear input/output slice length mismatch".into(),
             ));
         }
-        let (block, _, _) = format.layout();
+        let block = if format.uses_q8k_activation() {
+            256
+        } else {
+            32
+        };
         if !spec.uses_f32_input() {
             quantize_rows_push(
                 self.size,
@@ -5185,6 +5257,7 @@ impl<'a> Qwen3Ops<'a> {
             | GpuWeightFormat::Q6_K
             | GpuWeightFormat::Q2_K
             | GpuWeightFormat::Q3_K
+            | GpuWeightFormat::IQ4_NL
             | GpuWeightFormat::IQ4_XS
             | GpuWeightFormat::IQ2_XXS
             | GpuWeightFormat::IQ2_XS
@@ -8588,9 +8661,9 @@ fn quantize_rows_push(
     block_elements: usize,
 ) -> Result<[u32; 11], VulkanError> {
     if !matches!(block_elements, 32 | 256) || count == 0 || count % block_elements != 0 {
-        return Err(VulkanError::UnsupportedShape(
-            "invalid Vulkan quantization width".into(),
-        ));
+        return Err(VulkanError::UnsupportedShape(format!(
+            "invalid Vulkan quantization width: count={count} block={block_elements}"
+        )));
     }
     let blocks = count / block_elements;
     let input_word = row_word(
@@ -8794,16 +8867,22 @@ fn matmul_rows_push(
         )?
     };
     if !is_float {
+        // Q8_K stores one d per 256 values; Q8_0 stores one scale per 32.
+        let scale_columns = if format.uses_q8k_activation() {
+            n_in / 256
+        } else {
+            n_in / 32
+        };
         push[1] = row_word(
             arena_size,
             scales,
             token_rows,
-            f32_bytes(blocks)?,
-            f32_bytes(blocks)?,
+            f32_bytes(scale_columns)?,
+            f32_bytes(scale_columns)?,
             "matmul scales",
         )?;
         push[16] = as_u32(n_in / 4, "matmul Q8 stride")?;
-        push[17] = as_u32(blocks, "matmul scale stride")?;
+        push[17] = as_u32(scale_columns, "matmul scale stride")?;
         push[18] = push[17];
         push[19] = push[16];
         push[20] = push[17];
@@ -8926,9 +9005,22 @@ fn matmul_rows_push(
     }
     // BF16 dot streams occupy 4/8 lanes; use the rest for independent outputs.
     let output_groups = if weight_only {
-        // The supported GGUF layouts have distinct block sizes. The shader
-        // uses that size both to address the block and to select its decoder.
+        // Most layouts have distinct block sizes; IQ3_S shares 110 with
+        // Q3_K and Q1_0 shares 18 with Q4_0, so reserved[0] carries an
+        // explicit format tag. reserved[1] carries the block element count
+        // because Q1_0 (128/18 B) and NVFP4 (64/36 B) break the size-based
+        // width heuristic.
         push[1] = block_bytes as u32;
+        push[16] = match format {
+            GpuWeightFormat::IQ3_S => 1,
+            GpuWeightFormat::Q1_0 => 2,
+            GpuWeightFormat::NVFP4 => 3,
+            GpuWeightFormat::MlxAffine4 => 4,
+            GpuWeightFormat::MlxAffine8 => 5,
+            GpuWeightFormat::IQ4_NL => 6,
+            _ => 0,
+        };
+        push[17] = block_elements as u32;
         max_output_rows
     } else if format == GpuWeightFormat::F32 {
         let lanes = push[1].max(1) as usize;
@@ -8943,6 +9035,9 @@ fn matmul_rows_push(
             | GpuWeightFormat::Q4_1
             | GpuWeightFormat::Q5_0
             | GpuWeightFormat::Q5_1
+            | GpuWeightFormat::Q1_0
+            | GpuWeightFormat::NVFP4
+            | GpuWeightFormat::IQ4_NL
             | GpuWeightFormat::Q4_K
             | GpuWeightFormat::Q5_K
             | GpuWeightFormat::Q2_K
@@ -9177,6 +9272,8 @@ fn check_large_output_matmul(
             | GpuWeightFormat::Q4_1
             | GpuWeightFormat::Q5_0
             | GpuWeightFormat::Q5_1
+            | GpuWeightFormat::Q1_0
+            | GpuWeightFormat::NVFP4
     ) {
         return Ok(());
     }
@@ -10023,11 +10120,14 @@ fn check_weight_format(context: &VulkanContext, name: &str) -> Result<(), String
         GpuWeightFormat::Q4_1 => 3072,
         GpuWeightFormat::Q5_0 => 1024,
         GpuWeightFormat::Q5_1 => 3072,
+        GpuWeightFormat::Q1_0 => 1024,
+        GpuWeightFormat::NVFP4 => 1024,
         GpuWeightFormat::Q4_K => 1024,
         GpuWeightFormat::Q5_K => 1024,
         GpuWeightFormat::Q6_K => 1024,
         GpuWeightFormat::Q2_K => 1024,
         GpuWeightFormat::Q3_K => 1024,
+        GpuWeightFormat::IQ4_NL => 1024,
         GpuWeightFormat::IQ4_XS => 1024,
         GpuWeightFormat::IQ2_XXS => 1024,
         GpuWeightFormat::IQ2_XS => 1024,
@@ -10366,6 +10466,39 @@ fn synthetic_weight(format: GpuWeightFormat, n_in: usize, n_out: usize) -> Vec<u
                         *value = low | (high << 4);
                     }
                 }
+                GpuWeightFormat::IQ4_NL => {
+                    data[offset..offset + 2].copy_from_slice(
+                        &crate::ops::f32_to_f16(if row == 0 && block == 0 {
+                            0.0
+                        } else {
+                            (row as f32 + block as f32 + 1.0) / 64.0
+                        })
+                        .to_le_bytes(),
+                    );
+                    for (index, value) in data[offset + 2..offset + 18].iter_mut().enumerate() {
+                        let low = ((row * 11 + block * 7 + index * 3 + 1) & 15) as u8;
+                        let high = ((row * 5 + block * 13 + index * 9 + 6) & 15) as u8;
+                        *value = low | (high << 4);
+                    }
+                }
+                GpuWeightFormat::Q1_0 => {
+                    data[offset..offset + 2].copy_from_slice(
+                        &crate::ops::f32_to_f16(if row == 0 && block == 0 {
+                            0.0
+                        } else {
+                            (row as f32 + block as f32 + 1.0) / 64.0
+                        })
+                        .to_le_bytes(),
+                    );
+                    for (index, value) in data[offset + 2..offset + 18].iter_mut().enumerate() {
+                        *value = ((row * 17 + block * 11 + index * 37 + 3) & 255) as u8;
+                    }
+                }
+                GpuWeightFormat::NVFP4 => {
+                    for (index, value) in data[offset..offset + 36].iter_mut().enumerate() {
+                        *value = ((row * 37 + block * 17 + index * 11 + 3) & 255) as u8;
+                    }
+                }
                 GpuWeightFormat::Q4_K => {
                     data[offset..offset + 2].copy_from_slice(
                         &crate::ops::f32_to_f16(if row == 0 && block == 0 {
@@ -10685,6 +10818,35 @@ fn cpu_weight_matvec(
                 0,
                 1,
             );
+        }
+        GpuWeightFormat::Q1_0 => {
+            let kernel = crate::ops::kernel::q1_0::Q1_0Kernel::new(weight, n_in, n_out);
+            crate::ops::kernel::Kernel::forward_prequantized(
+                &kernel,
+                q8,
+                scales,
+                &mut output,
+                n_in,
+                n_out,
+                0,
+                1,
+            );
+        }
+        GpuWeightFormat::NVFP4 => {
+            let kernel = crate::ops::kernel::nvfp4::Nvfp4(weight);
+            crate::ops::kernel::Kernel::forward_prequantized(
+                &kernel,
+                q8,
+                scales,
+                &mut output,
+                n_in,
+                n_out,
+                0,
+                1,
+            );
+        }
+        GpuWeightFormat::IQ4_NL => {
+            unreachable!("IQ4_NL has no prepared matvec reference")
         }
         GpuWeightFormat::Q4_K => {
             let q8k = crate::ops::quant::quantize_row_q8_k(input);
@@ -12360,6 +12522,9 @@ mod tests {
                 "softmax_f32_exact",
                 SOFTMAX_F32_EXACT_SHADER,
             ),
+            (Q1_0_MATMUL, "q1_0_matmul", Q1_0_MATMUL_SHADER),
+            (NVFP4_MATMUL, "nvfp4_matmul", NVFP4_MATMUL_SHADER),
+            (IQ4_NL_MATMUL, "iq4_nl_matmul", IQ4_NL_MATMUL_SHADER),
         ];
 
         for (index, name, shader) in operators {
@@ -15253,6 +15418,60 @@ mod tests {
         use super::*;
         use crate::ops::kernel::{QuantizedTensor, Weight};
 
+        fn decoded_weight_row(
+            dtype: crate::GGMLType,
+            data: &[u8],
+            width: usize,
+            n_out: usize,
+            col: usize,
+        ) -> Vec<f32> {
+            use crate::GGMLType::*;
+            let mut row = vec![0.0f32; width];
+            let row_bytes = match dtype {
+                Q5_1 => width / 32 * 24,
+                Q2K => width / 256 * 84,
+                Q3K => width / 256 * 110,
+                IQ2_XXS => width / 256 * 66,
+                IQ3_XXS => width / 256 * 98,
+                IQ2_XS => width / 256 * 74,
+                IQ2_S => width / 256 * 82,
+                IQ3_S => width / 256 * 110,
+                IQ1_S => width / 256 * 50,
+                IQ1_M => width / 256 * 56,
+                NVFP4 => width / 64 * 36,
+                IQ4_XS => width / 256 * 136,
+                _ => {
+                    let weight = Weight::from_quantized(QuantizedTensor::from_bytes(
+                        data, dtype, width, n_out,
+                    ));
+                    weight.embedding_lookup(col as u32, &mut row);
+                    return row;
+                }
+            };
+            let slice = &data[col * row_bytes..(col + 1) * row_bytes];
+            match dtype {
+                Q5_1 => crate::ops::quant::dequantize_row_q5_1(slice, &mut row),
+                Q2K => crate::ops::quant::dequantize_row_q2_k(slice, &mut row),
+                Q3K => crate::ops::quant::dequantize_row_q3_k(slice, &mut row),
+                IQ2_XXS => crate::ops::quant::dequantize_row_iq2_xxs(slice, &mut row),
+                IQ3_XXS => crate::ops::quant::dequantize_row_iq3_xxs(slice, &mut row),
+                IQ2_XS => crate::ops::quant::dequantize_row_iq2_xs(slice, &mut row),
+                IQ2_S => crate::ops::quant::dequantize_row_iq2_s(slice, &mut row),
+                IQ3_S => crate::ops::quant::dequantize_row_iq3_s(slice, &mut row),
+                IQ1_S => crate::ops::quant::dequantize_row_iq1_s(slice, &mut row),
+                IQ1_M => crate::ops::quant::dequantize_row_iq1_m(slice, &mut row),
+                NVFP4 => crate::ops::kernel::Kernel::embedding_lookup(
+                    &crate::ops::kernel::nvfp4::Nvfp4(slice),
+                    0,
+                    width,
+                    &mut row,
+                ),
+                IQ4_XS => crate::ops::quant::dequantize_row_iq4_xs(slice, &mut row),
+                _ => unreachable!(),
+            }
+            row
+        }
+
         let context = Box::leak(Box::new(VulkanContext::new().unwrap()));
         // Five tokens exercise the four-row tile and its one-row tail.
         let (tokens, width) = (5, 768);
@@ -15263,9 +15482,24 @@ mod tests {
             crate::GGMLType::Q8_0,
             crate::GGMLType::Q4_0,
             crate::GGMLType::Q4_1,
+            crate::GGMLType::Q5_0,
+            crate::GGMLType::Q5_1,
+            crate::GGMLType::Q2K,
+            crate::GGMLType::Q3K,
             crate::GGMLType::Q4K,
             crate::GGMLType::Q5K,
             crate::GGMLType::Q6K,
+            crate::GGMLType::IQ2_XXS,
+            crate::GGMLType::IQ3_XXS,
+            crate::GGMLType::IQ2_XS,
+            crate::GGMLType::IQ2_S,
+            crate::GGMLType::IQ3_S,
+            crate::GGMLType::IQ1_S,
+            crate::GGMLType::IQ1_M,
+            crate::GGMLType::Q1_0,
+            crate::GGMLType::NVFP4,
+            crate::GGMLType::IQ4_NL,
+            crate::GGMLType::IQ4_XS,
             crate::GGMLType::F16,
         ] {
             let mut input = inputs.clone();
@@ -15294,11 +15528,8 @@ mod tests {
             )
             .unwrap();
             for ((data, cols), out) in weights.iter().zip(widths).zip(outputs) {
-                let weight =
-                    Weight::from_quantized(QuantizedTensor::from_bytes(data, dtype, width, cols));
-                let mut decoded = vec![0.0; width];
                 for col in 0..cols {
-                    weight.embedding_lookup(col as u32, &mut decoded);
+                    let decoded = decoded_weight_row(dtype, data, width, cols, col);
                     for (token, x) in input.chunks_exact(width).enumerate() {
                         let want: f64 = decoded
                             .iter()
@@ -15309,6 +15540,213 @@ mod tests {
                         assert!(
                             (got - want).abs() <= 1e-3 + 1e-5 * want.abs(),
                             "{dtype:?} {token} {col}: {got} != {want}"
+                        );
+                    }
+                }
+            }
+
+            // The extended-accumulation pipeline shares the same decoder;
+            // run the same weights through it so the extra rounding path
+            // cannot hide a decode error.
+            gpu.extend_weight_only_accumulation().unwrap();
+            let mut extended = widths.map(|n| vec![f32::NAN; tokens * n]);
+            gpu.matmul_rows_group(
+                &specs,
+                &input,
+                tokens,
+                &mut extended.each_mut().map(Vec::as_mut_slice),
+            )
+            .unwrap();
+            for ((data, cols), out) in weights.iter().zip(widths).zip(extended) {
+                for col in 0..cols {
+                    let decoded = decoded_weight_row(dtype, data, width, cols, col);
+                    for (token, x) in input.chunks_exact(width).enumerate() {
+                        let want: f64 = decoded
+                            .iter()
+                            .zip(x)
+                            .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                            .sum();
+                        let got = f64::from(out[token * cols + col]);
+                        assert!(
+                            (got - want).abs() <= 1e-3 + 1e-5 * want.abs(),
+                            "{dtype:?} extended {token} {col}: {got} != {want}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn weight_only_mlx_affine_matches_decoded_weights() {
+        use super::*;
+        use crate::ops::kernel::{mlx_affine::MlxAffineKernel, Kernel};
+
+        let context = Box::leak(Box::new(VulkanContext::new().unwrap()));
+        let (tokens, width) = (5, 768);
+        let inputs: Vec<_> = (0..tokens * width)
+            .map(|i| ((i * 37 % 149) as f32 - 73.0) / 113.0)
+            .collect();
+        for format in [GpuWeightFormat::MlxAffine4, GpuWeightFormat::MlxAffine8] {
+            let bits = if format == GpuWeightFormat::MlxAffine4 {
+                4
+            } else {
+                8
+            };
+            let spec = format.with_mode(GpuMatmulMode::WeightOnly);
+            let widths = [3, 7];
+            let weights = widths.map(|n| synthetic_weight(format, width, n));
+            let mut gpu =
+                BatchedLinearRuntime::with_output_slots(context, tokens, width, 7, 5, 2).unwrap();
+            let specs = [0, 1].map(|i| (weights[i].as_slice(), spec, width, widths[i]));
+            for extended in [false, true] {
+                if extended {
+                    gpu.extend_weight_only_accumulation().unwrap();
+                }
+                let mut outputs = widths.map(|n| vec![f32::NAN; tokens * n]);
+                gpu.matmul_rows_group(
+                    &specs,
+                    &inputs,
+                    tokens,
+                    &mut outputs.each_mut().map(Vec::as_mut_slice),
+                )
+                .unwrap();
+                for ((data, cols), out) in weights.iter().zip(widths).zip(outputs) {
+                    let groups = width / 64;
+                    let packed_len = width * cols * bits / 8;
+                    let scales = &data[packed_len..packed_len + cols * groups * 2];
+                    let biases = &data[packed_len + cols * groups * 2..];
+                    let kernel = MlxAffineKernel::new(
+                        &data[..packed_len],
+                        scales,
+                        biases,
+                        width,
+                        cols,
+                        bits,
+                        None,
+                    )
+                    .unwrap();
+                    for col in 0..cols {
+                        let mut decoded = vec![0.0f32; width];
+                        kernel.embedding_lookup(col as u32, width, &mut decoded);
+                        for (token, x) in inputs.chunks_exact(width).enumerate() {
+                            let want: f64 = decoded
+                                .iter()
+                                .zip(x)
+                                .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                                .sum();
+                            let got = f64::from(out[token * cols + col]);
+                            assert!(
+                                (got - want).abs() <= 1e-3 + 1e-5 * want.abs(),
+                                "{format:?} extended={extended} {token} {col}: {got} != {want}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn iq4_nl_prepared_matmul_matches_q8k_reference() {
+        use super::*;
+
+        let context = Box::leak(Box::new(VulkanContext::new().unwrap()));
+        let (tokens, width) = (5, 768);
+        let inputs: Vec<_> = (0..tokens * width)
+            .map(|i| ((i * 37 % 149) as f32 - 73.0) / 113.0)
+            .collect();
+        let format = GpuWeightFormat::IQ4_NL;
+        let spec = format.with_mode(GpuMatmulMode::Prepared);
+        let widths = [3, 7];
+        let weights = widths.map(|n| synthetic_weight(format, width, n));
+        let mut gpu =
+            BatchedLinearRuntime::with_output_slots(context, tokens, width, 7, 5, 2).unwrap();
+        let specs = [0, 1].map(|i| (weights[i].as_slice(), spec, width, widths[i]));
+        let mut outputs = widths.map(|n| vec![f32::NAN; tokens * n]);
+        gpu.matmul_rows_group(
+            &specs,
+            &inputs,
+            tokens,
+            &mut outputs.each_mut().map(Vec::as_mut_slice),
+        )
+        .unwrap();
+        let row_bytes = width / 32 * 18;
+        for ((data, cols), out) in weights.iter().zip(widths).zip(outputs) {
+            for col in 0..cols {
+                let row = &data[col * row_bytes..(col + 1) * row_bytes];
+                for (token, x) in inputs.chunks_exact(width).enumerate() {
+                    let q8k = crate::ops::quant::quantize_row_q8_k(x);
+                    let want = crate::ops::quant::vec_dot_iq4_nl_q8k(row, &q8k);
+                    let got = out[token * cols + col];
+                    assert!(
+                        (got - want).abs() <= 1e-3 + 1e-5 * want.abs(),
+                        "IQ4_NL prepared {token} {col}: {got} != {want}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn q1_0_and_nvfp4_prepared_matmul_match_q8_0_reference() {
+        use super::*;
+        use crate::ops::kernel::Kernel;
+
+        let context = Box::leak(Box::new(VulkanContext::new().unwrap()));
+        let (tokens, width) = (5, 768);
+        let inputs: Vec<_> = (0..tokens * width)
+            .map(|i| ((i * 37 % 149) as f32 - 73.0) / 113.0)
+            .collect();
+        for (format, block_elements, block_bytes) in [
+            (GpuWeightFormat::Q1_0, 128usize, 18usize),
+            (GpuWeightFormat::NVFP4, 64usize, 36usize),
+        ] {
+            let spec = format.with_mode(GpuMatmulMode::Prepared);
+            let widths = [3, 7];
+            let weights = widths.map(|n| synthetic_weight(format, width, n));
+            let mut gpu =
+                BatchedLinearRuntime::with_output_slots(context, tokens, width, 7, 5, 2).unwrap();
+            let specs = [0, 1].map(|i| (weights[i].as_slice(), spec, width, widths[i]));
+            let mut outputs = widths.map(|n| vec![f32::NAN; tokens * n]);
+            gpu.matmul_rows_group(
+                &specs,
+                &inputs,
+                tokens,
+                &mut outputs.each_mut().map(Vec::as_mut_slice),
+            )
+            .unwrap();
+            let row_bytes = width / block_elements * block_bytes;
+            for ((data, cols), out) in weights.iter().zip(widths).zip(outputs) {
+                for col in 0..cols {
+                    let row = &data[col * row_bytes..(col + 1) * row_bytes];
+                    for (token, x) in inputs.chunks_exact(width).enumerate() {
+                        let mut q8 = vec![0u8; width];
+                        let mut scales = vec![0.0f32; width / 32];
+                        crate::ops::quantize_q8_0_into(x, width, &mut q8, &mut scales);
+                        let mut want = [0.0f32];
+                        match format {
+                            GpuWeightFormat::Q1_0 => {
+                                let kernel =
+                                    crate::ops::kernel::q1_0::Q1_0Kernel::new(row, width, 1);
+                                kernel
+                                    .forward_prequantized(&q8, &scales, &mut want, width, 1, 0, 1);
+                            }
+                            GpuWeightFormat::NVFP4 => {
+                                let kernel = crate::ops::kernel::nvfp4::Nvfp4(row);
+                                kernel
+                                    .forward_prequantized(&q8, &scales, &mut want, width, 1, 0, 1);
+                            }
+                            _ => unreachable!(),
+                        }
+                        let got = out[token * cols + col];
+                        assert!(
+                            (got - want[0]).abs() <= 1e-3 + 1e-5 * want[0].abs(),
+                            "{format:?} {token} {col}: {got} != {}",
+                            want[0]
                         );
                     }
                 }
@@ -15916,7 +16354,9 @@ mod tests {
     fn wide_quantized_matvec_runs_on_vulkan() {
         use super::GpuWeightFormat::*;
         let context = super::VulkanContext::new().unwrap();
-        for format in [Q4_0, Q4_1, Q5_0, Q5_1, Q4_K, Q5_K, Q6_K, Q2_K, Q3_K] {
+        for format in [
+            Q4_0, Q4_1, Q5_0, Q5_1, Q1_0, NVFP4, Q4_K, Q5_K, Q6_K, Q2_K, Q3_K,
+        ] {
             super::check_weight_matvec(
                 &context,
                 &format!("{format:?} width=17408"),

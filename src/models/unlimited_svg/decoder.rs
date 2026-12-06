@@ -55,7 +55,8 @@ pub(super) struct Decoder<'a> {
 
 impl<'a> Decoder<'a> {
     pub fn load(source: &'a dyn TensorSource) -> Result<Self, String> {
-        let mlp = |name: &str, width| Mlp::load(source, name, width).map(Mlp::with_weight_only);
+        let mlp =
+            |name: &str, width| Mlp::load(source, name, width).and_then(Mlp::with_weight_only);
         let mut layers = Vec::with_capacity(12);
         for index in 0..12 {
             let p = format!("model.layers.{index}");
@@ -63,14 +64,14 @@ impl<'a> Decoder<'a> {
             let m = format!("{p}.mlp");
             let projection = |name| {
                 linear(source, &format!("{a}.{name}"), HIDDEN, HIDDEN, false)
-                    .map(Linear::with_weight_only)
+                    .and_then(Linear::with_weight_only)
             };
             let ff = if index == 0 {
                 FeedForward::Dense(mlp(&m, DENSE_WIDTH)?)
             } else {
                 FeedForward::Routed {
                     gate: linear(source, &format!("{m}.gate"), HIDDEN, EXPERTS, false)?
-                        .with_weight_only(),
+                        .with_weight_only()?,
                     experts: (0..EXPERTS)
                         .map(|i| mlp(&format!("{m}.experts.{i}"), EXPERT_WIDTH))
                         .collect::<Result<_, _>>()?,
@@ -95,7 +96,7 @@ impl<'a> Decoder<'a> {
             embedding: linear(source, "model.embed_tokens", HIDDEN, VOCAB, false)?,
             layers,
             norm: vector(source, "model.norm.weight", HIDDEN)?,
-            head: linear(source, "lm_head", HIDDEN, VOCAB, false)?.with_weight_only(),
+            head: linear(source, "lm_head", HIDDEN, VOCAB, false)?.with_weight_only()?,
         })
     }
 

@@ -230,7 +230,7 @@ impl<'a> Linear<'a> {
             let _scope = crate::compute::ComputePolicy::Cpu.cpu_scope();
             let mut output = reserved_f32("audio projection", rows * weight.n_out)?;
             if binding.mode == LinearMode::WeightOnly {
-                weight.matmul_weight_only(input, &mut output, pool);
+                weight.matmul_weight_only(input, &mut output, pool)?;
             } else {
                 let mut prepared = PreparedRows::new(rows, weight.n_in);
                 prepared.prepare(

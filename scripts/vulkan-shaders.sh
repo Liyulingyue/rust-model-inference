@@ -28,6 +28,9 @@ shader_names=(
     q4_k_matmul_cooperative
     q5_0_matmul
     q5_1_matmul
+    q1_0_matmul
+    nvfp4_matmul
+    iq4_nl_matmul
     nemotron_moe_route
     nemotron_moe_reduce
     q5_k_matmul

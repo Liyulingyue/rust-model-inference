@@ -116,6 +116,10 @@ impl<'a> Kernel for Q5_KKernel<'a> {
         }
     }
 
+    fn supports_embedding_lookup(&self) -> bool {
+        true
+    }
+
     fn embedding_lookup(&self, token_id: u32, n_embd: usize, out: &mut [f32]) {
         let row_bytes = n_embd / crate::ops::quant::QK_K * crate::ops::quant::BLOCK_Q5K_SIZE;
         let offset = token_id as usize * row_bytes;
