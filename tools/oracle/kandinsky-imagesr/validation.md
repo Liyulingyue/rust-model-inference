@@ -270,7 +270,7 @@ The converted Q4_K ×1 CPU pair passed every gate at 53.75184 dB and matched in 
 
 The converted Q5_K ×1 Auto and strict Vulkan pairs passed all gates and shared decoded RGB with SHA-256 `98ccf89a2f7c7e80e37398227cdcc784130d5f8a39baab75cacf930ef97090c1`. Each Auto render recorded 11,565 Vulkan submissions and each strict Vulkan render recorded 12,077. On merge `63d3d421`, the CPU pair passed every gate at 53.51659 dB and matched in decoded RGB with SHA-256 `997eefee23f0a8e1e3458c863db12754e2f93c379e589f1540650b9751d8f412`.
 
-The converted Q6_K ×1 Auto and strict Vulkan pairs passed all gates at 54.44394 and 54.44429 dB. Both entry points matched in decoded RGB within each policy. Auto recorded 11,565 Vulkan submissions per render and RGB SHA-256 `ae1b4f68712c2b006843e20427d774cc457f4b253a9392539e913bbbc7ccb517`. Strict Vulkan recorded 12,077 submissions per render and RGB SHA-256 `bebee27f1421fc0f1695a2752fa6a97242de7823a071680110744c571078ccd4`.
+The converted Q6_K ×1 Auto and strict Vulkan pairs passed all gates at 54.44394 and 54.44429 dB. Both entry points matched in decoded RGB within each policy. Auto recorded 11,565 Vulkan submissions per render and RGB SHA-256 `ae1b4f68712c2b006843e20427d774cc457f4b253a9392539e913bbbc7ccb517`. Strict Vulkan recorded 12,077 submissions per render and RGB SHA-256 `bebee27f1421fc0f1695a2752fa6a97242de7823a071680110744c571078ccd4`. On merge `63d3d421`, the CPU pair passed every gate at 53.71360 dB and matched in decoded RGB with SHA-256 `c0421329a1e2f6f306dbf349fe7798c688856728d9f1a0941c36c168565cb300`.
 
 Feeding the Rust ×4 encoded latents to the same MPS DiT reduced the prediction error to 0.03041331 and 0.01777472. That input change moved the MPS predictions by 0.09419220 and 0.07149935 relative RMSE. The two PNGs with the same encoded latents scored 58.31998 dB against each other. On the original tiles, replacing only the MPS GroupNorm with F32 mean and a centered two-pass variance moved the reference VAE latent by 0.01735215 and 0.01829004. The substituted-latent comparison locates most of the ×4 prediction error in VAE encoding. The full pipeline uses the original reference and gates.
 
@@ -336,7 +336,7 @@ The final column directly compares CPU and strict Vulkan RGB from the same trans
 
 ### macOS ×1 and ×4 native coverage
 
-Each cell gives the CLI and HTTP gate results in that order. Across all three scales, 79 of the 99 pairs have results. All 79 matched in decoded RGB within the pair and passed the PNG gate. Of these, 62 passed every stage gate and 17 exceeded at least one stage gate.
+Each cell gives the CLI and HTTP gate results in that order. Across all three scales, 82 of the 99 pairs have results. All 82 matched in decoded RGB within the pair and passed the PNG gate. Of these, 63 passed every stage gate and 19 exceeded at least one stage gate.
 
 | Transformer | ×1 CPU | ×1 Auto | ×1 Vulkan | ×4 CPU | ×4 Auto | ×4 Vulkan |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -345,12 +345,12 @@ Each cell gives the CLI and HTTP gate results in that order. Across all three sc
 | Converted F32 | Pass / Pass | Pass / Pass | Pass / Pass | Fail / Fail | Fail / Fail | Fail / Fail |
 | Converted F16 | Fail / Fail | Pass / Pass | Pass / Pass | Fail / Fail | Fail / Fail | Fail / Fail |
 | Converted BF16 | Fail / Fail | Pass / Pass | Pass / Pass | Pending / Pending | Fail / Fail | Fail / Fail |
-| Converted Q8_0 | Pass / Pass | Pass / Pass | Pass / Pass | Pending / Pending | Pending / Pending | Pending / Pending |
+| Converted Q8_0 | Pass / Pass | Pass / Pass | Pass / Pass | Pending / Pending | Fail / Fail | Fail / Fail |
 | Converted Q4_0 | Pass / Pass | Pass / Pass | Pass / Pass | Pending / Pending | Pending / Pending | Pending / Pending |
 | Converted Q4_1 | Pass / Pass | Pass / Pass | Pass / Pass | Pending / Pending | Pending / Pending | Pending / Pending |
 | Converted Q4_K | Pass / Pass | Pass / Pass | Pass / Pass | Pending / Pending | Pending / Pending | Pending / Pending |
 | Converted Q5_K | Pass / Pass | Pass / Pass | Pass / Pass | Pending / Pending | Pending / Pending | Pending / Pending |
-| Converted Q6_K | Pending / Pending | Pass / Pass | Pass / Pass | Pending / Pending | Pending / Pending | Pending / Pending |
+| Converted Q6_K | Pass / Pass | Pass / Pass | Pass / Pass | Pending / Pending | Pending / Pending | Pending / Pending |
 
 The converted F32 ×4 Auto and strict Vulkan pairs reproduced the released BF16 decoded RGB and all eight checkpoint measurements for their respective policies. Each render recorded 23,129 Vulkan submissions on Auto and 24,153 on strict Vulkan. Both policies scored approximately 55.79 dB overall and 55.80 dB in the overlap. Both tiles exceeded the VAE encode and DiT prediction gates.
 
@@ -363,6 +363,8 @@ The converted F16 ×4 Auto pair matched in decoded RGB at 55.76984 dB overall an
 The converted F16 ×4 CPU pair matched in decoded RGB with SHA-256 `cffc60dd079e5ff43776d3b0b651fe210e71e90ad095ddc435e444d81c5a0fa9` and scored 55.69278 dB overall and 55.70100 dB in the overlap. The VAE and DiT gates were exceeded on both tiles, and the second tile exceeded the corrected-latent gate at relative RMSE 0.04115821.
 
 The converted BF16 ×4 Auto and strict Vulkan pairs used merge `63d3d421` and reproduced the released BF16 decoded RGB and all eight checkpoint measurements for their respective policies. Both policies scored about 55.79 dB overall and 55.80 dB in the overlap. Each entry recorded 23,129 Vulkan submissions on Auto and 24,153 on strict Vulkan. Both tiles exceeded the VAE encode and DiT prediction gates.
+
+On merge `63d3d421`, the converted Q8_0 ×4 Auto and strict Vulkan pairs matched in decoded RGB within each policy. Auto recorded 23,129 Vulkan submissions per render and RGB SHA-256 `220645a01083ad770d1118ac32c08ca7c0bb48414b24c625bad8f44a9806eaed`. Strict Vulkan recorded 24,153 submissions and RGB SHA-256 `843195b4e168cd966f3c65df7c6a74a7aab2567a1373a07e960d032c3293ef04`. Both policies scored about 55.73 dB overall and in the overlap. Both tiles exceeded the VAE encode and DiT prediction gates.
 
 ### macOS ×1 and ×4 reference precision
 
@@ -403,7 +405,7 @@ The two Python oracle tests and the converter test passed on the Mac.
 
 The 27 creativity presets and the three scale defaults matched the pinned official bundle. The CLI and HTTP endpoint rejected simultaneous creativity and timestep options, creativity outside 0–8 and a timestep outside the baked schedule. During the converted Q8_0 ×1 CPU render, the endpoint returned HTTP 400 for an invalid scale and HTTP 429 for a second request with an allowed scale.
 
-A local readback reran the stage and pixel comparisons from both outputs of 75 completed pairs. It also reran the released BF16 ×2 CPU HTTP comparison and checked its RGB against the retained CLI digest. Three older device pairs have recorded results and are queued to regenerate their raw artifacts.
+A local readback reran the stage and pixel comparisons from both outputs of 78 completed pairs. It also reran the released BF16 ×2 CPU HTTP comparison and checked its RGB against the retained CLI digest. Three older device pairs have recorded results and are queued to regenerate their raw artifacts.
 
 ## Upstream Sophon integration
 
