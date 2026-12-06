@@ -174,6 +174,7 @@ mod tests {
                 .zip(actual.chunks_exact(tokens * width))
             {
                 let expected = cpu_attention(
+                    &crate::core::thread_pool::ComputePool::new(1),
                     row_values,
                     tokens,
                     heads,

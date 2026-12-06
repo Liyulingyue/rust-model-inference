@@ -1301,11 +1301,15 @@ jina_audio / qwen3_tts 都有完整的 `dump_*.py` + `fixtures/` + `compare.py`�
 在触发前，`docs/MODEL_LIST.md` 对应行的口径保持"语义验证 + CLI/HTTP bit 一致"，**不写**
 "逐位对齐 llama.cpp"。
 
-### TODO-018: server 的两池超售（vision/audio 仍走 rayron）
+### TODO-018: server 的两池超售（audio/diffusion 仍走 rayon；vision 已完成 2026-12-06）
+
+**2026-12-06 状态**：vision 已经全部迁到 `ComputePool`，本条只剩 audio/diffusion 的
+rayon 路径；详见第 3 节的更新。第 2 节是已结案的测量误报，保留作教训。
 
 核对 jina-embeddings-v5-omni 的 image 路径时发现两件事，都还没修。共同背景是
 `src/core/thread_pool.rs:45-72` 记录的双池设计：LLM 走 `ComputePool`（显式分区、
-无 work-stealing），vision/audio/qwen35 走 **rayron 全局池**（`into_par_iter` / `par_chunks_mut`）。
+无 work-stealing），audio/diffusion 仍走 **rayon 全局池**（`into_par_iter` /
+`par_chunks_mut`）；vision 最初也走 rayon，现已迁到 `ComputePool`（见第 3 节）。
 文档说两池靠 `src/main.rs:130` 的 `init_rayon_global_pool(n)` 对齐线程数，且
 "never run concurrently ... so oversubscription is not an issue"。
 
@@ -1316,7 +1320,7 @@ CLI 在 main.rs 解析 `--threads` 后就建好 rayron 池；**`src/app/server/m
 自己的默认（本机 `num_cpus`=18），而 ComputePool 是 `resolve_thread_count(--threads, 18)`
 = clamp 到 `DEFAULT_THREAD_CAP=8`。
 
-在 CLI 里这无害（vision 与 LLM 不并发）。在 server 里并发请求可以让 vision（rayron）
+在 CLI 里这无害（audio 与 LLM 不并发）。在 server 里并发请求可以让 audio（rayon）
 与 LLM（ComputePool）真正重叠，于是 18+8 个线程抢 8 核。
 
 曾试过在 server 里补 `init_rayon_global_pool(8)`（2 行），**已撤回**，原因是：
@@ -1325,6 +1329,11 @@ CLI 在 main.rs 解析 `--threads` 后就建好 rayron 池；**`src/app/server/m
   (c) `rayon::ThreadPoolBuilder::build_global` 只能成功一次，若别处先建了池则我的
       调用静默失效，属于脆弱写法。
 根治手段是第 3 条。
+
+**2026-12-06 更正**：`run_server` 现在会调用 `init_rayon_global_pool`（#181，最初为
+Timestral 加的），所以“线程数不可控”这一半已经解决；剩下的只是 audio/diffusion 与
+LLM 并发时的 2×N 超售。vision 已不再走 rayon（见第 3 节），所以这一条不再包含
+vision。
 
 #### 2. 〔已结案：误报〕jina-v5-omni image 路径 CLI/HTTP "1 ULP 分歧"是测量假象
 
@@ -1352,18 +1361,35 @@ HTTP JSON 与其 trace 1024/1024 位一致、CLI 文本与其 trace 1024/1024 �
 又直接 format f64，顺着错方向排查了很多轮（rayron 线程数 / `--threads` /
 `--max-context` / 图片路径 / vision 逐位比对都做了，全是白工）。
 
-#### 3. vision 迁到 ComputePool（`thread_pool.rs` 已登记的优选方向）
+#### 3. vision 迁到 ComputePool — ✅ 已完成（2026-12-06）
 
-`src/core/thread_pool.rs:66-72`：未来统一方向是"把 audio/vision/qwen35 迁到
-ComputePool，不是把 LLM 迁去 rayron"。迁移面：
-- rayron 用点：`src/models/qwen3/vision/mod.rs` 3 处（1094 attention 的
-  `into_par_iter`、213/278 两个 `par_chunks_mut`）、`src/models/qwen35/vision/mod.rs` 1 处；
-- 需要穿 `pool` 的公共 API：`encode_pair` / `encode_image`（13 个调用点，分布在
-  `app/qwen_drive.rs`、`app/omni.rs`、`app/text/multimodal.rs`、`app/text/vision.rs`）
-  与 `VisionEncoder::from_source` / `VisionEncoder35::from_source`（10 个构造点）；
-- 迁移后 rayron 依赖可整体从 Cargo.toml 移除，第 1 条的"两池对齐"问题随之消失。
+原计划的迁移面已经过时，实际分两步完成：
 
-注意：**这一条不修第 2 条**（vision 输出已证逐位相同）。它是第 1 条的根治手段。
+- **qwen3 / qwen35 vision**：PR #131（2026-10-01）已经把 `VisionEncoder` 的
+  `pool` 字段化，attention 与 patch 编码改用 `pool.compute`；这两个文件里已无
+  rayon 引用。
+- **Unlimited-OCR / Unlimited-SVG 共用的 `Vision::encode`**：本分支把
+  `Conv::forward` 的 patch 填充与 `attention` 的 head 分块从 rayon 改成
+  `pool.compute`，并加了两条池大小逐位一致测试：
+  `convolution_patch_fill_is_bit_identical_across_pool_sizes`、
+  `visual_attention_is_bit_identical_across_pool_sizes`。设备 parity 测试
+  `packed_vision_attention_matches_cpu_with_partial_tiles` 在 RTX 3060 Ti 上通过。
+- 迁移没有改 `encode_pair` / `encode_image` 的签名：pool 已经挂在 encoder 上
+  （qwen3）或由调用方传入（qwen35 / Unlimited-OCR），所以原估的 13 个调用点不用动。
+- 真实权重验收（2026-12-06）：本机下载官方 BF16 权重（`models/Unlimited-OCR-2`，
+  6.5GB），`--compute cpu --threads 8` 跑 1024×1024 合成发票页：16 token 31s、
+  64 token 40s（同命令连跑两次输出逐字节相同），输出
+  `<PAGE><BLOCK>title...UNLIMITED OCR TEST / Invoice 2026-1028 / Item...`，
+  说明迁移后的 CPU vision 路径在真实权重上正常。SVG 的真实权重本机没有。
+
+**仍开放的部分**：rayon 还服务 audio/diffusion，例如
+`src/models/qwen3/asr/mel_encoder.rs`（mel chunks + F16 projection）、
+`src/models/qwen3/tts/codec/conv.rs`、`src/models/funasr/vad.rs`、
+`src/models/idol/*`、`src/models/breeze/*`。这些路径没有一起迁，所以
+`rayon` 依赖暂时不能从 `Cargo.toml` 移除；本条从“vision/audio 两池”收窄为
+“audio/diffusion 两池”，vision 部分关闭。
+
+注意：**这一条不修第 2 条**（vision 输出已证逐位相同）。
 
 ### TODO-019: token 维寄存器分块，消除 per-token 权重重读
 
@@ -3397,7 +3423,7 @@ Mage-Flow 缺的仍然是根因，不是证据。
 
 ---
 
-### TODO-046: qwen3 的 CPU 与 Vulkan 输出差一个 token（arch 白名单里的模型也不对齐）
+### TODO-046: qwen3 的 CPU 与 Vulkan 输出差一个 token（arch 白名单里的模型也不对齐） — ✅ 已完成（2026-12-06，shaderFloat64 设备）
 
 **现状**：`qwen3` 在 `ComputePolicy::has_complete_device_path()` 的 arch 白名单里
 （`llama|qwen3|qwen35|qwen35moe|dory`），所以 `--compute vulkan` 一直放行，走的是
@@ -3445,7 +3471,7 @@ token prompt 下差异更大（CPU 出英文、Vulkan 出韩文），说明**偏
    「设备算错了」，而是 **qwen3 这条驻留式 Vulkan 解码路径自己的累加顺序**与 CPU
    kernel 不同。
 
-**待查**：
+**待查（原始问题，结论见下）**：
 
 1. `src/models/qwen3/trunk/session.rs` 的 `Qwen3VulkanSession` 与 CPU kernel 在
    **RMSNorm / softmax / silu** 上的归约顺序是否一致（设备端若用并行归约，累加顺序
@@ -3454,6 +3480,39 @@ token prompt 下差异更大（CPU 出英文、Vulkan 出韩文），说明**偏
 3. `src/models/llama/trunk/session.rs` 有同构的 `dense Vulkan currently requires F16 KV`
    守卫，llama 也在白名单里 —— **llama 是否也有同样的 token 差异**，本轮没测
    （没有在本机跑 llama 的 CPU/Vulkan 对比）。
+
+**结论（2026-12-06）**：根因（设备归约顺序与 CPU 的 F64 顺序不同）已由 #286 的
+aligned tier 修掉。`QWEN3_GPU_PRECISION = GpuPrecision::Exact` 把 Qwen3 的设备
+归约转录成 CPU 的 `sum_sq_f32_reference_order`：设备支持 `shaderFloat64` 且 CPU
+内核走同一参考顺序时两边逐位一致；不支持时 `resolve_gpu_precision` 只在显式
+`--compute vulkan` 下回落到 Fast，并打印「与 CPU 的最后几位不同」的警告。
+
+本机验证（RTX 3060 Ti，Vulkan 1.4，Qwen3-0.6B-Q8_0，`--kv-cache f16 --temp 0`，
+debug + `--features vulkan`）：
+
+- 启动日志：`[GPU] Qwen3 Vulkan: aligned (F64) tier.`
+- `--prompt hello --max-tokens 24`：CPU 与 Vulkan 的 `Output:` 行逐字节相同，
+  都是 `Hello! How can I assist you today?`（9 token）。
+- 另外 4 条 prompt（`What is 2+2?`、`The capital of France is`、
+  `Write a haiku about winter.`、`你好`，32 token）也逐字节相同。
+- `RMI_MODEL_CONTRACT=1 --prompt hello`：16 步 decode 探针通过，没有
+  `model decode token mismatch`；logits 的 `report_alignment` 没有打印
+  （`worst == 0`，即逐位一致）；KV 与 replay 同样通过。探针把首次 prefill
+  从 75.8 t/s 拖到 1.1 t/s，所以默认仍是 opt-in（`RMI_MODEL_CONTRACT`）。
+
+**仍成立的部分**：没有 `shaderFloat64` 的设备（原文的 Intel 集显、部分移动端）
+只能跑 Fast (F32) tier，和 CPU 的 F64 归约不逐位一致 —— 这是设备能力回落，
+不是 qwen3 路径的 bug。`Auto` 不启用未验证的 Fast；只有显式 `--compute vulkan`
+才启用并打印警告。原文「白名单含义被高估」仍然对：`has_complete_device_path()`
+只表示「有完整的设备路径」，不表示「与 CPU 逐位一致」；逐位一致由 tier 声明 +
+设备 fp64 能力决定。跨 ISA 的逐位一致性还取决于 CPU 内核的归约顺序
+（[TODO-081](#todo-081-aarch64-的-q2_kq3_kq6_k-仍与本机-cpu-内核不逐位一致)
+记录了 aarch64 的 Q2_K/Q3_K/Q6_K 与 GPU 不逐位一致）；本轮只验证了
+x86_64 + Q8_0。
+
+**未覆盖**：llama 的 CPU/Vulkan 对比本轮没跑（原「待查」第 3 条），仍没有本机
+证据。它和 qwen3 共用 dense Vulkan 基础设施，但 tier 声明不同；要回答需单独测
+llama 的 `--kv-cache f16` CPU vs Vulkan。
 
 **关联**：[TODO-038](#todo-038-cpugpu-自动分发应该按实测选后端而不是按模型大小)、
 [TODO-045](#todo-045-lfm3-的-gpu-路径只搬了-matmul剩余算子占-cpu-时间-18集显上-auto-比-cpu-慢-84925)、
@@ -4015,7 +4074,7 @@ host 之间的近似差异足以翻这一步的 token（记录那次就翻了）
 
 ---
 
-### TODO-056: `--mmproj` + `--interactive` 会静默丢掉交互 REPL，按空提示跑一次
+### TODO-056: `--mmproj` + `--interactive` 会静默丢掉交互 REPL，按空提示跑一次 — ✅ 已完成（2026-12-06）
 
 **现象**：
 
@@ -4039,16 +4098,28 @@ printf 'What is 2+2?\n' | rust-model-inference --model occamy-Q8_0.gguf \
 qwen35 / qwen35moe / edge0 / qwen3vlmoe 家族。ZDTaichu5.0、Intern-Decision、
 PhysBrain 的入口矩阵都没有覆盖"交互 + mmproj"这一格，所以没被发现。
 
-**待办**：
+**修复（2026-12-06）**：选择了「明确报错」而不是把 mmproj 塞进 REPL ——
+REPL 只读文本行，没有逐轮附加图片的输入方式，传进去也只能闲置。现在
+`src/main.rs::validate_interactive_mmproj` 在通用多模态分支入口检查
+`--mmproj` + 空 prompt + 无媒体，命中时在加载 mmproj 之前退出：
 
-1. `--mmproj` 与 `--interactive` 同时出现时，要么明确报错（"交互模式暂不支持 mmproj"），
-   要么把 mmproj 传进 `run_interactive_qwen35` 并让它走 qwen35 多模态路径
-   （main.rs:1179-1182 的注释本来就写着"qwen35 多模态栈处理无图的情况"，
-   只是分支顺序把它挡住了）。
-2. 给入口矩阵补一格"交互 + mmproj"，防止再次静默降级。
+```
+Inference error: --mmproj requires --prompt or media input; the interactive REPL
+has no image input, so the projector would be ignored (omit --mmproj for text chat)
+```
 
-**关联**：`src/main.rs`（多模态分支与交互分支的顺序）、
-`src/app/text/generation.rs::run_interactive_qwen35`（mmproj 写死 None）。
+（exit 1；`--prompt`、`--image`、`--video`、`--audio` 任一存在时行为不变。）
+`qwen3vl` 仍走它自己的 interactive 拒绝消息，不被这条覆盖。入口矩阵的回归
+测试是 `src/main.rs::tests::interactive_entry_rejects_mmproj_instead_of_dropping_it`，
+覆盖 prompt / 媒体 / mmproj / arch 的组合。
+
+本机验证（Qwen3-0.6B-Q8_0）：带 `--mmproj` + `--interactive` 现在 exit 1 并打印
+上面的错误；去掉 `--mmproj` 后同一份 stdin 仍正常进 REPL（19 token prompt，
+答 `2 + 2 = 4.`）。
+
+**关联**：`src/main.rs`（`validate_interactive_mmproj` + 多模态分支入口）、
+`src/app/text/generation.rs::run_interactive_qwen35`（mmproj 仍写死 None；本轮
+不扩展 REPL 的媒体输入）。
 
 ---
 
