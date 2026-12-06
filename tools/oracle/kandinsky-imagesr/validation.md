@@ -431,7 +431,7 @@ A local readback reran the stage and pixel comparisons from both outputs of 98 p
 
 Merge `63d3d421` incorporates upstream `21506a81`. Its shared packed projection accumulates in F64 on CPU and uses compensated accumulation on Vulkan. Both `release-fast` binaries built on the Mac with `vulkan,parity-trace`. The CLI rejected scale 3 before loading a model, and the server help includes `POST /v1/images/upscale`. With Vulkan driver discovery disabled, strict mode rejected startup with exit code 1 on the CLI and 2 on the server.
 
-The build switched at the boundary between CLI/HTTP pairs. 25 of the 42 packed configurations from the earlier builds have completed their replay on the merge. Both entry points met all stage gates in 24 of those configurations. The three archived device configurations have also been replayed. The timings record the source used by each pair.
+The build switched at the boundary between CLI/HTTP pairs. All 42 earlier packed configurations were replayed on the merge, and the December 7 readback verified matching CLI and HTTP decoded RGB and passing PNGs for each pair. Both entries met every stage gate in 39 configurations. The three released Q8_0 ×4 replays exceeded stage gates. Against the earlier Rust build, the replayed PNGs scored 56.46 to 58.39 dB with a maximum difference of six RGB code values. The timings record the source used by each pair.
 
 The first packed replay used converted Q4_K at ×2 on strict Vulkan. CLI and HTTP each recorded 12,077 Vulkan submissions, matched in decoded RGB, and passed all gates at 55.67939 dB against the same-weight MPS reference. Comparing the merged and earlier renders gave 56.96212 dB with a maximum RGB difference of three code values. The encoded VAE latent matched between builds and the DiT prediction moved by relative RMSE 0.01823308.
 
@@ -473,9 +473,28 @@ The CLI and HTTP decoded RGB matched within each of the following replays. Their
 | Converted Q5_K | ×2 | Strict Vulkan | Pass | 55.53147 dB | 56.97289 dB | 3 | 0.01916117 |
 | Released Q8_0 | ×4 | Strict Vulkan | Over limit | 55.71804 dB (55.72590 dB overlap) | 58.38761 dB | 2 | 0.03141661 |
 | Converted Q6_K | ×2 | Auto | Pass | 55.71129 dB | 56.88625 dB | 6 | 0.01904901 |
+| Converted Q6_K | ×2 | Strict Vulkan | Pass | 55.71129 dB | 56.88656 dB | 6 | 0.01904901 |
+| Released Q8_0 | ×4 | CPU | Over limit | 55.70365 dB (55.71149 dB overlap) | 58.36200 dB | 2 | 0.03068579 |
+| Released Q8_0 | ×4 | Auto | Over limit | 55.71798 dB (55.72585 dB overlap) | 58.38758 dB | 2 | 0.03141661 |
+| Released Q8_0 | ×1 | Auto | Pass | 54.24335 dB | 56.65452 dB | 2 | 0.02196896 |
+| Released Q8_0 | ×1 | Strict Vulkan | Pass | 54.24369 dB | 56.65394 dB | 2 | 0.02196896 |
+| Converted Q6_K | ×1 | Strict Vulkan | Pass | 54.39430 dB | 56.46195 dB | 6 | 0.02165643 |
+| Converted Q8_0 | ×1 | Auto | Pass | 54.37192 dB | 56.72184 dB | 4 | 0.02115077 |
+| Converted Q6_K | ×1 | Auto | Pass | 54.39430 dB | 56.46251 dB | 6 | 0.02165643 |
+| Converted Q8_0 | ×1 | Strict Vulkan | Pass | 54.37227 dB | 56.72243 dB | 4 | 0.02115077 |
+| Converted Q5_K | ×1 | Strict Vulkan | Pass | 54.20353 dB | 56.54781 dB | 3 | 0.02094848 |
+| Converted Q4_0 | ×1 | Auto | Pass | 54.50973 dB | 56.82451 dB | 2 | 0.02057387 |
+| Converted Q5_K | ×1 | Auto | Pass | 54.20353 dB | 56.54781 dB | 3 | 0.02094848 |
+| Converted Q4_0 | ×1 | Strict Vulkan | Pass | 54.50973 dB | 56.82451 dB | 2 | 0.02057387 |
+| Converted Q4_K | ×1 | Strict Vulkan | Pass | 54.36369 dB | 56.50327 dB | 4 | 0.02154476 |
+| Converted Q4_1 | ×1 | Auto | Pass | 54.59492 dB | 56.51562 dB | 5 | 0.02046807 |
+| Converted Q4_K | ×1 | Auto | Pass | 54.36369 dB | 56.50327 dB | 4 | 0.02154476 |
+| Converted Q4_1 | ×1 | Strict Vulkan | Pass | 54.59492 dB | 56.51562 dB | 5 | 0.02046807 |
 
 Two archived strict Vulkan pairs for released BF16 were rerun with trace output. Both reproduced the earlier decoded RGB SHA-256 and passed all gates at 54.50123 dB for ×1 and 55.53439 dB for ×2. Each entry recorded 12,077 Vulkan submissions. The archived released Q8_0 ×2 Auto pair also passed all gates at 55.48430 dB with matching CLI and HTTP decoded RGB and 11,565 Vulkan submissions per render.
 
 With `cargo test --locked --offline --lib -- --test-threads=4`, the merged build passed 2,074 tests, including all nine ImageSR tests. Upstream `21506a81` passed 2,065. Both runs had 144 ignored tests and the same 13 named failures.
 
 A merge snapshot of the PR source and upstream `540ff219` compiled on the Mac with `release-fast` and `vulkan,parity-trace`. It passed all nine ImageSR tests, nine CPU weight-only tests, and the hardware Vulkan grouped weight-only test on MoltenVK. The hardware test checks the ordinary and compensated accumulation pipelines against decoded weights with F32 inputs, including each format that ImageSR stores as packed weights. The real-weight matrix uses the pinned build for each receipt as recorded in the timings.
+
+A second merge snapshot at upstream `e7c7e45e` passed all nine ImageSR tests, eight F32 kernel tests and four compute pool tests. The mixed F32/BF16 projection and grouped weight-only tests both ran on MoltenVK and passed.
