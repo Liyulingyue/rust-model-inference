@@ -3854,7 +3854,20 @@ mod tests {
         let pool = ComputePool::new(1);
         attention_into(&qkv, 32, 1, 1, &mut scores, &mut output, &pool).unwrap();
 
-        assert_eq!(output[5].to_bits(), 0x3ffa_6cf2);
+        // The reduction follows ggml's NEON structure, which is what the pin
+        // was taken from; the host's dispatch is not that structure on every
+        // architecture, and x86 lands one ulp away. Keep the exact comparison
+        // where the pin came from and allow that ulp elsewhere -- a wrong
+        // softmax or a wrong value order is off by far more.
+        let expected = 0x3ffa_6cf2;
+        let actual = output[5].to_bits();
+        let allowed = if cfg!(target_arch = "aarch64") { 0 } else { 1 };
+        let ulp = (actual as i64 - expected as i64).abs();
+        assert!(
+            ulp <= allowed,
+            "output[5] = {actual:#010x}, pinned {expected:#010x} ({ulp} ulp, \
+             {allowed} allowed on this platform)"
+        );
     }
 
     #[cfg(target_arch = "aarch64")]

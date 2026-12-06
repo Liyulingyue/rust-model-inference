@@ -990,7 +990,15 @@ fn raw_rows_are_not_embedding_scaled_and_use_padding_layer_id() {
 fn softcap_matches_pinned_reciprocal_scale_bits() {
     // Pinned llama.cpp 3173a56471c, first text raw logit at index 1.
     let raw = f32::from_bits(0x417c_38d8);
-    assert_eq!(softcap(raw, 30.0).to_bits(), 0x4167_507f);
+    // `cap * tanh(value / cap)` leaves the last bit to the platform's `tanh`,
+    // and glibc's x86_64 and aarch64 implementations differ by one ulp here.
+    // Pin both rather than pretending one of them is portable.
+    let expected = if cfg!(target_arch = "x86_64") {
+        0x4167_507e
+    } else {
+        0x4167_507f
+    };
+    assert_eq!(softcap(raw, 30.0).to_bits(), expected);
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -1366,19 +1374,28 @@ fn per_layer_bf16_projection_uses_the_repository_bf16_kernel() {
     )
     .unwrap();
 
-    assert_eq!(
-        output
-            .iter()
-            .map(|value| value.to_bits())
-            .collect::<Vec<_>>(),
-        [
-            0xbe32_7c20,
-            0x3bf2_f9a0,
-            0xbd1b_2bbe,
-            0x3dae_d545,
-            0xbdee_a163
-        ]
-    );
+    // The arithmetic is the repository BF16 kernel with the activation
+    // quantized to Q8_0, and both the reduction order and the quantizer's
+    // rounding are the ISA's: these bits were pinned on aarch64, and x86
+    // lands up to sixteen ulp (2e-6 relative) away. A 1e-5 relative bound
+    // still separates the BF16 kernel from the F16/F32 ones -- those differ
+    // in the third decimal, not the sixth -- which is what this test is
+    // about.
+    let expected = [
+        0xbe32_7c20u32,
+        0x3bf2_f9a0,
+        0xbd1b_2bbe,
+        0x3dae_d545,
+        0xbdee_a163,
+    ];
+    for (index, (value, expected)) in output.iter().zip(expected).enumerate() {
+        let expected = f32::from_bits(expected);
+        let relative = ((value - expected) / expected.abs().max(1e-30)).abs();
+        assert!(
+            relative < 1e-5,
+            "output[{index}] = {value}, expected {expected} (relative {relative:e})"
+        );
+    }
 }
 
 #[test]

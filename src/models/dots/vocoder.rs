@@ -1842,18 +1842,22 @@ mod tests {
         );
     }
 
+    /// The activation as the production path sees it, through the
+    /// repository's own Q8_0 quantizer.
+    ///
+    /// This used to re-derive the quantization, and got a third rounding on
+    /// top: it rounded ties to even, while the scalar quantizer rounds them
+    /// away from zero and the AVX2 one rounds them to even, so the reference
+    /// disagreed with the kernel by one quantum on a tie. What this test is
+    /// about is the LSTM's gate order, bias placement and recurrent state,
+    /// not the quantizer, so it uses the quantizer the model uses.
     fn scalar_q8_activation(input: &[f32]) -> Vec<f32> {
-        input
-            .chunks_exact(32)
-            .flat_map(|block| {
-                let max = block.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
-                let scale = max / 127.0;
-                let inverse = if scale == 0.0 { 0.0 } else { 1.0 / scale };
-                let stored_scale = crate::ops::f16_to_f32(crate::ops::f32_to_f16(scale));
-                block
-                    .iter()
-                    .map(move |&v| (v * inverse).round_ties_even() * stored_scale)
-            })
+        let mut q8 = vec![0u8; input.len()];
+        let mut scales = vec![0.0f32; input.len().div_ceil(32)];
+        crate::ops::quantize_q8_0_into(input, input.len(), &mut q8, &mut scales);
+        q8.iter()
+            .enumerate()
+            .map(|(index, &quantized)| f32::from(quantized as i8) * scales[index / 32])
             .collect()
     }
 

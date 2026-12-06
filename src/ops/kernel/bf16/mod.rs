@@ -536,7 +536,11 @@ mod tests {
         // [row_start, row_end) races with the worker that owns them
         // (docs/develop/PARALLEL_MATMUL_SAFETY.md §4).
         let n_tokens = 4;
-        let n_in = 13;
+        // The tiled kernels need `n_in` a multiple of eight (AVX2) or sixteen
+        // (AVX-512). Thirteen fell back to the per-token path, so
+        // `forward_batched_rows` returned false and the row-range assertions
+        // below never ran.
+        let n_in = 16;
         let n_out = 3;
         let weight = bf16_bytes(
             &(0..n_in * n_out)
@@ -547,6 +551,11 @@ mod tests {
             .map(|index| (((index * 29 + 7) % 73) as f32 - 36.0) * 0.017)
             .collect();
         let kernel = BF16Kernel::new(&weight);
+        if !kernel.supports_token_tiled_batching(n_in) {
+            // No SIMD path on this host, so there is no tiled kernel whose
+            // row range could be checked.
+            return;
+        }
         let mut output = vec![0.0f32; n_tokens * n_out];
         let mut expected = vec![0.0f32; n_tokens * n_out];
         for token in 0..n_tokens {

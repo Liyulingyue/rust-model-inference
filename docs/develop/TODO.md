@@ -390,59 +390,88 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       方向：让 `QuantizedTensor::F32` 也借用字节切片（共享算子改动），或在 Vela3 侧
       加载期转一次并复用。详见
       [TODO-065](#todo-065-vela3-的-f32-权重路径每次投影都整份拷贝)。
-- [ ] **x86 上跑全量 lib 测试套件还有 13 个失败（origin/main 上同样失败）** —
-      2026-12-05 实测。`cargo test --locked --features vulkan --lib`（不加任何过滤）在
-      **origin/main 上同样**失败——把改动 stash 掉在 main 上跑，清单逐个相同，所以与
-      最近的改动无关，是长期存在的状态。**CI 看不见它们**：CI 从不跑无过滤的全量
-      lib 套件，只跑各个模块的过滤串。
-      **SIGILL 已修（2026-12-05）**：套件过去在 `ops::kernel::bf16::avx512` 的测试上被
-      signal 4 杀掉，**2025/2569 个测试处就终止，后面 544 个根本没跑**。根因是三个
-      AVX-512 测试模块（`ops/kernel/{bf16,f16,f32}/avx512.rs`，共 12 个测试）**无条件**
-      调用 `#[target_feature(enable = "avx512f", ...)]` 的内核；本机（Core Ultra 5 125H，
-      Meteor Lake）没有 AVX-512，第一条 zmm 指令即 SIGILL。生产 dispatch 的 gate 是
-      正确的（`has_avx512_fma() && has_avx512bw()`），坏的只有测试。修法是每个测试模块
-      加一个 `avx512_available()` 早退（照 AVX2 测试的惯例）。修完后套件**跑完全部
-      2571 个测试**，没有 SIGILL。
-      **修完暴露出的 6 个此前不可见的失败**（它们都在那 544 个里），其中 3 个已修：
-      - `vulkan::nemotron_h::tests::{ssm_conv,ssm_gate,ssm_scan}_matches_cpu_bits`——
-        **已修**，根因是上面那条 `silu_ggml` 的 bug（conv/gate 差 23% / 18%），加上
-        scan 的参照选错了：shader 转录的是 ggml 的 **NEON** 结构（16 lane、4 累加器、
-        `vaddvq_f32` 的成对归约），而 `ssm_scan_row` 在本机分派到 AVX2（4×8 累加器 +
-        另一套归约树），比的是宿主的 ISA 而不是转录。现在 scan 改用
-        `ssm_scan_row_scalar`，`assert_bits_match` 在 aarch64 上仍要求逐位相等、其它架构
-        按 1e-3 相对容差（修完 silu 后残差只剩 1–3 ulp / scan 约 7e-4，都是归约顺序与
-        驱动 `fma` 是否融合造成的；结构错误仍是 O(1)，容差抓得住）。
-      - `ops::kernel::bf16::tests::bf16_kernel_batched_rows_respects_row_range`——
-        断言 "kernel must opt in to the tiled path"，疑似测试自己没让 kernel 选择
-        tiled 路径。未修。
-      - `ops::matmul::neon_tests::rope_neox_inplace_matches_pinned_ggml_...`（差 1 ULP）
-        与 `ops::rope::tests::vision_rope_matches_ggml_libc_trig_bits`——和下面第一类
-        同源：把 aarch64 的逐位期望钉在了 x86 上。未修。
-      **第一类：4 个把 aarch64 的逐位期望钉死在本机 x86 上，差 1 ULP**：
-      `ops::dot::tests::dot_bf16_f32_is_bitwise_stable_against_ascending_reference`
-      （期望按 **NEON** 的 4 累加器 + `(l0+l1)+(l2+l3)` 归约算参考值，而本机走 AVX2，
-      归约顺序不同；断言消息里也仍写着 "NEON dot drifted"，是跨架构复制时留下的）、
-      `models::gemma4::trunk::tests::softcap_matches_pinned_reciprocal_scale_bits`
-      （钉的是 llama.cpp `3173a56471c` 在 aarch64 上的位模式 `0x4167_507f`，x86 算出
-      `0x4167_507e`）、
-      `core::rng::tests::torch_mt19937_recomputes_the_final_sixteen_values`、
-      `format::ggufrs::tests::open_does_not_map_sparse_segment_region`。
-      **第二类：6 个单跑通过、同模块一起跑就失败**——`models::gemma4::trunk::` 的
-      另两个、`models::dots::vocoder`、`models::qwen_drive`、`models::yue2`、
-      `models::diffusion::z_image::dit`、
-      `models::qwen35::trunk::tests::later_gpu_failure_...`；`--test-threads=1` 串行
-      **不**能消除，所以不是并行干扰，而是同模块内某个兄弟测试改变了全局状态
-      （嫌疑：`ScalarDispatchScope` 是 thread-local 的，而 `ComputePool` 的 worker
-      线程共享；机制未定位）。
+- [x] **x86 上跑全量 lib 测试套件有 13 个失败（origin/main 上同样失败）** —
+      2026-12-05 结案：**12 个已修**；第 13 个
+      （`models::qwen35::trunk::tests::later_gpu_failure_...`）不属于这一类——它在模块内
+      单独跑通过、在全量套件里失败，是下面「GPU 测试共享 VulkanContext」那条的症状，
+      已挪到那里跟踪。
+      起点是 SIGILL：三个 AVX-512 测试模块（`ops/kernel/{bf16,f16,f32}/avx512.rs`，共
+      12 个测试）**无条件**调用 `#[target_feature(enable = "avx512f", ...)]` 的内核；
+      本机（Core Ultra 5 125H，Meteor Lake）没有 AVX-512，第一条 zmm 指令即 SIGILL，
+      **2025/2569 个测试处终止，后面 544 个根本没跑**。生产 dispatch 的 gate 是对的
+      （`has_avx512_fma() && has_avx512bw()`），坏的只有测试；每个模块加一个
+      `avx512_available()` 早退后，套件跑完全部 2571 个测试。
+      **修完暴露出的 6 个此前不可见的失败**，其中 3 个是 `vulkan::nemotron_h::tests::
+      {ssm_conv,ssm_gate,ssm_scan}_matches_cpu_bits`——根因是 `exp_ggml_scalar` 把 ACLE 的
+      `fma(a,b,c)`（= `a + b*c`）照抄成了 Rust 的 `a.mul_add(b,c)`（= `a*b + c`，6 处全反），
+      `silu_ggml` 在 x86 上把激活整个跳过（conv/gate 差 23% / 18%；PR #306 的 `d6a46996`）。
+      scan 另有一处：shader 转录的是 ggml 的 **NEON** 结构，而 `ssm_scan_row` 在 x86 分派到
+      AVX2，测试拿宿主的 ISA 当参照；改用 `ssm_scan_row_scalar` 后正常。
+      **其余 10 个分三类**：
+      - **宿主专属的期望（8 个）**——逐位钉死的是 ISA、libm 或文件系统：
+        `dot_bf16_f32_is_bitwise_stable_against_ascending_reference`（参照按 NEON 的 4 lane
+        归约写，x86 是 8 lane + `hsum_ps`；现在按宿主实际分派的内核给参照）、
+        `softcap_matches_pinned_reciprocal_scale_bits`（aarch64 的 `tanh` 位模式，x86 差
+        1 ulp；两边都钉）、`torch_mt19937_recomputes_the_final_sixteen_values`（Box-Muller
+        的 `ln`/`sqrt`/`sin_cos`，aarch64 逐位、其它 1e-6）、
+        `open_does_not_map_sparse_segment_region`（需要 256 TiB 稀疏文件，ext4 上限 16 TiB
+        直接 EFBIG；跳过）、两条 rope 测试（`powf`/`sin_cos`，x86 差最多 4 ulp）、
+        `per_layer_bf16_projection_uses_the_repository_bf16_kernel`（BF16 内核 + Q8_0 量化，
+        差 16 ulp ≈ 2e-6；1e-5 相对容差仍能区分 BF16/F16/F32）、
+        `planner_scalar_fixture_matches_every_f32_word`（normal 变换差 1 ulp）、
+        `nar_noise_matches_torch_2_10_cpu_bits_across_tail_boundaries`（整条向量的哈希不可
+        跨 libm；端点仍逐位、哈希只在 aarch64）、
+        `attention_matches_the_ggml_neon_softmax_and_value_reduction`（NEON 归约，差 1 ulp）。
+      - **测试自己写错（1 个）**：`bf16_kernel_batched_rows_respects_row_range` 用
+        `n_in = 13`，而 tiled 内核要求 8 的倍数，内核按设计返回 `false`，行范围断言从没跑过。
+      - **参照自己实现了第三种舍入（1 个）**：`q8_lstm_matches_independent_gate_order_...`
+        的参照把 Q8_0 的 ties 舍到偶数，而标量量化器舍到远离零、AVX2 舍到偶数；现在参照
+        直接用仓库的量化器（测试的对象是 LSTM 的门顺序）。
       **顺带发现（未改）**：`ops/kernel/{bf16,f16,f32}/avx2*.rs` 的测试同样没有
-      `has_avx2_fma()` 早退。AVX2 在 x86_64 上几乎普及，所以本机与 CI 都不会触发；
-      在没有 AVX2 的 x86 上它们会以同样的方式 SIGILL。
-      **为什么要记**：这批失败会让「本地跑全量套件」失去参考价值——看不出新增的失败是
-      新引入的还是本来就在。剩下要做的：① 逐位钉死的期望按架构分别给（x86 与 aarch64
-      各一份，或把期望改成「与本架构的参考实现一致」而不是钉某个位模式）；
-      ② 定位第二类的全局状态来源；③ 修 `bf16_kernel_batched_rows_respects_row_range`
-      与两条 rope 的逐位期望。
+      `has_avx2_fma()` 早退；AVX2 在 x86_64 上几乎普及，本机与 CI 都不会触发。
       **注意**：本条只覆盖 lib 套件；integration test 另算。
+- [ ] **vulkan feature 的 GPU 测试共享一个 `VulkanContext`，互相干扰（结果非确定）** —
+      2026-12-05 实测。`cargo test --locked --features vulkan --lib models::` 连跑两次，
+      失败集合**不同**：第一次 `z_image::dit::gpu_interleaved_qk_norm_rope_...` +
+      `yue2::tests::batched_matmul_...`，第二次那两条加 `yue2::tests::per_row_and_direct_...`
+      + `yue2::vae::tests::convolution_...`；同样的测试在完整套件里又能通过。origin/main
+      上同样如此，所以不是某次改动引入的。
+      **根因方向**：`crate::ops::get_vulkan_context()` 返回的是
+      `shared_vulkan_context()`——**进程级单例**。每个测试各自建 `Qwen35Session` /
+      arena，但命令缓冲、fence 和 `CommandSubmission` 是同一份；测试并行跑时，
+      `gpu_disabled_workers`、`GPU_BROKEN`、上下文里的 `uncertain` 标志都是跨测试可见的。
+      **第一个已知受害者**：`models::qwen35::trunk::tests::later_gpu_failure_...`
+      **目前仍在全量套件里失败**（`kv_cache` 与纯 CPU 会话不一致），而它在模块内单独跑
+      通过——这一条不要当成已修。它有两个触发源：共享设备本身（本条），以及别的测试设的
+      `RMI_PARITY_TRACE` 会改变 `moe.rs` 的 `host_reduce` 归约路径（后者已加早退，
+      覆盖不了前者）。
+      **待办**：给 GPU 测试一条隔离策略——每个测试一个 context（创建成本高），或给所有
+      用到共享 context 的测试加一把进程级设备锁，或把 GPU 测试统一放到
+      `--test-threads=1` 的独立步骤。**在这之前，「vulkan 构建下跑全量套件」的结果不可
+      作为门禁**。
+- [ ] **Q8_0 激活量化器：标量与 SIMD 对 ties 的舍入不同（复刻自 ggml，但影响逐位口径）** —
+      2026-12-05 查证。`src/ops/quant/q8_0.rs` 里三条路径对 `.5` 的舍入是两种：
+      标量 `quantize_q8_0_into_scalar_range` 用 `.round()`（ties 远离零），
+      AVX2 用 `_mm256_round_ps(..., _MM_FROUND_TO_NEAREST_INT)`、NEON 用
+      `vcvtnq_s32_f32`（都是 ties 取偶）。**这不是仓库的笔误**：ggml 自己就是两种——
+      `ggml-quants.c` 的 `quantize_row_q8_0_ref` 用 `roundf`，SIMD 版用同样的 nearest 指令。
+      仓库忠实复刻了两边。
+      **后果**：同一份激活在 tie 值上会被量化成不同的 int8（差一个 quantum），于是
+      `RMI_SCALAR=1` 与 SIMD 的结果在那些元素上**不逐位相等**。仓库里"标量 oracle 逐位"
+      的结论只在"oracle 也是标量"时成立；拿 SIMD 路径去对拍标量 oracle，遇到 tie 就会
+      差一个 quantum。2026-12-05 就有一条测试因此失败过
+      （`models::dots::vocoder` 的 LSTM 参照自己写了第三种舍入，改用仓库量化器后正常）。
+      **待办**：① 写一个守卫测试，构造恰好落在 tie 上的激活，钉住"两条路径差一个 quantum"
+      这个已知行为（而不是让下一个人再查一遍）；② 在文档里把"逐位"口径限定到同一 ISA。
+      不建议改成统一舍入：那会与 ggml 的 SIMD 版不再逐位一致。
+- [ ] **AVX2 内核的测试同样没有运行时 ISA gate（与已修的 AVX-512 同类）** —
+      2026-12-05 查证。`ops/kernel/{bf16,f16,f32}/avx2*.rs` 的测试无条件调用
+      `#[target_feature(enable = "avx2", enable = "fma")]` 的内核，没有
+      `has_avx2_fma()` 早退。AVX2 在 x86_64 上几乎普及（2013 年起），所以本机和 CI
+      都触发不到；但在没有 AVX2 的 x86（老 Atom、某些虚拟机的 CPU model）上，它们会以
+      与 AVX-512 那次相同的方式 SIGILL，并**杀掉整个测试进程**——后面的测试不会跑，
+      失败清单也不完整。修法照 AVX-512：每个测试模块加一个 `avx2_available()` 早退。
+      优先级低，因为触发面小；记下来是因为这类"测试杀掉进程"的故障最难定位。
 - [ ] **严格 Vulkan 抓不到「投影静默回落 CPU」** — `--compute vulkan` 的语义是
       「请求真的在设备上」。共享投影器在若干情况下静默回落 CPU 且**不**把设备标记为
       故障：输出元素数小于 `RUST_GPU_MIN_OUTPUTS`（默认 16K）时、`RUST_GPU_MAX_ROWS`
