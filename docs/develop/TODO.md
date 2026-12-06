@@ -3351,7 +3351,7 @@ Mage-Flow 缺的仍然是根因，不是证据。
 
 ---
 
-### TODO-046: qwen3 的 CPU 与 Vulkan 输出差一个 token（arch 白名单里的模型也不对齐）
+### TODO-046: qwen3 的 CPU 与 Vulkan 输出差一个 token（arch 白名单里的模型也不对齐） — ✅ 已完成（2026-12-06，shaderFloat64 设备）
 
 **现状**：`qwen3` 在 `ComputePolicy::has_complete_device_path()` 的 arch 白名单里
 （`llama|qwen3|qwen35|qwen35moe|dory`），所以 `--compute vulkan` 一直放行，走的是
@@ -3399,7 +3399,7 @@ token prompt 下差异更大（CPU 出英文、Vulkan 出韩文），说明**偏
    「设备算错了」，而是 **qwen3 这条驻留式 Vulkan 解码路径自己的累加顺序**与 CPU
    kernel 不同。
 
-**待查**：
+**待查（原始问题，结论见下）**：
 
 1. `src/models/qwen3/trunk/session.rs` 的 `Qwen3VulkanSession` 与 CPU kernel 在
    **RMSNorm / softmax / silu** 上的归约顺序是否一致（设备端若用并行归约，累加顺序
@@ -3408,6 +3408,39 @@ token prompt 下差异更大（CPU 出英文、Vulkan 出韩文），说明**偏
 3. `src/models/llama/trunk/session.rs` 有同构的 `dense Vulkan currently requires F16 KV`
    守卫，llama 也在白名单里 —— **llama 是否也有同样的 token 差异**，本轮没测
    （没有在本机跑 llama 的 CPU/Vulkan 对比）。
+
+**结论（2026-12-06）**：根因（设备归约顺序与 CPU 的 F64 顺序不同）已由 #286 的
+aligned tier 修掉。`QWEN3_GPU_PRECISION = GpuPrecision::Exact` 把 Qwen3 的设备
+归约转录成 CPU 的 `sum_sq_f32_reference_order`：设备支持 `shaderFloat64` 且 CPU
+内核走同一参考顺序时两边逐位一致；不支持时 `resolve_gpu_precision` 只在显式
+`--compute vulkan` 下回落到 Fast，并打印「与 CPU 的最后几位不同」的警告。
+
+本机验证（RTX 3060 Ti，Vulkan 1.4，Qwen3-0.6B-Q8_0，`--kv-cache f16 --temp 0`，
+debug + `--features vulkan`）：
+
+- 启动日志：`[GPU] Qwen3 Vulkan: aligned (F64) tier.`
+- `--prompt hello --max-tokens 24`：CPU 与 Vulkan 的 `Output:` 行逐字节相同，
+  都是 `Hello! How can I assist you today?`（9 token）。
+- 另外 4 条 prompt（`What is 2+2?`、`The capital of France is`、
+  `Write a haiku about winter.`、`你好`，32 token）也逐字节相同。
+- `RMI_MODEL_CONTRACT=1 --prompt hello`：16 步 decode 探针通过，没有
+  `model decode token mismatch`；logits 的 `report_alignment` 没有打印
+  （`worst == 0`，即逐位一致）；KV 与 replay 同样通过。探针把首次 prefill
+  从 75.8 t/s 拖到 1.1 t/s，所以默认仍是 opt-in（`RMI_MODEL_CONTRACT`）。
+
+**仍成立的部分**：没有 `shaderFloat64` 的设备（原文的 Intel 集显、部分移动端）
+只能跑 Fast (F32) tier，和 CPU 的 F64 归约不逐位一致 —— 这是设备能力回落，
+不是 qwen3 路径的 bug。`Auto` 不启用未验证的 Fast；只有显式 `--compute vulkan`
+才启用并打印警告。原文「白名单含义被高估」仍然对：`has_complete_device_path()`
+只表示「有完整的设备路径」，不表示「与 CPU 逐位一致」；逐位一致由 tier 声明 +
+设备 fp64 能力决定。跨 ISA 的逐位一致性还取决于 CPU 内核的归约顺序
+（[TODO-081](#todo-081-aarch64-的-q2_kq3_kq6_k-仍与本机-cpu-内核不逐位一致)
+记录了 aarch64 的 Q2_K/Q3_K/Q6_K 与 GPU 不逐位一致）；本轮只验证了
+x86_64 + Q8_0。
+
+**未覆盖**：llama 的 CPU/Vulkan 对比本轮没跑（原「待查」第 3 条），仍没有本机
+证据。它和 qwen3 共用 dense Vulkan 基础设施，但 tier 声明不同；要回答需单独测
+llama 的 `--kv-cache f16` CPU vs Vulkan。
 
 **关联**：[TODO-038](#todo-038-cpugpu-自动分发应该按实测选后端而不是按模型大小)、
 [TODO-045](#todo-045-lfm3-的-gpu-路径只搬了-matmul剩余算子占-cpu-时间-18集显上-auto-比-cpu-慢-84925)、
@@ -3969,7 +4002,7 @@ host 之间的近似差异足以翻这一步的 token（记录那次就翻了）
 
 ---
 
-### TODO-056: `--mmproj` + `--interactive` 会静默丢掉交互 REPL，按空提示跑一次
+### TODO-056: `--mmproj` + `--interactive` 会静默丢掉交互 REPL，按空提示跑一次 — ✅ 已完成（2026-12-06）
 
 **现象**：
 
@@ -3993,16 +4026,28 @@ printf 'What is 2+2?\n' | rust-model-inference --model occamy-Q8_0.gguf \
 qwen35 / qwen35moe / edge0 / qwen3vlmoe 家族。ZDTaichu5.0、Intern-Decision、
 PhysBrain 的入口矩阵都没有覆盖"交互 + mmproj"这一格，所以没被发现。
 
-**待办**：
+**修复（2026-12-06）**：选择了「明确报错」而不是把 mmproj 塞进 REPL ——
+REPL 只读文本行，没有逐轮附加图片的输入方式，传进去也只能闲置。现在
+`src/main.rs::validate_interactive_mmproj` 在通用多模态分支入口检查
+`--mmproj` + 空 prompt + 无媒体，命中时在加载 mmproj 之前退出：
 
-1. `--mmproj` 与 `--interactive` 同时出现时，要么明确报错（"交互模式暂不支持 mmproj"），
-   要么把 mmproj 传进 `run_interactive_qwen35` 并让它走 qwen35 多模态路径
-   （main.rs:1179-1182 的注释本来就写着"qwen35 多模态栈处理无图的情况"，
-   只是分支顺序把它挡住了）。
-2. 给入口矩阵补一格"交互 + mmproj"，防止再次静默降级。
+```
+Inference error: --mmproj requires --prompt or media input; the interactive REPL
+has no image input, so the projector would be ignored (omit --mmproj for text chat)
+```
 
-**关联**：`src/main.rs`（多模态分支与交互分支的顺序）、
-`src/app/text/generation.rs::run_interactive_qwen35`（mmproj 写死 None）。
+（exit 1；`--prompt`、`--image`、`--video`、`--audio` 任一存在时行为不变。）
+`qwen3vl` 仍走它自己的 interactive 拒绝消息，不被这条覆盖。入口矩阵的回归
+测试是 `src/main.rs::tests::interactive_entry_rejects_mmproj_instead_of_dropping_it`，
+覆盖 prompt / 媒体 / mmproj / arch 的组合。
+
+本机验证（Qwen3-0.6B-Q8_0）：带 `--mmproj` + `--interactive` 现在 exit 1 并打印
+上面的错误；去掉 `--mmproj` 后同一份 stdin 仍正常进 REPL（19 token prompt，
+答 `2 + 2 = 4.`）。
+
+**关联**：`src/main.rs`（`validate_interactive_mmproj` + 多模态分支入口）、
+`src/app/text/generation.rs::run_interactive_qwen35`（mmproj 仍写死 None；本轮
+不扩展 REPL 的媒体输入）。
 
 ---
 
