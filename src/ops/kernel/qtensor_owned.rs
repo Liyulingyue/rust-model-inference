@@ -210,6 +210,14 @@ impl QTensorOwned {
                 n_cols: if n_in != 0 { n_in } else { data.len() },
                 n_rows: 1,
             },
+            QuantizedTensor::F32Bytes { data, n_in, n_out } => Self::F32 {
+                data: data
+                    .chunks_exact(4)
+                    .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
+                    .collect(),
+                n_cols: if n_in != 0 { n_in } else { data.len() / 4 },
+                n_rows: if n_out != 0 { n_out } else { 1 },
+            },
             QuantizedTensor::F16(w) => Self::F16 {
                 data: w.bytes.to_vec(),
                 n_cols: w.n_in,
