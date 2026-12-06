@@ -440,8 +440,11 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       `shared_vulkan_context()`——**进程级单例**。每个测试各自建 `Qwen35Session` /
       arena，但命令缓冲、fence 和 `CommandSubmission` 是同一份；测试并行跑时，
       `gpu_disabled_workers`、`GPU_BROKEN`、上下文里的 `uncertain` 标志都是跨测试可见的。
-      另外 `models::qwen35::trunk::tests::later_gpu_failure_...` 还会被别的测试设的
-      `RMI_PARITY_TRACE` 改变归约路径（`moe.rs` 的 `host_reduce`）——这一条已加早退。
+      **第一个已知受害者**：`models::qwen35::trunk::tests::later_gpu_failure_...`
+      **目前仍在全量套件里失败**（`kv_cache` 与纯 CPU 会话不一致），而它在模块内单独跑
+      通过——这一条不要当成已修。它有两个触发源：共享设备本身（本条），以及别的测试设的
+      `RMI_PARITY_TRACE` 会改变 `moe.rs` 的 `host_reduce` 归约路径（后者已加早退，
+      覆盖不了前者）。
       **待办**：给 GPU 测试一条隔离策略——每个测试一个 context（创建成本高），或给所有
       用到共享 context 的测试加一把进程级设备锁，或把 GPU 测试统一放到
       `--test-threads=1` 的独立步骤。**在这之前，「vulkan 构建下跑全量套件」的结果不可
