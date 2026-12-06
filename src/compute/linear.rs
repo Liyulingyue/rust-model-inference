@@ -129,13 +129,12 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
             }
             if binding.mode == LinearMode::WeightOnly {
                 // The executor serves the formats with a device weight-only
-                // decoder. CPU-only weight-only formats (IQ4_NL, Q1_0, NVFP4,
-                // Trellis) still go through `Linear::forward`. The model-side
-                // `Linear::with_weight_only` gate is broader: every packed
-                // format except I2_S.
+                // decoder. Trellis has its own band path and I2_S is
+                // BitNet-specific. The model-side `Linear::with_weight_only`
+                // gate is broader: every packed format except I2_S.
                 use crate::GGMLType::{
-                    F16, IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_XS, NVFP4, Q1_0,
-                    Q2K, Q3K, Q4K, Q4_0, Q4_1, Q5K, Q5_0, Q5_1, Q6K, Q8_0,
+                    F16, IQ1_M, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_NL, IQ4_XS,
+                    NVFP4, Q1_0, Q2K, Q3K, Q4K, Q4_0, Q4_1, Q5K, Q5_0, Q5_1, Q6K, Q8_0,
                 };
                 if !matches!(
                     w.ggml_type,
@@ -158,6 +157,7 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
                         | IQ3_S
                         | IQ1_S
                         | IQ1_M
+                        | IQ4_NL
                         | IQ4_XS
                 ) || w.n_out > u32::MAX as usize
                 {
@@ -616,6 +616,7 @@ fn gpu_compatible(binding: LinearBinding<'_, '_>) -> Result<(), ComputeError> {
                 | GGMLType::IQ1_M
                 | GGMLType::Q1_0
                 | GGMLType::NVFP4
+                | GGMLType::IQ4_NL
                 | GGMLType::IQ4_XS
         );
     if !weight_only_lowbit
@@ -678,6 +679,7 @@ mod tests {
             GGMLType::IQ1_M,
             GGMLType::Q1_0,
             GGMLType::NVFP4,
+            GGMLType::IQ4_NL,
             GGMLType::IQ4_XS,
         ] {
             let (block, bytes) = kind.type_traits();
@@ -719,6 +721,7 @@ mod tests {
             GGMLType::IQ1_M,
             GGMLType::Q1_0,
             GGMLType::NVFP4,
+            GGMLType::IQ4_NL,
             GGMLType::IQ4_XS,
         ] {
             let (block, bytes) = kind.type_traits();

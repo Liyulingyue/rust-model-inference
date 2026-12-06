@@ -86,6 +86,11 @@ float decode(uint slot, uint base, uint i) {
     if (size == 34u) { // Q8_0
         return half_at(slot, base) * float(signed_byte(byte_at(slot, base + 2u + i)));
     }
+    if (size == 18u && pc.reserved[0] == 6u) { // IQ4_NL
+        uint j = i % 16u;
+        uint code = (byte_at(slot, base + 2u + j) >> (4u * (i / 16u))) & 15u;
+        return half_at(slot, base) * float(KVALUES_IQ4NL[code]);
+    }
     if (size == 18u && pc.reserved[0] == 2u) { // Q1_0
         float d = half_at(slot, base);
         uint bit = (byte_at(slot, base + 2u + i / 8u) >> (i % 8u)) & 1u;
