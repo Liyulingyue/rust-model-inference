@@ -405,7 +405,9 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       2571 个测试**，没有 SIGILL。
       **修完暴露出的 6 个此前不可见的失败**（它们都在那 544 个里），其中 3 个已修：
       - `vulkan::nemotron_h::tests::{ssm_conv,ssm_gate,ssm_scan}_matches_cpu_bits`——
-        **已修**，根因是上面那条 `silu_ggml` 的 bug（conv/gate 差 23% / 18%），加上
+        **已修**，根因是 `exp_ggml_scalar` 把 ACLE 的 `fma(a,b,c)`（= `a + b*c`）照抄成了
+        Rust 的 `a.mul_add(b,c)`（= `a*b + c`，6 处全反），于是 `silu_ggml` 在 x86 上把
+        激活整个跳过（conv/gate 差 23% / 18%；PR #306 的 `d6a46996` 修复）。加上
         scan 的参照选错了：shader 转录的是 ggml 的 **NEON** 结构（16 lane、4 累加器、
         `vaddvq_f32` 的成对归约），而 `ssm_scan_row` 在本机分派到 AVX2（4×8 累加器 +
         另一套归约树），比的是宿主的 ISA 而不是转录。现在 scan 改用
