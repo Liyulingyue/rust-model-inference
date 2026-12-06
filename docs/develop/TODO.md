@@ -603,7 +603,26 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       方向：让 `QuantizedTensor::F32` 也借用字节切片（共享算子改动），或在 Vela3 侧
       加载期转一次并复用。详见
       [TODO-065](#todo-065-vela3-的-f32-权重路径每次投影都整份拷贝)。
-- [ ] **x86 上跑全量 lib 测试套件有 16 个失败（origin/main 上同样失败）** —
+- [x] **`silu_ggml` 在 x86 上根本没做 SiLU（`exp_ggml_scalar` 的 `mul_add` 参数顺序反了）** —
+      2026-12-05 修。`exp_ggml_scalar` 把 ACLE 的 `fma(a, b, c)`（= `a + b*c`）直接照抄成
+      了 Rust 的 `a.mul_add(b, c)`（= `a*b + c`），**6 处全反**：
+      `R.mul_add(x, LOG2E)` 算的是 `R*x + log2(e)` 而不是 `x*log2(e) + R`，指数直接冲进
+      溢出分支、`exp` 返回 0，于是 `silu(x) = x/(1+0) = x`——**激活被整个跳过**；多项式
+      的 4 项（`t1..t4`）和溢出分支的 `s2` 是同一个错误。
+      **影响面**：`silu_ggml` / `silu_ggml_inplace` 的生产调用点只有 Nemotron-H 的 CPU
+      路径（`src/models/nemotron_h/trunk/forward.rs:876,1043`），所以 **x86 上的
+      Nemotron-H CPU 推理从 #205（2026-10）起一直在跑没有 SiLU 的前向**。aarch64 走
+      `silu_ggml_inplace_neon`，不受影响。
+      **为什么一直没被发现**：`silu_ggml` 没有任何单测（`silu_inplace` 有，但那是另一个
+      函数），唯一会暴露它的 `vulkan::nemotron_h::tests::ssm_*_matches_cpu_bits` 又被
+      AVX-512 的 SIGILL 挡在套件之外、从没跑过（见下一条）。
+      **怎么发现的**：修完 AVX-512 gate 后这三条第一次执行，GPU 与 CPU 差 23%；探针打出
+      `silu_ggml(1.1819) == 1.1819`，再用精确 FMA 模拟确认 CPU 侧偏离了它自己的算法。
+      **修法与守卫**：6 处 `mul_add` 换回正确顺序；新增单测
+      `silu_ggml_applies_the_activation_on_both_sides_of_the_overflow_boundary`
+      （变异验证：把 `z` 那一行改回错误写法，单测立刻在 `x = -88` 失败）。
+      修完后三条 SSM 测试的 GPU/CPU 差异从 23% / 18% 降到 1–3 ulp。
+- [ ] **x86 上跑全量 lib 测试套件还有 13 个失败（origin/main 上同样失败）** —
       2026-12-05 实测。`cargo test --locked --features vulkan --lib`（不加任何过滤）在
       **origin/main 上同样**失败——把改动 stash 掉在 main 上跑，清单逐个相同，所以与
       最近的改动无关，是长期存在的状态。**CI 看不见它们**：CI 从不跑无过滤的全量
@@ -616,18 +635,21 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       正确的（`has_avx512_fma() && has_avx512bw()`），坏的只有测试。修法是每个测试模块
       加一个 `avx512_available()` 早退（照 AVX2 测试的惯例）。修完后套件**跑完全部
       2571 个测试**，没有 SIGILL。
-      **修完暴露出的 6 个此前不可见的失败**（它们都在那 544 个里）：
+      **修完暴露出的 6 个此前不可见的失败**（它们都在那 544 个里），其中 3 个已修：
       - `vulkan::nemotron_h::tests::{ssm_conv,ssm_gate,ssm_scan}_matches_cpu_bits`——
-        **不是舍入差异**：`ssm_conv` token 0 element 0 差 23% 相对（ulp 312 万）。
-        测试拿 GPU 输出与 CPU 转录 `cpu_conv_step` 逐位比对，输入是随机值。`vulkan::`
-        开头的测试全在 SIGILL 之后，**全量套件和 CI 都没跑过**。需要先确认是 GPU 路径
-        错了、还是测试的参考实现/环形历史语义错了。
+        **已修**，根因是上面那条 `silu_ggml` 的 bug（conv/gate 差 23% / 18%），加上
+        scan 的参照选错了：shader 转录的是 ggml 的 **NEON** 结构（16 lane、4 累加器、
+        `vaddvq_f32` 的成对归约），而 `ssm_scan_row` 在本机分派到 AVX2（4×8 累加器 +
+        另一套归约树），比的是宿主的 ISA 而不是转录。现在 scan 改用
+        `ssm_scan_row_scalar`，`assert_bits_match` 在 aarch64 上仍要求逐位相等、其它架构
+        按 1e-3 相对容差（修完 silu 后残差只剩 1–3 ulp / scan 约 7e-4，都是归约顺序与
+        驱动 `fma` 是否融合造成的；结构错误仍是 O(1)，容差抓得住）。
       - `ops::kernel::bf16::tests::bf16_kernel_batched_rows_respects_row_range`——
         断言 "kernel must opt in to the tiled path"，疑似测试自己没让 kernel 选择
-        tiled 路径。
+        tiled 路径。未修。
       - `ops::matmul::neon_tests::rope_neox_inplace_matches_pinned_ggml_...`（差 1 ULP）
         与 `ops::rope::tests::vision_rope_matches_ggml_libc_trig_bits`——和下面第一类
-        同源：把 aarch64 的逐位期望钉在了 x86 上。
+        同源：把 aarch64 的逐位期望钉在了 x86 上。未修。
       **第一类：4 个把 aarch64 的逐位期望钉死在本机 x86 上，差 1 ULP**：
       `ops::dot::tests::dot_bf16_f32_is_bitwise_stable_against_ascending_reference`
       （期望按 **NEON** 的 4 累加器 + `(l0+l1)+(l2+l3)` 归约算参考值，而本机走 AVX2，
@@ -650,7 +672,8 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       **为什么要记**：这批失败会让「本地跑全量套件」失去参考价值——看不出新增的失败是
       新引入的还是本来就在。剩下要做的：① 逐位钉死的期望按架构分别给（x86 与 aarch64
       各一份，或把期望改成「与本架构的参考实现一致」而不是钉某个位模式）；
-      ② 定位第二类的全局状态来源；③ 查清 nemotron_h SSM 那三条。
+      ② 定位第二类的全局状态来源；③ 修 `bf16_kernel_batched_rows_respects_row_range`
+      与两条 rope 的逐位期望。
       **注意**：本条只覆盖 lib 套件；integration test 另算。
 - [ ] **严格 Vulkan 抓不到「投影静默回落 CPU」** — `--compute vulkan` 的语义是
       「请求真的在设备上」。共享投影器在若干情况下静默回落 CPU 且**不**把设备标记为

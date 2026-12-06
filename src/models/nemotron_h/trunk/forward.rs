@@ -1556,7 +1556,7 @@ unsafe fn ssm_scan_row_neon(
 }
 
 #[inline]
-fn ssm_scan_row_scalar(
+pub(crate) fn ssm_scan_row_scalar(
     state_row: &mut [f32],
     b_row: &[f32],
     c_row: &[f32],
