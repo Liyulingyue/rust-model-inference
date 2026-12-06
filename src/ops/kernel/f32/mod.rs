@@ -49,12 +49,16 @@ impl<'a> F32Kernel<'a> {
         if bytes.len() != n_in.checked_mul(n_out)?.checked_mul(4)? {
             return None;
         }
-        let weight = if cfg!(target_endian = "little") {
-            bytemuck::try_cast_slice(bytes).ok().map(Cow::Borrowed)
-        } else {
-            None
-        }
-        .unwrap_or_else(|| {
+        // The endianness guard is a compile-time branch on purpose: on a
+        // big-endian host the bytes can never be reinterpreted as `f32`, so
+        // the only valid path is an explicit `from_le_bytes` copy. Keeping
+        // this as `cfg!` made it possible to delete the branch and leave a
+        // silently byte-swapped weight on BE.
+        #[cfg(target_endian = "little")]
+        let weight = bytemuck::try_cast_slice(bytes).ok().map(Cow::Borrowed);
+        #[cfg(target_endian = "big")]
+        let weight: Option<Cow<'a, [f32]>> = None;
+        let weight = weight.unwrap_or_else(|| {
             Cow::Owned(
                 bytes
                     .chunks_exact(4)

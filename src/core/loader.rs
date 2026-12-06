@@ -1098,6 +1098,9 @@ pub fn load_static_weight(
     // SAFETY: see function-level docstring. The caller (a model struct
     // holding an Arc to the TensorSource) guarantees the source outl
     let bytes_static: &'static [u8] = unsafe { std::mem::transmute(bytes) };
+    if ggml_type == GGMLType::F32 && bytes_static.as_ptr() as usize % 4 != 0 {
+        panic!("invalid F32 matrix {name}: tensor data is not 4-byte aligned");
+    }
     if ggml_type == GGMLType::F32 && source.borrowed_static_f32_weights() {
         return Weight::from_f32_bytes(bytes_static, rows, cols)
             .unwrap_or_else(|| panic!("invalid F32 matrix {name}: {rows}x{cols}"));
