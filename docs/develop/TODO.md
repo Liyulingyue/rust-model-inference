@@ -446,6 +446,29 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       用到共享 context 的测试加一把进程级设备锁，或把 GPU 测试统一放到
       `--test-threads=1` 的独立步骤。**在这之前，「vulkan 构建下跑全量套件」的结果不可
       作为门禁**。
+- [ ] **Q8_0 激活量化器：标量与 SIMD 对 ties 的舍入不同（复刻自 ggml，但影响逐位口径）** —
+      2026-12-05 查证。`src/ops/quant/q8_0.rs` 里三条路径对 `.5` 的舍入是两种：
+      标量 `quantize_q8_0_into_scalar_range` 用 `.round()`（ties 远离零），
+      AVX2 用 `_mm256_round_ps(..., _MM_FROUND_TO_NEAREST_INT)`、NEON 用
+      `vcvtnq_s32_f32`（都是 ties 取偶）。**这不是仓库的笔误**：ggml 自己就是两种——
+      `ggml-quants.c` 的 `quantize_row_q8_0_ref` 用 `roundf`，SIMD 版用同样的 nearest 指令。
+      仓库忠实复刻了两边。
+      **后果**：同一份激活在 tie 值上会被量化成不同的 int8（差一个 quantum），于是
+      `RMI_SCALAR=1` 与 SIMD 的结果在那些元素上**不逐位相等**。仓库里"标量 oracle 逐位"
+      的结论只在"oracle 也是标量"时成立；拿 SIMD 路径去对拍标量 oracle，遇到 tie 就会
+      差一个 quantum。2026-12-05 就有一条测试因此失败过
+      （`models::dots::vocoder` 的 LSTM 参照自己写了第三种舍入，改用仓库量化器后正常）。
+      **待办**：① 写一个守卫测试，构造恰好落在 tie 上的激活，钉住"两条路径差一个 quantum"
+      这个已知行为（而不是让下一个人再查一遍）；② 在文档里把"逐位"口径限定到同一 ISA。
+      不建议改成统一舍入：那会与 ggml 的 SIMD 版不再逐位一致。
+- [ ] **AVX2 内核的测试同样没有运行时 ISA gate（与已修的 AVX-512 同类）** —
+      2026-12-05 查证。`ops/kernel/{bf16,f16,f32}/avx2*.rs` 的测试无条件调用
+      `#[target_feature(enable = "avx2", enable = "fma")]` 的内核，没有
+      `has_avx2_fma()` 早退。AVX2 在 x86_64 上几乎普及（2013 年起），所以本机和 CI
+      都触发不到；但在没有 AVX2 的 x86（老 Atom、某些虚拟机的 CPU model）上，它们会以
+      与 AVX-512 那次相同的方式 SIGILL，并**杀掉整个测试进程**——后面的测试不会跑，
+      失败清单也不完整。修法照 AVX-512：每个测试模块加一个 `avx2_available()` 早退。
+      优先级低，因为触发面小；记下来是因为这类"测试杀掉进程"的故障最难定位。
 - [ ] **严格 Vulkan 抓不到「投影静默回落 CPU」** — `--compute vulkan` 的语义是
       「请求真的在设备上」。共享投影器在若干情况下静默回落 CPU 且**不**把设备标记为
       故障：输出元素数小于 `RUST_GPU_MIN_OUTPUTS`（默认 16K）时、`RUST_GPU_MAX_ROWS`
