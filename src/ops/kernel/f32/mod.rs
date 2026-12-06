@@ -63,6 +63,35 @@ impl<'a> F32Kernel<'a> {
             n_out,
         })
     }
+
+    /// Borrow an existing `&[f32]` without copying on little-endian hosts.
+    ///
+    /// `QTensorOwned` holds an in-memory `Vec<f32>` and calls its kernel on
+    /// every forward; `new(data.clone(), ..)` would copy the whole matrix
+    /// each time. This constructor lets that path borrow the Vec for the
+    /// duration of the call. On big-endian hosts the bytes must be swapped,
+    /// so it falls back to an owned little-endian copy (BE is rare; the
+    /// per-call cost there is accepted until QTensorOwned stores bytes).
+    pub fn from_f32_slice(values: &'a [f32], n_in: usize, n_out: usize) -> Self {
+        #[cfg(target_endian = "little")]
+        {
+            Self {
+                weight: Cow::Borrowed(bytemuck::cast_slice(values)),
+                decoded: std::sync::OnceLock::new(),
+                n_in,
+                n_out,
+            }
+        }
+        #[cfg(target_endian = "big")]
+        {
+            Self {
+                weight: Cow::Owned(f32_slice_to_le_bytes(values)),
+                decoded: std::sync::OnceLock::new(),
+                n_in,
+                n_out,
+            }
+        }
+    }
 }
 
 /// Decode little-endian f32 bytes. Every read path funnels through this
@@ -542,6 +571,18 @@ mod tests {
         assert_eq!(kernel.weight_bytes().unwrap().as_ptr(), bytes.as_ptr());
         #[cfg(target_endian = "little")]
         assert_eq!(kernel.f32_slice().unwrap().as_ptr(), values.as_ptr());
+    }
+
+    #[test]
+    fn from_f32_slice_borrows_the_in_memory_values() {
+        let values: Vec<f32> = (0..16).map(|i| i as f32 * 0.5).collect();
+        let kernel = F32Kernel::from_f32_slice(&values, 4, 4);
+        #[cfg(target_endian = "little")]
+        assert_eq!(
+            kernel.weight_bytes().unwrap().as_ptr(),
+            values.as_ptr() as *const u8
+        );
+        assert_eq!(kernel.f32_slice().unwrap(), values);
     }
 
     #[test]
