@@ -709,6 +709,14 @@
     "strict_vulkan_cli_wall_s": 304.574,
     "strict_vulkan_http_s": 313.6428,
     "strict_vulkan_device_submissions_per_render": 12077,
+    "merged_replays": {
+      "cpu": {
+        "date": "2026-12-06",
+        "source": "63d3d421e1d77c2dcd412f8ad703ba1857177866",
+        "cli_wall_s": 1926.783,
+        "http_s": 1747.0512
+      }
+    },
     "conditions": "Traced runs on the same Mac. The CLI includes startup and PNG writing, and HTTP starts after startup. Other validation jobs overlapped these runs."
   },
   "macos_converted_f32_x2": {
@@ -840,6 +848,8 @@
     "reference_torch": "2.10.0, MPS",
     "reference_load_s": 6.1091,
     "reference_inference_s": 42.6386,
+    "cpu_cli_wall_s": 3936.054,
+    "cpu_http_s": 3164.5465,
     "auto_cli_wall_s": 1164.423,
     "auto_http_s": 1120.4950,
     "auto_device_submissions_per_render": 23129,
@@ -866,6 +876,27 @@
     "auto_device_submissions_per_render": 23129,
     "strict_vulkan_cli_wall_s": 1281.136,
     "strict_vulkan_http_s": 1320.1502,
+    "strict_vulkan_device_submissions_per_render": 24153,
+    "conditions": "Traced runs on the same Mac. The CLI includes startup and PNG writing, and HTTP starts after startup. Other validation jobs overlapped these runs."
+  },
+  "macos_converted_q4_k_x4": {
+    "date": "2026-12-06",
+    "source": "63d3d421e1d77c2dcd412f8ad703ba1857177866",
+    "host": "Apple M3 Max, macOS 27.2.1, MoltenVK 1.4.2",
+    "profile": "release-fast",
+    "weights": "converted Q4_K",
+    "factor": 4,
+    "input": [257, 113],
+    "tiles": 2,
+    "threads": 8,
+    "reference_torch": "2.10.0, MPS",
+    "reference_load_s": 6.5594,
+    "reference_inference_s": 41.4503,
+    "auto_cli_wall_s": 1559.852,
+    "auto_http_s": 1342.8504,
+    "auto_device_submissions_per_render": 23129,
+    "strict_vulkan_cli_wall_s": 1268.817,
+    "strict_vulkan_http_s": 1338.6718,
     "strict_vulkan_device_submissions_per_render": 24153,
     "conditions": "Traced runs on the same Mac. The CLI includes startup and PNG writing, and HTTP starts after startup. Other validation jobs overlapped these runs."
   },
