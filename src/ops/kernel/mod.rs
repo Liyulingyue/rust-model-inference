@@ -733,6 +733,96 @@ mod prepared_rows_dequant_tests {
     use crate::core::tensor::GGMLType;
     use crate::core::thread_pool::ComputePool;
 
+    /// What one `compute()` dispatch costs on this machine, and what grouping
+    /// four projections into it buys, at three projection sizes.
+    ///
+    /// TODO-052's argument is that a decode step is dispatch-bound: 785
+    /// dispatches per token, ~26 us of fixed cost each, against 12-98 us of
+    /// work per projection per worker. The fixed cost does not depend on the
+    /// shape, so whether grouping pays depends entirely on how big the
+    /// projections are -- this measures both ends.
+    ///
+    /// Run with `cargo test --profile release-fast --lib dispatch_overhead
+    /// -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing probe; needs a release build and --nocapture"]
+    fn dispatch_overhead_probe() {
+        let pool = ComputePool::new(8);
+        // (n_in, n_out): negligible work, a small model's projection, a large
+        // model's projection. F32 weights: 4 bytes per element.
+        for (n_in, n_out) in [(32usize, 8usize), (1024, 1024), (2048, 2048)] {
+            let rows = 1usize;
+            let data: Vec<f32> = (0..n_in * n_out)
+                .map(|i| (((i * 7) % 101) as f32 - 50.0) * 0.01)
+                .collect();
+            let bytes = f32_weight(&data, n_in, n_out);
+            let weight = Weight::from_f32_bytes(&bytes, n_in, n_out).expect("f32 weight");
+            let input: Vec<f32> = (0..rows * n_in).map(|i| (i as f32 * 0.011).cos()).collect();
+            let mut prepared = PreparedRows::new(rows, n_in);
+            prepared
+                .prepare_f32(&input, rows, n_in)
+                .expect("prepare_f32");
+
+            let mut single = vec![0.0f32; rows * n_out];
+            for _ in 0..8 {
+                prepared
+                    .matmul_group(&input, [(&weight, &mut single[..])], &pool)
+                    .unwrap();
+            }
+            let reps = 300u32;
+            let t = std::time::Instant::now();
+            for _ in 0..reps {
+                prepared
+                    .matmul_group(&input, [(&weight, &mut single[..])], &pool)
+                    .unwrap();
+            }
+            let one = t.elapsed() / reps;
+
+            let mut a = vec![0.0f32; rows * n_out];
+            let mut b = vec![0.0f32; rows * n_out];
+            let mut c = vec![0.0f32; rows * n_out];
+            let mut d = vec![0.0f32; rows * n_out];
+            for _ in 0..8 {
+                prepared
+                    .matmul_group(
+                        &input,
+                        [
+                            (&weight, &mut a[..]),
+                            (&weight, &mut b[..]),
+                            (&weight, &mut c[..]),
+                            (&weight, &mut d[..]),
+                        ],
+                        &pool,
+                    )
+                    .unwrap();
+            }
+            let t = std::time::Instant::now();
+            for _ in 0..reps {
+                prepared
+                    .matmul_group(
+                        &input,
+                        [
+                            (&weight, &mut a[..]),
+                            (&weight, &mut b[..]),
+                            (&weight, &mut c[..]),
+                            (&weight, &mut d[..]),
+                        ],
+                        &pool,
+                    )
+                    .unwrap();
+            }
+            let four = t.elapsed() / reps;
+
+            let separate = one.as_secs_f64() * 4.0;
+            eprintln!(
+                "PROBE {n_in}x{n_out}: one={one:?} four_grouped={four:?} \
+                 four_separate~={separate:.6}s saved={:.0}% per_projection_work~={:?}",
+                100.0 * (separate - four.as_secs_f64()) / separate,
+                one.saturating_sub(four / 4),
+            );
+        }
+    }
+
     fn f32_weight(data: &[f32], n_in: usize, n_out: usize) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(data.len() * 4);
         for value in data {

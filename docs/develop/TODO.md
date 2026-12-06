@@ -2846,6 +2846,25 @@ barrier 与常驻 worker 不兼容而不可用），收益 1.66× → 1.8×，�
 改的时候顺带把接口设计成能同时喂给 CPU 和设备（照 `record_group_matmul` 的形状：一层一次、
 多个权重共用一个 command buffer），以后接设备就只是换个 backend，而不是再改一遍 trunk。
 
+**2026-12-05 在 x86 上量了「dispatch 固定开销」本身，前提不成立**：
+`ops::kernel::prepared_rows_dequant_tests::dispatch_overhead_probe`（`#[ignore]`，
+release-fast + `--nocapture`）把 N 个共享输入的投影分别 dispatch 与合并进一次
+dispatch 对比，三种尺度：
+
+| 投影形状（F32） | 单次 dispatch | 四个合并 | 四个分开 | 合并省下 |
+|---|---|---|---|---|
+| 32×8（活可忽略） | **103 ns** | 413 ns | 412 ns | ~0 |
+| 1024×1024 | 131 µs | 523 µs | 524 µs | **0%** |
+| 2048×2048 | 1.42 ms | 5.53 ms | 5.69 ms | **3%** |
+
+热循环里一次 dispatch 只要 **~0.1 µs**，不是条目假设的 26 µs：decode 的 dispatch
+间隔约 50 µs，worker 一直在自旋（`PARK_AFTER = 2 ms`），从不停车，所以没有唤醒成本。
+真实模型也印证：Qwen3-0.6B Q2_K_L 在 8 线程 70.5 t/s（14 ms/token），而每 token 约
+196 次 dispatch × 0.1 µs = 20 µs，占 0.1%。
+**结论**：在 x86 上「把投影合并进一次 dispatch」最多省 3%，不值得动 trunk。
+条目原来的 26 µs / 48% 是 aarch64（20 核）上测的，机制可能不同（尾效应、唤醒 19 个
+线程）；**如果要继续这条，得在 aarch64 上重新量**，不能把 x86 的结论直接反过来用。
+
 **2026-12-05 补测（本机，Qwen3.5-0.8B Q8_0 + 核显，`--compute vulkan`，32 token）**：
 GPU 模式下 `compute()` 的固定开销同样按 worker 数线性增长，每 worker 约 0.21 s 的
 `sys` 时间（每次 12 s 的运行）：1 线程 0.45 s、2 线程 0.66 s、4 线程 1.08 s、
