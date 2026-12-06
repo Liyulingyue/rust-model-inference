@@ -619,6 +619,12 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       一次 dispatch），换过去**不需要新 shader**。**不要做块级融合**：融合只砍固定
       开销、边际成本不变，仍慢于宿主，而 92% 的时间在声码器（上不了设备）。详见
       [TODO-067](#todo-067-pivo-编码器的投影换用共享的-f32-分块-gemm不是融合)。
+- [ ] **BitNet I2_S 的 GPU 路径（W1.58A8 契约）** — I2_S 是量化格式，但走 BitNet
+      自己的 per-token absmax BitLinear 前向，不是共享的 Q8_0/Q8_K prepared 契约；
+      通用 I2_S kernel 是 noop，BitNet trunk 目前 CPU-only、没有 `ComputePolicy`/
+      Vulkan 上下文。要做得补 shader + `BitLinearGpu` + 入口透传，端到端还缺真实
+      BitNet 权重。Trellis 不在此列：`record_trellis` 已经是 F32 输入的专用设备
+      路径。详见 [TODO-089](#todo-089-bitnet-i2_s-的-gpu-路径w158a8-契约--未做)。
 
 ## Low Priority
 
@@ -6092,7 +6098,11 @@ TODO-080 那类「项顺序」问题正是浮点侧的。）
 （该测试在 aarch64 NEON 上才成立）。
 
 **没有覆盖**：真实 Unlimited-SVG/OCR 权重不在本机，`with_weight_only` 的真实
-加载路径只用合成块验证；设备侧 weight-only 的数值没有重跑（本次不改算术）。
+加载路径只用合成块验证。
+
+**后续（同一分支的 GPU 提交）**：设备侧 weight-only 已补到 22 个 GGUF 格式 +
+MLX4/8，prepared 补了 Q1_0/NVFP4/IQ4_NL，并修了多 token 的 scale stride；
+I2_S 仍是唯一没有设备路径的量化格式，见 [TODO-089](#todo-089-bitnet-i2_s-的-gpu-路径w158a8-契约--未做)。
 
 #### 原条目的记录（2026-12-04）
 
@@ -6264,3 +6274,45 @@ diff 更难 review。
    提交的 `.spv` 一致。
 4. 如果这两个 shader 之后会被别的模型共用，改为通用命名并在文件头写明「哪些模型
    走这条路径」；否则保持 `usvg_*` 前缀。
+
+### TODO-089: BitNet I2_S 的 GPU 路径（W1.58A8 契约） — ❌ 未做
+
+**现状**（2026-12-06 盘点 weight-only / prepared 覆盖时确认）：I2_S 是量化格式
+（GGML type 36，`file_type=40`，Microsoft BitNet fork 扩展，不是上游 ggml），
+128 元素/块、32 字节/块，2-bit 三值 `00→-1 / 01→0 / 10→+1 / 11→0`，**块内没有
+scale**；权重尺度被转换器吸收进前置的 `*_norm_in` RMSNorm gain。
+
+它没有 GPU 路径，但原因不是「没加 decode 分支」：
+
+- BitNet 的 BitLinear 是 **W1.58A8**：先 RMSNorm，再按 token 做 `absmax`
+  量化到 int8 `[-127,127]`，与三值权重做整数点积，最后乘 `absmax/127`。
+  共享 prepared 路径假设的是 Q8_0/Q8_K 的 per-32/per-256 scale，契约不同。
+- 通用 `Weight` 里的 I2_S kernel 是 **noop 占位**（`QuantizedTensor::I2S`），
+  真正的 forward 在 `src/models/bitnet/forward.rs`，由 `BitLinearWeights`
+  直接拿原始字节调用。
+- BitNet trunk（`src/models/bitnet/qwen3_arch.rs` /
+  `src/models/bitnet/gemma3_arch/forward.rs`）目前是 CPU-only，没有
+  `ComputePolicy`、没有 Vulkan context、没有 `LinearExecutor`；
+  `text_encode` / `run_embedding` 也没有 GPU 入口。
+
+**待做**：
+
+1. `shaders/glsl/i2_s_matmul.comp`：F32 输入 + per-token absmax（host 侧算好
+   后传 push constant 或 buffer），2-bit ternary 解码，int dot，乘
+   `absmax/127`。shader 本身不大。
+2. `BitLinearGpu`：上传 I2_S / 预解包 int8 权重、按投影缓存 buffer、dispatch、
+   读回；类似 `record_trellis` 的专用路径，不要硬塞进
+   `GpuMatmulMode::WeightOnly`（激活契约不同）。
+3. 把 `ComputePolicy` 从 CLI/HTTP 透传到 `text_encode` / `run_embedding`，
+   加 GPU/CPU fallback；这是主要工作量。
+4. 测试：合成权重 GPU vs `bitlinear_forward_scalar`（多 token、absmax=0
+   边界）；真实 BitNet 权重本地没有，端到端只能等有模型再补。
+
+**不是同一件事的**：Trellis（NariQ v1）不是标量量化，而是 trellis code +
+输入/输出 Hadamard + 每 16 元素 s16 + band；它的 `record_trellis` 已经吃
+F32 输入，语义上就是 prepared/weight-only，已有设备路径。I2_S 是唯一还没有
+设备路径的量化格式。
+
+**关联**：`src/models/bitnet/forward.rs`、`src/models/bitnet/slot.rs`、
+`src/models/bitnet/qwen3_arch.rs`、`src/models/bitnet/gemma3_arch/forward.rs`、
+`src/ops/kernel/i2_s.rs`、`src/vulkan/ops/trellis.rs`（专用路径的模板）。
