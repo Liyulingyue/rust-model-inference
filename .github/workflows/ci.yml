@@ -60,6 +60,7 @@ jobs:
       # into 'static borrowing; this test is the regression guard for that
       # ownership contract (it also checks the zero-copy opt-in path).
       - run: 'cargo test --locked --lib core::loader::tests::'
+      - run: 'cargo test --locked --lib models::qwen35::bonsai::'
       # The loader unification's differential test: the shared loader has to
       # agree with the per-model loaders it replaced, tensor by tensor. The
       # synthetic half needs no checkpoint, so it runs here; the real-weight
