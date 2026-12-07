@@ -327,6 +327,26 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       F-2 `entity_attributes`（两套机制、零 ground truth）、
       F-3 长文本 `*_long` chunk+merge、F-4 relation 4 阶段 dedup。
 - [ ] **讨论：两套线程调度统一** — ComputePool vs rayon。暂不统一（LLM 热路径不应轻易改动）
+- [ ] **默认线程数上限 8 在混合核机器上不是最优（本机 12 快约 10%，16 反而更慢）** —
+      2026-12-06 实测。`DEFAULT_THREAD_CAP = 8`（`src/app/cli/helpers.rs:37`），
+      `--threads` 不指定时取 `available.clamp(1, 8)`。本机（Core Ultra 5 125H：
+      4 P 核 + 8 E 核 + 2 LP，18 逻辑核）上 Qwen3-0.6B Q2_K_L 解码 64 token：
+
+      | 线程 | 1 | 2 | 4 | 8（默认） | 12 | 16 |
+      |---|---|---|---|---|---|---|
+      | t/s | 26.8 | 45.2 | 74.6 | 73.6–77.0 | **81.2–86.4** | 62.6–72.1 |
+
+      12 线程比默认的 8 快约 10%，而 16 线程掉到 8 以下。**不是 matmul 的问题**：
+      `thread_scaling_probe` 用 Q8_0 权重测同一条 decode 路径，8 线程缩放到 6.1×
+      （93 GB/s），12/16 线程反而退化（61/49 GB/s）——模型在 12 线程最优来自串行段
+      （attention、采样、同步）与并行段的混合，不是更多线程算得更快。
+      **为什么不能直接改成 12**：上限 8 是对着超订定的（TODO-052 的 aarch64 20 核表：
+      16 线程 3669 ms、20 线程 4212 ms，都慢于 8 线程的 2833 ms）。缺的是一个**认识机器**
+      的策略（P 核数、或 `available × 2/3` 之类），而不是把 8 换成另一个常数。
+      **待办**：先在 2–3 台不同拓扑的机器上扫线程曲线（`--threads` 已经能手动指定，
+      不需要改代码），再决定策略；顺带把 `DEFAULT_THREAD_CAP` 的来历写进注释。
+      复现：`thread_scaling_probe` / `pool_parallelism_probe`（`#[ignore]`，release-fast
+      + `--nocapture`），以及直接跑 CLI 扫 `--threads`。
 - [ ] **LFM3 的 GPU 路径只搬了 matmul，剩余算子占 CPU 解码时间 18%** — 详见
       [TODO-045](#todo-045-lfm3-的-gpu-路径只搬了-matmul剩余算子占-cpu-时间-18集显上-auto-比-cpu-慢-84925)。
       现状：GPU 只做线性投影，attention / shortconv / KV 留在 host。测算表明投影占 CPU
@@ -2895,6 +2915,25 @@ barrier 与常驻 worker 不兼容而不可用），收益 1.66× → 1.8×，�
 这条对**所有模型**都成立（任何走 `pool.compute` 做逐投影 dispatch 的 trunk），不只 Mellum。
 改的时候顺带把接口设计成能同时喂给 CPU 和设备（照 `record_group_matmul` 的形状：一层一次、
 多个权重共用一个 command buffer），以后接设备就只是换个 backend，而不是再改一遍 trunk。
+
+**2026-12-05 在 x86 上量了「dispatch 固定开销」本身，前提不成立**：
+`ops::kernel::prepared_rows_dequant_tests::dispatch_overhead_probe`（`#[ignore]`，
+release-fast + `--nocapture`）把 N 个共享输入的投影分别 dispatch 与合并进一次
+dispatch 对比，三种尺度：
+
+| 投影形状（F32） | 单次 dispatch | 四个合并 | 四个分开 | 合并省下 |
+|---|---|---|---|---|
+| 32×8（活可忽略） | **103 ns** | 413 ns | 412 ns | ~0 |
+| 1024×1024 | 131 µs | 523 µs | 524 µs | **0%** |
+| 2048×2048 | 1.42 ms | 5.53 ms | 5.69 ms | **3%** |
+
+热循环里一次 dispatch 只要 **~0.1 µs**，不是条目假设的 26 µs：decode 的 dispatch
+间隔约 50 µs，worker 一直在自旋（`PARK_AFTER = 2 ms`），从不停车，所以没有唤醒成本。
+真实模型也印证：Qwen3-0.6B Q2_K_L 在 8 线程 70.5 t/s（14 ms/token），而每 token 约
+196 次 dispatch × 0.1 µs = 20 µs，占 0.1%。
+**结论**：在 x86 上「把投影合并进一次 dispatch」最多省 3%，不值得动 trunk。
+条目原来的 26 µs / 48% 是 aarch64（20 核）上测的，机制可能不同（尾效应、唤醒 19 个
+线程）；**如果要继续这条，得在 aarch64 上重新量**，不能把 x86 的结论直接反过来用。
 
 **2026-12-05 补测（本机，Qwen3.5-0.8B Q8_0 + 核显，`--compute vulkan`，32 token）**：
 GPU 模式下 `compute()` 的固定开销同样按 worker 数线性增长，每 worker 约 0.21 s 的
