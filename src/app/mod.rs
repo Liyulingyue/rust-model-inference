@@ -6,6 +6,7 @@ pub mod decision;
 pub(crate) mod diffusion;
 pub mod geometry;
 pub mod image_vectorization;
+pub mod iris_video;
 pub(crate) mod jev;
 pub(crate) mod media;
 pub mod ocr_nano;

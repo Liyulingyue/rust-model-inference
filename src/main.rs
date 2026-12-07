@@ -215,7 +215,7 @@ fn main() {
     if options.video_request.is_some() {
         let source = source.unwrap_or_else(|| open_or_exit(&options.model, ComponentRole::Llm));
         app::init_rayon_global_pool(n_threads);
-        app::run_or_exit(app::video_generation::run_iris_cli(
+        app::run_or_exit(app::iris_video::run_iris_cli(
             Arc::from(source),
             &options,
             n_threads,

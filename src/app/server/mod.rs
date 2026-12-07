@@ -10,6 +10,7 @@ mod forecast;
 mod geometry;
 mod image_generation;
 mod image_vectorization;
+mod iris_video;
 mod page_ocr;
 mod prediction;
 mod realtime;
@@ -95,7 +96,7 @@ enum Backend {
     Pjit(image_generation::PjitBackend),
     MingImage(image_generation::MingBackend),
     Video(video_generation::VideoBackend),
-    Iris(video_generation::IrisBackend),
+    Iris(iris_video::IrisBackend),
     /// The text-to-image diffusion models: Z-Image, ERNIE-Image and Tessera. They
     /// share the image-generation route with P-JiT and differ only in the
     /// pipeline behind it.
@@ -1241,7 +1242,7 @@ fn build_backend(
     if let Ok(source) = crate::format::ggufrs::open_model_source(&options.model, ComponentRole::Llm)
     {
         if crate::models::diffusion::abot_world_iris::matches_model(source.as_ref()) {
-            return Ok(Arc::new(Backend::Iris(video_generation::build_iris(
+            return Ok(Arc::new(Backend::Iris(iris_video::build_iris(
                 options,
                 Arc::from(source),
             )?)));
@@ -2341,7 +2342,7 @@ pub fn run_server() {
         )
     } else {
         let validation = if iris_invocation {
-            crate::app::video_generation::validate_iris_flags(&options, true)
+            crate::app::iris_video::validate_iris_flags(&options, true)
         } else if video_invocation {
             crate::app::video_generation::options(&options, true).map(|_| ())
         } else if image_arch.as_deref() == Some("pjit") {
@@ -2451,7 +2452,7 @@ pub fn run_server() {
         ),
         Backend::Iris(_) => router.route(
             "/v1/videos/generations",
-            post(video_generation::generate_iris).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+            post(iris_video::generate_iris).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
         ),
         Backend::MingImage(_) => router
             .route(
