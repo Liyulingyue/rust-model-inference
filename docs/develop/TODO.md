@@ -564,7 +564,7 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       约定」——「逐位」指的是**同一条舍入路径**（oracle 全标量构建 + 仓库侧
       `RMI_SCALAR=1`），不是同一台机器。
       **不要**把两侧统一成一种舍入：那会与 ggml 的 SIMD 版不再逐位一致。
-- [ ] **AVX2 内核的测试同样没有运行时 ISA gate（与已修的 AVX-512 同类）** —
+- [x] **AVX2 内核的测试同样没有运行时 ISA gate（与已修的 AVX-512 同类）** —
       2026-12-05 查证。`ops/kernel/{bf16,f16,f32}/avx2*.rs` 的测试无条件调用
       `#[target_feature(enable = "avx2", enable = "fma")]` 的内核，没有
       `has_avx2_fma()` 早退。AVX2 在 x86_64 上几乎普及（2013 年起），所以本机和 CI
@@ -572,6 +572,19 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       与 AVX-512 那次相同的方式 SIGILL，并**杀掉整个测试进程**——后面的测试不会跑，
       失败清单也不完整。修法照 AVX-512：每个测试模块加一个 `avx2_available()` 早退。
       优先级低，因为触发面小；记下来是因为这类"测试杀掉进程"的故障最难定位。
+      **2026-12-07 结案**：① 条目点名的六个模块
+      （`ops/kernel/{bf16,f16,f32}/avx2{,_q8}.rs`）各加一个 `avx2_available()`
+      早退（门禁放在共用的 `assert_avx2_eq_scalar` 里，覆盖该模块全部测试）；
+      ② **范围比条目写的宽**：逐个文件查了「带 `target_feature(avx2)` 且测试体里
+      没有门禁」的组合，另找到三处 —— `ops/kernel/q4_1/avx2.rs`（4 个测试，同一个
+      辅助函数）、`models/qwen35/vision` 的两个 `patch_embed_simd_*` 测试（生产路径
+      有 `has_avx2_fma()` 门禁，测试没有）、`ops/dot.rs` 的 `bf16_dot_timing_split`
+      （`#[ignore]` 的计时探针）—— 一并补上；③ CI 的 x86 作业加一步：在
+      `qemu-x86_64 -cpu Nehalem`（无 AVX2 无 FMA）下跑这五个模块与那两个 vision 测试，
+      门禁生效就是**跳过**而不是 SIGILL —— 这是这条唯一能被自动验证的形态，本机有
+      AVX2、触发不了。已核实 `ops::quant` 的 7 个 IQ 对拍测试、
+      `ops/kernel/q4_0/avx2.rs` 的 9 个测试、`models/bitnet` 的 AVX2 测试**原本就有
+      门禁**（bitnet 那个是 panic 而非早退，但 panic 不会杀掉测试进程）。
 - [ ] **严格 Vulkan 抓不到「投影静默回落 CPU」** — `--compute vulkan` 的语义是
       「请求真的在设备上」。共享投影器在若干情况下静默回落 CPU 且**不**把设备标记为
       故障：输出元素数小于 `RUST_GPU_MIN_OUTPUTS`（默认 16K）时、`RUST_GPU_MAX_ROWS`

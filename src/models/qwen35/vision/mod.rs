@@ -3999,6 +3999,9 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn patch_embed_simd_matches_scalar() {
+        if !crate::ops::has_avx2_fma() {
+            return;
+        }
         for &(img_dim, ps, n_embd) in &[(32usize, 16usize, 64usize), (64, 16, 128), (128, 16, 256)]
         {
             let (img_w, img_h) = (img_dim, img_dim);
@@ -4050,6 +4053,9 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn patch_embed_simd_with_w1_matches_scalar() {
+        if !crate::ops::has_avx2_fma() {
+            return;
+        }
         let (img_w, img_h) = (32, 32);
         let ps = 16;
         let n_embd = 64;
