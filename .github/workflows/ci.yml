@@ -137,7 +137,10 @@ jobs:
           for module in ops::kernel::bf16::avx2 ops::kernel::f16::avx2 ops::kernel::f32::avx2 ops::kernel::q4_0::avx2 ops::kernel::q4_1::avx2; do
             qemu-x86_64 -cpu Nehalem "$test_bin" "$module" --test-threads=1
           done
-          qemu-x86_64 -cpu Nehalem "$test_bin" --exact models::qwen35::vision::tests::patch_embed_simd_matches_scalar --exact models::qwen35::vision::tests::patch_embed_simd_with_w1_matches_scalar --test-threads=1
+          # libtest accepts `--exact` only once, so run the two exact tests
+          # in separate invocations.
+          qemu-x86_64 -cpu Nehalem "$test_bin" --exact models::qwen35::vision::tests::patch_embed_simd_matches_scalar --test-threads=1
+          qemu-x86_64 -cpu Nehalem "$test_bin" --exact models::qwen35::vision::tests::patch_embed_simd_with_w1_matches_scalar --test-threads=1
 
   aarch64:
     name: aarch64 NEON kernels
