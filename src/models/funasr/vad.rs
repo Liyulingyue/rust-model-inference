@@ -7,9 +7,9 @@
 
 use crate::core::loader::load_static_weight;
 use crate::core::tensor::{GGMLType, MetaValue, TensorSource};
+use crate::core::thread_pool::ComputePool;
 use crate::ops::kernel::Weight;
 use crate::ops::{relu_inplace, softmax_inplace, vec_mad_per_channel_f32};
-use rayon::prelude::*;
 use std::sync::Arc;
 
 const FS: usize = 16_000;
@@ -75,6 +75,7 @@ struct FsmnVadLayer {
 
 pub struct FsmnVad {
     config: VadConfig,
+    pool: Arc<ComputePool>,
     cmvn_shift: Vec<f32>,
     cmvn_scale: Vec<f32>,
     in_linear1: VadLinear,
@@ -82,16 +83,6 @@ pub struct FsmnVad {
     fsmn_layers: Vec<FsmnVadLayer>,
     out_linear1: VadLinear,
     out_linear2: VadLinear,
-}
-
-struct SharedMut<T>(*mut T);
-unsafe impl<T> Send for SharedMut<T> {}
-unsafe impl<T> Sync for SharedMut<T> {}
-impl<T> SharedMut<T> {
-    #[inline]
-    unsafe fn slice(&self, start: usize, len: usize) -> &mut [T] {
-        std::slice::from_raw_parts_mut(self.0.add(start), len)
-    }
 }
 
 pub fn is_fsmn_vad(source: &dyn TensorSource) -> bool {
@@ -107,7 +98,7 @@ pub struct VadSegment {
 }
 
 impl FsmnVad {
-    pub fn new(source: Arc<dyn TensorSource>) -> Result<Self, String> {
+    pub fn new(source: Arc<dyn TensorSource>, pool: Arc<ComputePool>) -> Result<Self, String> {
         let arch = source
             .metadata("general.architecture")
             .and_then(MetaValue::to_string_val)
@@ -156,6 +147,7 @@ impl FsmnVad {
 
         Ok(Self {
             config,
+            pool,
             cmvn_shift,
             cmvn_scale,
             in_linear1,
@@ -200,24 +192,24 @@ impl FsmnVad {
         let lorder = self.config.lorder;
         let od = self.config.output_dim;
 
-        let mut h = vad_linear_fwd(&self.in_linear1, feats, t);
-        h = vad_linear_fwd(&self.in_linear2, &h, t);
+        let mut h = vad_linear_fwd(&self.in_linear1, feats, t, &self.pool);
+        h = vad_linear_fwd(&self.in_linear2, &h, t, &self.pool);
         relu_inplace(&mut h);
 
         for layer in &self.fsmn_layers {
-            let z = vad_linear_fwd(&layer.linear, &h, t);
-            let fsmn = fsmn_conv_shift(&z, t, pd, lorder, &layer.fsmn_kernel);
+            let z = vad_linear_fwd(&layer.linear, &h, t, &self.pool);
+            let fsmn = fsmn_conv_shift(&z, t, pd, lorder, &layer.fsmn_kernel, &self.pool);
             let mut acc = z;
             for i in 0..acc.len() {
                 acc[i] += fsmn[i];
             }
-            let a = vad_linear_fwd(&layer.affine, &acc, t);
+            let a = vad_linear_fwd(&layer.affine, &acc, t, &self.pool);
             h = a;
             relu_inplace(&mut h);
         }
 
-        h = vad_linear_fwd(&self.out_linear1, &h, t);
-        h = vad_linear_fwd(&self.out_linear2, &h, t);
+        h = vad_linear_fwd(&self.out_linear1, &h, t, &self.pool);
+        h = vad_linear_fwd(&self.out_linear2, &h, t, &self.pool);
 
         for i in 0..t {
             softmax_inplace(&mut h[i * od..(i + 1) * od]);
@@ -558,36 +550,68 @@ fn lfr_stack(feat: &[f32], t: usize, m: usize, n: usize) -> (Vec<f32>, usize) {
 
 // ======================= forward primitives =======================
 
-fn vad_linear_fwd(lin: &VadLinear, input: &[f32], t: usize) -> Vec<f32> {
+fn vad_linear_fwd(lin: &VadLinear, input: &[f32], t: usize, pool: &ComputePool) -> Vec<f32> {
     let in_dim = lin.in_dim;
     let out_dim = lin.out_dim;
     let mut out = vec![0.0f32; t * out_dim];
-    out.par_chunks_mut(out_dim)
-        .zip(input.par_chunks(in_dim))
-        .for_each(|(o, row)| {
-            lin.weight.kernel.forward(row, o, in_dim, out_dim);
+    let input_ptr = input.as_ptr();
+    let out_ptr = out.as_mut_ptr();
+    pool.compute(|ith, nth| {
+        let per = t.div_ceil(nth);
+        let start = ith * per;
+        let end = (start + per).min(t);
+        for row in start..end {
+            // SAFETY: row ranges are disjoint across pool threads and
+            // `compute` joins every worker before returning.
+            let input_row =
+                unsafe { std::slice::from_raw_parts(input_ptr.add(row * in_dim), in_dim) };
+            let output_row =
+                unsafe { std::slice::from_raw_parts_mut(out_ptr.add(row * out_dim), out_dim) };
+            lin.weight
+                .kernel
+                .forward(input_row, output_row, in_dim, out_dim);
             if !lin.bias.is_empty() {
                 for i in 0..out_dim {
-                    o[i] += lin.bias[i];
+                    output_row[i] += lin.bias[i];
                 }
             }
-        });
+        }
+    });
     out
 }
 
-fn fsmn_conv_shift(z: &[f32], t: usize, dim: usize, lorder: usize, kernel: &[f32]) -> Vec<f32> {
+fn fsmn_conv_shift(
+    z: &[f32],
+    t: usize,
+    dim: usize,
+    lorder: usize,
+    kernel: &[f32],
+    pool: &ComputePool,
+) -> Vec<f32> {
     let pad = lorder - 1;
     let mut padded = vec![0.0f32; (t + pad) * dim];
     for i in 0..t {
         padded[(i + pad) * dim..(i + pad + 1) * dim].copy_from_slice(&z[i * dim..(i + 1) * dim]);
     }
     let mut out = vec![0.0f32; t * dim];
-    out.par_chunks_mut(dim).enumerate().for_each(|(t_idx, o)| {
-        for j in 0..lorder {
-            let pad_idx = t_idx + j;
-            let k_row = &kernel[j * dim..(j + 1) * dim];
-            let pad_row = &padded[pad_idx * dim..(pad_idx + 1) * dim];
-            vec_mad_per_channel_f32(o, pad_row, k_row);
+    let padded_ptr = padded.as_ptr();
+    let kernel_ptr = kernel.as_ptr();
+    let out_ptr = out.as_mut_ptr();
+    pool.compute(|ith, nth| {
+        let per = t.div_ceil(nth);
+        let start = ith * per;
+        let end = (start + per).min(t);
+        for t_idx in start..end {
+            // SAFETY: each time row is written by exactly one worker.
+            let o = unsafe { std::slice::from_raw_parts_mut(out_ptr.add(t_idx * dim), dim) };
+            for j in 0..lorder {
+                let pad_idx = t_idx + j;
+                // SAFETY: both rows are read-only during the dispatch.
+                let k_row = unsafe { std::slice::from_raw_parts(kernel_ptr.add(j * dim), dim) };
+                let pad_row =
+                    unsafe { std::slice::from_raw_parts(padded_ptr.add(pad_idx * dim), dim) };
+                vec_mad_per_channel_f32(o, pad_row, k_row);
+            }
         }
     });
     out
@@ -667,4 +691,86 @@ fn load_f32_vec(source: &dyn TensorSource, name: &str) -> Result<Vec<f32>, Strin
         _ => return Err(format!("unsupported type {:?} for {name}", info.ggml_type)),
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ops::kernel::QuantizedTensor;
+
+    fn linear(in_dim: usize, out_dim: usize) -> VadLinear {
+        let data: Vec<f32> = (0..in_dim * out_dim)
+            .map(|index| 0.01 + (index as f32) * 0.003)
+            .collect();
+        let weight = Weight::from_quantized(QuantizedTensor::F32 {
+            data,
+            n_in: in_dim,
+            n_out: out_dim,
+        });
+        VadLinear {
+            weight,
+            bias: (0..out_dim).map(|index| index as f32 * 0.01).collect(),
+            in_dim,
+            out_dim,
+        }
+    }
+
+    #[test]
+    fn vad_linear_is_bit_identical_across_pool_widths() {
+        let lin = linear(8, 5);
+        let t = 7;
+        let input: Vec<f32> = (0..t * 8)
+            .map(|index| ((index as f32) * 0.37).sin())
+            .collect();
+        let single = ComputePool::new(1);
+        let multi = ComputePool::new(4);
+        let one = vad_linear_fwd(&lin, &input, t, &single);
+        let four = vad_linear_fwd(&lin, &input, t, &multi);
+        assert_eq!(
+            one.iter().map(|value| value.to_bits()).collect::<Vec<_>>(),
+            four.iter().map(|value| value.to_bits()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn fsmn_shift_is_bit_identical_across_pool_widths() {
+        let t = 7;
+        let dim = 4;
+        let lorder = 3;
+        let z: Vec<f32> = (0..t * dim)
+            .map(|index| ((index as f32) * 0.21).cos())
+            .collect();
+        let kernel: Vec<f32> = (0..lorder * dim)
+            .map(|index| 0.05 + index as f32 * 0.01)
+            .collect();
+        let single = ComputePool::new(1);
+        let multi = ComputePool::new(4);
+        let one = fsmn_conv_shift(&z, t, dim, lorder, &kernel, &single);
+        let four = fsmn_conv_shift(&z, t, dim, lorder, &kernel, &multi);
+        assert_eq!(
+            one.iter().map(|value| value.to_bits()).collect::<Vec<_>>(),
+            four.iter().map(|value| value.to_bits()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    #[ignore = "requires FSMN_VAD_GGUF pointing at fsmn-vad.gguf"]
+    fn real_fsmn_vad_loads_and_runs_on_the_pool() {
+        use crate::format::ggufrs::{open_model_source, ComponentRole};
+        use std::path::Path;
+
+        let path = std::env::var("FSMN_VAD_GGUF").unwrap();
+        let source: Arc<dyn TensorSource> =
+            Arc::from(open_model_source(Path::new(&path), ComponentRole::Mmproj).unwrap());
+        let vad = FsmnVad::new(source, Arc::new(ComputePool::new(4))).unwrap();
+        // One second of 16 kHz audio. The segmentation itself is not the
+        // point; this checks that real weights load and the pool path runs.
+        let samples: Vec<f32> = (0..16_000)
+            .map(|index| ((index as f32) * 0.05).sin() * 0.2)
+            .collect();
+        let segments = vad.segments(&samples, 30_000);
+        assert!(segments
+            .iter()
+            .all(|segment| segment.start_ms <= segment.end_ms));
+    }
 }
