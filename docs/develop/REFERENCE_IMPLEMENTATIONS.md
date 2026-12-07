@@ -91,6 +91,17 @@ oracle。逐位对齐必须显式关掉这组 ISA 开关。实测（同一 commi
 - 复现方法：用只带 `GGML_NATIVE=OFF` 的标志构建一份 oracle，与全标量那份对同一模型跑
   同一 prompt，再用 [`tools/oracle/lfm2moe/check_scalar.py`](../../tools/oracle/lfm2moe/check_scalar.py)
   对比两份 manifest。
+- **「逐位」的口径是同一条舍入路径，不是同一台机器**：oracle 侧必须是全标量构建（上文），
+  仓库侧必须带 `RMI_SCALAR=1`（见
+  [`HETEROGENEOUS_COMPUTE.md` §3.7](HETEROGENEOUS_COMPUTE.md)）。两侧各走各的默认路径时，
+  差异**不是**浮点精度问题，而是舍入契约不同：`Q8_0` 激活量化在标量路径用 `roundf`
+  （tie 远离零），在 AVX2 / NEON 路径用 nearest-even（tie 取偶），两者在恰好落在
+  `.5` 的元素上**差一个 quantum**。守卫测试
+  `ops::quant::q8_0::tests::q8_0_scalar_and_simd_differ_by_one_quantum_on_the_odd_ties`
+  把这个差钉住（它是已知行为，**不要**把两侧统一成一种舍入——那会与 ggml 的 SIMD
+  kernel 不再逐位一致）。同理，AVX2 的 FMA 单次舍入与标量的两次舍入之差属于
+  「性能与精度的取舍」，不在逐位契约内，见 TODO 里「AVX2 kernel 与 ggml 参考实现不
+  逐位一致」一条。
 
 ## DreamX-Creator trace
 

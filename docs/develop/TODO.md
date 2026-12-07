@@ -542,7 +542,7 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       worker 上调用，测试构建里都会 `debug_assert`（前者否则静默退回 CPU，后者会持锁到
       线程退出 → 套件死锁）。当前审计无违规；剩余 rayon → ComputePool 的迁移计划见
       TODO-018。
-- [ ] **Q8_0 激活量化器：标量与 SIMD 对 ties 的舍入不同（复刻自 ggml，但影响逐位口径）** —
+- [x] **Q8_0 激活量化器：标量与 SIMD 对 ties 的舍入不同（复刻自 ggml，但影响逐位口径）** —
       2026-12-05 查证。`src/ops/quant/q8_0.rs` 里三条路径对 `.5` 的舍入是两种：
       标量 `quantize_q8_0_into_scalar_range` 用 `.round()`（ties 远离零），
       AVX2 用 `_mm256_round_ps(..., _MM_FROUND_TO_NEAREST_INT)`、NEON 用
@@ -554,9 +554,16 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       的结论只在"oracle 也是标量"时成立；拿 SIMD 路径去对拍标量 oracle，遇到 tie 就会
       差一个 quantum。2026-12-05 就有一条测试因此失败过
       （`models::dots::vocoder` 的 LSTM 参照自己写了第三种舍入，改用仓库量化器后正常）。
-      **待办**：① 写一个守卫测试，构造恰好落在 tie 上的激活，钉住"两条路径差一个 quantum"
-      这个已知行为（而不是让下一个人再查一遍）；② 在文档里把"逐位"口径限定到同一 ISA。
-      不建议改成统一舍入：那会与 ggml 的 SIMD 版不再逐位一致。
+      **2026-12-07 结案**：① 新增守卫测试
+      `ops::quant::q8_0::tests::q8_0_scalar_and_simd_differ_by_one_quantum_on_the_odd_ties`
+      —— 在同一台主机上直接跑标量与 AVX2 两条路径，钉住「奇数 tie 上差一个 quantum、
+      偶数 tie 上相同」这个已知行为（已有的
+      `q8_0_quantizers_match_platform_rounding_and_reciprocal` 只按宿主平台各钉各的，
+      不钉两条路径之间的差）；② 「逐位」口径写进
+      [`REFERENCE_IMPLEMENTATIONS.md`](REFERENCE_IMPLEMENTATIONS.md) 的「本地 checkout
+      约定」——「逐位」指的是**同一条舍入路径**（oracle 全标量构建 + 仓库侧
+      `RMI_SCALAR=1`），不是同一台机器。
+      **不要**把两侧统一成一种舍入：那会与 ggml 的 SIMD 版不再逐位一致。
 - [ ] **AVX2 内核的测试同样没有运行时 ISA gate（与已修的 AVX-512 同类）** —
       2026-12-05 查证。`ops/kernel/{bf16,f16,f32}/avx2*.rs` 的测试无条件调用
       `#[target_feature(enable = "avx2", enable = "fma")]` 的内核，没有
