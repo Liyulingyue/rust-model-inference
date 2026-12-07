@@ -84,10 +84,21 @@ oracle。逐位对齐必须显式关掉这组 ISA 开关。实测（同一 commi
   `…_matches_pinned_scalar_oracle_bit_for_bit`（均 `#[ignore]`，`f32::from_bits` 原始位
   比较）若其 `RMI_LLAMA_ORACLE` 二进制是在补开关之前构建的，结论需重跑；MiniCPM5
   `dump_tokens_oracle` 与 Falcon-H1 的「遵循共享脚本标志」构建同理。
-- 同类脚本仍有 10 个只带 `GGML_NATIVE=OFF`：`mellum` / `qwen35` / `qwen_drive` /
-  `gemma4`（两个）/ `ernie_image` / `nanbeige` / `longcat` / `jina_bert_v2` /
-  `qwen_image_2_1`。部分结论在 ARM 上取得（CMAKE_C_FLAGS 已带 `-U__ARM_NEON`，x86 的
-  陷阱不适用）；其余应逐个 arch 确认其结论是否依赖浮点位级一致性，再决定是否重建 oracle。
+- 这 10 个脚本现在都带上了完整的 ISA 开关（2026-12-08 补齐）：`mellum` / `qwen35` /
+  `qwen_drive` / `gemma4`（两个）/ `ernie_image` / `nanbeige` / `longcat` /
+  `jina_bert_v2` / `qwen_image_2_1`。原先只有 `qwen35` 是合规的，其余 9 个只带
+  `GGML_NATIVE=OFF`——在 x86 上那意味着 `INS_ENB=ON`，`GGML_SSE42/AVX/AVX2/FMA/
+  F16C` 默认 ON，编出来的是 SIMD oracle。**每个脚本里现在都写了为什么**，别再删。
+- **x86 上还要 `-U__SSE2__`**：SSE2 是 x86-64 的基线，关不掉，于是
+  `ggml_vec_cvar_f32` 的 SSE2 路径在 f32 里做向量归约（LayerNorm 的方差），而标量
+  回退（ARM 上 `-U__ARM_NEON` 走的就是它）在 f64 里顺序归约 —— 两边差 1 ULP。
+  `jina_bert_v2` 与 `longcat` 已加；其余脚本在 x86 上重建 oracle 时同样需要。
+- **各脚本记录的结论仍是主机相关的**：位级结论（mellum / qwen35 / ernie_image /
+  longcat / jina_bert_v2 / qwen_image_2_1）里，mellum / qwen_drive / longcat /
+  jina_bert_v2 / ernie_image 是在 ARM 上取得的（那里 `-U__ARM_NEON` 让 oracle 真的是
+  标量），而 gemma4 / nanbeige / qwen_image_2_1 **连记录主机都没写** —— 逐个 arch
+  确认结论是否依赖浮点位级一致性，仍待做。`jina_bert_v2` 已在 x86 上复跑并全绿
+  （456 checkpoint / 7 056 384 个 F32 值逐位相同）。
 - 复现方法：用只带 `GGML_NATIVE=OFF` 的标志构建一份 oracle，与全标量那份对同一模型跑
   同一 prompt，再用 [`tools/oracle/lfm2moe/check_scalar.py`](../../tools/oracle/lfm2moe/check_scalar.py)
   对比两份 manifest。

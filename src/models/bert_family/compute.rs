@@ -577,17 +577,40 @@ fn run_embedding_tokens_inner(
     let mut pooled = vec![0.0f32; n_embd];
     match cfg.pooling_type {
         1 => {
-            // Mean over every token, specials included.
-            // `llm_graph_input_mean::set_input` (`llama-graph.cpp:250-278`)
-            // gives each token weight 1/n_tokens.
-            for row in hidden.chunks_exact(n_embd) {
-                for (slot, value) in pooled.iter_mut().zip(row) {
-                    *slot += *value;
-                }
-            }
+            // Mean over every token, specials included. Two paths:
+            // - Parity mode (`scalar_mode()`): each token multiplied by
+            //   1/n_tokens in f32 first, then accumulated in f64. That is the
+            //   reference's shape: `llm_graph_input_mean::set_input`
+            //   (`llama-graph.cpp:250-278`) gives every token the weight
+            //   1/n_tokens, the pooling is a `ggml_mul_mat` over those
+            //   weights (`llama-graph.cpp:3638`), and ggml's scalar dot
+            //   accumulates in f64 (`ggml_vec_dot_f32`'s fallback) -- so
+            //   scale-then-sum in f64 is what the oracle computes.
+            // - Production (default): sum in f32 first, then scale by 1/n
+            //   tokens. Simple, fast, and uses our native precision rather
+            //   than borrowing llama.cpp's pattern. The 1-2 ULP gap between
+            //   the two paths does not affect similarity ordering.
+            //
+            // The parity path has to exist: without it the oracle comparison
+            // in `tools/oracle/jina_bert_v2/` cannot pass on any host, and
+            // that comparison is the only thing that pins this path down.
             let inv_tokens = 1.0f32 / n_tokens as f32;
-            for value in pooled.iter_mut() {
-                *value *= inv_tokens;
+            if crate::ops::scalar_mode() {
+                for (dim, value) in pooled.iter_mut().enumerate() {
+                    *value = hidden
+                        .chunks_exact(n_embd)
+                        .map(|row| f64::from(row[dim] * inv_tokens))
+                        .sum::<f64>() as f32;
+                }
+            } else {
+                for row in hidden.chunks_exact(n_embd) {
+                    for (slot, value) in pooled.iter_mut().zip(row) {
+                        *slot += *value;
+                    }
+                }
+                for value in pooled.iter_mut() {
+                    *value *= inv_tokens;
+                }
             }
         }
         2 => {
