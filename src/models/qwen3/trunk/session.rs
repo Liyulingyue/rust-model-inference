@@ -1490,46 +1490,31 @@ mod vulkan_tests {
         );
     }
 
+    /// A device failure replays the **whole** input on the CPU.
+    ///
+    /// The replay resets the KV to the start of the prefill call, so the
+    /// result is exactly the CPU result for the same input -- not a mix of a
+    /// device chunk and a CPU remainder. The fixture's device and CPU paths
+    /// agree bit for bit, so the pure-CPU arm is the contract under test.
     #[test]
     #[ignore = "requires a Vulkan device"]
-    fn qwen3_gpu_second_chunk_failure_retries_original_nonzero_range() {
+    fn qwen3_gpu_failure_replays_the_whole_input_on_cpu() {
         let model = fixture_model();
         let context = Box::leak(Box::new(VulkanContext::new().unwrap()));
         let tokens = [0, 1, 2, 3, 4, 5, 6, 0];
         let positions: Vec<_> = (0..8).map(|row| [row, 0, 0, 0]).collect();
-        let mut expected = Qwen3Session::new(&model, 11).unwrap();
-        expected.gpu =
-            Qwen3VulkanSession::try_new(&model, 11, context, GpuPrecision::Exact, KvFormat::F16)
-                .unwrap();
-        // Skip the one-time model contract replay so the submission count is
-        // the steady-state cost of one prefill chunk.
-        expected.gpu_contract_validated = true;
-        let before = context.submission_count();
-        expected
-            .prefill(
-                &Qwen3Input {
-                    token_ids: &tokens[..4],
-                    positions: &positions[..4],
-                    embeddings: None,
-                    deepstack_embeddings: None,
-                },
-                4,
-                true,
-            )
-            .unwrap();
-        assert_eq!(context.submission_count() - before, 1);
-        expected.gpu = None;
-        expected.full_model_gpu_failed = true;
         let options = Qwen3GenerateOptions {
             max_new_tokens: 3,
             temperature: 0.0,
             prefill_batch_size: 4,
         };
+        // The reference: the same input with no device at all.
+        let mut expected = Qwen3Session::new(&model, 11).unwrap();
         let expected_tokens = expected
             .generate(
                 Qwen3Input {
-                    token_ids: &tokens[4..],
-                    positions: &positions[4..],
+                    token_ids: &tokens,
+                    positions: &positions,
                     embeddings: None,
                     deepstack_embeddings: None,
                 },
@@ -1537,6 +1522,8 @@ mod vulkan_tests {
             )
             .unwrap()
             .token_ids;
+        // The device run: the second chunk fails after its row work was
+        // recorded, so the session has to recompute the whole input.
         let mut actual = Qwen3Session::new(&model, 11).unwrap();
         actual.gpu =
             Qwen3VulkanSession::try_new(&model, 11, context, GpuPrecision::Exact, KvFormat::F16)
@@ -1558,7 +1545,7 @@ mod vulkan_tests {
             .token_ids;
         assert!(
             actual.gpu.is_none(),
-            "failure must target row one of the second chunk"
+            "the failed device session must be dropped"
         );
         // One submission for the first chunk and one for the chunk that fails
         // after its row work was recorded.

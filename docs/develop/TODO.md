@@ -524,6 +524,19 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       `Qwen3Model::use_f32_f16_activations()` 后逐项断言 `keeps_f32_activation()`。
       穷尽解构 `Qwen3LayerWeights`，让新增字段触发编译期检查。
 
+- [ ] **共享 weight-only CPU 投影的 F64 累加代价（Aion 端到端计时缺失）** —
+      #233 为修 Sophon 的抵消问题，把共享 weight-only 投影的 CPU 点积从 SIMD
+      `dot_f32` 换成八路 F64 累加 `dot_wide`（`src/ops/kernel/weight_only.rs`）。
+      Aion 是既有调用方：数值侧有证据（两种预测的 greedy ID 在六种块量化格式的
+      CPU/Vulkan 上都相同，before/after logit rRMSE `6.62e-7`），**但没有 Aion 的
+      端到端 CPU 计时**。本机（aarch64，release-fast，Q8_0，8 个激活行）测得：
+      点积本身慢 **2.12–2.22x**（宽度 1024/2048/4096），整条投影路径慢
+      **1.34–1.47x**（去量化占大头）。复现：
+      `cargo test --profile release-fast --lib ops::kernel::weight_only::microbench -- --ignored --nocapture`。
+      待办：拿真实 Aion 权重补 before/after 端到端 CPU 计时；若回归可见，考虑改用
+      F32 补偿累加，或按调用方门控宽累加（只有需要抵消保护的路径付这个代价）。
+      记录见 [Aion 验证记录](../../tools/oracle/aion/validation.md#the-shared-weight-only-cpu-projection-got-slower-2026-12-07)。
+
 - [ ] **Ming Image 的 BF16 MoE 并列顺序**。Rust 用较小的专家索引打破分数并列。
       官方 PyTorch 对照固定了 router logits 与扩散噪声，只改变并列顺序。
       256 个图像行中有 232 行的专家集合发生变化，PNG MAE 为 11.36。

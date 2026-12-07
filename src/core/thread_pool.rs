@@ -302,6 +302,25 @@ impl ComputePool {
         });
     }
 
+    /// Take the dispatch slot.
+    ///
+    /// The lock only serializes the dispatch slot: the state it guards is
+    /// re-established per dispatch (the completion counter is reset, and the
+    /// dispatcher waits for idle workers before publishing new work), so a
+    /// panicking dispatcher must not turn every later dispatch into a poison
+    /// panic. A poisoned lock is recovered instead.
+    ///
+    /// The mutex is **not** reentrant: a job that calls `compute` on the same
+    /// pool from inside a worker would deadlock here. The pooled kernels
+    /// partition rows instead of re-entering the pool (see
+    /// `docs/develop/PARALLEL_MATMUL_SAFETY.md`), so keep it that way -- a
+    /// nested dispatch now blocks forever instead of interleaving.
+    fn dispatch_guard(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.dispatch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     fn compute_dispatch<F: Fn(usize, usize)>(&self, f: F) {
         if self.n_threads <= 1 {
             #[cfg(all(test, feature = "vulkan"))]
@@ -314,7 +333,7 @@ impl ComputePool {
             return;
         }
 
-        let _dispatch = self.dispatch.lock().expect("ComputePool dispatch panicked");
+        let _dispatch = self.dispatch_guard();
         let boxed = Box::new(f);
         let data_ptr = Box::into_raw(boxed) as usize;
 
@@ -383,7 +402,7 @@ impl ComputePool {
             return;
         }
 
-        let _dispatch = self.dispatch.lock().expect("ComputePool dispatch panicked");
+        let _dispatch = self.dispatch_guard();
         wait_while(|| self.inner.n_complete.load(Ordering::Acquire) < self.n_threads as i32);
         std::sync::atomic::fence(Ordering::SeqCst);
 
