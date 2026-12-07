@@ -102,7 +102,15 @@ const WAIT_SPINS: usize = 256;
 /// the AuK device path, for example, leaves the pool untouched for the
 /// whole denoise and would otherwise starve its own attention loop of
 /// cores.
-const PARK_AFTER: std::time::Duration = std::time::Duration::from_millis(250);
+///
+/// It has to stay well below the gap between dispatches of a *device* run,
+/// though: a GPU token calls the pool every ~100 ms, so a 250 ms window kept
+/// the workers yielding for the whole generation (measured: 1.93 s of system
+/// time over a 12 s Vulkan run at `--threads 8`, against 0.45 s at one
+/// thread, with the workers never reaching the park). Two milliseconds is
+/// still far above the microseconds between CPU decode dispatches, so that
+/// path keeps its yield-and-wake latency.
+const PARK_AFTER: std::time::Duration = std::time::Duration::from_millis(2);
 
 /// Upper bound on how long a parked worker sleeps before it re-checks the
 /// epoch. The dispatcher always signals the condition variable, so this is
@@ -158,6 +166,9 @@ struct Inner {
     parked: AtomicUsize,
     #[cfg(feature = "vulkan")]
     gpu_matmul_disabled: AtomicBool,
+    /// Snapshot of the dispatching thread's test-scoped GPU request.
+    #[cfg(all(test, feature = "vulkan"))]
+    gpu_requested: AtomicBool,
     #[cfg(all(test, feature = "vulkan"))]
     gpu_disabled_workers: AtomicUsize,
 }
@@ -202,6 +213,8 @@ impl ComputePool {
                     #[cfg(feature = "vulkan")]
                     gpu_matmul_disabled: AtomicBool::new(false),
                     #[cfg(all(test, feature = "vulkan"))]
+                    gpu_requested: AtomicBool::new(false),
+                    #[cfg(all(test, feature = "vulkan"))]
                     gpu_disabled_workers: AtomicUsize::new(0),
                 }),
                 threads: Vec::new(),
@@ -223,6 +236,8 @@ impl ComputePool {
             parked: AtomicUsize::new(0),
             #[cfg(feature = "vulkan")]
             gpu_matmul_disabled: AtomicBool::new(false),
+            #[cfg(all(test, feature = "vulkan"))]
+            gpu_requested: AtomicBool::new(false),
             #[cfg(all(test, feature = "vulkan"))]
             gpu_disabled_workers: AtomicUsize::new(0),
         });
@@ -294,6 +309,25 @@ impl ComputePool {
         });
     }
 
+    /// Take the dispatch slot.
+    ///
+    /// The lock only serializes the dispatch slot: the state it guards is
+    /// re-established per dispatch (the completion counter is reset, and the
+    /// dispatcher waits for idle workers before publishing new work), so a
+    /// panicking dispatcher must not turn every later dispatch into a poison
+    /// panic. A poisoned lock is recovered instead.
+    ///
+    /// The mutex is **not** reentrant: a job that calls `compute` on the same
+    /// pool from inside a worker would deadlock here. The pooled kernels
+    /// partition rows instead of re-entering the pool (see
+    /// `docs/develop/PARALLEL_MATMUL_SAFETY.md`), so keep it that way -- a
+    /// nested dispatch now blocks forever instead of interleaving.
+    fn dispatch_guard(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.dispatch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     fn compute_dispatch<F: Fn(usize, usize)>(&self, f: F) {
         if self.n_threads <= 1 {
             #[cfg(all(test, feature = "vulkan"))]
@@ -306,7 +340,7 @@ impl ComputePool {
             return;
         }
 
-        let _dispatch = self.dispatch.lock().expect("ComputePool dispatch panicked");
+        let _dispatch = self.dispatch_guard();
         let boxed = Box::new(f);
         let data_ptr = Box::into_raw(boxed) as usize;
 
@@ -329,6 +363,10 @@ impl ComputePool {
         self.inner
             .gpu_matmul_disabled
             .store(gpu_matmul_disabled(), Ordering::Relaxed);
+        #[cfg(all(test, feature = "vulkan"))]
+        self.inner
+            .gpu_requested
+            .store(crate::ops::gpu_requested(), Ordering::Relaxed);
         std::sync::atomic::fence(Ordering::SeqCst);
 
         // Publish: epoch increment signals workers to start
@@ -375,7 +413,7 @@ impl ComputePool {
             return;
         }
 
-        let _dispatch = self.dispatch.lock().expect("ComputePool dispatch panicked");
+        let _dispatch = self.dispatch_guard();
         wait_while(|| self.inner.n_complete.load(Ordering::Acquire) < self.n_threads as i32);
         std::sync::atomic::fence(Ordering::SeqCst);
 
@@ -383,12 +421,19 @@ impl ComputePool {
 
         let barrier = Arc::new(std::sync::Barrier::new(self.n_threads));
         let mut handles = Vec::with_capacity(self.n_threads - 1);
+        #[cfg(all(test, feature = "vulkan"))]
+        let gpu_requested = crate::ops::gpu_requested();
         for tid in 1..self.n_threads {
             let barrier = barrier.clone();
             let inner = self.inner.clone();
             let f = f.clone();
             let handle = std::thread::spawn(move || {
                 barrier.wait();
+                #[cfg(all(test, feature = "vulkan"))]
+                {
+                    crate::ops::float::mark_compute_pool_worker();
+                    crate::ops::float::set_thread_gpu_requested(gpu_requested);
+                }
                 let mut chunk_id = inner.chunk_counter.fetch_add(1, Ordering::Relaxed);
                 loop {
                     if chunk_id >= n_chunks {
@@ -461,6 +506,8 @@ impl Drop for ComputePool {
 }
 
 fn worker_loop(tid: usize, n_threads: usize, inner: &Inner) {
+    #[cfg(all(test, feature = "vulkan"))]
+    crate::ops::float::mark_compute_pool_worker();
     let mut my_epoch: u32 = 0;
     loop {
         // An idle worker must not hold a core. The chunked path spawns
@@ -534,6 +581,10 @@ fn worker_loop(tid: usize, n_threads: usize, inner: &Inner) {
             }
             #[cfg(feature = "vulkan")]
             let _gpu_matmul_scope = GpuMatmulScope::set(gpu_matmul_disabled);
+            #[cfg(all(test, feature = "vulkan"))]
+            crate::ops::float::set_thread_gpu_requested(
+                inner.gpu_requested.load(Ordering::Acquire),
+            );
             let f: CallFn = unsafe { std::mem::transmute(call_fn) };
             unsafe {
                 f(tid, n_threads, call_data);
@@ -549,6 +600,30 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    /// A device run calls the pool about once per token -- every ~100 ms --
+    /// so an idle worker has to park well inside that window or it yields for
+    /// the whole generation. With `PARK_AFTER` back at 250 ms this fails, and
+    /// the same Vulkan run cost about 1.5 s of extra system time.
+    #[test]
+    fn idle_workers_park_within_a_device_dispatch_interval() {
+        let pool = ComputePool::new(4);
+        // One dispatch, so every worker has seen an epoch and entered the
+        // idle loop.
+        pool.compute(|_, _| {});
+        // The parked count dips while a parked worker wakes on `PARK_TIMEOUT`
+        // and re-parks, so poll instead of sampling once.
+        let deadline = std::time::Instant::now() + Duration::from_millis(200);
+        while pool.inner.parked.load(Ordering::Relaxed) != 3 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the workers have not parked 200 ms after going idle \
+                 (PARK_AFTER = {} ms)",
+                PARK_AFTER.as_millis()
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
 
     #[test]
     fn single_thread_pool_drops_without_spinning() {

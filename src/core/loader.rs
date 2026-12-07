@@ -1080,6 +1080,12 @@ pub(crate) fn read_i32_array<S: TensorSource + ?Sized>(
 /// `Arc<dyn TensorSource>` for their full lifetime, so the bytes can
 /// never be unmapped underneath the weight slice.
 ///
+/// F32 is the one format with an ownership escape hatch: when
+/// [`TensorSource::borrowed_static_f32_weights`] is false (the default),
+/// the tensor is decoded into an owned buffer and the returned weight may
+/// outlive `source`. Every other format always borrows, so the contract
+/// above applies to them unconditionally.
+///
 /// Panics if the tensor is missing — this indicates a malformed GGUF,
 /// not a recoverable runtime condition.
 pub fn load_static_weight(
@@ -1095,16 +1101,43 @@ pub fn load_static_weight(
         .tensor_info(name)
         .unwrap_or_else(|| panic!("tensor info {name} not found"));
     let ggml_type = info.ggml_type;
-    // SAFETY: see function-level docstring. The caller (a model struct
-    // holding an Arc to the TensorSource) guarantees the source outl
+    if ggml_type == GGMLType::F32 {
+        if source.borrowed_static_f32_weights() {
+            // SAFETY: the source opts into keeping this payload alive for the
+            // weight's lifetime (`borrowed_static_f32_weights`).
+            let bytes_static: &'static [u8] = unsafe { std::mem::transmute(bytes) };
+            // The bytes-only kernel borrows the payload and reads it as
+            // `f32`, so the source has to keep it 4-byte aligned.
+            if bytes_static.as_ptr() as usize % 4 != 0 {
+                panic!("invalid F32 matrix {name}: tensor data is not 4-byte aligned");
+            }
+            return Weight::from_f32_bytes(bytes_static, rows, cols)
+                .unwrap_or_else(|| panic!("invalid F32 matrix {name}: {rows}x{cols}"));
+        }
+        // The source does not promise to outlive the weight, so extending the
+        // slice lifetime would be unsound. Decode into owned storage; the
+        // bytes-only kernel borrows its payload and would otherwise read freed
+        // memory once the source is dropped.
+        let expected = rows
+            .checked_mul(cols)
+            .and_then(|elements| elements.checked_mul(4));
+        if expected != Some(bytes.len()) {
+            panic!("invalid F32 matrix {name}: {rows}x{cols}");
+        }
+        let data: Vec<f32> = bytes
+            .chunks_exact(4)
+            .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+            .collect();
+        return Weight::from_quantized(QuantizedTensor::F32 {
+            data,
+            n_in: rows,
+            n_out: cols,
+        });
+    }
+    // SAFETY: see the function-level docstring. The caller (a model struct
+    // holding an Arc to the TensorSource) guarantees the source outlives
+    // every returned weight.
     let bytes_static: &'static [u8] = unsafe { std::mem::transmute(bytes) };
-    if ggml_type == GGMLType::F32 && bytes_static.as_ptr() as usize % 4 != 0 {
-        panic!("invalid F32 matrix {name}: tensor data is not 4-byte aligned");
-    }
-    if ggml_type == GGMLType::F32 && source.borrowed_static_f32_weights() {
-        return Weight::from_f32_bytes(bytes_static, rows, cols)
-            .unwrap_or_else(|| panic!("invalid F32 matrix {name}: {rows}x{cols}"));
-    }
     Weight::from_quantized(QuantizedTensor::from_bytes(
         bytes_static,
         ggml_type,
@@ -1211,6 +1244,38 @@ mod tests {
         );
         drop(source);
         assert_eq!(owned.matmul(&[1.0, 2.0, 3.0]), [14.0, 32.0]);
+    }
+
+    /// The owned path validates the payload length before decoding, matching
+    /// `Weight::from_f32_bytes` on the borrow path.
+    #[test]
+    #[should_panic(expected = "invalid F32 matrix weight: 3x2")]
+    fn static_f32_weight_rejects_a_payload_that_does_not_match_the_shape() {
+        struct ShortSource {
+            info: TensorInfo,
+            values: Vec<f32>,
+        }
+        impl TensorSource for ShortSource {
+            fn metadata(&self, _: &str) -> Option<&MetaValue> {
+                None
+            }
+            fn tensor_info(&self, _: &str) -> Option<&TensorInfo> {
+                Some(&self.info)
+            }
+            fn tensor_slice(&self, _: &str) -> Option<&[u8]> {
+                Some(bytemuck::cast_slice(&self.values))
+            }
+        }
+        let source = ShortSource {
+            info: TensorInfo {
+                name: "weight".into(),
+                dims: vec![3, 2],
+                ggml_type: GGMLType::F32,
+                offset: 0,
+            },
+            values: vec![1.0; 5],
+        };
+        let _ = load_static_weight(&source, "weight", 3, 2);
     }
     use crate::core::tensor::{GGMLType, MetaValueType, TensorInfo, TensorSource};
 

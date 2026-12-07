@@ -56,6 +56,10 @@ jobs:
       - run: 'cargo test --locked --lib models::qwen3::tests::'
       - run: 'cargo test --locked --lib models::qwen3::vision::tests::'
       - run: 'cargo test --locked --lib core::tensor::tests::'
+      # The F32 static-weight loader must copy when the source does not opt
+      # into 'static borrowing; this test is the regression guard for that
+      # ownership contract (it also checks the zero-copy opt-in path).
+      - run: 'cargo test --locked --lib core::loader::tests::'
       - run: 'cargo test --locked --lib models::qwen35::bonsai::'
       # The loader unification's differential test: the shared loader has to
       # agree with the per-model loaders it replaced, tensor by tensor. The
