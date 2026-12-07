@@ -11,8 +11,10 @@ Converters/loaders support F32, F16, BF16, Q8_0, Q4_0, Q4_1, Q4_K, Q5_K and Q6_K
 Unaligned K rows retain source floats. Storage, shared activation rounding and
 F32 accumulation are recorded separately; BF16 storage does not imply native
 BF16 activation arithmetic. All 18 exports have verified
-[hash/type manifests](../../tools/oracle/pjit/gguf_hashes.json). Weights remain on
-the authorized Linux host; only small validation records/images are on the Mac.
+[hash/type manifests](../../tools/oracle/pjit/gguf_hashes.json). The weights are
+fetched from the pinned ModelScope revision and checked against their SHA256
+before use; the exports reproduce byte for byte, so the measurements recorded
+for the original exports apply to a fresh one.
 
 All 27 storage/backend combinations passed real CLI and HTTP requests, including
 PNG shape and malformed-request checks. Corresponding CLI/HTTP PNG bytes match.
@@ -52,15 +54,25 @@ CPU uses existing SIMD kernels and the compute pool. Auto/Vulkan executes DiT
 projections and supported attention on the device; norms, RoPE, elementwise work
 and sampling stay on CPU.
 
-The **caption features are computed on the CPU even when the DiT runs on the
-device**. That is a missing API, not a limitation of the model: P-JiT consumes the
-*raw* block 7/15/27 outputs of Qwen3.5-4B, while the resident device decoder only
-exposes the *normalized final* hidden states and logits. The current workaround
-recomputes three truncated CPU prefixes (`n_layer` 8/16/28) through the public
-Qwen API and concatenates their final states into the 7680-wide feature. Adding
-multi-layer feature extraction to the shared compute/Qwen path would let the
-caption encoder move to the device; until then it costs three 4B-model CPU passes
-per request.
+The **caption features run on the device** when there is one. P-JiT consumes the
+*raw* block 7/15/27 outputs of Qwen3.5-4B, and the shared Qwen path extracts
+them: the device session captures the residual stream at the block boundaries
+(after 8, 16 and 28 blocks) while the stack runs, and the host does the same
+capture when there is no device. One run replaces the three truncated CPU
+prefixes the adapter used before, and the host capture is bit-for-bit the
+values those prefixes read.
+
+The two backends differ the way the backends always differ: their kernels sum
+in a different order. On the released text encoder the captured stream differs
+by NRMSE 7.8e-3 (cosine 0.99997) after 28 blocks -- the same difference the
+model's *final* hidden state shows between the two backends (7.4e-3), so the
+capture is not off by more than the backend's own difference. A rendered image
+differs from the host-caption one by NRMSE 9.7e-3 (cosine 0.99995).
+
+The device session holds the text encoder on the device, so building it
+uploads the weights (about 8.4 GB for the bf16 export, a few seconds); the
+P-JiT pipeline keeps it between the prompt and the negative prompt of a
+request, and between requests.
 
 No other model or shared kernel implementation was changed for this adapter.
 

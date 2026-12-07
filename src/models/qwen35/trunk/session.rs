@@ -1603,9 +1603,9 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
         for (slot, &layer) in layers.iter().enumerate() {
             capture_at[layer] = Some(slot);
         }
-        self.scratch.dspark_capture_at = capture_at;
-        self.scratch.dspark_active = true;
-        self.scratch.dspark_hidden = vec![0.0f32; layers.len() * max_rows * n_embd];
+        self.scratch.layer_capture_at = capture_at;
+        self.scratch.layer_capture_active = true;
+        self.scratch.layer_capture_hidden = vec![0.0f32; layers.len() * max_rows * n_embd];
         Ok(())
     }
 
@@ -1633,7 +1633,7 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
             let cfg = &self.model.trunk().config;
             let n_extract = self
                 .scratch
-                .dspark_capture_at
+                .layer_capture_at
                 .iter()
                 .filter(|slot| slot.is_some())
                 .count();
@@ -1650,13 +1650,13 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
             for slot in 0..n_extract {
                 let src = slot * rows * n_embd + row * n_embd;
                 let dst = row * n_embd_enc + slot * n_embd;
-                if src + n_embd > self.scratch.dspark_hidden.len() {
+                if src + n_embd > self.scratch.layer_capture_hidden.len() {
                     return Err(
                         "the DSpark capture buffer is smaller than the forward chunk".into(),
                     );
                 }
                 fused[dst..dst + n_embd]
-                    .copy_from_slice(&self.scratch.dspark_hidden[src..src + n_embd]);
+                    .copy_from_slice(&self.scratch.layer_capture_hidden[src..src + n_embd]);
             }
         }
         dflash.inject_target_features(&fused, positions, &self.pool)
@@ -1718,7 +1718,7 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
                 drafted: 0,
             });
         }
-        if !self.scratch.dspark_active {
+        if !self.scratch.layer_capture_active {
             return Err(
                 "the DSpark capture is not configured: prefill_with_dspark must run first".into(),
             );
