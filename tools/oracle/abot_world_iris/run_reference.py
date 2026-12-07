@@ -17,11 +17,17 @@ from safetensors.torch import load_file
 COMMIT = "bb5303ebf3b4a85c80ce471a66072f4a7ff41ba9"
 WIDTH, HEIGHT, REFERENCE = 64, 32, 32
 PROMPT = "A calm walk in an old town.  雨后的街道 &amp; lanterns."
-LOCALS = ("The camera moves forward.", "镜头慢慢向左转。")
-KEYS = ("W", "IJ")
+LOCALS = (
+    "The camera moves forward.", "镜头慢慢向左转。",
+    "Rain starts to fall.", "雨越下越大。",
+    "A lantern lights up.", "灯笼亮了。",
+    "The street empties.", "街道空了。",
+    "A quiet ending.",
+)
+KEYS = ("W", "IJ", "A", "S", "D", "K", "L", "WA", "WS")
 
 
-def create_inputs(directory):
+def create_inputs(directory, blocks=2):
     directory.mkdir(parents=True, exist_ok=True)
     y, x = np.indices((HEIGHT, WIDTH))
     frame = np.stack(((19 * x + 3 * y) % 256, (3 * x + 13 * y) % 256, (x + 9 * y) % 256), axis=-1)
@@ -31,13 +37,16 @@ def create_inputs(directory):
     Image.fromarray(ref.astype(np.uint8)).save(directory / "head.png")
     rng = torch.Generator(device="cpu").manual_seed(42)
     shape = (1, 3, 48, HEIGHT // 16, WIDTH // 16)
-    noise = torch.stack([torch.randn(shape, generator=rng) for _ in range(8)]).reshape(2, 4, *shape)
+    steps = 4
+    samples = blocks * steps
+    noise = torch.stack([torch.randn(shape, generator=rng) for _ in range(samples)]).reshape(blocks, steps, *shape)
     noise.numpy().astype("<f4").tofile(directory / "noise.f32")
     request = dict(prompt=PROMPT, first_frame=str(directory / "first.png"), keys=KEYS[0],
                    references={"head": str(directory / "head.png")}, local_prompt=LOCALS[0],
-                   width=WIDTH, height=HEIGHT, blocks=2, fps=16, seed=42,
+                   width=WIDTH, height=HEIGHT, blocks=blocks, fps=16, seed=42,
                    reference_size=REFERENCE,
-                   changes=[dict(block=1, keys=KEYS[1], local_prompt=LOCALS[1])])
+                   changes=[dict(block=b, keys=KEYS[b], local_prompt=LOCALS[b])
+                            for b in range(1, blocks)])
     (directory / "request.json").write_text(json.dumps(request, ensure_ascii=False))
     return noise
 
@@ -66,7 +75,7 @@ class Trace:
                 stream.write(json.dumps(row) + "\n")
 
 
-def official_text(root, device, dtype, trace):
+def official_text(root, device, dtype, trace, blocks=2):
     from abot_world.iris.wan.modules.t5 import umt5_xxl
     from abot_world.iris.wan.modules.tokenizers import HuggingfaceTokenizer
 
@@ -86,7 +95,8 @@ def official_text(root, device, dtype, trace):
         return torch.nn.functional.pad(hidden, (0, 0, 0, budget - nonpad))
 
     global_row = row(PROMPT, 384, "iris.global_ids")
-    return [torch.cat((global_row, row(p, 128, "iris.local_ids")), dim=1) for p in LOCALS]
+    return [torch.cat((global_row, row(p, 128, "iris.local_ids")), dim=1)
+            for p in LOCALS[:blocks]]
 
 
 def official_images(root, inputs, device, dtype, trace):
@@ -198,12 +208,12 @@ def run(args):
     device = torch.device(args.device)
     dtype = torch.bfloat16 if args.native_bf16 else torch.float32
     trace = Trace(args.output)
-    noise = create_inputs(args.inputs).to(device=device, dtype=dtype)
+    noise = create_inputs(args.inputs, args.blocks).to(device=device, dtype=dtype)
     torch.set_num_threads(4)
     if device.type == "cuda":
         torch.cuda.synchronize(device)
     started = time.perf_counter()
-    texts = official_text(args.weights, device, dtype, trace)
+    texts = official_text(args.weights, device, dtype, trace, args.blocks)
     first, refs = official_images(args.weights, args.inputs, device, dtype, trace)
     generator = official_generator(args.weights, device, dtype, args.gguf, args.match_f16_inputs)
     pipeline = CausalInferencePipeline.__new__(CausalInferencePipeline)
@@ -268,7 +278,8 @@ def run(args):
             trace("iris.rgb", frame)
         return pixels.shape[1]
 
-    for block, keys in enumerate(KEYS):
+    for block in range(args.blocks):
+        keys = KEYS[block]
         transition = 0
         record_action, record_text = [True], [True]
 
@@ -318,6 +329,9 @@ def main():
     parser.add_argument("--match-f16-inputs", action="store_true",
                         help="round inputs to F16-stored DiT projections before F32 computation")
     parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--blocks", type=int, default=2, choices=range(1, len(KEYS) + 1),
+                        help="rollout length; the 21-latent attention window only "
+                             "evicts from block 6 on")
     args = parser.parse_args()
     if args.match_f16_inputs and (args.gguf is None or args.native_bf16):
         parser.error("--match-f16-inputs requires --gguf with F32 computation")

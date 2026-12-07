@@ -49,6 +49,19 @@ Token IDs and tensor dimensions are compared exactly. Floating-point tensors,
 packed weight paths and decoded pixels use the thresholds in `compare.py`.
 The RGB comparison uses decoder output before MP4 encoding.
 
+Two blocks never reach the 21-latent attention window, so `--blocks 9` extends
+the same fixture to nine blocks (28 latents). The window evicts from block 6 on,
+and the extra checkpoints cover the eviction path. The runtime records one
+checkpoint per control-state change while the reference records one per block,
+so `compare.py` derives the structural counts from the rollout length and
+compares the checkpoints both sides share.
+
+```sh
+python tools/oracle/abot_world_iris/run_reference.py --oracle "$ORACLE" \
+  --weights "$IRIS_RELEASE" --inputs "$PWD/target/iris9-inputs" \
+  --output "$PWD/target/iris9-reference" --blocks 9
+```
+
 Repeat with `--decoder fantasy` and `--mmproj models/iris-fantasy.gguf` for
 FantasyDecoder. Its official first chunk emits 9 frames. The second emits 12
 and the final flush emits 4. `smoke_http.py` uses the same fixture to check real

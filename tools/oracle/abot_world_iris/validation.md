@@ -348,6 +348,78 @@ CPU reference. The wall times include model loading on the shared host.
 - Iris emits images from a diffusion state with no token-candidate scoring
   semantics, so JEV is inapplicable.
 
+## Independent reproduction on a second host
+
+A review reproduced the fixture from the released weights instead of trusting
+the receipt above. The host was an aarch64 machine with an NVIDIA GB10
+(driver 580.173.02) and PyTorch 2.15 on CPU, so it shares neither the
+architecture nor the GPU of the original run.
+
+The upstream oracle was rebuilt because `github.com` did not answer the git
+protocol: the 85 upstream files were fetched over `raw.githubusercontent.com`
+and the API, then written into a local object store with `git hash-object -w`
+so the checkout carries the real pinned commit `bb5303eb`. `git diff --stat
+HEAD` against that commit is empty, so the oracle is the pinned tree and not
+a hand-made copy. The released weights were fetched from ModelScope revision
+`b6476ea7` and matched the converter digests.
+
+| Case | Backend | Decoder | Checks | Max relative RMSE | Min cosine |
+| --- | --- | --- | ---: | ---: | ---: |
+| BF16 weights, shared noise | CPU | TAEW2.2 | 86/86 | 7.47e-5 | 0.9999999972 |
+| BF16 weights, shared noise | strict Vulkan | TAEW2.2 | 86/86 | 8.14e-5 | 0.9999999967 |
+| BF16 weights, shared noise | strict Vulkan, 9 blocks | TAEW2.2 | 366/366 | 1.35e-4 | 0.9999999909 |
+| BF16 weights, shared noise | CPU | FantasyDecoder | 86/86 | 7.47e-5 | 0.9999999972 |
+| Q8_0 weights, independent GGUF decode | CPU | TAEW2.2 | 86/86 | 4.64e-5 | 0.9999999989 |
+| BF16 weights, runtime RNG | CPU | TAEW2.2 | 86/86 | 7.47e-5 | 0.9999999972 |
+
+The two-block fixture never reaches the 21-latent attention window, so the
+reproduction added a nine-block fixture (28 latents, eviction from block 6)
+and compared all 366 checkpoints. The runtime RNG row drops `--noise`, which
+reproduces the reference noise bit for bit and therefore shows that the
+runtime generator matches the PyTorch generator.
+
+The CLI and the HTTP route produced byte-identical MP4 files for the same
+request (`c33f662fe6aa3a3981e02946ab493984`). The HTTP route returned 25
+indexed SSE frames followed by a `done` event, and the server refused
+`--video-request` with an explicit message. `cargo fmt --check` passed and
+`cargo test --locked --lib` failed the same eight tests as the base branch.
+
+### A device result that is wrong now and then
+
+The strict Vulkan path failed two of eight runs on the first try. The failing
+runs diverged from one checkpoint on and never recovered, and the first
+divergence was the text tower, not the diffusion model. `RMI_GPU_CPU_CHECK=1`
+shows the device handing a projection back with the numbers of an earlier
+call, which is the failure [TODO-044](../../../docs/develop/TODO.md#todo-044)
+records for other models. The Iris path had no repair of its own: the shared
+host-driven group projection has no per-projection check, and the umT5 text
+tower used the plain projection path.
+
+The reproduction now cross-checks every device projection against the CPU
+kernel, retries a group that disagrees, and recomputes a group that stays
+wrong on the CPU. The check is the one the shared `Linear::forward_verified`
+already uses, so a healthy projection stays within its summation-order
+difference of about 1e-6 and the repair only fires on a result the CPU would
+not produce. The text tower takes the same route through the encoder's own
+switch. Twenty-four consecutive strict Vulkan runs passed 86/86 after the
+repair, against two failures in eight before it.
+
+The check costs about 65 % of the strict Vulkan wall time on the 64 × 32
+fixture (about 100 s to about 165 s per run), because it samples up to 65,536
+elements of every projection. The CPU path is unaffected: the check only runs
+after a device result, and the CPU run measured 25.0 s before the repair and
+28.7 s after it.
+
+One more device-side hazard showed up on this host: the loader does not always
+enumerate the NVIDIA device first, and when it does not, the only candidate
+is the software rasterizer, which the policy refuses. The refusal message
+names the software device, so a run that fails this way is an environment
+problem rather than a model problem.
+
+Not covered by this reproduction: the F16, F32, Q4_0, Q4_1, Q4_K, Q5_K and
+Q6_K DiT storages, the 1280 × 704 default canvas, and a long interactive
+session. The Auto backend was not exercised.
+
 ## Boundaries
 
 The fixed input validates short rollout numerical parity, request handling,
@@ -355,4 +427,8 @@ and transport on the test host. The 1280 × 704 default and a long-running
 interactive session have separate performance and memory behavior. The Vulkan
 path uses the shared host-driven projection and offload interfaces. Conditioning
 and cache management remain host-driven, with convolution and attention
-placement following the shared operators' capability checks.
+placement following the shared operators' capability checks. The window
+eviction path is covered by the nine-block fixture of the second host, but
+only for the 64 × 32 canvas; the seven untested DiT storages, the default
+canvas and the Auto backend still carry their own performance and memory
+behavior.

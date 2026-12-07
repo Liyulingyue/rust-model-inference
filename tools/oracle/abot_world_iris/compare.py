@@ -13,12 +13,28 @@ GATES = {
     "packed": (0.030, 0.9980, 0.025),
     "native-bf16": (0.100, 0.9950, 0.040),
 }
-REQUIRED = {
-    "iris.global_ids": 1, "iris.local_ids": 2, "iris.first_frame": 1,
-    "iris.text": 2, "iris.dit.text": 2, "iris.action": 2,
-    "iris.dit.layer.0": 11, "iris.dit.layer.14": 11, "iris.dit.layer.29": 11,
-    "iris.step.input": 8, "iris.step.flow": 8, "iris.block": 2, "iris.rgb": 25,
+
+# Checkpoints whose count follows from the rollout length. A run that lost a
+# checkpoint must fail instead of comparing a shorter prefix, so these counts
+# stay exact.
+STRUCTURAL = {
+    "iris.global_ids": lambda blocks: 1,
+    "iris.first_frame": lambda blocks: 1,
+    "iris.dit.layer.0": lambda blocks: 5 * blocks + 1,
+    "iris.dit.layer.14": lambda blocks: 5 * blocks + 1,
+    "iris.dit.layer.29": lambda blocks: 5 * blocks + 1,
+    "iris.step.input": lambda blocks: 4 * blocks,
+    "iris.step.flow": lambda blocks: 4 * blocks,
+    "iris.block": lambda blocks: blocks,
+    "iris.rgb": lambda blocks: 1 + 12 * blocks,
 }
+
+# Checkpoints whose count depends on how many control states a request uses.
+# The reference records one per block while the runtime records one per state
+# change, so the two sides only have to agree on the checkpoints they share.
+STATEFUL = ("iris.local_ids", "iris.text", "iris.dit.text", "iris.action")
+
+TRACKED = tuple(STRUCTURAL) + STATEFUL
 
 
 def load(path):
@@ -27,21 +43,56 @@ def load(path):
     for line in path.read_text().splitlines():
         record = json.loads(line)
         name = record["name"]
-        if name not in REQUIRED:
+        if name not in TRACKED:
             continue
         at = (name, counts[name])
         counts[name] += 1
         rows[at] = record
-    if counts != REQUIRED:
-        raise ValueError(f"{path}: incomplete or extra checkpoints: {dict(counts)}")
-    return rows
+    return rows, counts
 
 
-def compare(reference, actual, gate):
+def rollout_blocks(counts, path):
+    blocks = counts["iris.block"]
+    if blocks == 0:
+        raise ValueError(f"{path}: no iris.block checkpoint, the rollout did not run")
+    return blocks
+
+
+def check_counts(reference, actual, path):
+    """Return the stateful checkpoints that only one side recorded."""
+    skipped = {}
+    for name in STATEFUL:
+        expected, found = reference[name], actual[name]
+        if expected == 0 or found == 0:
+            raise ValueError(f"{path}: missing {name} checkpoint")
+        if expected != found:
+            skipped[name] = {"reference": expected, "actual": found}
+    return skipped
+
+
+def compare(reference_path, actual_path, gate):
     limit, cosine_limit, rgb_limit = GATES[gate]
-    reference, actual = load(reference), load(actual)
+    reference, reference_counts = load(reference_path)
+    actual, actual_counts = load(actual_path)
+    blocks = rollout_blocks(reference_counts, reference_path)
+    if rollout_blocks(actual_counts, actual_path) != blocks:
+        raise ValueError(
+            f"{actual_path}: rollout length differs from the reference "
+            f"({actual_counts['iris.block']} vs {blocks} blocks)"
+        )
+    for name, expected in STRUCTURAL.items():
+        wanted = expected(blocks)
+        if reference_counts[name] != wanted or actual_counts[name] != wanted:
+            raise ValueError(
+                f"incomplete checkpoint {name}: {reference_counts[name]}/{actual_counts[name]}, "
+                f"expected {wanted} for {blocks} blocks"
+            )
+    skipped = check_counts(reference_counts, actual_counts, actual_path)
+
     results = []
     for key, expected in reference.items():
+        if key not in actual:
+            continue
         row = actual[key]
         result = dict(name=key[0], occurrence=key[1])
         if "token_ids" in expected:
@@ -66,8 +117,8 @@ def compare(reference, actual, gate):
                            "max_abs": float(np.abs(diff).max()), "rmse": float(rmse),
                            "relative_rmse": rel_rmse, "cosine": cosine})
         results.append(result)
-    return {"gate": gate, "passed": sum(r["pass"] for r in results),
-            "total": len(results), "results": results}
+    return {"gate": gate, "blocks": blocks, "passed": sum(r["pass"] for r in results),
+            "total": len(results), "skipped_stateful": skipped, "results": results}
 
 
 def main():

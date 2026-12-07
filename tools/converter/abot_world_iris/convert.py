@@ -98,7 +98,26 @@ def checked_chunks(name, expected, outputs):
         yield raw
 
 
-def convert(root, output, component, fmt, decoder="tae"):
+def component_tensors(state, prefix):
+    """Yield the (GGUF name, tensor) pairs one component checkpoint contributes.
+
+    The TAE bundle keeps only the decoder weights, the Wan VAE names its skip
+    projection `.shortcut.` while the shared loader expects
+    `.residual.shortcut.`, and the Fantasy bundle stores its weights below a
+    `model` entry.
+    """
+    if prefix == "iris.fantasy.":
+        state = state["model"]
+    for name, tensor in sorted(state.items()):
+        if prefix == "iris.tae." and not name.startswith("decoder."):
+            continue
+        if prefix == "dreamx.video_vae.":
+            name = name.replace(".shortcut.", ".residual.shortcut.")
+        yield prefix + name, tensor
+
+
+def write_atomically(output, write):
+    """Publish a GGUF through a temporary file, so a failed export leaves nothing."""
     if output.exists():
         raise FileExistsError(output)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -106,6 +125,14 @@ def convert(root, output, component, fmt, decoder="tae"):
     os.close(fd)
     temp = Path(temp)
     try:
+        write(temp)
+        output.hardlink_to(temp)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def convert(root, output, component, fmt, decoder="tae"):
+    def write(temp):
         writer = GgufWriter(temp)
         writer.add_meta("general.architecture", ARCH if component == "dit" else ARCH + "_components")
         writer.add_meta("general.name", "ABot-World 0.5 Iris")
@@ -140,18 +167,10 @@ def convert(root, output, component, fmt, decoder="tae"):
                 decoder_file,
             ):
                 state = torch.load(verified(root, filename), map_location="cpu", mmap=True, weights_only=True)
-                if prefix == "iris.fantasy.":
-                    state = state["model"]
-                for name, tensor in sorted(state.items()):
-                    if prefix == "iris.tae." and not name.startswith("decoder."):
-                        continue
-                    if prefix == "dreamx.video_vae.":
-                        name = name.replace(".shortcut.", ".residual.shortcut.")
-                    add_tensor(writer, prefix + name, tensor)
+                for name, tensor in component_tensors(state, prefix):
+                    add_tensor(writer, name, tensor)
             writer.write()
-        output.hardlink_to(temp)
-    finally:
-        temp.unlink(missing_ok=True)
+    write_atomically(output, write)
     print(json.dumps({"path": str(output), "bytes": output.stat().st_size, "sha256": sha256(output)}),
           flush=True)
 
