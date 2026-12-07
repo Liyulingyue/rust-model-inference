@@ -1182,9 +1182,7 @@ fn tiny_dense_layered_model(n_layer: usize) -> Qwen35Model<'static> {
     let layers = (0..n_layer)
         .map(|index| {
             let scale = 1.0 - 0.25 * index as f32;
-            let mk_weight = |n_out| {
-                f32_test_weight(vec![scale; n_embd * n_out], n_embd, n_out)
-            };
+            let mk_weight = |n_out| f32_test_weight(vec![scale; n_embd * n_out], n_embd, n_out);
             Qwen35LayerWeights {
                 attn_norm: vec![1.0; n_embd],
                 attn_post_norm: vec![1.0; n_embd],
@@ -1238,7 +1236,9 @@ fn truncated_residual(
     let n_embd = model.config.n_embd;
     let mut scratch = Qwen35Scratchpad::new(&model.config, token_ids.len());
     let mut kv = KvCache::new_f32(blocks, model.config.n_ctx, model.config.n_embd_gqa());
-    scratch.x.copy_from_slice(&model.embed_tokens(token_ids).unwrap());
+    scratch
+        .x
+        .copy_from_slice(&model.embed_tokens(token_ids).unwrap());
     let positions: Vec<[usize; 4]> = (0..token_ids.len()).map(|i| [i; 4]).collect();
     model
         .forward(token_ids.len(), &mut kv, &mut scratch, pool, &positions)
@@ -1277,9 +1277,7 @@ fn multi_layer_capture_rejects_a_request_it_cannot_answer() {
     let tokens = [1u32, 2];
     let mut model = tiny_dense_layered_model(3);
     let mut extractor = FeatureExtractor::new();
-    assert!(extractor
-        .extract(&mut model, &[], &[1], 16, &pool)
-        .is_err());
+    assert!(extractor.extract(&mut model, &[], &[1], 16, &pool).is_err());
     assert!(extractor
         .extract(&mut model, &tokens, &[], 16, &pool)
         .is_err());

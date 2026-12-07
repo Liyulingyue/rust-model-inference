@@ -188,10 +188,7 @@ impl FeatureExtractor {
                 let at = slot * tokens * n_embd;
                 captured[at..at + tokens * n_embd].to_vec()
             };
-            features.push(LayerFeature {
-                blocks,
-                values,
-            });
+            features.push(LayerFeature { blocks, values });
         }
         Ok(features)
     }
@@ -217,7 +214,8 @@ impl FeatureExtractor {
                 DEVICE_CHUNK_ROWS.min(capacity).max(1),
                 context,
             )
-            .map_err(|error| error.to_string())? {
+            .map_err(|error| error.to_string())?
+            {
                 Some(session) => Some(session),
                 None => {
                     return Err("the Qwen3.5 Vulkan session is not available on this device".into())
@@ -238,9 +236,8 @@ impl FeatureExtractor {
         while base < tokens {
             let rows = max_rows.min(tokens - base);
             let chunk = &embeddings[base * n_embd..(base + rows) * n_embd];
-            let positions: Vec<[usize; 4]> = (base..base + rows)
-                .map(|position| [position; 4])
-                .collect();
+            let positions: Vec<[usize; 4]> =
+                (base..base + rows).map(|position| [position; 4]).collect();
             session
                 .forward_chunk(chunk, base, &positions, rows)
                 .map_err(|error| error.to_string())?;

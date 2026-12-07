@@ -2,12 +2,10 @@
 mod dit;
 #[cfg(test)]
 mod tests;
-use crate::{
-    core::{
-        tensor::TensorSource,
-        thread_pool::ComputePool,
-        tokenizer::{BPETokenizer, EncodeOptions},
-    },
+use crate::core::{
+    tensor::TensorSource,
+    thread_pool::ComputePool,
+    tokenizer::{BPETokenizer, EncodeOptions},
 };
 pub use dit::PjitDit;
 use std::sync::{Arc, Mutex};

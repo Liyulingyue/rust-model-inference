@@ -315,8 +315,8 @@ fn pjit_released_caption_features_match_the_truncated_prefixes() {
     // The caption feature is the raw output of the blocks 7, 15 and 27. The
     // shared path captures the residual stream of one run; the three
     // truncated prefixes it replaced read the same values, block by block.
-    let prompt = std::env::var("RMI_PJIT_PROMPT")
-        .unwrap_or_else(|_| "A red cube on a white table.".into());
+    let prompt =
+        std::env::var("RMI_PJIT_PROMPT").unwrap_or_else(|_| "A red cube on a white table.".into());
     let captured = released_caption_features(&prompt);
 
     let text: Arc<dyn crate::core::tensor::TensorSource> = Arc::from(
@@ -337,7 +337,9 @@ fn pjit_released_caption_features_match_the_truncated_prefixes() {
         let mut scratch = crate::models::qwen35::Qwen35Scratchpad::new(&model.config, ids.len());
         let mut kv =
             crate::core::scratchpad::KvCache::new_f32(count, 256, model.config.n_embd_gqa());
-        scratch.x.copy_from_slice(&model.embed_tokens(&ids).unwrap());
+        scratch
+            .x
+            .copy_from_slice(&model.embed_tokens(&ids).unwrap());
         let positions: Vec<[usize; 4]> = (0..ids.len()).map(|i| [i; 4]).collect();
         let pool = crate::core::thread_pool::ComputePool::new(8);
         model
@@ -361,8 +363,8 @@ fn pjit_released_caption_features_match_the_truncated_prefixes() {
 #[test]
 #[ignore = "requires RMI_PJIT_GGUF, RMI_PJIT_TEXT and a Vulkan device"]
 fn pjit_released_caption_features_match_on_the_device() {
-    let prompt = std::env::var("RMI_PJIT_PROMPT")
-        .unwrap_or_else(|_| "A red cube on a white table.".into());
+    let prompt =
+        std::env::var("RMI_PJIT_PROMPT").unwrap_or_else(|_| "A red cube on a white table.".into());
     // The second prompt is the empty negative prompt of a request: the
     // device session runs it after the first one, so it covers the reset of
     // the cache between two runs.
