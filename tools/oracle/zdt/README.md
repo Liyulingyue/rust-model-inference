@@ -38,7 +38,12 @@ git -C target/zdt/llama.cpp checkout 11fe02151f79c41d0d4af7da708755d73b9c0da6
 
 `build.sh` applies `llama-trace.patch`, which adds the `zdt.projected` dump
 hook to llama.cpp's `nemotron_v2_vl` graph and the `result_output` hook to the
-text path. Set `RMI_ORACLE_SCALAR=1` for the scalar build.
+text path. Set `RMI_ORACLE_SCALAR=1` for the scalar build: it disables NEON,
+llamafile, FP contraction, ggml's own x86 ISA defaults
+(`GGML_SSE42/AVX/AVX2/FMA/F16C/AVX512*/AVX_VNNI/AMX`) and `-U__SSE2__`, so it
+is scalar on x86 and not only on ARM (`GGML_NATIVE=OFF` alone does not do that:
+it only drops `-march=native`, while ggml's own defaults stay on). It skips the
+mtmd tools, because the vendored miniaudio refuses to compile without SSE2.
 
 ## The vision projection
 

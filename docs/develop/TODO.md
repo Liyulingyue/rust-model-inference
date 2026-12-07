@@ -117,7 +117,9 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       收口前必须确认其他模型的既有 oracle 是否仍成立。
       清单、存在理由与收口方向见
       [GGML_PARITY_BOUNDARY.md](GGML_PARITY_BOUNDARY.md)。
-- [x] **复核 10 个同类 oracle 脚本的既有「逐位对齐」结论是否真的跑在标量路径上** —
+- [x] **复核 llama.cpp oracle 脚本的既有「逐位对齐」结论是否真的跑在标量路径上**
+      （原条目说「10 个同类脚本」，2026-12-08 全树复查后是 **~26 个构建 llama.cpp 的
+      oracle 脚本**，按 ISA 开关来源分四类，见下面 ⑤）** —
       `GGML_NATIVE=OFF` 只去掉 `-march=native`，**不改 ggml 自身的默认值** —— 得到的
       是一个「看起来能跑」的 SIMD oracle：同一 commit、同一模型、同一 prompt 下 99.3%
       的 checkpoint 逐位不同，token 级结论存活，近平局处翻转。共享脚本
@@ -177,6 +179,46 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       checkout 里）；`gemma4` / `nanbeige` / `qwen_image_2_1` 的结论连记录主机都没写，
       需要各自带模型重跑一次才算数。`tests/inference_parity.rs` 的两个 `#[ignore]`
       位比较测试同样要用**补开关之后**构建的 `RMI_LLAMA_ORACLE` 重跑。
+
+      **⑤ 全树复查（2026-12-08 续）—— 上面「10 个」的口径本来就不完整**。仓库里**编
+      llama.cpp 的 oracle 构建脚本有 ~26 个**，按「ISA 开关从哪来」分四类：
+
+      | 类别 | 脚本 | ISA 开关来源 | 结论类型 |
+      |---|---|---|---|
+      | 委托 `qwen35/build_qwen35_oracle.sh` | `ernie_image` / `gemma4`×2 / `holo4-27b` / `jina_bert_v2` / `longcat` / `mellum` / `nanbeige` / `qwen_drive` / `qwen_image_2_1` / `sage_a15` | **随 cmake 缓存继承**整组开关 ✓ | 位级 / 容差型 |
+      | 共享脚本 | `shared/build_llama_oracle.sh` | 自带全 ✓ | 位级 |
+      | 自带 `RMI_ORACLE_SCALAR` 开关 | `holo4` / `intern_decision` / `physbrain` / `pr169` / `zdt` | **只有 `-U__ARM_NEON`** ⇒ x86 上仍是 AVX2 oracle ❌ | 容差型（README 明写「not a claim of whole-model bitwise parity」） |
+      | 故意按主机 ISA 构建 | `iq_types` | 比的是同 ISA 的 kernel | 有意为之 |
+      | 独立 tarball、无标量模式 | `minicpmv` | 只有 `GGML_NATIVE=OFF` | 容差型 |
+
+      前两类不用改 —— **委托关系是关键**：`qwen35` 的脚本把 build 目录留在
+      `$work/build`，后续脚本复用同一个目录 ⇒ `-DGGML_AVX2=OFF` 这些**留在
+      CMakeCache 里**跟着走（`sage_a15` 就是这样合规的，它只覆盖了 `CMAKE_C_FLAGS`）。
+      第三类**已修**：这 5 个脚本的 `RMI_ORACLE_SCALAR=1` 现在补上
+      `GGML_SSE42/AVX/AVX2/FMA/F16C/AVX512*/AVX_VNNI/AMX=OFF` + `-U__SSE2__`
+      + 按 `$CC` 选的自动向量化开关 ⇒ **x86 上的「标量」是真的标量**（之前只对 ARM
+      成立，因为 `-U__ARM_NEON` 在 ARM 上把 NEON 路径编掉了）。
+
+      **实测（编两个二进制对拍）**（pin `11fe0215`，x86_64，gcc 13.3）：默认模式
+      （改动前的口径）的 `llama-eval-callback` 里 **19 415 处 ymm（AVX2）、1 135 处
+      FMA、1 428 处 `paddd`、1 361 处 `pshufd`、1 103 处 `addps`**；标量模式
+      （改完后）**全部为 0** —— 连 SSE/SSE2 的向量归约也没有了
+      （`ggml_vec_soft_max_f32` / `ggml_vec_cvar_f32` 的 SSE2 分支被编掉），
+      二进制可正常运行（`--help` 正常）。
+
+      **代价要说清楚**：`-U__SSE2__` 会让 **vendored miniaudio 编不过** ——
+      `MA_DR_MP3_ONLY_SIMD used, but SSE/NEON not enabled`：miniaudio 按**架构**
+      （`__x86_64__`）而不是按宏决定 MP3 的 SIMD 路径，宏被 undef 之后就变成
+      「用了 SIMD 路径却没有 SIMD」⇒ 报错。所以标量模式**只编 text path 的目标**
+      （`llama-eval-callback` / `llama-tokenize`），跳过 mtmd 工具；这 5 个脚本的标量
+      模式本来就是给 text path 用的，视觉部分用普通构建的 `llama-mtmd-debug`
+      （结论是容差型）。
+
+      **仍未做**：第三类那 5 个脚本的**记录结论**没有各自的模型/权重，本机无法复跑；
+      它们的结论本来就是容差型（AVX2 与标量的差是 ULP 级，不影响）—— 但「标量模式在
+      x86 上名不副实」这件事本身修好了。`minicpmv` 没有标量模式、结论是容差型 ⇒ 不改；
+      `iq_types` 是故意按主机 ISA 构建 ⇒ 不改。`tests/inference_parity.rs` 的两个
+      `#[ignore]` 位比较测试仍要用**补开关之后**构建的 `RMI_LLAMA_ORACLE` 重跑。
 - [ ] **Q8_K 激活量化器：两份实现要收敛成一份** — `quantize_row_q8_k_scalar_into`（标量）与
       `quantize_row_q8_k_ggml_into`（ggml 的带符号契约，ERNIE 在用）是同一契约的两份实现；
       契约差异已修（2026-10-15，守卫
