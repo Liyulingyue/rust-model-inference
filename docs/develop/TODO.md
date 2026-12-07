@@ -1169,8 +1169,11 @@ HTTP JSON 与其 trace 1024/1024 位一致、CLI 文本与其 trace 1024/1024 �
   rayon。下一批要把 pool 穿进 Omni audio encoder，再删掉这个函数里的 rayon。
 - 基准（debug，9 个等成本 chunk，4 线程）：ComputePool 0.90s vs 4 线程 rayon
   0.89s，差异在噪声内。真实 conv 的单 chunk 成本约 10s（debug），调度开销可忽略。
-- 本机没有 Qwen3-ASR 真实权重；合成 fixture 覆盖 chunk 顺序、投影逐位与形状。
-  真实权重 smoke 待补。
+- 2026-12-07 真实权重 smoke：下载 Qwen3-ASR-0.6B Q8_0（768MB）+ mmproj
+  （205MB），2 s 16 kHz PCM16 合成音调输入，`--compute cpu --threads 4`：
+  exit 0，39 audio tokens，`[enc-conv] 3xconv2d=14.647s project_f16=0.399s`，
+  `audio_encode=35.748s`。音调输入 0 个文本 token 属预期；合成 fixture 仍负责
+  逐位 parity。
 
 #### 5. Qwen3-TTS codec 卷积迁到 ComputePool — ✅ 已完成（2026-12-07）
 
