@@ -8611,10 +8611,6 @@ fn matmul_rows_push(
         GpuWeightFormat::MlxAffine8 => push[16] = 8,
         _ => {}
     }
-    if format == GpuWeightFormat::Q6_K {
-        // The portable CPU kernel uses modulo-eight integer streams and unfused adds.
-        push[14] = u32::from(!crate::ops::has_avx2_fma());
-    }
     // The formats with a per-block minimum (`m`) need the sum of the
     // quantized activations of every block, and the shaders read it from
     // this word.
@@ -8699,7 +8695,8 @@ fn matmul_rows_push(
     } else if format == GpuWeightFormat::BF16 && push[1] != 0 {
         max_output_rows.div_ceil(64 / push[1] as usize)
     } else if format == GpuWeightFormat::Q6_K {
-        max_output_rows.div_ceil(8)
+        // Four lanes per row mirror the NEON/AVX2 4-lane reduction order.
+        max_output_rows.div_ceil(16)
     } else if matches!(
         format,
         GpuWeightFormat::Q4_0
@@ -9869,13 +9866,13 @@ fn check_weight_matvec(
         let gpu_elapsed = gpu_t.elapsed().as_secs_f64();
         let tolerance = match format {
             GpuWeightFormat::F32 => 0.0,
-            // Q6_K used to be 0.0 because the NEON kernel reproduced the scalar
-            // reference bit-for-bit. The production NEON kernel now uses
-            // vdotq_s32 with a different integer grouping, which is
-            // mathematically equivalent but not bit-identical. k-quant formats
-            // carry ~1 % weight quantization noise, so 3e-3 (matching Q4_K/Q5_K)
-            // is the meaningful bound. The bit-exact path is still tested
-            // separately in neon_k::tests::q6k_neon_bits_match_scalar.
+            // Q6_K hosts whose CPU kernel runs the canonical i32-first order
+            // (x86 AVX2, aarch64 dotprod) are bit-exact against the GPU
+            // shader; matmul_iq asserts that on synthetic and real weights.
+            // The scalar-order CPU corners (aarch64 without dotprod, x86
+            // without AVX2) only match to rounding error, and k-quant
+            // formats carry ~1 % weight quantization noise, so 3e-3
+            // (matching Q4_K/Q5_K) is the meaningful bound there.
             GpuWeightFormat::Q6_K => 3e-3,
             GpuWeightFormat::Q4_K
             | GpuWeightFormat::Q5_K

@@ -38,8 +38,29 @@
 //! products are summed exactly in integers, and the result is multiplied by
 //! the block's scale and added to the running total -- with the minimum
 //! correction subtracted first, as its own separately rounded operation.**
+//!
+//! # The remaining K-quants
+//!
+//! TODO-081 extends the same contract to Q2_K, Q3_K and Q6_K, with one
+//! twist: **the canonical order of a format is whatever its production
+//! aarch64 CPU kernel does**, because that is the order the GPU shaders have
+//! to reproduce for `gpu == cpu` to hold bit for bit on every machine.
+//!
+//! * **Q2_K and Q3_K** have no NEON kernel: aarch64 runs the scalar
+//!   kernels, so those kernels' float order is the canonical order. Their
+//!   integer part is not a plain dot product either -- it is eight
+//!   separately-scaled sub-block sums that the scalar kernel rounds one by
+//!   one -- so there is nothing to factor into this module: the scalar
+//!   kernels *are* the reference, and the AVX2 kernels and the Vulkan
+//!   shaders transcribe them.
+//! * **Q6_K** is like Q4_K and Q5_K: its production aarch64 kernel
+//!   (`neon_k::vec_dot_q6k_q8k_neon`) sums each group's products in
+//!   integers and rounds once per super-block with one fused multiply-add
+//!   per lane. That order is written out below as
+//!   [`vec_dot_q6k_q8k_i32_first`], and the AVX2 kernel and the Vulkan
+//!   shader transcribe it.
 
-use crate::ops::quant::{BlockQ8K, BLOCK_Q4K_SIZE, BLOCK_Q5K_SIZE};
+use crate::ops::quant::{BlockQ8K, BLOCK_Q4K_SIZE, BLOCK_Q5K_SIZE, BLOCK_Q6K_SIZE};
 
 /// The eight scales and the eight minimums of a K-quant super-block.
 ///
@@ -93,7 +114,7 @@ fn minimum_sum(mins: &[u8; 8], block: &BlockQ8K) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{vec_dot_q4k_q8k_i32_first, vec_dot_q5k_q8k_i32_first};
+    use super::{vec_dot_q4k_q8k_i32_first, vec_dot_q5k_q8k_i32_first, vec_dot_q6k_q8k_i32_first};
     use crate::ops::quant::{quantize_row_q8_k, BlockQ8K};
 
     /// A deterministic pseudo-random byte stream.
@@ -288,6 +309,129 @@ mod tests {
             );
         }
     }
+
+    /// The Q6_K reference has to agree with the dotprod NEON kernel bit for
+    /// bit: the reference is that kernel written out, so this is the check
+    /// that the transcription is faithful. It can only run on aarch64.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn q6k_reference_matches_the_neon_kernel() {
+        for seed in 1..6u64 {
+            let weights = pseudo_random_f16(seed + 200, 210 * 4);
+            let input = activations(seed + 200, 256 * 4);
+            let q8k: Vec<BlockQ8K> = quantize_row_q8_k(&input);
+            let expected =
+                unsafe { crate::ops::quant::neon_k::vec_dot_q6k_q8k_neon(&weights, &q8k) };
+            let actual = vec_dot_q6k_q8k_i32_first(&weights, &q8k);
+            assert_eq!(
+                actual.to_bits(),
+                expected.to_bits(),
+                "the Q6_K reference differs from the NEON kernel (seed {seed}): \
+                 reference={actual:e} neon={expected:e}"
+            );
+        }
+    }
+
+    /// The Q6_K AVX2 kernel has to agree with the reference bit for bit as
+    /// well -- this is the x86 half of the contract, and the shader's
+    /// transcribed order keeps the GPU in the same bit-for-bit family.
+    ///
+    /// The test is skipped when the machine has no AVX2, because the kernel
+    /// is then not the one the dispatch would pick.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn q6k_avx2_matches_the_i32_first_order() {
+        if !crate::ops::has_avx2_fma() {
+            return;
+        }
+        for seed in 1..6u64 {
+            let weights = pseudo_random_f16(seed + 200, 210 * 4);
+            let input = activations(seed + 200, 256 * 4);
+            let q8k: Vec<BlockQ8K> = quantize_row_q8_k(&input);
+            let expected = vec_dot_q6k_q8k_i32_first(&weights, &q8k);
+            let actual = unsafe { crate::ops::quant::vec_dot_q6k_q8k_avx2_direct(&weights, &q8k) };
+            assert_eq!(
+                actual.to_bits(),
+                expected.to_bits(),
+                "the Q6_K AVX2 kernel differs from the shared order (seed {seed}): \
+                 avx2={actual:e} reference={expected:e}"
+            );
+        }
+    }
+
+    /// The shared Q6_K order has to be correct, not just self-consistent:
+    /// it has to agree with the scalar kernel -- the one that matches
+    /// llama.cpp -- to within the accumulation error. The scalar kernel
+    /// keeps eight F32 accumulators and adds plain (unfused) terms, so the
+    /// two agree to a few ULP, not exactly.
+    #[test]
+    fn q6k_shared_order_is_close_to_the_scalar_kernel() {
+        for seed in 1..6u64 {
+            let weights = pseudo_random_f16(seed + 200, 210 * 4);
+            let input = activations(seed + 200, 256 * 4);
+            let q8k: Vec<BlockQ8K> = quantize_row_q8_k(&input);
+            let expected = crate::ops::quant::vec_dot_q6k_q8k_scalar(&weights, &q8k);
+            let actual = vec_dot_q6k_q8k_i32_first(&weights, &q8k);
+            let relative = (actual - expected).abs() / expected.abs().max(1e-3);
+            assert!(
+                relative < 1e-3,
+                "the shared Q6_K order differs from the scalar kernel by {relative:e} \
+                 (seed {seed}): shared={actual:e} scalar={expected:e}"
+            );
+        }
+    }
+
+    /// The Q2_K canonical order is the scalar kernel's: aarch64 runs that
+    /// kernel, so the AVX2 one has to agree with it bit for bit for the
+    /// `gpu == cpu` check to hold on every machine. The scalar kernel
+    /// rounds eight separately-scaled sub-block sums one by one, so a
+    /// lane-regrouped AVX2 reduction -- which this kernel used to be --
+    /// drifts on the last bits.
+    ///
+    /// The test is skipped when the machine has no AVX2, because the kernel
+    /// is then not the one the dispatch would pick.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn q2k_avx2_matches_the_scalar_order() {
+        if !crate::ops::has_avx2_fma() {
+            return;
+        }
+        for seed in 1..6u64 {
+            let weights = pseudo_random_f16(seed + 300, 84 * 4);
+            let input = activations(seed + 300, 256 * 4);
+            let q8k: Vec<BlockQ8K> = quantize_row_q8_k(&input);
+            let expected = crate::ops::quant::vec_dot_q2k_q8k_scalar(&weights, &q8k);
+            let actual = unsafe { crate::ops::quant::vec_dot_q2k_q8k_avx2_direct(&weights, &q8k) };
+            assert_eq!(
+                actual.to_bits(),
+                expected.to_bits(),
+                "the Q2_K AVX2 kernel differs from the scalar order (seed {seed}): \
+                 avx2={actual:e} scalar={expected:e}"
+            );
+        }
+    }
+
+    /// The same for Q3_K: the canonical order is the scalar kernel's.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn q3k_avx2_matches_the_scalar_order() {
+        if !crate::ops::has_avx2_fma() {
+            return;
+        }
+        for seed in 1..6u64 {
+            let weights = pseudo_random_f16(seed + 400, 110 * 4);
+            let input = activations(seed + 400, 256 * 4);
+            let q8k: Vec<BlockQ8K> = quantize_row_q8_k(&input);
+            let expected = crate::ops::quant::vec_dot_q3k_q8k_scalar(&weights, &q8k);
+            let actual = unsafe { crate::ops::quant::vec_dot_q3k_q8k_avx2_direct(&weights, &q8k) };
+            assert_eq!(
+                actual.to_bits(),
+                expected.to_bits(),
+                "the Q3_K AVX2 kernel differs from the scalar order (seed {seed}): \
+                 avx2={actual:e} scalar={expected:e}"
+            );
+        }
+    }
 }
 /// The Q4_K dot product in the shared order.
 ///
@@ -422,4 +566,76 @@ pub(crate) fn vec_dot_q5k_q8k_i32_first(q5k_data: &[u8], q8k: &[BlockQ8K]) -> f3
     }
     // The pairwise tree `vaddvq_f32` performs over the four classes.
     correction + ((sums[0] + sums[1]) + (sums[2] + sums[3]))
+}
+
+/// The Q6_K dot product in the shared order.
+///
+/// This is `neon_k::vec_dot_q6k_q8k_neon` written out in plain Rust: the
+/// production aarch64 kernel, which the AVX2 kernel and the Vulkan shader
+/// have to match bit for bit.
+///
+/// Per super-block, each of the eight groups (two chunks of four) splits
+/// into two sixteen-element spans, and each span's products are summed into
+/// one of **four integer lanes** -- lane `l` collects the elements at
+/// positions `4l..4l+3` of every span, exactly like one `vdotq_s32` lane.
+/// The span's dot is scaled by its own scale byte (`8c + 2g + h`), all
+/// thirty-two span dots are added into the lanes exactly, and the four lanes
+/// are then converted to F32 and folded into four running accumulators with
+/// one fused multiply-add each. The final reduction is the pairwise tree
+/// `vaddvq_f32` performs.
+///
+/// The weight decode: element `128c + 32g + 16h + j` is the low (g < 2) or
+/// high (g >= 2) nibble of `ql[64c + 32*(g&1) + 16h + j]`, plus the pair
+/// bits `(qh[32c + 16h + j] >> 2g) & 3` shifted up by four, minus 32.
+pub(crate) fn vec_dot_q6k_q8k_i32_first(q6k_data: &[u8], q8k: &[BlockQ8K]) -> f32 {
+    let mut sums = [0.0f32; 4];
+    for (index, block) in q8k.iter().enumerate() {
+        let offset = index * BLOCK_Q6K_SIZE;
+        if offset + BLOCK_Q6K_SIZE > q6k_data.len() {
+            break;
+        }
+        let d = crate::ops::f16_to_f32(u16::from_le_bytes([
+            q6k_data[offset + 208],
+            q6k_data[offset + 209],
+        ])) * block.d;
+        let scales = &q6k_data[offset + 192..offset + 208];
+
+        let mut lanes = [0i32; 4];
+        for chunk in 0..2usize {
+            for group in 0..4usize {
+                let high_nibble = group >= 2;
+                let ql_offset = 32 * (group & 1);
+                for span in 0..2usize {
+                    let scale = i32::from(scales[chunk * 8 + group * 2 + span] as i8);
+                    let mut span_dot = [0i32; 4];
+                    for j in 0..16usize {
+                        let element = chunk * 128 + group * 32 + span * 16 + j;
+                        let ql_byte = q6k_data[offset + chunk * 64 + ql_offset + span * 16 + j];
+                        let nibble = if high_nibble {
+                            ql_byte >> 4
+                        } else {
+                            ql_byte & 0x0f
+                        };
+                        let qh_byte = q6k_data[offset + 128 + chunk * 32 + span * 16 + j];
+                        let pair = (qh_byte >> (2 * group)) & 0x03;
+                        let weight = i32::from(nibble | (pair << 4)) - 32;
+                        span_dot[j / 4] += weight * i32::from(block.qs[element]);
+                    }
+                    for (lane, dot) in span_dot.iter().enumerate() {
+                        lanes[lane] += scale * dot;
+                    }
+                }
+            }
+        }
+
+        // One fused multiply-add per lane per super-block, like
+        // `vfmaq_n_f32` in the NEON kernel: a separate multiply and add
+        // would round twice and drift.
+        for (lane, sum) in sums.iter_mut().enumerate() {
+            *sum = (lanes[lane] as f32).mul_add(d, *sum);
+        }
+    }
+
+    // The pairwise tree `vaddvq_f32` performs over the four lanes.
+    (sums[0] + sums[1]) + (sums[2] + sums[3])
 }
