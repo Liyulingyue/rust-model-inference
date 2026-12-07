@@ -643,12 +643,25 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       文档里保留差异说明（当前做法）；③ 向上游/GGUF 转换作者反馈。
       证据：[oracle 记录](../../tools/oracle/zdt/README.md)。
 
-- [ ] **F32 bytes-only 的 scalar/ggml 回退路径要 benchmark** — `f32_at` 现在逐元素走
+- [x] **F32 bytes-only 的 scalar/ggml 回退路径要 benchmark** — `f32_at` 现在逐元素走
       `f32::from_le_bytes`；LE 上编译器应把它降成 unaligned load，但本机没有做过
       microbenchmark。AVX2/AVX-512/NEON 路径的内层循环结构没变，只有标量 / ggml 回退
       多了一次按字节取值的读。任务：对 `forward_f32_rows` 的 scalar 与 ggml 路径做
       改动前后 microbenchmark；如果非 AVX2 主机或 BE 上明显变慢，再加
       `read_unaligned` / 对齐快路径。当前只记录，不阻塞。
+      **2026-12-08 量完，并按结论改了**：新增 microbench
+      （`ops::kernel::f32::microbench`，`cargo test --profile release-fast --lib
+      ops::kernel::f32::microbench -- --ignored --nocapture`），2048×2048 权重、
+      单行、release-fast。**结论是「明显变慢」**：逐字节读 5.065 ms（3.3 GB/s），
+      而同一份数据的 `&[f32]` 切片读只要 2.360 ms（7.1 GB/s）—— 编译器**没有**把
+      四次带边界检查的字节取指折回一次 32 位读取；端到端 scalar 路径 7.673 ms、
+      ggml 路径 7.971 ms，而切片参考只要 2.891 ms ⇒ **scalar / ggml 两条路径慢了
+      2.7–2.8 倍**（正是没有 AVX2 的主机与 oracle 对拍要用的那两条）。
+      **已改**：`f32_at` 改成用 `u32::from_le_bytes` 取字再 `f32::from_bits` 重解释
+      （与 `f32::from_le_bytes` **逐位同值**，只是少四次边界检查与四次字节取指）。
+      改后：逐字节读 2.093 ms（8.0 GB/s，已到切片的 90%）、scalar 2.759 ms（2.8×）、
+      ggml 1.954 ms（4.1×，比切片参考还快，因为它用 FMA）。**BE 上语义不变**
+      （`u32::from_le_bytes` 在 BE 上做字节交换）。
 - [ ] **`F32Kernel::new(Vec<f32>)` 的额外 bytes 拷贝与 `f32_slice` 二次解码** —
       内存构造路径现在先把 `Vec<f32>` 转成 LE `Vec<u8>`（瞬时 2×），如果这个 `Vec<u8>`
       不是 4 字节对齐，`f32_slice()` 还会再解码一份 `Vec<f32>`（稳态 2×）。当前调用方

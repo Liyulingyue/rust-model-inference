@@ -98,15 +98,22 @@ impl<'a> F32Kernel<'a> {
 /// (or an equivalent `f32::from_le_bytes`), so the byte order is explicit
 /// on both endiannesses and cannot be silently dropped by deleting a
 /// `cfg!` branch.
+///
+/// The word is assembled with `u32::from_le_bytes` and then reinterpreted,
+/// rather than by indexing the four bytes separately. The two are the same
+/// value bit for bit -- `f32::from_le_bytes` is exactly
+/// `f32::from_bits(u32::from_le_bytes(..))` -- but the separate indexing
+/// costs four bounds checks and four byte loads, and the compiler does not
+/// fold them back into one 32-bit load. On the host this was measured on,
+/// that made the byte-wise read 2.1x slower than reading an `&[f32]` slice
+/// (3.3 GB/s against 7.1 GB/s), and the scalar and ggml paths -- the ones
+/// that run without AVX2, and the ones the oracle compares against --
+/// 2.7x slower end to end (7.7 ms against 2.9 ms for a 2048x2048 weight).
 #[inline]
 pub(crate) fn f32_at(bytes: &[u8], index: usize) -> f32 {
     let offset = index * 4;
-    f32::from_le_bytes([
-        bytes[offset],
-        bytes[offset + 1],
-        bytes[offset + 2],
-        bytes[offset + 3],
-    ])
+    let word: [u8; 4] = bytes[offset..offset + 4].try_into().unwrap();
+    f32::from_bits(u32::from_le_bytes(word))
 }
 
 fn f32_slice_to_le_bytes(values: &[f32]) -> Vec<u8> {
@@ -471,6 +478,130 @@ pub fn matmul_f32_scalar_range(
     nth: usize,
 ) {
     scalar::row_dot_range(weight, output, n_in, n_out, ith, nth);
+}
+
+#[cfg(test)]
+mod microbench {
+    use super::f32_at;
+    use std::time::Instant;
+
+    /// The kernel microbenchmark harness: `cargo test --profile release-fast
+    /// --lib ops::kernel::f32::microbench -- --ignored --nocapture`.
+    ///
+    /// The F32 kernel reads its weights from bytes: `f32_at` goes through
+    /// `f32::from_le_bytes` element by element, where the code before the
+    /// bytes-only change read from an `&[f32]` slice. On little-endian the
+    /// compiler turns that byte-wise read into an unaligned load, but nobody
+    /// measured it -- and the scalar and ggml paths are the ones that run on a
+    /// host without AVX2, while on a big-endian host the byte order has to be
+    /// swapped anyway.
+    ///
+    /// So this measures the read on its own (bytes against the slice it
+    /// replaced) and the two forward paths end to end. If the numbers say the
+    /// byte-wise read costs nothing on this host, then the scalar and ggml
+    /// paths need no aligned fast path here.
+    const N_IN: usize = 2048;
+    const N_OUT: usize = 2048;
+
+    fn weights() -> (Vec<f32>, Vec<u8>) {
+        let values: Vec<f32> = (0..N_IN * N_OUT)
+            .map(|i| (((i * 17 + 11) % 101) as f32 - 50.0) * 0.0001)
+            .collect();
+        let bytes: Vec<u8> = values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        (values, bytes)
+    }
+
+    fn gbs(bytes: usize, seconds: f64) -> f64 {
+        bytes as f64 / seconds / 1e9
+    }
+
+    /// The weight read alone: bytes through `f32_at` against the `&[f32]`
+    /// slice it replaced.
+    #[test]
+    #[ignore = "microbenchmark"]
+    fn bench_weight_read_bytes_against_slice() {
+        let (values, bytes) = weights();
+        let mut best_bytes = f64::INFINITY;
+        let mut best_slice = f64::INFINITY;
+        for _ in 0..10 {
+            let start = Instant::now();
+            let mut sum = 0.0f32;
+            for index in 0..values.len() {
+                sum += f32_at(&bytes, index);
+            }
+            std::hint::black_box(sum);
+            best_bytes = best_bytes.min(start.elapsed().as_secs_f64());
+
+            let start = Instant::now();
+            let mut sum = 0.0f32;
+            for value in values.iter() {
+                sum += *value;
+            }
+            std::hint::black_box(sum);
+            best_slice = best_slice.min(start.elapsed().as_secs_f64());
+        }
+        let weight_bytes = bytes.len();
+        println!(
+            "PROBE read bytes: {:.3} ms ({:.1} GB/s)   slice: {:.3} ms ({:.1} GB/s)   ratio {:.2}x",
+            best_bytes * 1e3,
+            gbs(weight_bytes, best_bytes),
+            best_slice * 1e3,
+            gbs(weight_bytes, best_slice),
+            best_slice / best_bytes,
+        );
+    }
+
+    /// The two fallback paths end to end, against the same arithmetic over
+    /// the `&[f32]` slice the bytes-only change replaced.
+    #[test]
+    #[ignore = "microbenchmark"]
+    fn bench_forward_f32_rows_scalar_and_ggml() {
+        let (values, bytes) = weights();
+        let input: Vec<f32> = (0..N_IN)
+            .map(|i| (((i * 29 + 7) % 73) as f32 - 36.0) * 0.001)
+            .collect();
+        let mut output = vec![0.0f32; N_OUT];
+
+        let mut best_scalar = f64::INFINITY;
+        let mut best_ggml = f64::INFINITY;
+        let mut best_slice = f64::INFINITY;
+        for _ in 0..10 {
+            let start = Instant::now();
+            super::scalar::forward_f32_rows(&bytes, &input, &mut output, N_IN, N_OUT, 0, 1);
+            best_scalar = best_scalar.min(start.elapsed().as_secs_f64());
+
+            let start = Instant::now();
+            super::ggml::forward_f32_rows_ggml(&bytes, &input, &mut output, N_IN, 0, N_OUT);
+            best_ggml = best_ggml.min(start.elapsed().as_secs_f64());
+
+            // The shape before the bytes-only change: the same dot product
+            // over an `&[f32]` slice.
+            let start = Instant::now();
+            for (row, out) in output.iter_mut().enumerate() {
+                let row_off = row * N_IN;
+                let mut sum = 0.0f32;
+                for col in 0..N_IN {
+                    sum += values[row_off + col] * input[col];
+                }
+                *out = sum;
+            }
+            best_slice = best_slice.min(start.elapsed().as_secs_f64());
+        }
+        let weight_bytes = bytes.len();
+        println!(
+            "PROBE scalar: {:.3} ms ({:.1} GB/s)   ggml: {:.3} ms ({:.1} GB/s)   \
+             slice reference: {:.3} ms ({:.1} GB/s)",
+            best_scalar * 1e3,
+            gbs(weight_bytes, best_scalar),
+            best_ggml * 1e3,
+            gbs(weight_bytes, best_ggml),
+            best_slice * 1e3,
+            gbs(weight_bytes, best_slice),
+        );
+    }
 }
 
 #[cfg(test)]
