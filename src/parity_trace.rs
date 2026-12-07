@@ -21,7 +21,7 @@ pub(crate) struct TokenMajorTrace(bool);
 
 impl TokenMajorTrace {
     pub(crate) fn new(rows: usize) -> Self {
-        let enabled = std::env::var_os("RMI_PARITY_TRACE").is_some();
+        let enabled = trace_path_value().is_some();
         if enabled {
             ROW_TRACE.with(|trace| {
                 assert!(trace.borrow().is_none(), "nested token-major trace");
@@ -100,9 +100,20 @@ pub(crate) fn checkpoint_rows(
     Ok(None)
 }
 
-fn trace_path() -> io::Result<PathBuf> {
-    std::env::var_os("RMI_PARITY_TRACE")
+/// The trace path, if tracing is on.
+///
+/// An empty value counts as off. It used to count as on, and the trace files
+/// are named after this path, so an empty one put them in the working
+/// directory.
+fn trace_path_value() -> Option<PathBuf> {
+    std::env::var("RMI_PARITY_TRACE")
+        .ok()
+        .filter(|path| !path.is_empty())
         .map(PathBuf::from)
+}
+
+fn trace_path() -> io::Result<PathBuf> {
+    trace_path_value()
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "RMI_PARITY_TRACE is unset"))
 }
 
@@ -114,7 +125,7 @@ fn selected(name: &str) -> bool {
 }
 
 pub(crate) fn enabled(name: &str) -> bool {
-    std::env::var_os("RMI_PARITY_TRACE").is_some() && selected(name)
+    trace_path_value().is_some() && selected(name)
 }
 
 fn append(value: &serde_json::Value) -> io::Result<()> {
@@ -231,9 +242,9 @@ pub fn checkpoint_at(
 }
 
 fn report_message<T>(result: io::Result<T>) -> Option<String> {
-    result.err().and_then(|error| {
-        std::env::var_os("RMI_PARITY_TRACE").map(|_| format!("parity trace error: {error}"))
-    })
+    result
+        .err()
+        .and_then(|error| trace_path_value().map(|_| format!("parity trace error: {error}")))
 }
 
 pub fn report<T>(result: io::Result<T>) {

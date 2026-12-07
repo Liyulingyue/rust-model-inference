@@ -8,7 +8,7 @@
 //! 8-lane groups that straddle a 32-element Q8 block boundary stay
 //! correct.
 
-#![cfg(target_arch = "aarch64")]
+#![cfg(all(target_arch = "aarch64", target_endian = "little"))]
 
 use std::arch::aarch64::*;
 
@@ -17,7 +17,7 @@ const Q8_BLOCK: usize = 32;
 
 #[target_feature(enable = "neon")]
 pub unsafe fn matmul_f32_vs_q8_neon(
-    weight: &[f32],
+    weight: &[u8],
     input_q8: &[u8],
     input_scales: &[f32],
     output: &mut [f32],
@@ -56,8 +56,8 @@ pub unsafe fn matmul_f32_vs_q8_neon(
             let scale_lo = vdupq_n_f32(*s_ptr.add(block_lo));
             let scale_hi = vdupq_n_f32(*s_ptr.add(block_hi));
 
-            let w_lo = vld1q_f32(w_ptr.add(row_off + col));
-            let w_hi = vld1q_f32(w_ptr.add(row_off + col + 4));
+            let w_lo = vld1q_f32(w_ptr.add((row_off + col) * 4) as *const f32);
+            let w_hi = vld1q_f32(w_ptr.add((row_off + col + 4) * 4) as *const f32);
 
             // Q8 input: load 8 i8, sign-extend to s32 in two halves.
             let q8_bytes = vld1_s8(q_ptr.add(col) as *const i8);
@@ -74,7 +74,7 @@ pub unsafe fn matmul_f32_vs_q8_neon(
 
         let mut total = vaddvq_f32(vaddq_f32(acc0, acc1));
         while col < n_in {
-            let w_val = *w_ptr.add(row_off + col);
+            let w_val = *(w_ptr.add((row_off + col) * 4) as *const f32);
             let q_val = *q_ptr.add(col) as i8 as f32;
             let scale = *s_ptr.add(col / Q8_BLOCK);
             total += w_val * q_val * scale;
@@ -107,9 +107,10 @@ mod tests {
         let mut input_q8 = vec![0u8; n_in];
         let mut input_scales = vec![0.0f32; n_in.div_ceil(32)];
         crate::ops::quantize_q8_0_into(input, n_in, &mut input_q8, &mut input_scales);
+        let weight_bytes: Vec<u8> = weight.iter().flat_map(|v| v.to_le_bytes()).collect();
         unsafe {
             matmul_f32_vs_q8_neon(
-                weight,
+                &weight_bytes,
                 &input_q8,
                 &input_scales,
                 &mut neon_out,
@@ -120,7 +121,7 @@ mod tests {
             );
         }
         forward_q8_rows_scalar(
-            weight,
+            &weight_bytes,
             &input_q8,
             &input_scales,
             &mut scalar_out,

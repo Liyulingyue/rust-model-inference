@@ -2471,6 +2471,14 @@ fn gpu_failure_rechunks_the_remaining_prompt_with_bounded_scratch() {
 #[cfg(feature = "vulkan")]
 #[test]
 fn later_gpu_failure_recomputes_from_committed_cpu_shadow_and_stays_session_local() {
+    // With parity tracing on, the MoE trunk reduces on the host instead of
+    // the device (`moe.rs`'s `host_reduce`), so the GPU path no longer
+    // computes what the CPU path does and this comparison has nothing to
+    // say. The variable is process-global and another test in the same run
+    // sets it, so skip rather than fail on the suite's scheduling.
+    if std::env::var_os("RMI_PARITY_TRACE").is_some() {
+        return;
+    }
     let mut model = tiny_q8_session_model();
     let mut cpu_model = tiny_q8_session_model();
     let fallback_pool = Arc::new(ComputePool::new(2));

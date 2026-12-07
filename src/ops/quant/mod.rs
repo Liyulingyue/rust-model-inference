@@ -1464,9 +1464,10 @@ pub fn dequantize_row_iq2_s(block_bytes: &[u8], output: &mut [f32]) {
             for l in 0..4usize {
                 let dl = if l < 2 { db0 } else { db1 };
                 let qh_shift = 8 - 2 * l;
-                let grid_idx = (qs[l] as u32 | ((qh_byte as u32) << qh_shift) & 0x300) as usize;
+                let lane = ib32 * 4 + l;
+                let grid_idx = (qs[lane] as u32 | ((qh_byte as u32) << qh_shift) & 0x300) as usize;
                 let grid_bytes = grid[grid_idx].to_le_bytes();
-                let s = signs[l];
+                let s = signs[lane];
                 for j in 0..8usize {
                     let sign = if s & mask[j] != 0 { -1.0 } else { 1.0 };
                     output[out_base + l * 8 + j] = dl * (grid_bytes[j] as i8 as f32) * sign;
@@ -2315,11 +2316,16 @@ unsafe fn lanes_i32(v: std::arch::x86_64::__m256i) -> [i32; 8] {
 
 /// The sum of the four i32 lanes of `v`.
 ///
-/// The sum is exact, so the order does not matter. It is written out rather
-/// than done with a shuffle chain: a shuffle chain is faster, but the plain
-/// read is the form whose result the bit-for-bit test against the shared
-/// order pins down. The two forms differ in a few cycles of speed, not in
-/// the sum -- an integer sum has no rounding to lose.
+/// The sum is exact, so the order does not matter. The lanes are read back
+/// out of the register one by one, which reads as a memory round trip but is
+/// not one: the compiler emits a shuffle chain that stays in the vector
+/// registers (checked on rustc 1.75 and 1.100). Writing the chain out by
+/// hand was tried and changes nothing that matters -- the Q4_K kernel's
+/// machine code is the same under `release-fast`, and under `release`'s LTO
+/// settings the compiler already packs this form as tightly (TODO-083) -- so
+/// the plain read stays. It is the form whose result the bit-for-bit test
+/// against the shared order pins down, and it has no shuffle immediates to
+/// decode.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn hsum_epi32_128(v: std::arch::x86_64::__m128i) -> i32 {
@@ -2333,9 +2339,9 @@ unsafe fn hsum_epi32_128(v: std::arch::x86_64::__m128i) -> i32 {
 
 /// The sum of the eight i32 lanes of `v`.
 ///
-/// Like [`hsum_epi32_128`], this reads the lanes out of the register instead
-/// of shuffling them down: the sum is exact, so a shuffle chain would give
-/// the same bits and only save the memory round trip.
+/// Like [`hsum_epi32_128`], this reads the lanes out of the register rather
+/// than shuffling them down, for the same reason: the sum is exact, and the
+/// compiler emits the shuffle chain itself.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn hsum_epi32_256(v: std::arch::x86_64::__m256i) -> i32 {

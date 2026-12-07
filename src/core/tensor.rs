@@ -337,6 +337,11 @@ pub trait TensorSource: Send + Sync {
     fn tensor_info(&self, name: &str) -> Option<&TensorInfo>;
     fn tensor_slice(&self, name: &str) -> Option<&[u8]>;
 
+    /// Opt in only when every static-weight consumer retains this source for its whole lifetime.
+    fn borrowed_static_f32_weights(&self) -> bool {
+        false
+    }
+
     fn model_config(&self) -> Result<crate::core::traits::ModelConfig, String> {
         crate::core::loader::model_config_from_source(self)
     }
@@ -825,6 +830,17 @@ pub fn load_weight_any<'a, S: TensorSource + ?Sized>(
     // F32 keeps the borrowed bytes and the matrix shape. The block-quantized
     // formats keep their bytes too, but their tensor does not carry the
     // shape, so it is set below.
+    //
+    // `Kernel::f32_slice` exposes the borrowed bytes as `&[f32]` on LE, so an
+    // F32 tensor whose data starts on a non-4-byte boundary would either need
+    // a full copy or return `None` from that accessor. GGUF alignment is 32 by
+    // default, but a third-party file may not follow it: reject it here rather
+    // than silently copying a multi-GB weight.
+    if info.ggml_type == GGMLType::F32 && bytes.as_ptr() as usize % 4 != 0 {
+        return Err(format!(
+            "Invalid F32 matrix {name}: tensor data is not 4-byte aligned"
+        ));
+    }
     let mut weight =
         if info.ggml_type == GGMLType::F32 {
             crate::ops::kernel::Weight::from_f32_bytes(bytes, n_in, n_out)

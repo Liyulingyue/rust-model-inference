@@ -1,0 +1,69 @@
+{
+  "files": {
+    "connector/model-00001-of-00002.safetensors": {
+      "bytes": 4996670464,
+      "sha256": "61de36bbaeb01ea90e951e83c5e51d796212a853cbb3bc46bdda145e14580b15"
+    },
+    "connector/model-00002-of-00002.safetensors": {
+      "bytes": 1178224960,
+      "sha256": "00791834d06a42457fb6f2d54ce20157edee41091da4bdc830b63095be4cefcc"
+    },
+    "mllm/model-00001-of-00007.safetensors": {
+      "bytes": 4998661520,
+      "sha256": "7cf3d5e41fb13a949e86608409ca1189750aa707c1d15629be96230d676547fb"
+    },
+    "mllm/model-00002-of-00007.safetensors": {
+      "bytes": 4998900968,
+      "sha256": "5680a7125f2fe651477965aaa2b6915b86a1c7a29290c352de0aa3b3a024d8af"
+    },
+    "mllm/model-00003-of-00007.safetensors": {
+      "bytes": 4998900968,
+      "sha256": "98b2769083e814bdf1fdb70005ac3283319c13a8e0d0e0f9aceb610e3072550c"
+    },
+    "mllm/model-00004-of-00007.safetensors": {
+      "bytes": 4998902480,
+      "sha256": "aa782d99765ec843e1ea9760b6f0b274a66a36c761b7de9ee36a1e32485df19d"
+    },
+    "mllm/model-00005-of-00007.safetensors": {
+      "bytes": 4998903352,
+      "sha256": "92210b0acbca03b224498f8e1bad0fc17ed1898f38cfc5fead5247cb2bcdc3e3"
+    },
+    "mllm/model-00006-of-00007.safetensors": {
+      "bytes": 4998903352,
+      "sha256": "66c4092e8235aabbfc44ff230bce613f7e31a75f0b14fe7a6532e05889d5dd31"
+    },
+    "mllm/model-00007-of-00007.safetensors": {
+      "bytes": 4011054224,
+      "sha256": "139c1952cde5680460d02eb1a8ad8d96273f0472afff0460bb39cbbeb43b4692"
+    },
+    "mlp/model.safetensors": {
+      "bytes": 124837576,
+      "sha256": "7bb7e09c8f56cc568a22afb9e4dfebfdf1efca06586c7dfcb995588cc984ca44"
+    },
+    "transformer/diffusion_pytorch_model-00001-of-00005.safetensors": {
+      "bytes": 2990953408,
+      "sha256": "ed3d06ee23f3262cce711ab28474f1d89849c14092c71de26570fcab0f89dd61"
+    },
+    "transformer/diffusion_pytorch_model-00002-of-00005.safetensors": {
+      "bytes": 2924069536,
+      "sha256": "efb606d8e090a294a30b8ff6543619f47fef38e0651c415fc1d3ec9805e78739"
+    },
+    "transformer/diffusion_pytorch_model-00003-of-00005.safetensors": {
+      "bytes": 2973221624,
+      "sha256": "209c3e966b4277a8a2e10bb2d5da705b5a2d38acb0edefe94ccbcc3673f026fa"
+    },
+    "transformer/diffusion_pytorch_model-00004-of-00005.safetensors": {
+      "bytes": 2973221616,
+      "sha256": "f2119547bc314265cd1822ed85bcc1922de0187929c21c200f151f20313fc28c"
+    },
+    "transformer/diffusion_pytorch_model-00005-of-00005.safetensors": {
+      "bytes": 448391960,
+      "sha256": "73a34df0a36e328912c3c9450f06f94e96885bb6e5d335bfc1c52ba99ad65b7f"
+    },
+    "vae/diffusion_pytorch_model.safetensors": {
+      "bytes": 253817336,
+      "sha256": "06520463778e64dca1039c7447890065ee220bc408d15412182e5c3e06f304f1"
+    }
+  },
+  "revision": "7f495a3d6be7fc97f33b620ecfc9b7d93b7c3f7e"
+}

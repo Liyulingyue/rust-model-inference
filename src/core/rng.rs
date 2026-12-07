@@ -119,13 +119,13 @@ impl TorchMt19937 {
         radius * theta.cos()
     }
 
-    fn normal_fill_16(values: &mut [f32], sd_cpp: bool) {
+    fn normal_fill_16(values: &mut [f32], f32_angle: bool) {
         debug_assert_eq!(values.len(), 16);
         for index in 0..8 {
             let u1 = 1.0 - values[index];
             let u2 = values[index + 8];
             let radius = (-2.0 * u1.ln()).sqrt();
-            let theta = if sd_cpp {
+            let theta = if f32_angle {
                 (2.0 * std::f32::consts::PI) * u2
             } else {
                 (2.0 * std::f64::consts::PI * f64::from(u2)) as f32
@@ -140,12 +140,22 @@ impl TorchMt19937 {
         self.fill_normal_impl(output, false);
     }
 
+    pub(crate) fn fill_normal_torch_cpu(&mut self, output: &mut [f32]) {
+        // ATen's AVX2 kernel rounds 2*pi before multiplication.
+        #[cfg(target_arch = "x86_64")]
+        let f32_angle = std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma");
+        #[cfg(not(target_arch = "x86_64"))]
+        let f32_angle = false;
+        self.fill_normal_impl(output, f32_angle);
+    }
+
     /// stable-diffusion.cpp's CPU RNG rounds 2*pi to F32 before multiplication.
     pub(crate) fn fill_normal_sd_cpp(&mut self, output: &mut [f32]) {
         self.fill_normal_impl(output, true);
     }
 
-    fn fill_normal_impl(&mut self, output: &mut [f32], sd_cpp: bool) {
+    fn fill_normal_impl(&mut self, output: &mut [f32], f32_angle: bool) {
         if output.len() < 16 {
             for value in output {
                 *value = self.normal_double() as f32;
@@ -157,14 +167,14 @@ impl TorchMt19937 {
             *value = self.sample_uniform_f32();
         }
         for start in (0..output.len() - 15).step_by(16) {
-            Self::normal_fill_16(&mut output[start..start + 16], sd_cpp);
+            Self::normal_fill_16(&mut output[start..start + 16], f32_angle);
         }
         if output.len() % 16 != 0 {
             let tail = output.len() - 16;
             for value in &mut output[tail..] {
                 *value = self.sample_uniform_f32();
             }
-            Self::normal_fill_16(&mut output[tail..], sd_cpp);
+            Self::normal_fill_16(&mut output[tail..], f32_angle);
         }
     }
 }
@@ -216,13 +226,23 @@ mod tests {
     fn torch_mt19937_recomputes_the_final_sixteen_values() {
         let mut values = vec![0.0; 20];
         TorchMt19937::new(42).fill_normal(&mut values);
-        assert_eq!(
-            values
-                .iter()
-                .map(|value| value.to_bits())
-                .collect::<Vec<_>>(),
-            expected_seed_42_20_bits()
-        );
+        let expected = expected_seed_42_20_bits();
+        // The MT19937 stream itself is integer arithmetic and would have to
+        // match exactly, but the values here have been through the normal
+        // transform, which runs `ln`, `sqrt` and `sin_cos`: those last bits
+        // are the platform's libm, not ours. The pinned list came from
+        // aarch64; glibc on x86_64 lands 1-4 ulp away on about a fifth of
+        // them. Torch's own CPU transform differs across platforms for the
+        // same reason, so exactness here would pin the C library rather than
+        // the generator.
+        for (index, (value, bits)) in values.iter().zip(&expected).enumerate() {
+            let expected = f32::from_bits(*bits);
+            let relative = ((value - expected) / expected.abs().max(1e-30)).abs();
+            assert!(
+                relative < 1e-6,
+                "value {index}: {value} vs {expected} (relative {relative:e})"
+            );
+        }
     }
 
     #[test]

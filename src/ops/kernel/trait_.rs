@@ -17,6 +17,15 @@ pub trait Kernel: Send + Sync {
     /// Kernels without a separate reference contract retain their normal path.
     fn use_scalar_reference(&mut self) {}
 
+    /// Opt in to keeping F32 activations for F16 weights on the prepared path.
+    /// Kernels without an F16 contract retain their normal path.
+    fn use_f32_activation(&mut self) {}
+
+    /// Whether prepared F16 projections keep their input in F32.
+    fn keeps_f32_activation(&self) -> bool {
+        false
+    }
+
     /// Prepared BF16 kernels may also round activations before their wide dot.
     fn rounds_bf16_input(&self) -> bool {
         false
@@ -245,6 +254,18 @@ pub trait Kernel: Send + Sync {
                 1,
             );
         }
+    }
+
+    /// Whether [`embedding_lookup`] is implemented.
+    ///
+    /// `LinearMode::WeightOnly` and embedding lookups dequantize one row at a
+    /// time through that method. Loaders must ask this before selecting the
+    /// mode: the default implementation panics, and a model file that asks for
+    /// an unsupported format has to fail with an error instead.
+    ///
+    /// [`embedding_lookup`]: Kernel::embedding_lookup
+    fn supports_embedding_lookup(&self) -> bool {
+        false
     }
 
     fn embedding_lookup(&self, _token_id: u32, _n_embd: usize, _out: &mut [f32]) {

@@ -334,6 +334,7 @@ fn options(source: Arc<dyn TensorSource>, mmproj: Option<Arc<dyn TensorSource>>)
         pool: Arc::new(ComputePool::new(1)),
         tokenizer: tiny_tokenizer(TINY_VOCAB),
         mmproj,
+        audio_mmproj: None,
         mtp_draft: 0,
         // No MTP/NextN tensors in these GGUFs and no draft sidecar: the plain
         // decode is the only mode this model has.

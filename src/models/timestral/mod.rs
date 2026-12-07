@@ -520,7 +520,13 @@ impl<'a> TimestralModel<'a> {
                 .zip(input.par_chunks(n_in))
                 .for_each(|(out, inp)| {
                     crate::ops::kernel::f32::forward_f32_rows_dispatch(
-                        rows, inp, out, n_in, n_out, 0, 1,
+                        bytemuck::cast_slice(rows),
+                        inp,
+                        out,
+                        n_in,
+                        n_out,
+                        0,
+                        1,
                     );
                 });
             return;

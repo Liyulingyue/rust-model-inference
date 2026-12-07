@@ -208,22 +208,6 @@ pub(super) fn matches_auk(source: &dyn TensorSource) -> bool {
             .is_some()
 }
 
-/// Open the `--model` file when the invocation is an AuK one.
-///
-/// The AuK DiT ships with its own VAE GGUF, so `--vae` plus the architecture
-/// of the `--model` file identify the invocation. The opened source is
-/// returned so the backend does not have to open the file twice.
-pub(super) fn probe_invocation(options: &CliOptions) -> Option<Arc<dyn TensorSource>> {
-    if options.vae.is_none() {
-        return None;
-    }
-    let source = open_model_source(&options.model, ComponentRole::Llm).ok()?;
-    if !matches_auk(source.as_ref()) {
-        return None;
-    }
-    Some(Arc::from(source) as Arc<dyn TensorSource>)
-}
-
 /// Check the AuK specific server flags.
 ///
 /// The diff-model validators are skipped for AuK (they want `--out`), so the

@@ -929,7 +929,7 @@ impl DoryVulkanSession {
             let mut commands = TokenCommands::begin(self.context)?;
             for layer in 0..cfg.n_input_layers {
                 self.layer(&commands, cfg, layer, 0, pos, kv, rows)?;
-                commands = self.checkpoint(commands, layer, pos, rows)?;
+                self.checkpoint(&mut commands, layer, pos, rows)?;
             }
             self.copy_add(&commands, l.x, None, l.input_h, cfg.n_embd, rows)?;
             self.copy_add(&commands, l.x, None, l.state, cfg.n_embd, rows)?;
@@ -941,8 +941,8 @@ impl DoryVulkanSession {
                     if layer + 1 == cfg.n_input_layers + cfg.n_recurrent_layers {
                         self.norm(&commands, l.x, 1, cfg.n_embd, rows)?;
                     }
-                    commands = self.checkpoint(
-                        commands,
+                    self.checkpoint(
+                        &mut commands,
                         layer + loop_idx * cfg.n_recurrent_layers,
                         pos,
                         rows,
@@ -952,8 +952,8 @@ impl DoryVulkanSession {
             }
             for layer in cfg.n_input_layers + cfg.n_recurrent_layers..cfg.n_layer {
                 self.layer(&commands, cfg, layer, 0, pos, kv, rows)?;
-                commands = self.checkpoint(
-                    commands,
+                self.checkpoint(
+                    &mut commands,
                     layer + (cfg.n_loops - 1) * cfg.n_recurrent_layers,
                     pos,
                     rows,
@@ -1005,30 +1005,38 @@ impl DoryVulkanSession {
         Ok(logits)
     }
 
+    /// Bound the recording, and record a checkpoint when tracing.
+    ///
+    /// The read goes through the command buffer the caller is recording into:
+    /// the submission lock is not reentrant, so a read that began a second
+    /// command buffer would be a self-deadlock. The read submits what has
+    /// been recorded and reopens the buffer, so the caller keeps recording.
     fn checkpoint<'a>(
         &self,
-        commands: TokenCommands<'a>,
+        commands: &mut TokenCommands<'a>,
         layer: usize,
         position: usize,
         rows: usize,
-    ) -> Result<TokenCommands<'a>> {
+    ) -> Result<()> {
         // Bound recordings even without tracing; long command buffers can be truncated by drivers.
         let trace = Self::tracing_step("l_out", position + rows - 1);
         if trace || layer % 4 == 3 {
-            commands.submit_and_wait()?;
             if trace {
                 let width = self.layout.x.size / self.layout.rows / 4;
                 let mut values = vec![0.0; rows * width];
-                self.ops
-                    .read_f32_into(DoryLayout::row(self.layout.x, 0, values.len()), &mut values)?;
+                commands.read_f32_region(
+                    &self.ops,
+                    DoryLayout::row(self.layout.x, 0, values.len()),
+                    &mut values,
+                )?;
                 for (row, h) in values.chunks_exact(width).enumerate() {
                     crate::models::dory::trace("l_out", Some(layer), position + row, h);
                 }
+            } else {
+                commands.submit_and_reopen()?;
             }
-            TokenCommands::begin(self.context)
-        } else {
-            Ok(commands)
         }
+        Ok(())
     }
 
     fn tracing(name: &str) -> bool {

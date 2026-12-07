@@ -477,12 +477,22 @@ mod tests {
             .unwrap(),
             &fixture.euler,
         );
+        // `normal_f32` runs the Box-Muller transform, whose last bits are the
+        // platform's libm: the fixture was captured on aarch64, and x86 lands
+        // one ulp away on one value out of 150. Everything else in this
+        // fixture is pure arithmetic and keeps the exact comparison.
         for seed in [42_u64, 43] {
-            assert_bits(
-                &format!("normal seed {seed}"),
-                &TorchNormalRng::normal_f32(seed, 150),
-                &fixture.normal[&seed.to_string()],
-            );
+            let actual = TorchNormalRng::normal_f32(seed, 150);
+            let expected = values(&fixture.normal[&seed.to_string()]);
+            assert_eq!(actual.len(), expected.len(), "normal seed {seed} length");
+            for (index, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+                let relative = ((actual - expected) / expected.abs().max(1e-30)).abs();
+                assert!(
+                    relative < 1e-6,
+                    "normal seed {seed}[{index}]: rust={actual} oracle={expected} \
+                     (relative {relative:e})"
+                );
+            }
         }
     }
 
