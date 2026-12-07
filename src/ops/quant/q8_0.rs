@@ -348,4 +348,78 @@ mod tests {
             check(&q8, &scales, &expected_native);
         }
     }
+
+    /// The two rounding contracts are one quantum apart on the odd ties, and
+    /// that is deliberate: ggml's scalar reference rounds halves away from
+    /// zero (`roundf`) while its SIMD kernels round them to even
+    /// (`_MM_FROUND_TO_NEAREST_INT` / `vcvtnq_s32_f32`), and the repository
+    /// reproduces both sides rather than picking one.
+    ///
+    /// The consequence for the reader: `RMI_SCALAR=1` does **not** match the
+    /// default SIMD path bit for bit wherever an activation lands exactly on
+    /// a tie. The guard below pins that difference on one host, so the next
+    /// reader does not have to rediscover it — and so nobody "fixes" it by
+    /// unifying the rounding, which would break bit-equality with ggml's
+    /// SIMD kernels.
+    ///
+    /// The other existing guard (`q8_0_quantizers_match_platform_rounding_and_reciprocal`)
+    /// pins each path against a fixed expectation, but only ever exercises the
+    /// native path of the host it runs on. This one compares the two paths
+    /// side by side, which is the shape of the claim that actually needs
+    /// protecting.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn q8_0_scalar_and_simd_differ_by_one_quantum_on_the_odd_ties() {
+        if !crate::ops::has_avx2_fma() {
+            return;
+        }
+        // `amax = 127.0` makes the block scale exactly 1.0, so the quantized
+        // value is the input itself and the ties below are exact ties.
+        let mut input = [0.0f32; 32];
+        input[0] = 127.0;
+        input[1] = -0.5;
+        input[2] = 0.5;
+        input[3] = 1.5;
+        input[4] = -1.5;
+
+        let mut scalar_q8 = [0u8; 32];
+        let mut scalar_scales = [0.0f32; 1];
+        quantize_q8_0_into_scalar_range(
+            &input,
+            input.len(),
+            &mut scalar_q8,
+            &mut scalar_scales,
+            0,
+            1,
+        );
+
+        let mut simd_q8 = [0u8; 32];
+        let mut simd_scales = [0.0f32; 1];
+        unsafe { quantize_q8_0_into_avx2(&input, input.len(), &mut simd_q8, &mut simd_scales) };
+
+        assert_eq!(scalar_scales[0].to_bits(), 1.0f32.to_bits());
+        assert_eq!(simd_scales[0].to_bits(), 1.0f32.to_bits());
+
+        // ggml's scalar contract: halves go away from zero.
+        assert_eq!(scalar_q8[1] as i8, -1);
+        assert_eq!(scalar_q8[2] as i8, 1);
+        // ggml's SIMD contract: halves go to even.
+        assert_eq!(simd_q8[1] as i8, 0);
+        assert_eq!(simd_q8[2] as i8, 0);
+        // The even ties are the same on both sides.
+        assert_eq!(scalar_q8[3] as i8, 2);
+        assert_eq!(simd_q8[3] as i8, 2);
+        assert_eq!(scalar_q8[4] as i8, -2);
+        assert_eq!(simd_q8[4] as i8, -2);
+
+        // The difference is one quantum, and it is only at the odd ties.
+        for (lane, (scalar, simd)) in scalar_q8.iter().zip(simd_q8.iter()).enumerate().skip(1) {
+            let delta = (*scalar as i8 as i32 - *simd as i8 as i32).abs();
+            if lane == 1 || lane == 2 {
+                assert_eq!(delta, 1, "lane {lane}: scalar {scalar} simd {simd}");
+            } else {
+                assert_eq!(delta, 0, "lane {lane}: scalar {scalar} simd {simd}");
+            }
+        }
+    }
 }
