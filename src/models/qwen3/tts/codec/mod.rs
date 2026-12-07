@@ -14,7 +14,9 @@
 //!    Snake1d activation that produces the final waveform.
 
 use crate::core::tensor::TensorSource;
+use crate::core::thread_pool::ComputePool;
 use dac::DacState;
+use std::sync::Arc;
 use tfm::WaveformTransformerState;
 
 pub mod conv;
@@ -39,11 +41,11 @@ pub struct Code2WavDecoder {
 }
 
 impl Code2WavDecoder {
-    pub fn from_source(source: &dyn TensorSource) -> Result<Self, String> {
+    pub fn from_source(source: &dyn TensorSource, pool: Arc<ComputePool>) -> Result<Self, String> {
         Ok(Self {
             rvq: RvqDecoder::from_source(source)?,
             transformer: WaveformTransformer::from_source(source)?,
-            dac: DacDecoder::from_source(source)?,
+            dac: DacDecoder::from_source(source, pool)?,
         })
     }
 
@@ -141,7 +143,8 @@ mod tests {
     fn code2wav_matches_across_decode_window_boundaries() {
         let path = std::env::var("QWEN3_TTS_MMPROJ").unwrap();
         let source = open_model_source(Path::new(&path), ComponentRole::Mmproj).unwrap();
-        let decoder = Code2WavDecoder::from_source(source.as_ref()).unwrap();
+        let decoder =
+            Code2WavDecoder::from_source(source.as_ref(), Arc::new(ComputePool::new(1))).unwrap();
         let frames = vec![[0u32; 16]; 80];
         let whole = decoder.decode_with_chunk_size(&frames, 72).unwrap();
         let split = decoder.decode_with_chunk_size(&frames, 17).unwrap();

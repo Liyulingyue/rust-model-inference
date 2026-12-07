@@ -1172,12 +1172,28 @@ HTTP JSON 与其 trace 1024/1024 位一致、CLI 文本与其 trace 1024/1024 �
 - 本机没有 Qwen3-ASR 真实权重；合成 fixture 覆盖 chunk 顺序、投影逐位与形状。
   真实权重 smoke 待补。
 
+#### 5. Qwen3-TTS codec 卷积迁到 ComputePool — ✅ 已完成（2026-12-07）
+
+- `conv1d_causal` 与 `conv_transpose1d_causal` 的 `par_chunks_mut` 改成
+  `pool.compute` 行分区。`conv1d_causal` 现在必须传 `&ComputePool`；
+  `conv_transpose1d_causal` 用 `Option<&ComputePool>`——Qwen3-TTS 传
+  `Some(&self.pool)`，ArkTTS（`src/models/arktts/codec.rs`）仍传 `None`
+  保留 rayon，等它自己的批次。
+- `DacDecoder` 持有 `Arc<ComputePool>`，`Code2WavDecoder::from_source(source, pool)`
+  把 talker 的 pool 传进来；`app/tts`、`app/server`、`codec_test` 都已更新。
+- 新增 `causal_conv_is_bit_identical_across_pool_widths` 与
+  `causal_transpose_conv_is_bit_identical_across_pool_widths`（1 vs 4 线程逐位）。
+- `conv1d_causal_depthwise` 仍顺序执行（没有 rayon），未动。
+- 真实权重 smoke：codec 的 ignored 测试与 `tests/qwen3_tts_reference.rs` 需要
+  `QWEN3_TTS_MMPROJ`；ModelScope 的 Base-GGUF 仓库只有完整模型（Q8_0 1.85GB），
+  没有单独 mmproj，本机未下载；合成测试覆盖 whole-vs-split 与 pool 宽度。
+
 **仍开放的部分**：rayon 还服务 audio/diffusion，例如
-`src/models/qwen3/tts/codec/conv.rs`、`src/models/funasr/vad.rs`、
-`src/models/idol/*`、`src/models/breeze/*`，以及 Qwen2.5-Omni audio 的
-`project_f16`。这些路径没有一起迁，所以
+`src/models/funasr/vad.rs`、`src/models/idol/*`、`src/models/breeze/*`，
+以及 Qwen2.5-Omni audio 的 `project_f16`；ArkTTS 的 codec 仍通过
+`conv_transpose1d_causal(..., None)` 走 rayon 回退。这些路径没有一起迁，所以
 `rayon` 依赖暂时不能从 `Cargo.toml` 移除；本条从“vision/audio 两池”收窄为
-“audio/diffusion 两池”，vision 与 ASR mel encoder 部分关闭。
+“audio/diffusion 两池”，vision、ASR mel encoder 与 TTS codec 部分关闭。
 
 **与 GPU 测试隔离契约的关系（2026-12-06）**：测试构建的 GPU 请求是线程级的
 （`GPU_ENABLED_TLS`），只有测试线程和 ComputePool worker 会继承；rayon worker
@@ -1185,8 +1201,8 @@ HTTP JSON 与其 trace 1024/1024 位一致、CLI 文本与其 trace 1024/1024 �
 所以剩余 rayon 路径不只是“两池统一”问题，也是“GPU 后端选择可预测”的前置条件。
 优先级：① 与 GPU 分支共存的 CPU 回退（`idol/*`、`yue2/vae.rs`、`thx02/forward.rs`、
 `qwen_image_2_1/{dit,vae}.rs`、`longcat/dit.rs`、`timestral/*`、`arktts/*`）——
-保证 GPU 决策只发生在调用线程或 ComputePool；② 纯 CPU 批处理（TTS codec conv、
-FunASR VAD、Breeze）——按原计划迁（ASR mel encoder 已在第 4 节完成）。
+保证 GPU 决策只发生在调用线程或 ComputePool；② 纯 CPU 批处理（FunASR VAD、
+Breeze）——按原计划迁（ASR mel encoder 见第 4 节，TTS codec conv 见第 5 节）。
 
 注意：**这一条不修第 2 条**（vision 输出已证逐位相同）。
 
