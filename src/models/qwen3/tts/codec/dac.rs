@@ -111,12 +111,6 @@ pub struct DacState {
     post_conv: CausalConv1dState,
 }
 
-impl DacState {
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
 impl DacDecoder {
     pub fn from_source(source: &dyn TensorSource) -> Result<Self, String> {
         Self::from_source_dyn(source)
@@ -190,7 +184,7 @@ impl DacDecoder {
 
     /// Apply the 512 → 1024 causal pre-convolution to a T-first buffer.
     pub fn pre_conv(&self, input: &[f32], length: usize) -> Result<Vec<f32>, String> {
-        let mut state = DacState::new();
+        let mut state = DacState::default();
         self.pre_conv_window(input, length, &mut state)
     }
 
@@ -230,7 +224,7 @@ impl DacDecoder {
 
     /// Decode a T-first `[length, 1024]` waveform embedding into mono F32 PCM.
     pub fn decode(&self, input: &[f32], length: usize) -> Result<Vec<f32>, String> {
-        let mut state = DacState::new();
+        let mut state = DacState::default();
         self.decode_window(input, length, &mut state)
     }
 

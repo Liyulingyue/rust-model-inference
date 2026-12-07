@@ -507,7 +507,7 @@ pub fn run_cli(options: &CliOptions, threads: usize) -> Result<(), String> {
         &images,
         options.max_tokens.unwrap_or(2048),
         options.dump_logits,
-        &mut crate::ops::generation_runtime::CollectSink::new(),
+        &mut crate::ops::generation_runtime::CollectSink::default(),
     )?;
     if let Some(path) = options.out.as_ref() {
         crate::app::write_output_atomically(path, result.text.as_bytes(), options.overwrite)?;

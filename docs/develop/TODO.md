@@ -411,7 +411,7 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       需要在原硬件上重测——但按代码看，`PARK_AFTER` 之后的空闲 worker 不会再烧核。
 - [ ] **Q8_0 与 Q8_K 量化路径按需量化（消除冗余计算，保留两份 buffer）** — dispatch 按 layer 权重格式，省一次量化 pass
 - [ ] **Qwen3.5：借用权重与 FFN gate/up 输入量化复用的取舍** — 中期重构，不阻塞局部 FFN 优化
-- [ ] **删掉三个纯转发的无参 `new()`** — `CollectSink`（`src/ops/generation_runtime.rs:158`）、
+- [x] **删掉三个纯转发的无参 `new()`** — `CollectSink`（`src/ops/generation_runtime.rs:158`）、
       `DacState`（`src/models/qwen3/tts/codec/dac.rs:115`）、
       `Lfm2MoeSampler`（`src/ops/sampling.rs:376`）都是
       `pub fn new() -> Self { Self::default() }`，而类型本身 `#[derive(Default)]`。
@@ -428,6 +428,17 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       反向教训见 `docs/develop/OPTIMIZATION.md:215` 记的 `KvFormat::default() = F32`
       （与 CLI 实际想要的 F16 相反）：**`Default` 的零值不成立时才真该用 `new()`**
       或干脆不给 `Default`。
+      **2026-12-07 结案**：三个 `new()` 都删了，17 个调用点改成 `::default()`
+      （调用点比条目记的多：`CollectSink` 9 处 / `DacState` 3 处 /
+      `Lfm2MoeSampler` 5 处，跨 5 个文件加 1 个集成测试）。
+      **与条目的写法有一处偏差**：条目说「删 `new()` + 删 derive 里的 `Default`」，
+      但 `DacState` 与 `Lfm2MoeSampler` 的字段都是私有的
+      （`DacState` 8 个状态字段、`Lfm2MoeSampler` 两个），模块外**写不出**结构体
+      字面量 —— 删掉 derive 就等于把 `new()` 原样请回来。故保留 derive，
+      只删 `new()`：零值仍然只有一个名字（`::default()`），而 `new(args)` 这个位置
+      空着留给以后真需要参数的构造器。`CollectSink` 的 `text` 是公有字段，本可写成
+      `CollectSink { text: String::new() }`，但那比 `::default()` 更啰嗦，且与
+      `Default` 的语义重复，同样不做。
 
 ### K-quant multi-row tile（vec_dot_q4k_q8k_avx2 / vec_dot_q6k_q8k_avx2）
 

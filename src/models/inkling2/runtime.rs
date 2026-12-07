@@ -507,7 +507,7 @@ impl InklingTextRuntime {
         let _scope = self.options.compute.enter_legacy_scope();
         let mut session = Session::new(&self.model, self.options.kv_format, capacity)?;
         let mut logits = session.forward(&request.token_ids, &mut self.output)?;
-        let mut sampler = Lfm2MoeSampler::new();
+        let mut sampler = Lfm2MoeSampler::default();
         sampler.prime(&request.token_ids);
         let mut decoder = self.options.tokenizer.streaming_decoder(false);
         let mut scanner = Scanner::default();

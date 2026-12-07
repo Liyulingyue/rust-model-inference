@@ -605,7 +605,7 @@ pub(super) async fn handle(
                 state.model.as_ref(),
                 &request,
                 &audio,
-                &mut CollectSink::new(),
+                &mut CollectSink::default(),
                 output_audio,
                 None,
                 &|| cancelled.load(Ordering::Relaxed),
