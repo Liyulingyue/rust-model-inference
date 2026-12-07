@@ -208,8 +208,12 @@ impl Engine {
         };
         let tokenizer = metadata(components.as_ref(), "abot_world_iris.tokenizer_json")
             .ok_or("Missing Iris umT5 tokenizer")?;
-        let text =
+        let mut text =
             DreamXTextEncoder::load_wan_component(components.clone(), tokenizer, pool.clone())?;
+        // A device that hands back the numbers of an earlier call (TODO-044)
+        // makes the whole prompt wrong, and a wrong prompt poisons every
+        // rollout that follows. The repair costs nothing on the CPU.
+        text.enable_device_check();
         let vae = Wan22Vae::load(components.clone(), pool.clone())?;
         Ok(Self {
             source,

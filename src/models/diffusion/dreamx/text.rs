@@ -112,6 +112,22 @@ struct TextBlock {
     position: Vec<f32>,
 }
 
+/// Forward a projection, cross-checking a device result against the CPU
+/// kernel when the caller asked for it.
+fn project(
+    pool: &ComputePool,
+    linear: &Linear<'_>,
+    input: &[f32],
+    rows: usize,
+    verified: bool,
+) -> Result<Vec<f32>, String> {
+    if verified {
+        linear.forward_verified(pool, input, rows)
+    } else {
+        linear.forward(pool, input, rows)
+    }
+}
+
 impl TextBlock {
     fn load(
         source: &'static dyn TensorSource,
@@ -185,11 +201,12 @@ impl TextBlock {
         hidden: &mut [f32],
         tokens: usize,
         dimensions: TextDimensions,
+        verified: bool,
     ) -> Result<(), String> {
         let normed = rms_norm_rows(hidden, tokens, &self.norm1, TEXT_EPSILON)?;
-        let query = self.query.forward(pool, &normed, tokens)?;
-        let key = self.key.forward(pool, &normed, tokens)?;
-        let value = self.value.forward(pool, &normed, tokens)?;
+        let query = project(pool, &self.query, &normed, tokens, verified)?;
+        let key = project(pool, &self.key, &normed, tokens, verified)?;
+        let value = project(pool, &self.value, &normed, tokens, verified)?;
         let bias = relative_attention_bias(&self.position, tokens, dimensions)?;
         let attention = attention_online_with_bias(
             &query,
@@ -206,13 +223,13 @@ impl TextBlock {
                 scale: 1.0,
             },
         )?;
-        let projected = self.output.forward(pool, &attention, tokens)?;
+        let projected = project(pool, &self.output, &attention, tokens, verified)?;
         for (hidden, residual) in hidden.iter_mut().zip(projected) {
             *hidden += residual;
         }
 
         let normed = rms_norm_rows(hidden, tokens, &self.norm2, TEXT_EPSILON)?;
-        let mut gate = self.gate.forward(pool, &normed, tokens)?;
+        let mut gate = project(pool, &self.gate, &normed, tokens, verified)?;
         // UMT5's frozen config selects `gelu_new` (the tanh approximation).
         // Keep the strict parity path on the same scalar operation ordering as
         // the independent Oracle; the generic activation helper may dispatch to
@@ -222,11 +239,11 @@ impl TextBlock {
         } else {
             gelu_inplace(&mut gate);
         }
-        let up = self.up.forward(pool, &normed, tokens)?;
+        let up = project(pool, &self.up, &normed, tokens, verified)?;
         for (gate, up) in gate.iter_mut().zip(up) {
             *gate *= up;
         }
-        let projected = self.down.forward(pool, &gate, tokens)?;
+        let projected = project(pool, &self.down, &gate, tokens, verified)?;
         for (hidden, residual) in hidden.iter_mut().zip(projected) {
             *hidden += residual;
         }
@@ -257,6 +274,11 @@ pub struct DreamXTextEncoder {
     blocks: Vec<TextBlock>,
     norm: Vec<f32>,
     pool: Arc<ComputePool>,
+    /// Cross-check every device projection against the CPU kernel. A device
+    /// that intermittently returns the numbers of an earlier call (TODO-044)
+    /// poisons every prompt that follows, and the check costs nothing when
+    /// the projection runs on the CPU.
+    verified: bool,
 }
 
 impl DreamXTextEncoder {
@@ -388,7 +410,19 @@ impl DreamXTextEncoder {
             blocks,
             norm,
             pool,
+            verified: false,
         })
+    }
+
+    /// Ask the encoder to repair a device projection the CPU kernel does not
+    /// agree with.
+    ///
+    /// Some devices intermittently return the numbers of an earlier call
+    /// (TODO-044). A text tower that is wrong poisons every prompt that
+    /// follows it, and the repair costs nothing when the projection runs on
+    /// the CPU.
+    pub(in crate::models::diffusion) fn enable_device_check(&mut self) {
+        self.verified = true;
     }
 
     pub fn tokenize(&self, text: &str) -> Result<TokenizedText, String> {
@@ -442,7 +476,13 @@ impl DreamXTextEncoder {
             &hidden,
         )?;
         for (layer, block) in self.blocks.iter().enumerate() {
-            block.forward(&self.pool, &mut hidden, tokens.real_len, self.dimensions)?;
+            block.forward(
+                &self.pool,
+                &mut hidden,
+                tokens.real_len,
+                self.dimensions,
+                self.verified,
+            )?;
             trace_text_checkpoint(
                 &format!("astronex.text.blocks.{layer}.residual2"),
                 Some(layer),
@@ -507,6 +547,7 @@ impl DreamXTextEncoder {
             blocks: vec![block],
             norm: vec![1.0; dimensions.dim],
             pool: Arc::new(ComputePool::new(2)),
+            verified: false,
         })
     }
 }

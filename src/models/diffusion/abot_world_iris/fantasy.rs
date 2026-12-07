@@ -298,6 +298,14 @@ fn rope([height, width]: [usize; 2], times: std::ops::Range<isize>) -> Vec<[(f32
 }
 
 fn rotate(rows: &mut [f32], width: usize, rope: &[[(f32, f32); HEAD / 2]]) {
+    // A short frequency table would leave the trailing rows unrotated, so the
+    // mismatch has to fail instead of changing the result silently.
+    assert!(
+        rows.len() / width <= rope.len(),
+        "Iris Fantasy RoPE needs {} rows, the table has {}",
+        rows.len() / width,
+        rope.len()
+    );
     for (row, frequencies) in rows.chunks_exact_mut(width).zip(rope) {
         for head in row.chunks_exact_mut(HEAD) {
             for (xy, &(sin, cos)) in head.chunks_exact_mut(2).zip(frequencies) {

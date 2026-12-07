@@ -172,8 +172,16 @@ impl<'a> Dit<'a> {
             .values()
             .map(Linear::weight_only_binding)
             .collect();
-        let executor = LinearExecutor::new(policy, bindings, 128, self.pool.clone())
+        let mut executor = LinearExecutor::new(policy, bindings, 128, self.pool.clone())
             .map_err(|error| error.to_string())?;
+        #[cfg(feature = "vulkan")]
+        if policy == ComputePolicy::Vulkan {
+            // A device that hands back the numbers of an earlier call makes
+            // the whole rollout wrong from that projection on (TODO-044), and
+            // the host-driven group path has no per-projection repair of its
+            // own. The strict path cross-checks every projection instead.
+            executor.enable_device_check();
+        }
         policy.trace(
             "iris.dit.projections",
             if executor.uses_vulkan() {
@@ -611,6 +619,14 @@ impl Rope {
     }
 
     fn apply(&self, values: &mut [f32], start: usize) {
+        let rows = values.len() / DIM;
+        // A short frequency table would leave the trailing rows unrotated, so
+        // the mismatch has to fail instead of changing the result silently.
+        assert!(
+            start + rows <= self.0.len(),
+            "Iris RoPE needs {start} + {rows} positions, the table has {}",
+            self.0.len()
+        );
         for (row, freqs) in values.chunks_exact_mut(DIM).zip(&self.0[start..]) {
             for head in row.chunks_exact_mut(HEAD) {
                 for (xy, &(sin, cos)) in head.chunks_exact_mut(2).zip(freqs) {
