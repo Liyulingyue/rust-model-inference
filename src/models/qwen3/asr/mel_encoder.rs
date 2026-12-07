@@ -454,21 +454,19 @@ impl Qwen3AudioModel {
         let conv0 = &self.conv[0];
         let conv1 = &self.conv[1];
         let conv2 = &self.conv[2];
-        let conv_out = &self.conv_out;
         let window_values = &window.values;
 
-        // Per-chunk closure: runs 3 conv2d layers + flatten + project.
-        // Each chunk gets its own scratch buffers; chunks are fully
-        // independent so rayon can dispatch them across threads.
-        let process_chunk = |chunk_index: usize| -> Result<(Vec<f32>, Option<(f64, f64)>), String> {
+        // Per-chunk closure: runs 3 conv2d layers + flatten. Each chunk gets
+        // its own scratch buffers; chunks are fully independent, so the pool
+        // can dispatch them across workers. The projection is done once over
+        // all chunks after they are reassembled in order.
+        let process_chunk = |chunk_index: usize| -> Result<(Vec<f32>, Option<f64>), String> {
             let mut chunk = reserved_f32(
                 "Mel convolution chunk",
                 checked_product("Mel convolution chunk", MEL_BINS, CHUNK_FRAMES)?,
             )?;
             let mut stage_a = Vec::new();
             let mut stage_b = Vec::new();
-            let mut flattened = Vec::new();
-            let mut projected = Vec::new();
 
             let tcc0 = std::time::Instant::now();
             for mel in 0..MEL_BINS {
@@ -497,7 +495,11 @@ impl Qwen3AudioModel {
             let (height, width) =
                 conv2d_stride2_padding1(&stage_b, 480, height, width, conv2, &mut stage_a)?;
             apply_gelu(&mut stage_a)?;
-            let tcc1 = std::time::Instant::now();
+            let conv_seconds = if chunk_index == 0 {
+                Some(tcc0.elapsed().as_secs_f64())
+            } else {
+                None
+            };
             if (height, width) != (16, 13) {
                 return Err(format!(
                     "Invalid final convolution shape: [1,480,{height},{width}]"
@@ -512,34 +514,31 @@ impl Qwen3AudioModel {
                 &stage_a,
             ));
 
+            let mut flattened = Vec::new();
             flatten_conv_output(&stage_a, 480, height, width, &mut flattened)?;
-            conv_out.project_f16(&flattened, width, &mut projected, false)?;
-            let tcc2 = std::time::Instant::now();
-
-            // Only chunk 0 reports timing (matches original behaviour).
-            let timing = if chunk_index == 0 {
-                Some(((tcc1 - tcc0).as_secs_f64(), (tcc2 - tcc1).as_secs_f64()))
-            } else {
-                None
-            };
-            Ok((projected, timing))
+            Ok((flattened, conv_seconds))
         };
 
-        // Run chunks in parallel via rayon. Order of returned Vec matches
-        // chunk index order so `hidden.extend` preserves token order.
-        let per_chunk: Vec<(Vec<f32>, Option<(f64, f64)>)> = (0..chunks)
-            .into_par_iter()
-            .map(process_chunk)
-            .collect::<Result<Vec<_>, String>>()?;
+        let per_chunk = run_chunks_in_pool(&self.pool, chunks, process_chunk)?;
 
-        for (projected, timing) in per_chunk {
-            if let Some((conv_s, proj_s)) = timing {
-                eprintln!(
-                    "    [enc-conv] 3xconv2d={:.3}s project_f16={:.3}s",
-                    conv_s, proj_s
-                );
+        let mut flattened = Vec::with_capacity(chunks * 13 * 480);
+        let mut conv_seconds = None;
+        for (chunk, timing) in per_chunk {
+            if conv_seconds.is_none() {
+                conv_seconds = timing;
             }
-            hidden.extend_from_slice(&projected);
+            flattened.extend_from_slice(&chunk);
+        }
+
+        let tproj = std::time::Instant::now();
+        self.conv_out
+            .project_f16_with_pool(&flattened, tokens, &mut hidden, false, &self.pool)?;
+        if let Some(conv_s) = conv_seconds {
+            eprintln!(
+                "    [enc-conv] 3xconv2d={:.3}s project_f16={:.3}s",
+                conv_s,
+                tproj.elapsed().as_secs_f64()
+            );
         }
         if hidden.len() != hidden_len || hidden.iter().any(|value| !value.is_finite()) {
             return Err("Invalid convolution hidden output".into());
@@ -632,6 +631,50 @@ impl AudioLinear {
         })
     }
 
+    /// Per-row body shared by the rayon and ComputePool projections. Rows are
+    /// independent: the caller guarantees disjoint `output_row` slices.
+    fn project_f16_row(&self, input_row: &[f32], output_row: &mut [f32], round_activations: bool) {
+        if !input_row.iter().all(|value| *value == 0.0) {
+            if round_activations {
+                self.weight.kernel.forward_prepared(
+                    input_row,
+                    &[],
+                    &[],
+                    None,
+                    output_row,
+                    self.input,
+                    self.output,
+                    0,
+                    1,
+                );
+            } else {
+                self.weight
+                    .kernel
+                    .forward(input_row, output_row, self.input, self.output);
+            }
+        }
+        if !self.bias.is_empty() {
+            for (value, bias) in output_row.iter_mut().zip(&self.bias) {
+                *value += *bias;
+            }
+        }
+    }
+
+    fn validate_f16_projection(&self, input: &[f32], rows: usize) -> Result<(), String> {
+        // Accept F16 or BF16 — the matmul contract is identical and the
+        // F16/BF16 kernel dispatch handles both.
+        if !matches!(self.weight.ggml_type, GGMLType::F16 | GGMLType::BF16)
+            || (!self.bias.is_empty() && self.bias.len() != self.output)
+        {
+            return Err("Invalid F16 audio projection".into());
+        }
+        let input_len = checked_product("audio projection input", rows, self.input)?;
+        if input.len() != input_len || input.iter().any(|value| !value.is_finite()) {
+            return Err("Invalid audio projection input".into());
+        }
+        Ok(())
+    }
+
     /// Project F32 activations through an F16 (or BF16) weight matrix.
     ///
     /// When `round_activations` is `true`, the F32 input is rounded to
@@ -648,17 +691,7 @@ impl AudioLinear {
         result: &mut Vec<f32>,
         round_activations: bool,
     ) -> Result<(), String> {
-        // Accept F16 or BF16 — the matmul contract is identical and the
-        // F16/BF16 kernel dispatch handles both.
-        if !matches!(self.weight.ggml_type, GGMLType::F16 | GGMLType::BF16)
-            || (!self.bias.is_empty() && self.bias.len() != self.output)
-        {
-            return Err("Invalid F16 audio projection".into());
-        }
-        let input_len = checked_product("audio projection input", rows, self.input)?;
-        if input.len() != input_len || input.iter().any(|value| !value.is_finite()) {
-            return Err("Invalid audio projection input".into());
-        }
+        self.validate_f16_projection(input, rows)?;
         let output_len = checked_product("audio projection output", rows, self.output)?;
         resize_f32(result, "audio projection output", output_len)?;
         result.fill(0.0);
@@ -666,35 +699,53 @@ impl AudioLinear {
             .par_chunks_mut(self.output)
             .zip(input.par_chunks(self.input))
             .try_for_each(|(output_row, input_row)| {
-                if !input_row.iter().all(|value| *value == 0.0) {
-                    if round_activations {
-                        self.weight.kernel.forward_prepared(
-                            input_row,
-                            &[],
-                            &[],
-                            None,
-                            output_row,
-                            self.input,
-                            self.output,
-                            0,
-                            1,
-                        );
-                    } else {
-                        self.weight
-                            .kernel
-                            .forward(input_row, output_row, self.input, self.output);
-                    }
-                }
-                if !self.bias.is_empty() {
-                    for (value, bias) in output_row.iter_mut().zip(&self.bias) {
-                        *value += *bias;
-                    }
-                }
+                self.project_f16_row(input_row, output_row, round_activations);
                 if output_row.iter().any(|value| !value.is_finite()) {
                     return Err("Non-finite F16 audio projection output".to_string());
                 }
                 Ok(())
             })
+    }
+
+    /// [`Self::project_f16`] on the caller's ComputePool.
+    ///
+    /// Qwen3-ASR's encoder already owns a pool, and running the projection on
+    /// the same pool keeps the whole encode on one scheduler. Rows are split
+    /// by `(ith, nth)`; the pool joins every worker before returning, so the
+    /// disjoint row slices are the only aliasing the raw pointers rely on.
+    pub(in crate::models::qwen3) fn project_f16_with_pool(
+        &self,
+        input: &[f32],
+        rows: usize,
+        result: &mut Vec<f32>,
+        round_activations: bool,
+        pool: &ComputePool,
+    ) -> Result<(), String> {
+        self.validate_f16_projection(input, rows)?;
+        let output_len = checked_product("audio projection output", rows, self.output)?;
+        resize_f32(result, "audio projection output", output_len)?;
+        result.fill(0.0);
+        let input_ptr = input.as_ptr();
+        let output_ptr = result.as_mut_ptr();
+        let (n_in, n_out) = (self.input, self.output);
+        pool.compute(|ith, nth| {
+            let per = rows.div_ceil(nth);
+            let start = ith * per;
+            let end = (start + per).min(rows);
+            for row in start..end {
+                // SAFETY: the row ranges are disjoint across pool threads and
+                // `compute` joins them all before returning.
+                let input_row =
+                    unsafe { std::slice::from_raw_parts(input_ptr.add(row * n_in), n_in) };
+                let output_row =
+                    unsafe { std::slice::from_raw_parts_mut(output_ptr.add(row * n_out), n_out) };
+                self.project_f16_row(input_row, output_row, round_activations);
+            }
+        });
+        if result.iter().any(|value| !value.is_finite()) {
+            return Err("Non-finite F16 audio projection output".to_string());
+        }
+        Ok(())
     }
 
     fn project(
@@ -1026,6 +1077,37 @@ fn conv2d_stride2_padding1(
         }
     }
     Ok((output_height, output_width))
+}
+
+/// Run `chunks` independent closures on the pool and return their results in
+/// chunk order. Each chunk owns its slot, so workers never share an output
+/// buffer and the order does not depend on completion order.
+fn run_chunks_in_pool<T, F>(pool: &ComputePool, chunks: usize, process: F) -> Result<Vec<T>, String>
+where
+    T: Send,
+    F: Fn(usize) -> Result<T, String> + Sync,
+{
+    let slots: Vec<std::sync::Mutex<Option<Result<T, String>>>> =
+        (0..chunks).map(|_| std::sync::Mutex::new(None)).collect();
+    pool.compute(|ith, nth| {
+        let per = chunks.div_ceil(nth);
+        let start = ith * per;
+        let end = (start + per).min(chunks);
+        for chunk in start..end {
+            let result = process(chunk);
+            *slots[chunk]
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = Some(result);
+        }
+    });
+    slots
+        .into_iter()
+        .map(|slot| {
+            slot.into_inner()
+                .unwrap_or_else(|error| error.into_inner())
+                .expect("every chunk is assigned to a pool worker")
+        })
+        .collect()
 }
 
 fn flatten_conv_output(
@@ -2705,8 +2787,63 @@ mod tests {
         assert_eq!(result[0].to_bits(), 1.0f32.to_bits());
     }
 
+    /// The ComputePool projection has to reproduce the rayon projection bit
+    /// for bit, including the optional activation rounding path.
     #[test]
-    fn one_mel_chunk_produces_thirteen_hidden_rows() {
+    fn project_f16_with_pool_matches_the_rayon_path_bit_for_bit() {
+        let weights: Vec<u16> = (0..32)
+            .map(|index| crate::ops::f32_to_f16(0.25 + index as f32 * 0.031))
+            .collect();
+        let weight_bytes: &'static [u8] = Box::leak(
+            weights
+                .iter()
+                .flat_map(|bits| bits.to_le_bytes())
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        );
+        let linear = AudioLinear {
+            weight: Weight::from_quantized(QuantizedTensor::from_bytes(
+                weight_bytes,
+                GGMLType::F16,
+                8,
+                4,
+            )),
+            input: 8,
+            output: 4,
+            bias: vec![0.125, -0.25, 0.5, -0.75],
+        };
+        let rows = 5;
+        let input: Vec<f32> = (0..rows * 8)
+            .map(|index| ((index as f32) * 0.37).sin() * 2.0)
+            .collect();
+        let pool = ComputePool::new(4);
+        for round_activations in [false, true] {
+            let mut rayon_result = Vec::new();
+            linear
+                .project_f16(&input, rows, &mut rayon_result, round_activations)
+                .unwrap();
+            let mut pool_result = Vec::new();
+            linear
+                .project_f16_with_pool(&input, rows, &mut pool_result, round_activations, &pool)
+                .unwrap();
+            assert_eq!(
+                rayon_result
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>(),
+                pool_result
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>(),
+                "round_activations={round_activations}"
+            );
+        }
+    }
+
+    /// Conv-only Qwen3-ASR model with deterministic non-zero weights. The
+    /// transformer layers are empty because `encode_convolution` only touches
+    /// the three conv2d blocks and `conv_out`.
+    fn qwen3a_conv_only_model(pool: Arc<ComputePool>) -> Qwen3AudioModel {
         let mut source = valid_qwen3a_source();
         for (name, input, output) in [
             ("a.conv2d.1.weight", 1, 480),
@@ -2724,9 +2861,9 @@ mod tests {
             .data
             .insert("a.conv_out.weight".into(), filled_f16(7680 * 896, 0.001));
         let source: Arc<dyn TensorSource> = Arc::new(source);
-        let model = Qwen3AudioModel {
+        Qwen3AudioModel {
             config: Qwen3AudioConfig::from_source(source.as_ref()).unwrap(),
-            pool: Arc::new(crate::core::thread_pool::ComputePool::new(1)),
+            pool,
             conv: [
                 load_conv2d(&source, "a.conv2d.1", 1, 480).unwrap(),
                 load_conv2d(&source, "a.conv2d.2", 480, 480).unwrap(),
@@ -2751,7 +2888,12 @@ mod tests {
             projector_1: zero_q8_linear(32, 32),
             projector_2: zero_q8_linear(32, 32),
             encoded_window_tokens: std::sync::Mutex::new(Vec::new()),
-        };
+        }
+    }
+
+    #[test]
+    fn one_mel_chunk_produces_thirteen_hidden_rows() {
+        let model = qwen3a_conv_only_model(Arc::new(ComputePool::new(1)));
         let window = MelWindow {
             values: vec![0.0; 128 * 100],
             frames: 100,
@@ -2763,6 +2905,34 @@ mod tests {
         assert_eq!(hidden.tokens, 13);
         assert_eq!(hidden.values.len(), 13 * 896);
         assert!(hidden.values.iter().all(|value| value.is_finite()));
+    }
+
+    /// The chunk scheduler must return results in chunk order for every pool
+    /// width and propagate a chunk error, independent of completion order.
+    /// The conv path itself is row-independent; this pins the part the
+    /// migration changed.
+    #[test]
+    fn chunk_scheduler_preserves_order_and_errors_across_pool_widths() {
+        for threads in [1, 2, 4] {
+            let pool = ComputePool::new(threads);
+            let chunks = 7;
+            let ordered = run_chunks_in_pool(&pool, chunks, |chunk| Ok(chunk * 10)).unwrap();
+            assert_eq!(
+                ordered,
+                (0..chunks).map(|chunk| chunk * 10).collect::<Vec<_>>(),
+                "threads={threads}"
+            );
+        }
+        let pool = ComputePool::new(2);
+        let error = run_chunks_in_pool(&pool, 5, |chunk| {
+            if chunk == 3 {
+                Err("chunk failure".to_string())
+            } else {
+                Ok(chunk)
+            }
+        })
+        .unwrap_err();
+        assert_eq!(error, "chunk failure");
     }
 
     #[test]
