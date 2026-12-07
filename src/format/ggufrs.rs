@@ -4182,7 +4182,15 @@ mod tests {
 
     #[test]
     fn open_does_not_map_sparse_segment_region() {
+        // 256 TiB, far past any offset a reader would touch. The point is that
+        // the segment table can describe a region that is not backed by the
+        // file, and opening the package must not map it.
         const SPARSE_FILE_LEN: u64 = 1 << 48;
+        // Not every filesystem can hold a file that large: ext4 caps one at
+        // 16 TiB and answers `set_len` with EFBIG. There is nothing to test
+        // there -- the package cannot exist -- so skip instead of failing on
+        // the host's filesystem.
+        const EFBIG: i32 = 27;
 
         let mut bytes = test_support::package_fixture_bytes();
         let segment_table = read_u64_at(&bytes, 72) as usize;
@@ -4196,12 +4204,14 @@ mod tests {
         );
 
         let path = test_support::write_package_bytes(&bytes);
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&path)
-            .unwrap()
-            .set_len(SPARSE_FILE_LEN)
-            .unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        if let Err(error) = file.set_len(SPARSE_FILE_LEN) {
+            let _ = std::fs::remove_file(&path);
+            if error.raw_os_error() == Some(EFBIG) {
+                return;
+            }
+            panic!("set_len({SPARSE_FILE_LEN}): {error}");
+        }
         let result = GgufrsFile::open(&path).map(|package| package.components().len());
         std::fs::remove_file(path).unwrap();
         assert_eq!(result.unwrap(), 2);

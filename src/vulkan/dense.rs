@@ -679,6 +679,7 @@ fn resident_expert_matmul_keeps_each_rows_selection_and_f32_input() {
             Linear::from_weight(Weight::from_quantized(tensor), None)
                 .unwrap()
                 .with_weight_only()
+                .unwrap()
         });
         let mut ops = Qwen3Ops::new_with_size(context, offset, 2).unwrap();
         let mut buffers = UploadedBuffers::new(context);

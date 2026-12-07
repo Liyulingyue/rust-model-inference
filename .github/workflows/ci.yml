@@ -34,7 +34,12 @@ jobs:
             grep -qw "$feature" /proc/cpuinfo
           done
       - run: cargo test --locked --lib ops::softmax::tests::softmax_approx_avx2_
-      - run: 'cargo test --locked --lib ops::math::exp::tests::'
+      # The whole module, not only `exp::tests::`: the clamp's guards live in
+      # `avx2_tests` and `clamp_tests`, which that narrower filter never
+      # matched -- and the x86 kernel is the only place they can run. They
+      # pin where the fast paths saturate and the argument range of every
+      # caller of the fast exponential (see the module doc).
+      - run: 'cargo test --locked --lib ops::math::exp::'
       - run: 'cargo test --locked --lib ops::kernel::q8_0::'
       - run: 'cargo test --locked --lib ops::kernel::q4_0::'
       # The K-quant kernels implement the shared order (the integers first,
@@ -51,6 +56,10 @@ jobs:
       - run: 'cargo test --locked --lib models::qwen3::tests::'
       - run: 'cargo test --locked --lib models::qwen3::vision::tests::'
       - run: 'cargo test --locked --lib core::tensor::tests::'
+      # The F32 static-weight loader must copy when the source does not opt
+      # into 'static borrowing; this test is the regression guard for that
+      # ownership contract (it also checks the zero-copy opt-in path).
+      - run: 'cargo test --locked --lib core::loader::tests::'
       # The loader unification's differential test: the shared loader has to
       # agree with the per-model loaders it replaced, tensor by tensor. The
       # synthetic half needs no checkpoint, so it runs here; the real-weight
@@ -211,6 +220,22 @@ jobs:
           cargo test --locked --features vulkan --lib attention_f64_exp_preserves_cancellation_without_changing_default
           cargo test --locked --features vulkan --lib packed_flow_projection_retains_the_rounding_residual -- --ignored --test-threads=1
           cargo test --locked --features vulkan --lib trellis -- --include-ignored --test-threads=1
+      # The weight-only shader decodes the packed row on the device. The
+      # synthetic weights cover every format the mode accepts, including the
+      # low-bit formats whose decode branches are easy to get wrong.
+      - name: Weight-only matmul decodes every supported format on Lavapipe
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_DRIVER_FILES"
+          cargo test --locked --features vulkan --lib vulkan::ops::tests::weight_only_grouped_matmul_matches_decoded_weights_and_f32_inputs -- --ignored --test-threads=1
+          cargo test --locked --features vulkan --lib vulkan::ops::tests::weight_only_mlx_affine_matches_decoded_weights -- --ignored --test-threads=1
+      - name: Prepared Q1_0 / NVFP4 / IQ4_NL matmuls on Lavapipe
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_DRIVER_FILES"
+          cargo test --locked --features vulkan --lib vulkan::ops::tests::wide_quantized_matvec_runs_on_vulkan -- --ignored --test-threads=1
+          cargo test --locked --features vulkan --lib vulkan::ops::tests::q1_0_and_nvfp4_prepared_matmul_match_q8_0_reference -- --ignored --test-threads=1
+          cargo test --locked --features vulkan --lib vulkan::ops::tests::iq4_nl_prepared_matmul_matches_q8k_reference -- --ignored --test-threads=1
       - name: Idol device attention agrees with the CPU kernel on Lavapipe
         run: |
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
@@ -239,6 +264,38 @@ jobs:
       # architecture, because the shader no longer has an architecture switch.
       - name: The K-quant shader arithmetic follows the shared order
         run: 'cargo test --locked --features vulkan --lib vulkan::kquant_parity::tests::'
+      # The same shaders on a device, on made-up weights so that no model file
+      # is needed. The step above reads their F32 statements; a wrong nibble,
+      # scale or `qh` bit is an integer line and shows only once the shader
+      # has run. Lavapipe computes a fused multiply-add as a multiply and an
+      # add, so Q5_K -- the one K-quant that fuses -- is held to a tolerance
+      # there and everything else to the bits. The second run takes the tiled
+      # DP4A kernels, which need the opt-in.
+      - name: K-quant shaders agree with the CPU on Lavapipe
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_DRIVER_FILES"
+          cargo test --locked --features vulkan --lib k_quant_gpu_matches_cpu_bitwise_on_synthetic_weights -- --ignored --test-threads=1
+          RMI_GPU_KQUANT_TILED=1 cargo test --locked --features vulkan --lib k_quant_gpu_matches_cpu_bitwise_on_synthetic_weights -- --ignored --test-threads=1
+      # The SiLU shader clamps its exponential at ±80, at ±88 on the x86 CPU
+      # and not at all on aarch64. The three bounds are tabulated in
+      # `src/ops/math/exp.rs`; this pins the shader's own on a device, so that
+      # the table and the shader cannot drift apart quietly.
+      - name: SiLU saturates at exp(80) on Lavapipe
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_DRIVER_FILES"
+          cargo test --locked --features vulkan --lib silu_approximate_saturates_at_exp_of_80_on_the_device -- --ignored --test-threads=1
+      # A host read has to work while the caller holds the submission lock:
+      # the lock is not reentrant, so the staged read used to deadlock the
+      # process (it hung with no error). The second test is the safety net:
+      # a second command buffer on one thread is refused, not waited on.
+      - name: A host read works while the submission guard is held
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_DRIVER_FILES"
+          cargo test --locked --features vulkan --lib a_host_read_works_while_the_submission_guard_is_held -- --ignored --test-threads=1
+          cargo test --locked --features vulkan --lib a_second_command_buffer_on_one_thread_is_refused -- --ignored --test-threads=1
       # The numeric tier is resolved from the model's declaration and the
       # device's capabilities -- a capability check, never a measurement. It
       # needs no device.

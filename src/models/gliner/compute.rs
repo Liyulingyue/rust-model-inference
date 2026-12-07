@@ -182,7 +182,13 @@ pub fn matmul_into(
             // the selector writes only the `ith` row band of `output`.
             let out = unsafe { std::slice::from_raw_parts_mut(output_ptr, n_out) };
             crate::ops::kernel::f32::forward_f32_rows_dispatch(
-                rows, input, out, n_in, n_out, ith, nth,
+                bytemuck::cast_slice(rows),
+                input,
+                out,
+                n_in,
+                n_out,
+                ith,
+                nth,
             );
         });
         return;

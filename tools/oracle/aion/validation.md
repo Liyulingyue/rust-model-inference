@@ -69,6 +69,34 @@ The following comparison uses PyTorch for both executions. It measures quality l
 
 ## Review and regression
 
+### The shared weight-only CPU projection got slower (2026-12-07)
+
+The packed weight-only projection is **shared**: Aion is the pre-existing caller, and
+the Sophon adaptation replaced its F32 SIMD dot (`dot_f32`) with eight independent F64
+accumulators (`dot_wide`) to keep small terms during the reduction. The change is
+numerically sound for Aion -- a real two-prediction fixture keeps the same greedy IDs
+across the six block formats on CPU and Vulkan, with a maximum before/after logit
+rRMSE of `6.62e-7` -- but it is a **shared CPU cost**, and the Aion side had no timing
+of its own.
+
+Measured on this aarch64 host (20 cores, release-fast, Q8_0 weights, 8 activation
+rows; `cargo test --profile release-fast --lib ops::kernel::weight_only::microbench --
+--ignored --nocapture`, minimum over five batches):
+
+| Shape | SIMD dot (`dot_f32`) | Wide dot (`dot_wide`) | Ratio |
+| --- | ---: | ---: | ---: |
+| dot, width 1024 | 34 ns | 75 ns | 2.22x |
+| dot, width 2048 | 66 ns | 147 ns | 2.21x |
+| dot, width 4096 | 136 ns | 289 ns | 2.12x |
+| whole projection, 2048x2048 | 0.6 ms | 0.9 ms | 1.47x |
+| whole projection, 4096x4096 | 2.5 ms | 3.4 ms | 1.34x |
+
+The dot itself is ~2.1x slower per element; the whole projection is 1.3-1.5x slower
+because the dequantization dominates at this row count. **Still missing**: an Aion
+end-to-end CPU timing before and after, on a real checkpoint. If that shows a
+user-visible regression, the options are a compensated F32 accumulation instead of
+F64, or gating the wide accumulation on the caller that needs it.
+
 - The default library suite had 1,706 passes, 13 failures and 119 ignored tests. The failure names matched the pinned pre-adaptation baseline. The real-checkpoint tests and device-only fixtures above were invoked explicitly.
 - Qwen3-0.6B Q4_0 strict Vulkan kept the baseline two-token `OK.` output and 28 submissions. THX-02 Q8_0 strict Vulkan returned exactly the same probability (`0.9728000801073396`) and 409 device submissions before and after the follow-up.
 - Review covered F16 cache packing, append retries, ring bounds and shared pipeline indices. Tests cover grouped packed projections and mixed-size GQA batches. Both added shader binaries matched the output of the CI shader toolchain.

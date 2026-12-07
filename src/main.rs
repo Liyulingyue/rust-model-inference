@@ -55,6 +55,31 @@ fn dispatch_mode(options: &app::CliOptions) -> DispatchMode {
     }
 }
 
+/// `--mmproj` without a prompt or media is the interactive entry, but the
+/// REPL only reads text lines: it has no way to attach an image per turn.
+/// Before this check the generic multimodal branch caught the bare
+/// projector, ran one empty-prompt generation and exited, silently dropping
+/// both the REPL and the projector (TODO-056).  There is no sensible silent
+/// choice between "text-only REPL" and "one empty multimodal turn", so fail
+/// loudly and let the user pick.
+fn validate_interactive_mmproj(
+    arch: &str,
+    prompt: &str,
+    has_media: bool,
+    has_mmproj: bool,
+) -> Result<(), String> {
+    // qwen3vl already rejects interactive mode in its own decoder validator,
+    // with a message that names the architecture rather than the projector.
+    if !has_mmproj || !prompt.is_empty() || has_media || arch == "qwen3vl" {
+        return Ok(());
+    }
+    Err(
+        "--mmproj requires --prompt or media input; the interactive REPL has no \
+         image input, so the projector would be ignored (omit --mmproj for text chat)"
+            .into(),
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AudioRoute {
     Asr,
@@ -1162,6 +1187,12 @@ fn main() {
             // qwen3vl. Route those models to the text path instead.
             || (explicit_mmproj.is_some() && arch != "qwen3vl"))
     {
+        app::run_or_exit(validate_interactive_mmproj(
+            &arch,
+            prompt,
+            image.is_some() || video.is_some() || audio.is_some(),
+            explicit_mmproj.is_some(),
+        ));
         // Omni → TTS post-processor pipeline: when both the multimodal
         // media path AND a TTS model + mmproj are present, route the
         // generated reply through the TTS model (Qwen3-TTS or
@@ -1718,5 +1749,25 @@ mod tests {
             dispatch_mode(&app::CliOptions::default()),
             DispatchMode::Model
         );
+    }
+
+    #[test]
+    fn interactive_entry_rejects_mmproj_instead_of_dropping_it() {
+        // TODO-056 entry matrix: no prompt + no media is the interactive
+        // REPL.  A bare projector used to be swallowed by the multimodal
+        // branch and turn into one empty-prompt generation.
+        let error = validate_interactive_mmproj("qwen35", "", false, true).unwrap_err();
+        assert!(error.contains("--mmproj"), "{error}");
+        assert!(error.contains("interactive"), "{error}");
+
+        // Prompt or media means this is a one-shot multimodal request, which
+        // the multimodal pipeline serves with the projector.
+        assert!(validate_interactive_mmproj("qwen35", "hello", false, true).is_ok());
+        assert!(validate_interactive_mmproj("qwen35", "", true, true).is_ok());
+        // Without a projector there is nothing to drop.
+        assert!(validate_interactive_mmproj("qwen35", "", false, false).is_ok());
+        // qwen3vl has its own interactive-mode rejection, so keep that path's
+        // existing error rather than shadowing it with this one.
+        assert!(validate_interactive_mmproj("qwen3vl", "", false, true).is_ok());
     }
 }

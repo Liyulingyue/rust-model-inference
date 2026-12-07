@@ -1473,14 +1473,14 @@ pub(crate) unsafe fn vec_dot_q6k_q8k_neon_bits(q6k_data: &[u8], q8k: &[BlockQ8K]
 
 /// Fast NEON dotprod kernel for Q6_K × Q8_K.
 ///
-/// Mathematically equivalent to [`vec_dot_q6k_q8k_neon_bits`] but uses
-/// `vdotq_s32` with four consecutive elements per lane instead of the
-/// scalar reference's `{l, l + 8}` pairing. The real sum is identical; only
-/// the intermediate integer grouping differs. This is the production kernel
-/// because it runs ~40 % faster (32 vs 23 GINTOP/s on the aarch64 box). The Vulkan
-/// self-check tolerates the regrouping because Q6_K's GPU kernel uses the
-/// same `vdotq_s32` instruction, and both sit well inside the 3e-3 tolerance
-/// that k-quant formats allow.
+/// This is the canonical Q6_K order (transcribed as
+/// [`crate::ops::quant::kquant_i32_first::vec_dot_q6k_q8k_i32_first`]):
+/// four f32 lanes with consecutive-element ownership, one fused
+/// multiply-add per block, and a `(s0+s1)+(s2+s3)` final reduction. It runs
+/// ~40 % faster than [`vec_dot_q6k_q8k_neon_bits`] (32 vs 23 GINTOP/s on
+/// the aarch64 box); that kernel stays as the scalar-order fallback for
+/// hosts without dotprod. The Vulkan shader transcribes this order, so the
+/// GPU agrees with this kernel bit for bit.
 #[target_feature(enable = "neon,dotprod")]
 pub(crate) unsafe fn vec_dot_q6k_q8k_neon(q6k_data: &[u8], q8k: &[BlockQ8K]) -> f32 {
     use std::arch::aarch64::*;

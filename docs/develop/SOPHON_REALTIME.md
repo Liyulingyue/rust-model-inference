@@ -164,7 +164,7 @@ F16 Flow 显式保留 F32 激活/累加，修复了先前最后一步 velocity r
 
 2026-11-30 的 Flow 改用现有块量化权重和 F32 激活投影。M3 Max 上九档权重各跑 CPU、Auto、严格 Vulkan，共 27 个短组件组合通过，即每组 15 个检查点。Flow 最差 rRMSE 为 `5.66952e-4`，原门槛为 `0.001`。每次 Auto 和严格 Vulkan 组件执行记录 639 次设备投影。[精度、后端和耗时记录](../../tools/oracle/sophon_realtime/validation.md#2026-12-01-packed-vulkan-flow-projections)
 
-共享 `rms_norm.comp` 的补偿除法影响所有使用该 F32 shader 的设备模型。F16 的 F32 激活模式由组件显式启用，Qwen3 session 通过显式构造器启用投影 offload。缺少 shaderFloat64 的设备跳过 PiVo 的可选 FP64 pipeline，并在 PiVo 请求时返回能力错误。完整测试的历史失败、共享模型回归和同机组件性能见 [验证记录](../../tools/oracle/sophon_realtime/validation.md)。
+共享的 `rms_norm` shader 保持上游行为：`rms_norm.comp` 只是 include `rms_norm.glsl`，编译出的 `rms_norm.spv` 与上游逐字节相同；补偿除法拆到 `rms_norm_compensated.comp`，只由 Sophon Thinker 的常驻会话通过 `qwen3vl.compensated_rms_norm` 显式启用，其他模型不受影响。[RMSNorm 回归记录](../../tools/oracle/sophon_realtime/validation.md#2026-12-05-vulkan-fast-rmsnorm-regression-and-sophon-opt-in)。F16 的 F32 激活模式由组件显式启用，Qwen3 session 通过显式构造器启用投影 offload。缺少 shaderFloat64 的设备跳过 PiVo 的可选 FP64 pipeline，并在 PiVo 请求时返回能力错误。完整测试的历史失败、共享模型回归和同机组件性能见 [验证记录](../../tools/oracle/sophon_realtime/validation.md)。
 
 新 Q4_0 thinker / F32 audio / F16 KV 在 CPU、Auto 下完成音频 CLI、HTTP batch/SSE 和单模式 JEV。各后端 CLI/HTTP 的概率差均为 0；CPU 与 Auto 的概率差为 `0.00033009495`，仍未过 `1e-7` 比较，不能据入口一致性声称后端数值通过。自审还修复了共享 Vulkan 启动诊断污染 CLI JSON 的问题；最终二进制的真实 Auto 音频 JEV 直接输出可解析 JSON，诊断走 stderr，概率保持不变。图像与 grouped JEV 没有在本轮新 Q4 资产上重新验证。
 

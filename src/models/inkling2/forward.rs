@@ -27,12 +27,8 @@ pub(crate) struct Session<'m, 'a> {
     /// The DSpark taps: the visits whose *input* hidden state the draft
     /// reads, and where their rows are kept.
     dspark: Option<DsparkTaps>,
-    /// The per-row snapshots of the convolution state, taken when the
-    /// session is asked for them.  The DSpark rollback needs the state of
-    /// the rows the target accepted, and the convolution histories are
-    /// shift registers: the state after a row cannot be rebuilt from the
-    /// state after the batch without the rows' inputs.
-    snapshots: Option<Vec<Vec<f32>>>,
+    /// The state needed to undo rejected rows of a DSpark verification batch.
+    snapshots: Option<Rollback>,
     /// Whether every row's logits are collected, not just the last one.
     ///
     /// The speculative verification needs them all: the logits of row `i`
@@ -124,8 +120,7 @@ struct DsparkTaps {
 pub(crate) struct Rollback {
     /// The convolution state after every row of the verification batch.
     rows: Vec<Vec<f32>>,
-    /// The KV slots the batch overwrote: one per visit and per row after
-    /// the first.
+    /// The KV slots saved before each draft row, in visit order.
     kv: Vec<Vec<KvSlot>>,
 }
 
@@ -415,22 +410,16 @@ impl<'m, 'a> Session<'m, 'a> {
         }
     }
 
-    /// Save the KV rows the positions will overwrite.
-    ///
-    /// The KV cache is a ring buffer: the row of a position is overwritten
-    /// by the next token that lands on the same slot.  A rejected draft
-    /// leaves its rows behind, and the next round's window would read
-    /// them, so they have to be restored.
-    fn save_kv_rows(&self, positions: &[usize]) -> Vec<Vec<KvSlot>> {
-        let mut out = Vec::with_capacity(self.states.len());
-        for state in &self.states {
-            let width = match &state.kv {
-                KvCache::F16(cache) => cache.k.len() / state.slots.max(1),
-                KvCache::F32(cache) => cache.k.len() / state.slots.max(1),
-            };
-            let mut rows = Vec::with_capacity(positions.len());
-            for &position in positions {
-                let slot = position % state.slots.max(1);
+    /// Save the KV row of each visit before the draft overwrites it.
+    fn save_kv_row(states: &[LayerState], position: usize) -> Vec<KvSlot> {
+        states
+            .iter()
+            .map(|state| {
+                let width = match &state.kv {
+                    KvCache::F16(cache) => cache.k.len() / state.slots,
+                    KvCache::F32(cache) => cache.k.len() / state.slots,
+                };
+                let slot = position % state.slots;
                 let at = slot * width;
                 let mut k = vec![0.0f32; width];
                 let mut v = vec![0.0f32; width];
@@ -444,11 +433,9 @@ impl<'m, 'a> Session<'m, 'a> {
                         v.copy_from_slice(&cache.v[at..at + width]);
                     }
                 }
-                rows.push(KvSlot { slot, k, v });
-            }
-            out.push(rows);
-        }
-        out
+                KvSlot { slot, k, v }
+            })
+            .collect()
     }
 
     /// Put one visit's saved KV row back.
@@ -468,20 +455,17 @@ impl<'m, 'a> Session<'m, 'a> {
         }
     }
 
-    /// Ask the session to snapshot the convolution state after every row.
     pub(crate) fn begin_snapshots(&mut self) {
-        self.snapshots = Some(Vec::new());
+        self.snapshots = Some(Rollback {
+            rows: Vec::new(),
+            kv: Vec::new(),
+        });
     }
 
-    /// Take the rollback state of a verification batch.
-    ///
-    /// `positions` are the positions of the batch's rows.  The
-    /// convolution state after every row is kept, and the KV rows the
-    /// rows after the first will overwrite are saved.
-    pub(crate) fn save_rollback(&mut self, positions: &[usize]) -> Rollback {
-        let rows = self.snapshots.take().unwrap_or_default();
-        let kv = self.save_kv_rows(positions.get(1..).unwrap_or_default());
-        Rollback { rows, kv }
+    pub(crate) fn take_rollback(&mut self) -> Rollback {
+        self.snapshots
+            .take()
+            .expect("DSpark snapshots were started")
     }
 
     /// Put the state back to the row the target accepted.
@@ -497,12 +481,10 @@ impl<'m, 'a> Session<'m, 'a> {
         if let Some(state) = rollback.rows.get(accepted) {
             self.restore_conv_state(state);
         }
-        for row in (accepted + 1)..positions.len() {
-            let index = row - 1;
-            for (visit, rows) in rollback.kv.iter().enumerate() {
-                if let Some(saved) = rows.get(index) {
-                    self.restore_kv_row(visit, saved);
-                }
+        // Undo overwrites in reverse order because draft rows can share a ring slot.
+        for rows in rollback.kv.iter().skip(accepted).rev() {
+            for (visit, saved) in rows.iter().enumerate() {
+                self.restore_kv_row(visit, saved);
             }
         }
         if let Some(position) = positions.get(accepted) {
@@ -520,15 +502,6 @@ impl<'m, 'a> Session<'m, 'a> {
         x: &[f32],
         projection: Option<&mut OutputProjection>,
     ) -> Result<Vec<f32>, String> {
-        let mut rounded;
-        let x = if weight.ggml_type == GGMLType::BF16 {
-            // The legacy BF16 projections consume BF16 activations on both backends.
-            rounded = x.to_vec();
-            crate::ops::bf16_round_inplace(&mut rounded);
-            &rounded[..]
-        } else {
-            x
-        };
         if let Some(projection) = projection {
             if let Some(logits) = projection.try_forward(weight, x)? {
                 return Ok(logits);
@@ -777,6 +750,13 @@ impl<'m, 'a> Session<'m, 'a> {
             self.logits_rows.clear();
         }
         for (index, &id) in tokens.iter().enumerate() {
+            if index > 0 {
+                if let Some(rollback) = self.snapshots.as_mut() {
+                    rollback
+                        .kv
+                        .push(Self::save_kv_row(&self.states, self.position));
+                }
+            }
             let model = self.model;
             let cfg = &model.cfg;
             let mut cur = vec![0.0; cfg.width];
@@ -854,6 +834,7 @@ impl<'m, 'a> Session<'m, 'a> {
                 self.snapshots
                     .as_mut()
                     .expect("the snapshot list exists")
+                    .rows
                     .push(state);
             }
         }
@@ -960,6 +941,113 @@ mod tests {
         let x = mix(&[vec![3.0, 0.0]], &[0.0, 4.0], &[0.0, 0.0]);
         assert!((x[0][0] - 0.5 * 2.0f32.sqrt()).abs() < 1e-6);
         assert!((x[0][1] - x[0][0]).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rejected_drafts_restore_wrapped_kv_rows() {
+        use crate::compute::ComputePolicy;
+        use crate::core::thread_pool::ComputePool;
+        use std::sync::Arc;
+
+        let values = [1.0f32, 0.0, 0.0, 1.0, -1.0, 0.3, 0.5, -1.0];
+        let weight = |rows| {
+            Weight::from_f32_bytes(bytemuck::cast_slice(&values[..rows * 2]), 2, rows).unwrap()
+        };
+        let model = Model {
+            arch: super::super::ARCH,
+            cfg: Config {
+                width: 2,
+                vocab: 4,
+                context: 8,
+                head_dim: 2,
+                relative: 1,
+                extent: 2,
+                window: 2,
+                taps: 2,
+                block: 1,
+                routes: 1,
+                experts: 1,
+                inner: 2,
+                start: 0,
+                end: 1,
+                passes: 1,
+                eps: 1e-6,
+                qk_clip: 4.0,
+                rel_clip: 4.0,
+                log_floor: 1,
+                log_alpha: 0.0,
+                beta: 4.0,
+                up_beta: 25.0,
+                route_scale: 1.0,
+                softcap: 0.0,
+            },
+            layers: vec![Layer {
+                heads: 1,
+                kv_heads: 1,
+                input: AttentionInput::Sliding(vec![1.0; 2]),
+                q: weight(2),
+                k: weight(2),
+                v: weight(2),
+                o: weight(2),
+                gate: weight(2),
+                relative: weight(1),
+                bias: vec![0.1, -0.1],
+                sink: weight(1),
+                q_scale: vec![1.0; 2],
+                r_scale: vec![1.0],
+                k_conv: vec![0.1; 4],
+                v_conv: vec![0.1; 4],
+                attn_conv: vec![0.1; 4],
+                ffn_conv: vec![0.1; 4],
+                attn_query: vec![],
+                ffn_query: vec![0.0; 2],
+                ffn_norm: vec![1.0; 2],
+                router: weight(1),
+                route_bias: vec![0.0],
+                gate_up: vec![weight(4)],
+                down: vec![weight(2)],
+                gate_up_scale: vec![1.0],
+                down_scale: vec![1.0],
+                repeat: None,
+            }],
+            embedding: weight(4),
+            embedding_norm: vec![1.0; 2],
+            output: weight(4),
+            output_query: vec![0.0; 2],
+            output_norm: vec![1.0; 2],
+            pool: Arc::new(ComputePool::new(1)),
+        };
+        let mut projection = OutputProjection::new(ComputePolicy::Cpu, &model.output).unwrap();
+        let batch = [3, 2, 0, 1];
+        let positions = [3, 4, 5, 6];
+        for (format, accepted) in [
+            (KvFormat::F32, 0),
+            (KvFormat::F32, 1),
+            (KvFormat::F16, 0),
+            (KvFormat::F16, 1),
+        ] {
+            let mut plain = Session::new(&model, format, 8).unwrap();
+            let mut speculative = Session::new(&model, format, 8).unwrap();
+            plain.forward(&[0, 1, 2], &mut projection).unwrap();
+            speculative.forward(&[0, 1, 2], &mut projection).unwrap();
+            plain.forward(&batch[..=accepted], &mut projection).unwrap();
+            speculative.begin_snapshots();
+            speculative.set_collect_all_logits(true);
+            speculative.forward(&batch, &mut projection).unwrap();
+            speculative.set_collect_all_logits(false);
+            let rollback = speculative.take_rollback();
+            speculative.restore_rollback(&rollback, accepted, &positions);
+
+            let expected = plain.forward(&[3], &mut projection).unwrap();
+            let actual = speculative.forward(&[3], &mut projection).unwrap();
+            assert!(
+                actual
+                    .iter()
+                    .zip(&expected)
+                    .all(|(a, b)| (a - b).abs() < 1e-6),
+                "{format:?} with {accepted} accepted drafts: {actual:?} vs {expected:?}"
+            );
+        }
     }
 }
 

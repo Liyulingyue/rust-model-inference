@@ -38,6 +38,16 @@ mod tests {
     use super::{matmul_f32_vs_f32_avx512, matmul_f32_vs_f32_avx512_tiled};
     use crate::ops::kernel::f32::scalar::forward_f32_rows;
 
+    /// The kernels below are `#[target_feature(enable = "avx512f", enable =
+    /// "fma")]`, so calling them on a CPU without those features is an
+    /// illegal instruction, not a slow path. Production dispatch checks the
+    /// same flags before it calls them; these tests used to call them
+    /// unconditionally, which killed the whole test process with SIGILL on a
+    /// host without AVX-512 -- and with it every test after them.
+    fn avx512_available() -> bool {
+        crate::ops::has_avx512_fma()
+    }
+
     fn assert_avx512_eq_scalar(
         label: &str,
         weight: &[f32],
@@ -45,13 +55,16 @@ mod tests {
         n_in: usize,
         n_out: usize,
     ) {
+        if !avx512_available() {
+            return;
+        }
         let mut avx512_out = vec![0.0f32; n_out];
         let mut scalar_out = vec![0.0f32; n_out];
         let weight_bytes: &[u8] = bytemuck::cast_slice(weight);
         unsafe {
             matmul_f32_vs_f32_avx512(weight_bytes, input, &mut avx512_out, n_in, 0, n_out);
         }
-        forward_f32_rows(weight, input, &mut scalar_out, n_in, n_out, 0, 1);
+        forward_f32_rows(weight_bytes, input, &mut scalar_out, n_in, n_out, 0, 1);
         for (i, (a, s)) in avx512_out.iter().zip(scalar_out.iter()).enumerate() {
             let denom = s.abs().max(1e-3);
             let rel = (a - s).abs() / denom;
@@ -103,6 +116,9 @@ mod tests {
     /// 32-row and 32-token tile boundaries with `n_in` a multiple of 16.
     #[test]
     fn avx512_tiled_matches_per_token_bits() {
+        if !avx512_available() {
+            return;
+        }
         let n_in = 192usize;
         let n_out = 70usize;
         let rows = 33usize;

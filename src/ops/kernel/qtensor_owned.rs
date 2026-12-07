@@ -210,6 +210,14 @@ impl QTensorOwned {
                 n_cols: if n_in != 0 { n_in } else { data.len() },
                 n_rows: 1,
             },
+            QuantizedTensor::F32Bytes { data, n_in, n_out } => Self::F32 {
+                data: data
+                    .chunks_exact(4)
+                    .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
+                    .collect(),
+                n_cols: if n_in != 0 { n_in } else { data.len() / 4 },
+                n_rows: if n_out != 0 { n_out } else { 1 },
+            },
             QuantizedTensor::F16(w) => Self::F16 {
                 data: w.bytes.to_vec(),
                 n_cols: w.n_in,
@@ -380,15 +388,10 @@ impl crate::ops::kernel::Kernel for QTensorOwned {
         use crate::ops::kernel::{bf16, f16, f32, q4_k, q5_0, q5_1, q5_k, q6_k};
         match self {
             Self::F32 { data, n_cols, .. } => {
-                Box::new(f32::F32Kernel::new(data.clone(), *n_cols, 1)).forward_prequantized(
-                    input_q8,
-                    input_scales,
-                    output,
-                    n_in,
-                    n_out,
-                    ith,
-                    nth,
-                )
+                // Borrow the in-memory Vec for this call instead of cloning
+                // it into a new kernel on every forward.
+                let kernel = f32::F32Kernel::from_f32_slice(data.as_slice(), *n_cols, 1);
+                kernel.forward_prequantized(input_q8, input_scales, output, n_in, n_out, ith, nth)
             }
             Self::F16 { data, .. } => Box::new(f16::F16Kernel::new(data.as_slice()))
                 .forward_prequantized(input_q8, input_scales, output, n_in, n_out, ith, nth),
@@ -451,7 +454,8 @@ impl crate::ops::kernel::Kernel for QTensorOwned {
         use crate::ops::kernel::{bf16, f16, f32, q4_k, q5_0, q5_1, q5_k, q6_k};
         match self {
             Self::F32 { data, n_cols, .. } => {
-                Box::new(f32::F32Kernel::new(data.clone(), *n_cols, 1)).forward_prepared(
+                let kernel = f32::F32Kernel::from_f32_slice(data.as_slice(), *n_cols, 1);
+                kernel.forward_prepared(
                     input_f32,
                     input_q8,
                     input_scales,

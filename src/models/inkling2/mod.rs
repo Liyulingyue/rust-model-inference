@@ -181,6 +181,15 @@ fn weights<'a>(
         .map(|bytes| {
             if ty == GGMLType::F32 {
                 Weight::from_f32_bytes(bytes, width, rows).expect("shape and size checked")
+            } else if ty == GGMLType::BF16 {
+                Weight {
+                    kernel: Box::new(crate::ops::kernel::bf16::BF16Kernel::with_rounded_input(
+                        bytes,
+                    )),
+                    ggml_type: ty,
+                    n_in: width,
+                    n_out: rows,
+                }
             } else if ty == GGMLType::NVFP4 {
                 Weight {
                     kernel: Box::new(crate::ops::kernel::nvfp4::Nvfp4(bytes)),

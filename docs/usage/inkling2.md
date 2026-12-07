@@ -116,18 +116,17 @@ cargo run --release --bin rust-model-inference -- \
 > 缓存是顺序依赖的），所以投机批次**没有吞吐收益**——它省的是目标的前向次数，
 > 不是墙钟时间。批量前向（把一整批 token 放进一张图）是另一件事。
 
-投机输出恒等于普通贪心：被接受的草稿逐 token 与目标一致，被拒的草稿按 visit
-回滚 KV 与短卷积状态。实测（CPU、greedy、`IQ4_NL` + 导出的 sidecar）：16 / 64 /
-160-token 的 prompt 下输出与普通贪心**逐字节相同**，16 token 的接受率
-`1.00000`（14/14），与上游 llama.cpp master 对同一段生成的数字相同。
+被接受的草稿逐 token 与目标一致，被拒的草稿按 visit 回滚 KV 与短卷积状态。
+CPU 上使用 `IQ4_NL` 和转换后的 sidecar 实测，投机解码的 greedy token ID
+与普通解码一致。见 [DSpark 回归记录](../../tools/oracle/inkling2/validation.md#rejection-across-a-wrapped-kv-cache)。
 
 投机解码的整体说明（MTP / DSpark / n-gram 三条轴）见
 [投机解码用法](spec-decoding.md)。
 
 ## 5. 已知缺口
 
-* **logits 对齐仍在容差外**：短序列与 1,281 token 窗口重放都超出门限（相对 L2
-  约 3%–7%），量化档尤甚；greedy token 大多一致但不是逐位一致。定位与实测见
-  [对齐与实测](../../tools/oracle/inkling2/validation.md)。
-* **无设备加速**：除输出投影外，48 个 visit 全在 CPU。
+* **CPU 固定回放仍有超差。** Apple M3 Max 默认路径的短回放有 69/108 步通过相对 L2 ≤ 2%
+  和 KL ≤ 0.01 的门槛，106/108 个 greedy ID 一致。1,281-token 滑窗回放 0/2 步通过数值
+  门槛，1/2 个 greedy ID 一致。[对齐与实测](../../tools/oracle/inkling2/validation.md#projection-and-attention-follow-up)
+* **Vulkan 输出投影。** 设备执行 LM head，48 个 visit 在 CPU 上运行。
 * **DSpark 无吞吐收益**：见 §4。

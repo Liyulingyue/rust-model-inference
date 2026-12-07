@@ -19,7 +19,7 @@
 /// ggml's `ggml_vec_dot_f32` over two contiguous F32 slices.
 pub fn dot_f32_ggml(x: &[f32], y: &[f32]) -> f32 {
     debug_assert_eq!(x.len(), y.len());
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     {
         if crate::ops::has_neon() {
             // SAFETY: NEON is available (runtime probe) and the slices are
@@ -57,14 +57,14 @@ pub fn dot_f32_ggml_stride_padded(x: &[f32], stride: usize, y: &[f32], n_valid: 
 /// `output[row] = sum_col weight[row, col] * input[col]` for `row` in
 /// `[row_start, row_end)`, using ggml's NEON reduction order.
 pub fn forward_f32_rows_ggml(
-    weight: &[f32],
+    weight: &[u8],
     input: &[f32],
     output: &mut [f32],
     n_in: usize,
     row_start: usize,
     row_end: usize,
 ) {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     {
         if crate::ops::has_neon() {
             // SAFETY: NEON is available (runtime probe) and every load is
@@ -180,7 +180,7 @@ pub mod scalar {
     }
 
     pub fn matmul_f32_vs_f32_ggml(
-        weight: &[f32],
+        weight: &[u8],
         input: &[f32],
         output: &mut [f32],
         n_in: usize,
@@ -189,12 +189,39 @@ pub mod scalar {
     ) {
         for (out_idx, row) in (row_start..row_end).enumerate() {
             let row_off = row * n_in;
-            output[out_idx] = dot_f32_ggml(&weight[row_off..row_off + n_in], &input[..n_in]);
+            output[out_idx] = dot_f32_ggml_bytes(weight, row_off, &input[..n_in]);
         }
+    }
+
+    /// Contiguous ggml `ggml_vec_dot_f32` over little-endian weight bytes.
+    pub fn dot_f32_ggml_bytes(weight: &[u8], row_off: usize, y: &[f32]) -> f32 {
+        let n = y.len();
+        let mut sum = [[0.0f32; 4]; 4];
+        let np = n & !(16 - 1);
+        let mut i = 0;
+        while i < np {
+            for (j, acc) in sum.iter_mut().enumerate() {
+                for (k, lane) in acc.iter_mut().enumerate() {
+                    let at = i + j * 4 + k;
+                    *lane = super::super::f32_at(weight, row_off + at).mul_add(y[at], *lane);
+                }
+            }
+            i += 16;
+        }
+        let mut reduced = [0.0f32; 4];
+        for k in 0..4 {
+            reduced[k] = (sum[0][k] + sum[2][k]) + (sum[1][k] + sum[3][k]);
+        }
+        let mut sumf = (reduced[0] + reduced[1]) + (reduced[2] + reduced[3]);
+        while i < n {
+            sumf += super::super::f32_at(weight, row_off + i) * y[i];
+            i += 1;
+        }
+        sumf
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 pub mod neon {
     use std::arch::aarch64::*;
 
@@ -223,7 +250,7 @@ pub mod neon {
 
     #[target_feature(enable = "neon")]
     pub unsafe fn matmul_f32_vs_f32_ggml(
-        weight: &[f32],
+        weight: &[u8],
         input: &[f32],
         output: &mut [f32],
         n_in: usize,
@@ -243,7 +270,7 @@ pub mod neon {
             while i < np {
                 for (j, acc) in sum.iter_mut().enumerate() {
                     let base = i + j * 4;
-                    let ax = vld1q_f32(weight_ptr.add(row_off + base));
+                    let ax = vld1q_f32(weight_ptr.add((row_off + base) * 4) as *const f32);
                     let ay = vld1q_f32(input_ptr.add(base));
                     *acc = vfmaq_f32(*acc, ax, ay);
                 }
@@ -253,7 +280,7 @@ pub mod neon {
             let s1 = vaddq_f32(sum[1], sum[3]);
             let mut sumf = vaddvq_f32(vaddq_f32(s0, s1));
             while i < n_in {
-                sumf += *weight_ptr.add(row_off + i) * *input_ptr.add(i);
+                sumf += *(weight_ptr.add((row_off + i) * 4) as *const f32) * *input_ptr.add(i);
                 i += 1;
             }
             *output_ptr.add(out_idx) = sumf;

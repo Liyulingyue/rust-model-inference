@@ -811,10 +811,23 @@ fn rope_neox_inplace_matches_pinned_ggml_recurrence_and_fused_rotation() {
 
     rope_neox_inplace(&mut values, 1, 128, 1_000_000.0);
 
-    assert_eq!(
-        [values[0], values[1], values[64], values[65]].map(f32::to_bits),
-        [0x3fc7_0519, 0x3f17_f682, 0x400a_7ff8, 0x3fa7_dc8a],
-    );
+    // The rotation's last bit comes from the platform's libm: the angle goes
+    // through `sin_cos`, and ggml calls the same libm, so "the pinned bits"
+    // are only portable to the C library they were taken on. These were
+    // pinned on aarch64; glibc on x86_64 lands one ulp away. Keep the exact
+    // comparison where the pins came from and allow that ulp elsewhere -- a
+    // wrong angle or a wrong pair still fails by far more.
+    let expected = [0x3fc7_0519, 0x3f17_f682, 0x400a_7ff8, 0x3fa7_dc8a];
+    let actual = [values[0], values[1], values[64], values[65]].map(f32::to_bits);
+    let allowed = if cfg!(target_arch = "aarch64") { 0 } else { 1 };
+    for (index, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+        let ulp = (*actual as i64 - expected as i64).abs();
+        assert!(
+            ulp <= allowed,
+            "element {index}: {actual:#010x} vs pinned {expected:#010x} ({ulp} ulp, \
+             {allowed} allowed on this platform)"
+        );
+    }
 }
 
 #[test]

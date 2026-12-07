@@ -21,12 +21,13 @@ pub(crate) mod matmul_iq;
 pub(crate) mod matmul_iq4_xs;
 #[cfg(feature = "vulkan")]
 pub(crate) mod matmul_q4k;
-// The K-quant shader arithmetic, simulated on the CPU. It needs no device
-// and no GPU feature beyond the module it lives in, and it is not
-// architecture-specific: the shader transcribes the shared K-quant order
-// (`src/ops/quant/kquant_i32_first.rs`), so the check runs wherever the
-// tests run.
-#[cfg(feature = "vulkan")]
+// The K-quant shader arithmetic, simulated on the CPU, for the tests only:
+// nothing outside the tests calls it, so a non-test build would only warn
+// about it. It needs no device and no GPU feature beyond the module it lives
+// in, and it is not architecture-specific: the shader transcribes the shared
+// K-quant order (`src/ops/quant/kquant_i32_first.rs`), so the check runs
+// wherever the tests run.
+#[cfg(all(test, feature = "vulkan"))]
 pub(crate) mod kquant_parity;
 #[cfg(feature = "vulkan")]
 pub(crate) mod nemotron_h;
@@ -136,6 +137,13 @@ pub fn mark_gpu_broken(reason: &str) {
     if !GPU_BROKEN.swap(true, Ordering::Relaxed) {
         eprintln!("[GPU] Vulkan disabled after error: {reason}. Falling back to CPU.");
     }
+}
+
+/// Clear the process-wide breaker so a test that deliberately failed the
+/// device does not force every later test onto the CPU.
+#[cfg(all(test, feature = "vulkan"))]
+pub fn reset_gpu_broken_for_test() {
+    GPU_BROKEN.store(false, Ordering::Relaxed);
 }
 
 /// The validation layer reports through this callback; without it the layer
@@ -2213,6 +2221,19 @@ impl Copy for GpuBuffer {}
 
 #[cfg(feature = "vulkan")]
 impl VulkanContext {
+    /// Drain a submission that a failure-injection test left uncertain, so the
+    /// next test starts from a known-idle command buffer. Test-only: a real
+    /// run must never pretend the device is healthy after an uncertain submit.
+    #[cfg(test)]
+    pub(crate) fn reset_uncertain_for_test(&self) {
+        if let Ok(mut submission) = self.mutex.lock() {
+            if submission.uncertain {
+                let _ = self.recover_commands(&mut submission);
+                submission.uncertain = false;
+            }
+        }
+    }
+
     pub(crate) fn shutdown(&self) -> Result<(), VulkanError> {
         let mut submission = self
             .mutex

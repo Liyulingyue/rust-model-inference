@@ -1464,9 +1464,10 @@ pub fn dequantize_row_iq2_s(block_bytes: &[u8], output: &mut [f32]) {
             for l in 0..4usize {
                 let dl = if l < 2 { db0 } else { db1 };
                 let qh_shift = 8 - 2 * l;
-                let grid_idx = (qs[l] as u32 | ((qh_byte as u32) << qh_shift) & 0x300) as usize;
+                let lane = ib32 * 4 + l;
+                let grid_idx = (qs[lane] as u32 | ((qh_byte as u32) << qh_shift) & 0x300) as usize;
                 let grid_bytes = grid[grid_idx].to_le_bytes();
-                let s = signs[l];
+                let s = signs[lane];
                 for j in 0..8usize {
                     let sign = if s & mask[j] != 0 { -1.0 } else { 1.0 };
                     output[out_base + l * 8 + j] = dl * (grid_bytes[j] as i8 as f32) * sign;
@@ -2315,11 +2316,16 @@ unsafe fn lanes_i32(v: std::arch::x86_64::__m256i) -> [i32; 8] {
 
 /// The sum of the four i32 lanes of `v`.
 ///
-/// The sum is exact, so the order does not matter. It is written out rather
-/// than done with a shuffle chain: a shuffle chain is faster, but the plain
-/// read is the form whose result the bit-for-bit test against the shared
-/// order pins down. The two forms differ in a few cycles of speed, not in
-/// the sum -- an integer sum has no rounding to lose.
+/// The sum is exact, so the order does not matter. The lanes are read back
+/// out of the register one by one, which reads as a memory round trip but is
+/// not one: the compiler emits a shuffle chain that stays in the vector
+/// registers (checked on rustc 1.75 and 1.100). Writing the chain out by
+/// hand was tried and changes nothing that matters -- the Q4_K kernel's
+/// machine code is the same under `release-fast`, and under `release`'s LTO
+/// settings the compiler already packs this form as tightly (TODO-083) -- so
+/// the plain read stays. It is the form whose result the bit-for-bit test
+/// against the shared order pins down, and it has no shuffle immediates to
+/// decode.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn hsum_epi32_128(v: std::arch::x86_64::__m128i) -> i32 {
@@ -2333,9 +2339,9 @@ unsafe fn hsum_epi32_128(v: std::arch::x86_64::__m128i) -> i32 {
 
 /// The sum of the eight i32 lanes of `v`.
 ///
-/// Like [`hsum_epi32_128`], this reads the lanes out of the register instead
-/// of shuffling them down: the sum is exact, so a shuffle chain would give
-/// the same bits and only save the memory round trip.
+/// Like [`hsum_epi32_128`], this reads the lanes out of the register rather
+/// than shuffling them down, for the same reason: the sum is exact, and the
+/// compiler emits the shuffle chain itself.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn hsum_epi32_256(v: std::arch::x86_64::__m256i) -> i32 {
@@ -2668,9 +2674,8 @@ pub fn vec_dot_q6k_q8k(q6k_data: &[u8], q8k: &[BlockQ8K]) -> f32 {
     }
     #[cfg(target_arch = "aarch64")]
     if crate::ops::has_neon() && std::arch::is_aarch64_feature_detected!("dotprod") {
-        // The dotprod kernel reorganizes the integer grouping for throughput;
-        // it is mathematically equivalent to the scalar reference but not
-        // bit-identical. The Vulkan self-check tolerates the difference.
+        // The dotprod kernel is the canonical Q6_K order; the AVX2 kernel
+        // and the Vulkan shader transcribe it bit for bit.
         return unsafe { neon_k::vec_dot_q6k_q8k_neon(q6k_data, q8k) };
     }
     #[cfg(target_arch = "aarch64")]
@@ -2698,6 +2703,30 @@ pub unsafe fn vec_dot_q6k_q8k_avx2_direct(q6k_data: &[u8], q8k: &[BlockQ8K]) -> 
     vec_dot_q6k_q8k_avx2(q6k_data, q8k)
 }
 
+/// AVX2 SIMD kernel for Q6_K × Q8_K dot product.
+///
+/// Transcribes the canonical Q6_K order -- the dotprod NEON kernel
+/// `neon_k::vec_dot_q6k_q8k_neon`, written out in plain Rust as
+/// `kquant_i32_first::vec_dot_q6k_q8k_i32_first` -- bit for bit, so that
+/// the AVX2 kernel, the NEON kernel and the Vulkan row shader all produce
+/// the same bits on their respective machines.
+///
+/// The integer part is exact, so only its grouping has to match: each of
+/// the eight groups (two chunks of four) splits into two sixteen-element
+/// spans, and each span's products fold into **four integer lanes**, lane
+/// `l` collecting the elements at positions `4l..4l+3` of the span -- one
+/// `vdotq_s32` lane. Both spans of a group are decoded together as one
+/// 32-byte vector: the signed weights are built with nibble / pair-bit
+/// surgery, widened to i16, paired with the widened activations through
+/// `_mm256_madd_epi16` (which yields one i32 per two elements), and merged
+/// into the four lane dots with `_mm256_hadd_epi32` (whose low half is
+/// exactly `vdotq`'s four lanes). The span scale is folded in per span with
+/// `_mm_mullo_epi32`.
+///
+/// The float part is the order itself: **four F32 lane accumulators persist
+/// across the super-blocks, each updated with exactly one fused
+/// `_mm_fmadd_ps` per super-block**, and the final value is the pairwise
+/// tree `(s0 + s1) + (s2 + s3)` that `vaddvq_f32` performs.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn vec_dot_q6k_q8k_avx2(q6k_data: &[u8], q8k: &[BlockQ8K]) -> f32 {
@@ -2705,23 +2734,13 @@ unsafe fn vec_dot_q6k_q8k_avx2(q6k_data: &[u8], q8k: &[BlockQ8K]) -> f32 {
 
     let nb = q8k.len();
 
-    let m3 = _mm256_set1_epi8(3);
     let m15 = _mm256_set1_epi8(15);
+    let m3 = _mm256_set1_epi8(3);
+    let m30 = _mm256_set1_epi8(0x30);
+    let bias32 = _mm256_set1_epi8(32);
 
-    let scale_shuffle: [[u8; 16]; 8] = {
-        let mut tbl = [[0u8; 16]; 8];
-        for i in 0..8 {
-            for j in 0..8 {
-                tbl[i][j] = (i * 2) as u8;
-            }
-            for j in 0..8 {
-                tbl[i][8 + j] = (i * 2 + 1) as u8;
-            }
-        }
-        tbl
-    };
-
-    let mut acc = _mm256_setzero_ps();
+    // The four F32 lanes, one `vfmaq_n_f32` lane each.
+    let mut sums = _mm_setzero_ps();
 
     for i in 0..nb {
         let boff = i * BLOCK_Q6K_SIZE;
@@ -2731,90 +2750,84 @@ unsafe fn vec_dot_q6k_q8k_avx2(q6k_data: &[u8], q8k: &[BlockQ8K]) -> f32 {
 
         let d_raw = u16::from_le_bytes([q6k_data[boff + 208], q6k_data[boff + 209]]);
         let d = f16_to_f32(d_raw) * q8k[i].d;
+        let scales = &q6k_data[boff + 192..boff + 208];
+
+        // The four integer lanes of the super-block.
+        let mut acc = _mm_setzero_si128();
 
         let ql_base = boff;
         let qh_base = boff + 128;
-        let sc_base = boff + 192;
+        let act_base = q8k[i].qs.as_ptr();
 
-        let q8sums = _mm256_loadu_si256(q8k[i].bsums.as_ptr() as *const __m256i);
-        let scales = _mm_loadu_si128(q6k_data.as_ptr().add(sc_base) as *const __m128i);
-        let scales_16 = _mm256_cvtepi8_epi16(scales);
-        let q8sclsub = _mm256_slli_epi32(_mm256_madd_epi16(q8sums, scales_16), 5);
+        for chunk in 0..2usize {
+            let ql_chunk = ql_base + chunk * 64;
+            let qh_chunk = qh_base + chunk * 32;
+            let act_chunk = chunk * 128;
+            let base = chunk * 8;
 
-        let mut sumi = _mm256_setzero_si256();
+            macro_rules! group {
+                ($g:literal) => {{
+                    // Both spans of the group: 32 contiguous ql bytes and 32
+                    // contiguous qh bytes. Low 128 bits = span 0, high = span 1.
+                    let ql_offset = if $g == 1 || $g == 3 { 32 } else { 0 };
+                    let ql = _mm256_loadu_si256(
+                        q6k_data.as_ptr().add(ql_chunk + ql_offset) as *const __m256i
+                    );
+                    let qh = _mm256_loadu_si256(q6k_data.as_ptr().add(qh_chunk) as *const __m256i);
+                    let act =
+                        _mm256_loadu_si256(act_base.add(act_chunk + $g * 32) as *const __m256i);
 
-        let mut is = 0usize;
-        let mut ql_off = ql_base;
-        let mut qh_off = qh_base;
-        let mut q8_off = 0usize;
+                    let nib = if $g == 2 || $g == 3 {
+                        _mm256_and_si256(_mm256_srli_epi16::<4>(ql), m15)
+                    } else {
+                        _mm256_and_si256(ql, m15)
+                    };
+                    // The pair bits for group g live at bit 2g of every qh byte.
+                    let pair = _mm256_and_si256(
+                        _mm256_slli_epi16::<4>(_mm256_and_si256(
+                            _mm256_srli_epi16::<{ 2 * $g }>(qh),
+                            m3,
+                        )),
+                        m30,
+                    );
+                    let w = _mm256_sub_epi8(_mm256_or_si256(nib, pair), bias32);
 
-        for _j in 0..2 {
-            let q4bits1 = _mm256_loadu_si256(q6k_data.as_ptr().add(ql_off) as *const __m256i);
-            ql_off += 32;
-            let q4bits2 = _mm256_loadu_si256(q6k_data.as_ptr().add(ql_off) as *const __m256i);
-            ql_off += 32;
-            let q4bitsH = _mm256_loadu_si256(q6k_data.as_ptr().add(qh_off) as *const __m256i);
-            qh_off += 32;
-
-            let q4h_0 = _mm256_slli_epi16(_mm256_and_si256(q4bitsH, m3), 4);
-            let q4h_1 = _mm256_slli_epi16(_mm256_and_si256(q4bitsH, _mm256_set1_epi8(12)), 2);
-            let q4h_2 = _mm256_and_si256(q4bitsH, _mm256_set1_epi8(48));
-            let q4h_3 = _mm256_srli_epi16(
-                _mm256_and_si256(q4bitsH, _mm256_set1_epi8(-64i32 as i8 as u8 as i8)),
-                2,
-            );
-
-            let q4_0 = _mm256_or_si256(_mm256_and_si256(q4bits1, m15), q4h_0);
-            let q4_1 = _mm256_or_si256(_mm256_and_si256(q4bits2, m15), q4h_1);
-            let q4_2 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q4bits1, 4), m15), q4h_2);
-            let q4_3 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q4bits2, 4), m15), q4h_3);
-
-            let q8_0 = _mm256_loadu_si256(q8k[i].qs.as_ptr().add(q8_off) as *const __m256i);
-            q8_off += 32;
-            let q8_1 = _mm256_loadu_si256(q8k[i].qs.as_ptr().add(q8_off) as *const __m256i);
-            q8_off += 32;
-            let q8_2 = _mm256_loadu_si256(q8k[i].qs.as_ptr().add(q8_off) as *const __m256i);
-            q8_off += 32;
-            let q8_3 = _mm256_loadu_si256(q8k[i].qs.as_ptr().add(q8_off) as *const __m256i);
-            q8_off += 32;
-
-            let mut p16_0 = _mm256_maddubs_epi16(q4_0, q8_0);
-            let mut p16_1 = _mm256_maddubs_epi16(q4_1, q8_1);
-            let mut p16_2 = _mm256_maddubs_epi16(q4_2, q8_2);
-            let mut p16_3 = _mm256_maddubs_epi16(q4_3, q8_3);
-
-            let scale_0 = _mm_shuffle_epi8(
-                scales,
-                _mm_loadu_si128(scale_shuffle[is].as_ptr() as *const __m128i),
-            );
-            let scale_1 = _mm_shuffle_epi8(
-                scales,
-                _mm_loadu_si128(scale_shuffle[is + 1].as_ptr() as *const __m128i),
-            );
-            let scale_2 = _mm_shuffle_epi8(
-                scales,
-                _mm_loadu_si128(scale_shuffle[is + 2].as_ptr() as *const __m128i),
-            );
-            let scale_3 = _mm_shuffle_epi8(
-                scales,
-                _mm_loadu_si128(scale_shuffle[is + 3].as_ptr() as *const __m128i),
-            );
-            is += 4;
-
-            p16_0 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(scale_0), p16_0);
-            p16_1 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(scale_1), p16_1);
-            p16_2 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(scale_2), p16_2);
-            p16_3 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(scale_3), p16_3);
-
-            sumi = _mm256_add_epi32(sumi, _mm256_add_epi32(p16_0, p16_1));
-            sumi = _mm256_add_epi32(sumi, _mm256_add_epi32(p16_2, p16_3));
+                    macro_rules! span {
+                        ($h:literal) => {{
+                            let w16 = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(w, $h));
+                            let a16 = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(act, $h));
+                            // One i32 per two elements; the 128-bit hadd over
+                            // both halves yields the four vdotq lane dots.
+                            let m = _mm256_madd_epi16(w16, a16);
+                            let dot = _mm_hadd_epi32(
+                                _mm256_castsi256_si128(m),
+                                _mm256_extracti128_si256(m, 1),
+                            );
+                            let scale = _mm_set1_epi32(i32::from(scales[base + $g * 2 + $h] as i8));
+                            acc = _mm_add_epi32(acc, _mm_mullo_epi32(dot, scale));
+                        }};
+                    }
+                    span!(0);
+                    span!(1);
+                }};
+            }
+            group!(0);
+            group!(1);
+            group!(2);
+            group!(3);
         }
 
-        sumi = _mm256_sub_epi32(sumi, q8sclsub);
-        acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi), acc);
+        // One fused multiply-add per lane per super-block, like `vfmaq_n_f32`.
+        sums = _mm_fmadd_ps(_mm_set1_ps(d), _mm_cvtepi32_ps(acc), sums);
     }
 
-    crate::ops::hsum_ps(acc)
+    // The pairwise tree `vaddvq_f32` performs over the four lanes.
+    let lanes: [f32; 4] = {
+        let mut arr = [0f32; 4];
+        _mm_storeu_ps(arr.as_mut_ptr(), sums);
+        arr
+    };
+    (lanes[0] + lanes[1]) + (lanes[2] + lanes[3])
 }
 
 #[cfg(all(test, target_arch = "x86_64"))]
