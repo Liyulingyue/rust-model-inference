@@ -34,6 +34,29 @@ pub fn validate_qwen3vl_decoder_mode(
     }
 }
 
+/// The thread count used when `--threads` is not given.
+///
+/// This is a **guard against oversubscription**, not a tuning constant: on a
+/// heavily threaded host the decode step gets *slower* past a point. The
+/// number comes from the 18-core aarch64 box in `docs/develop/TODO.md`
+/// (TODO-052), where 8 threads beat 16 (2 833 ms vs 3 669 ms for 64 tokens)
+/// and 20 (4 212 ms).
+///
+/// It is not the optimum everywhere, and the curve is not a function of the
+/// core count alone:
+///
+/// * On a hybrid Core Ultra 5 125H (4 P + 8 E + 2 LP cores) a small model
+///   decodes ~21% faster on 12 threads than on 8, while 18 threads (every
+///   logical core) is 30% slower than 12.
+/// * On the same machine a large model is flat from 4 to 16 threads: it is
+///   bandwidth-bound, so extra threads buy nothing.
+/// * The two hosts with measured curves want different counts (12 there, 8
+///   here), so no constant fits both.
+///
+/// An explicit `--threads` is honoured as-is, with no cap, so a user on a
+/// hybrid machine can already ask for the count that suits the model.
+/// `scripts/thread-sweep.sh` measures the curve on a new host; the entry in
+/// `docs/develop/TODO.md` tracks what the policy should be.
 pub const DEFAULT_THREAD_CAP: usize = 8;
 
 pub fn resolve_thread_count(requested: usize, available: usize) -> usize {
