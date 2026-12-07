@@ -1253,12 +1253,24 @@ HTTP JSON 与其 trace 1024/1024 位一致、CLI 文本与其 trace 1024/1024 �
   `QWEN3_TTS_MMPROJ`；ModelScope 的 Base-GGUF 仓库只有完整模型（Q8_0 1.85GB），
   没有单独 mmproj，本机未下载；合成测试覆盖 whole-vs-split 与 pool 宽度。
 
+#### 6. FunASR FSMN-VAD 迁到 ComputePool — ✅ 已完成（2026-12-07）
+
+- `FsmnVad` 持有 `Arc<ComputePool>`，`new(source, pool)`；`app/asr/funasr.rs`
+  把已有的 pool 传进来。
+- `vad_linear_fwd` 与 `fsmn_conv_shift` 的 `par_chunks_mut` 改成 `pool.compute`
+  行分区；不再使用的 `SharedMut` 临时结构已删。
+- 新增 `vad_linear_is_bit_identical_across_pool_widths` 与
+  `fsmn_shift_is_bit_identical_across_pool_widths`（1 vs 4 线程逐位）。
+- 真实权重 smoke 未跑：需要 fsmn-vad GGUF（约 2MB）和 FunASR 端到端入口；
+  合成测试覆盖两个并行原语。
+
 **仍开放的部分**：rayon 还服务 audio/diffusion，例如
-`src/models/funasr/vad.rs`、`src/models/idol/*`、`src/models/breeze/*`；
+`src/models/idol/*`、`src/models/breeze/*`；
 ArkTTS 的 codec 仍通过 `conv_transpose1d_causal(..., None)` 走 rayon 回退。
 这些路径没有一起迁，所以
 `rayon` 依赖暂时不能从 `Cargo.toml` 移除；本条从“vision/audio 两池”收窄为
-“audio/diffusion 两池”，vision、ASR mel encoder（含 Omni）与 TTS codec 部分关闭。
+“audio/diffusion 两池”，vision、ASR mel encoder（含 Omni）、TTS codec 与
+FunASR VAD 部分关闭。
 
 **与 GPU 测试隔离契约的关系（2026-12-06）**：测试构建的 GPU 请求是线程级的
 （`GPU_ENABLED_TLS`），只有测试线程和 ComputePool worker 会继承；rayon worker
@@ -1266,8 +1278,9 @@ ArkTTS 的 codec 仍通过 `conv_transpose1d_causal(..., None)` 走 rayon 回退
 所以剩余 rayon 路径不只是“两池统一”问题，也是“GPU 后端选择可预测”的前置条件。
 优先级：① 与 GPU 分支共存的 CPU 回退（`idol/*`、`yue2/vae.rs`、`thx02/forward.rs`、
 `qwen_image_2_1/{dit,vae}.rs`、`longcat/dit.rs`、`timestral/*`、`arktts/*`）——
-保证 GPU 决策只发生在调用线程或 ComputePool；② 纯 CPU 批处理（FunASR VAD、
-Breeze）——按原计划迁（ASR mel encoder 见第 4 节，TTS codec conv 见第 5 节）。
+保证 GPU 决策只发生在调用线程或 ComputePool；② 纯 CPU 批处理（Breeze）——
+按原计划迁（ASR mel encoder 见第 4 节，TTS codec conv 见第 5 节，FunASR VAD
+见第 6 节）。
 
 注意：**这一条不修第 2 条**（vision 输出已证逐位相同）。
 
