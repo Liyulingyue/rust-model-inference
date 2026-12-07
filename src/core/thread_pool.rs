@@ -166,6 +166,9 @@ struct Inner {
     parked: AtomicUsize,
     #[cfg(feature = "vulkan")]
     gpu_matmul_disabled: AtomicBool,
+    /// Snapshot of the dispatching thread's test-scoped GPU request.
+    #[cfg(all(test, feature = "vulkan"))]
+    gpu_requested: AtomicBool,
     #[cfg(all(test, feature = "vulkan"))]
     gpu_disabled_workers: AtomicUsize,
 }
@@ -210,6 +213,8 @@ impl ComputePool {
                     #[cfg(feature = "vulkan")]
                     gpu_matmul_disabled: AtomicBool::new(false),
                     #[cfg(all(test, feature = "vulkan"))]
+                    gpu_requested: AtomicBool::new(false),
+                    #[cfg(all(test, feature = "vulkan"))]
                     gpu_disabled_workers: AtomicUsize::new(0),
                 }),
                 threads: Vec::new(),
@@ -231,6 +236,8 @@ impl ComputePool {
             parked: AtomicUsize::new(0),
             #[cfg(feature = "vulkan")]
             gpu_matmul_disabled: AtomicBool::new(false),
+            #[cfg(all(test, feature = "vulkan"))]
+            gpu_requested: AtomicBool::new(false),
             #[cfg(all(test, feature = "vulkan"))]
             gpu_disabled_workers: AtomicUsize::new(0),
         });
@@ -356,6 +363,10 @@ impl ComputePool {
         self.inner
             .gpu_matmul_disabled
             .store(gpu_matmul_disabled(), Ordering::Relaxed);
+        #[cfg(all(test, feature = "vulkan"))]
+        self.inner
+            .gpu_requested
+            .store(crate::ops::gpu_requested(), Ordering::Relaxed);
         std::sync::atomic::fence(Ordering::SeqCst);
 
         // Publish: epoch increment signals workers to start
@@ -410,12 +421,19 @@ impl ComputePool {
 
         let barrier = Arc::new(std::sync::Barrier::new(self.n_threads));
         let mut handles = Vec::with_capacity(self.n_threads - 1);
+        #[cfg(all(test, feature = "vulkan"))]
+        let gpu_requested = crate::ops::gpu_requested();
         for tid in 1..self.n_threads {
             let barrier = barrier.clone();
             let inner = self.inner.clone();
             let f = f.clone();
             let handle = std::thread::spawn(move || {
                 barrier.wait();
+                #[cfg(all(test, feature = "vulkan"))]
+                {
+                    crate::ops::float::mark_compute_pool_worker();
+                    crate::ops::float::set_thread_gpu_requested(gpu_requested);
+                }
                 let mut chunk_id = inner.chunk_counter.fetch_add(1, Ordering::Relaxed);
                 loop {
                     if chunk_id >= n_chunks {
@@ -488,6 +506,8 @@ impl Drop for ComputePool {
 }
 
 fn worker_loop(tid: usize, n_threads: usize, inner: &Inner) {
+    #[cfg(all(test, feature = "vulkan"))]
+    crate::ops::float::mark_compute_pool_worker();
     let mut my_epoch: u32 = 0;
     loop {
         // An idle worker must not hold a core. The chunked path spawns
@@ -561,6 +581,10 @@ fn worker_loop(tid: usize, n_threads: usize, inner: &Inner) {
             }
             #[cfg(feature = "vulkan")]
             let _gpu_matmul_scope = GpuMatmulScope::set(gpu_matmul_disabled);
+            #[cfg(all(test, feature = "vulkan"))]
+            crate::ops::float::set_thread_gpu_requested(
+                inner.gpu_requested.load(Ordering::Acquire),
+            );
             let f: CallFn = unsafe { std::mem::transmute(call_fn) };
             unsafe {
                 f(tid, n_threads, call_data);
