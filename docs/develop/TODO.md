@@ -560,6 +560,13 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
 
 ## Low Priority
 
+- [ ] **Ternary Bonsai 2.5 的视频输入未纳入支持范围** — `MODEL_LIST` /
+      `SUPPORTED_MODELS` 只声明文本、图像、JEV 和贪心文本 MTP；`qwen35` 的
+      `--video` 路径（`encode_qwen35_frame_pairs` + `expand_qwen35_video`）没有用
+      Bonsai 的 Prism Hadamard 权重做过真实权重验证，HTTP `/v1/video/chat` 也未测。
+      当前不要把视频算作支持；需要时补 CPU / 严格 Vulkan 的视频 parity（帧对、
+      时间戳 marker、占位符 ID），再更新模型列表。
+
 - [ ] **集中解析 Qwen3-VL 推理开关**。模型加载时将
       `qwen3vl.weight_only_projections`、`qwen3vl.vulkan_f32_kv` 和
       `qwen3vl.compensated_rms_norm` 一次解析到类型化配置，供 prefill、session
