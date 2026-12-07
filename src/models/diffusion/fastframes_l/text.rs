@@ -293,3 +293,38 @@ pub(in crate::models::diffusion) fn clean(text: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::clean;
+
+    /// The upstream tokenizer cleans a prompt with `ftfy.fix_text`, two rounds
+    /// of `html.unescape` and a whitespace cleanup. The Rust side has to reach
+    /// the same text, because the text tower hashes it.
+    #[test]
+    fn the_prompt_cleaning_matches_the_upstream_tokenizer() {
+        let cases = [
+            ("a plain prompt", "a plain prompt"),
+            ("a < b & c", "a < b & c"),
+            ("a < b &amp; c", "a < b & c"),
+            ("&amp;amp;amp;", "&"),
+            ("&amp;amp;amp;amp;", "&"),
+            ("quotes ‘like’ and “this”", "quotes 'like' and \"this\""),
+            (
+                "fullwidth ＡＢ and ligature ﬁne",
+                "fullwidth AB and ligature fine",
+            ),
+            ("  spaces   and\ttabs  ", "spaces and tabs"),
+            ("line\nbreaks\r\nhere", "line breaks here"),
+            (
+                "terminal \u{1b}[31mred\u{1b}[0m escape",
+                "terminal red escape",
+            ),
+            ("emoji 😀 stays", "emoji 😀 stays"),
+            ("<|im_start|>user<|im_end|>", "<|im_start|>user<|im_end|>"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(clean(input), expected, "input {input:?}");
+        }
+    }
+}
