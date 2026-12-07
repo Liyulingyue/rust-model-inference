@@ -41,13 +41,11 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       把每层的多个投影合成一次提交（共享 linear executor 已有 `run_group`），以及把
       NAR 的 prefix+velocity 两次前向的合成一次提交；设备侧 GEMV 的效率也需要单独看
       （每 workgroup 64 输出通道 × 32 帧的 tiling 对 rows=1 是否合适）。
-- [ ] **aarch64 的 Q2_K / Q3_K / Q6_K 仍与本机 CPU 内核不逐位一致** —
-      2026-12-01 实测：Q2_K 380/512 不同（1 ULP）、Q3_K 400/512（1 ULP）、
-      Q6_K 354/512（18 ULP）。Q2_K/Q3_K 的本机 CPU 内核是**标量**版而 GPU
-      shader 转录的是 AVX2 结构；Q6_K 的本机 CPU 内核是 **NEON** 版而 GPU 走
-      可移植结构。⇒ 「Q4_K/Q5_K 之外的 K-quant 在 GPU 上与 CPU 逐位一致」
-      现在**不成立**。
-      详见 [TODO-081](#todo-081-aarch64-的-q2_kq3_kq6_k-仍与本机-cpu-内核不逐位一致)。
+- [x] **aarch64 的 Q2_K / Q3_K / Q6_K 仍与本机 CPU 内核不逐位一致** —
+      2026-12-07 完成：三格式各定规范顺序（Q2_K/Q3_K = 标量、Q6_K = NEON
+      dotprod / i32-first），AVX2 内核与 GPU row shader 全部对齐，
+      `vk_ops_check` 三格式 `exact_bits=true`；aarch64 侧 CPU 内核未动一个
+      字节、由构造保证。详见 TODO-081。
 - [ ] **AVX-VNNI int8 dot 加速**（前提已修正：真正的目标是 **AVX-VNNI-INT8 的
       `_mm256_dpbssd_epi32`**，待做）— 详见 [TODO-AVX-VNNI](#todo-avx-vnni-int8-dot-加速)。
       原条目的两处前提错误已查证并实测（2026-11-21，Meteor Lake dev box）：
@@ -4539,7 +4537,57 @@ let host_writes_early = self.ops.staging.is_none();
 `src/vulkan/ops.rs`（`BatchedLinearRuntime::matmul_rows`）、
 [SUPPORTED_MODELS.md](SUPPORTED_MODELS.md)（Idol 行）。
 
-### TODO-081: aarch64 的 Q2_K/Q3_K/Q6_K 仍与本机 CPU 内核不逐位一致
+### TODO-081: aarch64 的 Q2_K/Q3_K/Q6_K 仍与本机 CPU 内核不逐位一致 — ✅ 已完成（2026-12-07）
+
+**状态：Q2_K / Q3_K / Q6_K 已修复并验证**（2026-12-07，x86_64 + NVIDIA L20 实测；
+aarch64 侧由构造保证）。三个格式各定一份「规范顺序」，CPU 内核与 GPU shader
+全部对齐，Q6_K 的 `push[14]` 可移植模式删除（shader 只剩单一路径，网格从
+8 行/WG 改 16 行/WG = 4 lane/行）：
+
+| 格式 | 规范顺序（事实来源） | 平台无关参考 | x86 AVX2 内核 | GPU row shader |
+|---|---|---|---|---|
+| Q2_K | 标量内核 `vec_dot_q2k_q8k_scalar` | 标量即参考 | 重写为标量顺序（逐位 = 标量） | 重写为标量顺序 |
+| Q3_K | 标量内核 `vec_dot_q3k_q8k_scalar` | 标量即参考 | 重写为标量顺序（逐位 = 标量） | 重写为标量顺序 |
+| Q6_K | NEON dotprod 内核 `vec_dot_q6k_q8k_neon` | `kquant_i32_first::vec_dot_q6k_q8k_i32_first`（新增） | 重写为 i32-first 4-lane（逐位 = 参考） | 重写为 4-lane 单一路径 |
+
+与 TODO-080 不同的是做法：Q4_K/Q5_K 是「两套实现统一成新规范」，这三个格式
+**没有**架构矛盾要消（Q2_K/Q3_K 只有标量实现，Q6_K 的 NEON 内核本来就是唯一
+的 SIMD 实现），所以是把**现有那一份**定成规范——Q6_K 参考实现的逐位一致性由
+aarch64 上的 `q6k_reference_matches_the_neon_kernel` 直接断言。
+
+「标量顺序」的浮点尾部（这是差 1 ULP 的根源，整数部分本来就精确）：`d_total`
+一次舍入乘；8 次顺序**不融合**的 `total += d_total*float(aux32[l])`；Q2_K 的
+min 修正 `total -= dmin*q8_scale*float(sumi)`（左结合两次乘，dmin 不预乘、不取负）。
+
+**x86_64 + NVIDIA L20 的复核**（本机，分支 `fix/kquant-q2-q3-q6-shared-order`）：
+
+| 检查 | 结果 |
+|---|---|
+| `ops::quant::` 全套 | 58 passed |
+| `ops::quant::kquant_i32_first::tests::`（CI 同套） | 8 passed，q2k/q3k/q6k 的 AVX2 内核逐位 = 各自规范 |
+| `vulkan::kquant_parity::tests::`（九份 shader 的 CPU 重放矩阵） | 4 passed：q2k/q3k 逐位 = 标量、q4k/q5k/q6k 逐位 = 规范顺序，语句 pin 与变异全绿 |
+| `vulkan::matmul_iq::gpu_cpu_parity`（L20，合成 + Qwen3-0.6B UD-Q2_K_XL/Q3_K_XL 真权重 + Hy-MT3 MoE 专家路径） | 6 passed + 1 ignored（合成权重测试 `--ignored` 跑：五格式 × rows 1/4 × n_in 256/2048/3072 全逐位） |
+| `vk_ops_check --formats q2_k,q3_k,q6_k --rows 4`（L20） | batched_matmul `exact_bits=true`（三格式 × 515/1027/3587 stride）；matvec `max_abs=0.000e0` |
+| 全量 `cargo test --lib --features vulkan`（合并 main `e7c7e45e` 后） | 2241 passed / 6 failed：5 条在 main 原样复现（loader 指针断言 + zdt vision ×4），1 条全量并行下偶发、隔离即绿 |
+
+**aarch64 由构造保证**：Q2_K/Q3_K 的 CPU 派发只有「AVX2（= 标量顺序）或标量」
+两条路，没有 NEON 变体；Q6_K 的 dotprod NEON 内核就是规范顺序本身。仍不逐位
+的角落：aarch64 无 dotprod（`vec_dot_q6k_q8k_neon_bits`，标量顺序的 vmull 内核）
+与无 AVX2 的 x86（标量内核）——`vk_ops_check` 对 Q6_K 保持 3e-3 容差正是为这两个
+角落，输出正确、只差最后几位。
+
+**数值影响**：x86 上 CPU 数值会变（三个 AVX2 内核重写）；aarch64 的 CPU 一个
+字节不变（NEON q6k 本来就是规范，q2k/q3k 无 NEON 内核）；GPU 的 q2k/q3k/q6k
+row shader 输出在任何 SIMD 主机上与 CPU 逐位一致。
+
+**与 TODO-082（已收案）的衔接**：TODO-082 在 main 上把 `kquant_parity.rs` 扩成了
+「转录 + 语句 pin + 变异」框架（row/cooperative/tiled × Q4_K/Q5_K，合成权重设备
+测试进 CI Lavapipe）。本分支合入时把 q2k/q3k/q6k 三份 row 转录**接进同一框架**：
+`TRANSCRIPTIONS` 九格（`f16_fields` 按格式给出 f16 字段偏移，`usable_weights` 泛化），
+合成权重设备测试扩到五格式（Q6_K 与 Q5_K 一样在软件 ICD 上按 `fma` 不融合容差
+`1.2e-7·terms` 对待，q6_k 的 term magnitudes 同样由 vectors 提供）。
+
+#### 原条目的记录（2026-12-01）
 
 2026-12-01 在 aarch64 上实测（合成权重，n_in=1024、rows=4、n_out=128，
 Q4_K/Q5_K 之外的三个 K-quant 格式）：
