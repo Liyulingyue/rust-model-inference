@@ -77,8 +77,10 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       `borrowed_f32_preserves_owned_kernel_bits_without_copying` 已断言 borrowed 与 owned 的输出
       逐位相同，且已覆盖未对齐回退分支。
       **2026-12-06 完成**：已拆成 `#[cfg(target_endian = "little")]` / `#[cfg(target_endian = "big")]`
-      两块；BE 上删掉分支会编译失败。`load_weight_any` 与 `load_static_weight` 现在拒绝未
-      4 字节对齐的 F32 张量，不再静默整份拷贝。commit `9ab08693`。
+      两块；BE 上删掉分支会编译失败。`load_weight_any` 拒绝未 4 字节对齐的 F32；
+      `load_static_weight` 只在借用路径（source 声明
+      `borrowed_static_f32_weights() == true`）要求对齐，非借用路径
+      解码成 owned `QuantizedTensor::F32`，不再依赖 source 生命周期。commit `9ab08693`。
 - [x] **F32 内核改成"永远借字节"，与 F16/BF16 同构，删掉 `Cow`** — `F32Kernel<'a>` 是全仓唯一
       带 `Cow` 的权重类型（`Cow<'a, [f32]>`，因为要同时支持"借 GGUF 字节"和"拥有拷贝"），而
       `F16Weight<'a>`/`BF16Weight<'a>`/`F16Kernel<'a>`/`BF16Kernel<'a>` 全都是 `weight: &'a [u8]`
@@ -101,6 +103,11 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       BE 回落 scalar。`f32_slice` 在对齐 LE 上仍零拷贝，否则一次性解码到 `OnceLock`。
       commit `75c30fd3`。字节的 `Cow` 仍保留给 `F32Kernel::new(Vec<f32>)` / `QTensorOwned`
       这类内存所有权调用方；如果要求与 F16/BF16 的裸 `&[u8]` 完全同构，见下面的 follow-up。
+      **2026-12-06 补修**：bytes-only 让 `load_static_weight` 的非借用 F32 路径也借了 source
+      字节（`transmute` 成 `'static`），source drop 后仍在使用；
+      `core::loader::tests::static_f32_weight_borrows_aligned_source_and_preserves_matmul`
+      抓到这个回归。非借用路径现在解码成 owned `QuantizedTensor::F32`，借用路径保留
+      零拷贝与对齐检查。
 - [ ] **`_ggml` 后缀函数的收口** — 仓库原则是「实现并采用 `dot_f32` 这样的函数，
       尽量不采用 `dot_f32_ggml` 这样的函数，仅当无法绕开时才使用」（浮点加法不满足
       结合律，ggml 的累加结构既不是精度最优也不是速度最优）。当前仓库里已有一批
