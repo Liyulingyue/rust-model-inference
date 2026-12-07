@@ -49,6 +49,20 @@ Token IDs and tensor dimensions are compared exactly. Floating-point tensors,
 packed weight paths and decoded pixels use the thresholds in `compare.py`.
 The RGB comparison uses decoder output before MP4 encoding.
 
+The released pipeline samples the input images itself, so the fixture can ask
+for the cases that sampling decides: `--slots head,front,left` populates three
+of the five character slots, `--reference-size 64` asks for a reference that
+has to be resized, and `--first-size 48x48` asks for a first frame whose
+aspect ratio differs from the canvas. The reference resizes the references with
+a bicubic filter and fits the first frame onto the canvas, and the Rust side
+has to sample the same way.
+
+```sh
+python tools/oracle/abot_world_iris/run_reference.py --oracle "$ORACLE" \
+  --weights "$IRIS_RELEASE" --inputs "$PWD/target/iris3-inputs" \
+  --output "$PWD/target/iris3-reference" --slots head,front,left
+```
+
 Two blocks never reach the 21-latent attention window, so `--blocks 9` extends
 the same fixture to nine blocks (28 latents). The window evicts from block 6 on,
 and the extra checkpoints cover the eviction path. The runtime records one

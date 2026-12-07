@@ -420,6 +420,43 @@ Not covered by this reproduction: the F16, F32, Q4_0, Q4_1, Q4_K, Q5_K and
 Q6_K DiT storages, the 1280 × 704 default canvas, and a long interactive
 session. The Auto backend was not exercised.
 
+### The input images have to be sampled the way Pillow samples them
+
+The released pipeline preprocesses the character references and the first frame
+before the encoder sees them: a reference is resized to `ref_resolution` with
+`Image.BICUBIC`, and the first frame is scaled to cover the canvas and cropped
+with `ImageOps.fit`. The Rust side resized both with the `image` crate's
+`FilterType::CatmullRom`, which is not the same filter. The crate's
+`CatmullRom` is a cubic B-spline (`bc_cubic_spline(x, 0.0, 0.5)`), while
+Pillow's bicubic is the Keys kernel with `a = -0.5`, and the two also sample
+half a pixel apart.
+
+The difference is invisible while every image already has the target size,
+which is why the earlier fixture missed it. A reference that has to be resized
+from 32 × 32 to 64 × 64 drifted through the whole rollout: 57 of 86 checks
+passed, the worst relative RMSE was 0.107 against a threshold of 0.010, and
+the divergence started at `iris.dit.layer.29` and never recovered.
+
+The Rust side now samples the images the way Pillow does. The resampler
+follows `src/libImaging/Resample.c` of Pillow 13.0.0: the filter window of
+every output pixel, the normalized weights, the 22-bit fixed point the weights
+are rounded into, the int32 accumulator that starts at half a unit, and the
+eight bit clip after every pass. The unit test pins the pixels Pillow
+produces for a gradient, for both the resize and the fit.
+
+| Case | Backend | Checks | Max relative RMSE |
+| --- | --- | ---: | ---: |
+| Default fixture (every image already has the target size) | CPU | 86/86 | 7.47e-5 |
+| Default fixture | strict Vulkan | 86/86 | 8.14e-5 |
+| Three character slots (`head`, `front`, `left`) | CPU | 86/86 | 2.44e-4 |
+| A reference resized from 32 × 32 to 64 × 64 | CPU | 86/86 | 1.75e-4 |
+| A first frame of 48 × 48 fitted onto the 64 × 32 canvas | CPU | 86/86 | 2.32e-4 |
+
+The resized-reference row was 57/86 with a worst relative RMSE of 0.107 before
+the resampler was replaced. The default fixture is unchanged: its MP4 file
+still hashes to `c33f662fe6aa3a3981e02946ab493984`, because every image in it
+already has the target size and both sides then copy the pixels.
+
 ## Boundaries
 
 The fixed input validates short rollout numerical parity, request handling,
@@ -431,4 +468,7 @@ placement following the shared operators' capability checks. The window
 eviction path is covered by the nine-block fixture of the second host, but
 only for the 64 × 32 canvas; the seven untested DiT storages, the default
 canvas and the Auto backend still carry their own performance and memory
-behavior.
+behavior. The input sampling is covered for a reference that has to be
+resized, for three of the five character slots and for a first frame whose
+aspect ratio differs from the canvas, all on the 64 × 32 canvas; a reference
+image that is not a square is not covered.

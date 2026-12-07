@@ -11,11 +11,12 @@ from unittest.mock import patch
 
 import numpy as np
 import torch
-from PIL import Image
+from PIL import Image, ImageOps
 from safetensors.torch import load_file
 
 COMMIT = "bb5303ebf3b4a85c80ce471a66072f4a7ff41ba9"
 WIDTH, HEIGHT, REFERENCE = 64, 32, 32
+REFERENCE_SLOTS = ("head", "front", "left", "right", "back")
 PROMPT = "A calm walk in an old town.  雨后的街道 &amp; lanterns."
 LOCALS = (
     "The camera moves forward.", "镜头慢慢向左转。",
@@ -27,14 +28,20 @@ LOCALS = (
 KEYS = ("W", "IJ", "A", "S", "D", "K", "L", "WA", "WS")
 
 
-def create_inputs(directory, blocks=2):
+def create_inputs(directory, blocks=2, slots=("head",), reference_size=REFERENCE,
+                  first_size=None):
     directory.mkdir(parents=True, exist_ok=True)
-    y, x = np.indices((HEIGHT, WIDTH))
+    if first_size is None:
+        first_size = (WIDTH, HEIGHT)
+    y, x = np.indices(first_size[::-1])
     frame = np.stack(((19 * x + 3 * y) % 256, (3 * x + 13 * y) % 256, (x + 9 * y) % 256), axis=-1)
     Image.fromarray(frame.astype(np.uint8)).save(directory / "first.png")
-    y, x = np.indices((REFERENCE, REFERENCE))
-    ref = np.stack(((x * 11 + y * 5) % 256, x * 6, y * 7), axis=-1)
-    Image.fromarray(ref.astype(np.uint8)).save(directory / "head.png")
+    for index, name in enumerate(REFERENCE_SLOTS):
+        if name not in slots:
+            continue
+        y, x = np.indices((REFERENCE, REFERENCE))
+        ref = np.stack((((x * 11 + y * 5 + index * 37) % 256), x * 6, y * 7), axis=-1)
+        Image.fromarray(ref.astype(np.uint8)).save(directory / f"{name}.png")
     rng = torch.Generator(device="cpu").manual_seed(42)
     shape = (1, 3, 48, HEIGHT // 16, WIDTH // 16)
     steps = 4
@@ -42,9 +49,10 @@ def create_inputs(directory, blocks=2):
     noise = torch.stack([torch.randn(shape, generator=rng) for _ in range(samples)]).reshape(blocks, steps, *shape)
     noise.numpy().astype("<f4").tofile(directory / "noise.f32")
     request = dict(prompt=PROMPT, first_frame=str(directory / "first.png"), keys=KEYS[0],
-                   references={"head": str(directory / "head.png")}, local_prompt=LOCALS[0],
+                   references={name: str(directory / f"{name}.png") for name in slots},
+                   local_prompt=LOCALS[0],
                    width=WIDTH, height=HEIGHT, blocks=blocks, fps=16, seed=42,
-                   reference_size=REFERENCE,
+                   reference_size=reference_size,
                    changes=[dict(block=b, keys=KEYS[b], local_prompt=LOCALS[b])
                             for b in range(1, blocks)])
     (directory / "request.json").write_text(json.dumps(request, ensure_ascii=False))
@@ -99,13 +107,18 @@ def official_text(root, device, dtype, trace, blocks=2):
             for p in LOCALS[:blocks]]
 
 
-def official_images(root, inputs, device, dtype, trace):
+def official_images(root, inputs, device, dtype, trace, reference_size=32):
     from abot_world.iris.utils.wan_wrapper import WanVAEWrapper
 
     encoder = WanVAEWrapper(pretrained_path=str(root / "Wan2.2_VAE.pth")).to(device, dtype)
 
     def latent(path, first=False):
         image = Image.open(path).convert("RGB")
+        if first:
+            # The released pipeline fits the first frame onto the canvas, so
+            # the aspect ratio is kept and the overflow is cropped away.
+            image = ImageOps.fit(image, (WIDTH, HEIGHT), method=Image.BICUBIC,
+                                 centering=(0.5, 0.5))
         pixels = torch.from_numpy(np.array(image)).permute(2, 0, 1)[None, :, None]
         if first:
             pixels = pixels.to(device=device, dtype=dtype).mul_(2.0 / 255.0).sub_(1.0)
@@ -113,10 +126,29 @@ def official_images(root, inputs, device, dtype, trace):
             pixels = (pixels.float() / 127.5 - 1.0).to(device=device, dtype=dtype)
         return encoder.encode_to_latent(pixels).to(dtype)
 
+    def reference(path):
+        # The released pipeline resizes an auxiliary reference to the
+        # resolution with a bicubic filter before the encoder sees it.
+        image = Image.open(path).convert("RGB").resize(
+            (reference_size, reference_size), Image.BICUBIC)
+        pixels = torch.from_numpy(np.array(image, dtype=np.float32) / 127.5 - 1.0)
+        pixels = pixels.permute(2, 0, 1)[None, :, None]
+        pixels = pixels.to(device=device, dtype=dtype)
+        return encoder.encode_to_latent(pixels).to(dtype).permute(0, 2, 1, 3, 4)
+
     first = latent(inputs / "first.png", True)
     trace("iris.first_frame", first[0].permute(1, 0, 2, 3))
-    refs = latent(inputs / "head.png").permute(0, 2, 1, 3, 4)
-    refs = torch.cat((refs[:, None], refs.new_zeros((1, 4, *refs.shape[1:]))), dim=1)
+    # The five character slots keep the released order, and a slot without an
+    # image is masked rather than dropped.
+    slots = []
+    for name in REFERENCE_SLOTS:
+        path = inputs / f"{name}.png"
+        if path.exists():
+            slots.append(reference(path)[0])
+        else:
+            slots.append(torch.zeros(48, 1, reference_size // 16, reference_size // 16,
+                                     device=device, dtype=dtype))
+    refs = torch.stack(slots, dim=0)[None]
     return first, refs
 
 
@@ -208,13 +240,16 @@ def run(args):
     device = torch.device(args.device)
     dtype = torch.bfloat16 if args.native_bf16 else torch.float32
     trace = Trace(args.output)
-    noise = create_inputs(args.inputs, args.blocks).to(device=device, dtype=dtype)
+    noise = create_inputs(args.inputs, args.blocks, args.slots,
+                          args.reference_size,
+                          args.first_size).to(device=device, dtype=dtype)
     torch.set_num_threads(4)
     if device.type == "cuda":
         torch.cuda.synchronize(device)
     started = time.perf_counter()
     texts = official_text(args.weights, device, dtype, trace, args.blocks)
-    first, refs = official_images(args.weights, args.inputs, device, dtype, trace)
+    first, refs = official_images(args.weights, args.inputs, device, dtype, trace,
+                                  args.reference_size)
     generator = official_generator(args.weights, device, dtype, args.gguf, args.match_f16_inputs)
     pipeline = CausalInferencePipeline.__new__(CausalInferencePipeline)
     torch.nn.Module.__init__(pipeline)
@@ -229,7 +264,11 @@ def run(args):
     pipeline.vae = None
     pipeline.conditional_dict = dict(
         first_frame_latents=first, ref_latents=refs,
-        ref_mask=torch.tensor([[1, 0, 0, 0, 0]], device=device),
+        # A slot without an image is masked, which is what the runtime
+        # expresses with a zero reference token.
+        ref_mask=torch.tensor(
+            [[float((args.inputs / f"{name}.png").exists()) for name in REFERENCE_SLOTS]],
+            device=device),
     )
     pipeline.kv_cache1 = None
     pipeline.denoising_step_list = generator.scheduler.timesteps[[0, 250, 500, 750]]
@@ -329,10 +368,24 @@ def main():
     parser.add_argument("--match-f16-inputs", action="store_true",
                         help="round inputs to F16-stored DiT projections before F32 computation")
     parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--slots", default="head",
+                        help="comma-separated character slots to populate")
+    parser.add_argument("--reference-size", type=int, default=REFERENCE,
+                        help="the resolution the character references are resized to")
+    parser.add_argument("--first-size", default=None,
+                        help="the size of the first frame, as WIDTHxHEIGHT; the "
+                             "default matches the canvas")
     parser.add_argument("--blocks", type=int, default=2, choices=range(1, len(KEYS) + 1),
                         help="rollout length; the 21-latent attention window only "
                              "evicts from block 6 on")
     args = parser.parse_args()
+    if args.first_size is not None:
+        width, _, height = args.first_size.partition("x")
+        args.first_size = (int(width), int(height))
+    args.slots = tuple(name for name in args.slots.split(",") if name)
+    for name in args.slots:
+        if name not in REFERENCE_SLOTS:
+            parser.error(f"unknown reference slot {name}")
     if args.match_f16_inputs and (args.gguf is None or args.native_bf16):
         parser.error("--match-f16-inputs requires --gguf with F32 computation")
     run(args)

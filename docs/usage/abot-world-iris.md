@@ -55,6 +55,9 @@ rust-model-inference --model models/iris-bf16.gguf --mmproj models/iris-tae.gguf
 directory. Dimensions must be positive multiples of 32, with sides up to 1280
 and an area up to 1280 × 704. The default resolution is 1280 × 704.
 `reference_size` is a multiple of 32 from 32 to 512 and defaults to 512.
+A reference that does not have that size is resized to it, and the first frame
+is scaled to cover the canvas and cropped, both the way the released pipeline
+samples them.
 The reference keys are `head`, `front`, `left`, `right` and `back`. Omitted
 slots are masked. Controls change at zero-based block indices and persist until
 updated. An empty `keys` releases all keys. The valid movement and camera keys

@@ -2,6 +2,7 @@
 mod decoder;
 mod dit;
 mod fantasy;
+mod resize;
 
 use super::dreamx::{text::DreamXTextEncoder, video_vae::Wan22Vae};
 use super::fastframes_l::clean_wan_prompt;
@@ -9,7 +10,7 @@ use crate::compute::ComputePolicy;
 use crate::core::{rng::TorchMt19937, tensor::TensorSource, thread_pool::ComputePool};
 use decoder::Decoder;
 use dit::{Dit, Forward, Grid};
-use image::{imageops::FilterType, DynamicImage, RgbImage};
+use image::RgbImage;
 use serde::Deserialize;
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -278,13 +279,9 @@ impl Engine {
         let image = if first_frame.dimensions() == (options.width as u32, options.height as u32) {
             first_frame.clone()
         } else {
-            DynamicImage::ImageRgb8(first_frame.clone())
-                .resize_to_fill(
-                    options.width as u32,
-                    options.height as u32,
-                    FilterType::CatmullRom,
-                )
-                .to_rgb8()
+            // The released pipeline fits the first frame onto the canvas, so the
+            // aspect ratio is kept and the overflow is cropped away.
+            resize::fit(first_frame, options.width as u32, options.height as u32)
         };
         let initial = self.vae.encode_first_frame_untiled(&image)?.into_values();
         trace("iris.first_frame", &latent_dims, &initial);
@@ -294,12 +291,9 @@ impl Engine {
                 image
                     .as_ref()
                     .map(|image| {
-                        let image = image::imageops::resize(
-                            image,
-                            r as u32,
-                            r as u32,
-                            FilterType::CatmullRom,
-                        );
+                        // The released pipeline resizes a reference with a
+                        // bicubic filter before the encoder sees it.
+                        let image = resize::resize(image, r as u32, r as u32);
                         self.vae
                             .encode_first_frame_untiled(&image)
                             .map(|latent| latent.into_values())
