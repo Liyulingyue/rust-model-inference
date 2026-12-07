@@ -423,9 +423,10 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
 
 
 - [x] **Vela3 的 F32 权重路径每次投影都整份拷贝** —
-      2026-12-05 结案：**#309 已经修掉**。`QuantizedTensor::from_bytes` 对 F32 现在返回
-      **`F32Bytes`**（借用 `&[u8]`，零拷贝），不再 `collect()` 成 `Vec<f32>`；
-      Vela3 的 `tensor.rs:155/215` 走的正是 `from_bytes`，所以 `d3.rs` 的
+      2026-12-06 结案：**#309 已经修掉**（`b22bf0a5`）。`QuantizedTensor::from_bytes`
+      对 F32 现在返回 **`F32Bytes`**（借用 `&[u8]`，零拷贝），不再 `collect()` 成
+      `Vec<f32>`；Vela3 的 `tensor.rs:155`（`linear()`）与 `tensor.rs:215`
+      （`linear_lora()` 的 base）走的正是 `from_bytes`，所以 `d3.rs:817` 的
       `project()` 每层每投影不再拷贝整份权重。`F32 { data: Vec<f32> }` 只剩给"运行时
       构造矩阵"的调用方用。
 - [x] **x86 上跑全量 lib 测试套件有 13 个失败（origin/main 上同样失败）** —
