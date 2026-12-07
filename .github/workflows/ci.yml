@@ -121,6 +121,23 @@ jobs:
           cargo test --locked --lib --no-run --message-format=json > target/x86-test-build.jsonl
           test_bin=$(python3 -c 'import json; print(next(r["executable"] for line in open("target/x86-test-build.jsonl") if (r := json.loads(line)).get("executable") and r["target"]["kind"] == ["lib"]))')
           qemu-x86_64 -cpu Haswell,-f16c "$test_bin" --exact ops::kernel::q8_0::dispatch::tests::avx2_without_f16c_uses_scalar --ignored
+      # The AVX2 kernels are `#[target_feature(enable = "avx2", enable = "fma")]`,
+      # so a test that reaches one of them on a host without AVX2 takes a
+      # SIGILL -- and a SIGILL kills the whole test process, so every test
+      # queued after it never runs and the failure list comes out incomplete.
+      # That is exactly how the AVX-512 modules behaved before they grew the
+      # same guard. Nehalem has neither AVX2 nor FMA, so it stands in for
+      # such a host: each module has to skip its assertions instead of
+      # trapping.
+      - name: The AVX2 test modules skip on a host without AVX2
+        run: |
+          sudo apt-get update && sudo apt-get install -y qemu-user
+          cargo test --locked --lib --no-run --message-format=json > target/x86-avx2-test-build.jsonl
+          test_bin=$(python3 -c 'import json; print(next(r["executable"] for line in open("target/x86-avx2-test-build.jsonl") if (r := json.loads(line)).get("executable") and r["target"]["kind"] == ["lib"]))')
+          for module in ops::kernel::bf16::avx2 ops::kernel::f16::avx2 ops::kernel::f32::avx2 ops::kernel::q4_0::avx2 ops::kernel::q4_1::avx2; do
+            qemu-x86_64 -cpu Nehalem "$test_bin" "$module" --test-threads=1
+          done
+          qemu-x86_64 -cpu Nehalem "$test_bin" --exact models::qwen35::vision::tests::patch_embed_simd_matches_scalar --exact models::qwen35::vision::tests::patch_embed_simd_with_w1_matches_scalar --test-threads=1
 
   aarch64:
     name: aarch64 NEON kernels
