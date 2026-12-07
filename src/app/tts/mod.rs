@@ -410,7 +410,7 @@ pub fn run_tts_cli(options: &crate::app::cli::CliOptions) -> Result<(), String> 
     };
     let prompt = talker.prepare_prompt(prompt_text, language, speaker.as_deref())?;
     let predictor = CodePredictor::from_source(mmproj_source.as_ref())?;
-    let decoder = Code2WavDecoder::from_source(mmproj_source.as_ref())?;
+    let decoder = Code2WavDecoder::from_source(mmproj_source.as_ref(), talker.pool())?;
     let mut rng = rand::thread_rng();
     let frames = generate_tts_frames(
         &talker,
@@ -662,7 +662,7 @@ pub fn synthesize_tts_to_wav(
     };
     let prompt = talker.prepare_prompt(prompt_text, language, speaker.as_deref())?;
     let predictor = CodePredictor::from_source(mmproj_source.as_ref())?;
-    let decoder = Code2WavDecoder::from_source(mmproj_source.as_ref())?;
+    let decoder = Code2WavDecoder::from_source(mmproj_source.as_ref(), talker.pool())?;
     let mut rng = rand::thread_rng();
     let frames = generate_tts_frames(
         &talker,

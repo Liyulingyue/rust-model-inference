@@ -14,6 +14,7 @@
 //! Clamping is deferred to PCM serialization.
 
 use crate::core::tensor::{GGMLType, TensorSource};
+use crate::core::thread_pool::ComputePool;
 use crate::models::qwen3::trunk::util::{load_f32_tensor, static_q8_matrix, usize_to_u64};
 use crate::models::qwen3::tts::codec::conv::{
     conv1d_causal, conv1d_causal_depthwise, conv_transpose1d_causal, CausalConv1dState,
@@ -23,6 +24,7 @@ use crate::models::qwen3::tts::codec::snake::snake1d_inplace;
 use crate::models::qwen3::tts::{load_f16_or_f32_tensor, load_f16_tensor};
 use crate::ops::gelu_ggml_f16_inplace;
 use crate::ops::{matmul_q8_0_quantized_parallel, quantize_q8_0_into};
+use std::sync::Arc;
 
 #[cfg(unix)]
 #[cfg_attr(not(target_vendor = "apple"), link(name = "m"))]
@@ -40,6 +42,8 @@ const UPSAMPLE_STRIDE: usize = 2;
 const CONVNEXT_KERNEL: usize = 7;
 
 pub struct DacDecoder {
+    /// Shared scheduler for the causal convolutions.
+    pool: Arc<ComputePool>,
     /// Causal Conv1d 512 → 1024, kernel 3.
     pre_conv_w: Vec<u16>,
     pre_conv_b: Vec<f32>,
@@ -112,13 +116,13 @@ pub struct DacState {
 }
 
 impl DacDecoder {
-    pub fn from_source(source: &dyn TensorSource) -> Result<Self, String> {
-        Self::from_source_dyn(source)
+    pub fn from_source(source: &dyn TensorSource, pool: Arc<ComputePool>) -> Result<Self, String> {
+        Self::from_source_dyn(source, pool)
     }
 }
 
 impl DacDecoder {
-    fn from_source_dyn(source: &dyn TensorSource) -> Result<Self, String> {
+    fn from_source_dyn(source: &dyn TensorSource, pool: Arc<ComputePool>) -> Result<Self, String> {
         let pre_conv_w = load_f16_tensor(source, "a.gen.wav.pre_conv.weight", &[3, 512, 1024])?;
         let pre_conv_b = load_f32_tensor(
             source,
@@ -169,6 +173,7 @@ impl DacDecoder {
         }
 
         Ok(Self {
+            pool,
             pre_conv_w,
             pre_conv_b,
             upsample_blocks,
@@ -211,6 +216,7 @@ impl DacDecoder {
             3,
             1,
             &mut state.pre_conv,
+            &self.pool,
         )?;
         #[cfg(feature = "parity-trace")]
         crate::parity_trace::report(crate::parity_trace::checkpoint(
@@ -251,6 +257,7 @@ impl DacDecoder {
                 current_len,
                 &mut state.upsample[block_idx],
                 &mut state.upsample_depthwise[block_idx],
+                &self.pool,
             )?;
             current_len = current.len() / 1024;
         }
@@ -265,6 +272,7 @@ impl DacDecoder {
             DAC_ENTRY_KERNEL,
             1,
             &mut state.entry,
+            &self.pool,
         )?;
         let mut cur_len = current_len;
 
@@ -274,6 +282,7 @@ impl DacDecoder {
                 cur_len,
                 &mut state.block_upsample[block_index],
                 &mut state.residual[block_index],
+                &self.pool,
             )?;
             cur_len = cur.len() / block.out_channels;
         }
@@ -296,6 +305,7 @@ impl DacDecoder {
             DAC_POST_KERNEL,
             1,
             &mut state.post_conv,
+            &self.pool,
         )?;
         #[cfg(feature = "parity-trace")]
         crate::parity_trace::report(crate::parity_trace::checkpoint(
@@ -315,6 +325,7 @@ impl DacBlock {
         length: usize,
         upsample_state: &mut ConvTranspose1dState,
         residual_states: &mut [CausalConv1dState; 3],
+        pool: &ComputePool,
     ) -> Result<Vec<f32>, String> {
         if input.len() != self.in_channels * length {
             return Err(format!(
@@ -340,10 +351,11 @@ impl DacBlock {
             self.kernel_size,
             self.stride,
             upsample_state,
+            Some(pool),
         )?;
         let cur_len = length * self.stride;
         for (residual, residual_state) in self.residual.iter().zip(residual_states) {
-            cur = residual.forward_window(&cur, cur_len, residual_state)?;
+            cur = residual.forward_window(&cur, cur_len, residual_state, pool)?;
         }
         Ok(cur)
     }
@@ -355,6 +367,7 @@ impl DacResidual {
         input: &[f32],
         length: usize,
         state: &mut CausalConv1dState,
+        pool: &ComputePool,
     ) -> Result<Vec<f32>, String> {
         let ch = self.act1_alpha.len();
         if input.len() != ch * length {
@@ -377,6 +390,7 @@ impl DacResidual {
             kernel_size,
             self.dilation,
             state,
+            pool,
         )?;
         let mut after_act2 = after_conv1;
         snake1d_inplace(&mut after_act2, length, &self.act2_alpha, &self.act2_beta)?;
@@ -390,6 +404,7 @@ impl DacResidual {
             1,
             1,
             &mut CausalConv1dState::default(),
+            pool,
         )?;
         let mut out = input.to_vec();
         for (acc, add) in out.iter_mut().zip(after_conv2.iter()) {
@@ -570,6 +585,7 @@ fn upsample_block_forward(
     length: usize,
     upsample_state: &mut ConvTranspose1dState,
     depthwise_state: &mut CausalConv1dState,
+    pool: &ComputePool,
 ) -> Result<Vec<f32>, String> {
     let upsampled = conv_transpose1d_causal(
         &block.conv_w,
@@ -581,6 +597,7 @@ fn upsample_block_forward(
         UPSAMPLE_KERNEL,
         UPSAMPLE_STRIDE,
         upsample_state,
+        Some(pool),
     )?;
     let upsampled_len = length * UPSAMPLE_STRIDE;
     let dwconv_out = conv1d_causal_depthwise(

@@ -1213,12 +1213,50 @@ HTTP JSON 与其 trace 1024/1024 位一致、CLI 文本与其 trace 1024/1024 �
   `<PAGE><BLOCK>title...UNLIMITED OCR TEST / Invoice 2026-1028 / Item...`，
   说明迁移后的 CPU vision 路径在真实权重上正常。SVG 的真实权重本机没有。
 
+#### 4. Qwen3-ASR mel encoder 迁到 ComputePool — ✅ 已完成（2026-12-07）
+
+`encode_convolution` 的两条并行路径都改了：
+
+- **chunk 级**：`(0..chunks).into_par_iter()` → `run_chunks_in_pool`
+  （`pool.compute`，每个 chunk 写自己的 slot，再按 chunk 顺序拼回；错误按序传播）。
+  新增 `chunk_scheduler_preserves_order_and_errors_across_pool_widths` 覆盖
+  1/2/4 线程与错误路径。
+- **投影**：旧代码每个 chunk 调一次 rayon 的 `project_f16`（13 行/次）；现在先拼成
+  `chunks * 13` 行，一次 `project_f16_with_pool` 完成，行按 `(ith, nth)` 分区。
+  新增 `project_f16_with_pool_matches_the_rayon_path_bit_for_bit`，两种
+  `round_activations` 都逐位对比。
+- **未动** `project_f16` 本体：Qwen2.5-Omni 的 15 个调用点没有 pool 句柄，仍走
+  rayon。下一批要把 pool 穿进 Omni audio encoder，再删掉这个函数里的 rayon。
+- 基准（debug，9 个等成本 chunk，4 线程）：ComputePool 0.90s vs 4 线程 rayon
+  0.89s，差异在噪声内。真实 conv 的单 chunk 成本约 10s（debug），调度开销可忽略。
+- 2026-12-07 真实权重 smoke：下载 Qwen3-ASR-0.6B Q8_0（768MB）+ mmproj
+  （205MB），2 s 16 kHz PCM16 合成音调输入，`--compute cpu --threads 4`：
+  exit 0，39 audio tokens，`[enc-conv] 3xconv2d=14.647s project_f16=0.399s`，
+  `audio_encode=35.748s`。音调输入 0 个文本 token 属预期；合成 fixture 仍负责
+  逐位 parity。
+
+#### 5. Qwen3-TTS codec 卷积迁到 ComputePool — ✅ 已完成（2026-12-07）
+
+- `conv1d_causal` 与 `conv_transpose1d_causal` 的 `par_chunks_mut` 改成
+  `pool.compute` 行分区。`conv1d_causal` 现在必须传 `&ComputePool`；
+  `conv_transpose1d_causal` 用 `Option<&ComputePool>`——Qwen3-TTS 传
+  `Some(&self.pool)`，ArkTTS（`src/models/arktts/codec.rs`）仍传 `None`
+  保留 rayon，等它自己的批次。
+- `DacDecoder` 持有 `Arc<ComputePool>`，`Code2WavDecoder::from_source(source, pool)`
+  把 talker 的 pool 传进来；`app/tts`、`app/server`、`codec_test` 都已更新。
+- 新增 `causal_conv_is_bit_identical_across_pool_widths` 与
+  `causal_transpose_conv_is_bit_identical_across_pool_widths`（1 vs 4 线程逐位）。
+- `conv1d_causal_depthwise` 仍顺序执行（没有 rayon），未动。
+- 真实权重 smoke：codec 的 ignored 测试与 `tests/qwen3_tts_reference.rs` 需要
+  `QWEN3_TTS_MMPROJ`；ModelScope 的 Base-GGUF 仓库只有完整模型（Q8_0 1.85GB），
+  没有单独 mmproj，本机未下载；合成测试覆盖 whole-vs-split 与 pool 宽度。
+
 **仍开放的部分**：rayon 还服务 audio/diffusion，例如
-`src/models/qwen3/asr/mel_encoder.rs`（mel chunks + F16 projection）、
-`src/models/qwen3/tts/codec/conv.rs`、`src/models/funasr/vad.rs`、
-`src/models/idol/*`、`src/models/breeze/*`。这些路径没有一起迁，所以
+`src/models/funasr/vad.rs`、`src/models/idol/*`、`src/models/breeze/*`，
+以及 Qwen2.5-Omni audio 的 `project_f16`；ArkTTS 的 codec 仍通过
+`conv_transpose1d_causal(..., None)` 走 rayon 回退。这些路径没有一起迁，所以
 `rayon` 依赖暂时不能从 `Cargo.toml` 移除；本条从“vision/audio 两池”收窄为
-“audio/diffusion 两池”，vision 部分关闭。
+“audio/diffusion 两池”，vision、ASR mel encoder 与 TTS codec 部分关闭。
 
 **与 GPU 测试隔离契约的关系（2026-12-06）**：测试构建的 GPU 请求是线程级的
 （`GPU_ENABLED_TLS`），只有测试线程和 ComputePool worker 会继承；rayon worker
@@ -1226,8 +1264,8 @@ HTTP JSON 与其 trace 1024/1024 位一致、CLI 文本与其 trace 1024/1024 �
 所以剩余 rayon 路径不只是“两池统一”问题，也是“GPU 后端选择可预测”的前置条件。
 优先级：① 与 GPU 分支共存的 CPU 回退（`idol/*`、`yue2/vae.rs`、`thx02/forward.rs`、
 `qwen_image_2_1/{dit,vae}.rs`、`longcat/dit.rs`、`timestral/*`、`arktts/*`）——
-保证 GPU 决策只发生在调用线程或 ComputePool；② 纯 CPU 批处理（mel encoder、
-TTS codec conv、FunASR VAD、Breeze）——按原计划迁。
+保证 GPU 决策只发生在调用线程或 ComputePool；② 纯 CPU 批处理（FunASR VAD、
+Breeze）——按原计划迁（ASR mel encoder 见第 4 节，TTS codec conv 见第 5 节）。
 
 注意：**这一条不修第 2 条**（vision 输出已证逐位相同）。
 
