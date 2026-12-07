@@ -300,7 +300,7 @@ mod tests {
         let source = GGUFLoader::from_file(std::env::var("RMI_QWEN35_MODEL").unwrap()).unwrap();
         let model = Qwen35Model::from_source(&source).unwrap();
         let config = model.config.moe.expect("requires routed experts");
-        let context = Box::leak(Box::new(VulkanContext::new().unwrap()));
+        let context = crate::vulkan::leaked_test_context();
         let session = Qwen35VulkanSession::try_new_rows(&model, 8, 3, context)
             .unwrap()
             .unwrap();

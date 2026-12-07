@@ -665,7 +665,7 @@ mod tests {
     #[test]
     #[ignore = "requires a serialized Vulkan context"]
     fn device_attention_agrees_with_the_cpu_kernel_on_the_idol_shapes() {
-        let context = Box::leak(Box::new(crate::vulkan::VulkanContext::new().unwrap()));
+        let context = crate::vulkan::leaked_test_context();
         // The shapes the released model uses: the denoiser attends over its
         // latent tokens with 16 heads, the vision tower over 4101 patches
         // with 20 heads, and the VAE over 1024 tokens with one head.
@@ -712,7 +712,7 @@ mod tests {
     #[test]
     #[ignore = "requires a serialized Vulkan context"]
     fn a_stale_device_attention_is_not_used() {
-        let context = Box::leak(Box::new(crate::vulkan::VulkanContext::new().unwrap()));
+        let context = crate::vulkan::leaked_test_context();
         let queries = 64usize;
         let keys = 64usize;
         let heads = 4usize;

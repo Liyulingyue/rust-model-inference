@@ -1472,7 +1472,7 @@ mod tests {
             n_in: 2,
             n_out,
         });
-        let context = Box::leak(Box::new(crate::vulkan::VulkanContext::new().unwrap()));
+        let context = crate::vulkan::leaked_test_context();
         for policy in [ComputePolicy::Auto, ComputePolicy::Vulkan] {
             let mut executor = LinearExecutor::new(
                 ComputePolicy::Cpu,

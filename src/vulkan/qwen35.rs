@@ -3516,7 +3516,7 @@ mod tests {
     #[test]
     #[ignore = "requires a physical Vulkan GPU"]
     fn dense_rope_respects_reference_arithmetic() {
-        let context = Box::leak(Box::new(super::VulkanContext::new().unwrap()));
+        let context = crate::vulkan::leaked_test_context();
         assert!(!context.is_software_icd());
         let mut model = crate::models::qwen35::trunk::tests::tiny_dense_session_model();
         model.layers[0].attn_q_norm = Some(vec![100_000_008.0, 1.0, 100_000_000.0, 1.0]);
@@ -3683,7 +3683,7 @@ mod tests {
     #[test]
     #[ignore = "requires a physical Vulkan device"]
     fn moe_router_wide_sum_runs_on_vulkan() {
-        let context = Box::leak(Box::new(super::VulkanContext::new().unwrap()));
+        let context = crate::vulkan::leaked_test_context();
         assert!(!context.is_software_icd());
         let fixture: serde_json::Value = serde_json::from_str(include_str!(
             "../../tools/oracle/sage_a15/router_fixture.json"
@@ -3745,7 +3745,7 @@ mod tests {
     #[test]
     #[ignore = "requires a physical Vulkan device"]
     fn moe_routing_and_experts_run_on_vulkan() {
-        let context = Box::leak(Box::new(super::VulkanContext::new().unwrap()));
+        let context = crate::vulkan::leaked_test_context();
         assert!(!context.is_software_icd());
         let model = tiny_moe_model();
         let gpu = super::Qwen35VulkanSession::try_new_rows(&model, 8, 3, context)
@@ -3835,7 +3835,7 @@ mod tests {
     #[test]
     #[ignore = "requires a physical Vulkan device"]
     fn moe_full_session_prefill_and_decode_match_cpu() {
-        let context = Box::leak(Box::new(super::VulkanContext::new().unwrap()));
+        let context = crate::vulkan::leaked_test_context();
         assert!(!context.is_software_icd());
         for mixed in [false, true] {
             let mut model = tiny_moe_model();
@@ -4149,7 +4149,7 @@ mod tests {
     #[test]
     #[ignore = "requires a Vulkan device"]
     fn f32_weights_run_on_vulkan() {
-        let context = Box::leak(Box::new(super::VulkanContext::new().unwrap()));
+        let context = crate::vulkan::leaked_test_context();
         let mut cancellation = vec![0.0; 32 * 65];
         for row in cancellation.chunks_mut(32) {
             row[0] = 1e8;
@@ -4209,7 +4209,7 @@ mod tests {
             crate::open_model_source(std::path::Path::new(&path), crate::ComponentRole::Llm)
                 .unwrap();
         let config = Qwen35Config::from_source(source.as_ref()).unwrap();
-        let context = Box::leak(Box::new(super::VulkanContext::new().unwrap()));
+        let context = crate::vulkan::leaked_test_context();
         let input: Vec<f32> = (0..config.n_embd)
             .map(|i| ((i * 29 % 251) as f32 - 125.0) / 97.0)
             .collect();
@@ -4239,7 +4239,7 @@ mod tests {
     #[test]
     #[ignore = "requires a physical Vulkan GPU and RMI_QWEN35_MODEL"]
     fn qwen35_real_moe_weights_run_on_vulkan() {
-        let context = Box::leak(Box::new(super::VulkanContext::new().unwrap()));
+        let context = crate::vulkan::leaked_test_context();
         assert!(!context.is_software_icd());
         let source = crate::open_model_source(
             std::path::Path::new(
