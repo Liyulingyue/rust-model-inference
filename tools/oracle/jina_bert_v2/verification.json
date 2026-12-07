@@ -2,9 +2,9 @@
   "model_sha256": "c4743c5cfcf2b1c6fe0bb548b13d8ecf828cfc9a8d2efd48df926f746e2dcd22",
   "model_bytes": 146218816,
   "oracle_commit": "b96806d96061049a5b574269b049bf6241d63d46",
-  "oracle_binary_sha256": "6b0aa7a5a066d9ab54206ebe94a08c073d19a91a480407ec5f97ab233e520944",
-  "rust_binary_sha256": "87d520af87007f7a088f5776297cac602882454335552be6b2d4b8bbe86abb76",
-  "platform": "macOS-26.6.2-arm64-arm-64bit-Mach-O",
+  "oracle_binary_sha256": "feb7cba0935e10ae9d858c38e55b3be3a3b19b1e2807a4315b1a49d4c1de33a2",
+  "rust_binary_sha256": "4118f407deb32d73d67f060825515ce8efb4c13bd908ed10b1c8c9f625acb725",
+  "platform": "Linux-7.0.0-44-generic-x86_64-with-glibc2.39",
   "threads": 1,
   "fixtures": [
     {

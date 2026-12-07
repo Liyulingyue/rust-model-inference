@@ -117,10 +117,8 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       收口前必须确认其他模型的既有 oracle 是否仍成立。
       清单、存在理由与收口方向见
       [GGML_PARITY_BOUNDARY.md](GGML_PARITY_BOUNDARY.md)。
-- [ ] **复核 10 个同类 oracle 脚本的既有「逐位对齐」结论是否真的跑在标量路径上** —
-      `GGML_NATIVE=OFF` 只去掉 `-march=native`，**不改 ggml 自身的默认值**：该 pin 下
-      `GGML_CPU_ALL_VARIANTS` 仍为 ON（为每个 kernel 额外编译一份 AVX2 / AVX512 / FMA
-      副本并运行时分发），`GGML_AVX2` / `GGML_FMA` / `GGML_F16C` 也仍为 ON —— 得到的
+- [x] **复核 10 个同类 oracle 脚本的既有「逐位对齐」结论是否真的跑在标量路径上** —
+      `GGML_NATIVE=OFF` 只去掉 `-march=native`，**不改 ggml 自身的默认值** —— 得到的
       是一个「看起来能跑」的 SIMD oracle：同一 commit、同一模型、同一 prompt 下 99.3%
       的 checkpoint 逐位不同，token 级结论存活，近平局处翻转。共享脚本
       `tools/oracle/shared/build_llama_oracle.sh` 已补齐全部 ISA 开关并实测定量（见
@@ -132,6 +130,53 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       一致性，再决定是否重建 oracle。`tests/inference_parity.rs` 的两个 `#[ignore]`
       位比较测试（`q4_0` / `q4_k_m` `…_matches_pinned_scalar_oracle_bit_for_bit`）若用
       补开关之前构建的 `RMI_LLAMA_ORACLE` 二进制，需重跑。
+      **2026-12-08 查完并修了**，逐项如下。
+
+      **① 机制要更正**：条目原话说「`GGML_CPU_ALL_VARIANTS` 仍为 ON」—— 在这 10 个脚本
+      的 pin 上它**默认就是 OFF**（它需要 `GGML_BACKEND_DL`，而这些脚本都设了
+      `BUILD_SHARED_LIBS=OFF`）。真正的开关是 ggml 的 `INS_ENB`：
+      `if (GGML_NATIVE OR NOT GGML_NATIVE_DEFAULT) set(INS_ENB OFF) else() set(INS_ENB ON)`，
+      而 `GGML_NATIVE_DEFAULT` 在非交叉编译时**默认 ON** ⇒ 显式 `GGML_NATIVE=OFF` 之后
+      `INS_ENB=ON` ⇒ `GGML_SSE42/AVX/AVX2`（以及 x86 块里的 `GGML_FMA/GGML_F16C`）
+      **默认 ON** ⇒ x86 上编出来的就是 SIMD oracle。**x86-64 的 SSE2 是基线，关不掉**，
+      所以还有第二层：`ggml_vec_cvar_f32` 的 SSE2 路径在 **f32 里做向量归约**，标量回退
+      （ARM 上 `-U__ARM_NEON` 走的就是它）在 **f64 里顺序归约**。
+
+      **② 逐脚本审计**（`qwen35` 的开关集 = 规范）：
+
+      | 脚本 | 原状态 | 结论类型 | 记录主机 | 处理 |
+      |---|---|---|---|---|
+      | `qwen35` | 已合规 | 位级（`check_moe.py`） | 未记 | 无需改 |
+      | `ernie_image` | 缺 6 个开关 | 位级（逐位复现） | arm64 | 已补 |
+      | `qwen_image_2_1` | 缺 4 个开关 | 位级（only scalar bitwise parity） | 未记 | 已补 |
+      | `mellum` / `qwen_drive` / `gemma4`×2 / `nanbeige` / `longcat` / `jina_bert_v2` | 只有 `GGML_NATIVE=OFF` | 位级 | arm64（mellum/qwen_drive/longcat/jina_bert_v2/ernie_image）、未记（gemma4/nanbeige/qwen_image_2_1） | 已补 |
+
+      已在**所有 9 个不合规脚本**里补上 `GGML_SSE42/AVX/AVX2/FMA/F16C/AVX512/
+      AVX512_VBMI/AVX512_VNNI/AVX512_BF16/AVX_VNNI/AMX/CPU_ALL_VARIANTS=OFF`
+      （= `qwen35` 的集），并写清为什么；`jina_bert_v2` 与 `longcat` 另加
+      `-U__SSE2__`（x86 上关掉基线 SSE2，理由同 `qwen_image_2_1` 的 `-U__SSE2__`），
+      另两处的 clang 专有向量化开关改成按 `$CC` 选 gcc/clang 写法（`qwen_image_2_1`
+      已有先例）—— 否则这两个脚本在 gcc 主机上**根本编不出来**（`-fno-vectorize`
+      是 clang 写法）。
+
+      **③ 实测（x86 上真跑了一遍）**：`jina_bert_v2` 的 oracle 用新开关重建、仓库侧用
+      `RMI_SCALAR=1` + 无向量化编译，逐位对照**六个 fixture 全过**：
+      456 个 checkpoint / 7 056 384 个 F32 值逐位相同（与 README 记录的数量一致），
+      记录已换成这次 x86 的运行（`tools/oracle/jina_bert_v2/verification.json`）。
+      过程中查出**三个独立的坑**：
+      ① oracle 侧 SSE2 归约 vs 标量 f64 归约 ⇒ 第一个 checkpoint（`bert.embedding_norm`）
+      就差 1 ULP ⇒ `-U__SSE2__` 解决；
+      ② **我们自己的回归**：#145「调整RERANK推理路径」把 `bert_family::compute` 的
+      mean pooling 从 #139 的「先乘 1/n_tokens 再在 f64 里累加」（= llama.cpp 的
+      `ggml_mul_mat` 形状）改成了「先在 f32 里求和、再乘 1/n_tokens」，于是
+      `embedding.pooled` 与 oracle 差 1 ULP —— **任何主机都对不上**；已把 parity 路径
+      （`scalar_mode()` 分支）恢复，生产路径不变；
+      ③ `RMI_SCALAR=1` 之外，oracle 侧还必须真标量，否则前两条都白搭。
+      **④ 仍未做的**：其余 9 个脚本的**位级结论**没有各自的模型/权重，本机无法逐个复跑
+      （`mellum` / `ernie_image` / `longcat` / `qwen_image_2_1` 的 pin 还不在本地
+      checkout 里）；`gemma4` / `nanbeige` / `qwen_image_2_1` 的结论连记录主机都没写，
+      需要各自带模型重跑一次才算数。`tests/inference_parity.rs` 的两个 `#[ignore]`
+      位比较测试同样要用**补开关之后**构建的 `RMI_LLAMA_ORACLE` 重跑。
 - [ ] **Q8_K 激活量化器：两份实现要收敛成一份** — `quantize_row_q8_k_scalar_into`（标量）与
       `quantize_row_q8_k_ggml_into`（ggml 的带符号契约，ERNIE 在用）是同一契约的两份实现；
       契约差异已修（2026-10-15，守卫
