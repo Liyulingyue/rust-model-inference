@@ -1,5 +1,5 @@
 use super::config::{CONTEXT, EPS};
-use super::forward::prefill_matmul_rows;
+use super::forward::{normalize_expert_weights, prefill_matmul_rows};
 use super::session::Gemma4PrefillLinear;
 use super::weights::load_weight_any;
 use super::{
@@ -1702,4 +1702,27 @@ fn actual_model_one_token_produces_finite_logits() {
     let logits = session.forward_rows(&[Gemma4InputRow::Token(2)]).unwrap();
     assert_eq!(logits.len(), 262_144);
     assert!(logits.iter().all(|value| value.is_finite()));
+}
+
+/// The expert weights are summed in f64, the way `ggml_sum_rows` does
+/// it, and not in f32.
+///
+/// The two contracts disagree as soon as a term falls below the running
+/// sum's ULP: an f32 accumulation drops it, the f64 one keeps it and the
+/// narrowed result still shows it. The normalized weight then differs by
+/// about two ULP -- the magnitude that flips an expert at a near-tie.
+#[test]
+fn expert_weight_normalization_sums_in_f64() {
+    let tiny = 2f32.powi(-24);
+    let mut weights = [1.0f32, tiny, tiny, tiny, tiny];
+
+    normalize_expert_weights(&mut weights);
+
+    // f64 accumulation: 1.0 + 4 * 2^-24, narrowed to f32 -- two ULPs of
+    // 1.0, so it survives.
+    let expected_sum = 1.0f32 + 4.0 * tiny;
+    assert_eq!(weights[0], 1.0f32 / expected_sum);
+    // An f32 accumulation would have dropped all four small terms (half
+    // an ULP each) and normalized the first weight to exactly 1.0.
+    assert_ne!(weights[0], 1.0f32);
 }

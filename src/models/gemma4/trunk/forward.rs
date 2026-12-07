@@ -1008,6 +1008,29 @@ pub(super) fn matmul(
     ensure_finite(name, output)
 }
 
+/// Normalize the selected experts' router weights to sum to one.
+///
+/// The oracle for this model is llama.cpp, and llama.cpp's MoE path
+/// normalizes the top-k weights with `ggml_sum_rows`, which accumulates in
+/// f64 and narrows the accumulator to f32 before the divide (and clamps the
+/// sum at 2^-14 first). Summing the weights in f32 instead drops terms that
+/// are below the running sum's ULP, so the two contracts disagree by about
+/// two ULP on the expert weights -- the magnitude that flips an expert at a
+/// near-tie, and the magnitude the `ggml_sum_rows` comment in the sibling
+/// MoE trunks calls out.
+///
+/// The clamp is not cosmetic either: without it a token whose chosen
+/// weights sum to ~0 divides by ~0 and the routed output goes non-finite.
+pub(crate) fn normalize_expert_weights(weights: &mut [f32]) {
+    /// `ggml_clamp(ctx0, weights_sum, 2^-14, INFINITY)`.
+    const SUM_FLOOR: f32 = 6.103_515_6e-5;
+    let sum = weights.iter().map(|&w| f64::from(w)).sum::<f64>() as f32;
+    let sum = sum.max(SUM_FLOOR);
+    for w in weights.iter_mut() {
+        *w /= sum;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn forward_moe_expert(
     moe: &super::weights::Gemma4MoELayer,
@@ -1060,10 +1083,7 @@ fn forward_moe_expert(
 
     // Normalize weights to sum=1.
     let mut weights: Vec<f32> = selection.iter().map(|&(_, p)| p).collect();
-    let w_sum: f32 = weights.iter().sum::<f32>().max(6.103515625e-5);
-    for w in weights.iter_mut() {
-        *w /= w_sum;
-    }
+    normalize_expert_weights(&mut weights);
 
     let selected: Vec<usize> = selection.iter().map(|&(e, _)| e).collect();
 
