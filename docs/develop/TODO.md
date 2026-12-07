@@ -138,10 +138,65 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       `ops::quant::q8k_padding_tests::scalar_quantizer_matches_the_signed_ggml_contract`），
       但两份实现仍会漂移。**待办**：让 `quantize_row_q8_k_into` 的标量分支直接走 ggml 版本，
       删掉重复代码；否则下次改动仍可能只改一处。
-- [ ] **其余 MoE trunk 的权重归一化累加精度待查** — 归一化用的 sum 必须像 `ggml_sum_rows`
+- [x] **其余 MoE trunk 的权重归一化累加精度待查** — 归一化用的 sum 必须像 `ggml_sum_rows`
       一样在 **f64** 中累加然后转 f32 再做 f32 除法；f32 累加会让专家权重差 2 ULP，
       在近平局处直接换专家。`src/models/lfm2moe/trunk/forward.rs` 已修（2026-10-15）；
       **待查** `mellum`、`qwen3vlmoe` 等其它 MoE trunk 是否也用 f32 累加。
+      **2026-12-07 查完（逐个 trunk + 各自的参考实现）**：
+      | trunk | 我们的累加 | 参考实现 | 参考的累加 | 结论 |
+      |---|---|---|---|---|
+      | lfm2moe / qwen35(qwen35moe) / nemotron_h / mellum | f64 | ggml | f64 | ✓ |
+      | **gemma4** | ~~f32~~ → **f64** | **llama.cpp** | f64 | **偏差，已修** |
+      | qwen3moe / qwen3vlmoe | f32 | 官方 PyTorch | f32 | 与参考一致 |
+      | edge0 | f32 | 仓库自写的 C/Python 标量参考 | f32 | 与参考一致 |
+
+      依据：ggml 的两个相关节点都在 `ggml_float`（f64）里累加 ——
+      `ggml_vec_soft_max_f32`（`ggml_float sumf`）与 `ggml_sum_rows`（`ggml_float sum`）；
+      llama.cpp 的通用 MoE 路径（`llama-graph.cpp`：`ggml_soft_max` → `ggml_sum_rows`）
+      就是这个口径，gemma4 在 llama.cpp 里走同一条通用 MoE 路径（`ffn_gate_inp_s`），
+      所以它的 oracle 参考是 **f64** —— 而我们的 top-k 权重和是 f32，**偏差**。
+      已修：`gemma4/trunk/forward.rs` 的归一化抽成 `normalize_expert_weights`，
+      按 `ggml_sum_rows` 的口径（f64 累加 → 收窄 f32 → clamp 2^-14 → f32 除法），
+      并加了契约测试 `expert_weight_normalization_sums_in_f64`（用「小于运行和 ULP 的
+      小项」构造两种口径必然分歧的输入）。
+      另外两个 f32 的**不是**偏差：edge0 的参考是仓库自己的标量实现
+      （`tools/oracle/edge0/token_scalar.py`：`f32(denominator + value)`、
+      `f32(chosen_total + probabilities[index])`，两处都是 f32 累加），我们与它一致；
+      qwen3moe / qwen3vlmoe 的参考是官方 PyTorch（f32）。
+      **留下的缺口**：`tools/oracle/qwen3/pytorch_qwen3.py` 是稠密模型的脚本，**完全没覆盖
+      MoE 路径** ⇒ qwen3moe / qwen3vlmoe 的 router 归一化与专家选择**没有任何数值对照**。
+      **待办**：给 qwen3vlmoe 补一个 oracle 对照（稠密路径可复用现有脚本）。
+      **另需复核**：gemma4 的 oracle 数值（三步文本 reference，`tests/gemma4_reference.rs`）
+      是改动前录的，本机**没有 gemma4 权重**，改完的逐位结果需要有人带权重复跑一次。
+
+      **为什么这一条按 llama.cpp 对齐，而不是按「ggml 不是金科玉律」另选一种**（2026-12-08 补记）：
+      仓库的原则（[GGML_PARITY_BOUNDARY.md](GGML_PARITY_BOUNDARY.md)）不是「忽略 ggml」，
+      而是「**不要默认采用 ggml 的累加结构**」—— 优先 `dot_f32` 而不是 `dot_f32_ggml`；
+      它同时把判据分成两种：**验收**看误差界 + 功能等价（设备路径、投影 offload），
+      **诊断**看逐位一致（host 路径 vs **该模型声明的参考实现**）。gemma4 声明的参考实现
+      就是 pinned llama.cpp（oracle 脚本 pin `3173a564`，`tests/gemma4_reference.rs` 与它比
+      raw-bit），所以「跟 llama.cpp 对齐」= 跟**声明的参考**对齐，不是把 ggml 当通用金科玉律。
+      **权威顺序**：官方实现 > pinned llama.cpp > 仓库自写参考；本条目前只有 pinned
+      llama.cpp 可查，**若将来拿到官方 Gemma 4 实现（PyTorch / JAX），以官方为准并重核这一条**。
+      这一步的口径本身也没有歧义，且**与 ISA 无关**（在 pin `3173a564` 上核过）：
+      `ggml_sum_rows` → `ggml_vec_sum_f32`（`ggml/src/ggml-cpu/vec.h:1495`）是
+      `ggml_float sum`（f64）累加、末尾 `*s = (float)sum` 收窄成 f32，**没有 SIMD 分支**；
+      llama.cpp 的 MoE 步骤是 `ggml_soft_max` → `ggml_sum_rows` → `ggml_clamp(6.103515625e-5,
+      INFINITY)` → `ggml_div`（`llama-graph.cpp:2085` 附近）。上游 `ggml_vec_soft_max_f32`
+      的分母在**所有** ISA 路径里都用 `ggml_float` 累加，我们的 `softmax_inplace` 同样是
+      f64 累加。只有 top-k 权重和那一项原来是 f32 —— 这才是偏差所在。
+      **并且 f64 本身也是更准的那个**：f32 累加会把小于运行和 ULP 的项直接丢掉，
+      专家权重差 ~2 ULP，近平局处就换专家（与 `lfm2moe` / `qwen35` / `nemotron_h` /
+      `mellum` 四个兄弟 trunk 的注释一致）。
+      **在 `RMI_SCALAR=1` + 真标量 oracle 下，整条 MoE 权重路径逐项对齐**：
+      router 点积（我们 `dot_f32_f64_acc` vs ggml 标量 dot 的 `ggml_float sumf`）→
+      softmax 分母（f64 顺序累加 vs f64 顺序累加）→ top-k 和（f64→f32）→ clamp → f32 除法。
+      **但记录的 gemma4 oracle 数值还不能作数**：那份 oracle 是**假标量**构建（脚本只带
+      `GGML_NATIVE=OFF`）—— 那个构建里 `ggml_vec_dot_f32` 走的是 `float sumf` 的 SIMD 路径，
+      `ggml_vec_soft_max_f32` 的分块部分和也在 f32 里做 ⇒ 记录值对应的是 **AVX2 口径**，
+      而按仓库自己的约定（逐位对齐只在 `RMI_SCALAR=1` 成立）它证明不了标量路径。
+      **待办**：用**真标量** oracle（`tools/oracle/gemma4/build_oracle.sh` 的开关已在
+      #120 那条分支补齐）重录 gemma4 的 reference，并按 `RMI_SCALAR=1` 比对。
 
 - [ ] **AVX2 kernel 与 ggml 参考实现不逐位一致（已定位到入口，未定位到具体 kernel）** —
       测量：15 个稠密 LFM2 GGUF，Rust 不设 `RMI_SCALAR`（走 AVX2）vs 标量 oracle，**12/15 greedy 一致**；
