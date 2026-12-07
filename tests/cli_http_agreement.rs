@@ -247,7 +247,7 @@ fn http_text(
         images: images.to_vec(),
         video: None,
     };
-    let mut sink = CollectSink::new();
+    let mut sink = CollectSink::default();
     runtime
         .generate(&request, &mut sink)
         .expect("generation must succeed");

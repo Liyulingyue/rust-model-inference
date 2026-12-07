@@ -73,7 +73,7 @@ impl Code2WavDecoder {
             .try_reserve_exact(expected_samples)
             .map_err(|error| format!("Failed to allocate Code2Wav output: {error}"))?;
         let mut transformer_state = WaveformTransformerState::new();
-        let mut dac_state = DacState::new();
+        let mut dac_state = DacState::default();
         let t_start = std::time::Instant::now();
         let mut t_rvq = std::time::Duration::ZERO;
         let mut t_dac_pre = std::time::Duration::ZERO;

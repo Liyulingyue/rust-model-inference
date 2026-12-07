@@ -201,7 +201,7 @@ pub fn run_inference_with_batch(
 
     let eos_id = tokenizer.eos_id();
     let mut generated_tokens: Vec<u32> = Vec::new();
-    let mut lfm2moe_sampler = crate::ops::sampling::Lfm2MoeSampler::new();
+    let mut lfm2moe_sampler = crate::ops::sampling::Lfm2MoeSampler::default();
     lfm2moe_sampler.prime(&input_tokens);
     let mut decoder = tokenizer.streaming_decoder(false);
 
