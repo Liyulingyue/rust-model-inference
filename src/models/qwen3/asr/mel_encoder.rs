@@ -18,7 +18,6 @@ use crate::ops::kernel::{QuantizedTensor, Weight};
 use crate::ops::{
     bf16_to_f32, dot_f16_f16_bytes, dot_f32, f16_to_f32, quantize_q8_0_into, vec_add_into,
 };
-use rayon::prelude::*;
 use std::sync::Arc;
 
 use crate::ops::audio::frontend::{
@@ -631,8 +630,8 @@ impl AudioLinear {
         })
     }
 
-    /// Per-row body shared by the rayon and ComputePool projections. Rows are
-    /// independent: the caller guarantees disjoint `output_row` slices.
+    /// Per-row body of [`Self::project_f16_with_pool`]. Rows are independent:
+    /// the caller guarantees disjoint `output_row` slices.
     fn project_f16_row(&self, input_row: &[f32], output_row: &mut [f32], round_activations: bool) {
         if !input_row.iter().all(|value| *value == 0.0) {
             if round_activations {
@@ -684,35 +683,10 @@ impl AudioLinear {
     /// by Qwen3-ASR's audio path). The two paths give the same result
     /// bit-for-bit when activations are exact in F16; they may differ
     /// at the LSB for values near F16 quantization boundaries.
-    pub(in crate::models::qwen3) fn project_f16(
-        &self,
-        input: &[f32],
-        rows: usize,
-        result: &mut Vec<f32>,
-        round_activations: bool,
-    ) -> Result<(), String> {
-        self.validate_f16_projection(input, rows)?;
-        let output_len = checked_product("audio projection output", rows, self.output)?;
-        resize_f32(result, "audio projection output", output_len)?;
-        result.fill(0.0);
-        result
-            .par_chunks_mut(self.output)
-            .zip(input.par_chunks(self.input))
-            .try_for_each(|(output_row, input_row)| {
-                self.project_f16_row(input_row, output_row, round_activations);
-                if output_row.iter().any(|value| !value.is_finite()) {
-                    return Err("Non-finite F16 audio projection output".to_string());
-                }
-                Ok(())
-            })
-    }
-
-    /// [`Self::project_f16`] on the caller's ComputePool.
     ///
-    /// Qwen3-ASR's encoder already owns a pool, and running the projection on
-    /// the same pool keeps the whole encode on one scheduler. Rows are split
-    /// by `(ith, nth)`; the pool joins every worker before returning, so the
-    /// disjoint row slices are the only aliasing the raw pointers rely on.
+    /// Rows are split by `(ith, nth)` on `pool`; the pool joins every worker
+    /// before returning, so the disjoint row slices are the only aliasing the
+    /// raw pointers rely on.
     pub(in crate::models::qwen3) fn project_f16_with_pool(
         &self,
         input: &[f32],
@@ -1608,9 +1582,12 @@ mod tests {
             .iter()
             .map(|value| crate::ops::f32_to_f16(*value))
             .collect::<Vec<_>>();
+        let pool = ComputePool::new(1);
         let mut output = Vec::new();
 
-        linear.project_f16(&input, 1, &mut output, false).unwrap();
+        linear
+            .project_f16_with_pool(&input, 1, &mut output, false, &pool)
+            .unwrap();
 
         // Tolerance: F16→F32 AVX2 conversion (`_mm256_cvtph_ps` in
         // `dot_f16_avx2`) and F16×F32 FMA accumulation (`matmul_f16_vs_f32_avx2`)
@@ -1672,9 +1649,12 @@ mod tests {
             output: 1,
             bias: vec![0.25],
         };
+        let pool = ComputePool::new(1);
         let mut output = Vec::new();
 
-        linear.project_f16(&[0.0], 1, &mut output, false).unwrap();
+        linear
+            .project_f16_with_pool(&[0.0], 1, &mut output, false, &pool)
+            .unwrap();
 
         assert_eq!(output, [0.25]);
     }
@@ -2748,11 +2728,16 @@ mod tests {
             output: 1,
             bias: Vec::new(),
         };
+        let pool = ComputePool::new(1);
         let mut result = Vec::new();
 
-        linear.project_f16(&[3.0], 1, &mut result, false).unwrap();
+        linear
+            .project_f16_with_pool(&[3.0], 1, &mut result, false, &pool)
+            .unwrap();
         assert_eq!(result, [6.0]);
-        linear.project_f16(&[0.0], 1, &mut result, false).unwrap();
+        linear
+            .project_f16_with_pool(&[0.0], 1, &mut result, false, &pool)
+            .unwrap();
 
         assert_eq!(result, [0.0]);
     }
@@ -2780,17 +2765,20 @@ mod tests {
             output: 1,
             bias: Vec::new(),
         };
+        let pool = ComputePool::new(1);
         let mut result = Vec::new();
         // 1.0001 rounds to 1.0 in F16, so the matmul returns
         // 1.0 × 1.0 = 1.0 (bit-exact).
-        linear.project_f16(&[1.0001], 1, &mut result, true).unwrap();
+        linear
+            .project_f16_with_pool(&[1.0001], 1, &mut result, true, &pool)
+            .unwrap();
         assert_eq!(result[0].to_bits(), 1.0f32.to_bits());
     }
 
-    /// The ComputePool projection has to reproduce the rayon projection bit
-    /// for bit, including the optional activation rounding path.
+    /// Row partitioning must not change the projection, including the
+    /// optional activation-rounding path.
     #[test]
-    fn project_f16_with_pool_matches_the_rayon_path_bit_for_bit() {
+    fn project_f16_with_pool_is_bit_identical_across_pool_widths() {
         let weights: Vec<u16> = (0..32)
             .map(|index| crate::ops::f32_to_f16(0.25 + index as f32 * 0.031))
             .collect();
@@ -2816,22 +2804,23 @@ mod tests {
         let input: Vec<f32> = (0..rows * 8)
             .map(|index| ((index as f32) * 0.37).sin() * 2.0)
             .collect();
-        let pool = ComputePool::new(4);
+        let single = ComputePool::new(1);
+        let multi = ComputePool::new(4);
         for round_activations in [false, true] {
-            let mut rayon_result = Vec::new();
+            let mut single_result = Vec::new();
             linear
-                .project_f16(&input, rows, &mut rayon_result, round_activations)
+                .project_f16_with_pool(&input, rows, &mut single_result, round_activations, &single)
                 .unwrap();
-            let mut pool_result = Vec::new();
+            let mut multi_result = Vec::new();
             linear
-                .project_f16_with_pool(&input, rows, &mut pool_result, round_activations, &pool)
+                .project_f16_with_pool(&input, rows, &mut multi_result, round_activations, &multi)
                 .unwrap();
             assert_eq!(
-                rayon_result
+                single_result
                     .iter()
                     .map(|value| value.to_bits())
                     .collect::<Vec<_>>(),
-                pool_result
+                multi_result
                     .iter()
                     .map(|value| value.to_bits())
                     .collect::<Vec<_>>(),

@@ -1223,10 +1223,12 @@ HTTP JSON 与其 trace 1024/1024 位一致、CLI 文本与其 trace 1024/1024 �
   1/2/4 线程与错误路径。
 - **投影**：旧代码每个 chunk 调一次 rayon 的 `project_f16`（13 行/次）；现在先拼成
   `chunks * 13` 行，一次 `project_f16_with_pool` 完成，行按 `(ith, nth)` 分区。
-  新增 `project_f16_with_pool_matches_the_rayon_path_bit_for_bit`，两种
+  新增 `project_f16_with_pool_is_bit_identical_across_pool_widths`，两种
   `round_activations` 都逐位对比。
-- **未动** `project_f16` 本体：Qwen2.5-Omni 的 15 个调用点没有 pool 句柄，仍走
-  rayon。下一批要把 pool 穿进 Omni audio encoder，再删掉这个函数里的 rayon。
+- **Omni 一并迁完**：`Qwen25OmniAudioModel` 持有 `Arc<ComputePool>`，
+  `encode_audio` 用已有的 `threads` 参数创建一次 pool 并同时传给 qwen3a / Omni 两座
+  audio tower；14 个 `project_f16` 调用改成 `project_f16_with_pool`。rayon 版
+  `project_f16` 已删除，`mel_encoder.rs` 里不再有 rayon 引用。
 - 基准（debug，9 个等成本 chunk，4 线程）：ComputePool 0.90s vs 4 线程 rayon
   0.89s，差异在噪声内。真实 conv 的单 chunk 成本约 10s（debug），调度开销可忽略。
 - 2026-12-07 真实权重 smoke：下载 Qwen3-ASR-0.6B Q8_0（768MB）+ mmproj
@@ -1252,11 +1254,11 @@ HTTP JSON 与其 trace 1024/1024 位一致、CLI 文本与其 trace 1024/1024 �
   没有单独 mmproj，本机未下载；合成测试覆盖 whole-vs-split 与 pool 宽度。
 
 **仍开放的部分**：rayon 还服务 audio/diffusion，例如
-`src/models/funasr/vad.rs`、`src/models/idol/*`、`src/models/breeze/*`，
-以及 Qwen2.5-Omni audio 的 `project_f16`；ArkTTS 的 codec 仍通过
-`conv_transpose1d_causal(..., None)` 走 rayon 回退。这些路径没有一起迁，所以
+`src/models/funasr/vad.rs`、`src/models/idol/*`、`src/models/breeze/*`；
+ArkTTS 的 codec 仍通过 `conv_transpose1d_causal(..., None)` 走 rayon 回退。
+这些路径没有一起迁，所以
 `rayon` 依赖暂时不能从 `Cargo.toml` 移除；本条从“vision/audio 两池”收窄为
-“audio/diffusion 两池”，vision、ASR mel encoder 与 TTS codec 部分关闭。
+“audio/diffusion 两池”，vision、ASR mel encoder（含 Omni）与 TTS codec 部分关闭。
 
 **与 GPU 测试隔离契约的关系（2026-12-06）**：测试构建的 GPU 请求是线程级的
 （`GPU_ENABLED_TLS`），只有测试线程和 ComputePool worker 会继承；rayon worker
