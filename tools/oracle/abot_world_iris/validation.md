@@ -390,8 +390,8 @@ The strict Vulkan path failed two of eight runs on the first try. The failing
 runs diverged from one checkpoint on and never recovered, and the first
 divergence was the text tower, not the diffusion model. `RMI_GPU_CPU_CHECK=1`
 shows the device handing a projection back with the numbers of an earlier
-call, which is the failure [TODO-044](../../../docs/develop/TODO.md#todo-044)
-records for other models. The Iris path had no repair of its own: the shared
+call, which is the failure TODO-044 in `docs/develop/TODO.md` records for
+other models. The Iris path had no repair of its own: the shared
 host-driven group projection has no per-projection check, and the umT5 text
 tower used the plain projection path.
 

@@ -760,7 +760,7 @@ fn gpu_compatible(binding: LinearBinding<'_, '_>) -> Result<(), ComputeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ops::kernel::{F16Weight, QuantizedTensor};
+    use crate::ops::kernel::{BF16Weight, F16Weight, QuantizedTensor};
 
     fn pool() -> Arc<ComputePool> {
         Arc::new(ComputePool::new(2))
@@ -858,6 +858,45 @@ mod tests {
             mode: LinearMode::WeightOnly,
         };
         assert!(LinearExecutor::new(ComputePolicy::Cpu, vec![binding], 1, pool()).is_err());
+    }
+
+    /// The device check has to see a projection the device got wrong, and the
+    /// CPU repair has to turn it into the numbers the CPU would have produced.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn the_device_check_catches_a_wrong_projection_and_the_cpu_repair_fixes_it() {
+        // A 2x2 BF16 identity, so the projection of (1, 2) is (1, 2).
+        let mut bytes = Vec::new();
+        for value in [1.0f32, 0.0, 0.0, 1.0] {
+            bytes.extend_from_slice(&crate::ops::f32_to_bf16(value).to_le_bytes());
+        }
+        let weight = Weight::from_quantized(QuantizedTensor::BF16(BF16Weight {
+            bytes: &bytes,
+            n_in: 2,
+            n_out: 2,
+        }));
+        // BF16 is a prepared format, the way the Iris DiT binds it.
+        let binding = LinearBinding {
+            weight: &weight,
+            mode: LinearMode::Prepared,
+        };
+        let mut executor =
+            LinearExecutor::new(ComputePolicy::Cpu, vec![binding], 2, pool()).unwrap();
+        let input = [1.0f32, 2.0];
+        let mut good = vec![0.0f32; 2];
+        executor
+            .run_group([executor.id(0).unwrap()], &input, 1, [&mut good])
+            .unwrap();
+        assert_eq!(good, vec![1.0, 2.0]);
+
+        // A device that hands back the numbers of an earlier call.
+        let mut wrong = vec![9.0f32, 9.0];
+        assert!(!executor.group_matches_cpu(&[binding], &input, 1, &[&mut wrong]));
+        // The CPU recomputation turns it into the right numbers.
+        executor
+            .recompute_group_on_cpu(&[binding], &input, 1, &mut [&mut wrong])
+            .unwrap();
+        assert_eq!(wrong, good);
     }
 
     #[test]

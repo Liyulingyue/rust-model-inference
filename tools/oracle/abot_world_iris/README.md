@@ -62,6 +62,11 @@ python tools/oracle/abot_world_iris/run_reference.py --oracle "$ORACLE" \
   --output "$PWD/target/iris9-reference" --blocks 9
 ```
 
+The converter's contract tests need no framework:
+`python3 -m unittest tools.converter.abot_world_iris.test_contract` covers the
+digest check, the atomic publish and the component naming. The format tests
+next to it need PyTorch, because they write real GGUF tensors.
+
 Repeat with `--decoder fantasy` and `--mmproj models/iris-fantasy.gguf` for
 FantasyDecoder. Its official first chunk emits 9 frames. The second emits 12
 and the final flush emits 4. `smoke_http.py` uses the same fixture to check real
