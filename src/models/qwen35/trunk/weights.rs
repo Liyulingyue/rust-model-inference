@@ -862,6 +862,12 @@ impl<'a> HybridTrunk<'a> {
         } else {
             matrix(output_name).ok_or("Missing output weight")?
         };
+        if is_qwen4
+            && ((tok_embd.n_in, tok_embd.n_out) != (config.n_embd, config.vocab_size)
+                || (output_weight.n_in, output_weight.n_out) != (config.n_embd, config.vocab_size))
+        {
+            return Err("Qwen4 embedding or output shape mismatch".into());
+        }
         if edge0
             && !expanded
             && (

@@ -100,13 +100,13 @@ chunk 按绝对行号覆盖，失败后重试不会复用未提交的池。等�
 | JEV 文本 | UD-Q4_K_S | F32 | CPU | 通过（A 0.9938） | 通过（A 0.9937559） | 单题一致；分组文本同选 A |
 | QSA 长上下文 | UD-Q4_K_S | F32 KV / indexer | CPU | 已实现 | 已实现（共享会话） | 保留原始 KV；见验证记录 |
 | MTP | — | — | — | 未实现 | 未实现 | 不加载 blk.40 |
-| Vulkan | — | — | — | 未实现 | 未实现 | Auto 回退 CPU；严格 Vulkan 报错 |
+| 实验性混合 Vulkan | UD-Q4_K_S 的 Q6_K head；官方 Q8_0 的 Q8_0 head | F32 KV 在 CPU；设备端 prepared GEMV | Auto + 显式开启 | 文本验证 | JSON/SSE 验证 | 只有词表投影卸载，严格 Vulkan 不支持 |
 
 ## 遗留项
 
-1. MTP 块尚未接投机解码；需要独立的 QSA/PLE 缓存与接受、拒绝的状态回滚。
-2. Vulkan 未实现：先验证 HC/MoE 投影设备分发的混合后端，再补设备上的 QSA 缓存、
-   池选择及稀疏 attention；不得把 CPU 回退计为 GPU。
+1. MTP 块尚未接投机解码；draft 需要独立 KV/QSA，拒绝时必须处理目标 PLE/GDN/QSA 状态。
+2. 整模 Vulkan 未实现；实验性 Auto 只跑词表投影。HC、GDN 输出门、PLE、稀疏 QSA 和
+   混合格式专家仍需要设备路径。见 [MTP 与 Vulkan 分层计划](../../tools/oracle/qwen4/mtp-plan.md)。
 3. 超大上下文尚无容量与吞吐测量；此实现是单序列追加式 CPU 缓存。
 4. 官方 FP8 → Q8_0 已整模导出和验证；其他转换档位未跑真实整模。
 5. 图像数值未与 llama.cpp 对拍。

@@ -43,6 +43,15 @@ RMSE ≤ 1.6、平均 top-5 交集 ≥ 4。不要求逐位对齐，也不代表�
 python3 tools/oracle/qwen4/compare_text.py /path/to/first-shard.gguf
 ```
 
+## CPU / 实验性 Auto Vulkan 词表投影复验
+
+`cargo build --locked --profile release-fast --features vulkan,parity-trace --bin rust-model-inference`
+后，对 Q4 分片首片和官方 Q8_0 GGUF 分别运行
+`python3 tools/oracle/qwen4/compare_device.py <gguf> --tokens 6 --threads 16`。
+脚本在临时目录读取完整 F32 logits，校验逐 token 的候选、全词表误差以及实际接受的设备行数；
+加 `--artifacts <new-dir>` 保留调试文件。HTTP 使用同一环境开关与 `--compute auto`；
+只有日志中 `scope=qwen4.output backend=Vulkan` 代表投影被设备计算，并不代表主干运行在 GPU。
+
 ## QSA 阈值夹具
 
 为了快速验证确实走稀疏选择，可用同一套 Q4 分片的可写 COW 副本（绝不能改原始权重），

@@ -62,6 +62,8 @@ pub struct Qwen4Scratch {
     pub ple_tokens: Vec<u32>,
     /// QSA state indexed by trunk layer; backing buffers are allocated on use.
     pub(crate) qsa: Vec<QsaCache>,
+    #[cfg(feature = "vulkan")]
+    pub(crate) vulkan_head: Option<crate::models::qwen4::device::VulkanHead>,
 }
 
 pub struct Qwen35Scratchpad {
@@ -193,6 +195,8 @@ impl Qwen35Scratchpad {
                 ple_conv_state: vec![0.0; conv_hist],
                 ple_tokens: Vec::new(),
                 qsa: (0..n_layer).map(|_| QsaCache::default()).collect(),
+                #[cfg(feature = "vulkan")]
+                vulkan_head: None,
             }
         });
 

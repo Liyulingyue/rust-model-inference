@@ -6,6 +6,8 @@
 //! forward entry that drives them. QSA shares the attention/KV kernels and
 //! selects full blocks plus the unfinished tail on longer prefixes.
 
+#[cfg(feature = "vulkan")]
+pub(crate) mod device;
 pub mod forward;
 pub(crate) mod qsa;
 

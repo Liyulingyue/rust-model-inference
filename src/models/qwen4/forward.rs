@@ -222,7 +222,23 @@ impl<'a> HybridTrunk<'a> {
         scratch.normed_buf[..n_tokens * n_embd].copy_from_slice(&hidden);
 
         let last = &scratch.normed_buf[(n_tokens - 1) * n_embd..n_tokens * n_embd];
+        if last.iter().any(|v| !v.is_finite()) {
+            return Err("Qwen4 final mixer returned a non-finite hidden row".into());
+        }
         let mut result = vec![0.0f32; cfg.vocab_size];
+        #[cfg(feature = "vulkan")]
+        if crate::models::qwen4::device::VulkanHead::try_forward(
+            &mut scratch.qwen4.as_mut().unwrap().vulkan_head,
+            &self.output_weight,
+            last,
+            &mut result,
+        ) {
+            #[cfg(feature = "parity-trace")]
+            trace_head_logits(end - 1, &result);
+            return Ok(result);
+        }
+        #[cfg(feature = "vulkan")]
+        let timed_head = std::env::var_os("RMI_COMPUTE_TRACE").map(|_| std::time::Instant::now());
         self.output_weight.quantize_and_matmul_with_scratch(
             last,
             &mut scratch.q8k_buf,
@@ -233,6 +249,15 @@ impl<'a> HybridTrunk<'a> {
         );
         let n = scratch.matmul_out.len().min(cfg.vocab_size);
         result[..n].copy_from_slice(&scratch.matmul_out[..n]);
+        #[cfg(feature = "vulkan")]
+        if let Some(started) = timed_head {
+            eprintln!(
+                "qwen4.output backend=Cpu elapsed_us={} state=cpu_trunk",
+                started.elapsed().as_micros()
+            );
+        }
+        #[cfg(feature = "parity-trace")]
+        trace_head_logits(end - 1, &result);
         Ok(result)
     }
 
@@ -439,6 +464,21 @@ impl<'a> HybridTrunk<'a> {
         }
         qs.ple_conv_state = new_history;
         Ok(())
+    }
+}
+
+#[cfg(feature = "parity-trace")]
+fn trace_head_logits(step: usize, logits: &[f32]) {
+    use crate::parity_trace::{checkpoint_at, enabled, report};
+    const NAME: &str = "qwen4.output_logits";
+    if enabled(NAME) {
+        report(checkpoint_at(
+            NAME,
+            None,
+            Some(step),
+            &[1, logits.len()],
+            logits,
+        ));
     }
 }
 

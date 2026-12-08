@@ -345,6 +345,17 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
         let mtp_state_backup = None;
         let scratch = Qwen35Scratchpad::new(cfg, capacity.min(prefill_batch_size));
         #[cfg(feature = "vulkan")]
+        let scratch = {
+            let mut scratch = scratch;
+            if let Some(qwen4) = &mut scratch.qwen4 {
+                qwen4.vulkan_head = crate::models::qwen4::device::VulkanHead::for_session(
+                    compute_policy,
+                    &model.trunk().output_weight,
+                );
+            }
+            scratch
+        };
+        #[cfg(feature = "vulkan")]
         let (gpu, full_model_gpu_failed) = match if model.supports_vulkan() {
             compute_policy
                 .context()
@@ -1171,6 +1182,11 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
         let cfg = &self.model.trunk().config;
         self.kv_cache = KvCache::new_f32(cfg.n_layer_impl(), self.capacity, cfg.n_embd_gqa());
         let mut fresh = Qwen35Scratchpad::new(cfg, self.capacity.min(self.prefill_batch_size));
+        #[cfg(feature = "vulkan")]
+        if let (Some(new), Some(old)) = (&mut fresh.qwen4, &mut self.scratch.qwen4) {
+            // Uploaded head weights are immutable; only CPU sequence state resets.
+            new.vulkan_head = old.vulkan_head.take();
+        }
         std::mem::swap(&mut self.scratch, &mut fresh);
         // `fresh` is dropped here, freeing its buffers
         self.next_position = 0;

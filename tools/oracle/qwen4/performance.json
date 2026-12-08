@@ -69,6 +69,146 @@
         "kv": "F32"
       },
       "note": "Independent smoke runs, unequal thread counts and different concurrency; not a speed comparison."
+    },
+    {
+      "case": "UD-Q4_K_S (Q6_K head) Chinese, 18 input / 6 generated",
+      "backend": "CPU vs opt-in Auto/MoltenVK output head",
+      "threads": 16,
+      "cpu": {
+        "process_wall_s": 9.760391458999948,
+        "accepted_vulkan_rows": 0,
+        "head_first_ms": 29.977,
+        "head_warm_median_ms": 11.845,
+        "generation_timing": "[pipeline-timing] prompt_rows=18 generated_tokens=6 decode_evals=5 prefill=4.756414s decode=3.563791s generation_total=8.321005s"
+      },
+      "auto": {
+        "process_wall_s": 6.488165083996137,
+        "accepted_vulkan_rows": 6,
+        "head_first_ms": 105.456,
+        "head_warm_median_ms": 4.843,
+        "generation_timing": "[pipeline-timing] prompt_rows=18 generated_tokens=6 decode_evals=5 prefill=2.603365s decode=3.371578s generation_total=5.975706s"
+      },
+      "comparison": [
+        {
+          "step": 17,
+          "vocab": 248320,
+          "relative_rmse": 0,
+          "max_abs": 0,
+          "cpu_id": 109266,
+          "vulkan_id": 109266
+        },
+        {
+          "step": 18,
+          "vocab": 248320,
+          "relative_rmse": 0,
+          "max_abs": 0,
+          "cpu_id": 6115,
+          "vulkan_id": 6115
+        },
+        {
+          "step": 19,
+          "vocab": 248320,
+          "relative_rmse": 0,
+          "max_abs": 0,
+          "cpu_id": 103724,
+          "vulkan_id": 103724
+        },
+        {
+          "step": 20,
+          "vocab": 248320,
+          "relative_rmse": 0,
+          "max_abs": 0,
+          "cpu_id": 96617,
+          "vulkan_id": 96617
+        },
+        {
+          "step": 21,
+          "vocab": 248320,
+          "relative_rmse": 0,
+          "max_abs": 0,
+          "cpu_id": 96094,
+          "vulkan_id": 96094
+        },
+        {
+          "step": 22,
+          "vocab": 248320,
+          "relative_rmse": 0,
+          "max_abs": 0,
+          "cpu_id": 3709,
+          "vulkan_id": 3709
+        }
+      ],
+      "note": "Single release-fast run with all-logits tracing. Process times include unrelated CPU trunk and trace I/O, so only projection split is diagnostic."
+    },
+    {
+      "case": "Official FP8→Q8_0 Chinese, 18 input / 6 generated",
+      "backend": "CPU vs opt-in Auto/MoltenVK output head",
+      "threads": 16,
+      "cpu": {
+        "process_wall_s": 9.245117166996351,
+        "accepted_vulkan_rows": 0,
+        "head_first_ms": 13.033,
+        "head_warm_median_ms": 5.082,
+        "generation_timing": "[pipeline-timing] prompt_rows=18 generated_tokens=6 decode_evals=5 prefill=4.452216s decode=4.325664s generation_total=8.778639s"
+      },
+      "auto": {
+        "process_wall_s": 8.874649749996024,
+        "accepted_vulkan_rows": 6,
+        "head_first_ms": 117.061,
+        "head_warm_median_ms": 6.417,
+        "generation_timing": "[pipeline-timing] prompt_rows=18 generated_tokens=6 decode_evals=5 prefill=3.823424s decode=4.531622s generation_total=8.355800s"
+      },
+      "comparison": [
+        {
+          "step": 17,
+          "vocab": 248320,
+          "relative_rmse": 0,
+          "max_abs": 0,
+          "cpu_id": 760,
+          "vulkan_id": 760
+        },
+        {
+          "step": 18,
+          "vocab": 248320,
+          "relative_rmse": 0,
+          "max_abs": 0,
+          "cpu_id": 1156,
+          "vulkan_id": 1156
+        },
+        {
+          "step": 19,
+          "vocab": 248320,
+          "relative_rmse": 0,
+          "max_abs": 0,
+          "cpu_id": 369,
+          "vulkan_id": 369
+        },
+        {
+          "step": 20,
+          "vocab": 248320,
+          "relative_rmse": 0,
+          "max_abs": 0,
+          "cpu_id": 9859,
+          "vulkan_id": 9859
+        },
+        {
+          "step": 21,
+          "vocab": 248320,
+          "relative_rmse": 0,
+          "max_abs": 0,
+          "cpu_id": 728,
+          "vulkan_id": 728
+        },
+        {
+          "step": 22,
+          "vocab": 248320,
+          "relative_rmse": 0,
+          "max_abs": 0,
+          "cpu_id": 310,
+          "vulkan_id": 310
+        }
+      ],
+      "note": "Single release-fast run with all-logits tracing. Process times include unrelated CPU trunk and trace I/O, so only projection split is diagnostic."
     }
   ]
 }

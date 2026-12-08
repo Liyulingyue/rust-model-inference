@@ -118,7 +118,29 @@ decode 4.03 token/s。Rust 预填充较慢；当前 HC 投影仍有逐行工作�
   HTTP JSON 与 SSE（3 行 chunk）也返回一致文本，JSON 记 18/16 token，SSE 正常 `[DONE]`。
 - 单测直接断言进入稀疏时的原 KV 行号、部分尾块、等分确定性、跨 chunk 和失败后的覆盖重试。
 
+## Apple M3 Max：实验性 Auto 混合 Vulkan
+
+主干和 F32 KV 留在 CPU；只有最终词表投影在设备上。Apple M3 Max / MoltenVK 1.4.2，16 CPU 线程。
+固定中文提示、相同 18 个输入 IDs，每档 6 个 greedy IDs；每个位置比较全部 **248,320** 个 logits。
+验收预设相对 RMSE ≤ 0.003、最大绝对误差 ≤ 0.05、greedy ID 相同，不要求逐位一致。实测两档
+均 **6/6**，六行最大相对 RMSE 和绝对误差均为 **0**；不是承诺跨设备逐位一致。
+
+| 真实权重 | 实际 Vulkan head | 首次投影 CPU / Auto | 后续投影中位数 CPU / Auto |
+| --- | --- | ---: | ---: |
+| UD-Q4_K_S | Q6_K（417 MB 上传一次） | 30.0 / 105.5 ms | 11.8 / 4.8 ms |
+| 官方 FP8 → Q8_0 | Q8_0（540 MB 上传一次） | 13.0 / 117.1 ms | 5.1 / 6.4 ms |
+
+两档真实 CLI 各 6 次接受的设备输出，CPU 均 0 次。一次上传后每行新增一个 Vulkan submission；
+HTTP JSON 与 SSE 各生成 6 个 token，内容一致，两档各有 12 次接受的设备输出。Q4 CLI JEV 在 CPU
+和混合 Auto 都选 A（0.9725，4 位小数相同）；混合的 2 个 prefill chunk 各有设备投影。
+无 Vulkan ICD 时 Auto 回到 CPU（`Hello` 头两个 ID 9419、0），严格 Vulkan 明确拒绝整模。
+硬件测试多次复用同一权重；注入命令超时后禁用 head 且不替换原 logits。
+
+这些是 release-fast、带诊断的单次投影读数，不代表端到端加速。首次上传增加约 75–104 ms，Q8_0
+这个样本的后续投影也更慢；因此混合模式**默认关闭**。相同权重的 llama.cpp CPU 对齐见上；
+它没有对应的 CPU 主干 / Vulkan 词表混合可比设定。复现见 [Oracle README](README.md)。
+
 ## 未验证
 
 - 本仓库转换器输出的 F32/F16/BF16/Q4_0/Q4_1/Q4_K/Q5_K/Q6_K 真实主模型推理（只有合成夹具）。
-- 分组图像 JEV、独立 Vulkan 后端、MTP、百万 token 的实际容量与长上下文数字。
+- 分组图像 JEV、整模 Vulkan、混合图像与分组 JEV、MTP、百万 token 的实际容量与长上下文数字。
