@@ -7,6 +7,7 @@ use crate::app::CliOptions;
 use crate::core::tensor::TensorSource;
 use crate::core::thread_pool::ComputePool;
 use crate::format::safetensors::SafetensorSource;
+use crate::models::unlimited_ocr::decoder::{NUM_EXPERTS_PER_TOK, N_ROUTED_EXPERTS};
 use crate::ops::nn::{load_float_values, Linear};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -31,8 +32,8 @@ pub fn validate_config(cfg: &Value) -> Result<(), String> {
         "model_type":"unlimited-ocr", "architectures":["UnlimitedOCRForCausalLM"],
         "hidden_size":1280,"num_hidden_layers":12,"num_attention_heads":10,
         "num_key_value_heads":10,"vocab_size":129280,"intermediate_size":6848,
-        "moe_intermediate_size":896,"n_routed_experts":64,"n_shared_experts":2,
-        "num_experts_per_tok":6,"first_k_dense_replace":1,"moe_layer_freq":1,
+        "moe_intermediate_size":896,"n_routed_experts":N_ROUTED_EXPERTS,"n_shared_experts":2,
+        "num_experts_per_tok":NUM_EXPERTS_PER_TOK,"first_k_dense_replace":1,"moe_layer_freq":1,
         "use_mla":false,"attention_bias":false,"hidden_act":"silu",
         "rms_norm_eps":0.000001,"norm_topk_prob":false,"routed_scaling_factor":1.0,
         "scoring_func":"softmax","topk_method":"greedy","tie_word_embeddings":false,

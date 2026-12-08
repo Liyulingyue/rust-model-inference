@@ -2,6 +2,7 @@ use super::{
     trace, Decoder, FeedForward, Mlp, DENSE_WIDTH, EOS, EPS, EXPERTS, EXPERT_WIDTH, HEADS,
     HEAD_DIM, HIDDEN, ROPE_BASE, SHARED_WIDTH, VOCAB,
 };
+use crate::models::unlimited_ocr::decoder::NUM_EXPERTS_PER_TOK;
 use crate::models::unlimited_svg::{MAX_CONTEXT, VISUAL_TOKENS};
 use crate::ops::nn::AttentionSpec;
 use crate::vulkan::dense::{ResidentLinear, UploadedBuffers};
@@ -14,7 +15,7 @@ use crate::vulkan::{VulkanContext, VulkanError};
 type Result<T> = std::result::Result<T, VulkanError>;
 
 const PREFILL_ROWS: usize = 128;
-const USED_EXPERTS: usize = 6;
+const USED_EXPERTS: usize = NUM_EXPERTS_PER_TOK;
 const CHECKPOINT_WIDTH: usize = HIDDEN + EXPERTS;
 
 const ROUTE_SHADER: &[u8] = include_bytes!("../../../../shaders/bin/usvg_moe_route.spv");
@@ -100,6 +101,23 @@ impl Layout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_route_shader_carries_the_same_topology_as_the_host() {
+        // The shader routes the experts on its own, with its own copies of
+        // the topology. If the host and the shader disagree, one side
+        // splits the logits into 64 experts while the other selects 6 --
+        // so the shader's constants are pinned to the shared ones here.
+        let source = include_str!("../../../../shaders/glsl/usvg_moe_route.comp");
+        assert!(
+            source.contains(&format!("const uint EXPERTS = {EXPERTS}u;")),
+            "the route shader's expert count drifted from the host's {EXPERTS}"
+        );
+        assert!(
+            source.contains(&format!("const uint USED = {USED_EXPERTS}u;")),
+            "the route shader's used count drifted from the host's {USED_EXPERTS}"
+        );
+    }
 
     #[test]
     fn max_context_layout_fits_a_four_gib_storage_buffer() {

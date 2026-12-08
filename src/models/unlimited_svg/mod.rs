@@ -4,6 +4,7 @@ mod decoder;
 use crate::compute::ComputePolicy;
 use crate::format::ggufrs::{open_model_source, ComponentRole};
 use crate::format::safetensors::SafetensorSource;
+use crate::models::unlimited_ocr::decoder::{NUM_EXPERTS_PER_TOK, N_ROUTED_EXPERTS};
 use crate::models::unlimited_ocr::vision::{letterbox, Vision};
 use crate::{ComputePool, TensorSource};
 use image::ImageDecoder;
@@ -65,11 +66,11 @@ fn validate_config(config: &Value) -> Result<(), String> {
         "moe_intermediate_size": 896,
         "n_group": 1,
         "topk_group": 1,
-        "n_routed_experts": 64,
+        "n_routed_experts": N_ROUTED_EXPERTS,
         "n_shared_experts": 2,
         "num_attention_heads": 10,
         "num_key_value_heads": 10,
-        "num_experts_per_tok": 6,
+        "num_experts_per_tok": NUM_EXPERTS_PER_TOK,
         "num_hidden_layers": 12,
         "topk_method": "greedy",
         "max_position_embeddings": MAX_CONTEXT,
