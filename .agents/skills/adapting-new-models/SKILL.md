@@ -82,7 +82,7 @@ description: Use when 用户要求在 rust-model-inference 中新增或补全模
 5. **实现矩阵中的路径**：补齐配置、Tokenizer、权重映射与类型分发、模型计算/状态、设备调度及两条入口。模型语义放 `models/`，CLI/HTTP 只编排；复用仓库算子，遵循仓库 `.agents/skills/operator-internal-dispatch/SKILL.md`，不为未来模型建立抽象层。不可用的既有格式/后端要修根因，不能简单加白名单或将其删出矩阵。**默认用仓库自己的算子（`dot_f32`、`softmax_inplace`、`silu_inplace` 等），不要因为「参考实现是这么算的」就照搬 ggml 的累加结构** —— 浮点加法不满足结合律，换累加顺序只是换一种舍入，ggml 的结构既不是精度最优也不是速度最优。只有命中「无法绕开的精度问题 / 行为对齐问题 / 行为对齐测试 / 精确数值测试」四种情况之一时，才引入 `_ggml` 后缀的函数，并在注释里写明为什么绕不开。详见 `operator-internal-dispatch` skill 的「`_ggml` 后缀函数的使用边界」。
 6. **数值对齐**：使用下节的固定 Oracle 和分精度指标；出现差异定位首个分叉 checkpoint，不以可读文本代替数值证据，也不为了逐位一致永久关闭 SIMD/GPU。
 7. **验证真实入口与回归**：按矩阵运行 release 或仓库约定的验证构建、真实 CLI、启动 server 后的实际 HTTP 请求；每种适用格式与后端组合均要有推理记录，不能以 mock、构造成功或通用路由测试替代。验证 Auto 的真实设备执行及无设备/不支持组合的 CPU fallback，严格设备模式则明确报错。适用时按「性能对标」测同机 CPU / Vulkan / 参考实现的耗时。共享算子改动检查所有调用方；相关测试与格式/编译检查需执行，历史失败、环境失败、本次回归分开报告。
-8. **同步文档和状态**：更新 `docs/MODEL_LIST.md`、`docs/develop/SUPPORTED_MODELS.md` 及 `tools/oracle/<model>/README.md`、`validation.md`，记录契约 pin、矩阵、命令、日期/主机、阈值与实测指标，以及性能对比与差距归因。备注按仓库 `reviewing-model-changes` 的 √ 约定填写；缺必要入口/精度/后端或未验完时标「待核验 / Experimental / 部分适配」，不得无条件打 √。
+8. **同步文档和状态**：更新 `docs/MODEL_LIST.md`、`docs/develop/SUPPORTED_MODELS.md` 及 `tools/oracle/<model>/README.md`、`validation.md`，记录契约 pin、矩阵、命令、日期/主机、阈值与实测指标，以及性能对比与差距归因。备注按仓库 `reviewing-model-changes` 的 √ 约定填写；缺必要入口/精度/后端或未验完时标「待核验 / Experimental / 部分适配」，不得无条件打 √。**备注列只写状态、运行注意事项与残留工作，不写完成清单**（「X 已实测、N 项通过、逐位一致」这类句子属于证据，留在 `SUPPORTED_MODELS.md` 的证据列和 `tools/oracle/<model>/validation.md` 里，备注列只留链接）。
 
 ## 数值验收与排障
 
