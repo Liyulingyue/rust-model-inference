@@ -323,3 +323,65 @@ The shader `check` command passes with the CI-matching glslang 15.1.0 toolchain
 on the remote host, and repository formatting passes. Mac glslang 16.6.0
 accepts every manifest hash but produces different bytes for the unchanged
 `softmax` shader; existing calibrated binaries were not regenerated with it.
+
+## A second host: aarch64 with a unified-memory NVIDIA device (2026-12-08)
+
+A review of the TODO entry that claimed the device and the CPU produce
+different greedy ids repeated the fixture on an aarch64 host whose NVIDIA
+device shares the host memory. The claim does not reproduce, and the run
+found a different defect: the device parity trace read the arena before the
+recorded commands had been submitted.
+
+### The greedy ids agree
+
+The Q8_0 fixture that the entry refers to is still on this host
+(`target/loop-oracle-q80`, its case2 reference is `34`). Running the fixture
+example on the CPU, on strict Vulkan and against the independent oracle
+reference gives the same greedy ids on all three:
+
+| Backend | Case 0 | Case 1 | Case 2 |
+| --- | --- | --- | --- |
+| CPU | `[9419,0,2500,628,353,7543,488,3242]` | `[109430]` | `[34]` |
+| strict Vulkan | `[9419,0,2500,628,353,7543,488,3242]` | `[109430]` | `[34]` |
+| independent oracle | `[9419,0,2500,628,353,7543,488,3242]` | `[109430]` | `[34]` |
+
+The entry's recorded device sequence differs from the reference in one token
+only (position 5, `1438` against the reference's `7543`). The device path
+produces `7543` here.
+
+### The trace read the previous visit
+
+`VulkanContext::is_discrete()` is false on a device that shares the host
+memory, so the operator arena is mapped host memory and there is no staging
+buffer. `read_f32_region` then reads the mapping with a plain host copy,
+which returns the values of the last submission. The production readbacks
+submit before they read, but the per-visit trace did not, so every
+checkpoint of the device trace showed the previous visit:
+
+- 38 of the 56 visits matched the *previous* visit's reference exactly, and
+  8 of those matched bit for bit;
+- visit 0 and visit 1 held stale data (cosine 0.06 against every reference
+  visit), and visit 4 held zeros;
+- the comparison therefore reported 569 of 570 checkpoints as failures, all
+  of them an artifact of the offset.
+
+The trace now submits the recorded dispatches before it reads, and only when
+the arena is mapped host memory (`submit_before_trace`); the Dory trace had
+the same defect and the same fix. After the fix every visit matches its own
+reference (cosine 1.000000), and the per-checkpoint numbers are the same as
+the ones a discrete GPU archived on the earlier host: visit 48 reports a
+maximum absolute difference of `1.130941390991211` on both.
+
+| Case | Backend | Checks | Failed | Gate |
+| --- | --- | ---: | ---: | --- |
+| Q4_0 | CPU | 570 | 142 | strict |
+| Q4_0 | strict Vulkan | 570 | 109 | lossy |
+| Q8_0 | CPU | 570 | 108 | lossy |
+| Q8_0 | strict Vulkan | 570 | 113 | lossy |
+
+The Q4_0 device numbers are the ones the earlier discrete-GPU host recorded,
+so the unified-memory device now behaves like the discrete one. What remains
+is the block formats' own drift against the F32 reference, concentrated in
+the mHC region from visit 48 on; the two backends agree with each other, and
+the greedy ids agree with the reference. The F32 weights do not fit in this
+device's memory (35.8 GB), so that format was not repeated here.

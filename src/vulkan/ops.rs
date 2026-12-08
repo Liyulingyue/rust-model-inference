@@ -4474,6 +4474,14 @@ impl<'a> Qwen3Ops<'a> {
         self.context
     }
 
+    /// Whether the arena needs a staging buffer to be read back.
+    ///
+    /// An arena that is mapped host memory is read by the host directly,
+    /// and that read only sees the values of the last submission.
+    pub(crate) fn arena_needs_staging(&self) -> bool {
+        self.staging.is_none()
+    }
+
     pub(crate) fn new(
         context: &'a VulkanContext,
         layout: ArenaLayout,

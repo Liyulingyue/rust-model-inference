@@ -64,6 +64,26 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       `[9419,0,2500,513,488,3604,3242,30]`；case1 一致 `[109430]`；case2 GPU `40` vs CPU `34`。
       GPU 侧激活走 Q8_0 int8，误差经 mHC 路由放大后 argmax 翻转。**需要 parity trace 逐层
       定位**；parity-trace 死锁已修（#305），可以复跑逐层比对。
+      **2026-12-08 在第二台 aarch64 + NVIDIA 主机上复查：greedy 分歧不再复现，定位到的
+      真正缺陷在设备 parity trace 上，已修**。用当时那批 Q8_0 夹具（`target/loop-oracle-q80`，
+      它的 case2 参考就是 `34`）复跑：CPU、严格 Vulkan 与独立 oracle 参考三方的 greedy
+      完全一致（`[[9419,0,2500,628,353,7543,488,3242],[109430],[34]]`）；原记录里 GPU 与 CPU
+      只差**一个 token**（第 5 位 `1438` vs 参考的 `7543`），今天的设备路径给出 `7543`。
+      **缺陷**：统一内存设备（`VulkanContext::is_discrete()` 为假 → arena 是映射 host 内存、
+      没有 staging buffer）上，`read_f32_region` 的「直接 host 拷贝」分支读到的是**上一次提交**
+      的值，而 per-visit 的 trace 读回前并没有提交 → 每个检查点显示的是**上一个 visit** 的数值
+      （56 个 visit 里 38 个精确等于参考的前一个 visit，visit 0/1 是脏数据、visit 4 全 0）。
+      后果：设备路径在统一内存主机上**没有可用的数值门禁**（570 个检查点里 569 个「失败」，
+      纯属比对错位的假象）。**修法**：trace 读回前把已录制的命令提交掉（`submit_before_trace`，
+      仅映射内存的 arena 需要），Dory 的 trace 同因同修。
+      **修后**：56/56 个 visit 与自己的参考对上（cosine ≈ 1.000000），逐检查点的数字与上一台
+      **独显**机器归档的产物**逐位相同**（visit.48 的 max_abs 两边都是 `1.130941390991211`），
+      失败数回到 109/570 —— 那是块量化格式自身相对 F32 参考的漂移，不是后端分歧。
+      **仍未解决**：Q8_0 与 Q4_0 相对 F32 参考的漂移集中在 mHC 区（visit 48 之后），
+      lossy 门槛下 CPU 108/570、设备 113/570，两条后端的数值彼此几乎相同；
+      这是格式限制，与本条的 greedy 分歧是两件事。
+      选项：① 放宽 lossy 门槛或改用 top-k 命中率来记录块量化档；
+      ② 给块量化档单独准备一份带量化参考的 oracle 夹具，避免拿 F32 参考去卡量化档。
 - [x] **F32 权重的字节序防线要从运行时 cfg 变成编译期分支** — `src/ops/kernel/f32/mod.rs` 的
       `from_le_bytes` 用 `cfg!(target_endian = "little")` 决定是否把 GGUF 字节重解释成 `&[f32]`；
       而 `bytemuck::try_cast_slice` **只校验长度和对齐、不看字节序**，所以那个 `cfg!` 是**唯一**的
