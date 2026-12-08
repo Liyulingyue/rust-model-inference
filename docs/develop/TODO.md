@@ -242,16 +242,36 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       **position 0 的 logits 逐位差 1.4e-06（rms/尺度 2.2e-07，ULP 级）**、
       **贪心 token 相同**；但 **position ≥1 的 logits 相对 rms 差 3–7%**（不是舍入）。
       仓库自己的 batch=1 与 batch=64 **完全相同**（0 差异），所以差异在
-      「仓库实现 vs llama.cpp」这一侧；**目前无法定位到具体算子** —— 两侧的逐层
-      检查点名字不同源（见 ③），没有共同的可比项。**这是新的开口项**：要么把
-      仓库侧的 trace 改成 dump llama.cpp 的图标签，要么给 oracle 也 dump 一份
-      仓库侧的命名，两边才有可定位的共同点。
+      「仓库实现 vs llama.cpp」这一侧。
+      **2026-12-08 续：判据本身要改 —— llama.cpp 不是 Qwen3 的权威参考。**
+      `GGML_PARITY_BOUNDARY.md` 的权威顺序是「**官方实现** > pinned llama.cpp >
+      仓库自写参考」，而 Qwen3 声明的参考是**官方实现**（仓库里就有
+      `tools/oracle/qwen3/pytorch_qwen3.py`）⇒ **拿 llama.cpp 当判据就是用错了
+      参考**。已改用官方 PyTorch 实现做三方对照（官方权重从 ModelScope 取
+      `Qwen/Qwen3-0.6B` 的 safetensors，CPU float32）：
+
+      | prompt | 官方 PyTorch | 仓库（标量 / AVX2） | llama.cpp |
+      |---|---|---|---|
+      | `17 + 25 =` | 8 个 token | **同** | 同 |
+      | `The capital of France is` | 8 个 token | **同** | 同 |
+      | `你好` | 8 个（含 EOS） | 同（我们不发 EOS 就停） | 同 |
+
+      ⇒ **三个实现逐 token 全同**（24 个生成 token 一个没翻）✓✓ ⇒ 那 3–7% 的
+      logit 差异是「两个合理实现之间的差异」，**不是我们这侧的缺陷** ✓✓：
+      在**同一份 BF16 权重**上与官方参考比，仓库与 llama.cpp 离官方参考的距离
+      **基本相同**（0.6–1.7% 相对 rms，逐 position），仓库在靠后的 position 略近。
+      ⇒ **已加可复现的对照**：`tools/oracle/qwen3/compare_pytorch.py`（官方 PyTorch
+      vs 仓库，贪心 token 级；llama.cpp 作为可选的第三条腿）+ 记录
+      `tools/oracle/qwen3/validation.md`。
+      **仍然开着的**：要给出**位级**结论，得让官方实现在**同一份量化权重**上跑
+      （把 GGUF 的 Q4_0 张量反量化进 PyTorch），这一步还没写；在它之前，
+      Qwen3 的诚实结论是**token 级**的，不是逐位的。
       **顺带的可复现配方**（供下一个人省时间）：仓库侧
       `RMI_SCALAR=1 RMI_PARITY_TRACE=... rust-model-inference --model <gguf>
       --prompt "<同一段 prompt>" --max-tokens 1 --dump-logits --kv-cache f32
       --temp 0 --prefill-batch-size 64`（trace 需要 `--features parity-trace`），
       oracle 侧 `RMI_PARITY_TRACE=... llama-eval-callback -m <gguf> -f <带模板的
-      文本> -n 1`。
+      文本> -n 1`；官方参考侧用 `tools/oracle/qwen3/compare_pytorch.py`。
 - [ ] **Q8_K 激活量化器：两份实现要收敛成一份** — `quantize_row_q8_k_scalar_into`（标量）与
       `quantize_row_q8_k_ggml_into`（ggml 的带符号契约，ERNIE 在用）是同一契约的两份实现；
       契约差异已修（2026-10-15，守卫
