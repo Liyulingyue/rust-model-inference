@@ -17,11 +17,19 @@ pub enum JevMode {
 pub struct JevResult {
     pub mode: JevMode,
     pub question: String,
-    pub labels: Vec<char>,
+    /// The label of every candidate, in candidate order.
+    ///
+    /// Up to 26 candidates the labels are the letters `A..Z` the model is
+    /// asked to answer with. A longer candidate set is scored in groups (see
+    /// `JEV_LABELS_PER_PASS`), and the labels are then the candidates'
+    /// positions (`1..=N`): those are *display* labels, not something the
+    /// model produced -- inside a group the model still answered with a
+    /// letter.
+    pub labels: Vec<String>,
     pub descriptions: Vec<String>,
     pub values: Vec<f32>,
     pub probabilities: Vec<f32>,
-    pub choice_label: Option<char>,
+    pub choice_label: Option<String>,
     pub positive_label: Option<char>,
     pub probability_positive: Option<f32>,
     pub score: Option<f32>,
@@ -83,11 +91,14 @@ pub struct PreparedGroupedQuestion {
 #[derive(Clone, Debug)]
 pub struct JevGroupResult {
     pub label: String,
-    pub labels: Vec<char>,
+    /// The label of every option in the group, in option order. The grouped
+    /// path keeps the letter labels: it allocates them across the groups of
+    /// one question, so its candidate set stays inside one pass.
+    pub labels: Vec<String>,
     pub descriptions: Vec<String>,
     pub values: Vec<f32>,
     pub probabilities: Vec<f32>,
-    pub choice_label: char,
+    pub choice_label: String,
     pub score: Option<f32>,
     pub confidence: f32,
     pub entropy: f32,
@@ -123,11 +134,11 @@ impl serde::Serialize for JevGroupedResult {
                     .labels
                     .iter()
                     .zip(g.probabilities.iter())
-                    .map(|(l, p)| (l.to_string(), serde_json::json!(p)))
+                    .map(|(l, p)| (l.clone(), serde_json::json!(p)))
                     .collect();
                 let mut obj = serde_json::json!({
                     "label": g.label,
-                    "choice": g.choice_label.to_string(),
+                    "choice": g.choice_label,
                     "probabilities": probs,
                     "confidence": g.confidence,
                     "entropy": g.entropy,
@@ -162,8 +173,7 @@ impl serde::Serialize for JevResult {
             },
         )?;
         st.serialize_field("question", &self.question)?;
-        let labels_str: Vec<String> = self.labels.iter().map(|c| c.to_string()).collect();
-        st.serialize_field("labels", &labels_str)?;
+        st.serialize_field("labels", &self.labels)?;
         st.serialize_field("descriptions", &self.descriptions)?;
         // Every JEV backend produces a real-valued score per label, so the
         // logits are always worth returning; `Score` mode is only where the
@@ -171,17 +181,17 @@ impl serde::Serialize for JevResult {
         st.serialize_field("values", &self.values)?;
         let mut probs = serde_json::Map::new();
         for (i, p) in self.probabilities.iter().enumerate() {
-            probs.insert(self.labels[i].to_string(), serde_json::json!(p));
+            probs.insert(self.labels[i].clone(), serde_json::json!(p));
         }
         st.serialize_field("probabilities", &probs)?;
         if matches!(self.mode, JevMode::Choice | JevMode::MultiSelect) {
-            st.serialize_field("choice", &self.choice_label.map(|c| c.to_string()))?;
+            st.serialize_field("choice", &self.choice_label)?;
         }
         if !self.selected.is_empty() {
             st.serialize_field("selected", &self.selected)?;
         }
         if self.mode == JevMode::Binary {
-            st.serialize_field("choice", &self.choice_label.map(|c| c.to_string()))?;
+            st.serialize_field("choice", &self.choice_label)?;
             st.serialize_field("positive", &self.positive_label.map(|c| c.to_string()))?;
             st.serialize_field("probability", &self.probability_positive)?;
         }

@@ -147,11 +147,12 @@ pub fn parse_schema(schema: &serde_json::Value) -> Result<Vec<Task>, String> {
         .collect()
 }
 
-/// Labels are `A`, `B`, ... just like the logit-based JEV scorers use.
-fn labels(count: usize) -> Vec<char> {
-    (0..count)
-        .map(|index| (b'A' + index as u8) as char)
-        .collect()
+/// The display labels of `count` classes.
+///
+/// The letters `A`, `B`, ... while they last, the classes' positions above
+/// that -- the same convention the other JEV paths use.
+fn labels(count: usize) -> Vec<String> {
+    crate::app::jev::single::jev_display_labels(count)
 }
 
 /// Score with an already-loaded model. The server keeps it alive across
@@ -186,7 +187,7 @@ pub fn run_gliner2_scoring(
                 .max_by(|a, b| a.1.total_cmp(b.1))
                 .map(|(index, _)| index)
                 .unwrap_or(0);
-            let choice_label = labels.get(best).copied();
+            let choice_label = labels.get(best).map(|label| label.to_string());
 
             let confidence = probabilities[best]
                 - probabilities.iter().sum::<f32>() / probabilities.len() as f32;
@@ -206,7 +207,7 @@ pub fn run_gliner2_scoring(
                     JevMode::Choice
                 },
                 question: result.task.clone(),
-                labels,
+                labels: labels.iter().map(|label| label.to_string()).collect(),
                 descriptions,
                 values,
                 probabilities,
@@ -260,7 +261,7 @@ pub fn run_gliner2_decision(
         ) {
             println!("  {label}. {name}  p={probability:.4}  score={value:.4}");
         }
-        if let Some(choice) = result.choice_label {
+        if let Some(choice) = result.choice_label.as_deref() {
             println!("  -> choice: {choice}");
         }
         println!("  ({:.0} ms)", started.elapsed().as_millis());

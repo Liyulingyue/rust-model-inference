@@ -317,14 +317,14 @@ pub fn run_jev_decision(
         println!("\n--- JEV decision ---");
         match r.mode {
             JevMode::Choice => {
-                println!("choice: {}", r.choice_label.unwrap_or('?'));
+                println!("choice: {}", r.choice_label.as_deref().unwrap_or("?"));
                 println!("probabilities:");
                 for (i, p) in r.probabilities.iter().enumerate() {
                     println!("  {}: {:.4}", r.labels[i], p);
                 }
             }
             JevMode::Binary => {
-                println!("choice: {}", r.choice_label.unwrap_or('?'));
+                println!("choice: {}", r.choice_label.as_deref().unwrap_or("?"));
                 println!(
                     "probability ({}): {:.4}",
                     r.positive_label.unwrap_or('?'),
@@ -362,13 +362,13 @@ pub fn run_jev_decision(
             println!("\nQ{}: {}", qi + 1, r.question);
             match r.mode {
                 JevMode::Choice => {
-                    println!("  choice: {}", r.choice_label.unwrap_or('?'));
+                    println!("  choice: {}", r.choice_label.as_deref().unwrap_or("?"));
                     for (i, p) in r.probabilities.iter().enumerate() {
                         println!("    {}: {:.4}", r.labels[i], p);
                     }
                 }
                 JevMode::Binary => {
-                    println!("  choice: {}", r.choice_label.unwrap_or('?'));
+                    println!("  choice: {}", r.choice_label.as_deref().unwrap_or("?"));
                     println!(
                         "  P({}): {:.4}",
                         r.positive_label.unwrap_or('?'),
@@ -412,13 +412,6 @@ pub fn prepare_jev_questions(
                 q.text
             ));
         }
-        if q.options.len() > 26 {
-            return Err(format!(
-                "Question {:?} has {} options; JEV supports at most 26 (A..Z)",
-                q.text,
-                q.options.len()
-            ));
-        }
         let has_colon = q.options.iter().any(|opt| opt.contains(':'));
         let mode = if has_colon {
             JevMode::Score
@@ -427,6 +420,28 @@ pub fn prepare_jev_questions(
         } else {
             JevMode::Choice
         };
+        // A choice question with more candidates than one pass can carry is
+        // scored in groups (see `JEV_LABELS_PER_PASS`). A score question is
+        // not: its result is a weighted sum over *every* candidate, and the
+        // grouped form does not reproduce that sum.
+        let limit = match mode {
+            JevMode::Choice => JEV_MAX_CARDINALITY,
+            _ => JEV_LABELS_PER_PASS,
+        };
+        if q.options.len() > limit {
+            let reason = match mode {
+                JevMode::Choice => format!("JEV supports at most {JEV_MAX_CARDINALITY} candidates"),
+                _ => format!(
+                    "score-mode JEV supports at most {JEV_LABELS_PER_PASS} candidates, because its \
+                     result is a weighted sum over every candidate"
+                ),
+            };
+            return Err(format!(
+                "Question {:?} has {} options; {reason}",
+                q.text,
+                q.options.len()
+            ));
+        }
         let mut descriptions = Vec::with_capacity(q.options.len());
         let mut values = Vec::with_capacity(q.options.len());
         for opt in &q.options {
@@ -633,7 +648,7 @@ pub(crate) fn compute_jev_result(
     labels: &[char],
     logits: &[f32],
     prefill_ms: u128,
-) -> JevResult {
+) -> (JevResult, usize) {
     let label_ids: Vec<u32> = labels
         .iter()
         .map(|c| {
@@ -671,7 +686,6 @@ pub(crate) fn compute_jev_result(
         .map(|(i, _)| i)
         .unwrap_or(0);
 
-    let choice_label = Some(labels[chosen_idx]);
     let (prob_positive, score) = match q.mode {
         JevMode::Binary => {
             let pos_ch = q.positive_label.unwrap();
@@ -702,23 +716,26 @@ pub(crate) fn compute_jev_result(
         sorted[0]
     };
 
-    JevResult {
-        mode: q.mode,
-        question: q.text.clone(),
-        labels: labels.to_vec(),
-        descriptions: q.descriptions.clone(),
-        values: q.values.clone(),
-        probabilities: exps,
-        choice_label,
-        positive_label: q.positive_label,
-        probability_positive: prob_positive,
-        score,
-        confidence,
-        entropy,
-        margin,
-        prefill_ms,
-        selected: Vec::new(),
-    }
+    (
+        JevResult {
+            mode: q.mode,
+            question: q.text.clone(),
+            labels: labels.iter().map(|label| label.to_string()).collect(),
+            descriptions: q.descriptions.clone(),
+            values: q.values.clone(),
+            probabilities: exps,
+            choice_label: Some(labels[chosen_idx].to_string()),
+            positive_label: q.positive_label,
+            probability_positive: prob_positive,
+            score,
+            confidence,
+            entropy,
+            margin,
+            prefill_ms,
+            selected: Vec::new(),
+        },
+        chosen_idx,
+    )
 }
 
 pub struct PreparedQuestion {
@@ -784,21 +801,208 @@ pub(crate) fn run_jev_decision_core<S: JevScorer>(
 ) -> Result<Vec<JevResult>, String> {
     let mut results: Vec<JevResult> = Vec::with_capacity(per_question.len());
     for q in per_question {
-        let (labels, token_ids) = scorer.build_prompt(context, q)?;
-        if !output_json {
-            print_jev_question(q, &labels);
-        }
-        let (logits, prefill_dur) = scorer.forward_logits(token_ids)?;
-        let result = compute_jev_result(
-            q,
-            scorer.tokenizer(),
-            &labels,
-            &logits,
-            prefill_dur.as_millis(),
-        );
-        results.push(result);
+        results.push(score_question(context, q, output_json, scorer)?);
     }
     Ok(results)
+}
+
+/// The most candidates one JEV pass can carry.
+///
+/// The scorer reads one logit per candidate label, and that logit belongs to
+/// the label's *first* token, so the labels of one pass have to be pairwise
+/// distinguishable by that token. The letters give 26 of them, and
+/// relabelling them as numbers does not help: most numbers are not single
+/// tokens, and the ones that are share their first token with the smaller
+/// numbers (`tests/jev_label_tokens.rs` measures this on the Qwen3
+/// tokenizer). A longer candidate set is therefore split into groups of this
+/// size instead of being relabelled.
+pub(crate) const JEV_LABELS_PER_PASS: usize = 26;
+
+/// The most candidates one JEV question can carry.
+///
+/// TypeSafe's JEV allows 255 candidates, and that is the target the grouped
+/// scoring path exists for.
+pub(crate) const JEV_MAX_CARDINALITY: usize = 255;
+
+/// The display labels of `count` candidates.
+///
+/// Up to 26 candidates the labels are the letters `A..Z` the model is asked
+/// to answer with. Above that the letters run out, so the labels are the
+/// candidates' positions (`1..=N`): those are *display* labels, not something
+/// the model produced -- inside a group the model still answered with a
+/// letter.
+pub(crate) fn jev_display_labels(count: usize) -> Vec<String> {
+    if count <= JEV_LABELS_PER_PASS {
+        (0..count)
+            .map(|index| ((b'A' + index as u8) as char).to_string())
+            .collect()
+    } else {
+        (1..=count).map(|position| position.to_string()).collect()
+    }
+}
+
+/// The mixture of the grouped scores.
+///
+/// `groups` are the per-group probability vectors in candidate order and
+/// `weights` the probability of each group in the final pass. The result is
+/// the per-candidate probability of the two-stage model: the probability of
+/// the group times the probability inside the group.
+///
+/// The two passes are independent, so this is an approximation rather than an
+/// exact posterior -- the final pass only saw the group winners.
+fn mix_group_probabilities(groups: &[Vec<f32>], weights: &[f32]) -> Vec<f32> {
+    let mut mixed = Vec::new();
+    for (group, weight) in groups.iter().zip(weights) {
+        mixed.extend(group.iter().map(|probability| weight * probability));
+    }
+    mixed
+}
+
+/// Score one question.
+///
+/// Up to [`JEV_LABELS_PER_PASS`] candidates are one pass. A longer candidate
+/// set is scored in groups (see [`score_in_groups`]).
+fn score_question<S: JevScorer>(
+    context: &str,
+    q: &PreparedQuestion,
+    output_json: bool,
+    scorer: &mut S,
+) -> Result<JevResult, String> {
+    if q.descriptions.len() <= JEV_LABELS_PER_PASS {
+        return score_one_pass(context, q, output_json, scorer).map(|(result, _)| result);
+    }
+    score_in_groups(context, q, output_json, scorer)
+}
+
+/// One pass over one question: the prompt, the forward, the scoring.
+///
+/// Returns the result and the index of the chosen candidate.
+fn score_one_pass<S: JevScorer>(
+    context: &str,
+    q: &PreparedQuestion,
+    output_json: bool,
+    scorer: &mut S,
+) -> Result<(JevResult, usize), String> {
+    let (labels, token_ids) = scorer.build_prompt(context, q)?;
+    if !output_json {
+        print_jev_question(q, &labels);
+    }
+    let (logits, prefill_dur) = scorer.forward_logits(token_ids)?;
+    let (result, chosen) = compute_jev_result(
+        q,
+        scorer.tokenizer(),
+        &labels,
+        &logits,
+        prefill_dur.as_millis(),
+    );
+    Ok((result, chosen))
+}
+
+/// Score a question whose candidate set is longer than one pass can carry.
+///
+/// The candidates are split into groups of at most [`JEV_LABELS_PER_PASS`];
+/// every group is an ordinary JEV question -- same context, same question
+/// text, a slice of the candidates -- so the prompt shape, the label set and
+/// the logit readout are exactly the ones the short path uses. The group
+/// winners then face each other in one more pass.
+///
+/// The reported probability of a candidate is the product of its probability
+/// inside its group and the probability of its group in that final pass.
+/// The two passes are independent forward passes, so the product is an
+/// approximation, not an exact posterior: the final pass only sees the group
+/// winners, so it cannot know how a runner-up inside a losing group compares
+/// with the winner of the winning one.
+///
+/// The answer is the most probable candidate of that mixture, and that is
+/// always the winner of one of the groups (inside a group the winner has the
+/// largest probability).
+fn score_in_groups<S: JevScorer>(
+    context: &str,
+    q: &PreparedQuestion,
+    output_json: bool,
+    scorer: &mut S,
+) -> Result<JevResult, String> {
+    let mut group_probabilities: Vec<Vec<f32>> = Vec::new();
+    let mut group_winner: Vec<usize> = Vec::new();
+    let mut prefill_ms = 0u128;
+    for (index, chunk) in q.descriptions.chunks(JEV_LABELS_PER_PASS).enumerate() {
+        let start = index * JEV_LABELS_PER_PASS;
+        let group = PreparedQuestion {
+            mode: q.mode,
+            text: q.text.clone(),
+            descriptions: chunk.to_vec(),
+            values: q.values[start..start + chunk.len()].to_vec(),
+            positive_label: None,
+        };
+        let (result, chosen) = score_one_pass(context, &group, output_json, scorer)?;
+        group_probabilities.push(result.probabilities);
+        group_winner.push(start + chosen);
+        prefill_ms += result.prefill_ms;
+    }
+
+    // The group winners face each other. Their count is smaller than the
+    // candidate count, so the recursion terminates.
+    let winners: Vec<String> = group_winner
+        .iter()
+        .map(|index| q.descriptions[*index].clone())
+        .collect();
+    let values: Vec<f32> = group_winner.iter().map(|index| q.values[*index]).collect();
+    let final_question = PreparedQuestion {
+        mode: q.mode,
+        text: q.text.clone(),
+        descriptions: winners,
+        values,
+        positive_label: None,
+    };
+    let final_result = score_question(context, &final_question, output_json, scorer)?;
+
+    // The mixture: the probability of the group times the probability inside
+    // the group.
+    let weights: Vec<f32> = (0..group_probabilities.len())
+        .map(|group| final_result.probabilities[group])
+        .collect();
+    let probabilities = mix_group_probabilities(&group_probabilities, &weights);
+
+    let labels = jev_display_labels(q.descriptions.len());
+    let chosen = probabilities
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map(|(index, _)| index)
+        .unwrap_or(0);
+    let mut sorted = probabilities.clone();
+    sorted.sort_by(|a, b| b.total_cmp(a));
+    let margin = sorted[0] - sorted.get(1).copied().unwrap_or(0.0);
+    let entropy = -probabilities
+        .iter()
+        .filter(|probability| **probability > 0.0)
+        .map(|probability| probability * probability.ln())
+        .sum::<f32>();
+    let score = (q.mode == JevMode::Score).then(|| {
+        probabilities
+            .iter()
+            .zip(&q.values)
+            .map(|(probability, value)| probability * value)
+            .sum()
+    });
+    Ok(JevResult {
+        mode: q.mode,
+        question: q.text.clone(),
+        labels: labels.clone(),
+        descriptions: q.descriptions.clone(),
+        values: q.values.clone(),
+        probabilities: probabilities.clone(),
+        choice_label: Some(labels[chosen].clone()),
+        // Binary mode has two candidates, so it never reaches this path.
+        positive_label: q.positive_label,
+        probability_positive: None,
+        score,
+        confidence: probabilities[chosen],
+        entropy,
+        margin,
+        prefill_ms: prefill_ms + final_result.prefill_ms,
+        selected: Vec::new(),
+    })
 }
 
 #[cfg(test)]
@@ -828,5 +1032,236 @@ mod image_arch_tests {
                 "{arch:?} has no multimodal tower and must stay rejected"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod cardinality_tests {
+    use super::{
+        jev_display_labels, mix_group_probabilities, run_jev_decision_core, JevScorer,
+        JEV_LABELS_PER_PASS, JEV_MAX_CARDINALITY,
+    };
+    use crate::core::tensor::{MetaValue, MetaValueType};
+    use crate::core::tokenizer::{BPETokenizer, EncodeOptions};
+    use std::collections::HashMap;
+    use std::time::Duration;
+
+    /// A tokenizer whose vocabulary holds the letters `A..Z` and the digits,
+    /// so every label encodes to exactly one token -- which is what the
+    /// scorer needs to tell the labels apart.
+    fn label_tokenizer() -> BPETokenizer {
+        let mut tokens: Vec<String> = (b'A'..=b'Z')
+            .map(|letter| (letter as char).to_string())
+            .collect();
+        tokens.extend((b'0'..=b'9').map(|digit| (digit as char).to_string()));
+        let token_type = MetaValue::Array(
+            MetaValueType::Uint32,
+            tokens.iter().map(|_| MetaValue::Uint32(1)).collect(),
+        );
+        let metadata: HashMap<String, MetaValue> = HashMap::from([
+            (
+                "tokenizer.ggml.model".into(),
+                MetaValue::String("gpt2".into()),
+            ),
+            (
+                "tokenizer.ggml.pre".into(),
+                MetaValue::String("qwen2".into()),
+            ),
+            (
+                "tokenizer.ggml.tokens".into(),
+                MetaValue::Array(
+                    MetaValueType::String,
+                    tokens
+                        .iter()
+                        .map(|token| MetaValue::String(token.clone()))
+                        .collect(),
+                ),
+            ),
+            ("tokenizer.ggml.token_type".into(), token_type),
+            (
+                "tokenizer.ggml.merges".into(),
+                MetaValue::Array(MetaValueType::String, Vec::new()),
+            ),
+            (
+                "tokenizer.ggml.add_bos_token".into(),
+                MetaValue::Bool(false),
+            ),
+            (
+                "tokenizer.ggml.add_eos_token".into(),
+                MetaValue::Bool(false),
+            ),
+        ]);
+        BPETokenizer::from_gguf_metadata(|key| metadata.get(key).cloned())
+            .expect("the label tokenizer")
+    }
+
+    /// A scorer that hands out synthetic logits: the candidates named in
+    /// `preferred` get a high logit, and the rest a logit that falls with
+    /// their position -- so every pass has one clear winner.
+    struct FakeScorer {
+        tokenizer: BPETokenizer,
+        preferred: Vec<String>,
+        /// The candidates of the prompt it was asked to build.
+        current: Vec<String>,
+        /// The candidate counts of the prompts it was asked to build, in
+        /// order.
+        prompts: Vec<usize>,
+    }
+
+    impl FakeScorer {
+        fn new(preferred: &[&str]) -> Self {
+            Self {
+                tokenizer: label_tokenizer(),
+                preferred: preferred.iter().map(|name| (*name).to_string()).collect(),
+                current: Vec::new(),
+                prompts: Vec::new(),
+            }
+        }
+    }
+
+    impl JevScorer for FakeScorer {
+        fn scorer_label(&self) -> &'static str {
+            "fake"
+        }
+
+        fn build_prompt(
+            &mut self,
+            _context: &str,
+            q: &super::PreparedQuestion,
+        ) -> Result<(Vec<char>, Vec<u32>), String> {
+            self.prompts.push(q.descriptions.len());
+            self.current = q.descriptions.clone();
+            Ok((super::jev_labels(q), Vec::new()))
+        }
+
+        fn forward_logits(&mut self, _token_ids: Vec<u32>) -> Result<(Vec<f32>, Duration), String> {
+            let mut logits = vec![0.0f32; self.tokenizer.vocab_size()];
+            for (index, candidate) in self.current.iter().enumerate() {
+                let bonus = if self.preferred.iter().any(|name| name == candidate) {
+                    100.0
+                } else {
+                    0.0
+                };
+                let label = super::jev_labels(&super::PreparedQuestion {
+                    mode: super::JevMode::Choice,
+                    text: String::new(),
+                    descriptions: self.current.clone(),
+                    values: Vec::new(),
+                    positive_label: None,
+                })[index];
+                let ids = self.tokenizer.encode(
+                    &label.to_string(),
+                    EncodeOptions {
+                        add_special: false,
+                        parse_special: false,
+                    },
+                );
+                for id in ids {
+                    logits[id as usize] = bonus - index as f32;
+                }
+            }
+            Ok((logits, Duration::from_millis(1)))
+        }
+
+        fn tokenizer(&self) -> &BPETokenizer {
+            &self.tokenizer
+        }
+    }
+
+    fn question(count: usize) -> super::PreparedQuestion {
+        super::PreparedQuestion {
+            mode: super::JevMode::Choice,
+            text: "which one".into(),
+            descriptions: (0..count)
+                .map(|index| format!("candidate {index}"))
+                .collect(),
+            values: vec![0.0; count],
+            positive_label: None,
+        }
+    }
+
+    /// Up to 26 candidates the labels are the letters the model answers
+    /// with; above that they are the candidates' positions.
+    #[test]
+    fn the_display_labels_switch_to_positions_above_the_letters() {
+        assert_eq!(jev_display_labels(3), vec!["A", "B", "C"]);
+        assert_eq!(
+            jev_display_labels(JEV_LABELS_PER_PASS).last().cloned(),
+            Some("Z".to_string())
+        );
+        assert_eq!(
+            jev_display_labels(27).first().cloned(),
+            Some("1".to_string())
+        );
+        assert_eq!(
+            jev_display_labels(27).last().cloned(),
+            Some("27".to_string())
+        );
+    }
+
+    /// The mixture is the group's probability times the probability inside
+    /// the group.
+    #[test]
+    fn the_mixture_multiplies_the_group_weight_by_the_candidate_probability() {
+        let groups = vec![vec![0.5f32, 0.5], vec![0.25, 0.75]];
+        let mixed = mix_group_probabilities(&groups, &[0.4, 0.6]);
+        let expected = [0.2f32, 0.2, 0.15, 0.45];
+        for (got, want) in mixed.iter().zip(expected) {
+            assert!((got - want).abs() < 1e-6, "{got} != {want}");
+        }
+        assert!((mixed.iter().sum::<f32>() - 1.0).abs() < 1e-6);
+    }
+
+    /// A question with more candidates than one pass can carry is scored in
+    /// groups, and the group winners face each other in a final pass.
+    #[test]
+    fn a_long_candidate_set_is_scored_in_groups() {
+        let count = JEV_LABELS_PER_PASS + 4;
+        let mut scorer = FakeScorer::new(&["candidate 27"]);
+        let results =
+            run_jev_decision_core("context", &[question(count)], true, &mut scorer).unwrap();
+        assert_eq!(results.len(), 1);
+        // Two groups plus the final pass.
+        assert_eq!(scorer.prompts, vec![JEV_LABELS_PER_PASS, 4, 2]);
+        let result = &results[0];
+        assert_eq!(result.labels.len(), count);
+        assert_eq!(result.labels.first().cloned(), Some("1".to_string()));
+        // The preferred candidate wins its group and then the final pass.
+        assert_eq!(result.choice_label.clone(), Some("28".to_string()));
+        assert!((result.probabilities.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+        // The candidates that lost their group keep a probability, but a
+        // small one: the group's weight multiplies them.
+        assert!(result.probabilities[27] > result.probabilities[2]);
+    }
+
+    /// A question that fits one pass is still one pass, and its labels stay
+    /// the letters.
+    #[test]
+    fn a_short_candidate_set_is_one_pass_with_letter_labels() {
+        let mut scorer = FakeScorer::new(&["candidate 1"]);
+        let results = run_jev_decision_core("context", &[question(3)], true, &mut scorer).unwrap();
+        assert_eq!(scorer.prompts, vec![3]);
+        let result = &results[0];
+        assert_eq!(result.labels, vec!["A", "B", "C"]);
+        assert_eq!(result.choice_label.clone(), Some("B".to_string()));
+    }
+
+    /// The candidate limit is the one TypeSafe's JEV uses.
+    #[test]
+    fn the_candidate_limit_is_the_typesafe_one() {
+        assert_eq!(JEV_MAX_CARDINALITY, 255);
+        let error = match super::prepare_jev_questions(
+            &[crate::app::jev::types::JevQuestionInput {
+                text: "which one".into(),
+                options: (0..JEV_MAX_CARDINALITY + 1)
+                    .map(|index| format!("candidate {index}"))
+                    .collect(),
+            }],
+            None,
+        ) {
+            Ok(_) => panic!("{JEV_MAX_CARDINALITY} candidates must be rejected"),
+            Err(error) => error,
+        };
+        assert!(error.contains("255"), "{error}");
     }
 }
