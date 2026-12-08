@@ -59,10 +59,10 @@ split GGUF 直接传第一个分片（`*-00001-of-000NN.gguf`），加载器会�
 - CLI 开 MTP 时设 `--temp 0`；HTTP 服务用 `--mtp-draft 3`，请求明确传 `"temperature":0`。
   不与 DSpark/ngram 或图像混用。也可用不含 MTP 的 checkpoint 跑普通推理。当前 HTTP MTP
   会在投机生成完成后逐段发送 SSE，还未优化首片延迟。
-- 真实权重运行覆盖 Unsloth UD-Q4_K_S 和本仓库从官方 FP8 转换的 Q8_0；
-  两档通过各自的 CPU 短文本 Oracle；Q8_0 用 llama.cpp 无 repack / F32 KV。其他导出档位（含 BF16）尚未用真实权重跑。
-- 图像路径已跑通（768×768、576 vision token、红蓝两色回答正确），但未与
-  llama.cpp 做图像 logits 数值对拍。
+- 官方 FP8 转出的 BF16/Q8_0 及 Unsloth UD-Q4_K_S 都有通过的 CPU 短文本对照。
+  Q4_0/Q4_1 CPU 可用，但中文样本未通过 greedy 对照；其余格式待真实整模验证。
+- 图像路径已跑通；同一 256×256 图像的 [数值对照](../../tools/oracle/qwen4/vision.md) 中，
+  投影器接近参考，但生成首 token 仍分歧。
 - PLE 表为约 1.6 亿行 × 128，Q4_K_S 里是 IQ4_NL；按需读取行，不整体展开。
 
 ## 证据

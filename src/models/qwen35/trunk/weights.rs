@@ -230,6 +230,9 @@ pub struct Qwen35MoeWeights<'a> {
     pub up_type: GGMLType,
     pub gate_type: GGMLType,
     pub down_type: GGMLType,
+    /// Qwen4 routes BF16 matrices through the same input precision as
+    /// standalone BF16 projections; the dot still uses native SIMD.
+    pub(crate) round_bf16_expert_input: bool,
     pub n_expert: usize,
     pub n_ff_exp: usize,
     pub n_embd: usize,
@@ -293,7 +296,16 @@ impl<'a> Qwen35MoeWeights<'a> {
     ) -> Weight<'a> {
         let start = e * stride;
         let slice = data.get(start..start + stride).unwrap_or(&data[..0]);
-        Weight::from_quantized(QuantizedTensor::from_bytes(slice, ggml_type, n_in, n_out))
+        let mut weight =
+            Weight::from_quantized(QuantizedTensor::from_bytes(slice, ggml_type, n_in, n_out));
+        if self.round_bf16_expert_input && ggml_type == GGMLType::BF16 {
+            // The BF16 storage and activation contract are separate. ggml
+            // narrows both MUL_MAT and MUL_MAT_ID activations at this boundary.
+            weight.kernel = Box::new(crate::ops::kernel::bf16::BF16Kernel::with_rounded_input(
+                slice,
+            ));
+        }
+        weight
     }
 }
 
@@ -805,6 +817,7 @@ fn load_moe_weights<'a, S: TensorSource + ?Sized>(
     layer: usize,
     moe: super::config::Qwen35Moe,
     n_embd_cfg: usize,
+    round_bf16_expert_input: bool,
 ) -> Result<Qwen35MoeWeights<'a>, String> {
     let need = |name: &str| -> Result<&'a [u8], String> {
         source
@@ -931,6 +944,7 @@ fn load_moe_weights<'a, S: TensorSource + ?Sized>(
         up_type: up_info.ggml_type,
         gate_type: gate_info.ggml_type,
         down_type: down_info.ggml_type,
+        round_bf16_expert_input,
         n_expert,
         n_ff_exp,
         n_embd,
@@ -1237,7 +1251,7 @@ impl<'a> HybridTrunk<'a> {
 
             let moe = match config.moe {
                 None => None,
-                Some(moe) => Some(load_moe_weights(source, i, moe, config.n_embd)?),
+                Some(moe) => Some(load_moe_weights(source, i, moe, config.n_embd, is_qwen4)?),
             };
             let mut dense =
                 |suffix: &str, n_in: usize, n_out: usize| -> Result<Option<Weight<'a>>, String> {
@@ -1697,9 +1711,40 @@ mod moe_tests {
     }
 
     #[test]
+    fn qwen4_bf16_expert_views_round_inputs_without_changing_other_models() {
+        let (mut source, config) = source();
+        for name in [
+            "ffn_up_exps.weight",
+            "ffn_gate_exps.weight",
+            "ffn_down_exps.weight",
+        ] {
+            let (info, bytes) = source.0.get_mut(&format!("blk.0.{name}")).unwrap();
+            info.ggml_type = GGMLType::BF16;
+            *bytes = [0x80, 0x3f].repeat(info.dims.iter().product::<u64>() as usize);
+        }
+        let qwen4 = load_moe_weights(&source, 0, config, 512, true).unwrap();
+        let other = load_moe_weights(&source, 0, config, 512, false).unwrap();
+        let x = 1.003;
+        for (a, b) in [
+            (qwen4.up(1), other.up(1)),
+            (qwen4.gate(1), other.gate(1)),
+            (qwen4.down(1), other.down(1)),
+        ] {
+            assert_eq!(a.ggml_type, GGMLType::BF16);
+            assert!(a.kernel.rounds_bf16_input());
+            assert!(!b.kernel.rounds_bf16_input());
+            let input = vec![x; a.n_in];
+            let q4 = a.matmul(&input);
+            let legacy = b.matmul(&input);
+            assert!((q4[0] - a.n_in as f32).abs() < 1e-4);
+            assert!((legacy[0] - b.n_in as f32 * x).abs() < 1e-3);
+        }
+    }
+
+    #[test]
     fn qwen35moe_preserves_each_expert_projection_type() {
         let (source, config) = source();
-        let weights = load_moe_weights(&source, 0, config, 512).unwrap();
+        let weights = load_moe_weights(&source, 0, config, 512, false).unwrap();
         for expert in 0..2 {
             assert_eq!(weights.up(expert).ggml_type, GGMLType::Q4K);
             assert_eq!(weights.gate(expert).ggml_type, GGMLType::Q5K);
@@ -1723,7 +1768,7 @@ mod moe_tests {
                     tensor.1.pop();
                 }
                 assert!(
-                    load_moe_weights(&source, 0, config, 512).is_err(),
+                    load_moe_weights(&source, 0, config, 512, false).is_err(),
                     "{name}, bad_shape={bad_shape}"
                 );
             }

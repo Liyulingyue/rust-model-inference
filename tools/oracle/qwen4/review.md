@@ -29,8 +29,14 @@ Scope: experimental short-context CPU adaptation. No additional executable targe
 - Target verification batches are bounded by row capacity and prefill chunk size. On rejection the runtime restores GDN and PLE, then replays accepted token IDs; it never exposes speculative KV/QSA suffixes. The draft cache is overwritten using committed target results. Unit tests inspect both caches' continuation across partial acceptance and a failed target scan.
 - Tightened preflight: wrong hidden/shape or unsupported backend/mode does not enter the graph. Temperature checks reject both JSON and SSE before generation. Older backends retain the default preflight behavior. Scoped real short comparisons and the MTP-on/off Q8 chat-oracle caveat are in [validation](validation.md).
 
+## Official BF16 and vision follow-up review
+
+- Routed experts now honor the Qwen4 BF16 input narrowing contract with the existing SIMD-capable kernel. The shared Qwen3.5/Edge0 defaults remain unchanged. The new fixture checks all three selected expert views against an explicit rounding case.
+- Three actual exports identify format-specific outcomes instead of extrapolating Q8_0. Q4_0/Q4_1 generation and transport work, but the Chinese greedy gate fails. BF16 score RMSE decreases on both samples without forcing reference accumulation order.
+- Actual PLE gather IDs from both runtimes show that a whole-image oracle batch eliminates the discrete mismatch without eliminating the first-token difference. Do not copy the oracle chunk-boundary dependency into the Rust PLE contract. See [vision diagnostics](vision.md).
+
 ## Regression and coverage
 
-- Rebased onto upstream `692955bbd`. The same host/profile ran `cargo test --locked --profile release-fast --lib`: upstream **2,148 passed / 0 failed / 154 ignored**, initial branch **2,161 / 0 / 154**; after QSA and GDN follow-up **2,165 / 0 / 154**; after CPU MTP **2,171 / 0 / 154**.
+- Rebased onto upstream `692955bbd`. The same host/profile ran `cargo test --locked --profile release-fast --lib`: upstream **2,148 passed / 0 failed / 154 ignored**, initial branch **2,161 / 0 / 154**; after QSA and GDN follow-up **2,165 / 0 / 154**; after CPU MTP **2,171 / 0 / 154**; after BF16 expert activation correction **2,172 / 0 / 154**.
 - `cargo check --locked --all-targets --features parity-trace,vulkan` compiled. Full-model Vulkan remains unimplemented. The opt-in Auto follow-up dispatches only the validated Q6_K/Q8_0 LM head. The rest of the model and its state remain CPU-only. The follow-up uses CPU operator dispatch and the Qwen4-specific GDN normalization. A/B repros of the original failure were run on real Q4 and Q8 weights; both pinned short-prompt lanes now pass. Old models' full-checkpoint parity was not rerun.
 - [Validation](validation.md) records exact text IDs, numerical error for lossy arithmetic, real CLI/HTTP text/vision and JEV single and grouped text smoke. Image logits and grouped image JEV were not compared. [Coverage matrix](../../../docs/develop/QWEN4.md) separates this from unexecuted precisions, full-model Vulkan, and remaining MTP/QSA boundaries.

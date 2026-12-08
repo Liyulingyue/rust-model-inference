@@ -502,6 +502,15 @@ impl<'a> HybridTrunk<'a> {
                 }
             }
         }
+        #[cfg(feature = "parity-trace")]
+        if crate::parity_trace::enabled("qwen4.ple_rows") {
+            let indices = rows.iter().map(|&row| row as usize).collect::<Vec<_>>();
+            crate::parity_trace::report(crate::parity_trace::usize_values(
+                "qwen4.ple_rows",
+                &[n_tokens, n_heads],
+                &indices,
+            ));
+        }
         for (i, row) in rows.iter().enumerate() {
             let dst = &mut qs.ple_emb[i * row_dim..(i + 1) * row_dim];
             table.embedding_lookup(*row, dst);

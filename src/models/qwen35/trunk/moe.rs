@@ -371,6 +371,7 @@ mod tests {
                 up_type: GGMLType::F32,
                 gate_type: GGMLType::F32,
                 down_type: GGMLType::F32,
+                round_bf16_expert_input: false,
                 n_expert: logits.len(),
                 n_ff_exp: 1,
                 n_embd: WIDTH,

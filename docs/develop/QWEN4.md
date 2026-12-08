@@ -72,7 +72,7 @@ logits = output_weight @ hidden
 每个完整可见块的分数为 `sum_h(relu(dot(q_h, k_pool)) / sqrt(128))`。主注意力只读取排名
 最高的完整块内的原始 K/V，加上最后不完整的一组；不把 indexer 分数加到主注意力分数。
 
-对这个 checkpoint，`indexer.top_k=2048` 是完整块预算，不是上下文长度；前 2051 行无需裁剪，
+对这个 checkpoint，`indexer.top_k=2048` 是选中行数预算（512 个完整块），不是上下文长度；前 2051 行无需裁剪，
 第 2052 行首次可能剔除一个完整块。状态按物理追加的 KV 行号维护，要求时间轴位置不递减，
 相同时间坐标的图像行仍按写入顺序参与分组。缓存和位置随 session reset 清空；每个
 chunk 按绝对行号覆盖，失败后重试不会复用未提交的池。等分时本实现优先最早的块；参考实现
@@ -81,7 +81,7 @@ chunk 按绝对行号覆盖，失败后重试不会复用未提交的池。等�
 ## 数值对齐边界
 
 - **精确项**：在固定提示、权重和后端下，比较 tokenizer 与 greedy token ID。图像 mRoPE 的
-  布局按参考实现接入，但未逐位置对拍；短路径不执行 QSA indexer。
+  相同视觉输入已逐位置对拍，见 [图像数值诊断](../../tools/oracle/qwen4/vision.md)。短路径仍维护 QSA key 缓存，只跳过选块评分。
 - **有损项**：FP8 反量化、Q4/IQ4 量化、RMSNorm、softmax、RoPE、GDN scan、MoE
   top-k 边界不要求逐位一致；使用中心化分数 RMSE 与 top-5 交集做文本冒烟。
 - 本机实测：英文 `Hello` 10 个（含结束 token）、中文自介 32 个 greedy ID 与
@@ -95,7 +95,9 @@ chunk 按绝对行号覆盖，失败后重试不会复用未提交的池。等�
 | 文本 | UD-Q4_K_S（真实） | F32 激活/KV | CPU | 通过 | 通过 | 32-token greedy 与 llama.cpp 一致；HTTP usage 18/32 |
 | 文本 | 官方 FP8 → Q8_0（真实） | F32 激活/KV | CPU | 通过冒烟 | 通过冒烟 | 同一权重，llama.cpp 无 repack/F32 KV，16/16 个 greedy ID 一致 |
 | 图像 | 官方 FP8 → Q8_0 + F16 mmproj（真实） | F32 | CPU | 未运行 | 通过冒烟 | 256×256 测试图答 red/blue；未对拍 logits |
-| 文本 | F32/F16/BF16/Q4_0/Q4_1/Q4_K/Q5_K/Q6_K | — | — | 转换器合成夹具 | — | 未验证真实整模 |
+| 文本 | 官方 FP8 → BF16 | BF16 矩阵输入契约 / F32 KV | CPU | 英中各 8/8 | JSON/SSE 通过 | 通过该短样本数值门槛 |
+| 文本 | 官方 FP8 → Q4_0/Q4_1 | 量化激活 / F32 KV | CPU | 可运行；英文对齐、中文分歧 | JSON/SSE 冒烟 | 未通过两个样本的对齐门槛 |
+| 文本 | F32/F16/Q4_K/Q5_K/Q6_K | — | — | 转换器合成夹具 | — | 未验证真实整模 |
 | 图像 | UD-Q4_K_S + mmproj-F16 | F32 | CPU | 通过（768×768，576 token） | 通过（256×256） | 两端回答 red/blue；未做图像 logits 对拍 |
 | JEV 文本 | UD-Q4_K_S | F32 | CPU | 通过（A 0.9938） | 通过（A 0.9937559） | 单题一致；分组文本同选 A |
 | QSA 长上下文 | UD-Q4_K_S | F32 KV / indexer | CPU | 已实现 | 已实现（共享会话） | 保留原始 KV；见验证记录 |
@@ -108,6 +110,6 @@ chunk 按绝对行号覆盖，失败后重试不会复用未提交的池。等�
 2. 整模 Vulkan 未实现；实验性 Auto 只跑词表投影。HC、GDN 输出门、PLE、稀疏 QSA 和
    混合格式专家仍需要设备路径。见 [MTP 与 Vulkan 分层计划](../../tools/oracle/qwen4/mtp-plan.md)。
 3. 超大上下文尚无容量与吞吐测量；此实现是单序列追加式 CPU 缓存。
-4. 官方 FP8 → Q8_0 已整模导出和验证；其他转换档位未跑真实整模。
-5. 图像数值未与 llama.cpp 对拍。
+4. 官方 BF16 和 Q8_0 的限定 CPU 文本样例已通过；Q4_0/Q4_1 两档中文失败；其余转换档位待跑真实整模。
+5. 图像已做同输入对拍；位置和 projector 接近，但首 token 分歧，见 [图像数值诊断](../../tools/oracle/qwen4/vision.md)。
 6. 分组文本 JEV 的 CLI、HTTP 已冒烟；分组图像 JEV 未实测。
