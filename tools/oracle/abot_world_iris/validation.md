@@ -351,7 +351,7 @@ CPU reference. The wall times include model loading on the shared host.
 ## Independent reproduction on a second host
 
 A review reproduced the fixture from the released weights instead of trusting
-the receipt above. The host was an aarch64 machine with an NVIDIA GB10
+the receipt above. The host was an aarch64 machine with an NVIDIA GPU
 (driver 580.173.02) and PyTorch 2.15 on CPU, so it shares neither the
 architecture nor the GPU of the original run.
 

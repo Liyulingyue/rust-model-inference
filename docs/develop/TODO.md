@@ -267,7 +267,7 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
 ## Medium Priority
 
 - [ ] **ABot-World 0.5 Iris 仍有 7 种 DiT 存储格式、1280 × 704 默认画布与 Auto 后端未独立复现** —
-      2026-12-07 在 aarch64 + NVIDIA GB10 上从 ModelScope 真权重独立复现：BF16（CPU 与严格
+      2026-12-07 在第二台 aarch64 + NVIDIA 主机上从 ModelScope 真权重独立复现：BF16（CPU 与严格
       Vulkan）、Q8_0（`--gguf` 独立 GGUF 解码参考）、FantasyDecoder 均 86/86 通过；扩展的
       **9 block** 夹具（28 latent，block 6 起触发 21-latent 窗口淘汰）366/366 通过，最差
       relative RMSE 1.35e-4，cosine 0.99999999；去掉 `--noise` 后运行时 RNG 与 PyTorch
@@ -2303,7 +2303,7 @@ messenger + `VK_EXT_validation_features` 打开同步校验）后：
   连续块用来抓"一整段连续列错"而散布列用来抓零星错列。
 - **两级门禁保持不变**：默认 `--gpu` 仍然拒绝，`RMI_GPU_UNSAFE=1` 放行。
 
-**Iris 的路径（2026-12-07）**：ABot-World 0.5 Iris 在 aarch64 + NVIDIA GB10 上
+**Iris 的路径（2026-12-07）**：ABot-World 0.5 Iris 在第二台 aarch64 + NVIDIA 主机上
 复现了同一形态的失败 —— 严格 Vulkan 路径 8 次里坏 2 次，**第一个出错的检查点是
 umT5 文本塔**（`iris.text`），不是 DiT。坏掉的投影没有自带的修复：共享的
 host-driven group 投影没有逐投影核对，文本塔走的是普通 `Linear::forward`。
