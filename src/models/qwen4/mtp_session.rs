@@ -18,11 +18,13 @@ pub(super) struct Qwen4DraftState {
 impl Qwen4DraftState {
     fn new(trunk: &HybridTrunk<'_>, capacity: usize) -> Self {
         let cfg = &trunk.config;
+        let streams = cfg.qwen4.as_ref().unwrap().hc;
         Self {
             kv: KvCache::new_f32(1, capacity, cfg.n_embd_gqa()),
-            scratch: Qwen35Scratchpad::new(cfg, 1),
+            // eh_proj treats the streams as independent rows in one batch.
+            scratch: Qwen35Scratchpad::new(cfg, streams),
             committed: 0,
-            pending: vec![0.0; cfg.n_embd * cfg.qwen4.as_ref().unwrap().hc],
+            pending: vec![0.0; cfg.n_embd * streams],
         }
     }
 

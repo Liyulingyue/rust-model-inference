@@ -7,6 +7,8 @@ flash off。两边同样 84 个物理行（64 个 image patch），所有有效 
 本图无需 resize，结果不推广到其他分辨率。投影器 131,072 个元素 RMSE **0.0001997**、
 max abs **0.0051233**、cosine **0.99999749**。
 
+在更新到 llama.cpp `99cb213` 后重复此实验，详见[新版参考复验](upstream-recheck.md)。
+
 ## 目标 logits 的残余差异
 
 | Oracle 图像分块 | 相对 Rust 的 PLE index 差异 | 248,320 词 logits RMSE（prefill / 强制同前缀两步） | 首 token |

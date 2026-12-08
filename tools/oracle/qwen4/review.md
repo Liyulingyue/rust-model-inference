@@ -35,6 +35,12 @@ Scope: experimental short-context CPU adaptation. No additional executable targe
 - Three actual exports identify format-specific outcomes instead of extrapolating Q8_0. Q4_0/Q4_1 generation and transport work, but the Chinese greedy gate fails. BF16 score RMSE decreases on both samples without forcing reference accumulation order.
 - Actual PLE gather IDs from both runtimes show that a whole-image oracle batch eliminates the discrete mismatch without eliminating the first-token difference. Do not copy the oracle chunk-boundary dependency into the Rust PLE contract. See [vision diagnostics](vision.md).
 
+## Current upstream rerun
+
+- Kept the historical oracle separate and verified the newer isolated CPU binary reports the exact new commit.
+- Updated only the Qwen4 draft hidden normalization and per-token stream projection. A synthetic nonuniform-stream regression distinguishes flat from per-stream RMS; existing draft/target state and rollback tests still pass.
+- Reran real Q4/Q8 MTP on/off and JSON/SSE against the newer reference; target parity passes for the pinned 18-input/10-output sample. Kept the Q4_0/Q4_1 Chinese and same-image first-token gates failed. See [new oracle results](upstream-recheck.md).
+
 ## Regression and coverage
 
 - Rebased onto upstream `692955bbd`. The same host/profile ran `cargo test --locked --profile release-fast --lib`: upstream **2,148 passed / 0 failed / 154 ignored**, initial branch **2,161 / 0 / 154**; after QSA and GDN follow-up **2,165 / 0 / 154**; after CPU MTP **2,171 / 0 / 154**; after BF16 expert activation correction **2,172 / 0 / 154**.

@@ -1,13 +1,14 @@
 # Qwen4 MTP 实现与验收计划
 
-参考与[文本 Oracle](README.md)使用同一 llama.cpp 修订。运行结果另见[验证记录](validation.md)。
+历史参考见[文本 Oracle](README.md)；更近版本的 MTP 复验另见[新版参考](upstream-recheck.md)。
 
 ## Qwen4-CPU-MTP：独立 draft 图
 
 - 目标图交给 draft 的是 FFN 合入后、最后一次 HC mixer 之前的 `[rows, streams, width]`，不是
   共用输出投影的 `[rows, width]`。不能改变现有 JEV 的 mixed hidden 接口。
-- 第 p 行取其 token embedding，对每条流的前一行隐藏态分别 RMSNorm，然后按 embedding 在前、
-  hidden 在后拼接，做该块的 `nextn.eh_proj`。专用 HC attention → QSA → HC FFN → MoE；
+- 第 p 行取其 token embedding；先将前一行的整条 HC 隐藏态按 `streams * width` 做一次
+  RMSNorm，再拆流，按 embedding 在前、hidden 在后拼接，批量做该块的 `nextn.eh_proj`。
+  这是 llama.cpp `0a069810e` 的修正；其他 HC mixer 仍按流归一化。专用 HC attention → QSA → HC FFN → MoE；
   每条流都参与合入。末级 `nextn.hc_head_*` 独立，复用目标 embedding、词表矩阵；不加额外 RMS。
   转换器已把零中心 gamma 的 +1 折进 GGUF。
 - draft 单独使用 F32 KV 和 indexer QSA 缓存；head 没有 PLE/GDN。目标仍保留自己的 PLE token/

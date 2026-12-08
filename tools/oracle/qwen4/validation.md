@@ -2,7 +2,8 @@
 
 主机：MacBook Pro M3 Max，16 核，64 GB，macOS；Rust `--profile release-fast`；
 llama.cpp `230c2d5d6` CPU 构建（`GGML_METAL=OFF`）。
-日期：2026-12-08。
+日期：2026-12-08。以下是原固定版本的历史测量；新对照及 MTP 修正记录在 [新版参考复验](upstream-recheck.md)，
+不同版本的数值和接受率不混用。
 
 ## 权重
 

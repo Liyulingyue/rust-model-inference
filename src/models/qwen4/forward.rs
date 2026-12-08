@@ -331,27 +331,32 @@ impl<'a> HybridTrunk<'a> {
 
         let mut embedding = self.embed_tokens(&[token])?;
         rms_norm_inplace(&mut embedding, &mtp.enorm, cfg.norm_eps);
-        let mut pair = vec![0.0; 2 * width];
-        pair[..width].copy_from_slice(&embedding);
+        let (pairs, _normalized) =
+            mtp_projection_input(&embedding, hidden, &mtp.hnorm, cfg.norm_eps);
+        #[cfg(feature = "parity-trace")]
+        if output && crate::parity_trace::enabled("qwen4.mtp_h_norm") {
+            crate::parity_trace::report(crate::parity_trace::checkpoint_at(
+                "qwen4.mtp_h_norm",
+                None,
+                Some(position),
+                &[q4.hc, width],
+                &_normalized,
+            ));
+        }
         let qs = scratch
             .qwen4
             .as_mut()
             .ok_or("missing Qwen4 draft scratch")?;
-        for stream in 0..q4.hc {
-            let range = stream * width..(stream + 1) * width;
-            pair[width..].copy_from_slice(&hidden[range.clone()]);
-            rms_norm_inplace(&mut pair[width..], &mtp.hnorm[range.clone()], cfg.norm_eps);
-            scratch.prepared.prepare(
-                &pair,
-                1,
-                pair.len(),
-                mtp.eh_proj.needs_q8_0_activation(),
-                mtp.eh_proj.uses_q8_k(),
-            )?;
-            scratch
-                .prepared
-                .matmul(&mtp.eh_proj, &pair, &mut qs.hc_res[range], pool)?;
-        }
+        scratch.prepared.prepare(
+            &pairs,
+            q4.hc,
+            width * 2,
+            mtp.eh_proj.needs_q8_0_activation(),
+            mtp.eh_proj.uses_q8_k(),
+        )?;
+        scratch
+            .prepared
+            .matmul(&mtp.eh_proj, &pairs, &mut qs.hc_res[..hc_width], pool)?;
         let projected = &qs.hc_res[..hc_width];
         if projected.iter().any(|v| !v.is_finite()) {
             return Err("Qwen4 MTP projected a non-finite residual".into());
@@ -664,6 +669,46 @@ fn trace_head_logits(step: usize, logits: &[f32]) {
             logits,
         ));
     }
+}
+
+/// Unlike the grouped HC mixer, the draft's pre-FC hidden RMS is over the
+/// entire residual. See llama.cpp 0a069810e / Qwen4 MTP.
+fn mtp_projection_input(
+    embedding: &[f32],
+    hidden: &[f32],
+    gamma: &[f32],
+    eps: f32,
+) -> (Vec<f32>, Vec<f32>) {
+    let width = embedding.len();
+    let mut normalized = hidden.to_vec();
+    rms_norm_inplace(&mut normalized, gamma, eps);
+    let mut pairs = vec![0.0; 2 * hidden.len()];
+    for (pair, stream) in pairs
+        .chunks_exact_mut(2 * width)
+        .zip(normalized.chunks_exact(width))
+    {
+        pair[..width].copy_from_slice(embedding);
+        pair[width..].copy_from_slice(stream);
+    }
+    (pairs, normalized)
+}
+
+#[cfg(test)]
+#[test]
+fn qwen4_mtp_normalizes_all_streams_before_projection() {
+    // The old per-stream RMS erases the factor-of-three amplitude between
+    // streams in this input. Full-width RMS preserves it before applying gamma.
+    let hidden = [1.0, -1.0, 3.0, -3.0];
+    let gamma = [1.0, 2.0, 0.5, 1.5];
+    let (pairs, normalized) = mtp_projection_input(&[7.0, 8.0], &hidden, &gamma, 1e-6);
+    let scale = (5.0f32 + 1e-6).sqrt().recip();
+    for (index, (&value, &weight)) in hidden.iter().zip(&gamma).enumerate() {
+        assert!((normalized[index] - value * weight * scale).abs() < 1e-6);
+    }
+    assert_eq!(&pairs[0..2], &[7.0, 8.0]);
+    assert_eq!(&pairs[4..6], &[7.0, 8.0]);
+    assert_eq!(&pairs[2..4], &normalized[..2]);
+    assert_eq!(&pairs[6..8], &normalized[2..]);
 }
 
 /// Hyper-connection mix: grouped RMS over each stream, low-rank gate and the

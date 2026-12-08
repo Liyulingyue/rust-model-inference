@@ -1,7 +1,8 @@
 # Qwen4 oracle（`qwen4exp`）
 
-固定参考实现：llama.cpp 提交 `230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d`
-（本机 checkout 较旧，用 `git archive <pin>` 导出到 `/tmp/llama-qwen4` 编译）。
+历史固定参考：llama.cpp 提交 `230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d`（从 Git
+导出到 `/tmp/llama-qwen4` 编译，未更改本机主 checkout）。另见
+[更新到 99cb213 后的复验](upstream-recheck.md)；MTP 隐藏归一化与批投影已按新版修正。
 
 ## 参考文件
 
