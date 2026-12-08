@@ -218,7 +218,40 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       它们的结论本来就是容差型（AVX2 与标量的差是 ULP 级，不影响）—— 但「标量模式在
       x86 上名不副实」这件事本身修好了。`minicpmv` 没有标量模式、结论是容差型 ⇒ 不改；
       `iq_types` 是故意按主机 ISA 构建 ⇒ 不改。`tests/inference_parity.rs` 的两个
-      `#[ignore]` 位比较测试仍要用**补开关之后**构建的 `RMI_LLAMA_ORACLE` 重跑。
+      `#[ignore]` 位比较测试仍要用**补开关之后**构建的 `RMI_LLAMA_ORACLE` 重跑 ——
+      **2026-12-08 重跑过了，结论是「重跑」本身不够，那两个测试已经过时**：
+      ① oracle 侧还要补 `-U__SSE2__`：`shared/build_llama_oracle.sh` 与
+      `nanbeige/build_oracle.sh` 此前只关了 ggml 的 ISA 开关，SSE2（x86-64 基线）那层
+      还在 —— 已补（这两个脚本只编 `llama-eval-callback`，不碰 vendored miniaudio，
+      所以 `-U__SSE2__` 安全）；
+      ② **CLI 契约变了**：`--max-tokens 0` 现在被 `qwen3::validate_generation` 拒
+      （"must request at least one token"），而那三个 fixture 用的就是
+      `--max-tokens 0`（只 prefill 不生成）⇒ 测试**连跑都跑不起来**；
+      ③ **两侧的检查点定义已经对不上**：仓库侧现在 dump 的是自己的内部名
+      （`model.input_embed` / `attn_norm-0` / `Qcur_raw-0` / `kqv_out-0` / `ffn_out-0`，
+      只有 layer 0，且 `step` 全是 `null`），oracle 侧 dump 的是 llama.cpp 的图标签
+      （`input_token` / `embedding` / `attn_norm` / `q_proj` / `q_rope` / `attn_values` /
+      `ffn_down` …，逐 step、全部 layer）⇒ `compare_traces` 比的 `name` 与记录条数
+      （19×11+3 vs 19×226）**永远对不上**，即使 ② 修好也过不了。
+      **能对上的只有 `prompt_ids` / `result_norm` / `result_output`**（两边都有）。
+      **实测（x86_64，Qwen3-0.6B-Q4_0，本机有权重）**：把两侧的 token 序列对齐
+      （Rust 侧套 ChatML 模板；oracle 侧用 `common_tokenize(..., parse_special=true)`
+      直接吃带特殊 token 的文本；**llama.cpp 的 `-f` 会弹掉一个结尾换行**，文件里要
+      多写一个 `\n`；oracle 侧 harness 已强制 F32 KV / 无 FA / n_batch=1 / 单线程，
+      仓库侧 `RMI_SCALAR=1` + F32 KV）后：
+      **position 0 的 logits 逐位差 1.4e-06（rms/尺度 2.2e-07，ULP 级）**、
+      **贪心 token 相同**；但 **position ≥1 的 logits 相对 rms 差 3–7%**（不是舍入）。
+      仓库自己的 batch=1 与 batch=64 **完全相同**（0 差异），所以差异在
+      「仓库实现 vs llama.cpp」这一侧；**目前无法定位到具体算子** —— 两侧的逐层
+      检查点名字不同源（见 ③），没有共同的可比项。**这是新的开口项**：要么把
+      仓库侧的 trace 改成 dump llama.cpp 的图标签，要么给 oracle 也 dump 一份
+      仓库侧的命名，两边才有可定位的共同点。
+      **顺带的可复现配方**（供下一个人省时间）：仓库侧
+      `RMI_SCALAR=1 RMI_PARITY_TRACE=... rust-model-inference --model <gguf>
+      --prompt "<同一段 prompt>" --max-tokens 1 --dump-logits --kv-cache f32
+      --temp 0 --prefill-batch-size 64`（trace 需要 `--features parity-trace`），
+      oracle 侧 `RMI_PARITY_TRACE=... llama-eval-callback -m <gguf> -f <带模板的
+      文本> -n 1`。
 - [ ] **Q8_K 激活量化器：两份实现要收敛成一份** — `quantize_row_q8_k_scalar_into`（标量）与
       `quantize_row_q8_k_ggml_into`（ggml 的带符号契约，ERNIE 在用）是同一契约的两份实现；
       契约差异已修（2026-10-15，守卫
