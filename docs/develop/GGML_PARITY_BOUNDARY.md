@@ -48,6 +48,15 @@ llama.cpp / ggml 的**具体累加结构** —— 几个累加器、什么顺序
 
 一句话：**验收看误差界，诊断看逐位。** 两者都要，但不要用后者的标准去卡前者。
 
+**量化模型的 host 路径同理，验收判据是行为级而不是逐位**：引擎读的是量化过的
+GGUF，参考实现读的是原始权重，两边的 logits 本来就不可能逐位相同（权重量化误差
+比任何累加顺序差异都大）。所以验收问的是**行为是否合理** —— 贪心 token 序列与
+官方实现一致、输出在容差内（[tools/oracle/qwen3/validation.md](../tools/oracle/qwen3/validation.md)
+是一次完整的记录：官方 PyTorch、仓库、llama.cpp 三方逐 token 全同）。**不要**为了
+拿一个逐位数字，去把量化权重反量化进官方实现里重跑一遍：那个数字判不了分，只会让
+「一致」看起来比实际更权威。逐位对拍该出现的地方是**出问题时**：用标量 oracle 与
+trace 对照把两个实现二分到第一个分叉的张量。
+
 ### 何时停：对齐的分级（LFM3 审阅确立）
 
 2026-10 的 LFM3-1.7B 适配审阅把上面的判据落成了一条可执行原则（记录原文）：
@@ -97,14 +106,41 @@ Rust 的精确 exp 不劣于 ggml 的向量近似，近似换不来一致性，�
 
 以下是**历史既有**，不是本次新增。它们的存在理由各不相同，收口方向也不同。
 
+**清单于 2026-12-08 与代码逐个对账**（`grep -rnE "fn [a-z0-9_]*_ggml" --include=*.rs src/`）。
+此前这张表只登记了 10 个函数名，生产代码里实际有 **38 个** `_ggml` 函数分布在 12 个位置；
+漏掉的包括 GELU 一族、F16 dot 一族、Q8_K 的**有符号**量化器（CPU + 设备各一份）、
+falcon_h1 的本地副本、gemma4 的 RoPE、Z-Image 的 linear 等。**表里没有的 `_ggml` 函数
+一律视为未登记**；新增 `_ggml` 函数时按本文档的规矩同步补这张表。
+
+对账命令（改了 `_ggml` 函数后重跑；输出里**不在表中的名字**应当只剩测试函数与
+`from_ggml` / `from_ggml_type` / `quantized_tensor_ggml_type_discriminator` 这类
+**格式辅助**——测试函数的名字没有统一前缀，所以这一步要逐个看一眼）：
+
+```sh
+grep -rhoE "fn [a-z0-9_]*_ggml[a-z0-9_]*" --include=*.rs src/ \
+  | sed "s/fn //" | sort -u
+```
+
 | 函数 | 位置 | 存在理由 | 收口方向 |
 | --- | --- | --- | --- |
-| `dot_f32_ggml` | `src/ops/dot.rs` | x86 上复刻 ggml 的 4 累加器归约；aarch64 上转发到 `dot_f32_neon`（与默认等价） | 保留：x86 对拍需要 |
-| `dot_f32_ggml` / `_stride` / `_stride_padded` | `src/ops/kernel/f32/ggml.rs` | nemotron trunk 的 attention 需要 stride/padding 语义 | 随 nemotron 评估 |
-| `matmul_q8_0_vs_q8_0_ggml` | `src/ops/kernel/q8_0/ggml.rs` | 挂在 `forward_prepared_ggml` 默认 trait 方法上 | 见下方「注意」 |
+| `dot_f32_ggml` / `dot_f32_ggml_avx2` | `src/ops/dot.rs` | x86 上复刻 ggml 的 4 累加器归约；aarch64 上转发到 `dot_f32_neon`（与默认等价） | 保留：x86 对拍需要 |
+| `dot_f16_ggml` / `dot_f16_ggml_avx2` / `dot_f16_f16_bytes_ggml` / `dot_f16_f16_bytes_ggml_avx2` | `src/ops/dot.rs` | ggml 的 F16 4 累加器 AVX2 归约 | **生产**：qwen3 / qwen35 视觉塔、gemma4 ASR、qwen_image_2_1 VAE、falcon_h1、hy_simulmt 在用 ⇒ 保留 |
+| `gelu_ggml_f32` / `gelu_ggml_f16` / `gelu_ggml_f16_inplace` | `src/ops/activation/gelu.rs` | ggml 的 tanh GELU，保持乘法顺序且不用 FMA | **生产**：minicpmv / qwen35 / zdt 视觉塔、longcat / ernie_image / qwen_image_2_1 DiT、gemma4 trunk 在用 ⇒ 保留 |
 | `silu_ggml` / `silu_ggml_inplace` | `src/ops/activation/silu.rs` | ggml 的多项式 `exp`，影响 softmax 掩码列是否恰好为 0 | nemotron 专属 |
+| `exp_ggml_scalar` / `silu_ggml_inplace_neon` | `src/ops/activation/silu.rs` | 上面两个的内部实现（标量 exp / NEON 变体） | 随 `silu_ggml` |
 | `softmax_ggml_inplace` | `src/ops/softmax.rs` | 同上 | nemotron 专属 |
-| `forward_prepared_ggml` | `src/ops/kernel/trait_.rs` | nemotron trunk 的 matmul 入口 | nemotron 专属 |
+| `softmax_ggml_neon` | `src/ops/softmax.rs` | `softmax_ggml_inplace` 的 NEON 实现 | 随 `softmax_ggml_inplace` |
+| `quantize_row_q8_k_ggml_into` | `src/ops/quant/mod.rs` | ggml 的**有符号** Q8_K 激活 scale 与 ties-to-even 舍入；2026-12-08 起它与标量路径**共用** `quantize_q8_k_block_signed`，是这份契约的唯一实现 | **生产**：ernie_image 在用 ⇒ 保留；两份实现已收敛 |
+| `record_quantize_q8_k_ggml` | `src/vulkan/ops.rs` | 设备端同一份 Q8_K 有符号量化契约（必须与 CPU 上一行逐位相同） | 随 CPU 那一行 |
+| `dot_f32_ggml` / `dot_f32_ggml_stride` / `dot_f32_ggml_stride_padded` | `src/ops/kernel/f32/ggml.rs` | nemotron trunk 的 attention 需要 stride/padding 语义 | 随 nemotron 评估 |
+| `forward_f32_rows_ggml` / `matmul_f32_vs_f32_ggml` / `dot_f32_ggml_bytes` | `src/ops/kernel/f32/ggml.rs` | `forward_prepared_ggml` 的默认实现：按 ggml 的 NEON 归约顺序出行 | 随 nemotron 评估 |
+| `matmul_q8_0_vs_q8_0_ggml` | `src/ops/kernel/q8_0/ggml.rs` | 挂在 `forward_prepared_ggml` 默认 trait 方法上 | 见下方「注意」 |
+| `forward_prepared_ggml` | `src/ops/kernel/trait_.rs`（实现在 `kernel/{f32,q8_0,vulkan}`） | nemotron trunk 的 matmul 入口 | nemotron 专属 |
+| `apply_rope_ggml` | `src/models/gemma4/trunk/forward.rs` | Gemma 4 的 RoPE 要与 ggml 的 `ggml_rope_cache_init` + 融合旋转一致 | **生产**：gemma4 trunk ⇒ 保留 |
+| `precompute_ggml_f16` | `src/models/qwen3/vision/mod.rs` | 保留 GGML 的 F16 权重，并在每个 linear 边界对激活舍入 | **生产**：diffusion 入口 ⇒ 保留 |
+| `linear_into_ggml` / `matmul_q8_0_ggml` | `src/models/diffusion/z_image/mod.rs` | Z-Image 的 linear 路径要与 ggml 的乘法顺序和量化一致 | **生产**：Z-Image DiT ⇒ 保留 |
+| `run_matmul_ggml` / `q8_matmul_ggml` / `vec_dot_q8_0_q8_0_row_ggml` | `src/models/falcon_h1/trunk/forward.rs` | Falcon 本地的 Q8_0 × Q8_0 matmul，用 ggml 的精确归约顺序 | **生产**：falcon_h1 ⇒ 保留；与 ops/ 层的 `matmul_q8_0_vs_q8_0_ggml` 是**两份实现** ⇒ 值得评估合并 |
+| `dot_f16_ggml` / `dot_f16_ggml_avx2` / `ssm_scan_row_ggml` / `ssm_scan_row_ggml_avx2` / `rms_norm_ggml` / `silu_ggml` / `softmax_ggml_inplace` | `src/models/falcon_h1/trunk/forward.rs` | Falcon 本地副本：Mamba-2 的 scan 要与 `ggml_compute_forward_ssm_scan_f32` 逐步一致 | **生产**：falcon_h1 ⇒ 保留；与 ops/ 层的同名函数**语义不同**（见下方「同名不同义」）⇒ 值得评估合并 |
 | `q5_0::neon::*` / `q5_1::neon::*` | `src/ops/kernel/q5_{0,1}/neon.rs` | **生产 kernel 本身**，被重写成 ggml 结构 | 见下方「注意」 |
 | `exp_ggml4` / `silu_ggml4` | `shaders/glsl/exp_ggml.glsl` | ggml 的 `ggml_v_expf`，Mamba-2 的 conv/gate 的 SiLU 必须与 CPU 的 `silu_ggml_inplace` 同一位，否则 1 ULP 会被 Mamba-2 递归放大。仓库自带的 `exp_approx_neon.glsl`（求值顺序不同）与 `exp_accurate.glsl`（更高阶多项式）都不是 ggml 的那一个 | nemotron 专属 |
 
@@ -132,6 +168,13 @@ NEON 实现（默认 dispatch 就走它）。它们之所以长成 ggml 的样�
 
 **aarch64 上两者等价**（都走 `dot_f32_neon` 的 4 累加器结构）；**x86 上不等价**
 （前者 4 个 256-bit 累加器 + pairwise reduce，后者单累加器）。
+
+**falcon_h1 又带了一套本地副本**（`src/models/falcon_h1/trunk/forward.rs`）：
+`silu_ggml` / `softmax_ggml_inplace` / `dot_f16_ggml` / `rms_norm_ggml` 与 ops/ 层的
+同名函数**语义不同** —— falcon 的 `silu_ggml` 走 AVX2 的 `v_silu`（n ≥ 8）加标量
+libm 尾巴，ops/ 层走 ggml 的多项式 `exp`。falcon 之所以带本地副本，是因为它要与
+`ggml_compute_forward_ssm_scan_f32` 逐步一致（Mamba-2 的递归会放大 1 ULP）。
+⇒ **同一份 ggml 语义在仓库里有三种写法**，读代码时先确认在哪一层。
 
 ## GDN 归一化：两代 llama.cpp 的两个公式
 
