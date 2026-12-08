@@ -107,32 +107,54 @@ fn nearest_int(value: f32) -> i32 {
     ((bits & 0x007f_ffff) as i32) - 0x0040_0000
 }
 
-/// GGML's signed Q8_K activation scale and ties-to-even rounding.
-/// Keep the existing unsigned activation contract for its other callers.
+/// GGML's signed Q8_K activation block: `iscale = -127 / max_signed`,
+/// ties-to-even rounding, `d = 1 / iscale`.
+///
+/// ggml's `quantize_row_q8_K_ref` keeps the *signed* element of largest
+/// magnitude as `max` and scales by the negative reciprocal of it, so a
+/// negative-dominant block comes out sign-flipped. A symmetric `amax / 127`
+/// quantizer produces the same magnitudes but the opposite signs, which
+/// shifts every Q6_K dot product.
+///
+/// This is the **single** implementation of that contract: the aligned entry
+/// point ([`quantize_row_q8_k_ggml_into`]) and the tail-padding one
+/// ([`quantize_row_q8_k_scalar_into`]) both call it, so the two cannot drift
+/// apart again. The SIMD path (`quantize_row_q8_k_avx2_into`) is a separate
+/// implementation on purpose -- it is the performance path -- and
+/// `avx2_quantizer_matches_scalar_bitwise` is the guard that keeps it equal.
+fn quantize_q8_k_block_signed(values: &[f32; QK_K], block: &mut BlockQ8K) {
+    let mut max = 0f32;
+    for &x in values.iter() {
+        if x.abs() > max.abs() {
+            max = x;
+        }
+    }
+    if max == 0. {
+        block.d = 0.;
+        block.qs.fill(0);
+        block.bsums.fill(0);
+        return;
+    }
+    let scale = -127. / max;
+    for (q, &x) in block.qs.iter_mut().zip(values.iter()) {
+        *q = nearest_int(scale * x).min(127) as i8;
+    }
+    for (sum, values) in block.bsums.iter_mut().zip(block.qs.chunks_exact(16)) {
+        *sum = values.iter().map(|&x| x as i16).sum();
+    }
+    block.d = 1. / scale;
+}
+
+/// GGML's signed Q8_K activation scale and ties-to-even rounding, for an
+/// input whose length is a multiple of `QK_K`.
 pub(crate) fn quantize_row_q8_k_ggml_into(input: &[f32], output: &mut [BlockQ8K]) {
     assert_eq!(input.len() % QK_K, 0);
     assert_eq!(output.len(), input.len() / QK_K);
     for (values, block) in input.chunks_exact(QK_K).zip(output) {
-        let mut max = 0f32;
-        for &x in values {
-            if x.abs() > max.abs() {
-                max = x;
-            }
-        }
-        if max == 0. {
-            block.d = 0.;
-            block.qs.fill(0);
-            block.bsums.fill(0);
-            continue;
-        }
-        let scale = -127. / max;
-        for (q, &x) in block.qs.iter_mut().zip(values) {
-            *q = nearest_int(scale * x).min(127) as i8;
-        }
-        for (sum, values) in block.bsums.iter_mut().zip(block.qs.chunks_exact(16)) {
-            *sum = values.iter().map(|&x| x as i16).sum();
-        }
-        block.d = 1. / scale;
+        let values: &[f32; QK_K] = values
+            .try_into()
+            .expect("chunks_exact yields QK_K-sized slices");
+        quantize_q8_k_block_signed(values, block);
     }
 }
 
@@ -144,6 +166,10 @@ fn quantize_row_q8_k_scalar_into(x: &[f32], buf: &mut [BlockQ8K]) {
     // round up the block count; the caller must size `buf` for the
     // rounded count. We zero-pad the trailing partial block on the
     // fly.
+    //
+    // The block maths is NOT written out here: it is ggml's signed contract
+    // and lives in `quantize_q8_k_block_signed`, which the aligned entry
+    // point shares. This function only owns the tail padding.
     let nb = n.div_ceil(QK_K);
     assert!(
         buf.len() >= nb,
@@ -162,41 +188,7 @@ fn quantize_row_q8_k_scalar_into(x: &[f32], buf: &mut [BlockQ8K]) {
         // zero — otherwise the stale values get quantized into `qs` and
         // corrupt the round-trip.
         padded[len..].fill(0.0);
-        // ggml's `quantize_row_q8_K_ref` keeps the *signed* element with the
-        // largest magnitude and scales by the negative reciprocal of it, so a
-        // negative-dominant block comes out sign-flipped. A symmetric
-        // `amax / 127` quantizer produces the same magnitudes but the opposite
-        // signs, which shifts every Q6_K dot product.
-        let mut amax = 0.0f32;
-        let mut max = 0.0f32;
-        for &value in &padded[..len] {
-            let ax = value.abs();
-            if ax > amax {
-                amax = ax;
-                max = value;
-            }
-        }
-        let block = &mut buf[i];
-        if amax == 0.0 {
-            block.d = 0.0;
-            block.qs = [0; QK_K];
-            block.bsums.fill(0);
-            continue;
-        }
-        let iscale = -127.0f32 / max;
-        for j in 0..QK_K {
-            let v = nearest_int(iscale * padded[j]);
-            block.qs[j] = v.min(127) as i8;
-        }
-        block.d = 1.0f32 / iscale;
-        block.bsums.fill(0);
-        for j in (0..QK_K).step_by(16) {
-            let mut acc = 0i32;
-            for k in 0..16 {
-                acc += block.qs[j + k] as i32;
-            }
-            block.bsums[j / 16] = acc as i16;
-        }
+        quantize_q8_k_block_signed(&padded, &mut buf[i]);
     }
 }
 
@@ -4657,6 +4649,93 @@ mod q8k_padding_tests {
             .iter()
             .map(|&q| block.d * q as f32)
             .collect()
+    }
+
+    /// The tail-padding entry point and the aligned entry point implement the
+    /// same contract, so a row whose length is a multiple of `QK_K` must
+    /// come out byte-identical through both.
+    ///
+    /// This is the guard for the consolidation: the two used to be two
+    /// hand-written implementations of ggml's signed contract, and they had
+    /// already drifted once. They now share `quantize_q8_k_block_signed`, so
+    /// the equality below is structural — but it is cheap, and it fails loudly
+    /// if somebody reintroduces a second copy of the block maths.
+    #[test]
+    fn aligned_and_tail_paths_agree_bitwise() {
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as f32 / 4_294_967_296.0
+        };
+        let input: Vec<f32> = (0..QK_K * 3).map(|_| next() * 8.0 - 4.0).collect();
+
+        let mut aligned = vec![
+            BlockQ8K {
+                d: 0.0,
+                qs: [0i8; QK_K],
+                bsums: [0i16; 16]
+            };
+            3
+        ];
+        let mut tail = vec![
+            BlockQ8K {
+                d: 0.0,
+                qs: [0i8; QK_K],
+                bsums: [0i16; 16]
+            };
+            3
+        ];
+        super::quantize_row_q8_k_ggml_into(&input, &mut aligned);
+        super::quantize_row_q8_k_scalar_into(&input, &mut tail);
+        for (index, (left, right)) in aligned.iter().zip(tail.iter()).enumerate() {
+            assert_eq!(left.d.to_bits(), right.d.to_bits(), "block {index} scale");
+            assert_eq!(left.qs, right.qs, "block {index} codes");
+            assert_eq!(left.bsums, right.bsums, "block {index} bsums");
+        }
+    }
+
+    /// The partial block of a row that is not `QK_K`-aligned must be the same
+    /// block as the one you get from the explicitly zero-padded row.
+    ///
+    /// The padding is what the tail path owns, and it used to be written out
+    /// twice (once in each copy of the block maths), so it is worth pinning
+    /// separately from the block maths itself.
+    #[test]
+    fn the_partial_block_equals_the_explicitly_zero_padded_block() {
+        let tail_len = 37usize;
+        let mut input = vec![0.0f32; QK_K + tail_len];
+        for (index, slot) in input.iter_mut().enumerate() {
+            *slot = ((index as f32) * 0.37).sin() * 3.0;
+        }
+
+        let mut buf = vec![
+            BlockQ8K {
+                d: 0.0,
+                qs: [0i8; QK_K],
+                bsums: [0i16; 16]
+            };
+            2
+        ];
+        super::quantize_row_q8_k_scalar_into(&input, &mut buf);
+
+        // The same tail, explicitly padded to a full block.
+        let mut padded = vec![0.0f32; QK_K];
+        padded[..tail_len].copy_from_slice(&input[QK_K..]);
+        let mut reference = vec![
+            BlockQ8K {
+                d: 0.0,
+                qs: [0i8; QK_K],
+                bsums: [0i16; 16]
+            };
+            1
+        ];
+        super::quantize_row_q8_k_ggml_into(&padded, &mut reference);
+
+        assert_eq!(buf[1].d.to_bits(), reference[0].d.to_bits(), "tail scale");
+        assert_eq!(buf[1].qs, reference[0].qs, "tail codes");
+        assert_eq!(buf[1].bsums, reference[0].bsums, "tail bsums");
     }
 
     /// GLM-4 n_ff=13696 = 52 * 256 + 128. The trailing partial block is

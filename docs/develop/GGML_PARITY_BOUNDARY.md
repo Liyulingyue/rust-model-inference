@@ -130,7 +130,7 @@ grep -rhoE "fn [a-z0-9_]*_ggml[a-z0-9_]*" --include=*.rs src/ \
 | `exp_ggml_scalar` / `silu_ggml_inplace_neon` | `src/ops/activation/silu.rs` | 上面两个的内部实现（标量 exp / NEON 变体） | 随 `silu_ggml` |
 | `softmax_ggml_inplace` | `src/ops/softmax.rs` | 同上 | nemotron 专属 |
 | `softmax_ggml_neon` | `src/ops/softmax.rs` | `softmax_ggml_inplace` 的 NEON 实现 | 随 `softmax_ggml_inplace` |
-| `quantize_row_q8_k_ggml_into` | `src/ops/quant/mod.rs` | ggml 的**有符号** Q8_K 激活 scale 与 ties-to-even 舍入（与仓库既有的无符号激活契约不同，所以另开一份） | **生产**：ernie_image 在用 ⇒ 保留；与 TODO 里「Q8_K 激活量化器两份实现要收敛成一份」是同一个题 |
+| `quantize_row_q8_k_ggml_into` | `src/ops/quant/mod.rs` | ggml 的**有符号** Q8_K 激活 scale 与 ties-to-even 舍入；2026-12-08 起它与标量路径**共用** `quantize_q8_k_block_signed`，是这份契约的唯一实现 | **生产**：ernie_image 在用 ⇒ 保留；两份实现已收敛 |
 | `record_quantize_q8_k_ggml` | `src/vulkan/ops.rs` | 设备端同一份 Q8_K 有符号量化契约（必须与 CPU 上一行逐位相同） | 随 CPU 那一行 |
 | `dot_f32_ggml` / `dot_f32_ggml_stride` / `dot_f32_ggml_stride_padded` | `src/ops/kernel/f32/ggml.rs` | nemotron trunk 的 attention 需要 stride/padding 语义 | 随 nemotron 评估 |
 | `forward_f32_rows_ggml` / `matmul_f32_vs_f32_ggml` / `dot_f32_ggml_bytes` | `src/ops/kernel/f32/ggml.rs` | `forward_prepared_ggml` 的默认实现：按 ggml 的 NEON 归约顺序出行 | 随 nemotron 评估 |
