@@ -342,7 +342,7 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       **待办**：用**真标量** oracle（`tools/oracle/gemma4/build_oracle.sh` 的开关已在
       #120 那条分支补齐）重录 gemma4 的 reference，并按 `RMI_SCALAR=1` 比对。
 
-- [ ] **AVX2 kernel 与 ggml 参考实现不逐位一致（已定位到入口，未定位到具体 kernel）** —
+- [~] **AVX2 kernel 与 ggml 参考实现不逐位一致（已定位到入口；具体 kernel 的定位是诊断项，按需再做）** —
       测量：15 个稠密 LFM2 GGUF，Rust 不设 `RMI_SCALAR`（走 AVX2）vs 标量 oracle，**12/15 greedy 一致**；
       `RMI_SCALAR=1` 下是 **15/15**。失配三个的 top-2 间距为 **6.6e-3 ~ 9.6e-3 相对**（比 f32 epsilon 高三四个量级），
       属真实算术差异而非近平局；其中 `LFM2.5-2.6B-Q4_K_M` **第 0 个生成 token 就分歧**。
@@ -354,6 +354,11 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       但那些只用合成的小 block，覆盖不了真实多行 / 真实权重的累加顺序。
       **未办**：尚未定位到具体 kernel。下一步是用真实 GGUF 权重构一个
       针对 `conv_in_proj` 矩阵乘的 scalar/AVX2 对照测试（而不是合成 block），该测试应能直接拍住求和顺序。
+      **按判据这不是验收的缺口**：[GGML_PARITY_BOUNDARY.md](GGML_PARITY_BOUNDARY.md) 写得很清楚 ——
+      逐位对拍的价值在**诊断**（定位第一个分叉点），验收看的是**行为是否合理**。AVX2 这条的行为级验收
+      已经成立：12/15 greedy 一致，失配的三处 top-2 间距 6.6e-3 ~ 9.6e-3（不是近平局的随机翻），
+      两种输出都合理（`"2"` vs `"2."`），差的只是性能取舍 ⇒ **「定位到具体 kernel」降级为诊断项**：
+      将来真出现需要定位的分歧时再做，不作为未完成项挂着。
       **机制已看懂，但未定位到具体 kernel**：`vec_dot_q4k_q8k_avx2` 每个 block 用
       `_mm256_fmadd_ps(vd, sumi, acc)` 累加（**FMA，单次舍入**），最后走 `hsum_ps` 树形归约；
       标量路径是逐 block `sumf += d * sumi`（**两次舍入**）。两者算的是同一个和，
@@ -363,6 +368,9 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       但**AVX2 快 12.5 倍**。要让 AVX2 与标量 oracle 逐位一致，就要拉掉 FMA 和树形归约，
       代价是吞吐掉一个数量级。**不建议改**；应该把「逐位对齐」明确限定在
       `RMI_SCALAR=1`，并在文档里写清“默认 AVX2 路径不在逐位契约内”。
+      **文档部分已完成**（2026-12-08 核对）：[REFERENCE_IMPLEMENTATIONS.md](REFERENCE_IMPLEMENTATIONS.md)
+      的「仓库侧必须带 `RMI_SCALAR=1`」与「AVX2 的 FMA 单次舍入与标量的两次舍入之差属于
+      「性能与精度的取舍」，不在逐位契约内」两句已经把这件事写清 ✓。
       **影响范围**：当前所有逐位结论都只在标量下成立。真实用户在有 AVX2 的机器上跑的是
       这条路径，**与 oracle 存在 ULP 级差异**，并会在近平局处翻转为 token 级分歧。
 
@@ -418,6 +426,10 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
 - [ ] **35B 视觉塔未与 oracle 做数值对照** — 1B 的 `pos_embed` 逐位比过，35B 完全没有。
       projector 代码零改动（两个尺寸共用同一 `minicpmv4_7` 实现，仅 `projection_dim`
       1024 → 2048），但 2048 维输出、`attn_post_norm` 全层 checkpoint 都没验证过。
+      **对照按判据做**：MiniCPM-V 4.7 的声明参考就是 llama.cpp（`docs/MODEL_LIST.md` 的
+      「参考实现」列），所以与 oracle 对照本身是对的；但**验收看行为**（视觉塔输出与参考在容差内、
+      生成结果合理），**位级对照只是诊断手段**（真出分歧时用来二分到第一个分叉张量）——
+      不要把「没做位级对照」当成未验收。
 - [ ] **`qwen35moe` 的 Vulkan 整模数值验收未完成** — 共享路径已接入 GPU expert 投影与
       host 路由/归约。Holo4 在 M3 Max / RADV NAVI31 的 MoE 分层和 batch/reset 检查通过，
       整模 logits 的 0.02 CPU/GPU 门槛仍失败；此 MiniCPM 权重尚未验证 GPU。
@@ -2463,13 +2475,25 @@ HOST→COMPUTE barrier 时能否看见写入只取决于速度；旧 kernel 每�
 因此自动分发的策略应当是**实测驱动**，不是按尺寸猜：
 
 1. **先量设备忙不忙**。本机 GPU 常驻 85% 利用率时，GPU 路径在任何尺寸都不该被选中。
-   可以用首 token 的实测延迟对比 CPU 基线，落后就回退——现在只有「logit 逐位一致」
-   的 contract 门，没有「谁更快」的门。
+   可以用首 token 的实测延迟对比 CPU 基线，落后就回退——现在只有**算子级精确性**的
+   contract 门（`src/vulkan/ops.rs` 的 `check_attention_scores_match_cpu_reduction` /
+   `check_softmax_f16_rounding` / `check_attention_value_reduction` / Q8_0 tie-even /
+   Q8_K 精确性），它的**效果**是让设备路径与 CPU 逐位一致（整模 logits relative L2 = 0，
+   见 [UNIFIED_COMPUTE_VALIDATION.md](UNIFIED_COMPUTE_VALIDATION.md)），**但没有「谁更快」的门**。
 2. **把 setup 成本算进去**。host→device 上传实测只有 5–9 GB/s（PCIe 路径在这台
    统一内存机器上不快），8B 的 7.5 GB 权重上传就要 1 s 起步；一次性的 CLI 短跑
    永远摊不平，serving 才能。策略需要知道预期 token 数。
 3. **contract 门先修**。4B 现在直接被拒（合同门），在数值对齐修好之前，
    任何尺寸相关的策略表都是空谈。
+   **门的口径要说清**：它是**逐位硬拒**（设备与 CPU 的算子输出不一致就整模拒用），
+   而**同一份量化漂移在别的架构上已经被接受**（[UNIFIED_COMPUTE_VALIDATION.md](UNIFIED_COMPUTE_VALIDATION.md)
+   第 110–112 行：设备 Q8_0 kernel 与 CPU 本来就不逐位一致，那套漂移在这些架构的纯文本路径上
+   已被接受）⇒ 两条出路，判据上都能站住：(a) 把设备算子修到与 CPU 逐位一致；
+   (b) 把门从「逐位硬拒」改成「**误差界 + 记录漂移**」，与已接受漂移的架构一致。
+   **倾向 (a)**：这个门保护的是「设备的归约/舍入契约与 CPU 不同」这类差异，改算子比放宽门划算；
+   而设备路径的**验收**判据本来就该是误差界（[GGML_PARITY_BOUNDARY.md](GGML_PARITY_BOUNDARY.md)），
+   逐位在这里是**诊断手段** —— 顺带记一句取舍：(a) 保留「同一个输入在两个后端给同一个答案」
+   这个更强的产品性质，(b) 放弃它、只保证误差界内。
 
 顺带记一条实测的坑：这台机器上任何「GPU 更快/更慢」的结论都必须附带
 **当次测量的 GPU 利用率**，否则数据没有可比性——合同门/线程等待/自动分发这几条里的数字都受此影响。
