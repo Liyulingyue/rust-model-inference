@@ -72,11 +72,15 @@ implementation and the truth:
 * the divergence flips **no** token: 24 generated tokens across the three
   prompts, all three implementations identical.
 
-The remaining gap is that a *bit-level* claim against the official
-implementation needs the official implementation to run on the **same
-quantized** weights — i.e. the GGUF's Q4_0 tensors dequantized into
-PyTorch — which is not written yet. Until that exists, the honest claim for
-Qwen3 is the token-level one above, not a bitwise one.
+A bit-level claim against the official implementation is **not** wanted
+here. `docs/develop/GGML_PARITY_BOUNDARY.md` is explicit that bit-exact
+parity is a *diagnostic* instrument — a way to bisect two implementations
+down to the first diverging tensor — and not an acceptance criterion, and
+that quantization is itself a bit-level loss, so chasing a bitwise result
+across it produces a number nobody can judge. What Qwen3 needs is the
+token-level comparison above, plus the scalar oracle and the trace
+comparison kept around as the instrument that localizes a divergence when
+one shows up.
 
 ## Limits
 

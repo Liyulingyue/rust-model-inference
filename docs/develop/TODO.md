@@ -263,9 +263,13 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       ⇒ **已加可复现的对照**：`tools/oracle/qwen3/compare_pytorch.py`（官方 PyTorch
       vs 仓库，贪心 token 级；llama.cpp 作为可选的第三条腿）+ 记录
       `tools/oracle/qwen3/validation.md`。
-      **仍然开着的**：要给出**位级**结论，得让官方实现在**同一份量化权重**上跑
-      （把 GGUF 的 Q4_0 张量反量化进 PyTorch），这一步还没写；在它之前，
-      Qwen3 的诚实结论是**token 级**的，不是逐位的。
+      **不再开的**：原计划「让官方实现在同一份量化权重上跑（把 GGUF 的 Q4_0 反量化
+      进 PyTorch）」以拿到位级结论 —— **撤销**：那正是
+      [GGML_PARITY_BOUNDARY.md](GGML_PARITY_BOUNDARY.md) 说的「用诊断判据去卡验收
+      判据」。逐位对拍的价值在**排 bug**（定位第一个分叉点），不是逐模型对齐的目标；
+      量化本身就是比特损失的事，位级结论既产不出也判不了分。**Qwen3 的验收判据就是
+      上面那个 token 级对照** ✓（官方实现 + 仓库一致，llama.cpp 作为第三条腿），
+      标量 oracle + trace 对照**保留为诊断工具**：真出现分歧时用它二分定位。
       **顺带的可复现配方**（供下一个人省时间）：仓库侧
       `RMI_SCALAR=1 RMI_PARITY_TRACE=... rust-model-inference --model <gguf>
       --prompt "<同一段 prompt>" --max-tokens 1 --dump-logits --kv-cache f32
