@@ -2642,13 +2642,11 @@ pub fn open_model_source(
             .map(|component| Box::new(component) as Box<dyn TensorSource>);
     }
     if &magic[..4] == b"GGUF" {
-        return GGUFLoader::from_file(path)
-            .map(|loader| Box::new(loader) as Box<dyn TensorSource>)
-            .map_err(|message| GgufrsError::SourceGguf {
-                role,
-                path: path.to_path_buf(),
-                message,
-            });
+        return GGUFLoader::open_model_source(path).map_err(|message| GgufrsError::SourceGguf {
+            role,
+            path: path.to_path_buf(),
+            message,
+        });
     }
     Err(invalid(format!(
         "unknown model magic in {}",
@@ -4229,6 +4227,285 @@ mod tests {
         );
         drop(source);
         std::fs::remove_file(path).unwrap();
+    }
+
+    struct SplitFixture {
+        dir: PathBuf,
+        first: PathBuf,
+        second: PathBuf,
+    }
+
+    impl SplitFixture {
+        fn new() -> Self {
+            static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let dir =
+                std::env::temp_dir().join(format!("rmi-gguf-split-{}-{id}", std::process::id()));
+            std::fs::create_dir(&dir).unwrap();
+            Self {
+                first: dir.join("weights-00001-of-00002.gguf"),
+                second: dir.join("weights-00002-of-00002.gguf"),
+                dir,
+            }
+        }
+    }
+
+    impl Drop for SplitFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn split_header(no: u16) -> [(&'static str, MetaValue); 2] {
+        [
+            ("split.no", MetaValue::Uint16(no)),
+            ("split.count", MetaValue::Uint16(2)),
+        ]
+    }
+
+    fn write_split_fixture_shard(
+        path: &Path,
+        header: &[(&str, MetaValue)],
+        tensors: &[(&'static str, u8)],
+    ) {
+        let metadata = header
+            .iter()
+            .map(|(key, value)| ((*key).into(), value.clone()))
+            .collect::<Vec<_>>();
+        let tensors = tensors
+            .iter()
+            .map(|&(name, fill)| test_support::SourceTensor {
+                name,
+                ggml_type: GGMLType::F32,
+                dims: vec![1],
+                bytes: vec![fill; 4],
+            })
+            .collect::<Vec<_>>();
+        test_support::write_test_gguf(path, &metadata, &tensors);
+    }
+
+    fn assert_gguf_open_error(path: &Path, expected: &str) {
+        match open_model_source(path, ComponentRole::Llm) {
+            Err(GgufrsError::SourceGguf {
+                path: error_path,
+                message,
+                ..
+            }) => {
+                assert_eq!(error_path, path);
+                assert!(
+                    message.contains(expected),
+                    "expected {expected:?}, got {message:?}"
+                );
+            }
+            Err(error) => panic!("unexpected error: {error}"),
+            Ok(_) => panic!("expected error containing {expected:?}"),
+        }
+    }
+
+    #[test]
+    fn open_model_source_split_reads_tensor_info_and_bytes_from_all_shards() {
+        let fixture = SplitFixture::new();
+        for declare_total in [true, false] {
+            let mut first = split_header(0).to_vec();
+            let mut second = split_header(1).to_vec();
+            first.push(("general.name", MetaValue::String("first".into())));
+            second.push(("general.name", MetaValue::String("second".into())));
+            second.push(("later.only", MetaValue::Bool(true)));
+            if declare_total {
+                first.push(("split.tensors.count", MetaValue::Int32(3)));
+                second.push(("split.tensors.count", MetaValue::Int32(3)));
+            }
+            write_split_fixture_shard(&fixture.first, &first, &[("first.weight", 1)]);
+            write_split_fixture_shard(
+                &fixture.second,
+                &second,
+                &[("second.weight", 2), ("last.weight", 3)],
+            );
+            let source = open_model_source(&fixture.first, ComponentRole::Llm).unwrap();
+            assert_eq!(
+                source
+                    .metadata("general.name")
+                    .and_then(MetaValue::to_string_val),
+                Some("first")
+            );
+            assert_eq!(source.metadata("split.no"), Some(&MetaValue::Uint16(0)));
+            assert!(source.metadata("later.only").is_none());
+            for (name, fill, offset) in [
+                ("first.weight", 1, 0),
+                ("second.weight", 2, 0),
+                ("last.weight", 3, 32),
+            ] {
+                let info = source.tensor_info(name).unwrap();
+                assert_eq!(info.dims, [1]);
+                assert_eq!(info.offset, offset);
+                assert_eq!(source.tensor_slice(name), Some([fill; 4].as_slice()));
+            }
+            assert!(source.tensor_info("missing.weight").is_none());
+            assert!(source.tensor_slice("missing.weight").is_none());
+        }
+    }
+
+    #[test]
+    fn open_model_source_split_keeps_standard_and_merged_gguf_single_file() {
+        let fixture = SplitFixture::new();
+        let path = fixture.dir.join("single.gguf");
+        for header in [
+            vec![],
+            vec![
+                ("split.no", MetaValue::Uint16(0)),
+                ("split.count", MetaValue::Uint16(0)),
+            ],
+            vec![("split.count", MetaValue::Uint16(1))],
+        ] {
+            write_split_fixture_shard(&path, &header, &[("weight", 42)]);
+            let source = open_model_source(&path, ComponentRole::Llm).unwrap();
+            assert_eq!(source.tensor_slice("weight"), Some([42; 4].as_slice()));
+        }
+    }
+
+    #[test]
+    fn open_model_source_split_rejects_bad_first_header_and_name() {
+        let fixture = SplitFixture::new();
+        write_split_fixture_shard(&fixture.second, &split_header(1), &[("second.weight", 2)]);
+        for bad_count in [
+            MetaValue::Int32(-1),
+            MetaValue::Float64(f64::INFINITY),
+            MetaValue::Uint32(2),
+        ] {
+            let mut header = split_header(0);
+            header[1].1 = bad_count;
+            write_split_fixture_shard(&fixture.first, &header, &[]);
+            assert_gguf_open_error(&fixture.first, "split.count must be UINT16");
+        }
+        for (header, expected) in [
+            (
+                vec![("split.no", MetaValue::Uint16(0))],
+                "missing split.count",
+            ),
+            (
+                vec![("split.count", MetaValue::Uint16(2))],
+                "missing split.no",
+            ),
+            (
+                vec![
+                    ("split.no", MetaValue::Float32(0.0)),
+                    ("split.count", MetaValue::Uint16(2)),
+                ],
+                "split.no must be UINT16",
+            ),
+            (
+                split_header(1).to_vec(),
+                "first GGUF shard must have split.no=0",
+            ),
+        ] {
+            write_split_fixture_shard(&fixture.first, &header, &[]);
+            assert_gguf_open_error(&fixture.first, expected);
+        }
+        let mut duplicate_count = split_header(0).to_vec();
+        duplicate_count.push(("split.count", MetaValue::Uint16(2)));
+        write_split_fixture_shard(&fixture.first, &duplicate_count, &[]);
+        assert_gguf_open_error(&fixture.first, "duplicate GGUF metadata key: split.count");
+        assert_gguf_open_error(&fixture.second, "first GGUF shard must have split.no=0");
+        for filename in [
+            "weights-00001-of-00003.gguf",
+            "weights-00002-of-00002.gguf",
+            "weights-1-of-2.gguf",
+        ] {
+            let path = fixture.dir.join(filename);
+            write_split_fixture_shard(&path, &split_header(0), &[]);
+            assert_gguf_open_error(&path, "first shard name must end in -00001-of-00002.gguf");
+        }
+    }
+
+    #[test]
+    fn open_model_source_split_rejects_missing_or_malformed_later_shard() {
+        let fixture = SplitFixture::new();
+        write_split_fixture_shard(&fixture.first, &split_header(0), &[]);
+        assert_gguf_open_error(&fixture.first, "failed to open GGUF shard");
+        std::fs::write(&fixture.second, b"GGUF").unwrap();
+        assert_gguf_open_error(&fixture.first, "EOF reading u32");
+        for (header, expected) in [
+            (
+                vec![("split.count", MetaValue::Uint16(2))],
+                "missing split.no",
+            ),
+            (
+                vec![("split.no", MetaValue::Uint16(1))],
+                "missing split.count",
+            ),
+            (
+                vec![
+                    ("split.no", MetaValue::Uint16(1)),
+                    ("split.count", MetaValue::Int16(2)),
+                ],
+                "split.count must be UINT16",
+            ),
+            (
+                vec![
+                    ("split.no", MetaValue::Uint16(1)),
+                    ("split.count", MetaValue::Uint16(3)),
+                ],
+                "split.count=3, expected 2",
+            ),
+            (split_header(0).to_vec(), "split.no=0, expected 1"),
+            (
+                vec![
+                    ("split.no", MetaValue::Int16(1)),
+                    ("split.count", MetaValue::Uint16(2)),
+                ],
+                "split.no must be UINT16",
+            ),
+        ] {
+            write_split_fixture_shard(&fixture.second, &header, &[]);
+            assert_gguf_open_error(&fixture.first, expected);
+        }
+    }
+
+    #[test]
+    fn open_model_source_split_rejects_duplicate_tensors() {
+        let fixture = SplitFixture::new();
+        write_split_fixture_shard(&fixture.first, &split_header(0), &[("weight", 1)]);
+        write_split_fixture_shard(&fixture.second, &split_header(1), &[("weight", 2)]);
+        assert_gguf_open_error(&fixture.first, "duplicate tensor in GGUF shards: weight");
+        write_split_fixture_shard(
+            &fixture.second,
+            &split_header(1),
+            &[("other", 2), ("other", 3)],
+        );
+        assert_gguf_open_error(&fixture.first, "duplicate tensor in GGUF shards: other");
+    }
+
+    #[test]
+    fn open_model_source_split_checks_every_declared_tensor_total() {
+        let fixture = SplitFixture::new();
+        for shard in [0, 1] {
+            for (total, expected) in [
+                (
+                    MetaValue::Int32(1),
+                    "split.tensors.count=1, found 2 tensors",
+                ),
+                (
+                    MetaValue::Int32(-1),
+                    "split.tensors.count must be a nonnegative INT32",
+                ),
+                (
+                    MetaValue::Uint32(2),
+                    "split.tensors.count must be a nonnegative INT32",
+                ),
+            ] {
+                for (no, path, name) in [
+                    (0, &fixture.first, "first.weight"),
+                    (1, &fixture.second, "second.weight"),
+                ] {
+                    let mut header = split_header(no).to_vec();
+                    if no == shard {
+                        header.push(("split.tensors.count", total.clone()));
+                    }
+                    write_split_fixture_shard(path, &header, &[(name, 1)]);
+                }
+                assert_gguf_open_error(&fixture.first, expected);
+            }
+        }
     }
 
     struct RemoveOnDrop(PathBuf);

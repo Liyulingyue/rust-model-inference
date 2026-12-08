@@ -103,6 +103,17 @@ impl<'a> super::weights::HybridTrunk<'a> {
         mrope_positions: &[[usize; 4]],
         edge0_moe: Option<&[Edge0MoeWeights<'_>]>,
     ) -> Result<Vec<f32>, String> {
+        // Qwen4 has its own residual-stream graph (hyper-connections + PLE).
+        if self.config.qwen4.is_some() {
+            return self.forward_qwen4_impl(
+                n_tokens,
+                base_position,
+                kv_cache,
+                scratch,
+                pool,
+                mrope_positions,
+            );
+        }
         let edge0 = edge0_moe.is_some();
         // Quantization boundaries amplify small reassociations into different experts.
         let _numerics = crate::ops::ScalarDispatchScope::new(self.config.reference_arithmetic());
@@ -1490,7 +1501,18 @@ impl<'a> super::weights::HybridTrunk<'a> {
                 );
             }
             let z_off = t * value_dim;
-            if edge0 {
+            if self.config.qwen4.is_some() {
+                // Qwen4's one GDN difference from Qwen3.5: a sigmoid output
+                // gate instead of the silu gate.
+                let gate = &mut scratch.z_buf[z_off..z_off + value_dim];
+                sigmoid_inplace(gate);
+                for (out, gate) in scratch.attn_out_buf[t * value_dim..t * value_dim + value_dim]
+                    .iter_mut()
+                    .zip(gate.iter())
+                {
+                    *out *= gate;
+                }
+            } else if edge0 {
                 silu_mul_inplace(
                     &scratch.z_buf[z_off..z_off + value_dim],
                     &mut scratch.attn_out_buf[t * value_dim..t * value_dim + value_dim],
@@ -1652,7 +1674,7 @@ pub fn run_forward_logits_qwen35_with_batch(
     let t0 = std::time::Instant::now();
     let mut model = crate::models::hybrid::HybridTextModel::from_source(source)
         .map_err(|error| format!("Failed to parse Qwen3.5 model: {error}"))?;
-    let n_ctx = model.trunk().config.n_ctx.min(max_context);
+    let n_ctx = model.trunk().config.context_limit().min(max_context);
     let pool = ComputePool::new(n_threads_arg);
     let (positions, _next) =
         crate::models::qwen35::build_qwen35_positions(prompt_tokens, None, &[])

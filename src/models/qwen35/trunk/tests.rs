@@ -31,6 +31,122 @@ fn f32_test_weight(data: Vec<f32>, n_in: usize, n_out: usize) -> Weight<'static>
     weight
 }
 
+fn tiny_qwen4_session_model() -> Qwen35Model<'static> {
+    use super::config::{Qwen35Moe, Qwen4Params};
+    use super::weights::{Qwen35MoeWeights, Qwen4LayerWeights, Qwen4TrunkWeights};
+    let mut model = tiny_recurrent_session_model();
+    let weight = |n_in, n_out| f32_test_weight(vec![0.1; n_in * n_out], n_in, n_out);
+    model.config.qwen4 = Some(Qwen4Params {
+        hc: 2,
+        hc_low_rank: 2,
+        indexer_n_head: 1,
+        indexer_head_dim: 2,
+        indexer_top_k: 4,
+        compress_ratios: vec![0],
+        ple_layer: Some(0),
+        ple_ngram_size: 2,
+        ple_heads_per_ngram: 1,
+        ple_conv_kernel: 2,
+        ple_eos_token_id: 7,
+        ple_image_token_id: 0,
+        ple_layer_multipliers: vec![5, 7],
+        ple_head_offsets: vec![0],
+        ple_head_vocab_sizes: vec![7],
+        ple_row_dim: 2,
+    });
+    model.config.moe = Some(Qwen35Moe {
+        n_expert: 1,
+        n_expert_used: 1,
+        n_ff_exp: 1,
+        n_ff_shexp: 0,
+        weights_scale: 1.0,
+    });
+    model.qwen4 = Some(Qwen4TrunkWeights {
+        hc_head_norm: vec![1.0; 8],
+        hc_head_down: weight(8, 2),
+        hc_head_up: weight(2, 8),
+        per_layer_tok_embd: Some(f32_test_weight(
+            (0..14).map(|v| (v as f32 - 6.0) / 10.0).collect(),
+            2,
+            7,
+        )),
+        per_layer_tok_embd_scale: None,
+    });
+    let layer = &mut model.layers[0];
+    layer.qwen4 = Some(Qwen4LayerWeights {
+        hc_attn_norm: vec![1.0; 8],
+        hc_attn_down: weight(8, 2),
+        hc_attn_inject: weight(8, 2),
+        hc_attn_up: weight(2, 8),
+        hc_ffn_norm: vec![1.0; 8],
+        hc_ffn_down: weight(8, 2),
+        hc_ffn_inject: weight(8, 2),
+        hc_ffn_up: weight(2, 8),
+        ple_key: Some(weight(2, 8)),
+        ple_value: Some(weight(2, 4)),
+        ple_norm_key: Some(vec![1.0; 8]),
+        ple_norm_query: Some(vec![1.0; 8]),
+        ple_norm_conv: Some(vec![1.0; 8]),
+        ple_conv1d: Some(vec![0.125; 16]),
+    });
+    layer.moe = Some(Qwen35MoeWeights {
+        gate_inp: weight(4, 1),
+        up_exps: &[0; 16],
+        gate_exps: &[0; 16],
+        down_exps: &[0; 16],
+        up_type: GGMLType::F32,
+        gate_type: GGMLType::F32,
+        down_type: GGMLType::F32,
+        n_expert: 1,
+        n_ff_exp: 1,
+        n_embd: 4,
+        stride_up: 16,
+        stride_gate: 16,
+        stride_down: 16,
+        gate_inp_shexp: None,
+        up_shexp: None,
+        gate_shexp: None,
+        down_shexp: None,
+    });
+    model
+}
+
+#[test]
+fn qwen4_ple_chunk_decode_and_reset_agree() {
+    let tokens = [1, 5, 7, 2];
+    let positions = [[0, 0, 0, 0], [1, 1, 1, 0], [2, 2, 2, 0], [3, 3, 3, 0]];
+    let mut model = tiny_qwen4_session_model();
+    let pool = Arc::new(ComputePool::new(1));
+    let mut session =
+        Qwen35Session::new_with_compute(&mut model, 4, 4, pool, ComputePolicy::Cpu).unwrap();
+    let baseline = session.step_with_tokens(&tokens, &positions).unwrap();
+    assert!(baseline.iter().all(|x| x.is_finite()));
+    session.reset();
+    let embeddings = session.embed_tokens(&tokens[..2]).unwrap();
+    assert!(session
+        .step(&embeddings, 2, &positions[..2])
+        .unwrap_err()
+        .contains("one token ID"));
+    session
+        .step_with_tokens(&tokens[..2], &positions[..2])
+        .unwrap();
+    session.fail_cpu_chunk_after_row_for_test(0);
+    assert!(session
+        .step_with_tokens(&tokens[2..], &positions[2..])
+        .is_err());
+    assert_eq!(session.processed_tokens(), 2);
+    session
+        .step_with_tokens(&tokens[2..3], &positions[2..3])
+        .unwrap();
+    let decoded = session
+        .step_with_tokens(&tokens[3..], &positions[3..])
+        .unwrap();
+    assert!(decoded
+        .iter()
+        .zip(&baseline)
+        .all(|(a, b)| (a - b).abs() < 1e-5));
+}
+
 #[test]
 fn qwen35_model_rejects_edge0_architecture() {
     use crate::core::tensor::{MetaValue, TensorInfo, TensorSource};
@@ -113,6 +229,7 @@ fn dense_test_config(n_ctx: usize) -> Qwen35Config {
         key_length: 32,
         value_length: 8,
         moe: None,
+        qwen4: None,
     }
 }
 
@@ -140,6 +257,7 @@ fn tiny_dense_model(k_weight: [f32; 4], v_weight: [f32; 4]) -> Qwen35Model<'stat
         key_length: 2,
         value_length: 2,
         moe: None,
+        qwen4: None,
     };
     let weight = |data: Vec<f32>, n_rows| {
         let n_in = data.len() / n_rows;
@@ -149,6 +267,7 @@ fn tiny_dense_model(k_weight: [f32; 4], v_weight: [f32; 4]) -> Qwen35Model<'stat
     let layer = Qwen35LayerWeights {
         attn_norm: vec![1.0; 2],
         attn_post_norm: vec![1.0; 2],
+        qwen4: None,
         wq: Some(weight(vec![1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 4)),
         wk: Some(weight(k_weight.to_vec(), 2)),
         wv: Some(weight(v_weight.to_vec(), 2)),
@@ -177,6 +296,7 @@ fn tiny_dense_model(k_weight: [f32; 4], v_weight: [f32; 4]) -> Qwen35Model<'stat
         output_weight: identity(),
         layers: vec![layer],
         mtp: None,
+        qwen4: None,
         #[cfg(feature = "vulkan")]
         gpu: None,
         cls_score: None,
@@ -1103,11 +1223,13 @@ fn tiny_dense_session_model_with_embedding(
         key_length: n_embd,
         value_length: n_embd,
         moe: None,
+        qwen4: None,
     };
     let mk_weight = |n_out| f32_test_weight(vec![1.0; n_embd * n_out], n_embd, n_out);
     let layer = Qwen35LayerWeights {
         attn_norm: vec![1.0; n_embd],
         attn_post_norm: vec![1.0; n_embd],
+        qwen4: None,
         wq: Some(mk_weight(2 * n_embd)),
         wk: Some(mk_weight(n_embd)),
         wv: Some(mk_weight(n_embd)),
@@ -1136,6 +1258,7 @@ fn tiny_dense_session_model_with_embedding(
         output_weight: mk_weight(vocab_size),
         layers: vec![layer],
         mtp: None,
+        qwen4: None,
         #[cfg(feature = "vulkan")]
         gpu: None,
         cls_score: None,
@@ -1349,10 +1472,12 @@ fn tiny_q8_session_model() -> Qwen35Model<'static> {
         key_length: 256,
         value_length: 256,
         moe: None,
+        qwen4: None,
     };
     let layer = Qwen35LayerWeights {
         attn_norm: vec![1.0; 256],
         attn_post_norm: vec![1.0; 256],
+        qwen4: None,
         wq: Some(q8_weight(512)),
         wk: Some(q8_weight(256)),
         wv: Some(q8_weight(256)),
@@ -1387,6 +1512,7 @@ fn tiny_q8_session_model() -> Qwen35Model<'static> {
         output_weight: q8_weight(32),
         layers: vec![layer],
         mtp: None,
+        qwen4: None,
         #[cfg(feature = "vulkan")]
         gpu: None,
         cls_score: None,
@@ -1964,6 +2090,7 @@ fn tiny_mtp_session_model() -> Qwen35Model<'static> {
     let head_layer = Qwen35LayerWeights {
         attn_norm: vec![1.0; n_embd],
         attn_post_norm: vec![1.0; n_embd],
+        qwen4: None,
         wq: Some(mk_weight(n_embd, 2 * n_embd)),
         wk: Some(mk_weight(n_embd, n_embd)),
         wv: Some(mk_weight(n_embd, n_embd)),

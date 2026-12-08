@@ -4566,6 +4566,7 @@ mod tests {
             key_length: 4,
             value_length: 4,
             moe: None,
+            qwen4: None,
         }
     }
 

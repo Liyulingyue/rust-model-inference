@@ -1,0 +1,68 @@
+# Qwen4-35B-A3B（`qwen4exp`）
+
+Qwen4 是 Qwen3.5 混合 GDN 主干的下一个架构：把每层 layer norm 换成 4 条
+hyper-connection 残差流，在 full-attention 层加 QSA indexer，并在第 2 层
+（0-based 第 1 层）注入 PLE n-gram 哈希嵌入。MoE（256 experts / top-8 +
+shared expert）、GDN 和 mRoPE 与 Qwen3.5 共用算子。
+
+## 快速开始
+
+```bash
+# 文本（CPU）
+./target/release-fast/rust-model-inference \
+  --model models/Qwen4-35B-A3B-GGUF/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf \
+  --prompt '你好，请介绍一下你自己。' \
+  --max-tokens 32 --temp 0 --compute cpu --max-context 256 --threads 16
+
+# 图像（需要配套 mmproj）
+./target/release-fast/rust-model-inference \
+  --model models/Qwen4-35B-A3B-GGUF/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf \
+  --mmproj models/Qwen4-35B-A3B-GGUF/mmproj-F16.gguf \
+  --image /tmp/qwen4_test.png \
+  --prompt 'What colors are in this image?' \
+  --max-tokens 16 --temp 0 --compute cpu --max-context 1024 --threads 16
+
+# HTTP
+./target/release-fast/rust-model-server --serve \
+  --model models/Qwen4-35B-A3B-GGUF/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf \
+  --host 127.0.0.1 --port 8080 --compute cpu --max-context 2048
+curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model":"Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002","messages":[{"role":"user","content":"你好"}],"max_tokens":32,"temperature":0}'
+
+# JEV（文本）
+./target/release-fast/rust-model-inference --model ... --jev \
+  --jev-context '今天天气很好，适合出门。' \
+  --jev-question '天气如何？' --jev-option '好' --jev-option '坏' \
+  --compute cpu --max-context 256 --threads 16
+```
+
+split GGUF 直接传第一个分片（`*-00001-of-000NN.gguf`），加载器会自动打开后续分片。
+
+## 支持范围
+
+| 项 | 状态 |
+| --- | --- |
+| 权重格式 | 真实权重验证：unsloth `UD-Q4_K_S`（含 IQ4_NL/IQ4_XS/BF16/Q6_K 混合）；转换器实现 F32/F16/BF16/Q8_0/Q4_0/Q4_1/Q4_K/Q5_K/Q6_K，完整 FP8 源未下载 |
+| 计算 | CPU（F32 激活/KV；MoE 默认参考算术，SIMD 需 `RMI_QWEN35_MOE_SIMD=1`） |
+| 入口 | CLI 文本 / 图像、HTTP `/v1/chat/completions`、JEV 单题与分组 |
+| QSA 上下文 | ≤ `indexer.top_k`（2048）token 时退化为精确 dense causal；更长的上下文当前**明确报错**，未实现分块/长上下文 QSA |
+| MTP | 未接入（GGUF 里的 `blk.40` MTP 块不加载） |
+| Vulkan | 未实现；`--compute auto` 回退 CPU，严格 `--compute vulkan` 会报“不支持完整设备路径” |
+| Tokenizer | `tokenizer.ggml.pre=qwen4` 的 `ignore_merges` 已实现；与 llama.cpp 的 18-token 中文 prompt 逐 ID 一致 |
+
+## 已知限制
+
+- 仅 CPU。GPU 路径未实现，不能把 Auto 回退当作 GPU 支持。
+- QSA 长上下文（>2048 token）未实现；超过预算直接拒绝，不会静默 densify。
+- MTP 投机解码未接；`--mtp-draft` 会被拒绝。
+- 真实权重只验证了 unsloth UD-Q4_K_S；FP8 源（约 60 GB）和本仓库转换器输出的
+  Q8_0/BF16 等档位未在真实权重上跑。
+- 图像路径已跑通（768×768、576 vision token、红蓝两色回答正确），但未与
+  llama.cpp 做图像 logits 数值对拍。
+- PLE 表约 20.5B 行，Q4_K_S 里是 IQ4_NL；加载时按需 gather，不展开。
+
+## 证据
+
+- [Oracle 与对齐记录](../../tools/oracle/qwen4/validation.md)
+- [架构说明](../develop/QWEN4.md)
+- 转换器：[tools/converter/qwen4exp](../../tools/converter/qwen4exp/README.md)

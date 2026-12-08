@@ -266,6 +266,9 @@ pub(crate) fn build_text_runtime_with_media(
     let policy = options.compute;
     policy.check_build()?;
     policy.validate_text_arch(arch)?;
+    if arch == "qwen4exp" && options.mtp_draft > 0 {
+        return Err("Qwen4 does not support --mtp-draft".into());
+    }
     if policy == crate::compute::ComputePolicy::Vulkan
         && options.mmproj.is_some()
         && !vulkan_allows_images(arch)
@@ -341,7 +344,10 @@ pub(crate) fn build_text_runtime_with_media(
         // qwen3, minus the vision path. qwen2vl / qwen3vlmoe add their own
         // projector family, which the image path handles.
         Box::new(Qwen3TextRuntime::new_with_media(options, media)?)
-    } else if matches!(arch, "qwen35" | "qwen35moe" | "edge0" | "sensenova_loop") {
+    } else if matches!(
+        arch,
+        "qwen35" | "qwen35moe" | "qwen4exp" | "edge0" | "sensenova_loop"
+    ) {
         Box::new(HybridTextRuntime::new(options)?)
     } else if arch == "lfm2moe" {
         Box::new(Lfm2MoeTextRuntime::new(options)?)
@@ -1497,7 +1503,7 @@ impl TextRuntime for HybridTextRuntime {
     fn context_length(&self) -> usize {
         self.model
             .lock()
-            .map(|model| model.trunk().config.n_ctx)
+            .map(|model| model.trunk().config.context_limit())
             .unwrap_or(0)
             .min(self.max_context)
     }
@@ -1678,6 +1684,11 @@ impl TextRuntime for HybridTextRuntime {
             .and_then(|p| p.checked_add(1))
             .ok_or("invalid prefill positions")?;
         let mut model = self.model.lock().map_err(|e| e.to_string())?;
+        let ple_media = model.trunk().config.qwen4.as_ref().and_then(|q4| {
+            self.tokenizer
+                .special_token_id("image_pad")
+                .map(|marker| (marker, q4.ple_media_token()))
+        });
         let mut session = crate::models::qwen35::trunk::HybridSession::new_with_compute(
             &mut *model,
             capacity,
@@ -1713,6 +1724,13 @@ impl TextRuntime for HybridTextRuntime {
             let logits = if step == 0 {
                 match &prefill_embeddings {
                     Some(embeddings) => {
+                        if let Some((marker, media_token)) = ple_media {
+                            let ids: Vec<_> = prefill_ids
+                                .iter()
+                                .map(|&id| if id == marker { media_token } else { id })
+                                .collect();
+                            session.set_forward_tokens(&ids);
+                        }
                         session.step(embeddings, prefill_ids.len(), &prefill_positions)?
                     }
                     None => session.step_with_tokens(&prefill_ids, &prefill_positions)?,

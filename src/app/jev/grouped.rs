@@ -267,7 +267,7 @@ fn build_jev_token_ids_for_arch(
         }
         // `qwen35moe` (MiniCPM-V 4.7 35B-A3B) shares this arm: same ChatML
         // message tokens, same assistant prefix, same `qwen35` grouped scorer.
-        "qwen35" | "qwen35moe" | "sensenova_loop" => {
+        "qwen35" | "qwen35moe" | "qwen4exp" | "sensenova_loop" => {
             let mut token_ids = Vec::new();
             append_qwen_message_tokens(
                 &mut token_ids,
@@ -629,7 +629,7 @@ pub fn run_jev_grouped_decision_data(
                 max_context,
             )?
         }
-        "qwen35" | "qwen35moe" | "sensenova_loop" => qwen35::run_jev_grouped_qwen35(
+        "qwen35" | "qwen35moe" | "qwen4exp" | "sensenova_loop" => qwen35::run_jev_grouped_qwen35(
             source.clone(),
             context,
             &prepared,
@@ -825,7 +825,7 @@ pub fn run_jev_grouped_image_decision(
         .metadata("general.architecture")
         .and_then(|v| v.to_string_val())
         .unwrap_or_default();
-    if !matches!(arch, "sensenova_loop" | "qwen35" | "qwen35moe") {
+    if !matches!(arch, "sensenova_loop" | "qwen35" | "qwen35moe" | "qwen4exp") {
         return Err(format!(
             "grouped image JEV is not supported for architecture {arch:?}"
         ));

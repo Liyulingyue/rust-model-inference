@@ -1,0 +1,96 @@
+# Qwen4 / `qwen4exp` 实现说明
+
+## 契约
+
+| 项 | 值（unsloth UD-Q4_K_S 实测 GGUF） |
+| --- | --- |
+| `general.architecture` | `qwen4exp` |
+| 层数 | 41（40 主干 + 1 MTP；`nextn_predict_layers=1`） |
+| hidden / heads | 2048；16 Q heads / 2 KV heads；head_dim 256 |
+| 位置编码 | mRoPE sections `[11,11,10,0]`，rope dim 64，theta 1e7 |
+| GDN | conv 4 / state 128 / group 16 / time-step rank 32 / inner 4096 |
+| MoE | 256 experts，top-8，expert FF 512，shared FF 512 |
+| 超连接 | `hyper_connection.count=4`，`low_rank=256` |
+| QSA | indexer 4 heads × 128，top_k 2048，compress ratio 4（full-attention 层与 MTP） |
+| PLE | layer 1（0-based），ngram 3，8 heads/ngram → 16 heads，row dim 128，conv 4，EOS 248044，image 248056 |
+| Tokenizer | GPT-2 BPE，`tokenizer.ggml.pre=qwen4`（`ignore_merges`） |
+
+张量布局与 llama.cpp `src/models/qwen4exp.cpp`（pin `230c2d5d6`）一致；完整清单见
+`tools/oracle/qwen4/README.md`。
+
+## 代码结构
+
+- `src/models/qwen4/forward.rs`：Qwen4 专属前向（4 条 HC 残差流、HC mix/combine、
+  PLE 注入、共享 GDN/attention/MoE 调用）。
+- `src/models/qwen35/trunk/config.rs`：`Qwen35Config.qwen4: Option<Qwen4Params>`，
+  只解析 `qwen4exp.*` 的 HC/QSA/PLE metadata；其他 arch 保持 `None`。
+- `src/models/qwen35/trunk/weights.rs`：`Qwen4LayerWeights` / `Qwen4TrunkWeights`；
+  合并张量按整行切分（`hc_*_down_inject`、`attn_qkv_gate`、`ssm_beta_alpha`）。
+- `src/models/qwen35/trunk/forward.rs`：`forward_impl` 在 `config.qwen4.is_some()`
+  时转入 Qwen4 前向；GDN 输出门在 Qwen4 下用 sigmoid（Qwen3.5 用 silu）。
+- `src/models/qwen35/trunk/scratch.rs`：`Qwen4Scratch`（HC 流、PLE key/value/conv
+  历史）。
+- `src/models/qwen35/trunk/session.rs`：`set_forward_tokens` 把 token id 交给
+  PLE 哈希；多模态路径在 prefill/decode 前显式设置。
+- `src/models/hybrid.rs`：`HybridTextModel::Qwen4` 变体。
+- `src/core/loader.rs`：split GGUF（`*-00001-of-000NN`）合并加载。
+- `src/core/tokenizer/mod.rs`：`qwen4` pre-tokenizer + `ignore_merges`。
+
+## 逐层执行顺序
+
+```text
+res_hc = repeat(embed(token), hc)
+for layer:
+    if layer == ple_layer:
+        res_hc += ple_gated + ple_conv_out        # PLE n-gram 注入
+    mixed, inject = hc_mix(res_hc, hc_attn_*)
+    attn = dense_attention(mixed) or gdn(mixed)    # 共享算子
+    res_hc += attn * (2*sigmoid(inject))           # 逐流 scatter
+    mixed, inject = hc_mix(res_hc, hc_ffn_*)
+    moe = routed_experts(mixed) + shared_expert(mixed) * sigmoid(gate)
+    res_hc += moe * (2*sigmoid(inject))
+hidden = hc_mix(res_hc, output_hc_*)               # 充当 output_norm
+logits = output_weight @ hidden
+```
+
+## PLE
+
+1. 对每个 token，取 `ngram_size=3` 窗口（EOS 或缺失前驱截断），
+   `mixed_n = xor(token_i * multiplier_i)`（u64）。
+2. 16 个 head：前 8 个 bigram、后 8 个 trigram；行号
+   `mixed_n % head_vocab_sizes[h] + head_offsets[h]`，从 `per_layer_token_embd`
+   gather 128 维行。
+3. `ple_key`（2048→8192）与 `ple_value`（2048→2048）投影；key 与当前 HC 残差流
+   做 grouped RMSNorm 后逐流点积，`sigmoid(sign*sqrt(abs(s)))` 作门。
+4. 门控 value 广播到 4 条流，grouped RMSNorm 后做 kernel=4、dilation=3 的
+   depthwise causal conv（历史 9 行）；`res_hc += gated + conv_out`。
+
+## 数值对齐边界
+
+- **精确项**：tokenizer token IDs、特殊 token、mRoPE 位置、QSA/PLE 的整数哈希、
+  greedy token 序列（固定 prompt/量化/后端）。
+- **有损项**：FP8 反量化、Q4/IQ4 量化、RMSNorm、softmax、RoPE、GDN scan、MoE
+  top-k 边界。按 greedy token 与 top-k logits 排序验收，不要求逐位一致。
+- 本机实测：英文 `Hello` 与中文自介两个 prompt 的 32 个 greedy token 与
+  llama.cpp `230c2d5d6`（CPU）完全一致；tokenizer 18 IDs 完全一致。
+
+## 覆盖矩阵
+
+| 能力/组件 | 权重格式 | 计算/KV | 后端 | CLI | HTTP | 证据 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 文本 | UD-Q4_K_S（真实） | F32 激活/KV | CPU | 通过 | 通过 | 32-token greedy 与 llama.cpp 一致；HTTP usage 18/32 |
+| 文本 | F32/F16/BF16/Q8_0/Q4_0/Q4_1/Q4_K/Q5_K/Q6_K | — | — | 转换器合成夹具 | — | 未用真实 FP8 源跑完整转换 |
+| 图像 | UD-Q4_K_S + mmproj-F16 | F32 | CPU | 通过（768×768，576 token） | 未单独跑 | 回答 red/blue；未做图像 logits 对拍 |
+| JEV 文本 | UD-Q4_K_S | F32 | CPU | 通过（A 0.9938） | 待复跑 | CLI 单题；分组未跑 |
+| QSA 长上下文 | — | — | — | 未实现（>2048 拒绝） | 未实现 | 明确报错 |
+| MTP | — | — | — | 未实现 | 未实现 | 不加载 blk.40 |
+| Vulkan | — | — | — | 未实现 | 未实现 | Auto 回退 CPU；严格 Vulkan 报错 |
+
+## 遗留项
+
+1. QSA 长上下文（分块 pool/top-k）未实现，当前只支持 ≤2048 token。
+2. MTP 块未加载/未接投机解码。
+3. Vulkan 路径未实现。
+4. FP8 源未下载；本仓库转换器的真实权重端到端未跑。
+5. 图像数值未与 llama.cpp 对拍。
+6. 分组 JEV 已接代码，未跑真实请求。

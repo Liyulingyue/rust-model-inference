@@ -3363,7 +3363,7 @@ async fn run_multimodal_text_only(
         // `qwen35moe` (MiniCPM-V 4.7 35B-A3B) uses the same `minicpmv4_7`
         // projector and the same `run_qwen35_family_multimodal_logits` helper as
         // `qwen35`; only the arch string differs.
-        "qwen35" | "qwen35moe" | "sensenova_loop" => {
+        "qwen35" | "qwen35moe" | "qwen4exp" | "sensenova_loop" => {
             crate::app::run_qwen35_family_multimodal_logits(
                 source.as_ref(),
                 mmproj_path.as_path(),

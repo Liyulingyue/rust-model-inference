@@ -31,6 +31,9 @@ use crate::vulkan::qwen35::Qwen35VulkanSession;
 pub struct Qwen35LayerWeights<'a> {
     pub attn_norm: Vec<f32>,
     pub attn_post_norm: Vec<f32>,
+    /// Qwen4 hyper-connection / PLE / merged-projection weights. `None` on
+    /// Qwen3.5 and Edge0 layers, where the plain norms above carry the graph.
+    pub qwen4: Option<Qwen4LayerWeights<'a>>,
     pub wq: Option<Weight<'a>>,
     pub wk: Option<Weight<'a>>,
     pub wv: Option<Weight<'a>>,
@@ -114,6 +117,7 @@ pub(crate) fn load_mtp_weights<'a, S: TensorSource + ?Sized>(
     let layer = Qwen35LayerWeights {
         attn_norm: need_f32(&format!("blk.{block}.attn_norm.weight"))?,
         attn_post_norm: need_f32(&format!("blk.{block}.post_attention_norm.weight"))?,
+        qwen4: None,
         wq: Some(need(&format!("blk.{block}.attn_q.weight"))?),
         wk: Some(need(&format!("blk.{block}.attn_k.weight"))?),
         wv: Some(need(&format!("blk.{block}.attn_v.weight"))?),
@@ -152,6 +156,54 @@ pub(crate) fn load_mtp_weights<'a, S: TensorSource + ?Sized>(
         shared_head_head: load_weight(source, &format!("{prefix}shared_head_head.weight")),
         shared_head_norm: load_weight_f32(source, &format!("{prefix}shared_head_norm.weight")),
     }))
+}
+
+/// MoE weights for `qwen35moe`.
+///
+/// Experts are kept as one borrowed slice per projection rather than 3 *
+/// `n_expert` eager `Weight`s: a 40-layer 256-expert model would otherwise build
+/// 30 720 kernels up front for a path that only ever touches `n_expert_used`
+/// of them per token. Each expert's matrix is a contiguous block inside the 3-D
+/// GGUF tensor, so an expert is a sub-slice at a fixed stride.
+/// Qwen4 hyper-connection / PLE / merged-projection tensors for one layer.
+///
+/// The hyper-connection mixer replaces both layer norms: it owns a grouped
+/// RMS gamma per stream plus a low-rank mix and a per-stream injection. The
+/// linear-attention layers additionally merge the qkv+gate and beta+alpha
+/// projections, and the single PLE layer owns the n-gram hash projection.
+pub struct Qwen4LayerWeights<'a> {
+    /// `[hc * n_embd]`, laid out stream-major.
+    pub hc_attn_norm: Vec<f32>,
+    /// `[hc * n_embd, hc_low_rank]` — first half of the merged
+    /// `hc_attn_down_inject` tensor.
+    pub hc_attn_down: Weight<'a>,
+    /// `[hc * n_embd, hc]` — second half of the same tensor.
+    pub hc_attn_inject: Weight<'a>,
+    /// `[hc_low_rank, hc * n_embd]`.
+    pub hc_attn_up: Weight<'a>,
+    pub hc_ffn_norm: Vec<f32>,
+    pub hc_ffn_down: Weight<'a>,
+    pub hc_ffn_inject: Weight<'a>,
+    pub hc_ffn_up: Weight<'a>,
+    pub ple_key: Option<Weight<'a>>,
+    pub ple_value: Option<Weight<'a>>,
+    pub ple_norm_key: Option<Vec<f32>>,
+    pub ple_norm_query: Option<Vec<f32>>,
+    pub ple_norm_conv: Option<Vec<f32>>,
+    /// `[ple_conv_kernel, hc * n_embd]` depthwise conv weights.
+    pub ple_conv1d: Option<Vec<f32>>,
+}
+
+/// Global Qwen4 tensors outside the per-layer blocks.
+pub struct Qwen4TrunkWeights<'a> {
+    /// Final hyper-connection mixer, acting as the output norm.
+    pub hc_head_norm: Vec<f32>,
+    pub hc_head_down: Weight<'a>,
+    pub hc_head_up: Weight<'a>,
+    /// `[ple_row_dim, ple_rows]` n-gram hash table, gathered per token.
+    pub per_layer_tok_embd: Option<Weight<'a>>,
+    /// FP8 checkpoints keep a per-tensor scale on the hash table.
+    pub per_layer_tok_embd_scale: Option<f32>,
 }
 
 /// MoE weights for `qwen35moe`.
@@ -252,6 +304,8 @@ pub struct HybridTrunk<'a> {
     /// one: the block after the main stack with the `nextn` tensors that
     /// turn it into a draft head. `None` for a checkpoint without it.
     pub mtp: Option<MtpWeights<'a>>,
+    /// Qwen4-only global tensors (final hyper-connection mixer and PLE table).
+    pub qwen4: Option<Qwen4TrunkWeights<'a>>,
     /// Optional classification head (cross-encoder / NLI), loaded when the
     /// GGUF carries `cls.output.weight` (and optionally `cls.output.bias`).
     /// The shape is `[n_embd, num_labels]` so the same `Weight` matmul used
@@ -285,6 +339,12 @@ const MATRIX_FORMATS: &[GGMLType] = &[
     GGMLType::Q4K,
     GGMLType::Q5K,
     GGMLType::Q6K,
+    // Unsloth dynamic quants mix these into the same file; the kernels exist
+    // in ops::kernel and the Qwen3.5 loader already accepts the K-quants.
+    GGMLType::Q2K,
+    GGMLType::Q3K,
+    GGMLType::IQ4_NL,
+    GGMLType::IQ4_XS,
 ];
 
 /// Load a quantized weight (F32/F16/Q8_0/Q4_0/Q4_1/Q4_K/Q5_K/Q6_K) into a
@@ -332,6 +392,207 @@ pub(crate) fn load_weight<'a, S: TensorSource + ?Sized>(
 
 /// Load an F32-or-F16 norm/bias tensor into an owned `Vec<f32>`. Used for
 /// non-matmul tensors (norms, biases, conv1d, dt.bias, A-log).
+/// Load a contiguous row range of a matrix tensor as its own `Weight`.
+///
+/// The converter writes merged projections (`attn_qkv_gate`,
+/// `ssm_beta_alpha`) as one matrix so the reference performs one matmul;
+/// the Rust forward needs the two halves separately, so this slices whole
+/// quantized rows out of the mmap-backed payload.
+fn load_split_weight<'a, S: TensorSource + ?Sized>(
+    source: &'a S,
+    name: &str,
+    row_offset: usize,
+    rows: usize,
+) -> Option<Weight<'a>> {
+    let ti = source.tensor_info(name)?;
+    let data = source.tensor_slice(name)?;
+    let n_in = *ti.dims.first()? as usize;
+    let total_rows = ti.dims[1..].iter().product::<u64>() as usize;
+    if row_offset.checked_add(rows)? > total_rows {
+        eprintln!("WARNING: {name}: row range {row_offset}..+{rows} exceeds {total_rows}");
+        return None;
+    }
+    let row_bytes = ti.ggml_type.nbytes(n_in);
+    let start = row_offset.checked_mul(row_bytes)?;
+    let end = start.checked_add(rows.checked_mul(row_bytes)?)?;
+    let slice = data.get(start..end)?;
+    Some(Weight::from_quantized(QuantizedTensor::from_bytes(
+        slice,
+        ti.ggml_type,
+        n_in,
+        rows,
+    )))
+}
+
+/// Bind one Qwen4 layer's hyper-connection / PLE / merged-projection tensors.
+fn load_qwen4_layer<'a, S: TensorSource + ?Sized>(
+    source: &'a S,
+    layer: usize,
+    config: &Qwen35Config,
+    params: &super::config::Qwen4Params,
+) -> Result<Qwen4LayerWeights<'a>, String> {
+    let need_w = |name: &str| -> Result<Weight<'a>, String> {
+        load_weight(source, name).ok_or_else(|| format!("Missing or unsupported {name}"))
+    };
+    let need_f32 = |name: &str| -> Result<Vec<f32>, String> {
+        load_weight_f32(source, name).ok_or_else(|| format!("Missing {name}"))
+    };
+    let prefix = format!("blk.{layer}");
+
+    let hc_attn_norm = need_f32(&format!("{prefix}.hc_attn_norm.weight"))?;
+    let hc_attn_down = load_split_weight(
+        source,
+        &format!("{prefix}.hc_attn_down_inject.weight"),
+        0,
+        params.hc_low_rank,
+    )
+    .ok_or_else(|| format!("Missing {prefix}.hc_attn_down_inject.weight"))?;
+    let hc_attn_inject = load_split_weight(
+        source,
+        &format!("{prefix}.hc_attn_down_inject.weight"),
+        params.hc_low_rank,
+        params.hc,
+    )
+    .ok_or_else(|| format!("Missing {prefix}.hc_attn_down_inject.weight"))?;
+    let hc_attn_up = need_w(&format!("{prefix}.hc_attn_up.weight"))?;
+    let hc_ffn_norm = need_f32(&format!("{prefix}.hc_ffn_norm.weight"))?;
+    let hc_ffn_down = load_split_weight(
+        source,
+        &format!("{prefix}.hc_ffn_down_inject.weight"),
+        0,
+        params.hc_low_rank,
+    )
+    .ok_or_else(|| format!("Missing {prefix}.hc_ffn_down_inject.weight"))?;
+    let hc_ffn_inject = load_split_weight(
+        source,
+        &format!("{prefix}.hc_ffn_down_inject.weight"),
+        params.hc_low_rank,
+        params.hc,
+    )
+    .ok_or_else(|| format!("Missing {prefix}.hc_ffn_down_inject.weight"))?;
+    let hc_ffn_up = need_w(&format!("{prefix}.hc_ffn_up.weight"))?;
+
+    let hc_dim = params.hc * config.n_embd;
+    for (name, weight, n_in, n_out) in [
+        (
+            format!("{prefix}.hc_attn_down_inject.weight"),
+            &hc_attn_down,
+            hc_dim,
+            params.hc_low_rank,
+        ),
+        (
+            format!("{prefix}.hc_attn_inject"),
+            &hc_attn_inject,
+            hc_dim,
+            params.hc,
+        ),
+        (
+            format!("{prefix}.hc_attn_up.weight"),
+            &hc_attn_up,
+            params.hc_low_rank,
+            hc_dim,
+        ),
+        (
+            format!("{prefix}.hc_ffn_down_inject.weight"),
+            &hc_ffn_down,
+            hc_dim,
+            params.hc_low_rank,
+        ),
+        (
+            format!("{prefix}.hc_ffn_inject"),
+            &hc_ffn_inject,
+            hc_dim,
+            params.hc,
+        ),
+        (
+            format!("{prefix}.hc_ffn_up.weight"),
+            &hc_ffn_up,
+            params.hc_low_rank,
+            hc_dim,
+        ),
+    ] {
+        if weight.n_in != n_in || weight.n_out != n_out {
+            return Err(format!(
+                "{name}: got [{}, {}], expected [{n_in}, {n_out}]",
+                weight.n_in, weight.n_out
+            ));
+        }
+    }
+    if hc_attn_norm.len() != hc_dim || hc_ffn_norm.len() != hc_dim {
+        return Err(format!(
+            "{prefix} hyper-connection norm width: attn={} ffn={}, expected {hc_dim}",
+            hc_attn_norm.len(),
+            hc_ffn_norm.len()
+        ));
+    }
+
+    let is_ple = params.ple_layer == Some(layer);
+    let (ple_key, ple_value, ple_norm_key, ple_norm_query, ple_norm_conv, ple_conv1d) = if is_ple {
+        let key = need_w(&format!("{prefix}.ple_key.weight"))?;
+        let value = need_w(&format!("{prefix}.ple_value.weight"))?;
+        if key.n_in != params.ple_total_width() || key.n_out != hc_dim {
+            return Err(format!(
+                "{prefix}.ple_key.weight: got [{}, {}], expected [{}, {hc_dim}]",
+                key.n_in,
+                key.n_out,
+                params.ple_total_width()
+            ));
+        }
+        if value.n_in != params.ple_total_width() || value.n_out != config.n_embd {
+            return Err(format!(
+                "{prefix}.ple_value.weight: got [{}, {}], expected [{}, {}]",
+                value.n_in,
+                value.n_out,
+                params.ple_total_width(),
+                config.n_embd
+            ));
+        }
+        let norm_key = need_f32(&format!("{prefix}.ple_norm_key.weight"))?;
+        let norm_query = need_f32(&format!("{prefix}.ple_norm_query.weight"))?;
+        let norm_conv = need_f32(&format!("{prefix}.ple_norm_conv.weight"))?;
+        if norm_key.len() != hc_dim || norm_query.len() != hc_dim || norm_conv.len() != hc_dim {
+            return Err(format!(
+                "{prefix} PLE norm width mismatch, expected {hc_dim}"
+            ));
+        }
+        let conv = need_f32(&format!("{prefix}.ple_conv1d.weight"))?;
+        if conv.len() != params.ple_conv_kernel * hc_dim {
+            return Err(format!(
+                "{prefix}.ple_conv1d.weight: {} values, expected {}",
+                conv.len(),
+                params.ple_conv_kernel * hc_dim
+            ));
+        }
+        (
+            Some(key),
+            Some(value),
+            Some(norm_key),
+            Some(norm_query),
+            Some(norm_conv),
+            Some(conv),
+        )
+    } else {
+        (None, None, None, None, None, None)
+    };
+
+    Ok(Qwen4LayerWeights {
+        hc_attn_norm,
+        hc_attn_down,
+        hc_attn_inject,
+        hc_attn_up,
+        hc_ffn_norm,
+        hc_ffn_down,
+        hc_ffn_inject,
+        hc_ffn_up,
+        ple_key,
+        ple_value,
+        ple_norm_key,
+        ple_norm_query,
+        ple_norm_conv,
+        ple_conv1d,
+    })
+}
+
 /// Bind one layer's MoE tensors.
 ///
 /// Each projection is a 3-D GGUF tensor with the expert axis last, so expert
@@ -569,8 +830,13 @@ impl<'a> HybridTrunk<'a> {
             })?
         };
 
-        let output_norm =
-            load_weight_f32(source, "output_norm.weight").ok_or("Missing output_norm.weight")?;
+        let is_qwen4 = config.qwen4.is_some();
+        let output_norm = if is_qwen4 {
+            // Qwen4 has no output norm: the final hyper-connection mixer is it.
+            Vec::new()
+        } else {
+            load_weight_f32(source, "output_norm.weight").ok_or("Missing output_norm.weight")?
+        };
 
         let output_name = if source.tensor_info("output.weight").is_some() || coded("output.weight")
         {
@@ -626,11 +892,17 @@ impl<'a> HybridTrunk<'a> {
         let n_layers_impl = config.n_layer_impl();
         let mut layers = Vec::with_capacity(n_layers_impl);
         for i in 0..n_layers_impl {
-            let attn_norm = load_weight_f32(source, &format!("blk.{}.attn_norm.weight", i))
-                .ok_or_else(|| format!("Missing blk.{}.attn_norm.weight", i))?;
-            let attn_post_norm =
-                load_weight_f32(source, &format!("blk.{}.post_attention_norm.weight", i))
-                    .ok_or_else(|| format!("Missing blk.{}.post_attention_norm.weight", i))?;
+            // Qwen4 replaces both layer norms with hyper-connection mixers.
+            let (attn_norm, attn_post_norm) = if is_qwen4 {
+                (Vec::new(), Vec::new())
+            } else {
+                (
+                    load_weight_f32(source, &format!("blk.{}.attn_norm.weight", i))
+                        .ok_or_else(|| format!("Missing blk.{}.attn_norm.weight", i))?,
+                    load_weight_f32(source, &format!("blk.{}.post_attention_norm.weight", i))
+                        .ok_or_else(|| format!("Missing blk.{}.post_attention_norm.weight", i))?,
+                )
+            };
             let is_recr = config.is_recurrent[i];
 
             let mut projection = |suffix: &str, n_in: usize, n_out: usize| {
@@ -667,14 +939,63 @@ impl<'a> HybridTrunk<'a> {
                 ssm_norm,
                 ssm_out,
             ) = if is_recr {
+                let (wqkv, wqkv_gate) = if is_qwen4 {
+                    let name = format!("blk.{i}.attn_qkv_gate.weight");
+                    let total = config.conv_dim() + config.value_dim();
+                    let info = source
+                        .tensor_info(&name)
+                        .ok_or_else(|| format!("Missing {name}"))?;
+                    if info.dims.first().copied() != Some(hidden as u64)
+                        || info.dims.get(1).copied() != Some(total as u64)
+                    {
+                        return Err(format!(
+                            "{name}: expected [{hidden}, {total}], got {:?}",
+                            info.dims
+                        ));
+                    }
+                    (
+                        Some(
+                            load_split_weight(source, &name, 0, config.conv_dim())
+                                .ok_or_else(|| format!("Missing {name}"))?,
+                        ),
+                        Some(
+                            load_split_weight(source, &name, config.conv_dim(), config.value_dim())
+                                .ok_or_else(|| format!("Missing {name}"))?,
+                        ),
+                    )
+                } else {
+                    (
+                        projection("attn_qkv", hidden, config.conv_dim())?,
+                        projection("attn_gate", hidden, config.value_dim())?,
+                    )
+                };
+                let (ssm_beta, ssm_alpha) = if is_qwen4 {
+                    let name = format!("blk.{i}.ssm_beta_alpha.weight");
+                    let n = config.ssm_dt_rank;
+                    (
+                        Some(
+                            load_split_weight(source, &name, 0, n)
+                                .ok_or_else(|| format!("Missing {name}"))?,
+                        ),
+                        Some(
+                            load_split_weight(source, &name, n, n)
+                                .ok_or_else(|| format!("Missing {name}"))?,
+                        ),
+                    )
+                } else {
+                    (
+                        projection("ssm_beta", hidden, config.ssm_dt_rank)?,
+                        projection("ssm_alpha", hidden, config.ssm_dt_rank)?,
+                    )
+                };
                 (
-                    projection("attn_qkv", hidden, config.conv_dim())?,
-                    projection("attn_gate", hidden, config.value_dim())?,
+                    wqkv,
+                    wqkv_gate,
                     load_weight_f32(source, &format!("blk.{}.ssm_conv1d.weight", i)),
                     load_weight_f32(source, &format!("blk.{}.ssm_dt.bias", i)),
                     load_weight_f32(source, &format!("blk.{}.ssm_a", i)),
-                    projection("ssm_beta", hidden, config.ssm_dt_rank)?,
-                    projection("ssm_alpha", hidden, config.ssm_dt_rank)?,
+                    ssm_beta,
+                    ssm_alpha,
                     load_weight_f32(source, &format!("blk.{}.ssm_norm.weight", i)),
                     projection("ssm_out", config.value_dim(), hidden)?,
                 )
@@ -709,9 +1030,14 @@ impl<'a> HybridTrunk<'a> {
             let ffn_gate = dense("ffn_gate", hidden, config.n_ff)?;
             let ffn_up = dense("ffn_up", hidden, config.n_ff)?;
             let ffn_down = dense("ffn_down", config.n_ff, hidden)?;
+            let qwen4 = match config.qwen4.as_ref() {
+                Some(params) => Some(load_qwen4_layer(source, i, &config, params)?),
+                None => None,
+            };
             layers.push(Qwen35LayerWeights {
                 attn_norm,
                 attn_post_norm,
+                qwen4,
                 wq,
                 wk,
                 wv,
@@ -743,19 +1069,86 @@ impl<'a> HybridTrunk<'a> {
             None
         };
 
+        let qwen4 = match config.qwen4.as_ref() {
+            None => None,
+            Some(params) => {
+                let hc_dim = params.hc * config.n_embd;
+                let hc_head_norm = load_weight_f32(source, "output_hc_norm.weight")
+                    .ok_or("Missing output_hc_norm.weight")?;
+                if hc_head_norm.len() != hc_dim {
+                    return Err(format!(
+                        "output_hc_norm.weight: {} values, expected {hc_dim}",
+                        hc_head_norm.len()
+                    ));
+                }
+                let hc_head_down = load_weight(source, "output_hc_down.weight")
+                    .ok_or("Missing output_hc_down.weight")?;
+                let hc_head_up = load_weight(source, "output_hc_up.weight")
+                    .ok_or("Missing output_hc_up.weight")?;
+                if hc_head_down.n_in != hc_dim || hc_head_down.n_out != params.hc_low_rank {
+                    return Err(format!(
+                        "output_hc_down.weight: got [{}, {}], expected [{hc_dim}, {}]",
+                        hc_head_down.n_in, hc_head_down.n_out, params.hc_low_rank
+                    ));
+                }
+                if hc_head_up.n_in != params.hc_low_rank || hc_head_up.n_out != hc_dim {
+                    return Err(format!(
+                        "output_hc_up.weight: got [{}, {}], expected [{}, {hc_dim}]",
+                        hc_head_up.n_in, hc_head_up.n_out, params.hc_low_rank
+                    ));
+                }
+                let per_layer_tok_embd = load_weight(source, "per_layer_token_embd.weight");
+                if params.ple_layer.is_some() && per_layer_tok_embd.is_none() {
+                    return Err("Missing per_layer_token_embd.weight for the PLE layer".into());
+                }
+                if let Some(table) = &per_layer_tok_embd {
+                    if table.n_in != params.ple_row_dim {
+                        return Err(format!(
+                            "per_layer_token_embd.weight: row width {}, expected {}",
+                            table.n_in, params.ple_row_dim
+                        ));
+                    }
+                    let required_rows = params
+                        .ple_head_offsets
+                        .iter()
+                        .zip(&params.ple_head_vocab_sizes)
+                        .map(|(&offset, &size)| offset as u64 + size as u64)
+                        .max()
+                        .unwrap_or(0);
+                    if (table.n_out as u64) < required_rows {
+                        return Err(format!(
+                            "per_layer_token_embd.weight: {} rows, PLE heads need {required_rows}",
+                            table.n_out
+                        ));
+                    }
+                }
+                let per_layer_tok_embd_scale =
+                    load_weight_f32(source, "per_layer_token_embd.scale")
+                        .and_then(|values| values.first().copied());
+                Some(Qwen4TrunkWeights {
+                    hc_head_norm,
+                    hc_head_down,
+                    hc_head_up,
+                    per_layer_tok_embd,
+                    per_layer_tok_embd_scale,
+                })
+            }
+        };
+
         Ok(Self {
-            // The NariQ v1 Qwen3.8 graph uses GGML_ROPE_TYPE_IMROPE. Equal
-            // text positions do not distinguish it from contiguous sections.
-            interleaved_mrope: matches!(
-                source.metadata("trellis.version"),
-                Some(MetaValue::Uint32(1))
-            ),
+            // Qwen4 and NariQ v1 use interleaved sections in the reference.
+            interleaved_mrope: config.qwen4.is_some()
+                || matches!(
+                    source.metadata("trellis.version"),
+                    Some(MetaValue::Uint32(1))
+                ),
             config,
             tok_embd,
             output_norm,
             output_weight,
             layers,
             mtp,
+            qwen4,
             cls_score: load_weight(source, "cls.output.weight"),
             cls_score_bias: load_weight_f32(source, "cls.output.bias").unwrap_or_default(),
             #[cfg(feature = "vulkan")]

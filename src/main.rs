@@ -866,6 +866,28 @@ fn main() {
         .metadata("general.architecture")
         .and_then(MetaValue::to_string_val)
         .unwrap_or_default();
+    if arch == "qwen4exp" {
+        if options.kv_format_explicit && options.kv_format != KvFormat::F32 {
+            app::run_or_exit(Err("Qwen4 supports only --kv-cache f32".into()));
+            return;
+        }
+        if options.embedding {
+            app::run_or_exit(Err("Qwen4 does not support --embedding".into()));
+            return;
+        }
+        if options.effective_mtp_draft() > 0
+            || options.effective_ngram_draft() > 0
+            || options
+                .dspark_model
+                .as_deref()
+                .is_some_and(|path| !path.is_empty())
+        {
+            app::run_or_exit(Err(
+                "Qwen4 does not support --mtp-draft, --dspark-model or --ngram-draft".into(),
+            ));
+            return;
+        }
+    }
     if rust_model_inference::models::arktts::is_arktts_arch(&arch) {
         app::run_or_exit(Err(
             "Audio8 TTS requires --tts with its paired --mmproj; text generation and JEV are unsupported".into(),
@@ -1491,7 +1513,10 @@ fn main() {
         return;
     } else if !prompt.is_empty() {
         app::run_or_exit(validate_speculative_arch(arch, &options));
-        if matches!(arch, "qwen35" | "qwen35moe" | "edge0" | "sensenova_loop") {
+        if matches!(
+            arch,
+            "qwen35" | "qwen35moe" | "qwen4exp" | "edge0" | "sensenova_loop"
+        ) {
             // `--mtp-draft` turns the decode into a speculative one: the
             // MTP draft head proposes tokens and the target verifies them.
             app::run_or_exit(app::run_multimodal_with_video_and_mtp(
@@ -1630,7 +1655,10 @@ fn main() {
             ));
             return;
         }
-        if matches!(arch, "qwen35" | "qwen35moe" | "edge0" | "sensenova_loop") {
+        if matches!(
+            arch,
+            "qwen35" | "qwen35moe" | "qwen4exp" | "edge0" | "sensenova_loop"
+        ) {
             app::run_or_exit(app::run_interactive_qwen35(
                 Arc::clone(&source),
                 model_path,

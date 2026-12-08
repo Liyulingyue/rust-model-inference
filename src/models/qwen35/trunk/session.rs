@@ -104,6 +104,9 @@ pub struct HybridSession<'a, 'm, M: HybridTrunkModel<'m>> {
     next_position: usize,
     processed_tokens: usize,
     last_step_tokens: usize,
+    /// Token ids handed to the next `step` call by `step_with_tokens`; Qwen4
+    /// consumes them for the PLE n-gram hash.
+    pending_tokens: Option<Vec<u32>>,
     #[cfg(feature = "vulkan")]
     gpu: Option<Qwen35VulkanSession>,
     #[cfg(feature = "vulkan")]
@@ -228,7 +231,7 @@ impl<'m> HybridTrunkModel<'m> for HybridTrunk<'m> {
     }
     #[cfg(feature = "vulkan")]
     fn supports_vulkan(&self) -> bool {
-        true
+        self.config.qwen4.is_none()
     }
 }
 
@@ -322,11 +325,15 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
         let _scope = compute_policy.cpu_scope();
         let prefill_batch_size = checked_prefill_batch_size(Some(prefill_batch_size))?;
         let cfg = &model.trunk().config;
-        if capacity == 0 || capacity > cfg.n_ctx {
+        let context_limit = cfg.context_limit();
+        if capacity == 0 || capacity > context_limit {
             return Err(format!(
-                "Qwen3.5 session capacity {capacity} must be within 1..={}",
-                cfg.n_ctx
+                "Hybrid session capacity {capacity} must be within 1..={context_limit}"
             ));
+        }
+        #[cfg(feature = "vulkan")]
+        if compute_policy == ComputePolicy::Vulkan && !model.supports_vulkan() {
+            return Err("This hybrid model does not support full-model Vulkan".into());
         }
         let kv_cache = KvCache::new_f32(cfg.n_layer_impl(), capacity, cfg.n_embd_gqa());
         let mtp_cache = model
@@ -342,8 +349,6 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
             compute_policy
                 .context()
                 .map_err(|error| error.to_string())?
-        } else if compute_policy == ComputePolicy::Vulkan {
-            return Err("This hybrid model does not support full-model Vulkan".into());
         } else {
             None
         } {
@@ -389,6 +394,7 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
             next_position: 0,
             processed_tokens: 0,
             last_step_tokens: 0,
+            pending_tokens: None,
             #[cfg(feature = "vulkan")]
             gpu,
             #[cfg(feature = "vulkan")]
@@ -1170,6 +1176,7 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
         self.next_position = 0;
         self.processed_tokens = 0;
         self.last_step_tokens = 0;
+        self.pending_tokens = None;
         // The draft context starts empty as well: its KV cache covers the
         // committed positions, and the carry-over row belongs to the row
         // before the next committed one.
@@ -1213,6 +1220,13 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
         positions: &[[usize; 4]],
     ) -> Result<Vec<f32>, String> {
         let _scope = self.compute_policy.cpu_scope();
+        let token_ids = self.pending_tokens.take();
+        let qwen4 = self.model.trunk().config.qwen4.as_ref();
+        let is_qwen4 = qwen4.is_some();
+        let needs_ple = qwen4.is_some_and(|q4| q4.ple_layer.is_some());
+        if needs_ple && token_ids.as_ref().map(Vec::len) != Some(n_tokens) {
+            return Err("Qwen4 PLE requires one token ID per input embedding row".into());
+        }
         #[cfg(feature = "vulkan")]
         if self.compute_policy == ComputePolicy::Vulkan && !self.gpu_available() {
             return Err("Vulkan session unavailable; create a new session to retry".into());
@@ -1367,7 +1381,7 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
             let _gpu_matmul_scope = ComputePool::disable_gpu_matmul_for_scope();
             self.scratch.x[..rows * n_embd].copy_from_slice(chunk_embeddings);
             // Preserve the existing CPU decode path; only a failed GPU chunk needs a retry snapshot.
-            let direct_decode = n_tokens == 1;
+            let direct_decode = n_tokens == 1 && !is_qwen4;
             #[cfg(feature = "vulkan")]
             let direct_decode = direct_decode && gpu_error.is_none();
             #[cfg(test)]
@@ -1388,6 +1402,15 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
             }
             let mut working_conv = self.scratch.conv_states.clone();
             let mut working_ssm = self.scratch.ssm_states.clone();
+            let ple_backup = if needs_ple {
+                let q4 = self.scratch.qwen4.as_mut().expect("Qwen4 session scratch");
+                debug_assert_eq!(q4.ple_tokens.len(), base);
+                q4.ple_tokens
+                    .extend_from_slice(&token_ids.as_ref().unwrap()[range.clone()]);
+                Some(q4.ple_conv_state.clone())
+            } else {
+                None
+            };
             let result = (|| {
                 #[cfg(test)]
                 super::forward::set_cpu_scan_failure(self.fail_cpu_chunk_after_row.take());
@@ -1425,6 +1448,11 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
             logits = match result {
                 Ok(logits) => logits,
                 Err(error) => {
+                    if let Some(ple_backup) = ple_backup {
+                        let q4 = self.scratch.qwen4.as_mut().expect("Qwen4 session scratch");
+                        q4.ple_tokens.truncate(base);
+                        q4.ple_conv_state = ple_backup;
+                    }
                     #[cfg(feature = "vulkan")]
                     if let Some(gpu_error) = gpu_error {
                         return Err(format!("{error}; original Vulkan error: {gpu_error}"));
@@ -1708,6 +1736,9 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
         position: usize,
         n: usize,
     ) -> Result<MtpStep, String> {
+        if self.model.trunk().config.qwen4.is_some() {
+            return Err("Qwen4 does not support DSpark speculative decoding".into());
+        }
         self.dspark_gpu_guard()?;
         let n_draft = n.min(dflash.n_draft_max());
         if n_draft == 0 {
@@ -1909,6 +1940,9 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
         position: usize,
         drafts: &[u32],
     ) -> Result<MtpStep, String> {
+        if self.model.trunk().config.qwen4.is_some() {
+            return Err("Qwen4 does not support n-gram speculative decoding".into());
+        }
         self.ngram_gpu_guard()?;
         // The verification: the target runs the bonus token and the whole
         // draft in one forward pass.
@@ -2102,7 +2136,26 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
         positions: &[[usize; 4]],
     ) -> Result<Vec<f32>, String> {
         let embeddings = self.embed_tokens(token_ids)?;
+        self.set_forward_tokens(token_ids);
         self.step(&embeddings, token_ids.len(), positions)
+    }
+
+    /// Hand the token ids of the next `step` call to the model.
+    ///
+    /// Qwen4's PLE n-gram hash reads token ids, but the multimodal path
+    /// passes pre-computed embeddings (vision rows have no token of their
+    /// own). Callers that use `step` directly must name the rows here.
+    pub fn set_forward_tokens(&mut self, token_ids: &[u32]) {
+        if self
+            .model
+            .trunk()
+            .config
+            .qwen4
+            .as_ref()
+            .is_some_and(|q4| q4.ple_layer.is_some())
+        {
+            self.pending_tokens = Some(token_ids.to_vec());
+        }
     }
 
     /// Single forward pass: prefill a prompt and return the last-position

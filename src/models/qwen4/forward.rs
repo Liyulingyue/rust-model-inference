@@ -1,0 +1,525 @@
+//! Qwen4 forward pass on top of the shared Qwen3.5 hybrid trunk.
+//!
+//! Qwen4 keeps the Qwen3.5 gated-delta-net layers and MoE FFN, but replaces
+//! every layer norm with four hyper-connection residual streams and injects
+//! PLE n-gram embeddings on one linear-attention layer. The attention layers
+//! are the shared dense gated-attention implementation; the recurrent layers
+//! are the shared GDN implementation with a sigmoid output gate instead of
+//! the Qwen3.5 silu gate.
+//!
+//! QSA (the sparse-attention indexer) is exact only while the context is at
+//! most the configured token budget: in that regime the selection keeps every
+//! live cell and the reference falls back to dense causal attention. Longer
+//! contexts are rejected rather than silently computed densely.
+
+use crate::core::scratchpad::KvCache;
+use crate::core::thread_pool::ComputePool;
+use crate::models::qwen35::trunk::config::Qwen4Params;
+use crate::models::qwen35::trunk::moe::forward_qwen35moe_token;
+use crate::models::qwen35::trunk::scratch::Qwen35Scratchpad;
+use crate::models::qwen35::trunk::weights::HybridTrunk;
+use crate::ops::kernel::Weight;
+use crate::ops::{rms_norm_inplace, silu_inplace};
+
+impl<'a> HybridTrunk<'a> {
+    /// Qwen4's forward: four residual streams, hyper-connection mixers,
+    /// PLE injection and the shared attention / MoE kernels.
+    pub(crate) fn forward_qwen4_impl(
+        &mut self,
+        n_tokens: usize,
+        base_position: Option<usize>,
+        kv_cache: &mut KvCache,
+        scratch: &mut Qwen35Scratchpad,
+        pool: &ComputePool,
+        mrope_positions: &[[usize; 4]],
+    ) -> Result<Vec<f32>, String> {
+        // Qwen4 routes through the same MoE kernels as qwen35moe; keep the
+        // reference arithmetic scope so routing and logits match the oracle.
+        let _numerics = crate::ops::ScalarDispatchScope::new(self.config.reference_arithmetic());
+        let cfg = &self.config;
+        let q4 = cfg
+            .qwen4
+            .as_ref()
+            .ok_or("Qwen4 forward called without qwen4 parameters")?;
+        let n_embd = cfg.n_embd;
+        let hc = q4.hc;
+        let hc_dim = hc * n_embd;
+        let eps = cfg.norm_eps;
+        let base = base_position.unwrap_or(0);
+        if mrope_positions.len() != n_tokens {
+            return Err(format!(
+                "Qwen4 position count mismatch: tokens={n_tokens}, positions={}",
+                mrope_positions.len()
+            ));
+        }
+        let context_limit = cfg.context_limit();
+        let end = base
+            .checked_add(n_tokens)
+            .ok_or("Qwen4 context length overflow")?;
+        if end > context_limit {
+            return Err(format!(
+                "Qwen4 CPU path supports contexts up to {context_limit} tokens; requested {base}..{end}"
+            ));
+        }
+        if scratch.qwen4.is_none() {
+            return Err("Qwen4 forward requires the qwen4 scratch buffers".into());
+        }
+
+        // Start with hc identical copies of the token embedding.
+        {
+            let qs = scratch.qwen4.as_mut().unwrap();
+            for t in 0..n_tokens {
+                let src = &scratch.x[t * n_embd..(t + 1) * n_embd];
+                for s in 0..hc {
+                    let dst = &mut qs.hc_res[(t * hc + s) * n_embd..][..n_embd];
+                    dst.copy_from_slice(src);
+                }
+            }
+        }
+
+        for il in 0..cfg.n_layer_impl() {
+            let layer = &self.layers[il];
+            let ql = layer
+                .qwen4
+                .as_ref()
+                .ok_or_else(|| format!("Qwen4 layer {il} has no qwen4 weights"))?;
+
+            if q4.ple_layer == Some(il) {
+                self.forward_qwen4_ple(il, n_tokens, base, scratch, pool)?;
+            }
+
+            let (mixed, inject) = {
+                hc_mix(
+                    scratch,
+                    q4,
+                    n_embd,
+                    &ql.hc_attn_norm,
+                    &ql.hc_attn_down,
+                    Some(&ql.hc_attn_inject),
+                    &ql.hc_attn_up,
+                    n_tokens,
+                    eps,
+                    pool,
+                )?
+            };
+            let input = &mixed;
+            let attn_out = if cfg.is_recurrent[il] {
+                self.forward_recurrent_layer(
+                    il,
+                    il,
+                    crate::models::qwen35::trunk::forward::RecurrentInput::Project(input),
+                    n_tokens,
+                    scratch,
+                    pool,
+                    false,
+                    false,
+                    None,
+                    #[cfg(feature = "parity-trace")]
+                    false,
+                )?
+            } else {
+                self.forward_dense_attn_layer(
+                    il,
+                    il,
+                    input,
+                    n_tokens,
+                    kv_cache,
+                    scratch,
+                    pool,
+                    mrope_positions,
+                    base_position,
+                    self.interleaved_mrope,
+                    #[cfg(feature = "parity-trace")]
+                    false,
+                )
+            };
+
+            {
+                let qs = scratch.qwen4.as_mut().unwrap();
+                hc_combine(&mut qs.hc_res, &attn_out, &inject, n_tokens, hc, n_embd);
+            }
+
+            let (mixed, inject) = {
+                hc_mix(
+                    scratch,
+                    q4,
+                    n_embd,
+                    &ql.hc_ffn_norm,
+                    &ql.hc_ffn_down,
+                    Some(&ql.hc_ffn_inject),
+                    &ql.hc_ffn_up,
+                    n_tokens,
+                    eps,
+                    pool,
+                )?
+            };
+            let moe = layer
+                .moe
+                .as_ref()
+                .ok_or_else(|| format!("Qwen4 layer {il} has no routed experts"))?;
+            let moe_cfg = cfg
+                .moe
+                .as_ref()
+                .ok_or("Qwen4 requires qwen35moe expert parameters")?;
+            for token in 0..n_tokens {
+                let offset = token * n_embd;
+                forward_qwen35moe_token(
+                    moe,
+                    moe_cfg,
+                    moe_cfg.weights_scale,
+                    &mixed[offset..offset + n_embd],
+                    &mut scratch.buf[offset..offset + n_embd],
+                    &mut scratch.prepared,
+                    pool,
+                    il,
+                    base + token,
+                )?;
+            }
+            {
+                let qs = scratch.qwen4.as_mut().unwrap();
+                hc_combine(
+                    &mut qs.hc_res,
+                    &scratch.buf[..n_tokens * n_embd],
+                    &inject,
+                    n_tokens,
+                    hc,
+                    n_embd,
+                );
+            }
+        }
+
+        // Final hyper-connection mixer acts as the output norm.
+        let (hidden, _) = {
+            let head = self.qwen4.as_ref().ok_or("Qwen4 head mixer missing")?;
+            hc_mix(
+                scratch,
+                q4,
+                n_embd,
+                &head.hc_head_norm,
+                &head.hc_head_down,
+                None,
+                &head.hc_head_up,
+                n_tokens,
+                eps,
+                pool,
+            )?
+        };
+        scratch.normed_buf[..n_tokens * n_embd].copy_from_slice(&hidden);
+
+        let last = &scratch.normed_buf[(n_tokens - 1) * n_embd..n_tokens * n_embd];
+        let mut result = vec![0.0f32; cfg.vocab_size];
+        self.output_weight.quantize_and_matmul_with_scratch(
+            last,
+            &mut scratch.q8k_buf,
+            &mut scratch.q8_buf,
+            &mut scratch.scale_buf,
+            &mut scratch.matmul_out,
+            pool,
+        );
+        let n = scratch.matmul_out.len().min(cfg.vocab_size);
+        result[..n].copy_from_slice(&scratch.matmul_out[..n]);
+        Ok(result)
+    }
+
+    /// PLE n-gram hash embedding injection for one layer.
+    fn forward_qwen4_ple(
+        &self,
+        il: usize,
+        n_tokens: usize,
+        base_position: usize,
+        scratch: &mut Qwen35Scratchpad,
+        pool: &ComputePool,
+    ) -> Result<(), String> {
+        let cfg = &self.config;
+        let q4 = cfg.qwen4.as_ref().ok_or("missing qwen4 params")?;
+        let qs = scratch.qwen4.as_mut().ok_or("missing qwen4 scratch")?;
+        let layer = &self.layers[il];
+        let ql = layer.qwen4.as_ref().ok_or("missing qwen4 layer")?;
+        let head = self.qwen4.as_ref().ok_or("missing qwen4 head weights")?;
+        let n_embd = cfg.n_embd;
+        let hc = q4.hc;
+        let hc_dim = hc * n_embd;
+        let eps = cfg.norm_eps;
+        let n_heads = q4.n_ple_heads();
+        let per_gram = q4.ple_heads_per_ngram;
+        let row_dim = q4.ple_row_dim;
+        let ple_width = n_heads * row_dim;
+        let table = head
+            .per_layer_tok_embd
+            .as_ref()
+            .ok_or("missing PLE table")?;
+
+        // 1. Hash the token n-grams into table rows.
+        if qs.ple_tokens.len() < base_position + n_tokens {
+            return Err("Qwen4 PLE token history does not cover this input chunk".into());
+        }
+        let mut rows = vec![0u32; n_tokens * n_heads];
+        for i in 0..n_tokens {
+            let position = base_position + i;
+            let own = qs.ple_tokens[position];
+            let mut ctx = [q4.ple_eos_token_id; 8];
+            let ngram = q4.ple_ngram_size;
+            ctx[0] = own;
+            let mut cut = false;
+            for s in 1..ngram {
+                let token = if cut {
+                    q4.ple_eos_token_id
+                } else {
+                    position
+                        .checked_sub(s)
+                        .map(|previous| qs.ple_tokens[previous])
+                        .unwrap_or(q4.ple_eos_token_id)
+                };
+                cut = cut || token == q4.ple_eos_token_id;
+                ctx[s] = if cut { q4.ple_eos_token_id } else { token };
+            }
+            for n in 2..=ngram {
+                let mut mixed = (ctx[0] as u64).wrapping_mul(q4.ple_layer_multipliers[0]);
+                for j in 1..n {
+                    mixed ^= (ctx[j] as u64).wrapping_mul(q4.ple_layer_multipliers[j]);
+                }
+                let base = (n - 2) * per_gram;
+                for g in 0..per_gram {
+                    let h = base + g;
+                    let vocab = q4.ple_head_vocab_sizes[h] as u64;
+                    let offset = q4.ple_head_offsets[h] as u64;
+                    rows[i * n_heads + h] = ((mixed % vocab) + offset) as u32;
+                }
+            }
+        }
+        for (i, row) in rows.iter().enumerate() {
+            let dst = &mut qs.ple_emb[i * row_dim..(i + 1) * row_dim];
+            table.embedding_lookup(*row, dst);
+            if let Some(scale) = head.per_layer_tok_embd_scale {
+                for value in dst.iter_mut() {
+                    *value *= scale;
+                }
+            }
+        }
+
+        // 2. PLE key/value projections.
+        {
+            let prepared = &mut scratch.prepared;
+            let key = ql.ple_key.as_ref().ok_or("missing PLE key")?;
+            let emb = &qs.ple_emb[..n_tokens * ple_width];
+            prepared.prepare(
+                emb,
+                n_tokens,
+                ple_width,
+                key.needs_q8_0_activation(),
+                key.uses_q8_k(),
+            )?;
+            prepared.matmul(key, emb, &mut qs.ple_key[..n_tokens * hc_dim], pool)?;
+            let value = ql.ple_value.as_ref().ok_or("missing PLE value")?;
+            prepared.prepare(
+                emb,
+                n_tokens,
+                ple_width,
+                value.needs_q8_0_activation(),
+                value.uses_q8_k(),
+            )?;
+            prepared.matmul(value, emb, &mut qs.ple_value[..n_tokens * n_embd], pool)?;
+        }
+
+        // 3. Per-stream gated norm against the residual stream.
+        let norm_key = ql.ple_norm_key.as_ref().ok_or("missing PLE key norm")?;
+        let norm_query = ql.ple_norm_query.as_ref().ok_or("missing PLE query norm")?;
+        let norm_conv = ql.ple_norm_conv.as_ref().ok_or("missing PLE conv norm")?;
+        {
+            let res = &qs.hc_res;
+            for t in 0..n_tokens {
+                for s in 0..hc {
+                    let key_slice = &mut qs.ple_key[(t * hc + s) * n_embd..][..n_embd];
+                    rms_norm_inplace(key_slice, &norm_key[s * n_embd..][..n_embd], eps);
+                    let qslice = &mut qs.ple_query[(t * hc + s) * n_embd..][..n_embd];
+                    qslice.copy_from_slice(&res[(t * hc + s) * n_embd..][..n_embd]);
+                    rms_norm_inplace(qslice, &norm_query[s * n_embd..][..n_embd], eps);
+                }
+            }
+        }
+        for t in 0..n_tokens {
+            for s in 0..hc {
+                let key_slice = &qs.ple_key[(t * hc + s) * n_embd..][..n_embd];
+                let query_slice = &qs.ple_query[(t * hc + s) * n_embd..][..n_embd];
+                let dot: f32 = key_slice.iter().zip(query_slice).map(|(a, b)| a * b).sum();
+                let score = dot / (n_embd as f32).sqrt();
+                let magnitude = score.abs().max(1e-6).sqrt();
+                let gate = 1.0 / (1.0 + (-(score.signum() * magnitude)).exp());
+                for e in 0..n_embd {
+                    qs.ple_gated[(t * hc + s) * n_embd + e] = qs.ple_value[t * n_embd + e] * gate;
+                }
+            }
+        }
+
+        // 4. Grouped norm then depthwise causal conv, dilated by the n-gram size.
+        for t in 0..n_tokens {
+            for s in 0..hc {
+                qs.ple_conv[(t * hc + s) * n_embd..][..n_embd]
+                    .copy_from_slice(&qs.ple_gated[(t * hc + s) * n_embd..][..n_embd]);
+                rms_norm_inplace(
+                    &mut qs.ple_conv[(t * hc + s) * n_embd..][..n_embd],
+                    &norm_conv[s * n_embd..][..n_embd],
+                    eps,
+                );
+            }
+        }
+
+        let kern = q4.ple_conv_kernel;
+        let dilation = q4.ple_ngram_size;
+        let hist = (kern - 1) * dilation;
+        let conv_w = ql.ple_conv1d.as_ref().ok_or("missing PLE conv weight")?;
+        let history = &qs.ple_conv_state;
+        let normalized = &qs.ple_conv;
+        let hist_len = hist;
+        let mut conv_out = vec![0.0f32; n_tokens * hc_dim];
+        for c in 0..hc_dim {
+            for t in 0..n_tokens {
+                let mut acc = 0.0f32;
+                for k in 0..kern {
+                    let pos = t as isize + hist_len as isize - ((kern - 1 - k) * dilation) as isize;
+                    if pos < 0 {
+                        continue;
+                    }
+                    let value = if (pos as usize) < hist_len {
+                        history[pos as usize * hc_dim + c]
+                    } else {
+                        let row = pos as usize - hist_len;
+                        if row >= n_tokens {
+                            0.0
+                        } else {
+                            normalized[row * hc_dim + c]
+                        }
+                    };
+                    acc += conv_w[c * kern + k] * value;
+                }
+                conv_out[t * hc_dim + c] = acc;
+            }
+        }
+        silu_inplace(&mut conv_out);
+        let res = &mut qs.hc_res;
+        for t in 0..n_tokens {
+            for s in 0..hc {
+                for e in 0..n_embd {
+                    let idx = (t * hc + s) * n_embd + e;
+                    res[idx] += qs.ple_gated[idx] + conv_out[t * hc_dim + s * n_embd + e];
+                }
+            }
+        }
+        // Update the conv history: the last hist rows of [history; normalized].
+        let mut new_history = vec![0.0f32; hist_len * hc_dim];
+        for r in 0..hist_len {
+            let pos = n_tokens + r;
+            for c in 0..hc_dim {
+                new_history[r * hc_dim + c] = if pos < hist_len {
+                    history[pos * hc_dim + c]
+                } else {
+                    let row = pos - hist_len;
+                    if row < n_tokens {
+                        normalized[row * hc_dim + c]
+                    } else {
+                        0.0
+                    }
+                };
+            }
+        }
+        qs.ple_conv_state = new_history;
+        Ok(())
+    }
+}
+
+/// Hyper-connection mix: grouped RMS over each stream, low-rank gate and the
+/// per-stream injection weights.
+fn hc_mix(
+    scratch: &mut Qwen35Scratchpad,
+    q4: &Qwen4Params,
+    n_embd: usize,
+    norm_w: &[f32],
+    down: &Weight<'_>,
+    inject_w: Option<&Weight<'_>>,
+    up: &Weight<'_>,
+    n_tokens: usize,
+    eps: f32,
+    pool: &ComputePool,
+) -> Result<(Vec<f32>, Vec<f32>), String> {
+    let hc = q4.hc;
+    let hc_dim = hc * n_embd;
+    let low_rank = q4.hc_low_rank;
+    let mut mixed = vec![0.0f32; n_tokens * n_embd];
+    let mut inject = vec![0.0f32; n_tokens * hc];
+    {
+        let Qwen35Scratchpad {
+            qwen4: Some(qs),
+            prepared,
+            ..
+        } = scratch
+        else {
+            return Err("missing qwen4 scratch".into());
+        };
+        for t in 0..n_tokens {
+            for s in 0..hc {
+                let dst = &mut qs.hc_norm[(t * hc + s) * n_embd..][..n_embd];
+                dst.copy_from_slice(&qs.hc_res[(t * hc + s) * n_embd..][..n_embd]);
+                rms_norm_inplace(dst, &norm_w[s * n_embd..][..n_embd], eps);
+            }
+        }
+        prepared.prepare(
+            &qs.hc_norm[..n_tokens * hc_dim],
+            n_tokens,
+            hc_dim,
+            down.needs_q8_0_activation(),
+            down.uses_q8_k(),
+        )?;
+        prepared.matmul(
+            down,
+            &qs.hc_norm[..n_tokens * hc_dim],
+            &mut qs.hc_down[..n_tokens * low_rank],
+            pool,
+        )?;
+        for t in 0..n_tokens {
+            let mut lo = vec![0.0f32; low_rank];
+            for j in 0..low_rank {
+                lo[j] = qs.hc_down[t * low_rank + j] / hc as f32;
+            }
+            silu_inplace(&mut lo);
+            let gate = up.matmul(&lo);
+            for s in 0..hc {
+                for e in 0..n_embd {
+                    let gate_v = gate[s * n_embd + e];
+                    let sig = 1.0 / (1.0 + (-gate_v).exp());
+                    mixed[t * n_embd + e] += qs.hc_norm[(t * hc + s) * n_embd + e] * sig;
+                }
+            }
+            for value in mixed[t * n_embd..(t + 1) * n_embd].iter_mut() {
+                *value /= hc as f32;
+            }
+            if let Some(w) = inject_w {
+                let row = &qs.hc_norm[t * hc_dim..(t + 1) * hc_dim];
+                let extra = w.matmul(row);
+                for s in 0..hc {
+                    inject[t * hc + s] += extra[s] / hc as f32;
+                }
+            }
+        }
+    }
+    Ok((mixed, inject))
+}
+
+/// Add the block output to every residual stream, scaled by
+/// 2 * sigmoid(injection).
+fn hc_combine(
+    res: &mut [f32],
+    block_out: &[f32],
+    inject: &[f32],
+    n_tokens: usize,
+    hc: usize,
+    n_embd: usize,
+) {
+    for t in 0..n_tokens {
+        for s in 0..hc {
+            let w = 2.0 / (1.0 + (-inject[t * hc + s]).exp());
+            for e in 0..n_embd {
+                res[(t * hc + s) * n_embd + e] += block_out[t * n_embd + e] * w;
+            }
+        }
+    }
+}

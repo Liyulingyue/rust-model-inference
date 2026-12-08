@@ -1429,6 +1429,13 @@ fn build_backend(
     }
     if options.embedding {
         let source = open_or_exit(&options.model, ComponentRole::Llm);
+        if source
+            .metadata("general.architecture")
+            .and_then(crate::MetaValue::to_string_val)
+            == Some("qwen4exp")
+        {
+            return Err("Qwen4 does not support --embedding".into());
+        }
         return Ok(Arc::new(Backend::Embedding(EmbeddingBackend {
             source: Arc::from(source),
             mmproj_path: options.mmproj.clone(),
@@ -1828,6 +1835,9 @@ fn build_text(options: &CliOptions) -> Result<(TextBackend, Option<WeVisOneExtra
         .and_then(crate::MetaValue::to_string_val)
         .map(str::to_string)
         .unwrap_or_default();
+    if arch == "qwen4exp" && options.kv_format_explicit && options.kv_format != KvFormat::F32 {
+        return Err("Qwen4 supports only --kv-cache f32".into());
+    }
     if crate::models::arktts::is_arktts_arch(&arch) {
         return Err(
             "Audio8 TTS requires --tts with its paired --mmproj; text generation and JEV are unsupported".into(),
@@ -1958,7 +1968,7 @@ fn build_text(options: &CliOptions) -> Result<(TextBackend, Option<WeVisOneExtra
             if options.compute_policy() == crate::compute::ComputePolicy::Vulkan
                 || matches!(
                     arch.as_str(),
-                    crate::models::sensenova_loop::ARCH | "aion_instruct"
+                    crate::models::sensenova_loop::ARCH | "aion_instruct" | "qwen4exp"
                 )
                 || crate::models::inkling2::is_arch(&arch)
                 || dspark_path.is_some()
