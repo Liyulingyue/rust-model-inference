@@ -1,4 +1,4 @@
-# P-JiT 21K (Experimental / partial)
+# P-JiT 21K (float storages verified, quantized storages experimental)
 
 The released Linum-AI model generates still images directly in pixel space. It
 combines a 2.184B-parameter DiT with Qwen3.5-4B raw block 7/15/27 caption features;
@@ -13,8 +13,11 @@ F32 accumulation are recorded separately; BF16 storage does not imply native
 BF16 activation arithmetic. All 18 exports have verified
 [hash/type manifests](../../tools/oracle/pjit/gguf_hashes.json). The weights are
 fetched from the pinned ModelScope revision and checked against their SHA256
-before use; the exports reproduce byte for byte, so the measurements recorded
-for the original exports apply to a fresh one.
+before use; the exports reproduce byte for byte -- the text encoder's `f32`,
+`f16`, `bf16` and `q8_0` exports match the recorded hashes exactly -- so the
+measurements recorded for the original exports apply to a fresh one. Which
+storage runs where is the auto-dispatch's business: a storage the device
+supports runs there, the rest runs on the host.
 
 All 27 storage/backend combinations passed real CLI and HTTP requests, including
 PNG shape and malformed-request checks. Corresponding CLI/HTTP PNG bytes match.
