@@ -4,7 +4,34 @@ import argparse
 from collections import defaultdict
 import json
 from pathlib import Path
+import sys
+
 import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+
+from tools.oracle.shared.q8_0_activation import q8_0_reciprocal_recipe
+
+
+def activation_recipe_mismatch(oracle: Path):
+    """Report a fixture whose activation QDQ does not match this host.
+
+    The reference's block QDQ is platform dependent and the two variants differ
+    by one F32 ULP, so a fixture generated on another host describes a
+    different trajectory: the visits stay bit identical for a while and then
+    diverge on their own. Comparing across hosts is still useful, but it must
+    not be read as a numerical verdict.
+    """
+    provenance = oracle / "precision-reference.json"
+    if not provenance.exists():
+        return None
+    recorded = json.loads(provenance.read_text(encoding="utf-8")).get("activation_recipe")
+    if not recorded:
+        return None
+    local = q8_0_reciprocal_recipe()
+    if recorded.get("reciprocal") == local["reciprocal"]:
+        return None
+    return {"fixture": recorded, "host": local}
 
 
 def metrics(actual, expected, *, lossy=False):
@@ -38,6 +65,9 @@ def compare(oracle, native, *, lossy=False):
     fixtures = json.loads((oracle / "fixtures.json").read_text(encoding="utf-8"))
     results = json.loads((native / "results.json").read_text(encoding="utf-8"))
     summary = {"tokenizer_exact": True, "generated_exact": True, "checks": []}
+    mismatch = activation_recipe_mismatch(oracle)
+    if mismatch:
+        summary["activation_recipe_mismatch"] = mismatch
     for case, fixture in enumerate(fixtures):
         records = [
             json.loads(line)
@@ -145,6 +175,7 @@ if __name__ == "__main__":
                 "failed": len(failed),
                 "first_failure": next(iter(failed), None),
                 "worst": max(summary["checks"], key=lambda r: r["relative_rmse"]),
+                "activation_recipe_mismatch": summary.get("activation_recipe_mismatch"),
             },
             indent=2,
         )
