@@ -84,15 +84,30 @@ oracle。逐位对齐必须显式关掉这组 ISA 开关。实测（同一 commi
   `…_matches_pinned_scalar_oracle_bit_for_bit`（均 `#[ignore]`，`f32::from_bits` 原始位
   比较）若其 `RMI_LLAMA_ORACLE` 二进制是在补开关之前构建的，结论需重跑；MiniCPM5
   `dump_tokens_oracle` 与 Falcon-H1 的「遵循共享脚本标志」构建同理。
-- 这 10 个脚本现在都带上了完整的 ISA 开关（2026-12-08 补齐）：`mellum` / `qwen35` /
-  `qwen_drive` / `gemma4`（两个）/ `ernie_image` / `nanbeige` / `longcat` /
-  `jina_bert_v2` / `qwen_image_2_1`。原先只有 `qwen35` 是合规的，其余 9 个只带
+- **仓库里编 llama.cpp 的 oracle 构建脚本有 ~26 个**（不是 10 个），按「ISA 开关从哪来」
+  分四类（2026-12-08 全树复查）：
+  1. **委托 `qwen35/build_qwen35_oracle.sh`**：`ernie_image` / `gemma4`（两个）/
+     `holo4-27b` / `jina_bert_v2` / `longcat` / `mellum` / `nanbeige` / `qwen_drive` /
+     `qwen_image_2_1` / `sage_a15`。**委托关系是关键**：`qwen35` 的脚本把 build 目录
+     留在 `$work/build`，后续脚本复用同一个目录 ⇒ `-DGGML_AVX2=OFF` 这些留在
+     `CMakeCache.txt` 里跟着走。
+  2. **共享脚本** `shared/build_llama_oracle.sh`：自带全套。
+  3. **自带 `RMI_ORACLE_SCALAR` 开关**：`holo4` / `intern_decision` / `physbrain` /
+     `pr169` / `zdt`。原先只有 `-U__ARM_NEON`（在 ARM 上够用，在 x86 上不够），
+     2026-12-08 补上了整组 x86 ISA 开关 + `-U__SSE2__` + 按 `$CC` 选的自动向量化
+     开关 ⇒ x86 上的「标量」现在是真的标量（实测：默认模式的二进制里有 19 415 处
+     ymm、1 135 处 FMA，标量模式全是 0）。
+  4. **故意按主机 ISA 构建**：`iq_types`（比的就是同 ISA 的 kernel），不改。
+- **每个脚本里现在都写了为什么**，别再删。原先只有 `qwen35` 合规，其余只带
   `GGML_NATIVE=OFF`——在 x86 上那意味着 `INS_ENB=ON`，`GGML_SSE42/AVX/AVX2/FMA/
-  F16C` 默认 ON，编出来的是 SIMD oracle。**每个脚本里现在都写了为什么**，别再删。
+  F16C` 默认 ON，编出来的是 SIMD oracle。
 - **x86 上还要 `-U__SSE2__`**：SSE2 是 x86-64 的基线，关不掉，于是
   `ggml_vec_cvar_f32` 的 SSE2 路径在 f32 里做向量归约（LayerNorm 的方差），而标量
   回退（ARM 上 `-U__ARM_NEON` 走的就是它）在 f64 里顺序归约 —— 两边差 1 ULP。
-  `jina_bert_v2` 与 `longcat` 已加；其余脚本在 x86 上重建 oracle 时同样需要。
+  `jina_bert_v2`、`longcat` 与上面第 3 类的 5 个已加。
+  **注意**：`-U__SSE2__` 会让 **vendored miniaudio 编不过**（`MA_DR_MP3_ONLY_SIMD used,
+  but SSE/NEON not enabled` —— miniaudio 按架构而不是按宏决定 MP3 的 SIMD 路径），
+  所以要编 mtmd 工具的脚本只能编 text path 的目标。
 - **各脚本记录的结论仍是主机相关的**：位级结论（mellum / qwen35 / ernie_image /
   longcat / jina_bert_v2 / qwen_image_2_1）里，mellum / qwen_drive / longcat /
   jina_bert_v2 / ernie_image 是在 ARM 上取得的（那里 `-U__ARM_NEON` 让 oracle 真的是
