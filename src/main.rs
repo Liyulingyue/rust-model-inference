@@ -867,7 +867,7 @@ fn main() {
         .and_then(MetaValue::to_string_val)
         .unwrap_or_default();
     if arch == "qwen4exp" {
-        if options.kv_format_explicit && options.kv_format != KvFormat::F32 {
+        if options.kv_format_explicit && options.kv_format != app::KvFormat::F32 {
             app::run_or_exit(Err("Qwen4 supports only --kv-cache f32".into()));
             return;
         }

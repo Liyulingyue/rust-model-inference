@@ -51,27 +51,31 @@ pub(crate) fn forward_qwen35moe_token(
     let n_embd = input.len();
     let mut logits = vec![0.0f32; moe.n_expert];
     let mut shared_gate = [0.0f32];
-    let shared_gate_weight =
-        crate::ops::kernel::Weight::from_quantized(crate::ops::kernel::QuantizedTensor::F32 {
-            data: moe.gate_inp_shexp.clone().unwrap_or_default(),
-            n_in: n_embd,
-            n_out: 1,
-        });
     prepared.prepare(
         input,
         1,
         n_embd,
-        moe.gate_inp.needs_q8_0_activation() || shared_gate_weight.needs_q8_0_activation(),
-        moe.gate_inp.uses_q8_k() || shared_gate_weight.uses_q8_k(),
+        moe.gate_inp.needs_q8_0_activation(),
+        moe.gate_inp.uses_q8_k(),
     )?;
-    prepared.matmul_group(
-        input,
-        [
-            (&moe.gate_inp, &mut logits[..]),
-            (&shared_gate_weight, &mut shared_gate[..]),
-        ],
-        pool,
-    )?;
+    if let Some(gate) = &moe.gate_inp_shexp {
+        let shared_gate_weight =
+            crate::ops::kernel::Weight::from_quantized(crate::ops::kernel::QuantizedTensor::F32 {
+                data: gate.clone(),
+                n_in: n_embd,
+                n_out: 1,
+            });
+        prepared.matmul_group(
+            input,
+            [
+                (&moe.gate_inp, &mut logits[..]),
+                (&shared_gate_weight, &mut shared_gate[..]),
+            ],
+            pool,
+        )?;
+    } else {
+        prepared.matmul(&moe.gate_inp, input, &mut logits, pool)?;
+    }
     let (chosen, scaled) = route_experts(&logits, cfg.n_expert_used, weights_scale, layer, step)?;
 
     // Rust-only, no oracle counterpart: the block input both expert paths read.

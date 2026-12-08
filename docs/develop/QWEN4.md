@@ -31,7 +31,7 @@
 - `src/models/qwen35/trunk/scratch.rs`：`Qwen4Scratch`（HC 流、PLE key/value/conv
   历史）。
 - `src/models/qwen35/trunk/session.rs`：`set_forward_tokens` 把 token id 交给
-  PLE 哈希；多模态路径在 prefill/decode 前显式设置。
+  PLE 哈希；token 历史与卷积状态保存在会话 scratch，chunk 失败时回滚，清空会话时一起清空。
 - `src/models/hybrid.rs`：`HybridTextModel::Qwen4` 变体。
 - `src/core/loader.rs`：split GGUF（`*-00001-of-000NN`）合并加载。
 - `src/core/tokenizer/mod.rs`：`qwen4` pre-tokenizer + `ignore_merges`。
@@ -71,8 +71,8 @@ logits = output_weight @ hidden
   greedy token 序列（固定 prompt/量化/后端）。
 - **有损项**：FP8 反量化、Q4/IQ4 量化、RMSNorm、softmax、RoPE、GDN scan、MoE
   top-k 边界。按 greedy token 与 top-k logits 排序验收，不要求逐位一致。
-- 本机实测：英文 `Hello` 与中文自介两个 prompt 的 32 个 greedy token 与
-  llama.cpp `230c2d5d6`（CPU）完全一致；tokenizer 18 IDs 完全一致。
+- 本机实测：英文 `Hello` 10 个（含结束 token）、中文自介 32 个 greedy ID 与
+  llama.cpp `230c2d5d6` 一致。中心化 top-10 交集分数 RMSE 1.415 / 1.057；非全词表对齐。
 
 ## 覆盖矩阵
 
@@ -80,8 +80,8 @@ logits = output_weight @ hidden
 | --- | --- | --- | --- | --- | --- | --- |
 | 文本 | UD-Q4_K_S（真实） | F32 激活/KV | CPU | 通过 | 通过 | 32-token greedy 与 llama.cpp 一致；HTTP usage 18/32 |
 | 文本 | F32/F16/BF16/Q8_0/Q4_0/Q4_1/Q4_K/Q5_K/Q6_K | — | — | 转换器合成夹具 | — | 未用真实 FP8 源跑完整转换 |
-| 图像 | UD-Q4_K_S + mmproj-F16 | F32 | CPU | 通过（768×768，576 token） | 未单独跑 | 回答 red/blue；未做图像 logits 对拍 |
-| JEV 文本 | UD-Q4_K_S | F32 | CPU | 通过（A 0.9938） | 待复跑 | CLI 单题；分组未跑 |
+| 图像 | UD-Q4_K_S + mmproj-F16 | F32 | CPU | 通过（768×768，576 token） | 通过（256×256） | 两端回答 red/blue；未做图像 logits 对拍 |
+| JEV 文本 | UD-Q4_K_S | F32 | CPU | 通过（A 0.9938） | 通过（A 0.9937559） | 单题；分组未跑 |
 | QSA 长上下文 | — | — | — | 未实现（>2048 拒绝） | 未实现 | 明确报错 |
 | MTP | — | — | — | 未实现 | 未实现 | 不加载 blk.40 |
 | Vulkan | — | — | — | 未实现 | 未实现 | Auto 回退 CPU；严格 Vulkan 报错 |
@@ -91,6 +91,6 @@ logits = output_weight @ hidden
 1. QSA 长上下文（分块 pool/top-k）未实现，当前只支持 ≤2048 token。
 2. MTP 块未加载/未接投机解码。
 3. Vulkan 路径未实现。
-4. FP8 源未下载；本仓库转换器的真实权重端到端未跑。
+4. 官方 FP8 分片头、张量清单和 tokenizer 已校验，真实 FP8 全量转换和各档整模回归未跑。
 5. 图像数值未与 llama.cpp 对拍。
 6. 分组 JEV 已接代码，未跑真实请求。

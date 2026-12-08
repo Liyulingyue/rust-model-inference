@@ -12,7 +12,7 @@ models/Qwen4-35B-A3B-GGUF/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf 
 models/Qwen4-35B-A3B-GGUF/mmproj-F16.gguf                                            899,283,200 B
 ```
 
-SHA256 见 `sha256.txt`（生成后补入）。
+SHA256 见 [sha256.txt](sha256.txt)。
 
 ## Tokenizer
 
@@ -35,7 +35,7 @@ Prompt 文本（含 ChatML 与空 thinking 块）：
 
 | prompt | Rust | llama.cpp | 结果 |
 | --- | --- | --- | --- |
-| `Hello` | `Hello! How can I help you today?` | 同左 | 16/16 token 一致 |
+| `Hello` | `Hello! How can I help you today?` | 同左 | 10/10 token 一致（含结束 ID 248046；上限 16） |
 | `你好，请介绍一下你自己。` | `你好！我是千问，由阿里巴巴集团自主研发的大语言模型。\n\n我可以帮你做很多事情，比如：\n\n- **回答问题**：从日常知识到` | 同左 | 32/32 token 一致 |
 
 命令：
@@ -56,25 +56,37 @@ curl -s -X POST http://127.0.0.1:18080/completion -H 'Content-Type: application/
   红底蓝方块，576 vision tokens），输出
   `The image contains two colors: red and blue.`；vision 编码 25.8 s，prefill 92.1 s，
   decode 3.7 tok/s（16 线程）。
-- HTTP：`POST /v1/chat/completions`（model id 为文件名 stem），
-  `usage={prompt_tokens:18, completion_tokens:32}`，内容与 CLI 32-token 输出完全一致。
+- HTTP 文本：`POST /v1/chat/completions`（model ID 为首片文件名 stem），
+  `usage={prompt_tokens:18, completion_tokens:32}`，内容与 CLI 中文 32-token 输出一致。
+- HTTP 图像：同一张 256×256 红底蓝方块，Rust 回答 “The image contains two colors: red and blue.”，
+  llama.cpp 回答 “red, blue”。这是语义冒烟测试；服务端模板不同，不做 token 或耗时对比。
+  生成预算超限的文本和图像请求，无论 stream 开关均在生成前返回 400。
 - JEV 文本：`--jev --jev-context '今天天气很好，适合出门。' --jev-question '天气如何？'
-  --jev-option '好' --jev-option '坏'` → choice A，A=0.9938 / B=0.0062。
+  --jev-option '好' --jev-option '坏'` → choice A，A=0.9938 / B=0.0062；HTTP `/v1/jev/score`
+  同样选 A（0.9937559）；`/v1/jev/image` 选 red and blue（0.9997543）。
 - 分组 JEV：代码已接入，未跑真实请求。
 - `--compute auto`：无 Vulkan 构建时回退 CPU；严格 `--compute vulkan` 由
   `HybridSession` 报“不支持完整设备路径”。
 
 ## 数值边界
 
-- greedy token 序列按“结果正确”验收；FP8/Q4 反量化、RMSNorm、softmax、RoPE、
-  GDN scan、MoE top-k 不做逐位对齐。
-- llama.cpp server 的 `n_probs` 与 Rust 原始 logits 尺度不同（server 返回的是
-  采样后 logprob），只用于 top-k 排序对照：Hello 的 top-5 token 排序一致
-  （9419, 12675, 18103, 760, 40），第 6 名起受量化/采样视图影响。
-- 图像路径未与 llama.cpp 做 logits 对拍。
+双方同一 GGUF，Rust F32 KV，llama.cpp 默认 KV。分数减去各自 top-1 再对齐，
+消除 log-softmax 的加性常数；只统计双方 top-10 都出现的条目。不是全词表 logits 数值对齐。
+
+| 样本 | 相交分数数目 | 中心化分数 RMSE | 最大绝对误差 | 平均 top-5 交集 |
+| --- | ---: | ---: | ---: | ---: |
+| 英文 | 88 | 1.415 | 3.782 | 4.30 / 5 |
+| 中文 | 275 | 1.057 | 4.481 | 4.34 / 5 |
+
+短提示冒烟门槛是 RMSE ≤ 1.6、平均 top-5 交集 ≥ 4、greedy ID 一致。排序与分数有差异，
+不要求逐位相同。图像只比了答案含义，未对拍图像 logits。
+
+同机单次中文实测：Rust prefill 5.57 s、decode 3.70 token/s，llama.cpp prefill 0.98 s、
+decode 4.03 token/s。Rust 预填充较慢；当前 HC 投影仍有逐行工作，但这些总计时没有分解
+各算子耗时，不能把差距全部归因到 HC。不是稳态性能基准。
 
 ## 未验证
 
 - 本仓库转换器输出的 F32/F16/BF16/Q8_0/Q4_0/Q4_1/Q4_K/Q5_K/Q6_K 真实权重
-  （FP8 源 60 GB 未下载；只跑了合成夹具）。
-- 分组 JEV、HTTP 图像、Vulkan、MTP、>2048 token QSA。
+  （已检查官方 33 片 64,361 条张量声明和 tokenizer，并运行合成输出；未跑完整权重转换）。
+- 分组 JEV、独立 Vulkan 后端、MTP、>2048 token QSA。

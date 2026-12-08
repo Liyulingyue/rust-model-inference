@@ -42,7 +42,7 @@ split GGUF 直接传第一个分片（`*-00001-of-000NN.gguf`），加载器会�
 
 | 项 | 状态 |
 | --- | --- |
-| 权重格式 | 真实权重验证：unsloth `UD-Q4_K_S`（含 IQ4_NL/IQ4_XS/BF16/Q6_K 混合）；转换器实现 F32/F16/BF16/Q8_0/Q4_0/Q4_1/Q4_K/Q5_K/Q6_K，完整 FP8 源未下载 |
+| 权重格式 | 真实权重验证：unsloth `UD-Q4_K_S`（含 IQ4_NL/IQ4_XS/BF16/Q6_K 混合）；转换器实现 F32/F16/BF16/Q8_0/Q4_0/Q4_1/Q4_K/Q5_K/Q6_K，官方 FP8 全量转换未验证 |
 | 计算 | CPU（F32 激活/KV；MoE 默认参考算术，SIMD 需 `RMI_QWEN35_MOE_SIMD=1`） |
 | 入口 | CLI 文本 / 图像、HTTP `/v1/chat/completions`、JEV 单题与分组 |
 | QSA 上下文 | ≤ `indexer.top_k`（2048）token 时退化为精确 dense causal；更长的上下文当前**明确报错**，未实现分块/长上下文 QSA |
@@ -59,7 +59,7 @@ split GGUF 直接传第一个分片（`*-00001-of-000NN.gguf`），加载器会�
   Q8_0/BF16 等档位未在真实权重上跑。
 - 图像路径已跑通（768×768、576 vision token、红蓝两色回答正确），但未与
   llama.cpp 做图像 logits 数值对拍。
-- PLE 表约 20.5B 行，Q4_K_S 里是 IQ4_NL；加载时按需 gather，不展开。
+- PLE 表为约 1.6 亿行 × 128，Q4_K_S 里是 IQ4_NL；按需读取行，不整体展开。
 
 ## 证据
 

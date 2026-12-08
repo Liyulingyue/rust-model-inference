@@ -43,7 +43,6 @@ impl<'a> HybridTrunk<'a> {
             .ok_or("Qwen4 forward called without qwen4 parameters")?;
         let n_embd = cfg.n_embd;
         let hc = q4.hc;
-        let hc_dim = hc * n_embd;
         let eps = cfg.norm_eps;
         let base = base_position.unwrap_or(0);
         if mrope_positions.len() != n_tokens {

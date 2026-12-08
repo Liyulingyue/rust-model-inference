@@ -1301,6 +1301,7 @@ fn tiny_dense_layered_model(n_layer: usize) -> Qwen35Model<'static> {
         key_length: n_embd,
         value_length: n_embd,
         moe: None,
+        qwen4: None,
     };
     let layers = (0..n_layer)
         .map(|index| {
@@ -1309,6 +1310,7 @@ fn tiny_dense_layered_model(n_layer: usize) -> Qwen35Model<'static> {
             Qwen35LayerWeights {
                 attn_norm: vec![1.0; n_embd],
                 attn_post_norm: vec![1.0; n_embd],
+                qwen4: None,
                 wq: Some(mk_weight(2 * n_embd)),
                 wk: Some(mk_weight(n_embd)),
                 wv: Some(mk_weight(n_embd)),
@@ -1339,6 +1341,7 @@ fn tiny_dense_layered_model(n_layer: usize) -> Qwen35Model<'static> {
         output_weight: f32_test_weight(vec![1.0; n_embd * vocab_size], n_embd, vocab_size),
         layers,
         mtp: None,
+        qwen4: None,
         #[cfg(feature = "vulkan")]
         gpu: None,
         cls_score: None,

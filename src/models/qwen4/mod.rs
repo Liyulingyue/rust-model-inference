@@ -10,7 +10,7 @@
 pub mod forward;
 
 use crate::core::tensor::TensorSource;
-use crate::models::qwen35::trunk::session::{HybridSession, HybridTrunkModel};
+use crate::models::qwen35::trunk::session::HybridSession;
 use crate::models::qwen35::trunk::weights::HybridTrunk;
 use crate::models::qwen35::trunk::Qwen35Config;
 
