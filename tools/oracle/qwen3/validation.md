@@ -97,11 +97,15 @@ F32 KV.
 | Q4_0 | layer 0 `attn_proj`, row 0 element 1 (`0x3fcf130e` vs `0x3fcf130d`) | 11397 / 13312 | 1.9e-07 (one row at 3.6e-04) |
 | Q4_K_M | layer 0 `attn_proj`, row 1 element 0 (`0xbf64b491` vs `0xbf64b495`) | 10108 / 13312 | 5.6e-07 |
 
-Layer 0's `attn_norm` and `ffn_out` are bit-identical, so the difference is born
-inside layer 0's **attention** path and not in its FFN. The later layers only
-carry it: with layers 0-2 traced, layer 1's `attn_norm` reaches 2e-07 and layer
-2's `ffn_out` 1.7e-02 relative L2, because a difference accumulates as it passes
-through 28 layers.
+Layer 0's `attn_norm` is bit-identical in both models -- the walk is in order, so
+reaching `attn_proj` already means `attn_norm` matched -- and in the Q4_0 run
+that also traced layers 0-2, layer 0's `ffn_out` was bit-identical too, which is
+what puts the difference inside layer 0's **attention** path rather than its FFN.
+The later layers only carry it: in that same run layer 1's `attn_norm` reaches
+2e-07 and layer 2's `ffn_out` 1.7e-02 relative L2, because a difference
+accumulates as it passes through 28 layers. The test stops at the first
+divergence, so `ffn_out` is not re-checked on every run; the propagation numbers
+come from one retained trace (Q4_0, prompt `a`, 13 rows).
 
 Two magnitudes show up, and neither is a defect:
 

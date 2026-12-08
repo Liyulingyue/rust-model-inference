@@ -2157,12 +2157,15 @@ inference_parity --no-run`），否则它的形状（fixture 齐不齐、命令�
   （`kqv_out` 布局不同），「分歧在注意力还是在 FFN」只能靠排除法；补上之后一次就能指认。
 
 **实测结论（Q4_0 / Q4_K_M，标量引擎 vs 标量 oracle，13–19 个 prompt 行）**：第一个分叉点
-**都在 layer 0 的 `attn_proj`**，而 layer 0 的 `attn_norm` 与 `ffn_out` 逐位相同 ⇒ 分歧
-诞生在 layer 0 的**注意力**路径里，不在 FFN；后面的层只是把它带下去（layer 1 `attn_norm`
-2e-07、layer 2 `ffn_out` 1.7e-02 相对 L2）。量级有两种，**都不是缺陷**：末位差异（`wo`
-那个量化 matmul 的累加顺序不同，约 2e-07 相对），以及**一次激活量化边界翻转**（注意力输出
-的末位差异把某个值推过 Q8_0 的一个台阶，整行跟着偏，单行 3.6e-04）。三方 token 级对照
-不受影响（24 个 token 一个没翻）。完整数字见 `tools/oracle/qwen3/validation.md`。
+**都在 layer 0 的 `attn_proj`**；按遍历顺序（`attn_norm` → `attn_proj` → `ffn_out`）这已经
+说明 layer 0 的 `attn_norm` 逐位相同，而在把 layer 0–2 都 dump 出来的那次 Q4_0 运行里，
+layer 0 的 `ffn_out` 也逐位相同 ⇒ 分歧诞生在 layer 0 的**注意力**路径里，不在 FFN；后面的层
+只是把它带下去（layer 1 `attn_norm` 2e-07、layer 2 `ffn_out` 1.7e-02 相对 L2）。测试**停在
+第一个分叉点**，所以 `ffn_out` 不会每次都复检 —— 传播那几个数字来自一份保留的 trace（Q4_0、
+prompt `a`、13 行）。量级有两种，**都不是缺陷**：末位差异（`wo` 那个量化 matmul 的累加顺序
+不同，约 2e-07 相对），以及**一次激活量化边界翻转**（注意力输出的末位差异把某个值推过 Q8_0
+的一个台阶，整行跟着偏，单行 3.6e-04）。三方 token 级对照不受影响（24 个 token 一个没翻）。
+完整数字见 `tools/oracle/qwen3/validation.md`。
 
 **所以测试的断言不是「逐位相同」**：比较**仍然逐位**（不逐位就找不到第一个分叉点），但
 **停在第一个分叉点**，只断言它的量级 ≤ `1e-2` 相对 L2 —— 粗到能放过末位差异与一次量化
