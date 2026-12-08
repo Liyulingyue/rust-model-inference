@@ -52,6 +52,31 @@ python3 tools/oracle/qwen4/compare_text.py /path/to/first-shard.gguf
 加 `--artifacts <new-dir>` 保留调试文件。HTTP 使用同一环境开关与 `--compute auto`；
 只有日志中 `scope=qwen4.output backend=Vulkan` 代表投影被设备计算，并不代表主干运行在 GPU。
 
+## Qwen4 MTP 对照设置
+
+Rust：`--mtp-draft 3 --compute cpu --kv-cache f32 --prefill-batch-size 32 --temp 0 --max-tokens 10`；
+同一提示再去掉 `--mtp-draft` 作为 Rust 对照。`parity-trace` 构建可在 `RMI_PARITY_FILTER`
+选择 `qwen35.greedy_token_ids`、`qwen4.mtp_logits`、`qwen4.mtp_verify_logits`、
+`qwen4.mtp_eh_proj` 或 `qwen4.mtp_h_nextn`，用不同 `RMI_PARITY_TRACE` 文件保留数据。
+
+固定 llama.cpp 服务在同一 GGUF 上运行：
+
+```bash
+LLAMA_TRACE=1 /tmp/llama-qwen4/build/bin/llama-server \
+  -m "$MODEL" -c 64 -ngl 0 -np 1 -t 6 -tb 6 -b 32 -ub 32 -fit off --no-warmup \
+  --flash-attn off -ctk f32 -ctv f32 --reasoning off -lv 4 \
+  --spec-type draft-mtp --spec-draft-n-max 3 --spec-draft-n-min 1 \
+  --spec-draft-p-min 0 --spec-draft-sampling greedy -ctkd f32 -ctvd f32 \
+  --host 127.0.0.1 --port 18143
+```
+
+UD Q4 启用默认 repack，官方 Q8_0 另加 `--no-repack`。使用 `/completion` 发送包含明确
+ChatML（或词表 ID 数组）、`n_predict=10`、`temperature=0`、`top_k=1`、`top_p=1`、
+`min_p=0`、`cache_prompt=false` 与 `return_tokens=true` 的请求。再使用 `--spec-type none`
+重启验证 baseline。同为 ChatML 的预填充不一定具有相同分块，尤其不能把 llama.cpp CLI 模板
+文本和 raw `/completion` 直接作精确 ID 对照。`LLAMA_TRACE=1 -lv 4` 能观察实际接受/拒绝轮次；
+不能用合成接受率参数替代真实对照。
+
 ## QSA 阈值夹具
 
 为了快速验证确实走稀疏选择，可用同一套 Q4 分片的可写 COW 副本（绝不能改原始权重），

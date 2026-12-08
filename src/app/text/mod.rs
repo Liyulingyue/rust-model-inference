@@ -73,6 +73,7 @@ mod tests {
             output_weight,
             layers: Vec::new(),
             mtp: None,
+            qwen4_mtp: None,
             qwen4: None,
             cls_score: None,
             cls_score_bias: Vec::new(),

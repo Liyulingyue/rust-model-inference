@@ -21,6 +21,36 @@ pub(crate) struct QsaWeights<'a> {
     keep: usize,
 }
 
+impl QsaWeights<'static> {
+    #[cfg(test)]
+    pub(crate) fn two_row_test_fixture() -> Self {
+        use crate::ops::kernel::QuantizedTensor;
+        let weight = |data| {
+            Weight::from_quantized(QuantizedTensor::F32 {
+                data,
+                n_in: 4,
+                n_out: 4,
+            })
+        };
+        let key = (0..16)
+            .map(|i| if i % 5 == 0 { 0.5 } else { 0.04 })
+            .collect();
+        let query = (0..16)
+            .map(|i| if i % 5 == 0 { 0.3 } else { -0.02 })
+            .collect();
+        Self {
+            key: weight(key),
+            query: weight(query),
+            query_norm: vec![1.0; 4],
+            key_norm: vec![1.0; 4],
+            heads: 1,
+            dim: 4,
+            group: 2,
+            keep: 1,
+        }
+    }
+}
+
 impl<'a> QsaWeights<'a> {
     pub(crate) fn load<S: TensorSource + ?Sized>(
         source: &'a S,

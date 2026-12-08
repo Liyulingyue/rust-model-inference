@@ -72,135 +72,22 @@ impl<'a> HybridTrunk<'a> {
         }
 
         for il in 0..cfg.n_layer_impl() {
-            let layer = &self.layers[il];
-            let ql = layer
-                .qwen4
-                .as_ref()
-                .ok_or_else(|| format!("Qwen4 layer {il} has no qwen4 weights"))?;
-
             if q4.ple_layer == Some(il) {
                 self.forward_qwen4_ple(il, n_tokens, base, scratch, pool)?;
             }
-
-            let (mixed, inject) = {
-                hc_mix(
-                    scratch,
-                    q4,
-                    n_embd,
-                    &ql.hc_attn_norm,
-                    &ql.hc_attn_down,
-                    Some(&ql.hc_attn_inject),
-                    &ql.hc_attn_up,
-                    n_tokens,
-                    eps,
-                    pool,
-                )?
-            };
-            let input = &mixed;
-            let attn_out = if cfg.is_recurrent[il] {
-                self.forward_recurrent_layer(
-                    il,
-                    il,
-                    crate::models::qwen35::trunk::forward::RecurrentInput::Project(input),
-                    n_tokens,
-                    scratch,
-                    pool,
-                    false,
-                    false,
-                    // This checkpoint's GDN graph uses RMSNorm(eps / width)
-                    // followed by 1/sqrt(width), not the epsilon-floor L2
-                    // normalization of the older Qwen3.5 runtime here.
-                    Some(crate::models::qwen35::trunk::util::l2_norm_legacy),
-                    #[cfg(feature = "parity-trace")]
-                    false,
-                )?
-            } else {
-                let selected = if let Some(qsa) = &ql.qsa {
-                    let cache = &mut scratch.qwen4.as_mut().unwrap().qsa[il];
-                    Some(qsa.select(
-                        cache,
-                        &mut scratch.prepared,
-                        input,
-                        base,
-                        mrope_positions,
-                        cfg,
-                        pool,
-                    )?)
-                } else {
-                    None
-                };
-                self.forward_dense_attn_layer_with(
-                    layer,
-                    il,
-                    il,
-                    cfg.n_layer_impl(),
-                    input,
-                    n_tokens,
-                    kv_cache,
-                    scratch,
-                    pool,
-                    mrope_positions,
-                    base_position,
-                    self.interleaved_mrope,
-                    None,
-                    selected.as_deref(),
-                    #[cfg(feature = "parity-trace")]
-                    false,
-                )
-            };
-
-            {
-                let qs = scratch.qwen4.as_mut().unwrap();
-                hc_combine(&mut qs.hc_res, &attn_out, &inject, n_tokens, hc, n_embd);
-            }
-
-            let (mixed, inject) = {
-                hc_mix(
-                    scratch,
-                    q4,
-                    n_embd,
-                    &ql.hc_ffn_norm,
-                    &ql.hc_ffn_down,
-                    Some(&ql.hc_ffn_inject),
-                    &ql.hc_ffn_up,
-                    n_tokens,
-                    eps,
-                    pool,
-                )?
-            };
-            let moe = layer
-                .moe
-                .as_ref()
-                .ok_or_else(|| format!("Qwen4 layer {il} has no routed experts"))?;
-            let moe_cfg = cfg
-                .moe
-                .as_ref()
-                .ok_or("Qwen4 requires qwen35moe expert parameters")?;
-            for token in 0..n_tokens {
-                let offset = token * n_embd;
-                forward_qwen35moe_token(
-                    moe,
-                    moe_cfg,
-                    moe_cfg.weights_scale,
-                    &mixed[offset..offset + n_embd],
-                    &mut scratch.buf[offset..offset + n_embd],
-                    &mut scratch.prepared,
-                    pool,
-                    il,
-                    base + token,
-                )?;
-            }
-            {
-                let qs = scratch.qwen4.as_mut().unwrap();
-                hc_combine(
-                    &mut qs.hc_res,
-                    &scratch.buf[..n_tokens * n_embd],
-                    &inject,
-                    n_tokens,
-                    hc,
-                    n_embd,
-                );
-            }
+            self.forward_qwen4_block(
+                &self.layers[il],
+                il,
+                il,
+                cfg.n_layer_impl(),
+                cfg.is_recurrent[il],
+                base,
+                kv_cache,
+                scratch,
+                pool,
+                mrope_positions,
+                true,
+            )?;
         }
 
         // Final hyper-connection mixer acts as the output norm.
@@ -259,6 +146,294 @@ impl<'a> HybridTrunk<'a> {
         #[cfg(feature = "parity-trace")]
         trace_head_logits(end - 1, &result);
         Ok(result)
+    }
+
+    /// Apply one HC attention/FFN block to the current residual streams.
+    /// The draft block supplies separate weights and cache slot zero.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_qwen4_block(
+        &self,
+        layer: &crate::models::qwen35::trunk::weights::Qwen35LayerWeights<'a>,
+        il: usize,
+        cache_slot: usize,
+        cache_layers: usize,
+        recurrent: bool,
+        base: usize,
+        kv_cache: &mut KvCache,
+        scratch: &mut Qwen35Scratchpad,
+        pool: &ComputePool,
+        mrope_positions: &[[usize; 4]],
+        need_branch_output: bool,
+    ) -> Result<(), String> {
+        let cfg = &self.config;
+        let q4 = cfg.qwen4.as_ref().ok_or("missing Qwen4 config")?;
+        let n_embd = cfg.n_embd;
+        let hc = q4.hc;
+        let eps = cfg.norm_eps;
+        let n_tokens = mrope_positions.len();
+        let ql = layer
+            .qwen4
+            .as_ref()
+            .ok_or_else(|| format!("Qwen4 layer {il} has no HC weights"))?;
+        let (mixed, inject) = {
+            hc_mix(
+                scratch,
+                q4,
+                n_embd,
+                &ql.hc_attn_norm,
+                &ql.hc_attn_down,
+                Some(&ql.hc_attn_inject),
+                &ql.hc_attn_up,
+                n_tokens,
+                eps,
+                pool,
+            )?
+        };
+        let input = &mixed;
+        let attn_out = if recurrent {
+            self.forward_recurrent_layer(
+                il,
+                cache_slot,
+                crate::models::qwen35::trunk::forward::RecurrentInput::Project(input),
+                n_tokens,
+                scratch,
+                pool,
+                false,
+                false,
+                // This checkpoint's GDN graph uses RMSNorm(eps / width)
+                // followed by 1/sqrt(width), not the epsilon-floor L2
+                // normalization of the older Qwen3.5 runtime here.
+                Some(crate::models::qwen35::trunk::util::l2_norm_legacy),
+                #[cfg(feature = "parity-trace")]
+                false,
+            )?
+        } else {
+            let selected = if let Some(qsa) = &ql.qsa {
+                let cache = &mut scratch.qwen4.as_mut().unwrap().qsa[cache_slot];
+                Some(qsa.select(
+                    cache,
+                    &mut scratch.prepared,
+                    input,
+                    base,
+                    mrope_positions,
+                    cfg,
+                    pool,
+                )?)
+            } else {
+                None
+            };
+            self.forward_dense_attn_layer_with(
+                layer,
+                il,
+                cache_slot,
+                cache_layers,
+                input,
+                n_tokens,
+                kv_cache,
+                scratch,
+                pool,
+                mrope_positions,
+                Some(base),
+                self.interleaved_mrope,
+                None,
+                selected.as_deref(),
+                #[cfg(feature = "parity-trace")]
+                false,
+            )
+        };
+
+        {
+            let qs = scratch.qwen4.as_mut().unwrap();
+            hc_combine(&mut qs.hc_res, &attn_out, &inject, n_tokens, hc, n_embd);
+        }
+
+        if !need_branch_output {
+            // Only original KV/indexer rows are visible to later draft rows.
+            return Ok(());
+        }
+
+        let (mixed, inject) = {
+            hc_mix(
+                scratch,
+                q4,
+                n_embd,
+                &ql.hc_ffn_norm,
+                &ql.hc_ffn_down,
+                Some(&ql.hc_ffn_inject),
+                &ql.hc_ffn_up,
+                n_tokens,
+                eps,
+                pool,
+            )?
+        };
+        let moe = layer
+            .moe
+            .as_ref()
+            .ok_or_else(|| format!("Qwen4 layer {il} has no routed experts"))?;
+        let moe_cfg = cfg
+            .moe
+            .as_ref()
+            .ok_or("Qwen4 requires qwen35moe expert parameters")?;
+        for token in 0..n_tokens {
+            let offset = token * n_embd;
+            forward_qwen35moe_token(
+                moe,
+                moe_cfg,
+                moe_cfg.weights_scale,
+                &mixed[offset..offset + n_embd],
+                &mut scratch.buf[offset..offset + n_embd],
+                &mut scratch.prepared,
+                pool,
+                il,
+                base + token,
+            )?;
+        }
+        {
+            let qs = scratch.qwen4.as_mut().unwrap();
+            hc_combine(
+                &mut qs.hc_res,
+                &scratch.buf[..n_tokens * n_embd],
+                &inject,
+                n_tokens,
+                hc,
+                n_embd,
+            );
+        }
+        Ok(())
+    }
+
+    /// The appended MTP block takes the previous row's pre-mixer residual
+    /// streams, and embeds the token at this row. Its KV and QSA state belong
+    /// to the draft, never the trunk. Cache-only catch-up skips MoE and logits.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_qwen4_mtp(
+        &self,
+        token: u32,
+        hidden: &[f32],
+        position: usize,
+        kv_cache: &mut KvCache,
+        scratch: &mut Qwen35Scratchpad,
+        pool: &ComputePool,
+        output: bool,
+    ) -> Result<Option<crate::models::qwen35::trunk::mtp::MtpDraft>, String> {
+        let _cpu = crate::compute::ComputePolicy::Cpu.cpu_scope();
+        let cfg = &self.config;
+        let q4 = cfg.qwen4.as_ref().ok_or("MTP requires Qwen4 config")?;
+        let mtp = self
+            .qwen4_mtp
+            .as_ref()
+            .ok_or("Qwen4 checkpoint has no MTP head")?;
+        let width = cfg.n_embd;
+        let hc_width = q4.hc * width;
+        if hidden.len() != hc_width || hidden.iter().any(|v| !v.is_finite()) {
+            return Err("invalid pre-mixer Qwen4 MTP hidden row".into());
+        }
+
+        let mut embedding = self.embed_tokens(&[token])?;
+        rms_norm_inplace(&mut embedding, &mtp.enorm, cfg.norm_eps);
+        let mut pair = vec![0.0; 2 * width];
+        pair[..width].copy_from_slice(&embedding);
+        let qs = scratch
+            .qwen4
+            .as_mut()
+            .ok_or("missing Qwen4 draft scratch")?;
+        for stream in 0..q4.hc {
+            let range = stream * width..(stream + 1) * width;
+            pair[width..].copy_from_slice(&hidden[range.clone()]);
+            rms_norm_inplace(&mut pair[width..], &mtp.hnorm[range.clone()], cfg.norm_eps);
+            scratch.prepared.prepare(
+                &pair,
+                1,
+                pair.len(),
+                mtp.eh_proj.needs_q8_0_activation(),
+                mtp.eh_proj.uses_q8_k(),
+            )?;
+            scratch
+                .prepared
+                .matmul(&mtp.eh_proj, &pair, &mut qs.hc_res[range], pool)?;
+        }
+        let projected = &qs.hc_res[..hc_width];
+        if projected.iter().any(|v| !v.is_finite()) {
+            return Err("Qwen4 MTP projected a non-finite residual".into());
+        }
+        #[cfg(feature = "parity-trace")]
+        if output && crate::parity_trace::enabled("qwen4.mtp_eh_proj") {
+            crate::parity_trace::report(crate::parity_trace::checkpoint_at(
+                "qwen4.mtp_eh_proj",
+                None,
+                Some(position),
+                &[q4.hc, width],
+                projected,
+            ));
+        }
+        self.forward_qwen4_block(
+            &mtp.layer,
+            cfg.n_layer_impl(),
+            0,
+            1,
+            false,
+            position,
+            kv_cache,
+            scratch,
+            pool,
+            &[[position, position, position, 0]],
+            output,
+        )?;
+        if !output {
+            return Ok(None);
+        }
+        let hidden = scratch.qwen4.as_ref().unwrap().hc_res[..hc_width].to_vec();
+        #[cfg(feature = "parity-trace")]
+        if crate::parity_trace::enabled("qwen4.mtp_h_nextn") {
+            crate::parity_trace::report(crate::parity_trace::checkpoint_at(
+                "qwen4.mtp_h_nextn",
+                None,
+                Some(position),
+                &[q4.hc, width],
+                &hidden,
+            ));
+        }
+        let (mixed, _) = hc_mix(
+            scratch,
+            q4,
+            width,
+            &mtp.hc_head_norm,
+            &mtp.hc_head_down,
+            None,
+            &mtp.hc_head_up,
+            1,
+            cfg.norm_eps,
+            pool,
+        )?;
+        if mixed.iter().chain(&hidden).any(|v| !v.is_finite()) {
+            return Err("Qwen4 draft returned non-finite hidden values".into());
+        }
+        let mut logits = vec![0.0; cfg.vocab_size];
+        self.output_weight.quantize_and_matmul_with_scratch(
+            &mixed,
+            &mut scratch.q8k_buf,
+            &mut scratch.q8_buf,
+            &mut scratch.scale_buf,
+            &mut logits,
+            pool,
+        );
+        if logits.iter().any(|v| !v.is_finite()) {
+            return Err("Qwen4 draft returned non-finite logits".into());
+        }
+        #[cfg(feature = "parity-trace")]
+        if crate::parity_trace::enabled("qwen4.mtp_logits") {
+            crate::parity_trace::report(crate::parity_trace::checkpoint_at(
+                "qwen4.mtp_logits",
+                None,
+                Some(position),
+                &[1, cfg.vocab_size],
+                &logits,
+            ));
+        }
+        Ok(Some(crate::models::qwen35::trunk::mtp::MtpDraft {
+            logits,
+            hidden,
+        }))
     }
 
     /// PLE n-gram hash embedding injection for one layer.

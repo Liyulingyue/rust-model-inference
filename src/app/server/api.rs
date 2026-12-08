@@ -436,9 +436,11 @@ async fn prompt(state: &AppState, request: &Request) -> Result<PromptResult, (u1
             ));
         }
         if let Some(runtime) = model.text_backend().and_then(|text| text.runtime.as_ref()) {
+            let runtime = runtime.lock().map_err(|error| (500, error.to_string()))?;
+            runtime
+                .validate_temperature(request.temperature)
+                .map_err(|error| (400, error))?;
             if let Some(expanded) = runtime
-                .lock()
-                .map_err(|error| (500, error.to_string()))?
                 .preflight_prompt(&ids, &images, request.max_tokens)
                 .map_err(|error| (400, error))?
             {

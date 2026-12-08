@@ -140,7 +140,32 @@ HTTP JSON 与 SSE 各生成 6 个 token，内容一致，两档各有 12 次接�
 这个样本的后续投影也更慢；因此混合模式**默认关闭**。相同权重的 llama.cpp CPU 对齐见上；
 它没有对应的 CPU 主干 / Vulkan 词表混合可比设定。复现见 [Oracle README](README.md)。
 
+## CPU MTP：独立 draft cache 与回放
+
+两档同样的 18 个 ChatML ID，生成 10 个 token，greedy / F32 target + draft KV。
+Rust 普通 CLI、MTP CLI（`--mtp-draft 3`，32 行 chunk）及 3 行 chunk 的 MTP 对照都给出相同
+10 个 ID，也与固定 llama.cpp 的 raw `/completion` MTP 对照一致。
+
+| 权重 | Rust 轮数、实际接受/提案 | llama.cpp raw 实际接受/提案 | target 匹配位置中心化 top-5 交集 RMSE / 平均交集 |
+| --- | ---: | ---: | ---: |
+| UD-Q4_K_S | 4 轮，6/10 | 4/11 | 0.902 / 4.40 |
+| 官方 FP8 → Q8_0 | 3 轮，7/7 | 6/6 | 0.864 / 4.30 |
+
+同一 Rust checkpoint 的 MTP verifier 与普通解码在这两组匹配前缀上实测全部 248,320 logits 最大误差 0；
+无需逐位相同才通过。不同实现的 proposal 数与接受率不同，不宣称 draft logits 对齐。LLM 参考的
+Q8_0 templated chat（另一个 29-token prompt）启用/关闭 MTP 在第 3 个 ID 分歧（103724/116577），
+关闭 prompt checkpoints 后仍复现，不能将该配置混作 18-token raw 样本。首个分歧发生于 verifier
+而非 rollback 之后；未覆盖所有接近决策边界的前缀。
+
+两档 Rust HTTP JSON/SSE 各生成相同的 10-token 文本；开启/关闭 MTP 内容一致，SSE 正常 `[DONE]`。
+同一服务上，JSON/SSE 的非零温度请求均在生成前返回 HTTP 400。CLI 非零温度同样拒绝，Auto 在无
+Vulkan 构建下的真实 MTP 回退到 CPU。未实测 Auto 混合词表投影与 MTP 同开。
+缩预算的真实 UD-Q4_K_S（`top_k=8`）同时在目标与 draft 执行 QSA 裁剪；5 轮中接受 5/11，
+10 个输出 ID 与同权重的普通稀疏解码完全一致。
+合成夹具覆盖首个拒绝、部分接受、全部接受、投机越过 QSA 完整池后写回不同 token、失败重试、
+reset 和容量上限。10-token 冒烟的独立进程时间受缓存和编译负载影响，不用它宣称端到端加速。
+
 ## 未验证
 
 - 本仓库转换器输出的 F32/F16/BF16/Q4_0/Q4_1/Q4_K/Q5_K/Q6_K 真实主模型推理（只有合成夹具）。
-- 分组图像 JEV、整模 Vulkan、混合图像与分组 JEV、MTP、百万 token 的实际容量与长上下文数字。
+- 分组图像 JEV、整模 Vulkan、混合图像与分组 JEV、MTP 跨参考的 draft 中间张量和原始 QSA 预算下长文本、百万 token 的实际容量与长上下文数字。

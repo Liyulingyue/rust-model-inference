@@ -498,6 +498,9 @@ impl Qwen35Config {
             source.metadata(&format!("{prefix}.attention.recurrent_layers")),
             full_attention_interval_raw,
         )?;
+        if prefix == "qwen4exp" && (n_nextn > 1 || is_recurrent[n_layer_impl..].contains(&true)) {
+            return Err("Qwen4 supports at most one non-recurrent MTP block".into());
+        }
         is_recurrent.truncate(n_layer_impl);
         let full_attention_interval = usize::try_from(full_attention_interval_raw.unwrap_or(4))
             .map_err(|_| "qwen35.full_attention_interval does not fit usize")?;
@@ -546,7 +549,8 @@ impl Qwen35Config {
             let has_qsa = is_recurrent
                 .iter()
                 .zip(&params.compress_ratios)
-                .any(|(&recurrent, &ratio)| !recurrent && ratio > 0);
+                .any(|(&recurrent, &ratio)| !recurrent && ratio > 0)
+                || (n_nextn != 0 && params.compress_ratios[n_layer_impl] > 0);
             if has_qsa
                 && (rope_dimension_count > params.indexer_head_dim || rope_dimension_count % 2 != 0)
             {

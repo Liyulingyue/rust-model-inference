@@ -168,7 +168,7 @@ impl Qwen35Scratchpad {
             config
                 .qwen4
                 .as_ref()
-                .map(|params| params.hc * n_embd)
+                .map(|params| params.hc.max(if config.n_nextn > 0 { 2 } else { 1 }) * n_embd)
                 .unwrap_or(0),
         );
         let qwen4 = config.qwen4.as_ref().map(|params| {

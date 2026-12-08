@@ -1,6 +1,6 @@
 # Qwen4 MTP 实现与验收计划
 
-参考与[文本 Oracle](README.md)使用同一 llama.cpp 修订。以下是源码复核，**不是运行结果**。
+参考与[文本 Oracle](README.md)使用同一 llama.cpp 修订。运行结果另见[验证记录](validation.md)。
 
 ## Qwen4-CPU-MTP：独立 draft 图
 
@@ -14,10 +14,10 @@
   conv 历史、GDN 和 QSA。不得给截短的 trunk recurrent mask 下标使用 appended block ID；
   只有请求 MTP 才要求对应 head 完整存在。第一层只接单序列 greedy text，拒绝不能验证的模式。
 - 每轮 anchor 取前一已接受 **目标** 行；draft 多步使用前一 draft 的 pre-mix hidden。
-  验证用 token IDs（需要 PLE），只将通过的目标前缀提交。先实现逐步验证；不要对照 Qwen3.5 的
-  投机重放直接复用其 GDN-only snapshot。若实现批量验证并遇到拒绝，恢复 GDN 与 PLE（含 IDs）与
-  游标，按物理 row 截断目标 KV/QSA 再回放接受前缀；draft 也退回到本轮起点再用已提交目标行补齐，
-  不直接把接受 ID 所在的临时 proposal 隐藏态当作权威状态。
+  验证用 token IDs（需要 PLE），只将通过的目标前缀提交。CPU 批量验证遇到拒绝时恢复 GDN、
+  PLE（含 IDs）与游标；KV/QSA 按物理 row 覆盖，未提交的尾部不可见。目标回放接受前缀后，
+  draft 退回本轮起点，再用已提交的目标行补齐，不能把临时 proposal 隐藏态直接当权威状态。
+  此处不复用 Qwen3.5 的 GDN-only replay。
 
 验收：不同流 gamma、非对称 e/h 投影，trunk/draft 权重故意不同；逐项比 pre-mix hidden、draft logits、
 已提交目标 logits。覆盖首个拒绝、部分接受、全部接受、容量边界、session reset 和两个连续轮次。

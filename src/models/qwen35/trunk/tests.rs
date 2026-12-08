@@ -112,6 +112,53 @@ fn tiny_qwen4_session_model() -> Qwen35Model<'static> {
     model
 }
 
+#[cfg(test)]
+pub(crate) fn tiny_qwen4_mtp_model() -> Qwen35Model<'static> {
+    use super::weights::Qwen4MtpWeights;
+    use crate::models::qwen4::qsa::QsaWeights;
+    let mut model = tiny_qwen4_session_model();
+    model.config.n_layer = 3;
+    model.config.n_nextn = 1;
+    model.config.is_recurrent = vec![true, false];
+    let params = model.config.qwen4.as_mut().unwrap();
+    params.indexer_head_dim = 4;
+    params.indexer_top_k = 2;
+    params.compress_ratios = vec![0, 2, 2];
+    let dense_layer = || {
+        let mut layer = tiny_dense_session_model().layers.remove(0);
+        let mut with_hc = tiny_qwen4_session_model().layers.remove(0);
+        with_hc.qwen4.as_mut().unwrap().qsa = Some(QsaWeights::two_row_test_fixture());
+        layer.qwen4 = with_hc.qwen4;
+        layer.moe = with_hc.moe;
+        layer
+    };
+    model.layers.push(dense_layer());
+    let mut draft = dense_layer();
+    draft.wv = Some(f32_test_weight(vec![0.03; 16], 4, 4));
+    draft.wo = Some(f32_test_weight(vec![-0.04; 16], 4, 4));
+    model.output_weight = f32_test_weight(
+        (0..32).map(|i| ((i * 7 % 19) as f32 - 9.0) * 0.1).collect(),
+        4,
+        8,
+    );
+    model.qwen4_mtp = Some(Qwen4MtpWeights {
+        layer: draft,
+        eh_proj: f32_test_weight(
+            (0..32)
+                .map(|i| ((i * 3 % 13) as f32 - 4.0) * 0.04)
+                .collect(),
+            8,
+            4,
+        ),
+        enorm: vec![0.75, 1.2, 0.9, 1.3],
+        hnorm: vec![0.6, 0.8, 1.2, 0.9, 1.3, 1.1, 0.7, 0.4],
+        hc_head_norm: vec![1.1, 0.8, 1.4, 0.6, 0.7, 1.1, 0.5, 0.8],
+        hc_head_down: f32_test_weight(vec![0.17; 16], 8, 2),
+        hc_head_up: f32_test_weight(vec![-0.14; 16], 2, 8),
+    });
+    model
+}
+
 #[test]
 fn qwen4_ple_chunk_decode_and_reset_agree() {
     let tokens = [1, 5, 7, 2];
@@ -297,6 +344,7 @@ fn tiny_dense_model(k_weight: [f32; 4], v_weight: [f32; 4]) -> Qwen35Model<'stat
         output_weight: identity(),
         layers: vec![layer],
         mtp: None,
+        qwen4_mtp: None,
         qwen4: None,
         #[cfg(feature = "vulkan")]
         gpu: None,
@@ -1259,6 +1307,7 @@ fn tiny_dense_session_model_with_embedding(
         output_weight: mk_weight(vocab_size),
         layers: vec![layer],
         mtp: None,
+        qwen4_mtp: None,
         qwen4: None,
         #[cfg(feature = "vulkan")]
         gpu: None,
@@ -1342,6 +1391,7 @@ fn tiny_dense_layered_model(n_layer: usize) -> Qwen35Model<'static> {
         output_weight: f32_test_weight(vec![1.0; n_embd * vocab_size], n_embd, vocab_size),
         layers,
         mtp: None,
+        qwen4_mtp: None,
         qwen4: None,
         #[cfg(feature = "vulkan")]
         gpu: None,
@@ -1516,6 +1566,7 @@ fn tiny_q8_session_model() -> Qwen35Model<'static> {
         output_weight: q8_weight(32),
         layers: vec![layer],
         mtp: None,
+        qwen4_mtp: None,
         qwen4: None,
         #[cfg(feature = "vulkan")]
         gpu: None,

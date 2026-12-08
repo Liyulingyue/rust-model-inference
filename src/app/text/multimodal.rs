@@ -1537,6 +1537,18 @@ pub(super) fn run_multimodal_with_video_ref(
         return Err("speculative decoding requires a text-only prompt".into());
     }
 
+    if arch == "qwen4exp" && mtp_draft > 0 {
+        if crate::compute::ComputePolicy::legacy() == crate::compute::ComputePolicy::Vulkan {
+            return Err(
+                "Qwen4 --mtp-draft requires --compute cpu or auto; strict Vulkan is unsupported"
+                    .into(),
+            );
+        }
+        if temperature != 0.0 {
+            return Err("--mtp-draft needs greedy decoding (--temp 0)".into());
+        }
+    }
+
     let is_video = video_path.is_some();
     let media_kind = if is_video {
         crate::app::media::MediaKind::Video
@@ -2060,10 +2072,8 @@ pub(super) fn run_multimodal_with_video_ref(
         // The draft head embeds the prompt tokens itself, so it needs the
         // token ids: the vision path, whose prompt rows are projected
         // embeddings, cannot use it.
-        if llm.trunk().mtp.is_none() {
-            return Err(
-                "--mtp-draft needs a checkpoint with an MTP draft head (Qwen3.5 dense)".into(),
-            );
+        if !llm.trunk().has_mtp_head() {
+            return Err("--mtp-draft needs a checkpoint with an MTP draft head".into());
         }
         if temperature > 0.0 {
             return Err("--mtp-draft needs greedy decoding (--temp 0)".into());
@@ -2498,32 +2508,35 @@ mod tests {
 
     #[test]
     fn mtp_cannot_prefill_from_image_pad_ids() {
-        let source = MetadataOnly(crate::core::tensor::MetaValue::String("qwen35".into()));
-        let result = run_multimodal_with_video_ref(
-            &source,
-            Path::new("model.gguf"),
-            None,
-            Some(Path::new("image.png")),
-            None,
-            None,
-            "describe",
-            4,
-            0.0,
-            1,
-            4,
-            64,
-            1.0,
-            Some(false),
-            None,
-            2,
-            None,
-            0,
-            crate::core::ngram::NGRAM_SIMPLE_SIZE_N,
-            &crate::prompt::jinja::Options::default(),
-        );
-        assert_eq!(
-            result.unwrap_err(),
-            "speculative decoding requires a text-only prompt"
-        );
+        for arch in ["qwen35", "qwen4exp"] {
+            let source = MetadataOnly(crate::core::tensor::MetaValue::String(arch.into()));
+            let result = run_multimodal_with_video_ref(
+                &source,
+                Path::new("model.gguf"),
+                None,
+                Some(Path::new("image.png")),
+                None,
+                None,
+                "describe",
+                4,
+                0.0,
+                1,
+                4,
+                64,
+                1.0,
+                Some(false),
+                None,
+                2,
+                None,
+                0,
+                crate::core::ngram::NGRAM_SIMPLE_SIZE_N,
+                &crate::prompt::jinja::Options::default(),
+            );
+            assert_eq!(
+                result.unwrap_err(),
+                "speculative decoding requires a text-only prompt",
+                "{arch}"
+            );
+        }
     }
 }

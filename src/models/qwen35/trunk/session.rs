@@ -29,6 +29,9 @@ use crate::models::dflash::DflashSession;
 #[cfg(feature = "vulkan")]
 use crate::vulkan::qwen35::{commit_shadow_state_chunk, Qwen35VulkanSession};
 
+#[path = "../../qwen4/mtp_session.rs"]
+mod qwen4_mtp;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Qwen35DenseKvSnapshot {
     pub layer: usize,
@@ -66,6 +69,7 @@ pub struct HybridSession<'a, 'm, M: HybridTrunkModel<'m>> {
     /// attends over the drafted positions and not over the target's keys.
     /// `None` when the checkpoint has no MTP head.
     mtp_cache: Option<KvCache>,
+    qwen4_draft: Option<Box<qwen4_mtp::Qwen4DraftState>>,
     /// The hidden state of the position before the next committed one: the
     /// MTP head pairs a token with the hidden state of the *previous*
     /// position, so the first row of a batch needs the last row of the
@@ -393,6 +397,7 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
             compute_policy,
             kv_cache,
             mtp_cache,
+            qwen4_draft: None,
             mtp_pending_hidden,
             mtp_state_backup,
             mtp_collect_hidden: false,
@@ -1193,6 +1198,7 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
         self.processed_tokens = 0;
         self.last_step_tokens = 0;
         self.pending_tokens = None;
+        self.qwen4_draft = None;
         // The draft context starts empty as well: its KV cache covers the
         // committed positions, and the carry-over row belongs to the row
         // before the next committed one.
@@ -1526,6 +1532,9 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
         token_ids: &[u32],
         positions: &[[usize; 4]],
     ) -> Result<Vec<f32>, String> {
+        if self.model.trunk().config.qwen4.is_some() {
+            return self.qwen4_prefill_mtp(token_ids, positions);
+        }
         let n_embd = self.model.trunk().config.n_embd;
         let mut logits = Vec::new();
         for range in prefill_chunks(token_ids.len(), self.prefill_batch_size) {
@@ -1562,7 +1571,7 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
         max_tokens: usize,
         n_drafts: usize,
     ) -> Result<MtpGeneration, String> {
-        if self.model.trunk().mtp.is_none() {
+        if !self.model.trunk().has_mtp_head() {
             return Err("this checkpoint has no MTP head".into());
         }
         if max_tokens == 0 {
@@ -1586,6 +1595,9 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
         max_tokens: usize,
         n_drafts: usize,
     ) -> Result<MtpGeneration, String> {
+        if self.model.trunk().config.qwen4.is_some() {
+            return self.qwen4_generate_mtp(&logits, max_tokens, n_drafts);
+        }
         if self.model.trunk().mtp.is_none() {
             return Err("this checkpoint has no MTP head".into());
         }

@@ -46,7 +46,7 @@ split GGUF 直接传第一个分片（`*-00001-of-000NN.gguf`），加载器会�
 | 计算 | CPU（F32 KV；算子按权重格式准备激活，CPU SIMD 由算子自动分发） |
 | 入口 | CLI 文本 / 图像、HTTP `/v1/chat/completions`、JEV 单题与分组 |
 | QSA 上下文 | CPU 对完整块做 top-k 并保留不完整尾部。标准权重的预算是 2048 行，第 2052 行开始可能裁剪；它不是上下文上限。 |
-| MTP | 未接入（GGUF 里的 `blk.40` MTP 块不加载） |
+| MTP | 含 `blk.40` 的权重可用 `--mtp-draft 3`；只接受纯文本 greedy、F32 KV、CPU/Auto |
 | Vulkan | 实验性混合模式：`RMI_QWEN4_VULKAN_HEAD=1` + `--compute auto` 仅卸载 Q6_K/Q8_0 词表投影；严格 Vulkan 未实现 |
 | Tokenizer | `tokenizer.ggml.pre=qwen4` 的 `ignore_merges` 已实现；与 llama.cpp 的 18-token 中文 prompt 逐 ID 一致 |
 
@@ -56,7 +56,9 @@ split GGUF 直接传第一个分片（`*-00001-of-000NN.gguf`），加载器会�
   格式不受支持或设备计算失败时走 CPU。QSA / PLE / GDN / KV 全部留在 CPU；HTTP 每请求
   重建会话，同一会话内复用投影权重。`RMI_COMPUTE_TRACE=1` 可确认本次真正走了 Vulkan。
 - 长提示请显式提高 `--max-context`，并预留生成 token；QSA 不压缩主 K/V 缓存。训练长度不是本机可用容量的保证。
-- MTP 投机解码未接；`--mtp-draft` 会被拒绝。
+- CLI 开 MTP 时设 `--temp 0`；HTTP 服务用 `--mtp-draft 3`，请求明确传 `"temperature":0`。
+  不与 DSpark/ngram 或图像混用。也可用不含 MTP 的 checkpoint 跑普通推理。当前 HTTP MTP
+  会在投机生成完成后逐段发送 SSE，还未优化首片延迟。
 - 真实权重运行覆盖 Unsloth UD-Q4_K_S 和本仓库从官方 FP8 转换的 Q8_0；
   两档通过各自的 CPU 短文本 Oracle；Q8_0 用 llama.cpp 无 repack / F32 KV。其他导出档位（含 BF16）尚未用真实权重跑。
 - 图像路径已跑通（768×768、576 vision token、红蓝两色回答正确），但未与

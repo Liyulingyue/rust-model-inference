@@ -20,6 +20,11 @@ pub type Qwen4Model<'a> = HybridTrunk<'a>;
 pub type Qwen4Session<'a, 'm> = HybridSession<'a, 'm, Qwen4Model<'m>>;
 
 impl<'a> HybridTrunk<'a> {
+    /// Whether the checkpoint carries an executable MTP block for its architecture.
+    pub fn has_mtp_head(&self) -> bool {
+        self.mtp.is_some() || self.qwen4_mtp.is_some()
+    }
+
     /// Build the Qwen4 variant from a GGUF source, rejecting other arches so
     /// a qwen35 checkpoint cannot be registered through the qwen4 path.
     pub fn from_qwen4_source(source: &'a dyn TensorSource) -> Result<Self, String> {

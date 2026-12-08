@@ -13,7 +13,7 @@ use rust_model_inference::DreamXConfig;
 use rust_model_inference::MetaValue;
 use rust_model_inference::TensorSource;
 
-const USAGE: &str = "Usage: rust-model-inference --model <path.gguf-or-ggufrs> [--prompt ...] [--threads N] [--compute cpu|auto|vulkan (default cpu); --gpu aliases auto] [--kv-cache f16|f32] [--prefill-batch-size N (default 64)] [--max-context N (default 8192)] [--repetition-penalty α (default 1.0 = disabled)] [--serve [--host 0.0.0.0] [--port 8080]]\n\nMTP draft head: --mtp-draft N turns the Qwen3.5 decode into a speculative one: the checkpoint's own MTP head (block 64) proposes N tokens per round and the target verifies them in one forward pass. Greedy only (--temp 0) and text-only prompts; the draft head runs on the CPU, so on a 27B Q8_0 checkpoint the speculative decode is not faster than the plain one (the forward is compute bound). See docs/develop/TODO.md (TODO-072).
+const USAGE: &str = "Usage: rust-model-inference --model <path.gguf-or-ggufrs> [--prompt ...] [--threads N] [--compute cpu|auto|vulkan (default cpu); --gpu aliases auto] [--kv-cache f16|f32] [--prefill-batch-size N (default 64)] [--max-context N (default 8192)] [--repetition-penalty α (default 1.0 = disabled)] [--serve [--host 0.0.0.0] [--port 8080]]\n\nMTP draft head: --mtp-draft N enables speculative decoding on Qwen3.5 dense and Qwen4 checkpoints that carry an MTP head. The head proposes N tokens per round and the target verifies them. Greedy (--temp 0) and text-only; Qwen4 requires --compute cpu or auto. See docs/develop/TODO.md (TODO-072).
 
 Chat template: --jinja renders the GGUF's own `tokenizer.chat_template` (a Jinja2 program) with minijinja instead of the built-in per-architecture builder; --chat-template-file <path.jinja> overrides it and implies --jinja. --chat-template <name> still selects a built-in preset (chatml/llama3/gemma/lfm2/glm4/exaone/phi/none). Both are off by default, so token ids are unchanged unless you ask. tests/jinja_chat_template_ab.rs compares the two paths on real GGUFs: Qwen3 is asserted to match token for token, and LFM2.5 records a known divergence where the template is the correct one.\n\nLongCat Image Edit: --kind edit|turbo --model <transformer.gguf> --components <dir> --input <image.png> --instruction TEXT --out edited.png [--side 1024] [--steps N] [--guidance F32] [--seed N]; <dir> holds text_encoder/, vae/ and tokenizer/ safetensors, shared by both kinds; the two kinds use different Flux schedules so the step/guidance defaults differ (Edit 50/4.5, Turbo 8/1.0)\n\nQwen-Image-2.1 / Turbo: add --qwen-image-turbo for the Turbo checkpoint (fixed 8-step schedule, CFG 1); --model <qwen-image-2.1-Q8_0.gguf> --text-encoder <Qwen3-VL-8B.gguf> --vae <Qwen-Image-2.1/vae/diffusion_pytorch_model.safetensors> --prompt TEXT --out image.png [--width N --height N --steps N --cfg N --seed N] [--image reference.png --mmproj vision.gguf --reference another.png]\nAstronex-World: --astronex --model <Astronex-World-BF16.gguf> --mmproj <mmproj-Astronex-World.gguf> --prompt TEXT --out video.mp4 [--width N --height N --video-frames N --fps N --steps 8 --cfg-scale N --seed N] [--image first-frame.png] | T2V or first-frame I2V; causal 8-frame blocks, 20-frame KV window, 8-step Flow-UniPC; add --gpu with the Vulkan build; writing the video needs ffmpeg on PATH\n\nUnlimited-OCR-2: --model <official-safetensors-directory-or-native.gguf> --image first.png [--reference next.png ...] [--prompt TEXT] [--max-tokens N] [--max-context N] [--out result.txt --overwrite] | 1024px base, greedy OCR; --compute auto / --gpu hybrid offload; --compute vulkan requires a usable device and moves the linear projections only; CLI/HTTP OCR; see tools/oracle/unlimited_ocr/README.md\n\nMage-Flow: --model <dit.gguf> --text-encoder <text.gguf> --vae <vae.gguf> --prompt TEXT --out image.png [--resolution N | --width N --height N] [--steps N --cfg N --seed N --noise fixed.f32] [--image reference.png --mmproj vision.gguf --reference another.png]\n\nSenseNova-U1.6-8B-MoT: --model <dir>/SenseNova-U1.6-8B-MoT-Q8_0.gguf --prompt TEXT --out image.png [--width N --height N (multiples of 32) --steps N --cfg F32 --seed N] | single unified GGUF (Qwen3-8B dual-branch trunk + two vision embedding towers + pixel-space ConvDecoder head, no VAE); the tokenizer files (vocab.json/merges.txt) are read from the directory holding --model; --compute auto / --gpu with the Vulkan build offloads the linear projections to the device (attention/conv/decoder stay on the host); text-to-image only (no --image/--reference, no think mode)\n\nRerank mode: --rerank --rerank-query <TEXT> [--rerank-doc <TEXT> ...] | [--rerank-documents <FILE>] [--rerank-instruction <TEXT>] [--rerank-max-tokens N] | cross-encoder scoring; backend picked by GGUF arch (jina-bert-v2 + cls.weight/cls.bias → bert forward, qwen3 + cls.output.weight + pooling_type=4 → qwen3 trunk + 2-class head); one sigmoid'd score per document in [0, 1]\n\nJEV mode: --jev --jev-context <text> --jev-question <text> --jev-option <a> [--jev-option <b> ...] | single-forward-pass decision scoring over candidate labels A/B/C/…\n\nJEV grouped: --jev --jev-multi [--jev-option <pos> --jev-option <neg> ...] (pairs) or --jev-block <label> --jev-option <a> [--jev-option <b> ...] (blocks)\n\nServer mode: --serve [--host 0.0.0.0] [--port 8080] --model <path> [--mmproj ...] [--tts] [--embedding] | Image generation (P-JiT, Z-Image, ERNIE-Image): --serve --model <dit.gguf> --text-encoder <text.gguf> --vae <vae.gguf> serves POST /v1/images/generations; the model is recognized by its weights, and the prompt comes with the request\n\nCLM mode: --jev --clm-head <clm-heads.gguf> --jev-context <text> --jev-question <text> --jev-option <a> [--jev-option <b> ...] | cosine scoring via CLM projection heads on the chosen encoder (state = context, blank line, question; candidates verbatim\n\nGLiNER2 mode: --jev --gliner2-decide --model <gliner2-decide.gguf> --jev-context <text> [--gliner2-schema <json> | --jev-question <name> --jev-option <a> [--jev-option <b> ...]] | one DeBERTa-v3 pass scores every label of every task; --gliner2-schema takes a classify_text-shaped mapping: {intent: [a, b], aspects: {labels: [x], multi_label: true, cls_threshold: 0.4}}
 
@@ -124,7 +124,10 @@ fn validate_audio_temperature(route: AudioRoute, temperature: Option<f32>) -> Re
 // Text generation can enter through either the prompt branch or a supplied projector.
 fn validate_speculative_arch(arch: &str, options: &app::CliOptions) -> Result<(), String> {
     if options.effective_mtp_draft() > 0
-        && !matches!(arch, "qwen35" | "qwen35moe" | "edge0" | "sensenova_loop")
+        && !matches!(
+            arch,
+            "qwen35" | "qwen35moe" | "qwen4exp" | "edge0" | "sensenova_loop"
+        )
     {
         return Err(format!("--mtp-draft needs the hybrid trunk; architecture {arch} has no speculative decode path"));
     }
@@ -875,15 +878,22 @@ fn main() {
             app::run_or_exit(Err("Qwen4 does not support --embedding".into()));
             return;
         }
-        if options.effective_mtp_draft() > 0
-            || options.effective_ngram_draft() > 0
+        if options.effective_ngram_draft() > 0
             || options
                 .dspark_model
                 .as_deref()
                 .is_some_and(|path| !path.is_empty())
         {
             app::run_or_exit(Err(
-                "Qwen4 does not support --mtp-draft, --dspark-model or --ngram-draft".into(),
+                "Qwen4 does not support --dspark-model or --ngram-draft".into(),
+            ));
+            return;
+        }
+        if options.effective_mtp_draft() > 0
+            && (options.jev || options.rerank || options.tts_model.is_some())
+        {
+            app::run_or_exit(Err(
+                "Qwen4 --mtp-draft is only available for text generation".into(),
             ));
             return;
         }
@@ -950,6 +960,18 @@ fn main() {
         .video
         .as_deref()
         .filter(|path| !path.as_os_str().is_empty());
+
+    // Reject media before any alternate CLI route (such as TTS post-processing)
+    // can consume the input without passing along the MTP option.
+    if arch == "qwen4exp"
+        && options.effective_mtp_draft() > 0
+        && (image.is_some() || video.is_some() || audio.is_some())
+    {
+        app::run_or_exit(Err(
+            "speculative decoding requires a text-only prompt".into()
+        ));
+        return;
+    }
 
     if sophon
         && (audio.is_some()
@@ -1788,6 +1810,24 @@ mod tests {
             dispatch_mode(&app::CliOptions::default()),
             DispatchMode::Model
         );
+    }
+
+    #[test]
+    fn qwen4_is_a_target_for_mtp_only() {
+        let mut options = app::CliOptions {
+            mtp_draft: Some(2),
+            ..app::CliOptions::default()
+        };
+        assert!(validate_speculative_arch("qwen4exp", &options).is_ok());
+        options.ngram_draft = Some(16);
+        assert!(validate_speculative_arch("qwen4exp", &options)
+            .unwrap_err()
+            .contains("--ngram-draft"));
+        options.ngram_draft = None;
+        options.dspark_model = Some("draft.gguf".into());
+        assert!(validate_speculative_arch("qwen4exp", &options)
+            .unwrap_err()
+            .contains("--dspark-model"));
     }
 
     #[test]
