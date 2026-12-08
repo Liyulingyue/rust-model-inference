@@ -292,7 +292,7 @@ pub fn run_inference(
     let start = Instant::now();
     let mut logits = session.forward_logits_chunked(&input, 1)?;
     let prefill = start.elapsed();
-    let mut sampler = crate::ops::sampling::Lfm2MoeSampler::new();
+    let mut sampler = crate::ops::sampling::Lfm2MoeSampler::default();
     sampler.prime(&input);
     let mut decoder = tokenizer.streaming_decoder(false);
     let mut generated = Vec::new();

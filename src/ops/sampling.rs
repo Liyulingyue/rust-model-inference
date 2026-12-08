@@ -373,10 +373,6 @@ pub struct Lfm2MoeSampler {
 }
 
 impl Lfm2MoeSampler {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Seed the history RNG with the prompt tokens before the first call.
     pub fn prime(&mut self, prompt_tokens: &[u32]) {
         self.all_tokens.extend_from_slice(prompt_tokens);

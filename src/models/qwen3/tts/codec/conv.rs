@@ -11,10 +11,30 @@
 
 use rayon::prelude::*;
 
+use crate::core::thread_pool::ComputePool;
+
 use crate::ops::dot::dot_f32;
 #[cfg(target_arch = "aarch64")]
 use crate::ops::dot::dot_f32_neon;
 use crate::ops::{dot_f16, f32_to_f16};
+
+/// Dispatch independent time rows to the caller's pool when it has one.
+///
+/// Qwen3-TTS passes its pool; ArkTTS still passes `None` and keeps the old
+/// rayon behavior until its own migration.
+fn for_each_time(pool: Option<&ComputePool>, times: usize, f: impl Fn(usize) + Send + Sync) {
+    match pool {
+        Some(pool) => pool.compute(|ith, nth| {
+            let per = times.div_ceil(nth);
+            let start = ith * per;
+            let end = (start + per).min(times);
+            for time in start..end {
+                f(time);
+            }
+        }),
+        None => (0..times).into_par_iter().for_each(f),
+    }
+}
 
 /// Standard 1D convolution (no padding, full output).
 ///
@@ -167,7 +187,8 @@ pub struct ConvTranspose1dState {
 }
 
 /// Stateful causal Conv1d over T-first `[length, channels]` buffers. GGUF
-/// kernels use `[kernel, in_channels, out_channels]` layout.
+/// kernels use `[kernel, in_channels, out_channels]` layout. Time rows are
+/// partitioned across `pool` workers.
 pub fn conv1d_causal(
     kernel: &[u16],
     bias: Option<&[f32]>,
@@ -178,6 +199,7 @@ pub fn conv1d_causal(
     kernel_size: usize,
     dilation: usize,
     state: &mut CausalConv1dState,
+    pool: &ComputePool,
 ) -> Result<Vec<f32>, String> {
     if in_channels == 0 || out_channels == 0 || kernel_size == 0 || dilation == 0 {
         return Err("conv1d_causal: dimensions and dilation must be nonzero".into());
@@ -218,26 +240,39 @@ pub fn conv1d_causal(
     full.extend_from_slice(&state.context);
     full.extend_from_slice(input);
     let mut output = vec![0.0; length_in * out_channels];
-    output
-        .par_chunks_mut(out_channels)
-        .enumerate()
-        .for_each(|(time, row)| {
-            let dot_len = in_channels * kernel_size;
+    let full_ptr = full.as_ptr();
+    let output_ptr = output.as_mut_ptr();
+    let dot_len = in_channels * kernel_size;
+    pool.compute(|ith, nth| {
+        let per = length_in.div_ceil(nth);
+        let start = ith * per;
+        let end = (start + per).min(length_in);
+        for time in start..end {
             let mut input_f16 = vec![0; dot_len];
             for kernel_index in 0..kernel_size {
                 let input_time = time + kernel_index * dilation;
-                let input_row = &full[input_time * in_channels..(input_time + 1) * in_channels];
+                // SAFETY: `input_time < full_len`; the padded buffer is
+                // read-only during the dispatch.
+                let input_row = unsafe {
+                    std::slice::from_raw_parts(full_ptr.add(input_time * in_channels), in_channels)
+                };
                 for input_channel in 0..in_channels {
                     input_f16[input_channel * kernel_size + kernel_index] =
                         f32_to_f16(input_row[input_channel]);
                 }
             }
+            // SAFETY: each `time` belongs to exactly one worker, and
+            // `compute` joins every worker before returning.
+            let row = unsafe {
+                std::slice::from_raw_parts_mut(output_ptr.add(time * out_channels), out_channels)
+            };
             for (output_channel, value) in row.iter_mut().enumerate() {
                 let weights = &kernel[output_channel * dot_len..(output_channel + 1) * dot_len];
                 *value = dot_f16(weights, &input_f16, dot_len)
                     + bias.map_or(0.0, |values| values[output_channel]);
             }
-        });
+        }
+    });
     if pad > 0 {
         state
             .context
@@ -296,6 +331,9 @@ pub fn conv1d_causal_depthwise(
 
 /// Stateful causal ConvTranspose1d over T-first buffers. GGUF kernels use
 /// `[kernel, out_channels, in_channels]` layout.
+///
+/// `pool` is `Some` for Qwen3-TTS; ArkTTS still passes `None` and keeps the
+/// rayon path until its own migration.
 pub fn conv_transpose1d_causal(
     kernel: &[f32],
     bias: Option<&[f32]>,
@@ -306,6 +344,7 @@ pub fn conv_transpose1d_causal(
     kernel_size: usize,
     stride: usize,
     state: &mut ConvTranspose1dState,
+    pool: Option<&ComputePool>,
 ) -> Result<Vec<f32>, String> {
     if in_channels == 0
         || out_channels == 0
@@ -351,33 +390,48 @@ pub fn conv_transpose1d_causal(
         }
     }
     let mut full = vec![0.0; full_len * out_channels];
-    full.par_chunks_mut(out_channels)
-        .enumerate()
-        .for_each(|(output_time, row)| {
-            if length_in == 0 {
-                return;
+    let full_addr = full.as_mut_ptr() as usize;
+    let input_addr = input.as_ptr() as usize;
+    let kernel_addr = transposed_kernel.as_ptr() as usize;
+    for_each_time(pool, full_len, |output_time| {
+        if length_in == 0 {
+            return;
+        }
+        let full_ptr = full_addr as *mut f32;
+        let input_ptr = input_addr as *const f32;
+        let kernel_ptr = kernel_addr as *const f32;
+        // SAFETY: each `output_time` belongs to exactly one worker, and
+        // `compute` joins every worker before returning.
+        let row = unsafe {
+            std::slice::from_raw_parts_mut(full_ptr.add(output_time * out_channels), out_channels)
+        };
+        let first_input = output_time
+            .saturating_add(1)
+            .saturating_sub(kernel_size)
+            .div_ceil(stride);
+        let last_input = (output_time / stride).min(length_in - 1);
+        for input_time in first_input..=last_input {
+            let kernel_index = output_time - input_time * stride;
+            // SAFETY: `input_time < length_in`; the input is read-only.
+            let input_row = unsafe {
+                std::slice::from_raw_parts(input_ptr.add(input_time * in_channels), in_channels)
+            };
+            for (output_channel, value) in row.iter_mut().enumerate() {
+                let start = (output_channel * kernel_size + kernel_index) * in_channels;
+                // SAFETY: `start + in_channels` stays inside the
+                // transposed kernel for every valid (channel, tap).
+                let weights =
+                    unsafe { std::slice::from_raw_parts(kernel_ptr.add(start), in_channels) };
+                // Use `dot_f32` (which has AVX2/NEON paths) instead
+                // of an inlined scalar fold — `iter().zip().fold()`
+                // forces a per-element FP multiply + add with no SIMD
+                // and was a major hot-path bottleneck on x86_64 before
+                // this fix.
+                let dot = dot_f32(input_row, weights, in_channels);
+                *value += dot;
             }
-            let first_input = output_time
-                .saturating_add(1)
-                .saturating_sub(kernel_size)
-                .div_ceil(stride);
-            let last_input = (output_time / stride).min(length_in - 1);
-            for input_time in first_input..=last_input {
-                let kernel_index = output_time - input_time * stride;
-                let input_row = &input[input_time * in_channels..(input_time + 1) * in_channels];
-                for (output_channel, value) in row.iter_mut().enumerate() {
-                    let start = (output_channel * kernel_size + kernel_index) * in_channels;
-                    let weights = &transposed_kernel[start..start + in_channels];
-                    // Use `dot_f32` (which has AVX2/NEON paths) instead
-                    // of an inlined scalar fold — `iter().zip().fold()`
-                    // forces a per-element FP multiply + add with no SIMD
-                    // and was a major hot-path bottleneck on x86_64 before
-                    // this fix.
-                    let dot = dot_f32(input_row, weights, in_channels);
-                    *value += dot;
-                }
-            }
-        });
+        }
+    });
     for (value, tail) in full.iter_mut().zip(&state.tail) {
         *value += *tail;
     }
@@ -403,13 +457,49 @@ mod tests {
     fn causal_conv_matches_when_input_is_split() {
         let kernel = [0.25, 0.5, 1.0].map(f32_to_f16);
         let input = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let pool = ComputePool::new(1);
         let mut whole_state = CausalConv1dState::default();
-        let whole = conv1d_causal(&kernel, None, &input, 1, 6, 1, 3, 1, &mut whole_state).unwrap();
+        let whole = conv1d_causal(
+            &kernel,
+            None,
+            &input,
+            1,
+            6,
+            1,
+            3,
+            1,
+            &mut whole_state,
+            &pool,
+        )
+        .unwrap();
         let mut split_state = CausalConv1dState::default();
-        let mut split =
-            conv1d_causal(&kernel, None, &input[..2], 1, 2, 1, 3, 1, &mut split_state).unwrap();
+        let mut split = conv1d_causal(
+            &kernel,
+            None,
+            &input[..2],
+            1,
+            2,
+            1,
+            3,
+            1,
+            &mut split_state,
+            &pool,
+        )
+        .unwrap();
         split.extend(
-            conv1d_causal(&kernel, None, &input[2..], 1, 4, 1, 3, 1, &mut split_state).unwrap(),
+            conv1d_causal(
+                &kernel,
+                None,
+                &input[2..],
+                1,
+                4,
+                1,
+                3,
+                1,
+                &mut split_state,
+                &pool,
+            )
+            .unwrap(),
         );
         assert_eq!(
             split
@@ -426,8 +516,21 @@ mod tests {
     #[test]
     fn causal_conv_uses_ggml_kernel_first_layout() {
         let kernel = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0].map(f32_to_f16);
+        let pool = ComputePool::new(1);
         let mut state = CausalConv1dState::default();
-        let output = conv1d_causal(&kernel, None, &[1.0, 10.0], 2, 1, 2, 2, 1, &mut state).unwrap();
+        let output = conv1d_causal(
+            &kernel,
+            None,
+            &[1.0, 10.0],
+            2,
+            1,
+            2,
+            2,
+            1,
+            &mut state,
+            &pool,
+        )
+        .unwrap();
         assert_eq!(output, [42.0, 86.0]);
     }
 
@@ -435,16 +538,49 @@ mod tests {
     fn causal_transpose_conv_overlap_add_matches_whole_input() {
         let kernel = [1.0, 2.0, 3.0, 4.0];
         let input = [1.0, 2.0, 3.0];
+        let pool = ComputePool::new(1);
         let mut whole_state = ConvTranspose1dState::default();
-        let whole = conv_transpose1d_causal(&kernel, None, &input, 1, 3, 1, 4, 2, &mut whole_state)
-            .unwrap();
+        let whole = conv_transpose1d_causal(
+            &kernel,
+            None,
+            &input,
+            1,
+            3,
+            1,
+            4,
+            2,
+            &mut whole_state,
+            Some(&pool),
+        )
+        .unwrap();
         let mut split_state = ConvTranspose1dState::default();
-        let mut split =
-            conv_transpose1d_causal(&kernel, None, &input[..1], 1, 1, 1, 4, 2, &mut split_state)
-                .unwrap();
+        let mut split = conv_transpose1d_causal(
+            &kernel,
+            None,
+            &input[..1],
+            1,
+            1,
+            1,
+            4,
+            2,
+            &mut split_state,
+            Some(&pool),
+        )
+        .unwrap();
         split.extend(
-            conv_transpose1d_causal(&kernel, None, &input[1..], 1, 2, 1, 4, 2, &mut split_state)
-                .unwrap(),
+            conv_transpose1d_causal(
+                &kernel,
+                None,
+                &input[1..],
+                1,
+                2,
+                1,
+                4,
+                2,
+                &mut split_state,
+                Some(&pool),
+            )
+            .unwrap(),
         );
         assert_eq!(
             split
@@ -455,6 +591,99 @@ mod tests {
                 .iter()
                 .map(|value| value.to_bits())
                 .collect::<Vec<_>>()
+        );
+    }
+
+    /// The row partition must not change the convolution output. Non-zero
+    /// weights and a multi-row time axis make an overlapping or mis-ordered
+    /// range show up in the bits.
+    #[test]
+    fn causal_conv_is_bit_identical_across_pool_widths() {
+        let kernel: Vec<u16> = (0..3 * 4 * 5)
+            .map(|index| f32_to_f16(0.1 + index as f32 * 0.013))
+            .collect();
+        let bias: Vec<f32> = (0..5).map(|index| index as f32 * 0.125 - 0.25).collect();
+        let input: Vec<f32> = (0..4 * 23)
+            .map(|index| ((index as f32) * 0.37).sin())
+            .collect();
+        let single = ComputePool::new(1);
+        let multi = ComputePool::new(4);
+        let mut single_state = CausalConv1dState::default();
+        let one = conv1d_causal(
+            &kernel,
+            Some(&bias),
+            &input,
+            4,
+            23,
+            5,
+            3,
+            1,
+            &mut single_state,
+            &single,
+        )
+        .unwrap();
+        let mut multi_state = CausalConv1dState::default();
+        let four = conv1d_causal(
+            &kernel,
+            Some(&bias),
+            &input,
+            4,
+            23,
+            5,
+            3,
+            1,
+            &mut multi_state,
+            &multi,
+        )
+        .unwrap();
+        assert_eq!(
+            one.iter().map(|value| value.to_bits()).collect::<Vec<_>>(),
+            four.iter().map(|value| value.to_bits()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn causal_transpose_conv_is_bit_identical_across_pool_widths() {
+        let kernel: Vec<f32> = (0..4 * 5 * 4)
+            .map(|index| 0.05 + (index as f32) * 0.007)
+            .collect();
+        let bias: Vec<f32> = (0..5).map(|index| index as f32 * 0.1).collect();
+        let input: Vec<f32> = (0..4 * 7)
+            .map(|index| ((index as f32) * 0.21).cos())
+            .collect();
+        let single = ComputePool::new(1);
+        let multi = ComputePool::new(4);
+        let mut single_state = ConvTranspose1dState::default();
+        let one = conv_transpose1d_causal(
+            &kernel,
+            Some(&bias),
+            &input,
+            4,
+            7,
+            5,
+            4,
+            2,
+            &mut single_state,
+            Some(&single),
+        )
+        .unwrap();
+        let mut multi_state = ConvTranspose1dState::default();
+        let four = conv_transpose1d_causal(
+            &kernel,
+            Some(&bias),
+            &input,
+            4,
+            7,
+            5,
+            4,
+            2,
+            &mut multi_state,
+            Some(&multi),
+        )
+        .unwrap();
+        assert_eq!(
+            one.iter().map(|value| value.to_bits()).collect::<Vec<_>>(),
+            four.iter().map(|value| value.to_bits()).collect::<Vec<_>>()
         );
     }
 }

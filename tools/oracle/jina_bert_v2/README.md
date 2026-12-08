@@ -34,7 +34,31 @@ Jina v3/v5, other weights and accelerated paths are outside this result.
 and adds checkpoint names/capture only. It does not alter reference arithmetic
 or the original checkout. Its flags disable NEON, automatic vectorization,
 FMA contraction, weight repacking, BLAS, Accelerate, Metal and OpenMP.
-Use the installed Clang/CMake toolchain on macOS ARM64.
+
+The build has to be a **scalar** oracle, and that takes more than
+`GGML_NATIVE=OFF` (see
+[`docs/develop/REFERENCE_IMPLEMENTATIONS.md`](../../../docs/develop/REFERENCE_IMPLEMENTATIONS.md)):
+the script turns off ggml's own ISA defaults (`GGML_SSE42/AVX/AVX2/FMA/F16C/
+AVX512*/AVX_VNNI/AMX/CPU_ALL_VARIANTS`) and passes `-U__SSE2__`. The last one
+matters on x86-64, where SSE2 is baseline: ggml's `ggml_vec_cvar_f32` reduces
+the LayerNorm variance in f32 with a vector order under SSE2, while its scalar
+fallback (what ARM gets with `-U__ARM_NEON`) reduces in f64 sequentially.
+Without it the oracle differs from the repository by one ULP at the first
+LayerNorm checkpoint.
+
+The compiler can be clang or gcc: the flags that defeat the auto-vectorizer
+are spelled differently, so the script picks them from `$CC`, the way
+`tools/oracle/qwen_image_2_1/build_oracle.sh` does.
+
+The recorded run in [verification.json](verification.json) is the x86-64 one
+(`Linux-7.0.0-44-generic-x86_64`): it is the run the scripts above
+reproduce. The earlier record was macOS ARM64
+(`macOS-26.6.2-arm64`), where `-U__ARM_NEON` made the oracle scalar without
+the extra switches -- but that run predates #145, which dropped the
+oracle-matching mean-pooling path from `bert_family::compute` (the pooling
+now scales each token by 1/n_tokens and accumulates in f64 under
+`RMI_SCALAR=1`, exactly as llama.cpp's `ggml_mul_mat` over the mean weights
+does; the production path still sums in f32 first and then scales).
 
 ```sh
 LLAMA_CPP=/path/to/llama.cpp # checkout at the pinned commit above

@@ -73,7 +73,7 @@ impl TextRuntime for Lfm3TextRuntime {
         )?;
         let mut logits =
             session.forward_logits_chunked(&request.token_ids, self.options.prefill_batch_size)?;
-        let mut sampler = Lfm2MoeSampler::new();
+        let mut sampler = Lfm2MoeSampler::default();
         sampler.prime(&request.token_ids);
         let mut decoder = self.options.tokenizer.streaming_decoder(false);
         let mut text = String::new();

@@ -13,13 +13,21 @@ script_dir=$(cd "$(dirname "$0")" && pwd -P)
 # Applies checkpoint instrumentation and selects existing generic CPU kernels only.
 python3 "$script_dir/instrument.py" "$source_dir"
 cp "$script_dir/oracle.cpp" "$source_dir/longcat-oracle.cpp"
+# `GGML_NATIVE=OFF` alone is not a scalar oracle: it only drops
+# `-march=native`, while ggml's own defaults still enable AVX / AVX2 / FMA /
+# F16C / SSE4.2 (`INS_ENB` is ON unless the compiler defaults to non-native),
+# so the SIMD kernels compile in and the "scalar" oracle is a SIMD one. On
+# ARM the C flags below (`-U__ARM_NEON`) have the same effect, which is why a
+# conclusion recorded on ARM still stands; on x86 these switches are what
+# makes the build scalar. See tools/oracle/shared/build_llama_oracle.sh and
+# docs/develop/REFERENCE_IMPLEMENTATIONS.md.
 cmake -S "$source_dir" -B "$source_dir/build-longcat" \
     -DCMAKE_BUILD_TYPE=Release -DSD_BUILD_EXAMPLES=OFF -DSD_WEBP=OFF -DSD_WEBM=OFF \
     -DSD_METAL=OFF -DGGML_METAL=OFF -DGGML_ACCELERATE=OFF -DGGML_BLAS=OFF \
     -DGGML_CUDA=OFF -DGGML_VULKAN=OFF -DGGML_CPU_KLEIDIAI=OFF -DGGML_CPU_REPACK=OFF \
     -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF \
     '-DCMAKE_C_FLAGS=-ffp-contract=off -fno-vectorize -fno-slp-vectorize -U__ARM_NEON -U__ARM_NEON__ -U__ARM_FEATURE_MATMUL_INT8 -U__ARM_FEATURE_DOTPROD' \
-    '-DCMAKE_CXX_FLAGS=-ffp-contract=off -fno-vectorize -fno-slp-vectorize -U__ARM_NEON -U__ARM_NEON__ -U__ARM_FEATURE_MATMUL_INT8 -U__ARM_FEATURE_DOTPROD' >&2
+    '-DCMAKE_CXX_FLAGS=-ffp-contract=off -fno-vectorize -fno-slp-vectorize -U__ARM_NEON -U__ARM_NEON__ -U__ARM_FEATURE_MATMUL_INT8 -U__ARM_FEATURE_DOTPROD' >&2 -DGGML_SSE42=OFF -DGGML_AVX=OFF -DGGML_AVX2=OFF -DGGML_FMA=OFF -DGGML_F16C=OFF -DGGML_AVX512=OFF -DGGML_AVX512_VBMI=OFF -DGGML_AVX512_VNNI=OFF -DGGML_AVX512_BF16=OFF -DGGML_AVX_VNNI=OFF -DGGML_AMX=OFF -DGGML_CPU_ALL_VARIANTS=OFF
 cmake --build "$source_dir/build-longcat" --target longcat-oracle --parallel "${RMI_BUILD_JOBS:-4}" >&2
 
 printf '%s\n' "$source_dir/build-longcat/bin/longcat-oracle"

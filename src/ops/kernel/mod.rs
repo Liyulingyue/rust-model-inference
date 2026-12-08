@@ -733,6 +733,197 @@ mod prepared_rows_dequant_tests {
     use crate::core::tensor::GGMLType;
     use crate::core::thread_pool::ComputePool;
 
+    /// Does `compute()` actually run the closure on every worker?
+    ///
+    /// The matmul probes above show no scaling at all, which is either the
+    /// kernel refusing to split or the pool running one worker. This removes
+    /// the kernel from the question: a fixed amount of work is split by
+    /// `(ith, nth)` the way a kernel splits its rows, so the wall time should
+    /// fall with the thread count.
+    ///
+    /// Run with `cargo test --profile release-fast --lib pool_parallelism
+    /// -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing probe; needs a release build and --nocapture"]
+    fn pool_parallelism_probe() {
+        const TOTAL: u64 = 16_000_000;
+        for threads in [1usize, 2, 4, 8] {
+            let pool = ComputePool::new(threads);
+            // Warm the workers up so the measurement is not the first wake.
+            pool.compute(|_, _| {});
+            let t = std::time::Instant::now();
+            pool.compute(|ith, nth| {
+                let mut x = 0.0f64;
+                let mut i = ith as u64;
+                while i < TOTAL {
+                    x += ((i as f64) * 0.5).sqrt();
+                    i += nth as u64;
+                }
+                std::hint::black_box(x);
+            });
+            eprintln!(
+                "PROBE threads={threads:2}: {:?} ({:.2}x vs one thread)",
+                t.elapsed(),
+                6.7 / t.elapsed().as_secs_f64().max(1e-9)
+            );
+        }
+    }
+
+    /// How the pool's matmul throughput scales with the thread count.
+    ///
+    /// A decode step is one row against every weight in the model, so this is
+    /// bandwidth, not arithmetic: the question is how close `n` threads get
+    /// to the memory system's limit. The weight is Q8_0 and the activation is
+    /// prepared as Q8_0 -- the real decode path. (An F32 weight takes
+    /// `matmul_group`'s dequant branch, which is sequential on purpose, and
+    /// measures the reference path instead.)
+    ///
+    /// Run with `cargo test --profile release-fast --lib thread_scaling
+    /// -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing probe; needs a release build and --nocapture"]
+    fn thread_scaling_probe() {
+        let (n_in, n_out, rows) = (2048usize, 2048usize, 1usize);
+        // Q8_0: one f16 scale plus 32 i8 per 32 values.
+        let blocks = n_in * n_out / 32;
+        let mut bytes = Vec::with_capacity(blocks * 34);
+        for block in 0..blocks {
+            bytes.extend_from_slice(&crate::ops::f32_to_f16(0.01).to_le_bytes());
+            for lane in 0..32 {
+                bytes.push((((block * 32 + lane) * 7 % 127) as i8) as u8);
+            }
+        }
+        let weight = Weight::from_quantized(QuantizedTensor::from_bytes(
+            &bytes,
+            GGMLType::Q8_0,
+            n_in,
+            n_out,
+        ));
+        let input: Vec<f32> = (0..rows * n_in).map(|i| (i as f32 * 0.011).cos()).collect();
+        let mut prepared = PreparedRows::new(rows, n_in);
+        prepared
+            .prepare(&input, rows, n_in, true, false)
+            .expect("prepare");
+        let weight_bytes = bytes.len() as f64;
+        let mut best = f64::INFINITY;
+        for threads in [1usize, 2, 4, 8, 12, 16] {
+            let pool = ComputePool::new(threads);
+            let mut out = vec![0.0f32; rows * n_out];
+            for _ in 0..8 {
+                prepared
+                    .matmul_group(&input, [(&weight, &mut out[..])], &pool)
+                    .unwrap();
+            }
+            let reps = 100u32;
+            let mut fastest = f64::INFINITY;
+            for _ in 0..reps {
+                let t = std::time::Instant::now();
+                prepared
+                    .matmul_group(&input, [(&weight, &mut out[..])], &pool)
+                    .unwrap();
+                fastest = fastest.min(t.elapsed().as_secs_f64());
+            }
+            let gbs = weight_bytes / fastest / 1e9;
+            best = best.min(fastest);
+            eprintln!(
+                "PROBE threads={threads:2}: {:.3} ms/projection, {gbs:.1} GB/s \
+                 ({:.2}x vs one thread)",
+                fastest * 1e3,
+                best / fastest,
+            );
+        }
+    }
+
+    /// What one `compute()` dispatch costs on this machine, and what grouping
+    /// four projections into it buys, at three projection sizes.
+    ///
+    /// TODO-052's argument is that a decode step is dispatch-bound: 785
+    /// dispatches per token, ~26 us of fixed cost each, against 12-98 us of
+    /// work per projection per worker. The fixed cost does not depend on the
+    /// shape, so whether grouping pays depends entirely on how big the
+    /// projections are -- this measures both ends.
+    ///
+    /// Run with `cargo test --profile release-fast --lib dispatch_overhead
+    /// -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing probe; needs a release build and --nocapture"]
+    fn dispatch_overhead_probe() {
+        let pool = ComputePool::new(8);
+        // (n_in, n_out): negligible work, a small model's projection, a large
+        // model's projection. F32 weights: 4 bytes per element.
+        for (n_in, n_out) in [(32usize, 8usize), (1024, 1024), (2048, 2048)] {
+            let rows = 1usize;
+            let data: Vec<f32> = (0..n_in * n_out)
+                .map(|i| (((i * 7) % 101) as f32 - 50.0) * 0.01)
+                .collect();
+            let bytes = f32_weight(&data, n_in, n_out);
+            let weight = Weight::from_f32_bytes(&bytes, n_in, n_out).expect("f32 weight");
+            let input: Vec<f32> = (0..rows * n_in).map(|i| (i as f32 * 0.011).cos()).collect();
+            let mut prepared = PreparedRows::new(rows, n_in);
+            prepared
+                .prepare_f32(&input, rows, n_in)
+                .expect("prepare_f32");
+
+            let mut single = vec![0.0f32; rows * n_out];
+            for _ in 0..8 {
+                prepared
+                    .matmul_group(&input, [(&weight, &mut single[..])], &pool)
+                    .unwrap();
+            }
+            let reps = 300u32;
+            let t = std::time::Instant::now();
+            for _ in 0..reps {
+                prepared
+                    .matmul_group(&input, [(&weight, &mut single[..])], &pool)
+                    .unwrap();
+            }
+            let one = t.elapsed() / reps;
+
+            let mut a = vec![0.0f32; rows * n_out];
+            let mut b = vec![0.0f32; rows * n_out];
+            let mut c = vec![0.0f32; rows * n_out];
+            let mut d = vec![0.0f32; rows * n_out];
+            for _ in 0..8 {
+                prepared
+                    .matmul_group(
+                        &input,
+                        [
+                            (&weight, &mut a[..]),
+                            (&weight, &mut b[..]),
+                            (&weight, &mut c[..]),
+                            (&weight, &mut d[..]),
+                        ],
+                        &pool,
+                    )
+                    .unwrap();
+            }
+            let t = std::time::Instant::now();
+            for _ in 0..reps {
+                prepared
+                    .matmul_group(
+                        &input,
+                        [
+                            (&weight, &mut a[..]),
+                            (&weight, &mut b[..]),
+                            (&weight, &mut c[..]),
+                            (&weight, &mut d[..]),
+                        ],
+                        &pool,
+                    )
+                    .unwrap();
+            }
+            let four = t.elapsed() / reps;
+
+            let separate = one.as_secs_f64() * 4.0;
+            eprintln!(
+                "PROBE {n_in}x{n_out}: one={one:?} four_grouped={four:?} \
+                 four_separate~={separate:.6}s saved={:.0}% per_projection_work~={:?}",
+                100.0 * (separate - four.as_secs_f64()) / separate,
+                one.saturating_sub(four / 4),
+            );
+        }
+    }
+
     fn f32_weight(data: &[f32], n_in: usize, n_out: usize) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(data.len() * 4);
         for value in data {

@@ -125,7 +125,7 @@ pub fn run_funasr_cli(options: &CliOptions, prefill_batch_size: usize) -> Result
     let wins: Vec<(usize, usize)> = if let Some(vad_path) = options.vad.as_deref() {
         let vad_source: Arc<dyn TensorSource> =
             Arc::from(open_or_exit(vad_path, ComponentRole::Mmproj));
-        let vad = FsmnVad::new(Arc::clone(&vad_source))?;
+        let vad = FsmnVad::new(Arc::clone(&vad_source), Arc::clone(&pool))?;
         let max_seg_ms = if options.vad_maxseg > 0 {
             options.vad_maxseg
         } else {

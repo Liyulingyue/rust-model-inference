@@ -17,6 +17,14 @@ git -C "$clone" apply --check "$script_dir/stable-diffusion-trace.patch"
 git -C "$clone/ggml" apply --check "$script_dir/ggml-trace.patch"
 git -C "$clone" apply "$script_dir/stable-diffusion-trace.patch"
 git -C "$clone/ggml" apply "$script_dir/ggml-trace.patch"
+# `GGML_NATIVE=OFF` alone is not a scalar oracle: it only drops
+# `-march=native`, while ggml's own defaults still enable AVX / AVX2 / FMA /
+# F16C / SSE4.2 (`INS_ENB` is ON unless the compiler defaults to non-native),
+# so the SIMD kernels compile in and the "scalar" oracle is a SIMD one. On
+# ARM the C flags below (`-U__ARM_NEON`) have the same effect, which is why a
+# conclusion recorded on ARM still stands; on x86 these switches are what
+# makes the build scalar. See tools/oracle/shared/build_llama_oracle.sh and
+# docs/develop/REFERENCE_IMPLEMENTATIONS.md.
 cmake -S "$clone" -B "$clone/build" -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_C_FLAGS='-U__ARM_NEON -U__ARM_NEON__ -ffp-contract=off' \
     -DCMAKE_CXX_FLAGS='-U__ARM_NEON -U__ARM_NEON__ -ffp-contract=off' \
@@ -26,6 +34,7 @@ cmake -S "$clone" -B "$clone/build" -DCMAKE_BUILD_TYPE=Release \
     -DGGML_NATIVE=OFF -DGGML_CPU_REPACK=OFF \
     -DGGML_AVX=OFF -DGGML_AVX2=OFF -DGGML_AVX512=OFF \
     -DGGML_FMA=OFF -DGGML_F16C=OFF -DGGML_SSE42=OFF \
-    -DSD_SERVER_BUILD_FRONTEND=OFF >&2
+    -DSD_SERVER_BUILD_FRONTEND=OFF >&2 \
+    -DGGML_AVX512_VBMI=OFF -DGGML_AVX512_VNNI=OFF -DGGML_AVX512_BF16=OFF -DGGML_AVX_VNNI=OFF -DGGML_AMX=OFF -DGGML_CPU_ALL_VARIANTS=OFF
 cmake --build "$clone/build" --target sd-cli --parallel "${RMI_BUILD_JOBS:-8}" >&2
 printf '%s\n' "$clone/build/bin/sd-cli"

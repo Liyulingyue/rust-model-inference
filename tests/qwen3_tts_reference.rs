@@ -50,6 +50,7 @@ fn causal_transpose_conv_uses_ggml_neon_dot_order() {
         2,
         2,
         &mut ConvTranspose1dState::default(),
+        Some(&rust_model_inference::ComputePool::new(1)),
     )
     .unwrap();
 

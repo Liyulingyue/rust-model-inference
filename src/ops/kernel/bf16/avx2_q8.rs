@@ -134,7 +134,20 @@ mod tests {
         out
     }
 
+    /// The kernels under test are `#[target_feature(enable = "avx2", enable =
+    /// "fma")]`. On a host without AVX2 the first AVX2 instruction traps with
+    /// SIGILL, which kills the whole test process -- and with it every test
+    /// queued after this one, so the failure list comes out incomplete. Same
+    /// shape as the AVX-512 guard in `avx512.rs`.
+    fn avx2_available() -> bool {
+        crate::ops::has_avx2_fma()
+    }
+
     fn assert_avx2_eq_scalar(label: &str, weight: &[u8], input: &[f32], n_in: usize, n_out: usize) {
+        if !avx2_available() {
+            return;
+        }
+
         let mut avx2_out = vec![0.0f32; n_out];
         let mut scalar_out = vec![0.0f32; n_out];
         // Quantize the F32 input to Q8 (32-element blocks).

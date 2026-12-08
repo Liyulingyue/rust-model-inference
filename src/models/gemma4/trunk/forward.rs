@@ -1008,6 +1008,44 @@ pub(super) fn matmul(
     ensure_finite(name, output)
 }
 
+/// Normalize the selected experts' router weights to sum to one.
+///
+/// The reference implementation for this model is the pinned llama.cpp (the
+/// oracle in `tools/oracle/gemma4/` is built from it), and its MoE path
+/// normalizes the top-k weights with `ggml_sum_rows` -> `ggml_clamp` ->
+/// `ggml_div`. `ggml_sum_rows` accumulates in f64 and narrows the
+/// accumulator to f32 before the divide, and clamps the sum at 2^-14 first:
+/// at the pinned commit `3173a564` that is `ggml_vec_sum_f32`
+/// (`ggml/src/ggml-cpu/vec.h:1495`), a plain `ggml_float` loop with no SIMD
+/// variant, so this step does not depend on the host's ISA.
+///
+/// Summing the weights in f32 instead drops terms that are below the running
+/// sum's ULP, so the two contracts disagree by about two ULP on the expert
+/// weights -- the magnitude that flips an expert at a near-tie, and the
+/// magnitude the `ggml_sum_rows` comment in the sibling MoE trunks calls
+/// out. The f64 accumulation is also the more accurate of the two, so
+/// following the reference here costs nothing.
+///
+/// Note that this is *not* "ggml is the gold standard": the repository's
+/// rule is not to adopt ggml's accumulation structure by default (prefer
+/// `dot_f32` over `dot_f32_ggml`), and the authority order is upstream
+/// implementation > pinned llama.cpp > this repository's own reference. Only
+/// the pinned llama.cpp is available for this model today; if the upstream
+/// Gemma 4 implementation ever becomes the declared reference, this step has
+/// to be re-checked against it.
+///
+/// The clamp is not cosmetic either: without it a token whose chosen
+/// weights sum to ~0 divides by ~0 and the routed output goes non-finite.
+pub(crate) fn normalize_expert_weights(weights: &mut [f32]) {
+    /// `ggml_clamp(ctx0, weights_sum, 2^-14, INFINITY)`.
+    const SUM_FLOOR: f32 = 6.103_515_6e-5;
+    let sum = weights.iter().map(|&w| f64::from(w)).sum::<f64>() as f32;
+    let sum = sum.max(SUM_FLOOR);
+    for w in weights.iter_mut() {
+        *w /= sum;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn forward_moe_expert(
     moe: &super::weights::Gemma4MoELayer,
@@ -1060,10 +1098,7 @@ fn forward_moe_expert(
 
     // Normalize weights to sum=1.
     let mut weights: Vec<f32> = selection.iter().map(|&(_, p)| p).collect();
-    let w_sum: f32 = weights.iter().sum::<f32>().max(6.103515625e-5);
-    for w in weights.iter_mut() {
-        *w /= w_sum;
-    }
+    normalize_expert_weights(&mut weights);
 
     let selected: Vec<usize> = selection.iter().map(|&(e, _)| e).collect();
 

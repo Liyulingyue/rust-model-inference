@@ -1114,7 +1114,7 @@ async fn speech(
         };
         let prompt = talker.prepare_prompt(&input, language, speaker.as_deref())?;
         let predictor = CodePredictor::from_source(mmproj.as_ref())?;
-        let decoder = Code2WavDecoder::from_source(mmproj.as_ref())?;
+        let decoder = Code2WavDecoder::from_source(mmproj.as_ref(), talker.pool())?;
         let frames = synthesize_tts_frames(&talker, &predictor, &prompt, max_tokens, temperature)?;
         let waveform = decoder.decode(&frames)?;
         encode_wav_pcm16_channels(&waveform, WAVEFORM_SAMPLE_RATE, 1)

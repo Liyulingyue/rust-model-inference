@@ -23,7 +23,8 @@ fn main() -> Result<(), String> {
     );
 
     let _rvq = RvqDecoder::from_source(source.as_ref())?;
-    let dac = DacDecoder::from_source(source.as_ref())?;
+    let pool = Arc::new(rust_model_inference::ComputePool::new(1));
+    let dac = DacDecoder::from_source(source.as_ref(), pool)?;
 
     // Feed 30 timesteps of sine wave as RVQ-decoded embedding (512-dim per step).
     // The point is to see if DAC output is structured or pure noise.

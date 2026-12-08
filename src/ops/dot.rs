@@ -1763,6 +1763,9 @@ mod tests {
     #[test]
     #[ignore = "timing probe"]
     fn bf16_dot_timing_split() {
+        if !crate::ops::has_avx2_fma() {
+            return;
+        }
         use std::time::Instant;
         let n = 2048usize;
         let mut a = vec![0.01f32; n];

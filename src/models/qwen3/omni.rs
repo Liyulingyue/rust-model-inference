@@ -36,6 +36,7 @@ struct AudioLayer {
 pub struct Qwen25OmniAudioModel {
     _source: Arc<dyn TensorSource>,
     config: Qwen25OmniAudioConfig,
+    pool: Arc<ComputePool>,
     conv1: Conv1dWeights,
     conv2: Conv1dWeights,
     positions: Vec<f32>,
@@ -45,7 +46,10 @@ pub struct Qwen25OmniAudioModel {
 }
 
 impl Qwen25OmniAudioModel {
-    pub fn from_source(source: Arc<dyn TensorSource>) -> Result<Self, String> {
+    pub fn from_source(
+        source: Arc<dyn TensorSource>,
+        pool: Arc<ComputePool>,
+    ) -> Result<Self, String> {
         let config = Qwen25OmniAudioConfig::from_source(source.as_ref())?;
         let conv1 = load_conv1d(&source, "a.conv1d.1", config.mel_bins, config.hidden)?;
         let conv2 = load_conv1d(&source, "a.conv1d.2", config.hidden, config.hidden)?;
@@ -126,6 +130,7 @@ impl Qwen25OmniAudioModel {
         Ok(Self {
             _source: source,
             config,
+            pool,
             conv1,
             conv2,
             positions,
@@ -254,15 +259,27 @@ impl Qwen25OmniAudioModel {
                 self.config.epsilon,
                 &mut normed,
             )?;
-            layer
-                .q
-                .project_f16(&normed, layout.post_conv_tokens, &mut q, false)?;
-            layer
-                .k
-                .project_f16(&normed, layout.post_conv_tokens, &mut k, false)?;
-            layer
-                .v
-                .project_f16(&normed, layout.post_conv_tokens, &mut v, false)?;
+            layer.q.project_f16_with_pool(
+                &normed,
+                layout.post_conv_tokens,
+                &mut q,
+                false,
+                &self.pool,
+            )?;
+            layer.k.project_f16_with_pool(
+                &normed,
+                layout.post_conv_tokens,
+                &mut k,
+                false,
+                &self.pool,
+            )?;
+            layer.v.project_f16_with_pool(
+                &normed,
+                layout.post_conv_tokens,
+                &mut v,
+                false,
+                &self.pool,
+            )?;
             block_attention_into(
                 &q,
                 &k,
@@ -275,9 +292,13 @@ impl Qwen25OmniAudioModel {
                 &mut scores,
                 &mut attention,
             )?;
-            layer
-                .output
-                .project_f16(&attention, layout.post_conv_tokens, &mut update, false)?;
+            layer.output.project_f16_with_pool(
+                &attention,
+                layout.post_conv_tokens,
+                &mut update,
+                false,
+                &self.pool,
+            )?;
             add_residual(&mut hidden, &update)?;
             layer_norm_rows(
                 &hidden,
@@ -286,13 +307,21 @@ impl Qwen25OmniAudioModel {
                 self.config.epsilon,
                 &mut normed,
             )?;
-            layer
-                .up
-                .project_f16(&normed, layout.post_conv_tokens, &mut ffn_up, false)?;
+            layer.up.project_f16_with_pool(
+                &normed,
+                layout.post_conv_tokens,
+                &mut ffn_up,
+                false,
+                &self.pool,
+            )?;
             apply_gelu_erf(&mut ffn_up)?;
-            layer
-                .down
-                .project_f16(&ffn_up, layout.post_conv_tokens, &mut ffn_down, false)?;
+            layer.down.project_f16_with_pool(
+                &ffn_up,
+                layout.post_conv_tokens,
+                &mut ffn_down,
+                false,
+                &self.pool,
+            )?;
             add_residual(&mut hidden, &ffn_down)?;
         }
 
@@ -316,8 +345,13 @@ impl Qwen25OmniAudioModel {
         ));
 
         let mut projected = Vec::new();
-        self.projector
-            .project_f16(&normed, layout.output_rows, &mut projected, false)?;
+        self.projector.project_f16_with_pool(
+            &normed,
+            layout.output_rows,
+            &mut projected,
+            false,
+            &self.pool,
+        )?;
         if projected.iter().any(|value| !value.is_finite()) {
             return Err("Non-finite Qwen2.5-Omni audio projection".into());
         }
@@ -417,15 +451,27 @@ impl Qwen25OmniAudioModel {
                 self.config.epsilon,
                 &mut normed,
             )?;
-            layer
-                .q
-                .project_f16(&normed, layout.post_conv_tokens, &mut q, true)?;
-            layer
-                .k
-                .project_f16(&normed, layout.post_conv_tokens, &mut k, true)?;
-            layer
-                .v
-                .project_f16(&normed, layout.post_conv_tokens, &mut v, true)?;
+            layer.q.project_f16_with_pool(
+                &normed,
+                layout.post_conv_tokens,
+                &mut q,
+                true,
+                &self.pool,
+            )?;
+            layer.k.project_f16_with_pool(
+                &normed,
+                layout.post_conv_tokens,
+                &mut k,
+                true,
+                &self.pool,
+            )?;
+            layer.v.project_f16_with_pool(
+                &normed,
+                layout.post_conv_tokens,
+                &mut v,
+                true,
+                &self.pool,
+            )?;
             full_attention_into(
                 &q,
                 &k,
@@ -436,9 +482,13 @@ impl Qwen25OmniAudioModel {
                 &mut scores,
                 &mut attention,
             )?;
-            layer
-                .output
-                .project_f16(&attention, layout.post_conv_tokens, &mut update, true)?;
+            layer.output.project_f16_with_pool(
+                &attention,
+                layout.post_conv_tokens,
+                &mut update,
+                true,
+                &self.pool,
+            )?;
             add_residual(&mut hidden, &update)?;
             layer_norm_rows(
                 &hidden,
@@ -447,13 +497,21 @@ impl Qwen25OmniAudioModel {
                 self.config.epsilon,
                 &mut normed,
             )?;
-            layer
-                .up
-                .project_f16(&normed, layout.post_conv_tokens, &mut ffn_up, true)?;
+            layer.up.project_f16_with_pool(
+                &normed,
+                layout.post_conv_tokens,
+                &mut ffn_up,
+                true,
+                &self.pool,
+            )?;
             apply_gelu_erf(&mut ffn_up)?;
-            layer
-                .down
-                .project_f16(&ffn_up, layout.post_conv_tokens, &mut ffn_down, true)?;
+            layer.down.project_f16_with_pool(
+                &ffn_up,
+                layout.post_conv_tokens,
+                &mut ffn_down,
+                true,
+                &self.pool,
+            )?;
             add_residual(&mut hidden, &ffn_down)?;
         }
 
@@ -477,8 +535,13 @@ impl Qwen25OmniAudioModel {
         ));
 
         let mut projected = Vec::new();
-        self.projector
-            .project_f16(&normed, layout.output_rows, &mut projected, true)?;
+        self.projector.project_f16_with_pool(
+            &normed,
+            layout.output_rows,
+            &mut projected,
+            true,
+            &self.pool,
+        )?;
         if projected.iter().any(|value| !value.is_finite()) {
             return Err("Non-finite Qwen2.5-Omni audio projection".into());
         }
@@ -501,22 +564,20 @@ pub fn encode_audio(
     if samples.is_empty() || samples.iter().any(|sample| !sample.is_finite()) {
         return Err("Audio samples must be non-empty and finite".into());
     }
+    let n_threads = if threads == 0 {
+        std::thread::available_parallelism()
+            .map(|value| value.get())
+            .unwrap_or(1)
+    } else {
+        threads
+    };
+    let pool = Arc::new(ComputePool::new(n_threads));
     if source
         .metadata("clip.audio.projector_type")
         .and_then(MetaValue::to_string_val)
         .is_some_and(|value| value == "qwen3a")
     {
-        let n_threads = if threads == 0 {
-            std::thread::available_parallelism()
-                .map(|value| value.get())
-                .unwrap_or(1)
-        } else {
-            threads
-        };
-        let model = Qwen3AudioModel::from_source(
-            Arc::clone(&source),
-            Arc::new(ComputePool::new(n_threads)),
-        )?;
+        let model = Qwen3AudioModel::from_source(Arc::clone(&source), Arc::clone(&pool))?;
         let windows =
             log_mel_windows(samples).map_err(|error| format!("Audio Mel error: {error:?}"))?;
         return Ok(model.encode(&windows)?.values);
@@ -531,7 +592,7 @@ pub fn encode_audio(
     // GGUF behavior. Long audio is bounded by the LLM's max sequence
     // length (32768 for jina-v5-omni-small → ~22 minutes of pure
     // audio at 25 tokens/s).
-    let model = Qwen25OmniAudioModel::from_source(source)?;
+    let model = Qwen25OmniAudioModel::from_source(source, pool)?;
     let chunk_samples = WHISPER_CHUNK * HOP;
     let mut all_projected = Vec::new();
     let mut start = 0usize;
