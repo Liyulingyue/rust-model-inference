@@ -242,16 +242,40 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       **position 0 的 logits 逐位差 1.4e-06（rms/尺度 2.2e-07，ULP 级）**、
       **贪心 token 相同**；但 **position ≥1 的 logits 相对 rms 差 3–7%**（不是舍入）。
       仓库自己的 batch=1 与 batch=64 **完全相同**（0 差异），所以差异在
-      「仓库实现 vs llama.cpp」这一侧；**目前无法定位到具体算子** —— 两侧的逐层
-      检查点名字不同源（见 ③），没有共同的可比项。**这是新的开口项**：要么把
-      仓库侧的 trace 改成 dump llama.cpp 的图标签，要么给 oracle 也 dump 一份
-      仓库侧的命名，两边才有可定位的共同点。
+      「仓库实现 vs llama.cpp」这一侧。
+      **2026-12-08 续：判据本身要改 —— llama.cpp 不是 Qwen3 的权威参考。**
+      `GGML_PARITY_BOUNDARY.md` 的权威顺序是「**官方实现** > pinned llama.cpp >
+      仓库自写参考」，而 Qwen3 声明的参考是**官方实现**（仓库里就有
+      `tools/oracle/qwen3/pytorch_qwen3.py`）⇒ **拿 llama.cpp 当判据就是用错了
+      参考**。已改用官方 PyTorch 实现做三方对照（官方权重从 ModelScope 取
+      `Qwen/Qwen3-0.6B` 的 safetensors，CPU float32）：
+
+      | prompt | 官方 PyTorch | 仓库（标量 / AVX2） | llama.cpp |
+      |---|---|---|---|
+      | `17 + 25 =` | 8 个 token | **同** | 同 |
+      | `The capital of France is` | 8 个 token | **同** | 同 |
+      | `你好` | 8 个（含 EOS） | 同（我们不发 EOS 就停） | 同 |
+
+      ⇒ **三个实现逐 token 全同**（24 个生成 token 一个没翻）✓✓ ⇒ 那 3–7% 的
+      logit 差异是「两个合理实现之间的差异」，**不是我们这侧的缺陷** ✓✓：
+      在**同一份 BF16 权重**上与官方参考比，仓库与 llama.cpp 离官方参考的距离
+      **基本相同**（0.6–1.7% 相对 rms，逐 position），仓库在靠后的 position 略近。
+      ⇒ **已加可复现的对照**：`tools/oracle/qwen3/compare_pytorch.py`（官方 PyTorch
+      vs 仓库，贪心 token 级；llama.cpp 作为可选的第三条腿）+ 记录
+      `tools/oracle/qwen3/validation.md`。
+      **不再开的**：原计划「让官方实现在同一份量化权重上跑（把 GGUF 的 Q4_0 反量化
+      进 PyTorch）」以拿到位级结论 —— **撤销**：那正是
+      [GGML_PARITY_BOUNDARY.md](GGML_PARITY_BOUNDARY.md) 说的「用诊断判据去卡验收
+      判据」。逐位对拍的价值在**排 bug**（定位第一个分叉点），不是逐模型对齐的目标；
+      量化本身就是比特损失的事，位级结论既产不出也判不了分。**Qwen3 的验收判据就是
+      上面那个 token 级对照** ✓（官方实现 + 仓库一致，llama.cpp 作为第三条腿），
+      标量 oracle + trace 对照**保留为诊断工具**：真出现分歧时用它二分定位。
       **顺带的可复现配方**（供下一个人省时间）：仓库侧
       `RMI_SCALAR=1 RMI_PARITY_TRACE=... rust-model-inference --model <gguf>
       --prompt "<同一段 prompt>" --max-tokens 1 --dump-logits --kv-cache f32
       --temp 0 --prefill-batch-size 64`（trace 需要 `--features parity-trace`），
       oracle 侧 `RMI_PARITY_TRACE=... llama-eval-callback -m <gguf> -f <带模板的
-      文本> -n 1`。
+      文本> -n 1`；官方参考侧用 `tools/oracle/qwen3/compare_pytorch.py`。
 - [ ] **Q8_K 激活量化器：两份实现要收敛成一份** — `quantize_row_q8_k_scalar_into`（标量）与
       `quantize_row_q8_k_ggml_into`（ggml 的带符号契约，ERNIE 在用）是同一契约的两份实现；
       契约差异已修（2026-10-15，守卫
@@ -318,7 +342,7 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       **待办**：用**真标量** oracle（`tools/oracle/gemma4/build_oracle.sh` 的开关已在
       #120 那条分支补齐）重录 gemma4 的 reference，并按 `RMI_SCALAR=1` 比对。
 
-- [ ] **AVX2 kernel 与 ggml 参考实现不逐位一致（已定位到入口，未定位到具体 kernel）** —
+- [~] **AVX2 kernel 与 ggml 参考实现不逐位一致（已定位到入口；具体 kernel 的定位是诊断项，按需再做）** —
       测量：15 个稠密 LFM2 GGUF，Rust 不设 `RMI_SCALAR`（走 AVX2）vs 标量 oracle，**12/15 greedy 一致**；
       `RMI_SCALAR=1` 下是 **15/15**。失配三个的 top-2 间距为 **6.6e-3 ~ 9.6e-3 相对**（比 f32 epsilon 高三四个量级），
       属真实算术差异而非近平局；其中 `LFM2.5-2.6B-Q4_K_M` **第 0 个生成 token 就分歧**。
@@ -330,6 +354,11 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       但那些只用合成的小 block，覆盖不了真实多行 / 真实权重的累加顺序。
       **未办**：尚未定位到具体 kernel。下一步是用真实 GGUF 权重构一个
       针对 `conv_in_proj` 矩阵乘的 scalar/AVX2 对照测试（而不是合成 block），该测试应能直接拍住求和顺序。
+      **按判据这不是验收的缺口**：[GGML_PARITY_BOUNDARY.md](GGML_PARITY_BOUNDARY.md) 写得很清楚 ——
+      逐位对拍的价值在**诊断**（定位第一个分叉点），验收看的是**行为是否合理**。AVX2 这条的行为级验收
+      已经成立：12/15 greedy 一致，失配的三处 top-2 间距 6.6e-3 ~ 9.6e-3（不是近平局的随机翻），
+      两种输出都合理（`"2"` vs `"2."`），差的只是性能取舍 ⇒ **「定位到具体 kernel」降级为诊断项**：
+      将来真出现需要定位的分歧时再做，不作为未完成项挂着。
       **机制已看懂，但未定位到具体 kernel**：`vec_dot_q4k_q8k_avx2` 每个 block 用
       `_mm256_fmadd_ps(vd, sumi, acc)` 累加（**FMA，单次舍入**），最后走 `hsum_ps` 树形归约；
       标量路径是逐 block `sumf += d * sumi`（**两次舍入**）。两者算的是同一个和，
@@ -339,6 +368,9 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       但**AVX2 快 12.5 倍**。要让 AVX2 与标量 oracle 逐位一致，就要拉掉 FMA 和树形归约，
       代价是吞吐掉一个数量级。**不建议改**；应该把「逐位对齐」明确限定在
       `RMI_SCALAR=1`，并在文档里写清“默认 AVX2 路径不在逐位契约内”。
+      **文档部分已完成**（2026-12-08 核对）：[REFERENCE_IMPLEMENTATIONS.md](REFERENCE_IMPLEMENTATIONS.md)
+      的「仓库侧必须带 `RMI_SCALAR=1`」与「AVX2 的 FMA 单次舍入与标量的两次舍入之差属于
+      「性能与精度的取舍」，不在逐位契约内」两句已经把这件事写清 ✓。
       **影响范围**：当前所有逐位结论都只在标量下成立。真实用户在有 AVX2 的机器上跑的是
       这条路径，**与 oracle 存在 ULP 级差异**，并会在近平局处翻转为 token 级分歧。
 
@@ -394,6 +426,10 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
 - [ ] **35B 视觉塔未与 oracle 做数值对照** — 1B 的 `pos_embed` 逐位比过，35B 完全没有。
       projector 代码零改动（两个尺寸共用同一 `minicpmv4_7` 实现，仅 `projection_dim`
       1024 → 2048），但 2048 维输出、`attn_post_norm` 全层 checkpoint 都没验证过。
+      **对照按判据做**：MiniCPM-V 4.7 的声明参考就是 llama.cpp（`docs/MODEL_LIST.md` 的
+      「参考实现」列），所以与 oracle 对照本身是对的；但**验收看行为**（视觉塔输出与参考在容差内、
+      生成结果合理），**位级对照只是诊断手段**（真出分歧时用来二分到第一个分叉张量）——
+      不要把「没做位级对照」当成未验收。
 - [ ] **`qwen35moe` 的 Vulkan 整模数值验收未完成** — 共享路径已接入 GPU expert 投影与
       host 路由/归约。Holo4 在 M3 Max / RADV NAVI31 的 MoE 分层和 batch/reset 检查通过，
       整模 logits 的 0.02 CPU/GPU 门槛仍失败；此 MiniCPM 权重尚未验证 GPU。
@@ -2497,13 +2533,25 @@ HOST→COMPUTE barrier 时能否看见写入只取决于速度；旧 kernel 每�
 因此自动分发的策略应当是**实测驱动**，不是按尺寸猜：
 
 1. **先量设备忙不忙**。本机 GPU 常驻 85% 利用率时，GPU 路径在任何尺寸都不该被选中。
-   可以用首 token 的实测延迟对比 CPU 基线，落后就回退——现在只有「logit 逐位一致」
-   的 contract 门，没有「谁更快」的门。
+   可以用首 token 的实测延迟对比 CPU 基线，落后就回退——现在只有**算子级精确性**的
+   contract 门（`src/vulkan/ops.rs` 的 `check_attention_scores_match_cpu_reduction` /
+   `check_softmax_f16_rounding` / `check_attention_value_reduction` / Q8_0 tie-even /
+   Q8_K 精确性），它的**效果**是让设备路径与 CPU 逐位一致（整模 logits relative L2 = 0，
+   见 [UNIFIED_COMPUTE_VALIDATION.md](UNIFIED_COMPUTE_VALIDATION.md)），**但没有「谁更快」的门**。
 2. **把 setup 成本算进去**。host→device 上传实测只有 5–9 GB/s（PCIe 路径在这台
    统一内存机器上不快），8B 的 7.5 GB 权重上传就要 1 s 起步；一次性的 CLI 短跑
    永远摊不平，serving 才能。策略需要知道预期 token 数。
 3. **contract 门先修**。4B 现在直接被拒（合同门），在数值对齐修好之前，
    任何尺寸相关的策略表都是空谈。
+   **门的口径要说清**：它是**逐位硬拒**（设备与 CPU 的算子输出不一致就整模拒用），
+   而**同一份量化漂移在别的架构上已经被接受**（[UNIFIED_COMPUTE_VALIDATION.md](UNIFIED_COMPUTE_VALIDATION.md)
+   第 110–112 行：设备 Q8_0 kernel 与 CPU 本来就不逐位一致，那套漂移在这些架构的纯文本路径上
+   已被接受）⇒ 两条出路，判据上都能站住：(a) 把设备算子修到与 CPU 逐位一致；
+   (b) 把门从「逐位硬拒」改成「**误差界 + 记录漂移**」，与已接受漂移的架构一致。
+   **倾向 (a)**：这个门保护的是「设备的归约/舍入契约与 CPU 不同」这类差异，改算子比放宽门划算；
+   而设备路径的**验收**判据本来就该是误差界（[GGML_PARITY_BOUNDARY.md](GGML_PARITY_BOUNDARY.md)），
+   逐位在这里是**诊断手段** —— 顺带记一句取舍：(a) 保留「同一个输入在两个后端给同一个答案」
+   这个更强的产品性质，(b) 放弃它、只保证误差界内。
 
 顺带记一条实测的坑：这台机器上任何「GPU 更快/更慢」的结论都必须附带
 **当次测量的 GPU 利用率**，否则数据没有可比性——合同门/线程等待/自动分发这几条里的数字都受此影响。
