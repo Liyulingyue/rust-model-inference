@@ -484,8 +484,8 @@ static DISPATCH_TRACE_COUNTS: [std::sync::atomic::AtomicU64; OPERATOR_SHADERS.le
 const DISPATCH_LOG_CAPACITY: usize = 4096;
 
 #[cfg(feature = "vulkan")]
-static DISPATCH_LOG: [std::sync::atomic::AtomicU64; DISPATCH_LOG_CAPACITY * 6] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; DISPATCH_LOG_CAPACITY * 6];
+static DISPATCH_LOG: [std::sync::atomic::AtomicU64; DISPATCH_LOG_CAPACITY * 7] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; DISPATCH_LOG_CAPACITY * 7];
 
 #[cfg(feature = "vulkan")]
 static DISPATCH_LOG_LEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -604,7 +604,12 @@ pub(crate) fn dispatch_log_enabled() -> bool {
 
 /// Record one bound dispatch. `pipeline` is the `OPERATOR_SHADERS` index.
 #[cfg(feature = "vulkan")]
-pub(crate) fn dispatch_log_push(pipeline: usize, set: u64, grid: [u32; 3]) {
+pub(crate) fn dispatch_log_push(
+    pipeline: usize,
+    set: u64,
+    grid: [u32; 3],
+    layout: GpuWeightLayout,
+) {
     use std::sync::atomic::Ordering::Relaxed;
     let index = DISPATCH_LOG_LEN.fetch_add(1, Relaxed) as usize;
     if index >= DISPATCH_LOG_CAPACITY {
@@ -612,13 +617,20 @@ pub(crate) fn dispatch_log_push(pipeline: usize, set: u64, grid: [u32; 3]) {
         // exactly the sequence someone is trying to read.
         return;
     }
-    let base = index * 6;
+    let base = index * 7;
     DISPATCH_LOG[base].store(pipeline as u64, Relaxed);
     DISPATCH_LOG[base + 1].store(set, Relaxed);
     DISPATCH_LOG[base + 2].store(grid[0] as u64, Relaxed);
     DISPATCH_LOG[base + 3].store(grid[1] as u64, Relaxed);
     DISPATCH_LOG[base + 4].store(grid[2] as u64, Relaxed);
     DISPATCH_LOG[base + 5].store(DISPATCH_LOG_EPOCH.load(Relaxed) as u64, Relaxed);
+    DISPATCH_LOG[base + 6].store(
+        match layout {
+            GpuWeightLayout::Native => 0,
+            GpuWeightLayout::Transposed => 1,
+        },
+        Relaxed,
+    );
 }
 
 /// Mark a submission boundary in the log, so dispatches can be grouped by the
@@ -689,19 +701,23 @@ pub fn dump_dispatch_log() {
     eprintln!("[GPU-DLOG] {len} dispatches recorded");
     let mut last_epoch = u32::MAX;
     for index in 0..len {
-        let base = index * 6;
+        let base = index * 7;
         let pipeline = DISPATCH_LOG[base].load(Relaxed) as usize;
         let set = DISPATCH_LOG[base + 1].load(Relaxed);
         let x = DISPATCH_LOG[base + 2].load(Relaxed);
         let y = DISPATCH_LOG[base + 3].load(Relaxed);
         let z = DISPATCH_LOG[base + 4].load(Relaxed);
         let epoch = DISPATCH_LOG[base + 5].load(Relaxed) as u32;
+        let layout = match DISPATCH_LOG[base + 6].load(Relaxed) {
+            0 => "native",
+            _ => "transposed",
+        };
         if epoch != last_epoch {
             eprintln!("  -- submit #{epoch} --");
             last_epoch = epoch;
         }
         let name = OPERATOR_SHADER_NAMES.get(pipeline).copied().unwrap_or("?");
-        eprintln!("  [{index:5}] {name:26} set={set} grid={x}x{y}x{z}");
+        eprintln!("  [{index:5}] {name:26} layout={layout:10} set={set} grid={x}x{y}x{z}");
     }
 }
 
@@ -819,7 +835,7 @@ const OPERATOR_SHADERS: [&[u8]; 98] = [
     Q4_0_FOLDED_MATMUL_SHADER,
 ];
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, PartialOrd, Ord)]
 pub(crate) enum GpuWeightFormat {
     Q8_0,
     IQ4_NL,
@@ -923,7 +939,7 @@ impl GpuWeightFormat {
 }
 
 /// Numerical contract, independent of the uploaded storage layout.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub(crate) enum GpuMatmulMode {
     #[default]
     Prepared,
@@ -949,7 +965,7 @@ impl GpuMatmulMode {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct GpuMatmulSpec {
     pub format: GpuWeightFormat,
     pub mode: GpuMatmulMode,
@@ -2272,6 +2288,67 @@ impl BatchedLinearRuntime {
             };
         self.weights.insert(key, (buffer, bindings));
         Ok((key, buffer))
+    }
+
+    /// Release one source weight and its device upload from a shared runtime.
+    ///
+    /// A shape-shared runtime outlives an individual [`crate::ops::kernel::Weight`],
+    /// so the owner has to remove its upload when the weight is dropped. Otherwise
+    /// a later allocation at the same address and length could reuse the cached
+    /// buffer and silently read the previous weights.
+    pub(crate) fn release_weight(
+        &mut self,
+        weight_ptr: usize,
+        weight_len: usize,
+        spec: GpuMatmulSpec,
+        n_in: usize,
+        n_out: usize,
+    ) {
+        let layout = spec.device_layout(self.ops.context);
+        let key = (
+            weight_ptr,
+            weight_len,
+            n_in,
+            n_out,
+            layout == GpuWeightLayout::Transposed,
+        );
+        let grouped: Vec<_> = self
+            .grouped_weights
+            .keys()
+            .filter(|keys| keys.contains(&key))
+            .cloned()
+            .collect();
+        for keys in grouped {
+            if let Some(bindings) = self.grouped_weights.remove(&keys) {
+                unsafe {
+                    let _ = self
+                        .ops
+                        .context
+                        .device
+                        .free_descriptor_sets(self.ops.descriptor_pool, &[bindings.descriptor_set]);
+                }
+            }
+        }
+        let Some((buffer, bindings)) = self.weights.remove(&key) else {
+            return;
+        };
+        if unsafe {
+            self.ops
+                .context
+                .destroy_completed_buffers(std::iter::once(&buffer))
+        }
+        .is_err()
+        {
+            self.weights.insert(key, (buffer, bindings));
+            return;
+        }
+        unsafe {
+            let _ = self
+                .ops
+                .context
+                .device
+                .free_descriptor_sets(self.ops.descriptor_pool, &[bindings.descriptor_set]);
+        }
     }
 
     fn reserve_descriptor(&mut self) -> Result<(), VulkanError> {
@@ -5189,7 +5266,12 @@ impl<'a> Qwen3Ops<'a> {
             self.recorded_dispatches
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if dispatch_log_enabled() {
-                dispatch_log_push(pipeline, bindings.descriptor_set_handle(), dispatch);
+                dispatch_log_push(
+                    pipeline,
+                    bindings.descriptor_set_handle(),
+                    dispatch,
+                    bindings.weight_layout,
+                );
             }
         }
         if DISPATCH_TRACE_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
@@ -8373,6 +8455,7 @@ impl<'a> Qwen3Ops<'a> {
                 SILU_MUL,
                 self.arena_bindings.descriptor_set_handle(),
                 [x, y, z],
+                self.arena_bindings.weight_layout,
             );
         }
         Ok(())
@@ -14152,10 +14235,11 @@ mod tests {
                 Q8_MATMUL_COOPERATIVE,
                 0x0123_4567_89ab_cdef,
                 [0x3210_0000 + index as u32, 12345, 123],
+                GpuWeightLayout::Transposed,
             );
         }
         for index in [0, DISPATCH_LOG_CAPACITY - 1] {
-            let actual: Vec<_> = DISPATCH_LOG[index * 6..index * 6 + 6]
+            let actual: Vec<_> = DISPATCH_LOG[index * 7..index * 7 + 7]
                 .iter()
                 .map(|cell| cell.load(Relaxed))
                 .collect();
@@ -14168,6 +14252,7 @@ mod tests {
                     12345,
                     123,
                     index as u64 + 1,
+                    1,
                 ]
             );
         }

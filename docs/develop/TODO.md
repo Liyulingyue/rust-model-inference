@@ -3051,6 +3051,9 @@ arch 的**文本路**真的可用：
 
 ### TODO-049: `GpuLinear` 的 runtime 缓存按**权重指针**分桶，多权重模型按权重数付管线创建费
 
+**状态**：2026-12-08 完成 1–3（形状共享、Drop 释放权重、数值测试）；fence 批处理和
+ZDT/EG2 真实权重计时仍待。
+
 > **2026-11-06 补充（EmbeddingGemma-2）**：同一根因在 EG2 上更明显。EG2 的文本塔
 > 有 24 层 × 约 6 个权重 = 约 145 个投影，每个都重建一次 `BatchedLinearRuntime`，
 > 于是**文本塔上设备一律是亏的**：媒体路径（260 token）慢约 0.7 s（6.97 s vs
@@ -3091,17 +3094,34 @@ if state.as_ref().is_none_or(|cached| {
 权重少但复用多的模型（LLM 的每层权重被很多 token 复用）看不出来，因为第一次创建后
 命中缓存了。
 
+**2026-12-08 进展（1–3 已实现，4 未做）**：
+
+- `GpuLinear` 不再持有 per-weight `BatchedLinearRuntime`。新增进程级
+  `LinearRuntimeKey { context, max_rows, n_in, n_out, descriptor_capacity,
+  output_slots, spec }` 和 `Weak<Mutex<BatchedLinearRuntime>>` 缓存；同一形状的
+  不同权重共享一个 runtime。
+- 共享 runtime 的 descriptor capacity 固定为 256（每个权重一个 set；目标模型的
+  同形状权重远低于这个数）。`GpuLinear` 在 Drop 时调用
+  `BatchedLinearRuntime::release_weight` 删除自己的上传并释放 descriptor set，
+  避免“旧权重已释放、新权重复用同一地址”读到旧 buffer。
+- 新增 GPU 测试 `gpu_linear_shares_one_runtime_per_shape`：两个同形状权重
+  只创建 1 个 runtime，通过。
+- 现有 `bf16_prepared_dimension_sweep_matches_cpu` 也通过（0 错误）。
+- 未做：第 4 条 fence 批处理；也没有 ZDT/EG2 的真实权重端到端计时。共享 runtime
+  在并发 `Weight` 上的压力测试和 descriptor capacity 耗尽的回退策略仍需补。
+
 **待办**：
 
 1. 把 runtime 缓存的键从权重指针改成 `(format, n_in, n_out, tile_rows)`，进程级共享
    （管线与权重无关，权重是 dispatch 时绑定的 buffer）。预计 ZDT 视觉投影
-   27.6s → **~2s**，创建次数 131 → 个位数。
+   27.6s → **~2s**，创建次数 131 → 个位数。**已完成**。
 2. 缓存要挂在比 `GpuLinear` 更外层的地方（`GpuLinear` 是 per-weight 的），且要考虑
-   `descriptor_capacity` / `output_slots` 也进键。
+   `descriptor_capacity` / `output_slots` 也进键。**已完成**。
 3. 改完要复核：共享 runtime 的并发安全性（多个 `Weight` 同时用同一 runtime）、显存
-   里权重 buffer 的生命周期、以及现有 GPU 路径的数值不变。
+   里权重 buffer 的生命周期、以及现有 GPU 路径的数值不变。**基本完成**：Drop
+   释放权重；共享 runtime 有 Mutex；数值测试通过；并发压力测试仍缺。
 4. 之后再看 fence 批处理（229 次 × 2.5ms = 0.57s）：`BatchedLinearRuntime::with_output_slots`
-   + `run_group_gpu` 已支持把一层的多个 matmul 记进同一个 command buffer。
+   + `run_group_gpu` 已支持把一层的多个 matmul 记进同一个 command buffer。**仍待**。
 
 **不做**：激活常驻。当前传输只有 ~30ms，**不是瓶颈**；等 1、4 做完再谈。
 
@@ -3889,7 +3909,8 @@ F16 契约缺口一致 ✓。
 ### TODO-062: Q8_0 权重的 transposed layout（共用 kernel，影响所有模型）
 
 **状态**：⚠️ 已实现（`RMI_GPU_Q8_TRANSPOSED=1` 开启），默认关闭；逐位一致已验证。
-x86/AVX2 + NVIDIA 的硬件验收已完成（2026-12-08）；标量主机与全量测试 flake 仍待处理。
+x86/AVX2 + NVIDIA 的硬件验收已完成（2026-12-08）；dispatch log 已区分
+native/transposed；标量主机与全量测试 flake 仍待处理。
 
 **问题**：单 token 生成慢，瓶颈在**权重访存模式**，不在 int8 算力。
 `q8_matmul_grouped.comp` 给每个 lane 一行权重，一个 warp 于是读 32 个
@@ -3947,12 +3968,23 @@ layout 只是把字节换个位置，kernel 的归约顺序不变。
   end-to-end `35.7` vs `37.2 tok/s`，差异在噪声内。
 - 这次覆盖的是 **x86 AVX2 主机 + NVIDIA 独显**；纯标量主机仍未验收。
 
+**2026-12-08 补充：cooperative 与 transposed 的关系**：
+`record_selected_weight_matmul_rows` 在 `bindings.weight_layout == Transposed`
+时直接选 `Q8_MATMUL_TRANSPOSED`，不会进入 `Q8_MATMUL_COOPERATIVE` 的选择分支。
+窄的单行投影因此走 transposed one-row kernel；这是有意的——cooperative kernel
+没有转置寻址实现。**这不是正确性缺口**，只是少了一个窄投影的并行度来源；如果
+以后要补 cooperative-transposed，需要新增 shader，而不是改现有分支。
+
 **待办**：
 
 1. 转置 layout 还没有覆盖 `q8_matmul_cooperative_dp4a`（窄投影的单行路径会
    退回 transposed 的 one-row kernel，实测没有变慢，但少了一个并行度来源）。
+   2026-12-08：已确认这是有意的 fallback；新增 cooperative-transposed shader
+   才是可选项。
 2. `RUST_GPU_DISPATCH_TRACE` 的日志里还没有区分 native / transposed 的
-   一行 matmul，只能靠 shader 名看。
+   一行 matmul，只能靠 shader 名看。**2026-12-08 已完成**：dispatch log 增加
+   `layout` 字段，`=2` 的输出带 `layout=native/transposed`；
+   `dispatch_log_preserves_grid_epoch_and_capacity` 已覆盖。
 3. ~~在 AVX2 与标量主机上还没有硬件验收~~：x86/AVX2 + NVIDIA 已完成（见上），
    纯标量主机仍未验收。
 4. **开启 flag 后跑全量 `cargo test --lib`，偶尔会多出 1 个失败，而且每次
