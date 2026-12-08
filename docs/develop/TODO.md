@@ -556,17 +556,32 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       **曲线依赖模型**：同一台机器上，Qwen3-0.6B BF16、Qwen3.5-4B Q8_0、
       LFM2.5-2.6B Q8_0 从 4 线程到 16 线程**全平**（±3%）——大模型是带宽饱和的，
       线程数给不出更多；只有「小而快」的模型（解码步 < 20 ms）才吃线程数。
-      **两台机器的最优点不同**：本机 12、aarch64 18 核那台 8（TODO-052 的表），
-      而能同时对上两台的常数不存在：`available × 2/3` 在本机给 12（对）、在那台给 12
-      （错，它 16 线程已比 8 慢 30%）、P 核数 × 2 在本机给 8（错 21%）、P 核数 × 3 在
-      本机给 12（对）但那台未知。**所以缺的不只是「认识机器」，还要「认识模型」**
-      （同一台机器上曲线随模型变平坦）——一条常数改不动它。
-      **现状不动默认值**：默认 8 在大模型上无损失，在小模型上离本机最优差约 20%。
+      **2026-12-08 第三台机器（Windows，i7-13700K，8 P + 8 E / 24 逻辑核，
+      Qwen3-0.6B Q8_0，64 token，6 轮，`RMI_FREQ=0`）**：
+
+      | 线程 | 1 | 2 | 3 | 4 | 6 | 8（默认） | 10 | 12 | 14 | 16 | 18 | 20 | 24 |
+      |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+      | max t/s | 24.4 | 36.2 | 37.0 | 38.6 | 40.4 | 40.9 | 40.1 | 40.2 | 40.2 | **41.6** | 41.5 | 41.1 | 40.3 |
+      | median t/s | 22.9 | 34.4 | 35.0 | 37.3 | 39.1 | 40.3 | 39.4 | 39.6 | 39.8 | 40.8 | 40.7 | 40.6 | 39.1 |
+
+      16 线程只比默认 8 高 **1.7%**，18 线程高 1.5%，24 线程反而低 1.5%；6 线程以后
+      基本平坦。Windows 下脚本读不到 `/sys/.../scaling_cur_freq`，所以频率列为 0，
+      只能看 max/median。**这台机器不需要为小模型提高默认上限**；和 125H 的
+      「12 线程 +21%」不是同一条曲线。
+      **三台机器的最优点不同**：125H 12、aarch64 18 核那台 8（TODO-052 的表）、
+      13700K 8–16 基本持平。
+      而能同时对上三台的常数不存在：`available × 2/3` 在 125H 给 12（对）、在
+      aarch64 给 12（错，它 16 线程已比 8 慢 30%）、在 13700K 给 16（只高 1.7%）；
+      `P 核数 × 2` 在 125H 给 8（错 21%）、在 13700K 给 16（几乎持平）。**所以缺的
+      不只是「认识机器」，还要「认识模型」**（同一台机器上曲线随模型变平坦）——
+      一条常数改不动它。
+      **现状不动默认值**：默认 8 在大模型上无损失；在 125H 的小模型上离最优差约
+      20%，在 13700K 上已经接近最优。
       用户现在就能用 `--threads 12` 拿到（`resolve_thread_count` 对显式 `--threads`
       不设上限）。**待办**（收窄）：① 在第三台拓扑不同的机器上用
-      `scripts/thread-sweep.sh` 补一条曲线；② 策略要同时依赖拓扑与模型（大模型不需要
-      更多线程），或者干脆把「小模型用更多线程」做成模型侧提示；③ 把
-      `DEFAULT_THREAD_CAP` 的来历写进注释。
+      `scripts/thread-sweep.sh` 补一条曲线（2026-12-08 已完成，见上）；② 策略要
+      同时依赖拓扑与模型（大模型不需要更多线程），或者干脆把「小模型用更多线程」
+      做成模型侧提示；③ 把 `DEFAULT_THREAD_CAP` 的来历写进注释。
 - [ ] **LFM3 的 GPU 路径只搬了 matmul，剩余算子占 CPU 解码时间 18%** — 详见
       [TODO-045](#todo-045-lfm3-的-gpu-路径只搬了-matmul剩余算子占-cpu-时间-18集显上-auto-比-cpu-慢-84925)。
       现状：GPU 只做线性投影，attention / shortconv / KV 留在 host。测算表明投影占 CPU
@@ -829,10 +844,10 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       Vulkan 下是否 opt-in（只覆盖 BF16），或记录不启用理由。详见
       [TODO-092](#todo-092-kandinsky-imagesr未接入设备投影-stale-检查)。
 
-- [ ] **Kandinsky ImageSR：ComputePool chunk helper 测试面不足** —
-      `for_each_chunk_mut` 目前只有 attention partial batch 和 zero-chunk 测试，
-      `Norm` / `Conv` / `upsample` 没有直接覆盖；补 pool 宽度、partial chunk 和
-      bit-identical 测试，并重跑真实权重 oracle。详见
+- [~] **Kandinsky ImageSR：ComputePool chunk helper 测试面不足** —
+      `for_each_chunk_mut` 的单测已补（pool 宽度、partial chunk、顺序），
+      `Norm` / `Conv` / `upsample` 的 1/3/8 线程 bit-identical 测试已加；
+      真实权重 oracle 仍待 Kandinsky 权重。详见
       [TODO-093](#todo-093-kandinsky-imagesrcompute-pool-chunk-helper-测试面不足)。
 
 - [ ] **集中解析 Qwen3-VL 推理开关**。模型加载时将
@@ -3745,6 +3760,7 @@ F16 契约缺口一致 ✓。
 ### TODO-062: Q8_0 权重的 transposed layout（共用 kernel，影响所有模型）
 
 **状态**：⚠️ 已实现（`RMI_GPU_Q8_TRANSPOSED=1` 开启），默认关闭；逐位一致已验证。
+x86/AVX2 + NVIDIA 的硬件验收已完成（2026-12-08）；标量主机与全量测试 flake 仍待处理。
 
 **问题**：单 token 生成慢，瓶颈在**权重访存模式**，不在 int8 算力。
 `q8_matmul_grouped.comp` 给每个 lane 一行权重，一个 warp 于是读 32 个
@@ -3788,14 +3804,28 @@ layout 只是把字节换个位置，kernel 的归约顺序不变。
 **默认关闭**：地址写错会越界读 device buffer。开启前要在所有架构上跑一遍
 硬件测试。
 
+**2026-12-08 x86/AVX2 + NVIDIA 验收**（i7-13700K + RTX 3060 Ti，Vulkan 610.88）：
+
+- `q8_0_transposed_layout_matches_on_edge_shapes`：`(32,1)`、`(32,63)`、
+  `(32,64)`、`(32,65)`、`(64,127)`、`(32*5,130)`、`(2304,129)` 全部 0 mismatch。
+- `q8_0_transposed_layout_matches_and_faster`（release-fast）：
+  native `356.588 ms`（`0.7 GB/s`）、transposed `25.354 ms`（`9.5 GB/s`），
+  `14.06x`，0 mismatch。绝对带宽和 aarch64 的 55–163 GB/s 不同，但方向一致；
+  这是 3060 Ti 上这条一行为主的 kernel 的实测，不当作跨设备常数。
+- 端到端 Qwen3-0.6B Q8_0（`--compute vulkan --kv-cache f16 --threads 8
+  --max-tokens 16 --temp 0`）：flag off/on 都输出
+  `The capital of France is **Paris**.`；Generation `56.3` vs `56.5 t/s`，
+  end-to-end `35.7` vs `37.2 tok/s`，差异在噪声内。
+- 这次覆盖的是 **x86 AVX2 主机 + NVIDIA 独显**；纯标量主机仍未验收。
+
 **待办**：
 
 1. 转置 layout 还没有覆盖 `q8_matmul_cooperative_dp4a`（窄投影的单行路径会
    退回 transposed 的 one-row kernel，实测没有变慢，但少了一个并行度来源）。
 2. `RUST_GPU_DISPATCH_TRACE` 的日志里还没有区分 native / transposed 的
    一行 matmul，只能靠 shader 名看。
-3. 在 AVX2 与标量主机上还没有硬件验收（tiled kernel 的三个变体都补了，
-   但只在本机 NEON 路径上跑过）。
+3. ~~在 AVX2 与标量主机上还没有硬件验收~~：x86/AVX2 + NVIDIA 已完成（见上），
+   纯标量主机仍未验收。
 4. **开启 flag 后跑全量 `cargo test --lib`，偶尔会多出 1 个失败，而且每次
    多出来的那个都不一样**（8 次全量跑里出现过 vocoder / dit / speaker 各一次）。
    单独跑这三个测试 20 次全过；失败的数值也只差一行（某个 time step 拿到了
@@ -5343,16 +5373,28 @@ patch 填充和 upsample 从私有 rayon 迁到 `ComputePool`。新增测试只�
 没有直接的多线程/分区测试。`validation.md` 仍是旧 build 的矩阵，尚未覆盖这次
 ComputePool 迁移。
 
+**2026-12-08 进展**：已完成第 1、2 项。
+
+- `chunk_helper_covers_each_chunk_once_across_pool_widths`：覆盖 1/3/8 线程、
+  `chunks < n_threads`、`chunks > n_threads`、partial chunk、`chunks == 1`。
+- `group_norm_is_pool_width_independent`：1/3/8 线程逐位一致。
+- `convolution_is_pool_width_independent`：非 stride-2 与 stride-2
+  （含 right/bottom padding）逐位一致。
+- `upsample_is_pool_width_independent`：2/8 channel × 1/3/8 线程逐位一致。
+- `cargo test --locked --lib models::diffusion::kandinsky_imagesr`：13 passed。
+- 第 3 项（真实权重 oracle）仍待 Kandinsky 权重；本机只有 8 GB 显存，
+  BF16/Q8 的完整矩阵不划算，先保留为验证缺口。
+
 **待做**：
 
 1. 给 `for_each_chunk_mut` 补直接测试：`chunks < n_threads`、`chunks > n_threads`、
    最后一块不整除、`chunks == 1`、`pool.n_threads() == 1`，并断言输出顺序和值
-   与单线程一致。
+   与单线程一致。**已完成**。
 2. 给 `Norm`、`Conv`（含 stride-2 与 right/bottom padding）、`upsample` 各补一个
-   1/3/8 线程的 bit-identical 测试。
+   1/3/8 线程的 bit-identical 测试。**已完成**。
 3. 重跑真实权重 oracle：至少 CPU / Auto / strict Vulkan × CLI/HTTP × ×2；最好加
    ×4 双 tile seam，确认 `for_each_chunk_mut` 的静态分区没有改变 stage gates 或
-   最终 RGB。
+   最终 RGB。**仍待**。
 
 **验收**：helper 与三个调用点都有多线程测试；`validation.md` 记录新 build 的
 CLI/HTTP 结果；没有“只有 attention 测过”的空白。
