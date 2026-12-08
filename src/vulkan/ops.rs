@@ -1,4 +1,6 @@
 mod cached_attention;
+#[cfg(test)]
+mod qwen4_hc;
 mod trellis;
 pub(crate) use cached_attention::CachedAttention;
 
@@ -2153,7 +2155,15 @@ impl BatchedLinearRuntime {
     ) -> Result<Self, VulkanError> {
         let layout =
             BatchedLinearLayout::with_output_slots(max_rows, max_n_in, max_n_out, output_slots)?;
-        matmul_dispatch(max_n_out, max_rows, 1, &context.limits)?;
+        Self::with_layout(context, layout, descriptor_capacity)
+    }
+
+    fn with_layout(
+        context: &'static VulkanContext,
+        layout: BatchedLinearLayout,
+        descriptor_capacity: usize,
+    ) -> Result<Self, VulkanError> {
+        matmul_dispatch(layout.max_n_out, layout.max_rows, 1, &context.limits)?;
         let ops = Qwen3Ops::new_with_size(context, layout.size, descriptor_capacity)?;
         Ok(Self {
             ops: std::mem::ManuallyDrop::new(ops),

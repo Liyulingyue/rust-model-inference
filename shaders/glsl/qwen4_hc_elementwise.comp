@@ -1,0 +1,39 @@
+#version 450
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) buffer Arena { uint data[]; } arena;
+layout(push_constant) uniform PC {
+    uint mode;
+    // Offsets are F32 words from the arena base.
+    uint in_offset;
+    uint gate_offset;
+    uint out_offset;
+    uint width;
+    uint streams;
+    uint rows;
+} pc;
+
+void main() {
+    // One invocation per output element in contiguous [rows, width] order.
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= pc.rows * pc.width) return;
+
+    if (pc.mode == 0u) {
+        // Each invocation loads and stores only its own element, so exact aliasing is safe.
+        float x = uintBitsToFloat(arena.data[pc.in_offset + index]) / float(pc.streams);
+        arena.data[pc.out_offset + index] = floatBitsToUint(x / (1.0 + exp(-x)));
+    } else if (pc.mode == 1u) {
+        uint row = index / pc.width;
+        uint column = index % pc.width;
+        uint offset = row * pc.streams * pc.width + column;
+        precise float sum = 0.0;
+        for (uint stream = 0u; stream < pc.streams; ++stream, offset += pc.width) {
+            float normalized = uintBitsToFloat(arena.data[pc.in_offset + offset]);
+            float gate = uintBitsToFloat(arena.data[pc.gate_offset + offset]);
+            float sigmoid = 1.0 / (1.0 + exp(-gate));
+            sum += normalized * sigmoid;
+        }
+        arena.data[pc.out_offset + index] = floatBitsToUint(sum / float(pc.streams));
+    }
+}

@@ -52,6 +52,12 @@ Scope: experimental short-context CPU adaptation. No additional executable targe
 - Trunk calls and older MTP paths explicitly request full attention. Only Qwen4's discarded replay outputs take the new cache-only return, after the same F32 K/V store. It still projects Q/K/V using the same group to avoid changing cache arithmetic. QSA appends the same physical keys and completed-block pools before dropping query work. Explicit tests cover overwriting a suffix and reading the subsequent sparse proposal with full-output replay as the control.
 - Opt-in traces record sparse physical prefix/selection counts and exact draft input/prefill carries, without using float bit-equality as an acceptance gate. Two real weights were directly replayed through the current reference with identical prior hidden states; see [matched MTP replay](upstream-recheck.md).
 
+## Internal Vulkan final mixer
+
+- The new fixture uses one arena/command for per-stream RMS with distinct gamma, native prepared down/up, gated stream averaging and vocabulary projection. The existing model session lookup and all CPU mixed-hidden rows are untouched; no public CLI/HTTP routing or whole-model Vulkan coverage is claimed.
+- Real checkpoint tests load only four tensors, use both synthetic input and same-checkpoint pre-mix activations, and check the full 248,320 scores, discrete ID, and device submissions/transfers. The mapped path exposes no intermediate host read; the CPU-side result changes only after successful, finite readback. A separate F32 fixture verifies stages and rejection after a real submit, and a Q8 multirow fixture exercises strided activations.
+- Shared changes are limited to factoring the previous arena constructor; existing head ABI and CPU operators remain unchanged. See [hardware validation](vulkan-hc.md) for the scoped results and existing local Nemotron shader rebuild mismatch.
+
 ## Regression and coverage
 
 - Rebased onto upstream `692955bbd`. The same host/profile ran `cargo test --locked --profile release-fast --lib`: upstream **2,148 passed / 0 failed / 154 ignored**, initial branch **2,161 / 0 / 154**; after QSA and GDN follow-up **2,165 / 0 / 154**; after CPU MTP **2,171 / 0 / 154**; after BF16 expert activation correction **2,172 / 0 / 154**, after MTP upstream correction **2,173 / 0 / 154**, and after the grouped-image score and Q4_1 activation regressions **2,175 / 0 / 154**, and after cache-only speculative replay **2,176 / 0 / 154**.

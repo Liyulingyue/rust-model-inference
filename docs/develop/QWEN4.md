@@ -110,8 +110,9 @@ chunk 按绝对行号覆盖，失败后重试不会复用未提交的池。等�
 1. MTP 支持 CPU 纯文本 greedy。已验证两档同输入、同缓存历史的两步 draft 张量，以及 UD-Q4_K_S
    原始 QSA 预算下 2080 行提示的 Rust MTP 开/关；长上下文跨引擎张量、更多提示和吞吐未验证。
    采样/媒体请求不支持。
-2. 整模 Vulkan 未实现；实验性 Auto 只跑词表投影。HC、GDN 输出门、PLE、稀疏 QSA 和
-   混合格式专家仍需要设备路径。见 [MTP 与 Vulkan 分层计划](../../tools/oracle/qwen4/mtp-plan.md)。
+2. 整模 Vulkan 未实现；公开实验性 Auto 只跑词表投影。已做 [final HC → 词表内部试验](../../tools/oracle/qwen4/vulkan-hc.md)，
+   尚未接入会话。层内 HC 合入、GDN 输出门、PLE、稀疏 QSA 和混合格式专家仍需要设备路径。
+   见 [MTP 与 Vulkan 分层计划](../../tools/oracle/qwen4/mtp-plan.md)。
 3. 超大上下文尚无容量与吞吐测量；此实现是单序列追加式 CPU 缓存。
 4. 官方 BF16 和 Q8_0 的限定 CPU 文本样例已通过；Q4_0/Q4_1 两档中文失败；其余转换档位待跑真实整模。
 5. 图像已做同输入对拍；位置和 projector 接近，但首 token 分歧，见 [图像数值诊断](../../tools/oracle/qwen4/vision.md)。
