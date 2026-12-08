@@ -438,15 +438,38 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       当前架构下两者用不同的 session path，需要在 dispatch 入口统一
       KV lifecycle（`KvLifecycle::Shared`）。
 - [ ] **JEV Cardinality 扩展（26 → 255）** — 当前 label 固定 A-Z（最多 26 候选）。
-      TypeSafe Jev 官方支持最高 255 cardinality。扩展路径：
-      1. 候选 ≤ 26 时继续用 A-Z label（现有逻辑不变）
-      2. 候选 > 26 时自动切换到数字 label（1, 2, 3, ...），验证每个数字 token
-         在 tokenizer 中是单 token（0-9 在所有 BPE tokenizer 中都是单 token；
-         10-99 大部分也是；100-255 需要逐个验证）
-      3. 更高基数时参考 TypeSafe 的 2-stage 方案：先 score 所有候选（并行），
-         再 top-K choose（第二次 forward pass）
-      注意：当前 `verify_label_tokens_single` 只校验 A-Z；扩展后需要校验
-      实际使用的 label set（数字或字母）。
+      TypeSafe Jev 官方支持最高 255 cardinality。**原计划的第 2 步（改成数字 label）已被
+      实测否掉**（2026-12-08），剩下的路只有「分组多趟」。
+
+      **现状不是静默出错**：候选 > 26 时 CLI（`prepare_jev_questions`）与 HTTP
+      （`/v1/jev/*` 的 grouped 路径）都**明确报错** ⇒ 这是一条「能力上限」，不是 bug。
+
+      **为什么数字 label 不行**：打分器每个候选只读**一个** logit，而那个 logit 是 label
+      **第一个 token** 的 logit（`src/app/jev/single.rs` 的 `compute_jev_result`：label 编码
+      后取 `.into_iter().next()`）⇒ **两个 label 的首 token 相同就分不开**，打分器会把它们
+      当成同一个候选 ⇒ 静默算错。
+      实测（Qwen3-0.6B 的 tokenizer；`tests/jev_label_tokens.rs` 可复现，
+      `RMI_JEV_LABEL_MODEL=<gguf> cargo test --locked --test jev_label_tokens -- --ignored`）：
+      `1..=255` 里 **246 个不是单 token**（只有 `1`..`9` 是），并且有 **9 组** label 共用
+      同一个首 token（`1`/`10`..`19`/`100`..`199`、`2`/`20`..`29`/`200`..`255`、`3`..`9`
+      与它们的十倍数）⇒ 原计划里「10-99 大部分也是单 token」这句**是错的**。
+      结论：数字 label 只在「每个用到的数字都是单 token、且首 token 两两不同」的 tokenizer
+      上能用，而这个条件比 26 个字母**更严** ⇒ 不能用它来扩基数。
+
+      **因此扩展路径改为分组多趟**：
+      1. 候选 ≤ 26 时继续用 A-Z label（现有逻辑不变）；
+      2. 候选 > 26 时**按 26 一组分趟打分**：每一趟就是一个普通的 JEV 问题（候选 ≤ 26、
+         label 还是 A-Z ⇒ prompt 形状、模型行为、logit 读法全都不变），取每趟的优胜者；
+      3. 各趟优胜者再互相打一趟（≤ 26 个优胜者时一趟够用；更多则递归），最终答案取最后
+         一趟的优胜者；
+      4. **概率语义要写清楚**：候选 i 的概率 = 最后一趟里它所属那组的权重 × 它在本趟里的
+         概率；两趟是独立前向 ⇒ 这是近似，不是精确后验。`Score` 模式的加权和同理要说清；
+      5. 代价：候选 N 的一次问题要 `ceil(N/26) + 1` 次前向（≤ 26 时仍是 1 次，不变）；
+      6. 注意：当前 `verify_label_tokens_single` 只校验 A-Z。分组方案不动 label 形态，但
+         **任何** label 形态改动都必须新增「实际使用的 label set 逐个校验 + 首 token 两两
+         不同」的检查 —— 否则就是上面那个静默算错。
+      **没有 TypeSafe 的 oracle 可抄**：仓库里没有它的实现或 fixture（只有本条提到它支持
+      255），所以上面的方案是按**本仓库的打分器**推出来的，不是照抄上游。
 - [ ] **35B 视觉塔未与 oracle 做数值对照** — 1B 的 `pos_embed` 逐位比过，35B 完全没有。
       projector 代码零改动（两个尺寸共用同一 `minicpmv4_7` 实现，仅 `projection_dim`
       1024 → 2048），但 2048 维输出、`attn_post_norm` 全层 checkpoint 都没验证过。
