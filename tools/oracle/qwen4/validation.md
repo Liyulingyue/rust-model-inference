@@ -71,7 +71,7 @@ curl -s -X POST http://127.0.0.1:18080/completion -H 'Content-Type: application/
   --jev-option '好' --jev-option '坏'` → choice A，A=0.9938 / B=0.0062；HTTP `/v1/jev/score`
   同样选 A（0.9937559）；`/v1/jev/image` 选 red and blue（0.9997543）。
 - 分组文本 JEV：同一“天气”二选一，CLI BlockChoice 与 HTTP `/v1/jev/grouped` 均选 A；
-  HTTP A=0.99996984。分组图像未实测。
+  HTTP A=0.99996984。后续的 [分组图像验证](vision.md) 单独记录。
 - `--compute auto`：无 Vulkan 构建时回退 CPU；严格 `--compute vulkan` 由
   `HybridSession` 报“不支持完整设备路径”。
 
@@ -197,4 +197,4 @@ Oracle 32+32 image ubatch 下存在两行 PLE hash 差异；单一 64 行 image 
 
 - 本仓库转换器输出的 F32/F16/Q4_K/Q5_K/Q6_K 真实主模型推理（目前只有合成夹具）；
   BF16/Q4_0/Q4_1 还没有真实图像、MTP 或 Vulkan 覆盖。
-- 分组图像 JEV、整模 Vulkan、混合图像与分组 JEV、MTP 跨参考的 draft 中间张量和原始 QSA 预算下长文本、百万 token 的实际容量与长上下文数字。
+- 整模 Vulkan、多图分组 JEV、MTP 跨参考的 draft 中间张量和原始 QSA 预算下长文本、百万 token 的实际容量与长上下文数字。

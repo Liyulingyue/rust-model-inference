@@ -98,8 +98,9 @@ chunk 按绝对行号覆盖，失败后重试不会复用未提交的池。等�
 | 文本 | 官方 FP8 → BF16 | BF16 矩阵输入契约 / F32 KV | CPU | 英中各 8/8 | JSON/SSE 通过 | 通过该短样本数值门槛 |
 | 文本 | 官方 FP8 → Q4_0/Q4_1 | 量化激活 / F32 KV | CPU | 可运行；英文对齐、中文分歧 | JSON/SSE 冒烟 | 未通过两个样本的对齐门槛 |
 | 文本 | F32/F16/Q4_K/Q5_K/Q6_K | — | — | 转换器合成夹具 | — | 未验证真实整模 |
-| 图像 | UD-Q4_K_S + mmproj-F16 | F32 | CPU | 通过（768×768，576 token） | 通过（256×256） | 两端回答 red/blue；未做图像 logits 对拍 |
+| 图像 | UD-Q4_K_S + mmproj-F16 | F32 | CPU | 通过语义冒烟（768×768，576 token） | 通过语义冒烟（256×256） | 同图像生成对照首 token 仍分歧 |
 | JEV 文本 | UD-Q4_K_S | F32 | CPU | 通过（A 0.9938） | 通过（A 0.9937559） | 单题一致；分组文本同选 A |
+| 分组图像 JEV | UD-Q4_K_S + mmproj-F16 | F32 | CPU | A/Red | A/Red | 概率与加权分数跨入口一致；不代表模型生成对齐 |
 | QSA 长上下文 | UD-Q4_K_S | F32 KV / indexer | CPU | 已实现 | 已实现（共享会话） | 保留原始 KV；见验证记录 |
 | MTP（纯文本 greedy） | UD-Q4_K_S / 官方 FP8 → Q8_0 | CPU；target/draft 独立 F32 KV/QSA | CPU / Auto | 通过 | JSON/SSE 通过 | 两档 10-token 与普通 Rust 解码及固定 llama.cpp raw completion 一致 |
 | 实验性混合 Vulkan | UD-Q4_K_S 的 Q6_K head；官方 Q8_0 的 Q8_0 head | F32 KV 在 CPU；设备端 prepared GEMV | Auto + 显式开启 | 文本验证 | JSON/SSE 验证 | 只有词表投影卸载，严格 Vulkan 不支持 |
@@ -112,4 +113,4 @@ chunk 按绝对行号覆盖，失败后重试不会复用未提交的池。等�
 3. 超大上下文尚无容量与吞吐测量；此实现是单序列追加式 CPU 缓存。
 4. 官方 BF16 和 Q8_0 的限定 CPU 文本样例已通过；Q4_0/Q4_1 两档中文失败；其余转换档位待跑真实整模。
 5. 图像已做同输入对拍；位置和 projector 接近，但首 token 分歧，见 [图像数值诊断](../../tools/oracle/qwen4/vision.md)。
-6. 分组文本 JEV 的 CLI、HTTP 已冒烟；分组图像 JEV 未实测。
+6. 分组图像 JEV 的两入口已验证单图/单组；其余权重、多图和 GPU 组合未验证。

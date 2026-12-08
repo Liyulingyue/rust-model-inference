@@ -18,6 +18,41 @@ Oracle `--no-repack --flash-attn off -ctk f32 -ctv f32`。只比较共同前缀�
 **两档仍未通过**。更新参考后，两档的参考输出自身都发生变化。因此旧版的“第几步分歧”不能套用到新版；
 这些实测不据以归因于任何单个 ggml 提交。运行入口与命令见 [文本比较脚本](compare_text.py)。
 
+## Q4 参考变化的单提交消融（Apple ARM）
+
+只在独立实验构建中撤回 llama.cpp [`65c9b1582`](https://github.com/ggml-org/llama.cpp/commit/65c9b1582)
+对 `ggml_compute_forward_mul_mat` 的两行 chunk 上取整（`dr0/dr1` 从 `GGML_PAD` 恢复原表达式）；
+保留 `99cb213` 的 server、model graph 和其他库。重建的 `libggml-cpu.1.dylib` 经
+`DYLD_LIBRARY_PATH` 仅用于该进程，`DYLD_PRINT_LIBRARIES` 验证实际加载。模型、18 个输入 ID、线程、
+F32 KV、flash off、no repack 全不变。两档撤回后都**恢复旧参考的 8 个 greedy IDs 和每步 10 个 top-logprob 的原值**，
+故这个已控制的调度差异足以解释本机上**参考版本自身**的 Q4 变化，不等于 Rust 对齐已修好。
+Rust 与撤回版仍分别在 Q4_0 第 8 步、Q4_1 第 1 步分歧；正式门槛仍用未改过的新版 reference，
+不以消融版代替，也不为匹配某个 chunk 路径固定 SIMD 累加顺序。
+
+另用 [prefill callback probe](q4_prefill_oracle.cpp) 比较 Q4_0 原版/撤回版的最后输入行。
+每版各做一次开/关回调对照，**各自**全词表 logits 完全相同（回调未改变该计算结果）。
+仅切换调度时，两边初始 HC residual 相同，但后续残差的误差放大：
+
+| Q4_0 比较点 | 原版 vs 撤回版 RMSE |
+| --- | ---: |
+| layer 0 GDN 输出 | 7.26e-8 |
+| layer 0 HC residual | 3.77e-9 |
+| layer 1 GDN 输出 | 7.15e-4 |
+| layer 19 HC residual | 0.0387 |
+| layer 39 HC residual | 1.420 |
+| prefill 全词表 logits | 1.823 |
+
+在当前 Apple arm64 构建，Q4_0/Q4_1 的 `MUL_MAT` 可走 i8mm 两行 dot，路由专家
+`MUL_MAT_ID` 仍是单行 dot；这里记录调度 A/B 的因果，不把全模型误差归为某一个具体激活的舍入。
+Q4_1 的实际 float/Prepared 路径已使用 Q8_1 offset sum。用 offset-only 回归区分该路径与公开的原始 Q8_0
+预量化接口，不改其现有数值契约。
+
+复现时先在 `99cb213` 的第二份干净源码构建临时 CPU 库，将源文件两行设为
+`const int64_t dr0 = (nr0 + nchunk0 - 1) / nchunk0;` 和 `const int64_t dr1 = (nr1 + nchunk1 - 1) / nchunk1;`。
+采用同样 CMake 参数，只需构建 `ggml-cpu` target；将重建的实库复制为单独目录内的
+`libggml-cpu.1.dylib`，仅对该次执行设置 `DYLD_LIBRARY_PATH`。回调 probe 使用与[视觉诊断](vision.md)
+同样的链接方式，仅需 llama/ggml/ggml-base，无需 mtmd；参数为 `MODEL OUT capture(0|1)`。
+
 ## 同图像复验
 
 重跑同一固定 UD-Q4_K_S、F16 mmproj、256×256 图像、CPU 6 线程、F32 KV、flash off 的

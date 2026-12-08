@@ -3226,7 +3226,7 @@ async fn run_image_grouped_jev_blocking(
                 .zip(probs.iter())
                 .map(|(l, p)| (l.to_string(), serde_json::json!(p)))
                 .collect();
-            group_results.push(serde_json::json!({
+            let mut result = serde_json::json!({
                 "label": group.label,
                 "options": group.options,
                 "labels": labels.iter().map(|l| l.to_string()).collect::<Vec<_>>(),
@@ -3235,7 +3235,14 @@ async fn run_image_grouped_jev_blocking(
                 "confidence": confidence,
                 "entropy": entropy,
                 "margin": margin,
-            }));
+            });
+            if let Some(score) = crate::app::jev::grouped::grouped_expected_score(
+                &probs,
+                &prepared.groups[gi].values,
+            ) {
+                result["score"] = serde_json::json!(score);
+            }
+            group_results.push(result);
         }
         results.push(serde_json::json!({
             "text": q.text,

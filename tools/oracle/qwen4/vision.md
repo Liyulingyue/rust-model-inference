@@ -25,6 +25,21 @@ max abs **0.0051233**、cosine **0.99999749**。
 `[248056,248056,248056]`。去掉重复 temporal 的跨块边界就没有这个离散差异，但不足以解释首 token 的全部差异。
 不改 Rust 逻辑来复现 Oracle 的分块依赖。还需固定两侧实际 trunk batch 和输入向量，逐层定位剩余误差。
 
+## 分组图像 JEV：CLI / HTTP
+
+同一 PNG、UD-Q4_K_S、F16 mmproj、CPU 8 线程、F32 KV，context 512、prefill batch 64。
+BlockChoice 问题为 “Which color covers most of the image?”，上下文 “Use the attached image only.”，
+选项 `Red:1` / `Blue:0`。CLI、HTTP 都选择 **A / Red**，`p(A)=0.9999886751`、
+`p(B)=0.0000113240`；confidence、entropy、margin 和权重期望 `score=0.9999886751`
+与 CLI 一致（绝对容差 1e-6）。此前 HTTP 只漏序列化加权组的 score；补齐后同时验证无权重组
+`Red` / `Blue` 仍不返回该字段。这里只验证同模型两入口，不将分类一致当作生成对齐。
+
+- CLI：用下方的同一模型和图像命令，改为 `--max-context 512 --prefill-batch-size 64 --threads 8` 并传
+  `--jev --jev-output json --jev-context 'Use the attached image only.' --jev-question 'Which color covers most of the image?' --jev-block color --jev-option Red:1 --jev-option Blue:0`。
+- HTTP：以相同模型/投影器/CPU 参数启动 server，POST `/v1/jev/image_grouped`。负载包含同一 `context`、
+  `image_url`（PNG data URI）、`mode: "block_choice"`、`questions` 数组（`text` 与
+  `groups: [{"label":"color","options":["Red:1","Blue:0"]}]`）。
+
 ## 复现
 
 以下为 Mac 上使用已构建的 pinned llama.cpp 本地库；不新增本仓库可执行产物。先生成与上述
