@@ -81,9 +81,10 @@ oracle。逐位对齐必须显式关掉这组 ISA 开关。实测（同一 commi
 复验时须知：
 
 - `tests/inference_parity.rs` 的 `q4_0` / `q4_k_m`
-  `…_matches_pinned_scalar_oracle_bit_for_bit`（均 `#[ignore]`，`f32::from_bits` 原始位
-  比较）若其 `RMI_LLAMA_ORACLE` 二进制是在补开关之前构建的，结论需重跑；MiniCPM5
-  `dump_tokens_oracle` 与 Falcon-H1 的「遵循共享脚本标志」构建同理。
+  `…_first_divergence_against_the_pinned_scalar_oracle_stays_small`（均 `#[ignore]`，
+  比较用 `f32::from_bits` 原始位，但**断言的是第一个分叉点的量级**而不是逐位相同 ——
+  见 [TODO-098](TODO.md)）若其 `RMI_LLAMA_ORACLE` 二进制是在补开关之前构建的，结论需重跑；
+  MiniCPM5 `dump_tokens_oracle` 与 Falcon-H1 的「遵循共享脚本标志」构建同理。
 - **仓库里编 llama.cpp 的 oracle 构建脚本有 ~26 个**（不是 10 个），按「ISA 开关从哪来」
   分四类（2026-12-08 全树复查）：
   1. **委托 `qwen35/build_qwen35_oracle.sh`**：`ernie_image` / `gemma4`（两个）/

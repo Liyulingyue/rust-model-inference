@@ -82,6 +82,55 @@ token-level comparison above, plus the scalar oracle and the trace
 comparison kept around as the instrument that localizes a divergence when
 one shows up.
 
+## Where the two implementations first differ (2026-12-08)
+
+`tests/inference_parity.rs` is the diagnostic half of the criterion: it runs the
+engine and the scalar oracle on the **same token ids**, dumps the anchors both
+sides lay out identically (`attn_norm`, `attn_proj`, and `ffn_out` against
+llama.cpp's `ffn_down`), and reports the **first** checkpoint that is not
+bit-identical. Both sides are scalar (`RMI_SCALAR=1`; the oracle is the build
+from `tools/oracle/shared/build_llama_oracle.sh` at pin `749f688f`), one thread,
+F32 KV.
+
+| model | first divergence | values differing | largest per-row relative L2 |
+|---|---|---:|---:|
+| Q4_0 | layer 0 `attn_proj`, row 0 element 1 (`0x3fcf130e` vs `0x3fcf130d`) | 11397 / 13312 | 1.9e-07 (one row at 3.6e-04) |
+| Q4_K_M | layer 0 `attn_proj`, row 1 element 0 (`0xbf64b491` vs `0xbf64b495`) | 10108 / 13312 | 5.6e-07 |
+
+Layer 0's `attn_norm` and `ffn_out` are bit-identical, so the difference is born
+inside layer 0's **attention** path and not in its FFN. The later layers only
+carry it: with layers 0-2 traced, layer 1's `attn_norm` reaches 2e-07 and layer
+2's `ffn_out` 1.7e-02 relative L2, because a difference accumulates as it passes
+through 28 layers.
+
+Two magnitudes show up, and neither is a defect:
+
+* **last-bit**, about 2e-07 relative: a different accumulation order in the
+  quantized `wo` matmul;
+* **one row at 3.6e-04**, about 4.5e-04 absolute: an activation-quantization
+  boundary flip -- a last-bit difference in the attention output moves one
+  value across a Q8_0 step, and that row's dot products shift with it.
+
+That is the shape `docs/develop/GGML_PARITY_BOUNDARY.md` predicts ("换一种累加
+顺序只是换了一种舍入，不是更正确"), and it flips no token: the three-way
+comparison above is unchanged. The test therefore stops at the first divergence
+and asserts only that its magnitude stays below `1e-2` relative -- coarse enough
+for rounding and for a quantization flip, tight enough to catch a wrong norm, a
+wrong RoPE or a transposed layout. Fixing a divergence by changing a shared
+operator or by disabling the default SIMD path to reach bit-equality would be
+the wrong direction.
+
+Reproduce with:
+
+```sh
+RMI_Q4_0_MODEL=models/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q4_0.gguf \
+RMI_Q4_K_M_MODEL=models/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q4_K_M.gguf \
+RMI_LLAMA_ORACLE=/path/to/llama-eval-callback \
+RMI_QWEN3_TRACE_LAYERS=0,1,2 \
+cargo test --locked --features parity-trace --test inference_parity -- \
+    --ignored --test-threads=1 --nocapture
+```
+
 ## Limits
 
 * Only `Qwen3-0.6B` is covered; the other Qwen3 sizes do not inherit this
@@ -92,3 +141,6 @@ one shows up.
   rather than a sweep.
 * The prompt set is small and hand-picked; a near-tie flip would need a
   larger sweep to surface.
+* The per-layer trace comparison covers layers 0-2 of the engine side
+  (`RMI_QWEN3_TRACE_LAYERS=0,1,2`); the first divergence is in layer 0, so the
+  later numbers are propagation, not new divergences.

@@ -142,7 +142,7 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       `jina_bert_v2` / `qwen_image_2_1`。部分结论在 ARM 上取得（CMAKE_C_FLAGS 已带
       `-U__ARM_NEON`，x86 的陷阱不适用），其余应逐个 arch 确认其结论是否依赖浮点位级
       一致性，再决定是否重建 oracle。`tests/inference_parity.rs` 的两个 `#[ignore]`
-      位比较测试（`q4_0` / `q4_k_m` `…_matches_pinned_scalar_oracle_bit_for_bit`）若用
+      诊断测试（`q4_0` / `q4_k_m` `…_first_divergence_against_the_pinned_scalar_oracle_stays_small`）若用
       补开关之前构建的 `RMI_LLAMA_ORACLE` 二进制，需重跑。
       **2026-12-08 查完并修了**，逐项如下。
 
@@ -190,7 +190,7 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       （`mellum` / `ernie_image` / `longcat` / `qwen_image_2_1` 的 pin 还不在本地
       checkout 里）；`gemma4` / `nanbeige` / `qwen_image_2_1` 的结论连记录主机都没写，
       需要各自带模型重跑一次才算数。`tests/inference_parity.rs` 的两个 `#[ignore]`
-      位比较测试同样要用**补开关之后**构建的 `RMI_LLAMA_ORACLE` 重跑。
+      位比较测试同样要用**补开关之后**构建的 `RMI_LLAMA_ORACLE` 重跑 —— 2026-12-08 已重跑并修好（见 TODO-098）。
 
       **⑤ 全树复查（2026-12-08 续）—— 上面「10 个」的口径本来就不完整**。仓库里**编
       llama.cpp 的 oracle 构建脚本有 ~26 个**，按「ISA 开关从哪来」分四类：
@@ -231,7 +231,8 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       x86 上名不副实」这件事本身修好了。`minicpmv` 没有标量模式、结论是容差型 ⇒ 不改；
       `iq_types` 是故意按主机 ISA 构建 ⇒ 不改。`tests/inference_parity.rs` 的两个
       `#[ignore]` 位比较测试仍要用**补开关之后**构建的 `RMI_LLAMA_ORACLE` 重跑 ——
-      **2026-12-08 重跑过了，结论是「重跑」本身不够，那两个测试已经过时**：
+      **2026-12-08 重跑过了，结论是「重跑」本身不够，那两个测试已经过时**（下面 ①②③
+      是当时的记录；**现已全部修好并实测通过，见 TODO-098**）：
       ① oracle 侧还要补 `-U__SSE2__`：`shared/build_llama_oracle.sh` 与
       `nanbeige/build_oracle.sh` 此前只关了 ggml 的 ISA 开关，SSE2（x86-64 基线）那层
       还在 —— 已补（这两个脚本只编 `llama-eval-callback`，不碰 vendored miniaudio，
@@ -2090,6 +2091,100 @@ CI 任何过滤器里，所以从没在 CI 上红过；现在按仓库惯例在�
 「离 llama.cpp 的钉值不超过 1 ULP」（实测三条轴的三个取值 `…7d/…7e/…7f` 恰好
 都在 1 ULP 内，更远的会被拒），并把三条轴写进注释。这类隐患此前没人看见，正是
 因为全量套件从来没在 CI 上跑过。
+
+**第六步（集成测试还没进 CI）**（2026-12-08 查证）：`ci.yml` 的 `suite` job 跑的是
+**lib 目标**（`scripts/ci-lib-suite.sh` ⇒ `cargo test --locked --lib`），**集成测试
+（`tests/*.rs`）基本没进 CI** —— 仓库有 **191 个**集成测试文件，`ci.yml` 里显式用
+`--test <name>` 跑的只有 **9 个**（`todo003_loader_diff` / `system_one_cli` /
+`nemotron_reuse_cli` / `pivo_cli` / `ocria_cli` / `unlimited_ocr_cli` /
+`unlimited_svg_cli` / `qwen_image_2_1_unit` / `qwen_image_2_1_pipeline`）。
+抽查 4 个**一条 `#[ignore]` 都没有**的集成测试（`auk_dsp_unit` 7 条、
+`auk_di_t_q4_k_m` 6 条、`attn_probe` 1 条、`audio8_gguf` 1 条）在本机**无权重**的情况
+下全过 ⇒ 这部分是**能跑的覆盖率**，不是跑不得。
+**但不要把 191 个全跑**：集成测试里大量是 weight-gated 的（要 GGUF/权重文件），
+全跑要么白等、要么靠 skip 糊过去，算力也浪费 ⇒ **要跑就跑一份「无权重可跑」的清单**：
+先自动挑出「文件里没有 `#[ignore]`、且本机无权重也过」的那批，再固化成 `ci.yml` 里
+的显式 `--test` 列表。
+**特别要加进去的是 `tests/inference_parity.rs`**（诊断工具的宿主）—— 它此前三处过时、
+跑不起来（见下面 TODO-098，2026-12-08 已修好并实测通过）。但它是 **weight-gated** 的（要
+GGUF + 一个标量 oracle 二进制 + `--features parity-trace`），所以**进不了「无权重可跑」
+那份清单**；CI 至少要**编译它**（`cargo test --locked --features parity-trace --test
+inference_parity --no-run`），否则它的形状（fixture 齐不齐、命令过不过时、锚点还在不在）
+又会烂掉，而这次烂掉的方式正是「没人发现它跑不起来」。
+
+### TODO-098: 跨实现的逐层位对照仪器是坏的 —— ✅ 已完成（2026-12-08）
+
+判据体系有两条腿（[GGML_PARITY_BOUNDARY.md](GGML_PARITY_BOUNDARY.md)）：验收看
+行为/误差界，**诊断看逐位**。验收那条腿是活的（`tools/oracle/qwen3/compare_pytorch.py`
+对官方实现的 token 级对照），**诊断那条腿此前是坏的** ⇒ 真出现分歧时**只能猜，不能二分**。
+
+**原先坏在哪**（`tests/inference_parity.rs` 的两条 `#[ignore]` 位比较测试），三处过时：
+
+1. **命令**：4 个 fixture 里 3 个用 `--max-tokens 0`，而 CLI 现在明确拒绝
+   （`src/models/qwen3/trunk/util.rs`：「Qwen3 generation must request at least one
+   token」）⇒ 测试起不来；
+2. **checkpoint 名字不同源**：测试期望的 `LAYER_RECORDS`（`attn_norm` / `q_proj` /
+   `k_proj` / `v_proj` / `q_norm` / `k_norm` / …）是 **llama.cpp 图标签**，而仓库侧
+   trace dump 的是自己的内部名（`model.input_embed` / `attn_norm-{il}` /
+   `Qcur_normed-{il}` / `attn_residual-{il}` / `ffn_out-{il}` / `result_output`）
+   ⇒ 没有共同可比项；
+3. **记录条数对不上**：仓库侧只 dump 了少数层（`RMI_QWEN35_TRACE_LAYERS` 决定），
+   oracle 侧逐 step 逐层全 dump ⇒ `compare_traces` 的条数前置检查直接失败。
+
+**为什么不能靠 llama.cpp 之外的东西替代**：官方 PyTorch 参考跑的是**原始权重**，我们跑的是
+**量化 GGUF** ⇒ 权重量化误差比任何累加顺序差异都大 ⇒ 那种对照只能看「差异何时变大」，
+**给不出「第一个分叉点」** ⇒ 逐层二分的仪器必须对着**同一份权重**，也就是 llama.cpp 那侧。
+
+**做了什么**（两侧的 trace 都是我们自己的 ⇒ 词汇可以由我们定）：
+
+- 锚点只选**布局天然一致**的：我们侧的 `Qcur` / `kqv_out` 家族是按头交错，llama.cpp 的
+  `q_proj` 是扁平 `[n_embd]`，布局不同不能比值 ⇒ 锚点是 `attn_norm-{il}` ↔ `attn_norm`、
+  `attn_proj-{il}` ↔ `attn_proj`（本轮新增）、`ffn_out-{il}` ↔ `ffn_down`；
+- 比较从「按位置 zip + 条数相等」改成**按 (name, layer) 建索引 + 一个声明过的公共集合**，
+  并且**逐层顺序**走（先 layer 0 的 `attn_norm`，再 layer 0 的 `attn_proj`，再 layer 0 的
+  `ffn_out`，再 layer 1…）⇒ 报告直接指认分歧所在的层**以及那一层的哪一半**；比 `len`
+  （元素数）而不是 `shape`（我们侧写 `[1, n_embd]`、oracle 写 `[n_embd]`，同一布局不同
+  成帧）；
+- 仓库侧层号进 dump 名 + `RMI_QWEN3_TRACE_LAYERS`（默认 `{0}`）⇒ 二分时不用改生产代码
+  就能换层（与 `RMI_QWEN35_TRACE_LAYERS` 同形）；layer 0 的名字不变，向后兼容；
+- oracle 侧加 `RMI_PARITY_TOKEN_IDS`：oracle 直接吃**引擎的 token ids** ⇒ 「两侧看到同一批
+  token」是事实，而不是关于 chat template 的假设；
+- fixture 一起修好：`--max-tokens 1`、强制 `RMI_SCALAR=1`（位级对照只在标量路径成立 ——
+  AVX2 kernel 用 FMA + 树形归约）、只比 prefill 的前 N 行（oracle 还会 dump 它自己生成的
+  那一步）；
+- **本轮新增第三个锚点 `attn_proj-{il}`**（`wo` 投影输出，`src/models/qwen3/trunk/prefill.rs`
+  在 `Add{input: Projection}` 那个 op 处 dump）：注意力那一半此前**没有**可比锚点
+  （`kqv_out` 布局不同），「分歧在注意力还是在 FFN」只能靠排除法；补上之后一次就能指认。
+
+**实测结论（Q4_0 / Q4_K_M，标量引擎 vs 标量 oracle，13–19 个 prompt 行）**：第一个分叉点
+**都在 layer 0 的 `attn_proj`**，而 layer 0 的 `attn_norm` 与 `ffn_out` 逐位相同 ⇒ 分歧
+诞生在 layer 0 的**注意力**路径里，不在 FFN；后面的层只是把它带下去（layer 1 `attn_norm`
+2e-07、layer 2 `ffn_out` 1.7e-02 相对 L2）。量级有两种，**都不是缺陷**：末位差异（`wo`
+那个量化 matmul 的累加顺序不同，约 2e-07 相对），以及**一次激活量化边界翻转**（注意力输出
+的末位差异把某个值推过 Q8_0 的一个台阶，整行跟着偏，单行 3.6e-04）。三方 token 级对照
+不受影响（24 个 token 一个没翻）。完整数字见 `tools/oracle/qwen3/validation.md`。
+
+**所以测试的断言不是「逐位相同」**：比较**仍然逐位**（不逐位就找不到第一个分叉点），但
+**停在第一个分叉点**，只断言它的量级 ≤ `1e-2` 相对 L2 —— 粗到能放过末位差异与一次量化
+翻转，细到能抓住错的 norm / 错的 RoPE / 转置的布局；报告里带张量、层、行、元素、两侧位
+模式、差异个数与相对/绝对距离。引擎对自己（batch=1 vs 64）仍然**严格逐位**。
+**不要**为了让这个测试变绿去改共享算子或关掉默认 SIMD —— 那是
+`GGML_PARITY_BOUNDARY.md`「不该做」那一列。
+
+**跑法**（要模型 + 标量 oracle；oracle 用 `tools/oracle/shared/build_llama_oracle.sh`
+在 pin `749f688f` 上构建）：
+
+```sh
+RMI_Q4_0_MODEL=models/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q4_0.gguf \
+RMI_Q4_K_M_MODEL=models/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q4_K_M.gguf \
+RMI_LLAMA_ORACLE=/path/to/llama-eval-callback \
+RMI_QWEN3_TRACE_LAYERS=0,1,2 \
+cargo test --locked --features parity-trace --test inference_parity -- \
+    --ignored --test-threads=1 --nocapture
+```
+
+`RMI_PARITY_KEEP_TRACES=1` 保留 trace 文件（每个 fixture 约 75–100 MB），
+`RMI_QWEN3_TRACE_LAYERS` 决定我们侧 dump 哪些层（默认只有 layer 0）。
 
 ### TODO-027: FFN 尾部的 norm/gate/residual 融合上设备 — ❌ 未完成，实现已丢弃，但四个坑要记住
 
