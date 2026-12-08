@@ -380,8 +380,15 @@ maximum absolute difference of `1.130941390991211` on both.
 | Q8_0 | strict Vulkan | 570 | 113 | lossy |
 
 The Q4_0 device numbers are the ones the earlier discrete-GPU host recorded,
-so the unified-memory device now behaves like the discrete one. What remains
-is the block formats' own drift against the F32 reference, concentrated in
-the mHC region from visit 48 on; the two backends agree with each other, and
-the greedy ids agree with the reference. The F32 weights do not fit in this
-device's memory (35.8 GB), so that format was not repeated here.
+so the unified-memory device now behaves like the discrete one.
+
+What remains is not the format's own drift: the fixture's
+`precision-reference.json` records the reference as the official F32 forward
+with gguf-py independent dequantization and the Q8_0 activation quantization,
+so the failures below are the Rust path's deviation from that reference. They
+sit in the mHC region from visit 47 on, on both backends (104 of the failures
+are common to both), and the two backends agree with each other: the median
+difference of the relative RMSE over the same checkpoint is 6.4e-4, which is
+the size of the device-side Q8_0 activation difference. The greedy ids agree
+with the reference everywhere. The F32 weights do not fit in this device's
+memory (35.8 GB), so that format was not repeated here.
