@@ -8,6 +8,11 @@
 > 只在「无法绕开的精度问题 / 行为对齐问题 / 行为对齐测试 / 精确数值测试」四种情况下引入。
 > 已有 `_ggml` 函数的清单、存在理由与收口方向见
 > [`GGML_PARITY_BOUNDARY.md`](GGML_PARITY_BOUNDARY.md)。
+>
+> **权威顺序**：官方实现 > pinned llama.cpp > 仓库自写参考，口径与理由见
+> [`GGML_PARITY_BOUNDARY.md`](GGML_PARITY_BOUNDARY.md) 的「参考实现的权威顺序」。
+> 本文件是**清单**（谁被 pin 了、在哪、能不能跑），**口径**在那份文档里：一张
+> `Pinned Oracle` 的牌子说明「有这个可执行的对拍」，不说明「与它逐位相同」。
 
 ## 状态分级
 
@@ -81,9 +86,10 @@ oracle。逐位对齐必须显式关掉这组 ISA 开关。实测（同一 commi
 复验时须知：
 
 - `tests/inference_parity.rs` 的 `q4_0` / `q4_k_m`
-  `…_matches_pinned_scalar_oracle_bit_for_bit`（均 `#[ignore]`，`f32::from_bits` 原始位
-  比较）若其 `RMI_LLAMA_ORACLE` 二进制是在补开关之前构建的，结论需重跑；MiniCPM5
-  `dump_tokens_oracle` 与 Falcon-H1 的「遵循共享脚本标志」构建同理。
+  `…_first_divergence_against_the_pinned_scalar_oracle_stays_small`（均 `#[ignore]`，
+  比较用 `f32::from_bits` 原始位，但**断言的是第一个分叉点的量级**而不是逐位相同 ——
+  见 [TODO-098](TODO.md)）若其 `RMI_LLAMA_ORACLE` 二进制是在补开关之前构建的，结论需重跑；
+  MiniCPM5 `dump_tokens_oracle` 与 Falcon-H1 的「遵循共享脚本标志」构建同理。
 - **仓库里编 llama.cpp 的 oracle 构建脚本有 ~26 个**（不是 10 个），按「ISA 开关从哪来」
   分四类（2026-12-08 全树复查）：
   1. **委托 `qwen35/build_qwen35_oracle.sh`**：`ernie_image` / `gemma4`（两个）/

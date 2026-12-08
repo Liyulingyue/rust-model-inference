@@ -142,7 +142,7 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       `jina_bert_v2` / `qwen_image_2_1`。部分结论在 ARM 上取得（CMAKE_C_FLAGS 已带
       `-U__ARM_NEON`，x86 的陷阱不适用），其余应逐个 arch 确认其结论是否依赖浮点位级
       一致性，再决定是否重建 oracle。`tests/inference_parity.rs` 的两个 `#[ignore]`
-      位比较测试（`q4_0` / `q4_k_m` `…_matches_pinned_scalar_oracle_bit_for_bit`）若用
+      诊断测试（`q4_0` / `q4_k_m` `…_first_divergence_against_the_pinned_scalar_oracle_stays_small`）若用
       补开关之前构建的 `RMI_LLAMA_ORACLE` 二进制，需重跑。
       **2026-12-08 查完并修了**，逐项如下。
 
@@ -190,7 +190,7 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       （`mellum` / `ernie_image` / `longcat` / `qwen_image_2_1` 的 pin 还不在本地
       checkout 里）；`gemma4` / `nanbeige` / `qwen_image_2_1` 的结论连记录主机都没写，
       需要各自带模型重跑一次才算数。`tests/inference_parity.rs` 的两个 `#[ignore]`
-      位比较测试同样要用**补开关之后**构建的 `RMI_LLAMA_ORACLE` 重跑。
+      位比较测试同样要用**补开关之后**构建的 `RMI_LLAMA_ORACLE` 重跑 —— 2026-12-08 已重跑并修好（见 TODO-098）。
 
       **⑤ 全树复查（2026-12-08 续）—— 上面「10 个」的口径本来就不完整**。仓库里**编
       llama.cpp 的 oracle 构建脚本有 ~26 个**，按「ISA 开关从哪来」分四类：
@@ -231,7 +231,8 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       x86 上名不副实」这件事本身修好了。`minicpmv` 没有标量模式、结论是容差型 ⇒ 不改；
       `iq_types` 是故意按主机 ISA 构建 ⇒ 不改。`tests/inference_parity.rs` 的两个
       `#[ignore]` 位比较测试仍要用**补开关之后**构建的 `RMI_LLAMA_ORACLE` 重跑 ——
-      **2026-12-08 重跑过了，结论是「重跑」本身不够，那两个测试已经过时**：
+      **2026-12-08 重跑过了，结论是「重跑」本身不够，那两个测试已经过时**（下面 ①②③
+      是当时的记录；**现已全部修好并实测通过，见 TODO-098**）：
       ① oracle 侧还要补 `-U__SSE2__`：`shared/build_llama_oracle.sh` 与
       `nanbeige/build_oracle.sh` 此前只关了 ggml 的 ISA 开关，SSE2（x86-64 基线）那层
       还在 —— 已补（这两个脚本只编 `llama-eval-callback`，不碰 vendored miniaudio，
@@ -437,15 +438,38 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       当前架构下两者用不同的 session path，需要在 dispatch 入口统一
       KV lifecycle（`KvLifecycle::Shared`）。
 - [ ] **JEV Cardinality 扩展（26 → 255）** — 当前 label 固定 A-Z（最多 26 候选）。
-      TypeSafe Jev 官方支持最高 255 cardinality。扩展路径：
-      1. 候选 ≤ 26 时继续用 A-Z label（现有逻辑不变）
-      2. 候选 > 26 时自动切换到数字 label（1, 2, 3, ...），验证每个数字 token
-         在 tokenizer 中是单 token（0-9 在所有 BPE tokenizer 中都是单 token；
-         10-99 大部分也是；100-255 需要逐个验证）
-      3. 更高基数时参考 TypeSafe 的 2-stage 方案：先 score 所有候选（并行），
-         再 top-K choose（第二次 forward pass）
-      注意：当前 `verify_label_tokens_single` 只校验 A-Z；扩展后需要校验
-      实际使用的 label set（数字或字母）。
+      TypeSafe Jev 官方支持最高 255 cardinality。**原计划的第 2 步（改成数字 label）已被
+      实测否掉**（2026-12-08），剩下的路只有「分组多趟」。
+
+      **现状不是静默出错**：候选 > 26 时 CLI（`prepare_jev_questions`）与 HTTP
+      （`/v1/jev/*` 的 grouped 路径）都**明确报错** ⇒ 这是一条「能力上限」，不是 bug。
+
+      **为什么数字 label 不行**：打分器每个候选只读**一个** logit，而那个 logit 是 label
+      **第一个 token** 的 logit（`src/app/jev/single.rs` 的 `compute_jev_result`：label 编码
+      后取 `.into_iter().next()`）⇒ **两个 label 的首 token 相同就分不开**，打分器会把它们
+      当成同一个候选 ⇒ 静默算错。
+      实测（Qwen3-0.6B 的 tokenizer；`tests/jev_label_tokens.rs` 可复现，
+      `RMI_JEV_LABEL_MODEL=<gguf> cargo test --locked --test jev_label_tokens -- --ignored`）：
+      `1..=255` 里 **246 个不是单 token**（只有 `1`..`9` 是），并且有 **9 组** label 共用
+      同一个首 token（`1`/`10`..`19`/`100`..`199`、`2`/`20`..`29`/`200`..`255`、`3`..`9`
+      与它们的十倍数）⇒ 原计划里「10-99 大部分也是单 token」这句**是错的**。
+      结论：数字 label 只在「每个用到的数字都是单 token、且首 token 两两不同」的 tokenizer
+      上能用，而这个条件比 26 个字母**更严** ⇒ 不能用它来扩基数。
+
+      **因此扩展路径改为分组多趟**：
+      1. 候选 ≤ 26 时继续用 A-Z label（现有逻辑不变）；
+      2. 候选 > 26 时**按 26 一组分趟打分**：每一趟就是一个普通的 JEV 问题（候选 ≤ 26、
+         label 还是 A-Z ⇒ prompt 形状、模型行为、logit 读法全都不变），取每趟的优胜者；
+      3. 各趟优胜者再互相打一趟（≤ 26 个优胜者时一趟够用；更多则递归），最终答案取最后
+         一趟的优胜者；
+      4. **概率语义要写清楚**：候选 i 的概率 = 最后一趟里它所属那组的权重 × 它在本趟里的
+         概率；两趟是独立前向 ⇒ 这是近似，不是精确后验。`Score` 模式的加权和同理要说清；
+      5. 代价：候选 N 的一次问题要 `ceil(N/26) + 1` 次前向（≤ 26 时仍是 1 次，不变）；
+      6. 注意：当前 `verify_label_tokens_single` 只校验 A-Z。分组方案不动 label 形态，但
+         **任何** label 形态改动都必须新增「实际使用的 label set 逐个校验 + 首 token 两两
+         不同」的检查 —— 否则就是上面那个静默算错。
+      **没有 TypeSafe 的 oracle 可抄**：仓库里没有它的实现或 fixture（只有本条提到它支持
+      255），所以上面的方案是按**本仓库的打分器**推出来的，不是照抄上游。
 - [ ] **35B 视觉塔未与 oracle 做数值对照** — 1B 的 `pos_embed` 逐位比过，35B 完全没有。
       projector 代码零改动（两个尺寸共用同一 `minicpmv4_7` 实现，仅 `projection_dim`
       1024 → 2048），但 2048 维输出、`attn_post_norm` 全层 checkpoint 都没验证过。
@@ -2090,6 +2114,107 @@ CI 任何过滤器里，所以从没在 CI 上红过；现在按仓库惯例在�
 「离 llama.cpp 的钉值不超过 1 ULP」（实测三条轴的三个取值 `…7d/…7e/…7f` 恰好
 都在 1 ULP 内，更远的会被拒），并把三条轴写进注释。这类隐患此前没人看见，正是
 因为全量套件从来没在 CI 上跑过。
+
+**第六步（集成测试还没进 CI）**（2026-12-08 查证）：`ci.yml` 的 `suite` job 跑的是
+**lib 目标**（`scripts/ci-lib-suite.sh` ⇒ `cargo test --locked --lib`），**集成测试
+（`tests/*.rs`）基本没进 CI** —— 仓库有 **191 个**集成测试文件，`ci.yml` 里显式用
+`--test <name>` 跑的只有 **9 个**（`todo003_loader_diff` / `system_one_cli` /
+`nemotron_reuse_cli` / `pivo_cli` / `ocria_cli` / `unlimited_ocr_cli` /
+`unlimited_svg_cli` / `qwen_image_2_1_unit` / `qwen_image_2_1_pipeline`）。
+抽查 4 个**一条 `#[ignore]` 都没有**的集成测试（`auk_dsp_unit` 7 条、
+`auk_di_t_q4_k_m` 6 条、`attn_probe` 1 条、`audio8_gguf` 1 条）在本机**无权重**的情况
+下全过 ⇒ 这部分是**能跑的覆盖率**，不是跑不得。
+**但不要把 191 个全跑**：集成测试里大量是 weight-gated 的（要 GGUF/权重文件），
+全跑要么白等、要么靠 skip 糊过去，算力也浪费 ⇒ **要跑就跑一份「无权重可跑」的清单**：
+先自动挑出「文件里没有 `#[ignore]`、且本机无权重也过」的那批，再固化成 `ci.yml` 里
+的显式 `--test` 列表。
+**特别要加进去的是 `tests/inference_parity.rs`**（诊断工具的宿主）—— 它此前三处过时、
+跑不起来（见下面 TODO-098，2026-12-08 已修好并实测通过）。但它是 **weight-gated** 的（要
+GGUF + 一个标量 oracle 二进制 + `--features parity-trace`），所以**进不了「无权重可跑」
+那份清单** ⇒ 已经做的另一半是**编译它**：`ci.yml` 的 `suite` job 里加了一步
+`cargo check --locked --features parity-trace --test inference_parity`（2026-12-08），
+不需要权重也不需要 oracle，本机约 20 s（依赖已热时）。**这一步只守住「形状」**：宿主测试
+与 trace 代码的类型检查。它**守不住** checkpoint 词汇漂移和 CLI 契约变更 —— 那两条只能靠
+带权重的运行发现，而权重跑不进 CI ⇒ 所以「改了 trace 的 dump 名或 CLI 契约」这件事，
+**责任落在改的人身上**：改完必须自己按 TODO-098 的命令跑一遍带权重的对照。
+（这次烂掉的方式正是「没人发现它跑不起来」。）
+
+### TODO-098: 跨实现的逐层位对照仪器是坏的 —— ✅ 已完成（2026-12-08）
+
+判据体系有两条腿（[GGML_PARITY_BOUNDARY.md](GGML_PARITY_BOUNDARY.md)）：验收看
+行为/误差界，**诊断看逐位**。验收那条腿是活的（`tools/oracle/qwen3/compare_pytorch.py`
+对官方实现的 token 级对照），**诊断那条腿此前是坏的** ⇒ 真出现分歧时**只能猜，不能二分**。
+
+**原先坏在哪**（`tests/inference_parity.rs` 的两条 `#[ignore]` 位比较测试），三处过时：
+
+1. **命令**：4 个 fixture 里 3 个用 `--max-tokens 0`，而 CLI 现在明确拒绝
+   （`src/models/qwen3/trunk/util.rs`：「Qwen3 generation must request at least one
+   token」）⇒ 测试起不来；
+2. **checkpoint 名字不同源**：测试期望的 `LAYER_RECORDS`（`attn_norm` / `q_proj` /
+   `k_proj` / `v_proj` / `q_norm` / `k_norm` / …）是 **llama.cpp 图标签**，而仓库侧
+   trace dump 的是自己的内部名（`model.input_embed` / `attn_norm-{il}` /
+   `Qcur_normed-{il}` / `attn_residual-{il}` / `ffn_out-{il}` / `result_output`）
+   ⇒ 没有共同可比项；
+3. **记录条数对不上**：仓库侧只 dump 了少数层（`RMI_QWEN35_TRACE_LAYERS` 决定），
+   oracle 侧逐 step 逐层全 dump ⇒ `compare_traces` 的条数前置检查直接失败。
+
+**为什么不能靠 llama.cpp 之外的东西替代**：官方 PyTorch 参考跑的是**原始权重**，我们跑的是
+**量化 GGUF** ⇒ 权重量化误差比任何累加顺序差异都大 ⇒ 那种对照只能看「差异何时变大」，
+**给不出「第一个分叉点」** ⇒ 逐层二分的仪器必须对着**同一份权重**，也就是 llama.cpp 那侧。
+
+**做了什么**（两侧的 trace 都是我们自己的 ⇒ 词汇可以由我们定）：
+
+- 锚点只选**布局天然一致**的：我们侧的 `Qcur` / `kqv_out` 家族是按头交错，llama.cpp 的
+  `q_proj` 是扁平 `[n_embd]`，布局不同不能比值 ⇒ 锚点是 `attn_norm-{il}` ↔ `attn_norm`、
+  `attn_proj-{il}` ↔ `attn_proj`（本轮新增）、`ffn_out-{il}` ↔ `ffn_down`；
+- 比较从「按位置 zip + 条数相等」改成**按 (name, layer) 建索引 + 一个声明过的公共集合**，
+  并且**逐层顺序**走（先 layer 0 的 `attn_norm`，再 layer 0 的 `attn_proj`，再 layer 0 的
+  `ffn_out`，再 layer 1…）⇒ 报告直接指认分歧所在的层**以及那一层的哪一半**；比 `len`
+  （元素数）而不是 `shape`（我们侧写 `[1, n_embd]`、oracle 写 `[n_embd]`，同一布局不同
+  成帧）；
+- 仓库侧层号进 dump 名 + `RMI_QWEN3_TRACE_LAYERS`（默认 `{0}`）⇒ 二分时不用改生产代码
+  就能换层（与 `RMI_QWEN35_TRACE_LAYERS` 同形）；layer 0 的名字不变，向后兼容；
+- oracle 侧加 `RMI_PARITY_TOKEN_IDS`：oracle 直接吃**引擎的 token ids** ⇒ 「两侧看到同一批
+  token」是事实，而不是关于 chat template 的假设；
+- fixture 一起修好：`--max-tokens 1`、强制 `RMI_SCALAR=1`（位级对照只在标量路径成立 ——
+  AVX2 kernel 用 FMA + 树形归约）、只比 prefill 的前 N 行（oracle 还会 dump 它自己生成的
+  那一步）；
+- **本轮新增第三个锚点 `attn_proj-{il}`**（`wo` 投影输出，`src/models/qwen3/trunk/prefill.rs`
+  在 `Add{input: Projection}` 那个 op 处 dump）：注意力那一半此前**没有**可比锚点
+  （`kqv_out` 布局不同），「分歧在注意力还是在 FFN」只能靠排除法；补上之后一次就能指认。
+
+**实测结论（Q4_0 / Q4_K_M，标量引擎 vs 标量 oracle，13–19 个 prompt 行）**：第一个分叉点
+**都在 layer 0 的 `attn_proj`**；按遍历顺序（`attn_norm` → `attn_proj` → `ffn_out`）这已经
+说明 layer 0 的 `attn_norm` 逐位相同，而在把 layer 0–2 都 dump 出来的那次 Q4_0 运行里，
+layer 0 的 `ffn_out` 也逐位相同 ⇒ 分歧诞生在 layer 0 的**注意力**路径里，不在 FFN；后面的层
+只是把它带下去（layer 1 `attn_norm` 2e-07、layer 2 `ffn_out` 1.7e-02 相对 L2）。测试**停在
+第一个分叉点**，所以 `ffn_out` 不会每次都复检 —— 传播那几个数字来自一份保留的 trace（Q4_0、
+prompt `a`、13 行）。量级有两种，**都不是缺陷**：末位差异（`wo` 那个量化 matmul 的累加顺序
+不同，约 2e-07 相对），以及**一次激活量化边界翻转**（注意力输出的末位差异把某个值推过 Q8_0
+的一个台阶，整行跟着偏，单行 3.6e-04）。三方 token 级对照不受影响（24 个 token 一个没翻）。
+完整数字见 `tools/oracle/qwen3/validation.md`。
+
+**所以测试的断言不是「逐位相同」**：比较**仍然逐位**（不逐位就找不到第一个分叉点），但
+**停在第一个分叉点**，只断言它的量级 ≤ `1e-2` 相对 L2 —— 粗到能放过末位差异与一次量化
+翻转，细到能抓住错的 norm / 错的 RoPE / 转置的布局；报告里带张量、层、行、元素、两侧位
+模式、差异个数与相对/绝对距离。引擎对自己（batch=1 vs 64）仍然**严格逐位**。
+**不要**为了让这个测试变绿去改共享算子或关掉默认 SIMD —— 那是
+`GGML_PARITY_BOUNDARY.md`「不该做」那一列。
+
+**跑法**（要模型 + 标量 oracle；oracle 用 `tools/oracle/shared/build_llama_oracle.sh`
+在 pin `749f688f` 上构建）：
+
+```sh
+RMI_Q4_0_MODEL=models/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q4_0.gguf \
+RMI_Q4_K_M_MODEL=models/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q4_K_M.gguf \
+RMI_LLAMA_ORACLE=/path/to/llama-eval-callback \
+RMI_QWEN3_TRACE_LAYERS=0,1,2 \
+cargo test --locked --features parity-trace --test inference_parity -- \
+    --ignored --test-threads=1 --nocapture
+```
+
+`RMI_PARITY_KEEP_TRACES=1` 保留 trace 文件（每个 fixture 约 75–100 MB），
+`RMI_QWEN3_TRACE_LAYERS` 决定我们侧 dump 哪些层（默认只有 layer 0）。
 
 ### TODO-027: FFN 尾部的 norm/gate/residual 融合上设备 — ❌ 未完成，实现已丢弃，但四个坑要记住
 
