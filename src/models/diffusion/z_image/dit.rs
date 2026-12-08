@@ -2802,6 +2802,13 @@ mod tests {
             eprintln!("skipped: no Vulkan context");
             return;
         };
+        // The production shape needs an arena past the software ICD's
+        // `maxStorageBufferRange`, and a software device is not an
+        // accelerator anyway -- the same skip the other device tests take.
+        if context.is_software_icd() {
+            eprintln!("skipped: software ICD");
+            return;
+        }
 
         // The production shape, not a toy one: the whole point of the 512x512
         // block is 3840 tokens across 30 heads, and a stride or span mistake that
