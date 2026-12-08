@@ -104,7 +104,9 @@ oracle。逐位对齐必须显式关掉这组 ISA 开关。实测（同一 commi
 - **x86 上还要 `-U__SSE2__`**：SSE2 是 x86-64 的基线，关不掉，于是
   `ggml_vec_cvar_f32` 的 SSE2 路径在 f32 里做向量归约（LayerNorm 的方差），而标量
   回退（ARM 上 `-U__ARM_NEON` 走的就是它）在 f64 里顺序归约 —— 两边差 1 ULP。
-  `jina_bert_v2`、`longcat` 与上面第 3 类的 5 个已加。
+  `jina_bert_v2`、`longcat`、上面第 3 类的 5 个，以及
+  `shared/build_llama_oracle.sh` 与 `nanbeige/build_oracle.sh` 已加（这两个只编
+  `llama-eval-callback`，不碰 vendored miniaudio，所以 `-U__SSE2__` 安全）。
   **注意**：`-U__SSE2__` 会让 **vendored miniaudio 编不过**（`MA_DR_MP3_ONLY_SIMD used,
   but SSE/NEON not enabled` —— miniaudio 按架构而不是按宏决定 MP3 的 SIMD 路径），
   所以要编 mtmd 工具的脚本只能编 text path 的目标。

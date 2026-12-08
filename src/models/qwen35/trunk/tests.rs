@@ -1148,6 +1148,150 @@ pub(crate) fn tiny_dense_session_model() -> Qwen35Model<'static> {
     tiny_dense_session_model_with_embedding(tok_embd, 4, 8)
 }
 
+/// A tiny dense-only model with `n_layer` blocks.
+///
+/// Every block scales its weights differently, so the residual stream differs
+/// from block to block and a capture that reads the wrong block shows up.
+fn tiny_dense_layered_model(n_layer: usize) -> Qwen35Model<'static> {
+    let n_embd = 4;
+    let vocab_size = 8;
+    let config = Qwen35Config {
+        n_nextn: 0,
+        n_embd,
+        n_layer,
+        n_head: 1,
+        n_head_kv: 1,
+        n_ff: n_embd,
+        n_ctx: 16,
+        vocab_size,
+        rope_freq_base: 1_000_000.0,
+        norm_eps: 1e-6,
+        rope_dimension_count: n_embd,
+        rope_dimension_sections: [0; 4],
+        ssm_d_conv: 1,
+        ssm_d_state: 2,
+        ssm_n_group: 1,
+        ssm_dt_rank: 1,
+        ssm_d_inner: 2,
+        full_attention_interval: 1,
+        is_recurrent: vec![false; n_layer],
+        key_length: n_embd,
+        value_length: n_embd,
+        moe: None,
+    };
+    let layers = (0..n_layer)
+        .map(|index| {
+            let scale = 1.0 - 0.25 * index as f32;
+            let mk_weight = |n_out| f32_test_weight(vec![scale; n_embd * n_out], n_embd, n_out);
+            Qwen35LayerWeights {
+                attn_norm: vec![1.0; n_embd],
+                attn_post_norm: vec![1.0; n_embd],
+                wq: Some(mk_weight(2 * n_embd)),
+                wk: Some(mk_weight(n_embd)),
+                wv: Some(mk_weight(n_embd)),
+                wo: Some(mk_weight(n_embd)),
+                attn_q_norm: Some(vec![1.0; n_embd]),
+                attn_k_norm: Some(vec![1.0; n_embd]),
+                wqkv: None,
+                wqkv_gate: None,
+                ssm_conv1d: None,
+                ssm_dt: None,
+                ssm_a: None,
+                ssm_beta: None,
+                ssm_alpha: None,
+                ssm_norm: None,
+                ssm_out: None,
+                ffn_gate: Some(mk_weight(n_embd)),
+                ffn_up: Some(mk_weight(n_embd)),
+                ffn_down: Some(mk_weight(n_embd)),
+                moe: None,
+            }
+        })
+        .collect();
+    Qwen35Model {
+        interleaved_mrope: false,
+        config,
+        tok_embd: f32_test_weight((0..32).map(|i| i as f32).collect(), 4, 8),
+        output_norm: vec![1.0; n_embd],
+        output_weight: f32_test_weight(vec![1.0; n_embd * vocab_size], n_embd, vocab_size),
+        layers,
+        mtp: None,
+        #[cfg(feature = "vulkan")]
+        gpu: None,
+        cls_score: None,
+        cls_score_bias: Vec::new(),
+    }
+}
+
+/// The residual stream after `blocks` blocks, read from a run truncated at
+/// that many blocks.
+fn truncated_residual(
+    n_layer: usize,
+    blocks: usize,
+    token_ids: &[u32],
+    pool: &ComputePool,
+) -> Vec<f32> {
+    let mut model = tiny_dense_layered_model(n_layer);
+    model.config.n_layer = blocks;
+    let n_embd = model.config.n_embd;
+    let mut scratch = Qwen35Scratchpad::new(&model.config, token_ids.len());
+    let mut kv = KvCache::new_f32(blocks, model.config.n_ctx, model.config.n_embd_gqa());
+    scratch
+        .x
+        .copy_from_slice(&model.embed_tokens(token_ids).unwrap());
+    let positions: Vec<[usize; 4]> = (0..token_ids.len()).map(|i| [i; 4]).collect();
+    model
+        .forward(token_ids.len(), &mut kv, &mut scratch, pool, &positions)
+        .unwrap();
+    scratch.x[..token_ids.len() * n_embd].to_vec()
+}
+
+#[test]
+fn multi_layer_capture_reads_the_residual_stream_of_every_block() {
+    let pool = ComputePool::new(1);
+    let tokens = [1u32, 2, 3, 4];
+    let mut model = tiny_dense_layered_model(3);
+    let mut extractor = FeatureExtractor::new();
+    let features = extractor
+        .extract(&mut model, &tokens, &[1, 2, 3], 16, &pool)
+        .expect("capture");
+
+    assert_eq!(features.len(), 3);
+    for (slot, blocks) in [1usize, 2, 3].iter().enumerate() {
+        assert_eq!(features[slot].blocks, *blocks);
+        let expected = truncated_residual(3, *blocks, &tokens, &pool);
+        assert_eq!(
+            features[slot].values, expected,
+            "the capture of {blocks} blocks must be the residual stream of that block"
+        );
+    }
+    // The blocks differ, so a capture that always read the same block would
+    // not pass the comparison above.
+    assert_ne!(features[0].values, features[1].values);
+    assert_ne!(features[1].values, features[2].values);
+}
+
+#[test]
+fn multi_layer_capture_rejects_a_request_it_cannot_answer() {
+    let pool = ComputePool::new(1);
+    let tokens = [1u32, 2];
+    let mut model = tiny_dense_layered_model(3);
+    let mut extractor = FeatureExtractor::new();
+    assert!(extractor.extract(&mut model, &[], &[1], 16, &pool).is_err());
+    assert!(extractor
+        .extract(&mut model, &tokens, &[], 16, &pool)
+        .is_err());
+    assert!(extractor
+        .extract(&mut model, &tokens, &[0], 16, &pool)
+        .is_err());
+    assert!(extractor
+        .extract(&mut model, &tokens, &[4], 16, &pool)
+        .is_err());
+    assert!(extractor
+        .extract(&mut model, &tokens, &[1], 1, &pool)
+        .is_err());
+}
+
 #[test]
 fn qwen35_q4_0_embedding_lookup_is_row_local_and_checked() {
     let block = |scale: f32, nibble: u8| {

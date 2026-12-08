@@ -953,6 +953,17 @@ pub(crate) struct Qwen35VulkanSession {
     /// Whether the next chunk captures the recurrent layers' projections.
     /// A rollback replays the recurrent state from them.
     collect_capture: bool,
+    /// The block counts whose residual stream the next chunk captures.
+    ///
+    /// A consumer that needs an intermediate representation -- P-JiT reads
+    /// the raw block outputs of a text encoder -- cannot use the final
+    /// hidden state the decoder hands back. The count is the number of
+    /// blocks that ran: `8` is the residual stream after the eighth block.
+    capture_after: Vec<usize>,
+    /// The captured residual streams, one entry per capture point, in the
+    /// order the capture points were given. A chunk appends its rows, so a
+    /// prompt that runs in several chunks fills every entry.
+    captured: Vec<Vec<f32>>,
     normed_rows: Vec<f32>,
     logits_rows: Vec<f32>,
     k_delta: Vec<f32>,
@@ -1414,6 +1425,8 @@ impl Qwen35VulkanSession {
             collect_normed: false,
             collect_logits: false,
             collect_capture: false,
+            capture_after: Vec::new(),
+            captured: Vec::new(),
             normed_rows: vec![0.0; normed_count],
             logits_rows: vec![0.0; logits_rows_count],
             k_delta: vec![0.0; delta_count],
@@ -2386,6 +2399,21 @@ impl Qwen35VulkanSession {
                     )?;
                 }
             }
+            // The layer is done: the residual stream in `layout.x` is the
+            // input of the next one. A consumer that needs an intermediate
+            // representation reads it here, before the next layer overwrites
+            // it.
+            if let Some(slot) = self.capture_slot(layer_index + 1) {
+                // The readback needs the dispatches of this layer to be
+                // done, so the chunk is submitted and a fresh command buffer
+                // takes over.
+                commands.submit_and_wait()?;
+                let mut values = vec![0.0f32; rows * config.n_embd];
+                self.ops.read_f32_into(self.layout.x, &mut values)?;
+                self.captured[slot].extend_from_slice(&values);
+                commands = TokenCommands::begin(self.context)?;
+                chunk_start = self.ops.recorded_dispatch_count();
+            }
             #[cfg(feature = "parity-trace")]
             if self.mhc.is_some() {
                 let name = format!("loop.visit.{layer_index}");
@@ -2935,6 +2963,49 @@ impl Qwen35VulkanSession {
     /// instead of the whole model.
     pub(crate) fn set_collect_capture(&mut self, capture: bool) {
         self.collect_capture = capture;
+    }
+
+    /// Ask the next chunks to capture the residual stream at the given
+    /// block counts.
+    ///
+    /// The count is the number of blocks that ran, so `8` is the residual
+    /// stream after the eighth block. The capture points keep the order
+    /// they are given in: [`Self::take_captured`] hands the streams back
+    /// in that order.
+    ///
+    /// A checkpoint whose residual stream lives in the MHC branch keeps it
+    /// out of the shared buffer, so the capture is refused there.
+    pub(crate) fn set_capture_after(&mut self, layers: &[usize]) -> Result<(), VulkanError> {
+        if self.mhc.is_some() {
+            return Err(VulkanError::UnsupportedShape(
+                "the Qwen3.5 Vulkan session cannot capture the residual stream of an MHC model"
+                    .into(),
+            ));
+        }
+        let n_layer = self.config.n_layer_impl();
+        for &layer in layers {
+            if layer == 0 || layer > n_layer {
+                return Err(VulkanError::UnsupportedShape(format!(
+                    "the Qwen3.5 Vulkan capture point {layer} is outside the {n_layer} blocks"
+                )));
+            }
+        }
+        self.capture_after = layers.to_vec();
+        self.captured = vec![Vec::new(); layers.len()];
+        Ok(())
+    }
+
+    /// The capture slot of a block count, when that block is a capture point.
+    fn capture_slot(&self, blocks: usize) -> Option<usize> {
+        self.capture_after.iter().position(|&layer| layer == blocks)
+    }
+
+    /// Take the captured residual streams.
+    ///
+    /// Every capture point holds the rows of the chunks that ran, in the
+    /// order the chunks ran.
+    pub(crate) fn take_captured(&mut self) -> Vec<Vec<f32>> {
+        std::mem::take(&mut self.captured)
     }
 
     /// Put the recurrent state back to the one a saved copy holds.

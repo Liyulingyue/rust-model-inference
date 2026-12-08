@@ -2,18 +2,26 @@
 mod dit;
 #[cfg(test)]
 mod tests;
-use crate::{
-    compute::ComputePolicy,
-    core::{
-        tensor::TensorSource,
-        thread_pool::ComputePool,
-        tokenizer::{BPETokenizer, EncodeOptions},
-    },
+use crate::core::{
+    tensor::TensorSource,
+    thread_pool::ComputePool,
+    tokenizer::{BPETokenizer, EncodeOptions},
 };
 pub use dit::PjitDit;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 const HIDDEN: usize = 2944;
 const TEXT_WIDTH: usize = 7680;
+/// The width of one caption layer: Qwen3.5-4B is 2560 wide.
+const TEXT_LAYER: usize = 2560;
+/// The blocks whose raw output the caption feature is made of.
+///
+/// The blocks are the ones the released model reads: the raw output of
+/// block 7, 15 and 27, which is the residual stream after 8, 16 and 28
+/// blocks.
+const CAPTION_BLOCKS: [usize; 3] = [8, 16, 28];
+/// The number of cached positions the caption run needs. The caption is a
+/// short prompt, so the context only has to hold it.
+const CAPTION_CONTEXT: usize = 256;
 
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -79,6 +87,12 @@ pub struct PjitPipeline {
     dit: PjitDit,
     text: Arc<dyn TensorSource>,
     pool: Arc<ComputePool>,
+    /// The caption feature extractor.
+    ///
+    /// It keeps the device session between requests: building one uploads
+    /// the text encoder to the device, and a request encodes the prompt and
+    /// the negative prompt.
+    features: Mutex<crate::models::qwen35::FeatureExtractor>,
 }
 impl PjitPipeline {
     pub fn load(
@@ -107,12 +121,14 @@ impl PjitPipeline {
             dit: PjitDit::load(dit, threads)?,
             text,
             pool: Arc::new(ComputePool::new(threads)),
+            features: Mutex::new(crate::models::qwen35::FeatureExtractor::new()),
         })
     }
     pub fn encode(&self, prompt: &str) -> Result<Vec<f32>, String> {
-        // The existing resident GPU decoder exposes normalized final states only.
-        // shortcut: recompute three CPU prefixes, replace when shared multi-layer feature extraction exists.
-        let _scope = ComputePolicy::Cpu.cpu_scope();
+        // The caption feature is the raw block 7/15/27 output of the text
+        // encoder, concatenated into a 7680-wide vector. The shared Qwen
+        // path extracts it: on the device when there is one, on the CPU
+        // otherwise.
         let ids = caption_ids(self.text.as_ref(), prompt)?;
         if ids.is_empty() {
             return Err("P-JiT caption template produced no tokens".into());
@@ -123,24 +139,37 @@ impl PjitPipeline {
             &ids.iter().map(|&v| v as f32).collect::<Vec<_>>(),
         )?;
         let mut model = crate::models::qwen35::Qwen35Model::from_source(self.text.as_ref())?;
-        model.config.n_ctx = 256;
-        model.config.n_nextn = 0;
+        // The caption is a short prompt: the context only has to hold it.
+        model.config.n_ctx = CAPTION_CONTEXT;
+        let features = {
+            let mut extractor = self
+                .features
+                .lock()
+                .map_err(|_| "P-JiT caption extractor is poisoned")?;
+            extractor.extract(
+                &mut model,
+                &ids,
+                &CAPTION_BLOCKS,
+                CAPTION_CONTEXT,
+                &self.pool,
+            )?
+        };
         let mut output = vec![0.; ids.len() * TEXT_WIDTH];
-        for (slot, count) in [8, 16, 28].into_iter().enumerate() {
-            model.config.n_layer = count;
-            let mut scratch =
-                crate::models::qwen35::Qwen35Scratchpad::new(&model.config, ids.len());
-            let mut kv =
-                crate::core::scratchpad::KvCache::new_f32(count, 256, model.config.n_embd_gqa());
-            scratch.x.copy_from_slice(&model.embed_tokens(&ids)?);
-            let positions: Vec<_> = (0..ids.len()).map(|i| [i; 4]).collect();
-            model.forward(ids.len(), &mut kv, &mut scratch, &self.pool, &positions)?;
+        for (slot, feature) in features.iter().enumerate() {
+            if feature.values.len() != ids.len() * TEXT_LAYER {
+                return Err(format!(
+                    "P-JiT caption layer {} holds {} values, expected {}",
+                    slot,
+                    feature.values.len(),
+                    ids.len() * TEXT_LAYER
+                ));
+            }
             for (dst, src) in output
                 .chunks_exact_mut(TEXT_WIDTH)
-                .zip(scratch.x.chunks_exact(2560))
+                .zip(feature.values.chunks_exact(TEXT_LAYER))
             {
-                for i in 0..2560 {
-                    dst[slot * 2560 + i] = half::bf16::from_f32(src[i]).to_f32();
+                for i in 0..TEXT_LAYER {
+                    dst[slot * TEXT_LAYER + i] = half::bf16::from_f32(src[i]).to_f32();
                 }
             }
         }

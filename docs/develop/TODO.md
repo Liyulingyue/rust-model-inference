@@ -241,7 +241,40 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       它们的结论本来就是容差型（AVX2 与标量的差是 ULP 级，不影响）—— 但「标量模式在
       x86 上名不副实」这件事本身修好了。`minicpmv` 没有标量模式、结论是容差型 ⇒ 不改；
       `iq_types` 是故意按主机 ISA 构建 ⇒ 不改。`tests/inference_parity.rs` 的两个
-      `#[ignore]` 位比较测试仍要用**补开关之后**构建的 `RMI_LLAMA_ORACLE` 重跑。
+      `#[ignore]` 位比较测试仍要用**补开关之后**构建的 `RMI_LLAMA_ORACLE` 重跑 ——
+      **2026-12-08 重跑过了，结论是「重跑」本身不够，那两个测试已经过时**：
+      ① oracle 侧还要补 `-U__SSE2__`：`shared/build_llama_oracle.sh` 与
+      `nanbeige/build_oracle.sh` 此前只关了 ggml 的 ISA 开关，SSE2（x86-64 基线）那层
+      还在 —— 已补（这两个脚本只编 `llama-eval-callback`，不碰 vendored miniaudio，
+      所以 `-U__SSE2__` 安全）；
+      ② **CLI 契约变了**：`--max-tokens 0` 现在被 `qwen3::validate_generation` 拒
+      （"must request at least one token"），而那三个 fixture 用的就是
+      `--max-tokens 0`（只 prefill 不生成）⇒ 测试**连跑都跑不起来**；
+      ③ **两侧的检查点定义已经对不上**：仓库侧现在 dump 的是自己的内部名
+      （`model.input_embed` / `attn_norm-0` / `Qcur_raw-0` / `kqv_out-0` / `ffn_out-0`，
+      只有 layer 0，且 `step` 全是 `null`），oracle 侧 dump 的是 llama.cpp 的图标签
+      （`input_token` / `embedding` / `attn_norm` / `q_proj` / `q_rope` / `attn_values` /
+      `ffn_down` …，逐 step、全部 layer）⇒ `compare_traces` 比的 `name` 与记录条数
+      （19×11+3 vs 19×226）**永远对不上**，即使 ② 修好也过不了。
+      **能对上的只有 `prompt_ids` / `result_norm` / `result_output`**（两边都有）。
+      **实测（x86_64，Qwen3-0.6B-Q4_0，本机有权重）**：把两侧的 token 序列对齐
+      （Rust 侧套 ChatML 模板；oracle 侧用 `common_tokenize(..., parse_special=true)`
+      直接吃带特殊 token 的文本；**llama.cpp 的 `-f` 会弹掉一个结尾换行**，文件里要
+      多写一个 `\n`；oracle 侧 harness 已强制 F32 KV / 无 FA / n_batch=1 / 单线程，
+      仓库侧 `RMI_SCALAR=1` + F32 KV）后：
+      **position 0 的 logits 逐位差 1.4e-06（rms/尺度 2.2e-07，ULP 级）**、
+      **贪心 token 相同**；但 **position ≥1 的 logits 相对 rms 差 3–7%**（不是舍入）。
+      仓库自己的 batch=1 与 batch=64 **完全相同**（0 差异），所以差异在
+      「仓库实现 vs llama.cpp」这一侧；**目前无法定位到具体算子** —— 两侧的逐层
+      检查点名字不同源（见 ③），没有共同的可比项。**这是新的开口项**：要么把
+      仓库侧的 trace 改成 dump llama.cpp 的图标签，要么给 oracle 也 dump 一份
+      仓库侧的命名，两边才有可定位的共同点。
+      **顺带的可复现配方**（供下一个人省时间）：仓库侧
+      `RMI_SCALAR=1 RMI_PARITY_TRACE=... rust-model-inference --model <gguf>
+      --prompt "<同一段 prompt>" --max-tokens 1 --dump-logits --kv-cache f32
+      --temp 0 --prefill-batch-size 64`（trace 需要 `--features parity-trace`），
+      oracle 侧 `RMI_PARITY_TRACE=... llama-eval-callback -m <gguf> -f <带模板的
+      文本> -n 1`。
 - [ ] **Q8_K 激活量化器：两份实现要收敛成一份** — `quantize_row_q8_k_scalar_into`（标量）与
       `quantize_row_q8_k_ggml_into`（ggml 的带符号契约，ERNIE 在用）是同一契约的两份实现；
       契约差异已修（2026-10-15，守卫
@@ -807,6 +840,23 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       Bonsai 的 Prism Hadamard 权重做过真实权重验证，HTTP `/v1/video/chat` 也未测。
       当前不要把视频算作支持；需要时补 CPU / 严格 Vulkan 的视频 parity（帧对、
       时间戳 marker、占位符 ID），再更新模型列表。
+
+- [ ] **Kandinsky ImageSR：HTTP 64 Mi 输出上限与无请求超时** — 16 MiB 输入可解码成
+      64 Mi 像素；`Blend` 为整图分配约 1 GiB，单渲染 slot + `spawn_blocking` 没有
+      timeout，极端长宽比可产生数万 tile。先决定 HTTP 专用上限/超时，再保留 CLI 的
+      64 Mi。详见 [TODO-091](#todo-091-kandinsky-imagesrhttp-64-mi-输出上限与无请求超时)。
+
+- [ ] **Kandinsky ImageSR：未接入设备投影 stale 检查** — upstream 已给
+      `LinearExecutor` 增加 `enable_device_check()`，ImageSR 的 DiT/VAE executor 没有
+      调用；attention 有 sampled CPU 检查，projection 没有同类保护。评估 strict
+      Vulkan 下是否 opt-in（只覆盖 BF16），或记录不启用理由。详见
+      [TODO-092](#todo-092-kandinsky-imagesr未接入设备投影-stale-检查)。
+
+- [ ] **Kandinsky ImageSR：ComputePool chunk helper 测试面不足** —
+      `for_each_chunk_mut` 目前只有 attention partial batch 和 zero-chunk 测试，
+      `Norm` / `Conv` / `upsample` 没有直接覆盖；补 pool 宽度、partial chunk 和
+      bit-identical 测试，并重跑真实权重 oracle。详见
+      [TODO-093](#todo-093-kandinsky-imagesrcompute-pool-chunk-helper-测试面不足)。
 
 - [ ] **集中解析 Qwen3-VL 推理开关**。模型加载时将
       `qwen3vl.weight_only_projections`、`qwen3vl.vulkan_f32_kv` 和
@@ -5256,3 +5306,76 @@ leak 时用 `atexit` 注册 `shutdown_leaked_test_contexts`——LIFO 保证它
 每测试一次 drop 都在走这条路，驱动目前容忍；如果哪天换驱动/开校验层
 炸出问题，从这儿下手。本修复的 atexit 路径只调 `shutdown()`、不触发
 字段析构，无双重销毁。
+
+### TODO-091: Kandinsky ImageSR：HTTP 64 Mi 输出上限与无请求超时
+
+**现状**（2026-12-08 审阅 `c94af0e9`）：`Options::dimensions` 允许最多
+`64 * 1024 * 1024` 输出像素（`src/models/diffusion/kandinsky_imagesr/mod.rs`）。
+`Blend` 为整幅输出分配 `sums`（3 × f32）和 `weights`（f32），64 Mi 输出约
+768 MiB + 256 MiB；再加上输入 RGB、最终 PNG、模型和 VAE 中间激活，单请求峰值
+很容易超过 1 GiB。
+
+HTTP 侧只限制编码输入 16 MiB（`src/app/image_upscale.rs`），但 16 MiB PNG 可以
+解码成 64 Mi 像素；`generation_slot` 只有一个，`spawn_blocking` 没有 timeout，
+客户端断开后任务仍会继续。面积上限也不限制长宽比，`64 Mi × 1` 会产生约 8.7 万
+个 1024 tile。验证记录中 314×226 已经需要 403 s，1028×452 需要 1320 s；64 Mi
+输出会是数小时到数十小时级别。
+
+**待做**：
+
+1. 决定 HTTP 专用上限：建议低于 64 Mi（例如 16 Mi 或 32 Mi），同时限制单边尺寸
+   和最大 tile 数；CLI 可以保留 64 Mi。
+2. 在 tile 循环之间支持取消或请求级 timeout；客户端断开时不要继续占用唯一的
+   generation slot。
+3. 补边界测试：16 MiB 输入 + 超大输出、极端长宽比、超时/取消、429 与 400。
+4. 更新 `docs/usage/kandinsky-imagesr.md` 和 server 说明，写清 HTTP 的实际上限。
+
+**验收**：超出 HTTP 上限的请求在进入 VAE/DiT 前被拒绝；长任务可取消或有明确
+timeout；文档不再把 CLI 和 HTTP 的 64 Mi 混为一谈。
+
+### TODO-092: Kandinsky ImageSR：未接入设备投影 stale 检查
+
+**现状**（2026-12-08）：upstream 给共享 `LinearExecutor` 增加了
+`enable_device_check()`（`src/compute/linear.rs`），用于检测设备投影返回旧结果
+（TODO-044），失败时重试或 CPU 重算。ImageSR 在 `Model::upscale` 里构造
+`dit_exec` / `vae_exec` 后没有调用它；目前只有 attention 路径做了 sampled CPU
+检查，projection 没有同类保护。
+
+Kandinsky strict Vulkan 单次 ×2 渲染已有约 12k 次提交，投影数量很大；如果设备
+偶发返回 stale projection，最终图像会被静默污染。该检查只覆盖 BF16 权重，
+Q8_0/Q4 等量化 DiT 权重不会被检查。
+
+**待做**：
+
+1. 在 strict Vulkan（至少）评估对 BF16 DiT/VAE 投影启用
+   `enable_device_check()`；测量 CPU 复核成本，确认不会把 403 s 的渲染拖成
+   不可接受的时间。
+2. 如果启用，补一个“注入 stale 输出 → 检查触发 → CPU 修复”的测试（可复用
+   `LinearExecutor` 现有测试思路）。
+3. 如果不启用，在模型文档或代码注释里写明理由，并说明 Q8_0/Q4 档的 projection
+   仍依赖真实权重验证，而不是设备级检查。
+
+**验收**：有明确的启用/不启用决策；若启用，strict Vulkan 的 parity 和性能都有
+记录；若禁用，后续 review 不再把它当成遗漏。
+
+### TODO-093: Kandinsky ImageSR：ComputePool chunk helper 测试面不足
+
+**现状**（2026-12-08）：`for_each_chunk_mut` 已把 attention、GroupNorm、Conv
+patch 填充和 upsample 从私有 rayon 迁到 `ComputePool`。新增测试只覆盖
+`Attention` 的 partial batch 和 `chunk_len == 0`；`Norm` / `Conv` / `upsample`
+没有直接的多线程/分区测试。`validation.md` 仍是旧 build 的矩阵，尚未覆盖这次
+ComputePool 迁移。
+
+**待做**：
+
+1. 给 `for_each_chunk_mut` 补直接测试：`chunks < n_threads`、`chunks > n_threads`、
+   最后一块不整除、`chunks == 1`、`pool.n_threads() == 1`，并断言输出顺序和值
+   与单线程一致。
+2. 给 `Norm`、`Conv`（含 stride-2 与 right/bottom padding）、`upsample` 各补一个
+   1/3/8 线程的 bit-identical 测试。
+3. 重跑真实权重 oracle：至少 CPU / Auto / strict Vulkan × CLI/HTTP × ×2；最好加
+   ×4 双 tile seam，确认 `for_each_chunk_mut` 的静态分区没有改变 stage gates 或
+   最终 RGB。
+
+**验收**：helper 与三个调用点都有多线程测试；`validation.md` 记录新 build 的
+CLI/HTTP 结果；没有“只有 attention 测过”的空白。

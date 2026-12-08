@@ -4,6 +4,9 @@ use super::options::{
 use super::types::{normalize_tts_language, CliOptions};
 
 pub fn validate_cli_options(options: &CliOptions) -> Result<(), String> {
+    if options.image_upscale {
+        return crate::app::image_upscale::validate(options);
+    }
     if options.video_request.is_some() {
         return Err("--video-request requires an Iris model and is available in the CLI".into());
     }

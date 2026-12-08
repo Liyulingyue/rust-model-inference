@@ -4,6 +4,7 @@
 //! - `config.rs` — `Qwen35Config`
 //! - `weights.rs` — shared `HybridTrunk`, `Qwen35Model` alias, and load helpers
 //! - `forward.rs` — `forward` / `_dense_attn_layer` / `_recurrent_layer` / `_ffn_parallel`
+//! - `features.rs` — multi-layer feature extraction (the residual stream at a layer boundary)
 //! - `mtp.rs` — the MTP draft head (the block after the main stack)
 //! - `session.rs` — shared `HybridSession` and `Qwen35Session` alias
 //! - `scratch.rs` — `Qwen35Scratchpad` + KV cache helpers
@@ -13,6 +14,7 @@
 //! - `tests.rs` — unit tests
 
 pub mod config;
+pub mod features;
 pub mod forward;
 pub mod moe;
 pub(crate) mod mtp;
@@ -25,6 +27,7 @@ pub mod util;
 pub mod weights;
 
 pub use config::Qwen35Config;
+pub use features::{FeatureExtractor, LayerFeature};
 pub use forward::{run_classify_qwen35_with_batch, run_forward_logits_qwen35_with_batch};
 pub use positions::build_qwen35_positions;
 pub use scratch::Qwen35Scratchpad;

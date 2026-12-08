@@ -14,6 +14,21 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
     while i < args.len() {
         parsed_flags.push(i);
         match args[i].as_str() {
+            "--image-upscale" => options.image_upscale = true,
+            "--upscale-factor" => {
+                options.upscale_factor =
+                    Some(required_usize_value(args, &mut i, "--upscale-factor")?);
+            }
+            "--creativity" => {
+                options.creativity = Some(required_usize_value(args, &mut i, "--creativity")?);
+            }
+            "--one-step-t" => {
+                options.one_step_t = Some(
+                    required_string_value(args, &mut i, "--one-step-t")?
+                        .parse()
+                        .map_err(|error| format!("Invalid --one-step-t value: {error}"))?,
+                );
+            }
             "--image-to-3d" => options.image_to_3d = true,
             "--geometry-mode" => {
                 options.geometry_mode =
@@ -798,6 +813,15 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
         .iter()
         .map(|index| args[*index].clone())
         .collect();
+    if !options.image_upscale
+        && (options.upscale_factor.is_some()
+            || options.creativity.is_some()
+            || options.one_step_t.is_some())
+    {
+        return Err(
+            "--upscale-factor, --creativity and --one-step-t require --image-upscale".into(),
+        );
+    }
     if options.enhance {
         apply_mode_flags(Mode::Enhance, args, &parsed_flags)?;
     }

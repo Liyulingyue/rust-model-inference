@@ -1,4 +1,5 @@
 use super::*;
+use crate::compute::ComputePolicy;
 #[test]
 fn rope_shares_spatial_phases_and_leaves_text_positions_unchanged() {
     let mut input: Vec<_> = (0..5 * HIDDEN).map(|i| (i % 2 == 0) as u8 as f32).collect();
@@ -280,4 +281,130 @@ fn pjit_released_caption_features() {
             .collect::<Vec<_>>(),
     )
     .unwrap();
+}
+
+/// The caption features of the released text encoder, read on the host.
+///
+/// The env vars name the text GGUF and the prompt; the DiT is not needed.
+fn released_caption_features(prompt: &str) -> Vec<f32> {
+    let text = Arc::from(
+        crate::format::ggufrs::open_model_source(
+            std::path::Path::new(&std::env::var("RMI_PJIT_TEXT").unwrap()),
+            crate::format::ggufrs::ComponentRole::Llm,
+        )
+        .unwrap(),
+    );
+    let pipeline = PjitPipeline::load(
+        Arc::from(
+            crate::format::ggufrs::open_model_source(
+                std::path::Path::new(&std::env::var("RMI_PJIT_GGUF").unwrap()),
+                crate::format::ggufrs::ComponentRole::Llm,
+            )
+            .unwrap(),
+        ),
+        text,
+        8,
+    )
+    .unwrap();
+    pipeline.encode(prompt).unwrap()
+}
+
+#[test]
+#[ignore = "requires RMI_PJIT_GGUF and RMI_PJIT_TEXT"]
+fn pjit_released_caption_features_match_the_truncated_prefixes() {
+    // The caption feature is the raw output of the blocks 7, 15 and 27. The
+    // shared path captures the residual stream of one run; the three
+    // truncated prefixes it replaced read the same values, block by block.
+    let prompt =
+        std::env::var("RMI_PJIT_PROMPT").unwrap_or_else(|_| "A red cube on a white table.".into());
+    let captured = released_caption_features(&prompt);
+
+    let text: Arc<dyn crate::core::tensor::TensorSource> = Arc::from(
+        crate::format::ggufrs::open_model_source(
+            std::path::Path::new(&std::env::var("RMI_PJIT_TEXT").unwrap()),
+            crate::format::ggufrs::ComponentRole::Llm,
+        )
+        .unwrap(),
+    );
+    let _scope = crate::compute::ComputePolicy::Cpu.cpu_scope();
+    let mut model = crate::models::qwen35::Qwen35Model::from_source(text.as_ref()).unwrap();
+    model.config.n_ctx = 256;
+    model.config.n_nextn = 0;
+    let ids = super::caption_ids(text.as_ref(), &prompt).unwrap();
+    let mut prefixes = vec![0.; ids.len() * 7680];
+    for (slot, count) in [8, 16, 28].into_iter().enumerate() {
+        model.config.n_layer = count;
+        let mut scratch = crate::models::qwen35::Qwen35Scratchpad::new(&model.config, ids.len());
+        let mut kv =
+            crate::core::scratchpad::KvCache::new_f32(count, 256, model.config.n_embd_gqa());
+        scratch
+            .x
+            .copy_from_slice(&model.embed_tokens(&ids).unwrap());
+        let positions: Vec<[usize; 4]> = (0..ids.len()).map(|i| [i; 4]).collect();
+        let pool = crate::core::thread_pool::ComputePool::new(8);
+        model
+            .forward(ids.len(), &mut kv, &mut scratch, &pool, &positions)
+            .unwrap();
+        for (dst, src) in prefixes
+            .chunks_exact_mut(7680)
+            .zip(scratch.x.chunks_exact(2560))
+        {
+            for i in 0..2560 {
+                dst[slot * 2560 + i] = half::bf16::from_f32(src[i]).to_f32();
+            }
+        }
+    }
+    assert_eq!(
+        captured, prefixes,
+        "the captured residual stream must be the one the truncated prefixes read"
+    );
+}
+
+#[test]
+#[ignore = "requires RMI_PJIT_GGUF, RMI_PJIT_TEXT and a Vulkan device"]
+fn pjit_released_caption_features_match_on_the_device() {
+    let prompt =
+        std::env::var("RMI_PJIT_PROMPT").unwrap_or_else(|_| "A red cube on a white table.".into());
+    // The second prompt is the empty negative prompt of a request: the
+    // device session runs it after the first one, so it covers the reset of
+    // the cache between two runs.
+    for prompt in [prompt, String::new()] {
+        let host = {
+            let _scope = crate::compute::ComputePolicy::Cpu.configure_cli().unwrap();
+            released_caption_features(&prompt)
+        };
+        let device = {
+            let _scope = crate::compute::ComputePolicy::Auto.configure_cli().unwrap();
+            released_caption_features(&prompt)
+        };
+        assert_eq!(host.len(), device.len());
+        let mut error = 0.0f64;
+        let mut reference = 0.0f64;
+        let mut dot = 0.0f64;
+        let mut host_norm = 0.0f64;
+        let mut device_norm = 0.0f64;
+        for (a, b) in host.iter().zip(device.iter()) {
+            let (a, b) = (*a as f64, *b as f64);
+            error += (a - b) * (a - b);
+            reference += b * b;
+            dot += a * b;
+            host_norm += a * a;
+            device_norm += b * b;
+        }
+        let count = host.len() as f64;
+        let nrmse = (error / count).sqrt() / (reference / count).sqrt();
+        let cosine = dot / (host_norm.sqrt() * device_norm.sqrt());
+        // The device kernels and the host kernels sum in a different order,
+        // so the two run the same numbers to a small difference. The final
+        // hidden state of the same model differs by the same amount, so the
+        // capture is not off by more than the backend's own difference.
+        assert!(
+            nrmse < 2e-2,
+            "the device caption features differ from the host ones: nrmse={nrmse:.3e}"
+        );
+        assert!(
+            cosine > 0.999,
+            "the device caption features differ from the host ones: cosine={cosine:.9}"
+        );
+    }
 }
