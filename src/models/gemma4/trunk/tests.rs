@@ -987,18 +987,23 @@ fn raw_rows_are_not_embedding_scaled_and_use_padding_layer_id() {
 }
 
 #[test]
-fn softcap_matches_pinned_reciprocal_scale_bits() {
+fn softcap_stays_within_one_ulp_of_the_pinned_reciprocal_scale() {
     // Pinned llama.cpp 3173a56471c, first text raw logit at index 1.
     let raw = f32::from_bits(0x417c_38d8);
-    // `cap * tanh(value / cap)` leaves the last bit to the platform's `tanh`,
-    // and glibc's x86_64 and aarch64 implementations differ by one ulp here.
-    // Pin both rather than pretending one of them is portable.
-    let expected = if cfg!(target_arch = "x86_64") {
-        0x4167_507e
-    } else {
-        0x4167_507f
-    };
-    assert_eq!(softcap(raw, 30.0).to_bits(), expected);
+    // `cap * tanh(value / cap)` leaves the last bit to the platform's
+    // `tanh`. Since Rust 1.85 that `tanh` is a pure-Rust implementation in
+    // core, and its last bit is not stable across toolchain releases,
+    // optimization levels or FMA availability: 1.99.1 gives ...7e in a
+    // debug build and ...7f in a release build, and CI's 1.100.1 gives
+    // ...7f in a debug build. The exact bit belongs to the toolchain, not
+    // to this implementation, so the contract is one ulp around llama.cpp.
+    let pinned = f32::from_bits(0x4167_507e);
+    let got = softcap(raw, 30.0);
+    let one_ulp = f32::from_bits(pinned.to_bits() + 1) - pinned;
+    assert!(
+        (got - pinned).abs() <= one_ulp,
+        "softcap drifted from the pinned llama.cpp value: {got:e} vs {pinned:e}"
+    );
 }
 
 #[cfg(target_arch = "aarch64")]

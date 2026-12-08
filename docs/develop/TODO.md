@@ -1936,6 +1936,23 @@ CI 任何过滤器里，所以从没在 CI 上红过；现在按仓库惯例在�
 反复跑（例如对可疑模块 100 轮）来造样本；CI 的 runner 是 4 核，与本机 48 核
 的调度形态不同，flaky 可能以别的面貌出现，`suite` job 上线后要盯一段时间。
 
+**全量 job 上线后第一轮就抓到一个真问题**（2026-12-08，`Full lib suite` job
+红了）：`models::gemma4::trunk::tests::softcap_matches_pinned_reciprocal_scale_bits`
+失败——**不是 flaky**（隔离复跑同样失败，脚本正确判成 "failed twice"），而是
+**工具链相关**：该测试把 `softcap` 的结果逐位钉死，而 `std::tanh` 自 Rust 1.85
+起是 core 里的**纯 Rust 实现**，最后一位随三条轴变：
+
+| 构建 | 倒数形式 `cap*(v*(1/cap)).tanh()` | 除法形式 `cap*(v/cap).tanh()` |
+|---|---|---|
+| 1.99.1 debug | `0x4167_507e` | `0x4167_507e` |
+| 1.99.1 release（opt-level 3） | `0x4167_507f` | `0x4167_507d` |
+| CI 的 1.100.1 debug | `0x4167_507f` | — |
+
+即这个 pin 只在「debug + 特定工具链」下成立，**release 构建同样会挂**。断言改成
+「离 llama.cpp 的钉值不超过 1 ULP」（实测三条轴的三个取值 `…7d/…7e/…7f` 恰好
+都在 1 ULP 内，更远的会被拒），并把三条轴写进注释。这类隐患此前没人看见，正是
+因为全量套件从来没在 CI 上跑过。
+
 ### TODO-027: FFN 尾部的 norm/gate/residual 融合上设备 — ❌ 未完成，实现已丢弃，但四个坑要记住
 
 目标：`readback_norm_and_residual_rows` 在每个 block 末尾把投影结果下载到 host、
