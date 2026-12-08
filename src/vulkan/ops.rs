@@ -3681,7 +3681,7 @@ mod video_gpu_tests {
     #[test]
     #[ignore = "requires a Vulkan device"]
     fn a_weight_asked_for_twice_is_uploaded_once() {
-        let context = Box::leak(Box::new(VulkanContext::new().unwrap()));
+        let context = crate::vulkan::leaked_test_context();
         let weight = [1.0f32, 2.0, 3.0, 4.0];
         let bytes = bytemuck::cast_slice(&weight);
         let mut runtime = BatchedLinearRuntime::new(context, 1, 2, 2, 3).unwrap();
@@ -3699,7 +3699,7 @@ mod video_gpu_tests {
     #[test]
     #[ignore = "requires a Vulkan device"]
     fn video_gpu_transposed_weight_cache_tracks_geometry_and_rejects_row_major_recorder() {
-        let context = Box::leak(Box::new(VulkanContext::new().unwrap()));
+        let context = crate::vulkan::leaked_test_context();
         let weight = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
         let bytes = bytemuck::cast_slice(&weight);
         let mut runtime = BatchedLinearRuntime::new(context, 1, 4, 4, 3).unwrap();
@@ -3740,7 +3740,7 @@ mod video_gpu_tests {
     #[ignore = "requires a Vulkan device"]
     fn video_gpu_conv3d_matches_cpu_padding_stride_and_partial_tiles() {
         use crate::ops::nn::{conv3d_with_options, Conv3dSpec};
-        let context = Box::leak(Box::new(VulkanContext::new().unwrap()));
+        let context = crate::vulkan::leaked_test_context();
         let shape = [2, 3, 4, 9];
         let pool = crate::core::thread_pool::ComputePool::new(2);
         for kernel in [[1, 1, 1], [3, 3, 3]] {
@@ -3795,7 +3795,7 @@ mod video_gpu_tests {
     #[test]
     #[ignore = "requires a Vulkan device"]
     fn video_gpu_float_projection_preserves_range_and_partial_tiles() {
-        let context = Box::leak(Box::new(VulkanContext::new().unwrap()));
+        let context = crate::vulkan::leaked_test_context();
         let (rows, n_in, n_out) = (19, 130, 65);
         let input: Vec<f32> = (0..rows * n_in)
             .map(|i| (i as f32 * 0.37).sin() * 100000.0)
@@ -3843,7 +3843,7 @@ mod video_gpu_tests {
     #[test]
     #[ignore = "requires a Vulkan device"]
     fn video_gpu_online_attention_matches_cpu_with_masks_and_partial_tiles() {
-        let context = Box::leak(Box::new(VulkanContext::new().unwrap()));
+        let context = crate::vulkan::leaked_test_context();
         for causal in [false, true] {
             let spec = AttentionSpec {
                 query_tokens: 9,
@@ -3879,7 +3879,7 @@ mod video_gpu_tests {
     #[test]
     #[ignore = "requires a Vulkan device"]
     fn video_gpu_wide_vae_attention_matches_cpu() {
-        let context = Box::leak(Box::new(VulkanContext::new().unwrap()));
+        let context = crate::vulkan::leaked_test_context();
         let spec = AttentionSpec {
             query_tokens: 9,
             key_tokens: 67,
@@ -3909,7 +3909,7 @@ mod video_gpu_tests {
     #[test]
     #[ignore = "requires a Vulkan device; native 720p window timing"]
     fn video_gpu_720p_window_probe() {
-        let context = Box::leak(Box::new(VulkanContext::new().unwrap()));
+        let context = crate::vulkan::leaked_test_context();
         let spec = AttentionSpec {
             query_tokens: 8 * 23 * 40,
             key_tokens: 20 * 23 * 40,
@@ -12836,7 +12836,7 @@ mod tests {
         use super::*;
         const WIDTH: usize = 2560;
         const ROWS: usize = 33;
-        let context = Box::leak(Box::new(VulkanContext::new().unwrap()));
+        let context = crate::vulkan::leaked_test_context();
         let software = context.is_software_icd();
         let layout = ArenaLayout::build_rows(WIDTH, WIDTH, 1, 1, 32, 1, 1, 1, ROWS, 0).unwrap();
         let input = rms_norm_probe_input(WIDTH, ROWS);
@@ -13453,7 +13453,7 @@ mod tests {
         }
         const ROWS: usize = 3;
         const OUTPUTS: usize = 5;
-        let context = Box::leak(Box::new(crate::vulkan::VulkanContext::new().unwrap()));
+        let context = crate::vulkan::leaked_test_context();
         check_qwen3_core_contract(context, &mut std::io::stderr()).unwrap();
         for width in [32, 128, 256] {
             let weight: Vec<u8> = (0..width * OUTPUTS)
@@ -13505,7 +13505,7 @@ mod tests {
     #[ignore = "benchmark; requires a Vulkan device"]
     fn bench_quant_matmul_rows_scaling() {
         use super::{BatchedLinearRuntime, GpuWeightFormat};
-        let context = Box::leak(Box::new(crate::vulkan::VulkanContext::new().unwrap()));
+        let context = crate::vulkan::leaked_test_context();
         // LFM2.5 expert shape and Qwen3-8B-ish shapes.
         const N_IN: usize = 2048;
         const N_OUT: usize = 1792;
@@ -13909,7 +13909,7 @@ mod tests {
         const WIDTH: usize = 25_600;
         const OUTPUTS: usize = 65;
         const ROWS: usize = 33;
-        let context = Box::leak(Box::new(super::VulkanContext::new().unwrap()));
+        let context = crate::vulkan::leaked_test_context();
         let weight = super::synthetic_q8_weight(WIDTH, OUTPUTS, 7);
         let input: Vec<_> = (0..ROWS * WIDTH)
             .map(|i| ((i * 29 % 251) as f32 - 125.0) / 97.0)
@@ -14576,8 +14576,8 @@ mod tests {
     #[test]
     #[ignore = "requires a Vulkan device"]
     fn staged_static_upload_preserves_bytes_and_zeroes_padding() {
-        use super::{ArenaRegion, Qwen3Ops, TokenCommands, VulkanContext};
-        let context = Box::leak(Box::new(VulkanContext::new().unwrap()));
+        use super::{ArenaRegion, Qwen3Ops, TokenCommands};
+        let context = crate::vulkan::leaked_test_context();
         let ops = Qwen3Ops::new_device_local_with_size(context, 256, 1).unwrap();
         let mut decoder_weights = crate::vulkan::dense::UploadedBuffers::new(context);
         let bytes: Vec<u8> = (0..67).collect();
@@ -14619,7 +14619,7 @@ mod tests {
     #[test]
     #[ignore = "requires a discrete Vulkan device"]
     fn z_image_discrete_arena_does_not_map_gpu_intermediates() {
-        let context = Box::leak(Box::new(super::VulkanContext::new().unwrap()));
+        let context = crate::vulkan::leaked_test_context();
         let properties = unsafe {
             context
                 .instance
@@ -14757,7 +14757,7 @@ mod tests {
     #[ignore = "requires a Vulkan device"]
     fn batched_linear_device_begin_failure_preserves_state() {
         use super::{BatchedLinearRuntime, GpuWeightFormat::F32, TokenCommands, VulkanError};
-        let context = Box::leak(Box::new(super::VulkanContext::new().unwrap()));
+        let context = crate::vulkan::leaked_test_context();
         let weight = [0u8; 16];
         let mut runtime = BatchedLinearRuntime::new(context, 1, 4, 1, 2).unwrap();
         runtime.begin_commands = |_| Err(VulkanError::InitFailed("injected begin failure".into()));
@@ -14813,7 +14813,7 @@ mod tests {
     #[ignore = "requires a Vulkan device"]
     fn batched_linear_device_failed_recovery_blocks_retry_and_preserves_drop_resources() {
         use super::{BatchedLinearRuntime, GpuWeightFormat::F32, VulkanError};
-        let context = Box::leak(Box::new(super::VulkanContext::new().unwrap()));
+        let context = crate::vulkan::leaked_test_context();
         let weight = [1.0f32; 4];
         let mut runtime = BatchedLinearRuntime::new(context, 1, 4, 1, 2).unwrap();
         let mut output = [0.0];
@@ -15049,7 +15049,7 @@ mod tests {
     #[ignore = "requires Vulkan; also run on Lavapipe in CI"]
     fn batched_linear_device_review_f16_weight_only_preserves_wide_activations() {
         use super::{BatchedLinearRuntime, GpuMatmulMode::WeightOnly, GpuWeightFormat::F16};
-        let context = Box::leak(Box::new(super::VulkanContext::new().unwrap()));
+        let context = crate::vulkan::leaked_test_context();
         let mut runtime = BatchedLinearRuntime::new(context, 5, 2, 1, 3).unwrap();
         let weight = [0.5, -0.25]
             .into_iter()
@@ -15074,7 +15074,7 @@ mod tests {
     #[ignore = "requires Vulkan; also run on Lavapipe in CI"]
     fn batched_linear_device_review_f32_group_keeps_single_projection_semantics() {
         use super::{BatchedLinearRuntime, GpuWeightFormat::F32};
-        let context = Box::leak(Box::new(super::VulkanContext::new().unwrap()));
+        let context = crate::vulkan::leaked_test_context();
         let n_in = 130;
         for widths in [vec![65, 67], vec![65, 4097, 67]] {
             let weights: Vec<Vec<u8>> = widths
@@ -15200,7 +15200,7 @@ mod tests {
         const ROWS: usize = 32;
         const WIDTH: usize = 320;
         const OUTPUTS: usize = 1024;
-        let context = Box::leak(Box::new(super::VulkanContext::new().unwrap()));
+        let context = crate::vulkan::leaked_test_context();
         let weight = super::synthetic_weight(Q8_0, WIDTH, OUTPUTS);
         let input: Vec<_> = (0..ROWS * WIDTH)
             .map(|i| ((i * 29 % 251) as f32 - 125.0) / 97.0)
@@ -15228,7 +15228,7 @@ mod tests {
     #[ignore = "requires Vulkan; also run on Lavapipe in CI"]
     fn batched_linear_device_review_grouped_descriptors_are_recycled() {
         use super::{BatchedLinearRuntime, GpuWeightFormat::F32};
-        let context = Box::leak(Box::new(super::VulkanContext::new().unwrap()));
+        let context = crate::vulkan::leaked_test_context();
         let weights: Vec<Vec<u8>> = (1..=4)
             .map(|i| {
                 vec![i as f32; 32 * 4]
@@ -15281,7 +15281,7 @@ mod tests {
     #[ignore = "requires Vulkan; also run on Lavapipe in CI"]
     fn batched_linear_device_review_rejects_four_group_weights_before_upload() {
         use super::{BatchedLinearRuntime, GpuWeightFormat::F32};
-        let context = Box::leak(Box::new(super::VulkanContext::new().unwrap()));
+        let context = crate::vulkan::leaked_test_context();
         let mut runtime =
             BatchedLinearRuntime::with_output_slots(context, 1, 32, 4, 16, 8).unwrap();
         let weight = vec![0u8; 32 * 4 * 4];
@@ -15303,7 +15303,7 @@ mod tests {
     #[ignore = "requires a Vulkan device"]
     fn batched_linear_device_shared_context_recovers_across_runtimes_and_legacy() {
         use super::{BatchedLinearRuntime, GpuWeightFormat::F32, Ordering};
-        let context = Box::leak(Box::new(super::VulkanContext::new().unwrap()));
+        let context = crate::vulkan::leaked_test_context();
         let weight = [1.0f32; 32];
         let legacy_weight = super::synthetic_q8_weight(32, 1, 3);
         let mut a = BatchedLinearRuntime::new(context, 1, 32, 1, 2).unwrap();
@@ -15404,8 +15404,8 @@ mod tests {
     #[test]
     #[ignore = "requires a Vulkan device"]
     fn batched_linear_device_owned_buffers_wait_before_cleanup() {
-        use super::{Ordering, VulkanContext};
-        let context = Box::leak(Box::new(crate::vulkan::VulkanContext::new().unwrap()));
+        use super::Ordering;
+        let context = crate::vulkan::leaked_test_context();
         let initial = context.compute_stats().live_allocation_bytes;
         let mut owner = super::super::qwen3::UploadedBuffers::new(context);
         let buffer = owner.upload(&[1, 2, 3, 4]).unwrap();
@@ -15426,7 +15426,7 @@ mod tests {
     #[test]
     #[ignore = "requires a Vulkan device"]
     fn compute_device_metrics_count_upload_reuse_and_copies() {
-        let context = Box::leak(Box::new(super::VulkanContext::new().unwrap()));
+        let context = crate::vulkan::leaked_test_context();
         let initial = context.compute_stats();
         {
             let mut runtime = super::BatchedLinearRuntime::new(context, 1, 4, 1, 2).unwrap();
@@ -15467,7 +15467,7 @@ mod tests {
     #[ignore = "requires a Vulkan device"]
     fn batched_linear_device_f16_tiled_preserves_storage_layouts() {
         use super::{BatchedLinearRuntime, GpuMatmulMode, GpuWeightFormat, TokenCommands};
-        let context = Box::leak(Box::new(super::VulkanContext::new().unwrap()));
+        let context = crate::vulkan::leaked_test_context();
         let (rows, n_out) = (33, 65);
         for n_in in [130, 258] {
             let weights: Vec<_> = (0..n_in * n_out)
@@ -15541,7 +15541,7 @@ mod tests {
         use super::{
             ArenaRegion, BatchedLinearRuntime, GpuWeightFormat::*, Qwen3Ops, TokenCommands,
         };
-        let context = Box::leak(Box::new(super::VulkanContext::new().unwrap()));
+        let context = crate::vulkan::leaked_test_context();
         // max_rows is 64: the test runs a 64-row batch at the end. The
         // descriptor pool holds one set per weight format plus the arena.
         let mut runtime = BatchedLinearRuntime::new(context, 64, 513, 65, 12).unwrap();
@@ -15869,7 +15869,7 @@ mod tests {
             row
         }
 
-        let context = Box::leak(Box::new(VulkanContext::new().unwrap()));
+        let context = crate::vulkan::leaked_test_context();
         // Five tokens exercise the four-row tile and its one-row tail.
         let (tokens, width) = (5, 768);
         let inputs: Vec<_> = (0..tokens * width)
@@ -15980,7 +15980,7 @@ mod tests {
         use super::*;
         use crate::ops::kernel::{mlx_affine::MlxAffineKernel, Kernel};
 
-        let context = Box::leak(Box::new(VulkanContext::new().unwrap()));
+        let context = crate::vulkan::leaked_test_context();
         let (tokens, width) = (5, 768);
         let inputs: Vec<_> = (0..tokens * width)
             .map(|i| ((i * 37 % 149) as f32 - 73.0) / 113.0)
@@ -16050,7 +16050,7 @@ mod tests {
     fn iq4_nl_prepared_matmul_matches_q8k_reference() {
         use super::*;
 
-        let context = Box::leak(Box::new(VulkanContext::new().unwrap()));
+        let context = crate::vulkan::leaked_test_context();
         let (tokens, width) = (5, 768);
         let inputs: Vec<_> = (0..tokens * width)
             .map(|i| ((i * 37 % 149) as f32 - 73.0) / 113.0)
@@ -16093,7 +16093,7 @@ mod tests {
         use super::*;
         use crate::ops::kernel::Kernel;
 
-        let context = Box::leak(Box::new(VulkanContext::new().unwrap()));
+        let context = crate::vulkan::leaked_test_context();
         let (tokens, width) = (5, 768);
         let inputs: Vec<_> = (0..tokens * width)
             .map(|i| ((i * 37 % 149) as f32 - 73.0) / 113.0)
@@ -16945,7 +16945,7 @@ mod tests {
     #[ignore = "requires a Vulkan device"]
     fn batched_linear_device_mode_change_preserves_cache_and_host_output() {
         use super::*;
-        let context = Box::leak(Box::new(crate::vulkan::VulkanContext::new().unwrap()));
+        let context = crate::vulkan::leaked_test_context();
         let weight: Vec<u8> = (0..32)
             .flat_map(|_| crate::ops::f32_to_f16(0.25).to_le_bytes())
             .collect();
@@ -17751,7 +17751,7 @@ mod tests {
     #[test]
     fn pivo_operators_match_the_host_kernels() {
         use super::*;
-        let context = Box::leak(Box::new(VulkanContext::new().unwrap()));
+        let context = crate::vulkan::leaked_test_context();
         let runtime = PivoRuntime::new(
             context,
             PivoCapacity {

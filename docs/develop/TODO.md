@@ -5159,3 +5159,51 @@ F32 输入，语义上就是 prepared/weight-only，已有设备路径。I2_S �
 **关联**：`src/models/bitnet/forward.rs`、`src/models/bitnet/slot.rs`、
 `src/models/bitnet/qwen3_arch.rs`、`src/models/bitnet/gemma3_arch/forward.rs`、
 `src/ops/kernel/i2_s.rs`、`src/vulkan/ops/trellis.rs`（专用路径的模板）。
+
+### TODO-090: 全量测试套件退出时段错误 — ✅ 已完成（2026-12-07）
+
+**现象**：`cargo test --lib --features vulkan` 全量跑完、summary 打印
+`2250 passed / 0 failed / 335 ignored` 之后，进程以 SIGSEGV（exit 139）
+收场，概率约 50%（本机 3 崩 3 净；origin/main `11fa565d` 原样复现，与
+#312/#313/#314 的合入无关）。CI 没有红是因为它只跑过滤子集，创建的
+设备上下文少。
+
+**gdb 定位**（`/tmp/opencode/gdb1.log`）：崩溃线程是 NVIDIA 驱动内部的
+`[vkrt]`/`[vkcf]`/`[vkps]` worker（SIGSEGV 落在无符号的驱动代码里）；
+主线程栈是 `exit() → __run_exit_handlers → libEGL_nvidia.so 的 atexit
+handler → _dl_close`——驱动在把自己的库从还活着的 worker 线程脚下
+unmap。崩溃时存活 9 组驱动线程。
+
+**根因**：设备测试夹具用 `Box::leak(Box::new(VulkanContext::new()))`
+拿 `&'static` 上下文（GPU runtime 按测试生命周期借用它），共 50 处。
+leak 意味着 `shutdown()` 永不执行——device/instance 常活到进程退出，
+驱动 worker 线程也就常活；退出时驱动的 atexit handler 先跑
+（它们在第一次 `vkCreateInstance` 的 dlopen 期间注册，早于我们任何
+注册），`dlclose` 与 worker 的 timed-wait 唤醒撞车 = 偶发段错误。
+共享上下文那条路（`shared_vulkan_context` 的 `shutdown_vulkan`
+atexit）在测试二进制里根本不会走到（warmup 一次都没打印），所以
+已有的钩子救不了。
+
+**修复**（分支 `fix/vulkan-test-exit-segv`）：`crate::vulkan::leaked_test_context()`
+（`cfg(all(test, feature = "vulkan"))`）替换全部 50 处裸 `Box::leak`：
+仍然返回 `&'static`，但把指针登记进 `LEAKED_TEST_CONTEXTS`，并在第一个
+leak 时用 `atexit` 注册 `shutdown_leaked_test_contexts`——LIFO 保证它
+在驱动自己的 handler 之前执行，对每个登记的上下文调 `shutdown()`
+（销毁 device/instance，驱动 worker 随之收线；loader entry 保持映射，
+驱动 finalizer 还要调它）。生产路径零改动。
+
+**验证**（x86_64 + NVIDIA L20，本机）：
+
+| 检查 | 结果 |
+|---|---|
+| 全量 `--lib --features vulkan` 连跑 6 次 | 6/6 exit 0，每次 `2250 passed / 0 failed / 335 ignored`（修复前同机 ~50% 段错误） |
+| `--ignored` 设备测试（走 `leaked_test_context` 的 `staged_static_upload…`、`f32_transposed_recording…` 等） | pass，exit 0 |
+| `cargo check --lib --tests`（无 vulkan feature） | 干净（所有调用点本就在 vulkan 门内） |
+| `cargo fmt --check` / clippy | 干净 / 报错全部在 main 既有文件（torch28、yue2、qwen3 vision、funasr 等），本次改动文件零新增 |
+
+**顺带发现**（未动，留观察）：`Drop for VulkanContext` 先在 `shutdown()`
+里显式 `destroy_device`/`destroy_instance`，随后字段隐式析构又会对
+失效句柄各销毁一次（instance 先于 device，顺序也反了）。专用上下文
+每测试一次 drop 都在走这条路，驱动目前容忍；如果哪天换驱动/开校验层
+炸出问题，从这儿下手。本修复的 atexit 路径只调 `shutdown()`、不触发
+字段析构，无双重销毁。

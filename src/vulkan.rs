@@ -2301,6 +2301,63 @@ impl Drop for VulkanContext {
     }
 }
 
+/// Leak a dedicated `VulkanContext` for a test fixture, but remember the
+/// pointer so the process-exit hook can tear the device down.
+///
+/// GPU fixtures need a `&'static VulkanContext` because the runtimes they
+/// build borrow the context for the life of the test. A bare `Box::leak`
+/// keeps the device and instance alive past the last test, so the driver's
+/// worker threads are still running when its exit handlers unmap driver
+/// code — which intermittently segfaults the test binary after the summary
+/// (the crash lands in a `[vkrt]`/`[vkcf]`/`[vkps]` thread while the main
+/// thread is inside the driver's `atexit` `dlclose`). Registering the leaked
+/// pointer lets `shutdown_leaked_test_contexts` destroy each device before
+/// the driver's own finalizers run.
+#[cfg(all(test, feature = "vulkan"))]
+pub(crate) fn leaked_test_context() -> &'static VulkanContext {
+    let context = Box::leak(Box::new(
+        VulkanContext::new().expect("Vulkan device required by this test"),
+    ));
+    register_leaked_context(context);
+    context
+}
+
+#[cfg(all(test, feature = "vulkan"))]
+static LEAKED_TEST_CONTEXTS: Mutex<Vec<&'static VulkanContext>> = Mutex::new(Vec::new());
+
+#[cfg(all(test, feature = "vulkan"))]
+static LEAKED_TEST_CONTEXT_EXIT_HOOK: OnceLock<()> = OnceLock::new();
+
+#[cfg(all(test, feature = "vulkan"))]
+fn register_leaked_context(context: &'static VulkanContext) {
+    LEAKED_TEST_CONTEXT_EXIT_HOOK.get_or_init(|| {
+        extern "C" {
+            fn atexit(callback: extern "C" fn()) -> std::ffi::c_int;
+        }
+        // The driver registers its own exit callbacks while the instance
+        // above was created, i.e. before this call, so LIFO ordering runs
+        // our hook first and the devices are gone before its `dlclose`.
+        if unsafe { atexit(shutdown_leaked_test_contexts) } != 0 {
+            panic!("cannot register the Vulkan test-context exit hook");
+        }
+    });
+    LEAKED_TEST_CONTEXTS
+        .lock()
+        .expect("Vulkan test-context registry poisoned")
+        .push(context);
+}
+
+#[cfg(all(test, feature = "vulkan"))]
+extern "C" fn shutdown_leaked_test_contexts() {
+    if let Ok(contexts) = LEAKED_TEST_CONTEXTS.lock() {
+        for context in contexts.iter() {
+            // shutdown() destroys the device and instance but keeps the
+            // loader entry mapped; the driver's finalizers still call it.
+            let _ = context.shutdown();
+        }
+    }
+}
+
 #[cfg(feature = "vulkan")]
 unsafe fn load_entry() -> Result<ash::Entry, VulkanError> {
     ash::Entry::load()
