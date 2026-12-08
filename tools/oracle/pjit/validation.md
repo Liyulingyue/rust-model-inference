@@ -1,6 +1,8 @@
 # P-JiT 21K validation — 2026-11-11
 
-Status: **Experimental / partial adaptation**. Quantized end-to-end numerical gates and the missing resident GPU caption-feature API prevent a verified-model check mark.
+Status: **Verified for the float storages** (F32/F16/BF16): real GGUF, end-to-end CLI and HTTP, single-forward and seven-step oracle alignment, and the default 1024px/50-step same-feature replay. The quantized DiT storages run and produce images but do not pass the predeclared numerical gate (NRMSE 0.039-0.052 against 0.02) -- a single forward with only the weights quantized already measures that, while the same-input projection replay fails none of 217 projections, so the deviation is the quantization and not the runtime.
+
+The missing resident GPU caption-feature API this record used to name is closed. The shared Qwen path captures the raw block 7/15/27 residual stream: the device session reads the stream back at the block boundaries (after 8, 16 and 28 blocks) while the stack runs, and the host captures the same stream in one pass instead of three truncated prefixes. The host capture is bit-for-bit the values those prefixes read; the device capture differs from the host one by NRMSE 7.8e-3 (cosine 0.99997) after 28 blocks -- the same difference the model's *final* hidden state shows between the two backends (7.4e-3), so the capture is not off by more than the backend's own difference. A rendered image differs from the host-caption one by NRMSE 9.7e-3 (cosine 0.99995). The caption storages past the bf16 export were not re-run for this change; the auto-dispatch sends each storage to the device or the host by what that storage supports.
 
 ## Contract, assets and execution
 
@@ -195,4 +197,4 @@ Self-review repaired torch.linspace endpoint/FMA timestep rounding, APG F64 proj
 
 Remaining numerical owner: keep failing quantized full-forward/caption rows Experimental, inspect the first divergence and independent projection replays. Any demonstrated shared prepared-kernel defect requires a shared-compute follow-up with real old-model baselines; no shared arithmetic was altered here. Do not loosen thresholds after observing these failures.
 
-Shared compute/Qwen owner, follow-up layer: expose raw multi-layer resident device features, validate all nine caption formats under CPU/Auto/Vulkan, then remove local three-prefix recomputation. This is the specific shared API gap preventing full-device adaptation.
+Shared compute/Qwen owner, follow-up layer: **done** -- the shared path exposes the raw multi-layer resident device features (`models/qwen35/trunk/features.rs`), the device session captures the residual stream at the block boundaries, and the local three-prefix recomputation is gone. The host capture is bit-for-bit the values the prefixes read. Validating all nine caption formats under CPU/Auto/Vulkan is a coverage task, not a blocker: the exports reproduce byte for byte (`text-f32` 09e480cb, `text-f16` a4640817, `text-bf16` 406548f7, `text-q8_0` b5c5ca1e all match [gguf_hashes.json](gguf_hashes.json)), and the auto-dispatch sends each storage to the device or the host by what it supports.

@@ -9,7 +9,9 @@ mod encoding;
 mod forecast;
 mod geometry;
 mod image_generation;
+mod image_upscale;
 mod image_vectorization;
+mod iris_video;
 mod page_ocr;
 mod prediction;
 mod realtime;
@@ -93,8 +95,10 @@ fn hy_transcription_task<T: Send + 'static>(
 enum Backend {
     Text(TextBackend),
     Pjit(image_generation::PjitBackend),
+    ImageUpscale(Arc<crate::models::diffusion::kandinsky_imagesr::Model>),
     MingImage(image_generation::MingBackend),
     Video(video_generation::VideoBackend),
+    Iris(iris_video::IrisBackend),
     /// The text-to-image diffusion models: Z-Image, ERNIE-Image and Tessera. They
     /// share the image-generation route with P-JiT and differ only in the
     /// pipeline behind it.
@@ -151,8 +155,9 @@ impl Backend {
             Self::ArkTts(_) => "arktts",
             Self::Auk(_) => "auk",
             Self::Pjit(_) => "pjit",
+            Self::ImageUpscale(_) => "image-upscale",
             Self::MingImage(_) => "ming-image",
-            Self::Video(_) => "video-generation",
+            Self::Video(_) | Self::Iris(_) => "video-generation",
             Self::Diffusion(backend) => backend.label(),
             Self::Rerank(_) => "rerank",
             Self::Clm(_) => "clm",
@@ -1205,6 +1210,11 @@ fn build_backend(
     options: &CliOptions,
     auk_source: Option<Arc<dyn TensorSource>>,
 ) -> Result<Arc<Backend>, String> {
+    if options.image_upscale {
+        return Ok(Arc::new(Backend::ImageUpscale(Arc::new(
+            crate::app::image_upscale::load(options)?,
+        ))));
+    }
     if crate::models::unlimited_svg::matches_model(&options.model) {
         crate::app::image_vectorization::validate_options(options)?;
         return Ok(Arc::new(Backend::UnlimitedSvg(Arc::new(
@@ -1239,6 +1249,12 @@ fn build_backend(
     }
     if let Ok(source) = crate::format::ggufrs::open_model_source(&options.model, ComponentRole::Llm)
     {
+        if crate::models::diffusion::abot_world_iris::matches_model(source.as_ref()) {
+            return Ok(Arc::new(Backend::Iris(iris_video::build_iris(
+                options,
+                Arc::from(source),
+            )?)));
+        }
         if crate::models::diffusion::fastframes_l::matches_model(source.as_ref()) {
             return Ok(Arc::new(Backend::Video(video_generation::build(
                 options,
@@ -2231,6 +2247,7 @@ pub fn run_server() {
         .any(|argument| argument == "--help" || argument == "-h")
     {
         println!("{USAGE}");
+        println!("\nImage super-resolution: --image-upscale --model <ImageSR directory|GGUF> [--vae <VAE directory>] serves POST /v1/images/upscale with an inline base64 image");
         println!("Unlimited-SVG exposes POST /v1/images/vectorizations with image_base64 and optional max_tokens.");
         return;
     }
@@ -2308,13 +2325,17 @@ pub fn run_server() {
             options.max_tokens = Some(128);
         }
     }
-    let ming_directory = ming_image::is_checkpoint_directory(&options.model);
-    let source = if ming_directory {
+    let ming_directory =
+        !options.image_upscale && ming_image::is_checkpoint_directory(&options.model);
+    let source = if options.image_upscale || ming_directory {
         None
     } else {
         crate::format::ggufrs::open_model_source(&options.model, ComponentRole::Llm).ok()
     };
     let image_arch = source.as_deref().map(crate::app::arch_of);
+    let iris_invocation = source
+        .as_deref()
+        .is_some_and(crate::models::diffusion::abot_world_iris::matches_model);
     let video_invocation = source
         .as_deref()
         .is_some_and(crate::models::diffusion::fastframes_l::matches_model);
@@ -2330,7 +2351,9 @@ pub fn run_server() {
             }),
         )
     } else {
-        let validation = if video_invocation {
+        let validation = if iris_invocation {
+            crate::app::iris_video::validate_iris_flags(&options, true)
+        } else if video_invocation {
             crate::app::video_generation::options(&options, true).map(|_| ())
         } else if image_arch.as_deref() == Some("pjit") {
             crate::app::diffusion::pjit_options(&options).map(|_| ())
@@ -2437,6 +2460,10 @@ pub fn run_server() {
             "/v1/videos/generations",
             post(video_generation::generate).layer(DefaultBodyLimit::max(256 * 1024)),
         ),
+        Backend::Iris(_) => router.route(
+            "/v1/videos/generations",
+            post(iris_video::generate_iris).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
+        ),
         Backend::MingImage(_) => router
             .route(
                 // A base64 latent at the 2048-level bucket can exceed 5 MiB.
@@ -2450,6 +2477,12 @@ pub fn run_server() {
         Backend::Pjit(_) | Backend::Diffusion(_) => {
             router.route("/v1/images/generations", post(image_generation::generate))
         }
+        Backend::ImageUpscale(_) => router.route(
+            "/v1/images/upscale",
+            post(image_upscale::upscale).layer(DefaultBodyLimit::max(
+                crate::app::image_upscale::IMAGE_BYTES * 4 / 3 + 4096,
+            )),
+        ),
         Backend::AudioChat(backend) => {
             let router = router
                 .merge(api::routes())

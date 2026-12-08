@@ -268,15 +268,20 @@ impl<'a> super::weights::HybridTrunk<'a> {
             let layer = &self.layers[il];
             let is_recr = cfg.is_recurrent[il];
 
-            // DSpark: the sidecar's encoder reads this layer's input hidden
-            // states. The residual stream at the top of the iteration is
-            // exactly the layer's input — the same rows
-            // `llama_get_embeddings_layer_inp` hands upstream's draft.
-            if scratch.dspark_active {
-                if let Some(slot) = scratch.dspark_capture_at.get(il).copied().flatten() {
+            // The per-layer capture: the residual stream at the top of the
+            // iteration is exactly the layer's input — the same rows
+            // `llama_get_embeddings_layer_inp` hands upstream's draft. A
+            // DSpark sidecar fuses the hidden states of the layers it names;
+            // the multi-layer feature extraction hands a consumer the
+            // residual stream at a chosen layer boundary.
+            if scratch.layer_capture_active {
+                if let Some(slot) = scratch.layer_capture_at.get(il).copied().flatten() {
                     let at = slot * n_tokens * n_embd;
-                    scratch.dspark_hidden[at..at + n_tokens * n_embd]
-                        .copy_from_slice(&scratch.x[..n_tokens * n_embd]);
+                    let end = at + n_tokens * n_embd;
+                    if end <= scratch.layer_capture_hidden.len() {
+                        scratch.layer_capture_hidden[at..end]
+                            .copy_from_slice(&scratch.x[..n_tokens * n_embd]);
+                    }
                 }
             }
 

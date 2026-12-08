@@ -22,7 +22,7 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       复核的算术量只有设备 matmul 的 **6.44%**，却发起了 **5.10 亿次 `dot_f32`
       调用**（每次投影 17,247 次）—— 开销在调用次数，不在算术。覆盖也是反的：
       **97%** 的投影次数花在 conditioning 的卷积上（`n_out ≤ 64` 时整个卷积在
-      设备上算两遍），决定最终高斯的大投影只查 0.03–2%；而复核在 GB10 14 次 +
+      设备上算两遍），决定最终高斯的大投影只查 0.03–2%；而复核在 aarch64 + NVIDIA 主机上 14 次 +
       AMD 1,273 次提交里**一次都没判定过**，可复现性的改善却与它同时出现
       ⇒ **它不是验证，是掩码**（把一个竞态盖住，不是修好）。
       **在 GPU 云实例 / 弱 CPU 主机上，这条路径会让 GPU 饿着等 CPU，甚至比纯
@@ -218,7 +218,40 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       它们的结论本来就是容差型（AVX2 与标量的差是 ULP 级，不影响）—— 但「标量模式在
       x86 上名不副实」这件事本身修好了。`minicpmv` 没有标量模式、结论是容差型 ⇒ 不改；
       `iq_types` 是故意按主机 ISA 构建 ⇒ 不改。`tests/inference_parity.rs` 的两个
-      `#[ignore]` 位比较测试仍要用**补开关之后**构建的 `RMI_LLAMA_ORACLE` 重跑。
+      `#[ignore]` 位比较测试仍要用**补开关之后**构建的 `RMI_LLAMA_ORACLE` 重跑 ——
+      **2026-12-08 重跑过了，结论是「重跑」本身不够，那两个测试已经过时**：
+      ① oracle 侧还要补 `-U__SSE2__`：`shared/build_llama_oracle.sh` 与
+      `nanbeige/build_oracle.sh` 此前只关了 ggml 的 ISA 开关，SSE2（x86-64 基线）那层
+      还在 —— 已补（这两个脚本只编 `llama-eval-callback`，不碰 vendored miniaudio，
+      所以 `-U__SSE2__` 安全）；
+      ② **CLI 契约变了**：`--max-tokens 0` 现在被 `qwen3::validate_generation` 拒
+      （"must request at least one token"），而那三个 fixture 用的就是
+      `--max-tokens 0`（只 prefill 不生成）⇒ 测试**连跑都跑不起来**；
+      ③ **两侧的检查点定义已经对不上**：仓库侧现在 dump 的是自己的内部名
+      （`model.input_embed` / `attn_norm-0` / `Qcur_raw-0` / `kqv_out-0` / `ffn_out-0`，
+      只有 layer 0，且 `step` 全是 `null`），oracle 侧 dump 的是 llama.cpp 的图标签
+      （`input_token` / `embedding` / `attn_norm` / `q_proj` / `q_rope` / `attn_values` /
+      `ffn_down` …，逐 step、全部 layer）⇒ `compare_traces` 比的 `name` 与记录条数
+      （19×11+3 vs 19×226）**永远对不上**，即使 ② 修好也过不了。
+      **能对上的只有 `prompt_ids` / `result_norm` / `result_output`**（两边都有）。
+      **实测（x86_64，Qwen3-0.6B-Q4_0，本机有权重）**：把两侧的 token 序列对齐
+      （Rust 侧套 ChatML 模板；oracle 侧用 `common_tokenize(..., parse_special=true)`
+      直接吃带特殊 token 的文本；**llama.cpp 的 `-f` 会弹掉一个结尾换行**，文件里要
+      多写一个 `\n`；oracle 侧 harness 已强制 F32 KV / 无 FA / n_batch=1 / 单线程，
+      仓库侧 `RMI_SCALAR=1` + F32 KV）后：
+      **position 0 的 logits 逐位差 1.4e-06（rms/尺度 2.2e-07，ULP 级）**、
+      **贪心 token 相同**；但 **position ≥1 的 logits 相对 rms 差 3–7%**（不是舍入）。
+      仓库自己的 batch=1 与 batch=64 **完全相同**（0 差异），所以差异在
+      「仓库实现 vs llama.cpp」这一侧；**目前无法定位到具体算子** —— 两侧的逐层
+      检查点名字不同源（见 ③），没有共同的可比项。**这是新的开口项**：要么把
+      仓库侧的 trace 改成 dump llama.cpp 的图标签，要么给 oracle 也 dump 一份
+      仓库侧的命名，两边才有可定位的共同点。
+      **顺带的可复现配方**（供下一个人省时间）：仓库侧
+      `RMI_SCALAR=1 RMI_PARITY_TRACE=... rust-model-inference --model <gguf>
+      --prompt "<同一段 prompt>" --max-tokens 1 --dump-logits --kv-cache f32
+      --temp 0 --prefill-batch-size 64`（trace 需要 `--features parity-trace`），
+      oracle 侧 `RMI_PARITY_TRACE=... llama-eval-callback -m <gguf> -f <带模板的
+      文本> -n 1`。
 - [ ] **Q8_K 激活量化器：两份实现要收敛成一份** — `quantize_row_q8_k_scalar_into`（标量）与
       `quantize_row_q8_k_ggml_into`（ggml 的带符号契约，ERNIE 在用）是同一契约的两份实现；
       契约差异已修（2026-10-15，守卫
@@ -407,6 +440,20 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
 
 
 ## Medium Priority
+
+- [ ] **ABot-World 0.5 Iris 仍有 7 种 DiT 存储格式、1280 × 704 默认画布与 Auto 后端未独立复现** —
+      2026-12-07 在第二台 aarch64 + NVIDIA 主机上从 ModelScope 真权重独立复现：BF16（CPU 与严格
+      Vulkan）、Q8_0（`--gguf` 独立 GGUF 解码参考）、FantasyDecoder 均 86/86 通过；扩展的
+      **9 block** 夹具（28 latent，block 6 起触发 21-latent 窗口淘汰）366/366 通过，最差
+      relative RMSE 1.35e-4，cosine 0.99999999；去掉 `--noise` 后运行时 RNG 与 PyTorch
+      生成器逐位一致；CLI 与 HTTP 的 MP4 字节相同。
+      复现时抓到严格 Vulkan 路径偶发返回错误投影（8 次坏 2 次，第一个坏在 umT5 文本塔），
+      已按 [TODO-044](#todo-044) 的既有办法修好（设备结果核对 + 重试 + CPU 兜底），
+      24 次连续严格 Vulkan 全部通过；代价是严格 Vulkan 墙钟 +65%。
+      **未覆盖**：F16、F32、Q4_0、Q4_1、Q4_K、Q5_K、Q6_K 七种 DiT 存储，1280 × 704 默认画布，
+      Auto 后端，以及长交互会话。
+      选项：① 用参考脚本已有的 `--gguf` 路径逐档补七种存储的独立解码对照（每档约 2 分钟）；
+      ② 单独评估默认画布的显存与耗时；③ 记录长会话下的 KV 缓存增长。
 
 - [ ] **复用 Unlimited-SVG 服务的视觉位置表** — 启动时的 `Model::load` 会完整校验
       `Vision` 和 `Decoder`，请求处理时会重新构建两者。2048px 路径每次重新插值 SAM 和
@@ -770,6 +817,23 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       Bonsai 的 Prism Hadamard 权重做过真实权重验证，HTTP `/v1/video/chat` 也未测。
       当前不要把视频算作支持；需要时补 CPU / 严格 Vulkan 的视频 parity（帧对、
       时间戳 marker、占位符 ID），再更新模型列表。
+
+- [ ] **Kandinsky ImageSR：HTTP 64 Mi 输出上限与无请求超时** — 16 MiB 输入可解码成
+      64 Mi 像素；`Blend` 为整图分配约 1 GiB，单渲染 slot + `spawn_blocking` 没有
+      timeout，极端长宽比可产生数万 tile。先决定 HTTP 专用上限/超时，再保留 CLI 的
+      64 Mi。详见 [TODO-091](#todo-091-kandinsky-imagesrhttp-64-mi-输出上限与无请求超时)。
+
+- [ ] **Kandinsky ImageSR：未接入设备投影 stale 检查** — upstream 已给
+      `LinearExecutor` 增加 `enable_device_check()`，ImageSR 的 DiT/VAE executor 没有
+      调用；attention 有 sampled CPU 检查，projection 没有同类保护。评估 strict
+      Vulkan 下是否 opt-in（只覆盖 BF16），或记录不启用理由。详见
+      [TODO-092](#todo-092-kandinsky-imagesr未接入设备投影-stale-检查)。
+
+- [ ] **Kandinsky ImageSR：ComputePool chunk helper 测试面不足** —
+      `for_each_chunk_mut` 目前只有 attention partial batch 和 zero-chunk 测试，
+      `Norm` / `Conv` / `upsample` 没有直接覆盖；补 pool 宽度、partial chunk 和
+      bit-identical 测试，并重跑真实权重 oracle。详见
+      [TODO-093](#todo-093-kandinsky-imagesrcompute-pool-chunk-helper-测试面不足)。
 
 - [ ] **集中解析 Qwen3-VL 推理开关**。模型加载时将
       `qwen3vl.weight_only_projections`、`qwen3vl.vulkan_f32_kv` 和
@@ -2623,6 +2687,18 @@ messenger + `VK_EXT_validation_features` 打开同步校验）后：
 - **投影校验加密**：每行查 32 个散布列 + 16 个连续列（原来 8 + 0），
   连续块用来抓"一整段连续列错"而散布列用来抓零星错列。
 - **两级门禁保持不变**：默认 `--gpu` 仍然拒绝，`RMI_GPU_UNSAFE=1` 放行。
+
+**Iris 的路径（2026-12-07）**：ABot-World 0.5 Iris 在第二台 aarch64 + NVIDIA 主机上
+复现了同一形态的失败 —— 严格 Vulkan 路径 8 次里坏 2 次，**第一个出错的检查点是
+umT5 文本塔**（`iris.text`），不是 DiT。坏掉的投影没有自带的修复：共享的
+host-driven group 投影没有逐投影核对，文本塔走的是普通 `Linear::forward`。
+修法沿用本条已有的两件武器：`LinearExecutor` 增加可选的设备结果核对（抽样 +
+重试一次 + 仍旧不对就整组交给 CPU），Iris 的 DiT 打开它；文本塔改走
+`forward_verified`（经由 `DreamXTextEncoder` 自己的开关，默认关闭，Iris 打开）。
+CPU 路径不受影响（核对只在设备返回结果之后才做），严格 Vulkan 的墙钟时间约
++65%（100 s → 165 s / 次，64 × 32 夹具）。修好后 24 次连续严格 Vulkan 全部
+86/86。**注意**：仓库自带的 `Linear::forward_verified` 是单投影路径，group 路径
+此前一直没有这层保护，其它模型若走 group 也同样暴露。
 
 **第三轮：抽样密度才是关键**。上面两轮修复把相同结果从 3/10 提到 19/20、24/30，
 剩下的漏网之鱼用逐阶段校验和定位到 `pipeline.dec_net.cond_embed`
@@ -4822,7 +4898,7 @@ ARM 板子）这条路径会让 GPU 提交完在等 CPU。
 `crate::ops::dot_f32` 在 CPU 上重算并比对。采样上限是
 `PROJECTION_CHECK_SAMPLES = 2048` 个 block，每个 block 8 列，外加 4 个整行。
 
-**实测代价**（NVIDIA GB10，aarch64；一步 / 32768 高斯 / seed 42 / avocado 样图；
+**实测代价**（NVIDIA，aarch64；一步 / 32768 高斯 / seed 42 / avocado 样图；
 29,551 次设备 matmul 由 `RMI_GPU_TRACE_MATMUL=1` 抓出）：
 
 | | 数字 |
@@ -4849,7 +4925,7 @@ ARM 板子）这条路径会让 GPU 提交完在等 CPU。
 `total_blocks = 256 × ceil(n_out/8) ≤ 2048`，采样数 = 全部 ⇒ 整个卷积在设备上
 算两遍），在**决定最终高斯**的层上几乎不查。
 
-**它一次都没判定过**：GB10 上 14 次设备运行、AMD RADV 上 1,273 次提交，
+**它一次都没判定过**：aarch64 + NVIDIA 主机上 14 次设备运行、AMD RADV 上 1,273 次提交，
 `[GPU] Idol projection failed CPU verification` 出现 **0 次**。
 
 **但可复现性确实变好了**（同一台机器、同一个二进制、同一个 seed 与图像）：
@@ -5278,3 +5354,82 @@ worker 撞车。
 唯一残留的边角：`shutdown()` 若在 `recover_commands` 处失败（设备已丢），
 会提前返回而不销毁 device/instance，`Drop` 也不会卸载 loader。这属于
 「设备已经坏了」的不可恢复情形，不是退出崩溃的成因，先记着。
+**顺带发现**（未动，留观察）：`Drop for VulkanContext` 先在 `shutdown()`
+里显式 `destroy_device`/`destroy_instance`，随后字段隐式析构又会对
+失效句柄各销毁一次（instance 先于 device，顺序也反了）。专用上下文
+每测试一次 drop 都在走这条路，驱动目前容忍；如果哪天换驱动/开校验层
+炸出问题，从这儿下手。本修复的 atexit 路径只调 `shutdown()`、不触发
+字段析构，无双重销毁。
+
+### TODO-091: Kandinsky ImageSR：HTTP 64 Mi 输出上限与无请求超时
+
+**现状**（2026-12-08 审阅 `c94af0e9`）：`Options::dimensions` 允许最多
+`64 * 1024 * 1024` 输出像素（`src/models/diffusion/kandinsky_imagesr/mod.rs`）。
+`Blend` 为整幅输出分配 `sums`（3 × f32）和 `weights`（f32），64 Mi 输出约
+768 MiB + 256 MiB；再加上输入 RGB、最终 PNG、模型和 VAE 中间激活，单请求峰值
+很容易超过 1 GiB。
+
+HTTP 侧只限制编码输入 16 MiB（`src/app/image_upscale.rs`），但 16 MiB PNG 可以
+解码成 64 Mi 像素；`generation_slot` 只有一个，`spawn_blocking` 没有 timeout，
+客户端断开后任务仍会继续。面积上限也不限制长宽比，`64 Mi × 1` 会产生约 8.7 万
+个 1024 tile。验证记录中 314×226 已经需要 403 s，1028×452 需要 1320 s；64 Mi
+输出会是数小时到数十小时级别。
+
+**待做**：
+
+1. 决定 HTTP 专用上限：建议低于 64 Mi（例如 16 Mi 或 32 Mi），同时限制单边尺寸
+   和最大 tile 数；CLI 可以保留 64 Mi。
+2. 在 tile 循环之间支持取消或请求级 timeout；客户端断开时不要继续占用唯一的
+   generation slot。
+3. 补边界测试：16 MiB 输入 + 超大输出、极端长宽比、超时/取消、429 与 400。
+4. 更新 `docs/usage/kandinsky-imagesr.md` 和 server 说明，写清 HTTP 的实际上限。
+
+**验收**：超出 HTTP 上限的请求在进入 VAE/DiT 前被拒绝；长任务可取消或有明确
+timeout；文档不再把 CLI 和 HTTP 的 64 Mi 混为一谈。
+
+### TODO-092: Kandinsky ImageSR：未接入设备投影 stale 检查
+
+**现状**（2026-12-08）：upstream 给共享 `LinearExecutor` 增加了
+`enable_device_check()`（`src/compute/linear.rs`），用于检测设备投影返回旧结果
+（TODO-044），失败时重试或 CPU 重算。ImageSR 在 `Model::upscale` 里构造
+`dit_exec` / `vae_exec` 后没有调用它；目前只有 attention 路径做了 sampled CPU
+检查，projection 没有同类保护。
+
+Kandinsky strict Vulkan 单次 ×2 渲染已有约 12k 次提交，投影数量很大；如果设备
+偶发返回 stale projection，最终图像会被静默污染。该检查只覆盖 BF16 权重，
+Q8_0/Q4 等量化 DiT 权重不会被检查。
+
+**待做**：
+
+1. 在 strict Vulkan（至少）评估对 BF16 DiT/VAE 投影启用
+   `enable_device_check()`；测量 CPU 复核成本，确认不会把 403 s 的渲染拖成
+   不可接受的时间。
+2. 如果启用，补一个“注入 stale 输出 → 检查触发 → CPU 修复”的测试（可复用
+   `LinearExecutor` 现有测试思路）。
+3. 如果不启用，在模型文档或代码注释里写明理由，并说明 Q8_0/Q4 档的 projection
+   仍依赖真实权重验证，而不是设备级检查。
+
+**验收**：有明确的启用/不启用决策；若启用，strict Vulkan 的 parity 和性能都有
+记录；若禁用，后续 review 不再把它当成遗漏。
+
+### TODO-093: Kandinsky ImageSR：ComputePool chunk helper 测试面不足
+
+**现状**（2026-12-08）：`for_each_chunk_mut` 已把 attention、GroupNorm、Conv
+patch 填充和 upsample 从私有 rayon 迁到 `ComputePool`。新增测试只覆盖
+`Attention` 的 partial batch 和 `chunk_len == 0`；`Norm` / `Conv` / `upsample`
+没有直接的多线程/分区测试。`validation.md` 仍是旧 build 的矩阵，尚未覆盖这次
+ComputePool 迁移。
+
+**待做**：
+
+1. 给 `for_each_chunk_mut` 补直接测试：`chunks < n_threads`、`chunks > n_threads`、
+   最后一块不整除、`chunks == 1`、`pool.n_threads() == 1`，并断言输出顺序和值
+   与单线程一致。
+2. 给 `Norm`、`Conv`（含 stride-2 与 right/bottom padding）、`upsample` 各补一个
+   1/3/8 线程的 bit-identical 测试。
+3. 重跑真实权重 oracle：至少 CPU / Auto / strict Vulkan × CLI/HTTP × ×2；最好加
+   ×4 双 tile seam，确认 `for_each_chunk_mut` 的静态分区没有改变 stage gates 或
+   最终 RGB。
+
+**验收**：helper 与三个调用点都有多线程测试；`validation.md` 记录新 build 的
+CLI/HTTP 结果；没有“只有 attention 测过”的空白。

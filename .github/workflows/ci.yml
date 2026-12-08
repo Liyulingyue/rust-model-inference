@@ -97,6 +97,15 @@ jobs:
           python3 -m venv target/fastframes-ci-venv
           target/fastframes-ci-venv/bin/python -m pip install numpy==2.3.4
           target/fastframes-ci-venv/bin/python -m unittest tools.oracle.fastframes_l.test_compare
+      - name: Iris model, transport and oracle regressions
+        run: |
+          cargo test --locked --lib abot_world_iris
+          cargo test --locked --lib video_generation
+          cargo test --locked --lib iris_video
+          python3 -m venv target/iris-ci-venv
+          target/iris-ci-venv/bin/python -m pip install -r tools/oracle/abot_world_iris/requirements.txt
+          target/iris-ci-venv/bin/python -m unittest tools.oracle.abot_world_iris.test_compare
+          target/iris-ci-venv/bin/python -m unittest tools.converter.abot_world_iris.test_contract
       - run: python3 -m unittest discover -s tools/oracle/vela3 -p 'test_*.py'
       - run: python3 -m unittest discover -s tools/oracle/idol -p 'test_*.py'
       - run: python3 -m unittest discover -s tools/oracle/minicpmv -p 'test_*.py'
@@ -239,7 +248,7 @@ jobs:
       # that needs a feature can break the build without CI noticing.
       - run: cargo check --locked --all-targets
       - run: cargo check --locked --all-targets --features vulkan,parity-trace
-      - run: 'cargo test --locked --features vulkan --lib compute::tests::'
+      - run: 'cargo test --locked --features vulkan --lib compute::'
       - run: 'cargo test --locked --features vulkan --lib vulkan::tests::'
       - run: cargo test --locked --features vulkan --lib woof
       - run: cargo test --locked --features vulkan --lib legacy_auto_requires_gpu_opt_in_before_initializing

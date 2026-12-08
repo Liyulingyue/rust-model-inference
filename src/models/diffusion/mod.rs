@@ -20,6 +20,7 @@
 //! (vision references, DiT-only debug mode). The trait is the default path
 //! for new pipelines.
 
+pub mod abot_world_iris;
 pub mod astronex_world;
 pub mod auk;
 pub(crate) mod common;
@@ -27,6 +28,7 @@ pub mod dreamx;
 pub mod ernie_image;
 pub mod fastframes_l;
 pub mod flux3;
+pub mod kandinsky_imagesr;
 pub mod longcat;
 pub mod mage_flow;
 pub mod ming_image;

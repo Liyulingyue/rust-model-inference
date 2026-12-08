@@ -107,6 +107,35 @@ pub fn run_cli(
 }
 
 pub(super) fn write_mp4(video: &Video, path: &Path, overwrite: bool) -> Result<(), String> {
+    write_frames(
+        path,
+        overwrite,
+        video.width,
+        video.height,
+        video.fps,
+        |writer| {
+            for frame in video.rgb.chunks_exact(video.width * video.height * 3) {
+                let image = image::RgbImage::from_raw(
+                    video.width as u32,
+                    video.height as u32,
+                    frame.to_vec(),
+                )
+                .ok_or("invalid video RGB frame")?;
+                writer.write_frame(&image)?;
+            }
+            Ok(())
+        },
+    )
+}
+
+pub(super) fn write_frames(
+    path: &Path,
+    overwrite: bool,
+    width: usize,
+    height: usize,
+    fps: usize,
+    generate: impl FnOnce(&mut FfmpegVideoWriter) -> Result<(), String>,
+) -> Result<(), String> {
     if !overwrite && path.exists() {
         return Err(format!("output already exists: {}", path.display()));
     }
@@ -116,19 +145,9 @@ pub(super) fn write_mp4(video: &Video, path: &Path, overwrite: bool) -> Result<(
         .unwrap_or_else(|| Path::new("."));
     let directory = private_directory(parent)?;
     let temporary = directory.0.join("video.mp4");
-    let mut writer = FfmpegVideoWriter::create(
-        &temporary,
-        video.width as u32,
-        video.height as u32,
-        video.fps as u32,
-        false,
-    )?;
-    for frame in video.rgb.chunks_exact(video.width * video.height * 3) {
-        let image =
-            image::RgbImage::from_raw(video.width as u32, video.height as u32, frame.to_vec())
-                .ok_or("invalid video RGB frame")?;
-        writer.write_frame(&image)?;
-    }
+    let mut writer =
+        FfmpegVideoWriter::create(&temporary, width as u32, height as u32, fps as u32, false)?;
+    generate(&mut writer)?;
     writer.finish()?;
     if overwrite {
         std::fs::rename(&temporary, path)
@@ -138,14 +157,14 @@ pub(super) fn write_mp4(video: &Video, path: &Path, overwrite: bool) -> Result<(
     .map_err(|e| format!("publish video {}: {e}", path.display()))
 }
 
-struct PrivateDirectory(PathBuf);
+pub(super) struct PrivateDirectory(pub(super) PathBuf);
 impl Drop for PrivateDirectory {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
-fn private_directory(parent: &Path) -> Result<PrivateDirectory, String> {
+pub(super) fn private_directory(parent: &Path) -> Result<PrivateDirectory, String> {
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -167,7 +186,11 @@ pub(super) fn encode_mp4(video: &Video) -> Result<Vec<u8>, String> {
     let dir = private_directory(&std::env::temp_dir())?;
     let path = dir.0.join("video.mp4");
     write_mp4(video, &path, false)?;
-    if std::fs::metadata(&path).map_err(|e| e.to_string())?.len() > 128 * 1024 * 1024 {
+    read_mp4(&path)
+}
+
+fn read_mp4(path: &Path) -> Result<Vec<u8>, String> {
+    if std::fs::metadata(path).map_err(|e| e.to_string())?.len() > 128 * 1024 * 1024 {
         return Err("encoded video exceeds 128 MiB".into());
     }
     std::fs::read(path).map_err(|e| e.to_string())

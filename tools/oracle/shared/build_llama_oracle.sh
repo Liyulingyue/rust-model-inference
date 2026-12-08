@@ -42,10 +42,20 @@ fi
 # arch that claims bit-exact parity through this script has to turn these off
 # explicitly. -ffp-contract=off additionally stops the compiler from fusing
 # multiply-add in the scalar paths.
+ #
+ # SSE2 is the one layer a cmake flag cannot switch off: it is x86-64
+ # baseline. Under SSE2, `ggml_vec_cvar_f32` reduces the LayerNorm variance in
+ # f32 with a vector order and `ggml_vec_soft_max_f32` reduces the softmax
+ # denominator the same way, while their scalar fallbacks reduce in f64
+ # sequentially -- so an SSE2 oracle and a scalar oracle disagree by about
+ # one ULP on every normalized activation. `-U__SSE2__` takes that layer off.
+ # It is safe here because this script only builds `llama-eval-callback`: the
+ # vendored miniaudio (pulled in by the mtmd tools) decides its MP3 SIMD path
+ # by architecture rather than by macro and refuses to compile without SSE2.
 cmake -S "$llama_dir" -B "$build_dir" \
     -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_C_FLAGS="-U__ARM_NEON -U__ARM_NEON__ -ffp-contract=off" \
-    -DCMAKE_CXX_FLAGS="-U__ARM_NEON -U__ARM_NEON__ -ffp-contract=off" \
+    -DCMAKE_C_FLAGS="-U__ARM_NEON -U__ARM_NEON__ -U__SSE2__ -ffp-contract=off" \
+    -DCMAKE_CXX_FLAGS="-U__ARM_NEON -U__ARM_NEON__ -U__SSE2__ -ffp-contract=off" \
     -DBUILD_SHARED_LIBS=OFF \
     -DGGML_ACCELERATE=OFF \
     -DGGML_BLAS=OFF \

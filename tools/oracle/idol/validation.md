@@ -251,7 +251,7 @@ The five review findings that the 2026-11-20 follow-up did not cover are fixed h
 
 **The runtime line no longer claims that the whole scope runs on the device.** A projection only reaches the device when it clears the shape gate in `ops::kernel::vulkan`, and the denoiser's `cam`, `time_in`, `time_out` and `ada` are single rows, far below it. The line reads `backend=partial` and names the offloaded parts.
 
-Measured on this round (NVIDIA GB10, aarch64; `--steps 1 --cfg 0 --num-gaussians 32768 --seed 42`, avocado gallery image):
+Measured on this round (NVIDIA, aarch64; `--steps 1 --cfg 0 --num-gaussians 32768 --seed 42`, avocado gallery image):
 
 | | PLY SHA256 |
 | --- | --- |

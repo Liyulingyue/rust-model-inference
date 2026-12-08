@@ -15,6 +15,10 @@ pub enum EmbeddingOutput {
 
 #[derive(Debug, Default)]
 pub struct CliOptions {
+    pub image_upscale: bool,
+    pub upscale_factor: Option<usize>,
+    pub creativity: Option<usize>,
+    pub one_step_t: Option<f64>,
     pub image_to_3d: bool,
     pub geometry_mode: Option<String>,
     pub num_gaussians: Option<usize>,
@@ -184,6 +188,7 @@ pub struct CliOptions {
     pub laya_request: Option<PathBuf>,
     pub wevisone_request: Option<PathBuf>,
     pub wevisone_decoder: Option<PathBuf>,
+    pub video_request: Option<PathBuf>,
     pub timestral_request: Option<PathBuf>,
     pub system_one_request: Option<PathBuf>,
     pub decision_request: Option<PathBuf>,
