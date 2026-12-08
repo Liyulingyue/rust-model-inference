@@ -20,8 +20,38 @@ elif ! git -C "$1" apply --reverse --check "$patch" 2>/dev/null; then
 fi
 flags=
 llamafile=ON
+isa=
+targets="llama-eval-callback llama-mtmd-debug llama-mtmd-cli llama-tokenize"
 if [ "${RMI_ORACLE_SCALAR:-0}" = 1 ]; then
-    flags="-U__ARM_NEON -U__ARM_NEON__ -ffp-contract=off"
+    # A scalar oracle needs more than turning NEON off. `GGML_NATIVE=OFF`
+    # only drops `-march=native`; ggml's own defaults stay on, so on x86
+    # `GGML_SSE42`/`GGML_AVX`/`GGML_AVX2` -- and `GGML_FMA`/`GGML_F16C`
+    # inside the x86 block -- still compile in, and the "scalar" oracle is
+    # a SIMD one. SSE2 is x86-64 baseline and no cmake flag turns it off,
+    # so it is undefined here as well: under SSE2 `ggml_vec_cvar_f32`
+    # reduces the LayerNorm variance in f32 with a vector order and
+    # `ggml_vec_soft_max_f32` reduces the softmax denominator the same way,
+    # while their scalar fallbacks reduce in f64.
+    flags="-U__ARM_NEON -U__ARM_NEON__ -U__SSE2__ -ffp-contract=off"
+    # The auto-vectorizer flags are compiler-specific: clang and gcc spell
+    # them differently.
+    if "${CC:-cc}" --version | grep -qi clang; then
+        flags="$flags -fno-vectorize -fno-slp-vectorize"
+    else
+        flags="$flags -fno-tree-vectorize"
+    fi
+    isa="-DGGML_SSE42=OFF -DGGML_AVX=OFF -DGGML_AVX2=OFF -DGGML_FMA=OFF"
+    isa="$isa -DGGML_F16C=OFF -DGGML_AVX512=OFF -DGGML_AVX512_VBMI=OFF"
+    isa="$isa -DGGML_AVX512_VNNI=OFF -DGGML_AVX512_BF16=OFF -DGGML_AVX_VNNI=OFF"
+    isa="$isa -DGGML_AMX=OFF"
+    # The mtmd tools are not built in scalar mode: they pull in the vendored
+    # miniaudio, which picks its MP3 SIMD path by architecture rather than by
+    # macro, so `-U__SSE2__` leaves the define set and the check failing
+    # ("MA_DR_MP3_ONLY_SIMD used, but SSE/NEON not enabled"). The scalar mode
+    # is for the text path; the vision comparisons are tolerance-based and
+    # use the ordinary build's `llama-mtmd-debug`.
+    targets="llama-eval-callback llama-tokenize"
+    printf '%s\n' "scalar mode: the mtmd tools are skipped (vendored miniaudio needs SSE2)" >&2
     llamafile=OFF
 fi
 # CPU numerical reference; quantized activations and approximate ops are not bitwise checks.
@@ -30,7 +60,8 @@ cmake -S "$1" -B "$2" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
     -DGGML_LLAMAFILE="$llamafile" \
     -DGGML_ACCELERATE=OFF -DGGML_BLAS=OFF -DGGML_METAL=OFF -DGGML_VULKAN=OFF \
     -DGGML_CUDA=OFF -DGGML_NATIVE=OFF -DGGML_CPU_ALL_VARIANTS=OFF \
+    $isa \
     -DGGML_CPU_KLEIDIAI=OFF -DGGML_OPENMP=OFF -DLLAMA_BUILD_TESTS=OFF \
     -DLLAMA_BUILD_SERVER=OFF
-cmake --build "$2" --target llama-eval-callback llama-mtmd-debug llama-mtmd-cli llama-tokenize \
+cmake --build "$2" --target $targets \
     --parallel "${RMI_BUILD_JOBS:-4}"

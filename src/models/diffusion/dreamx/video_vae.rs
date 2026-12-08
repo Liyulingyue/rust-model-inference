@@ -1340,6 +1340,13 @@ impl Wan22Vae {
         self.encode_frames(std::slice::from_ref(frame))
     }
 
+    pub(in crate::models::diffusion) fn encode_first_frame_untiled(
+        &self,
+        frame: &RgbImage,
+    ) -> Result<VideoLatent, String> {
+        self.encode_frames_core(std::slice::from_ref(frame))
+    }
+
     pub fn encode_frames(&self, frames: &[RgbImage]) -> Result<VideoLatent, String> {
         validate_frames(frames)?;
         #[cfg(test)]

@@ -25,10 +25,36 @@ for old, new in [("inp_embd", "rmi_embedding"), ("inp_norm", "rmi_embedding_norm
     source = source.replace('"' + old + '"', '"' + new + '"')
 path.write_text(source)
 PY
-flags='-U__ARM_NEON -U__ARM_NEON__ -ffp-contract=off -fno-vectorize -fno-slp-vectorize'
+# The scalar build has to defeat the compiler's auto-vectorizer as well, and
+# that flag is compiler-specific: clang and gcc spell it differently. The
+# spelling follows the one in `tools/oracle/qwen_image_2_1/build_oracle.sh`.
+# `-U__SSE2__` matters on x86-64: SSE2 is baseline there, so ggml's
+# helpers keep their SIMD paths -- `ggml_vec_cvar_f32` reduces the
+# variance in f32 with a vector order, while the scalar fallback
+# accumulates in f64 sequentially. The Rust side accumulates in f64, so
+# without this the oracle differs by 1 ULP at the first LayerNorm
+# checkpoint on x86, while on ARM (`-U__ARM_NEON`) it falls back to the
+# scalar path and matches. Same reason as the `-U__SSE2__` in
+# `tools/oracle/qwen_image_2_1/build_oracle.sh`.
+flags='-U__ARM_NEON -U__ARM_NEON__ -U__SSE2__ -ffp-contract=off'
+if "${CC:-cc}" --version | grep -qi clang; then
+    flags="$flags -fno-vectorize -fno-slp-vectorize"
+else
+    flags="$flags -fno-tree-vectorize"
+fi
+# `GGML_NATIVE=OFF` alone is not a scalar oracle: it only drops
+# `-march=native`, while ggml's own defaults still enable AVX / AVX2 / FMA /
+# F16C / SSE4.2 (`INS_ENB` is ON unless the compiler defaults to non-native),
+# so the SIMD kernels compile in and the "scalar" oracle is a SIMD one. On
+# ARM the C flags below (`-U__ARM_NEON`) have the same effect, which is why a
+# conclusion recorded on ARM still stands; on x86 these switches are what
+# makes the build scalar. See tools/oracle/shared/build_llama_oracle.sh and
+# docs/develop/REFERENCE_IMPLEMENTATIONS.md.
 cmake -S "$clone_dir" -B "$build_dir" -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_C_FLAGS="$flags" -DCMAKE_CXX_FLAGS="$flags" \
     -DBUILD_SHARED_LIBS=OFF -DGGML_ACCELERATE=OFF -DGGML_BLAS=OFF \
     -DGGML_CCACHE=OFF -DGGML_LLAMAFILE=OFF -DGGML_METAL=OFF -DGGML_NATIVE=OFF \
-    -DGGML_OPENMP=OFF -DGGML_CPU_REPACK=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_TESTS=OFF
+    -DGGML_OPENMP=OFF -DGGML_CPU_REPACK=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_TESTS=OFF \
+    -DGGML_SSE42=OFF -DGGML_AVX=OFF -DGGML_AVX2=OFF -DGGML_FMA=OFF -DGGML_F16C=OFF -DGGML_AVX512=OFF \
+    -DGGML_AVX512_VBMI=OFF -DGGML_AVX512_VNNI=OFF -DGGML_AVX512_BF16=OFF -DGGML_AVX_VNNI=OFF -DGGML_AMX=OFF -DGGML_CPU_ALL_VARIANTS=OFF
 cmake --build "$build_dir" --target llama-eval-callback --parallel "${RMI_BUILD_JOBS:-4}"

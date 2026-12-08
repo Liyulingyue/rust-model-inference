@@ -272,7 +272,7 @@ mod tests {
             }
         }
         // Exercise the shader on Lavapipe as well as hardware Vulkan.
-        let context = Box::leak(Box::new(crate::vulkan::VulkanContext::new().unwrap()));
+        let context = crate::vulkan::leaked_test_context();
         let execution = Execution {
             policy: ComputePolicy::Vulkan,
             weight_only_projections: false,

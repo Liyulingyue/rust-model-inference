@@ -121,12 +121,29 @@ fn validate_audio_temperature(route: AudioRoute, temperature: Option<f32>) -> Re
     Ok(())
 }
 
+// Text generation can enter through either the prompt branch or a supplied projector.
+fn validate_speculative_arch(arch: &str, options: &app::CliOptions) -> Result<(), String> {
+    if options.effective_mtp_draft() > 0
+        && !matches!(arch, "qwen35" | "qwen35moe" | "edge0" | "sensenova_loop")
+    {
+        return Err(format!("--mtp-draft needs the hybrid trunk; architecture {arch} has no speculative decode path"));
+    }
+    if options.dspark_model.is_some() {
+        app::text::runtime::validate_dspark_arch(arch)?;
+    }
+    if options.effective_ngram_draft() > 0 && arch != "qwen35" {
+        return Err(format!("--ngram-draft needs the qwen35 trunk target; architecture {arch} has no speculative verify path"));
+    }
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         println!("{USAGE}\n\nMing Image Design: --model <checkpoint directory or GGUF> --prompt TEXT --out image.png [--width N --height N | --resolution N] [--image reference.png] [--steps N --cfg V --seed N] [--compute cpu|auto|vulkan]\n\nIdol image-to-3D: --image-to-3d --model <Idol directory|self-contained GGUF> [--components <models root, directory only>] --image object.png --out object.ply [--geometry-mode synthetic|real --num-gaussians 262144 --steps 50 --cfg 3 --seed 42]; --compute cpu|auto|vulkan; --serve exposes /v1/3d/generations\n\nAudio enhancement: --enhance --model <RE-USE directory or model.safetensors> --audio input.wav --out output.wav [--compute cpu|auto] [--overwrite] | PCM16 WAV, 8-48 kHz\n\nWeVisOne-VL: --model text.gguf --mmproj vision.gguf --wevisone-decoder decoder.gguf --wevisone-request request.json [--output result.json]\n\nTimestral-209M: --model <timestral-F32.gguf> --timestral-request <series.json> [--threads N] [--compute cpu|auto|vulkan] | time-series forecasting; JSON context and prediction_length in, 21 quantiles out\n\nSystem One (Vela3): --model <base-directory> --system-one-request <request.json|-> [--adapter <vela3-package>] [--threads N] [--compute cpu] | JSON request from a file or stdin; one JSON response to stdout\n\nTHX-02 decisions: --model <thx02.gguf> --decision-request <request.json|-> [--decision-thinker <thinker.gguf>] [--max-context N] [--compute cpu|auto|vulkan] | joint choice/noul/score JSON decisions; --jev supports text and --image; server exposes /v1/decide and /v1/decide/batch\n\nTessera pixel art: --model <tessera.gguf> --prompt TEXT --out sprite.png [--steps 16] [--cfg 3] [--temperature 1] [--input pixel-options.json] [--seed 0] [--num-samples N] [--preview-dir DIR] [--overwrite] | 16x16 RGBA sprite; a preview is the per-pixel argmax of that step, while the final PNG keeps the confidence-committed sampled colors; outputs and previews are not overwritten unless --overwrite is given; F32/F16/BF16 weights match the official reference exactly, quantized weights change some pixels and how much also depends on the host ISA");
         println!("\nUnlimited-SVG: --model <safetensors directory or GGUF> --image raster.png [--out result.svg --overwrite] [--max-tokens N] [--compute cpu|auto|vulkan]");
         println!("\nImage super-resolution: --image-upscale --model <ImageSR directory|GGUF> [--vae <VAE directory>] --image <path|-> --out result.png [--upscale-factor 1|2|4] [--creativity 0..8 | --one-step-t T] [--compute cpu|auto|vulkan]");
+        println!("ABot-World Iris: --model <iris.gguf> --mmproj <components.gguf> --video-request <file.json|-> --out <video.mp4> [--compute cpu|auto|vulkan]");
         return;
     }
     // \n\nWeVisOne-VL: --model text.gguf --mmproj vision.gguf --wevisone-decoder decoder.gguf --wevisone-request request.json [--output result.json]\n\nTimestral-209M: --model <timestral-F32.gguf> --timestral-request <series.json> [--threads N] [--compute cpu|auto|vulkan] | time-series forecasting; JSON context and prediction_length in, 21 quantiles out\n\nSystem One (Vela3): --model <base-directory> --system-one-request <request.json|-> [--adapter <vela3-package>] [--threads N] [--compute cpu] | JSON request from a file or stdin; one JSON response to stdout\n\nTHX-02 decisions: --model <thx02.gguf> --decision-request <request.json|-> [--decision-thinker <thinker.gguf>] [--max-context N] [--compute cpu|auto|vulkan] | joint choice/noul/score JSON decisions; --jev supports text and --image; server exposes /v1/decide and /v1/decide/batch\n\nGLiNER2 boundary mode: --jev --gliner2-boundary --model <gliner2.5-boundary.gguf> --jev-context <text> --gliner2-schema <json> | span extraction; the schema is {\"entities\":[\"person\",\"location\"],\"entity_descriptions\":{...}} (the dict form {\"entities\":{\"person\":[...]}} is also accepted). Output is (start, end) word spans per field; --jev-output json for machine-readable.\n\nServer mode: --serve delegates to app::server::run_server which has its
@@ -216,12 +233,29 @@ fn main() {
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(1);
     let n_threads = app::resolve_thread_count(options.threads, available_threads);
+    if options.video_request.is_some() {
+        let source = source.unwrap_or_else(|| open_or_exit(&options.model, ComponentRole::Llm));
+        app::init_rayon_global_pool(n_threads);
+        app::run_or_exit(app::iris_video::run_iris_cli(
+            Arc::from(source),
+            &options,
+            n_threads,
+        ));
+        return;
+    }
     if app::geometry::selected(&options) {
         app::init_rayon_global_pool(n_threads);
         app::run_or_exit(app::geometry::run_cli(&options));
         return;
     }
     if let Some(source) = source {
+        if rust_model_inference::models::diffusion::abot_world_iris::matches_model(source.as_ref())
+        {
+            app::run_or_exit(Err(
+                "Iris requires --video-request <file.json|-> and --out <video.mp4>".into(),
+            ));
+            return;
+        }
         if rust_model_inference::models::tessera::matches(source.as_ref()) {
             app::init_rayon_global_pool(n_threads);
             app::run_or_exit(app::run_tessera_cli(Arc::from(source), &options, n_threads));
@@ -1237,6 +1271,7 @@ fn main() {
             ));
             return;
         }
+        app::run_or_exit(validate_speculative_arch(arch, &options));
         app::run_or_exit(app::run_multimodal_with_video_and_mtp(
             Arc::clone(&source),
             model_path,
@@ -1254,9 +1289,9 @@ fn main() {
             // The thinking flag rides in its own slot, right after the
             // repetition penalty -- not at the end of the list.
             options.thinking,
-            0,
-            None,
-            0,
+            options.effective_mtp_draft(),
+            options.dspark_model.as_deref().map(Path::new),
+            options.effective_ngram_draft(),
             options.effective_ngram_lookup(),
             &jinja_options,
         ));
@@ -1455,31 +1490,7 @@ fn main() {
         ));
         return;
     } else if !prompt.is_empty() {
-        // The speculative-decode flags exist only on the qwen35 trunk path;
-        // an arch that never receives them would silently drop the flag, so
-        // they are gated here with the same rule the runtime applies. The
-        // MTP head is a checkpoint property (the hybrid archs' session
-        // errors when it is missing); the DSpark sidecar and the n-gram
-        // lookup need the qwen35 trunk's verify/rollback machinery.
-        if options.effective_mtp_draft() > 0
-            && !matches!(arch, "qwen35" | "qwen35moe" | "edge0" | "sensenova_loop")
-        {
-            app::run_or_exit(Err(format!(
-                "--mtp-draft needs the hybrid trunk; architecture {arch} has no \
-                 speculative decode path"
-            )));
-            return;
-        }
-        if options.dspark_model.is_some() {
-            app::run_or_exit(app::text::runtime::validate_dspark_arch(&arch));
-        }
-        if options.effective_ngram_draft() > 0 && arch != "qwen35" {
-            app::run_or_exit(Err(format!(
-                "--ngram-draft needs the qwen35 trunk target; architecture {arch} has no \
-                 speculative verify path"
-            )));
-            return;
-        }
+        app::run_or_exit(validate_speculative_arch(arch, &options));
         if matches!(arch, "qwen35" | "qwen35moe" | "edge0" | "sensenova_loop") {
             // `--mtp-draft` turns the decode into a speculative one: the
             // MTP draft head proposes tokens and the target verifies them.

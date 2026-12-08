@@ -154,7 +154,7 @@ Code/evidence checkpoint `ef0a969` passes all three jobs in [CI run 43074410523]
 
 1. Complete the remaining format, KV and entrypoint comparisons in the [coverage matrix](coverage.json) using the existing numerical gates.
 2. Timed video with audio and short duplex sessions have native replays. Longer cancellation and backchannel scenarios, the remaining device-policy replays, and broader speech quality still need verification. Native FP8 activation remains a model follow-up.
-3. The Sophon Thinker supports resident Vulkan with F16 and F32 KV. The F32 path has M3 Max replays in the fast tier. More format and device combinations remain in the matrix, including the NVIDIA GB10 repeatability retest.
+3. The Sophon Thinker supports resident Vulkan with F16 and F32 KV. The F32 path has M3 Max replays in the fast tier. More format and device combinations remain in the matrix, including the NVIDIA repeatability retest.
 
 The timings in [performance.json](performance.json) are from the recorded validation runs. They include release-fast builds, possible paging and workloads sharing the host.
 
@@ -243,7 +243,7 @@ The Q6_K thinker with F16 KV matched all eight greedy IDs of the independent cac
 
 The EPYC cancellation fixture failed against the old F32 Vulkan projection with rRMSE 0.08704 and passed with the AVX-512 reduction. The F16 projection with F32 activations had a separate pre-fix cancellation failure with rRMSE 0.75 on the same host. The F32 dot and F16 F32-activation shaders now follow the two 16-lane CPU FMA streams for supported widths. The fixture uses a numerical tolerance.
 
-On the `b267f4e0f` build, three Q8_0 strict Vulkan speech runs on RADV returned the same WAV SHA256. The CPU run timed out. The NVIDIA GB10 repeatability report remains open. The grouped Q8_0 shaders also had a weight-buffer read past the last aligned four-byte group. They now load the second word only for an unaligned group. The repeatability regression runs on fresh and reused projection runtimes with a 32 × 320 input and 1,024 outputs.
+On the `b267f4e0f` build, three Q8_0 strict Vulkan speech runs on RADV returned the same WAV SHA256. The CPU run timed out. The NVIDIA repeatability report remains open. The grouped Q8_0 shaders also had a weight-buffer read past the last aligned four-byte group. They now load the second word only for an unaligned group. The repeatability regression runs on fresh and reused projection runtimes with a 32 × 320 input and 1,024 outputs.
 
 All five grouped-linear device checks pass on MoltenVK. The new cancellation check explicitly runs both 32-lane shader modes for width 48 and three output columns. This covers the half-vector tail and the partially filled last workgroup without relying on host AVX-512 support. The EPYC F16 dispatch and the repaired RADV waveform comparison still need results from the remote host.
 

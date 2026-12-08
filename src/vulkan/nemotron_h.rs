@@ -1934,10 +1934,7 @@ mod tests {
     }
 
     fn context() -> Option<&'static VulkanContext> {
-        let context = Box::leak(Box::new(
-            crate::vulkan::VulkanContext::new().expect("Vulkan context"),
-        ));
-        Some(context)
+        Some(crate::vulkan::leaked_test_context())
     }
 
     /// Compare two buffers and report the worst difference in ULPs, so a

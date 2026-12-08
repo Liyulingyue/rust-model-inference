@@ -54,6 +54,12 @@ pub(crate) struct LinearExecutor<'model, 'weights> {
     /// prepared kernel's own accumulation order.
     #[cfg(feature = "vulkan")]
     dot_contract: bool,
+    /// Cross-check a device projection against the CPU kernel before the
+    /// caller uses it. Some devices hand back the numbers of an earlier call
+    /// (TODO-044), and the host-driven group path has no per-projection
+    /// repair of its own.
+    #[cfg(feature = "vulkan")]
+    device_check: bool,
 }
 
 impl<'model, 'weights> LinearExecutor<'model, 'weights> {
@@ -88,6 +94,8 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
         max_rows: usize,
         pool: Arc<ComputePool>,
     ) -> Result<Self, ComputeError> {
+        #[cfg(feature = "vulkan")]
+        let device_check = false;
         let policy = if crate::ops::scalar_mode() {
             ComputePolicy::Cpu
         } else {
@@ -227,6 +235,8 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
             staging: Vec::new(),
             #[cfg(feature = "vulkan")]
             dot_contract: false,
+            #[cfg(feature = "vulkan")]
+            device_check,
         })
     }
 
@@ -237,6 +247,19 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
     /// autoregressive or diffusion decision that is compared against the CPU
     /// reference opt in here. See `models/yue2/nar.rs`, where the batched
     /// q/k/v projections use this to keep the NAR latents bit-identical.
+    /// Cross-check every device projection against the CPU kernel and repair
+    /// a result the device got wrong.
+    ///
+    /// A device that intermittently returns the numbers of an earlier call
+    /// (TODO-044) makes the whole rollout wrong from that projection on. The
+    /// check samples the output, a retry usually returns the right numbers,
+    /// and a group that stays wrong is recomputed on the CPU, so the caller
+    /// always gets the numbers the CPU would have produced.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn enable_device_check(&mut self) {
+        self.device_check = true;
+    }
+
     #[cfg(feature = "vulkan")]
     pub(crate) fn with_cpu_dot_contract(mut self) -> Self {
         self.dot_contract = true;
@@ -320,6 +343,16 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
             let attempt = self.run_gpu(&bindings, input, rows, &mut outputs);
             match attempt {
                 Ok(()) => {
+                    if self.device_check
+                        && !self.group_matches_cpu(&bindings, input, rows, &outputs)
+                    {
+                        let retry = self.run_gpu(&bindings, input, rows, &mut outputs);
+                        if retry.is_err()
+                            || !self.group_matches_cpu(&bindings, input, rows, &outputs)
+                        {
+                            self.recompute_group_on_cpu(&bindings, input, rows, &mut outputs)?;
+                        }
+                    }
                     self.policy.trace("host_linear", UsedBackend::Vulkan, rows);
                     return Ok([UsedBackend::Vulkan; N]);
                 }
@@ -397,6 +430,88 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
         }
         self.policy.trace("host_linear", UsedBackend::Cpu, rows);
         Ok([UsedBackend::Cpu; N])
+    }
+
+    /// Whether every device projection in the group agrees with the CPU
+    /// kernel. Only BF16 weights can be checked this way; the others are
+    /// compared by the caller's own contract.
+    #[cfg(feature = "vulkan")]
+    fn group_matches_cpu<const N: usize>(
+        &self,
+        bindings: &[LinearBinding<'model, 'weights>; N],
+        input: &[f32],
+        rows: usize,
+        outputs: &[&mut [f32]; N],
+    ) -> bool {
+        for (binding, output) in bindings.iter().zip(outputs.iter()) {
+            let Some(weight) = binding.weight.kernel.bf16_bytes() else {
+                continue;
+            };
+            if !crate::ops::nn::projection_matches_cpu(
+                &self.pool,
+                weight,
+                input,
+                output,
+                rows,
+                binding.weight.n_in,
+                binding.weight.n_out,
+            ) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Recompute a group on the CPU, so a device result that stayed wrong
+    /// after a retry never reaches the caller.
+    #[cfg(feature = "vulkan")]
+    fn recompute_group_on_cpu<const N: usize>(
+        &mut self,
+        bindings: &[LinearBinding<'model, 'weights>; N],
+        input: &[f32],
+        rows: usize,
+        outputs: &mut [&mut [f32]; N],
+    ) -> Result<(), ComputeError> {
+        let _scope = ComputePolicy::Cpu.cpu_scope();
+        let pool = self.pool.clone();
+        for (binding, output) in bindings.iter().zip(outputs.iter_mut()) {
+            let weight = binding.weight;
+            match binding.mode {
+                LinearMode::WeightOnly => weight
+                    .matmul_weight_only(input, output, &pool)
+                    .map_err(ComputeError::Unsupported)?,
+                LinearMode::Prepared => self
+                    .prepared
+                    .matmul(weight, input, output, &pool)
+                    .map_err(ComputeError::InvalidInput)?,
+                mode => {
+                    for (x, y) in input
+                        .chunks_exact(weight.n_in)
+                        .zip(output.chunks_exact_mut(weight.n_out))
+                    {
+                        match mode {
+                            LinearMode::Forward => {
+                                weight.kernel.forward(x, y, weight.n_in, weight.n_out)
+                            }
+                            LinearMode::F16Strict => {
+                                if !weight.kernel.forward_f16_strict(
+                                    x,
+                                    y,
+                                    weight.n_in,
+                                    weight.n_out,
+                                ) {
+                                    return Err(ComputeError::State(
+                                        "kernel revoked F16Strict support".into(),
+                                    ));
+                                }
+                            }
+                            LinearMode::Prepared | LinearMode::WeightOnly => unreachable!(),
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     #[cfg(feature = "vulkan")]
@@ -645,7 +760,7 @@ fn gpu_compatible(binding: LinearBinding<'_, '_>) -> Result<(), ComputeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ops::kernel::{F16Weight, QuantizedTensor};
+    use crate::ops::kernel::{BF16Weight, F16Weight, QuantizedTensor};
 
     fn pool() -> Arc<ComputePool> {
         Arc::new(ComputePool::new(2))
@@ -743,6 +858,45 @@ mod tests {
             mode: LinearMode::WeightOnly,
         };
         assert!(LinearExecutor::new(ComputePolicy::Cpu, vec![binding], 1, pool()).is_err());
+    }
+
+    /// The device check has to see a projection the device got wrong, and the
+    /// CPU repair has to turn it into the numbers the CPU would have produced.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn the_device_check_catches_a_wrong_projection_and_the_cpu_repair_fixes_it() {
+        // A 2x2 BF16 identity, so the projection of (1, 2) is (1, 2).
+        let mut bytes = Vec::new();
+        for value in [1.0f32, 0.0, 0.0, 1.0] {
+            bytes.extend_from_slice(&crate::ops::f32_to_bf16(value).to_le_bytes());
+        }
+        let weight = Weight::from_quantized(QuantizedTensor::BF16(BF16Weight {
+            bytes: &bytes,
+            n_in: 2,
+            n_out: 2,
+        }));
+        // BF16 is a prepared format, the way the Iris DiT binds it.
+        let binding = LinearBinding {
+            weight: &weight,
+            mode: LinearMode::Prepared,
+        };
+        let mut executor =
+            LinearExecutor::new(ComputePolicy::Cpu, vec![binding], 2, pool()).unwrap();
+        let input = [1.0f32, 2.0];
+        let mut good = vec![0.0f32; 2];
+        executor
+            .run_group([executor.id(0).unwrap()], &input, 1, [&mut good])
+            .unwrap();
+        assert_eq!(good, vec![1.0, 2.0]);
+
+        // A device that hands back the numbers of an earlier call.
+        let mut wrong = vec![9.0f32, 9.0];
+        assert!(!executor.group_matches_cpu(&[binding], &input, 1, &[&mut wrong]));
+        // The CPU recomputation turns it into the right numbers.
+        executor
+            .recompute_group_on_cpu(&[binding], &input, 1, &mut [&mut wrong])
+            .unwrap();
+        assert_eq!(wrong, good);
     }
 
     #[test]
@@ -1268,7 +1422,7 @@ mod tests {
                             .forward_prepared(input, &[], &[], None, output, 32, 2, 0, 1)
                     }
                     LinearMode::Forward => weight.kernel.forward(input, output, 32, 2),
-                    LinearMode::WeightOnly => unreachable!("packed weights only"),
+                    LinearMode::WeightOnly => unreachable!(),
                     LinearMode::F16Strict => {
                         assert!(weight.kernel.forward_f16_strict(input, output, 32, 2))
                     }
@@ -1286,6 +1440,36 @@ mod tests {
                 "{mode:?}"
             );
         }
+    }
+
+    #[test]
+    fn f16_weight_only_keeps_f32_activations() {
+        let (width, rows) = (32, 3);
+        let bytes = [crate::ops::f32_to_f16(1.0).to_le_bytes(); 32].concat();
+        let weight = Weight::from_quantized(QuantizedTensor::F16(F16Weight {
+            bytes: &bytes,
+            n_in: width,
+            n_out: 1,
+        }));
+        let linear = crate::ops::nn::Linear::from_weight(weight, None).unwrap();
+        let mut executor = LinearExecutor::new(
+            ComputePolicy::Cpu,
+            vec![linear.weight_only_binding()],
+            rows,
+            pool(),
+        )
+        .unwrap();
+        let value = 1.0 + 1.0 / 4096.0;
+        let input = vec![value; width * rows];
+        let mut output = [0.0; 3];
+        executor
+            .run(executor.id(0).unwrap(), &input, rows, &mut output)
+            .unwrap();
+        let expected = value * width as f32;
+        assert!(
+            output.iter().all(|&v| (v - expected).abs() < 1e-6),
+            "{output:?}"
+        );
     }
 
     #[test]
@@ -1472,7 +1656,7 @@ mod tests {
             n_in: 2,
             n_out,
         });
-        let context = Box::leak(Box::new(crate::vulkan::VulkanContext::new().unwrap()));
+        let context = crate::vulkan::leaked_test_context();
         for policy in [ComputePolicy::Auto, ComputePolicy::Vulkan] {
             let mut executor = LinearExecutor::new(
                 ComputePolicy::Cpu,

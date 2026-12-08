@@ -1123,7 +1123,7 @@ mod f16_contract_tests {
     #[test]
     #[ignore = "requires a Vulkan device"]
     fn f16_refiner_projection_keeps_f32_accumulation() {
-        let context = Box::leak(Box::new(VulkanContext::new().unwrap()));
+        let context = crate::vulkan::leaked_test_context();
         let rows = 32;
         let mut session = DitGpuSession::new(context, rows).unwrap();
         let weight: Vec<u8> = (0..FFN_WIDTH * HIDDEN)

@@ -1931,7 +1931,7 @@ impl Lfm2MoeTextRuntime {
             _source: source,
             tokenizer: options.tokenizer,
             arch: "lfm2moe".to_string(),
-            sampler: Lfm2MoeSampler::new(),
+            sampler: Lfm2MoeSampler::default(),
         })
     }
 }
@@ -2109,7 +2109,7 @@ mod tests {
             policy: ComputePolicy::Cpu,
         };
         let mut request = GenerationRequest::new(vec![1], 1);
-        let mut sink = crate::ops::generation_runtime::CollectSink::new();
+        let mut sink = crate::ops::generation_runtime::CollectSink::default();
         assert_eq!(
             runtime
                 .validate_request(&request.token_ids, &request.images, request.max_new_tokens)
@@ -2462,7 +2462,7 @@ mod tests {
         assert!(runtime
             .generate(
                 &request,
-                &mut crate::ops::generation_runtime::CollectSink::new()
+                &mut crate::ops::generation_runtime::CollectSink::default()
             )
             .unwrap_err()
             .contains("exceeds context limit 64"));
@@ -2474,7 +2474,7 @@ mod tests {
         let mut runtime = tiny_hybrid_runtime("qwen35", 3);
         assert_eq!(runtime.context_length(), 3);
         let request = GenerationRequest::new(vec![0, 1], 2);
-        let mut sink = crate::ops::generation_runtime::CollectSink::new();
+        let mut sink = crate::ops::generation_runtime::CollectSink::default();
         assert!(runtime
             .generate(&request, &mut sink)
             .unwrap_err()
@@ -2526,7 +2526,7 @@ mod tests {
             )])
             .collect(),
         )));
-        let mut sink = crate::ops::generation_runtime::CollectSink::new();
+        let mut sink = crate::ops::generation_runtime::CollectSink::default();
         assert_eq!(
             runtime
                 .validate_request(&request.token_ids, &request.images, request.max_new_tokens)

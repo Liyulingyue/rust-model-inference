@@ -248,12 +248,6 @@ pub struct CollectSink {
     pub text: String,
 }
 
-impl CollectSink {
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
 impl TokenSink for CollectSink {
     fn push_text(&mut self, chunk: &str) -> Flow {
         self.text.push_str(chunk);
@@ -293,7 +287,7 @@ mod tests {
 
     #[test]
     fn collect_sink_accumulates() {
-        let mut sink = CollectSink::new();
+        let mut sink = CollectSink::default();
         assert_eq!(sink.push_text("a"), Flow::Continue);
         assert_eq!(sink.push_text("b"), Flow::Continue);
         assert_eq!(sink.text, "ab");
@@ -343,7 +337,7 @@ mod tests {
             .validate_audio_request(&request, &[vec![0.0; 16]])
             .is_err());
         assert!(runtime
-            .generate_audio(&request, &[vec![0.0; 16]], &mut CollectSink::new())
+            .generate_audio(&request, &[vec![0.0; 16]], &mut CollectSink::default())
             .is_err());
     }
 

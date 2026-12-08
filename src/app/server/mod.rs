@@ -11,6 +11,7 @@ mod geometry;
 mod image_generation;
 mod image_upscale;
 mod image_vectorization;
+mod iris_video;
 mod page_ocr;
 mod prediction;
 mod realtime;
@@ -97,6 +98,7 @@ enum Backend {
     ImageUpscale(Arc<crate::models::diffusion::kandinsky_imagesr::Model>),
     MingImage(image_generation::MingBackend),
     Video(video_generation::VideoBackend),
+    Iris(iris_video::IrisBackend),
     /// The text-to-image diffusion models: Z-Image, ERNIE-Image and Tessera. They
     /// share the image-generation route with P-JiT and differ only in the
     /// pipeline behind it.
@@ -155,7 +157,7 @@ impl Backend {
             Self::Pjit(_) => "pjit",
             Self::ImageUpscale(_) => "image-upscale",
             Self::MingImage(_) => "ming-image",
-            Self::Video(_) => "video-generation",
+            Self::Video(_) | Self::Iris(_) => "video-generation",
             Self::Diffusion(backend) => backend.label(),
             Self::Rerank(_) => "rerank",
             Self::Clm(_) => "clm",
@@ -1117,7 +1119,7 @@ async fn speech(
         };
         let prompt = talker.prepare_prompt(&input, language, speaker.as_deref())?;
         let predictor = CodePredictor::from_source(mmproj.as_ref())?;
-        let decoder = Code2WavDecoder::from_source(mmproj.as_ref())?;
+        let decoder = Code2WavDecoder::from_source(mmproj.as_ref(), talker.pool())?;
         let frames = synthesize_tts_frames(&talker, &predictor, &prompt, max_tokens, temperature)?;
         let waveform = decoder.decode(&frames)?;
         encode_wav_pcm16_channels(&waveform, WAVEFORM_SAMPLE_RATE, 1)
@@ -1247,6 +1249,12 @@ fn build_backend(
     }
     if let Ok(source) = crate::format::ggufrs::open_model_source(&options.model, ComponentRole::Llm)
     {
+        if crate::models::diffusion::abot_world_iris::matches_model(source.as_ref()) {
+            return Ok(Arc::new(Backend::Iris(iris_video::build_iris(
+                options,
+                Arc::from(source),
+            )?)));
+        }
         if crate::models::diffusion::fastframes_l::matches_model(source.as_ref()) {
             return Ok(Arc::new(Backend::Video(video_generation::build(
                 options,
@@ -2325,6 +2333,9 @@ pub fn run_server() {
         crate::format::ggufrs::open_model_source(&options.model, ComponentRole::Llm).ok()
     };
     let image_arch = source.as_deref().map(crate::app::arch_of);
+    let iris_invocation = source
+        .as_deref()
+        .is_some_and(crate::models::diffusion::abot_world_iris::matches_model);
     let video_invocation = source
         .as_deref()
         .is_some_and(crate::models::diffusion::fastframes_l::matches_model);
@@ -2340,7 +2351,9 @@ pub fn run_server() {
             }),
         )
     } else {
-        let validation = if video_invocation {
+        let validation = if iris_invocation {
+            crate::app::iris_video::validate_iris_flags(&options, true)
+        } else if video_invocation {
             crate::app::video_generation::options(&options, true).map(|_| ())
         } else if image_arch.as_deref() == Some("pjit") {
             crate::app::diffusion::pjit_options(&options).map(|_| ())
@@ -2446,6 +2459,10 @@ pub fn run_server() {
             // have rejected such prompts with 413 before validation ran.
             "/v1/videos/generations",
             post(video_generation::generate).layer(DefaultBodyLimit::max(256 * 1024)),
+        ),
+        Backend::Iris(_) => router.route(
+            "/v1/videos/generations",
+            post(iris_video::generate_iris).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
         ),
         Backend::MingImage(_) => router
             .route(

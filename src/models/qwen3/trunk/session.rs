@@ -1255,8 +1255,7 @@ mod vulkan_tests {
         session.full_model_gpu_failed = true;
         let mut failure_context = None;
         if let Some(row) = failure {
-            let context: &'static VulkanContext =
-                Box::leak(Box::new(VulkanContext::new().unwrap()));
+            let context: &'static VulkanContext = crate::vulkan::leaked_test_context();
             let mut gpu = Qwen3VulkanSession::try_new(
                 &model,
                 session.capacity,
@@ -1402,7 +1401,7 @@ mod vulkan_tests {
     #[ignore = "requires a Vulkan device"]
     fn qwen3_gpu_chunk_failure_preserves_earlier_commit_and_cpu_error_context() {
         let model = fixture_model();
-        let context = Box::leak(Box::new(VulkanContext::new().unwrap()));
+        let context = crate::vulkan::leaked_test_context();
         let mut actual = Qwen3Session::new(&model, 9).unwrap();
         actual.gpu =
             Qwen3VulkanSession::try_new(&model, 9, context, GpuPrecision::Exact, KvFormat::F16)
@@ -1500,7 +1499,7 @@ mod vulkan_tests {
     #[ignore = "requires a Vulkan device"]
     fn qwen3_gpu_failure_replays_the_whole_input_on_cpu() {
         let model = fixture_model();
-        let context = Box::leak(Box::new(VulkanContext::new().unwrap()));
+        let context = crate::vulkan::leaked_test_context();
         let tokens = [0, 1, 2, 3, 4, 5, 6, 0];
         let positions: Vec<_> = (0..8).map(|row| [row, 0, 0, 0]).collect();
         let options = Qwen3GenerateOptions {
@@ -1570,7 +1569,7 @@ mod vulkan_tests {
     #[ignore = "requires a Vulkan device"]
     fn qwen3_vulkan_prefill_batches_match_bits_kv_and_submissions() {
         let model = fixture_model();
-        let context = Box::leak(Box::new(VulkanContext::new().unwrap()));
+        let context = crate::vulkan::leaked_test_context();
         let tokens: Vec<_> = (0..65).map(|row| (row % 7) as u32).collect();
         let positions: Vec<_> = (0..65).map(|row| [row, 0, 0, 0]).collect();
         let mut baseline = None;

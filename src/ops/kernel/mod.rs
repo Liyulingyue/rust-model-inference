@@ -724,7 +724,7 @@ impl<'a> Weight<'a> {
 /// Reserved owned-weight representation. Prefer `QuantizedTensor` unless a
 /// transform or an independent lifetime requires materialized weight data.
 pub use qtensor_owned::QTensorOwned;
-pub use quantized_tensor::{F16Weight, QuantizedTensor};
+pub use quantized_tensor::{BF16Weight, F16Weight, QuantizedTensor};
 pub use trait_::Kernel;
 
 #[cfg(test)]

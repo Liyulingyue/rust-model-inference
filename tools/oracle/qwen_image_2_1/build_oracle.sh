@@ -66,6 +66,14 @@ else
     flags+=' -fno-tree-vectorize'
 fi
 build="$work/build-scalar"
+# `GGML_NATIVE=OFF` alone is not a scalar oracle: it only drops
+# `-march=native`, while ggml's own defaults still enable AVX / AVX2 / FMA /
+# F16C / SSE4.2 (`INS_ENB` is ON unless the compiler defaults to non-native),
+# so the SIMD kernels compile in and the "scalar" oracle is a SIMD one. On
+# ARM the C flags below (`-U__ARM_NEON`) have the same effect, which is why a
+# conclusion recorded on ARM still stands; on x86 these switches are what
+# makes the build scalar. See tools/oracle/shared/build_llama_oracle.sh and
+# docs/develop/REFERENCE_IMPLEMENTATIONS.md.
 cmake -S "$work" -B "$build" \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_C_FLAGS="$flags" \
@@ -86,7 +94,7 @@ cmake -S "$work" -B "$build" \
     -DGGML_F16C=OFF \
     -DGGML_CUDA=OFF \
     -DGGML_VULKAN=OFF \
-    -DSD_BUILD_EXAMPLES=ON >&2
+    -DSD_BUILD_EXAMPLES=ON >&2 -DGGML_AVX512_BF16=OFF -DGGML_AVX_VNNI=OFF -DGGML_AMX=OFF -DGGML_CPU_ALL_VARIANTS=OFF
 cmake --build "$build" --target qwen-image-2-1-oracle qwen-image-2-1-components --config Release --parallel "${RMI_BUILD_JOBS:-4}" >&2
 
 bin="$build/bin/qwen-image-2-1-oracle"

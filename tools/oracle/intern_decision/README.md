@@ -31,7 +31,12 @@ RMI_ORACLE_SCALAR=1 tools/oracle/intern_decision/build.sh target/intern_decision
 ```
 
 The build disables Accelerate, BLAS, GPU backends and KleidiAI. The optional
-scalar build also disables NEON and llamafile and turns off FP contraction. The
+scalar build also disables NEON and llamafile and turns off FP contraction, and it
+now disables ggml's own x86 ISA defaults (`GGML_SSE42/AVX/AVX2/FMA/F16C/AVX512*/AVX_VNNI/AMX`) plus `-U__SSE2__`, so the "scalar" build is scalar on x86 too and
+not only on ARM. `GGML_NATIVE=OFF` alone does not do that: it only drops
+`-march=native`, while ggml's own defaults stay on. The scalar build skips the
+mtmd tools, because the vendored miniaudio refuses to compile without SSE2;
+the scalar mode is for the text path. The
 patch only adds checkpoint dumps and greedy token reporting, without changing
 model math. Dumps are contiguous native little-endian F32 on the tested Apple
 Silicon machine; `index.tsv` includes names and full shapes. Create a fresh,

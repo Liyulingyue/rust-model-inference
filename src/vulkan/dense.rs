@@ -784,7 +784,7 @@ mod transpose_tests {
     #[ignore = "requires a Vulkan device"]
     fn f32_transposed_recording_preserves_strides_and_partial_tiles() {
         use super::*;
-        let context = Box::leak(Box::new(VulkanContext::new().unwrap()));
+        let context = crate::vulkan::leaked_test_context();
         let (n_in, n_out) = (130, 65);
         let weights: Vec<_> = (0..n_in * n_out).map(|i| (i as f32 * 0.17).cos()).collect();
         let mut buffers = UploadedBuffers::new(context);
@@ -1390,7 +1390,7 @@ impl DenseVulkanSession {
 #[ignore = "requires a Vulkan device"]
 fn weight_only_dense_batches_layer_submissions() {
     const WIDTH: usize = 32;
-    let context = Box::leak(Box::new(VulkanContext::new().unwrap()));
+    let context = crate::vulkan::leaked_test_context();
     let shape = DenseShape {
         n_embd: WIDTH,
         n_ff: WIDTH,

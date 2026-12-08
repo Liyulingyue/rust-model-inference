@@ -99,6 +99,8 @@ impl Transpose {
             self.kernel,
             self.stride,
             &mut ConvTranspose1dState::default(),
+            // ArkTTS has not migrated to ComputePool yet; keep rayon here.
+            None,
         )
     }
 }
