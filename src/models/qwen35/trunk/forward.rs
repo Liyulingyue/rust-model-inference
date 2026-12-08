@@ -635,13 +635,14 @@ impl<'a> super::weights::HybridTrunk<'a> {
             base_position,
             interleaved_mrope,
             None,
+            None,
             #[cfg(feature = "parity-trace")]
             trace_layer,
         )
     }
 
-    /// The dense attention block, with the weights and the KV layout given
-    /// explicitly.
+    /// Attention with explicit weights and KV layout. An optional list per
+    /// query restricts attention to original KV rows; an empty list is dense.
     ///
     /// The main stack passes its own layer and its own cache layout. The MTP
     /// head passes the block after the main stack and a cache of its own --
@@ -663,6 +664,7 @@ impl<'a> super::weights::HybridTrunk<'a> {
         base_position: Option<usize>,
         interleaved_mrope: bool,
         rope_coefficients: Option<&[f32]>,
+        selected_rows: Option<&[Vec<usize>]>,
         #[cfg(feature = "parity-trace")] trace_layer: bool,
     ) -> Vec<f32> {
         let profile = std::env::var("PROFILE_QWEN35").is_ok();
@@ -916,13 +918,19 @@ impl<'a> super::weights::HybridTrunk<'a> {
 
         let t0 = std::time::Instant::now();
         for t in 0..n_tokens {
+            let visible = kv_pos + t + 1;
+            let selected = selected_rows
+                .map(|rows| rows[t].as_slice())
+                .filter(|row| !row.is_empty());
+            let n_attend = selected.map_or(visible, <[usize]>::len);
+            debug_assert!(selected.is_none_or(|rows| rows.iter().all(|&row| row < visible)));
             for h in 0..n_head {
                 let q_off = t * q_dim + h * n_embd_head * 2;
                 let kv_h = h / (n_head / n_head_kv);
-                let n_attend = kv_pos + t + 1;
                 let n_padded = n_attend.div_ceil(256) * 256;
                 for s in 0..n_attend {
-                    let k_off = cache_slot * k_len + s * k_dim + kv_h * n_embd_head;
+                    let cell = selected.map_or(s, |rows| rows[s]);
+                    let k_off = cache_slot * k_len + cell * k_dim + kv_h * n_embd_head;
                     let dot = dot_f32(
                         &scratch.q_buf[q_off..q_off + n_embd_head],
                         &k_cache[k_off..k_off + n_embd_head],
@@ -941,8 +949,16 @@ impl<'a> super::weights::HybridTrunk<'a> {
                 scratch.attention_value_buf[n_attend..n_padded].fill(0.0);
                 for d in 0..n_embd_head {
                     let v_col_start = v_layer_base + d * v_capacity;
-                    scratch.attention_value_buf[..n_attend]
-                        .copy_from_slice(&v_cache[v_col_start..v_col_start + n_attend]);
+                    if let Some(rows) = selected {
+                        for (dst, &cell) in
+                            scratch.attention_value_buf[..n_attend].iter_mut().zip(rows)
+                        {
+                            *dst = v_cache[v_col_start + cell];
+                        }
+                    } else {
+                        scratch.attention_value_buf[..n_attend]
+                            .copy_from_slice(&v_cache[v_col_start..v_col_start + n_attend]);
+                    }
                     scratch.attn_out_buf[out_base + d] = dot_f32(
                         &scratch.attention_value_buf[..n_padded],
                         &scratch.score_buf[..n_padded],

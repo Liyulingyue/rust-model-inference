@@ -7,10 +7,8 @@
 //! are the shared GDN implementation with a sigmoid output gate instead of
 //! the Qwen3.5 silu gate.
 //!
-//! QSA (the sparse-attention indexer) is exact only while the context is at
-//! most the configured token budget: in that regime the selection keeps every
-//! live cell and the reference falls back to dense causal attention. Longer
-//! contexts are rejected rather than silently computed densely.
+//! QSA keeps every causal cell while the completed pools fit its budget;
+//! otherwise the shared attention reads only the selected full pools and tail.
 
 use crate::core::scratchpad::KvCache;
 use crate::core::thread_pool::ComputePool;
@@ -33,9 +31,6 @@ impl<'a> HybridTrunk<'a> {
         pool: &ComputePool,
         mrope_positions: &[[usize; 4]],
     ) -> Result<Vec<f32>, String> {
-        // Qwen4 routes through the same MoE kernels as qwen35moe; keep the
-        // reference arithmetic scope so routing and logits match the oracle.
-        let _numerics = crate::ops::ScalarDispatchScope::new(self.config.reference_arithmetic());
         let cfg = &self.config;
         let q4 = cfg
             .qwen4
@@ -112,14 +107,33 @@ impl<'a> HybridTrunk<'a> {
                     pool,
                     false,
                     false,
-                    None,
+                    // This checkpoint's GDN graph uses RMSNorm(eps / width)
+                    // followed by 1/sqrt(width), not the epsilon-floor L2
+                    // normalization of the older Qwen3.5 runtime here.
+                    Some(crate::models::qwen35::trunk::util::l2_norm_legacy),
                     #[cfg(feature = "parity-trace")]
                     false,
                 )?
             } else {
-                self.forward_dense_attn_layer(
+                let selected = if let Some(qsa) = &ql.qsa {
+                    let cache = &mut scratch.qwen4.as_mut().unwrap().qsa[il];
+                    Some(qsa.select(
+                        cache,
+                        &mut scratch.prepared,
+                        input,
+                        base,
+                        mrope_positions,
+                        cfg,
+                        pool,
+                    )?)
+                } else {
+                    None
+                };
+                self.forward_dense_attn_layer_with(
+                    layer,
                     il,
                     il,
+                    cfg.n_layer_impl(),
                     input,
                     n_tokens,
                     kv_cache,
@@ -128,6 +142,8 @@ impl<'a> HybridTrunk<'a> {
                     mrope_positions,
                     base_position,
                     self.interleaved_mrope,
+                    None,
+                    selected.as_deref(),
                     #[cfg(feature = "parity-trace")]
                     false,
                 )

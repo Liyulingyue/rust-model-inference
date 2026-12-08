@@ -605,6 +605,7 @@ impl<'m> HybridTrunkModel<'m> for SenseNovaLoopModel<'m> {
                         Some(base),
                         true,
                         coefficients.as_deref(),
+                        None,
                         #[cfg(feature = "parity-trace")]
                         false,
                     )

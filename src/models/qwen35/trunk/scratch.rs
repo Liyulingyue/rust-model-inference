@@ -11,6 +11,7 @@
 
 use super::config::Qwen35Config;
 use crate::core::scratchpad::KvCache;
+use crate::models::qwen4::qsa::QsaCache;
 use crate::ops::kernel::PreparedRows;
 use crate::ops::quant;
 
@@ -29,7 +30,7 @@ pub struct RecurrentReplay {
     pub alpha: Vec<f32>,
 }
 
-/// Scratch owned only by the Qwen4 hyper-connection / PLE graph.
+/// Scratch owned only by the Qwen4 hyper-connection / PLE / QSA graph.
 pub struct Qwen4Scratch {
     /// Hyper-connection residual streams, `[tokens, hc, n_embd]`.
     pub hc_res: Vec<f32>,
@@ -59,6 +60,8 @@ pub struct Qwen4Scratch {
     pub ple_conv_state: Vec<f32>,
     /// Token IDs committed to this session (plus the chunk being evaluated).
     pub ple_tokens: Vec<u32>,
+    /// QSA state indexed by trunk layer; backing buffers are allocated on use.
+    pub(crate) qsa: Vec<QsaCache>,
 }
 
 pub struct Qwen35Scratchpad {
@@ -189,6 +192,7 @@ impl Qwen35Scratchpad {
                 ple_conv: vec![0.0; max_tokens * hc_dim],
                 ple_conv_state: vec![0.0; conv_hist],
                 ple_tokens: Vec::new(),
+                qsa: (0..n_layer).map(|_| QsaCache::default()).collect(),
             }
         });
 

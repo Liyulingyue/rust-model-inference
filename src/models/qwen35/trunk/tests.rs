@@ -88,6 +88,7 @@ fn tiny_qwen4_session_model() -> Qwen35Model<'static> {
         ple_norm_query: Some(vec![1.0; 8]),
         ple_norm_conv: Some(vec![1.0; 8]),
         ple_conv1d: Some(vec![0.125; 16]),
+        qsa: None,
     });
     layer.moe = Some(Qwen35MoeWeights {
         gate_inp: weight(4, 1),

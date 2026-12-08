@@ -14,6 +14,7 @@
 use super::config::Qwen35Config;
 use crate::core::tensor::{GGMLType, MetaValue, TensorSource};
 use crate::models::edge0::weights::load_affine;
+use crate::models::qwen4::qsa::QsaWeights;
 use crate::ops::kernel::{QuantizedTensor, Weight};
 #[cfg(feature = "vulkan")]
 use crate::vulkan::qwen35::Qwen35VulkanSession;
@@ -192,6 +193,8 @@ pub struct Qwen4LayerWeights<'a> {
     pub ple_norm_conv: Option<Vec<f32>>,
     /// `[ple_conv_kernel, hc * n_embd]` depthwise conv weights.
     pub ple_conv1d: Option<Vec<f32>>,
+    /// Sparse-attention indexer weights for compressed dense layers.
+    pub(crate) qsa: Option<QsaWeights<'a>>,
 }
 
 /// Global Qwen4 tensors outside the per-layer blocks.
@@ -590,6 +593,11 @@ fn load_qwen4_layer<'a, S: TensorSource + ?Sized>(
         ple_norm_query,
         ple_norm_conv,
         ple_conv1d,
+        qsa: if !config.is_recurrent[layer] && params.compress_ratios[layer] > 0 {
+            Some(QsaWeights::load(source, layer, config, params)?)
+        } else {
+            None
+        },
     })
 }
 

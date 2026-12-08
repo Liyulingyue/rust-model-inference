@@ -315,20 +315,9 @@ impl Qwen35Config {
             && *REFERENCE.get_or_init(|| std::env::var("RMI_QWEN35_MOE_SIMD").as_deref() != Ok("1"))
     }
 
-    /// Maximum sequence length supported by the runtime, not just trained context.
+    /// Maximum sequence length from the model's context metadata.
     pub fn context_limit(&self) -> usize {
-        self.qwen4.as_ref().map_or(self.n_ctx, |q4| {
-            if q4
-                .compress_ratios
-                .iter()
-                .zip(&self.is_recurrent)
-                .any(|(&ratio, &recurrent)| ratio != 0 && !recurrent)
-            {
-                self.n_ctx.min(q4.indexer_top_k)
-            } else {
-                self.n_ctx
-            }
-        })
+        self.n_ctx
     }
 
     /// Layers actually executed by the trunk: the main stack without the
@@ -554,6 +543,18 @@ impl Qwen35Config {
 
         let qwen4 = if prefix == "qwen4exp" {
             let params = Qwen4Params::from_source(source, prefix, base.n_layer)?;
+            let has_qsa = is_recurrent
+                .iter()
+                .zip(&params.compress_ratios)
+                .any(|(&recurrent, &ratio)| !recurrent && ratio > 0);
+            if has_qsa
+                && (rope_dimension_count > params.indexer_head_dim || rope_dimension_count % 2 != 0)
+            {
+                return Err(format!(
+                    "Invalid qwen4exp QSA indexer RoPE dimensions: dimension_count={rope_dimension_count} must be even and at most indexer.key_length={}",
+                    params.indexer_head_dim
+                ));
+            }
             if let Some(layer) = params.ple_layer {
                 if is_recurrent.get(layer) != Some(&true) {
                     return Err(format!(
@@ -877,6 +878,21 @@ mod tests {
         assert_eq!(qwen4.ple_head_offsets.len(), 16);
         // 5 blocks, one MTP: four trunk layers.
         assert_eq!((config.n_layer, config.n_layer_impl()), (5, 4));
+        assert_eq!(config.rope_dimension_count, 64);
+        assert_eq!(config.context_limit(), 262_144);
+    }
+
+    #[test]
+    fn qwen4exp_config_rejects_invalid_indexer_rope_dimensions() {
+        for dimensions in [63, 130] {
+            let mut source = qwen4_config_source();
+            source.metadata.insert(
+                "qwen4exp.rope.dimension_count".into(),
+                MetaValue::Uint32(dimensions),
+            );
+            let error = Qwen35Config::from_source(&source).unwrap_err();
+            assert!(error.contains("QSA indexer RoPE"), "{error}");
+        }
     }
 
     #[test]

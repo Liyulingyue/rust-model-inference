@@ -3,11 +3,11 @@
 //! Qwen4 is a variant of the shared Qwen3.5 hybrid trunk: the GDN layers,
 //! dense gated attention and MoE FFN are the same kernels; this module adds
 //! the hyper-connection residual streams and PLE n-gram embeddings, and the
-//! forward entry that drives them. QSA sparse attention is exact while the
-//! context fits its token budget; longer contexts are rejected instead of
-//! being silently densified.
+//! forward entry that drives them. QSA shares the attention/KV kernels and
+//! selects full blocks plus the unfinished tail on longer prefixes.
 
 pub mod forward;
+pub(crate) mod qsa;
 
 use crate::core::tensor::TensorSource;
 use crate::models::qwen35::trunk::session::HybridSession;

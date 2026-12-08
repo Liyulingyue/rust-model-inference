@@ -43,6 +43,15 @@ RMSE ≤ 1.6、平均 top-5 交集 ≥ 4。不要求逐位对齐，也不代表�
 python3 tools/oracle/qwen4/compare_text.py /path/to/first-shard.gguf
 ```
 
+## QSA 阈值夹具
+
+为了快速验证确实走稀疏选择，可用同一套 Q4 分片的可写 COW 副本（绝不能改原始权重），
+只把首片 GGUF 的 UINT32 `qwen4exp.attention.indexer.top_k` 从 2048 改为 8。
+不改张量或量化。R=4，因此第 12 行已经稀疏；同一副本分别给 Rust 和固定 llama.cpp。
+Q4 稀疏对照使用默认 repack 和 `--flash-attn off -ctk f32 -ctv f32`；Q8_0 短文本另加
+`--no-repack`。对未改的权重，原始阈值用
+长于 2051 个 token 的提示单独测试，不能用缩小预算的用例代替上下文/容量验收。
+
 ## 官方源权重身份
 
 Hugging Face 修订 `aeea6b313e3ce2b4df043194bcb0aa3a5a25ec9c` 的 33 个 LFS 权重

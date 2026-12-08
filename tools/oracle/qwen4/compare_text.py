@@ -12,24 +12,25 @@ import urllib.request
 CASES = (("en", "Hello", 16), ("zh", "你好，请介绍一下你自己。", 32))
 
 
-def request(url, route, body):
+def request(url, route, body, timeout):
     req = urllib.request.Request(url + route, json.dumps(body).encode(),
                                  {"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=300) as response:
+    with urllib.request.urlopen(req, timeout=timeout) as response:
         return json.load(response)
 
 
 def compare(args, label, text, limit):
     prompt = f"<|im_start|>user\n{text}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
-    ids = request(args.oracle, "/tokenize", {"content": prompt, "add_special": False})["tokens"]
+    ids = request(args.oracle, "/tokenize", {"content": prompt, "add_special": False}, args.timeout)["tokens"]
     ref = request(args.oracle, "/completion", {
         "prompt": ids, "n_predict": limit, "temperature": 0, "top_k": 1,
         "top_p": 1, "min_p": 0, "cache_prompt": False, "return_tokens": True,
         "n_probs": 10, "post_sampling_probs": False,
-    })
+    }, args.timeout)
     run = subprocess.run([
         args.rust, "--model", args.model, "--prompt", text, "--max-tokens", str(limit),
         "--temp", "0", "--compute", "cpu", "--max-context", "128", "--threads", str(args.threads),
+        "--prefill-batch-size", str(args.prefill_batch_size),
     ], env={**os.environ, "RUST_QWEN35_DEBUG_LOGITS": "1"},
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=True)
     try:
@@ -74,12 +75,19 @@ def compare(args, label, text, limit):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("model", help="first UD-Q4_K_S GGUF shard")
+    parser.add_argument("model", help="Qwen4 GGUF path, or first shard of a split set")
     parser.add_argument("--rust", default="./target/release-fast/rust-model-inference")
     parser.add_argument("--oracle", default="http://127.0.0.1:18080")
     parser.add_argument("--threads", type=int, default=16)
+    parser.add_argument("--case", choices=("en", "zh"), help="run a single prompt")
+    parser.add_argument("--max-tokens", type=int, help="override the case's generation limit")
+    parser.add_argument("--prefill-batch-size", type=int, default=64)
+    parser.add_argument("--timeout", type=int, default=600, help="oracle request timeout in seconds")
     args = parser.parse_args()
-    results = [compare(args, *case) for case in CASES]
+    if args.max_tokens is not None and args.max_tokens < 1:
+        parser.error("--max-tokens must be positive")
+    results = [compare(args, label, text, args.max_tokens or limit)
+               for label, text, limit in CASES if args.case is None or args.case == label]
     raise SystemExit(0 if all(results) else 1)
 
 

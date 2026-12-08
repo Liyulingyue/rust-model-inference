@@ -53,6 +53,22 @@
         "decode_evals": 15
       },
       "note": "Greedy generation diverges at step 3, so this is only a smoke timing sample."
+    },
+    {
+      "case": "UD-Q4_K_S stock 2080-row prompt, first QSA output",
+      "backend": "CPU",
+      "rust": {
+        "threads": 16,
+        "prefill_s": 259.907463
+      },
+      "llamacpp": {
+        "threads": 8,
+        "prefill_s": 22.973653,
+        "repacked_weights": true,
+        "flash_attention": false,
+        "kv": "F32"
+      },
+      "note": "Independent smoke runs, unequal thread counts and different concurrency; not a speed comparison."
     }
   ]
 }

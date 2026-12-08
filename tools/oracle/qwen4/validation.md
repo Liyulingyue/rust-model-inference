@@ -76,13 +76,15 @@ curl -s -X POST http://127.0.0.1:18080/completion -H 'Content-Type: application/
 
 ## 数值边界
 
-双方同一 GGUF，Rust F32 KV，llama.cpp 默认 KV。分数减去各自 top-1 再对齐，
+双方同一 GGUF，Rust F32 KV。UD-Q4_K_S 对照原始 llama.cpp 默认 KV；Q8_0 使用 llama.cpp
+`--no-repack --flash-attn off -ctk f32 -ctv f32`。分数减去各自 top-1 再对齐，
 消除 log-softmax 的加性常数；只统计双方 top-10 都出现的条目。不是全词表 logits 数值对齐。
 
 | 样本 | 相交分数数目 | 中心化分数 RMSE | 最大绝对误差 | 平均 top-5 交集 |
 | --- | ---: | ---: | ---: | ---: |
-| 英文 | 88 | 1.415 | 3.782 | 4.30 / 5 |
-| 中文 | 275 | 1.057 | 4.481 | 4.34 / 5 |
+| 英文，UD-Q4_K_S | 84 | 0.961 | 3.440 | 4.40 / 5 |
+| 中文，UD-Q4_K_S | 273 | 0.945 | 4.597 | 4.22 / 5 |
+| 中文，官方 FP8 → Q8_0 | 136 | 0.869 | 3.395 | 4.25 / 5 |
 
 短提示冒烟门槛是 RMSE ≤ 1.6、平均 top-5 交集 ≥ 4、greedy ID 一致。排序与分数有差异，
 不要求逐位相同。图像只比了答案含义，未对拍图像 logits。
@@ -96,15 +98,27 @@ decode 4.03 token/s。Rust 预填充较慢；当前 HC 投影仍有逐行工作�
 - 完整源通过固定修订逐片 SHA256 检验。转换器输出 Q8_0 主模型 **59,979,779,872 B / 912 张量**，
   配套 F16 mmproj **899,282,848 B / 334 张量**。两份文件均完成 CPU 推理：中文自介 CLI 与 HTTP
   的 16-token 输出相同；HTTP 256×256 测试图回答 red and blue。
-- 同一 Q8_0 GGUF、同一 ChatML 18 个输入 ID、greedy、两端 F32 KV。llama.cpp 默认 CPU repack
-  首步选 40，Rust 选 760；关闭 llama.cpp repack 后前两步一致，第 3 步分岔（Rust 4439，
-  llama.cpp 369）。该步两候选的分差分别约 0.0030 和 0.0373（各自首选高于第二名），
-  后续输出不能再直接比较。
-- 仅在共同前缀下量化数值差异：无 repack 时 3 步共 20 个 top-10 相交分数；中心化 RMSE **1.001**，
-  最大绝对误差 **1.934**，平均 top-5 交集 **2.67 / 5**。因此 Q8_0 **未通过**本文的 greedy/top-5
-  对齐门槛；它的真实转换和推理冒烟通过，但不能与 UD-Q4_K_S 的对齐结果混用。
+- 旧实现误用了 Qwen3.5 的 GDN epsilon-floor L2，且强制标量，导致实际 Q8_0 在无 repack
+  Oracle 的第 3 个 token 分岔。Qwen4 现在用 pinned 图的 RMSNorm(eps / width) 后乘 1/sqrt(width)，
+  默认走共享算子的 CPU SIMD 分发。修正后，同一 Q8_0 GGUF、同一 18 个输入 token、F32 KV、
+  无 repack Oracle 上 **16/16 greedy ID 一致**，通过本页数值门槛。默认 repack 的 Oracle 使用另一组
+  CPU 内核，首个 greedy ID 仍不同，未声称与该配置对齐。
+
+## QSA：实际稀疏选择
+
+- 标准 Q4_K_S，`top_k=2048`、块大小 4。提示用 `'alpha beta gamma delta ' * 515`
+  加 `'Continue the pattern with exactly one word.'`，ChatML 后两端 **2080 行**。Rust CLI
+  `--max-context 2304 --prefill-batch-size 64 --temp 0 --max-tokens 1` 与固定 llama.cpp
+  （F32 KV，flash off）都选 **19639 / `delta`**。首步共同 top-10 8 个分数，中心化 RMSE
+  **0.624**，top-5 交集 **4/5**。这一个提示超过原始裁剪点，并不验证百万 token 容量。
+- 另用同一真实 Q4 权重的 COW 副本，仅把 `top_k` 改成 8，使两条短文在首步都走稀疏。
+  Oracle 默认 repack、F32 KV、flash off：英语 **10/10**（含结束）和中文 **16/16** ID 一致；
+  中心化 RMSE **1.141 / 1.400**，平均 top-5 交集 **4.10 / 4.13**。
+- 缩预算的中文夹具，CLI 3 行和 64 行 prefill chunk 的 16 个 ID 和调试 top-10 行一致；
+  HTTP JSON 与 SSE（3 行 chunk）也返回一致文本，JSON 记 18/16 token，SSE 正常 `[DONE]`。
+- 单测直接断言进入稀疏时的原 KV 行号、部分尾块、等分确定性、跨 chunk 和失败后的覆盖重试。
 
 ## 未验证
 
 - 本仓库转换器输出的 F32/F16/BF16/Q4_0/Q4_1/Q4_K/Q5_K/Q6_K 真实主模型推理（只有合成夹具）。
-- 分组图像 JEV、独立 Vulkan 后端、MTP、>2048 token QSA。
+- 分组图像 JEV、独立 Vulkan 后端、MTP、百万 token 的实际容量与长上下文数字。

@@ -65,6 +65,19 @@ logits = output_weight @ hidden
 4. 门控 value 广播到 4 条流，grouped RMSNorm 后做 kernel=4、dilation=3 的
    depthwise causal conv（历史 9 行）；`res_hc += gated + conv_out`。
 
+## QSA 稀疏注意力（CPU）
+
+每个启用 QSA 的 full-attention 层维护独立的 F32 indexer key 缓存：先保存未归一化、未旋转的
+投影 key；每凑齐 4 行，求平均、做 RMSNorm，用该组第一行的位置做 IMRoPE。每个 query 对
+每个完整可见块的分数为 `sum_h(relu(dot(q_h, k_pool)) / sqrt(128))`。主注意力只读取排名
+最高的完整块内的原始 K/V，加上最后不完整的一组；不把 indexer 分数加到主注意力分数。
+
+对这个 checkpoint，`indexer.top_k=2048` 是完整块预算，不是上下文长度；前 2051 行无需裁剪，
+第 2052 行首次可能剔除一个完整块。状态按物理追加的 KV 行号维护，要求时间轴位置不递减，
+相同时间坐标的图像行仍按写入顺序参与分组。缓存和位置随 session reset 清空；每个
+chunk 按绝对行号覆盖，失败后重试不会复用未提交的池。等分时本实现优先最早的块；参考实现
+没有给等分的块定义可移植的优先级。上下文容量仍由 CLI/HTTP 配额和实际内存决定。
+
 ## 数值对齐边界
 
 - **精确项**：在固定提示、权重和后端下，比较 tokenizer 与 greedy token ID。图像 mRoPE 的
@@ -72,27 +85,29 @@ logits = output_weight @ hidden
 - **有损项**：FP8 反量化、Q4/IQ4 量化、RMSNorm、softmax、RoPE、GDN scan、MoE
   top-k 边界不要求逐位一致；使用中心化分数 RMSE 与 top-5 交集做文本冒烟。
 - 本机实测：英文 `Hello` 10 个（含结束 token）、中文自介 32 个 greedy ID 与
-  llama.cpp `230c2d5d6` 一致。中心化 top-10 交集分数 RMSE 1.415 / 1.057；非全词表对齐。
+  llama.cpp `230c2d5d6` 一致；官方 FP8 → Q8_0 的中文 16 个 ID 与无 repack / F32 KV Oracle 一致。
+  三个样本的中心化 top-10 交集分数 RMSE 为 0.961 / 0.945 / 0.869；非全词表对齐。
 
 ## 覆盖矩阵
 
 | 能力/组件 | 权重格式 | 计算/KV | 后端 | CLI | HTTP | 证据 |
 | --- | --- | --- | --- | --- | --- | --- |
 | 文本 | UD-Q4_K_S（真实） | F32 激活/KV | CPU | 通过 | 通过 | 32-token greedy 与 llama.cpp 一致；HTTP usage 18/32 |
-| 文本 | 官方 FP8 → Q8_0（真实） | F32 激活/KV | CPU | 通过冒烟 | 通过冒烟 | 与 llama.cpp 无 repack 的前两步一致，第 3 步分岔；未通过对齐门槛 |
+| 文本 | 官方 FP8 → Q8_0（真实） | F32 激活/KV | CPU | 通过冒烟 | 通过冒烟 | 同一权重，llama.cpp 无 repack/F32 KV，16/16 个 greedy ID 一致 |
 | 图像 | 官方 FP8 → Q8_0 + F16 mmproj（真实） | F32 | CPU | 未运行 | 通过冒烟 | 256×256 测试图答 red/blue；未对拍 logits |
 | 文本 | F32/F16/BF16/Q4_0/Q4_1/Q4_K/Q5_K/Q6_K | — | — | 转换器合成夹具 | — | 未验证真实整模 |
 | 图像 | UD-Q4_K_S + mmproj-F16 | F32 | CPU | 通过（768×768，576 token） | 通过（256×256） | 两端回答 red/blue；未做图像 logits 对拍 |
 | JEV 文本 | UD-Q4_K_S | F32 | CPU | 通过（A 0.9938） | 通过（A 0.9937559） | 单题一致；分组文本同选 A |
-| QSA 长上下文 | — | — | — | 未实现（>2048 拒绝） | 未实现 | 明确报错 |
+| QSA 长上下文 | UD-Q4_K_S | F32 KV / indexer | CPU | 已实现 | 已实现（共享会话） | 保留原始 KV；见验证记录 |
 | MTP | — | — | — | 未实现 | 未实现 | 不加载 blk.40 |
 | Vulkan | — | — | — | 未实现 | 未实现 | Auto 回退 CPU；严格 Vulkan 报错 |
 
 ## 遗留项
 
-1. QSA 长上下文（分块 pool/top-k）未实现，当前只支持 ≤2048 token。
-2. MTP 块未加载/未接投机解码。
-3. Vulkan 路径未实现。
-4. 官方 FP8 → Q8_0 已完整导出并跑通推理，但真实 Q8_0 的 greedy 和分数对齐未过；其他转换档位未跑真实整模。
+1. MTP 块尚未接投机解码；需要独立的 QSA/PLE 缓存与接受、拒绝的状态回滚。
+2. Vulkan 未实现：先验证 HC/MoE 投影设备分发的混合后端，再补设备上的 QSA 缓存、
+   池选择及稀疏 attention；不得把 CPU 回退计为 GPU。
+3. 超大上下文尚无容量与吞吐测量；此实现是单序列追加式 CPU 缓存。
+4. 官方 FP8 → Q8_0 已整模导出和验证；其他转换档位未跑真实整模。
 5. 图像数值未与 llama.cpp 对拍。
 6. 分组文本 JEV 的 CLI、HTTP 已冒烟；分组图像 JEV 未实测。
