@@ -28,6 +28,7 @@ pub mod dreamx;
 pub mod ernie_image;
 pub mod fastframes_l;
 pub mod flux3;
+pub mod kandinsky_imagesr;
 pub mod longcat;
 pub mod mage_flow;
 pub mod ming_image;
