@@ -184,6 +184,7 @@ pub struct CliOptions {
     pub laya_request: Option<PathBuf>,
     pub wevisone_request: Option<PathBuf>,
     pub wevisone_decoder: Option<PathBuf>,
+    pub video_request: Option<PathBuf>,
     pub timestral_request: Option<PathBuf>,
     pub system_one_request: Option<PathBuf>,
     pub decision_request: Option<PathBuf>,

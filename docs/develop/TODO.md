@@ -22,7 +22,7 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       复核的算术量只有设备 matmul 的 **6.44%**，却发起了 **5.10 亿次 `dot_f32`
       调用**（每次投影 17,247 次）—— 开销在调用次数，不在算术。覆盖也是反的：
       **97%** 的投影次数花在 conditioning 的卷积上（`n_out ≤ 64` 时整个卷积在
-      设备上算两遍），决定最终高斯的大投影只查 0.03–2%；而复核在 GB10 14 次 +
+      设备上算两遍），决定最终高斯的大投影只查 0.03–2%；而复核在 aarch64 + NVIDIA 主机上 14 次 +
       AMD 1,273 次提交里**一次都没判定过**，可复现性的改善却与它同时出现
       ⇒ **它不是验证，是掩码**（把一个竞态盖住，不是修好）。
       **在 GPU 云实例 / 弱 CPU 主机上，这条路径会让 GPU 饿着等 CPU，甚至比纯
@@ -407,6 +407,20 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
 
 
 ## Medium Priority
+
+- [ ] **ABot-World 0.5 Iris 仍有 7 种 DiT 存储格式、1280 × 704 默认画布与 Auto 后端未独立复现** —
+      2026-12-07 在第二台 aarch64 + NVIDIA 主机上从 ModelScope 真权重独立复现：BF16（CPU 与严格
+      Vulkan）、Q8_0（`--gguf` 独立 GGUF 解码参考）、FantasyDecoder 均 86/86 通过；扩展的
+      **9 block** 夹具（28 latent，block 6 起触发 21-latent 窗口淘汰）366/366 通过，最差
+      relative RMSE 1.35e-4，cosine 0.99999999；去掉 `--noise` 后运行时 RNG 与 PyTorch
+      生成器逐位一致；CLI 与 HTTP 的 MP4 字节相同。
+      复现时抓到严格 Vulkan 路径偶发返回错误投影（8 次坏 2 次，第一个坏在 umT5 文本塔），
+      已按 [TODO-044](#todo-044) 的既有办法修好（设备结果核对 + 重试 + CPU 兜底），
+      24 次连续严格 Vulkan 全部通过；代价是严格 Vulkan 墙钟 +65%。
+      **未覆盖**：F16、F32、Q4_0、Q4_1、Q4_K、Q5_K、Q6_K 七种 DiT 存储，1280 × 704 默认画布，
+      Auto 后端，以及长交互会话。
+      选项：① 用参考脚本已有的 `--gguf` 路径逐档补七种存储的独立解码对照（每档约 2 分钟）；
+      ② 单独评估默认画布的显存与耗时；③ 记录长会话下的 KV 缓存增长。
 
 - [ ] **复用 Unlimited-SVG 服务的视觉位置表** — 启动时的 `Model::load` 会完整校验
       `Vision` 和 `Decoder`，请求处理时会重新构建两者。2048px 路径每次重新插值 SAM 和
@@ -2565,6 +2579,18 @@ messenger + `VK_EXT_validation_features` 打开同步校验）后：
 - **投影校验加密**：每行查 32 个散布列 + 16 个连续列（原来 8 + 0），
   连续块用来抓"一整段连续列错"而散布列用来抓零星错列。
 - **两级门禁保持不变**：默认 `--gpu` 仍然拒绝，`RMI_GPU_UNSAFE=1` 放行。
+
+**Iris 的路径（2026-12-07）**：ABot-World 0.5 Iris 在第二台 aarch64 + NVIDIA 主机上
+复现了同一形态的失败 —— 严格 Vulkan 路径 8 次里坏 2 次，**第一个出错的检查点是
+umT5 文本塔**（`iris.text`），不是 DiT。坏掉的投影没有自带的修复：共享的
+host-driven group 投影没有逐投影核对，文本塔走的是普通 `Linear::forward`。
+修法沿用本条已有的两件武器：`LinearExecutor` 增加可选的设备结果核对（抽样 +
+重试一次 + 仍旧不对就整组交给 CPU），Iris 的 DiT 打开它；文本塔改走
+`forward_verified`（经由 `DreamXTextEncoder` 自己的开关，默认关闭，Iris 打开）。
+CPU 路径不受影响（核对只在设备返回结果之后才做），严格 Vulkan 的墙钟时间约
++65%（100 s → 165 s / 次，64 × 32 夹具）。修好后 24 次连续严格 Vulkan 全部
+86/86。**注意**：仓库自带的 `Linear::forward_verified` 是单投影路径，group 路径
+此前一直没有这层保护，其它模型若走 group 也同样暴露。
 
 **第三轮：抽样密度才是关键**。上面两轮修复把相同结果从 3/10 提到 19/20、24/30，
 剩下的漏网之鱼用逐阶段校验和定位到 `pipeline.dec_net.cond_embed`
@@ -4764,7 +4790,7 @@ ARM 板子）这条路径会让 GPU 提交完在等 CPU。
 `crate::ops::dot_f32` 在 CPU 上重算并比对。采样上限是
 `PROJECTION_CHECK_SAMPLES = 2048` 个 block，每个 block 8 列，外加 4 个整行。
 
-**实测代价**（NVIDIA GB10，aarch64；一步 / 32768 高斯 / seed 42 / avocado 样图；
+**实测代价**（NVIDIA，aarch64；一步 / 32768 高斯 / seed 42 / avocado 样图；
 29,551 次设备 matmul 由 `RMI_GPU_TRACE_MATMUL=1` 抓出）：
 
 | | 数字 |
@@ -4791,7 +4817,7 @@ ARM 板子）这条路径会让 GPU 提交完在等 CPU。
 `total_blocks = 256 × ceil(n_out/8) ≤ 2048`，采样数 = 全部 ⇒ 整个卷积在设备上
 算两遍），在**决定最终高斯**的层上几乎不查。
 
-**它一次都没判定过**：GB10 上 14 次设备运行、AMD RADV 上 1,273 次提交，
+**它一次都没判定过**：aarch64 + NVIDIA 主机上 14 次设备运行、AMD RADV 上 1,273 次提交，
 `[GPU] Idol projection failed CPU verification` 出现 **0 次**。
 
 **但可复现性确实变好了**（同一台机器、同一个二进制、同一个 seed 与图像）：

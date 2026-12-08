@@ -1,4 +1,5 @@
 //! Capability-named video generation transport.
+
 use super::{compute_task, AppState, Backend};
 use crate::{
     app::CliOptions,
@@ -67,7 +68,7 @@ impl Request {
     }
 }
 type ApiError = (StatusCode, Json<serde_json::Value>);
-fn error(status: StatusCode, message: impl ToString) -> ApiError {
+pub(super) fn error(status: StatusCode, message: impl ToString) -> ApiError {
     (
         status,
         Json(serde_json::json!({"error":{"message":message.to_string()}})),

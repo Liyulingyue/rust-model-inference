@@ -138,18 +138,18 @@ curl -s localhost:8080/v1/chat/completions -H 'content-type: application/json' -
   chunk 边界的最终归一化 + 输出投影。设备装不下整图时**直接失败**（不再有旧的
   「仅线性投影 partial」降级）；`auto` 的降级逻辑一行未动、仍走 CPU 解码器
   （`reason=no_validated_performance_bucket`）。1.8B/7B（`hunyuan-dense`）
-  没有设备路径。数值边界（GB10、Q4_K_M 档、`examples/hy_mt3_parity.rs` 对拍
+  没有设备路径。数值边界（aarch64 + NVIDIA、Q4_K_M 档、`examples/hy_mt3_parity.rs` 对拍
   CPU 参照）：prefill 边界 relL2 raw 3.39% / chat_bos 10.9% / long 2.92%
   （缩放 maxAbs 3.4% / 5.2% / 2.4%，top-1 全 SAME）；decode 8 步 top-1
   **8/8 全 SAME**、误差带与 prefill 同量级；BOS 1-tok 首步 relL2 9e-6；CLI
   greedy 译文与 CPU 逐字一致。chat_bos 是 CPU 侧 oracle 已记录的最敏感变体，
   其 10.9% 超出 nemotron 先例的 8% 数值带但功能门限全过，如实记录。历史测量
   （MI300X partial 路径 cos 0.9995 / 慢 1.55×）已随路径替换成为历史；该机
-  gfx942 驱动问题使其无法验证完整图，GB10 是唯一已验收机器。完整证据见
+  gfx942 驱动问题使其无法验证完整图，aarch64 + NVIDIA 是唯一已验收机器。完整证据见
   [`tools/oracle/hy_mt3/`](../../tools/oracle/hy_mt3/README.md)。
 - **JEV 不支持**。`hy_v3` 文本运行时只暴露 `generate()`，没有 logits 入口，
   `--jev` 会明确拒绝而不是给出无意义的分数。
 - 30B-A3B 的 MTP/NextN 头**不在**这几个 GGUF 里（766 个张量中没有 `nextn.*`），
   投机解码不适用。
 - 完整 262144 上下文与其他量化档（IQ2，loader 不接受）未验证；设备图验收仅在
-  GB10 + Q4_K_M 档完成。
+  aarch64 + NVIDIA + Q4_K_M 档完成。
