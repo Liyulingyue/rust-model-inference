@@ -67,10 +67,10 @@ logits = output_weight @ hidden
 
 ## 数值对齐边界
 
-- **精确项**：tokenizer token IDs、特殊 token、mRoPE 位置、QSA/PLE 的整数哈希、
-  greedy token 序列（固定 prompt/量化/后端）。
+- **精确项**：在固定提示、权重和后端下，比较 tokenizer 与 greedy token ID。图像 mRoPE 的
+  布局按参考实现接入，但未逐位置对拍；短路径不执行 QSA indexer。
 - **有损项**：FP8 反量化、Q4/IQ4 量化、RMSNorm、softmax、RoPE、GDN scan、MoE
-  top-k 边界。按 greedy token 与 top-k logits 排序验收，不要求逐位一致。
+  top-k 边界不要求逐位一致；使用中心化分数 RMSE 与 top-5 交集做文本冒烟。
 - 本机实测：英文 `Hello` 10 个（含结束 token）、中文自介 32 个 greedy ID 与
   llama.cpp `230c2d5d6` 一致。中心化 top-10 交集分数 RMSE 1.415 / 1.057；非全词表对齐。
 
@@ -81,7 +81,7 @@ logits = output_weight @ hidden
 | 文本 | UD-Q4_K_S（真实） | F32 激活/KV | CPU | 通过 | 通过 | 32-token greedy 与 llama.cpp 一致；HTTP usage 18/32 |
 | 文本 | F32/F16/BF16/Q8_0/Q4_0/Q4_1/Q4_K/Q5_K/Q6_K | — | — | 转换器合成夹具 | — | 未用真实 FP8 源跑完整转换 |
 | 图像 | UD-Q4_K_S + mmproj-F16 | F32 | CPU | 通过（768×768，576 token） | 通过（256×256） | 两端回答 red/blue；未做图像 logits 对拍 |
-| JEV 文本 | UD-Q4_K_S | F32 | CPU | 通过（A 0.9938） | 通过（A 0.9937559） | 单题；分组未跑 |
+| JEV 文本 | UD-Q4_K_S | F32 | CPU | 通过（A 0.9938） | 通过（A 0.9937559） | 单题一致；分组文本同选 A |
 | QSA 长上下文 | — | — | — | 未实现（>2048 拒绝） | 未实现 | 明确报错 |
 | MTP | — | — | — | 未实现 | 未实现 | 不加载 blk.40 |
 | Vulkan | — | — | — | 未实现 | 未实现 | Auto 回退 CPU；严格 Vulkan 报错 |
@@ -93,4 +93,4 @@ logits = output_weight @ hidden
 3. Vulkan 路径未实现。
 4. 官方 FP8 分片头、张量清单和 tokenizer 已校验，真实 FP8 全量转换和各档整模回归未跑。
 5. 图像数值未与 llama.cpp 对拍。
-6. 分组 JEV 已接代码，未跑真实请求。
+6. 分组文本 JEV 的 CLI、HTTP 已冒烟；分组图像 JEV 未实测。

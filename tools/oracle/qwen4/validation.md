@@ -64,7 +64,8 @@ curl -s -X POST http://127.0.0.1:18080/completion -H 'Content-Type: application/
 - JEV 文本：`--jev --jev-context '今天天气很好，适合出门。' --jev-question '天气如何？'
   --jev-option '好' --jev-option '坏'` → choice A，A=0.9938 / B=0.0062；HTTP `/v1/jev/score`
   同样选 A（0.9937559）；`/v1/jev/image` 选 red and blue（0.9997543）。
-- 分组 JEV：代码已接入，未跑真实请求。
+- 分组文本 JEV：同一“天气”二选一，CLI BlockChoice 与 HTTP `/v1/jev/grouped` 均选 A；
+  HTTP A=0.99996984。分组图像未实测。
 - `--compute auto`：无 Vulkan 构建时回退 CPU；严格 `--compute vulkan` 由
   `HybridSession` 报“不支持完整设备路径”。
 
@@ -89,4 +90,4 @@ decode 4.03 token/s。Rust 预填充较慢；当前 HC 投影仍有逐行工作�
 
 - 本仓库转换器输出的 F32/F16/BF16/Q8_0/Q4_0/Q4_1/Q4_K/Q5_K/Q6_K 真实权重
   （已检查官方 33 片 64,361 条张量声明和 tokenizer，并运行合成输出；未跑完整权重转换）。
-- 分组 JEV、独立 Vulkan 后端、MTP、>2048 token QSA。
+- 分组图像 JEV、独立 Vulkan 后端、MTP、>2048 token QSA。

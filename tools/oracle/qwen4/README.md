@@ -34,16 +34,21 @@ cmake --build /tmp/llama-qwen4/build --target llama-server -j 12
 
 ## 对齐方法
 
-1. tokenizer：llama.cpp `POST /tokenize` vs Rust CLI `[RUST_TOKENS]`。
-2. greedy：llama.cpp `POST /completion`（raw ChatML + `<think>\n\n</think>\n\n`，
-   `temperature=0, top_k=1, min_p=0`）vs Rust CLI `--temp 0`；逐文本比较，
-   相同文本即相同 token 序列（同一 tokenizer）。
-3. logits：llama.cpp `n_probs=10` vs Rust `RUST_QWEN35_DEBUG_LOGITS=1`；
-   top-5 排序一致，logprob 尺度不可直接比（server 的 `n_probs` 不是原始
-   logits），因此以 greedy token 为准。
-4. 有损算子（FP8/Q4、RMSNorm、softmax、RoPE、GDN scan、MoE top-k）不做逐位
-   对齐；只要求 greedy token 与 top-k 排序一致。
+使用同一 GGUF，比较预填充 token ID 和每一步 greedy ID（包含终止 token）。llama.cpp
+请求设置 `return_tokens=true` 与 `post_sampling_probs=false`。双方 top-10 相交 ID 的分数
+先减去各自首选 token 的分数，再计算 RMSE。短提示冒烟门槛：ID 完全一致、中心化分数
+RMSE ≤ 1.6、平均 top-5 交集 ≥ 4。不要求逐位对齐，也不代表全词表 logits 对齐。
+
+```sh
+python3 tools/oracle/qwen4/compare_text.py /path/to/first-shard.gguf
+```
+
+## 官方源权重身份
+
+Hugging Face 修订 `aeea6b313e3ce2b4df043194bcb0aa3a5a25ec9c` 的 33 个 LFS 权重
+共 60,165,780,266 字节；[官方 SHA256 清单](official-fp8.sha256) 用于验证 ModelScope 同名
+模型的传输结果。从官方权重目录运行 `shasum -a 256 -c /path/to/official-fp8.sha256`。
 
 ## 结果
 
-见 [validation.md](validation.md)。
+见 [验证记录](validation.md)、[自审](review.md) 和 [同机性能样本](performance.json)。

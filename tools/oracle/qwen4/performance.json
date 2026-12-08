@@ -1,0 +1,41 @@
+{
+  "status": "single-run smoke, not a steady-state benchmark",
+  "host": {
+    "machine": "Mac15,9",
+    "cpu": "Apple M3 Max",
+    "cores": 16,
+    "memory_gib": 64
+  },
+  "rust_profile": "release-fast",
+  "reference_commit": "230c2d5d65d04fcd95dcc2f8b389a2cdd60b137d",
+  "model": "Unsloth UD-Q4_K_S",
+  "samples": [
+    {
+      "case": "Chinese text (18 prompt IDs, 32 generated IDs)",
+      "backend": "CPU",
+      "rust": {
+        "threads": 16,
+        "prefill_s": 5.572036,
+        "decode_s": 8.368839,
+        "decode_evals": 31
+      },
+      "llamacpp": {
+        "prefill_s": 0.978326,
+        "decode_s": 7.691923,
+        "decode_evals": 31
+      }
+    },
+    {
+      "case": "CLI vision smoke (768x768, 576 image tokens, total 600 prompt rows)",
+      "backend": "CPU",
+      "rust": {
+        "threads": 16,
+        "vision_s": 25.917,
+        "prefill_s": 92.055794,
+        "decode_s": 2.669241,
+        "decode_evals": 10
+      },
+      "note": "No same-template oracle timing for this input"
+    }
+  ]
+}
