@@ -437,12 +437,9 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       可以复用生成模式 prefill 出来的 KV cache，避免重复编码同一段 context。
       当前架构下两者用不同的 session path，需要在 dispatch 入口统一
       KV lifecycle（`KvLifecycle::Shared`）。
-- [ ] **JEV Cardinality 扩展（26 → 255）** — 当前 label 固定 A-Z（最多 26 候选）。
-      TypeSafe Jev 官方支持最高 255 cardinality。**原计划的第 2 步（改成数字 label）已被
-      实测否掉**（2026-12-08），剩下的路只有「分组多趟」。
-
-      **现状不是静默出错**：候选 > 26 时 CLI（`prepare_jev_questions`）与 HTTP
-      （`/v1/jev/*` 的 grouped 路径）都**明确报错** ⇒ 这是一条「能力上限」，不是 bug。
+- [x] **JEV Cardinality 扩展（26 → 255）** — ✅ 已完成（2026-12-08）。当前 label 固定 A-Z
+      （最多 26 候选）。TypeSafe Jev 官方支持最高 255 cardinality。**原计划的第 2 步（改成
+      数字 label）已被实测否掉**，实现走的是「分组多趟」。
 
       **为什么数字 label 不行**：打分器每个候选只读**一个** logit，而那个 logit 是 label
       **第一个 token** 的 logit（`src/app/jev/single.rs` 的 `compute_jev_result`：label 编码
@@ -456,20 +453,30 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       结论：数字 label 只在「每个用到的数字都是单 token、且首 token 两两不同」的 tokenizer
       上能用，而这个条件比 26 个字母**更严** ⇒ 不能用它来扩基数。
 
-      **因此扩展路径改为分组多趟**：
-      1. 候选 ≤ 26 时继续用 A-Z label（现有逻辑不变）；
-      2. 候选 > 26 时**按 26 一组分趟打分**：每一趟就是一个普通的 JEV 问题（候选 ≤ 26、
-         label 还是 A-Z ⇒ prompt 形状、模型行为、logit 读法全都不变），取每趟的优胜者；
-      3. 各趟优胜者再互相打一趟（≤ 26 个优胜者时一趟够用；更多则递归），最终答案取最后
-         一趟的优胜者；
-      4. **概率语义要写清楚**：候选 i 的概率 = 最后一趟里它所属那组的权重 × 它在本趟里的
-         概率；两趟是独立前向 ⇒ 这是近似，不是精确后验。`Score` 模式的加权和同理要说清；
-      5. 代价：候选 N 的一次问题要 `ceil(N/26) + 1` 次前向（≤ 26 时仍是 1 次，不变）；
-      6. 注意：当前 `verify_label_tokens_single` 只校验 A-Z。分组方案不动 label 形态，但
-         **任何** label 形态改动都必须新增「实际使用的 label set 逐个校验 + 首 token 两两
-         不同」的检查 —— 否则就是上面那个静默算错。
+      **实现（分组多趟）**：
+      1. 候选 ≤ 26 时仍是一趟、label 仍是 `A..Z`（**输出逐字节不变**：JSON 的 `labels`
+         仍是 `["A","B",…]`）；
+      2. 候选 > 26 时按 26 一组分趟：每一趟就是一个普通的 JEV 问题（同 context、同
+         question、候选的一段）⇒ prompt 形状、模型行为、logit 读法全都不变；
+      3. 各趟优胜者再互相打一趟（优胜者数 > 26 时递归，候选数每轮都变小 ⇒ 收敛）；
+      4. **概率语义**：候选 i 的概率 = 它那一趟的权重 × 它在本趟里的概率（两趟是独立前向
+         ⇒ **近似**，不是精确后验；最后一趟只看见各趟优胜者）；报告的答案是这个混合分布的
+         argmax，而它**一定是某一趟的优胜者**（组内优胜者的组内概率最大）；
+      5. 代价：候选 N 的一次问题要 `ceil(N/26) + 1` 次前向（≤ 26 个仍是 1 次）；
+      6. 候选 > 26 时输出的 `labels` 是**候选的位置**（`"1"`,`"2"`,…）—— 那是显示用
+         的，不是模型产出的（模型在每趟里回答的仍是字母）；
+      7. 候选上限 **255**（TypeSafe 的 cardinality）。
+      **仍然是 26 上限、且是明确报错**（不是静默出错）的路径：`Score` 模式（结果是对
+      **每个**候选的加权和，两趟形式复现不出来）、grouped 模式（MultiSelect /
+      BlockChoice，label 跨组连续分配，语义与单选不同）、HTTP 的图像 JEV 路径、以及
+      native decision 路径（自己分配 label）。
+      **测试**：`src/app/jev/single.rs` 的 `cardinality_tests` 用一个假 scorer（合成
+      logits + 一个只有字母与数字的合成 tokenizer）覆盖了：显示 label 的切换、混合概率
+      的算术、长候选集确实分趟（26 + 4 + 2 次前向）、短候选集仍是一趟、255 上限。
       **没有 TypeSafe 的 oracle 可抄**：仓库里没有它的实现或 fixture（只有本条提到它支持
-      255），所以上面的方案是按**本仓库的打分器**推出来的，不是照抄上游。
+      255），所以方案是按**本仓库的打分器**推出来的，不是照抄上游。
+      **仍未做**：分组多趟在**真权重**上的行为（贪心输出、概率合理性）没有端到端验过 ——
+      本机只有 Qwen3-0.6B 的 GGUF，而 JEV 的真权重回归要另配模型与 fixture。
 - [ ] **35B 视觉塔未与 oracle 做数值对照** — 1B 的 `pos_embed` 逐位比过，35B 完全没有。
       projector 代码零改动（两个尺寸共用同一 `minicpmv4_7` 实现，仅 `projection_dim`
       1024 → 2048），但 2048 维输出、`attn_post_norm` 全层 checkpoint 都没验证过。
