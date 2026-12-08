@@ -5229,7 +5229,7 @@ shared 提供能力」的分工相反。
 3. 搬迁后跑一遍 Unlimited-SVG 的设备路径数值对照，确认 `ResidentLinear` 的
    `Prepared` 与 `WeightOnly` 两种模式都逐位不变。
 
-### TODO-087: 共享的 `routed_mlp` 硬编码了 64 个专家 / top-6，SVG 的常量没跟它交叉校验
+### TODO-087: 共享的 `routed_mlp` 硬编码了 64 个专家 / top-6，SVG 的常量没跟它交叉校验 — ✅ 已完成（2026-12-08）
 
 **现状**（2026-12-04 review Unlimited-SVG 时查证）：
 `src/models/unlimited_ocr/decoder.rs` 的 `routed_mlp` 被提升为
@@ -5264,6 +5264,39 @@ logits、按 top-6 选专家），而不是报错。
 3. 设备路径的 `usvg_moe_route.comp` 有同样的问题：它按 `USED_EXPERTS = 6` 与
    `EXPERTS = 64` 常量走，CPU 与设备两侧的常量要一起改，否则会一边选 6 个专家、
    另一边按 64 切 logits。
+
+**收案**（2026-12-08，分支 `fix/routed-mlp-topology`）：拓扑现在**只有一处定义**，
+其余三处都从它派生，且互相之间有断言。
+
+**一处定义**：`src/models/unlimited_ocr/decoder.rs` 的
+`N_ROUTED_EXPERTS = 64` 与 `NUM_EXPERTS_PER_TOK = 6`（共享层所在的地方）。
+
+**派生与校验**：
+
+| 位置 | 之前 | 现在 |
+|---|---|---|
+| `routed_mlp` 内部 | 写死 `64` / `take(6)` | 专家数取自 `experts.len()`，top-k 由调用方传入，入口先过 `validate_routed_topology` |
+| OCR 的 config 校验 | JSON 里写死 `"n_routed_experts":64` | 从常量派生（`N_ROUTED_EXPERTS`） |
+| SVG 的 config 校验 | JSON 里写死 `"n_routed_experts":64` | 从常量派生 |
+| SVG decoder 的 `EXPERTS` | `const EXPERTS: usize = 64` | `= N_ROUTED_EXPERTS` |
+| SVG 设备路径的 `USED_EXPERTS` | `const USED_EXPERTS: usize = 6` | `= NUM_EXPERTS_PER_TOK` |
+| `usvg_moe_route.comp` | 自己一份 `EXPERTS = 64u` / `USED = 6u` | 保持不动，由测试与宿主常量逐个对拍 |
+
+**顺带修掉的两处同类耦合**（都是「两边数值相同但没有交叉校验」）：
+
+- `Mlp::load` 之前把 **OCR 的** `HIDDEN` 写死成专家的输入宽度，SVG 复用它时
+  用的其实是 OCR 的隐层宽度（今天两边都是 1280，所以看不出来）。现在 `Mlp::load`
+  显式收 `hidden` 参数，SVG 传自己的 `HIDDEN`；`Mlp::forward` 与 `routed_mlp`
+  的行宽改成从权重本身读（`gate.n_in()`），不再依赖模块常量。
+- `routed_mlp` 的 `scores.chunks_exact(64)` 在行宽不是 64 的整数倍时会**静默丢掉
+  尾巴**，`experts.iter().zip(assignments)` 在专家数不等于 64 时会**静默截断**。
+  现在这两种情况都返回 `Err`（`validate_routed_topology`），并有单测覆盖。
+
+**验证**：新增两条测试——`the_routed_topology_rejects_what_it_cannot_route`
+（专家数为 0、top-k 越界、行宽不成整除、输入行宽不成整除）与
+`the_route_shader_carries_the_same_topology_as_the_host`（读
+`usvg_moe_route.comp` 的源码，逐个对拍 `EXPERTS` / `USED` 与宿主常量）。
+全量套件两个变体（vulkan / 无 vulkan）均绿。
 
 ### TODO-088: `vision_*` 与 `usvg_*` 两套 shader 命名并存，前者其实只服务 Unlimited-SVG/OCR
 

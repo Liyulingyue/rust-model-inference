@@ -7,6 +7,46 @@ use crate::ops::nn::{rms_norm_rows, Linear};
 use crate::{ComputePool, TensorSource};
 use rayon::prelude::*;
 
+/// The routed-expert topology Unlimited-OCR and Unlimited-SVG share. Both
+/// configs pin the same numbers (`n_routed_experts`, `num_experts_per_tok`)
+/// and the device path's shader carries a copy of its own, so this is the
+/// one place the numbers live: the config check reads them from here, and
+/// the shader's copy is cross-checked against them in a test.
+pub(in crate::models) const N_ROUTED_EXPERTS: usize = 64;
+pub(in crate::models) const NUM_EXPERTS_PER_TOK: usize = 6;
+
+/// Check the routed topology before any routing happens: the expert count
+/// comes from the weights, the top-k from the caller, and a score row that
+/// does not split into whole experts is an error rather than a silently
+/// dropped tail.
+fn validate_routed_topology(
+    n_experts: usize,
+    hidden: usize,
+    scores_len: usize,
+    input_len: usize,
+    top_k: usize,
+) -> Result<(), String> {
+    if n_experts == 0 {
+        return Err("routed MLP has no experts".into());
+    }
+    if top_k == 0 || top_k > n_experts {
+        return Err(format!(
+            "routed MLP top-k {top_k} does not fit {n_experts} experts"
+        ));
+    }
+    if scores_len % n_experts != 0 {
+        return Err(format!(
+            "routed MLP scores: {scores_len} values do not split into rows of {n_experts} experts"
+        ));
+    }
+    if hidden == 0 || input_len % hidden != 0 {
+        return Err(format!(
+            "routed MLP input: {input_len} values do not split into rows of {hidden}"
+        ));
+    }
+    Ok(())
+}
+
 pub(in crate::models) struct Mlp<'a> {
     gate: Linear<'a>,
     up: Linear<'a>,
@@ -16,12 +56,13 @@ impl<'a> Mlp<'a> {
     pub(in crate::models) fn load(
         s: &'a dyn TensorSource,
         p: &str,
+        hidden: usize,
         width: usize,
     ) -> Result<Self, String> {
         Ok(Self {
-            gate: linear(s, &format!("{p}.gate_proj"), HIDDEN, width, false)?,
-            up: linear(s, &format!("{p}.up_proj"), HIDDEN, width, false)?,
-            down: linear(s, &format!("{p}.down_proj"), width, HIDDEN, false)?,
+            gate: linear(s, &format!("{p}.gate_proj"), hidden, width, false)?,
+            up: linear(s, &format!("{p}.up_proj"), hidden, width, false)?,
+            down: linear(s, &format!("{p}.down_proj"), width, hidden, false)?,
         })
     }
 
@@ -43,7 +84,10 @@ impl<'a> Mlp<'a> {
         pool: &ComputePool,
         x: &[f32],
     ) -> Result<Vec<f32>, String> {
-        let rows = x.len() / HIDDEN;
+        // The weights carry the hidden width: the shared layer serves two
+        // models, and the second one has its own hidden size.
+        let hidden = self.gate.n_in();
+        let rows = x.len() / hidden;
         let gate = self.gate.forward_verified(pool, x, rows)?;
         let mut up = self.up.forward_verified(pool, x, rows)?;
         crate::ops::silu_mul_inplace(&gate, &mut up);
@@ -91,8 +135,8 @@ impl<'a> Decoder<'a> {
             let m = format!("{p}.mlp");
             let mut experts = Vec::new();
             if i > 0 {
-                for j in 0..64 {
-                    experts.push(Mlp::load(s, &format!("{m}.experts.{j}"), 896)?);
+                for j in 0..N_ROUTED_EXPERTS {
+                    experts.push(Mlp::load(s, &format!("{m}.experts.{j}"), HIDDEN, 896)?);
                 }
             }
             layers.push(Layer {
@@ -108,18 +152,24 @@ impl<'a> Decoder<'a> {
                 norm: vector(s, &format!("{p}.input_layernorm.weight"), HIDDEN)?,
                 post: vector(s, &format!("{p}.post_attention_layernorm.weight"), HIDDEN)?,
                 dense: if i == 0 {
-                    Some(Mlp::load(s, &m, 6848)?)
+                    Some(Mlp::load(s, &m, HIDDEN, 6848)?)
                 } else {
                     None
                 },
                 gate: if i > 0 {
-                    Some(linear(s, &format!("{m}.gate"), HIDDEN, 64, false)?)
+                    Some(linear(
+                        s,
+                        &format!("{m}.gate"),
+                        HIDDEN,
+                        N_ROUTED_EXPERTS,
+                        false,
+                    )?)
                 } else {
                     None
                 },
                 experts,
                 shared: if i > 0 {
-                    Some(Mlp::load(s, &format!("{m}.shared_experts"), 1792)?)
+                    Some(Mlp::load(s, &format!("{m}.shared_experts"), HIDDEN, 1792)?)
                 } else {
                     None
                 },
@@ -384,31 +434,50 @@ fn moe(
         .as_ref()
         .unwrap()
         .forward_verified(pool, x, rows)?;
-    trace("uocr.moe_gate", Some(layer_index), &[rows, 64], &scores);
+    trace(
+        "uocr.moe_gate",
+        Some(layer_index),
+        &[rows, N_ROUTED_EXPERTS],
+        &scores,
+    );
     routed_mlp(
         pool,
         x,
         &scores,
         &layer.experts,
         layer.shared.as_ref().unwrap(),
+        NUM_EXPERTS_PER_TOK,
     )
 }
 
 // The DeepSeek-OCR trunk uses unnormalized top-six softmax weights and a shared SwiGLU.
+///
+/// The expert count and the hidden width come from the weights themselves
+/// and the top-k from the caller, so a model with a different topology
+/// cannot be routed with another model's constants. A score row that does
+/// not split into whole experts is an error rather than a silently dropped
+/// tail.
 pub(in crate::models) fn routed_mlp(
     pool: &ComputePool,
     x: &[f32],
     scores: &[f32],
     experts: &[Mlp<'_>],
     shared: &Mlp<'_>,
+    top_k: usize,
 ) -> Result<Vec<f32>, String> {
-    let mut assignments: Vec<Vec<(usize, f32)>> = (0..64).map(|_| Vec::new()).collect();
-    for (row, logits) in scores.chunks_exact(64).enumerate() {
+    let n_experts = experts.len();
+    let hidden = experts
+        .first()
+        .map(|expert| expert.gate.n_in())
+        .unwrap_or(0);
+    validate_routed_topology(n_experts, hidden, scores.len(), x.len(), top_k)?;
+    let mut assignments: Vec<Vec<(usize, f32)>> = (0..n_experts).map(|_| Vec::new()).collect();
+    for (row, logits) in scores.chunks_exact(n_experts).enumerate() {
         let mut prob = logits.to_vec();
         crate::ops::softmax_inplace(&mut prob);
-        let mut ranked: Vec<_> = (0..64).collect();
+        let mut ranked: Vec<_> = (0..n_experts).collect();
         ranked.sort_by(|&a, &b| prob[b].total_cmp(&prob[a]).then(a.cmp(&b)));
-        for expert in ranked.into_iter().take(6) {
+        for expert in ranked.into_iter().take(top_k) {
             assignments[expert].push((row, prob[expert]));
         }
     }
@@ -417,14 +486,14 @@ pub(in crate::models) fn routed_mlp(
         if selected.is_empty() {
             continue;
         }
-        let mut input = Vec::with_capacity(selected.len() * HIDDEN);
+        let mut input = Vec::with_capacity(selected.len() * hidden);
         for &(row, _) in &selected {
-            input.extend_from_slice(&x[row * HIDDEN..(row + 1) * HIDDEN]);
+            input.extend_from_slice(&x[row * hidden..(row + 1) * hidden]);
         }
         let values = expert.forward(pool, &input)?;
-        for ((row, weight), value) in selected.into_iter().zip(values.chunks_exact(HIDDEN)) {
-            for d in 0..HIDDEN {
-                routed[row * HIDDEN + d] += weight * value[d];
+        for ((row, weight), value) in selected.into_iter().zip(values.chunks_exact(hidden)) {
+            for d in 0..hidden {
+                routed[row * hidden + d] += weight * value[d];
             }
         }
     }
@@ -458,6 +527,23 @@ fn page_guard(logits: &mut [f32], generated: &[u32], pages: usize, max_page_toke
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_routed_topology_rejects_what_it_cannot_route() {
+        // The shape both models use today.
+        assert!(validate_routed_topology(64, 1280, 64 * 2, 1280 * 2, 6).is_ok());
+        // No experts at all.
+        assert!(validate_routed_topology(0, 1280, 64, 1280, 6).is_err());
+        // A top-k that does not fit the expert list.
+        assert!(validate_routed_topology(64, 1280, 64, 1280, 0).is_err());
+        assert!(validate_routed_topology(4, 1280, 4, 1280, 5).is_err());
+        // A score row that is not a whole number of experts: the tail used
+        // to be dropped silently, which routes the wrong experts.
+        assert!(validate_routed_topology(64, 1280, 64 * 2 + 1, 1280 * 2, 6).is_err());
+        assert!(validate_routed_topology(64, 1280, 32, 1280 * 2, 6).is_err());
+        // An input that is not a whole number of rows.
+        assert!(validate_routed_topology(64, 1280, 64 * 2, 1280 * 2 + 1, 6).is_err());
+    }
+
     #[test]
     fn page_guard_prevents_early_eos_and_caps_unfinished_pages() {
         let mut logits = vec![1.0; VOCAB];

@@ -1,7 +1,9 @@
 use super::{trace, EOS, HIDDEN, VOCAB};
 use crate::compute::linear::LinearExecutor;
 use crate::compute::ComputePolicy;
-use crate::models::unlimited_ocr::decoder::{routed_mlp, Mlp};
+use crate::models::unlimited_ocr::decoder::{
+    routed_mlp, Mlp, NUM_EXPERTS_PER_TOK, N_ROUTED_EXPERTS,
+};
 use crate::models::unlimited_ocr::{linear, vector};
 use crate::ops::nn::{attention_on_cpu, rms_norm_rows, AttentionSpec, Linear};
 use crate::{ops, ComputePool, TensorSource};
@@ -16,7 +18,7 @@ const HEAD_DIM: usize = 128;
 const HEADS: usize = HIDDEN / HEAD_DIM;
 const EPS: f32 = 1e-6;
 const ROPE_BASE: f32 = 10_000.0;
-const EXPERTS: usize = 64;
+const EXPERTS: usize = N_ROUTED_EXPERTS;
 const DENSE_WIDTH: usize = 6848;
 const EXPERT_WIDTH: usize = 896;
 const SHARED_WIDTH: usize = 1792;
@@ -55,8 +57,9 @@ pub(super) struct Decoder<'a> {
 
 impl<'a> Decoder<'a> {
     pub fn load(source: &'a dyn TensorSource) -> Result<Self, String> {
-        let mlp =
-            |name: &str, width| Mlp::load(source, name, width).and_then(Mlp::with_weight_only);
+        let mlp = |name: &str, width| {
+            Mlp::load(source, name, HIDDEN, width).and_then(Mlp::with_weight_only)
+        };
         let mut layers = Vec::with_capacity(12);
         for index in 0..12 {
             let p = format!("model.layers.{index}");
@@ -197,7 +200,7 @@ impl<'a> Decoder<'a> {
                             &[EXPERTS],
                             &scores[(rows - 1) * EXPERTS..],
                         );
-                        routed_mlp(pool, &input, &scores, experts, shared)?
+                        routed_mlp(pool, &input, &scores, experts, shared, NUM_EXPERTS_PER_TOK)?
                     }
                 }
             };
