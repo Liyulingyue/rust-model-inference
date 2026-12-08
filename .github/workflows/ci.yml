@@ -243,6 +243,47 @@ jobs:
           # are bit-comparison tests against the scalar reference and against
           # the per-token loop, so they run the same way on the emulator.
           RMI_REQUIRE_DOTPROD=1 qemu-aarch64 -L /usr/aarch64-linux-gnu -cpu max "$test_bin" ops::kernel::f32::neon --test-threads=1
+          # The F32 x Q8_0 NEON kernel has its own module, and it was the one
+          # F32 kernel the emulator job never ran: the `f32::neon` filter
+          # above does not match `f32::neon_q8`.
+          RMI_REQUIRE_DOTPROD=1 qemu-aarch64 -L /usr/aarch64-linux-gnu -cpu max "$test_bin" ops::kernel::f32::neon_q8 --test-threads=1
+          # The ggml-parity F32 reductions (four accumulators plus a pairwise
+          # tree) are a different arithmetic contract from the default F32
+          # path, and only the aarch64 build has the NEON variant of them.
+          RMI_REQUIRE_DOTPROD=1 qemu-aarch64 -L /usr/aarch64-linux-gnu -cpu max "$test_bin" ops::matmul::neon_tests::neon_dot_f32_matches_ggml_four_accumulator_reduction --test-threads=1
+          RMI_REQUIRE_DOTPROD=1 qemu-aarch64 -L /usr/aarch64-linux-gnu -cpu max "$test_bin" ops::matmul::neon_tests::neon_f16_attention_dot --test-threads=1
+
+  bigendian:
+    name: big-endian compile gate
+    # The F32 kernel's byte-order defense is split into a `little` and a
+    # `big` branch, so the `big` branch is dead code on every little-endian
+    # runner and never reaches the compiler. This job cross-compiles the
+    # crate for s390x so a mistake in that branch fails the build instead of
+    # waiting for a big-endian host that nobody has.
+    #
+    # `ring` (through reqwest's rustls) compiles C for the target, so the
+    # s390x cross compiler has to be in place before the check, and the
+    # repository's `-C target-cpu=native` has to be overridden: "native"
+    # describes the runner, not the target.
+    #
+    # The gate is soft for now: no big-endian host has built this crate, so
+    # the first run decides whether the dependency chain also builds for
+    # s390x. It turns into a hard gate once that run is green.
+    continue-on-error: true
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install the s390x cross toolchain
+        run: |
+          sudo apt-get update && sudo apt-get install -y gcc-s390x-linux-gnu
+      - name: Compile the big-endian path
+        run: |
+          rustup target add s390x-unknown-linux-gnu
+          RUSTFLAGS="-C target-cpu=generic" \
+          CC_s390x_unknown_linux_gnu=s390x-linux-gnu-gcc \
+          CARGO_TARGET_S390X_UNKNOWN_LINUX_GNU_LINKER=s390x-linux-gnu-gcc \
+            cargo check --locked --target s390x-unknown-linux-gnu --lib
 
   vulkan:
     name: Vulkan compile and shaders

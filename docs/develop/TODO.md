@@ -540,9 +540,14 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       复现时抓到严格 Vulkan 路径偶发返回错误投影（8 次坏 2 次，第一个坏在 umT5 文本塔），
       已按 [TODO-044](#todo-044) 的既有办法修好（设备结果核对 + 重试 + CPU 兜底），
       24 次连续严格 Vulkan 全部通过；代价是严格 Vulkan 墙钟 +65%。
-      **未覆盖**：F16、F32、Q4_0、Q4_1、Q4_K、Q5_K、Q6_K 七种 DiT 存储，1280 × 704 默认画布，
-      Auto 后端，以及长交互会话。
-      选项：① 用参考脚本已有的 `--gguf` 路径逐档补七种存储的独立解码对照（每档约 2 分钟）；
+      **2026-12-08 补齐七种存储与 Auto 后端**（同一台主机、同一个 64 × 32 夹具）：F16 / F32 /
+      Q4_0 / Q4_1 / Q4_K / Q5_K / Q6_K 各 **86/86 通过**（float 档最差 relative RMSE 9.83e-05，
+      packed 档最差 1.99e-04）；BF16 的 `--compute auto`（设备路径）**86/86 通过**，最差 9.77e-05。
+      数值与口径见 `tools/oracle/abot_world_iris/validation.md` 的「The remaining DiT storages
+      and the Auto backend」一节。
+      **仍未覆盖**：1280 × 704 默认画布（只评估耗时与显存，没有跑官方参考的数值对照 —— 参考侧
+      在本机 CPU 上跑这个画布要一小时以上），以及长交互会话。
+      选项：① 用参考脚本已有的 `--gguf` 路径逐档补七种存储的独立解码对照（每档约 2 分钟，**已完成**）；
       ② 单独评估默认画布的显存与耗时；③ 记录长会话下的 KV 缓存增长。
 
 - [ ] **复用 Unlimited-SVG 服务的视觉位置表** — 启动时的 `Model::load` 会完整校验
@@ -1014,12 +1019,21 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       另外 `QuantizedTensor` 直接作为 `Kernel` 用时，`clone_to_kernel` 对 `F32` 仍会
       clone 整个 `Vec<f32>`（少见路径；`QTensorOwned` 的每-forward clone 已在
       2026-12-06 用 `from_f32_slice` 修掉）。
-- [ ] **F32 bytes-only 路径的 aarch64 / BE 验证** — 本机没有 aarch64 target / 交叉
-      gcc，NEON 的 `matmul_f32_vs_f32_neon` / `matmul_f32_vs_q8_neon` /
+- [ ] **F32 bytes-only 路径的 aarch64 / BE 验证** — 原先那台 x86 主机没有 aarch64
+      target / 交叉 gcc，NEON 的 `matmul_f32_vs_f32_neon` / `matmul_f32_vs_q8_neon` /
       `matmul_f32_vs_f32_ggml` 只做了代码审查，没有本地交叉编译；BE 也没有实跑。
-      任务：依赖 CI 的 aarch64 作业（`cargo check --target aarch64-unknown-linux-gnu`
-      和 QEMU 测试）确认 NEON 分支；BE 至少加一次 `cargo check --target` 的编译门禁，
-      并在文档里写明 `f32_slice` 在 BE 上会解码一次。
+      **2026-12-08 在 aarch64 + NVIDIA 主机上原生验证**：这三个 kernel 现在由
+      `cargo test --locked --lib ops::kernel::f32`（19 passed）与
+      `cargo test --locked --lib ops::matmul::`（48 passed，含 ggml 四累加器归约的
+      逐位对照）覆盖，跑的是本机真 NEON（含 dotprod），不是 QEMU 模拟。
+      **CI 缺口已补**：aarch64 作业的 QEMU 列表原来只有 `ops::kernel::f32::neon`，
+      而过滤器不匹配 `f32::neon_q8` —— `matmul_f32_vs_q8_neon` 从来没在 aarch64 上跑过；
+      现在加上 `ops::kernel::f32::neon_q8` 与 ggml 归约的两条对照。
+      **BE 仍无实跑**：本机没有 BE target 且网络不通，`cargo check --target
+      s390x-unknown-linux-gnu` 无法本地执行；已加一个 **soft** 的 BE 编译门禁作业
+      （CI 的 `bigendian`，`continue-on-error: true`），第一次跑通后再改成硬门禁。
+      `f32_slice` 在 BE 上解码一次的说明已经在 `src/ops/kernel/f32/mod.rs` 的
+      `f32_slice` 文档注释里（BE 分支走 `decoded` 的一次性解码，matmul 路径不调用它）。
 
 ---
 

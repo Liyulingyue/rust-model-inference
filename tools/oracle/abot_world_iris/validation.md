@@ -420,6 +420,36 @@ Not covered by this reproduction: the F16, F32, Q4_0, Q4_1, Q4_K, Q5_K and
 Q6_K DiT storages, the 1280 × 704 default canvas, and a long interactive
 session. The Auto backend was not exercised.
 
+### The remaining DiT storages and the Auto backend (2026-12-08)
+
+The same host and the same fixture closed the storage matrix and the backend
+gap. Every storage was exported from the released weights with the shared
+converter, read back by the official reference through its own GGUF reader
+(`--gguf`, so the reference decodes the packed weights independently), and run
+through the Rust CLI on the CPU with the same shared noise.
+
+| DiT storage | Gate | Checks | Max relative RMSE | Max RGB relative RMSE |
+| --- | --- | ---: | ---: | ---: |
+| F16 | float | 86/86 | 6.28e-05 (`iris.dit.layer.14`) | 3.89e-05 |
+| F32 | float | 86/86 | 9.83e-05 (`iris.dit.layer.29`) | 6.18e-05 |
+| Q4_0 | packed | 86/86 | 1.34e-04 (`iris.rgb`) | 1.34e-04 |
+| Q4_1 | packed | 86/86 | 1.58e-04 (`iris.rgb`) | 1.58e-04 |
+| Q4_K | packed | 86/86 | 1.66e-04 (`iris.rgb`) | 1.66e-04 |
+| Q5_K | packed | 86/86 | 1.57e-04 (`iris.dit.layer.29`) | 7.38e-05 |
+| Q6_K | packed | 86/86 | 1.99e-04 (`iris.dit.layer.14`) | 1.66e-04 |
+| BF16, Auto backend | float | 86/86 | 9.77e-05 (`iris.dit.layer.29`) | 6.46e-05 |
+
+The Auto row is the BF16 model with `--compute auto`: the device path ran on
+the NVIDIA GPU and produced a 25-frame MP4 whose checkpoints match the same
+official reference as the CPU run. The packed storages stay inside the packed
+gate (relative RMSE 0.030, cosine 0.998) and the float storages inside the
+float gate (0.010 / 0.999), with the same order of magnitude as the BF16 and
+Q8_0 rows recorded above.
+
+The F16 storage uses the F32-activation binding, and the reference reads the
+same F16 weights with F32 computation, so the row compares the stored weights
+rather than the storage of the activations.
+
 ### The input images have to be sampled the way Pillow samples them
 
 The released pipeline preprocesses the character references and the first frame
