@@ -79,7 +79,9 @@ logits = output_weight @ hidden
 | 能力/组件 | 权重格式 | 计算/KV | 后端 | CLI | HTTP | 证据 |
 | --- | --- | --- | --- | --- | --- | --- |
 | 文本 | UD-Q4_K_S（真实） | F32 激活/KV | CPU | 通过 | 通过 | 32-token greedy 与 llama.cpp 一致；HTTP usage 18/32 |
-| 文本 | F32/F16/BF16/Q8_0/Q4_0/Q4_1/Q4_K/Q5_K/Q6_K | — | — | 转换器合成夹具 | — | 未用真实 FP8 源跑完整转换 |
+| 文本 | 官方 FP8 → Q8_0（真实） | F32 激活/KV | CPU | 通过冒烟 | 通过冒烟 | 与 llama.cpp 无 repack 的前两步一致，第 3 步分岔；未通过对齐门槛 |
+| 图像 | 官方 FP8 → Q8_0 + F16 mmproj（真实） | F32 | CPU | 未运行 | 通过冒烟 | 256×256 测试图答 red/blue；未对拍 logits |
+| 文本 | F32/F16/BF16/Q4_0/Q4_1/Q4_K/Q5_K/Q6_K | — | — | 转换器合成夹具 | — | 未验证真实整模 |
 | 图像 | UD-Q4_K_S + mmproj-F16 | F32 | CPU | 通过（768×768，576 token） | 通过（256×256） | 两端回答 red/blue；未做图像 logits 对拍 |
 | JEV 文本 | UD-Q4_K_S | F32 | CPU | 通过（A 0.9938） | 通过（A 0.9937559） | 单题一致；分组文本同选 A |
 | QSA 长上下文 | — | — | — | 未实现（>2048 拒绝） | 未实现 | 明确报错 |
@@ -91,6 +93,6 @@ logits = output_weight @ hidden
 1. QSA 长上下文（分块 pool/top-k）未实现，当前只支持 ≤2048 token。
 2. MTP 块未加载/未接投机解码。
 3. Vulkan 路径未实现。
-4. 官方 FP8 分片头、张量清单和 tokenizer 已校验，真实 FP8 全量转换和各档整模回归未跑。
+4. 官方 FP8 → Q8_0 已完整导出并跑通推理，但真实 Q8_0 的 greedy 和分数对齐未过；其他转换档位未跑真实整模。
 5. 图像数值未与 llama.cpp 对拍。
 6. 分组文本 JEV 的 CLI、HTTP 已冒烟；分组图像 JEV 未实测。

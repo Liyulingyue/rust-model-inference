@@ -14,6 +14,11 @@ models/Qwen4-35B-A3B-GGUF/mmproj-F16.gguf                                       
 
 SHA256 见 [sha256.txt](sha256.txt)。
 
+另外，官方 FP8 来源的 33 个分片（60,165,780,266 B）下载至 `models/Qwen4-35B-A3B-FP8/`，
+逐片与 Hugging Face `aeea6b313e3ce2b4df043194bcb0aa3a5a25ec9c` 的 [LFS SHA256](official-fp8.sha256) 匹配。
+根 config、索引、预处理、基础 tokenizer 配置、以及 `tokenizer-compat/tokenizer.json` 与官方文件一致；
+`tokenizer-compat` 下的配置与模板仅 CRLF/LF 不同。
+
 ## Tokenizer
 
 Prompt 文本（含 ChatML 与空 thinking 块）：
@@ -86,8 +91,20 @@ curl -s -X POST http://127.0.0.1:18080/completion -H 'Content-Type: application/
 decode 4.03 token/s。Rust 预填充较慢；当前 HC 投影仍有逐行工作，但这些总计时没有分解
 各算子耗时，不能把差距全部归因到 HC。不是稳态性能基准。
 
+## 官方 FP8 → Q8_0 独立复验
+
+- 完整源通过固定修订逐片 SHA256 检验。转换器输出 Q8_0 主模型 **59,979,779,872 B / 912 张量**，
+  配套 F16 mmproj **899,282,848 B / 334 张量**。两份文件均完成 CPU 推理：中文自介 CLI 与 HTTP
+  的 16-token 输出相同；HTTP 256×256 测试图回答 red and blue。
+- 同一 Q8_0 GGUF、同一 ChatML 18 个输入 ID、greedy、两端 F32 KV。llama.cpp 默认 CPU repack
+  首步选 40，Rust 选 760；关闭 llama.cpp repack 后前两步一致，第 3 步分岔（Rust 4439，
+  llama.cpp 369）。该步两候选的分差分别约 0.0030 和 0.0373（各自首选高于第二名），
+  后续输出不能再直接比较。
+- 仅在共同前缀下量化数值差异：无 repack 时 3 步共 20 个 top-10 相交分数；中心化 RMSE **1.001**，
+  最大绝对误差 **1.934**，平均 top-5 交集 **2.67 / 5**。因此 Q8_0 **未通过**本文的 greedy/top-5
+  对齐门槛；它的真实转换和推理冒烟通过，但不能与 UD-Q4_K_S 的对齐结果混用。
+
 ## 未验证
 
-- 本仓库转换器输出的 F32/F16/BF16/Q8_0/Q4_0/Q4_1/Q4_K/Q5_K/Q6_K 真实权重
-  （已检查官方 33 片 64,361 条张量声明和 tokenizer，并运行合成输出；未跑完整权重转换）。
+- 本仓库转换器输出的 F32/F16/BF16/Q4_0/Q4_1/Q4_K/Q5_K/Q6_K 真实主模型推理（只有合成夹具）。
 - 分组图像 JEV、独立 Vulkan 后端、MTP、>2048 token QSA。

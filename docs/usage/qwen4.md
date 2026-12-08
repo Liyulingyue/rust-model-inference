@@ -42,7 +42,7 @@ split GGUF 直接传第一个分片（`*-00001-of-000NN.gguf`），加载器会�
 
 | 项 | 状态 |
 | --- | --- |
-| 权重格式 | 真实权重验证：unsloth `UD-Q4_K_S`（含 IQ4_NL/IQ4_XS/BF16/Q6_K 混合）；转换器实现 F32/F16/BF16/Q8_0/Q4_0/Q4_1/Q4_K/Q5_K/Q6_K，官方 FP8 全量转换未验证 |
+| 权重格式 | 真实权重验证：unsloth `UD-Q4_K_S`（含 IQ4_NL/IQ4_XS/BF16/Q6_K 混合）；转换器实现 F32/F16/BF16/Q8_0/Q4_0/Q4_1/Q4_K/Q5_K/Q6_K，官方 FP8 → Q8_0 + F16 mmproj 已完整转换并跑 CPU 推理 |
 | 计算 | CPU（F32 激活/KV；MoE 默认参考算术，SIMD 需 `RMI_QWEN35_MOE_SIMD=1`） |
 | 入口 | CLI 文本 / 图像、HTTP `/v1/chat/completions`、JEV 单题与分组 |
 | QSA 上下文 | ≤ `indexer.top_k`（2048）token 时退化为精确 dense causal；更长的上下文当前**明确报错**，未实现分块/长上下文 QSA |
@@ -55,8 +55,8 @@ split GGUF 直接传第一个分片（`*-00001-of-000NN.gguf`），加载器会�
 - 仅 CPU。GPU 路径未实现，不能把 Auto 回退当作 GPU 支持。
 - QSA 长上下文（>2048 token）未实现；超过预算直接拒绝，不会静默 densify。
 - MTP 投机解码未接；`--mtp-draft` 会被拒绝。
-- 真实权重只验证了 unsloth UD-Q4_K_S；FP8 源（约 60 GB）和本仓库转换器输出的
-  Q8_0/BF16 等档位未在真实权重上跑。
+- 真实权重运行覆盖 Unsloth UD-Q4_K_S 和本仓库从官方 FP8 转换的 Q8_0；
+  Q8_0 冒烟通过，但未与 llama.cpp 达到 greedy 对齐要求；其他导出档位（含 BF16）尚未用真实权重跑。
 - 图像路径已跑通（768×768、576 vision token、红蓝两色回答正确），但未与
   llama.cpp 做图像 logits 数值对拍。
 - PLE 表为约 1.6 亿行 × 128，Q4_K_S 里是 IQ4_NL；按需读取行，不整体展开。

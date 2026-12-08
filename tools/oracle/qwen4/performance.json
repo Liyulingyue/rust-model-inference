@@ -36,6 +36,23 @@
         "decode_evals": 10
       },
       "note": "No same-template oracle timing for this input"
+    },
+    {
+      "case": "Official FP8-derived Q8_0, Chinese text (18 prompt IDs, 16 generated IDs)",
+      "backend": "CPU",
+      "rust": {
+        "threads": 16,
+        "prefill_s": 9.670533,
+        "decode_s": 6.662887,
+        "decode_evals": 15
+      },
+      "llamacpp_no_repack": {
+        "threads": 16,
+        "prefill_s": 3.658744,
+        "decode_s": 13.346588,
+        "decode_evals": 15
+      },
+      "note": "Greedy generation diverges at step 3, so this is only a smoke timing sample."
     }
   ]
 }

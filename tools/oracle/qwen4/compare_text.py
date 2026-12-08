@@ -44,15 +44,23 @@ def compare(args, label, text, limit):
     reference_tokens = ref["tokens"]
     exact = ids == rust_ids and rust_tokens == reference_tokens
     errors, overlap = [], []
-    for rust_row, ref_row in zip(rust_top, ref["completion_probabilities"]):
+    # After a token mismatch the two runners are conditioned on different
+    # prefixes, so no subsequent score comparison is meaningful.
+    for index, (rust_row, ref_row) in enumerate(zip(rust_top, ref["completion_probabilities"])):
+        if ids != rust_ids or index >= len(reference_tokens):
+            break
         ref_scores = [(x["id"], x["logprob"]) for x in ref_row["top_logprobs"]]
         centered = {k: v - ref_scores[0][1] for k, v in ref_scores}
         errors.extend(v - rust_row[0][1] - centered[k] for k, v in rust_row if k in centered)
         overlap.append(len({k for k, _ in rust_row[:5]} & {k for k, _ in ref_scores[:5]}))
+        if rust_tokens[index] != reference_tokens[index]:
+            break
+    if not errors or not overlap:
+        raise RuntimeError(f"{label}: no comparable logits (prompt IDs or trace differ)")
     metrics = {
         "case": label, "prompt_ids": ids, "rust_token_ids": rust_tokens,
         "reference_token_ids": reference_tokens, "exact": exact,
-        "shared_top10_pairs": len(errors),
+        "compared_steps": len(overlap), "shared_top10_pairs": len(errors),
         "centered_score_rmse": math.sqrt(sum(x * x for x in errors) / len(errors)),
         "centered_score_max_abs": max(map(abs, errors)),
         "mean_shared_top5": sum(overlap) / len(overlap), "min_shared_top5": min(overlap),

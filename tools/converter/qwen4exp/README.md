@@ -64,7 +64,8 @@ mmproj 导出与 metadata/张量名/形状契约。
 
 ## 限制
 
-- 完整 FP8 源约 60 GB，输出另需数十 GB。已验证官方 33 个分片的 64,361 个张量声明、
-  tokenizer 与合成 FP8 负载；全量权重转换尚未验证。真实推理用的是第三方 Unsloth UD-Q4_K_S。
+- 实测官方 FP8 源 33 个分片（60.17 GB，逐片 SHA256 已核对）完整转换为 **Q8_0 主模型 + F16 mmproj**。
+  Q8_0 主模型 59.98 GB、912 张量，F16 mmproj 0.90 GB、334 张量。其他导出格式仅有合成测试。
+  权重身份和运行结果见 [Oracle 记录](../../oracle/qwen4/validation.md)。
 - PLE 表按 shard 流式读取，但最终 GGUF 仍是单文件；分片 GGUF 由 llama.cpp 的
   `--split` 逻辑处理，本转换器当前输出单文件。
