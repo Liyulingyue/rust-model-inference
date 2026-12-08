@@ -1,3 +1,12 @@
+# 模型清单
+
+「参考实现」列写的是**该模型声明的参考** —— 权威顺序是**官方实现 > pinned llama.cpp >
+仓库自写参考**（口径与理由见 [`develop/GGML_PARITY_BOUNDARY.md`](develop/GGML_PARITY_BOUNDARY.md)
+的「参考实现的权威顺序」）。它**不是**「与它逐位相同」的承诺：逐位结论的范围以
+[`develop/REFERENCE_IMPLEMENTATIONS.md`](develop/REFERENCE_IMPLEMENTATIONS.md) 与各模型的
+验证文档为准（例如 Qwen3 声明的参考是官方 PyTorch，三方 token 级对照见
+[`../tools/oracle/qwen3/validation.md`](../tools/oracle/qwen3/validation.md)）。
+
 | 模型 | 版本 | 任务类型 | 参考实现 | 原始权重 | 推理权重 | 备注 |
 |---|---|---|---|---|---|---|
 | Kandinsky ImageSR 2.0 | `kandinsky-imagesr` | ×1 图像恢复、×2/×4 超分，CLI/HTTP | Kandinsky ImageSR 1.1.1 @ `2f1c5b22` | https://modelscope.cn/models/kandinskylab/Kandinsky-ImageSR-2.0 | BF16 Diffusers，官方 Q8_0 GGUF，配套 FLUX.1 VAE；另有 F32/F16/BF16/Q8_0/Q4_0/Q4_1/Q4_K/Q5_K/Q6_K 导出器 | `Experimental`。macOS 真实权重的 99 组 CLI/HTTP 成图均达到 PSNR 门槛，3 组 ×1 CPU 和 33 组 ×4 的中间量超出容差。见[验证矩阵](../tools/oracle/kandinsky-imagesr/validation.md)和[用法](usage/kandinsky-imagesr.md)。 |

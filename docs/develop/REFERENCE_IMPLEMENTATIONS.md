@@ -8,6 +8,11 @@
 > 只在「无法绕开的精度问题 / 行为对齐问题 / 行为对齐测试 / 精确数值测试」四种情况下引入。
 > 已有 `_ggml` 函数的清单、存在理由与收口方向见
 > [`GGML_PARITY_BOUNDARY.md`](GGML_PARITY_BOUNDARY.md)。
+>
+> **权威顺序**：官方实现 > pinned llama.cpp > 仓库自写参考，口径与理由见
+> [`GGML_PARITY_BOUNDARY.md`](GGML_PARITY_BOUNDARY.md) 的「参考实现的权威顺序」。
+> 本文件是**清单**（谁被 pin 了、在哪、能不能跑），**口径**在那份文档里：一张
+> `Pinned Oracle` 的牌子说明「有这个可执行的对拍」，不说明「与它逐位相同」。
 
 ## 状态分级
 
