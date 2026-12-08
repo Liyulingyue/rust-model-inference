@@ -93,6 +93,125 @@ fn tiny_qwen4_session_model() -> Qwen35Model<'static> {
     model
 }
 
+#[cfg(feature = "vulkan")]
+#[test]
+#[ignore = "requires a real Vulkan compute device"]
+fn qwen4_hc_session_keeps_all_cpu_hidden_rows_and_falls_back_after_fence_failure() {
+    use crate::models::qwen4::device::VulkanOutput;
+    let context = ComputePolicy::Auto
+        .context()
+        .unwrap()
+        .expect("hardware Vulkan device");
+    let new_model = || {
+        let mut model = tiny_qwen4_session_model();
+        model.qwen4.as_mut().unwrap().hc_head_norm =
+            vec![0.51, 0.72, 0.83, 0.91, 1.04, 1.19, 1.27, 1.41];
+        model.output_weight = f32_test_weight(
+            (0..32).map(|i| (i as f32 * 0.4 + 0.3).sin()).collect(),
+            4,
+            8,
+        );
+        super::Qwen4Model { trunk: model }
+    };
+    let mut a = new_model();
+    let mut b = new_model();
+    let pool = Arc::new(ComputePool::new(1));
+    let mut cpu =
+        super::Qwen4Session::new_with_compute(&mut a, 8, 4, pool.clone(), ComputePolicy::Cpu)
+            .unwrap();
+    let mut gpu =
+        super::Qwen4Session::new_with_compute(&mut b, 8, 4, pool, ComputePolicy::Cpu).unwrap();
+    // Test-only graph attachment avoids global opt-in mutation in the test process.
+    gpu.scratch_mut().qwen4.as_mut().unwrap().vulkan_output = Some(VulkanOutput::Mixer {
+        context,
+        runtime: None,
+        legacy_requested: false,
+    });
+    let ids = [1, 5, 7];
+    let positions = [[0, 0, 0, 0], [1, 1, 1, 0], [2, 2, 2, 0]];
+    let expected = cpu.step_with_tokens(&ids, &positions).unwrap();
+    let observed = gpu.step_with_tokens(&ids, &positions).unwrap();
+    assert!(observed
+        .iter()
+        .zip(&expected)
+        .all(|(a, b)| (a - b).abs() < 1e-4));
+    assert_eq!(gpu.last_hidden(3).unwrap(), cpu.last_hidden(3).unwrap());
+    assert_eq!(gpu.scratch().qwen4.as_ref().unwrap().ple_tokens, ids);
+    gpu.reset();
+    cpu.reset();
+    let before = context.compute_stats();
+    let expected = cpu.step_with_tokens(&ids, &positions).unwrap();
+    let observed = gpu.step_with_tokens(&ids, &positions).unwrap();
+    assert!(observed
+        .iter()
+        .zip(&expected)
+        .all(|(a, b)| (a - b).abs() < 1e-4));
+    let warm = context.compute_stats().since(before);
+    assert_eq!(warm.submissions, 1);
+    assert_eq!(warm.transfer_submissions, 0);
+    assert_eq!(warm.static_uploads, 0);
+    assert_eq!(warm.host_write_bytes, 8 * 4);
+    assert_eq!(warm.host_read_bytes, 8 * 4);
+    let Some(VulkanOutput::Mixer {
+        runtime: Some(runtime),
+        ..
+    }) = &gpu.scratch().qwen4.as_ref().unwrap().vulkan_output
+    else {
+        panic!("fused projection did not stay enabled")
+    };
+    runtime.fail_fence_for_test();
+    let before_failure = context.compute_stats();
+    let token = [2];
+    let pos = [[3, 3, 3, 0]];
+    let expected = cpu.step_with_tokens(&token, &pos).unwrap();
+    let observed = gpu.step_with_tokens(&token, &pos).unwrap();
+    assert_eq!(observed, expected);
+    assert_eq!(gpu.last_hidden(1).unwrap(), cpu.last_hidden(1).unwrap());
+    assert_eq!(
+        gpu.scratch().qwen4.as_ref().unwrap().ple_tokens,
+        [1, 5, 7, 2]
+    );
+    assert_eq!(gpu.processed_tokens(), 4);
+    let failed = context.compute_stats().since(before_failure);
+    assert_eq!(
+        (
+            failed.submissions,
+            failed.static_uploads,
+            failed.host_read_bytes
+        ),
+        (1, 0, 0)
+    );
+    let after_failure = context.compute_stats();
+    let next = [3];
+    let next_pos = [[4, 4, 4, 0]];
+    assert_eq!(
+        gpu.step_with_tokens(&next, &next_pos).unwrap(),
+        cpu.step_with_tokens(&next, &next_pos).unwrap()
+    );
+    assert_eq!(gpu.last_hidden(1).unwrap(), cpu.last_hidden(1).unwrap());
+    assert_eq!(gpu.processed_tokens(), 5);
+    assert_eq!(
+        gpu.scratch().qwen4.as_ref().unwrap().ple_tokens,
+        [1, 5, 7, 2, 3]
+    );
+    assert_eq!(context.compute_stats().since(after_failure).submissions, 0);
+    assert!(gpu
+        .scratch()
+        .qwen4
+        .as_ref()
+        .unwrap()
+        .vulkan_output
+        .is_none());
+    let before = context.compute_stats();
+    gpu.reset();
+    cpu.reset();
+    assert_eq!(
+        gpu.step_with_tokens(&ids, &positions).unwrap(),
+        cpu.step_with_tokens(&ids, &positions).unwrap()
+    );
+    assert_eq!(context.compute_stats().since(before).submissions, 0);
+}
+
 #[cfg(test)]
 pub(crate) fn tiny_qwen4_mtp_model() -> Qwen35Model<'static> {
     use super::weights::Qwen4MtpWeights;

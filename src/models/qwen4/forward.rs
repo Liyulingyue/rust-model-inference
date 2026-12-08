@@ -114,15 +114,21 @@ impl<'a> HybridTrunk<'a> {
         }
         let mut result = vec![0.0f32; cfg.vocab_size];
         #[cfg(feature = "vulkan")]
-        if crate::models::qwen4::device::VulkanHead::try_forward(
-            &mut scratch.qwen4.as_mut().unwrap().vulkan_head,
-            &self.output_weight,
-            last,
-            &mut result,
-        ) {
-            #[cfg(feature = "parity-trace")]
-            trace_head_logits(end - 1, &result);
-            return Ok(result);
+        {
+            let qs = scratch.qwen4.as_mut().unwrap();
+            let stream_width = hc * n_embd;
+            let raw_last = &qs.hc_res[(n_tokens - 1) * stream_width..n_tokens * stream_width];
+            if crate::models::qwen4::device::VulkanOutput::try_forward(
+                &mut qs.vulkan_output,
+                &self.output_weight,
+                last,
+                Some((self, raw_last)),
+                &mut result,
+            ) {
+                #[cfg(feature = "parity-trace")]
+                trace_head_logits(end - 1, &result);
+                return Ok(result);
+            }
         }
         #[cfg(feature = "vulkan")]
         let timed_head = std::env::var_os("RMI_COMPUTE_TRACE").map(|_| std::time::Instant::now());

@@ -1,34 +1,83 @@
-//! Experimental mixed execution of Qwen4's stateless vocabulary projection.
+//! Experimental mixed execution of Qwen4's stateless output graph.
 //!
-//! The CPU owns the trunk and all sequence state. This adapter is an explicit
-//! exception to the legacy matmul fence, not a Qwen35VulkanSession.
+//! The CPU owns the trunk, all mixed hidden rows and all sequence state.
+//! These explicit Auto opt-ins are not a full-model Vulkan session.
 
 use crate::compute::{ComputePolicy, UsedBackend};
+use crate::models::hybrid::trunk::HybridTrunk;
 use crate::ops::kernel::Weight;
-use crate::vulkan::ops::{BatchedLinearRuntime, GpuMatmulSpec, GpuWeightFormat};
+use crate::vulkan::ops::{
+    qwen4_hc::HcRuntime, BatchedLinearRuntime, GpuMatmulSpec, GpuWeightFormat,
+};
+use crate::vulkan::VulkanContext;
 
-pub(crate) struct VulkanHead {
-    runtime: BatchedLinearRuntime,
-    spec: GpuMatmulSpec,
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+enum OutputKind {
+    Vocabulary,
+    Mixer,
 }
 
-impl VulkanHead {
+fn select(policy: ComputePolicy, head: bool, hc: bool) -> Option<OutputKind> {
+    if policy != ComputePolicy::Auto {
+        None
+    } else if hc {
+        Some(OutputKind::Mixer)
+    } else if head {
+        Some(OutputKind::Vocabulary)
+    } else {
+        None
+    }
+}
+
+pub(crate) enum VulkanOutput {
+    Vocabulary(VulkanHead),
+    // Lazy upload: a session in which MTP takes over never creates this graph.
+    Mixer {
+        context: &'static VulkanContext,
+        runtime: Option<Box<HcRuntime>>,
+        legacy_requested: bool,
+    },
+}
+
+impl VulkanOutput {
     pub(crate) fn for_session(policy: ComputePolicy, weight: &Weight<'_>) -> Option<Self> {
-        if policy != ComputePolicy::Auto
-            || std::env::var("RMI_QWEN4_VULKAN_HEAD").as_deref() != Ok("1")
+        let head = std::env::var("RMI_QWEN4_VULKAN_HEAD").as_deref() == Ok("1");
+        let mut hc = std::env::var("RMI_QWEN4_VULKAN_HC").as_deref() == Ok("1");
+        if policy == ComputePolicy::Auto
+            && hc
+            && (crate::ops::kernel::f32_activations() || crate::ops::scalar_mode())
         {
-            return None;
+            eprintln!("[Qwen4 Vulkan HC] disabled with RMI_F32_ACTIVATIONS or RMI_SCALAR");
+            hc = false;
         }
+        let kind = select(policy, head, hc)?;
+        let label = if kind == OutputKind::Mixer {
+            "HC"
+        } else {
+            "head"
+        };
         let context = match policy.context() {
             Ok(Some(context)) => context,
-            Ok(None) => return None,
+            Ok(None) => {
+                if kind == OutputKind::Mixer {
+                    eprintln!("[Qwen4 Vulkan HC] CPU fallback: no Vulkan device");
+                }
+                return None;
+            }
             Err(error) => {
-                eprintln!("[Qwen4 Vulkan head] CPU fallback: {error}");
+                eprintln!("[Qwen4 Vulkan {label}] CPU fallback: {error}");
                 return None;
             }
         };
-        match Self::new(context, weight) {
-            Ok(head) => Some(head),
+        if kind == OutputKind::Mixer {
+            return Some(Self::Mixer {
+                context,
+                runtime: None,
+                legacy_requested: head,
+            });
+        }
+        match VulkanHead::new(context, weight) {
+            Ok(output) => Some(Self::Vocabulary(output)),
             Err(error) => {
                 eprintln!("[Qwen4 Vulkan head] CPU fallback: {error}");
                 None
@@ -36,6 +85,104 @@ impl VulkanHead {
         }
     }
 
+    /// Keep the existing MTP route for the remaining lifetime of this session,
+    /// including reset. The ordinary HC graph has never been exercised by the verifier.
+    pub(crate) fn disable_mixer_for_mtp(output: &mut Option<Self>, weight: &Weight<'_>) {
+        if !matches!(output, Some(Self::Mixer { .. })) {
+            return;
+        }
+        let Some(Self::Mixer {
+            context,
+            legacy_requested,
+            ..
+        }) = output.take()
+        else {
+            return;
+        };
+        eprintln!("[Qwen4 Vulkan HC] disabled for MTP verification");
+        if legacy_requested {
+            match VulkanHead::new(context, weight) {
+                Ok(head) => *output = Some(Self::Vocabulary(head)),
+                Err(error) => eprintln!("[Qwen4 Vulkan head] CPU fallback: {error}"),
+            }
+        }
+    }
+
+    /// Disables a failed graph for the rest of this session. The caller has
+    /// already published the full CPU mixed rows; project those on fallback.
+    pub(crate) fn try_forward(
+        output: &mut Option<Self>,
+        weight: &Weight<'_>,
+        mixed: &[f32],
+        mixer: Option<(&HybridTrunk<'_>, &[f32])>,
+        logits: &mut [f32],
+    ) -> bool {
+        let Some(device) = output else { return false };
+        let started = std::time::Instant::now();
+        let (scope, label, result) = match device {
+            Self::Vocabulary(head) => ("qwen4.output", "head", head.forward(weight, mixed, logits)),
+            Self::Mixer {
+                context, runtime, ..
+            } => {
+                let result = (|| {
+                    if crate::vulkan::gpu_broken() {
+                        return Err("Vulkan disabled after a queue failure".into());
+                    }
+                    let (trunk, raw) = mixer.ok_or("missing Qwen4 HC residual")?;
+                    if runtime.is_none() {
+                        let config = &trunk.config;
+                        let q4 = config.qwen4.as_ref().ok_or("missing Qwen4 config")?;
+                        let head = trunk.qwen4.as_ref().ok_or("missing Qwen4 HC weights")?;
+                        *runtime = Some(Box::new(
+                            HcRuntime::new(
+                                *context,
+                                1,
+                                q4.hc,
+                                config.n_embd,
+                                config.norm_eps,
+                                &head.hc_head_norm,
+                                &head.hc_head_down,
+                                &head.hc_head_up,
+                                weight,
+                            )
+                            .map_err(|e| e.to_string())?,
+                        ));
+                    }
+                    runtime
+                        .as_mut()
+                        .unwrap()
+                        .forward(raw, logits)
+                        .map_err(|e| e.to_string())
+                })();
+                ("qwen4.output_hc", "HC", result)
+            }
+        };
+        match result {
+            Ok(()) => {
+                ComputePolicy::Auto.trace(scope, UsedBackend::Vulkan, 1);
+                if std::env::var_os("RMI_COMPUTE_TRACE").is_some() {
+                    eprintln!(
+                        "{scope} elapsed_us={} state=cpu_trunk",
+                        started.elapsed().as_micros()
+                    );
+                }
+                true
+            }
+            Err(error) => {
+                eprintln!("[Qwen4 Vulkan {label}] CPU fallback: {error}");
+                *output = None;
+                false
+            }
+        }
+    }
+}
+
+pub(crate) struct VulkanHead {
+    runtime: BatchedLinearRuntime,
+    spec: GpuMatmulSpec,
+}
+
+impl VulkanHead {
     fn new(
         context: &'static crate::vulkan::VulkanContext,
         weight: &Weight<'_>,
@@ -49,35 +196,6 @@ impl VulkanHead {
         let runtime = BatchedLinearRuntime::new(context, 1, weight.n_in, weight.n_out, 2)
             .map_err(|e| e.to_string())?;
         Ok(Self { runtime, spec })
-    }
-
-    /// On error, discard the device result and disable this projection for
-    /// the rest of the session. The caller still owns the exact CPU hidden row.
-    pub(crate) fn try_forward(
-        head: &mut Option<Self>,
-        weight: &Weight<'_>,
-        hidden: &[f32],
-        logits: &mut [f32],
-    ) -> bool {
-        let Some(device) = head else { return false };
-        let started = std::time::Instant::now();
-        match device.forward(weight, hidden, logits) {
-            Ok(()) => {
-                ComputePolicy::Auto.trace("qwen4.output", UsedBackend::Vulkan, 1);
-                if std::env::var_os("RMI_COMPUTE_TRACE").is_some() {
-                    eprintln!(
-                        "qwen4.output elapsed_us={} state=cpu_trunk",
-                        started.elapsed().as_micros()
-                    );
-                }
-                true
-            }
-            Err(error) => {
-                eprintln!("[Qwen4 Vulkan head] CPU fallback: {error}");
-                *head = None;
-                false
-            }
-        }
     }
 
     fn forward(
@@ -124,6 +242,25 @@ mod tests {
     use crate::ops::kernel::QuantizedTensor;
 
     #[test]
+    fn output_opt_ins_preserve_default_and_strict_policy() {
+        assert_eq!(select(ComputePolicy::Auto, false, false), None);
+        assert_eq!(select(ComputePolicy::Cpu, true, true), None);
+        assert_eq!(select(ComputePolicy::Vulkan, true, true), None);
+        assert_eq!(
+            select(ComputePolicy::Auto, true, false),
+            Some(OutputKind::Vocabulary)
+        );
+        assert_eq!(
+            select(ComputePolicy::Auto, false, true),
+            Some(OutputKind::Mixer)
+        );
+        assert_eq!(
+            select(ComputePolicy::Auto, true, true),
+            Some(OutputKind::Mixer)
+        );
+    }
+
+    #[test]
     #[ignore = "requires a real Vulkan compute device"]
     fn mixed_head_reuses_resident_weights_and_discards_failed_projection() {
         let context = ComputePolicy::Auto
@@ -147,7 +284,9 @@ mod tests {
             n_in,
             n_out,
         ));
-        let mut head = Some(VulkanHead::new(context, &weight).unwrap());
+        let mut head = Some(VulkanOutput::Vocabulary(
+            VulkanHead::new(context, &weight).unwrap(),
+        ));
         let mut logits = vec![0.0; n_out];
         let mut observed = Vec::new();
         for step in 0..3 {
@@ -158,10 +297,11 @@ mod tests {
                 let _cpu = ComputePolicy::Cpu.cpu_scope();
                 weight.matmul(&input)
             };
-            assert!(VulkanHead::try_forward(
+            assert!(VulkanOutput::try_forward(
                 &mut head,
                 &weight,
                 &input,
+                None,
                 &mut logits
             ));
             let upper = expected
@@ -175,22 +315,26 @@ mod tests {
         }
         assert_ne!(observed[0], observed[1]);
         let before = context.submission_count();
-        head.as_mut().unwrap().runtime.begin_commands =
-            |_| Err(crate::vulkan::VulkanError::Timeout);
+        let Some(VulkanOutput::Vocabulary(device)) = &mut head else {
+            panic!("expected the vocabulary-only runtime")
+        };
+        device.runtime.begin_commands = |_| Err(crate::vulkan::VulkanError::Timeout);
         let previous = logits.clone();
-        assert!(!VulkanHead::try_forward(
+        assert!(!VulkanOutput::try_forward(
             &mut head,
             &weight,
             &[0.0; 256],
+            None,
             &mut logits
         ));
         assert_eq!(context.submission_count(), before);
         assert_eq!(logits, previous);
         assert!(head.is_none());
-        assert!(!VulkanHead::try_forward(
+        assert!(!VulkanOutput::try_forward(
             &mut head,
             &weight,
             &[0.0; 256],
+            None,
             &mut logits
         ));
     }

@@ -118,6 +118,13 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
                 "Qwen4 MTP prefill requires a fresh session and contiguous text positions".into(),
             );
         }
+        #[cfg(feature = "vulkan")]
+        if let Some(scratch) = self.scratch.qwen4.as_mut() {
+            crate::models::qwen4::device::VulkanOutput::disable_mixer_for_mtp(
+                &mut scratch.vulkan_output,
+                &self.model.trunk().output_weight,
+            );
+        }
         let mut draft = Qwen4DraftState::new(self.model.trunk(), self.capacity);
         let width = draft.pending.len();
         let mut logits = Vec::new();

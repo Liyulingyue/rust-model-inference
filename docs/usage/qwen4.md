@@ -47,14 +47,16 @@ split GGUF 直接传第一个分片（`*-00001-of-000NN.gguf`），加载器会�
 | 入口 | CLI 文本 / 图像、HTTP `/v1/chat/completions`、JEV 单题与分组 |
 | QSA 上下文 | CPU 对完整块做 top-k 并保留不完整尾部。标准权重的预算是 2048 行，第 2052 行开始可能裁剪；它不是上下文上限。 |
 | MTP | 含 `blk.40` 的权重可用 `--mtp-draft 3`；只接受纯文本 greedy、F32 KV、CPU/Auto |
-| Vulkan | 实验性混合模式：`RMI_QWEN4_VULKAN_HEAD=1` + `--compute auto` 仅卸载 Q6_K/Q8_0 词表投影；严格 Vulkan 未实现 |
+| Vulkan | 实验性混合模式：`--compute auto` 加 `RMI_QWEN4_VULKAN_HC=1` 在设备上执行最后一行 final HC 和 Q6_K/Q8_0 词表投影；旧 `RMI_QWEN4_VULKAN_HEAD=1` 仅卸载词表；严格 Vulkan 未实现 |
 | Tokenizer | `tokenizer.ggml.pre=qwen4` 的 `ignore_merges` 已实现；与 llama.cpp 的 18-token 中文 prompt 逐 ID 一致 |
 
 ## 已知限制
 
 - CPU 是默认路径。实验混合模式需要包含 Vulkan 的构建；不设置环境变量、设备不可用、
-  格式不受支持或设备计算失败时走 CPU。QSA / PLE / GDN / KV 全部留在 CPU；HTTP 每请求
-  重建会话，同一会话内复用投影权重。`RMI_COMPUTE_TRACE=1` 可确认本次真正走了 Vulkan。
+  格式不受支持或设备计算失败时走 CPU。QSA / PLE / GDN / KV 和完整混合隐藏行仍在 CPU；HTTP 每请求
+  重建会话，投影权重只在同一会话内复用。MTP 不用设备 HC；若显式开启旧 HEAD 则仍可用词表卸载。
+  `RMI_COMPUTE_TRACE=1` 下，`scope=qwen4.output_hc backend=Vulkan` 确认接受了设备 HC 输出。
+  见[支持格式和复现](../../tools/oracle/qwen4/vulkan-session.md)。
 - 长提示请显式提高 `--max-context`，并预留生成 token；QSA 不压缩主 K/V 缓存。训练长度不是本机可用容量的保证。
 - CLI 开 MTP 时设 `--temp 0`；HTTP 服务用 `--mtp-draft 3`，请求明确传 `"temperature":0`。
   不与 DSpark/ngram 或图像混用。也可用不含 MTP 的 checkpoint 跑普通推理。当前 HTTP MTP

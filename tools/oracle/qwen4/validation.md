@@ -121,6 +121,8 @@ decode 4.03 token/s。Rust 预填充较慢；当前 HC 投影仍有逐行工作�
 
 ## Apple M3 Max：实验性 Auto 混合 Vulkan
 
+单行 final HC + 词表投影的新可选路径，以及实际 CLI、JSON/SSE、无 ICD 和 JEV 对照，见[会话验证](vulkan-session.md)。下列历史数据仅针对原来的词表卸载路径。
+
 主干和 F32 KV 留在 CPU；只有最终词表投影在设备上。Apple M3 Max / MoltenVK 1.4.2，16 CPU 线程。
 固定中文提示、相同 18 个输入 IDs，每档 6 个 greedy IDs；每个位置比较全部 **248,320** 个 logits。
 验收预设相对 RMSE ≤ 0.003、最大绝对误差 ≤ 0.05、greedy ID 相同，不要求逐位一致。实测两档
@@ -160,7 +162,7 @@ Q8_0 templated chat（另一个 29-token prompt）启用/关闭 MTP 在第 3 个
 
 两档 Rust HTTP JSON/SSE 各生成相同的 10-token 文本；开启/关闭 MTP 内容一致，SSE 正常 `[DONE]`。
 同一服务上，JSON/SSE 的非零温度请求均在生成前返回 HTTP 400。CLI 非零温度同样拒绝，Auto 在无
-Vulkan 构建下的真实 MTP 回退到 CPU。未实测 Auto 混合词表投影与 MTP 同开。
+新的 HC 路径进入 MTP 时禁用；同时显式开启旧词表投影时保留旧 HEAD，两套真实权重均通过此对照（见[会话验证](vulkan-session.md)）。
 缩预算的真实 UD-Q4_K_S（`top_k=8`）同时在目标与 draft 执行 QSA 裁剪；5 轮中接受 5/11，
 10 个输出 ID 与同权重的普通稀疏解码完全一致。
 合成夹具覆盖首个拒绝、部分接受、全部接受、投机越过 QSA 完整池后写回不同 token、失败重试、

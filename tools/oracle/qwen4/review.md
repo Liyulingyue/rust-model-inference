@@ -71,3 +71,9 @@ Scope: experimental short-context CPU adaptation. No additional executable targe
 - This refactor does not enable the experimental HC Vulkan session graph or change the original opt-in vocabulary head. The unfinished integration is separate from the ownership fix.
 - Compared the pre-move and post-move release-fast CPU executables against the exact same real weights and inputs. Both UD-Q4_K_S and official FP8→Q8_0 matched all 4 generated IDs in plain and MTP modes; the Q4 image matched all 4 IDs too. The 26 corresponding 248,320-element target rows (including available MTP verifier rows) had observed maximum absolute error 0 and relative RMSE 0. This tests the refactor, not a new claim of cross-engine visual parity.
 - Real UD-Q4_K_S HTTP checks passed: MTP JSON/SSE text and usage agreed (18 prompt and 6 completion tokens); the same image grouped JEV selected Red/A with the previous weighted score 0.9999886751. Full local Rust suite and Vulkan/parity all-target check passed.
+
+## Opt-in Vulkan session integration
+
+- Qwen4 scratch owns adapter selection, reset and disable state; no changes to the Qwen3.5 or shared hybrid trunk. Keep CPU hidden publication and MTP verification independent from the optional output graph.
+- Fail closed to CPU on incompatible devices/formats and submit/readback errors. A strengthened device test checks the failed compute submission count, absence of partial readback, uninterrupted CPU PLE/hidden state and the next token before reset. The legacy head regression and pure policy test both pass.
+- Verified 72 device CLI/HTTP rows on real Q4/Q8, no-ICD fallback, strict rejection, MTP routing and weighted image JEV. [Commands and numbers](vulkan-session.md).

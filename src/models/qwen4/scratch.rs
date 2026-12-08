@@ -36,7 +36,7 @@ pub struct Qwen4Scratch {
     /// QSA state indexed by trunk layer; backing buffers are allocated on use.
     pub(crate) qsa: Vec<QsaCache>,
     #[cfg(feature = "vulkan")]
-    pub(crate) vulkan_head: Option<crate::models::qwen4::device::VulkanHead>,
+    pub(crate) vulkan_output: Option<crate::models::qwen4::device::VulkanOutput>,
 }
 
 impl Qwen4Scratch {
@@ -57,13 +57,14 @@ impl Qwen4Scratch {
         policy: crate::compute::ComputePolicy,
         weight: &crate::ops::kernel::Weight<'_>,
     ) {
-        self.vulkan_head = crate::models::qwen4::device::VulkanHead::for_session(policy, weight);
+        self.vulkan_output =
+            crate::models::qwen4::device::VulkanOutput::for_session(policy, weight);
     }
 
     #[cfg(feature = "vulkan")]
     pub(in crate::models) fn preserve_device_from(&mut self, previous: &mut Self) {
         // Uploaded output weights are immutable. The new scratch owns fresh sequence state.
-        self.vulkan_head = previous.vulkan_head.take();
+        self.vulkan_output = previous.vulkan_output.take();
     }
 
     pub(crate) fn new(
@@ -96,7 +97,7 @@ impl Qwen4Scratch {
             ple_tokens: Vec::new(),
             qsa: (0..n_layer).map(|_| QsaCache::default()).collect(),
             #[cfg(feature = "vulkan")]
-            vulkan_head: None,
+            vulkan_output: None,
         }
     }
 }

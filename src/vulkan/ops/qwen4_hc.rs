@@ -1,4 +1,4 @@
-//! Internal (test-only) Qwen4 final-mixer and vocabulary projection island.
+//! Stateless Qwen4 final-mixer and vocabulary projection island.
 //! No model routing or recurrent state lives here.
 
 use super::{
@@ -52,7 +52,7 @@ fn shape(message: &str) -> VulkanError {
     VulkanError::UnsupportedShape(format!("Qwen4 HC: {message}"))
 }
 
-struct HcRuntime {
+pub(crate) struct HcRuntime {
     runtime: BatchedLinearRuntime,
     rows: usize,
     streams: usize,
@@ -72,7 +72,7 @@ struct HcRuntime {
 
 impl HcRuntime {
     #[allow(clippy::too_many_arguments)]
-    fn new(
+    pub(crate) fn new(
         context: &'static VulkanContext,
         rows: usize,
         streams: usize,
@@ -105,17 +105,16 @@ impl HcRuntime {
             GpuMatmulSpec::prepared(up)?,
             GpuMatmulSpec::prepared(vocabulary)?,
         ];
+        let fixture_f32 = |spec: GpuMatmulSpec| cfg!(test) && spec.format == GpuWeightFormat::F32;
         if [down_spec, up_spec]
             .iter()
-            .any(|spec| !matches!(spec.format, GpuWeightFormat::Q8_0 | GpuWeightFormat::F32))
-            || !matches!(
+            .any(|&spec| spec.format != GpuWeightFormat::Q8_0 && !fixture_f32(spec))
+            || (!matches!(
                 vocabulary_spec.format,
-                GpuWeightFormat::Q6_K | GpuWeightFormat::Q8_0 | GpuWeightFormat::F32
-            )
+                GpuWeightFormat::Q6_K | GpuWeightFormat::Q8_0
+            ) && !fixture_f32(vocabulary_spec))
         {
-            return Err(shape(
-                "only native Q8 mixers, Q6_K/Q8 heads, and F32 fixtures are admitted",
-            ));
+            return Err(shape("native Q8_0 mixers and Q6_K/Q8_0 vocab are required"));
         }
         let checked_rows = |cols| rows.checked_mul(cols).ok_or(VulkanError::OutOfMemory);
         let mut layout = BatchedLinearLayout::new(
@@ -138,7 +137,7 @@ impl HcRuntime {
         let mut runtime = BatchedLinearRuntime::with_layout(context, layout, capacity)?;
         if runtime.ops.staging.is_some() {
             return Err(shape(
-                "single-submit probe requires a directly mapped arena",
+                "single-submit mixer requires a directly mapped arena",
             ));
         }
         for spec in [down_spec, up_spec, vocabulary_spec] {
@@ -186,7 +185,7 @@ impl HcRuntime {
         })
     }
 
-    fn forward(&mut self, input: &[f32], output: &mut [f32]) -> Result<(), VulkanError> {
+    pub(crate) fn forward(&mut self, input: &[f32], output: &mut [f32]) -> Result<(), VulkanError> {
         if !self.usable || crate::vulkan::gpu_broken() {
             return Err(shape("device runtime is no longer usable"));
         }
@@ -204,10 +203,22 @@ impl HcRuntime {
         result
     }
 
+    #[cfg(test)]
+    pub(crate) fn fail_fence_for_test(&self) {
+        self.runtime
+            .ops
+            .context
+            .fail_fence_wait
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
     fn submit(&self, input: &[f32], output: &mut [f32]) -> Result<(), VulkanError> {
         let rt = &self.runtime;
         let op = &rt.ops;
+        #[cfg(test)]
         let commands = (rt.begin_commands)(op.context)?;
+        #[cfg(not(test))]
+        let commands = super::TokenCommands::begin(op.context)?;
         // The arena is mapped, so uploading while holding the command guard
         // neither submits a transfer nor races a prior uncertain submission.
         op.write_f32(rt.layout.input, input)?;
@@ -292,6 +303,7 @@ impl HcRuntime {
     }
 }
 
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::compute::ComputePolicy;

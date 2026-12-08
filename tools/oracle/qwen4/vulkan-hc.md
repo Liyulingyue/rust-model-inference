@@ -1,6 +1,6 @@
 # Qwen4 Vulkan：设备内 final HC → 词表投影（内部试验）
 
-本试验不改变 CLI/HTTP/session 选择：公开的实验路径仍只把 CPU 已混合的最后一行交给 Vulkan head。
+本文记录接入会话之前的独立算子验证。显式 Auto 模式的 [CLI/HTTP 会话验证](vulkan-session.md) 另列。
 模型的 CPU mixed hidden 和完整行缓冲继续供 JEV 与 MTP 验证器读取；本试验不迁移 PLE、GDN、QSA、KV
 或任何计数器，不宣称严格 Vulkan 或整模并行已实现。
 

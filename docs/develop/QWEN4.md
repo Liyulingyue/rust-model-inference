@@ -97,15 +97,15 @@ chunk 按绝对行号覆盖，失败后重试不会复用未提交的池。等�
 | 分组图像 JEV | UD-Q4_K_S + mmproj-F16 | F32 | CPU | A/Red | A/Red | 概率与加权分数跨入口一致；不代表模型生成对齐 |
 | QSA 长上下文 | UD-Q4_K_S | F32 KV / indexer | CPU | 已实现 | 已实现（共享会话） | 保留原始 KV；见验证记录 |
 | MTP（纯文本 greedy） | UD-Q4_K_S / 官方 FP8 → Q8_0 | CPU；target/draft 独立 F32 KV/QSA | CPU / Auto | 通过 | JSON/SSE 通过 | 两档 10-token 与普通 Rust 解码及固定 llama.cpp raw completion 一致 |
-| 实验性混合 Vulkan | UD-Q4_K_S 的 Q6_K head；官方 Q8_0 的 Q8_0 head | F32 KV 在 CPU；设备端 prepared GEMV | Auto + 显式开启 | 文本验证 | JSON/SSE 验证 | 只有词表投影卸载，严格 Vulkan 不支持 |
+| 实验性混合 Vulkan | Q8_0 HC；UD-Q4_K_S 的 Q6_K head / 官方 Q8_0 head | F32 KV 在 CPU；设备端 prepared GEMV | Auto + 显式开启 | 文本验证 | JSON/SSE 验证 | 单行 final HC + 词表，或者仅词表；严格 Vulkan 不支持 |
 
 ## 遗留项
 
 1. MTP 支持 CPU 纯文本 greedy。已验证两档同输入、同缓存历史的两步 draft 张量，以及 UD-Q4_K_S
    原始 QSA 预算下 2080 行提示的 Rust MTP 开/关；长上下文跨引擎张量、更多提示和吞吐未验证。
    采样/媒体请求不支持。
-2. 整模 Vulkan 未实现；公开实验性 Auto 只跑词表投影。已做 [final HC → 词表内部试验](../../tools/oracle/qwen4/vulkan-hc.md)，
-   尚未接入会话。层内 HC 合入、GDN 输出门、PLE、稀疏 QSA 和混合格式专家仍需要设备路径。
+2. 整模 Vulkan 未实现；显式开启时，实验性 Auto 可在同一条提交中做最后一行 final HC 和词表投影。
+   参见[会话验证](../../tools/oracle/qwen4/vulkan-session.md)；层内 HC、GDN、PLE、稀疏 QSA 和混合格式专家仍在 CPU。
    见 [MTP 与 Vulkan 分层计划](../../tools/oracle/qwen4/mtp-plan.md)。
 3. 超大上下文尚无容量与吞吐测量；此实现是单序列追加式 CPU 缓存。
 4. 官方 BF16 和 Q8_0 的限定 CPU 文本样例已通过；Q4_0/Q4_1 两档中文失败；其余转换档位待跑真实整模。
