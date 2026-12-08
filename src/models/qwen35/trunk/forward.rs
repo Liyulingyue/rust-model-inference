@@ -636,6 +636,7 @@ impl<'a> super::weights::HybridTrunk<'a> {
             interleaved_mrope,
             None,
             None,
+            false,
             #[cfg(feature = "parity-trace")]
             trace_layer,
         )
@@ -643,6 +644,8 @@ impl<'a> super::weights::HybridTrunk<'a> {
 
     /// Attention with explicit weights and KV layout. An optional list per
     /// query restricts attention to original KV rows; an empty list is dense.
+    /// With `cache_only`, writes the identical projected K/V rows and returns
+    /// an empty vector without evaluating any attention scores or output.
     ///
     /// The main stack passes its own layer and its own cache layout. The MTP
     /// head passes the block after the main stack and a cache of its own --
@@ -665,6 +668,7 @@ impl<'a> super::weights::HybridTrunk<'a> {
         interleaved_mrope: bool,
         rope_coefficients: Option<&[f32]>,
         selected_rows: Option<&[Vec<usize>]>,
+        cache_only: bool,
         #[cfg(feature = "parity-trace")] trace_layer: bool,
     ) -> Vec<f32> {
         let profile = std::env::var("PROFILE_QWEN35").is_ok();
@@ -906,6 +910,9 @@ impl<'a> super::weights::HybridTrunk<'a> {
             v_dim,
             kv_pos,
         );
+        if cache_only {
+            return Vec::new();
+        }
         let _n_kv = kv_pos + n_tokens;
         let scale = 1.0 / (n_embd_head as f32).sqrt();
 

@@ -385,6 +385,66 @@ mod tests {
     }
 
     #[test]
+    fn qwen4_mtp_cache_only_replay_matches_full_attention_over_sparse_rows() {
+        let model = tiny_qwen4_mtp_model();
+        let trunk = model.trunk();
+        let pool = ComputePool::new(1);
+        let mut full = Qwen4DraftState::new(trunk, 8);
+        let mut replay = Qwen4DraftState::new(trunk, 8);
+        let hidden = |position: usize| {
+            (0..8)
+                .map(|lane| ((lane * 3 + position * 5) % 13) as f32 * 0.04 - 0.2)
+                .collect::<Vec<_>>()
+        };
+        // Runs above the tiny draft's two-row selection budget and overwrites
+        // a pool containing uncommitted keys before the final proposal.
+        for (position, token) in [(0, 1), (1, 5), (2, 7), (3, 2), (3, 6), (4, 3)] {
+            let state = hidden(position);
+            assert!(trunk
+                .forward_qwen4_mtp(
+                    token,
+                    &state,
+                    position,
+                    &mut full.kv,
+                    &mut full.scratch,
+                    &pool,
+                    true
+                )
+                .unwrap()
+                .is_some());
+            assert!(trunk
+                .forward_qwen4_mtp(
+                    token,
+                    &state,
+                    position,
+                    &mut replay.kv,
+                    &mut replay.scratch,
+                    &pool,
+                    false
+                )
+                .unwrap()
+                .is_none());
+        }
+        let (KvCache::F32(a), KvCache::F32(b)) = (&full.kv, &replay.kv) else {
+            panic!("requires F32 KV")
+        };
+        close(&a.k, &b.k);
+        close(&a.v, &b.v);
+        let final_hidden = hidden(5);
+        let eval = |d: &mut Qwen4DraftState| {
+            trunk
+                .forward_qwen4_mtp(6, &final_hidden, 5, &mut d.kv, &mut d.scratch, &pool, true)
+                .unwrap()
+                .unwrap()
+        };
+        let a = eval(&mut full);
+        let b = eval(&mut replay);
+        close(&a.hidden, &b.hidden);
+        close(&a.logits, &b.logits);
+        assert_eq!(argmax(&a.logits), argmax(&b.logits));
+    }
+
+    #[test]
     fn qwen4_mtp_batch_one_clamps_and_reset_rebuilds_draft() {
         let pool = Arc::new(ComputePool::new(1));
         let mut model = tiny_qwen4_mtp_model();

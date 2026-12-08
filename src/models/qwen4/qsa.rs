@@ -97,6 +97,23 @@ impl<'a> QsaWeights<'a> {
         })
     }
 
+    /// Write the same raw and pooled keys as selection, but do not project
+    /// index queries or score any pools (committed draft replay has no output).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn append_keys(
+        &self,
+        cache: &mut QsaCache,
+        prepared: &mut PreparedRows,
+        input: &[f32],
+        base: usize,
+        positions: &[[usize; 4]],
+        cfg: &Qwen35Config,
+        pool: &ComputePool,
+    ) -> Result<(), String> {
+        self.cache_and_select(cache, prepared, input, base, positions, cfg, pool, false)
+            .map(|_| ())
+    }
+
     /// Produce one row list per query; an empty row means the entire causal
     /// prefix fits and the shared attention should use its unchanged dense path.
     pub(crate) fn select(
@@ -108,6 +125,21 @@ impl<'a> QsaWeights<'a> {
         positions: &[[usize; 4]],
         cfg: &Qwen35Config,
         pool: &ComputePool,
+    ) -> Result<Vec<Vec<usize>>, String> {
+        self.cache_and_select(cache, prepared, input, base, positions, cfg, pool, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn cache_and_select(
+        &self,
+        cache: &mut QsaCache,
+        prepared: &mut PreparedRows,
+        input: &[f32],
+        base: usize,
+        positions: &[[usize; 4]],
+        cfg: &Qwen35Config,
+        pool: &ComputePool,
+        need_selection: bool,
     ) -> Result<Vec<Vec<usize>>, String> {
         let rows = positions.len();
         let end = base.checked_add(rows).ok_or("QSA row index overflow")?;
@@ -200,6 +232,9 @@ impl<'a> QsaWeights<'a> {
             normalize_rotate(pooled, &self.key_norm, cache.starts[block]);
         }
 
+        if !need_selection {
+            return Ok(Vec::new());
+        }
         let mut selections = vec![Vec::new(); dense_rows];
         if sparse_rows == 0 {
             return Ok(selections);
@@ -370,6 +405,42 @@ mod tests {
             )
             .unwrap();
         assert_eq!(full, expected);
+        let mut replay = QsaCache::default();
+        indexer
+            .append_keys(
+                &mut replay,
+                &mut prepared,
+                &rows[..20],
+                0,
+                &positions[..5],
+                &config,
+                &pool,
+            )
+            .unwrap();
+        assert_eq!(
+            indexer
+                .select(
+                    &mut replay,
+                    &mut prepared,
+                    &rows[20..],
+                    5,
+                    &positions[5..],
+                    &config,
+                    &pool
+                )
+                .unwrap(),
+            expected[5..]
+        );
+        assert_eq!(replay.temporal, full_cache.temporal);
+        assert_eq!(replay.starts, full_cache.starts);
+        for (&a, &b) in replay
+            .raw
+            .iter()
+            .chain(&replay.pooled)
+            .zip(full_cache.raw.iter().chain(&full_cache.pooled))
+        {
+            assert!((a - b).abs() < 1e-6);
+        }
         assert_eq!(
             full_cache.starts,
             [[10, 10, 10, 10], [50, 50, 50, 50], [50, 51, 50, 50]]

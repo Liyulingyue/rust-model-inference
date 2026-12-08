@@ -175,6 +175,9 @@ impl<'a> HybridTrunk<'a> {
             .qwen4
             .as_ref()
             .ok_or_else(|| format!("Qwen4 layer {il} has no HC weights"))?;
+        if recurrent && !need_branch_output {
+            return Err("Qwen4 draft cache replay requires a dense attention layer".into());
+        }
         let (mixed, inject) = {
             hc_mix(
                 scratch,
@@ -182,7 +185,7 @@ impl<'a> HybridTrunk<'a> {
                 n_embd,
                 &ql.hc_attn_norm,
                 &ql.hc_attn_down,
-                Some(&ql.hc_attn_inject),
+                need_branch_output.then_some(&ql.hc_attn_inject),
                 &ql.hc_attn_up,
                 n_tokens,
                 eps,
@@ -210,18 +213,49 @@ impl<'a> HybridTrunk<'a> {
         } else {
             let selected = if let Some(qsa) = &ql.qsa {
                 let cache = &mut scratch.qwen4.as_mut().unwrap().qsa[cache_slot];
-                Some(qsa.select(
-                    cache,
-                    &mut scratch.prepared,
-                    input,
-                    base,
-                    mrope_positions,
-                    cfg,
-                    pool,
-                )?)
+                if need_branch_output {
+                    Some(qsa.select(
+                        cache,
+                        &mut scratch.prepared,
+                        input,
+                        base,
+                        mrope_positions,
+                        cfg,
+                        pool,
+                    )?)
+                } else {
+                    qsa.append_keys(
+                        cache,
+                        &mut scratch.prepared,
+                        input,
+                        base,
+                        mrope_positions,
+                        cfg,
+                        pool,
+                    )?;
+                    None
+                }
             } else {
                 None
             };
+            #[cfg(feature = "parity-trace")]
+            if let Some(rows) = &selected {
+                if crate::parity_trace::enabled("qwen4.qsa_sparse_rows") {
+                    let observed: Vec<_> = rows
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, indices)| !indices.is_empty())
+                        .flat_map(|(row, indices)| [il, base + row + 1, indices.len()])
+                        .collect();
+                    if !observed.is_empty() {
+                        crate::parity_trace::report(crate::parity_trace::usize_values(
+                            "qwen4.qsa_sparse_rows",
+                            &[observed.len() / 3, 3],
+                            &observed,
+                        ));
+                    }
+                }
+            }
             self.forward_dense_attn_layer_with(
                 layer,
                 il,
@@ -237,19 +271,19 @@ impl<'a> HybridTrunk<'a> {
                 self.interleaved_mrope,
                 None,
                 selected.as_deref(),
+                !need_branch_output,
                 #[cfg(feature = "parity-trace")]
                 false,
             )
         };
 
-        {
-            let qs = scratch.qwen4.as_mut().unwrap();
-            hc_combine(&mut qs.hc_res, &attn_out, &inject, n_tokens, hc, n_embd);
-        }
-
         if !need_branch_output {
             // Only original KV/indexer rows are visible to later draft rows.
             return Ok(());
+        }
+        {
+            let qs = scratch.qwen4.as_mut().unwrap();
+            hc_combine(&mut qs.hc_res, &attn_out, &inject, n_tokens, hc, n_embd);
         }
 
         let (mixed, inject) = {
@@ -331,6 +365,23 @@ impl<'a> HybridTrunk<'a> {
 
         let mut embedding = self.embed_tokens(&[token])?;
         rms_norm_inplace(&mut embedding, &mtp.enorm, cfg.norm_eps);
+        #[cfg(feature = "parity-trace")]
+        {
+            let checkpoint = if output {
+                "qwen4.mtp_h_input"
+            } else {
+                "qwen4.mtp_replay_h_input"
+            };
+            if crate::parity_trace::enabled(checkpoint) {
+                crate::parity_trace::report(crate::parity_trace::checkpoint_at(
+                    checkpoint,
+                    None,
+                    Some(position),
+                    &[q4.hc, width],
+                    hidden,
+                ));
+            }
+        }
         let (pairs, _normalized) =
             mtp_projection_input(&embedding, hidden, &mtp.hnorm, cfg.norm_eps);
         #[cfg(feature = "parity-trace")]

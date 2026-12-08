@@ -85,6 +85,50 @@ flash off；UD-Q4_K_S 使用 repack，官方 Q8_0 使用 no repack。Rust 为 `-
 本地 `release-fast` 库回归 **2,173 passed / 0 failed / 154 ignored**；
 `cargo check --locked --all-targets --features parity-trace,vulkan` 通过。
 
+## 原始 QSA 预算下的长提示 MTP
+
+真实 UD-Q4_K_S，未修改 GGUF 的 `top_k=2048` 和块大小 4。沿用 [历史 QSA fixture](validation.md)：
+`'alpha beta gamma delta ' * 515 + 'Continue the pattern with exactly one word.'`，ChatML 后 **2080 行**。
+Rust CPU 8 线程、F32 KV、context 2304、batch 64、greedy、最多生成 8 个 token，对照普通解码、
+旧 draft 回放和 cache-only 回放（`--mtp-draft 3`）。三条路径实际输出 **19639 / 248046**
+（`delta`、停止）；这两步全部 248,320 个目标 logits 的观测最大误差均为 **0**。
+两版 MTP 都记录 5 轮、3/12 draft 接受；该计数含调用方丢弃的停止标记之后的试算，
+不表示可见输出接受率，也不拿并行构建期间的 wall time 比吞吐。
+
+开启 `qwen4.qsa_sparse_rows` 得到 532 条 `[layer, visible_rows, selected_rows]` 记录：
+目标 10 个 QSA 层都从可见行 **2052** 首次选块，draft block 40 从 **2081** 首次评分；
+共选取 2048–2051 行（完整预算 + 不满块尾部）。cache-only replay 在同样上下文仍写入主 KV 和
+indexer K/池，不调用 QSA 评分或 attention 输出。单测用 full attention replay 对照，在覆盖未确认的
+稀疏后缀后比较 F32 KV 和下一次 proposal。此项为真实 stock-budget **Rust MTP 开/关**验证，
+不是长上下文跨引擎的 draft 张量或百万 token 验证。
+
+## Draft 中间张量：同一输入与历史的直接 replay
+
+参考仍为未改的 `99cb213`。固定 18 个中文 ChatML token，6 线程，F32 KV，flash off，
+每个 draft token 单行送入。先把 **Rust 实际用于 18 行 committed draft cache 的原始隐藏态**（包括首行零向量）
+悉数送入参考，再使用 Rust 前两次 proposal 的同一 token ID 和同一 8192 元素输入隐藏态。
+这样不混入两个实现自己算出的目标隐藏差异，也不混用各自独立选择的 token。UD-Q4_K_S 用 repack，
+官方 Q8_0 用 no repack。
+
+| 权重 | hidden RMSNorm 最大绝对误差 | eh_proj 最大绝对误差 | draft HC 输出最大绝对误差 | 248,320 词 draft logits：最大绝对误差 / 相对 RMSE / greedy |
+| --- | ---: | ---: | ---: | --- |
+| UD-Q4_K_S | 0（两步） | 1.44e-6 | 5.61e-6 | 1.145e-5 / 6.03e-7 / 2/2 |
+| 官方 FP8 → Q8_0 | 0（两步） | 0（两步） | 1.82e-5 | 0.001690 / 0.000106 / 2/2 |
+
+数据取前两步的最大值。用既有 `max abs ≤ 0.05`、`relative RMSE ≤ 0.003` 配合精确 greedy IDs；
+观察到的零误差不是跨平台逐位保证。若用各自的目标 carry 建 cache，便不能把后续 draft logits 的差异归因于
+MTP 本身。此表只覆盖两个短提示 proposal、不是整段 free-running draft 或长上下文的跨引擎张量证明。
+
+```bash
+# O 指前面构建的 99cb213 oracle；传第一分片即可。
+c++ -std=c++17 -O2 -I"$O/include" -I"$O/ggml/include" tools/oracle/qwen4/mtp_replay_oracle.cpp \
+ -Wl,-rpath,"$O/build/bin" "$O/build/bin/libllama.dylib" "$O/build/bin/libggml.dylib" \
+ "$O/build/bin/libggml-base.dylib" -o /tmp/qwen4-mtp-replay-oracle
+cargo build --locked --profile release-fast --features parity-trace --bin rust-model-inference
+python3 tools/oracle/qwen4/compare_mtp_replay.py "$UD_Q4_MODEL" /tmp/qwen4-mtp-replay-oracle
+python3 tools/oracle/qwen4/compare_mtp_replay.py "$OFFICIAL_Q8_MODEL" /tmp/qwen4-mtp-replay-oracle --no-repack
+```
+
 ## 复验命令
 
 新参考单独构建，不覆盖原 checkout。固定同一模型文件，8 线程、F32 KV、32 行 prefill batch，

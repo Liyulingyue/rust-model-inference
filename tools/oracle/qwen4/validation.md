@@ -197,4 +197,5 @@ Oracle 32+32 image ubatch 下存在两行 PLE hash 差异；单一 64 行 image 
 
 - 本仓库转换器输出的 F32/F16/Q4_K/Q5_K/Q6_K 真实主模型推理（目前只有合成夹具）；
   BF16/Q4_0/Q4_1 还没有真实图像、MTP 或 Vulkan 覆盖。
-- 整模 Vulkan、多图分组 JEV、MTP 跨参考的 draft 中间张量和原始 QSA 预算下长文本、百万 token 的实际容量与长上下文数字。
+- 整模 Vulkan、多图分组 JEV、MTP 长上下文跨参考的 draft 张量、百万 token 的实际容量与性能。两档匹配历史的短 draft 张量、
+  原始 QSA 预算的 Rust 长提示 MTP 开/关，见 [新版参考复验](upstream-recheck.md)。

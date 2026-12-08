@@ -18,7 +18,8 @@
   验证用 token IDs（需要 PLE），只将通过的目标前缀提交。CPU 批量验证遇到拒绝时恢复 GDN、
   PLE（含 IDs）与游标；KV/QSA 按物理 row 覆盖，未提交的尾部不可见。目标回放接受前缀后，
   draft 退回本轮起点，再用已提交的目标行补齐，不能把临时 proposal 隐藏态直接当权威状态。
-  此处不复用 Qwen3.5 的 GDN-only replay。
+  仅补齐主 KV 投影和原始/池化 indexer K；重放不需要 index query、选块、attention 打分、输出投影、
+  HC 合入或 FFN。真正的 proposal 仍执行完整图。此处不复用 Qwen3.5 的 GDN-only replay。
 
 验收：不同流 gamma、非对称 e/h 投影，trunk/draft 权重故意不同；逐项比 pre-mix hidden、draft logits、
 已提交目标 logits。覆盖首个拒绝、部分接受、全部接受、容量边界、session reset 和两个连续轮次。
