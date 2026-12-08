@@ -62,7 +62,12 @@ source = source.replace('cb(cur, "ffn_out", il);', 'cb(cur, "ffn_down", il);', 1
 model.write_text(source)
 PY
 
-cpu_flags="-U__ARM_NEON -U__ARM_NEON__ -ffp-contract=off"
+# `-U__SSE2__` takes off the one layer a cmake flag cannot: SSE2 is x86-64
+# baseline, and under it ggml reduces the LayerNorm variance and the softmax
+# denominator in f32 with a vector order while its scalar fallbacks reduce in
+# f64. Safe here because this script only builds `llama-eval-callback`; the
+# vendored miniaudio (mtmd tools) needs SSE2 to compile.
+cpu_flags="-U__ARM_NEON -U__ARM_NEON__ -U__SSE2__ -ffp-contract=off"
 if [ "${RMI_ORACLE_SIMD:-0}" = 1 ]; then
     cpu_flags=""
 fi
