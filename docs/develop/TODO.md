@@ -2108,9 +2108,13 @@ CI 任何过滤器里，所以从没在 CI 上红过；现在按仓库惯例在�
 **特别要加进去的是 `tests/inference_parity.rs`**（诊断工具的宿主）—— 它此前三处过时、
 跑不起来（见下面 TODO-098，2026-12-08 已修好并实测通过）。但它是 **weight-gated** 的（要
 GGUF + 一个标量 oracle 二进制 + `--features parity-trace`），所以**进不了「无权重可跑」
-那份清单**；CI 至少要**编译它**（`cargo test --locked --features parity-trace --test
-inference_parity --no-run`），否则它的形状（fixture 齐不齐、命令过不过时、锚点还在不在）
-又会烂掉，而这次烂掉的方式正是「没人发现它跑不起来」。
+那份清单** ⇒ 已经做的另一半是**编译它**：`ci.yml` 的 `suite` job 里加了一步
+`cargo check --locked --features parity-trace --test inference_parity`（2026-12-08），
+不需要权重也不需要 oracle，本机约 20 s（依赖已热时）。**这一步只守住「形状」**：宿主测试
+与 trace 代码的类型检查。它**守不住** checkpoint 词汇漂移和 CLI 契约变更 —— 那两条只能靠
+带权重的运行发现，而权重跑不进 CI ⇒ 所以「改了 trace 的 dump 名或 CLI 契约」这件事，
+**责任落在改的人身上**：改完必须自己按 TODO-098 的命令跑一遍带权重的对照。
+（这次烂掉的方式正是「没人发现它跑不起来」。）
 
 ### TODO-098: 跨实现的逐层位对照仪器是坏的 —— ✅ 已完成（2026-12-08）
 

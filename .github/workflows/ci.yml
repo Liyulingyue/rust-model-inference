@@ -24,6 +24,18 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: The whole lib suite, with one retry per test
         run: scripts/ci-lib-suite.sh
+      # TODO-098: `tests/inference_parity.rs` hosts the diagnostic instrument
+      # -- the per-layer trace comparison against a scalar llama.cpp oracle.
+      # It rotted once because nothing compiled it: the CLI contract moved
+      # (`--max-tokens 0` became an error), the checkpoint vocabulary drifted,
+      # and the two bit-comparison tests could not run at all. Running them
+      # needs weights and an oracle binary, but compiling them needs neither,
+      # so `cargo check` buys the cheap half of the guard: the instrument's
+      # host and the trace code it drives stay type-checked on every push.
+      # The vocabulary and the CLI contract still need the weighted run --
+      # this step does not claim to cover them.
+      - name: The parity instrument's host still compiles
+        run: cargo check --locked --features parity-trace --test inference_parity
 
   fmt:
     name: Rustfmt
