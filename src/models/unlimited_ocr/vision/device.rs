@@ -1,6 +1,7 @@
 mod attention;
 
 use super::{Block, Conv, Norm, Vision, HIDDEN};
+use crate::ops::nn::Linear;
 use crate::vulkan::dense::{ResidentLinear, UploadedBuffers};
 use crate::vulkan::ops::{ArenaRegion, Qwen3Ops, TokenCommands};
 use crate::vulkan::{VulkanContext, VulkanError};
@@ -28,6 +29,18 @@ const ADD_POSITION: u32 = 6;
 const CLIP_EMBED: u32 = 7;
 const JOIN_FEATURES: u32 = 8;
 const PACK_VISUAL: u32 = 9;
+
+/// Upload one host-side projection to the device. The shared Vulkan layer
+/// takes the weight and the mode rather than the model-facing `Linear`,
+/// so the dependency runs from the model towards the shared layer.
+fn resident_tiled(
+    ops: &mut Qwen3Ops<'static>,
+    weights: &mut UploadedBuffers,
+    linear: &Linear<'_>,
+) -> Result<ResidentLinear> {
+    let binding = linear.binding();
+    ResidentLinear::upload_tiled(ops, weights, binding.weight, binding.mode)
+}
 
 fn word(region: ArenaRegion) -> u32 {
     (region.offset / 4) as u32
@@ -115,10 +128,10 @@ impl Layer {
         Ok(Self {
             params,
             window: layer.window,
-            qkv: ResidentLinear::upload_tiled(ops, weights, &layer.qkv)?,
-            projection: ResidentLinear::upload_tiled(ops, weights, &layer.proj)?,
-            up: ResidentLinear::upload_tiled(ops, weights, &layer.up)?,
-            down: ResidentLinear::upload_tiled(ops, weights, &layer.down)?,
+            qkv: resident_tiled(ops, weights, &layer.qkv)?,
+            projection: resident_tiled(ops, weights, &layer.proj)?,
+            up: resident_tiled(ops, weights, &layer.up)?,
+            down: resident_tiled(ops, weights, &layer.down)?,
         })
     }
 }
@@ -139,7 +152,7 @@ impl Convolution {
         conv: &Conv<'_>,
     ) -> Result<Self> {
         Ok(Self {
-            linear: ResidentLinear::upload_tiled(ops, weights, &conv.linear)?,
+            linear: resident_tiled(ops, weights, &conv.linear)?,
             channels: conv.cin,
             output_channels: conv.linear.n_out(),
             kernel: conv.k,
@@ -334,7 +347,7 @@ impl DeviceVision {
             .zip(clip_params)
             .map(|(layer, params)| Layer::upload(&mut ops, &mut weights, layer, params))
             .collect::<Result<_>>()?;
-        let projector = ResidentLinear::upload_tiled(&mut ops, &mut weights, &vision.projector)?;
+        let projector = resident_tiled(&mut ops, &mut weights, &vision.projector)?;
         Ok(Self {
             ops,
             _weights: weights,
