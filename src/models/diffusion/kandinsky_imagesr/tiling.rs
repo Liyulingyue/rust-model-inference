@@ -1,9 +1,12 @@
 use super::TILE;
 use image::RgbImage;
 
+pub(super) const OVERLAP_DIVISOR: usize = 4;
+
 pub(super) fn positions(length: usize, tile: usize) -> Vec<usize> {
     let end = length.saturating_sub(tile);
-    let mut starts: Vec<_> = (0..end).step_by(3 * tile / 4).collect();
+    let stride = (OVERLAP_DIVISOR - 1) * tile / OVERLAP_DIVISOR;
+    let mut starts: Vec<_> = (0..end).step_by(stride).collect();
     starts.push(end);
     starts
 }

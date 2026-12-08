@@ -19,10 +19,25 @@ use std::sync::Arc;
 
 const ARCH: &str = "kandinsky-imagesr";
 const TILE: usize = 1024;
-const LATENT: usize = TILE / 8;
+const LATENT: usize = TILE >> (vae::BLOCK_OUT_CHANNELS.len() - 1);
 const LATENT_CHANNELS: usize = 16;
-const SCALE: f32 = 0.3611;
+const VAE_SCALE: f64 = 0.3611;
 const WEIGHTS: &str = "diffusion_pytorch_model.safetensors";
+const TRANSFORMER_CLASS: &str = "KandinskyImageSRBakedTransformer3DModel";
+const DEFAULT_CREATIVITY: usize = 4;
+const CREATIVITY_PRESETS: [(usize, [f64; 9]); 3] = [
+    (
+        1,
+        [0.005, 0.015, 0.025, 0.035, 0.05, 0.07, 0.086, 0.10, 0.118],
+    ),
+    (2, [0.07, 0.086, 0.118, 0.134, 0.15, 0.18, 0.21, 0.27, 0.30]),
+    (
+        4,
+        [
+            0.17, 0.1885, 0.207, 0.2255, 0.244, 0.278, 0.312, 0.346, 0.38,
+        ],
+    ),
+];
 const TIMESTEPS: [f64; 26] = [
     0.005, 0.01, 0.015, 0.02, 0.025, 0.035, 0.05, 0.07, 0.086, 0.1, 0.118, 0.134, 0.15, 0.17, 0.18,
     0.1885, 0.207, 0.21, 0.2255, 0.244, 0.27, 0.278, 0.3, 0.312, 0.346, 0.38,
@@ -48,14 +63,10 @@ impl Default for Options {
 
 impl Options {
     fn timestep(self) -> Result<(usize, f32), String> {
-        let presets = match self.upscale_factor {
-            1 => [0.005, 0.015, 0.025, 0.035, 0.05, 0.07, 0.086, 0.10, 0.118],
-            2 => [0.07, 0.086, 0.118, 0.134, 0.15, 0.18, 0.21, 0.27, 0.30],
-            4 => [
-                0.17, 0.1885, 0.207, 0.2255, 0.244, 0.278, 0.312, 0.346, 0.38,
-            ],
-            _ => return Err("upscale_factor must be 1, 2 or 4".into()),
-        };
+        let (_, presets) = CREATIVITY_PRESETS
+            .iter()
+            .find(|(factor, _)| *factor == self.upscale_factor)
+            .ok_or("upscale_factor must be 1, 2 or 4")?;
         let t = match (self.creativity, self.one_step_t) {
             (Some(_), Some(_)) => {
                 return Err("creativity and one_step_t are mutually exclusive".into())
@@ -64,7 +75,7 @@ impl Options {
                 .get(level)
                 .ok_or("creativity must be between 0 and 8")?,
             (None, Some(value)) => value,
-            (None, None) => presets[4],
+            (None, None) => presets[DEFAULT_CREATIVITY],
         };
         let index = TIMESTEPS
             .iter()
@@ -95,7 +106,6 @@ pub struct Model {
     transformer: Box<dyn TensorSource>,
     vae: SafetensorSource,
     pool: Arc<ComputePool>,
-    cpu: rayon::ThreadPool,
     policy: ComputePolicy,
 }
 
@@ -119,22 +129,26 @@ impl Model {
         }
         let (transformer, config, vae_base): (Box<dyn TensorSource>, Value, _) = if path.is_dir() {
             let config = read_json(&path.join("model_index.json"))?;
+            let timesteps = CREATIVITY_PRESETS
+                .iter()
+                .map(|(factor, levels)| (factor.to_string(), json!(levels[DEFAULT_CREATIVITY])))
+                .collect();
             require(
                 &config,
                 &[
                     ("_class_name", json!("KandinskyImageSRPipeline")),
                     (
                         "transformer",
-                        json!([
-                            "kandinsky_image_sr",
-                            "KandinskyImageSRBakedTransformer3DModel"
-                        ]),
+                        json!(["kandinsky_image_sr", TRANSFORMER_CLASS]),
                     ),
                     ("vae", json!(["diffusers", "AutoencoderKL"])),
-                    ("upscale_factors", json!([1, 2, 4])),
-                    ("one_step_t_by_factor", json!({"1":0.05,"2":0.15,"4":0.244})),
+                    (
+                        "upscale_factors",
+                        json!(CREATIVITY_PRESETS.map(|(factor, _)| factor)),
+                    ),
+                    ("one_step_t_by_factor", Value::Object(timesteps)),
                     ("tile_size", json!(TILE)),
-                    ("overlap", json!(0.25)),
+                    ("overlap", json!(1.0 / tiling::OVERLAP_DIVISOR as f64)),
                     ("scale_factor", json!([1.0, 1.0, 1.0])),
                     ("text_sequence_length", json!(4)),
                 ],
@@ -144,10 +158,7 @@ impl Model {
             let config = read_json(&dit.join("config.json"))?;
             require(
                 &config,
-                &[(
-                    "_class_name",
-                    json!("KandinskyImageSRBakedTransformer3DModel"),
-                )],
+                &[("_class_name", json!(TRANSFORMER_CLASS))],
                 "transformer",
             )?;
             (
@@ -176,17 +187,17 @@ impl Model {
             &config,
             &[
                 ("attention_type", json!("regular")),
-                ("axes_dims", json!([32, 48, 48])),
+                ("axes_dims", json!(dit::AXES_DIMS)),
                 ("baked_latent_size", json!(LATENT)),
                 ("baked_timesteps", json!(TIMESTEPS)),
                 ("baked_visual_modulation", json!(true)),
-                ("ff_dim", json!(10240)),
+                ("ff_dim", json!(dit::FF)),
                 ("in_visual_dim", json!(LATENT_CHANNELS)),
                 ("out_visual_dim", json!(LATENT_CHANNELS)),
                 ("model_dim", json!(dit::WIDTH)),
-                ("num_visual_blocks", json!(50)),
-                ("patch_size", json!([1, 2, 2])),
-                ("time_dim", json!(512)),
+                ("num_visual_blocks", json!(dit::BLOCKS)),
+                ("patch_size", json!([1, dit::PATCH_SIDE, dit::PATCH_SIDE])),
+                ("time_dim", json!(dit::TIME_WIDTH)),
                 ("visual_cond", json!(false)),
             ],
             "transformer",
@@ -200,55 +211,14 @@ impl Model {
         let config = read_json(&vae_path.with_file_name("config.json")).map_err(|e| {
             format!("Kandinsky ImageSR needs the FLUX.1 VAE (provide --vae if separate): {e}")
         })?;
-        require(
-            &config,
-            &[
-                ("_class_name", json!("AutoencoderKL")),
-                ("in_channels", json!(3)),
-                ("out_channels", json!(3)),
-                ("latent_channels", json!(LATENT_CHANNELS)),
-                ("block_out_channels", json!([128, 256, 512, 512])),
-                (
-                    "down_block_types",
-                    json!([
-                        "DownEncoderBlock2D",
-                        "DownEncoderBlock2D",
-                        "DownEncoderBlock2D",
-                        "DownEncoderBlock2D"
-                    ]),
-                ),
-                (
-                    "up_block_types",
-                    json!([
-                        "UpDecoderBlock2D",
-                        "UpDecoderBlock2D",
-                        "UpDecoderBlock2D",
-                        "UpDecoderBlock2D"
-                    ]),
-                ),
-                ("layers_per_block", json!(2)),
-                ("norm_num_groups", json!(32)),
-                ("mid_block_add_attention", json!(true)),
-                ("act_fn", json!("silu")),
-                ("use_post_quant_conv", json!(false)),
-                ("use_quant_conv", json!(false)),
-                ("scaling_factor", json!(0.3611)),
-            ],
-            "FLUX.1 VAE",
-        )?;
+        validate_vae_config(&config)?;
         let vae = SafetensorSource::open(&[vae_path])?;
         dit::Dit::load(transformer.as_ref())?;
         vae::Vae::load(&vae)?;
-        let pool = Arc::new(ComputePool::new(threads));
-        let cpu = rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .build()
-            .map_err(|e| e.to_string())?;
         Ok(Self {
             transformer,
             vae,
-            pool,
-            cpu,
+            pool: Arc::new(ComputePool::new(threads)),
             policy,
         })
     }
@@ -257,12 +227,13 @@ impl Model {
         let (step, t) = options.timestep()?;
         let (width, height) = options.dimensions(image.width(), image.height())?;
         let factor = options.upscale_factor;
+        let vae_scale = VAE_SCALE as f32;
         let lq = TILE / factor;
         let tops = tiling::positions(image.height() as usize, lq);
         let lefts = tiling::positions(image.width() as usize, lq);
         let dit = dit::Dit::load(self.transformer.as_ref())?;
         let vae = vae::Vae::load(&self.vae)?;
-        let mut attention = math::Attention::new(&self.cpu, self.policy)?;
+        let mut attention = math::Attention::new(&self.pool, self.policy)?;
         let mut dit_exec = LinearExecutor::new(self.policy, dit.bindings(), 512, self.pool.clone())
             .map_err(|e| e.to_string())?;
         let mut vae_exec =
@@ -287,18 +258,18 @@ impl Model {
             for (col, &left) in lefts.iter().enumerate() {
                 let wx = tiling::hann(col == 0, col + 1 == lefts.len());
                 let pixels = tiling::tile(image, top, left, factor);
-                trace("tile", None, &[3, TILE, TILE], &pixels);
+                trace("tile", None, &[vae::IMAGE_CHANNELS, TILE, TILE], &pixels);
                 let mut latent = vae.encode(
                     &mut vae::Run {
                         linear: &mut vae_exec,
                         attention: &mut attention,
-                        cpu: &self.cpu,
+                        pool: &self.pool,
                         bf16_stats: true,
                     },
                     &pixels,
                 )?;
                 for value in &mut latent {
-                    *value *= SCALE;
+                    *value *= vae_scale;
                 }
                 trace("vae.encoded", None, &latent_shape, &latent);
                 let prediction = dit.forward(&latent, step, &mut dit_exec, &mut attention)?;
@@ -309,19 +280,24 @@ impl Model {
                 trace("latent.corrected", None, &latent_shape, &latent);
                 // This pipeline uses the VAE scale only. Its config's shift is not applied.
                 for value in &mut latent {
-                    *value = math::bf16(*value / SCALE);
+                    *value = math::bf16(*value / vae_scale);
                 }
                 let decoded = vae.decode(
                     &mut vae::Run {
                         linear: &mut vae_exec,
                         attention: &mut attention,
-                        cpu: &self.cpu,
+                        pool: &self.pool,
                         bf16_stats: false,
                     },
                     &latent,
                 )?;
                 super::common::require_finite(&decoded, "Kandinsky ImageSR VAE output")?;
-                trace("vae.decoded", None, &[3, TILE, TILE], &decoded);
+                trace(
+                    "vae.decoded",
+                    None,
+                    &[vae::IMAGE_CHANNELS, TILE, TILE],
+                    &decoded,
+                );
                 blend.add(&decoded, top * factor, left * factor, &wy, &wx);
             }
         }
@@ -336,6 +312,40 @@ impl Model {
 fn read_json(path: &Path) -> Result<Value, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("Read {}: {e}", path.display()))?;
     serde_json::from_slice(&bytes).map_err(|e| format!("Parse {}: {e}", path.display()))
+}
+
+fn validate_vae_config(config: &Value) -> Result<(), String> {
+    require(
+        config,
+        &[
+            ("_class_name", json!("AutoencoderKL")),
+            ("in_channels", json!(vae::IMAGE_CHANNELS)),
+            ("out_channels", json!(vae::IMAGE_CHANNELS)),
+            ("latent_channels", json!(LATENT_CHANNELS)),
+            ("block_out_channels", json!(vae::BLOCK_OUT_CHANNELS)),
+            (
+                "down_block_types",
+                json!(vec!["DownEncoderBlock2D"; vae::BLOCK_OUT_CHANNELS.len()]),
+            ),
+            (
+                "up_block_types",
+                json!(vec!["UpDecoderBlock2D"; vae::BLOCK_OUT_CHANNELS.len()]),
+            ),
+            ("layers_per_block", json!(vae::LAYERS_PER_BLOCK)),
+            ("norm_num_groups", json!(vae::GROUPS)),
+            ("mid_block_add_attention", json!(true)),
+            ("act_fn", json!("silu")),
+            ("use_post_quant_conv", json!(false)),
+            ("use_quant_conv", json!(false)),
+            ("sample_size", json!(TILE)),
+            ("scaling_factor", json!(VAE_SCALE)),
+            ("shift_factor", json!(0.1159)),
+            ("latents_mean", Value::Null),
+            ("latents_std", Value::Null),
+            ("force_upcast", json!(true)),
+        ],
+        "FLUX.1 VAE",
+    )
 }
 
 fn require(json: &Value, fields: &[(&str, Value)], component: &str) -> Result<(), String> {
@@ -363,6 +373,46 @@ fn trace(_name: &str, _layer: Option<usize>, _shape: &[usize], _values: &[f32]) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_vae_configs_that_differ_from_the_published_contract() {
+        let released = json!({
+            "_class_name": "AutoencoderKL",
+            "in_channels": 3,
+            "out_channels": 3,
+            "latent_channels": 16,
+            "block_out_channels": [128, 256, 512, 512],
+            "down_block_types": ["DownEncoderBlock2D", "DownEncoderBlock2D", "DownEncoderBlock2D", "DownEncoderBlock2D"],
+            "up_block_types": ["UpDecoderBlock2D", "UpDecoderBlock2D", "UpDecoderBlock2D", "UpDecoderBlock2D"],
+            "layers_per_block": 2,
+            "norm_num_groups": 32,
+            "mid_block_add_attention": true,
+            "act_fn": "silu",
+            "use_post_quant_conv": false,
+            "use_quant_conv": false,
+            "sample_size": 1024,
+            "scaling_factor": 0.3611,
+            "shift_factor": 0.1159,
+            "latents_mean": null,
+            "latents_std": null,
+            "force_upcast": true
+        });
+        validate_vae_config(&released).unwrap();
+        for (field, value) in [
+            ("force_upcast", json!(false)),
+            ("sample_size", json!(512)),
+            ("scaling_factor", json!(0.18215)),
+            ("shift_factor", json!(0.5)),
+            ("latents_mean", json!([0.0])),
+            ("latents_std", json!([1.0])),
+        ] {
+            let mut config = released.clone();
+            config[field] = value;
+            let error = validate_vae_config(&config)
+                .expect_err(&format!("changed {field} should be rejected"));
+            assert!(error.contains(field), "{error}");
+        }
+    }
 
     #[test]
     fn resolves_calibrated_defaults_and_rejects_unbaked_strength() {

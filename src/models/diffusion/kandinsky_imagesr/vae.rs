@@ -1,12 +1,16 @@
-use super::math::{bf16, floats, round, Attention, Projection};
+use super::math::{bf16, floats, for_each_chunk_mut, round, Attention, Projection};
 use super::{trace, LATENT, LATENT_CHANNELS, TILE};
 use crate::compute::linear::{LinearBinding, LinearExecutor};
 use crate::core::tensor::TensorSource;
 use crate::ops::nn::group_norm_ncthw;
 use crate::ops::{sum_f32, sum_sq_centered_f32};
-use rayon::prelude::*;
+use crate::ComputePool;
 
-const GROUPS: usize = 32;
+pub(super) const BLOCK_OUT_CHANNELS: [usize; 4] = [128, 256, 512, 512];
+pub(super) const MID_CHANNELS: usize = BLOCK_OUT_CHANNELS[BLOCK_OUT_CHANNELS.len() - 1];
+pub(super) const LAYERS_PER_BLOCK: usize = 2;
+pub(super) const GROUPS: usize = 32;
+pub(super) const IMAGE_CHANNELS: usize = 3;
 const GROUP_NORM_EPS: f32 = 1e-6;
 
 struct Norm {
@@ -48,30 +52,26 @@ impl Norm {
         let group_channels = channels / GROUPS;
         let group_len = group_channels * plane;
         let mut out = vec![0.0; x.len()];
-        run.cpu.install(|| {
-            out.par_chunks_mut(group_len)
-                .zip(x.par_chunks(group_len))
+        for_each_chunk_mut(run.pool, &mut out, group_len, |group, out| {
+            let input = &x[group * group_len..(group + 1) * group_len];
+            let mean = (sum_f32(input) / group_len as f64) as f32;
+            let var = (sum_sq_centered_f32(input, mean) / group_len as f64) as f32;
+            // Outside autocast, the encoder's GroupNorm stores its moments in BF16.
+            let inverse = bf16((var + bf16(GROUP_NORM_EPS)).sqrt().recip());
+            let mean = bf16(mean);
+            for (i, (dst, src)) in out
+                .chunks_exact_mut(plane)
+                .zip(input.chunks_exact(plane))
                 .enumerate()
-                .for_each(|(group, (out, input))| {
-                    let mean = (sum_f32(input) / group_len as f64) as f32;
-                    let var = (sum_sq_centered_f32(input, mean) / group_len as f64) as f32;
-                    // Outside autocast, the encoder's GroupNorm stores its moments in BF16.
-                    let inverse = bf16((var + bf16(GROUP_NORM_EPS)).sqrt().recip());
-                    let mean = bf16(mean);
-                    for (i, (dst, src)) in out
-                        .chunks_exact_mut(plane)
-                        .zip(input.chunks_exact(plane))
-                        .enumerate()
-                    {
-                        let channel = group * group_channels + i;
-                        let scale = inverse * self.weight[channel];
-                        let shift = self.bias[channel] - scale * mean;
-                        for (out, &x) in dst.iter_mut().zip(src) {
-                            *out = x * scale + shift;
-                        }
-                    }
-                    round(out);
-                });
+            {
+                let channel = group * group_channels + i;
+                let scale = inverse * self.weight[channel];
+                let shift = self.bias[channel] - scale * mean;
+                for (out, &x) in dst.iter_mut().zip(src) {
+                    *out = x * scale + shift;
+                }
+            }
+            round(out);
         });
         Ok(out)
     }
@@ -133,30 +133,25 @@ impl<'a> Conv<'a> {
         for start in (0..area).step_by(tile) {
             let count = (area - start).min(tile);
             let patches = &mut patches[..count * width];
-            run.cpu.install(|| {
-                patches
-                    .par_chunks_mut(width)
+            for_each_chunk_mut(run.pool, patches, width, |i, patch| {
+                let pixel = start + i;
+                let y = (pixel / out_side * stride) as isize - pad as isize;
+                let x0 = (pixel % out_side * stride) as isize - pad as isize;
+                for (channel, kernel) in patch
+                    .chunks_exact_mut(self.kernel * self.kernel)
                     .enumerate()
-                    .for_each(|(i, patch)| {
-                        let pixel = start + i;
-                        let y = (pixel / out_side * stride) as isize - pad as isize;
-                        let x0 = (pixel % out_side * stride) as isize - pad as isize;
-                        for (channel, kernel) in patch
-                            .chunks_exact_mut(self.kernel * self.kernel)
-                            .enumerate()
-                        {
-                            let plane = &x[channel * side * side..(channel + 1) * side * side];
-                            for (j, value) in kernel.iter_mut().enumerate() {
-                                let iy = (y + (j / self.kernel) as isize) as usize;
-                                let ix = (x0 + (j % self.kernel) as isize) as usize;
-                                *value = if iy < side && ix < side {
-                                    plane[iy * side + ix]
-                                } else {
-                                    0.0
-                                };
-                            }
-                        }
-                    });
+                {
+                    let plane = &x[channel * side * side..(channel + 1) * side * side];
+                    for (j, value) in kernel.iter_mut().enumerate() {
+                        let iy = (y + (j / self.kernel) as isize) as usize;
+                        let ix = (x0 + (j % self.kernel) as isize) as usize;
+                        *value = if iy < side && ix < side {
+                            plane[iy * side + ix]
+                        } else {
+                            0.0
+                        };
+                    }
+                }
             });
             let projected = &mut projected[..count * self.output];
             self.linear.project(run.linear, patches, projected, true)?;
@@ -234,10 +229,8 @@ struct Middle<'a> {
 }
 
 impl<'a> Middle<'a> {
-    const CHANNELS: usize = 512;
-
     fn load(source: &'a dyn TensorSource, prefix: &str) -> Result<Self, String> {
-        let channels = Self::CHANNELS;
+        let channels = MID_CHANNELS;
         let attention = |name| format!("{prefix}.mid_block.attentions.0.{name}");
         let projection =
             |name| Projection::load(source, &attention(name), &[channels as u64], channels, true);
@@ -276,16 +269,16 @@ impl<'a> Middle<'a> {
         let area = side * side;
         let mut norm = self.norm.forward(run, &x, side)?;
         round(&mut norm);
-        let rows = transpose(&norm, Self::CHANNELS, area);
+        let rows = transpose(&norm, MID_CHANNELS, area);
         drop(norm);
         let q = self.q.forward(run.linear, &rows)?;
         let k = self.k.forward(run.linear, &rows)?;
         let v = self.v.forward(run.linear, &rows)?;
         drop(rows);
-        let attended = run.attention.run(&q, &k, &v, 1, Self::CHANNELS)?;
+        let attended = run.attention.run(&q, &k, &v, 1, MID_CHANNELS)?;
         drop((q, k, v));
         let projected = self.out.forward(run.linear, &attended)?;
-        add(&mut x, &transpose(&projected, area, Self::CHANNELS));
+        add(&mut x, &transpose(&projected, area, MID_CHANNELS));
         self.last.forward(run, x, side)
     }
 }
@@ -305,60 +298,61 @@ struct Half<'a> {
 
 impl<'a> Half<'a> {
     fn load(source: &'a dyn TensorSource, encode: bool) -> Result<Self, String> {
-        let (name, direction, resamples, channels, blocks, input, output) = if encode {
+        let mut channels = BLOCK_OUT_CHANNELS;
+        let (name, direction, resamples, blocks, input, output) = if encode {
             (
                 "encoder",
                 "down",
                 "downsamplers",
-                [128, 128, 256, 512, 512],
-                2,
-                3,
+                LAYERS_PER_BLOCK,
+                IMAGE_CHANNELS,
                 2 * LATENT_CHANNELS,
             )
         } else {
+            channels.reverse();
             (
                 "decoder",
                 "up",
                 "upsamplers",
-                [512, 512, 512, 256, 128],
-                3,
+                LAYERS_PER_BLOCK + 1,
                 LATENT_CHANNELS,
-                3,
+                IMAGE_CHANNELS,
             )
         };
-        let mut stages = Vec::new();
-        for (i, pair) in channels.windows(2).enumerate() {
+        let mut stages = Vec::with_capacity(channels.len());
+        let mut stage_input = channels[0];
+        for (i, stage_output) in channels.into_iter().enumerate() {
             let p = format!("{name}.{direction}_blocks.{i}");
-            let [input, output] = [pair[0], pair[1]];
             let blocks = (0..blocks)
                 .map(|j| {
                     Resnet::load(
                         source,
                         &format!("{p}.resnets.{j}"),
-                        if j == 0 { input } else { output },
-                        output,
+                        if j == 0 { stage_input } else { stage_output },
+                        stage_output,
                     )
                 })
                 .collect::<Result<_, _>>()?;
-            let resample = (i < 3)
+            let resample = (i + 1 < channels.len())
                 .then(|| {
                     Conv::load(
                         source,
                         &format!("{p}.{resamples}.0.conv"),
-                        output,
-                        output,
+                        stage_output,
+                        stage_output,
                         3,
                     )
                 })
                 .transpose()?;
             stages.push(Stage { blocks, resample });
+            stage_input = stage_output;
         }
         Ok(Self {
             input: Conv::load(source, &format!("{name}.conv_in"), input, channels[0], 3)?,
             stages,
             middle: Middle::load(source, name)?,
-            norm: Norm::load(source, &format!("{name}.conv_norm_out"), channels[4])?,
-            output: Conv::load(source, &format!("{name}.conv_out"), channels[4], output, 3)?,
+            norm: Norm::load(source, &format!("{name}.conv_norm_out"), stage_input)?,
+            output: Conv::load(source, &format!("{name}.conv_out"), stage_input, output, 3)?,
         })
     }
 
@@ -393,7 +387,7 @@ impl<'a> Half<'a> {
                     x = conv.forward(run, &x, side, true)?;
                     side /= 2;
                 } else {
-                    x = upsample(&x, side, run.cpu);
+                    x = upsample(&x, side, run.pool);
                     side *= 2;
                     x = conv.forward(run, &x, side, false)?;
                 }
@@ -418,7 +412,7 @@ impl<'a> Half<'a> {
 pub(super) struct Run<'r, 'm, 'a> {
     pub linear: &'r mut LinearExecutor<'m, 'a>,
     pub attention: &'r mut Attention<'m>,
-    pub cpu: &'m rayon::ThreadPool,
+    pub pool: &'m ComputePool,
     pub bf16_stats: bool,
 }
 
@@ -478,19 +472,16 @@ fn transpose(x: &[f32], rows: usize, cols: usize) -> Vec<f32> {
     out
 }
 
-fn upsample(x: &[f32], side: usize, pool: &rayon::ThreadPool) -> Vec<f32> {
+fn upsample(x: &[f32], side: usize, pool: &ComputePool) -> Vec<f32> {
     let plane = side * side;
     let mut out = vec![0.0; x.len() * 4];
-    pool.install(|| {
-        out.par_chunks_mut(plane * 4)
-            .zip(x.par_chunks(plane))
-            .for_each(|(out, input)| {
-                for (y, row) in out.chunks_exact_mut(2 * side).enumerate() {
-                    for (x, pair) in row.chunks_exact_mut(2).enumerate() {
-                        pair.fill(input[y / 2 * side + x]);
-                    }
-                }
-            });
+    for_each_chunk_mut(pool, &mut out, plane * 4, |channel, out| {
+        let input = &x[channel * plane..(channel + 1) * plane];
+        for (y, row) in out.chunks_exact_mut(2 * side).enumerate() {
+            for (x, pair) in row.chunks_exact_mut(2).enumerate() {
+                pair.fill(input[y / 2 * side + x]);
+            }
+        }
     });
     out
 }
@@ -499,16 +490,12 @@ fn upsample(x: &[f32], side: usize, pool: &rayon::ThreadPool) -> Vec<f32> {
 mod tests {
     use super::*;
     use crate::compute::ComputePolicy;
-    use crate::core::thread_pool::ComputePool;
     use crate::ops::kernel::{QuantizedTensor, Weight};
     use std::sync::Arc;
 
     #[test]
     fn encoder_group_norm_matches_the_macos_reference() {
-        let cpu = rayon::ThreadPoolBuilder::new()
-            .num_threads(1)
-            .build()
-            .unwrap();
+        let pool = Arc::new(ComputePool::new(1));
         let weight = Weight::from_quantized(QuantizedTensor::F32 {
             data: vec![1.0],
             n_in: 1,
@@ -518,14 +505,14 @@ mod tests {
             ComputePolicy::Cpu,
             vec![LinearBinding::weight_only(&weight)],
             1,
-            Arc::new(ComputePool::new(1)),
+            Arc::clone(&pool),
         )
         .unwrap();
-        let mut attention = Attention::new(&cpu, ComputePolicy::Cpu).unwrap();
+        let mut attention = Attention::new(&pool, ComputePolicy::Cpu).unwrap();
         let run = Run {
             linear: &mut linear,
             attention: &mut attention,
-            cpu: &cpu,
+            pool: &pool,
             bf16_stats: true,
         };
         let norm = Norm {

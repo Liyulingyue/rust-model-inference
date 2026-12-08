@@ -5,13 +5,18 @@ use crate::core::tensor::TensorSource;
 use crate::ops::{dot_f32, gelu_erf_inplace, rms_norm_inplace, sum_f32, sum_sq_centered_f32};
 
 pub(super) const WIDTH: usize = 2560;
-const FF: usize = 10240;
-const HEADS: usize = 20;
-const HEAD_DIM: usize = 128;
-const TIME_WIDTH: usize = 512;
-const GRID: usize = LATENT / 2;
+pub(super) const FF: usize = 10240;
+pub(super) const BLOCKS: usize = 50;
+pub(super) const TIME_WIDTH: usize = 512;
+pub(super) const PATCH_SIDE: usize = 2;
+const SPATIAL_AXIS_DIM: usize = 48;
+pub(super) const AXES_DIMS: [usize; 3] = [32, SPATIAL_AXIS_DIM, SPATIAL_AXIS_DIM];
+const HEAD_DIM: usize = AXES_DIMS[0] + AXES_DIMS[1] + AXES_DIMS[2];
+const HEADS: usize = WIDTH / HEAD_DIM;
+const GRID: usize = LATENT / PATCH_SIDE;
 pub(super) const TOKENS: usize = GRID * GRID;
-const PATCH_WIDTH: usize = LATENT_CHANNELS * 4;
+const PATCH_AREA: usize = PATCH_SIDE * PATCH_SIDE;
+const PATCH_WIDTH: usize = LATENT_CHANNELS * PATCH_AREA;
 
 struct Block<'a> {
     q: Projection<'a>,
@@ -40,8 +45,8 @@ impl<'a> Dit<'a> {
         let linear = |name: &str, input, output, bias| {
             Projection::load(source, name, &[input], output, bias)
         };
-        let mut blocks = Vec::with_capacity(50);
-        for i in 0..50 {
+        let mut blocks = Vec::with_capacity(BLOCKS);
+        for i in 0..BLOCKS {
             let prefix = format!("visual_transformer_blocks.{i}");
             let attn = |name| format!("{prefix}.self_attention.{name}");
             let project = |name| linear(&attn(name), WIDTH as u64, WIDTH, true);
@@ -172,7 +177,7 @@ impl<'a> Dit<'a> {
             round(&mut hidden);
             let projected = block.down.forward(exec, &hidden)?;
             gated_add(&mut x, &projected, &m[5 * WIDTH..]);
-            if matches!(index, 0 | 24 | 49) {
+            if index == 0 || index == BLOCKS / 2 - 1 || index == BLOCKS - 1 {
                 trace("dit.block", Some(index), &[TOKENS, WIDTH], &x);
             }
         }
@@ -213,10 +218,11 @@ fn gated_add(target: &mut [f32], branch: &[f32], gate: &[f32]) {
 }
 
 fn rotary_table() -> Vec<[(f32, f32); HEAD_DIM / 2]> {
-    let axes: Vec<[(f32, f32); 24]> = (0..GRID)
+    const SPATIAL_PAIRS: usize = SPATIAL_AXIS_DIM / 2;
+    let axes: Vec<[(f32, f32); SPATIAL_PAIRS]> = (0..GRID)
         .map(|position| {
             std::array::from_fn(|i| {
-                let frequency = (-10000.0f32.ln() * i as f32 / 24.0).exp();
+                let frequency = (-10000.0f32.ln() * i as f32 / SPATIAL_PAIRS as f32).exp();
                 (position as f32 * frequency).sin_cos()
             })
         })
@@ -225,8 +231,10 @@ fn rotary_table() -> Vec<[(f32, f32); HEAD_DIM / 2]> {
         .map(|token| {
             let (y, x) = (token / GRID, token % GRID);
             let mut angles = [(0.0, 1.0); HEAD_DIM / 2];
-            angles[16..40].copy_from_slice(&axes[y]);
-            angles[40..].copy_from_slice(&axes[x]);
+            let y_start = AXES_DIMS[0] / 2;
+            let x_start = y_start + SPATIAL_PAIRS;
+            angles[y_start..x_start].copy_from_slice(&axes[y]);
+            angles[x_start..].copy_from_slice(&axes[x]);
             angles
         })
         .collect()
@@ -247,26 +255,26 @@ fn rotate_heads(input: &mut [f32], norm: &[f32], rope: &[[(f32, f32); HEAD_DIM /
 }
 
 fn pack(latent: &[f32], side: usize) -> Vec<f32> {
-    let grid = side / 2;
+    let grid = side / PATCH_SIDE;
     let mut out = vec![0.0; latent.len()];
     for (token, patch) in out.chunks_exact_mut(PATCH_WIDTH).enumerate() {
-        let (y, x) = (2 * (token / grid), 2 * (token % grid));
+        let (y, x) = (PATCH_SIDE * (token / grid), PATCH_SIDE * (token % grid));
         for (i, value) in patch.iter_mut().enumerate() {
             let (sub, c) = (i / LATENT_CHANNELS, i % LATENT_CHANNELS);
-            *value = latent[(c * side + y + sub / 2) * side + x + sub % 2];
+            *value = latent[(c * side + y + sub / PATCH_SIDE) * side + x + sub % PATCH_SIDE];
         }
     }
     out
 }
 
 fn unpack(patches: &[f32], side: usize) -> Vec<f32> {
-    let grid = side / 2;
+    let grid = side / PATCH_SIDE;
     let mut out = vec![0.0; patches.len()];
     for (token, patch) in patches.chunks_exact(PATCH_WIDTH).enumerate() {
-        let (y, x) = (2 * (token / grid), 2 * (token % grid));
+        let (y, x) = (PATCH_SIDE * (token / grid), PATCH_SIDE * (token % grid));
         for (i, &value) in patch.iter().enumerate() {
-            let (c, sub) = (i / 4, i % 4);
-            out[(c * side + y + sub / 2) * side + x + sub % 2] = value;
+            let (c, sub) = (i / PATCH_AREA, i % PATCH_AREA);
+            out[(c * side + y + sub / PATCH_SIDE) * side + x + sub % PATCH_SIDE] = value;
         }
     }
     out

@@ -3,13 +3,42 @@ use crate::compute::{ComputePolicy, UsedBackend};
 use crate::core::tensor::{GGMLType, TensorSource};
 use crate::ops::kernel::{QuantizedTensor, Weight};
 use crate::ops::nn::{attention_on_cpu, load_float_values, AttentionSpec};
-use rayon::prelude::*;
+use crate::ComputePool;
+use std::sync::Mutex;
 
 pub(super) fn bf16(value: f32) -> f32 {
     crate::ops::bf16_to_f32(crate::ops::f32_to_bf16(value))
 }
 
 pub(super) use crate::ops::bf16_round_inplace as round;
+
+pub(super) fn for_each_chunk_mut<T: Send>(
+    pool: &ComputePool,
+    output: &mut [T],
+    chunk_len: usize,
+    f: impl Fn(usize, &mut [T]) + Sync,
+) {
+    let chunks = output.len().div_ceil(chunk_len);
+    if chunks <= 1 || pool.n_threads() == 1 {
+        for (i, chunk) in output.chunks_mut(chunk_len).enumerate() {
+            f(i, chunk);
+        }
+        return;
+    }
+    let per_worker = chunks.div_ceil(pool.n_threads());
+    // Each worker owns a disjoint partition for the duration of the dispatch.
+    let partitions: Vec<_> = output
+        .chunks_mut(per_worker * chunk_len)
+        .map(Mutex::new)
+        .collect();
+    pool.compute(|worker, _| {
+        if let Some(partition) = partitions.get(worker) {
+            for (i, chunk) in partition.lock().unwrap().chunks_mut(chunk_len).enumerate() {
+                f(worker * per_worker + i, chunk);
+            }
+        }
+    });
+}
 
 pub(super) fn floats(
     source: &dyn TensorSource,
@@ -120,14 +149,14 @@ fn finish_projection(output: &mut [f32], bias: Option<&[f32]>, convolution: bool
 }
 
 pub(super) struct Attention<'a> {
-    cpu: &'a rayon::ThreadPool,
+    pool: &'a ComputePool,
     policy: ComputePolicy,
     #[cfg(feature = "vulkan")]
     gpu: Option<crate::vulkan::ops::AttentionRuntime>,
 }
 
 impl<'a> Attention<'a> {
-    pub(super) fn new(cpu: &'a rayon::ThreadPool, policy: ComputePolicy) -> Result<Self, String> {
+    pub(super) fn new(pool: &'a ComputePool, policy: ComputePolicy) -> Result<Self, String> {
         #[cfg(feature = "vulkan")]
         let gpu = policy
             .context_with(|| {
@@ -135,14 +164,14 @@ impl<'a> Attention<'a> {
                     .context()
                     .map_err(|e| e.to_string())?
                     .ok_or("Vulkan attention requires a device")?;
-                let max_elements = (super::LATENT * super::LATENT * 512)
+                let max_elements = (super::LATENT * super::LATENT * super::vae::MID_CHANNELS)
                     .max(super::dit::TOKENS * super::dit::WIDTH);
                 crate::vulkan::ops::AttentionRuntime::new(context, (max_elements, max_elements))
                     .map_err(|e| e.to_string())
             })
             .map_err(|e| e.to_string())?;
         Ok(Self {
-            cpu,
+            pool,
             policy,
             #[cfg(feature = "vulkan")]
             gpu,
@@ -200,22 +229,25 @@ impl<'a> Attention<'a> {
         }
         self.policy
             .trace("kandinsky_imagesr.attention", UsedBackend::Cpu, tokens);
-        let chunks = self.cpu.install(|| {
-            q.par_chunks(width * 16)
-                .map(|queries| {
-                    attention_on_cpu(
-                        queries,
-                        k,
-                        v,
-                        AttentionSpec {
-                            query_tokens: queries.len() / width,
-                            ..spec
-                        },
-                    )
-                })
-                .collect::<Result<Vec<_>, _>>()
-        })?;
-        let mut output: Vec<_> = chunks.into_iter().flatten().collect();
+        let batch_width = width * 16;
+        let mut chunks = vec![Ok(Vec::new()); q.len().div_ceil(batch_width)];
+        for_each_chunk_mut(self.pool, &mut chunks, 1, |batch, chunk| {
+            let start = batch * batch_width;
+            let queries = &q[start..(start + batch_width).min(q.len())];
+            chunk[0] = attention_on_cpu(
+                queries,
+                k,
+                v,
+                AttentionSpec {
+                    query_tokens: queries.len() / width,
+                    ..spec
+                },
+            );
+        });
+        let mut output = Vec::with_capacity(q.len());
+        for chunk in chunks {
+            output.extend(chunk?);
+        }
         round(&mut output);
         Ok(output)
     }
@@ -224,6 +256,41 @@ impl<'a> Attention<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpu_attention_preserves_query_order_with_a_partial_batch() {
+        let tokens = 65;
+        let (heads, dim) = (2, 4);
+        let values: Vec<_> = (0..tokens * heads * dim)
+            .map(|i| (i % 73) as f32 / 32.0 - 1.0)
+            .collect();
+        let spec = AttentionSpec {
+            query_tokens: tokens,
+            key_tokens: tokens,
+            query_heads: heads,
+            key_value_heads: heads,
+            head_dim: dim,
+            causal: false,
+            scale: (dim as f32).sqrt().recip(),
+        };
+        let mut expected = attention_on_cpu(&values, &values, &values, spec).unwrap();
+        round(&mut expected);
+        let pool = ComputePool::new(3);
+        let mut attention = Attention::new(&pool, ComputePolicy::Cpu).unwrap();
+        let actual = attention
+            .run(&values, &values, &values, heads, dim)
+            .unwrap();
+        assert_eq!(actual.len(), expected.len());
+        for (i, (actual, expected)) in actual.into_iter().zip(expected).enumerate() {
+            assert!(
+                (actual - expected).abs() < 1e-5,
+                "element {i}: {actual} vs {expected}"
+            );
+        }
+        assert!(attention
+            .run(&values, &values, &values[..8], heads, dim)
+            .is_err());
+    }
 
     #[test]
     fn convolution_matches_the_reference_bias_cast() {

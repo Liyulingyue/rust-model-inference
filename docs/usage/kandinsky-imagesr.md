@@ -15,7 +15,7 @@ bundle=models/Kandinsky-ImageSR-2.0
 
 Pass `--image -` to read encoded image bytes from stdin. Use `--overwrite` to replace an existing output. Creativity accepts integers from 0 to 8. To select a timestep directly, pass `--one-step-t T` with a value from the baked schedule. The two strength options are mutually exclusive.
 
-Use `--model <transformer.gguf> --vae "$bundle/vae"` with the official Q8_0 GGUF or a converted transformer. The VAE may also live in a sibling `vae/` directory beside the GGUF. Both components keep their supplied `config.json` beside the safetensors file.
+Use `--model <transformer.gguf> --vae "$bundle/vae"` with the official Q8_0 GGUF or a converted transformer. The VAE may also live in a sibling `vae/` directory beside the GGUF. GGUF stores the transformer config in metadata. Keep the supplied FLUX.1 VAE `config.json` beside its safetensors file in either layout. Startup rejects incompatible model settings.
 
 ## HTTP
 
@@ -29,7 +29,7 @@ python3 -c 'import base64,json,sys; print(json.dumps({
     -H 'Content-Type: application/json' --data-binary @- -o output.png
 ```
 
-The route takes inline base64 or a base64 data URL and returns `image/png`. Request options are `upscale_factor`, `creativity`, and `one_step_t`. A server in this mode allows one active render and responds with HTTP 429 while it is busy. The CLI and HTTP limits are 16 MiB for the encoded input and 64 Mi pixels for the output. The decoder applies EXIF orientation and converts embedded RGB and grayscale ICC profiles to sRGB. Convert CMYK inputs to sRGB before submitting them.
+The route takes inline base64 or a base64 data URL and returns `image/png`. Request options are `upscale_factor`, `creativity`, and `one_step_t`. A server in this mode allows one active render and responds with HTTP 429 while it is busy. The CLI and HTTP limits are 16 MiB for the encoded input and 64 Mi pixels for the output. The decoder applies EXIF orientation and converts embedded RGB and grayscale ICC profiles to sRGB. An unusable profile produces a CLI error or HTTP 400. Convert CMYK inputs to sRGB before submitting them.
 
 ## Weights and compute
 

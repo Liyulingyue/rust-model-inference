@@ -63,12 +63,19 @@ pub(super) fn load(o: &CliOptions) -> Result<Model, String> {
     Model::open(&o.model, o.vae.as_deref(), threads, o.compute_policy())
 }
 
-fn convert_to_srgb(image: &DynamicImage, icc_profile: &[u8]) -> Option<RgbImage> {
-    let profile = ColorProfile::new_from_slice(icc_profile).ok()?;
+fn convert_to_srgb(image: &DynamicImage, icc_profile: &[u8]) -> Result<RgbImage, String> {
+    let profile = ColorProfile::new_from_slice(icc_profile)
+        .map_err(|e| format!("Invalid ICC profile: {e}"))?;
     let (input, layout) = match (profile.color_space, image.color().has_color()) {
         (DataColorSpace::Rgb, true) => (image.to_rgb8().into_raw(), Layout::Rgb),
         (DataColorSpace::Gray, false) => (image.to_luma8().into_raw(), Layout::Gray),
-        _ => return None,
+        _ => {
+            return Err(format!(
+                "Unsupported ICC profile color space {:?} for {:?} image",
+                profile.color_space,
+                image.color()
+            ));
+        }
     };
     let transform = profile
         .create_transform_8bit(
@@ -80,10 +87,12 @@ fn convert_to_srgb(image: &DynamicImage, icc_profile: &[u8]) -> Option<RgbImage>
                 ..Default::default()
             },
         )
-        .ok()?;
+        .map_err(|e| format!("Create ICC profile conversion to sRGB: {e}"))?;
     let mut rgb = RgbImage::new(image.width(), image.height());
-    transform.transform(&input, &mut rgb).ok()?;
-    Some(rgb)
+    transform
+        .transform(&input, &mut rgb)
+        .map_err(|e| format!("Apply ICC profile conversion to sRGB: {e}"))?;
+    Ok(rgb)
 }
 
 pub(super) fn decode(bytes: &[u8], options: Options) -> Result<RgbImage, String> {
@@ -98,13 +107,15 @@ pub(super) fn decode(bytes: &[u8], options: Options) -> Result<RgbImage, String>
     let (width, height) = decoder.dimensions();
     options.dimensions(width, height)?;
     let orientation = decoder.orientation().map_err(|e| e.to_string())?;
-    let profile = decoder.icc_profile().ok().flatten();
+    let profile = decoder
+        .icc_profile()
+        .map_err(|e| format!("Read embedded ICC profile: {e}"))?;
     let mut image = DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
     image.apply_orientation(orientation);
-    let converted = profile
-        .as_deref()
-        .and_then(|bytes| convert_to_srgb(&image, bytes));
-    Ok(converted.unwrap_or_else(|| image.into_rgb8()))
+    match profile {
+        Some(profile) => convert_to_srgb(&image, &profile),
+        None => Ok(image.into_rgb8()),
+    }
 }
 
 pub fn run_cli(o: &CliOptions) -> Result<(), String> {
@@ -188,6 +199,23 @@ mod tests {
                     "{actual} != {expected}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn rejects_unusable_embedded_icc_profiles() {
+        use image::ExtendedColorType::Rgb8;
+        for profile in [
+            vec![0; 16],
+            ColorProfile::new_gray_with_gamma(1.0).encode().unwrap(),
+        ] {
+            let mut bytes = Vec::new();
+            let mut encoder = image::codecs::png::PngEncoder::new(&mut bytes);
+            encoder.set_icc_profile(profile).unwrap();
+            encoder.write_image(&[192, 100, 64], 1, 1, Rgb8).unwrap();
+            let error = decode(&bytes, Options::default())
+                .expect_err("an unusable ICC profile should reject the image");
+            assert!(error.contains("ICC profile"), "{error}");
         }
     }
 
