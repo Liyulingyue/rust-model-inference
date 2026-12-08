@@ -85,8 +85,10 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       lossy 门槛下 CPU 108/570、设备 113/570（104 条两边都失败），偏差从 visit 47 起不再回收。
       两条后端彼此很接近（同一检查点 relative_rmse 差的中位数 6.4e-4，设备侧多出的失败 9 条
       少于 CPU 多出的 4 条的两倍），差别与设备侧 Q8_0 int8 激活一致。
-      选项：① 逐层定位 visit 47 之后的偏差来源（parity trace 现在逐 visit 对齐了，可直接用）；
-      ② 记录 top-k 命中率而不是 argmax，让近似平局不再翻转判定。
+      **2026-12-08 逐层定位完成**：visit 47 **不是**偏差起点，偏差从 visit 0 就存在并单调累积
+      （见 `tools/oracle/sensenova_loop/validation.md` 的「Q8_0 偏差的来源」一节）。失败之所以
+      从 visit 47 起显形，是因为 lossy 门槛此时才被越过，而不是那一层出了新问题。
+      选项：① 记录 top-k 命中率而不是 argmax，让近似平局不再翻转判定。
 - [x] **F32 权重的字节序防线要从运行时 cfg 变成编译期分支** — `src/ops/kernel/f32/mod.rs` 的
       `from_le_bytes` 用 `cfg!(target_endian = "little")` 决定是否把 GGUF 字节重解释成 `&[f32]`；
       而 `bytemuck::try_cast_slice` **只校验长度和对齐、不看字节序**，所以那个 `cfg!` 是**唯一**的
