@@ -350,10 +350,12 @@ fn validate_vae_config(config: &Value) -> Result<(), String> {
 
 fn require(json: &Value, fields: &[(&str, Value)], component: &str) -> Result<(), String> {
     for (key, expected) in fields {
-        if &json[*key] != expected {
+        let actual = json
+            .get(*key)
+            .ok_or_else(|| format!("Missing Kandinsky ImageSR {component} {key}"))?;
+        if actual != expected {
             return Err(format!(
-                "Invalid Kandinsky ImageSR {component} {key}: got {}, expected {expected}",
-                json[*key]
+                "Invalid Kandinsky ImageSR {component} {key}: got {actual}, expected {expected}"
             ));
         }
     }
@@ -398,6 +400,15 @@ mod tests {
             "force_upcast": true
         });
         validate_vae_config(&released).unwrap();
+        for field in ["latents_mean", "latents_std"] {
+            let mut config = released.clone();
+            config.as_object_mut().unwrap().remove(field);
+            let error = validate_vae_config(&config).expect_err("missing VAE field must fail");
+            assert_eq!(
+                error,
+                format!("Missing Kandinsky ImageSR FLUX.1 VAE {field}")
+            );
+        }
         for (field, value) in [
             ("force_upcast", json!(false)),
             ("sample_size", json!(512)),

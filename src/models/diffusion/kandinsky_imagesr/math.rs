@@ -12,12 +12,16 @@ pub(super) fn bf16(value: f32) -> f32 {
 
 pub(super) use crate::ops::bf16_round_inplace as round;
 
+/// Parallel work uses the worker indices supplied by [`ComputePool::compute`],
+/// including worker 0 on the caller. The dispatch lock is not reentrant, so
+/// `f` must not dispatch work to the same pool.
 pub(super) fn for_each_chunk_mut<T: Send>(
     pool: &ComputePool,
     output: &mut [T],
     chunk_len: usize,
     f: impl Fn(usize, &mut [T]) + Sync,
 ) {
+    assert!(chunk_len > 0, "chunk_len must be positive");
     let chunks = output.len().div_ceil(chunk_len);
     if chunks <= 1 || pool.n_threads() == 1 {
         for (i, chunk) in output.chunks_mut(chunk_len).enumerate() {
@@ -256,6 +260,12 @@ impl<'a> Attention<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[should_panic(expected = "chunk_len must be positive")]
+    fn rejects_zero_chunk_length() {
+        for_each_chunk_mut(&ComputePool::new(1), &mut [0.0], 0, |_, _| {});
+    }
 
     #[test]
     fn cpu_attention_preserves_query_order_with_a_partial_batch() {
