@@ -31,7 +31,10 @@ print(f'Exact prompt/effective ID and M-RoPE agreement: {len(ids)} rows, {ids.co
 e0=4*2048; e1=68*2048
 rust=load(Path(get('qwen35.embedding')['binary_path']))[e0:e1]
 llama=load(O/'llama.projector.f32')
-print('projector',metric(rust,llama))
+print('projector (encoder output)',metric(rust,llama))
+decoder_image=O/'llama.decoder_image.f32'
+if decoder_image.exists():
+    print('actual decoder image input',metric(rust,load(decoder_image)))
 for j in range(3):
     rust=load(Path(next(x for x in rs if x['name']=='qwen4.output_logits' and x['step']==83+j)['binary_path']))
     llama=load(O/f'llama.logits.{j}.f32'); a,b=top(rust,10),top(llama,10)

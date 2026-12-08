@@ -4,6 +4,7 @@
 #include "mtmd-helper.h"
 #include "ggml-backend.h"
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -42,7 +43,8 @@ static bool observe(ggml_tensor * t, bool ask, void * ptr) {
     return !ask;
 }
 int main(int argc, char **argv) {
-    need(argc==6,"model mmproj image output-dir batch-size"); capture cap{argv[4]};
+    need(argc==6 || argc==7,"model mmproj image output-dir batch-size [image-embedding-f32]");
+    capture cap{argv[4]};
     int batch_size = std::atoi(argv[5]);
     need(batch_size == 32 || batch_size == 64, "batch size must be 32 or 64");
     llama_backend_init();
@@ -82,7 +84,22 @@ int main(int argc, char **argv) {
             for(auto q:pos) printf("ROW %d %u %u %u %u\n",ple_id,q.t,q.y,q.x,q.z);
             need(mtmd_encode_chunk(v,chunk)==0,"encode image");
             auto * e=mtmd_get_output_embd(v); int width=llama_model_n_embd_inp(m); need(e&&width,"image embed");
-            dump(cap.dir+"/llama.projector.f32",e,n*width*sizeof(float));
+            const size_t elements = n * static_cast<size_t>(width);
+            dump(cap.dir+"/llama.projector.f32",e,elements*sizeof(float));
+            std::vector<float> injected;
+            if (argc == 7) {
+                injected.resize(elements);
+                auto * input_file = fopen(argv[6], "rb"); need(input_file, "open injected image embedding");
+                need(fread(injected.data(), sizeof(float), elements, input_file) == elements,
+                     "read complete injected image embedding");
+                need(fgetc(input_file) == EOF && !ferror(input_file), "exact injected image embedding size");
+                need(fclose(input_file) == 0, "close injected image embedding");
+                need(std::all_of(injected.begin(), injected.end(), [](float x) { return std::isfinite(x); }),
+                     "finite injected image embedding");
+                e = injected.data();
+                dump(cap.dir+"/llama.decoder_image.f32",e,elements*sizeof(float));
+                printf("IMAGE INPUT override %zu elements\n",elements);
+            }
             auto end=p; need(mtmd_helper_decode_image_chunk(v,ctx,chunk,e,p,0,batch_size,&end,nullptr,nullptr)==0,"eval image"); need(end==p+np,"image pos"); p=end;
         }
     }

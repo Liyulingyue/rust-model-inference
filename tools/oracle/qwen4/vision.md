@@ -40,6 +40,38 @@ BlockChoice 问题为 “Which color covers most of the image?”，上下文 �
   `image_url`（PNG data URI）、`mode: "block_choice"`、`questions` 数组（`text` 与
   `groups: [{"label":"color","options":["Red:1","Blue:0"]}]`）。
 
+## 投影器交叉注入：首 token 与分数差异分开看
+
+在 llama.cpp `99cb213525c26d45af20d7706aa5ccd144365145` 上固定 64 行图像 ubatch、F32 KV、
+flash off、提示、物理行、位置与解码参数。把 Rust 的 64×2048 F32 投影器输出逐字节送给同一个
+llama.cpp 解码器；对照组也走相同的注入代码，但送回 llama.cpp 自己的投影器输出。
+自注入例的 3 行全词表 logits 和原始 llama.cpp 运行逐字节相同。两个真实输入版本均无 PLE hash 差异。
+
+| llama.cpp 解码器实际输入 | 首 token（Rust：760） | 相对 Rust 的全词表 RMSE（prefill / 教师强制两步） |
+| --- | ---: | --- |
+| 自己的投影器输出（原始与自注入） | 5844 | 0.35265 / 0.56643 / 0.32202 |
+| 与 Rust 字节完全一致的投影器输出 | 760 | 0.43296 / 0.95225 / 0.50064 |
+
+只替换图像向量就足以让该提示的 llama.cpp top-1 翻转；但整体 logits 差异没有消失，反而变大。
+因此这证明该样例的离散选择对投影向量敏感，不证明“只修投影器即可完成对齐”。标准端到端用例
+仍未过；同一输入下的下游差异还需固定解码分块并抓取逐层边界。
+
+复现：取下节生成的 Rust `qwen35.embedding` sidecar，确认有效 ID 248056 连续覆盖零基 [4,68)；
+从该张量取这 64 行、每行 2048 个 F32，保存无头二进制 `rust.projector.f32`。用新 oracle 编译
+时链接新版 llama.cpp，然后运行（在工作区根目录）：
+
+```bash
+mkdir "$D/control" "$D/crossover"
+"$D/oracle" "$MODEL" "$M/mmproj-F16.gguf" "$D/image.png" "$D/control" 64 "$D/64/llama.projector.f32" \
+  > "$D/control/oracle.stdout" 2> "$D/control/oracle.stderr"
+"$D/oracle" "$MODEL" "$M/mmproj-F16.gguf" "$D/image.png" "$D/crossover" 64 "$D/rust.projector.f32" \
+  > "$D/crossover/oracle.stdout" 2> "$D/crossover/oracle.stderr"
+for step in 0 1 2; do cmp "$D/64/llama.logits.$step.f32" "$D/control/llama.logits.$step.f32"; done
+cmp "$D/rust.projector.f32" "$D/crossover/llama.decoder_image.f32"
+python3 tools/oracle/qwen4/compare_vision.py "$D" "$D/crossover"
+python3 tools/oracle/qwen4/compare_vision_ple.py "$MODEL" "$D" "$D/crossover"
+```
+
 ## 复现
 
 以下为 Mac 上使用已构建的 pinned llama.cpp 本地库；不新增本仓库可执行产物。先生成与上述
