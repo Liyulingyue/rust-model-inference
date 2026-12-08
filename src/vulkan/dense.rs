@@ -9,7 +9,7 @@ use crate::compute::dense::{run_dense_layer, DenseMatrix, DenseNorm, DenseOp, De
 use crate::compute::linear::LinearMode;
 use crate::compute::state::TokenCommitState;
 use crate::core::tensor::GGMLType;
-use crate::ops::nn::Linear;
+use crate::ops::kernel::Weight;
 
 #[derive(Clone, Copy)]
 pub(crate) struct DenseShape {
@@ -444,28 +444,31 @@ impl ResidentLinear {
     pub(crate) fn upload(
         ops: &mut Qwen3Ops<'static>,
         buffers: &mut UploadedBuffers,
-        linear: &Linear<'_>,
+        weight: &Weight<'_>,
+        mode: LinearMode,
     ) -> Result<Self, VulkanError> {
-        Self::upload_linear(ops, buffers, linear, false)
+        Self::upload_linear(ops, buffers, weight, mode, false)
     }
 
     pub(crate) fn upload_tiled(
         ops: &mut Qwen3Ops<'static>,
         buffers: &mut UploadedBuffers,
-        linear: &Linear<'_>,
+        weight: &Weight<'_>,
+        mode: LinearMode,
     ) -> Result<Self, VulkanError> {
-        Self::upload_linear(ops, buffers, linear, true)
+        Self::upload_linear(ops, buffers, weight, mode, true)
     }
 
     fn upload_linear(
         ops: &mut Qwen3Ops<'static>,
         buffers: &mut UploadedBuffers,
-        linear: &Linear<'_>,
+        weight: &Weight<'_>,
+        mode: LinearMode,
         tiled: bool,
     ) -> Result<Self, VulkanError> {
-        let (spec, weight) = resident_weight(linear)?;
+        let (spec, dense) = resident_weight(weight, mode)?;
         let transposed = tiled
-            && weight.n_in.is_multiple_of(2)
+            && dense.n_in.is_multiple_of(2)
             && spec.mode == GpuMatmulMode::Prepared
             && matches!(
                 spec.format,
@@ -473,18 +476,18 @@ impl ResidentLinear {
             );
         let buffer = match (transposed, spec.format) {
             (true, GpuWeightFormat::F32) => {
-                let values = linear.f32_weight().ok_or_else(|| {
+                let values = weight.kernel.f32_slice().ok_or_else(|| {
                     VulkanError::UnsupportedShape("missing F32 projection weights".into())
                 })?;
-                buffers.upload_f32_transposed(values, weight.n_in)?
+                buffers.upload_f32_transposed(values, dense.n_in)?
             }
-            (true, _) => buffers.upload_half_transposed(weight.bytes, weight.n_in)?,
-            (false, _) => buffers.upload(weight.bytes)?,
+            (true, _) => buffers.upload_half_transposed(dense.bytes, dense.n_in)?,
+            (false, _) => buffers.upload(dense.bytes)?,
         };
         Ok(Self {
             bindings: ops.bind_weight_buffers_mode(&[buffer], &[spec.format], spec.mode)?,
-            n_in: weight.n_in,
-            n_out: weight.n_out,
+            n_in: dense.n_in,
+            n_out: dense.n_out,
             experts: 0,
             transposed,
         })
@@ -493,16 +496,16 @@ impl ResidentLinear {
     pub(crate) fn upload_experts(
         ops: &mut Qwen3Ops<'static>,
         buffers: &mut UploadedBuffers,
-        linears: &[&Linear<'_>],
+        linears: &[(&Weight<'_>, LinearMode)],
     ) -> Result<Self, VulkanError> {
-        let (spec, first) =
-            resident_weight(linears.first().ok_or_else(|| {
-                VulkanError::UnsupportedShape("empty expert weight bank".into())
-            })?)?;
+        let (first_weight, first_mode) = linears
+            .first()
+            .ok_or_else(|| VulkanError::UnsupportedShape("empty expert weight bank".into()))?;
+        let (spec, first) = resident_weight(first_weight, *first_mode)?;
         let weights = linears
             .iter()
-            .map(|linear| {
-                let (candidate, weight) = resident_weight(linear)?;
+            .map(|(weight, mode)| {
+                let (candidate, weight) = resident_weight(weight, *mode)?;
                 if candidate != spec || weight.n_in != first.n_in || weight.n_out != first.n_out {
                     return Err(VulkanError::UnsupportedShape(
                         "expert matrices differ in weight format or shape".into(),
@@ -588,13 +591,14 @@ impl ResidentLinear {
 }
 
 fn resident_weight<'m>(
-    linear: &'m Linear<'_>,
+    weight: &'m Weight<'_>,
+    mode: LinearMode,
 ) -> Result<(GpuMatmulSpec, DenseWeight<'m>), VulkanError> {
-    let binding = linear.binding();
-    let spec = match binding.mode {
-        LinearMode::Prepared => GpuMatmulSpec::prepared(binding.weight)?,
-        LinearMode::WeightOnly => GpuWeightFormat::from_ggml_type(binding.weight.ggml_type)?
-            .with_mode(GpuMatmulMode::WeightOnly),
+    let spec = match mode {
+        LinearMode::Prepared => GpuMatmulSpec::prepared(weight)?,
+        LinearMode::WeightOnly => {
+            GpuWeightFormat::from_ggml_type(weight.ggml_type)?.with_mode(GpuMatmulMode::WeightOnly)
+        }
         _ => {
             return Err(VulkanError::UnsupportedShape(
                 "unsupported resident projection mode".into(),
@@ -614,12 +618,12 @@ fn resident_weight<'m>(
     }
     spec.validate()?;
     let weight = DenseWeight {
-        bytes: binding.weight.kernel.weight_bytes().ok_or_else(|| {
+        bytes: weight.kernel.weight_bytes().ok_or_else(|| {
             VulkanError::UnsupportedShape("missing resident projection weights".into())
         })?,
-        ggml_type: binding.weight.ggml_type,
-        n_in: linear.n_in(),
-        n_out: linear.n_out(),
+        ggml_type: weight.ggml_type,
+        n_in: weight.n_in,
+        n_out: weight.n_out,
     };
     weight.validate(weight.n_in, weight.n_out)?;
     Ok((spec, weight))
@@ -629,7 +633,8 @@ fn resident_weight<'m>(
 #[test]
 #[ignore = "requires a Vulkan device"]
 fn resident_expert_matmul_keeps_each_rows_selection_and_f32_input() {
-    use crate::ops::kernel::{QuantizedTensor, Weight};
+    use crate::compute::linear::LinearBinding;
+    use crate::ops::kernel::QuantizedTensor;
 
     let context = crate::ops::shared_vulkan_context().unwrap();
     let (n_in, n_out, rows) = (32, 3, 5);
@@ -674,17 +679,16 @@ fn resident_expert_matmul_keeps_each_rows_selection_and_f32_input() {
             }
             bytes
         });
-        let linears = matrices.each_ref().map(|bytes| {
+        let weights = matrices.each_ref().map(|bytes| {
             let tensor = QuantizedTensor::from_bytes(bytes, kind, n_in, n_out);
-            Linear::from_weight(Weight::from_quantized(tensor), None)
-                .unwrap()
-                .with_weight_only()
-                .unwrap()
+            Weight::from_quantized(tensor)
         });
+        let linears = weights
+            .each_ref()
+            .map(|weight| (weight, LinearBinding::weight_only(weight).mode));
         let mut ops = Qwen3Ops::new_with_size(context, offset, 2).unwrap();
         let mut buffers = UploadedBuffers::new(context);
-        let weights =
-            ResidentLinear::upload_experts(&mut ops, &mut buffers, &linears.each_ref()).unwrap();
+        let weights = ResidentLinear::upload_experts(&mut ops, &mut buffers, &linears[..]).unwrap();
         ops.write_f32(ids, &selected.map(f32::from_bits)).unwrap();
         let commands = TokenCommands::begin(context).unwrap();
         ops.record_copy_from(&commands, &source, inputs, inputs)

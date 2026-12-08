@@ -5220,7 +5220,7 @@ weight-only 模式直接绕过整个白名单（`!weight_only && !matches!(...)`
 3. 如果不跟随，在共享层写明「模型层可以有更窄的门禁」，避免下一个模型再照着注释
    以为两者是同一份。
 
-### TODO-086: 共享的 Vulkan dense 层反向依赖了模型侧的 `ops::nn::Linear`
+### TODO-086: 共享的 Vulkan dense 层反向依赖了模型侧的 `ops::nn::Linear` — ✅ 已完成（2026-12-08）
 
 **现状**（2026-12-04 review Unlimited-SVG 时查证）：`src/vulkan/dense.rs` 现在
 `use crate::ops::nn::Linear;` 与 `use crate::compute::linear::LinearMode;`，为的是
@@ -5251,6 +5251,41 @@ shared 提供能力」的分工相反。
    `LinearMode` → `GpuMatmulSpec` 的映射（模型侧本来就知道自己的权重格式）。
 3. 搬迁后跑一遍 Unlimited-SVG 的设备路径数值对照，确认 `ResidentLinear` 的
    `Prepared` 与 `WeightOnly` 两种模式都逐位不变。
+
+**收案**（2026-12-08，分支 `fix/resident-linear-layering`）：选了待做里的**第 2 条**
+——`ResidentLinear` 留在共享的 `src/vulkan/dense.rs`，但不再依赖模型面向的
+`ops::nn::Linear`。共享层现在只收**权重与模式**：
+
+| 之前 | 现在 |
+|---|---|
+| `ResidentLinear::upload(ops, buffers, linear: &Linear)` | `upload(ops, buffers, weight: &Weight, mode: LinearMode)` |
+| `ResidentLinear::upload_tiled(ops, buffers, linear: &Linear)` | 同上，签名一致 |
+| `ResidentLinear::upload_experts(ops, buffers, linears: &[&Linear])` | `upload_experts(ops, buffers, linears: &[(&Weight, LinearMode)])` |
+| `resident_weight(linear)` | `resident_weight(weight, mode)` |
+| `use crate::ops::nn::Linear;`（`src/vulkan/dense.rs`） | 删除；改为 `use crate::ops::kernel::Weight;` |
+
+`Weight`（`ops::kernel`）与 `LinearMode`（`compute::linear`）都是共享层的东西，
+依赖方向因此变成**模型 → 共享**，与仓库「models 实现模型、shared 提供能力」的
+分工一致。模型侧新增两个小助手把 `Linear` 拆成 `(weight, mode)` 再交给共享层：
+
+- `src/models/unlimited_svg/decoder/device.rs` 的 `resident(...)`
+- `src/models/unlimited_ocr/vision/device.rs` 的 `resident_tiled(...)`
+
+**数值不变**（本机 NVIDIA L20）：设备路径的三条对照全过——
+
+| 测试 | 结果 |
+|---|---|
+| `unlimited_svg::decoder::device::tests::device_router_and_greedy_selection_match_cpu`（WeightOnly + 路由 shader） | ok |
+| `unlimited_ocr::vision::device::tests::vision_layout_preserves_padding_channel_order_and_visual_tokens`（Prepared/tiled） | ok |
+| `unlimited_ocr::vision::device::attention::tests::packed_vision_attention_matches_cpu_with_partial_tiles`（CPU 数值对照） | ok |
+
+（另两条 `unlimited_ocr::tests::real_*` 需要 `RMI_UNLIMITED_OCR_MODEL` 环境变量指向
+真实模型，本机没有，与本次改动无关。）
+
+**为什么选第 2 条而不是搬迁**：`ResidentLinear` 本身就是共享能力（「权重常驻设备、
+按次记录 matmul」），两个模型共用它，搬到 `src/models/` 下反而要再造一个模型侧的
+共享模块；而共享层多一个 `ops::kernel::Weight` 的依赖不算反向依赖——依赖方向只
+要看**共享层是否依赖模型面向的类型**。
 
 ### TODO-087: 共享的 `routed_mlp` 硬编码了 64 个专家 / top-6，SVG 的常量没跟它交叉校验 — ✅ 已完成（2026-12-08）
 

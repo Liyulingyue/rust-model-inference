@@ -5,6 +5,7 @@ use super::{
 use crate::models::unlimited_ocr::decoder::NUM_EXPERTS_PER_TOK;
 use crate::models::unlimited_svg::{MAX_CONTEXT, VISUAL_TOKENS};
 use crate::ops::nn::AttentionSpec;
+use crate::ops::nn::Linear;
 use crate::vulkan::dense::{ResidentLinear, UploadedBuffers};
 use crate::vulkan::ops::{
     fill_rope_neox, ArenaRegion, ExpertSelection, OperatorBindings, Qwen3Ops, RopeLayout,
@@ -214,6 +215,18 @@ fn slice(region: ArenaRegion, start: usize, len: usize) -> ArenaRegion {
     }
 }
 
+/// Upload one host-side projection to the device. The shared Vulkan layer
+/// takes the weight and the mode rather than the model-facing `Linear`,
+/// so the dependency runs from the model towards the shared layer.
+fn resident(
+    ops: &mut Qwen3Ops<'static>,
+    buffers: &mut UploadedBuffers,
+    linear: &Linear<'_>,
+) -> Result<ResidentLinear> {
+    let binding = linear.binding();
+    ResidentLinear::upload(ops, buffers, binding.weight, binding.mode)
+}
+
 fn word(region: ArenaRegion) -> u32 {
     (region.offset / 4) as u32
 }
@@ -233,9 +246,9 @@ impl DeviceMlp {
     ) -> Result<Self> {
         let [gate, up, down] = mlp.projections();
         Ok(Self {
-            gate: ResidentLinear::upload(ops, buffers, gate)?,
-            up: ResidentLinear::upload(ops, buffers, up)?,
-            down: ResidentLinear::upload(ops, buffers, down)?,
+            gate: resident(ops, buffers, gate)?,
+            up: resident(ops, buffers, up)?,
+            down: resident(ops, buffers, down)?,
             width: gate.n_out(),
         })
     }
@@ -248,7 +261,10 @@ impl DeviceMlp {
         let [gate, up, down] = std::array::from_fn(|projection| {
             experts
                 .iter()
-                .map(|mlp| mlp.projections()[projection])
+                .map(|mlp| {
+                    let binding = mlp.projections()[projection].binding();
+                    (binding.weight, binding.mode)
+                })
                 .collect::<Vec<_>>()
         });
         Ok(Self {
@@ -349,23 +365,23 @@ impl DeviceDecoder {
                     experts,
                     shared,
                 } => DeviceFeedForward::Routed(Box::new(Routed {
-                    router: ResidentLinear::upload(&mut ops, &mut buffers, gate)?,
+                    router: resident(&mut ops, &mut buffers, gate)?,
                     experts: DeviceMlp::upload_experts(&mut ops, &mut buffers, experts)?,
                     shared: DeviceMlp::upload(&mut ops, &mut buffers, shared)?,
                 })),
             };
             layers.push(DeviceLayer {
-                q: ResidentLinear::upload(&mut ops, &mut buffers, &layer.q)?,
-                k: ResidentLinear::upload(&mut ops, &mut buffers, &layer.k)?,
-                v: ResidentLinear::upload(&mut ops, &mut buffers, &layer.v)?,
-                o: ResidentLinear::upload(&mut ops, &mut buffers, &layer.o)?,
+                q: resident(&mut ops, &mut buffers, &layer.q)?,
+                k: resident(&mut ops, &mut buffers, &layer.k)?,
+                v: resident(&mut ops, &mut buffers, &layer.v)?,
+                o: resident(&mut ops, &mut buffers, &layer.o)?,
                 input_norm: bind_norm(&mut ops, &mut buffers, &layer.input_norm)?,
                 post_norm: bind_norm(&mut ops, &mut buffers, &layer.post_norm)?,
                 ff,
             });
         }
         let norm = bind_norm(&mut ops, &mut buffers, &decoder.norm)?;
-        let head = ResidentLinear::upload(&mut ops, &mut buffers, &decoder.head)?;
+        let head = resident(&mut ops, &mut buffers, &decoder.head)?;
         let mut coefficients = vec![0.0; capacity * HEAD_DIM];
         for (position, row) in coefficients.chunks_exact_mut(HEAD_DIM).enumerate() {
             fill_rope_neox(row, position, ROPE_BASE);
