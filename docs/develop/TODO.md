@@ -785,6 +785,23 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       当前不要把视频算作支持；需要时补 CPU / 严格 Vulkan 的视频 parity（帧对、
       时间戳 marker、占位符 ID），再更新模型列表。
 
+- [ ] **Kandinsky ImageSR：HTTP 64 Mi 输出上限与无请求超时** — 16 MiB 输入可解码成
+      64 Mi 像素；`Blend` 为整图分配约 1 GiB，单渲染 slot + `spawn_blocking` 没有
+      timeout，极端长宽比可产生数万 tile。先决定 HTTP 专用上限/超时，再保留 CLI 的
+      64 Mi。详见 [TODO-091](#todo-091-kandinsky-imagesrhttp-64-mi-输出上限与无请求超时)。
+
+- [ ] **Kandinsky ImageSR：未接入设备投影 stale 检查** — upstream 已给
+      `LinearExecutor` 增加 `enable_device_check()`，ImageSR 的 DiT/VAE executor 没有
+      调用；attention 有 sampled CPU 检查，projection 没有同类保护。评估 strict
+      Vulkan 下是否 opt-in（只覆盖 BF16），或记录不启用理由。详见
+      [TODO-092](#todo-092-kandinsky-imagesr未接入设备投影-stale-检查)。
+
+- [ ] **Kandinsky ImageSR：ComputePool chunk helper 测试面不足** —
+      `for_each_chunk_mut` 目前只有 attention partial batch 和 zero-chunk 测试，
+      `Norm` / `Conv` / `upsample` 没有直接覆盖；补 pool 宽度、partial chunk 和
+      bit-identical 测试，并重跑真实权重 oracle。详见
+      [TODO-093](#todo-093-kandinsky-imagesrcompute-pool-chunk-helper-测试面不足)。
+
 - [ ] **集中解析 Qwen3-VL 推理开关**。模型加载时将
       `qwen3vl.weight_only_projections`、`qwen3vl.vulkan_f32_kv` 和
       `qwen3vl.compensated_rms_norm` 一次解析到类型化配置，供 prefill、session
@@ -5233,3 +5250,76 @@ leak 时用 `atexit` 注册 `shutdown_leaked_test_contexts`——LIFO 保证它
 每测试一次 drop 都在走这条路，驱动目前容忍；如果哪天换驱动/开校验层
 炸出问题，从这儿下手。本修复的 atexit 路径只调 `shutdown()`、不触发
 字段析构，无双重销毁。
+
+### TODO-091: Kandinsky ImageSR：HTTP 64 Mi 输出上限与无请求超时
+
+**现状**（2026-12-08 审阅 `c94af0e9`）：`Options::dimensions` 允许最多
+`64 * 1024 * 1024` 输出像素（`src/models/diffusion/kandinsky_imagesr/mod.rs`）。
+`Blend` 为整幅输出分配 `sums`（3 × f32）和 `weights`（f32），64 Mi 输出约
+768 MiB + 256 MiB；再加上输入 RGB、最终 PNG、模型和 VAE 中间激活，单请求峰值
+很容易超过 1 GiB。
+
+HTTP 侧只限制编码输入 16 MiB（`src/app/image_upscale.rs`），但 16 MiB PNG 可以
+解码成 64 Mi 像素；`generation_slot` 只有一个，`spawn_blocking` 没有 timeout，
+客户端断开后任务仍会继续。面积上限也不限制长宽比，`64 Mi × 1` 会产生约 8.7 万
+个 1024 tile。验证记录中 314×226 已经需要 403 s，1028×452 需要 1320 s；64 Mi
+输出会是数小时到数十小时级别。
+
+**待做**：
+
+1. 决定 HTTP 专用上限：建议低于 64 Mi（例如 16 Mi 或 32 Mi），同时限制单边尺寸
+   和最大 tile 数；CLI 可以保留 64 Mi。
+2. 在 tile 循环之间支持取消或请求级 timeout；客户端断开时不要继续占用唯一的
+   generation slot。
+3. 补边界测试：16 MiB 输入 + 超大输出、极端长宽比、超时/取消、429 与 400。
+4. 更新 `docs/usage/kandinsky-imagesr.md` 和 server 说明，写清 HTTP 的实际上限。
+
+**验收**：超出 HTTP 上限的请求在进入 VAE/DiT 前被拒绝；长任务可取消或有明确
+timeout；文档不再把 CLI 和 HTTP 的 64 Mi 混为一谈。
+
+### TODO-092: Kandinsky ImageSR：未接入设备投影 stale 检查
+
+**现状**（2026-12-08）：upstream 给共享 `LinearExecutor` 增加了
+`enable_device_check()`（`src/compute/linear.rs`），用于检测设备投影返回旧结果
+（TODO-044），失败时重试或 CPU 重算。ImageSR 在 `Model::upscale` 里构造
+`dit_exec` / `vae_exec` 后没有调用它；目前只有 attention 路径做了 sampled CPU
+检查，projection 没有同类保护。
+
+Kandinsky strict Vulkan 单次 ×2 渲染已有约 12k 次提交，投影数量很大；如果设备
+偶发返回 stale projection，最终图像会被静默污染。该检查只覆盖 BF16 权重，
+Q8_0/Q4 等量化 DiT 权重不会被检查。
+
+**待做**：
+
+1. 在 strict Vulkan（至少）评估对 BF16 DiT/VAE 投影启用
+   `enable_device_check()`；测量 CPU 复核成本，确认不会把 403 s 的渲染拖成
+   不可接受的时间。
+2. 如果启用，补一个“注入 stale 输出 → 检查触发 → CPU 修复”的测试（可复用
+   `LinearExecutor` 现有测试思路）。
+3. 如果不启用，在模型文档或代码注释里写明理由，并说明 Q8_0/Q4 档的 projection
+   仍依赖真实权重验证，而不是设备级检查。
+
+**验收**：有明确的启用/不启用决策；若启用，strict Vulkan 的 parity 和性能都有
+记录；若禁用，后续 review 不再把它当成遗漏。
+
+### TODO-093: Kandinsky ImageSR：ComputePool chunk helper 测试面不足
+
+**现状**（2026-12-08）：`for_each_chunk_mut` 已把 attention、GroupNorm、Conv
+patch 填充和 upsample 从私有 rayon 迁到 `ComputePool`。新增测试只覆盖
+`Attention` 的 partial batch 和 `chunk_len == 0`；`Norm` / `Conv` / `upsample`
+没有直接的多线程/分区测试。`validation.md` 仍是旧 build 的矩阵，尚未覆盖这次
+ComputePool 迁移。
+
+**待做**：
+
+1. 给 `for_each_chunk_mut` 补直接测试：`chunks < n_threads`、`chunks > n_threads`、
+   最后一块不整除、`chunks == 1`、`pool.n_threads() == 1`，并断言输出顺序和值
+   与单线程一致。
+2. 给 `Norm`、`Conv`（含 stride-2 与 right/bottom padding）、`upsample` 各补一个
+   1/3/8 线程的 bit-identical 测试。
+3. 重跑真实权重 oracle：至少 CPU / Auto / strict Vulkan × CLI/HTTP × ×2；最好加
+   ×4 双 tile seam，确认 `for_each_chunk_mut` 的静态分区没有改变 stage gates 或
+   最终 RGB。
+
+**验收**：helper 与三个调用点都有多线程测试；`validation.md` 记录新 build 的
+CLI/HTTP 结果；没有“只有 attention 测过”的空白。
