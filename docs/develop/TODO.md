@@ -111,12 +111,23 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
 - [ ] **`_ggml` 后缀函数的收口** — 仓库原则是「实现并采用 `dot_f32` 这样的函数，
       尽量不采用 `dot_f32_ggml` 这样的函数，仅当无法绕开时才使用」（浮点加法不满足
       结合律，ggml 的累加结构既不是精度最优也不是速度最优）。当前仓库里已有一批
-      `_ggml` 函数，是历次对拍留下的，需要逐条评估能否迁回默认入口。
+      `_ggml` 函数，需要逐条评估能否迁回默认入口。
+      **清单已补齐**（2026-12-08 与代码逐个对账）：生产代码里有 **38 个** `_ggml`
+      函数、分布在 12 个位置，而 [GGML_PARITY_BOUNDARY.md](GGML_PARITY_BOUNDARY.md)
+      的表此前只登记了 10 个 ⇒ 漏掉的包括 GELU 一族、F16 dot 一族、Q8_K 的**有符号**
+      量化器（CPU + 设备各一份）、falcon_h1 的本地副本、gemma4 的 RoPE、Z-Image 的
+      linear 等；表已补全并附了对账命令。
+      **描述要更正**：这批函数**大部分是生产路径**（视觉塔、DiT、gemma4 trunk、
+      falcon_h1、hy_simulmt 都在调），不是「历次对拍留下的临时副本」⇒ 按
+      [GGML_PARITY_BOUNDARY.md](GGML_PARITY_BOUNDARY.md) 表格的「收口方向」列分三类：
+      ① **生产依赖**（保留，理由已在表里）；② **nemotron 专属**（ops 层的
+      `silu_ggml` / `softmax_ggml_inplace` / `forward_prepared_ggml` /
+      `kernel/f32/ggml.rs` 一组）—— nemotron 验证完毕后可评估迁回默认入口；
+      ③ **两份实现**（falcon_h1 的本地副本 vs ops/ 层；Q8_K 有符号激活量化器 vs 既有的
+      无符号激活契约）—— 这才是真正的去重对象。
       **注意**：`q5_0::neon` / `q5_1::neon` 的 NEON kernel **不是**对齐副本，而是
       这两个格式在 aarch64 上的唯一生产实现（被重写成 ggml 结构），所以其他模型也在用；
       收口前必须确认其他模型的既有 oracle 是否仍成立。
-      清单、存在理由与收口方向见
-      [GGML_PARITY_BOUNDARY.md](GGML_PARITY_BOUNDARY.md)。
 - [x] **复核 llama.cpp oracle 脚本的既有「逐位对齐」结论是否真的跑在标量路径上**
       （原条目说「10 个同类脚本」，2026-12-08 全树复查后是 **~26 个构建 llama.cpp 的
       oracle 脚本**，按 ISA 开关来源分四类，见下面 ⑤）** —
