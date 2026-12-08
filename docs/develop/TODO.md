@@ -22,7 +22,7 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       复核的算术量只有设备 matmul 的 **6.44%**，却发起了 **5.10 亿次 `dot_f32`
       调用**（每次投影 17,247 次）—— 开销在调用次数，不在算术。覆盖也是反的：
       **97%** 的投影次数花在 conditioning 的卷积上（`n_out ≤ 64` 时整个卷积在
-      设备上算两遍），决定最终高斯的大投影只查 0.03–2%；而复核在 GB10 14 次 +
+      设备上算两遍），决定最终高斯的大投影只查 0.03–2%；而复核在 aarch64 + NVIDIA 主机上 14 次 +
       AMD 1,273 次提交里**一次都没判定过**，可复现性的改善却与它同时出现
       ⇒ **它不是验证，是掩码**（把一个竞态盖住，不是修好）。
       **在 GPU 云实例 / 弱 CPU 主机上，这条路径会让 GPU 饿着等 CPU，甚至比纯
@@ -4513,7 +4513,7 @@ ARM 板子）这条路径会让 GPU 提交完在等 CPU。
 `crate::ops::dot_f32` 在 CPU 上重算并比对。采样上限是
 `PROJECTION_CHECK_SAMPLES = 2048` 个 block，每个 block 8 列，外加 4 个整行。
 
-**实测代价**（NVIDIA GB10，aarch64；一步 / 32768 高斯 / seed 42 / avocado 样图；
+**实测代价**（NVIDIA，aarch64；一步 / 32768 高斯 / seed 42 / avocado 样图；
 29,551 次设备 matmul 由 `RMI_GPU_TRACE_MATMUL=1` 抓出）：
 
 | | 数字 |
@@ -4540,7 +4540,7 @@ ARM 板子）这条路径会让 GPU 提交完在等 CPU。
 `total_blocks = 256 × ceil(n_out/8) ≤ 2048`，采样数 = 全部 ⇒ 整个卷积在设备上
 算两遍），在**决定最终高斯**的层上几乎不查。
 
-**它一次都没判定过**：GB10 上 14 次设备运行、AMD RADV 上 1,273 次提交，
+**它一次都没判定过**：aarch64 + NVIDIA 主机上 14 次设备运行、AMD RADV 上 1,273 次提交，
 `[GPU] Idol projection failed CPU verification` 出现 **0 次**。
 
 **但可复现性确实变好了**（同一台机器、同一个二进制、同一个 seed 与图像）：

@@ -2,7 +2,7 @@
 
 Date: 2026-11-27 (Asia/Shanghai). Base: PR #256 integration tree `cf171cb`
 (plus three follow-up commits ending `fd8fba2`; identical model code).
-Host: local aarch64 validation machine, NVIDIA GB10 GPU via the NVIDIA Vulkan
+Host: local aarch64 validation machine, NVIDIA GPU via the NVIDIA Vulkan
 ICD, 121 GiB RAM. CPU backend runs the NEON kernel paths that the x86 oracle
 matrix (see [release-validation.md](release-validation.md)) never exercised;
 `vulkan`/`auto` runs are the aarch64-host GPU mode-1 push path, not the x86
@@ -63,7 +63,7 @@ the other cases and formats. Worst F32 relative RMSE 1.47e-5 (cosine
 
 The F32 image intermediate-layer failures and the quantized full-model gate
 failures reproduce with the same shape as the x86 oracle records — the
-aarch64/GB10 paths inherit the same open acceptance gaps, and no new failure
+aarch64/NVIDIA paths inherit the same open acceptance gaps, and no new failure
 class appears.
 
 ## HTTP / JEV interfaces (F16 backend)
