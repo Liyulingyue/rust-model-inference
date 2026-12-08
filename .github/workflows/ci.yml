@@ -9,6 +9,22 @@ on:
   workflow_dispatch:
 
 jobs:
+  suite:
+    name: Full lib suite
+    # TODO-026: the filtered jobs below cover the modules they name, but
+    # they never run the suite as a whole, so a regression that only shows
+    # up in the full parallel load has nowhere to show up. The suite had
+    # flaky tests, which is why it was never a gate; the script runs it
+    # once and reruns each failed test in isolation -- a test that fails
+    # twice in a row fails the job, a test that passes the second time is
+    # reported as flaky and does not block the merge.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: The whole lib suite, with one retry per test
+        run: scripts/ci-lib-suite.sh
+
   fmt:
     name: Rustfmt
     runs-on: ubuntu-latest
@@ -350,3 +366,13 @@ jobs:
       - run: cargo test --locked --features vulkan --lib raw_hidden_
       - run: 'cargo test --locked --features vulkan --lib qwen_image_2_1::gpu::tests::'
       - run: cargo test --locked --features vulkan --test qwen_image_2_1_unit --test qwen_image_2_1_pipeline
+      # The whole suite with the device path compiled in, on the software
+      # ICD. The filtered steps above each cover one area; this one covers
+      # the suite as a whole, which is where the regressions that only show
+      # up under the full parallel load live (TODO-026). The device tests
+      # that need a real accelerator skip themselves on a software ICD.
+      - name: The whole lib suite on Lavapipe
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_DRIVER_FILES"
+          CI_SUITE_FEATURES=vulkan scripts/ci-lib-suite.sh

@@ -1895,6 +1895,47 @@ chunk 边界的 prefill。满负载时线程调度/分块顺序变化可能触�
 5. **方法论固化**：在 `docs/develop/OPTIMIZATION.md` 或本文档里写明
    **禁止用单轮全量回归做回归判定**，需要至少 3 轮且失败集合稳定才可下结论
 
+#### 进展（2026-12-08，main `c329f77e`）
+
+**第一步（枚举 flaky 集合）已做完，但枚举结果是空的**：本机 48 核 + NVIDIA L20，
+对**同一个未改动的提交**连跑 8 轮全量 `cargo test --lib --features vulkan`，
+8/8 全绿，每轮 `2264 passed / 0 failed / 342 ignored`、~190s、exit 0。历史上记的
+两个 flaky（`models::dots::vocoder::q8_convolution_...`、
+`models::qwen3::trunk::qwen3_cpu_prefill_...`）**8 轮都没复现**。
+
+⇒ 结论要写清楚：**空枚举不等于没有 flaky**。这两个 flaky 从来没被定位到代码
+（本条目只记了现象），main 在 2026-10-13 之后动过 ComputePool、音频/视觉迁移
+等，它们的触发条件可能已经不在当前代码里，也可能与机器（48 核 + 真 GPU）有关。
+第二步「定位根因」因此仍然悬着——没有可复现的样本就无从定位。
+
+另外，**退出时段错误这一类已经单独收掉**（TODO-090 / #329）：它不是「测试失败」，
+而是进程在 summary 之后崩；修复前本机 ~50% 概率 exit 139，修复后 8/8 轮 exit 0。
+
+**第四步（CI 补测试 job）已做**：
+
+- `scripts/ci-lib-suite.sh`：先跑一次全量；失败时从 libtest 的 `failures:` 名单
+  里取出失败测试**逐个隔离复跑**——隔离跑过 = flaky（`::warning::`，不挡合并），
+  连续两次都失败 = `::error::` 并让 job 失败。套件若崩在 summary 之后（名单为空）
+  直接判失败，不当 flaky 处理。
+- `.github/workflows/ci.yml` 新增 `suite` job（不带 vulkan feature），并在已有的
+  `vulkan` job 末尾加一步「全量套件跑在 Lavapipe 上」（带 `--features vulkan`）。
+- 本机在**无 `models/` 目录**（= CI 的真实环境）下实测两个变体：不带 vulkan
+  `2108 passed / 0 failed / 153 ignored`（195s）；带 vulkan + Lavapipe
+  `2264 passed / 0 failed / 342 ignored`（190s）。
+
+**顺带修掉一个 CI 才暴露的缺口**：`models::diffusion::z_image::dit::tests::gpu_interleaved_qk_norm_rope_matches_the_host_chain`
+在软件 ICD 上失败（`Vulkan arena exceeds max_storage_buffer_range`——Lavapipe 的
+`maxStorageBufferRange` 比真 GPU 小，生产形状的 arena 装不下）。这条测试不在
+CI 任何过滤器里，所以从没在 CI 上红过；现在按仓库惯例在软件 ICD 上跳过。
+
+**第五步（方法论）**：单轮全量回归**不作为**回归判定——至少 3 轮、失败集合稳定
+才可下结论；CI 侧由 `scripts/ci-lib-suite.sh` 的逐测试重试把「已知 flaky」与
+「真回归」分开。
+
+**余留**：第二步（根因）仍悬空——需要一台能复现 flaky 的机器，或用更小的轮次
+反复跑（例如对可疑模块 100 轮）来造样本；CI 的 runner 是 4 核，与本机 48 核
+的调度形态不同，flaky 可能以别的面貌出现，`suite` job 上线后要盯一段时间。
+
 ### TODO-027: FFN 尾部的 norm/gate/residual 融合上设备 — ❌ 未完成，实现已丢弃，但四个坑要记住
 
 目标：`readback_norm_and_residual_rows` 在每个 block 末尾把投影结果下载到 host、
@@ -5201,9 +5242,22 @@ leak 时用 `atexit` 注册 `shutdown_leaked_test_contexts`——LIFO 保证它
 | `cargo check --lib --tests`（无 vulkan feature） | 干净（所有调用点本就在 vulkan 门内） |
 | `cargo fmt --check` / clippy | 干净 / 报错全部在 main 既有文件（torch28、yue2、qwen3 vision、funasr 等），本次改动文件零新增 |
 
-**顺带发现**（未动，留观察）：`Drop for VulkanContext` 先在 `shutdown()`
-里显式 `destroy_device`/`destroy_instance`，随后字段隐式析构又会对
-失效句柄各销毁一次（instance 先于 device，顺序也反了）。专用上下文
-每测试一次 drop 都在走这条路，驱动目前容忍；如果哪天换驱动/开校验层
-炸出问题，从这儿下手。本修复的 atexit 路径只调 `shutdown()`、不触发
-字段析构，无双重销毁。
+**顺带核实（结论：没有问题，记录机制以免下一个人重推）**：`Drop for VulkanContext`
+的销毁语义查清如下——ash 0.37 **整个 crate 没有任何 `impl Drop`**（`Device` /
+`Instance` 都没有析构函数），所以字段的隐式析构**不会**二次销毁，`shutdown()`
+里的显式 `destroy_device` → `destroy_instance` 顺序也已经符合规范（先 device
+后 instance）。本仓库此前担心的「双重销毁 + 顺序反了」并不存在。
+
+真正与 `dlclose` 有关的是**唯一**的显式卸载点：`Drop` 里的
+`ManuallyDrop::drop(&mut self.entry)` —— `ash::Entry` 内部持有
+`Arc<libloading::Library>`，丢掉它就是 `dlclose(libvulkan)`。也就是说：专用
+上下文每 drop 一次就把 loader 的引用计数减一，计数归零时 libvulkan 真的被
+卸载（连带 ICD 与驱动的 atexit handler 就在那一刻跑）。修复后，套件里那 7 个
+登记在册的泄漏上下文一直持有 Entry，loader 在整个套件期间保持映射；退出时
+它们的 device 被显式销毁（驱动 worker 收线），但 Entry 永不 drop，loader
+直到进程结束才卸载——此时已无活着的设备线程，驱动的退出 handler 无从与
+worker 撞车。
+
+唯一残留的边角：`shutdown()` 若在 `recover_commands` 处失败（设备已丢），
+会提前返回而不销毁 device/instance，`Drop` 也不会卸载 loader。这属于
+「设备已经坏了」的不可恢复情形，不是退出崩溃的成因，先记着。

@@ -434,6 +434,7 @@ CPU 逐位一致。详见 `src/ops/quant/kquant_i32_first.rs` 与 git history �
 | 工具 | 路径 | 用途 |
 |---|---|---|
 | `cargo bench` / `cargo run --release --bin micro_bench` | `src/bin/micro_bench.rs` | 单算子 / 模型微基准 |
+| `scripts/ci-lib-suite.sh` | `scripts/ci-lib-suite.sh` | 全量 lib 套件 + 逐测试重试（CI 的 `suite` job 与 Lavapipe 步骤） |
 | `parity_trace` feature | `src/parity_trace.rs` | SIMD/GPU vs scalar 运行时对照 |
 | `tests/quantized_inference.rs` | `tests/quantized_inference.rs` | 量化 dtype E2E 推理门禁 |
 | `tests/{qwen35,gemma4,nemotron_h,z_image,qwen_drive_vlm,...}_reference.rs` | `tests/` | 跨模型 Oracle 对齐 |
@@ -442,6 +443,18 @@ CPU 逐位一致。详见 `src/ops/quant/kquant_i32_first.rs` 与 git history �
 | `LD_LIBRARY_PATH=references/llama.cpp/build/bin/Release references/llama.cpp/build/bin/Release/llama-cli.exe` | Windows pinned | llama.cpp Oracle 验证 |
 
 构建参数：`cargo build --release`（`opt-level=3`, `lto=fat`, `codegen-units=1`）。
+
+### 9.1 全量回归的判定规则
+
+`scripts/ci-lib-suite.sh` 跑全量 lib 套件（CI 的 `suite` job 与 `vulkan` job 的
+Lavapipe 步骤都用它）：先跑一次，失败时把 libtest 的 `failures:` 名单逐个隔离
+复跑——隔离跑过 = flaky（警告，不挡合并），连续两次都失败 = 报错并让 job 失败；
+套件崩在 summary 之后（名单为空）直接判失败，不当 flaky。
+
+**本地判定回归时同理**：单轮全量回归**不作为**结论，至少 3 轮、失败集合稳定
+才可下判断。满负载下的偶发失败是真实存在的（见
+[`TODO.md`](TODO.md) TODO-026），一轮的结果既可能是回归，也可能是 flaky 抵消了
+回归——两种情况在单轮里长得一模一样。
 
 ---
 
