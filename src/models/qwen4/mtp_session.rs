@@ -1,13 +1,15 @@
 //! Qwen4 speculative session operations, separate from Qwen3.5's GDN replay.
 
-use super::{
-    prefill_chunks, HybridSession, HybridTrunk, HybridTrunkModel, KvCache, MtpGeneration, MtpStep,
-    Qwen35Scratchpad,
-};
+use crate::core::prefill::prefill_chunks;
+use crate::core::scratchpad::KvCache;
 use crate::core::thread_pool::ComputePool;
+use crate::models::hybrid::trunk::session::{
+    HybridSession, HybridTrunkModel, MtpGeneration, MtpStep,
+};
+use crate::models::hybrid::trunk::{HybridScratchpad as Qwen35Scratchpad, HybridTrunk};
 use crate::ops::sampling::argmax;
 
-pub(super) struct Qwen4DraftState {
+pub(in crate::models) struct Qwen4DraftState {
     kv: KvCache,
     scratch: Qwen35Scratchpad,
     /// Next committed physical row; speculative proposals never advance it.
@@ -92,7 +94,7 @@ impl Qwen4DraftState {
 }
 
 impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
-    pub(super) fn qwen4_prefill_mtp(
+    pub(in crate::models) fn qwen4_prefill_mtp(
         &mut self,
         tokens: &[u32],
         positions: &[[usize; 4]],
@@ -129,7 +131,7 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
         Ok(logits)
     }
 
-    pub(super) fn qwen4_generate_mtp(
+    pub(in crate::models) fn qwen4_generate_mtp(
         &mut self,
         logits: &[f32],
         max_tokens: usize,
@@ -269,7 +271,7 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
 mod tests {
     use super::*;
     use crate::compute::ComputePolicy;
-    use crate::models::qwen35::trunk::tests::tiny_qwen4_mtp_model;
+    use crate::models::qwen4::tests::tiny_qwen4_mtp_model;
     use std::sync::Arc;
 
     fn close(a: &[f32], b: &[f32]) {

@@ -20,19 +20,13 @@
 
 ## 代码结构
 
-- `src/models/qwen4/forward.rs`：Qwen4 专属前向（4 条 HC 残差流、HC mix/combine、
-  PLE 注入、共享 GDN/attention/MoE 调用）。
-- `src/models/qwen35/trunk/config.rs`：`Qwen35Config.qwen4: Option<Qwen4Params>`，
-  只解析 `qwen4exp.*` 的 HC/QSA/PLE metadata；其他 arch 保持 `None`。
-- `src/models/qwen35/trunk/weights.rs`：`Qwen4LayerWeights` / `Qwen4TrunkWeights`；
-  合并张量按整行切分（`hc_*_down_inject`、`attn_qkv_gate`、`ssm_beta_alpha`）。
-- `src/models/qwen35/trunk/forward.rs`：`forward_impl` 在 `config.qwen4.is_some()`
-  时转入 Qwen4 前向；GDN 输出门在 Qwen4 下用 sigmoid（Qwen3.5 用 silu）。
-- `src/models/qwen35/trunk/scratch.rs`：`Qwen4Scratch`（HC 流、PLE key/value/conv
-  历史）。
-- `src/models/qwen35/trunk/session.rs`：`set_forward_tokens` 把 token id 交给
-  PLE 哈希；token 历史与卷积状态保存在会话 scratch，chunk 失败时回滚，清空会话时一起清空。
-- `src/models/hybrid.rs`：`HybridTextModel::Qwen4` 变体。
+- [Qwen4 model](../../src/models/qwen4/mod.rs) 是独立类型，只接收 `qwen4exp` GGUF；[架构分发](../../src/models/hybrid.rs) 保留独立 Qwen4 变体。
+- [Qwen4 config](../../src/models/qwen4/config.rs) 解析并验证 HC/QSA/PLE/MTP metadata。
+- [Qwen4 weights](../../src/models/qwen4/weights.rs) 加载模型专属张量，包括合并张量切分、PLE 和可选 MTP。
+- [Qwen4 forward](../../src/models/qwen4/forward.rs)、[scratch](../../src/models/qwen4/scratch.rs)、
+  [MTP session](../../src/models/qwen4/mtp_session.rs) 实现前向、专属工作区和 draft 验证/回放。
+- [共享 hybrid trunk](../../src/models/hybrid/trunk/mod.rs) 承载 GDN、attention、MoE 和通用会话逻辑；
+  通过窄分发入口调用 Qwen4。这不是 Qwen3.5 的内部实现；旧 `models::qwen35::trunk` 路径仅是兼容重导出。
 - `src/core/loader.rs`：split GGUF（`*-00001-of-000NN`）合并加载。
 - `src/core/tokenizer/mod.rs`：`qwen4` pre-tokenizer + `ignore_merges`。
 

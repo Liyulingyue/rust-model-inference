@@ -192,7 +192,7 @@ llama.cpp 的 GDN q/k 归一化换过公式：
 `eps = 1e-5`、GDN q/k 范数约 0.14 时，两者相差 `eps / (2 * sum) ≈ 2.4e-6`
 相对——正好是 Qwen3.8 对拍在 `q_conv_predelta-0` 上分叉的位置。
 
-**默认取新公式**（`src/models/qwen35/trunk/util.rs` 的 `l2_norm`）：
+**默认取新公式**（`src/models/hybrid/trunk/util.rs` 的 `l2_norm`）：
 
 - 仓库所有模型的**转换**都 pin 在 `b96806d`；
 - `b96806d` 是较新的上游，新公式是上游当前行为，也是模型语义本身
@@ -207,7 +207,7 @@ llama.cpp 的 GDN q/k 归一化换过公式：
   路由与 logits **437 个检查点逐位一致**。
 
 **旧公式保留为开关，默认关闭**：`RMI_QWEN35_GDN_LEGACY_NORM=1`
-（`src/models/qwen35/trunk/util.rs` 的 `legacy_gdn_norm`）。它是**诊断工具**，
+（`src/models/hybrid/trunk/util.rs` 的 `legacy_gdn_norm`）。它是**诊断工具**，
 不是逐模型代码路径：
 
 - 对拍是**排 bug** 的手段，不是逐模型对齐的目标——误差合理就算过，所以默认

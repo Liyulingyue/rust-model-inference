@@ -52,7 +52,7 @@ def normalise(name, layer):
 
     The two trace writers disagree on where the layer goes. The oracle writes
     ggml's own `cb(tensor, "name", il)` convention: bare name, layer in its own
-    field. `src/models/qwen35/trunk/trace.rs` follows that, but the older
+    field. `src/models/hybrid/trunk/trace.rs` follows that, but the older
     checkpoints in `forward.rs` embed it -- `attn_post_norm-3`. Joining the raw
     names silently matches nothing, which reads as "the oracle has no such
     checkpoint" rather than as a spelling difference, so normalise instead.

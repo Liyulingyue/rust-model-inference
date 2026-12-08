@@ -1131,7 +1131,7 @@ Qwen3、Qwen3.5、Gemma4 仍分别维护自己的 chunk loop、CPU/Vulkan fallba
 #### 关联文件
 
 - llama.cpp：`src/llama-batch.h`、`src/llama-memory.h`、`src/llama-context.cpp`、`src/llama-graph.h`
-- 当前 Rust：`src/core/prefill.rs`、`src/ops/kernel/mod.rs::PreparedRows`、`src/models/qwen3/trunk/prefill.rs`、`src/models/qwen35/trunk/session.rs`、`src/models/gemma4/trunk/forward.rs`
+- 当前 Rust：`src/core/prefill.rs`、`src/ops/kernel/mod.rs::PreparedRows`、`src/models/qwen3/trunk/prefill.rs`、`src/models/hybrid/trunk/session.rs`、`src/models/gemma4/trunk/forward.rs`
 
 ---
 
@@ -3561,11 +3561,11 @@ host 之间的近似差异足以翻这一步的 token（记录那次就翻了）
    界限放宽到能容纳两台主机的实测值，并保留逐 step 数值），不要让界限只对一台主机成立。
 2. 现象二要么定位到具体算子（MoE 路由在设备上的专家选择、还是 Q8_0 量化路径），
    要么把 TODO-043 里那句「逐位一致」限定清楚（哪份权重、哪个 host、哪个 arch）。
-   设备侧 MoE 路由目前没有逐层专家 id 的对拍手段 —— `src/models/qwen35/trunk/moe.rs`
+   设备侧 MoE 路由目前没有逐层专家 id 的对拍手段 —— `src/models/hybrid/trunk/moe.rs`
    有 `ffn_moe_topk` 的 trace，但 llama.cpp 参考侧没有对应 dump。
 
 **关联**：`tools/oracle/pr169/{README.md,verification.json}`（`occamy_reverification_2026_11_05`）、
-`src/models/qwen35/trunk/moe.rs`、`src/ops/kernel/qtensor_owned.rs`（设备 Q8_0 路径）。
+`src/models/hybrid/trunk/moe.rs`、`src/ops/kernel/qtensor_owned.rs`（设备 Q8_0 路径）。
 
 ---
 
@@ -3599,7 +3599,7 @@ host 之间的近似差异足以翻这一步的 token（记录那次就翻了）
 3. 视觉塔那边：只有 matmul 上了设备，注意力/SSM 仍在 CPU → 视觉编码在设备上没有收益
    （0.539 s vs 0.540 s）。要么补齐，要么在文档里说明。
 
-**关联**：`src/models/qwen35/trunk/moe.rs`、`src/models/qwen35/vision/mod.rs`、
+**关联**：`src/models/hybrid/trunk/moe.rs`、`src/models/qwen35/vision/mod.rs`、
 `src/ops/kernel/vulkan.rs`（`min_gpu_matmul_outputs`）、TODO-052。
 
 ---
@@ -3669,7 +3669,7 @@ PhysBrain1.5-2B、Qwen-Drive、LongCat 图像、Omni、BGE-VL-Screenshot，≥12
 **待办**：
 
 1. 把 `forward_inputs` 的逐 token 循环按 token 分块交给 `ComputePool::compute` ✓
-   （每线程一个输出切片 ✓，照 `src/models/qwen35/trunk/weights.rs` 的
+   （每线程一个输出切片 ✓，照 `src/models/hybrid/trunk/weights.rs` 的
    `matmul_weight_batch_pooled` 写法 ✓）。
 2. Step 2 的 `per_layer_model_proj` 是逐 token 独立的 ✓，可以**一次算完整批**
    （`PreparedRows::matmul_group` 或批量 kernel ✓）。
@@ -4194,7 +4194,7 @@ greedy byte 级一致——同一契约两侧成立，fresh 跨引擎对拍被 c
 
 - **MTP（PR #241 / #250）**：`qwen35` 稠密档与 Vulkan 设备路径都已实现，见
   TODO-072。Qwen3.8-27B 主 GGUF 自带的 `blk.64.nextn.*` 头由
-  `src/models/qwen35/trunk/mtp.rs` 使用，不再静默忽略。
+  `src/models/hybrid/trunk/mtp.rs` 使用，不再静默忽略。
 - **DSpark（PR #252）**：`src/models/dflash/` 起草 + `qwen35` trunk 层循环顶部
   的 hidden 捕获 + `HybridSession` 的验证/回滚。CLI `--dspark-model` 与 HTTP
   `--serve --dspark-model` 都走 `RuntimeOptions::with_dspark_model`：
@@ -4219,7 +4219,7 @@ greedy byte 级一致——同一契约两侧成立，fresh 跨引擎对拍被 c
 
 **关联**：[SPECULATIVE_DECODING.md](SPECULATIVE_DECODING.md)、
 [tools/oracle/dspark/README.md](../../tools/oracle/dspark/README.md)、
-`src/models/dflash/`、`src/models/qwen35/trunk/session.rs`、
+`src/models/dflash/`、`src/models/hybrid/trunk/session.rs`、
 `src/app/text/runtime.rs`、TODO-072。
 
 ### TODO-071: qwen35 家族的量化档与 llama.cpp 差约 1 ULP（默认 Q8_0 kernel 的累加顺序）
@@ -4273,7 +4273,7 @@ norm 与 FFN，catch-up 是一批行。真模型上投机解码产出的 token �
 
 **做了什么**：
 
-- `src/models/qwen35/trunk/mtp.rs`：装载并执行 GGUF 自带的 MTP 头（`blk.64.*`）。
+- `src/models/hybrid/trunk/mtp.rs`：装载并执行 GGUF 自带的 MTP 头（`blk.64.*`）。
   图与 llama.cpp `b96806d` 的 `graph_mtp` 一致：
   `concat(RMSNorm(embed(t_p), nextn.enorm), RMSNorm(h_{p-1}, nextn.hnorm))`
   `→ nextn.eh_proj → 一个注意力块（自己的权重、自己的 KV cache）→ FFN`
@@ -4557,9 +4557,9 @@ llama-server -m <gguf> -md <gguf> --spec-type draft-mtp --spec-draft-n-max 4 -lv
 # 然后用同样的 token 数组打 /completion，日志里的 "draft candidate" 就是草稿
 ```
 
-**关联**：`src/models/qwen35/trunk/mtp.rs`、`src/models/qwen35/trunk/session.rs`、
-`src/models/qwen35/trunk/forward.rs`、`src/models/qwen35/trunk/weights.rs`、
-`src/models/qwen35/trunk/scratch.rs`、`src/ops/kernel/q8_0/neon.rs`、
+**关联**：`src/models/hybrid/trunk/mtp.rs`、`src/models/hybrid/trunk/session.rs`、
+`src/models/hybrid/trunk/forward.rs`、`src/models/hybrid/trunk/weights.rs`、
+`src/models/hybrid/trunk/scratch.rs`、`src/ops/kernel/q8_0/neon.rs`、
 `src/vulkan/qwen35.rs`、`src/compute/state.rs`、
 `docs/develop/SUPPORTED_MODELS.md`。
 

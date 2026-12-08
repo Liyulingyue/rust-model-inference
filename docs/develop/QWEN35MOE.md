@@ -135,7 +135,7 @@ checkpoint.
 
 ## Planned shape of the change
 
-`src/models/qwen35/trunk/forward.rs::build_layer_ffn` currently does the dense
+`src/models/hybrid/trunk/forward.rs::build_layer_ffn` currently does the dense
 SwiGLU. The MoE variant needs:
 
 1. `qwen35moe` hparams (`expert_count`, `expert_used_count`,
@@ -219,7 +219,7 @@ occurrence counter, so with 40 layers times N tokens every record interleaved
 into the same six files and none could be attributed to a `(layer, token)` pair.
 A dump nobody can attribute cannot falsify anything.
 
-That is now gone. `src/models/qwen35/trunk/trace.rs` provides the same keyed
+That is now gone. `src/models/hybrid/trunk/trace.rs` provides the same keyed
 `(name, layer, step)` checkpoint the LFM2-MoE trunk uses, and `moe.rs` emits ten
 of them -- `ffn_moe_input`, `ffn_moe_logits`, `ffn_moe_probs`, `ffn_moe_topk`,
 `ffn_moe_weights_norm`, `ffn_moe_out`, `ffn_shexp_gate`, `ffn_moe_scale`,
@@ -586,9 +586,9 @@ numbers live (see [`tools/oracle/minicpmv/README.md`](../../tools/oracle/minicpm
 * `Qwen35Config` carries an optional `Qwen35Moe` block.
 * `src/core/loader.rs` registers `qwen35moe` and falls back to
   `expert_feed_forward_length` when the dense `feed_forward_length` is absent.
-* `src/models/qwen35/trunk/weights.rs` holds borrowed slices plus per-expert
+* `src/models/hybrid/trunk/weights.rs` holds borrowed slices plus per-expert
   `Weight` views, so the 30,720 expert kernels are not all built up front.
-* `src/models/qwen35/trunk/moe.rs` implements the routed and shared experts.
+* `src/models/hybrid/trunk/moe.rs` implements the routed and shared experts.
 * `qwen35moe` is accepted by the multimodal arch allowlist, the chat template
   map, and the MiniCPM-V 4.7 canvas path, so `--mmproj --image` works on the
   35B as well as the 1B.

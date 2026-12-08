@@ -1,4 +1,4 @@
-//! Qwen3.5 (hybrid Mamba SSM + dense attention) transformer trunk
+//! Shared hybrid Mamba SSM, dense attention, and session machinery for multiple model families.
 //!
 //! Per [`MODEL_ORGANIZATION.md`](../../../../docs/develop/MODEL_ORGANIZATION.md) §2:
 //! - `config.rs` — `Qwen35Config`
@@ -26,10 +26,12 @@ pub(crate) mod trace;
 pub mod util;
 pub mod weights;
 
-pub use config::Qwen35Config;
+pub use config::{Qwen35Config, Qwen35Config as HybridConfig};
 pub use features::{FeatureExtractor, LayerFeature};
 pub use forward::{run_classify_qwen35_with_batch, run_forward_logits_qwen35_with_batch};
 pub use positions::build_qwen35_positions;
-pub use scratch::Qwen35Scratchpad;
+pub use scratch::{Qwen35Scratchpad, Qwen35Scratchpad as HybridScratchpad};
 pub use session::{HybridSession, HybridTrunkModel, Qwen35DenseKvSnapshot, Qwen35Session};
-pub use weights::{HybridTrunk, Qwen35LayerWeights, Qwen35Model};
+pub use weights::{
+    HybridTrunk, Qwen35LayerWeights, Qwen35LayerWeights as HybridLayerWeights, Qwen35Model,
+};

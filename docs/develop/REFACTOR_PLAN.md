@@ -29,7 +29,7 @@
 
 **依赖方向现状**（[`MODEL_ORGANIZATION.md`](MODEL_ORGANIZATION.md) 约束审视）：
 
-- `lib.rs:14` `pub mod vulkan;` 把 `vulkan` 作为顶级公共模块暴露；引擎侧从 `models/qwen3/trunk/forward.rs`、`models/qwen35/trunk/forward.rs` 等多处直接 `use crate::vulkan::qwen3::*` / `qwen35::*`，与 trunk 形成紧耦合。
+- `lib.rs:14` `pub mod vulkan;` 把 `vulkan` 作为顶级公共模块暴露；引擎侧从 `models/qwen3/trunk/forward.rs`、`models/hybrid/trunk/forward.rs` 等多处直接 `use crate::vulkan::qwen3::*` / `qwen35::*`，与 trunk 形成紧耦合。
 - `vulkan.rs` 把 GPU 视为设备抽象（非纯计算内核）是有理由的——`VulkanContext` 跨 matmul/launch/调度共享——所以不并入 `ops/` 是合理的。
 - **真正的问题**是目录语义不统一：`wgpu.rs` 仍是单文件根模块；`vulkan` 走子目录混合形态。如果未来 wgpu 也要拆分，需要决定走同样的 `wgpu.rs` + `wgpu/*.rs` 形态还是新建 `src/backend/{vulkan,wgpu}/`。
 

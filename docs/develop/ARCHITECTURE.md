@@ -331,7 +331,7 @@ pub fn load_logical_cpu(...) -> Result<LogicalCpuDeviceLoad, ...>
 代码注释（`src/core/thread_pool.rs:36-80`）明确写出当前形态与未来方向：
 
 * **ComputePool**（`src/core/thread_pool.rs`）：自旋 + epoch-based BSP 调度；LLM prefill/decode 的唯一调度器；按 `(ith, nth)` 行分区闭包，无 work-stealing。
-* **rayon global pool**（初始化：`src/app/cli.rs:222 init_rayon_global_pool`）：work-stealing；用于 audio conv chunk（`src/models/qwen3/asr/model.rs`）、vision patch encoding（`src/models/qwen3/vision/mod.rs` + `src/models/lfm2/vision.rs`）、qwen35 SSM（`src/models/qwen35/trunk/forward.rs`）。
+* **rayon global pool**（初始化：`src/app/cli.rs:222 init_rayon_global_pool`）：work-stealing；用于 audio conv chunk（`src/models/qwen3/asr/model.rs`）、vision patch encoding（`src/models/qwen3/vision/mod.rs` + `src/models/lfm2/vision.rs`）、qwen35 SSM（`src/models/hybrid/trunk/forward.rs`）。
 * **未来统一方向**：迁移 audio/vision/qwen35 SSM → ComputePool（drop-in：`compute_with_chunks(n, f)`），**不**迁移 LLM；统一后可移除 rayon 依赖。
 
 两池线程数在 `main.rs:102-106` 对齐到 `--threads` 解析值。
