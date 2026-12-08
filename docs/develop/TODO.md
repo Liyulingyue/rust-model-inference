@@ -123,8 +123,9 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       ① **生产依赖**（保留，理由已在表里）；② **nemotron 专属**（ops 层的
       `silu_ggml` / `softmax_ggml_inplace` / `forward_prepared_ggml` /
       `kernel/f32/ggml.rs` 一组）—— nemotron 验证完毕后可评估迁回默认入口；
-      ③ **两份实现**（falcon_h1 的本地副本 vs ops/ 层；Q8_K 有符号激活量化器 vs 既有的
-      无符号激活契约）—— 这才是真正的去重对象。
+      ③ **两份实现**—— 这才是真正的去重对象：**Q8_K 激活量化器那一份已收敛**
+      （2026-12-08，两条入口共用 `quantize_q8_k_block_signed`）；**剩下 falcon_h1 的本地
+      副本 vs ops/ 层**（语义不同，合并前要先确认 falcon 的 Mamba-2 语义要求）。
       **注意**：`q5_0::neon` / `q5_1::neon` 的 NEON kernel **不是**对齐副本，而是
       这两个格式在 aarch64 上的唯一生产实现（被重写成 ggml 结构），所以其他模型也在用；
       收口前必须确认其他模型的既有 oracle 是否仍成立。
@@ -287,12 +288,23 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       --temp 0 --prefill-batch-size 64`（trace 需要 `--features parity-trace`），
       oracle 侧 `RMI_PARITY_TRACE=... llama-eval-callback -m <gguf> -f <带模板的
       文本> -n 1`；官方参考侧用 `tools/oracle/qwen3/compare_pytorch.py`。
-- [ ] **Q8_K 激活量化器：两份实现要收敛成一份** — `quantize_row_q8_k_scalar_into`（标量）与
+- [x] **Q8_K 激活量化器：两份实现要收敛成一份** — `quantize_row_q8_k_scalar_into`（标量）与
       `quantize_row_q8_k_ggml_into`（ggml 的带符号契约，ERNIE 在用）是同一契约的两份实现；
       契约差异已修（2026-10-15，守卫
       `ops::quant::q8k_padding_tests::scalar_quantizer_matches_the_signed_ggml_contract`），
       但两份实现仍会漂移。**待办**：让 `quantize_row_q8_k_into` 的标量分支直接走 ggml 版本，
       删掉重复代码；否则下次改动仍可能只改一处。
+      **2026-12-08 收敛**：抽出 `quantize_q8_k_block_signed`（ggml 的有符号契约：
+      `iscale = -127 / max_signed`、ties-to-even、`d = 1 / iscale`）作为**唯一**实现 ——
+      对齐入口 `quantize_row_q8_k_ggml_into`（保留 `QK_K` 对齐断言）与带尾部补零的
+      `quantize_row_q8_k_scalar_into` 都调它 ⇒ 重复的 block 数学删掉约 35 行，两份实现
+      不可能再各自漂移。**行为不变**：AVX2 那条 SIMD 路径仍是独立实现（它是性能路径），
+      由 `avx2_quantizer_matches_scalar_bitwise` 守住逐位一致 ✓。
+      新增两条守卫：`aligned_and_tail_paths_agree_bitwise`（两条入口逐位相同）、
+      `the_partial_block_equals_the_explicitly_zero_padded_block`（尾部补零不变式 ——
+      以前补零逻辑写在两份 block 数学里，现在只归尾部路径所有）。
+      顺带修了 `quantize_row_q8_k_ggml_into` 的过时注释（写着「Keep the existing unsigned
+      activation contract」，而契约 2026-10-15 已统一成有符号）。
 - [x] **其余 MoE trunk 的权重归一化累加精度待查** — 归一化用的 sum 必须像 `ggml_sum_rows`
       一样在 **f64** 中累加然后转 f32 再做 f32 除法；f32 累加会让专家权重差 2 ULP，
       在近平局处直接换专家。`src/models/lfm2moe/trunk/forward.rs` 已修（2026-10-15）；
