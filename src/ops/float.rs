@@ -13,12 +13,83 @@ static GPU_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 #[cfg(not(target_arch = "x86_64"))]
 static GPU_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Unit-test builds scope the GPU request to the test thread.
+///
+/// libtest runs tests concurrently in one process. A process-wide flag set by
+/// one test changes the backend of every CPU-only test running next to it
+/// (bit-exact prefill comparisons then compare GPU numerics against CPU
+/// numerics), and the failing set changes with scheduling. Each test thread
+/// opts in with `enable_gpu`; `ComputePool` copies the flag to its workers at
+/// dispatch time. Integration tests and the binary keep the process-wide flag.
+#[cfg(all(test, feature = "vulkan"))]
+thread_local! {
+    static GPU_ENABLED_TLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set once on a `ComputePool` worker. `enable_gpu` must never run there:
+    /// the worker would hold `GPU_TEST_LOCK` until the pool drops.
+    static COMPUTE_POOL_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub fn enable_gpu() {
+    // libtest runs unit tests concurrently in one process, while the Vulkan
+    // device and its command buffer/fence are process-wide singletons. Hold
+    // the device for this test thread's lifetime so GPU tests cannot submit
+    // through the same fence at the same time; the scope also clears
+    // GPU_BROKEN/`uncertain` so one test's injected failure cannot steer the
+    // next test onto the CPU path.
+    #[cfg(all(test, feature = "vulkan"))]
+    {
+        // Both guards would otherwise deadlock the suite instead of failing:
+        // the lock is held by the test thread's TLS scope, so a worker that
+        // takes it would block every later GPU test.
+        debug_assert!(
+            !COMPUTE_POOL_WORKER.with(|worker| worker.get()),
+            "enable_gpu() called on a ComputePool worker; it would hold the \
+             GPU test lock until the pool drops"
+        );
+        debug_assert!(
+            rayon::current_thread_index().is_none(),
+            "enable_gpu() called on a rayon worker; it would hold the GPU \
+             test lock for the rayon pool's lifetime"
+        );
+        acquire_gpu_test_scope();
+        set_thread_gpu_requested(true);
+    }
+    // Raw readers (the wgpu context, integration tests) still see a request.
+    // Unit-test GPU policy reads `gpu_requested`, which is thread-scoped.
     GPU_ENABLED.store(true, Ordering::Relaxed);
 }
 
+/// Mark a `ComputePool` worker so `enable_gpu` can reject a deadlocking call.
+#[cfg(all(test, feature = "vulkan"))]
+pub(crate) fn mark_compute_pool_worker() {
+    COMPUTE_POOL_WORKER.with(|worker| worker.set(true));
+}
+
 pub fn gpu_requested() -> bool {
-    GPU_ENABLED.load(Ordering::Relaxed)
+    #[cfg(all(test, feature = "vulkan"))]
+    {
+        // The GPU policy is inherited by ComputePool workers, not by rayon
+        // workers. A query from rayon means the caller is about to make a
+        // backend decision on a thread that cannot see the request, which
+        // silently falls back to the CPU. Fail loudly in tests; production
+        // keeps the process-wide flag.
+        debug_assert!(
+            rayon::current_thread_index().is_none(),
+            "GPU policy queried from a rayon worker; GPU-capable work must run \
+             on the test thread or ComputePool (see core/thread_pool.rs)"
+        );
+        GPU_ENABLED_TLS.with(|enabled| enabled.get())
+    }
+    #[cfg(not(all(test, feature = "vulkan")))]
+    {
+        GPU_ENABLED.load(Ordering::Relaxed)
+    }
+}
+
+/// Copy the dispatching thread's test-scoped GPU request into a pool worker.
+#[cfg(all(test, feature = "vulkan"))]
+pub(crate) fn set_thread_gpu_requested(enabled: bool) {
+    GPU_ENABLED_TLS.with(|flag| flag.set(enabled));
 }
 
 /// True when a GPU backend is active and healthy, i.e. matmul outputs are
@@ -76,6 +147,78 @@ static INIT_DONE: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "vulkan")]
 static VULKAN_CONTEXT: OnceLock<Result<VulkanContext, String>> = OnceLock::new();
 
+/// Serializes unit tests that drive the shared Vulkan device.
+///
+/// `VULKAN_CONTEXT` is a singleton: the command buffer, fence, weight cache
+/// and `uncertain` flag are shared by every test in the binary. libtest runs
+/// tests concurrently, so without this lock two tests submitting through the
+/// same fence see each other's failures and the set of failing tests changes
+/// from run to run. [`enable_gpu`] takes the lock for the lifetime of the test
+/// thread; [`gpu_test_guard`] lets a CPU-only test take the same lock when it
+/// must not observe a concurrent GPU test's policy changes.
+#[cfg(all(test, feature = "vulkan"))]
+static GPU_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(all(test, feature = "vulkan"))]
+thread_local! {
+    /// Kept in thread-local storage so the lock is released when libtest's
+    /// per-test thread exits, whether the test passed or panicked.
+    static GPU_TEST_SCOPE: std::cell::RefCell<Option<GpuTestScope>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, feature = "vulkan"))]
+pub(crate) struct GpuTestScope {
+    /// `None` for the handle returned by [`gpu_test_guard`] when this thread
+    /// already owns the lock (the TLS scope keeps it until thread exit).
+    _lock: Option<std::sync::MutexGuard<'static, ()>>,
+}
+
+#[cfg(all(test, feature = "vulkan"))]
+impl Drop for GpuTestScope {
+    fn drop(&mut self) {
+        reset_gpu_globals_for_test();
+    }
+}
+
+#[cfg(all(test, feature = "vulkan"))]
+fn acquire_gpu_test_scope() {
+    GPU_TEST_SCOPE.with(|slot| {
+        if slot.borrow().is_none() {
+            let lock = GPU_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            *slot.borrow_mut() = Some(GpuTestScope { _lock: Some(lock) });
+        }
+        // `--test-threads=1` reuses one thread, so the TLS scope never drops
+        // between tests: clear whatever the previous test left behind.
+        reset_gpu_globals_for_test();
+    });
+}
+
+/// Hold the device for a test that must run on the CPU path: no GPU test can
+/// run concurrently, and the process policy starts (and ends) at CPU.
+#[cfg(all(test, feature = "vulkan"))]
+pub(crate) fn gpu_test_guard() -> GpuTestScope {
+    acquire_gpu_test_scope();
+    GpuTestScope { _lock: None }
+}
+
+#[cfg(all(test, feature = "vulkan"))]
+fn reset_gpu_globals_for_test() {
+    GPU_ENABLED.store(false, Ordering::Relaxed);
+    GPU_ENABLED_TLS.with(|enabled| enabled.set(false));
+    crate::vulkan::reset_gpu_broken_for_test();
+    // Per-device caches keyed by weight pointer would otherwise hand a later
+    // test the buffer of a freed tensor that happened to reuse the address.
+    let _ = crate::ops::kernel::vulkan::release_shared_runtimes();
+    let _ = crate::vulkan::matmul_q4k::release_shared_runtime();
+    let _ = crate::vulkan::matmul_iq::release_shared_runtime();
+    if let Some(Ok(context)) = VULKAN_CONTEXT.get() {
+        context.reset_uncertain_for_test();
+    }
+}
+
 #[cfg(feature = "vulkan")]
 pub(crate) fn is_shared_vulkan_context(context: &VulkanContext) -> bool {
     matches!(VULKAN_CONTEXT.get(), Some(Ok(shared)) if std::ptr::eq(shared, context))
@@ -127,7 +270,7 @@ pub fn get_vulkan_context() -> Option<&'static VulkanContext> {
 /// shared, so whoever needs it first waits for the same initialization.
 #[cfg(feature = "vulkan")]
 pub fn warm_vulkan_context() {
-    if !GPU_ENABLED.load(Ordering::Relaxed) {
+    if !gpu_requested() {
         return;
     }
     let _ = std::thread::Builder::new()
@@ -852,5 +995,35 @@ mod tests {
                 assert_eq!(a.to_bits(), b.to_bits(), "n={n} lane {i}");
             }
         }
+    }
+
+    /// A GPU request belongs to the test thread; a neighboring CPU test must
+    /// not inherit it, or its bit-exact comparison silently moves to the
+    /// device.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn gpu_request_is_scoped_to_the_test_thread() {
+        let _device = gpu_test_guard();
+        assert!(!gpu_requested());
+        enable_gpu();
+        assert!(gpu_requested());
+        let neighbor = std::thread::spawn(gpu_requested).join().unwrap();
+        assert!(!neighbor, "another thread must not inherit the GPU request");
+    }
+
+    /// `ComputePool` workers have to see the same backend as the thread that
+    /// dispatches; otherwise a GPU session's rows would be computed on the
+    /// CPU while its controller waits for device completions.
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn compute_pool_copies_the_test_gpu_request_to_workers() {
+        let _device = gpu_test_guard();
+        enable_gpu();
+        let pool = crate::core::thread_pool::ComputePool::new(2);
+        let seen = std::sync::Mutex::new(Vec::new());
+        pool.compute(|ith, _| seen.lock().unwrap().push((ith, gpu_requested())));
+        let mut seen = seen.into_inner().unwrap();
+        seen.sort();
+        assert_eq!(seen, [(0, true), (1, true)]);
     }
 }

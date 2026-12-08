@@ -20,12 +20,6 @@ layout(push_constant) uniform PC { uint q8_word; uint scales_word; uint n_in; ui
 
 float f16_decode(uint bits) { uint sign = (bits >> 15u) & 1u; int exponent = int((bits >> 10u) & 0x1fu); uint mantissa = bits & 0x3ffu; float value = exponent == 0 ? float(mantissa) * exp2(-24.0) : (exponent == 31 ? 0.0 : (1.0 + float(mantissa) / 1024.0) * exp2(float(exponent - 15))); return sign == 0u ? value : -value; }
 uint weight_word(uint slot, uint index) { return slot == 0u ? w0.data[index] : (slot == 1u ? w1.data[index] : w2.data[index]); }
-int weight_i8_word(uint slot, uint index) {
-    // Read byte at `index` via u32 word access + shift/mask.
-    uint word = weight_word(slot, index >> 2u);
-    uint value = (word >> ((index & 3u) * 8u)) & 0xffu;
-    return value >= 128u ? int(value) - 256 : int(value);
-}
 int i8(uint value) { return value >= 128u ? int(value) - 256 : int(value); }
 
 // Q6_K block layout (210 bytes):
@@ -38,14 +32,22 @@ int i8(uint value) { return value >= 128u ? int(value) - 256 : int(value); }
 //              byte 192 + local/16.
 //   [208..209]: block scale (f16).
 //
-// Lane L owns positions 4L..4L+3 of every 32-element group, so its sixteen
-// elements per block read six 4-byte runs: ql bytes 4L..4L+3 / 32+4L..+4 of
-// each section (each run serves the two quarters that share its nibbles) and
-// the matching qh runs. Every run sits at a 4-aligned block-relative offset,
-// so one u32 window fetches it -- the 210-byte blocks start at 2 mod 4 every
-// other block, hence the two-word window below. The window's second word is
-// only loaded when the block is actually misaligned, so the last block of
-// the tensor never reads past the buffer's final word.
+// This mirrors the canonical Q6_K order -- the i32-first reduction shared by
+// the dotprod NEON kernel (neon_k.rs), the AVX2 kernel (mod.rs) and the
+// platform reference (kquant_i32_first.rs). Four lanes per row each keep one
+// f32 sum; lane L owns positions 4L..4L+3 of every 16-element span, so its
+// runs read the ql words at block words 4i + L (i = 16s + 8(q&1) + 4(t/16))
+// and the qh words at 32 + 4i + L (i = 2s + t/16). Every run sits at a
+// 4-aligned block-relative offset, so one u32 window fetches it -- the
+// 210-byte blocks start at 2 mod 4 every other block, hence the two-word
+// window below. The window's second word is only loaded when the block is
+// actually misaligned, so the last block of the tensor never reads past the
+// buffer's final word.
+//
+// Per block the integer accumulator folds the per-span scales in
+// (`acc += scales[span] * Σ_j (code-32)*act`, exact), then one fused
+// `sum = fma(d, float(acc), sum)` joins the lane's persistent sum; the row
+// result is (s0 + s1) + (s2 + s3).
 
 uint block_window(uint slot, uint w, uint shift) {
     uint a = weight_word(slot, w);
@@ -56,36 +58,12 @@ uint block_window(uint slot, uint w, uint shift) {
 shared float partial_sums[64];
 shared int input_q8[256];
 
-// Scalar (non-AVX2) fallback keeps the byte-granular helpers.
-
-int weight_scale_u32(uint slot, uint offset, uint local) {
-    uint section = local / 128u;
-    uint quarter = (local % 128u) / 32u;
-    uint byte_index = offset + 192u + section * 8u + (local % 32u) / 16u + quarter * 2u;
-    return weight_i8_word(slot, byte_index);
-}
-
-int weight_code_u32(uint slot, uint offset, uint local) {
-    uint section = local / 128u;
-    uint quarter = (local % 128u) / 32u;
-    uint l = local % 32u;
-    uint ql = section * 64u + l + (quarter == 1u || quarter == 3u ? 32u : 0u);
-    uint qh = section * 32u + l;
-    uint lo_word = weight_word(slot, (offset + ql) >> 2u);
-    uint lo_byte = (lo_word >> (((offset + ql) & 3u) * 8u)) & 0xffu;
-    uint low = quarter < 2u ? lo_byte & 15u : lo_byte >> 4u;
-    uint hi_word = weight_word(slot, (offset + 128u + qh) >> 2u);
-    uint hi_byte = (hi_word >> (((offset + 128u + qh) & 3u) * 8u)) & 0xffu;
-    uint high = (hi_byte >> (quarter * 2u)) & 3u;
-    return int(low | (high << 4u));
-}
-
 void main() {
     uint token_row = gl_WorkGroupID.z / pc.group_count;
     uint slot = gl_WorkGroupID.z % pc.group_count;
     uint invocation = gl_LocalInvocationID.x;
-    uint lane = invocation % 8u;
-    uint row = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * 8u + invocation / 8u;
+    uint lane = invocation % 4u;
+    uint row = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * 16u + invocation / 4u;
     uint rows = slot == 0u ? pc.rows0 : (slot == 1u ? pc.rows1 : pc.rows2);
     bool valid_row = slot < pc.group_count && row < rows;
     // The expert index is folded into a temporary and the row offset added
@@ -118,87 +96,68 @@ void main() {
             uint scale_byte1 = (scale_word >> (((offset + 209u) & 3u) * 8u)) & 0xffu;
             precise float scale = f16_decode(scale_byte0 | (scale_byte1 << 8u))
                 * uintBitsToFloat(arena.data[pc.scales_word + token_row * pc.scales_stride + block]);
-            int dot = 0;
-            if (pc.input_sum_word != 0u) {
-                for (uint i = 0u; i < 32u; i++) {
-                    uint local = lane + i * 8u;
-                    dot += weight_scale_u32(slot, offset, local)
-                        * input_q8[local]
-                        * (weight_code_u32(slot, offset, local) - 32);
-                }
-                precise float term = scale * float(dot);
-                sum += term;
-            } else {
-                uint wbase = offset >> 2u;
-                uint shift = (offset & 2u) * 8u;
-                // The sixteen signed scales, four windows for bytes 192..207.
-                int sc[16];
-                {
-                    uint wa = block_window(slot, wbase + 48u, shift);
-                    uint wb = block_window(slot, wbase + 49u, shift);
-                    uint wc = block_window(slot, wbase + 50u, shift);
-                    uint wd = block_window(slot, wbase + 51u, shift);
-                    sc[0] = i8(wa & 0xffu); sc[1] = i8((wa >> 8u) & 0xffu);
-                    sc[2] = i8((wa >> 16u) & 0xffu); sc[3] = i8((wa >> 24u) & 0xffu);
-                    sc[4] = i8(wb & 0xffu); sc[5] = i8((wb >> 8u) & 0xffu);
-                    sc[6] = i8((wb >> 16u) & 0xffu); sc[7] = i8((wb >> 24u) & 0xffu);
-                    sc[8] = i8(wc & 0xffu); sc[9] = i8((wc >> 8u) & 0xffu);
-                    sc[10] = i8((wc >> 16u) & 0xffu); sc[11] = i8((wc >> 24u) & 0xffu);
-                    sc[12] = i8(wd & 0xffu); sc[13] = i8((wd >> 8u) & 0xffu);
-                    sc[14] = i8((wd >> 16u) & 0xffu); sc[15] = i8((wd >> 24u) & 0xffu);
-                }
-                // Lane's six 4-byte runs: ql nibble pairs of both sections
-                // and the qh rows holding this lane's positions in each
-                // section. Eight lanes read eight consecutive words per run.
-                uint run_ql_e0 = block_window(slot, wbase + lane, shift);
-                uint run_ql_o0 = block_window(slot, wbase + 8u + lane, shift);
-                uint run_ql_e1 = block_window(slot, wbase + 16u + lane, shift);
-                uint run_ql_o1 = block_window(slot, wbase + 24u + lane, shift);
-                uint run_qh_0 = block_window(slot, wbase + 32u + lane, shift);
-                uint run_qh_1 = block_window(slot, wbase + 40u + lane, shift);
-                for (uint g = 0u; g < 8u; ++g) {
-                    int gsc = sc[2u * g + (lane >> 2u)];
-                    uint run = (g & 4u) == 0u
-                        ? ((g & 1u) == 0u ? run_ql_e0 : run_ql_o0)
-                        : ((g & 1u) == 0u ? run_ql_e1 : run_ql_o1);
-                    uint qh = (g & 4u) == 0u ? run_qh_0 : run_qh_1;
-                    uint qh_shift = 2u * (g & 3u);
-                    bool low_nibble = (g & 3u) < 2u;
-                    for (uint i = 0u; i < 4u; ++i) {
-                        uint low = low_nibble
-                            ? (run >> (8u * i)) & 15u
-                            : (run >> (8u * i + 4u)) & 15u;
-                        uint high = (qh >> (8u * i + qh_shift)) & 3u;
-                        dot += gsc * input_q8[32u * g + 4u * lane + i]
-                            * int(low | (high << 4u));
+            uint wbase = offset >> 2u;
+            uint shift = (offset & 2u) * 8u;
+            // The sixteen signed scales, four windows for bytes 192..207.
+            int sc[16];
+            {
+                uint wa = block_window(slot, wbase + 48u, shift);
+                uint wb = block_window(slot, wbase + 49u, shift);
+                uint wc = block_window(slot, wbase + 50u, shift);
+                uint wd = block_window(slot, wbase + 51u, shift);
+                sc[0] = i8(wa & 0xffu); sc[1] = i8((wa >> 8u) & 0xffu);
+                sc[2] = i8((wa >> 16u) & 0xffu); sc[3] = i8((wa >> 24u) & 0xffu);
+                sc[4] = i8(wb & 0xffu); sc[5] = i8((wb >> 8u) & 0xffu);
+                sc[6] = i8((wb >> 16u) & 0xffu); sc[7] = i8((wb >> 24u) & 0xffu);
+                sc[8] = i8(wc & 0xffu); sc[9] = i8((wc >> 8u) & 0xffu);
+                sc[10] = i8((wc >> 16u) & 0xffu); sc[11] = i8((wc >> 24u) & 0xffu);
+                sc[12] = i8(wd & 0xffu); sc[13] = i8((wd >> 8u) & 0xffu);
+                sc[14] = i8((wd >> 16u) & 0xffu); sc[15] = i8((wd >> 24u) & 0xffu);
+            }
+            // Lane's twelve 4-byte runs: the eight ql words (block words
+            // 4i + lane for i = 0..8, i = 4s + 2(q&1) + t/16) and the four
+            // qh words (block words 32 + 4i + lane for i = 0..4,
+            // i = 2s + t/16). Each ql word serves the two quarters that
+            // share its nibble plane (q < 2 low, q >= 2 high); each qh
+            // word carries all four quarters' 2-bit pairs of its bytes.
+            uint ql_w[8];
+            for (uint i = 0u; i < 8u; ++i) ql_w[i] = block_window(slot, wbase + 4u * i + lane, shift);
+            uint qh_w[4];
+            for (uint i = 0u; i < 4u; ++i) qh_w[i] = block_window(slot, wbase + 32u + 4u * i + lane, shift);
+            // (c, nib, p) fixes the quarter g = 2*nib + p: p = g&1 selects
+            // the ql word pair (odd quarters read +32 bytes), nib = g>>1
+            // selects the nibble plane, and the span (g, h) covers the
+            // elements 128c + 32g + 16h..+16 with the scale sc[8c+2g+h].
+            int acc = 0;
+            for (uint c = 0u; c < 2u; ++c) {
+                for (uint nib = 0u; nib < 2u; ++nib) {
+                    for (uint p = 0u; p < 2u; ++p) {
+                        uint g = 2u * nib + p;
+                        uint qh_shift = 2u * g;
+                        for (uint h = 0u; h < 2u; ++h) {
+                            uint ql = ql_w[4u * c + 2u * p + h];
+                            uint qh = qh_w[2u * c + h];
+                            int sub = 0;
+                            for (uint j = 0u; j < 4u; ++j) {
+                                uint low = nib == 0u ? (ql >> (8u * j)) & 15u : (ql >> (8u * j + 4u)) & 15u;
+                                uint high = (qh >> (8u * j + qh_shift)) & 3u;
+                                int w = int(low | (high << 4u)) - 32;
+                                sub += w * input_q8[128u * c + 32u * g + 16u * h + 4u * lane + j];
+                            }
+                            acc += sc[8u * c + 2u * g + h] * sub;
+                        }
                     }
                 }
-                // The AVX2 reference distributes the -32 correction by lane
-                // index rather than by element ownership: lane L subtracts
-                // 32 * (sc[2L]*bsum[2L] + sc[2L+1]*bsum[2L+1]).
-                int correction = 0;
-                for (uint i = 0u; i < 32u; ++i) {
-                    correction += sc[2u * lane + (i >> 4u)]
-                        * input_q8[32u * lane + i];
-                }
-                dot -= correction << 5;
-                sum = fma(scale, float(dot), sum);
             }
+            sum = fma(scale, float(acc), sum);
         }
         barrier();
     }
     partial_sums[invocation] = sum;
     barrier();
     if (lane != 0u || !valid_row) return;
-    precise float result = 0.0;
-    if (pc.input_sum_word != 0u) {
-        for (uint i = 0u; i < 8u; i++) result += partial_sums[invocation + i];
-    } else {
-        result = ((partial_sums[invocation] + partial_sums[invocation + 4u])
-        + (partial_sums[invocation + 1u] + partial_sums[invocation + 5u]))
-        + ((partial_sums[invocation + 2u] + partial_sums[invocation + 6u])
-        + (partial_sums[invocation + 3u] + partial_sums[invocation + 7u]));
-    }
+    precise float result = (partial_sums[invocation] + partial_sums[invocation + 1u])
+        + (partial_sums[invocation + 2u] + partial_sums[invocation + 3u]);
     uint output_word = slot == 0u ? pc.output0_word : (slot == 1u ? pc.output1_word : pc.output2_word);
     uint output_stride = slot == 0u ? pc.output0_stride : (slot == 1u ? pc.output1_stride : pc.output2_stride);
     arena.data[output_word + token_row * output_stride + row] = floatBitsToUint(result);

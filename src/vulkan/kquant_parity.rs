@@ -16,10 +16,11 @@
 //!
 //! # The shaders
 //!
-//! Six shaders, two formats, three paths:
+//! Nine shaders, five formats, three paths:
 //!
-//! * **row** -- `q4_k_matmul.comp`, `q5_k_matmul.comp`. The default path for
-//!   two or more rows; one invocation computes a whole output row.
+//! * **row** -- `q4_k_matmul.comp`, `q5_k_matmul.comp`, `q2_k_matmul.comp`,
+//!   `q3_k_matmul.comp`, `q6_k_matmul.comp`. The default path for two or
+//!   more rows; one invocation computes a whole output row.
 //! * **cooperative** -- `q4_k_matmul_cooperative.comp`,
 //!   `q5_k_matmul_cooperative.comp`. Eight lanes share one output row; this is
 //!   the path a one-row dispatch takes.
@@ -31,6 +32,17 @@
 //! multiplication and addition. Q5_K keeps four F32 accumulators per row --
 //! one per position class inside a 32-value group, fed by a fused
 //! multiply-add -- plus a separate correction accumulator.
+//!
+//! Q2_K and Q3_K keep one F32 accumulator per row and transcribe their
+//! **scalar** kernels' order (the canonical order for those two formats --
+//! they have no NEON variant, so every host runs either the scalar itself or
+//! an AVX2 kernel that reproduces it bit for bit): the integer
+//! `aux32`/`sumi` sums are exact, and the float epilogue is the scalar's --
+//! eight unfused `total += d * float(aux)` terms, plus the minimum
+//! correction for Q2_K. Q6_K transcribes the i32-first reference
+//! (`vec_dot_q6k_q8k_i32_first`, the dotprod NEON kernel's order): four F32
+//! lanes per row, one fused multiply-add each per super-block, reduced with
+//! the `vaddvq_f32` pairwise tree.
 //!
 //! The three paths of a format share one order of F32 operations; what
 //! differs is how the integer sums are spread over invocations, and an
@@ -59,14 +71,16 @@
 //! `iq_and_k_quant_gpu_matches_cpu_bitwise_on_real_weights` runs the shaders
 //! on a real model's weights, where there are a hardware device and the
 //! model files, and `k_quant_gpu_matches_cpu_bitwise_on_synthetic_weights`
-//! runs Q4_K/Q5_K on weights from this module's `vectors`, on any device --
-//! CI runs it on Lavapipe.
+//! runs the five K-quants on weights from this module's `vectors`, on any
+//! device -- CI runs it on Lavapipe.
 //!
 //! This module itself needs no device: it is pure arithmetic, compiled only
 //! for the tests, with the `vulkan` feature -- which is how the CI runner
 //! without a GPU runs it.
 
-use crate::ops::quant::{BlockQ8K, BLOCK_Q4K_SIZE, BLOCK_Q5K_SIZE};
+use crate::ops::quant::{
+    BlockQ8K, BLOCK_Q2K_SIZE, BLOCK_Q3K_SIZE, BLOCK_Q4K_SIZE, BLOCK_Q5K_SIZE, BLOCK_Q6K_SIZE,
+};
 
 /// The dot product of four packed nibbles and four activations: the scalar
 /// form of `dotPacked4x8EXT(packed, activations, 0u)`.
@@ -495,11 +509,228 @@ pub(crate) fn q5_k_cooperative_shader_dot(weight: &[u8], q8k: &[BlockQ8K]) -> f3
     q5_k_row_shader_dot(weight, q8k)
 }
 
+/// The Q2_K dot the row shader (`q2_k_matmul.comp`) computes.
+///
+/// The canonical Q2_K order is the scalar kernel's
+/// (`crate::ops::quant::vec_dot_q2k_q8k_scalar`), and the shader transcribes
+/// it: `aux32[l]` (l = 4j+s) and `sumi` are exact integers, and the float
+/// epilogue is the scalar's -- eight unfused `total += d * float(aux32[l])`
+/// terms, then the minimum correction `dmin * q8_scale * float(sumi)`
+/// subtracted with `dmin` kept raw and positive.
+pub(crate) fn q2_k_shader_dot(weight: &[u8], q8k: &[BlockQ8K]) -> f32 {
+    let mut total = 0.0f32;
+    for (index, block) in q8k.iter().enumerate() {
+        let offset = index * BLOCK_Q2K_SIZE;
+        if offset + BLOCK_Q2K_SIZE > weight.len() {
+            break;
+        }
+        let d = crate::ops::f16_to_f32(u16::from_le_bytes([
+            weight[offset + 80],
+            weight[offset + 81],
+        ])) * block.d;
+        let dmin = crate::ops::f16_to_f32(u16::from_le_bytes([
+            weight[offset + 82],
+            weight[offset + 83],
+        ]));
+
+        // Scales bytes [0..16]: low nibble = sub-block scale, high nibble =
+        // sub-block minimum.
+        let mut sc = [0i32; 16];
+        let mut mn = [0i32; 16];
+        for i in 0..16usize {
+            let b = weight[offset + i];
+            sc[i] = i32::from(b & 0xf);
+            mn[i] = i32::from((b >> 4) & 0xf);
+        }
+
+        // sumi = Σ mn[s]*bsums[s]. The shader re-derives the sixteen sums of
+        // sixteen activations from the staged q8 bytes; the integers are the
+        // block's bsums.
+        let mut sumi = 0i32;
+        for group in 0..16usize {
+            let mut sum = 0i32;
+            for r in 0..16usize {
+                sum += i32::from(block.qs[16 * group + r]);
+            }
+            sumi += mn[group] * sum;
+        }
+
+        // aux32[l] = sc[2l]*dotA + sc[2l+1]*dotB over the sub-block pair's
+        // two 16-element halves; plane (j, s) covers the elements
+        // 128j+32s..128j+32s+32.
+        let mut aux32 = [0i32; 8];
+        for j in 0..2usize {
+            for s in 0..4usize {
+                let mut dot_a = 0i32;
+                let mut dot_b = 0i32;
+                for t in 0..16usize {
+                    let va = ((weight[offset + 16 + 32 * j + t] >> (2 * s)) & 0x3) as i32;
+                    let vb = ((weight[offset + 16 + 32 * j + 16 + t] >> (2 * s)) & 0x3) as i32;
+                    dot_a += va * i32::from(block.qs[128 * j + 32 * s + t]);
+                    dot_b += vb * i32::from(block.qs[128 * j + 32 * s + 16 + t]);
+                }
+                aux32[4 * j + s] = sc[8 * j + 2 * s] * dot_a + sc[8 * j + 2 * s + 1] * dot_b;
+            }
+        }
+
+        for l in 0..8usize {
+            total += d * aux32[l] as f32;
+        }
+        total -= dmin * block.d * sumi as f32;
+    }
+    total
+}
+
+/// The Q3_K dot the row shader (`q3_k_matmul.comp`) computes.
+///
+/// The canonical Q3_K order is the scalar kernel's
+/// (`crate::ops::quant::vec_dot_q3k_q8k_scalar`): `aux32[l]` collects the
+/// products of the elements congruent to `l` modulo eight (integers, exact),
+/// and the float epilogue is the eight sequential unfused
+/// `total += d * float(aux32[l])` terms. Q3_K has no minimum term.
+pub(crate) fn q3_k_shader_dot(weight: &[u8], q8k: &[BlockQ8K]) -> f32 {
+    let mut total = 0.0f32;
+    for (index, block) in q8k.iter().enumerate() {
+        let offset = index * BLOCK_Q3K_SIZE;
+        if offset + BLOCK_Q3K_SIZE > weight.len() {
+            break;
+        }
+        let d = crate::ops::f16_to_f32(u16::from_le_bytes([
+            weight[offset + 108],
+            weight[offset + 109],
+        ])) * block.d;
+
+        // Six-bit scales from aux0/aux1/aux2 (u32 at boff+96/100/104),
+        // minus 32. The per-entry surgery below is the shader's byte-granular
+        // form of the scalar kernel's `kmask` deinterleave.
+        let aux0 = u32::from_le_bytes([
+            weight[offset + 96],
+            weight[offset + 97],
+            weight[offset + 98],
+            weight[offset + 99],
+        ]);
+        let aux1 = u32::from_le_bytes([
+            weight[offset + 100],
+            weight[offset + 101],
+            weight[offset + 102],
+            weight[offset + 103],
+        ]);
+        let aux2 = u32::from_le_bytes([
+            weight[offset + 104],
+            weight[offset + 105],
+            weight[offset + 106],
+            weight[offset + 107],
+        ]);
+        let mut sc = [0i32; 16];
+        for k in 0..4usize {
+            sc[k] = (((aux0 >> (8 * k)) & 0x0f) | (((aux2 >> (8 * k)) & 0x03) << 4)) as i32 - 32;
+            sc[4 + k] =
+                (((aux1 >> (8 * k)) & 0x0f) | (((aux2 >> (8 * k + 2)) & 0x03) << 4)) as i32 - 32;
+            sc[8 + k] = (((aux0 >> (8 * k + 4)) & 0x0f) | (((aux2 >> (8 * k + 4)) & 0x03) << 4))
+                as i32
+                - 32;
+            sc[12 + k] = (((aux1 >> (8 * k + 4)) & 0x0f) | (((aux2 >> (8 * k + 6)) & 0x03) << 4))
+                as i32
+                - 32;
+        }
+
+        let hm = &weight[offset..offset + 32];
+        let qs_b = &weight[offset + 32..offset + 96];
+
+        // aux32[l] = Σ_{e ≡ l (mod 8)} scale(e/16)*q3(e)*act(e) with
+        // q3 = ((qs >> 2s) & 3) - 4*(hmask bit clear).
+        let mut aux32 = [0i32; 8];
+        for j in 0..2usize {
+            for s in 0..4usize {
+                for t in 0..32usize {
+                    let v = ((qs_b[32 * j + t] >> (2 * s)) & 0x3) as i32;
+                    let bit_set = (hm[t] >> (4 * j + s)) & 1 == 1;
+                    let q3 = v - if bit_set { 0 } else { 4 };
+                    let e = 128 * j + 32 * s + t;
+                    aux32[e & 7] += sc[8 * j + 2 * s + (t >> 4)] * q3 * i32::from(block.qs[e]);
+                }
+            }
+        }
+
+        for l in 0..8usize {
+            total += d * aux32[l] as f32;
+        }
+    }
+    total
+}
+
+/// The Q6_K dot the row shader (`q6_k_matmul.comp`) computes.
+///
+/// The canonical Q6_K order is the i32-first reference
+/// (`crate::ops::quant::kquant_i32_first::vec_dot_q6k_q8k_i32_first`, the
+/// dotprod NEON kernel's): four integer lanes per row, lane `l` owning the
+/// positions `4l..4l+3` of every 16-element span, with each span's dot
+/// folded in exact as `scales[8c+2g+h] * Σ_j (code-32)*act`. One fused
+/// multiply-add joins each lane's running F32 sum per super-block, and the
+/// row result is the `vaddvq_f32` pairwise tree.
+pub(crate) fn q6_k_shader_dot(weight: &[u8], q8k: &[BlockQ8K]) -> f32 {
+    let mut sums = [0.0f32; 4];
+    for (index, block) in q8k.iter().enumerate() {
+        let offset = index * BLOCK_Q6K_SIZE;
+        if offset + BLOCK_Q6K_SIZE > weight.len() {
+            break;
+        }
+        let d = crate::ops::f16_to_f32(u16::from_le_bytes([
+            weight[offset + 208],
+            weight[offset + 209],
+        ])) * block.d;
+        let scales = &weight[offset + 192..offset + 208];
+
+        let mut lanes = [0i32; 4];
+        // (c, nib, p) fixes the quarter g = 2*nib + p: p = g&1 selects the
+        // ql byte pair (odd quarters read +32 bytes), nib = g>>1 selects the
+        // nibble plane, and the span (g, h) covers the elements
+        // 128c+32g+16h..+16 with the scale scales[8c+2g+h].
+        for c in 0..2usize {
+            for nib in 0..2usize {
+                for p in 0..2usize {
+                    let g = 2 * nib + p;
+                    for h in 0..2usize {
+                        let scale = i32::from(scales[8 * c + 2 * g + h] as i8);
+                        let mut span_dot = [0i32; 4];
+                        for lane in 0..4usize {
+                            for j in 0..4usize {
+                                let ql_byte =
+                                    weight[offset + 64 * c + 32 * p + 16 * h + 4 * lane + j];
+                                let low = if nib == 0 {
+                                    ql_byte & 0x0f
+                                } else {
+                                    ql_byte >> 4
+                                };
+                                let qh_byte = weight[offset + 128 + 32 * c + 16 * h + 4 * lane + j];
+                                let high = (qh_byte >> (2 * g)) & 0x03;
+                                let w = i32::from(low | (high << 4)) - 32;
+                                span_dot[lane] += w * i32::from(
+                                    block.qs[128 * c + 32 * g + 16 * h + 4 * lane + j],
+                                );
+                            }
+                        }
+                        for lane in 0..4usize {
+                            lanes[lane] += scale * span_dot[lane];
+                        }
+                    }
+                }
+            }
+        }
+
+        // One fused multiply-add per lane per super-block, like vfmaq_n_f32.
+        for (lane, sum) in sums.iter_mut().enumerate() {
+            *sum = (lanes[lane] as f32).mul_add(d, *sum);
+        }
+    }
+    (sums[0] + sums[1]) + (sums[2] + sums[3])
+}
+
 /// Test vectors, for the parity tests below and for the device test in
 /// `matmul_iq`: the same weights go to both.
 #[cfg(test)]
 pub(crate) mod vectors {
-    use crate::ops::quant::{BlockQ8K, BLOCK_Q5K_SIZE};
+    use crate::ops::quant::{BlockQ8K, BLOCK_Q5K_SIZE, BLOCK_Q6K_SIZE};
 
     /// A deterministic pseudo-random byte stream: the tests must not depend on
     /// a random-number generator's seed.
@@ -544,15 +775,31 @@ pub(crate) mod vectors {
     /// random nibbles, scales and minimums and finite f16 scales and
     /// minimums: nothing in them that a real tensor cannot hold, and every
     /// pattern of the quantized part in play.
-    pub(crate) fn usable_weights(seed: u64, block_size: usize, blocks: usize) -> Vec<u8> {
+    ///
+    /// The f16 fields of Q4_K/Q5_K are the two first half-words of a block;
+    /// Q2_K's are the `d`/`dmin` pair at 80/82, Q3_K's the `d` at 108 and
+    /// Q6_K's the `d` at 208, so the byte offsets of a format's f16 fields
+    /// are passed in.
+    pub(crate) fn usable_weights_with_f16_fields(
+        seed: u64,
+        block_size: usize,
+        blocks: usize,
+        f16_fields: &[usize],
+    ) -> Vec<u8> {
         let mut weights = pseudo_random_bytes(seed, block_size * blocks);
         for block in weights.chunks_mut(block_size) {
-            for scale in block[..4].chunks_exact_mut(2) {
-                let raw = u16::from_le_bytes([scale[0], scale[1]]);
-                scale.copy_from_slice(&usable_f16(raw).to_le_bytes());
+            for field in f16_fields {
+                let raw = u16::from_le_bytes([block[*field], block[*field + 1]]);
+                block[*field..*field + 2].copy_from_slice(&usable_f16(raw).to_le_bytes());
             }
         }
         weights
+    }
+
+    /// The Q4_K/Q5_K case of [`usable_weights_with_f16_fields`]: the scale
+    /// and minimum pair is the first four bytes of the block.
+    pub(crate) fn usable_weights(seed: u64, block_size: usize, blocks: usize) -> Vec<u8> {
+        usable_weights_with_f16_fields(seed, block_size, blocks, &[0, 2])
     }
 
     /// The sum of the magnitudes of the F32 terms a Q5_K dot adds up: per
@@ -580,20 +827,71 @@ pub(crate) mod vectors {
         }
         terms
     }
+
+    /// The Q6_K analogue of [`q5_k_term_magnitudes`]: per super-block, the
+    /// four lane products a software device's unfused `fma` may round twice.
+    pub(crate) fn q6_k_term_magnitudes(weight: &[u8], q8k: &[BlockQ8K]) -> f32 {
+        let mut terms = 0.0f32;
+        for (index, block) in q8k.iter().enumerate() {
+            let offset = index * BLOCK_Q6K_SIZE;
+            let d = crate::ops::f16_to_f32(u16::from_le_bytes([
+                weight[offset + 208],
+                weight[offset + 209],
+            ])) * block.d;
+            // The four exact integer lane sums of the block, as the
+            // transcription's `q6_k_shader_dot` computes them.
+            let scales = &weight[offset + 192..offset + 208];
+            let mut lanes = [0i32; 4];
+            for c in 0..2usize {
+                for g in 0..4usize {
+                    for h in 0..2usize {
+                        let scale = i32::from(scales[8 * c + 2 * g + h] as i8);
+                        let mut span_dot = [0i32; 4];
+                        for lane in 0..4usize {
+                            for j in 0..4usize {
+                                let byte =
+                                    weight[offset + 64 * c + 32 * (g & 1) + 16 * h + 4 * lane + j];
+                                let low = if g < 2 { byte & 0x0f } else { byte >> 4 };
+                                let high = (weight[offset + 128 + 32 * c + 16 * h + 4 * lane + j]
+                                    >> (2 * g))
+                                    & 0x03;
+                                let w = i32::from(low | (high << 4)) - 32;
+                                span_dot[lane] += w * i32::from(
+                                    block.qs[128 * c + 32 * g + 16 * h + 4 * lane + j],
+                                );
+                            }
+                        }
+                        for lane in 0..4usize {
+                            lanes[lane] += scale * span_dot[lane];
+                        }
+                    }
+                }
+            }
+            for lane in lanes {
+                terms += (lane as f32 * d).abs();
+            }
+        }
+        terms
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::vectors::{activations, pseudo_random_bytes, usable_weights};
+    use super::vectors::{
+        activations, pseudo_random_bytes, usable_weights, usable_weights_with_f16_fields,
+    };
     use super::{
-        q4_k_cooperative_shader_dot, q4_k_lane_partials, q4_k_row_shader_dot,
-        q4_k_tiled_shader_dot, q5_k_cooperative_shader_dot, q5_k_lane_partials,
-        q5_k_row_shader_dot, q5_k_tiled_shader_dot, word_at,
+        q2_k_shader_dot, q3_k_shader_dot, q4_k_cooperative_shader_dot, q4_k_lane_partials,
+        q4_k_row_shader_dot, q4_k_tiled_shader_dot, q5_k_cooperative_shader_dot,
+        q5_k_lane_partials, q5_k_row_shader_dot, q5_k_tiled_shader_dot, q6_k_shader_dot, word_at,
     };
     use crate::ops::quant::kquant_i32_first::{
-        vec_dot_q4k_q8k_i32_first, vec_dot_q5k_q8k_i32_first,
+        vec_dot_q4k_q8k_i32_first, vec_dot_q5k_q8k_i32_first, vec_dot_q6k_q8k_i32_first,
     };
-    use crate::ops::quant::{quantize_row_q8_k, BlockQ8K, BLOCK_Q4K_SIZE, BLOCK_Q5K_SIZE};
+    use crate::ops::quant::{
+        quantize_row_q8_k, vec_dot_q2k_q8k_scalar, vec_dot_q3k_q8k_scalar, BlockQ8K,
+        BLOCK_Q2K_SIZE, BLOCK_Q3K_SIZE, BLOCK_Q4K_SIZE, BLOCK_Q5K_SIZE, BLOCK_Q6K_SIZE,
+    };
 
     // ---- the tie to the shader source ----
 
@@ -1009,23 +1307,157 @@ mod tests {
         ),
     ];
 
+    // The statements of the Q2_K/Q3_K/Q6_K row shaders, and the mutations
+    // the tie has to reject for them. Their `q8()`/`i8()` helper lines hold a
+    // local `uint value`/`value` whose name the f16 decode helper declares as
+    // a float, so the extractor lists those lines too; they are pinned for
+    // the same reason as every other line.
+
+    /// The single accumulator of the Q2_K/Q3_K row shaders.
+    const TOTAL_ZERO: &str = "precise float total = 0.0;";
+
+    /// The Q2_K store, spelled as `q2_k_matmul.comp` spells it.
+    const Q2_ROW_STORE: &str =
+        "arena.data[output_word + token_row * out_stride + row] = floatBitsToUint(total);";
+    const Q2_ADD_AUX: &str = "total += d * float(aux32[l]);";
+    const Q2_SUB_MINIMUM: &str = "total -= dmin * q8_scale * float(sumi);";
+    const Q2_ROW_STATEMENTS: &[&str] = &[
+        F16_DECODE,
+        concat!(
+            "int q8(uint index) { uint value = (arena.data[pc.q8_word ",
+            "+ (gl_WorkGroupID.z / pc.group_count) * pc.q8_stride + (index >> 2u)] ",
+            ">> ((index & 3u) * 8u)) & 0xffu; return value >= 128u ? int(value) - 256 : ",
+            "int(value); }"
+        ),
+        TOTAL_ZERO,
+        ROW_Q8_SCALE,
+        "precise float d = f16_decode(wshort(slot, rb + 80u) & 0xffffu) * q8_scale;",
+        "precise float dmin = f16_decode(wshort(slot, rb + 82u) & 0xffffu);",
+        Q2_ADD_AUX,
+        Q2_SUB_MINIMUM,
+        Q2_ROW_STORE,
+    ];
+    const Q2_ROW_MUTATIONS: &[Mutation] = &[
+        Mutation::Swap(Q2_ADD_AUX, Q2_SUB_MINIMUM),
+        Mutation::Rewrite(Q2_ADD_AUX, "total = fma(d, float(aux32[l]), total);"),
+        Mutation::Rewrite(Q2_SUB_MINIMUM, "total -= dmin * (q8_scale * float(sumi));"),
+    ];
+
+    /// The Q3_K store, the same line shape as Q2_K's.
+    const Q3_ROW_STORE: &str =
+        "arena.data[output_word + token_row * out_stride + row] = floatBitsToUint(total);";
+    const Q3_D: &str =
+        "precise float d = f16_decode(wshort(slot, rb + 108u) & 0xffffu) * q8_scale;";
+    const Q3_ADD_AUX: &str = "total += d * float(aux32[l]);";
+    const Q3_ROW_STATEMENTS: &[&str] = &[
+        F16_DECODE,
+        concat!(
+            "int q8(uint index) { uint value = (arena.data[pc.q8_word ",
+            "+ (gl_WorkGroupID.z / pc.group_count) * pc.q8_stride + (index >> 2u)] ",
+            ">> ((index & 3u) * 8u)) & 0xffu; return value >= 128u ? int(value) - 256 : ",
+            "int(value); }"
+        ),
+        TOTAL_ZERO,
+        ROW_Q8_SCALE,
+        Q3_D,
+        Q3_ADD_AUX,
+        Q3_ROW_STORE,
+    ];
+    const Q3_ROW_MUTATIONS: &[Mutation] = &[
+        Mutation::Rewrite(Q3_ADD_AUX, "total = fma(d, float(aux32[l]), total);"),
+        Mutation::Fuse {
+            gone: Q3_D,
+            into: Q3_ADD_AUX,
+            fused: concat!(
+                "total += f16_decode(wshort(slot, rb + 108u) & 0xffffu) * q8_scale ",
+                "* float(aux32[l]);"
+            ),
+        },
+    ];
+
+    /// The two-line Q6_K statement that decodes the block scale, and the two
+    /// lines of the `vaddvq_f32`-shaped pairwise tree.
+    const Q6_SCALE_FIRST: &str =
+        "precise float scale = f16_decode(scale_byte0 | (scale_byte1 << 8u))";
+    const Q6_SCALE_SECOND: &str =
+        "* uintBitsToFloat(arena.data[pc.scales_word + token_row * pc.scales_stride + block]);";
+    const Q6_FMA: &str = "sum = fma(scale, float(acc), sum);";
+    const Q6_TREE_FIRST: &str =
+        "precise float result = (partial_sums[invocation] + partial_sums[invocation + 1u])";
+    const Q6_TREE_SECOND: &str =
+        "+ (partial_sums[invocation + 2u] + partial_sums[invocation + 3u]);";
+    const Q6_ROW_STATEMENTS: &[&str] = &[
+        F16_DECODE,
+        "int i8(uint value) { return value >= 128u ? int(value) - 256 : int(value); }",
+        "shared float partial_sums[64];",
+        "precise float sum = 0.0;",
+        Q6_SCALE_FIRST,
+        Q6_SCALE_SECOND,
+        Q6_FMA,
+        "partial_sums[invocation] = sum;",
+        Q6_TREE_FIRST,
+        Q6_TREE_SECOND,
+        "arena.data[output_word + token_row * output_stride + row] = floatBitsToUint(result);",
+    ];
+    const Q6_ROW_MUTATIONS: &[Mutation] = &[
+        Mutation::Rewrite(Q6_FMA, "sum += scale * float(acc);"),
+        Mutation::Rewrite(
+            Q6_TREE_SECOND,
+            "+ partial_sums[invocation + 2u] + partial_sums[invocation + 3u];",
+        ),
+    ];
+
     /// One shader, its transcription, the F32-level lines the transcription
     /// was derived from, and the changes to them the tie has to reject.
     struct Transcription {
         shader: &'static str,
         source: &'static str,
         block_size: usize,
+        /// The byte offsets of the format's f16 fields inside a block, which
+        /// the finite-scale family of the matrix test has to keep finite.
+        f16_fields: &'static [usize],
         reference: fn(&[u8], &[BlockQ8K]) -> f32,
         dot: fn(&[u8], &[BlockQ8K]) -> f32,
         float_statements: &'static [&'static str],
         mutations: &'static [Mutation],
     }
 
-    const TRANSCRIPTIONS: [Transcription; 6] = [
+    const TRANSCRIPTIONS: [Transcription; 9] = [
+        Transcription {
+            shader: "q2_k_matmul.comp",
+            source: include_str!("../../shaders/glsl/q2_k_matmul.comp"),
+            block_size: BLOCK_Q2K_SIZE,
+            f16_fields: &[80, 82],
+            reference: vec_dot_q2k_q8k_scalar,
+            dot: q2_k_shader_dot,
+            float_statements: Q2_ROW_STATEMENTS,
+            mutations: Q2_ROW_MUTATIONS,
+        },
+        Transcription {
+            shader: "q3_k_matmul.comp",
+            source: include_str!("../../shaders/glsl/q3_k_matmul.comp"),
+            block_size: BLOCK_Q3K_SIZE,
+            f16_fields: &[108],
+            reference: vec_dot_q3k_q8k_scalar,
+            dot: q3_k_shader_dot,
+            float_statements: Q3_ROW_STATEMENTS,
+            mutations: Q3_ROW_MUTATIONS,
+        },
+        Transcription {
+            shader: "q6_k_matmul.comp",
+            source: include_str!("../../shaders/glsl/q6_k_matmul.comp"),
+            block_size: BLOCK_Q6K_SIZE,
+            f16_fields: &[208],
+            reference: vec_dot_q6k_q8k_i32_first,
+            dot: q6_k_shader_dot,
+            float_statements: Q6_ROW_STATEMENTS,
+            mutations: Q6_ROW_MUTATIONS,
+        },
         Transcription {
             shader: "q4_k_matmul.comp",
             source: include_str!("../../shaders/glsl/q4_k_matmul.comp"),
             block_size: BLOCK_Q4K_SIZE,
+            f16_fields: &[0, 2],
             reference: vec_dot_q4k_q8k_i32_first,
             dot: q4_k_row_shader_dot,
             float_statements: Q4_ROW_STATEMENTS,
@@ -1035,6 +1467,7 @@ mod tests {
             shader: "q4_k_matmul_cooperative.comp",
             source: include_str!("../../shaders/glsl/q4_k_matmul_cooperative.comp"),
             block_size: BLOCK_Q4K_SIZE,
+            f16_fields: &[0, 2],
             reference: vec_dot_q4k_q8k_i32_first,
             dot: q4_k_cooperative_shader_dot,
             float_statements: Q4_COOPERATIVE_STATEMENTS,
@@ -1044,6 +1477,7 @@ mod tests {
             shader: "q5_k_matmul.comp",
             source: include_str!("../../shaders/glsl/q5_k_matmul.comp"),
             block_size: BLOCK_Q5K_SIZE,
+            f16_fields: &[0, 2],
             reference: vec_dot_q5k_q8k_i32_first,
             dot: q5_k_row_shader_dot,
             float_statements: Q5_ROW_STATEMENTS,
@@ -1053,6 +1487,7 @@ mod tests {
             shader: "q5_k_matmul_cooperative.comp",
             source: include_str!("../../shaders/glsl/q5_k_matmul_cooperative.comp"),
             block_size: BLOCK_Q5K_SIZE,
+            f16_fields: &[0, 2],
             reference: vec_dot_q5k_q8k_i32_first,
             dot: q5_k_cooperative_shader_dot,
             float_statements: Q5_COOPERATIVE_STATEMENTS,
@@ -1062,6 +1497,7 @@ mod tests {
             shader: "q4_k_matmul_tiled_dp4a.comp",
             source: include_str!("../../shaders/glsl/q4_k_matmul_tiled_dp4a.comp"),
             block_size: BLOCK_Q4K_SIZE,
+            f16_fields: &[0, 2],
             reference: vec_dot_q4k_q8k_i32_first,
             dot: q4_k_tiled_shader_dot,
             float_statements: Q4_TILED_STATEMENTS,
@@ -1071,6 +1507,7 @@ mod tests {
             shader: "q5_k_matmul_tiled_dp4a.comp",
             source: include_str!("../../shaders/glsl/q5_k_matmul_tiled_dp4a.comp"),
             block_size: BLOCK_Q5K_SIZE,
+            f16_fields: &[0, 2],
             reference: vec_dot_q5k_q8k_i32_first,
             dot: q5_k_tiled_shader_dot,
             float_statements: Q5_TILED_STATEMENTS,
@@ -1111,7 +1548,12 @@ mod tests {
                     ),
                     (
                         "finite scales",
-                        usable_weights(seed, transcription.block_size, 4),
+                        usable_weights_with_f16_fields(
+                            seed,
+                            transcription.block_size,
+                            4,
+                            transcription.f16_fields,
+                        ),
                         true,
                     ),
                 ];
