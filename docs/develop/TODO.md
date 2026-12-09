@@ -5518,7 +5518,7 @@ logits、按 top-6 选专家），而不是报错。
 `usvg_moe_route.comp` 的源码，逐个对拍 `EXPERTS` / `USED` 与宿主常量）。
 全量套件两个变体（vulkan / 无 vulkan）均绿。
 
-### TODO-088: `vision_*` 与 `usvg_*` 两套 shader 命名并存，前者其实只服务 Unlimited-SVG/OCR
+### TODO-088: `vision_*` 与 `usvg_*` 两套 shader 命名并存，前者其实只服务 Unlimited-SVG/OCR — ✅ 已完成（2026-12-08）
 
 **现状**（2026-12-04 review Unlimited-SVG 时查证）：本分支新增了六个 shader：
 
@@ -5552,6 +5552,38 @@ diff 更难 review。
    提交的 `.spv` 一致。
 4. 如果这两个 shader 之后会被别的模型共用，改为通用命名并在文件头写明「哪些模型
    走这条路径」；否则保持 `usvg_*` 前缀。
+
+**收案**（2026-12-08，分支 `chore/usvg-shader-names`）：按第 1–3 条改名，
+`vision_*` 这一套命名整体消失——通用视觉设施的既有 shader（`attention_online.comp`
+/ `attention_online_wide.comp` / `cached_attention.comp`，qwen3-vl、minicpmv 等在用）
+仍是通用名，不再与「只服务 Unlimited-OCR 视觉路径」的那两个混在一套前缀里。
+
+| 之前 | 现在 |
+|---|---|
+| `shaders/glsl/vision_attention_online.comp` | `shaders/glsl/usvg_vision_attention.comp` |
+| `shaders/glsl/vision_relative_bias.comp` | `shaders/glsl/usvg_vision_relative_bias.comp` |
+| `shaders/bin/vision_attention_online.spv` | `shaders/bin/usvg_vision_attention.spv` |
+| `shaders/bin/vision_relative_bias.spv` | `shaders/bin/usvg_vision_relative_bias.spv` |
+
+同步改了：`scripts/vulkan-shaders.sh` 的 `shader_names`（两个条目进 `usvg_*` 组）、
+`shaders/manifest.sha256`（四条路径，**哈希值不变**——shader 源码没动，编出来的
+SPIR-V 也就没动）、`src/models/unlimited_ocr/vision/device/attention.rs` 的两处
+`include_bytes!`。
+
+**验证**：
+
+| 检查 | 结果 |
+|---|---|
+| `sha256sum -c shaders/manifest.sha256` | 268 条全过 |
+| 本地 glslangValidator 15.1.0 重编这两个 shader，与签入的 `.spv` 逐字节比对 | 两个模块的 body 完全一致（CI 的 `check` 会做同样的比对） |
+| 设备测试：`unlimited_ocr::vision::device::tests::vision_layout_...` | ok |
+| 设备测试：`unlimited_ocr::vision::device::attention::tests::packed_vision_attention_matches_cpu_with_partial_tiles` | ok（与 CPU 内核逐位对照） |
+| 设备测试：`unlimited_svg::decoder::device::tests::device_router_and_greedy_selection_match_cpu` | ok |
+
+**注**：`manifest.sha256` 里还有若干**不在** `shader_names` 构建列表里的文件
+（例如 `iq*_matmul.comp` 与 `attention_online.glsl`），是更早一次生成时按更宽的
+规则收进去的。改名时按原位改路径，没有重新生成整个 manifest——重新生成会把那批
+文件漏掉，也会顺带重编所有 shader（本地工具链与 CI 不同就会污染全部哈希）。
 
 ### TODO-089: BitNet I2_S 的 GPU 路径（W1.58A8 契约） — ❌ 未做
 
