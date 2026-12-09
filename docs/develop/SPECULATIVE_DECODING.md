@@ -15,7 +15,7 @@
 > "What this repository already has".
 >
 > **Implemented 2026-11-18**: the MTP path (PR #241 / #250, `qwen35`
-> trunk, see TODO-072) and the **DSpark end-to-end path** described by this
+> trunk, see the section below) and the **DSpark end-to-end path** described by this
 > document: `src/models/dflash/` carries the sidecar trunk
 > (encoder-injection, block denoising, Markov / confidence heads), the
 > `qwen35` trunk captures its layers' input hidden states for the encoder,
@@ -469,8 +469,8 @@ What is missing is the draft side and the loop. See TODO-069.
 - **MTP** (`qwen35` trunk): the head lives in the checkpoint itself
   (`nextn` tensors), `HybridSession::mtp_speculative_step` drafts from the
   target's hidden state, verifies in one batched forward and rolls back the
-  KV cache / recurrent state on rejection. See TODO-072 for the parity and
-  throughput numbers (CPU and device).
+  KV cache / recurrent state on rejection. The parity and throughput numbers
+  (CPU and device) are in the section below.
 - **DSpark / DFlash sidecar** (`src/models/dflash/`, driven by the `qwen35`
   trunk): the sidecar is a separate GGUF (`--dspark-model`), so the target
   captures the input hidden states of the layers named by
@@ -488,6 +488,342 @@ What is missing is the draft side and the loop. See TODO-069.
   by the next block, which starts at the corrected position.
 - **EAGLE3 and the standalone draft**: still not implemented.
 
+## The MTP path as implemented (Qwen3.8-27B, parity and throughput)
+
+This section is the record of the implemented MTP path: what the graph is, where
+it bit-matches the reference, what it costs, and where it stops paying off.
+
+### The graph
+
+`src/models/qwen35/trunk/mtp.rs` loads and runs the GGUF's own MTP head
+(`blk.64.*`). The graph matches llama.cpp `b96806d`'s `graph_mtp`:
+
+```
+concat(RMSNorm(embed(t_p), nextn.enorm), RMSNorm(h_{p-1}, nextn.hnorm))
+  -> nextn.eh_proj -> one attention block (own weights, own KV cache) -> FFN
+  -> shared_head_norm -> shared_head_head
+```
+
+`nextn.embed_tokens` / `shared_head_head` / `shared_head_norm` fall back to the
+main model's embedding / output weights / output norm when absent (same as
+upstream).
+
+### The pairing rule, and the three pitfalls it hides
+
+The MTP block at position `p` consumes `(embed(t_p), h_{p-1})` and predicts
+`t_{p+1}`; `h` must be the hidden state **after** the output norm (llama.cpp's
+`h_nextn`). Three things break this, and each one looked fine until it did not:
+
+1. `last_hidden_state()` returned the **first** row of the last chunk instead of
+   the last row, so the first drafting round after prefill was noise
+   (acceptance 0.36).
+2. The drafting context's catch-up must shift the hidden state **one position
+   right** (the token at `p` pairs with `h_{p-1}`); llama.cpp carries the last
+   row across batches via `pending_h`. Pair it wrong and the draft head's KV
+   content is off by one position throughout.
+3. **The draft block's attention was missing a norm.** `graph_mtp` uses
+   `eh_proj`'s output both as the residual (`inpSA`) and as the attention
+   input -- but the attention input is a **normalized copy** (`nextn.attn_norm`).
+   This repository's dense-attention helper takes an already-normalized input
+   (that is how the main stack calls it), and the draft head fed it the raw
+   `eh_proj` output, so Q/K/V were all wrong and the attention read a
+   different key space than llama.cpp's.
+
+   How it was localized: dump each node of llama.cpp's `graph_mtp` (an eval
+   callback on its scheduler) and compare node by node against this
+   repository -- **bit-identical up to `eh_proj`**, diverging after `attn_norm`.
+   With the norm added, `attn_norm` / `Qcur` / `Kcur` / `Vcur` / the gated
+   attention output / FFN / the head norm all matched node by node (last bits
+   only), and acceptance went from 0.18 back to 0.54.
+
+### Verification and rollback
+
+One target forward runs `[bonus, draft_0..draft_{n-1}]`; each row's logits are
+compared against the drafts to take the longest matching prefix. A rejected
+draft must be rolled back:
+
+- **KV**: zero the key row at the rejected position (this repository's free
+  slots are found by scanning for an all-zero first row);
+- **recurrent state**: GDN / shortconv state is carried per token, so rolling
+  back KV alone is not enough -- snapshot and replay the accepted tokens.
+  llama.cpp uses a context checkpoint plus replay; the semantics match.
+  Replay does **state updates only**: the forward captures the rows the state
+  update consumes (the projected q/k/v and the activated beta/alpha), so a
+  rollback recomputes neither the projection nor the layer's output.
+
+### The device path
+
+A device forward returns only the **last** row's hidden state and logits;
+speculative decoding needs **every** row's: verification has to know what the
+target would produce at each draft position (each row's vocabulary
+projection), the draft head has to append to the previous row's hidden state
+(each row's hidden state), and catch-up has to fill the draft head's KV cache
+from each committed position's hidden state. So the device side gained two
+collection paths:
+
+- the **`normed` region** (already `rows x n_embd`): normalize the whole block
+  and read every row back;
+- the **`logits_rows` region** (`rows x vocab`, allocated **only** on
+  checkpoints that have an MTP head): project the whole batch of rows at once.
+  The projection's input steps by `n_embd` and its output by `vocab`, which is
+  how the existing batched kernels (`q8_matmul_tiled_dp4a.comp` and
+  `q8_matmul_transposed.comp`) are already written, so **no shader changed**.
+
+The two collections are separate on purpose: catch-up only needs hidden states
+(prefill must not read a 1.3 GB vocabulary matrix for a whole prompt batch),
+verification needs logits.
+
+**The draft head runs on the device too.** It is one dense block after the main
+stack, with its own attention, FFN, norms and **its own KV cache**:
+
+- its KV cache is the layer of slots after the main stack's in the device arena
+  (`kv_k` / `kv_v` gain one layer), so the draft head's attention reads and
+  writes its own slots, not the target's keys;
+- its `eh_proj` consumes "normalized embedding || normalized hidden state".
+  There is no concat shader on the device, so **both norms write into two halves
+  of one buffer** and the projection reads that block with a row width of
+  `2 * n_embd` -- no new shader, and the weights are not split into two uploads;
+- its vocabulary projection reuses the device's **existing** `output.weight`
+  (when the checkpoint has no `shared_head_head` of its own, upstream does the
+  same), so another 1.3 GB is not uploaded;
+- **catch-up is one batch of rows**: the committed positions of the verification
+  batch are one pass of the draft head (its attention masks causally per row),
+  not one pass per row;
+- if the device cannot hold the draft head's weights (unsupported format), the
+  **draft head stays on the CPU** while the target still runs on the device.
+
+**Device rollback replays state updates only.** The forward leaves each
+recurrent layer's **projection** (projected q/k/v, gate, beta/alpha) in a
+capture region on the device; a rollback uploads the saved recurrent state back
+and replays **only conv + SSM scan** with the captured projections.
+
+- What is captured is the **projection**, not the layer input: the projection
+  reads the recurrent layer's weights (48 layers x 65 MB ~ 3.1 GB), the expensive
+  half of the state update. Capturing the input instead would make a rollback
+  recompute the projection -- that half alone measured 122 ms of a 137 ms
+  rollback.
+- The recurrent layers' state updates consume only their own projections, so
+  replaying them is enough; no need to rerun the whole model (much less the FFN
+  and the output projection). The cost drops from "one full forward" to "one
+  state-update replay": **1.54 s -> 0.02 s** on the Q4_0 checkpoint (137 ms ->
+  **20-26 ms** on the device).
+- The capture region is allocated **only** on checkpoints with an MTP head (one
+  slot per projection per recurrent layer); Qwen3.8-27B is
+  48 x 64 x (10240 + 6144 + 48 + 48) x 4 B ~ 198 MB.
+
+### Verification on real weights
+
+Qwen3.8-27B Q4_0 (`unsloth/Qwen3.8-27B-GGUF`), device path: the tokens
+speculative decoding produces are **identical to greedy** one by one (16
+generated tokens), acceptance 0.50. The same model on the CPU is also identical
+one by one, acceptance 0.60 (the Q4_0 device kernel and the CPU kernel round
+differently, so the two paths' greedy tokens can differ by one or two -- an
+existing property of the quantized tier, unrelated to speculative decoding).
+
+Against the pinned llama.cpp `b96806d`
+(`llama-server --spec-type draft-mtp --spec-draft-n-max 4`): **same draft every
+round** (the first round's `[119721, 103722, 97889, 102768]`, and the per-round
+acceptance counts 4/0/1/2/3 match too). Acceptance 13/24 = 0.54 here vs
+10/19 = 0.53 upstream, same model, same prompt, same `n_max`.
+
+The tiny-model unit tests (`qwen35_mtp_speculative_matches_greedy_on_the_cpu` /
+`..._on_the_device`) use a minimal model with an MTP head and recurrent layers;
+the fixture's draft head is deliberately made to **propose a token the target
+would never pick**, so **every round is rejected** and the rollback and replay
+branches are always exercised.
+
+### CPU throughput: 1.3x faster than greedy, not a multiple
+
+19-token chat prompt, 16 generated tokens, 8 threads. This machine's load
+drifts, so comparisons alternate the two binaries and take the median.
+
+| path | whole generation |
+| --- | --- |
+| greedy | 5.86 s (prefill 1.47 s + decode 4.39 s) |
+| speculative, 2 drafts | **4.28 s** (median; samples 4.24-4.29 s; acceptance 0.83) |
+| speculative, 2 drafts, without the batched vocabulary projection | 4.53 s |
+| speculative, 2 drafts, without the cheap rollback either | 5.45 s |
+| speculative, 3 drafts | 4.96 s / 5.01 s (acceptance 0.72) |
+| speculative, 4 drafts | 5.39 s / 5.51 s (acceptance 0.54) |
+
+That is **~27% faster than greedy with 2 drafts** (decode segment alone 2.81 s
+vs 4.39 s, 1.56x). More drafts get **slower**: a round's row count grows
+linearly, the gain grows logarithmically, and every draft pays one 1.3 GB
+vocabulary projection.
+
+Five independent accounts explain the number (each one was a separate fix):
+
+1. **The batched forward used to be no cheaper than per-token.** The Q8_0
+   per-row kernel re-read the weight matrix for every activation row, and the
+   weights are the bulk of the traffic, so an `R`-row batched forward paid `R`
+   times the weight traffic. The new batched kernel
+   (`src/ops/kernel/q8_0/neon.rs`) keeps the weight rows in registers and
+   serves a group of activation rows from them, **bit-for-bit** reproducing the
+   per-row kernel's arithmetic (496/496 projections bit-identical, max
+   difference 0). Prefill 5.23 s -> 2.16 s; the whole greedy generation
+   10.28 s -> 6.59 s.
+2. **The batched kernel was itself compute-bound.** Its integer dot product
+   used a widening accumulation (`vmull_s8` plus pairwise adds, 4 int8 MACs per
+   instruction) while the per-row dispatch on this machine picks `sdot` (16 MACs
+   per instruction) -- the batched path ran at a quarter of the instruction rate
+   of the path it replaced. Switching to the same `sdot` (integer sums are
+   exact, the grouping does not change the result, and the batched path stays
+   bit-identical to the per-row path) took prefill 2.16 s -> 1.47 s.
+   Note the detection is a **runtime probe**:
+   `is_aarch64_feature_detected!("dotprod")` is true on this machine even
+   though `/proc/cpuinfo` does not list `dotprod` (the kernel does not list
+   ARMv9's implied extensions), so that line of cpuinfo cannot be copied.
+3. **The forward is memory-bound.** This checkpoint's Q8_0 weights total 29 GB
+   and one forward reads all of them; greedy runs one forward per token
+   (~290 ms/token, ~100 GB/s effective bandwidth), already this machine's
+   memory bandwidth ceiling. So a faster batched forward cannot beat "reading
+   the weights once" -- speculative decoding can only win by **running fewer
+   forwards**.
+4. **The rollback used to read 5.6 GB of weights again.** A rejected draft
+   advances the recurrent state, so a rollback has to return it to the accepted
+   position. The original rollback reran the whole recurrent layer from the
+   captured layer input -- including the projection (86 MB per layer) and the
+   output projection (31 MB per layer), whose result nobody used. Now the
+   forward captures the rows the state update actually consumes, and the
+   rollback replays the state update alone: 89 ms -> 23 ms per round.
+5. **The per-round fixed costs.** The draft head's `N` forwards each carry one
+   1.3 GB vocabulary projection (`output.weight` is 248320 x 5120), plus the
+   catch-up head forward and the verification's vocabulary rows. Now only the
+   vocabulary rows that are read are read (catch-up's rows are never sampled,
+   verification stops at the first mismatch): 1.35 s -> 0.85 s per round.
+6. **The verification's vocabulary projection used to run once per row.** Now
+   the target forward projects the batch of rows at once (the batched and
+   per-row kernels are bit-identical), so one read of the vocabulary matrix per
+   pass; and catch-up no longer runs the draft head's FFN (it only writes KV
+   cache, the FFN cannot reach the cache). 0.03 s per round, 5% of generation.
+
+llama.cpp has no such gain on the same machine (its MTP decode is 262 ms/token,
+the same order as single-token decode) -- the difference is that it does not
+share the Q8_0 weight reads within a batch. Of the 34 GB a round moves, the
+target forward is 29 GB (unavoidable), the draft head 3.4 GB, catch-up 0.5 GB,
+and the vocabulary projection 3.9 GB.
+
+### Device throughput: 1.55x faster than greedy
+
+18-token chat prompt, 32 generated tokens, `--compute vulkan`, 8 threads;
+alternating runs, medians.
+
+Qwen3.8-27B **Q8_0** (29 GB of weights):
+
+| drafts | rounds | acceptance | target forwards | prefill | decode | total |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0 (greedy) | 31 | -- | 31 | 0.7 s | 12.6 s | 13.3 s |
+| 2 | 14 | 64.3% | 14 | 0.7 s | **8.1 s** | **8.8 s** |
+
+Qwen3.8-27B **Q4_0** (16 GB of weights):
+
+| drafts | rounds | acceptance | target forwards | prefill | decode | total |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0 (greedy) | 31 | -- | 31 | 1.8 s | 12.1 s | 13.9 s |
+| 2 | 13 | 73.1% | 13 | 1.8 s | **7.8 s** | **9.6 s** |
+| 4 | 12 | 41.7% | 12 | 1.8 s | 9.3 s | 11.2 s |
+
+So on both tiers **2 drafts make device speculative decoding ~1.55x faster than
+greedy** (decode segment). 4 drafts drop acceptance to 41.7% and the extra
+rounds eat some of the gain.
+
+Where a round goes (Q4_0, 2 drafts, 13 rounds, decode 7.8 s = 600 ms/round):
+
+| part | per round | share |
+| --- | --- | --- |
+| target forward (3 rows) | 530 ms | 88% |
+| draft head, 2 steps (on device) | 30 ms | 5% |
+| catch-up (3 rows) | 3 ms | 0.5% |
+| rollback (9/13 rounds had a rejection) | 20-26 ms | 3.5% (amortized) |
+
+⇒ **The target forward is the bottleneck**: it reads 17 GB of weights but only
+reaches 32 GB/s, while the draft head's vocabulary projection reads 1 GB at
+100 GB/s. The forward is not bandwidth-bound, it is the serial cost of a dozen
+dispatches per layer (64 layers x ~0.8 ms/layer). Going further means changing
+the dispatch granularity (folding norm into a matmul's prologue, folding the
+residual add into the next matmul) -- a large refactor.
+
+The draft head is not cheap on the CPU either: 24 ms per step, 1.5 ms per
+catch-up row (Q4_0, 8 threads) -- every step is one 1.3 GB vocabulary
+projection. **Once the draft head is on the device** that step is nearly free:
+the device's Q4_0 speculative decode went from 9.1 s to 8.4 s (decode segment).
+
+### How expensive a multi-row forward is depends on the weight format
+
+This decides whether speculative decoding pays off on the device at all:
+
+- **Q8_0**: the multi-row matmul goes through the tiled kernel
+  (`q8_matmul_tiled_dp4a.comp`), the **weights are shared across rows**, so an
+  extra row is nearly free. The verification pass costs ~3 rows for ~1 row, so
+  "run fewer forwards" keeps its whole value.
+- **Q4_0**: it used to have only a per-row GEMV (`q4_0_matmul.comp`: every
+  `(output row, token row)` pair re-read the weight row itself, and all 32 MACs
+  were scalar), so a multi-row forward paid `N` times the weight traffic and
+  device speculative decoding **broke even**. It now has a tiled kernel
+  (`q4_0_matmul_tiled_dp4a.comp`): the weights are read once per
+  `(output column, k-block)` and shared across the tile's rows, unpacked from
+  4 bits and applied with packed dot products. Its arithmetic is **bit-identical**
+  to the per-row kernel (the integer sums are exact, the float part keeps the
+  `(sum x weight scale) x activation scale` order and adds per block), and a
+  new test compares 1-5 rows bit-for-bit with the same weights. Measured device
+  forward: 1 row 0.39 s (the per-row kernel is kept -- the tile's staging is
+  pure overhead for a single row), 3 rows 2.07 s -> **0.51 s**, 8 rows 0.82 s.
+  So Q4_0's device speculative decoding went from "breaking even" to
+  **1.35x**.
+
+### Known bounds
+
+- The draft head's **vocabulary projection still reads the vocabulary matrix
+  once per draft** (Q4_0's `output.weight` is Q6_K, ~1.04 GB; Q8_0's is
+  1.27 GB). The drafts are serial (each draft needs the previous draft's
+  token), so they cannot be merged into one batch. This is inherent to MTP,
+  not an implementation choice; on the device it is 5% of a round.
+- The device's **multi-row forward** is now cheap for Q8_0 and Q4_0 (both have
+  tiled kernels that share the weights across rows); the other tiers
+  (Q4_1 / Q5_0 / Q5_1 / Q4_K / Q5_K / Q6_K) do not, so their multi-row
+  forwards still pay `N` times the weight traffic and speculative decoding
+  brings nothing there.
+- The device's **single-row decode is slower than the CPU**: Q4_0 measured
+  404 ms/token vs the CPU's 187 ms (8 threads, 17 GB of weights), Q8_0 406 ms
+  vs 274 ms. The device's advantage is in **multi-row** (3 rows 175 ms/row,
+  8 rows 103 ms/row, both faster than the CPU -- the tiled kernel shares one
+  weight read across the rows), so the device path's value is in batching
+  (prefill, verification), not in single-row decode.
+- The remaining three items are **large jobs**, in order of cost/benefit:
+  1. **per-row GEMV's memory efficiency**: the device's single row reaches only
+     44 GB/s (Q4_0) / 74 GB/s (Q8_0) while the CPU reaches 91 / 106 GB/s, and
+     the device's own large-vocabulary projection reaches 104 GB/s -- the
+     model's matmul only reaches a third to a half of what the device itself
+     can do. The current per-row kernel is "one lane per output column", so 64
+     lanes each read a different weight row and the reads do not coalesce; the
+     tiled kernel solves it with shared-memory staging, but only for multiple
+     rows. Making the single row fast needs a different read pattern while
+     **preserving each column's accumulation order** (otherwise it breaks
+     bit-equality with the CPU).
+  2. **Operator fusion**: fold norm into a matmul's prologue, fold the residual
+     add into the next norm. A forward has a dozen dispatches per layer, 64
+     layers is six hundred plus; but fusion either changes the reduction order
+     (norm's Kahan-corrected tree reduction is the basis of this repository's
+     bit-equality with the CPU) or only fuses the parts that do not change the
+     numbers (add + norm), which halves the gain. Risk and benefit are
+     asymmetric -- last.
+  3. **Tiled kernels for the other weight tiers** (Q4_1 / Q5_0 / Q5_1 / Q4_K /
+     Q5_K / Q6_K): pure coverage, it does not speed up the checkpoint on hand.
+- On the CPU the forward is memory-bound, so speculative decoding's gain is only
+  1.4x; to get a multiple, the draft head's vocabulary projection must stop
+  reading 1.3 GB per draft.
+- Device speculative decoding requires the whole batch of drafts (`1 + N` rows)
+  to fit in one chunk (64 rows by default), otherwise it errors: every row's
+  hidden state and logits have to survive past the forward.
+- Only the dense `qwen35` loads an MTP head; `qwen35moe`'s nextn goes through
+  experts, which is a different graph.
+- TODO-069 (the MTP / DSpark contract) lives on PR #235's branch, and
+  `docs/develop/SPECULATIVE_DECODING.md` owns that content; this document does
+  not repeat it.
+
+### Reproducing
+
+```sh
 ## Which models ship them
 
 Survey of the 354 `-GGUF` repositories under the `unsloth` ModelScope owner
