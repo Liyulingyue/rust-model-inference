@@ -421,7 +421,6 @@ Q6_K DiT storages, the 1280 × 704 default canvas, and a long interactive
 session. The Auto backend was not exercised.
 
 ### The remaining DiT storages and the Auto backend (2026-12-08)
-
 The same host and the same fixture closed the storage matrix and the backend
 gap. Every storage was exported from the released weights with the shared
 converter, read back by the official reference through its own GGUF reader
@@ -449,6 +448,30 @@ Q8_0 rows recorded above.
 The F16 storage uses the F32-activation binding, and the reference reads the
 same F16 weights with F32 computation, so the row compares the stored weights
 rather than the storage of the activations.
+
+### A long session keeps the cache bounded (2026-12-08)
+
+The reference script caps its rollout at nine blocks, so the long-session
+question is a runtime question rather than a comparison question. Two CPU runs
+of the same BF16 model on the 64 × 32 canvas, with the same request and the
+same shared noise, differ only in the block count:
+
+| Blocks | Frames | Wall clock | Peak RSS | Trace checkpoints |
+| ---: | ---: | ---: | ---: | ---: |
+| 2 | 25 | 14.09 s | 21 027 248 kB | 178 |
+| 30 | 361 | 89.70 s | 21 031 940 kB | 1 326 |
+
+The peak resident set grows by 4.7 MB over 28 extra blocks, so the rolling
+21-latent attention window bounds the cache: a session does not accumulate
+state per block. The wall clock is linear in the block count at about 2.7 s per
+extra block, with the model load inside the first measurement.
+
+The 30-block run used the runtime noise generator instead of a shared noise
+file, because the shared noise file has to hold one entry per block and the
+reference cannot produce one past nine blocks. The runtime generator was
+verified to match the PyTorch generator bit for bit earlier, so the noise is
+the official one; what is *not* covered is a numerical comparison at 30
+blocks, since no reference run exists for it.
 
 ### The input images have to be sampled the way Pillow samples them
 

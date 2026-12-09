@@ -546,9 +546,15 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       数值与口径见 `tools/oracle/abot_world_iris/validation.md` 的「The remaining DiT storages
       and the Auto backend」一节。
       **仍未覆盖**：1280 × 704 默认画布（只评估耗时与显存，没有跑官方参考的数值对照 —— 参考侧
-      在本机 CPU 上跑这个画布要一小时以上），以及长交互会话。
+      在本机 CPU 上跑这个画布要一小时以上）。
+      **2026-12-08 长会话的缓存增长（选项③已完成）**：同一台机器、同一 64 × 32 画布、BF16、
+      CPU，2 block（25 帧）与 30 block（361 帧）两次对照：**峰值 RSS 21 027 248 kB →
+      21 031 940 kB**（28 个 block 只多 4.7 MB），说明 21-latent 滚动窗口把缓存钉住了，
+      会话长度不累积状态；墙钟 14.09 s → 89.70 s（每个额外 block 约 2.7 s，线性）。
+      30 block 用的是运行时 RNG 而不是共享噪声文件（共享噪声要按 block 数给条目，而参考脚本
+      只到 9 block），运行时 RNG 与 PyTorch 生成器此前已逐位对齐。
       选项：① 用参考脚本已有的 `--gguf` 路径逐档补七种存储的独立解码对照（每档约 2 分钟，**已完成**）；
-      ② 单独评估默认画布的显存与耗时；③ 记录长会话下的 KV 缓存增长。
+      ② 单独评估默认画布的显存与耗时（**进行中**）；③ 记录长会话下的 KV 缓存增长（**已完成**）。
 
 - [ ] **复用 Unlimited-SVG 服务的视觉位置表** — 启动时的 `Model::load` 会完整校验
       `Vision` 和 `Decoder`，请求处理时会重新构建两者。2048px 路径每次重新插值 SAM 和
