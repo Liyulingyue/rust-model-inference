@@ -1,0 +1,104 @@
+# Cohere Transcribe 2
+
+`CohereLabs/cohere-transcribe-2.0` is a 48-layer FastConformer encoder with
+an 8-layer encoder-decoder Transformer. It transcribes 16 kHz mono PCM16 WAV
+in one of 14 languages, with `verbatim` or `clean` punctuation/casing.
+
+Convert the checkpoint first (see
+[`tools/converter/cohere_transcribe/README.md`](../../tools/converter/cohere_transcribe/README.md)).
+The GGUF is self-contained: it carries the mel front end, encoder, decoder,
+tokenizer and request contract, so no `--mmproj` is needed.
+
+## CLI
+
+```bash
+./target/release/rust-model-inference \
+    --model cohere-transcribe-2.0-bf16.gguf \
+    --audio speech.wav \
+    --language en \
+    --transcript-mode verbatim
+```
+
+- `--language` accepts `auto` (the default) or `ar`, `de`, `el`, `en`, `es`,
+  `fr`, `it`, `ja`, `ko`, `nl`, `pl`, `pt`, `vi`, `zh`.
+- `--transcript-mode` is `verbatim` (default) or `clean`.
+- `--max-tokens` caps generated tokens per audio chunk; the model's hard
+  limit is 512 including the six prompt tokens. A value above the 506-token
+  generation budget is rejected instead of silently clamped.
+- `--temp` may be omitted or `0`; a non-zero value is rejected. `--prompt`
+  and `--mmproj` are rejected.
+
+Long audio follows the checkpoint's own chunker: clips up to 30 s take the
+fast path, longer clips are split into up to 35 s chunks at the quietest
+1,600-sample (100 ms) energy window in the last 5 s of each chunk. Chunk
+texts are joined with a space, except for Chinese/Japanese (or auto-detected
+CJK output), which are concatenated without one.
+
+## HTTP
+
+```bash
+./target/release/rust-model-inference --serve \
+    --model cohere-transcribe-2.0-bf16.gguf \
+    --audio speech.wav --language en --port 8080
+```
+
+Multipart:
+
+```bash
+curl -F file=@speech.wav -F language=en -F transcript_mode=clean \
+    -F max_tokens=128 \
+    http://127.0.0.1:8080/v1/audio/transcriptions
+```
+
+Base64 JSON:
+
+```bash
+curl -H 'Content-Type: application/json' \
+    -d '{"input":"<base64 WAV>","language":"en","transcript_mode":"verbatim","max_tokens":128}' \
+    http://127.0.0.1:8080/v1/audio/transcriptions_json
+```
+
+`response_format` must be `json` (or omitted) and `temperature` must be `0`.
+`max_tokens` is optional and applies only to Cohere Transcribe 2.
+The server serializes transcriptions because the encoder and decoder share
+one compute pool.
+
+## Precision and compute
+
+All six exports (BF16, F16, F32, Q8_0, Q4_0, Q4_K) have been run through
+the real CLI and JSON HTTP endpoint on CPU and reproduce the 35-token fixed
+sample. Activations, mel, convolutions, attention and the greedy loop stay
+in F32; quantized formats only change projection storage. The tied
+embedding stays BF16 in quantized exports.
+
+The GGUF carries the official F32 Hann window and Slaney filterbank rebuilt
+by the converter, not the checkpoint's BF16 `preprocessor.featurizer.*`
+copies that the official model class ignores.
+
+`--compute auto` lets the shared linear-projection path use Vulkan when the
+binary is built with `--features vulkan`; mel, convolutions, attention and
+decoding remain on the CPU. Strict `--compute vulkan` is rejected because
+the model has no complete device path. See
+[`tools/oracle/cohere_transcribe/validation.md`](../../tools/oracle/cohere_transcribe/validation.md)
+for measured CPU results and the coverage matrix.
+
+Long-audio smoke: a 50.1 s WAV (the fixed sample repeated five times)
+produces two chunks and the expected five repeated transcripts joined with
+spaces. The chunker follows the upstream half-open search range, so the
+final 100 ms window is not a split candidate; see
+[`tools/oracle/cohere_transcribe/performance.json`](../../tools/oracle/cohere_transcribe/performance.json)
+for the measured times.
+
+## Limits
+
+- Timestamp/alignment heads and word-boundary refinement are not
+  implemented; the runtime returns plain text only.
+- Timestamp/output flags (`--srt`, `--out`, `--output`), VAD/chunk flags,
+  KV-cache selection and sampling controls are rejected instead of being
+  silently ignored. The transcript is written to stdout.
+- The official dither uses a Torch MT19937 stream. This runtime uses its own
+  deterministic Gaussian dither at the same 1e-5 amplitude; it is not
+  bit-identical. Set `RMI_COHERE_ASR_DITHER=0` for checkpoint-level
+  comparisons. The released sample transcripts were generated with dither
+  on, so the 28-sample × 2-mode matrix is run with the default.
+- JEV and text generation routes are not applicable to this ASR-only model.

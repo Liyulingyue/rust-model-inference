@@ -7,6 +7,7 @@
 //! - default → Qwen3-VL ASR pipeline
 
 mod audio8;
+pub(crate) mod cohere_asr_v2;
 mod funasr;
 mod vibevoice;
 
@@ -39,11 +40,18 @@ pub fn run_asr_cli(
             .metadata("general.architecture")
             .and_then(|value| value.to_string_val())
             == Some("audio8_asr_infinite");
+        let is_cohere = crate::models::cohere_asr_v2::is_cohere_asr_v2(probe.as_ref());
         let is_hy = probe
             .metadata("general.architecture")
             .and_then(|v| v.to_string_val())
             == Some("hy_v3");
         drop(probe);
+        if is_cohere {
+            return cohere_asr_v2::run_cohere_asr_cli(options);
+        }
+        if options.transcript_mode.is_some() {
+            return Err("--transcript-mode is only supported by Cohere Transcribe 2".into());
+        }
         if is_hy {
             return run_hy_simulmt_cli(options, prefill_batch_size);
         }
