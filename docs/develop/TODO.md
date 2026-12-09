@@ -4447,7 +4447,7 @@ greedy byte 级一致——同一契约两侧成立，fresh 跨引擎对拍被 c
   的 hidden 捕获 + `HybridSession` 的验证/回滚。CLI `--dspark-model` 与 HTTP
   `--serve --dspark-model` 都走 `RuntimeOptions::with_dspark_model`：
   `build_text_runtime` 对非 `qwen35` target 显式报错（flag 不静默丢弃），
-  设备路径显式报错，temp>0 / 带图请求在请求时显式报错。
+  temp>0 / 带图请求在请求时显式报错。
 - **n-gram（本次）**：`src/core/ngram.rs` 是上游
   `common_ngram_simple_draft` 的逐行移植（含其全部边界：位置 0 是 not-found
   哨兵、倒序搜索跳过当前出现、`copy_max < size_n` 不起草、
@@ -4462,8 +4462,13 @@ greedy byte 级一致——同一契约两侧成立，fresh 跨引擎对拍被 c
   draft 轴（27B 有 MTP、2B 有 DSpark、qwen35 全系有 n-gram）；standalone 是
   谱系最弱形态（无 target 内部状态 + draft 自身 autoregressive），且缺跨 arch
   的 KV 回滚基建。
-- **设备路径的 DSpark 仍不可用**：Vulkan forward 无 per-layer 捕获
-  （`dspark_gpu_guard` 显式拒绝），是 TODO-072 之外的下一个设备侧活。
+- **设备路径的 DSpark 已实现**（2026-12-09，TODO-072 之后的设备侧活已做完）：
+  Vulkan forward 有了 per-layer 捕获（`capture_after` + 捕获缓冲），sidecar 的
+  编码器在设备上读到与 CPU 路径同一批数值；验证批的逐行 logits 与循环层投影捕获
+  改成按需分配——原先只在模型自带草稿头时分配，无草稿头的目标（DSpark 的 target
+  就是）会把投影写进 size=0 的区域，越界写把残差流打成 NaN。实测见
+  [tools/oracle/dspark/README.md](../../tools/oracle/dspark/README.md) 与
+  [usage/qwen35.md](../usage/qwen35.md)。**未做**：n-gram 轮仍是 CPU-only。
 
 **关联**：[SPECULATIVE_DECODING.md](SPECULATIVE_DECODING.md)、
 [tools/oracle/dspark/README.md](../../tools/oracle/dspark/README.md)、
@@ -5864,3 +5869,52 @@ ComputePool 迁移。
 
 **验收**：helper 与三个调用点都有多线程测试；`validation.md` 记录新 build 的
 CLI/HTTP 结果；没有“只有 attention 测过”的空白。
+
+### TODO-099: DSpark 的设备目标路径只在小模型上测过 —— 大模型上的收益未验证 — ❌ 未做
+
+**状态**：❌ 未做（2026-12-09 记下）。PR #346 把 DSpark 的 target 路径接上了
+Vulkan 设备（TODO-069 最后一条「设备路径的 DSpark 仍不可用」已更正为已实现），
+但**只有 Qwen3.5-2B Q8_0 + 其 DSpark sidecar 一档的实测**。
+
+**已知的数**（本机 aarch64 / NVIDIA GB10，同机对照，prompt `The capital of France is`）：
+
+| | 设备 | CPU | 比值 |
+|---|---|---|---|
+| DSpark 轮（24 token 预算，8 轮） | 7.6～7.9 t/s | 11.4～12.4 t/s | 0.63× |
+| 普通文本路径（64 token） | 23.6～24.5 t/s | 34.9～38.7 t/s | 0.61× |
+
+两行的比值几乎一样 ⇒ **2B 上的劣势是设备的单行开销，不是捕获的代价**（捕获是每
+chunk 5 次「提交+读回」，sidecar 点名 `dflash.target_layers = [1, 6, 11, 16, 21]`）。
+普通文本路径的同机 A/B（本分支 vs `origin/main`）落在噪声内 ⇒ 改动本身没有让普通
+路径变慢。
+
+**为什么这条要紧**：仓库对 27B 档的结论是「单行 decode 设备反而慢、**批量**才快」
+（8 行前向 设备 103 ms/行 vs CPU 187 ms/行）。DSpark 的验证批正好是 9 行
+（1 anchor + 8 草稿）⇒ **理论上**是设备占优的区间，但没测过 ⇒ 现在既不能说
+「设备路径更快」，也不能说「它没用」。2B 的 0.63× 不能外推。
+
+**待做**：
+
+1. 备齐 **大档 target + sidecar**：上游只给 DeepSeek-V4-Flash-0731 / V4.1-Flash-1017
+   （`dspark/` 8.5～11.3 GB，`target_layers=[37,38,39]`）、Mistral-Large-4-1T-A52B
+   （4.21 GB）、MiniMax-M3.1-Flash（2.09 GB）发布了 sidecar，但它们的 target 不是
+   `qwen35` 架构，本仓库的 DSpark 路径只服务 `qwen35` / `inkling2` ⇒ **需要一个
+   `qwen35` 大档的 sidecar**。可行路径：Qwen3.8-27B（GGUF 自带 `blk.64.nextn.*`
+   起草头）按 `tools/converter/inkling2_dspark` 的做法导出成 `dflash` 布局。
+2. 设备侧要有地方放得下：27B Q8_0 的权重本身 ~30 GB，加上设备的常驻显存，得用
+   大显存的机器（48 GB 卡的 AMD 云机 / 大显存 Linux box），不是本机。
+3. 复测口径（≥3 次取中位数，greedy，固定 prompt 与 token 预算，CLI 与 HTTP 各
+   一遍）：设备 vs CPU 的吞吐；验证批的行数扫描（1 / 4 / 9 行）找设备开始占优的批
+   大小；捕获那 5 次提交+读回的单独开销（设备端计时，或减少 sidecar 点名的层数
+   做对照）。
+4. 顺带量显存：DSpark 的设备 session 每请求比普通 session 多 ~10～12 MB arena
+   （逐行 logits 9 行 × 248320 × 4 = 8.9 MB + 循环层捕获 1.1～3.3 MB，取决于 24
+   层里 GDN 占几层）。
+
+**验收**：有一份同机 CPU/设备的对照数字和一句明确结论（这个档上 DSpark 该走哪条
+路）；结论同步到 `docs/MODEL_LIST.md` / `docs/develop/SUPPORTED_MODELS.md` 的
+DSpark 行与 `tools/oracle/dspark/README.md`。若结论是「设备更快」，还要把
+`--compute auto` 下的选择写成规则而不是留给用户猜。
+
+**关联**：PR #346、TODO-069、`docs/usage/qwen35.md`、
+`tools/oracle/dspark/README.md`（2B 的数字与运行注意已记在那里）。

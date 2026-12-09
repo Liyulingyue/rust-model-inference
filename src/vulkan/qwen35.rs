@@ -342,7 +342,7 @@ impl Qwen35ArenaLayout {
     }
 
     fn new_rows(config: &Qwen35Config, capacity: usize, rows: usize) -> Result<Self, VulkanError> {
-        Self::new_rows_with_streams(config, capacity, rows, 0, config.n_ff)
+        Self::new_rows_with_streams(config, capacity, rows, 0, config.n_ff, 0, false)
     }
 
     fn new_rows_with_streams(
@@ -351,6 +351,8 @@ impl Qwen35ArenaLayout {
         rows: usize,
         streams: usize,
         head_ffn: usize,
+        row_logits: usize,
+        recurrent_capture: bool,
     ) -> Result<Self, VulkanError> {
         let layer_count = config.n_layer_impl();
         let head_dim = config.n_embd_head();
@@ -479,24 +481,25 @@ impl Qwen35ArenaLayout {
             qwen35_product("FFN outputs", &[ffn_rows, config.n_embd])?,
         )?;
         let logits = qwen35_f32_region(&mut cursor, config.vocab_size)?;
-        // The MTP verification projects the whole batch at once. A checkpoint
-        // without a draft head never asks for more than the last row, so it
-        // does not pay for the buffer.
+        // A speculative verification projects the whole batch at once: the
+        // MTP head reads the target's answer at every drafted position, and
+        // the DSpark sidecar's round does the same. A checkpoint without a
+        // draft head can still run that verification -- the sidecar brings
+        // its own draft -- so the caller says how many rows it may project.
+        // A checkpoint with a draft head always projects its own rows.
+        let row_logits = row_logits.max(if config.n_nextn > 0 { rows } else { 0 });
         let logits_rows = qwen35_f32_region(
             &mut cursor,
-            if config.n_nextn > 0 {
-                qwen35_product("row logits", &[rows, config.vocab_size])?
-            } else {
-                0
-            },
+            qwen35_product("row logits", &[row_logits, config.vocab_size])?,
         )?;
         // The projections of every recurrent layer, captured while the chunk
         // runs. A rejected draft has to put the recurrent state back, and
         // the state update consumes the layer's projections: with them at
         // hand, the rollback replays the short convolution and the SSM scan
-        // alone, without reading the layer's weights again. Only a
-        // checkpoint with a draft head ever needs them.
-        let capture_rows = if config.n_nextn > 0 {
+        // alone, without reading the layer's weights again. A checkpoint
+        // with a draft head always needs them; one without needs them when
+        // the caller says a rollback is coming.
+        let capture_rows = if config.n_nextn > 0 || recurrent_capture {
             recurrent_layers
         } else {
             0
@@ -987,15 +990,30 @@ impl Qwen35VulkanSession {
         max_rows: usize,
         context: &'static VulkanContext,
     ) -> Result<Option<Self>, VulkanError> {
-        Self::try_new_rows_with_routing(model, capacity, max_rows, context, None)
+        Self::try_new_rows_with_routing(model, capacity, max_rows, context, None, 0, false)
     }
 
+    /// Build a session, with what a speculative verification needs from it.
+    ///
+    /// The MTP head reads the target's answer at every drafted position, so
+    /// a checkpoint with a draft head projects the whole batch at once. The
+    /// DSpark sidecar's round needs the same rows, and a checkpoint without
+    /// a draft head can run it too -- the sidecar brings its own draft.
+    /// `row_logits` is that count; the buffer it asks for is the bigger of
+    /// the count and the draft head's own.
+    ///
+    /// `recurrent_capture` asks for the recurrent layers' projections to be
+    /// kept while the chunk runs. A rejected draft has to put the recurrent
+    /// state back, and the rollback replays the state update from those
+    /// projections instead of reading the layers' weights again.
     pub(crate) fn try_new_rows_with_routing(
         model: &Qwen35Model<'_>,
         capacity: usize,
         max_rows: usize,
         context: &'static VulkanContext,
         routing: Option<crate::models::sensenova_loop::StreamRouting<'_, '_>>,
+        row_logits: usize,
+        recurrent_capture: bool,
     ) -> Result<Option<Self>, VulkanError> {
         let plan = routing
             .as_ref()
@@ -1047,8 +1065,15 @@ impl Qwen35VulkanSession {
             .as_ref()
             .and_then(|mtp| mtp.layer.ffn_gate.as_ref())
             .map_or(config.n_ff, |weight| weight.n_out);
+        let row_logits = row_logits.max(if config.n_nextn > 0 { max_rows } else { 0 });
         let layout = Qwen35ArenaLayout::new_rows_with_streams(
-            &config, capacity, max_rows, streams, head_ffn,
+            &config,
+            capacity,
+            max_rows,
+            streams,
+            head_ffn,
+            row_logits,
+            recurrent_capture,
         )?;
         let descriptor_capacity = model.layers.iter().try_fold(3usize, |count, layer| {
             let experts = layer
@@ -1394,12 +1419,9 @@ impl Qwen35VulkanSession {
         let rope_dim = config.rope_dimension_count;
 
         let normed_count = qwen35_product("normed rows", &[max_rows, config.n_embd])?;
-        // Only a checkpoint with a draft head ever collects row logits.
-        let logits_rows_count = if config.n_nextn > 0 {
-            qwen35_product("row logits", &[max_rows, vocab])?
-        } else {
-            0
-        };
+        // The rows a speculative verification may project: the draft head's
+        // own rows, or the count the caller asked for.
+        let logits_rows_count = qwen35_product("row logits", &[row_logits, vocab])?;
 
         Ok(Some(Self {
             context,
@@ -3006,6 +3028,14 @@ impl Qwen35VulkanSession {
     /// order the chunks ran.
     pub(crate) fn take_captured(&mut self) -> Vec<Vec<f32>> {
         std::mem::take(&mut self.captured)
+    }
+
+    /// Whether the session can capture the residual stream.
+    ///
+    /// A checkpoint whose residual stream lives in the MHC branch keeps it
+    /// out of the shared buffer, so it cannot be captured.
+    pub(crate) fn can_capture(&self) -> bool {
+        self.mhc.is_none()
     }
 
     /// Put the recurrent state back to the one a saved copy holds.
@@ -4652,6 +4682,39 @@ mod tests {
     }
 
     #[test]
+    fn arena_allocates_the_speculative_capture_on_demand() {
+        // A target without a draft head still runs a speculative
+        // verification when a sidecar brings the draft: the arena has to
+        // hold the rows the verification projects, and the recurrent
+        // layers' projections the rollback replays. Both are asked for per
+        // session, so neither may be tied to the draft head.
+        let mut config = layout_config();
+        config.n_nextn = 0;
+        let rows = 3;
+        let plain = Qwen35ArenaLayout::new_rows(&config, 7, rows).unwrap();
+        assert_eq!(plain.logits_rows.size, 0, "no draft head, no row buffer");
+        assert_eq!(plain.capture_qkv.size, 0, "no draft head, no capture");
+
+        let layout =
+            Qwen35ArenaLayout::new_rows_with_streams(&config, 7, rows, 0, config.n_ff, 9, true)
+                .unwrap();
+        assert_eq!(layout.logits_rows.size, 9 * config.vocab_size * 4);
+        let recurrent = config
+            .is_recurrent
+            .iter()
+            .filter(|recurrent| **recurrent)
+            .count();
+        assert_eq!(
+            layout.capture_qkv.size,
+            recurrent * rows * config.conv_dim() * 4
+        );
+        assert_eq!(
+            layout.capture_z.size,
+            recurrent * rows * config.value_dim() * 4
+        );
+    }
+
+    #[test]
     fn loop_stream_arena_keeps_routing_branch_and_visit_caches_disjoint() {
         let config = layout_config();
         for rows in [1, 3] {
@@ -4664,6 +4727,8 @@ mod tests {
                     rows,
                     streams,
                     config.n_ff,
+                    0,
+                    false,
                 )
                 .unwrap();
                 assert_eq!(layout.mhc_residual.size, rows * streams * config.n_embd * 4);

@@ -24,11 +24,13 @@
 > machinery as the MTP path. Entry points: CLI `--dspark-model <sidecar>`
 > and HTTP `--serve --dspark-model <sidecar>` (both wired through
 > `RuntimeOptions::with_dspark_model`; `build_text_runtime` rejects
-> non-`qwen35` targets and device paths at startup, and non-greedy or
-> image-bearing requests at request time, instead of dropping the flag).
+> non-`qwen35` targets at startup, and non-greedy or image-bearing
+> requests at request time, instead of dropping the flag).
 > Draft tokens match `llama-server --spec-type draft-dspark` (b96806d)
-> token for token on Qwen3.5-2B + its DSpark sidecar. EAGLE3 and the
-> standalone draft remain unimplemented.
+> token for token on Qwen3.5-2B + its DSpark sidecar. The round's target
+> runs on the CPU or on the Vulkan device (the device captures the same
+> per-layer inputs for the encoder); EAGLE3 and the standalone draft
+> remain unimplemented.
 >
 > **Also implemented 2026-11-18, the n-gram axis**: llama.cpp's
 > `ngram-simple`, the one draft strategy that needs neither a second model
