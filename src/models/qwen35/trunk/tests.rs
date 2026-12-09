@@ -696,6 +696,7 @@ fn qwen35_dspark_speculative_decoding_matches_greedy_on_the_device() {
 /// The DSpark round against the target's own greedy output.
 ///
 /// `policy` picks the backend the target runs on.
+#[cfg(test)]
 fn dspark_greedy_parity(policy: ComputePolicy) {
     // Speculative decoding has to produce exactly the tokens the target
     // would have produced on its own -- that is the whole point of the
