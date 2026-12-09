@@ -3107,6 +3107,16 @@ if state.as_ref().is_none_or(|cached| {
 - 新增 GPU 测试 `gpu_linear_shares_one_runtime_per_shape`：两个同形状权重
   只创建 1 个 runtime，通过。
 - 现有 `bf16_prepared_dimension_sweep_matches_cpu` 也通过（0 错误）。
+- 2026-12-09 用真实 Kandinsky ImageSR Q8_0 + FLUX VAE 在 RTX 3060 Ti（8 GB）上跑通
+  ×2：157×113 → 314×226，约 433 s（含加载；Auto 后端），峰值约 7.8 GB 显存，
+  PNG SHA-256 `820413e6f7e11ff86c630f089c0ae529be09d29574af6ec0ac7b7ed9ed5b2266`。
+  这是一次功能/稳定性验证，不是 per-weight runtime 与共享 runtime 的 before/after
+  计时；8 GB 已接近上限，CPU 路径仍是更稳的选择。
+- 2026-12-09 同机 Q4_0（由 7.93 GB BF16 transformer 本地转换，2.28 GB，SHA-256
+  `b908a4d7562f373251868afe864af222a58411d80abd870d8c2f07f642b93ee0`）也跑通
+  ×2：314×226，约 365 s（含加载；Auto），观察到显存约 2.1 GB；相对 Q8_0 输出
+  PSNR `44.15 dB`、max RGB error `22`。Q4_0 明显更省显存/更快，但这是 Q4-vs-Q8
+  差异，不是官方参考验收。
 - 未做：第 4 条 fence 批处理；也没有 ZDT/EG2 的真实权重端到端计时。共享 runtime
   在并发 `Weight` 上的压力测试和 descriptor capacity 耗尽的回退策略仍需补。
 
