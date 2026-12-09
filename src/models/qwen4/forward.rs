@@ -19,6 +19,195 @@ use crate::models::qwen35::trunk::weights::HybridTrunk;
 use crate::ops::kernel::Weight;
 use crate::ops::{rms_norm_inplace, silu_inplace};
 
+/// The row capacity of the in-layer device runtime: the largest chunk the
+/// device path accepts. A bigger chunk keeps the residual on the host.
+#[cfg(feature = "vulkan")]
+const DEVICE_MAX_ROWS: usize = 256;
+
+/// Report the residual streams of a layer, for the paths that compare them.
+///
+/// The device path keeps the residual on the device, so the host copy is
+/// only the one the PLE layer and the final mixer work on.
+#[cfg(feature = "parity-trace")]
+fn trace_residual(
+    name: &str,
+    il: usize,
+    n_tokens: usize,
+    hc: usize,
+    n_embd: usize,
+    scratch: &Qwen35Scratchpad,
+) {
+    if !crate::parity_trace::enabled(name) {
+        return;
+    }
+    let qs = scratch.qwen4.as_ref().unwrap();
+    let width = hc * n_embd;
+    crate::parity_trace::report(crate::parity_trace::checkpoint_rows(
+        name,
+        Some(il),
+        &[n_tokens, width],
+        &qs.hc_res[..n_tokens * width],
+    ));
+}
+
+/// A diagnostic knob that perturbs the block input by a rounding-level
+/// amount.
+///
+/// The device mix and the host mix do not agree bit for bit: the device
+/// runs a quantized GEMV and the host a float one, so the block input
+/// differs by about one ulp. This knob reproduces that difference on the
+/// host alone, which separates "the device path computes something else"
+/// from "the model is sensitive at the quantization boundary".
+fn perturb_block_input(mixed: Vec<f32>) -> Vec<f32> {
+    static EPSILON: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    let epsilon = *EPSILON.get_or_init(|| {
+        std::env::var("RMI_QWEN4_HC_PERTURB")
+            .ok()
+            .and_then(|value| value.parse::<f32>().ok())
+            .filter(|value| value.is_finite())
+            .unwrap_or(0.0)
+    });
+    if epsilon == 0.0 {
+        return mixed;
+    }
+    mixed
+        .into_iter()
+        .enumerate()
+        .map(|(index, value)| {
+            let phase = ((index % 23) as f32) / 23.0 - 0.5;
+            value * (1.0 + epsilon * phase)
+        })
+        .collect()
+}
+
+/// Copy a device residual into the host scratch, keeping its capacity.
+#[cfg(feature = "vulkan")]
+fn copy_residual(scratch: &mut Qwen35Scratchpad, residual: &[f32]) {
+    let qs = scratch.qwen4.as_mut().unwrap();
+    let len = residual.len().min(qs.hc_res.len());
+    qs.hc_res[..len].copy_from_slice(&residual[..len]);
+}
+
+/// The in-layer device adapter, when the opt-in asks for it.
+///
+/// `Ok(None)` means the device path is off and the host owns the residual.
+#[cfg(feature = "vulkan")]
+fn device_layers(scratch: &Qwen35Scratchpad) -> bool {
+    scratch
+        .qwen4
+        .as_ref()
+        .and_then(|q| q.vulkan_layers.as_ref())
+        .is_some()
+}
+
+/// Mix the residual into a block input on the device.
+#[cfg(feature = "vulkan")]
+fn device_mix(
+    scratch: &mut Qwen35Scratchpad,
+    rows: usize,
+    mixer: usize,
+) -> Result<Option<Vec<f32>>, String> {
+    let Some(layers) = scratch
+        .qwen4
+        .as_mut()
+        .and_then(|q| q.vulkan_layers.as_mut())
+    else {
+        return Ok(None);
+    };
+    Ok(Some(layers.mix(rows, mixer)?))
+}
+
+/// Fold a block output into the device residual.
+#[cfg(feature = "vulkan")]
+fn device_combine(
+    scratch: &mut Qwen35Scratchpad,
+    rows: usize,
+    block: &[f32],
+) -> Result<bool, String> {
+    let Some(layers) = scratch
+        .qwen4
+        .as_mut()
+        .and_then(|q| q.vulkan_layers.as_mut())
+    else {
+        return Ok(false);
+    };
+    layers.combine(rows, block)?;
+    Ok(true)
+}
+
+/// Fold a block output into the device residual and mix the next block input.
+#[cfg(feature = "vulkan")]
+fn device_combine_and_mix(
+    scratch: &mut Qwen35Scratchpad,
+    rows: usize,
+    block: &[f32],
+    mixer: usize,
+) -> Result<Option<Vec<f32>>, String> {
+    let Some(layers) = scratch
+        .qwen4
+        .as_mut()
+        .and_then(|q| q.vulkan_layers.as_mut())
+    else {
+        return Ok(None);
+    };
+    Ok(Some(layers.combine_and_mix(rows, block, mixer)?))
+}
+
+/// Read the device residual back for the paths that need it on the host.
+#[cfg(feature = "vulkan")]
+fn device_read_res(
+    scratch: &mut Qwen35Scratchpad,
+    rows: usize,
+) -> Result<Option<Vec<f32>>, String> {
+    let Some(layers) = scratch
+        .qwen4
+        .as_mut()
+        .and_then(|q| q.vulkan_layers.as_mut())
+    else {
+        return Ok(None);
+    };
+    Ok(Some(layers.read_res(rows)?))
+}
+
+/// Write the host residual back after the host changed it.
+#[cfg(feature = "vulkan")]
+fn device_write_res(
+    scratch: &mut Qwen35Scratchpad,
+    rows: usize,
+    residual: &[f32],
+) -> Result<bool, String> {
+    let Some(layers) = scratch
+        .qwen4
+        .as_mut()
+        .and_then(|q| q.vulkan_layers.as_mut())
+    else {
+        return Ok(false);
+    };
+    layers.write_res(rows, residual)?;
+    Ok(true)
+}
+
+/// The device path owns the residual for the whole layer stack, so the
+/// host copy is only kept for the paths that need it there.
+#[cfg(feature = "vulkan")]
+fn device_seed(
+    scratch: &mut Qwen35Scratchpad,
+    trunk: &HybridTrunk<'_>,
+    rows: usize,
+    embedding: &[f32],
+) -> Result<(), String> {
+    let Some(layers) = scratch
+        .qwen4
+        .as_mut()
+        .and_then(|q| q.vulkan_layers.as_mut())
+    else {
+        return Ok(());
+    };
+    layers.init(trunk, DEVICE_MAX_ROWS)?;
+    layers.init_res(rows, embedding)?;
+    Ok(())
+}
+
 impl<'a> HybridTrunk<'a> {
     /// Qwen4's forward: four residual streams, hyper-connection mixers,
     /// PLE injection and the shared attention / MoE kernels.
@@ -60,20 +249,52 @@ impl<'a> HybridTrunk<'a> {
         }
 
         // Start with hc identical copies of the token embedding.
-        {
-            let qs = scratch.qwen4.as_mut().unwrap();
-            for t in 0..n_tokens {
-                let src = &scratch.x[t * n_embd..(t + 1) * n_embd];
-                for s in 0..hc {
-                    let dst = &mut qs.hc_res[(t * hc + s) * n_embd..][..n_embd];
-                    dst.copy_from_slice(src);
+        //
+        // With the in-layer device path on, the device owns the residual: it
+        // is seeded once here and never travels again.
+        #[cfg(feature = "vulkan")]
+        let device_layers = {
+            let on = device_layers(scratch);
+            if on {
+                let embedding = scratch.x[..n_tokens * n_embd].to_vec();
+                device_seed(scratch, self, n_tokens, &embedding)?;
+            }
+            on
+        };
+        #[cfg(not(feature = "vulkan"))]
+        let device_layers = false;
+        if !device_layers {
+            {
+                let qs = scratch.qwen4.as_mut().unwrap();
+                for t in 0..n_tokens {
+                    let src = &scratch.x[t * n_embd..(t + 1) * n_embd];
+                    for s in 0..hc {
+                        let dst = &mut qs.hc_res[(t * hc + s) * n_embd..][..n_embd];
+                        dst.copy_from_slice(src);
+                    }
                 }
             }
         }
 
         for il in 0..cfg.n_layer_impl() {
             if q4.ple_layer == Some(il) {
+                // The PLE layer reads and writes the residual on the host,
+                // so the device state has to meet it there.
+                #[cfg(feature = "vulkan")]
+                if device_layers {
+                    let residual = device_read_res(scratch, n_tokens)?.unwrap();
+                    copy_residual(scratch, &residual);
+                }
+                #[cfg(feature = "parity-trace")]
+                trace_residual("qwen4.hc_res_ple_in", il, n_tokens, hc, n_embd, scratch);
                 self.forward_qwen4_ple(il, n_tokens, base, scratch, pool)?;
+                #[cfg(feature = "parity-trace")]
+                trace_residual("qwen4.hc_res_ple_out", il, n_tokens, hc, n_embd, scratch);
+                #[cfg(feature = "vulkan")]
+                if device_layers {
+                    let residual = scratch.qwen4.as_ref().unwrap().hc_res.clone();
+                    device_write_res(scratch, n_tokens, &residual)?;
+                }
             }
             self.forward_qwen4_block(
                 &self.layers[il],
@@ -88,6 +309,13 @@ impl<'a> HybridTrunk<'a> {
                 mrope_positions,
                 true,
             )?;
+        }
+
+        // The final mixer runs on the host, so the residual comes back.
+        #[cfg(feature = "vulkan")]
+        if device_layers {
+            let residual = device_read_res(scratch, n_tokens)?.unwrap();
+            copy_residual(scratch, &residual);
         }
 
         // Final hyper-connection mixer acts as the output norm.
@@ -185,20 +413,40 @@ impl<'a> HybridTrunk<'a> {
             return Err("Qwen4 draft cache replay requires a dense attention layer".into());
         }
         let (mixed, inject) = {
-            hc_mix(
-                scratch,
-                q4,
-                n_embd,
-                &ql.hc_attn_norm,
-                &ql.hc_attn_down,
-                need_branch_output.then_some(&ql.hc_attn_inject),
-                &ql.hc_attn_up,
-                n_tokens,
-                eps,
-                pool,
-            )?
+            #[cfg(feature = "vulkan")]
+            let device = device_mix(scratch, n_tokens, il * 2)?;
+            #[cfg(not(feature = "vulkan"))]
+            let device: Option<Vec<f32>> = None;
+            match device {
+                Some(rows) => (rows, None),
+                None => {
+                    let (mixed, inject) = hc_mix(
+                        scratch,
+                        q4,
+                        n_embd,
+                        &ql.hc_attn_norm,
+                        &ql.hc_attn_down,
+                        need_branch_output.then_some(&ql.hc_attn_inject),
+                        &ql.hc_attn_up,
+                        n_tokens,
+                        eps,
+                        pool,
+                    )?;
+                    (mixed, Some(inject))
+                }
+            }
         };
+        let mixed = perturb_block_input(mixed);
         let input = &mixed;
+        #[cfg(feature = "parity-trace")]
+        if crate::parity_trace::enabled("qwen4.hc_mixed") {
+            crate::parity_trace::report(crate::parity_trace::checkpoint_rows(
+                "qwen4.hc_mixed",
+                Some(il),
+                &[n_tokens, n_embd],
+                &mixed,
+            ));
+        }
         let attn_out = if recurrent {
             self.forward_recurrent_layer(
                 il,
@@ -287,24 +535,40 @@ impl<'a> HybridTrunk<'a> {
             // Only original KV/indexer rows are visible to later draft rows.
             return Ok(());
         }
-        {
-            let qs = scratch.qwen4.as_mut().unwrap();
-            hc_combine(&mut qs.hc_res, &attn_out, &inject, n_tokens, hc, n_embd);
-        }
-
         let (mixed, inject) = {
-            hc_mix(
-                scratch,
-                q4,
-                n_embd,
-                &ql.hc_ffn_norm,
-                &ql.hc_ffn_down,
-                Some(&ql.hc_ffn_inject),
-                &ql.hc_ffn_up,
-                n_tokens,
-                eps,
-                pool,
-            )?
+            #[cfg(feature = "vulkan")]
+            let device = device_combine_and_mix(scratch, n_tokens, &attn_out, il * 2 + 1)?;
+            #[cfg(not(feature = "vulkan"))]
+            let device: Option<Vec<f32>> = None;
+            match device {
+                Some(rows) => (rows, None),
+                None => {
+                    {
+                        let qs = scratch.qwen4.as_mut().unwrap();
+                        hc_combine(
+                            &mut qs.hc_res,
+                            &attn_out,
+                            inject.as_ref().ok_or("missing Qwen4 injection weights")?,
+                            n_tokens,
+                            hc,
+                            n_embd,
+                        );
+                    }
+                    let (mixed, inject) = hc_mix(
+                        scratch,
+                        q4,
+                        n_embd,
+                        &ql.hc_ffn_norm,
+                        &ql.hc_ffn_down,
+                        Some(&ql.hc_ffn_inject),
+                        &ql.hc_ffn_up,
+                        n_tokens,
+                        eps,
+                        pool,
+                    )?;
+                    (mixed, Some(inject))
+                }
+            }
         };
         let moe = layer
             .moe
@@ -328,12 +592,19 @@ impl<'a> HybridTrunk<'a> {
                 base + token,
             )?;
         }
-        {
+        #[cfg(feature = "vulkan")]
+        let combined = {
+            let block = scratch.buf[..n_tokens * n_embd].to_vec();
+            device_combine(scratch, n_tokens, &block)?
+        };
+        #[cfg(not(feature = "vulkan"))]
+        let combined = false;
+        if !combined {
             let qs = scratch.qwen4.as_mut().unwrap();
             hc_combine(
                 &mut qs.hc_res,
                 &scratch.buf[..n_tokens * n_embd],
-                &inject,
+                inject.as_ref().ok_or("missing Qwen4 injection weights")?,
                 n_tokens,
                 hc,
                 n_embd,
@@ -623,6 +894,8 @@ impl<'a> HybridTrunk<'a> {
                 }
             }
         }
+        #[cfg(feature = "parity-trace")]
+        let mut ple_gates = vec![0.0f32; n_tokens * hc];
         for t in 0..n_tokens {
             for s in 0..hc {
                 let key_slice = &qs.ple_key[(t * hc + s) * n_embd..][..n_embd];
@@ -631,10 +904,25 @@ impl<'a> HybridTrunk<'a> {
                 let score = dot / (n_embd as f32).sqrt();
                 let magnitude = score.abs().max(1e-6).sqrt();
                 let gate = 1.0 / (1.0 + (-(score.signum() * magnitude)).exp());
+                #[cfg(feature = "parity-trace")]
+                {
+                    ple_gates[t * hc + s] = gate;
+                }
                 for e in 0..n_embd {
                     qs.ple_gated[(t * hc + s) * n_embd + e] = qs.ple_value[t * n_embd + e] * gate;
                 }
             }
+        }
+        // The gate is a sign function of the score: a rounding-level change
+        // in the residual can flip it, so the gates are worth comparing.
+        #[cfg(feature = "parity-trace")]
+        if crate::parity_trace::enabled("qwen4.ple_gates") {
+            crate::parity_trace::report(crate::parity_trace::checkpoint_rows(
+                "qwen4.ple_gates",
+                Some(il),
+                &[n_tokens, hc],
+                &ple_gates,
+            ));
         }
 
         // 4. Grouped norm then depthwise causal conv, dilated by the n-gram size.

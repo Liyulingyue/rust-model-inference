@@ -7,9 +7,183 @@ use crate::compute::{ComputePolicy, UsedBackend};
 use crate::models::qwen35::trunk::HybridTrunk;
 use crate::ops::kernel::Weight;
 use crate::vulkan::ops::{
-    qwen4_hc::HcRuntime, BatchedLinearRuntime, GpuMatmulSpec, GpuWeightFormat,
+    qwen4_hc::{HcLayerRuntime, HcRuntime, MixerInput},
+    BatchedLinearRuntime, GpuMatmulSpec, GpuWeightFormat,
 };
 use crate::vulkan::VulkanContext;
+
+/// The in-layer hyper-connection adapter.
+///
+/// It is separate from [`VulkanOutput`] because the two answer different
+/// questions: the output adapter projects the last mixed row, while this one
+/// owns the residual that the layer stack mixes and folds back. A session may
+/// use both.
+pub(crate) struct VulkanLayers {
+    context: &'static VulkanContext,
+    runtime: Option<Box<HcLayerRuntime>>,
+    /// Set once the device path gave up; the host then owns the residual.
+    disabled: bool,
+}
+
+impl VulkanLayers {
+    /// Build the adapter when the opt-in asks for it.
+    pub(crate) fn for_session(policy: ComputePolicy) -> Option<Self> {
+        if policy != ComputePolicy::Auto {
+            return None;
+        }
+        if std::env::var("RMI_QWEN4_VULKAN_HC_LAYERS").as_deref() != Ok("1") {
+            return None;
+        }
+        let context = match policy.context() {
+            Ok(Some(context)) => context,
+            Ok(None) => {
+                eprintln!("[Qwen4 Vulkan HC layers] CPU fallback: no Vulkan device");
+                return None;
+            }
+            Err(error) => {
+                eprintln!("[Qwen4 Vulkan HC layers] CPU fallback: {error}");
+                return None;
+            }
+        };
+        Some(Self {
+            context,
+            runtime: None,
+            disabled: false,
+        })
+    }
+
+    /// Upload the mixer weights and build the device runtime.
+    pub(crate) fn init(&mut self, trunk: &HybridTrunk<'_>, rows: usize) -> Result<(), String> {
+        if self.disabled {
+            return Err("the in-layer device path is disabled".into());
+        }
+        if self.runtime.is_some() {
+            return Ok(());
+        }
+        let config = &trunk.config;
+        let q4 = config.qwen4.as_ref().ok_or("missing Qwen4 config")?;
+        let mut mixers = Vec::new();
+        for layer in &trunk.layers {
+            let ql = layer.qwen4.as_ref().ok_or("missing Qwen4 layer weights")?;
+            mixers.push(MixerInput {
+                gamma: &ql.hc_attn_norm,
+                down: &ql.hc_attn_down,
+                up: &ql.hc_attn_up,
+                inject: Some(&ql.hc_attn_inject),
+            });
+            mixers.push(MixerInput {
+                gamma: &ql.hc_ffn_norm,
+                down: &ql.hc_ffn_down,
+                up: &ql.hc_ffn_up,
+                inject: Some(&ql.hc_ffn_inject),
+            });
+        }
+        let runtime = HcLayerRuntime::new(
+            self.context,
+            rows,
+            q4.hc,
+            config.n_embd,
+            config.norm_eps,
+            &mixers,
+        )
+        .map_err(|e| e.to_string())?;
+        self.runtime = Some(Box::new(runtime));
+        Ok(())
+    }
+
+    /// Give up the device path; the host owns the residual from here on.
+    pub(crate) fn disable(&mut self, reason: &str) {
+        if !self.disabled {
+            eprintln!("[Qwen4 Vulkan HC layers] disabled: {reason}");
+        }
+        self.disabled = true;
+        self.runtime = None;
+    }
+
+    fn runtime(&mut self) -> Result<&mut HcLayerRuntime, String> {
+        if self.disabled {
+            return Err("the in-layer device path is disabled".into());
+        }
+        self.runtime
+            .as_mut()
+            .map(|runtime| runtime.as_mut())
+            .ok_or("the in-layer device runtime is not built".into())
+    }
+
+    /// Seed the device residual with the token embedding.
+    pub(crate) fn init_res(&mut self, rows: usize, embedding: &[f32]) -> Result<(), String> {
+        self.runtime()?
+            .init_res(rows, embedding)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Mix the residual into the block input of mixer `mixer`.
+    pub(crate) fn mix(&mut self, rows: usize, mixer: usize) -> Result<Vec<f32>, String> {
+        let started = std::time::Instant::now();
+        let mixed = self
+            .runtime()?
+            .mix(rows, mixer)
+            .map_err(|e| e.to_string())?;
+        ComputePolicy::Auto.trace("qwen4.hc_layers", UsedBackend::Vulkan, rows);
+        if std::env::var_os("RMI_COMPUTE_TRACE").is_some() {
+            eprintln!(
+                "qwen4.hc_layers mixer={mixer} backend=Vulkan rows={rows} elapsed_us={}",
+                started.elapsed().as_micros()
+            );
+        }
+        Ok(mixed)
+    }
+
+    /// Fold the block output back into the device residual.
+    pub(crate) fn combine(&mut self, rows: usize, block: &[f32]) -> Result<(), String> {
+        let started = std::time::Instant::now();
+        self.runtime()?
+            .combine(rows, block)
+            .map_err(|e| e.to_string())?;
+        ComputePolicy::Auto.trace("qwen4.hc_layers", UsedBackend::Vulkan, rows);
+        if std::env::var_os("RMI_COMPUTE_TRACE").is_some() {
+            eprintln!(
+                "qwen4.hc_layers combine rows={rows} elapsed_us={}",
+                started.elapsed().as_micros()
+            );
+        }
+        Ok(())
+    }
+
+    /// Fold the block output into the residual and mix the next block input.
+    pub(crate) fn combine_and_mix(
+        &mut self,
+        rows: usize,
+        block: &[f32],
+        mixer: usize,
+    ) -> Result<Vec<f32>, String> {
+        let started = std::time::Instant::now();
+        let mixed = self
+            .runtime()?
+            .combine_and_mix(rows, block, mixer)
+            .map_err(|e| e.to_string())?;
+        ComputePolicy::Auto.trace("qwen4.hc_layers", UsedBackend::Vulkan, rows);
+        if std::env::var_os("RMI_COMPUTE_TRACE").is_some() {
+            eprintln!(
+                "qwen4.hc_layers combine+mix mixer={mixer} backend=Vulkan rows={rows} elapsed_us={}",
+                started.elapsed().as_micros()
+            );
+        }
+        Ok(mixed)
+    }
+
+    /// Read the device residual back for the paths that need it on the host.
+    pub(crate) fn read_res(&mut self, rows: usize) -> Result<Vec<f32>, String> {
+        self.runtime()?.read_res(rows).map_err(|e| e.to_string())
+    }
+
+    /// Write the host residual back after the host changed it.
+    pub(crate) fn write_res(&mut self, rows: usize, residual: &[f32]) -> Result<(), String> {
+        self.runtime()?
+            .write_res(rows, residual)
+            .map_err(|e| e.to_string())
+    }
+}
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum OutputKind {

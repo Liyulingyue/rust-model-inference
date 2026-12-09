@@ -35,5 +35,19 @@ void main() {
             sum += normalized * sigmoid;
         }
         arena.data[pc.out_offset + index] = floatBitsToUint(sum / float(pc.streams));
+    } else if (pc.mode == 2u) {
+        // Fold the block output back into the residual: every stream takes
+        // the block row scaled by 2 * sigmoid(inject / streams). The residual
+        // is updated in place, so the host never carries it between layers.
+        uint row = index / pc.width;
+        uint column = index % pc.width;
+        float block = uintBitsToFloat(arena.data[pc.gate_offset + row * pc.width + column]);
+        uint offset = row * pc.streams * pc.width + column;
+        for (uint stream = 0u; stream < pc.streams; ++stream, offset += pc.width) {
+            float inject = uintBitsToFloat(arena.data[pc.out_offset + row * pc.streams + stream]);
+            float weight = 2.0 / (1.0 + exp(-inject / float(pc.streams)));
+            float residual = uintBitsToFloat(arena.data[pc.in_offset + offset]);
+            arena.data[pc.in_offset + offset] = floatBitsToUint(residual + block * weight);
+        }
     }
 }

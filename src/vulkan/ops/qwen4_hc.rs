@@ -303,6 +303,465 @@ impl HcRuntime {
     }
 }
 
+/// One hyper-connection mixer: the per-stream RMS gamma, the low-rank gate
+/// and the optional injection projection.
+pub(crate) struct MixerWeights {
+    norm: Vec<OperatorBindings>,
+    down: Projection,
+    up: Projection,
+    inject: Option<Projection>,
+}
+
+/// The weights of one mixer, borrowed from the model.
+pub(crate) struct MixerInput<'a> {
+    pub(crate) gamma: &'a [f32],
+    pub(crate) down: &'a Weight<'a>,
+    pub(crate) up: &'a Weight<'a>,
+    pub(crate) inject: Option<&'a Weight<'a>>,
+}
+
+/// The in-layer hyper-connection state, resident on the device.
+///
+/// The residual never travels between layers: the mixer reads it, produces
+/// the block input and the injection weights, and the combine folds the
+/// block output back into it. The host sees the mixed rows (the block
+/// input) and the block output, and nothing else.
+pub(crate) struct HcLayerRuntime {
+    runtime: BatchedLinearRuntime,
+    rows: usize,
+    streams: usize,
+    width: usize,
+    eps: f32,
+    mixers: Vec<MixerWeights>,
+    normalized: ArenaRegion,
+    low: ArenaRegion,
+    gate: ArenaRegion,
+    mixed: ArenaRegion,
+    inject_out: ArenaRegion,
+    block: ArenaRegion,
+    elementwise: usize,
+    usable: bool,
+}
+
+impl HcLayerRuntime {
+    /// Build the runtime for `mixers` mixers over a residual of
+    /// `[rows, streams, width]`.
+    pub(crate) fn new(
+        context: &'static VulkanContext,
+        rows: usize,
+        streams: usize,
+        width: usize,
+        eps: f32,
+        mixers: &[MixerInput<'_>],
+    ) -> Result<Self, VulkanError> {
+        let hc_width = streams.checked_mul(width).ok_or(VulkanError::OutOfMemory)?;
+        let first = mixers
+            .first()
+            .ok_or_else(|| shape("no hyper-connection mixer to build"))?;
+        let rank = first.down.n_out;
+        if rows == 0
+            || hc_width == 0
+            || rank == 0
+            || !eps.is_finite()
+            || eps <= 0.0
+            || first.down.n_in != hc_width
+            || first.up.n_in != rank
+            || first.up.n_out != hc_width
+        {
+            return Err(shape("invalid hyper-connection mixer dimensions"));
+        }
+        for mixer in mixers {
+            if mixer.gamma.len() != hc_width
+                || mixer.gamma.iter().any(|x| !x.is_finite())
+                || mixer.down.n_in != hc_width
+                || mixer.down.n_out != rank
+                || mixer.up.n_in != rank
+                || mixer.up.n_out != hc_width
+            {
+                return Err(shape("hyper-connection mixer dimensions do not agree"));
+            }
+            if let Some(inject) = mixer.inject {
+                if inject.n_in != hc_width || inject.n_out != streams {
+                    return Err(shape("invalid hyper-connection injection projection"));
+                }
+            }
+            for weight in [Some(mixer.down), Some(mixer.up), mixer.inject]
+                .into_iter()
+                .flatten()
+            {
+                let spec = GpuMatmulSpec::prepared(weight)?;
+                if spec.format != GpuWeightFormat::Q8_0 {
+                    return Err(shape("native Q8_0 hyper-connection mixers are required"));
+                }
+            }
+        }
+        let checked_rows = |cols| rows.checked_mul(cols).ok_or(VulkanError::OutOfMemory);
+        let mut layout =
+            BatchedLinearLayout::new(rows, hc_width.max(rank), hc_width.max(rank).max(streams))?;
+        let normalized = f32_region(&mut layout.size, checked_rows(hc_width)?)?;
+        let low = f32_region(&mut layout.size, checked_rows(rank)?)?;
+        let gate = f32_region(&mut layout.size, checked_rows(hc_width)?)?;
+        let mixed = f32_region(&mut layout.size, checked_rows(width)?)?;
+        let inject_out = f32_region(&mut layout.size, checked_rows(streams)?)?;
+        let block = f32_region(&mut layout.size, checked_rows(width)?)?;
+        as_u32((layout.size - 1) / 4, "Qwen4 HC layer arena word span")?;
+        if checked_rows(rank.max(width))?.div_ceil(64)
+            > context.limits.max_compute_work_group_count[0] as usize
+        {
+            return Err(shape("elementwise dispatch exceeds device limits"));
+        }
+        // One descriptor per stream gamma and per projection of every mixer.
+        let capacity = mixers
+            .len()
+            .checked_mul(streams + 3)
+            .and_then(|slots| slots.checked_add(1))
+            .ok_or(VulkanError::OutOfMemory)?;
+        let mut runtime = BatchedLinearRuntime::with_layout(context, layout, capacity)?;
+        if runtime.ops.staging.is_some() {
+            return Err(shape(
+                "single-submit mixer requires a directly mapped arena",
+            ));
+        }
+        context
+            .validate_q8_0_activation_contract()
+            .map_err(|e| shape(&e))?;
+        let elementwise = runtime.ops.add_shader(ELEMENTWISE)?;
+        let mut built = Vec::with_capacity(mixers.len());
+        for mixer in mixers {
+            let mut norm = Vec::with_capacity(streams);
+            for stream in mixer.gamma.chunks_exact(width) {
+                let (key, _) = runtime.ensure_weight(
+                    bytemuck::cast_slice(stream),
+                    GpuWeightFormat::F32.with_mode(GpuMatmulMode::Dot),
+                    width,
+                    1,
+                )?;
+                norm.push(runtime.weights[&key].1);
+            }
+            let inject = match mixer.inject {
+                Some(weight) => Some(Projection::new(&mut runtime, weight, rows)?),
+                None => None,
+            };
+            built.push(MixerWeights {
+                norm,
+                down: Projection::new(&mut runtime, mixer.down, rows)?,
+                up: Projection::new(&mut runtime, mixer.up, rows)?,
+                inject,
+            });
+        }
+        Ok(Self {
+            runtime,
+            rows,
+            streams,
+            width,
+            eps,
+            mixers: built,
+            normalized,
+            low,
+            gate,
+            mixed,
+            inject_out,
+            block,
+            elementwise,
+            usable: true,
+        })
+    }
+
+    /// The number of mixers this runtime holds.
+    pub(crate) fn mixers(&self) -> usize {
+        self.mixers.len()
+    }
+
+    /// Seed the residual with the token embedding, replicated per stream.
+    ///
+    /// The arena is mapped, so this is a host write into device memory: the
+    /// residual is uploaded once per forward and never again.
+    pub(crate) fn init_res(&mut self, rows: usize, embedding: &[f32]) -> Result<(), VulkanError> {
+        if !self.usable || crate::vulkan::gpu_broken() {
+            return Err(shape("device runtime is no longer usable"));
+        }
+        let hc_width = self.streams * self.width;
+        if rows > self.rows || embedding.len() != rows * self.width {
+            return Err(shape("invalid residual seed"));
+        }
+        let region = self.runtime.layout.input;
+        let mut residual = vec![0.0f32; rows * hc_width];
+        for row in 0..rows {
+            for stream in 0..self.streams {
+                let start = (row * self.streams + stream) * self.width;
+                residual[start..start + self.width]
+                    .copy_from_slice(&embedding[row * self.width..(row + 1) * self.width]);
+            }
+        }
+        self.runtime.ops.write_f32(region, &residual)?;
+        Ok(())
+    }
+
+    /// Read the residual back, for the paths that need it on the host.
+    pub(crate) fn read_res(&mut self, rows: usize) -> Result<Vec<f32>, VulkanError> {
+        if rows > self.rows {
+            return Err(shape("residual read exceeds the runtime"));
+        }
+        let region = self.runtime.layout.input;
+        let count = rows * self.streams * self.width;
+        Ok(self.runtime.ops.read_f32(region, count)?.to_vec())
+    }
+
+    /// Write the residual back, for the paths that own it on the host.
+    ///
+    /// The host buffer may be longer than this chunk: only the rows of the
+    /// chunk are written.
+    pub(crate) fn write_res(&mut self, rows: usize, residual: &[f32]) -> Result<(), VulkanError> {
+        let count = rows * self.streams * self.width;
+        if rows > self.rows || residual.len() < count {
+            return Err(shape("residual write does not match the runtime"));
+        }
+        let region = self.runtime.layout.input;
+        self.runtime.ops.write_f32(region, &residual[..count])?;
+        Ok(())
+    }
+
+    /// Mix the residual into the block input of mixer `mixer`.
+    ///
+    /// Returns the mixed rows. The injection weights stay on the device:
+    /// the combine that consumes them runs there too.
+    pub(crate) fn mix(&mut self, rows: usize, mixer: usize) -> Result<Vec<f32>, VulkanError> {
+        if !self.usable || crate::vulkan::gpu_broken() {
+            return Err(shape("device runtime is no longer usable"));
+        }
+        if rows == 0 || rows > self.rows || mixer >= self.mixers.len() {
+            return Err(shape("invalid mixer request"));
+        }
+        let result = self.submit_mix(rows, mixer);
+        if result.is_err() {
+            self.usable = false;
+        }
+        result
+    }
+
+    /// Fold the block output into the residual and mix the next block input.
+    ///
+    /// The combine and the mix that follows it are one submission: the
+    /// device would otherwise pay a fence wait for each of them, and on a
+    /// shared-memory device that wait is longer than the work.
+    pub(crate) fn combine_and_mix(
+        &mut self,
+        rows: usize,
+        block: &[f32],
+        mixer: usize,
+    ) -> Result<Vec<f32>, VulkanError> {
+        if !self.usable || crate::vulkan::gpu_broken() {
+            return Err(shape("device runtime is no longer usable"));
+        }
+        if rows == 0
+            || rows > self.rows
+            || mixer >= self.mixers.len()
+            || block.len() != rows * self.width
+        {
+            return Err(shape("invalid block output"));
+        }
+        let result = self.submit_combine_and_mix(rows, block, mixer);
+        if result.is_err() {
+            self.usable = false;
+        }
+        result
+    }
+
+    /// Fold the block output back into the residual.
+    pub(crate) fn combine(&mut self, rows: usize, block: &[f32]) -> Result<(), VulkanError> {
+        if !self.usable || crate::vulkan::gpu_broken() {
+            return Err(shape("device runtime is no longer usable"));
+        }
+        if rows == 0 || rows > self.rows || block.len() != rows * self.width {
+            return Err(shape("invalid block output"));
+        }
+        let result = self.submit_combine(rows, block);
+        if result.is_err() {
+            self.usable = false;
+        }
+        result
+    }
+
+    fn submit_mix(&self, rows: usize, mixer: usize) -> Result<Vec<f32>, VulkanError> {
+        let rt = &self.runtime;
+        let op = &rt.ops;
+        let commands = super::TokenCommands::begin(op.context)?;
+        self.record_mix(&commands, rows, mixer)?;
+        commands.submit_and_wait()?;
+        let hidden = rows * self.width;
+        let mixed = op.read_f32(self.mixed, hidden)?;
+        if mixed.iter().any(|x| !x.is_finite()) {
+            return Err(shape("non-finite mixed row"));
+        }
+        Ok(mixed.to_vec())
+    }
+
+    fn submit_combine_and_mix(
+        &self,
+        rows: usize,
+        block: &[f32],
+        mixer: usize,
+    ) -> Result<Vec<f32>, VulkanError> {
+        let rt = &self.runtime;
+        let op = &rt.ops;
+        let commands = super::TokenCommands::begin(op.context)?;
+        // The arena is mapped, so this is a host copy into device memory.
+        op.write_f32(self.block, block)?;
+        self.record_combine(&commands, rows)?;
+        self.record_mix(&commands, rows, mixer)?;
+        commands.submit_and_wait()?;
+        let hidden = rows * self.width;
+        let mixed = op.read_f32(self.mixed, hidden)?;
+        if mixed.iter().any(|x| !x.is_finite()) {
+            return Err(shape("non-finite mixed row"));
+        }
+        Ok(mixed.to_vec())
+    }
+
+    fn submit_combine(&self, rows: usize, block: &[f32]) -> Result<(), VulkanError> {
+        let rt = &self.runtime;
+        let op = &rt.ops;
+        let commands = super::TokenCommands::begin(op.context)?;
+        // The arena is mapped, so this is a host copy into device memory.
+        op.write_f32(self.block, block)?;
+        self.record_combine(&commands, rows)?;
+        commands.submit_and_wait()?;
+        Ok(())
+    }
+
+    /// Record the fold of the block output into the residual.
+    fn record_combine(
+        &self,
+        commands: &super::TokenCommands<'_>,
+        rows: usize,
+    ) -> Result<(), VulkanError> {
+        let rt = &self.runtime;
+        let op = &rt.ops;
+        let hidden = rows * self.width;
+        let words = |region, n| op.f32_word(region, n, "Qwen4 HC elementwise region");
+        op.record_custom(
+            commands,
+            self.elementwise,
+            None,
+            &[
+                2,
+                words(rt.layout.input, rows * self.streams * self.width)?,
+                words(self.block, hidden)?,
+                words(self.inject_out, rows * self.streams)?,
+                as_u32(self.width, "Qwen4 HC width")?,
+                as_u32(self.streams, "Qwen4 HC streams")?,
+                as_u32(rows, "Qwen4 HC rows")?,
+            ],
+            [
+                as_u32(hidden.div_ceil(64), "Qwen4 HC combine dispatch")?,
+                1,
+                1,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Record the mix of the residual into a block input.
+    fn record_mix(
+        &self,
+        commands: &super::TokenCommands<'_>,
+        rows: usize,
+        mixer: usize,
+    ) -> Result<(), VulkanError> {
+        let rt = &self.runtime;
+        let op = &rt.ops;
+        let weights = &self.mixers[mixer];
+        let hc_width = self.streams * self.width;
+        for (stream, &bindings) in weights.norm.iter().enumerate() {
+            let off = f32_bytes(stream * self.width)?;
+            let suffix = |region: ArenaRegion| ArenaRegion {
+                offset: region.offset + off,
+                size: region.size - off,
+            };
+            op.record_rms_norm_rows(
+                commands,
+                bindings,
+                suffix(rt.layout.input),
+                suffix(self.normalized),
+                self.width,
+                self.eps,
+                rows,
+                hc_width,
+                hc_width,
+            )?;
+        }
+        rt.record_projection(
+            commands,
+            weights.down.bindings,
+            weights.down.spec,
+            self.normalized,
+            self.low,
+            rows,
+            weights.down.input_width,
+            weights.down.output_width,
+        )?;
+        let words = |region, n| op.f32_word(region, n, "Qwen4 HC elementwise region");
+        let streams = as_u32(self.streams, "Qwen4 HC streams")?;
+        let rows_u = as_u32(rows, "Qwen4 HC rows")?;
+        let n_low = rows * weights.down.output_width;
+        let low_word = words(self.low, n_low)?;
+        op.record_custom(
+            commands,
+            self.elementwise,
+            None,
+            &[
+                0,
+                low_word,
+                0,
+                low_word,
+                as_u32(weights.down.output_width, "Qwen4 HC rank")?,
+                streams,
+                rows_u,
+            ],
+            [as_u32(n_low.div_ceil(64), "Qwen4 HC SiLU dispatch")?, 1, 1],
+        )?;
+        rt.record_projection(
+            commands,
+            weights.up.bindings,
+            weights.up.spec,
+            self.low,
+            self.gate,
+            rows,
+            weights.up.input_width,
+            weights.up.output_width,
+        )?;
+        let hidden = rows * self.width;
+        op.record_custom(
+            commands,
+            self.elementwise,
+            None,
+            &[
+                1,
+                words(self.normalized, rows * hc_width)?,
+                words(self.gate, rows * hc_width)?,
+                words(self.mixed, hidden)?,
+                as_u32(self.width, "Qwen4 HC width")?,
+                streams,
+                rows_u,
+            ],
+            [as_u32(hidden.div_ceil(64), "Qwen4 HC mix dispatch")?, 1, 1],
+        )?;
+        if let Some(inject) = &weights.inject {
+            rt.record_projection(
+                commands,
+                inject.bindings,
+                inject.spec,
+                self.normalized,
+                self.inject_out,
+                rows,
+                inject.input_width,
+                inject.output_width,
+            )?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -528,6 +987,133 @@ mod tests {
         packed
     }
 
+    /// The host reference for one layer mixer: the grouped RMS over the
+    /// streams, the low-rank gate, the mix and the injection weights.
+    fn cpu_layer_mix(
+        residual: &[f32],
+        gamma: &[f32],
+        down: &Weight<'_>,
+        up: &Weight<'_>,
+        inject: &Weight<'_>,
+        streams: usize,
+        width: usize,
+        rows: usize,
+    ) -> (Vec<f32>, Vec<f32>) {
+        let hc_width = streams * width;
+        let rank = down.n_out;
+        let pool = ComputePool::new(4);
+        let mut normalized = residual.to_vec();
+        for row in normalized.chunks_exact_mut(hc_width) {
+            for (stream, weights) in row.chunks_exact_mut(width).zip(gamma.chunks_exact(width)) {
+                rms_norm_inplace(stream, weights, EPS);
+            }
+        }
+        let mut prepared = PreparedRows::new(rows, hc_width);
+        prepared
+            .prepare(
+                &normalized,
+                rows,
+                hc_width,
+                down.needs_q8_0_activation(),
+                down.uses_q8_k(),
+            )
+            .unwrap();
+        let mut low = vec![0.0f32; rows * rank];
+        prepared.matmul(down, &normalized, &mut low, &pool).unwrap();
+        let mut mixed = vec![0.0f32; rows * width];
+        let mut weights = vec![0.0f32; rows * streams];
+        for row in 0..rows {
+            let mut lo = low[row * rank..(row + 1) * rank].to_vec();
+            for value in lo.iter_mut() {
+                *value /= streams as f32;
+            }
+            silu_inplace(&mut lo);
+            let gate = up.matmul(&lo);
+            for stream in 0..streams {
+                for column in 0..width {
+                    let sigmoid = 1.0 / (1.0 + (-gate[stream * width + column]).exp());
+                    mixed[row * width + column] +=
+                        normalized[(row * streams + stream) * width + column] * sigmoid;
+                }
+            }
+            for value in mixed[row * width..(row + 1) * width].iter_mut() {
+                *value /= streams as f32;
+            }
+            let extra = inject.matmul(&normalized[row * hc_width..(row + 1) * hc_width]);
+            for stream in 0..streams {
+                weights[row * streams + stream] = extra[stream] / streams as f32;
+            }
+        }
+        (mixed, weights)
+    }
+
+    /// The in-layer mixer has to agree with the host: the mixed rows, the
+    /// injection weights and the fold of the block output.
+    #[test]
+    #[ignore = "requires actual Vulkan hardware"]
+    fn qwen4_hc_layer_mix_and_combine_match_the_host() {
+        let context = context();
+        let (rows, streams, width, rank) = (3, 4, 64, 32);
+        let hw = streams * width;
+        let gamma: Vec<_> = (0..hw).map(|i| 0.7 + (i % 17) as f32 * 0.033).collect();
+        let d = q8_fixture(hw, rank, 0);
+        let u = q8_fixture(rank, hw, 1);
+        let inj = q8_fixture(hw, streams, 2);
+        let weight = |bytes, n_in, n_out| {
+            Weight::from_quantized(QuantizedTensor::from_bytes(
+                bytes,
+                GGMLType::Q8_0,
+                n_in,
+                n_out,
+            ))
+        };
+        let down = weight(&d, hw, rank);
+        let up = weight(&u, rank, hw);
+        let inject = weight(&inj, hw, streams);
+        let mixers = vec![MixerInput {
+            gamma: &gamma,
+            down: &down,
+            up: &up,
+            inject: Some(&inject),
+        }];
+        let mut runtime = HcLayerRuntime::new(context, rows, streams, width, EPS, &mixers).unwrap();
+        let embedding: Vec<f32> = (0..rows * width).map(|i| (0.31 * i as f32).sin()).collect();
+        runtime.init_res(rows, &embedding).unwrap();
+        let residual = runtime.read_res(rows).unwrap();
+        let mut expected_residual = residual.clone();
+        for row in 0..rows {
+            for stream in 0..streams {
+                let start = (row * streams + stream) * width;
+                expected_residual[start..start + width]
+                    .copy_from_slice(&embedding[row * width..(row + 1) * width]);
+            }
+        }
+        let (max, relative) = error(&expected_residual, &residual);
+        assert!(max < 1e-6 && relative < 1e-6, "seed: {max}, {relative}");
+
+        let (mixed_expected, weights) =
+            cpu_layer_mix(&residual, &gamma, &down, &up, &inject, streams, width, rows);
+        let mixed = runtime.mix(rows, 0).unwrap();
+        let (max, relative) = error(&mixed_expected, &mixed);
+        assert!(max < 1e-4 && relative < 1e-4, "mix: {max}, {relative}");
+
+        let block: Vec<f32> = (0..rows * width).map(|i| (0.17 * i as f32).cos()).collect();
+        runtime.combine(rows, &block).unwrap();
+        let after = runtime.read_res(rows).unwrap();
+        let mut expected_after = residual.clone();
+        for row in 0..rows {
+            for stream in 0..streams {
+                let scale = 2.0 / (1.0 + (-weights[row * streams + stream]).exp());
+                for column in 0..width {
+                    let index = (row * streams + stream) * width + column;
+                    expected_after[index] += block[row * width + column] * scale;
+                }
+            }
+        }
+        let (max, relative) = error(&expected_after, &after);
+        assert!(max < 1e-4 && relative < 1e-4, "combine: {max}, {relative}");
+    }
+
     #[test]
     #[ignore = "requires actual Vulkan hardware"]
     fn qwen4_final_hc_native_q8_multirow() {
@@ -582,8 +1168,12 @@ mod tests {
     #[ignore = "requires actual Vulkan hardware and local real GGUF tensors"]
     fn qwen4_final_hc_real_weights_one_resident_submission() {
         let context = context();
-        let path = std::env::var_os("RMI_QWEN4_HC_GGUF")
-            .expect("set RMI_QWEN4_HC_GGUF to one local GGUF (first shard)");
+        // The real weights live in a local GGUF, so the test skips itself
+        // when the path is not set instead of failing the whole suite.
+        let Some(path) = std::env::var_os("RMI_QWEN4_HC_GGUF") else {
+            eprintln!("skipped: set RMI_QWEN4_HC_GGUF to one local GGUF (first shard)");
+            return;
+        };
         let loader = GGUFLoader::from_file(path).unwrap();
         let (rows, streams, width, rank, vocab) = (1, 4, 2048, 256, 248320);
         let hw = streams * width;

@@ -122,6 +122,10 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
                 &mut scratch.vulkan_output,
                 &self.model.trunk().output_weight,
             );
+            if let Some(layers) = scratch.vulkan_layers.as_mut() {
+                // The draft reads the host residual; the device owns it.
+                layers.disable("MTP verification needs the host residual");
+            }
         }
         let mut draft = Qwen4DraftState::new(self.model.trunk(), self.capacity);
         let width = draft.pending.len();

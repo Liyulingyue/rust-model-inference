@@ -64,6 +64,9 @@ pub struct Qwen4Scratch {
     pub(crate) qsa: Vec<QsaCache>,
     #[cfg(feature = "vulkan")]
     pub(crate) vulkan_output: Option<crate::vulkan::qwen4::VulkanOutput>,
+    /// The in-layer hyper-connection adapter, when the opt-in asks for it.
+    #[cfg(feature = "vulkan")]
+    pub(crate) vulkan_layers: Option<crate::vulkan::qwen4::VulkanLayers>,
 }
 
 pub struct Qwen35Scratchpad {
@@ -197,6 +200,8 @@ impl Qwen35Scratchpad {
                 qsa: (0..n_layer).map(|_| QsaCache::default()).collect(),
                 #[cfg(feature = "vulkan")]
                 vulkan_output: None,
+                #[cfg(feature = "vulkan")]
+                vulkan_layers: None,
             }
         });
 

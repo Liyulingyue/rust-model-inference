@@ -355,6 +355,8 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
                     compute_policy,
                     &model.trunk().output_weight,
                 );
+                qwen4.vulkan_layers =
+                    crate::vulkan::qwen4::VulkanLayers::for_session(compute_policy);
             }
             scratch
         };
