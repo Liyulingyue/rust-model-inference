@@ -28,6 +28,49 @@ use std::sync::{Arc, Mutex};
 const LN_EPS: f32 = 1e-6;
 const RMS_EPS: f32 = 1e-6;
 
+/// Stable two-pass radix sort over BF16 logits. Sorting 151,936 f32 values
+/// per row with a comparison sort dominated the 64-step sampler; the logits
+/// are already BF16-rounded, so two 8-bit passes over a 16-bit key are exact
+/// for the values the sampler sees.
+fn sort_logits_descending(
+    scaled: &[f32],
+    indices: &mut [u32],
+    keys: &mut [u16],
+    scratch: &mut [u32],
+) {
+    debug_assert_eq!(scaled.len(), indices.len());
+    debug_assert_eq!(scaled.len(), keys.len());
+    debug_assert_eq!(scaled.len(), scratch.len());
+    for (index, value) in scaled.iter().enumerate() {
+        let bits = f32_to_bf16(*value);
+        let ordered = if bits & 0x8000 != 0 {
+            !bits
+        } else {
+            bits ^ 0x8000
+        };
+        keys[index] = !ordered;
+        indices[index] = index as u32;
+    }
+    for shift in [0u32, 8u32] {
+        let mut counts = [0usize; 256];
+        for &index in indices.iter() {
+            counts[((keys[index as usize] >> shift) & 0xff) as usize] += 1;
+        }
+        let mut offset = 0usize;
+        for count in &mut counts {
+            let next = offset + *count;
+            *count = offset;
+            offset = next;
+        }
+        for &index in indices.iter() {
+            let bucket = ((keys[index as usize] >> shift) & 0xff) as usize;
+            scratch[counts[bucket]] = index;
+            counts[bucket] += 1;
+        }
+        indices.copy_from_slice(scratch);
+    }
+}
+
 fn sinusoidal(t: f32, dim: usize) -> Vec<f32> {
     let half = dim / 2;
     let mut output = vec![0.0; dim];
@@ -179,6 +222,13 @@ impl<'a> FlungModel<'a> {
             } else {
                 None
             };
+            if let Some(expected) = &expected_gpu {
+                // Upload/transpose the 1.09 GB expected-state table during
+                // load, not on the first denoising step. Eight rows clear the
+                // GPU matmul's minimum-output gate.
+                let warm = vec![0.0f32; 128 * config.vocab_size];
+                expected.forward(&pool, &warm, 128)?;
+            }
             (Mutex::new(attention), expected_gpu)
         };
         Ok(Self {
@@ -749,8 +799,12 @@ impl<'a> FlungModel<'a> {
         if rows == 0 || logits.len() != rows * vocab {
             return Err("Invalid FLUNG logits shape for expected state".into());
         }
+        let profile = std::env::var_os("RMI_FLUNG_PROFILE").is_some();
+        let probability_started = std::time::Instant::now();
         let mut probabilities = vec![0.0f32; vocab * rows];
         let mut indices: Vec<u32> = (0..vocab as u32).collect();
+        let mut keys = vec![0u16; vocab];
+        let mut scratch = vec![0u32; vocab];
         for row in 0..rows {
             let source = &logits[row * vocab..(row + 1) * vocab];
             let mut scaled = source.to_vec();
@@ -759,12 +813,7 @@ impl<'a> FlungModel<'a> {
             }
             bf16_round_inplace(&mut scaled);
             if top_p < 1.0 {
-                indices.sort_unstable_by(|left, right| {
-                    scaled[*right as usize]
-                        .partial_cmp(&scaled[*left as usize])
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                        .then_with(|| left.cmp(right))
-                });
+                sort_logits_descending(&scaled, &mut indices, &mut keys, &mut scratch);
                 let maximum = scaled[indices[0] as usize];
                 let mut total = 0.0f64;
                 for &index in &indices {
@@ -800,6 +849,12 @@ impl<'a> FlungModel<'a> {
                     probabilities[index * rows + row] = bf16_to_f32(f32_to_bf16(probability));
                 }
             }
+        }
+        if profile {
+            eprintln!(
+                "[flung-profile] top_p probabilities rows={rows} elapsed={:.3}s",
+                probability_started.elapsed().as_secs_f64()
+            );
         }
         #[cfg(feature = "vulkan")]
         if let Some(expected) = &self.expected_gpu {
@@ -952,5 +1007,20 @@ mod tests {
         assert!((values[0] - 0.5f32.cos()).abs() < 1e-6);
         assert!((values[2] - 0.5f32.sin()).abs() < 1e-6);
         assert!(values[0] > values[2]);
+    }
+}
+
+#[cfg(test)]
+mod radix_tests {
+    use super::sort_logits_descending;
+
+    #[test]
+    fn radix_sort_matches_comparison_order_with_ties() {
+        let values = [1.0f32, 2.0, 2.0, -1.0, 0.0];
+        let mut indices: Vec<u32> = (0..values.len() as u32).collect();
+        let mut keys = vec![0u16; values.len()];
+        let mut scratch = vec![0u32; values.len()];
+        sort_logits_descending(&values, &mut indices, &mut keys, &mut scratch);
+        assert_eq!(indices, [1, 2, 0, 4, 3]);
     }
 }

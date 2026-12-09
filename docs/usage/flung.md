@@ -92,8 +92,9 @@ returns a 400 instead of pretending to stream sub-block tokens.
 `--compute cpu` is the default. On an 8 GB card use the **Q4_0 GGUF** for
 Vulkan: its 4.8 GB of weights plus the normalized embedding table and attention
 arena fit in VRAM, and the per-weight runtime stays resident across forwards.
-Q4_0 strict Vulkan ran 2-step/32 in 8.96 s, 4-step/32 in 11.43 s and
-64-step/128 in 265.2 s, with the same token IDs as BF16.
+Q4_0 strict Vulkan ran 2-step/32 in about 7.1 s, 4-step/32 in 11–18 s and
+64-step/128 in 213.8 s, with the same token IDs as BF16. The first expected-state
+matmul is warmed at load and the host top-p sort uses a BF16 radix sort.
 
 BF16 strict Vulkan also works and matches CPU, but 18 GB of weights cannot stay
 resident on 8 GB; the per-forward upload path takes about 535 s, so it is only a

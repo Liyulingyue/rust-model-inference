@@ -185,7 +185,9 @@ impl<'a> FlungModel<'a> {
         let grid = time_grid(steps);
         let mut previous_ids: Option<Vec<u32>> = None;
         let mut unchanged = 0usize;
+        let profile = std::env::var_os("RMI_FLUNG_PROFILE").is_some();
         for step in 0..steps {
+            let forward_started = std::time::Instant::now();
             let mut t = grid[step];
             let t_next = grid[step + 1];
             if t > EPS_MIN {
@@ -206,6 +208,12 @@ impl<'a> FlungModel<'a> {
                 .logits
                 .as_ref()
                 .ok_or("FLUNG denoiser did not return logits")?;
+            if profile {
+                eprintln!(
+                    "[flung-profile] step={step} forward={:.3}s",
+                    forward_started.elapsed().as_secs_f64()
+                );
+            }
             let ids = argmax_rows(logits, self.config().vocab_size, rows)?;
             if let Some(previous) = &previous_ids {
                 unchanged = if ids == *previous { unchanged + 1 } else { 0 };
@@ -214,7 +222,14 @@ impl<'a> FlungModel<'a> {
                 return Ok((ids, steps));
             }
             previous_ids = Some(ids.clone());
+            let expected_started = std::time::Instant::now();
             let x0 = self.expected_state(logits, rows, temperature, top_p)?;
+            if profile {
+                eprintln!(
+                    "[flung-profile] step={step} expected_state={:.3}s",
+                    expected_started.elapsed().as_secs_f64()
+                );
+            }
             hint = x0.clone();
             if t_next > EPS_MIN {
                 let noise = random_normal(rows * width, rng);
