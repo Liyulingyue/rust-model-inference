@@ -1672,8 +1672,8 @@ impl TextRuntime for HybridTextRuntime {
         // The same round may reject a draft, and the rollback replays the
         // recurrent state from the layers' projections, so the arena has to
         // hold those as well.
-        let mut session = crate::models::qwen35::trunk::HybridSession::
-            new_with_compute_and_row_logits(
+        let mut session =
+            crate::models::qwen35::trunk::HybridSession::new_with_compute_and_row_logits(
                 &mut *model,
                 capacity,
                 self.prefill_batch_size,

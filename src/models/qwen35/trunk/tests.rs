@@ -677,6 +677,7 @@ fn qwen35_dspark_speculative_decoding_matches_greedy() {
     dspark_greedy_parity(ComputePolicy::Cpu);
 }
 
+#[cfg(feature = "vulkan")]
 #[test]
 #[ignore = "requires RMI_QWEN35_MODEL and RMI_DFLASH_SIDECAR"]
 fn qwen35_dspark_speculative_decoding_matches_greedy_on_the_device() {
@@ -752,14 +753,13 @@ fn dspark_greedy_parity(policy: ComputePolicy) {
     // The reference: the target on its own.
     let mut greedy: Vec<u32> = Vec::with_capacity(steps);
     {
-        let mut session = Qwen35Session::new_with_compute(
-            &mut model,
-            n_ctx,
-            batch,
-            pool.clone(),
-            policy,
-        )
-        .unwrap();
+        let mut session =
+            Qwen35Session::new_with_compute(&mut model, n_ctx, batch, pool.clone(), policy)
+                .unwrap();
+        // The backend the session actually picked has to be the one the
+        // caller asked for: a device that silently fell back to the CPU
+        // would make the device case pass without testing the device.
+        #[cfg(feature = "vulkan")]
         assert_eq!(
             session.gpu_enabled_for_test(),
             policy != ComputePolicy::Cpu,
@@ -797,6 +797,7 @@ fn dspark_greedy_parity(policy: ComputePolicy) {
             true,
         )
         .unwrap();
+        #[cfg(feature = "vulkan")]
         assert_eq!(
             session.gpu_enabled_for_test(),
             policy != ComputePolicy::Cpu,

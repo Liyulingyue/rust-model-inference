@@ -1067,7 +1067,13 @@ impl Qwen35VulkanSession {
             .map_or(config.n_ff, |weight| weight.n_out);
         let row_logits = row_logits.max(if config.n_nextn > 0 { max_rows } else { 0 });
         let layout = Qwen35ArenaLayout::new_rows_with_streams(
-            &config, capacity, max_rows, streams, head_ffn, row_logits, recurrent_capture,
+            &config,
+            capacity,
+            max_rows,
+            streams,
+            head_ffn,
+            row_logits,
+            recurrent_capture,
         )?;
         let descriptor_capacity = model.layers.iter().try_fold(3usize, |count, layer| {
             let experts = layer
