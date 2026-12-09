@@ -53,3 +53,15 @@ cargo run --release --bin rust-model-inference -- \
 
 - [QWEN3_ASR](../develop/QWEN3_ASR.md) — audio encoder 实现与 conv2d 布局发现
 - [SUPPORTED_MODELS](../develop/SUPPORTED_MODELS.md) — 各 ASR 型号的状态矩阵
+
+## 6. Search-ASR（qwen3vlmoe）
+
+同一条 `--audio` 入口也支持 `qwen3vlmoe` + audio-only `qwen3a` 的
+[Search-ASR](search-asr.md)。它使用 Qwen3-Omni 的 ChatML 提示词（音频在前、
+自然语言指令在后），`--prompt` 在该协议下表示**用户指令**而不是 system prompt。
+搜索工具循环未实现；详见 [Search-ASR 用法](search-asr.md)。
+
+> 2026-12-10 起，qwen3a 的 mel 前端改为 Transformers Whisper 的 trimmed 版本
+> （丢最后一帧、`1e-10` floor），并修正了尾部不足 1 秒 chunk 的多余 token。
+> 这会影响 Qwen3-ASR-0.6B 的 token 数与数值；转写文本应保持不变，但不再与
+> 旧版本的逐 token 结果承诺一致。

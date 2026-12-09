@@ -20,6 +20,7 @@ converter/
 ├── neohorse/     ← NeoHorse 转换器和测试
 ├── ovisocr3/     ← OvisOCR3 Qwen3.5 主模型/mmproj 转换器和测试
 ├── qwen_drive/    ← Qwen-Drive 转换器、测试和 source-tensors.json
+├── search_asr/    ← Search-ASR `qwen3vlmoe` 主模型与 `qwen3a` 音频 mmproj 转换器和测试
 ├── sensenova_u1/  ← SenseNova-U1.6-8B-MoT BF16 safetensors → F16 GGUF 转换器和测试
 ├── vibevoice/     ← 原版与扩展精度转换器
 ├── yue2/         ← YuE2 主模型与 decoder-only VAE 转换器
@@ -46,6 +47,7 @@ converter/
 | `neohorse/convert_neohorse.py` | 使用固定 llama.cpp 版本导出 |
 | `ovisocr3/convert_ovisocr3.py` | 校验 ModelScope OvisOCR3 的 473 个 BF16 张量，并用固定 llama.cpp `b96806d96061049a5b574269b049bf6241d63d46` 导出 `qwen35` 主模型和 `qwen3vl` mmproj |
 | `qwen_drive/convert_qwen_drive.py` | `inspect`、`export`、`verify` |
+| `search_asr/convert_search_asr.py` | [Search-ASR](search_asr/README.md)：流式导出 `qwen3vlmoe` 文本 thinker 与 audio-only `qwen3a` mmproj；支持 `bf16/f16/q8_0` 和 `--only main/mmproj` |
 | `sensenova_u1/convert_sensenova_u1.py` | [SenseNova-U1.6-8B-MoT](sensenova_u1/README.md)：原始 BF16 分片 safetensors → 单文件 GGUF，`--quant f16/f32`（默认 `f16`，589 个线性槽位 BF16→F16 lossless；`f32` 全 F32 走参考算术快路径）；527 个 F32 槽位（norm/视觉塔/embedder/ConvDecoder/embed_tokens）精确升 F32；校验 1116 张量契约、`source_config_sha256`、分片 payload 连续性与 F16 值域，支持与已发布 GGUF 对拍 |
 | `vibevoice/convert_vibevoice_asr_original.py` | 原版导出 |
 | `vibevoice/convert_vibevoice_asr.py` | 扩展精度导出 |

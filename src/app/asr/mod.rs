@@ -150,8 +150,11 @@ fn run_qwen3_asr_cli(
         available,
     )));
     let decoder = Arc::new(Qwen3Model::from_source(llm_source, tokenizer, pool)?);
-    if decoder.config().architecture != "qwen3vl" && decoder.config().architecture != "qwen3" {
-        return Err("--audio requires a qwen3vl or qwen3 decoder".into());
+    if !matches!(
+        decoder.config().architecture.as_str(),
+        "qwen3vl" | "qwen3vlmoe" | "qwen3"
+    ) {
+        return Err("--audio requires a qwen3vl, qwen3vlmoe, or qwen3 decoder".into());
     }
     let load_decoder_done = started.elapsed();
     let audio_source: Arc<dyn TensorSource> = match options.mmproj.as_deref() {

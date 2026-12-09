@@ -112,6 +112,7 @@
 | BitNet-Embedding | 0.6B | Embedding |  | https://huggingface.co/microsoft/bitnet-embedding-0.6b | `models/bitnet-embedding-0.6b-GGUF/bitnet-embeddings-0.6b-bf16-i2_s.gguf`（下载自 mistralai ModelScope 同步） | √ |
 | BitNet-Embedding | 270M | Embedding |  | https://huggingface.co/microsoft/bitnet-embedding-270m | `models/bitnet-embedding-270m-GGUF/bitnet-embeddings-270m-bf16-i2_s.gguf` | √ |
 | Qwen3-ASR | 0.6B | ASR | llama.cpp | https://www.modelscope.cn/models/Qwen/Qwen3-ASR-0.6B | https://www.modelscope.cn/models/ggml-org/Qwen3-ASR-0.6B-GGUF | √；[用法](usage/qwen3-asr.md) |
+| Search-ASR | 30B-A3B | ASR（纯转写；搜索工具循环未实现） | 官方 Qwen3-Omni Transformers | https://www.modelscope.cn/models/FunAudioLLM/Search-ASR | `tools/converter/search_asr`（`qwen3vlmoe` 主模型 + `qwen3a` 音频 mmproj，BF16/F16/Q8_0；音频塔仅 BF16 实测） | `Experimental`：音频塔真实权重容差对齐；完整 63 GB 主模型转换与 30B 端到端生成未跑。搜索工具循环不在本仓库范围内。[用法](usage/search-asr.md) |
 | Qwen3-Omni-MoE | 30B-A3B | 多模态 |  | https://www.modelscope.cn/models/Qwen/Qwen3-Omni-30B-A3B-Instruct | https://www.modelscope.cn/models/ggml-org/Qwen3-Omni-30B-A3B-Instruct-GGUF | 待核验。权重来源已定位，尚未下载验证。 |
 | Qwen3-TTS | 12Hz-1.7B-Base | TTS | llama.cpp @ `201e50c` | https://www.modelscope.cn/models/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice | https://www.modelscope.cn/models/ggml-org/Qwen3-TTS-12Hz-1.7B-Base-GGUF | √ |
 | Qwen3-VL                      | 4B           | 文本、图像        | llama.cpp | -                                                          | https://www.modelscope.cn/models/Qwen/Qwen3-VL-4B-Instruct-GGUF | √ |
