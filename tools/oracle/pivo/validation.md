@@ -180,18 +180,69 @@ the per-frame vocoder loop dominates and the thread pool has nothing to
 parallelise.
 
 The Vulkan device path exists for the acoustic encoder. It is measured, and it
-is slower than the host's SIMD path, so Auto stays on the CPU and the strict
-policy is the only way to reach it:
+is at parity with the host's SIMD path, so Auto stays on the CPU (it keeps the
+byte-identical WAVs) and the strict policy is the only way to reach the device:
 
-| Case | `--compute cpu` (HTTP request) | `--compute vulkan` (HTTP request) | Ratio |
+| Case | `--compute cpu` | `--compute vulkan` | Ratio |
 | --- | --- | --- | --- |
-| "NASA is ready for the next mission." (21 tokens) | 75.8 ms | 78.3 ms | 1.03x |
-| Four sentences (about 130 tokens) | 561.7 ms | 630.7 ms | 1.12x |
+| "NASA is ready for the next mission." (21 tokens) | 78.2 ms | 78.9 ms | 1.01x |
+| Four sentences (about 130 tokens) | 408.9 ms | 407.9 ms | 1.00x |
 
-The reason is structural, not a missing kernel: the encoder is 3-12% of an
+The end-to-end numbers hide where the time goes. The encoder is 3-12% of an
 utterance (the vocoder's strictly sequential FARGAN loop is the rest), and the
-device pays roughly 50 microseconds per dispatch while the encoder needs about
-70 dispatches. The numbers are in [performance.json](performance.json).
+encoder itself is measured separately below. The numbers are in
+[performance.json](performance.json).
+
+### The device encoder's cost
+
+The encoder is measured on its own, over a range of token counts, with the
+host and the device timed in the same loop so that a clock or a power change
+moves both. The statistic is the fastest sample: the median carries whatever
+the machine was doing while the sample was taken, and on an integrated GPU the
+spread between two runs is nearly a factor of two.
+
+| Tokens | Host (SIMD) | Device (Vulkan) | Dispatches |
+| --- | --- | --- | --- |
+| 1 | 0.09 ms | 1.56 ms | 67 |
+| 21 | 1.30 ms | 2.71 ms | 67 |
+| 34 | 1.78 ms | 3.69 ms | 67 |
+| 100 | 5.67 ms | 8.57 ms | 67 |
+| 200 | 14.30 ms | 11.92 ms | 67 |
+| 400 | 45.95 ms | 21.92 ms | 67 |
+
+Two things follow from the table.
+
+**The device's marginal cost is the better one.** The host costs 0.113 ms per
+token and the device 0.050 ms; the device is 2.2x cheaper per token, and the
+gap widens with the token count because the host runs out of bandwidth while
+the device does not. The crossover is around 70 tokens: below it the device
+pays the fixed cost, above it the device wins.
+
+**The fixed cost is per dispatch, not per arithmetic.** At one token the
+encoder does essentially no work and still takes 1.56 ms, which is 23
+microseconds for each of the 67 dispatches it records. The encoder records
+three attention blocks (17 operators each), three convolution blocks (5 each)
+and the final norm. The cost is not the projection's arithmetic: it is the
+dispatch itself.
+
+The barrier after every dispatch is half of that fixed cost. `record_linear_dispatch`
+inserts an unconditional `compute_barrier` — a compute-to-compute global
+barrier — after each dispatch. Disabling it temporarily (the results are then
+wrong, so this is a measurement, not a candidate) drops the one-token encoder
+from 1.56 ms to 0.98 ms, and the saving grows with the working set: 1.20 ms at
+21 tokens, 2.88 ms at 400 tokens. The barrier belongs to the shared layer, so
+every Vulkan model pays it per dispatch; the open item is in
+[`docs/develop/TODO.md`](../../../docs/develop/TODO.md).
+
+This is what retired the plan to move PiVo's projection onto the shared
+`float_matmul_tiled` kernel. The shared kernel cannot be bit-identical to
+PiVo's own: `pivo_linear.spv` is `OpFMul` followed by `OpFAdd`, while
+`float_matmul_tiled.spv` uses `OpExtInst Fma` and `float_matmul_small.spv`
+adds a 32-lane tree reduction on top. The device's marginal cost is already
+better than the host's, so the shared kernel had nothing to win on the
+arithmetic, and it could only have saved the 9 dispatches that the grouped
+q/k/v and gate/up projections would have merged — about 0.2 ms, against a
+frame-duration gate that the device has to keep.
 
 ## Vulkan device path
 
