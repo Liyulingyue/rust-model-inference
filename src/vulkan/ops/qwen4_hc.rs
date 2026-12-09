@@ -472,6 +472,100 @@ impl HcLayerRuntime {
         self.mixers.len()
     }
 
+    /// Time the stages of one mix on their own: the residual normalisation,
+    /// the low-rank projection, the gate projection and the injection
+    /// projection.
+    ///
+    /// A single row cannot fill the device, so the stage that reads the
+    /// weights with the fewest workgroups is the one that decides whether
+    /// the layer mixer belongs on the device at all.
+    #[cfg(test)]
+    pub(crate) fn probe_stages(&mut self, rows: usize, mixer: usize) -> Vec<(&'static str, f64)> {
+        let rt = &self.runtime;
+        let op = &rt.ops;
+        let weights = &self.mixers[mixer];
+        let hc_width = self.streams * self.width;
+        let rounds = 50;
+        let mut out = Vec::new();
+
+        let time = |label: &'static str, record: &mut dyn FnMut(&super::TokenCommands<'_>)| {
+            let start = std::time::Instant::now();
+            for _ in 0..rounds {
+                let commands = super::TokenCommands::begin(op.context).unwrap();
+                record(&commands);
+                commands.submit_and_wait().unwrap();
+            }
+            (label, start.elapsed().as_secs_f64() / rounds as f64)
+        };
+
+        // The grouped normalisation, one dispatch per stream.
+        out.push(time("norm", &mut |commands| {
+            for (stream, &bindings) in weights.norm.iter().enumerate() {
+                let off = f32_bytes(stream * self.width).unwrap();
+                let suffix = |region: ArenaRegion| ArenaRegion {
+                    offset: region.offset + off,
+                    size: region.size - off,
+                };
+                op.record_rms_norm_rows(
+                    commands,
+                    bindings,
+                    suffix(rt.layout.input),
+                    suffix(self.normalized),
+                    self.width,
+                    self.eps,
+                    rows,
+                    hc_width,
+                    hc_width,
+                )
+                .unwrap();
+            }
+        }));
+        // The low-rank projection: [streams * width] -> [rank].
+        out.push(time("down", &mut |commands| {
+            rt.record_projection(
+                commands,
+                weights.down.bindings,
+                weights.down.spec,
+                self.normalized,
+                self.low,
+                rows,
+                weights.down.input_width,
+                weights.down.output_width,
+            )
+            .unwrap();
+        }));
+        // The gate projection: [rank] -> [streams * width].
+        out.push(time("up", &mut |commands| {
+            rt.record_projection(
+                commands,
+                weights.up.bindings,
+                weights.up.spec,
+                self.low,
+                self.gate,
+                rows,
+                weights.up.input_width,
+                weights.up.output_width,
+            )
+            .unwrap();
+        }));
+        // The injection projection: [streams * width] -> [streams].
+        out.push(time("inject", &mut |commands| {
+            let inject = weights.inject.as_ref().unwrap();
+            rt.record_projection(
+                commands,
+                inject.bindings,
+                inject.spec,
+                self.normalized,
+                self.inject_out,
+                rows,
+                inject.input_width,
+                inject.output_width,
+            )
+            .unwrap();
+        }));
+        out
+    }
+
     /// Seed the residual with the token embedding, replicated per stream.
     ///
     /// The arena is mapped, so this is a host write into device memory: the
@@ -1112,6 +1206,91 @@ mod tests {
         }
         let (max, relative) = error(&expected_after, &after);
         assert!(max < 1e-4 && relative < 1e-4, "combine: {max}, {relative}");
+    }
+
+    #[test]
+    #[ignore = "requires actual Vulkan hardware"]
+    fn qwen4_hc_layer_submit_cost_breakdown() {
+        // What a submission costs on this device: an empty command buffer is
+        // the fixed price of the fence wait, and a recorded mix is the work
+        // the GPU does. The difference is what a better kernel could win.
+        let context = context();
+        let (rows, streams, width, rank) = (1, 4, 2048, 256);
+        let hw = streams * width;
+        let d = q8_fixture(hw, rank, 0);
+        let u = q8_fixture(rank, hw, 1);
+        let inj = q8_fixture(hw, streams, 2);
+        let weight = |bytes, n_in, n_out| {
+            Weight::from_quantized(QuantizedTensor::from_bytes(
+                bytes,
+                GGMLType::Q8_0,
+                n_in,
+                n_out,
+            ))
+        };
+        let down = weight(&d, hw, rank);
+        let up = weight(&u, rank, hw);
+        let inject = weight(&inj, hw, streams);
+        let gamma: Vec<_> = (0..hw).map(|i| 0.7 + (i % 17) as f32 * 0.033).collect();
+        let mixers = vec![MixerInput {
+            gamma: &gamma,
+            down: &down,
+            up: &up,
+            inject: Some(&inject),
+        }];
+        let mut runtime = HcLayerRuntime::new(context, rows, streams, width, EPS, &mixers).unwrap();
+        let embedding: Vec<f32> = (0..rows * width).map(|i| (0.31 * i as f32).sin()).collect();
+        runtime.init_res(rows, &embedding).unwrap();
+
+        let rounds = 200;
+        let start = std::time::Instant::now();
+        for _ in 0..rounds {
+            let commands = super::super::TokenCommands::begin(context).unwrap();
+            commands.submit_and_wait().unwrap();
+        }
+        let empty = start.elapsed().as_secs_f64() / rounds as f64;
+        let start = std::time::Instant::now();
+        for _ in 0..rounds {
+            runtime.mix(rows, 0).unwrap();
+        }
+        let mix = start.elapsed().as_secs_f64() / rounds as f64;
+        let bytes = (hw * rank + rank * hw) as f64;
+        eprintln!(
+            "qwen4 hc submit: empty={:.6} ms, mix={:.6} ms, work={:.6} ms, \
+             effective={:.1} GB/s",
+            empty * 1e3,
+            mix * 1e3,
+            (mix - empty) * 1e3,
+            bytes / (mix - empty).max(1e-9) / 1e9,
+        );
+        assert!(mix > empty);
+
+        // The same mixer over more rows: if the device is under-occupied at
+        // one row, the cost per row has to fall as the rows grow.
+        for batch in [1usize, 4, 16, 64] {
+            let mut batched =
+                HcLayerRuntime::new(context, batch, streams, width, EPS, &mixers).unwrap();
+            let embedding: Vec<f32> = (0..batch * width)
+                .map(|i| (0.31 * i as f32).sin())
+                .collect();
+            batched.init_res(batch, &embedding).unwrap();
+            let start = std::time::Instant::now();
+            for _ in 0..rounds {
+                batched.mix(batch, 0).unwrap();
+            }
+            let total = start.elapsed().as_secs_f64() / rounds as f64;
+            eprintln!(
+                "qwen4 hc mix rows={batch}: {:.6} ms, {:.6} ms/row, {:.1} GB/s",
+                total * 1e3,
+                total * 1e3 / batch as f64,
+                bytes * batch as f64 / (total - empty).max(1e-9) / 1e9,
+            );
+        }
+
+        // Where the time goes inside one mix.
+        for (label, seconds) in runtime.probe_stages(rows, 0) {
+            eprintln!("qwen4 hc stage {label}: {:.6} ms", seconds * 1e3);
+        }
     }
 
     #[test]

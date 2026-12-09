@@ -212,6 +212,13 @@ Oracle 32+32 image ubatch 下存在两行 PLE hash 差异；单一 64 行 image 
   量化边界的敏感度，不是设备路径的缺陷。
 - 设备端 mix+combine 与 host 参考在合成夹具下 1e-4 内一致；final mixer 走设备时全词表
   logits 逐位相同（max_abs = 0）。
+- 提交成本拆解（合成夹具，1 行）：空 command buffer 的提交加 fence 等待 0.052 ms，一次 mix
+  0.687 ms，其中 GPU 执行 0.634 ms。fence 不是瓶颈。同一个 mixer 在 1 / 4 / 16 / 64 行下的
+  有效带宽是 7.1 / 13.2 / 31.7 / 100.1 GB/s：decode 只有一行，设备只跑到峰值的 7%。
+  一次 mix 内部：4 个归一化 0.185 ms、低秩投影 0.375 ms、门控投影 0.268 ms、注入投影 0.222 ms；
+  注入投影 `[8192 → 4]` 只有 1 个 workgroup。一次 mix 共 12 个 dispatch。
+- 混合调度（prefill 上设备、decode 留 host）会让生成文本发散：设备与 host 的 HC 数值不等价，
+  约 1 ulp 的差异足以让 MoE 的 top-k 边界换专家。所以 `RMI_QWEN4_VULKAN_HC_LAYERS=1` 是全栈开关。
 
 ## 未验证
 
