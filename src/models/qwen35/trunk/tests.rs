@@ -674,7 +674,7 @@ fn qwen35_mtp_speculative_decoding_matches_greedy() {
 #[test]
 #[ignore = "requires RMI_QWEN35_MODEL and RMI_DFLASH_SIDECAR"]
 fn qwen35_dspark_speculative_decoding_matches_greedy() {
-    dspark_greedy_parity(ComputePolicy::Cpu);
+    dspark_greedy_parity(ComputePolicy::Cpu, DsparkCase::OneChunk);
 }
 
 #[cfg(feature = "vulkan")]
@@ -691,14 +691,44 @@ fn qwen35_dspark_speculative_decoding_matches_greedy_on_the_device() {
         crate::ops::get_vulkan_context().is_some(),
         "the DSpark device path needs a Vulkan device"
     );
-    dspark_greedy_parity(ComputePolicy::Auto);
+    dspark_greedy_parity(ComputePolicy::Auto, DsparkCase::OneChunk);
+}
+
+#[test]
+#[ignore = "requires RMI_QWEN35_MODEL and RMI_DFLASH_SIDECAR"]
+fn qwen35_dspark_speculative_decoding_matches_greedy_with_a_chunked_prefill() {
+    dspark_greedy_parity(ComputePolicy::Cpu, DsparkCase::ChunkedPrefill);
+}
+
+#[cfg(feature = "vulkan")]
+#[test]
+#[ignore = "requires RMI_QWEN35_MODEL and RMI_DFLASH_SIDECAR"]
+fn qwen35_dspark_speculative_decoding_matches_greedy_on_the_device_with_a_chunked_prefill() {
+    crate::ops::enable_gpu();
+    assert!(
+        crate::ops::get_vulkan_context().is_some(),
+        "the DSpark device path needs a Vulkan device"
+    );
+    dspark_greedy_parity(ComputePolicy::Auto, DsparkCase::ChunkedPrefill);
+}
+
+/// The shape of a DSpark run.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq)]
+enum DsparkCase {
+    /// The prompt fits in one prefill chunk.
+    OneChunk,
+    /// The prompt is longer than the prefill chunk: the prefill runs in
+    /// several chunks, and the per-layer capture is placed per chunk -- the
+    /// sidecar reads each chunk's rows as they come.
+    ChunkedPrefill,
 }
 
 /// The DSpark round against the target's own greedy output.
 ///
 /// `policy` picks the backend the target runs on.
 #[cfg(test)]
-fn dspark_greedy_parity(policy: ComputePolicy) {
+fn dspark_greedy_parity(policy: ComputePolicy, case: DsparkCase) {
     // Speculative decoding has to produce exactly the tokens the target
     // would have produced on its own -- that is the whole point of the
     // verify/accept loop. The number that says whether the DSpark sidecar
@@ -729,10 +759,14 @@ fn dspark_greedy_parity(policy: ComputePolicy) {
         source.metadata(key).cloned()
     })
     .unwrap();
-    let tokens = tokenizer.encode(
-        "The capital of France is",
-        crate::core::tokenizer::EncodeOptions::default(),
-    );
+    let (prompt, chunked_batch) = match case {
+        DsparkCase::OneChunk => ("The capital of France is", None),
+        DsparkCase::ChunkedPrefill => (
+            "The capital of France is a city that many travellers like to visit",
+            Some(drafts_per_step + 1),
+        ),
+    };
+    let tokens = tokenizer.encode(prompt, crate::core::tokenizer::EncodeOptions::default());
     assert!(
         !tokens.is_empty(),
         "the prompt must tokenize to at least one token"
@@ -748,7 +782,13 @@ fn dspark_greedy_parity(policy: ComputePolicy) {
     let positions: Vec<[usize; 4]> = (0..tokens.len()).map(|index| [index; 4]).collect();
     // The scratchpad is sized for the larger of the prompt chunk and the
     // verification batch (the anchor plus the draft).
-    let batch = tokens.len().max(drafts_per_step + 1);
+    let batch = chunked_batch.unwrap_or_else(|| tokens.len().max(drafts_per_step + 1));
+    if let Some(chunked) = chunked_batch {
+        assert!(
+            tokens.len() > chunked,
+            "the chunked-prefill case needs a prompt longer than its chunk"
+        );
+    }
 
     // The reference: the target on its own.
     let mut greedy: Vec<u32> = Vec::with_capacity(steps);
