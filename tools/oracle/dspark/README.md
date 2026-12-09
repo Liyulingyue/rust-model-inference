@@ -87,11 +87,18 @@ Verified on the same weights (NVIDIA GB10, `--compute vulkan`):
   the CPU path logs for the same prompt.
 
 **Run note (not a result)**: on this 2B model the device round is
-*slower* than the CPU one — 11 tokens in 1.37 s against 0.89 s, 8.2 t/s
-against 12.9 t/s. The model is small enough that the device's per-forward
-overhead dominates, and the per-layer capture submits and waits in the
-middle of the chunk. The device path is there for the models where the
-verification batch is worth a device; it is not a speedup by itself.
+*slower* than the CPU one — same host, prompt `The capital of France is`,
+24-token budget, 8 rounds: decode 1.01–1.05 s / 7.6–7.9 t/s against
+0.64–0.70 s / 11.4–12.4 t/s. That is the device's own per-row cost on a
+small model, not the capture's: the **plain** text path on the same
+prompt and weights shows the same ratio (device 23.6–24.5 t/s against
+CPU 34.9–38.7 t/s, i.e. 0.61× where the DSpark round is 0.63×). The
+capture itself costs five submission-and-readback boundaries per chunk
+(the sidecar names `dflash.target_layers = [1, 6, 11, 16, 21]`), and
+that does not show up beyond that ratio. The device path is there for
+the models where the verification batch is worth a device; it is not a
+speedup by itself, and on a 2B model `--compute cpu` is the faster
+choice.
 
 ## The n-gram follow-up (`ngram-simple`, no sidecar)
 

@@ -30,9 +30,13 @@ Nari Labs 的 Qwen3.8-27B GGUF 复用此架构，线性层和词表使用 NariQ 
   `cli_and_http_agree_on_dspark_speculative_decode` 断言）。实现与验证记录见
   [SPECULATIVE_DECODING.md](../develop/SPECULATIVE_DECODING.md) 与
   [tools/oracle/dspark/README.md](../../tools/oracle/dspark/README.md)。
-  运行注意：2B 这个尺寸上设备轮**比 CPU 慢**（11 token 1.37 s vs 0.89 s；模型太小，
-  设备每次前向的开销占优，且每层捕获会在 chunk 中途提交并等待）——设备路径不是
-  自动的加速。
+  运行注意：2B 这个尺寸上设备轮**比 CPU 慢**（同机实测，`The capital of France is`
+  prompt、24 token 预算、8 轮：设备 decode 1.01～1.05 s / 7.6～7.9 t/s，CPU
+  0.64～0.70 s / 11.4～12.4 t/s）。这是设备在这个尺寸上的固有单行开销，不是捕获的
+  代价 —— 同一条 prompt 的**普通**路径也是同一个比值（设备 23.6～24.5 t/s vs CPU
+  34.9～38.7 t/s，即 0.61× vs DSpark 的 0.63×）。仓库文档里 27B 档也是「单行 decode
+  设备反而慢、批量才快」。**小模型上跑 DSpark 建议 `--compute cpu`**，等验证批的
+  规模盖过设备的每行开销再说。
 - n-gram 投机解码（无需任何第二份权重）：CLI `--ngram-draft N`（每轮草稿长，
   上游 `size_m`）/ `--ngram-lookup N`（查找 n-gram 长 `size_n`，缺省 12，需
   满足 draft ≥ lookup——上游在该区间永不起草）与 HTTP `--serve
