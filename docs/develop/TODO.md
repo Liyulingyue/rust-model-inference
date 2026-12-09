@@ -4388,7 +4388,7 @@ greedy byte 级一致——同一契约两侧成立，fresh 跨引擎对拍被 c
   的 hidden 捕获 + `HybridSession` 的验证/回滚。CLI `--dspark-model` 与 HTTP
   `--serve --dspark-model` 都走 `RuntimeOptions::with_dspark_model`：
   `build_text_runtime` 对非 `qwen35` target 显式报错（flag 不静默丢弃），
-  设备路径显式报错，temp>0 / 带图请求在请求时显式报错。
+  temp>0 / 带图请求在请求时显式报错。
 - **n-gram（本次）**：`src/core/ngram.rs` 是上游
   `common_ngram_simple_draft` 的逐行移植（含其全部边界：位置 0 是 not-found
   哨兵、倒序搜索跳过当前出现、`copy_max < size_n` 不起草、
@@ -4403,8 +4403,13 @@ greedy byte 级一致——同一契约两侧成立，fresh 跨引擎对拍被 c
   draft 轴（27B 有 MTP、2B 有 DSpark、qwen35 全系有 n-gram）；standalone 是
   谱系最弱形态（无 target 内部状态 + draft 自身 autoregressive），且缺跨 arch
   的 KV 回滚基建。
-- **设备路径的 DSpark 仍不可用**：Vulkan forward 无 per-layer 捕获
-  （`dspark_gpu_guard` 显式拒绝），是 TODO-072 之外的下一个设备侧活。
+- **设备路径的 DSpark 已实现**（2026-12-09，TODO-072 之后的设备侧活已做完）：
+  Vulkan forward 有了 per-layer 捕获（`capture_after` + 捕获缓冲），sidecar 的
+  编码器在设备上读到与 CPU 路径同一批数值；验证批的逐行 logits 与循环层投影捕获
+  改成按需分配——原先只在模型自带草稿头时分配，无草稿头的目标（DSpark 的 target
+  就是）会把投影写进 size=0 的区域，越界写把残差流打成 NaN。实测见
+  [tools/oracle/dspark/README.md](../../tools/oracle/dspark/README.md) 与
+  [usage/qwen35.md](../usage/qwen35.md)。**未做**：n-gram 轮仍是 CPU-only。
 
 **关联**：[SPECULATIVE_DECODING.md](SPECULATIVE_DECODING.md)、
 [tools/oracle/dspark/README.md](../../tools/oracle/dspark/README.md)、
