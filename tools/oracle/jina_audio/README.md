@@ -9,6 +9,18 @@ cmake -S "$LLAMA_DIR" -B "$LLAMA_DIR/build-rmi-jina-audio" -DGGML_ACCELERATE=OFF
 cmake --build "$LLAMA_DIR/build-rmi-jina-audio" --target llama-mtmd-cli -j 8
 ```
 
+The projection patch is anchored on `GGML_ASSERT(embd != nullptr);` inside the
+chunk loop, and it **appends**: a 30 s chunk lands after the previous one
+instead of truncating it, so a long audio writes every chunk into one file in
+order. The test derives the chunk count from the sidecar length
+(`chunks * 750 * 1024`), so a multi-chunk audio compares chunk by chunk.
+
+> The recorded bit-level result below is the **macOS ARM64** one. On
+> x86-64 (2026-12-09) the same recipe runs, but the two sides differ
+> everywhere — the mel does not match. See
+> [TODO-016](../../docs/develop/TODO.md#todo-016-jina-v5-omni-audio-encoder--oracle-配方原来是坏的逐位结论复现不出来)
+> for the localization and the next bisect step.
+
 `LLAMA_DIR` 是固定 commit 的独立 llama.cpp 副本，`RMI_REPO` 是此仓库路径。测试输入是 16 kHz、单声道、PCM16 的 0.2 秒 440 Hz WAV，可用标准库生成：
 
 ```sh

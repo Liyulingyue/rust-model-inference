@@ -758,50 +758,83 @@ HTTP 路径**已经完整**（PR #118 + `da6bbcb` + 后续）—— 缺的是 CL
 
 ---
 
-### TODO-016: Jina v5 Omni audio encoder — oracle 验证待补
+### TODO-016: Jina v5 Omni audio encoder —— oracle 配方原来是坏的，逐位结论复现不出来
 
-本仓库 `encode_audio()` 已按 jina-ai `feat-v5-omni` llama.cpp fork 设计切 30 s Whisper 块（见 commit `9717d17`），但**未跑过 llama.cpp 端的逐位对照**：
+**状态**：🚧 进行中（2026-12-09）。本条原来的「暂时挂起」理由是「oracle dump 不可信」。
+**实测下来那不是真正的原因**，真正的原因有三层，逐层如下。
 
-1. **per-chunk byte-equal 对齐 llama.cpp `b96806d`**
-   - 现存 `tests/jina_audio_projection_matches_llama_cpp_bits`（#[ignore]）已经覆盖单 30 s 块的 750 × 1024 投影 F32 对照，但每次跑需要：
-     - `LLAMA_DIR` 是固定 commit `b96806d96061049a5b574269b049bf6241d63d46` 的独立副本
-     - 应用 `tools/oracle/jina_audio/mtmd-audio-projection.patch` + `tools/oracle/qwen35/qwen35-scalar-softmax.patch`
-     - `cmake -B build-rmi-jina-audio -DGGML_ACCELERATE=OFF -DGGML_METAL=OFF -DCMAKE_CXX_FLAGS=-DRMI_QWEN35_SCALAR_SOFTMAX`
-     - 跑 `llama-mtmd-cli` dump oracle F32，再跑 `cargo test ... -- --ignored`
-   - macOS ARM CPU / 单线程 / 标量 softmax / 关 Flash Attention 的严格 CPU 路径
-   - 触发条件：新增 jina v5 audio encoder 任何改动时必跑
+#### 1. 仓库里的 oracle patch 根本没生效（配方是坏的）
 
-2. **跨块拼接 oracle 对齐**
-   - 上一步只覆盖单个 30 s 块。我们的 `encode_audio()` 把多个 30 s 块的 post-conv tokens 拼给 LLM，让 LLM cross-attend 跨块融合
-   - 上游 `feat-v5-omni` fork 也是同样设计（mtmd split 30s + LLM cross-attend），所以两边的最终 LLM embedding 应等价
-   - 当前只在仓库端跑过 30s / 60s / 90s 端到端语义验证（cos 关系正确），**未跟 llama.cpp 跨块拼接对比**
-   - 验证方法：取 jina-omni + llama.cpp fork + 一段 >30s 音频（e.g. 60s），分别跑两端的最终 embedding，断言 cos ≥ 0.99 + max abs diff 在量化噪声内（Q8_0 文本 + F16 mmproj 路径下应该是 ~1e-3）
-   - 触发条件：commit `9717d17` 之后任何 jina v5 改动、Q4_K / Q5_K / Q6_K 等不同量化、新 mmproj 版本
+`tools/oracle/jina_audio/mtmd-audio-projection.patch` 的两个 hunk **没有上下文行**
+（`@@ -359,0 +362,17 @@` 这种），`git apply` 会把它插到文件末尾而不是 chunk 循环里 ——
+插完就编译不过（`expected unqualified-id before 'if'`）。⇒ **README 里的配方照抄是跑不起来的**。
 
-**2026-10-01 per-chunk oracle 实跑结果**（commit `fe4b99c` 之前 / 之后）：
-- **mel extraction**：✅ 与 llama.cpp bitwise-aligned（max abs diff 0.378 主要来自帧 2999 末尾 40 个 reflect-vs-zero 反射差异，符合预期）
-- **位置嵌入**：❌→✅ commit `1201166` 修了 `token % self.config.window` bug，固定到 `token`（1500 个唯一 pos）。见 commit message
-- **conv1d 输出**：✅ **Rust 端正确**——numpy 参考实现和 Rust `conv2_only` 在 ULP 级吻合（max abs 3.4e-3，AVX2 vs scalar 重排差），意味着 Rust 的 `conv1d_same_f16` patch 构造 + `dot_f16_f16_bytes` 实现都没问题
-- **oracle dump 不可信**：之前以为是 Rust conv1d 有大 bug（cos=0.18 with oracle），但 2026-10-01 bisect 时发现 llama.cpp 的 `inp_raw` dump 两次值不一样（v0[0]=4.92, v1[0]=1.35），且 dump 出的值和我们 mel 也对不上——说明 ggml 的 input tensor 在 `ggml_set_input` 之后 buffer 被 allocator 复用了，`ggml_backend_tensor_get` 读到的是被覆盖的脏数据。同理 `after_conv1d` dump 也不可信
-- **结论**：当前 oracle 对比无法作为 ground truth。Rust 端的 correctness 由 numpy 参考独立验证了。TODO-016 暂时挂起，等 oracle dump 机制修好后重新跑
+**已修**：改成带上下文的 patch（锚在 `GGML_ASSERT(embd != nullptr);` 之后），
+在 `b96806d` 上重新生成并验证能编能跑。
 
-**当前不做**：
-- 触发条件没到：jina v5 audio encoder 改动少（一次 30s 切块重构 + 一次位置嵌入修复），且端到端语义验证已经覆盖了跨块拼接的功能正确性
-- 仓库的 cargo test 已经能在没有 llama.cpp 副本的 CI 上跑出 934/19/67 baseline，oracle 失败不会阻塞
-- **触发再做**：
-  1. llama.cpp dump 机制修了之后（用 `ggml_backend_tensor_get_and_copy` 或者 `ggml_set_input` 后立即读），重新跑 per-chunk 对齐
-  2. 用户加新的 jina-omni 量化、或者上游 llama.cpp fork 有新 audio 相关改动需要重新对齐
+#### 2. dump 每个 chunk 都会把上一个截断 ⇒ 跨块对照根本没法做
 
-调试现场保留在 `/tmp/audio-fix-test/`（`our-trace-conv1.jsonl.*`、numpy 参考脚本 `conv2_only=0.054`/`-0.008` 验算过程）和 `/tmp/rmi-jina-audio-*-oracle*.f32`。
-下次继续走：先修 oracle dump（直接读 `t->data` 改用 `ggml_backend_tensor_copy` 或者改在 `set_input_f32` 之后立刻 dump），再用可信的 oracle 验证 Rust 端对齐。
+原 patch 在 chunk 循环**里面** `fopen(out, "wb")` ⇒ 第二个 30 s chunk 会把第一个
+清掉。⇒ **「跨块拼接 oracle 对齐」这一条（旧 TODO 的第 2 项）在旧配方下不可能做**。
 
-**实施步骤**（任一触发条件满足时）：
-1. `cd $LLAMA_DIR && git checkout b96806d` 起固定 commit
-2. apply 现有两个 patch
-3. cmake + build（macOS ARM / Linux x86_64 各一次）
-4. 跑现有 `jina_audio_projection_matches_llama_cpp_bits` 对 30s 单块
-5. 新增 `jina_audio_projection_matches_llama_cpp_bits_concat`（#[ignore]）跑 60s 跨块拼接
-6. 把对照数据 commit 到 `tools/oracle/jina_audio/`（或外置 datum）
+**已修**：改成追加模式。实测 35 s 音频 ⇒ oracle 写出 **2 × 750 × 1024 = 1,536,000**
+个 F32（`2,688` 个 chunk 各 750 行），仓库侧 `encode_audio` 也给 2 块 ⇒ 对得上。
+
+#### 3. 逐位结论在 x86-64 上复现不出来，差在 mel 上
+
+旧 README 记的「对照覆盖全部 750 × 1024 个投影 F32 原始位」是 **macOS ARM64** 上的结果。
+在本机（Intel Core Ultra 5 125H）用同一套配方重跑：
+
+| 用例 | 结果 |
+|---|---|
+| 0.2 s（几乎全是 padding） | **768,000 / 768,000 个值都不同**；相关系数 0.46 |
+| 35 s 的 **chunk 0**（完整 30 s 真音频） | 相关系数 **0.9943**，mean\|diff\| 0.184，max 12.3（都在尾部行） |
+| 35 s 的 **chunk 1**（5 s 真音频 + 25 s padding） | 相关系数 **0.377**，mean\|diff\| 2.69 |
+
+⇒ **不是舍入问题，是输入不同**：mel 本身不一样（padding 段最严重）。
+
+**排除了几个嫌疑**（逐个对过 llama.cpp `tools/mtmd/mtmd-audio.cpp` 与仓库
+`src/ops/audio/frontend.rs`）：
+
+- **归一化：完全一致** —— 两边都是「全局 max − 8 dB 截断，再 `(x + 4) / 4`」；
+- **log 基与 floor：一致** —— 两边都是 log10，floor 都是 `5.960464477539063e-8`；
+- **mel 尺度与面积归一：一致** —— 两边都是 Slaney 尺度 + `2 / (f_right − f_left)`；
+- **preemph / norm_per_feature：一致**（都关）。
+
+⇒ 剩下的嫌疑是 **STFT 取帧与 padding 的形状**（`center_padding=false` + 反射补
+`n_fft/2 + 1` 个样本 vs 仓库侧自己的 framing），以及 **尾块的 padding 方式**
+（仓库侧「last-frame replication」vs 上游）。
+
+#### 下一步（下一步该做的第一件事）
+
+**把两边的 mel dump 出来逐位比**。这是唯一能把上面四个嫌疑一刀切开的办法：
+
+- 仓库侧：`compute_log_mel` 的 `raw`（未归一化的 log-mel）可以直接 dump；
+- oracle 侧：mel 在 `mtmd_audio_preprocessor_whisper::preprocess` 里由
+  `log_mel_spectrogram` 产出。**dump 要在 mel 刚算出来、buffer 被 allocator 复用之前做**
+  （这正是旧 TODO 记的「dump 不可信」的成因：`ggml_set_input` 之后 buffer 被复用，
+  `ggml_backend_tensor_get` 读到脏数据）。要么在 preprocessor 内部立刻 dump，
+  要么用 `ggml_backend_tensor_get_and_copy`。
+
+**定位到 mel 之后**：如果 mel 逐位相同而投影仍不同，问题就在 conv1d；
+如果 mel 就不同，改仓库侧的 mel 参数（floor / framing / padding），
+**那就是一个只有 oracle 能早发现的真 bug**，和 BERT 家族那两个一样。
+
+#### 本轮顺手改好的东西
+
+- `mtmd-audio-projection.patch`：带上下文 + 追加模式（上面 1、2）；
+- `jina_audio_projection_matches_llama_cpp_bits`：
+  - **chunk 数从 sidecar 长度推**（`chunks × 750 × 1024`），不再写死 750 ⇒ 跨块用例能跑；
+  - **报告首个分叉 + 差异规模**（原来只有一句 `assert_eq!`，第一个值不等就什么也
+    看不见；现在报「第几个值、双方各是什么、多少个值不同、最大绝对差」）；
+  - 加 `RMI_JINA_AUDIO_ACTUAL`：把仓库侧的投影 dump 出来，两边用同一个脚本比对。
+
+#### 关联
+
+`tools/oracle/jina_audio/mtmd-audio-projection.patch`、
+`tools/oracle/jina_audio/README.md`、`src/models/qwen3/omni.rs`
+（`encode_audio` 与那个 `#[ignore]` 测试）、`src/ops/audio/frontend.rs`
+（`compute_log_mel` / `mel_filters`）、`src/models/qwen3/omni.rs` 的 `whisper` 切块。
 
 ### TODO-017: BERT 家族 + EmbeddingGemma encoder — 位级 oracle 的覆盖还差 3 个 arch
 

@@ -1353,10 +1353,50 @@ mod tests {
             Arc::new(crate::GGUFLoader::from_file(std::path::Path::new(&mmproj)).unwrap());
         let actual = encode_audio(source, &pcm, 1).unwrap();
         let oracle = read_words("RMI_JINA_AUDIO_ORACLE_PROJECTED");
-        assert_eq!(actual.len(), 750 * 1024);
-        assert_eq!(actual.len(), oracle.len());
-        for (index, (actual, oracle)) in actual.iter().zip(oracle).enumerate() {
-            assert_eq!(actual.to_bits(), oracle, "projected value {index}");
+        // The encoder splits the audio into 30 s Whisper chunks and the
+        // oracle dumps one block per chunk, so the sidecar holds
+        // `chunks * 750 * 1024` values. A long audio therefore compares
+        // chunk by chunk against the same order the oracle wrote them in.
+        const CHUNK_VALUES: usize = 750 * 1024;
+        assert_eq!(
+            oracle.len() % CHUNK_VALUES,
+            0,
+            "the oracle sidecar is not a whole number of 30 s chunks"
+        );
+        let chunks = oracle.len() / CHUNK_VALUES;
+        assert!(chunks > 0, "the oracle sidecar is empty");
+        assert_eq!(actual.len(), chunks * CHUNK_VALUES);
+        if let Some(path) = std::env::var_os("RMI_JINA_AUDIO_ACTUAL") {
+            let bytes: Vec<u8> = actual.iter().flat_map(|v| v.to_le_bytes()).collect();
+            std::fs::write(path, bytes).unwrap();
+        }
+        // A bare `assert_eq!` on the first mismatch answers "not equal" and
+        // nothing else. The first divergence and the spread are what a
+        // reader needs, so the comparison reports them.
+        let mut first: Option<(usize, u32, u32)> = None;
+        let mut differing = 0usize;
+        let mut largest = 0f32;
+        let mut scale = 0f32;
+        for (index, (actual, oracle)) in actual.iter().zip(oracle.iter()).enumerate() {
+            scale = scale.max(actual.abs());
+            if actual.to_bits() != *oracle {
+                differing += 1;
+                let difference = (actual - f32::from_bits(*oracle)).abs();
+                largest = largest.max(difference);
+                if first.is_none() {
+                    first = Some((index, actual.to_bits(), *oracle));
+                }
+            }
+        }
+        if let Some((index, ours, theirs)) = first {
+            panic!(
+                "first divergence at value {index}: ours=0x{ours:08x} ({:?}), \
+                 oracle=0x{theirs:08x} ({:?}); {differing} of {} values differ, \
+                 largest absolute difference {largest:e} against a scale of {scale:e}",
+                f32::from_bits(ours),
+                f32::from_bits(theirs),
+                actual.len(),
+            );
         }
     }
 
