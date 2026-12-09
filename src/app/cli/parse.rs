@@ -231,6 +231,15 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
                 );
                 i += 1;
             }
+            "--stable-stop" => {
+                let value = args.get(i + 1).ok_or("Missing value for --stable-stop")?;
+                options.stable_stop = Some(
+                    value
+                        .parse::<usize>()
+                        .map_err(|error| format!("Invalid --stable-stop value: {error}"))?,
+                );
+                i += 1;
+            }
             "--video-frames" => {
                 let value = args.get(i + 1).ok_or("Missing value for --video-frames")?;
                 options.astronex_frames = Some(
