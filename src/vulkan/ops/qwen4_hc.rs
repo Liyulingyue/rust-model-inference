@@ -22,7 +22,25 @@ impl Projection {
         weight: &Weight<'_>,
         rows: usize,
     ) -> Result<Self, VulkanError> {
-        let spec = GpuMatmulSpec::prepared(weight)?;
+        Self::with_mode(runtime, weight, rows, GpuMatmulMode::Prepared)
+    }
+
+    /// A projection with an explicit numerical mode.
+    ///
+    /// The injection projection reads the activation the low-rank projection
+    /// already quantized, so it runs in the pre-quantized mode and skips a
+    /// quantization that would produce the same bytes.
+    fn with_mode(
+        runtime: &mut BatchedLinearRuntime,
+        weight: &Weight<'_>,
+        rows: usize,
+        mode: GpuMatmulMode,
+    ) -> Result<Self, VulkanError> {
+        let base = GpuMatmulSpec::prepared(weight)?;
+        let spec = GpuMatmulSpec {
+            format: base.format,
+            mode,
+        };
         let bytes = weight
             .kernel
             .weight_bytes()
@@ -439,7 +457,12 @@ impl HcLayerRuntime {
                 norm.push(runtime.weights[&key].1);
             }
             let inject = match mixer.inject {
-                Some(weight) => Some(Projection::new(&mut runtime, weight, rows)?),
+                Some(weight) => Some(Projection::with_mode(
+                    &mut runtime,
+                    weight,
+                    rows,
+                    GpuMatmulMode::PreQuantized,
+                )?),
                 None => None,
             };
             built.push(MixerWeights {
@@ -814,6 +837,22 @@ impl HcLayerRuntime {
             ],
             [as_u32(n_low.div_ceil(64), "Qwen4 HC SiLU dispatch")?, 1, 1],
         )?;
+        // The injection projection reads the same activation as the low-rank
+        // projection, so it runs on the Q8_0 bytes that projection already
+        // quantized, before the gate projection quantizes its own input over
+        // the shared activation region.
+        if let Some(inject) = &weights.inject {
+            rt.record_projection(
+                commands,
+                inject.bindings,
+                inject.spec,
+                self.normalized,
+                self.inject_out,
+                rows,
+                inject.input_width,
+                inject.output_width,
+            )?;
+        }
         rt.record_projection(
             commands,
             weights.up.bindings,
@@ -840,18 +879,6 @@ impl HcLayerRuntime {
             ],
             [as_u32(hidden.div_ceil(64), "Qwen4 HC mix dispatch")?, 1, 1],
         )?;
-        if let Some(inject) = &weights.inject {
-            rt.record_projection(
-                commands,
-                inject.bindings,
-                inject.spec,
-                self.normalized,
-                self.inject_out,
-                rows,
-                inject.input_width,
-                inject.output_width,
-            )?;
-        }
         Ok(())
     }
 }
@@ -1290,6 +1317,13 @@ mod tests {
         // Where the time goes inside one mix.
         for (label, seconds) in runtime.probe_stages(rows, 0) {
             eprintln!("qwen4 hc stage {label}: {:.6} ms", seconds * 1e3);
+        }
+
+        // The dispatch sequence of one mix, with the grid each one uses.
+        if crate::vulkan::ops::dispatch_log_enabled() {
+            crate::vulkan::ops::dispatch_log_reset();
+            runtime.mix(rows, 0).unwrap();
+            crate::vulkan::ops::dump_dispatch_log();
         }
     }
 

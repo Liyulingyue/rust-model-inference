@@ -938,6 +938,13 @@ pub(crate) enum GpuMatmulMode {
     RoundedBf16,
     /// Keep F32 activations and decode GGUF weights inside the matmul.
     WeightOnly,
+    /// The activation is already in the Q8_0 layout, so the matmul reads it
+    /// as it is.
+    ///
+    /// The caller quantized it, which lets two projections over the same
+    /// activation share one quantization. The numbers are the ones the
+    /// quantization would have produced, so this changes no result.
+    PreQuantized,
     /// Keep the CPU dot reduction instead of using transposed float tiling.
     Dot,
     /// F16 storage with F32 activations and accumulation, without input rounding.
@@ -1013,7 +1020,8 @@ impl GpuMatmulSpec {
                 GpuMatmulMode::RoundedInputF32 | GpuMatmulMode::Dot | GpuMatmulMode::F32Activation,
             )
             | (GpuWeightFormat::BF16, GpuMatmulMode::Dot | GpuMatmulMode::RoundedBf16)
-            | (GpuWeightFormat::F32, GpuMatmulMode::Dot) => Ok(()),
+            | (GpuWeightFormat::F32, GpuMatmulMode::Dot)
+            | (GpuWeightFormat::Q8_0, GpuMatmulMode::PreQuantized) => Ok(()),
             _ => Err(VulkanError::UnsupportedShape(
                 "unsupported weight storage/numerical mode combination".into(),
             )),
@@ -5495,6 +5503,11 @@ impl<'a> Qwen3Ops<'a> {
         let weight_only = bindings.weight_mode == GpuMatmulMode::WeightOnly;
         let (activation, scales, quantize) = match format {
             _ if weight_only => (input, q8_scales, None),
+            GpuWeightFormat::Q8_0 if bindings.weight_mode == GpuMatmulMode::PreQuantized => {
+                // The caller quantized the activation already: read the Q8_0
+                // region and skip the quantization dispatch.
+                (q8, q8_scales, None)
+            }
             GpuWeightFormat::F16
             | GpuWeightFormat::BF16
             | GpuWeightFormat::F32

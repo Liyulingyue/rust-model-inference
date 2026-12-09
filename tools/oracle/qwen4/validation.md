@@ -212,11 +212,15 @@ Oracle 32+32 image ubatch 下存在两行 PLE hash 差异；单一 64 行 image 
   量化边界的敏感度，不是设备路径的缺陷。
 - 设备端 mix+combine 与 host 参考在合成夹具下 1e-4 内一致；final mixer 走设备时全词表
   logits 逐位相同（max_abs = 0）。
-- 提交成本拆解（合成夹具，1 行）：空 command buffer 的提交加 fence 等待 0.052 ms，一次 mix
-  0.687 ms，其中 GPU 执行 0.634 ms。fence 不是瓶颈。同一个 mixer 在 1 / 4 / 16 / 64 行下的
-  有效带宽是 7.1 / 13.2 / 31.7 / 100.1 GB/s：decode 只有一行，设备只跑到峰值的 7%。
-  一次 mix 内部：4 个归一化 0.185 ms、低秩投影 0.375 ms、门控投影 0.268 ms、注入投影 0.222 ms；
-  注入投影 `[8192 → 4]` 只有 1 个 workgroup。一次 mix 共 12 个 dispatch。
+- 提交成本拆解（合成夹具，1 行）：空 command buffer 的提交加 fence 等待 0.055 ms，一次 mix
+  0.712 ms，其中 GPU 执行 0.657 ms。fence 不是瓶颈。同一 kernel 的行吞吐：1 / 4 / 16 / 64 行
+  分别是 1522 / 9360 / 23300 / 23500 行/s；一行的权重带宽只有 6.4 GB/s，因为一次 mix 要读
+  4.19 MB 权重却只产出 256 个输出。
+- 一次 mix 的 dispatch 序列（dispatch trace）：`quantize_q8_0` 256、低秩投影 128 workgroup、
+  注入投影 2 workgroup、`quantize_q8_0` 8、门控投影 128 workgroup，外加 4 个 rms_norm、
+  SiLU 和混合，共 12 个。**dispatch 数量不是瓶颈**：让注入投影复用低秩投影已经量化过的激活
+  （省掉一个 `quantize_q8_0`）后，dispatch 降到 11 个，但 mix 时间和栈吞吐都没有可测量的变化，
+  而且逐层 logits 与改动前逐位相同（worst_max_abs 6.850376129150391 未变）。
 - 混合调度（prefill 上设备、decode 留 host）会让生成文本发散：设备与 host 的 HC 数值不等价，
   约 1 ulp 的差异足以让 MoE 的 top-k 边界换专家。所以 `RMI_QWEN4_VULKAN_HC_LAYERS=1` 是全栈开关。
 
