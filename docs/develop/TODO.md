@@ -803,64 +803,75 @@ HTTP 路径**已经完整**（PR #118 + `da6bbcb` + 后续）—— 缺的是 CL
 5. 新增 `jina_audio_projection_matches_llama_cpp_bits_concat`（#[ignore]）跑 60s 跨块拼接
 6. 把对照数据 commit 到 `tools/oracle/jina_audio/`（或外置 datum）
 
-### TODO-017: BERT 家族 + EmbeddingGemma encoder — llama.cpp 位级 oracle 未做
+### TODO-017: BERT 家族 + EmbeddingGemma encoder — 位级 oracle 的覆盖还差 3 个 arch
 
-`src/models/bert_family/`（bert / jina-bert-v2 / jina-bert-v3 / nomic-bert / nomic-bert-moe）
-与 `src/models/gemma_embedding/` 共 7 个 arch，全部**只做了语义验证，没做 llama.cpp 位级 oracle**。
+**前提已更正**（2026-12-09）：本条原来说「`tools/oracle/` 下**没有** `bert/` 也没有
+`gemma_embedding/` 目录——7 个 arch 全部只做了语义验证」。**`tools/oracle/jina_bert_v2/`
+是完整存在的位级 oracle**：`build.sh`（标量 + 关 ISA 的构建 recipe）+ `oracle.cpp`
+（给 llama.cpp 的 `bert.cpp` 打 checkpoint 名字的插桩）+ `verify.py`（逐 checkpoint 比
+**每一个 F32 原始位**）+ `verification.json`。
 
-每个测试文件自己都写明了这一点，例如 `tests/jina_v2_base_en.rs`：
+**而且它在本机复现了**（2026-12-09，Intel Core Ultra 5 125H / Linux x86-64）：
 
-> Oracle: local read-only `references/llama.cpp/src/models/bert.cpp`.
-> bit-level parity with llama.cpp requires the oracle binary and is tracked separately.
-
-而 `tools/oracle/` 下**没有** `bert/` 也没有 `gemma_embedding/` 目录——对比 gliner2 / clm / laya /
-jina_audio / qwen3_tts 都有完整的 `dump_*.py` + `fixtures/` + `compare.py`。
-
-| arch | 上游源文件（本地 `references/llama.cpp` 存在） | 现有验证 |
+| 项 | 记录值（2026-10-01） | 本机重跑（2026-12-09） |
 |---|---|---|
-| `bert` | `src/models/bert.cpp` | 语义 + 元数据 + 张量清单 |
-| `jina-bert-v2` | `src/models/bert.cpp` + `jina-bert-v2.cpp` | 同上 + WPM pinned ids + 语义排序 |
-| `nomic-bert` | `src/models/bert.cpp` | 同上 |
-| `nomic-bert-moe` | `src/models/bert.cpp` + `nomic-bert-moe.cpp` | 同上 + MoE 张量清单 |
-| `bge-m3` | `src/models/bert.cpp` | 同上 |
-| `gemma-embedding` | `src/models/gemma-embedding.cpp` | 同上 + 语义排序 |
+| oracle 二进制 sha256 | `…` | **完全相同** |
+| platform | `Linux-7.0.0-44-generic-x86_64` | **完全相同** |
+| fixture | 6 | 6 |
+| checkpoint | 76 / fixture | 76 / fixture |
+| F32 原始位 | 7,056,384 | **7,056,384，逐位相同** |
+| token ids | — | 6/6 相同 |
 
-已验证的部分（2026-09-30 对 `jina-embeddings-v2-base-en` 复核）：4/4 集成测试通过、CLI 与 HTTP
-输出 768/768 元素 `%.9f` 文本完全一致、线程数 1/4/8/0 输出确定、L2 范数 1.000000、语义排序正确。
-**这些都不等价于"与 llama.cpp 逐位一致"。**
+⇒ **jina-bert-v2 这一档已结案**，不是待办。剩下的缺口是**另外三个有本地权重的 arch**，
+各自的阻塞点不同：
 
-#### 为什么值得做
+**1. `bert`（bert-base-uncased、bge-small-en-v1.5，本地 Q8_0）——差一个 checkpoint，
+而且不是工具的毛病**
 
-这个区域已经出过两个只有 oracle 能早发现的真 bug，都是 port 完成后靠别暴露的：
+llama.cpp 的 `bert.cpp` 里 `inp_out_ids` 只有 `bert` 会有（BERT 的池化取 CLS 行）：
 
-1. **`attn_proj` 从未加回 `hidden`**（PR #125 记）：每层对 `inpL` 都是恒等映射，attention stack
-   整体空转。jina-bert-v2 / nomic-bert / bert 三个变体全中，只是前两个 ERSS 相似度够高掩盖了；
-   bge-small 因 CLS pooling 直接输出退化（相似度全 ~1.0）才暴露。修复后 rel→unrel 差距
-   jina 0.170→0.417、nomic 0.258→0.443。
-2. **MoE `per_expert_bytes` 算成 44 应为 34**（nomic-embed-text-v2-moe）：每个 expert 多读
-   0.73 MB，第二个 expert 之后产出 NaN。
+```cpp
+if (il == n_layer - 1 && inp_out_ids) {
+    cur  = ggml_get_rows(ctx0, cur, inp_out_ids);
+    inpL = ggml_get_rows(ctx0, inpL, inp_out_ids);
+}
+```
 
-共同点：都能被一个位级 oracle 在 port 当天抓住，而不是等用户撞上。
+⇒ `bert` 的**最后一层输出在图里只有 CLS 那一行**，整段 token 的 hidden 不是图节点，
+**抓不到**。实测（`RMI_PARITY_TRACE_NODES=1` 打出整张图的节点名）：
 
-#### 需要的产出
+| arch | 图的尾部节点 |
+|---|---|
+| `jina-bert-v2` | `… norm-11, norm_w-11, result_embd, result_embd (transposed), result_embd_pooled` |
+| `bert` | `… norm-11, norm_w-11, result_embd_pooled`（**没有 `result_embd`**） |
 
-1. `tools/oracle/bert/` 与 `tools/oracle/gemma_embedding/`：`dump_golden.py`（从 llama.cpp
-   `llama-embedding` dump 向量 + token ids）、`fixtures/*.json`（覆盖每个变体的开关组合：
-   ALiBi vs pos_embd、GELU vs geglu vs SwiGLU、mean vs CLS vs last pooling、fused vs split QKV、
-   MoE 偶奇层）、`compare.py`（严格查 token ids / 形状 / F32 原始位，报告首个分叉）。
-2. 复用 `tools/oracle/shared/` 的 llama.cpp 构建 recipe（标量、单线程、关 Accelerate/
-   Flash Attention），与 gliner2 的 `scalar.c` 模式一致。
-3. 每个 arch 至少一条 `#[ignore]` 的 `matches_llama_cpp_bits` 测试，`RMI_*` 环境变量 gating。
+所以 `bert` 的 checkpoint 计划必须**按 arch 单独定**：最后一层要么在
+`inp_out_ids` 截断**之前**插 cb，要么接受「只对 CLS 行」这一口径（仓库侧的
+`bert.layer_output` 也要跟着对齐成同一口径）。
 
-#### 触发条件（满足任一才启动）
+**2. `gemma-embedding`（embeddinggemma-300M Q8_0、embeddinggemma-2 F16，本地）——
+两侧都要新写**
 
-- 改动 `src/models/bert_family/` 或 `src/models/gemma_embedding/` 的任何数值路径；
-- 换量化档（目前 7 个 arch 只有 Q8_0 验证过）；
-- 用户报告 embedding 与官方实现不一致；
-- 新接 BERT 家族变体（如 `jina-bert-v3`，源文件已在但没接）。
+llama.cpp 侧要照 `gemma-embedding.cpp` 的图另打一套 checkpoint 名字（不是 `bert.cpp`
+那套）；**仓库侧更缺**：`src/models/gemma_embedding/compute.rs` 里**一个
+`parity_trace` 调用都没有**（`grep -c parity_trace` = 0），所以要先把
+`bert_family/compute.rs` 里那套 trace 钩子补过去。这是本条里最实的一块活。
 
-在触发前，`docs/MODEL_LIST.md` 对应行的口径保持"语义验证 + CLI/HTTP bit 一致"，**不写**
-"逐位对齐 llama.cpp"。
+**3. `nomic-bert` / `nomic-bert-moe` / `jina-bert-v3`** —— 本地无权重（ModelScope 可取），
+而且这三条走的是 **RoPE** 分支（`bert.cpp:138-139`）而不是 ALiBi，`bert.cpp` 的
+`build_attn` 输入布局不同，checkpoint 计划也要另定。
+
+**工具侧已经补上的两处**（本轮）：
+
+- `oracle.cpp` 的缺失 checkpoint 以前是 `std::map::at` → 直接 abort，读的人看不出
+  是哪个 arch 的哪条分支。现在报**缺哪个 + 抓到了哪些**（`checkpoint()`）。
+- 加了 `RMI_PARITY_TRACE_NODES=1`：把整张图的节点名打出来。没有它，上面那条
+  「`result_embd` 不在图里」根本看不出来（ask 阶段是唯一能看到全图的地方）。
+
+**关联**：`tools/oracle/jina_bert_v2/`（`build.sh` / `oracle.cpp` / `verify.py` /
+`verification.json`）、`src/models/bert_family/compute.rs`、
+`src/models/gemma_embedding/compute.rs`、`src/parity_trace.rs`、
+`tests/jina_v2_base_en.rs`。
 
 ### TODO-018: server 的两池超售（audio/diffusion 仍走 rayon；vision 已完成 2026-12-06）
 

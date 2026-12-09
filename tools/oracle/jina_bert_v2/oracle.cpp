@@ -6,6 +6,7 @@
 
 #include <cstring>
 #include <fstream>
+#include <iostream>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -26,8 +27,35 @@ static bool selected(const std::string & name) {
     return false;
 }
 
+/// A captured checkpoint, or a report of what the graph actually produced.
+///
+/// `std::map::at` answers "no such key" and nothing else, which turns a
+/// missing checkpoint into a bare abort: the reader cannot tell which
+/// architecture branch the graph took, or whether the graph produced the
+/// tensor under another name. The captured names are part of the answer.
+static const snapshot & checkpoint(const std::string & name) {
+    const auto found = tensors.find(name);
+    if (found != tensors.end()) {
+        return found->second;
+    }
+    std::string report = "missing checkpoint: " + name + "\ncaptured:";
+    for (const auto & entry : tensors) {
+        report += "\n  " + entry.first;
+    }
+    throw std::runtime_error(report);
+}
+
 static bool capture(ggml_tensor * t, bool ask, void *) {
-    if (ask) return selected(t->name);
+    if (ask) {
+        // The ask phase is the only place where the graph's node list is
+        // visible: the capture phase only sees the nodes it asked for. A
+        // missing checkpoint is otherwise unexplained, so the whole list goes
+        // to the log when the caller asks for it.
+        if (std::getenv("RMI_PARITY_TRACE_NODES")) {
+            std::cerr << "[node] " << t->name << "\n";
+        }
+        return selected(t->name);
+    }
     if (!selected(t->name)) return true;
     if (t->type != GGML_TYPE_F32) throw std::runtime_error("expected F32 checkpoint");
     std::vector<uint8_t> bytes(ggml_nbytes(t));
@@ -92,19 +120,19 @@ int main(int argc, char ** argv) {
         if (!binary || !manifest) throw std::runtime_error("trace write failed");
     };
     // Canonical graph order, independent of the backend scheduler's node order.
-    write("bert.embedding", -1, tensors.at("rmi_embedding"));
-    write("bert.embedding_norm", -1, tensors.at("rmi_embedding_norm-0"));
+    write("bert.embedding", -1, checkpoint("rmi_embedding"));
+    write("bert.embedding_norm", -1, checkpoint("rmi_embedding_norm-0"));
     const int layers = llama_model_n_layer(model);
     for (int layer = 0; layer < layers; ++layer) {
         const std::string suffix = "-" + std::to_string(layer);
         for (const auto & pair : std::vector<std::pair<std::string, std::string>>{
                  {"q", "rmi_q"}, {"k", "rmi_k"}, {"v", "rmi_v"},
                  {"attention", "rmi_attention"}, {"ffn_input", "rmi_ffn_input"}})
-            write("bert." + pair.first, layer, tensors.at(pair.second + suffix));
+            write("bert." + pair.first, layer, checkpoint(pair.second + suffix));
         write("bert.layer_output", layer,
-              tensors.at(layer == layers - 1 ? "result_embd" : "rmi_layer_output" + suffix));
+              checkpoint(layer == layers - 1 ? "result_embd" : "rmi_layer_output" + suffix));
     }
-    write("embedding.pooled", -1, tensors.at("result_embd_pooled"));
+    write("embedding.pooled", -1, checkpoint("result_embd_pooled"));
     const int width = llama_model_n_embd(model);
     snapshot normalized{{width}, std::vector<float>(width)};
     common_embd_normalize(llama_get_embeddings_seq(ctx, 0), normalized.values.data(), width, 2);
