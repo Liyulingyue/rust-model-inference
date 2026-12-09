@@ -92,9 +92,11 @@ PY
   reference quantization is slow on 9B parameters).
 - HTTP `/v1/chat/completions`: **passed** non-streaming; `stream=true` is
   rejected with 400. The response reports 13 prompt / 9 completion tokens.
-- Strict Vulkan BF16: **passed**, same 9 reply IDs; linear projections on the
-  RTX 3060 Ti, attention/embedding on CPU. The current per-forward upload path
-  took 261.02 s, so this is a correctness path, not a performance win.
+- Strict Vulkan BF16: **passed**, same 9 reply IDs; linear projections,
+  attention and the `expected_state` embedding projection run on the RTX
+  3060 Ti. Embedding lookup and sampler control stay on the host. The current
+  per-forward upload/per-op synchronization path took 535.48 s, so this is a
+  correctness path, not a performance win.
 - 64-step full (`--steps 64 --stable-stop 0`): **passed**, 64 forwards,
   `Hello! How can I assist you today?`, `elapsed=729.83s`.
 - Tokenizer/template: **passed** (13 prompt tokens, IDs above).

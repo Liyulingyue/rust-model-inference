@@ -5,16 +5,22 @@
 //! cache. The prompt is cached by `run_clean`, while a noisy reply block is
 //! run with `append = false` so its K/V never becomes context.
 
+#[cfg(feature = "vulkan")]
+use super::config::MAX_CONTEXT;
 use super::config::{FlungConfig, BLOCK_SIZE};
 use super::weights::FlungWeights;
 use crate::compute::linear::{LinearBinding, LinearExecutor};
 use crate::compute::ComputePolicy;
 use crate::core::thread_pool::ComputePool;
+#[cfg(feature = "vulkan")]
+use crate::ops::kernel::{BF16Weight, QuantizedTensor, Weight};
 use crate::ops::nn::{attention_on_cpu, AttentionSpec, Linear};
 use crate::ops::{
     bf16_round_inplace, bf16_to_f32, f32_to_bf16, layer_norm, rms_norm, silu_inplace, vec_add_into,
     vec_scaled_add_inplace,
 };
+#[cfg(feature = "vulkan")]
+use crate::vulkan::ops::AttentionRuntime;
 use std::sync::{Arc, Mutex};
 
 const LN_EPS: f32 = 1e-6;
@@ -67,6 +73,10 @@ pub struct FlungModel<'a> {
     weights: FlungWeights<'a>,
     pool: Arc<ComputePool>,
     policy: ComputePolicy,
+    #[cfg(feature = "vulkan")]
+    attention: Mutex<Option<AttentionRuntime>>,
+    #[cfg(feature = "vulkan")]
+    expected_gpu: Option<Linear<'static>>,
 }
 
 struct Plan {
@@ -89,6 +99,32 @@ struct BlockPlan {
     mod2: usize,
 }
 
+#[cfg(feature = "vulkan")]
+fn build_expected_linear(
+    weights: &FlungWeights<'_>,
+    config: &FlungConfig,
+) -> Result<Linear<'static>, String> {
+    let d = config.d_model;
+    let vocab = config.vocab_size;
+    let mut table = vec![0u8; d * vocab * 2];
+    let mut row = vec![0.0f32; d];
+    for token in 0..vocab {
+        weights.embed.normalized_row(token as u32, &mut row)?;
+        for column in 0..d {
+            let bits = f32_to_bf16(row[column]);
+            let offset = (column * vocab + token) * 2;
+            table[offset..offset + 2].copy_from_slice(&bits.to_le_bytes());
+        }
+    }
+    let bytes: &'static [u8] = Box::leak(table.into_boxed_slice());
+    let weight = Weight::from_quantized(QuantizedTensor::BF16(BF16Weight {
+        bytes,
+        n_in: vocab,
+        n_out: d,
+    }));
+    Linear::from_weight(weight, None)
+}
+
 fn push_binding<'model, 'weights>(
     all: &mut Vec<LinearBinding<'model, 'weights>>,
     linear: &'model crate::ops::nn::Linear<'weights>,
@@ -107,11 +143,41 @@ impl<'a> FlungModel<'a> {
     ) -> Result<Self, String> {
         config.validate()?;
         let weights = FlungWeights::load(source, &config)?;
+        #[cfg(feature = "vulkan")]
+        let (attention, expected_gpu) = if policy == ComputePolicy::Cpu {
+            (Mutex::new(None), None)
+        } else {
+            let context = policy.context().map_err(|error| error.to_string())?;
+            let attention = match context {
+                Some(context) => match AttentionRuntime::new(
+                    context,
+                    (BLOCK_SIZE * config.d_model, MAX_CONTEXT * config.d_model),
+                ) {
+                    Ok(runtime) => Some(runtime),
+                    Err(error) if policy == ComputePolicy::Auto => {
+                        eprintln!("[flung] Vulkan attention unavailable: {error}");
+                        None
+                    }
+                    Err(error) => return Err(format!("FLUNG Vulkan attention: {error}")),
+                },
+                None => None,
+            };
+            let expected_gpu = if context.is_some() {
+                Some(build_expected_linear(&weights, &config)?)
+            } else {
+                None
+            };
+            (Mutex::new(attention), expected_gpu)
+        };
         Ok(Self {
             config,
             weights,
             pool,
             policy,
+            #[cfg(feature = "vulkan")]
+            attention,
+            #[cfg(feature = "vulkan")]
+            expected_gpu,
         })
     }
 
@@ -573,20 +639,46 @@ impl<'a> FlungModel<'a> {
         if append {
             cache.append(&k, &v);
         }
-        let mut output = attention_on_cpu(
-            &q,
-            &all_k,
-            &all_v,
-            AttentionSpec {
-                query_tokens: tokens,
-                key_tokens: total,
-                query_heads: heads,
-                key_value_heads: heads,
-                head_dim,
-                causal: false,
-                scale: (head_dim as f32).sqrt().recip(),
-            },
-        )?;
+        let spec = AttentionSpec {
+            query_tokens: tokens,
+            key_tokens: total,
+            query_heads: heads,
+            key_value_heads: heads,
+            head_dim,
+            causal: false,
+            scale: (head_dim as f32).sqrt().recip(),
+        };
+        #[cfg(feature = "vulkan")]
+        if self.policy != ComputePolicy::Cpu {
+            let mut slot = self
+                .attention
+                .lock()
+                .map_err(|_| "FLUNG attention runtime is poisoned")?;
+            match slot.as_mut() {
+                Some(runtime) => {
+                    let mut device = vec![0.0f32; q.len()];
+                    match runtime.forward(&q, &all_k, &all_v, &mut device, spec) {
+                        Ok(()) if device.iter().all(|value| value.is_finite()) => {
+                            bf16_round_inplace(&mut device);
+                            return Ok(device);
+                        }
+                        Ok(()) if self.policy == ComputePolicy::Vulkan => {
+                            return Err("FLUNG Vulkan attention returned non-finite values".into())
+                        }
+                        Ok(()) => {}
+                        Err(error) if self.policy == ComputePolicy::Vulkan => {
+                            return Err(format!("FLUNG Vulkan attention: {error}"))
+                        }
+                        Err(error) => eprintln!("[flung] Vulkan attention fallback: {error}"),
+                    }
+                }
+                None if self.policy == ComputePolicy::Vulkan => {
+                    return Err("FLUNG Vulkan attention runtime is unavailable".into())
+                }
+                None => {}
+            }
+        }
+        let mut output = attention_on_cpu(&q, &all_k, &all_v, spec)?;
         bf16_round_inplace(&mut output);
         Ok(output)
     }
@@ -674,6 +766,21 @@ impl<'a> FlungModel<'a> {
                     probabilities[index * rows + row] = bf16_to_f32(f32_to_bf16(probability));
                 }
             }
+        }
+        #[cfg(feature = "vulkan")]
+        if let Some(expected) = &self.expected_gpu {
+            let mut dense = vec![0.0f32; rows * vocab];
+            for row in 0..rows {
+                for token in 0..vocab {
+                    dense[row * vocab + token] = probabilities[token * rows + row];
+                }
+            }
+            let mut output = expected.forward(&self.pool, &dense, rows)?;
+            for value in &mut output {
+                *value *= self.config.embed_scale;
+            }
+            bf16_round_inplace(&mut output);
+            return Ok(output);
         }
         let workers = self.pool.n_threads();
         let partials: Vec<Mutex<Vec<f32>>> = (0..workers).map(|_| Mutex::new(Vec::new())).collect();

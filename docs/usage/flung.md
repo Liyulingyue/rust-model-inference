@@ -90,9 +90,12 @@ non-streaming because FLUNG commits whole 128-token blocks; `stream=true`
 returns a 400 instead of pretending to stream sub-block tokens.
 
 `--compute cpu` is the default. `--compute auto` / `vulkan` moves the linear
-projections to the device (attention, embedding lookup and the flow sampler
-stay on the CPU). Strict Vulkan is implemented and produces the same token IDs,
-but the current per-forward weight-upload path is much slower than CPU.
+projections, attention and the `expected_state` embedding projection to the
+device; embedding lookup, top-p/softmax/argmax, SDE noise and block commit stay
+on the host. Strict Vulkan produces the same token IDs, but the current
+per-forward weight-upload and per-op synchronization path is much slower than
+CPU (about 535 s for 2-step/32). The next step is a persistent command buffer /
+layer-streaming runtime, not more per-op GPU wiring.
 
 ## Options
 
