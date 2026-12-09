@@ -50,6 +50,7 @@ pub struct GenerationResult {
     pub seed: i64,
     pub forwards: usize,
     pub blocks: usize,
+    pub ended_with_eos: bool,
     pub settings: SamplingOptions,
 }
 
@@ -80,6 +81,7 @@ impl<'a> FlungModel<'a> {
         let mut forwards = 0usize;
         let mut blocks = 0usize;
         let mut reply_ids = Vec::new();
+        let mut ended_with_eos = false;
         while produced < budget {
             let block_len = (budget - produced).min(BLOCK_SIZE);
             let start = pad + prompt.len() + produced;
@@ -103,7 +105,11 @@ impl<'a> FlungModel<'a> {
                 .position(|token| *token == END_OF_TURN_ID)
                 .unwrap_or(ids.len());
             reply_ids.extend_from_slice(&ids[..end]);
-            if end < ids.len() || produced >= budget {
+            if end < ids.len() {
+                ended_with_eos = true;
+                break;
+            }
+            if produced >= budget {
                 break;
             }
             self.run_clean(&ids, &positions, &mut caches)?;
@@ -113,6 +119,7 @@ impl<'a> FlungModel<'a> {
             seed,
             forwards,
             blocks,
+            ended_with_eos,
             settings: options,
         })
     }

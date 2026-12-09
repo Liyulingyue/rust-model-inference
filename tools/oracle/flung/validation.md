@@ -16,7 +16,10 @@ Weights: official BF16 `model.safetensors`, SHA-256
 | GGUF BF16, 2 steps, 128 tokens | BF16 GGUF | CPU (8 threads) | `--model models/FLUNG-8B-BF16.gguf --prompt "Hello! Reply briefly." --steps 2 --max-tokens 128 --compute cpu` | Passed: same 9 reply IDs as safetensors/official; `elapsed=27.90s`; SHA-256 `23102cb64fd85b878aa6dc8aed3f2d8c1b0c75132ce9d2b14e37c1d123a94e75` |
 | GGUF Q4_0, 2 steps, 128 tokens | Q4_0 GGUF | CPU (8 threads) | `--model models/FLUNG-8B-Q4_0.gguf --prompt "Hello! Reply briefly." --steps 2 --max-tokens 128 --compute cpu` | Passed: `Hi! How can I help you today?`, IDs `[13048, 0, 2585, 646, 358, 1492, 498, 3351, 30]`; first token differs from BF16, other 8 same; `elapsed=18.77s` |
 | GGUF Q4_0, 4 steps, 32 tokens | Q4_0 GGUF | CPU (8 threads) | capital prompt, `--steps 4 --max-tokens 32` | Passed: same 7 reply IDs as BF16; `elapsed=9.40s` |
-| Non-CPU request | BF16 | `auto` | `--compute auto` | Rejected with the CPU-only message |
+| HTTP chat, 2 steps, 32 tokens | BF16 GGUF | CPU (8 threads) | `POST /v1/chat/completions` with `steps=2, stable_stop=2` | Passed: `Hello! How can I help you today?`, `usage.prompt_tokens=13`, `completion_tokens=9`, `finish_reason=stop` |
+| HTTP `stream=true` | BF16 GGUF | CPU | same route with `stream=true` | Rejected 400 with the block-sampler message |
+| Strict Vulkan, 2 steps, 32 tokens | BF16 GGUF | Vulkan (RTX 3060 Ti) | `--compute vulkan` | Passed: same 9 reply IDs; `elapsed=261.02s`; linear projections on device, attention/embedding on CPU |
+| 64 steps, 128 tokens, stable-stop 0 | BF16 GGUF | CPU (8 threads) | `--steps 64 --stable-stop 0 --max-tokens 128` | Passed: `Hello! How can I assist you today?`, 9 reply IDs, 64 forwards, `elapsed=729.83s` |
 | Tokenizer/template | n/a | n/a | Python `apply_chat_template` vs Rust fixed template | 13 tokens, identical IDs |
 
 ## Timing
@@ -29,6 +32,9 @@ Weights: official BF16 `model.safetensors`, SHA-256
   `nfe_per_block=2.0`.
 - GGUF BF16 2-step: `elapsed=27.90s`; Q4_0 2-step: `elapsed=18.77s`;
   Q4_0 4-step: `elapsed=9.40s`.
+- 64-step full (`stable_stop=0`): `elapsed=729.83s`; default `stable_stop=4`
+  stopped after 6 forwards in `56.76s`.
+- Strict Vulkan 2-step: `elapsed=261.02s`.
 
 ## Official oracle result
 
@@ -41,9 +47,7 @@ match for the tested 2-step recipe, not a general bit-exact claim.
 ## Not covered
 
 - No logit/checkpoint-level numeric comparison against PyTorch yet.
-- No HTTP route.
-- No GPU/Vulkan execution.
-- No Q4_K_M run yet: the converter supports it, but the Python reference
+- Q4_0 HTTP and Q4_0 strict Vulkan were not separately run. Q4_K_M not run yet: the converter supports it, but the Python reference
   quantizer is slow on 9B parameters. No Q8_0/Q5_K/Q6_K export.
 - No JEV/rerank/embedding; FLUNG has only generation semantics.
 - Different RNG (`StdRng` Box-Muller vs `torch.randn`), so same-seed token
@@ -58,3 +62,7 @@ match for the tested 2-step recipe, not a general bit-exact claim.
 - `target/flung-q4_0-2step.log`
 - `target/flung-q4_0-4step.log`
 - `target/flung-gguf-sha256.txt`
+- `target/flung-http-final.json`
+- `target/flung-vulkan-2step.log`
+- `target/flung-64step.log`
+- `target/flung-64step-full.log`

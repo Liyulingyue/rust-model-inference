@@ -69,6 +69,30 @@ The prompt is rendered with the Qwen3 chat template used by the official
 printed to stdout; diagnostics such as source, prompt tokens, steps, block
 count and elapsed time go to stderr.
 
+## HTTP
+
+```bash
+target/release-fast/rust-model-server.exe   --model models/FLUNG-8B-BF16.gguf   --host 127.0.0.1 --port 8080   --threads 8 --compute cpu
+```
+
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions   -H 'Content-Type: application/json'   -d '{
+    "messages": [{"role": "user", "content": "Hello! Reply briefly."}],
+    "max_tokens": 32, "temperature": 0.3, "top_p": 0.9, "seed": 1973,
+    "steps": 2, "stable_stop": 2
+  }'
+```
+
+`steps` and `stable_stop` are FLUNG-specific extensions; they default to the
+checkpoint's `generation_config.json` values (64 / 4). The route is
+non-streaming because FLUNG commits whole 128-token blocks; `stream=true`
+returns a 400 instead of pretending to stream sub-block tokens.
+
+`--compute cpu` is the default. `--compute auto` / `vulkan` moves the linear
+projections to the device (attention, embedding lookup and the flow sampler
+stay on the CPU). Strict Vulkan is implemented and produces the same token IDs,
+but the current per-forward weight-upload path is much slower than CPU.
+
 ## Options
 
 | Option | Default | Meaning |
@@ -82,8 +106,9 @@ count and elapsed time go to stderr.
 | `--threads` | resolved from the host | CPU worker threads |
 | `--compute cpu` | CPU | The only accepted backend |
 
-`--compute auto` and `--compute vulkan` are rejected. Media, projector, JEV,
-rerank and embedding flags are rejected as unsupported.
+`--compute auto` / `vulkan` are accepted for linear projections; strict Vulkan
+requires a Vulkan build and a usable device. Media, projector, JEV, rerank and
+embedding flags are rejected as unsupported.
 
 ## Runtime notes
 
@@ -95,8 +120,13 @@ rerank and embedding flags are rejected as unsupported.
   changed (`Hello` → `Hi`) while the other 8 IDs stayed the same; on the
   4-step capital prompt it matched BF16 exactly. Treat this as a measured
   quantization boundary, not as a loader error.
+- HTTP is non-streaming; `stream=true` is rejected. JEV/embedding are not
+  applicable to this generation-only model.
 - A 128-token reply block costs two full forwards at `--steps 2`; the
-  default 64-step recipe is much slower on CPU.
+  default 64-step recipe is much slower on CPU. The full 64-forward path was
+  validated with `--steps 64 --stable-stop 0` (729.8 s) and produced
+  `Hello! How can I assist you today?`; the default `stable_stop=4` converged
+  after 6 forwards in 56.8 s.
 - The released `flow_velocity_head` is all zeros; the adapter detects this and
   skips that projection.
 - K/V cache is BF16; activations and attention math are F32 with BF16

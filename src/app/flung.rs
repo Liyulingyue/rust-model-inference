@@ -7,7 +7,6 @@
 //! [`crate::models::flung::matches_source`] recognizes the input.
 
 use crate::app::CliOptions;
-use crate::compute::ComputePolicy;
 use crate::core::tensor::TensorSource;
 use crate::core::thread_pool::ComputePool;
 use crate::format::safetensors::SafetensorSource;
@@ -47,12 +46,6 @@ pub fn run_cli_source(
 }
 
 fn validate_options(options: &CliOptions) -> Result<(), String> {
-    if options.compute_policy() != ComputePolicy::Cpu {
-        return Err(
-            "FLUNG-8B is CPU-only in this adaptation; pass --compute cpu (or omit --compute)"
-                .into(),
-        );
-    }
     if options.mmproj.is_some()
         || options.audio_mmproj.is_some()
         || options.image.is_some()
@@ -78,7 +71,7 @@ fn validate_options(options: &CliOptions) -> Result<(), String> {
     Ok(())
 }
 
-fn tokenizer_from_source(source: &dyn TensorSource) -> Result<Tokenizer, String> {
+pub(crate) fn tokenizer_from_source(source: &dyn TensorSource) -> Result<Tokenizer, String> {
     let raw = source
         .metadata("flung.tokenizer.json")
         .and_then(crate::core::tensor::MetaValue::to_string_val)
@@ -91,6 +84,23 @@ fn tokenizer_from_source(source: &dyn TensorSource) -> Result<Tokenizer, String>
         ));
     }
     Ok(tokenizer)
+}
+
+pub(crate) fn load_config_and_tokenizer(
+    source: &dyn TensorSource,
+    model_path: &std::path::Path,
+) -> Result<(FlungConfig, Tokenizer), String> {
+    if source.metadata("flung.config.json").is_some() {
+        return Ok((
+            FlungConfig::from_source(source)?,
+            tokenizer_from_source(source)?,
+        ));
+    }
+    let config = FlungConfig::load(model_path)?;
+    let path = model_path.join("tokenizer.json");
+    let tokenizer =
+        Tokenizer::from_file(&path).map_err(|error| format!("Load {}: {error}", path.display()))?;
+    Ok((config, tokenizer))
 }
 
 fn run_with_source(
@@ -112,7 +122,7 @@ fn run_with_source(
         .as_deref()
         .ok_or("FLUNG-8B requires --prompt")?;
     let pool = Arc::new(ComputePool::new(threads.max(1)));
-    let model = FlungModel::load(source, config, pool)?;
+    let model = FlungModel::load(source, config, pool, options.compute_policy())?;
 
     let rendered = format!("{USER_PREFIX}{prompt}{USER_END}");
     let encoding = tokenizer

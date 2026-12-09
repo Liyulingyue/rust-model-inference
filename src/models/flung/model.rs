@@ -66,6 +66,7 @@ pub struct FlungModel<'a> {
     config: FlungConfig,
     weights: FlungWeights<'a>,
     pool: Arc<ComputePool>,
+    policy: ComputePolicy,
 }
 
 struct Plan {
@@ -102,6 +103,7 @@ impl<'a> FlungModel<'a> {
         source: &'a dyn crate::core::tensor::TensorSource,
         config: FlungConfig,
         pool: Arc<ComputePool>,
+        policy: ComputePolicy,
     ) -> Result<Self, String> {
         config.validate()?;
         let weights = FlungWeights::load(source, &config)?;
@@ -109,6 +111,7 @@ impl<'a> FlungModel<'a> {
             config,
             weights,
             pool,
+            policy,
         })
     }
 
@@ -369,7 +372,7 @@ impl<'a> FlungModel<'a> {
         }
         let (bindings, plan) = self.bindings();
         let mut executor =
-            LinearExecutor::new(ComputePolicy::Cpu, bindings, BLOCK_SIZE, self.pool.clone())
+            LinearExecutor::new(self.policy, bindings, BLOCK_SIZE, self.pool.clone())
                 .map_err(|error| error.to_string())?;
         let mut h = self.embed_inputs(&mut executor, &plan, x_t, hint, rows)?;
         let c = self.time_condition(&mut executor, &plan, t, t_ref)?;

@@ -5,10 +5,10 @@ FLUNG 是 Black Forest Labs 的 flow language model。它不是逐 token 自回�
 开始，在 `t = 1 → 0.01` 的线性时间网格上用 flow-map 预测和 SDE backtrack 逐步去噪，最后
 argmax 提交整块。
 
-本次适配的范围是**官方 BF16 safetensors + GGUF BF16/Q4_0 + CPU CLI 小步验证**。
-它验证了权重契约、tokenizer、34 层前向、块采样、GGUF 转换和真实权重端到端输出；
-不是完整适配。Q4_K_M 导出已实现但因 Python 参考量化耗时未跑完，HTTP、Vulkan/GPU、
-JEV/embedding 等入口尚未接入。
+本次适配的范围是**官方 BF16 safetensors + GGUF BF16/Q4_0 + CPU CLI/HTTP + 混合 Vulkan
+线性投影**。它验证了权重契约、tokenizer、34 层前向、块采样、GGUF 转换、HTTP 入口和
+真实权重端到端输出；不是完整适配。Q4_K_M 导出已实现但因 Python 参考量化耗时未跑完；
+JEV/embedding 不适用。
 
 ## 固定输入
 
@@ -45,6 +45,7 @@ JEV/embedding 等入口尚未接入。
   块提交、EOS 截断。
 - `src/app/flung.rs`：CLI 编排、Qwen3 chat template（无 tools/thinking 的固定形式）、
   tokenizer 编解码、safetensors 目录和 GGUF 两种输入。
+- `src/app/server/flung.rs`：非流式 `POST /v1/chat/completions`，复用同一套模型/采样器。
 - `src/main.rs`：在通用 GGUF loader 之前按目录或 `general.architecture=flung` 识别 FLUNG。
 - `tools/converter/flung/convert.py`：官方 safetensors → GGUF；保留张量名，嵌入
   config/tokenizer，支持 `bf16`、`q4_0`、`q4_k`、`q4_k_mixed`。
@@ -57,19 +58,21 @@ BF16 autocast 会产生 BF16 张量的边界做 BF16 round（投影输出、QK n
 
 | 能力/组件 | 权重格式 | 计算/KV 精度 | 请求后端 | CLI 命令与结果 | HTTP 路由、请求与结果 | 实际后端、数值指标与证据 | 实现/验证状态 |
 |---|---|---|---|---|---|---|---|
-| 文本生成 | 官方 BF16 safetensors | BF16 存储，F32 激活/累加，BF16 KV cache | `cpu` | 2-step/128-token 和 4-step/32-token 真实权重运行通过 | 未实现 | CPU；2-step 的 9 个 reply token 与官方 PyTorch 完全相同；4-step 输出 “The capital of France is Paris.” | 已实现 / 通过（小步端到端 + 同 prompt token 级一致） |
+| 文本生成 | 官方 BF16 safetensors | BF16 存储，F32 激活/累加，BF16 KV cache | `cpu` | 2-step/128-token、4-step/32-token、64-step/128-token 真实权重运行通过 | 未实现 | CPU；2-step 的 9 个 reply token 与官方 PyTorch 完全相同；64-step 全量输出 `Hello! How can I assist you today?` | 已实现 / 通过（小步端到端 + 同 prompt token 级一致） |
 | 文本生成 | GGUF BF16 | BF16 存储，F32 激活/累加，BF16 KV cache | `cpu` | 2-step/128-token 真实权重通过；同一 prompt 的 9 个 reply IDs 与 safetensors/官方完全相同 | 未实现 | CPU；`models/FLUNG-8B-BF16.gguf`，SHA-256 `23102cb6…94e75` | 已实现 / 通过 |
 | 文本生成 | GGUF Q4_0 | Q4_0 存储，F32 激活/累加，BF16 KV cache | `cpu` | 2-step/128-token 通过；首 token 由 “Hello” 变为 “Hi”，其余 8 个 reply IDs 相同；4-step 与 BF16 输出完全相同 | 未实现 | CPU；`models/FLUNG-8B-Q4_0.gguf`，SHA-256 `a6ea8fd7…c0dd3` | 已实现 / 通过（量化质量边界已记录） |
+| 文本生成 | GGUF BF16 | BF16 存储，F32 激活/累加，BF16 KV cache | `vulkan` | 严格 Vulkan 2-step/32-token 运行通过 | 未实现 | 实际 backend=Vulkan；linear 投影在设备，attention/embedding 在 CPU；9 个 reply IDs 与 CPU 相同；约 261 s | 已实现 / 通过（性能未优化） |
+| HTTP 文本生成 | GGUF BF16 | BF16 存储，F32 激活/累加，BF16 KV cache | `cpu` | `POST /v1/chat/completions` 返回 `Hello! How can I help you today?`；`usage.prompt_tokens=13` | `/v1/chat/completions`；非流式，`stream=true` 明确 400 | CPU；响应 JSON 见下 | 已实现 / 通过 |
+| HTTP 文本生成 | GGUF Q4_0 / Vulkan | 任意 | 任意 | 未单独跑 HTTP | 未实现 | 无 | 未验证 |
 | 文本生成 | GGUF Q4_K_M | Q4_K/Q4_0/BF16 混合 | `cpu` | 转换器已实现；参考量化在 9B 参数上过慢，本次未完成导出/运行 | 未实现 | 无 | 已实现 / 未运行 |
-| 文本生成 | 官方 BF16 safetensors / GGUF | 同上 | `auto` | 明确拒绝 | 未实现 | 无 GPU 执行 | 已实现（拒绝）/ 通过 |
-| 文本生成 | 官方 BF16 safetensors / GGUF | 同上 | `vulkan` | 明确拒绝 | 未实现 | 无 GPU 执行 | 已实现（拒绝）/ 通过 |
+| 文本生成 | 官方 BF16 safetensors / GGUF | 同上 | `auto` | 可用；有设备时使用混合 Vulkan 线性投影 | 未实现 | 未单独记录 auto 的 backend 选择 | 已实现 / 未验证 |
+| 文本生成 | 官方 BF16 safetensors / GGUF | 同上 | `vulkan` | 严格 Vulkan 通过（见上） | 未实现 | 实际设备执行 | 已实现 / 通过 |
 | 文本生成 | F16 / F32 safetensors | 未验证 | 任意 | 加载器理论可读，未提供权重 | 未实现 | 无 | 未验证 |
 | 文本生成 | GGUF Q8_0/Q4_K/Q5_K/Q6_K 等 | 未验证 | 任意 | 转换器支持 Q4_K/Q4_0；Q8/Q5/Q6 未接入本模型导出 | 未实现 | 无 | 未实现 |
-| HTTP 文本生成 | 任意 | 任意 | 任意 | 未接入 | 无 `/v1/chat/completions` 或 FLUNG 路由 | 无 | 未实现 |
 | JEV / rerank / embedding | 不适用 | 不适用 | 不适用 | 模型只有生成语义 | 无 | 无 | 不适用 |
 | 流式输出 | 不适用 | 不适用 | 不适用 | 官方 sampler 按块提交，没有逐 token 流式语义 | 无 | 无 | 不适用 |
 
-## 验证记录（2026-12-09，i7-13700K / 32 GB / RTX 3060 Ti 8 GB，GPU 未使用）
+## 验证记录（2026-12-09，i7-13700K / 32 GB / RTX 3060 Ti 8 GB；CPU 与严格 Vulkan）
 
 构建：
 
@@ -132,6 +135,62 @@ Hi! How can I help you today?
 “capital of France” 的 7 个 reply IDs 与 BF16 完全相同。这说明 Q4_0 路径已经真实
 接线并可运行；首 token 的差异是量化对 2-step 决策的影响，不是加载/路由错误。
 
+### HTTP
+
+`rust-model-server --model models/FLUNG-8B-BF16.gguf --compute cpu` 启动后：
+
+```text
+POST /v1/chat/completions
+{"messages":[{"role":"user","content":"Hello! Reply briefly."}],
+ "max_tokens":32,"temperature":0.3,"top_p":0.9,"seed":1973,
+ "steps":2,"stable_stop":2}
+```
+
+返回：
+
+```json
+{"object":"chat.completion","model":"FLUNG-8B",
+ "choices":[{"message":{"role":"assistant","content":"Hello! How can I help you today?"},
+             "finish_reason":"stop"}],
+ "usage":{"prompt_tokens":13,"completion_tokens":9,"total_tokens":22}}
+```
+
+`stream=true` 返回 400，因为 FLUNG 按 128-token 块提交，没有逐 token 流式语义。
+HTTP 路由与 CLI 共用 `FlungModel`/sampler；不是另写一套生成逻辑。
+
+### Vulkan
+
+严格 `--compute vulkan`、BF16 GGUF、2-step/32-token：
+
+```text
+[GPU] Vulkan device: NVIDIA GeForce RTX 3060 Ti
+[flung] source=GGUF ... steps=2 ... elapsed=261.02s
+Hello! How can I help you today?
+reply_ids=[9707, 0, 2585, 646, 358, 1492, 498, 3351, 30]
+```
+
+线性投影实际走设备，attention、embedding lookup 和 sampler 仍在 CPU。输出与 CPU 相同，
+但当前每次 forward 都重新建立/上传线性权重，261 s 远慢于 CPU 的约 20–30 s；这是性能
+缺口，不是数值/路由缺口。
+
+### 64-step
+
+默认 `stable_stop=4` 在 6 次 forward 后提前收敛，输出仍为
+`Hello! How can I help you today?`，`elapsed=56.76s`。
+
+为了真正跑满 64 步，使用 `--steps 64 --stable-stop 0`：
+
+```text
+[flung] source=GGUF prompt_tokens=13 steps=64 stable_stop=0 max_new_tokens=128 threads=8
+Hello! How can I assist you today?
+reply_tokens=9 reply_ids=[9707, 0, 2585, 646, 358, 7789, 498, 3351, 30] blocks=1 forwards=64 seed=1973 elapsed=729.83s
+```
+
+64 次 forward 全部执行，输出仍是完整、可读的问候句；与 2-step 相比只有
+`help → assist` 一个 token 变化。这验证了默认 64-step 配置和 `stable_stop=0`
+的完整路径，而不是只看 2-step smoke test。官方 PyTorch 的 64-step 全量运行
+代价约 8–9 小时，本次未做；2-step 已有官方 token 级 oracle。
+
 ### 官方 PyTorch 2-step oracle
 
 同一 prompt、同一 `steps=2, stable_stop=2, max_new_tokens=128, temperature=0.3,
@@ -164,7 +223,8 @@ Rust 的 9 个 reply token 与官方逐个相同，`nfe=2` 也一致。这是 to
 - 尚未完成逐层/逐 logit 的官方 PyTorch 数值 oracle。两边 RNG 不同，因此同 seed 的
   token 一致不能推广成任意输入/步数的逐位一致。
 - 当前证据是真实 18 GB 权重上的端到端可运行性、离散契约（prompt token 数、EOS 截断、
-  块长度）和这条 2-step 路径的 token 级一致，不是 bit-exact 或 logit 对齐。
+  块长度）、这条 2-step 路径的 token 级一致，以及 64-step 完整路径的可读输出；
+  不是 bit-exact 或逐 logit 对齐。
 
 ## 性能
 
@@ -175,11 +235,13 @@ CPU 8 threads 实测（1 个 128-token 块，2 次 denoiser forward；prompt 13 
 | safetensors BF16 | 17.6–30.3 s | 10.8 s |
 | GGUF BF16 | 27.9 s | 未单独测 |
 | GGUF Q4_0 | 18.8 s | 9.4 s |
+| GGUF BF16, 64-step full (`stable_stop=0`) | 729.8 s | — |
 
 官方 PyTorch 同 2-step 配置的生成耗时约 954.6 s（不含 24.4 s 权重加载），Rust 路径
 在这些运行中约快 31–54×；这不是逐算子性能对标，且 PyTorch 使用了不同的 CPU 执行路径。
-默认 `steps=64` 会执行最多 64 次 forward/块，CPU 上不适合作为交互式默认；本次只验证小步。
-GPU 未运行。
+默认 `steps=64` 会执行最多 64 次 forward/块，CPU 上不适合作为交互式默认；64-step
+完整路径已实测（729.8 s），默认 `stable_stop=4` 会在 6 次 forward 后提前收敛。
+GPU/Vulkan 已执行但性能未优化。
 
 ## 已知限制
 
@@ -204,4 +266,4 @@ GPU 未运行。
 2. 增加 HTTP 入口和共享的 chat 请求校验。
 3. 完成 Q4_K_M 导出/运行（可用多进程加速参考量化），再评估 Q8_0/Q5_K/Q6_K。
 4. 评估 Vulkan/GPU 算子；当前严格设备模式明确拒绝。
-5. 若要让 64-step 默认可用，需要降低 attention/cache 开销并评估更高效的 CPU 块采样。
+5. 官方 PyTorch 的 64-step 全量 oracle 未运行（成本约 8–9 小时）；后续可在需要时做。

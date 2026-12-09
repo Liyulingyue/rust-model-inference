@@ -90,6 +90,13 @@ PY
   IDs identical; 4-step capital prompt matches BF16 exactly.
 - Q4_K_M conversion: writer implemented, not completed in this run (Python
   reference quantization is slow on 9B parameters).
+- HTTP `/v1/chat/completions`: **passed** non-streaming; `stream=true` is
+  rejected with 400. The response reports 13 prompt / 9 completion tokens.
+- Strict Vulkan BF16: **passed**, same 9 reply IDs; linear projections on the
+  RTX 3060 Ti, attention/embedding on CPU. The current per-forward upload path
+  took 261.02 s, so this is a correctness path, not a performance win.
+- 64-step full (`--steps 64 --stable-stop 0`): **passed**, 64 forwards,
+  `Hello! How can I assist you today?`, `elapsed=729.83s`.
 - Tokenizer/template: **passed** (13 prompt tokens, IDs above).
 - Token-level oracle for this prompt/recipe: **passed**; both implementations
   produce the same 9 IDs.
