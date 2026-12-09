@@ -266,10 +266,11 @@ jobs:
     # repository's `-C target-cpu=native` has to be overridden: "native"
     # describes the runner, not the target.
     #
-    # The gate is soft for now: no big-endian host has built this crate, so
-    # the first run decides whether the dependency chain also builds for
-    # s390x. It turns into a hard gate once that run is green.
-    continue-on-error: true
+    # The gate was soft while it was new: no big-endian host has built this
+    # crate, so the first runs had to decide whether the dependency chain
+    # builds for s390x at all. It found a real error (the attention value
+    # helper was not imported on the fallback path), that is fixed, and the
+    # job is green, so it is a hard gate now.
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4

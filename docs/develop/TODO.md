@@ -1073,8 +1073,9 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       代码要 libc 头文件，本机没有 `s390x-linux-gnu-gcc`，改用 clang 交叉编译）：
       `cargo check --locked --target s390x-unknown-linux-gnu --lib` 与
       `--features vulkan,parity-trace` 都通过（17.6 s），**撤掉修复后同一命令复现 `E0425`**，
-      所以这个门禁确实在编译 BE 分支，不是空跑。CI 作业目前仍是 soft
-      （`continue-on-error: true`），跑绿后再改成硬门禁。
+      所以这个门禁确实在编译 BE 分支，不是空跑。本机这条路径固化成 `scripts/be-check.sh`
+      （脚本里写明了上面两个坑：std 与 rustc 的版本必须一致、`ring` 的 C 代码要交叉编译器）。
+      **CI 作业已从 soft 改成硬门禁**（`continue-on-error` 去掉）：修复后第一次跑就全绿。
       **限制**：BE 只有**编译**门禁，没有 BE 机器，所以 BE 分支的**运行时数值**仍未验证 ——
       `f32_slice` 的 BE 解码、`u32::from_le_bytes` 的字节交换都只编译过，没有跑过。
       `f32_slice` 在 BE 上解码一次的说明已经在 `src/ops/kernel/f32/mod.rs` 的
