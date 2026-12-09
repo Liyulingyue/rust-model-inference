@@ -104,13 +104,13 @@ PCIe 流量，合计约 45 GB，这就是 GPU 空闲的原因。
 | 阶段 | 状态 | 说明 |
 |---|---|---|
 | 1. arena 布局与预算 | 已实现 / 已验证 | `src/vulkan/flung.rs` 的 `plan()` / `fits()`，4 个单测 |
-| 2. 单层录制 | 已实现 / **未验证** | `FlungDeviceGraph::record_layer` 已写出，并为带 KV 前缀的 attention 新增了 `Qwen3Ops::record_diy_attention_full_layered`；还没有设备 oracle 对照，也没有接进采样器 |
+| 2. 单层录制 | 已实现 / **设备对照未通过** | `FlungDeviceGraph::record_layer` 已写出，并为带 KV 前缀的 attention 新增了 `Qwen3Ops::record_diy_attention_full_layered`。设备 oracle（`one_layer_matches_the_host_reference`）显示：调制 LayerNorm 与 QKV 投影和 host 参考差 6e-8，但 **QK norm + RoPE 阶段仍写错行**（设备 Q 的第 2 行拿到的是 K 的第 0 行），所以这一层还没有接进采样器，测试保持 `#[ignore]` 并记录了该偏差 |
 | 3. 34 层 + output head | 未开始 | |
 | 4. 接进采样器 | 未开始 | |
 | 5. prefill 与 GPU 采样 | 未开始 | |
 
-第 2 阶段的代码还没有设备对照，所以运行时路径没有变化：实测的 213.77 s 仍然来自
-逐算子 submit/wait 的路径。
+第 2 阶段的设备对照已经跑起来，并定位到第一个偏差：QK norm + RoPE 阶段的寻址。
+在它修好之前运行时路径没有变化：实测的 213.77 s 仍然来自逐算子 submit/wait 的路径。
 
 ## 分阶段实施
 

@@ -11,7 +11,8 @@
 
 use super::dense::UploadedBuffers;
 use super::ops::{
-    ArenaRegion, GpuMatmulMode, GpuWeightFormat, OperatorBindings, Qwen3Ops, TokenCommands,
+    ArenaRegion, GpuMatmulMode, GpuWeightFormat, GpuWeightLayout, OperatorBindings, Qwen3Ops,
+    TokenCommands,
 };
 use crate::vulkan::{VulkanContext, VulkanError};
 
@@ -249,6 +250,9 @@ pub(crate) struct FlungLayerBindings {
     pub(crate) mlp_down: OperatorBindings,
     /// The Q and K RMSNorm gammas, one buffer each.
     pub(crate) qk_norm: OperatorBindings,
+    /// Whether the projections were uploaded in the transposed float layout.
+    /// Q4 weights are native; the F32 test weights are transposed.
+    pub(crate) transposed: bool,
 }
 
 /// The per-step vectors one FLUNG layer needs.
@@ -359,6 +363,48 @@ impl FlungDeviceGraph {
         self.ops.read_f32_into(self.layout.h, values)
     }
 
+    /// Read any arena region, for the stage-by-stage oracle.
+    pub(crate) fn read_region(
+        &self,
+        region: ArenaRegion,
+        values: &mut [f32],
+    ) -> Result<(), VulkanError> {
+        self.ops.read_f32_into(region, values)
+    }
+
+    /// Upload an F32 weight in the transposed layout the float kernel reads.
+    pub(crate) fn upload_f32_weight(
+        &mut self,
+        values: &[f32],
+        n_in: usize,
+    ) -> Result<OperatorBindings, VulkanError> {
+        let buffer = self.buffers.upload_f32_transposed(values, n_in)?;
+        self.ops.bind_weight_buffers_mode_layout(
+            &[buffer],
+            &[GpuWeightFormat::F32],
+            GpuMatmulMode::Prepared,
+            GpuWeightLayout::Transposed,
+        )
+    }
+
+    /// Fill the (cos, sin) table the interleaved RoPE kernel reads.
+    pub(crate) fn write_rope(
+        &self,
+        positions: &[usize],
+        head_dim: usize,
+        theta: f64,
+    ) -> Result<(), VulkanError> {
+        let mut table = vec![0.0f32; positions.len() * head_dim];
+        for (row, &position) in positions.iter().enumerate() {
+            for lane in 0..head_dim / 2 {
+                let angle = position as f64 * theta.powf(-2.0 * lane as f64 / head_dim as f64);
+                table[row * head_dim + 2 * lane] = angle.cos() as f32;
+                table[row * head_dim + 2 * lane + 1] = angle.sin() as f32;
+            }
+        }
+        self.ops.write_f32(self.layout.rope, &table)
+    }
+
     /// Record one layer into the caller's command buffer.
     ///
     /// The layer never leaves the device: the modulated LayerNorm, the four
@@ -387,6 +433,7 @@ impl FlungDeviceGraph {
             d,
             3 * d,
             rows,
+            weights.transposed,
         )?;
         // QK RMSNorm and the adjacent-pair RoPE, both inside the QKV row.
         self.ops.record_qk_norm_rope_interleaved_rows(
@@ -434,6 +481,7 @@ impl FlungDeviceGraph {
             d,
             d,
             rows,
+            weights.transposed,
         )?;
         self.ops
             .record_adaln_modulate_rows(commands, step.gate1, self.layout.proj, d, rows, d)?;
@@ -449,6 +497,7 @@ impl FlungDeviceGraph {
             d,
             2 * hidden,
             rows,
+            weights.transposed,
         )?;
         let gate = ArenaRegion {
             offset: self.layout.gate_up.offset,
@@ -475,6 +524,7 @@ impl FlungDeviceGraph {
             hidden,
             d,
             rows,
+            weights.transposed,
         )?;
         self.ops
             .record_adaln_modulate_rows(commands, step.gate2, self.layout.down, d, rows, d)?;
@@ -528,6 +578,7 @@ impl FlungDeviceGraph {
         n_in: usize,
         n_out: usize,
         rows: usize,
+        transposed: bool,
     ) -> Result<(), VulkanError> {
         // The Q4 kernels stage the activations in 32-row tiles.
         for start in (0..rows).step_by(32) {
@@ -540,20 +591,32 @@ impl FlungDeviceGraph {
                 offset: output.offset + start * n_out * 4,
                 size: count * n_out * 4,
             };
-            self.ops.record_weight_matmul_rows(
-                commands,
-                bindings,
-                source,
-                self.layout.q8,
-                self.layout.q8_scales,
-                self.layout.q4_1_sums,
-                self.layout.q8k,
-                self.layout.q8k_scales,
-                &[(target, n_out, n_out * 4)],
-                n_in,
-                count,
-                n_in,
-            )?;
+            if transposed {
+                self.ops.record_transposed_float_matmul_rows(
+                    commands,
+                    bindings,
+                    source,
+                    &[(target, n_out, n_out * 4)],
+                    n_in,
+                    count,
+                    n_in,
+                )?;
+            } else {
+                self.ops.record_weight_matmul_rows(
+                    commands,
+                    bindings,
+                    source,
+                    self.layout.q8,
+                    self.layout.q8_scales,
+                    self.layout.q4_1_sums,
+                    self.layout.q8k,
+                    self.layout.q8k_scales,
+                    &[(target, n_out, n_out * 4)],
+                    n_in,
+                    count,
+                    n_in,
+                )?;
+            }
         }
         Ok(())
     }
@@ -575,6 +638,375 @@ mod tests {
             context,
             sequence_length: context,
         }
+    }
+
+    /// The device layer against the host reference.
+    ///
+    /// The modulated LayerNorm and the QKV projection match the host to
+    /// 6e-8, but the QK-norm/RoPE stage still writes the wrong rows: the
+    /// device's Q for row 2 carries the K row of row 0. The layer is therefore
+    /// **not** wired into the sampler yet, and the test stays ignored with
+    /// that divergence recorded until the RoPE addressing is fixed.
+    #[test]
+    #[ignore = "requires a Vulkan device; the QK-norm/RoPE stage still diverges"]
+    fn one_layer_matches_the_host_reference() {
+        use crate::compute::ComputePolicy;
+        use crate::ops::{f16_to_f32, f32_to_f16, rms_norm, silu_mul_approx_inplace};
+
+        let context = ComputePolicy::Vulkan
+            .context()
+            .expect("Vulkan context")
+            .expect("Vulkan device");
+        let config = FlungGraphConfig {
+            d_model: 8,
+            depth: 1,
+            n_heads: 2,
+            head_dim: 4,
+            mlp_hidden: 16,
+            vocab: 32,
+            rows: 4,
+            context: 8,
+            sequence_length: 4,
+        };
+        let d = config.d_model;
+        let heads = config.n_heads;
+        let head_dim = config.head_dim;
+        let hidden = config.mlp_hidden;
+        let rows = config.rows;
+        let theta = 10000.0f64;
+
+        // Deterministic pseudo-random weights.
+        let mut state = 0x1234_5678u32;
+        let mut next = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((state >> 8) as f32 / 16_777_216.0) - 0.5
+        };
+        let qkv_w: Vec<f32> = (0..3 * d * d).map(|_| next()).collect();
+        let proj_w: Vec<f32> = (0..d * d).map(|_| next()).collect();
+        let mlp0_w: Vec<f32> = (0..2 * hidden * d).map(|_| next()).collect();
+        let mlp1_w: Vec<f32> = (0..d * hidden).map(|_| next()).collect();
+        let q_norm: Vec<f32> = (0..head_dim).map(|_| next()).collect();
+        let k_norm: Vec<f32> = (0..head_dim).map(|_| next()).collect();
+        let norm1_scale: Vec<f32> = (0..d).map(|_| next()).collect();
+        let norm1_shift: Vec<f32> = (0..d).map(|_| next()).collect();
+        let norm2_scale: Vec<f32> = (0..d).map(|_| next()).collect();
+        let norm2_shift: Vec<f32> = (0..d).map(|_| next()).collect();
+        let gate1: Vec<f32> = (0..d).map(|_| next()).collect();
+        let gate2: Vec<f32> = (0..d).map(|_| next()).collect();
+        let input: Vec<f32> = (0..rows * d).map(|_| next()).collect();
+        let positions: Vec<usize> = (0..rows).collect();
+
+        let mut graph = FlungDeviceGraph::new(context, config).expect("FLUNG device graph");
+        let weights = FlungLayerBindings {
+            qkv: graph.upload_f32_weight(&qkv_w, d).expect("qkv weight"),
+            proj: graph.upload_f32_weight(&proj_w, d).expect("proj weight"),
+            mlp_gate_up: graph.upload_f32_weight(&mlp0_w, d).expect("mlp weight"),
+            mlp_down: graph
+                .upload_f32_weight(&mlp1_w, hidden)
+                .expect("mlp down weight"),
+            qk_norm: graph.upload_qk_norm(&q_norm, &k_norm).expect("qk norm"),
+            transposed: true,
+        };
+        let step = FlungStepBindings {
+            norm1: graph
+                .upload_pair(&norm1_scale, &norm1_shift)
+                .expect("norm1"),
+            norm2: graph
+                .upload_pair(&norm2_scale, &norm2_shift)
+                .expect("norm2"),
+            gate1: graph.upload_vector(&gate1).expect("gate1"),
+            gate2: graph.upload_vector(&gate2).expect("gate2"),
+        };
+        graph.write_input(&input).expect("write input");
+        graph
+            .write_rope(&positions, head_dim, theta)
+            .expect("write rope");
+        let commands = TokenCommands::begin(context).expect("command buffer");
+        graph
+            .record_layer(&commands, 0, 0, &weights, &step)
+            .expect("record layer");
+        commands.submit_and_wait().expect("submit");
+        let mut device = vec![0.0f32; rows * d];
+        graph.read_output(&mut device).expect("read output");
+
+        let (host, host_h1, host_qkv, host_q, host_k, host_attn) = host_layer(
+            &config,
+            &input,
+            &qkv_w,
+            &proj_w,
+            &mlp0_w,
+            &mlp1_w,
+            &q_norm,
+            &k_norm,
+            &norm1_scale,
+            &norm1_shift,
+            &norm2_scale,
+            &norm2_shift,
+            &gate1,
+            &gate2,
+            &positions,
+            theta,
+        );
+        // Stage-by-stage: the first divergence names the broken stage.
+        let mut device_x = vec![0.0f32; rows * d];
+        graph
+            .read_region(graph.layout().x, &mut device_x)
+            .expect("read x");
+        let x_worst = device_x
+            .iter()
+            .zip(&input)
+            .map(|(left, right)| (left - right).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!("arena x diff: {x_worst}");
+        let mut device_h1 = vec![0.0f32; rows * d];
+        graph
+            .read_region(graph.layout().h1, &mut device_h1)
+            .expect("read h1");
+        let h1_worst = device_h1
+            .iter()
+            .zip(&host_h1)
+            .map(|(left, right)| (left - right).abs())
+            .fold(0.0f32, f32::max);
+        let mut device_qkv = vec![0.0f32; rows * 3 * d];
+        graph
+            .read_region(graph.layout().qkv, &mut device_qkv)
+            .expect("read qkv");
+        let qkv_worst = device_qkv
+            .iter()
+            .zip(&host_qkv)
+            .map(|(left, right)| (left - right).abs())
+            .fold(0.0f32, f32::max);
+        // The device rotates Q and K in place, so only V is directly comparable.
+        let mut value_worst = 0.0f32;
+        for row in 0..rows {
+            for index in 0..d {
+                value_worst = value_worst.max(
+                    (device_qkv[row * 3 * d + 2 * d + index]
+                        - host_qkv[row * 3 * d + 2 * d + index])
+                        .abs(),
+                );
+            }
+        }
+        // The Q and K halves carry the rope, so compare them with the rotated
+        // reference instead.
+        let mut qk_worst = 0.0f32;
+        for row in 0..rows {
+            for index in 0..d {
+                qk_worst = qk_worst
+                    .max((device_qkv[row * 3 * d + index] - host_q[row * d + index]).abs())
+                    .max((device_qkv[row * 3 * d + d + index] - host_k[row * d + index]).abs());
+            }
+        }
+        let mut device_attn = vec![0.0f32; rows * d];
+        graph
+            .read_region(graph.layout().attn, &mut device_attn)
+            .expect("read attn");
+        let attn_worst = device_attn
+            .iter()
+            .zip(&host_attn)
+            .map(|(left, right)| (left - right).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!("stage diffs: x={x_worst} h1={h1_worst} qkv_v={value_worst} qk={qk_worst} attn={attn_worst}");
+        let scale = host
+            .iter()
+            .fold(0.0f32, |peak, value| peak.max(value.abs()))
+            .max(1.0);
+        let worst = device
+            .iter()
+            .zip(&host)
+            .map(|(left, right)| (left - right).abs())
+            .fold(0.0f32, |worst, value| worst.max(value));
+        assert!(
+            worst <= 2e-2 * scale,
+            "device layer differs from the host reference: worst {worst} (scale {scale})"
+        );
+
+        // The device path must not be a constant: a wrong wiring still
+        // produces finite numbers.
+        assert!(device.iter().all(|value| value.is_finite()));
+        assert!(worst > 0.0, "the reference and the device agree exactly");
+    }
+
+    /// The host reference for one FLUNG layer.
+    ///
+    /// It mirrors the official implementation: a modulated LayerNorm, the
+    /// fused QKV projection, the QK RMSNorm with the adjacent-pair RoPE, the
+    /// attention over the block, the gated residual and the SwiGLU MLP. The
+    /// device rounds Q and K to F16 when it stages them, so the reference does
+    /// the same.
+    #[allow(clippy::too_many_arguments)]
+    fn host_layer(
+        config: &FlungGraphConfig,
+        input: &[f32],
+        qkv_w: &[f32],
+        proj_w: &[f32],
+        mlp0_w: &[f32],
+        mlp1_w: &[f32],
+        q_norm: &[f32],
+        k_norm: &[f32],
+        norm1_scale: &[f32],
+        norm1_shift: &[f32],
+        norm2_scale: &[f32],
+        norm2_shift: &[f32],
+        gate1: &[f32],
+        gate2: &[f32],
+        positions: &[usize],
+        theta: f64,
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+        use crate::ops::{f16_to_f32, f32_to_f16, rms_norm, silu_mul_approx_inplace};
+        let d = config.d_model;
+        let heads = config.n_heads;
+        let head_dim = config.head_dim;
+        let hidden = config.mlp_hidden;
+        let rows = config.rows;
+
+        let matmul = |input: &[f32], rows: usize, weight: &[f32], n_in: usize, n_out: usize| {
+            let mut output = vec![0.0f32; rows * n_out];
+            for row in 0..rows {
+                for out in 0..n_out {
+                    let mut sum = 0.0f32;
+                    for index in 0..n_in {
+                        sum += input[row * n_in + index] * weight[out * n_in + index];
+                    }
+                    output[row * n_out + out] = sum;
+                }
+            }
+            output
+        };
+        let layernorm = |row: &[f32], scale: &[f32], shift: &[f32]| {
+            let width = row.len();
+            let mean = row.iter().sum::<f32>() / width as f32;
+            let variance = row
+                .iter()
+                .map(|value| {
+                    let centered = *value - mean;
+                    centered * centered
+                })
+                .sum::<f32>()
+                / width as f32;
+            let norm = 1.0 / (variance + 1e-6).sqrt();
+            (0..width)
+                .map(|index| (row[index] - mean) * norm * scale[index] + shift[index])
+                .collect::<Vec<f32>>()
+        };
+
+        // Modulated LayerNorm, then the fused QKV projection.
+        let mut hidden_state = input.to_vec();
+        let normalized: Vec<f32> = (0..rows)
+            .flat_map(|row| {
+                layernorm(
+                    &hidden_state[row * d..(row + 1) * d],
+                    norm1_scale,
+                    norm1_shift,
+                )
+            })
+            .collect();
+        let qkv = matmul(&normalized, rows, qkv_w, d, 3 * d);
+
+        // QK RMSNorm and the adjacent-pair RoPE.
+        let mut queries = vec![0.0f32; rows * d];
+        let mut keys = vec![0.0f32; rows * d];
+        let mut values = vec![0.0f32; rows * d];
+        let mut scratch = vec![0.0f32; head_dim];
+        for row in 0..rows {
+            for head in 0..heads {
+                let base = row * d + head * head_dim;
+                rms_norm(&qkv[base..base + head_dim], &q_norm, &mut scratch, 1e-6);
+                queries[base..base + head_dim].copy_from_slice(&scratch);
+                rms_norm(
+                    &qkv[row * d + d + head * head_dim..row * d + d + head * head_dim + head_dim],
+                    &k_norm,
+                    &mut scratch,
+                    1e-6,
+                );
+                keys[base..base + head_dim].copy_from_slice(&scratch);
+            }
+            for head in 0..heads {
+                let base = row * d + head * head_dim;
+                for lane in 0..head_dim / 2 {
+                    let angle =
+                        positions[row] as f64 * theta.powf(-2.0 * lane as f64 / head_dim as f64);
+                    let (cosine, sine) = (angle.cos() as f32, angle.sin() as f32);
+                    let first = base + 2 * lane;
+                    let (a, b) = (queries[first], queries[first + 1]);
+                    queries[first] = a * cosine - b * sine;
+                    queries[first + 1] = a * sine + b * cosine;
+                    let (a, b) = (keys[first], keys[first + 1]);
+                    keys[first] = a * cosine - b * sine;
+                    keys[first + 1] = a * sine + b * cosine;
+                }
+            }
+            values[row * d..(row + 1) * d].copy_from_slice(&qkv[row * d + 2 * d..row * d + 3 * d]);
+        }
+        // The device stages Q and K through F16.
+        for value in queries.iter_mut().chain(keys.iter_mut()) {
+            *value = f16_to_f32(f32_to_f16(*value));
+        }
+
+        // Attention over the block.
+        let mut attention = vec![0.0f32; rows * d];
+        for row in 0..rows {
+            for head in 0..heads {
+                let base = row * d + head * head_dim;
+                let mut scores = vec![0.0f32; rows];
+                for key in 0..rows {
+                    let key_base = key * d + head * head_dim;
+                    let mut sum = 0.0f32;
+                    for index in 0..head_dim {
+                        sum += queries[base + index] * keys[key_base + index];
+                    }
+                    scores[key] = sum / (head_dim as f32).sqrt();
+                }
+                let maximum = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut total = 0.0f32;
+                for score in scores.iter_mut() {
+                    *score = (*score - maximum).exp();
+                    total += *score;
+                }
+                for score in scores.iter_mut() {
+                    *score /= total;
+                }
+                for key in 0..rows {
+                    let key_base = key * d + head * head_dim;
+                    for index in 0..head_dim {
+                        attention[base + index] += scores[key] * values[key_base + index];
+                    }
+                }
+            }
+        }
+
+        // The output projection and the gated residual.
+        let projected = matmul(&attention, rows, proj_w, d, d);
+        for row in 0..rows {
+            for index in 0..d {
+                hidden_state[row * d + index] += gate1[index] * projected[row * d + index];
+            }
+        }
+        // The second modulated LayerNorm and the MLP.
+        let normalized2: Vec<f32> = (0..rows)
+            .flat_map(|row| {
+                layernorm(
+                    &hidden_state[row * d..(row + 1) * d],
+                    norm2_scale,
+                    norm2_shift,
+                )
+            })
+            .collect();
+        let gate_up = matmul(&normalized2, rows, mlp0_w, d, 2 * hidden);
+        let mut gated = vec![0.0f32; rows * hidden];
+        let mut gate_up = gate_up;
+        for row in 0..rows {
+            let (gate, up) = gate_up[row * 2 * hidden..(row + 1) * 2 * hidden].split_at_mut(hidden);
+            silu_mul_approx_inplace(gate, up);
+            gated[row * hidden..(row + 1) * hidden].copy_from_slice(up);
+        }
+        let down = matmul(&gated, rows, mlp1_w, hidden, d);
+        for row in 0..rows {
+            for index in 0..d {
+                hidden_state[row * d + index] += gate2[index] * down[row * d + index];
+            }
+        }
+        (hidden_state, normalized, qkv, queries, keys, attention)
     }
 
     #[test]

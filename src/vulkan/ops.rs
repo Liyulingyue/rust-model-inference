@@ -7432,7 +7432,7 @@ impl<'a> Qwen3Ops<'a> {
         // the same row rather than separate blocks.
         let k = kv_source.shifted(q_heads * head_dim * 4);
         let v = kv_source.shifted(2 * q_heads * head_dim * 4);
-        self.record_kv_write_rows(
+        self.record_kv_write_rows_f32(
             commands,
             k,
             v,
@@ -7492,6 +7492,24 @@ impl<'a> Qwen3Ops<'a> {
             commands.dispatch(x, y, z);
             commands.barrier();
         }
+        // The probabilities and the value reduction read the same cache slot
+        // the scores used, so the whole block stays on the device.
+        self.record_softmax_f32_rows(commands, scores, q_heads, position, rows, true)?;
+        self.record_attention_values_f32_kv_rows(
+            commands,
+            scores,
+            cache_v,
+            output,
+            layer,
+            layer_count,
+            position,
+            capacity,
+            q_heads,
+            kv_heads,
+            head_dim,
+            rows,
+            true,
+        )?;
         Ok(())
     }
 
