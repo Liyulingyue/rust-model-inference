@@ -525,5 +525,7 @@ impl Model {
 /// should ride along with another one.
 pub(super) fn session_dispatch_count(model: &Model) -> Result<u32, String> {
     let session = PivoDevice::session(model)?;
-    Ok(session.as_ref().map_or(0, |device| device.runtime.dispatch_count()))
+    Ok(session
+        .as_ref()
+        .map_or(0, |device| device.runtime.dispatch_count()))
 }

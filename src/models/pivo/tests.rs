@@ -683,8 +683,7 @@ fn device_encoder_cost() {
 
                 let start = std::time::Instant::now();
                 device.encode_on_device(&stream, 0).unwrap();
-                device_best[index] =
-                    device_best[index].min(start.elapsed().as_secs_f64() * 1000.0);
+                device_best[index] = device_best[index].min(start.elapsed().as_secs_f64() * 1000.0);
             }
         }
     }
