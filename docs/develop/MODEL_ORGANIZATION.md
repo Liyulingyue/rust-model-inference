@@ -103,7 +103,7 @@ src/models/{model_name}/
 | **spark** | trunk/{config, forward, weights, session（在 forward.rs 内）}（豁免：session 不分文件） | 无 | Spark 2.5（Xunfei）；fused QKV、SWA + full-attn 混合、per-head sigmoid gate、GeGLU FFN |
 | **qwen3** | trunk/{config, weights, forward, session, tests, prefill, util, positions} | `asr/`、`tts/`、`vision/`（`vision/clip_config.rs`） | §8 Step 3 完成；顶层另有 `embedding.rs` / `omni.rs` / `text.rs` / `hunyuan.rs` 4 个 CLI 包装（§9 待迁移） |
 | **qwen35** | trunk/{config, weights, forward, session, scratch, tests, util, positions} | `vision/{mod.rs, clip_config.rs}` | §8 Step 4 完成；vision/mod.rs 2926 行超 §2.2 警戒线（§9 待拆） |
-| **qwen4** | 复用 qwen35 trunk 的 GDN/attention/MoE；自有 config/weights/forward/scratch/qsa/MTP | 复用 Qwen 图像编码器 | Qwen4 专属实现全在本目录，trunk 只保留窄分发钩子 |
+| **qwen4** | 入口 + forward；变体数据（config/weights/scratch/QSA/MTP）与共享 trunk 同层 | 复用 Qwen 图像编码器 | trunk 不反向引用 `models::qwen4`；Vulkan 适配在 `src/vulkan/qwen4.rs` |
 | **gemma4** | trunk/{config, weights, forward, session, scratch, tests} | `asr/{mod, config}`、`vision/{mod, config}`、`app.rs`（编排）、`contract.rs`（架构契约）、`tests.rs` | §8 完成；`app.rs` 实为模型级 CLI 编排层（应迁到 `src/app/gemma4.rs`，§9 待迁移）；`pub use asr as audio` 兼容旧调用路径 |
 
 ### 4.2 多模态/专用（无标准 trunk）

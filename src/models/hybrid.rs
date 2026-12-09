@@ -38,7 +38,7 @@ impl<'a> HybridTextModel<'a> {
     pub fn trunk(&self) -> &HybridTrunk<'a> {
         match self {
             Self::Qwen35(model) => model,
-            Self::Qwen4(model) => model.trunk(),
+            Self::Qwen4(model) => model,
             Self::Edge0(model) => &model.trunk,
             Self::SenseNova(model) => &model.trunk,
         }

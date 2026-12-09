@@ -20,13 +20,14 @@
 
 ## 代码结构
 
-- [Qwen4 入口](../../src/models/qwen4/mod.rs) 只接收 `qwen4exp` GGUF；[架构分发](../../src/models/hybrid.rs) 保留独立 Qwen4 变体。
-- [Qwen4 config](../../src/models/qwen4/config.rs) 解析并验证 HC/QSA/PLE/MTP metadata。
-- [Qwen4 weights](../../src/models/qwen4/weights.rs) 加载模型专属张量，包括合并张量切分、PLE 和可选 MTP。
-- [Qwen4 forward](../../src/models/qwen4/forward.rs)、[scratch](../../src/models/qwen4/scratch.rs)、
-  [MTP session](../../src/models/qwen4/mtp_session.rs) 实现前向、专属工作区和 draft 验证/回放。
-- [Qwen3.5 trunk](../../src/models/qwen35/trunk/mod.rs) 的 GDN、attention、MoE 和会话逻辑由 Qwen4 直接复用；
-  Qwen4 专属实现不放在那里。
+- [Qwen4 入口](../../src/models/qwen4/mod.rs)：只接收 `qwen4exp` GGUF 的构造器和类型别名；[架构分发](../../src/models/hybrid.rs) 保留独立 Qwen4 变体。
+- [Qwen4 前向](../../src/models/qwen4/forward.rs)：HC 残差流、HC mix/combine、PLE 注入，复用共享 GDN/attention/MoE。
+- 变体数据与共享 trunk 同层，因为 trunk 的配置、权重、scratch 和会话直接持有它们：
+  [config](../../src/models/qwen35/trunk/config.rs)（`Qwen4Params`）、[weights](../../src/models/qwen35/trunk/weights.rs)、
+  [scratch](../../src/models/qwen35/trunk/scratch.rs)、[QSA](../../src/models/qwen35/trunk/qwen4_qsa.rs)、
+  [MTP 驱动](../../src/models/qwen35/trunk/session/qwen4_mtp.rs)。
+- [Vulkan 输出适配](../../src/vulkan/qwen4.rs) 在 `vulkan` 模块下，不在模型模块里。
+- 分层规则：`models::qwen35::trunk` 不引用 `models::qwen4`；Qwen4 只单向依赖 trunk。
 - `src/core/loader.rs`：split GGUF（`*-00001-of-000NN`）合并加载。
 - `src/core/tokenizer/mod.rs`：`qwen4` pre-tokenizer + `ignore_merges`。
 

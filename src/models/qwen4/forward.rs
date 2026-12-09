@@ -10,9 +10,9 @@
 //! QSA keeps every causal cell while the completed pools fit its budget;
 //! otherwise the shared attention reads only the selected full pools and tail.
 
-use super::config::Qwen4Params;
 use crate::core::scratchpad::KvCache;
 use crate::core::thread_pool::ComputePool;
+use crate::models::qwen35::trunk::config::Qwen4Params;
 use crate::models::qwen35::trunk::moe::forward_qwen35moe_token;
 use crate::models::qwen35::trunk::scratch::Qwen35Scratchpad;
 use crate::models::qwen35::trunk::weights::HybridTrunk;
@@ -118,7 +118,7 @@ impl<'a> HybridTrunk<'a> {
             let qs = scratch.qwen4.as_mut().unwrap();
             let stream_width = hc * n_embd;
             let raw_last = &qs.hc_res[(n_tokens - 1) * stream_width..n_tokens * stream_width];
-            if crate::models::qwen4::device::VulkanOutput::try_forward(
+            if crate::vulkan::qwen4::VulkanOutput::try_forward(
                 &mut qs.vulkan_output,
                 &self.output_weight,
                 last,

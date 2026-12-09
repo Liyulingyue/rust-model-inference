@@ -1,15 +1,13 @@
 //! Qwen4 speculative session operations, separate from Qwen3.5's GDN replay.
 
-use crate::core::prefill::prefill_chunks;
-use crate::core::scratchpad::KvCache;
-use crate::core::thread_pool::ComputePool;
-use crate::models::qwen35::trunk::session::{
-    HybridSession, HybridTrunkModel, MtpGeneration, MtpStep,
+use super::{
+    prefill_chunks, HybridSession, HybridTrunk, HybridTrunkModel, KvCache, MtpGeneration, MtpStep,
+    Qwen35Scratchpad,
 };
-use crate::models::qwen35::trunk::{HybridTrunk, Qwen35Scratchpad};
+use crate::core::thread_pool::ComputePool;
 use crate::ops::sampling::argmax;
 
-pub(in crate::models) struct Qwen4DraftState {
+pub(super) struct Qwen4DraftState {
     kv: KvCache,
     scratch: Qwen35Scratchpad,
     /// Next committed physical row; speculative proposals never advance it.
@@ -94,7 +92,7 @@ impl Qwen4DraftState {
 }
 
 impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
-    pub(in crate::models) fn qwen4_prefill_mtp(
+    pub(super) fn qwen4_prefill_mtp(
         &mut self,
         tokens: &[u32],
         positions: &[[usize; 4]],
@@ -120,7 +118,7 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
         }
         #[cfg(feature = "vulkan")]
         if let Some(scratch) = self.scratch.qwen4.as_mut() {
-            crate::models::qwen4::device::VulkanOutput::disable_mixer_for_mtp(
+            crate::vulkan::qwen4::VulkanOutput::disable_mixer_for_mtp(
                 &mut scratch.vulkan_output,
                 &self.model.trunk().output_weight,
             );
@@ -138,7 +136,7 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
         Ok(logits)
     }
 
-    pub(in crate::models) fn qwen4_generate_mtp(
+    pub(super) fn qwen4_generate_mtp(
         &mut self,
         logits: &[f32],
         max_tokens: usize,
@@ -278,7 +276,7 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
 mod tests {
     use super::*;
     use crate::compute::ComputePolicy;
-    use crate::models::qwen4::tests::tiny_qwen4_mtp_model;
+    use crate::models::qwen35::trunk::tests::tiny_qwen4_mtp_model;
     use std::sync::Arc;
 
     fn close(a: &[f32], b: &[f32]) {

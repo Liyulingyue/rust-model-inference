@@ -3,10 +3,9 @@
 //! See llama.cpp qwen4exp.cpp build_qsa_sel at the Qwen4 oracle pin. The
 //! indexer selects original KV rows, not pooled values for the main attention.
 
-use super::config::Qwen4Params;
 use crate::core::tensor::TensorSource;
 use crate::core::thread_pool::ComputePool;
-use crate::models::qwen35::trunk::config::Qwen35Config;
+use crate::models::qwen35::trunk::config::{Qwen35Config, Qwen4Params};
 use crate::models::qwen35::trunk::weights::{load_weight, load_weight_f32};
 use crate::ops::kernel::{PreparedRows, Weight};
 use crate::ops::{dot_f32, rms_norm_inplace, rope_mrope_interleaved, rope_neox_inplace};

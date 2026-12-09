@@ -19,6 +19,7 @@ pub mod forward;
 pub mod moe;
 pub(crate) mod mtp;
 pub mod positions;
+pub(crate) mod qwen4_qsa;
 pub mod scratch;
 pub mod session;
 pub mod tests;

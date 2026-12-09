@@ -29,7 +29,7 @@ use crate::models::dflash::DflashSession;
 #[cfg(feature = "vulkan")]
 use crate::vulkan::qwen35::{commit_shadow_state_chunk, Qwen35VulkanSession};
 
-use crate::models::qwen4::mtp_session::Qwen4DraftState;
+mod qwen4_mtp;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Qwen35DenseKvSnapshot {
@@ -58,9 +58,9 @@ impl Qwen35DenseKvSnapshot {
 /// Construction validates the model is loaded (no extra work) and allocates
 /// the cache and scratchpad sized for `model.config.n_ctx`.
 pub struct HybridSession<'a, 'm, M: HybridTrunkModel<'m>> {
-    pub(in crate::models) model: &'a mut M,
+    model: &'a mut M,
     source_lifetime: PhantomData<&'m ()>,
-    pub(in crate::models) capacity: usize,
+    capacity: usize,
     compute_policy: ComputePolicy,
     kv_cache: KvCache,
     /// The MTP draft head's own KV cache. One layer, as in llama.cpp: the
@@ -68,7 +68,7 @@ pub struct HybridSession<'a, 'm, M: HybridTrunkModel<'m>> {
     /// attends over the drafted positions and not over the target's keys.
     /// `None` when the checkpoint has no MTP head.
     mtp_cache: Option<KvCache>,
-    pub(in crate::models) qwen4_draft: Option<Box<Qwen4DraftState>>,
+    qwen4_draft: Option<Box<qwen4_mtp::Qwen4DraftState>>,
     /// The hidden state of the position before the next committed one: the
     /// MTP head pairs a token with the hidden state of the *previous*
     /// position, so the first row of a batch needs the last row of the
@@ -96,17 +96,17 @@ pub struct HybridSession<'a, 'm, M: HybridTrunkModel<'m>> {
     /// Whether the last forward projected the logits of every row, so that
     /// the verification can read them instead of projecting them again.
     mtp_logits_ready: bool,
-    pub(in crate::models) scratch: Qwen35Scratchpad,
-    pub(in crate::models) prefill_batch_size: usize,
-    pub(in crate::models) pool: Arc<ComputePool>,
+    scratch: Qwen35Scratchpad,
+    prefill_batch_size: usize,
+    pool: Arc<ComputePool>,
     /// Next logical mrope position to assign during incremental decode.
     /// Updated by callers that manage their own generation loop
     /// (see `step_with_tokens`). Vision-augmented flows set this explicitly
     /// via `step(embeddings, n_tokens, positions)` because image tokens
     /// consume multiple positions.
-    pub(in crate::models) next_position: usize,
-    pub(in crate::models) processed_tokens: usize,
-    pub(in crate::models) last_step_tokens: usize,
+    next_position: usize,
+    processed_tokens: usize,
+    last_step_tokens: usize,
     /// Token ids handed to the next `step` call by `step_with_tokens`; Qwen4
     /// consumes them for the PLE n-gram hash.
     pending_tokens: Option<Vec<u32>>,
@@ -351,7 +351,10 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
         let scratch = {
             let mut scratch = scratch;
             if let Some(qwen4) = &mut scratch.qwen4 {
-                qwen4.init_device(compute_policy, &model.trunk().output_weight);
+                qwen4.vulkan_output = crate::vulkan::qwen4::VulkanOutput::for_session(
+                    compute_policy,
+                    &model.trunk().output_weight,
+                );
             }
             scratch
         };
@@ -642,7 +645,7 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
     /// to say what it would have produced at each drafted position. The
     /// rows are the target's normalized hidden states of the last chunk, so
     /// this only works after a forward that kept them.
-    pub(in crate::models) fn logits_row(&mut self, row: usize) -> Result<Vec<f32>, String> {
+    fn logits_row(&mut self, row: usize) -> Result<Vec<f32>, String> {
         let trunk = self.model.trunk();
         let n_embd = trunk.config.n_embd;
         let vocab = trunk.config.vocab_size;
@@ -932,7 +935,7 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
     /// The state is tens of megabytes, so the backup keeps its buffers
     /// between rounds and only the contents are copied. It is flat (the
     /// layers back to back) because that is the layout the device keeps.
-    pub(in crate::models) fn save_mtp_state(&mut self) {
+    fn save_mtp_state(&mut self) {
         let conv_len: usize = self.scratch.conv_states.iter().map(Vec::len).sum();
         let ssm_len: usize = self.scratch.ssm_states.iter().map(Vec::len).sum();
         let backup = self
@@ -955,7 +958,7 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
     }
 
     /// Put the recurrent state back after a rejected draft.
-    pub(in crate::models) fn restore_mtp_state(&mut self) {
+    fn restore_mtp_state(&mut self) {
         let Some((conv, ssm)) = self.mtp_state_backup.as_ref() else {
             return;
         };
@@ -1185,7 +1188,8 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
         let mut fresh = Qwen35Scratchpad::new(cfg, self.capacity.min(self.prefill_batch_size));
         #[cfg(feature = "vulkan")]
         if let (Some(new), Some(old)) = (&mut fresh.qwen4, &mut self.scratch.qwen4) {
-            new.preserve_device_from(old);
+            // Uploaded head weights are immutable; only CPU sequence state resets.
+            new.vulkan_output = old.vulkan_output.take();
         }
         std::mem::swap(&mut self.scratch, &mut fresh);
         // `fresh` is dropped here, freeing its buffers
@@ -1421,7 +1425,10 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
             let mut working_ssm = self.scratch.ssm_states.clone();
             let ple_backup = if needs_ple {
                 let q4 = self.scratch.qwen4.as_mut().expect("Qwen4 session scratch");
-                Some(q4.append_ple_chunk(base, &token_ids.as_ref().unwrap()[range.clone()]))
+                debug_assert_eq!(q4.ple_tokens.len(), base);
+                q4.ple_tokens
+                    .extend_from_slice(&token_ids.as_ref().unwrap()[range.clone()]);
+                Some(q4.ple_conv_state.clone())
             } else {
                 None
             };
@@ -1464,7 +1471,8 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
                 Err(error) => {
                     if let Some(ple_backup) = ple_backup {
                         let q4 = self.scratch.qwen4.as_mut().expect("Qwen4 session scratch");
-                        q4.rollback_ple_chunk(base, ple_backup);
+                        q4.ple_tokens.truncate(base);
+                        q4.ple_conv_state = ple_backup;
                     }
                     #[cfg(feature = "vulkan")]
                     if let Some(gpu_error) = gpu_error {
