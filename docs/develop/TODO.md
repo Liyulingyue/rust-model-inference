@@ -3051,8 +3051,10 @@ arch 的**文本路**真的可用：
 
 ### TODO-049: `GpuLinear` 的 runtime 缓存按**权重指针**分桶，多权重模型按权重数付管线创建费
 
-**状态**：2026-12-08 完成 1–3（形状共享、Drop 释放权重、数值测试）；fence 批处理和
-ZDT/EG2 真实权重计时仍待。
+**状态：HOLD ON（2026-12-09）**：形状共享 runtime 已实现、测试通过；RTX 3060 Ti 上
+ZDT Q4_K_M 的真实 old-main/PR A/B 没有可测收益（旧/新 prefill、decode 均在噪声内）。
+保留为 aarch64 / EG2 等 runtime 创建昂贵平台的参考实现；只有目标平台真实测到
+首请求/prefill 收益后再合并。fence 批处理、EG2/aarch64 计时仍待。
 
 > **2026-11-06 补充（EmbeddingGemma-2）**：同一根因在 EG2 上更明显。EG2 的文本塔
 > 有 24 层 × 约 6 个权重 = 约 145 个投影，每个都重建一次 `BatchedLinearRuntime`，
@@ -3117,8 +3119,22 @@ if state.as_ref().is_none_or(|cached| {
   ×2：314×226，约 365 s（含加载；Auto），观察到显存约 2.1 GB；相对 Q8_0 输出
   PSNR `44.15 dB`、max RGB error `22`。Q4_0 明显更省显存/更快，但这是 Q4-vs-Q8
   差异，不是官方参考验收。
-- 未做：第 4 条 fence 批处理；也没有 ZDT/EG2 的真实权重端到端计时。共享 runtime
-  在并发 `Weight` 上的压力测试和 descriptor capacity 耗尽的回退策略仍需补。
+- 2026-12-09 真实 **ZDTaichu5.0 Q4_K_M + BF16 mmproj**（SHA-256 `83bda0ff…a4ac2f0`
+  / `96f58047…6b9684`）在 RTX 3060 Ti 上也跑通：275 prompt（256 vision
+  placeholders），prefill `14.40 s`、42 decode `3.99 s`（`10.5 t/s`），
+  session init `2.65 s`，观察到显存约 5.8 GB；输出正常描述。这个才是 TODO-049
+  目标形状的真实多权重模型验证；仍不是 before/after 计时。
+- 2026-12-09 做了真正的 before/after：用同一台机器、同一 ZDT Q4_K_M 输入，
+  对比 `b333f80e`（旧 main）与 PR 分支各 2 次：
+  - 旧：prefill `14.494/14.542 s`，decode `3.937/3.969 s`，total `18.443/18.519 s`
+  - 新：prefill `14.492/14.500 s`，decode `4.005/3.973 s`，total `18.505/18.481 s`
+  - 输出文本一致，130 个 GPU 投影都实际走了设备。
+  **在 RTX 3060 Ti 上没有可测收益**；差异在噪声内。说明 `BatchedLinearRuntime::new`
+  在这块 NVIDIA 卡上远没有 aarch64 的 213 ms/次那么贵，runtime 创建不是这里的瓶颈。
+  `27.6 s → ~2 s` 是 aarch64 的观察，不能外推到这张卡。
+- 未做：第 4 条 fence 批处理；EG2 的 before/after 和 aarch64 复测仍未做。
+  共享 runtime 在并发 `Weight` 上的压力测试和 descriptor capacity 耗尽的回退策略
+  仍需补。
 
 **待办**：
 
