@@ -1861,6 +1861,21 @@ impl Qwen35VulkanSession {
         )
     }
 
+    /// Submit the recorded dispatches before a trace reads the arena.
+    ///
+    /// On a device with its own memory the arena is copied into a staging
+    /// buffer by the device and the read waits for that copy. On a device
+    /// that shares the host memory the arena is mapped, and the host copy
+    /// would read whatever the last submission left there -- the values of
+    /// the previous visit, not the ones the recorded commands produce.
+    #[cfg(feature = "parity-trace")]
+    fn submit_before_trace(&self, commands: &mut TokenCommands<'_>) -> Result<(), VulkanError> {
+        if self.ops.arena_needs_staging() {
+            commands.submit_and_reopen()?;
+        }
+        Ok(())
+    }
+
     /// Read a region back and record it as a checkpoint.
     ///
     /// The read goes through the command buffer the caller is recording into:
@@ -1879,6 +1894,7 @@ impl Qwen35VulkanSession {
     ) -> Result<(), VulkanError> {
         if crate::parity_trace::enabled(name) {
             let mut values = vec![0.0; count];
+            self.submit_before_trace(commands)?;
             commands.read_f32_region(&self.ops, region, &mut values)?;
             if ids {
                 for value in &mut values {
@@ -1902,6 +1918,7 @@ impl Qwen35VulkanSession {
         width: usize,
     ) -> Result<(), VulkanError> {
         let mut values = vec![0.; rows * width];
+        self.submit_before_trace(commands)?;
         commands.read_f32_region(&self.ops, region, &mut values)?;
         crate::parity_trace::report(crate::parity_trace::checkpoint_rows(
             name,

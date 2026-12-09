@@ -176,3 +176,30 @@ def test_activation_reference_wraps_output_head_and_keeps_other_modules(tmp_path
         block_sum = np.float32(157) * scale
         expected = np.float32(np.float16(block_sum)) * 8 * np.array([1.25, -2.5])
         np.testing.assert_allclose(actual.detach().numpy(), np.broadcast_to(expected, (2, 2)), rtol=1e-6)
+
+
+def test_activation_recipe_records_the_reciprocal_the_codes_actually_use():
+    """The recorded recipe must be the one the QDQ really applies.
+
+    The reciprocal is platform dependent and the two variants differ by one
+    F32 ULP, so a fixture generated on another host describes a slightly
+    different trajectory. The provenance therefore names the variant, and this
+    test keeps the name and the computation from drifting apart.
+    """
+    from tools.oracle.shared.q8_0_activation import (
+        q8_0_activation_blocks,
+        q8_0_reciprocal_recipe,
+    )
+
+    recipe = q8_0_reciprocal_recipe()
+    blocks = np.linspace(-3.0, 5.0, 64, dtype=np.float32).reshape(2, 32)
+    codes, scale = q8_0_activation_blocks(blocks)
+    maximum = np.max(np.abs(blocks), axis=-1, keepdims=True)
+    if recipe["reciprocal"] == "127/max":
+        inverse = np.divide(np.float32(127), maximum, out=np.zeros_like(maximum), where=maximum != 0)
+    else:
+        inverse = np.divide(np.float32(1), scale, out=np.zeros_like(scale), where=scale != 0)
+    expected = np.rint(np.clip(blocks * inverse, -127, 127))
+    np.testing.assert_array_equal(codes, expected.astype(np.int8))
+    assert recipe["scale_storage"] == "f16"
+    assert recipe["rounding"] in ("nearest-even", "away-from-zero")
