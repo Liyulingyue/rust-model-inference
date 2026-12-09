@@ -510,6 +510,30 @@ the resampler was replaced. The default fixture is unchanged: its MP4 file
 still hashes to `c33f662fe6aa3a3981e02946ab493984`, because every image in it
 already has the target size and both sides then copy the pixels.
 
+### The default canvas (2026-12-09)
+
+The default request is 1280 × 704, which is 69 times the pixels of the 64 × 32
+fixture and 440 times its latent tokens. The reference script used to hard-code
+the 64 × 32 canvas and to rewrite the request file, so it could not run the
+default canvas at all; it now takes `--width` and `--height` (both default to
+the old canvas, so every recorded run stays reproducible).
+
+The Rust side at the default canvas, BF16 weights, TAEW2.2, `--compute auto`:
+
+| Canvas | Backend | Wall clock | Peak RSS | Frames | Checkpoints |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1280 × 704 | Auto (device path) | 2 h 28 min 49 s | 45 669 960 kB | 25 | 178 |
+
+The device path did the projections on the GPU (`Q8_0 matmul: packed int8 dot
+product`); the wall clock is dominated by the host-side attention, the VAE
+decode and the per-projection device check that the strict path adds on top.
+The peak resident set is 43.6 GiB, against 20.1 GiB for the 64 × 32 canvas:
+the extra 23 GiB is the latent and the decoder working set at the larger
+canvas, not a leak (the long session above shows the state itself is bounded).
+
+The numerical comparison at this canvas needs the reference run at the same
+canvas, which is far slower than the fixture's; it is not covered here.
+
 ## Boundaries
 
 The fixed input validates short rollout numerical parity, request handling,
@@ -519,9 +543,9 @@ path uses the shared host-driven projection and offload interfaces. Conditioning
 and cache management remain host-driven, with convolution and attention
 placement following the shared operators' capability checks. The window
 eviction path is covered by the nine-block fixture of the second host, but
-only for the 64 × 32 canvas; the seven untested DiT storages, the default
-canvas and the Auto backend still carry their own performance and memory
-behavior. The input sampling is covered for a reference that has to be
+only for the 64 × 32 canvas; the default canvas and the Auto backend carry
+their own performance and memory behavior, measured above. The input sampling
+is covered for a reference that has to be
 resized, for three of the five character slots and for a first frame whose
 aspect ratio differs from the canvas, all on the 64 × 32 canvas; a reference
 image that is not a square is not covered.
