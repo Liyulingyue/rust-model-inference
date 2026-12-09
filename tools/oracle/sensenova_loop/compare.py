@@ -61,10 +61,33 @@ def metrics(actual, expected, *, lossy=False):
     }
 
 
+def token_topk(actual, expected, k=5):
+    """How the reference's choice ranks in the native run's own ordering.
+
+    A block quantized path amplifies a 1e-07 implementation difference into a
+    whole LSB, and a near tie can flip the argmax. The exact token sequence is
+    then a coin flip rather than a verdict, so the rank of the reference's
+    argmax in the native ordering is the number that says how far apart the
+    two runs really are.
+    """
+    actual = np.asarray(actual, dtype=np.float64)
+    expected_index = int(np.argmax(expected))
+    order = np.argsort(-actual, kind="stable")
+    rank = int(np.where(order == expected_index)[0][0])
+    top = np.sort(actual)[-2:]
+    return {
+        "top1": rank == 0,
+        "rank": rank,
+        "in_topk": rank < k,
+        "margin": float(top[1] - top[0]),
+    }
+
+
 def compare(oracle, native, *, lossy=False):
     fixtures = json.loads((oracle / "fixtures.json").read_text(encoding="utf-8"))
     results = json.loads((native / "results.json").read_text(encoding="utf-8"))
     summary = {"tokenizer_exact": True, "generated_exact": True, "checks": []}
+    topk = []
     mismatch = activation_recipe_mismatch(oracle)
     if mismatch:
         summary["activation_recipe_mismatch"] = mismatch
@@ -121,6 +144,14 @@ def compare(oracle, native, *, lossy=False):
                 raise ValueError(f"missing final-position logits {case}/{step}")
             actual = np.fromfile(record["binary_path"], dtype="<f4")
             expected = np.load(oracle / f"case{case}.step{step}.logits.npy")
+            topk.append(
+                {
+                    "case": case,
+                    "step": step,
+                    "same_input_prefix": same_input_prefix,
+                    **token_topk(actual, expected),
+                }
+            )
             summary["checks"].append(
                 {
                     "case": case,
@@ -148,7 +179,23 @@ def compare(oracle, native, *, lossy=False):
     comparable = [row for row in summary["checks"] if row["same_input_prefix"]]
     summary["same_input_prefix_checkpoints"] = len(comparable)
     summary["same_input_prefix_failed"] = sum(not row["pass"] for row in comparable)
-    summary["pass"] = summary["generated_exact"] and all(
+    ranked = [row for row in topk if row["same_input_prefix"]]
+    summary["token_topk"] = {
+        "k": 5,
+        "steps": len(ranked),
+        "top1_matches": sum(row["top1"] for row in ranked),
+        "topk_hits": sum(row["in_topk"] for row in ranked),
+        "worst_rank": max((row["rank"] for row in ranked), default=0),
+        "smallest_margin": min((row["margin"] for row in ranked), default=0.0),
+    }
+    # A quantized format can flip an argmax on a near tie, and the reference is
+    # an F32 forward, so the exact sequence is not the verdict: what the lossy
+    # gate asks is that the reference's choice is still in the native run's top
+    # k. The strict gate keeps the exact sequence.
+    summary["tokens_pass"] = summary["generated_exact"] or (
+        lossy and bool(ranked) and all(row["in_topk"] for row in ranked)
+    )
+    summary["pass"] = summary["tokens_pass"] and all(
         row["pass"] for row in summary["checks"]
     )
     return summary
@@ -169,6 +216,8 @@ if __name__ == "__main__":
             {
                 "pass": summary["pass"],
                 "generated_exact": summary["generated_exact"],
+                "tokens_pass": summary["tokens_pass"],
+                "token_topk": summary["token_topk"],
                 "checkpoints": len(summary["checks"]),
                 "same_input_prefix_checkpoints": summary["same_input_prefix_checkpoints"],
                 "same_input_prefix_failed": summary["same_input_prefix_failed"],

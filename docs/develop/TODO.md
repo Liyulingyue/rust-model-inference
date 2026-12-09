@@ -59,7 +59,7 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       无 AVX-512，它是那里唯一可用的单指令 int8 dot）、Granite Rapids / Zen 5（那里更优的
       是 zmm 版 `_mm512_dpbssd_epi32`）。前置：需要一台 `avxvnniint8` 机器实跑 parity
       测试（复用 `avxvnni.rs` 的 3 测试模板），本机无法验证，不能盲接 dispatch。
-- [ ] **sensenova GPU 与 CPU 的 greedy 输出不一致** — 2026-11-09，SenseNova Loop 9B Q4_0
+- [x] **sensenova GPU 与 CPU 的 greedy 输出不一致** — 2026-11-09，SenseNova Loop 9B Q4_0
       （同一批 oracle fixture）：case0 GPU `[9419,0,2500,628,353,1438,488,3242]` vs CPU
       `[9419,0,2500,513,488,3604,3242,30]`；case1 一致 `[109430]`；case2 GPU `40` vs CPU `34`。
       GPU 侧激活走 Q8_0 int8，误差经 mHC 路由放大后 argmax 翻转。**需要 parity trace 逐层
@@ -101,7 +101,28 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       `target/loop-oracle-q80-local`，归档 x86_64 夹具 `target/loop-oracle-q80`）；
       失败条数本身也随机器与夹具漂移（本机 lossy 127/570，同构建下用归档夹具 148/570，
       x86_64 主机上 108/570），首个失败仍是 `loop.visit.48`。
-      选项：① 记录 top-k 命中率而不是 argmax，让近似平局不再翻转判定。
+      **2026-12-09 门禁口径定案，选项①已实现**：块量化档 vs 官方量化参考的**逐 visit 数值
+      对照不可达**（偏差是块量化台阶的固有放大，到 visit 55 达 1e-01 量级，任何阈值要么松到
+      没有意义、要么不可达），所以门禁改成三条：① **后端门禁** = 同一夹具下 CPU 与设备路径
+      逐 visit 逐位相同（可达）；② **格式门禁** = token 序列一致，argmax 可能是近似平局，
+      所以判据是「参考的选择仍在 native 的 top-5 内」（`compare.py` 的 `token_topk`，并报告
+      top-1 命中率、最差名次、最小 logit 间距）；③ 浮点档（F32/BF16/F16）仍走严格逐 visit
+      门禁（可达，F32 档 570/570）。实测两份块量化夹具的 token 判据都是 10/10 top-1 命中、
+      名次 0、最小间距 0.155 / 0.382 —— 近似平局在这批夹具上并没有发生，top-k 是给会翻转的
+      情况留的判据。口径全文见 `tools/oracle/sensenova_loop/validation.md` 的「门禁口径」一节。
+      **本条结案**：报告的现象（GPU 与 CPU 的 greedy 不一致）不复现，真正的缺陷（统一内存设备
+      上 trace 读回上一次提交的值）已修并复验（56/56 个 visit 对上，逐位数字与独显机器归档的
+      产物相同），残差偏差已定性为格式与参考的固有差异而不是实现缺陷。
+- [ ] **块量化档相对官方量化参考没有可达成的逐 visit 数值门禁** — 2026-12-09 从上一条拆出。
+      偏差是块量化台阶的固有放大（一次块 QDQ 把 1e-07 的实现噪声变成 1e-04，visit 55 达
+      1e-01 量级），因此 Q8_0 / Q4_0 这类档位对「官方 F32 前向 + 独立反量化 + 激活 QDQ」参考
+      的逐 visit 门禁**不可达**：现在只能把这些数字当记录（lossy 127/570 与 142/570）。
+      **未覆盖**：① 设备路径的「CPU 与设备逐位一致」目前只是人工复跑（本机 56/56），
+      没有 CI 门禁（CI 没有 SenseNova 9B 的权重，也没有真实 GPU）；② top-k 判据的 k 值、
+      容差与「最小 logit 间距」的阈值都还没写进 CI；③ 换格式或换量化实现后要重新评估
+      「可达/不可达」的结论。
+      选项：① 把 CPU↔设备的逐位一致性做成一个可在 CI 跑的夹具（缩小模型或合成权重）；
+      ② 把 top-k 的 k 值与间距阈值写进门禁配置；③ 每次动量化路径后重跑一遍并更新记录。
 - [x] **F32 权重的字节序防线要从运行时 cfg 变成编译期分支** — `src/ops/kernel/f32/mod.rs` 的
       `from_le_bytes` 用 `cfg!(target_endian = "little")` 决定是否把 GGUF 字节重解释成 `&[f32]`；
       而 `bytemuck::try_cast_slice` **只校验长度和对齐、不看字节序**，所以那个 `cfg!` 是**唯一**的
