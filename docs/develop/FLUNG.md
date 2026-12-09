@@ -237,6 +237,10 @@ CPU 8 threads 实测（1 个 128-token 块，2 次 denoiser forward；prompt 13 
 | GGUF Q4_0 | 18.8 s | 9.4 s |
 | GGUF BF16, 64-step full (`stable_stop=0`) | 729.8 s | — |
 
+严格 Vulkan BF16 的 2-step/32-token 运行约 261 s（同样 9 个 reply IDs），比 CPU 慢一个
+数量级；当前每次 forward 都重新建立线性 executor，设备权重没有跨 forward 复用。GPU
+路径因此先按“正确性已通、性能待优化”记录。
+
 官方 PyTorch 同 2-step 配置的生成耗时约 954.6 s（不含 24.4 s 权重加载），Rust 路径
 在这些运行中约快 31–54×；这不是逐算子性能对标，且 PyTorch 使用了不同的 CPU 执行路径。
 默认 `steps=64` 会执行最多 64 次 forward/块，CPU 上不适合作为交互式默认；64-step
