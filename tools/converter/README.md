@@ -14,6 +14,7 @@ converter/
 ├── dots/         ← dots writer、转换器和测试
 ├── dreamx/       ← DreamX 转换器和测试
 ├── edge0/        ← Edge0-35B MLX-affine 转换器、反量化与测试
+├── flung/        ← FLUNG-8B 官方 safetensors → BF16/Q4 GGUF 转换器和测试
 ├── gliner/       ← GLiNER 转换器和测试
 ├── minimind/     ← MiniMind-3 safetensors → `qwen3`/`qwen3moe`、MiniMind2-MoE `.pth` → `minimind2moe` 转换器和测试
 ├── neohorse/     ← NeoHorse 转换器和测试
@@ -39,6 +40,7 @@ converter/
 | `dreamx/convert_dreamx_creator.py` | DreamX 主模型/mmproj 配对导出 |
 | `edge0/convert_edge0.py` | Edge0-35B MLX-affine；支持 `--quant lossless/f32/f16/q8_0/q4_0` |
 | `edge0/mlx_affine.py` | MLX-affine 反量化（与 `MlxAffineKernel::decode_row` 对齐） |
+| `flung/convert.py` | [FLUNG-8B](flung/README.md)：官方 287 张量 BF16 safetensors → 自包含 GGUF；`--type bf16/q4_0/q4_k/q4_k_mixed`，嵌入 config/tokenizer，按张量流式写入 |
 | `minimind/convert_minimind3.py` | [MiniMind-3 dense/MoE](minimind/README.md)：官方 safetensors → `qwen3`/`qwen3moe`；支持 `--quant f16/f32/bf16/q8_0/q4_0`，校验 Q/K norm、routed expert、tied `lm_head`、tokenizer 和全部形状；K-quant 因 2432 行宽不支持 |
 | `minimind/convert_minimind2moe.py` | [MiniMind2-MoE](minimind/README.md)：`.pth` → `minimind2moe`；支持 `--quant f16/f32/bf16/q8_0/q4_0`，校验 routed/shared expert、tied `lm_head` 和 tokenizer；K-quant 因 640/1728 行宽不支持 |
 | `neohorse/convert_neohorse.py` | 使用固定 llama.cpp 版本导出 |
@@ -346,6 +348,7 @@ PYTHONPATH=. python3 -m unittest \
   tools.converter.breeze.test_convert_breeze \
   tools.converter.dots.test_convert_dots_tts \
   tools.converter.dreamx.test_convert_dreamx_creator \
+  tools.converter.flung.test_convert \
   tools.converter.neohorse.test_convert_neohorse \
   tools.converter.qwen_drive.test_convert_qwen_drive \
   tools.converter.vibevoice.test_convert_vibevoice_asr_original \
