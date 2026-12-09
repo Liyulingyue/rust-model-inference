@@ -15,6 +15,7 @@
 pub(crate) mod dense;
 #[cfg(feature = "vulkan")]
 pub(crate) mod dory;
+pub(crate) mod flung;
 #[cfg(feature = "vulkan")]
 pub(crate) mod hy;
 pub(crate) mod matmul_iq;
