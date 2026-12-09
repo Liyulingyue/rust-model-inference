@@ -534,8 +534,23 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       的算术、长候选集确实分趟（26 + 4 + 2 次前向）、短候选集仍是一趟、255 上限。
       **没有 TypeSafe 的 oracle 可抄**：仓库里没有它的实现或 fixture（只有本条提到它支持
       255），所以方案是按**本仓库的打分器**推出来的，不是照抄上游。
-      **仍未做**：分组多趟在**真权重**上的行为（贪心输出、概率合理性）没有端到端验过 ——
-      本机只有 Qwen3-0.6B 的 GGUF，而 JEV 的真权重回归要另配模型与 fixture。
+      **真权重端到端已验（2026-12-09）**：`models/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q8_0.gguf`
+      （`release-fast` 构建），同一 context「天空乌云密布，远处传来雷声，出门时雨下得很大」、
+      同一 question「出门应该带什么？」，30 个候选里放一个「雨伞」：
+      - 「雨伞」排在**最后**（第 30 个 ⇒ 落在第二趟）：`choice=30`、`confidence=0.99999`；
+      - 「雨伞」排在**最前**（第 1 个 ⇒ 落在第一趟）：`choice=1`、`confidence=0.99999964`；
+      - 两种排法都给出同一个语义正确的答案 ⇒ **分趟没有把优胜者丢掉**，混合分布的
+        argmax 落在正确的那一趟的优胜者上；
+      - **26/27 的分界**：25 与 26 个候选仍是**一趟**（`labels` 为 `A..Y` / `A..Z`），
+        27 个候选才切成分趟（`labels` 变成位置 `"1".."27"`）—— 与「每趟 26 个」一致；
+      - `Score` 模式给 27 个候选时**明确报错**（不是静默出错）：
+        `score-mode JEV supports at most 26 candidates, because its result is a
+        weighted sum over every candidate`；
+      - 30 个候选一次问题耗时 2.7 s（`prefill_ms=2718`，= 3 次前向），与
+        `ceil(30/26) + 1 = 3` 次前向的预期一致。
+      **仍未做**：这份验的是**行为**（答案对不对、概率是否说得通、分趟有没有丢候选），
+      **不是**概率的数值正确性 —— 混合分布是**近似**（上面第 4 条已说明），没有精确后验
+      可对；也没有跨主机 / 跨权重的稳定性记录（一个模型、一组提示）。
 - [ ] **35B 视觉塔未与 oracle 做数值对照** — 1B 的 `pos_embed` 逐位比过，35B 完全没有。
       projector 代码零改动（两个尺寸共用同一 `minicpmv4_7` 实现，仅 `projection_dim`
       1024 → 2048），但 2048 维输出、`attn_post_norm` 全层 checkpoint 都没验证过。
@@ -560,7 +575,7 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       （全 52 层 × 6 步逐位一致，最终 logits 逐位一致，greedy 输出一致）、CLI / HTTP /
       JEV 三个入口（2026-11-09）与 Vulkan 设备路径（2026-11-10，52 层全部在设备上；
       Q8_0 档设备实测逐位，2026-11-11）。契约从 GGUF 头部读出（不必下完 24 GB），详见
-      [TODO-053](#todo-053-nemotron-3-nano-30b-a3bnemotron_h_moe-已支持剩按类型家族抽样复验)
+      [TODO-053](#todo-053-nemotron-3-nano-30b-a3bnemotron_h_moe--b1b7-已完成2026-11-11剩按类型家族抽样复验)
       与 [NEMOTRON3_NANO_30B_MOE.md](NEMOTRON3_NANO_30B_MOE.md)。
       剩余（低优先）：按类型家族抽样 3 档真实权重复验（`Q6_K` / `Q4_0` / `IQ4_XS`）；
       10 个 i-quant / Q2_K / Q3_K 档没有设备 kernel，设备 session 建不起来。
@@ -597,7 +612,7 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       relative RMSE 1.35e-4，cosine 0.99999999；去掉 `--noise` 后运行时 RNG 与 PyTorch
       生成器逐位一致；CLI 与 HTTP 的 MP4 字节相同。
       复现时抓到严格 Vulkan 路径偶发返回错误投影（8 次坏 2 次，第一个坏在 umT5 文本塔），
-      已按 [TODO-044](#todo-044) 的既有办法修好（设备结果核对 + 重试 + CPU 兜底），
+      已按 [TODO-044](#todo-044-mage-flow-的-gpu-路径-run-to-run-不确定投影的-dispatch-结果偶发不完整) 的既有办法修好（设备结果核对 + 重试 + CPU 兜底），
       24 次连续严格 Vulkan 全部通过；代价是严格 Vulkan 墙钟 +65%。
       **未覆盖**：F16、F32、Q4_0、Q4_1、Q4_K、Q5_K、Q6_K 七种 DiT 存储，1280 × 704 默认画布，
       Auto 后端，以及长交互会话。
@@ -665,7 +680,7 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       F-2 `entity_attributes`（两套机制、零 ground truth）、
       F-3 长文本 `*_long` chunk+merge、F-4 relation 4 阶段 dedup。
 - [ ] **讨论：两套线程调度统一** — ComputePool vs rayon。暂不统一（LLM 热路径不应轻易改动）
-- [ ] **默认线程数上限 8 在混合核机器上不是最优（本机 12 快约 10%，16 反而更慢）** —
+- [x] **默认线程数上限 8 在混合核机器上不是最优（本机 12 快约 10%，16 反而更慢）** —
       2026-12-06 实测。`DEFAULT_THREAD_CAP = 8`（`src/app/cli/helpers.rs:37`），
       `--threads` 不指定时取 `available.clamp(1, 8)`。本机（Core Ultra 5 125H：
       4 P 核 + 8 E 核 + 2 LP，18 逻辑核）上 Qwen3-0.6B Q2_K_L 解码 64 token：
@@ -758,6 +773,11 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       **选项③已完成**：`DEFAULT_THREAD_CAP` 的注释现在写明了它的来历（这些实测点与「各有各的
       上限」这个理由），并补了两条测试把「显式 `--threads` 不设上限、默认才夹到 8」钉住，
       见 `src/app/cli/helpers.rs`。
+      **2026-12-09 结案（清理）**：三条子待办全部落地 —— ① 第三、四台拓扑的曲线已补
+      （2026-12-08 的 13700K、2026-12-09 的 X925+A725）；② 策略**定案为不做自动猜测**
+      （默认 8 的定位是护栏，理由见上）；③ 注释与两条测试已在 main 上
+      （`src/app/cli/helpers.rs`，口径见 #345）。⇒ 本条**不再是待办**：要换线程数用
+      `--threads`（显式值不设上限），要测新机器的曲线用 `scripts/thread-sweep.sh`。
 - [ ] **LFM3 的 GPU 路径只搬了 matmul，剩余算子占 CPU 解码时间 18%** — 详见
       [TODO-045](#todo-045-lfm3-的-gpu-路径只搬了-matmul剩余算子占-cpu-时间-18集显上-auto-比-cpu-慢-84925)。
       现状：GPU 只做线性投影，attention / shortconv / KV 留在 host。测算表明投影占 CPU
@@ -998,7 +1018,7 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       通用 I2_S kernel 是 noop，BitNet trunk 目前 CPU-only、没有 `ComputePolicy`/
       Vulkan 上下文。要做得补 shader + `BitLinearGpu` + 入口透传，端到端还缺真实
       BitNet 权重。Trellis 不在此列：`record_trellis` 已经是 F32 输入的专用设备
-      路径。详见 [TODO-089](#todo-089-bitnet-i2_s-的-gpu-路径w158a8-契约--未做)。
+      路径。详见 [TODO-089](#todo-089-bitnet-i2_s-的-gpu-路径w158a8-契约---未做)。
 
 ## Low Priority
 
@@ -1024,7 +1044,7 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       `for_each_chunk_mut` 的单测已补（pool 宽度、partial chunk、顺序），
       `Norm` / `Conv` / `upsample` 的 1/3/8 线程 bit-identical 测试已加；
       真实权重 oracle 仍待 Kandinsky 权重。详见
-      [TODO-093](#todo-093-kandinsky-imagesrcompute-pool-chunk-helper-测试面不足)。
+      [TODO-093](#todo-093-kandinsky-imagesrcomputepool-chunk-helper-测试面不足)。
 
 - [ ] **集中解析 Qwen3-VL 推理开关**。模型加载时将
       `qwen3vl.weight_only_projections`、`qwen3vl.vulkan_f32_kv` 和
@@ -1349,7 +1369,7 @@ HTTP 路径**已经完整**（PR #118 + `da6bbcb` + 后续）—— 缺的是 CL
 
 ---
 
-### TODO-015: arch 接入的"公共层报到"问题 — 设计记录，暂不实施
+### TODO-015: arch 接入的"公共层报到"问题 — ✅ 已记录（设计记录，暂不实施）
 
 #### 起因
 
@@ -2738,7 +2758,7 @@ HOST→COMPUTE barrier 时能否看见写入只取决于速度；旧 kernel 每�
 2. 目标是让 256 与 512 都逐字节可复现，再谈「GPU 与 CPU 逐位一致」。
    在此之前，任何「GPU 输出逐字节一致」的测试结论都要注明运行次数。
 
-### TODO-035: 补偿 exp 的价值只在 decoder 侧，DiT 侧已确认不值得
+### TODO-035: 补偿 exp 的价值只在 decoder 侧，DiT 侧已确认不值得 — ✅ 已记录（结论：回退）
 
 试过给 `softmax.comp` 加 `exact_exp` push 位、让 Z-Image DiT 走单精度 Horner
 （`exp_cheap`），结论是**回退**：
@@ -2882,7 +2902,7 @@ linspace.default` —— scalar oracle 的算子白名单没覆盖 `linspace`（
 timestep 网格），不是权重或图的问题。要跑完整官方图 trace，得先给 oracle 补
 `linspace` 的白名单条目。
 
-### TODO-043: 对拍生成文本必须显式 `--temp 0`（默认是 0.6 采样）
+### TODO-043: 对拍生成文本必须显式 `--temp 0`（默认是 0.6 采样） — ✅ 已记录（2026-10-22 的教训，不是待办）
 
 排查 BF16/F32 Prepared 新路径的干扰面时（2026-10-22），前两批实验全部作废，
 原因就是这个：CLI 的默认温度是 **0.6**（`src/app/cli/validate.rs:321`），
@@ -2904,6 +2924,18 @@ Z-Image 代码零改动且 3/3 逐位复现基线 md5，含 110 个 F32 二维�
 occamy-1.0 在 `--temp 0` 下 GPU 与 CPU 逐位一致。尚未实测的是少数多模态
 projector（LongCat）与几个 MoE gate。ZDTaichu5 mmproj 已在本分支按 CPU 数值
 对齐（见上面的 ZDT 条目），但 GPU 路径仍在其覆盖范围内。
+
+**2026-12-09 补注（限定那句「逐位一致」）**：上面 occamy-1.0 那句**不能读成
+「occamy-1.0 的 GPU 与 CPU 总是逐位一致」**。它测的是**另一份权重**（含 110 个
+F32 二维权重的那份），对 `occamy-1.0-Q8_0.gguf`
+（sha256 `9bd6ecea…`，36,903,139,456 bytes）**不成立**：2026-11-05 在 aarch64
+主机上复验，CPU 侧 greedy 是 `2 + 2 = 4`、设备侧是 `2 + 2 equals **4**.`
+（`origin/main` 上同样复现，不是那次改动引入的）。证据在
+`tools/oracle/pr169/verification.json` 的 `occamy_reverification_2026_11_05.cpu_vs_device`
+（原文：`the earlier roadmap note that occamy-1.0 matches bit for bit between GPU
+and CPU at --temp 0 was measured with a different weight set; it does not hold for
+this Q8_0 checkpoint on this host`）与 README 的同名小节。现象二的**根因定位**
+仍开着，见 [TODO-055](#todo-055-occamy-10-的-logits-包络不跨主机step-6-越界且-cpu-与设备的-greedy-不同)。
 
 ### TODO-044: Mage-Flow 的 GPU 路径 run-to-run 不确定，投影的 dispatch 结果偶发不完整
 
@@ -3118,7 +3150,7 @@ CFG 1 / seed 42）：连跑 **6 次，PNG 逐位相同**（6 个 md5 一致）�
 不是数学保证，只是「这段时间内没再看到不一样的」，而本条的根因（设备投影
 偶发整片出错）至今没有定位到具体成因。6/6 不能替代那个定位。
 
-对照：同一台机器上 ERNIE-Image 的设备路径（[TODO-073](#todo-073-ernie-image-的设备路径k-quant-慢q8_0-快-28-倍)）
+对照：同一台机器上 ERNIE-Image 的设备路径（[TODO-073](#todo-073-ernie-image-的设备路径k-quant-慢q8_0-快-28-倍---已解决2026-11-12)）
 也是连跑 3 次逐位相同 —— 说明「可复现」这条门禁判据本身是可测的，
 Mage-Flow 缺的仍然是根因，不是证据。
 - `RMI_GPU_UNSAFE=1` 放行 GPU，速度约为 CPU 的两倍（256×256 约 1.5 分钟对 2 分
@@ -3329,7 +3361,7 @@ if state.as_ref().is_none_or(|cached| {
 
 ---
 
-### TODO-050: `cargo build --all-targets` 在 main 上就失败，`cargo test`（不带 `--lib`）跑不起来
+### TODO-050: `AukOptions` 的 recipe 字段没有默认值，容易漏填 — ❌ 未做（构建断裂那部分已修）
 
 **原现象**（已修）：
 
@@ -3363,6 +3395,26 @@ error[E0432]: unresolved import `rust_model_inference::ops::get_vulkan_context` 
 **仍待办**：`AukOptions` 的 recipe 字段没有默认值，容易漏填 —— 考虑给
 `sway_sampling_coef` / `time_grid` 一个与 pipeline 默认一致的 `Default`，
 或改成构造期必填的 builder。
+
+**2026-12-09 清理**：标题里那半条（构建在 main 上就失败）**已经不成立** ——
+`cargo check --locked --all-targets` 与 `cargo check --locked --all-targets
+--features vulkan,parity-trace`（CI 的 Vulkan job 用的那两条）现在都干净通过，
+构建断裂已由 `Cargo.toml` 的 `required-features` + CI 的两条 `cargo check` 兜住。
+⇒ 只剩上面那条「recipe 字段要不要默认值」还开着，把它说准一点：
+
+**这条的准确形状**（2026-12-09 核对代码）：`AukOptions` **已经** derive 了
+`Default`（`src/models/diffusion/auk/mod.rs:126`），所以「没有默认值」不准确；
+准确的问题是**derive 出来的默认值不是 pipeline 的默认值**：
+- `sway_sampling_coef` derive 出 `None` ⇒ 均匀网格，而上游 `infer_auk.py` 的入口
+  默认是 **`Some(-1.0)`**（`src/app/diffusion.rs:982` 与
+  `src/app/server/auk.rs:279` 都是 `auk_sway.or(Some(-1.0))`）⇒ 谁写
+  `..Default::default()` 谁就悄悄换成**另一条时间网格**；
+- `steps` / `sample_rate` / `duration_sec` derive 出 `0` ⇒ 不是任何一条合法 recipe。
+⇒ 待办是两个选项之一：① 手写一个 `Default`（`sway_sampling_coef: Some(-1.0)`，
+  其余字段取 pipeline 真实默认），或 ② 改成构造期必填的 builder，让漏填**编译不过**
+  而不是**跑出别的数值**。选项 ① 的风险是 `AukOptions::default()` 的语义从「零值」
+  变成「AuK-Base 的 recipe」，而 `tests/auk_dsp_unit.rs:120` 现在断言的正是零值
+  （`steps == 0`、`sample_rate == 0`）⇒ 选 ① 的话那条断言要一起改。
 
 **关联**：`tests/auk_flash_smoke.rs`、`src/models/auk*` 的 `AukOptions`、
 `Cargo.toml` 的 `[[example]]`/`[[test]]`、`.github/workflows/ci.yml`。
@@ -3655,7 +3707,7 @@ GPU 模式下 `compute()` 的固定开销同样按 worker 数线性增长，每 
 9.0 ms），所以它在这台 16 核机器上不拖慢设备——但它是同一条账：**每个小任务都把
 N-1 个 worker 全部叫醒**。CPU 侧同一现象的可观测后果见上面的线程曲线（8→16 线程倒退）。
 
-### TODO-053: Nemotron-3-Nano 30B-A3B（`nemotron_h_moe`）—— 已支持，剩按类型家族抽样复验
+### TODO-053: Nemotron-3-Nano 30B-A3B（`nemotron_h_moe`）—— ✅ B1–B7 已完成（2026-11-11），剩按类型家族抽样复验
 
 **状态**：✅ B1–B7 已全部完成——Q5_1 dequant kernel（B1）、arch 与 config 前缀（B2）、
 MoE 层分支（B3）、共享专家与平方 ReLU（B4）、oracle 对拍全 52 层 × 6 步逐位一致（B5）、
@@ -3765,6 +3817,17 @@ Dory 的 oracle 对拍是**喂 token id** 的，验的是前向不是提示构�
 对 Dory 也不成立。
 
 修法：打印前先问 `has_complete_device_path(arch)`。
+
+**2026-12-09 清理**：核对了三条子项的状态，**F1 与 F3 都还没做**（F2 已修）——
+- **F1 仍未做**：`src/models/dory/forward.rs:773` 仍走
+  `crate::prompt::legacy::format_chat("dory", …)`，服务端仍走
+  `prompt::build_qwen_chat_prompt(…)`；`tests/cli_http_agreement.rs` 里**没有 dory**
+  （`grep dory` 无命中）⇒ 三条路径三个形态那条分叉仍在盲区里。
+- **F3 仍未做**：`src/app/cli/types.rs:297` 的 `vulkan_partial_mode()` 仍然**只看模式
+  不看 arch**（`self.jev => Some("jev")`），arch 直到 `report_*_device_path` 那一层
+  才被用上；服务端 `src/app/server/mod.rs:2587` 打的是同一句 `backend=partial
+  mode=jev`，注释描述的也是 qwen3 那种部分 offload 的模型。
+⇒ 本条**保持开放**，标题里的两条都还没落地。
 ---
 
 ### TODO-055: Occamy-1.0 的 logits 包络不跨主机（step 6 越界），且 CPU 与设备的 greedy 不同
@@ -3796,6 +3859,12 @@ host 之间的近似差异足以翻这一步的 token（记录那次就翻了）
    要么把 TODO-043 里那句「逐位一致」限定清楚（哪份权重、哪个 host、哪个 arch）。
    设备侧 MoE 路由目前没有逐层专家 id 的对拍手段 —— `src/models/qwen35/trunk/moe.rs`
    有 `ffn_moe_topk` 的 trace，但 llama.cpp 参考侧没有对应 dump。
+   **2026-12-09 清理**：这条的第 2 个分支（「限定 TODO-043 那句」）**已做完** ——
+   TODO-043 里补了限定说明（测的是哪份权重、哪台主机、对哪个 checkpoint 不成立），
+   依据是 `tools/oracle/pr169/verification.json` 的
+   `occamy_reverification_2026_11_05.cpu_vs_device` 与 README 同名小节。
+   ⇒ 剩下的只有第 1 个分支：**定位到具体算子**（仍未做，设备侧缺逐层专家 id 的对拍
+   手段）。
 
 **关联**：`tools/oracle/pr169/{README.md,verification.json}`（`occamy_reverification_2026_11_05`）、
 `src/models/qwen35/trunk/moe.rs`、`src/ops/kernel/qtensor_owned.rs`（设备 Q8_0 路径）。
@@ -3985,7 +4054,7 @@ F16 契约缺口一致 ✓。
 （设备注意力 ✓）、`tests/embeddinggemma_2_device_parity.rs` ✓。
 ---
 
-### TODO-061: Nemotron-3 Nano 4B 的 Mamba-2 SSM 层还没上设备
+### TODO-061: Nemotron-3 Nano 4B 的 Mamba-2 SSM 层上设备 —— ✅ 阶段 2 已完成（2026-11-09，42 层全部在设备上）
 
 **状态：阶段 2 已完成（2026-11-09）** —— 42 层全部在设备上，`nemotron_h` 已列入
 `ComputePolicy::has_complete_device_path`。下面是这一阶段的记录与踩坑清单；
@@ -4470,7 +4539,7 @@ greedy byte 级一致——同一契约两侧成立，fresh 跨引擎对拍被 c
 `src/models/dflash/`、`src/models/qwen35/trunk/session.rs`、
 `src/app/text/runtime.rs`、TODO-072。
 
-### TODO-071: qwen35 家族的量化档与 llama.cpp 差约 1 ULP（默认 Q8_0 kernel 的累加顺序）
+### TODO-071: qwen35 家族的量化档与 llama.cpp 差约 1 ULP（默认 Q8_0 kernel 的累加顺序） — ✅ 已定位，按误差界接受（不改默认 kernel）
 
 **状态**：⚠️ 已定位，按误差界接受，未改默认 kernel。
 
@@ -4500,7 +4569,7 @@ per-lane 的分组方式会改变最后一位。`src/ops/kernel/q8_0/ggml.rs` �
 **关联**：`src/ops/kernel/q8_0/ggml.rs`、`src/ops/kernel/q8_0/dispatch.rs`、
 `tools/converter/neohorse/README.md`、`docs/develop/SUPPORTED_MODELS.md`。
 
-### TODO-072: Qwen3.8-27B 的 MTP 起草头已与 llama.cpp 对平，CPU 与设备路径上的投机解码都比 greedy 快
+### TODO-072: Qwen3.8-27B 的 MTP 起草头已与 llama.cpp 对平，CPU 与设备路径上的投机解码都比 greedy 快 — ✅ 已完成
 
 **状态**：✅ 起草头 + 验证/接受回路已实现，与 pinned llama.cpp **逐轮同草稿**；
 接受率 0.54 vs 0.53。✅ CPU 上也有收益了：批量 Q8_0 kernel（`sdot`）+ 不用重算
@@ -4811,7 +4880,7 @@ llama-server -m <gguf> -md <gguf> --spec-type draft-mtp --spec-draft-n-max 4 -lv
 `src/vulkan/qwen35.rs`、`src/compute/state.rs`、
 `docs/develop/SUPPORTED_MODELS.md`。
 
-### TODO-073: ERNIE-Image 的设备路径：K-quant 慢，Q8_0 快 2.8 倍
+### TODO-073: ERNIE-Image 的设备路径：K-quant 慢，Q8_0 快 2.8 倍 — ✅ 已解决（2026-11-12）
 
 **状态**：✅ 已解决（2026-11-12）。K-quant 仍是已知缺口。
 
@@ -4962,10 +5031,10 @@ Q4_K/Q5_K/Q6_K 的 DP4A 工作（已完成）。
 **关联**：`src/models/diffusion/qwen_image_2_1/dit.rs`（`linear()` / `vector()` 的 dtype
 分派 ✓✓）、`src/models/diffusion/qwen_image_2_1/mod.rs`（`PrefixedSource` ✓✓、类型集合
 校验 ✓✓）、`src/models/qwen3/trunk/`（文本编码器的复现性，待定位 ✓✓）、
-[TODO-073](#todo-073-ernie-image-的设备路径k-quant-慢q8_0-快-28-倍)（同一套「按权重量化
+[TODO-073](#todo-073-ernie-image-的设备路径k-quant-慢q8_0-快-28-倍---已解决2026-11-12)（同一套「按权重量化
 格式选后端」的结论 ✓✓）。
 
-### TODO-076: Z-Image 的 F16 DiT 档在设备路径上第二步全 NaN —— 根因是设备端没有 CPU 那份 1/128 的预缩放
+### TODO-076: Z-Image 的 F16 DiT 档在设备路径上第二步全 NaN —— ✅ NaN 已修（2026-11-18），剩设备端缺「带预缩放的中间量」入口
 
 **状态**：✅ **本轮的缺口已修**（2026-11-18）。F16 档的 DiT 现在能上设备；
 **共享算子还差一份支持**（设备端要能对 FFN 中间量做缩放）。
@@ -5059,7 +5128,7 @@ F32 档能加载并出图 ✓✓（CPU 13.4~15.4 s ✓✓ / 设备 5.2~5.4 s ✓
 **关联**：`src/models/diffusion/z_image/dit.rs`（`bind_block_weights` ✓✓、
 `f16_projections_enabled` ✓✓）、`src/models/diffusion/z_image/dit_gpu.rs`
 （`record_ffn` ✓✓、缺预缩放的地方 ✓✓）、
-[TODO-073](#todo-073-ernie-image-的设备路径k-quant-慢q8_0-快-28-倍)（同一套「按权重量化格式选后端」的结论 ✓✓）。
+[TODO-073](#todo-073-ernie-image-的设备路径k-quant-慢q8_0-快-28-倍---已解决2026-11-12)（同一套「按权重量化格式选后端」的结论 ✓✓）。
 
 ### TODO-077: Z-Image 的设备路径不可复现 —— 同一 seed 的两次设备运行会出不同的图
 
@@ -5163,7 +5232,7 @@ CPU 与设备的 PSNR 维持 ≥ 40 dB ✓✓。
 `diy_attention_chain_is_reproducible` ✓✓）、
 `shaders/glsl/attention_scores_tiled.comp` ✓✓、`shaders/glsl/softmax.comp` ✓✓、
 `shaders/glsl/attention_values.comp` ✓✓、
-[TODO-076](#todo-076-z-image-的-f16-dit-档在设备路径上第二步全-nan--根因是设备端没有-cpu-那份-1128-的预缩放)（同一套设备路径的其它缺口 ✓✓）。
+[TODO-076](#todo-076-z-image-的-f16-dit-档在设备路径上第二步全-nan---nan-已修2026-11-18剩设备端缺带预缩放的中间量入口)（同一套设备路径的其它缺口 ✓✓）。
 
 ### TODO-078: 图像编辑模型的 HTTP 入口未实现 —— LongCat-Image-Edit 与 Qwen-Image-2.1
 
@@ -5461,12 +5530,22 @@ weight-only 模式直接绕过整个白名单（`!weight_only && !matches!(...)`
 
 **待做**：
 
-1. 先把 `src/vulkan/hy.rs` 的那句注释改准——要么删掉「Mirrors the gate in ...」，
-   要么改成「比共享门禁更窄，见 TODO-085」。
-2. 决定 hy / nemotron_h 是否跟随共享门禁放宽。若跟随，需要先在真机上验证 F16/BF16
-   expert 的 GPU 与 CPU 一致（相对 RMSE + cosine），再改门禁。
-3. 如果不跟随，在共享层写明「模型层可以有更窄的门禁」，避免下一个模型再照着注释
-   以为两者是同一份。
+1. ~~先把 `src/vulkan/hy.rs` 的那句注释改准~~ — **✅ 已做（2026-12-09）**：
+   `src/vulkan/hy.rs` 的 `check_expert_format` 注释不再写「Mirrors the gate in
+   `record_selected_weight_matmul_rows`」，改成明说**比共享门禁窄**（共享层还收
+   `F16 | BF16` 且 weight-only 直接绕过白名单，本门禁止于 `F32`），并写明模型层门禁
+   「是额外的一道闸，不是洞」。
+2. **决定 hy / nemotron_h 是否跟随共享门禁放宽。若跟随，需要先在真机上验证 F16/BF16
+   expert 的 GPU 与 CPU 一致（相对 RMSE + cosine），再改门禁。** —— **仍未做**，
+   需要设备实测（本机无真 GPU）。
+3. ~~如果不跟随，在共享层写明「模型层可以有更窄的门禁」~~ — **✅ 已做（2026-12-09）**：
+   `src/vulkan/ops.rs` 的 `record_selected_weight_matmul_rows` 现在带一段 doc comment，
+   写明它是**共享**门禁（设备 kernel 能读的最宽集合）、模型可以再叠一层**更窄**的
+   门禁（指向 `hy.rs` / `nemotron_h.rs`），并明说「模型层门禁不是本层的镜像」。
+
+**2026-12-09 清理**：三条里 ① ③ 已落地（本 PR），**只剩 ② 开着** —— 它需要真机上的
+F16/BF16 expert 数值对照，本机（仅 lavapipe）做不了 ⇒ 本条**保持开放**，但可做的
+部分已经做完。
 
 ### TODO-086: 共享的 Vulkan dense 层反向依赖了模型侧的 `ops::nn::Linear` — ✅ 已完成（2026-12-08）
 
