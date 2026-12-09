@@ -9,7 +9,11 @@
 //! The op-by-op mapping is documented in
 //! `docs/develop/FLUNG_GPU_GRAPH.md`.
 
-use super::ops::ArenaRegion;
+use super::dense::UploadedBuffers;
+use super::ops::{
+    ArenaRegion, GpuMatmulMode, GpuWeightFormat, OperatorBindings, Qwen3Ops, TokenCommands,
+};
+use crate::vulkan::{VulkanContext, VulkanError};
 
 const ALIGNMENT: usize = 16;
 
@@ -26,6 +30,8 @@ pub(crate) struct FlungGraphConfig {
     pub(crate) rows: usize,
     /// Cached tokens per layer: the prompt plus every committed block.
     pub(crate) context: usize,
+    /// Keys the current block attends to: the cached prefix plus the block.
+    pub(crate) sequence_length: usize,
 }
 
 impl FlungGraphConfig {
@@ -39,6 +45,7 @@ impl FlungGraphConfig {
             self.vocab,
             self.rows,
             self.context,
+            self.sequence_length,
         ];
         if widths.iter().any(|width| *width == 0) {
             return Err("FLUNG graph dimensions must be nonzero".into());
@@ -53,6 +60,12 @@ impl FlungGraphConfig {
             return Err(format!(
                 "FLUNG graph rows {} exceed the cache context {}",
                 self.rows, self.context
+            ));
+        }
+        if self.sequence_length < self.rows || self.sequence_length > self.context {
+            return Err(format!(
+                "FLUNG graph sequence length {} does not fit the context {}",
+                self.sequence_length, self.context
             ));
         }
         Ok(())
@@ -150,8 +163,8 @@ pub(crate) fn plan(config: FlungGraphConfig) -> Result<(FlungArenaLayout, FlungB
     let gated = builder.region(rows * config.mlp_hidden)?;
     let down = builder.region(rows * d)?;
     let logits = builder.region(rows * config.vocab)?;
-    // One score row per query token: every head against every cached key.
-    let scores = builder.region(rows * config.n_heads * config.context)?;
+    // One score row per query token: every head against every visible key.
+    let scores = builder.region(rows * config.n_heads * config.sequence_length)?;
     // The (cos, sin) table the interleaved RoPE kernel reads.
     let rope = builder.region(config.context * config.head_dim)?;
     // The KV cache keeps every layer in one region, laid out as
@@ -227,6 +240,325 @@ pub(crate) fn fits(
     Ok(())
 }
 
+/// The projections one FLUNG layer needs, already resident on the device.
+#[derive(Clone, Copy)]
+pub(crate) struct FlungLayerBindings {
+    pub(crate) qkv: OperatorBindings,
+    pub(crate) proj: OperatorBindings,
+    pub(crate) mlp_gate_up: OperatorBindings,
+    pub(crate) mlp_down: OperatorBindings,
+    /// The Q and K RMSNorm gammas, one buffer each.
+    pub(crate) qk_norm: OperatorBindings,
+}
+
+/// The per-step vectors one FLUNG layer needs.
+///
+/// The modulation vectors are uploaded per step because they depend on the
+/// noise level: `norm1`/`norm2` carry `(1 + scale)` and `shift`, and
+/// `gate1`/`gate2` carry `gate - 1` so that the AdaLN modulation computes
+/// `value * gate`.
+#[derive(Clone, Copy)]
+pub(crate) struct FlungStepBindings {
+    pub(crate) norm1: OperatorBindings,
+    pub(crate) norm2: OperatorBindings,
+    pub(crate) gate1: OperatorBindings,
+    pub(crate) gate2: OperatorBindings,
+}
+
+/// The FLUNG device graph: one arena, one command buffer per denoise step.
+pub(crate) struct FlungDeviceGraph {
+    ops: Qwen3Ops<'static>,
+    buffers: UploadedBuffers,
+    layout: FlungArenaLayout,
+    config: FlungGraphConfig,
+    layernorm_pipeline: usize,
+}
+
+impl FlungDeviceGraph {
+    pub(crate) fn new(
+        context: &'static VulkanContext,
+        config: FlungGraphConfig,
+    ) -> Result<Self, String> {
+        let (layout, _budget) = plan(config)?;
+        let mut ops = Qwen3Ops::new_device_local_with_size(context, layout.bytes, 512)
+            .map_err(|error| error.to_string())?;
+        // ArkTTS's shader is the fused LayerNorm with per-channel weight and
+        // bias, which is exactly FLUNG's modulated LayerNorm once the caller
+        // passes `w = 1 + scale` and `v = shift`.
+        let layernorm_pipeline = ops
+            .add_shader(include_bytes!("../../shaders/bin/arktts.spv"))
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            ops,
+            buffers: UploadedBuffers::new(context),
+            layout,
+            config,
+            layernorm_pipeline,
+        })
+    }
+
+    pub(crate) fn layout(&self) -> &FlungArenaLayout {
+        &self.layout
+    }
+
+    pub(crate) fn config(&self) -> &FlungGraphConfig {
+        &self.config
+    }
+
+    /// Upload a Q4_0 weight and bind it for the prepared-mode matmul.
+    pub(crate) fn upload_q4_weight(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<OperatorBindings, VulkanError> {
+        let buffer = self.buffers.upload(bytes)?;
+        self.ops.bind_weight_buffers_mode(
+            &[buffer],
+            &[GpuWeightFormat::Q4_0],
+            GpuMatmulMode::Prepared,
+        )
+    }
+
+    /// Upload the Q and K RMSNorm gammas of one layer.
+    pub(crate) fn upload_qk_norm(
+        &mut self,
+        q_norm: &[f32],
+        k_norm: &[f32],
+    ) -> Result<OperatorBindings, VulkanError> {
+        let q = self.buffers.upload_f32(q_norm)?;
+        let k = self.buffers.upload_f32(k_norm)?;
+        self.ops.bind_buffers(&[q, k])
+    }
+
+    /// Upload one per-step vector pair (scale, shift).
+    pub(crate) fn upload_pair(
+        &mut self,
+        first: &[f32],
+        second: &[f32],
+    ) -> Result<OperatorBindings, VulkanError> {
+        let a = self.buffers.upload_f32(first)?;
+        let b = self.buffers.upload_f32(second)?;
+        self.ops.bind_buffers(&[a, b])
+    }
+
+    pub(crate) fn upload_vector(
+        &mut self,
+        values: &[f32],
+    ) -> Result<OperatorBindings, VulkanError> {
+        let buffer = self.buffers.upload_f32(values)?;
+        self.ops.bind_buffers(&[buffer])
+    }
+
+    /// Write the block's input into the arena. The residual stream starts as a
+    /// copy of the input, so both regions get the same values.
+    pub(crate) fn write_input(&self, values: &[f32]) -> Result<(), VulkanError> {
+        self.ops.write_f32(self.layout.x, values)?;
+        self.ops.write_f32(self.layout.h, values)
+    }
+
+    pub(crate) fn read_output(&self, values: &mut [f32]) -> Result<(), VulkanError> {
+        self.ops.read_f32_into(self.layout.h, values)
+    }
+
+    /// Record one layer into the caller's command buffer.
+    ///
+    /// The layer never leaves the device: the modulated LayerNorm, the four
+    /// projections, the QK norm and RoPE, the cached attention and the MLP all
+    /// read and write arena regions.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_layer(
+        &self,
+        commands: &TokenCommands<'_>,
+        layer: usize,
+        past: usize,
+        weights: &FlungLayerBindings,
+        step: &FlungStepBindings,
+    ) -> Result<(), VulkanError> {
+        let d = self.config.d_model;
+        let rows = self.config.rows;
+        let hidden = self.config.mlp_hidden;
+        // Modulated LayerNorm: x -> h1.
+        self.record_layernorm(commands, step.norm1, self.layout.x, self.layout.h1, rows, d)?;
+        // The fused QKV projection.
+        self.record_matmul(
+            commands,
+            weights.qkv,
+            self.layout.h1,
+            self.layout.qkv,
+            d,
+            3 * d,
+            rows,
+        )?;
+        // QK RMSNorm and the adjacent-pair RoPE, both inside the QKV row.
+        self.ops.record_qk_norm_rope_interleaved_rows(
+            commands,
+            weights.qk_norm,
+            self.layout.qkv,
+            self.layout.qkv,
+            self.config.n_heads,
+            self.config.n_heads,
+            self.config.head_dim,
+            self.layout.rope,
+            3 * d,
+            3 * d,
+            d,
+            1e-6,
+            true,
+            true,
+            rows,
+        )?;
+        // The K/V write and the attention over the whole cache.
+        self.ops.record_diy_attention_full_layered(
+            commands,
+            self.layout.qkv,
+            self.layout.cache_k,
+            self.layout.cache_v,
+            self.layout.q8,
+            self.layout.scores,
+            self.layout.attn,
+            3 * d,
+            self.config.n_heads,
+            self.config.n_heads,
+            self.config.head_dim,
+            rows,
+            layer,
+            past,
+            self.config.depth,
+            self.config.context,
+        )?;
+        // The output projection and the gated residual.
+        self.record_matmul(
+            commands,
+            weights.proj,
+            self.layout.attn,
+            self.layout.proj,
+            d,
+            d,
+            rows,
+        )?;
+        self.ops
+            .record_adaln_modulate_rows(commands, step.gate1, self.layout.proj, d, rows, d)?;
+        self.ops
+            .record_add_rows(commands, self.layout.h, self.layout.proj, d, rows)?;
+        // The second modulated LayerNorm and the MLP.
+        self.record_layernorm(commands, step.norm2, self.layout.h, self.layout.h2, rows, d)?;
+        self.record_matmul(
+            commands,
+            weights.mlp_gate_up,
+            self.layout.h2,
+            self.layout.gate_up,
+            d,
+            2 * hidden,
+            rows,
+        )?;
+        let gate = ArenaRegion {
+            offset: self.layout.gate_up.offset,
+            size: rows * hidden * 4,
+        };
+        let up = ArenaRegion {
+            offset: self.layout.gate_up.offset + rows * hidden * 4,
+            size: rows * hidden * 4,
+        };
+        self.ops.record_silu_mul_rows_into(
+            commands,
+            gate,
+            up,
+            self.layout.gated,
+            hidden,
+            rows,
+            true,
+        )?;
+        self.record_matmul(
+            commands,
+            weights.mlp_down,
+            self.layout.gated,
+            self.layout.down,
+            hidden,
+            d,
+            rows,
+        )?;
+        self.ops
+            .record_adaln_modulate_rows(commands, step.gate2, self.layout.down, d, rows, d)?;
+        self.ops
+            .record_add_rows(commands, self.layout.h, self.layout.down, d, rows)?;
+        Ok(())
+    }
+
+    fn record_layernorm(
+        &self,
+        commands: &TokenCommands<'_>,
+        bindings: OperatorBindings,
+        source: ArenaRegion,
+        target: ArenaRegion,
+        rows: usize,
+        width: usize,
+    ) -> Result<(), VulkanError> {
+        // ArkTTS's LayerNorm op: source, target, row count and row width.
+        let push = [
+            7u32,
+            (source.offset / 4) as u32,
+            (target.offset / 4) as u32,
+            0,
+            rows as u32,
+            width as u32,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+        let max = 65535u32;
+        let groups = (rows as u32).min(max);
+        self.ops.record_custom(
+            commands,
+            self.layernorm_pipeline,
+            Some(bindings),
+            &push,
+            [groups, (rows as u32).div_ceil(groups).max(1), 1],
+        )
+    }
+
+    fn record_matmul(
+        &self,
+        commands: &TokenCommands<'_>,
+        bindings: OperatorBindings,
+        input: ArenaRegion,
+        output: ArenaRegion,
+        n_in: usize,
+        n_out: usize,
+        rows: usize,
+    ) -> Result<(), VulkanError> {
+        // The Q4 kernels stage the activations in 32-row tiles.
+        for start in (0..rows).step_by(32) {
+            let count = (rows - start).min(32);
+            let source = ArenaRegion {
+                offset: input.offset + start * n_in * 4,
+                size: count * n_in * 4,
+            };
+            let target = ArenaRegion {
+                offset: output.offset + start * n_out * 4,
+                size: count * n_out * 4,
+            };
+            self.ops.record_weight_matmul_rows(
+                commands,
+                bindings,
+                source,
+                self.layout.q8,
+                self.layout.q8_scales,
+                self.layout.q4_1_sums,
+                self.layout.q8k,
+                self.layout.q8k_scales,
+                &[(target, n_out, n_out * 4)],
+                n_in,
+                count,
+                n_in,
+            )?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,6 +573,7 @@ mod tests {
             vocab: 151936,
             rows,
             context,
+            sequence_length: context,
         }
     }
 

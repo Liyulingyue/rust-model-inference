@@ -7391,6 +7391,110 @@ impl<'a> Qwen3Ops<'a> {
         Ok(())
     }
 
+    /// FLUNG's cached attention.
+    ///
+    /// The query block attends to the whole cache -- the prompt plus every
+    /// committed block -- with no causal mask, because FLUNG denoises a block
+    /// against its full context. `cache_k`/`cache_v` hold every layer, so the
+    /// new K/V are written at `(layer, position)` and the scores read that
+    /// layer's slot, which starts at `layer * capacity * kv_count`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_diy_attention_full_layered(
+        &self,
+        commands: &TokenCommands<'_>,
+        kv_source: ArenaRegion,
+        cache_k: ArenaRegion,
+        cache_v: ArenaRegion,
+        scratch: ArenaRegion,
+        scores: ArenaRegion,
+        output: ArenaRegion,
+        source_stride: usize,
+        q_heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        rows: usize,
+        layer: usize,
+        position: usize,
+        layer_count: usize,
+        capacity: usize,
+    ) -> Result<(), VulkanError> {
+        require_tiled_attention(self.context)?;
+        let kv_count = q_heads
+            .checked_mul(head_dim)
+            .ok_or(VulkanError::OutOfMemory)?;
+        let sequence_length = position.checked_add(rows).ok_or(VulkanError::OutOfMemory)?;
+        if layer >= layer_count || position + rows > capacity {
+            return Err(VulkanError::UnsupportedShape(format!(
+                "FLUNG KV write layer={layer}/{layer_count} position={position}/{capacity} rows={rows}"
+            )));
+        }
+        // The projection holds `Q | K | V` per row, so K and V are spans of
+        // the same row rather than separate blocks.
+        let k = kv_source.shifted(q_heads * head_dim * 4);
+        let v = kv_source.shifted(2 * q_heads * head_dim * 4);
+        self.record_kv_write_rows(
+            commands,
+            k,
+            v,
+            cache_k,
+            cache_v,
+            scratch,
+            scratch,
+            layer,
+            position,
+            layer_count,
+            capacity,
+            kv_count,
+            rows,
+            source_stride,
+        )?;
+        // The scores kernel reads one layer's slot, so it gets the layer's
+        // slice of the shared cache.
+        let layer_bytes = capacity
+            .checked_mul(kv_count)
+            .and_then(|count| count.checked_mul(4))
+            .ok_or(VulkanError::OutOfMemory)?;
+        let slot_k = cache_k.shifted(layer * layer_bytes);
+        let score_count = q_heads
+            .checked_mul(sequence_length)
+            .ok_or(VulkanError::OutOfMemory)?;
+        self.f32_rows_word(
+            scores,
+            rows,
+            score_count,
+            score_count,
+            "FLUNG attention scores",
+        )?;
+        let push = [
+            as_u32(kv_source.offset / 4, "FLUNG q offset")?,
+            as_u32(slot_k.offset / 4, "FLUNG K cache offset")?,
+            as_u32(scores.offset / 4, "FLUNG scores offset")?,
+            as_u32(sequence_length, "FLUNG sequence length")?,
+            as_u32(q_heads, "FLUNG query heads")?,
+            as_u32(head_dim, "FLUNG head dim")?,
+            (1.0 / (head_dim as f32).sqrt()).to_bits(),
+            0,
+            as_u32(rows, "FLUNG rows")?,
+            as_u32(source_stride, "FLUNG q stride")?,
+        ];
+        let _ = kv_heads;
+        // The K cache was just written by the copy above; the scores read it.
+        unsafe { commands.barrier() };
+        const QUERY_TILE: usize = 8;
+        let [x, y, z] = row_dispatch(q_heads, rows.div_ceil(QUERY_TILE), &self.context.limits)?;
+        unsafe {
+            commands.bind(
+                self.pipelines[ATTENTION_SCORES_TILED],
+                self.context.pipeline_layout,
+                &[self.arena_bindings.descriptor_set],
+                bytemuck::cast_slice(&push),
+            );
+            commands.dispatch(x, y, z);
+            commands.barrier();
+        }
+        Ok(())
+    }
+
     /// The whole DiT attention: scores, softmax and the value reduction.
     ///
     /// `kv_source` must already hold the projected QKV with the qk_norm and RoPE

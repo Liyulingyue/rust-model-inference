@@ -99,6 +99,19 @@ PCIe 流量，合计约 45 GB，这就是 GPU 空闲的原因。
 上下文更长时 KV cache 是线性增长项：1024 token 约 1.0 GB，4096 token 约 4.0 GB。
 超过 4096 需要改成分页或回退到 host cache。
 
+## 当前进度
+
+| 阶段 | 状态 | 说明 |
+|---|---|---|
+| 1. arena 布局与预算 | 已实现 / 已验证 | `src/vulkan/flung.rs` 的 `plan()` / `fits()`，4 个单测 |
+| 2. 单层录制 | 已实现 / **未验证** | `FlungDeviceGraph::record_layer` 已写出，并为带 KV 前缀的 attention 新增了 `Qwen3Ops::record_diy_attention_full_layered`；还没有设备 oracle 对照，也没有接进采样器 |
+| 3. 34 层 + output head | 未开始 | |
+| 4. 接进采样器 | 未开始 | |
+| 5. prefill 与 GPU 采样 | 未开始 | |
+
+第 2 阶段的代码还没有设备对照，所以运行时路径没有变化：实测的 213.77 s 仍然来自
+逐算子 submit/wait 的路径。
+
 ## 分阶段实施
 
 1. **arena 布局与预算**（已落地，`src/vulkan/flung.rs`）：每个 region 的偏移和大小
