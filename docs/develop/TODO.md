@@ -531,7 +531,7 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
 
 ## Medium Priority
 
-- [ ] **ABot-World 0.5 Iris 仍有 7 种 DiT 存储格式、1280 × 704 默认画布与 Auto 后端未独立复现** —
+- [x] **ABot-World 0.5 Iris 仍有 7 种 DiT 存储格式、1280 × 704 默认画布与 Auto 后端未独立复现** —
       2026-12-07 在第二台 aarch64 + NVIDIA 主机上从 ModelScope 真权重独立复现：BF16（CPU 与严格
       Vulkan）、Q8_0（`--gguf` 独立 GGUF 解码参考）、FantasyDecoder 均 86/86 通过；扩展的
       **9 block** 夹具（28 latent，block 6 起触发 21-latent 窗口淘汰）366/366 通过，最差
@@ -545,8 +545,8 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       packed 档最差 1.99e-04）；BF16 的 `--compute auto`（设备路径）**86/86 通过**，最差 9.77e-05。
       数值与口径见 `tools/oracle/abot_world_iris/validation.md` 的「The remaining DiT storages
       and the Auto backend」一节。
-      **仍未覆盖**：1280 × 704 默认画布（只评估耗时与显存，没有跑官方参考的数值对照 —— 参考侧
-      在本机 CPU 上跑这个画布要一小时以上）。
+      **2026-12-08 当时的未覆盖项**：1280 × 704 默认画布（当时只评估耗时与显存，没有跑官方参考
+      的数值对照 —— 参考侧在本机 CPU 上跑这个画布要一小时以上）；2026-12-09 补齐，见下。
       **2026-12-08 长会话的缓存增长（选项③已完成）**：同一台机器、同一 64 × 32 画布、BF16、
       CPU，2 block（25 帧）与 30 block（361 帧）两次对照：**峰值 RSS 21 027 248 kB →
       21 031 940 kB**（28 个 block 只多 4.7 MB），说明 21-latent 滚动窗口把缓存钉住了，
@@ -560,9 +560,31 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       与严格路径的逐投影设备核对上。**参考侧之前根本跑不了这个画布** —— `run_reference.py` 把
       64 × 32 写死并且会重写 request.json；现在加了 `--width/--height`（默认仍是旧画布，
       已归档的运行不受影响）。
-      **仍未覆盖**：1280 × 704 的**数值对照**（参考侧在这个画布上还在跑）。
+      **2026-12-09 默认画布的数值对照（选项②补齐）**：参考侧在同一画布上 796 s 跑完；Rust 侧
+      **必须用参考侧的 `first.png` 与共享 noise.f32**（参考会按画布重写首帧），照此重跑
+      2 h 36 min 40 s、峰值 RSS 29 782 132 kB、25 帧、178 个检查点；对照 **86/86 通过**，
+      最差 relative RMSE **1.27e-03**、RGB **6.68e-04**（float 门槛 0.010 / 0.012）——
+      **偏差没有随画布变大**。第一次那次对照只有 11/86（首帧本身差 1.22），量的是两个不同
+      的输入，不是两个实现。
+      **本条结案**：七种存储、Auto 后端、默认画布、长会话的缓存增长都已覆盖；剩下的覆盖缺口
+      （默认画布的窗口淘汰、长交互会话的数值对照、非方形参考图）另开一条。
       选项：① 用参考脚本已有的 `--gguf` 路径逐档补七种存储的独立解码对照（每档约 2 分钟，**已完成**）；
-      ② 单独评估默认画布的显存与耗时（**已完成**）；③ 记录长会话下的 KV 缓存增长（**已完成**）。
+      ② 单独评估默认画布的显存与耗时（**已完成**，数值对照也已完成）；③ 记录长会话下的 KV 缓存增长（**已完成**）。
+- [ ] **Iris 的默认画布窗口淘汰、长交互会话数值对照与非方形参考图仍未覆盖** — 2026-12-09
+      从上一条拆出。上一条覆盖的是「固定输入的短 rollout 数值对照、请求处理与传输」，
+      以下三项是它明确留下的边界（见 `tools/oracle/abot_world_iris/validation.md` 的
+      「Boundaries」一节）：
+      * **窗口淘汰只在 64 × 32 覆盖过**：九 block 夹具（28 latent，block 6 起触发 21-latent
+      窗口淘汰）在第二台主机的 64 × 32 画布上 366/366 通过，但默认画布（440 倍 latent token）
+      的淘汰路径没有跑过；
+      * **长交互会话只有性能与内存，没有数值对照**：30 block（361 帧）只验证了缓存有界
+      （峰值 RSS 21 027 248 → 21 031 940 kB）与墙钟线性，参考脚本只到 9 block，所以会话
+      后半段的数值没有任何参考可比；
+      * **非方形参考图未覆盖**：输入采样只覆盖了三种字形与「首帧长宽比与画布不同」，
+      参考图本身不是方形的情况没测过。
+      选项：① 用 9 block 夹具在默认画布上跑一次窗口淘汰对照（参考侧要先扩到默认画布，
+      单次约 15 min）；② 把参考脚本的 block 上限扩到 30（共享噪声要按 block 数给条目），
+      再做一次 30 block 的数值对照；③ 补一个非方形参考图的采样对照。
 
 - [ ] **复用 Unlimited-SVG 服务的视觉位置表** — 启动时的 `Model::load` 会完整校验
       `Vision` 和 `Decoder`，请求处理时会重新构建两者。2048px 路径每次重新插值 SAM 和
@@ -1043,9 +1065,18 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       **CI 缺口已补**：aarch64 作业的 QEMU 列表原来只有 `ops::kernel::f32::neon`，
       而过滤器不匹配 `f32::neon_q8` —— `matmul_f32_vs_q8_neon` 从来没在 aarch64 上跑过；
       现在加上 `ops::kernel::f32::neon_q8` 与 ggml 归约的两条对照。
-      **BE 仍无实跑**：本机没有 BE target 且网络不通，`cargo check --target
-      s390x-unknown-linux-gnu` 无法本地执行；已加一个 **soft** 的 BE 编译门禁作业
-      （CI 的 `bigendian`，`continue-on-error: true`），第一次跑通后再改成硬门禁。
+      **2026-12-09 BE 编译门禁跑通并抓到一个真错误**：CI 的 `bigendian` 作业第一次跑就红在
+      `src/models/qwen35/vision/mod.rs:1996` —— attention value 的累加在非 x86_64 / 非 aarch64 上
+      走 `vec_mad_f32` 回退路径，而顶部 import 块按 cfg 没有引入它（`E0425`）。修法是按同一
+      cfg 条件导入。**本机随后把 BE 编译跑起来了**（两个坑：stable 通道的 rust-std 已到
+      1.100.1，而本机 stable 是 1.99.1，std 必须与 rustc 同版本，否则报 `E0514`；`ring` 的 C
+      代码要 libc 头文件，本机没有 `s390x-linux-gnu-gcc`，改用 clang 交叉编译）：
+      `cargo check --locked --target s390x-unknown-linux-gnu --lib` 与
+      `--features vulkan,parity-trace` 都通过（17.6 s），**撤掉修复后同一命令复现 `E0425`**，
+      所以这个门禁确实在编译 BE 分支，不是空跑。CI 作业目前仍是 soft
+      （`continue-on-error: true`），跑绿后再改成硬门禁。
+      **限制**：BE 只有**编译**门禁，没有 BE 机器，所以 BE 分支的**运行时数值**仍未验证 ——
+      `f32_slice` 的 BE 解码、`u32::from_le_bytes` 的字节交换都只编译过，没有跑过。
       `f32_slice` 在 BE 上解码一次的说明已经在 `src/ops/kernel/f32/mod.rs` 的
       `f32_slice` 文档注释里（BE 分支走 `decoded` 的一次性解码，matmul 路径不调用它）。
 

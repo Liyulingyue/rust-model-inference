@@ -523,22 +523,41 @@ The Rust side at the default canvas, BF16 weights, TAEW2.2, `--compute auto`:
 | Canvas | Backend | Wall clock | Peak RSS | Frames | Checkpoints |
 | --- | --- | ---: | ---: | ---: | ---: |
 | 1280 × 704 | Auto (device path) | 2 h 28 min 49 s | 45 669 960 kB | 25 | 178 |
+| 1280 × 704 | Auto (device path, reference inputs) | 2 h 36 min 40 s | 29 782 132 kB | 25 | 178 |
 
-The device path did the projections on the GPU (`Q8_0 matmul: packed int8 dot
-product`); the wall clock is dominated by the host-side attention, the VAE
-decode and the per-projection device check that the strict path adds on top.
-The peak resident set is 43.6 GiB, against 20.1 GiB for the 64 × 32 canvas:
-the extra 23 GiB is the latent and the decoder working set at the larger
-canvas, not a leak (the long session above shows the state itself is bounded).
+The second row is the run the comparison uses: the reference rewrites the
+request file and the first frame at the canvas size, so the native run has
+to take the reference's `first.png` and its shared noise file, not the
+64 × 32 fixture's.
 
-The numerical comparison at this canvas needs the reference run at the same
-canvas, which is far slower than the fixture's; it is not covered here.
+Against the official reference at the same canvas, with the reference's own
+inputs and its shared noise:
+
+| Case | Backend | Checks | Max relative RMSE | Max RGB relative RMSE |
+| --- | --- | ---: | ---: | ---: |
+| 1280 × 704 | Auto (device path) | 86/86 | 1.27e-03 | 6.68e-04 |
+
+The default canvas passes the same float gate as the 64 × 32 fixture
+(relative RMSE 0.010, RGB 0.012): the deviation does not grow with the
+canvas. The device path did the projections on the GPU (`Q8_0 matmul: packed
+int8 dot product`); the wall clock is dominated by the host-side attention,
+the VAE decode and the per-projection device check that the strict path adds
+on top.
+
+The first run of this pair was compared against a reference that had
+regenerated the first frame at 1280 × 704 while the native run still used the
+64 × 32 frame scaled up: 11 of 86 checks passed, and the first frame itself
+was off by a relative RMSE of 1.22. That comparison was measuring two
+different inputs, not two implementations.
 
 ## Boundaries
 
 The fixed input validates short rollout numerical parity, request handling,
-and transport on the test host. The 1280 × 704 default and a long-running
-interactive session have separate performance and memory behavior. The Vulkan
+and transport on the test host. The 1280 × 704 default now has its own
+numerical comparison against the official reference at the same canvas (86 of
+86 checks); a long-running interactive session has separate performance and
+memory behavior but no numerical comparison, because the reference script
+stops at nine blocks. The Vulkan
 path uses the shared host-driven projection and offload interfaces. Conditioning
 and cache management remain host-driven, with convolution and attention
 placement following the shared operators' capability checks. The window
