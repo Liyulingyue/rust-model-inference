@@ -3,10 +3,10 @@
 use crate::core::prefill::prefill_chunks;
 use crate::core::scratchpad::KvCache;
 use crate::core::thread_pool::ComputePool;
-use crate::models::hybrid::trunk::session::{
+use crate::models::qwen35::trunk::session::{
     HybridSession, HybridTrunkModel, MtpGeneration, MtpStep,
 };
-use crate::models::hybrid::trunk::{HybridScratchpad as Qwen35Scratchpad, HybridTrunk};
+use crate::models::qwen35::trunk::{HybridTrunk, Qwen35Scratchpad};
 use crate::ops::sampling::argmax;
 
 pub(in crate::models) struct Qwen4DraftState {

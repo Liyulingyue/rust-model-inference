@@ -3,17 +3,17 @@
 use crate::compute::ComputePolicy;
 use crate::core::tensor::GGMLType;
 use crate::core::thread_pool::ComputePool;
-use crate::models::hybrid::trunk::tests::{
+use crate::models::qwen35::trunk::tests::{
     f32_test_weight, tiny_dense_session_model, tiny_recurrent_session_model,
 };
-use crate::models::hybrid::trunk::{Qwen35Model, Qwen35Session};
+use crate::models::qwen35::trunk::{Qwen35Model, Qwen35Session};
 use std::sync::Arc;
 
 fn tiny_qwen4_session_model() -> Qwen35Model<'static> {
     use super::config::Qwen4Params;
     use super::weights::{Qwen4LayerWeights, Qwen4TrunkWeights};
-    use crate::models::hybrid::trunk::config::Qwen35Moe;
-    use crate::models::hybrid::trunk::weights::Qwen35MoeWeights;
+    use crate::models::qwen35::trunk::config::Qwen35Moe;
+    use crate::models::qwen35::trunk::weights::Qwen35MoeWeights;
     let mut model = tiny_recurrent_session_model();
     let weight = |n_in, n_out| f32_test_weight(vec![0.1; n_in * n_out], n_in, n_out);
     model.config.qwen4 = Some(Qwen4Params {
@@ -111,7 +111,7 @@ fn qwen4_hc_session_keeps_all_cpu_hidden_rows_and_falls_back_after_fence_failure
             4,
             8,
         );
-        super::Qwen4Model { trunk: model }
+        model
     };
     let mut a = new_model();
     let mut b = new_model();
@@ -311,7 +311,7 @@ fn qwen4_and_qwen35_require_their_own_constructors() {
         }
     }
     let source = Qwen35Source(MetaValue::String("qwen35".into()));
-    assert!(super::Qwen4Model::from_source(&source)
+    assert!(super::Qwen4Model::from_qwen4_source(&source)
         .err()
         .unwrap()
         .contains("qwen4exp"));
@@ -319,5 +319,5 @@ fn qwen4_and_qwen35_require_their_own_constructors() {
     assert!(Qwen35Model::from_source(&source)
         .err()
         .unwrap()
-        .contains("Qwen4Model::from_source"));
+        .contains("Qwen4Model::from_qwen4_source"));
 }

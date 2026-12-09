@@ -1,20 +1,13 @@
-//! Shared hybrid attention/SSM trunk and explicit architecture dispatch.
-
-pub mod trunk;
+//! Explicit runtime dispatch for hybrid text architectures.
 
 use crate::core::scratchpad::KvCache;
 use crate::core::tensor::TensorSource;
 use crate::core::thread_pool::ComputePool;
 use crate::models::edge0::Edge0Model;
+use crate::models::qwen35::trunk::session::HybridTrunkModel;
+use crate::models::qwen35::trunk::HybridTrunk;
+use crate::models::qwen35::{Qwen35Model, Qwen35Scratchpad};
 use crate::models::qwen4::Qwen4Model;
-use trunk::{HybridTrunk, HybridTrunkModel, Qwen35Model, Qwen35Scratchpad};
-
-impl HybridTrunk<'_> {
-    /// Whether the checkpoint carries an executable MTP block for its architecture.
-    pub fn has_mtp_head(&self) -> bool {
-        self.mtp.is_some() || self.qwen4_mtp.is_some()
-    }
-}
 
 pub enum HybridTextModel<'a> {
     Qwen35(Qwen35Model<'a>),

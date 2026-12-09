@@ -532,6 +532,11 @@ pub(crate) fn load_weight_f32<S: TensorSource + ?Sized>(
 }
 
 impl<'a> HybridTrunk<'a> {
+    /// Whether the checkpoint carries an executable MTP block for its architecture.
+    pub fn has_mtp_head(&self) -> bool {
+        self.mtp.is_some() || self.qwen4_mtp.is_some()
+    }
+
     pub fn from_source(source: &'a dyn TensorSource) -> Result<Self, String> {
         let arch = source
             .metadata("general.architecture")
@@ -541,7 +546,7 @@ impl<'a> HybridTrunk<'a> {
                 return Err("Edge0 architecture requires Edge0Model::from_source".into())
             }
             Some("qwen4exp") => {
-                return Err("Qwen4 architecture requires Qwen4Model::from_source".into())
+                return Err("Qwen4 architecture requires Qwen4Model::from_qwen4_source".into())
             }
             _ => (),
         }

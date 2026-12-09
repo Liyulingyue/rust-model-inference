@@ -6,8 +6,8 @@
 use super::config::Qwen4Params;
 use crate::core::tensor::TensorSource;
 use crate::core::thread_pool::ComputePool;
-use crate::models::hybrid::trunk::config::Qwen35Config;
-use crate::models::hybrid::trunk::weights::{load_weight, load_weight_f32};
+use crate::models::qwen35::trunk::config::Qwen35Config;
+use crate::models::qwen35::trunk::weights::{load_weight, load_weight_f32};
 use crate::ops::kernel::{PreparedRows, Weight};
 use crate::ops::{dot_f32, rms_norm_inplace, rope_mrope_interleaved, rope_neox_inplace};
 
@@ -343,7 +343,7 @@ mod tests {
 
     #[test]
     fn projected_indexer_is_chunk_and_retry_invariant_across_the_sparse_boundary() {
-        use crate::models::hybrid::trunk::tests::tiny_dense_session_model;
+        use crate::models::qwen35::trunk::tests::tiny_dense_session_model;
         use crate::ops::kernel::QuantizedTensor;
 
         let model = tiny_dense_session_model();

@@ -3,8 +3,8 @@
 use super::config::Qwen4Params;
 use super::qsa::QsaWeights;
 use crate::core::tensor::TensorSource;
-use crate::models::hybrid::trunk::config::Qwen35Config;
-use crate::models::hybrid::trunk::weights::{
+use crate::models::qwen35::trunk::config::Qwen35Config;
+use crate::models::qwen35::trunk::weights::{
     load_weight, load_weight_f32, Qwen35LayerWeights, MATRIX_FORMATS,
 };
 use crate::ops::kernel::{QuantizedTensor, Weight};
@@ -582,8 +582,8 @@ pub(crate) fn load_mtp<'a, S: TensorSource + ?Sized>(
 mod tests {
     use super::*;
     use crate::core::tensor::{GGMLType, TensorInfo};
-    use crate::models::hybrid::trunk::config::Qwen35Moe;
-    use crate::models::hybrid::trunk::weights::{
+    use crate::models::qwen35::trunk::config::Qwen35Moe;
+    use crate::models::qwen35::trunk::weights::{
         load_moe_weights,
         moe_tests::{source, Source},
         HybridTrunk,

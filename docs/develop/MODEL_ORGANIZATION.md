@@ -55,7 +55,7 @@ src/models/{model_name}/
   * `scratch.rs` — trunk 专属 scratch buffer（仅当 `core::scratchpad` 不够用，如 shortconv state、SSM state）
   * `prefill.rs` — 模型级 batched prefill 调度（仅当 `core::prefill` 接口不够用，例如 `qwen3/trunk/prefill.rs` 894 行）
   * `util.rs` — 通用 helpers + 单元测试（`qwen3`、`qwen35` 用）
-  * `positions.rs` — RoPE 位置构造（`qwen3/trunk/positions.rs`、`hybrid/trunk/positions.rs`）
+  * `positions.rs` — RoPE 位置构造（`qwen3/trunk/positions.rs`、`qwen35/trunk/positions.rs`）
 * **豁免**（允许只含部分推荐文件）：
   * **纯函数式 trunk**（如 `llama`、`lfm2`/`lfm25`/`lfm2moe`/`nemotron_h`/`spark`）：如果模型没有显式 `Config`/`Session` 结构（config 通过 `core::loader::model_config_from_source` 解析、session 状态由 forward 内部 `Vec` 管），允许只含 `config.rs` + `forward.rs` + `weights.rs`（及必要的 `util.rs`），不引入空 `session.rs` / `tests.rs`。豁免清单见 §4「各模型落地清单」备注列。
   * **跨模型 trunk 复用**（如 `qwen_drive` 直接用 `qwen35::Qwen35Model`）：允许整个目录没有 `trunk/` 子目录。
@@ -102,8 +102,8 @@ src/models/{model_name}/
 | **nemotron_h** | trunk/{config, forward, weights}（豁免：无 Session） | 无 | Hybrid Mamba-Transformer；当前 SSM 残差 L2 与 oracle 偏差 ~25%（`SUPPORTED_MODELS.md` Experimental） |
 | **spark** | trunk/{config, forward, weights, session（在 forward.rs 内）}（豁免：session 不分文件） | 无 | Spark 2.5（Xunfei）；fused QKV、SWA + full-attn 混合、per-head sigmoid gate、GeGLU FFN |
 | **qwen3** | trunk/{config, weights, forward, session, tests, prefill, util, positions} | `asr/`、`tts/`、`vision/`（`vision/clip_config.rs`） | §8 Step 3 完成；顶层另有 `embedding.rs` / `omni.rs` / `text.rs` / `hunyuan.rs` 4 个 CLI 包装（§9 待迁移） |
-| **qwen35** | [共享 hybrid trunk](../../src/models/hybrid/trunk/mod.rs)，保留旧 Rust 路径重导出 | `vision/{mod.rs, clip_config.rs}` | Qwen3.5 专属入口与模块仍在此目录；vision 拆分另行跟进 |
-| **qwen4** | [独立模型入口](../../src/models/qwen4/mod.rs)、config、weights、forward、scratch、QSA、MTP | 复用 Qwen 图像编码器 | Qwen4 实现由自身目录负责，仅共享 hybrid 算子与会话框架 |
+| **qwen35** | trunk/{config, weights, forward, session, scratch, tests, util, positions} | `vision/{mod.rs, clip_config.rs}` | §8 Step 4 完成；vision/mod.rs 2926 行超 §2.2 警戒线（§9 待拆） |
+| **qwen4** | 复用 qwen35 trunk 的 GDN/attention/MoE；自有 config/weights/forward/scratch/qsa/MTP | 复用 Qwen 图像编码器 | Qwen4 专属实现全在本目录，trunk 只保留窄分发钩子 |
 | **gemma4** | trunk/{config, weights, forward, session, scratch, tests} | `asr/{mod, config}`、`vision/{mod, config}`、`app.rs`（编排）、`contract.rs`（架构契约）、`tests.rs` | §8 完成；`app.rs` 实为模型级 CLI 编排层（应迁到 `src/app/gemma4.rs`，§9 待迁移）；`pub use asr as audio` 兼容旧调用路径 |
 
 ### 4.2 多模态/专用（无标准 trunk）
@@ -189,7 +189,7 @@ src/models/{model_name}/
 | `SUPPORTED_EMBEDDING_TYPES` | `ops/embedding.rs`（已统一） | — ✅ |
 | qwen3/asr/mel_encoder 的 `add_residual` / `layer_norm_rows` / `apply_gelu_erf` / `full_attention_into` / `checked_product` / `resize_f32` / `reserved_f32` / `static_tensor` / `load_f32_tensor` | qwen3/asr/mel_encoder.rs（`qwen3/omni.rs` 当前直接 `use`） | §2.2 sibling → sibling 禁止；helper 应公开 `pub(crate)` 或下沉到 `core/audio.rs`（§9 待迁移） |
 | lfm2 / lfm25 / lfm2moe 的 shortconv state buffer（`Vec<Vec<f32>>` + `l_cache` × `n_embd` × `d_conv`） | `forward.rs` 内嵌（lfm2:184、lfm25 同上） | 若 §4 描述「需 `trunk/scratch.rs`」成立，应抽到 `trunk/scratch.rs`；目前 §4 描述与现实不一致，记入 §9 |
-| qwen35 mamba2 SSM state / qwen_drive perception feature map | `hybrid/trunk/scratch.rs`（197 行）/ `qwen_drive/perception/` 各模块 | 已下沉到各模型 scratch；qwen_drive 不走统一 scratchpad 是因为 perception 是非 transformer 算子（BEVFormer / MS-Deform-Attn / FPN），与 §3 「执行 hot path 走 Arena」的法则二一致 |
+| qwen35 mamba2 SSM state / qwen_drive perception feature map | `qwen35/trunk/scratch.rs`（197 行）/ `qwen_drive/perception/` 各模块 | 已下沉到各模型 scratch；qwen_drive 不走统一 scratchpad 是因为 perception 是非 transformer 算子（BEVFormer / MS-Deform-Attn / FPN），与 §3 「执行 hot path 走 Arena」的法则二一致 |
 
 未来新增任何跨模型共性工具，按同样模式处理：**先入 `core/`，再被模型调用，不允许模型内部重新实现等价逻辑**。
 

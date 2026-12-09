@@ -4,7 +4,7 @@
 //! These explicit Auto opt-ins are not a full-model Vulkan session.
 
 use crate::compute::{ComputePolicy, UsedBackend};
-use crate::models::hybrid::trunk::HybridTrunk;
+use crate::models::qwen35::trunk::HybridTrunk;
 use crate::ops::kernel::Weight;
 use crate::vulkan::ops::{
     qwen4_hc::HcRuntime, BatchedLinearRuntime, GpuMatmulSpec, GpuWeightFormat,

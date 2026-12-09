@@ -291,8 +291,8 @@ impl Qwen4Params {
 #[cfg(test)]
 mod tests {
     use crate::core::tensor::{MetaValue, MetaValueType};
-    use crate::models::hybrid::trunk::config::tests::{qwen38_config_source, ConfigSource};
-    use crate::models::hybrid::trunk::config::Qwen35Config;
+    use crate::models::qwen35::trunk::config::tests::{qwen38_config_source, ConfigSource};
+    use crate::models::qwen35::trunk::config::Qwen35Config;
 
     fn qwen4_config_source() -> ConfigSource {
         use MetaValue::{Array, Uint32};

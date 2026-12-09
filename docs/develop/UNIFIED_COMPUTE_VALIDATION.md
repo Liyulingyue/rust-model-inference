@@ -62,7 +62,7 @@ prefill 在设备上明显更快（13 token 约 4.8 倍，372 token 约 12 倍�
 
 注：**对拍时开的 `RMI_PARITY_TRACE` 会让设备路径慢一个数量级以上**，不能用
 来量性能。tracer 的 schema 是 token-major，所以
-`src/models/hybrid/trunk/session.rs` 在「有 trace 且设备可用」时把 prefill
+`src/models/qwen35/trunk/session.rs` 在「有 trace 且设备可用」时把 prefill
 批次强制成 1 行，逐行记录：
 
 | prompt | 带 trace | 不带 trace |

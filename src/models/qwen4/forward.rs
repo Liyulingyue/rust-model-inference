@@ -13,9 +13,9 @@
 use super::config::Qwen4Params;
 use crate::core::scratchpad::KvCache;
 use crate::core::thread_pool::ComputePool;
-use crate::models::hybrid::trunk::moe::forward_qwen35moe_token;
-use crate::models::hybrid::trunk::scratch::Qwen35Scratchpad;
-use crate::models::hybrid::trunk::weights::HybridTrunk;
+use crate::models::qwen35::trunk::moe::forward_qwen35moe_token;
+use crate::models::qwen35::trunk::scratch::Qwen35Scratchpad;
+use crate::models::qwen35::trunk::weights::HybridTrunk;
 use crate::ops::kernel::Weight;
 use crate::ops::{rms_norm_inplace, silu_inplace};
 
@@ -159,7 +159,7 @@ impl<'a> HybridTrunk<'a> {
     #[allow(clippy::too_many_arguments)]
     fn forward_qwen4_block(
         &self,
-        layer: &crate::models::hybrid::trunk::weights::Qwen35LayerWeights<'a>,
+        layer: &crate::models::qwen35::trunk::weights::Qwen35LayerWeights<'a>,
         il: usize,
         cache_slot: usize,
         cache_layers: usize,
@@ -203,7 +203,7 @@ impl<'a> HybridTrunk<'a> {
             self.forward_recurrent_layer(
                 il,
                 cache_slot,
-                crate::models::hybrid::trunk::forward::RecurrentInput::Project(input),
+                crate::models::qwen35::trunk::forward::RecurrentInput::Project(input),
                 n_tokens,
                 scratch,
                 pool,
@@ -212,7 +212,7 @@ impl<'a> HybridTrunk<'a> {
                 // This checkpoint's GDN graph uses RMSNorm(eps / width)
                 // followed by 1/sqrt(width), not the epsilon-floor L2
                 // normalization of the older Qwen3.5 runtime here.
-                Some(crate::models::hybrid::trunk::util::l2_norm_legacy),
+                Some(crate::models::qwen35::trunk::util::l2_norm_legacy),
                 #[cfg(feature = "parity-trace")]
                 false,
             )?
@@ -355,7 +355,7 @@ impl<'a> HybridTrunk<'a> {
         scratch: &mut Qwen35Scratchpad,
         pool: &ComputePool,
         output: bool,
-    ) -> Result<Option<crate::models::hybrid::trunk::mtp::MtpDraft>, String> {
+    ) -> Result<Option<crate::models::qwen35::trunk::mtp::MtpDraft>, String> {
         let _cpu = crate::compute::ComputePolicy::Cpu.cpu_scope();
         let cfg = &self.config;
         let q4 = cfg.qwen4.as_ref().ok_or("MTP requires Qwen4 config")?;
@@ -492,7 +492,7 @@ impl<'a> HybridTrunk<'a> {
                 &logits,
             ));
         }
-        Ok(Some(crate::models::hybrid::trunk::mtp::MtpDraft {
+        Ok(Some(crate::models::qwen35::trunk::mtp::MtpDraft {
             logits,
             hidden,
         }))

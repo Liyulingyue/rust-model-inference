@@ -20,13 +20,13 @@
 
 ## 代码结构
 
-- [Qwen4 model](../../src/models/qwen4/mod.rs) 是独立类型，只接收 `qwen4exp` GGUF；[架构分发](../../src/models/hybrid.rs) 保留独立 Qwen4 变体。
+- [Qwen4 入口](../../src/models/qwen4/mod.rs) 只接收 `qwen4exp` GGUF；[架构分发](../../src/models/hybrid.rs) 保留独立 Qwen4 变体。
 - [Qwen4 config](../../src/models/qwen4/config.rs) 解析并验证 HC/QSA/PLE/MTP metadata。
 - [Qwen4 weights](../../src/models/qwen4/weights.rs) 加载模型专属张量，包括合并张量切分、PLE 和可选 MTP。
 - [Qwen4 forward](../../src/models/qwen4/forward.rs)、[scratch](../../src/models/qwen4/scratch.rs)、
   [MTP session](../../src/models/qwen4/mtp_session.rs) 实现前向、专属工作区和 draft 验证/回放。
-- [共享 hybrid trunk](../../src/models/hybrid/trunk/mod.rs) 承载 GDN、attention、MoE 和通用会话逻辑；
-  通过窄分发入口调用 Qwen4。这不是 Qwen3.5 的内部实现；旧 `models::qwen35::trunk` 路径仅是兼容重导出。
+- [Qwen3.5 trunk](../../src/models/qwen35/trunk/mod.rs) 的 GDN、attention、MoE 和会话逻辑由 Qwen4 直接复用；
+  Qwen4 专属实现不放在那里。
 - `src/core/loader.rs`：split GGUF（`*-00001-of-000NN`）合并加载。
 - `src/core/tokenizer/mod.rs`：`qwen4` pre-tokenizer + `ignore_merges`。
 

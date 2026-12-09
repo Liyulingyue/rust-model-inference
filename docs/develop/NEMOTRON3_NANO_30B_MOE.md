@@ -298,8 +298,8 @@ Q5_1 与 Q5_0 的差异很小（ggml `block_q5_1`，24 字节/32 元素）：
 
 | 需要的东西 | 已经有的地方 | 差在哪 |
 |---|---|---|
-| 3D 专家张量加载（expert 轴在最后、连续） | `src/models/hybrid/trunk/weights.rs::load_moe_weights` | 命名一致（`ffn_up_exps` / `ffn_down_exps`），但 qwen35 额外有 `ffn_gate_exps`，Nemotron 没有 |
-| 路由 top-k + 权重归一化 + 缩放 | `src/models/hybrid/trunk/moe.rs::route_experts` | qwen35 是 softmax；Nemotron 是 sigmoid + 偏置只参与排序 |
+| 3D 专家张量加载（expert 轴在最后、连续） | `src/models/qwen35/trunk/weights.rs::load_moe_weights` | 命名一致（`ffn_up_exps` / `ffn_down_exps`），但 qwen35 额外有 `ffn_gate_exps`，Nemotron 没有 |
+| 路由 top-k + 权重归一化 + 缩放 | `src/models/qwen35/trunk/moe.rs::route_experts` | qwen35 是 softmax；Nemotron 是 sigmoid + 偏置只参与排序 |
 
 `route_experts` 的**归一化部分可以照抄**（`ggml_sum_rows` 用 F64 累加再降到 F32、
 `2^-14` 下限 clamp、scale 放在归一化之后而不是折进除法 —— 这一点 qwen35 的注释已经
