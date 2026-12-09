@@ -1,4 +1,4 @@
-# FLUNG-8B (CPU-only first adaptation)
+# FLUNG-8B (CPU-first adaptation)
 
 FLUNG 是 Black Forest Labs 的 flow language model。它不是逐 token 自回归解码，而是按
 128-token 块做半自回归流采样：prompt 先按块写入每层 K/V cache，随后每个回复块从高斯噪声
@@ -254,7 +254,7 @@ GPU/Vulkan 已执行但性能未优化。
 2. 支持单文件或 `model.safetensors.index.json` 分片的 safetensors，以及本仓库转换的
    FLUNG GGUF（BF16/Q4_0）。Q4_K_M 导出已实现但未完成本次真权重运行；Q8_0/Q5_K/Q6_K
    导出未接入本模型转换器。
-3. 仅 CPU CLI；`--compute auto`/`vulkan` 被拒绝，没有 HTTP/JEV/embedding 入口。
+3. HTTP 仅非流式；`stream=true` 明确拒绝。严格 Vulkan 已通但性能未优化；Q4_0 的 HTTP/Vulkan 未单独跑。JEV/embedding 不适用。
 4. K/V cache 使用 BF16，但 attention、LayerNorm、softmax 和累加在 F32；没有逐位对齐
    PyTorch CPU autocast。
 5. 采样噪声由 Rust `StdRng` 的 Box-Muller 生成，不是 PyTorch `torch.randn` 的 RNG；
@@ -267,7 +267,7 @@ GPU/Vulkan 已执行但性能未优化。
 ## 后续
 
 1. 用固定 `x_t/t/positions` 的官方 PyTorch logits 做逐层和首分叉 oracle。
-2. 增加 HTTP 入口和共享的 chat 请求校验。
+2. 如未来需要，补 Q4_0 HTTP/Vulkan 与更细粒度的流式协议；当前按块提交。
 3. 完成 Q4_K_M 导出/运行（可用多进程加速参考量化），再评估 Q8_0/Q5_K/Q6_K。
-4. 评估 Vulkan/GPU 算子；当前严格设备模式明确拒绝。
+4. 优化 Vulkan 权重复用，避免每次 forward 重新上传线性权重。
 5. 官方 PyTorch 的 64-step 全量 oracle 未运行（成本约 8–9 小时）；后续可在需要时做。

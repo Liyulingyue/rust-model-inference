@@ -1,8 +1,9 @@
 # FLUNG-8B usage
 
-FLUNG-8B runs on the CPU from either the official safetensors directory or a
-self-contained GGUF produced by this repository. There is no HTTP or GPU path
-in this adaptation.
+FLUNG-8B runs from either the official safetensors directory or a
+self-contained GGUF produced by this repository. The CLI and non-streaming HTTP
+route default to CPU; `--compute auto|vulkan` moves linear projections to the
+device while attention, embedding lookup and the sampler stay on the host.
 
 ## Download layout
 
