@@ -94,9 +94,11 @@ PY
   rejected with 400. The response reports 13 prompt / 9 completion tokens.
 - Strict Vulkan BF16: **passed**, same 9 reply IDs; linear projections,
   attention and the `expected_state` embedding projection run on the RTX
-  3060 Ti. Embedding lookup and sampler control stay on the host. The current
-  per-forward upload/per-op synchronization path took 535.48 s, so this is a
-  correctness path, not a performance win.
+  3060 Ti. The 18 GB weights cannot stay resident on 8 GB, so this path took
+  535.48 s and is a correctness/reference path.
+- Strict Vulkan Q4_0: **passed**, same 9 reply IDs as BF16; 2-step/32 took
+  8.96 s and 4-step/32 took 11.43 s. The 4.8 GB weights, expected-state table
+  and attention arena stay resident; this is the target GPU format for 8 GB.
 - 64-step full (`--steps 64 --stable-stop 0`): **passed**, 64 forwards,
   `Hello! How can I assist you today?`, `elapsed=729.83s`.
 - Tokenizer/template: **passed** (13 prompt tokens, IDs above).

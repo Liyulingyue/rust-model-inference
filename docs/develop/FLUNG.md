@@ -61,6 +61,7 @@ BF16 autocast 会产生 BF16 张量的边界做 BF16 round（投影输出、QK n
 | 文本生成 | 官方 BF16 safetensors | BF16 存储，F32 激活/累加，BF16 KV cache | `cpu` | 2-step/128-token、4-step/32-token、64-step/128-token 真实权重运行通过 | 未实现 | CPU；2-step 的 9 个 reply token 与官方 PyTorch 完全相同；64-step 全量输出 `Hello! How can I assist you today?` | 已实现 / 通过（小步端到端 + 同 prompt token 级一致） |
 | 文本生成 | GGUF BF16 | BF16 存储，F32 激活/累加，BF16 KV cache | `cpu` | 2-step/128-token 真实权重通过；同一 prompt 的 9 个 reply IDs 与 safetensors/官方完全相同 | 未实现 | CPU；`models/FLUNG-8B-BF16.gguf`，SHA-256 `23102cb6…94e75` | 已实现 / 通过 |
 | 文本生成 | GGUF Q4_0 | Q4_0 存储，F32 激活/累加，BF16 KV cache | `cpu` | 2-step/128-token 通过；首 token 由 “Hello” 变为 “Hi”，其余 8 个 reply IDs 相同；4-step 与 BF16 输出完全相同 | 未实现 | CPU；`models/FLUNG-8B-Q4_0.gguf`，SHA-256 `a6ea8fd7…c0dd3` | 已实现 / 通过（量化质量边界已记录） |
+| 文本生成 | GGUF Q4_0 | Q4_0 存储，F32 激活/累加，BF16 KV cache | `vulkan` | 严格 Vulkan 2-step/32-token 和 4-step/32-token 通过；2-step 输出与 BF16 相同 | 未实现 | 实际 backend=Vulkan；Q4_0 权重常驻，linear/attention/expected-state embedding 在设备；2-step 8.96 s、4-step 11.43 s | 已实现 / 通过（Q4 常驻路径） |
 | 文本生成 | GGUF BF16 | BF16 存储，F32 激活/累加，BF16 KV cache | `vulkan` | 严格 Vulkan 2-step/32-token 运行通过 | 未实现 | 实际 backend=Vulkan；linear、attention、`expected_state` embedding 投影在设备；9 个 reply IDs 与 CPU 相同；约 535 s | 已实现 / 通过（性能未优化） |
 | HTTP 文本生成 | GGUF BF16 | BF16 存储，F32 激活/累加，BF16 KV cache | `cpu` | `POST /v1/chat/completions` 返回 `Hello! How can I help you today?`；`usage.prompt_tokens=13` | `/v1/chat/completions`；非流式，`stream=true` 明确 400 | CPU；响应 JSON 见下 | 已实现 / 通过 |
 | HTTP 文本生成 | GGUF Q4_0 / Vulkan | 任意 | 任意 | 未单独跑 HTTP | 未实现 | 无 | 未验证 |
@@ -169,11 +170,14 @@ Hello! How can I help you today?
 reply_ids=[9707, 0, 2585, 646, 358, 1492, 498, 3351, 30]
 ```
 
-线性投影、attention 和 `expected_state` 的 embedding 期望投影实际走设备；embedding
-lookup、top-p/softmax/argmax/SDE 控制流仍在 host。输出与 CPU 相同，但当前每次 forward
-都重新建立/上传线性权重，535 s 远慢于 CPU 的约 20–30 s；这是性能缺口，不是数值/路由
-缺口。下一步需要 FLUNG 专用的持久 command buffer/layer streaming，而不是继续增加
-单算子同步。
+BF16 严格 Vulkan 的线性投影、attention 和 `expected_state` embedding 期望投影都走设备；
+embedding lookup、top-p/softmax/argmax/SDE 控制流仍在 host。输出与 CPU 相同，但 BF16
+每次 forward 都重新建立/上传 18 GB 线性权重，535 s 远慢于 CPU；这是显存容量导致的
+性能缺口。
+
+Q4_0 是 8 GB 卡上的目标格式：4.8 GB 权重 + 1.09 GB 归一化 embedding 表 + 0.47 GB
+attention arena 可以常驻。Q4_0 strict Vulkan 2-step/32-token 为 8.96 s，4-step 为
+11.43 s，输出与 BF16 一致；这说明先接对组件、再用 Q4 常驻，才能拿到实际加速。
 
 ### 64-step
 
@@ -239,6 +243,8 @@ CPU 8 threads 实测（1 个 128-token 块，2 次 denoiser forward；prompt 13 
 | GGUF Q4_0 | 18.8 s | 9.4 s |
 | GGUF BF16, 64-step full (`stable_stop=0`) | 729.8 s | — |
 | GGUF BF16, strict Vulkan, 2-step/32 | 535.5 s | — |
+| GGUF Q4_0, strict Vulkan, 2-step/32 | 8.96 s | — |
+| GGUF Q4_0, strict Vulkan, 4-step/32 | — | 11.43 s |
 
 严格 Vulkan BF16 的 2-step/32-token 运行约 261 s（同样 9 个 reply IDs），比 CPU 慢一个
 数量级；当前每次 forward 都重新建立线性 executor，设备权重没有跨 forward 复用。GPU
@@ -258,8 +264,9 @@ GPU/Vulkan 已执行但性能未优化。
    FLUNG GGUF（BF16/Q4_0）。Q4_K_M 导出已实现但未完成本次真权重运行；Q8_0/Q5_K/Q6_K
    导出未接入本模型转换器。
 3. HTTP 仅非流式；`stream=true` 明确拒绝。严格 Vulkan 已把 linear、attention 和
-   `expected_state` embedding 接到设备，但性能未优化；Q4_0 的 HTTP/Vulkan 未单独跑。
-   top-p/softmax/argmax/SDE 仍是 host 控制流，没有 GPU kernel。JEV/embedding 不适用。
+   `expected_state` embedding 接到设备；Q4_0 常驻路径已跑出加速，BF16 严格 Vulkan 仅作
+   正确性参考（18 GB 无法常驻 8 GB 卡）。top-p/softmax/argmax/SDE 仍是 host 控制流，
+   没有 GPU kernel。Q4_0 的 HTTP 未单独跑。JEV/embedding 不适用。
 4. K/V cache 使用 BF16，但 attention、LayerNorm、softmax 和累加在 F32；没有逐位对齐
    PyTorch CPU autocast。
 5. 采样噪声由 Rust `StdRng` 的 Box-Muller 生成，不是 PyTorch `torch.randn` 的 RNG；

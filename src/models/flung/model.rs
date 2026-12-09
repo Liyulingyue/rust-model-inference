@@ -11,6 +11,8 @@ use super::config::{FlungConfig, BLOCK_SIZE};
 use super::weights::FlungWeights;
 use crate::compute::linear::{LinearBinding, LinearExecutor};
 use crate::compute::ComputePolicy;
+#[cfg(feature = "vulkan")]
+use crate::core::tensor::MetaValue;
 use crate::core::thread_pool::ComputePool;
 #[cfg(feature = "vulkan")]
 use crate::ops::kernel::{BF16Weight, QuantizedTensor, Weight};
@@ -77,6 +79,11 @@ pub struct FlungModel<'a> {
     attention: Mutex<Option<AttentionRuntime>>,
     #[cfg(feature = "vulkan")]
     expected_gpu: Option<Linear<'static>>,
+    /// Q4 weights plus the expected-state table and attention arena fit on an
+    /// 8 GB card. Those runs keep each weight in its own persistent
+    /// `GpuLinear` cache instead of rebuilding the per-forward executor.
+    #[cfg(feature = "vulkan")]
+    gpu_resident: bool,
 }
 
 struct Plan {
@@ -144,6 +151,11 @@ impl<'a> FlungModel<'a> {
         config.validate()?;
         let weights = FlungWeights::load(source, &config)?;
         #[cfg(feature = "vulkan")]
+        let gpu_resident = source
+            .metadata("flung.quantization")
+            .and_then(MetaValue::to_string_val)
+            .is_some_and(|kind| matches!(kind, "q4_0" | "q4_k_mixed"));
+        #[cfg(feature = "vulkan")]
         let (attention, expected_gpu) = if policy == ComputePolicy::Cpu {
             (Mutex::new(None), None)
         } else {
@@ -178,6 +190,8 @@ impl<'a> FlungModel<'a> {
             attention,
             #[cfg(feature = "vulkan")]
             expected_gpu,
+            #[cfg(feature = "vulkan")]
+            gpu_resident,
         })
     }
 
@@ -240,6 +254,15 @@ impl<'a> FlungModel<'a> {
         rows: usize,
         output: &mut [f32],
     ) -> Result<(), String> {
+        #[cfg(feature = "vulkan")]
+        if self.gpu_resident && self.policy != ComputePolicy::Cpu {
+            let computed = linear.forward(&self.pool, input, rows)?;
+            if computed.len() != output.len() {
+                return Err("FLUNG GPU projection shape mismatch".into());
+            }
+            output.copy_from_slice(&computed);
+            return Ok(());
+        }
         let id = executor.id(index).map_err(|error| error.to_string())?;
         executor
             .run(id, input, rows, output)
@@ -252,16 +275,24 @@ impl<'a> FlungModel<'a> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_two(
         &self,
         executor: &mut LinearExecutor<'_, 'a>,
         first: usize,
+        _first_linear: &Linear<'a>,
         second: usize,
+        _second_linear: &Linear<'a>,
         input: &[f32],
         rows: usize,
         first_output: &mut [f32],
         second_output: &mut [f32],
     ) -> Result<(), String> {
+        #[cfg(feature = "vulkan")]
+        if self.gpu_resident && self.policy != ComputePolicy::Cpu {
+            self.run_one(executor, first, _first_linear, input, rows, first_output)?;
+            return self.run_one(executor, second, _second_linear, input, rows, second_output);
+        }
         let ids = [
             executor.id(first).map_err(|error| error.to_string())?,
             executor.id(second).map_err(|error| error.to_string())?,
@@ -342,6 +373,7 @@ impl<'a> FlungModel<'a> {
         &self,
         executor: &mut LinearExecutor<'_, 'a>,
         block: &BlockPlan,
+        block_weights: &super::weights::Block<'a>,
         c: &[f32],
     ) -> Result<(Vec<f32>, Vec<f32>), String> {
         let mut input = c.to_vec();
@@ -352,7 +384,9 @@ impl<'a> FlungModel<'a> {
         self.run_two(
             executor,
             block.mod1,
+            &block_weights.mod1,
             block.mod2,
+            &block_weights.mod2,
             &input,
             1,
             &mut first,
@@ -444,7 +478,7 @@ impl<'a> FlungModel<'a> {
         let c = self.time_condition(&mut executor, &plan, t, t_ref)?;
         let rope = RopeTable::new(positions, self.config.head_dim(), self.config.rope_theta);
         for (index, block) in self.weights.blocks.iter().enumerate() {
-            let (mod1, mod2) = self.modulation(&mut executor, &plan.blocks[index], &c)?;
+            let (mod1, mod2) = self.modulation(&mut executor, &plan.blocks[index], block, &c)?;
             let (shift1, rest) = mod1.split_at(d);
             let (scale1, gate1) = rest.split_at(d);
             let mut normalized = vec![0.0; rows * d];

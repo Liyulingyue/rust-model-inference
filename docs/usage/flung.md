@@ -89,13 +89,16 @@ checkpoint's `generation_config.json` values (64 / 4). The route is
 non-streaming because FLUNG commits whole 128-token blocks; `stream=true`
 returns a 400 instead of pretending to stream sub-block tokens.
 
-`--compute cpu` is the default. `--compute auto` / `vulkan` moves the linear
-projections, attention and the `expected_state` embedding projection to the
-device; embedding lookup, top-p/softmax/argmax, SDE noise and block commit stay
-on the host. Strict Vulkan produces the same token IDs, but the current
-per-forward weight-upload and per-op synchronization path is much slower than
-CPU (about 535 s for 2-step/32). The next step is a persistent command buffer /
-layer-streaming runtime, not more per-op GPU wiring.
+`--compute cpu` is the default. On an 8 GB card use the **Q4_0 GGUF** for
+Vulkan: its 4.8 GB of weights plus the normalized embedding table and attention
+arena fit in VRAM, and the per-weight runtime stays resident across forwards.
+Q4_0 strict Vulkan ran 2-step/32 in 8.96 s and 4-step/32 in 11.43 s, with the
+same token IDs as BF16.
+
+BF16 strict Vulkan also works and matches CPU, but 18 GB of weights cannot stay
+resident on 8 GB; the per-forward upload path takes about 535 s, so it is only a
+correctness/reference path. The remaining host-side sampler control
+(top-p/softmax/argmax, SDE noise, block commit) is unchanged.
 
 ## Options
 
