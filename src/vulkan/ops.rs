@@ -5473,6 +5473,14 @@ impl<'a> Qwen3Ops<'a> {
         )
     }
 
+    /// Record a matmul over the experts a router selected.
+    ///
+    /// The format whitelist below is the **shared** gate: it is the widest set
+    /// of expert weight formats the device kernels can read. A model may
+    /// impose a **narrower** gate of its own on top (see `hy.rs` and
+    /// `nemotron_h.rs`, whose `check_expert_format` stop at `F32`) — that is
+    /// an extra check, never a hole, but it means the two lists are not the
+    /// same and a model-level gate is not a mirror of this one.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_selected_weight_matmul_rows(
         &self,

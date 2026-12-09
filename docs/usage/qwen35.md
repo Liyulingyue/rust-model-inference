@@ -4,7 +4,7 @@ Nari Labs 的 Qwen3.8-27B GGUF 复用此架构，线性层和词表使用 NariQ 
 
 > 本页汇总这个型号的验证证据、限制与实测数字。模型清单见
 > [SUPPORTED_MODELS.md](../develop/SUPPORTED_MODELS.md)；MTP 投机解码的实现沿革与逐条命令见
-> [TODO.md](../develop/TODO.md) 的 TODO-072；对拍测试见
+> [SPECULATIVE_DECODING.md](../develop/SPECULATIVE_DECODING.md) 的「The MTP path as implemented」；对拍测试见
 > [`tests/qwen35_reference.rs`](../../tests/qwen35_reference.rs)。
 >
 > 更新于 2026-11-18。

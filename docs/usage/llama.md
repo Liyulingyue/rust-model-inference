@@ -118,7 +118,8 @@ cargo test --locked --features parity-trace --test inference_parity -- \
 ```
 
 两条测试都是 `#[ignore]` 的（要模型 + 标量 oracle）；它报告**第一个**与 oracle 不逐位相同
-的检查点，并断言那个分叉点的量级在舍入范围内（见 `docs/develop/TODO.md` 的 TODO-098）。
+的检查点，并断言那个分叉点的量级在舍入范围内（见
+[`docs/develop/COMPLETED_NOTES.md`](../develop/COMPLETED_NOTES.md) §2.2）。
 
 Nanbeige4.2 使用第 3 节中的独立固定版本和 Oracle 构建脚本。
 Granite 尚无专属固定版本与构建脚本。
