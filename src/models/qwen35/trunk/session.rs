@@ -1326,8 +1326,8 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
                     // the CPU path does, so the sidecar sees the same values
                     // on both backends.
                     let capture = layer_capture_plan(&self.scratch.layer_capture_at);
-                    if let Some((points, _)) = &capture {
-                        gpu.set_capture_after(points)
+                    if let Some(capture) = &capture {
+                        gpu.set_capture_after(&capture.points)
                             .map_err(|error| error.to_string())?;
                     }
                     let result = if rows == 1 {
@@ -1373,11 +1373,11 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
                     } else {
                         self.scratch.logits_rows_collected = false;
                     }
-                    if let Some((_, slots)) = &capture {
+                    if let Some(capture) = &capture {
                         let captured = gpu.take_captured();
                         place_layer_capture(
                             &mut self.scratch.layer_capture_hidden,
-                            slots,
+                            &capture.slots,
                             &captured,
                             chunk_embeddings,
                             rows,
@@ -2272,16 +2272,22 @@ fn positions_as_usize(positions: &[[usize; 4]]) -> Vec<usize> {
     positions.iter().map(|p| p[0]).collect()
 }
 
-/// The capture points a forward needs, and the slots they fill.
+/// The capture points a forward needs.
 ///
 /// The per-layer capture is the residual stream at the *input* of a layer:
 /// the stream after the blocks below it. The device captures it at the end
 /// of the block before it, so a capture point is the number of blocks that
 /// ran. The input of the first block is the embedding, which the host
 /// already has, so it is not a capture point.
-///
-/// The plan is `None` when the forward captures nothing.
-fn layer_capture_plan(capture_at: &[Option<usize>]) -> Option<(Vec<usize>, Vec<(usize, usize)>)> {
+struct LayerCapture {
+    /// The block counts the device captures the residual stream at.
+    points: Vec<usize>,
+    /// The layers that have a capture slot, with the slot each one fills.
+    slots: Vec<(usize, usize)>,
+}
+
+/// The capture plan of a forward, or `None` when it captures nothing.
+fn layer_capture_plan(capture_at: &[Option<usize>]) -> Option<LayerCapture> {
     let slots: Vec<(usize, usize)> = capture_at
         .iter()
         .enumerate()
@@ -2295,7 +2301,7 @@ fn layer_capture_plan(capture_at: &[Option<usize>]) -> Option<(Vec<usize>, Vec<(
         .map(|(layer, _)| *layer)
         .filter(|layer| *layer > 0)
         .collect();
-    Some((points, slots))
+    Some(LayerCapture { points, slots })
 }
 
 /// Place the captured per-layer inputs into the capture buffer.
