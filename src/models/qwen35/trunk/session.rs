@@ -318,6 +318,39 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
         pool: Arc<ComputePool>,
         compute_policy: ComputePolicy,
     ) -> Result<Self, String> {
+        Self::new_with_compute_and_row_logits(
+            model,
+            capacity,
+            prefill_batch_size,
+            pool,
+            compute_policy,
+            0,
+            false,
+        )
+    }
+
+    /// Build a session that may project the logits of every row of a
+    /// speculative verification's batch.
+    ///
+    /// The device projects a batch of rows at once, so the arena has to
+    /// hold them. A checkpoint with a draft head always needs that buffer
+    /// (the MTP verification reads the target's answer at every drafted
+    /// position); `row_logits` is for the checkpoints without one, whose
+    /// verification comes from a sidecar instead.
+    ///
+    /// `recurrent_capture` asks the device to keep the recurrent layers'
+    /// projections while the chunk runs. A rejected draft has to put the
+    /// recurrent state back, and the device replays the state update from
+    /// those projections instead of reading the layers' weights again.
+    pub fn new_with_compute_and_row_logits(
+        model: &'a mut M,
+        capacity: usize,
+        prefill_batch_size: usize,
+        pool: Arc<ComputePool>,
+        compute_policy: ComputePolicy,
+        row_logits: usize,
+        recurrent_capture: bool,
+    ) -> Result<Self, String> {
         compute_policy.check_build()?;
         let _scope = compute_policy.cpu_scope();
         let prefill_batch_size = checked_prefill_batch_size(Some(prefill_batch_size))?;
@@ -353,6 +386,8 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
                 capacity.min(prefill_batch_size),
                 context,
                 model.stream_routing(),
+                row_logits,
+                recurrent_capture,
             ) {
                 Ok(None) if compute_policy == ComputePolicy::Vulkan => {
                     return Err("Qwen3.5 configuration is unsupported for full-model Vulkan".into());
@@ -1285,6 +1320,16 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
                     let gpu = self.gpu.as_mut().expect("checked above");
                     gpu.set_collect(collect_hidden || collect_logits, collect_logits);
                     gpu.set_collect_capture(collect_capture);
+                    // The per-layer capture: the DSpark sidecar reads the
+                    // target's hidden state at the input of the layers it
+                    // names. The device captures the same residual stream
+                    // the CPU path does, so the sidecar sees the same values
+                    // on both backends.
+                    let capture = layer_capture_plan(&self.scratch.layer_capture_at);
+                    if let Some((points, _)) = &capture {
+                        gpu.set_capture_after(points)
+                            .map_err(|error| error.to_string())?;
+                    }
                     let result = if rows == 1 {
                         gpu.forward_token(chunk_embeddings, base, chunk_positions[0])
                     } else {
@@ -1327,6 +1372,17 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
                         self.scratch.logits_rows_collected = true;
                     } else {
                         self.scratch.logits_rows_collected = false;
+                    }
+                    if let Some((_, slots)) = &capture {
+                        let captured = gpu.take_captured();
+                        place_layer_capture(
+                            &mut self.scratch.layer_capture_hidden,
+                            slots,
+                            &captured,
+                            chunk_embeddings,
+                            rows,
+                            n_embd,
+                        )?;
                     }
                     gpu.commit_token();
                     Ok(())
@@ -1745,7 +1801,16 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
         self.save_mtp_state();
         let embeddings = self.embed_tokens(&batch)?;
         let processed_before = self.processed_tokens;
-        self.prepare_recurrent_capture(batch.len());
+        // The device keeps its own capture of the recurrent projections and
+        // replays the state update from them; the CPU replays the recurrent
+        // layers themselves, which needs the projections on the host.
+        #[cfg(feature = "vulkan")]
+        let on_device = self.gpu.is_some();
+        #[cfg(not(feature = "vulkan"))]
+        let on_device = false;
+        if !on_device {
+            self.prepare_recurrent_capture(batch.len());
+        }
         if batch.len() > self.prefill_batch_size {
             return Err(format!(
                 "the Qwen3.5 DSpark draft batch of {} rows does not fit in the chunk size {}",
@@ -1753,9 +1818,16 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
                 self.prefill_batch_size
             ));
         }
-        self.scratch.collect_all_logits = true;
+        // The verification needs the target's logits for every row of the
+        // batch: the host projects them one chunk at a time, the device
+        // projects them all in one pass.
+        self.scratch.collect_all_logits = !on_device;
+        self.mtp_collect_logits = on_device;
+        self.mtp_collect_capture = on_device;
         let last_logits = self.step(&embeddings, batch.len(), &positions)?;
         self.scratch.collect_all_logits = false;
+        self.mtp_collect_logits = false;
+        self.mtp_collect_capture = false;
         self.mtp_logits_ready = self.scratch.logits_rows_collected;
         self.scratch.capture_recurrent_replay = false;
 
@@ -1801,6 +1873,21 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
                 position + batch.len(),
             );
             let keep = accepted + 1;
+            // The recurrent state is the one thing that cannot be truncated:
+            // the GDN and short-convolution layers carry it from token to
+            // token. The CPU path restores it and replays only those layers
+            // over the accepted rows; the device path replays the committed
+            // rows through the model.
+            #[cfg(feature = "vulkan")]
+            if on_device {
+                self.mtp_replay_device(position, keep, processed_before)?;
+                return Ok(MtpStep {
+                    tokens,
+                    next,
+                    accepted,
+                    drafted: drafts.len(),
+                });
+            }
             self.model
                 .trunk()
                 .replay_recurrent_state(keep, &mut self.scratch, &self.pool)?;
@@ -2081,15 +2168,21 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
         })
     }
 
-    /// The DSpark path currently runs the target on the CPU: the device
-    /// forward does not capture the per-layer inputs the draft's encoder
-    /// needs. Supporting it is the device-parity TODO.
+    /// The DSpark path needs the target's per-layer inputs.
+    ///
+    /// The device forward captures the same residual stream the CPU path
+    /// does, so the sidecar's encoder reads the same values on both
+    /// backends. A checkpoint whose residual stream the device cannot
+    /// capture stays on the host.
     fn dspark_gpu_guard(&self) -> Result<(), String> {
         #[cfg(feature = "vulkan")]
-        if self.gpu.is_some() {
-            return Err(
-                "DSpark speculative decoding currently requires the CPU target path".into(),
-            );
+        if let Some(gpu) = self.gpu.as_ref() {
+            if !gpu.can_capture() {
+                return Err(
+                    "the DSpark path cannot capture the per-layer inputs on this device model"
+                        .into(),
+                );
+            }
         }
         Ok(())
     }
@@ -2177,4 +2270,70 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
 /// The flat (non-mrope) positions of an mrope position list.
 fn positions_as_usize(positions: &[[usize; 4]]) -> Vec<usize> {
     positions.iter().map(|p| p[0]).collect()
+}
+
+/// The capture points a forward needs, and the slots they fill.
+///
+/// The per-layer capture is the residual stream at the *input* of a layer:
+/// the stream after the blocks below it. The device captures it at the end
+/// of the block before it, so a capture point is the number of blocks that
+/// ran. The input of the first block is the embedding, which the host
+/// already has, so it is not a capture point.
+///
+/// The plan is `None` when the forward captures nothing.
+fn layer_capture_plan(capture_at: &[Option<usize>]) -> Option<(Vec<usize>, Vec<(usize, usize)>)> {
+    let slots: Vec<(usize, usize)> = capture_at
+        .iter()
+        .enumerate()
+        .filter_map(|(layer, slot)| slot.map(|slot| (layer, slot)))
+        .collect();
+    if slots.is_empty() {
+        return None;
+    }
+    let points: Vec<usize> = slots
+        .iter()
+        .map(|(layer, _)| *layer)
+        .filter(|layer| *layer > 0)
+        .collect();
+    Some((points, slots))
+}
+
+/// Place the captured per-layer inputs into the capture buffer.
+///
+/// The buffer is `[capture slot][token][n_embd]`, the layout the DSpark
+/// sidecar reads. The captured values arrive in the order of the capture
+/// points, and the first block's input is the chunk's embedding.
+fn place_layer_capture(
+    buffer: &mut [f32],
+    slots: &[(usize, usize)],
+    captured: &[Vec<f32>],
+    embeddings: &[f32],
+    rows: usize,
+    n_embd: usize,
+) -> Result<(), String> {
+    let width = rows * n_embd;
+    let mut cursor = 0usize;
+    for (layer, slot) in slots {
+        let at = slot * width;
+        let end = at + width;
+        if end > buffer.len() {
+            return Err("the Qwen3.5 layer capture buffer is smaller than the chunk".into());
+        }
+        if *layer == 0 {
+            if embeddings.len() < width {
+                return Err("the Qwen3.5 layer capture has no embeddings".into());
+            }
+            buffer[at..end].copy_from_slice(&embeddings[..width]);
+            continue;
+        }
+        let values = captured
+            .get(cursor)
+            .ok_or("the Qwen3.5 device capture is missing a layer")?;
+        if values.len() < width {
+            return Err("the Qwen3.5 device capture is shorter than the chunk".into());
+        }
+        buffer[at..end].copy_from_slice(&values[..width]);
+        cursor += 1;
+    }
+    Ok(())
 }

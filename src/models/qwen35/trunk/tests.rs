@@ -674,6 +674,29 @@ fn qwen35_mtp_speculative_decoding_matches_greedy() {
 #[test]
 #[ignore = "requires RMI_QWEN35_MODEL and RMI_DFLASH_SIDECAR"]
 fn qwen35_dspark_speculative_decoding_matches_greedy() {
+    dspark_greedy_parity(ComputePolicy::Cpu);
+}
+
+#[test]
+#[ignore = "requires RMI_QWEN35_MODEL and RMI_DFLASH_SIDECAR"]
+fn qwen35_dspark_speculative_decoding_matches_greedy_on_the_device() {
+    // The same contract on the device: the sidecar changes how many
+    // forward passes the tokens take, never which tokens come out. The
+    // reference is the device's own greedy output -- the backends sum in a
+    // different order, so their greedy outputs differ in the last bits and
+    // the two runs are not expected to match across backends.
+    crate::ops::enable_gpu();
+    assert!(
+        crate::ops::get_vulkan_context().is_some(),
+        "the DSpark device path needs a Vulkan device"
+    );
+    dspark_greedy_parity(ComputePolicy::Auto);
+}
+
+/// The DSpark round against the target's own greedy output.
+///
+/// `policy` picks the backend the target runs on.
+fn dspark_greedy_parity(policy: ComputePolicy) {
     // Speculative decoding has to produce exactly the tokens the target
     // would have produced on its own -- that is the whole point of the
     // verify/accept loop. The number that says whether the DSpark sidecar
@@ -728,9 +751,19 @@ fn qwen35_dspark_speculative_decoding_matches_greedy() {
     // The reference: the target on its own.
     let mut greedy: Vec<u32> = Vec::with_capacity(steps);
     {
-        let mut session =
-            Qwen35Session::new_with_prefill_batch_size(&mut model, n_ctx, batch, pool.clone())
-                .unwrap();
+        let mut session = Qwen35Session::new_with_compute(
+            &mut model,
+            n_ctx,
+            batch,
+            pool.clone(),
+            policy,
+        )
+        .unwrap();
+        assert_eq!(
+            session.gpu_enabled_for_test(),
+            policy != ComputePolicy::Cpu,
+            "the DSpark reference did not run on the expected backend"
+        );
         let mut logits = session.step_with_tokens(&tokens, &positions).unwrap();
         let mut position = tokens.len();
         for _ in 0..steps {
@@ -749,9 +782,25 @@ fn qwen35_dspark_speculative_decoding_matches_greedy() {
     let mut drafted = 0usize;
     let mut rounds = 0usize;
     {
-        let mut session =
-            Qwen35Session::new_with_prefill_batch_size(&mut model, n_ctx, batch, pool.clone())
-                .unwrap();
+        // The verification projects the logits of every row of its batch, so
+        // the device arena has to hold them: the anchor plus the drafts. The
+        // rollback of a rejected draft replays the recurrent state from the
+        // layers' projections, so the arena has to hold those too.
+        let mut session = Qwen35Session::new_with_compute_and_row_logits(
+            &mut model,
+            n_ctx,
+            batch,
+            pool.clone(),
+            policy,
+            drafts_per_step + 1,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            session.gpu_enabled_for_test(),
+            policy != ComputePolicy::Cpu,
+            "the DSpark round did not run on the expected backend"
+        );
         let dflash_weights =
             crate::models::dflash::trunk::weights::load_weights(sidecar_source.as_ref()).unwrap();
         let token_embd = crate::models::dflash::trunk::weights::load_weight(

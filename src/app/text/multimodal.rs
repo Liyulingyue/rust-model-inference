@@ -2056,11 +2056,18 @@ pub(super) fn run_multimodal_with_video_ref(
     let pool = std::sync::Arc::new(ComputePool::new(n_threads));
     eprintln!("compute pool: {} threads", pool.n_threads());
     let session_start = std::time::Instant::now();
-    let mut session = HybridSession::new_with_prefill_batch_size(
+    // A speculative verification projects the logits of every row of its
+    // batch, so the device arena has to hold them. The rollback of a
+    // rejected draft replays the recurrent state from the layers'
+    // projections, so the arena has to hold those too.
+    let mut session = HybridSession::new_with_compute_and_row_logits(
         &mut llm,
         max_seq,
         prefill_batch_size,
         std::sync::Arc::clone(&pool),
+        crate::compute::ComputePolicy::legacy(),
+        mtp_overhead,
+        mtp_draft > 0 || dspark_drafts > 0,
     )?;
     eprintln!(
         "[pipeline-timing] session_init={:.6}s",

@@ -275,21 +275,9 @@ pub(crate) fn build_text_runtime_with_media(
         ));
     }
     if options.dspark_model.is_some() {
+        // The device forward captures the per-layer inputs the draft's
+        // encoder needs, so the sidecar's round runs on the device too.
         validate_dspark_arch(arch)?;
-        // The device forward does not capture the per-layer inputs the
-        // draft's encoder needs (the device-parity TODO), so the strict
-        // device policy with a sidecar is an error, not a fallback.
-        // The Inkling 2 loop is the exception: its layer visits always run
-        // on the CPU, and only its LM head is on the device.
-        if policy == crate::compute::ComputePolicy::Vulkan
-            && !crate::models::inkling2::is_arch(arch)
-        {
-            return Err(
-                "--dspark-model needs the CPU target path: the Vulkan forward does not \
-                 capture the per-layer hidden states the draft encodes"
-                    .into(),
-            );
-        }
     }
     if options.ngram_draft > 0 {
         // Same single-dispatch-point rule as the DSpark sidecar: the
@@ -1678,13 +1666,22 @@ impl TextRuntime for HybridTextRuntime {
             .and_then(|p| p.checked_add(1))
             .ok_or("invalid prefill positions")?;
         let mut model = self.model.lock().map_err(|e| e.to_string())?;
-        let mut session = crate::models::qwen35::trunk::HybridSession::new_with_compute(
-            &mut *model,
-            capacity,
-            self.prefill_batch_size,
-            self.pool.clone(),
-            self.compute,
-        )?;
+        // A speculative verification projects the logits of every row of its
+        // batch, so the device arena has to hold them. The DSpark sidecar's
+        // round needs that even when the checkpoint has no draft head.
+        // The same round may reject a draft, and the rollback replays the
+        // recurrent state from the layers' projections, so the arena has to
+        // hold those as well.
+        let mut session = crate::models::qwen35::trunk::HybridSession::
+            new_with_compute_and_row_logits(
+                &mut *model,
+                capacity,
+                self.prefill_batch_size,
+                self.pool.clone(),
+                self.compute,
+                mtp_overhead,
+                dspark_drafts > 0 || self.mtp_draft > 0,
+            )?;
         let eos_id = self.tokenizer.eos_id();
         let im_end_id = self.tokenizer.special_token_id("im_end");
         let mut decoder = self.tokenizer.streaming_decoder(false);

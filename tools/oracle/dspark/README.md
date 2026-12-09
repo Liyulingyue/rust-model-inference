@@ -46,6 +46,46 @@ sidecar Q8_0:
   over HTTP returns `--dspark-model needs greedy decoding (temperature
   0)` instead of silently degrading.
 
+## The device target path (Vulkan)
+
+The DSpark round's **target** runs on the Vulkan device as well (the
+sidecar's own weights stay on the CPU — they are a different model, and
+the device path for them is a separate job).
+
+What the device had to grow for it:
+
+- **The per-layer capture.** The sidecar's encoder reads the target's
+  hidden state at the *input* of the layers it names. The CPU path hands
+  it that residual stream; the device path now captures the same stream
+  at the end of the block below each named layer (`capture_after` on the
+  device session, read back into the capture buffer the sidecar reads).
+  A checkpoint whose residual stream lives in the MHC branch cannot be
+  captured and stays on the host.
+- **The row logits.** The verification reads the target's answer at every
+  drafted position, so the device projects the whole batch at once. The
+  `logits_rows` arena region is now requested per session instead of
+  being tied to a checkpoint with a draft head — the sidecar brings its
+  own draft, so a target without one still runs the verification.
+- **The recurrent capture.** A rejected draft has to put the recurrent
+  state back, and the device replays the state update from the captured
+  projections instead of reading the layers' weights again. That capture
+  is allocated on demand for the same reason (a target without a draft
+  head never allocated it before).
+
+Verified on the same weights (NVIDIA GB10, `--compute vulkan`):
+
+- **Session level** (`qwen35_dspark_speculative_decoding_matches_greedy_on_the_device`):
+  the speculative tokens equal the **device's own** greedy tokens token
+  for token — the two backends sum in a different order, so their greedy
+  outputs differ in the last bits and the reference is the backend's own
+  greedy, not the other backend's.
+- **Acceptance parity**: the device run and the CPU run both commit
+  `6/80` drafts over 10 rounds on the same prompt.
+- **Live smoke, CLI and HTTP**: `--compute vulkan --dspark-model
+  <sidecar>` answers `Hello! 👋 How can I help you today?` with
+  `[dspark] 11 rounds, 13/88 drafts accepted (14.8%)` — the same numbers
+  the CPU path logs for the same prompt.
+
 ## The n-gram follow-up (`ngram-simple`, no sidecar)
 
 The next speculative axis ported after the HTTP follow-ups: llama.cpp's
@@ -60,10 +100,12 @@ ngram_generate}` through the same batched-greedy verify + KV/recurrent
 rollback as MTP / DSpark. Entries: CLI `--ngram-draft N` /
 `--ngram-lookup N` and HTTP `--serve --ngram-draft N`
 (`RuntimeOptions::with_ngram_draft / with_ngram_lookup`); the gates
-mirror the DSpark shape (non-`qwen35`, device paths, stacking with
-`--mtp-draft` / `--dspark-model`, a budget below the lookup size,
-`temperature > 0`, image prompts — all explicit errors, no silent
-drops).
+mirror the DSpark shape (non-`qwen35`, stacking with `--mtp-draft` /
+`--dspark-model`, a budget below the lookup size, `temperature > 0`,
+image prompts — all explicit errors, no silent drops). The device path
+is the one gate the DSpark sidecar no longer has: the n-gram rounds run
+the same verify/rollback machinery, and that wiring is not done for them
+yet.
 
 Verified on the same Qwen3.5-2B Q8_0 target (no sidecar involved):
 
