@@ -909,11 +909,7 @@ async fn do_transcribe(
 ) -> axum::response::Response {
     match state.model.as_ref() {
         Backend::Asr(backend) => {
-            let options = TranscriptionOptions {
-                language: language.clone(),
-                prompt: None,
-                max_new_tokens: 256,
-            };
+            let options = asr_transcription_options(language.clone(), prompt.clone());
             let runtime = backend.runtime.clone();
             let wav = wav;
             let result = compute_task(state.compute, move || {
@@ -1052,6 +1048,17 @@ async fn do_transcribe(
             }),
         )
             .into_response(),
+    }
+}
+
+fn asr_transcription_options(
+    language: Option<String>,
+    prompt: Option<String>,
+) -> TranscriptionOptions {
+    TranscriptionOptions {
+        language,
+        prompt,
+        max_new_tokens: 256,
     }
 }
 
@@ -2072,17 +2079,12 @@ fn build_asr(options: &CliOptions) -> Result<AsrBackend, String> {
     let prefill_batch_size = options.effective_prefill_batch_size()?;
     let llm_source: Arc<dyn TensorSource> =
         Arc::from(open_or_exit(&options.model, ComponentRole::Llm));
-    let tokenizer = Arc::new(BPETokenizer::from_gguf_metadata(|k| {
-        llm_source.metadata(k).cloned()
-    })?);
-    let pool = Arc::new(ComputePool::new(options.threads));
-    let decoder = Arc::new(Qwen3Model::from_source(
-        llm_source.clone(),
-        tokenizer,
-        pool,
-    )?);
-    if decoder.config().architecture != "qwen3vl" {
-        return Err("--audio requires a qwen3vl decoder".into());
+    let arch = llm_source
+        .metadata("general.architecture")
+        .and_then(MetaValue::to_string_val)
+        .unwrap_or_default();
+    if !matches!(arch, "qwen3vl" | "qwen3vlmoe") {
+        return Err("--audio requires a qwen3vl or qwen3vlmoe decoder".into());
     }
     let audio_source = match options.mmproj.as_deref() {
         Some(path) => Arc::from(open_or_exit(path, ComponentRole::Mmproj)),
@@ -2090,6 +2092,24 @@ fn build_asr(options: &CliOptions) -> Result<AsrBackend, String> {
             open_bundled_audio_source(&options.model)?.ok_or("raw GGUF ASR requires --mmproj")?
         }
     };
+    if arch == "qwen3vlmoe"
+        && matches!(
+            audio_source.metadata("clip.has_vision_encoder"),
+            Some(MetaValue::Bool(true))
+        )
+    {
+        return Err(
+            "--audio selects the ASR backend; a full Qwen3-Omni vision mmproj is not \
+             supported here. Serve an audio-only Search-ASR mmproj, or use the CLI multimodal \
+             path for full Qwen3-Omni."
+                .into(),
+        );
+    }
+    let tokenizer = Arc::new(BPETokenizer::from_gguf_metadata(|k| {
+        llm_source.metadata(k).cloned()
+    })?);
+    let pool = Arc::new(ComputePool::new(options.threads));
+    let decoder = Arc::new(Qwen3Model::from_source(llm_source, tokenizer, pool)?);
     let runtime = AsrRuntime::new(decoder, audio_source, prefill_batch_size)
         .map_err(|error| error.to_string())?;
     Ok(AsrBackend {
@@ -2744,6 +2764,76 @@ mod server_mode_tests {
         for temperature in [0.5, f32::NAN, f32::INFINITY] {
             assert!(super::hy_transcription_options(None, Some(temperature)).is_err());
         }
+    }
+
+    #[test]
+    fn asr_transcription_options_preserve_language_and_prompt() {
+        let options = super::asr_transcription_options(
+            Some("English".into()),
+            Some("hotword context".into()),
+        );
+        assert_eq!(options.language.as_deref(), Some("English"));
+        assert_eq!(options.prompt.as_deref(), Some("hotword context"));
+        assert_eq!(options.max_new_tokens, 256);
+    }
+
+    fn metadata_gguf(name: &str, strings: &[(&str, &str)], bools: &[(&str, bool)]) -> PathBuf {
+        let mut bytes = b"GGUF".to_vec();
+        bytes.extend(3u32.to_le_bytes());
+        bytes.extend(0u64.to_le_bytes());
+        bytes.extend(((strings.len() + bools.len()) as u64).to_le_bytes());
+        for (key, value) in strings {
+            bytes.extend((key.len() as u64).to_le_bytes());
+            bytes.extend(key.bytes());
+            bytes.extend(8u32.to_le_bytes()); // GGUF_TYPE_STRING
+            bytes.extend((value.len() as u64).to_le_bytes());
+            bytes.extend(value.bytes());
+        }
+        for (key, value) in bools {
+            bytes.extend((key.len() as u64).to_le_bytes());
+            bytes.extend(key.bytes());
+            bytes.extend(7u32.to_le_bytes()); // GGUF_TYPE_BOOL
+            bytes.push(u8::from(*value));
+        }
+        bytes.resize(bytes.len().div_ceil(32) * 32, 0);
+        let path = std::env::temp_dir().join(format!(
+            "rmi-meta-server-{name}-{}.gguf",
+            std::process::id()
+        ));
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn server_asr_rejects_full_omni_vision_mmproj_before_loading_decoder() {
+        let model = metadata_gguf(
+            "qwen3vlmoe-model",
+            &[("general.architecture", "qwen3vlmoe")],
+            &[],
+        );
+        let mmproj = metadata_gguf(
+            "qwen3vlmoe-mmproj",
+            &[
+                ("general.architecture", "clip"),
+                ("clip.audio.projector_type", "qwen3a"),
+            ],
+            &[
+                ("clip.has_audio_encoder", true),
+                ("clip.has_vision_encoder", true),
+            ],
+        );
+        let options = CliOptions {
+            model: model.clone(),
+            audio: Some("unused.wav".into()),
+            mmproj: Some(mmproj.clone()),
+            ..CliOptions::default()
+        };
+        let error = super::build_asr(&options)
+            .err()
+            .expect("full Omni vision mmproj must be rejected");
+        std::fs::remove_file(model).unwrap();
+        std::fs::remove_file(mmproj).unwrap();
+        assert!(error.contains("full Qwen3-Omni vision mmproj"), "{error}");
     }
 
     /// Minimal `hy_v3` GGUF. `speech` adds the `clip.projector_type` key that

@@ -8,6 +8,33 @@ Qwen3-ASR（`models/qwen3/asr/`）是仓库里第一个 ASR pipeline，结合了
 1. **conv2d 权重布局发现**（一个非标准的 GGUF 维度排序，导致现有测试无法捕捉 layout 错误）
 2. **优化路线图**（已做的 + 待做的 SIMD 机会）
 
+## 0. 前端与尾部 token 规则（2026-12-10）
+
+Qwen3-ASR / Qwen3-Omni 的音频塔使用 Transformers `WhisperFeatureExtractor`：
+
+- STFT 后**丢掉最后一帧**，log-mel floor 是 `1e-10`；
+- 每 `n_window * 2 = 100` 个 mel 帧一个 chunk，三次 stride-2 卷积后每个完整
+  chunk 产出 `13` 个 token；
+- 尾部 chunk 只保留
+  `ceil(ceil(ceil(valid_frames / 2) / 2) / 2)` 行，不能把零填充产生的 13 行
+  全部送进 Transformer。
+
+对应实现：
+
+- `ops::audio::frontend::log_mel_windows_trimmed`（qwen3a 专用）；
+- `mel_encoder::conv_output_tokens` 与 `window_token_count`（按 `valid_frames`
+  计数）；
+- `encode_convolution` 在 `conv_out` 之后只投影有效行前缀，再交给位置编码和
+  Transformer。
+- qwen3a 的卷积前端固定为 480 通道、`16 × 13` 输出（7680 维）；GGUF metadata
+  没有单独的下采样宽度字段，当前 Qwen3-ASR 0.6B 与 Qwen3-Omni 30B 都满足该
+  契约。
+
+Qwen2.5-Omni / Jina 的 `qwen2.5o` 音频塔继续使用未 trimmed 的
+`log_mel_windows`，不要混用。
+
+对齐证据见 [`tools/oracle/search_asr/validation.md`](../../tools/oracle/search_asr/validation.md)。
+
 ---
 
 ## 1. conv2d 权重布局发现

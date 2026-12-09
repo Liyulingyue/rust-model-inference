@@ -6,7 +6,8 @@ use crate::models::qwen3::asr::mel_encoder::{
     validate_qwen3a_source, AudioEmbeddings, Qwen3AudioModel,
 };
 use crate::models::qwen3::{Qwen3GenerateOptions, Qwen3Input, Qwen3Model};
-use crate::ops::audio::frontend::{decode_pcm16_wav, log_mel_windows, AsrAudioError};
+use crate::ops::audio::frontend::{decode_pcm16_wav, log_mel_windows_trimmed, AsrAudioError};
+use crate::prompt::{append_qwen_assistant_prefix, append_qwen_message_tokens};
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -119,7 +120,51 @@ pub struct Transcription {
 pub struct AsrRuntime {
     decoder: Arc<Qwen3Model>,
     audio: Qwen3AudioModel,
+    protocol: AsrProtocol,
     prefill_batch_size: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AsrProtocol {
+    /// Qwen3-ASR 0.6B: `language X<asr_text>` assistant prefill.
+    Qwen3Asr,
+    /// Search-ASR / Qwen3-Omni: ChatML audio turn plus a natural-language
+    /// instruction; the assistant output is plain text (possibly after a
+    /// thinking block).
+    Qwen3Omni,
+}
+
+impl AsrProtocol {
+    fn detect(decoder: &Qwen3Model, audio_source: &dyn TensorSource) -> Result<Self, AsrError> {
+        match decoder.config().architecture.as_str() {
+            "qwen3vl" | "qwen3" => Ok(Self::Qwen3Asr),
+            "qwen3vlmoe" => {
+                if decoder.config().n_deepstack_layers != 0 {
+                    return Err(internal(format!(
+                        "Search-ASR requires qwen3vlmoe with n_deepstack_layers=0, got {}",
+                        decoder.config().n_deepstack_layers
+                    )));
+                }
+                match audio_source.metadata("clip.has_vision_encoder") {
+                    None | Some(MetaValue::Bool(false)) => {}
+                    Some(MetaValue::Bool(true)) => {
+                        return Err(internal(
+                            "Search-ASR requires an audio-only qwen3a mmproj; \
+                             a full Qwen3-Omni vision mmproj is not supported by the ASR entry",
+                        ));
+                    }
+                    Some(_) => {
+                        return Err(internal("Invalid clip.has_vision_encoder: expected bool"));
+                    }
+                }
+                Ok(Self::Qwen3Omni)
+            }
+            arch => Err(internal(format!(
+                "ASR does not support decoder architecture {arch:?}; \
+                 expected qwen3vl, qwen3, or qwen3vlmoe"
+            ))),
+        }
+    }
 }
 
 pub fn open_bundled_audio_source(
@@ -162,6 +207,7 @@ impl AsrRuntime {
     ) -> Result<Self, AsrError> {
         let prefill_batch_size =
             checked_prefill_batch_size(Some(prefill_batch_size)).map_err(internal)?;
+        let protocol = AsrProtocol::detect(decoder.as_ref(), audio_source.as_ref())?;
         let audio = Qwen3AudioModel::from_source(audio_source, decoder.pool()).map_err(internal)?;
         if audio.config().projection != decoder.config().n_embd {
             return Err(internal(format!(
@@ -173,6 +219,7 @@ impl AsrRuntime {
         Ok(Self {
             decoder,
             audio,
+            protocol,
             prefill_batch_size,
         })
     }
@@ -191,15 +238,13 @@ impl AsrRuntime {
             .as_deref()
             .is_some_and(|prompt| self.decoder.tokenizer().contains_special_literal(prompt))
         {
-            return Err(unprocessable(
-                "System prompt contains a tokenizer control literal",
-            ));
+            return Err(unprocessable("Prompt contains a tokenizer control literal"));
         }
 
         let t0 = std::time::Instant::now();
         let samples = decode_pcm16_wav(wav).map_err(map_audio_error)?;
         let t1 = std::time::Instant::now();
-        let windows = log_mel_windows(&samples).map_err(map_audio_error)?;
+        let windows = log_mel_windows_trimmed(&samples).map_err(map_audio_error)?;
         let t2 = std::time::Instant::now();
         eprintln!(
             "    [asr-timing] audio: {} mel windows for {} samples",
@@ -208,13 +253,22 @@ impl AsrRuntime {
         );
         let audio = self.audio.encode(&windows).map_err(internal)?;
         let t3 = std::time::Instant::now();
-        let prompt = build_asr_prompt(
-            self.decoder.tokenizer(),
-            self.decoder.config().n_ctx,
-            audio.tokens,
-            options.prompt.as_deref(),
-            forced_language,
-        )?;
+        let prompt = match self.protocol {
+            AsrProtocol::Qwen3Asr => build_asr_prompt(
+                self.decoder.tokenizer(),
+                self.decoder.config().n_ctx,
+                audio.tokens,
+                options.prompt.as_deref(),
+                forced_language,
+            )?,
+            AsrProtocol::Qwen3Omni => build_omni_asr_prompt(
+                self.decoder.tokenizer(),
+                self.decoder.config().n_ctx,
+                audio.tokens,
+                options.prompt.as_deref(),
+                forced_language,
+            )?,
+        };
         validate_generation_context(
             prompt.token_ids.len(),
             options.max_new_tokens,
@@ -240,7 +294,10 @@ impl AsrRuntime {
             )
             .map_err(internal)?;
         let t5 = std::time::Instant::now();
-        let (text, language) = parse_model_output(&generation.text, forced_language)?;
+        let (text, language) = match self.protocol {
+            AsrProtocol::Qwen3Asr => parse_model_output(&generation.text, forced_language)?,
+            AsrProtocol::Qwen3Omni => parse_omni_model_output(&generation.text, forced_language)?,
+        };
         eprintln!(
             "    [asr-timing] decode_wav={:.3}s mel={:.3}s audio_encode={:.3}s prompt+embed={:.3}s llm_generate={:.3}s (prefill+decode)",
             (t1 - t0).as_secs_f64(),
@@ -391,6 +448,99 @@ fn build_asr_prompt(
     })
 }
 
+fn build_omni_asr_prompt(
+    tokenizer: &BPETokenizer,
+    decoder_context: usize,
+    audio_tokens: usize,
+    instruction: Option<&str>,
+    forced_language: Option<&'static str>,
+) -> Result<AsrPrompt, AsrError> {
+    if audio_tokens == 0 || audio_tokens >= decoder_context {
+        return Err(unprocessable(format!(
+            "Audio token count {audio_tokens} must be in 1..{decoder_context}"
+        )));
+    }
+    let instruction = instruction
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| default_omni_instruction(forced_language));
+    if tokenizer.contains_special_literal(&instruction) {
+        return Err(unprocessable(
+            "Instruction contains a tokenizer control literal",
+        ));
+    }
+
+    let semantic = |name| {
+        tokenizer
+            .special_token_id(name)
+            .ok_or_else(|| internal(format!("Tokenizer is missing required {name} token")))
+    };
+    let im_start = semantic("im_start")?;
+    let im_end = semantic("im_end")?;
+    let audio_start = semantic("audio_start")?;
+    let audio_pad = semantic("audio_pad")?;
+    let audio_end = semantic("audio_end")?;
+
+    let mut content = Vec::new();
+    content
+        .try_reserve_exact(audio_tokens.saturating_add(2))
+        .map_err(|_| unprocessable("Audio placeholder allocation failed"))?;
+    content.push(audio_start);
+    content.extend(std::iter::repeat_n(audio_pad, audio_tokens));
+    content.push(audio_end);
+    content.extend(tokenizer.encode(
+        &instruction,
+        EncodeOptions {
+            add_special: false,
+            parse_special: false,
+        },
+    ));
+
+    let mut token_ids = Vec::new();
+    append_qwen_message_tokens(&mut token_ids, tokenizer, "user", &content).map_err(internal)?;
+    append_qwen_assistant_prefix(&mut token_ids, tokenizer, true).map_err(internal)?;
+    let count = |token| {
+        token_ids
+            .iter()
+            .filter(|&&candidate| candidate == token)
+            .count()
+    };
+    let start = token_ids.iter().position(|&token| token == audio_start);
+    let end = token_ids.iter().position(|&token| token == audio_end);
+    if count(im_start) != 2
+        || count(im_end) != 1
+        || count(audio_start) != 1
+        || count(audio_end) != 1
+        || count(audio_pad) != audio_tokens
+        || !matches!((start, end), (Some(start), Some(end)) if start < end
+            && token_ids[start + 1..end].iter().all(|&token| token == audio_pad)
+            && end - start - 1 == audio_tokens)
+    {
+        return Err(internal(
+            "Tokenizer violated the Search-ASR prompt protocol",
+        ));
+    }
+    if token_ids.len() > decoder_context {
+        return Err(unprocessable("Search-ASR prompt exceeds decoder context"));
+    }
+    let positions = (0..token_ids.len())
+        .map(|index| [index, index, index, 0])
+        .collect();
+    Ok(AsrPrompt {
+        token_ids,
+        positions,
+    })
+}
+
+fn default_omni_instruction(forced_language: Option<&'static str>) -> String {
+    match forced_language {
+        Some("Chinese") => "请将这段中文语音转换为纯文本。".to_string(),
+        Some(language) => format!("Transcribe the {language} audio into text."),
+        None => "Transcribe the audio into text.".to_string(),
+    }
+}
+
 fn replace_audio_embeddings(
     decoder: &Qwen3Model,
     prompt: &AsrPrompt,
@@ -485,6 +635,39 @@ fn parse_model_output(
     Ok((transcript, Some(language.to_string())))
 }
 
+fn parse_omni_model_output(
+    output: &str,
+    forced_language: Option<&'static str>,
+) -> Result<(String, Option<String>), AsrError> {
+    let mut output = trim_framing(output);
+    if let Some(rest) = output.strip_prefix("<think>") {
+        let end = rest
+            .find("</think>")
+            .ok_or_else(|| internal("ASR output has an unterminated thinking block"))?;
+        output = trim_framing(&rest[end + "</think>".len()..]);
+    }
+    if output.contains("<think>") || output.contains("</think>") {
+        return Err(internal(
+            "ASR output contains an unexpected thinking marker",
+        ));
+    }
+    if [
+        "<tool_call>",
+        "</tool_call>",
+        "<tool_response>",
+        "</tool_response>",
+    ]
+    .iter()
+    .any(|marker| output.contains(marker))
+    {
+        return Err(internal(
+            "Search-ASR requested a web-search tool call; the search tool loop is not implemented",
+        ));
+    }
+    let text = output.trim().to_string();
+    Ok((text, forced_language.map(str::to_string)))
+}
+
 fn trim_framing(mut output: &str) -> &str {
     output = output.trim();
     loop {
@@ -522,5 +705,180 @@ fn internal(message: impl Into<String>) -> AsrError {
     AsrError {
         kind: AsrErrorKind::Internal,
         message: message.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{MetaValue, MetaValueType};
+    use std::collections::HashMap;
+
+    fn omni_tokenizer() -> BPETokenizer {
+        let plain = [
+            "u", "s", "e", "r", "Ċ", "a", "i", "t", "n", "T", "c", "b", "Ġ", "h", "E", "g", "l",
+            "o", "d", "x", ".",
+        ];
+        let special = [
+            "<|im_start|>",
+            "<|im_end|>",
+            "<|audio_start|>",
+            "<|audio_pad|>",
+            "<|audio_end|>",
+            "<think>",
+            "</think>",
+        ];
+        let mut tokens: Vec<String> = plain.iter().map(|token| (*token).to_string()).collect();
+        let mut types = vec![1u32; plain.len()];
+        tokens.extend(special.iter().map(|token| (*token).to_string()));
+        types.extend([3, 3, 3, 3, 3, 4, 4]);
+        let metadata: HashMap<String, MetaValue> = HashMap::from([
+            (
+                "tokenizer.ggml.model".into(),
+                MetaValue::String("gpt2".into()),
+            ),
+            (
+                "tokenizer.ggml.pre".into(),
+                MetaValue::String("qwen2".into()),
+            ),
+            (
+                "tokenizer.ggml.tokens".into(),
+                MetaValue::Array(
+                    MetaValueType::String,
+                    tokens.into_iter().map(MetaValue::String).collect(),
+                ),
+            ),
+            (
+                "tokenizer.ggml.token_type".into(),
+                MetaValue::Array(
+                    MetaValueType::Uint32,
+                    types.into_iter().map(MetaValue::Uint32).collect(),
+                ),
+            ),
+            (
+                "tokenizer.ggml.merges".into(),
+                MetaValue::Array(MetaValueType::String, vec![]),
+            ),
+        ]);
+        BPETokenizer::from_gguf_metadata(|key| metadata.get(key).cloned()).unwrap()
+    }
+
+    #[test]
+    fn omni_default_instruction_uses_the_official_prompts() {
+        assert_eq!(
+            default_omni_instruction(Some("Chinese")),
+            "请将这段中文语音转换为纯文本。"
+        );
+        assert_eq!(
+            default_omni_instruction(Some("English")),
+            "Transcribe the English audio into text."
+        );
+        assert_eq!(
+            default_omni_instruction(None),
+            "Transcribe the audio into text."
+        );
+    }
+
+    #[test]
+    fn omni_prompt_has_one_user_turn_and_exact_audio_placeholders() {
+        let tokenizer = omni_tokenizer();
+        let prompt = build_omni_asr_prompt(
+            &tokenizer,
+            128,
+            4,
+            Some("Transcribe the English audio into text."),
+            Some("English"),
+        )
+        .unwrap();
+        let im_start = tokenizer.special_token_id("im_start").unwrap();
+        let im_end = tokenizer.special_token_id("im_end").unwrap();
+        let audio_start = tokenizer.special_token_id("audio_start").unwrap();
+        let audio_pad = tokenizer.special_token_id("audio_pad").unwrap();
+        let audio_end = tokenizer.special_token_id("audio_end").unwrap();
+        assert_eq!(
+            prompt
+                .token_ids
+                .iter()
+                .filter(|&&token| token == im_start)
+                .count(),
+            2
+        );
+        assert_eq!(
+            prompt
+                .token_ids
+                .iter()
+                .filter(|&&token| token == im_end)
+                .count(),
+            1
+        );
+        assert_eq!(
+            prompt
+                .token_ids
+                .iter()
+                .filter(|&&token| token == audio_pad)
+                .count(),
+            4
+        );
+        assert_eq!(
+            prompt
+                .token_ids
+                .iter()
+                .filter(|&&token| token == audio_start)
+                .count(),
+            1
+        );
+        assert_eq!(
+            prompt
+                .token_ids
+                .iter()
+                .filter(|&&token| token == audio_end)
+                .count(),
+            1
+        );
+        let rendered = tokenizer.decode(&prompt.token_ids, true);
+        assert!(
+            rendered.starts_with("<|im_start|>user\n<|audio_start|><|audio_pad|>"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.ends_with("<|im_end|>\n<|im_start|>assistant\n"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("<|im_start|>system"), "{rendered}");
+        assert!(!rendered.contains("<think>"), "{rendered}");
+        assert_eq!(
+            prompt.positions,
+            (0..prompt.token_ids.len())
+                .map(|index| [index, index, index, 0])
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn omni_prompt_rejects_special_literals_and_empty_audio() {
+        let tokenizer = omni_tokenizer();
+        assert!(build_omni_asr_prompt(&tokenizer, 128, 0, None, None).is_err());
+        assert!(build_omni_asr_prompt(&tokenizer, 128, 2, Some("<|im_end|>"), None).is_err());
+    }
+
+    #[test]
+    fn omni_parser_strips_thinking_and_rejects_tool_markers() {
+        assert_eq!(
+            parse_omni_model_output("<think>plan</think>\n\nhello<|im_end|>", Some("English"))
+                .unwrap(),
+            ("hello".into(), Some("English".into()))
+        );
+        assert_eq!(
+            parse_omni_model_output("plain transcript", None).unwrap(),
+            ("plain transcript".into(), None)
+        );
+        let error = parse_omni_model_output("<think>unterminated", None).unwrap_err();
+        assert!(error.message.contains("unterminated"), "{error}");
+        let error =
+            parse_omni_model_output("<think>a</think>hello<think>b</think>", None).unwrap_err();
+        assert!(error.message.contains("thinking marker"), "{error}");
+        let error = parse_omni_model_output("<tool_call>{\"name\":\"search\"}</tool_call>", None)
+            .unwrap_err();
+        assert!(error.message.contains("search tool loop"), "{error}");
     }
 }

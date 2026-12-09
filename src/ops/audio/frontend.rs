@@ -727,9 +727,31 @@ pub(crate) fn log_mel_windows(samples: &[f32]) -> Result<Vec<MelWindow>, AsrAudi
     split_mel_windows(&log_mel.normalized, log_mel.frames)
 }
 
+/// Qwen3-Audio / Qwen3-Omni use the Transformers Whisper frontend, which
+/// drops the last STFT frame and floors at `1e-10`.  Qwen2.5-Omni and Jina
+/// keep using [`log_mel_windows`].
+pub(crate) fn log_mel_windows_trimmed(samples: &[f32]) -> Result<Vec<MelWindow>, AsrAudioError> {
+    let log_mel = compute_log_mel_trimmed(samples)?;
+    split_mel_windows(&log_mel.normalized, log_mel.frames)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trimmed_mel_matches_the_transformers_frame_count() {
+        let samples = vec![0.0; 16_000];
+        let untrimmed = log_mel_windows(&samples).unwrap();
+        assert_eq!(untrimmed.len(), 1);
+        assert_eq!(untrimmed[0].valid_frames, 101);
+        assert_eq!(untrimmed[0].frames, 200);
+
+        let trimmed = log_mel_windows_trimmed(&samples).unwrap();
+        assert_eq!(trimmed.len(), 1);
+        assert_eq!(trimmed[0].valid_frames, 100);
+        assert_eq!(trimmed[0].frames, 100);
+    }
 
     fn pcm16_wav(sample_rate: u32, channels: u16, samples: &[i16]) -> Vec<u8> {
         let data_len = u32::try_from(samples.len() * 2).unwrap();
