@@ -96,3 +96,5 @@ Hugging Face 修订 `aeea6b313e3ce2b4df043194bcb0aa3a5a25ec9c` 的 33 个 LFS �
 ## 结果
 
 见 [验证记录](validation.md)、[自审](review.md) 和 [同机性能样本](performance.json)。
+设备侧路径另见 [final HC 内部算子](vulkan-hc.md)、[显式 Auto 会话](vulkan-session.md) 和
+[层内 HC 设备化](vulkan-hc-layers.md)。

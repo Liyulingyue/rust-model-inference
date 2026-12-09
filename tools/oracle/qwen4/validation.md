@@ -195,6 +195,24 @@ BF16 自审在同一文件上比较旧/新实现：路由专家过去把 BF16 �
 Oracle 32+32 image ubatch 下存在两行 PLE hash 差异；单一 64 行 image ubatch 消除 hash 差异
 并使 logits RMSE 降到 **0.353**，但首 token 仍分歧。见[复现和逐阶段数据](vision.md)。
 
+## aarch64 + NVIDIA：层内 HC 设备路径
+
+残差常驻设备 arena，mix/combine 在设备做，主干仍在 CPU；由 `RMI_QWEN4_VULKAN_HC_LAYERS=1` 打开。
+官方 FP8 → Q8_0 的 Qwen4-35B-A3B（41 层，`hc=4`，`low_rank=256`），18 token 提示 + 32 token greedy。
+数据与复现见[层内 HC 设备化](vulkan-hc-layers.md)。
+
+- greedy 32/32 与 host 逐 token 相同；prefill 0.957 → 1.225 s，decode 2.683 → 3.513 s，
+  生成 11.6 → 8.8 t/s（统一内存，设备路径更慢）。32 次 forward 共 3842 次提交，
+  每次 0.263 ms，其中 fence 等待 0.252 ms。
+- 数值不逐位相同：32 步 logits 最大绝对差 6.85、相对 RMSE 0.507。逐环定位为
+  「块输入差 1 ulp → MoE router 的 Q8_0 激活量化跨桶（分数差 0.033）→ top-8 边界换专家
+  （520 次里 133 次集合不同）→ 残差差 1.74e-03 → 逐层放大」。
+- 决定性对照：只给 host 的块输入加 1e-6 相对扰动，host 自己漂到同一位置（layer 1 混合行
+  0.0203、PLE 前残差 1.74e-03、logits 最大绝对差 6.28 / 相对 RMSE 0.491）。所以这是模型在
+  量化边界的敏感度，不是设备路径的缺陷。
+- 设备端 mix+combine 与 host 参考在合成夹具下 1e-4 内一致；final mixer 走设备时全词表
+  logits 逐位相同（max_abs = 0）。
+
 ## 未验证
 
 - 本仓库转换器输出的 F32/F16/Q4_K/Q5_K/Q6_K 真实主模型推理（目前只有合成夹具）；

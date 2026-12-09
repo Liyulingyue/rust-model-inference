@@ -27,6 +27,9 @@
   [scratch](../../src/models/qwen35/trunk/scratch.rs)、[QSA](../../src/models/qwen35/trunk/qwen4_qsa.rs)、
   [MTP 驱动](../../src/models/qwen35/trunk/session/qwen4_mtp.rs)。
 - [Vulkan 输出适配](../../src/vulkan/qwen4.rs) 在 `vulkan` 模块下，不在模型模块里。
+- 层内 HC 设备路径：残差与 mix/combine 的设备实现见 [Vulkan HC 算子](../../src/vulkan/ops/qwen4_hc.rs)，
+  模型侧的接线在 [Qwen4 前向](../../src/models/qwen4/forward.rs)，会话侧由 `RMI_QWEN4_VULKAN_HC_LAYERS=1`
+  打开，MTP 启用时关闭。
 - 分层规则：`models::qwen35::trunk` 不引用 `models::qwen4`；Qwen4 只单向依赖 trunk。
 - `src/core/loader.rs`：split GGUF（`*-00001-of-000NN`）合并加载。
 - `src/core/tokenizer/mod.rs`：`qwen4` pre-tokenizer + `ignore_merges`。
@@ -79,6 +82,11 @@ chunk 按绝对行号覆盖，失败后重试不会复用未提交的池。等�
   相同视觉输入已逐位置对拍，见 [图像数值诊断](../../tools/oracle/qwen4/vision.md)。短路径仍维护 QSA key 缓存，只跳过选块评分。
 - **有损项**：FP8 反量化、Q4/IQ4 量化、RMSNorm、softmax、RoPE、GDN scan、MoE
   top-k 边界不要求逐位一致；使用中心化分数 RMSE 与 top-5 交集做文本冒烟。
+- **层内 HC 设备路径**：设备 mix 是量化 GEMV，host mix 是浮点 matmul，块输入因此差约 1 ulp。
+  这个差在 MoE router 的 Q8_0 激活量化处跨桶，router 分数差约 0.03，top-k 边界随之换掉专家，
+  残差差约 1e-3 并逐层放大。给 host 的块输入加同样量级的扰动可复现全部偏差，所以这是模型在
+  量化边界上的敏感度，不是设备路径的缺陷。门禁因此只要求 greedy ID 相同与 logits 有限；
+  数值报告见 [层内 HC 设备化](../../tools/oracle/qwen4/vulkan-hc-layers.md)。
 - 本机实测：英文 `Hello` 10 个（含结束 token）、中文自介 32 个 greedy ID 与
   llama.cpp `230c2d5d6` 一致；官方 FP8 → Q8_0 的中文 16 个 ID 与无 repack / F32 KV Oracle 一致。
   三个样本的中心化 top-10 交集分数 RMSE 为 0.961 / 0.945 / 0.869；非全词表对齐。
@@ -99,6 +107,7 @@ chunk 按绝对行号覆盖，失败后重试不会复用未提交的池。等�
 | QSA 长上下文 | UD-Q4_K_S | F32 KV / indexer | CPU | 已实现 | 已实现（共享会话） | 保留原始 KV；见验证记录 |
 | MTP（纯文本 greedy） | UD-Q4_K_S / 官方 FP8 → Q8_0 | CPU；target/draft 独立 F32 KV/QSA | CPU / Auto | 通过 | JSON/SSE 通过 | 两档 10-token 与普通 Rust 解码及固定 llama.cpp raw completion 一致 |
 | 实验性混合 Vulkan | Q8_0 HC；UD-Q4_K_S 的 Q6_K head / 官方 Q8_0 head | F32 KV 在 CPU；设备端 prepared GEMV | Auto + 显式开启 | 文本验证 | JSON/SSE 验证 | 单行 final HC + 词表，或者仅词表；严格 Vulkan 不支持 |
+| 层内 HC 设备路径 | 原生 Q8_0 HC（官方 FP8 → Q8_0） | 残差常驻设备；PLE 前后同步；主干仍在 CPU | Auto + `RMI_QWEN4_VULKAN_HC_LAYERS=1` | 通过 | 未验证 | 18 token 提示 + 32 token greedy 与 host 逐 token 相同；统一内存机器上慢 28~31%；见[层内 HC 设备化](../../tools/oracle/qwen4/vulkan-hc-layers.md) |
 
 ## 遗留项
 
@@ -106,8 +115,10 @@ chunk 按绝对行号覆盖，失败后重试不会复用未提交的池。等�
    原始 QSA 预算下 2080 行提示的 Rust MTP 开/关；长上下文跨引擎张量、更多提示和吞吐未验证。
    采样/媒体请求不支持。
 2. 整模 Vulkan 未实现；显式开启时，实验性 Auto 可在同一条提交中做最后一行 final HC 和词表投影。
-   参见[会话验证](../../tools/oracle/qwen4/vulkan-session.md)；层内 HC、GDN、PLE、稀疏 QSA 和混合格式专家仍在 CPU。
-   见 [MTP 与 Vulkan 分层计划](../../tools/oracle/qwen4/mtp-plan.md)。
+   参见[会话验证](../../tools/oracle/qwen4/vulkan-session.md)；层内 HC 已接入设备路径（残差常驻
+   设备 arena，mix/combine 在设备做），但 GDN、PLE、稀疏 QSA 和混合格式专家仍在 CPU；层内路径在
+   统一内存的机器上比 host 慢，且与 MTP 互斥。见[层内 HC 设备化](../../tools/oracle/qwen4/vulkan-hc-layers.md)
+   与 [MTP 与 Vulkan 分层计划](../../tools/oracle/qwen4/mtp-plan.md)。
 3. 超大上下文尚无容量与吞吐测量；此实现是单序列追加式 CPU 缓存。
 4. 官方 BF16 和 Q8_0 的限定 CPU 文本样例已通过；Q4_0/Q4_1 两档中文失败；其余转换档位待跑真实整模。
 5. 图像已做同输入对拍；位置和 projector 接近，但首 token 分歧，见 [图像数值诊断](../../tools/oracle/qwen4/vision.md)。

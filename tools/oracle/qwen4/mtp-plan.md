@@ -32,7 +32,9 @@
 - **Qwen4-VK-1**：只 offload 已混合的最后一行到已有 prepared LM head，CPU 权威状态保持不变。
 - **Qwen4-VK-2**：复用 GDN 投影/卷积和 scan，给 Q/K 加 epsilon-in-sum norm、输出加 sigmoid gate；
   独立实现 HC stream 混合与合入。PLE 表超过本机单 buffer binding 上限，需分段或 CPU gather。
-  final HC → 词表已通过[内部算子](vulkan-hc.md)和[显式 Auto 会话](vulkan-session.md)验证；层内 HC 合入仍待接入。
+  final HC → 词表已通过[内部算子](vulkan-hc.md)和[显式 Auto 会话](vulkan-session.md)验证；层内 HC
+  已接入，见[层内 HC 设备化](vulkan-hc-layers.md)——残差常驻设备 arena，mix/combine 在设备做，
+  PLE 前后同步一次。GDN、PLE 本体、稀疏 QSA 与混合专家仍在 CPU；路径与 MTP 互斥。
 - **Qwen4-VK-3**：设备 KV 和 QSA 状态一起提交，按每条 query 的原始行号做稀疏注意力；补齐真实
   Q4/IQ4/Q5 混合专家的 prepared 路径和 branch-only 合入。严格 Vulkan 只在全图可运行后开放。
 
