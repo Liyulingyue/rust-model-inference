@@ -86,6 +86,13 @@ Verified on the same weights (NVIDIA GB10, `--compute vulkan`):
   `[dspark] 11 rounds, 13/88 drafts accepted (14.8%)` — the same numbers
   the CPU path logs for the same prompt.
 
+**Run note (not a result)**: on this 2B model the device round is
+*slower* than the CPU one — 11 tokens in 1.37 s against 0.89 s, 8.2 t/s
+against 12.9 t/s. The model is small enough that the device's per-forward
+overhead dominates, and the per-layer capture submits and waits in the
+middle of the chunk. The device path is there for the models where the
+verification batch is worth a device; it is not a speedup by itself.
+
 ## The n-gram follow-up (`ngram-simple`, no sidecar)
 
 The next speculative axis ported after the HTTP follow-ups: llama.cpp's
