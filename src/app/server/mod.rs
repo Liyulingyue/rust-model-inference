@@ -20,6 +20,7 @@ mod rerank;
 mod speech;
 mod speech_output;
 mod video_generation;
+mod world_action;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -46,6 +47,7 @@ use crate::format::ggufrs::ComponentRole;
 use crate::format::wav::encode_wav_pcm16_channels;
 use crate::models::audio8::streaming as audio8_streaming;
 use crate::models::diffusion::ming_image;
+use crate::models::motubrain2;
 use crate::models::qwen3::asr::model::{
     open_bundled_audio_source, AsrRuntime, TranscriptionOptions,
 };
@@ -100,6 +102,7 @@ enum Backend {
     MingImage(image_generation::MingBackend),
     Video(video_generation::VideoBackend),
     Iris(iris_video::IrisBackend),
+    WorldAction(motubrain2::Engine),
     /// The text-to-image diffusion models: Z-Image, ERNIE-Image and Tessera. They
     /// share the image-generation route with P-JiT and differ only in the
     /// pipeline behind it.
@@ -162,6 +165,7 @@ impl Backend {
             Self::ImageUpscale(_) => "image-upscale",
             Self::MingImage(_) => "ming-image",
             Self::Video(_) | Self::Iris(_) => "video-generation",
+            Self::WorldAction(_) => "world-action",
             Self::Diffusion(backend) => backend.label(),
             Self::Rerank(_) => "rerank",
             Self::Clm(_) => "clm",
@@ -2222,6 +2226,12 @@ fn configure_gpu(options: &CliOptions) -> Result<crate::compute::LegacyComputeSc
 }
 
 fn reject_unsupported_server_modes(options: &CliOptions) -> Result<(), String> {
+    if options.world_action_request.is_some() {
+        return Err(
+            "--world-action-request is for the CLI. Send HTTP inputs to POST /v1/world/actions"
+                .into(),
+        );
+    }
     if options.preview_dir.is_some() {
         return Err("HTTP previews are returned with stream=true".into());
     }
@@ -2255,6 +2265,7 @@ pub fn run_server() {
     {
         println!("{USAGE}");
         println!("\nImage super-resolution: --image-upscale --model <ImageSR directory|GGUF> [--vae <VAE directory>] serves POST /v1/images/upscale with an inline base64 image");
+        println!("Motubrain Base directory or motubrain2 GGUF exposes POST /v1/world/actions for pre-encoded features");
         println!("Unlimited-SVG exposes POST /v1/images/vectorizations with image_base64 and optional max_tokens.");
         return;
     }
@@ -2334,11 +2345,16 @@ pub fn run_server() {
     }
     let ming_directory =
         !options.image_upscale && ming_image::is_checkpoint_directory(&options.model);
-    let source = if options.image_upscale || ming_directory {
+    let candidate_source = if ming_directory || !options.model.is_file() {
         None
     } else {
         crate::format::ggufrs::open_model_source(&options.model, ComponentRole::Llm).ok()
     };
+    let world_invocation = candidate_source
+        .as_deref()
+        .is_some_and(motubrain2::matches_source)
+        || motubrain2::matches_directory(&options.model);
+    let source = candidate_source.filter(|_| world_invocation || !options.image_upscale);
     let image_arch = source.as_deref().map(crate::app::arch_of);
     let iris_invocation = source
         .as_deref()
@@ -2358,7 +2374,10 @@ pub fn run_server() {
             }),
         )
     } else {
-        let validation = if iris_invocation {
+        let validation = if world_invocation {
+            crate::app::world_action::validate_flags(&options, true)
+                .and_then(|()| motubrain2::Engine::validate_compute(options.compute_policy()))
+        } else if iris_invocation {
             crate::app::iris_video::validate_iris_flags(&options, true)
         } else if video_invocation {
             crate::app::video_generation::options(&options, true).map(|_| ())
@@ -2399,7 +2418,17 @@ pub fn run_server() {
         options.threads,
         available,
     ));
-    let backend = if let Some(defaults) = ming_defaults {
+    let backend = if world_invocation {
+        let threads = resolve_thread_count(options.threads, available);
+        match source {
+            Some(source) => motubrain2::Engine::from_gguf(source, threads),
+            None => motubrain2::Engine::open(&options.model, threads),
+        }
+        .and_then(|model| {
+            model.validate_backend(options.compute_policy())?;
+            Ok(Arc::new(Backend::WorldAction(model)))
+        })
+    } else if let Some(defaults) = ming_defaults {
         image_generation::build_ming(&options, source, defaults)
             .map(|model| Arc::new(Backend::MingImage(model)))
     } else {
@@ -2419,7 +2448,10 @@ pub fn run_server() {
         );
         std::process::exit(2);
     }
-    let model_name = if matches!(backend.as_ref(), Backend::MingImage(_)) && options.model.is_dir()
+    let model_name = if matches!(
+        backend.as_ref(),
+        Backend::MingImage(_) | Backend::WorldAction(_)
+    ) && options.model.is_dir()
     {
         options.model.file_name()
     } else {
@@ -2467,6 +2499,12 @@ pub fn run_server() {
             // have rejected such prompts with 413 before validation ran.
             "/v1/videos/generations",
             post(video_generation::generate).layer(DefaultBodyLimit::max(256 * 1024)),
+        ),
+        Backend::WorldAction(_) => router.route(
+            "/v1/world/actions",
+            post(world_action::predict).layer(DefaultBodyLimit::max(
+                crate::app::world_action::MAX_REQUEST_BYTES,
+            )),
         ),
         Backend::Iris(_) => router.route(
             "/v1/videos/generations",

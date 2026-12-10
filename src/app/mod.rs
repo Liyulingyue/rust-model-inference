@@ -21,6 +21,7 @@ pub mod text;
 pub(crate) mod tts;
 pub mod video_generation;
 pub mod wevisone_vl;
+pub mod world_action;
 pub(crate) mod yue2;
 
 pub use crate::models::qwen3::embedding::{
