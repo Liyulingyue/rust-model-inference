@@ -4360,6 +4360,13 @@ pub(crate) struct Qwen3Ops<'a> {
     recorded_dispatches: std::sync::atomic::AtomicUsize,
 }
 
+impl<'a> Qwen3Ops<'a> {
+    /// The device this arena records on.
+    pub(crate) fn device(&self) -> &'a VulkanContext {
+        self.context
+    }
+}
+
 /// Compile the operator pipelines for this device.
 ///
 /// The set belongs to the device: every arena that records dispatches
@@ -4724,6 +4731,31 @@ impl<'a> Qwen3Ops<'a> {
             )));
         }
         allocate_bindings(self.context, self.descriptor_pool, self.arena, buffers, &[])
+    }
+
+    /// Bind slices of the arena itself as the operator's inputs.
+    ///
+    /// A per-step vector that changes every denoising step cannot live in a
+    /// fresh buffer: the descriptor pool would grow by one set per step and
+    /// run out. Keeping the vectors in the arena and binding their regions
+    /// once lets the host rewrite the values in place while the bindings stay
+    /// valid for the whole session.
+    pub(crate) fn bind_arena_regions(
+        &mut self,
+        regions: &[ArenaRegion],
+    ) -> Result<OperatorBindings, VulkanError> {
+        if regions.len() > 3 {
+            return Err(VulkanError::UnsupportedShape(format!(
+                "operator descriptor set accepts at most 3 buffers, got {}",
+                regions.len()
+            )));
+        }
+        let arena = self.arena;
+        let extras: Vec<(GpuBuffer, u64, u64)> = regions
+            .iter()
+            .map(|region| (arena, region.offset as u64, region.size as u64))
+            .collect();
+        allocate_bindings_ranges(self.context, self.descriptor_pool, arena, &extras, &[])
     }
 
     pub(crate) fn bind_weight_buffers(
@@ -7388,6 +7420,133 @@ impl<'a> Qwen3Ops<'a> {
             commands.dispatch(x, y, z);
             commands.barrier();
         }
+        Ok(())
+    }
+
+    /// FLUNG's cached attention.
+    ///
+    /// The query block attends to the whole cache -- the prompt plus every
+    /// committed block -- with no causal mask, because FLUNG denoises a block
+    /// against its full context. `cache_k`/`cache_v` hold every layer, so the
+    /// new K/V are written at `(layer, position)` and the scores read that
+    /// layer's slot, which starts at `layer * capacity * kv_count`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_diy_attention_full_layered(
+        &self,
+        commands: &TokenCommands<'_>,
+        kv_source: ArenaRegion,
+        cache_k: ArenaRegion,
+        cache_v: ArenaRegion,
+        delta_k: ArenaRegion,
+        delta_v: ArenaRegion,
+        scratch: ArenaRegion,
+        scores: ArenaRegion,
+        output: ArenaRegion,
+        source_stride: usize,
+        q_heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        rows: usize,
+        layer: usize,
+        position: usize,
+        layer_count: usize,
+        capacity: usize,
+    ) -> Result<(), VulkanError> {
+        require_tiled_attention(self.context)?;
+        let kv_count = q_heads
+            .checked_mul(head_dim)
+            .ok_or(VulkanError::OutOfMemory)?;
+        let sequence_length = position.checked_add(rows).ok_or(VulkanError::OutOfMemory)?;
+        if layer >= layer_count || position + rows > capacity {
+            return Err(VulkanError::UnsupportedShape(format!(
+                "FLUNG KV write layer={layer}/{layer_count} position={position}/{capacity} rows={rows}"
+            )));
+        }
+        // The projection holds `Q | K | V` per row, so K and V are spans of
+        // the same row rather than separate blocks.
+        let k = kv_source.shifted(q_heads * head_dim * 4);
+        let v = kv_source.shifted(2 * q_heads * head_dim * 4);
+        self.record_kv_write_rows_f32(
+            commands,
+            k,
+            v,
+            cache_k,
+            cache_v,
+            delta_k,
+            delta_v,
+            layer,
+            position,
+            layer_count,
+            capacity,
+            kv_count,
+            rows,
+            source_stride,
+        )?;
+        // The scores kernel reads one layer's slot, so it gets the layer's
+        // slice of the shared cache.
+        let layer_bytes = capacity
+            .checked_mul(kv_count)
+            .and_then(|count| count.checked_mul(4))
+            .ok_or(VulkanError::OutOfMemory)?;
+        let slot_k = cache_k.shifted(layer * layer_bytes);
+        let score_count = q_heads
+            .checked_mul(sequence_length)
+            .ok_or(VulkanError::OutOfMemory)?;
+        self.f32_rows_word(
+            scores,
+            rows,
+            score_count,
+            score_count,
+            "FLUNG attention scores",
+        )?;
+        let push = [
+            as_u32(kv_source.offset / 4, "FLUNG q offset")?,
+            as_u32(slot_k.offset / 4, "FLUNG K cache offset")?,
+            as_u32(scores.offset / 4, "FLUNG scores offset")?,
+            as_u32(sequence_length, "FLUNG sequence length")?,
+            as_u32(q_heads, "FLUNG query heads")?,
+            as_u32(head_dim, "FLUNG head dim")?,
+            (1.0 / (head_dim as f32).sqrt()).to_bits(),
+            0,
+            as_u32(rows, "FLUNG rows")?,
+            as_u32(source_stride, "FLUNG q stride")?,
+        ];
+        let _ = kv_heads;
+        // The K cache was just written by the copy above; the scores read it.
+        unsafe { commands.barrier() };
+        const QUERY_TILE: usize = 8;
+        let [x, y, z] = row_dispatch(q_heads, rows.div_ceil(QUERY_TILE), &self.context.limits)?;
+        unsafe {
+            commands.bind(
+                self.pipelines[ATTENTION_SCORES_TILED],
+                self.context.pipeline_layout,
+                &[self.arena_bindings.descriptor_set],
+                bytemuck::cast_slice(&push),
+            );
+            commands.dispatch(x, y, z);
+            commands.barrier();
+        }
+        // The probabilities and the value reduction read the same cache slot
+        // the scores used, so the whole block stays on the device.
+        // The scores kernel writes [row][head][token]; the softmax reads the
+        // same layout, so the row stride is the head count times the
+        // sequence length.
+        self.record_softmax_f32_rows(commands, scores, q_heads, position, rows, true)?;
+        self.record_attention_values_f32_kv_rows(
+            commands,
+            scores,
+            cache_v,
+            output,
+            layer,
+            layer_count,
+            position,
+            capacity,
+            q_heads,
+            kv_heads,
+            head_dim,
+            rows,
+            true,
+        )?;
         Ok(())
     }
 

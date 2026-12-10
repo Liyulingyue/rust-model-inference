@@ -75,8 +75,21 @@ impl<'a> FlungModel<'a> {
             .unwrap_or_else(|| i64::from(rand::random::<u32>() & 0x7fff_ffff));
         let mut rng = StdRng::seed_from_u64(seed as u64);
         let pad = (BLOCK_SIZE - prompt.len() % BLOCK_SIZE) % BLOCK_SIZE;
+        // The device graph keeps its own KV cache, so a generation either
+        // uses it for every block or for none of them.
+        #[cfg(feature = "vulkan")]
+        let device = self.device_covers(pad + prompt.len() + budget);
+        #[cfg(not(feature = "vulkan"))]
+        let device = false;
+        if std::env::var_os("RMI_FLUNG_PROFILE").is_some() {
+            eprintln!("[flung-profile] device_path={device} context={budget}");
+        }
+        #[cfg(feature = "vulkan")]
+        if device {
+            self.reset_device_context();
+        }
         let mut caches = self.empty_caches();
-        self.prefill(prompt, pad, &mut caches)?;
+        self.prefill(prompt, pad, &mut caches, device)?;
         let mut produced = 0usize;
         let mut forwards = 0usize;
         let mut blocks = 0usize;
@@ -96,6 +109,7 @@ impl<'a> FlungModel<'a> {
                 options.temperature,
                 options.top_p,
                 options.stable_stop,
+                device,
             )?;
             blocks += 1;
             forwards += nfe;
@@ -112,7 +126,7 @@ impl<'a> FlungModel<'a> {
             if produced >= budget {
                 break;
             }
-            self.run_clean(&ids, &positions, &mut caches)?;
+            self.run_clean(&ids, &positions, &mut caches, device)?;
         }
         Ok(GenerationResult {
             reply_ids,
@@ -129,6 +143,7 @@ impl<'a> FlungModel<'a> {
         prompt: &[u32],
         offset: usize,
         caches: &mut [LayerCache],
+        device: bool,
     ) -> Result<(), String> {
         let mut start = 0usize;
         while start < prompt.len() {
@@ -137,7 +152,7 @@ impl<'a> FlungModel<'a> {
             let positions: Vec<u32> = (offset + start..offset + end)
                 .map(|position| position as u32)
                 .collect();
-            self.run_clean(&prompt[start..end], &positions, caches)?;
+            self.run_clean(&prompt[start..end], &positions, caches, device)?;
             start = end;
         }
         Ok(())
@@ -148,6 +163,7 @@ impl<'a> FlungModel<'a> {
         ids: &[u32],
         positions: &[u32],
         caches: &mut [LayerCache],
+        device: bool,
     ) -> Result<(), String> {
         if ids.len() != positions.len() {
             return Err("FLUNG clean block ids and positions differ in length".into());
@@ -163,6 +179,7 @@ impl<'a> FlungModel<'a> {
             true,
             false,
             false,
+            device,
         )?;
         Ok(())
     }
@@ -177,6 +194,7 @@ impl<'a> FlungModel<'a> {
         temperature: f32,
         top_p: f32,
         stable_stop: usize,
+        device: bool,
     ) -> Result<(Vec<u32>, usize), String> {
         let rows = positions.len();
         let width = self.config().d_model;
@@ -185,7 +203,9 @@ impl<'a> FlungModel<'a> {
         let grid = time_grid(steps);
         let mut previous_ids: Option<Vec<u32>> = None;
         let mut unchanged = 0usize;
+        let profile = std::env::var_os("RMI_FLUNG_PROFILE").is_some();
         for step in 0..steps {
+            let forward_started = std::time::Instant::now();
             let mut t = grid[step];
             let t_next = grid[step + 1];
             if t > EPS_MIN {
@@ -201,12 +221,26 @@ impl<'a> FlungModel<'a> {
                 false,
                 true,
                 true,
+                device,
             )?;
             let logits = output
                 .logits
                 .as_ref()
                 .ok_or("FLUNG denoiser did not return logits")?;
+            if profile {
+                eprintln!(
+                    "[flung-profile] step={step} forward={:.3}s",
+                    forward_started.elapsed().as_secs_f64()
+                );
+            }
             let ids = argmax_rows(logits, self.config().vocab_size, rows)?;
+            if profile {
+                eprintln!(
+                    "[flung-profile] step={step} argmax0={} first8={:?}",
+                    ids[0],
+                    &ids[..8.min(ids.len())]
+                );
+            }
             if let Some(previous) = &previous_ids {
                 unchanged = if ids == *previous { unchanged + 1 } else { 0 };
             }
@@ -214,7 +248,14 @@ impl<'a> FlungModel<'a> {
                 return Ok((ids, steps));
             }
             previous_ids = Some(ids.clone());
+            let expected_started = std::time::Instant::now();
             let x0 = self.expected_state(logits, rows, temperature, top_p)?;
+            if profile {
+                eprintln!(
+                    "[flung-profile] step={step} expected_state={:.3}s",
+                    expected_started.elapsed().as_secs_f64()
+                );
+            }
             hint = x0.clone();
             if t_next > EPS_MIN {
                 let noise = random_normal(rows * width, rng);

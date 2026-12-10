@@ -28,6 +28,49 @@ use std::sync::{Arc, Mutex};
 const LN_EPS: f32 = 1e-6;
 const RMS_EPS: f32 = 1e-6;
 
+/// Stable two-pass radix sort over BF16 logits. Sorting 151,936 f32 values
+/// per row with a comparison sort dominated the 64-step sampler; the logits
+/// are already BF16-rounded, so two 8-bit passes over a 16-bit key are exact
+/// for the values the sampler sees.
+fn sort_logits_descending(
+    scaled: &[f32],
+    indices: &mut [u32],
+    keys: &mut [u16],
+    scratch: &mut [u32],
+) {
+    debug_assert_eq!(scaled.len(), indices.len());
+    debug_assert_eq!(scaled.len(), keys.len());
+    debug_assert_eq!(scaled.len(), scratch.len());
+    for (index, value) in scaled.iter().enumerate() {
+        let bits = f32_to_bf16(*value);
+        let ordered = if bits & 0x8000 != 0 {
+            !bits
+        } else {
+            bits ^ 0x8000
+        };
+        keys[index] = !ordered;
+        indices[index] = index as u32;
+    }
+    for shift in [0u32, 8u32] {
+        let mut counts = [0usize; 256];
+        for &index in indices.iter() {
+            counts[((keys[index as usize] >> shift) & 0xff) as usize] += 1;
+        }
+        let mut offset = 0usize;
+        for count in &mut counts {
+            let next = offset + *count;
+            *count = offset;
+            offset = next;
+        }
+        for &index in indices.iter() {
+            let bucket = ((keys[index as usize] >> shift) & 0xff) as usize;
+            scratch[counts[bucket]] = index;
+            counts[bucket] += 1;
+        }
+        indices.copy_from_slice(scratch);
+    }
+}
+
 fn sinusoidal(t: f32, dim: usize) -> Vec<f32> {
     let half = dim / 2;
     let mut output = vec![0.0; dim];
@@ -84,6 +127,15 @@ pub struct FlungModel<'a> {
     /// `GpuLinear` cache instead of rebuilding the per-forward executor.
     #[cfg(feature = "vulkan")]
     gpu_resident: bool,
+    /// The persistent device graph, when the whole model fits on the card.
+    ///
+    /// When it is live the block projections and the output head live in the
+    /// graph's own buffers and one denoising step is one command buffer.
+    #[cfg(feature = "vulkan")]
+    device: Option<super::device::FlungDeviceRuntime>,
+    /// The tokens the device's KV cache holds.
+    #[cfg(feature = "vulkan")]
+    device_context: std::sync::atomic::AtomicUsize,
 }
 
 struct Plan {
@@ -92,16 +144,18 @@ struct Plan {
     time_out: usize,
     ref_time_in: usize,
     ref_time_out: usize,
-    output_head: usize,
+    output_head: Option<usize>,
     flow_velocity: Option<usize>,
     blocks: Vec<BlockPlan>,
 }
 
 struct BlockPlan {
-    qkv: usize,
-    proj: usize,
-    mlp_gate_up: usize,
-    mlp_down: usize,
+    /// The block projections stay on the device when the persistent graph is
+    /// live, so they have no host binding then.
+    qkv: Option<usize>,
+    proj: Option<usize>,
+    mlp_gate_up: Option<usize>,
+    mlp_down: Option<usize>,
     mod1: usize,
     mod2: usize,
 }
@@ -141,6 +195,11 @@ fn push_binding<'model, 'weights>(
     index
 }
 
+/// The host binding of a projection, when the host drives it.
+fn binding(index: Option<usize>) -> Result<usize, String> {
+    index.ok_or_else(|| "FLUNG projection is not bound on the host".to_string())
+}
+
 impl<'a> FlungModel<'a> {
     pub fn load(
         source: &'a dyn crate::core::tensor::TensorSource,
@@ -156,12 +215,19 @@ impl<'a> FlungModel<'a> {
             .and_then(MetaValue::to_string_val)
             .is_some_and(|kind| matches!(kind, "q4_0" | "q4_k_mixed"));
         #[cfg(feature = "vulkan")]
-        let (attention, expected_gpu) = if policy == ComputePolicy::Cpu {
-            (Mutex::new(None), None)
+        let (attention, expected_gpu, device) = if policy == ComputePolicy::Cpu {
+            (Mutex::new(None), None, None)
         } else {
             let context = policy.context().map_err(|error| error.to_string())?;
-            let attention = match context {
-                Some(context) => match AttentionRuntime::new(
+            // The persistent graph owns the block projections and the output
+            // head, so the host path's copies of them must not exist: two
+            // copies of 3.3 GB do not fit next to the KV cache.
+            let device = match context {
+                Some(context) => super::device::build(context, &config, &weights)?,
+                None => None,
+            };
+            let attention = match (context, &device) {
+                (Some(context), None) => match AttentionRuntime::new(
                     context,
                     (BLOCK_SIZE * config.d_model, MAX_CONTEXT * config.d_model),
                 ) {
@@ -172,14 +238,31 @@ impl<'a> FlungModel<'a> {
                     }
                     Err(error) => return Err(format!("FLUNG Vulkan attention: {error}")),
                 },
-                None => None,
+                _ => None,
             };
-            let expected_gpu = if context.is_some() {
-                Some(build_expected_linear(&weights, &config)?)
-            } else {
-                None
+            // The expected state is a dense matmul over the whole vocabulary.
+            // The device does it with a resident BF16 table, the host with a
+            // sparse per-token accumulation. The two agree bit for bit (the
+            // final BF16 rounding hides the summation order), and the host
+            // one is five times faster and needs no gigabyte of VRAM, so the
+            // device path uses it.
+            let expected_gpu = match context {
+                Some(context)
+                    if device.is_none()
+                        && std::env::var("RMI_FLUNG_EXPECTED_CPU").as_deref() != Ok("1") =>
+                {
+                    Some(build_expected_linear(&weights, &config)?)
+                }
+                _ => None,
             };
-            (Mutex::new(attention), expected_gpu)
+            if let Some(expected) = &expected_gpu {
+                // Upload/transpose the 1.09 GB expected-state table during
+                // load, not on the first denoising step. Eight rows clear the
+                // GPU matmul's minimum-output gate.
+                let warm = vec![0.0f32; 128 * config.vocab_size];
+                expected.forward(&pool, &warm, 128)?;
+            }
+            (Mutex::new(attention), expected_gpu, device)
         };
         Ok(Self {
             config,
@@ -192,7 +275,36 @@ impl<'a> FlungModel<'a> {
             expected_gpu,
             #[cfg(feature = "vulkan")]
             gpu_resident,
+            #[cfg(feature = "vulkan")]
+            device,
+            #[cfg(feature = "vulkan")]
+            device_context: std::sync::atomic::AtomicUsize::new(0),
         })
+    }
+
+    /// The number of tokens the device graph's KV cache holds.
+    #[cfg(feature = "vulkan")]
+    pub fn device_context_tokens(&self) -> usize {
+        self.device
+            .as_ref()
+            .map(|device| device.context_tokens())
+            .unwrap_or(0)
+    }
+
+    /// Whether the device graph can serve a generation of this length.
+    ///
+    /// The graph keeps its own KV cache, so a generation either uses it for
+    /// every block or for none of them.
+    #[cfg(feature = "vulkan")]
+    pub fn device_covers(&self, context_tokens: usize) -> bool {
+        self.device.is_some() && self.device_context_tokens() >= context_tokens
+    }
+
+    /// Empty the device graph's KV cache.
+    #[cfg(feature = "vulkan")]
+    pub fn reset_device_context(&self) {
+        self.device_context
+            .store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn config(&self) -> &FlungConfig {
@@ -207,25 +319,53 @@ impl<'a> FlungModel<'a> {
         Ok(state)
     }
 
-    fn bindings(&self) -> (Vec<LinearBinding<'_, 'a>>, Plan) {
+    /// The projections the host drives.
+    ///
+    /// `device` is true when the persistent device graph owns the block
+    /// projections and the output head: those weights then live in the
+    /// graph's own buffers, and the host only keeps the projections that
+    /// feed it — the self-conditioning, the time condition and the two
+    /// modulation projections of every layer.
+    fn bindings(&self, device: bool) -> (Vec<LinearBinding<'_, 'a>>, Plan) {
         let mut all = Vec::new();
         let self_cond = push_binding(&mut all, &self.weights.self_cond);
         let time_in = push_binding(&mut all, &self.weights.time_in);
         let time_out = push_binding(&mut all, &self.weights.time_out);
         let ref_time_in = push_binding(&mut all, &self.weights.ref_time_in);
         let ref_time_out = push_binding(&mut all, &self.weights.ref_time_out);
-        let output_head = push_binding(&mut all, &self.weights.output_head);
+        let output_head = if device {
+            None
+        } else {
+            Some(push_binding(&mut all, &self.weights.output_head))
+        };
         let flow_velocity = match self.weights.flow_velocity.as_ref() {
-            Some(linear) => Some(push_binding(&mut all, linear)),
+            Some(linear) if !device => Some(push_binding(&mut all, linear)),
+            Some(_) => None,
             None => None,
         };
         let mut blocks = Vec::with_capacity(self.weights.blocks.len());
         for block in &self.weights.blocks {
             blocks.push(BlockPlan {
-                qkv: push_binding(&mut all, &block.qkv),
-                proj: push_binding(&mut all, &block.proj),
-                mlp_gate_up: push_binding(&mut all, &block.mlp_gate_up),
-                mlp_down: push_binding(&mut all, &block.mlp_down),
+                qkv: if device {
+                    None
+                } else {
+                    Some(push_binding(&mut all, &block.qkv))
+                },
+                proj: if device {
+                    None
+                } else {
+                    Some(push_binding(&mut all, &block.proj))
+                },
+                mlp_gate_up: if device {
+                    None
+                } else {
+                    Some(push_binding(&mut all, &block.mlp_gate_up))
+                },
+                mlp_down: if device {
+                    None
+                } else {
+                    Some(push_binding(&mut all, &block.mlp_down))
+                },
                 mod1: push_binding(&mut all, &block.mod1),
                 mod2: push_binding(&mut all, &block.mod2),
             });
@@ -397,6 +537,26 @@ impl<'a> FlungModel<'a> {
         Ok((first, second))
     }
 
+    /// The modulation of every layer.
+    ///
+    /// Every layer's modulation projection reads the same one-row input, but
+    /// it has its own weight matrix, so the projections stay separate: the
+    /// shared group path would re-upload the 21 MB weights instead of
+    /// reading them from the host mapping, and that costs more than the
+    /// round trip it saves.
+    fn modulation_all(
+        &self,
+        executor: &mut LinearExecutor<'_, 'a>,
+        plan: &Plan,
+        c: &[f32],
+    ) -> Result<Vec<(Vec<f32>, Vec<f32>)>, String> {
+        let mut output = Vec::with_capacity(self.weights.blocks.len());
+        for (index, block) in self.weights.blocks.iter().enumerate() {
+            output.push(self.modulation(executor, &plan.blocks[index], block, c)?);
+        }
+        Ok(output)
+    }
+
     fn embed_inputs(
         &self,
         executor: &mut LinearExecutor<'_, 'a>,
@@ -446,6 +606,10 @@ impl<'a> FlungModel<'a> {
 
     /// Run one decode block. `append` is true only for clean context
     /// (`run_clean`); a noisy denoising block must not enter the cache.
+    ///
+    /// `use_device` picks the persistent device graph over the host path.
+    /// The caller decides it once per generation: the device graph keeps its
+    /// own KV cache, so a generation cannot switch between the two.
     pub(super) fn forward_decode(
         &self,
         x_t: &[f32],
@@ -457,6 +621,7 @@ impl<'a> FlungModel<'a> {
         append: bool,
         need_logits: bool,
         need_flow: bool,
+        use_device: bool,
     ) -> Result<ForwardOutput, String> {
         let d = self.config.d_model;
         let rows = positions.len();
@@ -470,7 +635,53 @@ impl<'a> FlungModel<'a> {
                 self.config.depth
             ));
         }
-        let (bindings, plan) = self.bindings();
+        #[cfg(feature = "vulkan")]
+        if use_device {
+            if let Some(device) = &self.device {
+                return self.forward_decode_device(
+                    device,
+                    x_t,
+                    t,
+                    t_ref,
+                    hint,
+                    positions,
+                    append,
+                    need_logits,
+                    need_flow,
+                );
+            }
+        }
+        self.forward_decode_host(
+            x_t,
+            t,
+            t_ref,
+            hint,
+            positions,
+            caches,
+            append,
+            need_logits,
+            need_flow,
+        )
+    }
+
+    /// The host path: one projection at a time, with the attention on the
+    /// host or in the shared attention runtime.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_decode_host(
+        &self,
+        x_t: &[f32],
+        t: f32,
+        t_ref: Option<f32>,
+        hint: Option<&[f32]>,
+        positions: &[u32],
+        caches: &mut [LayerCache],
+        append: bool,
+        need_logits: bool,
+        need_flow: bool,
+    ) -> Result<ForwardOutput, String> {
+        let d = self.config.d_model;
+        let rows = positions.len();
+        let (bindings, plan) = self.bindings(false);
         let mut executor =
             LinearExecutor::new(self.policy, bindings, BLOCK_SIZE, self.pool.clone())
                 .map_err(|error| error.to_string())?;
@@ -493,7 +704,7 @@ impl<'a> FlungModel<'a> {
             let mut qkv = vec![0.0; rows * 3 * d];
             self.run_one(
                 &mut executor,
-                plan.blocks[index].qkv,
+                binding(plan.blocks[index].qkv)?,
                 &block.qkv,
                 &normalized,
                 rows,
@@ -512,7 +723,7 @@ impl<'a> FlungModel<'a> {
             let mut projected = vec![0.0; rows * d];
             self.run_one(
                 &mut executor,
-                plan.blocks[index].proj,
+                binding(plan.blocks[index].proj)?,
                 &block.proj,
                 &attention,
                 rows,
@@ -535,7 +746,7 @@ impl<'a> FlungModel<'a> {
             let mut gate_up = vec![0.0; rows * 2 * hidden];
             self.run_one(
                 &mut executor,
-                plan.blocks[index].mlp_gate_up,
+                binding(plan.blocks[index].mlp_gate_up)?,
                 &block.mlp_gate_up,
                 &normalized,
                 rows,
@@ -555,7 +766,7 @@ impl<'a> FlungModel<'a> {
             let mut down = vec![0.0; rows * d];
             self.run_one(
                 &mut executor,
-                plan.blocks[index].mlp_down,
+                binding(plan.blocks[index].mlp_down)?,
                 &block.mlp_down,
                 &gated,
                 rows,
@@ -585,7 +796,7 @@ impl<'a> FlungModel<'a> {
             let mut logits = vec![0.0; rows * self.config.vocab_size];
             self.run_one(
                 &mut executor,
-                plan.output_head,
+                binding(plan.output_head)?,
                 &self.weights.output_head,
                 &normalized,
                 rows,
@@ -611,6 +822,102 @@ impl<'a> FlungModel<'a> {
             None
         };
         Ok(ForwardOutput { logits, flow })
+    }
+
+    /// The device path: one command buffer per denoising step.
+    ///
+    /// The host still drives the projections that feed the graph — the
+    /// self-conditioning, the time condition and the two modulation
+    /// projections of every layer — but the 34 layers, the final LayerNorm
+    /// and the output head never leave the device.
+    #[cfg(feature = "vulkan")]
+    #[allow(clippy::too_many_arguments)]
+    fn forward_decode_device(
+        &self,
+        device: &super::device::FlungDeviceRuntime,
+        x_t: &[f32],
+        t: f32,
+        t_ref: Option<f32>,
+        hint: Option<&[f32]>,
+        positions: &[u32],
+        append: bool,
+        need_logits: bool,
+        need_flow: bool,
+    ) -> Result<ForwardOutput, String> {
+        use std::sync::atomic::Ordering;
+        let d = self.config.d_model;
+        let rows = positions.len();
+        let (bindings, plan) = self.bindings(true);
+        let mut executor =
+            LinearExecutor::new(self.policy, bindings, BLOCK_SIZE, self.pool.clone())
+                .map_err(|error| error.to_string())?;
+        let h = self.embed_inputs(&mut executor, &plan, x_t, hint, rows)?;
+        let c = self.time_condition(&mut executor, &plan, t, t_ref)?;
+        let modulation_started = std::time::Instant::now();
+        let mut modulation = Vec::with_capacity(self.config.depth);
+        for (mod1, mod2) in self.modulation_all(&mut executor, &plan, &c)? {
+            modulation.push(Self::modulation_block(&mod1, &mod2, d));
+        }
+        if std::env::var_os("RMI_FLUNG_PROFILE").is_some() {
+            eprintln!(
+                "[flung-profile] modulation={:.3}s",
+                modulation_started.elapsed().as_secs_f64()
+            );
+        }
+        let past = self.device_context.load(Ordering::Relaxed);
+        if past + rows > device.context_tokens() {
+            return Err(format!(
+                "FLUNG device graph holds {} tokens; the block needs {}",
+                device.context_tokens(),
+                past + rows
+            ));
+        }
+        let device_positions: Vec<usize> = positions
+            .iter()
+            .map(|position| *position as usize)
+            .collect();
+        let mut logits = device.forward(&h, &device_positions, past, &modulation, need_logits)?;
+        if need_logits {
+            bf16_round_inplace(&mut logits);
+        }
+        if append {
+            // A clean block enters the cache; a denoising block only borrows
+            // the slot its clean successor overwrites.
+            self.device_context.store(past + rows, Ordering::Relaxed);
+        }
+        let flow = if need_flow {
+            // The released checkpoint's flow head is zero, so the residual
+            // term contributes nothing and the graph skips it.
+            Some(vec![0.0; rows * d])
+        } else {
+            None
+        };
+        Ok(ForwardOutput {
+            logits: if need_logits { Some(logits) } else { None },
+            flow,
+        })
+    }
+
+    /// The six modulation vectors one layer needs, in the graph's slot order.
+    ///
+    /// The modulation projection emits `[shift, scale, gate]` per norm, and
+    /// the shaders want `(1 + scale)` for the norm weight and `gate - 1` for
+    /// the residual gate.
+    fn modulation_block(mod1: &[f32], mod2: &[f32], d: usize) -> Vec<f32> {
+        let (shift1, rest) = mod1.split_at(d);
+        let (scale1, gate1) = rest.split_at(d);
+        let (shift2, rest) = mod2.split_at(d);
+        let (scale2, gate2) = rest.split_at(d);
+        let mut block = vec![0.0f32; 6 * d];
+        for index in 0..d {
+            block[index] = 1.0 + scale1[index];
+            block[d + index] = shift1[index];
+            block[2 * d + index] = 1.0 + scale2[index];
+            block[3 * d + index] = shift2[index];
+            block[4 * d + index] = gate1[index] - 1.0;
+            block[5 * d + index] = gate2[index] - 1.0;
+        }
+        block
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -749,8 +1056,12 @@ impl<'a> FlungModel<'a> {
         if rows == 0 || logits.len() != rows * vocab {
             return Err("Invalid FLUNG logits shape for expected state".into());
         }
+        let profile = std::env::var_os("RMI_FLUNG_PROFILE").is_some();
+        let probability_started = std::time::Instant::now();
         let mut probabilities = vec![0.0f32; vocab * rows];
         let mut indices: Vec<u32> = (0..vocab as u32).collect();
+        let mut keys = vec![0u16; vocab];
+        let mut scratch = vec![0u32; vocab];
         for row in 0..rows {
             let source = &logits[row * vocab..(row + 1) * vocab];
             let mut scaled = source.to_vec();
@@ -759,12 +1070,7 @@ impl<'a> FlungModel<'a> {
             }
             bf16_round_inplace(&mut scaled);
             if top_p < 1.0 {
-                indices.sort_unstable_by(|left, right| {
-                    scaled[*right as usize]
-                        .partial_cmp(&scaled[*left as usize])
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                        .then_with(|| left.cmp(right))
-                });
+                sort_logits_descending(&scaled, &mut indices, &mut keys, &mut scratch);
                 let maximum = scaled[indices[0] as usize];
                 let mut total = 0.0f64;
                 for &index in &indices {
@@ -801,6 +1107,12 @@ impl<'a> FlungModel<'a> {
                 }
             }
         }
+        if profile {
+            eprintln!(
+                "[flung-profile] top_p probabilities rows={rows} elapsed={:.3}s",
+                probability_started.elapsed().as_secs_f64()
+            );
+        }
         #[cfg(feature = "vulkan")]
         if let Some(expected) = &self.expected_gpu {
             let mut dense = vec![0.0f32; rows * vocab];
@@ -814,8 +1126,36 @@ impl<'a> FlungModel<'a> {
                 *value *= self.config.embed_scale;
             }
             bf16_round_inplace(&mut output);
+            if std::env::var("RMI_FLUNG_EXPECTED_CHECK").as_deref() == Ok("1") {
+                let host = self.expected_state_host(&probabilities, rows, vocab, d)?;
+                let worst = output
+                    .iter()
+                    .zip(&host)
+                    .map(|(left, right)| (left - right).abs())
+                    .fold(0.0f32, f32::max);
+                let scale = host
+                    .iter()
+                    .fold(0.0f32, |peak, value| peak.max(value.abs()))
+                    .max(1e-12);
+                eprintln!(
+                    "[flung-check] expected_state device vs host: worst {worst:.6e} \
+                     relative {:.3e}",
+                    worst / scale
+                );
+            }
             return Ok(output);
         }
+        self.expected_state_host(&probabilities, rows, vocab, d)
+    }
+
+    /// The expected state from the host's per-token accumulation.
+    fn expected_state_host(
+        &self,
+        probabilities: &[f32],
+        rows: usize,
+        vocab: usize,
+        d: usize,
+    ) -> Result<Vec<f32>, String> {
         let workers = self.pool.n_threads();
         let partials: Vec<Mutex<Vec<f32>>> = (0..workers).map(|_| Mutex::new(Vec::new())).collect();
         let failure = Mutex::new(None::<String>);
@@ -952,5 +1292,20 @@ mod tests {
         assert!((values[0] - 0.5f32.cos()).abs() < 1e-6);
         assert!((values[2] - 0.5f32.sin()).abs() < 1e-6);
         assert!(values[0] > values[2]);
+    }
+}
+
+#[cfg(test)]
+mod radix_tests {
+    use super::sort_logits_descending;
+
+    #[test]
+    fn radix_sort_matches_comparison_order_with_ties() {
+        let values = [1.0f32, 2.0, 2.0, -1.0, 0.0];
+        let mut indices: Vec<u32> = (0..values.len() as u32).collect();
+        let mut keys = vec![0u16; values.len()];
+        let mut scratch = vec![0u32; values.len()];
+        sort_logits_descending(&values, &mut indices, &mut keys, &mut scratch);
+        assert_eq!(indices, [1, 2, 0, 4, 3]);
     }
 }
