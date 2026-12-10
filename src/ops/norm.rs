@@ -47,8 +47,13 @@ pub fn layer_norm(input: &[f32], weight: &[f32], bias: &[f32], eps: f32, output:
 
     // See the function-level doc for the precision rationale. The split is
     // `cfg`-gated because `mean`'s type differs between the two paths.
+    //
+    // llama.cpp computes `float mean = sum/ne00` with `sum` already rounded
+    // to f32, so the division happens in f64 and is rounded once. Dividing
+    // two f32 values instead lands one ulp away, and the layer norm weights
+    // amplify that into the last bits of every normalized value.
     #[cfg(feature = "parity-trace")]
-    let mean: f32 = sum as f32 / n as f32;
+    let mean: f32 = (sum as f32 as f64 / n as f64) as f32;
     #[cfg(not(feature = "parity-trace"))]
     let mean: f64 = sum / n as f64;
 

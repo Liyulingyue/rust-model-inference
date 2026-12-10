@@ -1,27 +1,59 @@
 # Jina v5 Omni Small Retrieval audio 对照
 
-固定 llama.cpp `b96806d96061049a5b574269b049bf6241d63d46`，在独立副本中应用本目录的 `mtmd-audio-projection.patch` 和现有的 `../qwen35/qwen35-scalar-softmax.patch`。参考仓库保持原样。构建时关闭 Accelerate，运行时关闭 Flash Attention；这是逐位对照所用的 CPU 路径。
+固定 llama.cpp `b96806d96061049a5b574269b049bf6241d63d46`，在独立副本中应用本目录的三个
+patch。参考仓库保持原样。
+
+- `mtmd-audio-projection.patch` — 把每个音频 chunk 的投影写进一个文件（追加模式）。
+- `mtmd-audio-mel-dump.patch` — 把 mel 前端的中间量（原始 log-mel、归一化后的 mel、
+  hann 窗、滤波器组、输入 PCM）写成二进制。
+- `mtmd-graph-dump.patch` — 把音频图里命名过的张量（`after_conv1d` / `Qcur` /
+  `kqv_out` / `attn_out` / `layer_out` / `projected` …）写成二进制。
+
+后两个 patch 是**诊断用**的插桩：位级对拍必须能 dump 中间量，否则只能猜分歧在哪。
+dump 格式统一为 `int64 rows, int64 cols, 然后 rows*cols 个 float32`（图 dump 多一个
+`int32 ggml_type` 头）。
+
+## 结果（2026-12-10，Intel Core Ultra 5 125H / Linux x86-64）
+
+**逐位相同**：仓库与 llama.cpp 的 **750 × 1024 = 768,000 个投影 F32 原始位全部相同**
+（`jina_audio_projection_matches_llama_cpp_bits` 通过）。逐段也全同：
+
+| 段 | 量 | 逐位相同 |
+|---|---|---|
+| 归一化后的 mel | 128 × 3000 | 384,000 / 384,000 |
+| `after_conv1d` | 1500 × 1280 | 1,920,000 / 1,920,000 |
+| 每层 `layer_inp_normed`（32 层） | 1500 × 1280 | 每层 1,920,000 / 1,920,000 |
+| 每层 `Qcur` / `Kcur` / `Vcur` / `kqv_out`（32 层） | 1500 × 1280 | 每层全同 |
+| `projected` | 750 × 1024 | 768,000 / 768,000 |
+
+## 构建配方
 
 ```sh
+git clone --shared --no-checkout "$RMI_REPO/references/llama.cpp" "$LLAMA_DIR"
+git -C "$LLAMA_DIR" checkout --detach b96806d96061049a5b574269b049bf6241d63d46
 git -C "$LLAMA_DIR" apply "$RMI_REPO/tools/oracle/jina_audio/mtmd-audio-projection.patch"
+git -C "$LLAMA_DIR" apply "$RMI_REPO/tools/oracle/jina_audio/mtmd-audio-mel-dump.patch"
+git -C "$LLAMA_DIR" apply "$RMI_REPO/tools/oracle/jina_audio/mtmd-graph-dump.patch"
 git -C "$LLAMA_DIR" apply "$RMI_REPO/tools/oracle/qwen35/qwen35-scalar-softmax.patch"
-cmake -S "$LLAMA_DIR" -B "$LLAMA_DIR/build-rmi-jina-audio" -DGGML_ACCELERATE=OFF -DGGML_METAL=OFF -DCMAKE_CXX_FLAGS=-DRMI_QWEN35_SCALAR_SOFTMAX
+cmake -S "$LLAMA_DIR" -B "$LLAMA_DIR/build-rmi-jina-audio" -DCMAKE_BUILD_TYPE=Release \
+      -DGGML_ACCELERATE=OFF -DGGML_METAL=OFF \
+      -DCMAKE_CXX_FLAGS=-DRMI_QWEN35_SCALAR_SOFTMAX
 cmake --build "$LLAMA_DIR/build-rmi-jina-audio" --target llama-mtmd-cli -j 8
 ```
 
-The projection patch is anchored on `GGML_ASSERT(embd != nullptr);` inside the
-chunk loop, and it **appends**: a 30 s chunk lands after the previous one
-instead of truncating it, so a long audio writes every chunk into one file in
-order. The test derives the chunk count from the sidecar length
-(`chunks * 750 * 1024`), so a multi-chunk audio compares chunk by chunk.
+**别关 `GGML_NATIVE`**（默认就是开的）。llama.cpp 的归约顺序随 ISA 变（AVX2 / SSE2 /
+NEON 各一套），仓库侧的 `dot_f32_ggml` / `dot_f16_f16_bytes_ggml` /
+`sum_sq_centered_f32_ggml` 对齐的是**本机运行时派发的那一套** ⇒ oracle 必须用同一套
+ISA。这与 BERT 家族那个**标量** oracle 的要求正好相反（那边要 `-U__SSE2__` 关掉全部
+ISA，见 [`../jina_bert_v2/README.md`](../jina_bert_v2/README.md)）。
 
-> The recorded bit-level result below is the **macOS ARM64** one. On
-> x86-64 (2026-12-09) the same recipe runs, but the two sides differ
-> everywhere — the mel does not match. See
-> [TODO-016](../../docs/develop/TODO.md#todo-016-jina-v5-omni-audio-encoder--oracle-配方原来是坏的逐位结论复现不出来)
-> for the localization and the next bisect step.
+`-DRMI_QWEN35_SCALAR_SOFTMAX` 让 ggml 的 softmax 走标量 `expf` 路径：仓库侧的
+`softmax_inplace` 用的就是精确 `expf`，而 ggml 的向量路径是 `ggml_v_expf` 近似。
 
-`LLAMA_DIR` 是固定 commit 的独立 llama.cpp 副本，`RMI_REPO` 是此仓库路径。测试输入是 16 kHz、单声道、PCM16 的 0.2 秒 440 Hz WAV，可用标准库生成：
+## 复现
+
+`LLAMA_DIR` 是固定 commit 的独立 llama.cpp 副本，`RMI_REPO` 是此仓库路径。测试输入是
+16 kHz、单声道、PCM16 的 0.2 秒 440 Hz WAV，可用标准库生成：
 
 ```sh
 python3 - <<'PY'
@@ -41,14 +73,42 @@ RMI_JINA_AUDIO_EMBD=/tmp/rmi-jina-audio-oracle.f32 "$LLAMA_DIR/build-rmi-jina-au
   -m "$JINA_MODEL" --mmproj "$JINA_AUDIO_MMPROJ" --audio /tmp/rmi-jina-440hz.wav \
   -p 'Represent this audio for retrieval.' -t 1 -ngl 0 -fa off -n 1
 
+# 诊断用：把 mel 前端与音频图的中间量 dump 出来
+RMI_JINA_AUDIO_MEL_DIR=/tmp/rmi-jina-audio-dump "$LLAMA_DIR/build-rmi-jina-audio/bin/llama-mtmd-cli" \
+  -m "$JINA_MODEL" --mmproj "$JINA_AUDIO_MMPROJ" --audio /tmp/rmi-jina-440hz.wav \
+  -p 'Represent this audio for retrieval.' -t 1 -ngl 0 -fa off -n 1
+
 RMI_JINA_AUDIO_MMPROJ="$JINA_AUDIO_MMPROJ" \
 RMI_JINA_AUDIO_WAV=/tmp/rmi-jina-440hz.wav \
 RMI_JINA_AUDIO_ORACLE_PROJECTED=/tmp/rmi-jina-audio-oracle.f32 \
   cargo test --release --lib jina_audio_projection_matches_llama_cpp_bits -- --ignored
-
-cargo run --release -- --model "$JINA_MODEL" --embedding \
-  --mmproj "$JINA_AUDIO_MMPROJ" --audio /tmp/rmi-jina-440hz.wav \
-  --prompt 'Represent this audio for retrieval.' --threads 1 --embedding-output summary
 ```
 
-对照覆盖全部 `750 × 1024` 个投影 F32 原始位（单个 30 s Whisper chunk）。长音频按 30 s 切块，per-chunk 投影是 byte-equal 对照 llama.cpp 的 `feat-v5-omni` fork mtmd split；LLM cross-attend 跨块由 llama.cpp 后续处理，本仓库的 `encode_audio` 只负责 audio encoder 自身。整体 byte 对齐应延伸到跨块拼接的 LLM 段，本目录目前只标定 audio encoder 的逐块输出。上述逐位结果限定为 macOS ARM CPU、单线程、标量 softmax、关闭 Flash Attention 的 Oracle 配置。
+对照覆盖全部 `750 × 1024` 个投影 F32 原始位（单个 30 s Whisper chunk）。长音频按 30 s
+切块，per-chunk 投影是 byte-equal 对照 llama.cpp 的 `feat-v5-omni` fork mtmd split；
+LLM cross-attend 跨块由 llama.cpp 后续处理，本仓库的 `encode_audio` 只负责 audio
+encoder 自身。整体 byte 对齐应延伸到跨块拼接的 LLM 段，本目录目前只标定 audio
+encoder 的逐块输出。
+
+## 这一轮修掉的东西
+
+**仓库侧的 Jina 音频塔此前与 llama.cpp 不是同一份计算**（不是末位差，是尾块整段错）：
+
+1. **mel 取帧用错了预处理器**。仓库用的是 Qwen3-Omni（`qwen3a`）那套：两端各反射
+   `n_fft/2`、帧数 = `N/160+1`、**每个 30 s 块各自归一化**、尾块用「复制最后一帧」
+   补满。llama.cpp 对 `qwen2.5o` 投影走的是 **Whisper 预处理器**：起点反射
+   `n_fft/2`、尾部补 **30 s 静音**、帧数 = `(N+480000)/160+1`、**整段录音一起归一化**、
+   按 3000 帧切块。⇒ 0.2 s 音频的尾 2979 帧在仓库侧是「最后一帧的复制」，在
+   llama.cpp 侧是静音衰减 ⇒ 相关系数只有 0.46。
+2. **层归一化的均值除法少了一次舍入**：llama.cpp 是「f32 化后的和在 f64 里除以 n」，
+   仓库是「两个 f32 相除」。
+3. **层归一化的方差归约顺序不同**：llama.cpp 的 `ggml_vec_cvar_f32` 在 f32 里做树形
+   归约，仓库把每个平方直接 promote 到 f64 累加。
+4. **F16 投影的点积累加顺序不同**：llama.cpp 用 `ggml_vec_dot_f16`（激活先舍入到
+   F16），仓库用的是自己的 AVX2 打包内核。
+5. **mel 前端的表格与 FFT**：hann 窗、Slaney 滤波器组的表达式顺序、FFT 的 FMA、
+   滤波器求和的分组方式、floor 的 f32 widen——逐条对齐后 mel 的
+   **386,688 个 F32 原始位全部相同**。
+
+细节与推导见 [`docs/develop/COMPLETED_NOTES.md`](../../docs/develop/COMPLETED_NOTES.md)
+§1.10 与 §2.6。

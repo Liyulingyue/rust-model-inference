@@ -1,6 +1,6 @@
 //! Stateless audio transformer operations shared by audio encoders.
 use crate::core::tensor::{load_f32_tensor, TensorSource};
-use crate::ops::{dot_f32, gelu_erf, sum_f32, sum_sq_centered_f32};
+use crate::ops::{dot_f32_ggml, gelu_erf, sum_f32, sum_sq_centered_f32_ggml};
 
 #[cfg(test)]
 mod tests {
@@ -106,11 +106,23 @@ pub(crate) fn layer_norm(
         return Err("Invalid layer norm tensors".into());
     }
 
+    // llama.cpp's `ggml_compute_forward_norm_f32` sums the row into an f64
+    // accumulator, rounds that sum to f32 and only then divides by the row
+    // length, so the mean is one rounding away from `(f64 sum) / n`. The
+    // layer norm weights multiply that difference by a factor of ten or
+    // more, which is what makes the audio tower line up bit for bit.
     let n = input.len();
-    let sum = sum_f32(input);
-    let mean = (sum / n as f64) as f32;
-    let variance = (sum_sq_centered_f32(input, mean) / n as f64) as f32;
-    let inverse_std = 1.0 / (variance + epsilon).sqrt();
+    let mut sum = 0.0f64;
+    for value in input {
+        sum += f64::from(*value);
+    }
+    let sum = sum as f32;
+    let mean = (sum as f64 / n as f64) as f32;
+    let variance = (sum_sq_centered_f32_ggml(input, mean) / n as f64) as f32;
+    // llama.cpp keeps the inverse standard deviation in f32 and runs the
+    // whole affine step in f32. Doing it in f64 keeps every intermediate
+    // value exact and lands one rounding away from the reference.
+    let inverse_std = 1.0f32 / (variance + epsilon).sqrt();
     if !inverse_std.is_finite() {
         return Err("Non-finite layer norm statistics".into());
     }
@@ -235,7 +247,7 @@ pub(crate) fn full_attention_into(
             let query_head = &query[query_start..query_start + head_dim];
             for key_token in 0..tokens {
                 let key_start = key_token * width + head * head_dim;
-                let dot = dot_f32(query_head, &key[key_start..key_start + head_dim], head_dim);
+                let dot = dot_f32_ggml(query_head, &key[key_start..key_start + head_dim], head_dim);
                 let score = dot * scale;
                 if !score.is_finite() {
                     return Err("Non-finite attention score".into());
@@ -247,7 +259,7 @@ pub(crate) fn full_attention_into(
             let output_row = &mut output[output_start..output_start + head_dim];
             for dimension in 0..head_dim {
                 let column = &value_columns[dimension * tokens..(dimension + 1) * tokens];
-                output_row[dimension] = dot_f32(column, scores, tokens);
+                output_row[dimension] = dot_f32_ggml(column, scores, tokens);
             }
         }
     }

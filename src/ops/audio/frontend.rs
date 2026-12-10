@@ -246,13 +246,20 @@ pub(crate) fn reflect_pad(samples: &[f32]) -> Result<Vec<f32>, AsrAudioError> {
     Ok(padded)
 }
 
-fn slaney_mel_hz(mel: f64) -> f64 {
-    let min_log_hz = 1_000.0;
-    let min_log_mel = min_log_hz / (200.0 / 3.0);
-    if mel >= min_log_mel {
-        min_log_hz * ((mel - min_log_mel) * (6.4f64.ln() / 27.0)).exp()
+// Slaney mel scale, spelled the way llama.cpp spells it in
+// `mtmd_audio_cache::fill_mel_filterbank_matrix`. Every constant and every
+// operation order matters: the filterbank feeds the log-mel, and the
+// jina audio oracle compares raw F32 bits, so `m / lin_slope` and
+// `m * (200 / 3)` are not interchangeable.
+const SLANEY_MIN_LOG_HZ: f64 = 1_000.0;
+const SLANEY_LIN_SLOPE: f64 = 3.0 / 200.0;
+
+fn slaney_mel_hz(mel: f64, log_step: f64) -> f64 {
+    let min_log_mel = SLANEY_MIN_LOG_HZ * SLANEY_LIN_SLOPE;
+    if mel < min_log_mel {
+        mel / SLANEY_LIN_SLOPE
     } else {
-        mel * (200.0 / 3.0)
+        SLANEY_MIN_LOG_HZ * ((mel - min_log_mel) * log_step).exp()
     }
 }
 
@@ -266,9 +273,15 @@ pub(crate) fn mel_filters() -> Result<&'static [f32], AsrAudioError> {
         .checked_mul(fft_bins)
         .ok_or_else(|| AsrAudioError::Invalid("Mel filter size overflow".into()))?;
     let mut filters = zeroed_f32(filter_len)?;
-    let max_mel = 15.0 + (8.0f64).ln() / (6.4f64.ln() / 27.0);
+    // llama.cpp builds the mel grid as
+    //   mel_pts[i] = m_lo + (m_hi - m_lo) * (i / (n_mel + 1))
+    // and converts each point back to Hz. `m_lo` is 0 (fmin = 0 Hz) and
+    // `m_hi` is the Slaney mel of fmax = sample_rate / 2.
+    let log_step = 6.4f64.ln() / 27.0;
+    let min_log_mel = SLANEY_MIN_LOG_HZ * SLANEY_LIN_SLOPE;
+    let max_mel = min_log_mel + (SAMPLE_RATE as f64 / 2.0 / SLANEY_MIN_LOG_HZ).ln() / log_step;
     let mel_hz: Vec<f64> = (0..MEL_BINS + 2)
-        .map(|i| slaney_mel_hz(max_mel * i as f64 / (MEL_BINS + 1) as f64))
+        .map(|i| slaney_mel_hz(max_mel * (i as f64 / (MEL_BINS + 1) as f64), log_step))
         .collect();
     for mel in 0..MEL_BINS {
         let lower_width = mel_hz[mel + 1] - mel_hz[mel];
@@ -370,7 +383,9 @@ impl RealFft {
         for (bin, value) in output.iter_mut().enumerate() {
             let real = self.output[bin * 2];
             let imaginary = self.output[bin * 2 + 1];
-            *value = real.mul_add(real, imaginary * imaginary);
+            // No fused multiply-add, so the power spectrum matches
+            // llama.cpp bit for bit.
+            *value = real * real + imaginary * imaginary;
         }
     }
 
@@ -467,8 +482,11 @@ fn fft_real(
             for index in 0..n {
                 let table = (k * index * step) % root_size;
                 let value = input[input_offset + index];
-                real = value.mul_add(cos[table], real);
-                imaginary = (-value).mul_add(sin[table], imaginary);
+                // No fused multiply-add: llama.cpp's DFT keeps the separate
+                // multiply and add, and the jina audio oracle compares raw
+                // F32 bits.
+                real += value * cos[table];
+                imaginary += (-value) * sin[table];
             }
             output[output_offset + k * 2] = real;
             output[output_offset + k * 2 + 1] = imaginary;
@@ -491,19 +509,20 @@ fn fft_real(
     let step = root_size / n;
     for k in 0..half {
         let real = cos[k * step];
-        let sine = sin[k * step];
+        // llama.cpp keeps `sign * sin_vals[idx]` with sign = -1 for the
+        // forward transform and multiplies with that signed value.
+        let imaginary = -sin[k * step];
         let odd_real = output[odd + k * 2];
         let odd_imaginary = output[odd + k * 2 + 1];
         let even_real = output[even + k * 2];
         let even_imaginary = output[even + k * 2 + 1];
-        output[output_offset + k * 2] =
-            sine.mul_add(odd_imaginary, real.mul_add(odd_real, even_real));
+        output[output_offset + k * 2] = even_real + real * odd_real - imaginary * odd_imaginary;
         output[output_offset + k * 2 + 1] =
-            (-sine).mul_add(odd_real, real.mul_add(odd_imaginary, even_imaginary));
+            even_imaginary + real * odd_imaginary + imaginary * odd_real;
         output[output_offset + (k + half) * 2] =
-            (-sine).mul_add(odd_imaginary, (-real).mul_add(odd_real, even_real));
+            even_real - real * odd_real + imaginary * odd_imaginary;
         output[output_offset + (k + half) * 2 + 1] =
-            sine.mul_add(odd_real, (-real).mul_add(odd_imaginary, even_imaginary));
+            even_imaginary - real * odd_imaginary - imaginary * odd_real;
     }
 }
 
@@ -527,7 +546,69 @@ mod trimmed_mel_tests {
 }
 
 pub(crate) fn compute_log_mel(samples: &[f32]) -> Result<LogMel, AsrAudioError> {
-    compute_log_mel_impl(samples, 5.960464477539063e-8, false)
+    // llama.cpp stores the mel floor as an f32 and widens it to f64 only
+    // when it clamps the filter sum, so the f32 value is the one that
+    // reaches log10.
+    compute_log_mel_impl(samples, f64::from(5.960464477539063e-08f32), false)
+}
+
+/// llama.cpp's Whisper front end (`mtmd_audio_preprocessor_whisper`), used
+/// by the Qwen2.5-Omni and Jina v5 Omni audio towers.
+///
+/// It differs from the Qwen3-Omni front end in three ways, and all three
+/// change the numbers, not just the last bit:
+///
+/// - the audio is reflected by `n_fft / 2` samples at the start and padded
+///   with 30 s of silence at the end, instead of being reflected at both
+///   ends;
+/// - every frame of the padded buffer becomes a mel frame, so a short clip
+///   still produces 30 s worth of frames;
+/// - the normalization uses the maximum over the whole recording, not over
+///   one 30 s chunk.
+pub(crate) fn compute_log_mel_whisper(samples: &[f32]) -> Result<LogMel, AsrAudioError> {
+    if samples.is_empty() || samples.iter().any(|sample| !sample.is_finite()) {
+        return Err(AsrAudioError::Invalid(
+            "audio samples must be non-empty and finite".into(),
+        ));
+    }
+    let padded = whisper_pad(samples)?;
+    let frames = padded
+        .len()
+        .checked_sub(FFT_SIZE)
+        .and_then(|length| length.checked_div(HOP))
+        .and_then(|frames| frames.checked_add(1))
+        .ok_or_else(|| AsrAudioError::Invalid("STFT frame count overflow".into()))?;
+    compute_log_mel_from_padded(&padded, frames, f64::from(5.960464477539063e-08f32))
+}
+
+/// Build the sample buffer llama.cpp's Whisper front end analyses.
+///
+/// The layout is `reflect(n_fft/2) ++ audio ++ silence(30 s + n_fft/2)`, and
+/// the reflection copies `samples[1 ..= n_fft/2]` backwards, exactly like
+/// `std::reverse_copy(samples + 1, samples + 1 + n_fft / 2, ...)`.
+fn whisper_pad(samples: &[f32]) -> Result<Vec<f32>, AsrAudioError> {
+    // llama.cpp pads audio shorter than one FFT window to `n_fft / 2 + 1`
+    // samples so the reflection below always has something to read.
+    let min_samples = FFT_SIZE / 2 + 1;
+    let mut short = Vec::new();
+    let source = if samples.len() < min_samples {
+        short = zeroed_f32(min_samples)?;
+        short[..samples.len()].copy_from_slice(samples);
+        &short[..]
+    } else {
+        samples
+    };
+    let tail = 30 * SAMPLE_RATE + FFT_SIZE;
+    let padded_len = source
+        .len()
+        .checked_add(tail)
+        .ok_or_else(|| AsrAudioError::Invalid("padded audio size overflow".into()))?;
+    let mut padded = zeroed_f32(padded_len)?;
+    for i in 0..FFT_SIZE / 2 {
+        padded[i] = source[FFT_SIZE / 2 - i];
+    }
+    padded[FFT_SIZE / 2..FFT_SIZE / 2 + source.len()].copy_from_slice(source);
+    Ok(padded)
 }
 
 fn compute_log_mel_impl(
@@ -555,6 +636,14 @@ fn compute_log_mel_impl(
     let frames = stft_frames
         .min(sample_frames)
         .saturating_sub(usize::from(drop_last));
+    compute_log_mel_from_padded(&padded, frames, floor)
+}
+
+fn compute_log_mel_from_padded(
+    padded: &[f32],
+    frames: usize,
+    floor: f64,
+) -> Result<LogMel, AsrAudioError> {
     let raw_len = MEL_BINS
         .checked_mul(frames)
         .ok_or_else(|| AsrAudioError::Invalid("log-Mel size overflow".into()))?;
@@ -588,11 +677,14 @@ fn compute_log_mel_impl(
             let mut power_sum = 0.0f64;
             let mut bin = 0;
             while bin + 3 < fft_bins {
-                let sum = power[bin + 1] * filter[bin + 1];
-                let sum = power[bin].mul_add(filter[bin], sum);
-                let sum = power[bin + 2].mul_add(filter[bin + 2], sum);
-                let sum = power[bin + 3].mul_add(filter[bin + 3], sum);
-                power_sum += f64::from(sum);
+                // llama.cpp sums four products in f32 and then adds that
+                // group to a f64 accumulator. The order is part of the
+                // contract: the jina audio oracle compares raw F32 bits.
+                let group = power[bin] * filter[bin]
+                    + power[bin + 1] * filter[bin + 1]
+                    + power[bin + 2] * filter[bin + 2]
+                    + power[bin + 3] * filter[bin + 3];
+                power_sum += f64::from(group);
                 bin += 4;
             }
             while bin < fft_bins {
@@ -629,6 +721,18 @@ fn compute_log_mel_impl(
 
     #[cfg(feature = "parity-trace")]
     {
+        crate::parity_trace::report(crate::parity_trace::checkpoint(
+            "audio.hann_window",
+            None,
+            &[FFT_SIZE],
+            &hann,
+        ));
+        crate::parity_trace::report(crate::parity_trace::checkpoint(
+            "audio.mel_filters",
+            None,
+            &[MEL_BINS, fft_bins],
+            filters,
+        ));
         crate::parity_trace::report(crate::parity_trace::checkpoint(
             "audio.raw_log_mel",
             None,
@@ -784,6 +888,9 @@ mod tests {
         let input: Vec<f32> = (0..SIZE).map(|i| (i as f32 * 0.03125).sin()).collect();
         let mut fft = RealFft::new(SIZE).unwrap();
         fft.transform(&input);
-        assert_eq!(fft.output[6].to_bits(), 0x40fb_1deb);
+        // llama.cpp's `mtmd_audio_cache` FFT keeps the multiply and the add
+        // separate, so the butterfly has to drop the fused form. The value
+        // below is the one the pinned oracle produces.
+        assert_eq!(fft.output[6].to_bits(), 0x40fb_1dec);
     }
 }

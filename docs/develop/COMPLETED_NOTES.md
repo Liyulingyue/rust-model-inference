@@ -166,6 +166,32 @@ oracle 对拍要用的那两条）。
 （与 `f32::from_le_bytes` **逐位同值**，只是少四次边界检查与四次字节取指）。
 **BE 上语义不变**（`u32::from_le_bytes` 在 BE 上做字节交换）。
 
+### 1.10 llama.cpp 的音频塔要逐位一致，得逐个算子对齐**舍入路径**
+
+Jina v5 Omni 的音频塔（`qwen2.5o` 投影，32 层 transformer）在 2026-12-10 做到了
+与 llama.cpp `b96806d` **逐位相同**（750 × 1024 = 768,000 个投影 F32 原始位全同）。
+**过程中每一个「看起来无所谓」的舍入选择都会放大成 1e-3 的相对误差**，因为 32 层
+会把 1 ULP 的层归一化差放大两个数量级。逐个算子的账：
+
+| 算子 | 必须与 llama.cpp 一致的细节 | 差 1 ULP 的后果 |
+|---|---|---|
+| mel 前端（hann / 滤波器组） | `0.5*(1-cosf(2πi/400))` 的 f32 乘法、`m/lin_slope` 而不是 `m*(200/3)`、`mel_pts[i] = m_hi*(i/(n+1))` 的括号位置 | 滤波器权重差 1 ULP ⇒ 整条 mel 差 1e-7 |
+| mel FFT | **不许用 FMA**（`mul_add` → 分离的乘加）、蝶形的加法顺序、`sin/cos` 表用同一个 `sinf/cosf` | FFT 差 1 ULP ⇒ mel 差 1e-7 |
+| mel 滤波器求和 | 4 个乘积先在 f32 里相加，再加到 f64 累加器；floor 是 **f32** 再 widen 到 f64 | 静音帧的 `-7.2247` 对不上 |
+| mel 取帧 | **Whisper 预处理器**：起点反射 `n_fft/2`，尾部补 **30 s 静音**，帧数 = `(N+480000)/160+1`，归一化用**整段**的最大值，按 3000 帧切块 | 尾块整段错（不是末位差） |
+| 层归一化 | 均值 = **f32 化后的和**再在 f64 里除以 n；方差走 `ggml_vec_cvar_f32` 的 **f32 树形**归约 | 层归一化差 5e-7 ⇒ 32 层后投影差 1e-3 |
+| F16 投影 | 激活先舍入到 F16，乘积按 `ggml_vec_dot_f16` 的顺序累加 | Q/K/V 差 1.8e-6 ⇒ 注意力差 1.3e-4 |
+| 注意力点积 | `ggml_vec_dot_f32` 的四累加器 AVX2 顺序 | 同上 |
+
+**结论**：位级一致**不是**「把公式抄对」就够了，而是**把每一步的中间精度抄对**。
+仓库里已有的 `dot_f32_ggml` / `dot_f16_f16_bytes_ggml` 是这件事的现成入口，
+新增的 `sum_sq_centered_f32_ggml`（`ggml_vec_cvar_f32` 的 f32 树形归约）是同一族。
+
+> **ISA 依赖**：llama.cpp 的归约顺序随编译目标变（AVX2 / SSE2 / NEON 各一套），
+> 所以 oracle 必须与仓库的**运行时派发**用同一套 ISA——x86-64 上就是**别关
+> `GGML_NATIVE`**。这与 BERT 家族那个**标量** oracle 的要求正好相反
+> （见 [`tools/oracle/jina_bert_v2/README.md`](../../tools/oracle/jina_bert_v2/README.md)）。
+
 ---
 
 ## 2. 对拍方法论
@@ -259,6 +285,28 @@ bytes）**不成立**：2026-11-05 在 aarch64 主机上复验，CPU 侧 greedy 
 
 证据在 `tools/oracle/pr169/verification.json` 的
 `occamy_reverification_2026_11_05.cpu_vs_device` 与 README 的同名小节。
+
+### 2.6 位级对拍的第一步是「让 oracle 能 dump 中间量」
+
+Jina 音频塔那次的教训：**没有中间量 dump，就只能猜**。旧 TODO 记的「dump 不可信」
+（`ggml_set_input` 之后 buffer 被 allocator 复用，读到脏数据）其实**只对图里的张量
+成立**——**mel 是 host 内存**（`mtmd_audio_mel::data` 是 `std::vector<float>`），
+在预处理器内部 dump 是零难度的。
+
+于是拆成两把刀：
+
+| 刀 | 位置 | 拿到什么 |
+|---|---|---|
+| `mtmd-audio-mel-dump.patch` | `log_mel_spectrogram` 内（归一化前/后各一次）+ 预处理器入口 | mel 的**原始位**、hann 窗、滤波器组、输入 PCM |
+| `mtmd-graph-dump.patch` | `clip_graph::cb()` 里 `ggml_set_output` + 图算完后逐节点 dump | `after_conv1d` / `Qcur` / `kqv_out` / `attn_out` / `layer_out` / `projected` 等命名张量 |
+
+**逐层定位比端到端对照值钱得多**：端到端只给你「768,000 个值里 767,964 个不同」，
+逐层给你「层 0 的层归一化输入逐位相同、层 0 的 Q 投影差 1.8e-6、层 0 的注意力输出
+差 1.3e-4」⇒ 分歧点一眼可见。
+
+**为什么两个 dump 都要**：mel dump 定位**前端**（取帧、归一化、滤波器），图 dump 定位
+**塔内**（卷积、层归一化、注意力、投影）。只有图 dump 时，mel 只能靠「投影差多少」
+反推；只有 mel dump 时，塔内的差异没法归因。
 
 ---
 

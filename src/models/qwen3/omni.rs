@@ -5,12 +5,12 @@ use crate::models::qwen3::asr::mel_encoder::{
     add_residual, load_f32_tensor, static_tensor, AudioLinear,
 };
 use crate::ops::audio::frontend::log_mel_windows;
-use crate::ops::audio::frontend::{compute_log_mel, HOP};
+use crate::ops::audio::frontend::{compute_log_mel, compute_log_mel_whisper, LogMel, HOP};
 use crate::ops::audio::transformer::{
     apply_gelu_erf, checked_product, full_attention_into, layer_norm_rows, reserved_f32,
     resize_f32, LayerNormWeights,
 };
-use crate::ops::dot_f16_f16_bytes;
+use crate::ops::dot_f16_f16_bytes_ggml;
 use std::sync::Arc;
 
 const MEL_CHUNK: usize = 200;
@@ -145,8 +145,8 @@ impl Qwen25OmniAudioModel {
     /// `use_whisper_fixed = false` (default) uses the original
     /// MEL_CHUNK=200 chunked path that supports arbitrary-length
     /// audio. `use_whisper_fixed = true` uses the 30 s Whisper
-    /// fixed-layout path used by Jina Embeddings v5 Omni (output is
-    /// always 750 rows regardless of input length; max input 30 s).
+    /// fixed-layout path used by Jina Embeddings v5 Omni (750 rows per
+    /// 30 s chunk).
     pub fn encode(&self, samples: &[f32], use_whisper_fixed: bool) -> Result<Vec<f32>, String> {
         if use_whisper_fixed {
             self.encode_whisper_fixed(samples)
@@ -264,6 +264,7 @@ impl Qwen25OmniAudioModel {
                 layout.post_conv_tokens,
                 &mut q,
                 false,
+                false,
                 &self.pool,
             )?;
             layer.k.project_f16_with_pool(
@@ -271,12 +272,14 @@ impl Qwen25OmniAudioModel {
                 layout.post_conv_tokens,
                 &mut k,
                 false,
+                false,
                 &self.pool,
             )?;
             layer.v.project_f16_with_pool(
                 &normed,
                 layout.post_conv_tokens,
                 &mut v,
+                false,
                 false,
                 &self.pool,
             )?;
@@ -297,6 +300,7 @@ impl Qwen25OmniAudioModel {
                 layout.post_conv_tokens,
                 &mut update,
                 false,
+                false,
                 &self.pool,
             )?;
             add_residual(&mut hidden, &update)?;
@@ -312,6 +316,7 @@ impl Qwen25OmniAudioModel {
                 layout.post_conv_tokens,
                 &mut ffn_up,
                 false,
+                false,
                 &self.pool,
             )?;
             apply_gelu_erf(&mut ffn_up)?;
@@ -319,6 +324,7 @@ impl Qwen25OmniAudioModel {
                 &ffn_up,
                 layout.post_conv_tokens,
                 &mut ffn_down,
+                false,
                 false,
                 &self.pool,
             )?;
@@ -350,6 +356,7 @@ impl Qwen25OmniAudioModel {
             layout.output_rows,
             &mut projected,
             false,
+            false,
             &self.pool,
         )?;
         if projected.iter().any(|value| !value.is_finite()) {
@@ -365,24 +372,40 @@ impl Qwen25OmniAudioModel {
         Ok(projected)
     }
 
-    /// Jina Omni path: 30 s Whisper fixed layout. Pads input to
-    /// 3000 mel frames via last-frame replication, runs Conv1d +
-    /// transformer in a single 1500-token shot (no block-attention
-    /// chunking), and emits a fixed 750-row output.
+    /// Jina Omni path: 30 s Whisper fixed layout. The recording is
+    /// analysed as a whole, then cut into 3000 mel frame chunks. Each
+    /// chunk runs Conv1d + transformer in a single 1500-token shot (no
+    /// block-attention chunking) and emits a fixed 750-row output.
     fn encode_whisper_fixed(&self, samples: &[f32]) -> Result<Vec<f32>, String> {
-        let (layout, input) = prepare_whisper_mel(samples, self.config.mel_bins)?;
+        let mel = compute_log_mel_whisper(samples)
+            .map_err(|error| format!("Audio Mel error: {error:?}"))?;
+        let mut all_projected = Vec::new();
+        let mut offset = 0usize;
+        while offset + WHISPER_CHUNK <= mel.frames {
+            let input = whisper_chunk_input(&mel, offset, self.config.mel_bins)?;
+            let projected = self.encode_whisper_chunk(&input)?;
+            all_projected.extend_from_slice(&projected);
+            offset += WHISPER_CHUNK;
+        }
+        Ok(all_projected)
+    }
+
+    /// Run the audio tower on one 30 s Whisper chunk. `input` is the
+    /// frame-major `[WHISPER_CHUNK][mel_bins]` Mel the Conv1d stack reads.
+    fn encode_whisper_chunk(&self, input: &[f32]) -> Result<Vec<f32>, String> {
+        let layout = AudioLayout::for_whisper_fixed();
 
         #[cfg(feature = "parity-trace")]
         crate::parity_trace::report(crate::parity_trace::checkpoint(
             "omni.audio.mel",
             None,
             &[layout.padded_mel_frames, self.config.mel_bins],
-            &input,
+            input,
         ));
 
         let mut conv1 = Vec::new();
         conv1d_same_f16(
-            &input,
+            input,
             layout.padded_mel_frames,
             self.conv1.input,
             self.conv1.output,
@@ -404,6 +427,14 @@ impl Qwen25OmniAudioModel {
             &mut hidden,
         )?;
         apply_gelu_erf(&mut hidden)?;
+
+        #[cfg(feature = "parity-trace")]
+        crate::parity_trace::report(crate::parity_trace::checkpoint(
+            "omni.audio.after_conv1d",
+            None,
+            &[layout.post_conv_tokens, self.config.hidden],
+            &hidden,
+        ));
 
         let max_position = self.positions.len() / self.config.hidden;
         for token in 0..layout.post_conv_tokens {
@@ -456,6 +487,7 @@ impl Qwen25OmniAudioModel {
                 layout.post_conv_tokens,
                 &mut q,
                 true,
+                true,
                 &self.pool,
             )?;
             layer.k.project_f16_with_pool(
@@ -463,12 +495,14 @@ impl Qwen25OmniAudioModel {
                 layout.post_conv_tokens,
                 &mut k,
                 true,
+                true,
                 &self.pool,
             )?;
             layer.v.project_f16_with_pool(
                 &normed,
                 layout.post_conv_tokens,
                 &mut v,
+                true,
                 true,
                 &self.pool,
             )?;
@@ -487,6 +521,7 @@ impl Qwen25OmniAudioModel {
                 layout.post_conv_tokens,
                 &mut update,
                 true,
+                true,
                 &self.pool,
             )?;
             add_residual(&mut hidden, &update)?;
@@ -502,6 +537,7 @@ impl Qwen25OmniAudioModel {
                 layout.post_conv_tokens,
                 &mut ffn_up,
                 true,
+                true,
                 &self.pool,
             )?;
             apply_gelu_erf(&mut ffn_up)?;
@@ -509,6 +545,7 @@ impl Qwen25OmniAudioModel {
                 &ffn_up,
                 layout.post_conv_tokens,
                 &mut ffn_down,
+                true,
                 true,
                 &self.pool,
             )?;
@@ -539,6 +576,7 @@ impl Qwen25OmniAudioModel {
             &normed,
             layout.output_rows,
             &mut projected,
+            true,
             true,
             &self.pool,
         )?;
@@ -582,28 +620,16 @@ pub fn encode_audio(
             log_mel_windows(samples).map_err(|error| format!("Audio Mel error: {error:?}"))?;
         return Ok(model.encode(&windows)?.values);
     }
-    // qwen2.5o (Jina v5 Omni audio tower) — split the audio into 30 s
-    // Whisper chunks and run Conv1d + per-chunk full-attention for each.
-    // This mirrors llama.cpp `feat-v5-omni` mtmd split design (line 597
-    // of `tools/mtmd/mtmd-audio.cpp`): 3000 mel frames per chunk, full
-    // attention within each chunk, last-frame replication pad for the
-    // tail. The LLM cross-attends across all audio tokens downstream
-    // for global context, so per-chunk isolation matches the upstream
-    // GGUF behavior. Long audio is bounded by the LLM's max sequence
-    // length (32768 for jina-v5-omni-small → ~22 minutes of pure
-    // audio at 25 tokens/s).
+    // qwen2.5o (Jina v5 Omni audio tower) - the recording is analysed as a
+    // whole with llama.cpp's Whisper front end (30 s of silence appended,
+    // normalization over the whole recording) and then cut into 3000 mel
+    // frame chunks. Each chunk runs Conv1d + full attention on its own;
+    // the LLM cross-attends across all audio tokens downstream for global
+    // context. Long audio is bounded by the LLM's max sequence length
+    // (32768 for jina-v5-omni-small -> ~22 minutes of pure audio at
+    // 25 tokens/s).
     let model = Qwen25OmniAudioModel::from_source(source, pool)?;
-    let chunk_samples = WHISPER_CHUNK * HOP;
-    let mut all_projected = Vec::new();
-    let mut start = 0usize;
-    while start < samples.len() {
-        let end = start.saturating_add(chunk_samples).min(samples.len());
-        let chunk = &samples[start..end];
-        let projected = model.encode_whisper_fixed(chunk)?;
-        all_projected.extend_from_slice(&projected);
-        start = end;
-    }
-    Ok(all_projected)
+    model.encode_whisper_fixed(samples)
 }
 
 fn load_conv1d(
@@ -802,21 +828,14 @@ impl AudioLayout {
         })
     }
 
-    /// Jina Omni path: fixed 30 s Whisper layout. Output is always
-    /// 750 rows regardless of input length. Used only when the caller
-    /// passes `use_whisper_fixed = true` to `encode`.
-    fn for_real_frames_whisper_fixed(real_mel_frames: usize) -> Result<Self, String> {
-        if real_mel_frames == 0 {
-            return Err("Audio must contain at least one Mel frame".into());
-        }
-        if real_mel_frames > WHISPER_CHUNK {
-            return Err("Audio exceeds the supported 30-second Whisper chunk".into());
-        }
-        Ok(Self {
+    /// Jina Omni path: fixed 30 s Whisper layout. Every chunk is
+    /// 3000 mel frames and emits 750 rows.
+    fn for_whisper_fixed() -> Self {
+        Self {
             padded_mel_frames: WHISPER_CHUNK,
             post_conv_tokens: WHISPER_CHUNK / 2,
             output_rows: WHISPER_CHUNK / 4,
-        })
+        }
     }
 }
 
@@ -849,29 +868,25 @@ fn prepare_chunked_mel(
     Ok(input)
 }
 
-fn prepare_whisper_mel(
-    samples: &[f32],
-    mel_bins: usize,
-) -> Result<(AudioLayout, Vec<f32>), String> {
-    if samples.is_empty() || samples.iter().any(|sample| !sample.is_finite()) {
-        return Err("Audio samples must be non-empty and finite".into());
-    }
-    let layout = AudioLayout::for_real_frames_whisper_fixed(samples.len().div_ceil(HOP))?;
-    let mel = compute_log_mel(samples).map_err(|error| format!("Audio Mel error: {error:?}"))?;
-    if mel.normalized.len() != mel.frames * mel_bins {
-        return Err("Audio Mel output shape does not match the projector".into());
-    }
+/// Build the frame-major Conv1d input for one 30 s Whisper chunk.
+///
+/// `mel` holds the whole recording in llama.cpp's layout (`[mel_bin][frame]`),
+/// and the chunk covers the frames `offset .. offset + WHISPER_CHUNK`.
+fn whisper_chunk_input(mel: &LogMel, offset: usize, mel_bins: usize) -> Result<Vec<f32>, String> {
     let mut input = reserved_f32(
         "Qwen2.5-Omni Mel input",
-        checked_product("Qwen2.5-Omni Mel input", layout.padded_mel_frames, mel_bins)?,
+        checked_product("Qwen2.5-Omni Mel input", WHISPER_CHUNK, mel_bins)?,
     )?;
-    for frame in 0..layout.padded_mel_frames {
-        let source_frame = frame.min(mel.frames - 1);
+    for frame in 0..WHISPER_CHUNK {
+        let source = offset + frame;
+        if source >= mel.frames {
+            return Err("Whisper chunk exceeds the recorded Mel frames".into());
+        }
         for mel_bin in 0..mel_bins {
-            input[frame * mel_bins + mel_bin] = mel.normalized[mel_bin * mel.frames + source_frame];
+            input[frame * mel_bins + mel_bin] = mel.normalized[mel_bin * mel.frames + source];
         }
     }
-    Ok((layout, input))
+    Ok(input)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -980,7 +995,7 @@ fn conv1d_same_f16(
         for output_channel in 0..output_dim {
             let weight_start = output_channel * patch_len * 2;
             let value = bias[output_channel]
-                + dot_f16_f16_bytes(
+                + dot_f16_f16_bytes_ggml(
                     &patch,
                     &weights[weight_start..weight_start + patch_len * 2],
                     patch_len,
@@ -1262,27 +1277,10 @@ mod tests {
 
     #[test]
     fn audio_layout_whisper_fixed_pads_to_30_seconds() {
-        let layout = AudioLayout::for_real_frames_whisper_fixed(201).unwrap();
+        let layout = AudioLayout::for_whisper_fixed();
         assert_eq!(layout.padded_mel_frames, 3000);
         assert_eq!(layout.post_conv_tokens, 1500);
         assert_eq!(layout.output_rows, 750);
-    }
-
-    #[test]
-    fn audio_layout_whisper_fixed_rejects_a_second_whisper_chunk() {
-        assert_eq!(
-            AudioLayout::for_real_frames_whisper_fixed(1)
-                .unwrap()
-                .output_rows,
-            750
-        );
-        assert_eq!(
-            AudioLayout::for_real_frames_whisper_fixed(3000)
-                .unwrap()
-                .output_rows,
-            750
-        );
-        assert!(AudioLayout::for_real_frames_whisper_fixed(3001).is_err());
     }
 
     #[test]

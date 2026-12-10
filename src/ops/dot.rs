@@ -1428,6 +1428,91 @@ pub fn sum_sq_centered_f32(values: &[f32], mean: f32) -> f64 {
     acc
 }
 
+/// `sum_sq_centered_f32(x, mean) = Σ (xᵢ - mean)²` with llama.cpp's own
+/// reduction order.
+///
+/// llama.cpp reduces the LayerNorm variance in `ggml_vec_cvar_f32`: the
+/// squared deviations are summed in **f32** inside the vector unit and only
+/// the per-group result reaches the f64 accumulator. `sum_sq_centered_f32`
+/// instead promotes every square to f64, which is more accurate but lands one
+/// rounding away from the reference. The LayerNorm weights multiply that
+/// difference by a factor of ten, so the audio tower needs this variant to
+/// match llama.cpp bit for bit.
+///
+/// Reference: `ggml/src/ggml-cpu/vec.cpp` `ggml_vec_cvar_f32`.
+pub fn sum_sq_centered_f32_ggml(values: &[f32], mean: f32) -> f64 {
+    let _n = values.len();
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2_fma() {
+            return unsafe { sum_sq_centered_f32_ggml_avx2(values, mean) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if has_neon() {
+            return unsafe { sum_sq_centered_f32_ggml_neon(values, mean) };
+        }
+    }
+    let mut acc = 0.0f64;
+    for &value in values {
+        let d = value - mean;
+        acc += f64::from(d * d);
+    }
+    acc
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn sum_sq_centered_f32_ggml_avx2(values: &[f32], mean: f32) -> f64 {
+    use std::arch::x86_64::*;
+    let n = values.len();
+    let vmean = _mm256_set1_ps(mean);
+    let mut acc = 0.0f64;
+    let mut i = 0;
+    // llama.cpp's AVX2 group: eight squares reduced pairwise in f32.
+    while i + 8 <= n {
+        let v = _mm256_loadu_ps(values.as_ptr().add(i));
+        let d = _mm256_sub_ps(v, vmean);
+        let sq = _mm256_mul_ps(d, d);
+        let mut lanes = _mm_add_ps(_mm256_extractf128_ps(sq, 1), _mm256_castps256_ps128(sq));
+        lanes = _mm_add_ps(lanes, _mm_movehl_ps(lanes, lanes));
+        lanes = _mm_add_ss(lanes, _mm_movehdup_ps(lanes));
+        acc += f64::from(_mm_cvtss_f32(lanes));
+        i += 8;
+    }
+    while i < n {
+        let d = values[i] - mean;
+        acc += f64::from(d * d);
+        i += 1;
+    }
+    acc
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn sum_sq_centered_f32_ggml_neon(values: &[f32], mean: f32) -> f64 {
+    use std::arch::aarch64::*;
+    let n = values.len();
+    let vmean = vdupq_n_f32(mean);
+    let mut acc = 0.0f64;
+    let mut i = 0;
+    // llama.cpp's NEON group: four squares reduced in f32.
+    while i + 4 <= n {
+        let v = vld1q_f32(values.as_ptr().add(i));
+        let d = vsubq_f32(v, vmean);
+        let sq = vmulq_f32(d, d);
+        acc += f64::from(vaddvq_f32(sq));
+        i += 4;
+    }
+    while i < n {
+        let d = values[i] - mean;
+        acc += f64::from(d * d);
+        i += 1;
+    }
+    acc
+}
+
 /// `sum_sq_f32(values) = Σ values[i]²`，返回 f64 保证 reduce 精度。
 /// 通用 reduce op：被 `rms_norm` / `rms_norm_inplace` 用于 mean_sq = sum_sq / n，
 /// 也可被 layer norm、variance computation、L2 norm 等复用。
