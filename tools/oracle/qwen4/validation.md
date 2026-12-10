@@ -223,6 +223,11 @@ Oracle 32+32 image ubatch 下存在两行 PLE hash 差异；单一 64 行 image 
   而且逐层 logits 与改动前逐位相同（worst_max_abs 6.850376129150391 未变）。
 - 混合调度（prefill 上设备、decode 留 host）会让生成文本发散：设备与 host 的 HC 数值不等价，
   约 1 ulp 的差异足以让 MoE 的 top-k 边界换专家。所以 `RMI_QWEN4_VULKAN_HC_LAYERS=1` 是全栈开关。
+- split-K（把归约轴拆给 workgroup 内的 lane，每个 lane 走一段连续的权重 block）实测更快：
+  一次 mix 0.712 → 0.518 ms，权重带宽 6.4 → 9.2 GB/s，16 行的行吞吐 +40%。但 greedy token ID
+  分叉，最大绝对差 6.85 → 16.04、相对 RMSE 0.507 → 0.903，是已知敏感度基线（host 加 1e-6
+  扰动：6.28 / 0.491）的 2.3 倍。浮点加法不满足结合律，要逐位相同就得让 f32 累加严格按
+  block 顺序串行，于是数值门禁把并行度锁死。这个改动没有留下，详见[层内 HC 设备化](vulkan-hc-layers.md)。
 
 ## 未验证
 
