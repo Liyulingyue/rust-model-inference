@@ -825,6 +825,54 @@ Vulkan job 加了两条 `cargo check --locked --all-targets`（默认特性 + �
 **注意**：example 文件顶部虽有 `#![cfg(feature = "vulkan")]`，但那样整个 crate 会被
 cfg 空、`main` 消失，反而报 E0601 ⇒ 必须用 `required-features` 而不是文件内 cfg。
 
+### 4.9 llama trunk 的 per-token 循环审计：结论是「已经全是 SIMD」
+
+逐个审计 `src/models/llama/trunk/forward.rs` 里 per-token × per-layer 的算子：
+RMS norm grouped、Q8_0 / Q8_K 量化、BF16 × Q8 matmul、RoPE、KV 写入（F32 / F16）、
+Attention（F16 / F32）、残差加、silu_mul **本来就走 SIMD**。两处例外已修：
+
+- `embedding_scale` 的标量 `for v in x.iter_mut() { *v *= scale; }` → `vec_scale_f32`
+  （每个 token 省约 1.3 µs @ n_embd=1536，对总推理时间 < 0.1%）；
+- KV cache / scores 的缓冲尺寸从写死的 `512.min(cfg.n_ctx)` 改成
+  `cfg.n_ctx.min(max_context)`，并加了 `--max-context` CLI 参数（默认 8192）。
+
+**剩下的不是 SIMD 缺口**：autoregressive decode 时 per-row attention 是 sequential
+（依赖前面 token 的 KV），SIMD 不能跨 token 加速 ⇒ 那是 **batched prefill** 的事。
+同理，解码时 `n_out=1` 让所有 matmul kernel 的「按 n_out 切 rows」内并行失效
+（线程利用率 12.5%，1/8）——**这才是 autoregressive decode 慢的真凶**，不是 SIMD 缺位；
+llama.cpp 同样慢，别为了这个去换 kernel。
+
+### 4.10 token 维寄存器分块：让一次权重载入服务多个 token
+
+`BF16Kernel::forward_batched` / `F16Kernel::forward_batched` 原本是
+`for token in 0..n_tokens { self.forward(...) }` ⇒ 每个 token 重新载入一遍权重，
+权重流量是结果字节数的 n_tokens 倍。图像编辑的文本编码与去噪合计占端到端 ~95% 的
+时间，而算力利用率只有峰值的 ~11%——**不是算不动，是权重搬不过来**。
+
+三条路，只有一条可行：
+
+1. **在 kernel 内加 token 分块入口**（采用）：新增
+   `forward_batched_tiled(&self, input, output, n_in, n_out, ith, nth)`，对每个权重行
+   一次载入后用 NR 组累加器算 NR 个 token；调用方从「按 token 分区」改成「按行分区」。
+2. **调用方自建分块缓冲**：不改 kernel，把 NR 个 token 的输入打包成一行 ⇒ 权重布局
+   不匹配，等于把权重复制 NR 份。**不可行**。
+3. **转置权重为 token-major**：一次性重排权重，改动面大、加载变慢，且对 mmap 的 GGUF
+   不友好。
+
+**关键**：分块是纯粹的访存优化，不改权重精度、不改输入精度、不改累加顺序之外的任何
+数学 ⇒ **不触碰任何逐位对齐契约**（与仓库「重结合可以、近似不行」的原则相容）。
+
+**结果**（Apple M3 Max，kernel microbenchmark，32×2048×2048，10 次中位数）：aarch64 NEON
+的 BF16 四 token 分块 **3.48×**、F32 的 2D blocking + 4-token 权重复用 **3.69×**，
+两者输出**逐位相同**；F16 由通用 token-tiled 路径覆盖；x86 AVX2 侧同样已落地。
+
+**注意**：调用方改成按行分区后 dispatch 次数会变多（QKV 从 1 次变 3 次），净收益要连着
+dispatch 开销一起算。Q8_0 路径（`q8_0::dispatch`）已经按 NRC4 一次算 4 个**输出行**
+——那是正交的另一个分块维度，缺的是复用同一权重的**多个输入行**。
+
+**剩余**：AuK 的同类问题（`linear_into` 一调一次 token）仍在 TODO 的 Low Priority
+清单里，两条应共用同一个 kernel 侧分块实现。
+
 ---
 
 ## 5. 相关文档
