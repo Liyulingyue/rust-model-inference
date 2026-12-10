@@ -3044,36 +3044,6 @@ Nemotron 的 `attach_gpu` 只有 `src/models/nemotron_h/trunk/runtime.rs`
 `run_forward_logits_*`、`src/models/nemotron_h/trunk/runtime.rs`、
 `docs/usage/jev.md`、TODO-053（30B 适配）。
 
-### TODO-065: Vela3 的 F32 权重路径每次投影都整份拷贝
-
-**状态**：⚠️ 已知缺口，未排期。
-
-**现象**：`src/models/vela3/tensor.rs` 的 `linear()` 用
-`QuantizedTensor::from_bytes` 把权重交给共享投影器。F16 与 BF16 走
-`QuantizedTensor::F16`/`BF16` 变体，只借用 mmap 的字节切片；**F32 走
-`QuantizedTensor::F32` 变体，会把整份权重 `collect()` 成一份
-`Vec<f32>`**（`src/ops/kernel/quantized_tensor.rs` 的 `from_bytes`）。
-
-`linear()` 在 `models/vela3/d3.rs` 的 `project()` 里被调用，而
-`project()` 每层每投影调一次（q/k/v/o、MLP gate/up、LoRA 的 A/B 各一次），
-于是 F32 变体（`vela3-d3-lite-f32`、`vela3-d3-turbo-f32` 等诊断
-产物）会反复拷贝整份权重。
-
-**为什么现在不严重**：发布的 Vela3 权重是 BF16（README 的
-`--stream-f32-weights` 一节写明「先检查每个源张量都是 BF16」），走的是
-零拷贝路径，所以**生产默认不受影响**；只有 F32 诊断变体会慢。
-
-**方向**（未定）：
-
-1. 让 `QuantizedTensor::F32` 也借用字节切片，kernel 侧按需解释
-   little-endian F32；这是共享算子的改动，影响所有用 F32 的模型。
-2. 或者在 Vela3 侧把 F32 权重在加载期就转成一次性的 `Vec<f32>` 并
-   复用，而不是每次 `linear()` 重新构造。
-3. 验收：F32 变体在固定请求上的墙钟不随投影次数线性增长。
-
-**关联**：`src/models/vela3/tensor.rs`、
-`src/ops/kernel/quantized_tensor.rs`、`tools/oracle/vela3/README.md`。
-
 ### TODO-066: 严格 Vulkan 抓不到「投影静默回落 CPU」
 
 **状态**：⚠️ 已知缺口，未排期。

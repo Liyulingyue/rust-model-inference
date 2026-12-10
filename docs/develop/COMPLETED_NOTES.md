@@ -125,6 +125,13 @@ BE 回落 scalar。`f32_slice` 在对齐 LE 上仍零拷贝，否则一次性解
 `core::loader::tests::static_f32_weight_borrows_aligned_source_and_preserves_matmul`
 抓到。现在非借用路径解码成 owned `QuantizedTensor::F32`，借用路径保留零拷贝与对齐检查。
 
+**连带结案**（#309，`b22bf0a5`）：Vela3 的 F32 权重路径原先每次投影都整份拷贝 ——
+`tensor.rs` 的 `linear()` / `linear_lora()` 走 `QuantizedTensor::from_bytes`，而 F32
+变体当时会 `collect()` 成 `Vec<f32>`，`d3.rs` 的 `project()` 每层每投影调一次 ⇒ F32
+诊断变体（`vela3-d3-lite-f32` 等）反复拷贝整份权重。`from_bytes` 改成返回借字节的
+`F32Bytes` 之后，这条路径也一并没了。`F32 { data: Vec<f32> }` 只留给"运行时构造
+矩阵"的调用方。
+
 ### 1.7 Breeze 的 Q8_0 没有 ground truth，只能接受 ≤ 1 ULP 的漂移
 
 BF16 / F16 / F32 的 bit-exact 是硬约束；Q8_0 没有 ground truth（量化本身有损），
@@ -225,6 +232,23 @@ Jina v5 Omni 的音频塔这一轮，两条都**不去追**：
 
 **判据落在效果上**：音频编码器相对 L2 ≤ 5e-3、余弦 ≥ 0.9999（实测 1.6e-3 /
 0.9999987），e2e 最终 embedding 与 llama.cpp 一侧余弦 0.99994。
+
+### 1.12 转写 ggml 的 `fma` 时，Rust 的 `mul_add` 和 ACLE 的 `fma` 参数顺序是**反的**
+
+`ggml_v_expf` 的 ACLE 写法是 `fma(a, b, c)` = `a + b * c`，而 Rust 的
+`a.mul_add(b, c)` = `a * b + c`。**照抄 ggml 的表达式而不换算参数顺序，整条多项式
+就反了。**
+
+`exp_ggml_scalar` 的第一版就是这么错的：`z = R * x + LOG2E`（应该是
+`x * log2(e) + R`），四个多项式项也整体反了 ⇒ `silu_ggml` 在 x86 上**把激活整个
+跳过**（conv/gate 的输出差 23% / 18%）。修法是每一处都写成 `b.mul_add(c, a)`，
+并把这一条钉在函数注释里（PR #306，`d6a46996`）。
+
+**为什么值得单列**：这个错**不会**表现为"精度差一点"，而是表现为"某一层算错了"——
+在 x86 上（AVX2 路径与标量路径分叉）只有一部分机器受影响，很容易被当成数值噪声
+放过。**教训**：从 C/ACLE 往 Rust 转写任何 `fma` 时，先把参数顺序换算成
+`a + b*c` 的形式再写，并准备一个"激活有没有被跳过"这种**结构性**检查，而不是只看
+误差大小。
 
 ---
 
