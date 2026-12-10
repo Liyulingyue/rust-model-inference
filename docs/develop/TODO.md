@@ -217,6 +217,26 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
 
 ## Medium Priority
 
+- [ ] **x86 上还没有一份「逐位等于 ggml 的 x86 SiLU」** —
+      ops/ 层的 `silu_ggml`（`src/ops/activation/silu.rs`）是 ggml 的**多项式** `exp`。
+      实测它与上游的 **ARM NEON** 和 **x86 AVX2+FMA** 路径**逐位相同**
+      （3.19M lane 随机样本 + `|x| = 86..130` 边界扫描 + 整组溢出 + 单 lane 溢出，
+      全部 0 差异）—— 上游这几个变体的系数与结合顺序其实一样，先前文档里"x86 用的是
+      不同的多项式"那句是**错的**，已改。
+      真正缺的是**x86 的 SIMD 形态**，而且要对准的是**某个具体构建**：
+
+      | 上游 x86 变体 | 与仓库 `silu_ggml` 的关系 |
+      | --- | --- |
+      | AVX2 + FMA | **逐位相同** |
+      | SSE2 且**无** FMA | 不同：上游 `MADD128` 未融合，3.19M 样本里 712 个不同 |
+      | AVX512 | 结构不同：上游用 `_mm512_scalef_ps`，仓库无对应实现 |
+      | 标量 oracle（`-U__SSE2__`） | 完全不同：上游整个落到 libm `expf` |
+
+      要写的话缺三样：AVX2 的 8-lane 组语义、未融合的 SSE2 形态、AVX512 的 `scalef`
+      形态。**这条属于 ops/ 层**（`silu_ggml_inplace` 已经在那里），不属于任何模型目录
+      —— 放模型目录里会造成"ops 改了它不跟着改"和"第二个模型再抄一份"。
+      详见 [`GGML_PARITY_BOUNDARY.md`](GGML_PARITY_BOUNDARY.md) 的「缺口：x86 上还没有
+      一份「逐位等于 ggml 的 x86 SiLU」」。
 - [ ] **Iris 的默认画布窗口淘汰、长交互会话数值对照与非方形参考图仍未覆盖** — 2026-12-09
       从上一条拆出。上一条覆盖的是「固定输入的短 rollout 数值对照、请求处理与传输」，
       以下三项是它明确留下的边界（见 `tools/oracle/abot_world_iris/validation.md` 的

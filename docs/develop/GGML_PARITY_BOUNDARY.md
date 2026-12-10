@@ -261,13 +261,62 @@ falcon 之所以带本地副本，是因为它要与
 `ggml_compute_forward_ssm_scan_f32` 逐步一致（Mamba-2 的递归会放大 1 ULP）。
 
 它原来还带着 `silu_ggml` / `softmax_ggml_inplace` 两个同名函数 —— **这两个从来没有
-调用点**（falcon 的激活走 `crate::ops::activation::silu_mul_inplace`，注意力走自己的
-路径），而文档上一度把它们写成"falcon 的 `silu_ggml` 走 AVX2 的 `v_silu`（n ≥ 8）加
-标量 libm 尾巴" —— 那句是**错的**：它其实走的是 ggml 的多项式 `exp`
-（`x / (1 + v_expf_scalar(-x))`），与 ops/ 层同族，而且那个 `v_expf_scalar` 与
-ops/ 层的 `exp_ggml_scalar` **逐位相同**（常量与 mul_add 顺序逐个核对过）。
-⇒ 一并删掉了，见上方表里的那一行。
-⇒ **同一份 ggml 语义在仓库里有三种写法**，读代码时先确认在哪一层。
+调用点**（falcon 的激活走 `crate::ops::silu`，注意力走自己的路径），而文档上一度把
+它们写成"falcon 的 `silu_ggml` 走 AVX2 的 `v_silu`（n ≥ 8）加标量 libm 尾巴" ——
+那句是**错的**：它其实走的是 ggml 的多项式 `exp`（`x / (1 + v_expf_scalar(-x))`），
+与 ops/ 层同族，而且那个 `v_expf_scalar` 与 ops/ 层的 `exp_ggml_scalar`
+**逐位相同**（3M 随机值 + 边界值实测 0 差异）。⇒ 一并删掉了，见上方表里的那一行。
+
+### falcon 的 SiLU 现在用的是 libm，这是**对的**，别改成多项式
+
+falcon 的三个 SiLU 调用点（`forward.rs` 的 conv 后、z-gate、FFN swiglu）走的是
+`crate::ops::silu`，即 `x / (1 + libm expf(-x))`。**这与 falcon 的 oracle 一致**，
+因为 falcon 的 oracle 用
+[`tools/oracle/shared/build_llama_oracle.sh`](../../tools/oracle/shared/build_llama_oracle.sh)
+建（`REFERENCE_IMPLEMENTATIONS.md` 里那一行）：`-U__SSE2__` + AVX2 / FMA / AVX512
+全关 + `-ffp-contract=off`。在这个构建下 ggml 的 `ggml_vec_silu_f32` **整个落到标量
+尾巴**，走 `ggml_silu_f32(x) = x/(1.0f + expf(-x))` —— **libm**。
+
+⇒ falcon 在 SiLU 这一步与它的 oracle 走的是同一条路。（falcon 整体还不是逐位对齐：
+`REFERENCE_IMPLEMENTATIONS.md` 那行记着"张量级 Q8 matmul 与 `hsum_float_8` 归约顺序
+仍存在 ulp 级差异"。但那是 matmul 的账，不是 SiLU 的。）
+
+⇒ 换成 ops/ 层那份多项式 `silu_ggml` 反而会**让 falcon 的 SiLU 对不上它的 oracle**。
+Mamba-2 的递归会放大 1 ULP，所以这条尤其不能动。
+
+将来若要给 falcon 换 SiLU，先确认换的是哪一份：**换 libm → 多项式会破坏当前的
+一致**；而 ops/ 层已经有的 `silu_ggml` 正是那份多项式（见下节），不需要在 falcon
+里再放一份。
+
+## 缺口：x86 上还没有一份「逐位等于 ggml 的 x86 SiLU」
+
+ops/ 层的 `silu_ggml`（`src/ops/activation/silu.rs`）是 ggml 的**多项式** `exp`。
+实测它与上游的 **ARM NEON** 和 **x86 AVX2+FMA** 路径**逐位相同**（3.19M lane
+随机样本 + `|x| = 86..130` 边界扫描 + 整组/单 lane 溢出各一组，全部 0 差异）——
+上游这几个变体的系数与结合顺序其实是一样的，先前文档里"x86 用的是不同的多项式"
+那句是**错的**，已改。
+
+真正缺的是**x86 的 SIMD 形态**：
+
+| 上游 x86 变体 | 与仓库 `silu_ggml` 的关系 |
+| --- | --- |
+| AVX2 + FMA | **逐位相同**（系数、结合顺序、组语义都一致） |
+| SSE2 且**无** FMA | 不同：上游的 `MADD128` 是未融合的 `a*b + c`，实测 3.19M 样本里有 712 个不同 |
+| AVX512 | 结构不同：上游用 `_mm512_scalef_ps`，仓库没有对应实现 |
+| 标量 oracle（`-U__SSE2__`） | 完全不同：上游整个落到 libm `expf`，仓库的 `silu_ggml` 是多项式 |
+
+所以「x86 逐位 ggml SiLU」这件事的准确说法是：**要一份能对上 x86 上某个具体 ggml
+构建的 SiLU**，而不是笼统地"再写一个 x86 版"。真要写，缺的是：
+
+1. **AVX2 的 8-lane 组语义**（上游按 8 个 lane 一组决定溢出，仓库的标量版按元素决定
+   —— 实测这两者不改变任何一个 bit，但组语义本身值得在 x86 上有个真实现）；
+2. **未融合的 SSE2 形态**（若目标是那个构建）；
+3. **AVX512 的 `scalef` 形态**（若目标是那个构建）。
+
+**这条待办属于 ops/ 层**（`silu_ggml_inplace` 已经在那里），**不属于任何模型目录**。
+放在模型目录里会有两个后果：ops 那份改了它不跟着改；第二个模型再需要同样的对齐时
+又得抄一份。它**不是** falcon 那份本地副本能顶的 —— falcon 那份从来没有调用点，
+而且它抄的是多项式版，对的是 NEON/AVX2+FMA，对不上标量 oracle。
 
 ## GDN 归一化：两代 llama.cpp 的两个公式
 
