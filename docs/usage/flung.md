@@ -111,8 +111,9 @@ keeps the activations in F32 instead of rounding them to BF16 at every
 operator boundary, and it caches K/V in F32 instead of BF16. On the 64-step
 run that difference did not change a single token. It is not a licence to
 compare two different prompts though: FLUNG's reply is the argmax of a whole
-128-token block, so a different prompt (or a different `--steps`) lands on a
-different answer. Compare paths with the same prompt and the same step count.
+128-token block, so a different prompt, a different `--steps` or a different
+`--max-tokens` (the block length) lands on a different answer. Compare paths
+with the same prompt, step count and block length.
 See [`docs/develop/FLUNG_GPU_GRAPH.md`](../develop/FLUNG_GPU_GRAPH.md) for the
 op mapping, the memory budget and the environment switches.
 
