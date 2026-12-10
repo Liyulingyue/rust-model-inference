@@ -196,6 +196,11 @@ pub(crate) struct VulkanMoe {
     runtime: Option<Box<MoeRuntime>>,
     /// Set once the device path gave up; the host then runs the experts.
     disabled: bool,
+    /// The tables are uploaded but the host runs the experts.
+    ///
+    /// This is a diagnostic: it separates the memory the copy takes from
+    /// the work the device does.
+    upload_only: bool,
 }
 
 impl VulkanMoe {
@@ -204,7 +209,8 @@ impl VulkanMoe {
         if policy != ComputePolicy::Auto {
             return None;
         }
-        if std::env::var("RMI_QWEN4_VULKAN_MOE").as_deref() != Ok("1") {
+        let mode = std::env::var("RMI_QWEN4_VULKAN_MOE").unwrap_or_default();
+        if mode != "1" && mode != "upload" {
             return None;
         }
         let context = match policy.context() {
@@ -222,6 +228,7 @@ impl VulkanMoe {
             context,
             runtime: None,
             disabled: false,
+            upload_only: mode == "upload",
         })
     }
 
@@ -268,6 +275,11 @@ impl VulkanMoe {
         Ok(())
     }
 
+    /// The tables are uploaded but the host runs the experts.
+    pub(crate) fn upload_only(&self) -> bool {
+        self.upload_only
+    }
+
     /// Give up the device path; the host runs the experts from here on.
     pub(crate) fn disable(&mut self, reason: &str) {
         if !self.disabled {
@@ -287,6 +299,9 @@ impl VulkanMoe {
     ) -> Result<(), String> {
         if self.disabled {
             return Err("the device expert path is disabled".into());
+        }
+        if self.upload_only {
+            return Ok(());
         }
         let started = std::time::Instant::now();
         let runtime = self

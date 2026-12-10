@@ -275,6 +275,9 @@ fn device_moe(
     let Some(moe) = qwen4.vulkan_moe.as_mut() else {
         return Ok(false);
     };
+    if moe.upload_only() {
+        return Ok(false);
+    }
     let mut output = vec![0.0f32; rows * width];
     moe.forward(layer, rows, input, &mut output)?;
     scratch.buf[..rows * width].copy_from_slice(&output);
