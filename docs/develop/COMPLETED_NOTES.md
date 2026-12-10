@@ -179,7 +179,7 @@ Jina v5 Omni 的音频塔（`qwen2.5o` 投影，32 层 transformer）在 2026-12
 | mel FFT | **不许用 FMA**（`mul_add` → 分离的乘加）、蝶形的加法顺序、`sin/cos` 表用同一个 `sinf/cosf` | FFT 差 1 ULP ⇒ mel 差 1e-7 |
 | mel 滤波器求和 | 4 个乘积先在 f32 里相加，再加到 f64 累加器；floor 是 **f32** 再 widen 到 f64 | 静音帧的 `-7.2247` 对不上 |
 | mel 取帧 | **Whisper 预处理器**：起点反射 `n_fft/2`，尾部补 **30 s 静音**，帧数 = `(N+480000)/160+1`，归一化用**整段**的最大值，按 3000 帧切块 | 尾块整段错（不是末位差） |
-| 层归一化 | 均值 = **f32 化后的和**再在 f64 里除以 n；方差走 `ggml_vec_cvar_f32` 的 **f32 树形**归约 | 层归一化差 5e-7 ⇒ 32 层后投影差 1e-3 |
+| 层归一化 | 均值 = **f32 化后的和**再在 **f32** 里除以 n（`ggml_vec_sum_f32` 返回 f32，`ggml_compute_forward_norm_f32` 用 f32 除法）；方差走 `ggml_vec_cvar_f32` 的 **f32 树形**归约 | 层归一化差 5e-7 ⇒ 32 层后投影差 1e-3 |
 | F16 投影 | 激活先舍入到 F16，乘积按 `ggml_vec_dot_f16` 的顺序累加 | Q/K/V 差 1.8e-6 ⇒ 注意力差 1.3e-4 |
 | 注意力点积 | `ggml_vec_dot_f32` 的四累加器 AVX2 顺序 | 同上 |
 
@@ -307,6 +307,38 @@ Jina 音频塔那次的教训：**没有中间量 dump，就只能猜**。旧 TO
 **为什么两个 dump 都要**：mel dump 定位**前端**（取帧、归一化、滤波器），图 dump 定位
 **塔内**（卷积、层归一化、注意力、投影）。只有图 dump 时，mel 只能靠「投影差多少」
 反推；只有 mel dump 时，塔内的差异没法归因。
+
+### 2.7 oracle 的**构建标志**也是契约的一部分
+
+同一天、同一个 commit、同一份权重、同一段 WAV，两次 oracle 跑出来的投影**不一样**——
+差别只有 cmake 的一个开关。
+
+`ggml/src/ggml-cpu/ggml-cpu.c` 的 `ggml_compute_forward_mul_mat` 开头有：
+
+```c
+#if GGML_USE_LLAMAFILE
+    if (llamafile_sgemm(params, ne01, ne11, ne00/ggml_blck_size(src0->type), ...))
+        goto UseGgmlGemm1;
+#endif
+```
+
+llamafile 的 sgemm **接管 F16 权重 × F32 激活的投影**，于是这一层走的是它自己的打包与
+累加顺序，而不是 `ggml_vec_dot_f16`。仓库复刻的是**后者**（llama.cpp 的参考 CPU
+kernel）⇒ 两边必须都关掉 llamafile 才是同一份算术。
+
+| oracle 构建 | 投影 F32 与仓库逐位相同 |
+|---|---|
+| `GGML_LLAMAFILE=ON`（默认） | ✗ 767,959 / 768,000 不同，最大绝对差 1.11e-1（尺度 42.5） |
+| `GGML_LLAMAFILE=OFF` | ✓ 768,000 / 768,000 全同 |
+
+**排查这类"差一点点"时的顺序**：先确认 **oracle 侧**的构建与配方一致（这是最容易
+漏的一环，因为它不报错、只是数不一样），再怀疑仓库侧。本次先回退仓库侧的全部改动
+复跑（仍然失败）⇒ 一次就把范围缩到 oracle 构建；再逐个开关二分 ⇒ 锁定 LLAMAFILE。
+
+同一个开关对 BERT 那个**标量** oracle 也重要（那边要 `-U__SSE2__` 关掉全部 ISA），
+两条规则的方向**相反**：音频塔要**用**本机 ISA（`GGML_NATIVE` 保持默认 ON），BERT
+要**不用**。写配方时把这一条和它**为什么**一起写下来，否则下一个人照着跑会得到
+"几乎一样但就是不相同"的结果，然后怀疑仓库坏了。
 
 ---
 
