@@ -129,11 +129,13 @@ chunk 按绝对行号覆盖，失败后重试不会复用未提交的池。等�
 6. 图像已做同输入对拍；位置和 projector 接近，但首 token 分歧，见 [图像数值诊断](../../tools/oracle/qwen4/vision.md)。
 7. 分组图像 JEV 的两入口已验证单图/单组；其余权重、多图和 GPU 组合未验证。
 8. 路由专家的设备路径已实现并接进 forward（`RMI_QWEN4_VULKAN_MOE=1`）：专家表常驻设备、
-   router 在设备上、投影 kernel 一个 warp 一行、权重按扁平流读。真模型上 decode 的 MoE 段
-   从 27.3 ms 降到 17.6 ms（−36%），但**端到端持平**：统一内存上设备在跑的时候，CPU 侧的
-   注意力与 hyper-connection 慢了同样的量（`RMI_QWEN4_VULKAN_MOE=upload` 只上传不跑，
-   注意力不受影响，说明是设备与 host 抢同一套内存带宽，不是副本占内存）。整条 forward 都在
-   设备上才拿得到净收益。路径还要 34.2 GB 设备内存与一次 3.4 s 的上传（零拷贝不成立：本机
-   驱动不接受普通文件的 fd）。设备与 host 的 MoE 输出差 3.8e-06（router 的归约顺序变了），
-   top-k 边界随之换专家，同一提示下文本与 host 分叉，因此这条路径只能走统计口径的门禁。
-   实测见[路由专家上设备](../../tools/oracle/qwen4/vulkan-moe.md)。
+   router 在设备上、投影 kernel 一个 warp 一行、权重按扁平流读、shared expert 由 host 算。
+   **端到端仍然持平**：真模型上 decode 的 MoE 段从 27.7 ms 降到 22.0 ms，但 CPU 侧的注意力与
+   hyper-connection 慢了同样的量（76.8 vs 72.5 ms/token）。原因不是副本占内存，也不是 host 与
+   设备抢带宽（host 线程狂读内存只让设备掉 13%），而是**设备一空就慢**：每层之间空转 1 ms，
+   设备的读取速率从 220 GB/s 掉到 16.9 GB/s，真模型里设备每层要等 host 算完注意力（空 0.9 ms）。
+   下一步是把注意力搬上设备（Q/K/V/O 投影占 host 注意力的 22 ms/token、权重 730 MB/token）。
+   路径还要 34.2 GB 设备内存与一次 3.4 s 的上传（零拷贝不成立：本机驱动不接受普通文件的 fd）。
+   设备与 host 的 MoE 输出差 2.6e-06（int8 dot 的归约顺序），top-8 在 760 步里 311 步完全相同，
+   文本前十余 token 与 host 相同、之后分叉（残差经过 PLE 的符号门放大），因此这条路径只能走
+   统计口径的门禁。实测见[路由专家上设备](../../tools/oracle/qwen4/vulkan-moe.md)。
