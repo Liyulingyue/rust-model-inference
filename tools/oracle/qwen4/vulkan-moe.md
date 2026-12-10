@@ -13,13 +13,16 @@
 
 | 读什么 | 速率 |
 | --- | ---: |
-| 设备读内存（256 MB / 1 GB） | **250 GB/s** |
+| 设备读内存（带宽探针，256 MB / 1 GB） | **250 GB/s** |
+| 设备读内存（专家投影 kernel，855 MB 的表） | **365 GB/s** |
 | 设备读缓存（16 MB） | 779 GB/s |
 | host 读内存（16 线程，8 GB） | 121 GB/s |
 
-设备能读到的内存带宽是 host 的两倍，所以「GPU 追不上 CPU」不是硬件上限。但 host 的 MoE
-只有 12.5 GB/s 的权重带宽（29.08 ms/token 里读了 365 MB），**它卡在算术上**：host 把 Q8_0
-块反量化成浮点再做 f32 乘加，设备的 int8 dot 流水线没有这个开销。
+带宽探针用的是 grid-stride 读，1 GB 的表上只有 250 GB/s；同一套内存用专家投影的 kernel
+读同样的表能到 365 GB/s（[散读夹具](#散读夹具两侧的速率)）。所以 **250 GB/s 是探针的上限，
+不是内存的上限**，上限至少是 365 GB/s。设备能读到的内存带宽是 host 的三倍，所以「GPU 追不上
+CPU」不是硬件上限。但 host 的 MoE 只有 12.5 GB/s 的权重带宽（29.08 ms/token 里读了 365 MB），
+**它卡在算术上**：host 把 Q8_0 块反量化成浮点再做 f32 乘加，设备的 int8 dot 流水线没有这个开销。
 
 路由专家占 host forward 的 39.2%，是最大的一块，所以先把它做对。
 
@@ -113,19 +116,90 @@ device=0.1502 ms, host=0.2563 ms, worst_max_abs=3.815e-06, empty_submit=0.0404 m
 冷启动；把同一个 stage 在一条 command buffer 里记录 20 次再提交，得到的是纯工作的时间。
 真实推理里 41 层的 dispatch 都在同一条 command buffer 里连续记录，摊薄后的数才是该看的。
 
+## 设备路径曾经是错的：两处
+
+这条路径最初写出来的时候没有对拍，两处错误把它的输出整个带偏，直到把 host 与 device 的
+routing 逐层对拍才暴露出来。
+
+### 归约只算了第 0 行
+
+设备路径的归约 kernel（`moe_reduce.comp`）的地址里**没有行号**：它读
+`values[slot * width + index]`、写 `output[index]`，所以它只归约 batch 的第一行。
+prefill 18 个 token 时，另外 17 行的输出是 arena 里的旧数据。这 17 行进了 KV cache，
+整段生成就建立在未初始化的内存上：**同一份 build、同一个提示，两次跑出的文本不同**，
+两次都对不上 host。
+
+现在归约是 Qwen4 自己的 kernel（`qwen4_moe_reduce.comp`），行号在地址里
+（`values` 是 `[rows, used, width]`、`scores` 是 `[rows, used]`、`output` 是 `[rows, width]`），
+并且不再往残差上加东西：通用归约会加残差是因为用它的模型自己会把投影折进残差流，
+Qwen4 是在 hyper-connection 的 combine 里做这件事，早一步加就重复计了。
+
+### 少了 shared expert
+
+Qwen4-35B-A3B 的 checkpoint 带 `expert_shared_feed_forward_length = 512`：这一层的输出是
+路由项**加上** `sigmoid(gate_inp_shexp . input) * shared`。设备路径只算了路由项，
+shared expert 整个没算。这不是舍入差异而是另一个模型：第一层之后残差就差了 0.47，
+第 1 层的 top-8 有两个专家不同，生成从第一个 token 就分叉。
+
+现在 shared expert 由 host 算，用的是 host 路径同一段代码（`add_shared_expert`），
+两边是同一个数。host 路径把共享门和 router 的 logits 一起算（一次 prepared rows），
+设备路径的 router 在设备上，所以共享门单独算（`shared_expert_gate`）；共享门是 F32 权重，
+点积走的是 f32 激活，两边一致。
+
+### 对拍怎么做的
+
+设备路径把 routing 写进 parity trace，用的是 host 路径的同一批名字
+（`ffn_moe_logits` / `ffn_moe_probs` / `ffn_moe_topk` / `ffn_moe_weights_norm` /
+`ffn_moe_weights_scaled` / `ffn_moe_out`），两次运行按 `(name, layer, step)` 对齐：
+
+```bash
+RMI_PARITY_TRACE=$OUT/cpu.jsonl RMI_PARITY_FILTER=ffn_moe_logits,ffn_moe_probs,\
+ffn_moe_topk,ffn_moe_weights_norm,ffn_moe_weights_scaled,ffn_moe_out \
+  <cli> --compute cpu ...
+RMI_QWEN4_VULKAN_MOE=1 RMI_PARITY_TRACE=$OUT/device.jsonl RMI_PARITY_FILTER=... \
+  <cli> --compute auto ...
+python3 tools/oracle/qwen4/compare_moe_routing.py \
+  --reference $OUT/cpu.jsonl --candidate $OUT/device.jsonl
+```
+
+注意设备上的专家 ID 是**整数位模式**，用浮点读回来再转整数会全部截断成 0；
+`read_router` 读的是位模式本身。
+
+## 修好之后的数值边界
+
+同一提示（"你好，请介绍一下你自己。"）、18 token 提示 + 32 token greedy，逐层对拍：
+
+| 量 | 值 |
+| --- | ---: |
+| 第 0 层的 MoE 输入 | 完全相同 |
+| 第 0 层的 router logits | max_abs 1.6e-05 |
+| 第 0 层的路由输出 | max_abs 2.6e-06 |
+| 第 0 层的 top-8 | 19/19 步完全相同 |
+| 全部 40 层 760 步的 top-8 | 311 步完全相同（其余多为同一批专家的**顺序**不同，fp 结合律，无害） |
+| 第 0 层之后残差的最大差 | 0.021（逐层放大） |
+
+第 0 层的输入完全相同、输出差 2.6e-06：差的来源是 int8 dot 的**归约顺序**，不是量化
+（两边都用 Q8_0 激活）。这一层之差会被放大：残差经过 hyper-connection 的 sigmoid 门和
+PLE 的**符号门**（`sigmoid(sign(score) * sqrt(|score|))`，门是分数符号的阶跃），2.6e-06
+的差可以让门翻转，残差就出现离散跳变。文本因此在十几 token 之后分叉（前面的 token 相同）。
+
+所以这条路径的验收仍然只能走统计口径（中心化分数 RMSE、top-k 交集），不能要求整段文本
+逐字相同；但「第一句就分叉」这种症状已经没有了。
+
 ## 真模型上的实测
 
 Qwen4-35B-A3B（官方 FP8 → Q8_0），提示 18 token，greedy 生成 32 token。
 `RMI_QWEN4_STAGE_TRACE=1` 的 decode 段（31 次 forward 的均值）。
 
-16 线程：
+16 线程（修好 shared expert 之后；shared expert 由 host 算，所以设备路径的 MoE 段里
+多出 host 算 shared 的时间）：
 
 | 段 | host | 设备 MoE | 差 |
 | --- | ---: | ---: | ---: |
-| 注意力 | 24.76 ms | 29.83 ms | +20% |
-| **MoE** | **27.25 ms** | **17.57 ms** | **−36%** |
-| hyper-connection mix | 12.32 ms | 17.22 ms | +40% |
-| forward wall | 72.32 ms | 76.11 ms | +5% |
+| 注意力 | 25.08 ms | 29.77 ms | +19% |
+| **MoE** | **27.68 ms** | **22.03 ms** | **−20%** |
+| hyper-connection mix | 12.35 ms | 16.19 ms | +31% |
+| forward wall | 72.45 ms | 76.81 ms | +6% |
 
 8 线程：
 
@@ -144,9 +218,45 @@ CPU。是**设备在跑的时候** CPU 变慢：统一内存的主机与设备�
 读取把 host 的热点挤掉了。8 线程时反过来 —— CPU 的流量小了，GPU 就饿着了（设备的 MoE 从
 17.57 ms 变成 27.96 ms），两边在抢同一套内存带宽。
 
-**结论**：在统一内存这台机器上，单把路由专家搬上设备是**持平**的：算子快了 36%，CPU 被拖慢
-的部分吃掉了收益。要拿到净收益，注意力与 hyper-connection 也要上设备（那才是整条 forward
-都在设备上），或者把设备的读取做成对 host 缓存友好的形式。
+**结论**：在统一内存这台机器上，单把路由专家搬上设备是**持平**的：算子快了 20~36%，CPU 被拖慢
+的部分吃掉了收益。
+
+## 设备的读取为什么在真模型上只有 62 GB/s
+
+真模型上每层 26.7 MB 的专家权重，设备只跑到 **62 GB/s**；同一个 kernel 在夹具里读同一张表
+能到 365 GB/s。逐项排除之后，原因是**设备在两层之间空着**。
+
+每层的分解（`RMI_COMPUTE_TRACE=1`，decode 段 40 层的最小/中位）：
+
+| 段 | 时间 |
+| --- | ---: |
+| 写输入（arena 是映射内存） | 0 µs |
+| 记录 command buffer | 30 µs |
+| **提交 + 等 fence** | **422 µs** |
+| 读输出（arena 是映射内存） | 1 µs |
+
+提交追踪（`RUST_GPU_SUBMIT_TRACE=1`）说 `queue_submit` 只占 15 µs，其余 789 µs 是设备在跑
+（一次 forward 161 次提交的平均）。所以时间在设备这一侧。
+
+夹具把同样的读法拆成几种，差别只在提交与空闲：
+
+| 读法 | 速率 |
+| --- | ---: |
+| 32 轮一次提交 | 365 GB/s（连续 8 个专家）/ 346 GB/s（打散的 8 个） |
+| 每轮一次提交，中间不空转 | 220 GB/s |
+| 每轮一次提交，中间空转 1 ms | **16.9 GB/s** |
+| 每轮一次提交，旁边有 host 线程狂读内存 | 300~316 GB/s（掉 13%） |
+| 表从 0.9 GB 换到 3.4 GB | 365 → 373 GB/s（不掉） |
+
+结论：**设备的速率不是被内存系统限制的，是被"空着"限制的**。真模型里设备每层要等 host
+算完注意力与 mix（约 0.9 ms），空转这段时间之后它的读取速率掉一个数量级。把 host 的
+hyper-connection 也搬上设备（`RMI_QWEN4_VULKAN_HC_LAYERS=1`）后设备的空闲少了，每层的设备
+时间从 501 µs 降到 351 µs（**设备确实因为更忙而更快**），但那条路径自己的往返把整条 forward
+拖到 93.8 ms/token（host 72.0），得不偿失。
+
+所以下一步不是继续抠 kernel，而是**把设备喂饱**：注意力（host 24.4 ms/token，Q/K/V/O 的
+投影占其中 22 ms，权重 730 MB/token）搬上设备之后，设备每层就有 17.8 MB 的投影要读，
+空闲时间也随之从 0.9 ms 降到 0.3 ms 量级。
 
 ## 上传：37.5 s → 5.6 s
 
@@ -193,13 +303,22 @@ top-k 的边界由最后几位决定，所以这个差**有可能**换掉边界�
 
 ## 遗留
 
-1. **端到端持平**：算子快了 36%，但 CPU 侧的注意力与 mix 慢了同样的量。整条 forward 都在
-   设备上才拿得到净收益；只搬路由专家在这台统一内存的机器上是持平的。
-2. **34.2 GB 的设备内存**：路径要常驻整张专家表。上传 3.4 s（16 线程并行拷贝，缺页是瓶颈，
+1. **端到端持平**：算子快了 20~36%，但 CPU 侧的注意力与 mix 慢了同样的量。
+2. **设备一空就慢**：每轮之间空转 1 ms，设备的读取速率从 220 GB/s 掉到 16.9 GB/s。
+   真模型里设备每层空 0.9 ms（host 在算注意力与 mix），这是 62 GB/s 的来源。
+   把注意力搬上设备是下一步：Q/K/V/O 的投影占 host 注意力的 22 ms/token、权重 730 MB/token，
+   搬上去之后设备每层多 17.8 MB 的活、空闲时间降到 0.3 ms 量级。
+   Qwen4 的注意力是稀疏的（QSA：pooled key + indexer 选块），投影本身是稠密 matmul，
+   但 KV cache 与选择逻辑都在 host，动它之前要把 QSA 的形状摸清楚。
+3. **shared expert 还在 host 上**：每 token 41 层 × 3.1 MB = 128 MB，host 的 Q8_0 反量化
+   约 4.4 ms/token。搬上设备大约省 3.8 ms/token（0.6 ms/token 的设备读取），
+   前提是设备有活干（见第 2 条）。
+4. **34.2 GB 的设备内存**：路径要常驻整张专家表。上传 3.4 s（16 线程并行拷贝，缺页是瓶颈，
    单线程要 37.5 s）。零拷贝不成立：本机驱动不接受普通文件的 fd
    （`vkGetMemoryFdPropertiesKHR` 对 GGUF 文件返回 `ERROR_UNKNOWN`）。
-3. **router 的 kernel 还要再快**：夹具里 28.2 µs，真模型上每层同样量级，占整段 MoE 的 15%。
+5. **router 的 kernel 还要再快**：夹具里 28.2 µs，真模型上每层同样量级，占整段 MoE 的 15%。
    它的形状（256 个专家、1 个 token）只有 1 个 workgroup，跑在一个 SM 上。
-4. **归约段**：11.5 µs 花在一个只读 64 KB 的 dispatch 上，是固定开销而不是计算。
-5. **专家投影的带宽**：真模型上 8.9 MB 的 down 段只跑到 107 GB/s，而同样形状的裸矩阵能跑到
-   282 GB/s。差异来自每层 8 个被选中的专家在 855 MB 的表里分散，读的是 8 段流。
+6. **归约段**：11.5 µs 花在一个只读 64 KB 的 dispatch 上，是固定开销而不是计算。
+7. **专家投影的带宽**：真模型上 8.9 MB 的 down 段只跑到 107 GB/s，而同样形状的裸矩阵能跑到
+   282 GB/s。差异来自每层 8 个被选中的专家在 855 MB 的表里分散，读的是 8 段流
+   （散读夹具里同样的 8 段流只慢 5%，所以分散本身不是主因）。
