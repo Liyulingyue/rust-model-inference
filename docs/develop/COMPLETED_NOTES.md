@@ -125,6 +125,13 @@ BE 回落 scalar。`f32_slice` 在对齐 LE 上仍零拷贝，否则一次性解
 `core::loader::tests::static_f32_weight_borrows_aligned_source_and_preserves_matmul`
 抓到。现在非借用路径解码成 owned `QuantizedTensor::F32`，借用路径保留零拷贝与对齐检查。
 
+**连带结案**（#309，`b22bf0a5`）：Vela3 的 F32 权重路径原先每次投影都整份拷贝 ——
+`tensor.rs` 的 `linear()` / `linear_lora()` 走 `QuantizedTensor::from_bytes`，而 F32
+变体当时会 `collect()` 成 `Vec<f32>`，`d3.rs` 的 `project()` 每层每投影调一次 ⇒ F32
+诊断变体（`vela3-d3-lite-f32` 等）反复拷贝整份权重。`from_bytes` 改成返回借字节的
+`F32Bytes` 之后，这条路径也一并没了。`F32 { data: Vec<f32> }` 只留给"运行时构造
+矩阵"的调用方。
+
 ### 1.7 Breeze 的 Q8_0 没有 ground truth，只能接受 ≤ 1 ULP 的漂移
 
 BF16 / F16 / F32 的 bit-exact 是硬约束；Q8_0 没有 ground truth（量化本身有损），
@@ -239,6 +246,23 @@ Jina v5 Omni 的音频塔这一轮，两条都**不去追**：
 
 **判据落在效果上**：音频编码器相对 L2 ≤ 5e-3、余弦 ≥ 0.9999（实测 1.6e-3 /
 0.9999987），e2e 最终 embedding 与 llama.cpp 一侧余弦 0.99994。
+
+### 1.12 转写 ggml 的 `fma` 时，Rust 的 `mul_add` 和 ACLE 的 `fma` 参数顺序是**反的**
+
+`ggml_v_expf` 的 ACLE 写法是 `fma(a, b, c)` = `a + b * c`，而 Rust 的
+`a.mul_add(b, c)` = `a * b + c`。**照抄 ggml 的表达式而不换算参数顺序，整条多项式
+就反了。**
+
+`exp_ggml_scalar` 的第一版就是这么错的：`z = R * x + LOG2E`（应该是
+`x * log2(e) + R`），四个多项式项也整体反了 ⇒ `silu_ggml` 在 x86 上**把激活整个
+跳过**（conv/gate 的输出差 23% / 18%）。修法是每一处都写成 `b.mul_add(c, a)`，
+并把这一条钉在函数注释里（PR #306，`d6a46996`）。
+
+**为什么值得单列**：这个错**不会**表现为"精度差一点"，而是表现为"某一层算错了"——
+在 x86 上（AVX2 路径与标量路径分叉）只有一部分机器受影响，很容易被当成数值噪声
+放过。**教训**：从 C/ACLE 往 Rust 转写任何 `fma` 时，先把参数顺序换算成
+`a + b*c` 的形式再写，并准备一个"激活有没有被跳过"这种**结构性**检查，而不是只看
+误差大小。
 
 ---
 
@@ -713,6 +737,37 @@ Q8_0 档不受影响（128×128 / 2 步 denoise 1.85~1.87 s，三次一致）。
 128×128 / 2 步的 denoise 量到过 **1.86 s / 3.37 s / 8.35 s** 三次 ⇒ **性能数字
 必须多次测量**，单次读数不能写进文档。
 
+### 3.13 三个 `exp` 实现的饱和边界各不相同，但**不该**把它们对齐
+
+仓库里同时存在三个 `exp` 实现，饱和边界各不相同：
+
+| | x86 CPU（`exp_approx_avx2`） | ARM NEON | Vulkan shader（SiLU 路径 mode 0） |
+|---|---|---|---|
+| 入参处理 | clamp ±88（`FAST_EXP_CLAMP`） | **不 clamp**，`\|n\| > 126` 走慢路径 | clamp ±80（补偿算法要 `1/den` 保持正规数） |
+| 饱和后的值 | 一律 `1.6516363e38` | 跟随 `exp` 到最后一个有限 f32 | `5.5406225e34` |
+
+实测：x86 与 Intel iGPU 两列在**本机**测，NEON 一列是 aarch64 上的既有记录。
+
+**为什么不动它**：`exp_approx_avx2` 只有四个调用点、三个函数，且每个入参都被上游
+夹住了 —— `softmax` 先减行最大值（入参恒 ≤ 0）、`tanh` 先 clamp 到 ±10（入参恒在
+±20 内）、`silu` / `silu_mul` 的入参是 `-x`（无界，但只在 `x < −88` 处碰到 clamp，
+结果从 `-0` 变成 `x · 6.0546e-39`，即门控值自身的 2^-127）。⇒ 两种差异在模型里
+都看不见，**内核不动**。
+
+**不选"把 x86 也收到 ±80"的理由**：那能让 x86 在 `gate < −80` 也与 shader 逐位一致，
+但代价是 `(−88, −80)` 区间里 x86 SiLU lane 的相对误差从 −81 处的约 2 倍涨到 −88 处的
+约 3000 倍；而换来的"一致"只发生在双方结果都不超过 `|x| · 1.8e-35` 的区间。
+**不选"镜像 NEON 慢路径"的理由**：只是把那些 `x · 6e-39` 的 lane 变成标量尾部 lane
+已经给出的 `-0`。
+
+顺带在这轮里查出并修掉两件事：x86 上的守卫测试
+`avx2_exp_stays_finite_above_the_clamp` 本身就是红的（它的后 4 个参数落在标量尾部、
+走精确 `exp`，`exp(100) = inf` 触发它自己的断言）—— 该模块只在 x86_64 编译，CI 的
+过滤串又没跑到它，所以一直没人看见；以及 CI 的过滤串没覆盖到该模块。
+
+> 原始记录（含逐位测量的完整表格）见远端分支 `origin/docs/todo-083-kquant-hsum`
+> 的 TODO.md 改动；那一条已从 `TODO.md` 结案移出。
+
 ---
 
 ### 3.13 设备路径的成本常常在**每次 dispatch**，不在算术
@@ -865,6 +920,54 @@ Vulkan job 加了两条 `cargo check --locked --all-targets`（默认特性 + �
 
 **注意**：example 文件顶部虽有 `#![cfg(feature = "vulkan")]`，但那样整个 crate 会被
 cfg 空、`main` 消失，反而报 E0601 ⇒ 必须用 `required-features` 而不是文件内 cfg。
+
+### 4.9 llama trunk 的 per-token 循环审计：结论是「已经全是 SIMD」
+
+逐个审计 `src/models/llama/trunk/forward.rs` 里 per-token × per-layer 的算子：
+RMS norm grouped、Q8_0 / Q8_K 量化、BF16 × Q8 matmul、RoPE、KV 写入（F32 / F16）、
+Attention（F16 / F32）、残差加、silu_mul **本来就走 SIMD**。两处例外已修：
+
+- `embedding_scale` 的标量 `for v in x.iter_mut() { *v *= scale; }` → `vec_scale_f32`
+  （每个 token 省约 1.3 µs @ n_embd=1536，对总推理时间 < 0.1%）；
+- KV cache / scores 的缓冲尺寸从写死的 `512.min(cfg.n_ctx)` 改成
+  `cfg.n_ctx.min(max_context)`，并加了 `--max-context` CLI 参数（默认 8192）。
+
+**剩下的不是 SIMD 缺口**：autoregressive decode 时 per-row attention 是 sequential
+（依赖前面 token 的 KV），SIMD 不能跨 token 加速 ⇒ 那是 **batched prefill** 的事。
+同理，解码时 `n_out=1` 让所有 matmul kernel 的「按 n_out 切 rows」内并行失效
+（线程利用率 12.5%，1/8）——**这才是 autoregressive decode 慢的真凶**，不是 SIMD 缺位；
+llama.cpp 同样慢，别为了这个去换 kernel。
+
+### 4.10 token 维寄存器分块：让一次权重载入服务多个 token
+
+`BF16Kernel::forward_batched` / `F16Kernel::forward_batched` 原本是
+`for token in 0..n_tokens { self.forward(...) }` ⇒ 每个 token 重新载入一遍权重，
+权重流量是结果字节数的 n_tokens 倍。图像编辑的文本编码与去噪合计占端到端 ~95% 的
+时间，而算力利用率只有峰值的 ~11%——**不是算不动，是权重搬不过来**。
+
+三条路，只有一条可行：
+
+1. **在 kernel 内加 token 分块入口**（采用）：新增
+   `forward_batched_tiled(&self, input, output, n_in, n_out, ith, nth)`，对每个权重行
+   一次载入后用 NR 组累加器算 NR 个 token；调用方从「按 token 分区」改成「按行分区」。
+2. **调用方自建分块缓冲**：不改 kernel，把 NR 个 token 的输入打包成一行 ⇒ 权重布局
+   不匹配，等于把权重复制 NR 份。**不可行**。
+3. **转置权重为 token-major**：一次性重排权重，改动面大、加载变慢，且对 mmap 的 GGUF
+   不友好。
+
+**关键**：分块是纯粹的访存优化，不改权重精度、不改输入精度、不改累加顺序之外的任何
+数学 ⇒ **不触碰任何逐位对齐契约**（与仓库「重结合可以、近似不行」的原则相容）。
+
+**结果**（Apple M3 Max，kernel microbenchmark，32×2048×2048，10 次中位数）：aarch64 NEON
+的 BF16 四 token 分块 **3.48×**、F32 的 2D blocking + 4-token 权重复用 **3.69×**，
+两者输出**逐位相同**；F16 由通用 token-tiled 路径覆盖；x86 AVX2 侧同样已落地。
+
+**注意**：调用方改成按行分区后 dispatch 次数会变多（QKV 从 1 次变 3 次），净收益要连着
+dispatch 开销一起算。Q8_0 路径（`q8_0::dispatch`）已经按 NRC4 一次算 4 个**输出行**
+——那是正交的另一个分块维度，缺的是复用同一权重的**多个输入行**。
+
+**剩余**：AuK 的同类问题（`linear_into` 一调一次 token）仍在 TODO 的 Low Priority
+清单里，两条应共用同一个 kernel 侧分块实现。
 
 ---
 
