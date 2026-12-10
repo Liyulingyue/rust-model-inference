@@ -150,7 +150,7 @@ grep -rhoE "fn [a-z0-9_]*_ggml[a-z0-9_]*" --include=*.rs src/ \
 | 函数 | 位置 | 存在理由 | 收口方向 |
 | --- | --- | --- | --- |
 | `dot_f32_ggml` / `dot_f32_ggml_avx2` | `src/ops/dot.rs` | x86 上复刻 ggml 的 4 累加器归约；aarch64 上转发到 `dot_f32_neon`（与默认等价） | 保留：x86 对拍需要 |
-| `sum_sq_centered_f32_ggml` / `sum_sq_centered_f32_ggml_avx2` / `sum_sq_centered_f32_ggml_neon` | `src/ops/dot.rs` | 复刻 `ggml_vec_cvar_f32`：每 8（AVX2）/ 4（NEON）个平方先在 f32 lane 内归约，**只有每组的结果**才进入 f64 累加器；默认的 `sum_sq_centered_f32` 则把每个平方直接提升到 f64，更准但差一次舍入 | **生产**：Jina v5 Omni 音频塔的 LayerNorm 方差在用 ⇒ 保留 |
+| `sum_sq_centered_f32_ggml` / `sum_sq_centered_f32_ggml_avx2` / `sum_sq_centered_f32_ggml_neon` | `src/ops/dot.rs` | 复刻 `ggml_vec_cvar_f32`：每 8（AVX2）/ 4（NEON）个平方先在 f32 lane 内归约，**只有每组的结果**才进入 f64 累加器；默认的 `sum_sq_centered_f32` 则把每个平方直接提升到 f64，更准但差一次舍入 | **生产**：Jina v5 Omni 音频塔的 LayerNorm 方差在用 ⇒ 保留。该模型的**声明参考是 `llama.cpp @ b96806d`**（`docs/MODEL_LIST.md`），逐位一致是它的判据 ⇒ 落在「允许引入的四种情况」的**精确数值测试 / 行为对齐测试**。实测不用它的代价：投影 **767,944 / 768,000 个值不同**，最大绝对差 7.12e-2（尺度 42.55，相对 1.7e-3）。不改默认值是因为 `sum_sq_centered_f32` 是 `ops::nn` 层归一化与分组归一化的共享入口，为一个模型把仓库默认拉去跟 ggml 的结构走，正是本文档反对的方向 |
 | `dot_f16_ggml` / `dot_f16_ggml_avx2` / `dot_f16_f16_bytes_ggml` / `dot_f16_f16_bytes_ggml_avx2` | `src/ops/dot.rs` | ggml 的 F16 4 累加器 AVX2 归约 | **生产**：qwen3 / qwen35 视觉塔、gemma4 ASR、qwen_image_2_1 VAE、falcon_h1、hy_simulmt 在用 ⇒ 保留 |
 | `gelu_ggml_f32` / `gelu_ggml_f16` / `gelu_ggml_f16_inplace` | `src/ops/activation/gelu.rs` | ggml 的 tanh GELU，保持乘法顺序且不用 FMA | **生产**：minicpmv / qwen35 / zdt 视觉塔、longcat / ernie_image / qwen_image_2_1 DiT、gemma4 trunk 在用 ⇒ 保留 |
 | `silu_ggml` / `silu_ggml_inplace` | `src/ops/activation/silu.rs` | ggml 的多项式 `exp`，影响 softmax 掩码列是否恰好为 0 | nemotron 专属 |
