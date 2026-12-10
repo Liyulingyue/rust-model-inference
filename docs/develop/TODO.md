@@ -217,45 +217,6 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
 
 ## Medium Priority
 
-- [x] **ABot-World 0.5 Iris 仍有 7 种 DiT 存储格式、1280 × 704 默认画布与 Auto 后端未独立复现** —
-      2026-12-07 在第二台 aarch64 + NVIDIA 主机上从 ModelScope 真权重独立复现：BF16（CPU 与严格
-      Vulkan）、Q8_0（`--gguf` 独立 GGUF 解码参考）、FantasyDecoder 均 86/86 通过；扩展的
-      **9 block** 夹具（28 latent，block 6 起触发 21-latent 窗口淘汰）366/366 通过，最差
-      relative RMSE 1.35e-4，cosine 0.99999999；去掉 `--noise` 后运行时 RNG 与 PyTorch
-      生成器逐位一致；CLI 与 HTTP 的 MP4 字节相同。
-      复现时抓到严格 Vulkan 路径偶发返回错误投影（8 次坏 2 次，第一个坏在 umT5 文本塔），
-      已按 [TODO-044](#todo-044-mage-flow-的-gpu-路径-run-to-run-不确定投影的-dispatch-结果偶发不完整) 的既有办法修好（设备结果核对 + 重试 + CPU 兜底），
-      24 次连续严格 Vulkan 全部通过；代价是严格 Vulkan 墙钟 +65%。
-      **2026-12-08 补齐七种存储与 Auto 后端**（同一台主机、同一个 64 × 32 夹具）：F16 / F32 /
-      Q4_0 / Q4_1 / Q4_K / Q5_K / Q6_K 各 **86/86 通过**（float 档最差 relative RMSE 9.83e-05，
-      packed 档最差 1.99e-04）；BF16 的 `--compute auto`（设备路径）**86/86 通过**，最差 9.77e-05。
-      数值与口径见 `tools/oracle/abot_world_iris/validation.md` 的「The remaining DiT storages
-      and the Auto backend」一节。
-      **2026-12-08 当时的未覆盖项**：1280 × 704 默认画布（当时只评估耗时与显存，没有跑官方参考
-      的数值对照 —— 参考侧在本机 CPU 上跑这个画布要一小时以上）；2026-12-09 补齐，见下。
-      **2026-12-08 长会话的缓存增长（选项③已完成）**：同一台机器、同一 64 × 32 画布、BF16、
-      CPU，2 block（25 帧）与 30 block（361 帧）两次对照：**峰值 RSS 21 027 248 kB →
-      21 031 940 kB**（28 个 block 只多 4.7 MB），说明 21-latent 滚动窗口把缓存钉住了，
-      会话长度不累积状态；墙钟 14.09 s → 89.70 s（每个额外 block 约 2.7 s，线性）。
-      30 block 用的是运行时 RNG 而不是共享噪声文件（共享噪声要按 block 数给条目，而参考脚本
-      只到 9 block），运行时 RNG 与 PyTorch 生成器此前已逐位对齐。
-      **2026-12-09 默认画布（选项②已完成）**：1280 × 704（64 × 32 的 69 倍像素、440 倍 latent
-      token），BF16 + TAEW2.2 + `--compute auto`：墙钟 **2 h 28 min 49 s**、峰值 RSS
-      **45 669 960 kB**（43.6 GiB，对比 64 × 32 的 20.1 GiB），25 帧、178 个检查点。投影走
-      设备（`Q8_0 matmul: packed int8 dot product`），墙钟主要花在 host 侧 attention、VAE 解码
-      与严格路径的逐投影设备核对上。**参考侧之前根本跑不了这个画布** —— `run_reference.py` 把
-      64 × 32 写死并且会重写 request.json；现在加了 `--width/--height`（默认仍是旧画布，
-      已归档的运行不受影响）。
-      **2026-12-09 默认画布的数值对照（选项②补齐）**：参考侧在同一画布上 796 s 跑完；Rust 侧
-      **必须用参考侧的 `first.png` 与共享 noise.f32**（参考会按画布重写首帧），照此重跑
-      2 h 36 min 40 s、峰值 RSS 29 782 132 kB、25 帧、178 个检查点；对照 **86/86 通过**，
-      最差 relative RMSE **1.27e-03**、RGB **6.68e-04**（float 门槛 0.010 / 0.012）——
-      **偏差没有随画布变大**。第一次那次对照只有 11/86（首帧本身差 1.22），量的是两个不同
-      的输入，不是两个实现。
-      **本条结案**：七种存储、Auto 后端、默认画布、长会话的缓存增长都已覆盖；剩下的覆盖缺口
-      （默认画布的窗口淘汰、长交互会话的数值对照、非方形参考图）另开一条。
-      选项：① 用参考脚本已有的 `--gguf` 路径逐档补七种存储的独立解码对照（每档约 2 分钟，**已完成**）；
-      ② 单独评估默认画布的显存与耗时（**已完成**，数值对照也已完成）；③ 记录长会话下的 KV 缓存增长（**已完成**）。
 - [ ] **Iris 的默认画布窗口淘汰、长交互会话数值对照与非方形参考图仍未覆盖** — 2026-12-09
       从上一条拆出。上一条覆盖的是「固定输入的短 rollout 数值对照、请求处理与传输」，
       以下三项是它明确留下的边界（见 `tools/oracle/abot_world_iris/validation.md` 的
@@ -530,9 +491,25 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
 
 - [ ] **`get_f32_tensor` 重复 6 处**（暂不抽，等待 `RequiredTensor` trait 落地）。
 
-- [ ] 更多量化格式支持（Q4_K, Q5_K 等）
-- [ ] 完善 GGUfRS 导出功能
-- [ ] GGUF 导出支持
+- [ ] **量化格式：IQ2_XXS / IQ1_M / IQ1_S 三档的整链输出仍偏或乱** — K-quant 一族已经齐了
+      （Q2_K / Q3_K / Q4_K / Q5_K / Q6_K 在 [`docs/develop/OPTIMIZATION.md`](OPTIMIZATION.md)
+      §4 的矩阵里都是 ✅），剩下这三档：IQ2_XXS「输出偏」、IQ1_M 与 IQ1_S「输出乱」
+      ——单 block 与 llama.cpp 逐位一致，aarch64 的 NEON kernel 也已逐位对齐 llama.cpp 的
+      ARM kernel，所以问题不在 kernel 而在整链行为（IQ1_M / IQ1_S 的 1.75 / 1.5 bpw
+      精度本身）。选项：① 拿对应 GGUF + 参考权重复现 llama.cpp 的整链输出做对照；
+      ② 或明确写清「这三档只保证单 block 逐位，不保证整链质量」，并在转换器侧加警告
+      或收窄可选类型。
+- [ ] **GGUfRS 的 V2：组件 role 扩展、CLI 的 `verify` / `info`、release 流水线** —
+      **导出本身已经可用**（`src/format/ggufrs.rs` 的 `export_ggufrs` +
+      `src/bin/ggufrs.rs` 的 `ggufrs export --llm … [--mmproj …] --output …`，
+      契约见 [`docs/develop/GGUFRS.md`](GGUFRS.md) 的「导出与发布」），所以这条剩下的
+      是 V2 的四步（GGUFRS.md §「V2 待办（按依赖顺序）」）：① role 枚举扩展
+      （diffusion / text-encoder / vae / audio-encoder / audio-decoder / omni），
+      V1 硬性限定「恰好一个 LLM + 最多一个 mmproj」；② CLI 补 `verify` / `info`
+      子命令（底层 `GgufrsFile::verify_all` 与 `components()` 已就绪，差胶水）；
+      ③ release 流水线接入打包，并以 `verify_all` 作为发版前门禁；
+      ④ 远期 HF 直转原型。
+
 - [ ] **ZDTaichu5.0 mmproj 的位置嵌入与归一化和上游 PyTorch 不一致** — 上游把 128x128
       位置表用 `align_corners=False` 插值到 32x32，而第三方 GGUF 转换用的是
       `align_corners=True`（实测该插值与 GGUF 的 `v.position_embd.weight` **逐位一致**，
@@ -1025,95 +1002,6 @@ FunASR VAD 部分关闭。
 
 注意：**这一条不修第 2 条**（vision 输出已证逐位相同）。
 
-### TODO-019: token 维寄存器分块，消除 per-token 权重重读
-
-**状态（2026-12-03）**：**选项 1 已落地（x86 AVX2）**，**aarch64 侧也补齐了**。
-F16 的 tiled 为可移植标量实现（`dot_f16_f16_bytes` 自带 NEON dispatch），aarch64
-上已生效；BF16 / F32 的 NEON tiled kernel 已实现并通过逐位回归（见清单一节
-"BF16 / F32 的 NEON token-tiled batched"条目——与 IQ NEON kernel 移植是两件不同
-的 kernel 工作）。
-
-**目标**：让一次权重载入服务多个 token，把权重流量除以分块宽度 NR。图像编辑的文本
-编码与去噪合计占端到端 ~95% 的时间，而算力利用率只有峰值的 ~11%——不是算不动，是
-权重搬不过来。
-
-#### 现状
-
-`BF16Kernel::forward_batched`（`src/ops/kernel/bf16/mod.rs`）与
-`F16Kernel::forward_batched`（`src/ops/kernel/f16/mod.rs`）都是：
-
-```rust
-for token in 0..n_tokens {
-    self.forward(&input[token * n_in..], &mut output[token * n_out..], ...);
-}
-```
-
-每个 token 独立做一次 matmul，**整个权重矩阵每个 token 从 DRAM 重读一遍**。
-`qwen3::trunk::text_encode_forward` 的 `project_tokens`（本分支新加，按 token 分区到
-`ComputePool`）虽然把并行度做上去了，但每个 token 内部仍是
-`forward_prepared(..., 0, 1)` 的单行调用，权重流量一分没省。
-`longcat::dit::Layer::forward` 是同样的 `chunks_exact` 逐 token 结构。
-`qwen35::vision::matmul_weight_batch_pooled` 同理——分区解决并行度，不解决流量。
-
-以 LongCat 文本编码（Qwen2.5-VL-7B，512 token）估算：每层 7 个投影、单投影权重
-3584×3584×2 B ≈ 25.7 MB，512 token × 7 × 25.7 MB ≈ **2.6 TB** 权重流量。
-
-#### 影响
-
-本机（20 核 aarch64，`target-cpu=native`，release-fast）Turbo 32×32 / seed 42 / 20 线程：
-
-| 阶段 | 耗时 |
-|---|---|
-| 文本编码（512 tok） | 158 s |
-| 去噪 | 291 s/步 |
-| vision | 22.6 s |
-| VAE | 0.10 s |
-
-文本编码 158 s 跑约 7.3 TFLOP ≈ **46 GFLOP/s**，相对 20 核 NEON 峰值（~400 GFLOP/s）
-只有 **~11%**。分块宽度 NR=4 理论上把权重流量除以 4。
-
-#### 何时触发
-
-任何 prefill / 多 token 场景（图像编辑的文本编码与去噪、embedding、batched prefill）。
-**autoregressive 单 token decode 不受影响**（n_tokens=1，没有可复用的维度），
-所以这条不影响生成速度，只影响 prefill。
-
-#### 选项
-
-1. **在 kernel 内加 token 分块入口**（推荐）。新增
-   `forward_batched_tiled(&self, input, output, n_in, n_out, ith, nth)`：对每个权重行，
-   一次载入后用 NR 组累加器算 NR 个 token，然后 `ith/nth` 按**输出行**分区。
-   调用方把现有的"按 token 分区"改成"按行分区 + kernel 内部分块"。
-2. **调用方自建分块缓冲**。不改 kernel，在模型层把 NR 个 token 的输入打包成一个
-   `n_in*NR` 的行——但这会改变 matmul 的数学形状（N 那维变成假的），权重布局不匹配，
-   实际等于把权重复制 NR 份。**不可行**。
-3. **转置权重为 token-major**。一次性重排权重让 token 维连续。改动面大、加载变慢，
-   且对 mmap 的 GGUF 不友好。
-
-#### 推荐
-
-选项 1。理由：分块是纯粹的访存优化，不改权重精度、不改输入精度、不改累加顺序之外的
-任何数学，因此**不触碰任何逐位对齐契约**——与本分支已建立的"重结合可以、近似不行"
-原则相容。
-
-**阶段性实现（2026-11-22 / 2026-12-03）**：aarch64 NEON 的 BF16 `forward_batched` 已接入四
-token 分块，单行算术顺序保持不变，并增加了 batched 与逐行路径的逐位回归。F16 已
-由通用 token-tiled 路径覆盖。Apple M3 Max 上直接 kernel microbenchmark
-（32×2048×2048，10 次中位数）测得 BF16 **3.48×**，输出逐位相同。F32 的 NEON
-tiled kernel 于 2026-12-03 补齐（2D blocking + 4-token 权重复用），本机
-（20 核 aarch64）同形状 microbenchmark 测得 **3.69×**，输出逐位相同。
-
-实施注意：
-- `project_tokens` 当前按 token 分区，改成按行分区后 dispatch 次数会变多
-  （QKV 从 1 次变 3 次）。需要权衡 dispatch 开销与流量节省，NR=4 时预计净收益为正。
-- Q8_0 路径（`q8_0::dispatch`）已经按 NRC4 一次算 4 个**输出行**，思路相同；
-  缺的是复用同一权重的**多个输入行**，两者是正交的分块维度。
-- 与 vision 迁到 ComputePool 的工作相关但**不同**：那条解决线程池归属，这条解决权重流量。
-  建议先做这条——它不依赖线程池迁移。
-- AuK 那边已记了同类问题（"Per-token matmul batching（`linear_into` 一调一次 token，
-  瓶颈）"），两条应共用同一个 kernel 侧分块实现。
-
-
 ## 归档：已完成适配的模型
 
 已完成适配的模型，其**契约**（张量名、形状、参考 pin、复现命令）都在各自的
@@ -1219,35 +1107,6 @@ int32 点积都精确、无 lane 可饱和），测试守住了这个断言。**
 测试（复用 `avxvnni.rs` 的 3 测试模板：uniform / ±127 极端值 / 真实权重）通过后才能接
 dispatch——`vpdpbssd` 在有该 CPUID 的机器上语义更简单（无 sign fixup），但**没实测过的
 kernel 不接线**的纪律不变。
-
-### TODO-LLAMA-PER-TOKEN-SIMD化
-
-**目标**：扫描 `src/models/llama/trunk/forward.rs` 仍为 scalar 的 per-token 小循环，
-逐个替换为 SIMD 版本。AVX2/FMA/NEON 已覆盖 `vec_scale_f32` / `vec_add_into` / `vec_mad_f32` 等基础算子。
-
-**已审计的热点**（per token × per layer）：
-
-| 操作 | 当前 | 行号 | 优化 |
-|---|---|---|---|
-| RMS norm grouped | ✅ SIMD via `rms_norm_grouped` → `scale_mul_avx2` | 462, 750 | - |
-| Q8_0 quantize | ✅ SIMD via `quantize_q8_0_into_avx2` | 464, 766 | - |
-| Q8_K quantize | ✅ SIMD via `quantize_row_q8_k_avx2` | 472, 772 | - |
-| BF16 × Q8 matmul | ✅ AVX2 (`matmul_bf16_vs_q8_avx2`) | 484, 702, 804 | - |
-| **Embedding scale** | ❌ scalar `for v in x.iter_mut() { *v *= scale; }` | 419-422 | ✅ **已替换为 `vec_scale_f32`**（commit 见 K2check 分支） |
-| RoPE (k2-horizon neox) | ✅ SIMD `rope_neox_inplace_avx2` | 528-544 | - |
-| KV cache write (F32) | ✅ `copy_from_slice` (memcpy → SIMD 路径) | 577-583 | - |
-| KV cache write (F16) | ✅ `f32_slice_to_f16_avx2` (F16C) | 559-568 | - |
-| Attention (F16) | ✅ SIMD `dot_f16_f32`, `vec_mad_f16_f32`, `vec_scale_f32` | 609-630 | - |
-| Attention (F32) | ✅ SIMD `dot_f32`, `vec_mad_f32` | 636+ | - |
-| Residual add | ✅ `vec_add_into`, `vec_mad_f32` | 720-724, 910-914 | - |
-| silu_mul | ✅ SIMD `silu_mul_approx_inplace` | 831, 840 | - |
-| **KV cache / scores buffer size** | ❌ hardcoded `512.min(cfg.n_ctx)` + `[0.0f32; 512]` | 117, 941 | ✅ **已替换为 `cfg.n_ctx.min(max_context)` + `vec![0.0f32; max_ctx]`**（`--max-context` CLI 参数，默认 8192，见 [`docs/usage/hunyuan.md`](../usage/hunyuan.md)） |
-
-**结论**：除 `embedding_scale` 外 llama trunk 已是 SIMD 化。`embedding_scale` 修复已落地 K2check 分支
-（每个 token 节省约 1.3 µs @ n_embd=1536，对总推理时间影响 < 0.1%）。
-
-剩余 per-row attention 在 autoregressive decode 时是 sequential（依赖前面 token 的 KV），
-SIMD 不能跨 token 加速——这部分要看 [TODO-010](#todo-010-prefill-runtime-通用化避免每个模型重复实现-chunk-调度) batched prefill。
 
 ### LLama trunk matmul 真实瓶颈（per-token）
 
@@ -3229,36 +3088,6 @@ Nemotron 的 `attach_gpu` 只有 `src/models/nemotron_h/trunk/runtime.rs`
 **关联**：`src/app/jev/`、`src/models/*/trunk/forward.rs` 的
 `run_forward_logits_*`、`src/models/nemotron_h/trunk/runtime.rs`、
 `docs/usage/jev.md`、TODO-053（30B 适配）。
-
-### TODO-065: Vela3 的 F32 权重路径每次投影都整份拷贝
-
-**状态**：⚠️ 已知缺口，未排期。
-
-**现象**：`src/models/vela3/tensor.rs` 的 `linear()` 用
-`QuantizedTensor::from_bytes` 把权重交给共享投影器。F16 与 BF16 走
-`QuantizedTensor::F16`/`BF16` 变体，只借用 mmap 的字节切片；**F32 走
-`QuantizedTensor::F32` 变体，会把整份权重 `collect()` 成一份
-`Vec<f32>`**（`src/ops/kernel/quantized_tensor.rs` 的 `from_bytes`）。
-
-`linear()` 在 `models/vela3/d3.rs` 的 `project()` 里被调用，而
-`project()` 每层每投影调一次（q/k/v/o、MLP gate/up、LoRA 的 A/B 各一次），
-于是 F32 变体（`vela3-d3-lite-f32`、`vela3-d3-turbo-f32` 等诊断
-产物）会反复拷贝整份权重。
-
-**为什么现在不严重**：发布的 Vela3 权重是 BF16（README 的
-`--stream-f32-weights` 一节写明「先检查每个源张量都是 BF16」），走的是
-零拷贝路径，所以**生产默认不受影响**；只有 F32 诊断变体会慢。
-
-**方向**（未定）：
-
-1. 让 `QuantizedTensor::F32` 也借用字节切片，kernel 侧按需解释
-   little-endian F32；这是共享算子的改动，影响所有用 F32 的模型。
-2. 或者在 Vela3 侧把 F32 权重在加载期就转成一次性的 `Vec<f32>` 并
-   复用，而不是每次 `linear()` 重新构造。
-3. 验收：F32 变体在固定请求上的墙钟不随投影次数线性增长。
-
-**关联**：`src/models/vela3/tensor.rs`、
-`src/ops/kernel/quantized_tensor.rs`、`tools/oracle/vela3/README.md`。
 
 ### TODO-066: 严格 Vulkan 抓不到「投影静默回落 CPU」
 
