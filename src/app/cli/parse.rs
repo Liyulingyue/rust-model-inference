@@ -435,9 +435,17 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
                 i += 1;
             }
             "--threads" => {
-                if i + 1 < args.len() {
-                    options.threads = args[i + 1].parse().unwrap_or(0);
+                if let Some(value) = args.get(i + 1) {
+                    match value.parse() {
+                        Ok(threads) => options.threads = threads,
+                        Err(_) => {
+                            options.threads = 0;
+                            options.invalid_threads = true;
+                        }
+                    }
                     i += 1;
+                } else {
+                    options.invalid_threads = true;
                 }
             }
             "--dump-logits" => options.dump_logits = true,

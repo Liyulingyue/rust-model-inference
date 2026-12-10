@@ -13,8 +13,8 @@ pub fn validate_flags(options: &CliOptions, serving: bool) -> Result<(), String>
                 .into(),
         );
     }
-    if options.threads > 256 {
-        return Err("World-action prediction supports at most 256 --threads".into());
+    if options.invalid_threads || options.threads > 256 {
+        return Err("World-action --threads requires an integer from 0 to 256".into());
     }
     for flag in &options.supplied_flags {
         match flag.as_str() {

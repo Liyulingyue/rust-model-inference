@@ -205,11 +205,16 @@ impl Engine {
         let input = request
             .prepare(&self.config, &self.sampling)
             .map_err(PredictError::Input)?;
-        self.sample(input, policy).map_err(PredictError::Execution)
+        self.sample(input, policy)
     }
 
-    fn sample(&self, input: request::Input, policy: ComputePolicy) -> Result<Prediction, String> {
-        self.validate_backend(policy)?;
+    fn sample(
+        &self,
+        input: request::Input,
+        policy: ComputePolicy,
+    ) -> Result<Prediction, PredictError> {
+        self.validate_backend(policy)
+            .map_err(PredictError::Execution)?;
         let cfg = &self.config;
         let text_rows = if input.null_text {
             cfg.null_text_length
@@ -239,14 +244,16 @@ impl Engine {
         let mut action = input.action_noise.clone();
         constrain(&input, cfg.video_dim, &mut video, &mut action);
         for step in 0..input.steps {
-            let [dv, da] = dit.forward(
-                &mut ex,
-                self.weights.get(),
-                &input,
-                &video,
-                &action,
-                [vg.levels[step], ag.levels[step]],
-            )?;
+            let [dv, da] = dit
+                .forward(
+                    &mut ex,
+                    self.weights.get(),
+                    &input,
+                    &video,
+                    &action,
+                    [vg.levels[step], ag.levels[step]],
+                )
+                .map_err(PredictError::Execution)?;
             for (state, velocity, grid) in [(&mut video, dv, &vg), (&mut action, da, &ag)] {
                 if uniform {
                     for (cell, v) in state.iter_mut().zip(velocity) {
@@ -260,10 +267,10 @@ impl Engine {
             }
             constrain(&input, cfg.video_dim, &mut video, &mut action);
             if video.iter().chain(&action).any(|x| !x.is_finite()) {
-                return Err(format!(
+                return Err(PredictError::Execution(format!(
                     "Motubrain returned non-finite values at step {}",
                     step + 1
-                ));
+                )));
             }
             trace("motubrain2.sample.video", None, cfg.video_dim, &video);
             trace("motubrain2.sample.action", None, cfg.action_dim, &action);

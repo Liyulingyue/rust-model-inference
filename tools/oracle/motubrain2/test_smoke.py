@@ -12,6 +12,7 @@ FIXTURE = ROOT / "target/motubrain2-contract"
 MODEL = FIXTURE / "tiny/f32.gguf"
 REQUEST = FIXTURE / "tiny-request.json"
 REFERENCE = FIXTURE / "tiny-ref-f32.json"
+BIN_DIR = ROOT / "target/release-fast"
 
 pytestmark = pytest.mark.skipif(
     not all(path.is_file() for path in (MODEL, REQUEST, REFERENCE)),
@@ -19,9 +20,9 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def smoke(output, *flags):
+def smoke(output, *flags, model=MODEL):
     return subprocess.run(
-        [sys.executable, SMOKE, MODEL, REQUEST, output, "--compute", "cpu",
+        [sys.executable, SMOKE, model, REQUEST, output, "--compute", "cpu",
          "--threads", "2", "--timeout", "30", *flags],
         cwd=ROOT, capture_output=True, text=True, timeout=60,
     )
@@ -32,8 +33,13 @@ def smoke(output, *flags):
             for name in ("rust-model-inference", "rust-model-server")),
     reason="requires both release-fast binaries",
 )
-def test_real_tiny_cli_and_http_report_compute_and_route_contract(tmp_path):
-    result = smoke(tmp_path, "--reference", REFERENCE, "--gate", "f32")
+@pytest.mark.parametrize("storage", ("f32", "f16", "q4_0"))
+def test_real_tiny_cli_and_http_report_compute_and_route_contract(tmp_path, storage):
+    model = FIXTURE / "tiny" / f"{storage}.gguf"
+    reference = FIXTURE / f"tiny-ref-{storage}.json"
+    if not (model.is_file() and reference.is_file()):
+        pytest.skip(f"requires the Motubrain {storage} fixture and reference")
+    result = smoke(tmp_path, "--reference", reference, "--gate", "f32", model=model)
     assert result.returncode == 0, result.stderr or result.stdout
     report = json.loads((tmp_path / "report.json").read_text())
     for side in ("cli", "http"):
@@ -41,7 +47,11 @@ def test_real_tiny_cli_and_http_report_compute_and_route_contract(tmp_path):
         assert report[side]["seconds"] > 0
         assert report[side]["backend"] == "Cpu"
         assert report[side]["device_linears"] == report[side]["device_attention"] == 0
-        assert report["reference_comparisons"][side]["passed"]
+        comparison = report["reference_comparisons"][side]
+        assert comparison["passed"]
+        # The small graph can isolate accidental F16 or Q8 activation
+        # rounding because the reference decodes the very same weights.
+        assert max(stream["max_abs"] for stream in comparison["metrics"].values()) < 1e-5
     assert report["http"]["startup_seconds"] > 0
     assert report["http"]["status"] == 200
     checks = report["http"]["checks"]
@@ -53,6 +63,31 @@ def test_real_tiny_cli_and_http_report_compute_and_route_contract(tmp_path):
     assert report["cli_vs_http"]["passed"]
     assert (tmp_path / "cli.json").is_file()
     assert (tmp_path / "http.json").is_file()
+
+
+@pytest.mark.parametrize("serving", (False, True), ids=("cli", "server"))
+@pytest.mark.parametrize("value", ([], ["bad"], ["--image-upscale"]), ids=("missing", "invalid", "flag"))
+def test_world_action_rejects_invalid_thread_argument(serving, value):
+    binary = BIN_DIR / ("rust-model-server" if serving else "rust-model-inference")
+    if not binary.is_file():
+        pytest.skip(f"requires {binary.name}")
+    command = [binary, "--model", MODEL]
+    if serving:
+        command += ["--host", "127.0.0.1", "--port", "0"]
+    else:
+        command += ["--world-action-request", REQUEST]
+    with subprocess.Popen(
+        [*command, "--threads", *value], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    ) as process:
+        try:
+            stdout, stderr = process.communicate(timeout=2)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
+    assert process.returncode != 0
+    assert b"--threads" in stderr, stderr.decode()
+    assert not stdout
 
 
 @pytest.mark.parametrize(("delta", "exit_code"), [(1e-6, 0), (0.2, 1)])

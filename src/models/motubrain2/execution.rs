@@ -1,4 +1,5 @@
 use super::weights::Matrix;
+use super::PredictError;
 use crate::compute::linear::LinearExecutor;
 use crate::compute::{ComputePolicy, UsedBackend};
 use crate::core::thread_pool::ComputePool;
@@ -27,7 +28,7 @@ impl<'a> Execution<'a> {
         width: usize,
         query_rows: usize,
         key_rows: usize,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, PredictError> {
         let policy = if crate::ops::scalar_mode() || !cfg!(feature = "vulkan") {
             ComputePolicy::Cpu
         } else {
@@ -36,18 +37,42 @@ impl<'a> Execution<'a> {
         #[cfg(not(feature = "vulkan"))]
         let _ = (width, query_rows, key_rows);
         #[cfg(feature = "vulkan")]
-        let (policy, attention) = match policy.context().map_err(|e| e.to_string())? {
-            Some(context) => match crate::vulkan::ops::AttentionRuntime::new(
-                context,
-                (query_rows.min(256) * width, key_rows * width),
-            ) {
-                Ok(runtime) => (policy, Some(runtime)),
-                Err(error) if policy == ComputePolicy::Auto => {
+        let (policy, attention) = match policy
+            .context()
+            .map_err(|e| PredictError::Execution(e.to_string()))?
+        {
+            Some(context) => {
+                let q = query_rows.min(256) * width;
+                let kv = key_rows * width;
+                // The shared arena places Q, K, V and output at 16-byte boundaries.
+                let required =
+                    (q.next_multiple_of(4) + 2 * kv.next_multiple_of(4) + q) * size_of::<f32>();
+                let available = context.max_storage_buffer_range();
+                if required > available {
+                    let error = format!(
+                        "Motubrain Vulkan needs a {required}-byte attention buffer for this request, but {} supports {available} bytes (maxStorageBufferRange)",
+                        context.device_name(),
+                    );
+                    if policy == ComputePolicy::Vulkan {
+                        return Err(PredictError::Input(error));
+                    }
                     log::info!("Motubrain attention on CPU: {error}");
                     (policy, None)
+                } else {
+                    match crate::vulkan::ops::AttentionRuntime::new(context, (q, kv)) {
+                        Ok(runtime) => (policy, Some(runtime)),
+                        Err(error) if policy == ComputePolicy::Auto => {
+                            log::info!("Motubrain attention on CPU: {error}");
+                            (policy, None)
+                        }
+                        Err(error) => {
+                            return Err(PredictError::Execution(format!(
+                                "Motubrain Vulkan attention: {error}"
+                            )));
+                        }
+                    }
                 }
-                Err(error) => return Err(format!("Motubrain Vulkan attention: {error}")),
-            },
+            }
             None => (ComputePolicy::Cpu, None),
         };
         Ok(Self {
@@ -189,5 +214,41 @@ impl<'m, 'w> Projections<'m, 'w> {
             }
         }
         Ok(output)
+    }
+}
+
+#[cfg(all(test, feature = "vulkan"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn strict_attention_capacity_error_identifies_required_and_available_bytes() {
+        let policy = ComputePolicy::Vulkan;
+        let context = policy.context().unwrap().unwrap();
+        let available = context.max_storage_buffer_range();
+        let width = 4096;
+        let bytes_per_row = width * size_of::<f32>();
+        let key_rows = available / (2 * bytes_per_row) + 1;
+        let required = 2 * (1 + key_rows) * bytes_per_row;
+        let pool = Arc::new(ComputePool::new(1));
+        let attention_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+
+        let error = match Execution::new(policy, pool, &attention_pool, width, 1, key_rows) {
+            Err(PredictError::Input(error)) => error,
+            Err(error) => panic!("unexpected error: {error}"),
+            Ok(_) => panic!("strict Vulkan accepted an oversized attention arena"),
+        };
+        assert!(
+            error.contains(&format!("{required}-byte attention buffer")),
+            "{error}"
+        );
+        assert!(
+            error.contains(&format!("supports {available} bytes")),
+            "{error}"
+        );
     }
 }

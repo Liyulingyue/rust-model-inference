@@ -46,12 +46,12 @@ impl Storage {
 
 pub(super) struct Matrix<'a> {
     pub linear: Linear<'a>,
-    f16_tail: bool,
+    decode_weight_only: bool,
 }
 
 impl<'a> Matrix<'a> {
     pub fn binding(&self) -> LinearBinding<'_, 'a> {
-        if self.f16_tail {
+        if self.decode_weight_only {
             self.linear.weight_only_binding()
         } else {
             self.linear.binding()
@@ -171,11 +171,12 @@ impl<'a> Weights<'a> {
             {
                 return Err(format!("Non-finite Motubrain bias: {name}"));
             }
-            // F16 is a storage variant. Keep the graph's F32 activations. Tail
-            // widths use shared weight-only decoding on both CPU and device.
+            // F16 and block quantization are storage choices. Use the shared
+            // weight-only executor to preserve F32 activations, including
+            // batches where the prepared F16 path rounds them to F16.
             Ok(Matrix {
-                linear: layer.with_f32_activations(),
-                f16_tail: kind == GGMLType::F16 && input % 32 != 0,
+                linear: layer,
+                decode_weight_only: kind == GGMLType::F16 || kind.type_traits().0 > 1,
             })
         };
         let input = InputWeights {
