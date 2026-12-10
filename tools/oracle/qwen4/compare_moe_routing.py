@@ -148,11 +148,36 @@ def main():
     for name in NAMES:
         max_abs, rel = worst[name]
         print(f"  {name:24s} max_abs={max_abs:.6g} rel_rmse={rel:.6g}")
-    print(f"top-k disagreements: {len(topk_diff)}")
-    for layer, step, overlap, left, right in topk_diff[:20]:
-        print(f"  layer {layer} step {step}: overlap {overlap}/8")
-        print(f"    host:   {left}")
-        print(f"    device: {right}")
+    total = sum(len(entry["steps"]) for entry in table)
+    same = sum(1 for entry in table for step in entry["steps"] if step["same"])
+    print(f"top-k: {same}/{total} steps agree")
+    # The first disagreement matters most: everything after it is a
+    # different generation, so the numbers below it are not comparable.
+    first = None
+    for entry in table:
+        for step in entry["steps"]:
+            if not step["same"]:
+                first = (entry["layer"], step)
+                break
+        if first:
+            break
+    if first:
+        layer, step = first
+        print(f"first top-k disagreement: layer {layer} step {step['step']} (overlap {step['overlap']}/8)")
+        print(f"    host:   {step['ids']}")
+        print(f"    device: {step['device']}")
+        entry = next((e for e in table if e["layer"] == layer), None)
+        if entry:
+            print(f"    layer {layer} logits: {entry['ffn_moe_logits']}")
+            print(f"    layer {layer} probs:  {entry['ffn_moe_probs']}")
+    else:
+        print("the top-k agrees everywhere")
+    if topk_diff:
+        print(f"top-k disagreements: {len(topk_diff)}")
+        for layer, step, overlap, left, right in topk_diff[:10]:
+            print(f"  layer {layer} step {step}: overlap {overlap}/8")
+            print(f"    host:   {left}")
+            print(f"    device: {right}")
     if args.json:
         args.json.write_text(
             json.dumps(table, ensure_ascii=False, indent=2, allow_nan=False) + "\n",

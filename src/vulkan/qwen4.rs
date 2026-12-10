@@ -368,7 +368,7 @@ fn trace_router(
     let width = runtime.width();
     let mut logits = vec![0.0f32; rows * experts];
     let mut probs = vec![0.0f32; rows * experts];
-    let mut ids = vec![0.0f32; rows * used];
+    let mut ids = vec![0u32; rows * used];
     let mut normalized = vec![0.0f32; rows * used];
     let mut scaled = vec![0.0f32; rows * used];
     if runtime
@@ -404,10 +404,7 @@ fn trace_router(
             step,
             &probs[row * experts..(row + 1) * experts],
         );
-        let slot_ids: Vec<u32> = ids[row * used..(row + 1) * used]
-            .iter()
-            .map(|value| *value as u32)
-            .collect();
+        let slot_ids: Vec<u32> = ids[row * used..(row + 1) * used].to_vec();
         trace::ids("ffn_moe_topk", layer, step, &slot_ids);
         trace::layer_1d(
             "ffn_moe_weights_norm",

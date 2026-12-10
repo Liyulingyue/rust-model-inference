@@ -465,7 +465,7 @@ impl MoeRuntime {
         rows: usize,
         logits: &mut [f32],
         probs: &mut [f32],
-        ids: &mut [f32],
+        ids: &mut [u32],
         normalized: &mut [f32],
         scaled: &mut [f32],
     ) -> Result<(), VulkanError> {
@@ -475,9 +475,16 @@ impl MoeRuntime {
         self.runtime
             .ops
             .read_f32_into(self.probs, &mut probs[..rows * self.experts])?;
-        self.runtime
-            .ops
-            .read_f32_into(self.ids, &mut ids[..rows * self.used])?;
+        // The IDs are the one part of the router's output that is not a
+        // float: the kernel writes them as the bit patterns of integers, so
+        // they come back through the float read and are turned back into
+        // integers here. Reading them as floats and casting would truncate
+        // every expert to zero.
+        let mut raw = vec![0.0f32; rows * self.used];
+        self.runtime.ops.read_f32_into(self.ids, &mut raw)?;
+        for (slot, value) in ids.iter_mut().zip(raw.iter()) {
+            *slot = value.to_bits();
+        }
         self.runtime
             .ops
             .read_f32_into(self.normalized, &mut normalized[..rows * self.used])?;

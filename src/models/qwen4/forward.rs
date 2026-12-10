@@ -12,10 +12,10 @@
 
 use crate::core::scratchpad::KvCache;
 use crate::core::thread_pool::ComputePool;
-use crate::models::qwen35::trunk::config::Qwen4Params;
+use crate::models::qwen35::trunk::config::{Qwen35Moe, Qwen4Params};
 use crate::models::qwen35::trunk::moe::forward_qwen35moe_token;
 use crate::models::qwen35::trunk::scratch::Qwen35Scratchpad;
-use crate::models::qwen35::trunk::weights::HybridTrunk;
+use crate::models::qwen35::trunk::weights::{HybridTrunk, Qwen35MoeWeights};
 use crate::ops::kernel::Weight;
 use crate::ops::{rms_norm_inplace, silu_inplace};
 
@@ -261,7 +261,13 @@ fn device_combine_and_mix(
 /// Run one layer's routed experts on the device.
 ///
 /// `Ok(false)` means the device path is off and the host owns the experts.
+///
+/// The device owns the routed experts only. The shared expert is a dense
+/// projection of the same width as the block input, and the host adds it
+/// here with the same code the host path uses, so the shared term is the
+/// same number in both paths.
 #[cfg(feature = "vulkan")]
+#[allow(clippy::too_many_arguments)]
 fn device_moe(
     scratch: &mut Qwen35Scratchpad,
     layer: usize,
@@ -269,19 +275,45 @@ fn device_moe(
     position: usize,
     width: usize,
     input: &[f32],
+    moe: &Qwen35MoeWeights<'_>,
+    moe_cfg: &Qwen35Moe,
+    pool: &ComputePool,
 ) -> Result<bool, String> {
     let Some(qwen4) = scratch.qwen4.as_mut() else {
         return Ok(false);
     };
-    let Some(moe) = qwen4.vulkan_moe.as_mut() else {
+    let Some(vulkan_moe) = qwen4.vulkan_moe.as_mut() else {
         return Ok(false);
     };
-    if moe.upload_only() {
+    if vulkan_moe.upload_only() {
         return Ok(false);
     }
     let mut output = vec![0.0f32; rows * width];
-    moe.forward(layer, rows, position, input, &mut output)?;
+    vulkan_moe.forward(layer, rows, position, input, &mut output)?;
     scratch.buf[..rows * width].copy_from_slice(&output);
+    // The shared expert, one token at a time: the host path does the same
+    // per token, and the block output is the routed term plus this.
+    for token in 0..rows {
+        let row = &input[token * width..(token + 1) * width];
+        let target = &mut scratch.buf[token * width..(token + 1) * width];
+        let gate = crate::models::qwen35::trunk::moe::shared_expert_gate(
+            moe,
+            row,
+            &mut scratch.prepared,
+            pool,
+        )?;
+        crate::models::qwen35::trunk::moe::add_shared_expert(
+            moe,
+            moe_cfg,
+            row,
+            target,
+            &mut scratch.prepared,
+            pool,
+            gate,
+            layer,
+            position + token,
+        )?;
+    }
     Ok(true)
 }
 
@@ -741,7 +773,9 @@ impl<'a> HybridTrunk<'a> {
             .ok_or("Qwen4 requires qwen35moe expert parameters")?;
         let moe_started = std::time::Instant::now();
         #[cfg(feature = "vulkan")]
-        let device_moe_done = device_moe(scratch, il, n_tokens, base, n_embd, &mixed)?;
+        let device_moe_done = device_moe(
+            scratch, il, n_tokens, base, n_embd, &mixed, moe, moe_cfg, pool,
+        )?;
         #[cfg(not(feature = "vulkan"))]
         let device_moe_done = false;
         if !device_moe_done {
