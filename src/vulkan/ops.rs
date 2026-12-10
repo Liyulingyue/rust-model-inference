@@ -1,5 +1,6 @@
 mod cached_attention;
 pub(crate) mod qwen4_hc;
+pub(crate) mod qwen4_moe;
 mod trellis;
 pub(crate) use cached_attention::CachedAttention;
 

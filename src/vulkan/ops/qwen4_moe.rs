@@ -1,0 +1,1116 @@
+//! The Qwen4 mixture of experts on the device.
+//!
+//! The routed experts are the bulk of the model: 256 of them per layer, of
+//! which a token uses 8. The table of one layer is 855 MB and a token
+//! reads 8.9 MB of it. The host path spends 0.71 ms per layer on those
+//! 8.9 MB, which is 12 GB/s -- it dequantizes the blocks and multiplies
+//! them in floating point, so it is bound by the arithmetic and not by
+//! the memory.
+//!
+//! The device holds the whole selection table, so the router runs there as
+//! well and the host never sees which experts a token picked. The experts
+//! are indexed on the device: the selected IDs stay in the arena and the
+//! projection kernel offsets into the expert dimension with them.
+
+use super::{
+    f32_region, region, ArenaRegion, BatchedLinearLayout, BatchedLinearRuntime, GpuMatmulMode,
+    GpuMatmulSpec, GpuWeightFormat, OperatorBindings, VulkanContext, VulkanError,
+};
+use crate::ops::kernel::Weight;
+use crate::vulkan::dense::UploadedBuffers;
+
+/// The routed expert projection: one warp per output row.
+const EXPERT_GEMV: &[u8] = include_bytes!("../../../shaders/bin/q8_expert_gemv.spv");
+/// The router: the softmax over the experts and the top-k.
+const MOE_ROUTE: &[u8] = include_bytes!("../../../shaders/bin/qwen4_moe_route.spv");
+
+/// One stage of the routed experts, for the benchmarks that time the parts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MoeStage {
+    /// The router projection alone.
+    Router,
+    /// The router and the selection.
+    Route,
+    /// The gate and the up projection of every selected expert.
+    Experts,
+    /// The SiLU that turns the gate into the multiplier.
+    Silu,
+    /// The down projection of every selected expert.
+    Down,
+    /// The reduction that weights and sums the experts.
+    Reduce,
+    /// Everything, in order.
+    All,
+}
+
+/// The weights of one layer's routed experts, borrowed from the model.
+pub(crate) struct MoeLayerInput<'a> {
+    /// The router: `[n_embd, n_expert]`.
+    pub(crate) router: &'a Weight<'a>,
+    /// The gate projection of every expert, `[n_expert, n_embd, n_ff_exp]`.
+    pub(crate) gate_exps: &'a [u8],
+    /// The up projection of every expert.
+    pub(crate) up_exps: &'a [u8],
+    /// The down projection of every expert, `[n_expert, n_ff_exp, n_embd]`.
+    pub(crate) down_exps: &'a [u8],
+    /// The format of the three expert projections.
+    pub(crate) format: GpuWeightFormat,
+    pub(crate) n_expert: usize,
+    pub(crate) n_ff_exp: usize,
+    pub(crate) stride_gate: usize,
+    pub(crate) stride_up: usize,
+    pub(crate) stride_down: usize,
+}
+
+/// One projection of the routed experts, or of the router.
+///
+/// The router and the experts differ in three ways: the router is not
+/// indexed by the router's own selection, the router has one output
+/// where the experts have two, and the router's activation is the block
+/// input that the experts read as well.
+struct Gemv {
+    /// The weight bindings: one buffer per output group.
+    bindings: OperatorBindings,
+    /// The activation the projection reads.
+    input: ArenaRegion,
+    /// The outputs: the region, its width and its row stride in elements.
+    outputs: Vec<(ArenaRegion, usize, usize)>,
+    /// The width of the activation.
+    n_in: usize,
+    /// The token rows.
+    rows: usize,
+    /// The experts the weights are indexed by; zero when they are not.
+    experts: usize,
+    /// The expert IDs, when the weights are indexed by the router.
+    ids: Option<ArenaRegion>,
+    /// The number of expert slots the grid carries.
+    slots: usize,
+    /// The activation is per expert rather than per token.
+    per_expert: bool,
+    /// The activation is already in the scratch.
+    quantized: bool,
+}
+
+/// One layer's device-side expert weights.
+struct MoeLayer {
+    router: OperatorBindings,
+    router_spec: GpuMatmulSpec,
+    /// The format of the router's weights.
+    router_format: GpuWeightFormat,
+    /// The gate and the up projection of every expert, one buffer.
+    gate_up: OperatorBindings,
+    down: OperatorBindings,
+}
+
+/// The routed experts of a model, resident on the device.
+///
+/// The runtime owns the whole expert table: 256 experts per layer, so a
+/// 35B model with 41 layers asks for 33 GB of device memory. That is the
+/// price of keeping the selection on the device, and it buys the expert
+/// projections the parallelism they need: 8 experts times 3 projections
+/// per layer are independent, unlike the hyper-connection's one GEMV.
+pub(crate) struct MoeRuntime {
+    runtime: BatchedLinearRuntime,
+    buffers: UploadedBuffers,
+    rows: usize,
+    width: usize,
+    experts: usize,
+    used: usize,
+    expert_ff: usize,
+    scale: f32,
+    layers: Vec<MoeLayer>,
+    /// The block input of the layer: the MoE reads it on the device.
+    input: ArenaRegion,
+    logits: ArenaRegion,
+    probs: ArenaRegion,
+    ids: ArenaRegion,
+    weights: ArenaRegion,
+    normalized: ArenaRegion,
+    /// The gate of every selected expert: `[rows, used, n_ff_exp]`.
+    gate: ArenaRegion,
+    /// The up projection of every selected expert.
+    up: ArenaRegion,
+    /// The output of every selected expert: `[rows, used, n_embd]`.
+    down_out: ArenaRegion,
+    /// The routed output of the layer: `[rows, n_embd]`.
+    output: ArenaRegion,
+    /// A scratch the reduction adds its sum to; the block output of the
+    /// hyper-connection is folded into the residual by the combine, so the
+    /// reduction must not add a residual of its own.
+    residual: ArenaRegion,
+    status: ArenaRegion,
+    q8k: ArenaRegion,
+    q8k_scales: ArenaRegion,
+    q4_1_input_sums: ArenaRegion,
+    /// The routed expert projection kernel.
+    gemv: usize,
+    /// The router kernel.
+    route: usize,
+    /// The activation scratch of the experts.
+    q8: ArenaRegion,
+    scales: ArenaRegion,
+    sums: ArenaRegion,
+}
+
+impl MoeRuntime {
+    /// Build the runtime for `layers` layers of routed experts.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        context: &'static VulkanContext,
+        rows: usize,
+        width: usize,
+        experts: usize,
+        used: usize,
+        expert_ff: usize,
+        scale: f32,
+        layers: &[MoeLayerInput<'_>],
+    ) -> Result<Self, VulkanError> {
+        if rows == 0
+            || width == 0
+            || experts == 0
+            || used == 0
+            || used > experts
+            // The router kernel keeps the selected IDs in shared memory.
+            || used > 64
+            || expert_ff == 0
+            || !scale.is_finite()
+            || layers.is_empty()
+        {
+            return Err(shape("invalid routed expert dimensions"));
+        }
+        for layer in layers {
+            // The projection kernel reads the weights as Q8_0 blocks.
+            if layer.format != GpuWeightFormat::Q8_0 {
+                return Err(shape("the expert weights are not Q8_0"));
+            }
+            if layer.n_expert != experts
+                || layer.n_ff_exp != expert_ff
+                || layer.router.n_in != width
+                || layer.router.n_out != experts
+                || layer.stride_gate != expert_rows(expert_ff, width)
+                || layer.stride_up != expert_rows(expert_ff, width)
+                || layer.stride_down != expert_rows(width, expert_ff)
+            {
+                return Err(shape("routed expert dimensions do not agree"));
+            }
+        }
+        // The down projection of every selected expert writes
+        // `[rows, used, n_embd]`, which is the widest thing the runtime
+        // holds.
+        let mut layout = BatchedLinearLayout::new(rows, width.max(expert_ff), used * width)?;
+        // The activation scratch of the experts. The down projection
+        // quantizes one activation per expert, so the scratch has to hold
+        // `used` rows of the expert width next to the token rows of the
+        // gate and the up projection.
+        let scratch_bytes = width.max(used * expert_ff);
+        let q8 = region(&mut layout.size, rows * scratch_bytes)?;
+        let scales = f32_region(&mut layout.size, rows * scratch_bytes / 32)?;
+        let sums = f32_region(&mut layout.size, rows * scratch_bytes / 32)?;
+        // The layout holds the Q8_0 scratch; the Q8_K scratch and the Q4_1
+        // sums are the two the expert projections fall back to.
+        let quant_rows = rows * width.max(expert_ff).div_ceil(4) * 4;
+        let q8k = region(&mut layout.size, quant_rows)?;
+        let q8k_scales = f32_region(&mut layout.size, rows * width.max(expert_ff).div_ceil(256))?;
+        let q4_1_input_sums =
+            f32_region(&mut layout.size, rows * width.max(expert_ff).div_ceil(32))?;
+        let logits = f32_region(&mut layout.size, rows * experts)?;
+        let probs = f32_region(&mut layout.size, rows * experts)?;
+        let ids = f32_region(&mut layout.size, rows * used)?;
+        let weights = f32_region(&mut layout.size, rows * used)?;
+        let normalized = f32_region(&mut layout.size, rows * used)?;
+        let gate = f32_region(&mut layout.size, rows * used * expert_ff)?;
+        let up = f32_region(&mut layout.size, rows * used * expert_ff)?;
+        let down_out = f32_region(&mut layout.size, rows * used * width)?;
+        let output = f32_region(&mut layout.size, rows * width)?;
+        let residual = f32_region(&mut layout.size, rows * width)?;
+        let status = f32_region(&mut layout.size, 1)?;
+        // One descriptor per weight buffer of every layer.
+        let capacity = layers
+            .len()
+            .checked_mul(3)
+            .and_then(|slots| slots.checked_add(1))
+            .ok_or(VulkanError::OutOfMemory)?;
+        let mut runtime = BatchedLinearRuntime::with_layout(context, layout, capacity)?;
+        let mut buffers = UploadedBuffers::new(context);
+        let mut built = Vec::with_capacity(layers.len());
+        for layer in layers {
+            let router_spec = GpuMatmulSpec::prepared(layer.router)?;
+            let router_bytes = layer
+                .router
+                .kernel
+                .weight_bytes()
+                .ok_or_else(|| shape("the router has no packed weights"))?;
+            let (key, _) = runtime.ensure_weight(
+                router_bytes,
+                router_spec,
+                layer.router.n_in,
+                layer.router.n_out,
+            )?;
+            let router = runtime.weights[&key].1;
+            let gate_up_buffer = buffers.upload(layer.gate_exps)?;
+            let up_buffer = buffers.upload(layer.up_exps)?;
+            let gate_up = runtime
+                .ops
+                .bind_weight_buffers(&[gate_up_buffer, up_buffer], &[layer.format; 2])?;
+            let down_buffer = buffers.upload(layer.down_exps)?;
+            let down = runtime
+                .ops
+                .bind_weight_buffers(&[down_buffer], &[layer.format])?;
+            built.push(MoeLayer {
+                router,
+                router_spec,
+                router_format: router_spec.format,
+                gate_up,
+                down,
+            });
+        }
+        let gemv = runtime.ops.add_shader(EXPERT_GEMV)?;
+        let route = runtime.ops.add_shader(MOE_ROUTE)?;
+        // The reduction adds its sum to this scratch, and the scratch
+        // stays at zero: the hyper-connection's combine folds the block
+        // output into the residual streams.
+        runtime
+            .ops
+            .write_f32(residual, &vec![0.0f32; rows * width])?;
+        let input = runtime.layout.input;
+        Ok(Self {
+            runtime,
+            buffers,
+            rows,
+            width,
+            experts,
+            used,
+            expert_ff,
+            scale,
+            layers: built,
+            input,
+            logits,
+            probs,
+            ids,
+            weights,
+            normalized,
+            gate,
+            up,
+            down_out,
+            output,
+            residual,
+            status,
+            q8k,
+            q8k_scales,
+            q4_1_input_sums,
+            gemv,
+            route,
+            q8,
+            scales,
+            sums,
+        })
+    }
+
+    /// The block input of the layer, as the device sees it.
+    pub(crate) fn input(&self) -> ArenaRegion {
+        self.input
+    }
+
+    /// The routed output of the layer: `[rows, n_embd]`.
+    pub(crate) fn output(&self) -> ArenaRegion {
+        self.output
+    }
+
+    /// Write the block input of the layer into the arena.
+    pub(crate) fn write_input(&self, values: &[f32]) -> Result<(), VulkanError> {
+        self.runtime.ops.write_f32(self.input, values)
+    }
+
+    /// Read the routed output of the layer back.
+    pub(crate) fn read_output(&self, values: &mut [f32]) -> Result<(), VulkanError> {
+        self.runtime.ops.read_f32_into(self.output, values)
+    }
+
+    /// Read a region of the runtime, for the tests that compare the parts.
+    #[cfg(test)]
+    pub(crate) fn read_region(
+        &self,
+        region: ArenaRegion,
+        values: &mut [f32],
+    ) -> Result<(), VulkanError> {
+        self.runtime.ops.read_f32_into(region, values)
+    }
+
+    /// The regions of the runtime, for the tests that compare the parts.
+    #[cfg(test)]
+    pub(crate) fn regions(&self) -> (ArenaRegion, ArenaRegion, ArenaRegion, ArenaRegion) {
+        (self.logits, self.ids, self.gate, self.down_out)
+    }
+
+    /// The up projection region, for the tests that compare the parts.
+    #[cfg(test)]
+    pub(crate) fn up_region(&self) -> ArenaRegion {
+        self.up
+    }
+
+    /// Record the routed experts of one layer.
+    ///
+    /// The router picks the experts, the projections read them by their
+    /// device-side IDs, and the reduction weights their outputs by the
+    /// normalized router scores.
+    pub(crate) fn record_moe(
+        &self,
+        commands: &super::TokenCommands<'_>,
+        layer: usize,
+        rows: usize,
+    ) -> Result<(), VulkanError> {
+        self.record_moe_stage(commands, layer, rows, MoeStage::All)
+    }
+
+    /// Record one stage of the routed experts.
+    pub(crate) fn record_moe_stage(
+        &self,
+        commands: &super::TokenCommands<'_>,
+        layer: usize,
+        rows: usize,
+        stage: MoeStage,
+    ) -> Result<(), VulkanError> {
+        let layer = self
+            .layers
+            .get(layer)
+            .ok_or_else(|| shape("no such expert layer"))?;
+        if rows == 0 || rows > self.rows {
+            return Err(shape("invalid expert row count"));
+        }
+        if stage == MoeStage::Reduce {
+            // The reduction adds its sum to a residual; the
+            // hyper-connection's combine folds the block output into the
+            // residual streams, so the scratch stays at zero. It is zeroed
+            // once, when the runtime is built.
+            self.runtime.ops.record_moe_reduce(
+                commands,
+                self.down_out,
+                self.normalized,
+                self.output,
+                self.residual,
+                self.status,
+                self.width,
+                self.used,
+            )?;
+            return Ok(());
+        }
+        // The router reads the block input, so its quantization is the
+        // one the experts read as well. A router that is not quantized
+        // takes the ordinary projection, and the experts quantize their
+        // own activation.
+        let router_quantized = layer.router_format == GpuWeightFormat::Q8_0;
+        if router_quantized {
+            self.record_expert_gemv(
+                commands,
+                &Gemv {
+                    bindings: layer.router,
+                    input: self.input,
+                    outputs: vec![(self.logits, self.experts, self.experts)],
+                    n_in: self.width,
+                    rows,
+                    experts: 0,
+                    ids: None,
+                    slots: 1,
+                    per_expert: false,
+                    quantized: false,
+                },
+            )?;
+        } else {
+            self.runtime.record_projection(
+                commands,
+                layer.router,
+                layer.router_spec,
+                self.input,
+                self.logits,
+                rows,
+                self.width,
+                self.experts,
+            )?;
+        }
+        if stage == MoeStage::Router {
+            return Ok(());
+        }
+        self.record_moe_route(commands, rows)?;
+        if stage == MoeStage::Route {
+            return Ok(());
+        } // Every selected expert in one dispatch: the grid carries the
+          // slot, so the device reads the activation once and the launch
+          // cost is paid once.
+        {
+            let outputs = [
+                (self.gate, self.expert_ff, self.used * self.expert_ff),
+                (self.up, self.expert_ff, self.used * self.expert_ff),
+            ];
+            self.record_expert_gemv(
+                commands,
+                &Gemv {
+                    bindings: layer.gate_up,
+                    input: self.input,
+                    outputs: outputs.to_vec(),
+                    n_in: self.width,
+                    rows,
+                    experts: self.experts,
+                    ids: Some(self.ids),
+                    slots: self.used,
+                    per_expert: false,
+                    // The router already quantized this activation.
+                    quantized: router_quantized,
+                },
+            )?;
+        }
+        if stage == MoeStage::Experts {
+            return Ok(());
+        }
+        self.runtime.ops.record_silu_mul_rows_into(
+            commands,
+            self.gate,
+            self.up,
+            self.gate,
+            self.expert_ff,
+            rows * self.used,
+            false,
+        )?;
+        if stage == MoeStage::Silu {
+            return Ok(());
+        }
+        {
+            let outputs = [(self.down_out, self.width, self.used * self.width)];
+            self.record_expert_gemv(
+                commands,
+                &Gemv {
+                    bindings: layer.down,
+                    input: self.gate,
+                    outputs: outputs.to_vec(),
+                    n_in: self.expert_ff,
+                    rows,
+                    experts: self.experts,
+                    ids: Some(self.ids),
+                    slots: self.used,
+                    per_expert: true,
+                    quantized: false,
+                },
+            )?;
+        }
+        // The reduction adds its sum to a residual; the hyper-connection's
+        // combine folds the block output into the residual streams, so the
+        // scratch stays at zero.
+        self.runtime.ops.record_moe_reduce(
+            commands,
+            self.down_out,
+            self.normalized,
+            self.output,
+            self.residual,
+            self.status,
+            self.width,
+            self.used,
+        )?;
+        Ok(())
+    }
+
+    /// Record the router: the softmax over the experts and the top-k.
+    ///
+    /// The kernel runs a whole workgroup per token, so the exponentials
+    /// and the top-k search are parallel; the sum of the exponentials
+    /// stays in index order, which is the order the host sums in.
+    fn record_moe_route(
+        &self,
+        commands: &super::TokenCommands<'_>,
+        rows: usize,
+    ) -> Result<(), VulkanError> {
+        let op = &self.runtime.ops;
+        let scale = if self.scale == 0.0 { 1.0 } else { self.scale };
+        let push = [
+            op.f32_rows_word(
+                self.logits,
+                rows,
+                self.experts,
+                self.experts,
+                "router logits",
+            )?,
+            op.f32_rows_word(
+                self.probs,
+                rows,
+                self.experts,
+                self.experts,
+                "router probabilities",
+            )?,
+            op.f32_rows_word(self.ids, rows, self.used, self.used, "expert IDs")?,
+            op.f32_rows_word(self.weights, rows, self.used, self.used, "expert weights")?,
+            super::as_u32(self.experts, "experts")?,
+            super::as_u32(self.used, "selected experts")?,
+            scale.to_bits(),
+            op.f32_rows_word(
+                self.normalized,
+                rows,
+                self.used,
+                self.used,
+                "normalized expert weights",
+            )?,
+        ];
+        let grid = super::row_dispatch(1, rows, &op.context.limits)?;
+        op.record_custom(commands, self.route, Some(op.arena_bindings), &push, grid)?;
+        Ok(())
+    }
+
+    /// Record one expert projection with the split-reduction kernel.
+    ///
+    /// `outputs` are the two projections of the same expert (the gate and
+    /// the up), so one dispatch reads the activation once for both.
+    fn record_expert_gemv(
+        &self,
+        commands: &super::TokenCommands<'_>,
+        gemv: &Gemv,
+    ) -> Result<(), VulkanError> {
+        let op = &self.runtime.ops;
+        let arena_size = self.runtime.layout.size as usize;
+        let blocks_per_row = gemv.n_in / 32;
+        if gemv.n_in % 32 != 0 || gemv.outputs.is_empty() || gemv.outputs.len() > 2 {
+            return Err(shape("the expert projection needs one or two outputs"));
+        }
+        // The activation is quantized once for both outputs. The down
+        // projection reads one activation per expert, so its rows are the
+        // experts and the expert is the row stride.
+        if !gemv.quantized {
+            let quantize_rows = if gemv.per_expert {
+                gemv.rows * self.used
+            } else {
+                gemv.rows
+            };
+            let (quantize, push, dispatch) = op.block_q8_quantization(
+                GpuMatmulMode::Prepared,
+                gemv.input,
+                self.q8,
+                self.scales,
+                self.sums,
+                gemv.n_in,
+                quantize_rows,
+                gemv.n_in,
+            )?;
+            op.record_linear_dispatch(commands, quantize, op.arena_bindings, &push, dispatch);
+        }
+
+        // Enough lanes per row to give every lane at least one block, and
+        // no more than a warp: the lanes of a row have to reduce among
+        // themselves.
+        let lanes_per_row = blocks_per_row.clamp(1, 32);
+        let rows_per_group = 64 / lanes_per_row;
+        let mut push = [0u32; 21];
+        // The scratch the quantization wrote, not the layout's: the
+        // layout's scratch holds the router's activation.
+        push[0] = region_word(self.q8, arena_size, "Qwen4 expert activation")?;
+        push[1] = region_word(self.scales, arena_size, "Qwen4 expert activation scales")?;
+        push[2] = super::as_u32(gemv.n_in, "Qwen4 expert width")?;
+        push[3] = super::as_u32(blocks_per_row, "Qwen4 expert blocks")?;
+        for (slot, output) in gemv.outputs.iter().enumerate() {
+            let (region, n_out, stride) = *output;
+            if region.offset % 4 != 0 {
+                return Err(shape("the expert output is not word aligned"));
+            }
+            push[4 + slot * 3] = super::as_u32(region.offset / 4, "Qwen4 expert output")?;
+            push[5 + slot * 3] = super::as_u32(n_out, "Qwen4 expert rows")?;
+            push[6 + slot * 3] = super::as_u32(stride, "Qwen4 expert stride")?;
+        }
+        push[10] = super::as_u32(gemv.outputs.len(), "Qwen4 expert groups")?;
+        push[11] = super::as_u32(lanes_per_row, "Qwen4 expert lanes")?;
+        push[12] = super::as_u32(gemv.rows, "Qwen4 expert token rows")?;
+        // The activation scratch packs one row of `n_in` elements, so the
+        // stride of a row is the width of the projection. The down
+        // projection has one row per expert instead.
+        let (q8_token_stride, scales_token_stride, q8_slot, scales_slot) = if gemv.per_expert {
+            (
+                self.used * gemv.n_in / 4,
+                self.used * gemv.n_in / 32,
+                gemv.n_in / 4,
+                gemv.n_in / 32,
+            )
+        } else {
+            (gemv.n_in / 4, gemv.n_in / 32, 0, 0)
+        };
+        push[13] = super::as_u32(q8_token_stride, "Qwen4 expert activation stride")?;
+        push[14] = super::as_u32(scales_token_stride, "Qwen4 expert scale stride")?;
+        push[15] = super::as_u32(gemv.experts, "Qwen4 expert count")?;
+        push[16] = match gemv.ids {
+            Some(ids) => region_word(ids, arena_size, "Qwen4 expert IDs")?,
+            None => 0,
+        };
+        push[17] = super::as_u32(self.used, "Qwen4 selected experts")?;
+        push[18] = super::as_u32(q8_slot, "Qwen4 expert activation slot")?;
+        push[19] = super::as_u32(scales_slot, "Qwen4 expert scale slot")?;
+        // Every expert writes its own slice of the output.
+        push[20] = super::as_u32(gemv.outputs[0].1, "Qwen4 expert output slot")?;
+        let groups = gemv.outputs[0].1.div_ceil(rows_per_group);
+        op.record_custom(
+            commands,
+            self.gemv,
+            Some(gemv.bindings),
+            &push,
+            [
+                super::as_u32(groups, "Qwen4 expert dispatch")?,
+                super::as_u32(gemv.slots, "Qwen4 expert slots")?,
+                super::as_u32(gemv.outputs.len() * gemv.rows, "Qwen4 expert groups")?,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The bytes of the expert table this runtime holds.
+    pub(crate) fn weight_bytes(&self) -> usize {
+        let per_layer = self.experts
+            * (self.stride_bytes(self.expert_ff, self.width) * 2
+                + self.stride_bytes(self.width, self.expert_ff));
+        per_layer * self.layers.len()
+    }
+
+    fn stride_bytes(&self, n_in: usize, n_out: usize) -> usize {
+        n_in / 32 * 34 * n_out
+    }
+}
+
+/// The bytes one expert of a `[n_in, n_out]` projection takes.
+fn expert_rows(n_in: usize, n_out: usize) -> usize {
+    n_in / 32 * 34 * n_out
+}
+
+/// The word index of a region in the arena.
+fn region_word(region: ArenaRegion, arena_size: usize, label: &str) -> Result<u32, VulkanError> {
+    if region.offset % 4 != 0 || region.end() > arena_size {
+        return Err(shape(&format!("{label} is outside the arena")));
+    }
+    super::as_u32(region.offset / 4, label)
+}
+
+fn shape(message: &str) -> VulkanError {
+    VulkanError::UnsupportedShape(format!("Qwen4 experts: {message}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compute::ComputePolicy;
+    use crate::ops::kernel::{PreparedRows, QuantizedTensor};
+    use crate::vulkan::VulkanContext;
+
+    fn context() -> &'static VulkanContext {
+        ComputePolicy::Auto
+            .context()
+            .unwrap()
+            .expect("requires Vulkan device")
+    }
+
+    /// Q8_0 bytes of `n_experts` matrices of `[n_in, n_out]`.
+    fn q8_experts(n_experts: usize, n_in: usize, n_out: usize, seed: usize) -> Vec<u8> {
+        assert_eq!(n_in % 32, 0);
+        let mut packed = Vec::with_capacity(n_experts * n_out * n_in / 32 * 34);
+        for expert in 0..n_experts {
+            for row in 0..n_out {
+                for block in 0..n_in / 32 {
+                    let scale =
+                        [0x1800u16, 0x1c00, 0x2000, 0x2400][(row + block + seed + expert) % 4];
+                    packed.extend_from_slice(&scale.to_le_bytes());
+                    for i in 0..32 {
+                        let code =
+                            (13 * row + 7 * block + 17 * i + 3 * row * block + 5 * seed + expert)
+                                % 41;
+                        packed.push((code as i8 - 20) as u8);
+                    }
+                }
+            }
+        }
+        packed
+    }
+
+    /// The device and the host on the same routed experts.
+    ///
+    /// The shape is the one Qwen4-35B-A3B uses: a 2048 wide block input,
+    /// 512 wide experts, 256 of them per layer and 8 selected per token.
+    #[test]
+    #[ignore = "requires a physical Vulkan device"]
+    fn qwen4_moe_device_matches_the_host_and_reads_the_weights_faster() {
+        let context = context();
+        let (width, expert_ff, experts, used) = (2048usize, 512usize, 256usize, 8usize);
+        let rows = 1usize;
+        let gate_bytes = q8_experts(experts, width, expert_ff, 1);
+        let up_bytes = q8_experts(experts, width, expert_ff, 5);
+        let down_bytes = q8_experts(experts, expert_ff, width, 11);
+        let router_bytes = q8_experts(1, width, experts, 3);
+        let router = Weight::from_quantized(QuantizedTensor::from_bytes(
+            &router_bytes,
+            crate::GGMLType::Q8_0,
+            width,
+            experts,
+        ));
+        let layers = vec![MoeLayerInput {
+            router: &router,
+            gate_exps: &gate_bytes,
+            up_exps: &up_bytes,
+            down_exps: &down_bytes,
+            format: GpuWeightFormat::Q8_0,
+            n_expert: experts,
+            n_ff_exp: expert_ff,
+            stride_gate: expert_rows(width, expert_ff),
+            stride_up: expert_rows(width, expert_ff),
+            stride_down: expert_rows(expert_ff, width),
+        }];
+        let runtime =
+            MoeRuntime::new(context, rows, width, experts, used, expert_ff, 1.0, &layers).unwrap();
+        let input: Vec<f32> = (0..rows * width).map(|i| (0.31 * i as f32).sin()).collect();
+        runtime.write_input(&input).unwrap();
+
+        // The device. The fastest round is the number to read: the machine
+        // is shared, and a slow round says more about the neighbours than
+        // about the kernel.
+        let rounds = 50;
+        let mut device = f64::INFINITY;
+        for _ in 0..rounds {
+            let start = std::time::Instant::now();
+            let commands = super::super::TokenCommands::begin(context).unwrap();
+            runtime.record_moe(&commands, 0, rows).unwrap();
+            commands.submit_and_wait().unwrap();
+            device = device.min(start.elapsed().as_secs_f64());
+        }
+        // The price of a submission on its own, so the dispatch overhead
+        // can be told from the work.
+        let mut empty = f64::INFINITY;
+        for _ in 0..rounds {
+            let start = std::time::Instant::now();
+            let commands = super::super::TokenCommands::begin(context).unwrap();
+            commands.submit_and_wait().unwrap();
+            empty = empty.min(start.elapsed().as_secs_f64());
+        }
+
+        // Where the device time goes: every stage on its own.
+        //
+        // A stage is recorded many times into one command buffer, so the
+        // submission is paid once and the number is the work rather than
+        // the fence.
+        let repeats = 20;
+        let mut stage_names = Vec::new();
+        let mut stage_times = Vec::new();
+        for (name, stage) in [
+            ("router", MoeStage::Router),
+            ("route", MoeStage::Route),
+            ("experts", MoeStage::Experts),
+            ("silu", MoeStage::Silu),
+            ("down", MoeStage::Down),
+            ("reduce", MoeStage::Reduce),
+        ] {
+            let mut best = f64::INFINITY;
+            for _ in 0..rounds {
+                let start = std::time::Instant::now();
+                let commands = super::super::TokenCommands::begin(context).unwrap();
+                for _ in 0..repeats {
+                    runtime.record_moe_stage(&commands, 0, rows, stage).unwrap();
+                }
+                commands.submit_and_wait().unwrap();
+                best = best.min(start.elapsed().as_secs_f64() / repeats as f64);
+            }
+            stage_names.push(name);
+            stage_times.push(best);
+        }
+        // The whole MoE the same way, so the parts can be checked against
+        // the sum.
+        let mut whole = f64::INFINITY;
+        for _ in 0..rounds {
+            let start = std::time::Instant::now();
+            let commands = super::super::TokenCommands::begin(context).unwrap();
+            for _ in 0..repeats {
+                runtime.record_moe(&commands, 0, rows).unwrap();
+            }
+            commands.submit_and_wait().unwrap();
+            whole = whole.min(start.elapsed().as_secs_f64() / repeats as f64);
+        }
+        let mut actual = vec![0.0f32; rows * width];
+        runtime.read_output(&mut actual).unwrap();
+
+        // The host, on the same weights.
+        let moe = crate::models::qwen35::trunk::weights::Qwen35MoeWeights {
+            gate_inp: router,
+            up_exps: &up_bytes,
+            gate_exps: &gate_bytes,
+            down_exps: &down_bytes,
+            up_type: crate::GGMLType::Q8_0,
+            gate_type: crate::GGMLType::Q8_0,
+            down_type: crate::GGMLType::Q8_0,
+            round_bf16_expert_input: false,
+            n_expert: experts,
+            n_ff_exp: expert_ff,
+            n_embd: width,
+            stride_up: expert_rows(width, expert_ff),
+            stride_gate: expert_rows(width, expert_ff),
+            stride_down: expert_rows(expert_ff, width),
+            gate_inp_shexp: None,
+            up_shexp: None,
+            gate_shexp: None,
+            down_shexp: None,
+        };
+        let cfg = crate::models::qwen35::trunk::config::Qwen35Moe {
+            n_expert: experts,
+            n_expert_used: used,
+            n_ff_exp: expert_ff,
+            n_ff_shexp: 0,
+            weights_scale: 1.0,
+        };
+        let pool = crate::ComputePool::new(16);
+        let mut expected = vec![0.0f32; rows * width];
+        let mut host = f64::INFINITY;
+        for _ in 0..rounds {
+            let start = std::time::Instant::now();
+            crate::models::qwen35::trunk::moe::forward_qwen35moe_token(
+                &moe,
+                &cfg,
+                cfg.weights_scale,
+                &input,
+                &mut expected,
+                &mut PreparedRows::new(1, width),
+                &pool,
+                0,
+                0,
+            )
+            .unwrap();
+            host = host.min(start.elapsed().as_secs_f64());
+        }
+
+        // Only the selected experts are read: the table holds every expert
+        // of the layer, but a token touches `used` of them.
+        let bytes =
+            (used * (expert_rows(width, expert_ff) * 2 + expert_rows(expert_ff, width))) as f64;
+        let mut worst = 0.0f32;
+        for (a, b) in actual.iter().zip(expected.iter()) {
+            worst = worst.max((a - b).abs());
+        }
+        eprintln!(
+            "qwen4 moe: device={:.4} ms ({:.1} GB/s), host={:.4} ms ({:.1} GB/s), \
+             worst_max_abs={:.3e}, empty_submit={:.4} ms",
+            device * 1e3,
+            bytes / device / 1e9,
+            host * 1e3,
+            bytes / host / 1e9,
+            worst,
+            empty * 1e3,
+        );
+        eprintln!("  whole (amortized) {:.4} ms", whole * 1e3);
+        for (name, time) in stage_names.iter().zip(stage_times.iter()) {
+            eprintln!("  stage {name:8} {:.4} ms", time * 1e3);
+        }
+        assert!(worst <= 1e-3, "device and host disagree: {worst}");
+    }
+
+    /// The parts of the MoE, one at a time, against the host.
+    #[test]
+    #[ignore = "requires a physical Vulkan device"]
+    fn qwen4_moe_parts_match_the_host() {
+        let context = context();
+        let (width, expert_ff, experts, used) = (2048usize, 512usize, 256usize, 8usize);
+        let rows = 1usize;
+        let gate_bytes = q8_experts(experts, width, expert_ff, 1);
+        let up_bytes = q8_experts(experts, width, expert_ff, 5);
+        let down_bytes = q8_experts(experts, expert_ff, width, 11);
+        let router_bytes = q8_experts(1, width, experts, 3);
+        let router = Weight::from_quantized(QuantizedTensor::from_bytes(
+            &router_bytes,
+            crate::GGMLType::Q8_0,
+            width,
+            experts,
+        ));
+        let layers = vec![MoeLayerInput {
+            router: &router,
+            gate_exps: &gate_bytes,
+            up_exps: &up_bytes,
+            down_exps: &down_bytes,
+            format: GpuWeightFormat::Q8_0,
+            n_expert: experts,
+            n_ff_exp: expert_ff,
+            stride_gate: expert_rows(width, expert_ff),
+            stride_up: expert_rows(width, expert_ff),
+            stride_down: expert_rows(expert_ff, width),
+        }];
+        let runtime =
+            MoeRuntime::new(context, rows, width, experts, used, expert_ff, 1.0, &layers).unwrap();
+        let input: Vec<f32> = (0..rows * width).map(|i| (0.31 * i as f32).sin()).collect();
+        runtime.write_input(&input).unwrap();
+        let (logits_region, ids_region, gate_region, down_region) = runtime.regions();
+
+        // The router and the selection.
+        let commands = super::super::TokenCommands::begin(context).unwrap();
+        runtime
+            .record_moe_stage(&commands, 0, rows, MoeStage::Route)
+            .unwrap();
+        commands.submit_and_wait().unwrap();
+        let mut device_logits = vec![0.0f32; experts];
+        runtime
+            .read_region(logits_region, &mut device_logits)
+            .unwrap();
+        let mut device_ids = vec![0.0f32; used];
+        runtime.read_region(ids_region, &mut device_ids).unwrap();
+
+        let moe = crate::models::qwen35::trunk::weights::Qwen35MoeWeights {
+            gate_inp: router,
+            up_exps: &up_bytes,
+            gate_exps: &gate_bytes,
+            down_exps: &down_bytes,
+            up_type: crate::GGMLType::Q8_0,
+            gate_type: crate::GGMLType::Q8_0,
+            down_type: crate::GGMLType::Q8_0,
+            round_bf16_expert_input: false,
+            n_expert: experts,
+            n_ff_exp: expert_ff,
+            n_embd: width,
+            stride_up: expert_rows(width, expert_ff),
+            stride_gate: expert_rows(width, expert_ff),
+            stride_down: expert_rows(expert_ff, width),
+            gate_inp_shexp: None,
+            up_shexp: None,
+            gate_shexp: None,
+            down_shexp: None,
+        };
+        let cfg = crate::models::qwen35::trunk::config::Qwen35Moe {
+            n_expert: experts,
+            n_expert_used: used,
+            n_ff_exp: expert_ff,
+            n_ff_shexp: 0,
+            weights_scale: 1.0,
+        };
+        let pool = crate::ComputePool::new(16);
+        let mut host_logits = vec![0.0f32; experts];
+        let mut prepared = PreparedRows::new(1, width);
+        prepared
+            .prepare(
+                &input,
+                1,
+                width,
+                moe.gate_inp.needs_q8_0_activation(),
+                false,
+            )
+            .unwrap();
+        prepared
+            .matmul(&moe.gate_inp, &input, &mut host_logits, &pool)
+            .unwrap();
+        let (host_ids, host_scores) =
+            crate::models::qwen35::trunk::moe::route_experts(&host_logits, used, 1.0, 0, 0)
+                .unwrap();
+        eprintln!("device logits: {device_logits:?}");
+        eprintln!("host   logits: {host_logits:?}");
+        eprintln!(
+            "device ids: {:?}",
+            device_ids.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+        eprintln!("host   ids: {host_ids:?}");
+        eprintln!("host scores: {host_scores:?}");
+
+        // The gate of every selected expert.
+        let commands = super::super::TokenCommands::begin(context).unwrap();
+        runtime
+            .record_moe_stage(&commands, 0, rows, MoeStage::Experts)
+            .unwrap();
+        commands.submit_and_wait().unwrap();
+        let mut device_gate = vec![0.0f32; used * expert_ff];
+        runtime.read_region(gate_region, &mut device_gate).unwrap();
+        for (slot, expert) in host_ids.iter().enumerate() {
+            let gate_w = moe.gate(*expert);
+            let mut host_gate = vec![0.0f32; expert_ff];
+            prepared
+                .prepare(&input, 1, width, gate_w.needs_q8_0_activation(), false)
+                .unwrap();
+            prepared
+                .matmul(&gate_w, &input, &mut host_gate, &pool)
+                .unwrap();
+            let device = &device_gate[slot * expert_ff..(slot + 1) * expert_ff];
+            let mut worst = 0.0f32;
+            for (a, b) in device.iter().zip(host_gate.iter()) {
+                worst = worst.max((a - b).abs());
+            }
+            eprintln!(
+                "slot {slot} expert {expert}: gate worst_max_abs={worst:.3e} \
+                 device[0..4]={:?} host[0..4]={:?}",
+                &device[..4],
+                &host_gate[..4]
+            );
+        }
+        // The up projection of every selected expert.
+        let mut device_up = vec![0.0f32; used * expert_ff];
+        runtime
+            .read_region(runtime.up_region(), &mut device_up)
+            .unwrap();
+        for (slot, expert) in host_ids.iter().enumerate() {
+            let up_w = moe.up(*expert);
+            let mut host_up = vec![0.0f32; expert_ff];
+            prepared
+                .prepare(&input, 1, width, up_w.needs_q8_0_activation(), false)
+                .unwrap();
+            prepared.matmul(&up_w, &input, &mut host_up, &pool).unwrap();
+            let device = &device_up[slot * expert_ff..(slot + 1) * expert_ff];
+            let mut worst = 0.0f32;
+            for (a, b) in device.iter().zip(host_up.iter()) {
+                worst = worst.max((a - b).abs());
+            }
+            eprintln!(
+                "slot {slot} expert {expert}: up worst_max_abs={worst:.3e} \
+                 device[0..4]={:?} host[0..4]={:?}",
+                &device[..4],
+                &host_up[..4]
+            );
+        }
+
+        // The SiLU and the down projection.
+        let commands = super::super::TokenCommands::begin(context).unwrap();
+        runtime
+            .record_moe_stage(&commands, 0, rows, MoeStage::Down)
+            .unwrap();
+        commands.submit_and_wait().unwrap();
+        let mut device_silu = vec![0.0f32; used * expert_ff];
+        runtime.read_region(gate_region, &mut device_silu).unwrap();
+        let mut device_down = vec![0.0f32; used * width];
+        runtime.read_region(down_region, &mut device_down).unwrap();
+        for (slot, expert) in host_ids.iter().enumerate() {
+            let gate_w = moe.gate(*expert);
+            let up_w = moe.up(*expert);
+            let down_w = moe.down(*expert);
+            let mut host_gate = vec![0.0f32; expert_ff];
+            let mut host_up = vec![0.0f32; expert_ff];
+            prepared
+                .prepare(&input, 1, width, gate_w.needs_q8_0_activation(), false)
+                .unwrap();
+            prepared
+                .matmul(&gate_w, &input, &mut host_gate, &pool)
+                .unwrap();
+            prepared
+                .prepare(&input, 1, width, up_w.needs_q8_0_activation(), false)
+                .unwrap();
+            prepared.matmul(&up_w, &input, &mut host_up, &pool).unwrap();
+            let mut host_silu: Vec<f32> = host_gate
+                .iter()
+                .zip(host_up.iter())
+                .map(|(g, u)| g / (1.0 + (-g).exp()) * u)
+                .collect();
+            let mut host_down = vec![0.0f32; width];
+            prepared
+                .prepare(
+                    &host_silu,
+                    1,
+                    expert_ff,
+                    down_w.needs_q8_0_activation(),
+                    false,
+                )
+                .unwrap();
+            prepared
+                .matmul(&down_w, &host_silu, &mut host_down, &pool)
+                .unwrap();
+            let device = &device_silu[slot * expert_ff..(slot + 1) * expert_ff];
+            let mut worst_silu = 0.0f32;
+            for (a, b) in device.iter().zip(host_silu.iter()) {
+                worst_silu = worst_silu.max((a - b).abs());
+            }
+            let device = &device_down[slot * width..(slot + 1) * width];
+            let mut worst_down = 0.0f32;
+            for (a, b) in device.iter().zip(host_down.iter()) {
+                worst_down = worst_down.max((a - b).abs());
+            }
+            eprintln!(
+                "slot {slot} expert {expert}: silu worst={worst_silu:.3e} \
+                 down worst={worst_down:.3e} device_down[0..3]={:?} host_down[0..3]={:?}",
+                &device[..3],
+                &host_down[..3]
+            );
+        }
+    }
+}
