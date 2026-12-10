@@ -2,12 +2,30 @@
 //! No model routing or recurrent state lives here.
 
 use super::{
-    as_u32, f32_bytes, f32_region, ArenaRegion, BatchedLinearLayout, BatchedLinearRuntime,
-    GpuMatmulMode, GpuMatmulSpec, GpuWeightFormat, OperatorBindings, VulkanContext, VulkanError,
+    as_u32, f32_bytes, f32_region, q8_dot_mode, row_word, ArenaRegion, BatchedLinearLayout,
+    BatchedLinearRuntime, GpuMatmulMode, GpuMatmulSpec, GpuWeightFormat, OperatorBindings,
+    VulkanContext, VulkanError,
 };
 use crate::ops::kernel::Weight;
 
 const ELEMENTWISE: &[u8] = include_bytes!("../../../shaders/bin/qwen4_hc_elementwise.spv");
+/// The mixer projection kernel that splits the reduction axis across the
+/// lanes of a workgroup.
+///
+/// It is opt-in: the float accumulation is no longer serial over the blocks
+/// of a row, so the numbers differ from the generic kernel in the last bits
+/// of every layer, and the MoE top-k boundary can move with them.
+const SPLIT_K: &[u8] = include_bytes!("../../../shaders/bin/qwen4_hc_split_k.spv");
+
+/// True when the mixer projections should split their reduction axis.
+pub(crate) fn split_k_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("RMI_QWEN4_VULKAN_HC_SPLIT_K")
+            .map(|value| value != "0")
+            .unwrap_or(false)
+    })
+}
 
 struct Projection {
     bindings: OperatorBindings,
@@ -358,6 +376,8 @@ pub(crate) struct HcLayerRuntime {
     inject_out: ArenaRegion,
     block: ArenaRegion,
     elementwise: usize,
+    /// The kernel that splits the reduction axis, when it is opted in.
+    split_k: Option<usize>,
     usable: bool,
 }
 
@@ -444,6 +464,11 @@ impl HcLayerRuntime {
             .validate_q8_0_activation_contract()
             .map_err(|e| shape(&e))?;
         let elementwise = runtime.ops.add_shader(ELEMENTWISE)?;
+        let split_k = if split_k_enabled() {
+            Some(runtime.ops.add_shader(SPLIT_K)?)
+        } else {
+            None
+        };
         let mut built = Vec::with_capacity(mixers.len());
         for mixer in mixers {
             let mut norm = Vec::with_capacity(streams);
@@ -486,6 +511,7 @@ impl HcLayerRuntime {
             inject_out,
             block,
             elementwise,
+            split_k,
             usable: true,
         })
     }
@@ -778,6 +804,126 @@ impl HcLayerRuntime {
         Ok(())
     }
 
+    /// Record the quantization of an activation and the projection that
+    /// reads it with the reduction axis split across the lanes.
+    ///
+    /// The generic matmul gives one output row to one invocation, so a
+    /// projection with few outputs leaves the device idle: the low-rank
+    /// projection of the mixer produces 256 outputs and reads 2 MB of
+    /// weights, which is a handful of workgroups. This kernel gives the
+    /// reduction axis of a row to the lanes of a workgroup, and the lanes
+    /// add their partial sums in a fixed tree.
+    fn record_split_projection(
+        &self,
+        commands: &super::TokenCommands<'_>,
+        pipeline: usize,
+        projection: &Projection,
+        input: ArenaRegion,
+        output: ArenaRegion,
+        rows: usize,
+    ) -> Result<(), VulkanError> {
+        let rt = &self.runtime;
+        let op = &rt.ops;
+        let n_in = projection.input_width;
+        let n_out = projection.output_width;
+        let blocks = n_in / 32;
+        // The activation is quantized the way the generic path quantizes it,
+        // so the numbers the projection reads do not change.
+        let (quantize, push, dispatch) = op.block_q8_quantization(
+            projection.spec.mode,
+            input,
+            rt.layout.q8,
+            rt.layout.scales,
+            rt.layout.sums,
+            n_in,
+            rows,
+            n_in,
+        )?;
+        op.record_linear_dispatch(commands, quantize, op.arena_bindings, &push, dispatch);
+        // A row with fewer blocks than lanes gives the spare lanes to the
+        // neighbouring rows, so a workgroup still covers 64 rows of work.
+        let lanes_per_row = blocks.clamp(1, 64);
+        let rows_per_group = 64 / lanes_per_row;
+        let arena_size = rt.layout.size as usize;
+        let scale_bytes = f32_bytes(n_in / 32)?;
+        let mut push = [0u32; 12];
+        push[0] = row_word(
+            arena_size,
+            rt.layout.q8,
+            rows,
+            n_in,
+            n_in,
+            "Qwen4 HC Q8 activation",
+        )?;
+        push[1] = row_word(
+            arena_size,
+            rt.layout.scales,
+            rows,
+            scale_bytes,
+            scale_bytes,
+            "Qwen4 HC activation scales",
+        )?;
+        push[2] = as_u32(n_in, "Qwen4 HC width")?;
+        push[3] = as_u32(blocks, "Qwen4 HC blocks")?;
+        push[4] = row_word(
+            arena_size,
+            output,
+            rows,
+            f32_bytes(n_out)?,
+            f32_bytes(n_out)?,
+            "Qwen4 HC projection output",
+        )?;
+        push[5] = as_u32(n_out, "Qwen4 HC output rows")?;
+        push[6] = as_u32(n_out, "Qwen4 HC output stride")?;
+        push[7] = as_u32(rows, "Qwen4 HC token rows")?;
+        push[8] = as_u32(n_in / 4, "Qwen4 HC Q8 stride")?;
+        push[9] = as_u32(n_in / 32, "Qwen4 HC scale stride")?;
+        push[10] = as_u32(rows_per_group, "Qwen4 HC rows per group")?;
+        push[11] = q8_dot_mode();
+        let groups = n_out.div_ceil(rows_per_group);
+        op.record_custom(
+            commands,
+            pipeline,
+            Some(projection.bindings),
+            &push,
+            [
+                as_u32(groups, "Qwen4 HC split-K dispatch")?,
+                1,
+                as_u32(rows, "Qwen4 HC split-K rows")?,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Record one mixer projection, on the kernel the session asked for.
+    fn record_projection(
+        &self,
+        commands: &super::TokenCommands<'_>,
+        projection: &Projection,
+        input: ArenaRegion,
+        output: ArenaRegion,
+        rows: usize,
+    ) -> Result<(), VulkanError> {
+        match self.split_k {
+            Some(pipeline) => {
+                self.record_split_projection(commands, pipeline, projection, input, output, rows)
+            }
+            None => {
+                let rt = &self.runtime;
+                rt.record_projection(
+                    commands,
+                    projection.bindings,
+                    projection.spec,
+                    input,
+                    output,
+                    rows,
+                    projection.input_width,
+                    projection.output_width,
+                )
+            }
+        }
+    }
+
     /// Record the mix of the residual into a block input.
     fn record_mix(
         &self,
@@ -807,16 +953,7 @@ impl HcLayerRuntime {
                 hc_width,
             )?;
         }
-        rt.record_projection(
-            commands,
-            weights.down.bindings,
-            weights.down.spec,
-            self.normalized,
-            self.low,
-            rows,
-            weights.down.input_width,
-            weights.down.output_width,
-        )?;
+        self.record_projection(commands, &weights.down, self.normalized, self.low, rows)?;
         let words = |region, n| op.f32_word(region, n, "Qwen4 HC elementwise region");
         let streams = as_u32(self.streams, "Qwen4 HC streams")?;
         let rows_u = as_u32(rows, "Qwen4 HC rows")?;
@@ -853,16 +990,7 @@ impl HcLayerRuntime {
                 inject.output_width,
             )?;
         }
-        rt.record_projection(
-            commands,
-            weights.up.bindings,
-            weights.up.spec,
-            self.low,
-            self.gate,
-            rows,
-            weights.up.input_width,
-            weights.up.output_width,
-        )?;
+        self.record_projection(commands, &weights.up, self.low, self.gate, rows)?;
         let hidden = rows * self.width;
         op.record_custom(
             commands,

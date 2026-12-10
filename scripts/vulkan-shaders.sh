@@ -65,6 +65,7 @@ shader_names=(
     qwen35_moe_route
     qwen35_moe_reduce
     qwen4_hc_elementwise
+    qwen4_hc_split_k
     silu_mul
     add
     moe_reduce

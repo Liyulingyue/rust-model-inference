@@ -209,7 +209,17 @@ GPU-TRACE 的每次提交均值会被它拉低，稳态值要按多次 forward �
 串行」变成「分段累加再归约」，误差大到让 MoE 的 top-k 边界换专家并逐层放大。偏差是已知
 敏感度基线的 2.3 倍，greedy ID 也分叉了。
 
-**收益 2~5%，代价是门禁失败** —— 所以这个改动没有留下。
+**收益 2~5%，代价是门禁失败。**
+
+这个 kernel 作为 **opt-in** 保留，默认关闭：
+
+| | 环境变量 | 结果 |
+| --- | --- | --- |
+| 默认 | 无 | 归约保持按 block 顺序串行，**与 host 逐位相同**，greedy ID 相同 |
+| 开启 | `RMI_QWEN4_VULKAN_HC_SPLIT_K=1` | decode 快 3.5%、prefill 快 3.7%，但 greedy ID 会分叉，偏差是敏感度基线的 2.3 倍 |
+
+默认路径的验收仍是最强的那条：greedy token ID 必须与 host 相同。开启之后只能用统计口径
+（中心化分数 RMSE 与 top-5 交集）看。
 
 ### 为什么这是两难
 
@@ -240,11 +250,14 @@ GPU 该干的活；稀疏注意力的 KV 读取也是带宽密集的。要让设
    71% 的时间在 host 的注意力与 MoE 上（80.7 ms/token）。层内 HC 的设备实现已经把这 7%
    变成了 29%（32.3 ms/token），要追平 host，设备端的 HC 还得快 5.6 倍。
 4. 在 HC 上剩下的优化，以及它们的实测收益：
-   - **低秩投影的 split-K**：mix −27%、权重带宽 +44%，但端到端只有 −2.2%（decode）和
-     −4.6%（prefill），而且 greedy ID 分叉、偏差是敏感度基线的 2.3 倍。没留下，详见下一节。
+   - **低秩投影的 split-K**：mix −27%、权重带宽 +44%，端到端 decode −3.5%、prefill −3.7%。
+     归约顺序变了，greedy ID 会分叉、偏差是敏感度基线的 2.3 倍，所以是 opt-in
+     （`RMI_QWEN4_VULKAN_HC_SPLIT_K=1`），默认关闭。详见下一节。
    - **门控投影 `[256 → 8192]`** 每个 lane 只读 4 字节，合并访问很差；按输出列分 tile
      能改善，但要新 shader。
    - 把每层的三次提交合成两次：只值 40 × 0.055 = 2 ms/token。
+   - **跨 workgroup 的 split-K**（partial buffer + 一趟归约 kernel）：线程数还能再翻几倍，
+     代价是归约顺序差得更多。
 5. 要让设备真正有用，得把天然高并行的 MoE（256 experts、top-8）和稀疏注意力的 KV 读取搬
    上去，见 [MTP 与 Vulkan 分层计划](mtp-plan.md) 的 VK-2/VK-3。
 6. 设备路径一次接受不超过 256 行（`DEVICE_MAX_ROWS`）；更大的 prefill chunk 回退到 host 残差。
