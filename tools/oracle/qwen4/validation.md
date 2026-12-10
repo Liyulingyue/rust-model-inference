@@ -231,9 +231,27 @@ Oracle 32+32 image ubatch 下存在两行 PLE hash 差异；单一 64 行 image 
   扰动：6.28 / 0.491）的 2.3 倍。浮点加法不满足结合律，要逐位相同就得让 f32 累加严格按
   block 顺序串行，于是数值门禁把并行度锁死。这个 kernel 作为 opt-in 保留
   （`RMI_QWEN4_VULKAN_HC_SPLIT_K=1`），默认关闭；默认路径的验收仍是 greedy ID 相同。
-- 时间分解（GPU-TRACE 的每次提交均值 0.269 ms，120 次提交/forward）：host 的注意力与 MoE
-  80.7 ms/token（decode 的 71%），设备 HC 32.3 ms（29%），host 路径下的 HC 5.8 ms（7%）。
-  这条路线本身的天花板是几个百分点，真正的战场是 host 的 MoE 与稀疏注意力。
+- **阶段计时（实测）**：host 侧加了 `RMI_QWEN4_STAGE_TRACE=1`，每次 forward 打印一行
+  `[qwen4 stage]`。host 路径每 token：MoE 29.08 ms（39.2%）、注意力 25.26 ms（34.1%）、
+  HC mix 12.33 ms（16.6%）、词表投影 6.68 ms（9.0%）、其它 0.77 ms，forward 合计
+  74.13 ms。设备路径每 token：MoE 30.45 ms、注意力 30.79 ms、设备 HC 30.85 ms、
+  词表投影 6.68 ms、其它 0.93 ms，forward 合计 99.69 ms。**之前用 GPU-TRACE 的提交均值
+  推算的「注意力与 MoE 80.7 ms、HC 5.8 ms」是错的**，实测两者几乎持平，HC 是 12.3 ms。
+- **层内 HC 设备化在统一内存上是净亏损**：设备 HC 30.85 ms vs host HC 12.33 ms，
+  差额 18.5 ms/token 正好是端到端的差额（3.499 s vs 2.691 s，31 token：808 ms）。
+  差距在权重带宽：每层 HC 权重 8.38 MB，host 的浮点 matmul 跑 27.2 GB/s（0.308 ms/层），
+  设备的单行量化 GEMV 只有 10.9 GB/s（0.771 ms/层）。设备每层 3 次提交，0.771/3 = 0.257
+  ms/次，与实测的 0.269 ms/提交吻合 —— 设备不是在等栅栏，是权重读得慢。
+- **forward 之外每 token 还有 11.2 ms 的纯开销**（`RMI_STATE_SNAPSHOT_TRACE=1`）：pipeline 报
+  86.9 ms/token，forward 只有 74.13 ms。差的 12.65 ms 里，recurrent 状态快照 clone 占
+  3.87 ms（85.3 MB：conv 5 + ssm 80 + ple 0.28），紧接着对同样 85.3 MB 的 `is_finite()`
+  扫描占 7.30 ms（11 GB/s），其余约 1.5 ms。快照是为了「GPU chunk 失败后回退 CPU 重算」，
+  CPU 路径上是纯开销；合计占 decode 的 13%。快照的耗时是稳态值：前两步是 26.6 / 37.4 ms，
+  因为 85 MB 的 scratch 刚分配，clone 的目标页第一次被写入。
+- 注意力在设备路径上还慢 5.5 ms（25.26 → 30.79 ms），**未验证**：怀疑是设备等待期间计算
+  线程池的 worker 睡着了，每层都要重新唤醒。
+- 测量的一个坑：两个推理进程同时跑会把数字抬高 38%（forward wall 74.1 → 102.8 ms），
+  计时必须串行。
 
 ## 未验证
 

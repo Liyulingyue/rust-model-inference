@@ -22,11 +22,15 @@
 
 | 指标 | host | 设备层内 | 差 |
 | --- | ---: | ---: | ---: |
-| prefill（18 行） | 0.98 s | 1.19 s | +21% |
-| decode（31 次） | 2.68 s | 3.50 s | +31% |
-| 每 token | 86.4 ms | 113.0 ms | +31% |
-| 生成速度 | 11.6 t/s | 8.8 t/s | −24% |
+| prefill（18 行） | 0.94 s | 1.19 s | +27% |
+| decode（31 次） | 2.69 s | 3.50 s | +30% |
+| 每 token（模型 forward） | 74.1 ms | 99.7 ms | +34% |
+| 每 token（pipeline） | 86.9 ms | 112.9 ms | +30% |
+| 生成速度 | 11.5 t/s | 8.9 t/s | −23% |
 | greedy token ID | — | 32/32 与 host 相同 | — |
+
+两行的「每 token」分别来自阶段计时（模型 forward 之内）和 pipeline 计时（含 forward
+之外的开销）。分账见[时间到底花在哪](#时间到底花在哪)。
 
 32 次 forward 共 3842 次提交（40 层 × 3 × 32 + 2）。每次提交 0.269 ms，其中
 `queue_submit` 只有 0.009 ms，**fence 等待 0.252 ms**——但这 0.252 ms 里绝大部分是 GPU 在
@@ -46,8 +50,8 @@
    差足以跨过一个 int8 桶，router 分数因此差 **0.033**（layer 0）。
 3. top-8 的边界间距典型 0.05~0.36，0.033 的分数差在后面的层里足以把边界上的专家换掉：
    520 次路由决策里 **133 次选中的专家集合不同**，另有 133 次只是顺序不同。
-4. 换一个专家，残差就差 **1.74e-03**（PLE 之前的残差，13 行里的最大值）。
-5. 残差的差在层内继续放大：layer 1 的混合行差 0.0203，layer 2 差 0.197，layer 39 差 0.838，
+5. 换一个专家，残差就差 **1.74e-03**（PLE 之前的残差，13 行里的最大值）。
+6. 残差的差在层内继续放大：layer 1 的混合行差 0.0203，layer 2 差 0.197，layer 39 差 0.838，
    最终 logits 差 6.85。
 
 决定性的对照：**只给 host 的块输入加同样量级的扰动**（`RMI_QWEN4_HC_PERTURB=1e-6`），
@@ -121,18 +125,82 @@ q8_matmul_grouped    grid=128x1x1   ← 门控投影 [256 → 8192]
 
 ### 时间到底花在哪
 
-用 GPU-TRACE 的每次提交均值（0.269 ms）推一次 forward 的账（120 次提交），再和两边的
-decode 时间对齐：
+这一节的数字是**实测的**，不是推算的。host 侧加了阶段计时（`RMI_QWEN4_STAGE_TRACE=1`），
+每次 forward 结束时打印一行 `[qwen4 stage]`，把注意力、MoE、hyper-connection、词表投影
+分开计时，设备路径的时间单独记在 `device` 一栏里。
 
-| | 每 token | 占 decode |
+机器：GB10 统一内存，16 线程，18 token 提示 + 32 token greedy decode。
+
+**host 路径（`--compute cpu`）**，每 token：
+
+| | 耗时 | 占 forward |
 | --- | ---: | ---: |
-| host 的注意力与 MoE | **80.7 ms** | **71%** |
-| 设备 HC（40 层 × 2 次 mix × 0.269 ms） | 32.3 ms | 29% |
-| host 路径下的 HC（86.5 − 80.7） | **5.8 ms** | **7%** |
+| MoE | **29.08 ms** | 39.2% |
+| 注意力 | **25.26 ms** | 34.1% |
+| HC mix | **12.33 ms** | 16.6% |
+| 词表投影（head） | 6.68 ms | 9.0% |
+| HC combine | 0.02 ms | 0.0% |
+| 其它（残差搬运、norm、PLE） | 0.77 ms | 1.0% |
+| **forward 合计** | **74.13 ms** | |
 
-**HC 在 host 上只占 decode 的 7%。** 这决定了整条路线的天花板：把 HC 搬上设备，设备端
-要快 5.6 倍才能追平 host；而设备端受限于单行的算术强度（6.4 GB/s），拿不到这个倍数。
-在 HC 上再怎么优化，端到端的收益都被稀释到几个百分点。
+**设备路径（`RMI_QWEN4_VULKAN_HC_LAYERS=1 --compute auto`）**，每 token：
+
+| | 耗时 | 占 forward |
+| --- | ---: | ---: |
+| MoE | 30.45 ms | 30.5% |
+| 注意力 | 30.79 ms | 30.9% |
+| 设备 HC | 30.85 ms | 30.9% |
+| 词表投影（head） | 6.68 ms | 6.7% |
+| 其它 | 0.93 ms | 0.9% |
+| **forward 合计** | **99.69 ms** | |
+
+**层内 HC 设备化在统一内存上是净亏损**：设备端的 HC 要 30.85 ms，host 端只要 12.33 ms。
+差额 18.5 ms/token 就是端到端的差额（3.499 s vs 2.691 s，31 token：808 ms ≈
+18.5 ms x 31 + 注意力多的 5.5 ms x 31）。
+
+差距出在**权重带宽**，不在栅栏延迟：每层 3 次提交（2 次 mix + 1 次 combine），
+0.771 ms/层 = 0.257 ms/次，与实测的 0.269 ms/提交吻合，设备并没有在等栅栏。
+
+| | 每层 HC 权重 | 每层耗时 | 带宽 |
+| --- | ---: | ---: | ---: |
+| host（浮点 matmul，16 线程） | 8.38 MB | 0.308 ms | **27.2 GB/s** |
+| 设备（量化 GEMV，单行） | 8.38 MB | 0.771 ms | **10.9 GB/s** |
+
+单行 GEMV 撑不满设备，权重只能跑到 11 GB/s，host 的多线程 matmul 却能跑到 28 GB/s。
+split-K 把低秩投影的带宽从 6.4 抬到 9.2 GB/s，也补不上这 2.5 倍。
+
+注意力在设备路径上还慢了 5.5 ms（25.26 → 30.79 ms）。**未验证**：可能是设备等待期间
+计算线程池的 worker 睡着了，每层都要重新唤醒。
+
+### 模型 forward 之外还有 11.5 ms
+
+pipeline 报的 decode 是 86.9 ms/token，而 forward 只有 74.13 ms。差的 12.65 ms 在
+`session.step` 里、模型 forward 之外：
+
+| | 耗时/token | 说明 |
+| --- | ---: | --- |
+| recurrent 状态快照 clone | **3.87 ms** | 85.3 MB（conv 5 + ssm 80 + ple 0.28） |
+| recurrent 状态 `is_finite` 扫描 | **7.30 ms** | 同样 85.3 MB |
+| 其余（embedding、KV 检查、采样） | ~1.5 ms | |
+
+快照的耗时是**稳态**值：前两步是 26.6 ms 和 37.4 ms，因为 85 MB 的 scratch 是刚分配的，
+clone 的目标页第一次被写入。
+
+快照存在的理由是「GPU chunk 失败后回退 CPU 重算」，CPU 路径上它是纯开销。扫描是为了
+拦 NaN，85.3 MB 扫一遍 7.6 ms（11 GB/s）。这两项合计 11.5 ms/token = decode 的 13%。
+
+### 修正后的优先级
+
+| 目标 | 每 token | 性质 |
+| --- | ---: | --- |
+| **MoE** | 29.1 ms | host 侧，设备上 8 个专家互不依赖，能吃得饱 |
+| **注意力** | 25.3 ms | host 侧 |
+| **HC** | 12.3 ms | host 上只有 12.3 ms，搬设备反而要 30.9 ms |
+| **状态快照 + 扫描** | 11.2 ms | **纯开销，改代码就能去掉** |
+| **词表投影** | 6.7 ms | host 侧 |
+
+HC 从「要优化的目标」变成了「要留在 host 的目标」：它只占 decode 的 14%，而且设备端
+拿不到 2.5 倍的加速去填平往返的代价。
 
 ### 同一会话必须全程同后端
 
@@ -167,6 +235,12 @@ RUST_GPU_SUBMIT_TRACE=1 <bin> --model <gguf> --max-tokens 32 --compute auto
 # 提交成本的拆解：空提交、一次 mix、行数扫描、mix 内部各 stage：
 cargo test --locked --profile release-fast --lib --features vulkan \
   qwen4_hc_layer_submit_cost_breakdown -- --ignored --test-threads=1 --nocapture
+# host 侧的分账：注意力 / MoE / HC / 词表投影，每次 forward 打印一行：
+RMI_QWEN4_STAGE_TRACE=1 <bin> --model <gguf> --prompt '你好' --max-tokens 32 \
+  --compute cpu
+# forward 之外的开销：recurrent 状态快照与 NaN 扫描：
+RMI_QWEN4_STAGE_TRACE=1 RMI_STATE_SNAPSHOT_TRACE=1 <bin> --model <gguf> \
+  --prompt '你好' --max-tokens 32 --compute cpu
 ```
 
 trace 文件是追加写的，多轮对照前先删掉输出目录。第一个 forward 含 362 MB 的权重上传，
@@ -242,14 +316,18 @@ GPU 该干的活；稀疏注意力的 KV 读取也是带宽密集的。要让设
 
 ## 限制与待办
 
-1. 统一内存的机器上，层内设备路径比 host 慢 28~31%。独立显存的机器上是否反过来，未验证。
+1. 统一内存的机器上，层内设备路径比 host 慢 30%（阶段计时：每 token 99.7 ms vs
+   74.1 ms）。独立显存的机器上是否反过来，未验证。
 2. 瓶颈是 GPU 侧的单行算术强度：一次 mix 读 4.19 MB 权重只产出 256 个输出，一行的权重
    带宽只有 6.4 GB/s，而同一 kernel 在 64 行时行吞吐高 15 倍。fence 固定延迟只有 0.055 ms，
    dispatch 数量也不是瓶颈（省掉一个 dispatch 后没有可测量的变化）。见上面的性能诊断。
-3. **这条路线本身的上限是几个百分点**：HC 在 host 上只占 decode 的 7%（5.8 ms/token），
-   71% 的时间在 host 的注意力与 MoE 上（80.7 ms/token）。层内 HC 的设备实现已经把这 7%
-   变成了 29%（32.3 ms/token），要追平 host，设备端的 HC 还得快 5.6 倍。
-4. 在 HC 上剩下的优化，以及它们的实测收益：
+3. **设备端的 HC 要比 host 慢 2.5 倍才追得上**：实测每层 HC 权重 8.38 MB，host 的浮点
+   matmul 跑到 27.2 GB/s（0.308 ms/层），设备的单行量化 GEMV 只有 10.9 GB/s
+   （0.771 ms/层）。差距在权重带宽，不在栅栏延迟。
+4. **HC 本身不值得搬**：它在 host 上只占 decode 的 14%（12.33 ms/token）。设备化把它变成
+   30.85 ms/token，是净亏损。真正的大头是 host 的 MoE（29.1 ms）和注意力（25.3 ms），
+   以及 forward 之外 11.2 ms 的 recurrent 状态快照与 NaN 扫描。
+5. 在 HC 上剩下的优化，以及它们的实测收益：
    - **低秩投影的 split-K**：mix −27%、权重带宽 +44%，端到端 decode −3.5%、prefill −3.7%。
      归约顺序变了，greedy ID 会分叉、偏差是敏感度基线的 2.3 倍，所以是 opt-in
      （`RMI_QWEN4_VULKAN_HC_SPLIT_K=1`），默认关闭。详见下一节。
@@ -258,16 +336,16 @@ GPU 该干的活；稀疏注意力的 KV 读取也是带宽密集的。要让设
    - 把每层的三次提交合成两次：只值 40 × 0.055 = 2 ms/token。
    - **跨 workgroup 的 split-K**（partial buffer + 一趟归约 kernel）：线程数还能再翻几倍，
      代价是归约顺序差得更多。
-5. 要让设备真正有用，得把天然高并行的 MoE（256 experts、top-8）和稀疏注意力的 KV 读取搬
+6. 要让设备真正有用，得把天然高并行的 MoE（256 experts、top-8）和稀疏注意力的 KV 读取搬
    上去，见 [MTP 与 Vulkan 分层计划](mtp-plan.md) 的 VK-2/VK-3。
-6. 设备路径一次接受不超过 256 行（`DEVICE_MAX_ROWS`）；更大的 prefill chunk 回退到 host 残差。
-7. HC 权重必须是原生 Q8_0；`hc_attn_down_inject` / `hc_ffn_down_inject` 由合并张量切成
+7. 设备路径一次接受不超过 256 行（`DEVICE_MAX_ROWS`）；更大的 prefill chunk 回退到 host 残差。
+8. HC 权重必须是原生 Q8_0；`hc_attn_down_inject` / `hc_ffn_down_inject` 由合并张量切成
    down(low_rank) 与 inject(hc) 两半。
-8. 与 MTP 互斥，见 [MTP 与 Vulkan 分层计划](mtp-plan.md)。
-9. GDN、PLE、稀疏 QSA 与混合专家仍在 CPU，层内 HC 只是把 mix/combine 搬到设备。
-10. 同一会话不能混用后端：设备与 host 的 HC 数值不等价（约 1 ulp），混用会让 MoE 的 top-k
+9. 与 MTP 互斥，见 [MTP 与 Vulkan 分层计划](mtp-plan.md)。
+10. GDN、PLE、稀疏 QSA 与混合专家仍在 CPU，层内 HC 只是把 mix/combine 搬到设备。
+11. 同一会话不能混用后端：设备与 host 的 HC 数值不等价（约 1 ulp），混用会让 MoE 的 top-k
     边界换专家并放大成文本发散。
-11. 测量的一个坑：合成夹具里每次 mix 都是一次独立提交，付一次冷启动，量到的 0.712 ms
+12. 测量的一个坑：合成夹具里每次 mix 都是一次独立提交，付一次冷启动，量到的 0.712 ms
     是真实推理里那次 mix（0.269 ms）的三倍。**夹具的单次提交时间不能用来推端到端**，
     要用 GPU-TRACE 的每次提交均值。
 
