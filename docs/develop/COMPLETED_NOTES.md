@@ -211,6 +211,21 @@ llama.cpp `b96806d` **逐位相同**（750 × 1024 = 768,000 个投影 F32 原�
 > `GGML_NATIVE`**。这与 BERT 家族那个**标量** oracle 的要求正好相反
 > （见 [`tools/oracle/jina_bert_v2/README.md`](../../tools/oracle/jina_bert_v2/README.md)）。
 
+### 1.11 Jina 音频塔：两条都不追，判据落在效果上
+
+Jina v5 Omni 的音频塔这一轮，两条都**不去追**：
+
+- **官方实现**（jina 的 HF `WhisperFeatureExtractor` + `WhisperEncoder`）没跑。按
+  `GGML_PARITY_BOUNDARY.md` 的权威顺序它排第一，但本仓库对 Jina v5 Omni 声明的参考
+  就是 `llama.cpp @ b96806d`（`docs/MODEL_LIST.md`），而且**效果已经对了**：e2e 最终
+  embedding 与 llama.cpp 一侧余弦 0.99994（§1.10）。为了换一个更"权威"的数字去拉
+  官方权重 + torch，投入与收益不成比例 —— 与 §2.4 撤销 Qwen3 那条计划是同一个判断。
+- **llama.cpp 的逐位一致**也没追（§1.10 的账）：对齐要付 mel 少一次 FMA 融合与一个
+  更不准的方差归约，行为收益是 0。
+
+**判据落在效果上**：音频编码器相对 L2 ≤ 5e-3、余弦 ≥ 0.9999（实测 1.6e-3 /
+0.9999987），e2e 最终 embedding 与 llama.cpp 一侧余弦 0.99994。
+
 ---
 
 ## 2. 对拍方法论
