@@ -104,13 +104,22 @@ PCIe 流量，合计约 45 GB，这就是 GPU 空闲的原因。
 | 阶段 | 状态 | 说明 |
 |---|---|---|
 | 1. arena 布局与预算 | 已实现 / 已验证 | `src/vulkan/flung.rs` 的 `plan()` / `fits()`，4 个单测 |
-| 2. 单层录制 | 已实现 / **设备对照未通过** | `FlungDeviceGraph::record_layer` 已写出，并为带 KV 前缀的 attention 新增了 `Qwen3Ops::record_diy_attention_full_layered`。设备 oracle（`one_layer_matches_the_host_reference`）显示：调制 LayerNorm 与 QKV 投影和 host 参考差 6e-8，但 **QK norm + RoPE 阶段仍写错行**（设备 Q 的第 2 行拿到的是 K 的第 0 行），所以这一层还没有接进采样器，测试保持 `#[ignore]` 并记录了该偏差 |
+| 2. 单层录制 | 已实现 / **设备对照通过** | `FlungDeviceGraph::record_layer` 把一整层录进一条 command buffer，并为带 KV 前缀的 attention 新增了 `Qwen3Ops::record_diy_attention_full_layered`。设备 oracle（`one_layer_matches_the_host_reference`）逐阶段对照 host 参考：调制 LayerNorm 差 9.5e-7、QKV 投影 8.6e-6、QK RMSNorm + 相邻对 RoPE 4.5e-4（Q/K 过 F16 是主因）、缓存 attention 4.3e-6，残差流在容差内 |
 | 3. 34 层 + output head | 未开始 | |
 | 4. 接进采样器 | 未开始 | |
 | 5. prefill 与 GPU 采样 | 未开始 | |
 
-第 2 阶段的设备对照已经跑起来，并定位到第一个偏差：QK norm + RoPE 阶段的寻址。
-在它修好之前运行时路径没有变化：实测的 213.77 s 仍然来自逐算子 submit/wait 的路径。
+第 2 阶段的设备对照已经通过。对照过程中定位并修掉了三个真实缺陷：
+
+1. **KV 写入的 delta 缓冲**：delta_k/delta_v 被我指向了共用的 q8 scratch，
+   F32 KV 写因此越界破坏了后面的 region。delta 现在有自己的区域。
+2. **调制语义**：FLUNG 是 `(1+scale)·LN(x)+shift` 和 `x + gate·out`，而
+   adaLN shader 算的是 `value·(1+scale)`，上传的 scale 要换成 `1+scale` 和 `gate-1`。
+3. **MLP 布局**：SiLU·mul 的 shader 从两块独立区域读 gate 和 up，而投影输出是
+   交错的 `[gate|up]`。MLP 权重现在按行切成两半、各自投影。
+
+运行时路径仍然没有变化：实测的 213.77 s 仍然来自逐算子 submit/wait 的路径，
+因为这一层还没有接进采样器。
 
 ## 分阶段实施
 

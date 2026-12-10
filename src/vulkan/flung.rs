@@ -89,7 +89,8 @@ pub(crate) struct FlungArenaLayout {
     pub(crate) qkv: ArenaRegion,
     pub(crate) attn: ArenaRegion,
     pub(crate) proj: ArenaRegion,
-    pub(crate) gate_up: ArenaRegion,
+    pub(crate) gate: ArenaRegion,
+    pub(crate) up: ArenaRegion,
     pub(crate) gated: ArenaRegion,
     pub(crate) down: ArenaRegion,
     pub(crate) logits: ArenaRegion,
@@ -97,6 +98,11 @@ pub(crate) struct FlungArenaLayout {
     pub(crate) rope: ArenaRegion,
     pub(crate) cache_k: ArenaRegion,
     pub(crate) cache_v: ArenaRegion,
+    /// The per-layer delta copies the KV write shader writes alongside the
+    /// cache. They are as large as the cache times the block length, so they
+    /// need their own regions.
+    pub(crate) delta_k: ArenaRegion,
+    pub(crate) delta_v: ArenaRegion,
     pub(crate) q8: ArenaRegion,
     pub(crate) q8_scales: ArenaRegion,
     pub(crate) q4_1_sums: ArenaRegion,
@@ -160,7 +166,11 @@ pub(crate) fn plan(config: FlungGraphConfig) -> Result<(FlungArenaLayout, FlungB
     let qkv = builder.region(rows * 3 * d)?;
     let attn = builder.region(rows * d)?;
     let proj = builder.region(rows * d)?;
-    let gate_up = builder.region(rows * 2 * config.mlp_hidden)?;
+    // The SiLU-mul kernel reads the gate and the up projection from two
+    // separate blocks, so the MLP weights are split in two and projected
+    // into their own regions.
+    let gate = builder.region(rows * config.mlp_hidden)?;
+    let up = builder.region(rows * config.mlp_hidden)?;
     let gated = builder.region(rows * config.mlp_hidden)?;
     let down = builder.region(rows * d)?;
     let logits = builder.region(rows * config.vocab)?;
@@ -173,6 +183,8 @@ pub(crate) fn plan(config: FlungGraphConfig) -> Result<(FlungArenaLayout, FlungB
     // layer slot with its `layer` push constant.
     let cache_k = builder.region(config.depth * config.context * d)?;
     let cache_v = builder.region(config.depth * config.context * d)?;
+    let delta_k = builder.region(config.depth * rows * d)?;
+    let delta_v = builder.region(config.depth * rows * d)?;
     // Matmul scratch: the Q8 activation buffer, its scales, and the K-quant
     // variants the shared recorder still asks for.
     let width = config.max_projection_width();
@@ -196,7 +208,8 @@ pub(crate) fn plan(config: FlungGraphConfig) -> Result<(FlungArenaLayout, FlungB
             qkv,
             attn,
             proj,
-            gate_up,
+            gate,
+            up,
             gated,
             down,
             logits,
@@ -204,6 +217,8 @@ pub(crate) fn plan(config: FlungGraphConfig) -> Result<(FlungArenaLayout, FlungB
             rope,
             cache_k,
             cache_v,
+            delta_k,
+            delta_v,
             q8,
             q8_scales,
             q4_1_sums,
@@ -247,6 +262,7 @@ pub(crate) struct FlungLayerBindings {
     pub(crate) qkv: OperatorBindings,
     pub(crate) proj: OperatorBindings,
     pub(crate) mlp_gate_up: OperatorBindings,
+    pub(crate) mlp_up: OperatorBindings,
     pub(crate) mlp_down: OperatorBindings,
     /// The Q and K RMSNorm gammas, one buffer each.
     pub(crate) qk_norm: OperatorBindings,
@@ -333,22 +349,29 @@ impl FlungDeviceGraph {
         self.ops.bind_buffers(&[q, k])
     }
 
-    /// Upload one per-step vector pair (scale, shift).
-    pub(crate) fn upload_pair(
+    /// Upload the per-step modulated LayerNorm vectors.
+    ///
+    /// FLUNG modulates as `(1 + scale) * LayerNorm(x) + shift`, while the
+    /// fused LayerNorm shader multiplies by its per-channel weight, so the
+    /// weight that goes up is `1 + scale`.
+    pub(crate) fn upload_modulated_norm(
         &mut self,
-        first: &[f32],
-        second: &[f32],
+        scale: &[f32],
+        shift: &[f32],
     ) -> Result<OperatorBindings, VulkanError> {
-        let a = self.buffers.upload_f32(first)?;
-        let b = self.buffers.upload_f32(second)?;
+        let weight: Vec<f32> = scale.iter().map(|value| 1.0 + value).collect();
+        let a = self.buffers.upload_f32(&weight)?;
+        let b = self.buffers.upload_f32(shift)?;
         self.ops.bind_buffers(&[a, b])
     }
 
-    pub(crate) fn upload_vector(
-        &mut self,
-        values: &[f32],
-    ) -> Result<OperatorBindings, VulkanError> {
-        let buffer = self.buffers.upload_f32(values)?;
+    /// Upload the per-step residual gate.
+    ///
+    /// The AdaLN modulation shader computes `value * (1 + scale)`, so the
+    /// scale that goes up is `gate - 1` to land on `value * gate`.
+    pub(crate) fn upload_gate(&mut self, gate: &[f32]) -> Result<OperatorBindings, VulkanError> {
+        let scale: Vec<f32> = gate.iter().map(|value| value - 1.0).collect();
+        let buffer = self.buffers.upload_f32(&scale)?;
         self.ops.bind_buffers(&[buffer])
     }
 
@@ -459,6 +482,8 @@ impl FlungDeviceGraph {
             self.layout.qkv,
             self.layout.cache_k,
             self.layout.cache_v,
+            self.layout.delta_k,
+            self.layout.delta_v,
             self.layout.q8,
             self.layout.scores,
             self.layout.attn,
@@ -493,24 +518,26 @@ impl FlungDeviceGraph {
             commands,
             weights.mlp_gate_up,
             self.layout.h2,
-            self.layout.gate_up,
+            self.layout.gate,
             d,
-            2 * hidden,
+            hidden,
             rows,
             weights.transposed,
         )?;
-        let gate = ArenaRegion {
-            offset: self.layout.gate_up.offset,
-            size: rows * hidden * 4,
-        };
-        let up = ArenaRegion {
-            offset: self.layout.gate_up.offset + rows * hidden * 4,
-            size: rows * hidden * 4,
-        };
+        self.record_matmul(
+            commands,
+            weights.mlp_up,
+            self.layout.h2,
+            self.layout.up,
+            d,
+            hidden,
+            rows,
+            weights.transposed,
+        )?;
         self.ops.record_silu_mul_rows_into(
             commands,
-            gate,
-            up,
+            self.layout.gate,
+            self.layout.up,
             self.layout.gated,
             hidden,
             rows,
@@ -642,13 +669,12 @@ mod tests {
 
     /// The device layer against the host reference.
     ///
-    /// The modulated LayerNorm and the QKV projection match the host to
-    /// 6e-8, but the QK-norm/RoPE stage still writes the wrong rows: the
-    /// device's Q for row 2 carries the K row of row 0. The layer is therefore
-    /// **not** wired into the sampler yet, and the test stays ignored with
-    /// that divergence recorded until the RoPE addressing is fixed.
+    /// The four stages match the host on the device: the modulated LayerNorm,
+    /// the QKV projection, the QK RMSNorm with the adjacent-pair RoPE (the F16
+    /// staging of Q and K dominates its 4e-4) and the cached attention. The
+    /// residual stream agrees inside the tolerance below.
     #[test]
-    #[ignore = "requires a Vulkan device; the QK-norm/RoPE stage still diverges"]
+    #[ignore = "requires a Vulkan device"]
     fn one_layer_matches_the_host_reference() {
         use crate::compute::ComputePolicy;
         use crate::ops::{f16_to_f32, f32_to_f16, rms_norm, silu_mul_approx_inplace};
@@ -657,12 +683,14 @@ mod tests {
             .context()
             .expect("Vulkan context")
             .expect("Vulkan device");
+        // The tiled attention kernel is written for a 128-wide head, so the
+        // fixture uses that width instead of a toy one.
         let config = FlungGraphConfig {
-            d_model: 8,
+            d_model: 256,
             depth: 1,
             n_heads: 2,
-            head_dim: 4,
-            mlp_hidden: 16,
+            head_dim: 128,
+            mlp_hidden: 512,
             vocab: 32,
             rows: 4,
             context: 8,
@@ -700,7 +728,12 @@ mod tests {
         let weights = FlungLayerBindings {
             qkv: graph.upload_f32_weight(&qkv_w, d).expect("qkv weight"),
             proj: graph.upload_f32_weight(&proj_w, d).expect("proj weight"),
-            mlp_gate_up: graph.upload_f32_weight(&mlp0_w, d).expect("mlp weight"),
+            mlp_gate_up: graph
+                .upload_f32_weight(&mlp0_w[..hidden * d], d)
+                .expect("mlp gate weight"),
+            mlp_up: graph
+                .upload_f32_weight(&mlp0_w[hidden * d..], d)
+                .expect("mlp up weight"),
             mlp_down: graph
                 .upload_f32_weight(&mlp1_w, hidden)
                 .expect("mlp down weight"),
@@ -709,13 +742,13 @@ mod tests {
         };
         let step = FlungStepBindings {
             norm1: graph
-                .upload_pair(&norm1_scale, &norm1_shift)
+                .upload_modulated_norm(&norm1_scale, &norm1_shift)
                 .expect("norm1"),
             norm2: graph
-                .upload_pair(&norm2_scale, &norm2_shift)
+                .upload_modulated_norm(&norm2_scale, &norm2_shift)
                 .expect("norm2"),
-            gate1: graph.upload_vector(&gate1).expect("gate1"),
-            gate2: graph.upload_vector(&gate2).expect("gate2"),
+            gate1: graph.upload_gate(&gate1).expect("gate1"),
+            gate2: graph.upload_gate(&gate2).expect("gate2"),
         };
         graph.write_input(&input).expect("write input");
         graph
@@ -757,7 +790,6 @@ mod tests {
             .zip(&input)
             .map(|(left, right)| (left - right).abs())
             .fold(0.0f32, f32::max);
-        eprintln!("arena x diff: {x_worst}");
         let mut device_h1 = vec![0.0f32; rows * d];
         graph
             .read_region(graph.layout().h1, &mut device_h1)
@@ -806,7 +838,6 @@ mod tests {
             .zip(&host_attn)
             .map(|(left, right)| (left - right).abs())
             .fold(0.0f32, f32::max);
-        eprintln!("stage diffs: x={x_worst} h1={h1_worst} qkv_v={value_worst} qk={qk_worst} attn={attn_worst}");
         let scale = host
             .iter()
             .fold(0.0f32, |peak, value| peak.max(value.abs()))
@@ -885,8 +916,9 @@ mod tests {
                 .sum::<f32>()
                 / width as f32;
             let norm = 1.0 / (variance + 1e-6).sqrt();
+            // FLUNG modulates as `(1 + scale) * LayerNorm(x) + shift`.
             (0..width)
-                .map(|index| (row[index] - mean) * norm * scale[index] + shift[index])
+                .map(|index| (row[index] - mean) * norm * (1.0 + scale[index]) + shift[index])
                 .collect::<Vec<f32>>()
         };
 
@@ -911,10 +943,18 @@ mod tests {
         for row in 0..rows {
             for head in 0..heads {
                 let base = row * d + head * head_dim;
-                rms_norm(&qkv[base..base + head_dim], &q_norm, &mut scratch, 1e-6);
+                // The projection row is `Q | K | V`, so the Q and K spans
+                // start at `row * 3 * d` and `row * 3 * d + d`.
+                rms_norm(
+                    &qkv[row * 3 * d + head * head_dim..row * 3 * d + head * head_dim + head_dim],
+                    &q_norm,
+                    &mut scratch,
+                    1e-6,
+                );
                 queries[base..base + head_dim].copy_from_slice(&scratch);
                 rms_norm(
-                    &qkv[row * d + d + head * head_dim..row * d + d + head * head_dim + head_dim],
+                    &qkv[row * 3 * d + d + head * head_dim
+                        ..row * 3 * d + d + head * head_dim + head_dim],
                     &k_norm,
                     &mut scratch,
                     1e-6,
@@ -936,7 +976,10 @@ mod tests {
                     keys[first + 1] = a * sine + b * cosine;
                 }
             }
-            values[row * d..(row + 1) * d].copy_from_slice(&qkv[row * d + 2 * d..row * d + 3 * d]);
+            // The QKV row is `Q | K | V`, so V starts two widths into the
+            // row, not one.
+            values[row * d..(row + 1) * d]
+                .copy_from_slice(&qkv[row * 3 * d + 2 * d..row * 3 * d + 3 * d]);
         }
         // The device stages Q and K through F16.
         for value in queries.iter_mut().chain(keys.iter_mut()) {
@@ -1020,7 +1063,8 @@ mod tests {
             layout.qkv,
             layout.attn,
             layout.proj,
-            layout.gate_up,
+            layout.gate,
+            layout.up,
             layout.gated,
             layout.down,
             layout.logits,

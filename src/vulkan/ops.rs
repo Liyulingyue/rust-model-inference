@@ -7405,6 +7405,8 @@ impl<'a> Qwen3Ops<'a> {
         kv_source: ArenaRegion,
         cache_k: ArenaRegion,
         cache_v: ArenaRegion,
+        delta_k: ArenaRegion,
+        delta_v: ArenaRegion,
         scratch: ArenaRegion,
         scores: ArenaRegion,
         output: ArenaRegion,
@@ -7438,8 +7440,8 @@ impl<'a> Qwen3Ops<'a> {
             v,
             cache_k,
             cache_v,
-            scratch,
-            scratch,
+            delta_k,
+            delta_v,
             layer,
             position,
             layer_count,
@@ -7494,6 +7496,9 @@ impl<'a> Qwen3Ops<'a> {
         }
         // The probabilities and the value reduction read the same cache slot
         // the scores used, so the whole block stays on the device.
+        // The scores kernel writes [row][head][token]; the softmax reads the
+        // same layout, so the row stride is the head count times the
+        // sequence length.
         self.record_softmax_f32_rows(commands, scores, q_heads, position, rows, true)?;
         self.record_attention_values_f32_kv_rows(
             commands,
