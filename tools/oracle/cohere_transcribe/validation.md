@@ -1,12 +1,14 @@
 # Cohere Transcribe 2 validation
 
-Status: **Experimental / full CPU adaptation**. BF16, F16, F32, Q8_0, Q4_0
+Status: **Experimental / partial adaptation**. BF16, F16, F32, Q8_0, Q4_0
 and Q4_K exports all reproduce the fixed 35-token sample through the CLI and
 the JSON HTTP endpoint. BF16 multipart HTTP also passes. The checkpoint's
 28-sample × 2-mode matrix is 56/56 exact with the production dither. Auto's
-Vulkan projection path is implemented but was not run (no Vulkan device on
-this host); strict Vulkan is rejected because the model has no complete
-device path.
+Vulkan projection path has now run on a real device (2× NVIDIA L20) and
+reproduces the CPU text exactly, but it is three times slower than the CPU
+for this model; strict Vulkan is rejected because the model has no complete
+device path. The 2.0-nano checkpoint, the word timestamps and the Q4_1 /
+Q5_K / Q6_K tiers are still open — see TODO-100.
 
 ## Fixed assets
 
@@ -32,6 +34,9 @@ device path.
 CPU-only `release-fast` build (no `vulkan` feature). Oracle: Python 3.9
 venv, Torch CPU, NumPy, safetensors, soundfile.
 
+The device rows were measured on a second host, see
+[Device path on this host](#device-path-on-this-host).
+
 ## Entry matrix
 
 | Format | CLI | HTTP | Result |
@@ -48,7 +53,42 @@ venv, Torch CPU, NumPy, safetensors, soundfile.
 Measured CLI/HTTP timings and peak RSS are in
 [`performance.json`](performance.json).
 
-HTTP error paths exercised with the BF16 backend: invalid
+## Re-verification on a Linux host (2× NVIDIA L20)
+
+The author host had no Vulkan device, so the device rows were measured on a
+second machine: 2× NVIDIA L20 (AD102GL), 48 threads, Linux, Rust 1.99.1,
+`release-fast` build with `--features vulkan`.
+
+The checkpoint in `models/cohere-transcribe-2.0` carries the pinned SHA256
+(`fa297096…19e30`), so the converter accepted it without a copy.
+
+| Step | Result |
+|---|---|
+| `convert.py … --outtype bf16 --verify` | 4,730,769,920 bytes, 1746 tensors verified, 20 s |
+| `convert.py … --outtype q8_0 --verify` | 2,976,780,800 bytes, 1746 tensors verified, 54 s |
+| `convert.py … --outtype q4_k --verify` | 2,041,319,936 bytes, 1746 tensors verified, 29 min (the K-quant scale search dominates) |
+| CLI, `artifacts/jfk.wav` (11.0 s), 16 threads | BF16 transcribe 5.04 s, Q8_0 4.32 s, Q4_K 3.69 s; the text matches the CPU reference run |
+| HTTP multipart `/v1/audio/transcriptions` | 200, exact text |
+| HTTP base64 JSON `/v1/audio/transcriptions_json` | 200, exact text |
+| `--compute auto` on the device | `[GPU] Vulkan device: NVIDIA L20 (int8 dot product: supported, shader f16: supported)`; the text matches the CPU run; load 5.52 s, transcribe 15.03 s against 5.04 s on the CPU |
+| `cargo test --profile release-fast --lib` | 2172 passed, 0 failed, 157 ignored |
+| `cargo clippy --features vulkan` | no new error; the 9 errors are pre-existing in untouched files |
+
+Two things this host settles and the author host could not:
+
+- The device path really runs. The shared linear projections go to the L20,
+  the mel front end, the convolutions, the attention and the greedy loop stay
+  on the CPU, and the transcript is identical to the CPU run.
+- The device path is **slower** for this model: 15.03 s against 5.04 s on the
+  CPU for the same audio, and the device session adds 5.5 s of load time.
+  `--compute auto` still picks the device, so Auto is not a speed-up here;
+  TODO-100 tracks making that policy explicit.
+
+The server needs `--audio` at startup to select the ASR backend. Without it
+the request falls through to the generic text backend, which then rejects
+the GGUF's tokenizer because it carries no ByteLevel decoder.
+
+## HTTP error paths exercised with the BF16 backend: invalid
 `transcript_mode`, invalid `language`, non-`json` `response_format`,
 non-zero `temperature`, non-empty `prompt` and `max_tokens=0` all return
 400. `max_tokens=1` returns HTTP 200 with a one-token transcript, proving
@@ -129,7 +169,15 @@ requires Python 3.10 and this venv is Python 3.9.
   unimplemented; the GGUF declares `timestamp_heads=unimplemented`).
 - Bit-exact dither against Torch MT19937 (intentionally not required; the
   amplitude and determinism match).
-- Vulkan device execution. The projection path is implemented, but this
-  host has no Vulkan build/device. Strict Vulkan is rejected by design;
-  Auto falls back to CPU when no device is available.
+- A complete Vulkan path. The shared projections run on the device (see
+  [Re-verification on a Linux host](#re-verification-on-a-linux-host-2-nvidia-l20)),
+  but the mel front end, the convolutions, the bidirectional masked attention
+  and the greedy loop stay on the CPU, so strict Vulkan is rejected by design
+  and Auto is slower than the CPU on this model.
+- The Q4_1, Q5_K and Q6_K tiers: the shared quantizer supports them, the
+  converter's `--outtype` list does not.
+- The 2.0-nano checkpoint: the runtime validates the 2.0 contract (48 encoder
+  layers, 1280 wide, 8 decoder layers) and the converter pins the 2.0 SHA256.
+- The original safetensors directory as a direct runtime input; the GGUF is
+  the only supported input.
 - Inputs other than 16 kHz mono PCM16 WAV.

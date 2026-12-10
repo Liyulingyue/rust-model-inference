@@ -4152,3 +4152,62 @@ DSpark 行与 `tools/oracle/dspark/README.md`。若结论是「设备更快」�
 
 **关联**：PR #346、TODO-069、`docs/usage/qwen35.md`、
 `tools/oracle/dspark/README.md`（2B 的数字与运行注意已记在那里）。
+
+### TODO-100: Cohere Transcribe 2 —— 六档 GGUF 与设备投影已通，但 nano、时间戳、三档量化与 Auto 策略还开着 — ❌ 未做
+
+**状态**：❌ 未做（2026-12-10 记下）。`src/models/cohere_asr_v2/` 与
+`tools/converter/cohere_transcribe/` 已合进本仓库（PR #351）：BF16/F16/F32/Q8_0/
+Q4_0/Q4_K 六格式真权重 CPU CLI + JSON HTTP 通过，官方 28 样本 × 2 模式 56/56；
+Auto 的 Vulkan 共享投影在 2× NVIDIA L20 上真的跑起来且文本与 CPU 一致。
+剩下四块。
+
+**已知的数**（本机 2× NVIDIA L20 / 48 核 / Linux，`release-fast --features vulkan`，
+`artifacts/jfk.wav`，16 线程）：
+
+| 档 | GGUF 大小 | CLI transcribe | 文本 |
+|---|---|---|---|
+| BF16 | 4.73 GB | 5.04 s | 与 CPU 参考一致 |
+| Q8_0 | 2.98 GB | 4.32 s | 一致 |
+| Q4_K | 2.04 GB | 3.69 s | 一致 |
+| BF16 + `--compute auto`（设备） | 4.73 GB | 15.03 s | 一致，但比 CPU 慢约 3× |
+
+转换耗时：BF16 20 s、Q8_0 54 s、**Q4_K 29 min**（K-quant 的 scale 搜索占绝大部分，
+离线批量导出时要注意）。设备那次还要额外 5.52 s 的 load。
+
+**四块缺口**：
+
+1. **2.0-nano 不支持**：运行时按 2.0 的契约校验（48 enc 层 / 1280 宽 / 8 dec 层），
+   转换器也只钉 2.0 的 `model.safetensors` SHA256 ⇒ 体积小 4～8 倍的 nano 档用不了。
+2. **词级时间戳与强制对齐未实现**：两个 `aux_ctc.*` 头（14965 类）在转换器里被跳过，
+   GGUF 里写 `timestamp_heads=unimplemented`。
+3. **缺 Q4_1 / Q5_K / Q6_K 三档**：共享量化器 `tools/converter/utils/quantize_gguf.py`
+   本来就支持，转换器的 `--outtype` 列表没有。
+4. **Auto 不是加速**：本机实测设备比 CPU 慢 3×，`Auto` 仍选设备 ⇒ 默认路径拿到的不是
+   更快的结果，用户只能自己加 `--compute cpu` 才回到快的那条。
+
+**为什么这条要紧**：仓库的默认约定是「Auto = 有设备就用设备」，本档是第一个反例
+（投影少、算子碎、每行都过 PCIe）。若 Auto 继续无条件选设备，别的 ASR/多模态档也会
+照抄这个判断 ⇒ 缺一条「设备不比 CPU 快就走 CPU」的规则。
+
+**待做**（四层各一个 PR，不要混在一起）：
+
+1. **nano profile**：转换器读 nano 的 `config.json`（enc 24 层 / 768 宽 / FFN 2304、
+   dec 4 层 / 1024 宽）并把档位写进 GGUF metadata；运行时的契约校验从「写死 2.0」
+   改成「按 metadata 里的档位校验」，两个 checkpoint 的 token 序列与文本都要有
+   CLI/HTTP 证据。
+2. **词级时间戳**：把 `aux_ctc.*` 两个头保留进 GGUF，补 CTC 强制对齐与
+   帧率 → 毫秒换算，并让 HTTP 返回时间戳字段；需要能说清 CTC 头与
+   `encoder.decoder_*` 的对应关系。
+3. **补三档**：转换器 `--outtype` 放开 q4_1/q5_k/q6_k（量化器已支持），每档跑一遍
+   CLI + JSON HTTP 并记录文本是否漂移（量化档的漂移要单独记，不与实现误差混写）。
+4. **Auto 策略**：设备不比 CPU 快时回落 CPU 并打印后端选择；至少在
+   `docs/usage/cohere-transcribe.md` 与 `tools/oracle/cohere_transcribe/validation.md`
+   写明「本档 Auto 不比 CPU 快」。
+
+**验收**：nano 档有 CLI + HTTP 的转写证据；时间戳有对齐后的词级边界样本；三档量化
+各有一次 CLI + HTTP 记录；Auto 的选择规则写进文档与代码注释，并有本机 CPU/设备对照
+数字支撑。
+
+**关联**：PR #351、`docs/usage/cohere-transcribe.md`、`docs/develop/COHERE_TRANSCRIBE.md`、
+`tools/oracle/cohere_transcribe/{validation.md,coverage.json}`、
+`tools/converter/cohere_transcribe/`。

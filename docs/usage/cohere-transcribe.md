@@ -78,9 +78,12 @@ copies that the official model class ignores.
 `--compute auto` lets the shared linear-projection path use Vulkan when the
 binary is built with `--features vulkan`; mel, convolutions, attention and
 decoding remain on the CPU. Strict `--compute vulkan` is rejected because
-the model has no complete device path. See
+the model has no complete device path. On a 2× NVIDIA L20 host the device
+path reproduces the CPU transcript exactly, but it is slower for this model
+(15.03 s against 5.04 s for the same audio), so Auto is not a speed-up here.
+See
 [`tools/oracle/cohere_transcribe/validation.md`](../../tools/oracle/cohere_transcribe/validation.md)
-for measured CPU results and the coverage matrix.
+for measured CPU and device results and the coverage matrix.
 
 Long-audio smoke: a 50.1 s WAV (the fixed sample repeated five times)
 produces two chunks and the expected five repeated transcripts joined with

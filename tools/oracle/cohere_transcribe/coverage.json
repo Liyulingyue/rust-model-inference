@@ -1,0 +1,156 @@
+{
+  "status": "partial adaptation: the six GGUF tiers and the shared-projection device path run; the nano checkpoint, the word timestamps and three quantization tiers are still open",
+  "source_revision": "CohereLabs/cohere-transcribe-2.0 (ModelScope), model.safetensors SHA256 fa297096a0ca09110b7d21c89a8987ed5e8bfbd377809221dd45f0da11319e30",
+  "columns": [
+    "capability",
+    "requested_format",
+    "compute_policy",
+    "kv",
+    "implementation",
+    "cli_final_source",
+    "http_final_source",
+    "component_oracle",
+    "evidence"
+  ],
+  "notes": [
+    "llama.cpp has no cohere_asr_v2 architecture, so the GGUF is this repository's own format; the tensor names are renamed to the enc.blk.N / dec.blk.N layout and the contract travels in the metadata.",
+    "The GGUF is the only supported input: the original safetensors directory is not read directly, and the converter computes the official F32 Hann window and Slaney filterbank instead of copying the checkpoint's BF16 preprocessor.featurizer.* tables.",
+    "Auto offloads the shared linear projections to the device and leaves mel, convolutions, attention and decoding on the CPU; strict Vulkan is refused by design.",
+    "On this host the device path is slower than the CPU for this model, so Auto must not be read as a speed-up; see TODO-100.",
+    "Every row needs its own CLI run and its own HTTP request; the router alone is not evidence."
+  ],
+  "rows": [
+    [
+      "transcription",
+      "cohere-transcribe GGUF bf16",
+      "cpu",
+      "F32",
+      "implemented",
+      "pass (35/35 token ids exact, author host; re-verified on this host: jfk.wav text identical to the CPU reference)",
+      "pass (multipart and base64 JSON, author host; base64 JSON re-verified on this host)",
+      "pass 35 tokens, mel max_abs 1.17e-4, first logits argmax 10994",
+      "validation.md#entry-matrix"
+    ],
+    [
+      "transcription",
+      "cohere-transcribe GGUF bf16",
+      "auto",
+      "F32",
+      "implemented (shared linear projections on the device, the rest on the CPU)",
+      "pass on this host (NVIDIA L20, int8 dot product: supported; text identical to the CPU run)",
+      "not run",
+      "same text as the CPU run; the device path costs 15.03 s against 5.04 s on the CPU",
+      "validation.md#device-path-on-this-host"
+    ],
+    [
+      "transcription",
+      "cohere-transcribe GGUF bf16",
+      "vulkan",
+      "F32",
+      "refused by design (no complete device path)",
+      "not run (the request is refused with the model's own reason)",
+      "not run",
+      "not applicable",
+      "TODO-100"
+    ],
+    [
+      "transcription",
+      "cohere-transcribe GGUF f32",
+      "cpu",
+      "F32",
+      "implemented",
+      "pass (author host)",
+      "pass (author host)",
+      "pass 35 tokens",
+      "validation.md#entry-matrix"
+    ],
+    [
+      "transcription",
+      "cohere-transcribe GGUF f16",
+      "cpu",
+      "F32",
+      "implemented",
+      "pass (author host)",
+      "pass (author host)",
+      "pass 35 tokens",
+      "validation.md#entry-matrix"
+    ],
+    [
+      "transcription",
+      "cohere-transcribe GGUF q8_0",
+      "cpu",
+      "F32",
+      "implemented",
+      "pass (author host; re-verified on this host: 2.98 GB, 4.32 s, text identical)",
+      "pass (author host)",
+      "pass 35 tokens",
+      "validation.md#entry-matrix"
+    ],
+    [
+      "transcription",
+      "cohere-transcribe GGUF q4_0",
+      "cpu",
+      "F32",
+      "implemented",
+      "pass (author host)",
+      "pass (author host)",
+      "pass 35 tokens",
+      "validation.md#entry-matrix"
+    ],
+    [
+      "transcription",
+      "cohere-transcribe GGUF q4_k",
+      "cpu",
+      "F32",
+      "implemented",
+      "pass (author host; re-verified on this host: 2.04 GB, 3.69 s, text identical)",
+      "pass (author host)",
+      "pass 35 tokens",
+      "validation.md#entry-matrix"
+    ],
+    [
+      "transcription",
+      "cohere-transcribe GGUF q4_1 / q5_k / q6_k",
+      "cpu",
+      "F32",
+      "not implemented (the shared quantizer supports the formats, the converter's --outtype list does not)",
+      "not run",
+      "not run",
+      "not applicable",
+      "TODO-100"
+    ],
+    [
+      "transcription",
+      "original BF16 safetensors directory",
+      "cpu",
+      "F32",
+      "not supported (the runtime reads the self-contained GGUF only)",
+      "not run",
+      "not run",
+      "not applicable",
+      "TODO-100"
+    ],
+    [
+      "transcription",
+      "cohere-transcribe-2.0-nano checkpoint",
+      "cpu",
+      "F32",
+      "not implemented (the runtime validates the 2.0 contract: 48 encoder layers, 1280 wide, 8 decoder layers; the converter pins the 2.0 SHA256)",
+      "not run",
+      "not run",
+      "not applicable",
+      "TODO-100"
+    ],
+    [
+      "word timestamps and forced alignment",
+      "cohere-transcribe GGUF",
+      "cpu",
+      "F32",
+      "not implemented (the aux_ctc heads are skipped by the converter; the GGUF records timestamp_heads=unimplemented)",
+      "not run",
+      "not run",
+      "not applicable",
+      "TODO-100"
+    ]
+  ]
+}
