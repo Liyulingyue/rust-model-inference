@@ -590,14 +590,14 @@ fn whisper_pad(samples: &[f32]) -> Result<Vec<f32>, AsrAudioError> {
     // llama.cpp pads audio shorter than one FFT window to `n_fft / 2 + 1`
     // samples so the reflection below always has something to read.
     let min_samples = FFT_SIZE / 2 + 1;
-    let mut short = Vec::new();
-    let source = if samples.len() < min_samples {
-        short = zeroed_f32(min_samples)?;
-        short[..samples.len()].copy_from_slice(samples);
-        &short[..]
+    let owned = if samples.len() < min_samples {
+        let mut buffer = zeroed_f32(min_samples)?;
+        buffer[..samples.len()].copy_from_slice(samples);
+        Some(buffer)
     } else {
-        samples
+        None
     };
+    let source = owned.as_deref().unwrap_or(samples);
     let tail = 30 * SAMPLE_RATE + FFT_SIZE;
     let padded_len = source
         .len()

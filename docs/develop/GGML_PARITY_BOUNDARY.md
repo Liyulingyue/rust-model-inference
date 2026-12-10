@@ -150,6 +150,7 @@ grep -rhoE "fn [a-z0-9_]*_ggml[a-z0-9_]*" --include=*.rs src/ \
 | 函数 | 位置 | 存在理由 | 收口方向 |
 | --- | --- | --- | --- |
 | `dot_f32_ggml` / `dot_f32_ggml_avx2` | `src/ops/dot.rs` | x86 上复刻 ggml 的 4 累加器归约；aarch64 上转发到 `dot_f32_neon`（与默认等价） | 保留：x86 对拍需要 |
+| `sum_sq_centered_f32_ggml` / `sum_sq_centered_f32_ggml_avx2` / `sum_sq_centered_f32_ggml_neon` | `src/ops/dot.rs` | 复刻 `ggml_vec_cvar_f32`：每 8（AVX2）/ 4（NEON）个平方先在 f32 lane 内归约，**只有每组的结果**才进入 f64 累加器；默认的 `sum_sq_centered_f32` 则把每个平方直接提升到 f64，更准但差一次舍入 | **生产**：Jina v5 Omni 音频塔的 LayerNorm 方差在用 ⇒ 保留 |
 | `dot_f16_ggml` / `dot_f16_ggml_avx2` / `dot_f16_f16_bytes_ggml` / `dot_f16_f16_bytes_ggml_avx2` | `src/ops/dot.rs` | ggml 的 F16 4 累加器 AVX2 归约 | **生产**：qwen3 / qwen35 视觉塔、gemma4 ASR、qwen_image_2_1 VAE、falcon_h1、hy_simulmt 在用 ⇒ 保留 |
 | `gelu_ggml_f32` / `gelu_ggml_f16` / `gelu_ggml_f16_inplace` | `src/ops/activation/gelu.rs` | ggml 的 tanh GELU，保持乘法顺序且不用 FMA | **生产**：minicpmv / qwen35 / zdt 视觉塔、longcat / ernie_image / qwen_image_2_1 DiT、gemma4 trunk 在用 ⇒ 保留 |
 | `silu_ggml` / `silu_ggml_inplace` | `src/ops/activation/silu.rs` | ggml 的多项式 `exp`，影响 softmax 掩码列是否恰好为 0 | nemotron 专属 |
@@ -161,7 +162,7 @@ grep -rhoE "fn [a-z0-9_]*_ggml[a-z0-9_]*" --include=*.rs src/ \
 | `dot_f32_ggml` / `dot_f32_ggml_stride` / `dot_f32_ggml_stride_padded` | `src/ops/kernel/f32/ggml.rs` | nemotron trunk 的 attention 需要 stride/padding 语义 | 随 nemotron 评估 |
 | `forward_f32_rows_ggml` / `matmul_f32_vs_f32_ggml` / `dot_f32_ggml_bytes` | `src/ops/kernel/f32/ggml.rs` | `forward_prepared_ggml` 的默认实现：按 ggml 的 NEON 归约顺序出行 | 随 nemotron 评估 |
 | `matmul_q8_0_vs_q8_0_ggml` | `src/ops/kernel/q8_0/ggml.rs` | 挂在 `forward_prepared_ggml` 默认 trait 方法上 | 见下方「注意」 |
-| `forward_prepared_ggml` | `src/ops/kernel/trait_.rs`（实现在 `kernel/{f32,q8_0,vulkan}`） | nemotron trunk 的 matmul 入口 | nemotron 专属 |
+| `forward_prepared_ggml` | `src/ops/kernel/trait_.rs`（实现在 `kernel/{f32,f16,q8_0,vulkan}`） | nemotron trunk 的 matmul 入口；F16 那一支是 Jina v5 Omni 音频塔的投影入口（激活先舍入到 F16，再按 ggml 的 4 累加器归约） | **生产**：jina 音频塔在用 ⇒ 保留 |
 | `apply_rope_ggml` | `src/models/gemma4/trunk/forward.rs` | Gemma 4 的 RoPE 要与 ggml 的 `ggml_rope_cache_init` + 融合旋转一致 | **生产**：gemma4 trunk ⇒ 保留 |
 | `precompute_ggml_f16` | `src/models/qwen3/vision/mod.rs` | 保留 GGML 的 F16 权重，并在每个 linear 边界对激活舍入 | **生产**：diffusion 入口 ⇒ 保留 |
 | `linear_into_ggml` / `matmul_q8_0_ggml` | `src/models/diffusion/z_image/mod.rs` | Z-Image 的 linear 路径要与 ggml 的乘法顺序和量化一致 | **生产**：Z-Image DiT ⇒ 保留 |

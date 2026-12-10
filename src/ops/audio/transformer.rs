@@ -1,6 +1,6 @@
 //! Stateless audio transformer operations shared by audio encoders.
 use crate::core::tensor::{load_f32_tensor, TensorSource};
-use crate::ops::{dot_f32_ggml, gelu_erf, sum_f32, sum_sq_centered_f32_ggml};
+use crate::ops::{dot_f32_ggml, gelu_erf, sum_sq_centered_f32_ggml};
 
 #[cfg(test)]
 mod tests {
@@ -107,9 +107,9 @@ pub(crate) fn layer_norm(
     }
 
     // llama.cpp's `ggml_compute_forward_norm_f32` sums the row into an f64
-    // accumulator, rounds that sum to f32 and only then divides by the row
-    // length, so the mean is one rounding away from `(f64 sum) / n`. The
-    // layer norm weights multiply that difference by a factor of ten or
+    // accumulator (`ggml_vec_sum_f32`), rounds that sum to f32 and then
+    // divides it by the row length **in f32**: `float mean = sum/ne00`.
+    // The layer norm weights multiply that difference by a factor of ten or
     // more, which is what makes the audio tower line up bit for bit.
     let n = input.len();
     let mut sum = 0.0f64;
@@ -117,7 +117,7 @@ pub(crate) fn layer_norm(
         sum += f64::from(*value);
     }
     let sum = sum as f32;
-    let mean = (sum as f64 / n as f64) as f32;
+    let mean = sum / n as f32;
     let variance = (sum_sq_centered_f32_ggml(input, mean) / n as f64) as f32;
     // llama.cpp keeps the inverse standard deviation in f32 and runs the
     // whole affine step in f32. Doing it in f64 keeps every intermediate
