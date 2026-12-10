@@ -128,6 +128,63 @@ Rust 的精确 exp 不劣于 ggml 的向量近似，近似换不来一致性，�
    是 opt-in 的并行入口（trait method 或独立函数）。
 3. **命名与文档可发现** —— 新函数名带 `_ggml`，并在本文档登记它为什么存在。
 
+### 一条对齐的代价账：Jina v5 Omni 音频塔（2026-12-10）
+
+本文档说「默认不新开 `_ggml` 函数」，但没说**对齐了要付多少**。Jina v5 Omni 音频塔
+是仓库里唯一一个**声明参考就是 llama.cpp** 的模型（`docs/MODEL_LIST.md`：
+`llama.cpp @ b96806d`），所以这条账值得逐项记下来：**它最后决定了音频塔不与
+llama.cpp 对齐**，而只保留行为上真正需要的那一处。
+
+| 对齐项 | 非对齐版更快？ | 非对齐版更准？ | 不对齐的实测代价 |
+|---|---|---|---|
+| mel 预处理器（qwen3a → Whisper） | — | — | **尾块整段错**：0.2 s 音频的投影 5.53 vs 2.46，相关 0.46 —— 这是**用错了算法**，不是舍入差异 ⇒ **要改** |
+| mel FFT 不许 FMA | **是**：+0.4% 的 mel = **+0.0007% 的音频塔** | 否 | 计入总偏差 |
+| 层归一化方差（f32 树 vs f64 promote） | 略 | **是**（f64 promote 更准） | 计入总偏差 |
+| 层归一化均值（和的 f32 舍入 + f32 除法） | 是（`sum_f32` 的 AVX2 比顺序 f64 累加快） | 否 | 计入总偏差 |
+| F16 投影（`ggml_vec_dot_f16` 的累加顺序） | 否 | 否 —— 两边都把激活舍入到 F16（11 位尾数），只是累加顺序不同 | 计入总偏差 |
+| 注意力点积（`ggml_vec_dot_f32` 的顺序） | 否 | 否 | 计入总偏差 |
+
+测法：mel 取 `compute_log_mel_whisper` 在 480,000 样本（30 s）上跑 9 次取中位数；
+音频塔取 `encode_audio` 处理一个 chunk 的墙钟；投影的偏差取仓库与
+`tools/oracle/jina_audio/` 的 oracle 比对（见该目录的 README）。
+
+**全部纯对齐项一起退回（保留 mel 预处理器修正）之后的实测**：
+
+| 指标 | 值 |
+|---|---|
+| 音频编码器输出（soft token）的相对 L2 | **1.6e-3** |
+| 音频编码器输出的余弦 | **0.9999987** |
+| 最大的绝对差 | 1.93e-1（尺度 42.5） |
+| 逐位相同的值 | 48 / 768,000 |
+| **最终 embedding（1024 维，e2e）的余弦** | **0.999943** |
+| **最终 embedding 的相对 L2** | **1.07e-2** |
+
+e2e 那一行是拿**对齐版**（它的 soft token 与 llama.cpp 逐位相同）当 llama.cpp 一侧、
+拿仓库自己的算术当另一侧，跑完整的 `--embedding --audio` 管线比出来的。LLM 把
+soft token 的 1.6e-3 放大了约 7 倍到最终 embedding 的 1.07e-2 ⇒ **放大是有的，但余弦
+0.99994 在检索里仍然是同一个向量**。
+
+对照一下「真的裂变」长什么样：**修 mel 预处理器之前**（尾块用「复制最后一帧」而不是
+静音）的同一个 e2e 管线，余弦是 **0.511** —— 那是另一个方向的向量。0.99994 与 0.511
+之间的差距，就是「对齐」与「对齐错了」之间的差距。
+
+**结论：ggml 的算术对这条音频塔的行为没有干扰**（e2e 余弦 0.99994），而对齐要付的
+代价是 mel 里少一次 FMA 融合（0.0007%）加上一个更不准的方差归约。按本文档的原则
+——**不对齐没有产生问题就不该对齐，不管模型是否声明对齐 ggml** ——音频塔走仓库自己的
+算术，逐位一致**不是**它的判据。
+
+**判据随之改成误差预算**：`jina_audio_projection_stays_within_the_llama_cpp_error_budget`
+断言相对 L2 ≤ 5e-3 且余弦 ≥ 0.9999（实测 1.6e-3 / 0.9999987，约 3 倍余量）。这是
+**回归报警线，不是证明**（见本文档「何时停」一节）。
+
+**保留的 ggml 入口**（生产路径一个都不用，留给对拍与诊断）：
+`ops::sum_sq_centered_f32_ggml`（`ggml_vec_cvar_f32` 的归约顺序）、
+`ops::kernel::F16Kernel::forward_prepared_ggml`（`ggml_vec_dot_f16` 的累加顺序）。
+
+**全有或全无**：单独对齐任意一项都拿不到逐位性（768,000 个投影值里会有
+767,944～767,970 个不同），只会造出一个「既不是仓库默认口径、也不是 ggml 口径」的
+混合体。要逐位一致就得五项一起上，代价是上面那张表。
+
 ## 现状：已有的 `_ggml` 函数
 
 以下是**历史既有**，不是本次新增。它们的存在理由各不相同，收口方向也不同。
@@ -150,6 +207,7 @@ grep -rhoE "fn [a-z0-9_]*_ggml[a-z0-9_]*" --include=*.rs src/ \
 | 函数 | 位置 | 存在理由 | 收口方向 |
 | --- | --- | --- | --- |
 | `dot_f32_ggml` / `dot_f32_ggml_avx2` | `src/ops/dot.rs` | x86 上复刻 ggml 的 4 累加器归约；aarch64 上转发到 `dot_f32_neon`（与默认等价） | 保留：x86 对拍需要 |
+| `sum_sq_centered_f32_ggml` / `sum_sq_centered_f32_ggml_avx2` / `sum_sq_centered_f32_ggml_neon` | `src/ops/dot.rs` | 复刻 `ggml_vec_cvar_f32`：每 8（AVX2）/ 4（NEON）个平方先在 f32 lane 内归约，**只有每组的结果**才进入 f64 累加器；默认的 `sum_sq_centered_f32` 则把每个平方直接提升到 f64，更准但差一次舍入 | **不作默认**：Jina v5 Omni 音频塔曾用它与声明参考逐位对齐，实测那份对齐的行为收益是 0（余弦 0.9999987），代价是 mel 少一次 FMA 融合与一个更不准的方差 ⇒ 音频塔退回仓库自己的算术。**保留**为对拍/诊断用的 opt-in 入口（见上文「一条对齐的代价账」） |
 | `dot_f16_ggml` / `dot_f16_ggml_avx2` / `dot_f16_f16_bytes_ggml` / `dot_f16_f16_bytes_ggml_avx2` | `src/ops/dot.rs` | ggml 的 F16 4 累加器 AVX2 归约 | **生产**：qwen3 / qwen35 视觉塔、gemma4 ASR、qwen_image_2_1 VAE、falcon_h1、hy_simulmt 在用 ⇒ 保留 |
 | `gelu_ggml_f32` / `gelu_ggml_f16` / `gelu_ggml_f16_inplace` | `src/ops/activation/gelu.rs` | ggml 的 tanh GELU，保持乘法顺序且不用 FMA | **生产**：minicpmv / qwen35 / zdt 视觉塔、longcat / ernie_image / qwen_image_2_1 DiT、gemma4 trunk 在用 ⇒ 保留 |
 | `silu_ggml` / `silu_ggml_inplace` | `src/ops/activation/silu.rs` | ggml 的多项式 `exp`，影响 softmax 掩码列是否恰好为 0 | nemotron 专属 |
@@ -161,7 +219,7 @@ grep -rhoE "fn [a-z0-9_]*_ggml[a-z0-9_]*" --include=*.rs src/ \
 | `dot_f32_ggml` / `dot_f32_ggml_stride` / `dot_f32_ggml_stride_padded` | `src/ops/kernel/f32/ggml.rs` | nemotron trunk 的 attention 需要 stride/padding 语义 | 随 nemotron 评估 |
 | `forward_f32_rows_ggml` / `matmul_f32_vs_f32_ggml` / `dot_f32_ggml_bytes` | `src/ops/kernel/f32/ggml.rs` | `forward_prepared_ggml` 的默认实现：按 ggml 的 NEON 归约顺序出行 | 随 nemotron 评估 |
 | `matmul_q8_0_vs_q8_0_ggml` | `src/ops/kernel/q8_0/ggml.rs` | 挂在 `forward_prepared_ggml` 默认 trait 方法上 | 见下方「注意」 |
-| `forward_prepared_ggml` | `src/ops/kernel/trait_.rs`（实现在 `kernel/{f32,q8_0,vulkan}`） | nemotron trunk 的 matmul 入口 | nemotron 专属 |
+| `forward_prepared_ggml` | `src/ops/kernel/trait_.rs`（实现在 `kernel/{f32,f16,q8_0,vulkan}`） | nemotron trunk 的 matmul 入口；F16 那一支是 Jina v5 Omni 音频塔**曾经**用的投影入口（激活先舍入到 F16，再按 ggml 的 4 累加器归约） | nemotron 专属（**生产**）；F16 那一支**不作默认**（音频塔退回仓库自己的算术，见上文「一条对齐的代价账」），保留为对拍/诊断用的 opt-in 入口 |
 | `apply_rope_ggml` | `src/models/gemma4/trunk/forward.rs` | Gemma 4 的 RoPE 要与 ggml 的 `ggml_rope_cache_init` + 融合旋转一致 | **生产**：gemma4 trunk ⇒ 保留 |
 | `precompute_ggml_f16` | `src/models/qwen3/vision/mod.rs` | 保留 GGML 的 F16 权重，并在每个 linear 边界对激活舍入 | **生产**：diffusion 入口 ⇒ 保留 |
 | `linear_into_ggml` / `matmul_q8_0_ggml` | `src/models/diffusion/z_image/mod.rs` | Z-Image 的 linear 路径要与 ggml 的乘法顺序和量化一致 | **生产**：Z-Image DiT ⇒ 保留 |
