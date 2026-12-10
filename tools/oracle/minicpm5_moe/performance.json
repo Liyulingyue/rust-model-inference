@@ -1,0 +1,175 @@
+{
+  "date": "2026-12-10",
+  "host": "Apple M4, 16 GiB RAM, macOS 27.2.1",
+  "threads": 4,
+  "prefill_batch_size": 8,
+  "max_context": 512,
+  "rust_profile": "release-fast",
+  "llama_commit": "e18d1b21505423004e48b85403e3c699407e97c1",
+  "scope": "Single-run wall times on the same host and external model volume. Page-cache state and system activity varied across runs.",
+  "runs": [
+    {
+      "weights": "Q4_K_M",
+      "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+      "kv": "f32",
+      "prompt": "chat",
+      "prompt_tokens": 23,
+      "decode_evaluations": 3,
+      "evidence": "target/minicpm5-oracle/q4-f32-cpu-final/summary.json",
+      "rust_cpu": {
+        "cli_wall_seconds": 92.097,
+        "generation_seconds": 88.481,
+        "http_json_seconds": 7.341,
+        "http_sse_seconds": 2.094
+      },
+      "llama_cpp_cpu": {
+        "wall_seconds": 56.044,
+        "load_seconds": 11.951,
+        "prefill_seconds": 34.715,
+        "decode_seconds": [
+          4.746,
+          2.496,
+          2.045
+        ]
+      }
+    },
+    {
+      "weights": "Q4_K_M",
+      "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+      "kv": "f32",
+      "prompt": "raw",
+      "prompt_tokens": 16,
+      "decode_evaluations": 3,
+      "evidence": "target/minicpm5-oracle/q4-f32-cpu-final/summary.json",
+      "rust_cpu": {
+        "cli_wall_seconds": 27.129,
+        "generation_seconds": 26.771
+      },
+      "llama_cpp_cpu": {
+        "wall_seconds": 44.096,
+        "load_seconds": 12.136,
+        "prefill_seconds": 24.942,
+        "decode_seconds": [
+          3.345,
+          1.827,
+          1.776
+        ]
+      }
+    },
+    {
+      "weights": "Q8_0",
+      "model_sha256": "ae49af3be3980a40dd8761b9674e73b1324ff1e51afe25044ae3480eb2180f03",
+      "kv": "f32",
+      "prompt": "chat",
+      "prompt_tokens": 23,
+      "decode_evaluations": 3,
+      "evidence": "target/minicpm5-oracle/q8-f32-cpu-final/summary.json",
+      "rust_cpu": {
+        "cli_wall_seconds": 28.344,
+        "generation_seconds": 27.979,
+        "http_json_seconds": 18.297,
+        "http_sse_seconds": 22.357
+      },
+      "llama_cpp_cpu": {
+        "wall_seconds": 44.62,
+        "load_seconds": 20.776,
+        "prefill_seconds": 20.753,
+        "decode_seconds": [
+          0.642,
+          0.615,
+          0.436
+        ]
+      }
+    },
+    {
+      "weights": "Q8_0",
+      "model_sha256": "ae49af3be3980a40dd8761b9674e73b1324ff1e51afe25044ae3480eb2180f03",
+      "kv": "f32",
+      "prompt": "raw",
+      "prompt_tokens": 16,
+      "decode_evaluations": 3,
+      "evidence": "target/minicpm5-oracle/q8-f32-cpu-final/summary.json",
+      "rust_cpu": {
+        "cli_wall_seconds": 15.721,
+        "generation_seconds": 15.536
+      },
+      "llama_cpp_cpu": {
+        "wall_seconds": 31.992,
+        "load_seconds": 13.696,
+        "prefill_seconds": 17.301,
+        "decode_seconds": [
+          0.311,
+          0.365,
+          0.251
+        ]
+      }
+    },
+    {
+      "weights": "BF16",
+      "activation": "BF16-rounded inputs, native Rust SIMD",
+      "model_sha256": "46fafffe4cfa5349e07837399509bcf513628f97df231a13f6815ed9ffceb018",
+      "kv": "f32",
+      "prompt": "raw",
+      "prompt_tokens": 16,
+      "decode_evaluations": 1,
+      "evidence": "target/minicpm5-oracle/bf16-f32-cpu-rounded/summary.json",
+      "rust_cpu": {
+        "cli_wall_seconds": 89.112,
+        "generation_seconds": 87.294
+      },
+      "llama_cpp_cpu": {
+        "wall_seconds": 112.466,
+        "load_seconds": 39.467,
+        "prefill_seconds": 64.48,
+        "decode_seconds": [
+          8.432
+        ]
+      }
+    }
+  ],
+  "strict_vulkan": {
+    "device": "Apple M4 via MoltenVK 1.4.2",
+    "weights": "Q4_K_M",
+    "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+    "kv": "f32",
+    "prompt": "chat",
+    "prompt_tokens": 23,
+    "decode_evaluations": 3,
+    "cli_vulkan_linear_calls": 834,
+    "cli_cumulative_submissions": 835,
+    "http_vulkan_linear_calls": 1668,
+    "http_cumulative_submissions": 1669,
+    "cpu_compute": [
+      "attention",
+      "routed experts",
+      "output head"
+    ],
+    "cli_wall_seconds": 14.919,
+    "generation_seconds": 14.634,
+    "http_startup_seconds": 0.546,
+    "http_json_seconds": 4.887,
+    "http_sse_seconds": 4.175,
+    "evidence": "target/minicpm5-oracle/q4-f32-vulkan-final/summary.json"
+  },
+  "auto_with_vulkan": {
+    "device": "Apple M4 via MoltenVK 1.4.2",
+    "weights": "Q4_K_M",
+    "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+    "kv": "f32",
+    "prompt": "chat",
+    "prompt_tokens": 23,
+    "decode_evaluations": 3,
+    "cli_vulkan_linear_calls": 199,
+    "cli_cpu_linear_calls": 635,
+    "cli_cumulative_submissions": 200,
+    "http_vulkan_linear_calls": 398,
+    "http_cpu_linear_calls": 1270,
+    "http_cumulative_submissions": 399,
+    "cli_wall_seconds": 5.266,
+    "generation_seconds": 5.126,
+    "http_startup_seconds": 0.281,
+    "http_json_seconds": 4.148,
+    "http_sse_seconds": 3.538,
+    "evidence": "target/minicpm5-oracle/q4-f32-auto-final/summary.json"
+  }
+}

@@ -131,6 +131,45 @@ pub fn build_prompt(
     // re-resolving keeps a server request from recompiling the template.
     compiled_jinja: Option<&crate::prompt::jinja::JinjaChatTemplate>,
 ) -> Result<(Vec<u32>, Vec<Vec<u8>>), String> {
+    if crate::app::text::is_template_text_arch(arch) {
+        if !tools.is_empty()
+            || !matches!(choice, ToolChoice::Auto | ToolChoice::None)
+            || messages
+                .iter()
+                .any(|m| m.role == "tool" || m.call_id.is_some() || !m.calls.is_empty())
+        {
+            return Err(format!(
+                "Architecture {arch} does not support function tools"
+            ));
+        }
+        if messages.iter().any(|m| !m.images.is_empty()) {
+            return Err(format!("Architecture {arch} does not support image input"));
+        }
+        if messages.is_empty() {
+            return Err("No messages provided".into());
+        }
+        let turns: Vec<_> = messages
+            .iter()
+            .map(|message| {
+                let role = match message.role.as_str() {
+                    "developer" => "system",
+                    role @ ("system" | "user" | "assistant") => role,
+                    role => return Err(format!("Unsupported message role: {role}")),
+                };
+                Ok(crate::prompt::jinja::ChatMessage::text(role, &message.text))
+            })
+            .collect::<Result<_, String>>()?;
+        let template = compiled_jinja.ok_or("Text runtime requires a compiled chat template")?;
+        // Keep direct-answer mode the default on both CLI and HTTP.
+        let ids = crate::prompt::jinja::render_tokens(
+            tokenizer,
+            template,
+            &turns,
+            true,
+            Some(enable_thinking.unwrap_or(false)),
+        )?;
+        return Ok((ids, Vec::new()));
+    }
     if arch == "aion_instruct" {
         validate_tools(tools, choice)?;
         if messages.is_empty() {
@@ -966,7 +1005,8 @@ pub struct OutputParser {
 
 impl OutputParser {
     pub fn new(arch: &str, tools: &[Tool], choice: &ToolChoice) -> Self {
-        let plain_text = arch == crate::models::unlimited_ocr::MODEL_TYPE;
+        let plain_text = arch == crate::models::unlimited_ocr::MODEL_TYPE
+            || crate::app::text::is_template_text_arch(arch);
         // Inkling 2 spells a tool call out with its own markers, so the
         // runtime reports the call instead of the text carrying it: nothing
         // has to be scanned out of the stream.
@@ -976,12 +1016,12 @@ impl OutputParser {
         } else {
             (OPEN, CLOSE, MARKERS)
         };
-        let arch = if plain_text {
+        let arch_kind = if plain_text {
             Ok(false)
         } else {
             is_qwen35(arch)
         };
-        let error = arch
+        let error = arch_kind
             .as_ref()
             .err()
             .cloned()
@@ -989,7 +1029,13 @@ impl OutputParser {
         let error = error.or_else(|| {
             (plain_text
                 && (!tools.is_empty() || !matches!(choice, ToolChoice::Auto | ToolChoice::None)))
-            .then(|| "Unlimited-OCR does not support tools".into())
+            .then(|| {
+                if arch == crate::models::unlimited_ocr::MODEL_TYPE {
+                    "Unlimited-OCR does not support tools".into()
+                } else {
+                    format!("Architecture {arch} does not support tools")
+                }
+            })
         });
         Self {
             plain_text,
@@ -997,7 +1043,7 @@ impl OutputParser {
             open,
             close,
             markers,
-            qwen35: arch.unwrap_or(false),
+            qwen35: arch_kind.unwrap_or(false),
             tools: tools
                 .iter()
                 .map(|t| (t.name.clone(), t.parameters.clone()))
@@ -1502,7 +1548,7 @@ mod tests {
         .unwrap()
     }
 
-    fn prompt_ids(enable_thinking: Option<bool>) -> Vec<u32> {
+    fn prompt_ids_for_arch(arch: &str, enable_thinking: Option<bool>) -> Vec<u32> {
         let tokenizer = thinking_tokenizer();
         let source = MetadataOnly(HashMap::new());
         let messages = vec![Message {
@@ -1515,7 +1561,7 @@ mod tests {
         let (ids, _) = build_prompt(
             &source,
             &tokenizer,
-            "qwen3",
+            arch,
             &messages,
             &[],
             &ToolChoice::Auto,
@@ -1533,9 +1579,9 @@ mod tests {
         // training default". Handing the template an explicit `false` used
         // to inject the empty think block into every thinking-tuned model,
         // which is what turned a normal answer into a meta-comment loop.
-        let missing = prompt_ids(None);
-        let enabled = prompt_ids(Some(true));
-        let disabled = prompt_ids(Some(false));
+        let missing = prompt_ids_for_arch("qwen3", None);
+        let enabled = prompt_ids_for_arch("qwen3", Some(true));
+        let disabled = prompt_ids_for_arch("qwen3", Some(false));
         assert_eq!(
             missing, enabled,
             "an absent enable_thinking must render like the thinking default"
@@ -1544,6 +1590,16 @@ mod tests {
             missing, disabled,
             "an explicit false must still be able to turn the reasoning block off"
         );
+    }
+
+    #[test]
+    fn minicpm5_http_defaults_to_direct_answer_like_the_cli() {
+        let arch = crate::models::minicpm5_moe::ARCH;
+        let default = prompt_ids_for_arch(arch, None);
+        let disabled = prompt_ids_for_arch(arch, Some(false));
+        let enabled = prompt_ids_for_arch(arch, Some(true));
+        assert_eq!(default, disabled);
+        assert_ne!(default, enabled);
     }
 
     /// `hy_v3` reaches the whitelist twice per request: once from

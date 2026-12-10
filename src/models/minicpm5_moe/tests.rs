@@ -1,0 +1,240 @@
+use super::{
+    config::Config,
+    runtime::sample,
+    session::{select_experts, Session},
+    weights::{matrix, Model},
+};
+use crate::compute::ComputePolicy;
+use crate::core::scratchpad::KvFormat;
+use crate::core::tensor::{GGMLType, MetaValue, TensorInfo, TensorSource};
+use crate::core::thread_pool::ComputePool;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+struct Tensor {
+    info: TensorInfo,
+    values: Vec<f32>,
+}
+
+struct Source {
+    metadata: HashMap<String, MetaValue>,
+    tensors: HashMap<String, Tensor>,
+}
+
+impl TensorSource for Source {
+    fn metadata(&self, key: &str) -> Option<&MetaValue> {
+        self.metadata.get(key)
+    }
+
+    fn tensor_info(&self, name: &str) -> Option<&TensorInfo> {
+        self.tensors.get(name).map(|tensor| &tensor.info)
+    }
+
+    fn tensor_slice(&self, name: &str) -> Option<&[u8]> {
+        let values = &self.tensors.get(name)?.values;
+        Some(bytemuck::cast_slice(values))
+    }
+}
+
+impl Source {
+    fn add(&mut self, name: &str, dims: &[u64], f: impl Fn(usize) -> f32) {
+        let values = (0..dims.iter().product::<u64>() as usize).map(f).collect();
+        self.tensors.insert(
+            name.to_owned(),
+            Tensor {
+                info: TensorInfo {
+                    name: name.to_owned(),
+                    dims: dims.to_vec(),
+                    ggml_type: GGMLType::F32,
+                    offset: 0,
+                },
+                values,
+            },
+        );
+    }
+}
+
+fn source() -> Source {
+    let mut metadata = HashMap::from([(
+        "general.architecture".into(),
+        MetaValue::String("minicpm5_moe".into()),
+    )]);
+    for (key, val) in [
+        ("embedding_length", 8),
+        ("context_length", 32),
+        ("block_count", 2),
+        ("attention.head_count", 4),
+        ("attention.head_count_kv", 2),
+        ("attention.key_length", 4),
+        ("attention.value_length", 4),
+        ("rope.dimension_count", 4),
+        ("feed_forward_length", 16),
+        ("leading_dense_block_count", 1),
+        ("expert_count", 3),
+        ("expert_used_count", 2),
+        ("expert_shared_count", 1),
+        ("expert_feed_forward_length", 4),
+        ("expert_gating_func", 2),
+    ] {
+        metadata.insert(format!("minicpm5_moe.{key}"), MetaValue::Uint32(val));
+    }
+    metadata.extend([
+        (
+            "minicpm5_moe.rope.freq_base".into(),
+            MetaValue::Float32(5e6),
+        ),
+        (
+            "minicpm5_moe.attention.layer_norm_rms_epsilon".into(),
+            MetaValue::Float32(1e-6),
+        ),
+        (
+            "minicpm5_moe.expert_weights_scale".into(),
+            MetaValue::Float32(3.66),
+        ),
+        (
+            "minicpm5_moe.expert_weights_norm".into(),
+            MetaValue::Bool(true),
+        ),
+    ]);
+    Source {
+        metadata,
+        tensors: HashMap::new(),
+    }
+}
+
+#[test]
+fn gated_gqa_does_not_infer_head_width_from_embedding() {
+    let mut source = source();
+    let config = Config::load(&source).unwrap();
+    assert_eq!((config.query_width(), config.kv_width()), (16, 8));
+    source.metadata.insert(
+        "minicpm5_moe.attention.value_length".into(),
+        MetaValue::Uint32(8),
+    );
+    assert!(Config::load(&source).unwrap_err().contains("head"));
+}
+
+#[test]
+fn projection_rejects_transposed_same_size_tensor() {
+    let mut source = source();
+    source.add("blk.0.attn_gate.weight", &[16, 8], |_| 0.0);
+    let Err(error) = matrix(&source, "blk.0.attn_gate.weight", 8, 16) else {
+        panic!("transposed attention gate was accepted");
+    };
+    assert!(error.contains("shape"), "{error}");
+}
+
+#[test]
+#[cfg(target_endian = "little")]
+fn rejects_bitnet_storage_and_unsupported_attention_layouts_before_inference() {
+    let mut source = tiny_model();
+    let name = "blk.0.attn_gate.weight";
+    source.tensors.get_mut(name).unwrap().info.ggml_type = GGMLType::I2_S;
+    assert!(matches!(matrix(&source, name, 8, 16), Err(e) if e.contains("I2_S")));
+
+    let mut source = tiny_model();
+    let name = "blk.1.ffn_down_exps.weight";
+    source.tensors.get_mut(name).unwrap().info.ggml_type = GGMLType::I2_S;
+    assert!(
+        matches!(Model::load(Arc::new(source), 12), Err(e) if e.contains(name) && e.contains("I2_S"))
+    );
+
+    let mut source = tiny_model();
+    let name = "blk.0.attn_q.bias";
+    source.add(name, &[16], |_| 0.0);
+    assert!(matches!(Model::load(Arc::new(source), 12), Err(e) if e.contains(name)));
+}
+
+#[test]
+fn router_bias_controls_selection_but_does_not_enter_weights() {
+    let mut probs: [f32; 4] = [0.5, 0.75, 0.25, 0.5];
+    let mut ids = [0; 4];
+    select_experts(&mut probs, &[0.0, 0.0, 1.0, 0.0], &mut ids, 3, true, 3.66).unwrap();
+    assert_eq!(ids[..3], [2, 1, 0]);
+    for (id, p) in [(2, 0.25), (1, 0.75), (0, 0.5)] {
+        assert!((probs[id] - p * 3.66 / 1.5).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn nucleus_retains_logits_and_applies_temperature_after_filtering() {
+    let logits = [9.0f32.ln(), 0.0, -100.0];
+    assert_eq!(sample(&logits, 1.0, 0.95, 0.8).unwrap(), 0);
+    assert_eq!(sample(&logits, 0.5, 0.95, 0.995).unwrap(), 1);
+    assert_eq!(sample(&logits, f32::MIN_POSITIVE, 0.95, 0.999).unwrap(), 0);
+}
+
+fn tiny_model() -> Source {
+    let mut source = source();
+    source.add("token_embd.weight", &[8, 12], |i| {
+        ((i * 43 % 37) as f32 - 18.0) / 29.0
+    });
+    source.add("output_norm.weight", &[8], |i| 0.9 + i as f32 / 25.0);
+    for layer in 0..2 {
+        let prefix = format!("blk.{layer}");
+        for name in ["attn_norm", "ffn_norm"] {
+            source.add(&format!("{prefix}.{name}.weight"), &[8], |_| 1.0);
+        }
+        let mut matrix = |name: &str, dims: &[u64], salt: usize| {
+            source.add(&format!("{prefix}.{name}.weight"), dims, |i| {
+                (((i * (31 + salt) + layer * 5) % 53) as f32 - 26.0) / 97.0
+            });
+        };
+        matrix("attn_q", &[8, 16], 0);
+        matrix("attn_k", &[8, 8], 1);
+        matrix("attn_v", &[8, 8], 2);
+        matrix("attn_gate", &[8, 16], 3);
+        matrix("attn_output", &[16, 8], 4);
+        if layer == 0 {
+            matrix("ffn_gate", &[8, 16], 5);
+            matrix("ffn_up", &[8, 16], 6);
+            matrix("ffn_down", &[16, 8], 7);
+        } else {
+            matrix("ffn_gate_inp", &[8, 3], 8);
+            matrix("ffn_gate_exps", &[8, 4, 3], 9);
+            matrix("ffn_up_exps", &[8, 4, 3], 10);
+            matrix("ffn_down_exps", &[4, 8, 3], 11);
+            matrix("ffn_gate_shexp", &[8, 4], 12);
+            matrix("ffn_up_shexp", &[8, 4], 13);
+            matrix("ffn_down_shexp", &[4, 8], 14);
+            source.add(&format!("{prefix}.exp_probs_b.bias"), &[3], |i| {
+                (i as f32 - 1.0) * 0.3
+            });
+        }
+    }
+    source
+}
+
+#[test]
+#[cfg(target_endian = "little")]
+fn chunked_prefill_and_decode_match_single_token_steps_for_both_kv_formats() {
+    let model = Model::load(Arc::new(tiny_model()), 12).unwrap();
+    let pool = Arc::new(ComputePool::new(2));
+    let prompt = [0, 3, 1, 4, 2];
+    let followup = [6];
+    let mut f32_decode = None;
+    for kv in [KvFormat::F32, KvFormat::F16] {
+        let make_session =
+            |batch| Session::new(&model, pool.clone(), ComputePolicy::Cpu, kv, 6, batch).unwrap();
+        let mut single = make_session(1);
+        let mut chunked = make_session(3);
+        let check = |a: Vec<f32>, b: Vec<f32>| {
+            assert_eq!(a.len(), 12);
+            for (a, b) in a.iter().zip(b) {
+                assert!((a - b).abs() <= 2e-6, "{a} vs {b} with {kv:?}");
+            }
+        };
+        check(
+            single.prefill(&prompt).unwrap(),
+            chunked.prefill(&prompt).unwrap(),
+        );
+        let decoded = single.prefill(&followup).unwrap();
+        check(decoded.clone(), chunked.prefill(&followup).unwrap());
+        assert!(chunked.prefill(&followup).is_err());
+        if let Some(f32_decode) = f32_decode.as_ref() {
+            assert_ne!(f32_decode, &decoded, "F16 cache must round its storage");
+        } else {
+            f32_decode = Some(decoded);
+        }
+    }
+}

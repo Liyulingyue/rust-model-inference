@@ -1,0 +1,12 @@
+//! MiniCPM5-15B-A2.5B text decoder.
+
+mod config;
+mod runtime;
+mod session;
+mod weights;
+
+pub(crate) use runtime::{load_template, MiniCpm5Runtime};
+pub(crate) const ARCH: &str = "minicpm5_moe";
+
+#[cfg(test)]
+mod tests;

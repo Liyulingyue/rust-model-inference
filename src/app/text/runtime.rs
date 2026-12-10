@@ -5,7 +5,7 @@
 //! architecture family behind the shared [`TextRuntime`] shape:
 //!
 //! * [`LlamaTextRuntime`] — llama / nanbeige / exaone / k2-horizon / granite /
-//!   MiniCPM5, driving `LlamaSession::forward_logits_per_token`.
+//!   MiniCPM5-1B, driving `LlamaSession::forward_logits_per_token`.
 //! * [`Qwen3TextRuntime`] — qwen3 / qwen3vl text-only, driving the existing
 //!   `generate_streaming_until` (already sink-shaped).
 //! * [`HybridTextRuntime`] — qwen35 / edge0, with explicit model dispatch.
@@ -248,6 +248,39 @@ pub fn validate_dspark_arch(arch: &str) -> Result<(), String> {
     ))
 }
 
+/// The architectures that use the plain-text Jinja transport and the shared
+/// runtime-backed JEV scorer.
+pub fn is_template_text_arch(arch: &str) -> bool {
+    arch == crate::models::minicpm5_moe::ARCH
+}
+
+pub(crate) fn resolve_text_template(
+    arch: &str,
+    source: &dyn TensorSource,
+    options: &crate::prompt::jinja::Options,
+) -> Result<Option<crate::prompt::jinja::JinjaChatTemplate>, String> {
+    if is_template_text_arch(arch) {
+        let template_override = options
+            .file
+            .as_deref()
+            .map(|path| {
+                let origin = path.display().to_string();
+                std::fs::read_to_string(path)
+                    .map(|template| (template, origin.clone()))
+                    .map_err(|error| format!("cannot read chat template {origin}: {error}"))
+            })
+            .transpose()?;
+        return crate::models::minicpm5_moe::load_template(
+            source,
+            template_override
+                .as_ref()
+                .map(|(template, origin)| (template.as_str(), origin.as_str())),
+        )
+        .map(Some);
+    }
+    options.resolve(&|key| source.metadata(key).cloned())
+}
+
 /// Build the per-arch runtime. Returns `None` for archs this pass does not
 /// cover (the server keeps its `Fallback` 501 for those).
 pub fn build_text_runtime(
@@ -335,6 +368,8 @@ pub(crate) fn build_text_runtime_with_media(
         Box::new(Lfm2MoeTextRuntime::new(options)?)
     } else if arch == "aion_instruct" {
         Box::new(crate::models::aion::runtime::AionTextRuntime::new(options)?)
+    } else if arch == crate::models::minicpm5_moe::ARCH {
+        Box::new(crate::models::minicpm5_moe::MiniCpm5Runtime::new(options)?)
     } else if crate::models::inkling2::is_arch(arch) {
         Box::new(crate::models::inkling2::runtime::InklingTextRuntime::new(
             options,

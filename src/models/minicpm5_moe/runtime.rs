@@ -1,0 +1,272 @@
+use super::{session::Session, weights::Model, ARCH};
+use crate::app::text::RuntimeOptions;
+use crate::compute::ComputePolicy;
+use crate::core::prefill::checked_prefill_batch_size;
+use crate::core::scratchpad::KvFormat;
+use crate::core::tensor::{MetaValue, TensorSource};
+use crate::core::thread_pool::ComputePool;
+use crate::core::tokenizer::BPETokenizer;
+use crate::ops::generation_runtime::{
+    stop_after_sample, Finish, Flow, GeneratedText, GenerationRequest, StepAction, TextRuntime,
+    TokenSink,
+};
+use crate::ops::sampling::{apply_repetition_penalty, greedy_checked};
+use crate::prompt::jinja::JinjaChatTemplate;
+use rand::{rngs::StdRng, Rng, SeedableRng};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+pub(crate) fn load_template(
+    source: &dyn TensorSource,
+    template_override: Option<(&str, &str)>,
+) -> Result<JinjaChatTemplate, String> {
+    if let Some((template, origin)) = template_override {
+        return JinjaChatTemplate::compile_huggingface(template, origin);
+    }
+    let template = source
+        .metadata("tokenizer.chat_template")
+        .and_then(MetaValue::to_string_val)
+        .ok_or("MiniCPM5 requires a GGUF chat template or --chat-template-file")?;
+    JinjaChatTemplate::compile_huggingface(template, "MiniCPM5 GGUF tokenizer.chat_template")
+}
+
+pub(crate) struct MiniCpm5Runtime {
+    model: Model,
+    tokenizer: Arc<BPETokenizer>,
+    pool: Arc<ComputePool>,
+    kv_format: KvFormat,
+    policy: ComputePolicy,
+    context: usize,
+    batch: usize,
+    top_p: f32,
+}
+
+impl MiniCpm5Runtime {
+    pub(crate) fn new(options: RuntimeOptions) -> Result<Self, String> {
+        options.compute.check_build()?;
+        if options.mmproj.is_some() || options.audio_mmproj.is_some() {
+            return Err("MiniCPM5 is text-only and does not support projector components".into());
+        }
+        if options.mtp_draft > 0 || options.dspark_model.is_some() || options.ngram_draft > 0 {
+            return Err("MiniCPM5 does not support speculative decoding in this runtime".into());
+        }
+        if options.max_context == 0 {
+            return Err("MiniCPM5 requires a nonzero context limit".into());
+        }
+        if options.tokenizer.eos_id().is_none()
+            || options.tokenizer.token_id("<|im_end|>").is_none()
+        {
+            return Err("MiniCPM5 requires EOS and <|im_end|> in its GGUF tokenizer".into());
+        }
+        let batch = checked_prefill_batch_size(Some(options.prefill_batch_size))?;
+        let top_p = options
+            .source
+            .metadata("general.sampling.top_p")
+            .and_then(MetaValue::to_f64)
+            .filter(|&p| p > 0.0 && p <= 1.0)
+            .unwrap_or(0.95) as f32;
+        let model = Model::load(options.source, options.tokenizer.vocab_size())?;
+        let context = model.config.context.min(options.max_context);
+        if options.compute == ComputePolicy::Vulkan {
+            // Check eligibility at startup, without uploading the weights.
+            let _ = Session::new(
+                &model,
+                options.pool.clone(),
+                options.compute,
+                options.kv_format,
+                1,
+                1,
+            )?;
+        }
+        Ok(Self {
+            model,
+            tokenizer: options.tokenizer,
+            pool: options.pool,
+            kv_format: options.kv_format,
+            policy: options.compute,
+            context,
+            batch,
+            top_p,
+        })
+    }
+
+    fn session(&self, capacity: usize, prompt_len: usize) -> Result<Session<'_>, String> {
+        Session::new(
+            &self.model,
+            self.pool.clone(),
+            self.policy,
+            self.kv_format,
+            capacity,
+            self.batch.min(prompt_len),
+        )
+    }
+}
+
+impl TextRuntime for MiniCpm5Runtime {
+    fn arch(&self) -> &str {
+        ARCH
+    }
+
+    fn context_length(&self) -> usize {
+        self.context
+    }
+
+    fn validate_request(
+        &self,
+        ids: &[u32],
+        images: &[Vec<u8>],
+        max_new_tokens: usize,
+    ) -> Result<(), String> {
+        if !images.is_empty() {
+            return Err("MiniCPM5 does not support image input".into());
+        }
+        if ids.is_empty()
+            || ids
+                .iter()
+                .any(|&id| id as usize >= self.tokenizer.vocab_size())
+        {
+            return Err("MiniCPM5 requires nonempty prompt IDs within its vocabulary".into());
+        }
+        if ids
+            .len()
+            .checked_add(max_new_tokens)
+            .is_none_or(|n| n > self.context)
+        {
+            return Err(format!("MiniCPM5 prompt ({} tokens) plus {max_new_tokens} new tokens exceeds the {}-token context", ids.len(), self.context));
+        }
+        Ok(())
+    }
+
+    fn logits(&mut self, request: &GenerationRequest) -> Result<Vec<f32>, String> {
+        self.validate_request(&request.token_ids, &request.images, 0)?;
+        if request.video.is_some() {
+            return Err("MiniCPM5 does not support video input".into());
+        }
+        trace_ids("minicpm5_moe.prompt_ids", &request.token_ids);
+        self.session(request.token_ids.len(), request.token_ids.len())?
+            .prefill(&request.token_ids)
+    }
+
+    fn generate(
+        &mut self,
+        request: &GenerationRequest,
+        sink: &mut dyn TokenSink,
+    ) -> Result<GeneratedText, String> {
+        self.validate_request(&request.token_ids, &request.images, request.max_new_tokens)?;
+        if request.video.is_some() {
+            return Err("MiniCPM5 does not support video input".into());
+        }
+        let sampling = &request.sampling;
+        if !sampling.temperature.is_finite()
+            || sampling.temperature < 0.0
+            || !sampling.repetition_penalty.is_finite()
+            || sampling.repetition_penalty <= 0.0
+        {
+            return Err("invalid MiniCPM5 sampling parameters".into());
+        }
+        let mut generated = GeneratedText {
+            text: String::new(),
+            token_ids: Vec::new(),
+            finish: Finish::Limit,
+        };
+        if request.max_new_tokens == 0 {
+            return Ok(generated);
+        }
+        let mut session = self.session(
+            request.token_ids.len() + request.max_new_tokens,
+            request.token_ids.len(),
+        )?;
+        trace_ids("minicpm5_moe.prompt_ids", &request.token_ids);
+        let mut logits = session.prefill(&request.token_ids)?;
+        let eos_id = self.tokenizer.eos_id();
+        let im_end = self.tokenizer.token_id("<|im_end|>");
+        let mut stream = self.tokenizer.streaming_decoder(false);
+        let mut counts = HashMap::new();
+        let mut rng = StdRng::seed_from_u64(sampling.seed.unwrap_or_else(rand::random));
+        // The shared request defaults use top_k=1/top_p=1 as placeholders.
+        // MiniCPM5 uses its published nucleus setting for temperature sampling.
+        for step in 0..request.max_new_tokens {
+            apply_repetition_penalty(&mut logits, &counts, sampling.repetition_penalty);
+            let id = sample(&logits, sampling.temperature, self.top_p, rng.gen())?;
+            trace_ids("minicpm5_moe.generated_id", &[id]);
+            if stop_after_sample(id, step, request.max_new_tokens, false, eos_id, im_end)
+                == StepAction::StopEos
+            {
+                generated.finish = Finish::Eos;
+                break;
+            }
+            *counts.entry(id).or_insert(0) += 1;
+            generated.token_ids.push(id);
+            let chunk = stream.push(id);
+            if !chunk.is_empty() {
+                generated.text.push_str(&chunk);
+                if sink.push_text(&chunk) == Flow::Stop {
+                    generated.finish = Finish::Cancelled;
+                    break;
+                }
+            }
+            if step + 1 < request.max_new_tokens {
+                logits = session.prefill(&[id])?;
+            }
+        }
+        if generated.finish != Finish::Cancelled {
+            let tail = stream.finish();
+            if !tail.is_empty() {
+                generated.text.push_str(&tail);
+                if sink.push_text(&tail) == Flow::Stop {
+                    generated.finish = Finish::Cancelled;
+                }
+            }
+        }
+        Ok(generated)
+    }
+}
+
+pub(super) fn sample(
+    logits: &[f32],
+    temperature: f32,
+    top_p: f32,
+    draw: f64,
+) -> Result<u32, String> {
+    let best = greedy_checked(logits)?;
+    if temperature == 0.0 {
+        return Ok(best);
+    }
+    let peak = f64::from(logits[best as usize]);
+    let mut candidates: Vec<_> = logits.iter().copied().enumerate().collect();
+    if top_p < 1.0 {
+        candidates.sort_unstable_by(|(i, a), (j, b)| b.total_cmp(a).then(i.cmp(j)));
+        let mass = |logit: f32| (f64::from(logit) - peak).exp();
+        let target = f64::from(top_p) * logits.iter().copied().map(mass).sum::<f64>();
+        let mut cumulative = 0.0;
+        if let Some(last) = candidates.iter().position(|&(_, logit)| {
+            cumulative += mass(logit);
+            cumulative >= target
+        }) {
+            candidates.truncate(last + 1);
+        }
+    }
+    // Apply temperature to the retained logits. Shifting first keeps the
+    // exponent bounded even for a very small positive temperature.
+    let weights: Vec<_> = candidates
+        .iter()
+        .map(|&(_, logit)| ((f64::from(logit) - peak) / f64::from(temperature)).exp())
+        .collect();
+    let mut target = draw * weights.iter().sum::<f64>();
+    for (&(id, _), weight) in candidates.iter().zip(weights) {
+        if target < weight {
+            return Ok(id as u32);
+        }
+        target -= weight;
+    }
+    Ok(best)
+}
+
+fn trace_ids(name: &str, values: &[u32]) {
+    #[cfg(feature = "parity-trace")]
+    if crate::parity_trace::enabled(name) {
+        crate::parity_trace::report(crate::parity_trace::token_ids(name, values));
+    }
+    #[cfg(not(feature = "parity-trace"))]
+    let _ = (name, values);
+}

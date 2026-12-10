@@ -307,8 +307,15 @@ pub fn run_jev_decision(
         max_context,
     )?;
 
+    print_results(&results, output_json)?;
+    let total_ms = t0.elapsed().as_millis();
+    eprintln!("\nJEV total: {} ms ({} questions)", total_ms, results.len());
+    Ok(())
+}
+
+pub(crate) fn print_results(results: &[JevResult], output_json: bool) -> Result<(), String> {
     if output_json {
-        for r in &results {
+        for r in results {
             let line = serde_json::to_string(r).map_err(|e| format!("json encode: {e}"))?;
             println!("{}", line);
         }
@@ -392,8 +399,6 @@ pub fn run_jev_decision(
         }
     }
 
-    let total_ms = t0.elapsed().as_millis();
-    eprintln!("\nJEV total: {} ms ({} questions)", total_ms, results.len());
     Ok(())
 }
 

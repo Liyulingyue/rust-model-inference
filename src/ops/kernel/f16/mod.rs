@@ -35,14 +35,30 @@ pub mod scalar;
 #[derive(Debug, Clone, Copy)]
 pub struct F16Kernel<'a> {
     pub weight: &'a [u8],
-    f32_input: bool,
+    activation: ActivationMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActivationMode {
+    PreparedF16,
+    // Keep the existing use_f32_activation() behavior in the tiled path.
+    F32WhenUnbatched,
+    F32,
 }
 
 impl<'a> F16Kernel<'a> {
     pub fn new(weight: &'a [u8]) -> Self {
         Self {
             weight,
-            f32_input: false,
+            activation: ActivationMode::PreparedF16,
+        }
+    }
+
+    /// Keep activations in F32 for both prefill and decode.
+    pub(crate) fn with_f32_input(weight: &'a [u8]) -> Self {
+        Self {
+            weight,
+            activation: ActivationMode::F32,
         }
     }
 
@@ -162,11 +178,13 @@ fn dequant_q8(input_q8: &[u8], input_scales: &[f32], k: usize) -> f32 {
 
 impl<'a> Kernel for F16Kernel<'a> {
     fn use_f32_activation(&mut self) {
-        self.f32_input = true;
+        if self.activation == ActivationMode::PreparedF16 {
+            self.activation = ActivationMode::F32WhenUnbatched;
+        }
     }
 
     fn keeps_f32_activation(&self) -> bool {
-        self.f32_input
+        self.activation != ActivationMode::PreparedF16
     }
 
     fn supports_f16_strict(&self) -> bool {
@@ -299,7 +317,7 @@ impl<'a> Kernel for F16Kernel<'a> {
         ith: usize,
         nth: usize,
     ) {
-        if self.f32_input && input_f32.len() >= n_in {
+        if self.keeps_f32_activation() && input_f32.len() >= n_in {
             self.forward_f32_rows(input_f32, output, n_in, n_out, ith, nth);
         } else if input_f32.len() >= n_in {
             self.forward_scaled_rows(
@@ -320,6 +338,10 @@ impl<'a> Kernel for F16Kernel<'a> {
     /// The shared path keeps F32 activations on supported SIMD hosts. Callers
     /// that require ggml's F16 activation rounding must opt in locally.
     fn forward(&self, input: &[f32], output: &mut [f32], n_in: usize, n_out: usize) {
+        if self.activation == ActivationMode::F32 {
+            self.forward_f32_rows(input, output, n_in, n_out, 0, 1);
+            return;
+        }
         if forward_f16_dispatch(self.weight, input, output, n_in, n_out, 0, 1) {
             return;
         }
@@ -381,7 +403,7 @@ impl<'a> Kernel for F16Kernel<'a> {
     }
 
     fn supports_token_tiled_batching(&self, _n_in: usize) -> bool {
-        true
+        self.activation != ActivationMode::F32
     }
 
     /// Token-tiled batching that reproduces `forward_scaled_rows(…, 1.0, …)`
@@ -401,6 +423,9 @@ impl<'a> Kernel for F16Kernel<'a> {
         row_start: usize,
         row_end: usize,
     ) -> bool {
+        if !self.supports_token_tiled_batching(n_in) {
+            return false;
+        }
         let mut input_f16 = vec![0u16; n_tokens * n_in];
         for (token, chunk) in input.chunks_exact(n_in).take(n_tokens).enumerate() {
             crate::ops::f32_slice_to_f16(chunk, &mut input_f16[token * n_in..(token + 1) * n_in]);
@@ -666,6 +691,32 @@ mod tests {
         let mut wide = [0.0];
         kernel.forward_prepared(&input, &[], &[], None, &mut wide, 8, 1, 0, 1);
         assert!(wide[0] > 8.002, "F32 activation was rounded to F16");
+    }
+
+    #[test]
+    fn prepared_f16_can_keep_f32_activations_across_a_batch() {
+        use crate::core::thread_pool::ComputePool;
+        use crate::ops::kernel::{PreparedRows, Weight};
+        use crate::GGMLType;
+
+        let bytes = f16_bytes(&[f16::ONE; 64]);
+        let weight = Weight {
+            kernel: Box::new(F16Kernel::with_f32_input(&bytes)),
+            ggml_type: GGMLType::F16,
+            n_in: 32,
+            n_out: 2,
+        };
+        let mut input = [1.0003; 64];
+        input[32..].fill(-1.0003);
+        let mut prepared = PreparedRows::new(2, 32);
+        let mut output = [f32::NAN; 4];
+        prepared.prepare(&input, 2, 32, false, false).unwrap();
+        prepared
+            .matmul(&weight, &input, &mut output, &ComputePool::new(2))
+            .unwrap();
+        for (actual, expected) in output.iter().zip([32.0096, 32.0096, -32.0096, -32.0096]) {
+            assert!((actual - expected).abs() < 1e-5, "{actual} != {expected}");
+        }
     }
 
     #[test]

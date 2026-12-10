@@ -153,6 +153,18 @@ use protocol::{Delta, Encoder, Finish, Generation, Protocol, Usage, WireEvent};
 use std::collections::{HashMap, HashSet};
 
 pub fn routes() -> Router<AppState> {
+    text_routes()
+        .route("/v1/jev/image", post(jev_image_score))
+        .route("/v1/jev/image_grouped", post(jev_image_grouped))
+        // 32 MB, not 4 MB: an image-bearing request carries base64, which
+        // inflates the payload by ~33%, so a 4 MB limit rejected a ~3 MB PNG
+        // with 413 before the handler ever saw it. Matches the ceiling the
+        // audio transcription route already uses (64 MB) within the same
+        // order of magnitude.
+        .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024))
+}
+
+pub(super) fn text_routes() -> Router<AppState> {
     Router::new()
         .route("/v1/chat/completions", post(chat))
         .route("/v1/messages", post(messages))
@@ -163,14 +175,6 @@ pub fn routes() -> Router<AppState> {
             get(get_response).delete(delete_response),
         )
         .merge(jev_routes())
-        .route("/v1/jev/image", post(jev_image_score))
-        .route("/v1/jev/image_grouped", post(jev_image_grouped))
-        // 32 MB, not 4 MB: an image-bearing request carries base64, which
-        // inflates the payload by ~33%, so a 4 MB limit rejected a ~3 MB PNG
-        // with 413 before the handler ever saw it. Matches the ceiling the
-        // audio transcription route already uses (64 MB) within the same
-        // order of magnitude.
-        .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024))
 }
 
 /// Mount for text runtimes with a validated audio projector.
@@ -340,6 +344,14 @@ struct PromptResult {
     input_tokens: usize,
     ids: Vec<u32>,
     images: Vec<Vec<u8>>,
+}
+
+fn plain_text_arch(state: &AppState) -> Option<&str> {
+    state
+        .model
+        .text_backend()
+        .map(|text| text.arch.as_str())
+        .filter(|arch| crate::app::text::is_template_text_arch(arch))
 }
 
 async fn prompt(state: &AppState, request: &Request) -> Result<PromptResult, (u16, String)> {
@@ -581,7 +593,12 @@ async fn handle(
             return error(protocol, rejection.status().as_u16(), rejection.body_text())
         }
     };
-    let mut request = match protocol.parse(&body) {
+    let parsed = if plain_text_arch(&state).is_some() {
+        protocol.parse_text_only(&body)
+    } else {
+        protocol.parse(&body)
+    };
+    let mut request = match parsed {
         Ok(r) => r,
         Err(e) => return error(protocol, 400, e),
     };
@@ -712,7 +729,12 @@ async fn count_tokens(
     }
     // Count-token requests do not have generation options.
     body["max_tokens"] = Value::from(1);
-    let mut request = match Protocol::Anthropic.parse(&body) {
+    let parsed = if plain_text_arch(&state).is_some() {
+        Protocol::Anthropic.parse_text_only(&body)
+    } else {
+        Protocol::Anthropic.parse(&body)
+    };
+    let mut request = match parsed {
         Ok(r) => r,
         Err(e) => return error(Protocol::Anthropic, 400, e),
     };
@@ -788,7 +810,20 @@ fn generate(
     let mut stop = stop::StopFilter::new(request.stop.clone());
     // Strip a leading reasoning block first: a stop sequence inside the block
     // must not cut generation short, and the parser should never see it.
+    // MiniCPM5 adds the opener to the prompt when thinking is requested. A
+    // custom template may omit it, so inspect the actual suffix of the input.
+    let started_thinking = state.model.text_backend().is_some_and(|text| {
+        crate::app::text::is_template_text_arch(&text.arch)
+            && text
+                .tokenizer
+                .decode(&prompt.ids[prompt.ids.len().saturating_sub(8)..], true)
+                .trim_end()
+                .ends_with("<think>")
+    });
     let mut think = think::ThinkFilter::new();
+    if started_thinking {
+        think.push("<think>");
+    }
     let mut callback_error = None;
     let mut stopped = false;
     // The runtime reports a tool call either inside the text (the Qwen and
@@ -2400,6 +2435,19 @@ pub async fn jev_score(
         .collect();
     let positive = req.positive.as_deref();
 
+    if plain_text_arch(&state).is_some() {
+        let prepared = match crate::app::prepare_jev_questions(&questions, positive) {
+            Ok(questions) => questions,
+            Err(e) => return jev_error(StatusCode::BAD_REQUEST, e),
+        };
+        let context = req.context;
+        return run_text_jev(state, move |_, scorer| {
+            let results = scorer.score(&context, &prepared, true)?;
+            Ok(json!({"mode":"single", "context":context, "results":results}))
+        })
+        .await;
+    }
+
     if state
         .model
         .text_backend()
@@ -2521,6 +2569,19 @@ async fn jev_grouped(
     };
 
     let questions = grouped_inputs(req.questions);
+    if plain_text_arch(&state).is_some() {
+        let prepared = match crate::app::prepare_jev_grouped_questions(&questions, mode) {
+            Ok(questions) => questions,
+            Err(e) => return jev_error(StatusCode::BAD_REQUEST, e),
+        };
+        let context = req.context;
+        let mode = req.mode;
+        return run_text_jev(state, move |text, scorer| {
+            let results = scorer.score_grouped(text.source.clone(), &context, &prepared, true)?;
+            Ok(json!({"mode":mode, "context":context, "results":results}))
+        })
+        .await;
+    }
     if state
         .model
         .text_backend()
@@ -2558,6 +2619,50 @@ async fn jev_grouped(
         "results": results,
     }))
     .into_response()
+}
+
+async fn run_text_jev(
+    state: AppState,
+    score: impl FnOnce(&TextBackend, &mut crate::app::jev::TemplateScorer<'_>) -> Result<Value, String>
+        + Send
+        + 'static,
+) -> Response {
+    let permit = match state.generation_slot.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            return jev_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Another generation is running; retry after it completes".into(),
+            )
+        }
+    };
+    let result = super::compute_task(state.compute, move || {
+        let _permit = permit;
+        let text = state
+            .model
+            .text_backend()
+            .ok_or("JEV requires a text backend")?;
+        let template = text
+            .compiled_chat_template
+            .as_ref()
+            .as_ref()
+            .ok_or("JEV requires a compiled chat template")?;
+        let mut runtime = text
+            .runtime
+            .as_ref()
+            .ok_or("JEV requires a text runtime")?
+            .lock()
+            .map_err(|e| e.to_string())?;
+        let mut scorer =
+            crate::app::jev::TemplateScorer::new(runtime.as_mut(), &text.tokenizer, template)?;
+        score(text, &mut scorer)
+    })
+    .await;
+    match result {
+        Ok(Ok(value)) => Json(value).into_response(),
+        Ok(Err(e)) => jev_scoring_error(e),
+        Err(e) => jev_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
 }
 
 fn grouped_inputs(
