@@ -46,7 +46,7 @@ top-k 变成每个 slot 一次并行 argmax，相等时取较小的专家 ID，�
 
 这一项单独就值 16 倍：router 段从 0.6053 ms 降到 0.0256 ms。
 
-### 专家投影：一个 warp 一行
+### 专家投影：一个 warp 一行，权重按扁平流读
 
 原来的 grouped kernel 是「一个 lane 负责一个输出列」，512 列宽的专家投影只有 8 个 workgroup，
 warp 内 32 个 lane 读的是相隔数千字节的 32 行。
@@ -62,34 +62,51 @@ warp 内 32 个 lane 读的是相隔数千字节的 32 行。
 | 新 kernel（一个 warp 一行） | 1.134 ms | 23.6 GB/s |
 | 新 kernel，一次 dispatch 跑 8 个专家 | 0.778 ms | 34.4 GB/s |
 
+Q8_0 的 block 是 34 字节（2 字节 scale + 32 字节 int8），所以一个 lane 想要的 4 个字节
+与下一个 lane 的 4 个字节相隔 34 字节：warp 的一次读跨 8~9 条 cache line 只用掉 128 字节，
+内存系统要服务 9 倍的流量。**扁平布局**把一行的量化值放成一段、scale 放成另一段，
+warp 读一行就是一条流，一次读 128 字节正好一条 cache line。
+
+同一个 kernel 换布局（形状扫描，8 KB~71 MB 的矩阵）：
+
+| n_in | n_out | block 布局 | 扁平布局 |
+| ---: | ---: | ---: | ---: |
+| 2048 | 8192 | 174 GB/s | **308 GB/s** |
+| 2048 | 32768（71 MB，DRAM） | 141 GB/s | **241 GB/s** |
+| 512 | 8192 | **264 GB/s** | 189 GB/s |
+| 512 | 32768 | **457 GB/s** | 311 GB/s |
+
+行越长扁平布局越划算（2048 宽的行是 512 宽的行的 4 倍迭代，摊得开每次迭代的开销），
+所以 gate/up 用扁平布局、down 保留 block 布局。
+
 ## 分段实测（合成夹具）
 
 Qwen4-35B-A3B 的形状（2048 宽输入、512 宽专家、256 个专家选 8 个），夹具里 8 个被选中的
 专家的权重共 26.7 MB。同一份权重，设备与 host 各跑 50 轮取最小值。
 
 ```
-device=0.1855 ms, host=0.2965 ms, worst_max_abs=3.815e-06, empty_submit=0.0358 ms
-  whole (amortized) 0.1855 ms
-  stage router   0.0130 ms
-  stage route    0.0412 ms
-  stage experts  0.0915 ms
-  stage silu     0.0929 ms
-  stage down     0.1760 ms
-  stage reduce   0.0115 ms
+device=0.1502 ms, host=0.2563 ms, worst_max_abs=3.815e-06, empty_submit=0.0404 ms
+  whole (amortized) 0.1502 ms
+  stage router   0.0182 ms
+  stage route    0.0362 ms
+  stage experts  0.0871 ms
+  stage silu     0.0841 ms
+  stage down     0.1470 ms
+  stage reduce   0.0114 ms
 ```
 
 分段是**累加**的（每个 stage 包含它之前的 stage），所以相邻两行之差才是这一段自己的时间：
 
 | 段 | 自己的时间 | 搬运量 | 带宽 |
 | --- | ---: | ---: | ---: |
-| router 投影 `[2048 → 256]` | 13.0 µs | 0.56 MB | 43 GB/s |
-| router kernel（softmax + top-8） | 28.2 µs | — | — |
-| 8 个专家的 gate/up | 50.3 µs | 17.8 MB | 354 GB/s |
-| SiLU | 1.4 µs | — | — |
-| 8 个专家的 down | 83.1 µs | 8.9 MB | 107 GB/s |
-| 归约（加权求和 8 个专家） | 11.5 µs | — | — |
+| router 投影 `[2048 → 256]` | 18.2 µs | 0.56 MB | 31 GB/s |
+| router kernel（softmax + top-8） | 18.0 µs | — | — |
+| 8 个专家的 gate/up | 50.9 µs | 17.8 MB | 350 GB/s |
+| SiLU | ~0 µs | — | — |
+| 8 个专家的 down | 62.9 µs | 8.9 MB | 141 GB/s |
+| 归约（加权求和 8 个专家） | 11.4 µs | — | — |
 
-设备整体比 host 快 37%（0.1855 vs 0.2965 ms）。host 的 0.2965 ms 里有一大半是反量化与浮点
+设备整体比 host 快 41%（0.1502 vs 0.2563 ms）。host 的 0.2965 ms 里有一大半是反量化与浮点
 乘加，不是搬运。
 
 **wall 与摊薄的差别**：一次提交（0.30~0.50 ms）里包含 fence 等待（空提交 0.036 ms）和首轮
@@ -98,23 +115,38 @@ device=0.1855 ms, host=0.2965 ms, worst_max_abs=3.815e-06, empty_submit=0.0358 m
 
 ## 真模型上的实测
 
-Qwen4-35B-A3B（官方 FP8 → Q8_0），提示 18 token，greedy 生成 32 token，16 线程。
-`RMI_QWEN4_STAGE_TRACE=1` 的 decode 段（31 次 forward 的均值）：
+Qwen4-35B-A3B（官方 FP8 → Q8_0），提示 18 token，greedy 生成 32 token。
+`RMI_QWEN4_STAGE_TRACE=1` 的 decode 段（31 次 forward 的均值）。
+
+16 线程：
+
+| 段 | host | 设备 MoE | 差 |
+| --- | ---: | ---: | ---: |
+| 注意力 | 24.76 ms | 29.83 ms | +20% |
+| **MoE** | **27.25 ms** | **17.57 ms** | **−36%** |
+| hyper-connection mix | 12.32 ms | 17.22 ms | +40% |
+| forward wall | 72.32 ms | 76.11 ms | +5% |
+
+8 线程：
 
 | 段 | host | 设备 MoE |
 | --- | ---: | ---: |
-| 注意力 | 24.98 ms | 29.95 ms |
-| **MoE** | **27.88 ms** | **20.15 ms**（−28%） |
-| hyper-connection mix | 11.96 ms | 15.89 ms |
-| forward wall | 72.32 ms | 76.50 ms |
+| 注意力 | 22.60 ms | 20.58 ms |
+| MoE | 22.71 ms | 27.96 ms |
+| hyper-connection mix | 10.40 ms | 10.32 ms |
 
-**MoE 段快了 28%，但 forward 整体没有变快**：注意力段慢了 5 ms。这不是设备算子的问题，
-是内存的问题 —— 34.2 GB 的设备副本把模型文件自己的页缓存挤掉了，host 的注意力权重因此
-被换出到磁盘（实测 major fault 从 10,796 涨到 23,738，即每次运行多读 53 MB）。同一台机器
-的页缓存是 60 GB 的模型文件，设备副本再占 34.2 GB 就到了 121 GB 内存的上限。
+**MoE 段快了 36%，但 forward 整体没有变快**：CPU 侧的注意力与 mix 段在设备路径下慢了
+5 ms 与 5 ms，正好抵消。
 
-**未解决**：上传之后把模型文件里专家那一段从进程的映射里丢掉（`madvise(MADV_DONTNEED)`），
-页缓存就能把 25 GB 的非专家权重留住。这是下一步该做的事，本机未验证。
+**这不是设备副本占内存造成的**：`RMI_QWEN4_VULKAN_MOE=upload` 只上传专家表、专家仍由 host
+算，注意力段是 23.47 ms（与完全不上传的 24.98 ms 同量级），说明 34.2 GB 的副本本身不拖慢
+CPU。是**设备在跑的时候** CPU 变慢：统一内存的主机与设备共用同一套 DRAM 与缓存，设备的
+读取把 host 的热点挤掉了。8 线程时反过来 —— CPU 的流量小了，GPU 就饿着了（设备的 MoE 从
+17.57 ms 变成 27.96 ms），两边在抢同一套内存带宽。
+
+**结论**：在统一内存这台机器上，单把路由专家搬上设备是**持平**的：算子快了 36%，CPU 被拖慢
+的部分吃掉了收益。要拿到净收益，注意力与 hyper-connection 也要上设备（那才是整条 forward
+都在设备上），或者把设备的读取做成对 host 缓存友好的形式。
 
 ## 上传：37.5 s → 5.6 s
 
@@ -161,10 +193,13 @@ top-k 的边界由最后几位决定，所以这个差**有可能**换掉边界�
 
 ## 遗留
 
-1. **页缓存**：设备副本把模型的页缓存挤掉了，注意力段因此慢 5 ms，forward 整体没有收益。
-   上传之后把模型文件里专家那一段从进程的映射里丢掉，是下一步该做的事。
-2. **router 的 kernel 还要再快**：夹具里 28.2 µs，真模型上每层同样量级，占整段 MoE 的 15%。
+1. **端到端持平**：算子快了 36%，但 CPU 侧的注意力与 mix 慢了同样的量。整条 forward 都在
+   设备上才拿得到净收益；只搬路由专家在这台统一内存的机器上是持平的。
+2. **34.2 GB 的设备内存**：路径要常驻整张专家表。上传 3.4 s（16 线程并行拷贝，缺页是瓶颈，
+   单线程要 37.5 s）。零拷贝不成立：本机驱动不接受普通文件的 fd
+   （`vkGetMemoryFdPropertiesKHR` 对 GGUF 文件返回 `ERROR_UNKNOWN`）。
+3. **router 的 kernel 还要再快**：夹具里 28.2 µs，真模型上每层同样量级，占整段 MoE 的 15%。
    它的形状（256 个专家、1 个 token）只有 1 个 workgroup，跑在一个 SM 上。
-3. **归约段**：11.5 µs 花在一个只读 64 KB 的 dispatch 上，是固定开销而不是计算。
-4. **专家投影的带宽**：真模型上 8.9 MB 的 down 段只跑到 107 GB/s，而同样形状的裸矩阵能跑到
+4. **归约段**：11.5 µs 花在一个只读 64 KB 的 dispatch 上，是固定开销而不是计算。
+5. **专家投影的带宽**：真模型上 8.9 MB 的 down 段只跑到 107 GB/s，而同样形状的裸矩阵能跑到
    282 GB/s。差异来自每层 8 个被选中的专家在 855 MB 的表里分散，读的是 8 段流。
