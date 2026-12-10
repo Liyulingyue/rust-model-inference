@@ -1266,6 +1266,60 @@ impl VulkanContext {
         self.upload_device_static_filled(data.len(), |bytes| bytes.copy_from_slice(data))
     }
 
+    /// Upload a Q8_0 matrix in the flat device layout.
+    ///
+    /// The layout puts the quantized values of a row in one run and the
+    /// scales of the row in a second run, so a warp can walk a row as one
+    /// stream. The bytes are written straight into the device buffer, so
+    /// the layout costs no second copy of the weight.
+    pub(crate) unsafe fn upload_flat_q8_0(
+        &self,
+        weight: &[u8],
+        n_in: usize,
+        n_out: usize,
+    ) -> Result<GpuBuffer, VulkanError> {
+        let size = crate::vulkan::q8_layout::flat_size(n_in, n_out);
+        if !self.is_discrete() {
+            let padded = size.checked_add(19).ok_or(VulkanError::OutOfMemory)? & !3;
+            let buffer = self.alloc_persistently_mapped(padded as u64)?;
+            let target = buffer.mapped as usize;
+            let threads = PARALLEL_UPLOAD_THREADS;
+            let rows = n_out.div_ceil(threads).max(1);
+            std::thread::scope(|scope| {
+                let mut first = 0usize;
+                while first < n_out {
+                    let last = (first + rows).min(n_out);
+                    let base = target;
+                    scope.spawn(move || {
+                        let destination = std::slice::from_raw_parts_mut(base as *mut u8, size);
+                        crate::vulkan::q8_layout::flatten_q8_0_rows_into(
+                            destination,
+                            weight,
+                            n_in,
+                            n_out,
+                            first,
+                            last,
+                        );
+                    });
+                    first = last;
+                }
+            });
+            self.flush_mapped(buffer, 0, size as u64)?;
+            self.count_upload(size);
+            return Ok(buffer);
+        }
+        let mut packed = vec![0u8; size];
+        crate::vulkan::q8_layout::flatten_q8_0_rows_into(
+            &mut packed,
+            weight,
+            n_in,
+            n_out,
+            0,
+            n_out,
+        );
+        self.upload_device_static(&packed)
+    }
+
     /// Same as [`upload_device_static`], but the copy runs on several threads.
     ///
     /// The copy into a freshly mapped device allocation is bound by the

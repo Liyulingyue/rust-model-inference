@@ -14,6 +14,7 @@ shader_names=(
     quantize_q8_0
     quantize_q8_k
     q8_matmul_grouped
+    q8_expert_flat
     q8_expert_gemv
     q2_k_matmul
     q3_k_matmul

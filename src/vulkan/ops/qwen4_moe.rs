@@ -25,6 +25,8 @@ use crate::vulkan::dense::UploadedBuffers;
 
 /// The routed expert projection: one warp per output row.
 const EXPERT_GEMV: &[u8] = include_bytes!("../../../shaders/bin/q8_expert_gemv.spv");
+/// The same projection, reading the weights in the flat layout.
+const EXPERT_FLAT: &[u8] = include_bytes!("../../../shaders/bin/q8_expert_flat.spv");
 /// The router: the softmax over the experts and the top-k.
 const MOE_ROUTE: &[u8] = include_bytes!("../../../shaders/bin/qwen4_moe_route.spv");
 
@@ -101,6 +103,12 @@ struct Gemv {
     quantized: bool,
     /// The lanes that share a row; zero picks the default.
     lanes: usize,
+    /// The byte offset of the weight data run, in the flat layout.
+    data_offset: usize,
+    /// The byte offset of the weight scale run, in the flat layout.
+    scale_offset: usize,
+    /// The weights are in the flat layout.
+    flat: bool,
 }
 
 impl<'a> MoeLayerInput<'a> {
@@ -156,6 +164,8 @@ struct MoeLayer {
     /// The gate and the up projection of every expert, one buffer.
     gate_up: OperatorBindings,
     down: OperatorBindings,
+    /// The gate and the up projection are in the flat layout.
+    gate_up_flat: bool,
 }
 
 /// The routed experts of a model, resident on the device.
@@ -200,6 +210,8 @@ pub(crate) struct MoeRuntime {
     q4_1_input_sums: ArenaRegion,
     /// The routed expert projection kernel.
     gemv: usize,
+    /// The same projection, reading the flat layout.
+    flat: usize,
     /// The width of one row of the activation scratch.
     scratch_bytes: usize,
     /// A scratch the benchmarks write their projections into.
@@ -290,7 +302,7 @@ impl MoeRuntime {
         let capacity = layers
             .len()
             .checked_mul(3)
-            .and_then(|slots| slots.checked_add(10))
+            .and_then(|slots| slots.checked_add(40))
             .ok_or(VulkanError::OutOfMemory)?;
         #[cfg(test)]
         let test_output = f32_region(&mut layout.size, 65536)?;
@@ -298,6 +310,7 @@ impl MoeRuntime {
         let mut buffers = UploadedBuffers::new(context);
         let mut built = Vec::with_capacity(layers.len());
         for layer in layers {
+            let gate_up_flat = flat_layout(width);
             let router = Weight::from_quantized(crate::ops::kernel::QuantizedTensor::from_bytes(
                 &layer.router,
                 layer.router_type,
@@ -312,8 +325,21 @@ impl MoeRuntime {
                 layer.router_n_out,
             )?;
             let router = runtime.weights[&key].1;
-            let gate_up_buffer = buffers.upload_parallel(layer.gate_exps)?;
-            let up_buffer = buffers.upload_parallel(layer.up_exps)?;
+            // The gate and the up projection read rows of `width`
+            // elements, which is long enough for the flat layout to pay
+            // for itself: the lanes of a warp walk the row as one stream.
+            // The down projection reads rows of `expert_ff` elements,
+            // where the block layout is the faster of the two.
+            let gate_up_buffer = if flat_layout(width) {
+                unsafe { context.upload_flat_q8_0(layer.gate_exps, width, expert_ff * experts)? }
+            } else {
+                buffers.upload_parallel(layer.gate_exps)?
+            };
+            let up_buffer = if flat_layout(width) {
+                unsafe { context.upload_flat_q8_0(layer.up_exps, width, expert_ff * experts)? }
+            } else {
+                buffers.upload_parallel(layer.up_exps)?
+            };
             let gate_up = runtime
                 .ops
                 .bind_weight_buffers(&[gate_up_buffer, up_buffer], &[layer.format; 2])?;
@@ -325,11 +351,13 @@ impl MoeRuntime {
                 router,
                 router_spec,
                 router_format: router_spec.format,
+                gate_up_flat,
                 gate_up,
                 down,
             });
         }
         let gemv = runtime.ops.add_shader(EXPERT_GEMV)?;
+        let flat = runtime.ops.add_shader(EXPERT_FLAT)?;
         let route = runtime.ops.add_shader(MOE_ROUTE)?;
         // The reduction adds its sum to this scratch, and the scratch
         // stays at zero: the hyper-connection's combine folds the block
@@ -364,6 +392,7 @@ impl MoeRuntime {
             q8k_scales,
             q4_1_input_sums,
             gemv,
+            flat,
             route,
             scratch_bytes,
             #[cfg(test)]
@@ -494,6 +523,9 @@ impl MoeRuntime {
                     per_expert: false,
                     quantized: false,
                     lanes: 0,
+                    data_offset: 0,
+                    scale_offset: 0,
+                    flat: false,
                 },
             )?;
         } else {
@@ -537,6 +569,12 @@ impl MoeRuntime {
                     // The router already quantized this activation.
                     quantized: router_quantized,
                     lanes: 0,
+                    data_offset: 0,
+                    scale_offset: crate::vulkan::q8_layout::flat_scale_offset(
+                        self.width,
+                        self.expert_ff * self.experts,
+                    ),
+                    flat: layer.gate_up_flat,
                 },
             )?;
         }
@@ -571,6 +609,9 @@ impl MoeRuntime {
                     per_expert: true,
                     quantized: false,
                     lanes: 0,
+                    data_offset: 0,
+                    scale_offset: 0,
+                    flat: false,
                 },
             )?;
         }
@@ -644,6 +685,9 @@ impl MoeRuntime {
         commands: &super::TokenCommands<'_>,
         gemv: &Gemv,
     ) -> Result<(), VulkanError> {
+        if gemv.flat {
+            return self.record_flat_gemv(commands, gemv);
+        }
         let op = &self.runtime.ops;
         let arena_size = self.runtime.layout.size as usize;
         let blocks_per_row = gemv.n_in / 32;
@@ -754,7 +798,13 @@ impl MoeRuntime {
         n_out: usize,
         rows: usize,
         lanes: usize,
+        flat: bool,
     ) -> Result<(), VulkanError> {
+        let scale_offset = if flat {
+            crate::vulkan::q8_layout::flat_scale_offset(n_in, n_out)
+        } else {
+            0
+        };
         self.record_expert_gemv(
             commands,
             &Gemv {
@@ -769,8 +819,107 @@ impl MoeRuntime {
                 per_expert: false,
                 quantized: false,
                 lanes,
+                data_offset: 0,
+                scale_offset,
+                flat,
             },
         )
+    }
+
+    /// Record one expert projection with the flat layout.
+    ///
+    /// The weights are the flat layout: the quantized values of a row are
+    /// one run and the scales are a second run, so the lanes of a warp
+    /// read a row as one stream.
+    fn record_flat_gemv(
+        &self,
+        commands: &super::TokenCommands<'_>,
+        gemv: &Gemv,
+    ) -> Result<(), VulkanError> {
+        let op = &self.runtime.ops;
+        let arena_size = self.runtime.layout.size as usize;
+        let blocks_per_row = gemv.n_in / 32;
+        if gemv.n_in % 32 != 0 || gemv.outputs.is_empty() || gemv.outputs.len() > 2 {
+            return Err(shape("the expert projection needs one or two outputs"));
+        }
+        if !gemv.quantized {
+            let quantize_rows = if gemv.per_expert {
+                gemv.rows * self.used
+            } else {
+                gemv.rows
+            };
+            let (quantize, push, dispatch) = op.block_q8_quantization(
+                GpuMatmulMode::Prepared,
+                gemv.input,
+                self.q8,
+                self.scales,
+                self.sums,
+                gemv.n_in,
+                quantize_rows,
+                gemv.n_in,
+            )?;
+            op.record_linear_dispatch(commands, quantize, op.arena_bindings, &push, dispatch);
+        }
+        let lanes_per_row = if gemv.lanes > 0 {
+            gemv.lanes.min(blocks_per_row).max(1)
+        } else {
+            blocks_per_row.clamp(1, 32)
+        };
+        let rows_per_group = 64 / lanes_per_row;
+        let mut push = [0u32; 23];
+        push[0] = region_word(self.q8, arena_size, "Qwen4 expert activation")?;
+        push[1] = region_word(self.scales, arena_size, "Qwen4 expert activation scales")?;
+        push[2] = super::as_u32(gemv.n_in, "Qwen4 expert width")?;
+        push[3] = super::as_u32(blocks_per_row, "Qwen4 expert blocks")?;
+        for (slot, output) in gemv.outputs.iter().enumerate() {
+            let (region, n_out, stride) = *output;
+            if region.offset % 4 != 0 {
+                return Err(shape("the expert output is not word aligned"));
+            }
+            push[4 + slot * 3] = super::as_u32(region.offset / 4, "Qwen4 expert output")?;
+            push[5 + slot * 3] = super::as_u32(n_out, "Qwen4 expert rows")?;
+            push[6 + slot * 3] = super::as_u32(stride, "Qwen4 expert stride")?;
+        }
+        push[10] = super::as_u32(gemv.outputs.len(), "Qwen4 expert groups")?;
+        push[11] = super::as_u32(lanes_per_row, "Qwen4 expert lanes")?;
+        push[12] = super::as_u32(gemv.rows, "Qwen4 expert token rows")?;
+        let (q8_token_stride, scales_token_stride, q8_slot, scales_slot) = if gemv.per_expert {
+            (
+                self.used * gemv.n_in / 4,
+                self.used * gemv.n_in / 32,
+                gemv.n_in / 4,
+                gemv.n_in / 32,
+            )
+        } else {
+            (gemv.n_in / 4, gemv.n_in / 32, 0, 0)
+        };
+        push[13] = super::as_u32(q8_token_stride, "Qwen4 expert activation stride")?;
+        push[14] = super::as_u32(scales_token_stride, "Qwen4 expert scale stride")?;
+        push[15] = super::as_u32(gemv.experts, "Qwen4 expert count")?;
+        push[16] = match gemv.ids {
+            Some(ids) => region_word(ids, arena_size, "Qwen4 expert IDs")?,
+            None => 0,
+        };
+        push[17] = super::as_u32(self.used, "Qwen4 selected experts")?;
+        push[18] = super::as_u32(q8_slot, "Qwen4 expert activation slot")?;
+        push[19] = super::as_u32(scales_slot, "Qwen4 expert scale slot")?;
+        push[20] = super::as_u32(gemv.outputs[0].1, "Qwen4 expert output slot")?;
+        // The weights are the flat layout: the data run, then the scales.
+        push[21] = super::as_u32(gemv.data_offset, "Qwen4 expert data offset")?;
+        push[22] = super::as_u32(gemv.scale_offset, "Qwen4 expert scale offset")?;
+        let groups = gemv.outputs[0].1.div_ceil(rows_per_group);
+        op.record_custom(
+            commands,
+            self.flat,
+            Some(gemv.bindings),
+            &push,
+            [
+                super::as_u32(groups, "Qwen4 expert dispatch")?,
+                super::as_u32(gemv.slots, "Qwen4 expert slots")?,
+                super::as_u32(gemv.outputs.len() * gemv.rows, "Qwen4 expert groups")?,
+            ],
+        )?;
+        Ok(())
     }
 
     /// The bytes of the expert table this runtime holds.
@@ -784,6 +933,18 @@ impl MoeRuntime {
     fn stride_bytes(&self, n_in: usize, n_out: usize) -> usize {
         n_in / 32 * 34 * n_out
     }
+}
+
+/// Whether a projection reads the flat layout.
+///
+/// The flat layout puts the quantized values of a row in one run, so the
+/// lanes of a warp walk the row as one stream. It pays for itself when
+/// the row is long enough: measured on the Qwen4 shapes, a row of 2048
+/// elements reads at 232-396 GB/s in the flat layout against 137-315 in
+/// the block layout, and a row of 512 elements reads at 177-311 against
+/// 195-457.
+fn flat_layout(width: usize) -> bool {
+    width >= 1024
 }
 
 /// The bytes one expert of a `[n_in, n_out]` projection takes.
@@ -1282,51 +1443,75 @@ mod tests {
         let mut buffers = UploadedBuffers::new(context);
         let input: Vec<f32> = (0..width).map(|i| (0.31 * i as f32).sin()).collect();
         runtime.write_input(&input).unwrap();
-        for (n_in, n_out) in [(512usize, 8192usize), (2048, 8192)] {
-            for lanes in [4usize, 8, 16, 32] {
-                if n_in > runtime.max_activation() {
-                    continue;
-                }
-                let bytes = n_out * n_in / 32 * 34;
-                let mut matrix = vec![0u8; bytes];
-                for (index, byte) in matrix.iter_mut().enumerate() {
-                    *byte = (index % 251) as u8;
-                }
-                let buffer = buffers.upload(&matrix).unwrap();
-                let bindings = runtime
-                    .runtime
-                    .ops
-                    .bind_weight_buffers(&[buffer], &[GpuWeightFormat::Q8_0])
-                    .unwrap();
-                let output = runtime.test_output();
-                let repeats = 20;
-                let mut best = f64::INFINITY;
-                for _ in 0..20 {
-                    let start = std::time::Instant::now();
-                    let commands = super::super::TokenCommands::begin(context).unwrap();
-                    for _ in 0..repeats {
-                        runtime
-                            .record_plain_gemv(
-                                &commands,
-                                bindings,
-                                runtime.input(),
-                                output,
-                                n_in,
-                                n_out,
-                                rows,
-                                lanes,
-                            )
-                            .unwrap();
+        for (n_in, n_out) in [
+            (512usize, 8192usize),
+            (2048, 8192),
+            (512, 32768),
+            (2048, 32768),
+        ] {
+            for lanes in [16usize, 32] {
+                for flat in [false, true] {
+                    if n_in > runtime.max_activation() {
+                        continue;
                     }
-                    commands.submit_and_wait().unwrap();
-                    best = best.min(start.elapsed().as_secs_f64() / repeats as f64);
-                }
-                eprintln!(
-                    "expert gemv: n_in={n_in:>5} n_out={n_out:>5} lanes={lanes:>3} = \
+                    let bytes = n_out * n_in / 32 * 34;
+                    let mut matrix = vec![0u8; bytes];
+                    for (index, byte) in matrix.iter_mut().enumerate() {
+                        *byte = (index % 251) as u8;
+                    }
+                    // The flat layout is the same bytes in another order.
+                    let packed = if flat {
+                        let mut packed =
+                            vec![0u8; crate::vulkan::q8_layout::flat_size(n_in, n_out)];
+                        crate::vulkan::q8_layout::flatten_q8_0_rows_into(
+                            &mut packed,
+                            &matrix,
+                            n_in,
+                            n_out,
+                            0,
+                            n_out,
+                        );
+                        packed
+                    } else {
+                        matrix
+                    };
+                    let buffer = buffers.upload(&packed).unwrap();
+                    let bindings = runtime
+                        .runtime
+                        .ops
+                        .bind_weight_buffers(&[buffer], &[GpuWeightFormat::Q8_0])
+                        .unwrap();
+                    let output = runtime.test_output();
+                    let repeats = 20;
+                    let mut best = f64::INFINITY;
+                    for _ in 0..20 {
+                        let start = std::time::Instant::now();
+                        let commands = super::super::TokenCommands::begin(context).unwrap();
+                        for _ in 0..repeats {
+                            runtime
+                                .record_plain_gemv(
+                                    &commands,
+                                    bindings,
+                                    runtime.input(),
+                                    output,
+                                    n_in,
+                                    n_out,
+                                    rows,
+                                    lanes,
+                                    flat,
+                                )
+                                .unwrap();
+                        }
+                        commands.submit_and_wait().unwrap();
+                        best = best.min(start.elapsed().as_secs_f64() / repeats as f64);
+                    }
+                    eprintln!(
+                    "expert gemv: n_in={n_in:>5} n_out={n_out:>5} lanes={lanes:>3} flat={flat} = \
                  {:.4} ms = {:.1} GB/s",
                     best * 1e3,
                     bytes as f64 / best / 1e9,
                 );
+                }
             }
         }
     }
