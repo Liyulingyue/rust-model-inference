@@ -61,10 +61,11 @@ BF16 autocast 会产生 BF16 张量的边界做 BF16 round（投影输出、QK n
 | 文本生成 | 官方 BF16 safetensors | BF16 存储，F32 激活/累加，BF16 KV cache | `cpu` | 2-step/128-token、4-step/32-token、64-step/128-token 真实权重运行通过 | 未实现 | CPU；2-step 的 9 个 reply token 与官方 PyTorch 完全相同；64-step 全量输出 `Hello! How can I assist you today?` | 已实现 / 通过（小步端到端 + 同 prompt token 级一致） |
 | 文本生成 | GGUF BF16 | BF16 存储，F32 激活/累加，BF16 KV cache | `cpu` | 2-step/128-token 真实权重通过；同一 prompt 的 9 个 reply IDs 与 safetensors/官方完全相同 | 未实现 | CPU；`models/FLUNG-8B-BF16.gguf`，SHA-256 `23102cb6…94e75` | 已实现 / 通过 |
 | 文本生成 | GGUF Q4_0 | Q4_0 存储，F32 激活/累加，BF16 KV cache | `cpu` | 2-step/128-token 通过；首 token 由 “Hello” 变为 “Hi”，其余 8 个 reply IDs 相同；4-step 与 BF16 输出完全相同 | 未实现 | CPU；`models/FLUNG-8B-Q4_0.gguf`，SHA-256 `a6ea8fd7…c0dd3` | 已实现 / 通过（量化质量边界已记录） |
-| 文本生成 | GGUF Q4_0 | Q4_0 存储，F32 激活/累加，BF16 KV cache | `vulkan` | 严格 Vulkan 2-step/32、4-step/32、64-step/128 通过；输出与 BF16 相同 | 未实现 | 实际 backend=Vulkan；Q4_0 权重常驻，linear/attention/expected-state embedding 在设备；2-step ~7.1 s、4-step 11–18 s、64-step 213.8 s | 已实现 / 通过（Q4 常驻 + 预热/radix） |
+| 文本生成 | GGUF Q4_0 | Q4_0 存储，F32 激活/累加，BF16 KV cache | `vulkan`（逐算子路径） | 严格 Vulkan 2-step/32、4-step/32、64-step/128 通过；输出与 BF16 相同 | 未实现 | 实际 backend=Vulkan；Q4_0 权重常驻，linear/attention/expected-state embedding 在设备；2-step ~7.1 s、4-step 11–18 s、64-step 213.8 s | 已实现 / 通过（Q4 常驻 + 预热/radix） |
+| 文本生成 | GGUF Q4_0 | Q4_0 存储，F32 激活/累加，**F32 KV cache** | `vulkan`（**持久设备图**） | 64-step/128 通过；reply IDs 与逐算子路径、BF16 CPU 参考完全相同（`[9707, 0, 2585, 646, 358, 7789, 498, 3351, 30]`） | `POST /v1/chat/completions` 通过（Q4_0 GGUF + `--compute vulkan`） | 实际 backend=Vulkan；34 层 + output head 录进一条 command buffer；64-step **78.6 s**（逐算子路径 258.6 s，3.29×）；数值契约是 F32 激活而非 BF16，64 步实测未改变 token | 已实现 / 通过（数值契约差异已记录，见 [FLUNG_GPU_GRAPH.md](FLUNG_GPU_GRAPH.md)） |
 | 文本生成 | GGUF BF16 | BF16 存储，F32 激活/累加，BF16 KV cache | `vulkan` | 严格 Vulkan 2-step/32-token 运行通过 | 未实现 | 实际 backend=Vulkan；linear、attention、`expected_state` embedding 投影在设备；9 个 reply IDs 与 CPU 相同；约 535 s | 已实现 / 通过（性能未优化） |
 | HTTP 文本生成 | GGUF BF16 | BF16 存储，F32 激活/累加，BF16 KV cache | `cpu` | `POST /v1/chat/completions` 返回 `Hello! How can I help you today?`；`usage.prompt_tokens=13` | `/v1/chat/completions`；非流式，`stream=true` 明确 400 | CPU；响应 JSON 见下 | 已实现 / 通过 |
-| HTTP 文本生成 | GGUF Q4_0 / Vulkan | 任意 | 任意 | 未单独跑 HTTP | 未实现 | 无 | 未验证 |
+| HTTP 文本生成 | GGUF Q4_0 / Vulkan | Q4_0 存储，F32 激活/累加，F32 KV cache | `vulkan` | `POST /v1/chat/completions` 返回 `Hello! How can I help you today?`；`usage.prompt_tokens=13`、`completion_tokens=9` | `/v1/chat/completions`；非流式，`stream=true` 返回 400 | 实际 backend=Vulkan，设备图 2048 token KV cache；响应 JSON 见下 | 已实现 / 通过 |
 | 文本生成 | GGUF Q4_K_M | Q4_K/Q4_0/BF16 混合 | `cpu` | 转换器已实现；参考量化在 9B 参数上过慢，本次未完成导出/运行 | 未实现 | 无 | 已实现 / 未运行 |
 | 文本生成 | 官方 BF16 safetensors / GGUF | 同上 | `auto` | 可用；有设备时使用混合 Vulkan 线性投影 | 未实现 | 未单独记录 auto 的 backend 选择 | 已实现 / 未验证 |
 | 文本生成 | 官方 BF16 safetensors / GGUF | 同上 | `vulkan` | 严格 Vulkan 通过（见上） | 未实现 | 实际设备执行 | 已实现 / 通过 |
@@ -158,6 +159,24 @@ POST /v1/chat/completions
 
 `stream=true` 返回 400，因为 FLUNG 按 128-token 块提交，没有逐 token 流式语义。
 HTTP 路由与 CLI 共用 `FlungModel`/sampler；不是另写一套生成逻辑。
+
+Q4_0 GGUF + `--compute vulkan` 的 HTTP 同样走设备图（服务端日志里有
+`[flung] device graph: 2048 token KV cache`）：
+
+```json
+{"id":"chatcmpl-flung-1796905473","object":"chat.completion","created":1796905473,
+ "model":"FLUNG-8B-Q4_0",
+ "choices":[{"index":0,"message":{"role":"assistant","content":"Hello! How can I help you today?"},
+             "finish_reason":"stop"}],
+ "usage":{"prompt_tokens":13,"completion_tokens":9,"total_tokens":22}}
+```
+
+`stream=true` 的 400：
+
+```json
+{"error":{"message":"FLUNG-8B commits 128-token blocks and does not support stream=true",
+           "type":"invalid_request_error"}}
+```
 
 ### Vulkan
 

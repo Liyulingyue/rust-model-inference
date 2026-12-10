@@ -39,7 +39,7 @@ PCIe 流量，合计约 45 GB，这就是 GPU 空闲的原因。
 | QKV / proj / MLP 投影 | `record_weight_matmul_rows` | Q4_0 权重走内部 Q8 激活量化（`block_q8_quantization`），输入输出都在 arena 内 |
 | QK RMSNorm + 相邻元素对 RoPE | `record_qk_norm_rope_interleaved_rows` | Z-Image 的 interleaved 旋转正是 FLUNG 的相邻元素对；`(cos, sin)` 交错表可由现有 `RopeTable` 直接生成 |
 | attention（带 KV 前缀） | `record_attention_scores_f32_rows` + `record_softmax_f32_rows` + `record_attention_values_f32_kv_rows` | 这三个都接受 `base_position`：`sequence_length = base_position + rows`，正好是“prompt 缓存 + 当前块” |
-| K/V 写入缓存 | `record_kv_write_rows`（或 F32 变体） | 原生支持 `layer` / `position` / `layer_count` / `capacity`，即多���层 KV cache |
+| K/V 写入缓存 | `record_kv_write_rows`（或 F32 变体） | 原生支持 `layer` / `position` / `layer_count` / `capacity`，即多层 KV cache |
 | 残差门 `x + gate·out` | `record_adaln_modulate_rows` + `record_add_rows` | adaLN 调制是 `v·(1+scale)`，取 `scale = gate-1` 得到 `out·gate`，再 `add(x, out)` |
 | MLP `silu(gate)·up` | `record_silu_mul_rows_into` | |
 | 最终 LayerNorm | `arktts.spv` `op=7`，`w=1, v=0` | |
@@ -63,8 +63,8 @@ PCIe 流量，合计约 45 GB，这就是 GPU 空闲的原因。
       proj matmul       : attn → proj
       residual gate     : proj·gate; h += proj
       modulated LN      : h → h2            (arktts op-7, w=1+scale2, v=shift2)
-      mlp gate/up       : h2 → gate_up
-      silu·up           : gate_up → gated
+      mlp gate/up       : h2 → gate, up
+      silu·up           : gate, up → gated
       mlp down          : gated → down
       residual gate     : down·gate2; h += down
   final LN             : h → normed
@@ -99,17 +99,22 @@ PCIe 流量，合计约 45 GB，这就是 GPU 空闲的原因。
 上下文更长时 KV cache 是线性增长项：1024 token 约 1.0 GB，4096 token 约 4.0 GB。
 超过 4096 需要改成分页或回退到 host cache。
 
+设备图与逐算子路径的**权重布局不同**：设备图自己持有 block 投影和 output head
+（约 3.3 GB）。逐算子路径另外需要一份归一化 embedding 表（1.09 GB）来做设备端的
+`expected_state`；设备图用 host 侧的按行累加代替（实测 0.16 s/步，比设备端稠密 GEMM
+的 0.73 s 更快，而且逐位相同），所以设备图还省下这 1.09 GB。
+
 ## 当前进度
 
 | 阶段 | 状态 | 说明 |
 |---|---|---|
 | 1. arena 布局与预算 | 已实现 / 已验证 | `src/vulkan/flung.rs` 的 `plan()` / `fits()`，4 个单测 |
-| 2. 单层录制 | 已实现 / **设备对照通过** | `FlungDeviceGraph::record_layer` 把一整层录进一条 command buffer，并为带 KV 前缀的 attention 新增了 `Qwen3Ops::record_diy_attention_full_layered`。设备 oracle（`one_layer_matches_the_host_reference`）逐阶段对照 host 参考：调制 LayerNorm 差 9.5e-7、QKV 投影 8.6e-6、QK RMSNorm + 相邻对 RoPE 4.5e-4（Q/K 过 F16 是主因）、缓存 attention 4.3e-6，残差流在容差内 |
-| 3. 34 层 + output head | 未开始 | |
-| 4. 接进采样器 | 未开始 | |
-| 5. prefill 与 GPU 采样 | 未开始 | |
+| 2. 单层录制 | 已实现 / **设备对照通过** | `FlungDeviceGraph::record_layer` 把一整层录进一条 command buffer，并为带 KV 前缀的 attention 新增了 `Qwen3Ops::record_diy_attention_full_layered`。设备 oracle（`a_block_matches_the_host_reference`）逐阶段对照 host 参考：调制 LayerNorm 差 9.5e-7、QKV 投影 8.6e-6、QK RMSNorm + 相邻对 RoPE 4.5e-4（Q/K 过 F16 是主因）、缓存 attention 4.3e-6，残差流在容差内 |
+| 3. 34 层 + output head | **已实现 / 已上线** | `FlungDeviceGraph::record_block` 把 34 层、最终 LayerNorm 和 output head 录进一条 command buffer；`modulation` 区域常驻 arena，每步只重写向量 |
+| 4. 接进采样器 | **已实现 / 已上线** | `FlungModel::forward_decode_device` 是 `forward_decode` 的设备分支；采样器按一次生成决定整条路径，设备图自带 KV cache |
+| 5. prefill 与 GPU 采样 | 部分 | prefill 与采样步都走设备图（K/V 写入 `past` 槽位）；top-p 与 argmax 仍在 host |
 
-第 2 阶段的设备对照已经通过。对照过程中定位并修掉了三个真实缺陷：
+第 2 阶段的设备对照已经通过。对照过程中定位并修掉了四个真实缺陷：
 
 1. **KV 写入的 delta 缓冲**：delta_k/delta_v 被我指向了共用的 q8 scratch，
    F32 KV 写因此越界破坏了后面的 region。delta 现在有自己的区域。
@@ -117,29 +122,96 @@ PCIe 流量，合计约 45 GB，这就是 GPU 空闲的原因。
    adaLN shader 算的是 `value·(1+scale)`，上传的 scale 要换成 `1+scale` 和 `gate-1`。
 3. **MLP 布局**：SiLU·mul 的 shader 从两块独立区域读 gate 和 up，而投影输出是
    交错的 `[gate|up]`。MLP 权重现在按行切成两半、各自投影。
+4. **残差流的起点**：第一层的调制 LayerNorm 读的是 `h`（残差流），不是块输入
+   `x`；两层串起来才会发现，因为单层时两者相同。
 
-运行时路径仍然没有变化：实测的 213.77 s 仍然来自逐算子 submit/wait 的路径，
-因为这一层还没有接进采样器。
+还有一处性能缺陷是实测出来的，不是对照出来的：**每层把 128 行拆成 4 个 32 行的
+dispatch** 会让设备吃不饱（一次 submit 1.35 s），去掉拆分后一次 submit 0.79 s，
+快 42%。Q4 tiled kernel 自己按 32 token 分 tile，不需要调用方再拆。
+
+## 实测（2026-12-10，i7-13700K / RTX 3060 Ti 8 GB，Q4_0 GGUF，128 token 块）
+
+同一台机器、同一份权重、同一 prompt（`"Hello! Reply briefly."`，13 个 token）和同一 seed
+（1973），`--steps 64 --stable-stop 0 --max-tokens 128 --compute vulkan`：
+
+| 路径 | 64 step 总耗时 | reply IDs |
+|---|---|---|
+| 逐算子（`RMI_FLUNG_DEVICE_GRAPH=0`） | 258.6 s | `[9707, 0, 2585, 646, 358, 7789, 498, 3351, 30]` |
+| 设备图（默认） | **78.6 s** | `[9707, 0, 2585, 646, 358, 7789, 498, 3351, 30]` |
+
+**两条路径的 token 完全一致**，而且与官方 BF16 CPU 参考（`Hello! How can I assist you
+today?`）一致。64 步端到端 **3.29×**；单步 forward 从 2.59 s 降到 0.92 s。设备图
+内部的时间分布（`RMI_FLUNG_PROFILE=1`）：
+
+```text
+[flung-profile] modulation=0.072s
+[flung-profile] device upload=0.003s record=0.001s submit=0.770s read=0.024s
+[flung-profile] step=63 forward=0.916s
+[flung-profile] top_p probabilities rows=128 elapsed=0.150s
+[flung-profile] step=63 expected_state=0.160s
+```
+
+即：录制一条 command buffer 只要 1 ms，0.77 s 全部是设备上的算子时间，剩下 0.3 s 是
+host 侧的 top-p 和 embedding 期望。
+
+### 一处必须记下来的坑：prompt 变了，答案就变
+
+FLUNG 的回复是**整块 128 token 的 argmax**，而块的前缀被 prompt 占着。13 个 token 的
+prompt（`"Hello! Reply briefly."`）和 10 个 token 的 prompt（`"Hello!"`）落在块里的
+位置不同，后继 token 就不同：前者给 `7789`（"assist"），后者给 `1492`（"help"）。
+CPU BF16 路径上同一个 prompt 换 `--stable-stop 4`（6 步收敛）也会从 `7789` 变成
+`1492`。**对比两条路径时必须用同一个 prompt**，否则会误判成数值差异。
+
+### 数值契约的差异（已量化，但不改变 token）
+
+设备图和逐算子路径的数值契约确实不同：
+
+| 位置 | 逐算子路径 | 设备图 |
+|---|---|---|
+| 激活精度 | 每层 6–7 处 BF16 round | 全程 F32，arena 里不舍入 |
+| Q/K 送入 attention 前 | BF16 | F16（tiled scores kernel 的 staging） |
+| KV cache | BF16 | F32 |
+| 最终 LayerNorm | F64 归约 | F32 归约（arktts op-7） |
+| `expected_state` | 设备端 1.09 GB 稠密 GEMM（0.73 s/步） | host 侧按行累加（0.16 s/步） |
+
+这些差异在 64 步上没有改变任何 token（上面的 A/B 是同一 prompt 的直接对照）。
+`expected_state` 的两种实现用 `RMI_FLUNG_EXPECTED_CHECK=1` 直接对比过：逐元素**逐位
+相同**（worst 0.0），因为最后的 BF16 rounding 把求和顺序的差异盖掉了。所以设备图用
+更快、也不占显存的 host 实现。
+
+要复现逐算子路径的行为：`RMI_FLUNG_DEVICE_GRAPH=0`。
+
+## 环境变量
+
+| 变量 | 作用 |
+|---|---|
+| `RMI_FLUNG_DEVICE_GRAPH=0` | 关闭设备图，走逐算子路径（用于 A/B 和数值对照） |
+| `RMI_FLUNG_DEVICE_CONTEXT=N` | 指定设备图 KV cache 的 token 数（默认按显存挑最大可行值） |
+| `RMI_FLUNG_EXPECTED_CPU=1` | `expected_state` 走 host 侧累加，不上传 1.09 GB 的 embedding 表 |
+| `RMI_FLUNG_EXPECTED_CHECK=1` | 每步对比设备端与 host 端的 `expected_state`（当前逐位相同） |
+| `RMI_FLUNG_PROFILE=1` | 打印每步的 forward / top-p / expected_state / 设备内部计时 |
 
 ## 分阶段实施
 
 1. **arena 布局与预算**（已落地，`src/vulkan/flung.rs`）：每个 region 的偏移和大小
    由 `plan()` 算出，`fits()` 在 8 GB 上做静态预算检查；纯 host 代码，4 个单测覆盖
    对齐、Q4 配置放得下、长上下文放不下、行数超过 cache 三种情况。
-2. **单层设备前向**：只实现一层（调制 LN → qkv → qk norm/rope → attention →
-   proj → 残差 → MLP → 残差），与 CPU 的单层输出对齐，作为数值 oracle。
-3. **整块 34 层 + output head**：把单层循环 34 次，录进一条 command buffer，
-   与 CPU 路径的 logits 对齐（max_abs / token 级）。
-4. **接进采样器**：每个 denoise step 提交一次；host 只在最后读 logits，
-   之后可以把 top-p/argmax 也搬到设备上（另开一个 shader 任务）。
-5. **prefill 与 KV cache**：prompt 的分块 prefill 也在设备上追加 K/V；
-   采样步只写“当前块”，不污染缓存。
+2. **单层设备前向**（已落地）：一层（调制 LN → qkv → qk norm/rope → attention →
+   proj → 残差 → MLP → 残差）与 CPU 的单层输出对齐，作为数值 oracle。
+3. **整块 34 层 + output head**（已落地）：把单层循环 34 次，录进一条 command buffer。
+4. **接进采样器**（已落地）：每个 denoise step 提交一次；host 只在最后读 logits。
+5. **prefill 与 KV cache**（已落地）：prompt 的分块 prefill 也在设备上追加 K/V；
+   采样步只写“当前块”的槽位，随后被 clean 块覆盖。
+6. **top-p / argmax 上设备**（未做）：仍是 host 侧的 radix sort，占单步 0.26 s。
 
 ## 已知风险
 
-- 8 GB 卡上 Q4 权重 + embedding 表已经占 6 GB，长上下文的 KV cache 会顶到上限。
-- `arktts.spv` 的 LayerNorm 与 CPU 的 F64 归约有差异，需要用 token 级验收。
-- 每步的 modulation 向量目前要作为绑定缓冲重建（约 1.5 MB/步），后续可以改成
-  设备内投影 + 设备内拷贝。
+- 8 GB 卡上设备图的权重就占 3.3 GB，KV cache 是唯一的线性增长项；上下文超过
+  1024 token 时要重新算预算。
+- 设备图和逐算子路径的数值契约不同（见上）。当前 64 步的 token 一致，但换一个
+  prompt 或换一个 `--steps` 就未必——FLUNG 的回复对噪声水平很敏感，对比时必须固定
+  prompt 和步数。
+- 每步的 modulation 向量目前在 host 上算完再上传（约 0.07 s/步）。它按噪声水平
+  变化，无法预计算；后续可以把它变成设备内投影。
 - 这条路径只服务 Q4_0；BF16 的 18 GB 权重放不进 8 GB 卡，只能走 layer streaming，
   是另一个更大的工程。

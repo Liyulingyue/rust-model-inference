@@ -18,6 +18,38 @@ use crate::vulkan::{VulkanContext, VulkanError};
 
 const ALIGNMENT: usize = 16;
 
+/// The modulation vectors one layer needs per denoising step.
+pub(crate) const MODULATION_VECTORS: usize = 6;
+
+/// The slots of one layer's modulation block.
+///
+/// The order matches the modulation projection's output: the first norm's
+/// shift and scale, the second norm's shift and scale, and the two residual
+/// gates. The graph stores the weight of a norm as `1 + scale` and the gate
+/// as `gate - 1`, because the shaders compute `value * (1 + scale)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ModulationSlot {
+    Norm1Weight,
+    Norm1Shift,
+    Norm2Weight,
+    Norm2Shift,
+    Gate1,
+    Gate2,
+}
+
+impl ModulationSlot {
+    fn index(self) -> usize {
+        match self {
+            ModulationSlot::Norm1Weight => 0,
+            ModulationSlot::Norm1Shift => 1,
+            ModulationSlot::Norm2Weight => 2,
+            ModulationSlot::Norm2Shift => 3,
+            ModulationSlot::Gate1 => 4,
+            ModulationSlot::Gate2 => 5,
+        }
+    }
+}
+
 /// The shape of one FLUNG block on the device.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FlungGraphConfig {
@@ -103,6 +135,16 @@ pub(crate) struct FlungArenaLayout {
     /// need their own regions.
     pub(crate) delta_k: ArenaRegion,
     pub(crate) delta_v: ArenaRegion,
+    /// The per-step modulation vectors of every layer.
+    ///
+    /// One layer needs six vectors of `d_model` values: the modulated
+    /// LayerNorm weights and shifts of the two norms and the two residual
+    /// gates. They change every denoising step, so they live in the arena and
+    /// the host rewrites them in place; the descriptor sets that point at them
+    /// are bound once.
+    pub(crate) modulation: ArenaRegion,
+    /// The normalised residual stream the output head reads.
+    pub(crate) normed: ArenaRegion,
     pub(crate) q8: ArenaRegion,
     pub(crate) q8_scales: ArenaRegion,
     pub(crate) q4_1_sums: ArenaRegion,
@@ -185,6 +227,11 @@ pub(crate) fn plan(config: FlungGraphConfig) -> Result<(FlungArenaLayout, FlungB
     let cache_v = builder.region(config.depth * config.context * d)?;
     let delta_k = builder.region(config.depth * rows * d)?;
     let delta_v = builder.region(config.depth * rows * d)?;
+    // Six vectors per layer: the two modulated LayerNorm weights and shifts
+    // and the two residual gates.
+    let modulation = builder.region(config.depth * MODULATION_VECTORS * d)?;
+    // The normalised residual stream the output head reads.
+    let normed = builder.region(rows * d)?;
     // Matmul scratch: the Q8 activation buffer, its scales, and the K-quant
     // variants the shared recorder still asks for.
     let width = config.max_projection_width();
@@ -219,6 +266,8 @@ pub(crate) fn plan(config: FlungGraphConfig) -> Result<(FlungArenaLayout, FlungB
             cache_v,
             delta_k,
             delta_v,
+            modulation,
+            normed,
             q8,
             q8_scales,
             q4_1_sums,
@@ -285,6 +334,16 @@ pub(crate) struct FlungStepBindings {
     pub(crate) gate2: OperatorBindings,
 }
 
+/// The weights one whole FLUNG block needs, already resident on the device.
+pub(crate) struct FlungBlockWeights {
+    /// One entry per layer.
+    pub(crate) layers: Vec<FlungLayerBindings>,
+    /// The output head, from the normalised residual stream to the vocabulary.
+    pub(crate) head: OperatorBindings,
+    /// Whether the head was uploaded in the transposed float layout.
+    pub(crate) head_transposed: bool,
+}
+
 /// The FLUNG device graph: one arena, one command buffer per denoise step.
 pub(crate) struct FlungDeviceGraph {
     ops: Qwen3Ops<'static>,
@@ -323,6 +382,88 @@ impl FlungDeviceGraph {
 
     pub(crate) fn config(&self) -> &FlungGraphConfig {
         &self.config
+    }
+
+    /// The device this graph runs on.
+    pub(crate) fn context(&self) -> &'static VulkanContext {
+        self.ops.device()
+    }
+
+    /// The arena region that holds one layer's modulation vectors.
+    pub(crate) fn modulation_region(&self, layer: usize, slot: ModulationSlot) -> ArenaRegion {
+        let d = self.config.d_model;
+        let index = layer * MODULATION_VECTORS + slot.index();
+        ArenaRegion {
+            offset: self.layout.modulation.offset + index * d * 4,
+            size: d * 4,
+        }
+    }
+
+    /// The whole modulation block of one layer, in slot order.
+    ///
+    /// The host writes the six vectors back to back, so one upload per layer
+    /// replaces six.
+    pub(crate) fn modulation_block(&self, layer: usize) -> ArenaRegion {
+        let d = self.config.d_model;
+        ArenaRegion {
+            offset: self.layout.modulation.offset + layer * MODULATION_VECTORS * d * 4,
+            size: MODULATION_VECTORS * d * 4,
+        }
+    }
+
+    /// Bind one layer's modulation vectors.
+    ///
+    /// The bindings point at the arena, so they stay valid for the whole
+    /// session: the host rewrites the vectors in place for every denoising
+    /// step instead of allocating a new descriptor set per step.
+    pub(crate) fn bind_step(&mut self, layer: usize) -> Result<FlungStepBindings, VulkanError> {
+        let weight1 = self.modulation_region(layer, ModulationSlot::Norm1Weight);
+        let shift1 = self.modulation_region(layer, ModulationSlot::Norm1Shift);
+        let weight2 = self.modulation_region(layer, ModulationSlot::Norm2Weight);
+        let shift2 = self.modulation_region(layer, ModulationSlot::Norm2Shift);
+        let gate1 = self.modulation_region(layer, ModulationSlot::Gate1);
+        let gate2 = self.modulation_region(layer, ModulationSlot::Gate2);
+        Ok(FlungStepBindings {
+            norm1: self.ops.bind_arena_regions(&[weight1, shift1])?,
+            norm2: self.ops.bind_arena_regions(&[weight2, shift2])?,
+            gate1: self.ops.bind_arena_regions(&[gate1])?,
+            gate2: self.ops.bind_arena_regions(&[gate2])?,
+        })
+    }
+
+    /// Write one layer's modulation vectors into the arena.
+    ///
+    /// `values` holds the six vectors in slot order: the two norm weights
+    /// (`1 + scale`), the two norm shifts and the two residual gates
+    /// (`gate - 1`).
+    pub(crate) fn write_modulation(
+        &self,
+        layer: usize,
+        values: &[f32],
+    ) -> Result<(), VulkanError> {
+        let expected = MODULATION_VECTORS * self.config.d_model;
+        if values.len() != expected {
+            return Err(VulkanError::UnsupportedShape(format!(
+                "FLUNG modulation block has {} values; expected {expected}",
+                values.len()
+            )));
+        }
+        self.ops.write_f32(self.modulation_block(layer), values)
+    }
+
+    /// Write every layer's modulation vectors in one upload.
+    ///
+    /// The blocks of the layers are neighbours in the arena, so the whole
+    /// step's modulation is one copy instead of one per layer.
+    pub(crate) fn write_modulation_step(&self, values: &[f32]) -> Result<(), VulkanError> {
+        let expected = self.config.depth * MODULATION_VECTORS * self.config.d_model;
+        if values.len() != expected {
+            return Err(VulkanError::UnsupportedShape(format!(
+                "FLUNG modulation step has {} values; expected {expected}",
+                values.len()
+            )));
+        }
+        self.ops.write_f32(self.layout.modulation, values)
     }
 
     /// Upload a Q4_0 weight and bind it for the prepared-mode matmul.
@@ -433,20 +574,25 @@ impl FlungDeviceGraph {
     /// The layer never leaves the device: the modulated LayerNorm, the four
     /// projections, the QK norm and RoPE, the cached attention and the MLP all
     /// read and write arena regions.
+    ///
+    /// `rows` is the number of rows the block really has; the arena is sized
+    /// for a full block, so the tail of a short block is skipped.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_layer(
         &self,
         commands: &TokenCommands<'_>,
         layer: usize,
         past: usize,
+        rows: usize,
         weights: &FlungLayerBindings,
         step: &FlungStepBindings,
     ) -> Result<(), VulkanError> {
         let d = self.config.d_model;
-        let rows = self.config.rows;
         let hidden = self.config.mlp_hidden;
-        // Modulated LayerNorm: x -> h1.
-        self.record_layernorm(commands, step.norm1, self.layout.x, self.layout.h1, rows, d)?;
+        // The modulated LayerNorm reads the residual stream, not the block's
+        // input: every layer normalises what the layers before it left
+        // behind.
+        self.record_layernorm(commands, step.norm1, self.layout.h, self.layout.h1, rows, d)?;
         // The fused QKV projection.
         self.record_matmul(
             commands,
@@ -560,6 +706,69 @@ impl FlungDeviceGraph {
         Ok(())
     }
 
+    /// Record a whole block into the caller's command buffer.
+    ///
+    /// The 34 layers, the final LayerNorm and the output head run back to
+    /// back on the device: the residual stream, the QKV rows, the attention
+    /// output and the logits never leave the arena, so one submit covers the
+    /// whole denoising step.
+    ///
+    /// `past` is the number of tokens already in the KV cache. The block's own
+    /// K/V are written at `past`, so a denoising block overwrites the slot its
+    /// predecessor used and the clean block that follows overwrites it again.
+    pub(crate) fn record_block(
+        &self,
+        commands: &TokenCommands<'_>,
+        past: usize,
+        rows: usize,
+        weights: &FlungBlockWeights,
+        steps: &[FlungStepBindings],
+        head_norm: OperatorBindings,
+        need_logits: bool,
+    ) -> Result<(), VulkanError> {
+        let d = self.config.d_model;
+        if weights.layers.len() != self.config.depth {
+            return Err(VulkanError::UnsupportedShape(format!(
+                "FLUNG block has {} layers; expected {}",
+                weights.layers.len(),
+                self.config.depth
+            )));
+        }
+        if steps.len() != self.config.depth {
+            return Err(VulkanError::UnsupportedShape(format!(
+                "FLUNG block has {} modulation steps; expected {}",
+                steps.len(),
+                self.config.depth
+            )));
+        }
+        if rows == 0 || rows > self.config.rows {
+            return Err(VulkanError::UnsupportedShape(format!(
+                "FLUNG block has {rows} rows; the arena holds {}",
+                self.config.rows
+            )));
+        }
+        for (layer, (weights, step)) in weights.layers.iter().zip(steps).enumerate() {
+            self.record_layer(commands, layer, past, rows, weights, step)?;
+        }
+        if !need_logits {
+            return Ok(());
+        }
+        // The final LayerNorm has no modulation, so its weight is one and its
+        // shift is zero.
+        self.record_layernorm(commands, head_norm, self.layout.h, self.layout.normed, rows, d)?;
+        self.record_matmul(
+            commands,
+            weights.head,
+            self.layout.normed,
+            self.layout.logits,
+            d,
+            self.config.vocab,
+            rows,
+            weights.head_transposed,
+        )?;
+        Ok(())
+    }
+
     fn record_layernorm(
         &self,
         commands: &TokenCommands<'_>,
@@ -570,11 +779,13 @@ impl FlungDeviceGraph {
         width: usize,
     ) -> Result<(), VulkanError> {
         // ArkTTS's LayerNorm op: source, target, row count and row width.
+        // The shader reads the source at `a` and writes the target at `b`;
+        // ArkTTS passes the target twice, so the third slot follows suit.
         let push = [
             7u32,
             (source.offset / 4) as u32,
             (target.offset / 4) as u32,
-            0,
+            (target.offset / 4) as u32,
             rows as u32,
             width as u32,
             0,
@@ -607,18 +818,19 @@ impl FlungDeviceGraph {
         rows: usize,
         transposed: bool,
     ) -> Result<(), VulkanError> {
-        // The Q4 kernels stage the activations in 32-row tiles.
-        for start in (0..rows).step_by(32) {
-            let count = (rows - start).min(32);
-            let source = ArenaRegion {
-                offset: input.offset + start * n_in * 4,
-                size: count * n_in * 4,
-            };
-            let target = ArenaRegion {
-                offset: output.offset + start * n_out * 4,
-                size: count * n_out * 4,
-            };
-            if transposed {
+        if transposed {
+            // The float kernel walks the weight row by row, so it takes a
+            // tile of rows at a time.
+            for start in (0..rows).step_by(32) {
+                let count = (rows - start).min(32);
+                let source = ArenaRegion {
+                    offset: input.offset + start * n_in * 4,
+                    size: count * n_in * 4,
+                };
+                let target = ArenaRegion {
+                    offset: output.offset + start * n_out * 4,
+                    size: count * n_out * 4,
+                };
                 self.ops.record_transposed_float_matmul_rows(
                     commands,
                     bindings,
@@ -628,24 +840,34 @@ impl FlungDeviceGraph {
                     count,
                     n_in,
                 )?;
-            } else {
-                self.ops.record_weight_matmul_rows(
-                    commands,
-                    bindings,
-                    source,
-                    self.layout.q8,
-                    self.layout.q8_scales,
-                    self.layout.q4_1_sums,
-                    self.layout.q8k,
-                    self.layout.q8k_scales,
-                    &[(target, n_out, n_out * 4)],
-                    n_in,
-                    count,
-                    n_in,
-                )?;
             }
+            return Ok(());
         }
-        Ok(())
+        // The Q4 kernel tiles the tokens itself: 32 tokens per workgroup and
+        // one dispatch per tile. Splitting the block here would turn one
+        // dispatch into four small ones and leave the device underfilled.
+        let source = ArenaRegion {
+            offset: input.offset,
+            size: rows * n_in * 4,
+        };
+        let target = ArenaRegion {
+            offset: output.offset,
+            size: rows * n_out * 4,
+        };
+        self.ops.record_weight_matmul_rows(
+            commands,
+            bindings,
+            source,
+            self.layout.q8,
+            self.layout.q8_scales,
+            self.layout.q4_1_sums,
+            self.layout.q8k,
+            self.layout.q8k_scales,
+            &[(target, n_out, n_out * 4)],
+            n_in,
+            rows,
+            n_in,
+        )
     }
 }
 
@@ -667,15 +889,47 @@ mod tests {
         }
     }
 
-    /// The device layer against the host reference.
+    /// The weights of one layer in the oracle fixture.
+    struct LayerFixture {
+        qkv: Vec<f32>,
+        proj: Vec<f32>,
+        mlp0: Vec<f32>,
+        mlp1: Vec<f32>,
+        q_norm: Vec<f32>,
+        k_norm: Vec<f32>,
+        norm1_scale: Vec<f32>,
+        norm1_shift: Vec<f32>,
+        norm2_scale: Vec<f32>,
+        norm2_shift: Vec<f32>,
+        gate1: Vec<f32>,
+        gate2: Vec<f32>,
+    }
+
+    /// The six modulation vectors of one layer, in the graph's slot order.
+    fn modulation_block(layer: &LayerFixture, d: usize) -> Vec<f32> {
+        let mut block = vec![0.0f32; 6 * d];
+        for index in 0..d {
+            block[index] = 1.0 + layer.norm1_scale[index];
+            block[d + index] = layer.norm1_shift[index];
+            block[2 * d + index] = 1.0 + layer.norm2_scale[index];
+            block[3 * d + index] = layer.norm2_shift[index];
+            block[4 * d + index] = layer.gate1[index] - 1.0;
+            block[5 * d + index] = layer.gate2[index] - 1.0;
+        }
+        block
+    }
+
+    /// The device block against the host reference.
     ///
-    /// The four stages match the host on the device: the modulated LayerNorm,
-    /// the QKV projection, the QK RMSNorm with the adjacent-pair RoPE (the F16
-    /// staging of Q and K dominates its 4e-4) and the cached attention. The
-    /// residual stream agrees inside the tolerance below.
+    /// Two layers run back to back in one command buffer, so the residual
+    /// stream of the second layer is what the first one left behind. The
+    /// stages of the last layer match the host on the device: the modulated
+    /// LayerNorm, the QKV projection, the QK RMSNorm with the adjacent-pair
+    /// RoPE (the F16 staging of Q and K dominates its 4e-4) and the cached
+    /// attention.
     #[test]
     #[ignore = "requires a Vulkan device"]
-    fn one_layer_matches_the_host_reference() {
+    fn a_block_matches_the_host_reference() {
         use crate::compute::ComputePolicy;
         use crate::ops::{f16_to_f32, f32_to_f16, rms_norm, silu_mul_approx_inplace};
 
@@ -687,7 +941,7 @@ mod tests {
         // fixture uses that width instead of a toy one.
         let config = FlungGraphConfig {
             d_model: 256,
-            depth: 1,
+            depth: 2,
             n_heads: 2,
             head_dim: 128,
             mlp_hidden: 512,
@@ -709,153 +963,179 @@ mod tests {
             state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             ((state >> 8) as f32 / 16_777_216.0) - 0.5
         };
-        let qkv_w: Vec<f32> = (0..3 * d * d).map(|_| next()).collect();
-        let proj_w: Vec<f32> = (0..d * d).map(|_| next()).collect();
-        let mlp0_w: Vec<f32> = (0..2 * hidden * d).map(|_| next()).collect();
-        let mlp1_w: Vec<f32> = (0..d * hidden).map(|_| next()).collect();
-        let q_norm: Vec<f32> = (0..head_dim).map(|_| next()).collect();
-        let k_norm: Vec<f32> = (0..head_dim).map(|_| next()).collect();
-        let norm1_scale: Vec<f32> = (0..d).map(|_| next()).collect();
-        let norm1_shift: Vec<f32> = (0..d).map(|_| next()).collect();
-        let norm2_scale: Vec<f32> = (0..d).map(|_| next()).collect();
-        let norm2_shift: Vec<f32> = (0..d).map(|_| next()).collect();
-        let gate1: Vec<f32> = (0..d).map(|_| next()).collect();
-        let gate2: Vec<f32> = (0..d).map(|_| next()).collect();
+        let mut layers = Vec::new();
+        for _ in 0..config.depth {
+            layers.push(LayerFixture {
+                qkv: (0..3 * d * d).map(|_| next()).collect(),
+                proj: (0..d * d).map(|_| next()).collect(),
+                mlp0: (0..2 * hidden * d).map(|_| next()).collect(),
+                mlp1: (0..d * hidden).map(|_| next()).collect(),
+                q_norm: (0..head_dim).map(|_| next()).collect(),
+                k_norm: (0..head_dim).map(|_| next()).collect(),
+                norm1_scale: (0..d).map(|_| next()).collect(),
+                norm1_shift: (0..d).map(|_| next()).collect(),
+                norm2_scale: (0..d).map(|_| next()).collect(),
+                norm2_shift: (0..d).map(|_| next()).collect(),
+                gate1: (0..d).map(|_| next()).collect(),
+                gate2: (0..d).map(|_| next()).collect(),
+            });
+        }
         let input: Vec<f32> = (0..rows * d).map(|_| next()).collect();
         let positions: Vec<usize> = (0..rows).collect();
 
         let mut graph = FlungDeviceGraph::new(context, config).expect("FLUNG device graph");
-        let weights = FlungLayerBindings {
-            qkv: graph.upload_f32_weight(&qkv_w, d).expect("qkv weight"),
-            proj: graph.upload_f32_weight(&proj_w, d).expect("proj weight"),
-            mlp_gate_up: graph
-                .upload_f32_weight(&mlp0_w[..hidden * d], d)
-                .expect("mlp gate weight"),
-            mlp_up: graph
-                .upload_f32_weight(&mlp0_w[hidden * d..], d)
-                .expect("mlp up weight"),
-            mlp_down: graph
-                .upload_f32_weight(&mlp1_w, hidden)
-                .expect("mlp down weight"),
-            qk_norm: graph.upload_qk_norm(&q_norm, &k_norm).expect("qk norm"),
-            transposed: true,
-        };
-        let step = FlungStepBindings {
-            norm1: graph
-                .upload_modulated_norm(&norm1_scale, &norm1_shift)
-                .expect("norm1"),
-            norm2: graph
-                .upload_modulated_norm(&norm2_scale, &norm2_shift)
-                .expect("norm2"),
-            gate1: graph.upload_gate(&gate1).expect("gate1"),
-            gate2: graph.upload_gate(&gate2).expect("gate2"),
-        };
+        let mut weights = Vec::new();
+        let mut steps = Vec::new();
+        for layer in &layers {
+            weights.push(FlungLayerBindings {
+                qkv: graph.upload_f32_weight(&layer.qkv, d).expect("qkv weight"),
+                proj: graph.upload_f32_weight(&layer.proj, d).expect("proj weight"),
+                mlp_gate_up: graph
+                    .upload_f32_weight(&layer.mlp0[..hidden * d], d)
+                    .expect("mlp gate weight"),
+                mlp_up: graph
+                    .upload_f32_weight(&layer.mlp0[hidden * d..], d)
+                    .expect("mlp up weight"),
+                mlp_down: graph
+                    .upload_f32_weight(&layer.mlp1, hidden)
+                    .expect("mlp down weight"),
+                qk_norm: graph
+                    .upload_qk_norm(&layer.q_norm, &layer.k_norm)
+                    .expect("qk norm"),
+                transposed: true,
+            });
+            steps.push(graph.bind_step(weights.len() - 1).expect("bind step"));
+        }
+        for (index, layer) in layers.iter().enumerate() {
+            graph
+                .write_modulation(index, &modulation_block(layer, d))
+                .expect("write modulation");
+        }
         graph.write_input(&input).expect("write input");
         graph
             .write_rope(&positions, head_dim, theta)
             .expect("write rope");
-        let commands = TokenCommands::begin(context).expect("command buffer");
-        graph
-            .record_layer(&commands, 0, 0, &weights, &step)
-            .expect("record layer");
-        commands.submit_and_wait().expect("submit");
-        let mut device = vec![0.0f32; rows * d];
-        graph.read_output(&mut device).expect("read output");
+        // The layers run one after the other, and every layer is checked
+        // against the host before the next one starts: the first divergence
+        // then names the layer and the stage.
+        let mut host = input.clone();
+        for (index, layer) in layers.iter().enumerate() {
+            let commands = TokenCommands::begin(context).expect("command buffer");
+            graph
+                .record_layer(&commands, index, 0, rows, &weights[index], &steps[index])
+                .expect("record layer");
+            commands.submit_and_wait().expect("submit");
+            let mut device = vec![0.0f32; rows * d];
+            graph.read_output(&mut device).expect("read output");
 
-        let (host, host_h1, host_qkv, host_q, host_k, host_attn) = host_layer(
-            &config,
-            &input,
-            &qkv_w,
-            &proj_w,
-            &mlp0_w,
-            &mlp1_w,
-            &q_norm,
-            &k_norm,
-            &norm1_scale,
-            &norm1_shift,
-            &norm2_scale,
-            &norm2_shift,
-            &gate1,
-            &gate2,
-            &positions,
-            theta,
-        );
-        // Stage-by-stage: the first divergence names the broken stage.
-        let mut device_x = vec![0.0f32; rows * d];
-        graph
-            .read_region(graph.layout().x, &mut device_x)
-            .expect("read x");
-        let x_worst = device_x
-            .iter()
-            .zip(&input)
-            .map(|(left, right)| (left - right).abs())
-            .fold(0.0f32, f32::max);
-        let mut device_h1 = vec![0.0f32; rows * d];
-        graph
-            .read_region(graph.layout().h1, &mut device_h1)
-            .expect("read h1");
-        let h1_worst = device_h1
-            .iter()
-            .zip(&host_h1)
-            .map(|(left, right)| (left - right).abs())
-            .fold(0.0f32, f32::max);
-        let mut device_qkv = vec![0.0f32; rows * 3 * d];
-        graph
-            .read_region(graph.layout().qkv, &mut device_qkv)
-            .expect("read qkv");
-        let qkv_worst = device_qkv
-            .iter()
-            .zip(&host_qkv)
-            .map(|(left, right)| (left - right).abs())
-            .fold(0.0f32, f32::max);
-        // The device rotates Q and K in place, so only V is directly comparable.
-        let mut value_worst = 0.0f32;
-        for row in 0..rows {
-            for index in 0..d {
-                value_worst = value_worst.max(
-                    (device_qkv[row * 3 * d + 2 * d + index]
-                        - host_qkv[row * 3 * d + 2 * d + index])
-                        .abs(),
-                );
+            let (host_next, host_h1, host_qkv, host_q, host_k, host_attn) = host_layer(
+                &config,
+                &host,
+                &layer.qkv,
+                &layer.proj,
+                &layer.mlp0,
+                &layer.mlp1,
+                &layer.q_norm,
+                &layer.k_norm,
+                &layer.norm1_scale,
+                &layer.norm1_shift,
+                &layer.norm2_scale,
+                &layer.norm2_shift,
+                &layer.gate1,
+                &layer.gate2,
+                &positions,
+                theta,
+            );
+            // Stage-by-stage: the first divergence names the broken stage.
+            let mut device_h1 = vec![0.0f32; rows * d];
+            graph
+                .read_region(graph.layout().h1, &mut device_h1)
+                .expect("read h1");
+            let h1_worst = device_h1
+                .iter()
+                .zip(&host_h1)
+                .map(|(left, right)| (left - right).abs())
+                .fold(0.0f32, f32::max);
+            let mut device_qkv = vec![0.0f32; rows * 3 * d];
+            graph
+                .read_region(graph.layout().qkv, &mut device_qkv)
+                .expect("read qkv");
+            // The device rotates Q and K in place, so only V is directly
+            // comparable with the projection's own output.
+            let mut value_worst = 0.0f32;
+            for row in 0..rows {
+                for column in 0..d {
+                    value_worst = value_worst.max(
+                        (device_qkv[row * 3 * d + 2 * d + column]
+                            - host_qkv[row * 3 * d + 2 * d + column])
+                            .abs(),
+                    );
+                }
             }
-        }
-        // The Q and K halves carry the rope, so compare them with the rotated
-        // reference instead.
-        let mut qk_worst = 0.0f32;
-        for row in 0..rows {
-            for index in 0..d {
-                qk_worst = qk_worst
-                    .max((device_qkv[row * 3 * d + index] - host_q[row * d + index]).abs())
-                    .max((device_qkv[row * 3 * d + d + index] - host_k[row * d + index]).abs());
+            // The Q and K halves carry the rope, so compare them with the
+            // rotated reference instead.
+            let mut qk_worst = 0.0f32;
+            for row in 0..rows {
+                for column in 0..d {
+                    qk_worst = qk_worst
+                        .max((device_qkv[row * 3 * d + column] - host_q[row * d + column]).abs())
+                        .max(
+                            (device_qkv[row * 3 * d + d + column] - host_k[row * d + column]).abs(),
+                        );
+                }
             }
+            let mut device_attn = vec![0.0f32; rows * d];
+            graph
+                .read_region(graph.layout().attn, &mut device_attn)
+                .expect("read attn");
+            let attn_worst = device_attn
+                .iter()
+                .zip(&host_attn)
+                .map(|(left, right)| (left - right).abs())
+                .fold(0.0f32, f32::max);
+            let scale = host_next
+                .iter()
+                .fold(0.0f32, |peak, value| peak.max(value.abs()))
+                .max(1.0);
+            let worst = device
+                .iter()
+                .zip(&host_next)
+                .map(|(left, right)| (left - right).abs())
+                .fold(0.0f32, |worst, value| worst.max(value));
+            // Every stage has to agree on its own, so a broken wiring is named
+            // instead of showing up as one big difference at the end.
+            let peak = |values: &[f32]| {
+                values
+                    .iter()
+                    .fold(0.0f32, |peak, value| peak.max(value.abs()))
+                    .max(1.0)
+            };
+            assert!(
+                h1_worst <= 1e-3 * peak(&host_h1),
+                "layer {index}: the modulated LayerNorm differs: {h1_worst}"
+            );
+            assert!(
+                value_worst <= 1e-3 * peak(&host_qkv),
+                "layer {index}: the QKV projection's value half differs: {value_worst}"
+            );
+            assert!(
+                qk_worst <= 1e-2 * peak(&host_qkv),
+                "layer {index}: the QK norm and rope differ: {qk_worst}"
+            );
+            assert!(
+                attn_worst <= 1e-3 * peak(&host_attn),
+                "layer {index}: the attention differs: {attn_worst}"
+            );
+            assert!(
+                worst <= 2e-2 * scale,
+                "layer {index}: the residual stream differs: {worst} (scale {scale})"
+            );
+            // The device path must not be a constant: a wrong wiring still
+            // produces finite numbers.
+            assert!(device.iter().all(|value| value.is_finite()));
+            assert!(worst > 0.0, "the reference and the device agree exactly");
+            host = host_next;
         }
-        let mut device_attn = vec![0.0f32; rows * d];
-        graph
-            .read_region(graph.layout().attn, &mut device_attn)
-            .expect("read attn");
-        let attn_worst = device_attn
-            .iter()
-            .zip(&host_attn)
-            .map(|(left, right)| (left - right).abs())
-            .fold(0.0f32, f32::max);
-        let scale = host
-            .iter()
-            .fold(0.0f32, |peak, value| peak.max(value.abs()))
-            .max(1.0);
-        let worst = device
-            .iter()
-            .zip(&host)
-            .map(|(left, right)| (left - right).abs())
-            .fold(0.0f32, |worst, value| worst.max(value));
-        assert!(
-            worst <= 2e-2 * scale,
-            "device layer differs from the host reference: worst {worst} (scale {scale})"
-        );
-
-        // The device path must not be a constant: a wrong wiring still
-        // produces finite numbers.
-        assert!(device.iter().all(|value| value.is_finite()));
-        assert!(worst > 0.0, "the reference and the device agree exactly");
     }
 
     /// The host reference for one FLUNG layer.

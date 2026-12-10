@@ -4360,6 +4360,13 @@ pub(crate) struct Qwen3Ops<'a> {
     recorded_dispatches: std::sync::atomic::AtomicUsize,
 }
 
+impl<'a> Qwen3Ops<'a> {
+    /// The device this arena records on.
+    pub(crate) fn device(&self) -> &'a VulkanContext {
+        self.context
+    }
+}
+
 /// Compile the operator pipelines for this device.
 ///
 /// The set belongs to the device: every arena that records dispatches
@@ -4724,6 +4731,31 @@ impl<'a> Qwen3Ops<'a> {
             )));
         }
         allocate_bindings(self.context, self.descriptor_pool, self.arena, buffers, &[])
+    }
+
+    /// Bind slices of the arena itself as the operator's inputs.
+    ///
+    /// A per-step vector that changes every denoising step cannot live in a
+    /// fresh buffer: the descriptor pool would grow by one set per step and
+    /// run out. Keeping the vectors in the arena and binding their regions
+    /// once lets the host rewrite the values in place while the bindings stay
+    /// valid for the whole session.
+    pub(crate) fn bind_arena_regions(
+        &mut self,
+        regions: &[ArenaRegion],
+    ) -> Result<OperatorBindings, VulkanError> {
+        if regions.len() > 3 {
+            return Err(VulkanError::UnsupportedShape(format!(
+                "operator descriptor set accepts at most 3 buffers, got {}",
+                regions.len()
+            )));
+        }
+        let arena = self.arena;
+        let extras: Vec<(GpuBuffer, u64, u64)> = regions
+            .iter()
+            .map(|region| (arena, region.offset as u64, region.size as u64))
+            .collect();
+        allocate_bindings_ranges(self.context, self.descriptor_pool, arena, &extras, &[])
     }
 
     pub(crate) fn bind_weight_buffers(

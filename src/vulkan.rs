@@ -584,6 +584,31 @@ impl VulkanContext {
             .map_err(|error| format!("Q8_K activation path: {error}"))
     }
 
+    /// The largest storage buffer the device accepts, in bytes.
+    ///
+    /// A model that keeps its arena in one buffer cannot ask for more than
+    /// this, whatever the card has free.
+    pub fn max_storage_buffer_range(&self) -> usize {
+        self.limits.max_storage_buffer_range as usize
+    }
+
+    /// The size of the largest memory heap, in bytes.
+    ///
+    /// A model that plans its resident buffers needs to know how much the
+    /// card has; the heaps are what the allocations come out of.
+    pub fn device_heap_bytes(&self) -> u64 {
+        let properties = unsafe {
+            self.instance
+                .get_physical_device_memory_properties(self._physical_device)
+        };
+        properties
+            .memory_heaps
+            .iter()
+            .map(|heap| heap.size)
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Human-readable memory heaps for diagnosing allocation performance.
     pub fn memory_type_report(&self) -> String {
         let properties = unsafe {

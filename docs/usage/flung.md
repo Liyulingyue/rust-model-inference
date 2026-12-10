@@ -96,6 +96,26 @@ Q4_0 strict Vulkan ran 2-step/32 in about 7.1 s, 4-step/32 in 11–18 s and
 64-step/128 in 213.8 s, with the same token IDs as BF16. The first expected-state
 matmul is warmed at load and the host top-p sort uses a BF16 radix sort.
 
+With a Q4_0 GGUF and a Vulkan device the model runs on the **persistent device
+graph**: one denoising step is a single command buffer that holds all 34
+layers, the final LayerNorm and the output head, so the activations never
+leave VRAM. Measured on an RTX 3060 Ti 8 GB (128-token block, `--steps 64
+--stable-stop 0`, prompt `"Hello! Reply briefly."`, seed 1973): **81.2 s** end
+to end against **258.6 s** for the per-operator path
+(`RMI_FLUNG_DEVICE_GRAPH=0`), a 3.29x speedup. Both paths produce the same
+token IDs, `[9707, 0, 2585, 646, 358, 7789, 498, 3351, 30]`, which is also
+what the BF16 CPU reference produces.
+
+The device graph's numerical contract differs from the per-operator path: it
+keeps the activations in F32 instead of rounding them to BF16 at every
+operator boundary, and it caches K/V in F32 instead of BF16. On the 64-step
+run that difference did not change a single token. It is not a licence to
+compare two different prompts though: FLUNG's reply is the argmax of a whole
+128-token block, so a different prompt (or a different `--steps`) lands on a
+different answer. Compare paths with the same prompt and the same step count.
+See [`docs/develop/FLUNG_GPU_GRAPH.md`](../develop/FLUNG_GPU_GRAPH.md) for the
+op mapping, the memory budget and the environment switches.
+
 BF16 strict Vulkan also works and matches CPU, but 18 GB of weights cannot stay
 resident on 8 GB; the per-forward upload path takes about 535 s, so it is only a
 correctness/reference path. The remaining host-side sampler control
@@ -115,8 +135,19 @@ correctness/reference path. The remaining host-side sampler control
 | `--compute cpu` | CPU | The only accepted backend |
 
 `--compute auto` / `vulkan` are accepted for linear projections; strict Vulkan
-requires a Vulkan build and a usable device. Media, projector, JEV, rerank and
-embedding flags are rejected as unsupported.
+requires a Vulkan build and a usable device. With a Q4_0 GGUF and a device,
+Vulkan additionally selects the persistent device graph (all 34 layers in one
+command buffer). Media, projector, JEV, rerank and embedding flags are rejected
+as unsupported.
+
+### Environment switches
+
+| Variable | Effect |
+|---|---|
+| `RMI_FLUNG_DEVICE_GRAPH=0` | Disable the persistent device graph; run the per-operator path (the A/B baseline) |
+| `RMI_FLUNG_DEVICE_CONTEXT=N` | KV cache size of the device graph, in tokens (default: the largest that fits) |
+| `RMI_FLUNG_EXPECTED_CPU=1` | Compute `expected_state` on the host instead of uploading the 1.09 GB normalized embedding table |
+| `RMI_FLUNG_PROFILE=1` | Print per-step timings (forward, top-p, expected state, device upload/record/submit/read) |
 
 ## Runtime notes
 
@@ -138,4 +169,14 @@ embedding flags are rejected as unsupported.
 - The released `flow_velocity_head` is all zeros; the adapter detects this and
   skips that projection.
 - K/V cache is BF16; activations and attention math are F32 with BF16
-  rounding at the boundaries the official BF16 autocast would round.
+  rounding at the boundaries the official BF16 autocast would round. The
+  persistent device graph is the exception: it keeps everything in F32 and
+  caches K/V in F32, so its numbers are the same kind of approximation as the
+  quantized path but not the same numbers.
+- The 64-step Q4_0 device-graph run (`--steps 64 --stable-stop 0`, seed 1973,
+  prompt `"Hello! Reply briefly."`) produced `Hello! How can I assist you today?`
+  in 81.2 s on an RTX 3060 Ti — the same tokens as the per-operator path and
+  the BF16 CPU reference. A different prompt lands on a different answer:
+  `"Hello!"` gives `Hello! How can I help you today?`. That is the block
+  sampler being sensitive to where the prompt sits in the 128-token block,
+  not a routing error.

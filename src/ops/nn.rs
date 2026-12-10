@@ -121,6 +121,20 @@ impl<'a> Linear<'a> {
         self.bias.as_deref()
     }
 
+    /// The weight in its stored GGML bytes.
+    ///
+    /// A caller that keeps a weight resident on the device needs the bytes
+    /// themselves: the kernel owns the copy it dequantizes, and the device
+    /// wants the same layout.
+    pub(crate) fn weight_bytes(&self) -> Option<&[u8]> {
+        self.weight.kernel.weight_bytes()
+    }
+
+    /// The stored type of the weight.
+    pub(crate) fn ggml_type(&self) -> crate::core::tensor::GGMLType {
+        self.weight.ggml_type
+    }
+
     pub fn n_in(&self) -> usize {
         self.weight.n_in
     }
