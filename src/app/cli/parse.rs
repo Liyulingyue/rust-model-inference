@@ -95,6 +95,10 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
             "--video-request" => {
                 options.video_request = Some(required_path_value(args, &mut i, "--video-request")?);
             }
+            "--world-action-request" => {
+                options.world_action_request =
+                    Some(required_path_value(args, &mut i, "--world-action-request")?);
+            }
             "--system-one-request" => {
                 options.system_one_request =
                     Some(required_path_value(args, &mut i, "--system-one-request")?);

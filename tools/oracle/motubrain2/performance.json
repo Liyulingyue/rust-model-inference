@@ -1,0 +1,49 @@
+{
+  "measurement_dates": ["2026-12-10", "2026-12-11"],
+  "host": "Apple M4, arm64, 16 GiB, macOS, MoltenVK 1.4.2",
+  "profile": "release-fast",
+  "oracle": "PyTorch 2.9.1 CPU, Motubrain-2.0@4480684c46293bd875de448d42e8efa349e16699",
+  "input": {
+    "request_sha256": "539b0ae54e2752990b81853e5b3804f135d2f87f229a62c8d81e5d3905b1278f",
+    "batch": 1,
+    "threads": 4,
+    "steps": 2,
+    "video_tokens": 6,
+    "action_tokens": 4,
+    "text_tokens": 3,
+    "geometry_tokens_per_layer": 3
+  },
+  "runs": [
+    {
+      "storage": "BF16 safetensors",
+      "official_cpu_sample_seconds": 184.622,
+      "rust_cpu_cli_seconds": 205.500,
+      "rust_cpu_http_seconds": 206.045,
+      "rust_vulkan_cli_seconds": 573.800,
+      "rust_vulkan_cli_submissions": 861,
+      "rust_vulkan_cli_device_linears": 764,
+      "rust_vulkan_cli_device_attention": 96,
+      "rust_vulkan_cli_static_upload_bytes": 78033011776,
+      "vulkan_gate": "failed video relative RMSE"
+    },
+    {
+      "storage": "F32 GGUF",
+      "official_cpu_sample_seconds": 768.698,
+      "rust_cpu_cli_seconds": 400.419,
+      "rust_cpu_http_seconds": 412.062,
+      "rust_auto_cli_seconds": 798.237,
+      "rust_auto_cli_device_linears": 642,
+      "rust_auto_cli_device_attention": 96,
+      "rust_auto_http_status": "client request timed out at 1800 s",
+      "rust_vulkan_status": "CLI and HTTP GPU dispatch timeout"
+    },
+    {
+      "storage": "Q4_0 GGUF",
+      "official_cpu_sample_seconds": 245.808,
+      "rust_cpu_cli_seconds": 82.324,
+      "rust_cpu_http_seconds": 82.719,
+      "cpu_gate": "failed video max abs with Q8_0 activation preparation"
+    }
+  ],
+  "timing_note": "Non-exclusive wall times. CLI includes startup and load. HTTP includes request parsing and sampling. The official sampler timing excludes load. Block-staged projections reload each block for each step on this unified-memory host. Transfers and tiny GPU dispatches limit throughput."
+}

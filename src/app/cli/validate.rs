@@ -4,6 +4,9 @@ use super::options::{
 use super::types::{normalize_tts_language, CliOptions};
 
 pub fn validate_cli_options(options: &CliOptions) -> Result<(), String> {
+    if options.world_action_request.is_some() {
+        return crate::app::world_action::validate_flags(options, options.serve);
+    }
     if options.image_upscale {
         return crate::app::image_upscale::validate(options);
     }
