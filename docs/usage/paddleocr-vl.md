@@ -60,6 +60,8 @@ target/release-fast/rust-model-inference --model models/PaddleOCR-VL-1.8 \
 
 ## 后端和权重
 
-启用 `--features vulkan` 构建后可使用 Auto 或严格 Vulkan。Auto 按算子选择设备并可回退 CPU。严格 Vulkan 要求硬件驱动和在线注意力支持，投影和注意力在设备上执行。预处理、归一化、RoPE、KV 管理和生成控制在 CPU 上执行。
+启用 `--features vulkan` 构建后可使用 `--compute auto` 或 `--compute vulkan`。18 层解码器和词表投影在 GPU 上执行，层间激活和 F32 KV 留在设备缓冲区。预填充每块最多 128 个输入 token。续写时，CPU 提供下一步的词嵌入和 RoPE 系数，读回 logits 选出下一个 token。视觉编码器和投影器沿用按算子调度，预处理在 CPU 上执行。
+
+服务端在请求容量允许时复用解码器权重和缓冲区，每个请求从空的逻辑 KV 开始。Auto 可以用 CPU 重建本次请求的 KV 并继续生成。严格 Vulkan 要求硬件驱动、在线注意力和足够的存储缓冲区容量，设备执行失败会报错。
 
 转换器提供 F32、F16、BF16、Q8_0、Q4_0、Q4_1、Q4_K、Q5_K 和 Q6_K。块量化可能改变输出的换行和分词。各格式的同权重对齐、平台和性能见 [验证记录](../../tools/oracle/paddleocr_vl/validation.md)。

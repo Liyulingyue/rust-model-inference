@@ -38,27 +38,32 @@ pub(crate) struct DenseShape {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum QkvBindings {
-    Grouped(OperatorBindings),
-    Split([OperatorBindings; 3]),
+struct Projection {
+    bindings: OperatorBindings,
+    transposed: bool,
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct LayerBindings {
-    pub(crate) attn_norm: OperatorBindings,
-    pub(crate) qkv: QkvBindings,
-    pub(crate) qk_norm: OperatorBindings,
-    pub(crate) wo: OperatorBindings,
-    pub(crate) ffn_norm: OperatorBindings,
-    pub(crate) gate_up: OperatorBindings,
-    pub(crate) down: OperatorBindings,
+enum ProjectionGroup<const N: usize> {
+    Grouped(Projection),
+    Split([Projection; N]),
 }
 
-pub(crate) fn record_weights(
+struct LayerBindings {
+    attn_norm: OperatorBindings,
+    qkv: ProjectionGroup<3>,
+    qk_norm: OperatorBindings,
+    wo: Projection,
+    ffn_norm: OperatorBindings,
+    gate_up: ProjectionGroup<2>,
+    down: Projection,
+}
+
+fn record_weights(
     ops: &Qwen3Ops<'_>,
     layout: &ArenaLayout,
     commands: &TokenCommands<'_>,
-    bindings: OperatorBindings,
+    projection: Projection,
     input: ArenaRegion,
     outputs: &[(ArenaRegion, usize)],
     n_in: usize,
@@ -74,9 +79,20 @@ pub(crate) fn record_weights(
             ))
         })
         .collect::<Result<_, VulkanError>>()?;
+    if projection.transposed {
+        return ops.record_transposed_float_matmul_rows(
+            commands,
+            projection.bindings,
+            input,
+            &outputs,
+            n_in,
+            rows,
+            n_in,
+        );
+    }
     ops.record_weight_matmul_rows(
         commands,
-        bindings,
+        projection.bindings,
         input,
         layout.q8,
         layout.q8_scales,
@@ -91,7 +107,7 @@ pub(crate) fn record_weights(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn record_dense_layer(
+fn record_dense_layer(
     ops: &Qwen3Ops<'_>,
     commands: &TokenCommands<'_>,
     layout: &ArenaLayout,
@@ -102,6 +118,7 @@ pub(crate) fn record_dense_layer(
     base_position: usize,
     rows: usize,
     deepstack_enabled: bool,
+    online_f32_attention: bool,
 ) -> Result<(), VulkanError> {
     let q_count = config
         .n_head
@@ -171,23 +188,8 @@ pub(crate) fn record_dense_layer(
                         *slot = (region(*output), width(*output));
                     }
                     let outputs = &outputs[..projections.len()];
-                    let binding = match projections {
-                        [(DenseMatrix::Q, _), (DenseMatrix::K, _), (DenseMatrix::V, _)] => {
-                            bindings.qkv
-                        }
-                        [(DenseMatrix::Gate, _), (DenseMatrix::Up, _)] => {
-                            QkvBindings::Grouped(bindings.gate_up)
-                        }
-                        [(DenseMatrix::AttnOut, _)] => QkvBindings::Grouped(bindings.wo),
-                        [(DenseMatrix::Down, _)] => QkvBindings::Grouped(bindings.down),
-                        _ => {
-                            return Err(VulkanError::UnsupportedShape(
-                                "unsupported dense projection group".into(),
-                            ))
-                        }
-                    };
-                    match binding {
-                        QkvBindings::Grouped(binding) => record_weights(
+                    let record = |binding, outputs| {
+                        record_weights(
                             ops,
                             layout,
                             commands,
@@ -196,20 +198,32 @@ pub(crate) fn record_dense_layer(
                             outputs,
                             width(input),
                             rows,
-                        )?,
-                        QkvBindings::Split(split) => {
-                            for (binding, output) in split.iter().zip(outputs) {
-                                record_weights(
-                                    ops,
-                                    layout,
-                                    commands,
-                                    *binding,
-                                    region(input),
-                                    &[*output],
-                                    width(input),
-                                    rows,
-                                )?;
+                        )
+                    };
+                    let (grouped, split) = match projections {
+                        [(DenseMatrix::Q, _), (DenseMatrix::K, _), (DenseMatrix::V, _)] => {
+                            match &bindings.qkv {
+                                ProjectionGroup::Grouped(binding) => (Some(*binding), &[][..]),
+                                ProjectionGroup::Split(split) => (None, &split[..]),
                             }
+                        }
+                        [(DenseMatrix::Gate, _), (DenseMatrix::Up, _)] => match &bindings.gate_up {
+                            ProjectionGroup::Grouped(binding) => (Some(*binding), &[][..]),
+                            ProjectionGroup::Split(split) => (None, &split[..]),
+                        },
+                        [(DenseMatrix::AttnOut, _)] => (Some(bindings.wo), &[][..]),
+                        [(DenseMatrix::Down, _)] => (Some(bindings.down), &[][..]),
+                        _ => {
+                            return Err(VulkanError::UnsupportedShape(
+                                "unsupported dense projection group".into(),
+                            ))
+                        }
+                    };
+                    if let Some(binding) = grouped {
+                        record(binding, outputs)?;
+                    } else {
+                        for (&binding, output) in split.iter().zip(outputs) {
+                            record(binding, std::slice::from_ref(output))?;
                         }
                     }
                 }
@@ -253,6 +267,29 @@ pub(crate) fn record_dense_layer(
                         kv_count,
                         rows,
                         kv_count,
+                    )?;
+                }
+                DenseOp::Attention if online_f32_attention => {
+                    // Each layer's cache is contiguous. The online kernel uses
+                    // the tail of the visible prefix as the causal query range.
+                    let offset = layer_index * capacity * kv_count * size_of::<f32>();
+                    ops.record_online_attention(
+                        commands,
+                        layout.q,
+                        layout.kv_k.shifted(offset),
+                        layout.kv_v.shifted(offset),
+                        layout.attn,
+                        crate::ops::nn::AttentionSpec {
+                            query_tokens: rows,
+                            key_tokens: base_position + rows,
+                            query_heads: config.n_head,
+                            key_value_heads: config.n_head_kv,
+                            head_dim: config.n_embd_head_k,
+                            causal: true,
+                            scale: (config.n_embd_head_k as f32).sqrt().recip(),
+                        },
+                        0,
+                        0,
                     )?;
                 }
                 DenseOp::Attention => {
@@ -350,10 +387,17 @@ pub(crate) struct ChunkExtras<'a> {
     pub deepstack: Option<&'a [f32]>,
 }
 
+#[derive(Clone, Copy)]
+enum ChunkInput<'a> {
+    Positions(ChunkExtras<'a>),
+    Rotary(&'a [f32]),
+}
+
 pub(crate) struct GpuChunkResult<'a> {
     pub(crate) logits: &'a [f32],
     pub(crate) k_delta: &'a [f32],
     pub(crate) v_delta: &'a [f32],
+    pub(crate) submissions: usize,
 }
 
 pub(crate) struct UploadedBuffers {
@@ -426,6 +470,22 @@ impl UploadedBuffers {
     ) -> Result<GpuBuffer, VulkanError> {
         let packed = transpose_half_bytes(bytes, n_in)?;
         let buffer = unsafe { self.context.upload_device_static(&packed)? };
+        self.values.push(buffer);
+        Ok(buffer)
+    }
+
+    fn upload_resident_transposed<const BYTES: usize>(
+        &mut self,
+        matrix: DenseWeight<'_>,
+    ) -> Result<GpuBuffer, VulkanError> {
+        // The weights were validated before allocation. Move whole storage
+        // elements into the mapped upload buffer, including unaligned views.
+        let buffer = unsafe {
+            self.context
+                .upload_device_static_filled(matrix.bytes.len(), |out| {
+                    transpose_projection_bytes::<BYTES>(matrix, out);
+                })?
+        };
         self.values.push(buffer);
         Ok(buffer)
     }
@@ -780,9 +840,59 @@ fn transpose_f32_weights(values: &[f32], n_in: usize) -> Result<Vec<f32>, Vulkan
     Ok(packed)
 }
 
+fn transpose_projection_bytes<const BYTES: usize>(matrix: DenseWeight<'_>, out: &mut [u8]) {
+    use rayon::prelude::*;
+    let input_tile = 32.min(matrix.n_in);
+    let out_stride = matrix.n_out * BYTES;
+    let in_stride = matrix.n_in * BYTES;
+    out.par_chunks_mut(input_tile * out_stride)
+        .enumerate()
+        .for_each(|(block, destination)| {
+            for r0 in (0..matrix.n_out).step_by(64) {
+                let end = (r0 + 64).min(matrix.n_out);
+                for (k, dst) in destination.chunks_exact_mut(out_stride).enumerate() {
+                    let column = (block * input_tile + k) * BYTES;
+                    for r in r0..end {
+                        let src = r * in_stride + column;
+                        let offset = r * BYTES;
+                        dst[offset..offset + BYTES]
+                            .copy_from_slice(&matrix.bytes[src..src + BYTES]);
+                    }
+                }
+            }
+        });
+}
+
 #[cfg(test)]
 mod transpose_tests {
-    use super::transpose_f32_weights;
+    use super::{transpose_f32_weights, transpose_projection_bytes, DenseWeight, GGMLType};
+
+    #[test]
+    fn resident_packing_preserves_unaligned_weight_bytes() {
+        const N_IN: usize = 66;
+        const N_OUT: usize = 67;
+        fn check<const BYTES: usize>(ggml_type: GGMLType) {
+            let bytes: Vec<_> = (0..=N_IN * N_OUT * BYTES)
+                .map(|i| (i.wrapping_mul(16777619) >> 6) as u8)
+                .collect();
+            let matrix = DenseWeight {
+                bytes: &bytes[1..],
+                ggml_type,
+                n_in: N_IN,
+                n_out: N_OUT,
+            };
+            let mut out = vec![0; matrix.bytes.len()];
+            transpose_projection_bytes::<BYTES>(matrix, &mut out);
+            for (r, src) in matrix.bytes.chunks_exact(N_IN * BYTES).enumerate() {
+                for (k, value) in src.chunks_exact(BYTES).enumerate() {
+                    let offset = (k * N_OUT + r) * BYTES;
+                    assert_eq!(&out[offset..offset + BYTES], value);
+                }
+            }
+        }
+        check::<2>(GGMLType::BF16);
+        check::<4>(GGMLType::F32);
+    }
 
     #[test]
     #[ignore = "requires a Vulkan device"]
@@ -885,12 +995,13 @@ pub(crate) struct DenseVulkanSession {
     _buffers: UploadedBuffers,
     layers: Vec<LayerBindings>,
     output_norm: OperatorBindings,
-    output: OperatorBindings,
+    output: Projection,
     layout: ArenaLayout,
     config: DenseShape,
     capacity: usize,
     max_rows: usize,
-    weight_only_projections: bool,
+    layers_per_submission: usize,
+    f32_resident: bool,
     #[cfg(test)]
     pub(crate) fail_after_row: Option<usize>,
     commit_state: TokenCommitState,
@@ -931,13 +1042,84 @@ impl DenseVulkanSession {
         context: &'static VulkanContext,
         precision: GpuPrecision,
     ) -> Result<Self, VulkanError> {
-        weights.validate(&config)?;
-        if !context.supports_shader_float16() {
+        Self::build(
+            config, weights, capacity, max_rows, context, precision, false,
+        )
+    }
+
+    /// A decoder with caller-supplied rotary coefficients and F32 activations
+    /// and KV. The caller can rebuild its CPU state if a device command fails.
+    pub(crate) fn new_f32_resident(
+        config: DenseShape,
+        weights: &DenseWeights<'_>,
+        capacity: usize,
+        max_rows: usize,
+        context: &'static VulkanContext,
+    ) -> Result<Self, VulkanError> {
+        Self::validate_f32_resident(&config, weights, context)?;
+        Self::build(
+            config,
+            weights,
+            capacity,
+            max_rows,
+            context,
+            GpuPrecision::Fast,
+            true,
+        )
+    }
+
+    pub(crate) fn validate_f32_resident(
+        config: &DenseShape,
+        weights: &DenseWeights<'_>,
+        context: &VulkanContext,
+    ) -> Result<(), VulkanError> {
+        if !matches!(config.attention_mode, AttentionMode::F32Kv) {
+            return Err(VulkanError::UnsupportedShape(
+                "resident decoder requires F32 KV".into(),
+            ));
+        }
+        super::ops::require_online_attention(context)?;
+        weights.validate(config, true)?;
+        let range = context.limits.max_storage_buffer_range as usize;
+        if std::iter::once(weights.output)
+            .chain(weights.layers.iter().flat_map(|layer| {
+                [
+                    layer.wq,
+                    layer.wk,
+                    layer.wv,
+                    layer.wo,
+                    layer.w_gate,
+                    layer.w_up,
+                    layer.w_down,
+                ]
+            }))
+            .any(|weight| weight.bytes.len().saturating_add(16) > range)
+        {
+            return Err(VulkanError::UnsupportedShape(
+                "dense projection exceeds max_storage_buffer_range".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn build(
+        config: DenseShape,
+        weights: &DenseWeights<'_>,
+        capacity: usize,
+        max_rows: usize,
+        context: &'static VulkanContext,
+        precision: GpuPrecision,
+        f32_resident: bool,
+    ) -> Result<Self, VulkanError> {
+        if !f32_resident {
+            weights.validate(&config, false)?;
+        }
+        if !f32_resident && !context.supports_shader_float16() {
             return Err(VulkanError::UnsupportedShape(
                 "dense Vulkan requires shaderFloat16".into(),
             ));
         }
-        let layout = ArenaLayout::build_rows(
+        let layout = ArenaLayout::build_rows_with_attention(
             config.n_embd,
             config.n_ff,
             config.n_head,
@@ -948,50 +1130,79 @@ impl DenseVulkanSession {
             capacity,
             max_rows,
             config.n_deepstack_layers,
+            f32_resident,
         )?;
         let descriptor_capacity = config
             .n_layer
-            .checked_mul(9)
+            .checked_mul(if f32_resident { 10 } else { 9 })
             .and_then(|count| count.checked_add(3))
             .ok_or(VulkanError::OutOfMemory)?;
-        let mut ops =
-            Qwen3Ops::new_with_precision(context, layout, descriptor_capacity, precision)?;
+        let mut ops = if f32_resident {
+            let staging_size = layout
+                .x
+                .size
+                .checked_add(layout.rope.size)
+                .ok_or(VulkanError::OutOfMemory)?
+                .max(layout.logits.size);
+            Qwen3Ops::new_resident(context, layout, descriptor_capacity, staging_size)?
+        } else {
+            Qwen3Ops::new_with_precision(context, layout, descriptor_capacity, precision)?
+        };
         if config.compensated_rms_norm {
             ops.enable_compensated_rms_norm()?;
         }
         let mut buffers = UploadedBuffers::new(context);
         let mut layers = Vec::with_capacity(config.n_layer);
-        let bind = |ops: &mut Qwen3Ops<'_>, buffers: &[GpuBuffer], kinds: &[GGMLType]| {
-            let formats = kinds
-                .iter()
-                .copied()
-                .map(GpuWeightFormat::from_ggml_type)
-                .collect::<Result<Vec<_>, _>>()?;
-            let mode = if weights.weight_only_projections && kinds[0].type_traits().0 > 1 {
+        let mut packed_projections = false;
+        let mut upload = |ops: &mut Qwen3Ops<'_>,
+                          buffers: &mut UploadedBuffers,
+                          matrices: &[DenseWeight<'_>]| {
+            let kind = matrices[0].ggml_type;
+            let packed = kind.type_traits().0 > 1;
+            packed_projections |= packed;
+            let format = GpuWeightFormat::from_ggml_type(kind)?;
+            let mode = if ((weights.weight_only_projections || f32_resident) && packed)
+                || (f32_resident && kind == GGMLType::F16)
+            {
                 GpuMatmulMode::WeightOnly
             } else {
                 GpuMatmulMode::Prepared
             };
-            ops.bind_weight_buffers_mode(buffers, &formats, mode)
+            let transposed = f32_resident
+                && matrices[0].n_in.is_multiple_of(2)
+                && matches!(kind, GGMLType::BF16 | GGMLType::F32);
+            let buffers = matrices
+                .iter()
+                .map(|matrix| match (transposed, kind) {
+                    (true, GGMLType::F32) => buffers.upload_resident_transposed::<4>(*matrix),
+                    (true, _) => buffers.upload_resident_transposed::<2>(*matrix),
+                    (false, _) => buffers.upload(matrix.bytes),
+                })
+                .collect::<Result<Vec<_>, VulkanError>>()?;
+            let formats = [format; 3];
+            let bindings =
+                ops.bind_weight_buffers_mode(&buffers, &formats[..buffers.len()], mode)?;
+            Ok::<_, VulkanError>(Projection {
+                bindings,
+                transposed,
+            })
         };
 
         for (layer_index, layer) in weights.layers.iter().enumerate() {
             let attn_norm_buffer = buffers.upload_f32(&layer.attn_norm)?;
             let attn_norm = ops.bind_buffers(&[attn_norm_buffer])?;
 
-            let qkv_buffers = [
-                buffers.upload(layer.wq.bytes)?,
-                buffers.upload(layer.wk.bytes)?,
-                buffers.upload(layer.wv.bytes)?,
-            ];
-            let qkv_types = [layer.wq.ggml_type, layer.wk.ggml_type, layer.wv.ggml_type];
-            let qkv = if qkv_types.iter().all(|kind| *kind == qkv_types[0]) {
-                QkvBindings::Grouped(bind(&mut ops, &qkv_buffers, &qkv_types)?)
+            let qkv_weights = [layer.wq, layer.wk, layer.wv];
+            let qkv = if qkv_weights
+                .iter()
+                .all(|weight| weight.ggml_type == layer.wq.ggml_type)
+            {
+                ProjectionGroup::Grouped(upload(&mut ops, &mut buffers, &qkv_weights)?)
             } else {
-                QkvBindings::Split([
-                    bind(&mut ops, &qkv_buffers[0..1], &qkv_types[0..1])?,
-                    bind(&mut ops, &qkv_buffers[1..2], &qkv_types[1..2])?,
-                    bind(&mut ops, &qkv_buffers[2..3], &qkv_types[2..3])?,
+                ProjectionGroup::Split([
+                    upload(&mut ops, &mut buffers, &[layer.wq])?,
+                    upload(&mut ops, &mut buffers, &[layer.wk])?,
+                    upload(&mut ops, &mut buffers, &[layer.wv])?,
                 ])
             };
 
@@ -1009,24 +1220,25 @@ impl DenseVulkanSession {
                 }
             };
 
-            let wo_buffer = buffers.upload(layer.wo.bytes)?;
-            let wo = bind(&mut ops, &[wo_buffer], &[layer.wo.ggml_type])?;
+            let wo = upload(&mut ops, &mut buffers, &[layer.wo])?;
 
             let ffn_norm_buffer = buffers.upload_f32(&layer.ffn_norm)?;
             let ffn_norm = ops.bind_buffers(&[ffn_norm_buffer])?;
 
-            let gate_up_buffers = [
-                buffers.upload(layer.w_gate.bytes)?,
-                buffers.upload(layer.w_up.bytes)?,
-            ];
-            let gate_up = bind(
-                &mut ops,
-                &gate_up_buffers,
-                &[layer.w_gate.ggml_type, layer.w_up.ggml_type],
-            )?;
+            let gate_up = if layer.w_gate.ggml_type == layer.w_up.ggml_type {
+                ProjectionGroup::Grouped(upload(
+                    &mut ops,
+                    &mut buffers,
+                    &[layer.w_gate, layer.w_up],
+                )?)
+            } else {
+                ProjectionGroup::Split([
+                    upload(&mut ops, &mut buffers, &[layer.w_gate])?,
+                    upload(&mut ops, &mut buffers, &[layer.w_up])?,
+                ])
+            };
 
-            let down_buffer = buffers.upload(layer.w_down.bytes)?;
-            let down = bind(&mut ops, &[down_buffer], &[layer.w_down.ggml_type])?;
+            let down = upload(&mut ops, &mut buffers, &[layer.w_down])?;
             layers.push(LayerBindings {
                 attn_norm,
                 qkv,
@@ -1040,17 +1252,16 @@ impl DenseVulkanSession {
 
         let output_norm_buffer = buffers.upload_f32(weights.output_norm)?;
         let output_norm = ops.bind_buffers(&[output_norm_buffer])?;
-        let output_buffer = buffers.upload(weights.output.bytes)?;
-        let output = bind(&mut ops, &[output_buffer], &[weights.output.ggml_type])?;
+        let output = upload(&mut ops, &mut buffers, &[weights.output])?;
         let kv_count = config
             .n_head_kv
             .checked_mul(config.n_embd_head_k)
             .ok_or(VulkanError::OutOfMemory)?;
-        let delta_count = config
-            .n_layer
-            .checked_mul(kv_count)
-            .and_then(|count| count.checked_mul(max_rows))
-            .ok_or(VulkanError::OutOfMemory)?;
+        let delta_count = if f32_resident {
+            0
+        } else {
+            config.n_layer * kv_count * max_rows // bounded by the arena layout
+        };
         let vocab = config.vocab;
         let head_dim = config.n_embd_head_k;
 
@@ -1065,7 +1276,14 @@ impl DenseVulkanSession {
             config,
             capacity,
             max_rows,
-            weight_only_projections: weights.weight_only_projections,
+            layers_per_submission: if f32_resident {
+                context.dense_resident_batch_layers(packed_projections)
+            } else if weights.weight_only_projections {
+                8
+            } else {
+                usize::MAX
+            },
+            f32_resident,
             #[cfg(test)]
             fail_after_row: None,
             commit_state: TokenCommitState::new(0, capacity),
@@ -1088,6 +1306,11 @@ impl DenseVulkanSession {
     ) -> Result<(), VulkanError> {
         if rows <= self.max_rows {
             return Ok(());
+        }
+        if self.f32_resident {
+            return Err(VulkanError::UnsupportedShape(
+                "resident decoder uses a fixed chunk size".into(),
+            ));
         }
         // shortcut: growing beyond the initial chunk capacity reuploads weights;
         // retain uploads separately if resizing becomes frequent.
@@ -1126,21 +1349,69 @@ impl DenseVulkanSession {
         rows: usize,
         project_logits: bool,
     ) -> Result<GpuChunkResult<'a>, VulkanError> {
+        self.forward(
+            input,
+            base_position,
+            ChunkInput::Positions(extras),
+            rows,
+            project_logits,
+        )
+    }
+
+    /// Run a chunk using the adapter's split-half coefficients, one row of
+    /// cosines then sines per input token. The cache slot remains independent.
+    pub(crate) fn forward_resident_chunk<'a>(
+        &'a mut self,
+        input: &[f32],
+        base_position: usize,
+        coefficients: &[f32],
+        rows: usize,
+        project_logits: bool,
+    ) -> Result<GpuChunkResult<'a>, VulkanError> {
+        self.forward(
+            input,
+            base_position,
+            ChunkInput::Rotary(coefficients),
+            rows,
+            project_logits,
+        )
+    }
+
+    fn forward<'a>(
+        &'a mut self,
+        input: &[f32],
+        base_position: usize,
+        chunk: ChunkInput<'_>,
+        rows: usize,
+        project_logits: bool,
+    ) -> Result<GpuChunkResult<'a>, VulkanError> {
+        if self.f32_resident != matches!(chunk, ChunkInput::Rotary(_)) {
+            return Err(VulkanError::UnsupportedShape(
+                "mismatched dense rotary input mode".into(),
+            ));
+        }
         if let Err(error) = self.commit_state.begin(base_position, rows) {
             self.commit_state.abort();
             return Err(VulkanError::UnsupportedShape(error));
         }
-        if let Err(error) =
-            self.forward_chunk_inner(input, base_position, extras, rows, project_logits)
-        {
-            self.commit_state.abort();
-            return Err(error);
-        }
-        let count = self.config.n_layer * rows * self.config.n_head_kv * self.config.n_embd_head_k;
+        let submissions =
+            match self.forward_chunk_inner(input, base_position, chunk, rows, project_logits) {
+                Ok(submissions) => submissions,
+                Err(error) => {
+                    self.commit_state.abort();
+                    return Err(error);
+                }
+            };
+        let count = if self.f32_resident {
+            0
+        } else {
+            self.config.n_layer * rows * self.config.n_head_kv * self.config.n_embd_head_k
+        };
         Ok(GpuChunkResult {
             logits: if project_logits { &self.logits } else { &[] },
             k_delta: &self.k_delta[..count],
             v_delta: &self.v_delta[..count],
+            submissions,
         })
     }
 
@@ -1162,7 +1433,7 @@ impl DenseVulkanSession {
     fn record_weights(
         &self,
         commands: &TokenCommands<'_>,
-        bindings: OperatorBindings,
+        projection: Projection,
         input: ArenaRegion,
         outputs: &[(ArenaRegion, usize)],
         n_in: usize,
@@ -1172,7 +1443,7 @@ impl DenseVulkanSession {
             &self.ops,
             &self.layout,
             commands,
-            bindings,
+            projection,
             input,
             outputs,
             n_in,
@@ -1184,10 +1455,10 @@ impl DenseVulkanSession {
         &mut self,
         input: &[f32],
         base_position: usize,
-        extras: ChunkExtras<'_>,
+        chunk: ChunkInput<'_>,
         rows: usize,
         project_logits: bool,
-    ) -> Result<(), VulkanError> {
+    ) -> Result<usize, VulkanError> {
         let config = &self.config;
         let input_count = rows
             .checked_mul(config.n_embd)
@@ -1206,9 +1477,19 @@ impl DenseVulkanSession {
             .n_head_kv
             .checked_mul(config.n_embd_head_k)
             .ok_or(VulkanError::OutOfMemory)?;
+        if let ChunkInput::Rotary(coefficients) = chunk {
+            if coefficients.len() != rows * config.n_embd_head_k
+                || coefficients.iter().any(|value| !value.is_finite())
+            {
+                return Err(VulkanError::UnsupportedShape(
+                    "invalid dense rotary coefficients".into(),
+                ));
+            }
+        }
         // Acquire the shared submission guard before touching mapped arena bytes.
         let mut commands = TokenCommands::begin(self.context)?;
-        self.ops.write_f32(self.layout.x, input)?;
+        self.ops
+            .record_host_write_f32(&commands, self.layout.x, 0, input)?;
         #[cfg(test)]
         let failure = match self.fail_after_row.take() {
             Some(row) if row < rows => Some(row),
@@ -1220,33 +1501,51 @@ impl DenseVulkanSession {
         };
         #[cfg(test)]
         let rows = failure.map_or(rows, |row| row + 1);
-        for row in 0..rows {
-            let slot = base_position + row;
-            let coefficients =
-                &mut self.rope[row * config.n_embd_head_k..(row + 1) * config.n_embd_head_k];
-            match (config.rope_mrope_sections, extras.positions) {
-                (Some(sections), Some(positions)) => {
-                    // Qwen3-VL's M-RoPE: the rotation pairs are split-half, so
-                    // the shader mode stays NeoX and only the angles differ.
-                    let position = positions.get(row).copied().unwrap_or([slot, slot, slot, 0]);
-                    super::ops::fill_rope_mrope_interleaved(
-                        coefficients,
-                        position,
-                        sections,
-                        config.freq_base,
-                        config.n_embd_head_k,
-                    );
-                }
-                _ => {
-                    fill_rope_coefficients(coefficients, slot, config.freq_base, config.rope_layout)
-                }
+        let extra = match chunk {
+            ChunkInput::Rotary(coefficients) => {
+                self.ops.record_host_write_f32(
+                    &commands,
+                    self.layout.rope,
+                    self.layout.x.size,
+                    &coefficients[..rows * config.n_embd_head_k],
+                )?;
+                ChunkExtras::default()
             }
-        }
-        self.ops
-            .write_f32(self.layout.rope, &self.rope[..rows * config.n_embd_head_k])?;
+            ChunkInput::Positions(extras) => {
+                for row in 0..rows {
+                    let slot = base_position + row;
+                    let coefficients = &mut self.rope
+                        [row * config.n_embd_head_k..(row + 1) * config.n_embd_head_k];
+                    match (config.rope_mrope_sections, extras.positions) {
+                        (Some(sections), Some(positions)) => {
+                            // Qwen3-VL also rotates split-half pairs and supplies
+                            // separate angle tables for each M-RoPE position.
+                            let position =
+                                positions.get(row).copied().unwrap_or([slot, slot, slot, 0]);
+                            super::ops::fill_rope_mrope_interleaved(
+                                coefficients,
+                                position,
+                                sections,
+                                config.freq_base,
+                                config.n_embd_head_k,
+                            );
+                        }
+                        _ => fill_rope_coefficients(
+                            coefficients,
+                            slot,
+                            config.freq_base,
+                            config.rope_layout,
+                        ),
+                    }
+                }
+                self.ops
+                    .write_f32(self.layout.rope, &self.rope[..rows * config.n_embd_head_k])?;
+                extras
+            }
+        };
         // The DeepStack planes for this chunk, laid out `[layer][row][n_embd]`
         // so one layer's plane is the contiguous block the layer loop adds.
-        if let Some(deepstack) = extras.deepstack {
+        if let Some(deepstack) = extra.deepstack {
             let layers = config.n_deepstack_layers;
             let expected = layers
                 .checked_mul(rows)
@@ -1274,6 +1573,7 @@ impl DenseVulkanSession {
                 self.ops.write_f32(dst, src)?;
             }
         }
+        let mut submissions = 1;
         for (layer_index, bindings) in self.layers.iter().enumerate() {
             record_dense_layer(
                 &self.ops,
@@ -1285,52 +1585,48 @@ impl DenseVulkanSession {
                 self.capacity,
                 base_position,
                 rows,
-                extras.deepstack.is_some(),
+                extra.deepstack.is_some(),
+                self.f32_resident,
             )?;
             #[cfg(test)]
             if let Some(row) = failure {
                 commands.submit_and_wait()?;
                 return Err(VulkanError::UnsupportedShape(format!(
-                    "injected Qwen3 GPU failure after row {row}"
+                    "injected dense GPU failure after row {row}"
                 )));
             }
             let completed_layers = layer_index + 1;
-            // Bound the packed-weight workload in each queue submission.
-            if self.weight_only_projections
-                && completed_layers < self.layers.len()
-                && completed_layers.is_multiple_of(8)
+            if completed_layers < self.layers.len()
+                && completed_layers.is_multiple_of(self.layers_per_submission)
             {
-                commands.submit_and_wait()?;
-                commands = TokenCommands::begin(self.context)?;
+                if self.f32_resident {
+                    commands.submit_and_reopen()?;
+                } else {
+                    commands.submit_and_wait()?;
+                    commands = TokenCommands::begin(self.context)?;
+                }
+                submissions += 1;
             }
         }
-        let last_offset = (rows - 1)
-            .checked_mul(config.n_embd)
-            .and_then(|count| count.checked_mul(4))
-            .ok_or(VulkanError::OutOfMemory)?;
-        let last = ArenaRegion {
-            offset: self
+        if project_logits || !self.f32_resident {
+            let last = self
                 .layout
                 .x
-                .offset
-                .checked_add(last_offset)
-                .ok_or(VulkanError::OutOfMemory)?,
-            size: self
-                .layout
-                .x
-                .size
-                .checked_sub(last_offset)
-                .ok_or(VulkanError::OutOfMemory)?,
-        };
-        self.ops.record_rms_norm(
-            &commands,
-            self.output_norm,
-            last,
-            self.layout.normed,
-            config.n_embd,
-            config.eps,
-        )?;
+                .shifted((rows - 1) * config.n_embd * size_of::<f32>());
+            self.ops.record_rms_norm(
+                &commands,
+                self.output_norm,
+                last,
+                self.layout.normed,
+                config.n_embd,
+                config.eps,
+            )?;
+        }
         if project_logits {
+            if self.f32_resident {
+                self.ops
+                    .record_clear_logits(&commands, self.layout.logits)?;
+            }
             self.record_weights(
                 &commands,
                 self.output,
@@ -1340,41 +1636,48 @@ impl DenseVulkanSession {
                 1,
             )?;
         }
-        commands.submit_and_wait()?;
-        if project_logits {
-            self.logits
-                .copy_from_slice(self.ops.read_f32(self.layout.logits, config.vocab)?);
+        if project_logits && self.f32_resident {
+            self.ops
+                .submit_read_f32(commands, self.layout.logits, &mut self.logits)?;
+        } else {
+            commands.submit_and_wait()?;
+            if project_logits {
+                self.logits
+                    .copy_from_slice(self.ops.read_f32(self.layout.logits, config.vocab)?);
+            }
         }
-        let delta_count = config
-            .n_layer
-            .checked_mul(rows)
-            .and_then(|count| count.checked_mul(kv_count))
-            .ok_or(VulkanError::OutOfMemory)?;
-        self.k_delta[..delta_count]
-            .copy_from_slice(self.ops.read_f32(self.layout.kv_delta_k, delta_count)?);
-        self.v_delta[..delta_count]
-            .copy_from_slice(self.ops.read_f32(self.layout.kv_delta_v, delta_count)?);
-        if self.k_delta[..delta_count]
-            .iter()
-            .chain(&self.v_delta[..delta_count])
-            .any(|value| !value.is_finite())
-            || self
-                .ops
-                .read_f32(self.layout.x, input_count)?
+        let invalid_kv = if !self.f32_resident {
+            let delta_count = config.n_layer * rows * kv_count;
+            self.k_delta[..delta_count]
+                .copy_from_slice(self.ops.read_f32(self.layout.kv_delta_k, delta_count)?);
+            self.v_delta[..delta_count]
+                .copy_from_slice(self.ops.read_f32(self.layout.kv_delta_v, delta_count)?);
+            self.k_delta[..delta_count]
                 .iter()
+                .chain(&self.v_delta[..delta_count])
                 .any(|value| !value.is_finite())
-            || self
-                .ops
-                .read_f32(self.layout.normed, config.n_embd)?
-                .iter()
-                .any(|value| !value.is_finite())
+        } else {
+            false
+        };
+        if invalid_kv
+            || (!self.f32_resident
+                && (self
+                    .ops
+                    .read_f32(self.layout.x, input_count)?
+                    .iter()
+                    .any(|value| !value.is_finite())
+                    || self
+                        .ops
+                        .read_f32(self.layout.normed, config.n_embd)?
+                        .iter()
+                        .any(|value| !value.is_finite())))
             || (project_logits && self.logits.iter().any(|value| !value.is_finite()))
         {
             return Err(VulkanError::UnsupportedShape(
-                "Qwen3 Vulkan chunk produced non-finite output".into(),
+                "dense Vulkan chunk produced non-finite output".into(),
             ));
         }
-        Ok(())
+        Ok(submissions)
     }
 
     pub(crate) fn commit_token(&mut self) {
@@ -1480,6 +1783,106 @@ fn weight_only_dense_batches_layer_submissions() {
     }
 }
 
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn resident_dense_mixed_groups_match_single_and_chunked_prefill() {
+    const WIDTH: usize = 32;
+    let context = crate::vulkan::leaked_test_context();
+    let shape = DenseShape {
+        n_embd: WIDTH,
+        n_ff: WIDTH,
+        n_layer: 18,
+        n_head: 1,
+        n_head_kv: 1,
+        n_embd_head_k: WIDTH,
+        n_embd_head_v: WIDTH,
+        eps: 1e-5,
+        has_qk_norm: false,
+        vocab: WIDTH,
+        freq_base: 10_000.0,
+        rope_layout: RopeLayout::Neox,
+        rope_mrope_sections: None,
+        n_deepstack_layers: 0,
+        approximate_silu_multiline: true,
+        attention_mode: AttentionMode::F32Kv,
+        compensated_rms_norm: false,
+    };
+    let norm = [1.0; WIDTH];
+    let values: [f32; WIDTH * WIDTH] =
+        std::array::from_fn(|i| if i / WIDTH == i % WIDTH { 0.125 } else { 0.0 });
+    let f16 = values.map(crate::ops::f32_to_f16);
+    let bf16 = values.map(|value| (value.to_bits() >> 16) as u16);
+    let mut q8 = [0; WIDTH * 34];
+    for (row, bytes) in q8.chunks_exact_mut(34).enumerate() {
+        bytes[..2].copy_from_slice(&crate::ops::f32_to_f16(0.125).to_le_bytes());
+        bytes[2 + row] = 1;
+    }
+    let weight = |ggml_type, bytes| DenseWeight {
+        bytes,
+        ggml_type,
+        n_in: WIDTH,
+        n_out: WIDTH,
+    };
+    let f32 = weight(GGMLType::F32, bytemuck::cast_slice(&values));
+    let weights = DenseWeights {
+        layers: (0..shape.n_layer)
+            .map(|_| DenseLayer {
+                attn_norm: &norm,
+                ffn_norm: &norm,
+                q_norm: None,
+                k_norm: None,
+                wq: f32,
+                wk: weight(GGMLType::BF16, bytemuck::cast_slice(&bf16)),
+                wv: weight(GGMLType::F16, bytemuck::cast_slice(&f16)),
+                wo: f32,
+                w_gate: weight(GGMLType::Q8_0, &q8),
+                w_up: f32,
+                w_down: f32,
+            })
+            .collect(),
+        output_norm: &norm,
+        output: f32,
+        weight_only_projections: true,
+    };
+    let mut session = DenseVulkanSession::new_f32_resident(shape, &weights, 8, 3, context).unwrap();
+    assert_eq!(session.layout.scores.size, 0);
+    let input: [f32; 3 * WIDTH] = std::array::from_fn(|i| (i % 13) as f32 * 0.05 - 0.3);
+    let mut rope = [0.0; 3 * WIDTH];
+    for (row, coefficients) in rope.chunks_exact_mut(WIDTH).enumerate() {
+        fill_rope_coefficients(
+            coefficients,
+            row * 3 + 7,
+            shape.freq_base,
+            shape.rope_layout,
+        );
+    }
+    let run = |session: &mut DenseVulkanSession, start: usize, end: usize, logits: bool| {
+        let before = context.submission_count();
+        let result = session
+            .forward_resident_chunk(
+                &input[start * WIDTH..end * WIDTH],
+                start,
+                &rope[start * WIDTH..end * WIDTH],
+                end - start,
+                logits,
+            )
+            .unwrap();
+        assert_eq!(result.submissions, 3);
+        assert_eq!(context.submission_count() - before, 3);
+        assert!(result.k_delta.is_empty() && result.v_delta.is_empty());
+        let values = result.logits.to_vec();
+        session.commit_token();
+        values
+    };
+    let expected = run(&mut session, 0, 3, true);
+    session.reset();
+    assert!(run(&mut session, 0, 2, false).is_empty());
+    let actual = run(&mut session, 2, 3, true);
+    for (actual, expected) in actual.into_iter().zip(expected) {
+        assert!((actual - expected).abs() <= 5e-5, "{actual} vs {expected}");
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct DenseWeight<'a> {
     pub bytes: &'a [u8],
@@ -1512,6 +1915,25 @@ impl DenseWeight<'_> {
         Ok(())
     }
 }
+
+impl<'a> DenseWeight<'a> {
+    pub(crate) fn from_linear(linear: &'a crate::ops::nn::Linear<'_>) -> Result<Self, VulkanError> {
+        let weight = linear.binding().weight;
+        if linear.bias().is_some() {
+            return Err(VulkanError::UnsupportedShape(
+                "dense projection has a bias".into(),
+            ));
+        }
+        Ok(Self {
+            bytes: weight.kernel.weight_bytes().ok_or_else(|| {
+                VulkanError::UnsupportedShape("missing dense projection weights".into())
+            })?,
+            ggml_type: weight.ggml_type,
+            n_in: weight.n_in,
+            n_out: weight.n_out,
+        })
+    }
+}
 pub(crate) struct DenseLayer<'a> {
     pub attn_norm: &'a [f32],
     pub ffn_norm: &'a [f32],
@@ -1532,7 +1954,7 @@ pub(crate) struct DenseWeights<'a> {
     pub weight_only_projections: bool,
 }
 impl DenseWeights<'_> {
-    fn validate(&self, c: &DenseShape) -> Result<(), VulkanError> {
+    fn validate(&self, c: &DenseShape, f32_resident: bool) -> Result<(), VulkanError> {
         let invalid =
             || VulkanError::UnsupportedShape("invalid dense geometry or norm weights".into());
         if c.n_layer == 0
@@ -1586,7 +2008,7 @@ impl DenseWeights<'_> {
             ] {
                 w.validate(ni, no)?;
             }
-            if l.w_gate.ggml_type != l.w_up.ggml_type {
+            if !f32_resident && l.w_gate.ggml_type != l.w_up.ggml_type {
                 return Err(VulkanError::UnsupportedShape(
                     "heterogeneous gate/up formats".into(),
                 ));

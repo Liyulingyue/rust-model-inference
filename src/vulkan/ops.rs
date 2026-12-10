@@ -1468,6 +1468,35 @@ impl ArenaLayout {
         rows: usize,
         n_deepstack_layers: usize,
     ) -> Result<Self, VulkanError> {
+        Self::build_rows_with_attention(
+            n_embd,
+            n_ff,
+            n_head,
+            n_head_kv,
+            head_dim,
+            vocab,
+            n_layer,
+            capacity,
+            rows,
+            n_deepstack_layers,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build_rows_with_attention(
+        n_embd: usize,
+        n_ff: usize,
+        n_head: usize,
+        n_head_kv: usize,
+        head_dim: usize,
+        vocab: usize,
+        n_layer: usize,
+        capacity: usize,
+        rows: usize,
+        n_deepstack_layers: usize,
+        online_attention: bool,
+    ) -> Result<Self, VulkanError> {
         if [
             n_embd, n_ff, n_head, n_head_kv, head_dim, vocab, n_layer, capacity, rows,
         ]
@@ -1481,7 +1510,11 @@ impl ArenaLayout {
         let q_len = product("Q length", &[n_head, head_dim])?;
         let kv_len = product("KV length", &[n_head_kv, head_dim])?;
         let q8_len = n_embd.max(n_ff).max(q_len);
-        let score_len = product("attention scores", &[rows, n_head, capacity])?;
+        let score_len = if online_attention {
+            0
+        } else {
+            product("attention scores", &[rows, n_head, capacity])?
+        };
         let kv_cache_len = product("KV cache", &[n_layer, capacity, kv_len])?;
         let kv_delta_len = product("KV delta", &[n_layer, rows, kv_len])?;
         let mut cursor = 0usize;
@@ -4520,7 +4553,14 @@ impl<'a> Qwen3Ops<'a> {
         descriptor_capacity: usize,
         precision: GpuPrecision,
     ) -> Result<Self, VulkanError> {
-        Self::new_with_arena(context, arena_size, descriptor_capacity, false, precision)
+        Self::new_with_arena(
+            context,
+            arena_size,
+            descriptor_capacity,
+            false,
+            None,
+            precision,
+        )
     }
 
     /// Discrete GPU arena with explicit transfers; mapped memory on UMA.
@@ -4549,7 +4589,31 @@ impl<'a> Qwen3Ops<'a> {
                 "device arena size must be word aligned".into(),
             ));
         }
-        Self::new_with_arena(context, arena_size, descriptor_capacity, true, precision)
+        Self::new_with_arena(
+            context,
+            arena_size,
+            descriptor_capacity,
+            true,
+            None,
+            precision,
+        )
+    }
+
+    /// Full device scratch with a staging buffer sized only for the host I/O.
+    pub(crate) fn new_resident(
+        context: &'a VulkanContext,
+        layout: ArenaLayout,
+        descriptor_capacity: usize,
+        staging_size: usize,
+    ) -> Result<Self, VulkanError> {
+        Self::new_with_arena(
+            context,
+            layout.total_size(),
+            descriptor_capacity,
+            true,
+            Some(staging_size),
+            GpuPrecision::Fast,
+        )
     }
 
     fn new_with_arena(
@@ -4557,6 +4621,7 @@ impl<'a> Qwen3Ops<'a> {
         arena_size: usize,
         descriptor_capacity: usize,
         device_local: bool,
+        staging_size: Option<usize>,
         precision: GpuPrecision,
     ) -> Result<Self, VulkanError> {
         DISPATCH_TRACE_ENABLED.store(
@@ -4589,15 +4654,12 @@ impl<'a> Qwen3Ops<'a> {
         // pipeline the driver has already run.
         let pipelines = context.operator_pipelines()?;
 
-        let (arena, staging) =
-            match unsafe { context.allocate_operator_arena(arena_size, device_local) } {
-                Ok(buffers) => buffers,
-                Err(error) => {
-                    // The operator pipelines belong to the device and are
-                    // shared by every arena, so they survive this failure.
-                    return Err(error);
-                }
-            };
+        let (arena, staging) = unsafe {
+            match staging_size {
+                Some(size) => context.allocate_resident_arena(arena_size, size),
+                None => context.allocate_operator_arena(arena_size, device_local),
+            }?
+        };
 
         let pool_sizes = [vk::DescriptorPoolSize {
             ty: vk::DescriptorType::STORAGE_BUFFER,
@@ -4851,6 +4913,145 @@ impl<'a> Qwen3Ops<'a> {
             .counters
             .host_write_bytes
             .fetch_add((values.len() * 4) as u64, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Stage an input in the live submission. Each input uses its own
+    /// staging range so its bytes survive until the recorded copy runs.
+    pub(crate) fn record_host_write_f32(
+        &self,
+        commands: &TokenCommands<'_>,
+        region: ArenaRegion,
+        staging_offset: usize,
+        values: &[f32],
+    ) -> Result<(), VulkanError> {
+        let Some(staging) = self.staging else {
+            return self.write_f32(region, values);
+        };
+        self.f32_word(region, values.len(), "host write")?;
+        let bytes = f32_bytes(values.len())?;
+        if staging_offset % 4 != 0
+            || staging_offset
+                .checked_add(bytes)
+                .is_none_or(|end| end as u64 > staging.size)
+        {
+            return Err(VulkanError::UnsupportedShape(
+                "invalid staging write range".into(),
+            ));
+        }
+        if bytes == 0 {
+            return Ok(());
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                values.as_ptr(),
+                staging.mapped.add(staging_offset).cast(),
+                values.len(),
+            );
+            self.context
+                .flush_mapped(staging, staging_offset as u64, bytes as u64)?;
+            self.context.record_buffer_copy(
+                commands.command,
+                staging,
+                self.arena,
+                staging_offset as u64,
+                region.offset as u64,
+                bytes as u64,
+            );
+        }
+        self.context
+            .counters
+            .host_write_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Submit once and collect the result, including the final copy on a
+    /// discrete GPU. Keep the command guard until the mapped read completes.
+    pub(crate) fn submit_read_f32(
+        &self,
+        mut commands: TokenCommands<'_>,
+        region: ArenaRegion,
+        output: &mut [f32],
+    ) -> Result<(), VulkanError> {
+        self.f32_word(region, output.len(), "host read")?;
+        let Some(staging) = self.staging else {
+            // The fence orders execution, but shader writes must also become
+            // visible to the host before it reads the mapped logits.
+            unsafe {
+                let barrier = vk::MemoryBarrier::builder()
+                    .src_access_mask(
+                        vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE,
+                    )
+                    .dst_access_mask(vk::AccessFlags::HOST_READ);
+                self.context.device.cmd_pipeline_barrier(
+                    commands.command,
+                    vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::HOST,
+                    vk::DependencyFlags::empty(),
+                    std::slice::from_ref(&barrier),
+                    &[],
+                    &[],
+                );
+            }
+            self.context.submit_commands(&mut commands.guard)?;
+            output.copy_from_slice(self.read_f32(region, output.len())?);
+            return Ok(());
+        };
+        let bytes = f32_bytes(output.len())? as u64;
+        if bytes == 0 || bytes > staging.size {
+            return Err(VulkanError::UnsupportedShape(
+                "invalid staging read length".into(),
+            ));
+        }
+        unsafe {
+            self.context.record_buffer_copy(
+                commands.command,
+                self.arena,
+                staging,
+                region.offset as u64,
+                0,
+                bytes,
+            );
+            self.context.submit_commands(&mut commands.guard)?;
+            self.context.invalidate_mapped(staging, 0, bytes)?;
+            std::ptr::copy_nonoverlapping(staging.mapped.cast(), output.as_mut_ptr(), output.len());
+        }
+        self.context
+            .counters
+            .host_read_bytes
+            .fetch_add(bytes, Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub(crate) fn record_clear_logits(
+        &self,
+        commands: &TokenCommands<'_>,
+        output: ArenaRegion,
+    ) -> Result<(), VulkanError> {
+        self.byte_word(output, output.size, "logit sentinel")?;
+        debug_assert!(output.size.is_multiple_of(4));
+        unsafe {
+            self.context.device.cmd_fill_buffer(
+                commands.command,
+                self.arena.buffer,
+                output.offset as u64,
+                output.size as u64,
+                f32::NAN.to_bits(),
+            );
+            let barrier = vk::MemoryBarrier::builder()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_WRITE);
+            self.context.device.cmd_pipeline_barrier(
+                commands.command,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                std::slice::from_ref(&barrier),
+                &[],
+                &[],
+            );
+        }
         Ok(())
     }
 

@@ -17,7 +17,7 @@ from PIL import Image
 from transformers import AutoModelForImageTextToText, AutoProcessor
 
 from reference import load_native_weights
-from verify import backend_evidence, check_backend, request
+from verify import backend_evidence, backend_evidence_since, check_backend, request
 
 SYSTEM = ("Answer the question using the supplied context and candidate answers. "
           "Select the single best answer. Reply with only its letter label.")
@@ -83,6 +83,7 @@ def verify(args, compute, wanted):
                 with cli_log.open("w") as log:
                     response = subprocess.check_output([str(args.cli), *command, *flags], stderr=log, env=env, timeout=600)
                 cli = json.loads(response)
+                offset = log_path.stat().st_size
                 with request(port, route, body) as response:
                     http = json.load(response)["results"][0]
                 assert cli["choice"] == http["choice"] == max(wanted[case], key=wanted[case].get)
@@ -93,10 +94,12 @@ def verify(args, compute, wanted):
                                            list(http["probabilities"].values()), atol=1e-6, rtol=0)
                 report[case] = {"reference": wanted[case], "cli": cli["probabilities"], "http": http["probabilities"],
                                 "choice": cli["choice"], "max_abs": max(error_cli, error_http),
-                                "cli_backend": backend_evidence(cli_log.read_text())}
-                check_backend(report[case]["cli_backend"], compute, device=args.device and compute == "auto")
+                                "cli_backend": backend_evidence(cli_log.read_text()),
+                                "http_backend": backend_evidence_since(log_path, offset)}
+                for frontend in ("cli_backend", "http_backend"):
+                    check_backend(report[case][frontend], compute, device=args.device and compute == "auto",
+                                  image=case == "image", decode_steps=0)
             report["http_backend"] = backend_evidence(log_path.read_text())
-            check_backend(report["http_backend"], compute, device=args.device and compute == "auto")
             return report
         finally:
             server.terminate()

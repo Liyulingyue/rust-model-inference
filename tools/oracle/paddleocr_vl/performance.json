@@ -21,5 +21,291 @@
     "auto": {"samples": [5.0965, 5.0883, 5.0612], "median": 5.0883},
     "vulkan": {"samples": [5.8442, 5.8185, 5.8172], "median": 5.8185},
     "transformers_cpu": {"samples": [5.0993, 3.477, 3.3735], "median": 3.477}
+  },
+  "resident_decoder": {
+    "date": "2026-12-10",
+    "control_revision": "e599825e7bd487b87bc102a2d84a335a12e3afab",
+    "method": "Same case, host, threads and release-fast profile, with tracing disabled. Three CLI trials interleaved the control and resident builds and rotated backend order. Each SSE process handled four serial requests after /health, with first request and median of three subsequent requests reported separately. First delta refers to the first nonempty streamed text chunk.",
+    "load": "Background jobs and memory pressure varied during the session. All raw samples are retained. Compare only against the paired control for this run.",
+    "wall_clock_seconds": {
+      "operator_by_operator": {
+        "cpu": {
+          "samples": [
+            17.0423,
+            13.7335,
+            11.0371
+          ],
+          "median": 13.7335
+        },
+        "auto": {
+          "samples": [
+            16.4273,
+            14.1651,
+            7.3042
+          ],
+          "median": 14.1651
+        },
+        "vulkan": {
+          "samples": [
+            15.1723,
+            14.9976,
+            14.1895
+          ],
+          "median": 14.9976
+        }
+      },
+      "resident": {
+        "cpu": {
+          "samples": [
+            12.497,
+            13.4395,
+            9.5529
+          ],
+          "median": 12.497
+        },
+        "auto": {
+          "samples": [
+            14.118,
+            13.5832,
+            13.3276
+          ],
+          "median": 13.5832
+        },
+        "vulkan": {
+          "samples": [
+            13.8008,
+            12.4152,
+            13.0983
+          ],
+          "median": 13.0983
+        }
+      },
+      "transformers_cpu": {
+        "samples": [
+          10.707,
+          9.9807,
+          16.5255
+        ],
+        "median": 10.707
+      }
+    },
+    "sse_seconds": {
+      "operator_by_operator": {
+        "cpu": {
+          "first_request": {
+            "first_delta": 12.9478,
+            "after_first_delta": 0.7366,
+            "total": 13.6845
+          },
+          "subsequent_requests": {
+            "first_delta": {
+              "samples": [
+                13.1303,
+                13.0803,
+                11.9394
+              ],
+              "median": 13.0803
+            },
+            "after_first_delta": {
+              "samples": [
+                0.7057,
+                0.693,
+                0.6932
+              ],
+              "median": 0.6932
+            },
+            "total": {
+              "samples": [
+                13.836,
+                13.7733,
+                12.6326
+              ],
+              "median": 13.7733
+            }
+          }
+        },
+        "auto": {
+          "first_request": {
+            "first_delta": 18.1306,
+            "after_first_delta": 2.4678,
+            "total": 20.5984
+          },
+          "subsequent_requests": {
+            "first_delta": {
+              "samples": [
+                22.3377,
+                17.2723,
+                16.9582
+              ],
+              "median": 17.2723
+            },
+            "after_first_delta": {
+              "samples": [
+                2.0424,
+                2.8488,
+                2.5082
+              ],
+              "median": 2.5082
+            },
+            "total": {
+              "samples": [
+                24.3802,
+                20.121,
+                19.4664
+              ],
+              "median": 20.121
+            }
+          }
+        },
+        "vulkan": {
+          "first_request": {
+            "first_delta": 17.6399,
+            "after_first_delta": 1.6066,
+            "total": 19.2465
+          },
+          "subsequent_requests": {
+            "first_delta": {
+              "samples": [
+                16.7462,
+                46.99,
+                15.8693
+              ],
+              "median": 16.7462
+            },
+            "after_first_delta": {
+              "samples": [
+                1.6196,
+                1.4606,
+                1.4827
+              ],
+              "median": 1.4827
+            },
+            "total": {
+              "samples": [
+                18.3658,
+                48.4505,
+                17.3521
+              ],
+              "median": 18.3658
+            }
+          }
+        }
+      },
+      "resident": {
+        "cpu": {
+          "first_request": {
+            "first_delta": 9.781,
+            "after_first_delta": 0.5508,
+            "total": 10.3317
+          },
+          "subsequent_requests": {
+            "first_delta": {
+              "samples": [
+                7.2429,
+                7.2908,
+                69.915
+              ],
+              "median": 7.2908
+            },
+            "after_first_delta": {
+              "samples": [
+                0.5641,
+                0.5953,
+                0.6435
+              ],
+              "median": 0.5953
+            },
+            "total": {
+              "samples": [
+                7.8069,
+                7.8862,
+                70.5586
+              ],
+              "median": 7.8862
+            }
+          }
+        },
+        "auto": {
+          "first_request": {
+            "first_delta": 19.765,
+            "after_first_delta": 1.1014,
+            "total": 20.8663
+          },
+          "subsequent_requests": {
+            "first_delta": {
+              "samples": [
+                11.3904,
+                11.4645,
+                11.2288
+              ],
+              "median": 11.3904
+            },
+            "after_first_delta": {
+              "samples": [
+                1.0947,
+                1.0882,
+                1.092
+              ],
+              "median": 1.092
+            },
+            "total": {
+              "samples": [
+                12.4852,
+                12.5527,
+                12.3208
+              ],
+              "median": 12.4852
+            }
+          }
+        },
+        "vulkan": {
+          "first_request": {
+            "first_delta": 16.8146,
+            "after_first_delta": 1.2025,
+            "total": 18.0171
+          },
+          "subsequent_requests": {
+            "first_delta": {
+              "samples": [
+                9.7757,
+                9.7157,
+                9.6763
+              ],
+              "median": 9.7157
+            },
+            "after_first_delta": {
+              "samples": [
+                1.2133,
+                1.1521,
+                1.1129
+              ],
+              "median": 1.1521
+            },
+            "total": {
+              "samples": [
+                10.9891,
+                10.8678,
+                10.7892
+              ],
+              "median": 10.8678
+            }
+          }
+        }
+      }
+    },
+    "strict_vulkan_trace": {
+      "operator_by_operator": {
+        "cli_total_submissions": 2287,
+        "submissions_per_decode_step": 91
+      },
+      "resident": {
+        "cli_total_submissions": 596,
+        "submissions_per_decode_step": 1,
+        "prefill_chunk_rows": [
+          128,
+          29
+        ]
+      }
+    }
   }
 }

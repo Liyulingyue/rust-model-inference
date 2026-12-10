@@ -108,13 +108,13 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// Owns the mapped weights. Sessions have local F32 KV; a guard serializes
-/// use of the model's shared CPU compute pool.
+/// Owns the mapped weights and serializes requests through the compute pool.
+/// Each request starts with an empty logical F32 KV cache.
 pub struct Model {
     source: Box<dyn TensorSource>,
     tokenizer: Tokenizer,
     pool: Arc<ComputePool>,
-    request: Mutex<()>,
+    request: Mutex<decoder::DeviceCache>,
     attention_pool: rayon::ThreadPool,
     policy: ComputePolicy,
     max_context: usize,
@@ -187,7 +187,7 @@ impl Model {
             return Err("PaddleOCR-VL strict Vulkan conflicts with scalar-only diagnostics".into());
         }
         input::validate_tokenizer(&tokenizer)?;
-        decoder::Decoder::load(source.as_ref())?;
+        let decoder = decoder::Decoder::load(source.as_ref())?;
         vision::Vision::load(source.as_ref())?;
         let policy = if policy == ComputePolicy::Auto && crate::ops::scalar_mode() {
             eprintln!("compute requested=Auto backend=Cpu reason=scalar_diagnostics");
@@ -199,8 +199,9 @@ impl Model {
         let policy = match policy.context().map_err(|e| e.to_string())? {
             Some(context) => {
                 if policy == ComputePolicy::Vulkan {
-                    crate::vulkan::ops::require_online_attention(context)
-                        .map_err(|err| format!("PaddleOCR-VL strict Vulkan attention: {err}"))?;
+                    decoder
+                        .validate_device(context)
+                        .map_err(|err| format!("PaddleOCR-VL strict Vulkan: {err}"))?;
                 }
                 policy
             }
@@ -213,12 +214,13 @@ impl Model {
             }
             ComputePolicy::Cpu
         };
+        drop(decoder);
         let threads = threads.max(1);
         Ok(Self {
             source,
             tokenizer,
             pool: Arc::new(ComputePool::new(threads)),
-            request: Mutex::new(()),
+            request: Mutex::default(),
             attention_pool: rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
                 .build()
@@ -256,7 +258,7 @@ impl Model {
         sink: &mut dyn TokenSink,
     ) -> Result<GeneratedText, Error> {
         let max_tokens = input.max_tokens;
-        let _guard = self
+        let mut device_cache = self
             .request
             .lock()
             .map_err(|e| Error::Inference(e.to_string()))?;
@@ -272,6 +274,7 @@ impl Model {
                 self.policy,
                 rows,
                 rows + max_tokens - 1,
+                &mut device_cache,
             )
             .map_err(Error::Inference)?;
         let mut logits = session
@@ -361,7 +364,7 @@ impl Model {
                 }
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let _guard = self
+        let mut device_cache = self
             .request
             .lock()
             .map_err(|e| Error::Inference(e.to_string()))?;
@@ -371,7 +374,14 @@ impl Model {
             .map_err(Error::Inference)?;
         let rows = input.prompt.ids.len();
         let logits = decoder
-            .session(&self.pool, &self.attention_pool, self.policy, rows, rows)
+            .session(
+                &self.pool,
+                &self.attention_pool,
+                self.policy,
+                rows,
+                rows,
+                &mut device_cache,
+            )
             .and_then(|mut session| session.forward(hidden, &input.prompt.positions))
             .map_err(Error::Inference)?;
         Ok(ids.into_iter().map(|id| logits[id]).collect())

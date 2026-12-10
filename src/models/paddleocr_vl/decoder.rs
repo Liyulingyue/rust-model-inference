@@ -8,6 +8,9 @@ use crate::ops::rope::neox::rope_neox_apply_coefficients;
 use crate::ops::silu_mul_inplace;
 use std::sync::Arc;
 
+#[cfg(feature = "vulkan")]
+mod gpu;
+
 pub(super) const VOCAB: usize = 103424;
 const WIDTH: usize = HIDDEN;
 const DIM: usize = 128;
@@ -18,6 +21,7 @@ const KV_WIDTH: usize = KV_HEADS * DIM;
 const MLP: usize = 3072;
 const LAYERS: usize = 18;
 const EPS: f32 = 1e-5;
+const ROPE_THETA: f32 = 500000.0;
 
 struct Layer<'a> {
     attention_norm: Vec<f32>,
@@ -33,6 +37,14 @@ pub(super) struct Decoder<'a> {
     layers: Vec<Layer<'a>>,
     final_norm: Vec<f32>,
     head: Linear<'a>,
+}
+
+/// Owned by the model's request lock. GPU sessions borrow the slot so a
+/// failed arena can be released before allocating a CPU cache for replay.
+#[derive(Default)]
+pub(super) struct DeviceCache {
+    #[cfg(feature = "vulkan")]
+    decoder: Option<Box<gpu::Decoder>>,
 }
 
 impl<'a> Decoder<'a> {
@@ -86,7 +98,79 @@ impl<'a> Decoder<'a> {
         policy: ComputePolicy,
         prefill: usize,
         total: usize,
+        device_cache: &'m mut DeviceCache,
     ) -> Result<Session<'m, 'a>, String> {
+        #[cfg(feature = "vulkan")]
+        if let Some(context) = policy.context().map_err(|err| err.to_string())? {
+            let started = std::env::var_os("RMI_COMPUTE_TRACE")
+                .is_some()
+                .then(std::time::Instant::now);
+            let reused = device_cache
+                .decoder
+                .as_mut()
+                .is_some_and(|decoder| decoder.reset_if_fits(total));
+            if !reused {
+                device_cache.decoder = None;
+                match gpu::Decoder::new(self, context, policy, total.max(256)) {
+                    Ok(decoder) => device_cache.decoder = Some(Box::new(decoder)),
+                    Err(err) if policy == ComputePolicy::Auto => report_fallback(&err),
+                    Err(err) => return Err(err),
+                }
+            }
+            if device_cache.decoder.is_some() {
+                if let Some(started) = started {
+                    eprintln!(
+                        "paddleocr_vl.decoder setup reused={reused} elapsed_us={}",
+                        started.elapsed().as_micros()
+                    );
+                }
+                return Ok(Session {
+                    model: self,
+                    backend: SessionBackend::Vulkan(&mut device_cache.decoder),
+                    fallback: (policy == ComputePolicy::Auto).then(|| Replay {
+                        pool: Arc::clone(pool),
+                        attention_pool,
+                        prefill,
+                        total,
+                        hidden: Vec::new(),
+                        positions: Vec::new(),
+                    }),
+                });
+            }
+        }
+        #[cfg(not(feature = "vulkan"))]
+        {
+            let _ = device_cache;
+            policy.check_build()?;
+        }
+        Ok(Session {
+            model: self,
+            backend: SessionBackend::Cpu(Box::new(self.cpu_session(
+                pool,
+                attention_pool,
+                prefill,
+                total,
+            )?)),
+            #[cfg(feature = "vulkan")]
+            fallback: None,
+        })
+    }
+
+    #[cfg(feature = "vulkan")]
+    pub(super) fn validate_device(
+        &self,
+        context: &crate::vulkan::VulkanContext,
+    ) -> Result<(), String> {
+        gpu::Decoder::validate(self, context)
+    }
+
+    fn cpu_session<'m>(
+        &'m self,
+        pool: &Arc<ComputePool>,
+        attention_pool: &'m rayon::ThreadPool,
+        prefill: usize,
+        total: usize,
+    ) -> Result<CpuSession<'m, 'a>, String> {
         let mut bindings = Vec::with_capacity(LAYERS * 7);
         for layer in &self.layers {
             bindings.extend([
@@ -99,34 +183,58 @@ impl<'a> Decoder<'a> {
                 &layer.down,
             ]);
         }
-        Ok(Session {
+        let policy = ComputePolicy::Cpu;
+        Ok(CpuSession {
             model: self,
             attention_pool,
             ctx: executor(&bindings, prefill, pool, policy)?,
-            // The vocabulary projection runs only on the final row. Keep its
-            // device arena separate so prefill does not size it for 128 rows.
+            // The vocabulary projection runs only on the final row.
             head: executor(&[&self.head], 1, pool, policy)?,
             attention: Attention::new(policy, (prefill * Q_WIDTH, total * KV_WIDTH))?,
             cache: std::array::from_fn(|_| Cache::default()),
-            freqs: std::array::from_fn(|i| 500000.0_f32.powf(-((2 * i) as f32) / DIM as f32)),
+            freqs: rope_frequencies(),
         })
     }
 }
 
-#[derive(Default)]
-struct Cache {
-    k: Vec<f32>,
-    v: Vec<f32>,
+#[cfg(feature = "vulkan")]
+fn report_fallback(reason: &str) {
+    eprintln!("compute requested=Auto scope=paddleocr_vl.decoder backend=Cpu reason={reason}");
+}
+
+enum SessionBackend<'m, 'w> {
+    Cpu(Box<CpuSession<'m, 'w>>),
+    #[cfg(feature = "vulkan")]
+    Vulkan(&'m mut Option<Box<gpu::Decoder>>),
+}
+
+#[cfg(feature = "vulkan")]
+struct Replay<'a> {
+    pool: Arc<ComputePool>,
+    attention_pool: &'a rayon::ThreadPool,
+    prefill: usize,
+    total: usize,
+    hidden: Vec<f32>,
+    positions: Vec<[usize; 3]>,
+}
+
+#[cfg(feature = "vulkan")]
+impl Replay<'_> {
+    fn append(&mut self, hidden: Vec<f32>, positions: &[[usize; 3]]) {
+        if self.hidden.is_empty() {
+            self.hidden = hidden;
+        } else {
+            self.hidden.extend(hidden);
+        }
+        self.positions.extend_from_slice(positions);
+    }
 }
 
 pub(super) struct Session<'m, 'w> {
     model: &'m Decoder<'w>,
-    attention_pool: &'m rayon::ThreadPool,
-    ctx: LinearExecutor<'m, 'w>,
-    head: LinearExecutor<'m, 'w>,
-    attention: Attention,
-    cache: [Cache; LAYERS],
-    freqs: [f32; DIM / 2],
+    backend: SessionBackend<'m, 'w>,
+    #[cfg(feature = "vulkan")]
+    fallback: Option<Replay<'m>>,
 }
 
 impl Session<'_, '_> {
@@ -136,16 +244,101 @@ impl Session<'_, '_> {
 
     pub fn forward(
         &mut self,
+        hidden: Vec<f32>,
+        positions: &[[usize; 3]],
+    ) -> Result<Vec<f32>, String> {
+        if positions.is_empty() || hidden.len() != positions.len() * WIDTH {
+            return Err("PaddleOCR-VL decoder input shape mismatch".into());
+        }
+        let logits = match &mut self.backend {
+            SessionBackend::Cpu(cpu) => cpu.forward(hidden, positions),
+            #[cfg(feature = "vulkan")]
+            SessionBackend::Vulkan(device) => match device
+                .as_mut()
+                .ok_or_else(|| "PaddleOCR-VL Vulkan decoder session failed".to_owned())?
+                .forward(&hidden, positions)
+            {
+                Ok(logits) => {
+                    if let Some(replay) = &mut self.fallback {
+                        replay.append(hidden, positions);
+                    }
+                    Ok(logits)
+                }
+                Err(error) => {
+                    **device = None;
+                    let Some(mut replay) = self.fallback.take() else {
+                        return Err(error);
+                    };
+                    // Rebuild from the accepted inputs. This also recovers from
+                    // partial device writes without consuming any uncommitted KV.
+                    report_fallback(&error);
+                    replay.append(hidden, positions);
+                    let mut cpu = self.model.cpu_session(
+                        &replay.pool,
+                        replay.attention_pool,
+                        replay.prefill,
+                        replay.total,
+                    )?;
+                    let logits = cpu.replay(&mut replay.hidden, &replay.positions)?;
+                    self.backend = SessionBackend::Cpu(Box::new(cpu));
+                    Ok(logits)
+                }
+            },
+        }?;
+        trace("paddleocr_vl.logits", None, &[VOCAB], &logits);
+        Ok(logits)
+    }
+}
+
+#[derive(Default)]
+struct Cache {
+    k: Vec<f32>,
+    v: Vec<f32>,
+}
+
+struct CpuSession<'m, 'w> {
+    model: &'m Decoder<'w>,
+    attention_pool: &'m rayon::ThreadPool,
+    ctx: LinearExecutor<'m, 'w>,
+    head: LinearExecutor<'m, 'w>,
+    attention: Attention,
+    cache: [Cache; LAYERS],
+    freqs: [f32; DIM / 2],
+}
+
+impl CpuSession<'_, '_> {
+    fn forward(
+        &mut self,
         mut hidden: Vec<f32>,
         positions: &[[usize; 3]],
     ) -> Result<Vec<f32>, String> {
+        self.forward_layers(&mut hidden, positions)?;
+        self.logits(&hidden)
+    }
+
+    #[cfg(feature = "vulkan")]
+    fn replay(&mut self, hidden: &mut [f32], positions: &[[usize; 3]]) -> Result<Vec<f32>, String> {
+        for (block, pos) in hidden
+            .chunks_mut(gpu::PREFILL_ROWS * WIDTH)
+            .zip(positions.chunks(gpu::PREFILL_ROWS))
+        {
+            self.forward_layers(block, pos)?;
+        }
+        self.logits(hidden)
+    }
+
+    fn forward_layers(
+        &mut self,
+        hidden: &mut [f32],
+        positions: &[[usize; 3]],
+    ) -> Result<(), String> {
         let rows = positions.len();
         let rope: Vec<_> = positions
             .iter()
             .map(|pos| text_rope(*pos, &self.freqs))
             .collect();
         for (index, (layer, cache)) in self.model.layers.iter().zip(&mut self.cache).enumerate() {
-            let input = rms_norm_rows(&hidden, rows, &layer.attention_norm, EPS)?;
+            let input = rms_norm_rows(hidden, rows, &layer.attention_norm, EPS)?;
             let [mut q, mut k, v] = project(layer.qkv.each_ref(), &mut self.ctx, &input)?;
             for ((q, k), (cos, sin)) in q
                 .chunks_exact_mut(Q_WIDTH)
@@ -170,21 +363,25 @@ impl Session<'_, '_> {
                 self.attention
                     .forward(self.attention_pool, &q, &cache.k, &cache.v, spec)?;
             let output = projection(&layer.out, &mut self.ctx, &mixed)?;
-            add_residual(&mut hidden, &output);
-            let input = rms_norm_rows(&hidden, rows, &layer.ffn_norm, EPS)?;
+            add_residual(hidden, &output);
+            let input = rms_norm_rows(hidden, rows, &layer.ffn_norm, EPS)?;
             let [gate, mut up] = project(layer.gate_up.each_ref(), &mut self.ctx, &input)?;
             silu_mul_inplace(&gate, &mut up);
             let output = projection(&layer.down, &mut self.ctx, &up)?;
-            add_residual(&mut hidden, &output);
+            add_residual(hidden, &output);
             trace(
                 "paddleocr_vl.decoder_layer",
                 Some(index),
                 &[rows, WIDTH],
-                &hidden,
+                hidden,
             );
         }
+        Ok(())
+    }
+
+    fn logits(&mut self, hidden: &[f32]) -> Result<Vec<f32>, String> {
         let last = rms_norm_rows(
-            &hidden[(rows - 1) * WIDTH..],
+            &hidden[hidden.len() - WIDTH..],
             1,
             &self.model.final_norm,
             EPS,
@@ -193,9 +390,12 @@ impl Session<'_, '_> {
         if logits.iter().any(|v| !v.is_finite()) {
             return Err("Non-finite PaddleOCR-VL logits".into());
         }
-        trace("paddleocr_vl.logits", None, &[VOCAB], &logits);
         Ok(logits)
     }
+}
+
+fn rope_frequencies() -> [f32; DIM / 2] {
+    std::array::from_fn(|i| ROPE_THETA.powf(-((2 * i) as f32) / DIM as f32))
 }
 
 fn text_rope(pos: [usize; 3], freqs: &[f32; DIM / 2]) -> ([f32; DIM / 2], [f32; DIM / 2]) {
@@ -225,5 +425,94 @@ mod tests {
         assert_eq!(sin[..16], [0.0; 16]);
         assert!(sin[16..40].iter().all(|x| (x - 1.0_f32.sin()).abs() < 1e-7));
         assert!(sin[40..].iter().all(|x| (x - 2.0_f32.sin()).abs() < 1e-7));
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    #[ignore = "requires Vulkan and RMI_PADDLEOCR_VL_MODEL pointing at the original directory"]
+    fn resident_decoder_replays_after_partial_prefill_and_decode_failures() {
+        const ROWS: usize = gpu::PREFILL_ROWS + 2;
+        let root = std::path::PathBuf::from(std::env::var_os("RMI_PADDLEOCR_VL_MODEL").unwrap());
+        let source =
+            crate::format::safetensors::SafetensorSource::open(&[root.join("model.safetensors")])
+                .unwrap();
+        let model = Decoder::load(&source).unwrap();
+        let pool = Arc::new(ComputePool::new(4));
+        let attention = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let ids: Vec<_> = (0..ROWS).map(|i| 23 + i as u32 % 7).collect();
+        let hidden = model.embed(&ids).unwrap();
+        let positions: Vec<_> = (0..ROWS).map(|i| [i / 2, i % 9, i % 16]).collect();
+        let ctx = ComputePolicy::Vulkan.context().unwrap().unwrap();
+        let inject = |session: &mut Session<'_, '_>, row| {
+            let SessionBackend::Vulkan(slot) = &mut session.backend else {
+                panic!("expected a resident device session");
+            };
+            slot.as_mut().unwrap().fail_after_row(row);
+        };
+        let compare = |actual: &[f32], expected: &[f32]| {
+            assert_eq!(
+                crate::ops::argmax_f32(actual),
+                crate::ops::argmax_f32(expected)
+            );
+            let error: f64 = actual
+                .iter()
+                .zip(expected)
+                .map(|(&a, &b)| f64::from(a - b).powi(2))
+                .sum();
+            let norm: f64 = expected.iter().map(|&b| f64::from(b).powi(2)).sum();
+            assert!((error / norm).sqrt() <= 0.003);
+        };
+
+        let mut cache = DeviceCache::default();
+        let mut cpu = model
+            .session(
+                &pool,
+                &attention,
+                ComputePolicy::Cpu,
+                ROWS,
+                ROWS + 2,
+                &mut cache,
+            )
+            .unwrap();
+        let first = cpu.forward(hidden.clone(), &positions).unwrap();
+        let second = cpu.step(23, ROWS).unwrap();
+        let third = cpu.step(24, ROWS + 1).unwrap();
+        let mut cache = DeviceCache::default();
+        for policy in [ComputePolicy::Vulkan, ComputePolicy::Auto] {
+            let mut tested = model
+                .session(&pool, &attention, policy, ROWS, ROWS + 2, &mut cache)
+                .unwrap();
+            inject(&mut tested, gpu::PREFILL_ROWS);
+            let before = ctx.submission_count();
+            let result = tested.forward(hidden.clone(), &positions);
+            assert!(
+                ctx.submission_count() >= before + 2,
+                "failure must follow partial GPU work"
+            );
+            if policy == ComputePolicy::Vulkan {
+                assert!(result.unwrap_err().contains("injected dense GPU failure"));
+            } else {
+                compare(&result.unwrap(), &first);
+                compare(&tested.step(23, ROWS).unwrap(), &second);
+            }
+        }
+        let mut tested = model
+            .session(
+                &pool,
+                &attention,
+                ComputePolicy::Auto,
+                ROWS,
+                ROWS + 2,
+                &mut cache,
+            )
+            .unwrap();
+        compare(&tested.forward(hidden, &positions).unwrap(), &first);
+        inject(&mut tested, 0);
+        compare(&tested.step(23, ROWS).unwrap(), &second);
+        assert!(matches!(tested.backend, SessionBackend::Cpu(_)));
+        compare(&tested.step(24, ROWS + 1).unwrap(), &third);
     }
 }

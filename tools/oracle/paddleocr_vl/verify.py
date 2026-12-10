@@ -63,19 +63,54 @@ def backend_evidence(stderr):
     for scope, backend in re.findall(r"scope=(\S+) backend=(Cpu|Vulkan) rows=", stderr):
         tag = f"{scope}/{backend}"
         scopes[tag] = scopes.get(tag, 0) + 1
-    return {"scopes": scopes, "submissions": max(map(int, re.findall(r"submissions: (\d+)", stderr)), default=0)}
+    decoder = [
+        {"phase": phase, "rows": int(rows), "submissions": int(submissions)}
+        for phase, rows, submissions in re.findall(
+            r"paddleocr_vl\.decoder phase=(prefill|decode) rows=(\d+) submissions=(\d+)", stderr
+        )
+    ]
+    decoder_fallbacks = re.findall(r"scope=paddleocr_vl\.decoder backend=Cpu reason=([^\r\n]*)", stderr)
+    return {
+        "scopes": scopes,
+        "submissions": max(map(int, re.findall(r"submissions: (\d+)", stderr)), default=0),
+        "decoder": decoder,
+        "decoder_fallbacks": decoder_fallbacks,
+    }
 
 
-def check_backend(evidence, policy, *, device=False, fallback=False):
+def backend_evidence_since(log_path, offset):
+    """Read the trace appended during one request using its starting byte offset."""
+    with log_path.open("rb") as log:
+        log.seek(offset)
+        return backend_evidence(log.read().decode("utf-8", errors="replace"))
+
+
+def check_backend(evidence, policy, *, device=False, fallback=False, image=True,
+                  prefill_rows=None, decode_steps=None):
     scopes = evidence["scopes"]
     if device or policy == "vulkan":
-        assert scopes.get("host_linear/Vulkan", 0), evidence
-        assert scopes.get("paddleocr_vl.attention/Vulkan", 0), evidence
+        assert not evidence.get("decoder_fallbacks"), evidence
+        chunks = evidence["decoder"]
+        assert scopes.get("paddleocr_vl.decoder/Vulkan", 0) == len(chunks) > 0, evidence
+        assert all(1 <= chunk["submissions"] <= 3 for chunk in chunks), evidence
+        prefill = [chunk for chunk in chunks if chunk["phase"] == "prefill"]
+        decode = [chunk for chunk in chunks if chunk["phase"] == "decode"]
+        assert prefill and chunks == prefill + decode, evidence
+        assert all(chunk["rows"] > 0 for chunk in prefill), evidence
+        assert all(chunk["rows"] == 1 for chunk in decode), evidence
+        if prefill_rows is not None:
+            assert sum(chunk["rows"] for chunk in prefill) == prefill_rows, (prefill_rows, evidence)
+        if decode_steps is not None:
+            assert len(decode) == decode_steps, (decode_steps, evidence)
+        if image:
+            assert scopes.get("host_linear/Vulkan", 0), evidence
+            assert scopes.get("paddleocr_vl.attention/Vulkan", 0), evidence
         assert evidence["submissions"] > 0, evidence
     if policy == "vulkan":
         assert all(name.endswith("/Vulkan") for name in scopes), evidence
     if fallback or policy == "cpu":
         assert scopes.get("host_linear/Cpu", 0) and scopes.get("paddleocr_vl.attention/Cpu", 0), evidence
+        assert not evidence["decoder"], evidence
         assert all(name.endswith("/Cpu") for name in scopes), evidence
         assert evidence["submissions"] == 0, evidence
 
@@ -130,17 +165,20 @@ def run_http(args, env, benchmark):
             else:
                 raise TimeoutError("server startup")
             timings = {}
+            evidence_by_mode = {}
             raw_image = args.image.read_bytes()
             encoded = "data:image/png;base64," + base64.b64encode(raw_image).decode("ascii")
             body = {"image": encoded, "task": "ocr" if args.sample == "resize" else args.sample,
                     "max_tokens": args.max_tokens}
             for mode in ("json", "sse") if args.stream else ("json",):
+                offset = stderr.stat().st_size
                 start = time.perf_counter()
                 with request(port, "/v1/ocr/elements", dict(body, stream=mode == "sse")) as response:
                     raw = response.read().decode()
                     if mode == "sse":
                         assert response.headers.get_content_type() == "text/event-stream"
                 timings[mode] = time.perf_counter() - start
+                evidence_by_mode[mode] = backend_evidence_since(stderr, offset)
                 (args.output / f"http.{mode}").write_text(raw, encoding="utf-8")
                 output = json.loads(raw) if mode == "json" else parse_stream(raw)
                 if output != benchmark:
@@ -161,7 +199,7 @@ def run_http(args, env, benchmark):
                             raise AssertionError(f"{path} unexpectedly returned {response.status}")
                     except HTTPError as error:
                         assert error.code == code, (path, error.code, error.read())
-            return timings
+            return timings, evidence_by_mode
         finally:
             server.terminate()
 
@@ -183,7 +221,7 @@ def main():
     parser.add_argument("--stream", action="store_true")
     parser.add_argument("--errors", action="store_true")
     target = parser.add_mutually_exclusive_group()
-    target.add_argument("--device", action="store_true", help="require actual Vulkan attention and projections")
+    target.add_argument("--device", action="store_true", help="require the resident Vulkan decoder and device vision operators")
     target.add_argument("--fallback", action="store_true", help="require Auto to use CPU only")
     parser.add_argument("--stdin", action="store_true")
     args = parser.parse_args()
@@ -229,7 +267,7 @@ def main():
         cpu = trace_arrays(args.cpu_trace)
         report["cpu_logits"] = metrics(logits, np.stack(cpu["logits"]))
     if args.http:
-        report["http_seconds"] = run_http(args, base_env, output)
+        report["http_seconds"], report["http_by_mode"] = run_http(args, base_env, output)
         report["http"] = backend_evidence((args.output / "server.stderr").read_text())
     (args.output / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
     print(json.dumps(report, ensure_ascii=False), flush=True)
@@ -238,8 +276,10 @@ def main():
     for measures in (nr, report.get("cpu_logits", nr)):
         assert measures["max_rrmse"] <= LOGIT_RRMSE and measures["min_cosine"] >= LOGIT_COSINE, measures
     assert pixel_max_abs <= 2.0 / 255 + 1e-6, pixel_max_abs
-    for frontend in ("cli", "http") if args.http else ("cli",):
-        check_backend(report[frontend], args.compute, device=args.device, fallback=args.fallback)
+    # The prefill logits predict the first output ID, including when it is EOS.
+    for evidence in (report["cli"], *report.get("http_by_mode", {}).values()):
+        check_backend(evidence, args.compute, device=args.device, fallback=args.fallback,
+                      prefill_rows=len(reference["prompt_ids"]), decode_steps=len(ids) - 1)
 
 
 if __name__ == "__main__":
