@@ -385,6 +385,18 @@ impl RealFft {
             let imaginary = self.output[bin * 2 + 1];
             // No fused multiply-add, so the power spectrum matches
             // llama.cpp bit for bit.
+            //
+            // `mul_add` would be one `vfmadd` instead of `vmul` + `vadd`, so
+            // this is the one place where the aligned form is *slower*: the
+            // mel of 30 s of audio costs 146.55 ms here against 145.93 ms
+            // with the fused multiply-add, and the whole audio tower of that
+            // clip costs 88.55 s -- the difference is 0.0007%. The
+            // Jina v5 Omni audio tower's declared reference is
+            // `llama.cpp @ b96806d` (`docs/MODEL_LIST.md`), and the fused
+            // form drifts to a relative 3.9e-3 on the projection, so the
+            // unfused form is what the tower has to use.
+            // See `docs/develop/GGML_PARITY_BOUNDARY.md` for the whole
+            // alignment's cost table.
             *value = real * real + imaginary * imaginary;
         }
     }
@@ -484,7 +496,9 @@ fn fft_real(
                 let value = input[input_offset + index];
                 // No fused multiply-add: llama.cpp's DFT keeps the separate
                 // multiply and add, and the jina audio oracle compares raw
-                // F32 bits.
+                // F32 bits. The fused form is faster and the difference is
+                // 0.0007% of the audio tower -- see the cost table in
+                // `docs/develop/GGML_PARITY_BOUNDARY.md`.
                 real += value * cos[table];
                 imaginary += (-value) * sin[table];
             }
@@ -516,6 +530,12 @@ fn fft_real(
         let odd_imaginary = output[odd + k * 2 + 1];
         let even_real = output[even + k * 2];
         let even_imaginary = output[even + k * 2 + 1];
+        // The separate multiply and add are deliberate: llama.cpp's DFT
+        // keeps them apart, and a fused multiply-add here is what costs the
+        // Jina v5 Omni audio tower its bit equality with its declared
+        // reference (`llama.cpp @ b96806d`). The cost of that choice is
+        // 0.0007% of the tower -- see the cost table in
+        // `docs/develop/GGML_PARITY_BOUNDARY.md`.
         output[output_offset + k * 2] = even_real + real * odd_real - imaginary * odd_imaginary;
         output[output_offset + k * 2 + 1] =
             even_imaginary + real * odd_imaginary + imaginary * odd_real;
