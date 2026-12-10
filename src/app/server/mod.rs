@@ -5,6 +5,7 @@ mod audio_speech;
 mod auk;
 mod decision;
 mod diffusion;
+mod element_recognition;
 mod encoding;
 mod flung;
 mod forecast;
@@ -109,6 +110,7 @@ enum Backend {
     /// text routes and adds the image prediction route.
     WeVisOne(WeVisOneBackend),
     UnlimitedOcr(UnlimitedOcrBackend),
+    PaddleOcrVl(Arc<crate::models::paddleocr_vl::Model>),
     UnlimitedSvg(Arc<crate::models::unlimited_svg::Model>),
     Idol(IdolBackend),
     Embedding(EmbeddingBackend),
@@ -149,6 +151,7 @@ impl Backend {
             Self::Text(_) | Self::WeVisOne(_) | Self::AudioChat(_) => "text",
             Self::Flung(_) => "flung",
             Self::UnlimitedOcr(_) => "unlimited-ocr",
+            Self::PaddleOcrVl(_) => "paddleocr_vl",
             Self::UnlimitedSvg(_) => "unlimited-svg",
             Self::Embedding(_) => "embedding",
             Self::Asr(_) => "asr",
@@ -2255,6 +2258,9 @@ pub fn run_server() {
     {
         println!("{USAGE}");
         println!("\nImage super-resolution: --image-upscale --model <ImageSR directory|GGUF> [--vae <VAE directory>] serves POST /v1/images/upscale with an inline base64 image");
+        println!(
+            "PaddleOCR-VL exposes POST /v1/ocr/elements with image, task and optional stream."
+        );
         println!("Unlimited-SVG exposes POST /v1/images/vectorizations with image_base64 and optional max_tokens.");
         return;
     }
@@ -2315,10 +2321,22 @@ pub fn run_server() {
         eprintln!("{error}");
         std::process::exit(2);
     }
+    let ming_directory =
+        !options.image_upscale && ming_image::is_checkpoint_directory(&options.model);
+    let source = if ming_directory {
+        None
+    } else {
+        crate::format::ggufrs::open_model_source(&options.model, ComponentRole::Llm).ok()
+    };
+    let element_invocation = crate::models::paddleocr_vl::matches_directory(&options.model)
+        || source
+            .as_deref()
+            .is_some_and(crate::models::paddleocr_vl::matches_source);
+    let source = source.filter(|_| element_invocation || !options.image_upscale);
     // `--tts` validation requires non-empty `--prompt` and `--out`, but the
     // server receives both over HTTP. Inject placeholders so validation
     // passes; the real values come from `/v1/audio/speech` requests.
-    if options.tts {
+    if options.tts && !element_invocation {
         if options.prompt.as_deref().is_none_or(str::is_empty) {
             options.prompt = Some("placeholder".to_string());
         }
@@ -2332,13 +2350,6 @@ pub fn run_server() {
             options.max_tokens = Some(128);
         }
     }
-    let ming_directory =
-        !options.image_upscale && ming_image::is_checkpoint_directory(&options.model);
-    let source = if options.image_upscale || ming_directory {
-        None
-    } else {
-        crate::format::ggufrs::open_model_source(&options.model, ComponentRole::Llm).ok()
-    };
     let image_arch = source.as_deref().map(crate::app::arch_of);
     let iris_invocation = source
         .as_deref()
@@ -2358,7 +2369,9 @@ pub fn run_server() {
             }),
         )
     } else {
-        let validation = if iris_invocation {
+        let validation = if element_invocation {
+            crate::app::element_recognition::validate_options(&options)
+        } else if iris_invocation {
             crate::app::iris_video::validate_iris_flags(&options, true)
         } else if video_invocation {
             crate::app::video_generation::options(&options, true).map(|_| ())
@@ -2386,20 +2399,25 @@ pub fn run_server() {
         std::process::exit(1);
     }
 
-    let _compute_scope = configure_gpu(&options).unwrap_or_else(|error| {
-        eprintln!("{error}");
-        std::process::exit(2);
+    // Element recognition owns its compute policy and pools.
+    let _compute_scope = (!element_invocation).then(|| {
+        let scope = configure_gpu(&options).unwrap_or_else(|error| {
+            eprintln!("{error}");
+            std::process::exit(2);
+        });
+        let available = std::thread::available_parallelism()
+            .map(|value| value.get())
+            .unwrap_or(1);
+        crate::app::cli::init_rayon_global_pool(crate::app::resolve_thread_count(
+            options.threads,
+            available,
+        ));
+        scope
     });
-    // The forecaster's CPU projections run on the rayon global pool, so
-    // the requested thread count has to reach it.
-    let available = std::thread::available_parallelism()
-        .map(|value| value.get())
-        .unwrap_or(1);
-    crate::app::cli::init_rayon_global_pool(crate::app::resolve_thread_count(
-        options.threads,
-        available,
-    ));
-    let backend = if let Some(defaults) = ming_defaults {
+    let backend = if element_invocation {
+        crate::app::element_recognition::load(&options, source)
+            .map(|model| Arc::new(Backend::PaddleOcrVl(Arc::new(model))))
+    } else if let Some(defaults) = ming_defaults {
         image_generation::build_ming(&options, source, defaults)
             .map(|model| Arc::new(Backend::MingImage(model)))
     } else {
@@ -2419,7 +2437,10 @@ pub fn run_server() {
         );
         std::process::exit(2);
     }
-    let model_name = if matches!(backend.as_ref(), Backend::MingImage(_)) && options.model.is_dir()
+    let model_name = if matches!(
+        backend.as_ref(),
+        Backend::MingImage(_) | Backend::PaddleOcrVl(_)
+    ) && options.model.is_dir()
     {
         options.model.file_name()
     } else {
@@ -2508,6 +2529,7 @@ pub fn run_server() {
             post(prediction::prediction).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
         ),
         Backend::UnlimitedOcr(_) => router.merge(api::routes()),
+        Backend::PaddleOcrVl(_) => router.merge(element_recognition::routes()),
         Backend::UnlimitedSvg(_) => router.route(
             "/v1/images/vectorizations",
             post(image_vectorization::generate).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),

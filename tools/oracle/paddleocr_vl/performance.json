@@ -1,0 +1,25 @@
+{
+  "date": "2026-12-10",
+  "host": {"cpu": "Apple M4", "ram_gib": 16, "os": "macOS 27.2.1 (26B131)", "arch": "aarch64"},
+  "runtime": {"rust_profile": "release-fast", "vulkan_loader": "1.4.363", "driver": "MoltenVK 1.4.2", "transformers": "5.25.0", "pytorch": "2.15.0"},
+  "case": {
+    "weights": "original BF16 safetensors",
+    "weight_sha256": "f81de9c1db9fa5efcc0e7b330ae139303293706c071bbaeea2b0e8cd21c66b61",
+    "fixture_sha256": "da61b2133f7839a0079f81a855a282e94f8767637b14d2ab29308a0552ea21d2",
+    "image_wh": [448, 252],
+    "batch": 1,
+    "threads": 4,
+    "prompt": "OCR:",
+    "prompt_tokens": 157,
+    "max_new_tokens": 24,
+    "generated_tokens_including_eos": 18,
+    "activation_and_kv": "F32"
+  },
+  "method": "Whole-process wall clock in seconds including startup, weight loading, image preprocessing and greedy generation. Three untraced runs per runtime.",
+  "wall_clock_seconds": {
+    "cpu": {"samples": [7.7094, 7.0676, 6.9812], "median": 7.0676},
+    "auto": {"samples": [5.0965, 5.0883, 5.0612], "median": 5.0883},
+    "vulkan": {"samples": [5.8442, 5.8185, 5.8172], "median": 5.8185},
+    "transformers_cpu": {"samples": [5.0993, 3.477, 3.3735], "median": 3.477}
+  }
+}
