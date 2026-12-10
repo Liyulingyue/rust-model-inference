@@ -517,3 +517,15 @@ impl Model {
             .map_err(|e| e.to_string())
     }
 }
+
+/// How many dispatches the shared device session has recorded.
+///
+/// The device path pays a fixed cost per dispatch, so the count is what
+/// decides whether a projection deserves a kernel of its own or whether it
+/// should ride along with another one.
+pub(super) fn session_dispatch_count(model: &Model) -> Result<u32, String> {
+    let session = PivoDevice::session(model)?;
+    Ok(session
+        .as_ref()
+        .map_or(0, |device| device.runtime.dispatch_count()))
+}

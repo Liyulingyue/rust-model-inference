@@ -3229,12 +3229,28 @@ pub(crate) struct PivoRuntime {
     bias: ArenaRegion,
     weight_used: usize,
     bias_used: usize,
+    /// How many dispatches the encoder has recorded.
+    ///
+    /// The device path pays a fixed cost per dispatch, so the count is what
+    /// decides whether a projection is worth a kernel of its own or whether it
+    /// should ride along with another one.
+    dispatches: std::cell::Cell<u32>,
 }
 
 impl PivoRuntime {
     /// The device context the runtime records into.
     pub(crate) fn context(&self) -> &'static VulkanContext {
         self.ops.context
+    }
+
+    /// How many dispatches the encoder recorded since the runtime was built.
+    pub(crate) fn dispatch_count(&self) -> u32 {
+        self.dispatches.get()
+    }
+
+    /// Count one recorded dispatch.
+    fn count_dispatch(&self) {
+        self.dispatches.set(self.dispatches.get().saturating_add(1));
     }
 
     pub(crate) fn new(
@@ -3282,6 +3298,7 @@ impl PivoRuntime {
             bias: regions[13],
             weight_used: 0,
             bias_used: 0,
+            dispatches: std::cell::Cell::new(0),
         })
     }
 
@@ -3389,6 +3406,7 @@ impl PivoRuntime {
         ];
         let dispatch = [n_out.div_ceil(64) as u32, 1, rows as u32];
         self.check_grid(dispatch, "pivo_linear")?;
+        self.count_dispatch();
         self.ops.record_linear_dispatch(
             &commands,
             PIVO_LINEAR,
@@ -3426,6 +3444,7 @@ impl PivoRuntime {
         ];
         let dispatch = super::dispatch_grid(rows, &self.ops.context.limits)?;
         self.check_grid([dispatch.0, dispatch.1, 1], "pivo_rms_norm")?;
+        self.count_dispatch();
         self.ops.record_linear_dispatch(
             &commands,
             PIVO_RMS_NORM,
@@ -3461,6 +3480,7 @@ impl PivoRuntime {
         let total = rows * units * 12;
         let dispatch = [total.div_ceil(64) as u32, 1, 1];
         self.check_grid(dispatch, "pivo_rope")?;
+        self.count_dispatch();
         self.ops.record_linear_dispatch(
             &commands,
             PIVO_ROPE,
@@ -3518,6 +3538,7 @@ impl PivoRuntime {
         ];
         let dispatch = [q_heads as u32, rows as u32, 1];
         self.check_grid(dispatch, "pivo_attention")?;
+        self.count_dispatch();
         self.ops.record_linear_dispatch(
             &commands,
             PIVO_ATTENTION,
@@ -3569,6 +3590,7 @@ impl PivoRuntime {
         ];
         let dispatch = [out_channels.div_ceil(64) as u32, out_frames as u32, 1];
         self.check_grid(dispatch, "pivo_conv1d")?;
+        self.count_dispatch();
         self.ops.record_linear_dispatch(
             &commands,
             PIVO_CONV1D,
@@ -3597,6 +3619,7 @@ impl PivoRuntime {
         ];
         let dispatch = [count.div_ceil(64) as u32, 1, 1];
         self.check_grid(dispatch, "pivo_swiglu")?;
+        self.count_dispatch();
         self.ops.record_linear_dispatch(
             &commands,
             PIVO_SWIGLU,
@@ -3621,6 +3644,7 @@ impl PivoRuntime {
         ];
         let dispatch = [count.div_ceil(64) as u32, 1, 1];
         self.check_grid(dispatch, "pivo_silu")?;
+        self.count_dispatch();
         self.ops.record_linear_dispatch(
             &commands,
             PIVO_SILU,
@@ -3639,6 +3663,7 @@ impl PivoRuntime {
         addition: ArenaRegion,
         count: usize,
     ) -> Result<(), VulkanError> {
+        self.count_dispatch();
         self.ops.record_add(&commands, target, addition, count)?;
         Ok(())
     }

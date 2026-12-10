@@ -377,12 +377,57 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       而小投影留在 CPU 正是当前设计意图。
       详见 [TODO-066](#todo-066-严格-vulkan-抓不到投影静默回落-cpu)。
 
-- [ ] **PiVo 编码器的投影换用共享的 F32 分块 GEMM** — 手写的 `pivo_linear` 是
-      「一 lane 一输出列」的朴素版，边际成本 0.126 ms/token，比宿主的 0.071 ms/token
-      还贵 1.8×；共享层已有 `float_matmul_tiled`（分块 + 合并读 + FMA，三组权重
-      一次 dispatch），换过去**不需要新 shader**。**不要做块级融合**：融合只砍固定
-      开销、边际成本不变，仍慢于宿主，而 92% 的时间在声码器（上不了设备）。详见
-      [TODO-067](#todo-067-pivo-编码器的投影换用共享的-f32-分块-gemm不是融合)。
+- [x] **PiVo 编码器的投影换用共享的 F32 分块 GEMM** — **前提被实测否证，已结案**
+      （2026-12-09）。原条目记的是「手写 `pivo_linear` 的边际成本 0.126 ms/token，
+      比宿主的 0.071 ms/token 还贵 1.8×」。在 Intel Core Ultra 5 125H + MTL 核显上
+      重测（本机，67 次 dispatch，min 统计，见
+      `src/models/pivo/tests.rs::device_encoder_cost`）：**设备的边际成本是
+      0.050 ms/token，宿主的 0.113 ms/token —— 设备反而快 2.2×**，端到端也是持平
+      （短句 1.009×、长句 0.998×，原记录是 1.03× / 1.12×）。设备编码器的成本不是
+      投影的算术，而是**每次 dispatch 的固定开销**：1 token 时 67 次 dispatch 就要
+      1.56 ms（≈23 µs/次）。换共享的 `float_matmul_tiled` 只能把 67 次降到 58 次
+      （约 0.2 ms），而且**共享核做不到逐位相同**（`float_matmul_tiled.spv` 是
+      `OpExtInst Fma`，`float_matmul_small.spv` 还多一次 32 lane 的树形归约，
+      而 `pivo_linear.spv` 是 `OpFMul` + `OpFAdd`）⇒ 原条目要求的「新核 == 旧核，
+      逐位相同」在共享核上不成立。**结论：不换核**。真正的开销在共享层的屏障策略，
+      见下面那条。证据与测量方法记在
+      [`tools/oracle/pivo/validation.md`](../../tools/oracle/pivo/validation.md)
+      的「The device encoder's cost」。
+      **2026-12-10 在独显（RTX 3060 Ti）上复测，结论不变且差距更大**：设备边际成本
+      0.009 ms/token（宿主 0.108），比宿主快 **12×**（核显上只有 2.2×），固定开销
+      0.69 ms（核显 1.56 ms），交叉点提前到 ~7 token；端到端仍是持平（短句 1.049×、
+      长句 0.991×），因为 vocoder 的串行 FARGAN 循环才是大头。
+
+- [ ] **Vulkan 的每次 dispatch 后面都跟一次全屏障，实测每次约 9～23 µs** —
+      `src/vulkan/ops.rs` 的 `record_linear_dispatch` 在每个 dispatch 之后无条件插
+      一次 `compute_barrier`（`SHADER_WRITE → SHADER_READ|SHADER_WRITE`，compute→compute
+      的全局屏障）。**这是共享层的策略，不是某个模型的问题**：每个走 Vulkan 的模型都
+      按自己的 dispatch 数付这笔钱。
+      PiVo 上实测（2026-12-09，Intel Core Ultra 5 125H + MTL 核显）：编码器的 67 次
+      dispatch 在 1 token 时要 **1.56 ms**（≈23 µs/次）；把屏障临时去掉后同样的
+      67 次 dispatch 只要 **0.98 ms** —— 屏障占固定开销的一半。屏障的成本**随工作集
+      变大而变大**：21 token 时省 1.20 ms、400 token 时省 2.88 ms。
+      换一块独显再测一次（2026-12-10，Intel Core i7-13700K + RTX 3060 Ti 8 GB）：
+      同样的 67 次 dispatch 在 1 token 时要 **0.69 ms**（≈10 µs/次）—— 落在本条目
+      记的 9～23 µs 区间的低端，**说明这不是核显特有的**，独立显卡也有这笔钱，只是
+      便宜一半。宿主的边际成本两台机器几乎一样（0.113 vs 0.108 ms/token），而设备的
+      边际成本从 0.050 掉到 **0.009 ms/token**（好 12×），交叉点从 ~70 token 提前到
+      ~7 token ⇒ 屏障的开销虽然绝对值小了，在独显上占固定开销的比例反而更大。
+      详见 [`tools/oracle/pivo/validation.md`](../../tools/oracle/pivo/validation.md)
+      的「The same measurement on a discrete GPU」。
+      规模参考：Qwen3.5-0.8B 在 Vulkan 上**每个 decode token 记录 230 次 dispatch**
+      （`RUST_GPU_DISPATCH_TRACE=1` 实测，24 层），按 23 µs 算是 5.3 ms/token。
+      **跨模型的时间代价还没量**（本机核显太慢，模型本身的算术盖住了它）。
+      选项：① 把屏障按依赖收窄（PiVo 的依赖链是显式的：q/k/v 三个彼此独立、
+      gate/up 彼此独立，可以合成一次 dispatch 或至少省掉中间的屏障）；
+      ② 换成 execution barrier + 精确的 access scope，而不是全局屏障；
+      ③ 先在别的模型上量一遍，确认这不是核显特有的。
+      **风险**：屏障不能整体删 —— 实测去掉后结果会错（端到端从 1.009× 变成 1.431×，
+      帧数分叉），所以只能按依赖关系收窄。
+      关联：`src/vulkan/ops.rs::record_linear_dispatch`、
+      `src/vulkan.rs::compute_barrier`、
+      `src/models/pivo/tests.rs::device_encoder_cost`、
+      [`tools/oracle/pivo/validation.md`](../../tools/oracle/pivo/validation.md)。
 - [ ] **BitNet I2_S 的 GPU 路径（W1.58A8 契约）** — I2_S 是量化格式，但走 BitNet
       自己的 per-token absmax BitLinear 前向，不是共享的 Q8_0/Q8_K prepared 契约；
       通用 I2_S kernel 是 noop，BitNet trunk 目前 CPU-only、没有 `ComputePolicy`/
@@ -3255,80 +3300,6 @@ Nemotron 的 `attach_gpu` 只有 `src/models/nemotron_h/trunk/runtime.rs`
 `src/models/vela3/mod.rs`（严格档事后检查）。
 
 ---
-
-### TODO-067: PiVo 编码器的投影换用共享的 F32 分块 GEMM（不是融合）
-
-**状态**：📌 待办，未开工。设备路径已经接线且数值等价（帧数与宿主完全相同，
-波形在 oracle 门限内），本条只处理它的性能，**不阻塞任何交付**。
-
-**问题**：`shaders/glsl/pivo_linear.comp` 是手写的朴素投影——每个 lane 负责一个
-输出列，权重按列跨步读，既不合并读也不分块。结果是**边际成本比宿主还贵**：
-
-| 量 | 设备 | 宿主 |
-| --- | --- | --- |
-| 编码器边际成本 | 0.126 ms/token | 0.071 ms/token |
-| 编码器固定开销（≈70 次 dispatch × ≈50 µs） | ≈3.7 ms | — |
-| 编码器，34 token | 8.01 ms | 2.63 ms |
-| 编码器，100 token | 14.54 ms | 8.54 ms |
-| 编码器，200 token | 17.10 ms | 14.37 ms |
-| 端到端 HTTP 请求，短（21 token） | 78.3 ms | 75.8 ms |
-| 端到端 HTTP 请求，长（≈130 token） | 630.7 ms | 561.7 ms |
-
-（Intel Core Ultra 5 125H + Intel(R) Graphics (MTL) 核显，`release-fast`，
-HTTP 请求中位数。）
-
-**做法**：直接复用共享层已有的 F32 分块路径，**不写新 shader**：
-
-- `src/vulkan/ops.rs` 的 `record_transposed_float_matmul_rows` 走
-  `shaders/glsl/float_matmul_tiled.comp`（64 lane、32 token 暂存、权重 vec4
-  合并读、FMA），小形状走 `float_matmul_small`。
-- **权重布局**：该 kernel 按 `[in][out]` 取权重，PiVo 的 GGUF 是 `[out][in]` →
-  用 `src/vulkan/dense.rs` 已有的 `upload_f32_transposed` /
-  `transpose_f32_weights` 在加载时转置一次（编码器权重约 1.6 MB，一次性）。
-- **权重来源**：该 kernel 从 binding（w0/w1/w2）读权重，不走 arena → PiVo 运行时
-  改成「权重常驻独立 buffer」，而不是现在的「常驻 arena」。
-- **一次 dispatch 三组权重**：q/k/v（以及 gate/up）合并成一次，kernel 支持 3 个
-  slot，每个 attention block 因此少 2 次 dispatch。
-- **激活值布局**：输入 `[token][in]`、输出 `[token][out]` 行主序 = PiVo 原生布局，
-  不需要转置。
-- **没有 bias**：PiVo 编码器的 43 个张量里没有 bias，与该 kernel 一致（它不支持
-  bias）。
-- `n_in % 2 == 0` 的要求对 PiVo 成立（96 / 192 / 24）。
-
-**不要做的**：**不要做块级融合**（把整个 attention block 融成一个 shader）。
-收益分析：融合只砍固定开销（≈70 → ≈7 次 dispatch，省 ≈3.3 ms），边际成本不变，
-融合后 34 token 约 4.7 ms、200 token 约 25 ms，**仍慢于宿主**。而融合会让三件事
-变复杂：barrier 纪律（barrier 前不得有 lane 相关退出——本条实现时已经踩过一次
-死锁）、寄存器与共享内存压力（分数暂存 512 float + Kahan 归约 128 float）、
-以及校验结构（要从算子级改成块级）。仓库里融合真正划算的先例是 Z-Image 的 VAE
-（1477 次提交 → 39 次，GPU 时间 −56%），PiVo 的 ≈70 次不在那个量级；而且 92% 的
-时间在声码器（FARGAN 严格顺序递归，上不了设备），编码器最多占 3–12%，融合最多
-换来 2–8%。
-
-**校验要求**：
-
-1. **帧数必须与宿主完全相同**（否则音频长度会变）。现在的余量：编码器相对误差
-   4.61e-7、对数时长误差 4.77e-7，最短 oracle 用例的帧数舍入余量是 0.0024 帧
-   （约 650× 余量）。
-2. `src/vulkan/ops.rs` 里现有的算子级测试要覆盖新核（对 PiVo 的形状做宿主参照）；
-   `src/models/pivo/tests.rs` 的帧数对比继续作为端到端门禁。
-3. 若换核后 `pivo_linear.comp` 退役，先把它降级为**设备侧参照实现**，用「新核 ==
-   旧核，逐位相同」验收，而不是只对宿主。
-
-**待办**：
-
-1. 换核后实测编码器的边际成本与 dispatch 次数，再决定要不要块级融合。
-2. 权重常驻位置从 arena 改到独立 buffer 后，`PivoRuntime` 的权重指纹、容量核算
-   与 `upload_weight` 要跟着改。
-3. 在 AVX2 与标量主机、以及独显上各验收一次（本机只有核显）。
-4. 若将来 PiVo 支持批量合成，固定开销与边际成本会被摊薄，届时 GPU 才可能真正
-   赢过宿主——比融合更值得等。
-
-**关联**：`shaders/glsl/float_matmul_tiled.comp`、`shaders/glsl/float_matmul_small.comp`、
-`src/vulkan/ops.rs`（`record_transposed_float_matmul_rows`、`FLOAT_MATMUL_TILED`、
-`PivoRuntime::linear`）、`src/vulkan/dense.rs`（`upload_f32_transposed`、
-`transpose_f32_weights`）、`src/models/pivo/gpu.rs`、`shaders/glsl/pivo_linear.comp`、
-[PiVo validation](../../tools/oracle/pivo/validation.md)。
 
 ### TODO-069: MTP / DSpark / n-gram 投机解码 —— qwen35 的 MTP、DSpark 与 n-gram 已实现，EAGLE3 未做
 
