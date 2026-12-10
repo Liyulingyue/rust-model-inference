@@ -36,7 +36,7 @@ For CPU-only validation use `--features parity-trace` and loop over `cpu` below.
 
 ```bash
 export DYLD_LIBRARY_PATH="$work/vulkan/vulkan-loader/1.4.363.0/lib"
-export VK_DRIVER_FILES="$work/vulkan/MoltenVK/MoltenVK/dynamic/dylib/macOS/MoltenVK_icd.json"
+export VK_DRIVER_FILES="$work/vulkan/molten-vk/1.4.2/etc/vulkan/icd.d/MoltenVK_icd.json"
 ```
 
 ## Run the matrix
@@ -139,12 +139,29 @@ RMI_PADDLEOCR_VL_MODEL="$model" \
 Compare the original checkpoint on the invoice fixture. Use the same Cargo profile, four threads, and no tracing for both revisions. Keep the Vulkan environment above for the device runs. Measure each CLI trial from process launch to exit, including startup. For the paired test, build control revision `e599825e7bd487b87bc102a2d84a335a12e3afab` in a separate source and target directory, then run the same commands with its binaries. Alternate the two builds and rotate the policy order across the three repeats. The recorded samples use Python's `time.perf_counter` around each subprocess. On macOS, a subprocess launched directly from Python inherits `DYLD_LIBRARY_PATH`. [Samples and setup](performance.json)
 
 ```bash
-for policy in cpu auto vulkan; do
-  /usr/bin/time -p target/release-fast/rust-model-inference \
-    --model "$model" --image "$work/fixtures/ocr.png" --threads 4 --max-tokens 24 --compute "$policy"
-done
-/usr/bin/time -p "$py" "$oracle/reference.py" "$model" "$work/perf-ref" \
-  --inputs "$work/fixtures" --threads 4 --sample ocr --max-tokens 24
+"$py" - "$model" "$work" "$oracle" <<'PY'
+from pathlib import Path
+import subprocess
+import sys
+from time import perf_counter
+
+model, work, oracle = sys.argv[1:]
+work = Path(work)
+fixtures = work / "fixtures"
+
+def measure(name, command):
+    start = perf_counter()
+    subprocess.run(command, check=True)
+    print(f"{name} {perf_counter() - start:.3f} s")
+
+for policy in ("cpu", "auto", "vulkan"):
+    measure(policy, ["target/release-fast/rust-model-inference", "--model", model,
+                     "--image", fixtures / "ocr.png", "--threads", "4",
+                     "--max-tokens", "24", "--compute", policy])
+measure("transformers_cpu", [sys.executable, Path(oracle) / "reference.py", model,
+                             work / "perf-ref", "--inputs", fixtures, "--threads", "4",
+                             "--sample", "ocr", "--max-tokens", "24"])
+PY
 ```
 
 For server measurements start `rust-model-server` with the same model, policy and threads, then wait for `/health`. Send four serial SSE requests to each process. Time each request from send through the `done` event. Record time to first nonempty `delta` when measuring the streaming phase separately. The first request includes decoder setup and upload. Report it separately from the median of the next three requests. This client command records the total request time.

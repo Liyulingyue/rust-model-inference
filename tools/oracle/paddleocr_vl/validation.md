@@ -114,7 +114,7 @@ The suite covers six fixed tasks and two additional OCR images. Cross-format cov
 - `cargo test --locked --profile release-fast --lib` passed 2,179 tests with 156 ignored (baseline 2,171 passed and 155 ignored). The original-tokenizer test, CLI integration in both CPU-only and Vulkan/parity builds, and two converter tests passed separately. The same nine binary targets were present in `cargo metadata` before and after. CI runs the local model, CLI and converter tests without weights.
 - The only shared arithmetic moved was the existing JEV readout so both tokenizers could feed candidate logits into it. With Qwen3-0.6B Q8_0, the CPU CLI and HTTP choice, probabilities and all other response fields matched baseline exactly apart from elapsed time. The Qwen2.5 Q4_0 CLI result also matched, and both baseline and new HTTP builds returned the same existing 400 for the tested request. No other model implementation or kernel was edited.
 
-## Resident Vulkan decoder
+## Resident Vulkan decoder, 2026-12-10
 
 The 18 Ernie layers and vocabulary head now use the shared dense Vulkan recorder. Activations and F32 KV stay in the device arena. The CPU supplies the embeddings and the checkpoint's three-axis rotary coefficients, then reads the final row of logits for greedy selection or JEV. Prefill is split into chunks of up to 128 input rows. On the M4, floating projection weights use one submission per chunk or decode step. Packed weights use three submissions, with 8, 8 and 2 layers per submission. The same bounded split is used on other vendors. Image preprocessing runs on the CPU. Vision and the projector use the existing operator-by-operator path.
 
@@ -122,24 +122,39 @@ The 18 Ernie layers and vocabulary head now use the shared dense Vulkan recorder
 
 The invoice uses the same prompt, image and numeric gates as the baseline. Each cell verifies exact prompt IDs, positions and generated IDs including EOS in the CLI. The JSON and SSE responses match the CLI. Each device trace must cover the entire prefill and every decode step independently in the CLI, JSON and SSE. CPU runs record zero Vulkan submissions. The table reports values in CPU / Auto / Vulkan order where there are three values.
 
-| Weights | Exact IDs incl. EOS | Logits rRMSE vs same-weight oracle | Device rRMSE vs CPU (Auto / Vulkan) | CLI Vulkan submissions (Auto / Vulkan) |
-| --- | ---: | --- | --- | --- |
-| Original BF16 | 18 | 4.28e-6 / 6.32e-6 / 6.32e-6 | 4.77e-6 / 4.77e-6 | 596 / 596 |
-| F32 | 18 | 5.08e-6 / 4.77e-6 / 4.77e-6 | 5.34e-6 / 5.34e-6 | 596 / 596 |
-| F16 | 18 | 4.10e-6 / 3.64e-6 / 3.64e-6 | 1.77e-6 / 1.77e-6 | 596 / 596 |
-| BF16 | 18 | 4.28e-6 / 6.32e-6 / 6.32e-6 | 4.77e-6 / 4.77e-6 | 596 / 596 |
-| Q8_0 | 18 | 3.80e-6 / 5.16e-6 / 5.16e-6 | 2.53e-6 / 2.53e-6 | 634 / 634 |
-| Q4_0 | 17 | 6.99e-6 / 8.27e-6 / 8.27e-6 | 3.58e-6 / 3.58e-6 | 631 / 631 |
-| Q4_1 | 18 | 5.50e-6 / 7.79e-6 / 7.79e-6 | 3.52e-6 / 3.52e-6 | 634 / 634 |
-| Q4_K | 17 | 7.79e-6 / 5.17e-6 / 5.17e-6 | 3.61e-6 / 3.61e-6 | 631 / 631 |
-| Q5_K | 18 | 3.90e-6 / 3.31e-6 / 3.31e-6 | 1.72e-6 / 1.72e-6 | 634 / 634 |
-| Q6_K | 18 | 5.31e-6 / 4.87e-6 / 4.87e-6 | 2.99e-6 / 2.99e-6 | 634 / 634 |
+| Weights | Exact OCR IDs incl. EOS | Logits rRMSE vs same-weight oracle | Device rRMSE vs CPU (Auto / Vulkan) | CLI Vulkan submissions (Auto / Vulkan) | JEV max absolute error |
+| --- | ---: | --- | --- | --- | --- |
+| Original BF16 | 18 | 4.28e-6 / 6.32e-6 / 6.32e-6 | 4.77e-6 / 4.77e-6 | 596 / 596 | 9.54e-7 / 1.19e-6 / 1.19e-6 |
+| F32 | 18 | 5.08e-6 / 4.77e-6 / 4.77e-6 | 5.34e-6 / 5.34e-6 | 596 / 596 | 1.49e-6 / 1.61e-6 / 1.61e-6 |
+| F16 | 18 | 4.10e-6 / 3.64e-6 / 3.64e-6 | 1.77e-6 / 1.77e-6 | 596 / 596 | 1.27e-6 / 4.54e-7 / 4.54e-7 |
+| BF16 | 18 | 4.28e-6 / 6.32e-6 / 6.32e-6 | 4.77e-6 / 4.77e-6 | 596 / 596 | 9.54e-7 / 1.19e-6 / 1.19e-6 |
+| Q8_0 | 18 | 3.80e-6 / 5.16e-6 / 5.16e-6 | 2.53e-6 / 2.53e-6 | 634 / 634 | 7.90e-7 / 3.58e-7 / 3.58e-7 |
+| Q4_0 | 17 | 6.99e-6 / 8.27e-6 / 8.27e-6 | 3.58e-6 / 3.58e-6 | 631 / 631 | 2.47e-6 / 1.37e-6 / 1.37e-6 |
+| Q4_1 | 18 | 5.50e-6 / 7.79e-6 / 7.79e-6 | 3.52e-6 / 3.52e-6 | 634 / 634 | 1.07e-6 / 2.68e-7 / 2.68e-7 |
+| Q4_K | 17 | 7.79e-6 / 5.17e-6 / 5.17e-6 | 3.61e-6 / 3.61e-6 | 631 / 631 | 8.94e-7 / 4.17e-7 / 4.17e-7 |
+| Q5_K | 18 | 3.90e-6 / 3.31e-6 / 3.31e-6 | 1.72e-6 / 1.72e-6 | 634 / 634 | 1.25e-6 / 7.53e-7 / 7.53e-7 |
+| Q6_K | 18 | 5.31e-6 / 4.87e-6 / 4.87e-6 | 2.99e-6 / 2.99e-6 | 634 / 634 | 1.01e-6 / 5.66e-7 / 5.66e-7 |
 
 The 30 OCR cells passed. The maximum logit absolute error was `9.07e-5` and the minimum cosine was `0.9999999999661`. Q4_0 and Q4_K still replace the invoice line break with a space, as in their respective quantized references. The original strict CLI run split the 157 prompt tokens into 128 and 29, then submitted once for each of 17 decode steps. Whole-request submissions dropped from 2,287 to 596. The server recorded 1,191 across JSON and SSE, with the decoder reused for SSE. The starting Vulkan context warmup accounts for the extra submission in the CLI and in the combined server count.
 
+All 30 JEV cells passed on both the text and image fixtures. CLI and HTTP probabilities were identical. The largest reference error was `2.47e-6`. The invoice and JEV reports were recorded under `target/paddleocr-vl/resident/matrix/ocr/<format>/<policy>/report.json` and `target/paddleocr-vl/resident/matrix/jev/<format>/jev-<policy>.json`. After fixing mapped-logit synchronization and merging upstream `5653eda`, strict Vulkan replays with original BF16 and Q4_K reproduced the OCR metrics and traces. Original-weight text and image JEV replays also matched in Auto and strict Vulkan on the merged build.
+
+Original-weight replays of the six synthetic fixtures passed in 18 combinations. CLI, JSON and SSE matched the reference output. Values for the two device policies were identical in this table. Spotting matched all location IDs, and the resized invoice remained within two uint8 pixel levels.
+
+| Fixture | Exact IDs incl. EOS | Logits rRMSE (CPU / Auto / Vulkan) | Device submissions (CLI / JSON and SSE combined) |
+| --- | ---: | --- | ---: |
+| `resize` | 18 | 7.05e-5 / 6.43e-5 / 6.43e-5 | 596 / 1191 |
+| `table` | 17 | 1.05e-5 / 7.12e-6 / 7.12e-6 | 595 / 1189 |
+| `formula` | 9 | 1.12e-5 / 1.21e-5 / 1.21e-5 | 587 / 1173 |
+| `chart` | 14 | 4.80e-6 / 6.51e-6 / 6.51e-6 | 592 / 1183 |
+| `seal` | 4 | 4.73e-6 / 7.64e-6 / 7.64e-6 | 582 / 1163 |
+| `spotting` | 21 | 3.36e-6 / 4.04e-6 / 4.04e-6 | 599 / 1197 |
+
+The model card's 1200×900 image passed on the merged build in CPU, Auto and strict Vulkan. All three matched 29 IDs including EOS in CLI, with matching JSON and SSE results. The 1,243 input tokens used 10 prefill chunks on the device. The logits rRMSE was `1.13e-4` on CPU and `1.39e-4` on both device policies. Device-vs-CPU rRMSE was `5.02e-5`. Strict Vulkan submission counts fell from 7,586 to 4,337 for the CLI and from 15,171 to 8,673 across the two HTTP requests.
+
 ### Timing on Apple M4
 
-The paired trial ran on the local M4 with the original BF16 checkpoint, one 448×252 invoice, four CPU threads and `release-fast`, with tracing disabled. CLI measurements include startup and model loading. SSE measurements start after `/health`. The first request includes decoder setup and weight upload, and subsequent requests reuse these allocations when capacity allows. Values below are seconds. [Raw samples and control commit](performance.json)
+The paired trial ran on the local M4 with the original BF16 checkpoint, one 448×252 invoice, four CPU threads and `release-fast`, with tracing disabled. It measured the resident path before the final mapped-readback barrier and the upstream merge. CLI measurements include startup and model loading. SSE measurements start after `/health`. The first request includes decoder setup and weight upload, and subsequent requests reuse these allocations when capacity allows. Values below are seconds. [Raw samples and control commit](performance.json)
 
 | Policy | CLI median before → resident | First SSE request before → resident | Subsequent SSE median before → resident |
 | --- | ---: | ---: | ---: |
