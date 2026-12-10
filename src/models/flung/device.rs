@@ -67,12 +67,7 @@ pub(super) fn build(
         return Ok(None);
     }
     for block in &weights.blocks {
-        for linear in [
-            &block.qkv,
-            &block.proj,
-            &block.mlp_gate_up,
-            &block.mlp_down,
-        ] {
+        for linear in [&block.qkv, &block.proj, &block.mlp_gate_up, &block.mlp_down] {
             if linear.ggml_type() != GGMLType::Q4_0 {
                 return Ok(None);
             }

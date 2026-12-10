@@ -436,11 +436,7 @@ impl FlungDeviceGraph {
     /// `values` holds the six vectors in slot order: the two norm weights
     /// (`1 + scale`), the two norm shifts and the two residual gates
     /// (`gate - 1`).
-    pub(crate) fn write_modulation(
-        &self,
-        layer: usize,
-        values: &[f32],
-    ) -> Result<(), VulkanError> {
+    pub(crate) fn write_modulation(&self, layer: usize, values: &[f32]) -> Result<(), VulkanError> {
         let expected = MODULATION_VECTORS * self.config.d_model;
         if values.len() != expected {
             return Err(VulkanError::UnsupportedShape(format!(
@@ -755,7 +751,14 @@ impl FlungDeviceGraph {
         }
         // The final LayerNorm has no modulation, so its weight is one and its
         // shift is zero.
-        self.record_layernorm(commands, head_norm, self.layout.h, self.layout.normed, rows, d)?;
+        self.record_layernorm(
+            commands,
+            head_norm,
+            self.layout.h,
+            self.layout.normed,
+            rows,
+            d,
+        )?;
         self.record_matmul(
             commands,
             weights.head,
@@ -989,7 +992,9 @@ mod tests {
         for layer in &layers {
             weights.push(FlungLayerBindings {
                 qkv: graph.upload_f32_weight(&layer.qkv, d).expect("qkv weight"),
-                proj: graph.upload_f32_weight(&layer.proj, d).expect("proj weight"),
+                proj: graph
+                    .upload_f32_weight(&layer.proj, d)
+                    .expect("proj weight"),
                 mlp_gate_up: graph
                     .upload_f32_weight(&layer.mlp0[..hidden * d], d)
                     .expect("mlp gate weight"),
