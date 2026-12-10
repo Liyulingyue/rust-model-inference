@@ -1,14 +1,15 @@
-# FLUNG-8B (CPU-first adaptation)
+# FLUNG-8B
 
 FLUNG 是 Black Forest Labs 的 flow language model。它不是逐 token 自回归解码，而是按
 128-token 块做半自回归流采样：prompt 先按块写入每层 K/V cache，随后每个回复块从高斯噪声
 开始，在 `t = 1 → 0.01` 的线性时间网格上用 flow-map 预测和 SDE backtrack 逐步去噪，最后
 argmax 提交整块。
 
-本次适配的范围是**官方 BF16 safetensors + GGUF BF16/Q4_0 + CPU CLI/HTTP + 混合 Vulkan
-线性投影**。它验证了权重契约、tokenizer、34 层前向、块采样、GGUF 转换、HTTP 入口和
-真实权重端到端输出；不是完整适配。Q4_K_M 导出已实现但因 Python 参考量化耗时未跑完；
-JEV/embedding 不适用。
+本次适配的范围是**官方 BF16 safetensors + GGUF BF16/Q4_0 + CPU CLI/HTTP + Q4_0 的
+Vulkan 持久设备图**。它验证了权重契约、tokenizer、34 层前向、块采样、GGUF 转换、
+CLI/HTTP 入口和真实权重端到端输出；官方 PyTorch 的 2-step token 级 oracle 逐个相同，
+状态为 `Verified`。未覆盖的是官方对照的 64 步（官方要 8–9 小时）、Q4_K_M 导出
+（转换器已实现但参考量化太慢）和逐 logit oracle；JEV/embedding 不适用。
 
 ## 固定输入
 
