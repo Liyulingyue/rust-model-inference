@@ -1900,9 +1900,18 @@ mod tests {
                 stride_up: expert_rows(width, expert_ff),
                 stride_down: expert_rows(expert_ff, width),
             }];
+            // The bigger tables can run into the device's storage buffer
+            // range, so a table the device refuses is reported and
+            // skipped rather than failing the measurement.
             let runtime =
-                MoeRuntime::new(context, rows, width, experts, used, expert_ff, 1.0, &layers)
-                    .unwrap();
+                match MoeRuntime::new(context, rows, width, experts, used, expert_ff, 1.0, &layers)
+                {
+                    Ok(runtime) => runtime,
+                    Err(error) => {
+                        eprintln!("table {experts} experts: {error}");
+                        continue;
+                    }
+                };
             let input: Vec<f32> = (0..width).map(|i| (0.31 * i as f32).sin()).collect();
             runtime.write_input(&input).unwrap();
             let rounds = experts / used;
