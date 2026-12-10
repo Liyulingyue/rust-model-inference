@@ -1,0 +1,91 @@
+diff --git a/tools/mtmd/mtmd-audio.cpp b/tools/mtmd/mtmd-audio.cpp
+index ce08f9e93..2d678f075 100644
+--- a/tools/mtmd/mtmd-audio.cpp
++++ b/tools/mtmd/mtmd-audio.cpp
+@@ -3,6 +3,7 @@
+ #define _USE_MATH_DEFINES // for M_PI
+ #include <cmath>
+ #include <cstdint>
++#include <cstdio>
+ #include <cstring>
+ #include <thread>
+ #include <vector>
+@@ -129,6 +130,28 @@ void mtmd_audio_cache::fill_mel_filterbank_matrix(int64_t n_mel,
+     }
+ }
+ 
++// RMI: dump a float buffer to <RMI_JINA_AUDIO_MEL_DIR>/<tag>.bin so the Rust
++// implementation can be compared bit for bit. Layout: int64 rows, int64 cols,
++// then rows * cols float32 values.
++static void rmi_dump_f32(const char * tag, const float * data, size_t count, int64_t rows, int64_t cols) {
++    const char * dir = std::getenv("RMI_JINA_AUDIO_MEL_DIR");
++    if (dir == nullptr || dir[0] == '\0') {
++        return;
++    }
++    char path[1024];
++    std::snprintf(path, sizeof(path), "%s/%s.bin", dir, tag);
++    FILE * fp = std::fopen(path, "wb");
++    if (fp == nullptr) {
++        LOG_WRN("RMI mel dump: cannot open %s\n", path);
++        return;
++    }
++    std::fwrite(&rows, sizeof(int64_t), 1, fp);
++    std::fwrite(&cols, sizeof(int64_t), 1, fp);
++    std::fwrite(data, sizeof(float), count, fp);
++    std::fclose(fp);
++    LOG_INF("RMI mel dump: wrote %s (%lld x %lld)\n", path, (long long) rows, (long long) cols);
++}
++
+ // Unified DFT implementation for both forward and inverse transforms
+ // Template parameters:
+ //   Inverse: false = DFT with exp(-2πi·k·n/N), no scaling
+@@ -475,6 +498,13 @@ static bool log_mel_spectrogram(
+         }
+     }
+ 
++    // RMI: dump the raw log-mel before the normalization pass rewrites it
++    static int rmi_mel_index = 0;
++    const int rmi_index = rmi_mel_index++;
++    char rmi_tag[64];
++    std::snprintf(rmi_tag, sizeof(rmi_tag), "mel_raw_%d", rmi_index);
++    rmi_dump_f32(rmi_tag, out.data.data(), out.data.size(), out.n_mel, out.n_len);
++
+     const int64_t effective_n_len = n_samples_in / frame_step;
+     if (params.norm_per_feature) {
+         GGML_ASSERT(effective_n_len > 1);
+@@ -534,6 +564,10 @@ static bool log_mel_spectrogram(
+         outFile.close();
+     }
+ 
++    // RMI: dump the normalized mel
++    std::snprintf(rmi_tag, sizeof(rmi_tag), "mel_normalized_%d", rmi_index);
++    rmi_dump_f32(rmi_tag, out.data.data(), out.data.size(), out.n_mel, out.n_len);
++
+     return true;
+ }
+ 
+@@ -545,6 +579,14 @@ void mtmd_audio_preprocessor_whisper::initialize() {
+     cache.fill_sin_cos_table(hparams.audio_n_fft);
+     cache.fill_hann_window(hparams.audio_window_len, true);
+     cache.fill_mel_filterbank_matrix(hparams.n_mel_bins, hparams.audio_n_fft, hparams.audio_sample_rate);
++
++    // RMI: dump the frontend tables so the Rust implementation can be
++    // compared table by table, not only end to end.
++    rmi_dump_f32("hann", cache.hann_window.data(), cache.hann_window.size(), 1, (int64_t) cache.hann_window.size());
++    rmi_dump_f32("filters", cache.filters.data.data(), cache.filters.data.size(),
++                 cache.filters.n_mel, cache.filters.n_fft / 2 + 1);
++    rmi_dump_f32("sin_table", cache.sin_vals.data(), cache.sin_vals.size(), 1, (int64_t) cache.sin_vals.size());
++    rmi_dump_f32("cos_table", cache.cos_vals.data(), cache.cos_vals.size(), 1, (int64_t) cache.cos_vals.size());
+ }
+ 
+ bool mtmd_audio_preprocessor_whisper::preprocess(const float *                 samples,
+@@ -555,6 +597,9 @@ bool mtmd_audio_preprocessor_whisper::preprocess(const float *                 s
+         return false;
+     }
+ 
++    // RMI: dump the decoded audio as the mel front end sees it
++    rmi_dump_f32("input_samples", samples, n_samples, 1, (int64_t) n_samples);
++
+     std::vector<float> smpl;
+     // reflection padding needs one sample plus half an FFT window
+     size_t min_samples = (size_t) hparams.audio_n_fft / 2 + 1;

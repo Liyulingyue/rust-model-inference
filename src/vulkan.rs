@@ -15,6 +15,7 @@
 pub(crate) mod dense;
 #[cfg(feature = "vulkan")]
 pub(crate) mod dory;
+pub(crate) mod flung;
 #[cfg(feature = "vulkan")]
 pub(crate) mod hy;
 pub(crate) mod matmul_iq;
@@ -581,6 +582,31 @@ impl VulkanContext {
             .get_or_init(|| ops::check_q8_k_activation_contract(self))
             .clone()
             .map_err(|error| format!("Q8_K activation path: {error}"))
+    }
+
+    /// The largest storage buffer the device accepts, in bytes.
+    ///
+    /// A model that keeps its arena in one buffer cannot ask for more than
+    /// this, whatever the card has free.
+    pub fn max_storage_buffer_range(&self) -> usize {
+        self.limits.max_storage_buffer_range as usize
+    }
+
+    /// The size of the largest memory heap, in bytes.
+    ///
+    /// A model that plans its resident buffers needs to know how much the
+    /// card has; the heaps are what the allocations come out of.
+    pub fn device_heap_bytes(&self) -> u64 {
+        let properties = unsafe {
+            self.instance
+                .get_physical_device_memory_properties(self._physical_device)
+        };
+        properties
+            .memory_heaps
+            .iter()
+            .map(|heap| heap.size)
+            .max()
+            .unwrap_or(0)
     }
 
     /// Human-readable memory heaps for diagnosing allocation performance.
