@@ -266,6 +266,7 @@ fn device_moe(
     scratch: &mut Qwen35Scratchpad,
     layer: usize,
     rows: usize,
+    position: usize,
     width: usize,
     input: &[f32],
 ) -> Result<bool, String> {
@@ -279,7 +280,7 @@ fn device_moe(
         return Ok(false);
     }
     let mut output = vec![0.0f32; rows * width];
-    moe.forward(layer, rows, input, &mut output)?;
+    moe.forward(layer, rows, position, input, &mut output)?;
     scratch.buf[..rows * width].copy_from_slice(&output);
     Ok(true)
 }
@@ -740,7 +741,7 @@ impl<'a> HybridTrunk<'a> {
             .ok_or("Qwen4 requires qwen35moe expert parameters")?;
         let moe_started = std::time::Instant::now();
         #[cfg(feature = "vulkan")]
-        let device_moe_done = device_moe(scratch, il, n_tokens, n_embd, &mixed)?;
+        let device_moe_done = device_moe(scratch, il, n_tokens, base, n_embd, &mixed)?;
         #[cfg(not(feature = "vulkan"))]
         let device_moe_done = false;
         if !device_moe_done {

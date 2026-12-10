@@ -29,6 +29,8 @@ const EXPERT_GEMV: &[u8] = include_bytes!("../../../shaders/bin/q8_expert_gemv.s
 const EXPERT_FLAT: &[u8] = include_bytes!("../../../shaders/bin/q8_expert_flat.spv");
 /// The router: the softmax over the experts and the top-k.
 const MOE_ROUTE: &[u8] = include_bytes!("../../../shaders/bin/qwen4_moe_route.spv");
+/// The reduction of the selected experts, one row per token.
+const MOE_REDUCE: &[u8] = include_bytes!("../../../shaders/bin/qwen4_moe_reduce.spv");
 
 /// One stage of the routed experts, for the benchmarks that time the parts.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -166,6 +168,8 @@ struct MoeLayer {
     down: OperatorBindings,
     /// The gate and the up projection are in the flat layout.
     gate_up_flat: bool,
+    /// The down projection is in the flat layout.
+    down_flat: bool,
 }
 
 /// The routed experts of a model, resident on the device.
@@ -200,10 +204,7 @@ pub(crate) struct MoeRuntime {
     down_out: ArenaRegion,
     /// The routed output of the layer: `[rows, n_embd]`.
     output: ArenaRegion,
-    /// A scratch the reduction adds its sum to; the block output of the
-    /// hyper-connection is folded into the residual by the combine, so the
-    /// reduction must not add a residual of its own.
-    residual: ArenaRegion,
+    /// The flag the reduction raises when a routed output is not finite.
     status: ArenaRegion,
     q8k: ArenaRegion,
     q8k_scales: ArenaRegion,
@@ -219,6 +220,8 @@ pub(crate) struct MoeRuntime {
     test_output: ArenaRegion,
     /// The router kernel.
     route: usize,
+    /// The reduction of the selected experts.
+    reduce: usize,
     /// The activation scratch of the experts.
     q8: ArenaRegion,
     scales: ArenaRegion,
@@ -295,7 +298,6 @@ impl MoeRuntime {
         let up = f32_region(&mut layout.size, rows * used * expert_ff)?;
         let down_out = f32_region(&mut layout.size, rows * used * width)?;
         let output = f32_region(&mut layout.size, rows * width)?;
-        let residual = f32_region(&mut layout.size, rows * width)?;
         let status = f32_region(&mut layout.size, 1)?;
         // One descriptor per weight buffer of every layer, and a few
         // spare for the callers that bind their own.
@@ -311,6 +313,7 @@ impl MoeRuntime {
         let mut built = Vec::with_capacity(layers.len());
         for layer in layers {
             let gate_up_flat = flat_layout(width);
+            let down_flat = flat_layout(expert_ff);
             let router = Weight::from_quantized(crate::ops::kernel::QuantizedTensor::from_bytes(
                 &layer.router,
                 layer.router_type,
@@ -343,7 +346,11 @@ impl MoeRuntime {
             let gate_up = runtime
                 .ops
                 .bind_weight_buffers(&[gate_up_buffer, up_buffer], &[layer.format; 2])?;
-            let down_buffer = buffers.upload_parallel(layer.down_exps)?;
+            let down_buffer = if flat_layout(expert_ff) {
+                unsafe { context.upload_flat_q8_0(layer.down_exps, expert_ff, width * experts)? }
+            } else {
+                buffers.upload_parallel(layer.down_exps)?
+            };
             let down = runtime
                 .ops
                 .bind_weight_buffers(&[down_buffer], &[layer.format])?;
@@ -352,6 +359,7 @@ impl MoeRuntime {
                 router_spec,
                 router_format: router_spec.format,
                 gate_up_flat,
+                down_flat,
                 gate_up,
                 down,
             });
@@ -359,12 +367,11 @@ impl MoeRuntime {
         let gemv = runtime.ops.add_shader(EXPERT_GEMV)?;
         let flat = runtime.ops.add_shader(EXPERT_FLAT)?;
         let route = runtime.ops.add_shader(MOE_ROUTE)?;
-        // The reduction adds its sum to this scratch, and the scratch
-        // stays at zero: the hyper-connection's combine folds the block
-        // output into the residual streams.
-        runtime
-            .ops
-            .write_f32(residual, &vec![0.0f32; rows * width])?;
+        let reduce = runtime.ops.add_shader(MOE_REDUCE)?;
+        // The flag the reduction raises when a routed output is not finite.
+        // It starts at zero, and it is sticky: the first failure is the one
+        // that matters, so the flag is never cleared.
+        runtime.ops.write_f32(status, &[0.0f32])?;
         let input = runtime.layout.input;
         Ok(Self {
             runtime,
@@ -386,7 +393,6 @@ impl MoeRuntime {
             up,
             down_out,
             output,
-            residual,
             status,
             q8k,
             q8k_scales,
@@ -400,6 +406,7 @@ impl MoeRuntime {
             q8,
             scales,
             sums,
+            reduce,
         })
     }
 
@@ -430,9 +437,54 @@ impl MoeRuntime {
         self.runtime.ops.write_f32(self.input, values)
     }
 
+    /// Choose the experts the projections read.
+    ///
+    /// The IDs are the ones the router would have written, so a benchmark
+    /// can read a different set of experts every round.
+    pub(crate) fn write_expert_ids_at(
+        &self,
+        region: ArenaRegion,
+        ids: &[u32],
+    ) -> Result<(), VulkanError> {
+        let values: Vec<f32> = ids.iter().map(|id| *id as f32).collect();
+        self.runtime.ops.write_f32(region, &values)
+    }
+
     /// Read the routed output of the layer back.
     pub(crate) fn read_output(&self, values: &mut [f32]) -> Result<(), VulkanError> {
         self.runtime.ops.read_f32_into(self.output, values)
+    }
+
+    /// Read the router's own output back.
+    ///
+    /// The device keeps the selection to itself, so the only way to compare
+    /// it with the host's routing is to read it out: the logits, the
+    /// probabilities, the selected IDs and the normalized weights.
+    pub(crate) fn read_router(
+        &self,
+        rows: usize,
+        logits: &mut [f32],
+        probs: &mut [f32],
+        ids: &mut [f32],
+        normalized: &mut [f32],
+        scaled: &mut [f32],
+    ) -> Result<(), VulkanError> {
+        self.runtime
+            .ops
+            .read_f32_into(self.logits, &mut logits[..rows * self.experts])?;
+        self.runtime
+            .ops
+            .read_f32_into(self.probs, &mut probs[..rows * self.experts])?;
+        self.runtime
+            .ops
+            .read_f32_into(self.ids, &mut ids[..rows * self.used])?;
+        self.runtime
+            .ops
+            .read_f32_into(self.normalized, &mut normalized[..rows * self.used])?;
+        self.runtime
+            .ops
+            .read_f32_into(self.weights, &mut scaled[..rows * self.used])?;
+        Ok(())
     }
 
     /// Read a region of the runtime, for the tests that compare the parts.
@@ -471,6 +523,112 @@ impl MoeRuntime {
         self.record_moe_stage(commands, layer, rows, MoeStage::All)
     }
 
+    /// Record the three projections of every selected expert, without the
+    /// router.
+    ///
+    /// The router would overwrite the selected IDs, so a benchmark that
+    /// wants to choose the experts itself asks for this.
+    pub(crate) fn record_moe_projections(
+        &self,
+        commands: &super::TokenCommands<'_>,
+        layer: usize,
+        rows: usize,
+        ids: ArenaRegion,
+    ) -> Result<(), VulkanError> {
+        let layer = self
+            .layers
+            .get(layer)
+            .ok_or_else(|| shape("no such expert layer"))?;
+        if rows == 0 || rows > self.rows {
+            return Err(shape("invalid expert row count"));
+        }
+        let router_quantized = layer.router_format == GpuWeightFormat::Q8_0;
+        if router_quantized {
+            self.record_expert_gemv(
+                commands,
+                &Gemv {
+                    bindings: layer.router,
+                    input: self.input,
+                    outputs: vec![(self.logits, self.experts, self.experts)],
+                    n_in: self.width,
+                    rows,
+                    experts: 0,
+                    ids: None,
+                    slots: 1,
+                    per_expert: false,
+                    quantized: false,
+                    lanes: 0,
+                    data_offset: 0,
+                    scale_offset: 0,
+                    flat: false,
+                },
+            )?;
+        }
+        {
+            let outputs = [
+                (self.gate, self.expert_ff, self.used * self.expert_ff),
+                (self.up, self.expert_ff, self.used * self.expert_ff),
+            ];
+            self.record_expert_gemv(
+                commands,
+                &Gemv {
+                    bindings: layer.gate_up,
+                    input: self.input,
+                    outputs: outputs.to_vec(),
+                    n_in: self.width,
+                    rows,
+                    experts: self.experts,
+                    ids: Some(ids),
+                    slots: self.used,
+                    per_expert: false,
+                    quantized: router_quantized,
+                    lanes: 0,
+                    data_offset: 0,
+                    scale_offset: crate::vulkan::q8_layout::flat_scale_offset(
+                        self.width,
+                        self.expert_ff * self.experts,
+                    ),
+                    flat: layer.gate_up_flat,
+                },
+            )?;
+        }
+        self.runtime.ops.record_silu_mul_rows_into(
+            commands,
+            self.gate,
+            self.up,
+            self.gate,
+            self.expert_ff,
+            rows * self.used,
+            false,
+        )?;
+        {
+            let outputs = [(self.down_out, self.width, self.used * self.width)];
+            self.record_expert_gemv(
+                commands,
+                &Gemv {
+                    bindings: layer.down,
+                    input: self.gate,
+                    outputs: outputs.to_vec(),
+                    n_in: self.expert_ff,
+                    rows,
+                    experts: self.experts,
+                    ids: Some(ids),
+                    slots: self.used,
+                    per_expert: true,
+                    quantized: false,
+                    lanes: 0,
+                    data_offset: 0,
+                    scale_offset: crate::vulkan::q8_layout::flat_scale_offset(
+                        self.expert_ff,
+                        self.width * self.experts,
+                    ),
+                    flat: layer.down_flat,
+                },
+            )?;
+        }
+        Ok(())
+    }
+
     /// Record one stage of the routed experts.
     pub(crate) fn record_moe_stage(
         &self,
@@ -487,20 +645,7 @@ impl MoeRuntime {
             return Err(shape("invalid expert row count"));
         }
         if stage == MoeStage::Reduce {
-            // The reduction adds its sum to a residual; the
-            // hyper-connection's combine folds the block output into the
-            // residual streams, so the scratch stays at zero. It is zeroed
-            // once, when the runtime is built.
-            self.runtime.ops.record_moe_reduce(
-                commands,
-                self.down_out,
-                self.normalized,
-                self.output,
-                self.residual,
-                self.status,
-                self.width,
-                self.used,
-            )?;
+            self.record_reduce(commands, rows)?;
             return Ok(());
         }
         // The router reads the block input, so its quantization is the
@@ -610,25 +755,62 @@ impl MoeRuntime {
                     quantized: false,
                     lanes: 0,
                     data_offset: 0,
-                    scale_offset: 0,
-                    flat: false,
+                    scale_offset: crate::vulkan::q8_layout::flat_scale_offset(
+                        self.expert_ff,
+                        self.width * self.experts,
+                    ),
+                    flat: layer.down_flat,
                 },
             )?;
         }
-        // The reduction adds its sum to a residual; the hyper-connection's
-        // combine folds the block output into the residual streams, so the
-        // scratch stays at zero.
-        self.runtime.ops.record_moe_reduce(
-            commands,
-            self.down_out,
-            self.normalized,
-            self.output,
-            self.residual,
-            self.status,
-            self.width,
-            self.used,
-        )?;
+        // The reduction weights the experts and sums them, one row per
+        // token. The hyper-connection's combine folds the block output into
+        // the residual streams, so the reduction does not touch a residual
+        // of its own.
+        self.record_reduce(commands, rows)?;
         Ok(())
+    }
+
+    /// Record the reduction of the selected experts.
+    ///
+    /// The rows are the batch: a prefill of eighteen tokens reduces
+    /// eighteen times. The generic reducer (`moe_reduce.comp`) has no row
+    /// in its address at all, so it reduced the first row only, and the
+    /// other seventeen rows of the prefill kept whatever the arena held
+    /// before -- which reached the KV cache and made the whole generation
+    /// depend on uninitialized memory.
+    fn record_reduce(
+        &self,
+        commands: &super::TokenCommands<'_>,
+        rows: usize,
+    ) -> Result<(), VulkanError> {
+        let op = &self.runtime.ops;
+        let width = self.width;
+        let used = self.used;
+        let push = [
+            op.f32_rows_word(
+                self.down_out,
+                rows,
+                used * width,
+                used * width,
+                "Qwen4 expert outputs",
+            )?,
+            op.f32_rows_word(self.normalized, rows, used, used, "Qwen4 expert weights")?,
+            op.f32_rows_word(self.output, rows, width, width, "Qwen4 MoE output")?,
+            op.f32_word(self.status, 1, "Qwen4 MoE status")?,
+            super::as_u32(width, "Qwen4 MoE width")?,
+            super::as_u32(used, "Qwen4 selected experts")?,
+        ];
+        let grid = super::row_dispatch(width.div_ceil(64), rows, &op.context.limits)?;
+        op.record_linear_dispatch(commands, self.reduce, op.arena_bindings, &push, grid);
+        Ok(())
+    }
+
+    /// Read the flag the reduction raises when an output is not finite.
+    pub(crate) fn read_status(&self) -> Result<bool, VulkanError> {
+        let mut value = [0.0f32; 1];
+        self.runtime.ops.read_f32_into(self.status, &mut value)?;
+        Ok(value[0].to_bits() != 0)
     }
 
     /// Record the router: the softmax over the experts and the top-k.
@@ -930,6 +1112,21 @@ impl MoeRuntime {
         per_layer * self.layers.len()
     }
 
+    /// The number of experts a layer holds.
+    pub(crate) fn expert_count(&self) -> usize {
+        self.experts
+    }
+
+    /// The number of experts a token uses.
+    pub(crate) fn used_count(&self) -> usize {
+        self.used
+    }
+
+    /// The width of the block input.
+    pub(crate) fn width(&self) -> usize {
+        self.width
+    }
+
     fn stride_bytes(&self, n_in: usize, n_out: usize) -> usize {
         n_in / 32 * 34 * n_out
     }
@@ -943,7 +1140,17 @@ impl MoeRuntime {
 /// elements reads at 232-396 GB/s in the flat layout against 137-315 in
 /// the block layout, and a row of 512 elements reads at 177-311 against
 /// 195-457.
+///
+/// The environment variable overrides the choice, because which layout
+/// wins depends on how the weights are reached: the measurement above is
+/// a cache-resident matrix, and the real model's weights are spread over
+/// 35 GB.
 fn flat_layout(width: usize) -> bool {
+    match std::env::var("RMI_QWEN4_VULKAN_MOE_FLAT").as_deref() {
+        Ok("1") => return true,
+        Ok("0") => return false,
+        _ => {}
+    }
     width >= 1024
 }
 
@@ -1514,5 +1721,86 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The rate at which the experts are read when they are scattered.
+    ///
+    /// The other benchmark reads the same eight experts over and over,
+    /// so it measures the cache. The real model reads a different eight
+    /// experts in every layer, so the working set of a token is a gigabyte
+    /// and the reads come from memory. This benchmark cycles through the
+    /// whole table to make the same thing happen here.
+    #[test]
+    #[ignore = "requires a physical Vulkan device"]
+    fn qwen4_moe_scattered_read_bandwidth() {
+        let context = context();
+        let (width, expert_ff, experts, used) = (2048usize, 512usize, 256usize, 8usize);
+        let rows = 1usize;
+        let router_bytes = q8_experts(1, width, experts, 3);
+        let router = Weight::from_quantized(QuantizedTensor::from_bytes(
+            &router_bytes,
+            crate::GGMLType::Q8_0,
+            width,
+            experts,
+        ));
+        let gate_bytes = q8_experts(experts, width, expert_ff, 1);
+        let up_bytes = q8_experts(experts, width, expert_ff, 5);
+        let down_bytes = q8_experts(experts, expert_ff, width, 11);
+        let layers = vec![MoeLayerInput {
+            router: router_bytes.clone(),
+            router_n_in: width,
+            router_n_out: experts,
+            router_type: crate::GGMLType::Q8_0,
+            gate_exps: &gate_bytes,
+            up_exps: &up_bytes,
+            down_exps: &down_bytes,
+            format: GpuWeightFormat::Q8_0,
+            n_expert: experts,
+            n_ff_exp: expert_ff,
+            stride_gate: expert_rows(width, expert_ff),
+            stride_up: expert_rows(width, expert_ff),
+            stride_down: expert_rows(expert_ff, width),
+        }];
+        let runtime =
+            MoeRuntime::new(context, rows, width, experts, used, expert_ff, 1.0, &layers).unwrap();
+        let input: Vec<f32> = (0..width).map(|i| (0.31 * i as f32).sin()).collect();
+        runtime.write_input(&input).unwrap();
+
+        // One round per group of experts, so the reads walk the whole
+        // table and the cache cannot hold them.
+        let rounds = experts / used;
+        let bytes = used * (expert_rows(width, expert_ff) * 2 + expert_rows(expert_ff, width));
+        let mut best = f64::INFINITY;
+        for _ in 0..10 {
+            let start = std::time::Instant::now();
+            let commands = super::super::TokenCommands::begin(context).unwrap();
+            // Every round reads a different set of experts, so the ids of
+            // every round have to be in the arena before the submission:
+            // the host writes them all first and the device reads them
+            // when its turn comes.
+            let scratch = runtime.test_output();
+            for round in 0..rounds {
+                let ids: Vec<u32> = (0..used)
+                    .map(|slot| ((round * used + slot) as u32) % experts as u32)
+                    .collect();
+                runtime
+                    .write_expert_ids_at(scratch.shifted(round * used * 4), &ids)
+                    .unwrap();
+            }
+            for round in 0..rounds {
+                runtime
+                    .record_moe_projections(&commands, 0, rows, scratch.shifted(round * used * 4))
+                    .unwrap();
+            }
+            commands.submit_and_wait().unwrap();
+            best = best.min(start.elapsed().as_secs_f64());
+        }
+        let total = (bytes * rounds) as f64;
+        eprintln!(
+            "scattered experts: {rounds} rounds, {} MB in {:.4} ms = {:.1} GB/s",
+            total / 1e6,
+            best * 1e3,
+            total / best / 1e9,
+        );
     }
 }

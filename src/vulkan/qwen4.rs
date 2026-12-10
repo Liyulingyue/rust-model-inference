@@ -4,6 +4,7 @@
 //! These explicit Auto opt-ins are not a full-model Vulkan session.
 
 use crate::compute::{ComputePolicy, UsedBackend};
+use crate::models::qwen35::trunk::trace;
 use crate::models::qwen35::trunk::HybridTrunk;
 use crate::ops::kernel::Weight;
 use crate::vulkan::ops::{
@@ -294,6 +295,7 @@ impl VulkanMoe {
         &mut self,
         layer: usize,
         rows: usize,
+        position: usize,
         input: &[f32],
         output: &mut [f32],
     ) -> Result<(), String> {
@@ -316,6 +318,13 @@ impl VulkanMoe {
             .map_err(|e| e.to_string())?;
         commands.submit_and_wait().map_err(|e| e.to_string())?;
         runtime.read_output(output).map_err(|e| e.to_string())?;
+        // The reduction raises a flag when a routed output is not finite.
+        // A NaN that reaches the residual stream is not recoverable, so the
+        // device path gives up here and the host takes the experts over.
+        if runtime.read_status().map_err(|e| e.to_string())? {
+            return Err("the device experts produced a non-finite output".into());
+        }
+        trace_router(runtime, layer, rows, position, input, output);
         ComputePolicy::Auto.trace("qwen4.moe", UsedBackend::Vulkan, rows);
         if std::env::var_os("RMI_COMPUTE_TRACE").is_some() {
             eprintln!(
@@ -324,6 +333,100 @@ impl VulkanMoe {
             );
         }
         Ok(())
+    }
+}
+
+/// Write the router's own numbers to the parity trace.
+///
+/// The host path writes the same checkpoints, so two runs can be joined on
+/// `(name, layer, step)`. That is what turns "the text differs" into "the
+/// routing differs at layer 3, step 0": the logits, the probabilities, the
+/// selected IDs and the normalized weights are the four things that decide
+/// which experts a token uses, and each of them can be compared on its own.
+fn trace_router(
+    runtime: &MoeRuntime,
+    layer: usize,
+    rows: usize,
+    position: usize,
+    input: &[f32],
+    output: &[f32],
+) {
+    const NAMES: [&str; 7] = [
+        "ffn_moe_input",
+        "ffn_moe_logits",
+        "ffn_moe_probs",
+        "ffn_moe_topk",
+        "ffn_moe_weights_norm",
+        "ffn_moe_weights_scaled",
+        "ffn_moe_out",
+    ];
+    if !NAMES.iter().any(|name| trace::trace_enabled(name)) {
+        return;
+    }
+    let experts = runtime.expert_count();
+    let used = runtime.used_count();
+    let width = runtime.width();
+    let mut logits = vec![0.0f32; rows * experts];
+    let mut probs = vec![0.0f32; rows * experts];
+    let mut ids = vec![0.0f32; rows * used];
+    let mut normalized = vec![0.0f32; rows * used];
+    let mut scaled = vec![0.0f32; rows * used];
+    if runtime
+        .read_router(
+            rows,
+            &mut logits,
+            &mut probs,
+            &mut ids,
+            &mut normalized,
+            &mut scaled,
+        )
+        .is_err()
+    {
+        return;
+    }
+    for row in 0..rows {
+        let step = position + row;
+        trace::layer_1d(
+            "ffn_moe_input",
+            layer,
+            step,
+            &input[row * width..(row + 1) * width],
+        );
+        trace::layer_1d(
+            "ffn_moe_logits",
+            layer,
+            step,
+            &logits[row * experts..(row + 1) * experts],
+        );
+        trace::layer_1d(
+            "ffn_moe_probs",
+            layer,
+            step,
+            &probs[row * experts..(row + 1) * experts],
+        );
+        let slot_ids: Vec<u32> = ids[row * used..(row + 1) * used]
+            .iter()
+            .map(|value| *value as u32)
+            .collect();
+        trace::ids("ffn_moe_topk", layer, step, &slot_ids);
+        trace::layer_1d(
+            "ffn_moe_weights_norm",
+            layer,
+            step,
+            &normalized[row * used..(row + 1) * used],
+        );
+        trace::layer_1d(
+            "ffn_moe_weights_scaled",
+            layer,
+            step,
+            &scaled[row * used..(row + 1) * used],
+        );
+        trace::layer_1d(
+            "ffn_moe_out",
+            layer,
+            step,
+            &output[row * width..(row + 1) * width],
+        );
     }
 }
 
