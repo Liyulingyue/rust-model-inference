@@ -969,6 +969,27 @@ dispatch 开销一起算。Q8_0 路径（`q8_0::dispatch`）已经按 NRC4 一�
 **剩余**：AuK 的同类问题（`linear_into` 一调一次 token）仍在 TODO 的 Low Priority
 清单里，两条应共用同一个 kernel 侧分块实现。
 
+### 11 同名不同义的 `_ggml`：第一步是查调用点，不是比语义
+
+仓库里有几处**同名但语义不同**的 `_ggml` 函数（ops/ 层一份、模型目录里一份），
+[`GGML_PARITY_BOUNDARY.md`](GGML_PARITY_BOUNDARY.md) 的表把它们列成"值得评估合并"。
+评估的第一步不是比语义，是**grep 调用点**：falcon_h1 那份里的 `silu_ggml` /
+`softmax_ggml_inplace` / `v_expf_scalar` **一个调用点都没有** —— falcon 的激活走
+`crate::ops::activation::silu_mul_inplace`，注意力走自己的路径 ⇒ 它们是**死代码**，
+删掉零风险，也不用去纠结"哪份语义对"。顺带查出一件事实：那个 `v_expf_scalar` 与
+ops/ 层的 `exp_ggml_scalar` **逐位相同**（常量与 mul_add 顺序逐个核对过），
+而文档上一度把它写成"falcon 的 `silu_ggml` 走 AVX2 的 `v_silu`" —— 那是错的。
+
+真正有调用点的是 `dot_f16_ggml`：falcon 那份是 4 个 f32 累加器（32 宽一组）加
+`(acc0+acc2)+(acc1+acc3)` 归约、尾巴用 f64 累加，更接近 ggml 的 `ggml_vec_dot_f16`；
+ops/ 层那支是单累加器 + f32 尾巴，**hy_simulmt 在用后者**。⇒ 这不是"两份重复实现"，
+是**两个不同的数值契约**：统一它就等于改 hy_simulmt 的数值 ⇒ 要在能跑它 oracle 的
+机器上做。
+
+**教训**：看到"同名不同义"先 grep 调用点。死代码删掉就完了；活代码要先问"谁的契约是
+对外承诺的那个"（谁被 oracle 钉住），再问"换契约要重跑谁的 oracle"。本次两条都留了
+记录，没有在只有一台机器的情况下动数值。
+
 ---
 
 ## 5. 相关文档

@@ -208,7 +208,7 @@ grep -rhoE "fn [a-z0-9_]*_ggml[a-z0-9_]*" --include=*.rs src/ \
 | --- | --- | --- | --- |
 | `dot_f32_ggml` / `dot_f32_ggml_avx2` | `src/ops/dot.rs` | x86 上复刻 ggml 的 4 累加器归约；aarch64 上转发到 `dot_f32_neon`（与默认等价） | 保留：x86 对拍需要 |
 | `sum_sq_centered_f32_ggml` / `sum_sq_centered_f32_ggml_avx2` / `sum_sq_centered_f32_ggml_neon` | `src/ops/dot.rs` | 复刻 `ggml_vec_cvar_f32`：每 8（AVX2）/ 4（NEON）个平方先在 f32 lane 内归约，**只有每组的结果**才进入 f64 累加器；默认的 `sum_sq_centered_f32` 则把每个平方直接提升到 f64，更准但差一次舍入 | **不作默认**：Jina v5 Omni 音频塔曾用它与声明参考逐位对齐，实测那份对齐的行为收益是 0（余弦 0.9999987），代价是 mel 少一次 FMA 融合与一个更不准的方差 ⇒ 音频塔退回仓库自己的算术。**保留**为对拍/诊断用的 opt-in 入口（见上文「一条对齐的代价账」） |
-| `dot_f16_ggml` / `dot_f16_ggml_avx2` / `dot_f16_f16_bytes_ggml` / `dot_f16_f16_bytes_ggml_avx2` | `src/ops/dot.rs` | ggml 的 F16 4 累加器 AVX2 归约 | **生产**：qwen3 / qwen35 视觉塔、gemma4 ASR、qwen_image_2_1 VAE、falcon_h1、hy_simulmt 在用 ⇒ 保留 |
+| `dot_f16_ggml` / `dot_f16_ggml_avx2` / `dot_f16_f16_bytes_ggml` / `dot_f16_f16_bytes_ggml_avx2` | `src/ops/dot.rs` | ggml 的 F16 4 累加器 AVX2 归约 | **生产**：`dot_f16_f16_bytes_ggml` 那支被 qwen3 / qwen35 视觉塔、gemma4 ASR、qwen_image_2_1 VAE 与 F16 kernel 用；`dot_f16_ggml` 那支只有 hy_simulmt 在用。falcon_h1 用的是**它自己那份**（下一行）⇒ 保留 |
 | `gelu_ggml_f32` / `gelu_ggml_f16` / `gelu_ggml_f16_inplace` | `src/ops/activation/gelu.rs` | ggml 的 tanh GELU，保持乘法顺序且不用 FMA | **生产**：minicpmv / qwen35 / zdt 视觉塔、longcat / ernie_image / qwen_image_2_1 DiT、gemma4 trunk 在用 ⇒ 保留 |
 | `silu_ggml` / `silu_ggml_inplace` | `src/ops/activation/silu.rs` | ggml 的多项式 `exp`，影响 softmax 掩码列是否恰好为 0 | nemotron 专属 |
 | `exp_ggml_scalar` / `silu_ggml_inplace_neon` | `src/ops/activation/silu.rs` | 上面两个的内部实现（标量 exp / NEON 变体） | 随 `silu_ggml` |
@@ -224,7 +224,7 @@ grep -rhoE "fn [a-z0-9_]*_ggml[a-z0-9_]*" --include=*.rs src/ \
 | `precompute_ggml_f16` | `src/models/qwen3/vision/mod.rs` | 保留 GGML 的 F16 权重，并在每个 linear 边界对激活舍入 | **生产**：diffusion 入口 ⇒ 保留 |
 | `linear_into_ggml` / `matmul_q8_0_ggml` | `src/models/diffusion/z_image/mod.rs` | Z-Image 的 linear 路径要与 ggml 的乘法顺序和量化一致 | **生产**：Z-Image DiT ⇒ 保留 |
 | `run_matmul_ggml` / `q8_matmul_ggml` / `vec_dot_q8_0_q8_0_row_ggml` | `src/models/falcon_h1/trunk/forward.rs` | Falcon 本地的 Q8_0 × Q8_0 matmul，用 ggml 的精确归约顺序 | **生产**：falcon_h1 ⇒ 保留；与 ops/ 层的 `matmul_q8_0_vs_q8_0_ggml` 是**两份实现** ⇒ 值得评估合并 |
-| `dot_f16_ggml` / `dot_f16_ggml_avx2` / `ssm_scan_row_ggml` / `ssm_scan_row_ggml_avx2` / `rms_norm_ggml` / `silu_ggml` / `softmax_ggml_inplace` | `src/models/falcon_h1/trunk/forward.rs` | Falcon 本地副本：Mamba-2 的 scan 要与 `ggml_compute_forward_ssm_scan_f32` 逐步一致 | **生产**：falcon_h1 ⇒ 保留；与 ops/ 层的同名函数**语义不同**（见下方「同名不同义」）⇒ 值得评估合并 |
+| `dot_f16_ggml` / `dot_f16_ggml_avx2` / `ssm_scan_row_ggml` / `ssm_scan_row_ggml_avx2` / `rms_norm_ggml` | `src/models/falcon_h1/trunk/forward.rs` | Falcon 本地副本：Mamba-2 的 scan 要与 `ggml_compute_forward_ssm_scan_f32` 逐步一致 | **生产**：falcon_h1 ⇒ 保留。与 ops/ 层同名函数的**语义不同**（falcon 的 `dot_f16_ggml` 是 4 个 f32 累加器 + f64 尾巴，更接近 ggml 的 `ggml_vec_dot_f16`；ops/ 层那支是单累加器 + f32 尾巴）⇒ **上提会改 hy_simulmt 的数值**，要换契约得在别的机器上重跑它的 oracle。本地副本原来的 `silu_ggml` / `softmax_ggml_inplace` / `v_expf_scalar` **没有任何调用点**（falcon 的激活与注意力走共享算子）⇒ 已删；其中 `v_expf_scalar` 与 ops/ 层的 `exp_ggml_scalar` 逐位相同（常量与 mul_add 顺序逐个核对过），删掉不丢东西 |
 | `q5_0::neon::*` / `q5_1::neon::*` | `src/ops/kernel/q5_{0,1}/neon.rs` | **生产 kernel 本身**，被重写成 ggml 结构 | 见下方「注意」 |
 | `exp_ggml4` / `silu_ggml4` | `shaders/glsl/exp_ggml.glsl` | ggml 的 `ggml_v_expf`，Mamba-2 的 conv/gate 的 SiLU 必须与 CPU 的 `silu_ggml_inplace` 同一位，否则 1 ULP 会被 Mamba-2 递归放大。仓库自带的 `exp_approx_neon.glsl`（求值顺序不同）与 `exp_accurate.glsl`（更高阶多项式）都不是 ggml 的那一个 | nemotron 专属 |
 
@@ -254,10 +254,19 @@ NEON 实现（默认 dispatch 就走它）。它们之所以长成 ggml 的样�
 （前者 4 个 256-bit 累加器 + pairwise reduce，后者单累加器）。
 
 **falcon_h1 又带了一套本地副本**（`src/models/falcon_h1/trunk/forward.rs`）：
-`silu_ggml` / `softmax_ggml_inplace` / `dot_f16_ggml` / `rms_norm_ggml` 与 ops/ 层的
-同名函数**语义不同** —— falcon 的 `silu_ggml` 走 AVX2 的 `v_silu`（n ≥ 8）加标量
-libm 尾巴，ops/ 层走 ggml 的多项式 `exp`。falcon 之所以带本地副本，是因为它要与
+`dot_f16_ggml` / `rms_norm_ggml` / `ssm_scan_row_ggml` 与 ops/ 层的同名函数
+**语义不同** —— falcon 的 `dot_f16_ggml` 是 4 个 f32 累加器（32 宽一组）加
+`(acc0+acc2)+(acc1+acc3)` 归约、尾巴用 f64 累加；ops/ 层那支是单累加器加 f32 尾巴。
+falcon 之所以带本地副本，是因为它要与
 `ggml_compute_forward_ssm_scan_f32` 逐步一致（Mamba-2 的递归会放大 1 ULP）。
+
+它原来还带着 `silu_ggml` / `softmax_ggml_inplace` 两个同名函数 —— **这两个从来没有
+调用点**（falcon 的激活走 `crate::ops::activation::silu_mul_inplace`，注意力走自己的
+路径），而文档上一度把它们写成"falcon 的 `silu_ggml` 走 AVX2 的 `v_silu`（n ≥ 8）加
+标量 libm 尾巴" —— 那句是**错的**：它其实走的是 ggml 的多项式 `exp`
+（`x / (1 + v_expf_scalar(-x))`），与 ops/ 层同族，而且那个 `v_expf_scalar` 与
+ops/ 层的 `exp_ggml_scalar` **逐位相同**（常量与 mul_add 顺序逐个核对过）。
+⇒ 一并删掉了，见上方表里的那一行。
 ⇒ **同一份 ggml 语义在仓库里有三种写法**，读代码时先确认在哪一层。
 
 ## GDN 归一化：两代 llama.cpp 的两个公式
