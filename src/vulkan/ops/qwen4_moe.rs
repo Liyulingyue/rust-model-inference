@@ -49,8 +49,14 @@ pub(crate) enum MoeStage {
 
 /// The weights of one layer's routed experts, borrowed from the model.
 pub(crate) struct MoeLayerInput<'a> {
-    /// The router: `[n_embd, n_expert]`.
-    pub(crate) router: &'a Weight<'a>,
+    /// The router's packed weights: `[n_embd, n_expert]`.
+    ///
+    /// The router is small next to the experts, so it is copied rather
+    /// than borrowed: the model's weights do not outlive the upload.
+    pub(crate) router: Vec<u8>,
+    pub(crate) router_n_in: usize,
+    pub(crate) router_n_out: usize,
+    pub(crate) router_type: crate::GGMLType,
     /// The gate projection of every expert, `[n_expert, n_embd, n_ff_exp]`.
     pub(crate) gate_exps: &'a [u8],
     /// The up projection of every expert.
@@ -95,6 +101,50 @@ struct Gemv {
     quantized: bool,
     /// The lanes that share a row; zero picks the default.
     lanes: usize,
+}
+
+impl<'a> MoeLayerInput<'a> {
+    /// The device input of one layer's experts, from the model's weights.
+    pub(crate) fn from_weights(
+        weights: &'a crate::models::qwen35::trunk::weights::Qwen35MoeWeights<'a>,
+    ) -> Result<Self, VulkanError> {
+        let format = match weights.gate_type {
+            crate::GGMLType::Q8_0 => GpuWeightFormat::Q8_0,
+            other => {
+                return Err(VulkanError::UnsupportedShape(format!(
+                    "Qwen4 experts: unsupported weight format {other:?}"
+                )))
+            }
+        };
+        if weights.up_type != weights.gate_type || weights.down_type != weights.gate_type {
+            return Err(VulkanError::UnsupportedShape(
+                "Qwen4 experts: the three projections disagree on their format".into(),
+            ));
+        }
+        let router = weights
+            .gate_inp
+            .kernel
+            .weight_bytes()
+            .ok_or_else(|| {
+                VulkanError::UnsupportedShape("the router has no packed weights".into())
+            })?
+            .to_vec();
+        Ok(Self {
+            router,
+            router_n_in: weights.gate_inp.n_in,
+            router_n_out: weights.gate_inp.n_out,
+            router_type: weights.gate_inp.ggml_type,
+            gate_exps: weights.gate_exps,
+            up_exps: weights.up_exps,
+            down_exps: weights.down_exps,
+            format,
+            n_expert: weights.n_expert,
+            n_ff_exp: weights.n_ff_exp,
+            stride_gate: weights.stride_gate,
+            stride_up: weights.stride_up,
+            stride_down: weights.stride_down,
+        })
+    }
 }
 
 /// One layer's device-side expert weights.
@@ -196,8 +246,8 @@ impl MoeRuntime {
             }
             if layer.n_expert != experts
                 || layer.n_ff_exp != expert_ff
-                || layer.router.n_in != width
-                || layer.router.n_out != experts
+                || layer.router_n_in != width
+                || layer.router_n_out != experts
                 || layer.stride_gate != expert_rows(expert_ff, width)
                 || layer.stride_up != expert_rows(expert_ff, width)
                 || layer.stride_down != expert_rows(width, expert_ff)
@@ -248,25 +298,26 @@ impl MoeRuntime {
         let mut buffers = UploadedBuffers::new(context);
         let mut built = Vec::with_capacity(layers.len());
         for layer in layers {
-            let router_spec = GpuMatmulSpec::prepared(layer.router)?;
-            let router_bytes = layer
-                .router
-                .kernel
-                .weight_bytes()
-                .ok_or_else(|| shape("the router has no packed weights"))?;
+            let router = Weight::from_quantized(crate::ops::kernel::QuantizedTensor::from_bytes(
+                &layer.router,
+                layer.router_type,
+                layer.router_n_in,
+                layer.router_n_out,
+            ));
+            let router_spec = GpuMatmulSpec::prepared(&router)?;
             let (key, _) = runtime.ensure_weight(
-                router_bytes,
+                &layer.router,
                 router_spec,
-                layer.router.n_in,
-                layer.router.n_out,
+                layer.router_n_in,
+                layer.router_n_out,
             )?;
             let router = runtime.weights[&key].1;
-            let gate_up_buffer = buffers.upload(layer.gate_exps)?;
-            let up_buffer = buffers.upload(layer.up_exps)?;
+            let gate_up_buffer = buffers.upload_parallel(layer.gate_exps)?;
+            let up_buffer = buffers.upload_parallel(layer.up_exps)?;
             let gate_up = runtime
                 .ops
                 .bind_weight_buffers(&[gate_up_buffer, up_buffer], &[layer.format; 2])?;
-            let down_buffer = buffers.upload(layer.down_exps)?;
+            let down_buffer = buffers.upload_parallel(layer.down_exps)?;
             let down = runtime
                 .ops
                 .bind_weight_buffers(&[down_buffer], &[layer.format])?;
@@ -809,7 +860,10 @@ mod tests {
             experts,
         ));
         let layers = vec![MoeLayerInput {
-            router: &router,
+            router: router_bytes.clone(),
+            router_n_in: width,
+            router_n_out: experts,
+            router_type: crate::GGMLType::Q8_0,
             gate_exps: &gate_bytes,
             up_exps: &up_bytes,
             down_exps: &down_bytes,
@@ -982,7 +1036,10 @@ mod tests {
             experts,
         ));
         let layers = vec![MoeLayerInput {
-            router: &router,
+            router: router_bytes.clone(),
+            router_n_in: width,
+            router_n_out: experts,
+            router_type: crate::GGMLType::Q8_0,
             gate_exps: &gate_bytes,
             up_exps: &up_bytes,
             down_exps: &down_bytes,
@@ -1205,7 +1262,10 @@ mod tests {
         let up_bytes = q8_experts(experts, width, expert_ff, 5);
         let down_bytes = q8_experts(experts, expert_ff, width, 11);
         let layers = vec![MoeLayerInput {
-            router: &router,
+            router: router_bytes.clone(),
+            router_n_in: width,
+            router_n_out: experts,
+            router_type: crate::GGMLType::Q8_0,
             gate_exps: &gate_bytes,
             up_exps: &up_bytes,
             down_exps: &down_bytes,

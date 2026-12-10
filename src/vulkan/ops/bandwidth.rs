@@ -88,4 +88,38 @@ mod tests {
             );
         }
     }
+
+    /// Does the driver take a plain file's descriptor?
+    ///
+    /// A file the device can page in would let the expert tables be read
+    /// straight from the model's mapping: no copy, no extra memory, and no
+    /// upload. The probe asks the driver what it can do with the
+    /// descriptor before anything is built on the answer.
+    #[test]
+    #[ignore = "requires a physical Vulkan device"]
+    fn the_driver_takes_a_files_descriptor() {
+        use std::os::unix::io::AsRawFd;
+        let context = context();
+        let path = std::env::var("RMI_PROBE_FILE").unwrap_or_else(|_| {
+            "/tmp/rmi-qwen4-weights/Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf".into()
+        });
+        let Ok(file) = std::fs::File::open(&path) else {
+            eprintln!("probe: no file at {path}");
+            return;
+        };
+        let fd = file.as_raw_fd();
+        let Some(external) = context.external_memory_fd() else {
+            eprintln!("probe: the device has no external memory fd extension");
+            return;
+        };
+        match unsafe {
+            external.get_memory_fd_properties(ash::vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD, fd)
+        } {
+            Ok(properties) => eprintln!(
+                "probe: {path} is importable, memory types {:#x}",
+                properties.memory_type_bits
+            ),
+            Err(error) => eprintln!("probe: {path} is not importable: {error:?}"),
+        }
+    }
 }

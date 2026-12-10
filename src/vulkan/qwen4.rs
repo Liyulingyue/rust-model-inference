@@ -8,6 +8,7 @@ use crate::models::qwen35::trunk::HybridTrunk;
 use crate::ops::kernel::Weight;
 use crate::vulkan::ops::{
     qwen4_hc::{HcLayerRuntime, HcRuntime, MixerInput},
+    qwen4_moe::{MoeLayerInput, MoeRuntime},
     BatchedLinearRuntime, GpuMatmulSpec, GpuWeightFormat,
 };
 use crate::vulkan::VulkanContext;
@@ -182,6 +183,132 @@ impl VulkanLayers {
         self.runtime()?
             .write_res(rows, residual)
             .map_err(|e| e.to_string())
+    }
+}
+
+/// The device adapter for the routed experts.
+///
+/// The experts are the bulk of the model: 256 of them per layer, of which
+/// a token uses 8. The table stays on the device and so does the
+/// selection, so the host never learns which experts a token picked.
+pub(crate) struct VulkanMoe {
+    context: &'static VulkanContext,
+    runtime: Option<Box<MoeRuntime>>,
+    /// Set once the device path gave up; the host then runs the experts.
+    disabled: bool,
+}
+
+impl VulkanMoe {
+    /// Build the adapter when the opt-in asks for it.
+    pub(crate) fn for_session(policy: ComputePolicy) -> Option<Self> {
+        if policy != ComputePolicy::Auto {
+            return None;
+        }
+        if std::env::var("RMI_QWEN4_VULKAN_MOE").as_deref() != Ok("1") {
+            return None;
+        }
+        let context = match policy.context() {
+            Ok(Some(context)) => context,
+            Ok(None) => {
+                eprintln!("[Qwen4 Vulkan MoE] CPU fallback: no Vulkan device");
+                return None;
+            }
+            Err(error) => {
+                eprintln!("[Qwen4 Vulkan MoE] CPU fallback: {error}");
+                return None;
+            }
+        };
+        Some(Self {
+            context,
+            runtime: None,
+            disabled: false,
+        })
+    }
+
+    /// Upload the expert tables and build the device runtime.
+    ///
+    /// The tables are the whole expert set of every layer, which is 35 GB
+    /// for Qwen4-35B-A3B. The upload happens once per session.
+    pub(crate) fn init(&mut self, trunk: &HybridTrunk<'_>, rows: usize) -> Result<(), String> {
+        if self.disabled {
+            return Err("the device expert path is disabled".into());
+        }
+        if self.runtime.is_some() {
+            return Ok(());
+        }
+        let config = &trunk.config;
+        let moe_cfg = config
+            .moe
+            .as_ref()
+            .ok_or("missing Qwen4 expert parameters")?;
+        let mut layers = Vec::with_capacity(trunk.layers.len());
+        for layer in &trunk.layers {
+            let moe = layer.moe.as_ref().ok_or("missing Qwen4 routed experts")?;
+            layers.push(MoeLayerInput::from_weights(moe).map_err(|e| e.to_string())?);
+        }
+        let started = std::time::Instant::now();
+        let runtime = MoeRuntime::new(
+            self.context,
+            rows,
+            config.n_embd,
+            moe_cfg.n_expert,
+            moe_cfg.n_expert_used,
+            moe_cfg.n_ff_exp,
+            moe_cfg.weights_scale,
+            &layers,
+        )
+        .map_err(|e| e.to_string())?;
+        eprintln!(
+            "[Qwen4 Vulkan MoE] {} expert tables uploaded in {:.1} s ({:.1} GB)",
+            layers.len(),
+            started.elapsed().as_secs_f64(),
+            runtime.weight_bytes() as f64 / 1e9,
+        );
+        self.runtime = Some(Box::new(runtime));
+        Ok(())
+    }
+
+    /// Give up the device path; the host runs the experts from here on.
+    pub(crate) fn disable(&mut self, reason: &str) {
+        if !self.disabled {
+            eprintln!("[Qwen4 Vulkan MoE] disabled: {reason}");
+        }
+        self.disabled = true;
+        self.runtime = None;
+    }
+
+    /// Run one layer's routed experts on the device.
+    pub(crate) fn forward(
+        &mut self,
+        layer: usize,
+        rows: usize,
+        input: &[f32],
+        output: &mut [f32],
+    ) -> Result<(), String> {
+        if self.disabled {
+            return Err("the device expert path is disabled".into());
+        }
+        let started = std::time::Instant::now();
+        let runtime = self
+            .runtime
+            .as_mut()
+            .ok_or("the device expert runtime is not built")?;
+        runtime.write_input(input).map_err(|e| e.to_string())?;
+        let commands =
+            crate::vulkan::ops::TokenCommands::begin(self.context).map_err(|e| e.to_string())?;
+        runtime
+            .record_moe(&commands, layer, rows)
+            .map_err(|e| e.to_string())?;
+        commands.submit_and_wait().map_err(|e| e.to_string())?;
+        runtime.read_output(output).map_err(|e| e.to_string())?;
+        ComputePolicy::Auto.trace("qwen4.moe", UsedBackend::Vulkan, rows);
+        if std::env::var_os("RMI_COMPUTE_TRACE").is_some() {
+            eprintln!(
+                "qwen4.moe layer={layer} backend=Vulkan rows={rows} elapsed_us={}",
+                started.elapsed().as_micros()
+            );
+        }
+        Ok(())
     }
 }
 

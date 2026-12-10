@@ -214,6 +214,8 @@ pub struct VulkanContext {
     #[cfg(test)]
     idle_waits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     device_name: String,
+    /// The device can import memory from a file descriptor.
+    external_memory_fd: bool,
     shader_float16: bool,
     shader_float64: bool,
     /// Device reports `VK_KHR_shader_integer_dot_product`, so the packed 4x int8
@@ -395,6 +397,8 @@ struct DeviceCandidate {
     integer_dot_product: bool,
     shader_float16: bool,
     shader_float64: bool,
+    /// The device can import memory from a file descriptor.
+    external_memory_fd: bool,
 }
 
 #[cfg(feature = "vulkan")]
@@ -508,6 +512,7 @@ impl VulkanContext {
                             #[cfg(test)]
                             idle_waits: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                             device_name: candidate.name,
+                            external_memory_fd: candidate.external_memory_fd,
                             shader_float16: candidate.shader_float16,
                             shader_float64: candidate.shader_float64,
                             integer_dot_product: candidate.integer_dot_product,
@@ -1240,11 +1245,76 @@ impl VulkanContext {
 
     /// Keep discrete GPU weights in VRAM; mutable host buffers still use
     /// upload_static. Caller must not hold the command mutex.
+    /// The external memory functions, when the device has the extension.
+    ///
+    /// The extension lets the device take a file's descriptor, so a model
+    /// file can be read by the device without being copied into it.
+    pub(crate) fn external_memory_fd(&self) -> Option<ash::extensions::khr::ExternalMemoryFd> {
+        if !self.external_memory_fd {
+            return None;
+        }
+        Some(ash::extensions::khr::ExternalMemoryFd::new(
+            &self.instance,
+            &self.device,
+        ))
+    }
+
     pub(crate) unsafe fn upload_device_static(
         &self,
         data: &[u8],
     ) -> Result<GpuBuffer, VulkanError> {
         self.upload_device_static_filled(data.len(), |bytes| bytes.copy_from_slice(data))
+    }
+
+    /// Same as [`upload_device_static`], but the copy runs on several threads.
+    ///
+    /// The copy into a freshly mapped device allocation is bound by the
+    /// page faults, not by the memory: every page of the destination is
+    /// faulted in when it is written. Several threads fault their own
+    /// pages, so the upload of the expert tables does not have to be one
+    /// thread's worth of faults in a row.
+    pub(crate) unsafe fn upload_device_static_parallel(
+        &self,
+        data: &[u8],
+    ) -> Result<GpuBuffer, VulkanError> {
+        let size = data.len();
+        if size < PARALLEL_UPLOAD_MINIMUM {
+            return self.upload_device_static(data);
+        }
+        if !self.is_discrete() {
+            let padded = size.checked_add(19).ok_or(VulkanError::OutOfMemory)? & !3;
+            let buffer = self.alloc_persistently_mapped(padded as u64)?;
+            // The mapping is process-wide and the chunks do not overlap,
+            // so the copy is safe to split.
+            let target = buffer.mapped as usize;
+            let threads = PARALLEL_UPLOAD_THREADS;
+            let chunk = size.div_ceil(threads);
+            std::thread::scope(|scope| {
+                let mut start = 0usize;
+                while start < size {
+                    let end = (start + chunk).min(size);
+                    let source = &data[start..end];
+                    let offset = start;
+                    let base = target;
+                    scope.spawn(move || {
+                        let destination = (base + offset) as *mut u8;
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                source.as_ptr(),
+                                destination,
+                                source.len(),
+                            );
+                        }
+                    });
+                    start = end;
+                }
+            });
+            std::ptr::write_bytes(buffer.mapped.add(size), 0, padded - size);
+            self.flush_mapped(buffer, 0, size as u64)?;
+            self.count_upload(size);
+            return Ok(buffer);
+        }
+        self.upload_device_static(data)
     }
 
     /// Same as [`upload_device_static`] for bytes that are produced in place.
@@ -1659,6 +1729,8 @@ impl VulkanContext {
                     extension_available(&extensions, vk::KhrShaderIntegerDotProductFn::name());
                 let float16_extension =
                     extension_available(&extensions, vk::KhrShaderFloat16Int8Fn::name());
+                let external_memory_fd =
+                    extension_available(&extensions, vk::KhrExternalMemoryFdFn::name());
                 let api_version = props.api_version.min(instance_api_version);
                 let can_use_integer_dot =
                     api_version >= vk::API_VERSION_1_3 || integer_dot_extension;
@@ -1694,6 +1766,7 @@ impl VulkanContext {
                     shader_float16,
                     shader_float64: instance.get_physical_device_features(device).shader_float64
                         != 0,
+                    external_memory_fd,
                 });
             }
             Ok(candidates)
@@ -1859,9 +1932,12 @@ impl VulkanContext {
             float16.p_next = next;
             next = &mut float16 as *mut _ as *mut std::os::raw::c_void;
         }
-        let mut extension_names = Vec::with_capacity(3);
+        let mut extension_names = Vec::with_capacity(4);
         if candidate.portability_subset {
             extension_names.push(vk::KhrPortabilitySubsetFn::name().as_ptr());
+        }
+        if candidate.external_memory_fd {
+            extension_names.push(vk::KhrExternalMemoryFdFn::name().as_ptr());
         }
         // `VK_KHR_shader_integer_dot_product` is never promoted to core in any
         // Vulkan version, so the extension name must be requested whenever the
@@ -2478,6 +2554,11 @@ fn storage_binding(binding: u32) -> vk::DescriptorSetLayoutBinding {
 }
 
 #[cfg(feature = "vulkan")]
+/// The size above which an upload is worth splitting over threads.
+const PARALLEL_UPLOAD_MINIMUM: usize = 1 << 20;
+/// The threads a large upload is split over.
+const PARALLEL_UPLOAD_THREADS: usize = 16;
+
 fn extension_available(properties: &[vk::ExtensionProperties], name: &CStr) -> bool {
     properties
         .iter()
@@ -2734,6 +2815,7 @@ mod tests {
             integer_dot_product,
             shader_float16: false,
             shader_float64: false,
+            external_memory_fd: false,
         }
     }
 
