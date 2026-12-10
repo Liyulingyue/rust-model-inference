@@ -1423,6 +1423,11 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
                 self.last_step_tokens = 1;
                 continue;
             }
+            // The recurrent state is snapshotted so a chunk that failed on
+            // the GPU can be retried on the CPU. On the CPU path the
+            // snapshot is pure overhead, and it is large: the state of a
+            // hybrid model is megabytes per layer.
+            let snapshot_started = std::time::Instant::now();
             let mut working_conv = self.scratch.conv_states.clone();
             let mut working_ssm = self.scratch.ssm_states.clone();
             let ple_backup = if needs_ple {
@@ -1434,6 +1439,22 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
             } else {
                 None
             };
+            if std::env::var_os("RMI_STATE_SNAPSHOT_TRACE").is_some() {
+                let f32s = |states: &[Vec<f32>]| -> usize {
+                    states.iter().map(Vec::len).sum::<usize>() * std::mem::size_of::<f32>()
+                };
+                let ple_bytes = ple_backup
+                    .as_ref()
+                    .map(|state| state.len() * std::mem::size_of::<f32>())
+                    .unwrap_or(0);
+                eprintln!(
+                    "[state snapshot] conv={:.2} MB ssm={:.2} MB ple={:.2} MB clone_us={}",
+                    f32s(&working_conv) as f64 / (1024.0 * 1024.0),
+                    f32s(&working_ssm) as f64 / (1024.0 * 1024.0),
+                    ple_bytes as f64 / (1024.0 * 1024.0),
+                    snapshot_started.elapsed().as_micros(),
+                );
+            }
             let result = (|| {
                 #[cfg(test)]
                 super::forward::set_cpu_scan_failure(self.fail_cpu_chunk_after_row.take());
@@ -1450,6 +1471,16 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
                 #[cfg(test)]
                 super::forward::set_cpu_scan_failure(None);
                 let logits = result?;
+                let check_started = std::time::Instant::now();
+                let state_finite = working_conv
+                    .iter()
+                    .flatten()
+                    .chain(working_ssm.iter().flatten())
+                    .all(|value| value.is_finite());
+                let state_check_us = check_started.elapsed().as_micros();
+                if std::env::var_os("RMI_STATE_SNAPSHOT_TRACE").is_some() {
+                    eprintln!("[state check] scan_us={state_check_us}");
+                }
                 if logits.iter().any(|value| !value.is_finite())
                     || !dense_kv_chunk_is_finite(
                         &self.kv_cache,
@@ -1458,11 +1489,7 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
                         base,
                         rows,
                     )
-                    || working_conv
-                        .iter()
-                        .flatten()
-                        .chain(working_ssm.iter().flatten())
-                        .any(|value| !value.is_finite())
+                    || !state_finite
                 {
                     return Err("Qwen3.5 prefill produced non-finite state".into());
                 }

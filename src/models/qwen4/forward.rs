@@ -24,6 +24,111 @@ use crate::ops::{rms_norm_inplace, silu_inplace};
 #[cfg(feature = "vulkan")]
 const DEVICE_MAX_ROWS: usize = 256;
 
+/// The time each stage of a layer took, in microseconds.
+///
+/// The device path moves the hyper-connection to the device, so the time
+/// of the host and the device have to be told apart before the split can
+/// be read as a cost.
+#[derive(Clone, Copy, Default)]
+struct StageTimings {
+    attention_us: u64,
+    moe_us: u64,
+    mix_us: u64,
+    combine_us: u64,
+    head_us: u64,
+    device_us: u64,
+}
+
+thread_local! {
+    static STAGE_TIMINGS: std::cell::RefCell<StageTimings> =
+        std::cell::RefCell::new(StageTimings::default());
+    /// The draft block runs on the host and must not land in the trunk's
+    /// account.
+    static STAGE_SUSPENDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// True when the stage timings are collected.
+fn stage_trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RMI_QWEN4_STAGE_TRACE").is_some())
+}
+
+/// Suspends the stage account until the guard is dropped.
+///
+/// The draft block runs on the host outside the trunk, so its time must
+/// not land in the trunk's account.
+struct StageSuspend;
+
+impl StageSuspend {
+    fn new() -> Self {
+        STAGE_SUSPENDED.with(|suspended| suspended.set(true));
+        Self
+    }
+}
+
+impl Drop for StageSuspend {
+    fn drop(&mut self) {
+        STAGE_SUSPENDED.with(|suspended| suspended.set(false));
+    }
+}
+
+/// Add the time a stage took to the account.
+fn add_stage_time(slot: fn(&mut StageTimings) -> &mut u64, started: std::time::Instant) {
+    if !stage_trace_enabled() {
+        return;
+    }
+    if STAGE_SUSPENDED.with(|suspended| suspended.get()) {
+        return;
+    }
+    let elapsed = started.elapsed().as_micros() as u64;
+    STAGE_TIMINGS.with(|timings| {
+        let mut timings = timings.borrow_mut();
+        *slot(&mut timings) += elapsed;
+    });
+}
+
+/// Report the stage split of one forward and start a new account.
+fn report_stage_timings(forward_started: std::time::Instant) {
+    if !stage_trace_enabled() {
+        return;
+    }
+    let timings = STAGE_TIMINGS.with(|timings| {
+        let mut timings = timings.borrow_mut();
+        let taken = *timings;
+        *timings = StageTimings::default();
+        taken
+    });
+    let total = timings.attention_us
+        + timings.moe_us
+        + timings.mix_us
+        + timings.combine_us
+        + timings.head_us;
+    if total == 0 {
+        return;
+    }
+    // The wall time of the forward is the reference: the stages that are
+    // not on the list are the residual traffic, the norms and the sampler.
+    let wall_us = forward_started.elapsed().as_micros() as u64;
+    eprintln!(
+        "[qwen4 stage] attention={:.3} ms ({:.0}%), moe={:.3} ms ({:.0}%), \
+         hc_mix={:.3} ms ({:.0}%), hc_combine={:.3} ms ({:.0}%), head={:.3} ms ({:.0}%), \
+         device={:.3} ms, other={:.3} ms, wall={:.3} ms",
+        timings.attention_us as f64 / 1000.0,
+        timings.attention_us as f64 * 100.0 / total as f64,
+        timings.moe_us as f64 / 1000.0,
+        timings.moe_us as f64 * 100.0 / total as f64,
+        timings.mix_us as f64 / 1000.0,
+        timings.mix_us as f64 * 100.0 / total as f64,
+        timings.combine_us as f64 / 1000.0,
+        timings.combine_us as f64 * 100.0 / total as f64,
+        timings.head_us as f64 / 1000.0,
+        timings.head_us as f64 * 100.0 / total as f64,
+        timings.device_us as f64 / 1000.0,
+        wall_us.saturating_sub(total) as f64 / 1000.0,
+        wall_us as f64 / 1000.0,
+    );
+}
+
 /// Report the residual streams of a layer, for the paths that compare them.
 ///
 /// The device path keeps the residual on the device, so the host copy is
@@ -220,6 +325,7 @@ impl<'a> HybridTrunk<'a> {
         pool: &ComputePool,
         mrope_positions: &[[usize; 4]],
     ) -> Result<Vec<f32>, String> {
+        let forward_started = std::time::Instant::now();
         let cfg = &self.config;
         let q4 = cfg
             .qwen4
@@ -355,11 +461,13 @@ impl<'a> HybridTrunk<'a> {
             ) {
                 #[cfg(feature = "parity-trace")]
                 trace_head_logits(end - 1, &result);
+                report_stage_timings(forward_started);
                 return Ok(result);
             }
         }
         #[cfg(feature = "vulkan")]
         let timed_head = std::env::var_os("RMI_COMPUTE_TRACE").map(|_| std::time::Instant::now());
+        let head_started = std::time::Instant::now();
         self.output_weight.quantize_and_matmul_with_scratch(
             last,
             &mut scratch.q8k_buf,
@@ -370,6 +478,7 @@ impl<'a> HybridTrunk<'a> {
         );
         let n = scratch.matmul_out.len().min(cfg.vocab_size);
         result[..n].copy_from_slice(&scratch.matmul_out[..n]);
+        add_stage_time(|t| &mut t.head_us, head_started);
         #[cfg(feature = "vulkan")]
         if let Some(started) = timed_head {
             eprintln!(
@@ -379,6 +488,7 @@ impl<'a> HybridTrunk<'a> {
         }
         #[cfg(feature = "parity-trace")]
         trace_head_logits(end - 1, &result);
+        report_stage_timings(forward_started);
         Ok(result)
     }
 
@@ -412,13 +522,17 @@ impl<'a> HybridTrunk<'a> {
         if recurrent && !need_branch_output {
             return Err("Qwen4 draft cache replay requires a dense attention layer".into());
         }
+        let mix_started = std::time::Instant::now();
         let (mixed, inject) = {
             #[cfg(feature = "vulkan")]
             let device = device_mix(scratch, n_tokens, il * 2)?;
             #[cfg(not(feature = "vulkan"))]
             let device: Option<Vec<f32>> = None;
             match device {
-                Some(rows) => (rows, None),
+                Some(rows) => {
+                    add_stage_time(|t| &mut t.device_us, mix_started);
+                    (rows, None)
+                }
                 None => {
                     let (mixed, inject) = hc_mix(
                         scratch,
@@ -432,6 +546,7 @@ impl<'a> HybridTrunk<'a> {
                         eps,
                         pool,
                     )?;
+                    add_stage_time(|t| &mut t.mix_us, mix_started);
                     (mixed, Some(inject))
                 }
             }
@@ -447,6 +562,7 @@ impl<'a> HybridTrunk<'a> {
                 &mixed,
             ));
         }
+        let attention_started = std::time::Instant::now();
         let attn_out = if recurrent {
             self.forward_recurrent_layer(
                 il,
@@ -530,18 +646,23 @@ impl<'a> HybridTrunk<'a> {
                 false,
             )
         };
+        add_stage_time(|t| &mut t.attention_us, attention_started);
 
         if !need_branch_output {
             // Only original KV/indexer rows are visible to later draft rows.
             return Ok(());
         }
+        let mix_started = std::time::Instant::now();
         let (mixed, inject) = {
             #[cfg(feature = "vulkan")]
             let device = device_combine_and_mix(scratch, n_tokens, &attn_out, il * 2 + 1)?;
             #[cfg(not(feature = "vulkan"))]
             let device: Option<Vec<f32>> = None;
             match device {
-                Some(rows) => (rows, None),
+                Some(rows) => {
+                    add_stage_time(|t| &mut t.device_us, mix_started);
+                    (rows, None)
+                }
                 None => {
                     {
                         let qs = scratch.qwen4.as_mut().unwrap();
@@ -566,6 +687,7 @@ impl<'a> HybridTrunk<'a> {
                         eps,
                         pool,
                     )?;
+                    add_stage_time(|t| &mut t.mix_us, mix_started);
                     (mixed, Some(inject))
                 }
             }
@@ -578,6 +700,7 @@ impl<'a> HybridTrunk<'a> {
             .moe
             .as_ref()
             .ok_or("Qwen4 requires qwen35moe expert parameters")?;
+        let moe_started = std::time::Instant::now();
         for token in 0..n_tokens {
             let offset = token * n_embd;
             forward_qwen35moe_token(
@@ -592,6 +715,8 @@ impl<'a> HybridTrunk<'a> {
                 base + token,
             )?;
         }
+        add_stage_time(|t| &mut t.moe_us, moe_started);
+        let combine_started = std::time::Instant::now();
         #[cfg(feature = "vulkan")]
         let combined = {
             let block = scratch.buf[..n_tokens * n_embd].to_vec();
@@ -609,6 +734,9 @@ impl<'a> HybridTrunk<'a> {
                 hc,
                 n_embd,
             );
+            add_stage_time(|t| &mut t.combine_us, combine_started);
+        } else {
+            add_stage_time(|t| &mut t.device_us, combine_started);
         }
         Ok(())
     }
@@ -627,6 +755,7 @@ impl<'a> HybridTrunk<'a> {
         pool: &ComputePool,
         output: bool,
     ) -> Result<Option<crate::models::qwen35::trunk::mtp::MtpDraft>, String> {
+        let _suspend = StageSuspend::new();
         let _cpu = crate::compute::ComputePolicy::Cpu.cpu_scope();
         let cfg = &self.config;
         let q4 = cfg.qwen4.as_ref().ok_or("MTP requires Qwen4 config")?;
@@ -699,6 +828,8 @@ impl<'a> HybridTrunk<'a> {
                 projected,
             ));
         }
+        // The draft block runs on the host and must not land in the trunk's
+        // account.
         self.forward_qwen4_block(
             &mtp.layer,
             cfg.n_layer_impl(),
