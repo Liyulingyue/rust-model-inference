@@ -11,6 +11,12 @@ ONNX Runtime 1.31.1 CPU (one thread), NumPy 2.5.4, PyTorch 2.14.1 — see
 [Q8_0 export](#q80-export-the-audio-is-not-usable). The arm64 numbers below are
 the original ones; the x86 column is the same eight oracle cases.
 
+The device encoder was measured again on 2026-12-10 on Windows x86_64 (Intel
+Core i7-13700K, 32 GB) with a discrete NVIDIA GeForce RTX 3060 Ti 8 GB,
+because the x86 host above has an integrated GPU that shares the system
+memory with the CPU — see
+[The same measurement on a discrete GPU](#the-same-measurement-on-a-discrete-gpu).
+
 ## Coverage matrix
 
 Status columns: implementation, then verification. A cell that was never run
@@ -233,6 +239,58 @@ from 1.56 ms to 0.98 ms, and the saving grows with the working set: 1.20 ms at
 21 tokens, 2.88 ms at 400 tokens. The barrier belongs to the shared layer, so
 every Vulkan model pays it per dispatch; the open item is in
 [`docs/develop/TODO.md`](../../../docs/develop/TODO.md).
+
+### The same measurement on a discrete GPU
+
+The table above was taken on a machine whose GPU is the CPU's integrated
+graphics: an Intel Meteor Lake iGPU that shares the system memory and its
+bandwidth with the host. A discrete card has its own memory and its own
+bandwidth, so the two sides of the comparison are not the same comparison.
+The same test, the same weights and the same seed on an RTX 3060 Ti 8 GB
+(i7-13700K, 32 GB):
+
+| Tokens | Host (SIMD) | Device (Vulkan) | Dispatches |
+| --- | --- | --- | --- |
+| 1 | 0.05 ms | 0.69 ms | 67 |
+| 21 | 1.26 ms | 0.77 ms | 67 |
+| 34 | 1.59 ms | 0.78 ms | 67 |
+| 100 | 5.00 ms | 1.24 ms | 67 |
+| 200 | 13.22 ms | 2.09 ms | 67 |
+| 400 | 43.89 ms | 4.25 ms | 67 |
+
+| | Shared-memory iGPU | Discrete GPU |
+| --- | --- | --- |
+| Host marginal cost | 0.113 ms/token | 0.108 ms/token |
+| Device marginal cost | 0.050 ms/token | **0.009 ms/token** |
+| Device advantage per token | 2.2x | **12.0x** |
+| Device fixed cost (one token) | 1.56 ms | **0.69 ms** |
+| Cost per dispatch | 23 us | **10 us** |
+| Crossover (device wins from) | ~70 tokens | **~7 tokens** |
+| End to end, short / long | 1.009x / 0.998x | 1.049x / 0.991x |
+
+**The conclusion survives the change of hardware and the gap widens.** The
+device's marginal cost is 12x better than the host's on a discrete card
+against 2.2x on the integrated one, its fixed cost is 2.3x lower, and the
+device is ahead from about seven tokens instead of seventy. The host's own
+cost barely moves (0.113 against 0.108 ms/token), which is what a shared
+memory GPU predicts: the host is reading the weights over the same memory
+the device is.
+
+The end-to-end ratio does not move (1.049x short, 0.991x long against
+1.009x and 0.998x), because the encoder is 3-12% of an utterance and the
+vocoder's strictly sequential FARGAN loop is the rest of it. A faster encoder
+does not make a faster utterance.
+
+The numerics are the same on this card: the device encoder's relative error
+against the host is 4.94e-7 (4.61e-7 on the iGPU), the log-duration error
+8.34e-7, the frame durations are identical, and the waveform the CLI writes
+on the device differs from the CPU one by at most one PCM16 unit
+(rms 4.0e-6 of full scale).
+
+The per-dispatch barrier is the same open item on both machines: it is half
+of the device's fixed cost, it is in the shared layer, and every Vulkan model
+pays it per dispatch. On the discrete card it is worth 0.3 ms per encoder
+call instead of 0.6 ms, but it is the same item.
 
 This is what retired the plan to move PiVo's projection onto the shared
 `float_matmul_tiled` kernel. The shared kernel cannot be bit-identical to

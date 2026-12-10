@@ -393,6 +393,10 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       见下面那条。证据与测量方法记在
       [`tools/oracle/pivo/validation.md`](../../tools/oracle/pivo/validation.md)
       的「The device encoder's cost」。
+      **2026-12-10 在独显（RTX 3060 Ti）上复测，结论不变且差距更大**：设备边际成本
+      0.009 ms/token（宿主 0.108），比宿主快 **12×**（核显上只有 2.2×），固定开销
+      0.69 ms（核显 1.56 ms），交叉点提前到 ~7 token；端到端仍是持平（短句 1.049×、
+      长句 0.991×），因为 vocoder 的串行 FARGAN 循环才是大头。
 
 - [ ] **Vulkan 的每次 dispatch 后面都跟一次全屏障，实测每次约 9～23 µs** —
       `src/vulkan/ops.rs` 的 `record_linear_dispatch` 在每个 dispatch 之后无条件插
@@ -403,6 +407,14 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       dispatch 在 1 token 时要 **1.56 ms**（≈23 µs/次）；把屏障临时去掉后同样的
       67 次 dispatch 只要 **0.98 ms** —— 屏障占固定开销的一半。屏障的成本**随工作集
       变大而变大**：21 token 时省 1.20 ms、400 token 时省 2.88 ms。
+      换一块独显再测一次（2026-12-10，Intel Core i7-13700K + RTX 3060 Ti 8 GB）：
+      同样的 67 次 dispatch 在 1 token 时要 **0.69 ms**（≈10 µs/次）—— 落在本条目
+      记的 9～23 µs 区间的低端，**说明这不是核显特有的**，独立显卡也有这笔钱，只是
+      便宜一半。宿主的边际成本两台机器几乎一样（0.113 vs 0.108 ms/token），而设备的
+      边际成本从 0.050 掉到 **0.009 ms/token**（好 12×），交叉点从 ~70 token 提前到
+      ~7 token ⇒ 屏障的开销虽然绝对值小了，在独显上占固定开销的比例反而更大。
+      详见 [`tools/oracle/pivo/validation.md`](../../tools/oracle/pivo/validation.md)
+      的「The same measurement on a discrete GPU」。
       规模参考：Qwen3.5-0.8B 在 Vulkan 上**每个 decode token 记录 230 次 dispatch**
       （`RUST_GPU_DISPATCH_TRACE=1` 实测，24 层），按 23 µs 算是 5.3 ms/token。
       **跨模型的时间代价还没量**（本机核显太慢，模型本身的算术盖住了它）。

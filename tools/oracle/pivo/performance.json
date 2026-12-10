@@ -176,5 +176,87 @@
       "build_profile": "release-fast, --features vulkan",
       "command": "cargo test --profile release-fast --features vulkan --lib models::pivo::tests::device_encoder_cost -- --ignored --nocapture"
     }
+  },
+  "device_path_discrete_gpu": {
+    "scope": "The strict --compute vulkan policy runs the acoustic encoder on the device. The duration head, the decoder and the vocoder stay on the host: the FARGAN loop is strictly sequential and the pitch period's rounding margin is 1.36e-6.",
+    "measurement": "The encoder is measured on its own, with the host and the device timed in the same loop and the fastest sample of 35 taken as the value. The end-to-end numbers are the in-process synthesis of the same model. Median of 21 HTTP requests on the older recording (2026-11-10), min of 35 in-process samples on the newer one (2026-12-09).",
+    "encoder_only_min_ms": {
+      "cpu": {
+        "tokens_1": 0.05,
+        "tokens_21": 1.262,
+        "tokens_34": 1.592,
+        "tokens_100": 5.001,
+        "tokens_200": 13.223,
+        "tokens_400": 43.888
+      },
+      "vulkan": {
+        "tokens_1": 0.691,
+        "tokens_21": 0.774,
+        "tokens_34": 0.781,
+        "tokens_100": 1.239,
+        "tokens_200": 2.086,
+        "tokens_400": 4.249
+      }
+    },
+    "encoder_dispatches": 67,
+    "encoder_marginal_ms_per_token": {
+      "cpu": 0.1082,
+      "vulkan": 0.009
+    },
+    "encoder_fixed_ms": {
+      "cpu": 0.05,
+      "vulkan": 0.691,
+      "comment": "At one token the encoder does no work, so the device's 0.691 ms is 67 dispatches at about 10 microseconds each."
+    },
+    "crossover_tokens": 7,
+    "end_to_end_median_ms": {
+      "short": {
+        "text": "NASA is ready for the next mission.",
+        "tokens": 21,
+        "cpu": 106.949,
+        "vulkan": 112.228,
+        "ratio": 1.049
+      },
+      "long": {
+        "text": "four sentences",
+        "tokens": 130,
+        "cpu": 619.733,
+        "vulkan": 614.211,
+        "ratio": 0.991
+      }
+    },
+    "numerics_against_the_host": {
+      "encoder_relative_error": 4.938459e-07,
+      "log_duration_absolute_error": 8.34465e-07,
+      "frame_durations": "identical",
+      "waveform_cpu_vs_device_max_abs_sample_difference": 1,
+      "waveform_cpu_vs_device_rms_of_full_scale": 3.9744e-06
+    },
+    "measured_on": {
+      "date": "2026-12-10",
+      "cpu": "Intel(R) Core(TM) i7-13700K, 32 GB",
+      "gpu": "NVIDIA GeForce RTX 3060 Ti 8 GB, Vulkan 1.3; the device path covers the acoustic encoder",
+      "platform": "Windows 11 10.0.26300",
+      "build_profile": "release-fast, --features vulkan",
+      "command": "cargo test --profile release-fast --features vulkan --lib models::pivo::tests::device_encoder_cost -- --ignored --nocapture"
+    },
+    "compared_with_the_shared_memory_host": {
+      "host": "Intel(R) Core(TM) Ultra 5 125H",
+      "gpu": "Intel(R) Graphics (MTL), Meteor Lake integrated GPU, shared memory",
+      "encoder_marginal_ms_per_token": {
+        "cpu": 0.1134,
+        "vulkan": 0.0502
+      },
+      "encoder_fixed_ms": {
+        "cpu": 0.091,
+        "vulkan": 1.56
+      },
+      "crossover_tokens": 70,
+      "end_to_end_ratio": {
+        "short": 1.009,
+        "long": 0.998
+      },
+      "note": "The discrete GPU keeps the conclusion and widens the gap: the device's marginal cost is 12x the host's advantage instead of 2.2x, its fixed cost is 2.3x lower, and the crossover moves from 70 tokens to 7. The end-to-end ratio is unchanged because the vocoder's sequential FARGAN loop is the rest of the utterance."
+    }
   }
 }
