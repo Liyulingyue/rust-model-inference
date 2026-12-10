@@ -162,6 +162,7 @@ impl<'m> Session<'m> {
         }
         for (index, layer) in weights.layers.iter().enumerate() {
             norm_rows(x, &layer.attn_norm, cfg.norm_eps, norm);
+            trace_rows("minicpm5_moe.attn_norm", index, base, rows, norm);
             run_group(
                 &mut self.linear,
                 norm,
@@ -176,6 +177,7 @@ impl<'m> Session<'m> {
             trace_rows("minicpm5_moe.Qcur", index, base, rows, q);
             trace_rows("minicpm5_moe.Kcur", index, base, rows, k);
             trace_rows("minicpm5_moe.Vcur", index, base, rows, v);
+            trace_rows("minicpm5_moe.attn_gate_proj", index, base, rows, gate);
             for (i, (q, k)) in q
                 .chunks_exact_mut(nw)
                 .zip(k.chunks_exact_mut(kw))
@@ -228,6 +230,8 @@ impl<'m> Session<'m> {
                     cfg,
                     norm,
                     rows,
+                    index,
+                    base,
                     MoeScratch {
                         gate: &mut work.gate,
                         up: &mut work.up,
@@ -486,6 +490,8 @@ fn run_moe(
     cfg: &Config,
     input: &[f32],
     rows: usize,
+    layer: usize,
+    base: usize,
     work: MoeScratch<'_>,
     output: &mut [f32],
 ) -> Result<(), String> {
@@ -493,10 +499,32 @@ fn run_moe(
     let router = &mut work.router[..rows * cfg.experts];
     let ids = &mut work.expert_ids[..rows * cfg.experts];
     run_group(linear, input, rows, [(&experts.router, router)])?;
+    trace_rows("minicpm5_moe.ffn_moe_logits", layer, base, rows, router);
     if router.iter().any(|value| !value.is_finite()) {
         return Err("MiniCPM5 produced non-finite expert logits".into());
     }
     sigmoid_inplace(router);
+    trace(
+        "minicpm5_moe.ffn_moe_probs",
+        Some(layer),
+        base,
+        &[rows, cfg.experts],
+        router,
+    );
+    #[cfg(feature = "parity-trace")]
+    if crate::parity_trace::enabled("minicpm5_moe.ffn_moe_probs_biased") {
+        let scores: Vec<f32> = router
+            .chunks_exact(cfg.experts)
+            .flat_map(|row| row.iter().zip(&experts.bias).map(|(p, b)| p + b))
+            .collect();
+        trace(
+            "minicpm5_moe.ffn_moe_probs_biased",
+            Some(layer),
+            base,
+            &[rows, cfg.experts],
+            &scores,
+        );
+    }
     for selected in work.selected.iter_mut() {
         selected.clear();
     }
@@ -518,6 +546,21 @@ fn run_moe(
         }
     }
 
+    #[cfg(feature = "parity-trace")]
+    if crate::parity_trace::enabled("minicpm5_moe.ffn_moe_topk") {
+        // The checkpoint format is F32. MiniCPM5 expert IDs fit exactly.
+        let selected: Vec<f32> = ids
+            .chunks_exact(cfg.experts)
+            .flat_map(|row| row[..cfg.selected].iter().map(|&id| id as f32))
+            .collect();
+        trace(
+            "minicpm5_moe.ffn_moe_topk",
+            Some(layer),
+            base,
+            &[rows, cfg.selected],
+            &selected,
+        );
+    }
     // Group prefill rows by expert so the same packed weights stay hot. Scatter
     // into selection-rank slots so batching cannot reorder the weighted sum.
     for (mlp, selected) in experts.routed.iter().zip(work.selected.iter()) {
@@ -552,9 +595,11 @@ fn run_moe(
             );
         }
     }
+    trace_rows("minicpm5_moe.ffn_moe_out", layer, base, rows, output);
     if let Some(shared) = &experts.shared {
         let shared_out = &mut work.expert_output[..rows * h];
         run_mlp(linear, shared, input, rows, work.gate, work.up, shared_out)?;
+        trace_rows("minicpm5_moe.ffn_shexp", layer, base, rows, shared_out);
         vec_mad_f32(output, shared_out, 1.0);
     }
     linear
@@ -580,6 +625,8 @@ pub(super) fn select_experts(
     for (id, dst) in ids.iter_mut().enumerate() {
         *dst = id;
     }
+    // The published bias is large enough that different sigmoid scores can
+    // tie after the F32 add. Use the expert ID for reproducible selection.
     let compare = |&a: &usize, &b: &usize| {
         (probs[b] + bias[b])
             .total_cmp(&(probs[a] + bias[a]))
@@ -620,7 +667,7 @@ fn trace(name: &str, layer: Option<usize>, step: usize, shape: &[usize], values:
 }
 
 fn trace_rows(name: &str, layer: usize, base: usize, rows: usize, values: &[f32]) {
-    if layer == 0 {
+    if layer < 3 {
         trace(
             name,
             Some(layer),

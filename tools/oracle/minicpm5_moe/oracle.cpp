@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -16,6 +17,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using Clock = std::chrono::steady_clock;
@@ -40,27 +42,81 @@ static void write_binary(const std::string & path, const void * data, size_t siz
 
 struct layer_trace {
     std::string prefix;
+    bool stable_router_ties = false;
     int batch = 0;
     bool failed = false;
+    const ggml_tensor * router_scores_tensor = nullptr;
+    std::vector<float> router_scores;
 };
+
+// Diagnostic only. The CPU graph consumes a view of the full argsort output.
+// Give it ascending IDs inside each equal-score run before it reads that view.
+static void break_router_ties(ggml_tensor * tensor, const std::vector<float> & scores) {
+    const size_t experts = tensor->ne[0];
+    const size_t count = ggml_nelements(tensor);
+    if (scores.size() != count || experts == 0) {
+        throw std::runtime_error("Router scores and argsort have different shapes");
+    }
+    std::vector<int32_t> ids(count);
+    ggml_backend_tensor_get(tensor, ids.data(), 0, ggml_nbytes(tensor));
+    if (std::any_of(ids.begin(), ids.end(), [experts](int32_t id) { return id < 0 || size_t(id) >= experts; })) {
+        throw std::runtime_error("Router argsort returned an invalid expert ID");
+    }
+    for (size_t offset = 0; offset < count; offset += experts) {
+        for (size_t left = offset, end = offset + experts; left < end; ) {
+            size_t right = left + 1;
+            const float score = scores[offset + ids[left]];
+            while (right < end && scores[offset + ids[right]] == score) {
+                ++right;
+            }
+            if (right - left > 1) {
+                std::sort(ids.begin() + left, ids.begin() + right);
+            }
+            left = right;
+        }
+    }
+    ggml_backend_tensor_set(tensor, ids.data(), 0, ggml_nbytes(tensor));
+}
 
 static bool trace_hidden(ggml_tensor * tensor, bool ask, void * data) {
     auto & state = *static_cast<layer_trace *>(data);
     const std::string name(tensor->name);
-    static const std::vector<std::string> layer_zero_points = {
-        "Qcur-0", "Kcur-0", "Vcur-0", "attn_norm-0", "Qcur_rope-0", "Kcur_rope-0", "attn_gate_proj-0",
-        "attn_out-0", "attn_gate_sig-0", "attn_gated-0", "attn_o_proj-0", "ffn_inp-0", "ffn_norm-0", "ffn_out-0",
+    static constexpr std::string_view early_points[] = {
+        "Qcur", "Kcur", "Vcur", "attn_norm", "Qcur_rope", "Kcur_rope", "attn_gate_proj",
+        "attn_out", "attn_gate_sig", "attn_gated", "attn_o_proj", "ffn_inp", "ffn_norm", "ffn_out",
+        "ffn_moe_logits", "ffn_moe_out", "ffn_shexp",
     };
-    const bool selected = tensor->type == GGML_TYPE_F32 && ggml_is_contiguous(tensor) && ggml_nbytes(tensor) > 0 &&
-        (name.rfind("l_out-", 0) == 0 || std::find(layer_zero_points.begin(), layer_zero_points.end(), name) != layer_zero_points.end());
+    const auto suffix = name.rfind('-');
+    const bool early_layer = suffix != std::string::npos && name.size() - suffix == 2 &&
+        name.back() >= '0' && name.back() <= '2';
+    const std::string_view point(name.data(), suffix == std::string::npos ? name.size() : suffix);
+    // The argsort is contiguous. Its top-k view retains the full row stride.
+    const bool expert_ids = tensor->type == GGML_TYPE_I32 && name.rfind("ffn_moe_argsort-", 0) == 0;
+    const bool biased_scores = name.rfind("ffn_moe_probs_biased-", 0) == 0;
+    const bool activations = tensor->type == GGML_TYPE_F32 &&
+        (name.rfind("l_out-", 0) == 0 || name.rfind("ffn_moe_probs-", 0) == 0 || biased_scores ||
+         (early_layer && std::find(std::begin(early_points), std::end(early_points), point) != std::end(early_points)));
+    const bool selected = (expert_ids || activations) && ggml_is_contiguous(tensor) && ggml_nbytes(tensor) > 0;
     if (ask || !selected) {
         return selected;
     }
     try {
+        if (state.stable_router_ties && expert_ids) {
+            if (tensor->src[0] != state.router_scores_tensor) {
+                throw std::runtime_error("Missing scores for router argsort");
+            }
+            break_router_ties(tensor, state.router_scores);
+            state.router_scores_tensor = nullptr;
+        }
         std::vector<char> bytes(ggml_nbytes(tensor));
         ggml_backend_tensor_get(tensor, bytes.data(), 0, bytes.size());
-        write_binary(state.prefix + "." + std::to_string(state.batch) + "." + name + ".f32",
-                     bytes.data(), bytes.size());
+        if (state.stable_router_ties && biased_scores) {
+            state.router_scores_tensor = tensor;
+            state.router_scores.resize(ggml_nelements(tensor));
+            std::memcpy(state.router_scores.data(), bytes.data(), bytes.size());
+        }
+        const char * extension = expert_ids ? ".i32" : ".f32";
+        write_binary(state.prefix + "." + std::to_string(state.batch) + "." + name + extension, bytes.data(), bytes.size());
     } catch (const std::exception & error) {
         std::cerr << error.what() << '\n';
         state.failed = true;
@@ -244,7 +300,15 @@ int main(int argc, char ** argv) try {
         return 0;
     }
 
-    layer_trace trace {prefix};
+    const bool dump_hidden = request.value("dump_hidden", false);
+    const bool stable_router_ties = request.value("stable_router_ties", false);
+    if (stable_router_ties && !dump_hidden) {
+        throw std::runtime_error("Stable router ties require diagnostic tracing");
+    }
+    if (stable_router_ties) {
+        result["router_tie_break"] = "expert_id";
+    }
+    layer_trace trace {prefix, stable_router_ties};
     auto cp = llama_context_default_params();
     cp.n_ctx = context;
     cp.n_batch = cp.n_ubatch = batch_size;
@@ -252,7 +316,7 @@ int main(int argc, char ** argv) try {
     cp.type_k = cp.type_v = kv_name == "f16" ? GGML_TYPE_F16 : GGML_TYPE_F32;
     cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
     cp.offload_kqv = cp.op_offload = false;
-    if (request.contains("dump_hidden") && request.at("dump_hidden").get<bool>()) {
+    if (dump_hidden) {
         cp.cb_eval = trace_hidden;
         cp.cb_eval_user_data = &trace;
     }

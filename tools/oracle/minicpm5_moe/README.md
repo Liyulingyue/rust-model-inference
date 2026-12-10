@@ -54,7 +54,21 @@ done
 
 The receipt counts completed CPU and Vulkan linear calls and cumulative Vulkan submissions. Attention, routed experts and the output head run on CPU.
 
-Use `--oracle-only` to capture llama.cpp before the Rust binaries are ready. Pass its output as `--reference-dir` to a later run with the same model and settings. Use `--case raw --cli-only --dump-hidden` to capture activations for diagnosing a numerical discrepancy. A request with `steps: 0` and `manifest: true` sent directly to the probe reports all GGUF tensor names, shapes and types without reading the weight payload.
+Use `--oracle-only` to capture llama.cpp before the Rust binaries are ready. Pass its output as `--reference-dir` to a later run with the same model and settings. A request with `steps: 0` and `manifest: true` sent directly to the probe reports all GGUF tensor names, shapes and types without reading the weight payload.
+
+`--dump-hidden` records relative L2 and maximum absolute error at block outputs and at attention and FFN checkpoints in the first three layers. It also records selected expert IDs and the reference score gap at the top-k cutoff. `--stable-router-ties` is an optional diagnostic for raw CLI runs. The probe orders exact score ties by ascending expert ID, matching the Rust tie rule. The receipt labels the diagnostic with `router_tie_break: expert_id`. The default probe uses llama.cpp's native order.
+
+```sh
+python3 tools/oracle/minicpm5_moe/verify.py \
+    "$assets/MiniCPM5-15B-A2.5B-Q4_K_M.gguf" "$oracle" "$work/q4-early-layer-final" \
+    --compute cpu --kv f32 --case raw --cli-only --steps 1 --dump-hidden
+
+for format in F32 F16; do
+    model="$assets/local-conversions/MiniCPM5-15B-A2.5B-$format.local.gguf"
+    python3 tools/oracle/minicpm5_moe/verify.py "$model" "$oracle" "$work/$format-id-ties" \
+        --compute cpu --kv f32 --case raw --cli-only --steps 2 --dump-hidden --stable-router-ties
+done
+```
 
 ## Conversion
 

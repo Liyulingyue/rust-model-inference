@@ -8,7 +8,7 @@ import tempfile
 import unittest
 
 from tools.converter.minicpm5_moe.convert import probe
-from tools.oracle.minicpm5_moe.verify import compare_checkpoints, metrics, read_sse, receipt
+from tools.oracle.minicpm5_moe.verify import compare_checkpoints, compare_experts, metrics, read_sse, receipt
 
 
 class MetricsTests(unittest.TestCase):
@@ -37,19 +37,34 @@ class MetricsTests(unittest.TestCase):
         self.assertTrue(row["greedy_exact"])
         self.assertFalse(row["pass"])
 
-    def test_checkpoint_bit_comparison_counts_signed_zero(self):
+    def test_checkpoint_comparison_handles_pruned_final_rows(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
             native = directory / "native.f32"
-            native.write_bytes(struct.pack("<f", -0.0))
-            (directory / "ref.0.l_out-0.f32").write_bytes(struct.pack("<f", 0.0))
+            native.write_bytes(struct.pack("<2f", 15.0, 2.0))
+            (directory / "ref.0.l_out-0.f32").write_bytes(struct.pack("<f", 1.0))
             trace = directory / "native.jsonl"
             trace.write_text(json.dumps({"name": "minicpm5_moe.hidden", "step": 0, "layer": 0,
-                                         "shape": [1, 1], "len": 1, "binary_path": str(native)}),
+                                         "shape": [2, 1], "len": 2, "binary_path": str(native)}),
                              encoding="utf-8")
-            result, = compare_checkpoints(trace, directory / "ref", prompt_count=1, batch_size=1)
-            self.assertEqual(result["bit_mismatches"], 1)
-            self.assertEqual(result["max_abs"], 0.0)
+            result, = compare_checkpoints(trace, directory / "ref", prompt_count=2, batch_size=2)
+            self.assertEqual(result["elements"], 1)
+            self.assertEqual(result["max_abs"], 1.0)
+
+    def test_expert_checkpoint_reports_a_different_choice_at_the_cutoff(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            order = directory / "argsort.i32"
+            scores = directory / "scores.f32"
+            order.write_bytes(struct.pack("<3i", 2, 1, 0))
+            scores.write_bytes(struct.pack("<3f", 2.5, 3.0, 3.0))
+            row, = compare_experts([0.0, 1.0], [2, 1], order, scores,
+                                   [1.0, 2.0, 3.0, 2.5, 3.0, 3.0], 15)
+            self.assertEqual(row["position"], 16)
+            self.assertEqual(row["reference_cutoff_gap"], 0.0)
+            self.assertEqual(row["only_native"], [1])
+            self.assertEqual(row["only_reference"], [2])
+            self.assertFalse(row["ordered_exact"])
 
     def test_sse_requires_finish_and_done(self):
         with tempfile.TemporaryDirectory() as tmp:

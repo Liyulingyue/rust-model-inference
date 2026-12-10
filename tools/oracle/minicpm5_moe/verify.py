@@ -24,10 +24,12 @@ LLAMA_COMMIT = "e18d1b21505423004e48b85403e3c699407e97c1"
 VOCAB_SIZE = 130_560
 PREFIX = "minicpm5_moe."
 TRACE_NAMES = ["prompt_ids", "logits", "generated_id"]
-LAYER_ZERO_POINTS = [
+EARLY_LAYER_POINTS = [
     "Qcur", "Kcur", "Vcur", "attn_norm", "Qcur_rope", "Kcur_rope", "attn_gate_proj",
     "attn_out", "attn_gate_sig", "attn_gated", "attn_o_proj", "ffn_inp", "ffn_norm", "ffn_out",
+    "ffn_moe_logits", "ffn_moe_out", "ffn_shexp",
 ]
+ROUTER_POINTS = ["ffn_moe_probs", "ffn_moe_probs_biased", "ffn_moe_topk"]
 TIMEOUT = 1_200
 PROMPTS = {
     "chat": {"messages": [{"role": "user", "content": "List three primary colors as a comma-separated list."}],
@@ -144,6 +146,7 @@ def oracle(opts, prefix, request):
         raise ValueError("Probe did not report the pinned architecture, commit and vocabulary")
     if result["bos"] != 0 or result["eos"] != 1 or result["eog"] != [1, 130_073]:
         raise ValueError(f"Unexpected MiniCPM5 special token contract in {prefix}")
+    check_reference_ties(request, result, prefix)
     if request["steps"]:
         ids = sequence(result)
         if not ids or len(ids) > request["steps"] or (len(ids) < request["steps"] and ids[-1] not in result["eog"]):
@@ -153,8 +156,14 @@ def oracle(opts, prefix, request):
     return result
 
 
+def check_reference_ties(request, result, prefix):
+    expected = "expert_id" if request.get("stable_router_ties") else None
+    if result.get("router_tie_break") != expected:
+        raise ValueError(f"Unexpected llama.cpp router tie rule in {prefix}")
+
+
 def trace_env(prefix, *, hidden=False):
-    names = TRACE_NAMES + (["hidden", *LAYER_ZERO_POINTS] if hidden else [])
+    names = TRACE_NAMES + (["hidden", *EARLY_LAYER_POINTS, *ROUTER_POINTS] if hidden else [])
     return {**os.environ, "RMI_COMPUTE_TRACE": "1", "RMI_PARITY_TRACE": str(prefix),
             "RMI_PARITY_FILTER": ",".join(PREFIX + name for name in names)}
 
@@ -207,36 +216,84 @@ def compare(native, ref, prefix, free_ref, steps, *, lossy):
             "teacher_forced": ref["teacher_forced"], "reference_logit_prefix": prefix.name, "rows": rows}
 
 
+def compare_experts(actual, shape, argsort_path, scores_path, native_scores, first_position):
+    rows, selected = shape
+    scores = floats(scores_path, scores_path.stat().st_size // 4)
+    order = array("i", argsort_path.read_bytes())
+    if sys.byteorder != "little":
+        order.byteswap()
+    experts = len(native_scores) // rows
+    if (len(actual) != rows * selected or len(native_scores) != rows * experts
+            or not 0 < selected <= experts or order.itemsize != 4 or len(order) != len(scores)
+            or len(scores) not in (experts, rows * experts)):
+        raise ValueError(f"Unexpected expert selection shape in {argsort_path}")
+    reference_rows = len(scores) // experts
+    actual = actual[(rows - reference_rows) * selected:]
+    choices = []
+    for row in range(reference_rows):
+        ids = actual[row * selected:(row + 1) * selected]
+        if any(value != int(value) or not 0 <= value < experts for value in ids):
+            raise ValueError(f"Invalid native expert IDs for {argsort_path}")
+        ids = [int(value) for value in ids]
+        ranked = order[row * experts:(row + 1) * experts]
+        if set(ranked) != set(range(experts)) or len(set(ids)) != len(ids):
+            raise ValueError(f"Invalid expert rankings for {argsort_path}")
+        expected = list(ranked[:selected])
+        native_row = row + rows - reference_rows
+        slot = row * experts
+        gap = (scores[slot + ranked[selected - 1]] - scores[slot + ranked[selected]]
+               if selected < experts else None)
+        only_native = sorted(set(ids) - set(expected))
+        only_reference = sorted(set(expected) - set(ids))
+        choices.append({"position": first_position + native_row, "ordered_exact": ids == expected,
+                        "only_native": only_native, "only_reference": only_reference, "reference_cutoff_gap": gap,
+                        "changed_scores": [{"id": expert, "native_rounded": native_scores[native_row * experts + expert],
+                                            "reference": scores[slot + expert]}
+                                           for expert in only_native + only_reference]})
+    return choices
+
+
 def compare_checkpoints(native_path, oracle_prefix, prompt_count, batch_size):
     """Measure each available diagnostic checkpoint without changing the logit gates."""
     rows = []
+    scores_by_layer = {}
     prefill_batches = (prompt_count + batch_size - 1) // batch_size
     for line in native_path.read_text(encoding="utf-8").splitlines():
         entry = json.loads(line)
         name = entry["name"].removeprefix(PREFIX)
-        if name not in ("hidden", *LAYER_ZERO_POINTS):
+        if name not in ("hidden", *EARLY_LAYER_POINTS, *ROUTER_POINTS):
             continue
         step = entry["step"]
         layer = entry["layer"]
         batch = step // batch_size if step < prompt_count else prefill_batches + step - prompt_count
+        if name == "ffn_moe_topk":
+            prefix = f"{oracle_prefix}.{batch}.ffn_moe"
+            argsort_path = Path(f"{prefix}_argsort-{layer}.i32")
+            if argsort_path.exists():
+                actual = floats(Path(entry["binary_path"]), entry["len"])
+                choices = compare_experts(actual, entry["shape"], argsort_path,
+                                          Path(f"{prefix}_probs_biased-{layer}.f32"),
+                                          scores_by_layer.pop((step, layer)), step)
+                rows.append({"name": name, "step": step, "layer": layer, "rows": choices})
+            continue
         oracle_name = "l_out" if name == "hidden" else name
         ref_path = Path(f"{oracle_prefix}.{batch}.{oracle_name}-{layer}.f32")
         if not ref_path.exists():
             continue  # e.g., llama.cpp omits the last layer for prefill batches with no logits.
         actual = floats(Path(entry["binary_path"]), entry["len"])
+        if name == "ffn_moe_probs_biased":
+            scores_by_layer[(step, layer)] = actual
         ref = floats(ref_path, ref_path.stat().st_size // 4)
-        if name == "hidden" and len(ref) == entry["shape"][-1] and len(actual) > len(ref):
+        if (step < prompt_count and step + entry["shape"][0] == prompt_count
+                and len(ref) == entry["shape"][-1] and len(actual) > len(ref)):
             # On the final prefill batch llama.cpp prunes the last layer to its last row.
             actual = actual[-len(ref):]
         if len(actual) != len(ref):
             raise ValueError(f"Different checkpoint lengths for {ref_path}: {len(actual)}, {len(ref)}")
         delta = [a - b for a, b in zip(actual, ref)]
         norm = sqrt(fsum(v * v for v in ref))
-        actual_bits = memoryview(actual).cast("B").cast("I")
-        reference_bits = memoryview(ref).cast("B").cast("I")
         rows.append({"name": name, "step": step, "layer": layer, "elements": len(ref),
                      "max_abs": max(map(abs, delta)),
-                     "bit_mismatches": sum(a != b for a, b in zip(actual_bits, reference_bits)),
                      "relative_l2": sqrt(fsum(d * d for d in delta)) / max(norm, 1e-12)})
     if not rows:
         raise ValueError(f"No comparable diagnostic checkpoints in {native_path}")
@@ -494,6 +551,9 @@ def verify(opts):
     params = {"kv": opts.kv, "threads": opts.threads, "batch_size": opts.batch_size,
               "context": opts.context, "steps": opts.steps}
     requests = {kind: {**PROMPTS[kind], **params, "dump_hidden": opts.dump_hidden} for kind in cases}
+    if opts.stable_router_ties:
+        for request in requests.values():
+            request["stable_router_ties"] = True
     print(f"Hashing {opts.model.name}", file=sys.stderr, flush=True)
     weights = weight_receipt(opts.model)
     summary = {"llama_commit": LLAMA_COMMIT, "weights": weights, "system": platform.platform(),
@@ -515,6 +575,7 @@ def verify(opts):
             if (json.loads(prefix.with_suffix(".request.json").read_text(encoding="utf-8")) != request
                     or prior["weights"]["sha256"] != weights["sha256"] or reference["llama_commit"] != LLAMA_COMMIT):
                 raise ValueError(f"Cached probe does not match model, llama.cpp commit or request: {prefix}")
+            check_reference_ties(request, reference, prefix)
         references[kind] = (prefix, reference)
         summary["cases"][kind] = {"llama_cpp": reference}
 
@@ -607,6 +668,8 @@ def main():
     parser.add_argument("--cli-only", action="store_true")
     parser.add_argument("--jev", action="store_true", help="Check CLI and HTTP single and grouped decisions")
     parser.add_argument("--dump-hidden", action="store_true", help="Save per-layer llama.cpp and CLI diagnostic data")
+    parser.add_argument("--stable-router-ties", action="store_true",
+                        help="Diagnostic probe with equal router scores ordered by expert ID")
     opts = parser.parse_args()
     if min(opts.steps, opts.threads, opts.batch_size, opts.context) < 1:
         parser.error("Steps, threads, batch size and context must be positive")
@@ -614,6 +677,8 @@ def main():
         parser.error("Duplicate --case")
     if opts.jev and (opts.oracle_only or opts.cli_only or opts.case == ["raw"]):
         parser.error("--jev requires a chat run with both native entry points")
+    if opts.stable_router_ties and (not opts.dump_hidden or not opts.cli_only or opts.case != ["raw"]):
+        parser.error("--stable-router-ties requires --dump-hidden --cli-only --case raw")
     opts.model = opts.model.resolve(strict=True)
     opts.oracle = opts.oracle.resolve(strict=True)
     opts.output = opts.output.resolve()

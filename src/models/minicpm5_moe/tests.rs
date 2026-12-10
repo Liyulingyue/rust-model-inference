@@ -157,6 +157,17 @@ fn router_bias_controls_selection_but_does_not_enter_weights() {
 }
 
 #[test]
+fn routing_breaks_rounded_score_ties_by_expert_id() {
+    let mut probs = [0.5, 0.500_001];
+    let bias = [227.0, 227.0];
+    assert_eq!(probs[0] + bias[0], probs[1] + bias[1]);
+    let mut ids = [0; 2];
+    select_experts(&mut probs, &bias, &mut ids, 1, false, 3.66).unwrap();
+    assert_eq!(ids[0], 0);
+    assert!((probs[0] - 1.83).abs() < 1e-6);
+}
+
+#[test]
 fn nucleus_retains_logits_and_applies_temperature_after_filtering() {
     let logits = [9.0f32.ln(), 0.0, -100.0];
     assert_eq!(sample(&logits, 1.0, 0.95, 0.8).unwrap(), 0);

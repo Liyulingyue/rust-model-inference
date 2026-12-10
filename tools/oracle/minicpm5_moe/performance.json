@@ -171,5 +171,128 @@
     "http_json_seconds": 4.148,
     "http_sse_seconds": 3.538,
     "evidence": "target/minicpm5-oracle/q4-f32-auto-final/summary.json"
+  },
+  "q4_k_m_chat_rechecks": {
+    "integrated": {
+      "weights": "Q4_K_M",
+      "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+      "kv": "f32",
+      "prompt_tokens": 23,
+      "decode_evaluations": 3,
+      "device": "Apple M4 via MoltenVK 1.4.2",
+      "reference_wall_seconds": 69.111,
+      "reference_evidence": "target/minicpm5-oracle/q4-cpu-integrated/summary.json",
+      "cpu": {
+        "cli_wall_seconds": 25.001,
+        "generation_seconds": 24.817,
+        "http_startup_seconds": 0.276,
+        "http_json_seconds": 3.886,
+        "http_sse_seconds": 2.023,
+        "cli_linear_calls": {
+          "Cpu": 834
+        },
+        "cli_cumulative_submissions": 0,
+        "http_linear_calls": {
+          "Cpu": 4587
+        },
+        "http_cumulative_submissions": 0,
+        "evidence": "target/minicpm5-oracle/q4-cpu-integrated/summary.json"
+      },
+      "auto": {
+        "cli_wall_seconds": 38.274,
+        "generation_seconds": 38.09,
+        "http_startup_seconds": 0.271,
+        "http_json_seconds": 35.391,
+        "http_sse_seconds": 40.079,
+        "cli_linear_calls": {
+          "Vulkan": 199,
+          "Cpu": 635
+        },
+        "cli_cumulative_submissions": 200,
+        "http_linear_calls": {
+          "Vulkan": 398,
+          "Cpu": 1270
+        },
+        "http_cumulative_submissions": 399,
+        "evidence": "target/minicpm5-oracle/q4-auto-integrated/summary.json"
+      },
+      "vulkan": {
+        "cli_wall_seconds": 33.662,
+        "generation_seconds": 33.224,
+        "http_startup_seconds": 0.532,
+        "http_json_seconds": 34.035,
+        "http_sse_seconds": 32.478,
+        "cli_linear_calls": {
+          "Vulkan": 834
+        },
+        "cli_cumulative_submissions": 835,
+        "http_linear_calls": {
+          "Vulkan": 1668
+        },
+        "http_cumulative_submissions": 1669,
+        "evidence": "target/minicpm5-oracle/q4-vulkan-integrated/summary.json"
+      }
+    },
+    "production": {
+      "weights": "Q4_K_M",
+      "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+      "kv": "f32",
+      "prompt_tokens": 23,
+      "decode_evaluations": 3,
+      "device": "Apple M4 via MoltenVK 1.4.2",
+      "reference_wall_seconds": 69.111,
+      "reference_evidence": "target/minicpm5-oracle/q4-cpu-integrated/summary.json",
+      "note": "Reused the same llama.cpp chat reference as the integrated run.",
+      "cpu": {
+        "cli_wall_seconds": 48.216,
+        "generation_seconds": 46.622,
+        "http_startup_seconds": 1.824,
+        "http_json_seconds": 67.384,
+        "http_sse_seconds": 53.305,
+        "cli_linear_calls": {
+          "Cpu": 834
+        },
+        "cli_cumulative_submissions": 0,
+        "http_linear_calls": {
+          "Cpu": 1668
+        },
+        "http_cumulative_submissions": 0,
+        "evidence": "target/minicpm5-oracle/q4-production-cpu/summary.json"
+      },
+      "auto": {
+        "cli_wall_seconds": 54.591,
+        "generation_seconds": 54.175,
+        "http_startup_seconds": 0.306,
+        "http_json_seconds": 54.975,
+        "http_sse_seconds": 45.196,
+        "cli_linear_calls": {
+          "Vulkan": 199,
+          "Cpu": 635
+        },
+        "cli_cumulative_submissions": 200,
+        "http_linear_calls": {
+          "Vulkan": 398,
+          "Cpu": 1270
+        },
+        "http_cumulative_submissions": 399,
+        "evidence": "target/minicpm5-oracle/q4-production-auto/summary.json"
+      },
+      "vulkan": {
+        "cli_wall_seconds": 61.79,
+        "generation_seconds": 56.104,
+        "http_startup_seconds": 2.938,
+        "http_json_seconds": 56.653,
+        "http_sse_seconds": 49.505,
+        "cli_linear_calls": {
+          "Vulkan": 834
+        },
+        "cli_cumulative_submissions": 835,
+        "http_linear_calls": {
+          "Vulkan": 1668
+        },
+        "http_cumulative_submissions": 1669,
+        "evidence": "target/minicpm5-oracle/q4-production-vulkan/summary.json"
+      }
+    }
   }
 }

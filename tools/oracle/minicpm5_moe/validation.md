@@ -42,31 +42,52 @@ The packed-weight cases compare all 130,560 vocabulary logits at the last prefil
 
 All rows above exceeded at least one tolerance. Both F16 and F32 met the maximum absolute error limits at both positions. F16 RMSE was `4.44e-4` at prefill and `3.93e-4` at decode. F32 RMSE was `4.39e-4` and `3.93e-4`. The respective limits were `2.20e-4` and `2.14e-4`.
 
-Within each chat run, CLI, HTTP JSON and SSE matched on text, token IDs and logit bytes. JSON usage matched the token traces, JSON and SSE reported the same finish reason, and a request beyond context capacity received HTTP 400.
+Within each chat run, CLI, HTTP JSON and SSE matched on text and token IDs. The final Q4_K_M runs also had zero logit RMSE across the three entry points within each compute policy. JSON usage matched the token traces, JSON and SSE reported the same finish reason, and a request beyond context capacity received HTTP 400.
 
-On Apple M4 with MoltenVK 1.4.2, strict Vulkan recorded 834 Vulkan linear calls and 835 submissions for the CLI, and 1668 calls and 1669 submissions across the two HTTP requests. Default Auto dispatched 199 Vulkan and 635 CPU linear calls for the CLI, and 398 Vulkan and 1270 CPU linear calls across the two HTTP requests. Auto recorded 200 and 399 submissions respectively. Attention, routed experts and the output head ran on CPU in both policies. Default Auto matched Rust CPU logits byte for byte at all four positions. Strict Vulkan versus Rust CPU had a maximum RMSE of 0.307600 and minimum cosine of 0.987667. The earlier Q4_K_M F16 KV Auto run on the CPU-only build used CPU linears with zero device submissions.
+On Apple M4 with MoltenVK 1.4.2, strict Vulkan recorded 834 Vulkan linear calls and 835 submissions for the CLI, and 1668 calls and 1669 submissions across the two HTTP requests. Default Auto dispatched 199 Vulkan and 635 CPU linear calls for the CLI, and 398 Vulkan and 1270 CPU linear calls across the two HTTP requests. Auto recorded 200 and 399 submissions respectively. Attention, routed experts and the output head ran on CPU in both policies. Default Auto had zero logit RMSE versus Rust CPU at all four positions. Strict Vulkan versus Rust CPU had a maximum RMSE of 0.307600 and minimum cosine of 0.987667. The earlier Q4_K_M F16 KV Auto run on the CPU-only build used CPU linears with zero device submissions.
 
 On Q4_K_M CPU with F32 KV, single and grouped JEV matched the llama.cpp prompt IDs and candidate choices A and A/C. The largest candidate probability differences versus llama.cpp were 0.0000401 for single JEV and 0.027938 for grouped JEV. CLI and HTTP probabilities agreed to relative tolerance `1e-6`. Full-vocabulary RMSE was 0.225666 against a limit of 0.068096 for single JEV and 0.257901 against a limit of 0.064681 for grouped JEV.
 
 | Case | Receipt path under `target/minicpm5-oracle` when reproduced |
 | --- | --- |
 | Q8_0 CPU / F32 KV | `q8-f32-cpu-final/summary.json` |
-| Q4_K_M CPU / F32 KV, including JEV | `q4-f32-cpu-final/summary.json` |
-| Q4_K_M Auto with Vulkan and CPU / F32 KV | `q4-f32-auto-final/summary.json` |
+| Q4_K_M CPU / F32 KV | `q4-production-cpu/summary.json` |
+| Q4_K_M CPU / F32 KV, JEV | `q4-cpu-integrated/summary.json` |
+| Q4_K_M Auto with Vulkan and CPU / F32 KV | `q4-production-auto/summary.json` |
 | Q4_K_M Auto CPU fallback / F16 KV | `q4-f16-auto-cpu-fallback/summary.json` |
-| Q4_K_M Vulkan / F32 KV | `q4-f32-vulkan-final/summary.json` |
+| Q4_K_M Vulkan / F32 KV | `q4-production-vulkan/summary.json` |
 | Q4_0 export CPU / F32 KV | `q4_0-cpu-branch/summary.json` |
 | BF16 CPU / F32 KV CLI | `bf16-f32-cpu-rounded/summary.json` |
 | F16 export CPU / F32 KV CLI | `f16-cpu-branch/summary.json` |
 | F32 export CPU / F32 KV CLI | `f32-cpu-branch/summary.json` |
 | Q8_0 per-layer diagnostics | `q8-f32-cpu-final-diagnostic/raw-checkpoints.json` |
-| Q4_K_M per-layer diagnostics | `q4-f32-raw-diagnostic/raw-checkpoints.json` |
+| Q4_K_M per-layer and expert diagnostics | `q4-early-layer-final/raw-checkpoints.json` |
+| F32 per-layer diagnostics with the stock tie rule | `f32-raw-hidden/raw-checkpoints.json` and `f32-routing-reference/` |
+| F32 with the diagnostic tie rule | `f32-production-id-ties/summary.json` |
+| F16 with the diagnostic tie rule | `f16-production-id-ties/summary.json` |
 
 ## Numerical diagnosis
 
+### F32 and F16 router ties
+
+In F32 raw prefill, the first material difference appears at layer 21, position 9 (zero-based). The hidden-state relative L2 error at that position rises from `1.18e-6` to `2.68e-3`. This is the only difference in the selected expert sets across 417 comparable prefill token-layer pairs. Experts `11` and `152` both have a biased F32 score of `227.720703125` at the cutoff. Rust orders tied experts by ascending ID. The pinned llama.cpp `std::sort` compares scores alone and selected `152`. Later attention carries the difference to the final prompt position.
+
+The opt-in `--stable-router-ties` diagnostic applies the Rust tie rule to the llama.cpp graph and keeps the original tolerances. Both dense exports pass on the two raw positions with greedy IDs `[242,42]` and match the expert sets in all 444 comparable prefill and decode token-layer pairs. The primary results above use the stock tie rule. An experiment widening only the biased score addition to F64 increased the worst RMSE to `8.39e-4` for F32 and `8.45e-4` for F16. The runtime uses F32 scores and has a regression for equal scores at the cutoff.
+
+| Export | Prefill RMSE with common tie rule | Decode RMSE with common tie rule | Max abs. across both |
+| --- | ---: | ---: | ---: |
+| F32 | 1.38e-5 | 1.75e-5 | 8.54e-5 |
+| F16 | 7.46e-6 | 1.17e-5 | 5.80e-5 |
+
+### Packed and BF16 weights
+
 In the first Q8_0 raw prefill block, layer 0 attention differed by at most `2.38e-7` and the sigmoid-gated result by `1.49e-8`. With the shared ggml softmax, both prefill blocks then matched bit for bit at the attention output projection and layer 0 residual. Relative L2 error in the first block was `1.11e-6` after layer 1, `1.58e-5` after layer 2 and `0.02821` after layer 26. The final prefill row reached `0.09301` after layer 27. The earlier Q8_0 chat run diverged at the initial greedy token and exercised teacher-forced replay. The final run matched all four greedy IDs without replay. Layer 0 diagnostics locate where the changed softmax removes the first quantized projection difference. Later layers still diverge.
 
-For Q4_K_M, the raw prefill layer 0 residual has relative L2 error `1.97e-7` in the first eight rows. It rises to `2.36e-5` after layer 1 and `2.88e-3` after layer 2. That pattern puts the first large discrepancy inside the routed layers. The same-file error measures the combined effect of projection, activation and routing arithmetic. The selected expert IDs across the later blocks still need comparison.
+For Q4_K_M, the first eight raw prefill rows have relative L2 error `1.97e-7` after layer 0. In layer 1, the router probabilities differ by `7.92e-7` and the two runtimes choose the same expert IDs in the same order. The routed expert output differs by `4.10e-5`, and the shared expert output differs by `1.29e-7`. The residual error reaches `2.36e-5`.
+
+An isolated replay used the saved layer 1 `ffn_norm` rows, the same selected expert IDs and the original weights. It ran the shared Rust kernels and the pinned ggml CPU kernels for Q4_K gate/up, SwiGLU and Q6_K down. Gate/up and SwiGLU differed by at most `5.14e-7` relative L2. One Q8_K activation code changed at the down input in each of two cases, position 0 expert 14 and position 3 expert 19. The worst down-projection error was `1.98e-3` with each runtime's own inputs and `6.59e-8` when both used the same SwiGLU input. This attributes the first sizeable expert projection difference to the Q8_K rounding boundary.
+
+In layer 2, the error rises from `1.73e-4` at the input of the attention output projection to `1.75e-3` at its output, and reaches `2.88e-3` in the block residual. Re-quantizing the two saved inputs to that projection with the Q8_K contract changes 88 codes over the first eight rows. The selected expert sets match through layer 2 across both prefill blocks. The first set difference is at layer 3, position 1, where Rust selects `115` and llama.cpp selects `37` with a reference cutoff gap of `0.00310`. The sets differ in 207 of 417 comparable prefill token-layer pairs.
 
 The BF16 mmap smoke loaded and evaluated the official 30.03 GB file on the 16 GiB host. The pinned llama.cpp BF16 CPU matmul rounds activations before the dot product. Switching the model to rounded BF16 activations with native SIMD reduced the worst RMSE from `0.186343` to `0.168771`. The dense gate still fails. F16 uses F32 activations for both prefill and decode, as in the pinned reference. That mode has a separate batch regression.
 
@@ -74,16 +95,16 @@ Reference-only comparisons to BF16 used the first two raw positions with identic
 
 ## Timing and remaining coverage
 
-The Q4_K_M F32 KV chat timings use the same model and token history on the same host. HTTP times cover each request after server startup.
+The final Q4_K_M F32 KV chat runs reproduced the integrated runs' logit metrics and reused the same llama.cpp chat reference. HTTP times cover each request after server startup.
 
 | Compute policy | CLI or probe wall time | HTTP JSON | HTTP SSE |
 | --- | ---: | ---: | ---: |
-| Rust CPU | 92.10 s | 7.34 s | 2.09 s |
-| Rust Auto | 5.27 s | 4.15 s | 3.54 s |
-| Rust Vulkan | 14.92 s | 4.89 s | 4.18 s |
-| llama.cpp CPU | 56.04 s | | |
+| Rust CPU | 48.22 s | 67.38 s | 53.30 s |
+| Rust Auto | 54.59 s | 54.98 s | 45.20 s |
+| Rust Vulkan | 61.79 s | 56.65 s | 49.51 s |
+| llama.cpp CPU | 69.11 s | | |
 
-Disk and page-cache states varied across runs, which limits the timing comparison. The Q8_0 CPU chat took 28.34 s in the Rust CLI and 44.62 s in llama.cpp. The BF16 raw CLI with rounded activations took 89.11 s in Rust and 112.47 s in llama.cpp for prefill plus one decode. [Timing receipts](performance.json)
+Disk and page-cache states varied across runs. The integrated Q4_K_M chat CLI runs took 25.00 s on Rust CPU, 38.27 s with Auto and 33.66 s with Vulkan. Earlier runs took 92.10 s on Rust CPU, 5.27 s with Auto, 14.92 s with Vulkan and 56.04 s in llama.cpp. Vulkan offloads regular projections, while attention and the bandwidth-heavy expert lookups and projections stay on CPU. The Q8_0 CPU chat took 28.34 s in the Rust CLI and 44.62 s in llama.cpp. The BF16 raw CLI with rounded activations took 89.11 s in Rust and 112.47 s in llama.cpp for prefill plus one decode. [Timing receipts](performance.json)
 
 ## Export coverage
 
@@ -99,9 +120,9 @@ Full conversion from the publisher BF16 file produced these GGUFs. Q4_0 contains
 
 ## Review and remaining coverage
 
-The self-review fixed the template's trailing newline, digit isolation before whitespace splitting, and the nucleus sampler's probability normalization and temperature order. It added explicit errors for unsupported attention layouts, `I2_S` projection weights, and unsupported CLI modes and HTTP input. New tests exercise causal chunking and decode with each KV storage type, F16 projection input precision, and the tokenizer and sampling regressions. `cargo test --locked --profile release-fast --lib` passed 2,183 tests with 155 ignored and zero failures. The captured pre-adaptation run passed 2,171 with 155 ignored and zero failures. The oracle harness passed seven tests with the official Q8_0 vocabulary-only probe enabled. `cargo metadata` gave the same nine binary targets before and after the change.
+The self-review fixed the template's trailing newline, digit isolation before whitespace splitting, and the nucleus sampler's probability normalization and temperature order. It added explicit errors for unsupported attention layouts, `I2_S` projection weights, and unsupported CLI modes and HTTP input. New tests exercise causal chunking and decode with each KV storage type, F16 projection input precision, expert selection at tied cutoffs, and the tokenizer and sampling regressions. `cargo test --locked --profile release-fast --lib` passed 2,184 tests with 155 ignored and zero failures. The captured pre-adaptation run passed 2,171 with 155 ignored and zero failures. The oracle harness passed eight tests with the official Q8_0 vocabulary-only probe enabled. `cargo metadata` gave the same nine binary targets before and after the change.
 
-The tokenizer opt-in is selected only for `minicpm5_moe`. Dense MiniCPM5 and GLM-4 retain their legacy scan. The new F16 kernel mode is explicit. The existing `F16Kernel::new` and `use_f32_activation` callers, including Qwen3 and Sophon, retain their existing execution branches. CLI/HTTP use the existing runtime registry and JEV scoring logic. The text-only request policy is selected by the new architecture. A real-weight before/after regression for the existing models was not part of the recorded verification.
+The tokenizer opt-in is selected only for `minicpm5_moe`. The F16 kernel mode for unrounded activations across a batch is explicit. The text-only request policy is selected by the new architecture. The before/after CLI regression used the [MiniCPM5-1B F16 GGUF](https://www.modelscope.cn/models/OpenBMB/MiniCPM5-1B-GGUF) (`20b64e81d1ea0e6a225c729057a84f6086162471`, SHA-256 `68c40b08b1242754a107b9510af89aa75b10c75843ca7844643c70956b7f1e3d`). On CPU with F32 KV, the `5653eda` and `730c2fb` builds produced identical prompt and generated IDs with zero logit error across 48 rows for `hi  123456\n  café\t你好` in benchmark and chat modes. The chat mode selected a stop token at the first generation step. Legacy GLM-4, Qwen3 and Sophon real-weight regression combinations remain unverified.
 
 | Capability and weight families | Compute / KV | CLI execution | HTTP execution | Implementation | Validation |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -111,9 +132,13 @@ The tokenizer opt-in is selected only for `minicpm5_moe`. Dense MiniCPM5 and GLM
 | Q4_K_M single and grouped JEV | CPU / F32 | Single and grouped | `/v1/jev/score` and `/v1/jev/grouped` | Implemented | Choices matched. The full-logit gate failed |
 | BF16 text | CPU / F32 | Raw | Not run | Implemented | Exact sampled IDs. The full-logit gate failed |
 | Q4_0 text | CPU / F32 | Chat | JSON and SSE chat | Implemented | Exact sampled IDs. The full-logit gate failed |
-| F32 and F16 text | CPU / F32 | Raw | Not run | Implemented | Exact sampled IDs. The RMSE gate failed |
+| F32 and F16 text | CPU / F32 | Raw | Not run | Implemented | Exact sampled IDs. RMSE exceeds the limit with stock llama.cpp and passes with the diagnostic tie rule |
 | Q4_1, Q5_0, Q5_1, Q4_K_S, Q5_K_S/M, Q6_K | CPU, Auto, Vulkan / F16, F32 | Not run | Not run | Implemented using shared prepared kernels | Not run |
 | Q2_K/S, Q3_K_S/M/L, IQ1_S/M, IQ2_XXS/XS/S/M, IQ3_XXS/XS/S/M, IQ4_NL/XS | CPU and Auto / F16, F32 | Not run | Not run | Implemented on CPU. Auto falls back for unsupported projection groups | Not run |
 | Strict Vulkan for prepared Q2_K, Q3_K, IQ projection weights | Vulkan / F16, F32 | Rejected by shared linear executor | Same capability gate | Shared prepared device dispatch pending | Not run |
 
-The numerical gate remains open. Remaining checks include other weight/backend/KV combinations, JEV outside Q4_K_M CPU/F32 KV, long contexts, and other GPU drivers. A follow-up can compare selected expert IDs at the first divergent blocks, verify the remaining conversion presets and extend the shared linear executor's prepared device dispatch. Attention/KV and routed experts also need a resident Vulkan scheduler for this model's gated attention and biased sigmoid routing. Structured tools would require a MiniCPM5 prompt and output adapter for its XML format.
+This PR covers the first layer of the adaptation. The remaining work follows in this order.
+
+1. The MiniCPM5 runtime and oracle need further numerical validation against stock llama.cpp, including additional GGUF, KV, long-context and JEV combinations and actual HF safetensors exports.
+2. The shared compute layer needs prepared Vulkan dispatch for low-bit projections, followed by resident attention/KV and routed-expert scheduling. Verify those paths across GPU drivers after the CPU baseline is established.
+3. The chat entry point needs a MiniCPM5 prompt and output adapter for its XML tool format, with JSON and SSE fixtures for tool turns.
