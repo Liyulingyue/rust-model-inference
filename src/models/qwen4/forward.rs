@@ -258,6 +258,29 @@ fn device_combine_and_mix(
     Ok(Some(layers.combine_and_mix(rows, block, mixer)?))
 }
 
+/// Run one layer's routed experts on the device.
+///
+/// `Ok(false)` means the device path is off and the host owns the experts.
+#[cfg(feature = "vulkan")]
+fn device_moe(
+    scratch: &mut Qwen35Scratchpad,
+    layer: usize,
+    rows: usize,
+    width: usize,
+    input: &[f32],
+) -> Result<bool, String> {
+    let Some(qwen4) = scratch.qwen4.as_mut() else {
+        return Ok(false);
+    };
+    let Some(moe) = qwen4.vulkan_moe.as_mut() else {
+        return Ok(false);
+    };
+    let mut output = vec![0.0f32; rows * width];
+    moe.forward(layer, rows, input, &mut output)?;
+    scratch.buf[..rows * width].copy_from_slice(&output);
+    Ok(true)
+}
+
 /// Read the device residual back for the paths that need it on the host.
 #[cfg(feature = "vulkan")]
 fn device_read_res(
@@ -311,6 +334,15 @@ fn device_seed(
     layers.init(trunk, DEVICE_MAX_ROWS)?;
     layers.init_res(rows, embedding)?;
     Ok(())
+}
+
+/// Build the device expert runtime, when the opt-in asks for it.
+#[cfg(feature = "vulkan")]
+fn device_moe_init(scratch: &mut Qwen35Scratchpad, trunk: &HybridTrunk<'_>) -> Result<(), String> {
+    let Some(moe) = scratch.qwen4.as_mut().and_then(|q| q.vulkan_moe.as_mut()) else {
+        return Ok(());
+    };
+    moe.init(trunk, DEVICE_MAX_ROWS)
 }
 
 impl<'a> HybridTrunk<'a> {
@@ -367,6 +399,9 @@ impl<'a> HybridTrunk<'a> {
             }
             on
         };
+        // The expert tables are uploaded once, on the first forward.
+        #[cfg(feature = "vulkan")]
+        device_moe_init(scratch, self)?;
         #[cfg(not(feature = "vulkan"))]
         let device_layers = false;
         if !device_layers {
@@ -701,19 +736,25 @@ impl<'a> HybridTrunk<'a> {
             .as_ref()
             .ok_or("Qwen4 requires qwen35moe expert parameters")?;
         let moe_started = std::time::Instant::now();
-        for token in 0..n_tokens {
-            let offset = token * n_embd;
-            forward_qwen35moe_token(
-                moe,
-                moe_cfg,
-                moe_cfg.weights_scale,
-                &mixed[offset..offset + n_embd],
-                &mut scratch.buf[offset..offset + n_embd],
-                &mut scratch.prepared,
-                pool,
-                il,
-                base + token,
-            )?;
+        #[cfg(feature = "vulkan")]
+        let device_moe_done = device_moe(scratch, il, n_tokens, n_embd, &mixed)?;
+        #[cfg(not(feature = "vulkan"))]
+        let device_moe_done = false;
+        if !device_moe_done {
+            for token in 0..n_tokens {
+                let offset = token * n_embd;
+                forward_qwen35moe_token(
+                    moe,
+                    moe_cfg,
+                    moe_cfg.weights_scale,
+                    &mixed[offset..offset + n_embd],
+                    &mut scratch.buf[offset..offset + n_embd],
+                    &mut scratch.prepared,
+                    pool,
+                    il,
+                    base + token,
+                )?;
+            }
         }
         add_stage_time(|t| &mut t.moe_us, moe_started);
         let combine_started = std::time::Instant::now();
