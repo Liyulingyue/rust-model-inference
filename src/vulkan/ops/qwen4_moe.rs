@@ -1161,6 +1161,21 @@ fn flat_layout(width: usize) -> bool {
     width >= 1024
 }
 
+/// The bit-reversed index: a permutation of `0..2^bits`.
+///
+/// The reversal spreads the neighbours of a round over the whole table,
+/// and it visits every index exactly once, so a walk over the rounds
+/// reads the table once and reads it scattered.
+fn reverse_bits(index: usize, bits: u32) -> usize {
+    let mut value = index as u32;
+    let mut reversed = 0u32;
+    for _ in 0..bits {
+        reversed = (reversed << 1) | (value & 1);
+        value >>= 1;
+    }
+    reversed as usize
+}
+
 /// The bytes one expert of a `[n_in, n_out]` projection takes.
 fn expert_rows(n_in: usize, n_out: usize) -> usize {
     n_in / 32 * 34 * n_out
@@ -1730,6 +1745,211 @@ mod tests {
         }
     }
 
+    /// The rate at which the experts are read while the host reads memory.
+    ///
+    /// The real model reads its weights from the page cache on every token,
+    /// and that traffic is the same DRAM the device reads the experts
+    /// from. This runs the same device reads with a host thread streaming
+    /// memory beside them: the difference is what the host's traffic costs
+    /// the device.
+    #[test]
+    #[ignore = "requires a physical Vulkan device"]
+    fn qwen4_moe_read_rate_against_host_traffic() {
+        let context = context();
+        let (width, expert_ff, experts, used) = (2048usize, 512usize, 256usize, 8usize);
+        let rows = 1usize;
+        let router_bytes = q8_experts(1, width, experts, 3);
+        let router = Weight::from_quantized(QuantizedTensor::from_bytes(
+            &router_bytes,
+            crate::GGMLType::Q8_0,
+            width,
+            experts,
+        ));
+        let gate_bytes = q8_experts(experts, width, expert_ff, 1);
+        let up_bytes = q8_experts(experts, width, expert_ff, 5);
+        let down_bytes = q8_experts(experts, expert_ff, width, 11);
+        let layers = vec![MoeLayerInput {
+            router: router_bytes.clone(),
+            router_n_in: width,
+            router_n_out: experts,
+            router_type: crate::GGMLType::Q8_0,
+            gate_exps: &gate_bytes,
+            up_exps: &up_bytes,
+            down_exps: &down_bytes,
+            format: GpuWeightFormat::Q8_0,
+            n_expert: experts,
+            n_ff_exp: expert_ff,
+            stride_gate: expert_rows(width, expert_ff),
+            stride_up: expert_rows(width, expert_ff),
+            stride_down: expert_rows(expert_ff, width),
+        }];
+        let runtime =
+            MoeRuntime::new(context, rows, width, experts, used, expert_ff, 1.0, &layers).unwrap();
+        let input: Vec<f32> = (0..width).map(|i| (0.31 * i as f32).sin()).collect();
+        runtime.write_input(&input).unwrap();
+        let rounds = experts / used;
+        let bytes = used * (expert_rows(width, expert_ff) * 2 + expert_rows(expert_ff, width));
+
+        let measure = |label: &str, host: Option<usize>| {
+            let mut best = f64::INFINITY;
+            for _ in 0..10 {
+                let start = std::time::Instant::now();
+                let commands = super::super::TokenCommands::begin(context).unwrap();
+                let scratch = runtime.test_output();
+                for round in 0..rounds {
+                    let ids: Vec<u32> = (0..used)
+                        .map(|slot| {
+                            reverse_bits(round * used + slot, experts.trailing_zeros()) as u32
+                        })
+                        .collect();
+                    runtime
+                        .write_expert_ids_at(scratch.shifted(round * used * 4), &ids)
+                        .unwrap();
+                    runtime
+                        .record_moe_projections(
+                            &commands,
+                            0,
+                            rows,
+                            scratch.shifted(round * used * 4),
+                        )
+                        .unwrap();
+                }
+                commands.submit_and_wait().unwrap();
+                best = best.min(start.elapsed().as_secs_f64());
+            }
+            let total = (bytes * rounds) as f64;
+            eprintln!(
+                "{label}: {} MB in {:.4} ms = {:.1} GB/s",
+                total / 1e6,
+                best * 1e3,
+                total / best / 1e9,
+            );
+        };
+
+        measure("device alone", None);
+
+        // A host thread that streams memory, the way the host reads the
+        // model's weights on every token.
+        for megabytes in [64usize, 512] {
+            let host_bytes = megabytes << 20;
+            let stream: std::sync::Arc<Vec<u8>> = std::sync::Arc::new(vec![0x5au8; host_bytes]);
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let flag = stop.clone();
+            let worker_stream = stream.clone();
+            let worker = std::thread::spawn(move || {
+                let mut sum = 0u64;
+                while !flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    for chunk in worker_stream.chunks_exact(4096) {
+                        sum = sum.wrapping_add(chunk[0] as u64);
+                    }
+                }
+                std::hint::black_box(sum);
+            });
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            measure(
+                &format!("device with a host thread reading {megabytes} MB"),
+                None,
+            );
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            worker.join().unwrap();
+            // Keep the buffer alive across the measurement.
+            std::hint::black_box(&stream);
+        }
+    }
+
+    /// The rate at which the experts are read, against the size of the
+    /// table they are read from.
+    ///
+    /// The table of a layer of Qwen4-35B-A3B is 855 MB, and the real model
+    /// holds 41 of them: 35 GB. The device reads that at 70 GB/s, while
+    /// the same kernel over one table reads at 365 GB/s. The tables
+    /// differ in size, so this walks the size: the same access pattern
+    /// over tables of 0.9, 3.4 and 13.7 GB.
+    ///
+    /// The experts of a round are spread over the table (the bit-reversed
+    /// index), and the rounds walk the whole table once.
+    #[test]
+    #[ignore = "requires a physical Vulkan device"]
+    fn qwen4_moe_table_size_bandwidth() {
+        let context = context();
+        let (width, expert_ff, used) = (2048usize, 512usize, 8usize);
+        for experts in [256usize, 1024, 4096] {
+            let rows = 1usize;
+            let router_bytes = q8_experts(1, width, experts, 3);
+            let router = Weight::from_quantized(QuantizedTensor::from_bytes(
+                &router_bytes,
+                crate::GGMLType::Q8_0,
+                width,
+                experts,
+            ));
+            let gate_bytes = q8_experts(experts, width, expert_ff, 1);
+            let up_bytes = q8_experts(experts, width, expert_ff, 5);
+            let down_bytes = q8_experts(experts, expert_ff, width, 11);
+            let layers = vec![MoeLayerInput {
+                router: router_bytes.clone(),
+                router_n_in: width,
+                router_n_out: experts,
+                router_type: crate::GGMLType::Q8_0,
+                gate_exps: &gate_bytes,
+                up_exps: &up_bytes,
+                down_exps: &down_bytes,
+                format: GpuWeightFormat::Q8_0,
+                n_expert: experts,
+                n_ff_exp: expert_ff,
+                stride_gate: expert_rows(width, expert_ff),
+                stride_up: expert_rows(width, expert_ff),
+                stride_down: expert_rows(expert_ff, width),
+            }];
+            let runtime =
+                MoeRuntime::new(context, rows, width, experts, used, expert_ff, 1.0, &layers)
+                    .unwrap();
+            let input: Vec<f32> = (0..width).map(|i| (0.31 * i as f32).sin()).collect();
+            runtime.write_input(&input).unwrap();
+            let rounds = experts / used;
+            let bytes = used * (expert_rows(width, expert_ff) * 2 + expert_rows(expert_ff, width));
+            let mut best = f64::INFINITY;
+            for _ in 0..5 {
+                let start = std::time::Instant::now();
+                let commands = super::super::TokenCommands::begin(context).unwrap();
+                let scratch = runtime.test_output();
+                for round in 0..rounds {
+                    let ids: Vec<u32> = (0..used)
+                        .map(|slot| {
+                            reverse_bits(round * used + slot, experts.trailing_zeros()) as u32
+                        })
+                        .collect();
+                    runtime
+                        .write_expert_ids_at(scratch.shifted(round * used * 4), &ids)
+                        .unwrap();
+                }
+                for round in 0..rounds {
+                    runtime
+                        .record_moe_projections(
+                            &commands,
+                            0,
+                            rows,
+                            scratch.shifted(round * used * 4),
+                        )
+                        .unwrap();
+                }
+                commands.submit_and_wait().unwrap();
+                best = best.min(start.elapsed().as_secs_f64());
+            }
+            let total = (bytes * rounds) as f64;
+            eprintln!(
+                "table {experts} experts ({:.1} GB): {rounds} rounds, {} MB in {:.4} ms = {:.1} GB/s",
+                total / 1e9,
+                total / 1e6,
+                best * 1e3,
+                total / best / 1e9,
+            );
+            drop(runtime);
+            drop(gate_bytes);
+            drop(up_bytes);
+            drop(down_bytes);
+        }
+    }
+
     /// The rate at which the experts are read when they are scattered.
     ///
     /// The other benchmark reads the same eight experts over and over,
@@ -1777,37 +1997,108 @@ mod tests {
         // table and the cache cannot hold them.
         let rounds = experts / used;
         let bytes = used * (expert_rows(width, expert_ff) * 2 + expert_rows(expert_ff, width));
-        let mut best = f64::INFINITY;
-        for _ in 0..10 {
-            let start = std::time::Instant::now();
-            let commands = super::super::TokenCommands::begin(context).unwrap();
-            // Every round reads a different set of experts, so the ids of
-            // every round have to be in the arena before the submission:
-            // the host writes them all first and the device reads them
-            // when its turn comes.
-            let scratch = runtime.test_output();
-            for round in 0..rounds {
-                let ids: Vec<u32> = (0..used)
-                    .map(|slot| ((round * used + slot) as u32) % experts as u32)
-                    .collect();
-                runtime
-                    .write_expert_ids_at(scratch.shifted(round * used * 4), &ids)
-                    .unwrap();
+        // Two access patterns over the same table: eight neighbours, which
+        // the device reads as one long run, and eight spread over the
+        // table, which is what the router hands it. The difference between
+        // the two is the cost of the spread, and the real model pays it.
+        for (label, spread) in [("neighbours", false), ("spread", true)] {
+            let mut best = f64::INFINITY;
+            for _ in 0..10 {
+                let start = std::time::Instant::now();
+                let commands = super::super::TokenCommands::begin(context).unwrap();
+                // Every round reads a different set of experts, so the ids of
+                // every round have to be in the arena before the submission:
+                // the host writes them all first and the device reads them
+                // when its turn comes.
+                let scratch = runtime.test_output();
+                for round in 0..rounds {
+                    let ids: Vec<u32> = (0..used)
+                        .map(|slot| {
+                            let index = round * used + slot;
+                            if spread {
+                                // The bit-reversed index: every expert is
+                                // read exactly once over the rounds, and
+                                // the eight of a round are spread over the
+                                // table instead of sitting next to each
+                                // other. A stride would read the table
+                                // twice or skip half of it.
+                                reverse_bits(index, experts.trailing_zeros()) as u32
+                            } else {
+                                index as u32
+                            }
+                        })
+                        .collect();
+                    runtime
+                        .write_expert_ids_at(scratch.shifted(round * used * 4), &ids)
+                        .unwrap();
+                }
+                for round in 0..rounds {
+                    runtime
+                        .record_moe_projections(
+                            &commands,
+                            0,
+                            rows,
+                            scratch.shifted(round * used * 4),
+                        )
+                        .unwrap();
+                }
+                commands.submit_and_wait().unwrap();
+                best = best.min(start.elapsed().as_secs_f64());
             }
-            for round in 0..rounds {
-                runtime
-                    .record_moe_projections(&commands, 0, rows, scratch.shifted(round * used * 4))
-                    .unwrap();
-            }
-            commands.submit_and_wait().unwrap();
-            best = best.min(start.elapsed().as_secs_f64());
+            let total = (bytes * rounds) as f64;
+            eprintln!(
+                "{label} experts: {rounds} rounds, {} MB in {:.4} ms = {:.1} GB/s",
+                total / 1e6,
+                best * 1e3,
+                total / best / 1e9,
+            );
         }
-        let total = (bytes * rounds) as f64;
-        eprintln!(
-            "scattered experts: {rounds} rounds, {} MB in {:.4} ms = {:.1} GB/s",
-            total / 1e6,
-            best * 1e3,
-            total / best / 1e9,
-        );
+
+        // The same reads with a submission per round. The real model
+        // submits per layer, and the device drains between the layers, so
+        // the rate with one submission for everything is not the rate the
+        // model gets.
+        for idle_us in [0u64, 1000] {
+            let mut best = f64::INFINITY;
+            for _ in 0..10 {
+                let start = std::time::Instant::now();
+                let scratch = runtime.test_output();
+                for round in 0..rounds {
+                    let ids: Vec<u32> = (0..used)
+                        .map(|slot| {
+                            reverse_bits(round * used + slot, experts.trailing_zeros()) as u32
+                        })
+                        .collect();
+                    runtime
+                        .write_expert_ids_at(scratch.shifted(round * used * 4), &ids)
+                        .unwrap();
+                    let commands = super::super::TokenCommands::begin(context).unwrap();
+                    runtime
+                        .record_moe_projections(
+                            &commands,
+                            0,
+                            rows,
+                            scratch.shifted(round * used * 4),
+                        )
+                        .unwrap();
+                    commands.submit_and_wait().unwrap();
+                    if idle_us > 0 {
+                        let until =
+                            std::time::Instant::now() + std::time::Duration::from_micros(idle_us);
+                        while std::time::Instant::now() < until {
+                            std::hint::spin_loop();
+                        }
+                    }
+                }
+                best = best.min(start.elapsed().as_secs_f64());
+            }
+            let total = (bytes * rounds) as f64;
+            eprintln!(
+                "spread experts, one submission per round, {idle_us} us idle: {rounds} rounds, {} MB in {:.4} ms = {:.1} GB/s",
+                total / 1e6,
+                best * 1e3,
+                total / best / 1e9,
+            );
+        }
     }
 }

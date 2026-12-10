@@ -310,14 +310,22 @@ impl VulkanMoe {
             .runtime
             .as_mut()
             .ok_or("the device expert runtime is not built")?;
+        let write_started = std::time::Instant::now();
         runtime.write_input(input).map_err(|e| e.to_string())?;
+        let write_us = write_started.elapsed().as_micros();
+        let record_started = std::time::Instant::now();
         let commands =
             crate::vulkan::ops::TokenCommands::begin(self.context).map_err(|e| e.to_string())?;
         runtime
             .record_moe(&commands, layer, rows)
             .map_err(|e| e.to_string())?;
+        let record_us = record_started.elapsed().as_micros();
+        let submit_started = std::time::Instant::now();
         commands.submit_and_wait().map_err(|e| e.to_string())?;
+        let submit_us = submit_started.elapsed().as_micros();
+        let read_started = std::time::Instant::now();
         runtime.read_output(output).map_err(|e| e.to_string())?;
+        let read_us = read_started.elapsed().as_micros();
         // The reduction raises a flag when a routed output is not finite.
         // A NaN that reaches the residual stream is not recoverable, so the
         // device path gives up here and the host takes the experts over.
@@ -328,7 +336,8 @@ impl VulkanMoe {
         ComputePolicy::Auto.trace("qwen4.moe", UsedBackend::Vulkan, rows);
         if std::env::var_os("RMI_COMPUTE_TRACE").is_some() {
             eprintln!(
-                "qwen4.moe layer={layer} backend=Vulkan rows={rows} elapsed_us={}",
+                "qwen4.moe layer={layer} backend=Vulkan rows={rows} elapsed_us={} \
+                 write_us={write_us} record_us={record_us} submit_us={submit_us} read_us={read_us}",
                 started.elapsed().as_micros()
             );
         }
