@@ -108,7 +108,7 @@ chunk 按绝对行号覆盖，失败后重试不会复用未提交的池。等�
 | MTP（纯文本 greedy） | UD-Q4_K_S / 官方 FP8 → Q8_0 | CPU；target/draft 独立 F32 KV/QSA | CPU / Auto | 通过 | JSON/SSE 通过 | 两档 10-token 与普通 Rust 解码及固定 llama.cpp raw completion 一致 |
 | 实验性混合 Vulkan | Q8_0 HC；UD-Q4_K_S 的 Q6_K head / 官方 Q8_0 head | F32 KV 在 CPU；设备端 prepared GEMV | Auto + 显式开启 | 文本验证 | JSON/SSE 验证 | 单行 final HC + 词表，或者仅词表；严格 Vulkan 不支持 |
 | 层内 HC 设备路径 | 原生 Q8_0 HC（官方 FP8 → Q8_0） | 残差常驻设备；PLE 前后同步；主干仍在 CPU | Auto + `RMI_QWEN4_VULKAN_HC_LAYERS=1` | 通过 | 未验证 | 18 token 提示 + 32 token greedy 与 host 逐 token 相同；统一内存机器上慢 30%（设备 HC 30.9 ms vs host 12.3 ms/token，权重带宽 10.9 vs 27.2 GB/s）；见[层内 HC 设备化](../../tools/oracle/qwen4/vulkan-hc-layers.md) |
-| 路由专家设备路径 | 官方 FP8 → Q8_0 专家权重 | 专家表常驻设备；router 在设备上 | 尚未接线 | 未验证 | 未验证 | 合成夹具（2048 宽输入、512 宽专家、256 选 8）逐段实测：设备 0.186 ms vs host 0.297 ms，最大绝对差 3.8e-06；见[路由专家上设备](../../tools/oracle/qwen4/vulkan-moe.md) |
+| 路由专家设备路径 | 官方 FP8 → Q8_0 专家权重 | 专家表常驻设备；router 在设备上 | Auto + `RMI_QWEN4_VULKAN_MOE=1` | 未验证 | 未验证 | 合成夹具（2048 宽输入、512 宽专家、256 选 8）逐段实测：设备 0.186 ms vs host 0.297 ms，最大绝对差 3.8e-06；真模型 decode 的 MoE 段 27.9 → 20.2 ms（−28%），但 34.2 GB 的设备副本把模型页缓存挤掉，forward 整体没有收益；文本与 host 分叉；见[路由专家上设备](../../tools/oracle/qwen4/vulkan-moe.md) |
 
 ## 遗留项
 
@@ -128,9 +128,11 @@ chunk 按绝对行号覆盖，失败后重试不会复用未提交的池。等�
 5. 官方 BF16 和 Q8_0 的限定 CPU 文本样例已通过；Q4_0/Q4_1 两档中文失败；其余转换档位待跑真实整模。
 6. 图像已做同输入对拍；位置和 projector 接近，但首 token 分歧，见 [图像数值诊断](../../tools/oracle/qwen4/vision.md)。
 7. 分组图像 JEV 的两入口已验证单图/单组；其余权重、多图和 GPU 组合未验证。
-8. 路由专家的设备路径已实现（专家表常驻设备、router 在设备上、投影 kernel 一个 warp 一行），
-   但**尚未接进 Qwen4 的 forward**：接线要处理 MoeRuntime 与 HC 的 arena 共享、41 层各一套
-   专家权重、PLE 前后同步、与 MTP 互斥和数值门禁。整表常驻意味着 35 GB 设备内存与一次启动
-   上传（未验证）；导入 GGUF 的 fd 零拷贝是可行但未验证的一条路。设备与 host 的 MoE 输出差
-   3.8e-06（router 的归约顺序变了），top-k 边界因此可能被换掉，接线前要先量清楚。实测与
-   算子差距见[路由专家上设备](../../tools/oracle/qwen4/vulkan-moe.md)。
+8. 路由专家的设备路径已实现并接进 forward（`RMI_QWEN4_VULKAN_MOE=1`）：专家表常驻设备、
+   router 在设备上、投影 kernel 一个 warp 一行。真模型上 decode 的 MoE 段从 27.9 ms 降到
+   20.2 ms，但 34.2 GB 的设备副本把模型文件自己的页缓存挤掉了，注意力段因此慢 5 ms，
+   forward 整体没有收益。下一步是把模型文件里专家那一段从进程的映射里丢掉，让页缓存留住
+   25 GB 的非专家权重（未验证）。设备与 host 的 MoE 输出差 3.8e-06（router 的归约顺序变了），
+   top-k 边界随之换专家，同一提示下文本与 host 分叉，因此这条路径只能走统计口径的门禁。
+   算子本身还差 1.7~2.9 倍（DRAM 上限 250 GB/s，专家投影 148 GB/s）。实测见
+   [路由专家上设备](../../tools/oracle/qwen4/vulkan-moe.md)。
