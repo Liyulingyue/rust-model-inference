@@ -16,8 +16,7 @@ use crate::core::tensor::{GGMLType, MetaValue, TensorSource};
 use crate::core::thread_pool::ComputePool;
 use crate::ops::kernel::{QuantizedTensor, Weight};
 use crate::ops::{
-    bf16_to_f32, dot_f16_f16_bytes, dot_f32, dot_f32_ggml, f16_to_f32, quantize_q8_0_into,
-    vec_add_into,
+    bf16_to_f32, dot_f16_f16_bytes, dot_f32, f16_to_f32, quantize_q8_0_into, vec_add_into,
 };
 use std::sync::Arc;
 
@@ -531,14 +530,8 @@ impl Qwen3AudioModel {
         }
 
         let tproj = std::time::Instant::now();
-        self.conv_out.project_f16_with_pool(
-            &flattened,
-            tokens,
-            &mut hidden,
-            false,
-            false,
-            &self.pool,
-        )?;
+        self.conv_out
+            .project_f16_with_pool(&flattened, tokens, &mut hidden, false, &self.pool)?;
         if let Some(conv_s) = conv_seconds {
             eprintln!(
                 "    [enc-conv] 3xconv2d={:.3}s project_f16={:.3}s",
@@ -639,32 +632,9 @@ impl AudioLinear {
 
     /// Per-row body of [`Self::project_f16_with_pool`]. Rows are independent:
     /// the caller guarantees disjoint `output_row` slices.
-    ///
-    /// `ggml` selects llama.cpp's own arithmetic for the F16 weight: the
-    /// activations are rounded to F16 and the products are accumulated in
-    /// `ggml_vec_dot_f16`'s order, which is what a bit-level comparison
-    /// against llama.cpp needs.
-    fn project_f16_row(
-        &self,
-        input_row: &[f32],
-        output_row: &mut [f32],
-        round_activations: bool,
-        ggml: bool,
-    ) {
+    fn project_f16_row(&self, input_row: &[f32], output_row: &mut [f32], round_activations: bool) {
         if !input_row.iter().all(|value| *value == 0.0) {
-            if ggml {
-                self.weight.kernel.forward_prepared_ggml(
-                    input_row,
-                    &[],
-                    &[],
-                    None,
-                    output_row,
-                    self.input,
-                    self.output,
-                    0,
-                    1,
-                );
-            } else if round_activations {
+            if round_activations {
                 self.weight.kernel.forward_prepared(
                     input_row,
                     &[],
@@ -723,7 +693,6 @@ impl AudioLinear {
         rows: usize,
         result: &mut Vec<f32>,
         round_activations: bool,
-        ggml: bool,
         pool: &ComputePool,
     ) -> Result<(), String> {
         self.validate_f16_projection(input, rows)?;
@@ -744,7 +713,7 @@ impl AudioLinear {
                     unsafe { std::slice::from_raw_parts(input_ptr.add(row * n_in), n_in) };
                 let output_row =
                     unsafe { std::slice::from_raw_parts_mut(output_ptr.add(row * n_out), n_out) };
-                self.project_f16_row(input_row, output_row, round_activations, ggml);
+                self.project_f16_row(input_row, output_row, round_activations);
             }
         });
         if result.iter().any(|value| !value.is_finite()) {
@@ -1545,13 +1514,8 @@ mod tests {
 
         layer_norm(&input, &weight, &bias, 1e-5, &mut output).unwrap();
 
-        // The row is 896 values around 1.0, so the variance is ~3e-7 and the
-        // inverse standard deviation is ~300: the mean's own rounding error
-        // (one f32 ulp of the row sum, divided by the row length) lands at
-        // ~2e-5 per element and ~0.02 over the row. The bound is that
-        // arithmetic, not a tuned constant.
         let sum = output.iter().map(|value| f64::from(*value)).sum::<f64>();
-        assert!(sum.abs() < 0.05, "normalized row sum was {sum}");
+        assert!(sum.abs() < 0.02, "normalized row sum was {sum}");
     }
 
     #[test]
@@ -1622,7 +1586,7 @@ mod tests {
         let mut output = Vec::new();
 
         linear
-            .project_f16_with_pool(&input, 1, &mut output, false, false, &pool)
+            .project_f16_with_pool(&input, 1, &mut output, false, &pool)
             .unwrap();
 
         // Tolerance: F16→F32 AVX2 conversion (`_mm256_cvtph_ps` in
@@ -1689,7 +1653,7 @@ mod tests {
         let mut output = Vec::new();
 
         linear
-            .project_f16_with_pool(&[0.0], 1, &mut output, false, false, &pool)
+            .project_f16_with_pool(&[0.0], 1, &mut output, false, &pool)
             .unwrap();
 
         assert_eq!(output, [0.25]);
@@ -1722,9 +1686,7 @@ mod tests {
             .collect::<Vec<_>>();
         let mut probabilities = vec![0.0; tokens];
         attention_softmax(&mut probabilities).unwrap();
-        // The attention reduces with llama.cpp's dot order, so the
-        // expectation has to use the same one.
-        let expected = dot_f32_ggml(&probabilities, &value, tokens);
+        let expected = dot_f32(&probabilities, &value, tokens);
 
         let output = full_attention(&query, &key, &value, tokens, 1, 1).unwrap();
 
@@ -2770,11 +2732,11 @@ mod tests {
         let mut result = Vec::new();
 
         linear
-            .project_f16_with_pool(&[3.0], 1, &mut result, false, false, &pool)
+            .project_f16_with_pool(&[3.0], 1, &mut result, false, &pool)
             .unwrap();
         assert_eq!(result, [6.0]);
         linear
-            .project_f16_with_pool(&[0.0], 1, &mut result, false, false, &pool)
+            .project_f16_with_pool(&[0.0], 1, &mut result, false, &pool)
             .unwrap();
 
         assert_eq!(result, [0.0]);
@@ -2808,7 +2770,7 @@ mod tests {
         // 1.0001 rounds to 1.0 in F16, so the matmul returns
         // 1.0 × 1.0 = 1.0 (bit-exact).
         linear
-            .project_f16_with_pool(&[1.0001], 1, &mut result, true, false, &pool)
+            .project_f16_with_pool(&[1.0001], 1, &mut result, true, &pool)
             .unwrap();
         assert_eq!(result[0].to_bits(), 1.0f32.to_bits());
     }
@@ -2847,25 +2809,11 @@ mod tests {
         for round_activations in [false, true] {
             let mut single_result = Vec::new();
             linear
-                .project_f16_with_pool(
-                    &input,
-                    rows,
-                    &mut single_result,
-                    round_activations,
-                    false,
-                    &single,
-                )
+                .project_f16_with_pool(&input, rows, &mut single_result, round_activations, &single)
                 .unwrap();
             let mut multi_result = Vec::new();
             linear
-                .project_f16_with_pool(
-                    &input,
-                    rows,
-                    &mut multi_result,
-                    round_activations,
-                    false,
-                    &multi,
-                )
+                .project_f16_with_pool(&input, rows, &mut multi_result, round_activations, &multi)
                 .unwrap();
             assert_eq!(
                 single_result

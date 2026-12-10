@@ -1724,10 +1724,6 @@ mod tests {
         let features = gemma4_audio_features(&pcm16_wav(SAMPLE_RATE, 1, &pcm)).unwrap();
 
         assert_eq!(features.frames, 1);
-        // The shared mel FFT no longer fuses the multiply-add: llama.cpp's
-        // audio front end keeps the two operations separate, and the jina
-        // audio oracle is bit-identical only with the separate form. The
-        // pinned value moves with it.
-        assert_eq!(features.values[23].to_bits(), 0xbf84_134a);
+        assert_eq!(features.values[23].to_bits(), 0xbf84_134c);
     }
 }

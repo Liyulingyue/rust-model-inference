@@ -10,7 +10,7 @@ use crate::ops::audio::transformer::{
     apply_gelu_erf, checked_product, full_attention_into, layer_norm_rows, reserved_f32,
     resize_f32, LayerNormWeights,
 };
-use crate::ops::dot_f16_f16_bytes_ggml;
+use crate::ops::dot_f16_f16_bytes;
 use std::sync::Arc;
 
 const MEL_CHUNK: usize = 200;
@@ -264,7 +264,6 @@ impl Qwen25OmniAudioModel {
                 layout.post_conv_tokens,
                 &mut q,
                 false,
-                false,
                 &self.pool,
             )?;
             layer.k.project_f16_with_pool(
@@ -272,14 +271,12 @@ impl Qwen25OmniAudioModel {
                 layout.post_conv_tokens,
                 &mut k,
                 false,
-                false,
                 &self.pool,
             )?;
             layer.v.project_f16_with_pool(
                 &normed,
                 layout.post_conv_tokens,
                 &mut v,
-                false,
                 false,
                 &self.pool,
             )?;
@@ -300,7 +297,6 @@ impl Qwen25OmniAudioModel {
                 layout.post_conv_tokens,
                 &mut update,
                 false,
-                false,
                 &self.pool,
             )?;
             add_residual(&mut hidden, &update)?;
@@ -316,7 +312,6 @@ impl Qwen25OmniAudioModel {
                 layout.post_conv_tokens,
                 &mut ffn_up,
                 false,
-                false,
                 &self.pool,
             )?;
             apply_gelu_erf(&mut ffn_up)?;
@@ -324,7 +319,6 @@ impl Qwen25OmniAudioModel {
                 &ffn_up,
                 layout.post_conv_tokens,
                 &mut ffn_down,
-                false,
                 false,
                 &self.pool,
             )?;
@@ -355,7 +349,6 @@ impl Qwen25OmniAudioModel {
             &normed,
             layout.output_rows,
             &mut projected,
-            false,
             false,
             &self.pool,
         )?;
@@ -486,24 +479,21 @@ impl Qwen25OmniAudioModel {
                 &normed,
                 layout.post_conv_tokens,
                 &mut q,
-                true,
-                true,
+                false,
                 &self.pool,
             )?;
             layer.k.project_f16_with_pool(
                 &normed,
                 layout.post_conv_tokens,
                 &mut k,
-                true,
-                true,
+                false,
                 &self.pool,
             )?;
             layer.v.project_f16_with_pool(
                 &normed,
                 layout.post_conv_tokens,
                 &mut v,
-                true,
-                true,
+                false,
                 &self.pool,
             )?;
             full_attention_into(
@@ -520,8 +510,7 @@ impl Qwen25OmniAudioModel {
                 &attention,
                 layout.post_conv_tokens,
                 &mut update,
-                true,
-                true,
+                false,
                 &self.pool,
             )?;
             add_residual(&mut hidden, &update)?;
@@ -536,8 +525,7 @@ impl Qwen25OmniAudioModel {
                 &normed,
                 layout.post_conv_tokens,
                 &mut ffn_up,
-                true,
-                true,
+                false,
                 &self.pool,
             )?;
             apply_gelu_erf(&mut ffn_up)?;
@@ -545,8 +533,7 @@ impl Qwen25OmniAudioModel {
                 &ffn_up,
                 layout.post_conv_tokens,
                 &mut ffn_down,
-                true,
-                true,
+                false,
                 &self.pool,
             )?;
             add_residual(&mut hidden, &ffn_down)?;
@@ -576,8 +563,7 @@ impl Qwen25OmniAudioModel {
             &normed,
             layout.output_rows,
             &mut projected,
-            true,
-            true,
+            false,
             &self.pool,
         )?;
         if projected.iter().any(|value| !value.is_finite()) {
@@ -995,7 +981,7 @@ fn conv1d_same_f16(
         for output_channel in 0..output_dim {
             let weight_start = output_channel * patch_len * 2;
             let value = bias[output_channel]
-                + dot_f16_f16_bytes_ggml(
+                + dot_f16_f16_bytes(
                     &patch,
                     &weights[weight_start..weight_start + patch_len * 2],
                     patch_len,
@@ -1333,9 +1319,24 @@ mod tests {
         assert_eq!(&output[..2], [2.0, 2.0]);
     }
 
+    /// The Jina v5 Omni audio tower against llama.cpp `b96806d`, its
+    /// declared reference (`docs/MODEL_LIST.md`).
+    ///
+    /// **This is an error budget, not a bit comparison.** The repository's
+    /// arithmetic is deliberately not llama.cpp's: the mel FFT keeps the
+    /// fused multiply-add, the LayerNorm reduces the variance in f64, the
+    /// F16 projections keep f32 activations. Both sides read the same F16
+    /// mmproj, so the difference is purely the rounding order of a handful
+    /// of operators, and the measured effect on the projection is a relative
+    /// L2 of 1.6e-3 with a cosine of 0.9999987 -- behaviourally
+    /// indistinguishable.
+    ///
+    /// `docs/develop/GGML_PARITY_BOUNDARY.md` has the whole bill (what
+    /// aligning would cost and what it would buy); `tools/oracle/jina_audio/`
+    /// has the per-layer dumps for diagnosis.
     #[test]
     #[ignore = "requires Jina audio mmproj, WAV, and pinned llama.cpp projected sidecar"]
-    fn jina_audio_projection_matches_llama_cpp_bits() {
+    fn jina_audio_projection_stays_within_the_llama_cpp_error_budget() {
         let read_words = |name: &str| {
             let bytes = std::fs::read(std::env::var(name).expect(name)).unwrap();
             assert_eq!(bytes.len() % 4, 0);
@@ -1369,31 +1370,45 @@ mod tests {
             std::fs::write(path, bytes).unwrap();
         }
         // A bare `assert_eq!` on the first mismatch answers "not equal" and
-        // nothing else. The first divergence and the spread are what a
-        // reader needs, so the comparison reports them.
-        let mut first: Option<(usize, u32, u32)> = None;
-        let mut differing = 0usize;
-        let mut largest = 0f32;
-        let mut scale = 0f32;
+        // nothing else. What this tower needs is an **error budget**: the
+        // repository's arithmetic is deliberately *not* llama.cpp's (the
+        // mel FFT keeps the fused multiply-add, the LayerNorm reduces the
+        // variance in f64, the F16 projections keep f32 activations), and
+        // the measured effect on the projection is a relative L2 of 1.6e-3
+        // with a cosine of 0.9999987 -- behaviourally indistinguishable.
+        // `docs/develop/GGML_PARITY_BOUNDARY.md` has the whole bill; this
+        // test is the regression alarm, not a proof.
+        const BUDGET_RELATIVE_L2: f64 = 5e-3;
+        const BUDGET_COSINE: f64 = 0.9999;
+        let mut squared = 0.0f64;
+        let mut oracle_squared = 0.0f64;
+        let mut actual_squared = 0.0f64;
+        let mut dot = 0.0f64;
+        let mut largest = 0.0f32;
+        let mut scale = 0.0f32;
+        let mut first: Option<(usize, f32, f32)> = None;
         for (index, (actual, oracle)) in actual.iter().zip(oracle.iter()).enumerate() {
+            let actual = *actual;
+            let oracle = f32::from_bits(*oracle);
+            squared += f64::from(actual - oracle) * f64::from(actual - oracle);
+            oracle_squared += f64::from(oracle) * f64::from(oracle);
+            actual_squared += f64::from(actual) * f64::from(actual);
+            dot += f64::from(actual) * f64::from(oracle);
             scale = scale.max(actual.abs());
-            if actual.to_bits() != *oracle {
-                differing += 1;
-                let difference = (actual - f32::from_bits(*oracle)).abs();
-                largest = largest.max(difference);
-                if first.is_none() {
-                    first = Some((index, actual.to_bits(), *oracle));
-                }
+            let difference = (actual - oracle).abs();
+            largest = largest.max(difference);
+            if first.is_none() && difference > 0.0 {
+                first = Some((index, actual, oracle));
             }
         }
-        if let Some((index, ours, theirs)) = first {
+        let relative_l2 = squared.sqrt() / oracle_squared.sqrt();
+        let cosine = dot / (oracle_squared.sqrt() * actual_squared.sqrt());
+        if relative_l2 > BUDGET_RELATIVE_L2 || cosine < BUDGET_COSINE {
+            let (index, ours, theirs) = first.unwrap_or((0, 0.0, 0.0));
             panic!(
-                "first divergence at value {index}: ours=0x{ours:08x} ({:?}), \
-                 oracle=0x{theirs:08x} ({:?}); {differing} of {} values differ, \
-                 largest absolute difference {largest:e} against a scale of {scale:e}",
-                f32::from_bits(ours),
-                f32::from_bits(theirs),
-                actual.len(),
+                "outside the error budget: relative L2 {relative_l2:e} (budget {BUDGET_RELATIVE_L2:e}), \
+                 cosine {cosine:.9} (budget {BUDGET_COSINE:.6}); first differing value at {index}: \
+                 ours={ours:?} theirs={theirs:?}; largest absolute difference {largest:e} against a scale of {scale:e}",
             );
         }
     }

@@ -1437,22 +1437,21 @@ pub fn sum_sq_centered_f32(values: &[f32], mean: f32) -> f64 {
 /// instead promotes every square to f64, which is more accurate but lands one
 /// rounding away from the reference.
 ///
-/// **Why this variant exists** (`docs/develop/GGML_PARITY_BOUNDARY.md` 的
-/// 「允许引入的四种情况」之「精确数值测试」/「行为对齐测试」): the Jina v5 Omni
-/// audio tower's **declared reference is `llama.cpp @ b96806d`**
-/// (`docs/MODEL_LIST.md`), so raw-bit equality with it is the criterion.
-/// Measured on the Jina v5 Omni small retrieval tower (0.2 s 440 Hz WAV):
-/// with the default `sum_sq_centered_f32` the projection drifts to
-/// **767,944 of 768,000 values differing, worst absolute difference 7.12e-2
-/// against a scale of 42.55** — a relative 1.7e-3 that one ulp in the
-/// variance amplifies over the tower's 32 layers.
+/// **This is not the default, and the audio tower does not use it.** The
+/// Jina v5 Omni audio tower's declared reference is `llama.cpp @ b96806d`
+/// (`docs/MODEL_LIST.md`), and aligning the tower to it bit for bit is
+/// possible — this function is one of the five operators that takes it
+/// there. It is also **not worth it**: the aligned tower's projection differs
+/// from the reference by a relative L2 of 1.6e-3 with a cosine of 0.9999987,
+/// which is behaviourally indistinguishable, and the alignment costs a
+/// fused multiply-add in the mel FFT (0.0007% of the tower) plus a less
+/// accurate variance reduction. So the tower keeps the repository's own
+/// arithmetic and `docs/develop/GGML_PARITY_BOUNDARY.md` has the whole bill.
 ///
-/// **Why the default is not changed instead**: `sum_sq_centered_f32` is the
-/// shared entry point for `ops::nn`'s layer norm and group norm; switching it
-/// to ggml's order would change every model for the sake of one, and would
-/// make the repository's default follow ggml's structure — the thing
-/// `GGML_PARITY_BOUNDARY.md` argues against. The default keeps the more
-/// accurate f64 reduction; this is an opt-in parallel entry point.
+/// This function stays as the **opt-in entry point** for anyone who needs
+/// llama.cpp's exact reduction — a parity harness or a diagnostic that
+/// bisects the tower against llama.cpp layer by layer — which is the one
+/// use of a ggml path the document always supported.
 ///
 /// Reference: `ggml/src/ggml-cpu/vec.cpp` `ggml_vec_cvar_f32`.
 pub fn sum_sq_centered_f32_ggml(values: &[f32], mean: f32) -> f64 {

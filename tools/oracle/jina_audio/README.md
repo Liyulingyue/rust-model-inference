@@ -9,31 +9,49 @@ patch。参考仓库保持原样。
 - `mtmd-graph-dump.patch` — 把音频图里命名过的张量（`after_conv1d` / `Qcur` /
   `kqv_out` / `attn_out` / `layer_out` / `projected` …）写成二进制。
 
-后两个 patch 是**诊断用**的插桩：位级对拍必须能 dump 中间量，否则只能猜分歧在哪。
+后两个 patch 是**诊断用**的插桩：对拍必须能 dump 中间量，否则只能猜分歧在哪。
 dump 格式统一为 `int64 rows, int64 cols, 然后 rows*cols 个 float32`（图 dump 多一个
 `int32 ggml_type` 头）。
 
+## 这个对照是什么、不是什么
+
+**不是逐位对拍。** 仓库的音频塔**故意不与 llama.cpp 逐位一致**：mel 的 FFT 保留融合
+乘加、层归一化的方差在 f64 里归约、F16 投影保留 f32 激活。两边读同一份 F16 mmproj，
+所以差别只是几个算子的舍入顺序。
+
+**是误差预算 + 诊断。** 判据是
+`jina_audio_projection_stays_within_the_llama_cpp_error_budget`：投影的相对 L2 与余弦
+落在预算内（见下）。逐层的 dump 用来定位分歧从哪一段开始。
+
+为什么不对齐：实测那份对齐的行为收益是 0（余弦 0.9999987），而对齐要付 mel 里少一次
+FMA 融合（0.0007% 的音频塔）加上一个更不准的方差归约。完整的账在
+[`docs/develop/GGML_PARITY_BOUNDARY.md`](../../docs/develop/GGML_PARITY_BOUNDARY.md)
+的「一条对齐的代价账」。
+
 ## 结果（2026-12-10，Intel Core Ultra 5 125H / Linux x86-64）
 
-**逐位相同**：仓库与 llama.cpp 的 **750 × 1024 = 768,000 个投影 F32 原始位全部相同**
-（`jina_audio_projection_matches_llama_cpp_bits` 通过）。逐段也全同（2026-12-10 用
-仓库侧的 `parity-trace` sidecar 对 oracle 侧的 dump 逐位比对，脚本见下）：
+0.2 s 440 Hz WAV（Jina v5 Omni small retrieval）：
 
-| 段 | 量 | 逐位相同 |
+| 指标 | 值 | 判据 |
 |---|---|---|
-| 输入 PCM | 3,200 | 3,200 / 3,200 |
-| hann 窗 | 400 | 400 / 400 |
-| mel 滤波器组 | 128 × 201 | 25,728 / 25,728 |
-| 原始 log-mel | 128 × 3021 | 386,688 / 386,688 |
-| 归一化后的 mel | 128 × 3021 | 386,688 / 386,688 |
-| `after_conv1d` | 1500 × 1280 | 1,920,000 / 1,920,000 |
-| `after_transformer`（32 层之后） | 750 × 1280 | 960,000 / 960,000 |
-| `projected` | 750 × 1024 | 768,000 / 768,000 |
+| 投影的相对 L2 | **1.6e-3** | ≤ 5e-3 |
+| 投影的余弦 | **0.9999987** | ≥ 0.9999 |
+| 最大的绝对差 | 1.93e-1（尺度 42.5） | — |
+| 逐位相同的值 | 48 / 768,000 | — |
 
-逐层的 `layer_inp_normed` / `Qcur` / `Kcur` / `Vcur` / `kqv_out`（各 32 层，每层
-1,920,000 个值）在定位分歧时逐层比对过，全部相同。仓库侧现在**不再**保留这些按层的
-checkpoint：每层 1.9 M 个 f32，32 层加起来一次 dump 就是 ~1 GB，诊断价值远低于成本；
-末端两段（`after_transformer` 与 `projected`）逐位相同已经覆盖了它们。
+**这一轮修掉的东西只有一处，而且是行为修复不是对齐**：mel 取帧用错了预处理器。仓库
+用的是 Qwen3-Omni（`qwen3a`）那套：两端各反射 `n_fft/2`、帧数 = `N/160+1`、**每个
+30 s 块各自归一化**、尾块用「复制最后一帧」补满。llama.cpp 对 `qwen2.5o` 投影走的是
+**Whisper 预处理器**：起点反射 `n_fft/2`、尾部补 **30 s 静音**、帧数 =
+`(N+480000)/160+1`、**整段录音一起归一化**、按 3000 帧切块。
+
+⇒ 0.2 s 音频的尾 2979 帧在仓库侧原本是「最后一帧的复制」，在 llama.cpp 侧是静音衰减
+⇒ 投影 5.53 vs 2.46，相关只有 0.46。修成 Whisper 预处理器之后，两边只差几个算子的
+舍入顺序（相对 L2 1.6e-3，余弦 0.9999987）。
+
+仓库侧现在**不**保留按层的 checkpoint：每层 1.9 M 个 f32，32 层加起来一次 dump 就是
+~1 GB，诊断价值远低于成本；末端两段（`after_transformer` 与 `projected`）已经覆盖了
+它们。
 
 ## 构建配方
 
@@ -61,15 +79,14 @@ cmake --build "$LLAMA_DIR/build-rmi-jina-audio" --target llama-mtmd-cli -j 8
 ```
 
 llamafile 的 sgemm **接管了 F16 权重 × F32 激活的投影**，于是这一层走的是它自己的
-打包与累加顺序，而不是 `ggml_vec_dot_f16`。仓库侧的 `dot_f16_f16_bytes_ggml` 复刻的是
-**后者**（llama.cpp 的参考 CPU kernel）⇒ 两边必须都关掉 llamafile 才是同一份算术。
+打包与累加顺序，而不是 `ggml_vec_dot_f16`。开着它，oracle 量的就是另一份算术。
 
 实测（2026-12-10，同一模型 / 同一 WAV，只有这一个标志不同）：
 
-| oracle 构建 | 投影 F32 与仓库逐位相同 |
+| oracle 构建 | 投影与仓库的关系 |
 |---|---|
-| `GGML_LLAMAFILE=ON`（默认） | ✗ 767,959 / 768,000 不同，最大绝对差 1.11e-1（尺度 42.5） |
-| `GGML_LLAMAFILE=OFF` | ✓ 768,000 / 768,000 全同 |
+| `GGML_LLAMAFILE=ON`（默认） | 逐位不同 767,959 / 768,000，最大绝对差 1.11e-1（尺度 42.5）—— 这个量级与整条塔的误差预算同阶，会把预算测歪 |
+| `GGML_LLAMAFILE=OFF` | 逐位相同 768,000 / 768,000 |
 
 `GGML_OPENMP` 与 `GGML_BLAS` 与此无关：开/关 OpenMP 产出的投影文件**逐字节相同**
 （`-t 1` 下 ggml 只用一个线程，行内归约不受调度影响），而 `b96806d` 的 CPU 后端
@@ -80,10 +97,9 @@ llamafile 的 sgemm **接管了 F16 权重 × F32 激活的投影**，于是这�
 一起关掉）。两边都要关 llamafile，理由是同一个：**llamafile 会换掉算术本身**。
 
 **别关 `GGML_NATIVE`**（默认就是开的）。llama.cpp 的归约顺序随 ISA 变（AVX2 / SSE2 /
-NEON 各一套），仓库侧的 `dot_f32_ggml` / `dot_f16_f16_bytes_ggml` /
-`sum_sq_centered_f32_ggml` 对齐的是**本机运行时派发的那一套** ⇒ oracle 必须用同一套
-ISA。这与 BERT 家族那个**标量** oracle 的要求正好相反（那边要 `-U__SSE2__` 关掉全部
-ISA，见 [`../jina_bert_v2/README.md`](../jina_bert_v2/README.md)）。
+NEON 各一套），所以 oracle 与仓库必须落在同一套 ISA 上。这一条与 BERT 家族那个
+**标量** oracle 的要求正好相反（那边要 `-U__SSE2__` 关掉全部 ISA，见
+[`../jina_bert_v2/README.md`](../jina_bert_v2/README.md)）。
 
 `-DRMI_QWEN35_SCALAR_SOFTMAX` 让 ggml 的 softmax 走标量 `expf` 路径：仓库侧的
 `softmax_inplace` 用的就是精确 `expf`，而 ggml 的向量路径是 `ggml_v_expf` 近似。
@@ -119,7 +135,7 @@ RMI_JINA_AUDIO_MEL_DIR=/tmp/rmi-jina-audio-dump "$LLAMA_DIR/build-rmi-jina-audio
 RMI_JINA_AUDIO_MMPROJ="$JINA_AUDIO_MMPROJ" \
 RMI_JINA_AUDIO_WAV=/tmp/rmi-jina-440hz.wav \
 RMI_JINA_AUDIO_ORACLE_PROJECTED=/tmp/rmi-jina-audio-oracle.f32 \
-  cargo test --release --lib jina_audio_projection_matches_llama_cpp_bits -- --ignored
+  cargo test --release --lib jina_audio_projection_stays_within_the_llama_cpp_error_budget -- --ignored
 ```
 
 **逐段对照**（定位分歧时用）：仓库侧用 `parity-trace` 把自己的中间量写成 sidecar，
@@ -133,7 +149,7 @@ RMI_JINA_AUDIO_MMPROJ="$JINA_AUDIO_MMPROJ" \
 RMI_JINA_AUDIO_WAV=/tmp/rmi-jina-440hz.wav \
 RMI_JINA_AUDIO_ORACLE_PROJECTED=/tmp/rmi-jina-audio-oracle.f32 \
   cargo test --profile release-fast --features parity-trace --lib \
-    jina_audio_projection_matches_llama_cpp_bits -- --ignored
+    jina_audio_projection_stays_within_the_llama_cpp_error_budget -- --ignored
 
 python3 tools/oracle/jina_audio/compare.py \
   --trace /tmp/rmi-trace/trace.jsonl --oracle /tmp/rmi-jina-audio-dump
@@ -141,11 +157,12 @@ python3 tools/oracle/jina_audio/compare.py \
 
 两边格式不同（仓库侧是**裸 f32 无头**，oracle 侧带 `int64 rows, int64 cols` 或
 `int32 ggml_type + int64 ne[4]` 头），`compare.py` 负责拆头并按**原始位**比对。
+逐位比对在这里是**诊断手段**（看分歧从哪一段开始），不是验收判据。
 
-对照覆盖全部 `750 × 1024` 个投影 F32 原始位（单个 30 s Whisper chunk）。长音频按 30 s
-切块，per-chunk 投影是 byte-equal 对照 llama.cpp 的 `feat-v5-omni` fork mtmd split；
-LLM cross-attend 跨块由 llama.cpp 后续处理，本仓库的 `encode_audio` 只负责 audio
-encoder 自身。整体 byte 对齐应延伸到跨块拼接的 LLM 段，本目录目前只标定 audio
+对照覆盖全部 `750 × 1024` 个投影 F32（单个 30 s Whisper chunk）。长音频按 30 s
+切块，per-chunk 的投影对照 llama.cpp 的 `feat-v5-omni` fork mtmd split；LLM
+cross-attend 跨块由 llama.cpp 后续处理，本仓库的 `encode_audio` 只负责 audio
+encoder 自身。整体的对齐应延伸到跨块拼接的 LLM 段，本目录目前只标定 audio
 encoder 的逐块输出。
 
 ## 这一轮修掉的东西
@@ -157,16 +174,25 @@ encoder 的逐块输出。
    补满。llama.cpp 对 `qwen2.5o` 投影走的是 **Whisper 预处理器**：起点反射
    `n_fft/2`、尾部补 **30 s 静音**、帧数 = `(N+480000)/160+1`、**整段录音一起归一化**、
    按 3000 帧切块。⇒ 0.2 s 音频的尾 2979 帧在仓库侧是「最后一帧的复制」，在
-   llama.cpp 侧是静音衰减 ⇒ 相关系数只有 0.46。
-2. **层归一化的均值除法少了一次舍入**：llama.cpp 是「`ggml_vec_sum_f32` 把 f64 累加器
-   舍入成 f32，再在 **f32** 里除以 n」，仓库是「两个 f32 相除」。
-3. **层归一化的方差归约顺序不同**：llama.cpp 的 `ggml_vec_cvar_f32` 在 f32 里做树形
-   归约，仓库把每个平方直接 promote 到 f64 累加。
-4. **F16 投影的点积累加顺序不同**：llama.cpp 用 `ggml_vec_dot_f16`（激活先舍入到
-   F16），仓库用的是自己的 AVX2 打包内核。
-5. **mel 前端的表格与 FFT**：hann 窗、Slaney 滤波器组的表达式顺序、FFT 的 FMA、
-   滤波器求和的分组方式、floor 的 f32 widen——逐条对齐后 mel 的
-   **386,688 个 F32 原始位全部相同**。
+   llama.cpp 侧是静音衰减 ⇒ 相关系数只有 0.46，投影 5.53 vs 2.46。
+
+**这一条是行为修复，其余四项是舍入顺序，已经退回仓库自己的算术**：
+
+2. 层归一化的均值：llama.cpp 是「`ggml_vec_sum_f32` 把 f64 累加器舍入成 f32，再在
+   f32 里除以 n」，仓库是「f64 累加器直接除」。
+3. 层归一化的方差：llama.cpp 的 `ggml_vec_cvar_f32` 在 f32 里做树形归约，仓库把每个
+   平方 promote 到 f64 累加（**更准**）。
+4. F16 投影的点积累加顺序：llama.cpp 用 `ggml_vec_dot_f16`，仓库用自己的 AVX2 打包
+   内核。
+5. mel 前端的表格与 FFT：hann 窗、Slaney 滤波器组的表达式顺序、FFT 的 FMA、滤波器
+   求和的分组方式。
+
+**为什么退回**：2～5 全是舍入顺序，与声明参考对齐后**行为收益是 0**（实测余弦
+0.9999987、相对 L2 1.6e-3），而对齐要付 mel 里少一次 FMA 融合（0.0007% 的音频塔）
+和一个更不准的方差归约。按
+[`docs/develop/GGML_PARITY_BOUNDARY.md`](../../docs/develop/GGML_PARITY_BOUNDARY.md)
+的原则——不对齐没产生问题就不该对齐，不管模型是否声明对齐 ggml——音频塔保留仓库
+自己的算术，逐位一致不是它的判据。
 
 细节与推导见 [`docs/develop/COMPLETED_NOTES.md`](../../docs/develop/COMPLETED_NOTES.md)
 §1.10 与 §2.6。

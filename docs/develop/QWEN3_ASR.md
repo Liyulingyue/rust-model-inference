@@ -263,14 +263,14 @@ mel=0.029s                       ← log-Mel + FFT
 | `apply_gelu_erf`（`erff` extern） | < 5ms × 36 | 36 次 | 标量（libm `erff`） |
 | `add_residual` / `add_position_embeddings` | < 1ms × 36 | 36 次 | 标量 element-wise |
 | `flatten_conv_output`（transposition） | 5-10ms | 1 次 | 标量嵌套循环 |
-| `layer_norm` | < 1ms × 36 | 36 次 | **✅ 均值：f64 累加 → 舍入 f32 → f32 除法；方差：`sum_sq_centered_f32_ggml`（ggml 的 f32 lane 归约）** |
+| `layer_norm` | < 1ms × 36 | 36 次 | **✅ 已用 `ops::sum_f32` + `sum_sq_centered_f32`** |
 | `AudioLinear::project`（FFN/attention） | ms 级 | 36 × 4 = 144 | **✅ Q8_0 SIMD 量化 matmul** |
 
 ---
 
 ## 3. 已完成
 
-- ✅ Layer norm 用 `ops::sum_f32` + `ops::sum_sq_centered_f32`（AVX2/NEON），从手写 5 个 simd_* helper 改为 fused loop。2026-12-10 起为对齐 llama.cpp（`ggml_vec_cvar_f32` 的归约顺序 + `ggml_vec_sum_f32` 的求和/舍入口径），均值与方差分别改成 f32 舍入后的除法与 `ops::sum_sq_centered_f32_ggml`
+- ✅ Layer norm 用 `ops::sum_f32` + `ops::sum_sq_centered_f32`（AVX2/NEON），从手写 5 个 simd_* helper 改为 fused loop
 - ✅ 移除 macOS Accelerate / vDSP 依赖（`audio_processor.rs`），改用 LLVM 自动向量化的 f32 helper
 - ✅ `dots/speaker.rs::hypotf` → `f32::hypot`（Windows MSVC 兼容性 fix，顺手做的）
 - ✅ `mel_encoder.rs` 死代码清理（删未使用的 `matmul_q8_0_quantized_range*` import）

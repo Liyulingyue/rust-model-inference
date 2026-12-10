@@ -73,6 +73,14 @@ impl<'a> F16Kernel<'a> {
     /// F16 and accumulates the products with the F16 dot's own order. The
     /// default `forward_f32_rows` uses a different vector order, so callers
     /// that compare raw F32 bits against llama.cpp opt in here.
+    ///
+    /// **Not the default, and no production caller uses it**: the Jina v5
+    /// Omni audio tower used to, and measured what the difference is worth
+    /// — the aligned projection differs from llama.cpp's by a relative L2 of
+    /// 1.6e-3 with a cosine of 0.9999987, which is behaviourally
+    /// indistinguishable, so the tower keeps the repository's own arithmetic
+    /// (`docs/develop/GGML_PARITY_BOUNDARY.md` has the bill). This stays as
+    /// the opt-in entry point for a parity harness or a diagnostic.
     fn forward_f32_rows_ggml(
         &self,
         input: &[f32],
