@@ -111,11 +111,15 @@ void main() {
         for (uint part = 0u; part < 8u; part++) {
             uint byte_offset = weight_offset + 2u + part * 4u;
             uint shift = (byte_offset & 3u) * 8u;
-            uint packed = weight_word(slot, byte_offset >> 2u);
-            if (shift != 0u) {
-                uint second = weight_word(slot, (byte_offset >> 2u) + 1u);
-                packed = (packed >> shift) | (second << (32u - shift));
-            }
+            // Both words are loaded whatever the alignment is. A load
+            // under a branch is a load the compiler cannot move, and the
+            // loop then waits for the memory instead of overlapping the
+            // blocks.
+            uint first = weight_word(slot, byte_offset >> 2u);
+            uint second = weight_word(slot, (byte_offset >> 2u) + 1u);
+            uint packed = shift == 0u
+                ? first
+                : ((first >> shift) | (second << (32u - shift)));
             block_dot += dotPacked4x8EXT(int(packed), int(arena.data[activation + part]), 0u);
         }
         precise float product = float(block_dot) * scale;

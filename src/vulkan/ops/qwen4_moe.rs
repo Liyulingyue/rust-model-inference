@@ -12,6 +12,10 @@
 //! are indexed on the device: the selected IDs stay in the arena and the
 //! projection kernel offsets into the expert dimension with them.
 
+// The runtime is not wired into the forward yet, so most of what it
+// holds is only used by its benchmarks.
+#![allow(dead_code)]
+
 use super::{
     f32_region, region, ArenaRegion, BatchedLinearLayout, BatchedLinearRuntime, GpuMatmulMode,
     GpuMatmulSpec, GpuWeightFormat, OperatorBindings, VulkanContext, VulkanError,
@@ -89,6 +93,8 @@ struct Gemv {
     per_expert: bool,
     /// The activation is already in the scratch.
     quantized: bool,
+    /// The lanes that share a row; zero picks the default.
+    lanes: usize,
 }
 
 /// One layer's device-side expert weights.
@@ -144,6 +150,11 @@ pub(crate) struct MoeRuntime {
     q4_1_input_sums: ArenaRegion,
     /// The routed expert projection kernel.
     gemv: usize,
+    /// The width of one row of the activation scratch.
+    scratch_bytes: usize,
+    /// A scratch the benchmarks write their projections into.
+    #[cfg(test)]
+    test_output: ArenaRegion,
     /// The router kernel.
     route: usize,
     /// The activation scratch of the experts.
@@ -202,7 +213,7 @@ impl MoeRuntime {
         // quantizes one activation per expert, so the scratch has to hold
         // `used` rows of the expert width next to the token rows of the
         // gate and the up projection.
-        let scratch_bytes = width.max(used * expert_ff);
+        let scratch_bytes = width.max(used * expert_ff).max(4096);
         let q8 = region(&mut layout.size, rows * scratch_bytes)?;
         let scales = f32_region(&mut layout.size, rows * scratch_bytes / 32)?;
         let sums = f32_region(&mut layout.size, rows * scratch_bytes / 32)?;
@@ -224,12 +235,15 @@ impl MoeRuntime {
         let output = f32_region(&mut layout.size, rows * width)?;
         let residual = f32_region(&mut layout.size, rows * width)?;
         let status = f32_region(&mut layout.size, 1)?;
-        // One descriptor per weight buffer of every layer.
+        // One descriptor per weight buffer of every layer, and a few
+        // spare for the callers that bind their own.
         let capacity = layers
             .len()
             .checked_mul(3)
-            .and_then(|slots| slots.checked_add(1))
+            .and_then(|slots| slots.checked_add(10))
             .ok_or(VulkanError::OutOfMemory)?;
+        #[cfg(test)]
+        let test_output = f32_region(&mut layout.size, 65536)?;
         let mut runtime = BatchedLinearRuntime::with_layout(context, layout, capacity)?;
         let mut buffers = UploadedBuffers::new(context);
         let mut built = Vec::with_capacity(layers.len());
@@ -300,10 +314,25 @@ impl MoeRuntime {
             q4_1_input_sums,
             gemv,
             route,
+            scratch_bytes,
+            #[cfg(test)]
+            test_output,
             q8,
             scales,
             sums,
         })
+    }
+
+    /// The width of the widest activation the scratch holds.
+    #[cfg(test)]
+    pub(crate) fn max_activation(&self) -> usize {
+        self.scratch_bytes
+    }
+
+    /// A scratch the benchmarks write their projections into.
+    #[cfg(test)]
+    pub(crate) fn test_output(&self) -> ArenaRegion {
+        self.test_output
     }
 
     /// The block input of the layer, as the device sees it.
@@ -413,6 +442,7 @@ impl MoeRuntime {
                     slots: 1,
                     per_expert: false,
                     quantized: false,
+                    lanes: 0,
                 },
             )?;
         } else {
@@ -455,6 +485,7 @@ impl MoeRuntime {
                     per_expert: false,
                     // The router already quantized this activation.
                     quantized: router_quantized,
+                    lanes: 0,
                 },
             )?;
         }
@@ -488,6 +519,7 @@ impl MoeRuntime {
                     slots: self.used,
                     per_expert: true,
                     quantized: false,
+                    lanes: 0,
                 },
             )?;
         }
@@ -589,10 +621,15 @@ impl MoeRuntime {
             op.record_linear_dispatch(commands, quantize, op.arena_bindings, &push, dispatch);
         }
 
-        // Enough lanes per row to give every lane at least one block, and
-        // no more than a warp: the lanes of a row have to reduce among
-        // themselves.
-        let lanes_per_row = blocks_per_row.clamp(1, 32);
+        // Enough lanes per row to give every lane a block, and no more
+        // than a warp: the lanes of a row have to reduce among
+        // themselves. Measured on the Qwen4 shapes, a row of 16 blocks
+        // wants 16 lanes and a row of 64 blocks wants 32.
+        let lanes_per_row = if gemv.lanes > 0 {
+            gemv.lanes.min(blocks_per_row).max(1)
+        } else {
+            blocks_per_row.clamp(1, 32)
+        };
         let rows_per_group = 64 / lanes_per_row;
         let mut push = [0u32; 21];
         // The scratch the quantization wrote, not the layout's: the
@@ -651,6 +688,38 @@ impl MoeRuntime {
             ],
         )?;
         Ok(())
+    }
+
+    /// A plain projection through the expert kernel, for the benchmarks
+    /// that sweep the shapes.
+    #[cfg(test)]
+    pub(crate) fn record_plain_gemv(
+        &self,
+        commands: &super::TokenCommands<'_>,
+        bindings: OperatorBindings,
+        input: ArenaRegion,
+        output: ArenaRegion,
+        n_in: usize,
+        n_out: usize,
+        rows: usize,
+        lanes: usize,
+    ) -> Result<(), VulkanError> {
+        self.record_expert_gemv(
+            commands,
+            &Gemv {
+                bindings,
+                input,
+                outputs: vec![(output, n_out, n_out)],
+                n_in,
+                rows,
+                experts: 0,
+                ids: None,
+                slots: 1,
+                per_expert: false,
+                quantized: false,
+                lanes,
+            },
+        )
     }
 
     /// The bytes of the expert table this runtime holds.
@@ -1111,6 +1180,94 @@ mod tests {
                 &device[..3],
                 &host_down[..3]
             );
+        }
+    }
+
+    /// The rate of the expert projection at the shapes the model uses.
+    ///
+    /// The device reads at 250 GB/s, so a kernel that reaches a third of
+    /// that is the problem and not the hardware.
+    #[test]
+    #[ignore = "requires a physical Vulkan device"]
+    fn qwen4_expert_gemv_shape_sweep() {
+        let context = context();
+        let (width, expert_ff, experts, used) = (2048usize, 512usize, 8usize, 8usize);
+        let rows = 1usize;
+        // A runtime only to own the scratch and the kernel.
+        let router_bytes = q8_experts(1, width, experts, 3);
+        let router = Weight::from_quantized(QuantizedTensor::from_bytes(
+            &router_bytes,
+            crate::GGMLType::Q8_0,
+            width,
+            experts,
+        ));
+        let gate_bytes = q8_experts(experts, width, expert_ff, 1);
+        let up_bytes = q8_experts(experts, width, expert_ff, 5);
+        let down_bytes = q8_experts(experts, expert_ff, width, 11);
+        let layers = vec![MoeLayerInput {
+            router: &router,
+            gate_exps: &gate_bytes,
+            up_exps: &up_bytes,
+            down_exps: &down_bytes,
+            format: GpuWeightFormat::Q8_0,
+            n_expert: experts,
+            n_ff_exp: expert_ff,
+            stride_gate: expert_rows(width, expert_ff),
+            stride_up: expert_rows(width, expert_ff),
+            stride_down: expert_rows(expert_ff, width),
+        }];
+        let mut runtime =
+            MoeRuntime::new(context, rows, width, experts, used, expert_ff, 1.0, &layers).unwrap();
+
+        let mut buffers = UploadedBuffers::new(context);
+        let input: Vec<f32> = (0..width).map(|i| (0.31 * i as f32).sin()).collect();
+        runtime.write_input(&input).unwrap();
+        for (n_in, n_out) in [(512usize, 8192usize), (2048, 8192)] {
+            for lanes in [4usize, 8, 16, 32] {
+                if n_in > runtime.max_activation() {
+                    continue;
+                }
+                let bytes = n_out * n_in / 32 * 34;
+                let mut matrix = vec![0u8; bytes];
+                for (index, byte) in matrix.iter_mut().enumerate() {
+                    *byte = (index % 251) as u8;
+                }
+                let buffer = buffers.upload(&matrix).unwrap();
+                let bindings = runtime
+                    .runtime
+                    .ops
+                    .bind_weight_buffers(&[buffer], &[GpuWeightFormat::Q8_0])
+                    .unwrap();
+                let output = runtime.test_output();
+                let repeats = 20;
+                let mut best = f64::INFINITY;
+                for _ in 0..20 {
+                    let start = std::time::Instant::now();
+                    let commands = super::super::TokenCommands::begin(context).unwrap();
+                    for _ in 0..repeats {
+                        runtime
+                            .record_plain_gemv(
+                                &commands,
+                                bindings,
+                                runtime.input(),
+                                output,
+                                n_in,
+                                n_out,
+                                rows,
+                                lanes,
+                            )
+                            .unwrap();
+                    }
+                    commands.submit_and_wait().unwrap();
+                    best = best.min(start.elapsed().as_secs_f64() / repeats as f64);
+                }
+                eprintln!(
+                    "expert gemv: n_in={n_in:>5} n_out={n_out:>5} lanes={lanes:>3} = \
+                 {:.4} ms = {:.1} GB/s",
+                    best * 1e3,
+                    bytes as f64 / best / 1e9,
+                );
+            }
         }
     }
 }
