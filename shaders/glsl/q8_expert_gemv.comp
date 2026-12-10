@@ -1,0 +1,140 @@
+#version 450
+#extension GL_EXT_spirv_intrinsics : require
+// glslang 15 lacks the GLSL dot extension; emit signed packed SPIR-V.
+spirv_instruction(extensions = ["SPV_KHR_integer_dot_product"], capabilities = [6018, 6019], id = 4450)
+int dotPacked4x8EXT(int a, int b, spirv_literal uint format);
+// The routed experts of a layer: one projection per selected expert, the
+// expert picked by the device-side router.
+//
+// The grouped kernel gives one lane per output column, so a projection
+// with 512 columns runs 8 workgroups and the device is idle for the rest
+// of the time, and the 32 lanes of a warp read 32 rows that are
+// thousands of bytes apart. Here the lanes of a row split the reduction
+// axis: each lane reads a contiguous run of the row's blocks, so a warp
+// reads the row as one stream and the device gets a workgroup per few
+// columns.
+//
+// The float accumulation is no longer serial over the blocks of a row:
+// the lanes add their partial sums in a fixed tree, so the numbers differ
+// from the host in the last bits. The reduction is the same for every
+// row, so the result is deterministic.
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) buffer Arena { uint data[]; } arena;
+layout(std430, binding = 1) readonly buffer W0 { uint data[]; } w0;
+layout(std430, binding = 2) readonly buffer W1 { uint data[]; } w1;
+
+layout(push_constant) uniform PC {
+    uint q8_word;
+    uint scales_word;
+    uint n_in;
+    uint blocks_per_row;
+    uint output0_word; uint rows0; uint output0_stride;
+    uint output1_word; uint rows1; uint output1_stride;
+    uint group_count;
+    uint lanes_per_row;
+    uint token_rows;
+    uint q8_stride;
+    uint scales_stride;
+    uint expert_count;
+    uint expert_ids_word;
+    uint expert_used;
+    uint activation_slot_words;
+    uint activation_slot_scales;
+    uint output_slot_stride;
+} pc;
+
+shared float partial[64];
+
+float f16_decode(uint bits) {
+    uint sign = (bits >> 15u) & 1u;
+    int exponent = int((bits >> 10u) & 31u);
+    uint mantissa = bits & 1023u;
+    float value;
+    if (exponent == 0) value = (float(mantissa) / 1024.0) * exp2(exponent - 14);
+    else if (exponent == 31) return 0.0;
+    else value = (1.0 + float(mantissa) / 1024.0) * exp2(exponent - 15);
+    return sign == 0u ? value : -value;
+}
+
+uint weight_word(uint slot, uint index) {
+    if (slot == 0u) return w0.data[index];
+    return w1.data[index];
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint lanes_per_row = pc.lanes_per_row;
+    uint row_in_group = lane / lanes_per_row;
+    uint lane_in_row = lane % lanes_per_row;
+    uint rows_per_group = 64u / lanes_per_row;
+    uint out_row = gl_WorkGroupID.x * rows_per_group + row_in_group;
+    uint token = gl_WorkGroupID.z / pc.group_count;
+    uint slot = gl_WorkGroupID.z % pc.group_count;
+    // The selected expert of this dispatch: every slot of the router runs
+    // in one dispatch, so the grid carries the slot.
+    uint expert_slot = gl_WorkGroupID.y;
+    uint rows = slot == 0u ? pc.rows0 : pc.rows1;
+    bool valid = out_row < rows;
+
+    // The expert the router picked for this slot. The IDs stay on the
+    // device: the host never learns which experts a token used.
+    uint row_bytes = pc.blocks_per_row * 34u;
+    uint expert_index = 0u;
+    if (pc.expert_count != 0u) {
+        uint expert = arena.data[pc.expert_ids_word + token * pc.expert_used + expert_slot];
+        expert_index = min(expert, pc.expert_count - 1u);
+    }
+    uint row_offset = (expert_index * rows + out_row) * row_bytes;
+
+    // The blocks of the row this lane owns: a contiguous run, so the lanes
+    // of a row read the row as one stream.
+    uint per_lane = (pc.blocks_per_row + lanes_per_row - 1u) / lanes_per_row;
+    uint first = lane_in_row * per_lane;
+    uint count = valid ? min(per_lane, pc.blocks_per_row - first) : 0u;
+
+    precise float acc = 0.0;
+    for (uint block = 0u; block < count; block++) {
+        uint weight_offset = row_offset + (first + block) * 34u;
+        uint scale_word = weight_word(slot, weight_offset >> 2u);
+        uint scale_bits = (weight_offset & 3u) == 0u ? scale_word & 65535u : scale_word >> 16u;
+        // The activation of this slot: the gate and the up projections
+        // share one activation, the down projection has one per expert.
+        uint activation = pc.q8_word + token * pc.q8_stride
+            + expert_slot * pc.activation_slot_words + (first + block) * 8u;
+        float activation_scale = uintBitsToFloat(
+            arena.data[pc.scales_word + token * pc.scales_stride
+                + expert_slot * pc.activation_slot_scales + first + block]);
+        precise float scale = f16_decode(scale_bits) * activation_scale;
+        int block_dot = 0;
+        for (uint part = 0u; part < 8u; part++) {
+            uint byte_offset = weight_offset + 2u + part * 4u;
+            uint shift = (byte_offset & 3u) * 8u;
+            uint packed = weight_word(slot, byte_offset >> 2u);
+            if (shift != 0u) {
+                uint second = weight_word(slot, (byte_offset >> 2u) + 1u);
+                packed = (packed >> shift) | (second << (32u - shift));
+            }
+            block_dot += dotPacked4x8EXT(int(packed), int(arena.data[activation + part]), 0u);
+        }
+        precise float product = float(block_dot) * scale;
+        acc = acc + product;
+    }
+
+    // The lanes of a row add their partial sums. Every lane computes the
+    // same sum, so one barrier is enough and no lane waits for another.
+    uint base = row_in_group * lanes_per_row;
+    partial[base + lane_in_row] = acc;
+    barrier();
+    if (lane_in_row == 0u && valid) {
+        precise float sum = partial[base];
+        for (uint i = 1u; i < lanes_per_row; i++) {
+            sum = sum + partial[base + i];
+        }
+        uint output_word = slot == 0u ? pc.output0_word : pc.output1_word;
+        uint output_stride = slot == 0u ? pc.output0_stride : pc.output1_stride;
+        arena.data[output_word + token * output_stride
+            + expert_slot * pc.output_slot_stride + out_row] = floatBitsToUint(sum);
+    }
+}

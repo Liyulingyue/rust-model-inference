@@ -14,6 +14,7 @@ shader_names=(
     quantize_q8_0
     quantize_q8_k
     q8_matmul_grouped
+    q8_expert_gemv
     q2_k_matmul
     q3_k_matmul
     trellis
@@ -66,6 +67,7 @@ shader_names=(
     qwen35_moe_reduce
     qwen4_hc_elementwise
     qwen4_hc_split_k
+    qwen4_moe_route
     silu_mul
     add
     moe_reduce
