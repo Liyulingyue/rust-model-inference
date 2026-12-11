@@ -189,11 +189,17 @@ soft token 的 1.6e-3 放大了约 7 倍到最终 embedding 的 1.07e-2 ⇒ **�
 
 以下是**历史既有**，不是本次新增。它们的存在理由各不相同，收口方向也不同。
 
-**清单于 2026-12-08 与代码逐个对账**（`grep -rnE "fn [a-z0-9_]*_ggml" --include=*.rs src/`）。
-此前这张表只登记了 10 个函数名，生产代码里实际有 **38 个** `_ggml` 函数分布在 12 个位置；
+**清单于 2026-12-08 与代码逐个对账，2026-12-11 复核数字**
+（`grep -rnE "fn [a-z0-9_]*_ggml" --include=*.rs src/`）。
+此前这张表只登记了 10 个函数名，生产代码里实际有 **55 个** `_ggml` 函数分布在 18 个文件；
 漏掉的包括 GELU 一族、F16 dot 一族、Q8_K 的**有符号**量化器（CPU + 设备各一份）、
 falcon_h1 的本地副本、gemma4 的 RoPE、Z-Image 的 linear 等。**表里没有的 `_ggml` 函数
 一律视为未登记**；新增 `_ggml` 函数时按本文档的规矩同步补这张表。
+
+复核口径：**排除 `#[cfg(test)]` 块与 `tests.rs` / `matmul_tests.rs` / `*_tests.rs`**，
+只数生产代码里的定义；`fn <name>_ggml…` 一律计入（包括 `pub(crate) fn`、
+`unsafe fn` 这类前缀），格式辅助名（`from_ggml` / `from_ggml_type` /
+`quantized_tensor_ggml_type_discriminator`）因为不以 `_ggml` 结尾，不计入。
 
 对账命令（改了 `_ggml` 函数后重跑；输出里**不在表中的名字**应当只剩测试函数与
 `from_ggml` / `from_ggml_type` / `quantized_tensor_ggml_type_discriminator` 这类

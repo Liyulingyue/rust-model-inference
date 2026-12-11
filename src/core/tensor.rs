@@ -873,6 +873,153 @@ const DECODABLE_TO_F32: &[GGMLType] = &[
     GGMLType::Q6K,
 ];
 
+/// The storage formats a shared f32 tensor loader accepts.
+///
+/// The model trunks do not agree on which formats a norm gain may ship
+/// in: the GGUF norm gains are F32 or BF16, BitNet ships them as F16,
+/// and the llama-family trunks also accept the block-quantized layouts
+/// (through [`load_f32_tensor`]). The accepted set is therefore part of
+/// each caller's policy, not of the loader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct F32Storage {
+    /// F32 storage.
+    pub f32: bool,
+    /// BF16 storage.
+    pub bf16: bool,
+    /// F16 storage.
+    pub f16: bool,
+    /// How the accepted set is spelled in the error message.
+    pub description: &'static str,
+}
+
+impl F32Storage {
+    /// F32 and BF16 — the formats the GGUF norm gains ship in.
+    pub const F32_BF16: Self = Self {
+        f32: true,
+        bf16: true,
+        f16: false,
+        description: "F32/BF16",
+    };
+    /// F32 and BF16, spelled with the note that F16 belongs to the
+    /// BitNet-only paths. The accepted set is the same as
+    /// [`F32Storage::F32_BF16`]; only the message differs.
+    pub const F32_BF16_BITNET: Self = Self {
+        f32: true,
+        bf16: true,
+        f16: false,
+        description:
+            "F32/BF16 (F16 is reserved for BitNet-only paths under crate::models::bitnet::*)",
+    };
+    /// F32, BF16 and F16 — BitNet ships every RMSNorm gain as F16.
+    pub const F32_BF16_F16: Self = Self {
+        f32: true,
+        bf16: true,
+        f16: true,
+        description: "F32/F16/BF16",
+    };
+    /// F32 and F16 — the gemma-embedding pooling norms.
+    pub const F32_F16: Self = Self {
+        f32: true,
+        bf16: false,
+        f16: true,
+        description: "F32/F16",
+    };
+}
+
+/// Why a shared f32 tensor load failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum F32LoadError {
+    /// The GGUF has no tensor with this name.
+    MissingTensor,
+    /// The tensor has metadata but no payload.
+    MissingData,
+    /// The tensor's storage format is outside the accepted set.
+    UnsupportedType(GGMLType),
+}
+
+/// Decode the leading `expected_len` elements of a tensor payload.
+///
+/// Elements the payload does not cover stay 0.0: the hand-rolled loaders
+/// this replaces zipped the payload against the output buffer, so a short
+/// payload produced zeros rather than an error. `None` means the storage
+/// format is outside `storage`.
+pub fn decode_f32_elements(
+    ggml_type: GGMLType,
+    bytes: &[u8],
+    expected_len: usize,
+    storage: F32Storage,
+) -> Option<Vec<f32>> {
+    let width = match ggml_type {
+        GGMLType::F32 if storage.f32 => 4,
+        GGMLType::BF16 if storage.bf16 => 2,
+        GGMLType::F16 if storage.f16 => 2,
+        _ => return None,
+    };
+    let mut output = vec![0.0f32; expected_len];
+    for (value, chunk) in output.iter_mut().zip(bytes.chunks_exact(width)) {
+        *value = match ggml_type {
+            GGMLType::F32 => f32::from_le_bytes(chunk.try_into().unwrap()),
+            GGMLType::BF16 => bf16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]])),
+            _ => crate::ops::float::f16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]])),
+        };
+    }
+    Some(output)
+}
+
+/// Load a tensor and decode it into `expected_len` f32 values.
+///
+/// The shape is not checked: the accepted formats are plain element
+/// streams, and each trunk has always read them row by row.
+pub fn load_f32_tensor_as<S: TensorSource + ?Sized>(
+    source: &S,
+    name: &str,
+    expected_len: usize,
+    storage: F32Storage,
+) -> Result<Vec<f32>, F32LoadError> {
+    let info = source
+        .tensor_info(name)
+        .ok_or(F32LoadError::MissingTensor)?;
+    let bytes = source.tensor_slice(name).ok_or(F32LoadError::MissingData)?;
+    decode_f32_elements(info.ggml_type, bytes, expected_len, storage)
+        .ok_or(F32LoadError::UnsupportedType(info.ggml_type))
+}
+
+/// [`load_f32_tensor_as`] with the panic wording the model trunks print.
+///
+/// `label` names the calling helper (e.g. `"qwen3::get_f32_tensor"`), so
+/// the panic still points at the code that asked for the tensor.
+pub fn load_f32_tensor_as_or_panic<S: TensorSource + ?Sized>(
+    source: &S,
+    name: &str,
+    expected_len: usize,
+    storage: F32Storage,
+    label: &str,
+) -> Vec<f32> {
+    match load_f32_tensor_as(source, name, expected_len, storage) {
+        Ok(values) => values,
+        Err(F32LoadError::MissingTensor) => panic!("tensor {name} not found"),
+        Err(F32LoadError::MissingData) => panic!("slice {name} not found"),
+        Err(F32LoadError::UnsupportedType(other)) => panic!(
+            "{label} {name}: unsupported ggml_type {other:?}; expected {}",
+            storage.description
+        ),
+    }
+}
+
+/// [`load_f32_tensor`] with the panic wording the llama-family trunks
+/// print.
+///
+/// Unlike [`load_f32_tensor_as`] this checks the shape: the norm gains
+/// have to be a 1-D row of `expected_len` elements, and every format
+/// [`DECODABLE_TO_F32`] covers is accepted.
+pub fn load_f32_tensor_or_panic<S: TensorSource + ?Sized>(
+    source: &S,
+    name: &str,
+    expected_len: usize,
+) -> Vec<f32> {
+    load_f32_tensor(source, name, &[expected_len as u64]).unwrap_or_else(|e| panic!("{e}"))
+}
+
 /// Bit-level BF16 → F32 conversion (zero-extend the 16 high bits).
 #[inline]
 pub fn bf16_to_f32(bits: u16) -> f32 {
@@ -1256,5 +1403,70 @@ mod tests {
         let error =
             require_tensor_type(&source, "weight", &[64, 2], &[GGMLType::Q8_0]).unwrap_err();
         assert!(error.contains("Invalid tensor data length"), "{error}");
+    }
+
+    /// The shared f32 decoder is the one place that turns a norm gain's
+    /// payload into floats, so the three accepted formats have to decode
+    /// to the same values the per-trunk copies produced.
+    #[test]
+    fn decode_f32_elements_covers_the_accepted_formats() {
+        let f32_bytes = 1.5f32.to_le_bytes();
+        let bf16_bytes = crate::ops::f32_to_bf16(1.5).to_le_bytes();
+        let f16_bytes = crate::ops::f32_to_f16(1.5).to_le_bytes();
+
+        let decoded = decode_f32_elements(GGMLType::F32, &f32_bytes, 1, F32Storage::F32_BF16_F16)
+            .expect("F32 is accepted");
+        assert_eq!(decoded, vec![1.5]);
+        let decoded = decode_f32_elements(GGMLType::BF16, &bf16_bytes, 1, F32Storage::F32_BF16_F16)
+            .expect("BF16 is accepted");
+        assert_eq!(decoded, vec![1.5]);
+        let decoded = decode_f32_elements(GGMLType::F16, &f16_bytes, 1, F32Storage::F32_BF16_F16)
+            .expect("F16 is accepted");
+        assert_eq!(decoded, vec![1.5]);
+    }
+
+    /// The accepted set is the caller's policy: the qwen3 trunk refuses
+    /// F16 (it belongs to the BitNet paths), the gemma3 trunk does not.
+    #[test]
+    fn decode_f32_elements_honours_the_accepted_set() {
+        let f16_bytes = crate::ops::f32_to_f16(1.5).to_le_bytes();
+        assert!(
+            decode_f32_elements(GGMLType::F16, &f16_bytes, 1, F32Storage::F32_BF16).is_none(),
+            "F16 must be refused by the F32/BF16 set"
+        );
+        assert!(
+            decode_f32_elements(GGMLType::F16, &f16_bytes, 1, F32Storage::F32_F16).is_some(),
+            "F16 must be accepted by the F32/F16 set"
+        );
+        let bf16_bytes = crate::ops::f32_to_bf16(1.5).to_le_bytes();
+        assert!(
+            decode_f32_elements(GGMLType::BF16, &bf16_bytes, 1, F32Storage::F32_F16).is_none(),
+            "BF16 must be refused by the F32/F16 set"
+        );
+    }
+
+    /// A payload that does not cover every element leaves the tail at
+    /// zero — the behaviour the hand-rolled loaders had.
+    #[test]
+    fn decode_f32_elements_zero_fills_a_short_payload() {
+        let f32_bytes = 1.5f32.to_le_bytes();
+        let decoded =
+            decode_f32_elements(GGMLType::F32, &f32_bytes, 3, F32Storage::F32_BF16).unwrap();
+        assert_eq!(decoded, vec![1.5, 0.0, 0.0]);
+    }
+
+    /// The three failure modes the model trunks report: no tensor, no
+    /// payload, and a format outside the accepted set.
+    #[test]
+    fn load_f32_tensor_as_reports_the_failure() {
+        let source = matrix(GGMLType::Q4K, &[32], vec![0u8; 64]);
+        assert_eq!(
+            load_f32_tensor_as(&source, "weight", 32, F32Storage::F32_BF16),
+            Err(F32LoadError::UnsupportedType(GGMLType::Q4K))
+        );
+        assert_eq!(
+            load_f32_tensor_as(&source, "missing", 32, F32Storage::F32_BF16),
+            Err(F32LoadError::MissingTensor)
+        );
     }
 }

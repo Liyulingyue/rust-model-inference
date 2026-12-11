@@ -1025,6 +1025,63 @@ ops/ 层那支是单累加器 + f32 尾巴，**hy_simulmt 在用后者**。⇒ �
   **是同一个数**（1.04M 样本 0 差异），所以"组语义"（整组一起决定走哪条路）**不改变
   任何一个 bit** —— 仓库的标量版按元素决定，与上游的按组决定结果一致。
 
+### 4.13 「重构不改数值」的验证配方：同一份临时测试在改动前后各跑一次
+
+三条并行的重构（BGE decoder embedding 的 hidden-state 契约、Visualized BGE 的
+embedding 构造、9 份 `get_f32_tensor` 收敛）都要求**逐位不变**。验证配方是可复用的：
+
+1. 写一份**只依赖公开 API** 的临时集成测试（`tests/tmp_*.rs`，不入库），把结果的
+   **每个 f32 的 bit 位**打成一行十六进制打印出来；
+2. 在**改动后**的代码上跑一次，存盘；
+3. `git stash push -- src/`（**只 stash 改动目录**，未跟踪的临时测试文件会留下），
+   在**改动前**的代码上再跑一次，存盘；
+4. `diff` 两次的输出。**逐位相同**才算通过。
+
+为什么值得这么较真：
+
+- **「看起来等价」不是证据**。例如 dense 路径用的是 `ops::rms_norm`、单 token 路径
+  用的是 `ops::rms_norm_grouped`；两者在 `groups == 1` 时是同一段代码（后者逐组调用
+  前者），所以「改成 session 内部的 norm」在数值上应当等价——但这是**推出来的**，必须
+  用真实权重实测。
+- **要覆盖多条 forward 路径**。同一个模型走 dense recipe（llama arch）还是单 token
+  路径（qwen2 / gemma2 arch）取决于 arch 与一堆配置条件，只测一条路径等于没测。
+  本次覆盖了 llama arch（`Llama-3.2-1B-Instruct-Q8_0`）与 qwen2 arch
+  （`dots-tts-base-Q8_0`）两条。
+- **「省掉了计算」的重构尤其要逐位比对**：省掉 LM head 投影后，输出 norm 的**计算
+  位置**变了（从 embedding 侧手算变成 session 内部算），如果两边用了不同的 norm
+  函数或不同的 eps，结果会差。
+
+**顺带的教训**：验证脚本本身也会掉进被验证对象的坑（见 §4.12）。这次的临时测试
+刻意只调用**改动前后都存在的公开 API**（`decoder_embedding::compute_embedding`、
+`bert_family::compute_embedding`、`qwen3::embedding::compute_embedding`），不改一行
+就能在两个版本上跑同一份脚本——这是「同一份程序」的最低要求。
+
+### 4.14 重复实现的差异多半是**策略**，合并时要把策略显式化
+
+9 份 `get_f32_tensor` 看起来是「同一件事写了 9 遍」，实际差异有四类：
+
+| 维度 | 差异 | 合并后的落点 |
+|---|---|---|
+| 接受的格式 | F32/BF16（qwen3）、F32/BF16/F16（gemma3 与两个 BitNet arch）、F32/F16（gemma_embedding）、F32/BF16/Q8_0/Q4K/Q6K（llama 系） | `F32Storage`（**数据**，不是代码分支） |
+| 形状校验 | llama 系要求 `dims == [len]`；其余只看元素流 | 两条入口：`load_f32_tensor_or_panic`（查形状）/ `load_f32_tensor_as`（不查） |
+| 长度严格性 | gemma_embedding 要求 payload 覆盖每个元素；其余是 `zip` 语义（短了就补 0） | 严格的那一处自己查长度，再交给共享解码器 |
+| 错误文案 | 每个 trunk 一套自己的措辞 | 共享层报**类型化**的错误（`F32LoadError`），各站点自己拼文案 |
+
+**教训**：
+
+- **「统一成一个函数」是最容易做错的做法**。直接写一个「什么格式都收」的函数，会
+  悄悄放宽 qwen3 的 F16 限制（那条限制是有意的：F16 归 BitNet 路径），也会悄悄
+  放宽 gemma_embedding 的长度校验（短表会变成一排 0 而不是报错）。**差异要留在
+  数据里，不要留在被删掉的分支里。**
+- **错误文案也是契约**。仓库里已有测试断言过 panic/错误文本（`should_panic`、
+  `error.contains(...)`），重构时把「缺 tensor」「缺 payload」「格式不支持」三段
+  文案原样搬过去，并在共享层留一个 `label` 参数让每个站点继续用自己的措辞。
+- **同一个布尔参数不要表达两件事**。`project_logits: bool` 同时表达了「要不要
+  LM head 分布」和「要不要 `output_norm` 之后的 hidden state」，结果 embedding 路径
+  只能靠**穿透读 `scratch`** + **重算一遍 norm** 来绕开它。改成
+  `ForwardTail { Logits, Hidden, None }` 之后，两种需求各自有了名字，穿越模块边界
+  的读和重复计算一起消失。
+
 ---
 
 ## 5. 相关文档
