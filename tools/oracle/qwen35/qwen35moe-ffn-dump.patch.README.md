@@ -55,7 +55,7 @@ branch used first-exact-match token mapping over a prompt with repeated tokens
 and collapsed every token onto one index, so it proved nothing.
 
 The Rust side emits all ten under the same names via
-`src/models/qwen35/trunk/trace.rs`.
+`src/models/hybrid/trunk/trace.rs`.
 
 ## Apply
 

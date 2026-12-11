@@ -1325,95 +1325,15 @@ pub(crate) fn parity_log(tag: &str, values: &[f32]) {
 }
 
 // ---- ggml-exact scalar helpers (bit-identical ports of the AVX2 paths
-// ggml-cpu uses for rms_norm / soft_max / silu on x86_64) ----
-
-/// Scalar port of `ggml_v_expf` (AVX2, vec.h). Each SIMD lane computes
-/// this exact sequence, so a per-lane scalar version is bit-identical.
-#[inline]
-fn v_expf_scalar(x: f32) -> f32 {
-    const LOG2E: f32 = f32::from_bits(0x3FB8_AA3B); // 0x1.715476p+0
-    const C4: f32 = f32::from_bits(0x3F7F_FFF6); // 0x1.ffffecp-1
-    const C5: f32 = f32::from_bits(0x3EFF_FEDB); // 0x1.fffdb6p-2
-    const C6: f32 = f32::from_bits(0x3E2A_AF33); // 0x1.555e66p-3
-    const C7: f32 = f32::from_bits(0x3D2B_9F17); // 0x1.573e2ep-5
-    const C8: f32 = f32::from_bits(0x3C07_2010); // 0x1.0e4020p-7
-    let r = f32::from_bits(0x4B40_0000); // 0x1.8p23
-    let z = x.mul_add(LOG2E, r);
-    let n = z - r;
-    // b = x - n*c2 - n*c1 (two fnmadd)
-    let b = n.mul_add(f32::from_bits(0xBF31_7200), x); // -0x1.62e4p-1
-    let b = n.mul_add(f32::from_bits(0xB5BF_BE8E), b); // -0x1.7f7d1cp-20
-    let e: u32 = z.to_bits() << 23;
-    let k = f32::from_bits(e.wrapping_add(1.0f32.to_bits()));
-    let n_abs = f32::from_bits(n.to_bits() & 0x7fff_ffff);
-    let big = n_abs > 126.0;
-    let u = b * b;
-    let inner = C6.mul_add(b, C5);
-    let outer = C8.mul_add(b, C7);
-    let j = outer.mul_add(u, inner).mul_add(u, C4 * b);
-    if !big {
-        return j.mul_add(k, k);
-    }
-    let g: u32 = if n <= 0.0 { 0x8200_0000 } else { 0 };
-    let s1 = f32::from_bits(g.wrapping_add(0x7f00_0000));
-    let s2 = f32::from_bits(e.wrapping_sub(g));
-    let huge = n_abs > 192.0;
-    if huge {
-        s1 * s1
-    } else {
-        s2.mul_add(j, s2) * s1
-    }
-}
-
-/// `ggml_vec_silu_f32` semantics: AVX2 path uses `v_silu` for n >= 8,
-/// scalar tail (libm expf) otherwise.
-#[inline]
-pub(crate) fn silu_ggml(x: f32) -> f32 {
-    x / (1.0f32 + v_expf_scalar(-x))
-}
-
-/// `ggml_compute_forward_soft_max_f32` + `ggml_vec_soft_max_f32`:
-/// scale-then-max-then-exp with the AVX2 `v_expf` for full 8-lane
-/// groups (lane-summed in ggml's movehl/movehdup order into an f64
-/// accumulator) and the libm scalar tail for the remainder.
-pub(crate) fn softmax_ggml_inplace(x: &mut [f32], scale: f32) {
-    if x.is_empty() {
-        return;
-    }
-    for v in x.iter_mut() {
-        *v *= scale;
-    }
-    let max = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let n = x.len();
-    let n8 = n / 8 * 8;
-    let mut sum = 0.0f64;
-    let mut i = 0;
-    while i < n8 {
-        let mut lane = [0.0f32; 8];
-        for j in 0..8 {
-            lane[j] = v_expf_scalar(x[i + j] - max);
-        }
-        // ggml lane order: (v4+v0), + (v6+v2), + (v5+v1)
-        let a = lane[4] + lane[0];
-        let a = a + (lane[6] + lane[2]);
-        let a = a + (lane[5] + lane[1]);
-        sum += f64::from(a);
-        for j in 0..8 {
-            x[i + j] = lane[j];
-        }
-        i += 8;
-    }
-    while i < n {
-        let val = (x[i] - max).exp();
-        sum += f64::from(val);
-        x[i] = val;
-        i += 1;
-    }
-    let inv = (1.0 / sum) as f32;
-    for v in x.iter_mut() {
-        *v *= inv;
-    }
-}
+// ggml-cpu uses for rms_norm on x86_64) ----
+//
+// The SiLU and soft-max ports that used to sit here (`v_expf_scalar`,
+// `silu_ggml`, `softmax_ggml_inplace`) were never called: the model's
+// activation and attention go through `crate::ops::activation::silu_mul_inplace`
+// and the shared softmax. They are gone rather than kept as a second copy.
+// `v_expf_scalar` was, for what it is worth, bit-identical to
+// `crate::ops::activation::exp_ggml_scalar` -- same constants, same
+// mul_add order -- so nothing was lost by dropping it.
 
 /// `ggml_compute_forward_rms_norm_f32`: sequential scalar f64 sum of
 /// squares, f32 mean/scale, per-element `(x * scale) * weight`.

@@ -99,7 +99,7 @@ pub fn validate_mmproj_capabilities(
     }
     if !matches!(
         llm_arch,
-        "qwen3vl" | "qwen3vlmoe" | "qwen2vl" | "qwen35" | "qwen35moe"
+        "qwen3vl" | "qwen3vlmoe" | "qwen2vl" | "qwen35" | "qwen35moe" | "qwen4exp"
     ) {
         return Err(format!("Unsupported multimodal architecture: {llm_arch}"));
     }

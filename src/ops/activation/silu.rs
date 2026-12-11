@@ -19,25 +19,39 @@ pub fn silu(x: f32) -> f32 {
 /// difference instead of a 1e-7 one. Matching ggml's polynomial is
 /// therefore what makes the branch bit-exact.
 ///
-/// The polynomial below is transcribed from ggml's **ARM** implementation
-/// (`ggml_v_expf` in `ggml/src/ggml-cpu/vec.h`). ggml's x86 build uses a
-/// different polynomial for the same function, so this is the aarch64
-/// behaviour; on x86 the repository keeps using libm's `expf`.
+/// The polynomial below is transcribed from ggml's `ggml_v_expf`
+/// (`ggml/src/ggml-cpu/vec.h`). **Every** upstream variant -- ARM NEON,
+/// x86 AVX2+FMA, x86 SSE2, x86 AVX512 -- uses the *same* coefficients; what
+/// differs between them is (a) whether the multiply-add is fused and
+/// (b) the group width over which the overflow decision is taken.
+///
+/// This scalar version is fused (`mul_add`), so it matches upstream's
+/// **ARM NEON** and **x86 AVX2+FMA** paths bit for bit -- group semantics
+/// included (see `exp_ggml_scalar` below for why the group decision does
+/// not change a bit). Measured over 3.19M lane samples (random bits), a
+/// boundary sweep over `|x| = 86..130`, groups where every lane overflows,
+/// and groups where exactly one lane overflows: every sample agrees.
+///
+/// The x86 **SSE2-without-FMA** path differs, because upstream's
+/// `MADD128` there is an unfused `a*b + c`: 712 of the 3.19M random-bit
+/// samples, and 0.46% of the silu *values* over an N(0,3) activation
+/// distribution. The scalar-oracle build (whole thing down to libm's
+/// `expf`) differs far more: 26.6% of the values, 3.3e-7 relative.
+///
+/// So "bit-exact with ggml's SiLU" is an **aarch64** statement for this
+/// repository -- see the "口径" section in
+/// `docs/develop/GGML_PARITY_BOUNDARY.md`.
+///
+/// Earlier revisions of this comment said the x86 build "uses a different
+/// polynomial". That was wrong: the coefficients are identical, and the
+/// x86 AVX2 path differs from ARM NEON only in the order the polynomial
+/// terms are combined -- which, with a fused multiply-add, turns out not
+/// to change a single bit.
 #[inline]
 pub fn silu_ggml(x: f32) -> f32 {
     x / (1.0f32 + exp_ggml_scalar(-x))
 }
 
-/// ggml's `ggml_v_expf`, transcribed lane-wise from the ARM NEON
-/// implementation.
-///
-/// The fast path (`k * j + k`) and the overflow path (`k * k + j`) are
-/// *not* algebraically identical, and ggml picks between them per group
-/// of four lanes: if any lane of the group overflows, the whole group
-/// takes the overflow path. This scalar version therefore only matches
-/// ggml for inputs that stay inside the fast path's range
-/// (`|x| < 87.3`, i.e. `|n| <= 126`). The NEON version below reproduces
-/// the group behaviour exactly and is what the batched entry point uses.
 /// ggml's polynomial `exp` constants.
 ///
 /// Rust has no hexadecimal float literals, so each constant is written as
@@ -69,18 +83,39 @@ mod ggml_exp_consts {
 #[inline]
 fn exp_ggml_scalar(x: f32) -> f32 {
     use ggml_exp_consts::*;
-    // This is ggml's `ggml_v_expf` (the ACLE/NEON form) transcribed to
-    // scalars. The ACLE `fma(a, b, c)` is `a + b * c`, while Rust's
-    // `a.mul_add(b, c)` is `a * b + c`: every fma below is written as
-    // `b.mul_add(c, a)` for `fma(a, b, c)`. Getting that backwards is easy
-    // -- the first version of this function had `z = R * x + LOG2E` instead
-    // of `x * log2(e) + R`, and the four polynomial terms were reversed the
+    // This is ggml's `ggml_v_expf` transcribed to scalars. The ACLE
+    // `fma(a, b, c)` is `a + b * c`, while Rust's `a.mul_add(b, c)` is
+    // `a * b + c`: every fma below is written as `b.mul_add(c, a)` for
+    // `fma(a, b, c)`. Getting that backwards is easy -- the first version
+    // of this function had `z = R * x + LOG2E` instead of
+    // `x * log2(e) + R`, and the four polynomial terms were reversed the
     // same way, so the CPU applied no SiLU at all where the exponent
     // overflowed and a slightly wrong one everywhere else.
     //
     // The shader's `exp_ggml.glsl` is the same sequence; the two must agree
     // bit for bit, which `vulkan::nemotron_h::tests::ssm_*_matches_cpu_bits`
     // checks on a device.
+    //
+    // **Group semantics.** Upstream decides between the fast path and the
+    // overflow path *per group* -- four lanes on ARM NEON, eight on x86
+    // AVX2 -- and if any lane in the group overflows, the whole group
+    // takes the overflow path. This function decides per element.
+    //
+    // That difference turns out **not to change a single bit**. Two
+    // reasons, both measured:
+    //
+    //   * inside the overflow path the per-lane `c` mask still selects, so
+    //     a lane that does not overflow takes `k + k*j` either way;
+    //   * the fast path's `k + j*k` and the overflow path's `k + k*j` are
+    //     the *same number* -- they differ only in the order the two
+    //     multiply-adds are written (verified over 1.04M samples).
+    //
+    // Measured over 3.19M random lane samples, a `|x| = 86..130` boundary
+    // sweep, groups where every lane overflows, and groups where exactly
+    // one lane overflows: this function agrees with upstream's ARM NEON
+    // and x86 AVX2+FMA paths on every sample. The x86 SSE2-without-FMA
+    // path differs on 712 of the random samples, because upstream's
+    // `MADD128` there is an unfused `a*b + c`.
     let z = x.mul_add(LOG2E, R);
     let n = z - R;
     let b = (-n).mul_add(C2, (-n).mul_add(C1, x));
@@ -109,6 +144,19 @@ fn exp_ggml_scalar(x: f32) -> f32 {
 }
 
 /// ggml's SiLU applied in place, matching ggml's vectorized path.
+///
+/// One difference from upstream's `ggml_vec_silu_f32` is deliberate and
+/// worth knowing about: upstream handles the **aligned prefix** with the
+/// SIMD kernel and the **tail** with `ggml_silu_f32`, i.e. libm's `expf`
+/// (`references/llama.cpp/ggml/src/ggml-cpu/vec.cpp`). This applies the
+/// polynomial to every element. The two differ by up to one ULP, and for
+/// a length that is a multiple of the vector width there is no tail and
+/// no difference at all.
+///
+/// The x86 path here is per-element scalar (there is no AVX2 kernel);
+/// it is bit-identical to upstream's AVX2+FMA lane values, but it is
+/// *not* upstream's x86 tail behaviour. See the "缺口" section in
+/// `docs/develop/GGML_PARITY_BOUNDARY.md`.
 #[inline(always)]
 pub fn silu_ggml_inplace(values: &mut [f32]) {
     #[cfg(target_arch = "aarch64")]
@@ -121,6 +169,15 @@ pub fn silu_ggml_inplace(values: &mut [f32]) {
     }
 }
 
+/// ggml's ARM SiLU applied in place.
+///
+/// The aligned prefix uses the NEON kernel; the tail falls back to the
+/// scalar `silu_ggml`, i.e. the polynomial. Upstream's tail uses libm's
+/// `expf` instead (`ggml_vec_silu_f32` ends with
+/// `y[i] = ggml_silu_f32(x[i])`), so the two differ by up to one ULP on
+/// the tail elements only. That difference predates this note and is
+/// left alone deliberately: changing it would move the numbers the
+/// Nemotron SSM branch is currently validated on.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 unsafe fn silu_ggml_inplace_neon(values: &mut [f32]) {

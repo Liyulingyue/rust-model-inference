@@ -1,5 +1,11 @@
+#[cfg(test)]
+mod bandwidth;
 mod cached_attention;
 mod external_kv;
+pub(crate) mod qwen4_attn;
+pub(crate) mod qwen4_gdn;
+pub(crate) mod qwen4_hc;
+pub(crate) mod qwen4_moe;
 mod trellis;
 pub(crate) use cached_attention::CachedAttention;
 pub(crate) use external_kv::ExternalKv;
@@ -939,6 +945,13 @@ pub(crate) enum GpuMatmulMode {
     RoundedBf16,
     /// Keep F32 activations and decode GGUF weights inside the matmul.
     WeightOnly,
+    /// The activation is already in the Q8_0 layout, so the matmul reads it
+    /// as it is.
+    ///
+    /// The caller quantized it, which lets two projections over the same
+    /// activation share one quantization. The numbers are the ones the
+    /// quantization would have produced, so this changes no result.
+    PreQuantized,
     /// Keep the CPU dot reduction instead of using transposed float tiling.
     Dot,
     /// F16 storage with F32 activations and accumulation, without input rounding.
@@ -1014,7 +1027,8 @@ impl GpuMatmulSpec {
                 GpuMatmulMode::RoundedInputF32 | GpuMatmulMode::Dot | GpuMatmulMode::F32Activation,
             )
             | (GpuWeightFormat::BF16, GpuMatmulMode::Dot | GpuMatmulMode::RoundedBf16)
-            | (GpuWeightFormat::F32, GpuMatmulMode::Dot) => Ok(()),
+            | (GpuWeightFormat::F32, GpuMatmulMode::Dot)
+            | (GpuWeightFormat::Q8_0, GpuMatmulMode::PreQuantized) => Ok(()),
             _ => Err(VulkanError::UnsupportedShape(
                 "unsupported weight storage/numerical mode combination".into(),
             )),
@@ -2196,7 +2210,15 @@ impl BatchedLinearRuntime {
     ) -> Result<Self, VulkanError> {
         let layout =
             BatchedLinearLayout::with_output_slots(max_rows, max_n_in, max_n_out, output_slots)?;
-        matmul_dispatch(max_n_out, max_rows, 1, &context.limits)?;
+        Self::with_layout(context, layout, descriptor_capacity)
+    }
+
+    fn with_layout(
+        context: &'static VulkanContext,
+        layout: BatchedLinearLayout,
+        descriptor_capacity: usize,
+    ) -> Result<Self, VulkanError> {
+        matmul_dispatch(layout.max_n_out, layout.max_rows, 1, &context.limits)?;
         let ops = Qwen3Ops::new_with_size(context, layout.size, descriptor_capacity)?;
         Ok(Self {
             ops: std::mem::ManuallyDrop::new(ops),
@@ -3272,12 +3294,28 @@ pub(crate) struct PivoRuntime {
     bias: ArenaRegion,
     weight_used: usize,
     bias_used: usize,
+    /// How many dispatches the encoder has recorded.
+    ///
+    /// The device path pays a fixed cost per dispatch, so the count is what
+    /// decides whether a projection is worth a kernel of its own or whether it
+    /// should ride along with another one.
+    dispatches: std::cell::Cell<u32>,
 }
 
 impl PivoRuntime {
     /// The device context the runtime records into.
     pub(crate) fn context(&self) -> &'static VulkanContext {
         self.ops.context
+    }
+
+    /// How many dispatches the encoder recorded since the runtime was built.
+    pub(crate) fn dispatch_count(&self) -> u32 {
+        self.dispatches.get()
+    }
+
+    /// Count one recorded dispatch.
+    fn count_dispatch(&self) {
+        self.dispatches.set(self.dispatches.get().saturating_add(1));
     }
 
     pub(crate) fn new(
@@ -3325,6 +3363,7 @@ impl PivoRuntime {
             bias: regions[13],
             weight_used: 0,
             bias_used: 0,
+            dispatches: std::cell::Cell::new(0),
         })
     }
 
@@ -3432,6 +3471,7 @@ impl PivoRuntime {
         ];
         let dispatch = [n_out.div_ceil(64) as u32, 1, rows as u32];
         self.check_grid(dispatch, "pivo_linear")?;
+        self.count_dispatch();
         self.ops.record_linear_dispatch(
             &commands,
             PIVO_LINEAR,
@@ -3469,6 +3509,7 @@ impl PivoRuntime {
         ];
         let dispatch = super::dispatch_grid(rows, &self.ops.context.limits)?;
         self.check_grid([dispatch.0, dispatch.1, 1], "pivo_rms_norm")?;
+        self.count_dispatch();
         self.ops.record_linear_dispatch(
             &commands,
             PIVO_RMS_NORM,
@@ -3504,6 +3545,7 @@ impl PivoRuntime {
         let total = rows * units * 12;
         let dispatch = [total.div_ceil(64) as u32, 1, 1];
         self.check_grid(dispatch, "pivo_rope")?;
+        self.count_dispatch();
         self.ops.record_linear_dispatch(
             &commands,
             PIVO_ROPE,
@@ -3561,6 +3603,7 @@ impl PivoRuntime {
         ];
         let dispatch = [q_heads as u32, rows as u32, 1];
         self.check_grid(dispatch, "pivo_attention")?;
+        self.count_dispatch();
         self.ops.record_linear_dispatch(
             &commands,
             PIVO_ATTENTION,
@@ -3612,6 +3655,7 @@ impl PivoRuntime {
         ];
         let dispatch = [out_channels.div_ceil(64) as u32, out_frames as u32, 1];
         self.check_grid(dispatch, "pivo_conv1d")?;
+        self.count_dispatch();
         self.ops.record_linear_dispatch(
             &commands,
             PIVO_CONV1D,
@@ -3640,6 +3684,7 @@ impl PivoRuntime {
         ];
         let dispatch = [count.div_ceil(64) as u32, 1, 1];
         self.check_grid(dispatch, "pivo_swiglu")?;
+        self.count_dispatch();
         self.ops.record_linear_dispatch(
             &commands,
             PIVO_SWIGLU,
@@ -3664,6 +3709,7 @@ impl PivoRuntime {
         ];
         let dispatch = [count.div_ceil(64) as u32, 1, 1];
         self.check_grid(dispatch, "pivo_silu")?;
+        self.count_dispatch();
         self.ops.record_linear_dispatch(
             &commands,
             PIVO_SILU,
@@ -3682,6 +3728,7 @@ impl PivoRuntime {
         addition: ArenaRegion,
         count: usize,
     ) -> Result<(), VulkanError> {
+        self.count_dispatch();
         self.ops.record_add(&commands, target, addition, count)?;
         Ok(())
     }
@@ -5780,6 +5827,11 @@ impl<'a> Qwen3Ops<'a> {
         let weight_only = bindings.weight_mode == GpuMatmulMode::WeightOnly;
         let (activation, scales, quantize) = match format {
             _ if weight_only => (input, q8_scales, None),
+            GpuWeightFormat::Q8_0 if bindings.weight_mode == GpuMatmulMode::PreQuantized => {
+                // The caller quantized the activation already: read the Q8_0
+                // region and skip the quantization dispatch.
+                (q8, q8_scales, None)
+            }
             GpuWeightFormat::F16
             | GpuWeightFormat::BF16
             | GpuWeightFormat::F32
@@ -8347,6 +8399,7 @@ impl<'a> Qwen3Ops<'a> {
             eps,
             rows,
             false,
+            false,
         )
     }
 
@@ -8371,6 +8424,7 @@ impl<'a> Qwen3Ops<'a> {
         eps: f32,
         rows: usize,
         repeat_interleave: bool,
+        gate_sigmoid: bool,
     ) -> Result<(), VulkanError> {
         if rows == 0
             || layer >= layer_count
@@ -8460,6 +8514,7 @@ impl<'a> Qwen3Ops<'a> {
             },
             silu_exp_mode(true),
             u32::from(repeat_interleave),
+            u32::from(gate_sigmoid),
         ];
         let (x, y) = super::dispatch_grid(v_heads, &self.context.limits)?;
         unsafe {
@@ -13744,6 +13799,9 @@ mod tests {
             .map(|i| -0.3 + i as f32 * 0.05)
             .collect();
         let initial: Vec<f32> = (0..V_HEADS * DIM * DIM).map(|i| i as f32 * 0.01).collect();
+        let gates: Vec<f32> = (0..ROWS * V_HEADS * DIM)
+            .map(|i| 0.2 + i as f32 * 0.05)
+            .collect();
         let norm = [0.75f32, 1.25];
         let zero = [0.0f32; V_HEADS];
         let buffers: Vec<GpuBuffer> = [&zero[..], &zero[..], &norm[..]]
@@ -13753,89 +13811,138 @@ mod tests {
         {
             let mut ops = Qwen3Ops::new_with_size(context, cursor, 2).unwrap();
             let bindings = ops.bind_buffers(&buffers).unwrap();
-            for repeat_interleave in [false, true] {
-                let mut expected_state: Vec<f64> = initial.iter().copied().map(f64::from).collect();
-                let mut expected = vec![0.0; values.len()];
-                for token in 0..ROWS {
-                    for head in 0..V_HEADS {
-                        let key_head = if repeat_interleave {
-                            head / (V_HEADS / K_HEADS)
-                        } else {
-                            head % K_HEADS
-                        };
-                        let key_at = (token * K_HEADS + key_head) * DIM;
-                        let value_at = (token * V_HEADS + head) * DIM;
-                        let state_at = head * DIM * DIM;
-                        let mut projected = [0.0; DIM];
-                        for row in 0..DIM {
-                            let state_row = &mut expected_state
-                                [state_at + row * DIM..state_at + (row + 1) * DIM];
-                            let old: f64 = state_row
-                                .iter()
-                                .enumerate()
-                                .map(|(column, value)| value * f64::from(keys[key_at + column]))
-                                .sum();
-                            let delta = (f64::from(values[value_at + row]) - old) * 0.5;
-                            for column in 0..DIM {
-                                state_row[column] += f64::from(keys[key_at + column]) * delta;
+            for gate_sigmoid in [false, true] {
+                for repeat_interleave in [false, true] {
+                    let mut expected_state: Vec<f64> =
+                        initial.iter().copied().map(f64::from).collect();
+                    let mut expected = vec![0.0; values.len()];
+                    for token in 0..ROWS {
+                        for head in 0..V_HEADS {
+                            let key_head = if repeat_interleave {
+                                head / (V_HEADS / K_HEADS)
+                            } else {
+                                head % K_HEADS
+                            };
+                            let key_at = (token * K_HEADS + key_head) * DIM;
+                            let value_at = (token * V_HEADS + head) * DIM;
+                            let state_at = head * DIM * DIM;
+                            let mut projected = [0.0; DIM];
+                            for row in 0..DIM {
+                                let state_row = &mut expected_state
+                                    [state_at + row * DIM..state_at + (row + 1) * DIM];
+                                let old: f64 = state_row
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(column, value)| value * f64::from(keys[key_at + column]))
+                                    .sum();
+                                let delta = (f64::from(values[value_at + row]) - old) * 0.5;
+                                for column in 0..DIM {
+                                    state_row[column] += f64::from(keys[key_at + column]) * delta;
+                                }
+                                projected[row] = state_row
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(column, value)| {
+                                        value * f64::from(queries[key_at + column])
+                                    })
+                                    .sum::<f64>()
+                                    / (DIM as f64).sqrt();
                             }
-                            projected[row] = state_row
-                                .iter()
-                                .enumerate()
-                                .map(|(column, value)| value * f64::from(queries[key_at + column]))
-                                .sum::<f64>()
-                                / (DIM as f64).sqrt();
-                        }
-                        let inverse_rms = 1.0
-                            / (projected.iter().map(|v| v * v).sum::<f64>() / DIM as f64 + 1e-6)
-                                .sqrt();
-                        for row in 0..DIM {
-                            expected[value_at + row] =
-                                projected[row] * inverse_rms * f64::from(norm[row])
-                                    / (1.0 + (-1.0f64).exp());
+                            let inverse_rms = 1.0
+                                / (projected.iter().map(|v| v * v).sum::<f64>() / DIM as f64
+                                    + 1e-6)
+                                    .sqrt();
+                            for row in 0..DIM {
+                                // The gate: Qwen3.5's is a silu, Qwen4's a
+                                // sigmoid, and they only agree at one.
+                                let gate_value = f64::from(gates[value_at + row]);
+                                let exponential = (-gate_value).exp();
+                                let activated = if gate_sigmoid {
+                                    1.0 / (1.0 + exponential)
+                                } else {
+                                    gate_value / (1.0 + exponential)
+                                };
+                                expected[value_at + row] =
+                                    projected[row] * inverse_rms * f64::from(norm[row]) * activated;
+                            }
                         }
                     }
-                }
-                for (region, data) in [
-                    (q, queries.as_slice()),
-                    (k, keys.as_slice()),
-                    (v, values.as_slice()),
-                    (gate, &[1.0; ROWS * V_HEADS * DIM]),
-                    (beta, &[0.0; ROWS * V_HEADS]),
-                    (alpha, &[0.0; ROWS * V_HEADS]),
-                    (state, initial.as_slice()),
-                ] {
-                    ops.write_f32(region, data).unwrap();
-                }
-                let commands = TokenCommands::begin(context).unwrap();
-                if repeat_interleave {
-                    ops.record_qwen35_recurrent_ssm_layout(
-                        &commands, bindings, q, k, v, gate, beta, alpha, output, state, 0, 1,
-                        K_HEADS, V_HEADS, DIM, 1e-6, ROWS, true,
-                    )
-                    .unwrap();
-                } else {
-                    ops.record_qwen35_recurrent_ssm(
-                        &commands, bindings, q, k, v, gate, beta, alpha, output, state, 0, 1,
-                        K_HEADS, V_HEADS, DIM, 1e-6, ROWS,
-                    )
-                    .unwrap();
-                }
-                commands.submit_and_wait().unwrap();
-                for (region, reference) in [(output, &expected), (state, &expected_state)] {
-                    for (index, (&actual, &expected)) in ops
-                        .read_f32(region, reference.len())
-                        .unwrap()
-                        .iter()
-                        .zip(reference)
-                        .enumerate()
-                    {
-                        assert!(
+                    for (region, data) in [
+                        (q, queries.as_slice()),
+                        (k, keys.as_slice()),
+                        (v, values.as_slice()),
+                        (gate, gates.as_slice()),
+                        (beta, &[0.0; ROWS * V_HEADS]),
+                        (alpha, &[0.0; ROWS * V_HEADS]),
+                        (state, initial.as_slice()),
+                    ] {
+                        ops.write_f32(region, data).unwrap();
+                    }
+                    let commands = TokenCommands::begin(context).unwrap();
+                    if repeat_interleave {
+                        ops.record_qwen35_recurrent_ssm_layout(
+                            &commands,
+                            bindings,
+                            q,
+                            k,
+                            v,
+                            gate,
+                            beta,
+                            alpha,
+                            output,
+                            state,
+                            0,
+                            1,
+                            K_HEADS,
+                            V_HEADS,
+                            DIM,
+                            1e-6,
+                            ROWS,
+                            true,
+                            gate_sigmoid,
+                        )
+                        .unwrap();
+                    } else {
+                        ops.record_qwen35_recurrent_ssm_layout(
+                            &commands,
+                            bindings,
+                            q,
+                            k,
+                            v,
+                            gate,
+                            beta,
+                            alpha,
+                            output,
+                            state,
+                            0,
+                            1,
+                            K_HEADS,
+                            V_HEADS,
+                            DIM,
+                            1e-6,
+                            ROWS,
+                            false,
+                            gate_sigmoid,
+                        )
+                        .unwrap();
+                    }
+                    commands.submit_and_wait().unwrap();
+                    for (region, reference) in [(output, &expected), (state, &expected_state)] {
+                        for (index, (&actual, &expected)) in ops
+                            .read_f32(region, reference.len())
+                            .unwrap()
+                            .iter()
+                            .zip(reference)
+                            .enumerate()
+                        {
+                            assert!(
                             actual.is_finite()
                                 && (f64::from(actual) - expected).abs()
                                     < 2e-5 * (1.0 + expected.abs()),
-                            "repeat={repeat_interleave} at {index}: gpu={actual} cpu={expected}"
+                            "repeat={repeat_interleave} gate_sigmoid={gate_sigmoid} at {index}: \
+                             gpu={actual} cpu={expected}"
                         );
+                        }
                     }
                 }
             }
