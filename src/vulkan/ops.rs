@@ -1,6 +1,8 @@
 mod cached_attention;
+mod external_kv;
 mod trellis;
 pub(crate) use cached_attention::CachedAttention;
+pub(crate) use external_kv::ExternalKv;
 
 use super::{GpuBuffer, VulkanContext, VulkanError};
 use crate::models::qwen3::trunk::Qwen3Config;
@@ -1480,6 +1482,7 @@ impl ArenaLayout {
             rows,
             n_deepstack_layers,
             false,
+            false,
         )
     }
 
@@ -1496,6 +1499,7 @@ impl ArenaLayout {
         rows: usize,
         n_deepstack_layers: usize,
         online_attention: bool,
+        external_kv: bool,
     ) -> Result<Self, VulkanError> {
         if [
             n_embd, n_ff, n_head, n_head_kv, head_dim, vocab, n_layer, capacity, rows,
@@ -1515,8 +1519,14 @@ impl ArenaLayout {
         } else {
             product("attention scores", &[rows, n_head, capacity])?
         };
-        let kv_cache_len = product("KV cache", &[n_layer, capacity, kv_len])?;
-        let kv_delta_len = product("KV delta", &[n_layer, rows, kv_len])?;
+        let (kv_cache_len, kv_delta_len) = if external_kv {
+            (0, 0)
+        } else {
+            (
+                product("KV cache", &[n_layer, capacity, kv_len])?,
+                product("KV delta", &[n_layer, rows, kv_len])?,
+            )
+        };
         let mut cursor = 0usize;
 
         let x = f32_region(&mut cursor, product("x rows", &[rows, n_embd])?)?;
@@ -4159,6 +4169,22 @@ impl Qwen3Ops<'_> {
         window: u32,
         grid: u32,
     ) -> Result<(), VulkanError> {
+        self.record_online_attention_impl(commands, q, k, v, output, spec, window, grid, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_online_attention_impl(
+        &self,
+        commands: &TokenCommands<'_>,
+        q: ArenaRegion,
+        k: ArenaRegion,
+        v: ArenaRegion,
+        output: ArenaRegion,
+        spec: crate::ops::nn::AttentionSpec,
+        window: u32,
+        grid: u32,
+        external: Option<(usize, OperatorBindings)>,
+    ) -> Result<(), VulkanError> {
         require_online_attention(self.context)?;
         if spec.query_tokens == 0
             || spec.key_tokens == 0
@@ -4183,10 +4209,26 @@ impl Qwen3Ops<'_> {
             "attention KV",
             &[spec.key_tokens, spec.key_value_heads, spec.head_dim],
         )?;
+        let (key_word, value_word) = if let Some((_, bindings)) = external {
+            if spec.head_dim > 128 {
+                return Err(VulkanError::UnsupportedShape(
+                    "external F32 KV attention requires head_dim <= 128".into(),
+                ));
+            }
+            let bytes = f32_bytes(kv_len)?;
+            bindings.require(0, bytes, "external K")?;
+            bindings.require(1, bytes, "external V")?;
+            (0, 0)
+        } else {
+            (
+                self.f32_word(k, kv_len, "attention K")?,
+                self.f32_word(v, kv_len, "attention V")?,
+            )
+        };
         let push = [
             self.f32_word(q, q_len, "attention Q")?,
-            self.f32_word(k, kv_len, "attention K")?,
-            self.f32_word(v, kv_len, "attention V")?,
+            key_word,
+            value_word,
             self.f32_word(output, q_len, "attention output")?,
             as_u32(spec.query_tokens, "attention queries")?,
             as_u32(spec.key_tokens, "attention keys")?,
@@ -4204,6 +4246,9 @@ impl Qwen3Ops<'_> {
             spec.query_heads,
             &self.context.limits,
         )?;
+        if let Some((pipeline, bindings)) = external {
+            return self.record_custom(commands, pipeline, Some(bindings), &push, dispatch);
+        }
         self.record_linear_dispatch(
             commands,
             if spec.head_dim <= 128 {
@@ -4609,13 +4654,13 @@ impl<'a> Qwen3Ops<'a> {
     /// Full device scratch with a staging buffer sized only for the host I/O.
     pub(crate) fn new_resident(
         context: &'a VulkanContext,
-        layout: ArenaLayout,
+        arena_size: usize,
         descriptor_capacity: usize,
         staging_size: usize,
     ) -> Result<Self, VulkanError> {
         Self::new_with_arena(
             context,
-            layout.total_size(),
+            arena_size,
             descriptor_capacity,
             true,
             Some(staging_size),
@@ -5073,7 +5118,7 @@ impl<'a> Qwen3Ops<'a> {
             );
             let barrier = vk::MemoryBarrier::builder()
                 .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                .dst_access_mask(vk::AccessFlags::SHADER_WRITE);
+                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
             self.context.device.cmd_pipeline_barrier(
                 commands.command,
                 vk::PipelineStageFlags::TRANSFER,

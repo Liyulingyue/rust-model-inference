@@ -114,10 +114,16 @@ pub struct Model {
     source: Box<dyn TensorSource>,
     tokenizer: Tokenizer,
     pool: Arc<ComputePool>,
-    request: Mutex<decoder::DeviceCache>,
+    request: Mutex<RequestCache>,
     attention_pool: rayon::ThreadPool,
     policy: ComputePolicy,
     max_context: usize,
+}
+
+#[derive(Default)]
+struct RequestCache {
+    vision: vision::DeviceCache,
+    decoder: decoder::DeviceCache,
 }
 
 impl Model {
@@ -188,7 +194,7 @@ impl Model {
         }
         input::validate_tokenizer(&tokenizer)?;
         let decoder = decoder::Decoder::load(source.as_ref())?;
-        vision::Vision::load(source.as_ref())?;
+        let vision = vision::Vision::load(source.as_ref())?;
         let policy = if policy == ComputePolicy::Auto && crate::ops::scalar_mode() {
             eprintln!("compute requested=Auto backend=Cpu reason=scalar_diagnostics");
             ComputePolicy::Cpu
@@ -202,6 +208,9 @@ impl Model {
                     decoder
                         .validate_device(context)
                         .map_err(|err| format!("PaddleOCR-VL strict Vulkan: {err}"))?;
+                    vision
+                        .validate_device(context)
+                        .map_err(|err| format!("PaddleOCR-VL strict Vulkan vision: {err}"))?;
                 }
                 policy
             }
@@ -215,6 +224,7 @@ impl Model {
             ComputePolicy::Cpu
         };
         drop(decoder);
+        drop(vision);
         let threads = threads.max(1);
         Ok(Self {
             source,
@@ -264,7 +274,7 @@ impl Model {
             .map_err(|e| Error::Inference(e.to_string()))?;
         let decoder = decoder::Decoder::load(self.source.as_ref()).map_err(Error::Inference)?;
         let hidden = self
-            .embeddings(&decoder, &input)
+            .embeddings(&decoder, &input, &mut device_cache.vision)
             .map_err(Error::Inference)?;
         let rows = input.prompt.ids.len();
         let mut session = decoder
@@ -274,11 +284,11 @@ impl Model {
                 self.policy,
                 rows,
                 rows + max_tokens - 1,
-                &mut device_cache,
+                &mut device_cache.decoder,
             )
             .map_err(Error::Inference)?;
-        let mut logits = session
-            .forward(hidden, &input.prompt.positions)
+        let mut id = session
+            .forward_top1(hidden, &input.prompt.positions)
             .map_err(Error::Inference)?;
         let mut ids = Vec::new();
         let mut stream = self.tokenizer.decode_stream(false);
@@ -286,7 +296,6 @@ impl Model {
         let mut finish = Finish::Limit;
         let mut eos = false;
         for step in 0..max_tokens {
-            let id = crate::ops::argmax_f32(&logits) as u32;
             if id == input::EOS {
                 eos = true;
                 finish = Finish::Eos;
@@ -311,8 +320,8 @@ impl Model {
                 }
             }
             if step + 1 < max_tokens {
-                logits = session
-                    .step(id, input.prompt.next_pos + step)
+                id = session
+                    .step_top1(id, input.prompt.next_pos + step)
                     .map_err(Error::Inference)?;
             }
         }
@@ -370,7 +379,7 @@ impl Model {
             .map_err(|e| Error::Inference(e.to_string()))?;
         let decoder = decoder::Decoder::load(self.source.as_ref()).map_err(Error::Inference)?;
         let hidden = self
-            .embeddings(&decoder, &input)
+            .embeddings(&decoder, &input, &mut device_cache.vision)
             .map_err(Error::Inference)?;
         let rows = input.prompt.ids.len();
         let logits = decoder
@@ -380,7 +389,7 @@ impl Model {
                 self.policy,
                 rows,
                 rows,
-                &mut device_cache,
+                &mut device_cache.decoder,
             )
             .and_then(|mut session| session.forward(hidden, &input.prompt.positions))
             .map_err(Error::Inference)?;
@@ -443,6 +452,7 @@ impl Model {
         &self,
         decoder: &decoder::Decoder<'_>,
         request: &Prepared,
+        device_cache: &mut vision::DeviceCache,
     ) -> Result<Vec<f32>, String> {
         let mut hidden = decoder.embed(&request.prompt.ids)?;
         if let Some(((grid, patches), offset)) =
@@ -460,6 +470,7 @@ impl Model {
                 self.policy,
                 *grid,
                 patches,
+                device_cache,
             )?;
             hidden[offset * HIDDEN..offset * HIDDEN + features.len()].copy_from_slice(&features);
         }

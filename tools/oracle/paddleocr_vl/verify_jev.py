@@ -51,6 +51,8 @@ def verify(args, compute, wanted):
         port = sock.getsockname()[1]
     command = ["--model", str(args.model), "--compute", compute, "--threads", str(args.threads)]
     env = dict(os.environ, RMI_COMPUTE_TRACE="1")
+    for var in ("RMI_PARITY_TRACE", "RMI_PARITY_FILTER"):
+        env.pop(var, None)
     log_path = args.output / f"jev-{compute}.server.stderr"
     with log_path.open("w") as log, subprocess.Popen(
         [str(args.server), *command, "--host", "127.0.0.1", "--port", str(port)],
@@ -98,7 +100,7 @@ def verify(args, compute, wanted):
                                 "http_backend": backend_evidence_since(log_path, offset)}
                 for frontend in ("cli_backend", "http_backend"):
                     check_backend(report[case][frontend], compute, device=args.device and compute == "auto",
-                                  image=case == "image", decode_steps=0)
+                                  image=case == "image", decode_steps=0, readback="logits")
             report["http_backend"] = backend_evidence(log_path.read_text())
             return report
         finally:

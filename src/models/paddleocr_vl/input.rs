@@ -17,6 +17,11 @@ const START_TEXT: &str = "<|IMAGE_START|>";
 const END_TEXT: &str = "<|IMAGE_END|>";
 const VIDEO_TEXT: &str = "<|video_pad|>";
 const MIN_PIXELS: usize = 144 * RESIZE_FACTOR * RESIZE_FACTOR;
+const MAX_SPOTTING_CELLS: usize = 2048;
+#[cfg(feature = "vulkan")]
+pub(super) const MIN_PATCH_ROWS: usize = MIN_PIXELS / (PATCH * PATCH);
+#[cfg(feature = "vulkan")]
+pub(super) const MAX_PATCH_ROWS: usize = 4 * MAX_SPOTTING_CELLS;
 const MAX_INPUT_PIXELS: u64 = 16 * 1024 * 1024;
 pub(crate) const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -154,7 +159,7 @@ pub(super) fn preprocess(image: &RgbImage, spotting: bool) -> Result<(Grid, Vec<
     let grid = smart_grid(
         image.width(),
         image.height(),
-        if spotting { 2048 } else { 1280 },
+        if spotting { MAX_SPOTTING_CELLS } else { 1280 },
     );
     let (target_w, target_h) = (grid.w * PATCH, grid.h * PATCH);
     let rgb = resize_bicubic_pillow(

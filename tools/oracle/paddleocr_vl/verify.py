@@ -22,6 +22,7 @@ PROMPTS = {
 TRACE_NAMES = ("prompt_ids", "positions", "pixels", "logits", "generated_ids")
 LOGIT_RRMSE = 0.003
 LOGIT_COSINE = 0.99999
+LOGIT_BYTES = 103_424 * np.dtype(np.float32).itemsize
 
 
 def trace_arrays(path):
@@ -37,6 +38,8 @@ def trace_arrays(path):
 
 
 def metrics(actual, expected):
+    if actual.ndim != 2 or actual.shape != expected.shape or not actual.size:
+        raise ValueError(f"logits shapes differ or are empty: {actual.shape}, {expected.shape}")
     # If greedy diverges, only logits on the common history are comparable.
     count = 0
     for row, target in zip(actual, expected):
@@ -45,8 +48,6 @@ def metrics(actual, expected):
             break
     a = np.asarray(actual[:count], dtype=np.float64)
     b = np.asarray(expected[:count], dtype=np.float64)
-    if a.shape != b.shape or not count:
-        raise ValueError(f"logits shapes differ: {a.shape}, {b.shape}")
     error = a - b
     an, bn = np.linalg.norm(a, axis=1), np.linalg.norm(b, axis=1)
     return {
@@ -64,17 +65,39 @@ def backend_evidence(stderr):
         tag = f"{scope}/{backend}"
         scopes[tag] = scopes.get(tag, 0) + 1
     decoder = [
-        {"phase": phase, "rows": int(rows), "submissions": int(submissions)}
-        for phase, rows, submissions in re.findall(
-            r"paddleocr_vl\.decoder phase=(prefill|decode) rows=(\d+) submissions=(\d+)", stderr
+        {"phase": phase, "rows": int(rows), "submissions": int(submissions),
+         "readback": readback, "readback_bytes": int(readback_bytes)}
+        for phase, rows, submissions, readback, readback_bytes in re.findall(
+            r"paddleocr_vl\.decoder phase=(prefill|decode) rows=(\d+) submissions=(\d+)"
+            r"[^\r\n]* readback=(none|logits|top1) readback_bytes=(\d+)", stderr
         )
     ]
-    decoder_fallbacks = re.findall(r"scope=paddleocr_vl\.decoder backend=Cpu reason=([^\r\n]*)", stderr)
+    vision = [
+        {"rows": int(rows), "merged_rows": int(merged), "batches": int(batches),
+         "submissions": int(submissions)}
+        for rows, merged, batches, submissions in re.findall(
+            r"paddleocr_vl\.vision phase=encode rows=(\d+) merged_rows=(\d+)"
+            r" batches=(\d+) submissions=(\d+)", stderr
+        )
+    ]
+    setup = {
+        "vision": re.findall(r"paddleocr_vl\.vision phase=init [^\r\n]*", stderr),
+        "decoder": [
+            {"reused": reused == "true", "capacity": int(capacity), "kv_layout": layout}
+            for reused, capacity, layout in re.findall(
+                r"paddleocr_vl\.decoder setup reused=(true|false) capacity=(\d+)"
+                r" kv_layout=(arena|per_layer)", stderr
+            )
+        ],
+    }
+    fallbacks = re.findall(r"scope=paddleocr_vl\.(?:decoder|vision) backend=Cpu reason=([^\r\n]*)", stderr)
     return {
         "scopes": scopes,
         "submissions": max(map(int, re.findall(r"submissions: (\d+)", stderr)), default=0),
         "decoder": decoder,
-        "decoder_fallbacks": decoder_fallbacks,
+        "vision": vision,
+        "setup": setup,
+        "fallbacks": fallbacks,
     }
 
 
@@ -86,10 +109,16 @@ def backend_evidence_since(log_path, offset):
 
 
 def check_backend(evidence, policy, *, device=False, fallback=False, image=True,
-                  prefill_rows=None, decode_steps=None):
+                  prefill_rows=None, decode_steps=None, patch_rows=None, readback="top1",
+                  kv_layout=None, min_kv_capacity=None):
     scopes = evidence["scopes"]
     if device or policy == "vulkan":
-        assert not evidence.get("decoder_fallbacks"), evidence
+        assert not evidence["fallbacks"], evidence
+        setup, = evidence["setup"]["decoder"]
+        if kv_layout is not None:
+            assert setup["kv_layout"] == kv_layout, (kv_layout, setup)
+        if min_kv_capacity is not None:
+            assert setup["capacity"] >= min_kv_capacity, (min_kv_capacity, setup)
         chunks = evidence["decoder"]
         assert scopes.get("paddleocr_vl.decoder/Vulkan", 0) == len(chunks) > 0, evidence
         assert all(1 <= chunk["submissions"] <= 3 for chunk in chunks), evidence
@@ -102,15 +131,26 @@ def check_backend(evidence, policy, *, device=False, fallback=False, image=True,
             assert sum(chunk["rows"] for chunk in prefill) == prefill_rows, (prefill_rows, evidence)
         if decode_steps is not None:
             assert len(decode) == decode_steps, (decode_steps, evidence)
+        size = {"top1": 4, "logits": LOGIT_BYTES}[readback]
+        for chunk in prefill[:-1]:
+            assert (chunk["readback"], chunk["readback_bytes"]) == ("none", 0), chunk
+        for chunk in [prefill[-1], *decode]:
+            assert (chunk["readback"], chunk["readback_bytes"]) == (readback, size), chunk
         if image:
-            assert scopes.get("host_linear/Vulkan", 0), evidence
-            assert scopes.get("paddleocr_vl.attention/Vulkan", 0), evidence
+            assert scopes.get("paddleocr_vl.vision/Vulkan") == len(evidence["vision"]) == 1, evidence
+            encoded, = evidence["vision"]
+            assert encoded["rows"] == 4 * encoded["merged_rows"] > 0, encoded
+            assert 1 <= encoded["batches"] == encoded["submissions"] <= 27, encoded
+            if patch_rows is not None:
+                assert encoded["rows"] == patch_rows, (patch_rows, encoded)
+        else:
+            assert not evidence["vision"], evidence
         assert evidence["submissions"] > 0, evidence
     if policy == "vulkan":
         assert all(name.endswith("/Vulkan") for name in scopes), evidence
     if fallback or policy == "cpu":
         assert scopes.get("host_linear/Cpu", 0) and scopes.get("paddleocr_vl.attention/Cpu", 0), evidence
-        assert not evidence["decoder"], evidence
+        assert not evidence["decoder"] and not evidence["vision"], evidence
         assert all(name.endswith("/Cpu") for name in scopes), evidence
         assert evidence["submissions"] == 0, evidence
 
@@ -149,7 +189,8 @@ def run_http(args, env, benchmark):
     stderr = args.output / "server.stderr"
     with stderr.open("w") as log, subprocess.Popen(
         [str(args.server), "--model", str(args.model), "--compute", args.compute,
-         "--threads", str(args.threads), "--host", "127.0.0.1", "--port", str(port)],
+         "--threads", str(args.threads), "--max-context", str(args.max_context),
+         "--host", "127.0.0.1", "--port", str(port)],
         stdout=log, stderr=log, env=env,
     ) as server:
         try:
@@ -168,8 +209,11 @@ def run_http(args, env, benchmark):
             evidence_by_mode = {}
             raw_image = args.image.read_bytes()
             encoded = "data:image/png;base64," + base64.b64encode(raw_image).decode("ascii")
-            body = {"image": encoded, "task": "ocr" if args.sample == "resize" else args.sample,
-                    "max_tokens": args.max_tokens}
+            body = {"image": encoded, "max_tokens": args.max_tokens}
+            if args.instruction_file:
+                body["prompt"] = args.instruction
+            else:
+                body["task"] = "ocr" if args.sample == "resize" else args.sample
             for mode in ("json", "sse") if args.stream else ("json",):
                 offset = stderr.stat().st_size
                 start = time.perf_counter()
@@ -185,9 +229,9 @@ def run_http(args, env, benchmark):
                     raise ValueError(f"CLI and HTTP {mode} differ: {benchmark} vs {output}")
             if args.errors:
                 for path, payload, code in [
-                    ("/v1/ocr/elements", dict(body, prompt="OCR:"), 400),
+                    ("/v1/ocr/elements", dict(body, task="ocr", prompt="OCR:"), 400),
                     ("/v1/ocr/elements", dict(body, max_tokens=0, stream=True), 400),
-                    ("/v1/ocr/elements", dict(body, max_tokens=8192), 400),
+                    ("/v1/ocr/elements", dict(body, max_tokens=args.max_context), 400),
                     ("/v1/ocr/elements", dict(body, image="!!!"), 400),
                     ("/v1/ocr/elements", dict(body, image="https://example.invalid/image"), 400),
                     ("/v1/chat/completions", {}, 404),
@@ -204,6 +248,25 @@ def run_http(args, env, benchmark):
             server.terminate()
 
 
+def run_cli(args, env, name):
+    start = time.perf_counter()
+    process = subprocess.run(
+        [str(args.cli), "--model", str(args.model), "--compute", args.compute,
+         "--threads", str(args.threads), "--max-context", str(args.max_context),
+         "--max-tokens", str(args.max_tokens), "--prompt", args.instruction,
+         "--image", "-" if args.stdin else str(args.image)],
+        input=args.image.read_bytes() if args.stdin else None, env=env, capture_output=True,
+        timeout=600,
+    )
+    runtime = time.perf_counter() - start
+    stdout, stderr = process.stdout.decode().removesuffix("\n"), process.stderr.decode()
+    (args.output / f"{name}.stdout").write_text(stdout, encoding="utf-8")
+    (args.output / f"{name}.stderr").write_text(stderr, encoding="utf-8")
+    if process.returncode:
+        raise RuntimeError(f"CLI exited {process.returncode}\n{stderr[-1500:]}")
+    return stdout, backend_evidence(stderr), runtime
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path)
@@ -217,32 +280,29 @@ def main():
     parser.add_argument("--sample", choices=PROMPTS, default="ocr")
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--max-tokens", type=int, default=24)
+    parser.add_argument("--max-context", type=int, default=8192)
+    parser.add_argument("--instruction-file", type=Path, help="override the task's prompt with UTF-8 text")
+    parser.add_argument("--require-kv-layout", choices=("arena", "per_layer"))
     parser.add_argument("--http", action="store_true")
     parser.add_argument("--stream", action="store_true")
     parser.add_argument("--errors", action="store_true")
     target = parser.add_mutually_exclusive_group()
-    target.add_argument("--device", action="store_true", help="require the resident Vulkan decoder and device vision operators")
+    target.add_argument("--device", action="store_true", help="require resident Vulkan vision and decoding in Auto")
     target.add_argument("--fallback", action="store_true", help="require Auto to use CPU only")
     parser.add_argument("--stdin", action="store_true")
     args = parser.parse_args()
+    if args.require_kv_layout and not (args.compute == "vulkan" or args.device):
+        parser.error("--require-kv-layout needs --compute vulkan or --device")
+    args.instruction = args.instruction_file.read_text(encoding="utf-8") if args.instruction_file else PROMPTS[args.sample]
     args.output.mkdir(parents=True, exist_ok=True)
     trace = args.output.resolve() / "trace.jsonl"
     trace.unlink(missing_ok=True)
     base_env = dict(os.environ, RMI_COMPUTE_TRACE="1")
+    for var in ("RMI_PARITY_TRACE", "RMI_PARITY_FILTER"):
+        base_env.pop(var, None)
     env = dict(base_env, RMI_PARITY_TRACE=str(trace),
                RMI_PARITY_FILTER=",".join(f"paddleocr_vl.{name}" for name in TRACE_NAMES))
-    start = time.perf_counter()
-    process = subprocess.run([str(args.cli), "--model", str(args.model), "--compute", args.compute,
-                              "--threads", str(args.threads), "--max-tokens", str(args.max_tokens),
-                              "--prompt", PROMPTS[args.sample], "--image", "-" if args.stdin else str(args.image)],
-                             input=args.image.read_bytes() if args.stdin else None, env=env, capture_output=True,
-                             timeout=600)
-    runtime = time.perf_counter() - start
-    stdout, stderr = process.stdout.decode().removesuffix("\n"), process.stderr.decode()
-    (args.output / "cli.stdout").write_text(stdout, encoding="utf-8")
-    (args.output / "cli.stderr").write_text(stderr, encoding="utf-8")
-    if process.returncode:
-        raise RuntimeError(f"CLI exited {process.returncode}\n{stderr[-1500:]}")
+    stdout, cli, runtime = run_cli(args, env, "cli")
     reference = json.loads((args.reference / "result.json").read_text())
     arrays = trace_arrays(trace)
     ids = arrays["generated_ids"][0].astype(int).tolist()
@@ -261,11 +321,19 @@ def main():
         "prompt_ids_exact": bool(np.array_equal(arrays["prompt_ids"][0], reference["prompt_ids"])),
         "positions_exact": bool(np.array_equal(arrays["positions"][0], reference["positions"])),
         "ids_exact": ids == reference["generated_ids"], "text_exact": stdout == reference["text"],
-        "cli": backend_evidence(stderr),
+        "cli": cli,
     }
     if args.cpu_trace:
         cpu = trace_arrays(args.cpu_trace)
         report["cpu_logits"] = metrics(logits, np.stack(cpu["logits"]))
+    if args.device or args.compute == "vulkan":
+        compact = args.output.resolve() / "compact.jsonl"
+        compact.unlink(missing_ok=True)
+        compact_env = dict(base_env, RMI_PARITY_TRACE=str(compact),
+                           RMI_PARITY_FILTER="paddleocr_vl.generated_ids")
+        text, report["cli_compact"], _ = run_cli(args, compact_env, "cli-compact")
+        assert text == stdout
+        assert trace_arrays(compact)["generated_ids"][0].astype(int).tolist() == ids
     if args.http:
         report["http_seconds"], report["http_by_mode"] = run_http(args, base_env, output)
         report["http"] = backend_evidence((args.output / "server.stderr").read_text())
@@ -274,12 +342,25 @@ def main():
     for fields in ("prompt_ids_exact", "positions_exact", "ids_exact", "text_exact"):
         assert report[fields], fields
     for measures in (nr, report.get("cpu_logits", nr)):
+        assert measures["compared_steps"] == measures["matched_top1"] == len(ids), measures
         assert measures["max_rrmse"] <= LOGIT_RRMSE and measures["min_cosine"] >= LOGIT_COSINE, measures
     assert pixel_max_abs <= 2.0 / 255 + 1e-6, pixel_max_abs
     # The prefill logits predict the first output ID, including when it is EOS.
-    for evidence in (report["cli"], *report.get("http_by_mode", {}).values()):
+    def check(evidence, readback):
         check_backend(evidence, args.compute, device=args.device, fallback=args.fallback,
-                      prefill_rows=len(reference["prompt_ids"]), decode_steps=len(ids) - 1)
+                      prefill_rows=len(reference["prompt_ids"]), decode_steps=len(ids) - 1,
+                      patch_rows=pixels.shape[0], readback=readback, kv_layout=args.require_kv_layout,
+                      min_kv_capacity=len(reference["prompt_ids"]) + args.max_tokens - 1)
+
+    check(report["cli"], "logits")
+    if "cli_compact" in report:
+        check(report["cli_compact"], "top1")
+    for evidence in report.get("http_by_mode", {}).values():
+        check(evidence, "top1")
+    if "sse" in report.get("http_by_mode", {}) and (args.device or args.compute == "vulkan"):
+        assert len(report["http_by_mode"]["json"]["setup"]["vision"]) == 1
+        assert not report["http_by_mode"]["sse"]["setup"]["vision"]
+        assert report["http_by_mode"]["sse"]["setup"]["decoder"][0]["reused"]
 
 
 if __name__ == "__main__":

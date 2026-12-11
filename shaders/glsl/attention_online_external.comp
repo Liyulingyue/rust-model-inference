@@ -1,0 +1,4 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define RMI_EXTERNAL_KV
+#include "attention_online_narrow.glsl"

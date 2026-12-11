@@ -11,6 +11,15 @@ use crate::ops::rope::neox::rope_neox_apply_coefficients;
 use crate::ops::{gelu_erf_inplace, gelu_inplace, vec_mad_f32};
 use std::sync::Arc;
 
+#[cfg(feature = "vulkan")]
+mod device;
+
+#[derive(Default)]
+pub(super) struct DeviceCache {
+    #[cfg(feature = "vulkan")]
+    graph: Option<Box<device::Graph>>,
+}
+
 const WIDTH: usize = 1152;
 const MLP: usize = 4304;
 const HEADS: usize = 16;
@@ -86,19 +95,53 @@ impl<'a> Vision<'a> {
         policy: ComputePolicy,
         grid: Grid,
         patches: &[f32],
+        device_cache: &mut DeviceCache,
     ) -> Result<Vec<f32>, String> {
-        let rows = grid.patches();
-        let mut bindings = vec![&self.patch, &self.projector_up, &self.projector_down];
-        for block in &self.blocks {
-            bindings.extend([
-                &block.qkv[0],
-                &block.qkv[1],
-                &block.qkv[2],
-                &block.out,
-                &block.up,
-                &block.down,
-            ]);
+        #[cfg(feature = "vulkan")]
+        if let Some(context) = policy.context().map_err(|e| e.to_string())? {
+            match device::encode(self, device_cache, context, policy, grid, patches) {
+                Ok(output) => return Ok(output),
+                Err(err) if policy == ComputePolicy::Auto => eprintln!(
+                    "compute requested=Auto scope=paddleocr_vl.vision backend=Cpu reason={err}"
+                ),
+                Err(err) => return Err(format!("PaddleOCR-VL Vulkan vision: {err}")),
+            }
         }
+        #[cfg(not(feature = "vulkan"))]
+        {
+            let _ = device_cache;
+            policy.check_build()?;
+        }
+
+        // Replay from the original patches. A partial device graph never hands
+        // its intermediate state to the CPU or to the decoder.
+        let output = self.encode_cpu(pool, attention_pool, grid, patches)?;
+        policy.trace(
+            "paddleocr_vl.vision",
+            crate::compute::UsedBackend::Cpu,
+            grid.patches(),
+        );
+        Ok(output)
+    }
+
+    #[cfg(feature = "vulkan")]
+    pub(super) fn validate_device(
+        &self,
+        context: &'static crate::vulkan::VulkanContext,
+    ) -> Result<(), crate::vulkan::VulkanError> {
+        device::validate_device(self, context)
+    }
+
+    fn encode_cpu(
+        &self,
+        pool: &Arc<ComputePool>,
+        attention_pool: &rayon::ThreadPool,
+        grid: Grid,
+        patches: &[f32],
+    ) -> Result<Vec<f32>, String> {
+        let policy = ComputePolicy::Cpu;
+        let rows = grid.patches();
+        let bindings = self.projections().collect::<Vec<_>>();
         let mut ctx = executor(&bindings, rows, pool, policy)?;
         let mut hidden = projection(&self.patch, &mut ctx, patches)?;
         trace("paddleocr_vl.patch_embed", None, &[rows, WIDTH], &hidden);
@@ -155,6 +198,21 @@ impl<'a> Vision<'a> {
             &projected,
         );
         Ok(projected)
+    }
+
+    fn projections(&self) -> impl Iterator<Item = &Linear<'a>> {
+        [&self.patch, &self.projector_up, &self.projector_down]
+            .into_iter()
+            .chain(self.blocks.iter().flat_map(|block| {
+                [
+                    &block.qkv[0],
+                    &block.qkv[1],
+                    &block.qkv[2],
+                    &block.out,
+                    &block.up,
+                    &block.down,
+                ]
+            }))
     }
 }
 

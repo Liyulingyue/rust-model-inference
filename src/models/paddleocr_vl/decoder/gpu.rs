@@ -1,10 +1,13 @@
 //! PaddleOCR's dense decoder in a device arena. Cache slots count input rows
 //! while rotary coefficients come from the checkpoint's three position axes.
 use super::{
-    rope_frequencies, text_rope, DIM, EPS, HEADS, KV_HEADS, LAYERS, MLP, ROPE_THETA, VOCAB, WIDTH,
+    rope_frequencies, text_rope, HeadReadback, DIM, EPS, HEADS, KV_HEADS, LAYERS, MLP, ROPE_THETA,
+    VOCAB, WIDTH,
 };
 use crate::compute::{ComputePolicy, UsedBackend};
-use crate::vulkan::dense::{DenseLayer, DenseShape, DenseVulkanSession, DenseWeight, DenseWeights};
+use crate::vulkan::dense::{
+    DenseLayer, DenseOutput, DenseShape, DenseVulkanSession, DenseWeight, DenseWeights,
+};
 use crate::vulkan::ops::{AttentionMode, RopeLayout};
 use crate::vulkan::{VulkanContext, VulkanError};
 
@@ -39,7 +42,7 @@ impl Decoder {
         let max_rows = total.min(PREFILL_ROWS);
         let weights = weights(model).map_err(|err| err.to_string())?;
         let session =
-            DenseVulkanSession::new_f32_resident(shape(), &weights, total, max_rows, context)
+            DenseVulkanSession::new_f32_resident(shape(), &weights, total, max_rows, context, true)
                 .map_err(|error| format!("PaddleOCR-VL Vulkan decoder: {error}"))?;
         Ok(Self {
             session,
@@ -62,6 +65,15 @@ impl Decoder {
         true
     }
 
+    pub(super) fn cache_geometry(&self) -> (usize, &'static str) {
+        let layout = if self.session.has_external_kv() {
+            "per_layer"
+        } else {
+            "arena"
+        };
+        (self.capacity, layout)
+    }
+
     #[cfg(test)]
     pub(super) fn fail_after_row(&mut self, row: usize) {
         self.session.fail_after_row = Some(row);
@@ -71,13 +83,13 @@ impl Decoder {
         &mut self,
         hidden: &[f32],
         positions: &[[usize; 3]],
-    ) -> Result<Vec<f32>, String> {
+        compact_top1: bool,
+    ) -> Result<HeadReadback, String> {
         let phase = if self.position == 0 {
             "prefill"
         } else {
             "decode"
         };
-        let mut logits = Vec::new();
         let chunks = positions.len().div_ceil(self.max_rows);
         for (index, (position_block, hidden_block)) in positions
             .chunks(self.max_rows)
@@ -85,7 +97,13 @@ impl Decoder {
             .enumerate()
         {
             let rows = position_block.len();
-            let last = index + 1 == chunks;
+            let output = if index + 1 != chunks {
+                DenseOutput::None
+            } else if compact_top1 {
+                DenseOutput::Top1
+            } else {
+                DenseOutput::Logits
+            };
             self.coefficients.clear();
             for &position in position_block {
                 let (cos, sin) = text_rope(position, &self.frequencies);
@@ -97,16 +115,32 @@ impl Decoder {
                 .then(std::time::Instant::now);
             let result = self
                 .session
-                .forward_resident_chunk(hidden_block, self.position, &self.coefficients, rows, last)
+                .forward_resident_chunk(
+                    hidden_block,
+                    self.position,
+                    &self.coefficients,
+                    rows,
+                    output,
+                )
                 .map_err(|error| {
                     format!(
                         "PaddleOCR-VL Vulkan decoder at row {}: {error}",
                         self.position
                     )
                 })?;
-            if last {
-                logits.extend_from_slice(result.logits);
-            }
+            // Report the payload returned by the device, including no readback
+            // on intermediate prefill chunks.
+            let (head, readback, readback_bytes) = if let Some(id) = result.top1 {
+                (Some(HeadReadback::Top1(id)), "top1", size_of::<f32>())
+            } else if !result.logits.is_empty() {
+                (
+                    Some(HeadReadback::Logits(result.logits.to_vec())),
+                    "logits",
+                    size_of_val(result.logits),
+                )
+            } else {
+                (None, "none", 0)
+            };
             let submissions = result.submissions;
             self.session.commit_token();
             self.position += rows;
@@ -115,11 +149,14 @@ impl Decoder {
                 self.policy
                     .trace("paddleocr_vl.decoder", UsedBackend::Vulkan, rows);
                 eprintln!(
-                    "paddleocr_vl.decoder phase={phase} rows={rows} submissions={submissions} elapsed_us={elapsed_us}"
+                    "paddleocr_vl.decoder phase={phase} rows={rows} submissions={submissions} elapsed_us={elapsed_us} readback={readback} readback_bytes={readback_bytes}"
                 );
             }
+            if let Some(head) = head {
+                return Ok(head);
+            }
         }
-        Ok(logits)
+        Err("PaddleOCR-VL Vulkan decoder did not return a head result".into())
     }
 }
 

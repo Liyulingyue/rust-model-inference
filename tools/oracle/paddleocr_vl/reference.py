@@ -89,6 +89,7 @@ def main():
     parser.add_argument("--sample", action="extend", nargs="+")
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--max-tokens", type=int, default=24)
+    parser.add_argument("--instruction-file", type=Path, help="override the task's prompt with UTF-8 text")
     args = parser.parse_args()
     torch.set_num_threads(args.threads)
     torch.manual_seed(0)
@@ -98,9 +99,10 @@ def main():
     ).eval()
     if args.gguf:
         load_native_weights(model, args.gguf)
+    instruction = args.instruction_file.read_text(encoding="utf-8") if args.instruction_file else None
     for sample in args.sample or ["ocr"]:
         run(model, processor, args.inputs / f"{sample}.png", "ocr" if sample == "resize" else sample,
-            args.max_tokens, args.output / sample)
+            args.max_tokens, args.output / sample, instruction=instruction)
 
 
 if __name__ == "__main__":

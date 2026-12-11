@@ -103,6 +103,11 @@ impl Norm {
     pub fn apply(&self, input: &[f32], rows: usize) -> Result<Vec<f32>, String> {
         layer_norm_rows(input, rows, Some(&self.weight), Some(&self.bias), self.eps)
     }
+
+    #[cfg(feature = "vulkan")]
+    pub(super) fn params(&self) -> (&[f32], &[f32], f32) {
+        (&self.weight, &self.bias, self.eps)
+    }
 }
 
 pub(super) fn add_residual(hidden: &mut [f32], update: &[f32]) {

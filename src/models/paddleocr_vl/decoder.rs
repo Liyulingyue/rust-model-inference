@@ -12,6 +12,7 @@ use std::sync::Arc;
 mod gpu;
 
 pub(super) const VOCAB: usize = 103424;
+const LOGITS_CHECKPOINT: &str = "paddleocr_vl.logits";
 const WIDTH: usize = HIDDEN;
 const DIM: usize = 128;
 const HEADS: usize = 16;
@@ -119,8 +120,10 @@ impl<'a> Decoder<'a> {
             }
             if device_cache.decoder.is_some() {
                 if let Some(started) = started {
+                    let decoder = device_cache.decoder.as_ref().unwrap();
+                    let (capacity, layout) = decoder.cache_geometry();
                     eprintln!(
-                        "paddleocr_vl.decoder setup reused={reused} elapsed_us={}",
+                        "paddleocr_vl.decoder setup reused={reused} capacity={capacity} kv_layout={layout} elapsed_us={}",
                         started.elapsed().as_micros()
                     );
                 }
@@ -237,32 +240,67 @@ pub(super) struct Session<'m, 'w> {
     fallback: Option<Replay<'m>>,
 }
 
-impl Session<'_, '_> {
-    pub fn step(&mut self, id: u32, position: usize) -> Result<Vec<f32>, String> {
-        self.forward(self.model.embed(&[id])?, &[[position; 3]])
-    }
+enum HeadReadback {
+    Logits(Vec<f32>),
+    #[cfg(feature = "vulkan")]
+    Top1(u32),
+}
 
+impl Session<'_, '_> {
     pub fn forward(
         &mut self,
         hidden: Vec<f32>,
         positions: &[[usize; 3]],
     ) -> Result<Vec<f32>, String> {
+        match self.forward_with_readback(hidden, positions, false)? {
+            HeadReadback::Logits(logits) => Ok(logits),
+            #[cfg(feature = "vulkan")]
+            HeadReadback::Top1(_) => Err("PaddleOCR-VL decoder did not return logits".into()),
+        }
+    }
+
+    pub fn step_top1(&mut self, id: u32, position: usize) -> Result<u32, String> {
+        self.forward_top1(self.model.embed(&[id])?, &[[position; 3]])
+    }
+
+    pub fn forward_top1(
+        &mut self,
+        hidden: Vec<f32>,
+        positions: &[[usize; 3]],
+    ) -> Result<u32, String> {
+        #[cfg(feature = "parity-trace")]
+        let compact_top1 = !crate::parity_trace::enabled(LOGITS_CHECKPOINT);
+        #[cfg(not(feature = "parity-trace"))]
+        let compact_top1 = true;
+        match self.forward_with_readback(hidden, positions, compact_top1)? {
+            HeadReadback::Logits(logits) => Ok(crate::ops::argmax_f32(&logits) as u32),
+            #[cfg(feature = "vulkan")]
+            HeadReadback::Top1(id) => Ok(id),
+        }
+    }
+
+    fn forward_with_readback(
+        &mut self,
+        hidden: Vec<f32>,
+        positions: &[[usize; 3]],
+        compact_top1: bool,
+    ) -> Result<HeadReadback, String> {
         if positions.is_empty() || hidden.len() != positions.len() * WIDTH {
             return Err("PaddleOCR-VL decoder input shape mismatch".into());
         }
-        let logits = match &mut self.backend {
-            SessionBackend::Cpu(cpu) => cpu.forward(hidden, positions),
+        let output = match &mut self.backend {
+            SessionBackend::Cpu(cpu) => cpu.forward(hidden, positions).map(HeadReadback::Logits),
             #[cfg(feature = "vulkan")]
             SessionBackend::Vulkan(device) => match device
                 .as_mut()
                 .ok_or_else(|| "PaddleOCR-VL Vulkan decoder session failed".to_owned())?
-                .forward(&hidden, positions)
+                .forward(&hidden, positions, compact_top1)
             {
-                Ok(logits) => {
+                Ok(output) => {
                     if let Some(replay) = &mut self.fallback {
                         replay.append(hidden, positions);
                     }
-                    Ok(logits)
+                    Ok(output)
                 }
                 Err(error) => {
                     **device = None;
@@ -281,12 +319,17 @@ impl Session<'_, '_> {
                     )?;
                     let logits = cpu.replay(&mut replay.hidden, &replay.positions)?;
                     self.backend = SessionBackend::Cpu(Box::new(cpu));
-                    Ok(logits)
+                    Ok(HeadReadback::Logits(logits))
                 }
             },
         }?;
-        trace("paddleocr_vl.logits", None, &[VOCAB], &logits);
-        Ok(logits)
+        match &output {
+            HeadReadback::Logits(logits) if !compact_top1 => {
+                trace(LOGITS_CHECKPOINT, None, &[VOCAB], logits);
+            }
+            _ => (),
+        }
+        Ok(output)
     }
 }
 
@@ -465,6 +508,11 @@ mod tests {
             let norm: f64 = expected.iter().map(|&b| f64::from(b).powi(2)).sum();
             assert!((error / norm).sqrt() <= 0.003);
         };
+        let step_logits = |session: &mut Session<'_, '_>, id, position| {
+            session
+                .forward(model.embed(&[id]).unwrap(), &[[position; 3]])
+                .unwrap()
+        };
 
         let mut cache = DeviceCache::default();
         let mut cpu = model
@@ -478,8 +526,10 @@ mod tests {
             )
             .unwrap();
         let first = cpu.forward(hidden.clone(), &positions).unwrap();
-        let second = cpu.step(23, ROWS).unwrap();
-        let third = cpu.step(24, ROWS + 1).unwrap();
+        let second = step_logits(&mut cpu, 23, ROWS);
+        let third = step_logits(&mut cpu, 24, ROWS + 1);
+        let first_id = crate::ops::argmax_f32(&first) as u32;
+        let second_id = crate::ops::argmax_f32(&second) as u32;
         let mut cache = DeviceCache::default();
         for policy in [ComputePolicy::Vulkan, ComputePolicy::Auto] {
             let mut tested = model
@@ -487,7 +537,7 @@ mod tests {
                 .unwrap();
             inject(&mut tested, gpu::PREFILL_ROWS);
             let before = ctx.submission_count();
-            let result = tested.forward(hidden.clone(), &positions);
+            let result = tested.forward_top1(hidden.clone(), &positions);
             assert!(
                 ctx.submission_count() >= before + 2,
                 "failure must follow partial GPU work"
@@ -495,8 +545,8 @@ mod tests {
             if policy == ComputePolicy::Vulkan {
                 assert!(result.unwrap_err().contains("injected dense GPU failure"));
             } else {
-                compare(&result.unwrap(), &first);
-                compare(&tested.step(23, ROWS).unwrap(), &second);
+                assert_eq!(result.unwrap(), first_id);
+                compare(&step_logits(&mut tested, 23, ROWS), &second);
             }
         }
         let mut tested = model
@@ -511,8 +561,8 @@ mod tests {
             .unwrap();
         compare(&tested.forward(hidden, &positions).unwrap(), &first);
         inject(&mut tested, 0);
-        compare(&tested.step(23, ROWS).unwrap(), &second);
+        assert_eq!(tested.step_top1(23, ROWS).unwrap(), second_id);
         assert!(matches!(tested.backend, SessionBackend::Cpu(_)));
-        compare(&tested.step(24, ROWS + 1).unwrap(), &third);
+        compare(&step_logits(&mut tested, 24, ROWS + 1), &third);
     }
 }
