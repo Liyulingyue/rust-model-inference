@@ -43,6 +43,8 @@ pub(crate) mod qwen35;
 #[cfg(feature = "vulkan")]
 pub(crate) mod qwen4;
 #[cfg(feature = "vulkan")]
+pub(crate) mod qwen4_chain;
+#[cfg(feature = "vulkan")]
 pub(crate) mod timestral;
 #[cfg(feature = "vulkan")]
 pub(crate) mod weight_transpose;

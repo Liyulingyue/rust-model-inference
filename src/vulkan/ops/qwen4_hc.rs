@@ -523,6 +523,29 @@ impl HcLayerRuntime {
         self.mixers.len()
     }
 
+    /// The mixed block input, as the device sees it.
+    ///
+    /// The chain hands this region to the attention and expert runtimes,
+    /// which own their own arenas.
+    pub(crate) fn mixed_region(&self) -> ArenaRegion {
+        self.mixed
+    }
+
+    /// The block output the host hands to the device.
+    pub(crate) fn block_region(&self) -> ArenaRegion {
+        self.block
+    }
+
+    /// The arena this runtime records into.
+    pub(crate) fn arena(&self) -> &super::Qwen3Ops<'_> {
+        self.runtime.ops()
+    }
+
+    /// The width of one residual stream.
+    pub(crate) fn width(&self) -> usize {
+        self.width
+    }
+
     /// Time the stages of one mix on their own: the residual normalisation,
     /// the low-rank projection, the gate projection and the injection
     /// projection.
@@ -775,7 +798,7 @@ impl HcLayerRuntime {
     }
 
     /// Record the fold of the block output into the residual.
-    fn record_combine(
+    pub(crate) fn record_combine(
         &self,
         commands: &super::TokenCommands<'_>,
         rows: usize,
@@ -927,7 +950,7 @@ impl HcLayerRuntime {
     }
 
     /// Record the mix of the residual into a block input.
-    fn record_mix(
+    pub(crate) fn record_mix(
         &self,
         commands: &super::TokenCommands<'_>,
         rows: usize,

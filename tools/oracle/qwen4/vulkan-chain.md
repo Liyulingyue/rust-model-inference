@@ -1,0 +1,146 @@
+# Qwen4 Vulkan：设备链（一次提交覆盖一层）
+
+本文记录 Qwen4 的**设备链**：hyper-connection 的 mixer、稠密注意力的投影、递归（GDN）层
+和路由专家在**同一条 command buffer** 里记录，**一层两次提交**，层间的中间结果留在设备上。
+
+[整层上设备](vulkan-whole-layer.md)是方案；[层内 hyper-connection 设备化](vulkan-hc-layers.md)、
+[路由专家上设备](vulkan-moe.md)、[注意力投影上设备](vulkan-moe.md#注意力投影也搬上设备)是它的零件。
+本路径是 opt-in（`RMI_QWEN4_VULKAN_CHAIN=1`，`--compute auto`），默认仍是 CPU 权威路径。
+
+## 为什么要有它
+
+设备上的每段工作各自提交、各自等一次栅栏，而栅栏这一侧的代价与工作本身同量级：
+
+| 读什么 | 速率 |
+| --- | ---: |
+| 一次提交读 855 MB 的专家表 | 365 GB/s |
+| 每轮一次提交读 855 MB，轮间不空转 | 220 GB/s |
+| 每轮一次提交读 855 MB，轮间空转 1 ms | 16.9 GB/s |
+| 真模型：每层读 8 MB（8 个专家 × 1 MB） | ~11 GB/s |
+
+真模型每层只有 8 MB，读不满 DRAM 的流水线，于是每层 0.54 ms 里只有 0.11 ms 是真的读，
+**0.43 ms 是唤醒与调度**。颗粒度小是根因。
+
+既有分段路径（`RMI_QWEN4_VULKAN_HC_LAYERS` + `_MOE` + `_ATTN`）实测 **171 次提交 / forward**
+（4.2 次/层）；设备链是 **82 次 / forward（2 次/层）**：
+
+| 路径 | 每次 forward 的提交数 | 每次提交的 record 时间 | 设备侧总时间 |
+| --- | ---: | ---: | ---: |
+| 设备链 | 82 | 1.98 ms | 162 ms |
+| 既有分段（HC 层内 + MoE + 投影） | 171 | 0.711 ms | 121 ms |
+
+设备链的提交数少一半，每次提交里装的东西更多（多出来的 41 ms/forward 是设备上的 GDN，
+既有分段路径的 GDN 在 host 上）。
+
+## 路径长什么样
+
+```
+layer head: 折回上一层的 block → mix 出注意力的 block input →
+            交给投影（稠密层）或递归层（GDN）→ 投影 Q/K/V 或跑 GDN
+            [host: 稀疏注意力 / 什么都不做]
+layer tail: 折回注意力的输出 → mix 出专家的 block input →
+            交给专家 → 跑专家
+            [host: 共享专家]
+```
+
+- **残差常驻设备**：4 条 HC 残差流在设备的 HC arena 里，forward 开始时用 token embedding
+  播种一次，之后不再回 host（PLE 层除外，它要在 host 上读写残差，前后同步一次）。
+- **GDN 在设备上，状态也在设备上**：卷积状态与扫描状态留在 arena 里，来回搬比层本身还贵。
+  递归层的输出不回 host，直接交给 HC 的折回。
+- **跨 arena 的 hand-off 走设备**：三个 runtime 各有自己的 arena（`BatchedLinearRuntime`
+  各自持有 `Qwen3Ops`），交接用 `TokenCommands::copy_region` 记录一次 buffer copy，
+  数据不经 host，提交边界留在 host 真正需要数值的地方。
+  这不是[整层上设备](vulkan-whole-layer.md)里说的「共享 arena」，是它的等价但更小的做法：
+  共享 arena 仍然更干净，代价是要改四个 op 的区域分配。
+- **MTP 与本路径互斥**：draft 需要 host 侧的残差，而且要把递归状态退回去；设备上的状态
+  还不能回退，所以启用 MTP 时本路径被关闭（`session/qwen4_mtp.rs`）。
+
+## 数值边界
+
+设备链的 mixed 行与既有设备路径**逐位相同**（`qwen4.hc_mixed` 逐层对拍，40 层 max_abs = 0），
+所以链本身没有引入新的数值差异。
+
+与 host 的差异是既有的那一份：设备 HC 的 mix 是量化 GEMV、host 的是浮点 matmul，块输入差
+约 1 ulp；设备 MoE 的 int8 dot 的归约顺序也不同（2.6e-06）。逐层漂移：
+
+| 层 | CPU vs 设备链（max_abs） | CPU vs 仅设备 HC |
+| ---: | ---: | ---: |
+| 0 | 2.4e-07 | 2.4e-07 |
+| 1 | 1.7e-06 | 4.8e-07 |
+| 3 | 2.7e-06 | 4.8e-07 |
+| 4 | **4.0e-03** | 9.5e-07 |
+| 9 | 2.2e-02 | 3.2e-06 |
+
+第 4 层的跳变是 MoE 的 top-k 边界换掉了专家（量化边界上的不连续），与既有设备路径同源：
+设备链 = 设备 HC + 设备 MoE 的叠加，所以比「仅设备 HC」早几层翻转。
+
+**因此验收走统计口径**（`tools/oracle/qwen4/compare_moe_routing.py` 按 `(name, layer, step)`
+对拍），不要求整段文本逐字相同。
+
+## 真模型实测
+
+Qwen4-35B-A3B（ModelScope `unsloth` 的 Q8_0，两个分片 59,993,231,392 B），aarch64 +
+NVIDIA GB10 统一内存，16 线程，18 token 提示 + 32 token greedy。
+
+| 指标 | CPU | 设备链 | 差 |
+| --- | ---: | ---: | ---: |
+| prefill（18 行） | 0.90 s | 3.94 s | +338%（含 34.2 GB 权重上传 3–5 s） |
+| decode（31 次） | 2.72 s | 3.13 s | **+15%** |
+| 生成速度 | 11.4 t/s | 9.9 t/s | −13% |
+
+分段计时（每 token）：
+
+| 段 | CPU | 设备链 |
+| --- | ---: | ---: |
+| 注意力（host） | 24.9 ms | **3.5 ms** |
+| MoE（含设备尾提交 + host 共享专家） | 27.0 ms | 30.0 ms |
+| HC mix（host） | 11.4 ms | 0（设备） |
+| 词表投影（host） | 6.6 ms | 6.3 ms |
+| 其它（含每层的 head/tail 提交） | 0.8 ms | 39.2 ms |
+| forward wall | ~72 ms | 79–88 ms |
+
+**设备链把 host 的注意力段从 24.9 ms 压到 3.5 ms**（30/40 层是 GDN 递归层，现在在设备上，
+host 只剩 10 层稠密注意力的稀疏部分），但**端到端仍比 CPU 慢 15%**，账在三处：
+
+1. **设备做同样的活更慢**：设备侧 162 ms/forward，host 侧同样的活约 120 ms。差在
+   hyper-connection 的 mixer：单行 GEMV 撑不满设备，权重带宽只有 10.9 GB/s，而 host 的
+   16 线程浮点 matmul 是 27.2 GB/s（[层内 HC 设备化](vulkan-hc-layers.md)）。
+2. **每层两次提交的固定开销**：82 次提交 × ~0.2 ms ≈ 16 ms/token。
+3. **设备的读取仍在「空转」区间**：host 只在 10 层稠密注意力上做事，其余 30 层 host 全闲，
+   设备与 host 仍然交替。
+
+## 还没做到的
+
+1. **一次提交覆盖多层**。现在的两次提交是 host 的稀疏注意力切出来的：Q/K/V 要回 host 做
+   归一化、RoPE、KV cache 与选块后的归约，专家的输出要回 host 加共享专家。
+   把这两块搬到设备上（[整层上设备](vulkan-whole-layer.md)的第 3、4 步）之后，连续多层才能
+   进同一条 command buffer，设备的读取才能离开「空转」区间。
+   **这是下一步，也是唯一能兑现「一次提交覆盖多层」的那一步。**
+2. **共享 arena**。现在三个 runtime 各有一块 arena，交接用设备内的 buffer copy。
+   共享 arena（像 Qwen3.5 的 `Qwen35ArenaLayout`）更干净，但要改四个 op 的区域分配。
+3. **递归状态的回退**。MTP 的 draft 会把递归层再跑一遍，设备上的卷积/扫描状态还不能退回去，
+   所以本路径与 MTP 互斥。Qwen3.5 侧已有现成答案（`commit_shadow_recurrent_state`、
+   `restore_recurrent_state`、recurrent capture）。
+4. **稀疏注意力的块选择**仍在 host，块数每个 token 不同，host 与设备要按同样的规则算。
+
+## 复现入口
+
+```bash
+# 设备链（一次提交覆盖一层）
+RMI_QWEN4_VULKAN_CHAIN=1 <cli> --model <gguf> --prompt '你好，请介绍一下你自己。' \
+  --max-tokens 32 --temp 0 --compute auto --max-context 128 --threads 16
+
+# 提交数与每次提交的分解
+RUST_GPU_SUBMIT_TRACE=1 <cli> --model <gguf> --max-tokens 2 --compute auto
+
+# host 侧的分账（注意力 / MoE / HC / 词表投影）
+RMI_QWEN4_STAGE_TRACE=1 <cli> --model <gguf> --prompt '你好' --max-tokens 32 --compute cpu
+
+# 逐层 mixed 行对拍（CPU vs 设备链）
+RMI_PARITY_TRACE=$OUT/cpu.jsonl RMI_PARITY_FILTER=qwen4.hc_mixed \
+  <cli> --model <gguf> --prompt '你好' --max-tokens 1 --compute cpu
+RMI_QWEN4_VULKAN_CHAIN=1 RMI_PARITY_TRACE=$OUT/chain.jsonl RMI_PARITY_FILTER=qwen4.hc_mixed \
+  <cli> --model <gguf> --prompt '你好' --max-tokens 1 --compute auto
+```
+
+trace 文件是追加写的，多轮对照前先删掉输出目录。

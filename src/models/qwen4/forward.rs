@@ -89,6 +89,10 @@ fn add_stage_time(slot: fn(&mut StageTimings) -> &mut u64, started: std::time::I
 
 /// Report the stage split of one forward and start a new account.
 fn report_stage_timings(forward_started: std::time::Instant) {
+    // The submission trace is the device's own account of the forward: how
+    // many submissions it took and how long each part of one took.
+    #[cfg(feature = "vulkan")]
+    crate::vulkan::dump_submit_trace();
     if !stage_trace_enabled() {
         return;
     }
@@ -390,6 +394,178 @@ fn device_attn_init(scratch: &mut Qwen35Scratchpad, trunk: &HybridTrunk<'_>) -> 
     attention.init(trunk, DEVICE_MAX_ROWS)
 }
 
+/// The device chain, when the opt-in asks for it.
+#[cfg(feature = "vulkan")]
+fn device_chain(scratch: &Qwen35Scratchpad) -> bool {
+    scratch
+        .qwen4
+        .as_ref()
+        .and_then(|q| q.vulkan_chain.as_ref())
+        .is_some()
+}
+
+/// Build the device runtimes and seed the device residual.
+#[cfg(feature = "vulkan")]
+fn device_chain_seed(
+    scratch: &mut Qwen35Scratchpad,
+    trunk: &HybridTrunk<'_>,
+    rows: usize,
+    embedding: &[f32],
+) -> Result<(), String> {
+    let Some(qwen4) = scratch.qwen4.as_mut() else {
+        return Ok(());
+    };
+    let Some(chain) = qwen4.vulkan_chain.as_mut() else {
+        return Ok(());
+    };
+    chain.init(trunk, DEVICE_MAX_ROWS)?;
+    chain.init_res(rows, embedding)?;
+    Ok(())
+}
+
+/// The head of a layer on the device chain.
+///
+/// Folds the pending block into the residual, mixes the attention block
+/// input and projects it, all in one submission. Returns the mixed row the
+/// host needs for the sparse attention.
+#[cfg(feature = "vulkan")]
+fn device_chain_head(
+    scratch: &mut Qwen35Scratchpad,
+    rows: usize,
+    layer: usize,
+    block: &[f32],
+) -> Result<Option<Vec<f32>>, String> {
+    let Some(qwen4) = scratch.qwen4.as_mut() else {
+        return Ok(None);
+    };
+    let Some(chain) = qwen4.vulkan_chain.as_mut() else {
+        return Ok(None);
+    };
+    chain.layer_head(rows, layer, block)?;
+    let mixed = chain.read_mixed(rows)?;
+    Ok(Some(mixed))
+}
+
+/// Read the projections the head produced.
+#[cfg(feature = "vulkan")]
+fn device_chain_read_qkv(
+    scratch: &mut Qwen35Scratchpad,
+    rows: usize,
+    q_dim: usize,
+    k_dim: usize,
+    v_dim: usize,
+) -> Result<bool, String> {
+    let Qwen35Scratchpad {
+        qwen4,
+        q_buf,
+        k_buf,
+        v_buf,
+        ..
+    } = scratch;
+    let Some(chain) = qwen4.as_mut().and_then(|q| q.vulkan_chain.as_mut()) else {
+        return Ok(false);
+    };
+    chain.read_qkv(
+        rows,
+        &mut q_buf[..rows * q_dim],
+        &mut k_buf[..rows * k_dim],
+        &mut v_buf[..rows * v_dim],
+    )?;
+    Ok(true)
+}
+
+/// The tail of a layer on the device chain.
+///
+/// Folds the attention output into the residual, mixes the expert block
+/// input and runs the experts, all in one submission.
+#[cfg(feature = "vulkan")]
+fn device_chain_tail(
+    scratch: &mut Qwen35Scratchpad,
+    rows: usize,
+    layer: usize,
+    attn_out: Option<&[f32]>,
+) -> Result<bool, String> {
+    let Some(qwen4) = scratch.qwen4.as_mut() else {
+        return Ok(false);
+    };
+    let Some(chain) = qwen4.vulkan_chain.as_mut() else {
+        return Ok(false);
+    };
+    chain.layer_tail(rows, layer, attn_out)?;
+    Ok(true)
+}
+
+/// Read the routed output and the expert block input back.
+///
+/// The routed output lands in the scratch buffer; the block input is the
+/// mixed row the shared expert needs.
+#[cfg(feature = "vulkan")]
+fn device_chain_read_experts(
+    scratch: &mut Qwen35Scratchpad,
+    rows: usize,
+    width: usize,
+) -> Result<Option<Vec<f32>>, String> {
+    let Qwen35Scratchpad { qwen4, buf, .. } = scratch;
+    let Some(chain) = qwen4.as_mut().and_then(|q| q.vulkan_chain.as_mut()) else {
+        return Ok(None);
+    };
+    let mixed = chain.read_mixed(rows)?;
+    chain.read_moe(rows, &mut buf[..rows * width])?;
+    Ok(Some(mixed))
+}
+
+/// Fold the pending block output into the device residual on its own.
+///
+/// The PLE layer reads and writes the residual on the host, so the fold that
+/// precedes it cannot wait for the next layer's head.
+#[cfg(feature = "vulkan")]
+fn device_chain_flush(
+    scratch: &mut Qwen35Scratchpad,
+    rows: usize,
+    block: &[f32],
+) -> Result<bool, String> {
+    let Some(qwen4) = scratch.qwen4.as_mut() else {
+        return Ok(false);
+    };
+    let Some(chain) = qwen4.vulkan_chain.as_mut() else {
+        return Ok(false);
+    };
+    chain.flush_pending(rows, block)?;
+    Ok(true)
+}
+
+/// Read the device residual back for the paths that need it on the host.
+#[cfg(feature = "vulkan")]
+fn device_chain_read_res(
+    scratch: &mut Qwen35Scratchpad,
+    rows: usize,
+) -> Result<Option<Vec<f32>>, String> {
+    let Some(qwen4) = scratch.qwen4.as_mut() else {
+        return Ok(None);
+    };
+    let Some(chain) = qwen4.vulkan_chain.as_mut() else {
+        return Ok(None);
+    };
+    Ok(Some(chain.read_res(rows)?))
+}
+
+/// Write the host residual back after the host changed it.
+#[cfg(feature = "vulkan")]
+fn device_chain_write_res(
+    scratch: &mut Qwen35Scratchpad,
+    rows: usize,
+    residual: &[f32],
+) -> Result<bool, String> {
+    let Some(qwen4) = scratch.qwen4.as_mut() else {
+        return Ok(false);
+    };
+    let Some(chain) = qwen4.vulkan_chain.as_mut() else {
+        return Ok(false);
+    };
+    chain.write_res(rows, residual)?;
+    Ok(true)
+}
+
 impl<'a> HybridTrunk<'a> {
     /// Qwen4's forward: four residual streams, hyper-connection mixers,
     /// PLE injection and the shared attention / MoE kernels.
@@ -452,6 +628,14 @@ impl<'a> HybridTrunk<'a> {
         device_attn_init(scratch, self)?;
         #[cfg(not(feature = "vulkan"))]
         let device_layers = false;
+        // The device chain owns the residual for the whole layer stack too.
+        #[cfg(feature = "vulkan")]
+        let device_chain = device_chain(scratch);
+        #[cfg(feature = "vulkan")]
+        if device_chain {
+            let embedding = scratch.x[..n_tokens * n_embd].to_vec();
+            device_chain_seed(scratch, self, n_tokens, &embedding)?;
+        }
         if !device_layers {
             {
                 let qs = scratch.qwen4.as_mut().unwrap();
@@ -470,6 +654,15 @@ impl<'a> HybridTrunk<'a> {
                 // The PLE layer reads and writes the residual on the host,
                 // so the device state has to meet it there.
                 #[cfg(feature = "vulkan")]
+                if device_chain {
+                    // The fold of the previous layer cannot wait for this
+                    // layer's head: the PLE layer needs the residual now.
+                    let block = scratch.buf[..n_tokens * n_embd].to_vec();
+                    device_chain_flush(scratch, n_tokens, &block)?;
+                    let residual = device_chain_read_res(scratch, n_tokens)?.unwrap();
+                    copy_residual(scratch, &residual);
+                }
+                #[cfg(feature = "vulkan")]
                 if device_layers {
                     let residual = device_read_res(scratch, n_tokens)?.unwrap();
                     copy_residual(scratch, &residual);
@@ -479,6 +672,11 @@ impl<'a> HybridTrunk<'a> {
                 self.forward_qwen4_ple(il, n_tokens, base, scratch, pool)?;
                 #[cfg(feature = "parity-trace")]
                 trace_residual("qwen4.hc_res_ple_out", il, n_tokens, hc, n_embd, scratch);
+                #[cfg(feature = "vulkan")]
+                if device_chain {
+                    let residual = scratch.qwen4.as_ref().unwrap().hc_res.clone();
+                    device_chain_write_res(scratch, n_tokens, &residual)?;
+                }
                 #[cfg(feature = "vulkan")]
                 if device_layers {
                     let residual = scratch.qwen4.as_ref().unwrap().hc_res.clone();
@@ -501,6 +699,11 @@ impl<'a> HybridTrunk<'a> {
         }
 
         // The final mixer runs on the host, so the residual comes back.
+        #[cfg(feature = "vulkan")]
+        if device_chain {
+            let residual = device_chain_read_res(scratch, n_tokens)?.unwrap();
+            copy_residual(scratch, &residual);
+        }
         #[cfg(feature = "vulkan")]
         if device_layers {
             let residual = device_read_res(scratch, n_tokens)?.unwrap();
@@ -604,6 +807,25 @@ impl<'a> HybridTrunk<'a> {
             .ok_or_else(|| format!("Qwen4 layer {il} has no HC weights"))?;
         if recurrent && !need_branch_output {
             return Err("Qwen4 draft cache replay requires a dense attention layer".into());
+        }
+        // The device chain owns the layer's device work: the mixers, the
+        // projections and the experts go into two submissions, and the host
+        // keeps the sparse attention and the shared expert between them.
+        #[cfg(feature = "vulkan")]
+        if device_chain(scratch) {
+            return self.forward_qwen4_block_chain(
+                layer,
+                il,
+                cache_slot,
+                cache_layers,
+                recurrent,
+                base,
+                kv_cache,
+                scratch,
+                pool,
+                mrope_positions,
+                need_branch_output,
+            );
         }
         let mix_started = std::time::Instant::now();
         let (mixed, inject) = {
@@ -829,6 +1051,168 @@ impl<'a> HybridTrunk<'a> {
         } else {
             add_stage_time(|t| &mut t.device_us, combine_started);
         }
+        Ok(())
+    }
+
+    /// One block of the device chain.
+    ///
+    /// The device owns the mixers, the projections and the experts; the host
+    /// keeps the sparse attention (the normalisation, the rotary embedding,
+    /// the cache and the reduction over the selected blocks) and the shared
+    /// expert. Those two are what the two submissions are cut around.
+    #[cfg(feature = "vulkan")]
+    #[allow(clippy::too_many_arguments)]
+    fn forward_qwen4_block_chain(
+        &self,
+        layer: &crate::models::qwen35::trunk::weights::Qwen35LayerWeights<'a>,
+        il: usize,
+        cache_slot: usize,
+        cache_layers: usize,
+        recurrent: bool,
+        base: usize,
+        kv_cache: &mut KvCache,
+        scratch: &mut Qwen35Scratchpad,
+        pool: &ComputePool,
+        mrope_positions: &[[usize; 4]],
+        need_branch_output: bool,
+    ) -> Result<(), String> {
+        let cfg = &self.config;
+        let n_embd = cfg.n_embd;
+        let n_tokens = mrope_positions.len();
+        let ql = layer
+            .qwen4
+            .as_ref()
+            .ok_or_else(|| format!("Qwen4 layer {il} has no HC weights"))?;
+
+        // The head: fold the pending block into the residual, mix the
+        // attention block input and project it. One submission.
+        let block: Vec<f32> = if il == 0 {
+            Vec::new()
+        } else {
+            scratch.buf[..n_tokens * n_embd].to_vec()
+        };
+        let mixed = device_chain_head(scratch, n_tokens, il, &block)?
+            .ok_or("the device chain disappeared")?;
+        #[cfg(feature = "parity-trace")]
+        if crate::parity_trace::enabled("qwen4.hc_mixed") {
+            crate::parity_trace::report(crate::parity_trace::checkpoint_rows(
+                "qwen4.hc_mixed",
+                Some(il),
+                &[n_tokens, n_embd],
+                &mixed,
+            ));
+        }
+        let input = &mixed;
+
+        let attention_started = std::time::Instant::now();
+        let attn_out = if recurrent {
+            // The recurrent layer ran on the device, with its state there:
+            // its output never comes back to the host.
+            None
+        } else {
+            let n_embd_head = cfg.n_embd_head();
+            let q_dim = n_embd_head * cfg.n_head * 2;
+            let k_dim = n_embd_head * cfg.n_head_kv;
+            let v_dim = n_embd_head * cfg.n_head_kv;
+            // The projections came out of the device's head submission, so
+            // the host reads them instead of projecting them again.
+            device_chain_read_qkv(scratch, n_tokens, q_dim, k_dim, v_dim)?;
+            scratch.qwen4.as_mut().unwrap().chain_projected = true;
+            let selected = if let Some(qsa) = &ql.qsa {
+                let cache = &mut scratch.qwen4.as_mut().unwrap().qsa[cache_slot];
+                if need_branch_output {
+                    Some(qsa.select(
+                        cache,
+                        &mut scratch.prepared,
+                        input,
+                        base,
+                        mrope_positions,
+                        cfg,
+                        pool,
+                    )?)
+                } else {
+                    qsa.append_keys(
+                        cache,
+                        &mut scratch.prepared,
+                        input,
+                        base,
+                        mrope_positions,
+                        cfg,
+                        pool,
+                    )?;
+                    None
+                }
+            } else {
+                None
+            };
+            let out = self.forward_dense_attn_layer_with(
+                layer,
+                il,
+                cache_slot,
+                cache_layers,
+                input,
+                n_tokens,
+                kv_cache,
+                scratch,
+                pool,
+                mrope_positions,
+                Some(base),
+                self.interleaved_mrope,
+                None,
+                selected.as_deref(),
+                !need_branch_output,
+                #[cfg(feature = "parity-trace")]
+                false,
+            );
+            scratch.qwen4.as_mut().unwrap().chain_projected = false;
+            Some(out)
+        };
+        add_stage_time(|t| &mut t.attention_us, attention_started);
+
+        if !need_branch_output {
+            // Only original KV/indexer rows are visible to later draft rows.
+            return Ok(());
+        }
+
+        // The tail: fold the attention output into the residual, mix the
+        // expert block input and run the experts. One submission.
+        let moe_started = std::time::Instant::now();
+        device_chain_tail(scratch, n_tokens, il, attn_out.as_deref())?;
+        let moe = layer
+            .moe
+            .as_ref()
+            .ok_or_else(|| format!("Qwen4 layer {il} has no routed experts"))?;
+        let moe_cfg = cfg
+            .moe
+            .as_ref()
+            .ok_or("Qwen4 requires qwen35moe expert parameters")?;
+        let expert_input = device_chain_read_experts(scratch, n_tokens, n_embd)?
+            .ok_or("the device chain disappeared")?;
+        // The shared expert is the host's: the device's routed output is the
+        // routed term, and the shared term is added to it here with the same
+        // code the host path uses, so both paths see the same number.
+        for token in 0..n_tokens {
+            let row = &expert_input[token * n_embd..(token + 1) * n_embd];
+            let target = &mut scratch.buf[token * n_embd..(token + 1) * n_embd];
+            let gate = crate::models::qwen35::trunk::moe::shared_expert_gate(
+                moe,
+                row,
+                &mut scratch.prepared,
+                pool,
+            )?;
+            crate::models::qwen35::trunk::moe::add_shared_expert(
+                moe,
+                moe_cfg,
+                row,
+                target,
+                &mut scratch.prepared,
+                pool,
+                gate,
+                il,
+                base + token,
+            )?;
+        }
+        add_stage_time(|t| &mut t.moe_us, moe_started);
         Ok(())
     }
 
