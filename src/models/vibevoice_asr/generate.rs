@@ -21,6 +21,21 @@ use crate::models::vibevoice_asr::encoder::{SpeechConnector, TokenizerEncoder};
 use crate::models::vibevoice_asr::llm::{AsrInputRow, AsrLlmSession, VibeVoiceAsrLlm};
 
 pub const DEFAULT_MAX_NEW_TOKENS_PER_CHUNK: usize = 256;
+/// The official offline checkpoint's generation cap (`max_new_tokens` in the
+/// upstream `demo/vibevoice_asr_inference_from_file.py`).
+pub const DEFAULT_MAX_NEW_TOKENS_OFFLINE: usize = 512;
+
+/// The upstream `AudioNormalizer` target level (-25 dBFS) and its epsilon.
+const NORMALIZE_TARGET_DB_FS: f64 = -25.0;
+const NORMALIZE_EPS: f64 = 1e-6;
+
+/// The offline (non-streaming) checkpoint's system prompt, verbatim from the
+/// upstream `VibeVoiceASRProcessor.SYSTEM_PROMPT`.
+const OFFLINE_SYSTEM_PROMPT: &str =
+    "You are a helpful assistant that transcribes audio input into text output in JSON format.";
+
+/// The keys the offline checkpoint is asked to fill in, in the upstream order.
+const OFFLINE_KEYS: [&str; 4] = ["Start time", "End time", "Speaker ID", "Content"];
 
 #[derive(Debug, Clone)]
 pub struct TranscribeOptions {
@@ -156,6 +171,13 @@ fn standard_normal<R: Rng + ?Sized>(rng: &mut R) -> f32 {
     (magnitude * angle.sin()) as f32
 }
 
+/// One gaussian sample of the acoustic latent noise, as the official
+/// `LatentDistribution.sample("gaussian")` draws it: a single scalar for the
+/// whole batch, scaled by `fix_std / 0.8`.
+fn latent_noise_scale<R: Rng + ?Sized>(scale: f32, rng: &mut R) -> f32 {
+    standard_normal(rng) * scale
+}
+
 fn resolve_special_token(tokenizer: &BPETokenizer, literal: &str) -> Result<u32, String> {
     tokenizer
         .token_id(literal)
@@ -197,6 +219,65 @@ pub(crate) fn validate_audio_samples(samples: &[f32]) -> Result<(), String> {
         return Err("audio contains non-finite samples".into());
     }
     Ok(())
+}
+
+/// The upstream `AudioNormalizer`: scale the audio to -25 dBFS, then pull it
+/// back below full scale.
+///
+/// The upstream `VibeVoiceASRProcessor` normalizes the whole utterance
+/// before encoding it, and only when the checkpoint asks for it. The
+/// streaming checkpoints publish `normalize_audio: false`; the offline one
+/// ships no `preprocessor_config.json`, so the processor's default of `true`
+/// applies. Mirroring it here keeps our features numerically identical to
+/// the official ones.
+///
+/// The formulas come from
+/// `vibevoice/processor/audio_utils.py::AudioNormalizer`:
+/// `scalar = 10^(target_dB_FS/20) / (rms + eps)` and, when the peak exceeds
+/// full scale, a second division by `peak + eps`.
+fn normalize_audio_level(samples: &mut [f32], target_db_fs: f64, eps: f64) {
+    if samples.is_empty() {
+        return;
+    }
+    let sum_squares: f64 = samples
+        .iter()
+        .map(|value| f64::from(*value) * f64::from(*value))
+        .sum();
+    let rms = (sum_squares / samples.len() as f64).sqrt();
+    let scalar = 10f64.powf(target_db_fs / 20.0) / (rms + eps);
+    for value in samples.iter_mut() {
+        *value = (f64::from(*value) * scalar) as f32;
+    }
+    let peak = samples
+        .iter()
+        .fold(0.0f64, |peak, value| peak.max(f64::from(value.abs())));
+    if peak > 1.0 {
+        let scale = 1.0 / (peak + eps);
+        for value in samples.iter_mut() {
+            *value = (f64::from(*value) * scale) as f32;
+        }
+    }
+}
+
+/// Normalize the audio when the checkpoint asks for it, and dump the result
+/// when `VIBEVOICE_ASR_DUMP_NORMALIZED` names a file.
+///
+/// The dump is what the parity test compares against the upstream
+/// processor's own normalization.
+fn normalize_audio_if_requested(config: &VibeVoiceAsrConfig, samples: &mut [f32]) {
+    if !config.normalize_audio {
+        return;
+    }
+    normalize_audio_level(samples, NORMALIZE_TARGET_DB_FS, NORMALIZE_EPS);
+    if let Some(path) = std::env::var_os("VIBEVOICE_ASR_DUMP_NORMALIZED") {
+        let bytes: Vec<u8> = samples
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        if let Err(error) = std::fs::write(path, bytes) {
+            eprintln!("[debug] failed to dump the normalized audio: {error}");
+        }
+    }
 }
 
 fn streaming_windows(
@@ -256,8 +337,12 @@ pub fn transcribe_streaming(
     if input_sample_rate == 0 {
         return Err("input_sample_rate must be greater than zero".into());
     }
-    let samples = resample_to_model_rate(samples, input_sample_rate, config.sample_rate);
+    let mut samples = resample_to_model_rate(samples, input_sample_rate, config.sample_rate);
     validate_audio_samples(&samples)?;
+    // The upstream processor normalizes the whole utterance before it is
+    // chunked, so the level is a property of the utterance and not of the
+    // window.
+    normalize_audio_if_requested(config, &mut samples);
 
     let speech_start = resolve_special_token(&model.tokenizer, "<|object_ref_start|>")?;
     let speech_end = resolve_special_token(&model.tokenizer, "<|object_ref_end|>")?;
@@ -334,14 +419,7 @@ pub fn transcribe_streaming(
             window.resize(window_samples, 0.0);
         }
 
-        let frame_noise = noise_scale.map(|scale| {
-            // per-window scalar: randn·(fix_std/0.8)
-            let u1: f64 = f64::from(rng.gen::<f32>()).max(1e-9);
-            let u2: f32 = rng.gen();
-            let magnitude = (-2.0 * u1.ln()).sqrt();
-            let angle = std::f64::consts::TAU * f64::from(u2);
-            (magnitude * angle.sin() * scale as f64) as f32
-        });
+        let frame_noise = noise_scale.map(|scale| latent_noise_scale(scale, &mut rng));
         let features = model.encode_window(&window, frame_noise, &mut rng)?;
         let frames = features.len() / config.llm_hidden_size;
         if frames != audio_rows || features.len() != frames * config.llm_hidden_size {
@@ -375,6 +453,149 @@ pub fn transcribe_streaming(
     Ok(transcript)
 }
 
+// --------------------------------------------------------------------------- //
+// offline (non-streaming) checkpoint
+// --------------------------------------------------------------------------- //
+
+/// The offline checkpoint's prompt, split around the audio placeholder run.
+///
+/// The upstream `VibeVoiceASRProcessor` renders a chat template with the
+/// system prompt, then a user turn whose content is
+/// `<|object_ref_start|>` + one `<|box_start|>` per latent frame +
+/// `<|object_ref_end|>` + the duration line. The placeholder run is replaced
+/// by the projected audio features, so the token ids around it are fixed and
+/// only their count depends on the audio.
+pub fn build_offline_prompt(
+    tokenizer: &BPETokenizer,
+    duration_seconds: f64,
+    context_info: Option<&str>,
+) -> Result<(Vec<u32>, Vec<u32>), String> {
+    let options = EncodeOptions {
+        add_special: false,
+        parse_special: true,
+    };
+    let prefix = format!(
+        "<|im_start|>system\n{OFFLINE_SYSTEM_PROMPT}<|im_end|>\n<|im_start|>user\n<|object_ref_start|>"
+    );
+    let keys = OFFLINE_KEYS.join(", ");
+    let suffix = match context_info
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(info) => format!(
+            "<|object_ref_end|>\nThis is a {duration_seconds:.2} seconds audio, with extra info: \
+             {info}\n\nPlease transcribe it with these keys: {keys}<|im_end|>\n"
+        ),
+        None => format!(
+            "<|object_ref_end|>\nThis is a {duration_seconds:.2} seconds audio, please transcribe \
+             it with these keys: {keys}<|im_end|>\n"
+        ),
+    };
+    Ok((
+        tokenizer.encode(&prefix, options),
+        tokenizer.encode(&suffix, options),
+    ))
+}
+
+/// Transcribe a whole utterance in one pass (the offline checkpoint).
+///
+/// The audio is encoded once, the projected features replace the
+/// `<|box_start|>` placeholder run in the prompt, and the decoder runs greedy
+/// until EOS. This mirrors the upstream `VibeVoiceASRForConditionalGeneration`
+/// `generate()` path, not the streaming one.
+pub fn transcribe_offline(
+    model: &VibeVoiceAsrModel,
+    samples: &[f32],
+    input_sample_rate: usize,
+    options: &TranscribeOptions,
+) -> Result<String, String> {
+    let config = &model.config;
+    if options.max_new_tokens_per_chunk == 0 {
+        return Err("max_new_tokens_per_chunk must be greater than zero".into());
+    }
+    if input_sample_rate == 0 {
+        return Err("input_sample_rate must be greater than zero".into());
+    }
+    let mut samples = resample_to_model_rate(samples, input_sample_rate, config.sample_rate);
+    validate_audio_samples(&samples)?;
+    // The upstream processor normalizes the whole utterance before it is
+    // encoded.
+    normalize_audio_if_requested(config, &mut samples);
+
+    let eos = model
+        .tokenizer
+        .eos_id()
+        .ok_or("tokenizer metadata is missing eos_token_id")?;
+
+    let frames = config.latent_frames_ceil(samples.len());
+    if frames == 0 {
+        return Err("audio encoded to zero latent frames".into());
+    }
+
+    let mut rng = match options.seed {
+        Some(seed) => rand::rngs::StdRng::seed_from_u64(seed),
+        None => rand::rngs::StdRng::from_entropy(),
+    };
+    let noise_scale = if options.deterministic_latents || config.acoustic_std_dist_type == "none" {
+        None
+    } else {
+        Some(config.acoustic_fix_std / 0.8)
+    };
+    // The offline path encodes the whole utterance as one batch, so the
+    // gaussian latent noise is a single scalar for the whole audio.
+    let frame_noise = noise_scale.map(|scale| latent_noise_scale(scale, &mut rng));
+    let features = model.encode_window(&samples, frame_noise, &mut rng)?;
+    if features.len() != frames * config.llm_hidden_size {
+        let produced = features.len() / config.llm_hidden_size;
+        return Err(format!(
+            "VibeVoice encoder produced {produced} rows; expected {frames}"
+        ));
+    }
+
+    let duration_seconds = samples.len() as f64 / config.sample_rate as f64;
+    let (prefix_ids, suffix_ids) = build_offline_prompt(
+        &model.tokenizer,
+        duration_seconds,
+        options.context_info.as_deref(),
+    )?;
+
+    let capacity = prefix_ids
+        .len()
+        .checked_add(frames)
+        .and_then(|rows| rows.checked_add(suffix_ids.len()))
+        .and_then(|rows| rows.checked_add(options.max_new_tokens_per_chunk))
+        .and_then(|rows| rows.checked_add(1))
+        .ok_or("VibeVoice ASR session capacity overflow")?;
+    if capacity > model.llm.config.n_ctx {
+        return Err(format!(
+            "VibeVoice ASR requires {capacity} context rows, model limit is {}",
+            model.llm.config.n_ctx
+        ));
+    }
+
+    let mut session = AsrLlmSession::new(&model.llm, capacity)?;
+    for &token in &prefix_ids {
+        session.forward_step(AsrInputRow::Token(token))?;
+    }
+    for row in features.chunks_exact(config.llm_hidden_size) {
+        session.forward_step(AsrInputRow::Embedding(row))?;
+    }
+    for &token in &suffix_ids {
+        session.forward_step(AsrInputRow::Token(token))?;
+    }
+
+    let mut tokens: Vec<u32> = Vec::new();
+    for _ in 0..options.max_new_tokens_per_chunk {
+        let next = session.sample_argmax()?;
+        if next == eos {
+            break;
+        }
+        tokens.push(next);
+        session.forward_step(AsrInputRow::Token(next))?;
+    }
+    Ok(model.tokenizer.decode(&tokens, false))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -405,5 +626,76 @@ mod tests {
         assert!(validate_audio_samples(&[0.0, f32::NAN]).is_err());
         assert!(validate_audio_samples(&[0.0, f32::INFINITY]).is_err());
         assert!(validate_audio_samples(&[0.0, -0.5, 1.0]).is_ok());
+    }
+
+    /// The upstream `AudioNormalizer` scales the audio to -25 dBFS. The
+    /// reference values come from the numpy transcription of
+    /// `vibevoice/processor/audio_utils.py::AudioNormalizer`.
+    #[test]
+    fn level_normalization_matches_the_upstream_formula() {
+        // a 1 s 440 Hz tone at amplitude 0.1: rms = 0.1 / sqrt(2)
+        let samples: Vec<f32> = (0..24_000)
+            .map(|index| {
+                let t = index as f64 / 24_000.0;
+                (0.1 * (2.0 * std::f64::consts::PI * 440.0 * t).sin()) as f32
+            })
+            .collect();
+        let mut normalized = samples.clone();
+        normalize_audio_level(&mut normalized, NORMALIZE_TARGET_DB_FS, NORMALIZE_EPS);
+
+        let rms = (samples
+            .iter()
+            .map(|v| f64::from(*v) * f64::from(*v))
+            .sum::<f64>()
+            / samples.len() as f64)
+            .sqrt();
+        let scalar = 10f64.powf(NORMALIZE_TARGET_DB_FS / 20.0) / (rms + NORMALIZE_EPS);
+        let expected_rms = rms * scalar;
+        let got_rms = (normalized
+            .iter()
+            .map(|v| f64::from(*v) * f64::from(*v))
+            .sum::<f64>()
+            / normalized.len() as f64)
+            .sqrt();
+        // -25 dBFS is 0.05623 in amplitude terms
+        assert!(
+            (got_rms - expected_rms).abs() < 1e-6,
+            "rms {got_rms} != {expected_rms}"
+        );
+        assert!((got_rms - 0.05623413).abs() < 1e-6, "rms {got_rms}");
+    }
+
+    /// A loud signal is pulled back below full scale, like the upstream
+    /// `avoid_clipping` step.
+    #[test]
+    fn level_normalization_avoids_clipping() {
+        let mut samples = vec![0.9f32; 100];
+        samples[0] = 1.0;
+        normalize_audio_level(&mut samples, NORMALIZE_TARGET_DB_FS, NORMALIZE_EPS);
+        let peak = samples.iter().fold(0.0f32, |p, v| p.max(v.abs()));
+        assert!(peak <= 1.0, "peak {peak} exceeds full scale");
+    }
+
+    /// Normalizing is level-invariant: the same waveform at a different gain
+    /// lands on the same normalized samples.
+    #[test]
+    fn level_normalization_is_gain_invariant() {
+        let base: Vec<f32> = (0..1000).map(|index| (index as f32 * 0.01).sin()).collect();
+        let mut quiet = base.clone();
+        let mut loud = base.clone();
+        for value in quiet.iter_mut() {
+            *value *= 0.25;
+        }
+        for value in loud.iter_mut() {
+            *value *= 4.0;
+        }
+        normalize_audio_level(&mut quiet, NORMALIZE_TARGET_DB_FS, NORMALIZE_EPS);
+        normalize_audio_level(&mut loud, NORMALIZE_TARGET_DB_FS, NORMALIZE_EPS);
+        for (index, (left, right)) in quiet.iter().zip(&loud).enumerate() {
+            assert!(
+                (left - right).abs() < 1e-6,
+                "sample {index}: {left} != {right}"
+            );
+        }
     }
 }

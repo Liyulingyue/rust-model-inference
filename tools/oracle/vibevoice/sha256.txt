@@ -21,3 +21,51 @@ ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910      2776833  v
 d0a4c6e0954c94843fae3c966a7d0b52c7b8c0787fba5731733e6ab602245b88          713  added_tokens.json
 badef858f0481ccaea85cf86879737f1397c61d0385cdc9b785b657407606e02         9330  tokenizer_config.json
 cf263f1a86f252cae2cef55ca02f001fecefc92646016f0ed2f7349238b8504d         1177  special_tokens_map.json
+
+# microsoft/VibeVoice-ASR-Streaming-1.5B — the pinned source checkpoint
+#
+# ModelScope repo: microsoft/VibeVoice-ASR-Streaming-1.5B  (master, 2026-12-11)
+# File sizes matched the ModelScope file listing byte for byte.
+#
+#   sha256                                                           size (bytes)
+788e6206a158c614e1e6777ab843baf64ca8a3f555e3cb72c26d5d79b925d4b9  2498354152  model-00001-of-00003.safetensors
+4d58b3ce47ac6b0ac5d3b142d54e56f10e02a928cf016b493e9e6a3f91beb75d  2486576066  model-00002-of-00003.safetensors
+884b560dcd3024436d8827d32c7e211c545751c099df4ee75101c1ee2196f427   643458072  model-00003-of-00003.safetensors
+beac94f964e3358f8c66e7dcdbc700e5518e5cf2a7b7697a0c156ff7bcf89038     120114  model.safetensors.index.json
+2b46a311855872193b218bc8d4de499e3252cd3c3c06662128d16e3f9e8bc72f       2941  config.json
+59ee0cc74687fc2ab8f5f9c2fc3b61cdf66078ebd4f34a61e1fcfc1a644ac31a        191  preprocessor_config.json
+d198a051741ee47805797b744e6524c259b08a59b58d1ec159cfd7f1da5f2df7    11422657  tokenizer.json
+ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910    2776833  vocab.json
+8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5    1671853  merges.txt
+d5401f76119bc71e1844d8e909826f8cb3d68e152a058fe228cc37f74603ca84        714  added_tokens.json
+e80c7714aaff125403ba7c18a4c06da9b18eb81cb6ee4bee711143fa15d94fd6       9330  tokenizer_config.json
+7093fea72a118fb4016ee85c13cc2f94ecd659d4600c6ce16cdcd3a2c1d96e68        769  special_tokens_map.json
+#
+# The 1.5B ships its own merges.txt with a "#version: 0.2" header (14 bytes
+# more than the 7B's), which the converter strips: a header line is not a
+# merge rule, and leaving it in would add one bogus merge to the GGUF.
+#
+#   vocab.json is byte identical to the 7B's (ca10d7e9...), tokenizer.json
+#   is not (this checkpoint has its own added tokens).
+
+# microsoft/VibeVoice-ASR — the pinned source checkpoint (offline / non-streaming)
+#
+# ModelScope repo: microsoft/VibeVoice-ASR  (master, 2026-12-11)
+# File sizes matched the ModelScope file listing byte for byte.
+#
+# This checkpoint ships NO tokenizer files and NO preprocessor_config.json,
+# so the converter needs --tokenizer-dir pointing at a tokenizer whose
+# vocab.json/merges.txt are byte identical to the base Qwen2.5 vocabulary
+# (the streaming 7B's, or Qwen/Qwen2.5-7B's, are both fine).
+#
+#   sha256                                                           size (bytes)
+5548c67885d423ba184bc8c33f2e9f81b582a6d119cef79907e19a274b916637  2488346272  model-00001-of-00008.safetensors
+163023c61a3fb047745cbaf53ed41c1e27e515e9786a376e122bfac2ea6e687e  2389315976  model-00002-of-00008.safetensors
+4e021702dfac2c52e8fdd6688de82c118be7bb7ad9b5c7988725ec63c44a64fb  2466376368  model-00003-of-00008.safetensors
+b17657bb151daa117a5a4671374ac1b248acb696691a2a67ac227a1115925e30  2466376400  model-00004-of-00008.safetensors
+0ed4e457268f7b02dda5cffe16b3a32614ccc2ccfe5de2db39bdd79700836406  2499431136  model-00005-of-00008.safetensors
+6de8246bb042fd853b57d40995efd289ea44e4d1b611cec2e122570b8d2122bd  2483469928  model-00006-of-00008.safetensors
+a2ba6960d994dc7598efc6796f85ab097da7708f4dd56095f7fccf4df8dc00e5  1464887482  model-00007-of-00008.safetensors
+1b9d9b328f85a25b4efca712d31513c6eed9e178152cc8cf4a6f0c2cd2bb623f  1089994848  model-00008-of-00008.safetensors
+1468c7b7c74fe27831d8db57871fbf15efd270c747f3f99caf689119ace658ba     120151  model.safetensors.index.json
+1798906d016a625ffa0100182cad152e055bfee53fb228a45ffe25d8179b9b24       3520  config.json

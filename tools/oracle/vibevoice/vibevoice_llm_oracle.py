@@ -40,6 +40,31 @@ def dequant_q8_0(raw: bytes, count: int) -> np.ndarray:
     return values[:count]
 
 
+def quantize_q8_0(values: np.ndarray) -> np.ndarray:
+    """Quantize an activation to Q8_0, the way the Rust ASR session does.
+
+    The Rust decoder quantizes every activation to Q8_0 (32-element blocks,
+    one f16 scale each) before the matmul, the way ggml does. This is a
+    deliberate arithmetic contract, not an accident: replaying it here is what
+    makes the comparison against the Rust meaningful. With `f32` activations
+    the oracle is the mathematical reference (it matches the official
+    PyTorch implementation to ~1e-5); with `q8_0` it is the same reference
+    under the Rust's rounding contract.
+    """
+    flat = values.reshape(-1)
+    out = np.empty_like(flat)
+    for start in range(0, flat.size, 32):
+        block = flat[start:start + 32]
+        amax = np.abs(block).max()
+        if amax == 0:
+            out[start:start + 32] = 0.0
+            continue
+        scale = amax / 127.0
+        # nearest-even, like the NEON path
+        out[start:start + 32] = np.round(block / scale) * scale
+    return out.reshape(values.shape)
+
+
 def load_gguf_tensor(model_path: Path, directory: dict, name: str) -> np.ndarray:
     ggml_type, dims, length = directory[name]
     raw = read_gguf_tensor_bytes(model_path, name)
@@ -48,6 +73,9 @@ def load_gguf_tensor(model_path: Path, directory: dict, name: str) -> np.ndarray
         values = dequant_q8_0(raw, count)
     elif ggml_type == 0:  # F32
         values = np.frombuffer(raw, dtype="<f4").astype(np.float32)
+    elif ggml_type == 30:  # BF16
+        words = np.frombuffer(raw, dtype="<u2").astype(np.uint32)
+        values = (words << np.uint32(16)).view(np.float32)
     else:
         raise ValueError(f"{name}: unsupported ggml type {ggml_type}")
     # gguf dims [n_in, n_out]; byte rows are n_out × n_in (1-D stays flat)
@@ -189,7 +217,17 @@ def main() -> None:
     parser.add_argument("--speech-start-id", type=int, default=None)
     parser.add_argument("--speech-end-id", type=int, default=None)
     parser.add_argument("--dump-dir", type=str, default=None)
+    parser.add_argument(
+        "--activations",
+        choices=["f32", "q8_0"],
+        default="f32",
+        help="arithmetic contract for the matmul inputs: f32 is the "
+        "mathematical reference (it matches the official PyTorch "
+        "implementation to ~1e-5), q8_0 replays the Rust ASR session's "
+        "ggml-style activation quantization",
+    )
     args = parser.parse_args()
+    activations = args.activations
     model_path = Path(args.model)
     source = open_source(model_path)
     ids = [int(v) for v in args.prompt_ids.split(",")]
@@ -242,6 +280,8 @@ def main() -> None:
         v_bias = source.tensor(prefix + "attn_v.bias").reshape(-1)
 
         normed = rms_norm(x, attn_norm, eps)
+        if activations == "q8_0":
+            normed = quantize_q8_0(normed)
         q = normed @ wq.T + q_bias
         k = normed @ wk.T + k_bias
         v = normed @ wv.T + v_bias
@@ -264,16 +304,22 @@ def main() -> None:
         v_expanded = np.repeat(v, group, axis=1)  # [S, n_head, head_dim]
         attn = np.einsum("hts,shd->thd", weights, v_expanded)
         attn = attn.reshape(t, n_head * head_dim)
+        if activations == "q8_0":
+            attn = quantize_q8_0(attn)
         x = x + attn @ wo.T
 
         normed = rms_norm(x, ffn_norm, eps)
         w_gate = source.tensor(prefix + "ffn_gate.weight")
         w_up = source.tensor(prefix + "ffn_up.weight")
+        if activations == "q8_0":
+            normed = quantize_q8_0(normed)
         gate = normed @ w_gate.T
         up = normed @ w_up.T
         del w_gate, w_up, normed
         ff = gate / (1.0 + np.exp(-gate)) * up
         del gate, up
+        if activations == "q8_0":
+            ff = quantize_q8_0(ff)
         w_down = source.tensor(prefix + "ffn_down.weight")
         x = x + ff @ w_down.T
         del w_down, ff
@@ -300,6 +346,19 @@ def main() -> None:
         manifest = {
             "source": str(model_path.resolve()),
             "source_kind": "safetensors-bf16" if model_path.is_dir() else "gguf-q8_0",
+            "activations": activations,
+            # The streaming checkpoints publish a preprocessor_config.json; the
+            # offline one does not. It is a property of the checkpoint, and
+            # the parity gate needs it because the Q8_0 noise floor differs.
+            "model_kind": (
+                "streaming"
+                if (
+                    model_path
+                    if model_path.is_dir()
+                    else model_path.parent
+                ).joinpath("preprocessor_config.json").is_file()
+                else "offline"
+            ),
             "layers": min(n_layer, args.layers),
             "hidden_size": n_embd,
             "vocab_size": int(logits.size),
