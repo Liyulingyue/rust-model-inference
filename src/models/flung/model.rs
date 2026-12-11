@@ -83,6 +83,77 @@ fn sinusoidal(t: f32, dim: usize) -> Vec<f32> {
     output
 }
 
+/// The top-p probabilities of one row of the logits.
+///
+/// The row is scaled by the temperature and rounded to BF16, sorted
+/// descending, and the nucleus of the top-p mass is renormalised into the
+/// probability of every token it keeps. The probabilities are written in the
+/// transposed `[token][row]` layout, so the embedding accumulation that
+/// follows reads them contiguously.
+///
+/// This function is the whole of the per-row work, and the parallel and the
+/// serial loops both call it: the only difference between the two is who runs
+/// the rows.
+#[allow(clippy::too_many_arguments)]
+unsafe fn row_probabilities(
+    row: usize,
+    source: &[f32],
+    scratch: &mut RowScratch,
+    temperature: f32,
+    top_p: f32,
+    rows: usize,
+    probabilities_ptr: *mut f32,
+) {
+    let RowScratch {
+        scaled,
+        indices,
+        keys,
+        scratch: sort_scratch,
+    } = scratch;
+    scaled.copy_from_slice(source);
+    for value in scaled.iter_mut() {
+        *value /= temperature;
+    }
+    bf16_round_inplace(scaled);
+    if top_p < 1.0 {
+        sort_logits_descending(scaled, indices, keys, sort_scratch);
+        let indices = &*indices;
+        let maximum = scaled[indices[0] as usize];
+        let mut total = 0.0f64;
+        for &index in indices.iter() {
+            total += f64::from((scaled[index as usize] - maximum).exp());
+        }
+        let mut cumulative = 0.0f64;
+        let mut keep = indices.len();
+        for (position, &index) in indices.iter().enumerate() {
+            cumulative += f64::from((scaled[index as usize] - maximum).exp()) / total;
+            if cumulative > f64::from(top_p) {
+                keep = position + 1;
+                break;
+            }
+        }
+        let mut kept_sum = 0.0f64;
+        for &index in &indices[..keep] {
+            kept_sum += f64::from((scaled[index as usize] - maximum).exp());
+        }
+        for &index in &indices[..keep] {
+            let probability = ((scaled[index as usize] - maximum).exp() as f64 / kept_sum) as f32;
+            *probabilities_ptr.add(index as usize * rows + row) =
+                bf16_to_f32(f32_to_bf16(probability));
+        }
+    } else {
+        let maximum = scaled.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut total = 0.0f64;
+        for &value in scaled.iter() {
+            total += f64::from((value - maximum).exp());
+        }
+        for (index, &value) in scaled.iter().enumerate() {
+            let probability = ((value - maximum).exp() as f64 / total) as f32;
+            *probabilities_ptr.add(index * rows + row) = bf16_to_f32(f32_to_bf16(probability));
+        }
+    }
+}
+
 /// The scratch one worker needs for a row of the top-p sort.
 ///
 /// The sort of a row reuses the same buffers from one row to the next, so
@@ -335,6 +406,11 @@ impl<'a> FlungModel<'a> {
 
     pub fn config(&self) -> &FlungConfig {
         &self.config
+    }
+
+    /// The thread pool the sampler's per-row work runs on.
+    pub(super) fn pool(&self) -> &Arc<ComputePool> {
+        &self.pool
     }
 
     pub fn token_state(&self, token: u32) -> Result<Vec<f32>, String> {
@@ -1106,68 +1182,22 @@ impl<'a> FlungModel<'a> {
                 return;
             }
             let mut scratch = scratch[worker].lock().unwrap();
-            let RowScratch {
-                scaled,
-                indices,
-                keys,
-                scratch: sort_scratch,
-            } = &mut *scratch;
             for row in start..end {
                 let source = unsafe {
-                    std::slice::from_raw_parts(
-                        logits_ptr.add(row * vocab),
-                        vocab,
-                    )
+                    std::slice::from_raw_parts(logits_ptr.add(row * vocab), vocab)
                 };
-                scaled.copy_from_slice(source);
-                for value in scaled.iter_mut() {
-                    *value /= temperature;
-                }
-                bf16_round_inplace(scaled);
-                if top_p < 1.0 {
-                    sort_logits_descending(scaled, indices, keys, sort_scratch);
-                    let indices = &*indices;
-                    let maximum = scaled[indices[0] as usize];
-                    let mut total = 0.0f64;
-                    for &index in indices.iter() {
-                        total += f64::from((scaled[index as usize] - maximum).exp());
-                    }
-                    let mut cumulative = 0.0f64;
-                    let mut keep = indices.len();
-                    for (position, &index) in indices.iter().enumerate() {
-                        cumulative += f64::from((scaled[index as usize] - maximum).exp()) / total;
-                        if cumulative > f64::from(top_p) {
-                            keep = position + 1;
-                            break;
-                        }
-                    }
-                    let mut kept_sum = 0.0f64;
-                    for &index in &indices[..keep] {
-                        kept_sum += f64::from((scaled[index as usize] - maximum).exp());
-                    }
-                    for &index in &indices[..keep] {
-                        let probability =
-                            ((scaled[index as usize] - maximum).exp() as f64 / kept_sum) as f32;
-                        // Every worker owns its own rows, so the slots it
-                        // writes are disjoint.
-                        unsafe {
-                            *probabilities_ptr.add(index as usize * rows + row) =
-                                bf16_to_f32(f32_to_bf16(probability));
-                        }
-                    }
-                } else {
-                    let maximum = scaled.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                    let mut total = 0.0f64;
-                    for &value in scaled.iter() {
-                        total += f64::from((value - maximum).exp());
-                    }
-                    for (index, &value) in scaled.iter().enumerate() {
-                        let probability = ((value - maximum).exp() as f64 / total) as f32;
-                        unsafe {
-                            *probabilities_ptr.add(index * rows + row) =
-                                bf16_to_f32(f32_to_bf16(probability));
-                        }
-                    }
+                // Every worker owns its own rows, so the slots it writes are
+                // disjoint.
+                unsafe {
+                    row_probabilities(
+                        row,
+                        source,
+                        &mut scratch,
+                        temperature,
+                        top_p,
+                        rows,
+                        probabilities_ptr,
+                    );
                 }
             }
         });
@@ -1358,6 +1388,87 @@ mod tests {
         assert!(values[0] > values[2]);
     }
 }
+
+    /// The parallel rows are the serial rows.
+    ///
+    /// The top-p probabilities feed the sampler's trajectory, so a parallel
+    /// row that is not bit-identical to the serial one moves the answer.
+    /// The rows are computed by the same function either way; this pins the
+    /// loop structure to it.
+    #[test]
+    fn the_parallel_top_p_rows_match_the_serial_ones() {
+        let rows = 17usize;
+        let vocab = 4096usize;
+        let temperature = 0.3f32;
+        let top_p = 0.9f32;
+        // A deterministic spread of logits.
+        let mut state = 0x1234_5678u32;
+        let mut next = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((state >> 8) as f32 / 16_777_216.0) - 0.5
+        };
+        let mut logits = vec![0.0f32; rows * vocab];
+        for value in logits.iter_mut() {
+            *value = next() * 4.0;
+        }
+
+        // The serial loop: one scratch, every row in order.
+        let mut serial = vec![0.0f32; vocab * rows];
+        let mut scratch = RowScratch::new(vocab);
+        for row in 0..rows {
+            let source = &logits[row * vocab..(row + 1) * vocab];
+            unsafe {
+                row_probabilities(
+                    row,
+                    source,
+                    &mut scratch,
+                    temperature,
+                    top_p,
+                    rows,
+                    serial.as_mut_ptr(),
+                );
+            }
+        }
+
+        // The parallel loop: one scratch per worker, the rows split between
+        // them.
+        let workers = 4usize;
+        let mut parallel = vec![0.0f32; vocab * rows];
+        let mut scratches: Vec<Mutex<RowScratch>> = (0..workers)
+            .map(|_| Mutex::new(RowScratch::new(vocab)))
+            .collect();
+        let probabilities_ptr = parallel.as_mut_ptr();
+        let logits_ptr = logits.as_ptr();
+        let pool = crate::core::thread_pool::ComputePool::new(workers);
+        pool.compute(|worker, threads| {
+            let start = rows * worker / threads;
+            let end = rows * (worker + 1) / threads;
+            let mut scratch = scratches[worker].lock().unwrap();
+            for row in start..end {
+                let source =
+                    unsafe { std::slice::from_raw_parts(logits_ptr.add(row * vocab), vocab) };
+                unsafe {
+                    row_probabilities(
+                        row,
+                        source,
+                        &mut scratch,
+                        temperature,
+                        top_p,
+                        rows,
+                        probabilities_ptr,
+                    );
+                }
+            }
+        });
+
+        for (index, (left, right)) in serial.iter().zip(&parallel).enumerate() {
+            assert_eq!(
+                left.to_bits(),
+                right.to_bits(),
+                "the parallel row differs at {index}: {left} vs {right}"
+            );
+        }
+    }
 
 #[cfg(test)]
 mod radix_tests {

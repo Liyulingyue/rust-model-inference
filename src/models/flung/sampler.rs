@@ -233,7 +233,14 @@ impl<'a> FlungModel<'a> {
                     forward_started.elapsed().as_secs_f64()
                 );
             }
-            let ids = argmax_rows(logits, self.config().vocab_size, rows)?;
+            let argmax_started = std::time::Instant::now();
+            let ids = argmax_rows(self.pool(), logits, self.config().vocab_size, rows)?;
+            if profile {
+                eprintln!(
+                    "[flung-profile] argmax elapsed={:.3}s",
+                    argmax_started.elapsed().as_secs_f64()
+                );
+            }
             if profile {
                 eprintln!(
                     "[flung-profile] step={step} argmax0={} first8={:?}",
@@ -313,23 +320,41 @@ fn random_normal(len: usize, rng: &mut StdRng) -> Vec<f32> {
     output
 }
 
-fn argmax_rows(logits: &[f32], vocab: usize, rows: usize) -> Result<Vec<u32>, String> {
+/// The argmax of every row of the logits.
+///
+/// The rows are independent, so they go to the thread pool: a block is 128
+/// rows of 151,936 values, and one thread walks all of them.
+fn argmax_rows(
+    pool: &crate::core::thread_pool::ComputePool,
+    logits: &[f32],
+    vocab: usize,
+    rows: usize,
+) -> Result<Vec<u32>, String> {
     if logits.len() != rows * vocab {
         return Err("Invalid FLUNG logits shape for argmax".into());
     }
-    let mut ids = Vec::with_capacity(rows);
-    for row in 0..rows {
-        let values = &logits[row * vocab..(row + 1) * vocab];
-        let mut best = 0usize;
-        let mut best_value = f32::NEG_INFINITY;
-        for (index, &value) in values.iter().enumerate() {
-            if value > best_value {
-                best = index;
-                best_value = value;
+    let mut ids = vec![0u32; rows];
+    let ids_ptr = ids.as_mut_ptr();
+    let logits_ptr = logits.as_ptr();
+    pool.compute(|worker, threads| {
+        let start = rows * worker / threads;
+        let end = rows * (worker + 1) / threads;
+        for row in start..end {
+            let values = unsafe {
+                std::slice::from_raw_parts(logits_ptr.add(row * vocab), vocab)
+            };
+            let mut best = 0usize;
+            let mut best_value = f32::NEG_INFINITY;
+            for (index, &value) in values.iter().enumerate() {
+                if value > best_value {
+                    best = index;
+                    best_value = value;
+                }
             }
+            // Every worker owns its own rows.
+            unsafe { *ids_ptr.add(row) = best as u32 };
         }
-        ids.push(best as u32);
-    }
+    });
     Ok(ids)
 }
 
@@ -350,7 +375,8 @@ mod tests {
 
     #[test]
     fn argmax_uses_the_first_index_on_ties() {
-        let ids = argmax_rows(&[1.0, 3.0, 3.0, 2.0], 4, 1).unwrap();
+        let pool = crate::core::thread_pool::ComputePool::new(2);
+        let ids = argmax_rows(&pool, &[1.0, 3.0, 3.0, 2.0], 4, 1).unwrap();
         assert_eq!(ids, [1]);
     }
 

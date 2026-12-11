@@ -100,7 +100,7 @@ With a Q4_0 GGUF and a Vulkan device the model runs on the **persistent device
 graph**: one denoising step is a single command buffer that holds all 34
 layers, the final LayerNorm and the output head, so the activations never
 leave VRAM. Measured on an RTX 3060 Ti 8 GB (128-token block, `--steps 64
---stable-stop 0`, prompt `"Hello! Reply briefly."`, seed 1973): **61.8 s** end
+--stable-stop 0`, prompt `"Hello! Reply briefly."`, seed 1973): **63.0 s** end
 to end against **258.6 s** for the per-operator path
 (`RMI_FLUNG_DEVICE_GRAPH=0`), a 4.2x speedup, and **9.9x** against the CPU
 path on the same weights. Both paths produce the same
@@ -177,7 +177,7 @@ as unsupported.
   quantized path but not the same numbers.
 - The 64-step Q4_0 device-graph run (`--steps 64 --stable-stop 0`, seed 1973,
   prompt `"Hello! Reply briefly."`) produced `Hello! How can I assist you today?`
-  in 61.8 s on an RTX 3060 Ti — the same tokens as the per-operator path and
+  in 63.0 s on an RTX 3060 Ti — the same tokens as the per-operator path and
   the BF16 CPU reference. A different prompt lands on a different answer:
   `"Hello!"` gives `Hello! How can I help you today?`. That is the block
   sampler being sensitive to where the prompt sits in the 128-token block,
