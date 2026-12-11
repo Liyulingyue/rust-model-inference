@@ -30,9 +30,17 @@ pub fn silu(x: f32) -> f32 {
 /// included (see `exp_ggml_scalar` below for why the group decision does
 /// not change a bit). Measured over 3.19M lane samples (random bits), a
 /// boundary sweep over `|x| = 86..130`, groups where every lane overflows,
-/// and groups where exactly one lane overflows: every sample agrees. The
-/// x86 **SSE2-without-FMA** path differs on 712 of the random samples,
-/// because upstream's `MADD128` there is an unfused `a*b + c`.
+/// and groups where exactly one lane overflows: every sample agrees.
+///
+/// The x86 **SSE2-without-FMA** path differs, because upstream's
+/// `MADD128` there is an unfused `a*b + c`: 712 of the 3.19M random-bit
+/// samples, and 0.46% of the silu *values* over an N(0,3) activation
+/// distribution. The scalar-oracle build (whole thing down to libm's
+/// `expf`) differs far more: 26.6% of the values, 3.3e-7 relative.
+///
+/// So "bit-exact with ggml's SiLU" is an **aarch64** statement for this
+/// repository -- see the "口径" section in
+/// `docs/develop/GGML_PARITY_BOUNDARY.md`.
 ///
 /// Earlier revisions of this comment said the x86 build "uses a different
 /// polynomial". That was wrong: the coefficients are identical, and the

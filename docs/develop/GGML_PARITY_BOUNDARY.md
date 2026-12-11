@@ -288,7 +288,7 @@ Mamba-2 的递归会放大 1 ULP，所以这条尤其不能动。
 一致**；而 ops/ 层已经有的 `silu_ggml` 正是那份多项式（见下节），不需要在 falcon
 里再放一份。
 
-## 缺口：x86 上还没有一份「逐位等于 ggml 的 x86 SiLU」
+## 口径：`_ggml` 的 SiLU 只在 aarch64 上是「逐位」的，x86 上没有这个说法
 
 ops/ 层的 `silu_ggml`（`src/ops/activation/silu.rs`）是 ggml 的**多项式** `exp`。
 实测它与上游的 **ARM NEON** 和 **x86 AVX2+FMA** 路径**逐位相同**（3.19M lane
@@ -296,27 +296,52 @@ ops/ 层的 `silu_ggml`（`src/ops/activation/silu.rs`）是 ggml 的**多项式
 上游这几个变体的系数与结合顺序其实是一样的，先前文档里"x86 用的是不同的多项式"
 那句是**错的**，已改。
 
-真正缺的是**x86 的 SIMD 形态**：
+但"逐位"这句话**只在 aarch64 上成立**。逐个上游构建看：
 
-| 上游 x86 变体 | 与仓库 `silu_ggml` 的关系 |
-| --- | --- |
-| AVX2 + FMA | **逐位相同**（系数、结合顺序、组语义都一致） |
-| SSE2 且**无** FMA | 不同：上游的 `MADD128` 是未融合的 `a*b + c`，实测 3.19M 样本里有 712 个不同 |
-| AVX512 | 结构不同：上游用 `_mm512_scalef_ps`，仓库没有对应实现 |
-| 标量 oracle（`-U__SSE2__`） | 完全不同：上游整个落到 libm `expf`，仓库的 `silu_ggml` 是多项式 |
+| 上游构建 | 上游的 SiLU | 与仓库 `silu_ggml` 的差异 |
+| --- | --- | --- |
+| aarch64（NEON） | NEON 4-lane 组 + libm 尾巴 | **主体逐位相同**；尾巴那 1–3 个元素用 libm，仓库用多项式 |
+| x86 AVX2 + FMA | AVX2 8-lane 组 + libm 尾巴 | 主体逐位相同；尾巴同理 |
+| x86 SSE2（**无** FMA） | SSE2 4-lane 组，`MADD128` 未融合 | **不同**：真实激活分布上 **0.46%** 的元素差 1 ULP |
+| x86 纯标量（`-U__SSE2__`） | 整个落到 libm `expf` | **不同**：真实激活分布上 **26.6%** 的元素不同，最大相对差 3.3e-7 |
+| x86 AVX512 | `_mm512_scalef_ps` | 结构不同，仓库无对应实现 |
 
-所以「x86 逐位 ggml SiLU」这件事的准确说法是：**要一份能对上 x86 上某个具体 ggml
-构建的 SiLU**，而不是笼统地"再写一个 x86 版"。真要写，缺的是：
+（差异率是在 N(0,3) 分布上取 200 万样本实测的 silu **值**的逐位不同比例。）
 
-1. **AVX2 的 8-lane 组语义**（上游按 8 个 lane 一组决定溢出，仓库的标量版按元素决定
-   —— 实测这两者不改变任何一个 bit，但组语义本身值得在 x86 上有个真实现）；
-2. **未融合的 SSE2 形态**（若目标是那个构建）；
-3. **AVX512 的 `scalef` 形态**（若目标是那个构建）。
+⇒ **所以"x86 上还没有一份逐位 ggml SiLU"这个说法本身是错的**：x86 上根本没有一个
+"逐位 ggml SiLU"可对 —— 上游在 x86 上有四种互不相同的实现，而仓库对的是其中两种
+（NEON 与 AVX2+FMA）的**主体**。真正的问题不是"少写一个 x86 版"，而是：
+
+- **aarch64 上已经逐位的部分**：nemotron 的 SSM 分支（`mamba2_xbc` = conv1d 输出
+  经 SiLU 之后，是 oracle 抓的检查点之一）**在 aarch64 上是逐位一致的**，见
+  [`NEMOTRON3_NANO_30B_MOE.md`](NEMOTRON3_NANO_30B_MOE.md) §B5（52 层 × 6 步）。
+  那条记录要求 oracle 与 Rust 两侧都在 `-march=armv8.2-a+dotprod` 下编译 ——
+  **是 aarch64**。4B 的口径写的是"Q8_0 标量路径"。
+- **x86 上没有任何逐位声明**：nemotron 的 oracle 构建
+  ([`tools/oracle/nemotron3_nano/build_oracle.sh`](../../tools/oracle/nemotron3_nano/build_oracle.sh))
+  只关 `GGML_SSE42`（那是 SSE4.2），**SSE2 是 x86-64 基线，关不掉** ⇒ 那个构建在 x86 上
+  走的是上游的 **SSE2** 路径，而仓库走融合多项式 ⇒ **x86 上这两侧本就不逐位**。
+  这不是 bug（x86 上没人声明过逐位），但**它意味着 x86 上跑 nemotron 的对拍会红**，
+  而那份脚本的注释写着"On x86 the build is scalar-only ... so the reference matches
+  this repository's scalar path bit for bit" —— **这句话对 x86 是错的**（SSE2 没被
+  关掉）。
+
+**因此这条待办不是"写代码"，是"把口径写清楚"**：
+
+1. 修正 `build_oracle.sh` 那句注释，或者给它加 `-U__SSE2__`（像
+   [`tools/oracle/shared/build_llama_oracle.sh`](../../tools/oracle/shared/build_llama_oracle.sh)
+   那样），让 x86 构建真的是标量；
+2. 在 `SUPPORTED_MODELS.md` 里把 nemotron 的逐位口径限定为 **aarch64**，别让它读起来
+   像跨架构成立；
+3. **尾巴那 1–3 个元素**（上游用 libm、仓库用多项式）是 aarch64 上也存在的差异 ——
+   当初 nemotron 逐位过了，说明那些长度恰好都能被 4 整除，没有尾巴。**这是巧合，
+   不是保证**；换个维度就会露出。
 
 **这条待办属于 ops/ 层**（`silu_ggml_inplace` 已经在那里），**不属于任何模型目录**。
 放在模型目录里会有两个后果：ops 那份改了它不跟着改；第二个模型再需要同样的对齐时
 又得抄一份。它**不是** falcon 那份本地副本能顶的 —— falcon 那份从来没有调用点，
-而且它抄的是多项式版，对的是 NEON/AVX2+FMA，对不上标量 oracle。
+而且它抄的是多项式版，对的是 NEON/AVX2+FMA，对不上 falcon 自己的标量 oracle
+（falcon 的 oracle 用 shared 脚本，那里有 `-U__SSE2__`，上游整个落到 libm）。
 
 ## GDN 归一化：两代 llama.cpp 的两个公式
 
