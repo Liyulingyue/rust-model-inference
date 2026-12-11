@@ -1109,9 +1109,7 @@ impl<'a> FlungModel<'a> {
                         Err(error) if self.policy == ComputePolicy::Auto => {
                             eprintln!("[flung] Vulkan attention unavailable: {error}");
                         }
-                        Err(error) => {
-                            return Err(format!("FLUNG Vulkan attention: {error}"))
-                        }
+                        Err(error) => return Err(format!("FLUNG Vulkan attention: {error}")),
                     }
                 }
             }
@@ -1201,9 +1199,8 @@ impl<'a> FlungModel<'a> {
             }
             let mut scratch = scratch[worker].lock().unwrap();
             for row in start..end {
-                let source = unsafe {
-                    std::slice::from_raw_parts(logits_ptr.add(row * vocab), vocab)
-                };
+                let source =
+                    unsafe { std::slice::from_raw_parts(logits_ptr.add(row * vocab), vocab) };
                 // Every worker owns its own rows, so the slots it writes are
                 // disjoint.
                 unsafe {
@@ -1407,34 +1404,63 @@ mod tests {
     }
 }
 
-    /// The parallel rows are the serial rows.
-    ///
-    /// The top-p probabilities feed the sampler's trajectory, so a parallel
-    /// row that is not bit-identical to the serial one moves the answer.
-    /// The rows are computed by the same function either way; this pins the
-    /// loop structure to it.
-    #[test]
-    fn the_parallel_top_p_rows_match_the_serial_ones() {
-        let rows = 17usize;
-        let vocab = 4096usize;
-        let temperature = 0.3f32;
-        let top_p = 0.9f32;
-        // A deterministic spread of logits.
-        let mut state = 0x1234_5678u32;
-        let mut next = || {
-            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            ((state >> 8) as f32 / 16_777_216.0) - 0.5
-        };
-        let mut logits = vec![0.0f32; rows * vocab];
-        for value in logits.iter_mut() {
-            *value = next() * 4.0;
-        }
+/// The parallel rows are the serial rows.
+///
+/// The top-p probabilities feed the sampler's trajectory, so a parallel
+/// row that is not bit-identical to the serial one moves the answer.
+/// The rows are computed by the same function either way; this pins the
+/// loop structure to it.
+#[test]
+fn the_parallel_top_p_rows_match_the_serial_ones() {
+    let rows = 17usize;
+    let vocab = 4096usize;
+    let temperature = 0.3f32;
+    let top_p = 0.9f32;
+    // A deterministic spread of logits.
+    let mut state = 0x1234_5678u32;
+    let mut next = || {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        ((state >> 8) as f32 / 16_777_216.0) - 0.5
+    };
+    let mut logits = vec![0.0f32; rows * vocab];
+    for value in logits.iter_mut() {
+        *value = next() * 4.0;
+    }
 
-        // The serial loop: one scratch, every row in order.
-        let mut serial = vec![0.0f32; vocab * rows];
-        let mut scratch = RowScratch::new(vocab);
-        for row in 0..rows {
-            let source = &logits[row * vocab..(row + 1) * vocab];
+    // The serial loop: one scratch, every row in order.
+    let mut serial = vec![0.0f32; vocab * rows];
+    let mut scratch = RowScratch::new(vocab);
+    for row in 0..rows {
+        let source = &logits[row * vocab..(row + 1) * vocab];
+        unsafe {
+            row_probabilities(
+                row,
+                source,
+                &mut scratch,
+                temperature,
+                top_p,
+                rows,
+                serial.as_mut_ptr(),
+            );
+        }
+    }
+
+    // The parallel loop: one scratch per worker, the rows split between
+    // them.
+    let workers = 4usize;
+    let mut parallel = vec![0.0f32; vocab * rows];
+    let mut scratches: Vec<Mutex<RowScratch>> = (0..workers)
+        .map(|_| Mutex::new(RowScratch::new(vocab)))
+        .collect();
+    let probabilities_ptr = parallel.as_mut_ptr();
+    let logits_ptr = logits.as_ptr();
+    let pool = crate::core::thread_pool::ComputePool::new(workers);
+    pool.compute(|worker, threads| {
+        let start = rows * worker / threads;
+        let end = rows * (worker + 1) / threads;
+        let mut scratch = scratches[worker].lock().unwrap();
+        for row in start..end {
+            let source = unsafe { std::slice::from_raw_parts(logits_ptr.add(row * vocab), vocab) };
             unsafe {
                 row_probabilities(
                     row,
@@ -1443,50 +1469,20 @@ mod tests {
                     temperature,
                     top_p,
                     rows,
-                    serial.as_mut_ptr(),
+                    probabilities_ptr,
                 );
             }
         }
+    });
 
-        // The parallel loop: one scratch per worker, the rows split between
-        // them.
-        let workers = 4usize;
-        let mut parallel = vec![0.0f32; vocab * rows];
-        let mut scratches: Vec<Mutex<RowScratch>> = (0..workers)
-            .map(|_| Mutex::new(RowScratch::new(vocab)))
-            .collect();
-        let probabilities_ptr = parallel.as_mut_ptr();
-        let logits_ptr = logits.as_ptr();
-        let pool = crate::core::thread_pool::ComputePool::new(workers);
-        pool.compute(|worker, threads| {
-            let start = rows * worker / threads;
-            let end = rows * (worker + 1) / threads;
-            let mut scratch = scratches[worker].lock().unwrap();
-            for row in start..end {
-                let source =
-                    unsafe { std::slice::from_raw_parts(logits_ptr.add(row * vocab), vocab) };
-                unsafe {
-                    row_probabilities(
-                        row,
-                        source,
-                        &mut scratch,
-                        temperature,
-                        top_p,
-                        rows,
-                        probabilities_ptr,
-                    );
-                }
-            }
-        });
-
-        for (index, (left, right)) in serial.iter().zip(&parallel).enumerate() {
-            assert_eq!(
-                left.to_bits(),
-                right.to_bits(),
-                "the parallel row differs at {index}: {left} vs {right}"
-            );
-        }
+    for (index, (left, right)) in serial.iter().zip(&parallel).enumerate() {
+        assert_eq!(
+            left.to_bits(),
+            right.to_bits(),
+            "the parallel row differs at {index}: {left} vs {right}"
+        );
     }
+}
 
 #[cfg(test)]
 mod radix_tests {

@@ -340,9 +340,7 @@ fn argmax_rows(
         let start = rows * worker / threads;
         let end = rows * (worker + 1) / threads;
         for row in start..end {
-            let values = unsafe {
-                std::slice::from_raw_parts(logits_ptr.add(row * vocab), vocab)
-            };
+            let values = unsafe { std::slice::from_raw_parts(logits_ptr.add(row * vocab), vocab) };
             let mut best = 0usize;
             let mut best_value = f32::NEG_INFINITY;
             for (index, &value) in values.iter().enumerate() {

@@ -1313,7 +1313,9 @@ mod tests {
                 qkv: graph
                     .upload_q4_weight(&q4_weight(d, 3 * d))
                     .expect("qkv weight"),
-                proj: graph.upload_q4_weight(&q4_weight(d, d)).expect("proj weight"),
+                proj: graph
+                    .upload_q4_weight(&q4_weight(d, d))
+                    .expect("proj weight"),
                 mlp_gate_up: graph
                     .upload_q4_weight(&q4_weight(d, hidden))
                     .expect("mlp gate weight"),
@@ -1324,7 +1326,10 @@ mod tests {
                     .upload_q4_weight(&q4_weight(hidden, d))
                     .expect("mlp down weight"),
                 qk_norm: graph
-                    .upload_qk_norm(&vec![1.0f32; config.head_dim], &vec![1.0f32; config.head_dim])
+                    .upload_qk_norm(
+                        &vec![1.0f32; config.head_dim],
+                        &vec![1.0f32; config.head_dim],
+                    )
                     .expect("qk norm"),
                 transposed: false,
             });
@@ -1341,7 +1346,9 @@ mod tests {
                 .expect("write modulation");
         }
         let positions: Vec<usize> = (0..rows).collect();
-        graph.write_rope(&positions, config.head_dim, 10000.0).expect("rope");
+        graph
+            .write_rope(&positions, config.head_dim, 10000.0)
+            .expect("rope");
         graph.write_input(&vec![0.0f32; rows * d]).expect("input");
 
         // The output head is not part of a layer, so it is measured on its own.
@@ -1510,11 +1517,12 @@ mod tests {
         for (name, calls, each) in &groups {
             let sum = each * *calls as f64;
             total += sum;
-            println!(
-                "{name:38} {each:8.3} ms {calls:6} {sum:8.1} ms",
-            );
+            println!("{name:38} {each:8.3} ms {calls:6} {sum:8.1} ms",);
         }
-        println!("{:<38} {:>8}        {:>6} {:8.1} ms", "measured groups", "", "", total);
+        println!(
+            "{:<38} {:>8}        {:>6} {:8.1} ms",
+            "measured groups", "", "", total
+        );
         println!(
             "{:<38} {:>8}        {:>6} {:8.1} ms",
             "one whole block", "", "", whole
@@ -1566,82 +1574,84 @@ mod tests {
         let mut graph = FlungDeviceGraph::new(context, config).expect("FLUNG device graph");
 
         /// Bind a weight in one of the layouts and time the matmul.
-        let mut measure = |n_in: usize,
-                           n_out: usize,
-                           format: GpuWeightFormat,
-                           transposed: bool| -> f64 {
-            // A Q8_0 weight is an f16 scale and 32 int8 values per block, a
-            // Q4_0 weight an f16 scale and 32 four-bit values.
-            let block_bytes = match format {
-                GpuWeightFormat::Q8_0 => 34usize,
-                _ => 18usize,
-            };
-            let bytes: Vec<u8> = (0..n_out * (n_in / 32) * block_bytes)
-                .map(|index| if index % block_bytes < 2 { 0x00 } else { 0x21 })
-                .collect();
-            let bytes = if transposed {
-                crate::vulkan::q8_layout::transpose_q8_0_weight(&bytes, n_in, n_out)
-            } else {
-                bytes
-            };
-            let bindings = graph
-                .ops
-                .bind_weight_buffers_mode_layout(
-                    &[graph.buffers.upload(&bytes).expect("weight")],
-                    &[format],
-                    GpuMatmulMode::Prepared,
-                    if transposed {
-                        GpuWeightLayout::Transposed
-                    } else {
-                        GpuWeightLayout::Native
-                    },
-                )
-                .expect("binding");
-            let input = ArenaRegion {
-                offset: graph.layout.h1.offset,
-                size: rows * n_in * 4,
-            };
-            let output = ArenaRegion {
-                offset: graph.layout.qkv.offset,
-                size: rows * n_out * 4,
-            };
-            let record = |commands: &TokenCommands<'_>| {
-                graph.ops.record_weight_matmul_rows(
-                    commands,
-                    bindings,
-                    input,
-                    graph.layout.q8,
-                    graph.layout.q8_scales,
-                    graph.layout.q4_1_sums,
-                    graph.layout.q8k,
-                    graph.layout.q8k_scales,
-                    &[(output, n_out, n_out * 4)],
-                    n_in,
-                    rows,
-                    n_in,
-                )
-            };
-            for _ in 0..3 {
-                let commands = TokenCommands::begin(context).expect("command buffer");
-                record(&commands).expect("record");
-                commands.submit_and_wait().expect("submit");
-            }
-            let mut best = f64::INFINITY;
-            for _ in 0..5 {
-                let commands = TokenCommands::begin(context).expect("command buffer");
-                for _ in 0..8 {
+        let mut measure =
+            |n_in: usize, n_out: usize, format: GpuWeightFormat, transposed: bool| -> f64 {
+                // A Q8_0 weight is an f16 scale and 32 int8 values per block, a
+                // Q4_0 weight an f16 scale and 32 four-bit values.
+                let block_bytes = match format {
+                    GpuWeightFormat::Q8_0 => 34usize,
+                    _ => 18usize,
+                };
+                let bytes: Vec<u8> = (0..n_out * (n_in / 32) * block_bytes)
+                    .map(|index| if index % block_bytes < 2 { 0x00 } else { 0x21 })
+                    .collect();
+                let bytes = if transposed {
+                    crate::vulkan::q8_layout::transpose_q8_0_weight(&bytes, n_in, n_out)
+                } else {
+                    bytes
+                };
+                let bindings = graph
+                    .ops
+                    .bind_weight_buffers_mode_layout(
+                        &[graph.buffers.upload(&bytes).expect("weight")],
+                        &[format],
+                        GpuMatmulMode::Prepared,
+                        if transposed {
+                            GpuWeightLayout::Transposed
+                        } else {
+                            GpuWeightLayout::Native
+                        },
+                    )
+                    .expect("binding");
+                let input = ArenaRegion {
+                    offset: graph.layout.h1.offset,
+                    size: rows * n_in * 4,
+                };
+                let output = ArenaRegion {
+                    offset: graph.layout.qkv.offset,
+                    size: rows * n_out * 4,
+                };
+                let record = |commands: &TokenCommands<'_>| {
+                    graph.ops.record_weight_matmul_rows(
+                        commands,
+                        bindings,
+                        input,
+                        graph.layout.q8,
+                        graph.layout.q8_scales,
+                        graph.layout.q4_1_sums,
+                        graph.layout.q8k,
+                        graph.layout.q8k_scales,
+                        &[(output, n_out, n_out * 4)],
+                        n_in,
+                        rows,
+                        n_in,
+                    )
+                };
+                for _ in 0..3 {
+                    let commands = TokenCommands::begin(context).expect("command buffer");
                     record(&commands).expect("record");
+                    commands.submit_and_wait().expect("submit");
                 }
-                let started = std::time::Instant::now();
-                commands.submit_and_wait().expect("submit");
-                best = best.min(started.elapsed().as_secs_f64() * 1000.0 / 8.0);
-            }
-            best
-        };
+                let mut best = f64::INFINITY;
+                for _ in 0..5 {
+                    let commands = TokenCommands::begin(context).expect("command buffer");
+                    for _ in 0..8 {
+                        record(&commands).expect("record");
+                    }
+                    let started = std::time::Instant::now();
+                    commands.submit_and_wait().expect("submit");
+                    best = best.min(started.elapsed().as_secs_f64() * 1000.0 / 8.0);
+                }
+                best
+            };
 
-        println!("
-tiled matmul, {rows} rows");
-        println!("format / layout          n_in    n_out     weight  workgroups  per call     GMAC/s");
+        println!(
+            "
+tiled matmul, {rows} rows"
+        );
+        println!(
+            "format / layout          n_in    n_out     weight  workgroups  per call     GMAC/s"
+        );
         let mut report = |label: &str, n_in: usize, n_out: usize, ms: f64| {
             let mac = 2.0 * rows as f64 * n_in as f64 * n_out as f64 / 1e9;
             let weight = n_in as f64 * n_out as f64 * 0.5625 / 1e6;
