@@ -15,6 +15,8 @@ pub(super) struct Experts<'w> {
     pub router: Weight<'w>,
     pub bias: Vec<f32>,
     pub routed: Vec<Mlp<'w>>,
+    #[cfg(feature = "vulkan")]
+    pub routed_storage: [&'w [u8]; 3],
     pub shared: Option<Mlp<'w>>,
 }
 
@@ -44,6 +46,8 @@ pub(super) struct Weights<'w> {
 pub(super) struct Model {
     pub config: Config,
     pub weights: Weights<'static>,
+    #[cfg(feature = "vulkan")]
+    pub device_weights: std::sync::Mutex<Option<Arc<super::device::DeviceWeights>>>,
     _source: Arc<dyn TensorSource>,
 }
 
@@ -58,6 +62,8 @@ impl Model {
         Ok(Self {
             config,
             weights,
+            #[cfg(feature = "vulkan")]
+            device_weights: std::sync::Mutex::new(None),
             _source: source,
         })
     }
@@ -125,10 +131,13 @@ impl<'w> Weights<'w> {
                 let gate = experts("gate", h, cfg.expert_width)?;
                 let up = experts("up", h, cfg.expert_width)?;
                 let down = experts("down", cfg.expert_width, h)?;
+                #[cfg(feature = "vulkan")]
+                let routed_storage = [gate.storage, up.storage, down.storage];
                 let routed = gate
+                    .matrices
                     .into_iter()
-                    .zip(up)
-                    .zip(down)
+                    .zip(up.matrices)
+                    .zip(down.matrices)
                     .map(|((gate, up), down)| Mlp { gate, up, down })
                     .collect();
                 Ffn::Moe(Experts {
@@ -139,6 +148,8 @@ impl<'w> Weights<'w> {
                         &[cfg.experts as u64],
                     )?,
                     routed,
+                    #[cfg(feature = "vulkan")]
+                    routed_storage,
                     shared: (cfg.shared_width > 0)
                         .then(|| mlp("_shexp", cfg.shared_width))
                         .transpose()?,
@@ -203,13 +214,19 @@ pub(super) fn matrix<'w>(
     load_weight_any(source, name, input, output, None)
 }
 
+struct GroupedMatrix<'w> {
+    matrices: Vec<Weight<'w>>,
+    #[cfg(feature = "vulkan")]
+    storage: &'w [u8],
+}
+
 fn grouped_matrix<'w>(
     source: &'w dyn TensorSource,
     name: &str,
     input: usize,
     output: usize,
     count: usize,
-) -> Result<Vec<Weight<'w>>, String> {
+) -> Result<GroupedMatrix<'w>, String> {
     let info = source
         .tensor_info(name)
         .ok_or_else(|| format!("missing tensor {name}"))?;
@@ -234,7 +251,7 @@ fn grouped_matrix<'w>(
         ));
     }
     // GGUF stores one complete [input, output] matrix per expert.
-    bytes
+    let matrices = bytes
         .chunks_exact(bytes.len() / count)
         .map(|matrix| {
             if info.ggml_type == GGMLType::F32 {
@@ -254,7 +271,12 @@ fn grouped_matrix<'w>(
             weight.n_out = output;
             Ok(weight)
         })
-        .collect()
+        .collect::<Result<_, _>>()?;
+    Ok(GroupedMatrix {
+        matrices,
+        #[cfg(feature = "vulkan")]
+        storage: bytes,
+    })
 }
 
 fn float16_matrix(bytes: &[u8], ty: GGMLType, input: usize, output: usize) -> Weight<'_> {

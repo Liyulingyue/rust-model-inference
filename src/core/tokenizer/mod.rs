@@ -1489,8 +1489,14 @@ impl<'a> StreamingDecoder<'a> {
 
 impl StreamingDecoder<'_> {
     pub fn push(&mut self, id: u32) -> String {
+        self.push_with_special(id, self.render_special)
+    }
+
+    /// Override the control-token rendering policy for this piece while
+    /// keeping the decoder's UTF-8 buffer across token boundaries.
+    pub(crate) fn push_with_special(&mut self, id: u32, render_special: bool) -> String {
         self.pending
-            .extend(self.tokenizer.token_piece_bytes(id, self.render_special));
+            .extend(self.tokenizer.token_piece_bytes(id, render_special));
         let mut output = String::new();
 
         loop {

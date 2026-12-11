@@ -249,3 +249,56 @@ fn chunked_prefill_and_decode_match_single_token_steps_for_both_kv_formats() {
         }
     }
 }
+
+#[cfg(all(feature = "vulkan", target_endian = "little"))]
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn resident_gated_moe_matches_cpu_for_chunked_prefill_and_decode() {
+    let model = Model::load(Arc::new(tiny_model()), 12).unwrap();
+    let pool = Arc::new(ComputePool::new(2));
+    let context = crate::vulkan::leaked_test_context();
+    let initial_uploads = context.compute_stats().static_uploads;
+    let mut resident_uploads = None;
+    for kv in [KvFormat::F16, KvFormat::F32] {
+        let mut cpu = Session::new(&model, pool.clone(), ComputePolicy::Cpu, kv, 6, 3).unwrap();
+        let mut gpu = Session::with_device(
+            &model,
+            pool.clone(),
+            ComputePolicy::Vulkan,
+            kv,
+            6,
+            3,
+            Some(context),
+        )
+        .unwrap();
+        let uploads = context.compute_stats().static_uploads;
+        if let Some(resident_uploads) = resident_uploads {
+            assert_eq!(
+                uploads, resident_uploads,
+                "each request has fresh KV and reuses weights"
+            );
+        } else {
+            assert!(uploads > initial_uploads);
+            resident_uploads = Some(uploads);
+        }
+        for tokens in [&[0, 3, 1, 4, 2][..], &[6][..]] {
+            let expected = cpu.prefill(tokens).unwrap();
+            let before = context.compute_stats();
+            let actual = gpu.prefill(tokens).unwrap();
+            let after = context.compute_stats();
+            assert!(after.submissions > before.submissions);
+            assert_eq!(
+                after.host_read_bytes - before.host_read_bytes,
+                (13 * size_of::<f32>()) as u64,
+                "only logits and one status word cross the device boundary"
+            );
+            for (&actual, &expected) in actual.iter().zip(&expected) {
+                assert!(
+                    (actual - expected).abs() <= 1e-4 + 1e-5 * expected.abs(),
+                    "{kv:?}, tokens {tokens:?}: {actual} vs {expected}"
+                );
+            }
+        }
+        assert!(gpu.prefill(&[6]).is_err());
+    }
+}

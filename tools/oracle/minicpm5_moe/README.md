@@ -32,7 +32,7 @@ CMAKE="$PWD/target/minicpm5-oracle/build-venv/bin/cmake" \
 
 `verify.py` uses Python 3.9 or newer and the standard library. It writes a fresh output directory with exact subprocess commands, HTTP bodies, model SHA-256, prompt IDs, sampled IDs, little-endian F32 logits and `summary.json`. The two default fixtures cover a no-thinking chat turn and a raw prompt with Unicode, whitespace and a special token. Both use the same GGUF, KV format, prefill chunk size and threads on both sides. The comparison covers the last prefill row and up to three single-token decode rows. Each row compares the full vocabulary. A different native greedy continuation triggers a llama.cpp replay on the native prefix so that every numerical comparison uses the same input history.
 
-The gates are fixed from the SenseNova Loop oracle. With `peak` and `rms` measured over the reference vocabulary logits, the strict gate requires exact greedy IDs, finite logits, max absolute error at most `0.001 + 0.0001 × peak`, and RMSE at most `0.00001 + 0.0001 × rms`. Packed formats and F16 KV use the lossy gate. The reference argmax must rank in the first five native IDs, cosine must be at least `0.995`, max absolute error must be at most `0.1 + 0.05 × peak`, and RMSE must be at most `0.02 + 0.02 × rms`. The summary also records exact sequence agreement, top-1 margins, relative L2 and KL. [Loop oracle](../sensenova_loop/compare.py)
+The gates are fixed from the SenseNova Loop oracle. With `peak` and `rms` measured over the reference vocabulary logits, the strict gate requires exact greedy IDs, finite logits, max absolute error at most `0.001 + 0.0001 × peak`, and RMSE at most `0.00001 + 0.0001 × rms`. Packed weights, BF16 activations and F16 KV use the lossy gate. The reference argmax must rank in the first five native IDs, cosine must be at least `0.995`, max absolute error must be at most `0.1 + 0.05 × peak`, and RMSE must be at most `0.02 + 0.02 × rms`. The summary also records exact sequence agreement, top-1 margins, relative L2 and KL. [Loop oracle](../sensenova_loop/compare.py)
 
 The chat case exercises CLI, `/v1/chat/completions` JSON and SSE, and a context overflow rejection. `--jev` tests the single-choice and grouped CLI and HTTP routes, compares their exact prompt IDs, and checks the reported probabilities against the candidate logits. It records the choices, probability deltas and full-logit metrics against llama.cpp. The command exits with status 1 when a gate fails and writes `summary.json` with the results.
 
@@ -47,12 +47,17 @@ for policy in vulkan auto; do
     DYLD_LIBRARY_PATH="$VULKAN_LOADER_DIR" VK_DRIVER_FILES="$VULKAN_ICD" \
         "$VULKAN_PYTHON" tools/oracle/minicpm5_moe/verify.py \
         "$assets/MiniCPM5-15B-A2.5B-Q4_K_M.gguf" "$oracle" "$work/q4-$policy-f32" \
-        --reference-dir "$work/q4-cpu-f32" --compute "$policy" --expect-backend "$expected" \
+        --reference-dir "$work/q4-cpu-f32" --cpu-dir "$work/q4-cpu-f32" \
+        --compute "$policy" --expect-backend "$expected" --expect-graph host \
         --case chat --kv f32
 done
 ```
 
-The receipt counts completed CPU and Vulkan linear calls and cumulative Vulkan submissions. Attention, routed experts and the output head run on CPU.
+The host scheduler can offload regular projections. It runs attention, KV, expert routing, routed projections and the output head on CPU. `--cpu-dir` compares the native CLI logits with the saved Rust CPU trace up to the point where the token histories diverge. The receipt counts completed projections, backend calls by stage and Vulkan submissions.
+
+The focused selected-expert Vulkan suite covers 17 packed formats and passed 8 of 8 tests on MoltenVK. This is an operator and dispatch test, separate from the full-model execution results.
+
+Set `RMI_MINICPM5_DEVICE_GRAPH=1` and use `--expect-graph resident --expect-backend Vulkan` to check the experimental resident path. It uploads and reuses weights across server requests, keeps attention/KV and routed experts on the device, and reads back final-row logits for sampling. It requires device memory for the packed weights and session KV. IQ2_XXS completed with 275 Vulkan submissions but selected `[80942,12149]` instead of `[80942,7614]`. Q4_K_M completed upload and initialization, then hit a Vulkan dispatch timeout during real-weight prefill. The focused tests exercise the stages and reuse on synthetic weights. [Device results](validation.md#resident-vulkan)
 
 Use `--oracle-only` to capture llama.cpp before the Rust binaries are ready. Pass its output as `--reference-dir` to a later run with the same model and settings. A request with `steps: 0` and `manifest: true` sent directly to the probe reports all GGUF tensor names, shapes and types without reading the weight payload.
 
@@ -70,6 +75,41 @@ for format in F32 F16; do
 done
 ```
 
+Use `--case long --context 2048 --batch-size 64 --steps 2 --cli-only` to compare multi-chunk raw prefill and a decode step over a longer history.
+
+The retained Q4_K_M long-context run used 1,068 prompt tokens, selected `[129968,1497]`, and reached RMSE `0.242536` and `0.261934`. Rust took `699.123 s` and llama.cpp took `441.021 s`. The full-vocabulary gate still fails.
+
+## Tool calls and official BF16 reference
+
+The tool fixture tests OpenAI-style HTTP JSON and SSE, including a second request with the assistant call and a fixed client tool result.
+
+```sh
+python3 tools/oracle/minicpm5_moe/verify_tools.py \
+    "$assets/MiniCPM5-15B-A2.5B-Q4_K_M.gguf" "$work/q4-xml-tools" \
+    --server target/release-fast/rust-model-server
+```
+
+The final Q4_K_M CPU/F32 run passed tool-call JSON, tool-call SSE, tool-result continuation JSON and tool-result continuation SSE. The first prompt matched all 231 llama.cpp token IDs and the continuation matched all 70. Focused prompt/parser regressions cover CDATA, typed arguments, named and required choices, split SSE fragments and literal XML passthrough.
+
+The official BF16 reference uses the ModelScope safetensors, Transformers 5.25.0, Torch 2.11.0 and Accelerate 1.16.0. It runs eager attention and experts on CPU and offloads decoder-layer weights to disk. The offload directory must be new and its parent must have at least 30 GB free. Use a repository-local Python environment. The reference emits one full-vocabulary row per step and compares identical token histories when given `--cpu-dir`.
+
+```sh
+HF_HUB_OFFLINE=1 HF_DEACTIVATE_ASYNC_LOAD=1 \
+    "$HF_PYTHON" -m tools.oracle.minicpm5_moe.hf_reference \
+    "$MINICPM5_HF_DIR" "$work/hf-bf16-raw" --offload-dir "$OFFLOAD_DIR" \
+    --case raw --steps 2 --cpu-dir "$work/bf16-cpu-f32"
+```
+
+The official reference and Rust BF16 GGUF selected `[242,42]`. Their RMSE was `0.247403` and `0.202956`, above the `0.061654` and `0.059742` limits.
+
+## Validation summary
+
+The final release-fast library run passed 2,195 tests with 155 ignored and zero failures. The Python harness passed 24 tests and the focused Vulkan suite passed 8 tests. Both existing binaries build with `parity-trace,vulkan`.
+
+The final Q3_K_S receipts match the llama.cpp prompt and greedy IDs `[16660,33]` on CPU and host Vulkan. CPU RMSE is `0.319244` and `0.280818`. Host Vulkan uses 556 device linears and 557 submissions with RMSE `0.406496` and `0.311945`. Q2_K host Vulkan selected `[608,1688]` with RMSE `0.516739` and `0.451536`. IQ4_XS selected `[16660,33]` on CPU and host Vulkan with maximum RMSE `0.250710` and `0.320481`. These cases retain exact IDs but fail the full-vocabulary lossy gate.
+
+The Qwen3-0.6B Q8_0 regression matched prompt and generated IDs on CPU and host Vulkan with F16 KV, including 20 exact CPU logit rows and four exact Vulkan rows. The stored summary does not claim byte-identical CLI stdout.
+
 ## Conversion
 
 The wrapper calls the same pinned `convert_hf_to_gguf.py` for a local HF safetensors directory. It uses the pinned `llama-quantize` for mixed K/IQ exports or for re-encoding a floating-point GGUF. Install the llama.cpp converter requirements in a local Python environment compatible with the pinned requirements. The dense-GGUF path needs only the probe, quantizer and Python standard library.
@@ -82,3 +122,5 @@ python3 -m tools.converter.minicpm5_moe.convert "$assets/MiniCPM5-15B-A2.5B-BF16
 ```
 
 The output directory must exist and have space for the output and any intermediate BF16 GGUF. A packed preset that needs calibration accepts `--imatrix PATH`. For a dense GGUF source, `--dry-run` checks llama.cpp's quantization plan and output size. The [validation report](validation.md#export-coverage) lists the full exports, hashes and remaining formats.
+
+The current full-export matrix is 12 verified and 18 not run in the original queue. Q6_K is incomplete at tensor 246 of 418 and has no exit receipt. Q1_0 is now exposed by the converter (`FILE_TYPES["Q1_0"] == 40`) and has a 418-tensor dry-run, but no full export or real-weight inference.

@@ -15,12 +15,24 @@ use std::sync::Arc;
 
 pub(super) struct Session<'m> {
     model: &'m Model,
-    linear: LinearExecutor<'m, 'static>,
-    cpu: CpuProjection,
-    cache: KvCache,
+    backend: SessionBackend<'m>,
     capacity: usize,
     batch: usize,
     position: usize,
+}
+
+enum SessionBackend<'m> {
+    Host(Box<HostSession<'m>>),
+    #[cfg(feature = "vulkan")]
+    Device(Box<super::device::DeviceSession>),
+    #[cfg(feature = "vulkan")]
+    Failed,
+}
+
+struct HostSession<'m> {
+    linear: LinearExecutor<'m, 'static>,
+    cpu: CpuProjection,
+    cache: KvCache,
     work: Scratch,
 }
 
@@ -83,6 +95,10 @@ impl Scratch {
 }
 
 impl<'m> Session<'m> {
+    pub(super) fn check_vulkan(model: &Model, pool: Arc<ComputePool>) -> Result<(), String> {
+        trunk_linear(&model.weights, pool, ComputePolicy::Vulkan, 1).map(|_| ())
+    }
+
     pub fn new(
         model: &'m Model,
         pool: Arc<ComputePool>,
@@ -91,11 +107,63 @@ impl<'m> Session<'m> {
         capacity: usize,
         batch: usize,
     ) -> Result<Self, String> {
+        #[cfg(feature = "vulkan")]
+        let device = if policy != ComputePolicy::Cpu
+            && !crate::ops::scalar_mode()
+            && std::env::var("RMI_MINICPM5_DEVICE_GRAPH").as_deref() == Ok("1")
+        {
+            policy.context().map_err(|e| e.to_string())?
+        } else {
+            None
+        };
+        Self::with_device(
+            model,
+            pool,
+            policy,
+            kv_format,
+            capacity,
+            batch,
+            #[cfg(feature = "vulkan")]
+            device,
+        )
+    }
+
+    pub(super) fn with_device(
+        model: &'m Model,
+        pool: Arc<ComputePool>,
+        policy: ComputePolicy,
+        kv_format: KvFormat,
+        capacity: usize,
+        batch: usize,
+        #[cfg(feature = "vulkan")] device: Option<&'static crate::vulkan::VulkanContext>,
+    ) -> Result<Self, String> {
         let cfg = &model.config;
         if capacity == 0 || capacity > cfg.context || batch == 0 || batch > capacity {
             return Err("invalid MiniCPM5 session capacity or batch size".into());
         }
         shape_len(&[cfg.layers, capacity, cfg.kv_width()])?;
+        #[cfg(feature = "vulkan")]
+        if let Some(context) = device {
+            match super::device::DeviceSession::new(
+                model, context, policy, kv_format, capacity, batch,
+            ) {
+                Ok(device) => {
+                    return Ok(Self {
+                        model,
+                        backend: SessionBackend::Device(Box::new(device)),
+                        capacity,
+                        batch,
+                        position: 0,
+                    })
+                }
+                Err(error) if policy == ComputePolicy::Auto => {
+                    eprintln!(
+                        "MiniCPM5 resident Vulkan unavailable ({error}). Using host scheduler."
+                    );
+                }
+                Err(error) => return Err(error.to_string()),
+            }
+        }
         let linear = trunk_linear(&model.weights, pool.clone(), policy, batch)?;
         let cpu = CpuProjection {
             pool,
@@ -107,13 +175,15 @@ impl<'m> Session<'m> {
         };
         Ok(Self {
             model,
-            linear,
-            cpu,
-            cache,
+            backend: SessionBackend::Host(Box::new(HostSession {
+                linear,
+                cpu,
+                cache,
+                work: Scratch::new(cfg, batch)?,
+            })),
             capacity,
             batch,
             position: 0,
-            work: Scratch::new(cfg, batch)?,
         })
     }
 
@@ -136,14 +206,57 @@ impl<'m> Session<'m> {
         if rows == 0 || rows > self.batch || rows > self.capacity - base {
             return Err("MiniCPM5 token chunk exceeds session capacity".into());
         }
-        let cfg = &self.model.config;
-        let weights = &self.model.weights;
         if tokens
             .iter()
-            .any(|&id| id as usize >= weights.embedding.n_out)
+            .any(|&id| id as usize >= self.model.weights.embedding.n_out)
         {
             return Err("MiniCPM5 prompt contains an invalid token ID".into());
         }
+        let logits = match &mut self.backend {
+            SessionBackend::Host(host) => {
+                host.forward_chunk(self.model, tokens, base, self.capacity, project_logits)?
+            }
+            #[cfg(feature = "vulkan")]
+            SessionBackend::Device(device) => {
+                match device.forward(self.model, tokens, base, project_logits) {
+                    Ok(logits) => logits,
+                    Err(error) => {
+                        eprintln!("MiniCPM5 resident Vulkan failed at token {base} with {rows} rows ({error})");
+                        // Earlier submissions can have advanced some KV layers.
+                        self.backend = SessionBackend::Failed;
+                        return Err(error.to_string());
+                    }
+                }
+            }
+            #[cfg(feature = "vulkan")]
+            SessionBackend::Failed => return Err("MiniCPM5 Vulkan session failed".into()),
+        };
+        if let Some(logits) = &logits {
+            trace(
+                "minicpm5_moe.logits",
+                None,
+                base + rows - 1,
+                &[logits.len()],
+                logits,
+            );
+        }
+        self.position += rows;
+        Ok(logits)
+    }
+}
+
+impl HostSession<'_> {
+    fn forward_chunk(
+        &mut self,
+        model: &Model,
+        tokens: &[u32],
+        base: usize,
+        capacity: usize,
+        project_logits: bool,
+    ) -> Result<Option<Vec<f32>>, String> {
+        let cfg = &model.config;
+        let weights = &model.weights;
+        let rows = tokens.len();
         let h = cfg.hidden;
         let nw = cfg.query_width();
         let kw = cfg.kv_width();
@@ -190,7 +303,7 @@ impl<'m> Session<'m> {
             trace_rows("minicpm5_moe.Kcur_rope", index, base, rows, k);
             attend(
                 &mut self.cache,
-                index * self.capacity * kw,
+                index * capacity * kw,
                 base,
                 q,
                 k,
@@ -249,6 +362,12 @@ impl<'m> Session<'m> {
             vec_mad_f32(x, projected, 1.0);
             trace("minicpm5_moe.hidden", Some(index), base, &[rows, h], x);
         }
+        self.linear
+            .policy()
+            .trace("minicpm5_moe.attention", UsedBackend::Cpu, rows);
+        self.linear
+            .policy()
+            .trace("minicpm5_moe.kv", UsedBackend::Cpu, rows);
         let logits = if project_logits {
             let last = &mut x[(rows - 1) * h..];
             rms_norm_inplace(last, &weights.output_norm, cfg.norm_eps);
@@ -258,18 +377,13 @@ impl<'m> Session<'m> {
             if logits.iter().any(|value| !value.is_finite()) {
                 return Err("MiniCPM5 produced non-finite logits".into());
             }
-            trace(
-                "minicpm5_moe.logits",
-                None,
-                base + rows - 1,
-                &[head.n_out],
-                &logits,
-            );
+            self.linear
+                .policy()
+                .trace("minicpm5_moe.lm_head", UsedBackend::Cpu, 1);
             Some(logits)
         } else {
             None
         };
-        self.position += rows;
         Ok(logits)
     }
 }
@@ -314,7 +428,8 @@ fn trunk_linear<'m>(
             mode: LinearMode::Prepared,
         })
         .collect();
-    let linear = LinearExecutor::new(policy, bindings, batch, pool).map_err(|e| e.to_string())?;
+    let linear = LinearExecutor::new_with_prepared_lowbit_device(policy, bindings, batch, pool)
+        .map_err(|e| e.to_string())?;
     if policy == ComputePolicy::Vulkan && !linear.uses_vulkan() {
         return Err("MiniCPM5 requires an active Vulkan linear executor in strict mode".into());
     }
@@ -545,6 +660,9 @@ fn run_moe(
             work.selected[id].push((row, rank));
         }
     }
+    linear
+        .policy()
+        .trace("minicpm5_moe.route", UsedBackend::Cpu, rows);
 
     #[cfg(feature = "parity-trace")]
     if crate::parity_trace::enabled("minicpm5_moe.ffn_moe_topk") {

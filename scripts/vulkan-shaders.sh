@@ -34,7 +34,16 @@ shader_names=(
     q1_0_matmul
     nvfp4_matmul
     iq4_nl_matmul
+    iq1_m_matmul
+    iq1_s_matmul
+    iq2_s_matmul
+    iq2_xs_matmul
+    iq2_xxs_matmul
+    iq3_s_matmul
+    iq3_xxs_matmul
+    iq4_xs_matmul
     nemotron_moe_route
+    sigmoid_moe_route
     nemotron_moe_reduce
     q5_k_matmul
     q5_k_matmul_tiled_dp4a

@@ -336,6 +336,12 @@ jobs:
           cargo test --locked --features vulkan --lib vulkan::ops::tests::wide_quantized_matvec_runs_on_vulkan -- --ignored --test-threads=1
           cargo test --locked --features vulkan --lib vulkan::ops::tests::q1_0_and_nvfp4_prepared_matmul_match_q8_0_reference -- --ignored --test-threads=1
           cargo test --locked --features vulkan --lib vulkan::ops::tests::iq4_nl_prepared_matmul_matches_q8k_reference -- --ignored --test-threads=1
+      - name: MiniCPM5 expert projections and resident KV on Lavapipe
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_DRIVER_FILES"
+          cargo test --locked --features vulkan --lib selected_lowbit_expert_matmul_matches_cpu_with_strided_rows -- --ignored --test-threads=1
+          cargo test --locked --features vulkan --lib resident_gated_moe_matches_cpu_for_chunked_prefill_and_decode -- --ignored --test-threads=1
       - name: Idol device attention agrees with the CPU kernel on Lavapipe
         run: |
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"

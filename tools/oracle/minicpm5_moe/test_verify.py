@@ -8,7 +8,11 @@ import tempfile
 import unittest
 
 from tools.converter.minicpm5_moe.convert import probe
-from tools.oracle.minicpm5_moe.verify import compare_checkpoints, compare_experts, metrics, read_sse, receipt
+from tools.oracle.minicpm5_moe.hf_reference import cpu_reference
+from tools.oracle.minicpm5_moe.verify import (
+    LLAMA_COMMIT, OFFICIAL, compare_checkpoints, compare_experts, compare_native, compare_jev_groups,
+    metrics, read_sse, receipt, save, uses_lossy_gate,
+)
 
 
 class MetricsTests(unittest.TestCase):
@@ -36,6 +40,59 @@ class MetricsTests(unittest.TestCase):
         row = metrics([7.0, 1.0, -2.0], [1.5, 1.0, -2.0], lossy=True)
         self.assertTrue(row["greedy_exact"])
         self.assertFalse(row["pass"])
+
+    def test_bf16_activation_rounding_uses_lossy_gate(self):
+        self.assertTrue(uses_lossy_gate(32, "f32"))  # BF16 projections round activations.
+        self.assertTrue(uses_lossy_gate(0, "f16"))
+        self.assertTrue(uses_lossy_gate(15, "f32"))
+        self.assertFalse(uses_lossy_gate(0, "f32"))
+        self.assertFalse(uses_lossy_gate(1, "f32"))
+
+    def test_cpu_device_comparison_stops_at_different_token_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = Path(tmp)
+            logits = []
+            for name, peak in (("cpu", 0), ("device", 1)):
+                path = prefix / f"{name}.f32"
+                values = [0.0] * 130_560
+                values[peak] = 0.01
+                path.write_bytes(struct.pack("<130560f", *values))
+                logits.append([{"step": step, "shape": [130_560], "binary_path": str(path)}
+                               for step in (1, 2)])
+            cpu, device = ({"prompt_ids": [3, 4], "generated_ids": [idx, idx], "logits": logits[idx]}
+                           for idx in (0, 1))
+            result = compare_native(device, cpu, lossy=True)
+            self.assertTrue(result["prompt_ids_match"])
+            self.assertFalse(result["same_history_complete"])
+            self.assertFalse(result["pass"])
+            self.assertEqual([row["position"] for row in result["rows"]], [1])
+            self.assertTrue(compare_native(cpu, cpu, lossy=False)["pass"])
+            with self.assertRaisesRegex(ValueError, "one logit row per generated ID"):
+                compare_native({**cpu, "logits": [*cpu["logits"], cpu["logits"][-1]]}, cpu, lossy=True)
+
+    def test_jev_rejects_missing_candidate_labels_and_groups(self):
+        ids = {"A": 0, "B": 1}
+        logits = [3.0, 1.0]
+        with self.assertRaisesRegex(ValueError, "probability labels"):
+            compare_jev_groups([{"choice": "A", "probabilities": {"A": 1.0}}], [["A", "B"]],
+                               logits, logits, ids)
+        with self.assertRaisesRegex(ValueError, "result groups"):
+            compare_jev_groups([], [["A", "B"]], logits, logits, ids)
+
+    def test_hf_comparison_requires_same_publisher_bf16_and_cpu_settings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            settings = {"compute": "cpu", "steps": 2, "threads": 4, "kv": "f32"}
+            cases = {"raw": {"llama_cpp": {"file_type": 32}}}
+            bf16 = {"llama_commit": LLAMA_COMMIT, "settings": settings,
+                    "weights": {"sha256": OFFICIAL["BF16"][2]}, "cases": cases}
+            save(directory / "summary.json", bf16)
+            self.assertEqual(cpu_reference(directory, ["raw"], 2, 4)["settings"], settings)
+            with self.assertRaisesRegex(ValueError, "BF16 CPU"):
+                cpu_reference(directory, ["raw"], 3, 4)
+            save(directory / "summary.json", {**bf16, "weights": {"sha256": OFFICIAL["Q8_0"][2]}})
+            with self.assertRaisesRegex(ValueError, "BF16 CPU"):
+                cpu_reference(directory, ["raw"], 2, 4)
 
     def test_checkpoint_comparison_handles_pruned_final_rows(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -83,10 +140,36 @@ class ProbeTests(unittest.TestCase):
         work = Path(os.environ.get("MINICPM5_ORACLE_WORK", "target/minicpm5-oracle"))
         model = Path(os.environ["MINICPM5_ORACLE_TEST_Q8"])
         with tempfile.TemporaryDirectory() as tmp:
-            self.assertEqual(probe(work, model, Path(tmp)), 7)
+            self.assertEqual(probe(work, model, Path(tmp))["file_type"], 7)
 
 
 class ReceiptTests(unittest.TestCase):
+    def test_resident_receipt_requires_completed_device_stages(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "resident.log"
+            linear = "compute requested=Auto scope=device_linear backend=Vulkan rows=8\n"
+            stages = ("attention", "kv", "route", "routed_experts", "lm_head")
+            resident = linear + "".join(
+                f"compute requested=Auto scope=minicpm5_moe.{stage} backend=Vulkan rows=1\n"
+                for stage in stages
+            )
+            path.write_text(resident, encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "No Vulkan submissions"):
+                receipt(path, "Vulkan", "resident")
+            counters = "compute counters=device_cumulative ComputeStats { submissions: 2 }\n"
+            path.write_text(resident + counters, encoding="utf-8")
+            result = receipt(path, "Vulkan", "resident")
+            self.assertEqual(result["execution_graph"], "resident")
+            self.assertEqual(result["linear_calls"], {"Vulkan": 1})
+            self.assertEqual(result["component_calls"], {stage: {"Vulkan": 1} for stage in stages})
+            with self.assertRaisesRegex(ValueError, "Expected host"):
+                receipt(path, "Vulkan", "host")
+            path.write_text((resident + counters).replace("scope=minicpm5_moe.kv backend=Vulkan",
+                                                          "scope=minicpm5_moe.kv backend=Cpu"),
+                            encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Missing or inconsistent resident"):
+                receipt(path, "Vulkan", "resident")
+
     def test_mixed_auto_requires_completed_cpu_and_vulkan_work(self):
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "auto.log"

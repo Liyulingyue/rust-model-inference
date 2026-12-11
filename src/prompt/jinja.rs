@@ -188,11 +188,9 @@ impl JinjaChatTemplate {
             |value: minijinja::Value,
              args: minijinja::value::Kwargs|
              -> Result<String, minijinja::Error> {
-                // The official Inkling 2 template asks for Python's
-                // `json.dumps` options: `sort_keys=true` and
-                // `separators=(",", ":")`. Without them the tool declaration
-                // block cannot be rendered. The defaults keep the previous
-                // output byte for byte.
+                // Some model templates specify Python's `json.dumps` keyword
+                // arguments. Keep UTF-8 and the previous separators by default.
+                let ensure_ascii = args.get::<Option<bool>>("ensure_ascii")?.unwrap_or(false);
                 let sort_keys = match args.get::<Option<minijinja::Value>>("sort_keys")? {
                     Some(value) => value.is_true(),
                     None => false,
@@ -227,7 +225,7 @@ impl JinjaChatTemplate {
                 } else {
                     value
                 };
-                serialize_json_with(&value, true, &item, &key)
+                serialize_json_with(&value, true, &item, &key, ensure_ascii)
                     .map_err(|e| minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, e))
             },
         );
@@ -267,7 +265,7 @@ fn sorted_keys(value: &Value) -> Value {
 }
 
 fn serialize_json(value: &Value, python_floats: bool) -> Result<String, String> {
-    serialize_json_with(value, python_floats, ", ", ": ")
+    serialize_json_with(value, python_floats, ", ", ": ", false)
 }
 
 /// Serialize with explicit separators, like Python's `json.dumps(separators=…)`.
@@ -276,6 +274,7 @@ fn serialize_json_with(
     python_floats: bool,
     item: &str,
     key: &str,
+    ensure_ascii: bool,
 ) -> Result<String, String> {
     let mut bytes = Vec::new();
     let mut serializer = Serializer::with_formatter(
@@ -284,6 +283,7 @@ fn serialize_json_with(
             python_floats,
             item,
             key,
+            ensure_ascii,
         },
     );
     value
@@ -294,6 +294,7 @@ fn serialize_json_with(
 
 struct PythonJsonFormatter<'a> {
     python_floats: bool,
+    ensure_ascii: bool,
     /// Between two array items or two object entries.
     item: &'a str,
     /// Between an object key and its value.
@@ -301,6 +302,26 @@ struct PythonJsonFormatter<'a> {
 }
 
 impl<'a> Formatter for PythonJsonFormatter<'a> {
+    fn write_string_fragment<W: ?Sized + io::Write>(
+        &mut self,
+        writer: &mut W,
+        fragment: &str,
+    ) -> io::Result<()> {
+        if !self.ensure_ascii || fragment.is_ascii() {
+            return writer.write_all(fragment.as_bytes());
+        }
+        for c in fragment.chars() {
+            if c.is_ascii() {
+                writer.write_all(&[c as u8])?;
+            } else {
+                for unit in c.encode_utf16(&mut [0; 2]) {
+                    write!(writer, "\\u{unit:04x}")?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn write_f64<W: ?Sized + io::Write>(&mut self, writer: &mut W, value: f64) -> io::Result<()> {
         if self.python_floats && value != 0.0 && (value.abs() < 1e-4 || value.abs() >= 1e16) {
             let number = format!("{value:e}");
@@ -423,6 +444,14 @@ pub(crate) fn render_tokens_with_suffix(
     let special = special_tokens_from_tokenizer(tokenizer);
     let mut text = template.render(messages, add_generation_prompt, enable_thinking, &special)?;
     text.push_str(suffix);
+    Ok(encode_rendered_tokens(tokenizer, &text))
+}
+
+/// Encode either a plain or a tool-aware template result with the same BOS policy.
+pub(crate) fn encode_rendered_tokens(
+    tokenizer: &dyn crate::core::tokenizer::Tokenizer,
+    text: &str,
+) -> Vec<u32> {
     let options = crate::core::tokenizer::EncodeOptions {
         // Never let `add_special` decide: it would add BOS to models whose
         // template already emitted one. The tokenizer's intent is honoured
@@ -430,7 +459,7 @@ pub(crate) fn render_tokens_with_suffix(
         add_special: false,
         parse_special: true,
     };
-    let mut ids = tokenizer.encode(&text, options);
+    let mut ids = tokenizer.encode(text, options);
     // A template that renders `{{ bos_token }}` has already produced it, so
     // only add it when the tokenizer asks for it *and* the result does not
     // start with it. Ministral3 is the case that matters: its GGUF sets
@@ -441,7 +470,7 @@ pub(crate) fn render_tokens_with_suffix(
             ids.insert(0, bos);
         }
     }
-    Ok(ids)
+    ids
 }
 
 /// The literal BOS/EOS spellings, for callers that render text and then encode

@@ -1,4 +1,4 @@
-use super::{session::Session, weights::Model, ARCH};
+use super::{session::Session, tool_xml::OutputDecoder, weights::Model, ARCH};
 use crate::app::text::RuntimeOptions;
 use crate::compute::ComputePolicy;
 use crate::core::prefill::checked_prefill_batch_size;
@@ -69,14 +69,7 @@ impl MiniCpm5Runtime {
         let context = model.config.context.min(options.max_context);
         if options.compute == ComputePolicy::Vulkan {
             // Check eligibility at startup, without uploading the weights.
-            let _ = Session::new(
-                &model,
-                options.pool.clone(),
-                options.compute,
-                options.kv_format,
-                1,
-                1,
-            )?;
+            Session::check_vulkan(&model, options.pool.clone())?;
         }
         Ok(Self {
             model,
@@ -180,7 +173,7 @@ impl TextRuntime for MiniCpm5Runtime {
         let mut logits = session.prefill(&request.token_ids)?;
         let eos_id = self.tokenizer.eos_id();
         let im_end = self.tokenizer.token_id("<|im_end|>");
-        let mut stream = self.tokenizer.streaming_decoder(false);
+        let mut stream = OutputDecoder::new(&self.tokenizer);
         let mut counts = HashMap::new();
         let mut rng = StdRng::seed_from_u64(sampling.seed.unwrap_or_else(rand::random));
         // The shared request defaults use top_k=1/top_p=1 as placeholders.

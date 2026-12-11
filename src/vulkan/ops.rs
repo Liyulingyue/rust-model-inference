@@ -1,6 +1,6 @@
 mod cached_attention;
 mod trellis;
-pub(crate) use cached_attention::CachedAttention;
+pub(crate) use cached_attention::{CachedAttention, CachedAttentionRegions, CachedAttentionShape};
 
 use super::{GpuBuffer, VulkanContext, VulkanError};
 use crate::models::qwen3::trunk::Qwen3Config;
@@ -103,6 +103,7 @@ const WEIGHT_ONLY_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/weigh
 const EXTENDED_WEIGHT_ONLY_MATMUL_SHADER: &[u8] =
     include_bytes!("../../shaders/bin/weight_only_matmul_extended.spv");
 const CACHED_ATTENTION_SHADER: &[u8] = include_bytes!("../../shaders/bin/cached_attention.spv");
+const SIGMOID_MOE_ROUTE_SHADER: &[u8] = include_bytes!("../../shaders/bin/sigmoid_moe_route.spv");
 const Q3_K_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/q3_k_matmul.spv");
 const Q4_K_MATMUL_TILED_DP4A_SHADER: &[u8] =
     include_bytes!("../../shaders/bin/q4_k_matmul_tiled_dp4a.spv");
@@ -400,6 +401,7 @@ const IQ4_NL_MATMUL: usize = 94;
 const Q4_0_MATVEC_DP4A: usize = 95;
 const QWEN35_ATTENTION_ONLINE: usize = 96;
 const Q4_0_FOLDED_MATMUL: usize = 97;
+const SIGMOID_MOE_ROUTE: usize = 98;
 
 fn silu_exp_mode(approximate: bool) -> u32 {
     if !approximate {
@@ -593,6 +595,7 @@ const OPERATOR_SHADER_NAMES: [&str; OPERATOR_SHADERS.len()] = [
     "q4_0_matvec_dp4a",
     "qwen35_attention_online",
     "q4_0_folded_matmul",
+    "sigmoid_moe_route",
 ];
 
 /// True when the ordered dispatch log is being collected.
@@ -718,7 +721,7 @@ pub fn dump_dispatch_trace() {
     }
 }
 
-const OPERATOR_SHADERS: [&[u8]; 98] = [
+const OPERATOR_SHADERS: [&[u8]; 99] = [
     QUANTIZE_Q8_0_SHADER,
     QUANTIZE_Q8_K_SHADER,
     Q8_MATMUL_GROUPED_SHADER,
@@ -817,6 +820,7 @@ const OPERATOR_SHADERS: [&[u8]; 98] = [
     Q4_0_MATVEC_DP4A_SHADER,
     QWEN35_ATTENTION_ONLINE_SHADER,
     Q4_0_FOLDED_MATMUL_SHADER,
+    SIGMOID_MOE_ROUTE_SHADER,
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -1067,6 +1071,21 @@ impl GpuWeightFormat {
         )
     }
 
+    pub(crate) fn supports_prepared_expert_selection(self) -> bool {
+        self.uses_q8k_activation()
+            || matches!(
+                self,
+                Self::Q8_0
+                    | Self::Q4_0
+                    | Self::Q4_1
+                    | Self::Q5_0
+                    | Self::Q5_1
+                    | Self::F32
+                    | Self::F16
+                    | Self::BF16
+            )
+    }
+
     pub(crate) fn with_mode(self, mode: GpuMatmulMode) -> GpuMatmulSpec {
         GpuMatmulSpec { format: self, mode }
     }
@@ -1307,6 +1326,17 @@ pub(crate) struct ExpertSelection {
     pub count: usize,
     pub used: usize,
     pub slot: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SigmoidMoeRegions {
+    pub(crate) logits: ArenaRegion,
+    pub(crate) probs: ArenaRegion,
+    pub(crate) selection: ArenaRegion,
+    pub(crate) ids: ArenaRegion,
+    pub(crate) weights: ArenaRegion,
+    pub(crate) bias: ArenaRegion,
+    pub(crate) status: ArenaRegion,
 }
 
 #[derive(Clone, Copy)]
@@ -1591,14 +1621,14 @@ fn product(label: &str, values: &[usize]) -> Result<usize, VulkanError> {
     })
 }
 
-fn f32_region(cursor: &mut usize, elements: usize) -> Result<ArenaRegion, VulkanError> {
+pub(crate) fn f32_region(cursor: &mut usize, elements: usize) -> Result<ArenaRegion, VulkanError> {
     let size = elements.checked_mul(4).ok_or_else(|| {
         VulkanError::UnsupportedShape("Vulkan arena byte size overflows usize".into())
     })?;
     region(cursor, size)
 }
 
-fn region(cursor: &mut usize, size: usize) -> Result<ArenaRegion, VulkanError> {
+pub(crate) fn region(cursor: &mut usize, size: usize) -> Result<ArenaRegion, VulkanError> {
     let offset = cursor
         .checked_add(15)
         .map(|value| value & !15)
@@ -5202,6 +5232,7 @@ impl<'a> Qwen3Ops<'a> {
             && tiled_matmul_enabled()
             && push.len() == 26
             && push[21] == 1
+            && push[22] == 0
             && push[14] == 0
         {
             let columns = push[5].max(push[8]).max(push[11]) as usize;
@@ -5619,18 +5650,7 @@ impl<'a> Qwen3Ops<'a> {
             input_stride,
         )?;
         if let Some(selection) = selection {
-            if (!weight_only
-                && !matches!(
-                    format,
-                    GpuWeightFormat::Q8_0
-                        | GpuWeightFormat::Q5_0
-                        | GpuWeightFormat::Q5_1
-                        | GpuWeightFormat::Q4_K
-                        | GpuWeightFormat::Q6_K
-                        | GpuWeightFormat::F32
-                        | GpuWeightFormat::F16
-                        | GpuWeightFormat::BF16
-                ))
+            if (!weight_only && !format.supports_prepared_expert_selection())
                 || selection.count == 0
                 || selection.used == 0
                 || selection.used > selection.count
@@ -6384,6 +6404,33 @@ impl<'a> Qwen3Ops<'a> {
             normalize_k,
             rows,
             RopeLayout::Neox,
+        )
+    }
+
+    pub(crate) fn record_rope_neox_rows(
+        &self,
+        commands: &TokenCommands<'_>,
+        q: ArenaRegion,
+        k: ArenaRegion,
+        q_heads: usize,
+        k_heads: usize,
+        head_dim: usize,
+        rope: ArenaRegion,
+        rows: usize,
+    ) -> Result<(), VulkanError> {
+        self.record_qk_norm_rope_rows(
+            commands,
+            self.arena_bindings,
+            q,
+            k,
+            q_heads,
+            k_heads,
+            head_dim,
+            rope,
+            0.0,
+            false,
+            false,
+            rows,
         )
     }
 
@@ -8366,6 +8413,58 @@ impl<'a> Qwen3Ops<'a> {
         self.record_linear_dispatch(
             commands,
             NEMOTRON_MOE_ROUTE,
+            self.arena_bindings,
+            &push,
+            grid,
+        );
+        Ok(())
+    }
+
+    /// Sigmoid routing with a correction bias and compensated F32 normalization.
+    pub(crate) fn record_sigmoid_moe_route(
+        &self,
+        commands: &TokenCommands<'_>,
+        regions: SigmoidMoeRegions,
+        experts: usize,
+        used: usize,
+        scale: f32,
+        normalize: bool,
+        rows: usize,
+    ) -> Result<(), VulkanError> {
+        if experts == 0 || used == 0 || used > experts || !scale.is_finite() {
+            return Err(VulkanError::UnsupportedShape(
+                "invalid sigmoid MoE routing dimensions/scale".into(),
+            ));
+        }
+        let push = [
+            self.f32_rows_word(regions.logits, rows, experts, experts, "router logits")?,
+            self.f32_rows_word(
+                regions.probs,
+                rows,
+                experts,
+                experts,
+                "router probabilities",
+            )?,
+            self.f32_rows_word(
+                regions.selection,
+                rows,
+                experts,
+                experts,
+                "router selection",
+            )?,
+            self.f32_rows_word(regions.ids, rows, used, used, "expert IDs")?,
+            self.f32_rows_word(regions.weights, rows, used, used, "expert weights")?,
+            self.f32_word(regions.bias, experts, "router selection bias")?,
+            as_u32(experts, "experts")?,
+            as_u32(used, "selected experts")?,
+            scale.to_bits(),
+            u32::from(normalize),
+            self.f32_word(regions.status, 1, "router finite status")?,
+        ];
+        let grid = row_dispatch(1, rows, &self.context.limits)?;
+        self.record_linear_dispatch(
+            commands,
+            SIGMOID_MOE_ROUTE,
             self.arena_bindings,
             &push,
             grid,
@@ -11021,8 +11120,7 @@ fn synthetic_weight(format: GpuWeightFormat, n_in: usize, n_out: usize) -> Vec<u
                 | GpuWeightFormat::IQ2_S
                 | GpuWeightFormat::IQ3_XXS
                 | GpuWeightFormat::IQ3_S
-                | GpuWeightFormat::IQ1_S
-                | GpuWeightFormat::IQ1_M => {
+                | GpuWeightFormat::IQ1_S => {
                     // d = 0 on the first block (zero-row convention); the rest
                     // is patterned bytes — every grid/sign/scale bit pattern
                     // decodes, so the GPU/CPU comparison covers the format.
@@ -11036,6 +11134,17 @@ fn synthetic_weight(format: GpuWeightFormat, n_in: usize, n_out: usize) -> Vec<u
                     );
                     for (index, value) in data[offset + 2..offset + bytes].iter_mut().enumerate() {
                         *value = ((index * 37 + row * 17 + block * 11 + 3) & 255) as u8;
+                    }
+                }
+                GpuWeightFormat::IQ1_M => {
+                    let block_data = &mut data[offset..offset + bytes];
+                    for (index, value) in block_data.iter_mut().enumerate() {
+                        *value = ((index * 37 + row * 17 + block * 11 + 3) & 255) as u8;
+                    }
+                    // IQ1_M's f16 scale is split across four packed nibbles.
+                    // Use f16(1.0) while letting the other bits vary by row.
+                    for (index, high) in [(49, 0x00), (51, 0x00), (53, 0xc0), (55, 0x30)] {
+                        block_data[index] = (block_data[index] & 0x0f) | high;
                     }
                 }
                 GpuWeightFormat::Q5_K => {
@@ -13009,6 +13118,11 @@ mod tests {
                 Q4_0_FOLDED_MATMUL,
                 "q4_0_folded_matmul",
                 Q4_0_FOLDED_MATMUL_SHADER,
+            ),
+            (
+                SIGMOID_MOE_ROUTE,
+                "sigmoid_moe_route",
+                SIGMOID_MOE_ROUTE_SHADER,
             ),
         ];
 
@@ -16247,6 +16361,124 @@ mod tests {
 
     #[test]
     #[ignore = "requires a Vulkan device"]
+    fn linear_executor_dispatches_prepared_lowbit_weights() {
+        use super::*;
+        use crate::compute::linear::{LinearBinding, LinearExecutor, LinearMode};
+        use crate::compute::{ComputePolicy, UsedBackend};
+        use crate::core::thread_pool::ComputePool;
+        use crate::ops::kernel::{QuantizedTensor, Weight};
+        use crate::GGMLType;
+        use std::sync::Arc;
+
+        fn check<const N: usize>(formats: [GGMLType; N]) {
+            const WIDTH: usize = 768;
+            const ROWS: usize = 5;
+            let widths = std::array::from_fn::<_, N, _>(|i| 3 + i * 4);
+            let storage = std::array::from_fn::<_, N, _>(|i| {
+                let format = GpuWeightFormat::from_ggml_type(formats[i]).unwrap();
+                synthetic_weight(format, WIDTH, widths[i])
+            });
+            let weights = std::array::from_fn::<_, N, _>(|i| {
+                Weight::from_quantized(QuantizedTensor::from_bytes(
+                    &storage[i],
+                    formats[i],
+                    WIDTH,
+                    widths[i],
+                ))
+            });
+            let bindings: Vec<_> = weights
+                .iter()
+                .map(|weight| LinearBinding {
+                    weight,
+                    mode: LinearMode::Prepared,
+                })
+                .collect();
+            let pool = Arc::new(ComputePool::new(2));
+            let mut cpu =
+                LinearExecutor::new(ComputePolicy::Cpu, bindings.clone(), ROWS, pool.clone())
+                    .unwrap();
+            let mut gpu = LinearExecutor::new_with_prepared_lowbit_device(
+                ComputePolicy::Vulkan,
+                bindings,
+                ROWS,
+                pool,
+            )
+            .unwrap_or_else(|err| panic!("{formats:?}: {err}"));
+            let context = gpu.vulkan_context().unwrap();
+            let input: Vec<_> = (0..ROWS * WIDTH)
+                .map(|i| ((i * 37 % 149) as f32 - 73.0) / 113.0)
+                .collect();
+
+            for rows in [1, ROWS] {
+                let mut actual = widths.map(|n| vec![f32::NAN; rows * n]);
+                let mut expected = actual.clone();
+                let input = &input[..rows * WIDTH];
+                let cpu_ids = std::array::from_fn(|i| cpu.id(i).unwrap());
+                let gpu_ids = std::array::from_fn(|i| gpu.id(i).unwrap());
+                assert_eq!(
+                    cpu.run_group(
+                        cpu_ids,
+                        input,
+                        rows,
+                        expected.each_mut().map(Vec::as_mut_slice)
+                    )
+                    .unwrap(),
+                    [UsedBackend::Cpu; N]
+                );
+                let before = context.submission_count();
+                assert_eq!(
+                    gpu.run_group(
+                        gpu_ids,
+                        input,
+                        rows,
+                        actual.each_mut().map(Vec::as_mut_slice)
+                    )
+                    .unwrap(),
+                    [UsedBackend::Vulkan; N]
+                );
+                assert!(context.submission_count() > before);
+                for (i, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+                    assert!(expected.iter().all(|v| v.is_finite()));
+                    // Same prepared Q8_K contract as the CPU executor.
+                    // IQ4_NL here uses the repository's Q8_K dot.
+                    check_close_to(
+                        &mut std::io::stdout(),
+                        &format!("linear_prepared_{:?}_rows{rows}_slot{i}", formats[i]),
+                        actual,
+                        expected,
+                        1e-3,
+                        1e-5,
+                    )
+                    .unwrap();
+                }
+            }
+        }
+
+        for format in [
+            GGMLType::Q2K,
+            GGMLType::Q3K,
+            GGMLType::IQ1_S,
+            GGMLType::IQ1_M,
+            GGMLType::IQ2_XXS,
+            GGMLType::IQ2_XS,
+            GGMLType::IQ2_S,
+            GGMLType::IQ3_XXS,
+            GGMLType::IQ3_S,
+            GGMLType::IQ4_NL,
+            GGMLType::IQ4_XS,
+        ] {
+            check([format, format]);
+        }
+        check([
+            GGMLType::IQ2_XXS,
+            GGMLType::Q3K,
+            GGMLType::Q2K,
+            GGMLType::IQ4_XS,
+        ]);
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan device"]
     fn iq4_nl_prepared_matmul_matches_q8k_reference() {
         use super::*;
 
@@ -16472,6 +16704,158 @@ mod tests {
             3,
         )
         .unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn selected_lowbit_expert_matmul_matches_cpu_with_strided_rows() {
+        use super::*;
+        use crate::compute::linear::{LinearBinding, LinearExecutor, LinearMode};
+        use crate::compute::ComputePolicy;
+        use crate::core::thread_pool::ComputePool;
+        use crate::ops::kernel::{QuantizedTensor, Weight};
+        use crate::vulkan::dense::UploadedBuffers;
+        use crate::GGMLType;
+        use std::sync::Arc;
+
+        const INPUT: usize = 768;
+        const INPUT_STRIDE: usize = INPUT * 2;
+        const MAX_ROWS: usize = 3;
+        const EXPERTS: usize = 3;
+        const USED: usize = 2;
+        const WIDTHS: [usize; 2] = [5, 7];
+        const EXPERT_IDS: [[usize; USED]; MAX_ROWS] = [[0, 2], [1, 0], [2, 1]];
+        let context = crate::vulkan::leaked_test_context();
+        let pool = Arc::new(ComputePool::new(2));
+        let input: Vec<_> = (0..MAX_ROWS * INPUT_STRIDE)
+            .map(|i| ((i * 29 % 251) as f32 - 125.0) / 113.0)
+            .collect();
+
+        for dtype in [
+            GGMLType::Q2K,
+            GGMLType::Q3K,
+            GGMLType::Q4_0,
+            GGMLType::Q4_1,
+            GGMLType::Q4K,
+            GGMLType::Q5K,
+            GGMLType::Q6K,
+            GGMLType::Q8_0,
+            GGMLType::IQ1_S,
+            GGMLType::IQ1_M,
+            GGMLType::IQ2_XXS,
+            GGMLType::IQ2_XS,
+            GGMLType::IQ2_S,
+            GGMLType::IQ3_XXS,
+            GGMLType::IQ3_S,
+            GGMLType::IQ4_NL,
+            GGMLType::IQ4_XS,
+        ] {
+            let format = GpuWeightFormat::from_ggml_type(dtype).unwrap();
+            let (block, bytes, _) = format.layout();
+            let storage = WIDTHS.map(|n| match format {
+                GpuWeightFormat::Q8_0 => synthetic_q8_weight(INPUT, n * EXPERTS, n),
+                _ => synthetic_weight(format, INPUT, n * EXPERTS),
+            });
+            let weights: Vec<_> = storage
+                .iter()
+                .zip(WIDTHS)
+                .flat_map(|(slab, n)| {
+                    slab.chunks_exact(INPUT / block * bytes * n)
+                        .map(move |bytes| {
+                            Weight::from_quantized(QuantizedTensor::from_bytes(
+                                bytes, dtype, INPUT, n,
+                            ))
+                        })
+                })
+                .collect();
+            let bindings = weights
+                .iter()
+                .map(|weight| LinearBinding {
+                    weight,
+                    mode: LinearMode::Prepared,
+                })
+                .collect();
+            let mut cpu =
+                LinearExecutor::new(ComputePolicy::Cpu, bindings, 1, pool.clone()).unwrap();
+            let mut cursor = 0;
+            let x = f32_region(&mut cursor, MAX_ROWS * INPUT_STRIDE).unwrap();
+            let q8 = region(&mut cursor, MAX_ROWS * INPUT).unwrap();
+            let scales = f32_region(&mut cursor, MAX_ROWS * INPUT / 32).unwrap();
+            let sums = f32_region(&mut cursor, MAX_ROWS * INPUT / 32).unwrap();
+            let ids = f32_region(&mut cursor, MAX_ROWS * USED).unwrap();
+            let y = WIDTHS.map(|n| f32_region(&mut cursor, MAX_ROWS * USED * n).unwrap());
+            let mut buffers = UploadedBuffers::new(context);
+            let mut ops = Qwen3Ops::new_with_size(context, cursor, 2).unwrap();
+            let buffers = storage.each_ref().map(|data| buffers.upload(data).unwrap());
+            let weights = ops.bind_weight_buffers(&buffers, &[format; 2]).unwrap();
+            ops.write_f32(x, &input).unwrap();
+            let ids_as_words: Vec<_> = EXPERT_IDS
+                .into_iter()
+                .flatten()
+                .map(|id| f32::from_bits(id as u32))
+                .collect();
+            ops.write_f32(ids, &ids_as_words).unwrap();
+
+            for rows in [1, MAX_ROWS] {
+                for (region, n) in y.into_iter().zip(WIDTHS) {
+                    ops.write_f32(region, &vec![f32::NAN; rows * USED * n])
+                        .unwrap();
+                }
+                let commands = TokenCommands::begin(context).unwrap();
+                for slot in 0..USED {
+                    let output = std::array::from_fn::<_, 2, _>(|i| {
+                        let n = WIDTHS[i];
+                        (y[i].shifted(slot * n * 4), n, USED * n * 4)
+                    });
+                    ops.record_selected_weight_matmul_rows(
+                        &commands,
+                        weights,
+                        x.shifted(INPUT * 4),
+                        q8,
+                        scales,
+                        sums,
+                        q8,
+                        scales,
+                        &output,
+                        INPUT,
+                        rows,
+                        INPUT_STRIDE,
+                        Some(ExpertSelection {
+                            ids,
+                            count: EXPERTS,
+                            used: USED,
+                            slot,
+                        }),
+                    )
+                    .unwrap_or_else(|err| panic!("{dtype:?}: {err}"));
+                }
+                commands.submit_and_wait().unwrap();
+                for (group, n) in WIDTHS.into_iter().enumerate() {
+                    let mut expected = vec![f32::NAN; rows * USED * n];
+                    for (row, experts) in EXPERT_IDS[..rows].iter().enumerate() {
+                        let input_offset = row * INPUT_STRIDE + INPUT;
+                        let input = &input[input_offset..input_offset + INPUT];
+                        for (slot, &expert) in experts.iter().enumerate() {
+                            let id = cpu.id(group * EXPERTS + expert).unwrap();
+                            let offset = (row * USED + slot) * n;
+                            cpu.run(id, input, 1, &mut expected[offset..offset + n])
+                                .unwrap();
+                        }
+                    }
+                    assert!(expected.iter().all(|x| x.is_finite()));
+                    let actual = ops.read_f32(y[group], expected.len()).unwrap();
+                    check_close_to(
+                        &mut std::io::stdout(),
+                        &format!("selected_{dtype:?}_rows{rows}_group{group}"),
+                        actual,
+                        &expected,
+                        1e-3,
+                        1e-5,
+                    )
+                    .unwrap();
+                }
+            }
+        }
     }
 
     #[test]

@@ -35,6 +35,9 @@ PROMPTS = {
     "chat": {"messages": [{"role": "user", "content": "List three primary colors as a comma-separated list."}],
              "enable_thinking": False},
     "raw": {"prompt": "  café\tnaïve 你好\n\n<|im_start|> 2 + 3 =", "add_special": True, "parse_special": True},
+    "long": {"prompt": "The access code is CEDAR.\n"
+             + "In the garden, a small bird sings each day.\n" * 96
+             + "The access code is", "add_special": True, "parse_special": True},
 }
 OFFICIAL = {
     "Q8_0": ("c77983e631f468f74f91c86e5319289a0d6416eb", 15_971_711_008,
@@ -121,6 +124,12 @@ def metrics(actual, reference, *, lossy):
         "pass": max_abs <= max_gate and rmse <= rms_gate and
         (cosine >= 0.995 and rank < 5 if lossy else rank == 0),
     }
+
+
+def uses_lossy_gate(file_type, kv):
+    # F16 weights keep F32 activations. BF16 and packed weights round or
+    # quantize activations, and F16 KV rounds the cached keys and values.
+    return kv == "f16" or file_type not in (0, 1)
 
 
 def process(command, prefix, **kwargs):
@@ -216,6 +225,32 @@ def compare(native, ref, prefix, free_ref, steps, *, lossy):
             "teacher_forced": ref["teacher_forced"], "reference_logit_prefix": prefix.name, "rows": rows}
 
 
+def compare_native(actual, cpu, *, lossy):
+    prompt_match = actual["prompt_ids"] == cpu["prompt_ids"]
+    ids = actual["generated_ids"]
+    cpu_ids = cpu["generated_ids"]
+    if len(actual["logits"]) != len(ids) or len(cpu["logits"]) != len(cpu_ids):
+        raise ValueError("Expected one logit row per generated ID in both traces")
+    rows = []
+    if prompt_match:
+        for index, (a, b) in enumerate(zip(actual["logits"], cpu["logits"])):
+            if index and ids[index - 1] != cpu_ids[index - 1]:
+                break
+            position = len(cpu["prompt_ids"]) - 1 + index
+            if (a["step"] != position or b["step"] != position
+                    or any(row["shape"] not in [[VOCAB_SIZE], [1, VOCAB_SIZE]] for row in (a, b))):
+                raise ValueError(f"Unexpected CPU or device logit trace at position {position}")
+            result = metrics(floats(Path(a["binary_path"])), floats(Path(b["binary_path"])), lossy=lossy)
+            if result["greedy_actual"] != ids[index] or result["greedy_reference"] != cpu_ids[index]:
+                raise ValueError(f"CPU or device greedy ID disagrees with logits at position {position}")
+            rows.append({"position": position, **result})
+    complete = len(rows) == len(ids) == len(cpu_ids) and bool(rows)
+    exact = ids == cpu_ids
+    return {"prompt_ids_match": prompt_match, "same_history_complete": complete,
+            "greedy_sequence_exact": exact, "greedy_cpu": cpu_ids, "greedy_actual": ids, "rows": rows,
+            "pass": complete and (exact or lossy) and all(row["pass"] for row in rows)}
+
+
 def compare_experts(actual, shape, argsort_path, scores_path, native_scores, first_position):
     rows, selected = shape
     scores = floats(scores_path, scores_path.stat().st_size // 4)
@@ -300,34 +335,54 @@ def compare_checkpoints(native_path, oracle_prefix, prompt_count, batch_size):
     return rows
 
 
-def receipt(logfile, expected):
+def receipt(logfile, expected, expected_graph=None):
     log_text = logfile.read_text(encoding="utf-8")
-    backends = Counter(re.findall(r"scope=host_linear backend=(\w+)", log_text))
-    routed = "scope=minicpm5_moe.routed_experts backend=Cpu" in log_text
+    scopes = {}
+    for scope, backend in re.findall(r"scope=(\S+) backend=(Cpu|Vulkan)\b", log_text):
+        scopes.setdefault(scope, Counter())[backend] += 1
+    host = scopes.get("host_linear", Counter())
+    device = scopes.get("device_linear", Counter())
+    backends = host + device
+    graph = "mixed" if host and device else "resident" if device else "host"
     expected_backends = {"Cpu", "Vulkan"} if expected == "mixed" else {expected}
-    if not backends or not routed or (expected is not None and set(backends) != expected_backends):
-        raise ValueError(f"Expected {expected or 'a'} linear backend and CPU routed experts in {logfile}, got {backends}")
+    if not backends or (expected is not None and set(backends) != expected_backends):
+        raise ValueError(f"Expected {expected or 'a'} linear backend in {logfile}, got {backends}")
+    if expected_graph and graph != expected_graph:
+        raise ValueError(f"Expected {expected_graph} execution in {logfile}, got {graph}")
+    components = {name.removeprefix(PREFIX): dict(counts) for name, counts in scopes.items()
+                  if name.startswith(PREFIX)}
+    routed = components.get("routed_experts", {})
+    if host and "Cpu" not in routed:
+        raise ValueError(f"No CPU routed experts recorded by the host graph in {logfile}")
+    if device:
+        stages = ("attention", "kv", "route", "routed_experts", "lm_head")
+        if set(device) != {"Vulkan"} or any(
+                "Vulkan" not in components.get(stage, {}) or (not host and "Cpu" in components[stage])
+                for stage in stages):
+            raise ValueError(f"Missing or inconsistent resident stages in {logfile}: {components}")
     submissions = max((int(count) for count in re.findall(
         r"device_cumulative[^\n]*\bsubmissions: (\d+)", log_text,
     )), default=0)
     if "Vulkan" in backends and submissions == 0:
         raise ValueError(f"No Vulkan submissions recorded in {logfile}")
     native_inference = re.search(r"minicpm5_moe: \d+ prompt, \d+ generated tokens in ([0-9.]+)s", log_text)
-    return {"linear_calls": dict(backends), "routed_experts": "Cpu", "vulkan_submissions": submissions,
+    return {"linear_calls": dict(backends), "execution_graph": graph, "component_calls": components,
+            "vulkan_submissions": submissions,
             "cli_inference_seconds": float(native_inference[1]) if native_inference else None}
 
 
 def cli(opts, directory, kind, request):
     prefix = directory / f"{kind}-cli"
-    prompt = request["prompt"] if kind == "raw" else request["messages"][0]["content"]
+    raw = "prompt" in request
+    prompt = request["prompt"] if raw else request["messages"][0]["content"]
     command = [opts.bin_dir / "rust-model-inference", *opts.runtime_args, "--prompt", prompt,
                "--max-tokens", str(opts.steps), "--temp", "0", "--seed", "42", "--profile",
-               "--repetition-penalty", "1", "--bench" if kind == "raw" else "--no-thinking"]
+               "--repetition-penalty", "1", "--bench" if raw else "--no-thinking"]
     stdout, seconds = process(command, prefix, env=trace_env(prefix.with_suffix(".jsonl"), hidden=opts.dump_hidden))
     trace, = read_traces(prefix.with_suffix(".jsonl"))
     trace["stdout"] = stdout.removesuffix("\n")
     trace["wall_seconds"] = seconds
-    trace["backends"] = receipt(prefix.with_suffix(".log"), opts.expect_backend)
+    trace["backends"] = receipt(prefix.with_suffix(".log"), opts.expect_backend, opts.expect_graph)
     return trace
 
 
@@ -405,11 +460,16 @@ def json_equal(a, b):
     return a == b
 
 
-def jev_reference_request(body, kind, params):
+def jev_candidates(body, kind):
     question, = body["questions"]
     groups = [question["options"]] if kind == "score" else [group["options"] for group in question["groups"]]
     labels = iter("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
-    candidates = [{next(labels): value for value in group} for group in groups]
+    return [{next(labels): value for value in group} for group in groups]
+
+
+def jev_reference_request(body, kind, params):
+    question, = body["questions"]
+    candidates = jev_candidates(body, kind)
     payload = '{"context": ' + json.dumps(body["context"], ensure_ascii=False)
     payload += ', "question": ' + json.dumps(question["text"], ensure_ascii=False)
     if kind == "score":
@@ -432,6 +492,25 @@ def candidate_probs(logits, label_ids, labels):
     return {label: value / total for label, value in unscaled.items()}
 
 
+def compare_jev_groups(choices, groups, actual, reference_logits, label_ids):
+    if len(choices) != len(groups):
+        raise ValueError("Unexpected JEV result groups")
+    reports = []
+    for choice, labels in zip(choices, groups):
+        native = choice["probabilities"]
+        if set(native) != set(labels):
+            raise ValueError("Unexpected JEV probability labels")
+        computed = candidate_probs(actual, label_ids, labels)
+        reference = candidate_probs(reference_logits, label_ids, labels)
+        reports.append({
+            "reference_probabilities": reference, "native_probabilities": native,
+            "max_probability_delta": max(abs(native[label] - value) for label, value in reference.items()),
+            "reported_candidate_probs_match_trace": json_equal(native, computed),
+            "reference_choice_matches": choice["choice"] == max(reference, key=reference.__getitem__),
+        })
+    return reports
+
+
 def jev_comparison(opts, directory, results, params):
     for kind, record in results.items():
         prefix = directory / f"jev-{kind}-llama"
@@ -439,24 +518,15 @@ def jev_comparison(opts, directory, results, params):
         print(f"Running llama.cpp JEV {kind}", file=sys.stderr, flush=True)
         ref = oracle(opts, prefix, request)
         reference_logits = floats(Path(f"{prefix}.0.f32"))
+        candidates = jev_candidates(record["request"], kind)
         for surface in ("cli", "http"):
             trace = record.pop(f"{surface}_trace")
             tokens_match = trace["prompt_ids"] == ref["prompt_ids"]
             logit_trace, = trace["logits"]
             actual = floats(Path(logit_trace["binary_path"]))
             choices = [record[surface]] if kind == "score" else record[surface]["groups"]
-            label_groups = []
-            for choice in choices:
-                native = choice["probabilities"]
-                computed = candidate_probs(actual, ref["label_ids"], native)
-                reference = candidate_probs(reference_logits, ref["label_ids"], native)
-                label_groups.append({
-                    "reference_probabilities": reference, "native_probabilities": native,
-                    "max_probability_delta": max(abs(native[label] - value) for label, value in reference.items()),
-                    "reported_candidate_probs_match_trace": json_equal(native, computed),
-                    "reference_choice_matches": choice["choice"] == max(reference, key=reference.__getitem__),
-                })
-            lossy = opts.kv == "f16" or ref["file_type"] not in (0, 1, 32)
+            label_groups = compare_jev_groups(choices, candidates, actual, reference_logits, ref["label_ids"])
+            lossy = uses_lossy_gate(ref["file_type"], opts.kv)
             score = metrics(actual, reference_logits, lossy=lossy) if tokens_match else None
             label_pass = all(row["reported_candidate_probs_match_trace"] and row["reference_choice_matches"]
                              for row in label_groups)
@@ -492,7 +562,7 @@ def jev_cli(opts, directory):
         stdout, _ = process([*common, *args], prefix, env=trace_env(trace_path))
         trace, = read_traces(trace_path)
         results[kind] = {"request": body, "cli": json.loads(stdout), "cli_trace": trace,
-                         "cli_backends": receipt(prefix.with_suffix(".log"), opts.expect_backend)}
+                         "cli_backends": receipt(prefix.with_suffix(".log"), opts.expect_backend, opts.expect_graph)}
     return results
 
 
@@ -539,7 +609,7 @@ def run_http(opts, directory, jev):
                 "completion_tokens": len(http["generated_ids"]) - int(choice["finish_reason"] == "stop")}
     usage_match = all(usage[key] == value for key, value in expected.items())
     evidence = {"startup_seconds": startup_seconds, "wall_seconds": {"json": json_seconds, "sse": sse_seconds},
-                "backends": receipt(directory / "server.log", opts.expect_backend), "usage": usage,
+                "backends": receipt(directory / "server.log", opts.expect_backend, opts.expect_graph), "usage": usage,
                 "usage_matches_trace": usage_match, "overflow_status": overflow, "sse_finish": sse_finish,
                 "http_finish": choice["finish_reason"], "http_text": choice["message"]["content"], "sse_text": sse_text}
     return {"http": http, "sse": sse}, evidence
@@ -547,7 +617,7 @@ def run_http(opts, directory, jev):
 
 def verify(opts):
     opts.output.mkdir(parents=True)
-    cases = opts.case or list(PROMPTS)
+    cases = opts.case or ["chat", "raw"]
     params = {"kv": opts.kv, "threads": opts.threads, "batch_size": opts.batch_size,
               "context": opts.context, "steps": opts.steps}
     requests = {kind: {**PROMPTS[kind], **params, "dump_hidden": opts.dump_hidden} for kind in cases}
@@ -557,8 +627,16 @@ def verify(opts):
     print(f"Hashing {opts.model.name}", file=sys.stderr, flush=True)
     weights = weight_receipt(opts.model)
     summary = {"llama_commit": LLAMA_COMMIT, "weights": weights, "system": platform.platform(),
-               "settings": {**params, "compute": opts.compute, "expected_linear_backend": opts.expect_backend},
+               "settings": {**params, "compute": opts.compute, "expected_linear_backend": opts.expect_backend,
+                            "expected_graph": opts.expect_graph},
                "cases": {}}
+    if opts.cpu_dir:
+        cpu_summary = json.loads((opts.cpu_dir / "summary.json").read_text(encoding="utf-8"))
+        if (cpu_summary["weights"]["sha256"] != weights["sha256"] or cpu_summary["settings"]["compute"] != "cpu"
+                or any(cpu_summary["settings"][key] != value for key, value in params.items())
+                or any(kind not in cpu_summary["cases"] for kind in cases)):
+            raise ValueError("--cpu-dir requires a CPU run of the same model, cases and inference settings")
+        summary["cpu_comparison_dir"] = str(opts.cpu_dir)
     references = {}
     prior = None if opts.reference_dir is None else json.loads(
         (opts.reference_dir / "summary.json").read_text(encoding="utf-8"),
@@ -607,9 +685,7 @@ def verify(opts):
 
     for kind, surfaces in native.items():
         default_prefix, free_ref = references[kind]
-        # F16 KV and packed GGUFs use the lossy rule. Dense float file types
-        # are F32 (0), F16 (1), and BF16 (32), even with F32 auxiliary tensors.
-        lossy = opts.kv == "f16" or free_ref["file_type"] not in (0, 1, 32)
+        lossy = uses_lossy_gate(free_ref["file_type"], opts.kv)
         entry = summary["cases"][kind]
         entry["lossy"] = lossy
         entry["native"] = {}
@@ -637,9 +713,13 @@ def verify(opts):
                                                       len(ref["prompt_ids"]), opts.batch_size)
                     save(opts.output / f"{kind}-checkpoints.json", diagnostics)
             entry["native"][surface] = checks
+        if opts.cpu_dir:
+            cpu_trace, = read_traces(opts.cpu_dir / f"{kind}-cli.jsonl")
+            entry["cpu_comparison"] = compare_native(surfaces["cli"], cpu_trace, lossy=lossy)
 
     summary["pass"] = (
         all(row["pass"] for case in summary["cases"].values() for row in case["native"].values())
+        and all(case.get("cpu_comparison", {"pass": True})["pass"] for case in summary["cases"].values())
         and summary.get("http", {"pass": True})["pass"]
         and all(row["transport_pass"] and row["cli_reference"]["pass"] and row["http_reference"]["pass"]
                 for row in jev.values())
@@ -657,6 +737,8 @@ def main():
     parser.add_argument("--compute", choices=["cpu", "auto", "vulkan"], default="cpu")
     parser.add_argument("--expect-backend", choices=["Cpu", "Vulkan", "mixed"],
                         help="Require CPU, Vulkan, or both for linear dispatch")
+    parser.add_argument("--expect-graph", choices=["host", "resident"],
+                        help="Require the host scheduler or resident Vulkan graph")
     parser.add_argument("--kv", choices=["f16", "f32"], default="f32")
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--batch-size", type=int, default=8)
@@ -665,6 +747,7 @@ def main():
     parser.add_argument("--case", choices=list(PROMPTS), action="append")
     parser.add_argument("--oracle-only", action="store_true")
     parser.add_argument("--reference-dir", type=Path, help="Reuse a prior --oracle-only run with identical settings")
+    parser.add_argument("--cpu-dir", type=Path, help="Compare CLI logits with a CPU run of this model and settings")
     parser.add_argument("--cli-only", action="store_true")
     parser.add_argument("--jev", action="store_true", help="Check CLI and HTTP single and grouped decisions")
     parser.add_argument("--dump-hidden", action="store_true", help="Save per-layer llama.cpp and CLI diagnostic data")
@@ -675,8 +758,10 @@ def main():
         parser.error("Steps, threads, batch size and context must be positive")
     if opts.case and len(opts.case) != len(set(opts.case)):
         parser.error("Duplicate --case")
-    if opts.jev and (opts.oracle_only or opts.cli_only or opts.case == ["raw"]):
+    if opts.jev and (opts.oracle_only or opts.cli_only or (opts.case and "chat" not in opts.case)):
         parser.error("--jev requires a chat run with both native entry points")
+    if opts.cpu_dir and (opts.oracle_only or opts.compute == "cpu"):
+        parser.error("--cpu-dir requires a native Auto or Vulkan run")
     if opts.stable_router_ties and (not opts.dump_hidden or not opts.cli_only or opts.case != ["raw"]):
         parser.error("--stable-router-ties requires --dump-hidden --cli-only --case raw")
     opts.model = opts.model.resolve(strict=True)

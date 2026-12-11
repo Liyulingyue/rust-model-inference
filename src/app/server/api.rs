@@ -820,7 +820,7 @@ fn generate(
                 .trim_end()
                 .ends_with("<think>")
     });
-    let mut think = think::ThinkFilter::new();
+    let mut think = think::ThinkFilter::new().with_answer_prefix(parser.answer_prefix());
     if started_thinking {
         think.push("<think>");
     }

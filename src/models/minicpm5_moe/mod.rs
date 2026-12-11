@@ -1,8 +1,11 @@
 //! MiniCPM5-15B-A2.5B text decoder.
 
 mod config;
+#[cfg(feature = "vulkan")]
+mod device;
 mod runtime;
 mod session;
+pub(crate) mod tool_xml;
 mod weights;
 
 pub(crate) use runtime::{load_template, MiniCpm5Runtime};
