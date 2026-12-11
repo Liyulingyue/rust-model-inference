@@ -1,0 +1,956 @@
+//! FLUNG forward pass.
+//!
+//! This is the decode-shaped forward from the official `forward_decode`:
+//! every call runs one 128-token (or shorter) block against a per-layer K/V
+//! cache. The prompt is cached by `run_clean`, while a noisy reply block is
+//! run with `append = false` so its K/V never becomes context.
+
+#[cfg(feature = "vulkan")]
+use super::config::MAX_CONTEXT;
+use super::config::{FlungConfig, BLOCK_SIZE};
+use super::weights::FlungWeights;
+use crate::compute::linear::{LinearBinding, LinearExecutor};
+use crate::compute::ComputePolicy;
+#[cfg(feature = "vulkan")]
+use crate::core::tensor::MetaValue;
+use crate::core::thread_pool::ComputePool;
+#[cfg(feature = "vulkan")]
+use crate::ops::kernel::{BF16Weight, QuantizedTensor, Weight};
+use crate::ops::nn::{attention_on_cpu, AttentionSpec, Linear};
+use crate::ops::{
+    bf16_round_inplace, bf16_to_f32, f32_to_bf16, layer_norm, rms_norm, silu_inplace, vec_add_into,
+    vec_scaled_add_inplace,
+};
+#[cfg(feature = "vulkan")]
+use crate::vulkan::ops::AttentionRuntime;
+use std::sync::{Arc, Mutex};
+
+const LN_EPS: f32 = 1e-6;
+const RMS_EPS: f32 = 1e-6;
+
+fn sinusoidal(t: f32, dim: usize) -> Vec<f32> {
+    let half = dim / 2;
+    let mut output = vec![0.0; dim];
+    for index in 0..half {
+        let frequency = (-(10000.0f64).ln() * index as f64 / half as f64).exp();
+        let angle = f64::from(t) * frequency;
+        output[index] = angle.cos() as f32;
+        output[half + index] = angle.sin() as f32;
+    }
+    output
+}
+
+#[derive(Default)]
+pub(super) struct LayerCache {
+    k: Vec<u16>,
+    v: Vec<u16>,
+}
+
+impl LayerCache {
+    pub(super) fn tokens(&self, width: usize) -> usize {
+        self.k.len() / width
+    }
+
+    fn append(&mut self, k: &[f32], v: &[f32]) {
+        self.k.extend(k.iter().map(|value| f32_to_bf16(*value)));
+        self.v.extend(v.iter().map(|value| f32_to_bf16(*value)));
+    }
+
+    fn k_f32(&self) -> Vec<f32> {
+        self.k.iter().map(|value| bf16_to_f32(*value)).collect()
+    }
+
+    fn v_f32(&self) -> Vec<f32> {
+        self.v.iter().map(|value| bf16_to_f32(*value)).collect()
+    }
+}
+
+pub(super) struct ForwardOutput {
+    pub(super) logits: Option<Vec<f32>>,
+    pub(super) flow: Option<Vec<f32>>,
+}
+
+pub struct FlungModel<'a> {
+    config: FlungConfig,
+    weights: FlungWeights<'a>,
+    pool: Arc<ComputePool>,
+    policy: ComputePolicy,
+    #[cfg(feature = "vulkan")]
+    attention: Mutex<Option<AttentionRuntime>>,
+    #[cfg(feature = "vulkan")]
+    expected_gpu: Option<Linear<'static>>,
+    /// Q4 weights plus the expected-state table and attention arena fit on an
+    /// 8 GB card. Those runs keep each weight in its own persistent
+    /// `GpuLinear` cache instead of rebuilding the per-forward executor.
+    #[cfg(feature = "vulkan")]
+    gpu_resident: bool,
+}
+
+struct Plan {
+    self_cond: usize,
+    time_in: usize,
+    time_out: usize,
+    ref_time_in: usize,
+    ref_time_out: usize,
+    output_head: usize,
+    flow_velocity: Option<usize>,
+    blocks: Vec<BlockPlan>,
+}
+
+struct BlockPlan {
+    qkv: usize,
+    proj: usize,
+    mlp_gate_up: usize,
+    mlp_down: usize,
+    mod1: usize,
+    mod2: usize,
+}
+
+#[cfg(feature = "vulkan")]
+fn build_expected_linear(
+    weights: &FlungWeights<'_>,
+    config: &FlungConfig,
+) -> Result<Linear<'static>, String> {
+    let d = config.d_model;
+    let vocab = config.vocab_size;
+    let mut table = vec![0u8; d * vocab * 2];
+    let mut row = vec![0.0f32; d];
+    for token in 0..vocab {
+        weights.embed.normalized_row(token as u32, &mut row)?;
+        for column in 0..d {
+            let bits = f32_to_bf16(row[column]);
+            let offset = (column * vocab + token) * 2;
+            table[offset..offset + 2].copy_from_slice(&bits.to_le_bytes());
+        }
+    }
+    let bytes: &'static [u8] = Box::leak(table.into_boxed_slice());
+    let weight = Weight::from_quantized(QuantizedTensor::BF16(BF16Weight {
+        bytes,
+        n_in: vocab,
+        n_out: d,
+    }));
+    Linear::from_weight(weight, None)
+}
+
+fn push_binding<'model, 'weights>(
+    all: &mut Vec<LinearBinding<'model, 'weights>>,
+    linear: &'model crate::ops::nn::Linear<'weights>,
+) -> usize {
+    let index = all.len();
+    all.push(linear.binding());
+    index
+}
+
+impl<'a> FlungModel<'a> {
+    pub fn load(
+        source: &'a dyn crate::core::tensor::TensorSource,
+        config: FlungConfig,
+        pool: Arc<ComputePool>,
+        policy: ComputePolicy,
+    ) -> Result<Self, String> {
+        config.validate()?;
+        let weights = FlungWeights::load(source, &config)?;
+        #[cfg(feature = "vulkan")]
+        let gpu_resident = source
+            .metadata("flung.quantization")
+            .and_then(MetaValue::to_string_val)
+            .is_some_and(|kind| matches!(kind, "q4_0" | "q4_k_mixed"));
+        #[cfg(feature = "vulkan")]
+        let (attention, expected_gpu) = if policy == ComputePolicy::Cpu {
+            (Mutex::new(None), None)
+        } else {
+            let context = policy.context().map_err(|error| error.to_string())?;
+            let attention = match context {
+                Some(context) => match AttentionRuntime::new(
+                    context,
+                    (BLOCK_SIZE * config.d_model, MAX_CONTEXT * config.d_model),
+                ) {
+                    Ok(runtime) => Some(runtime),
+                    Err(error) if policy == ComputePolicy::Auto => {
+                        eprintln!("[flung] Vulkan attention unavailable: {error}");
+                        None
+                    }
+                    Err(error) => return Err(format!("FLUNG Vulkan attention: {error}")),
+                },
+                None => None,
+            };
+            let expected_gpu = if context.is_some() {
+                Some(build_expected_linear(&weights, &config)?)
+            } else {
+                None
+            };
+            (Mutex::new(attention), expected_gpu)
+        };
+        Ok(Self {
+            config,
+            weights,
+            pool,
+            policy,
+            #[cfg(feature = "vulkan")]
+            attention,
+            #[cfg(feature = "vulkan")]
+            expected_gpu,
+            #[cfg(feature = "vulkan")]
+            gpu_resident,
+        })
+    }
+
+    pub fn config(&self) -> &FlungConfig {
+        &self.config
+    }
+
+    pub fn token_state(&self, token: u32) -> Result<Vec<f32>, String> {
+        let mut state = vec![0.0; self.config.d_model];
+        self.weights
+            .embed
+            .token_state(token, self.config.embed_scale, &mut state)?;
+        Ok(state)
+    }
+
+    fn bindings(&self) -> (Vec<LinearBinding<'_, 'a>>, Plan) {
+        let mut all = Vec::new();
+        let self_cond = push_binding(&mut all, &self.weights.self_cond);
+        let time_in = push_binding(&mut all, &self.weights.time_in);
+        let time_out = push_binding(&mut all, &self.weights.time_out);
+        let ref_time_in = push_binding(&mut all, &self.weights.ref_time_in);
+        let ref_time_out = push_binding(&mut all, &self.weights.ref_time_out);
+        let output_head = push_binding(&mut all, &self.weights.output_head);
+        let flow_velocity = match self.weights.flow_velocity.as_ref() {
+            Some(linear) => Some(push_binding(&mut all, linear)),
+            None => None,
+        };
+        let mut blocks = Vec::with_capacity(self.weights.blocks.len());
+        for block in &self.weights.blocks {
+            blocks.push(BlockPlan {
+                qkv: push_binding(&mut all, &block.qkv),
+                proj: push_binding(&mut all, &block.proj),
+                mlp_gate_up: push_binding(&mut all, &block.mlp_gate_up),
+                mlp_down: push_binding(&mut all, &block.mlp_down),
+                mod1: push_binding(&mut all, &block.mod1),
+                mod2: push_binding(&mut all, &block.mod2),
+            });
+        }
+        (
+            all,
+            Plan {
+                self_cond,
+                time_in,
+                time_out,
+                ref_time_in,
+                ref_time_out,
+                output_head,
+                flow_velocity,
+                blocks,
+            },
+        )
+    }
+
+    fn run_one(
+        &self,
+        executor: &mut LinearExecutor<'_, 'a>,
+        index: usize,
+        linear: &Linear<'a>,
+        input: &[f32],
+        rows: usize,
+        output: &mut [f32],
+    ) -> Result<(), String> {
+        #[cfg(feature = "vulkan")]
+        if self.gpu_resident && self.policy != ComputePolicy::Cpu {
+            let computed = linear.forward(&self.pool, input, rows)?;
+            if computed.len() != output.len() {
+                return Err("FLUNG GPU projection shape mismatch".into());
+            }
+            output.copy_from_slice(&computed);
+            return Ok(());
+        }
+        let id = executor.id(index).map_err(|error| error.to_string())?;
+        executor
+            .run(id, input, rows, output)
+            .map_err(|error| error.to_string())?;
+        if let Some(bias) = linear.bias() {
+            for row in output.chunks_exact_mut(bias.len()) {
+                vec_add_into(bias, row);
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_two(
+        &self,
+        executor: &mut LinearExecutor<'_, 'a>,
+        first: usize,
+        _first_linear: &Linear<'a>,
+        second: usize,
+        _second_linear: &Linear<'a>,
+        input: &[f32],
+        rows: usize,
+        first_output: &mut [f32],
+        second_output: &mut [f32],
+    ) -> Result<(), String> {
+        #[cfg(feature = "vulkan")]
+        if self.gpu_resident && self.policy != ComputePolicy::Cpu {
+            self.run_one(executor, first, _first_linear, input, rows, first_output)?;
+            return self.run_one(executor, second, _second_linear, input, rows, second_output);
+        }
+        let ids = [
+            executor.id(first).map_err(|error| error.to_string())?,
+            executor.id(second).map_err(|error| error.to_string())?,
+        ];
+        executor
+            .run_group(ids, input, rows, [first_output, second_output])
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    fn time_condition(
+        &self,
+        executor: &mut LinearExecutor<'_, 'a>,
+        plan: &Plan,
+        t: f32,
+        t_ref: Option<f32>,
+    ) -> Result<Vec<f32>, String> {
+        let mut input = sinusoidal(t, self.config.time_embed_dim);
+        bf16_round_inplace(&mut input);
+        let mut hidden = vec![0.0; self.config.d_model];
+        self.run_one(
+            executor,
+            plan.time_in,
+            &self.weights.time_in,
+            &input,
+            1,
+            &mut hidden,
+        )?;
+        bf16_round_inplace(&mut hidden);
+        silu_inplace(&mut hidden);
+        bf16_round_inplace(&mut hidden);
+        let mut c = vec![0.0; self.config.d_model];
+        self.run_one(
+            executor,
+            plan.time_out,
+            &self.weights.time_out,
+            &hidden,
+            1,
+            &mut c,
+        )?;
+        bf16_round_inplace(&mut c);
+        if let Some(t_ref) = t_ref {
+            if t != 0.0 {
+                let mut ref_input = sinusoidal(t_ref, self.config.time_embed_dim);
+                bf16_round_inplace(&mut ref_input);
+                let mut ref_hidden = vec![0.0; self.config.d_model];
+                self.run_one(
+                    executor,
+                    plan.ref_time_in,
+                    &self.weights.ref_time_in,
+                    &ref_input,
+                    1,
+                    &mut ref_hidden,
+                )?;
+                bf16_round_inplace(&mut ref_hidden);
+                silu_inplace(&mut ref_hidden);
+                bf16_round_inplace(&mut ref_hidden);
+                let mut reference = vec![0.0; self.config.d_model];
+                self.run_one(
+                    executor,
+                    plan.ref_time_out,
+                    &self.weights.ref_time_out,
+                    &ref_hidden,
+                    1,
+                    &mut reference,
+                )?;
+                bf16_round_inplace(&mut reference);
+                for (value, reference) in c.iter_mut().zip(reference) {
+                    *value += reference;
+                }
+                bf16_round_inplace(&mut c);
+            }
+        }
+        Ok(c)
+    }
+
+    fn modulation(
+        &self,
+        executor: &mut LinearExecutor<'_, 'a>,
+        block: &BlockPlan,
+        block_weights: &super::weights::Block<'a>,
+        c: &[f32],
+    ) -> Result<(Vec<f32>, Vec<f32>), String> {
+        let mut input = c.to_vec();
+        silu_inplace(&mut input);
+        bf16_round_inplace(&mut input);
+        let mut first = vec![0.0; 3 * self.config.d_model];
+        let mut second = vec![0.0; 3 * self.config.d_model];
+        self.run_two(
+            executor,
+            block.mod1,
+            &block_weights.mod1,
+            block.mod2,
+            &block_weights.mod2,
+            &input,
+            1,
+            &mut first,
+            &mut second,
+        )?;
+        bf16_round_inplace(&mut first);
+        bf16_round_inplace(&mut second);
+        Ok((first, second))
+    }
+
+    fn embed_inputs(
+        &self,
+        executor: &mut LinearExecutor<'_, 'a>,
+        plan: &Plan,
+        x: &[f32],
+        hint: Option<&[f32]>,
+        rows: usize,
+    ) -> Result<Vec<f32>, String> {
+        let d = self.config.d_model;
+        let mut concat = vec![0.0; rows * 2 * d];
+        for row in 0..rows {
+            concat[row * 2 * d..row * 2 * d + d].copy_from_slice(&x[row * d..(row + 1) * d]);
+            if let Some(hint) = hint {
+                concat[row * 2 * d + d..(row + 1) * 2 * d]
+                    .copy_from_slice(&hint[row * d..(row + 1) * d]);
+            }
+        }
+        bf16_round_inplace(&mut concat);
+        let mut output = vec![0.0; rows * d];
+        self.run_one(
+            executor,
+            plan.self_cond,
+            &self.weights.self_cond,
+            &concat,
+            rows,
+            &mut output,
+        )?;
+        bf16_round_inplace(&mut output);
+        Ok(output)
+    }
+
+    fn modulated_norm(&self, x: &[f32], scale: &[f32], shift: &[f32], output: &mut [f32]) {
+        layer_norm(x, &self.weights.ones, &[], LN_EPS, output);
+        for index in 0..output.len() {
+            output[index] = (1.0 + scale[index]) * output[index] + shift[index];
+        }
+        bf16_round_inplace(output);
+    }
+
+    fn residual_gate(x: &mut [f32], gate: &[f32], output: &[f32]) {
+        let width = gate.len();
+        for (index, value) in x.iter_mut().enumerate() {
+            *value += gate[index % width] * output[index];
+        }
+        bf16_round_inplace(x);
+    }
+
+    /// Run one decode block. `append` is true only for clean context
+    /// (`run_clean`); a noisy denoising block must not enter the cache.
+    pub(super) fn forward_decode(
+        &self,
+        x_t: &[f32],
+        t: f32,
+        t_ref: Option<f32>,
+        hint: Option<&[f32]>,
+        positions: &[u32],
+        caches: &mut [LayerCache],
+        append: bool,
+        need_logits: bool,
+        need_flow: bool,
+    ) -> Result<ForwardOutput, String> {
+        let d = self.config.d_model;
+        let rows = positions.len();
+        if rows == 0 || rows > BLOCK_SIZE || x_t.len() != rows * d {
+            return Err("Invalid FLUNG decode block shape".into());
+        }
+        if caches.len() != self.config.depth {
+            return Err(format!(
+                "FLUNG cache has {} layers; expected {}",
+                caches.len(),
+                self.config.depth
+            ));
+        }
+        let (bindings, plan) = self.bindings();
+        let mut executor =
+            LinearExecutor::new(self.policy, bindings, BLOCK_SIZE, self.pool.clone())
+                .map_err(|error| error.to_string())?;
+        let mut h = self.embed_inputs(&mut executor, &plan, x_t, hint, rows)?;
+        let c = self.time_condition(&mut executor, &plan, t, t_ref)?;
+        let rope = RopeTable::new(positions, self.config.head_dim(), self.config.rope_theta);
+        for (index, block) in self.weights.blocks.iter().enumerate() {
+            let (mod1, mod2) = self.modulation(&mut executor, &plan.blocks[index], block, &c)?;
+            let (shift1, rest) = mod1.split_at(d);
+            let (scale1, gate1) = rest.split_at(d);
+            let mut normalized = vec![0.0; rows * d];
+            for row in 0..rows {
+                self.modulated_norm(
+                    &h[row * d..(row + 1) * d],
+                    scale1,
+                    shift1,
+                    &mut normalized[row * d..(row + 1) * d],
+                );
+            }
+            let mut qkv = vec![0.0; rows * 3 * d];
+            self.run_one(
+                &mut executor,
+                plan.blocks[index].qkv,
+                &block.qkv,
+                &normalized,
+                rows,
+                &mut qkv,
+            )?;
+            bf16_round_inplace(&mut qkv);
+            let attention = self.attention_with_norms(
+                &qkv,
+                positions,
+                &rope,
+                &mut caches[index],
+                append,
+                &block.query_norm,
+                &block.key_norm,
+            )?;
+            let mut projected = vec![0.0; rows * d];
+            self.run_one(
+                &mut executor,
+                plan.blocks[index].proj,
+                &block.proj,
+                &attention,
+                rows,
+                &mut projected,
+            )?;
+            bf16_round_inplace(&mut projected);
+            Self::residual_gate(&mut h, gate1, &projected);
+
+            let (shift2, rest) = mod2.split_at(d);
+            let (scale2, gate2) = rest.split_at(d);
+            for row in 0..rows {
+                self.modulated_norm(
+                    &h[row * d..(row + 1) * d],
+                    scale2,
+                    shift2,
+                    &mut normalized[row * d..(row + 1) * d],
+                );
+            }
+            let hidden = self.config.mlp_hidden();
+            let mut gate_up = vec![0.0; rows * 2 * hidden];
+            self.run_one(
+                &mut executor,
+                plan.blocks[index].mlp_gate_up,
+                &block.mlp_gate_up,
+                &normalized,
+                rows,
+                &mut gate_up,
+            )?;
+            bf16_round_inplace(&mut gate_up);
+            let mut gated = vec![0.0; rows * hidden];
+            for row in 0..rows {
+                let source = &mut gate_up[row * 2 * hidden..(row + 1) * 2 * hidden];
+                let (gate, up) = source.split_at_mut(hidden);
+                silu_inplace(gate);
+                for column in 0..hidden {
+                    gated[row * hidden + column] = gate[column] * up[column];
+                }
+            }
+            bf16_round_inplace(&mut gated);
+            let mut down = vec![0.0; rows * d];
+            self.run_one(
+                &mut executor,
+                plan.blocks[index].mlp_down,
+                &block.mlp_down,
+                &gated,
+                rows,
+                &mut down,
+            )?;
+            bf16_round_inplace(&mut down);
+            Self::residual_gate(&mut h, gate2, &down);
+        }
+        if !need_logits && !need_flow {
+            return Ok(ForwardOutput {
+                logits: None,
+                flow: None,
+            });
+        }
+        let mut normalized = vec![0.0; rows * d];
+        for row in 0..rows {
+            layer_norm(
+                &h[row * d..(row + 1) * d],
+                &self.weights.ones,
+                &[],
+                LN_EPS,
+                &mut normalized[row * d..(row + 1) * d],
+            );
+        }
+        bf16_round_inplace(&mut normalized);
+        let logits = if need_logits {
+            let mut logits = vec![0.0; rows * self.config.vocab_size];
+            self.run_one(
+                &mut executor,
+                plan.output_head,
+                &self.weights.output_head,
+                &normalized,
+                rows,
+                &mut logits,
+            )?;
+            bf16_round_inplace(&mut logits);
+            Some(logits)
+        } else {
+            None
+        };
+        let flow = if need_flow {
+            match (plan.flow_velocity, self.weights.flow_velocity.as_ref()) {
+                (Some(index), Some(linear)) => {
+                    let mut flow = vec![0.0; rows * d];
+                    self.run_one(&mut executor, index, linear, &normalized, rows, &mut flow)?;
+                    bf16_round_inplace(&mut flow);
+                    Some(flow)
+                }
+                (None, None) => Some(vec![0.0; rows * d]),
+                _ => return Err("FLUNG flow-velocity plan mismatch".into()),
+            }
+        } else {
+            None
+        };
+        Ok(ForwardOutput { logits, flow })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attention_with_norms(
+        &self,
+        qkv: &[f32],
+        positions: &[u32],
+        rope: &RopeTable,
+        cache: &mut LayerCache,
+        append: bool,
+        query_norm: &[f32],
+        key_norm: &[f32],
+    ) -> Result<Vec<f32>, String> {
+        let d = self.config.d_model;
+        let heads = self.config.n_heads;
+        let head_dim = self.config.head_dim();
+        let tokens = positions.len();
+        let mut q = vec![0.0; tokens * d];
+        let mut k = vec![0.0; tokens * d];
+        let mut v = vec![0.0; tokens * d];
+        for token in 0..tokens {
+            let source = &qkv[token * 3 * d..(token + 1) * 3 * d];
+            q[token * d..(token + 1) * d].copy_from_slice(&source[..d]);
+            k[token * d..(token + 1) * d].copy_from_slice(&source[d..2 * d]);
+            v[token * d..(token + 1) * d].copy_from_slice(&source[2 * d..]);
+        }
+        let mut normalized = vec![0.0; head_dim];
+        for token in 0..tokens {
+            for head in 0..heads {
+                let offset = (token * heads + head) * head_dim;
+                rms_norm(
+                    &q[offset..offset + head_dim],
+                    query_norm,
+                    &mut normalized,
+                    RMS_EPS,
+                );
+                bf16_round_inplace(&mut normalized);
+                q[offset..offset + head_dim].copy_from_slice(&normalized);
+                rms_norm(
+                    &k[offset..offset + head_dim],
+                    key_norm,
+                    &mut normalized,
+                    RMS_EPS,
+                );
+                bf16_round_inplace(&mut normalized);
+                k[offset..offset + head_dim].copy_from_slice(&normalized);
+            }
+        }
+        rope.apply(&mut q, &mut k, tokens, heads, head_dim);
+        bf16_round_inplace(&mut q);
+        bf16_round_inplace(&mut k);
+        let past = cache.tokens(d);
+        let total = past + tokens;
+        let mut all_k = Vec::with_capacity(total * d);
+        let mut all_v = Vec::with_capacity(total * d);
+        all_k.extend(cache.k_f32());
+        all_v.extend(cache.v_f32());
+        all_k.extend_from_slice(&k);
+        all_v.extend_from_slice(&v);
+        if append {
+            cache.append(&k, &v);
+        }
+        let spec = AttentionSpec {
+            query_tokens: tokens,
+            key_tokens: total,
+            query_heads: heads,
+            key_value_heads: heads,
+            head_dim,
+            causal: false,
+            scale: (head_dim as f32).sqrt().recip(),
+        };
+        #[cfg(feature = "vulkan")]
+        if self.policy != ComputePolicy::Cpu {
+            let mut slot = self
+                .attention
+                .lock()
+                .map_err(|_| "FLUNG attention runtime is poisoned")?;
+            match slot.as_mut() {
+                Some(runtime) => {
+                    let mut device = vec![0.0f32; q.len()];
+                    match runtime.forward(&q, &all_k, &all_v, &mut device, spec) {
+                        Ok(()) if device.iter().all(|value| value.is_finite()) => {
+                            bf16_round_inplace(&mut device);
+                            return Ok(device);
+                        }
+                        Ok(()) if self.policy == ComputePolicy::Vulkan => {
+                            return Err("FLUNG Vulkan attention returned non-finite values".into())
+                        }
+                        Ok(()) => {}
+                        Err(error) if self.policy == ComputePolicy::Vulkan => {
+                            return Err(format!("FLUNG Vulkan attention: {error}"))
+                        }
+                        Err(error) => eprintln!("[flung] Vulkan attention fallback: {error}"),
+                    }
+                }
+                None if self.policy == ComputePolicy::Vulkan => {
+                    return Err("FLUNG Vulkan attention runtime is unavailable".into())
+                }
+                None => {}
+            }
+        }
+        let mut output = attention_on_cpu(&q, &all_k, &all_v, spec)?;
+        bf16_round_inplace(&mut output);
+        Ok(output)
+    }
+
+    pub(super) fn clean_states(&self, ids: &[u32]) -> Result<Vec<f32>, String> {
+        let d = self.config.d_model;
+        let mut states = vec![0.0; ids.len() * d];
+        for (index, token) in ids.iter().enumerate() {
+            self.weights.embed.token_state(
+                *token,
+                self.config.embed_scale,
+                &mut states[index * d..(index + 1) * d],
+            )?;
+        }
+        Ok(states)
+    }
+
+    /// `x0_hat = E[normalized_embedding]` under `softmax(top_p(logits / T))`.
+    ///
+    /// The official path computes this as a dense `[tokens, vocab]` by
+    /// `[vocab, d_model]` matmul. We accumulate one vocabulary row at a time
+    /// into per-token states, which reads the embedding table once per step
+    /// instead of once per token, and use a transposed probability layout so
+    /// the inner loop is contiguous.
+    pub(super) fn expected_state(
+        &self,
+        logits: &[f32],
+        rows: usize,
+        temperature: f32,
+        top_p: f32,
+    ) -> Result<Vec<f32>, String> {
+        let vocab = self.config.vocab_size;
+        let d = self.config.d_model;
+        if rows == 0 || logits.len() != rows * vocab {
+            return Err("Invalid FLUNG logits shape for expected state".into());
+        }
+        let mut probabilities = vec![0.0f32; vocab * rows];
+        let mut indices: Vec<u32> = (0..vocab as u32).collect();
+        for row in 0..rows {
+            let source = &logits[row * vocab..(row + 1) * vocab];
+            let mut scaled = source.to_vec();
+            for value in &mut scaled {
+                *value /= temperature;
+            }
+            bf16_round_inplace(&mut scaled);
+            if top_p < 1.0 {
+                indices.sort_unstable_by(|left, right| {
+                    scaled[*right as usize]
+                        .partial_cmp(&scaled[*left as usize])
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| left.cmp(right))
+                });
+                let maximum = scaled[indices[0] as usize];
+                let mut total = 0.0f64;
+                for &index in &indices {
+                    total += f64::from((scaled[index as usize] - maximum).exp());
+                }
+                let mut cumulative = 0.0f64;
+                let mut keep = indices.len();
+                for (position, &index) in indices.iter().enumerate() {
+                    cumulative += f64::from((scaled[index as usize] - maximum).exp()) / total;
+                    if cumulative > f64::from(top_p) {
+                        keep = position + 1;
+                        break;
+                    }
+                }
+                let mut kept_sum = 0.0f64;
+                for &index in &indices[..keep] {
+                    kept_sum += f64::from((scaled[index as usize] - maximum).exp());
+                }
+                for &index in &indices[..keep] {
+                    let probability =
+                        ((scaled[index as usize] - maximum).exp() as f64 / kept_sum) as f32;
+                    probabilities[index as usize * rows + row] =
+                        bf16_to_f32(f32_to_bf16(probability));
+                }
+            } else {
+                let maximum = scaled.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut total = 0.0f64;
+                for &value in &scaled {
+                    total += f64::from((value - maximum).exp());
+                }
+                for (index, &value) in scaled.iter().enumerate() {
+                    let probability = ((value - maximum).exp() as f64 / total) as f32;
+                    probabilities[index * rows + row] = bf16_to_f32(f32_to_bf16(probability));
+                }
+            }
+        }
+        #[cfg(feature = "vulkan")]
+        if let Some(expected) = &self.expected_gpu {
+            let mut dense = vec![0.0f32; rows * vocab];
+            for row in 0..rows {
+                for token in 0..vocab {
+                    dense[row * vocab + token] = probabilities[token * rows + row];
+                }
+            }
+            let mut output = expected.forward(&self.pool, &dense, rows)?;
+            for value in &mut output {
+                *value *= self.config.embed_scale;
+            }
+            bf16_round_inplace(&mut output);
+            return Ok(output);
+        }
+        let workers = self.pool.n_threads();
+        let partials: Vec<Mutex<Vec<f32>>> = (0..workers).map(|_| Mutex::new(Vec::new())).collect();
+        let failure = Mutex::new(None::<String>);
+        self.pool.compute(|worker, threads| {
+            let mut accumulated = vec![0.0f32; rows * d];
+            let start = vocab * worker / threads;
+            let end = vocab * (worker + 1) / threads;
+            let mut embedding = vec![0.0f32; d];
+            for token in start..end {
+                let mut used = false;
+                for row in 0..rows {
+                    if probabilities[token * rows + row] != 0.0 {
+                        used = true;
+                        break;
+                    }
+                }
+                if !used {
+                    continue;
+                }
+                if let Err(error) = self
+                    .weights
+                    .embed
+                    .normalized_row(token as u32, &mut embedding)
+                {
+                    *failure.lock().unwrap() = Some(error);
+                    return;
+                }
+                for row in 0..rows {
+                    let probability = probabilities[token * rows + row];
+                    if probability != 0.0 {
+                        vec_scaled_add_inplace(
+                            probability,
+                            &embedding,
+                            &mut accumulated[row * d..(row + 1) * d],
+                        );
+                    }
+                }
+            }
+            *partials[worker].lock().unwrap() = accumulated;
+        });
+        if let Some(error) = failure.into_inner().unwrap() {
+            return Err(error);
+        }
+        let mut output = vec![0.0f32; rows * d];
+        for partial in partials {
+            let partial = partial.into_inner().unwrap();
+            for (output, value) in output.iter_mut().zip(partial) {
+                *output += value;
+            }
+        }
+        for value in &mut output {
+            *value *= self.config.embed_scale;
+        }
+        bf16_round_inplace(&mut output);
+        Ok(output)
+    }
+
+    pub(super) fn empty_caches(&self) -> Vec<LayerCache> {
+        (0..self.config.depth)
+            .map(|_| LayerCache::default())
+            .collect()
+    }
+}
+
+struct RopeTable {
+    cos: Vec<f32>,
+    sin: Vec<f32>,
+    tokens: usize,
+    half: usize,
+}
+
+impl RopeTable {
+    fn new(positions: &[u32], head_dim: usize, theta: f64) -> Self {
+        let half = head_dim / 2;
+        let mut cos = vec![0.0; positions.len() * half];
+        let mut sin = vec![0.0; positions.len() * half];
+        for (row, &position) in positions.iter().enumerate() {
+            for index in 0..half {
+                let scale = 2.0 * index as f64 / head_dim as f64;
+                let angle = f64::from(position) / theta.powf(scale);
+                cos[row * half + index] = angle.cos() as f32;
+                sin[row * half + index] = angle.sin() as f32;
+            }
+        }
+        Self {
+            cos,
+            sin,
+            tokens: positions.len(),
+            half,
+        }
+    }
+
+    fn apply(&self, q: &mut [f32], k: &mut [f32], tokens: usize, heads: usize, head_dim: usize) {
+        debug_assert_eq!(tokens, self.tokens);
+        debug_assert_eq!(self.half, head_dim / 2);
+        for token in 0..tokens {
+            for head in 0..heads {
+                let base = (token * heads + head) * head_dim;
+                for index in 0..self.half {
+                    let cos = self.cos[token * self.half + index];
+                    let sin = self.sin[token * self.half + index];
+                    let even = q[base + 2 * index];
+                    let odd = q[base + 2 * index + 1];
+                    q[base + 2 * index] = even * cos - odd * sin;
+                    q[base + 2 * index + 1] = even * sin + odd * cos;
+                    let even = k[base + 2 * index];
+                    let odd = k[base + 2 * index + 1];
+                    k[base + 2 * index] = even * cos - odd * sin;
+                    k[base + 2 * index + 1] = even * sin + odd * cos;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adjacent_rope_rotates_even_odd_pairs() {
+        let rope = RopeTable::new(&[0, 1], 4, 10000.0);
+        let mut q = vec![1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0];
+        let mut k = q.clone();
+        rope.apply(&mut q, &mut k, 2, 1, 4);
+        assert_eq!(&q[..4], &[1.0, 0.0, 1.0, 0.0]);
+        assert!((q[4] - 1.0f32.cos()).abs() < 1e-6);
+        assert!((q[5] - 1.0f32.sin()).abs() < 1e-6);
+    }
+
+    #[test]
+    fn sinusoidal_uses_the_official_half_split() {
+        let values = sinusoidal(0.5, 4);
+        assert!((values[0] - 0.5f32.cos()).abs() < 1e-6);
+        assert!((values[2] - 0.5f32.sin()).abs() < 1e-6);
+        assert!(values[0] > values[2]);
+    }
+}

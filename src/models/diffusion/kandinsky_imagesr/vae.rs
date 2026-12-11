@@ -486,13 +486,155 @@ fn upsample(x: &[f32], side: usize, pool: &ComputePool) -> Vec<f32> {
     out
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::compute::ComputePolicy;
     use crate::ops::kernel::{QuantizedTensor, Weight};
     use std::sync::Arc;
 
+    fn pool(threads: usize) -> Arc<ComputePool> {
+        Arc::new(ComputePool::new(threads))
+    }
+
+    fn norm_output(threads: usize) -> Vec<f32> {
+        let pool = pool(threads);
+        let weight = Weight::from_quantized(QuantizedTensor::F32 {
+            data: vec![1.0],
+            n_in: 1,
+            n_out: 1,
+        });
+        let mut linear = LinearExecutor::new(
+            ComputePolicy::Cpu,
+            vec![LinearBinding::weight_only(&weight)],
+            1,
+            Arc::clone(&pool),
+        )
+        .unwrap();
+        let mut attention = Attention::new(&pool, ComputePolicy::Cpu).unwrap();
+        let run = Run {
+            linear: &mut linear,
+            attention: &mut attention,
+            pool: &pool,
+            bf16_stats: true,
+        };
+        let norm = Norm {
+            weight: (0..GROUPS)
+                .map(|channel| 0.5 + channel as f32 * 0.01)
+                .collect(),
+            bias: (0..GROUPS).map(|channel| channel as f32 * -0.02).collect(),
+        };
+        let input: Vec<_> = (0..GROUPS * 4)
+            .map(|index| (index as f32 * 0.37).sin() * 1.5)
+            .collect();
+        norm.forward(&run, &input, 2).unwrap()
+    }
+
+    #[test]
+    fn group_norm_is_pool_width_independent() {
+        let expected = norm_output(1);
+        for threads in [3, 8] {
+            let actual = norm_output(threads);
+            assert_eq!(
+                actual
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>(),
+                expected
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>(),
+                "threads={threads}"
+            );
+        }
+    }
+
+    fn conv_output(threads: usize, downsample: bool) -> Vec<f32> {
+        let pool = pool(threads);
+        let weight = Weight::from_quantized(QuantizedTensor::F32 {
+            data: (0..9).map(|index| 0.1 + index as f32 * 0.03).collect(),
+            n_in: 9,
+            n_out: 1,
+        });
+        let conv = Conv {
+            linear: Projection::from_parts(weight, Some(vec![0.0])),
+            input: 1,
+            output: 1,
+            kernel: 3,
+        };
+        let mut linear = LinearExecutor::new(
+            ComputePolicy::Cpu,
+            vec![LinearBinding::weight_only(conv.linear.weight())],
+            2,
+            Arc::clone(&pool),
+        )
+        .unwrap();
+        let mut attention = Attention::new(&pool, ComputePolicy::Cpu).unwrap();
+        let mut run = Run {
+            linear: &mut linear,
+            attention: &mut attention,
+            pool: &pool,
+            bf16_stats: true,
+        };
+        let side = if downsample { 6 } else { 5 };
+        let input: Vec<_> = (0..side * side)
+            .map(|index| (index as f32 * 0.13).sin())
+            .collect();
+        conv.forward(&mut run, &input, side, downsample).unwrap()
+    }
+
+    #[test]
+    fn convolution_is_pool_width_independent() {
+        for downsample in [false, true] {
+            let expected = conv_output(1, downsample);
+            for threads in [3, 8] {
+                let actual = conv_output(threads, downsample);
+                assert_eq!(
+                    actual
+                        .iter()
+                        .map(|value| value.to_bits())
+                        .collect::<Vec<_>>(),
+                    expected
+                        .iter()
+                        .map(|value| value.to_bits())
+                        .collect::<Vec<_>>(),
+                    "downsample={downsample} threads={threads}"
+                );
+            }
+        }
+    }
+
+    fn upsample_output(threads: usize, channels: usize) -> Vec<f32> {
+        let pool = pool(threads);
+        let side = 2;
+        let input: Vec<_> = (0..channels * side * side)
+            .map(|index| index as f32)
+            .collect();
+        upsample(&input, side, &pool)
+    }
+
+    #[test]
+    fn upsample_is_pool_width_independent() {
+        for channels in [2, 8] {
+            let expected = upsample_output(1, channels);
+            for threads in [3, 8] {
+                let actual = upsample_output(threads, channels);
+                assert_eq!(
+                    actual
+                        .iter()
+                        .map(|value| value.to_bits())
+                        .collect::<Vec<_>>(),
+                    expected
+                        .iter()
+                        .map(|value| value.to_bits())
+                        .collect::<Vec<_>>(),
+                    "channels={channels} threads={threads}"
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn encoder_group_norm_matches_the_macos_reference() {
         let pool = Arc::new(ComputePool::new(1));

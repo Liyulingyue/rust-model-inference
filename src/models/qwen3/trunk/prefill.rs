@@ -20,6 +20,26 @@ use crate::parity_trace;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
+/// The layers whose checkpoints the parity trace dumps.
+///
+/// The default is layer 0, which is what this trace has always dumped.
+/// `RMI_QWEN3_TRACE_LAYERS` names extra layers: bisecting a divergence needs
+/// the layers in between, and hardcoding one into the predicate would mean
+/// editing production code to look at a different layer each time. The
+/// Qwen3.5 trunk has the same switch under `RMI_QWEN35_TRACE_LAYERS`.
+#[cfg(feature = "parity-trace")]
+fn trace_layers() -> Vec<usize> {
+    let mut layers = vec![0usize];
+    if let Ok(spec) = std::env::var("RMI_QWEN3_TRACE_LAYERS") {
+        for part in spec.split(',') {
+            if let Ok(layer) = part.trim().parse::<usize>() {
+                layers.push(layer);
+            }
+        }
+    }
+    layers
+}
+
 pub(super) struct Qwen3PrefillScratch {
     max_rows: usize,
     max_n_in: usize,
@@ -537,6 +557,8 @@ impl Qwen3Session<'_> {
         let rows = range.len();
         #[cfg(feature = "parity-trace")]
         let _trace = parity_trace::TokenMajorTrace::new(rows);
+        #[cfg(feature = "parity-trace")]
+        let trace_layers = trace_layers();
         if rows > self.prefill_scratch.max_rows {
             return Err(format!(
                 "Qwen3 prefill rows {rows} exceed scratch capacity {}",
@@ -618,14 +640,41 @@ impl Qwen3Session<'_> {
                         };
                     if final_residual {
                         #[cfg(feature = "parity-trace")]
-                        if layer == 0 {
+                        if trace_layers.contains(&layer) {
                             for row in 0..rows {
                                 parity_trace::report(parity_trace::checkpoint_row(
                                     row,
-                                    "ffn_out-0",
-                                    Some(0),
+                                    &format!("ffn_out-{layer}"),
+                                    Some(layer),
                                     &[1, config.n_embd],
                                     &self.prefill_scratch.down
+                                        [row * config.n_embd..(row + 1) * config.n_embd],
+                                ));
+                            }
+                        }
+                    }
+                    // The attention half has no comparable checkpoint of its
+                    // own: `kqv_out` is interleaved per head here and flat in
+                    // llama.cpp, so the two cannot be compared value by value.
+                    // The output projection is `[n_embd]` on both sides, which
+                    // makes it the checkpoint that says whether a divergence
+                    // found at the next layer's `attn_norm` came from the
+                    // attention path or from the FFN path.
+                    let attention_residual = op
+                        == DenseOp::Add {
+                            input: DenseTensor::Projection,
+                            output: DenseTensor::X,
+                        };
+                    if attention_residual {
+                        #[cfg(feature = "parity-trace")]
+                        if trace_layers.contains(&layer) {
+                            for row in 0..rows {
+                                parity_trace::report(parity_trace::checkpoint_row(
+                                    row,
+                                    &format!("attn_proj-{layer}"),
+                                    Some(layer),
+                                    &[1, config.n_embd],
+                                    &self.prefill_scratch.projection
                                         [row * config.n_embd..(row + 1) * config.n_embd],
                                 ));
                             }
@@ -655,18 +704,18 @@ impl Qwen3Session<'_> {
                                     }
                                 }
                                 #[cfg(feature = "parity-trace")]
-                                if layer == 0 {
+                                if trace_layers.contains(&layer) {
                                     parity_trace::report(parity_trace::checkpoint_row(
                                         row,
-                                        "Qcur_raw-0",
-                                        Some(0),
+                                        &format!("Qcur_raw-{layer}"),
+                                        Some(layer),
                                         &[config.n_head, config.n_embd_head_k],
                                         q,
                                     ));
                                     parity_trace::report(parity_trace::checkpoint_row(
                                         row,
-                                        "Kcur_raw-0",
-                                        Some(0),
+                                        &format!("Kcur_raw-{layer}"),
+                                        Some(layer),
                                         &[config.n_head_kv, config.n_embd_head_k],
                                         k,
                                     ));
@@ -682,18 +731,18 @@ impl Qwen3Session<'_> {
                                     }
                                 }
                                 #[cfg(feature = "parity-trace")]
-                                if layer == 0 {
+                                if trace_layers.contains(&layer) {
                                     parity_trace::report(parity_trace::checkpoint_row(
                                         row,
-                                        "Qcur_normed-0",
-                                        Some(0),
+                                        &format!("Qcur_normed-{layer}"),
+                                        Some(layer),
                                         &[config.n_head, config.n_embd_head_k],
                                         q,
                                     ));
                                     parity_trace::report(parity_trace::checkpoint_row(
                                         row,
-                                        "Kcur_normed-0",
-                                        Some(0),
+                                        &format!("Kcur_normed-{layer}"),
+                                        Some(layer),
                                         &[config.n_head_kv, config.n_embd_head_k],
                                         k,
                                     ));
@@ -753,18 +802,18 @@ impl Qwen3Session<'_> {
                                     }
                                 }
                                 #[cfg(feature = "parity-trace")]
-                                if layer == 0 {
+                                if trace_layers.contains(&layer) {
                                     parity_trace::report(parity_trace::checkpoint_row(
                                         row,
-                                        "Qcur-0",
-                                        Some(0),
+                                        &format!("Qcur-{layer}"),
+                                        Some(layer),
                                         &[config.n_head, config.n_embd_head_k],
                                         q,
                                     ));
                                     parity_trace::report(parity_trace::checkpoint_row(
                                         row,
-                                        "Kcur-0",
-                                        Some(0),
+                                        &format!("Kcur-{layer}"),
+                                        Some(layer),
                                         &[config.n_head_kv, config.n_embd_head_k],
                                         k,
                                     ));
@@ -983,12 +1032,12 @@ impl Qwen3Session<'_> {
                             });
 
                             #[cfg(feature = "parity-trace")]
-                            if layer == 0 {
+                            if trace_layers.contains(&layer) {
                                 for row in 0..rows {
                                     parity_trace::report(parity_trace::checkpoint_row(
                                         row,
-                                        "kqv_out-0",
-                                        Some(0),
+                                        &format!("kqv_out-{layer}"),
+                                        Some(layer),
                                         &[config.n_head, config.n_embd_head_v],
                                         &self.prefill_scratch.attn
                                             [row * n_attn..(row + 1) * n_attn],
@@ -1051,12 +1100,12 @@ impl Qwen3Session<'_> {
                         }
                     ) {
                         #[cfg(feature = "parity-trace")]
-                        if layer == 0 {
+                        if trace_layers.contains(&layer) {
                             for row in 0..rows {
                                 parity_trace::report(parity_trace::checkpoint_row(
                                     row,
-                                    "attn_norm-0",
-                                    Some(0),
+                                    &format!("attn_norm-{layer}"),
+                                    Some(layer),
                                     &[1, config.n_embd],
                                     &self.prefill_scratch.normed
                                         [row * config.n_embd..(row + 1) * config.n_embd],

@@ -8,7 +8,8 @@ CPU 侧的逐位对照由 `tests/z_image_reference.rs` 跑（它读 Oracle 导�
 
 - 权重、命令与逐位复现：`docs/develop/SUPPORTED_MODELS.md` 的「Z-Image Turbo」行。
 - 性能快照与加速路线：`docs/develop/ZIMAGE_STATUS.md`（2026-10-06 的快照）。
-- 设备路径的问题与证据：`docs/develop/TODO.md` 的 TODO-076（F16 档 NaN 与 F32 档加载）
+- 设备路径的问题与证据：`docs/develop/TODO.md` 的 TODO-076（F16 档 NaN 与 F32 档加载）；
+  NaN 的根因、定位过程与 F32 档加载缺口见 `docs/develop/COMPLETED_NOTES.md` §3.12
   和 TODO-077（设备路径不可复现）。
 
 ## HTTP 入口

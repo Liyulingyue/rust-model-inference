@@ -60,6 +60,16 @@ pub(super) struct Projection<'a> {
 }
 
 impl<'a> Projection<'a> {
+    #[cfg(test)]
+    pub(super) fn from_parts(weight: Weight<'a>, bias: Option<Vec<f32>>) -> Self {
+        Self { weight, bias }
+    }
+
+    #[cfg(test)]
+    pub(super) fn weight(&self) -> &Weight<'a> {
+        &self.weight
+    }
+
     pub(super) fn load(
         source: &'a dyn TensorSource,
         prefix: &str,
@@ -265,6 +275,31 @@ mod tests {
     #[should_panic(expected = "chunk_len must be positive")]
     fn rejects_zero_chunk_length() {
         for_each_chunk_mut(&ComputePool::new(1), &mut [0.0], 0, |_, _| {});
+    }
+
+    #[test]
+    fn chunk_helper_covers_each_chunk_once_across_pool_widths() {
+        for (threads, len, chunk_len) in [
+            (1, 17, 3),
+            (3, 17, 3),
+            (8, 17, 3),
+            (3, 2, 1),
+            (3, 9, 9),
+            (3, 100, 3),
+        ] {
+            let pool = ComputePool::new(threads);
+            let mut output = vec![0.0; len];
+            for_each_chunk_mut(&pool, &mut output, chunk_len, |chunk_index, chunk| {
+                for (offset, value) in chunk.iter_mut().enumerate() {
+                    *value = (chunk_index * chunk_len + offset) as f32;
+                }
+            });
+            let expected: Vec<_> = (0..len).map(|index| index as f32).collect();
+            assert_eq!(
+                output, expected,
+                "threads={threads} len={len} chunk={chunk_len}"
+            );
+        }
     }
 
     #[test]

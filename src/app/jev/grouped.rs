@@ -574,11 +574,11 @@ fn compute_grouped_jev_result(
         let score = grouped_expected_score(&exps, &group.values);
         groups.push(JevGroupResult {
             label: group.label.clone(),
-            labels: labels.to_vec(),
+            labels: labels.iter().map(|label| label.to_string()).collect(),
             descriptions: group.descriptions.clone(),
             values: group.values.clone(),
             probabilities: exps,
-            choice_label: labels[chosen_idx],
+            choice_label: labels[chosen_idx].to_string(),
             score,
             confidence,
             entropy,

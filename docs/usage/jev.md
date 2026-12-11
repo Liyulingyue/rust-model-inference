@@ -104,6 +104,28 @@ breakdown:
   E: 0.0183 × 1 = 0.0183
 ```
 
+### 3.4 候选超过 26 个（分组多趟打分）
+
+打分器每个候选只读**一个** logit，而那个 logit 属于 label **第一个 token**
+的 logit ⇒ 同一趟里的 label 必须**首 token 两两不同**。字母 `A..Z` 满足这条
+（26 个单 token），而数字不满足：Qwen3 的 tokenizer 里 `1..=255` 有 **246 个
+不是单 token**（只有 `1`..`9` 是），而且有 **9 组**共用同一个首 token
+（`1`/`10`..`19`/`100`..`199` 等）⇒ 改成数字 label 会让打分器把两个候选当成
+一个，**静默算错**。实测见 `tests/jev_label_tokens.rs`。
+
+所以候选多于 26 个时**不是换 label，而是分趟**：每 26 个候选一趟（同一 context、
+同一 question、候选的一段），prompt 形状与 label 仍是 `A..Z`；各趟优胜者再
+互相打一趟，最后一趟定胜负。
+
+- 候选上限 **255**（TypeSafe JEV 的 cardinality）；`Score` 模式仍是 26，因为它的
+  结果是**对每个候选**的加权和，两趟的形式复现不出来；
+- 报告的概率是**两趟的乘积形式**：候选 i 的概率 = 它那一趟的权重 × 它在本趟里的
+  概率。两趟是独立前向 ⇒ 这是**近似**，不是精确后验（最后一趟只看见了各趟优胜者，
+  不知道落败组里的亚军有多强）；
+- 候选多于 26 个时，输出里的 `labels` 是**候选的位置**（`"1"`, `"2"`, …），不是模型
+  产出的东西 —— 模型在每一趟里回答的仍然是字母；
+- 代价：候选 N 的一次问题要 `ceil(N/26) + 1` 次前向（≤ 26 个仍是 1 次）。
+
 ## 4. 多 question（顺序 forward pass）
 
 `--jev-question` 可重复，每次开启新问题；选项累积直到下一个
@@ -441,7 +463,10 @@ JEV 当前落在 instruction-tuned GGUF 这条路，不需要切。`harshatheg/Q
    在 base model 上能跑，只是选出的 label 不一定准确。
 2. **label letters 必须单 token**：Qwen3 tokenizer 对 A/B/C/…/Z 是单
    token，其他现代 BPE tokenizer 一般也满足。校验在
-   `verify_label_tokens_single` 中。
+   `verify_label_tokens_single` 中。**不能改成数字 label**：打分器读的是 label
+   **第一个 token** 的 logit，Qwen3 tokenizer 里 `1..=255` 有 246 个不是单 token、
+   且有 9 组共用首 token（`1`/`10`/`100`…）⇒ 会把两个候选当成一个（静默算错）。
+   候选多于 26 个时改用**分趟**（见 §3.4），label 仍是字母。
 3. **量化 KV drift**：Q4_NL 等量化会引入 ≤1 ULP drift，对单 forward pass
    影响比生成更大（生成可自我纠正，single-shot 选择不会）。可接受
    "次于 FP16 baseline 的概率分布但 argmax 偶尔分叉"的容忍度。

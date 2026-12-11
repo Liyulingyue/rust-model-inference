@@ -146,7 +146,18 @@ chunk 按绝对行号覆盖，失败后重试不会复用未提交的池。等�
    零件大部分已经有了（HC、路由专家、recurrent 层的设备 kernel、Qwen3.5 的整层设备 forward），
    缺的是 QSA 稀疏注意力的数学、Qwen4 的 recurrent 层接线、跨层的 command buffer，
    以及 PLE 那一层在 host 上。步骤与验证见[整层上设备](../../tools/oracle/qwen4/vulkan-whole-layer.md)。
-10. 注意力投影已上设备（`RMI_QWEN4_VULKAN_ATTN=1`），夹具里与 host 逐位相同，但真模型上更慢：
+10. **Qwen4-35B 的线程曲线（第三台机器）**：aarch64 20 核、NVIDIA GB10 统一内存，
+    `--compute cpu`、同一提示 32 token：
+
+    | 线程 | 8（默认） | 10 | 16 |
+    |---|---|---|---|
+    | ms/token | 71.6 | **62.5** | 71.6 |
+
+    10 线程比默认快 13%，16 线程与 8 同速。这台机器上**大模型**要的线程数不是 8：
+    Qwen4-35B 的专家是 Q8_0，host 的 MoE 段卡在反量化与 f32 乘加（27.7 ms/token，
+    12.5 GB/s 的权重带宽），这段是并行的，线程数给它。**默认值不动**：默认 8 在大模型上
+    无损失（用户可用 `--threads 10` 拿到），策略要同时认识机器与模型。
+11. 注意力投影已上设备（`RMI_QWEN4_VULKAN_ATTN=1`），夹具里与 host 逐位相同，但真模型上更慢：
    每层一次设备往返的固定成本（452 µs）比 host 侧做同样的投影（340 µs）还贵。
    等 fence 的两种省唤醒写法（`get_fence_status` 轮询、零超时 `wait_for_fences` 轮询）都会把暖机
    搞坏、让整个 Vulkan 设备被禁用，这条路已经回退。保活（让设备在 host 忙的时候别闲下来，

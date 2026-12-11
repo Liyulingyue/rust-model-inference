@@ -25,6 +25,7 @@ pub mod dots;
 pub mod edge0;
 pub mod embeddinggemma2;
 pub mod falcon_h1;
+pub mod flung;
 pub mod funasr;
 pub mod gemma2;
 pub mod gemma3;

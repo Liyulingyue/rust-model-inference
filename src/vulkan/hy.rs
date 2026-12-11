@@ -314,8 +314,13 @@ fn check_device_eligibility(shader_float16: bool) -> Result<(), String> {
 }
 
 /// Whether a weight format has a device kernel that can read the expert
-/// the routing chose. Mirrors the gate in
-/// `record_selected_weight_matmul_rows`.
+/// the routing chose.
+///
+/// **Narrower than the shared gate** in `record_selected_weight_matmul_rows`:
+/// that one also accepts `F16 | BF16` and lets the weight-only mode bypass the
+/// whitelist entirely, while this one stops at `F32`. The model-level gate is
+/// deliberately the stricter of the two — an extra check is never a hole —
+/// but the two are no longer the same list, so do not read this as a mirror.
 fn check_expert_format(value: crate::core::tensor::GGMLType, label: &str) -> Result<(), String> {
     let format = GpuWeightFormat::from_ggml_type(value).map_err(|error| error.to_string())?;
     if !matches!(

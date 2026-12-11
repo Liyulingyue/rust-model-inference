@@ -58,7 +58,9 @@ CLM 没有自己的 binary，走既有的 `rust-model-inference`，挂在 JEV fl
 2. 27.1489  Bugs and outages
 ```
 
-`--jev-option` 可重复。QEV 的 26 个候选上限（A..Z）同样适用于这里。
+`--jev-option` 可重复。CLM 走的是**逐候选打分**（每个候选单独过 encoder 与
+head），不是读 label token 的 logits ⇒ 它没有「一趟 26 个候选」的标签限制；
+label 仍是 `A..Z`，超过 26 个候选后变成候选的位置（`"1"`, `"2"`, …）。
 
 ## 3. prompt 布局（不看这个会排错序）
 

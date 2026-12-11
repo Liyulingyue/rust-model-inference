@@ -50,11 +50,18 @@ pub fn validate_qwen3vl_decoder_mode(
 ///   logical core) is 30% slower than 12.
 /// * On the same machine a large model is flat from 4 to 16 threads: it is
 ///   bandwidth-bound, so extra threads buy nothing.
-/// * The two hosts with measured curves want different counts (12 there, 8
-///   here), so no constant fits both.
+/// * On an aarch64 host with 10 Cortex-X925 plus 10 Cortex-A725 cores (20
+///   logical cores, no SMT) a small model peaks at 16 threads, 24% above 8,
+///   while 20 threads (every logical core) is 11% below that peak.
 ///
-/// An explicit `--threads` is honoured as-is, with no cap, so a user on a
-/// hybrid machine can already ask for the count that suits the model.
+/// The three hosts with measured curves want three different counts (12, 8,
+/// 16), and each curve has its own ceiling past which the decode step slows
+/// down again, so no constant fits them and a count picked from one machine
+/// is wrong on the next one. That is why the default stays at 8: it is a
+/// guard that keeps the common case off the oversubscribed side of every
+/// measured curve, not a claim that 8 is fast anywhere. A machine whose
+/// curve peaks elsewhere is served by an explicit `--threads`, which is
+/// honoured as-is with no cap.
 /// `scripts/thread-sweep.sh` measures the curve on a new host; the entry in
 /// `docs/develop/TODO.md` tracks what the policy should be.
 pub const DEFAULT_THREAD_CAP: usize = 8;
@@ -95,5 +102,26 @@ pub fn per_second(count: usize, elapsed: Duration) -> f64 {
         count as f64 / seconds
     } else {
         0.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{resolve_thread_count, DEFAULT_THREAD_CAP};
+
+    /// The cap is a guard, not a tuning constant: an explicit `--threads` is
+    /// honoured as-is, so a machine whose curve peaks elsewhere can ask for
+    /// it, while the default never oversubscribes a small host.
+    #[test]
+    fn explicit_threads_are_not_capped() {
+        assert_eq!(resolve_thread_count(16, 32), 16);
+        assert_eq!(resolve_thread_count(64, 32), 64);
+    }
+
+    #[test]
+    fn the_default_clamps_to_the_cap_and_to_the_host() {
+        assert_eq!(resolve_thread_count(0, 20), DEFAULT_THREAD_CAP);
+        assert_eq!(resolve_thread_count(0, 4), 4);
+        assert_eq!(resolve_thread_count(0, 0), 1);
     }
 }

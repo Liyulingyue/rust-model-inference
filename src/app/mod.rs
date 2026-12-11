@@ -4,6 +4,7 @@ pub mod audio_chat;
 pub mod cli;
 pub mod decision;
 pub(crate) mod diffusion;
+pub mod flung;
 pub mod geometry;
 pub mod image_upscale;
 pub mod image_vectorization;

@@ -2,7 +2,7 @@ diff --git a/examples/eval-callback/eval-callback.cpp b/examples/eval-callback/e
 index 4ce8d600b..a47fcec9c 100644
 --- a/examples/eval-callback/eval-callback.cpp
 +++ b/examples/eval-callback/eval-callback.cpp
-@@ -1,88 +1,347 @@
+@@ -1,88 +1,364 @@
  #include "arg.h"
  #include "common.h"
 -#include "debug.h"
@@ -329,8 +329,25 @@ index 4ce8d600b..a47fcec9c 100644
 +    const int max_tokens = std::max(0, params.n_predict);
 
 -    llama_backend_free();
-+    std::vector<llama_token> prompt = common_tokenize(
-+            ctx, params.prompt, llama_vocab_get_add_bos(vocab), true);
++    std::vector<llama_token> prompt;
++    if (const char * ids = std::getenv("RMI_PARITY_TOKEN_IDS")) {
++        // The engine's own token ids. The engine applies its chat template and
++        // then tokenizes, so the text it saw and the text a caller would have
++        // to reproduce are two different strings; passing the ids makes "both
++        // sides saw the same tokens" a fact instead of an assumption.
++        for (const char * part = ids; *part; ) {
++            const char * end = std::strchr(part, ',');
++            const std::string token(part, end ? end : part + std::strlen(part));
++            prompt.push_back(static_cast<llama_token>(std::stol(token)));
++            if (!end) {
++                break;
++            }
++            part = end + 1;
++        }
++    } else {
++        prompt = common_tokenize(
++                ctx, params.prompt, llama_vocab_get_add_bos(vocab), true);
++    }
 +    if (prompt.empty()) {
 +        LOG_ERR("prompt produced no tokens\n");
 +        return false;

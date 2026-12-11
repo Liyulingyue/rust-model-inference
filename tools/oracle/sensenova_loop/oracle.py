@@ -18,6 +18,7 @@ from transformers import (
     AutoProcessor,
 )
 from tools.oracle.sensenova_loop.quantized_reference import host_device_map, install_activation_quantization, materialize_cpu, replace_projections
+from tools.oracle.shared.q8_0_activation import q8_0_reciprocal_recipe
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("model", type=Path)
@@ -87,9 +88,11 @@ if args.gguf:
     provenance = replace_projections(model, args.gguf)
     if args.activation_quantization:
         provenance["activation_quantization"] = install_activation_quantization(model, args.gguf)
+        provenance["activation_recipe"] = q8_0_reciprocal_recipe()
     else:
         provenance["activation_quantization"] = "float32"
     execution["activation_quantization"] = provenance["activation_quantization"]
+    execution["activation_recipe"] = provenance.get("activation_recipe", "float32")
     (args.output / "execution.json").write_text(json.dumps(execution, indent=2))
     (args.output / "precision-reference.json").write_text(json.dumps(provenance, indent=2))
 steps = []

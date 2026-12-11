@@ -97,6 +97,8 @@ pub struct CliOptions {
     pub ngram_lookup: Option<usize>,
     pub repetition_penalty: Option<f32>,
     pub steps: Option<usize>,
+    /// FLUNG: stop a denoising block after this many unchanged argmax reads.
+    pub stable_stop: Option<usize>,
     /// Astronex output latent-frame count. `--frames` remains reserved for
     /// Qwen-Drive's frame manifest, so the video path uses `--video-frames`.
     pub astronex_frames: Option<usize>,

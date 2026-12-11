@@ -420,6 +420,59 @@ Not covered by this reproduction: the F16, F32, Q4_0, Q4_1, Q4_K, Q5_K and
 Q6_K DiT storages, the 1280 × 704 default canvas, and a long interactive
 session. The Auto backend was not exercised.
 
+### The remaining DiT storages and the Auto backend (2026-12-08)
+The same host and the same fixture closed the storage matrix and the backend
+gap. Every storage was exported from the released weights with the shared
+converter, read back by the official reference through its own GGUF reader
+(`--gguf`, so the reference decodes the packed weights independently), and run
+through the Rust CLI on the CPU with the same shared noise.
+
+| DiT storage | Gate | Checks | Max relative RMSE | Max RGB relative RMSE |
+| --- | --- | ---: | ---: | ---: |
+| F16 | float | 86/86 | 6.28e-05 (`iris.dit.layer.14`) | 3.89e-05 |
+| F32 | float | 86/86 | 9.83e-05 (`iris.dit.layer.29`) | 6.18e-05 |
+| Q4_0 | packed | 86/86 | 1.34e-04 (`iris.rgb`) | 1.34e-04 |
+| Q4_1 | packed | 86/86 | 1.58e-04 (`iris.rgb`) | 1.58e-04 |
+| Q4_K | packed | 86/86 | 1.66e-04 (`iris.rgb`) | 1.66e-04 |
+| Q5_K | packed | 86/86 | 1.57e-04 (`iris.dit.layer.29`) | 7.38e-05 |
+| Q6_K | packed | 86/86 | 1.99e-04 (`iris.dit.layer.14`) | 1.66e-04 |
+| BF16, Auto backend | float | 86/86 | 9.77e-05 (`iris.dit.layer.29`) | 6.46e-05 |
+
+The Auto row is the BF16 model with `--compute auto`: the device path ran on
+the NVIDIA GPU and produced a 25-frame MP4 whose checkpoints match the same
+official reference as the CPU run. The packed storages stay inside the packed
+gate (relative RMSE 0.030, cosine 0.998) and the float storages inside the
+float gate (0.010 / 0.999), with the same order of magnitude as the BF16 and
+Q8_0 rows recorded above.
+
+The F16 storage uses the F32-activation binding, and the reference reads the
+same F16 weights with F32 computation, so the row compares the stored weights
+rather than the storage of the activations.
+
+### A long session keeps the cache bounded (2026-12-08)
+
+The reference script caps its rollout at nine blocks, so the long-session
+question is a runtime question rather than a comparison question. Two CPU runs
+of the same BF16 model on the 64 × 32 canvas, with the same request and the
+same shared noise, differ only in the block count:
+
+| Blocks | Frames | Wall clock | Peak RSS | Trace checkpoints |
+| ---: | ---: | ---: | ---: | ---: |
+| 2 | 25 | 14.09 s | 21 027 248 kB | 178 |
+| 30 | 361 | 89.70 s | 21 031 940 kB | 1 326 |
+
+The peak resident set grows by 4.7 MB over 28 extra blocks, so the rolling
+21-latent attention window bounds the cache: a session does not accumulate
+state per block. The wall clock is linear in the block count at about 2.7 s per
+extra block, with the model load inside the first measurement.
+
+The 30-block run used the runtime noise generator instead of a shared noise
+file, because the shared noise file has to hold one entry per block and the
+reference cannot produce one past nine blocks. The runtime generator was
+verified to match the PyTorch generator bit for bit earlier, so the noise is
+the official one; what is *not* covered is a numerical comparison at 30
+blocks, since no reference run exists for it.
+
 ### The input images have to be sampled the way Pillow samples them
 
 The released pipeline preprocesses the character references and the first frame
@@ -457,18 +510,61 @@ the resampler was replaced. The default fixture is unchanged: its MP4 file
 still hashes to `c33f662fe6aa3a3981e02946ab493984`, because every image in it
 already has the target size and both sides then copy the pixels.
 
+### The default canvas (2026-12-09)
+
+The default request is 1280 × 704, which is 69 times the pixels of the 64 × 32
+fixture and 440 times its latent tokens. The reference script used to hard-code
+the 64 × 32 canvas and to rewrite the request file, so it could not run the
+default canvas at all; it now takes `--width` and `--height` (both default to
+the old canvas, so every recorded run stays reproducible).
+
+The Rust side at the default canvas, BF16 weights, TAEW2.2, `--compute auto`:
+
+| Canvas | Backend | Wall clock | Peak RSS | Frames | Checkpoints |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1280 × 704 | Auto (device path) | 2 h 28 min 49 s | 45 669 960 kB | 25 | 178 |
+| 1280 × 704 | Auto (device path, reference inputs) | 2 h 36 min 40 s | 29 782 132 kB | 25 | 178 |
+
+The second row is the run the comparison uses: the reference rewrites the
+request file and the first frame at the canvas size, so the native run has
+to take the reference's `first.png` and its shared noise file, not the
+64 × 32 fixture's.
+
+Against the official reference at the same canvas, with the reference's own
+inputs and its shared noise:
+
+| Case | Backend | Checks | Max relative RMSE | Max RGB relative RMSE |
+| --- | --- | ---: | ---: | ---: |
+| 1280 × 704 | Auto (device path) | 86/86 | 1.27e-03 | 6.68e-04 |
+
+The default canvas passes the same float gate as the 64 × 32 fixture
+(relative RMSE 0.010, RGB 0.012): the deviation does not grow with the
+canvas. The device path did the projections on the GPU (`Q8_0 matmul: packed
+int8 dot product`); the wall clock is dominated by the host-side attention,
+the VAE decode and the per-projection device check that the strict path adds
+on top.
+
+The first run of this pair was compared against a reference that had
+regenerated the first frame at 1280 × 704 while the native run still used the
+64 × 32 frame scaled up: 11 of 86 checks passed, and the first frame itself
+was off by a relative RMSE of 1.22. That comparison was measuring two
+different inputs, not two implementations.
+
 ## Boundaries
 
 The fixed input validates short rollout numerical parity, request handling,
-and transport on the test host. The 1280 × 704 default and a long-running
-interactive session have separate performance and memory behavior. The Vulkan
+and transport on the test host. The 1280 × 704 default now has its own
+numerical comparison against the official reference at the same canvas (86 of
+86 checks); a long-running interactive session has separate performance and
+memory behavior but no numerical comparison, because the reference script
+stops at nine blocks. The Vulkan
 path uses the shared host-driven projection and offload interfaces. Conditioning
 and cache management remain host-driven, with convolution and attention
 placement following the shared operators' capability checks. The window
 eviction path is covered by the nine-block fixture of the second host, but
-only for the 64 × 32 canvas; the seven untested DiT storages, the default
-canvas and the Auto backend still carry their own performance and memory
-behavior. The input sampling is covered for a reference that has to be
+only for the 64 × 32 canvas; the default canvas and the Auto backend carry
+their own performance and memory behavior, measured above. The input sampling
+is covered for a reference that has to be
 resized, for three of the five character slots and for a first frame whose
 aspect ratio differs from the canvas, all on the 64 × 32 canvas; a reference
 image that is not a square is not covered.

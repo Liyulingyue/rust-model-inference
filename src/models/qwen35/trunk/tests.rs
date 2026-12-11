@@ -999,6 +999,61 @@ fn qwen35_mtp_speculative_decoding_matches_greedy() {
 #[test]
 #[ignore = "requires RMI_QWEN35_MODEL and RMI_DFLASH_SIDECAR"]
 fn qwen35_dspark_speculative_decoding_matches_greedy() {
+    dspark_greedy_parity(ComputePolicy::Cpu, DsparkCase::OneChunk);
+}
+
+#[cfg(feature = "vulkan")]
+#[test]
+#[ignore = "requires RMI_QWEN35_MODEL and RMI_DFLASH_SIDECAR"]
+fn qwen35_dspark_speculative_decoding_matches_greedy_on_the_device() {
+    // The same contract on the device: the sidecar changes how many
+    // forward passes the tokens take, never which tokens come out. The
+    // reference is the device's own greedy output -- the backends sum in a
+    // different order, so their greedy outputs differ in the last bits and
+    // the two runs are not expected to match across backends.
+    crate::ops::enable_gpu();
+    assert!(
+        crate::ops::get_vulkan_context().is_some(),
+        "the DSpark device path needs a Vulkan device"
+    );
+    dspark_greedy_parity(ComputePolicy::Auto, DsparkCase::OneChunk);
+}
+
+#[test]
+#[ignore = "requires RMI_QWEN35_MODEL and RMI_DFLASH_SIDECAR"]
+fn qwen35_dspark_speculative_decoding_matches_greedy_with_a_chunked_prefill() {
+    dspark_greedy_parity(ComputePolicy::Cpu, DsparkCase::ChunkedPrefill);
+}
+
+#[cfg(feature = "vulkan")]
+#[test]
+#[ignore = "requires RMI_QWEN35_MODEL and RMI_DFLASH_SIDECAR"]
+fn qwen35_dspark_speculative_decoding_matches_greedy_on_the_device_with_a_chunked_prefill() {
+    crate::ops::enable_gpu();
+    assert!(
+        crate::ops::get_vulkan_context().is_some(),
+        "the DSpark device path needs a Vulkan device"
+    );
+    dspark_greedy_parity(ComputePolicy::Auto, DsparkCase::ChunkedPrefill);
+}
+
+/// The shape of a DSpark run.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq)]
+enum DsparkCase {
+    /// The prompt fits in one prefill chunk.
+    OneChunk,
+    /// The prompt is longer than the prefill chunk: the prefill runs in
+    /// several chunks, and the per-layer capture is placed per chunk -- the
+    /// sidecar reads each chunk's rows as they come.
+    ChunkedPrefill,
+}
+
+/// The DSpark round against the target's own greedy output.
+///
+/// `policy` picks the backend the target runs on.
+#[cfg(test)]
+fn dspark_greedy_parity(policy: ComputePolicy, case: DsparkCase) {
     // Speculative decoding has to produce exactly the tokens the target
     // would have produced on its own -- that is the whole point of the
     // verify/accept loop. The number that says whether the DSpark sidecar
@@ -1029,10 +1084,14 @@ fn qwen35_dspark_speculative_decoding_matches_greedy() {
         source.metadata(key).cloned()
     })
     .unwrap();
-    let tokens = tokenizer.encode(
-        "The capital of France is",
-        crate::core::tokenizer::EncodeOptions::default(),
-    );
+    let (prompt, chunked_batch) = match case {
+        DsparkCase::OneChunk => ("The capital of France is", None),
+        DsparkCase::ChunkedPrefill => (
+            "The capital of France is a city that many travellers like to visit",
+            Some(drafts_per_step + 1),
+        ),
+    };
+    let tokens = tokenizer.encode(prompt, crate::core::tokenizer::EncodeOptions::default());
     assert!(
         !tokens.is_empty(),
         "the prompt must tokenize to at least one token"
@@ -1048,14 +1107,29 @@ fn qwen35_dspark_speculative_decoding_matches_greedy() {
     let positions: Vec<[usize; 4]> = (0..tokens.len()).map(|index| [index; 4]).collect();
     // The scratchpad is sized for the larger of the prompt chunk and the
     // verification batch (the anchor plus the draft).
-    let batch = tokens.len().max(drafts_per_step + 1);
+    let batch = chunked_batch.unwrap_or_else(|| tokens.len().max(drafts_per_step + 1));
+    if let Some(chunked) = chunked_batch {
+        assert!(
+            tokens.len() > chunked,
+            "the chunked-prefill case needs a prompt longer than its chunk"
+        );
+    }
 
     // The reference: the target on its own.
     let mut greedy: Vec<u32> = Vec::with_capacity(steps);
     {
         let mut session =
-            Qwen35Session::new_with_prefill_batch_size(&mut model, n_ctx, batch, pool.clone())
+            Qwen35Session::new_with_compute(&mut model, n_ctx, batch, pool.clone(), policy)
                 .unwrap();
+        // The backend the session actually picked has to be the one the
+        // caller asked for: a device that silently fell back to the CPU
+        // would make the device case pass without testing the device.
+        #[cfg(feature = "vulkan")]
+        assert_eq!(
+            session.gpu_enabled_for_test(),
+            policy != ComputePolicy::Cpu,
+            "the DSpark reference did not run on the expected backend"
+        );
         let mut logits = session.step_with_tokens(&tokens, &positions).unwrap();
         let mut position = tokens.len();
         for _ in 0..steps {
@@ -1074,9 +1148,26 @@ fn qwen35_dspark_speculative_decoding_matches_greedy() {
     let mut drafted = 0usize;
     let mut rounds = 0usize;
     {
-        let mut session =
-            Qwen35Session::new_with_prefill_batch_size(&mut model, n_ctx, batch, pool.clone())
-                .unwrap();
+        // The verification projects the logits of every row of its batch, so
+        // the device arena has to hold them: the anchor plus the drafts. The
+        // rollback of a rejected draft replays the recurrent state from the
+        // layers' projections, so the arena has to hold those too.
+        let mut session = Qwen35Session::new_with_compute_and_row_logits(
+            &mut model,
+            n_ctx,
+            batch,
+            pool.clone(),
+            policy,
+            drafts_per_step + 1,
+            true,
+        )
+        .unwrap();
+        #[cfg(feature = "vulkan")]
+        assert_eq!(
+            session.gpu_enabled_for_test(),
+            policy != ComputePolicy::Cpu,
+            "the DSpark round did not run on the expected backend"
+        );
         let dflash_weights =
             crate::models::dflash::trunk::weights::load_weights(sidecar_source.as_ref()).unwrap();
         let token_embd = crate::models::dflash::trunk::weights::load_weight(

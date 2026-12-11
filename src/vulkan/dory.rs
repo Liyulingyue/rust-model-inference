@@ -1024,6 +1024,12 @@ impl DoryVulkanSession {
             if trace {
                 let width = self.layout.x.size / self.layout.rows / 4;
                 let mut values = vec![0.0; rows * width];
+                // A mapped arena is read by the host directly, and that read
+                // only sees the values of the last submission: submitting the
+                // recorded dispatches first makes the trace show this step.
+                if self.ops.arena_needs_staging() {
+                    commands.submit_and_reopen()?;
+                }
                 commands.read_f32_region(
                     &self.ops,
                     DoryLayout::row(self.layout.x, 0, values.len()),
