@@ -258,6 +258,9 @@ losing to its own access pattern, not to the memory system."* **Q4_0 没有孪�
 几十条 ALU 指令，而 dp4a 在消费卡上只有 FP32 的 1/4 速率。让 8 个 lane 合作 unpack 一个
 block（warp shuffle 后再分发）能把 ALU 摊薄，理论上能往 dp4a 峰值走。
 
+**这条已登记为 TODO**（`docs/develop/TODO.md` 的「Q4_0 tiled matmul 的 unpack
+摊薄」）。
+
 **前置条件**：本机没有 shader 工具链（`glslangValidator` / `spirv-dis` / `spirv-val` /
 `spirv-opt` 全缺），而 CI 会逐字节比对重编的 SPIR-V（`scripts/vulkan-shaders.sh
 check`，CI 用 Ubuntu 24.04 的 glslang 15.1.0）。本机 WSL 只有 22.04（glslang 11.8.0），

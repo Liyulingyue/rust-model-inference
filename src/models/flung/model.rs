@@ -323,20 +323,12 @@ impl<'a> FlungModel<'a> {
                 Some(context) => super::device::build(context, &config, &weights)?,
                 None => None,
             };
-            let attention = match (context, &device) {
-                (Some(context), None) => match AttentionRuntime::new(
-                    context,
-                    (BLOCK_SIZE * config.d_model, MAX_CONTEXT * config.d_model),
-                ) {
-                    Ok(runtime) => Some(runtime),
-                    Err(error) if policy == ComputePolicy::Auto => {
-                        eprintln!("[flung] Vulkan attention unavailable: {error}");
-                        None
-                    }
-                    Err(error) => return Err(format!("FLUNG Vulkan attention: {error}")),
-                },
-                _ => None,
-            };
+            // The device graph runs its own attention, so the runtime is built
+            // on demand: a prompt that does not fit the graph's KV cache
+            // falls back to the per-operator path, which needs it. Building
+            // it here would cost hundreds of megabytes of VRAM for a model
+            // that never uses it.
+            let attention = None;
             // The expected state is a dense matmul over the whole vocabulary.
             // The device does it with a resident BF16 table, the host with a
             // sparse per-token accumulation. The two agree bit for bit (the
@@ -1097,6 +1089,26 @@ impl<'a> FlungModel<'a> {
                 .attention
                 .lock()
                 .map_err(|_| "FLUNG attention runtime is poisoned")?;
+            // The device graph runs its own attention, so the runtime is only
+            // built when the per-operator path needs it -- a prompt that does
+            // not fit the graph's KV cache falls back to that path. The
+            // runtime holds the whole context, so building it eagerly would
+            // cost hundreds of megabytes of VRAM for a model that never uses
+            // it.
+            if slot.is_none() {
+                if let Some(context) = self
+                    .policy
+                    .context()
+                    .map_err(|error| format!("FLUNG Vulkan context: {error}"))?
+                {
+                    let runtime = AttentionRuntime::new(
+                        context,
+                        (BLOCK_SIZE * d, MAX_CONTEXT * d),
+                    )
+                    .map_err(|error| format!("FLUNG Vulkan attention: {error}"))?;
+                    *slot = Some(runtime);
+                }
+            }
             match slot.as_mut() {
                 Some(runtime) => {
                     let mut device = vec![0.0f32; q.len()];

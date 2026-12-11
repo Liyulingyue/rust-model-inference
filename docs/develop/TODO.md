@@ -398,6 +398,27 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       0.69 ms（核显 1.56 ms），交叉点提前到 ~7 token；端到端仍是持平（短句 1.049×、
       长句 0.991×），因为 vocoder 的串行 FARGAN 循环才是大头。
 
+- [ ] **Q4_0 tiled matmul 的 unpack 摊薄 —— 它是 Q4_0 设备路径的算力上限** —
+      2026-12-10 实测（RTX 3060 Ti 8 GB，FLUNG-8B 的持久设备图，128 行一步）：
+      Q4_0 tiled matmul 只跑到 **1740～2156 GMAC/s**，是 3060 Ti 的 dp4a 峰值
+      （约 14.5 TMAC/s）的 **12～15%**。归因显示一步 792 ms 里 **94.4% 在 5 个
+      Q4_0 投影上**（QKV 23.7% + MLP gate/up 35.8% + MLP down 18.7% + output 6.5%
+      + head 9.5%），其余算子加起来只有 3.7% ⇒ **没有 dispatch 碎的问题可合并**。
+      **不是访存受限**：权重从 21.7 MB 缩到 3.1 MB（进 cache）、workgroup 数不变时，
+      速率只差 2.5%（`vulkan::flung::tests::device_matmul_layout`）⇒ **Q4_0 的转置
+      权重布局帮不上忙**（Q8_0 有，Q4_0 没有，但那是访存优化）。
+      **瓶颈在 unpack**：每个 block 每 lane 要 8 次 dp4a 之外还有几十条 nibble 提取
+      指令，而 dp4a 在消费卡上只有 FP32 的 1/4 速率。**做法**：让 8 个 lane 合作
+      unpack 一个 block（warp shuffle 后分发），把 ALU 摊薄，理论上能往 dp4a 峰值走。
+      **前置条件**：本机没有 shader 工具链，CI 又逐字节比对重编的 SPIR-V（Ubuntu 24.04
+      的 glslang 15.1.0）⇒ **要在那台 Ubuntu 机器上做**，先跑一遍
+      `scripts/vulkan-shaders.sh check` 确认工具链对齐（98 个 shader 全部逐字节重建
+      成功）再动 shader。
+      证据与测量方法记在
+      [`tools/oracle/pivo/validation.md`](../../tools/oracle/pivo/validation.md) 与
+      [`docs/develop/FLUNG_GPU_GRAPH.md`](../develop/FLUNG_GPU_GRAPH.md) 的
+      「设备步的时间都在哪」一节。
+
 - [ ] **Vulkan 的每次 dispatch 后面都跟一次全屏障，实测每次约 9～23 µs** —
       `src/vulkan/ops.rs` 的 `record_linear_dispatch` 在每个 dispatch 之后无条件插
       一次 `compute_barrier`（`SHADER_WRITE → SHADER_READ|SHADER_WRITE`，compute→compute
