@@ -56,6 +56,31 @@ fn dispatch_mode(options: &app::CliOptions) -> DispatchMode {
     }
 }
 
+/// Architectures whose **text** path serves a bare `--mmproj`.
+///
+/// A projector with no image has no vision tower to run: the Qwen3-VL
+/// multimodal path requires media, and without media the request belongs to
+/// the text path. `qwen3vl` has been routed that way since TODO-056;
+/// `qwen2vl` joins it after its text path was verified on real weights
+/// (TODO-048).
+///
+/// `qwen3vlmoe` is deliberately absent: its MoE text path has never been
+/// verified, and routing it there would turn a clear error into a silent
+/// wrong answer (TODO-048).
+///
+/// `has_prompt` keeps the interactive entry out of it. Without a prompt the
+/// REPL has no image to expand, so the projector still has to be reported
+/// (TODO-056) rather than dropped. `qwen3vl` is the exception: its own
+/// decoder validator already rejects the interactive entry with a message
+/// that names the architecture.
+fn mmproj_without_media_uses_text_path(arch: &str, has_prompt: bool) -> bool {
+    match arch {
+        "qwen3vl" => true,
+        "qwen2vl" => has_prompt,
+        _ => false,
+    }
+}
+
 /// `--mmproj` without a prompt or media is the interactive entry, but the
 /// REPL only reads text lines: it has no way to attach an image per turn.
 /// Before this check the generic multimodal branch caught the bare
@@ -71,7 +96,11 @@ fn validate_interactive_mmproj(
 ) -> Result<(), String> {
     // qwen3vl already rejects interactive mode in its own decoder validator,
     // with a message that names the architecture rather than the projector.
-    if !has_mmproj || !prompt.is_empty() || has_media || arch == "qwen3vl" {
+    if !has_mmproj
+        || !prompt.is_empty()
+        || has_media
+        || mmproj_without_media_uses_text_path(arch, false)
+    {
         return Ok(());
     }
     Err(
@@ -1302,7 +1331,8 @@ fn main() {
             // multimodal path requires media, and without media this branch
             // falls through to the hybrid trunk, which does not know
             // qwen3vl. Route those models to the text path instead.
-            || (explicit_mmproj.is_some() && arch != "qwen3vl"))
+            || (explicit_mmproj.is_some()
+                && !mmproj_without_media_uses_text_path(&arch, !prompt.is_empty())))
     {
         app::run_or_exit(validate_interactive_mmproj(
             &arch,
@@ -1891,5 +1921,25 @@ mod tests {
         // qwen3vl has its own interactive-mode rejection, so keep that path's
         // existing error rather than shadowing it with this one.
         assert!(validate_interactive_mmproj("qwen3vl", "", false, true).is_ok());
+    }
+
+    #[test]
+    fn a_bare_mmproj_routes_the_verified_archs_to_the_text_path() {
+        // TODO-048: qwen2vl's text path was verified on real weights
+        // (Qwen2.5-VL-3B-Instruct-Q8_0), so a projector with no media must
+        // not send it into the multimodal branch, which does not know it.
+        assert!(mmproj_without_media_uses_text_path("qwen2vl", true));
+        assert!(mmproj_without_media_uses_text_path("qwen3vl", true));
+        // qwen3vlmoe's MoE text path was never verified: keep the clear
+        // error instead of a silent wrong answer.
+        assert!(!mmproj_without_media_uses_text_path("qwen3vlmoe", true));
+        assert!(!mmproj_without_media_uses_text_path("qwen35", true));
+        // The interactive entry still reports the projector (TODO-056);
+        // only qwen3vl keeps its own rejection for that case.
+        assert!(!mmproj_without_media_uses_text_path("qwen2vl", false));
+        assert!(mmproj_without_media_uses_text_path("qwen3vl", false));
+        let error = validate_interactive_mmproj("qwen2vl", "", false, true).unwrap_err();
+        assert!(error.contains("--mmproj"), "{error}");
+        assert!(error.contains("interactive"), "{error}");
     }
 }

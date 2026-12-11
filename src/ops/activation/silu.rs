@@ -178,6 +178,14 @@ pub fn silu_ggml_inplace(values: &mut [f32]) {
 /// the tail elements only. That difference predates this note and is
 /// left alone deliberately: changing it would move the numbers the
 /// Nemotron SSM branch is currently validated on.
+///
+/// The tail is the last `n % 4` elements here (NEON's group size; SSE2
+/// is also 4, AVX2 is 8, AVX512 is 16). A vector whose length is a
+/// multiple of the group size therefore has **no** tail, and the two
+/// sides agree everywhere -- which is why the aarch64 Nemotron
+/// comparison came out bit-for-bit: those checkpoints happened to be
+/// multiples of 4. That is a coincidence of the shapes, not a guarantee.
+/// See the "口径" section in `docs/develop/GGML_PARITY_BOUNDARY.md`.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 unsafe fn silu_ggml_inplace_neon(values: &mut [f32]) {

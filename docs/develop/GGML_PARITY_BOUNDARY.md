@@ -327,23 +327,49 @@ ops/ 层的 `silu_ggml`（`src/ops/activation/silu.rs`）是 ggml 的**多项式
   ([`tools/oracle/nemotron3_nano/build_oracle.sh`](../../tools/oracle/nemotron3_nano/build_oracle.sh))
   只关 `GGML_SSE42`（那是 SSE4.2），**SSE2 是 x86-64 基线，关不掉** ⇒ 那个构建在 x86 上
   走的是上游的 **SSE2** 路径，而仓库走融合多项式 ⇒ **x86 上这两侧本就不逐位**。
-  这不是 bug（x86 上没人声明过逐位），但**它意味着 x86 上跑 nemotron 的对拍会红**，
-  而那份脚本的注释写着"On x86 the build is scalar-only ... so the reference matches
-  this repository's scalar path bit for bit" —— **这句话对 x86 是错的**（SSE2 没被
-  关掉）。
+  这不是 bug（x86 上没人声明过逐位），但**它意味着 x86 上跑 nemotron 的对拍会红**。
+  那份脚本的注释原先写着"On x86 the build is scalar-only ... so the reference matches
+  this repository's scalar path bit for bit" —— **那句话对 x86 是错的**（SSE2 没被
+  关掉），2026-12-12 已改（见下）。
 
-**因此这条待办不是"写代码"，是"把口径写清楚"**：
+**因此这条不是"写代码"，是"把口径写清楚"**（2026-12-12 已做完）：
 
-1. 修正 `build_oracle.sh` 那句注释，或者给它加 `-U__SSE2__`（像
-   [`tools/oracle/shared/build_llama_oracle.sh`](../../tools/oracle/shared/build_llama_oracle.sh)
-   那样），让 x86 构建真的是标量；
-2. 在 `SUPPORTED_MODELS.md` 里把 nemotron 的逐位口径限定为 **aarch64**，别让它读起来
-   像跨架构成立；
-3. **尾巴那 1–3 个元素**（上游用 libm、仓库用多项式）是 aarch64 上也存在的差异 ——
-   当初 nemotron 逐位过了，说明那些长度恰好都能被 4 整除，没有尾巴。**这是巧合，
-   不是保证**；换个维度就会露出。
+1. **`build_oracle.sh` 那句注释已改对**（`tools/oracle/nemotron3_nano/build_oracle.sh`）。
+   脚本本身**没动** —— 加 `-U__SSE2__` 也救不回来：那样整个向量都落到 libm 的
+   `expf`，与仓库的多项式差 **26%** 的值（见下面的「尾巴」一节）。x86 上**不存在**
+   一份能逐位对上仓库多项式的上游构建，所以 x86 侧的对拍**预期为红**，脚本的用途
+   是"能把对拍跑起来"，不是"逐位"。
+2. **`SUPPORTED_MODELS.md` 里 nemotron 的逐位口径已限定为 aarch64**（30B 那条的
+   `Verified` 单元格与「数值」段落都写了"是 aarch64"，并指向本节）。4B 那条不受影响：
+   它对的是**仓库的标量路径**（libm 的 `expf`）与上游的标量构建，不是多项式版。
+3. **尾巴的规则与量级已记下来**（下一节）。
 
-**这条待办属于 ops/ 层**（`silu_ggml_inplace` 已经在那里），**不属于任何模型目录**。
+### 尾巴：上游用 libm，仓库用多项式，长度不是组长的倍数就会露
+
+上游的 `ggml_vec_silu_f32`（`ggml/src/ggml-cpu/vec.cpp:380-415`）按组处理，最后
+剩下 `n mod group` 个元素**落到标量尾巴**：
+
+```cpp
+    for (; i < n; ++i) {
+        y[i] = ggml_silu_f32(x[i]);   // x/(1.0f + expf(-x))，libm 的 expf
+    }
+```
+
+`group` 随构建而变：AVX512 是 16，AVX2+FMA 是 8，**ARM NEON 与 x86 SSE2 都是 4**。
+仓库的 NEON 路径（`src/ops/activation/silu.rs`）把尾巴也用多项式算，所以：
+
+> **上游的尾巴 = libm，仓库的尾巴 = 多项式 ⇒ 长度不是组长倍数时，最后那几个元素
+> 与上游不同。**
+
+当初 nemotron 在 aarch64 上逐位过了，是因为那些检查点的长度**恰好都能被 4 整除**，
+没有尾巴 —— **这是巧合，不是保证**，换个维度就会露出。
+
+量级（2026-12-12 本机实测，x86-64 / Rust，N(0,3) 取 200 万样本，比较仓库的
+`silu_ggml` 与 libm 的 `x/(1+expf(-x))`）：**26.12% 的值不同，最大相对差 3.22e-7**。
+也就是说尾巴里大约四分之一的元素会差 1 ULP 上下 —— 对 Q8_K 激活量化来说
+1 ULP 足以翻一个量化档（这正是 SSM 分支要多项式而不是默认 silu 的原因）。
+
+**这条口径属于 ops/ 层**（`silu_ggml_inplace` 已经在那里），**不属于任何模型目录**。
 放在模型目录里会有两个后果：ops 那份改了它不跟着改；第二个模型再需要同样的对齐时
 又得抄一份。它**不是** falcon 那份本地副本能顶的 —— falcon 那份从来没有调用点，
 而且它抄的是多项式版，对的是 NEON/AVX2+FMA，对不上 falcon 自己的标量 oracle
