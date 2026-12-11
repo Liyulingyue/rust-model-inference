@@ -4,6 +4,12 @@
 an 8-layer encoder-decoder Transformer. It transcribes 16 kHz mono PCM16 WAV
 in one of 14 languages, with `verbatim` or `clean` punctuation/casing.
 
+`CohereLabs/cohere-transcribe-2.0-nano` is the same model with a 24-layer
+768-wide encoder and a 4-layer decoder. Both checkpoints are converted with
+the same converter, which records the release in the GGUF as
+`cohere_asr_v2.profile`; the runtime reads that key and validates the
+shapes against it, so the two profiles share every entry point.
+
 Convert the checkpoint first (see
 [`tools/converter/cohere_transcribe/README.md`](../../tools/converter/cohere_transcribe/README.md)).
 The GGUF is self-contained: it carries the mel front end, encoder, decoder,

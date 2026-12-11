@@ -3,15 +3,20 @@
 ## Contract
 
 `cohere_asr_v2` is a FastConformer encoder plus an encoder-decoder
-Transformer:
+Transformer. The GGUF records the released checkpoint it came from as
+`cohere_asr_v2.profile` (`2.0` or `2.0-nano`), and the runtime validates
+the shapes against that profile instead of against a hard-coded release.
 
 - Encoder: 48 layers, 1280 wide, 8 heads × 160, FFN 3840, conv kernel 9,
   RMSNorm eps `2.44140625e-10`, NEOX RoPE theta 10000, FF residual scale
   0.5. Subsampling is three stride-2 convolutions around two pointwise
   projections: 128 mel bins × 8 → 16 × 256 → 4096 → 1280.
+  The nano profile is 24 layers, 768 wide, 8 heads × 96, FFN 2304.
 - Decoder: 8 layers, 1024 wide, 8 query / 4 KV heads × 128, FFN 3072,
   causal self-attention with per-head QK RMSNorm and RoPE, cross-attention
   with QK RMSNorm and no RoPE, SwiGLU, tied 16384-token output head.
+  The nano profile is 4 layers with the same width and a 768-wide encoder
+  bridge.
 - Audio: 16 kHz mono, 128 mel bins, 512-point FFT, 400-sample window,
   160-sample hop, pre-emphasis 0.97, dither 1e-5, 35 s chunks with a 5 s
   overlap search. The converter stores the official F32 symmetric Hann

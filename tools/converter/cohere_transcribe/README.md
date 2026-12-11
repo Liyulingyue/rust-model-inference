@@ -1,6 +1,7 @@
 # Cohere Transcribe 2 converter
 
-Converts `CohereLabs/cohere-transcribe-2.0` into the self-contained
+Converts `CohereLabs/cohere-transcribe-2.0` and
+`CohereLabs/cohere-transcribe-2.0-nano` into the self-contained
 `cohere_asr_v2` GGUF read by `rust-model-inference`.
 
 ## Pinned source
@@ -8,10 +9,14 @@ Converts `CohereLabs/cohere-transcribe-2.0` into the self-contained
 - Model: `CohereLabs/cohere-transcribe-2.0`
 - `model.safetensors`: 4,294,823,566 bytes, SHA256
   `fa297096a0ca09110b7d21c89a8987ed5e8bfbd377809221dd45f0da11319e30`
+- Model: `CohereLabs/cohere-transcribe-2.0-nano`
+- `model.safetensors`: 912,147,414 bytes, SHA256
+  `4b59b6cec716eb988ac7e2e519293d42c5ddd6c615f58914849508f6d2bedc14`
 - The converter hashes `model.safetensors`, `config.json`,
   `processor_config.json`, `generation_config.json` and `tokenizer.json`
   before reading them, then rejects a different inventory, dtype, shape or
-  tokenizer contract.
+  tokenizer contract. The profile is detected from the `config.json` hash
+  and recorded as `cohere_asr_v2.profile` (`2.0` or `2.0-nano`).
 
 ## Usage
 
@@ -19,6 +24,11 @@ Converts `CohereLabs/cohere-transcribe-2.0` into the self-contained
 ./.venv/bin/python -m tools.converter.cohere_transcribe.convert \
     /path/to/cohere-transcribe-2.0 \
     /path/to/cohere-transcribe-2.0-bf16.gguf \
+    --verify
+
+./.venv/bin/python -m tools.converter.cohere_transcribe.convert \
+    /path/to/cohere-transcribe-2.0-nano \
+    /path/to/cohere-transcribe-2.0-nano-bf16.gguf \
     --verify
 
 ./.venv/bin/python -m tools.converter.cohere_transcribe.convert \
@@ -33,11 +43,26 @@ GGUF and then run `tools/converter/utils/quantize_gguf.py`; the tied
 embedding/output tensor `dec.emb.weight` stays BF16 so the embedding row
 lookup remains exact.
 
+## Profiles
+
+The two released checkpoints share the tokenizer, the mel front end and the
+prompt contract, and differ in the encoder and decoder widths:
+
+| Profile | Encoder | Decoder | Tensors |
+|---|---|---|---|
+| `2.0` | 48 layers, 1280 wide, FFN 3840 | 8 layers, 1024 wide, 1280 encoder bridge | 1746 |
+| `2.0-nano` | 24 layers, 768 wide, FFN 2304 | 4 layers, 1024 wide, 768 encoder bridge | 882 |
+
+The runtime reads the profile from the GGUF and validates the shapes
+against it, so a GGUF written before the profile key existed has to be
+converted again.
+
 ## What the GGUF carries
 
 - 48-layer FastConformer encoder (1280 wide, 8 heads, FFN 3840, conv
   kernel 9), 8-layer encoder-decoder decoder (1024 wide, 8 Q / 4 KV heads,
-  head dim 128, FFN 3072), tied 16384-token BPE.
+  head dim 128, FFN 3072), tied 16384-token BPE (24-layer / 768-wide
+  encoder and 4-layer decoder for the nano profile).
 - The 128-bin log-mel filterbank and 400-sample window as F32 tensors. The
   official feature extractor ignores the checkpoint's BF16
   `preprocessor.featurizer.*` copies and rebuilds both tables in F32; the
@@ -66,9 +91,10 @@ requires.
 ## Verification
 
 `--verify` re-reads the finished GGUF and checks the architecture, file
-type, source hash, timestamp-head marker, embedded tokenizer, and the exact
-1746-tensor inventory including each tensor's GGML type and shape. The
-initial write streams tensor payloads instead of retaining the whole output
+type, profile, source hash, timestamp-head marker, embedded tokenizer, and
+the exact tensor inventory (1746 tensors for the `2.0` profile, 882 for
+`2.0-nano`) including each tensor's GGML type and shape.
+The initial write streams tensor payloads instead of retaining the whole output
 in memory, so F32 export does not need an 8.5 GB heap. All six export
 formats pass `--verify`. Numerical and entry-point validation lives in
 [`tools/oracle/cohere_transcribe/validation.md`](../../oracle/cohere_transcribe/validation.md).

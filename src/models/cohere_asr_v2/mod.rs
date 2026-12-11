@@ -6,6 +6,12 @@
 //! energy-based chunker, greedy decoding and chunk-text joining. The
 //! tensor math lives in [`encoder`], [`decoder`], [`mel`] and [`linear`].
 //!
+//! The GGUF records which release it was converted from as
+//! `cohere_asr_v2.profile` (`2.0` or `2.0-nano`), and the shapes are
+//! validated against that profile: the full release has a 48-layer
+//! 1280-wide encoder and an 8-layer decoder, the nano release a 24-layer
+//! 768-wide encoder and a 4-layer decoder.
+//!
 //! Timestamp/alignment heads are intentionally not loaded: their separate
 //! 14965-class vocabulary and word-boundary refinement are outside the
 //! transcription path. The converter records that as
@@ -24,11 +30,7 @@ use std::sync::Arc;
 
 pub const ARCH: &str = "cohere_asr_v2";
 
-const ENCODER_D_MODEL: usize = 1280;
-const ENCODER_LAYERS: usize = 48;
 const ENCODER_HEADS: usize = 8;
-const ENCODER_HEAD_DIM: usize = 160;
-const ENCODER_FFN: usize = 3840;
 const ENCODER_CONV_KERNEL: usize = 9;
 const RMS_NORM_EPS: f32 = 2.441_406_25e-10;
 const ROPE_THETA: f32 = 10_000.0;
@@ -36,7 +38,6 @@ const FF_RESIDUAL_SCALE: f32 = 0.5;
 const SUBSAMPLING_CHANNELS: usize = 256;
 
 const DECODER_D_MODEL: usize = 1024;
-const DECODER_LAYERS: usize = 8;
 const DECODER_HEADS: usize = 8;
 const DECODER_KV_HEADS: usize = 4;
 const DECODER_HEAD_DIM: usize = 128;
@@ -95,6 +96,38 @@ pub(crate) struct EncoderConfig {
     pub(crate) rope_theta: f32,
     pub(crate) ff_residual_scale: f32,
 }
+
+/// The released Cohere Transcribe 2 checkpoints. The GGUF records the
+/// profile as `cohere_asr_v2.profile`; it pins the shapes that differ
+/// between the full release and the nano one, everything else is shared.
+#[derive(Debug, Clone, Copy)]
+struct Profile {
+    id: &'static str,
+    encoder_d_model: usize,
+    encoder_layers: usize,
+    encoder_ffn: usize,
+    decoder_layers: usize,
+    decoder_encoder_hidden_size: usize,
+}
+
+const PROFILES: &[Profile] = &[
+    Profile {
+        id: "2.0",
+        encoder_d_model: 1280,
+        encoder_layers: 48,
+        encoder_ffn: 3840,
+        decoder_layers: 8,
+        decoder_encoder_hidden_size: 1280,
+    },
+    Profile {
+        id: "2.0-nano",
+        encoder_d_model: 768,
+        encoder_layers: 24,
+        encoder_ffn: 2304,
+        decoder_layers: 4,
+        decoder_encoder_hidden_size: 768,
+    },
+];
 
 #[derive(Debug, Clone)]
 pub(crate) struct DecoderConfig {
@@ -255,6 +288,15 @@ fn expect_f64(source: &dyn TensorSource, key: &str, expected: f64) -> Result<f64
     Ok(value)
 }
 
+fn read_profile(source: &dyn TensorSource) -> Result<Profile, String> {
+    let id = meta_string(source, "cohere_asr_v2.profile")?;
+    PROFILES
+        .iter()
+        .copied()
+        .find(|profile| profile.id == id)
+        .ok_or_else(|| format!("unsupported Cohere ASR v2 profile: {id}"))
+}
+
 fn read_contract(
     source: &dyn TensorSource,
 ) -> Result<(EncoderConfig, DecoderConfig, AudioConfig), String> {
@@ -267,12 +309,25 @@ fn read_contract(
                 .unwrap_or("<missing>")
         ));
     }
+    let profile = read_profile(source)?;
     let enc = EncoderConfig {
-        n_layers: expect_usize(source, "cohere_asr_v2.encoder.n_layers", ENCODER_LAYERS)?,
-        d_model: expect_usize(source, "cohere_asr_v2.encoder.d_model", ENCODER_D_MODEL)?,
+        n_layers: expect_usize(
+            source,
+            "cohere_asr_v2.encoder.n_layers",
+            profile.encoder_layers,
+        )?,
+        d_model: expect_usize(
+            source,
+            "cohere_asr_v2.encoder.d_model",
+            profile.encoder_d_model,
+        )?,
         n_heads: expect_usize(source, "cohere_asr_v2.encoder.n_heads", ENCODER_HEADS)?,
-        head_dim: expect_usize(source, "cohere_asr_v2.encoder.head_dim", ENCODER_HEAD_DIM)?,
-        ffn_dim: expect_usize(source, "cohere_asr_v2.encoder.ffn_dim", ENCODER_FFN)?,
+        head_dim: expect_usize(
+            source,
+            "cohere_asr_v2.encoder.head_dim",
+            profile.encoder_d_model / ENCODER_HEADS,
+        )?,
+        ffn_dim: expect_usize(source, "cohere_asr_v2.encoder.ffn_dim", profile.encoder_ffn)?,
         conv_kernel: expect_usize(
             source,
             "cohere_asr_v2.encoder.conv_kernel",
@@ -304,7 +359,11 @@ fn read_contract(
         SUBSAMPLING_CHANNELS,
     )?;
     let dec = DecoderConfig {
-        n_layers: expect_usize(source, "cohere_asr_v2.decoder.n_layers", DECODER_LAYERS)?,
+        n_layers: expect_usize(
+            source,
+            "cohere_asr_v2.decoder.n_layers",
+            profile.decoder_layers,
+        )?,
         d_model: expect_usize(source, "cohere_asr_v2.decoder.d_model", DECODER_D_MODEL)?,
         n_heads: expect_usize(source, "cohere_asr_v2.decoder.n_heads", DECODER_HEADS)?,
         n_kv_heads: expect_usize(source, "cohere_asr_v2.decoder.n_kv_heads", DECODER_KV_HEADS)?,
@@ -312,7 +371,11 @@ fn read_contract(
         ffn_dim: expect_usize(source, "cohere_asr_v2.decoder.ffn_dim", DECODER_FFN)?,
         max_ctx: expect_usize(source, "cohere_asr_v2.decoder.max_ctx", DECODER_MAX_CTX)?,
         vocab_size: expect_usize(source, "cohere_asr_v2.vocab_size", VOCAB_SIZE)?,
-        encoder_hidden_size: ENCODER_D_MODEL,
+        encoder_hidden_size: expect_usize(
+            source,
+            "cohere_asr_v2.decoder.encoder_hidden_size",
+            profile.decoder_encoder_hidden_size,
+        )?,
         rms_norm_eps: expect_f64(
             source,
             "cohere_asr_v2.decoder.rms_norm_eps",
@@ -849,6 +912,7 @@ fn find_split_point_energy(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::tensor::{MetaValue, MetaValueType};
 
     fn chunk_text(text: &str) -> ChunkTranscription {
         ChunkTranscription {
@@ -859,6 +923,257 @@ mod tests {
             mel_frames: 0,
             encoder_frames: 0,
         }
+    }
+
+    /// A GGUF source that only carries metadata, for the contract checks.
+    struct MetaSource {
+        values: std::collections::HashMap<String, MetaValue>,
+    }
+
+    impl MetaSource {
+        fn new(profile: &Profile) -> Self {
+            let mut values = std::collections::HashMap::new();
+            let mut put = |key: &str, value: MetaValue| {
+                values.insert(key.to_string(), value);
+            };
+            put("general.architecture", MetaValue::String(ARCH.to_string()));
+            put(
+                "cohere_asr_v2.profile",
+                MetaValue::String(profile.id.to_string()),
+            );
+            put(
+                "cohere_asr_v2.encoder.n_layers",
+                MetaValue::Uint64(profile.encoder_layers as u64),
+            );
+            put(
+                "cohere_asr_v2.encoder.d_model",
+                MetaValue::Uint64(profile.encoder_d_model as u64),
+            );
+            put(
+                "cohere_asr_v2.encoder.n_heads",
+                MetaValue::Uint64(ENCODER_HEADS as u64),
+            );
+            put(
+                "cohere_asr_v2.encoder.head_dim",
+                MetaValue::Uint64((profile.encoder_d_model / ENCODER_HEADS) as u64),
+            );
+            put(
+                "cohere_asr_v2.encoder.ffn_dim",
+                MetaValue::Uint64(profile.encoder_ffn as u64),
+            );
+            put(
+                "cohere_asr_v2.encoder.conv_kernel",
+                MetaValue::Uint64(ENCODER_CONV_KERNEL as u64),
+            );
+            put(
+                "cohere_asr_v2.encoder.rms_norm_eps",
+                MetaValue::Float64(f64::from(RMS_NORM_EPS)),
+            );
+            put(
+                "cohere_asr_v2.encoder.rope_theta",
+                MetaValue::Float64(f64::from(ROPE_THETA)),
+            );
+            put(
+                "cohere_asr_v2.encoder.ff_residual_scale",
+                MetaValue::Float64(f64::from(FF_RESIDUAL_SCALE)),
+            );
+            put("cohere_asr_v2.encoder.qk_norm", MetaValue::Bool(true));
+            put(
+                "cohere_asr_v2.encoder.subsampling_factor",
+                MetaValue::Uint64(8),
+            );
+            put(
+                "cohere_asr_v2.encoder.subsampling_channels",
+                MetaValue::Uint64(SUBSAMPLING_CHANNELS as u64),
+            );
+            put(
+                "cohere_asr_v2.decoder.n_layers",
+                MetaValue::Uint64(profile.decoder_layers as u64),
+            );
+            put(
+                "cohere_asr_v2.decoder.d_model",
+                MetaValue::Uint64(DECODER_D_MODEL as u64),
+            );
+            put(
+                "cohere_asr_v2.decoder.n_heads",
+                MetaValue::Uint64(DECODER_HEADS as u64),
+            );
+            put(
+                "cohere_asr_v2.decoder.n_kv_heads",
+                MetaValue::Uint64(DECODER_KV_HEADS as u64),
+            );
+            put(
+                "cohere_asr_v2.decoder.head_dim",
+                MetaValue::Uint64(DECODER_HEAD_DIM as u64),
+            );
+            put(
+                "cohere_asr_v2.decoder.ffn_dim",
+                MetaValue::Uint64(DECODER_FFN as u64),
+            );
+            put(
+                "cohere_asr_v2.decoder.max_ctx",
+                MetaValue::Uint64(DECODER_MAX_CTX as u64),
+            );
+            put(
+                "cohere_asr_v2.vocab_size",
+                MetaValue::Uint64(VOCAB_SIZE as u64),
+            );
+            put(
+                "cohere_asr_v2.decoder.encoder_hidden_size",
+                MetaValue::Uint64(profile.decoder_encoder_hidden_size as u64),
+            );
+            put(
+                "cohere_asr_v2.decoder.rms_norm_eps",
+                MetaValue::Float64(f64::from(RMS_NORM_EPS)),
+            );
+            put(
+                "cohere_asr_v2.decoder.rope_theta",
+                MetaValue::Float64(f64::from(ROPE_THETA)),
+            );
+            put(
+                "cohere_asr_v2.decoder.max_length",
+                MetaValue::Uint64(MAX_GENERATION_LENGTH as u64),
+            );
+            put(
+                "cohere_asr_v2.decoder.eos_token_id",
+                MetaValue::Uint64(EOS_TOKEN_ID as u64),
+            );
+            put(
+                "cohere_asr_v2.decoder.start_token_id",
+                MetaValue::Uint64(DECODER_START_TOKEN_ID as u64),
+            );
+            put(
+                "cohere_asr_v2.residual_stream_scale",
+                MetaValue::Float64(64.0),
+            );
+            put(
+                "cohere_asr_v2.timestamp_heads",
+                MetaValue::String("unimplemented".to_string()),
+            );
+            put(
+                "cohere_asr_v2.audio.sample_rate",
+                MetaValue::Uint64(SAMPLE_RATE as u64),
+            );
+            put(
+                "cohere_asr_v2.audio.max_clip_s",
+                MetaValue::Float64(MAX_AUDIO_CLIP_S),
+            );
+            put(
+                "cohere_asr_v2.audio.overlap_chunk_s",
+                MetaValue::Float64(OVERLAP_CHUNK_S),
+            );
+            put(
+                "cohere_asr_v2.audio.n_mels",
+                MetaValue::Uint64(N_MELS as u64),
+            );
+            put("cohere_asr_v2.audio.n_fft", MetaValue::Uint64(N_FFT as u64));
+            put(
+                "cohere_asr_v2.audio.hop_length",
+                MetaValue::Uint64(HOP_LENGTH as u64),
+            );
+            put(
+                "cohere_asr_v2.audio.win_length",
+                MetaValue::Uint64(WIN_LENGTH as u64),
+            );
+            put(
+                "cohere_asr_v2.audio.preemphasis",
+                MetaValue::Float64(f64::from(PREEMPHASIS)),
+            );
+            put(
+                "cohere_asr_v2.audio.dither",
+                MetaValue::Float64(f64::from(DITHER)),
+            );
+            put(
+                "cohere_asr_v2.supported_languages",
+                MetaValue::Array(
+                    MetaValueType::String,
+                    LANGUAGES
+                        .iter()
+                        .map(|(language, _)| MetaValue::String((*language).to_string()))
+                        .collect(),
+                ),
+            );
+            put(
+                "cohere_asr_v2.transcript_modes",
+                MetaValue::Array(
+                    MetaValueType::String,
+                    ["verbatim", "clean"]
+                        .iter()
+                        .map(|mode| MetaValue::String((*mode).to_string()))
+                        .collect(),
+                ),
+            );
+            put(
+                "cohere_asr_v2.auto_language_token",
+                MetaValue::String("<|unklang|>".to_string()),
+            );
+            put(
+                "cohere_asr_v2.prompt_template",
+                MetaValue::Array(
+                    MetaValueType::String,
+                    [
+                        "▁",
+                        "<|startofcontext|>",
+                        "<|startoftranscript|>",
+                        "<|pnc|>",
+                        "<|{transcript_mode}|>",
+                        "<|{language}|>",
+                    ]
+                    .iter()
+                    .map(|part| MetaValue::String((*part).to_string()))
+                    .collect(),
+                ),
+            );
+            Self { values }
+        }
+    }
+
+    impl TensorSource for MetaSource {
+        fn metadata(&self, key: &str) -> Option<&MetaValue> {
+            self.values.get(key)
+        }
+        fn tensor_info(&self, _name: &str) -> Option<&crate::core::tensor::TensorInfo> {
+            None
+        }
+        fn tensor_slice(&self, _name: &str) -> Option<&[u8]> {
+            None
+        }
+    }
+
+    #[test]
+    fn contract_follows_the_released_profile() {
+        for profile in PROFILES {
+            let source = MetaSource::new(profile);
+            let (enc, dec, _audio) = read_contract(&source).unwrap();
+            assert_eq!(enc.n_layers, profile.encoder_layers);
+            assert_eq!(enc.d_model, profile.encoder_d_model);
+            assert_eq!(enc.ffn_dim, profile.encoder_ffn);
+            assert_eq!(enc.n_heads * enc.head_dim, enc.d_model);
+            assert_eq!(dec.n_layers, profile.decoder_layers);
+            assert_eq!(dec.encoder_hidden_size, profile.decoder_encoder_hidden_size);
+        }
+    }
+
+    #[test]
+    fn contract_rejects_a_profile_that_does_not_match_the_shapes() {
+        let full = PROFILES[0];
+        let source = MetaSource::new(&full);
+        // The nano shapes under the full profile are refused.
+        let mut nano = MetaSource::new(&PROFILES[1]);
+        nano.values.insert(
+            "cohere_asr_v2.encoder.d_model".to_string(),
+            MetaValue::Uint64(full.encoder_d_model as u64),
+        );
+        assert!(read_contract(&source).is_ok());
+        assert!(read_contract(&nano).is_err());
+        // An unknown profile is refused before the shapes are read.
+        let mut unknown = MetaSource::new(&full);
+        unknown.values.insert(
+            "cohere_asr_v2.profile".to_string(),
+            MetaValue::String("2.0-tiny".to_string()),
+        );
+        let error = read_contract(&unknown).unwrap_err();
+        assert!(error.contains("profile"), "{error}");
     }
 
     #[test]

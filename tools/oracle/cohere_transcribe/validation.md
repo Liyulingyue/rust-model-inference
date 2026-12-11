@@ -9,8 +9,9 @@ reproduces the CPU text exactly. After the weight-upload rework described
 below, the device path costs 5.14 s on the cold CLI run against 3.93 s on
 the CPU, and it wins in steady state (2.3 s against 3.5 s per HTTP request);
 strict Vulkan is rejected because the model has no complete device path. The
-2.0-nano checkpoint, the word timestamps and the Q4_1 / Q5_K / Q6_K tiers are
-still open — see TODO-100.
+2.0-nano checkpoint is covered as a second profile (55/56 on its own sample
+matrix, 2.8× faster on CPU); the word timestamps and the Q4_1 / Q5_K / Q6_K
+tiers are still open — see TODO-100.
 
 ## Fixed assets
 
@@ -20,6 +21,11 @@ still open — see TODO-100.
   `fa297096a0ca09110b7d21c89a8987ed5e8bfbd377809221dd45f0da11319e30`.
   The converter and oracle verify this hash before reading the file, along
   with the pinned config/processor/generation/tokenizer hashes.
+- ModelScope `CohereLabs/cohere-transcribe-2.0-nano`.
+- `model.safetensors`: 912,147,414 bytes, SHA256
+  `4b59b6cec716eb988ac7e2e519293d42c5ddd6c615f58914849508f6d2bedc14`,
+  939 tensors. The converter detects the profile from the `config.json`
+  hash and writes it as `cohere_asr_v2.profile`.
 - Transformers semantic pin: `a6a6a0d6dffeb6d589aeaffcb0ac5bf2d3a4108c`.
   `oracle.py` is an independent F32 reimplementation, not the upstream model
   class; it rebuilds the official F32 Hann window and Slaney filterbank.
@@ -54,6 +60,33 @@ The device rows were measured on a second host, see
 
 Measured CLI/HTTP timings and peak RSS are in
 [`performance.json`](performance.json).
+
+## The 2.0-nano profile
+
+The nano checkpoint is the same model with a 24-layer 768-wide encoder and a
+4-layer decoder. The converter detects it from the `config.json` hash,
+records `cohere_asr_v2.profile = "2.0-nano"` in the GGUF, and the runtime
+validates the encoder and decoder shapes against that profile instead of
+against a hard-coded release.
+
+| Entry | Command | Result |
+|---|---|---|
+| CLI | `--model ...-nano-bf16.gguf --audio ... --language en --max-tokens 64 --threads 8` | 35 tokens, text identical to the 2.0 profile |
+| HTTP multipart | `POST /v1/audio/transcriptions` with `language=en` | exact text |
+| HTTP base64 JSON | `POST /v1/audio/transcriptions_json` with `input=<base64 WAV>` | exact text |
+| Sample matrix | the nano checkpoint's own `tests/samples.json`, 28 samples × 2 modes | 55/56 exact with the production dither |
+
+The one mismatch is a punctuation difference in the Chinese sample
+`cmn_hans_cn-1759__row_000709` (clean mode): the runtime writes `，` where the
+reference writes `,`. The 2.0 profile is 56/56 on the same build.
+
+Measured on this Linux host (48 cores, 16 threads, CPU-only `release-fast`,
+fixed 10.02 s sample, 35 output tokens):
+
+| Profile | GGUF | load | transcribe |
+|---|---|---|---|
+| `2.0` | 4,730,770,048 B | 0.126 s | 4.566 s |
+| `2.0-nano` | 973,663,552 B | 0.114 s | 1.659 s |
 
 ## Re-verification on a Linux host (NVIDIA GPUs)
 
@@ -213,8 +246,6 @@ requires Python 3.10 and this venv is Python 3.9.
   the steady state is faster.
 - The Q4_1, Q5_K and Q6_K tiers: the shared quantizer supports them, the
   converter's `--outtype` list does not.
-- The 2.0-nano checkpoint: the runtime validates the 2.0 contract (48 encoder
-  layers, 1280 wide, 8 decoder layers) and the converter pins the 2.0 SHA256.
 - The original safetensors directory as a direct runtime input; the GGUF is
   the only supported input.
 - Inputs other than 16 kHz mono PCM16 WAV.
