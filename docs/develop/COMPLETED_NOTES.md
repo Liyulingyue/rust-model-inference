@@ -1079,8 +1079,87 @@ embedding 构造、9 份 `get_f32_tensor` 收敛）都要求**逐位不变**。�
 - **同一个布尔参数不要表达两件事**。`project_logits: bool` 同时表达了「要不要
   LM head 分布」和「要不要 `output_norm` 之后的 hidden state」，结果 embedding 路径
   只能靠**穿透读 `scratch`** + **重算一遍 norm** 来绕开它。改成
-  `ForwardTail { Logits, Hidden, None }` 之后，两种需求各自有了名字，穿越模块边界
-  的读和重复计算一起消失。
+  `ForwardTail { Logits, Hidden, None }` 之后，两种需求各自有了名字，穿越模块边界的
+  读和重复计算一起消失。
+
+### 4.15 豁免名单只能放**验过**的 arch：把「明确的报错」换成「静默走错路」更贵
+
+`--mmproj` 带投影但**没有媒体**时，Qwen3-VL 的多模态路径没有视觉塔可跑，请求本来
+属于文本路。`qwen3vl` 早就被放进豁免名单（TODO-056），但 `qwen2vl` 与 `qwen3vlmoe`
+还在报错：
+
+```
+Inference error: Only qwen35, qwen35moe, qwen3vl, and edge0 architectures are
+supported for multimodal, got: qwen2vl
+```
+
+**这条不能靠读代码解**。`qwen2vl` 走 qwen3 trunk、`Qwen3Config::from_source` 支持该
+arch、rope 走 `Qwen3Rope::Mrope` —— 理论可行，但「理论可行」不等于「文本路能用」。
+没有真权重就放开豁免，等于把**明确的报错**换成**静默走错路**：后者要等到检索结果
+变差才被发现，比报错贵得多。
+
+⇒ **先把前提验掉再改代码**。本机有 `Qwen2.5-VL-3B-Instruct-Q8_0.gguf` +
+`mmproj-F16.gguf`（arch = `qwen2vl`），2026-12-12 实测四条入口：
+
+| 入口 | 结果 |
+|---|---|
+| `--mmproj` + `--prompt`（无媒体） | 走文本路，输出与**不加** `--mmproj` 逐字相同（`Red, Yellow, Blue`） |
+| `--mmproj` + `--image` | 媒体路不变（`models/test.png` → 正常描述图像） |
+| `--mmproj` + 无 `--prompt`（交互式 REPL） | 仍然报错「the interactive REPL has no image input」 |
+| HTTP `/v1/chat/completions`（服务端带 `--mmproj`，纯文本请求） | 正常返回（`Paris`） |
+
+**豁免条件里必须带上「有 prompt」**：交互式入口没有图可展开，投影器会被**静默丢掉**
+——那正是 TODO-056 要修的事。所以豁免是「arch **且** 有 prompt」，而 `qwen3vl` 是
+例外（它自己的 decoder validator 已经用点名架构的措辞拒了交互式入口）。
+
+**`qwen3vlmoe` 仍然不在名单里**：它的 MoE 文本路从没验过。它若被放进去，形状相似的
+qwen2vl 会让人以为「同族的都验过了」。
+
+**教训**：豁免名单是一份**验证过的清单**，不是一张按相似度推的清单。每加一个 arch，
+要验的是**三条入口**（纯文本 / 媒体 / 交互式），因为这三条走的是不同的分支。
+
+### 4.16 「逐位」的声明要连**架构**一起写，否则会被当成跨平台成立
+
+`ops` 层的 `silu_ggml` 是 ggml 的**多项式** `exp`。它与上游的 **ARM NEON** 与
+**x86 AVX2+FMA** 主体逐位相同（3.19M lane 随机样本 + `|x| = 86..130` 边界扫描 +
+整组/单 lane 溢出各一组，全部 0 差异）—— 上游这几个变体的系数与结合顺序其实一样，
+先前文档里"x86 用的是不同的多项式"那句是**错的**。
+
+但「逐位」**只在 aarch64 上成立**，而且这件事原先**没有被写下来**：
+
+- `tools/oracle/nemotron3_nano/build_oracle.sh` 的注释写着 "On x86 the build is
+  scalar-only ... so the reference matches this repository's scalar path bit for
+  bit"。它只关了 `GGML_SSE42`（那是 SSE4.2），**SSE2 是 x86-64 基线、cmake 关不掉**
+  ⇒ x86 上那个构建走的是上游的 **SSE2** 路径（`MADD128` 未融合），与仓库的融合
+  多项式**本就不逐位**。
+- 2026-12-12 已把那句注释改对，**脚本本身没动**：加 `-U__SSE2__` 也救不回来 ——
+  那样整个向量落到 libm 的 `expf`，与多项式差 **26%** 的值。x86 上**不存在**一份能
+  逐位对上仓库多项式的上游构建 ⇒ x86 侧的对拍**预期为红**，脚本的用途是"能把对拍
+  跑起来"，不是"逐位"。
+- `SUPPORTED_MODELS.md` 里 nemotron 30B 的逐位口径已限定为 **aarch64**（oracle 与
+  仓库两侧都在 `-march=armv8.2-a+dotprod` 下编译）。4B 那条不受影响：它对的是**仓库
+  的标量路径**（libm 的 `expf`）与上游的标量构建，不是多项式版。
+
+**尾巴的规则**（原来只写了一句"尾巴 1–3 个元素不同"，现在写清楚了）：
+
+> 上游的 `ggml_vec_silu_f32` 按组处理，最后 `n mod group` 个元素落到标量尾巴
+> `y[i] = ggml_silu_f32(x[i])`（libm 的 `expf`）；仓库的 NEON 路径把尾巴也用多项式算。
+> `group` 随构建而变（AVX512 16 / AVX2 8 / **NEON 与 SSE2 都是 4**）⇒ **长度不是组长
+> 倍数时，最后那几个元素与上游不同**。
+
+当初 nemotron 在 aarch64 上逐位过了，是因为那些检查点的长度**恰好都能被 4 整除**、
+没有尾巴 —— **这是巧合，不是保证**，换个维度就会露出。量级（2026-12-12 本机实测，
+N(0,3) 取 200 万样本）：多项式与 libm 的 silu **26.12% 的值不同**，最大相对差
+**3.22e-7**。
+
+**教训**：
+
+- **"逐位"要连架构一起写**。一句"对 llama.cpp 逐位"会被读成跨平台成立，而这里
+  x86 与 aarch64 是两种不同的参考构建。
+- **注释里的"构建是什么"是要核对的**。那句 "scalar-only" 说的事情与脚本实际做的
+  不符（SSE2 关不掉），而它是这条口径唯一的书面依据。
+- **"逐位过了"可能是形状的巧合**。逐位结论要附带**为什么没有尾巴**（长度是组长
+  的倍数），否则换个维度就翻。
 
 ---
 
