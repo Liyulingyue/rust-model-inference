@@ -47,40 +47,12 @@ pub struct GemmaEmbeddingWeights<'a> {
     pub layers: Vec<GemmaEmbeddingLayerWeights<'a>>,
 }
 
-fn decode_f32_row(ggml_type: GGMLType, bytes: &[u8], expected_len: usize) -> Option<Vec<f32>> {
-    match ggml_type {
-        GGMLType::F32 => {
-            if bytes.len() / 4 < expected_len {
-                return None;
-            }
-            let mut out = vec![0.0f32; expected_len];
-            for (index, slot) in out.iter_mut().enumerate() {
-                *slot = f32::from_bits(u32::from_le_bytes([
-                    bytes[index * 4],
-                    bytes[index * 4 + 1],
-                    bytes[index * 4 + 2],
-                    bytes[index * 4 + 3],
-                ]));
-            }
-            Some(out)
-        }
-        GGMLType::F16 => {
-            if bytes.len() / 2 < expected_len {
-                return None;
-            }
-            let mut out = vec![0.0f32; expected_len];
-            for (index, slot) in out.iter_mut().enumerate() {
-                *slot = crate::ops::f16_to_f32(u16::from_le_bytes([
-                    bytes[index * 2],
-                    bytes[index * 2 + 1],
-                ]));
-            }
-            Some(out)
-        }
-        _ => None,
-    }
-}
-
+/// Load a plain (non-quantized) row as `Vec<f32>`.
+///
+/// Only F32 and F16 are accepted here — the gemma-embedding pooling
+/// norms are never BF16 — and the payload has to cover every element: a
+/// short row is a broken table, not a row of zeros. (The shared decoder
+/// zero-fills, so the length is checked here.)
 fn get_f32_tensor<S: TensorSource + ?Sized>(
     source: &S,
     name: &str,
@@ -92,8 +64,21 @@ fn get_f32_tensor<S: TensorSource + ?Sized>(
     let bytes = source
         .tensor_slice(name)
         .unwrap_or_else(|| panic!("missing tensor data for {name}"));
-    decode_f32_row(info.ggml_type, bytes, expected_len)
-        .unwrap_or_else(|| panic!("tensor {name} is not a decodable f32 row"))
+    let width = match info.ggml_type {
+        GGMLType::F32 => 4,
+        GGMLType::F16 => 2,
+        _ => 0,
+    };
+    if width == 0 || bytes.len() / width < expected_len {
+        panic!("tensor {name} is not a decodable f32 row");
+    }
+    crate::core::tensor::decode_f32_elements(
+        info.ggml_type,
+        bytes,
+        expected_len,
+        crate::core::tensor::F32Storage::F32_F16,
+    )
+    .unwrap_or_else(|| panic!("tensor {name} is not a decodable f32 row"))
 }
 
 fn load_weight<'a, S: TensorSource + ?Sized>(

@@ -404,50 +404,24 @@ pub fn build_config(source: &dyn TensorSource) -> Result<BitNetQwen3Config, Stri
     })
 }
 
-/// F16 / F32 / BF16 tensor loader. Mirrors
-/// `qwen3::trunk::weights::get_f32_tensor` — the F16 arm is
-/// required because BitNet ships all RMSNorm weights (`attn_norm`,
-/// `ffn_norm`, `attn_q_norm`, `attn_k_norm`, and the seven
-/// `*_norm_in`) as F16. Pre-F16 there was a `get_f32_tensor` that
-/// silently zero-initialized F16 tensors, which collapsed every
-/// BitNet RMSNorm to 0 and cascaded into all-zero BitLinear
-/// output.
+/// F16 / F32 / BF16 tensor loader. The F16 arm is required because
+/// BitNet ships all RMSNorm weights (`attn_norm`, `ffn_norm`,
+/// `attn_q_norm`, `attn_k_norm`, and the seven `*_norm_in`) as F16.
+/// Pre-F16 there was a `get_f32_tensor` that silently zero-initialized
+/// F16 tensors, which collapsed every BitNet RMSNorm to 0 and cascaded
+/// into all-zero BitLinear output.
 pub fn get_f32_tensor<S: TensorSource + ?Sized>(
     source: &S,
     name: &str,
     expected_len: usize,
 ) -> Vec<f32> {
-    let info = source
-        .tensor_info(name)
-        .unwrap_or_else(|| panic!("tensor {name} not found"));
-    let bytes = source
-        .tensor_slice(name)
-        .unwrap_or_else(|| panic!("slice {name} not found"));
-    let mut output = vec![0.0; expected_len];
-    match info.ggml_type {
-        crate::core::tensor::GGMLType::F32 => {
-            for (value, chunk) in output.iter_mut().zip(bytes.chunks_exact(4)) {
-                *value = f32::from_le_bytes(chunk.try_into().unwrap());
-            }
-        }
-        crate::core::tensor::GGMLType::BF16 => {
-            for (value, chunk) in output.iter_mut().zip(bytes.chunks_exact(2)) {
-                let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
-                *value = crate::ops::float::bf16_to_f32(bits);
-            }
-        }
-        crate::core::tensor::GGMLType::F16 => {
-            for (value, chunk) in output.iter_mut().zip(bytes.chunks_exact(2)) {
-                let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
-                *value = crate::ops::float::f16_to_f32(bits);
-            }
-        }
-        other => panic!(
-            "bitnet::qwen3_arch::get_f32_tensor {name}: unsupported ggml_type {other:?}; \
-             expected F32/F16/BF16"
-        ),
-    }
-    output
+    crate::core::tensor::load_f32_tensor_as_or_panic(
+        source,
+        name,
+        expected_len,
+        crate::core::tensor::F32Storage::F32_BF16_F16,
+        "bitnet::qwen3_arch::get_f32_tensor",
+    )
 }
 
 /// The BitNet qwen3 forward loop. Identical layout to the standard
