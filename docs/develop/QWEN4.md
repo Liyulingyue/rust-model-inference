@@ -109,6 +109,7 @@ chunk 按绝对行号覆盖，失败后重试不会复用未提交的池。等�
 | 实验性混合 Vulkan | Q8_0 HC；UD-Q4_K_S 的 Q6_K head / 官方 Q8_0 head | F32 KV 在 CPU；设备端 prepared GEMV | Auto + 显式开启 | 文本验证 | JSON/SSE 验证 | 单行 final HC + 词表，或者仅词表；严格 Vulkan 不支持 |
 | 层内 HC 设备路径 | 原生 Q8_0 HC（官方 FP8 → Q8_0） | 残差常驻设备；PLE 前后同步；主干仍在 CPU | Auto + `RMI_QWEN4_VULKAN_HC_LAYERS=1` | 通过 | 未验证 | 18 token 提示 + 32 token greedy 与 host 逐 token 相同；统一内存机器上慢 30%（设备 HC 30.9 ms vs host 12.3 ms/token，权重带宽 10.9 vs 27.2 GB/s）；见[层内 HC 设备化](../../tools/oracle/qwen4/vulkan-hc-layers.md) |
 | 路由专家设备路径 | 官方 FP8 → Q8_0 专家权重 | 专家表常驻设备；router 在设备上 | Auto + `RMI_QWEN4_VULKAN_MOE=1` | 未验证 | 未验证 | 合成夹具（2048 宽输入、512 宽专家、256 选 8）逐段实测：设备 0.150 ms vs host 0.256 ms，最大绝对差 3.8e-06；真模型 decode 的 MoE 段 27.3 → 17.6 ms（−36%），但统一内存上 CPU 侧的注意力与 mix 慢了同样的量，forward 整体持平；文本与 host 分叉；见[路由专家上设备](../../tools/oracle/qwen4/vulkan-moe.md) |
+| 注意力投影设备路径 | 原生 Q8_0 | 只有 Q/K/V 的投影在设备上；归一化、RoPE、KV cache、cache 上的归约仍在 host | Auto + `RMI_QWEN4_VULKAN_ATTN=1` | 未验证 | 未验证 | 合成夹具：设备的 q/k/v 与 host **逐位相同**（worst_max_abs = 0.0，rows 1 与 2）；真模型上**更慢**（79.7~84.8 vs CPU 70~75 ms/token）：每层一次设备往返 452 µs，比 host 侧同样的投影（340 µs）还贵；见[路由专家上设备](../../tools/oracle/qwen4/vulkan-moe.md) |
 
 ## 遗留项
 
@@ -139,3 +140,11 @@ chunk 按绝对行号覆盖，失败后重试不会复用未提交的池。等�
    设备与 host 的 MoE 输出差 2.6e-06（int8 dot 的归约顺序），top-8 在 760 步里 311 步完全相同，
    文本前十余 token 与 host 相同、之后分叉（残差经过 PLE 的符号门放大），因此这条路径只能走
    统计口径的门禁。实测见[路由专家上设备](../../tools/oracle/qwen4/vulkan-moe.md)。
+9. 注意力投影已上设备（`RMI_QWEN4_VULKAN_ATTN=1`），夹具里与 host 逐位相同，但真模型上更慢：
+   每层一次设备往返的固定成本（452 µs）比 host 侧做同样的投影（340 µs）还贵。
+   等 fence 的两种省唤醒写法（`get_fence_status` 轮询、零超时 `wait_for_fences` 轮询）都会把暖机
+   搞坏、让整个 Vulkan 设备被禁用，这条路已经回退。保活（让设备在 host 忙的时候别闲下来，
+   设备有 16 条 compute queue 可用）让设备每层快 50~90 µs，但墙钟不动，默认关闭。
+   **颗粒度太小才是主因**：真模型每层只读 8 MB，读不满 DRAM 的流水线，每层 0.54 ms 里只有
+   0.11 ms 是真的读；一次提交读 855 MB 的表能跑 365 GB/s。下一步是「整层上设备」：
+   一次提交覆盖多层，中间结果（残差、注意力输出、专家输出、HC 状态）留在设备上。
