@@ -4155,7 +4155,8 @@ DSpark 行与 `tools/oracle/dspark/README.md`。若结论是「设备更快」�
 
 ### TODO-100: Cohere Transcribe 2 —— 六档 GGUF 与设备投影已通，但 nano、时间戳、三档量化与 Auto 策略还开着 — ❌ 未做
 
-**状态**：❌ 未做（2026-12-10 记下）。`src/models/cohere_asr_v2/` 与
+**状态**：❌ 未做（2026-12-10 记下，2026-12-11 更新设备路径的数字）。
+`src/models/cohere_asr_v2/` 与
 `tools/converter/cohere_transcribe/` 已合进本仓库（PR #351）：BF16/F16/F32/Q8_0/
 Q4_0/Q4_K 六格式真权重 CPU CLI + JSON HTTP 通过，官方 28 样本 × 2 模式 56/56；
 Auto 的 Vulkan 共享投影在 2× NVIDIA L20 上真的跑起来且文本与 CPU 一致。
@@ -4174,6 +4175,20 @@ Auto 的 Vulkan 共享投影在 2× NVIDIA L20 上真的跑起来且文本与 CP
 转换耗时：BF16 20 s、Q8_0 54 s、**Q4_K 29 min**（K-quant 的 scale 搜索占绝大部分，
 离线批量导出时要注意）。设备那次还要额外 5.52 s 的 load。
 
+**设备路径重做后的数字**（同机、同音频、同 16 线程；首请求含权重上传，
+后续请求复用已上传的权重）：
+
+| 路径 | CLI 单次（冷） | HTTP 第 1 次（冷） | HTTP 第 2/3 次（热） |
+|---|---|---|---|
+| `--compute auto`（设备） | 5.14 s | 5.47 s | 2.65 / 2.29 s |
+| `--compute cpu` | 3.93 s | 4.88 s | 4.26 / 3.48 s |
+
+即：把权重上传改成「每权重一次主机转置 + 复用同一块 staging + 一次 copy submit」
+（`src/vulkan/weight_transpose.rs`、`src/vulkan/ops.rs` 的 `BatchedLinearRuntime`）、
+把 encoder 的 12 次单投影提交并成 9 次分组提交（`src/models/cohere_asr_v2/`）之后，
+设备冷路径 15.03 s → 5.14 s、提交次数 2145 → 891，稳态 HTTP 比 CPU 快约 1.3～1.4×；
+但首请求仍比 CPU 慢（权重上传 + 转置在 CPU 上更划算），文本两边一致。
+
 **四块缺口**：
 
 1. **2.0-nano 不支持**：运行时按 2.0 的契约校验（48 enc 层 / 1280 宽 / 8 dec 层），
@@ -4182,8 +4197,9 @@ Auto 的 Vulkan 共享投影在 2× NVIDIA L20 上真的跑起来且文本与 CP
    GGUF 里写 `timestamp_heads=unimplemented`。
 3. **缺 Q4_1 / Q5_K / Q6_K 三档**：共享量化器 `tools/converter/utils/quantize_gguf.py`
    本来就支持，转换器的 `--outtype` 列表没有。
-4. **Auto 不是加速**：本机实测设备比 CPU 慢 3×，`Auto` 仍选设备 ⇒ 默认路径拿到的不是
-   更快的结果，用户只能自己加 `--compute cpu` 才回到快的那条。
+4. **Auto 不是加速**：本机实测设备冷路径（首请求 5.47 s）比 CPU 慢（4.88 s），
+   稳态才反超（2.3 s 对 3.5 s）；`Auto` 仍无条件选设备 ⇒ 默认路径的首个请求拿到的
+   不是更快的结果，用户只能自己加 `--compute cpu` 才回到首请求更快的那条。
 
 **为什么这条要紧**：仓库的默认约定是「Auto = 有设备就用设备」，本档是第一个反例
 （投影少、算子碎、每行都过 PCIe）。若 Auto 继续无条件选设备，别的 ASR/多模态档也会

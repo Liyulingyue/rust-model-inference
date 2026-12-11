@@ -79,8 +79,10 @@ copies that the official model class ignores.
 binary is built with `--features vulkan`; mel, convolutions, attention and
 decoding remain on the CPU. Strict `--compute vulkan` is rejected because
 the model has no complete device path. On a 2× NVIDIA L20 host the device
-path reproduces the CPU transcript exactly, but it is slower for this model
-(15.03 s against 5.04 s for the same audio), so Auto is not a speed-up here.
+path reproduces the CPU transcript exactly. The first request is slower than
+the CPU (5.47 s against 4.88 s per HTTP request, because the weights still
+have to be transposed on the host and copied over), and the steady state is
+faster (2.3 s against 3.5 s), so Auto pays for the device path once.
 See
 [`tools/oracle/cohere_transcribe/validation.md`](../../tools/oracle/cohere_transcribe/validation.md)
 for measured CPU and device results and the coverage matrix.

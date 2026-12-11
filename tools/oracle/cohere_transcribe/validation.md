@@ -5,10 +5,12 @@ and Q4_K exports all reproduce the fixed 35-token sample through the CLI and
 the JSON HTTP endpoint. BF16 multipart HTTP also passes. The checkpoint's
 28-sample × 2-mode matrix is 56/56 exact with the production dither. Auto's
 Vulkan projection path has now run on a real device (2× NVIDIA L20) and
-reproduces the CPU text exactly, but it is three times slower than the CPU
-for this model; strict Vulkan is rejected because the model has no complete
-device path. The 2.0-nano checkpoint, the word timestamps and the Q4_1 /
-Q5_K / Q6_K tiers are still open — see TODO-100.
+reproduces the CPU text exactly. After the weight-upload rework described
+below, the device path costs 5.14 s on the cold CLI run against 3.93 s on
+the CPU, and it wins in steady state (2.3 s against 3.5 s per HTTP request);
+strict Vulkan is rejected because the model has no complete device path. The
+2.0-nano checkpoint, the word timestamps and the Q4_1 / Q5_K / Q6_K tiers are
+still open — see TODO-100.
 
 ## Fixed assets
 
@@ -83,6 +85,40 @@ Two things this host settles and the author host could not:
   CPU for the same audio, and the device session adds 5.5 s of load time.
   `--compute auto` still picks the device, so Auto is not a speed-up here;
   TODO-100 tracks making that policy explicit.
+
+## Device path after the weight-upload rework
+
+The 15.03 s device run above was dominated by the first request: every one of
+the 579 projections allocated its own host-visible staging buffer, transposed
+the weight on the host and then submitted one copy of its own. The rework
+keeps the same numerics and changes only how the bytes reach the device:
+
+- `src/vulkan/weight_transpose.rs` transposes a weight tile-wise on the
+  worker pool instead of element by element.
+- `BatchedLinearRuntime` owns one staging buffer and reuses it for every
+  weight it uploads; the buffer is released together with the weights it
+  staged, so it never outlives the context that allocated it.
+- The encoder submits its projections in groups (12 single submissions per
+  layer became 9 grouped ones) and `MAX_ROWS` went from 64 to 256.
+
+Measured on the same host, same audio, 16 threads, BF16, `--compute auto`
+versus `--compute cpu`:
+
+| Path | CLI, cold | HTTP 1st (cold) | HTTP 2nd / 3rd (warm) |
+|---|---|---|---|
+| `--compute auto` (device) | 5.14 s | 5.47 s | 2.65 / 2.29 s |
+| `--compute cpu` | 3.93 s | 4.88 s | 4.26 / 3.48 s |
+
+The device submissions fell from 2145 to 891 and the cold device run from
+15.03 s to 5.14 s. Both HTTP forms answer 200 with the same text on the
+device server (multipart `/v1/audio/transcriptions` and base64 JSON
+`/v1/audio/transcriptions_json`), and the text matches the CPU server.
+
+The cold run is still slower than the CPU: the projections are few and wide,
+so the host transpose and the PCIe copy cost more than the arithmetic they
+save. The steady state is where the device wins. TODO-100 still tracks the
+Auto policy, because Auto picks the device before the first request and
+cannot know that the cold path is the slower one.
 
 The server needs `--audio` at startup to select the ASR backend. Without it
 the request falls through to the generic text backend, which then rejects
@@ -173,7 +209,8 @@ requires Python 3.10 and this venv is Python 3.9.
   [Re-verification on a Linux host](#re-verification-on-a-linux-host-2-nvidia-l20)),
   but the mel front end, the convolutions, the bidirectional masked attention
   and the greedy loop stay on the CPU, so strict Vulkan is rejected by design
-  and Auto is slower than the CPU on this model.
+  and Auto's first request is slower than the CPU on this model, even though
+  the steady state is faster.
 - The Q4_1, Q5_K and Q6_K tiers: the shared quantizer supports them, the
   converter's `--outtype` list does not.
 - The 2.0-nano checkpoint: the runtime validates the 2.0 contract (48 encoder

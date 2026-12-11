@@ -16,7 +16,7 @@
     "llama.cpp has no cohere_asr_v2 architecture, so the GGUF is this repository's own format; the tensor names are renamed to the enc.blk.N / dec.blk.N layout and the contract travels in the metadata.",
     "The GGUF is the only supported input: the original safetensors directory is not read directly, and the converter computes the official F32 Hann window and Slaney filterbank instead of copying the checkpoint's BF16 preprocessor.featurizer.* tables.",
     "Auto offloads the shared linear projections to the device and leaves mel, convolutions, attention and decoding on the CPU; strict Vulkan is refused by design.",
-    "On this host the device path is slower than the CPU for this model, so Auto must not be read as a speed-up; see TODO-100.",
+    "On this host the device path is slower than the CPU for this model on the first request (the weight upload and the host transpose cost more than the arithmetic they save), so Auto must not be read as a speed-up on the cold path; the steady state is faster (2.3 s against 3.5 s per HTTP request); see TODO-100.",
     "Every row needs its own CLI run and its own HTTP request; the router alone is not evidence."
   ],
   "rows": [
@@ -37,10 +37,10 @@
       "auto",
       "F32",
       "implemented (shared linear projections on the device, the rest on the CPU)",
-      "pass on this host (NVIDIA L20, int8 dot product: supported; text identical to the CPU run)",
-      "not run",
-      "same text as the CPU run; the device path costs 15.03 s against 5.04 s on the CPU",
-      "validation.md#device-path-on-this-host"
+      "pass on this host (NVIDIA L20, int8 dot product: supported; text identical to the CPU run; 5.14 s cold against 3.93 s on the CPU)",
+      "pass on this host (multipart 200 and base64 JSON 200, text identical to the CPU server; 5.47 s cold, then 2.65 s and 2.29 s against 4.26 s and 3.48 s on the CPU)",
+      "same text as the CPU run; the device path is slower on the first request and faster in the steady state",
+      "validation.md#device-path-after-the-weight-upload-rework"
     ],
     [
       "transcription",
