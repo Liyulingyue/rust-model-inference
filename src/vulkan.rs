@@ -186,7 +186,15 @@ pub struct VulkanContext {
     device: ash::Device,
     _physical_device: vk::PhysicalDevice,
     queue: vk::Queue,
+    /// The queue the keep-alive runs on.
+    keepalive_queue: vk::Queue,
     queue_family: u32,
+    /// The queue families of the device and how many queues each has.
+    ///
+    /// One queue is one stream of work: a keep-alive on it can only
+    /// queue behind the real work, never run beside it. A second queue
+    /// would let the device stay busy while the host waits.
+    queue_families: Vec<(u32, u32)>,
     pipeline: vk::Pipeline,
     pipeline_layout: vk::PipelineLayout,
     descriptor_set_layout: vk::DescriptorSetLayout,
@@ -202,6 +210,12 @@ pub struct VulkanContext {
     /// arena. Building a fresh set per arena compiled every shader again for
     /// each projection, which cost far more than the dispatch itself.
     operator_pipelines: Mutex<Option<Vec<vk::Pipeline>>>,
+    /// The keep-alive, built on the first use.
+    ///
+    /// The device drops to a low clock when it has nothing to do, and the
+    /// wake-up costs more than the work itself, so the host gives it
+    /// something to do while the host computes the rest of a layer.
+    keepalive: Mutex<Option<Keepalive>>,
     /// Persistent I/O buffers, grown on demand.
     io_state: Mutex<IoState>,
     mutex: Mutex<CommandSubmission>,
@@ -346,6 +360,64 @@ struct ComputeCounters {
     peak_allocation_bytes: AtomicU64,
 }
 
+/// The keep-alive: the work the device does while the host is busy.
+///
+/// The device drops to a low clock when it has nothing to do, and the
+/// wake-up costs more than the work itself: a layer's projections take
+/// 60 microseconds at full clock and 450 after the device has been idle
+/// for a millisecond, and the model has 41 layers, so the idle periods
+/// cost the model more than the projections do.
+///
+/// The keep-alive runs on a command buffer of its own. The main one is
+/// reset before every submission, and a keep-alive recorded into it
+/// would be pulled out from under the device.
+#[cfg(feature = "vulkan")]
+struct Keepalive {
+    pipeline: vk::Pipeline,
+    layout: vk::PipelineLayout,
+    descriptor_set: vk::DescriptorSet,
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    command_buffer: vk::CommandBuffer,
+    fence: vk::Fence,
+    /// The command buffer is recorded once and submitted again and again.
+    ///
+    /// Recording it per layer cost more than the keep-alive was worth:
+    /// the reset and the recording are tens of microseconds of host time
+    /// per layer, and the model has 41 layers.
+    recorded: bool,
+    /// The length the command buffer was recorded with.
+    ///
+    /// A different length needs a different recording: the length is a
+    /// push constant, and a command buffer cannot be edited.
+    recorded_rounds: u32,
+    /// Whether a keep-alive has been submitted yet.
+    ///
+    /// A fence that has never been submitted is not signalled, and
+    /// waiting for one would block until the timeout.
+    submitted: bool,
+}
+
+/// The keep-alive's scratch buffer, in words.
+///
+/// The kernel writes one word per thread per round, so the buffer only
+/// has to hold the threads.
+///
+/// The count is the point: a keep-alive of a few dozen threads leaves
+/// the device idle as far as its clock is concerned -- the boost only
+/// follows the occupancy -- so it has to fill the device. One group of
+/// 64 threads is not even a thousandth of it.
+#[cfg(feature = "vulkan")]
+const KEEPALIVE_WORDS: u32 = 32 * 1024;
+
+/// The keep-alive's groups: one per 64 threads.
+#[cfg(feature = "vulkan")]
+const KEEPALIVE_GROUPS: u32 = KEEPALIVE_WORDS / 64;
+
+/// The keep-alive's shader.
+#[cfg(feature = "vulkan")]
+const KEEPALIVE_SHADER: &[u8] = include_bytes!("../shaders/bin/keepalive.spv");
+
 #[cfg(feature = "vulkan")]
 pub(crate) struct GpuBuffer {
     pub(crate) buffer: vk::Buffer,
@@ -387,6 +459,8 @@ impl GpuBuffer {
 #[cfg(feature = "vulkan")]
 #[derive(Clone)]
 struct DeviceCandidate {
+    /// The queue families of the device and how many queues each has.
+    queue_counts: Vec<(u32, u32)>,
     physical_device: vk::PhysicalDevice,
     queue_family: u32,
     name: String,
@@ -431,6 +505,13 @@ struct DeviceResources {
     command_pool: vk::CommandPool,
     command_buffer: vk::CommandBuffer,
     fence: vk::Fence,
+    /// A second queue of the same family, for the keep-alive.
+    ///
+    /// One queue is one stream of work: a keep-alive on it queues behind
+    /// the real work instead of running beside it. A second queue lets
+    /// the device stay busy while the host waits, without the keep-alive
+    /// holding up the work that follows it.
+    keepalive_queue: vk::Queue,
 }
 
 #[cfg(feature = "vulkan")]
@@ -490,7 +571,9 @@ impl VulkanContext {
                             device: resources.device,
                             _physical_device: candidate.physical_device,
                             queue: resources.queue,
+                            keepalive_queue: resources.keepalive_queue,
                             queue_family: candidate.queue_family,
+                            queue_families: candidate.queue_counts.clone(),
                             pipeline: resources.pipeline,
                             pipeline_layout: resources.pipeline_layout,
                             descriptor_set_layout: resources.descriptor_set_layout,
@@ -501,6 +584,7 @@ impl VulkanContext {
                             fence: resources.fence,
                             weight_cache: Mutex::new(HashMap::new()),
                             operator_pipelines: Mutex::new(None),
+                            keepalive: Mutex::new(None),
                             io_state: Mutex::new(IoState::default()),
                             mutex: Mutex::new(CommandSubmission::default()),
                             #[cfg(test)]
@@ -780,6 +864,316 @@ impl VulkanContext {
                 .fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         result
+    }
+
+    /// The device's queues, for the record.
+    ///
+    /// The keep-alive wants a queue of its own: one queue is one stream
+    /// of work, and the keep-alive on it queues behind the real work
+    /// instead of running beside it.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn queue_report(&self) -> String {
+        let families: Vec<String> = self
+            .queue_families
+            .iter()
+            .map(|(index, count)| format!("family {index}: {count} queue(s)"))
+            .collect();
+        format!("queues: {}", families.join(", "))
+    }
+
+    /// How many rounds the keep-alive runs.
+    ///
+    /// The opt-in is `RMI_QWEN4_KEEPALIVE_ROUNDS`; zero turns the
+    /// keep-alive off. The default covers about a millisecond, which is
+    /// about how long the host is busy with the rest of a layer.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn keepalive_rounds() -> u32 {
+        static ROUNDS: OnceLock<u32> = OnceLock::new();
+        *ROUNDS.get_or_init(|| {
+            std::env::var("RMI_QWEN4_KEEPALIVE_ROUNDS")
+                .ok()
+                .and_then(|value| value.parse::<u32>().ok())
+                .unwrap_or(0)
+        })
+    }
+
+    /// Give the device something to do while the host is busy.
+    ///
+    /// The work is queued behind whatever the queue is already running,
+    /// and the caller does not wait for it: the host goes on to compute
+    /// the rest of the layer while the device keeps its clock up. The
+    /// caller waits with [`Self::wait_keepalive`] before it needs the
+    /// device to be free again.
+    ///
+    /// The length of the keep-alive is a round count, not a time: the
+    /// host measures how long its own work takes and asks for a
+    /// keep-alive that covers it.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn start_keepalive(&self, rounds: u32) -> Result<(), VulkanError> {
+        let mut guard = self
+            .keepalive
+            .lock()
+            .map_err(|_| VulkanError::InitFailed("Vulkan keep-alive mutex poisoned".into()))?;
+        if guard.is_none() {
+            *guard = Some(self.build_keepalive()?);
+        }
+        let keepalive = guard.as_mut().expect("the keep-alive was just built");
+        unsafe {
+            if !keepalive.recorded || keepalive.recorded_rounds != rounds {
+                self.device
+                    .reset_command_buffer(
+                        keepalive.command_buffer,
+                        vk::CommandBufferResetFlags::RELEASE_RESOURCES,
+                    )
+                    .map_err(|error| VulkanError::InitFailed(error.to_string()))?;
+                self.device
+                    .begin_command_buffer(
+                        keepalive.command_buffer,
+                        &vk::CommandBufferBeginInfo::builder()
+                            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                    )
+                    .map_err(|error| VulkanError::InitFailed(error.to_string()))?;
+                self.device.cmd_bind_pipeline(
+                    keepalive.command_buffer,
+                    vk::PipelineBindPoint::COMPUTE,
+                    keepalive.pipeline,
+                );
+                self.device.cmd_bind_descriptor_sets(
+                    keepalive.command_buffer,
+                    vk::PipelineBindPoint::COMPUTE,
+                    keepalive.layout,
+                    0,
+                    std::slice::from_ref(&keepalive.descriptor_set),
+                    &[],
+                );
+                let push = [rounds, KEEPALIVE_WORDS];
+                self.device.cmd_push_constants(
+                    keepalive.command_buffer,
+                    keepalive.layout,
+                    vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    bytemuck::cast_slice(&push),
+                );
+                self.device
+                    .cmd_dispatch(keepalive.command_buffer, KEEPALIVE_GROUPS, 1, 1);
+                self.device
+                    .end_command_buffer(keepalive.command_buffer)
+                    .map_err(|error| VulkanError::InitFailed(error.to_string()))?;
+                keepalive.recorded = true;
+                keepalive.recorded_rounds = rounds;
+            }
+            // The same command buffer cannot be pending twice, so a
+            // keep-alive that is still running has to end before this one
+            // starts. A fence that was never submitted is not signalled,
+            // so there is nothing to wait for before the first one.
+            if keepalive.submitted {
+                match self
+                    .device
+                    .wait_for_fences(std::slice::from_ref(&keepalive.fence), true, 0)
+                {
+                    Ok(()) => {}
+                    Err(vk::Result::TIMEOUT) => {
+                        self.device
+                            .wait_for_fences(
+                                std::slice::from_ref(&keepalive.fence),
+                                true,
+                                60_000_000_000,
+                            )
+                            .map_err(|_| VulkanError::Timeout)?;
+                    }
+                    Err(error) => {
+                        return Err(VulkanError::InitFailed(format!(
+                            "fence poll failed: {error}"
+                        )));
+                    }
+                }
+            }
+            self.device
+                .reset_fences(std::slice::from_ref(&keepalive.fence))
+                .map_err(|error| VulkanError::InitFailed(error.to_string()))?;
+            let submit = vk::SubmitInfo::builder()
+                .command_buffers(std::slice::from_ref(&keepalive.command_buffer))
+                .build();
+            self.device
+                .queue_submit(self.keepalive_queue, &[submit], keepalive.fence)
+                .map_err(|error| VulkanError::InitFailed(error.to_string()))?;
+            keepalive.submitted = true;
+        }
+        Ok(())
+    }
+
+    /// Wait for the keep-alive to finish.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn wait_keepalive(&self) -> Result<(), VulkanError> {
+        let guard = self
+            .keepalive
+            .lock()
+            .map_err(|_| VulkanError::InitFailed("Vulkan keep-alive mutex poisoned".into()))?;
+        let Some(keepalive) = guard.as_ref() else {
+            return Ok(());
+        };
+        if !keepalive.submitted {
+            return Ok(());
+        }
+        unsafe {
+            self.device
+                .wait_for_fences(std::slice::from_ref(&keepalive.fence), true, 60_000_000_000)
+                .map_err(|_| VulkanError::Timeout)?;
+        }
+        Ok(())
+    }
+
+    /// Build the keep-alive's pipeline, descriptor and scratch buffer.
+    #[cfg(feature = "vulkan")]
+    fn build_keepalive(&self) -> Result<Keepalive, VulkanError> {
+        unsafe {
+            let bindings = [storage_binding(0)];
+            let descriptor_set_layout = self
+                .device
+                .create_descriptor_set_layout(
+                    &vk::DescriptorSetLayoutCreateInfo {
+                        s_type: vk::StructureType::DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                        p_next: std::ptr::null(),
+                        flags: Default::default(),
+                        binding_count: 1,
+                        p_bindings: bindings.as_ptr(),
+                    },
+                    None,
+                )
+                .map_err(|error| VulkanError::InitFailed(error.to_string()))?;
+            let push_constant_range = vk::PushConstantRange {
+                stage_flags: vk::ShaderStageFlags::COMPUTE,
+                offset: 0,
+                size: 8,
+            };
+            let layout = self
+                .device
+                .create_pipeline_layout(
+                    &vk::PipelineLayoutCreateInfo {
+                        s_type: vk::StructureType::PIPELINE_LAYOUT_CREATE_INFO,
+                        p_next: std::ptr::null(),
+                        flags: Default::default(),
+                        set_layout_count: 1,
+                        p_set_layouts: &descriptor_set_layout,
+                        push_constant_range_count: 1,
+                        p_push_constant_ranges: &push_constant_range,
+                    },
+                    None,
+                )
+                .map_err(|error| VulkanError::InitFailed(error.to_string()))?;
+            let pool_sizes = [vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::STORAGE_BUFFER,
+                descriptor_count: 1,
+            }];
+            let pool = self
+                .device
+                .create_descriptor_pool(
+                    &vk::DescriptorPoolCreateInfo {
+                        s_type: vk::StructureType::DESCRIPTOR_POOL_CREATE_INFO,
+                        p_next: std::ptr::null(),
+                        flags: Default::default(),
+                        max_sets: 1,
+                        pool_size_count: 1,
+                        p_pool_sizes: pool_sizes.as_ptr(),
+                    },
+                    None,
+                )
+                .map_err(|error| VulkanError::InitFailed(error.to_string()))?;
+            let descriptor_set = self
+                .device
+                .allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo {
+                    s_type: vk::StructureType::DESCRIPTOR_SET_ALLOCATE_INFO,
+                    p_next: std::ptr::null(),
+                    descriptor_pool: pool,
+                    descriptor_set_count: 1,
+                    p_set_layouts: &descriptor_set_layout,
+                })
+                .map_err(|error| VulkanError::InitFailed(error.to_string()))?[0];
+            let size = u64::from(KEEPALIVE_WORDS) * 4;
+            let buffer = self
+                .device
+                .create_buffer(
+                    &vk::BufferCreateInfo {
+                        s_type: vk::StructureType::BUFFER_CREATE_INFO,
+                        p_next: std::ptr::null(),
+                        flags: vk::BufferCreateFlags::empty(),
+                        size,
+                        usage: vk::BufferUsageFlags::STORAGE_BUFFER,
+                        sharing_mode: vk::SharingMode::EXCLUSIVE,
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .map_err(|error| VulkanError::InitFailed(error.to_string()))?;
+            let requirements = self.device.get_buffer_memory_requirements(buffer);
+            let memory_type = self
+                .find_memory_type(
+                    requirements.memory_type_bits,
+                    vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                )
+                .ok_or(VulkanError::OutOfMemory)?;
+            let memory = self
+                .device
+                .allocate_memory(
+                    &vk::MemoryAllocateInfo {
+                        s_type: vk::StructureType::MEMORY_ALLOCATE_INFO,
+                        p_next: std::ptr::null(),
+                        allocation_size: requirements.size,
+                        memory_type_index: memory_type,
+                    },
+                    None,
+                )
+                .map_err(|error| VulkanError::InitFailed(error.to_string()))?;
+            self.device
+                .bind_buffer_memory(buffer, memory, 0)
+                .map_err(|error| VulkanError::InitFailed(error.to_string()))?;
+            let buffer_info = vk::DescriptorBufferInfo {
+                buffer,
+                offset: 0,
+                range: size,
+            };
+            let mut writes = [vk::WriteDescriptorSet::default()];
+            writes[0] = vk::WriteDescriptorSet {
+                s_type: vk::StructureType::WRITE_DESCRIPTOR_SET,
+                p_next: std::ptr::null(),
+                dst_set: descriptor_set,
+                dst_binding: 0,
+                dst_array_element: 0,
+                descriptor_count: 1,
+                descriptor_type: vk::DescriptorType::STORAGE_BUFFER,
+                p_buffer_info: &buffer_info,
+                p_image_info: std::ptr::null(),
+                p_texel_buffer_view: std::ptr::null(),
+            };
+            self.device.update_descriptor_sets(&writes, &[]);
+            let pipeline = self.create_pipeline(layout, KEEPALIVE_SHADER)?;
+            let command_buffer = self
+                .device
+                .allocate_command_buffers(&vk::CommandBufferAllocateInfo {
+                    s_type: vk::StructureType::COMMAND_BUFFER_ALLOCATE_INFO,
+                    p_next: std::ptr::null(),
+                    command_pool: self.command_pool,
+                    level: vk::CommandBufferLevel::PRIMARY,
+                    command_buffer_count: 1,
+                })
+                .map_err(|error| VulkanError::InitFailed(error.to_string()))?[0];
+            let fence = self
+                .device
+                .create_fence(&vk::FenceCreateInfo::default(), None)
+                .map_err(|error| VulkanError::InitFailed(error.to_string()))?;
+            Ok(Keepalive {
+                pipeline,
+                layout,
+                descriptor_set,
+                buffer,
+                memory,
+                command_buffer,
+                fence,
+                recorded: false,
+                recorded_rounds: 0,
+                submitted: false,
+            })
+        }
     }
 
     /// Run one tiny matmul and wait for it. The driver JITs the compute
@@ -1760,16 +2154,13 @@ impl VulkanContext {
                 let name = CStr::from_ptr(props.device_name.as_ptr())
                     .to_string_lossy()
                     .into_owned();
-                let queue_family = instance
-                    .get_physical_device_queue_family_properties(device)
-                    .iter()
-                    .enumerate()
-                    .find_map(|(index, family)| {
-                        family
-                            .queue_flags
-                            .contains(vk::QueueFlags::COMPUTE)
-                            .then_some(index as u32)
-                    });
+                let families = instance.get_physical_device_queue_family_properties(device);
+                let queue_family = families.iter().enumerate().find_map(|(index, family)| {
+                    family
+                        .queue_flags
+                        .contains(vk::QueueFlags::COMPUTE)
+                        .then_some(index as u32)
+                });
                 let Some(queue_family) = queue_family else {
                     continue;
                 };
@@ -1809,6 +2200,11 @@ impl VulkanContext {
                     );
 
                 candidates.push(DeviceCandidate {
+                    queue_counts: families
+                        .iter()
+                        .enumerate()
+                        .map(|(index, family)| (index as u32, family.queue_count))
+                        .collect(),
                     physical_device: device,
                     queue_family,
                     name,
@@ -1871,6 +2267,12 @@ impl VulkanContext {
     ) -> Result<DeviceResources, VulkanError> {
         let device = Self::create_device(instance, candidate)?;
         let queue = device.get_device_queue(candidate.queue_family, 0);
+        // The keep-alive wants a queue of its own. The device has to
+        // have one to spare.
+        let keepalive_queue = match candidate.queue_counts.get(candidate.queue_family as usize) {
+            Some(&(_, count)) if count > 1 => device.get_device_queue(candidate.queue_family, 1),
+            _ => queue,
+        };
         let (pipeline_layout, descriptor_set_layout, descriptor_pool, descriptor_set) =
             match Self::create_compute_pipeline(&device) {
                 Ok(resources) => resources,
@@ -1949,6 +2351,7 @@ impl VulkanContext {
             command_pool,
             command_buffer,
             fence,
+            keepalive_queue,
         })
     }
 
@@ -1956,13 +2359,19 @@ impl VulkanContext {
         instance: &ash::Instance,
         candidate: &DeviceCandidate,
     ) -> Result<ash::Device, VulkanError> {
-        let queue_priorities = [1.0f32];
+        // Two queues of the family: one for the real work, one for the
+        // keep-alive that keeps the device busy while the host computes.
+        let queue_count = match candidate.queue_counts.get(candidate.queue_family as usize) {
+            Some(&(_, count)) if count > 1 => 2,
+            _ => 1,
+        };
+        let queue_priorities = [1.0f32; 2];
         let queue_info = vk::DeviceQueueCreateInfo {
             s_type: vk::StructureType::DEVICE_QUEUE_CREATE_INFO,
             p_next: std::ptr::null(),
             flags: Default::default(),
             queue_family_index: candidate.queue_family,
-            queue_count: 1,
+            queue_count,
             p_queue_priorities: queue_priorities.as_ptr(),
         };
 
@@ -2855,6 +3264,7 @@ mod tests {
         limits.max_compute_work_group_count = [65_535, 65_535, 65_535];
         limits.max_compute_shared_memory_size = shared_bytes;
         DeviceCandidate {
+            queue_counts: Vec::new(),
             physical_device: vk::PhysicalDevice::null(),
             queue_family: 0,
             name: match device_type {

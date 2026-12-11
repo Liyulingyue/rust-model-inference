@@ -71,6 +71,7 @@ shader_names=(
     qwen4_hc_split_k
     qwen4_moe_route
     qwen4_moe_reduce
+    keepalive
     silu_mul
     add
     moe_reduce

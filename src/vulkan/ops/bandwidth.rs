@@ -89,6 +89,100 @@ mod tests {
         }
     }
 
+    /// The keep-alive: the work the device does while the host is busy.
+    ///
+    /// The device drops to a low clock when it has nothing to do, and the
+    /// wake-up costs more than the work itself: a read that takes 60
+    /// microseconds at full clock takes 450 after the device has been
+    /// idle for a millisecond. The keep-alive gives the device something
+    /// to do while the host is busy, and this measures what that is
+    /// worth.
+    ///
+    /// The measurement is a repeated read with an idle period between
+    /// the rounds, with and without a keep-alive covering the idle
+    /// period. The keep-alive's length is a round count, so the sweep
+    /// finds the count that covers the idle period.
+    #[test]
+    #[ignore = "requires a physical Vulkan device"]
+    fn the_keep_alive_holds_the_clock() {
+        let context = context();
+        let bytes = 64usize << 20;
+        let words = bytes / 4;
+        let mut layout = BatchedLinearLayout::new(1, 64, 64).unwrap();
+        layout.size = layout.size.max(4096 * 4 + 1024);
+        let mut runtime = BatchedLinearRuntime::with_layout(context, layout, 4).unwrap();
+        let mut buffers = UploadedBuffers::new(context);
+        let data = vec![0x5au8; bytes];
+        let buffer = buffers.upload(&data).unwrap();
+        let bindings: OperatorBindings = runtime
+            .ops
+            .bind_weight_buffers(&[buffer], &[GpuWeightFormat::Q8_0])
+            .unwrap();
+        let pipeline = runtime.ops.add_shader(BANDWIDTH_PROBE).unwrap();
+        let groups = (words / (64 * 64)).clamp(1, 4096);
+        let push = [
+            as_u32(words, "probe words").unwrap(),
+            0u32,
+            as_u32(groups, "probe groups").unwrap(),
+        ];
+        let dispatch = [as_u32(groups, "probe dispatch").unwrap(), 1, 1];
+
+        // The device's queues: one queue is one stream of work, and the
+        // keep-alive on it queues behind the real work instead of
+        // running beside it.
+        eprintln!("{}", context.queue_report());
+
+        // The keep-alive's length, measured.
+        for rounds in [1_000u32, 10_000, 100_000, 1_000_000] {
+            let start = std::time::Instant::now();
+            context.start_keepalive(rounds).unwrap();
+            context.wait_keepalive().unwrap();
+            eprintln!(
+                "keep-alive {rounds} rounds: {:.3} ms",
+                start.elapsed().as_secs_f64() * 1e3
+            );
+        }
+
+        // The measurement: rounds of one read each, with an idle
+        // period between them. The keep-alive covers the idle period.
+        let rounds = 20u64;
+        let idle_us = 1000u64;
+        for keepalive_rounds in [0u32, 10_000, 100_000, 1_000_000] {
+            let mut best = f64::INFINITY;
+            for _ in 0..3 {
+                let start = std::time::Instant::now();
+                for _ in 0..rounds {
+                    let commands = super::super::TokenCommands::begin(context).unwrap();
+                    runtime
+                        .ops
+                        .record_custom(&commands, pipeline, Some(bindings), &push, dispatch)
+                        .unwrap();
+                    commands.submit_and_wait().unwrap();
+                    if keepalive_rounds > 0 {
+                        context.start_keepalive(keepalive_rounds).unwrap();
+                    }
+                    let until =
+                        std::time::Instant::now() + std::time::Duration::from_micros(idle_us);
+                    while std::time::Instant::now() < until {
+                        std::hint::spin_loop();
+                    }
+                    if keepalive_rounds > 0 {
+                        context.wait_keepalive().unwrap();
+                    }
+                }
+                best = best.min(start.elapsed().as_secs_f64());
+            }
+            let total = (bytes as f64) * rounds as f64;
+            eprintln!(
+                "read with {idle_us} us idle, keep-alive {keepalive_rounds} rounds: \
+                 {rounds} rounds, {} MB in {:.4} ms = {:.1} GB/s",
+                total / 1e6,
+                best * 1e3,
+                total / best / 1e9,
+            );
+        }
+    }
+
     /// Does the driver take a plain file's descriptor?
     ///
     /// A file the device can page in would let the expert tables be read

@@ -283,6 +283,14 @@ impl VulkanAttention {
         if self.disabled {
             return Err("the device attention path is disabled".into());
         }
+        // The keep-alive from the last layer ends here, and a new one
+        // starts when this layer's projections are read back.
+        let keepalive = crate::vulkan::VulkanContext::keepalive_rounds();
+        if keepalive > 0 {
+            if let Err(error) = self.context.wait_keepalive() {
+                eprintln!("[Qwen4 Vulkan keep-alive] disabled: {error}");
+            }
+        }
         let started = std::time::Instant::now();
         let runtime = self
             .runtime
@@ -296,6 +304,11 @@ impl VulkanAttention {
             .map_err(|e| e.to_string())?;
         commands.submit_and_wait().map_err(|e| e.to_string())?;
         runtime.read(rows, q, k, v).map_err(|e| e.to_string())?;
+        if keepalive > 0 {
+            if let Err(error) = self.context.start_keepalive(keepalive) {
+                eprintln!("[Qwen4 Vulkan keep-alive] disabled: {error}");
+            }
+        }
         if std::env::var_os("RMI_COMPUTE_TRACE").is_some() {
             eprintln!(
                 "qwen4.attn layer={layer} backend=Vulkan rows={rows} elapsed_us={}",
@@ -424,6 +437,15 @@ impl VulkanMoe {
         if self.upload_only {
             return Ok(());
         }
+        // The keep-alive from the last layer ends here: the device has
+        // been busy while the host computed the rest of that layer, and
+        // it has to be free again before this layer's work is queued.
+        let keepalive = crate::vulkan::VulkanContext::keepalive_rounds();
+        if keepalive > 0 {
+            if let Err(error) = self.context.wait_keepalive() {
+                eprintln!("[Qwen4 Vulkan keep-alive] disabled: {error}");
+            }
+        }
         let started = std::time::Instant::now();
         let runtime = self
             .runtime
@@ -452,6 +474,15 @@ impl VulkanMoe {
             return Err("the device experts produced a non-finite output".into());
         }
         trace_router(runtime, layer, rows, position, input, output);
+        // The device goes back to work while the host computes the rest
+        // of the layer: the expert tables are 855 MB a layer, and the
+        // wake-up after an idle period costs more than the projections
+        // themselves.
+        if keepalive > 0 {
+            if let Err(error) = self.context.start_keepalive(keepalive) {
+                eprintln!("[Qwen4 Vulkan keep-alive] disabled: {error}");
+            }
+        }
         ComputePolicy::Auto.trace("qwen4.moe", UsedBackend::Vulkan, rows);
         if std::env::var_os("RMI_COMPUTE_TRACE").is_some() {
             eprintln!(
