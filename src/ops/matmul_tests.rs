@@ -7,7 +7,8 @@ use crate::ops::{
     f32_slice_to_f16, f32_to_f16, quantize_q8_0_into, rms_norm, rms_norm_inplace, rope_mrope,
     rope_neox_inplace, rope_norm, silu_inplace, silu_mul_approx_inplace, softmax_inplace,
     ssm_matvec, ssm_matvec_scaled, ssm_outer_product_update, sum_f32, sum_sq_centered_f32,
-    sum_sq_f32, sum_sq_f32_reference_order, vec_mad_f32, vec_mad_self_f32, vec_scale_f32,
+    sum_sq_centered_f32_ggml, sum_sq_f32, sum_sq_f32_reference_order, vec_mad_f32,
+    vec_mad_self_f32, vec_scale_f32,
 };
 use crate::{
     core::tensor::GGMLType,
@@ -723,6 +724,82 @@ fn sum_f32_propagates_nan_and_inf() {
     assert!(sum_f32(&[1.0, 2.0, nan]).is_nan());
     assert_eq!(sum_f32(&[1.0, 2.0, inf]), f64::INFINITY);
     assert_eq!(sum_f32(&[1.0, 2.0, -inf]), f64::NEG_INFINITY);
+}
+
+/// `sum_sq_centered_f32_ggml` reproduces llama.cpp's `ggml_vec_cvar_f32`,
+/// which reduces the squared deviations **inside the vector unit**: eight of
+/// them in f32 on AVX2, four on NEON, and only the per-group result reaches
+/// the f64 accumulator. The default `sum_sq_centered_f32` promotes every
+/// square to f64 instead, which is more accurate but a different order.
+///
+/// The reference here mirrors that dispatch, so the assertion pins the
+/// function to ggml's own arithmetic on whichever ISA the machine has
+/// rather than to "some other order". It is the opt-in entry point for a
+/// parity harness or a diagnostic; no production path uses it
+/// (`docs/develop/GGML_PARITY_BOUNDARY.md`).
+#[test]
+fn sum_sq_centered_f32_ggml_follows_ggmls_vector_reduction() {
+    let group_width = if cfg!(target_arch = "x86_64") && crate::ops::has_avx2_fma() {
+        8
+    } else if cfg!(target_arch = "aarch64") && crate::ops::has_neon() {
+        4
+    } else {
+        1
+    };
+    for &len in &[8usize, 12, 16, 33, 64, 128, 577, 1024] {
+        let values: Vec<f32> = (0..len).map(|i| (i as f32 * 0.013).sin() * 2.5).collect();
+        for &mean in &[0.0f32, 1.5, -1000.0] {
+            let mut expected = 0.0f64;
+            // The vector path takes whole groups; the tail goes through the
+            // scalar fallback, one square promoted to f64 at a time.
+            let grouped = len - len % group_width;
+            let mut index = 0;
+            while index < grouped {
+                let squares: Vec<f32> = values[index..index + group_width]
+                    .iter()
+                    .map(|&value| {
+                        let deviation = value - mean;
+                        deviation * deviation
+                    })
+                    .collect();
+                match group_width {
+                    8 => {
+                        // ggml's AVX2 tree: (s0+s4)+(s2+s6) then (s1+s5)+(s3+s7).
+                        let half = [
+                            squares[0] + squares[4],
+                            squares[1] + squares[5],
+                            squares[2] + squares[6],
+                            squares[3] + squares[7],
+                        ];
+                        expected += f64::from((half[0] + half[2]) + (half[1] + half[3]));
+                    }
+                    4 => {
+                        // NEON's `vaddvq_f32` reduces pairwise: (s0+s1)+(s2+s3).
+                        expected +=
+                            f64::from((squares[0] + squares[1]) + (squares[2] + squares[3]));
+                    }
+                    _ => {
+                        for square in squares {
+                            expected += f64::from(square);
+                        }
+                    }
+                }
+                index += group_width;
+            }
+            while index < len {
+                let deviation = values[index] - mean;
+                expected += f64::from(deviation * deviation);
+                index += 1;
+            }
+            let actual = sum_sq_centered_f32_ggml(&values, mean);
+            assert_eq!(
+                actual.to_bits(),
+                expected.to_bits(),
+                "sum_sq_centered_f32_ggml mismatch at len={len}, mean={mean}, \
+                 group={group_width}: actual={actual:?}, expected={expected:?}",
+            );
+        }
+    }
 }
 
 /// `sum_sq_centered_f32(x, mean) = Σ (xᵢ - mean)²` as f64。bit-exact 标量参考对照。

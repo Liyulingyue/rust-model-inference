@@ -125,6 +125,13 @@ BE 回落 scalar。`f32_slice` 在对齐 LE 上仍零拷贝，否则一次性解
 `core::loader::tests::static_f32_weight_borrows_aligned_source_and_preserves_matmul`
 抓到。现在非借用路径解码成 owned `QuantizedTensor::F32`，借用路径保留零拷贝与对齐检查。
 
+**连带结案**（#309，`b22bf0a5`）：Vela3 的 F32 权重路径原先每次投影都整份拷贝 ——
+`tensor.rs` 的 `linear()` / `linear_lora()` 走 `QuantizedTensor::from_bytes`，而 F32
+变体当时会 `collect()` 成 `Vec<f32>`，`d3.rs` 的 `project()` 每层每投影调一次 ⇒ F32
+诊断变体（`vela3-d3-lite-f32` 等）反复拷贝整份权重。`from_bytes` 改成返回借字节的
+`F32Bytes` 之后，这条路径也一并没了。`F32 { data: Vec<f32> }` 只留给"运行时构造
+矩阵"的调用方。
+
 ### 1.7 Breeze 的 Q8_0 没有 ground truth，只能接受 ≤ 1 ULP 的漂移
 
 BF16 / F16 / F32 的 bit-exact 是硬约束；Q8_0 没有 ground truth（量化本身有损），
@@ -146,7 +153,21 @@ mantissa 精度 + exponent bias 不同。这是**听感 vs 数值精度**的张�
 / 参考实现大概率用 BF16 模拟精度，F16 路径数学上不对但听感更「干净」—— 根因要在
 BF16 / F32 路径上找。
 
-### 1.9 `f32_at` 逐字节取值在 LE 上**没有**被折回一次 32 位读取
+### 1.9 「共享核」与「模型自己的核」逐位相同的前提是**舍入结构**相同
+
+两个 kernel 想逐位相同，光看 GLSL 源码不够 —— 要看**编译出来的 SPIR-V**。
+PiVo 的 `pivo_linear.comp` 写的是 `sum += value * weight`，编出来是
+`OpFMul` + `OpFAdd`（两次舍入）；共享的 `float_matmul_tiled.comp` 写的是
+`fma(w, x, acc)`，编出来是 `OpExtInst Fma`（一次舍入）；
+`float_matmul_small.comp` 除了 FMA 还多一次 32 lane 的树形归约
+（`OpFAdd` 逐层折半），求和的**顺序**也变了。
+
+⇒ **换用共享核就不可能与原核逐位相同**，除非原核也恰好是 FMA 且同样顺序。
+判断办法：`spirv-dis shaders/bin/<name>.spv | grep -E 'OpFMul|OpFAdd|Fma'`。
+这决定了一条性能改动能不能保住「设备与宿主帧数一致」这种硬门禁：
+PiVo 的帧时长舍入余量只有 0.0024 帧，换核就是把门禁架在 ULP 上。
+
+### 1.10 `f32_at` 逐字节取值在 LE 上**没有**被折回一次 32 位读取
 
 `f32_at` 逐元素走 `f32::from_le_bytes`；LE 上编译器**应该**把它降成 unaligned load，
 但实测没有。microbench（`ops::kernel::f32::microbench`，2048×2048 权重、单行、
@@ -165,6 +186,83 @@ oracle 对拍要用的那两条）。
 **修法**：`f32_at` 改成用 `u32::from_le_bytes` 取字再 `f32::from_bits` 重解释
 （与 `f32::from_le_bytes` **逐位同值**，只是少四次边界检查与四次字节取指）。
 **BE 上语义不变**（`u32::from_le_bytes` 在 BE 上做字节交换）。
+
+### 1.10 与 llama.cpp 逐位一致不是免费的：得逐个算子对齐**舍入路径**，而且值不值得要单独算账
+
+Jina v5 Omni 的音频塔（`qwen2.5o` 投影，32 层 transformer）在 2026-12-10 试过与
+llama.cpp `b96806d` **逐位相同**（750 × 1024 = 768,000 个投影 F32 原始位全同）。
+**过程中每一个「看起来无所谓」的舍入选择都会放大成 1e-3 的相对误差**，因为 32 层
+会把 1 ULP 的层归一化差放大两个数量级。逐个算子的账：
+
+| 算子 | 与 llama.cpp 一致的细节 | 差 1 ULP 的后果 | 这一条**是**行为修复还是对齐 |
+|---|---|---|---|
+| mel 取帧 | **Whisper 预处理器**：起点反射 `n_fft/2`，尾部补 **30 s 静音**，帧数 = `(N+480000)/160+1`，归一化用**整段**的最大值，按 3000 帧切块 | 尾块整段错（不是末位差） | **行为修复**：仓库原本用 qwen3a 那套，尾块是「复制最后一帧」，投影 5.53 vs 2.46，相关 0.46 |
+| mel 前端（hann / 滤波器组） | `0.5*(1-cosf(2πi/400))` 的 f32 乘法、`m/lin_slope` 而不是 `m*(200/3)`、`mel_pts[i] = m_hi*(i/(n+1))` 的括号位置 | 滤波器权重差 1 ULP ⇒ 整条 mel 差 1e-7 | 对齐 |
+| mel FFT | **不许用 FMA**（`mul_add` → 分离的乘加）、蝶形的加法顺序、`sin/cos` 表用同一个 `sinf/cosf` | FFT 差 1 ULP ⇒ mel 差 1e-7 | 对齐，而且**更慢**（融合乘加少一条指令） |
+| mel 滤波器求和 | 4 个乘积先在 f32 里相加，再加到 f64 累加器 | 静音帧的 `-7.2247` 对不上 | 对齐 |
+| 层归一化 | 均值 = **f32 化后的和**再在 **f32** 里除以 n；方差走 `ggml_vec_cvar_f32` 的 **f32 树形**归约 | 层归一化差 5e-7 ⇒ 32 层后投影差 1e-3 | 对齐，而且方差那条**更不准**（仓库的 f64 promote 才是更准的） |
+| F16 投影 | 激活先舍入到 F16，乘积按 `ggml_vec_dot_f16` 的顺序累加 | Q/K/V 差 1.8e-6 ⇒ 注意力差 1.3e-4 | 对齐 |
+| 注意力点积 | `ggml_vec_dot_f32` 的四累加器 AVX2 顺序 | 同上 | 对齐 |
+
+**账算完之后结论是：不值得。** 全部纯对齐项一起上，投影与 llama.cpp 的关系是
+**余弦 0.9999987、相对 L2 1.6e-3**；再把整条 e2e 管线跑完（`--embedding --audio`，
+1024 维最终 embedding，拿「对齐版」当 llama.cpp 一侧），**余弦 0.999943、相对 L2
+1.07e-2** —— LLM 把 soft token 的偏差放大了约 7 倍，但余弦 0.99994 在检索里仍然是
+同一个向量。而对齐要付 mel 里少一次 FMA 融合（30 s 音频的 mel 146.55 ms 对 145.93 ms，
+整条音频塔 88.55 s ⇒ **0.0007%**）加上一个更不准的方差归约。
+
+**「真的裂变」长什么样**：修 mel 预处理器之前（尾块用「复制最后一帧」而不是静音）的
+同一条 e2e 管线，余弦是 **0.511** —— 几乎是另一个方向的向量。0.99994 与 0.511 之间
+的差距，就是「与参考对齐」与「与参考对错了」之间的差距。
+
+按 [`GGML_PARITY_BOUNDARY.md`](GGML_PARITY_BOUNDARY.md) 的原则——**不对齐没有产生
+问题就不该对齐，不管模型是否声明对齐 ggml**——音频塔保留仓库自己的算术，**逐位一致
+不是它的判据**，判据改成误差预算（相对 L2 ≤ 5e-3、余弦 ≥ 0.9999，实测 1.6e-3 /
+0.9999987）。
+
+**留下的**：mel 取帧那一处行为修复，以及两个 opt-in 的 ggml 入口
+（`ops::sum_sq_centered_f32_ggml`、`F16Kernel::forward_prepared_ggml`），后者留给
+对拍与诊断用。
+
+**顺带一条方法论**：位级一致**不是**「把公式抄对」就够了，而是**把每一步的中间精度
+抄对**——但抄对了也只是**另一种**算术，要不要抄是另一个问题。
+
+> **ISA 依赖**：llama.cpp 的归约顺序随编译目标变（AVX2 / SSE2 / NEON 各一套），
+> 所以 oracle 必须与仓库的**运行时派发**用同一套 ISA——x86-64 上就是**别关
+> `GGML_NATIVE`**。这与 BERT 家族那个**标量** oracle 的要求正好相反
+> （见 [`tools/oracle/jina_bert_v2/README.md`](../../tools/oracle/jina_bert_v2/README.md)）。
+
+### 1.11 Jina 音频塔：两条都不追，判据落在效果上
+
+Jina v5 Omni 的音频塔这一轮，两条都**不去追**：
+
+- **官方实现**（jina 的 HF `WhisperFeatureExtractor` + `WhisperEncoder`）没跑。按
+  `GGML_PARITY_BOUNDARY.md` 的权威顺序它排第一，但本仓库对 Jina v5 Omni 声明的参考
+  就是 `llama.cpp @ b96806d`（`docs/MODEL_LIST.md`），而且**效果已经对了**：e2e 最终
+  embedding 与 llama.cpp 一侧余弦 0.99994（§1.10）。为了换一个更"权威"的数字去拉
+  官方权重 + torch，投入与收益不成比例 —— 与 §2.4 撤销 Qwen3 那条计划是同一个判断。
+- **llama.cpp 的逐位一致**也没追（§1.10 的账）：对齐要付 mel 少一次 FMA 融合与一个
+  更不准的方差归约，行为收益是 0。
+
+**判据落在效果上**：音频编码器相对 L2 ≤ 5e-3、余弦 ≥ 0.9999（实测 1.6e-3 /
+0.9999987），e2e 最终 embedding 与 llama.cpp 一侧余弦 0.99994。
+
+### 1.12 转写 ggml 的 `fma` 时，Rust 的 `mul_add` 和 ACLE 的 `fma` 参数顺序是**反的**
+
+`ggml_v_expf` 的 ACLE 写法是 `fma(a, b, c)` = `a + b * c`，而 Rust 的
+`a.mul_add(b, c)` = `a * b + c`。**照抄 ggml 的表达式而不换算参数顺序，整条多项式
+就反了。**
+
+`exp_ggml_scalar` 的第一版就是这么错的：`z = R * x + LOG2E`（应该是
+`x * log2(e) + R`），四个多项式项也整体反了 ⇒ `silu_ggml` 在 x86 上**把激活整个
+跳过**（conv/gate 的输出差 23% / 18%）。修法是每一处都写成 `b.mul_add(c, a)`，
+并把这一条钉在函数注释里（PR #306，`d6a46996`）。
+
+**为什么值得单列**：这个错**不会**表现为"精度差一点"，而是表现为"某一层算错了"——
+在 x86 上（AVX2 路径与标量路径分叉）只有一部分机器受影响，很容易被当成数值噪声
+放过。**教训**：从 C/ACLE 往 Rust 转写任何 `fma` 时，先把参数顺序换算成
+`a + b*c` 的形式再写，并准备一个"激活有没有被跳过"这种**结构性**检查，而不是只看
+误差大小。
 
 ---
 
@@ -259,6 +357,64 @@ bytes）**不成立**：2026-11-05 在 aarch64 主机上复验，CPU 侧 greedy 
 
 证据在 `tools/oracle/pr169/verification.json` 的
 `occamy_reverification_2026_11_05.cpu_vs_device` 与 README 的同名小节。
+
+### 2.6 对拍的第一步是「让 oracle 能 dump 中间量」
+
+Jina 音频塔那次的教训：**没有中间量 dump，就只能猜**。旧 TODO 记的「dump 不可信」
+（`ggml_set_input` 之后 buffer 被 allocator 复用，读到脏数据）其实**只对图里的张量
+成立**——**mel 是 host 内存**（`mtmd_audio_mel::data` 是 `std::vector<float>`），
+在预处理器内部 dump 是零难度的。
+
+于是拆成两把刀：
+
+| 刀 | 位置 | 拿到什么 |
+|---|---|---|
+| `mtmd-audio-mel-dump.patch` | `log_mel_spectrogram` 内（归一化前/后各一次）+ 预处理器入口 | mel 的**原始位**、hann 窗、滤波器组、输入 PCM |
+| `mtmd-graph-dump.patch` | `clip_graph::cb()` 里 `ggml_set_output` + 图算完后逐节点 dump | `after_conv1d` / `Qcur` / `kqv_out` / `attn_out` / `layer_out` / `projected` 等命名张量 |
+
+**逐层定位比端到端对照值钱得多**：端到端只给你「768,000 个值里 767,964 个不同」，
+逐层给你「层 0 的层归一化输入差多少、层 0 的 Q 投影差 1.8e-6、层 0 的注意力输出
+差 1.3e-4」⇒ 分歧点一眼可见。
+
+**为什么两个 dump 都要**：mel dump 定位**前端**（取帧、归一化、滤波器），图 dump 定位
+**塔内**（卷积、层归一化、注意力、投影）。只有图 dump 时，mel 只能靠「投影差多少」
+反推；只有 mel dump 时，塔内的差异没法归因。
+
+### 2.7 oracle 的**构建标志**也是契约的一部分
+
+同一天、同一个 commit、同一份权重、同一段 WAV，两次 oracle 跑出来的投影**不一样**——
+差别只有 cmake 的一个开关。
+
+`ggml/src/ggml-cpu/ggml-cpu.c` 的 `ggml_compute_forward_mul_mat` 开头有：
+
+```c
+#if GGML_USE_LLAMAFILE
+    if (llamafile_sgemm(params, ne01, ne11, ne00/ggml_blck_size(src0->type), ...))
+        goto UseGgmlGemm1;
+#endif
+```
+
+llamafile 的 sgemm **接管 F16 权重 × F32 激活的投影**，于是这一层走的是它自己的打包与
+累加顺序，而不是 `ggml_vec_dot_f16`。开着它，oracle 量的就是**另一份算术**。
+
+| oracle 构建 | 投影与仓库的关系（在仓库侧对齐到逐位的那版上测） |
+|---|---|
+| `GGML_LLAMAFILE=ON`（默认） | ✗ 767,959 / 768,000 不同，最大绝对差 1.11e-1（尺度 42.5） |
+| `GGML_LLAMAFILE=OFF` | ✓ 768,000 / 768,000 全同 |
+
+**排查这类"差一点点"时的顺序**：先确认 **oracle 侧**的构建与配方一致（这是最容易
+漏的一环，因为它不报错、只是数不一样），再怀疑仓库侧。本次先回退仓库侧的全部改动
+复跑（仍然失败）⇒ 一次就把范围缩到 oracle 构建；再逐个开关二分 ⇒ 锁定 LLAMAFILE。
+
+同一个开关对 BERT 那个**标量** oracle 也重要（那边要 `-U__SSE2__` 关掉全部 ISA），
+两条规则的方向**相反**：音频塔要**用**本机 ISA（`GGML_NATIVE` 保持默认 ON），BERT
+要**不用**。写配方时把这一条和它**为什么**一起写下来，否则下一个人照着跑会得到
+"几乎一样但就是不相同"的结果，然后怀疑仓库坏了。
+
+> **注意**：现在音频塔不再与 llama.cpp 逐位对齐（见 §1.10 的账），但这个开关**照样
+> 要关**——开着 llamafile 时 oracle 自己就会偏掉 1.11e-1，与整条塔的误差预算同阶，
+> 会把预算测歪。
+
 
 ---
 
@@ -581,7 +737,65 @@ Q8_0 档不受影响（128×128 / 2 步 denoise 1.85~1.87 s，三次一致）。
 128×128 / 2 步的 denoise 量到过 **1.86 s / 3.37 s / 8.35 s** 三次 ⇒ **性能数字
 必须多次测量**，单次读数不能写进文档。
 
+### 3.13 三个 `exp` 实现的饱和边界各不相同，但**不该**把它们对齐
+
+仓库里同时存在三个 `exp` 实现，饱和边界各不相同：
+
+| | x86 CPU（`exp_approx_avx2`） | ARM NEON | Vulkan shader（SiLU 路径 mode 0） |
+|---|---|---|---|
+| 入参处理 | clamp ±88（`FAST_EXP_CLAMP`） | **不 clamp**，`\|n\| > 126` 走慢路径 | clamp ±80（补偿算法要 `1/den` 保持正规数） |
+| 饱和后的值 | 一律 `1.6516363e38` | 跟随 `exp` 到最后一个有限 f32 | `5.5406225e34` |
+
+实测：x86 与 Intel iGPU 两列在**本机**测，NEON 一列是 aarch64 上的既有记录。
+
+**为什么不动它**：`exp_approx_avx2` 只有四个调用点、三个函数，且每个入参都被上游
+夹住了 —— `softmax` 先减行最大值（入参恒 ≤ 0）、`tanh` 先 clamp 到 ±10（入参恒在
+±20 内）、`silu` / `silu_mul` 的入参是 `-x`（无界，但只在 `x < −88` 处碰到 clamp，
+结果从 `-0` 变成 `x · 6.0546e-39`，即门控值自身的 2^-127）。⇒ 两种差异在模型里
+都看不见，**内核不动**。
+
+**不选"把 x86 也收到 ±80"的理由**：那能让 x86 在 `gate < −80` 也与 shader 逐位一致，
+但代价是 `(−88, −80)` 区间里 x86 SiLU lane 的相对误差从 −81 处的约 2 倍涨到 −88 处的
+约 3000 倍；而换来的"一致"只发生在双方结果都不超过 `|x| · 1.8e-35` 的区间。
+**不选"镜像 NEON 慢路径"的理由**：只是把那些 `x · 6e-39` 的 lane 变成标量尾部 lane
+已经给出的 `-0`。
+
+顺带在这轮里查出并修掉两件事：x86 上的守卫测试
+`avx2_exp_stays_finite_above_the_clamp` 本身就是红的（它的后 4 个参数落在标量尾部、
+走精确 `exp`，`exp(100) = inf` 触发它自己的断言）—— 该模块只在 x86_64 编译，CI 的
+过滤串又没跑到它，所以一直没人看见；以及 CI 的过滤串没覆盖到该模块。
+
+> 原始记录（含逐位测量的完整表格）见远端分支 `origin/docs/todo-083-kquant-hsum`
+> 的 TODO.md 改动；那一条已从 `TODO.md` 结案移出。
+
 ---
+
+### 3.13 设备路径的成本常常在**每次 dispatch**，不在算术
+
+PiVo 的编码器在设备上比宿主快，但原因不是设备算得快，而是：
+**边际成本**（每 token）设备 0.050 ms、宿主 0.113 ms；**固定成本**
+（1 token、几乎无活）设备 1.56 ms —— 那是 67 次 dispatch，≈23 µs/次。
+
+⇒ 优化设备路径前先量**固定成本**和**边际成本**两段，别只看总时间。
+手段：让宿主与设备在**同一个循环里**交替计时（时钟/功耗变化同时影响两边），
+取**最小值**而不是中位数 —— 核显上两次运行的差距能到 2×，中位数会把
+「机器当时在干什么」一起测进去。
+
+⇒ 每次 dispatch 后面那一次 `compute_barrier`（compute→compute 的全局屏障）
+是固定成本的一半：临时去掉后 67 次 dispatch 从 1.56 ms 降到 0.98 ms，
+而且**工作集越大省得越多**（21 token 省 1.20 ms，400 token 省 2.88 ms）。
+屏障不能整体删（去掉后结果会错，端到端从 1.009× 变成 1.431×），只能按依赖收窄。
+
+⇒ **这套数字必须标明 GPU 是共享内存还是独立显卡**（2026-12-10 补测）。
+同一块 PiVo 在核显（MTL，共享内存）和独显（RTX 3060 Ti）上：
+宿主的边际成本几乎不变（0.113 vs 0.108 ms/token，宿主本来就是 CPU），
+而**设备的边际成本差 5.5 倍**（0.050 → 0.009 ms/token，设备便宜 12× 而不是 2.2×）、
+固定成本差 2.3 倍（1.56 → 0.69 ms，每次 dispatch 23 µs → 10 µs）、
+交叉点从 ~70 token 提前到 ~7 token。端到端反而几乎不变（1.009×/0.998× →
+1.049×/0.991×），因为 encoder 只占一句话的 3–12%，大头是 vocoder 那条串行的
+FARGAN 循环。
+⇒ 推论：**「设备比宿主快/慢」这种结论不带硬件类别就没有意义** —— 共享内存的核显
+和独显量到的是两件事；而端到端持平的结论在两种硬件上都成立，说明瓶颈在别处。
 
 ## 4. 流程与工具
 
@@ -706,6 +920,110 @@ Vulkan job 加了两条 `cargo check --locked --all-targets`（默认特性 + �
 
 **注意**：example 文件顶部虽有 `#![cfg(feature = "vulkan")]`，但那样整个 crate 会被
 cfg 空、`main` 消失，反而报 E0601 ⇒ 必须用 `required-features` 而不是文件内 cfg。
+
+### 4.9 llama trunk 的 per-token 循环审计：结论是「已经全是 SIMD」
+
+逐个审计 `src/models/llama/trunk/forward.rs` 里 per-token × per-layer 的算子：
+RMS norm grouped、Q8_0 / Q8_K 量化、BF16 × Q8 matmul、RoPE、KV 写入（F32 / F16）、
+Attention（F16 / F32）、残差加、silu_mul **本来就走 SIMD**。两处例外已修：
+
+- `embedding_scale` 的标量 `for v in x.iter_mut() { *v *= scale; }` → `vec_scale_f32`
+  （每个 token 省约 1.3 µs @ n_embd=1536，对总推理时间 < 0.1%）；
+- KV cache / scores 的缓冲尺寸从写死的 `512.min(cfg.n_ctx)` 改成
+  `cfg.n_ctx.min(max_context)`，并加了 `--max-context` CLI 参数（默认 8192）。
+
+**剩下的不是 SIMD 缺口**：autoregressive decode 时 per-row attention 是 sequential
+（依赖前面 token 的 KV），SIMD 不能跨 token 加速 ⇒ 那是 **batched prefill** 的事。
+同理，解码时 `n_out=1` 让所有 matmul kernel 的「按 n_out 切 rows」内并行失效
+（线程利用率 12.5%，1/8）——**这才是 autoregressive decode 慢的真凶**，不是 SIMD 缺位；
+llama.cpp 同样慢，别为了这个去换 kernel。
+
+### 4.10 token 维寄存器分块：让一次权重载入服务多个 token
+
+`BF16Kernel::forward_batched` / `F16Kernel::forward_batched` 原本是
+`for token in 0..n_tokens { self.forward(...) }` ⇒ 每个 token 重新载入一遍权重，
+权重流量是结果字节数的 n_tokens 倍。图像编辑的文本编码与去噪合计占端到端 ~95% 的
+时间，而算力利用率只有峰值的 ~11%——**不是算不动，是权重搬不过来**。
+
+三条路，只有一条可行：
+
+1. **在 kernel 内加 token 分块入口**（采用）：新增
+   `forward_batched_tiled(&self, input, output, n_in, n_out, ith, nth)`，对每个权重行
+   一次载入后用 NR 组累加器算 NR 个 token；调用方从「按 token 分区」改成「按行分区」。
+2. **调用方自建分块缓冲**：不改 kernel，把 NR 个 token 的输入打包成一行 ⇒ 权重布局
+   不匹配，等于把权重复制 NR 份。**不可行**。
+3. **转置权重为 token-major**：一次性重排权重，改动面大、加载变慢，且对 mmap 的 GGUF
+   不友好。
+
+**关键**：分块是纯粹的访存优化，不改权重精度、不改输入精度、不改累加顺序之外的任何
+数学 ⇒ **不触碰任何逐位对齐契约**（与仓库「重结合可以、近似不行」的原则相容）。
+
+**结果**（Apple M3 Max，kernel microbenchmark，32×2048×2048，10 次中位数）：aarch64 NEON
+的 BF16 四 token 分块 **3.48×**、F32 的 2D blocking + 4-token 权重复用 **3.69×**，
+两者输出**逐位相同**；F16 由通用 token-tiled 路径覆盖；x86 AVX2 侧同样已落地。
+
+**注意**：调用方改成按行分区后 dispatch 次数会变多（QKV 从 1 次变 3 次），净收益要连着
+dispatch 开销一起算。Q8_0 路径（`q8_0::dispatch`）已经按 NRC4 一次算 4 个**输出行**
+——那是正交的另一个分块维度，缺的是复用同一权重的**多个输入行**。
+
+**剩余**：AuK 的同类问题（`linear_into` 一调一次 token）仍在 TODO 的 Low Priority
+清单里，两条应共用同一个 kernel 侧分块实现。
+
+### 4.11 同名不同义的 `_ggml`：第一步是查调用点，不是比语义
+
+仓库里有几处**同名但语义不同**的 `_ggml` 函数（ops/ 层一份、模型目录里一份），
+[`GGML_PARITY_BOUNDARY.md`](GGML_PARITY_BOUNDARY.md) 的表把它们列成"值得评估合并"。
+评估的第一步不是比语义，是**grep 调用点**：falcon_h1 那份里的 `silu_ggml` /
+`softmax_ggml_inplace` / `v_expf_scalar` **一个调用点都没有** —— falcon 的三个激活
+点（conv 后、z-gate、FFN swiglu）走的是 `crate::ops::silu`，注意力走自己的路径
+⇒ 它们是**死代码**，
+删掉零风险，也不用去纠结"哪份语义对"。顺带查出一件事实：那个 `v_expf_scalar` 与
+ops/ 层的 `exp_ggml_scalar` **逐位相同**（3M 随机值 + 边界值实测 0 差异），
+而文档上一度把它写成"falcon 的 `silu_ggml` 走 AVX2 的 `v_silu`" —— 那是错的。
+
+还有一件更要紧的事：**falcon 现在用的 `crate::ops::silu`（libm `expf`）是对的**，
+换成那份多项式反而会破坏一致性 —— falcon 的 oracle 是标量构建
+（`build_llama_oracle.sh`：`-U__SSE2__` + AVX2/FMA/AVX512 全关），那个构建下
+ggml 的 `ggml_vec_silu_f32` 整个落到 libm 尾巴。所以"更精确"的那份多项式在这里是
+**对不上**的：它对的是 NEON/AVX2+FMA，不是 falcon 的 oracle。Mamba-2 的递归会放大
+1 ULP，这条尤其不能动。
+
+真正有调用点的是 `dot_f16_ggml`：falcon 那份是 4 个 f32 累加器（32 宽一组）加
+`(acc0+acc2)+(acc1+acc3)` 归约、尾巴用 f64 累加，更接近 ggml 的 `ggml_vec_dot_f16`；
+ops/ 层那支是单累加器 + f32 尾巴，**hy_simulmt 在用后者**。⇒ 这不是"两份重复实现"，
+是**两个不同的数值契约**：统一它就等于改 hy_simulmt 的数值 ⇒ 要在能跑它 oracle 的
+机器上做。
+
+**教训**：看到"同名不同义"先 grep 调用点。死代码删掉就完了；活代码要先问"谁的契约是
+对外承诺的那个"（谁被 oracle 钉住），再问"换契约要重跑谁的 oracle"。本次两条都留了
+记录，没有在只有一台机器的情况下动数值。
+
+### 4.12 验证"两份实现逐位相同"的程序，自己会掉进同一个坑
+
+上面那个"逐位相同"的结论，最初是靠一个临时 Rust 程序比出来的。这个程序自己犯了
+**被验证对象身上那个错**：把上游的融合乘加写成了未融合的 `a + b * c`
+（上游是 `vfmaq_f32(a,b,c) = a + b*c`，Rust 里对应 `b.mul_add(c, a)`；写成
+`a + b * c` 就多了一次舍入）。第一版程序因此报出"AVX2 与 NEON 的多项式 230 万 /
+300 万 不是逐位相同"，据此差点把结论写成"x86 用的是不同的多项式"。
+
+改对之后（3.19M lane 样本 + `|x| = 86..130` 边界扫描 + 整组溢出 + 单 lane 溢出）：
+**AVX2 与 NEON 的系数与结合顺序其实完全一样**，仓库的标量版与两者**逐位相同**
+（全部 0 差异）；真正的差别只有 SSE2 且无 FMA 那一支（上游 `MADD128` 未融合，
+712 / 3.19M 个样本不同）与 AVX512（上游用 `scalef`，结构不同）。
+
+**教训**：
+
+- **验"逐位相同"的工具，本身要先被验一次**。写完比对程序，先拿**已知相同**的两份
+  实现（比如同一份代码的两个副本）跑一遍，确认它报 0 差异；再拿**已知不同**的两份
+  跑一遍，确认它报有差异。一个从没报过错的比对程序，和一个从没报过错的测试一样，
+  不能作为证据。
+- **"上游 x86 与 ARM 不同"这类说法，要指到具体哪一行**。上游 `vec.h` 里
+  `ggml_v_expf` 的系数在 NEON / AVX2 / SSE2 / AVX512 四个分支里**是同一套**，
+  差别在融合与否、组宽度、以及 AVX512 的 `scalef`。写"用不同的多项式"会把人引向
+  错误的动作（去抄一份"x86 多项式"），而真正要对齐的是**某个具体构建**的行为。
+- 顺带查实一件一直写着但没验过的事：上游的快路径 `k + j*k` 与溢出路径 `k + k*j`
+  **是同一个数**（1.04M 样本 0 差异），所以"组语义"（整组一起决定走哪条路）**不改变
+  任何一个 bit** —— 仓库的标量版按元素决定，与上游的按组决定结果一致。
 
 ---
 

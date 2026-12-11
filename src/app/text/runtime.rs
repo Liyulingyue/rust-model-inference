@@ -266,6 +266,14 @@ pub(crate) fn build_text_runtime_with_media(
     let policy = options.compute;
     policy.check_build()?;
     policy.validate_text_arch(arch)?;
+    if arch == "qwen4exp"
+        && options.mtp_draft > 0
+        && policy == crate::compute::ComputePolicy::Vulkan
+    {
+        return Err(
+            "Qwen4 --mtp-draft requires --compute cpu or auto; strict Vulkan is unsupported".into(),
+        );
+    }
     if policy == crate::compute::ComputePolicy::Vulkan
         && options.mmproj.is_some()
         && !vulkan_allows_images(arch)
@@ -329,7 +337,10 @@ pub(crate) fn build_text_runtime_with_media(
         // qwen3, minus the vision path. qwen2vl / qwen3vlmoe add their own
         // projector family, which the image path handles.
         Box::new(Qwen3TextRuntime::new_with_media(options, media)?)
-    } else if matches!(arch, "qwen35" | "qwen35moe" | "edge0" | "sensenova_loop") {
+    } else if matches!(
+        arch,
+        "qwen35" | "qwen35moe" | "qwen4exp" | "edge0" | "sensenova_loop"
+    ) {
         Box::new(HybridTextRuntime::new(options)?)
     } else if arch == "lfm2moe" {
         Box::new(Lfm2MoeTextRuntime::new(options)?)
@@ -380,6 +391,9 @@ impl TextRuntime for ComputeTextRuntime {
     }
     fn context_length(&self) -> usize {
         self.inner.context_length()
+    }
+    fn validate_temperature(&self, temperature: f32) -> Result<(), String> {
+        self.inner.validate_temperature(temperature)
     }
     fn fork_audio_scorer(&self) -> Option<Box<dyn TextRuntime>> {
         Some(Box::new(Self {
@@ -1445,6 +1459,9 @@ impl HybridTextRuntime {
             .ok_or("the target model has no token_embd.weight for the DSpark sidecar")?;
         }
         let mut model = crate::models::hybrid::HybridTextModel::from_source(source.as_ref())?;
+        if arch == "qwen4exp" && options.mtp_draft > 0 && !model.trunk().has_mtp_head() {
+            return Err("--mtp-draft needs a checkpoint with an MTP draft head".into());
+        }
         if options.compute == crate::compute::ComputePolicy::Vulkan {
             let capacity = options.capacity_for(model.trunk().config.n_ctx);
             crate::models::qwen35::trunk::HybridSession::new_with_compute(
@@ -1485,9 +1502,16 @@ impl TextRuntime for HybridTextRuntime {
     fn context_length(&self) -> usize {
         self.model
             .lock()
-            .map(|model| model.trunk().config.n_ctx)
+            .map(|model| model.trunk().config.context_limit())
             .unwrap_or(0)
             .min(self.max_context)
+    }
+
+    fn validate_temperature(&self, temperature: f32) -> Result<(), String> {
+        if self.arch == "qwen4exp" && self.mtp_draft > 0 && temperature != 0.0 {
+            return Err("--mtp-draft needs greedy decoding (temperature 0)".into());
+        }
+        Ok(())
     }
 
     fn validate_request(
@@ -1498,6 +1522,9 @@ impl TextRuntime for HybridTextRuntime {
     ) -> Result<(), String> {
         let mut prompt_len = token_ids.len();
         if !images.is_empty() {
+            if self.arch == "qwen4exp" && self.mtp_draft > 0 {
+                return Err("--mtp-draft needs a text-only prompt".into());
+            }
             if self.compute == crate::compute::ComputePolicy::Vulkan
                 && !vulkan_allows_images(&self.arch)
             {
@@ -1578,6 +1605,12 @@ impl TextRuntime for HybridTextRuntime {
     ) -> Result<GeneratedText, String> {
         let _scope = self.compute.enter_legacy_scope();
         self.validate_request(&request.token_ids, &request.images, request.max_new_tokens)?;
+        // A Qwen4 request must not silently fall back to plain decoding when
+        // the server was started with --mtp-draft.
+        self.validate_temperature(request.sampling.temperature)?;
+        if self.arch == "qwen4exp" && self.mtp_draft > 0 && request.video.is_some() {
+            return Err("--mtp-draft needs a text-only prompt".into());
+        }
         // Image path: expand the prompt with vision placeholders, inject the
         // projected embeddings, and prefill through `session.step` (which takes
         // embeddings rather than token ids). Mirrors the CLI multimodal path.
@@ -1666,6 +1699,11 @@ impl TextRuntime for HybridTextRuntime {
             .and_then(|p| p.checked_add(1))
             .ok_or("invalid prefill positions")?;
         let mut model = self.model.lock().map_err(|e| e.to_string())?;
+        let ple_media = model.trunk().config.qwen4.as_ref().and_then(|q4| {
+            self.tokenizer
+                .special_token_id("image_pad")
+                .map(|marker| (marker, q4.ple_media_token()))
+        });
         // A speculative verification projects the logits of every row of its
         // batch, so the device arena has to hold them. The DSpark sidecar's
         // round needs that even when the checkpoint has no draft head.
@@ -1710,6 +1748,13 @@ impl TextRuntime for HybridTextRuntime {
             let logits = if step == 0 {
                 match &prefill_embeddings {
                     Some(embeddings) => {
+                        if let Some((marker, media_token)) = ple_media {
+                            let ids: Vec<_> = prefill_ids
+                                .iter()
+                                .map(|&id| if id == marker { media_token } else { id })
+                                .collect();
+                            session.set_forward_tokens(&ids);
+                        }
                         session.step(embeddings, prefill_ids.len(), &prefill_positions)?
                     }
                     None => session.step_with_tokens(&prefill_ids, &prefill_positions)?,
@@ -2091,6 +2136,10 @@ mod tests {
             fn validate_request(&self, _: &[u32], _: &[Vec<u8>], _: usize) -> Result<(), String> {
                 Err("probe validation error".into())
             }
+            fn validate_temperature(&self, temperature: f32) -> Result<(), String> {
+                assert_eq!(temperature, 0.25);
+                Err("probe temperature error".into())
+            }
             fn generate(
                 &mut self,
                 _: &GenerationRequest,
@@ -2105,6 +2154,10 @@ mod tests {
             inner: Box::new(Probe("qwen3", ComputePolicy::Cpu)),
             policy: ComputePolicy::Cpu,
         };
+        assert_eq!(
+            runtime.validate_temperature(0.25).unwrap_err(),
+            "probe temperature error"
+        );
         let mut request = GenerationRequest::new(vec![1], 1);
         let mut sink = crate::ops::generation_runtime::CollectSink::default();
         assert_eq!(
@@ -2463,6 +2516,32 @@ mod tests {
             )
             .unwrap_err()
             .contains("exceeds context limit 64"));
+    }
+
+    #[test]
+    fn qwen4_mtp_rejects_media_and_sampling_before_inference() {
+        use super::*;
+        let mut runtime = tiny_hybrid_runtime("qwen4exp", 64);
+        runtime.mtp_draft = 2;
+        let mut request = GenerationRequest::new(vec![0], 1);
+        let mut sink = crate::ops::generation_runtime::CollectSink::default();
+        assert!(runtime
+            .generate(&request, &mut sink)
+            .unwrap_err()
+            .contains("temperature 0"));
+        assert!(runtime
+            .validate_request(&request.token_ids, &[Vec::new()], 1)
+            .unwrap_err()
+            .contains("text-only prompt"));
+        request.sampling.temperature = 0.0;
+        request.video = Some(Arc::new(crate::ops::generation_runtime::VideoInput {
+            frames: Vec::new(),
+            timestamps: Vec::new(),
+        }));
+        assert!(runtime
+            .generate(&request, &mut sink)
+            .unwrap_err()
+            .contains("text-only prompt"));
     }
 
     #[test]

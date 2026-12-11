@@ -103,6 +103,17 @@ impl<'a> super::weights::HybridTrunk<'a> {
         mrope_positions: &[[usize; 4]],
         edge0_moe: Option<&[Edge0MoeWeights<'_>]>,
     ) -> Result<Vec<f32>, String> {
+        // Qwen4 has its own residual-stream graph (hyper-connections + PLE).
+        if self.config.qwen4.is_some() {
+            return self.forward_qwen4_impl(
+                n_tokens,
+                base_position,
+                kv_cache,
+                scratch,
+                pool,
+                mrope_positions,
+            );
+        }
         let edge0 = edge0_moe.is_some();
         // Quantization boundaries amplify small reassociations into different experts.
         let _numerics = crate::ops::ScalarDispatchScope::new(self.config.reference_arithmetic());
@@ -624,13 +635,17 @@ impl<'a> super::weights::HybridTrunk<'a> {
             base_position,
             interleaved_mrope,
             None,
+            None,
+            false,
             #[cfg(feature = "parity-trace")]
             trace_layer,
         )
     }
 
-    /// The dense attention block, with the weights and the KV layout given
-    /// explicitly.
+    /// Attention with explicit weights and KV layout. An optional list per
+    /// query restricts attention to original KV rows; an empty list is dense.
+    /// With `cache_only`, writes the identical projected K/V rows and returns
+    /// an empty vector without evaluating any attention scores or output.
     ///
     /// The main stack passes its own layer and its own cache layout. The MTP
     /// head passes the block after the main stack and a cache of its own --
@@ -652,6 +667,8 @@ impl<'a> super::weights::HybridTrunk<'a> {
         base_position: Option<usize>,
         interleaved_mrope: bool,
         rope_coefficients: Option<&[f32]>,
+        selected_rows: Option<&[Vec<usize>]>,
+        cache_only: bool,
         #[cfg(feature = "parity-trace")] trace_layer: bool,
     ) -> Vec<f32> {
         let profile = std::env::var("PROFILE_QWEN35").is_ok();
@@ -684,25 +701,66 @@ impl<'a> super::weights::HybridTrunk<'a> {
         );
 
         let t0 = std::time::Instant::now();
-        let need_q8 = [wq, wk, wv]
-            .iter()
-            .any(|weight| weight.needs_q8_0_activation());
-        scratch
-            .prepared
-            .prepare(input, n_tokens, n_embd, need_q8, q8k_required)
-            .expect("validated Qwen3.5 dense projection shape");
-        scratch
-            .prepared
-            .matmul_group(
-                input,
-                [
-                    (wq, &mut scratch.q_buf[..n_tokens * q_dim]),
-                    (wk, &mut scratch.k_buf[..n_tokens * k_dim]),
-                    (wv, &mut scratch.v_buf[..n_tokens * v_dim]),
-                ],
-                pool,
-            )
-            .expect("validated Qwen3.5 dense projection shape");
+        // The projections can run on the device. They are the bulk of the
+        // layer's traffic -- 730 MB per token for the whole model -- and
+        // the host dequantises the Q8_0 blocks before every multiply, so
+        // they are also the bulk of the host's attention time. The device
+        // does the same dot product with an int8 pipeline.
+        //
+        // Only the projections move: the normalisation, the rotary
+        // embedding, the key-value cache and the reduction over the cache
+        // stay here, so the numbers the host works with are the ones the
+        // host would have produced, up to the accumulation order of the
+        // dot product.
+        #[cfg(feature = "vulkan")]
+        let projected_on_device = {
+            let attention = scratch
+                .qwen4
+                .as_mut()
+                .and_then(|qwen4| qwen4.vulkan_attn.as_mut());
+            match attention {
+                Some(attention) => match attention.project(
+                    il,
+                    n_tokens,
+                    input,
+                    &mut scratch.q_buf[..n_tokens * q_dim],
+                    &mut scratch.k_buf[..n_tokens * k_dim],
+                    &mut scratch.v_buf[..n_tokens * v_dim],
+                ) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        // The host can always do the projection, so a
+                        // device failure is a fallback, not an error.
+                        attention.disable(&error);
+                        false
+                    }
+                },
+                None => false,
+            }
+        };
+        #[cfg(not(feature = "vulkan"))]
+        let projected_on_device = false;
+        if !projected_on_device {
+            let need_q8 = [wq, wk, wv]
+                .iter()
+                .any(|weight| weight.needs_q8_0_activation());
+            scratch
+                .prepared
+                .prepare(input, n_tokens, n_embd, need_q8, q8k_required)
+                .expect("validated Qwen3.5 dense projection shape");
+            scratch
+                .prepared
+                .matmul_group(
+                    input,
+                    [
+                        (wq, &mut scratch.q_buf[..n_tokens * q_dim]),
+                        (wk, &mut scratch.k_buf[..n_tokens * k_dim]),
+                        (wv, &mut scratch.v_buf[..n_tokens * v_dim]),
+                    ],
+                    pool,
+                )
+                .expect("validated Qwen3.5 dense projection shape");
+        }
         t_qkv += t0.elapsed().as_secs_f64();
 
         // The gate cannot be read off the oracle's attention path: llama.cpp
@@ -893,6 +951,9 @@ impl<'a> super::weights::HybridTrunk<'a> {
             v_dim,
             kv_pos,
         );
+        if cache_only {
+            return Vec::new();
+        }
         let _n_kv = kv_pos + n_tokens;
         let scale = 1.0 / (n_embd_head as f32).sqrt();
 
@@ -905,13 +966,19 @@ impl<'a> super::weights::HybridTrunk<'a> {
 
         let t0 = std::time::Instant::now();
         for t in 0..n_tokens {
+            let visible = kv_pos + t + 1;
+            let selected = selected_rows
+                .map(|rows| rows[t].as_slice())
+                .filter(|row| !row.is_empty());
+            let n_attend = selected.map_or(visible, <[usize]>::len);
+            debug_assert!(selected.is_none_or(|rows| rows.iter().all(|&row| row < visible)));
             for h in 0..n_head {
                 let q_off = t * q_dim + h * n_embd_head * 2;
                 let kv_h = h / (n_head / n_head_kv);
-                let n_attend = kv_pos + t + 1;
                 let n_padded = n_attend.div_ceil(256) * 256;
                 for s in 0..n_attend {
-                    let k_off = cache_slot * k_len + s * k_dim + kv_h * n_embd_head;
+                    let cell = selected.map_or(s, |rows| rows[s]);
+                    let k_off = cache_slot * k_len + cell * k_dim + kv_h * n_embd_head;
                     let dot = dot_f32(
                         &scratch.q_buf[q_off..q_off + n_embd_head],
                         &k_cache[k_off..k_off + n_embd_head],
@@ -930,8 +997,16 @@ impl<'a> super::weights::HybridTrunk<'a> {
                 scratch.attention_value_buf[n_attend..n_padded].fill(0.0);
                 for d in 0..n_embd_head {
                     let v_col_start = v_layer_base + d * v_capacity;
-                    scratch.attention_value_buf[..n_attend]
-                        .copy_from_slice(&v_cache[v_col_start..v_col_start + n_attend]);
+                    if let Some(rows) = selected {
+                        for (dst, &cell) in
+                            scratch.attention_value_buf[..n_attend].iter_mut().zip(rows)
+                        {
+                            *dst = v_cache[v_col_start + cell];
+                        }
+                    } else {
+                        scratch.attention_value_buf[..n_attend]
+                            .copy_from_slice(&v_cache[v_col_start..v_col_start + n_attend]);
+                    }
                     scratch.attn_out_buf[out_base + d] = dot_f32(
                         &scratch.attention_value_buf[..n_padded],
                         &scratch.score_buf[..n_padded],
@@ -1490,7 +1565,18 @@ impl<'a> super::weights::HybridTrunk<'a> {
                 );
             }
             let z_off = t * value_dim;
-            if edge0 {
+            if self.config.qwen4.is_some() {
+                // Qwen4's one GDN difference from Qwen3.5: a sigmoid output
+                // gate instead of the silu gate.
+                let gate = &mut scratch.z_buf[z_off..z_off + value_dim];
+                sigmoid_inplace(gate);
+                for (out, gate) in scratch.attn_out_buf[t * value_dim..t * value_dim + value_dim]
+                    .iter_mut()
+                    .zip(gate.iter())
+                {
+                    *out *= gate;
+                }
+            } else if edge0 {
                 silu_mul_inplace(
                     &scratch.z_buf[z_off..z_off + value_dim],
                     &mut scratch.attn_out_buf[t * value_dim..t * value_dim + value_dim],
@@ -1652,7 +1738,7 @@ pub fn run_forward_logits_qwen35_with_batch(
     let t0 = std::time::Instant::now();
     let mut model = crate::models::hybrid::HybridTextModel::from_source(source)
         .map_err(|error| format!("Failed to parse Qwen3.5 model: {error}"))?;
-    let n_ctx = model.trunk().config.n_ctx.min(max_context);
+    let n_ctx = model.trunk().config.context_limit().min(max_context);
     let pool = ComputePool::new(n_threads_arg);
     let (positions, _next) =
         crate::models::qwen35::build_qwen35_positions(prompt_tokens, None, &[])

@@ -11,6 +11,8 @@
 //! `model.safetensors` and `tokenizer.json` from a model directory.
 
 mod config;
+#[cfg(feature = "vulkan")]
+mod device;
 mod model;
 mod sampler;
 mod weights;
