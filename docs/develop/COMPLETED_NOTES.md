@@ -1079,8 +1079,44 @@ embedding 构造、9 份 `get_f32_tensor` 收敛）都要求**逐位不变**。�
 - **同一个布尔参数不要表达两件事**。`project_logits: bool` 同时表达了「要不要
   LM head 分布」和「要不要 `output_norm` 之后的 hidden state」，结果 embedding 路径
   只能靠**穿透读 `scratch`** + **重算一遍 norm** 来绕开它。改成
-  `ForwardTail { Logits, Hidden, None }` 之后，两种需求各自有了名字，穿越模块边界
-  的读和重复计算一起消失。
+  `ForwardTail { Logits, Hidden, None }` 之后，两种需求各自有了名字，穿越模块边界的
+  读和重复计算一起消失。
+
+### 4.15 豁免名单只能放**验过**的 arch：把「明确的报错」换成「静默走错路」更贵
+
+`--mmproj` 带投影但**没有媒体**时，Qwen3-VL 的多模态路径没有视觉塔可跑，请求本来
+属于文本路。`qwen3vl` 早就被放进豁免名单（TODO-056），但 `qwen2vl` 与 `qwen3vlmoe`
+还在报错：
+
+```
+Inference error: Only qwen35, qwen35moe, qwen3vl, and edge0 architectures are
+supported for multimodal, got: qwen2vl
+```
+
+**这条不能靠读代码解**。`qwen2vl` 走 qwen3 trunk、`Qwen3Config::from_source` 支持该
+arch、rope 走 `Qwen3Rope::Mrope` —— 理论可行，但「理论可行」不等于「文本路能用」。
+没有真权重就放开豁免，等于把**明确的报错**换成**静默走错路**：后者要等到检索结果
+变差才被发现，比报错贵得多。
+
+⇒ **先把前提验掉再改代码**。本机有 `Qwen2.5-VL-3B-Instruct-Q8_0.gguf` +
+`mmproj-F16.gguf`（arch = `qwen2vl`），2026-12-12 实测四条入口：
+
+| 入口 | 结果 |
+|---|---|
+| `--mmproj` + `--prompt`（无媒体） | 走文本路，输出与**不加** `--mmproj` 逐字相同（`Red, Yellow, Blue`） |
+| `--mmproj` + `--image` | 媒体路不变（`models/test.png` → 正常描述图像） |
+| `--mmproj` + 无 `--prompt`（交互式 REPL） | 仍然报错「the interactive REPL has no image input」 |
+| HTTP `/v1/chat/completions`（服务端带 `--mmproj`，纯文本请求） | 正常返回（`Paris`） |
+
+**豁免条件里必须带上「有 prompt」**：交互式入口没有图可展开，投影器会被**静默丢掉**
+——那正是 TODO-056 要修的事。所以豁免是「arch **且** 有 prompt」，而 `qwen3vl` 是
+例外（它自己的 decoder validator 已经用点名架构的措辞拒了交互式入口）。
+
+**`qwen3vlmoe` 仍然不在名单里**：它的 MoE 文本路从没验过。它若被放进去，形状相似的
+qwen2vl 会让人以为「同族的都验过了」。
+
+**教训**：豁免名单是一份**验证过的清单**，不是一张按相似度推的清单。每加一个 arch，
+要验的是**三条入口**（纯文本 / 媒体 / 交互式），因为这三条走的是不同的分支。
 
 ---
 
