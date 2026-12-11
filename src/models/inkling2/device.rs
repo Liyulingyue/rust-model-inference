@@ -61,6 +61,7 @@ impl OutputProjection {
                 weight.n_in,
                 weight.n_out,
                 &mut out,
+                None,
             ) {
                 Ok(()) => {
                     self.policy.trace("inkling2.output", UsedBackend::Vulkan, 1);

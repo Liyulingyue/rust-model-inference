@@ -34,6 +34,7 @@ fn projection_offload_finishes_before_postops_and_recomputes_failed_rows() {
             n_in: usize,
             n_out: usize,
             rows: usize,
+            _pool: Option<&crate::core::thread_pool::ComputePool>,
         ) -> bool {
             assert_eq!((n_in, n_out), (2, 2));
             output.fill(1234.0);

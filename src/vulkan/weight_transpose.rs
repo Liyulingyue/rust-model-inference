@@ -1,6 +1,6 @@
 //! Host transpose for the device weight layout.
 
-use rayon::prelude::*;
+use crate::core::thread_pool::ComputePool;
 
 /// Output rows per tile.
 const ROW_BLOCK: usize = 32;
@@ -18,6 +18,12 @@ const COL_BLOCK: usize = 128;
 /// scatters them back in contiguous runs, and splits the input columns
 /// across the worker pool.
 ///
+/// The pool is the one the inference task already runs on, so the transpose
+/// uses the same `--threads` budget as the rest of the task and does not
+/// add threads of its own. A task without a pool, and a task that reaches
+/// this from inside a job of that very pool -- the dispatch lock is not
+/// reentrant -- take the serial path.
+///
 /// Only the two element widths the device float kernels read are
 /// supported; anything else is left untouched.
 pub(crate) fn transpose_matrix(
@@ -26,10 +32,11 @@ pub(crate) fn transpose_matrix(
     n_in: usize,
     n_out: usize,
     elem_bytes: usize,
+    pool: Option<&ComputePool>,
 ) {
     match elem_bytes {
-        2 => transpose_matrix_impl::<2>(packed, weight, n_in, n_out),
-        4 => transpose_matrix_impl::<4>(packed, weight, n_in, n_out),
+        2 => transpose_matrix_impl::<2>(packed, weight, n_in, n_out, pool),
+        4 => transpose_matrix_impl::<4>(packed, weight, n_in, n_out, pool),
         _ => {}
     }
 }
@@ -39,21 +46,55 @@ fn transpose_matrix_impl<const E: usize>(
     weight: &[u8],
     n_in: usize,
     n_out: usize,
+    pool: Option<&ComputePool>,
 ) {
     if n_in == 0 || n_out == 0 {
         return;
     }
+    assert!(
+        packed.len() >= n_in * n_out * E,
+        "transpose destination is smaller than the matrix"
+    );
     // Each worker owns the destination rows of one column block, which is
     // one contiguous run of the transposed layout.
+    let blocks = n_in.div_ceil(COL_BLOCK);
     let chunk = COL_BLOCK * n_out * E;
-    packed
-        .par_chunks_mut(chunk)
-        .enumerate()
-        .for_each(|(index, dst)| {
-            let k0 = index * COL_BLOCK;
-            let cols = (n_in - k0).min(COL_BLOCK);
-            transpose_block::<E>(dst, weight, n_in, n_out, k0, cols);
-        });
+    match pool {
+        Some(pool) if pool.n_threads() > 1 && !pool.is_dispatching_here() => {
+            let base = packed.as_mut_ptr();
+            pool.compute(|ith, nth| {
+                let start = blocks * ith / nth;
+                let end = blocks * (ith + 1) / nth;
+                for index in start..end {
+                    let k0 = index * COL_BLOCK;
+                    let cols = (n_in - k0).min(COL_BLOCK);
+                    // SAFETY: this worker owns the destination rows of the
+                    // column blocks in [start, end). The blocks are disjoint
+                    // runs of the destination and no other worker writes
+                    // them, so the derived slices never overlap.
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut(base.add(index * chunk), cols * n_out * E)
+                    };
+                    transpose_block::<E>(dst, weight, n_in, n_out, k0, cols);
+                }
+            });
+        }
+        _ => {
+            for index in 0..blocks {
+                let k0 = index * COL_BLOCK;
+                let cols = (n_in - k0).min(COL_BLOCK);
+                let offset = index * chunk;
+                transpose_block::<E>(
+                    &mut packed[offset..offset + cols * n_out * E],
+                    weight,
+                    n_in,
+                    n_out,
+                    k0,
+                    cols,
+                );
+            }
+        }
+    }
 }
 
 /// Transpose the columns `[k0, k0 + cols)` of the source into `dst`.
@@ -118,7 +159,7 @@ mod tests {
             .map(|v| (v % 251) as u8)
             .collect();
         let mut packed = vec![0u8; elements * elem_bytes];
-        transpose_matrix(&mut packed, &source, n_in, n_out, elem_bytes);
+        transpose_matrix(&mut packed, &source, n_in, n_out, elem_bytes, None);
         for k in 0..n_in {
             for r in 0..n_out {
                 let from = (r * n_in + k) * elem_bytes;
@@ -139,5 +180,51 @@ mod tests {
         check(130, 33, 2);
         check(130, 33, 4);
         check(256, 256, 2);
+    }
+
+    /// The pooled path has to produce the same layout as the serial one.
+    #[test]
+    fn pooled_transpose_matches_the_serial_one() {
+        let (n_in, n_out, elem_bytes) = (260usize, 70usize, 2usize);
+        let elements = n_in * n_out;
+        let source: Vec<u8> = (0..elements * elem_bytes)
+            .map(|v| (v % 251) as u8)
+            .collect();
+        let mut serial = vec![0u8; elements * elem_bytes];
+        transpose_matrix(&mut serial, &source, n_in, n_out, elem_bytes, None);
+        let pool = ComputePool::new(4);
+        let mut pooled = vec![0u8; elements * elem_bytes];
+        transpose_matrix(&mut pooled, &source, n_in, n_out, elem_bytes, Some(&pool));
+        assert_eq!(pooled, serial);
+    }
+
+    /// A transpose that runs inside a job of the same pool must not
+    /// dispatch into it again: the dispatch lock is not reentrant.
+    #[test]
+    fn transpose_inside_a_pool_job_takes_the_serial_path() {
+        let (n_in, n_out, elem_bytes) = (64usize, 32usize, 4usize);
+        let elements = n_in * n_out;
+        let source: Vec<u8> = (0..elements * elem_bytes)
+            .map(|v| (v % 251) as u8)
+            .collect();
+        let mut packed = vec![0u8; elements * elem_bytes];
+        let pool = ComputePool::new(4);
+        let base = packed.as_mut_ptr();
+        pool.compute(|_, _| {
+            assert!(pool.is_dispatching_here());
+            // SAFETY: the job owns the destination until the dispatch ends.
+            let dst = unsafe { std::slice::from_raw_parts_mut(base, elements * elem_bytes) };
+            transpose_matrix(dst, &source, n_in, n_out, elem_bytes, Some(&pool));
+        });
+        for k in 0..n_in {
+            for r in 0..n_out {
+                let from = (r * n_in + k) * elem_bytes;
+                let to = (k * n_out + r) * elem_bytes;
+                assert_eq!(
+                    &packed[to..to + elem_bytes],
+                    &source[from..from + elem_bytes]
+                );
+            }
+        }
     }
 }

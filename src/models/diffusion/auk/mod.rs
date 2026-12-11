@@ -927,6 +927,7 @@ fn linear_into_scaled_impl(
                         n_in,
                         n_out,
                         1,
+                        None,
                     )
                 {
                     for value in output.iter_mut() {
@@ -995,6 +996,7 @@ fn linear_into_scaled_impl(
                         n_in,
                         n_out,
                         1,
+                        None,
                     )
                 {
                     return Ok(());

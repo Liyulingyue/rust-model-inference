@@ -166,7 +166,7 @@ impl Linear<'_> {
         // policy still asks for the device.
         #[cfg(feature = "vulkan")]
         if crate::compute::ComputePolicy::legacy() == crate::compute::ComputePolicy::Vulkan
-            && self.weight.try_vulkan_rows(input, output, rows)
+            && self.weight.try_vulkan_rows(input, output, rows, Some(pool))
         {
             self.apply_output_clamp(output);
             return;
