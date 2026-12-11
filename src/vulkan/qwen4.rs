@@ -801,6 +801,7 @@ impl VulkanHead {
                 weight.n_in,
                 weight.n_out,
                 logits,
+                None,
             )
             .map_err(|e| e.to_string())?;
         if logits.iter().any(|v| !v.is_finite()) {

@@ -156,6 +156,7 @@ pub fn matmul_iq(
         n_in,
         n_out,
         output,
+        None,
     ) {
         Ok(()) => Ok(()),
         Err(error) => {

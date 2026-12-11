@@ -45,6 +45,8 @@ pub(crate) mod qwen4;
 #[cfg(feature = "vulkan")]
 pub(crate) mod timestral;
 #[cfg(feature = "vulkan")]
+pub(crate) mod weight_transpose;
+#[cfg(feature = "vulkan")]
 pub(crate) mod yue2;
 #[cfg(feature = "vulkan")]
 mod zimage_probe;
@@ -1823,6 +1825,43 @@ impl VulkanContext {
         size: usize,
         fill: impl FnOnce(&mut [u8]),
     ) -> Result<GpuBuffer, VulkanError> {
+        let mut staging = None;
+        let buffer = self.upload_device_static_filled_staged(&mut staging, size, fill)?;
+        if let Some(staging) = staging {
+            // A one-shot upload does not reuse the staging buffer.
+            self.destroy_buffer(&staging);
+        }
+        Ok(buffer)
+    }
+
+    /// Upload a device-local buffer through a caller-owned staging buffer.
+    ///
+    /// The staging buffer is taken from `staging` and handed back once the
+    /// copy has completed, so an owner that uploads many weights pays one
+    /// allocation instead of one per weight. The owner releases the slot
+    /// together with the weights it staged: a staging buffer must never
+    /// outlive the context it was allocated from.
+    pub(crate) unsafe fn upload_device_static_staged(
+        &self,
+        staging: &mut Option<GpuBuffer>,
+        data: &[u8],
+    ) -> Result<GpuBuffer, VulkanError> {
+        self.upload_device_static_filled_staged(staging, data.len(), |bytes| {
+            bytes.copy_from_slice(data)
+        })
+    }
+
+    /// Same as [`upload_device_static_staged`] for bytes that are produced in
+    /// place.
+    ///
+    /// The transposed Q8_0 layout is written straight into the staging
+    /// buffer instead of a second host copy.
+    pub(crate) unsafe fn upload_device_static_filled_staged(
+        &self,
+        staging: &mut Option<GpuBuffer>,
+        size: usize,
+        fill: impl FnOnce(&mut [u8]),
+    ) -> Result<GpuBuffer, VulkanError> {
         if !self.is_discrete() {
             let padded = size.checked_add(19).ok_or(VulkanError::OutOfMemory)? & !3;
             let buffer = self.alloc_persistently_mapped(padded as u64)?;
@@ -1833,18 +1872,20 @@ impl VulkanContext {
             return Ok(buffer);
         }
         let padded = size.checked_add(19).ok_or(VulkanError::OutOfMemory)? & !3;
-        let staging = self.allocate_session_buffer(padded)?;
-        fill(std::slice::from_raw_parts_mut(staging.mapped, size));
-        std::ptr::write_bytes(staging.mapped.add(size), 0, padded - size);
+        let staging_buffer = self.take_staging_buffer(staging, padded as u64)?;
+        fill(std::slice::from_raw_parts_mut(staging_buffer.mapped, size));
+        std::ptr::write_bytes(staging_buffer.mapped.add(size), 0, padded - size);
         let buffer = match self.alloc_device_buffer(padded) {
             Ok(buffer) => buffer,
             Err(VulkanError::OutOfMemory) => {
                 // A full VRAM heap must preserve the shared-memory fallback.
+                // The staging buffer becomes the device buffer, so it must not
+                // go back into the slot.
                 self.count_upload(size);
-                return Ok(staging);
+                return Ok(staging_buffer);
             }
             Err(error) => {
-                self.destroy_buffer(&staging);
+                self.destroy_buffer(&staging_buffer);
                 return Err(error);
             }
         };
@@ -1854,17 +1895,42 @@ impl VulkanContext {
                 .lock()
                 .map_err(|_| VulkanError::InitFailed("Vulkan command mutex poisoned".into()))?;
             self.begin_commands(&mut submission)?;
-            self.record_buffer_copy(self.command_buffer, staging, buffer, 0, 0, padded as u64);
+            self.record_buffer_copy(
+                self.command_buffer,
+                staging_buffer,
+                buffer,
+                0,
+                0,
+                padded as u64,
+            );
             self.submit_transfer_commands(&mut submission)
         })();
         if let Err(error) = result {
             // A failed fence wait does not prove these buffers are idle.
-            let _ = self.destroy_completed_buffers([&staging, &buffer]);
+            let _ = self.destroy_completed_buffers([&staging_buffer, &buffer]);
             return Err(error);
         }
-        self.destroy_buffer(&staging);
+        *staging = Some(staging_buffer);
         self.count_upload(size);
         Ok(buffer)
+    }
+
+    /// Take the staging buffer for one upload.
+    ///
+    /// The slot's buffer is reused when it is large enough; a buffer that
+    /// grew too small is released and a larger one is allocated.
+    unsafe fn take_staging_buffer(
+        &self,
+        staging: &mut Option<GpuBuffer>,
+        size: u64,
+    ) -> Result<GpuBuffer, VulkanError> {
+        if let Some(buffer) = staging.take() {
+            if buffer.size >= size {
+                return Ok(buffer);
+            }
+            self.destroy_buffer(&buffer);
+        }
+        self.alloc_persistently_mapped(size.max(16))
     }
 
     pub(crate) fn is_discrete(&self) -> bool {

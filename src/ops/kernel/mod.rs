@@ -294,7 +294,7 @@ impl PreparedRows {
         let q8k_blocks = self.n_in / crate::ops::quant::QK_K;
         let projections = projections.map(|(weight, output)| {
             #[cfg(feature = "vulkan")]
-            let gpu_done = weight.try_vulkan_rows(input, output, self.rows);
+            let gpu_done = weight.try_vulkan_rows(input, output, self.rows, Some(pool));
             #[cfg(not(feature = "vulkan"))]
             let gpu_done = false;
             (weight, output.as_mut_ptr(), gpu_done)
@@ -597,7 +597,7 @@ impl<'a> Weight<'a> {
         let n_in = input.len();
         let n_out = self.n_out;
         #[cfg(feature = "vulkan")]
-        if self.try_vulkan_rows(input, output, 1) {
+        if self.try_vulkan_rows(input, output, 1, Some(pool)) {
             return;
         }
         #[cfg(feature = "vulkan")]
@@ -663,9 +663,15 @@ impl<'a> Weight<'a> {
     }
 
     #[cfg(feature = "vulkan")]
-    pub(crate) fn try_vulkan_rows(&self, input: &[f32], output: &mut [f32], rows: usize) -> bool {
+    pub(crate) fn try_vulkan_rows(
+        &self,
+        input: &[f32],
+        output: &mut [f32],
+        rows: usize,
+        pool: Option<&crate::core::thread_pool::ComputePool>,
+    ) -> bool {
         self.kernel
-            .try_forward_vulkan_rows(input, output, self.n_in, self.n_out, rows)
+            .try_forward_vulkan_rows(input, output, self.n_in, self.n_out, rows, pool)
     }
 
     /// Finish a whole projection before callers apply activations or residuals.
@@ -679,7 +685,7 @@ impl<'a> Weight<'a> {
         pool: &crate::core::thread_pool::ComputePool,
     ) {
         #[cfg(feature = "vulkan")]
-        if self.try_vulkan_rows(input, output, 1) {
+        if self.try_vulkan_rows(input, output, 1, Some(pool)) {
             return;
         }
         #[cfg(feature = "vulkan")]

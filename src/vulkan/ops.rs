@@ -2084,6 +2084,17 @@ pub(crate) struct BatchedLinearRuntime {
     weights: HashMap<WeightCacheKey, (GpuBuffer, OperatorBindings)>,
     grouped_weights: HashMap<Vec<WeightCacheKey>, OperatorBindings>,
     weight_capacity: usize,
+    /// Scratch buffer for the host-side weight transpose, reused across
+    /// weights so a model does not pay a cold allocation per weight.
+    transpose_scratch: Vec<u8>,
+    /// Host-visible staging buffer for the weight uploads.
+    ///
+    /// Every upload used to allocate and free its own staging buffer, so a
+    /// model paid a device allocation, a mapping and a first-touch page
+    /// fault per weight. The buffer is reused once the copy has completed,
+    /// and it belongs to the runtime that owns the weights: it is released
+    /// with them and never outlives the context it came from.
+    staging: Option<GpuBuffer>,
     #[cfg(test)]
     pub(crate) begin_commands:
         fn(&'static VulkanContext) -> Result<TokenCommands<'static>, VulkanError>,
@@ -2183,6 +2194,8 @@ impl BatchedLinearRuntime {
             weights: HashMap::new(),
             grouped_weights: HashMap::new(),
             weight_capacity: descriptor_capacity.saturating_sub(1),
+            transpose_scratch: Vec::new(),
+            staging: None,
             #[cfg(test)]
             begin_commands: TokenCommands::begin,
         })
@@ -2194,6 +2207,7 @@ impl BatchedLinearRuntime {
         spec: GpuMatmulSpec,
         n_in: usize,
         n_out: usize,
+        pool: Option<&crate::core::thread_pool::ComputePool>,
     ) -> Result<(WeightCacheKey, GpuBuffer), VulkanError> {
         let format = spec.format;
         let layout = spec.device_layout(self.ops.context);
@@ -2231,22 +2245,22 @@ impl BatchedLinearRuntime {
             } else {
                 4
             };
-            let mut packed = vec![0u8; weight_bytes.len()];
-            for r0 in (0..n_out).step_by(32) {
-                for k0 in (0..n_in).step_by(128) {
-                    for r in r0..(r0 + 32).min(n_out) {
-                        for k in k0..(k0 + 128).min(n_in) {
-                            let src = (r * n_in + k) * bytes;
-                            let dst = (k * n_out + r) * bytes;
-                            packed[dst..dst + bytes]
-                                .copy_from_slice(&weight_bytes[src..src + bytes]);
-                        }
-                    }
-                }
+            // The scratch buffer is reused across weights: a fresh
+            // allocation per weight paid the page faults of a cold buffer.
+            if self.transpose_scratch.len() < weight_bytes.len() {
+                self.transpose_scratch.resize(weight_bytes.len(), 0);
             }
-            Some(packed)
+            crate::vulkan::weight_transpose::transpose_matrix(
+                &mut self.transpose_scratch[..weight_bytes.len()],
+                weight_bytes,
+                n_in,
+                n_out,
+                bytes,
+                pool,
+            );
+            true
         } else {
-            None
+            false
         };
         // The Q8_0 kernel can read the weight in the transposed layout,
         // which groups the blocks of a tile of output rows together.
@@ -2263,22 +2277,29 @@ impl BatchedLinearRuntime {
             // buffer and copied over.
             let size = crate::vulkan::q8_layout::transposed_size(n_in, n_out);
             unsafe {
-                self.ops
-                    .context
-                    .upload_device_static_filled(size, |bytes| {
+                self.ops.context.upload_device_static_filled_staged(
+                    &mut self.staging,
+                    size,
+                    |bytes| {
                         crate::vulkan::q8_layout::transpose_q8_0_weight_into(
                             bytes,
                             weight_bytes,
                             n_in,
                             n_out,
                         );
-                    })?
+                    },
+                )?
             }
         } else {
+            let source = if transposed {
+                &self.transpose_scratch[..weight_bytes.len()]
+            } else {
+                weight_bytes
+            };
             unsafe {
                 self.ops
                     .context
-                    .upload_device_static(transposed.as_deref().unwrap_or(weight_bytes))?
+                    .upload_device_static_staged(&mut self.staging, source)?
             }
         };
         let bindings =
@@ -2338,6 +2359,7 @@ impl BatchedLinearRuntime {
         n_in: usize,
         n_out: usize,
         output: &mut [f32],
+        pool: Option<&crate::core::thread_pool::ComputePool>,
     ) -> Result<(), VulkanError> {
         let spec = spec.into();
         spec.validate()?;
@@ -2354,7 +2376,7 @@ impl BatchedLinearRuntime {
             output.len(),
         )?;
         let context = self.ops.context;
-        let (key, _) = self.ensure_weight(weight_bytes, spec, n_in, n_out)?;
+        let (key, _) = self.ensure_weight(weight_bytes, spec, n_in, n_out, pool)?;
         let bindings = self.weights.get(&key).unwrap().1;
         // The activation copy has to land before the command buffer starts
         // recording. The barrier that begin_commands places is the one that
@@ -2425,6 +2447,7 @@ impl BatchedLinearRuntime {
         input: &[f32],
         rows: usize,
         outputs: &mut [&mut [f32]],
+        pool: Option<&crate::core::thread_pool::ComputePool>,
     ) -> Result<(), VulkanError> {
         if !(1..=3).contains(&weights.len())
             || weights.len() > self.layout.output_slots
@@ -2467,7 +2490,7 @@ impl BatchedLinearRuntime {
                 *n_out,
                 output.len(),
             )?;
-            let (key, buffer) = self.ensure_weight(weight, *spec, *n_in, *n_out)?;
+            let (key, buffer) = self.ensure_weight(weight, *spec, *n_in, *n_out, pool)?;
             keys.push(key);
             buffers.push(buffer);
             formats.push(spec.format);
@@ -2559,6 +2582,7 @@ impl BatchedLinearRuntime {
         &mut self,
         group: &[(&[u8], GpuMatmulSpec, usize, usize)], // (weight_bytes, spec, rows, n_out)
         n_in: usize,
+        pool: Option<&crate::core::thread_pool::ComputePool>,
     ) -> Result<Vec<ArenaRegion>, VulkanError> {
         let count = group.len();
         if count == 0 {
@@ -2585,7 +2609,7 @@ impl BatchedLinearRuntime {
             )?;
         }
         for (weight, spec, rows, n_out) in group.iter().copied() {
-            let (key, _) = self.ensure_weight(weight, spec, n_in, n_out)?;
+            let (key, _) = self.ensure_weight(weight, spec, n_in, n_out, pool)?;
             cached_bindings.push(self.weights.get(&key).unwrap().1);
         }
 
@@ -2689,6 +2713,11 @@ impl Drop for BatchedLinearRuntime {
         {
             // Keep runtime resources alive while shared completion is unknown.
             return;
+        }
+        // The staging buffer only staged copies that have completed, so it
+        // is idle now and can go with the weights it staged.
+        if let Some(staging) = self.staging.take() {
+            unsafe { context.destroy_buffer(&staging) };
         }
         // Qwen3Ops acquires the same mutex in Drop.
         unsafe { std::mem::ManuallyDrop::drop(&mut self.ops) };
@@ -3736,9 +3765,9 @@ mod video_gpu_tests {
             format: GpuWeightFormat::F32,
             mode: GpuMatmulMode::Prepared,
         };
-        let (key, _buffer) = runtime.ensure_weight(bytes, spec, 2, 2).unwrap();
+        let (key, _buffer) = runtime.ensure_weight(bytes, spec, 2, 2, None).unwrap();
         // The same request is served from the cache.
-        let (again_key, _again) = runtime.ensure_weight(bytes, spec, 2, 2).unwrap();
+        let (again_key, _again) = runtime.ensure_weight(bytes, spec, 2, 2, None).unwrap();
         assert_eq!(again_key, key);
         assert_eq!(runtime.weights.len(), 1);
     }
@@ -3752,12 +3781,30 @@ mod video_gpu_tests {
         let mut runtime = BatchedLinearRuntime::new(context, 1, 4, 4, 3).unwrap();
         let mut first = [0.0; 4];
         runtime
-            .matmul_rows(bytes, GpuWeightFormat::F32, &[1.0; 2], 1, 2, 4, &mut first)
+            .matmul_rows(
+                bytes,
+                GpuWeightFormat::F32,
+                &[1.0; 2],
+                1,
+                2,
+                4,
+                &mut first,
+                None,
+            )
             .unwrap();
         assert_eq!(first, [3.0, 7.0, 11.0, 15.0]);
         let mut second = [0.0; 2];
         runtime
-            .matmul_rows(bytes, GpuWeightFormat::F32, &[1.0; 4], 1, 4, 2, &mut second)
+            .matmul_rows(
+                bytes,
+                GpuWeightFormat::F32,
+                &[1.0; 4],
+                1,
+                4,
+                2,
+                &mut second,
+                None,
+            )
             .unwrap();
         assert_eq!(second, [10.0, 26.0]);
         assert_eq!(runtime.weights.len(), 2);
@@ -3862,7 +3909,7 @@ mod video_gpu_tests {
             let mut runtime = BatchedLinearRuntime::new(context, rows, n_in, n_out, 2).unwrap();
             let mut actual = vec![0.0; rows * n_out];
             runtime
-                .matmul_rows(&bytes, format, &input, rows, n_in, n_out, &mut actual)
+                .matmul_rows(&bytes, format, &input, rows, n_in, n_out, &mut actual, None)
                 .unwrap();
             for row in 0..rows {
                 for c in 0..n_out {
@@ -4003,7 +4050,8 @@ mod video_gpu_tests {
                 &mut output,
                 3072,
                 n_out,
-                rows
+                rows,
+                None
             ));
             let start = std::time::Instant::now();
             assert!(gpu.try_matmul(
@@ -4013,7 +4061,8 @@ mod video_gpu_tests {
                 &mut output,
                 3072,
                 n_out,
-                rows
+                rows,
+                None
             ));
             eprintln!(
                 "720p BF16 projection {rows}x3072 -> {n_out}: {:.6}s",
@@ -13770,6 +13819,7 @@ mod tests {
                     width,
                     OUTPUTS,
                     &mut actual,
+                    None,
                 )
                 .unwrap();
             for (index, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
@@ -13809,11 +13859,11 @@ mod tests {
                     .collect();
                 let mut out = vec![0f32; rows * N_OUT];
                 let mut rt = BatchedLinearRuntime::new(context, rows, N_IN, N_OUT, 2).unwrap();
-                rt.matmul_rows(&weight, format, &input, rows, N_IN, N_OUT, &mut out)
+                rt.matmul_rows(&weight, format, &input, rows, N_IN, N_OUT, &mut out, None)
                     .unwrap();
                 let t = std::time::Instant::now();
                 for _ in 0..iters {
-                    rt.matmul_rows(&weight, format, &input, rows, N_IN, N_OUT, &mut out)
+                    rt.matmul_rows(&weight, format, &input, rows, N_IN, N_OUT, &mut out, None)
                         .unwrap();
                 }
                 let el = t.elapsed().as_secs_f64();
@@ -14167,6 +14217,7 @@ mod tests {
                         width,
                         OUTPUTS,
                         &mut actual,
+                        None,
                     )
                     .unwrap();
                 assert_eq!(
@@ -14262,6 +14313,7 @@ mod tests {
                     WIDTH,
                     OUTPUTS,
                     &mut actual,
+                    None,
                 )
                 .unwrap();
             assert_eq!(context.submission_count(), before + 1);
@@ -15050,7 +15102,7 @@ mod tests {
             .to_vec();
         let mut output = [123.0];
         assert!(runtime
-            .matmul_rows(&weight, F32, &[1.0; 4], 1, 4, 1, &mut output)
+            .matmul_rows(&weight, F32, &[1.0; 4], 1, 4, 1, &mut output, None)
             .is_err());
         // The weight upload has to land before `begin_commands`, because the
         // barrier it places is what orders host writes against the dispatches
@@ -15076,7 +15128,7 @@ mod tests {
         let arena_size = runtime.ops.arena.size;
         runtime.ops.arena.size = 0;
         assert!(runtime
-            .matmul_rows(&weight, F32, &[1.0; 4], 1, 4, 1, &mut output)
+            .matmul_rows(&weight, F32, &[1.0; 4], 1, 4, 1, &mut output, None)
             .is_err());
         assert_eq!(runtime.weights.len(), 1);
         assert_eq!(context.submission_count(), u64::from(context.is_discrete()));
@@ -15084,7 +15136,7 @@ mod tests {
         let buffer = runtime.weights[&key].0.buffer;
         runtime.ops.arena.size = arena_size;
         runtime
-            .matmul_rows(&weight, F32, &[1.0; 4], 1, 4, 1, &mut output)
+            .matmul_rows(&weight, F32, &[1.0; 4], 1, 4, 1, &mut output, None)
             .unwrap();
         assert_eq!(output, [0.0]);
         assert_eq!(runtime.weights.len(), 1);
@@ -15108,6 +15160,7 @@ mod tests {
                 4,
                 1,
                 &mut output,
+                None,
             )
             .unwrap();
         assert_eq!(output, [4.0]);
@@ -15135,7 +15188,8 @@ mod tests {
                     1,
                     4,
                     1,
-                    &mut output
+                    &mut output,
+                    None
                 )
                 .is_err());
             assert!(context.mutex.lock().unwrap().uncertain);
@@ -15169,6 +15223,7 @@ mod tests {
                 4,
                 1,
                 &mut output,
+                None,
             )
             .unwrap();
         assert_eq!(output, [8.0]);
@@ -15344,6 +15399,7 @@ mod tests {
                 &[131_072.0, 4.0].repeat(5),
                 5,
                 &mut [&mut output],
+                None,
             )
             .unwrap();
         assert!(
@@ -15392,12 +15448,13 @@ mod tests {
                             .iter_mut()
                             .map(Vec::as_mut_slice)
                             .collect::<Vec<_>>(),
+                        None,
                     )
                     .unwrap();
                 for ((weight, &width), output) in weights.iter().zip(&widths).zip(&outputs) {
                     let mut single = vec![f32::NAN; rows * width];
                     runtime
-                        .matmul_rows(weight, F32, &input, rows, n_in, width, &mut single)
+                        .matmul_rows(weight, F32, &input, rows, n_in, width, &mut single, None)
                         .unwrap();
                     for (i, (got, want)) in output.iter().zip(&single).enumerate() {
                         assert_eq!(
@@ -15494,7 +15551,16 @@ mod tests {
             runtime.ops.q8_tiled = false;
             for replay in 0..2 {
                 runtime
-                    .matmul_rows(&weight, Q8_0, &input, ROWS, WIDTH, OUTPUTS, &mut actual)
+                    .matmul_rows(
+                        &weight,
+                        Q8_0,
+                        &input,
+                        ROWS,
+                        WIDTH,
+                        OUTPUTS,
+                        &mut actual,
+                        None,
+                    )
                     .unwrap();
                 assert!(actual.iter().all(|value| value.is_finite()));
                 assert!(actual.iter().any(|&value| value != 0.0));
@@ -15537,6 +15603,7 @@ mod tests {
                             &[1.0; 32],
                             1,
                             &mut [&mut x, &mut y],
+                            None,
                         )
                         .unwrap();
                     assert_eq!(x, [32.0 * (a + 1) as f32; 4]);
@@ -15571,7 +15638,7 @@ mod tests {
         let mut storage = [[0.0; 4]; 4];
         let mut outputs: Vec<&mut [f32]> = storage.iter_mut().map(|x| x.as_mut_slice()).collect();
         assert!(runtime
-            .matmul_rows_group(&group, &[1.0; 32], 1, &mut outputs)
+            .matmul_rows_group(&group, &[1.0; 32], 1, &mut outputs, None)
             .is_err());
         assert!(runtime.weights.is_empty() && runtime.grouped_weights.is_empty());
         let arena = runtime.ops.arena;
@@ -15601,6 +15668,7 @@ mod tests {
                     32,
                     1,
                     &mut [0.0],
+                    None,
                 )
                 .unwrap();
         }
@@ -15617,6 +15685,7 @@ mod tests {
                     32,
                     1,
                     &mut [0.0],
+                    None,
                 )
             };
             assert!(
@@ -15638,7 +15707,8 @@ mod tests {
                     1,
                     32,
                     1,
-                    &mut output
+                    &mut output,
+                    None
                 )
                 .is_err());
             assert!(unsafe {
@@ -15666,6 +15736,7 @@ mod tests {
                 32,
                 1,
                 &mut output,
+                None,
             )
             .unwrap();
             assert_eq!(output, [64.0]);
@@ -15725,6 +15796,7 @@ mod tests {
                         4,
                         1,
                         &mut output,
+                        None,
                     )
                     .unwrap();
                 assert_eq!(output, [4.0]);
@@ -15773,7 +15845,9 @@ mod tests {
                 let spec = GpuWeightFormat::F16.with_mode(GpuMatmulMode::RoundedInputF32);
                 let mut actual = vec![f32::NAN; rows * n_out];
                 if transposed {
-                    let (key, _) = runtime.ensure_weight(&bytes, spec, n_in, n_out).unwrap();
+                    let (key, _) = runtime
+                        .ensure_weight(&bytes, spec, n_in, n_out, None)
+                        .unwrap();
                     runtime.write_input(&input).unwrap();
                     let commands = TokenCommands::begin(context).unwrap();
                     runtime
@@ -15796,7 +15870,7 @@ mod tests {
                     );
                 } else {
                     runtime
-                        .matmul_rows(&bytes, spec, &input, rows, n_in, n_out, &mut actual)
+                        .matmul_rows(&bytes, spec, &input, rows, n_in, n_out, &mut actual, None)
                         .unwrap();
                 }
                 for (row, activation) in input.chunks_exact(n_in).enumerate() {
@@ -15882,7 +15956,7 @@ mod tests {
             let before = context.submission_count();
             let mut batched = [f32::NAN; 196];
             runtime
-                .matmul_rows(weight, *format, &input, 3, 512, 65, &mut batched)
+                .matmul_rows(weight, *format, &input, 3, 512, 65, &mut batched, None)
                 .unwrap();
             assert_eq!(
                 context.submission_count(),
@@ -15910,6 +15984,7 @@ mod tests {
                         512,
                         65,
                         &mut singles[row * 65..(row + 1) * 65],
+                        None,
                     )
                     .unwrap();
             }
@@ -15932,11 +16007,11 @@ mod tests {
                 .unwrap()
                 .to_vec();
             assert!(runtime
-                .matmul_rows(weight, *format, &input, 4, 512, 65, &mut batched)
+                .matmul_rows(weight, *format, &input, 4, 512, 65, &mut batched, None)
                 .is_err());
             let other_format = if *format == F32 { Q8_0 } else { F32 };
             assert!(runtime
-                .matmul_rows(weight, other_format, &input, 3, 512, 65, &mut batched)
+                .matmul_rows(weight, other_format, &input, 3, 512, 65, &mut batched, None)
                 .is_err());
             assert_eq!(context.submission_count(), before);
             assert_eq!(
@@ -15952,7 +16027,7 @@ mod tests {
                 .collect::<Vec<_>>();
             let mut rows64 = vec![0.0; 64 * 65];
             runtime
-                .matmul_rows(weight, *format, &input64, 64, 512, 65, &mut rows64)
+                .matmul_rows(weight, *format, &input64, 64, 512, 65, &mut rows64, None)
                 .unwrap();
             for row in [0, 63] {
                 let mut single = [0.0; 65];
@@ -15965,6 +16040,7 @@ mod tests {
                         512,
                         65,
                         &mut single,
+                        None,
                     )
                     .unwrap();
                 let batched_row = &rows64[row * 65..(row + 1) * 65];
@@ -16004,7 +16080,8 @@ mod tests {
                 3,
                 512,
                 65,
-                &mut [0.0; 195]
+                &mut [0.0; 195],
+                None
             )
             .is_err());
         assert_eq!(runtime.weights.len(), weights.len());
@@ -16204,6 +16281,7 @@ mod tests {
                 &input,
                 tokens,
                 &mut outputs.each_mut().map(Vec::as_mut_slice),
+                None,
             )
             .unwrap();
             for ((data, cols), out) in weights.iter().zip(widths).zip(outputs) {
@@ -16234,6 +16312,7 @@ mod tests {
                 &input,
                 tokens,
                 &mut extended.each_mut().map(Vec::as_mut_slice),
+                None,
             )
             .unwrap();
             for ((data, cols), out) in weights.iter().zip(widths).zip(extended) {
@@ -16289,6 +16368,7 @@ mod tests {
                     &inputs,
                     tokens,
                     &mut outputs.each_mut().map(Vec::as_mut_slice),
+                    None,
                 )
                 .unwrap();
                 for ((data, cols), out) in weights.iter().zip(widths).zip(outputs) {
@@ -16350,6 +16430,7 @@ mod tests {
             &inputs,
             tokens,
             &mut outputs.each_mut().map(Vec::as_mut_slice),
+            None,
         )
         .unwrap();
         let row_bytes = width / 32 * 18;
@@ -16396,6 +16477,7 @@ mod tests {
                 &inputs,
                 tokens,
                 &mut outputs.each_mut().map(Vec::as_mut_slice),
+                None,
             )
             .unwrap();
             let row_bytes = width / block_elements * block_bytes;
@@ -17242,6 +17324,7 @@ mod tests {
                 32,
                 1,
                 &mut output,
+                None,
             )
             .unwrap();
         assert_eq!(output, [8.0]);
@@ -17251,7 +17334,7 @@ mod tests {
         let spec = GpuWeightFormat::F16.with_mode(GpuMatmulMode::RoundedInputF32);
         assert!(runtime.validate(&weight, spec, 32, 1, 32, 1, 1).is_err());
         assert!(runtime
-            .matmul_rows(&weight, spec, &[2.0; 32], 1, 32, 1, &mut output)
+            .matmul_rows(&weight, spec, &[2.0; 32], 1, 32, 1, &mut output, None)
             .is_err());
         assert_eq!(context.submission_count(), before);
         assert_eq!(runtime.weights[&key].0.buffer, buffer);

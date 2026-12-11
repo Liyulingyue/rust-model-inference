@@ -133,12 +133,45 @@ fn wait_while(mut condition: impl FnMut() -> bool) {
     }
 }
 
+/// Identifies one pool so a job can tell which pool it runs under.
+///
+/// The dispatch lock is not reentrant: a job that dispatches into its own
+/// pool blocks forever. The id lets such a caller notice the case and take
+/// a serial path instead of deadlocking.
+static POOL_IDS: AtomicUsize = AtomicUsize::new(1);
+
+thread_local! {
+    /// The pool whose job is running on this thread, if any.
+    static ACTIVE_POOL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Marks the pool a job runs under for the rest of the scope.
+struct ActivePool {
+    previous: usize,
+}
+
+impl ActivePool {
+    fn enter(id: usize) -> Self {
+        Self {
+            previous: ACTIVE_POOL.replace(id),
+        }
+    }
+}
+
+impl Drop for ActivePool {
+    fn drop(&mut self) {
+        ACTIVE_POOL.set(self.previous);
+    }
+}
+
 pub struct ComputePool {
     n_threads: usize,
     inner: Arc<Inner>,
     threads: Vec<std::thread::JoinHandle<()>>,
     // The workers read one shared job slot until the dispatcher reclaims it.
     dispatch: Mutex<()>,
+    /// Which pool this is, so a job can recognise a nested dispatch.
+    id: usize,
 }
 
 struct Inner {
@@ -164,6 +197,11 @@ struct Inner {
     /// the common case -- a pool that is used back to back -- does not pay
     /// for the parking machinery at all.
     parked: AtomicUsize,
+    /// The pool this worker belongs to.
+    ///
+    /// The worker marks the pool as the one its job runs under, so a job
+    /// that dispatches into its own pool can be detected and avoided.
+    id: usize,
     #[cfg(feature = "vulkan")]
     gpu_matmul_disabled: AtomicBool,
     /// Snapshot of the dispatching thread's test-scoped GPU request.
@@ -195,6 +233,7 @@ type CallFn = unsafe fn(usize, usize, usize);
 
 impl ComputePool {
     pub fn new(n_threads: usize) -> Self {
+        let id = POOL_IDS.fetch_add(1, Ordering::Relaxed);
         if n_threads <= 1 {
             return ComputePool {
                 n_threads: 1,
@@ -210,6 +249,7 @@ impl ComputePool {
                     park: std::sync::Mutex::new(()),
                     park_signal: std::sync::Condvar::new(),
                     parked: AtomicUsize::new(0),
+                    id,
                     #[cfg(feature = "vulkan")]
                     gpu_matmul_disabled: AtomicBool::new(false),
                     #[cfg(all(test, feature = "vulkan"))]
@@ -219,6 +259,7 @@ impl ComputePool {
                 }),
                 threads: Vec::new(),
                 dispatch: Mutex::new(()),
+                id,
             };
         }
 
@@ -234,6 +275,7 @@ impl ComputePool {
             park: std::sync::Mutex::new(()),
             park_signal: std::sync::Condvar::new(),
             parked: AtomicUsize::new(0),
+            id,
             #[cfg(feature = "vulkan")]
             gpu_matmul_disabled: AtomicBool::new(false),
             #[cfg(all(test, feature = "vulkan"))]
@@ -261,11 +303,22 @@ impl ComputePool {
             inner,
             threads,
             dispatch: Mutex::new(()),
+            id,
         }
     }
 
     pub fn n_threads(&self) -> usize {
         self.n_threads
+    }
+
+    /// Whether this thread is running a job of this pool right now.
+    ///
+    /// `compute` holds a dispatch lock that is not reentrant, so a job that
+    /// dispatches into its own pool blocks forever. Code that can run inside
+    /// a pool job -- the device weight transpose does -- asks this first and
+    /// takes a serial path when the answer is yes.
+    pub fn is_dispatching_here(&self) -> bool {
+        ACTIVE_POOL.get() == self.id
     }
 
     #[cfg(feature = "vulkan")]
@@ -336,6 +389,7 @@ impl ComputePool {
                     .gpu_disabled_workers
                     .fetch_or(1, Ordering::Relaxed);
             }
+            let _active = ActivePool::enter(self.id);
             f(0, 1);
             return;
         }
@@ -380,6 +434,7 @@ impl ComputePool {
                 .gpu_disabled_workers
                 .fetch_or(1, Ordering::Relaxed);
         }
+        let _active = ActivePool::enter(self.id);
         unsafe {
             call_closure::<F>(0, self.n_threads, data_ptr);
         }
@@ -406,6 +461,7 @@ impl ComputePool {
         });
         if self.n_threads <= 1 {
             let mut chunk_id = 0;
+            let _active = ActivePool::enter(self.id);
             while chunk_id < n_chunks {
                 f(0, chunk_id);
                 chunk_id += 1;
@@ -434,6 +490,7 @@ impl ComputePool {
                     crate::ops::float::mark_compute_pool_worker();
                     crate::ops::float::set_thread_gpu_requested(gpu_requested);
                 }
+                let _active = ActivePool::enter(inner.id);
                 let mut chunk_id = inner.chunk_counter.fetch_add(1, Ordering::Relaxed);
                 loop {
                     if chunk_id >= n_chunks {
@@ -463,6 +520,7 @@ impl ComputePool {
         barrier.wait();
 
         let mut chunk_id = self.inner.chunk_counter.fetch_add(1, Ordering::Relaxed);
+        let _active = ActivePool::enter(self.id);
         loop {
             if chunk_id >= n_chunks {
                 break;
@@ -586,6 +644,7 @@ fn worker_loop(tid: usize, n_threads: usize, inner: &Inner) {
                 inner.gpu_requested.load(Ordering::Acquire),
             );
             let f: CallFn = unsafe { std::mem::transmute(call_fn) };
+            let _active = ActivePool::enter(inner.id);
             unsafe {
                 f(tid, n_threads, call_data);
             }

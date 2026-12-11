@@ -99,6 +99,7 @@ fn dispatch_audio_arch(arch: &str) -> Result<AudioRoute, String> {
         | "sensevoice-small"
         | "paraformer"
         | "audio8_asr_infinite"
+        | "cohere_asr_v2"
         | "hy_v3" => Ok(AudioRoute::Asr),
         "qwen2vl" | "qwen3vlmoe" => Ok(AudioRoute::Multimodal),
         "gemma4" => Ok(AudioRoute::Gemma4),
@@ -146,6 +147,7 @@ fn main() {
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         println!("{USAGE}\n\nMing Image Design: --model <checkpoint directory or GGUF> --prompt TEXT --out image.png [--width N --height N | --resolution N] [--image reference.png] [--steps N --cfg V --seed N] [--compute cpu|auto|vulkan]\n\nIdol image-to-3D: --image-to-3d --model <Idol directory|self-contained GGUF> [--components <models root, directory only>] --image object.png --out object.ply [--geometry-mode synthetic|real --num-gaussians 262144 --steps 50 --cfg 3 --seed 42]; --compute cpu|auto|vulkan; --serve exposes /v1/3d/generations\n\nAudio enhancement: --enhance --model <RE-USE directory or model.safetensors> --audio input.wav --out output.wav [--compute cpu|auto] [--overwrite] | PCM16 WAV, 8-48 kHz\n\nWeVisOne-VL: --model text.gguf --mmproj vision.gguf --wevisone-decoder decoder.gguf --wevisone-request request.json [--output result.json]\n\nTimestral-209M: --model <timestral-F32.gguf> --timestral-request <series.json> [--threads N] [--compute cpu|auto|vulkan] | time-series forecasting; JSON context and prediction_length in, 21 quantiles out\n\nSystem One (Vela3): --model <base-directory> --system-one-request <request.json|-> [--adapter <vela3-package>] [--threads N] [--compute cpu] | JSON request from a file or stdin; one JSON response to stdout\n\nTHX-02 decisions: --model <thx02.gguf> --decision-request <request.json|-> [--decision-thinker <thinker.gguf>] [--max-context N] [--compute cpu|auto|vulkan] | joint choice/noul/score JSON decisions; --jev supports text and --image; server exposes /v1/decide and /v1/decide/batch\n\nTessera pixel art: --model <tessera.gguf> --prompt TEXT --out sprite.png [--steps 16] [--cfg 3] [--temperature 1] [--input pixel-options.json] [--seed 0] [--num-samples N] [--preview-dir DIR] [--overwrite] | 16x16 RGBA sprite; a preview is the per-pixel argmax of that step, while the final PNG keeps the confidence-committed sampled colors; outputs and previews are not overwritten unless --overwrite is given; F32/F16/BF16 weights match the official reference exactly, quantized weights change some pixels and how much also depends on the host ISA");
         println!("\nUnlimited-SVG: --model <safetensors directory or GGUF> --image raster.png [--out result.svg --overwrite] [--max-tokens N] [--compute cpu|auto|vulkan]");
+        println!("\nCohere Transcribe 2: --model <cohere-transcribe-2.0-bf16.gguf> --audio speech.wav [--language auto|ar|de|el|en|es|fr|it|ja|ko|nl|pl|pt|vi|zh] [--transcript-mode verbatim|clean] [--max-tokens N] [--threads N] | 16 kHz mono PCM16 WAV; self-contained GGUF, no --mmproj; greedy only; see docs/usage/cohere-transcribe.md");
         println!("\nImage super-resolution: --image-upscale --model <ImageSR directory|GGUF> [--vae <VAE directory>] --image <path|-> --out result.png [--upscale-factor 1|2|4] [--creativity 0..8 | --one-step-t T] [--compute cpu|auto|vulkan]");
         println!("ABot-World Iris: --model <iris.gguf> --mmproj <components.gguf> --video-request <file.json|-> --out <video.mp4> [--compute cpu|auto|vulkan]");
         return;
@@ -167,6 +169,10 @@ fn main() {
         eprintln!("{error}");
         std::process::exit(2);
     });
+    if options.transcript_mode.is_some() && options.audio.is_none() {
+        eprintln!("--transcript-mode requires --audio");
+        std::process::exit(2);
+    }
     if options.image_upscale {
         app::run_or_exit(app::image_upscale::run_cli(&options));
         return;
@@ -1058,6 +1064,11 @@ fn main() {
     }
 
     if options.embedding && (image.is_some() || video.is_some() || audio.is_some()) {
+        if options.transcript_mode.is_some() {
+            app::run_or_exit(Err(
+                "--transcript-mode is only supported by Cohere Transcribe 2".into(),
+            ));
+        }
         let started = std::time::Instant::now();
         let result = if app::arch_of(source.as_ref()) == "gemma4-embedding" {
             if video.is_some() {
@@ -1210,6 +1221,11 @@ fn main() {
             eprintln!("Inference error: {error}");
             std::process::exit(1);
         });
+        if options.transcript_mode.is_some() && route != AudioRoute::Asr {
+            app::run_or_exit(Err(
+                "--transcript-mode is only supported by Cohere Transcribe 2".into(),
+            ));
+        }
         app::run_or_exit(validate_audio_route(route, image.is_some()));
         app::run_or_exit(validate_audio_temperature(route, options.temperature));
         if route == AudioRoute::Asr {
@@ -1808,6 +1824,10 @@ mod tests {
         assert_eq!(dispatch_audio_arch("hy_v3").unwrap(), AudioRoute::Asr);
         assert_eq!(
             dispatch_audio_arch("audio8_asr_infinite").unwrap(),
+            AudioRoute::Asr
+        );
+        assert_eq!(
+            dispatch_audio_arch("cohere_asr_v2").unwrap(),
             AudioRoute::Asr
         );
         assert_eq!(dispatch_audio_arch("gemma4").unwrap(), AudioRoute::Gemma4);

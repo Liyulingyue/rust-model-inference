@@ -112,7 +112,7 @@ fn matmul_weight(
     debug_assert_eq!(input.len(), n_tokens * weight.n_in);
     debug_assert_eq!(output.len(), n_tokens * weight.n_out);
     #[cfg(feature = "vulkan")]
-    if weight.try_vulkan_rows(input, output, n_tokens) {
+    if weight.try_vulkan_rows(input, output, n_tokens, Some(pool)) {
         return;
     }
     let n_in = weight.n_in;
