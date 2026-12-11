@@ -275,7 +275,10 @@ impl<'a> Linear<'a> {
             return Ok(output);
         }
         #[cfg(feature = "vulkan")]
-        if self.weight.try_vulkan_rows(input, &mut output, rows) {
+        if self
+            .weight
+            .try_vulkan_rows(input, &mut output, rows, Some(pool))
+        {
             // `RMI_GPU_CPU_CHECK=1` compares every GPU projection with the CPU
             // kernel on the same weight and input. The two summation orders
             // differ, so a healthy projection shows a relative difference
@@ -417,7 +420,10 @@ impl<'a> Linear<'a> {
                     }
                     while attempts < GPU_RETRY_LIMIT && !matches {
                         attempts += 1;
-                        if !self.weight.try_vulkan_rows(input, &mut output, rows) {
+                        if !self
+                            .weight
+                            .try_vulkan_rows(input, &mut output, rows, Some(pool))
+                        {
                             break;
                         }
                         matches = projection_matches_cpu(

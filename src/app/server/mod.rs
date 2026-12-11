@@ -115,6 +115,7 @@ enum Backend {
     Asr(AsrBackend),
     HySimulMt(HySimulMtBackend),
     Audio8(Audio8Backend),
+    CohereAsr(CohereAsrBackend),
     AudioEnhancement(Arc<crate::models::nemotron_reuse::Model>),
     Tts(TtsBackend),
     TagSpeech(speech_output::SpeechBackend),
@@ -154,6 +155,7 @@ impl Backend {
             Self::Asr(_) => "asr",
             Self::HySimulMt(_) => "hy-simulmt",
             Self::Audio8(_) => "audio8",
+            Self::CohereAsr(_) => "cohere-asr-v2",
             Self::AudioEnhancement(_) => "audio-enhancement",
             Self::Tts(_) | Self::TagSpeech(_) | Self::Pivo(_) | Self::UnderdogWoof(_) => "tts",
             Self::ArkTts(_) => "arktts",
@@ -376,6 +378,18 @@ struct Audio8Backend {
     compute_lock: Arc<std::sync::Mutex<()>>,
 }
 
+/// Cohere Transcribe 2: a self-contained FastConformer encoder and
+/// encoder-decoder Transformer. The model owns its tokenizer and audio
+/// front end, so the backend only carries request defaults and the compute
+/// lock that serializes access to the shared compute pool.
+struct CohereAsrBackend {
+    model: Arc<crate::models::cohere_asr_v2::Model>,
+    language: Option<String>,
+    transcript_mode: String,
+    max_tokens: Option<usize>,
+    compute_lock: Arc<std::sync::Mutex<()>>,
+}
+
 struct TtsBackend {
     talker: Arc<Qwen3TtsTalker>,
     mmproj: Arc<dyn TensorSource>,
@@ -464,12 +478,18 @@ struct TranscriptionRequest {
     input: Option<String>,
     #[serde(default)]
     language: Option<String>,
+    /// Cohere Transcribe 2 only: `verbatim` (default) or `clean`.
+    #[serde(default)]
+    transcript_mode: Option<String>,
     #[serde(default)]
     prompt: Option<String>,
     #[serde(default)]
     response_format: Option<String>,
     #[serde(default)]
     temperature: Option<f32>,
+    /// Cohere Transcribe 2 only: cap on newly generated tokens.
+    #[serde(default)]
+    max_tokens: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -736,9 +756,11 @@ async fn transcriptions(
 ) -> impl IntoResponse {
     let mut file_bytes: Option<Vec<u8>> = None;
     let mut language: Option<String> = None;
+    let mut transcript_mode: Option<String> = None;
     let mut prompt: Option<String> = None;
     let mut response_format: Option<String> = None;
     let mut temperature: Option<f32> = None;
+    let mut max_tokens: Option<usize> = None;
     loop {
         let field = match multipart.next_field().await {
             Ok(Some(value)) => value,
@@ -779,6 +801,18 @@ async fn transcriptions(
                         .into_response();
                 }
             },
+            "transcript_mode" => match field.text().await {
+                Ok(text) => transcript_mode = Some(text),
+                Err(error) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(ErrorResponse {
+                            error: format!("multipart error: {error}"),
+                        }),
+                    )
+                        .into_response();
+                }
+            },
             "prompt" => match field.text().await {
                 Ok(text) => prompt = Some(text),
                 Err(error) => {
@@ -792,7 +826,10 @@ async fn transcriptions(
                 }
             },
             "response_format" | "temperature"
-                if matches!(state.model.as_ref(), Backend::HySimulMt(_)) =>
+                if matches!(
+                    state.model.as_ref(),
+                    Backend::HySimulMt(_) | Backend::CohereAsr(_)
+                ) =>
             {
                 let text = match field.text().await {
                     Ok(text) => text,
@@ -823,6 +860,18 @@ async fn transcriptions(
                     }
                 }
             }
+            "max_tokens" => match field.text().await.ok().and_then(|text| text.parse().ok()) {
+                Some(value) => max_tokens = Some(value),
+                None => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(ErrorResponse {
+                            error: "max_tokens must be a positive integer".into(),
+                        }),
+                    )
+                        .into_response();
+                }
+            },
             _ => {
                 let _ = field.bytes().await;
             }
@@ -845,7 +894,32 @@ async fn transcriptions(
             return (StatusCode::BAD_REQUEST, Json(ErrorResponse { error })).into_response();
         }
     }
-    do_transcribe(&state, wav, language, prompt).await
+    if matches!(state.model.as_ref(), Backend::CohereAsr(_)) {
+        if let Err(error) =
+            cohere_transcription_options(response_format.as_deref(), temperature, prompt.as_deref())
+        {
+            return (StatusCode::BAD_REQUEST, Json(ErrorResponse { error })).into_response();
+        }
+    }
+    if transcript_mode.is_some() && !matches!(state.model.as_ref(), Backend::CohereAsr(_)) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "transcript_mode is only supported by Cohere Transcribe 2".into(),
+            }),
+        )
+            .into_response();
+    }
+    if max_tokens.is_some() && !matches!(state.model.as_ref(), Backend::CohereAsr(_)) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "max_tokens is only supported by Cohere Transcribe 2".into(),
+            }),
+        )
+            .into_response();
+    }
+    do_transcribe(&state, wav, language, prompt, transcript_mode, max_tokens).await
 }
 
 async fn transcriptions_json(
@@ -883,7 +957,42 @@ async fn transcriptions_json(
             return (StatusCode::BAD_REQUEST, Json(ErrorResponse { error })).into_response();
         }
     }
-    do_transcribe(&state, wav, req.language, req.prompt).await
+    if matches!(state.model.as_ref(), Backend::CohereAsr(_)) {
+        if let Err(error) = cohere_transcription_options(
+            req.response_format.as_deref(),
+            req.temperature,
+            req.prompt.as_deref(),
+        ) {
+            return (StatusCode::BAD_REQUEST, Json(ErrorResponse { error })).into_response();
+        }
+    }
+    if req.transcript_mode.is_some() && !matches!(state.model.as_ref(), Backend::CohereAsr(_)) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "transcript_mode is only supported by Cohere Transcribe 2".into(),
+            }),
+        )
+            .into_response();
+    }
+    if req.max_tokens.is_some() && !matches!(state.model.as_ref(), Backend::CohereAsr(_)) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "max_tokens is only supported by Cohere Transcribe 2".into(),
+            }),
+        )
+            .into_response();
+    }
+    do_transcribe(
+        &state,
+        wav,
+        req.language,
+        req.prompt,
+        req.transcript_mode,
+        req.max_tokens,
+    )
+    .await
 }
 
 fn hy_transcription_options(
@@ -899,6 +1008,25 @@ fn hy_transcription_options(
     Ok(())
 }
 
+fn cohere_transcription_options(
+    response_format: Option<&str>,
+    temperature: Option<f32>,
+    prompt: Option<&str>,
+) -> Result<(), String> {
+    if response_format.is_some_and(|format| format != "json") {
+        return Err("Cohere Transcribe 2 supports response_format=json only".into());
+    }
+    if temperature.is_some_and(|value| value != 0.0) {
+        return Err("Cohere Transcribe 2 requires greedy decoding (temperature 0)".into());
+    }
+    if prompt.is_some_and(|value| !value.trim().is_empty()) {
+        return Err(
+            "Cohere Transcribe 2 does not accept a prompt; use language and transcript_mode".into(),
+        );
+    }
+    Ok(())
+}
+
 /// Shared transcription worker: branches on backend type so a single
 /// call site covers Qwen3-VL ASR, Voxtral Realtime, and Hy-SimulMT.
 async fn do_transcribe(
@@ -906,6 +1034,8 @@ async fn do_transcribe(
     wav: Vec<u8>,
     language: Option<String>,
     prompt: Option<String>,
+    transcript_mode: Option<String>,
+    max_tokens: Option<usize>,
 ) -> axum::response::Response {
     match state.model.as_ref() {
         Backend::Asr(backend) => {
@@ -1040,6 +1170,58 @@ async fn do_transcribe(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(ErrorResponse {
                         error: format!("audio8 worker failed: {error}"),
+                    }),
+                )
+                    .into_response(),
+            }
+        }
+        Backend::CohereAsr(backend) => {
+            if prompt.is_some_and(|value| !value.trim().is_empty()) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(ErrorResponse {
+                        error:
+                            "Cohere Transcribe 2 does not accept a prompt; use language and transcript_mode"
+                                .into(),
+                    }),
+                )
+                    .into_response();
+            }
+            let model = Arc::clone(&backend.model);
+            let options = crate::models::cohere_asr_v2::TranscribeOptions {
+                language: language.or_else(|| backend.language.clone()),
+                transcript_mode: transcript_mode.unwrap_or_else(|| backend.transcript_mode.clone()),
+                max_tokens: max_tokens.or(backend.max_tokens),
+            };
+            if let Err(error) = crate::models::cohere_asr_v2::validate_transcribe_options(&options)
+            {
+                return (StatusCode::BAD_REQUEST, Json(ErrorResponse { error })).into_response();
+            }
+            let compute_lock = Arc::clone(&backend.compute_lock);
+            let result = compute_task(state.compute, move || {
+                let _guard = compute_lock
+                    .lock()
+                    .map_err(|_| "Cohere Transcribe 2 compute lock poisoned".to_string())?;
+                let samples = crate::ops::audio::frontend::decode_pcm16_wav(&wav)
+                    .map_err(|error| format!("Cohere Transcribe 2 WAV: {error:?}"))?;
+                model.transcribe(&samples, &options)
+            })
+            .await;
+            match result {
+                Ok(Ok(value)) => (
+                    StatusCode::OK,
+                    Json(TranscriptionResponse { text: value.text }),
+                )
+                    .into_response(),
+                Ok(Err(error)) => (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(ErrorResponse { error }),
+                )
+                    .into_response(),
+                Err(error) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorResponse {
+                        error: format!("cohere asr worker failed: {error}"),
                     }),
                 )
                     .into_response(),
@@ -1237,6 +1419,12 @@ fn build_backend(
     }
     options.validate_compute_mode()?;
     options.compute_policy().check_build()?;
+    if options.transcript_mode.is_some() && options.audio.is_none() {
+        return Err("--transcript-mode requires --audio".into());
+    }
+    if options.transcript_mode.is_some() && !is_cohere_asr_v2_gguf(&options.model) {
+        return Err("--transcript-mode is only supported by Cohere Transcribe 2".into());
+    }
     let _scope = options.compute_policy().enter_legacy_scope();
     if let Some(source) = flung::open_source(options)? {
         return Ok(Arc::new(Backend::Flung(flung::build(options, source)?)));
@@ -1425,6 +1613,9 @@ fn build_backend(
                 crate::models::sophon_realtime::matches_thinker_arch(source.as_ref())
             });
     if options.audio.is_some() && !audio_chat {
+        if is_cohere_asr_v2_gguf(&options.model) {
+            return Ok(Arc::new(Backend::CohereAsr(build_cohere_asr(options)?)));
+        }
         if is_hy_simulmt_gguf(&options.model) {
             return Ok(Arc::new(Backend::HySimulMt(build_hy_simulmt(options)?)));
         }
@@ -1617,6 +1808,15 @@ fn is_audio8_gguf(path: &std::path::Path) -> bool {
         .metadata("general.architecture")
         .and_then(MetaValue::to_string_val)
         .is_some_and(|arch| arch == "audio8_asr_infinite")
+}
+
+/// Returns `true` when the GGUF at `name` is a Cohere Transcribe 2
+/// checkpoint. The probe is also used before the `--audio` branch to
+/// reject `--transcript-mode` on other architectures.
+fn is_cohere_asr_v2_gguf(path: &std::path::Path) -> bool {
+    crate::format::ggufrs::open_model_source(path, ComponentRole::Llm)
+        .ok()
+        .is_some_and(|source| crate::models::cohere_asr_v2::is_cohere_asr_v2(source.as_ref()))
 }
 
 /// True when the file holds a Timestral checkpoint.
@@ -2200,6 +2400,60 @@ fn build_audio8(options: &CliOptions) -> Result<Audio8Backend, String> {
     })
 }
 
+fn build_cohere_asr(options: &CliOptions) -> Result<CohereAsrBackend, String> {
+    crate::app::asr::cohere_asr_v2::validate_cli_flags(options)?;
+    if options.mmproj.is_some() {
+        return Err(
+            "Cohere Transcribe 2 carries its audio frontend and encoder in --model; omit --mmproj"
+                .into(),
+        );
+    }
+    if options
+        .prompt
+        .as_deref()
+        .is_some_and(|prompt| !prompt.trim().is_empty())
+    {
+        return Err(
+            "Cohere Transcribe 2 does not accept --prompt; use --language and --transcript-mode"
+                .into(),
+        );
+    }
+    if options
+        .temperature
+        .is_some_and(|temperature| temperature != 0.0)
+    {
+        return Err("Cohere Transcribe 2 requires greedy decoding; --temp must be 0".into());
+    }
+    let transcript_mode = options
+        .transcript_mode
+        .clone()
+        .unwrap_or_else(|| "verbatim".into());
+    let request_options = crate::models::cohere_asr_v2::TranscribeOptions {
+        language: options.language.clone(),
+        transcript_mode: transcript_mode.clone(),
+        max_tokens: options.max_tokens,
+    };
+    crate::models::cohere_asr_v2::validate_transcribe_options(&request_options)?;
+    let source: Arc<dyn TensorSource> = Arc::from(open_or_exit(&options.model, ComponentRole::Llm));
+    let available = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1);
+    let pool = Arc::new(ComputePool::new(resolve_thread_count(
+        options.threads,
+        available,
+    )));
+    let policy = options.compute_policy();
+    let _scope = policy.enter_legacy_scope();
+    let model = crate::models::cohere_asr_v2::Model::from_source(source, pool, policy)?;
+    Ok(CohereAsrBackend {
+        model: Arc::new(model),
+        language: request_options.language,
+        transcript_mode,
+        max_tokens: request_options.max_tokens,
+        compute_lock: Arc::new(std::sync::Mutex::new(())),
+    })
+}
+
 fn build_tts(options: &CliOptions) -> Result<TtsBackend, String> {
     let source: Arc<dyn TensorSource> = Arc::from(open_or_exit(&options.model, ComponentRole::Llm));
     let tokenizer = Arc::new(BPETokenizer::from_gguf_metadata(|k| {
@@ -2266,6 +2520,7 @@ pub fn run_server() {
         println!("{USAGE}");
         println!("\nImage super-resolution: --image-upscale --model <ImageSR directory|GGUF> [--vae <VAE directory>] serves POST /v1/images/upscale with an inline base64 image");
         println!("Unlimited-SVG exposes POST /v1/images/vectorizations with image_base64 and optional max_tokens.");
+        println!("Cohere Transcribe 2: --model <cohere-transcribe-2.0-bf16.gguf> --audio <speech.wav> [--language auto|ar|de|el|en|es|fr|it|ja|ko|nl|pl|pt|vi|zh] [--transcript-mode verbatim|clean] serves POST /v1/audio/transcriptions and /v1/audio/transcriptions_json");
         return;
     }
 
@@ -2526,12 +2781,17 @@ pub fn run_server() {
             "/v1/embeddings",
             post(embeddings).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
         ),
-        Backend::Asr(_) | Backend::Audio8(_) | Backend::HySimulMt(_) => router
-            .route(
-                "/v1/audio/transcriptions",
-                post(transcriptions).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
-            )
-            .route("/v1/audio/transcriptions_json", post(transcriptions_json)),
+        Backend::Asr(_) | Backend::Audio8(_) | Backend::CohereAsr(_) | Backend::HySimulMt(_) => {
+            router
+                .route(
+                    "/v1/audio/transcriptions",
+                    post(transcriptions).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+                )
+                .route(
+                    "/v1/audio/transcriptions_json",
+                    post(transcriptions_json).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+                )
+        }
         Backend::Tts(_) => router.route("/v1/audio/speech", post(speech)),
         Backend::TagSpeech(_) => router.route("/v1/audio/speech", post(speech_output::handle)),
         Backend::ArkTts(_) => router.route(
@@ -2754,6 +3014,20 @@ mod server_mode_tests {
         for temperature in [0.5, f32::NAN, f32::INFINITY] {
             assert!(super::hy_transcription_options(None, Some(temperature)).is_err());
         }
+    }
+
+    #[test]
+    fn cohere_transcription_rejects_formats_prompts_and_non_greedy_options() {
+        assert!(super::cohere_transcription_options(None, None, None).is_ok());
+        assert!(super::cohere_transcription_options(Some("json"), Some(0.0), Some("")).is_ok());
+        for format in ["text", "srt", "vtt", "verbose_json", ""] {
+            assert!(super::cohere_transcription_options(Some(format), None, None).is_err());
+        }
+        for temperature in [0.5, f32::NAN, f32::INFINITY] {
+            assert!(super::cohere_transcription_options(None, Some(temperature), None).is_err());
+        }
+        assert!(super::cohere_transcription_options(None, None, Some("a prompt")).is_err());
+        assert!(super::cohere_transcription_options(None, None, Some(" ")).is_ok());
     }
 
     /// Minimal `hy_v3` GGUF. `speech` adds the `clip.projector_type` key that
