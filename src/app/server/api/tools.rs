@@ -70,7 +70,7 @@ fn is_qwen35(arch: &str) -> Result<bool, String> {
         // *after* a successful generation, which looked like a prompt problem
         // and was not.
         "hy_v3" => Ok(false),
-        "qwen35" | "qwen35moe" | "sensenova_loop" => Ok(true),
+        "qwen35" | "qwen35moe" | "qwen4exp" | "sensenova_loop" => Ok(true),
         // Llama-family archs go through the CLI prompt builder
         // (`llama::trunk::build_prompt_tokens`) and don't support tool
         // prompting. They are accepted here so `build_prompt` returns Ok
@@ -547,7 +547,7 @@ pub fn build_prompt(
         jinja
     };
     let last_user = messages.iter().rposition(|m| m.role == "user");
-    if matches!(arch, "qwen35" | "qwen35moe" | "sensenova_loop")
+    if matches!(arch, "qwen35" | "qwen35moe" | "qwen4exp" | "sensenova_loop")
         && messages
             .iter()
             .enumerate()

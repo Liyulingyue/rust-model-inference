@@ -104,7 +104,7 @@ The official reference and Rust BF16 GGUF selected `[242,42]`. Their RMSE was `0
 
 ## Validation summary
 
-The final release-fast library run passed 2,195 tests with 155 ignored and zero failures. The Python harness passed 24 tests and the focused Vulkan suite passed 8 tests. Both existing binaries build with `parity-trace,vulkan`.
+The final release-fast library run passed 2,224 tests with 155 ignored and zero failures. The Python harness passed 24 tests and the focused Vulkan suite passed 8 tests. Both existing binaries build with `parity-trace,vulkan`.
 
 The final Q3_K_S receipts match the llama.cpp prompt and greedy IDs `[16660,33]` on CPU and host Vulkan. CPU RMSE is `0.319244` and `0.280818`. Host Vulkan uses 556 device linears and 557 submissions with RMSE `0.406496` and `0.311945`. Q2_K host Vulkan selected `[608,1688]` with RMSE `0.516739` and `0.451536`. IQ4_XS selected `[16660,33]` on CPU and host Vulkan with maximum RMSE `0.250710` and `0.320481`. These cases retain exact IDs but fail the full-vocabulary lossy gate.
 

@@ -448,9 +448,11 @@ async fn prompt(state: &AppState, request: &Request) -> Result<PromptResult, (u1
             ));
         }
         if let Some(runtime) = model.text_backend().and_then(|text| text.runtime.as_ref()) {
+            let runtime = runtime.lock().map_err(|error| (500, error.to_string()))?;
+            runtime
+                .validate_temperature(request.temperature)
+                .map_err(|error| (400, error))?;
             if let Some(expanded) = runtime
-                .lock()
-                .map_err(|error| (500, error.to_string()))?
                 .preflight_prompt(&ids, &images, request.max_tokens)
                 .map_err(|error| (400, error))?
             {
@@ -3329,7 +3331,7 @@ async fn run_image_grouped_jev_blocking(
                 .zip(probs.iter())
                 .map(|(l, p)| (l.to_string(), serde_json::json!(p)))
                 .collect();
-            group_results.push(serde_json::json!({
+            let mut result = serde_json::json!({
                 "label": group.label,
                 "options": group.options,
                 "labels": labels.iter().map(|l| l.to_string()).collect::<Vec<_>>(),
@@ -3338,7 +3340,14 @@ async fn run_image_grouped_jev_blocking(
                 "confidence": confidence,
                 "entropy": entropy,
                 "margin": margin,
-            }));
+            });
+            if let Some(score) = crate::app::jev::grouped::grouped_expected_score(
+                &probs,
+                &prepared.groups[gi].values,
+            ) {
+                result["score"] = serde_json::json!(score);
+            }
+            group_results.push(result);
         }
         results.push(serde_json::json!({
             "text": q.text,
@@ -3468,7 +3477,7 @@ async fn run_multimodal_text_only(
         // `qwen35moe` (MiniCPM-V 4.7 35B-A3B) uses the same `minicpmv4_7`
         // projector and the same `run_qwen35_family_multimodal_logits` helper as
         // `qwen35`; only the arch string differs.
-        "qwen35" | "qwen35moe" | "sensenova_loop" => {
+        "qwen35" | "qwen35moe" | "qwen4exp" | "sensenova_loop" => {
             crate::app::run_qwen35_family_multimodal_logits(
                 source.as_ref(),
                 mmproj_path.as_path(),

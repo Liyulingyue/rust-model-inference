@@ -267,7 +267,7 @@ fn build_jev_token_ids_for_arch(
         }
         // `qwen35moe` (MiniCPM-V 4.7 35B-A3B) shares this arm: same ChatML
         // message tokens, same assistant prefix, same `qwen35` grouped scorer.
-        "qwen35" | "qwen35moe" | "sensenova_loop" => {
+        "qwen35" | "qwen35moe" | "qwen4exp" | "sensenova_loop" => {
             let mut token_ids = Vec::new();
             append_qwen_message_tokens(
                 &mut token_ids,
@@ -504,6 +504,15 @@ fn build_jev_token_ids_for_arch(
     }
 }
 
+/// Keep weighted and unweighted groups consistent across CLI and HTTP.
+pub(crate) fn grouped_expected_score(probabilities: &[f32], values: &[f32]) -> Option<f32> {
+    debug_assert_eq!(probabilities.len(), values.len());
+    values
+        .iter()
+        .any(|&v| v != 0.0)
+        .then(|| probabilities.iter().zip(values).map(|(&p, &v)| p * v).sum())
+}
+
 fn compute_grouped_jev_result(
     q: &PreparedGroupedQuestion,
     tokenizer: &BPETokenizer,
@@ -562,17 +571,7 @@ fn compute_grouped_jev_result(
         } else {
             sorted[0]
         };
-        let has_values = group.values.iter().any(|v| *v != 0.0);
-        let score = if has_values {
-            Some(
-                exps.iter()
-                    .zip(group.values.iter())
-                    .map(|(p, v)| p * v)
-                    .sum(),
-            )
-        } else {
-            None
-        };
+        let score = grouped_expected_score(&exps, &group.values);
         groups.push(JevGroupResult {
             label: group.label.clone(),
             labels: labels.iter().map(|label| label.to_string()).collect(),
@@ -629,7 +628,7 @@ pub fn run_jev_grouped_decision_data(
                 max_context,
             )?
         }
-        "qwen35" | "qwen35moe" | "sensenova_loop" => qwen35::run_jev_grouped_qwen35(
+        "qwen35" | "qwen35moe" | "qwen4exp" | "sensenova_loop" => qwen35::run_jev_grouped_qwen35(
             source.clone(),
             context,
             &prepared,
@@ -825,7 +824,7 @@ pub fn run_jev_grouped_image_decision(
         .metadata("general.architecture")
         .and_then(|v| v.to_string_val())
         .unwrap_or_default();
-    if !matches!(arch, "sensenova_loop" | "qwen35" | "qwen35moe") {
+    if !matches!(arch, "sensenova_loop" | "qwen35" | "qwen35moe" | "qwen4exp") {
         return Err(format!(
             "grouped image JEV is not supported for architecture {arch:?}"
         ));
@@ -918,6 +917,17 @@ pub(crate) fn print_grouped_result_text(r: &JevGroupedResult) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn expected_score_handles_signed_values_and_unweighted_groups() {
+        use super::grouped_expected_score;
+        assert_eq!(
+            grouped_expected_score(&[0.75, 0.25], &[2.0, -1.0]),
+            Some(1.25)
+        );
+        assert_eq!(grouped_expected_score(&[0.5, 0.5], &[1.0, -1.0]), Some(0.0));
+        assert_eq!(grouped_expected_score(&[0.75, 0.25], &[0.0, 0.0]), None);
+    }
+
     use super::grouped_prompt_via_jinja;
     use crate::core::tokenizer::{MockTokenizer, Tokenizer};
     use crate::prompt::jinja::JinjaChatTemplate;

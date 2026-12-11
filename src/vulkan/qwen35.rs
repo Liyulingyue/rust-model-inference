@@ -1695,6 +1695,9 @@ impl Qwen35VulkanSession {
             config.norm_eps,
             rows,
             self.mhc.is_some(),
+            // Qwen3.5's GDN gates its output with a silu. Qwen4's gates
+            // it with a sigmoid, and Qwen4 does not come through here.
+            false,
         )
     }
 
@@ -3839,6 +3842,7 @@ mod tests {
             up_type: GGMLType::F32,
             gate_type: GGMLType::F32,
             down_type: GGMLType::F32,
+            round_bf16_expert_input: false,
             n_expert: 4,
             n_ff_exp: 3,
             n_embd: 4,
@@ -4613,6 +4617,7 @@ mod tests {
             key_length: 4,
             value_length: 4,
             moe: None,
+            qwen4: None,
         }
     }
 
