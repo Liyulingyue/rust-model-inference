@@ -2070,6 +2070,17 @@ pub(crate) struct BatchedLinearRuntime {
     weights: HashMap<WeightCacheKey, (GpuBuffer, OperatorBindings)>,
     grouped_weights: HashMap<Vec<WeightCacheKey>, OperatorBindings>,
     weight_capacity: usize,
+    /// Scratch buffer for the host-side weight transpose, reused across
+    /// weights so a model does not pay a cold allocation per weight.
+    transpose_scratch: Vec<u8>,
+    /// Host-visible staging buffer for the weight uploads.
+    ///
+    /// Every upload used to allocate and free its own staging buffer, so a
+    /// model paid a device allocation, a mapping and a first-touch page
+    /// fault per weight. The buffer is reused once the copy has completed,
+    /// and it belongs to the runtime that owns the weights: it is released
+    /// with them and never outlives the context it came from.
+    staging: Option<GpuBuffer>,
     #[cfg(test)]
     pub(crate) begin_commands:
         fn(&'static VulkanContext) -> Result<TokenCommands<'static>, VulkanError>,
@@ -2161,6 +2172,8 @@ impl BatchedLinearRuntime {
             weights: HashMap::new(),
             grouped_weights: HashMap::new(),
             weight_capacity: descriptor_capacity.saturating_sub(1),
+            transpose_scratch: Vec::new(),
+            staging: None,
             #[cfg(test)]
             begin_commands: TokenCommands::begin,
         })
@@ -2209,22 +2222,21 @@ impl BatchedLinearRuntime {
             } else {
                 4
             };
-            let mut packed = vec![0u8; weight_bytes.len()];
-            for r0 in (0..n_out).step_by(32) {
-                for k0 in (0..n_in).step_by(128) {
-                    for r in r0..(r0 + 32).min(n_out) {
-                        for k in k0..(k0 + 128).min(n_in) {
-                            let src = (r * n_in + k) * bytes;
-                            let dst = (k * n_out + r) * bytes;
-                            packed[dst..dst + bytes]
-                                .copy_from_slice(&weight_bytes[src..src + bytes]);
-                        }
-                    }
-                }
+            // The scratch buffer is reused across weights: a fresh
+            // allocation per weight paid the page faults of a cold buffer.
+            if self.transpose_scratch.len() < weight_bytes.len() {
+                self.transpose_scratch.resize(weight_bytes.len(), 0);
             }
-            Some(packed)
+            crate::vulkan::weight_transpose::transpose_matrix(
+                &mut self.transpose_scratch[..weight_bytes.len()],
+                weight_bytes,
+                n_in,
+                n_out,
+                bytes,
+            );
+            true
         } else {
-            None
+            false
         };
         // The Q8_0 kernel can read the weight in the transposed layout,
         // which groups the blocks of a tile of output rows together.
@@ -2241,22 +2253,29 @@ impl BatchedLinearRuntime {
             // buffer and copied over.
             let size = crate::vulkan::q8_layout::transposed_size(n_in, n_out);
             unsafe {
-                self.ops
-                    .context
-                    .upload_device_static_filled(size, |bytes| {
+                self.ops.context.upload_device_static_filled_staged(
+                    &mut self.staging,
+                    size,
+                    |bytes| {
                         crate::vulkan::q8_layout::transpose_q8_0_weight_into(
                             bytes,
                             weight_bytes,
                             n_in,
                             n_out,
                         );
-                    })?
+                    },
+                )?
             }
         } else {
+            let source = if transposed {
+                &self.transpose_scratch[..weight_bytes.len()]
+            } else {
+                weight_bytes
+            };
             unsafe {
                 self.ops
                     .context
-                    .upload_device_static(transposed.as_deref().unwrap_or(weight_bytes))?
+                    .upload_device_static_staged(&mut self.staging, source)?
             }
         };
         let bindings =
@@ -2667,6 +2686,11 @@ impl Drop for BatchedLinearRuntime {
         {
             // Keep runtime resources alive while shared completion is unknown.
             return;
+        }
+        // The staging buffer only staged copies that have completed, so it
+        // is idle now and can go with the weights it staged.
+        if let Some(staging) = self.staging.take() {
+            unsafe { context.destroy_buffer(&staging) };
         }
         // Qwen3Ops acquires the same mutex in Drop.
         unsafe { std::mem::ManuallyDrop::drop(&mut self.ops) };

@@ -12,7 +12,12 @@ use crate::ops::rope::neox::rope_neox_inplace;
 use crate::ops::softmax::softmax_inplace;
 use std::sync::Arc;
 
-const MAX_ROWS: usize = 64;
+/// Rows per device batch.
+///
+/// The encoder runs one batch per projection, so a small budget splits the
+/// frame axis into several device dispatches. 256 covers a long utterance
+/// in one batch.
+const MAX_ROWS: usize = 256;
 
 struct Conv2d {
     weight: Vec<f32>,
@@ -437,8 +442,14 @@ impl Encoder {
                 eps,
             );
         }
-        let mut gate = self.linear.run(layer.ff1_gate, &normed, t)?;
-        let mut up = self.linear.run(layer.ff1_up, &normed, t)?;
+        let mut gate = vec![0.0f32; t * self.config.ffn_dim];
+        let mut up = vec![0.0f32; t * self.config.ffn_dim];
+        self.linear.run_group(
+            [layer.ff1_gate, layer.ff1_up],
+            &normed,
+            t,
+            [&mut gate, &mut up],
+        )?;
         for row in 0..t {
             for i in 0..self.config.ffn_dim {
                 gate[row * self.config.ffn_dim + i] += layer.ff1_gate_bias[i];
@@ -465,9 +476,15 @@ impl Encoder {
                 eps,
             );
         }
-        let mut q = self.linear.run(layer.q, &normed, t)?;
-        let mut k = self.linear.run(layer.k, &normed, t)?;
-        let v = self.linear.run(layer.v, &normed, t)?;
+        let mut q = vec![0.0f32; t * d];
+        let mut k = vec![0.0f32; t * d];
+        let mut v = vec![0.0f32; t * d];
+        self.linear.run_group(
+            [layer.q, layer.k, layer.v],
+            &normed,
+            t,
+            [&mut q, &mut k, &mut v],
+        )?;
         for row in 0..t {
             for head in 0..heads {
                 let start = row * d + head * hd;
@@ -571,8 +588,14 @@ impl Encoder {
                 eps,
             );
         }
-        let mut gate = self.linear.run(layer.ff2_gate, &normed, t)?;
-        let mut up = self.linear.run(layer.ff2_up, &normed, t)?;
+        let mut gate = vec![0.0f32; t * self.config.ffn_dim];
+        let mut up = vec![0.0f32; t * self.config.ffn_dim];
+        self.linear.run_group(
+            [layer.ff2_gate, layer.ff2_up],
+            &normed,
+            t,
+            [&mut gate, &mut up],
+        )?;
         for row in 0..t {
             for i in 0..self.config.ffn_dim {
                 gate[row * self.config.ffn_dim + i] += layer.ff2_gate_bias[i];

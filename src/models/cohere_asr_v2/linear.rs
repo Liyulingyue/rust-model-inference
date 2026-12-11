@@ -151,6 +151,50 @@ impl LinearSet {
         }
         Ok(output)
     }
+
+    /// Run projections that share one input as a single group.
+    ///
+    /// The device backend records a group in one command buffer and submits
+    /// it once, so the projections of one layer cost one submission instead
+    /// of one per projection.
+    pub(crate) fn run_group<const N: usize>(
+        &self,
+        indices: [usize; N],
+        input: &[f32],
+        rows: usize,
+        mut outputs: [&mut [f32]; N],
+    ) -> Result<(), String> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let n_in = self.n_in[indices[0]];
+        if input.len() != rows * n_in {
+            return Err("Cohere ASR v2 projection input is not row-aligned".into());
+        }
+        let mut executor = self
+            .executor
+            .lock()
+            .map_err(|_| "Cohere ASR v2 projection lock poisoned".to_string())?;
+        let mut start = 0;
+        while start < rows {
+            let count = (rows - start).min(self.max_rows);
+            let input = &input[start * n_in..(start + count) * n_in];
+            let ids = std::array::from_fn(|slot| self.ids[indices[slot]]);
+            let mut chunk: Vec<&mut [f32]> = Vec::with_capacity(N);
+            for (slot, output) in outputs.iter_mut().enumerate() {
+                let n_out = self.n_out[indices[slot]];
+                chunk.push(&mut output[start * n_out..(start + count) * n_out]);
+            }
+            let chunk: [&mut [f32]; N] = chunk
+                .try_into()
+                .map_err(|_| "Cohere ASR v2 projection group size mismatch".to_string())?;
+            executor
+                .run_group(ids, input, count, chunk)
+                .map_err(|e| e.to_string())?;
+            start += count;
+        }
+        Ok(())
+    }
 }
 
 pub(crate) struct OutputHead {
