@@ -13,6 +13,7 @@ use crate::ops::kernel::{QuantizedTensor, Weight};
 use crate::ops::{
     dot_f32, embedding_lookup, gelu_ggml_f16_inplace, layer_norm, rope_norm_nrot, softmax_inplace,
 };
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use super::weights::{load_weights, BertVariant, BertWeights, MAX_ALIBI_BIAS_JINA_V2};
@@ -134,56 +135,186 @@ fn read_meta(source: &dyn TensorSource) -> Result<BertConfig, String> {
     })
 }
 
+/// The absolute-position table that biases the embeddings.
+///
+/// Two tables exist in this family:
+///
+/// * `position_embd.weight` — the plain `bert` variants (`bert.cpp:87-89`).
+///   A plain F32 `[n_embd, n_ctx_train]` table, decoded one row at a time.
+/// * `bge.raw_position.weight` — the Visualized BGE checkpoints. It has to
+///   cover the image patches as well, so it is indexed by the row of the
+///   combined (text + image) sequence.
+enum PositionTable<'a> {
+    /// The variant ships no absolute positions.
+    None,
+    /// `position_embd.weight` — plain F32, decoded row by row.
+    Learned(&'a [u8]),
+    /// `bge.raw_position.weight` — plain F32, flattened
+    /// `[n_embd, n_positions]`.
+    Raw(&'a [f32]),
+}
+
+impl PositionTable<'_> {
+    /// The `row`-th row of the table.
+    ///
+    /// `Ok(None)` means "this table does not bias the embeddings";
+    /// `Err` means the row is missing, and the message names the table
+    /// that could not supply it.
+    fn row(&self, row: usize, n_embd: usize) -> Result<Option<Cow<'_, [f32]>>, String> {
+        match self {
+            PositionTable::None => Ok(None),
+            PositionTable::Learned(bytes) => {
+                super::weights::decode_f32_row_at_public(bytes, row, n_embd)
+                    .map(|row| Some(Cow::Owned(row)))
+                    .ok_or_else(|| "pos_embd.weight is not decodable as f32".into())
+            }
+            PositionTable::Raw(table) => table
+                .get(row * n_embd..(row + 1) * n_embd)
+                .map(|row| Some(Cow::Borrowed(row)))
+                .ok_or_else(|| "invalid Visualized BGE position table".into()),
+        }
+    }
+}
+
+/// The Visualized-BGE extras: the image patch embeddings and the
+/// position table that covers them.
+struct VisualOverrides<'a> {
+    /// Image patch embeddings, one row of `n_embd` each.
+    image: &'a [f32],
+    /// `bge.raw_position.weight`, flattened `[n_embd, n_positions]`.
+    position: Vec<f32>,
+}
+
+/// Row that the text token at `index` occupies.
+///
+/// * **Text only** — token `i` occupies row `i`.
+/// * **Visualized** — token 0 is the leading `[CLS]` token and keeps
+///   row 0; every other token follows the image patches, so token `i`
+///   occupies row `i + image_rows`.
+///
+/// The `[CLS]` assumption is the tokenizer's: `encode_embedding_input`
+/// adds the special tokens, so token 0 is `[CLS]` for the WordPiece
+/// variants the Visualized checkpoints ship with. It is spelled out
+/// here instead of hiding it in an `if i == 0` branch, because the whole
+/// row layout depends on it.
+fn text_row(index: usize, image_rows: usize) -> usize {
+    if image_rows == 0 {
+        index
+    } else if index == 0 {
+        0
+    } else {
+        index + image_rows
+    }
+}
+
+/// Row that the image patch at `index` occupies.
+///
+/// The Visualized layout puts the image patches right behind the `[CLS]`
+/// token, so patch `i` occupies row `i + 1`.
+fn image_row(index: usize) -> usize {
+    index + 1
+}
+
 /// Build the per-token hidden states for a tokenized input: token embedding
-/// (token + optional segment row 0 for jina + optional absolute position for
-/// bert). `hidden` is sized `[n_tokens * n_embd]`; `forward_bert_layers` applies
+/// (+ optional segment row 0 for jina + optional absolute position).
+/// `hidden` is sized `[n_rows * n_embd]`; `forward_bert_layers` applies
 /// the embedding LayerNorm to this raw sum.
-/// and fully populated on return. Shared by [`run_embedding_tokens`] and
-/// [`compute_rerank_score`].
-fn populate_embeddings(
+/// and fully populated on return. Shared by [`run_embedding_tokens`],
+/// [`compute_rerank_score`] and the Visualized BGE path.
+///
+/// `visual` carries the Visualized-BGE extras (the image patches and
+/// their position table). When it is `None` the input is a plain token
+/// sequence and the rows follow [`text_row`] with `image_rows == 0`.
+fn populate_embeddings_with_overrides(
     cfg: &BertConfig,
     weights: &BertWeights<'_>,
     token_ids: &[u32],
+    visual: Option<VisualOverrides<'_>>,
     hidden: &mut [f32],
 ) -> Result<(), String> {
     let n_embd = cfg.n_embd;
-    debug_assert_eq!(hidden.len(), token_ids.len() * n_embd);
+    let image_rows = visual
+        .as_ref()
+        .map(|overrides| overrides.image.len() / n_embd)
+        .unwrap_or(0);
+    // The row layout is only well defined when the buffer holds exactly
+    // one row per text token plus one row per image patch: the text
+    // tokens and the image patches share the row space, so a mismatch
+    // would silently shift every position.
+    let n_rows = token_ids.len() + image_rows;
+    if hidden.len() != n_rows * n_embd {
+        return Err(format!(
+            "embedding buffer holds {} values, expected {} ({n_rows} rows)",
+            hidden.len(),
+            n_rows * n_embd
+        ));
+    }
 
     // ---- embeddings: token (+ segment row 0 for jina) (+ abs pos for bert)
-    for (token, row) in token_ids.iter().zip(hidden.chunks_exact_mut(n_embd)) {
+    for (index, &token) in token_ids.iter().enumerate() {
+        let row = text_row(index, image_rows);
+        let slot = &mut hidden[row * n_embd..(row + 1) * n_embd];
         embedding_lookup(
             weights.token_embd,
-            *token,
+            token,
             n_embd,
             weights.token_embd_ggml_type,
-            row,
+            slot,
         );
     }
-    if let Some((bytes, _)) = weights.token_types {
-        // `bert.cpp:83-86` — token types are hardcoded to 0 ("sentence A"),
-        // so only row 0 of `token_types` is ever added. `token_types` is a
-        // plain F32 [n_embd, n_token_types] table, not a quantized
-        // embedding matrix, so decode the row directly.
-        let segment = super::weights::decode_f32_row_public(bytes, n_embd)
-            .ok_or("token_types.weight is not decodable as f32")?;
-        for row in hidden.chunks_exact_mut(n_embd) {
-            for (slot, value) in row.iter_mut().zip(&segment) {
-                *slot += *value;
+    // `bert.cpp:83-86` — token types are hardcoded to 0 ("sentence A"),
+    // so only row 0 of `token_types` is ever added. `token_types` is a
+    // plain F32 [n_embd, n_token_types] table, not a quantized
+    // embedding matrix, so decode the row directly.
+    let segment = match weights.token_types {
+        Some((bytes, _)) => Some(
+            super::weights::decode_f32_row_public(bytes, n_embd)
+                .ok_or("token_types.weight is not decodable as f32")?,
+        ),
+        None => None,
+    };
+    // The absolute-position table: the Visualized checkpoints replace
+    // `position_embd.weight` with `bge.raw_position.weight`, because the
+    // positions have to cover the image patches too.
+    let positions = match visual.as_ref() {
+        Some(overrides) => PositionTable::Raw(&overrides.position),
+        None => match weights.pos_embd {
+            Some((bytes, _)) => PositionTable::Learned(bytes),
+            None => PositionTable::None,
+        },
+    };
+    // `bert.cpp:87-89` — absolute learned position embeddings, `bert` only.
+    // `ggml_get_rows(pos_embd, inp_pos)` indexes the table by **position**,
+    // so token `t` reads row `t`, not row 0. The row offset must account
+    // for the element width, so it is done in the weights helper rather
+    // than here. Not covered by a test: no `bert`-arch GGUF is available
+    // locally to verify against.
+    for index in 0..token_ids.len() {
+        let row = text_row(index, image_rows);
+        let slot = &mut hidden[row * n_embd..(row + 1) * n_embd];
+        if let Some(segment) = &segment {
+            for (value, offset) in slot.iter_mut().zip(segment) {
+                *value += *offset;
+            }
+        }
+        if let Some(position) = positions.row(row, n_embd)? {
+            for (value, offset) in slot.iter_mut().zip(position.iter()) {
+                *value += *offset;
             }
         }
     }
-    if let Some((bytes, _)) = weights.pos_embd {
-        // `bert.cpp:87-89` — absolute learned position embeddings, `bert` only.
-        // `ggml_get_rows(pos_embd, inp_pos)` indexes the table by **position**,
-        // so token `t` reads row `t`, not row 0. The row offset must account
-        // for the element width, so it is done in the weights helper rather
-        // than here. Not covered by a test: no `bert`-arch GGUF is available
-        // locally to verify against.
-        for (t, row) in hidden.chunks_exact_mut(n_embd).enumerate() {
-            let position = super::weights::decode_f32_row_at_public(bytes, t, n_embd)
-                .ok_or("pos_embd.weight is not decodable as f32")?;
-            for (slot, value) in row.iter_mut().zip(&position) {
-                *slot += *value;
+    // The image rows carry the patch embedding and its position, but no
+    // segment: `token_types` is hardcoded to "sentence A" for the text
+    // tokens only.
+    if let Some(overrides) = visual.as_ref() {
+        for (index, patch) in overrides.image.chunks_exact(n_embd).enumerate() {
+            let row = image_row(index);
+            let slot = &mut hidden[row * n_embd..(row + 1) * n_embd];
+            slot.copy_from_slice(patch);
+            if let Some(position) = positions.row(row, n_embd)? {
+                for (value, offset) in slot.iter_mut().zip(position.iter()) {
+                    *value += *offset;
+                }
             }
         }
     }
@@ -511,47 +642,28 @@ fn run_embedding_tokens_inner(
         crate::parity_trace::token_ids("embedding.tokens", token_ids).map_err(|e| e.to_string())?;
     }
     let mut hidden = vec![0.0f32; n_tokens * n_embd];
-    if let Some(image) = image {
-        let h = cfg.n_embd;
-        let info = source
-            .tensor_info("bge.raw_position.weight")
-            .ok_or("missing Visualized BGE position table")?;
-        if info.dims.len() != 2 || info.dims[0] != h as u64 || info.dims[1] < n_tokens as u64 {
-            return Err("invalid Visualized BGE position table".into());
-        }
-        let position =
-            crate::core::tensor::load_f32_tensor(source, "bge.raw_position.weight", &info.dims)?;
-        let segment = weights
-            .token_types
-            .map(|(bytes, _)| {
-                super::weights::decode_f32_row_public(bytes, h).ok_or("invalid segment embedding")
-            })
-            .transpose()?;
-        for (i, id) in token_ids.iter().enumerate() {
-            let t = if i == 0 { 0 } else { i + image_rows };
-            let row = &mut hidden[t * h..(t + 1) * h];
-            embedding_lookup(
-                weights.token_embd,
-                *id,
-                h,
-                weights.token_embd_ggml_type,
-                row,
-            );
-            for j in 0..h {
-                row[j] += segment.as_ref().map(|s| s[j]).unwrap_or(0.0);
-                row[j] += position[t * h + j];
+    // The Visualized BGE checkpoints carry their own position table
+    // (`bge.raw_position.weight`): the positions have to cover the image
+    // patches as well, so they cannot come from `position_embd.weight`.
+    let visual = match image {
+        Some(image) => {
+            let h = cfg.n_embd;
+            let info = source
+                .tensor_info("bge.raw_position.weight")
+                .ok_or("missing Visualized BGE position table")?;
+            if info.dims.len() != 2 || info.dims[0] != h as u64 || info.dims[1] < n_tokens as u64 {
+                return Err("invalid Visualized BGE position table".into());
             }
+            let position = crate::core::tensor::load_f32_tensor(
+                source,
+                "bge.raw_position.weight",
+                &info.dims,
+            )?;
+            Some(VisualOverrides { image, position })
         }
-        for (i, image_row) in image.chunks_exact(h).enumerate() {
-            let t = i + 1;
-            let row = &mut hidden[t * h..(t + 1) * h];
-            for j in 0..h {
-                row[j] = image_row[j] + position[t * h + j];
-            }
-        }
-    } else {
-        populate_embeddings(&cfg, &weights, token_ids, &mut hidden)?;
-    }
+        None => None,
+    };
+    populate_embeddings_with_overrides(&cfg, &weights, token_ids, visual, &mut hidden)?;
 
     // Forward loop (per-layer transformer block + residual) lives in
     // `forward_bert_layers` so rerank and embedding share one body.
@@ -1305,7 +1417,7 @@ pub fn compute_rerank_score(
             ));
         }
         let mut hidden = vec![0.0f32; n_tokens * n_embd];
-        populate_embeddings(&cfg, &weights, &token_ids, &mut hidden)?;
+        populate_embeddings_with_overrides(&cfg, &weights, &token_ids, None, &mut hidden)?;
         forward_bert_layers(
             &cfg,
             &weights,
@@ -1394,6 +1506,184 @@ pub fn run_embedding(
         }
     };
     print_embedding(&pooled, output);
+}
+
+#[cfg(test)]
+mod embedding_layout_tests {
+    use super::{populate_embeddings_with_overrides, BertConfig, VisualOverrides};
+    use crate::core::tensor::GGMLType;
+    use crate::models::bert_family::weights::{BertVariant, BertWeights, NormWithBias};
+
+    const N_EMBD: usize = 2;
+    const VOCAB: usize = 4;
+
+    fn f32_bytes(values: &[f32]) -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect()
+    }
+
+    /// Token embedding matrix `[n_embd, vocab]`: token `t` is
+    /// `[100 * t + 1, 100 * t + 2]`, so every row is identifiable.
+    fn token_embd() -> Vec<u8> {
+        let mut values = Vec::new();
+        for token in 0..VOCAB {
+            values.push(100.0 * token as f32 + 1.0);
+            values.push(100.0 * token as f32 + 2.0);
+        }
+        f32_bytes(&values)
+    }
+
+    /// `token_types.weight` row 0 ("sentence A"), added to every text row.
+    fn token_types() -> Vec<u8> {
+        f32_bytes(&[0.5, 0.25])
+    }
+
+    /// `position_embd.weight` `[n_embd, rows]`: row `t` is
+    /// `[1000 + t, 2000 + t]`.
+    fn pos_embd(rows: usize) -> Vec<u8> {
+        let mut values = Vec::new();
+        for row in 0..rows {
+            values.push(1000.0 + row as f32);
+            values.push(2000.0 + row as f32);
+        }
+        f32_bytes(&values)
+    }
+
+    fn config() -> BertConfig {
+        BertConfig {
+            variant: BertVariant::Bert,
+            n_embd: N_EMBD,
+            n_layer: 1,
+            n_head: 2,
+            n_head_kv: 2,
+            n_embd_head: 1,
+            n_embd_head_k: 1,
+            n_embd_head_v: 1,
+            n_ff: 4,
+            eps: 1e-12,
+            rope_freq_base: 10_000.0,
+            n_rot: 1,
+            pooling_type: 2,
+            n_ctx_train: 8,
+        }
+    }
+
+    struct Fixture {
+        token_embd: Vec<u8>,
+        token_types: Vec<u8>,
+        pos_embd: Vec<u8>,
+    }
+
+    impl Fixture {
+        fn weights(&self) -> BertWeights<'_> {
+            BertWeights {
+                variant: BertVariant::Bert,
+                n_layer: 1,
+                token_embd: &self.token_embd,
+                token_embd_ggml_type: GGMLType::F32,
+                tok_norm: NormWithBias::default(),
+                token_types: Some((&self.token_types, GGMLType::F32)),
+                pos_embd: Some((&self.pos_embd, GGMLType::F32)),
+                moe_every_n_layers: 0,
+                expert_count: 0,
+                expert_used_count: 0,
+                expert_weights_scale: 1.0,
+                layers: Vec::new(),
+                cls_weight: None,
+                cls_bias: None,
+            }
+        }
+    }
+
+    fn fixture() -> Fixture {
+        Fixture {
+            token_embd: token_embd(),
+            token_types: token_types(),
+            pos_embd: pos_embd(8),
+        }
+    }
+
+    #[test]
+    fn text_rows_carry_the_token_the_segment_and_the_position() {
+        let fixture = fixture();
+        let weights = fixture.weights();
+        let mut hidden = vec![0.0f32; 2 * N_EMBD];
+        populate_embeddings_with_overrides(&config(), &weights, &[1, 2], None, &mut hidden)
+            .unwrap();
+        // token 1 -> row 0, token 2 -> row 1; every row is
+        // embedding + segment + position row.
+        assert_eq!(
+            hidden,
+            vec![
+                101.0 + 0.5 + 1000.0,
+                102.0 + 0.25 + 2000.0,
+                201.0 + 0.5 + 1001.0,
+                202.0 + 0.25 + 2001.0,
+            ]
+        );
+    }
+
+    #[test]
+    fn visual_rows_put_the_cls_first_and_the_patches_behind_it() {
+        let fixture = fixture();
+        let weights = fixture.weights();
+        // `bge.raw_position.weight` — deliberately different from
+        // `position_embd.weight`, so the test fails if the Visualized
+        // path picks the wrong table.
+        let position = vec![9000.0, 9500.0, 9001.0, 9501.0, 9002.0, 9502.0];
+        let image = [7.0f32, 8.0];
+        let mut hidden = vec![0.0f32; 3 * N_EMBD];
+        populate_embeddings_with_overrides(
+            &config(),
+            &weights,
+            &[1, 2],
+            Some(VisualOverrides {
+                image: &image,
+                position,
+            }),
+            &mut hidden,
+        )
+        .unwrap();
+        assert_eq!(
+            hidden,
+            vec![
+                // row 0: the [CLS] token, its segment and position row 0.
+                101.0 + 0.5 + 9000.0,
+                102.0 + 0.25 + 9500.0,
+                // row 1: the image patch and its position — no segment.
+                7.0 + 9001.0,
+                8.0 + 9501.0,
+                // row 2: the second text token, behind the patch.
+                201.0 + 0.5 + 9002.0,
+                202.0 + 0.25 + 9502.0,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_buffer_that_does_not_match_the_token_count_is_rejected() {
+        let fixture = fixture();
+        let weights = fixture.weights();
+        // Two text tokens and one image patch need three rows.
+        let mut hidden = vec![0.0f32; 2 * N_EMBD];
+        let error = populate_embeddings_with_overrides(
+            &config(),
+            &weights,
+            &[1, 2],
+            Some(VisualOverrides {
+                image: &[7.0f32, 8.0],
+                position: vec![0.0; 6],
+            }),
+            &mut hidden,
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("3 rows"),
+            "the error must name the row count: {error}"
+        );
+    }
 }
 
 #[cfg(test)]
