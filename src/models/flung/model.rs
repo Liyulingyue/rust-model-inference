@@ -83,6 +83,32 @@ fn sinusoidal(t: f32, dim: usize) -> Vec<f32> {
     output
 }
 
+/// The scratch one worker needs for a row of the top-p sort.
+///
+/// The sort of a row reuses the same buffers from one row to the next, so
+/// each worker keeps its own.
+struct RowScratch {
+    /// The row's logits, divided by the temperature and rounded to BF16.
+    scaled: Vec<f32>,
+    /// The token indices, ordered by the key.
+    indices: Vec<u32>,
+    /// The BF16 key of every token.
+    keys: Vec<u16>,
+    /// The scatter buffer of the radix sort.
+    scratch: Vec<u32>,
+}
+
+impl RowScratch {
+    fn new(vocab: usize) -> Self {
+        Self {
+            scaled: vec![0.0f32; vocab],
+            indices: (0..vocab as u32).collect(),
+            keys: vec![0u16; vocab],
+            scratch: vec![0u32; vocab],
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct LayerCache {
     k: Vec<u16>,
@@ -1059,54 +1085,92 @@ impl<'a> FlungModel<'a> {
         let profile = std::env::var_os("RMI_FLUNG_PROFILE").is_some();
         let probability_started = std::time::Instant::now();
         let mut probabilities = vec![0.0f32; vocab * rows];
-        let mut indices: Vec<u32> = (0..vocab as u32).collect();
-        let mut keys = vec![0u16; vocab];
-        let mut scratch = vec![0u32; vocab];
-        for row in 0..rows {
-            let source = &logits[row * vocab..(row + 1) * vocab];
-            let mut scaled = source.to_vec();
-            for value in &mut scaled {
-                *value /= temperature;
+        // Every row is independent, and the sort of a row is the most
+        // expensive part of the step, so the rows go to the pool. The scratch
+        // is per worker: the sort reuses its buffers from one row to the
+        // next.
+        let workers = self.pool.n_threads();
+        let scratch: Vec<Mutex<RowScratch>> = (0..workers)
+            .map(|_| Mutex::new(RowScratch::new(vocab)))
+            .collect();
+        let probabilities_ptr = probabilities.as_mut_ptr();
+        let logits_ptr = logits.as_ptr();
+        let temperature = temperature;
+        let top_p = top_p;
+        let vocab = vocab;
+        let rows = rows;
+        self.pool.compute(|worker, threads| {
+            let start = rows * worker / threads;
+            let end = rows * (worker + 1) / threads;
+            if start >= end {
+                return;
             }
-            bf16_round_inplace(&mut scaled);
-            if top_p < 1.0 {
-                sort_logits_descending(&scaled, &mut indices, &mut keys, &mut scratch);
-                let maximum = scaled[indices[0] as usize];
-                let mut total = 0.0f64;
-                for &index in &indices {
-                    total += f64::from((scaled[index as usize] - maximum).exp());
+            let mut scratch = scratch[worker].lock().unwrap();
+            let RowScratch {
+                scaled,
+                indices,
+                keys,
+                scratch: sort_scratch,
+            } = &mut *scratch;
+            for row in start..end {
+                let source = unsafe {
+                    std::slice::from_raw_parts(
+                        logits_ptr.add(row * vocab),
+                        vocab,
+                    )
+                };
+                scaled.copy_from_slice(source);
+                for value in scaled.iter_mut() {
+                    *value /= temperature;
                 }
-                let mut cumulative = 0.0f64;
-                let mut keep = indices.len();
-                for (position, &index) in indices.iter().enumerate() {
-                    cumulative += f64::from((scaled[index as usize] - maximum).exp()) / total;
-                    if cumulative > f64::from(top_p) {
-                        keep = position + 1;
-                        break;
+                bf16_round_inplace(scaled);
+                if top_p < 1.0 {
+                    sort_logits_descending(scaled, indices, keys, sort_scratch);
+                    let indices = &*indices;
+                    let maximum = scaled[indices[0] as usize];
+                    let mut total = 0.0f64;
+                    for &index in indices.iter() {
+                        total += f64::from((scaled[index as usize] - maximum).exp());
+                    }
+                    let mut cumulative = 0.0f64;
+                    let mut keep = indices.len();
+                    for (position, &index) in indices.iter().enumerate() {
+                        cumulative += f64::from((scaled[index as usize] - maximum).exp()) / total;
+                        if cumulative > f64::from(top_p) {
+                            keep = position + 1;
+                            break;
+                        }
+                    }
+                    let mut kept_sum = 0.0f64;
+                    for &index in &indices[..keep] {
+                        kept_sum += f64::from((scaled[index as usize] - maximum).exp());
+                    }
+                    for &index in &indices[..keep] {
+                        let probability =
+                            ((scaled[index as usize] - maximum).exp() as f64 / kept_sum) as f32;
+                        // Every worker owns its own rows, so the slots it
+                        // writes are disjoint.
+                        unsafe {
+                            *probabilities_ptr.add(index as usize * rows + row) =
+                                bf16_to_f32(f32_to_bf16(probability));
+                        }
+                    }
+                } else {
+                    let maximum = scaled.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let mut total = 0.0f64;
+                    for &value in scaled.iter() {
+                        total += f64::from((value - maximum).exp());
+                    }
+                    for (index, &value) in scaled.iter().enumerate() {
+                        let probability = ((value - maximum).exp() as f64 / total) as f32;
+                        unsafe {
+                            *probabilities_ptr.add(index * rows + row) =
+                                bf16_to_f32(f32_to_bf16(probability));
+                        }
                     }
                 }
-                let mut kept_sum = 0.0f64;
-                for &index in &indices[..keep] {
-                    kept_sum += f64::from((scaled[index as usize] - maximum).exp());
-                }
-                for &index in &indices[..keep] {
-                    let probability =
-                        ((scaled[index as usize] - maximum).exp() as f64 / kept_sum) as f32;
-                    probabilities[index as usize * rows + row] =
-                        bf16_to_f32(f32_to_bf16(probability));
-                }
-            } else {
-                let maximum = scaled.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                let mut total = 0.0f64;
-                for &value in &scaled {
-                    total += f64::from((value - maximum).exp());
-                }
-                for (index, &value) in scaled.iter().enumerate() {
-                    let probability = ((value - maximum).exp() as f64 / total) as f32;
-                    probabilities[index * rows + row] = bf16_to_f32(f32_to_bf16(probability));
-                }
             }
-        }
+        });
         if profile {
             eprintln!(
                 "[flung-profile] top_p probabilities rows={rows} elapsed={:.3}s",

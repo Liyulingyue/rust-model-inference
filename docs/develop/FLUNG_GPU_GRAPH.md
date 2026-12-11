@@ -137,11 +137,11 @@ dispatch** 会让设备吃不饱（一次 submit 1.35 s），去掉拆分后一�
 | 路径 | 64 step 总耗时 | reply IDs |
 |---|---|---|
 | 逐算子（`RMI_FLUNG_DEVICE_GRAPH=0`） | 258.6 s | `[9707, 0, 2585, 646, 358, 7789, 498, 3351, 30]` |
-| 设备图（默认） | **78.6 s** | `[9707, 0, 2585, 646, 358, 7789, 498, 3351, 30]` |
+| 设备图（默认，含并行 top-p） | **61.8 s** | `[9707, 0, 2585, 646, 358, 7789, 498, 3351, 30]` |
 
 **两条路径的 token 完全一致**，而且与官方 BF16 CPU 参考（`Hello! How can I assist you
-today?`）一致。64 步端到端 **3.29×**；单步 forward 从 2.59 s 降到 0.92 s。设备图
-内部的时间分布（`RMI_FLUNG_PROFILE=1`）：
+today?`）一致。64 步端到端 **4.2×**（对同权重的 CPU 路径是 **9.9×**：612.5 s → 61.8 s）；
+单步 forward 从 2.59 s 降到 0.92 s。设备图内部的时间分布（`RMI_FLUNG_PROFILE=1`）：
 
 ```text
 [flung-profile] modulation=0.072s
@@ -267,12 +267,23 @@ check`，CI 用 Ubuntu 24.04 的 glslang 15.1.0）。本机 WSL 只有 22.04（g
 预期收益上限：matmul 747.6 ms → 理论下限 ~90 ms（dp4a 峰值），实际能拿多少要看
 unpack 能摊薄多少。
 
-## 待办：host 侧的 top-p 排序
+## host 侧的 top-p 排序（已并行化）
 
-一步 1.23 s 里，host 侧还有 0.38 s：top-p 的 radix sort 0.15–0.26 s、expected-state 的
+一步 1.23 s 里，host 侧有 0.38 s：top-p 的 radix sort 0.15–0.26 s、expected-state 的
 稀疏累加 0.16 s、modulation 0.07 s。**top-p 那段是单线程的**（每行 151,936 个 logit 各自
-排序，128 行串行做），而 expected-state 的累加已经是并行的。把排序按行并行化不需要新
-shader、不需要工具链，预期每步省 0.11–0.13 s（64 步省 7–8 s）。
+排序，128 行串行做），而 expected-state 的累加已经是并行的。
+
+每一行彼此独立，所以排序按行分给线程池：每个 worker 一份暂存（排序在行与行之间复用同一
+组缓冲），行内顺序不变，结果与串行版逐位相同。
+
+| | 串行 | 并行 |
+|---|---|---|
+| top-p（128 行） | 0.258 s | **0.028 s** |
+| expected_state（128 行，含 top-p） | 0.275 s | **0.038 s** |
+
+64 步端到端从 78.03 s 降到 **61.80 s**，reply token 不变。
+
+剩下的 host 侧：modulation 的 0.064 s（68 次单行 Q4_0 投影，一次一步）和 argmax。
 
 ## 环境变量
 
