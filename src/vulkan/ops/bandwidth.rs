@@ -131,6 +131,7 @@ mod tests {
         // keep-alive on it queues behind the real work instead of
         // running beside it.
         eprintln!("{}", context.queue_report());
+        eprintln!("{}", context.memory_report());
 
         // The keep-alive's length, measured.
         for rounds in [1_000u32, 10_000, 100_000, 1_000_000] {

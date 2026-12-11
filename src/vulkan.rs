@@ -866,6 +866,29 @@ impl VulkanContext {
         result
     }
 
+    /// The device's memory heaps, for the record.
+    ///
+    /// The expert tables are 34.2 GB, and the whole-layer path wants the
+    /// attention weights and the states on top of them. Whether that fits
+    /// is a question about the heaps, not about the arithmetic.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn memory_report(&self) -> String {
+        unsafe {
+            let properties = self
+                .instance
+                .get_physical_device_memory_properties(self._physical_device);
+            let mut heaps: Vec<String> = Vec::new();
+            for index in 0..properties.memory_heap_count {
+                let heap = &properties.memory_heaps[index as usize];
+                heaps.push(format!(
+                    "heap {index}: {:.1} GB",
+                    heap.size as f64 / (1u64 << 30) as f64
+                ));
+            }
+            format!("heaps: {}", heaps.join(", "))
+        }
+    }
+
     /// The device's queues, for the record.
     ///
     /// The keep-alive wants a queue of its own: one queue is one stream
