@@ -15,6 +15,7 @@ pub mod chat_template {
 }
 
 pub mod clm;
+pub mod cohere_asr_v2;
 pub mod d3_turbo;
 pub mod decision;
 pub mod decoder_embedding;

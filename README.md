@@ -43,6 +43,12 @@ cargo run --release --bin rust-model-inference -- \
   --mmproj models/mmproj-Qwen3-ASR-0.6B-Q8_0.gguf \
   --audio models/001_16k.wav \
   --language en
+
+# Cohere Transcribe 2（自包含单 GGUF，无需 mmproj）
+cargo run --release --bin rust-model-inference -- \
+  --model models/cohere-transcribe-2.0-bf16.gguf \
+  --audio models/001_16k.wav \
+  --language en --transcript-mode verbatim
 ```
 
 ### Gemma 4 E2B 多模态
@@ -251,6 +257,7 @@ VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/intel_icd.json vulkaninfo --summary
 | `--image` | — | 图像文件路径（多模态输入） |
 | `--prompt` | — | 输入 prompt（省略则进入交互模式） |
 | `--language` | — | ASR 语言代码（如 `en`、`zh`） |
+| `--transcript-mode` | — | Cohere Transcribe 2 专用：`verbatim` 或 `clean` |
 | `--max-tokens` | 128 | 最大生成 token 数 |
 | `--temp` | 0.6 | 采样温度 |
 | `--threads` | `min(available_parallelism, 8)` | 计算线程数 |
@@ -458,7 +465,7 @@ cargo run --release --bin rust-model-server -- \
 | `/v1/messages` | POST | text, image | Anthropic Messages，支持 SSE、client tools 与图片输入（见 [docs/usage/http-images.md](docs/usage/http-images.md)） |
 | `/v1/messages/count_tokens` | POST | text | Anthropic 输入 token 计数 |
 | `/v1/embeddings` | POST | embedding | OpenAI Embeddings（字符串或字符串数组） |
-| `/v1/audio/transcriptions` | POST | asr | OpenAI Audio Transcriptions（multipart：`file`、`language`、`prompt`） |
+| `/v1/audio/transcriptions` | POST | asr | OpenAI Audio Transcriptions（multipart：`file`、`language`、`prompt`；Cohere Transcribe 2 另支持 `transcript_mode`、`max_tokens`） |
 | `/v1/audio/transcriptions_json` | POST | asr | 同上，但用 JSON 体，`input` 字段为 base64 WAV |
 | `/v1/audio/speech` | POST | tts | OpenAI Audio Speech：`input` 是文本，`voice` 接受 `file://path` 或 `data:audio/wav;base64,...` 形式的参考音频 |
 | `/v1/videos/generations` | POST | video | 文生视频（FastFrames-L）：`prompt` + 几何参数，返回 `video/mp4`；同一进程一次只跑一个生成任务（忙时 429）。见 [docs/usage/fastframes-l.md](docs/usage/fastframes-l.md) |

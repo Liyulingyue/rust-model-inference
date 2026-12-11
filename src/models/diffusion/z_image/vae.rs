@@ -1577,6 +1577,7 @@ fn try_conv_f16(
             patch_len,
             output_channels,
             rows,
+            None,
         ) {
             return false;
         }

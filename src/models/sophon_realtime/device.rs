@@ -91,6 +91,7 @@ impl Device {
                     weight.n_in,
                     weight.n_out,
                     &mut output[start * weight.n_out..end * weight.n_out],
+                    None,
                 )
                 .map_err(|e| e.to_string())?;
         }

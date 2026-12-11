@@ -174,7 +174,7 @@ impl Linear<'_> {
         debug_assert_eq!(input.len(), rows * self.weight.n_in);
         debug_assert_eq!(output.len(), rows * self.weight.n_out);
         #[cfg(feature = "vulkan")]
-        if self.weight.try_vulkan_rows(input, output, rows) {
+        if self.weight.try_vulkan_rows(input, output, rows, Some(pool)) {
             return;
         }
         // The batched device path above either took the whole batch or

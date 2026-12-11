@@ -597,7 +597,13 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
                 })
                 .collect::<Result<_, ComputeError>>()?;
             if specs.iter().all(|(_, spec, _, _)| *spec == specs[0].1) {
-                runtime.matmul_rows_group(&specs, input, rows, &mut outputs[..])?;
+                runtime.matmul_rows_group(
+                    &specs,
+                    input,
+                    rows,
+                    &mut outputs[..],
+                    Some(self.pool.as_ref()),
+                )?;
                 if outputs
                     .iter()
                     .any(|output| output.iter().any(|v| !v.is_finite()))
@@ -643,7 +649,8 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
         // Reuse the eight slots for larger groups, including repeated IDs.
         for (batch, batch_outputs) in group.chunks(8).zip(outputs.chunks(8)) {
             let t_record = std::time::Instant::now();
-            let output_regions = runtime.record_group_matmul(batch, n_in)?;
+            let output_regions =
+                runtime.record_group_matmul(batch, n_in, Some(self.pool.as_ref()))?;
             if profile {
                 record_ns += t_record.elapsed().as_nanos() as u64;
             }

@@ -1015,6 +1015,7 @@ fn z_image_rejects_other_modes_before_model_loading() {
         (vec!["--profile"], "--profile"),
         (vec!["--thinking"], "--thinking"),
         (vec!["--language", "en"], "--language"),
+        (vec!["--transcript-mode", "clean"], "--transcript-mode"),
         (vec!["--max-tokens", "1"], "--max-tokens"),
         (vec!["--temp", "0"], "--temp"),
         (vec!["--embedding-output", "raw"], "--embedding-output"),
@@ -1603,6 +1604,50 @@ fn text_embedding_does_not_bypass_language_validation() {
 
     let error = validate_cli_options(&options).unwrap_err();
     assert_eq!(error, "--language requires --audio");
+}
+
+#[test]
+fn transcript_mode_requires_audio_and_is_rejected_by_enhance() {
+    let options = parse_cli_options(&args(&[
+        "rmi",
+        "--model",
+        "model.gguf",
+        "--transcript-mode",
+        "clean",
+    ]))
+    .unwrap();
+    assert_eq!(
+        validate_cli_options(&options).unwrap_err(),
+        "--transcript-mode requires --audio"
+    );
+
+    let error = parse_cli_options(&args(&[
+        "rmi",
+        "--enhance",
+        "--model",
+        "model",
+        "--audio",
+        "speech.wav",
+        "--transcript-mode",
+        "clean",
+    ]))
+    .unwrap_err();
+    assert!(error.contains("--enhance"));
+
+    let options = parse_cli_options(&args(&[
+        "rmi",
+        "--model",
+        "model.gguf",
+        "--laya-request",
+        "request.json",
+        "--audio",
+        "speech.wav",
+        "--transcript-mode",
+        "clean",
+    ]))
+    .unwrap();
+    let error = validate_cli_options(&options).unwrap_err();
+    assert!(error.contains("--transcript-mode"));
 }
 
 #[test]
