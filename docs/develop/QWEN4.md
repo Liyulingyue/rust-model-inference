@@ -140,7 +140,13 @@ chunk 按绝对行号覆盖，失败后重试不会复用未提交的池。等�
    设备与 host 的 MoE 输出差 2.6e-06（int8 dot 的归约顺序），top-8 在 760 步里 311 步完全相同，
    文本前十余 token 与 host 相同、之后分叉（残差经过 PLE 的符号门放大），因此这条路径只能走
    统计口径的门禁。实测见[路由专家上设备](../../tools/oracle/qwen4/vulkan-moe.md)。
-9. 注意力投影已上设备（`RMI_QWEN4_VULKAN_ATTN=1`），夹具里与 host 逐位相同，但真模型上更慢：
+9. **整层上设备是下一步**：一次提交覆盖多层，中间结果留在设备上。
+   专家权重每层 26.7 MB（41 层合起来 1.09 GB/token），现在每层一次往返、每次只有 0.11 ms
+   是真的读；同一份内存一次读完 1.09 GB 是 3 ms（855 MB 一次提交能跑 365 GB/s）。
+   零件大部分已经有了（HC、路由专家、recurrent 层的设备 kernel、Qwen3.5 的整层设备 forward），
+   缺的是 QSA 稀疏注意力的数学、Qwen4 的 recurrent 层接线、跨层的 command buffer，
+   以及 PLE 那一层在 host 上。步骤与验证见[整层上设备](../../tools/oracle/qwen4/vulkan-whole-layer.md)。
+10. 注意力投影已上设备（`RMI_QWEN4_VULKAN_ATTN=1`），夹具里与 host 逐位相同，但真模型上更慢：
    每层一次设备往返的固定成本（452 µs）比 host 侧做同样的投影（340 µs）还贵。
    等 fence 的两种省唤醒写法（`get_fence_status` 轮询、零超时 `wait_for_fences` 轮询）都会把暖机
    搞坏、让整个 Vulkan 设备被禁用，这条路已经回退。保活（让设备在 host 忙的时候别闲下来，
