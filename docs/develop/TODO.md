@@ -75,11 +75,13 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       尽量不采用 `dot_f32_ggml` 这样的函数，仅当无法绕开时才使用」（浮点加法不满足
       结合律，ggml 的累加结构既不是精度最优也不是速度最优）。当前仓库里已有一批
       `_ggml` 函数，需要逐条评估能否迁回默认入口。
-      **清单已补齐**（2026-12-08 与代码逐个对账）：生产代码里有 **38 个** `_ggml`
-      函数、分布在 12 个位置，而 [GGML_PARITY_BOUNDARY.md](GGML_PARITY_BOUNDARY.md)
+      **清单已补齐**（2026-12-08 与代码逐个对账，2026-12-11 复核数字）：生产代码里有
+      **55 个** `_ggml` 函数、分布在 18 个文件，而
+      [GGML_PARITY_BOUNDARY.md](GGML_PARITY_BOUNDARY.md)
       的表此前只登记了 10 个 ⇒ 漏掉的包括 GELU 一族、F16 dot 一族、Q8_K 的**有符号**
       量化器（CPU + 设备各一份）、falcon_h1 的本地副本、gemma4 的 RoPE、Z-Image 的
-      linear 等；表已补全并附了对账命令。
+      linear 等；表已补全并附了对账命令（口径：排除 `#[cfg(test)]` 块与
+      `tests.rs` / `matmul_tests.rs` / `*_tests.rs`）。
       **描述要更正**：这批函数**大部分是生产路径**（视觉塔、DiT、gemma4 trunk、
       falcon_h1、hy_simulmt 都在调），不是「历次对拍留下的临时副本」⇒ 按
       [GGML_PARITY_BOUNDARY.md](GGML_PARITY_BOUNDARY.md) 表格的「收口方向」列分三类：
@@ -526,8 +528,6 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
 
 - [ ] **Spark：精度对齐 XFllama.cpp oracle**（参考实现还没 pin，见
       [docs/usage/spark.md](../usage/spark.md) §5）。
-
-- [ ] **`get_f32_tensor` 重复 6 处**（暂不抽，等待 `RequiredTensor` trait 落地）。
 
 - [ ] **量化格式：IQ2_XXS / IQ1_M / IQ1_S 三档的整链输出仍偏或乱** — K-quant 一族已经齐了
       （Q2_K / Q3_K / Q4_K / Q5_K / Q6_K 在 [`docs/develop/OPTIMIZATION.md`](OPTIMIZATION.md)
@@ -1173,7 +1173,7 @@ standard gemma3-270m-it，两条 forward 共享 `text_encode`、`cfg.is_bitnet` 
 
 ---
 
-### TODO-026: 测试套件在满负载下有 flaky，且 CI 根本不跑测试
+### TODO-026: 测试套件在满负载下有 flaky，且集成测试还没进 CI
 
 #### 现象
 
@@ -1202,9 +1202,19 @@ standard gemma3-270m-it，两条 forward 共享 `text_encode`、`cfg.is_bitnet` 
 
 #### 为什么一直没被发现
 
-`.github/workflows/ci.yml` 只有两个 job：`fmt`（`cargo fmt --check`）和
-`vulkan`（shader 校验 + `cargo check` 若干 target）。**没有任何 job 跑测试。**
-所以这类问题只能靠本地人工回归撞上，而人工回归恰恰是最容易漏判的场景。
+写这条时（2026-10-13）`.github/workflows/ci.yml` 只有两个 job：`fmt`
+（`cargo fmt --check`）和 `vulkan`（shader 校验 + `cargo check` 若干 target），
+**没有任何 job 跑测试**，所以这类问题只能靠本地人工回归撞上，而人工回归恰恰是
+最容易漏判的场景。
+
+**这一段已被下面的「进展」推翻**：CI 现在有 `suite` job 跑全量 lib 套件
+（2026-12-08 上线，见下方第四步），**lib 目标已经在 CI 里跑**。仍然没进 CI 的是
+**集成测试**（`tests/*.rs`）：仓库有 **192 个**集成测试文件，`ci.yml` 里显式用
+`--test <name>` 跑的只有 **9 个**（`todo003_loader_diff` / `system_one_cli` /
+`nemotron_reuse_cli` / `pivo_cli` / `ocria_cli` / `unlimited_ocr_cli` /
+`unlimited_svg_cli` / `qwen_image_2_1_unit` / `qwen_image_2_1_pipeline`），
+`inference_parity` 只被 `cargo check`（不执行）。也就是说：**「CI 跑测试」这件事
+只对 lib 目标成立**，下面第六步是这件事剩下的部分。
 
 #### 推测成因（未验证）
 
@@ -1282,16 +1292,17 @@ CI 任何过滤器里，所以从没在 CI 上红过；现在按仓库惯例在�
 都在 1 ULP 内，更远的会被拒），并把三条轴写进注释。这类隐患此前没人看见，正是
 因为全量套件从来没在 CI 上跑过。
 
-**第六步（集成测试还没进 CI）**（2026-12-08 查证）：`ci.yml` 的 `suite` job 跑的是
+**第六步（集成测试还没进 CI）**（2026-12-08 查证，2026-12-11 复核数字）：
+`ci.yml` 的 `suite` job 跑的是
 **lib 目标**（`scripts/ci-lib-suite.sh` ⇒ `cargo test --locked --lib`），**集成测试
-（`tests/*.rs`）基本没进 CI** —— 仓库有 **191 个**集成测试文件，`ci.yml` 里显式用
+（`tests/*.rs`）基本没进 CI** —— 仓库有 **192 个**集成测试文件，`ci.yml` 里显式用
 `--test <name>` 跑的只有 **9 个**（`todo003_loader_diff` / `system_one_cli` /
 `nemotron_reuse_cli` / `pivo_cli` / `ocria_cli` / `unlimited_ocr_cli` /
 `unlimited_svg_cli` / `qwen_image_2_1_unit` / `qwen_image_2_1_pipeline`）。
 抽查 4 个**一条 `#[ignore]` 都没有**的集成测试（`auk_dsp_unit` 7 条、
 `auk_di_t_q4_k_m` 6 条、`attn_probe` 1 条、`audio8_gguf` 1 条）在本机**无权重**的情况
 下全过 ⇒ 这部分是**能跑的覆盖率**，不是跑不得。
-**但不要把 191 个全跑**：集成测试里大量是 weight-gated 的（要 GGUF/权重文件），
+**但不要把 192 个全跑**：集成测试里大量是 weight-gated 的（要 GGUF/权重文件），
 全跑要么白等、要么靠 skip 糊过去，算力也浪费 ⇒ **要跑就跑一份「无权重可跑」的清单**：
 先自动挑出「文件里没有 `#[ignore]`、且本机无权重也过」的那批，再固化成 `ci.yml` 里
 的显式 `--test` 列表。
@@ -1482,141 +1493,6 @@ total += vget_lane_f32(vget_high_f32(product), 1);
 
 若要推进，先做实测：同一批文本比对三种方案的 embedding 余弦相似度与端到端
 检索一致性，再决定。**不要在没有实测的情况下放宽 decoder 的求和契约。**
-
-### TODO-029: BGE decoder embedding 路径的 logits 投影是死代码，且穿透读取内部 scratch
-
-审 `codex/bge-embedding-gguf` 的 `bafc23c` 时发现。该提交把
-`LlamaSession::forward_one_token` 的函数体抽成 `forward_input`，加了三个入口：
-
-```rust
-forward_one_token        → forward_input(token_id, None, None, /*project_logits*/ true)
-forward_embedding        → forward_input(0, Some(emb), None, false)
-forward_embedding_mrope  → forward_input(0, Some(emb), Some(mrope), false)
-```
-
-重构本身是对的（参数化优于复制三份），`mrope` 的 section 之和必须等于
-`n_embd_head_k / 2` 这个校验也写对了。以下两点是「可以更好」，都不影响正确性。
-
-#### 问题 1：`project_logits=false` 对 embedding 路径是死代码
-
-`decoder_embedding.rs` 走的是 `session.prefill(&tokens, 1)`，而 `prefill` 是：
-
-```rust
-last_logits = self.forward_chunk(input, rows, base, is_last)?;
-```
-
-**不是** `forward_one_token`。`project_logits` 的实参是 `is_last`，即**最后一个 token
-仍然会投影出完整 logits**（vocab 通常 32K–150K 宽），而 `decoder_embedding` 只要
-`session.scratch.x`，这批 logits 算完直接丢弃。
-
-新加的 `if project_logits { ... }` 包裹只对 `forward_one_token` 有意义，而那条路恒传
-`true`。所以 embedding 场景省不下任何东西。
-
-**要真正省掉**：需要让 `prefill` 的最后一个 chunk 也能传 `project_logits=false`，
-即 `prefill` 增加一个「只要 hidden state」的入口。当前 API 表达不了这个意图。
-
-**收益可量化**：每次 embedding 请求省一次 `n_embd × vocab` 的投影。0.6B 级模型
-vocab 约 150K、n_embd 1024，即 1.5 亿次乘加，而 embedding 的实际计算量只有几层 decoder。
-
-#### 问题 2：`decoder_embedding` 穿透读取 `session.scratch.x`
-
-```rust
-rms_norm_grouped(
-    &session.scratch.x[..n_embd],   // 跨模块读 impl 的内部字段
-    &session.weights.output_norm,
-    ...
-);
-```
-
-两处问题：
-
-1. **封装**：`scratch` 是 `LlamaSession` 的内部状态，从 `decoder_embedding.rs` 直接
-   穿透访问，读的是「forward 恰好停在某个中间态」的隐含约定。
-2. **重复计算**：`forward_input` 内部已经算过 `rms_norm_grouped`（结果在 `normed`），
-   embedding 侧又从 `scratch.x` 重算一遍同样的 norm。
-
-**更干净的做法**：session 暴露一个 `last_hidden(&self) -> &[f32]`，
-或者在 `forward_input` 尾部把 pooled 后的结果落到一个专门的字段。
-既不用穿透 `scratch`，也不用重算 norm。
-
-#### 与 TODO-028 的关系
-
-`TODO-028` 记录了 f32 在 aarch64 上拿不到 SIMD 加速。
-本条的「省掉 logits 投影」和它是同一个方向的两端：一个是**别做多余的计算**，
-一个是**把要做的算快**。对 BGE 这类 embedding 负载，前者的收益可能更直接——
-vocab 投影通常比 decoder 层本身更贵。
-
-### TODO-030: Visualized BGE 的 embedding 构造复制了 `populate_embeddings`，且 CLS 位置是隐含假设
-
-`bafc23c` 给 `bert_family` 加了视觉分支（`run_embedding_tokens_with_image`）。
-核心重构是**对的**：`ec62356` 把 embedding LayerNorm 从 `populate_embeddings`
-搬到 `forward_bert_layers` 开头，因为视觉路径要自己构造 `hidden`，而 LayerNorm 是
-两条路共用的。搬完之后 text 与 visual 共享同一份 LayerNorm，并保留了
-`bert.cpp:92` 的溯源。同一个提交里 `n_ctx_train` 的长度检查从 `token_ids.len()`
-改成含图像行的 `n_tokens`，也是必要修正 —— 原来只查文本 token 数，加了图像会漏检。
-
-以下两点是维护隐患，不影响当前正确性。
-
-#### 问题 1：embedding 构造有两份实现
-
-`populate_embeddings`（text）与 visual 分支的内联代码，各自实现了一遍
-「token embedding + segment + position」：
-
-```rust
-// visual 分支内联手写
-embedding_lookup(weights.token_embd, *id, h, weights.token_embd_ggml_type, row);
-for j in 0..h {
-    row[j] += segment.as_ref().map(|s| s[j]).unwrap_or(0.0);
-    row[j] += position[t * h + j];
-}
-```
-
-风险不在于现在会算错，而在于**改了一处另一处不会跟着变，而且不会有编译错误**。
-不同 BGE 变体的 position/segment 规则未必相同（图像 token 是否加 segment、
-segment 是否只加给文本），这类差异正是最容易只改一边的。
-
-**建议**：抽出一个共用 helper，visual 只额外传「哪些行是图像」：
-
-```rust
-fn populate_embeddings_with_overrides(
-    cfg: &BertConfig,
-    weights: &BertWeights<'_>,
-    token_ids: &[u32],
-    image: Option<&[f32]>,
-    image_rows: usize,
-    hidden: &mut [f32],
-) -> Result<(), String>
-```
-
-#### 问题 2：token 位置映射依赖未被断言的 CLS 假设
-
-```rust
-for (i, id) in token_ids.iter().enumerate() {
-    let t = if i == 0 { 0 } else { i + image_rows };
-    ...
-}
-```
-
-`i == 0` 的特殊处理隐含假设 **token 0 永远是 CLS**，但代码里没有任何地方检查。
-布局本身自洽（图像占 `1..=image_rows`，文本从 `image_rows + 1` 起），可一旦某个
-tokenizer 不加 CLS、或加了别的 prefix token，映射就会静默错位 —— 不报错，
-embedding 全错，且这类错误通常要到检索结果变差时才被发现。
-
-**建议**：显式校验 token 数与图像行数的对应关系，并把「token 0 是 CLS」写成
-一条可读的断言或注释约定，而不是只靠 `if i == 0` 这个分支表达。
-
-#### 一个正面观察
-
-`position` 表的校验写得很严，值得保留：
-
-```rust
-if info.dims.len() != 2 || info.dims[0] != h as u64 || info.dims[1] < n_tokens as u64 {
-    return Err("invalid Visualized BGE position table".into());
-}
-```
-
-dims 数量、宽度、以及**行数是否覆盖 `n_tokens`** 三者都查了 —— 这正是
-「不查就会静默越界」的地方。
 
 ### TODO-031: Qwen3 resident Vulkan decode 在 aarch64 上打不过 CPU，且默认根本不启用
 
