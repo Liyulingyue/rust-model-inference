@@ -309,6 +309,12 @@ queue），Qwen4-35B-A3B 官方 FP8 → Q8_0（41 层，10 层稠密注意力 + 
   1 ulp、nemotron 的 SSM 差 6144 ulp，与 Qwen4 无关；基线 038157fb 上同样失败）。
 - **host 路径逐位无回归**：共享代码里的 shared expert 被提取成函数后，用基线与当前的
   二进制跑同提示同 seed 的 24 token greedy，**文本完全相同**。
+- **三条入口**：CLI 的 host 路径与基线逐位相同（24 token greedy）；**默认 `--compute auto`
+  （不设任何 opt-in）与 `--compute cpu` 逐位相同**；HTTP（`rust-model-server --serve`）对同一
+  提示的回答与 CLI 相同；JEV 单题 **A = 0.9755**，基线与当前相同（唯一差异是 prefill 计时）。
+- **Qwen3.5 不受 Qwen4 的钩子影响**：钩子的触发条件是 `scratch.qwen4` 里有设备适配器，
+  而 `Qwen4Scratch` 只在 `config.qwen4` 存在时创建（`src/models/qwen35/trunk/scratch.rs`）。
+  Qwen3.5 的 recurrent SSM 走同一个 kernel，门模式传 0（silu），行为不变。
 
 ## 未验证
 
