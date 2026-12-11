@@ -151,6 +151,13 @@ jobs:
           target/inkling2-ci-venv/bin/python -m unittest tools.converter.inkling2_dspark.test_convert_inkling2_dspark
       - run: 'cargo test --locked --lib models::diffusion::dreamx::kernels::tests::'
       - run: cargo test --locked --test unlimited_ocr_cli
+      - name: PaddleOCR-VL model, CLI and converter regressions
+        run: |
+          cargo test --locked --lib models::paddleocr_vl::
+          cargo test --locked --test paddleocr_vl_cli
+          python3 -m venv target/paddleocr-vl-ci-venv
+          target/paddleocr-vl-ci-venv/bin/python -m pip install numpy
+          target/paddleocr-vl-ci-venv/bin/python -m unittest tools.converter.paddleocr_vl.test_convert
       - run: cargo test --locked --test unlimited_svg_cli
       - run: cargo test --locked --test qwen_image_2_1_unit --test qwen_image_2_1_pipeline
       - name: Q8 dispatch without F16C

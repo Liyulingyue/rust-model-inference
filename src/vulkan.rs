@@ -1876,6 +1876,19 @@ impl VulkanContext {
             == vk::PhysicalDeviceType::DISCRETE_GPU
     }
 
+    pub(crate) fn dense_resident_batch_layers(&self, packed_projections: bool) -> usize {
+        let properties = unsafe {
+            self.instance
+                .get_physical_device_properties(self._physical_device)
+        };
+        // Limit long recordings on other drivers and bound packed matmul work.
+        if properties.vendor_id == 0x106b && !packed_projections {
+            usize::MAX
+        } else {
+            8
+        }
+    }
+
     pub(crate) fn moe_experts_per_submission(&self) -> usize {
         let properties = unsafe {
             self.instance
@@ -1934,6 +1947,26 @@ impl VulkanContext {
             return Err(error);
         }
         Ok((arena, Some(host)))
+    }
+
+    /// The resident dense graph writes each region before consuming it. On
+    /// discrete GPUs only the embedding, RoPE table and logits need staging.
+    pub(crate) unsafe fn allocate_resident_arena(
+        &self,
+        size: usize,
+        staging_size: usize,
+    ) -> Result<(GpuBuffer, Option<GpuBuffer>), VulkanError> {
+        if !self.is_discrete() {
+            return self.allocate_operator_arena(size, false);
+        }
+        let arena = self.alloc_device_buffer(size)?;
+        match self.allocate_session_buffer(staging_size) {
+            Ok(staging) => Ok((arena, Some(staging))),
+            Err(error) => {
+                self.destroy_buffer(&arena);
+                Err(error)
+            }
+        }
     }
 
     /// Caller holds the command mutex; ranges are aligned and in bounds.

@@ -87,7 +87,10 @@ shader_names=(
     float_matmul_tiled
     float_matmul_small
     attention_online
+    attention_online_external
     attention_online_wide
+    kv_append_external
+    paddleocr_vl_vision
     usvg_vision_attention
     usvg_vision_relative_bias
     usvg_vision_layout
