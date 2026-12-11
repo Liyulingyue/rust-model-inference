@@ -1,0 +1,23 @@
+# microsoft/VibeVoice-ASR-Streaming-7B — the pinned source checkpoint
+#
+# ModelScope repo: microsoft/VibeVoice-ASR-Streaming-7B  (master, 2026-12-11)
+# File sizes matched the ModelScope file listing byte for byte.
+#
+#   sha256                                                           size (bytes)
+3685d210ad49c49521e71a0cc5418ea94b20761c801dc8fc95938c4ec1ab27b3  2488346304  model-00001-of-00008.safetensors
+d0252f5e9bdf7e65bb0ae051c49148fd5d77e531057556eb955fc6dc72f4f0bc  2389316008  model-00002-of-00008.safetensors
+eeeb0c24e4a3746f16512c0d4aef84732bf8bb4dc5452782e4db356eb5fc7ce7  2466376400  model-00003-of-00008.safetensors
+02fec24aaf3e59cbc653b55d94665d6393543f2550364c2c8bc9e75e2a2ca3c0  2466376432  model-00004-of-00008.safetensors
+a78637bdc2b44f28601f7ee12503e28f5e9faedde35ff5bcdc2e7356c9a6458e  2499431160  model-00005-of-00008.safetensors
+5bc9dfef14c62989192ab39356da45a9ccc9f0ef82f7f7127e48c17b5bd5a2f8  2483469960  model-00006-of-00008.safetensors
+bb6da42b3547124eb67645fc6fb92523e93310a107872643f7df6dd75f85b4d7  1464887514  model-00007-of-00008.safetensors
+b1499fbe8bc0454eeafc1177db144679940f2456eae188299214c629d4d618b4  1089994880  model-00008-of-00008.safetensors
+29df2f8e046f5bd8a6d765a700fd767a9c505fa46fe9fd6d50f476c3bdcae638       120115  model.safetensors.index.json
+804c6e78705f629e0e3484ce130967d43f8d5e1a728e5c1322bdd697e8704c7d         3709  config.json
+99bf76b83a21385d2a8f5226edd9ec598f63e1ff7a50384dc8cf6b7753b9f9c4          192  preprocessor_config.json
+38e847ed54238171badeeaeaf8760632c949336d3d54207d2d34483c56bc7d57      7032406  tokenizer.json
+ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910      2776833  vocab.json
+599bab54075088774b1733fde865d5bd747cbcc7a547c5bc12610e874e26f5e3      1671839  merges.txt
+d0a4c6e0954c94843fae3c966a7d0b52c7b8c0787fba5731733e6ab602245b88          713  added_tokens.json
+badef858f0481ccaea85cf86879737f1397c61d0385cdc9b785b657407606e02         9330  tokenizer_config.json
+cf263f1a86f252cae2cef55ca02f001fecefc92646016f0ed2f7349238b8504d         1177  special_tokens_map.json

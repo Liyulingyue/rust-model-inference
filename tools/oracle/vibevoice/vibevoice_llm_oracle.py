@@ -20,7 +20,9 @@ from pathlib import Path
 
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+# The repo root, not `tools/`: the imports below are `tools.converter....`,
+# so the root has to be importable as a package.
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from tools.converter.dots.convert_dots_tts import (  # noqa: E402
     read_gguf_directory,
     read_gguf_tensor_bytes,
