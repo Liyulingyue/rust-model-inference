@@ -1673,6 +1673,9 @@ impl Qwen35VulkanSession {
             config.norm_eps,
             rows,
             self.mhc.is_some(),
+            // Qwen3.5's GDN gates its output with a silu. Qwen4's gates
+            // it with a sigmoid, and Qwen4 does not come through here.
+            false,
         )
     }
 
