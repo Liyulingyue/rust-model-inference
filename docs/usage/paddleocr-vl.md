@@ -60,8 +60,8 @@ target/release-fast/rust-model-inference --model models/PaddleOCR-VL-1.8 \
 
 ## 后端和权重
 
-启用 `--features vulkan` 构建后可使用 `--compute auto` 或 `--compute vulkan`。18 层解码器和词表投影在 GPU 上执行，层间激活和 F32 KV 留在设备缓冲区。预填充每块最多 128 个输入 token。续写时，CPU 提供下一步的词嵌入和 RoPE 系数，读回 logits 选出下一个 token。视觉编码器和投影器沿用按算子调度，预处理在 CPU 上执行。
+启用 `--features vulkan` 构建后可使用 `--compute auto` 或 `--compute vulkan`。GPU 分批执行视觉编码器和投影器，读回投影结果以组装解码器输入。18 层解码器和词表投影在 GPU 上执行，层间激活和 F32 KV 留在设备缓冲区。预填充每块最多 128 个输入 token。贪心解码每次只回读 4 字节的 token ID。JEV 和显式启用的 logits 诊断读取完整 logits。图像预处理、词嵌入、RoPE 系数生成和流式输出在 CPU 上处理。
 
-服务端在请求容量允许时复用解码器权重和缓冲区，每个请求从空的逻辑 KV 开始。Auto 可以用 CPU 重建本次请求的 KV 并继续生成。严格 Vulkan 要求硬件驱动、在线注意力和足够的存储缓冲区容量，设备执行失败会报错。
+服务端复用视觉权重和工作缓冲区。解码器的设备分配按请求长度和生成预算增长，容量足够时继续复用。每个请求从空的逻辑 KV 开始。如果总 KV 超过单个设备缓冲区的上限，Vulkan 将每层的 K 和 V 分开分配。接近 `--max-context 131072` 的请求需要约 4.5 GiB 的 KV 空间，服务会保留该分配以供复用。Auto 可以在 CPU 上重跑视觉编码或重建解码器状态。严格 Vulkan 要求硬件驱动、在线注意力和足够的设备内存，设备执行失败会报错。
 
 转换器提供 F32、F16、BF16、Q8_0、Q4_0、Q4_1、Q4_K、Q5_K 和 Q6_K。块量化可能改变输出的换行和分词。各格式的同权重对齐、平台和性能见 [验证记录](../../tools/oracle/paddleocr_vl/validation.md)。

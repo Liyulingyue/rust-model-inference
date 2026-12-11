@@ -1,6 +1,6 @@
 # PaddleOCR-VL-1.8 oracle
 
-The checkpoint is PaddlePaddle's 0.9B element recognizer. The reference is the model card's Transformers 5.25.0 implementation running on PyTorch CPU in F32. The reference script uses the installed Transformers graph and its processor with local files, greedy decoding and KV caching. For GGUF it loads the original graph and independently dequantizes each parameter with `gguf-py`. The Rust model uses the same activation and KV precision. See [results and scope](validation.md) and [CLI and HTTP usage](../../../docs/usage/paddleocr-vl.md).
+The checkpoint is PaddlePaddle's 0.9B element recognizer. The reference is the model card's Transformers 5.25.0 implementation running on PyTorch CPU in F32. The reference script uses the installed Transformers graph and its processor with local files, greedy decoding and KV caching. For GGUF it loads the original graph and independently dequantizes each parameter with `gguf-py`. The Rust model uses the same activation and KV precision. See the [latest validation results](validation.md#resident-vision-compact-readback-and-layer-local-kv-2026-12-11) and [CLI and HTTP usage](../../../docs/usage/paddleocr-vl.md).
 
 ## Prepare the checkpoint and tools
 
@@ -74,7 +74,7 @@ for dtype in original f32 f16 bf16 q8_0 q4_0 q4_1 q4_k q5_k q6_k; do
 done
 ```
 
-For a CPU-only build set `policies=cpu` and `jev_device=()`. The device gate checks all prefill rows and every decode step independently for CLI, JSON, and SSE. It also checks device execution separately on each text and image JEV request. Floating-point results use the tolerances in [validation.md](validation.md).
+For a CPU-only build set `policies=cpu` and `jev_device=()`. The device gate checks the vision graph, all prefill rows, and every decode step independently for CLI, JSON, and SSE. The first CLI pass reads logits for numeric comparison. The second CLI pass and both HTTP requests exercise production top-1 selection and require a four-byte readback for every generated decision. Text and image JEV requests still read full logits. Floating-point results use the tolerances in [validation.md](validation.md).
 
 Replay the other fixtures with the original checkpoint. The model card image exercises a longer prefill on a 1200×900 document.
 
@@ -113,6 +113,29 @@ for fixture in resize table formula chart seal spotting official; do
 done
 ```
 
+Replay the six synthetic fixtures with Q4_K and Q8_0 using the GGUFs exported above. Each format has its own reference and CPU trace.
+
+```bash
+for dtype in q4_k q8_0; do
+  weights="$work/gguf/paddleocr-vl-1.8-$dtype.gguf"
+  ref="$work/reference/$dtype"
+  "$py" "$oracle/reference.py" "$model" "$ref" --gguf "$weights" \
+    --inputs "$work/fixtures" --sample resize table formula chart seal spotting || exit 1
+  for fixture in resize table formula chart seal spotting; do
+    out="$work/replay/tasks/$dtype/$fixture"
+    for policy in $policies; do
+      device_args=()
+      if [ "$policy" != cpu ]; then
+        device_args=(--device --cpu-trace "$out/cpu/trace.jsonl")
+      fi
+      "$py" "$oracle/verify.py" "$weights" "$work/fixtures/$fixture.png" "$ref/$fixture" \
+        "$out/$policy" --sample "$fixture" --compute "$policy" --http --stream \
+        "${device_args[@]}" || exit 1
+    done
+  done
+done
+```
+
 For transport and error checks, add `--stdin --errors` to the OCR replay. For a Vulkan build with an unavailable driver, run the Auto replay with `VK_DRIVER_FILES="$work/missing-icd.json"` and the `--fallback` flag. Strict Vulkan should report the missing driver in both entry points.
 
 ```bash
@@ -127,16 +150,48 @@ RMI_PADDLEOCR_VL_MODEL="$model" cargo test --locked --profile release-fast --lib
 The resident tests exercise mixed projection formats, logical cache reset, and recovery from partial device execution. Run them with the hardware ICD configured.
 
 ```bash
-cargo test --locked --profile release-fast --features vulkan,parity-trace --lib \
-  resident_dense_mixed_groups_match_single_and_chunked_prefill -- --ignored
+for test in resident_dense_mixed_groups_match_single_and_chunked_prefill \
+    resident_dense_top1_reads_one_word_and_rejects_non_finite_logits \
+    interpolated_positions_and_merge_match_rectangular_cpu_layout \
+    external_kv_matches_in_arena_attention_at_last_slot_and_after_reset; do
+  cargo test --locked --profile release-fast --features vulkan,parity-trace --lib \
+    "$test" -- --ignored || exit 1
+done
 RMI_PADDLEOCR_VL_MODEL="$model" \
   cargo test --locked --profile release-fast --features vulkan,parity-trace --lib \
   resident_decoder_replays_after_partial_prefill_and_decode_failures -- --ignored
 ```
 
+### Replay context capacity and chunked prefill
+
+The first replay allocates the largest request budget on the M4. It uses the short invoice oracle because the sequence reaches EOS after 18 decisions for either generation budget. The M4 takes the per-layer cache path and allocates 131,071 slots for 157 input tokens plus 130,915 possible output tokens. Budget at least 4.5 GiB for F32 KV, plus weights and workspace, and run this separately from other memory-intensive checks. `--require-kv-layout per_layer` is intended for a device where this budget exceeds a single descriptor range and each K or V plane fits.
+
+```bash
+"$py" "$oracle/verify.py" "$model" "$work/fixtures/ocr.png" \
+  "$work/reference/original/ocr" "$work/replay/max-context" --compute vulkan \
+  --max-context 131072 --max-tokens 130915 --require-kv-layout per_layer --http --stream
+```
+
+A separate replay exercises 2,079 actual input tokens followed by five decode steps after prefill. Prepending text to the instruction avoids using a larger image to test the decoder.
+
+```bash
+"$py" -c 'print("text " * 1920 + "\nOCR:", end="")' > "$work/long-instruction.txt"
+"$py" "$oracle/reference.py" "$model" "$work/reference/long" --inputs "$work/fixtures" \
+  --sample ocr --max-tokens 6 --instruction-file "$work/long-instruction.txt" || exit 1
+for policy in cpu vulkan; do
+  device_args=()
+  if [ "$policy" = vulkan ]; then
+    device_args=(--cpu-trace "$work/replay/long/cpu/trace.jsonl")
+  fi
+  "$py" "$oracle/verify.py" "$model" "$work/fixtures/ocr.png" "$work/reference/long/ocr" \
+    "$work/replay/long/$policy" --compute "$policy" --max-tokens 6 \
+    --instruction-file "$work/long-instruction.txt" --http --stream "${device_args[@]}" || exit 1
+done
+```
+
 ## Measure wall-clock time
 
-Compare the original checkpoint on the invoice fixture. Use the same Cargo profile, four threads, and no tracing for both revisions. Keep the Vulkan environment above for the device runs. Measure each CLI trial from process launch to exit, including startup. For the paired test, build control revision `e599825e7bd487b87bc102a2d84a335a12e3afab` in a separate source and target directory, then run the same commands with its binaries. Alternate the two builds and rotate the policy order across the three repeats. The recorded samples use Python's `time.perf_counter` around each subprocess. On macOS, a subprocess launched directly from Python inherits `DYLD_LIBRARY_PATH`. [Samples and setup](performance.json)
+Compare the original checkpoint on the invoice fixture. Use the same Cargo profile, four threads, and disable tracing for both revisions. Keep the Vulkan environment above for the device runs. Measure each CLI trial from process launch to exit, including startup. For the December 11 paired test, build control revision `0689f869d4fdd1a95e77166151d3ed89ac971754` in a separate source and target directory. The December 10 resident-decoder test used control revision `e599825e7bd487b87bc102a2d84a335a12e3afab`. Alternate the two builds and rotate the policy order across the three repeats. The recorded samples use Python's `time.perf_counter` around each subprocess. On macOS, a subprocess launched directly from Python inherits `DYLD_LIBRARY_PATH`. [Samples and setup](performance.json)
 
 ```bash
 "$py" - "$model" "$work" "$oracle" <<'PY'
@@ -164,7 +219,7 @@ measure("transformers_cpu", [sys.executable, Path(oracle) / "reference.py", mode
 PY
 ```
 
-For server measurements start `rust-model-server` with the same model, policy and threads, then wait for `/health`. Send four serial SSE requests to each process. Time each request from send through the `done` event. Record time to first nonempty `delta` when measuring the streaming phase separately. The first request includes decoder setup and upload. Report it separately from the median of the next three requests. This client command records the total request time.
+For server measurements start `rust-model-server` with the same model, policy and threads, then wait for `/health`. Send four serial SSE requests to each process. Time each request from send through the `done` event. Record time to first nonempty `delta` when measuring the streaming phase separately. The first request includes device setup and upload. Report it separately from the median of the next three requests. This client command records the total request time.
 
 ```bash
 "$py" - "$work/fixtures/ocr.png" > "$work/perf-request.json" <<'PY'
