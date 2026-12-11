@@ -51,14 +51,39 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       arena 里才能回退，见 GDN 那一条）。数字与复现见
       [设备链](../../tools/oracle/qwen4/vulkan-chain.md)。
 
+- [ ] **Qwen4 的稠密投影还在 block 布局：设备每 token 只跑出 35 GB/s** —
+      2026-12-11（设备链，aarch64 + GB10 统一内存，16 线程，Qwen4-35B-A3B Q8_0）：
+      每 token 的字节是 **2.49 GB**——GDN 33.7 MB × 30 层 = 1011 MB、路由专家 25.2 MB ×
+      41 层 = 1033 MB、HC mixer 8.4 MB × 41 层 = 344 MB、注意力投影 13.6 MB × 10 层 =
+      136 MB。设备实测约 70 ms/token → **35 GB/s**；同一份字节 host 用 63.4 ms 读完
+      （39 GB/s，卡在反量化与浮点乘加上）。DRAM 的上限是 250 GB/s（带宽探针），专家
+      投影在 DRAM 上实测能到 148 GB/s → **设备只用掉 14~24%**。
+      **根因是布局**：路由专家的投影用 **flat 布局**（量化值一段、scale 另一段），
+      而 **GDN（33.7 MB/层，最大的单项）、HC mixer、注意力投影都还在 block 布局**——
+      Q8_0 的 block 是 34 字节（2 字节 scale + 32 字节 int8），warp 的一次读跨 8~9 条
+      cache line 只用掉 128 字节，**内存系统要服务 9 倍的流量**。flat 布局在专家投影上
+      已经量到 1.7~2.9×（形状扫描：n_in=2048 时 174 → 308 GB/s）。
+      **待做**：(1) 给 GDN 的三个投影（qkv 2048×8192、gate 2048×4096、out 4096×2048）
+      换 flat 布局；(2) 给注意力投影（q/k/v/o）与 HC mixer 的 down/up 换 flat 布局；
+      (3) 上传时做一次重排（代价是多一份设备内存：约 1.4 GB，91.3 GB 的 heap 装得下）；
+      (4) 行宽短的投影（HC 的 down 是 8192→256）实测 flat 布局反而更慢（264 → 189
+      GB/s），要按形状选，不能一刀切——专家投影已经按 `flat_layout(width)` 选过了。
+      **验收**：设备侧读取速率进入 100 GB/s 以上区间（GPU-TRACE 的每 forward 设备时间
+      减半），CPU 与设备链的 decode 墙钟不再更差；数值仍按统计口径。
+      **关联**：[设备链](../../tools/oracle/qwen4/vulkan-chain.md)、
+      [路由专家上设备](../../tools/oracle/qwen4/vulkan-moe.md#算子还差多少)。
+
 - [ ] **把 Qwen4 的稀疏注意力搬上设备：这是「一次提交覆盖多层」的前提** —
       设备链已经是每层两次提交，而这两次是 host 的稀疏注意力切出来的：Q/K/V 要回
       host 做归一化、RoPE、KV cache 与选块后的归约，专家的输出要回 host 加共享专家。
       只有这两块上了设备，连续多层才能进同一条 command buffer，设备的读取才能离开
       「空转」区间（真模型现在 62 GB/s，夹具里 365 GB/s）。
       **待做**：(1) KV cache 搬到设备，索引与选块规则与 host 完全一致（块数每个 token
-      不同）；(2) 共享专家（`ffn_gate_shexp` / `ffn_up_shexp` / `ffn_down_shexp`）上设备；
-      (3) `TokenCommands::flush()` 的分段上限（Qwen3.5 用 16 个 dispatch 一次）按 Qwen4
+      不同）；(2) 共享专家（`ffn_gate_shexp` / `ffn_up_shexp` / `ffn_down_shexp`）上设备
+      ——它还是**多段提交的前提**：共享专家在 host 上时，MoE 的输出要回 host 加它再写回
+      设备，链就断在那里；它上设备之后 MoE 的输出不出设备，**连续多个递归层可以进同一条
+      command buffer**（30/40 层是递归层，它们之间没有 host 的活）；(3)
+      `TokenCommands::flush()` 的分段上限（Qwen3.5 用 16 个 dispatch 一次）按 Qwen4
       的 dispatch 数重定；(4) Qwen4 的 PLE 层（layer 1，读写 host 残差）在多段提交里的
       位置。
       **验收**：同一权重下 CPU 与设备链的 decode 墙钟不再更差；每 forward 的提交数降到
