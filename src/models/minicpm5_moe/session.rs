@@ -31,6 +31,8 @@ enum SessionBackend<'m> {
 
 struct HostSession<'m> {
     linear: LinearExecutor<'m, 'static>,
+    #[cfg(feature = "vulkan")]
+    expert: Option<super::expert::ExpertExecutor>,
     cpu: CpuProjection,
     cache: KvCache,
     work: Scratch,
@@ -165,6 +167,25 @@ impl<'m> Session<'m> {
             }
         }
         let linear = trunk_linear(&model.weights, pool.clone(), policy, batch)?;
+        #[cfg(feature = "vulkan")]
+        let expert = if cfg.dense_layers < cfg.layers
+            && policy != ComputePolicy::Cpu
+            && linear.uses_vulkan()
+        {
+            let context = linear
+                .vulkan_context()
+                .ok_or_else(|| "MiniCPM5 Vulkan linear has no device context".to_string())?;
+            match super::expert::ExpertExecutor::new(model, context, batch) {
+                Ok(expert) => Some(expert),
+                Err(error) if policy == ComputePolicy::Auto => {
+                    eprintln!("MiniCPM5 expert Vulkan unavailable ({error}). Using CPU experts.");
+                    None
+                }
+                Err(error) => return Err(error.to_string()),
+            }
+        } else {
+            None
+        };
         let cpu = CpuProjection {
             pool,
             prepared: PreparedRows::new(batch, cfg.hidden.max(cfg.expert_width)),
@@ -177,6 +198,8 @@ impl<'m> Session<'m> {
             model,
             backend: SessionBackend::Host(Box::new(HostSession {
                 linear,
+                #[cfg(feature = "vulkan")]
+                expert,
                 cpu,
                 cache,
                 work: Scratch::new(cfg, batch)?,
@@ -338,6 +361,8 @@ impl HostSession<'_> {
                 )?,
                 Ffn::Moe(experts) => run_moe(
                     &mut self.linear,
+                    #[cfg(feature = "vulkan")]
+                    self.expert.as_mut(),
                     &mut self.cpu,
                     experts,
                     cfg,
@@ -600,6 +625,7 @@ struct MoeScratch<'a> {
 #[allow(clippy::too_many_arguments)]
 fn run_moe(
     linear: &mut LinearExecutor<'_, 'static>,
+    #[cfg(feature = "vulkan")] mut expert: Option<&mut super::expert::ExpertExecutor>,
     cpu: &mut CpuProjection,
     experts: &Experts<'static>,
     cfg: &Config,
@@ -679,26 +705,43 @@ fn run_moe(
             &selected,
         );
     }
-    // Group prefill rows by expert so the same packed weights stay hot. Scatter
-    // into selection-rank slots so batching cannot reorder the weighted sum.
-    for (mlp, selected) in experts.routed.iter().zip(work.selected.iter()) {
-        if selected.is_empty() {
-            continue;
+    let mut device_experts = false;
+    #[cfg(feature = "vulkan")]
+    if let Some(expert) = expert.as_mut() {
+        match expert.forward(layer, input, rows, cfg.experts, ids) {
+            Ok(output) => {
+                work.routed[..output.len()].copy_from_slice(&output);
+                device_experts = true;
+            }
+            Err(error) if linear.policy() == ComputePolicy::Auto => {
+                eprintln!("MiniCPM5 expert Vulkan failed ({error}). Using CPU experts.");
+            }
+            Err(error) => return Err(error.to_string()),
         }
-        let count = selected.len();
-        let gathered = &mut work.expert_input[..count * h];
-        for ((row, _), dst) in selected.iter().zip(gathered.chunks_exact_mut(h)) {
-            dst.copy_from_slice(&input[row * h..(row + 1) * h]);
-        }
-        let gate = &mut work.gate[..count * cfg.expert_width];
-        let up = &mut work.up[..count * cfg.expert_width];
-        cpu.run_group(gathered, count, [(&mlp.gate, gate), (&mlp.up, up)])?;
-        silu_mul_inplace(gate, up);
-        let down = &mut work.expert_output[..count * h];
-        cpu.run_group(up, count, [(&mlp.down, down)])?;
-        for (&(row, rank), src) in selected.iter().zip(down.chunks_exact(h)) {
-            let start = (row * cfg.selected + rank) * h;
-            work.routed[start..start + h].copy_from_slice(src);
+    }
+    if !device_experts {
+        // Group prefill rows by expert so the same packed weights stay hot.
+        // Every output is stored row-major with the selection rank beside the
+        // row so batching cannot reorder the weighted sum.
+        for (mlp, selected) in experts.routed.iter().zip(work.selected.iter()) {
+            if selected.is_empty() {
+                continue;
+            }
+            let count = selected.len();
+            let gathered = &mut work.expert_input[..count * h];
+            for ((row, _), dst) in selected.iter().zip(gathered.chunks_exact_mut(h)) {
+                dst.copy_from_slice(&input[row * h..(row + 1) * h]);
+            }
+            let gate = &mut work.gate[..count * cfg.expert_width];
+            let up = &mut work.up[..count * cfg.expert_width];
+            cpu.run_group(gathered, count, [(&mlp.gate, gate), (&mlp.up, up)])?;
+            silu_mul_inplace(gate, up);
+            let down = &mut work.expert_output[..count * h];
+            cpu.run_group(up, count, [(&mlp.down, down)])?;
+            for (&(row, rank), src) in selected.iter().zip(down.chunks_exact(h)) {
+                let start = (row * cfg.selected + rank) * h;
+                work.routed[start..start + h].copy_from_slice(src);
+            }
         }
     }
     for (row, dst) in output.chunks_exact_mut(h).enumerate() {
@@ -720,9 +763,15 @@ fn run_moe(
         trace_rows("minicpm5_moe.ffn_shexp", layer, base, rows, shared_out);
         vec_mad_f32(output, shared_out, 1.0);
     }
-    linear
-        .policy()
-        .trace("minicpm5_moe.routed_experts", UsedBackend::Cpu, rows);
+    linear.policy().trace(
+        "minicpm5_moe.routed_experts",
+        if device_experts {
+            UsedBackend::Vulkan
+        } else {
+            UsedBackend::Cpu
+        },
+        rows,
+    );
     Ok(())
 }
 

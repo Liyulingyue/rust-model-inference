@@ -8,8 +8,6 @@ layout(std430, binding = 2) readonly buffer W1 { uint data[]; } w1;
 layout(std430, binding = 3) readonly buffer W2 { uint data[]; } w2;
 layout(push_constant) uniform PC { uint q8_word; uint scales_word; uint n_in; uint blocks_per_row; uint output0_word; uint rows0; uint output0_stride; uint output1_word; uint rows1; uint output1_stride; uint output2_word; uint rows2; uint output2_stride; uint group_count; uint input_sum_word; uint input_stride; uint q8_stride; uint scales_stride; uint input_sum_stride; uint q8k_stride; uint q8k_scales_stride; uint token_rows; uint expert_count; uint expert_ids_word; uint expert_used; uint expert_slot; } pc;
 
-#include "routed_weight_row.glsl"
-
 float f16_decode(uint bits) { uint sign = (bits >> 15u) & 1u; int exponent = int((bits >> 10u) & 0x1fu); uint mantissa = bits & 0x3ffu; float value = exponent == 0 ? float(mantissa) * exp2(-24.0) : (exponent == 31 ? 0.0 : (1.0 + float(mantissa) / 1024.0) * exp2(float(exponent - 15))); return sign == 0u ? value : -value; }
 uint weight_word(uint slot, uint index) { return slot == 0u ? w0.data[index] : (slot == 1u ? w1.data[index] : w2.data[index]); }
 
@@ -26,9 +24,25 @@ shared int input_q8[256];
 void main() {
     uint token_row = gl_WorkGroupID.z / pc.group_count;
     uint slot = gl_WorkGroupID.z % pc.group_count;
+    uint expert_slot = pc.expert_slot;
+    bool per_slot_activation = expert_slot == 0xfffffffeu;
+    bool all_expert_slots = expert_slot >= 0xfffffffeu;
+    if (all_expert_slots) {
+        uint token_slot = gl_WorkGroupID.z / pc.group_count;
+        token_row = token_slot / pc.expert_used;
+        expert_slot = token_slot % pc.expert_used;
+    }
+    uint activation_row = per_slot_activation
+        ? token_row * pc.expert_used + expert_slot
+        : token_row;
     uint row = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * 64u + gl_LocalInvocationID.x;
     uint rows = slot == 0u ? pc.rows0 : (slot == 1u ? pc.rows1 : pc.rows2);
-    uint weight_row = routed_weight_row(row, rows, token_row);
+    uint expert_index = 0u;
+    if (pc.expert_count != 0u) {
+        uint expert = arena.data[pc.expert_ids_word + token_row * pc.expert_used + expert_slot];
+        expert_index = min(expert, pc.expert_count - 1u);
+    }
+    uint weight_row = row + expert_index * rows;
     bool valid_row = slot < pc.group_count && row < rows;
     // The CPU kernel keeps one F32 accumulator per position class inside a
     // 32-value group plus a separate correction accumulator.
@@ -38,7 +52,7 @@ void main() {
         // Stage the block's 256 q8 bytes: one arena word per invocation
         // covers four consecutive elements.
         {
-            uint stage = arena.data[pc.q8_word + token_row * pc.q8_stride + block * 64u + gl_LocalInvocationID.x];
+            uint stage = arena.data[pc.q8_word + activation_row * pc.q8_stride + block * 64u + gl_LocalInvocationID.x];
             for (uint k = 0u; k < 4u; ++k) {
                 uint v = (stage >> (8u * k)) & 0xffu;
                 input_q8[4u * gl_LocalInvocationID.x + k] = v >= 128u ? int(v) - 256 : int(v);
@@ -73,7 +87,7 @@ void main() {
             group_minimum[5] = int((b13 >> 4u) | ((b9 >> 6u) << 4u));
             group_minimum[6] = int((b14 >> 4u) | ((b10 >> 6u) << 4u));
             group_minimum[7] = int((b15 >> 4u) | ((b11 >> 6u) << 4u));
-            precise float q8_scale = uintBitsToFloat(arena.data[pc.scales_word + token_row * pc.scales_stride + block]);
+            precise float q8_scale = uintBitsToFloat(arena.data[pc.scales_word + activation_row * pc.scales_stride + block]);
             int partial[8] = int[8](0, 0, 0, 0, 0, 0, 0, 0);
             int minimum_partial[4] = int[4](0, 0, 0, 0);
             // Word 4+w of the block is the qh word for intra-group positions
@@ -148,5 +162,6 @@ void main() {
     precise float s23 = sums[2] + sums[3];
     precise float sum = correction + (s01 + s23);
     uint output_word = slot == 0u ? pc.output0_word : (slot == 1u ? pc.output1_word : pc.output2_word);
-    arena.data[output_word + token_row * (slot == 0u ? pc.output0_stride : (slot == 1u ? pc.output1_stride : pc.output2_stride)) + row] = floatBitsToUint(sum);
+    uint output_stride = slot == 0u ? pc.output0_stride : (slot == 1u ? pc.output1_stride : pc.output2_stride);
+    arena.data[output_word + token_row * output_stride + row + (all_expert_slots ? expert_slot * rows : 0u)] = floatBitsToUint(sum);
 }

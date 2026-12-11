@@ -38,7 +38,7 @@ curl -fsS http://127.0.0.1:8080/v1/jev/score \
 
 聊天请求可加 `"stream": true` 启用 SSE。分组评分使用 `POST /v1/jev/grouped`，对应 CLI 的 `--jev-multi` 或 `--jev-block`。媒体输入和推测解码会被拒绝。
 
-F32 和 F16 KV 都可选。`--compute auto` 按矩阵形状和设备能力决定是否卸载投影。`--compute vulkan` 要求设备和兼容投影。默认调度在 CPU 上执行 attention/KV、专家路由、选定专家的计算和输出头。CPU 专用构建可省略 `--features vulkan`。
+F32 和 F16 KV 都可选。`--compute auto` 按矩阵形状和设备能力决定是否卸载投影。`--compute vulkan` 要求设备和兼容投影。默认调度可在 Vulkan 上执行常规投影以及选定专家的 gate/up/down，CPU 保留 attention/KV、专家路由、纠偏和 tie-break、权重归一化、rank-order 归约及输出头。CPU 专用构建可省略 `--features vulkan`。
 
 `RMI_MINICPM5_DEVICE_GRAPH=1` 可临时启用实验性的 Vulkan 常驻调度。它需要设备同时容纳整套计算权重和会话缓冲区。Q4_K_M 实测在 MoltenVK 上遇到设备执行超时，IQ2_XXS 的 logits 仍有超差。转换命令、耗时和数值结果见 [Oracle](../../tools/oracle/minicpm5_moe/README.md)。
 

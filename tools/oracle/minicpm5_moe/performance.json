@@ -1,11 +1,131 @@
 {
-  "date": "2026-12-11",
+  "schema_version": 2,
+  "date": "2026-12-12",
   "host": "Apple M4, 16 GiB RAM, macOS 27.2.1",
   "threads": 4,
   "rust_profile": "release-fast",
   "llama_commit": "e18d1b21505423004e48b85403e3c699407e97c1",
-  "scope": "Single-run wall times from retained receipts on the same host and external model volume. Page-cache state and system activity varied across runs.",
-  "current_receipts": {
+  "scope": "Historical single-run wall times are retained separately from the final three-sample warm-server benchmark.",
+  "benchmark_suites": {
+    "q4_k_m_m4_server_hot_final_20261212": {
+      "kind": "server_warm_http",
+      "entrypoint": "/v1/chat/completions",
+      "model": {
+        "name": "MiniCPM5-15B-A2.5B-Q4_K_M",
+        "sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523"
+      },
+      "device": "Apple M4 via MoltenVK 1.4.2",
+      "settings": {
+        "threads": 4,
+        "kv": "f16",
+        "prefill_batch_size": 8,
+        "max_context": 512,
+        "temperature": 0,
+        "seed": 42,
+        "enable_thinking": false,
+        "prompt_tokens": 20,
+        "completion_tokens": 64
+      },
+      "methodology": {
+        "aggregate": "median of three measured requests",
+        "cold_request": "one-token request including initial model load/upload",
+        "warmup": "one one-token request followed by one discarded 64-token request",
+        "server_qos": "taskpolicy throughput tier 0, latency tier 0",
+        "interference_control": "ToDesk_Session temporarily moved to background QoS and restored",
+        "noise_caveat": "Other system activity was not controlled. These are not claimed to be absolutely noise-free."
+      },
+      "binary": {
+        "path": "/Volumes/DevWorktrees/codex/bf79/rust-model-inference/target/release-fast/rust-model-server",
+        "sha256": "58992d7a3655ba6fe0fa063fd1993c7e8d57fec0f117e7ca5934d3211043d0bc",
+        "mtime_ns": 1797010168435614810
+      },
+      "source": {
+        "head_before_commit": "127a815953c345effd1581c3f06dc9dc77711211",
+        "source_tree_sha256": "3a192d3bb49c3f8aa702d61e0e0521d20fdea9aa23d4f1ffd2ae5664a133f045",
+        "scope": "Cargo.toml, Cargo.lock, build.rs, src/**/*, shaders/**/*",
+        "note": "The source tree hash was captured before documentation-only edits and identifies the tree used to build the benchmark binary."
+      },
+      "evidence": {
+        "aggregate": "target/minicpm5-oracle/perf-final-audit/aggregate.json",
+        "cpu": "target/minicpm5-oracle/perf-final-audit/cpu/summary.json",
+        "auto": "target/minicpm5-oracle/perf-final-audit/auto/summary.json",
+        "vulkan": "target/minicpm5-oracle/perf-final-audit/vulkan/summary.json",
+        "trace": "target/minicpm5-oracle/perf-final-audit/trace/summary.json"
+      },
+      "policies": {
+        "cpu": {
+          "cold_one_seconds": 12.113528,
+          "one_seconds": 0.8449516670000001,
+          "full_seconds": 4.007015375000002,
+          "full_seconds_samples": [
+            3.8454670419999992,
+            4.007015375000002,
+            4.214035292000002
+          ],
+          "completion_tokens_per_second": 15.97198762932123,
+          "estimated_decode_tokens_per_second": 19.92369724892335
+        },
+        "auto": {
+          "cold_one_seconds": 29.888860791999996,
+          "one_seconds": 4.643466750000002,
+          "full_seconds": 10.590031499999995,
+          "full_seconds_samples": [
+            11.030997082999988,
+            9.990626290999998,
+            10.590031499999995
+          ],
+          "completion_tokens_per_second": 6.04341922873412,
+          "estimated_decode_tokens_per_second": 10.594351974389932
+        },
+        "vulkan": {
+          "cold_one_seconds": 29.688304291999998,
+          "one_seconds": 5.921895833999997,
+          "full_seconds": 11.529231957999997,
+          "full_seconds_samples": [
+            11.529231957999997,
+            12.934292249999999,
+            9.948192417000001
+          ],
+          "completion_tokens_per_second": 5.551106980338891,
+          "estimated_decode_tokens_per_second": 11.235281532411308
+        }
+      },
+      "comparison": {
+        "cpu_over_auto_full_speedup": 2.6428726892519077,
+        "cpu_over_vulkan_full_speedup": 2.8772617220117334,
+        "cpu_auto_text_match": true,
+        "cpu_vulkan_text_match": false,
+        "cpu_vulkan_first_divergence_character": 185
+      },
+      "compute_trace": {
+        "evidence": "target/minicpm5-oracle/perf-final-audit/trace/server.log",
+        "scenario": "one-token HTTP chat request, cold process",
+        "host_linear_vulkan": 417,
+        "routed_experts_vulkan": 81,
+        "route_cpu": 81,
+        "attention_cpu": 3,
+        "kv_cpu": 3,
+        "lm_head_cpu": 1,
+        "submissions": 499,
+        "static_uploads": 333,
+        "static_upload_bytes": 8740504640,
+        "host_write_bytes": 28993316,
+        "host_read_bytes": 103319168,
+        "transfer_submissions": 0,
+        "live_allocation_bytes": 8747865792,
+        "peak_allocation_bytes": 8747865792
+      },
+      "limitations": [
+        "The host scheduler still keeps routing, rank-order weighted reduction, attention, KV and the LM head on CPU.",
+        "The 16 GiB host retains both the approximately 9.12 GB GGUF mapping and the approximately 8.74 GB routed-expert device copy.",
+        "CPU remains 2.643x faster than Auto and 2.877x faster than strict Vulkan at 64-token end-to-end latency in this run.",
+        "Strict Vulkan generated text diverges from CPU and Auto at character 185.",
+        "Other system activity was not fully controlled, so absolute timings and ratios are expected to vary."
+      ]
+    }
+  },
+  "historical_receipts": {
+    "scope": "Retained single-run CLI and pre-host-expert measurements for reproduction and comparison. Page-cache state and system activity varied across these runs.",
     "bf16_raw_cpu_f32": {
       "weights": "BF16",
       "model_sha256": "46fafffe4cfa5349e07837399509bcf513628f97df231a13f6815ed9ffceb018",
@@ -369,11 +489,118 @@
     },
     "legacy_qwen3_regression": {
       "weights": "Qwen3-0.6B Q8_0",
-      "cpu_exact_logit_rows": 20,
+      "cpu_exact_logit_rows": 24,
+      "cpu_logit_rows": 24,
       "vulkan_f16_exact_logit_rows": 4,
-      "prompt_and_generated_ids_match": true,
-      "stdout_match": false,
-      "evidence": "target/minicpm5-oracle/followup-legacy-qwen3/summary.json"
+      "vulkan_f16_logit_rows": 4,
+      "prompt_and_output_text_match": true,
+      "stdout_byte_match": false,
+      "stdout_difference": "Only model-load and elapsed-time lines differ.",
+      "evidence": "target/minicpm5-oracle/postmerge-qwen3-regression/summary.json"
+    },
+    "q4_k_m_m4_server_hot_pre_audit": {
+      "kind": "server_warm_http",
+      "entrypoint": "/v1/chat/completions",
+      "model": {
+        "name": "MiniCPM5-15B-A2.5B-Q4_K_M",
+        "sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523"
+      },
+      "device": "Apple M4 via MoltenVK 1.4.2",
+      "settings": {
+        "threads": 4,
+        "kv": "f16",
+        "prefill_batch_size": 8,
+        "max_context": 512,
+        "temperature": 0,
+        "seed": 42,
+        "enable_thinking": false,
+        "prompt_tokens": 20,
+        "completion_tokens": 64
+      },
+      "methodology": {
+        "aggregate": "median",
+        "measured_requests_per_policy": 3,
+        "cold_request": "one-token request including initial weight upload",
+        "warmup": "one one-token upload request followed by one discarded 64-token request",
+        "server_qos": "high",
+        "interference_control": "ToDesk_Session was temporarily moved to background QoS and restored after measurement to remove about 1.5 CPU cores of interference",
+        "noise_caveat": "Other system activity was not controlled. These are not claimed to be absolutely noise-free."
+      },
+      "evidence": {
+        "aggregate": "target/minicpm5-oracle/perf-final-clean/aggregate.json",
+        "cpu": "target/minicpm5-oracle/perf-final-clean/cpu/summary.json",
+        "auto": "target/minicpm5-oracle/perf-final-clean/auto/summary.json",
+        "vulkan": "target/minicpm5-oracle/perf-final-clean/vulkan/summary.json"
+      },
+      "policies": {
+        "cpu": {
+          "cold_one_seconds": 8.139101833,
+          "one_seconds": 0.483466125,
+          "full_seconds": 2.655488542,
+          "full_seconds_samples": [
+            2.724945917,
+            2.648498834,
+            2.655488542
+          ],
+          "completion_tokens_per_second": 24.101026605,
+          "estimated_decode_tokens_per_second": 29.036273406
+        },
+        "auto": {
+          "cold_one_seconds": 21.959592208,
+          "one_seconds": 2.846551458,
+          "full_seconds": 5.696275292,
+          "full_seconds_samples": [
+            5.687018917,
+            5.696275292,
+            6.616542583
+          ],
+          "completion_tokens_per_second": 11.23541204,
+          "estimated_decode_tokens_per_second": 21.083530601
+        },
+        "vulkan": {
+          "cold_one_seconds": 25.093821667,
+          "one_seconds": 3.087800709,
+          "full_seconds": 9.09993075,
+          "full_seconds_samples": [
+            9.09993075,
+            9.064205208,
+            11.356758958
+          ],
+          "completion_tokens_per_second": 7.033020553,
+          "estimated_decode_tokens_per_second": 10.478815257
+        }
+      },
+      "comparison": {
+        "cpu_over_auto_full_speedup": 2.145095037,
+        "cpu_over_vulkan_full_speedup": 3.426838642,
+        "cpu_auto_text_match": true,
+        "cpu_vulkan_text_match": false,
+        "cpu_vulkan_first_divergence_character": 185
+      },
+      "compute_trace": {
+        "evidence": "target/minicpm5-oracle/perf-final-trace/server.log",
+        "scenario": "one-token request",
+        "host_linear_vulkan": 417,
+        "routed_experts_vulkan": 81,
+        "route_cpu": 81,
+        "attention_cpu": 3,
+        "kv_cpu": 3,
+        "lm_head_cpu": 1,
+        "submissions": 499,
+        "static_uploads": 333,
+        "static_upload_bytes": 8740504640,
+        "host_read_bytes": 103319168,
+        "live_allocation_bytes": 8747865792,
+        "peak_allocation_bytes": 8747865792
+      },
+      "limitations": [
+        "The host scheduler still keeps routing, rank-order weighted reduction, attention, KV and the LM head on CPU.",
+        "The 16 GiB host retains both the approximately 9.12 GB GGUF mapping and the approximately 8.74 GB routed-expert device copy.",
+        "CPU remains 2.145x faster than Auto and 3.427x faster than strict Vulkan at 64-token end-to-end latency.",
+        "Strict Vulkan generated text diverges from CPU and Auto at character 185."
+      ],
+      "superseded_by": "q4_k_m_m4_server_hot_final_20261212",
+      "superseded_reason": "The final audit required rerunning the matrix after the last source changes and recording binary/source provenance."
     }
   }
 }

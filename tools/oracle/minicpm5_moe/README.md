@@ -53,9 +53,11 @@ for policy in vulkan auto; do
 done
 ```
 
-The host scheduler can offload regular projections. It runs attention, KV, expert routing, routed projections and the output head on CPU. `--cpu-dir` compares the native CLI logits with the saved Rust CPU trace up to the point where the token histories diverge. The receipt counts completed projections, backend calls by stage and Vulkan submissions.
+The host scheduler can offload regular projections and routed-expert gate, up and down projections. Attention, KV, expert routing, correction-bias tie-breaking, score normalization, rank-order weighted reduction and the output head remain on CPU. `--cpu-dir` compares the native CLI logits with the saved Rust CPU trace up to the point where the token histories diverge. The receipt counts completed projections, backend calls by stage and Vulkan submissions.
 
-The focused selected-expert Vulkan suite covers 17 packed formats and passed 8 of 8 tests on MoltenVK. This is an operator and dispatch test, separate from the full-model execution results.
+The focused selected-expert Vulkan suite covers 17 packed formats on MoltenVK. Q8_K activation quantization is shared across a heterogeneous gate/up group. Q4_K, Q5_K and Q6_K execute all selected slots in one dispatch, with Q4_K/Q5_K using cooperative kernels. Q8_0 and the other block formats use their projection-specific activation contract. Auto falls back to CPU experts when the selected device path is unavailable, while strict Vulkan reports the error. The focused suite exercises changing selected-expert IDs, multiple row groups, shared and per-slot activation layouts, mixed-format fallback, descriptor capacity and arena bounds.
+
+The final Q4_K_M fair benchmark uses `target/minicpm5-oracle/perf-final-audit/run_benchmark.py` and stores receipts under `target/minicpm5-oracle/perf-final-audit/`. It runs the final server with four threads, F16 KV, prefill batch 8, temperature zero and three measured 64-token requests per policy. The server receives the highest throughput and latency tiers with `taskpolicy`, and `ToDesk_Session` is temporarily moved to background QoS and restored after the run. Other system activity is not controlled, so the measurements are not claimed to be absolutely noise-free. CPU/Auto/Vulkan medians are `4.007015 s`, `10.590031 s` and `11.529232 s`, or `15.971988`, `6.043419` and `5.551107` completion tokens per second. CPU remains `2.643x` faster than Auto and `2.877x` faster than strict Vulkan in this run. The receipt records the benchmark binary SHA-256 and a deterministic hash of the source tree used to build it. See [Host Vulkan performance](validation.md#host-vulkan-performance) for the samples, cold upload timings and trace counters.
 
 Set `RMI_MINICPM5_DEVICE_GRAPH=1` and use `--expect-graph resident --expect-backend Vulkan` to check the experimental resident path. It uploads and reuses weights across server requests, keeps attention/KV and routed experts on the device, and reads back final-row logits for sampling. It requires device memory for the packed weights and session KV. IQ2_XXS completed with 275 Vulkan submissions but selected `[80942,12149]` instead of `[80942,7614]`. Q4_K_M completed upload and initialization, then hit a Vulkan dispatch timeout during real-weight prefill. The focused tests exercise the stages and reuse on synthetic weights. [Device results](validation.md#resident-vulkan)
 
@@ -104,11 +106,11 @@ The official reference and Rust BF16 GGUF selected `[242,42]`. Their RMSE was `0
 
 ## Validation summary
 
-The final release-fast library run passed 2,235 tests with 156 ignored and zero failures. The Python harness passed 24 tests and the focused Vulkan suite passed 8 tests. Both existing binaries build with `parity-trace,vulkan`.
+The final default release-fast library run passed 2,235 tests with 156 ignored and zero failures. The Vulkan-feature suite passed 2,407 tests with 377 ignored and six failures that reproduce at clean baseline `127a815`. The Python harness passed 24 tests. Both existing binaries build with `parity-trace,vulkan`.
 
 The final Q3_K_S receipts match the llama.cpp prompt and greedy IDs `[16660,33]` on CPU and host Vulkan. CPU RMSE is `0.319244` and `0.280818`. Host Vulkan uses 556 device linears and 557 submissions with RMSE `0.406496` and `0.311945`. Q2_K host Vulkan selected `[608,1688]` with RMSE `0.516739` and `0.451536`. IQ4_XS selected `[16660,33]` on CPU and host Vulkan with maximum RMSE `0.250710` and `0.320481`. These cases retain exact IDs but fail the full-vocabulary lossy gate.
 
-After the final upstream sync, the Qwen3-0.6B Q8_0 regression again matched prompt and generated IDs on CPU and host Vulkan with F16 KV, including 24 exact CPU logit rows and four exact Vulkan rows. The stored summary does not claim byte-identical CLI stdout.
+After the final upstream sync, the Qwen3-0.6B Q8_0 regression again matched prompt and output text on CPU and host Vulkan with F16 KV, including 24 byte-identical CPU logit rows and four byte-identical Vulkan rows. CLI stdout differs only in model-load and elapsed-time lines.
 
 ## Conversion
 

@@ -1034,18 +1034,21 @@ mod tests {
         "return sign == 0u ? value : -value; }"
     );
     const ROW_STORE: &str = concat!(
-        "arena.data[output_word + token_row * (slot == 0u ? pc.output0_stride : ",
-        "(slot == 1u ? pc.output1_stride : pc.output2_stride)) + row] = floatBitsToUint(sum);"
+        "arena.data[output_word + token_row * output_stride + row + ",
+        "(all_expert_slots ? expert_slot * rows : 0u)] = floatBitsToUint(sum);"
     );
-    const COOPERATIVE_STORE: &str =
-        "arena.data[output_word + token_row * output_stride + row] = floatBitsToUint(sum);";
+    const COOPERATIVE_STORE: &str = ROW_STORE;
     const ROW_Q8_SCALE: &str = concat!(
         "precise float q8_scale = uintBitsToFloat(arena.data[pc.scales_word ",
         "+ token_row * pc.scales_stride + block]);"
     );
     const COOPERATIVE_Q5_Q8_SCALE: &str = concat!(
         "q8_scale = uintBitsToFloat(arena.data[pc.scales_word ",
-        "+ token_row * pc.scales_stride + block]);"
+        "+ activation_row * pc.scales_stride + block]);"
+    );
+    const EXPERT_ROW_Q8_SCALE: &str = concat!(
+        "precise float q8_scale = uintBitsToFloat(arena.data[pc.scales_word ",
+        "+ activation_row * pc.scales_stride + block]);"
     );
 
     const Q4_TOTAL_ZERO: &str = "precise float block_total = 0.0;";
@@ -1062,7 +1065,7 @@ mod tests {
         Q4_TOTAL_ZERO,
         "precise float q4_scale = f16_decode(h0 & 0xffffu);",
         "precise float q4_min = f16_decode(h0 >> 16u);",
-        ROW_Q8_SCALE,
+        EXPERT_ROW_Q8_SCALE,
         Q4_FACTOR,
         Q4_MAIN_TERM,
         Q4_MINIMUM_TERM,
@@ -1104,7 +1107,7 @@ mod tests {
         "precise float correction = 0.0;",
         "precise float q5_scale = f16_decode(h0 & 0xffffu);",
         "precise float q5_min = f16_decode(h0 >> 16u);",
-        ROW_Q8_SCALE,
+        EXPERT_ROW_Q8_SCALE,
         "precise float factor = q8_scale * q5_scale;",
         Q5_ROW_FMA,
         Q5_MINIMUM_FACTOR,
@@ -1380,7 +1383,7 @@ mod tests {
     const Q6_SCALE_FIRST: &str =
         "precise float scale = f16_decode(scale_byte0 | (scale_byte1 << 8u))";
     const Q6_SCALE_SECOND: &str =
-        "* uintBitsToFloat(arena.data[pc.scales_word + token_row * pc.scales_stride + block]);";
+        "* uintBitsToFloat(arena.data[pc.scales_word + activation_row * pc.scales_stride + block]);";
     const Q6_FMA: &str = "sum = fma(scale, float(acc), sum);";
     const Q6_TREE_FIRST: &str =
         "precise float result = (partial_sums[invocation] + partial_sums[invocation + 1u])";
@@ -1397,7 +1400,10 @@ mod tests {
         "partial_sums[invocation] = sum;",
         Q6_TREE_FIRST,
         Q6_TREE_SECOND,
-        "arena.data[output_word + token_row * output_stride + row] = floatBitsToUint(result);",
+        concat!(
+            "arena.data[output_word + token_row * output_stride + row + ",
+            "(all_expert_slots ? expert_slot * rows : 0u)] = floatBitsToUint(result);"
+        ),
     ];
     const Q6_ROW_MUTATIONS: &[Mutation] = &[
         Mutation::Rewrite(Q6_FMA, "sum += scale * float(acc);"),

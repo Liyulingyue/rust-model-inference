@@ -48,6 +48,8 @@ pub(super) struct Model {
     pub weights: Weights<'static>,
     #[cfg(feature = "vulkan")]
     pub device_weights: std::sync::Mutex<Option<Arc<super::device::DeviceWeights>>>,
+    #[cfg(feature = "vulkan")]
+    pub expert_weights: std::sync::Mutex<Option<Arc<super::expert::ExpertDeviceWeights>>>,
     _source: Arc<dyn TensorSource>,
 }
 
@@ -64,6 +66,8 @@ impl Model {
             weights,
             #[cfg(feature = "vulkan")]
             device_weights: std::sync::Mutex::new(None),
+            #[cfg(feature = "vulkan")]
+            expert_weights: std::sync::Mutex::new(None),
             _source: source,
         })
     }

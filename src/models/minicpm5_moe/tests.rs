@@ -175,6 +175,17 @@ fn nucleus_retains_logits_and_applies_temperature_after_filtering() {
     assert_eq!(sample(&logits, f32::MIN_POSITIVE, 0.95, 0.999).unwrap(), 0);
 }
 
+#[cfg(feature = "vulkan")]
+#[test]
+fn expert_plan_rejects_heap_overcommit() {
+    use super::expert::expert_plan_fits;
+
+    assert!(expert_plan_fits(6, 10, 1));
+    assert!(expert_plan_fits(8, 10, 1));
+    assert!(!expert_plan_fits(9, 10, 1));
+    assert!(!expert_plan_fits(u64::MAX, u64::MAX, 1));
+}
+
 fn tiny_model() -> Source {
     let mut source = source();
     source.add("token_embd.weight", &[8, 12], |i| {
@@ -213,6 +224,35 @@ fn tiny_model() -> Source {
             });
         }
     }
+    source
+}
+
+fn all_dense_tiny_model() -> Source {
+    let mut source = tiny_model();
+    source.metadata.insert(
+        "minicpm5_moe.leading_dense_block_count".into(),
+        MetaValue::Uint32(2),
+    );
+    for name in [
+        "blk.1.ffn_gate_inp.weight",
+        "blk.1.ffn_gate_exps.weight",
+        "blk.1.ffn_up_exps.weight",
+        "blk.1.ffn_down_exps.weight",
+        "blk.1.ffn_gate_shexp.weight",
+        "blk.1.ffn_up_shexp.weight",
+        "blk.1.ffn_down_shexp.weight",
+        "blk.1.exp_probs_b.bias",
+    ] {
+        source.tensors.remove(name);
+    }
+    let mut matrix = |name: &str, dims: &[u64], salt: usize| {
+        source.add(&format!("blk.1.{name}.weight"), dims, |i| {
+            (((i * (31 + salt) + 5) % 53) as f32 - 26.0) / 97.0
+        });
+    };
+    matrix("ffn_gate", &[8, 16], 5);
+    matrix("ffn_up", &[8, 16], 6);
+    matrix("ffn_down", &[16, 8], 7);
     source
 }
 
@@ -300,5 +340,87 @@ fn resident_gated_moe_matches_cpu_for_chunked_prefill_and_decode() {
             }
         }
         assert!(gpu.prefill(&[6]).is_err());
+    }
+}
+
+#[cfg(all(feature = "vulkan", target_endian = "little"))]
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn host_expert_vulkan_matches_cpu_and_reuses_weights() {
+    let model = Model::load(Arc::new(tiny_model()), 12).unwrap();
+    let pool = Arc::new(ComputePool::new(2));
+    crate::ops::enable_gpu();
+    let context = ComputePolicy::Vulkan
+        .context()
+        .unwrap()
+        .expect("Vulkan device required by this test");
+    let initial_uploads = context.compute_stats().static_uploads;
+    let mut expert_weights = None;
+    for kv in [KvFormat::F16, KvFormat::F32] {
+        let mut cpu = Session::new(&model, pool.clone(), ComputePolicy::Cpu, kv, 6, 3).unwrap();
+        let mut gpu =
+            Session::with_device(&model, pool.clone(), ComputePolicy::Vulkan, kv, 6, 3, None)
+                .unwrap();
+        for tokens in [&[0, 3, 1, 4, 2][..], &[6][..]] {
+            let expected = cpu.prefill(tokens).unwrap();
+            let before = context.compute_stats();
+            let actual = gpu.prefill(tokens).unwrap();
+            let after = context.compute_stats();
+            assert!(after.submissions > before.submissions);
+            for (&actual, &expected) in actual.iter().zip(&expected) {
+                assert!(
+                    (actual - expected).abs() <= 1e-4 + 1e-5 * expected.abs(),
+                    "{kv:?}, tokens {tokens:?}: {actual} vs {expected}"
+                );
+            }
+        }
+        let current = model
+            .expert_weights
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(Arc::clone)
+            .expect("host scheduler did not build the expert executor");
+        if let Some(expected) = expert_weights.as_ref() {
+            assert!(
+                Arc::ptr_eq(expected, &current),
+                "expert weights are shared across sessions"
+            );
+        } else {
+            assert!(
+                context.compute_stats().static_uploads > initial_uploads,
+                "expert executor did not upload any weights"
+            );
+            expert_weights = Some(current);
+        }
+    }
+}
+
+#[cfg(all(feature = "vulkan", target_endian = "little"))]
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn all_dense_strict_vulkan_skips_expert_executor() {
+    let model = Model::load(Arc::new(all_dense_tiny_model()), 12).unwrap();
+    let pool = Arc::new(ComputePool::new(2));
+    crate::ops::enable_gpu();
+    let mut cpu = Session::new(
+        &model,
+        pool.clone(),
+        ComputePolicy::Cpu,
+        KvFormat::F32,
+        6,
+        3,
+    )
+    .unwrap();
+    let mut gpu = Session::new(&model, pool, ComputePolicy::Vulkan, KvFormat::F32, 6, 3).unwrap();
+    assert!(model.expert_weights.lock().unwrap().is_none());
+
+    let expected = cpu.prefill(&[0, 3, 1]).unwrap();
+    let actual = gpu.prefill(&[0, 3, 1]).unwrap();
+    for (&actual, &expected) in actual.iter().zip(&expected) {
+        assert!(
+            (actual - expected).abs() <= 1e-4 + 1e-5 * expected.abs(),
+            "{actual} vs {expected}"
+        );
     }
 }

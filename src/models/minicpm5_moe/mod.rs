@@ -3,6 +3,8 @@
 mod config;
 #[cfg(feature = "vulkan")]
 mod device;
+#[cfg(feature = "vulkan")]
+pub(super) mod expert;
 mod runtime;
 mod session;
 pub(crate) mod tool_xml;
