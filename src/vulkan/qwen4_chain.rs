@@ -204,6 +204,111 @@ impl Qwen4DeviceChain {
             .map_err(|e| e.to_string())
     }
 
+    /// One recurrent layer in a single submission.
+    ///
+    /// A recurrent layer has no host work between its head and its tail:
+    /// the mixers, the recurrent layer and the experts all run on the
+    /// device, and the block output stays there. So the whole layer fits in
+    /// one command buffer, and the submission overhead is paid once instead
+    /// of twice.
+    pub(crate) fn layer_merged(
+        &mut self,
+        rows: usize,
+        layer: usize,
+        block: &[f32],
+    ) -> Result<(), String> {
+        let started = std::time::Instant::now();
+        let Self {
+            context,
+            layers,
+            moe,
+            gdn,
+            recurrent,
+            pending_combine,
+            ..
+        } = self;
+        let Some(layers) = layers.as_mut() else {
+            return Err("the device chain is not built".into());
+        };
+        let Some(gdn) = gdn.as_ref() else {
+            return Err("the recurrent runtime is not built".into());
+        };
+        let Some(moe) = moe.as_ref() else {
+            return Err("the expert runtime is not built".into());
+        };
+        let Some(index) = recurrent.get(layer).copied().flatten() else {
+            return Err("the layer is not recurrent".into());
+        };
+        let commands = TokenCommands::begin(context).map_err(|e| e.to_string())?;
+        if !block.is_empty() {
+            // The arena is mapped, so this is a host copy into device memory.
+            layers
+                .arena()
+                .write_f32(layers.block_region(), block)
+                .map_err(|e| e.to_string())?;
+        }
+        // The fold uses the injection weights the previous mix wrote, so it
+        // has to come before this layer's mix overwrites them.
+        if *pending_combine == Some(layer.wrapping_sub(1)) {
+            layers
+                .record_combine(&commands, rows)
+                .map_err(|e| e.to_string())?;
+            *pending_combine = None;
+        }
+        layers
+            .record_mix(&commands, rows, layer * 2)
+            .map_err(|e| e.to_string())?;
+        commands
+            .copy_region(
+                layers.arena(),
+                layers.mixed_region(),
+                gdn.arena(),
+                gdn.input(),
+            )
+            .map_err(|e| e.to_string())?;
+        gdn.record(&commands, index, rows)
+            .map_err(|e| e.to_string())?;
+        // The recurrent layer's output is already on the device: hand it to
+        // the mixer that folds it back into the residual.
+        commands
+            .copy_region(
+                gdn.arena(),
+                gdn.output(),
+                layers.arena(),
+                layers.block_region(),
+            )
+            .map_err(|e| e.to_string())?;
+        layers
+            .record_combine(&commands, rows)
+            .map_err(|e| e.to_string())?;
+        layers
+            .record_mix(&commands, rows, layer * 2 + 1)
+            .map_err(|e| e.to_string())?;
+        commands
+            .copy_region(
+                layers.arena(),
+                layers.mixed_region(),
+                moe.arena(),
+                moe.input(),
+            )
+            .map_err(|e| e.to_string())?;
+        moe.record_moe(&commands, layer, rows)
+            .map_err(|e| e.to_string())?;
+        commands.submit_and_wait().map_err(|e| e.to_string())?;
+        if moe.read_status().map_err(|e| e.to_string())? {
+            return Err("the device experts produced a non-finite output".into());
+        }
+        *pending_combine = Some(layer);
+        ComputePolicy::Auto.trace("qwen4.chain", UsedBackend::Vulkan, rows);
+        if std::env::var_os("RMI_COMPUTE_TRACE").is_some() {
+            eprintln!(
+                "qwen4.chain merged layer={layer} backend=Vulkan rows={rows} elapsed_us={}",
+                started.elapsed().as_micros()
+            );
+        }
+        Ok(())
+    }
+
     /// The head of a layer.
     ///
     /// Folds the pending block output into the residual, mixes the attention

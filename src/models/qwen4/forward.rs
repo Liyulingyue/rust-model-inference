@@ -423,6 +423,79 @@ fn device_chain_seed(
     Ok(())
 }
 
+/// Whether the chain merges a recurrent layer into one submission.
+///
+/// A recurrent layer has no host work between its head and its tail, so
+/// the whole layer fits in one command buffer. On by default; set the
+/// variable to 0 to keep the two submissions apart.
+#[cfg(feature = "vulkan")]
+fn device_chain_merge(scratch: &Qwen35Scratchpad) -> bool {
+    if std::env::var("RMI_QWEN4_VULKAN_CHAIN_MERGE").as_deref() == Ok("0") {
+        return false;
+    }
+    device_chain(scratch)
+}
+
+/// One recurrent layer of the device chain, in one submission.
+#[cfg(feature = "vulkan")]
+fn device_chain_layer_merged(
+    scratch: &mut Qwen35Scratchpad,
+    rows: usize,
+    layer: usize,
+    block: &[f32],
+) -> Result<bool, String> {
+    let Some(qwen4) = scratch.qwen4.as_mut() else {
+        return Ok(false);
+    };
+    let Some(chain) = qwen4.vulkan_chain.as_mut() else {
+        return Ok(false);
+    };
+    chain.layer_merged(rows, layer, block)?;
+    Ok(true)
+}
+
+/// Add the shared expert to the routed output, on the host.
+///
+/// The device's routed output is the routed term; the shared term is added
+/// to it here with the same code the host path uses, so both paths see the
+/// same number.
+#[cfg(feature = "vulkan")]
+#[allow(clippy::too_many_arguments)]
+fn device_chain_shared_expert(
+    scratch: &mut Qwen35Scratchpad,
+    rows: usize,
+    layer: usize,
+    base: usize,
+    expert_input: &[f32],
+    moe: &Qwen35MoeWeights<'_>,
+    moe_cfg: &Qwen35Moe,
+    pool: &ComputePool,
+) -> Result<(), String> {
+    let n_embd = expert_input.len() / rows.max(1);
+    for token in 0..rows {
+        let row = &expert_input[token * n_embd..(token + 1) * n_embd];
+        let target = &mut scratch.buf[token * n_embd..(token + 1) * n_embd];
+        let gate = crate::models::qwen35::trunk::moe::shared_expert_gate(
+            moe,
+            row,
+            &mut scratch.prepared,
+            pool,
+        )?;
+        crate::models::qwen35::trunk::moe::add_shared_expert(
+            moe,
+            moe_cfg,
+            row,
+            target,
+            &mut scratch.prepared,
+            pool,
+            gate,
+            layer,
+            base + token,
+        )?;
+    }
+    Ok(())
+}
+
 /// The head of a layer on the device chain.
 ///
 /// Folds the pending block into the residual, mixes the attention block
@@ -1091,6 +1164,34 @@ impl<'a> HybridTrunk<'a> {
         } else {
             scratch.buf[..n_tokens * n_embd].to_vec()
         };
+        // A recurrent layer has no host work between its head and its tail,
+        // so the whole layer fits in one submission.
+        if recurrent && device_chain_merge(scratch) {
+            let moe = layer
+                .moe
+                .as_ref()
+                .ok_or_else(|| format!("Qwen4 layer {il} has no routed experts"))?;
+            let moe_cfg = cfg
+                .moe
+                .as_ref()
+                .ok_or("Qwen4 requires qwen35moe expert parameters")?;
+            let moe_started = std::time::Instant::now();
+            device_chain_layer_merged(scratch, n_tokens, il, &block)?;
+            let expert_input = device_chain_read_experts(scratch, n_tokens, n_embd)?
+                .ok_or("the device chain disappeared")?;
+            device_chain_shared_expert(
+                scratch,
+                n_tokens,
+                il,
+                base,
+                &expert_input,
+                moe,
+                moe_cfg,
+                pool,
+            )?;
+            add_stage_time(|t| &mut t.moe_us, moe_started);
+            return Ok(());
+        }
         let mixed = device_chain_head(scratch, n_tokens, il, &block)?
             .ok_or("the device chain disappeared")?;
         #[cfg(feature = "parity-trace")]
@@ -1191,27 +1292,16 @@ impl<'a> HybridTrunk<'a> {
         // The shared expert is the host's: the device's routed output is the
         // routed term, and the shared term is added to it here with the same
         // code the host path uses, so both paths see the same number.
-        for token in 0..n_tokens {
-            let row = &expert_input[token * n_embd..(token + 1) * n_embd];
-            let target = &mut scratch.buf[token * n_embd..(token + 1) * n_embd];
-            let gate = crate::models::qwen35::trunk::moe::shared_expert_gate(
-                moe,
-                row,
-                &mut scratch.prepared,
-                pool,
-            )?;
-            crate::models::qwen35::trunk::moe::add_shared_expert(
-                moe,
-                moe_cfg,
-                row,
-                target,
-                &mut scratch.prepared,
-                pool,
-                gate,
-                il,
-                base + token,
-            )?;
-        }
+        device_chain_shared_expert(
+            scratch,
+            n_tokens,
+            il,
+            base,
+            &expert_input,
+            moe,
+            moe_cfg,
+            pool,
+        )?;
         add_stage_time(|t| &mut t.moe_us, moe_started);
         Ok(())
     }
