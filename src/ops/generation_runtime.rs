@@ -154,6 +154,10 @@ pub trait TextRuntime: Send {
     /// Maximum context (prompt + generated) the runtime's KV cache holds.
     /// Used by the server to reject requests that would overflow.
     fn context_length(&self) -> usize;
+    /// Check request sampling options before starting a streaming response.
+    fn validate_temperature(&self, _temperature: f32) -> Result<(), String> {
+        Ok(())
+    }
     /// Reject invalid input before an HTTP response starts streaming. This
     /// must not run model inference; adapters may account for media expansion.
     fn validate_request(

@@ -126,6 +126,7 @@ impl ComputePolicy {
                 | "mage_vl"
                 | "qwen35"
                 | "qwen35moe"
+                | "qwen4exp"
                 | "edge0"
                 | "sensenova_loop"
         )

@@ -29,6 +29,8 @@ use crate::models::dflash::DflashSession;
 #[cfg(feature = "vulkan")]
 use crate::vulkan::qwen35::{commit_shadow_state_chunk, Qwen35VulkanSession};
 
+mod qwen4_mtp;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Qwen35DenseKvSnapshot {
     pub layer: usize,
@@ -66,6 +68,7 @@ pub struct HybridSession<'a, 'm, M: HybridTrunkModel<'m>> {
     /// attends over the drafted positions and not over the target's keys.
     /// `None` when the checkpoint has no MTP head.
     mtp_cache: Option<KvCache>,
+    qwen4_draft: Option<Box<qwen4_mtp::Qwen4DraftState>>,
     /// The hidden state of the position before the next committed one: the
     /// MTP head pairs a token with the hidden state of the *previous*
     /// position, so the first row of a batch needs the last row of the
@@ -104,6 +107,9 @@ pub struct HybridSession<'a, 'm, M: HybridTrunkModel<'m>> {
     next_position: usize,
     processed_tokens: usize,
     last_step_tokens: usize,
+    /// Token ids handed to the next `step` call by `step_with_tokens`; Qwen4
+    /// consumes them for the PLE n-gram hash.
+    pending_tokens: Option<Vec<u32>>,
     #[cfg(feature = "vulkan")]
     gpu: Option<Qwen35VulkanSession>,
     #[cfg(feature = "vulkan")]
@@ -228,7 +234,7 @@ impl<'m> HybridTrunkModel<'m> for HybridTrunk<'m> {
     }
     #[cfg(feature = "vulkan")]
     fn supports_vulkan(&self) -> bool {
-        true
+        self.config.qwen4.is_none()
     }
 }
 
@@ -355,11 +361,15 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
         let _scope = compute_policy.cpu_scope();
         let prefill_batch_size = checked_prefill_batch_size(Some(prefill_batch_size))?;
         let cfg = &model.trunk().config;
-        if capacity == 0 || capacity > cfg.n_ctx {
+        let context_limit = cfg.context_limit();
+        if capacity == 0 || capacity > context_limit {
             return Err(format!(
-                "Qwen3.5 session capacity {capacity} must be within 1..={}",
-                cfg.n_ctx
+                "Hybrid session capacity {capacity} must be within 1..={context_limit}"
             ));
+        }
+        #[cfg(feature = "vulkan")]
+        if compute_policy == ComputePolicy::Vulkan && !model.supports_vulkan() {
+            return Err("This hybrid model does not support full-model Vulkan".into());
         }
         let kv_cache = KvCache::new_f32(cfg.n_layer_impl(), capacity, cfg.n_embd_gqa());
         let mtp_cache = model
@@ -371,12 +381,26 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
         let mtp_state_backup = None;
         let scratch = Qwen35Scratchpad::new(cfg, capacity.min(prefill_batch_size));
         #[cfg(feature = "vulkan")]
+        let scratch = {
+            let mut scratch = scratch;
+            if let Some(qwen4) = &mut scratch.qwen4 {
+                qwen4.vulkan_output = crate::vulkan::qwen4::VulkanOutput::for_session(
+                    compute_policy,
+                    &model.trunk().output_weight,
+                );
+                qwen4.vulkan_layers =
+                    crate::vulkan::qwen4::VulkanLayers::for_session(compute_policy);
+                qwen4.vulkan_moe = crate::vulkan::qwen4::VulkanMoe::for_session(compute_policy);
+                qwen4.vulkan_attn =
+                    crate::vulkan::qwen4::VulkanAttention::for_session(compute_policy);
+            }
+            scratch
+        };
+        #[cfg(feature = "vulkan")]
         let (gpu, full_model_gpu_failed) = match if model.supports_vulkan() {
             compute_policy
                 .context()
                 .map_err(|error| error.to_string())?
-        } else if compute_policy == ComputePolicy::Vulkan {
-            return Err("This hybrid model does not support full-model Vulkan".into());
         } else {
             None
         } {
@@ -412,6 +436,7 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
             compute_policy,
             kv_cache,
             mtp_cache,
+            qwen4_draft: None,
             mtp_pending_hidden,
             mtp_state_backup,
             mtp_collect_hidden: false,
@@ -424,6 +449,7 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
             next_position: 0,
             processed_tokens: 0,
             last_step_tokens: 0,
+            pending_tokens: None,
             #[cfg(feature = "vulkan")]
             gpu,
             #[cfg(feature = "vulkan")]
@@ -1200,11 +1226,18 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
         let cfg = &self.model.trunk().config;
         self.kv_cache = KvCache::new_f32(cfg.n_layer_impl(), self.capacity, cfg.n_embd_gqa());
         let mut fresh = Qwen35Scratchpad::new(cfg, self.capacity.min(self.prefill_batch_size));
+        #[cfg(feature = "vulkan")]
+        if let (Some(new), Some(old)) = (&mut fresh.qwen4, &mut self.scratch.qwen4) {
+            // Uploaded head weights are immutable; only CPU sequence state resets.
+            new.vulkan_output = old.vulkan_output.take();
+        }
         std::mem::swap(&mut self.scratch, &mut fresh);
         // `fresh` is dropped here, freeing its buffers
         self.next_position = 0;
         self.processed_tokens = 0;
         self.last_step_tokens = 0;
+        self.pending_tokens = None;
+        self.qwen4_draft = None;
         // The draft context starts empty as well: its KV cache covers the
         // committed positions, and the carry-over row belongs to the row
         // before the next committed one.
@@ -1248,6 +1281,13 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
         positions: &[[usize; 4]],
     ) -> Result<Vec<f32>, String> {
         let _scope = self.compute_policy.cpu_scope();
+        let token_ids = self.pending_tokens.take();
+        let qwen4 = self.model.trunk().config.qwen4.as_ref();
+        let is_qwen4 = qwen4.is_some();
+        let needs_ple = qwen4.is_some_and(|q4| q4.ple_layer.is_some());
+        if needs_ple && token_ids.as_ref().map(Vec::len) != Some(n_tokens) {
+            return Err("Qwen4 PLE requires one token ID per input embedding row".into());
+        }
         #[cfg(feature = "vulkan")]
         if self.compute_policy == ComputePolicy::Vulkan && !self.gpu_available() {
             return Err("Vulkan session unavailable; create a new session to retry".into());
@@ -1423,7 +1463,7 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
             let _gpu_matmul_scope = ComputePool::disable_gpu_matmul_for_scope();
             self.scratch.x[..rows * n_embd].copy_from_slice(chunk_embeddings);
             // Preserve the existing CPU decode path; only a failed GPU chunk needs a retry snapshot.
-            let direct_decode = n_tokens == 1;
+            let direct_decode = n_tokens == 1 && !is_qwen4;
             #[cfg(feature = "vulkan")]
             let direct_decode = direct_decode && gpu_error.is_none();
             #[cfg(test)]
@@ -1442,8 +1482,38 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
                 self.last_step_tokens = 1;
                 continue;
             }
+            // The recurrent state is snapshotted so a chunk that failed on
+            // the GPU can be retried on the CPU. On the CPU path the
+            // snapshot is pure overhead, and it is large: the state of a
+            // hybrid model is megabytes per layer.
+            let snapshot_started = std::time::Instant::now();
             let mut working_conv = self.scratch.conv_states.clone();
             let mut working_ssm = self.scratch.ssm_states.clone();
+            let ple_backup = if needs_ple {
+                let q4 = self.scratch.qwen4.as_mut().expect("Qwen4 session scratch");
+                debug_assert_eq!(q4.ple_tokens.len(), base);
+                q4.ple_tokens
+                    .extend_from_slice(&token_ids.as_ref().unwrap()[range.clone()]);
+                Some(q4.ple_conv_state.clone())
+            } else {
+                None
+            };
+            if std::env::var_os("RMI_STATE_SNAPSHOT_TRACE").is_some() {
+                let f32s = |states: &[Vec<f32>]| -> usize {
+                    states.iter().map(Vec::len).sum::<usize>() * std::mem::size_of::<f32>()
+                };
+                let ple_bytes = ple_backup
+                    .as_ref()
+                    .map(|state| state.len() * std::mem::size_of::<f32>())
+                    .unwrap_or(0);
+                eprintln!(
+                    "[state snapshot] conv={:.2} MB ssm={:.2} MB ple={:.2} MB clone_us={}",
+                    f32s(&working_conv) as f64 / (1024.0 * 1024.0),
+                    f32s(&working_ssm) as f64 / (1024.0 * 1024.0),
+                    ple_bytes as f64 / (1024.0 * 1024.0),
+                    snapshot_started.elapsed().as_micros(),
+                );
+            }
             let result = (|| {
                 #[cfg(test)]
                 super::forward::set_cpu_scan_failure(self.fail_cpu_chunk_after_row.take());
@@ -1460,6 +1530,16 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
                 #[cfg(test)]
                 super::forward::set_cpu_scan_failure(None);
                 let logits = result?;
+                let check_started = std::time::Instant::now();
+                let state_finite = working_conv
+                    .iter()
+                    .flatten()
+                    .chain(working_ssm.iter().flatten())
+                    .all(|value| value.is_finite());
+                let state_check_us = check_started.elapsed().as_micros();
+                if std::env::var_os("RMI_STATE_SNAPSHOT_TRACE").is_some() {
+                    eprintln!("[state check] scan_us={state_check_us}");
+                }
                 if logits.iter().any(|value| !value.is_finite())
                     || !dense_kv_chunk_is_finite(
                         &self.kv_cache,
@@ -1468,11 +1548,7 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
                         base,
                         rows,
                     )
-                    || working_conv
-                        .iter()
-                        .flatten()
-                        .chain(working_ssm.iter().flatten())
-                        .any(|value| !value.is_finite())
+                    || !state_finite
                 {
                     return Err("Qwen3.5 prefill produced non-finite state".into());
                 }
@@ -1481,6 +1557,11 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
             logits = match result {
                 Ok(logits) => logits,
                 Err(error) => {
+                    if let Some(ple_backup) = ple_backup {
+                        let q4 = self.scratch.qwen4.as_mut().expect("Qwen4 session scratch");
+                        q4.ple_tokens.truncate(base);
+                        q4.ple_conv_state = ple_backup;
+                    }
                     #[cfg(feature = "vulkan")]
                     if let Some(gpu_error) = gpu_error {
                         return Err(format!("{error}; original Vulkan error: {gpu_error}"));
@@ -1538,6 +1619,9 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
         token_ids: &[u32],
         positions: &[[usize; 4]],
     ) -> Result<Vec<f32>, String> {
+        if self.model.trunk().config.qwen4.is_some() {
+            return self.qwen4_prefill_mtp(token_ids, positions);
+        }
         let n_embd = self.model.trunk().config.n_embd;
         let mut logits = Vec::new();
         for range in prefill_chunks(token_ids.len(), self.prefill_batch_size) {
@@ -1574,7 +1658,7 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
         max_tokens: usize,
         n_drafts: usize,
     ) -> Result<MtpGeneration, String> {
-        if self.model.trunk().mtp.is_none() {
+        if !self.model.trunk().has_mtp_head() {
             return Err("this checkpoint has no MTP head".into());
         }
         if max_tokens == 0 {
@@ -1598,6 +1682,9 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
         max_tokens: usize,
         n_drafts: usize,
     ) -> Result<MtpGeneration, String> {
+        if self.model.trunk().config.qwen4.is_some() {
+            return self.qwen4_generate_mtp(&logits, max_tokens, n_drafts);
+        }
         if self.model.trunk().mtp.is_none() {
             return Err("this checkpoint has no MTP head".into());
         }
@@ -1764,6 +1851,9 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
         position: usize,
         n: usize,
     ) -> Result<MtpStep, String> {
+        if self.model.trunk().config.qwen4.is_some() {
+            return Err("Qwen4 does not support DSpark speculative decoding".into());
+        }
         self.dspark_gpu_guard()?;
         let n_draft = n.min(dflash.n_draft_max());
         if n_draft == 0 {
@@ -1996,6 +2086,9 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
         position: usize,
         drafts: &[u32],
     ) -> Result<MtpStep, String> {
+        if self.model.trunk().config.qwen4.is_some() {
+            return Err("Qwen4 does not support n-gram speculative decoding".into());
+        }
         self.ngram_gpu_guard()?;
         // The verification: the target runs the bonus token and the whole
         // draft in one forward pass.
@@ -2195,7 +2288,26 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
         positions: &[[usize; 4]],
     ) -> Result<Vec<f32>, String> {
         let embeddings = self.embed_tokens(token_ids)?;
+        self.set_forward_tokens(token_ids);
         self.step(&embeddings, token_ids.len(), positions)
+    }
+
+    /// Hand the token ids of the next `step` call to the model.
+    ///
+    /// Qwen4's PLE n-gram hash reads token ids, but the multimodal path
+    /// passes pre-computed embeddings (vision rows have no token of their
+    /// own). Callers that use `step` directly must name the rows here.
+    pub fn set_forward_tokens(&mut self, token_ids: &[u32]) {
+        if self
+            .model
+            .trunk()
+            .config
+            .qwen4
+            .as_ref()
+            .is_some_and(|q4| q4.ple_layer.is_some())
+        {
+            self.pending_tokens = Some(token_ids.to_vec());
+        }
     }
 
     /// Single forward pass: prefill a prompt and return the last-position

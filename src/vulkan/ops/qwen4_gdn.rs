@@ -1,0 +1,722 @@
+//! Qwen4's recurrent layer -- the GDN -- on the device.
+//!
+//! The recurrent layer is three quarters of Qwen4's stack: 31 of the 41
+//! layers are GDN layers, and the other ten are dense attention. A GDN
+//! layer is a projection, a short convolution, a state scan and an output
+//! projection, and the state is what makes it recurrent: it carries from
+//! one token to the next.
+//!
+//! The host runs the layer in floating point, with the gate the layer's
+//! weights are in. The device does the same work with the same kernels
+//! Qwen3.5's path uses, with two differences that this module owns:
+//!
+//! - the output gate is a sigmoid, where Qwen3.5's is a silu;
+//! - the query and the key are normalized with the legacy L2 formula
+//!   (`x / sqrt(sum(x^2) + eps)`), which is the kernel's second phase.
+//!
+//! The state lives on the device. That is the point of the path: the
+//! state is 85 MB a token, and copying it to the host and back would
+//! cost more than the layer.
+//!
+//! The runtime is not wired into the forward yet: a draft block runs
+//! the recurrent layers again and has to put the state back, and the
+//! device has no shadow state for that yet.
+#![allow(dead_code)]
+
+use super::{
+    f32_region, region, ArenaRegion, BatchedLinearLayout, BatchedLinearRuntime, GpuMatmulSpec,
+    OperatorBindings, TokenCommands, VulkanError,
+};
+use crate::ops::kernel::Weight;
+use crate::vulkan::dense::UploadedBuffers;
+
+/// The shapes of the recurrent layer.
+#[derive(Clone, Copy)]
+pub(crate) struct GdnShape {
+    /// The block's width.
+    pub n_embd: usize,
+    /// The convolution's width: the keys, the values and the query.
+    pub conv_dim: usize,
+    /// The keys' width.
+    pub key_dim: usize,
+    /// The values' width.
+    pub value_dim: usize,
+    /// The convolution's kernel width.
+    pub d_conv: usize,
+    /// The number of key groups.
+    pub n_group: usize,
+    /// The number of value heads.
+    pub dt_rank: usize,
+    /// A value head's width.
+    pub head_v_dim: usize,
+    /// The normalization's epsilon.
+    pub eps: f32,
+    /// The number of layers that have a state.
+    pub layer_count: usize,
+}
+
+/// One layer's weights, borrowed from the model.
+pub(crate) struct GdnLayerInput<'a> {
+    /// The query, the key and the value.
+    pub qkv: &'a Weight<'a>,
+    /// The output gate.
+    pub gate: &'a Weight<'a>,
+    /// The state coefficient.
+    pub beta: &'a Weight<'a>,
+    /// The decay coefficient.
+    pub alpha: &'a Weight<'a>,
+    /// The output projection.
+    pub output: &'a Weight<'a>,
+    /// The convolution's kernel.
+    pub conv: &'a [f32],
+    /// The step size's bias.
+    pub dt: &'a [f32],
+    /// The decay's bias.
+    pub a: &'a [f32],
+    /// The output normalization's weight.
+    pub norm: &'a [f32],
+}
+
+/// One layer's bound weights.
+struct GdnLayer {
+    qkv: OperatorBindings,
+    gate: OperatorBindings,
+    beta: OperatorBindings,
+    alpha: OperatorBindings,
+    output: OperatorBindings,
+    convolution: OperatorBindings,
+    ssm: OperatorBindings,
+}
+
+/// The recurrent layers of a model, resident on the device.
+pub(crate) struct GdnRuntime {
+    runtime: BatchedLinearRuntime,
+    #[allow(dead_code)]
+    buffers: UploadedBuffers,
+    shape: GdnShape,
+    layers: Vec<GdnLayer>,
+    input: ArenaRegion,
+    qkv: ArenaRegion,
+    z: ArenaRegion,
+    beta: ArenaRegion,
+    alpha: ArenaRegion,
+    q: ArenaRegion,
+    k: ArenaRegion,
+    v: ArenaRegion,
+    attn: ArenaRegion,
+    output: ArenaRegion,
+    conv_state: ArenaRegion,
+    ssm_state: ArenaRegion,
+    q8k: ArenaRegion,
+    q8k_scales: ArenaRegion,
+    q4_1_input_sums: ArenaRegion,
+}
+
+impl GdnRuntime {
+    /// Build the runtime for the recurrent layers of a model.
+    pub(crate) fn new(
+        context: &'static super::super::VulkanContext,
+        rows: usize,
+        shape: GdnShape,
+        layers: &[GdnLayerInput<'_>],
+    ) -> Result<Self, VulkanError> {
+        if rows == 0 || shape.n_embd == 0 || layers.is_empty() {
+            return Err(VulkanError::UnsupportedShape(
+                "invalid recurrent layer dimensions".into(),
+            ));
+        }
+        // The widest output of the layer's projections, so the layout's
+        // slots are wide enough for every one of them.
+        let widest = shape
+            .conv_dim
+            .max(shape.value_dim)
+            .max(shape.dt_rank)
+            .max(shape.n_embd);
+        let mut layout = BatchedLinearLayout::new(rows, shape.n_embd, widest)?;
+        // The scratch the projections fall back to.
+        let quant_rows = rows * shape.n_embd.div_ceil(4) * 4;
+        let q8k = region(&mut layout.size, quant_rows)?;
+        let q8k_scales = f32_region(&mut layout.size, rows * shape.n_embd.div_ceil(256))?;
+        let q4_1_input_sums = f32_region(&mut layout.size, rows * shape.n_embd.div_ceil(32))?;
+        let input = layout.input;
+        let qkv = f32_region(
+            &mut layout.size,
+            rows.checked_mul(shape.conv_dim)
+                .ok_or(VulkanError::OutOfMemory)?,
+        )?;
+        let z = f32_region(
+            &mut layout.size,
+            rows.checked_mul(shape.value_dim)
+                .ok_or(VulkanError::OutOfMemory)?,
+        )?;
+        let beta = f32_region(
+            &mut layout.size,
+            rows.checked_mul(shape.dt_rank)
+                .ok_or(VulkanError::OutOfMemory)?,
+        )?;
+        let alpha = f32_region(
+            &mut layout.size,
+            rows.checked_mul(shape.dt_rank)
+                .ok_or(VulkanError::OutOfMemory)?,
+        )?;
+        let q = f32_region(
+            &mut layout.size,
+            rows.checked_mul(shape.key_dim)
+                .ok_or(VulkanError::OutOfMemory)?,
+        )?;
+        let k = f32_region(
+            &mut layout.size,
+            rows.checked_mul(shape.key_dim)
+                .ok_or(VulkanError::OutOfMemory)?,
+        )?;
+        let v = f32_region(
+            &mut layout.size,
+            rows.checked_mul(shape.value_dim)
+                .ok_or(VulkanError::OutOfMemory)?,
+        )?;
+        let attn = f32_region(
+            &mut layout.size,
+            rows.checked_mul(shape.value_dim)
+                .ok_or(VulkanError::OutOfMemory)?,
+        )?;
+        let output = f32_region(
+            &mut layout.size,
+            rows.checked_mul(shape.n_embd)
+                .ok_or(VulkanError::OutOfMemory)?,
+        )?;
+        let conv_state = f32_region(
+            &mut layout.size,
+            shape
+                .layer_count
+                .checked_mul(shape.d_conv)
+                .and_then(|count| count.checked_mul(shape.conv_dim))
+                .ok_or(VulkanError::OutOfMemory)?,
+        )?;
+        let ssm_state = f32_region(
+            &mut layout.size,
+            shape
+                .layer_count
+                .checked_mul(shape.dt_rank)
+                .and_then(|count| count.checked_mul(shape.head_v_dim))
+                .and_then(|count| count.checked_mul(shape.head_v_dim))
+                .ok_or(VulkanError::OutOfMemory)?,
+        )?;
+        let mut runtime = BatchedLinearRuntime::with_layout(context, layout, layers.len() * 4 + 8)?;
+        let mut buffers = UploadedBuffers::new(context);
+        let mut built = Vec::with_capacity(layers.len());
+        for layer in layers {
+            built.push(GdnLayer {
+                qkv: bind(&mut runtime.ops, &mut buffers, layer.qkv)?,
+                gate: bind(&mut runtime.ops, &mut buffers, layer.gate)?,
+                beta: bind(&mut runtime.ops, &mut buffers, layer.beta)?,
+                alpha: bind(&mut runtime.ops, &mut buffers, layer.alpha)?,
+                output: bind(&mut runtime.ops, &mut buffers, layer.output)?,
+                convolution: {
+                    let buffer = buffers.upload_f32(layer.conv)?;
+                    runtime.ops.bind_buffers(&[buffer])?
+                },
+                ssm: {
+                    let buffers = [
+                        buffers.upload_f32(layer.dt)?,
+                        buffers.upload_f32(layer.a)?,
+                        buffers.upload_f32(layer.norm)?,
+                    ];
+                    runtime.ops.bind_buffers(&buffers)?
+                },
+            });
+        }
+        Ok(Self {
+            runtime,
+            buffers,
+            shape,
+            layers: built,
+            input,
+            qkv,
+            z,
+            beta,
+            alpha,
+            q,
+            k,
+            v,
+            attn,
+            output,
+            conv_state,
+            ssm_state,
+            q8k,
+            q8k_scales,
+            q4_1_input_sums,
+        })
+    }
+
+    /// The block input, as the device sees it.
+    pub(crate) fn input(&self) -> ArenaRegion {
+        self.input
+    }
+
+    /// Write the block input into the arena.
+    pub(crate) fn write_input(&self, values: &[f32]) -> Result<(), VulkanError> {
+        self.runtime.ops.write_f32(self.input, values)
+    }
+
+    /// Record one layer: the projection, the convolution, the scan and the
+    /// output projection.
+    pub(crate) fn record(
+        &self,
+        commands: &TokenCommands<'_>,
+        layer: usize,
+        rows: usize,
+    ) -> Result<(), VulkanError> {
+        let bound = self
+            .layers
+            .get(layer)
+            .ok_or_else(|| VulkanError::UnsupportedShape("no such recurrent layer".into()))?;
+        if rows == 0 {
+            return Err(VulkanError::UnsupportedShape(
+                "invalid recurrent row count".into(),
+            ));
+        }
+        let shape = self.shape;
+        // The four projections of the block input.
+        self.record_projection(
+            commands,
+            bound.qkv,
+            self.qkv,
+            shape.conv_dim,
+            shape.n_embd,
+            rows,
+        )?;
+        self.record_projection(
+            commands,
+            bound.gate,
+            self.z,
+            shape.value_dim,
+            shape.n_embd,
+            rows,
+        )?;
+        self.record_projection(
+            commands,
+            bound.beta,
+            self.beta,
+            shape.dt_rank,
+            shape.n_embd,
+            rows,
+        )?;
+        self.record_projection(
+            commands,
+            bound.alpha,
+            self.alpha,
+            shape.dt_rank,
+            shape.n_embd,
+            rows,
+        )?;
+        // The convolution and the scan.
+        self.runtime.ops.record_qwen35_recurrent_conv(
+            commands,
+            bound.convolution,
+            self.qkv,
+            self.q,
+            self.k,
+            self.v,
+            self.conv_state,
+            layer,
+            shape.layer_count,
+            shape.conv_dim,
+            shape.key_dim,
+            shape.value_dim,
+            shape.d_conv,
+            shape.n_group,
+            shape.dt_rank,
+            shape.head_v_dim,
+            shape.eps,
+            rows,
+            // Qwen4's query and key use the legacy L2 normalization, which
+            // is the kernel's second phase.
+            true,
+        )?;
+        self.runtime.ops.record_qwen35_recurrent_ssm_layout(
+            commands,
+            bound.ssm,
+            self.q,
+            self.k,
+            self.v,
+            self.z,
+            self.beta,
+            self.alpha,
+            self.attn,
+            self.ssm_state,
+            layer,
+            shape.layer_count,
+            shape.n_group,
+            shape.dt_rank,
+            shape.head_v_dim,
+            shape.eps,
+            rows,
+            false,
+            // Qwen4's gate is a sigmoid, where Qwen3.5's is a silu.
+            true,
+        )?;
+        // The output projection. It reads the layer's output, not the
+        // block's input, so its width is the values' width.
+        self.record_projection(
+            commands,
+            bound.output,
+            self.output,
+            shape.n_embd,
+            shape.value_dim,
+            rows,
+        )?;
+        Ok(())
+    }
+
+    /// Read the layer's output back.
+    pub(crate) fn read(&self, rows: usize, output: &mut [f32]) -> Result<(), VulkanError> {
+        self.runtime
+            .ops
+            .read_f32_into(self.output, &mut output[..rows * self.shape.n_embd])
+    }
+
+    fn record_projection(
+        &self,
+        commands: &TokenCommands<'_>,
+        bindings: OperatorBindings,
+        output: ArenaRegion,
+        width: usize,
+        n_in: usize,
+        rows: usize,
+    ) -> Result<(), VulkanError> {
+        let layout = &self.runtime.layout;
+        let outputs = [(output, width, width * 4)];
+        let (input, stride) = if n_in == self.shape.n_embd {
+            (self.input, self.shape.n_embd)
+        } else {
+            (self.attn, self.shape.value_dim)
+        };
+        self.runtime.ops.record_weight_matmul_rows(
+            commands,
+            bindings,
+            input,
+            layout.q8,
+            layout.scales,
+            layout.sums,
+            self.q8k,
+            self.q8k_scales,
+            &outputs,
+            n_in,
+            rows,
+            stride,
+        )
+    }
+}
+
+/// Upload one weight and bind it.
+fn bind(
+    ops: &mut super::Qwen3Ops<'_>,
+    buffers: &mut UploadedBuffers,
+    weight: &Weight<'_>,
+) -> Result<OperatorBindings, VulkanError> {
+    let format = GpuMatmulSpec::prepared(weight)?;
+    let bytes = weight.kernel.device_weight_bytes().ok_or_else(|| {
+        VulkanError::UnsupportedShape("recurrent weight has no device bytes".into())
+    })?;
+    let buffer = buffers.upload(&bytes)?;
+    ops.bind_weight_buffers_mode(&[buffer], &[format.format], format.mode)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::thread_pool::ComputePool;
+    use crate::ops::kernel::{PreparedRows, QuantizedTensor};
+    use crate::vulkan::VulkanContext;
+
+    fn context() -> &'static VulkanContext {
+        crate::compute::ComputePolicy::Auto
+            .context()
+            .unwrap()
+            .expect("requires Vulkan device")
+    }
+
+    /// One Q8_0 matrix of `n_in` by `n_out` elements.
+    fn q8_matrix(n_in: usize, n_out: usize, seed: usize) -> Vec<u8> {
+        let mut packed = Vec::with_capacity(n_out * n_in / 32 * 34);
+        for row in 0..n_out {
+            for block in 0..n_in / 32 {
+                let scale = [0x1800u16, 0x1c00, 0x2000, 0x2400][(row + block + seed) % 4];
+                packed.extend_from_slice(&scale.to_le_bytes());
+                for i in 0..32 {
+                    let code = (13 * row + 7 * block + 17 * i + 3 * row * block + 5 * seed) % 41;
+                    packed.push((code as i8 - 20) as u8);
+                }
+            }
+        }
+        packed
+    }
+
+    /// The recurrent layer against the host's.
+    ///
+    /// The host's layer is the reference, step for step: the projections,
+    /// the convolution with its silu, the legacy L2 normalization of the
+    /// query and the key, the delta rule, the output normalization, Qwen4's
+    /// sigmoid gate, and the output projection.
+    #[test]
+    #[ignore = "requires a physical Vulkan device"]
+    fn the_recurrent_layer_matches_the_host() {
+        let context = context();
+        // Qwen4's shapes, small: two key groups of sixteen, two value heads
+        // of sixteen, and a convolution of width four. The widths are
+        // multiples of 32 because the Q8_0 blocks are 32 elements wide.
+        let (n_embd, key_dim, value_dim, d_conv, n_group, dt_rank, head_v_dim) =
+            (64usize, 32usize, 32usize, 4usize, 2usize, 2usize, 16usize);
+        let conv_dim = 2 * key_dim + value_dim;
+        let rows = 2usize;
+        let eps = 1e-6f32;
+
+        // The weights.
+        let qkv_bytes = q8_matrix(n_embd, conv_dim, 1);
+        let gate_bytes = q8_matrix(n_embd, value_dim, 5);
+        let beta_bytes = q8_matrix(n_embd, dt_rank, 9);
+        let alpha_bytes = q8_matrix(n_embd, dt_rank, 13);
+        let output_bytes = q8_matrix(value_dim, n_embd, 17);
+        let qkv = Weight::from_quantized(QuantizedTensor::from_bytes(
+            &qkv_bytes,
+            crate::GGMLType::Q8_0,
+            n_embd,
+            conv_dim,
+        ));
+        let gate = Weight::from_quantized(QuantizedTensor::from_bytes(
+            &gate_bytes,
+            crate::GGMLType::Q8_0,
+            n_embd,
+            value_dim,
+        ));
+        let beta = Weight::from_quantized(QuantizedTensor::from_bytes(
+            &beta_bytes,
+            crate::GGMLType::Q8_0,
+            n_embd,
+            dt_rank,
+        ));
+        let alpha = Weight::from_quantized(QuantizedTensor::from_bytes(
+            &alpha_bytes,
+            crate::GGMLType::Q8_0,
+            n_embd,
+            dt_rank,
+        ));
+        let output = Weight::from_quantized(QuantizedTensor::from_bytes(
+            &output_bytes,
+            crate::GGMLType::Q8_0,
+            value_dim,
+            n_embd,
+        ));
+        let conv: Vec<f32> = (0..conv_dim * d_conv)
+            .map(|i| 0.1 + (i % 7) as f32 * 0.03)
+            .collect();
+        let dt: Vec<f32> = (0..dt_rank).map(|i| -0.2 + i as f32 * 0.05).collect();
+        let a: Vec<f32> = (0..dt_rank).map(|i| 0.5 + i as f32 * 0.1).collect();
+        let norm: Vec<f32> = (0..head_v_dim).map(|i| 0.75 + i as f32 * 0.02).collect();
+
+        let shape = GdnShape {
+            n_embd,
+            conv_dim,
+            key_dim,
+            value_dim,
+            d_conv,
+            n_group,
+            dt_rank,
+            head_v_dim,
+            eps,
+            layer_count: 1,
+        };
+        let layers = vec![GdnLayerInput {
+            qkv: &qkv,
+            gate: &gate,
+            beta: &beta,
+            alpha: &alpha,
+            output: &output,
+            conv: &conv,
+            dt: &dt,
+            a: &a,
+            norm: &norm,
+        }];
+        let runtime = GdnRuntime::new(context, rows, shape, &layers).unwrap();
+        let input: Vec<f32> = (0..rows * n_embd)
+            .map(|i| (0.21 * i as f32).sin())
+            .collect();
+        runtime.write_input(&input).unwrap();
+        let commands = TokenCommands::begin(context).unwrap();
+        runtime.record(&commands, 0, rows).unwrap();
+        commands.submit_and_wait().unwrap();
+        let mut got = vec![0.0f32; rows * n_embd];
+        runtime.read(rows, &mut got).unwrap();
+
+        // The host, on the same weights.
+        let pool = ComputePool::new(2);
+        let mut prepared = PreparedRows::new(rows, n_embd);
+        prepared.prepare(&input, rows, n_embd, true, false).unwrap();
+        let mut host_qkv = vec![0.0f32; rows * conv_dim];
+        let mut host_z = vec![0.0f32; rows * value_dim];
+        let mut host_beta = vec![0.0f32; rows * dt_rank];
+        let mut host_alpha = vec![0.0f32; rows * dt_rank];
+        prepared
+            .matmul_group(
+                &input,
+                [
+                    (&qkv, &mut host_qkv[..]),
+                    (&gate, &mut host_z[..]),
+                    (&beta, &mut host_beta[..]),
+                    (&alpha, &mut host_alpha[..]),
+                ],
+                &pool,
+            )
+            .unwrap();
+
+        // The convolution, with the host's silu.
+        let mut conv_state = vec![0.0f32; d_conv * conv_dim];
+        for token in 0..rows {
+            let offset = token * conv_dim;
+            for channel in 0..conv_dim {
+                for k in 0..d_conv - 1 {
+                    conv_state[k * conv_dim + channel] = conv_state[(k + 1) * conv_dim + channel];
+                }
+                conv_state[(d_conv - 1) * conv_dim + channel] = host_qkv[offset + channel];
+            }
+            for channel in 0..conv_dim {
+                let mut value = 0.0f32;
+                for k in 0..d_conv {
+                    value += conv[channel * d_conv + k] * conv_state[k * conv_dim + channel];
+                }
+                host_qkv[offset + channel] = value;
+            }
+            crate::ops::silu_approx_inplace(&mut host_qkv[offset..offset + conv_dim]);
+        }
+
+        // The queries, the keys and the values, and the legacy L2 norm.
+        let mut host_q = vec![0.0f32; rows * key_dim];
+        let mut host_k = vec![0.0f32; rows * key_dim];
+        let mut host_v = vec![0.0f32; rows * value_dim];
+        for token in 0..rows {
+            let offset = token * conv_dim;
+            for head in 0..n_group {
+                for d in 0..head_v_dim {
+                    host_q[token * key_dim + head * head_v_dim + d] =
+                        host_qkv[offset + head * head_v_dim + d];
+                    host_k[token * key_dim + head * head_v_dim + d] =
+                        host_qkv[offset + key_dim + head * head_v_dim + d];
+                }
+            }
+            for head in 0..dt_rank {
+                for d in 0..head_v_dim {
+                    host_v[token * value_dim + head * head_v_dim + d] =
+                        host_qkv[offset + 2 * key_dim + head * head_v_dim + d];
+                }
+            }
+        }
+        for token in 0..rows {
+            for head in 0..n_group {
+                crate::models::qwen35::trunk::util::l2_norm_legacy(
+                    &mut host_q[token * key_dim + head * head_v_dim..][..head_v_dim],
+                    eps,
+                );
+                crate::models::qwen35::trunk::util::l2_norm_legacy(
+                    &mut host_k[token * key_dim + head * head_v_dim..][..head_v_dim],
+                    eps,
+                );
+            }
+        }
+
+        // The beta and the alpha.
+        for token in 0..rows {
+            crate::ops::sigmoid_inplace(&mut host_beta[token * dt_rank..(token + 1) * dt_rank]);
+            for head in 0..dt_rank {
+                let biased = host_alpha[token * dt_rank + head] + dt[head % dt.len()];
+                host_alpha[token * dt_rank + head] =
+                    crate::models::qwen35::trunk::util::softplus_f32(biased) * a[head % a.len()];
+            }
+        }
+
+        // The delta rule.
+        let mut host_state = vec![0.0f32; dt_rank * head_v_dim * head_v_dim];
+        let mut host_attn = vec![0.0f32; rows * value_dim];
+        let q_scale = 1.0f32 / (head_v_dim as f32).sqrt();
+        for token in 0..rows {
+            for head in 0..dt_rank {
+                let decay = host_alpha[token * dt_rank + head].exp();
+                let state_at = head * head_v_dim * head_v_dim;
+                crate::ops::ssm_state_decay(
+                    &mut host_state[state_at..state_at + head_v_dim * head_v_dim],
+                    decay,
+                );
+                let key_head = head % n_group;
+                let k_slice = &host_k[token * key_dim + key_head * head_v_dim..][..head_v_dim];
+                let mut sk = [0.0f32; 128];
+                crate::ops::ssm_matvec(
+                    &host_state[state_at..][..head_v_dim * head_v_dim],
+                    k_slice,
+                    head_v_dim,
+                    head_v_dim,
+                    &mut sk[..head_v_dim],
+                );
+                let v_slice = &host_v[token * value_dim + head * head_v_dim..][..head_v_dim];
+                let mut delta = [0.0f32; 128];
+                for d in 0..head_v_dim {
+                    delta[d] = (v_slice[d] - sk[d]) * host_beta[token * dt_rank + head];
+                }
+                crate::ops::ssm_outer_product_update(
+                    &mut host_state[state_at..][..head_v_dim * head_v_dim],
+                    k_slice,
+                    &delta[..head_v_dim],
+                    head_v_dim,
+                );
+                let q_slice = &host_q[token * key_dim + key_head * head_v_dim..][..head_v_dim];
+                let out_at = token * value_dim + head * head_v_dim;
+                crate::ops::ssm_matvec_scaled(
+                    &host_state[state_at..][..head_v_dim * head_v_dim],
+                    q_slice,
+                    head_v_dim,
+                    head_v_dim,
+                    &mut host_attn[out_at..out_at + head_v_dim],
+                    q_scale,
+                );
+            }
+        }
+
+        // The output normalization and Qwen4's sigmoid gate.
+        for token in 0..rows {
+            for head in 0..dt_rank {
+                let at = token * value_dim + head * head_v_dim;
+                crate::ops::rms_norm_inplace(&mut host_attn[at..at + head_v_dim], &norm, eps);
+            }
+            let gate_at = token * value_dim;
+            crate::ops::sigmoid_inplace(&mut host_z[gate_at..gate_at + value_dim]);
+            for (out, gate) in host_attn[gate_at..gate_at + value_dim]
+                .iter_mut()
+                .zip(host_z[gate_at..gate_at + value_dim].iter())
+            {
+                *out *= gate;
+            }
+        }
+
+        // The output projection.
+        let mut host_out = vec![0.0f32; rows * n_embd];
+        let mut prepared_out = PreparedRows::new(rows, value_dim);
+        prepared_out
+            .prepare(&host_attn, rows, value_dim, true, false)
+            .unwrap();
+        prepared_out
+            .matmul(&output, &host_attn, &mut host_out, &pool)
+            .unwrap();
+
+        let worst = got
+            .iter()
+            .zip(host_out.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!(
+            "recurrent layer (rows={rows}): worst_max_abs={worst:.6e} (device {} vs host {})",
+            got[0], host_out[0]
+        );
+        assert!(
+            worst < 1e-3,
+            "the recurrent layer disagrees with the host: {worst}"
+        );
+    }
+}
