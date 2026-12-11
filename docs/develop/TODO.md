@@ -46,7 +46,10 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       27.2 GB/s）、每层两次提交仍有 ~16 ms/token 的固定开销、设备的读取还在「空转」
       区间。**没有共享 arena**——三个 runtime 各有一块 arena，交接用设备内的 buffer
       copy（`TokenCommands::copy_region`），这是更小的等价做法，不是方案里说的共享
-      arena。数字与复现见[设备链](../../tools/oracle/qwen4/vulkan-chain.md)。
+      arena。**共享 arena 现在是两个方向共同的前提**：一次提交覆盖多层要它（中间结果
+      留在同一块 arena 里），解锁 MTP 也要它（递归状态、投影捕获与回放缓冲要在同一块
+      arena 里才能回退，见 GDN 那一条）。数字与复现见
+      [设备链](../../tools/oracle/qwen4/vulkan-chain.md)。
 
 - [ ] **把 Qwen4 的稀疏注意力搬上设备：这是「一次提交覆盖多层」的前提** —
       设备链已经是每层两次提交，而这两次是 host 的稀疏注意力切出来的：Q/K/V 要回
@@ -63,7 +66,7 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       （`tools/oracle/qwen4/compare_moe_routing.py`）。
       **关联**：[整层上设备](../../tools/oracle/qwen4/vulkan-whole-layer.md)的第 3、4 步、
       [设备链](../../tools/oracle/qwen4/vulkan-chain.md)。
-- [ ] **Qwen4 的 recurrent（GDN）层已在设备上，但还没有接进 forward** —
+- [ ] **Qwen4 的 recurrent（GDN）层已在设备上；已接进设备链，但设备链与 MTP 互斥** —
       2026-12-11：设备跑投影、卷积、delta rule 与输出投影，状态留在设备（状态
       85 MB/token，来回搬比层本身还贵），合成夹具里与 host **逐位相同**
       （worst_max_abs = 0.0）。Qwen4 的 GDN 与 Qwen3.5 的差两处，已在 kernel 上处理：
@@ -78,12 +81,29 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       接进了 forward——递归层的输出不回 host，直接交给 HC 的折回，状态留在设备的 arena
       里（arena 分配时不清零，链在初始化时显式清零）。host 的注意力段因此从 24.9 ms
       降到 3.5 ms。与 host 的数值差异没有变大（逐层 mixed 行漂移与既有设备路径同源）。
-      **仍然缺**：设备上的递归状态**不能回退**，所以设备链与 MTP 互斥
-      （`session/qwen4_mtp.rs` 里禁用）。Qwen3.5 侧已有现成答案
-      （`commit_shadow_recurrent_state`、`restore_recurrent_state`、recurrent capture），
-      照搬即可。**验收**：MTP 在设备链下能跑，且 draft 拒绝后递归状态与 host 一致
-      （逐层对拍 `qwen4.gdn_state`）；**关联**：
-      [设备链](../../tools/oracle/qwen4/vulkan-chain.md)。
+      **与 MTP 互斥的两条硬约束**（`session/qwen4_mtp.rs` 里禁用设备链）：
+      (1) **残差在设备上，MTP 的草稿要从 host 残差取上一行的 hidden**——该文件读
+      `scratch.qwen4.hc_res`，而链式路径下 4 条残差常驻设备 arena，host 那份是陈旧的；
+      (2) **递归状态在设备上，投机验证失败要能退回去**——设备的 `conv_state` / `ssm_state`
+      随 `record` 就地推进，没有影子也没有回退路径；host 侧有 `scratch.conv_states` /
+      `ssm_states` 且每 chunk clone 一份快照。
+      另有一条**设计约束**（不阻塞解锁，但决定实现形态）：专家选择也在设备上，host 永远
+      不知道某 token 选了哪些专家 → 回退时的重放必须留在设备上做（同一份输入重算，
+      选中的专家自然一致）；一旦重放跑到 host 上，ulp 级差异可能换掉边界上的专家。
+      **解锁顺序**（Qwen3.5 侧零件现成）：(1) **先共享 arena**——状态、投影捕获、回放
+      缓冲要放在同一块 arena 里才能回退，现在三个 runtime 各有各的 arena，只能前向；
+      (2) **递归状态的影子与回退**——抄 `commit_shadow_recurrent_state`
+      （`src/vulkan/qwen35.rs:191`，把设备状态增量原子地写进 host shadow）、
+      `restore_recurrent_state`（同文件 3048，把 host 保存的状态上传回设备）、
+      `TokenCommitState`（`src/compute/state.rs:3`，提交/回退记账）；影子粒度要与 host
+      对齐（host 是每 chunk 一份）；(3) **残差同步**——链式已有 `read_res` / `write_res`
+      （PLE 层就在用），草稿前把设备残差读回 host、MTP 块跑完写回；(4) **recurrent
+      capture**（可选优化）——回退时只重放 conv+scan、不重读权重，抄 qwen35.rs 的
+      `capture_qkv/z/beta/alpha`（每个递归层一个 slot）；没有它也正确，只是慢。
+      **前提**：MTP 的验证本质是在设备上重放若干层，所以链式必须支持「从某个状态重放」。
+      **验收**：MTP 在设备链下能跑，且 draft 拒绝后递归状态与 host 一致（逐层对拍
+      `qwen4.gdn_state`）；接受率与 host 路径的差异走统计口径（设备路径的 target 与 host
+      差 ulp 级）。**关联**：[设备链](../../tools/oracle/qwen4/vulkan-chain.md)。
 - [ ] **Qwen4 的设备路径的验收只能走统计口径** —
       设备 MoE 输出与 host 的最大绝对差 2.6e-06（int8 dot 的归约顺序），760 步里
       311 步 top-8 完全相同；文本与 host 前十余 token 相同、之后分叉（残差经 PLE 的

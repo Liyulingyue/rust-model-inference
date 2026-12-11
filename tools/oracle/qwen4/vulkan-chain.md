@@ -118,9 +118,20 @@ host 只剩 10 层稠密注意力的稀疏部分），但**端到端仍比 CPU �
    **这是下一步，也是唯一能兑现「一次提交覆盖多层」的那一步。**
 2. **共享 arena**。现在三个 runtime 各有一块 arena，交接用设备内的 buffer copy。
    共享 arena（像 Qwen3.5 的 `Qwen35ArenaLayout`）更干净，但要改四个 op 的区域分配。
-3. **递归状态的回退**。MTP 的 draft 会把递归层再跑一遍，设备上的卷积/扫描状态还不能退回去，
-   所以本路径与 MTP 互斥。Qwen3.5 侧已有现成答案（`commit_shadow_recurrent_state`、
-   `restore_recurrent_state`、recurrent capture）。
+3. **递归状态的回退**，也就是与 MTP 的互斥。两条硬约束：
+   (1) 残差在设备上，而 MTP 的草稿要从 host 残差取上一行的 hidden
+   （`session/qwen4_mtp.rs` 读 `scratch.qwen4.hc_res`，链式路径下 host 那份是陈旧的）；
+   (2) 设备的 `conv_state` / `ssm_state` 随 `record` 就地推进，没有影子也没有回退路径，
+   而投机验证失败要能退回去。host 侧有 `scratch.conv_states` / `ssm_states` 且每 chunk
+   clone 一份快照。
+   另有一条设计约束（不阻塞解锁，但决定实现形态）：专家选择也在设备上，回退时的重放
+   必须留在设备上做。
+   Qwen3.5 侧零件现成：`commit_shadow_recurrent_state`（`src/vulkan/qwen35.rs:191`）、
+   `restore_recurrent_state`（同文件 3048）、`TokenCommitState`（`src/compute/state.rs:3`）、
+   recurrent capture（qwen35.rs 的 `capture_qkv/z/beta/alpha`）。
+   **前提**：MTP 的验证本质是在设备上重放若干层，所以链式必须支持「从某个状态重放」，
+   而这要求状态、投影捕获与回放缓冲在同一块 arena 里 —— 也就是共享 arena。
+   解锁顺序与验收见 [TODO-069](../../docs/develop/TODO.md)。
 4. **稀疏注意力的块选择**仍在 host，块数每个 token 不同，host 与设备要按同样的规则算。
 
 ## 复现入口
