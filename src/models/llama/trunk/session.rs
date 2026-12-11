@@ -34,6 +34,33 @@ use crate::ops::{
 };
 use std::sync::Arc;
 
+/// What a forward pass has to produce for its final row.
+///
+/// The trunk used to carry a single `project_logits: bool`, which
+/// conflated two independent questions: "does the caller want the LM-head
+/// distribution?" and "does the caller want the post-`output_norm`
+/// hidden state?". The BGE embedding contract needs the second one and
+/// throws the first away — projecting a 4K-wide hidden state through a
+/// 32K-wide LM head only to drop the result costs a full vocabulary pass
+/// for nothing, and it forced `decoder_embedding` to reach into
+/// `session.scratch` and recompute the output norm by hand.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum ForwardTail {
+    /// Project the final row through `output_norm` + the LM head.
+    Logits,
+    /// Apply `output_norm` and keep the hidden state; skip the LM head.
+    Hidden,
+    /// The final row's hidden state is not needed: skip `output_norm`.
+    None,
+}
+
+impl ForwardTail {
+    /// `true` when the LM head has to run.
+    pub(super) fn projects_logits(self) -> bool {
+        matches!(self, ForwardTail::Logits)
+    }
+}
+
 pub struct LlamaSession<'a> {
     pub arch: String,
     pub(crate) compute_policy: crate::compute::ComputePolicy,
@@ -78,6 +105,13 @@ pub struct LlamaSession<'a> {
     /// `vec![true; n_layer]` matches plain Gemma-2 2B / 9B / 27B
     /// when the metadata key is absent.
     pub sliding_window_pattern: Vec<bool>,
+    /// Post-`output_norm` hidden state of the most recent forward pass
+    /// that was asked for one ([`ForwardTail::Hidden`]).
+    ///
+    /// Owned by the session so callers never have to reach into
+    /// `scratch` (and recompute the output norm) to read the final
+    /// hidden state. See [`Self::last_hidden`].
+    pub(super) hidden_state: Vec<f32>,
 }
 
 impl LlamaSession<'_> {
@@ -386,6 +420,7 @@ impl<'a> LlamaSession<'a> {
             final_logit_softcap,
             sliding_window,
             sliding_window_pattern,
+            hidden_state: vec![0.0f32; n_embd],
         };
         if compute_policy == crate::compute::ComputePolicy::Auto {
             eprintln!("compute requested=Auto scope=llama_decoder backend=Cpu reason=no_validated_performance_bucket");
@@ -420,7 +455,7 @@ impl<'a> LlamaSession<'a> {
     pub fn forward_logits_per_token(&mut self, prompt_tokens: &[u32]) -> Result<Vec<f32>, String> {
         let mut last_logits = None;
         for &token_id in prompt_tokens {
-            self.compute_chunk(&[token_id], true)?;
+            self.compute_chunk(&[token_id], ForwardTail::Logits)?;
             if std::env::var_os("RUST_LLAMA_DUMP").is_some() {
                 let top: Vec<(usize, f32)> = {
                     let mut indexed: Vec<(usize, f32)> = self
@@ -447,6 +482,56 @@ impl<'a> LlamaSession<'a> {
         prompt_tokens: &[u32],
         batch_size: usize,
     ) -> Result<Vec<f32>, String> {
+        self.forward_chunks(prompt_tokens, batch_size, ForwardTail::Logits)?;
+        Ok(if prompt_tokens.is_empty() {
+            Vec::new()
+        } else {
+            self.scratch.logits.clone()
+        })
+    }
+
+    /// Prefill `prompt_tokens` and return the final hidden state after the
+    /// model's output RMSNorm — without projecting the LM head.
+    ///
+    /// This is the embedding contract: BGE's decoder variants need the
+    /// normalized last hidden state, not a vocabulary distribution. The LM
+    /// head is an `n_embd × vocab` matmul, so projecting it and dropping
+    /// the result costs a full vocabulary pass for nothing.
+    ///
+    /// The returned vector is a copy of the session's [`Self::last_hidden`],
+    /// so callers outside the trunk never have to touch `scratch`.
+    pub fn forward_hidden_state(
+        &mut self,
+        prompt_tokens: &[u32],
+        batch_size: usize,
+    ) -> Result<Vec<f32>, String> {
+        if prompt_tokens.is_empty() {
+            return Err("Llama hidden-state prefill needs at least one token".into());
+        }
+        self.forward_chunks(prompt_tokens, batch_size, ForwardTail::Hidden)?;
+        Ok(self.hidden_state.clone())
+    }
+
+    /// The post-`output_norm` hidden state of the most recent forward pass.
+    ///
+    /// Only forward passes that were asked for a hidden state (rather than
+    /// logits) update it — see [`Self::forward_hidden_state`] and
+    /// [`Self::forward_embedding`]. Before the first such pass the slice
+    /// holds zeros.
+    pub fn last_hidden(&self) -> &[f32] {
+        &self.hidden_state
+    }
+
+    /// Chunked prefill that produces `tail` for the final chunk.
+    ///
+    /// Every chunk but the last one only has to advance the KV cache, so
+    /// it runs with [`ForwardTail::None`]: no output norm, no LM head.
+    fn forward_chunks(
+        &mut self,
+        prompt_tokens: &[u32],
+        batch_size: usize,
+        tail: ForwardTail,
+    ) -> Result<(), String> {
         let batch =
             checked_prefill_batch_size(Some(batch_size))?.min(self.prepared_rows.max_rows());
         let end = self
@@ -461,14 +546,14 @@ impl<'a> LlamaSession<'a> {
             return Err("Llama prompt exceeds capacity or vocabulary".into());
         }
         for range in prefill_chunks(prompt_tokens.len(), batch) {
-            let project_logits = range.end == prompt_tokens.len();
-            self.compute_chunk(&prompt_tokens[range], project_logits)?;
+            let chunk_tail = if range.end == prompt_tokens.len() {
+                tail
+            } else {
+                ForwardTail::None
+            };
+            self.compute_chunk(&prompt_tokens[range], chunk_tail)?;
         }
-        Ok(if prompt_tokens.is_empty() {
-            Vec::new()
-        } else {
-            self.scratch.logits.clone()
-        })
+        Ok(())
     }
 
     /// Clear KV cache and reset sequence length so the session is ready
@@ -491,7 +576,7 @@ impl<'a> LlamaSession<'a> {
         input: &[u32],
         rows: usize,
         base_position: usize,
-        project_logits: bool,
+        tail: ForwardTail,
     ) -> Result<(), String> {
         let cfg = &self.config;
         let scratch = &mut self.scratch;
@@ -919,7 +1004,7 @@ impl<'a> LlamaSession<'a> {
             }
         }
 
-        if !project_logits {
+        if tail == ForwardTail::None {
             self.seq_len = base_position + rows;
             return Ok(());
         }
@@ -949,6 +1034,13 @@ impl<'a> LlamaSession<'a> {
             norm_groups,
             eps,
         );
+        if tail == ForwardTail::Hidden {
+            // The embedding contract wants the final hidden state and
+            // nothing else: publish it and skip the LM head.
+            self.hidden_state.copy_from_slice(&normed_last[..n_embd]);
+            self.seq_len = base_position + rows;
+            return Ok(());
+        }
         let needs_q8_out = matches!(
             output_type,
             crate::core::tensor::GGMLType::Q4_0
@@ -1006,16 +1098,18 @@ impl<'a> LlamaSession<'a> {
     pub(super) fn forward_one_token(
         &mut self,
         token_id: u32,
-        project_logits: bool,
+        tail: ForwardTail,
     ) -> Result<(), String> {
-        self.forward_input(token_id, None, None, project_logits)
+        self.forward_input(token_id, None, None, tail)
     }
 
     pub(crate) fn forward_embedding(&mut self, embedding: &[f32]) -> Result<(), String> {
         if embedding.len() != self.config.n_embd || embedding.iter().any(|v| !v.is_finite()) {
             return Err("invalid decoder input embedding".into());
         }
-        self.forward_input(0, Some(embedding), None, false)
+        // Embedding callers want the post-`output_norm` hidden state; the
+        // LM head is skipped and the result lands in `last_hidden()`.
+        self.forward_input(0, Some(embedding), None, ForwardTail::Hidden)
     }
 
     pub(crate) fn forward_embedding_mrope(
@@ -1032,7 +1126,12 @@ impl<'a> LlamaSession<'a> {
         {
             return Err("invalid Qwen2-VL embedding/M-RoPE input".into());
         }
-        self.forward_input(0, Some(embedding), Some((positions, sections)), false)
+        self.forward_input(
+            0,
+            Some(embedding),
+            Some((positions, sections)),
+            ForwardTail::Hidden,
+        )
     }
 
     fn forward_input(
@@ -1040,7 +1139,7 @@ impl<'a> LlamaSession<'a> {
         token_id: u32,
         embedding: Option<&[f32]>,
         mrope: Option<([usize; 4], [i32; 4])>,
-        project_logits: bool,
+        tail: ForwardTail,
     ) -> Result<(), String> {
         if self.seq_len >= self.config.max_ctx {
             return Err("decoder input exceeds context length".into());
@@ -1652,8 +1751,9 @@ impl<'a> LlamaSession<'a> {
             }
         }
 
-        // Embedding callers consume the final norm even when logits are omitted.
-        if !project_logits && embedding.is_none() {
+        // The output norm is only worth computing when the caller asked
+        // for the final hidden state (logits or hidden state).
+        if tail == ForwardTail::None {
             self.seq_len = pos + 1;
             return Ok(());
         }
@@ -1665,7 +1765,12 @@ impl<'a> LlamaSession<'a> {
         let scale_buf = &mut scratch.scale_buf;
         let q8k_buf = &mut scratch.q8k_buf;
         rms_norm_grouped(x, &weights.output_norm, normed, norm_groups, eps);
-        if project_logits {
+        if tail == ForwardTail::Hidden {
+            // Embedding callers consume the final norm and nothing else:
+            // publish it as the session's hidden state and skip the LM head.
+            self.hidden_state.copy_from_slice(&normed[..n_embd]);
+        }
+        if tail.projects_logits() {
             quantize_q8_0_into(
                 normed,
                 n_embd,
@@ -1780,7 +1885,14 @@ impl<'a> ChunkedPrefill for LlamaSession<'a> {
         let tokens = input
             .get(base_position..base_position + rows)
             .ok_or("Llama chunk input range")?;
-        self.compute_chunk(tokens, project_logits)?;
+        self.compute_chunk(
+            tokens,
+            if project_logits {
+                ForwardTail::Logits
+            } else {
+                ForwardTail::None
+            },
+        )?;
         Ok(project_logits.then(|| self.scratch.logits.clone()))
     }
 

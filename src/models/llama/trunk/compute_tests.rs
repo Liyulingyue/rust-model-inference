@@ -1,4 +1,4 @@
-use super::session::LlamaSession;
+use super::session::{ForwardTail, LlamaSession};
 use crate::app::cli::KvFormat;
 use crate::compute::ComputePolicy;
 use crate::core::prefill::ChunkedPrefill;
@@ -195,6 +195,80 @@ fn llama_dense_prefill_preserves_gate_and_up_roles() {
 }
 
 #[test]
+fn llama_hidden_state_is_the_output_norm_and_skips_the_lm_head() {
+    let source = fixture();
+    let mut session =
+        LlamaSession::from_source_with_max_rows(&source, 1, KvFormat::F16, 96, 1).unwrap();
+    let hidden = session.forward_hidden_state(&[1, 2, 3], 1).unwrap();
+    assert_eq!(hidden.len(), session.config.n_embd);
+    // The embedding contract: the hidden state is the last token's
+    // residual stream after the model's output RMSNorm — exactly what
+    // `decoder_embedding` used to recompute by hand.
+    let mut expected = vec![0.0f32; session.config.n_embd];
+    crate::ops::rms_norm_grouped(
+        &session.scratch.x[..session.config.n_embd],
+        &session.weights.output_norm,
+        &mut expected,
+        session.norm_groups,
+        session.config.eps,
+    );
+    assert!(
+        hidden
+            .iter()
+            .zip(&expected)
+            .all(|(a, b)| a.to_bits() == b.to_bits()),
+        "hidden state does not match the output norm"
+    );
+    // The LM head was skipped: no logits were produced.
+    assert!(
+        session.scratch.logits.iter().all(|value| *value == 0.0),
+        "hidden-state prefill projected the LM head"
+    );
+    // `last_hidden` publishes the same values to out-of-trunk callers.
+    assert!(
+        session
+            .last_hidden()
+            .iter()
+            .zip(&hidden)
+            .all(|(a, b)| a.to_bits() == b.to_bits()),
+        "last_hidden disagrees with forward_hidden_state"
+    );
+}
+
+#[test]
+fn llama_hidden_state_is_the_output_norm_on_the_non_dense_path() {
+    // `logit_scale != 0` disqualifies the shared dense recipe, so the
+    // single-token path (`forward_input`) runs instead of `dense::forward_cpu`.
+    // The hidden-state contract has to hold on both.
+    let mut source = fixture();
+    source
+        .metadata
+        .insert("llama.logit_scale".into(), MetaValue::Float32(1.0));
+    let mut session =
+        LlamaSession::from_source_with_max_rows(&source, 1, KvFormat::F16, 96, 1).unwrap();
+    assert!(
+        super::dense::eligible(&session).is_err(),
+        "the fixture must stay off the dense path"
+    );
+    let hidden = session.forward_hidden_state(&[1, 2, 3], 1).unwrap();
+    let mut expected = vec![0.0f32; session.config.n_embd];
+    crate::ops::rms_norm_grouped(
+        &session.scratch.x[..session.config.n_embd],
+        &session.weights.output_norm,
+        &mut expected,
+        session.norm_groups,
+        session.config.eps,
+    );
+    assert!(
+        hidden
+            .iter()
+            .zip(&expected)
+            .all(|(a, b)| a.to_bits() == b.to_bits()),
+        "hidden state does not match the output norm"
+    );
+}
+
+#[test]
 fn llama_dense_recipe_preserves_original_cpu_bits() {
     let source = fixture();
     for rows in [1, 3] {
@@ -204,10 +278,10 @@ fn llama_dense_recipe_preserves_original_cpu_bits() {
             LlamaSession::from_source_with_max_rows(&source, 1, KvFormat::F16, 96, rows).unwrap();
         let tokens = &[1, 2, 3][..rows];
         if rows == 1 {
-            legacy.forward_one_token(1, true).unwrap();
+            legacy.forward_one_token(1, ForwardTail::Logits).unwrap();
         } else {
             legacy
-                .forward_chunk_batched_real(tokens, rows, 0, true)
+                .forward_chunk_batched_real(tokens, rows, 0, ForwardTail::Logits)
                 .unwrap();
         }
         assert!(

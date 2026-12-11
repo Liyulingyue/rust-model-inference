@@ -22,14 +22,15 @@ pub struct SparkLayerWeights<'a> {
     pub ffn_down: Weight<'a>,
 }
 
-/// Map an F32-or-BF16 norm tensor.
+/// Map a norm tensor to F32. Every format the shared loader expands is
+/// accepted, and the tensor has to be a 1-D row of `expected_len`
+/// elements.
 pub fn get_f32_tensor<S: TensorSource + ?Sized>(
     source: &S,
     name: &str,
     expected_len: usize,
 ) -> Vec<f32> {
-    crate::core::tensor::load_f32_tensor(source, name, &[expected_len as u64])
-        .unwrap_or_else(|e| panic!("{e}"))
+    crate::core::tensor::load_f32_tensor_or_panic(source, name, expected_len)
 }
 
 pub fn load_layers(
