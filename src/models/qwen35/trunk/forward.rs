@@ -701,25 +701,66 @@ impl<'a> super::weights::HybridTrunk<'a> {
         );
 
         let t0 = std::time::Instant::now();
-        let need_q8 = [wq, wk, wv]
-            .iter()
-            .any(|weight| weight.needs_q8_0_activation());
-        scratch
-            .prepared
-            .prepare(input, n_tokens, n_embd, need_q8, q8k_required)
-            .expect("validated Qwen3.5 dense projection shape");
-        scratch
-            .prepared
-            .matmul_group(
-                input,
-                [
-                    (wq, &mut scratch.q_buf[..n_tokens * q_dim]),
-                    (wk, &mut scratch.k_buf[..n_tokens * k_dim]),
-                    (wv, &mut scratch.v_buf[..n_tokens * v_dim]),
-                ],
-                pool,
-            )
-            .expect("validated Qwen3.5 dense projection shape");
+        // The projections can run on the device. They are the bulk of the
+        // layer's traffic -- 730 MB per token for the whole model -- and
+        // the host dequantises the Q8_0 blocks before every multiply, so
+        // they are also the bulk of the host's attention time. The device
+        // does the same dot product with an int8 pipeline.
+        //
+        // Only the projections move: the normalisation, the rotary
+        // embedding, the key-value cache and the reduction over the cache
+        // stay here, so the numbers the host works with are the ones the
+        // host would have produced, up to the accumulation order of the
+        // dot product.
+        #[cfg(feature = "vulkan")]
+        let projected_on_device = {
+            let attention = scratch
+                .qwen4
+                .as_mut()
+                .and_then(|qwen4| qwen4.vulkan_attn.as_mut());
+            match attention {
+                Some(attention) => match attention.project(
+                    il,
+                    n_tokens,
+                    input,
+                    &mut scratch.q_buf[..n_tokens * q_dim],
+                    &mut scratch.k_buf[..n_tokens * k_dim],
+                    &mut scratch.v_buf[..n_tokens * v_dim],
+                ) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        // The host can always do the projection, so a
+                        // device failure is a fallback, not an error.
+                        attention.disable(&error);
+                        false
+                    }
+                },
+                None => false,
+            }
+        };
+        #[cfg(not(feature = "vulkan"))]
+        let projected_on_device = false;
+        if !projected_on_device {
+            let need_q8 = [wq, wk, wv]
+                .iter()
+                .any(|weight| weight.needs_q8_0_activation());
+            scratch
+                .prepared
+                .prepare(input, n_tokens, n_embd, need_q8, q8k_required)
+                .expect("validated Qwen3.5 dense projection shape");
+            scratch
+                .prepared
+                .matmul_group(
+                    input,
+                    [
+                        (wq, &mut scratch.q_buf[..n_tokens * q_dim]),
+                        (wk, &mut scratch.k_buf[..n_tokens * k_dim]),
+                        (wv, &mut scratch.v_buf[..n_tokens * v_dim]),
+                    ],
+                    pool,
+                )
+                .expect("validated Qwen3.5 dense projection shape");
+        }
         t_qkv += t0.elapsed().as_secs_f64();
 
         // The gate cannot be read off the oracle's attention path: llama.cpp

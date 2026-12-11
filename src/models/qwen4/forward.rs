@@ -381,6 +381,15 @@ fn device_moe_init(scratch: &mut Qwen35Scratchpad, trunk: &HybridTrunk<'_>) -> R
     moe.init(trunk, DEVICE_MAX_ROWS)
 }
 
+/// Build the device attention runtime, when the opt-in asks for it.
+#[cfg(feature = "vulkan")]
+fn device_attn_init(scratch: &mut Qwen35Scratchpad, trunk: &HybridTrunk<'_>) -> Result<(), String> {
+    let Some(attention) = scratch.qwen4.as_mut().and_then(|q| q.vulkan_attn.as_mut()) else {
+        return Ok(());
+    };
+    attention.init(trunk, DEVICE_MAX_ROWS)
+}
+
 impl<'a> HybridTrunk<'a> {
     /// Qwen4's forward: four residual streams, hyper-connection mixers,
     /// PLE injection and the shared attention / MoE kernels.
@@ -438,6 +447,9 @@ impl<'a> HybridTrunk<'a> {
         // The expert tables are uploaded once, on the first forward.
         #[cfg(feature = "vulkan")]
         device_moe_init(scratch, self)?;
+        // So are the attention projections.
+        #[cfg(feature = "vulkan")]
+        device_attn_init(scratch, self)?;
         #[cfg(not(feature = "vulkan"))]
         let device_layers = false;
         if !device_layers {

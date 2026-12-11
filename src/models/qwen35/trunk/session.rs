@@ -358,6 +358,8 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
                 qwen4.vulkan_layers =
                     crate::vulkan::qwen4::VulkanLayers::for_session(compute_policy);
                 qwen4.vulkan_moe = crate::vulkan::qwen4::VulkanMoe::for_session(compute_policy);
+                qwen4.vulkan_attn =
+                    crate::vulkan::qwen4::VulkanAttention::for_session(compute_policy);
             }
             scratch
         };

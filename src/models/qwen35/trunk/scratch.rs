@@ -70,6 +70,9 @@ pub struct Qwen4Scratch {
     /// The routed expert adapter, when the opt-in asks for it.
     #[cfg(feature = "vulkan")]
     pub(crate) vulkan_moe: Option<crate::vulkan::qwen4::VulkanMoe>,
+    /// The attention projection adapter, when the opt-in asks for it.
+    #[cfg(feature = "vulkan")]
+    pub(crate) vulkan_attn: Option<crate::vulkan::qwen4::VulkanAttention>,
 }
 
 pub struct Qwen35Scratchpad {
@@ -206,6 +209,7 @@ impl Qwen35Scratchpad {
                 #[cfg(feature = "vulkan")]
                 vulkan_layers: None,
                 vulkan_moe: None,
+                vulkan_attn: None,
             }
         });
 

@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod bandwidth;
 mod cached_attention;
+pub(crate) mod qwen4_attn;
 pub(crate) mod qwen4_hc;
 pub(crate) mod qwen4_moe;
 mod trellis;

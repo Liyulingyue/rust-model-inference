@@ -8,6 +8,7 @@ use crate::models::qwen35::trunk::trace;
 use crate::models::qwen35::trunk::HybridTrunk;
 use crate::ops::kernel::Weight;
 use crate::vulkan::ops::{
+    qwen4_attn::{AttentionLayerInput, AttentionRuntime},
     qwen4_hc::{HcLayerRuntime, HcRuntime, MixerInput},
     qwen4_moe::{MoeLayerInput, MoeRuntime},
     BatchedLinearRuntime, GpuMatmulSpec, GpuWeightFormat,
@@ -184,6 +185,124 @@ impl VulkanLayers {
         self.runtime()?
             .write_res(rows, residual)
             .map_err(|e| e.to_string())
+    }
+}
+
+/// The device adapter for the attention projections.
+///
+/// The queries, the keys and the values are the bulk of a layer's
+/// traffic: 730 MB per token for the whole model, and 24 ms of the host's
+/// decode, because the host dequantises the Q8_0 blocks before every
+/// multiply. The device does the same dot product with an int8 pipeline.
+///
+/// Only the projections move. The normalisation, the rotary embedding, the
+/// key-value cache and the reduction over the cache stay on the host, so
+/// the numbers the host works with are the ones the host would have
+/// produced -- up to the accumulation order of the dot product.
+pub(crate) struct VulkanAttention {
+    context: &'static VulkanContext,
+    runtime: Option<Box<AttentionRuntime>>,
+    /// Set once the device path gave up; the host then owns the
+    /// projections.
+    disabled: bool,
+}
+
+impl VulkanAttention {
+    /// Build the adapter when the opt-in asks for it.
+    pub(crate) fn for_session(policy: ComputePolicy) -> Option<Self> {
+        if policy != ComputePolicy::Auto {
+            return None;
+        }
+        if std::env::var("RMI_QWEN4_VULKAN_ATTN").as_deref() != Ok("1") {
+            return None;
+        }
+        let context = match policy.context() {
+            Ok(Some(context)) => context,
+            Ok(None) => {
+                eprintln!("[Qwen4 Vulkan attention] CPU fallback: no Vulkan device");
+                return None;
+            }
+            Err(error) => {
+                eprintln!("[Qwen4 Vulkan attention] CPU fallback: {error}");
+                return None;
+            }
+        };
+        Some(Self {
+            context,
+            runtime: None,
+            disabled: false,
+        })
+    }
+
+    /// Upload the projections and build the device runtime.
+    pub(crate) fn init(&mut self, trunk: &HybridTrunk<'_>, rows: usize) -> Result<(), String> {
+        if self.disabled {
+            return Err("the device attention path is disabled".into());
+        }
+        if self.runtime.is_some() {
+            return Ok(());
+        }
+        let mut layers = Vec::with_capacity(trunk.layers.len());
+        for layer in &trunk.layers {
+            layers.push(match (&layer.wq, &layer.wk, &layer.wv) {
+                (Some(q), Some(k), Some(v)) => Some(AttentionLayerInput { q, k, v }),
+                _ => None,
+            });
+        }
+        let started = std::time::Instant::now();
+        let runtime = AttentionRuntime::new(self.context, rows, trunk.config.n_embd, &layers)
+            .map_err(|e| e.to_string())?;
+        eprintln!(
+            "[Qwen4 Vulkan attention] {} layers of projections uploaded in {:.1} s",
+            layers.iter().flatten().count(),
+            started.elapsed().as_secs_f64(),
+        );
+        self.runtime = Some(Box::new(runtime));
+        Ok(())
+    }
+
+    /// Give up the device path; the host owns the projections from here on.
+    pub(crate) fn disable(&mut self, reason: &str) {
+        if !self.disabled {
+            eprintln!("[Qwen4 Vulkan attention] disabled: {reason}");
+        }
+        self.disabled = true;
+        self.runtime = None;
+    }
+
+    /// Run one layer's projections on the device.
+    pub(crate) fn project(
+        &mut self,
+        layer: usize,
+        rows: usize,
+        input: &[f32],
+        q: &mut [f32],
+        k: &mut [f32],
+        v: &mut [f32],
+    ) -> Result<(), String> {
+        if self.disabled {
+            return Err("the device attention path is disabled".into());
+        }
+        let started = std::time::Instant::now();
+        let runtime = self
+            .runtime
+            .as_mut()
+            .ok_or("the device attention runtime is not built")?;
+        runtime.write_input(input).map_err(|e| e.to_string())?;
+        let commands =
+            crate::vulkan::ops::TokenCommands::begin(self.context).map_err(|e| e.to_string())?;
+        runtime
+            .record(&commands, layer, rows)
+            .map_err(|e| e.to_string())?;
+        commands.submit_and_wait().map_err(|e| e.to_string())?;
+        runtime.read(rows, q, k, v).map_err(|e| e.to_string())?;
+        if std::env::var_os("RMI_COMPUTE_TRACE").is_some() {
+            eprintln!(
+                "qwen4.attn layer={layer} backend=Vulkan rows={rows} elapsed_us={}",
+                started.elapsed().as_micros()
+            );
+        }
+        Ok(())
     }
 }
 
