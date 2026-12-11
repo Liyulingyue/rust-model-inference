@@ -432,6 +432,11 @@ impl MoeRuntime {
         self.output
     }
 
+    /// The arena this runtime records into.
+    pub(crate) fn arena(&self) -> &super::Qwen3Ops<'_> {
+        self.runtime.ops()
+    }
+
     /// Write the block input of the layer into the arena.
     pub(crate) fn write_input(&self, values: &[f32]) -> Result<(), VulkanError> {
         self.runtime.ops.write_f32(self.input, values)

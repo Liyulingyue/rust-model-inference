@@ -38,6 +38,31 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       另有一处数值前提：Qwen4 的 QSA 稀疏注意力的数学（归一化、RoPE、KV cache、
       块选择、cache 上的归约）还在 host，块数每个 token 不同，host 与设备要按同样的
       规则算。
+      **2026-12-11 更新（设备链已落地）**：`RMI_QWEN4_VULKAN_CHAIN=1` 把 HC mixer、
+      稠密注意力投影、GDN 递归层与路由专家放进同一条 command buffer，**一层两次提交**
+      （既有分段路径是 4.2 次/层），GDN 的状态留在设备上，host 的注意力段从 24.9 ms
+      降到 3.5 ms。但**端到端仍比 CPU 慢 15%**（decode 3.13 s vs 2.72 s，32 token）：
+      设备做同样的活更慢（HC 的单行 GEMV 只有 10.9 GB/s，host 的浮点 matmul 是
+      27.2 GB/s）、每层两次提交仍有 ~16 ms/token 的固定开销、设备的读取还在「空转」
+      区间。**没有共享 arena**——三个 runtime 各有一块 arena，交接用设备内的 buffer
+      copy（`TokenCommands::copy_region`），这是更小的等价做法，不是方案里说的共享
+      arena。数字与复现见[设备链](../../tools/oracle/qwen4/vulkan-chain.md)。
+
+- [ ] **把 Qwen4 的稀疏注意力搬上设备：这是「一次提交覆盖多层」的前提** —
+      设备链已经是每层两次提交，而这两次是 host 的稀疏注意力切出来的：Q/K/V 要回
+      host 做归一化、RoPE、KV cache 与选块后的归约，专家的输出要回 host 加共享专家。
+      只有这两块上了设备，连续多层才能进同一条 command buffer，设备的读取才能离开
+      「空转」区间（真模型现在 62 GB/s，夹具里 365 GB/s）。
+      **待做**：(1) KV cache 搬到设备，索引与选块规则与 host 完全一致（块数每个 token
+      不同）；(2) 共享专家（`ffn_gate_shexp` / `ffn_up_shexp` / `ffn_down_shexp`）上设备；
+      (3) `TokenCommands::flush()` 的分段上限（Qwen3.5 用 16 个 dispatch 一次）按 Qwen4
+      的 dispatch 数重定；(4) Qwen4 的 PLE 层（layer 1，读写 host 残差）在多段提交里的
+      位置。
+      **验收**：同一权重下 CPU 与设备链的 decode 墙钟不再更差；每 forward 的提交数降到
+      1/层量级；设备侧读取速率进入 200 GB/s 以上区间；数值仍按统计口径
+      （`tools/oracle/qwen4/compare_moe_routing.py`）。
+      **关联**：[整层上设备](../../tools/oracle/qwen4/vulkan-whole-layer.md)的第 3、4 步、
+      [设备链](../../tools/oracle/qwen4/vulkan-chain.md)。
 - [ ] **Qwen4 的 recurrent（GDN）层已在设备上，但还没有接进 forward** —
       2026-12-11：设备跑投影、卷积、delta rule 与输出投影，状态留在设备（状态
       85 MB/token，来回搬比层本身还贵），合成夹具里与 host **逐位相同**
@@ -49,6 +74,16 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       同一次提交，只是多一次往返，收益是负的 → 等共享 arena（上一条）。
       **另一个缺口**：draft block 会把 recurrent 层再跑一遍，状态要能退回去；host 有
       shadow state，设备没有。
+      **2026-12-11 更新（已接进设备链）**：设备链（`RMI_QWEN4_VULKAN_CHAIN=1`）把 GDN
+      接进了 forward——递归层的输出不回 host，直接交给 HC 的折回，状态留在设备的 arena
+      里（arena 分配时不清零，链在初始化时显式清零）。host 的注意力段因此从 24.9 ms
+      降到 3.5 ms。与 host 的数值差异没有变大（逐层 mixed 行漂移与既有设备路径同源）。
+      **仍然缺**：设备上的递归状态**不能回退**，所以设备链与 MTP 互斥
+      （`session/qwen4_mtp.rs` 里禁用）。Qwen3.5 侧已有现成答案
+      （`commit_shadow_recurrent_state`、`restore_recurrent_state`、recurrent capture），
+      照搬即可。**验收**：MTP 在设备链下能跑，且 draft 拒绝后递归状态与 host 一致
+      （逐层对拍 `qwen4.gdn_state`）；**关联**：
+      [设备链](../../tools/oracle/qwen4/vulkan-chain.md)。
 - [ ] **Qwen4 的设备路径的验收只能走统计口径** —
       设备 MoE 输出与 host 的最大绝对差 2.6e-06（int8 dot 的归约顺序），760 步里
       311 步 top-8 完全相同；文本与 host 前十余 token 相同、之后分叉（残差经 PLE 的

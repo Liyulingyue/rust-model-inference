@@ -73,6 +73,19 @@ pub struct Qwen4Scratch {
     /// The attention projection adapter, when the opt-in asks for it.
     #[cfg(feature = "vulkan")]
     pub(crate) vulkan_attn: Option<crate::vulkan::qwen4::VulkanAttention>,
+    /// The device chain, when the opt-in asks for it.
+    ///
+    /// The chain owns the mixers, the projections and the experts itself, so
+    /// the segment adapters above stay off when it is on: two copies of the
+    /// expert table would not fit in the device heap.
+    #[cfg(feature = "vulkan")]
+    pub(crate) vulkan_chain: Option<crate::vulkan::qwen4_chain::Qwen4DeviceChain>,
+    /// The projections of this layer are already in the scratch buffers.
+    ///
+    /// The device chain projects the layer as part of the layer's head
+    /// submission, so the dense attention must not project it again.
+    #[cfg(feature = "vulkan")]
+    pub(crate) chain_projected: bool,
 }
 
 pub struct Qwen35Scratchpad {
@@ -212,6 +225,10 @@ impl Qwen35Scratchpad {
                 vulkan_moe: None,
                 #[cfg(feature = "vulkan")]
                 vulkan_attn: None,
+                #[cfg(feature = "vulkan")]
+                vulkan_chain: None,
+                #[cfg(feature = "vulkan")]
+                chain_projected: false,
             }
         });
 

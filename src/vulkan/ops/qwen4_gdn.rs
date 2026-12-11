@@ -201,7 +201,11 @@ impl GdnRuntime {
                 .and_then(|count| count.checked_mul(shape.head_v_dim))
                 .ok_or(VulkanError::OutOfMemory)?,
         )?;
-        let mut runtime = BatchedLinearRuntime::with_layout(context, layout, layers.len() * 4 + 8)?;
+        // Each layer takes a descriptor set for every weight it binds: the
+        // query, key and value, the gate, the two state coefficients, the
+        // output projection, the convolution and the three scan buffers.
+        let mut runtime =
+            BatchedLinearRuntime::with_layout(context, layout, layers.len() * 10 + 16)?;
         let mut buffers = UploadedBuffers::new(context);
         let mut built = Vec::with_capacity(layers.len());
         for layer in layers {
@@ -251,6 +255,26 @@ impl GdnRuntime {
     /// The block input, as the device sees it.
     pub(crate) fn input(&self) -> ArenaRegion {
         self.input
+    }
+
+    /// The layer's output, as the device sees it.
+    pub(crate) fn output(&self) -> ArenaRegion {
+        self.output
+    }
+
+    /// The arena this runtime records into.
+    pub(crate) fn arena(&self) -> &super::Qwen3Ops<'_> {
+        self.runtime.ops()
+    }
+
+    /// Clear the recurrent state.
+    ///
+    /// The state lives in the arena, and the arena is not zeroed when it is
+    /// allocated, so a fresh runtime has to start from zeros.
+    pub(crate) fn zero_state(&self) -> Result<(), VulkanError> {
+        self.runtime.ops.zero_region(self.conv_state)?;
+        self.runtime.ops.zero_region(self.ssm_state)?;
+        Ok(())
     }
 
     /// Write the block input into the arena.

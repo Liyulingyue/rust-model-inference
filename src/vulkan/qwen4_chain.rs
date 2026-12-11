@@ -1,0 +1,448 @@
+//! Qwen4's device chain: one submission for the device work of a layer.
+//!
+//! The segment opt-ins ([`crate::vulkan::qwen4`]) each own a runtime, each
+//! own an arena, and each submit on their own: a layer costs three to five
+//! submissions, and every submission ends in a fence. On this machine the
+//! fence and the wake-up behind it cost about as much as the work itself
+//! -- the device reads 26.7 MB of expert weights in 0.11 ms but the
+//! submission around it takes 0.43 ms -- so the granularity, not the kernel,
+//! is what decides whether the device is worth using.
+//!
+//! This chain puts the hyper-connection mixers, the attention projections
+//! and the routed experts of a layer into one command buffer. The three
+//! runtimes keep their own arenas; the hand-off between them is a buffer
+//! copy recorded in the same command buffer, so the data never travels
+//! through the host and the submission boundary stays where the host
+//! genuinely needs the values:
+//!
+//! ```text
+//! layer head: fold the previous block -> mix the attention input ->
+//!             hand the row to the projections -> project Q/K/V
+//!             (the host reads Q/K/V and does the sparse attention)
+//! layer tail: fold the attention output -> mix the expert input ->
+//!             hand the row to the experts -> run the experts
+//!             (the host reads the routed output and adds the shared expert)
+//! ```
+//!
+//! The host still owns the sparse attention, the shared expert and the PLE
+//! layer, so a layer is two submissions instead of five. The path is
+//! opt-in (`RMI_QWEN4_VULKAN_CHAIN=1`, `--compute auto`) and the default is
+//! still the CPU path.
+
+use crate::compute::{ComputePolicy, UsedBackend};
+use crate::models::qwen35::trunk::HybridTrunk;
+use crate::vulkan::ops::{
+    qwen4_attn::AttentionRuntime, qwen4_gdn::GdnRuntime, qwen4_hc::HcLayerRuntime,
+    qwen4_moe::MoeRuntime, TokenCommands,
+};
+use crate::vulkan::VulkanContext;
+
+/// The device chain of one Qwen4 session.
+pub(crate) struct Qwen4DeviceChain {
+    context: &'static VulkanContext,
+    layers: Option<Box<HcLayerRuntime>>,
+    attention: Option<Box<AttentionRuntime>>,
+    moe: Option<Box<MoeRuntime>>,
+    /// The recurrent layers, with their state on the device.
+    gdn: Option<Box<GdnRuntime>>,
+    /// The recurrent index of every layer that has one.
+    recurrent: Vec<Option<usize>>,
+    /// The layer whose block output is still to be folded into the residual.
+    ///
+    /// The fold is recorded with the next layer's head, so the chain holds
+    /// the block output until then.
+    pending_combine: Option<usize>,
+    /// Set once the device path gave up; the host then owns everything.
+    disabled: bool,
+}
+
+impl Qwen4DeviceChain {
+    /// Build the chain when the opt-in asks for it.
+    pub(crate) fn for_session(policy: ComputePolicy) -> Option<Self> {
+        if policy != ComputePolicy::Auto {
+            return None;
+        }
+        if std::env::var("RMI_QWEN4_VULKAN_CHAIN").as_deref() != Ok("1") {
+            return None;
+        }
+        let context = match policy.context() {
+            Ok(Some(context)) => context,
+            Ok(None) => {
+                eprintln!("[Qwen4 Vulkan chain] CPU fallback: no Vulkan device");
+                return None;
+            }
+            Err(error) => {
+                eprintln!("[Qwen4 Vulkan chain] CPU fallback: {error}");
+                return None;
+            }
+        };
+        Some(Self {
+            context,
+            layers: None,
+            attention: None,
+            moe: None,
+            gdn: None,
+            recurrent: Vec::new(),
+            pending_combine: None,
+            disabled: false,
+        })
+    }
+
+    /// Upload the weights and build the device runtimes.
+    pub(crate) fn init(&mut self, trunk: &HybridTrunk<'_>, rows: usize) -> Result<(), String> {
+        if self.disabled {
+            return Err("the device chain is disabled".into());
+        }
+        if self.layers.is_some() {
+            return Ok(());
+        }
+        let config = &trunk.config;
+        let q4 = config.qwen4.as_ref().ok_or("missing Qwen4 config")?;
+        let moe_cfg = config
+            .moe
+            .as_ref()
+            .ok_or("missing Qwen4 expert parameters")?;
+
+        let mixers = crate::vulkan::qwen4::hc_mixer_inputs(trunk)?;
+        let started = std::time::Instant::now();
+        let layers = HcLayerRuntime::new(
+            self.context,
+            rows,
+            q4.hc,
+            config.n_embd,
+            config.norm_eps,
+            &mixers,
+        )
+        .map_err(|e| e.to_string())?;
+
+        let attention_inputs = crate::vulkan::qwen4::attention_inputs(trunk);
+        let attention = AttentionRuntime::new(self.context, rows, config.n_embd, &attention_inputs)
+            .map_err(|e| e.to_string())?;
+
+        let moe_inputs = crate::vulkan::qwen4::moe_inputs(trunk)?;
+        let moe = MoeRuntime::new(
+            self.context,
+            rows,
+            config.n_embd,
+            moe_cfg.n_expert,
+            moe_cfg.n_expert_used,
+            moe_cfg.n_ff_exp,
+            moe_cfg.weights_scale,
+            &moe_inputs,
+        )
+        .map_err(|e| e.to_string())?;
+
+        // The recurrent layers keep their state on the device: the state is
+        // 85 MB a token, so moving it back and forth would cost more than
+        // the layer itself.
+        let mut recurrent = vec![None; trunk.layers.len()];
+        let mut recurrent_count = 0usize;
+        for (index, is_recurrent) in config.is_recurrent.iter().enumerate() {
+            if *is_recurrent {
+                recurrent[index] = Some(recurrent_count);
+                recurrent_count += 1;
+            }
+        }
+        let (gdn_shape, gdn_inputs) = crate::vulkan::qwen4::gdn_inputs(trunk)?;
+        let gdn = GdnRuntime::new(self.context, rows, gdn_shape, &gdn_inputs)
+            .map_err(|e| e.to_string())?;
+        gdn.zero_state().map_err(|e| e.to_string())?;
+
+        eprintln!(
+            "[Qwen4 Vulkan chain] {} mixers, {} projections, {} expert tables and {} recurrent \
+             layers uploaded in {:.1} s ({:.1} GB)",
+            mixers.len(),
+            attention_inputs.iter().flatten().count(),
+            moe_inputs.len(),
+            gdn_inputs.len(),
+            started.elapsed().as_secs_f64(),
+            moe.weight_bytes() as f64 / 1e9,
+        );
+        self.layers = Some(Box::new(layers));
+        self.attention = Some(Box::new(attention));
+        self.moe = Some(Box::new(moe));
+        self.gdn = Some(Box::new(gdn));
+        self.recurrent = recurrent;
+        Ok(())
+    }
+
+    /// Give up the device path; the host owns everything from here on.
+    pub(crate) fn disable(&mut self, reason: &str) {
+        if !self.disabled {
+            eprintln!("[Qwen4 Vulkan chain] disabled: {reason}");
+        }
+        self.disabled = true;
+        self.layers = None;
+        self.attention = None;
+        self.moe = None;
+    }
+
+    /// Seed the device residual with the token embedding.
+    pub(crate) fn init_res(&mut self, rows: usize, embedding: &[f32]) -> Result<(), String> {
+        self.layers
+            .as_mut()
+            .ok_or("the device chain is not built")?
+            .init_res(rows, embedding)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Read the device residual back for the paths that need it on the host.
+    pub(crate) fn read_res(&mut self, rows: usize) -> Result<Vec<f32>, String> {
+        self.layers
+            .as_mut()
+            .ok_or("the device chain is not built")?
+            .read_res(rows)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Write the host residual back after the host changed it.
+    pub(crate) fn write_res(&mut self, rows: usize, residual: &[f32]) -> Result<(), String> {
+        self.layers
+            .as_mut()
+            .ok_or("the device chain is not built")?
+            .write_res(rows, residual)
+            .map_err(|e| e.to_string())
+    }
+
+    /// The head of a layer.
+    ///
+    /// Folds the pending block output into the residual, mixes the attention
+    /// block input, hands that row to the projections and projects Q/K/V --
+    /// or, for a recurrent layer, hands the row to the recurrent layer and
+    /// runs it. One submission covers all of it.
+    pub(crate) fn layer_head(
+        &mut self,
+        rows: usize,
+        layer: usize,
+        block: &[f32],
+    ) -> Result<(), String> {
+        let started = std::time::Instant::now();
+        let Self {
+            context,
+            layers,
+            attention,
+            gdn,
+            recurrent,
+            pending_combine,
+            ..
+        } = self;
+        let Some(layers) = layers.as_mut() else {
+            return Err("the device chain is not built".into());
+        };
+        let recurrent_index = recurrent.get(layer).copied().flatten();
+        let commands = TokenCommands::begin(context).map_err(|e| e.to_string())?;
+        // The arena is mapped, so this is a host copy into device memory.
+        if !block.is_empty() {
+            layers
+                .arena()
+                .write_f32(layers.block_region(), block)
+                .map_err(|e| e.to_string())?;
+        }
+        // The fold uses the injection weights the previous mix wrote, so it
+        // has to come before this layer's mix overwrites them.
+        if *pending_combine == Some(layer.wrapping_sub(1)) {
+            layers
+                .record_combine(&commands, rows)
+                .map_err(|e| e.to_string())?;
+            *pending_combine = None;
+        }
+        layers
+            .record_mix(&commands, rows, layer * 2)
+            .map_err(|e| e.to_string())?;
+        match recurrent_index {
+            Some(index) => {
+                let gdn = gdn.as_ref().ok_or("the recurrent runtime is not built")?;
+                // The projections read their input from their own arena: hand
+                // the mixed row over on the device.
+                commands
+                    .copy_region(
+                        layers.arena(),
+                        layers.mixed_region(),
+                        gdn.arena(),
+                        gdn.input(),
+                    )
+                    .map_err(|e| e.to_string())?;
+                gdn.record(&commands, index, rows)
+                    .map_err(|e| e.to_string())?;
+            }
+            None => {
+                let attention = attention
+                    .as_ref()
+                    .ok_or("the attention runtime is not built")?;
+                commands
+                    .copy_region(
+                        layers.arena(),
+                        layers.mixed_region(),
+                        attention.arena(),
+                        attention.input(),
+                    )
+                    .map_err(|e| e.to_string())?;
+                attention
+                    .record(&commands, layer, rows)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        commands.submit_and_wait().map_err(|e| e.to_string())?;
+        ComputePolicy::Auto.trace("qwen4.chain", UsedBackend::Vulkan, rows);
+        if std::env::var_os("RMI_COMPUTE_TRACE").is_some() {
+            eprintln!(
+                "qwen4.chain head layer={layer} backend=Vulkan rows={rows} elapsed_us={}",
+                started.elapsed().as_micros()
+            );
+        }
+        Ok(())
+    }
+
+    /// The tail of a layer.
+    ///
+    /// Folds the block output into the residual, mixes the expert block
+    /// input, hands that row to the experts and runs them. One submission
+    /// covers all of it.
+    ///
+    /// `attn_out` is the host's attention output; a recurrent layer has
+    /// none, because its output is already on the device.
+    pub(crate) fn layer_tail(
+        &mut self,
+        rows: usize,
+        layer: usize,
+        attn_out: Option<&[f32]>,
+    ) -> Result<(), String> {
+        let started = std::time::Instant::now();
+        let Self {
+            context,
+            layers,
+            moe,
+            gdn,
+            recurrent,
+            pending_combine,
+            ..
+        } = self;
+        let Some(layers) = layers.as_mut() else {
+            return Err("the device chain is not built".into());
+        };
+        let recurrent_index = recurrent.get(layer).copied().flatten();
+        let commands = TokenCommands::begin(context).map_err(|e| e.to_string())?;
+        match attn_out {
+            Some(block) => {
+                // The arena is mapped, so this is a host copy into device memory.
+                layers
+                    .arena()
+                    .write_f32(layers.block_region(), block)
+                    .map_err(|e| e.to_string())?;
+            }
+            None => {
+                // The recurrent layer's output is on the device already.
+                let gdn = gdn.as_ref().ok_or("the recurrent runtime is not built")?;
+                commands
+                    .copy_region(
+                        gdn.arena(),
+                        gdn.output(),
+                        layers.arena(),
+                        layers.block_region(),
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        layers
+            .record_combine(&commands, rows)
+            .map_err(|e| e.to_string())?;
+        layers
+            .record_mix(&commands, rows, layer * 2 + 1)
+            .map_err(|e| e.to_string())?;
+        // The experts read their input from their own arena: hand the mixed
+        // row over on the device.
+        let moe = moe.as_ref().ok_or("the expert runtime is not built")?;
+        commands
+            .copy_region(
+                layers.arena(),
+                layers.mixed_region(),
+                moe.arena(),
+                moe.input(),
+            )
+            .map_err(|e| e.to_string())?;
+        moe.record_moe(&commands, layer, rows)
+            .map_err(|e| e.to_string())?;
+        commands.submit_and_wait().map_err(|e| e.to_string())?;
+        // The reduction raises a flag when a routed output is not finite.
+        if moe.read_status().map_err(|e| e.to_string())? {
+            return Err("the device experts produced a non-finite output".into());
+        }
+        *pending_combine = Some(layer);
+        let _ = recurrent_index;
+        ComputePolicy::Auto.trace("qwen4.chain", UsedBackend::Vulkan, rows);
+        if std::env::var_os("RMI_COMPUTE_TRACE").is_some() {
+            eprintln!(
+                "qwen4.chain tail layer={layer} backend=Vulkan rows={rows} elapsed_us={}",
+                started.elapsed().as_micros()
+            );
+        }
+        Ok(())
+    }
+
+    /// Fold the pending block output into the residual on its own.
+    ///
+    /// The PLE layer reads and writes the residual on the host, so the fold
+    /// that precedes it cannot wait for the next layer's head.
+    pub(crate) fn flush_pending(&mut self, rows: usize, block: &[f32]) -> Result<(), String> {
+        let Self {
+            context,
+            layers,
+            pending_combine,
+            ..
+        } = self;
+        if pending_combine.is_none() {
+            return Ok(());
+        }
+        let Some(layers) = layers.as_mut() else {
+            return Err("the device chain is not built".into());
+        };
+        let commands = TokenCommands::begin(context).map_err(|e| e.to_string())?;
+        layers
+            .arena()
+            .write_f32(layers.block_region(), block)
+            .map_err(|e| e.to_string())?;
+        layers
+            .record_combine(&commands, rows)
+            .map_err(|e| e.to_string())?;
+        commands.submit_and_wait().map_err(|e| e.to_string())?;
+        *pending_combine = None;
+        ComputePolicy::Auto.trace("qwen4.chain", UsedBackend::Vulkan, rows);
+        Ok(())
+    }
+
+    /// The mixed block input the host reads for the sparse attention.
+    pub(crate) fn read_mixed(&mut self, rows: usize) -> Result<Vec<f32>, String> {
+        let Some(layers) = self.layers.as_mut() else {
+            return Err("the device chain is not built".into());
+        };
+        let hidden = rows * layers.width();
+        layers
+            .arena()
+            .read_f32(layers.mixed_region(), hidden)
+            .map(|values| values.to_vec())
+            .map_err(|e| e.to_string())
+    }
+
+    /// The projected queries, keys and values the host reads.
+    pub(crate) fn read_qkv(
+        &mut self,
+        rows: usize,
+        q: &mut [f32],
+        k: &mut [f32],
+        v: &mut [f32],
+    ) -> Result<(), String> {
+        let Some(attention) = self.attention.as_mut() else {
+            return Err("the device chain is not built".into());
+        };
+        attention.read(rows, q, k, v).map_err(|e| e.to_string())
+    }
+
+    /// The routed output of the layer the host reads.
+    pub(crate) fn read_moe(&mut self, rows: usize, output: &mut [f32]) -> Result<(), String> {
+        let Some(moe) = self.moe.as_mut() else {
+            return Err("the device chain is not built".into());
+        };
+        moe.read_output(&mut output[..rows * moe.width()])
+            .map_err(|e| e.to_string())
+    }
+}

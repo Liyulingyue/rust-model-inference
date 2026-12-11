@@ -9,11 +9,126 @@ use crate::models::qwen35::trunk::HybridTrunk;
 use crate::ops::kernel::Weight;
 use crate::vulkan::ops::{
     qwen4_attn::{AttentionLayerInput, AttentionRuntime},
+    qwen4_gdn::{GdnLayerInput, GdnShape},
     qwen4_hc::{HcLayerRuntime, HcRuntime, MixerInput},
     qwen4_moe::{MoeLayerInput, MoeRuntime},
     BatchedLinearRuntime, GpuMatmulSpec, GpuWeightFormat,
 };
 use crate::vulkan::VulkanContext;
+
+/// The mixer weights of every layer, in the order the chain records them.
+///
+/// Two mixers per layer: the attention mixer first, the feed-forward mixer
+/// second. The layer index `il` owns `il * 2` and `il * 2 + 1`.
+pub(crate) fn hc_mixer_inputs<'a>(
+    trunk: &'a HybridTrunk<'a>,
+) -> Result<Vec<MixerInput<'a>>, String> {
+    let mut mixers = Vec::new();
+    for layer in &trunk.layers {
+        let ql = layer.qwen4.as_ref().ok_or("missing Qwen4 layer weights")?;
+        mixers.push(MixerInput {
+            gamma: &ql.hc_attn_norm,
+            down: &ql.hc_attn_down,
+            up: &ql.hc_attn_up,
+            inject: Some(&ql.hc_attn_inject),
+        });
+        mixers.push(MixerInput {
+            gamma: &ql.hc_ffn_norm,
+            down: &ql.hc_ffn_down,
+            up: &ql.hc_ffn_up,
+            inject: Some(&ql.hc_ffn_inject),
+        });
+    }
+    Ok(mixers)
+}
+
+/// The attention projections of every layer.
+///
+/// A recurrent layer has no dense attention, so it gets no entry.
+pub(crate) fn attention_inputs<'a>(
+    trunk: &'a HybridTrunk<'a>,
+) -> Vec<Option<AttentionLayerInput<'a>>> {
+    trunk
+        .layers
+        .iter()
+        .map(|layer| match (&layer.wq, &layer.wk, &layer.wv) {
+            (Some(q), Some(k), Some(v)) => Some(AttentionLayerInput { q, k, v }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The routed expert tables of every layer.
+pub(crate) fn moe_inputs<'a>(trunk: &'a HybridTrunk<'a>) -> Result<Vec<MoeLayerInput<'a>>, String> {
+    let mut layers = Vec::with_capacity(trunk.layers.len());
+    for layer in &trunk.layers {
+        let moe = layer.moe.as_ref().ok_or("missing Qwen4 routed experts")?;
+        layers.push(MoeLayerInput::from_weights(moe).map_err(|e| e.to_string())?);
+    }
+    Ok(layers)
+}
+
+/// The recurrent layers' weights and shapes, for the device chain.
+///
+/// The recurrent layers are the ones with a state: they keep a convolution
+/// state and a scan state, and the device keeps both.
+pub(crate) fn gdn_inputs<'a>(
+    trunk: &'a HybridTrunk<'a>,
+) -> Result<(GdnShape, Vec<GdnLayerInput<'a>>), String> {
+    let config = &trunk.config;
+    let shape = GdnShape {
+        n_embd: config.n_embd,
+        conv_dim: config.conv_dim(),
+        key_dim: config.key_dim(),
+        value_dim: config.value_dim(),
+        d_conv: config.ssm_d_conv,
+        n_group: config.ssm_n_group,
+        dt_rank: config.ssm_dt_rank,
+        head_v_dim: config.ssm_d_inner / config.ssm_dt_rank,
+        eps: config.norm_eps,
+        layer_count: config
+            .is_recurrent
+            .iter()
+            .filter(|recurrent| **recurrent)
+            .count(),
+    };
+    let mut layers = Vec::new();
+    for (index, layer) in trunk.layers.iter().enumerate() {
+        if !config.is_recurrent[index] {
+            continue;
+        }
+        layers.push(GdnLayerInput {
+            qkv: layer.wqkv.as_ref().ok_or("missing recurrent QKV weight")?,
+            gate: layer
+                .wqkv_gate
+                .as_ref()
+                .ok_or("missing recurrent gate weight")?,
+            beta: layer
+                .ssm_beta
+                .as_ref()
+                .ok_or("missing recurrent beta weight")?,
+            alpha: layer
+                .ssm_alpha
+                .as_ref()
+                .ok_or("missing recurrent alpha weight")?,
+            output: layer
+                .ssm_out
+                .as_ref()
+                .ok_or("missing recurrent output weight")?,
+            conv: layer
+                .ssm_conv1d
+                .as_ref()
+                .ok_or("missing recurrent convolution weight")?,
+            dt: layer.ssm_dt.as_ref().ok_or("missing recurrent step size")?,
+            a: layer.ssm_a.as_ref().ok_or("missing recurrent decay")?,
+            norm: layer
+                .ssm_norm
+                .as_ref()
+                .ok_or("missing recurrent output normalization")?,
+        });
+    }
+    Ok((shape, layers))
+}
 
 /// The in-layer hyper-connection adapter.
 ///
@@ -65,22 +180,7 @@ impl VulkanLayers {
         }
         let config = &trunk.config;
         let q4 = config.qwen4.as_ref().ok_or("missing Qwen4 config")?;
-        let mut mixers = Vec::new();
-        for layer in &trunk.layers {
-            let ql = layer.qwen4.as_ref().ok_or("missing Qwen4 layer weights")?;
-            mixers.push(MixerInput {
-                gamma: &ql.hc_attn_norm,
-                down: &ql.hc_attn_down,
-                up: &ql.hc_attn_up,
-                inject: Some(&ql.hc_attn_inject),
-            });
-            mixers.push(MixerInput {
-                gamma: &ql.hc_ffn_norm,
-                down: &ql.hc_ffn_down,
-                up: &ql.hc_ffn_up,
-                inject: Some(&ql.hc_ffn_inject),
-            });
-        }
+        let mixers = hc_mixer_inputs(trunk)?;
         let runtime = HcLayerRuntime::new(
             self.context,
             rows,
@@ -242,13 +342,7 @@ impl VulkanAttention {
         if self.runtime.is_some() {
             return Ok(());
         }
-        let mut layers = Vec::with_capacity(trunk.layers.len());
-        for layer in &trunk.layers {
-            layers.push(match (&layer.wq, &layer.wk, &layer.wv) {
-                (Some(q), Some(k), Some(v)) => Some(AttentionLayerInput { q, k, v }),
-                _ => None,
-            });
-        }
+        let layers = attention_inputs(trunk);
         let started = std::time::Instant::now();
         let runtime = AttentionRuntime::new(self.context, rows, trunk.config.n_embd, &layers)
             .map_err(|e| e.to_string())?;
@@ -381,11 +475,7 @@ impl VulkanMoe {
             .moe
             .as_ref()
             .ok_or("missing Qwen4 expert parameters")?;
-        let mut layers = Vec::with_capacity(trunk.layers.len());
-        for layer in &trunk.layers {
-            let moe = layer.moe.as_ref().ok_or("missing Qwen4 routed experts")?;
-            layers.push(MoeLayerInput::from_weights(moe).map_err(|e| e.to_string())?);
-        }
+        let layers = moe_inputs(trunk)?;
         let started = std::time::Instant::now();
         let runtime = MoeRuntime::new(
             self.context,

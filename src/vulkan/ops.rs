@@ -1792,6 +1792,56 @@ impl<'a> TokenCommands<'a> {
         }
     }
 
+    /// Copy a region out of one runtime's arena into another runtime's arena.
+    ///
+    /// The two runtimes own separate arenas, so a hand-off between them
+    /// needs a copy. Recording it here keeps the data on the device: the
+    /// copy is one more dispatch in the live command buffer, and the
+    /// submission boundary stays where the caller put it. The alternative --
+    /// reading the region into a host buffer and writing it into the next
+    /// arena -- needs a fence in the middle, which is exactly the boundary
+    /// this method exists to remove.
+    ///
+    /// The copy is as long as the shorter of the two regions.
+    pub(crate) fn copy_region(
+        &self,
+        source: &Qwen3Ops<'_>,
+        source_region: ArenaRegion,
+        target: &Qwen3Ops<'_>,
+        target_region: ArenaRegion,
+    ) -> Result<(), VulkanError> {
+        let size = source_region.size.min(target_region.size);
+        if size == 0 {
+            return Ok(());
+        }
+        unsafe {
+            self.context.record_buffer_copy(
+                self.command,
+                *source.arena(),
+                *target.arena(),
+                source_region.offset as u64,
+                target_region.offset as u64,
+                size as u64,
+            );
+            // The copy writes with a transfer, and the shader that reads the
+            // region next needs to see it: the compute barrier only covers
+            // shader writes, so the transfer write needs its own edge.
+            let barrier = vk::MemoryBarrier::builder()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+            self.context.device.cmd_pipeline_barrier(
+                self.command,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                std::slice::from_ref(&barrier),
+                &[],
+                &[],
+            );
+        }
+        Ok(())
+    }
+
     /// The staged read: the region is copied into `staging` by the device and
     /// then read back by the host.
     ///
@@ -2090,6 +2140,11 @@ pub(crate) struct BatchedLinearRuntime {
 }
 
 impl BatchedLinearRuntime {
+    /// The arena this runtime records into.
+    pub(crate) fn ops(&self) -> &Qwen3Ops<'_> {
+        &self.ops
+    }
+
     pub(crate) fn extend_weight_only_accumulation(&mut self) -> Result<(), VulkanError> {
         if self.ops.weight_only_pipeline == WEIGHT_ONLY_MATMUL {
             self.ops.weight_only_pipeline =
@@ -4411,6 +4466,15 @@ impl<'a> Qwen3Ops<'a> {
     /// The device this arena records on.
     pub(crate) fn device(&self) -> &'a VulkanContext {
         self.context
+    }
+
+    /// The arena this runtime records its activations in.
+    ///
+    /// Two runtimes own two arenas, so a hand-off between them is a buffer
+    /// copy. Exposing the buffer lets the caller record that copy in the
+    /// live command buffer instead of routing the data through the host.
+    pub(crate) fn arena(&self) -> &GpuBuffer {
+        &self.arena
     }
 }
 
