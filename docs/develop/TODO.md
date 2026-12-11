@@ -441,6 +441,28 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       0.69 ms（核显 1.56 ms），交叉点提前到 ~7 token；端到端仍是持平（短句 1.049×、
       长句 0.991×），因为 vocoder 的串行 FARGAN 循环才是大头。
 
+- [ ] **Q4_0 tiled matmul 的 unpack 摊薄 —— 它是 Q4_0 设备路径的算力上限** —
+      2026-12-10 实测（RTX 3060 Ti 8 GB，FLUNG-8B 的持久设备图，128 行一步）：
+      Q4_0 tiled matmul 只跑到 **1740～2156 GMAC/s**，是 3060 Ti 的 dp4a 峰值
+      （约 14.5 TMAC/s）的 **12～15%**。归因显示一步 792 ms 里 **94.4% 在 5 个
+      Q4_0 投影上**（QKV 23.7% + MLP gate/up 35.8% + MLP down 18.7% + output 6.5%
+      + head 9.5%），其余算子加起来只有 3.7% ⇒ **没有 dispatch 碎的问题可合并**。
+      **不是访存受限**：权重从 21.7 MB 缩到 3.1 MB（进 cache）、workgroup 数不变时，
+      速率只差 2.5%（`vulkan::flung::tests::device_matmul_layout`）⇒ **Q4_0 的转置
+      权重布局帮不上忙**（Q8_0 有，Q4_0 没有，但那是访存优化）。
+      **瓶颈在 unpack**：每个 block 每 lane 要 8 次 dp4a 之外还有几十条 nibble 提取
+      指令，而 dp4a 在消费卡上只有 FP32 的 1/4 速率。**做法**：让 8 个 lane 合作
+      unpack 一个 block（warp shuffle 后分发），把 ALU 摊薄，理论上能往 dp4a 峰值走。
+      **前置条件**：本机没有 shader 工具链，CI 又逐字节比对重编的 SPIR-V（Ubuntu 24.04
+      的 glslang 15.1.0）⇒ **要在那台 Ubuntu 机器上做**，先跑一遍
+      `scripts/vulkan-shaders.sh check` 确认工具链对齐（98 个 shader 全部逐字节重建
+      成功）再动 shader。
+      证据与测量方法记在
+      [`docs/develop/FLUNG_GPU_GRAPH.md`](../develop/FLUNG_GPU_GRAPH.md) 的
+      「设备步的时间都在哪」一节；两个基准是
+      `vulkan::flung::tests::device_step_attribution`（归因）和
+      `vulkan::flung::tests::device_matmul_layout`（布局与 cache 对照）。
+
 - [ ] **Vulkan 的每次 dispatch 后面都跟一次全屏障，实测每次约 9～23 µs** —
       `src/vulkan/ops.rs` 的 `record_linear_dispatch` 在每个 dispatch 之后无条件插
       一次 `compute_barrier`（`SHADER_WRITE → SHADER_READ|SHADER_WRITE`，compute→compute
@@ -460,11 +482,25 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       的「The same measurement on a discrete GPU」。
       规模参考：Qwen3.5-0.8B 在 Vulkan 上**每个 decode token 记录 230 次 dispatch**
       （`RUST_GPU_DISPATCH_TRACE=1` 实测，24 层），按 23 µs 算是 5.3 ms/token。
-      **跨模型的时间代价还没量**（本机核显太慢，模型本身的算术盖住了它）。
+      **2026-12-10 跨模型实测（独显，RTX 3060 Ti 8 GB）**：Qwen3-0.6B-Q8_0
+      （28 层）`--compute vulkan --kv-cache f16 --temp 0`，固定 100 token 的生成，
+      临时把 `record_linear_dispatch` 的屏障去掉（结果会错，只量时间）：
+
+      | | 100 token 墙钟 | 每 token |
+      |---|---|---|
+      | 有屏障 | 2151 ms（3 次最快） | 21.5 ms |
+      | 无屏障 | 1638 ms | 16.4 ms |
+
+      **屏障占设备解码时间的 24%**（5.1 ms/token）。按 28 层约 230 次 dispatch/token
+      算，**每次 dispatch 约 22 µs** —— 落在本条目记的 9～23 µs 区间内，
+      **说明这不是核显特有的**，独立显卡上同样要付。Qwen3-0.6B 是纯逐 token 解码，
+      模型的算术很小，所以这 24% 几乎全额暴露出来；大模型上同样的 dispatch 数会被
+      算术盖住一部分。
       选项：① 把屏障按依赖收窄（PiVo 的依赖链是显式的：q/k/v 三个彼此独立、
       gate/up 彼此独立，可以合成一次 dispatch 或至少省掉中间的屏障）；
       ② 换成 execution barrier + 精确的 access scope，而不是全局屏障；
-      ③ 先在别的模型上量一遍，确认这不是核显特有的。
+      ③ ~~先在别的模型上量一遍，确认这不是核显特有的~~ —— **2026-12-10 已做**
+      （上面的 Qwen3-0.6B 跨模型实测）。剩下 ①②。
       **风险**：屏障不能整体删 —— 实测去掉后结果会错（端到端从 1.009× 变成 1.431×，
       帧数分叉），所以只能按依赖关系收窄。
       关联：`src/vulkan/ops.rs::record_linear_dispatch`、

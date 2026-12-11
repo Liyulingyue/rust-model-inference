@@ -512,6 +512,13 @@ impl FlungDeviceGraph {
         self.ops.bind_buffers(&[buffer])
     }
 
+    /// The final LayerNorm has no modulation: its weight is one and its shift
+    /// is zero.
+    pub(crate) fn bind_head_norm(&mut self) -> Result<OperatorBindings, VulkanError> {
+        let zeros = vec![0.0f32; self.config.d_model];
+        self.upload_modulated_norm(&zeros, &zeros)
+    }
+
     /// Write the block's input into the arena. The residual stream starts as a
     /// copy of the input, so both regions get the same values.
     pub(crate) fn write_input(&self, values: &[f32]) -> Result<(), VulkanError> {
@@ -585,11 +592,40 @@ impl FlungDeviceGraph {
     ) -> Result<(), VulkanError> {
         let d = self.config.d_model;
         let hidden = self.config.mlp_hidden;
+        self.record_norm1(commands, step, rows, d)?;
+        self.record_qkv(commands, weights, rows, d)?;
+        self.record_qk_norm_rope(commands, weights, rows, d)?;
+        self.record_attention(commands, layer, past, rows, d)?;
+        self.record_proj(commands, weights, rows, d)?;
+        self.record_gate1(commands, step, rows, d)?;
+        self.record_norm2(commands, step, rows, d)?;
+        self.record_mlp(commands, weights, rows, d, hidden)?;
+        self.record_gate2(commands, step, rows, d)?;
+        Ok(())
+    }
+
+    /// The first modulated LayerNorm: the residual stream to the normed row.
+    fn record_norm1(
+        &self,
+        commands: &TokenCommands<'_>,
+        step: &FlungStepBindings,
+        rows: usize,
+        d: usize,
+    ) -> Result<(), VulkanError> {
         // The modulated LayerNorm reads the residual stream, not the block's
         // input: every layer normalises what the layers before it left
         // behind.
-        self.record_layernorm(commands, step.norm1, self.layout.h, self.layout.h1, rows, d)?;
-        // The fused QKV projection.
+        self.record_layernorm(commands, step.norm1, self.layout.h, self.layout.h1, rows, d)
+    }
+
+    /// The fused QKV projection.
+    fn record_qkv(
+        &self,
+        commands: &TokenCommands<'_>,
+        weights: &FlungLayerBindings,
+        rows: usize,
+        d: usize,
+    ) -> Result<(), VulkanError> {
         self.record_matmul(
             commands,
             weights.qkv,
@@ -599,8 +635,17 @@ impl FlungDeviceGraph {
             3 * d,
             rows,
             weights.transposed,
-        )?;
-        // QK RMSNorm and the adjacent-pair RoPE, both inside the QKV row.
+        )
+    }
+
+    /// The QK RMSNorm and the adjacent-pair RoPE, both inside the QKV row.
+    fn record_qk_norm_rope(
+        &self,
+        commands: &TokenCommands<'_>,
+        weights: &FlungLayerBindings,
+        rows: usize,
+        d: usize,
+    ) -> Result<(), VulkanError> {
         self.ops.record_qk_norm_rope_interleaved_rows(
             commands,
             weights.qk_norm,
@@ -617,8 +662,18 @@ impl FlungDeviceGraph {
             true,
             true,
             rows,
-        )?;
-        // The K/V write and the attention over the whole cache.
+        )
+    }
+
+    /// The K/V write and the attention over the whole cache.
+    fn record_attention(
+        &self,
+        commands: &TokenCommands<'_>,
+        layer: usize,
+        past: usize,
+        rows: usize,
+        d: usize,
+    ) -> Result<(), VulkanError> {
         self.ops.record_diy_attention_full_layered(
             commands,
             self.layout.qkv,
@@ -638,8 +693,17 @@ impl FlungDeviceGraph {
             past,
             self.config.depth,
             self.config.context,
-        )?;
-        // The output projection and the gated residual.
+        )
+    }
+
+    /// The output projection.
+    fn record_proj(
+        &self,
+        commands: &TokenCommands<'_>,
+        weights: &FlungLayerBindings,
+        rows: usize,
+        d: usize,
+    ) -> Result<(), VulkanError> {
         self.record_matmul(
             commands,
             weights.proj,
@@ -649,13 +713,43 @@ impl FlungDeviceGraph {
             d,
             rows,
             weights.transposed,
-        )?;
+        )
+    }
+
+    /// The first gated residual: the projection is scaled and added.
+    fn record_gate1(
+        &self,
+        commands: &TokenCommands<'_>,
+        step: &FlungStepBindings,
+        rows: usize,
+        d: usize,
+    ) -> Result<(), VulkanError> {
         self.ops
             .record_adaln_modulate_rows(commands, step.gate1, self.layout.proj, d, rows, d)?;
         self.ops
-            .record_add_rows(commands, self.layout.h, self.layout.proj, d, rows)?;
-        // The second modulated LayerNorm and the MLP.
-        self.record_layernorm(commands, step.norm2, self.layout.h, self.layout.h2, rows, d)?;
+            .record_add_rows(commands, self.layout.h, self.layout.proj, d, rows)
+    }
+
+    /// The second modulated LayerNorm.
+    fn record_norm2(
+        &self,
+        commands: &TokenCommands<'_>,
+        step: &FlungStepBindings,
+        rows: usize,
+        d: usize,
+    ) -> Result<(), VulkanError> {
+        self.record_layernorm(commands, step.norm2, self.layout.h, self.layout.h2, rows, d)
+    }
+
+    /// The MLP: the two projections, the gated product and the down projection.
+    fn record_mlp(
+        &self,
+        commands: &TokenCommands<'_>,
+        weights: &FlungLayerBindings,
+        rows: usize,
+        d: usize,
+        hidden: usize,
+    ) -> Result<(), VulkanError> {
         self.record_matmul(
             commands,
             weights.mlp_gate_up,
@@ -694,12 +788,21 @@ impl FlungDeviceGraph {
             d,
             rows,
             weights.transposed,
-        )?;
+        )
+    }
+
+    /// The second gated residual.
+    fn record_gate2(
+        &self,
+        commands: &TokenCommands<'_>,
+        step: &FlungStepBindings,
+        rows: usize,
+        d: usize,
+    ) -> Result<(), VulkanError> {
         self.ops
             .record_adaln_modulate_rows(commands, step.gate2, self.layout.down, d, rows, d)?;
         self.ops
-            .record_add_rows(commands, self.layout.h, self.layout.down, d, rows)?;
-        Ok(())
+            .record_add_rows(commands, self.layout.h, self.layout.down, d, rows)
     }
 
     /// Record a whole block into the caller's command buffer.
@@ -1141,6 +1244,458 @@ mod tests {
             assert!(worst > 0.0, "the reference and the device agree exactly");
             host = host_next;
         }
+    }
+
+    /// Where a FLUNG denoising step's device time goes.
+    ///
+    /// The step is one command buffer with 34 layers in it, so the wall
+    /// clock alone cannot say which operator is expensive. This records the
+    /// operators one group at a time, repeats each group so the submit
+    /// overhead is amortised, and prints the per-call cost and the share of
+    /// the step.
+    ///
+    /// The groups are the ones `record_layer` records, so the numbers
+    /// describe the real path rather than a separate model of it.
+    ///
+    /// Run it with:
+    ///
+    /// ```text
+    /// cargo test --profile release-fast --features vulkan --lib \
+    ///     vulkan::flung::tests::device_step_attribution -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn device_step_attribution() {
+        use crate::compute::ComputePolicy;
+        use crate::vulkan::ops::TokenCommands;
+
+        let context = ComputePolicy::Vulkan
+            .context()
+            .expect("Vulkan context")
+            .expect("Vulkan device");
+        let rows = 128usize;
+        // The prompt is 13 tokens, so the block attends to 13 + 128 keys.
+        let past = 13usize;
+        let config = FlungGraphConfig {
+            rows,
+            context: 256,
+            sequence_length: 256,
+            ..config(rows, 256)
+        };
+        let d = config.d_model;
+        let hidden = config.mlp_hidden;
+        let depth = config.depth;
+
+        // A Q4_0 weight is 18 bytes per 32 values, so a row of `n_in` values
+        // takes `n_in / 32 * 18` bytes. The values do not matter for the
+        // timing, but the scales have to be a valid F16 so the kernel does
+        // not produce NaNs and the driver does not take a slow path.
+        let q4_weight = |n_in: usize, n_out: usize| -> Vec<u8> {
+            let mut bytes = vec![0u8; n_out * (n_in / 32) * 18];
+            for row in 0..n_out {
+                for block in 0..(n_in / 32) {
+                    let offset = (row * (n_in / 32) + block) * 18;
+                    // A small positive F16 scale: 0x2400 is 0.0625.
+                    bytes[offset] = 0x00;
+                    bytes[offset + 1] = 0x24;
+                    for value in bytes[offset + 2..offset + 18].iter_mut() {
+                        *value = 0x21;
+                    }
+                }
+            }
+            bytes
+        };
+
+        let mut graph = FlungDeviceGraph::new(context, config).expect("FLUNG device graph");
+        let mut layers = Vec::new();
+        for _ in 0..depth {
+            layers.push(FlungLayerBindings {
+                qkv: graph
+                    .upload_q4_weight(&q4_weight(d, 3 * d))
+                    .expect("qkv weight"),
+                proj: graph
+                    .upload_q4_weight(&q4_weight(d, d))
+                    .expect("proj weight"),
+                mlp_gate_up: graph
+                    .upload_q4_weight(&q4_weight(d, hidden))
+                    .expect("mlp gate weight"),
+                mlp_up: graph
+                    .upload_q4_weight(&q4_weight(d, hidden))
+                    .expect("mlp up weight"),
+                mlp_down: graph
+                    .upload_q4_weight(&q4_weight(hidden, d))
+                    .expect("mlp down weight"),
+                qk_norm: graph
+                    .upload_qk_norm(
+                        &vec![1.0f32; config.head_dim],
+                        &vec![1.0f32; config.head_dim],
+                    )
+                    .expect("qk norm"),
+                transposed: false,
+            });
+        }
+        let steps: Vec<FlungStepBindings> = (0..depth)
+            .map(|layer| graph.bind_step(layer).expect("bind step"))
+            .collect();
+        // The modulation vectors have to be in the arena before the LayerNorms
+        // read them.
+        for layer in 0..depth {
+            let values = vec![1.0f32; MODULATION_VECTORS * d];
+            graph
+                .write_modulation(layer, &values)
+                .expect("write modulation");
+        }
+        let positions: Vec<usize> = (0..rows).collect();
+        graph
+            .write_rope(&positions, config.head_dim, 10000.0)
+            .expect("rope");
+        graph.write_input(&vec![0.0f32; rows * d]).expect("input");
+
+        // The output head is not part of a layer, so it is measured on its own.
+        let head = graph
+            .upload_q4_weight(&q4_weight(d, config.vocab))
+            .expect("head weight");
+        let head_norm = graph.bind_head_norm().expect("head norm");
+
+        /// Time one operator group by repeating it in one command buffer.
+        fn time_group(
+            context: &'static VulkanContext,
+            repeats: usize,
+            record: impl Fn(&TokenCommands<'_>) -> Result<(), VulkanError>,
+        ) -> f64 {
+            // Warm the pipeline up so the first dispatch is not the slow one.
+            for _ in 0..3 {
+                let commands = TokenCommands::begin(context).expect("command buffer");
+                record(&commands).expect("record");
+                commands.submit_and_wait().expect("submit");
+            }
+            let mut best = f64::INFINITY;
+            for _ in 0..5 {
+                let commands = TokenCommands::begin(context).expect("command buffer");
+                for _ in 0..repeats {
+                    record(&commands).expect("record");
+                }
+                let started = std::time::Instant::now();
+                commands.submit_and_wait().expect("submit");
+                let elapsed = started.elapsed().as_secs_f64() * 1000.0 / repeats as f64;
+                best = best.min(elapsed);
+            }
+            best
+        }
+
+        const REPEATS: usize = 8;
+        let layer = &layers[0];
+        let step = &steps[0];
+        let groups: Vec<(&str, usize, f64)> = vec![
+            (
+                "modulated LayerNorm",
+                depth * 2,
+                time_group(context, REPEATS, |commands| {
+                    graph.record_norm1(commands, step, rows, d)
+                }),
+            ),
+            (
+                "QKV projection",
+                depth,
+                time_group(context, REPEATS, |commands| {
+                    graph.record_qkv(commands, layer, rows, d)
+                }),
+            ),
+            (
+                "QK norm + rope",
+                depth,
+                time_group(context, REPEATS, |commands| {
+                    graph.record_qk_norm_rope(commands, layer, rows, d)
+                }),
+            ),
+            (
+                "attention (write + scores + softmax + values)",
+                depth,
+                time_group(context, REPEATS, |commands| {
+                    graph.record_attention(commands, 0, past, rows, d)
+                }),
+            ),
+            (
+                "output projection",
+                depth,
+                time_group(context, REPEATS, |commands| {
+                    graph.record_proj(commands, layer, rows, d)
+                }),
+            ),
+            (
+                "gated residual (scale + add)",
+                depth * 2,
+                time_group(context, REPEATS, |commands| {
+                    graph.record_gate1(commands, step, rows, d)
+                }),
+            ),
+            (
+                "MLP gate + up projections",
+                depth * 2,
+                time_group(context, REPEATS, |commands| {
+                    graph.record_matmul(
+                        commands,
+                        layer.mlp_gate_up,
+                        graph.layout().h2,
+                        graph.layout().gate,
+                        d,
+                        hidden,
+                        rows,
+                        false,
+                    )
+                }),
+            ),
+            (
+                "SwiGLU product",
+                depth,
+                time_group(context, REPEATS, |commands| {
+                    graph.ops.record_silu_mul_rows_into(
+                        commands,
+                        graph.layout().gate,
+                        graph.layout().up,
+                        graph.layout().gated,
+                        hidden,
+                        rows,
+                        true,
+                    )
+                }),
+            ),
+            (
+                "MLP down projection",
+                depth,
+                time_group(context, REPEATS, |commands| {
+                    graph.record_matmul(
+                        commands,
+                        layer.mlp_down,
+                        graph.layout().gated,
+                        graph.layout().down,
+                        hidden,
+                        d,
+                        rows,
+                        false,
+                    )
+                }),
+            ),
+            (
+                "output head",
+                1,
+                time_group(context, 1, |commands| {
+                    graph.record_matmul(
+                        commands,
+                        head,
+                        graph.layout().normed,
+                        graph.layout().logits,
+                        d,
+                        config.vocab,
+                        rows,
+                        false,
+                    )
+                }),
+            ),
+        ];
+
+        // The whole block, recorded the way the sampler records it.
+        let whole = time_group(context, 1, |commands| {
+            graph.record_block(
+                commands,
+                past,
+                rows,
+                &FlungBlockWeights {
+                    layers: layers.clone(),
+                    head,
+                    head_transposed: false,
+                },
+                &steps,
+                head_norm,
+                true,
+            )
+        });
+
+        println!("\nFLUNG device step, {rows} rows, {depth} layers, past={past}");
+        println!("op                                        per call   calls    total");
+        let mut total = 0.0;
+        for (name, calls, each) in &groups {
+            let sum = each * *calls as f64;
+            total += sum;
+            println!("{name:38} {each:8.3} ms {calls:6} {sum:8.1} ms",);
+        }
+        println!(
+            "{:<38} {:>8}        {:>6} {:8.1} ms",
+            "measured groups", "", "", total
+        );
+        println!(
+            "{:<38} {:>8}        {:>6} {:8.1} ms",
+            "one whole block", "", "", whole
+        );
+        println!(
+            "\nthe groups account for {:.1}% of the block",
+            total / whole * 100.0
+        );
+    }
+
+    /// How much the weight layout costs the tiled matmul.
+    ///
+    /// The tiled kernel gives every lane its own output row and walks that
+    /// row's blocks, so a warp reads 64 sectors that are one row apart. The
+    /// Q8_0 path has a transposed layout that turns the tile into one
+    /// contiguous run, and the Q4_0 path has no such twin -- which is what
+    /// this measures: the same shape, the same kernel family, the two
+    /// layouts.
+    ///
+    /// The narrow output column is the control: its weight is a few megabytes,
+    /// so it stays in the cache and the kernel is not waiting on memory. If
+    /// the wide column is slower per multiply, the kernel is memory bound and
+    /// the layout is the lever; if the two rates match, the kernel is limited
+    /// by its arithmetic and the layout will not help.
+    ///
+    /// Run it with:
+    ///
+    /// ```text
+    /// cargo test --profile release-fast --features vulkan --lib \
+    ///     vulkan::flung::tests::device_matmul_layout -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn device_matmul_layout() {
+        use crate::compute::ComputePolicy;
+        use crate::vulkan::ops::{GpuMatmulMode, GpuWeightFormat, GpuWeightLayout, TokenCommands};
+
+        let context = ComputePolicy::Vulkan
+            .context()
+            .expect("Vulkan context")
+            .expect("Vulkan device");
+        let rows = 128usize;
+        let config = FlungGraphConfig {
+            rows,
+            context: 256,
+            sequence_length: 256,
+            ..config(rows, 256)
+        };
+        let mut graph = FlungDeviceGraph::new(context, config).expect("FLUNG device graph");
+
+        /// Bind a weight in one of the layouts and time the matmul.
+        let mut measure =
+            |n_in: usize, n_out: usize, format: GpuWeightFormat, transposed: bool| -> f64 {
+                // A Q8_0 weight is an f16 scale and 32 int8 values per block, a
+                // Q4_0 weight an f16 scale and 32 four-bit values.
+                let block_bytes = match format {
+                    GpuWeightFormat::Q8_0 => 34usize,
+                    _ => 18usize,
+                };
+                let bytes: Vec<u8> = (0..n_out * (n_in / 32) * block_bytes)
+                    .map(|index| if index % block_bytes < 2 { 0x00 } else { 0x21 })
+                    .collect();
+                let bytes = if transposed {
+                    crate::vulkan::q8_layout::transpose_q8_0_weight(&bytes, n_in, n_out)
+                } else {
+                    bytes
+                };
+                let bindings = graph
+                    .ops
+                    .bind_weight_buffers_mode_layout(
+                        &[graph.buffers.upload(&bytes).expect("weight")],
+                        &[format],
+                        GpuMatmulMode::Prepared,
+                        if transposed {
+                            GpuWeightLayout::Transposed
+                        } else {
+                            GpuWeightLayout::Native
+                        },
+                    )
+                    .expect("binding");
+                let input = ArenaRegion {
+                    offset: graph.layout.h1.offset,
+                    size: rows * n_in * 4,
+                };
+                let output = ArenaRegion {
+                    offset: graph.layout.qkv.offset,
+                    size: rows * n_out * 4,
+                };
+                let record = |commands: &TokenCommands<'_>| {
+                    graph.ops.record_weight_matmul_rows(
+                        commands,
+                        bindings,
+                        input,
+                        graph.layout.q8,
+                        graph.layout.q8_scales,
+                        graph.layout.q4_1_sums,
+                        graph.layout.q8k,
+                        graph.layout.q8k_scales,
+                        &[(output, n_out, n_out * 4)],
+                        n_in,
+                        rows,
+                        n_in,
+                    )
+                };
+                for _ in 0..3 {
+                    let commands = TokenCommands::begin(context).expect("command buffer");
+                    record(&commands).expect("record");
+                    commands.submit_and_wait().expect("submit");
+                }
+                let mut best = f64::INFINITY;
+                for _ in 0..5 {
+                    let commands = TokenCommands::begin(context).expect("command buffer");
+                    for _ in 0..8 {
+                        record(&commands).expect("record");
+                    }
+                    let started = std::time::Instant::now();
+                    commands.submit_and_wait().expect("submit");
+                    best = best.min(started.elapsed().as_secs_f64() * 1000.0 / 8.0);
+                }
+                best
+            };
+
+        println!(
+            "
+tiled matmul, {rows} rows"
+        );
+        println!(
+            "format / layout          n_in    n_out     weight  workgroups  per call     GMAC/s"
+        );
+        let mut report = |label: &str, n_in: usize, n_out: usize, ms: f64| {
+            let mac = 2.0 * rows as f64 * n_in as f64 * n_out as f64 / 1e9;
+            let weight = n_in as f64 * n_out as f64 * 0.5625 / 1e6;
+            // One workgroup per 64 output columns and 32-row token tile.
+            let groups = n_out.div_ceil(64) * rows.div_ceil(32);
+            println!(
+                "{label:24} {n_in:6} {n_out:6} {weight:8.1} MB {groups:10} {ms:8.3} ms {:9.0}",
+                mac / ms * 1000.0
+            );
+        };
+        // The three Q4_0 rows separate the possible limits: the first is the
+        // real shape, the second keeps the workgroups and shrinks the weight
+        // until it fits in the cache, and the third keeps the weight small
+        // but leaves the device half empty.
+        report(
+            "Q4_0 native (real)",
+            3584,
+            10752,
+            measure(3584, 10752, GpuWeightFormat::Q4_0, false),
+        );
+        report(
+            "Q4_0 native (cached)",
+            512,
+            10752,
+            measure(512, 10752, GpuWeightFormat::Q4_0, false),
+        );
+        report(
+            "Q4_0 native (underfilled)",
+            3584,
+            1024,
+            measure(3584, 1024, GpuWeightFormat::Q4_0, false),
+        );
+        report(
+            "Q8_0 native (real)",
+            3584,
+            10752,
+            measure(3584, 10752, GpuWeightFormat::Q8_0, false),
+        );
+        report(
+            "Q8_0 transposed (real)",
+            3584,
+            10752,
+            measure(3584, 10752, GpuWeightFormat::Q8_0, true),
+        );
     }
 
     /// The host reference for one FLUNG layer.

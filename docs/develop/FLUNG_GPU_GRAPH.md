@@ -137,11 +137,11 @@ dispatch** 会让设备吃不饱（一次 submit 1.35 s），去掉拆分后一�
 | 路径 | 64 step 总耗时 | reply IDs |
 |---|---|---|
 | 逐算子（`RMI_FLUNG_DEVICE_GRAPH=0`） | 258.6 s | `[9707, 0, 2585, 646, 358, 7789, 498, 3351, 30]` |
-| 设备图（默认） | **78.6 s** | `[9707, 0, 2585, 646, 358, 7789, 498, 3351, 30]` |
+| 设备图（默认，含并行 top-p 与 argmax） | **63.0 s** | `[9707, 0, 2585, 646, 358, 7789, 498, 3351, 30]` |
 
 **两条路径的 token 完全一致**，而且与官方 BF16 CPU 参考（`Hello! How can I assist you
-today?`）一致。64 步端到端 **3.29×**；单步 forward 从 2.59 s 降到 0.92 s。设备图
-内部的时间分布（`RMI_FLUNG_PROFILE=1`）：
+today?`）一致。64 步端到端 **4.2×**（对同权重的 CPU 路径是 **9.9×**：612.5 s → 61.8 s）；
+单步 forward 从 2.59 s 降到 0.92 s。设备图内部的时间分布（`RMI_FLUNG_PROFILE=1`）：
 
 ```text
 [flung-profile] modulation=0.072s
@@ -162,6 +162,77 @@ prompt（`"Hello! Reply briefly."`）和 10 个 token 的 prompt（`"Hello!"`）
 CPU BF16 路径上同一个 prompt 换 `--stable-stop 4`（6 步收敛）也会从 `7789` 变成
 `1492`。**对比两条路径时必须用同一个 prompt**，否则会误判成数值差异。
 
+### 设备步的时间都在哪
+
+一步 128 token 的 denoise 在设备上是 792 ms。这 792 ms 不是均匀分给 34 层的：把它按
+算子拆开（`vulkan::flung::tests::device_step_attribution`，把 `record_layer` 真正录的
+算子组逐个计时，每组重复 8 次录进一条 command buffer，取 5 次里的最快值）：
+
+| 算子组 | 每次 | 次数 | 合计 | 占比 |
+|---|---|---|---|---|
+| 调制 LayerNorm | 0.033 ms | 68 | 2.2 ms | 0.3% |
+| **QKV 投影** | **5.514 ms** | 34 | **187.5 ms** | **23.7%** |
+| QK RMSNorm + RoPE | 0.125 ms | 34 | 4.3 ms | 0.5% |
+| attention（写 K/V + scores + softmax + values） | 0.593 ms | 34 | 20.2 ms | 2.6% |
+| **output 投影** | **1.525 ms** | 34 | **51.8 ms** | **6.5%** |
+| 门控残差（scale + add） | 0.025 ms | 68 | 1.7 ms | 0.2% |
+| **MLP gate + up 投影** | **4.179 ms** | 68 | **284.2 ms** | **35.8%** |
+| SwiGLU 乘积 | 0.043 ms | 34 | 1.5 ms | 0.2% |
+| **MLP down 投影** | **4.366 ms** | 34 | **148.5 ms** | **18.7%** |
+| **output head** | **75.580 ms** | 1 | **75.6 ms** | **9.5%** |
+| 合计 | | | 777.4 ms | **98.1%**（对得上整块 792.3 ms） |
+
+**五个 Q4_0 投影吃掉 747.6 ms = 94.4%**，其余算子加起来只有 29.8 ms。
+
+再看这五个投影的速率：
+
+| 投影 | 形状 | GMAC | GMAC/s | 权重 | 权重带宽 |
+|---|---|---|---|---|---|
+| QKV | 3584→10752 | 9.87 | 1789 | 21.7 MB | 3.9 GB/s |
+| output | 3584→3584 | 3.29 | 2156 | 7.2 MB | 4.7 GB/s |
+| MLP gate/up | 3584→9600 | 8.81 | 2108 | 19.4 MB | 4.6 GB/s |
+| MLP down | 9600→3584 | 8.81 | 2017 | 19.4 MB | 4.4 GB/s |
+| output head | 3584→151936 | 139.40 | 1844 | 306 MB | 4.1 GB/s |
+
+三个事实一起把方向定死了：
+
+1. **五个投影的速率几乎一样（1789–2156 GMAC/s）**，时间与算力严格成正比 ⇒ **没有
+   per-dispatch 的固定开销**在 matmul 路径上（此前"每次 dispatch 1.1 ms"的猜测是错的，
+   那个数只是算术）。
+2. **权重带宽只有 4 GB/s**，而这张卡有 400 GB/s ⇒ **不是带宽受限**。
+3. 3060 Ti 的 dp4a 峰值约 14.5 TMAC/s，我们只跑到 **1.8–2.2 TMAC/s（12–15%）** ⇒
+   **kernel 本身受限**。
+
+### 是访存受限吗？——不是
+
+第一反应是访存：tiled kernel 给每个 lane 一行输出、让它自己走那一行的 block，于是 warp
+读的是 64 个相隔一行的 sector。Q8_0 早就补了转置布局（`GpuWeightLayout::Transposed` +
+独立的转置 tiled kernel），仓库里 `src/vulkan/q8_layout.rs` 写得很清楚：*"The kernel was
+losing to its own access pattern, not to the memory system."* **Q4_0 没有孪生版本**，
+于是"给 Q4_0 补一个转置 kernel"看起来是最大的一笔。
+
+**这份数据否掉了它。** 三组对照（`vulkan::flung::tests::device_matmul_layout`，128 行）：
+
+| 形状 | n_in | n_out | 权重 | workgroup | 每次 | GMAC/s |
+|---|---|---|---|---|---|---|
+| Q4_0 真实形状 | 3584 | 10752 | 21.7 MB | 672 | 5.670 ms | **1740** |
+| **Q4_0 权重缩到 cache 内** | 512 | 10752 | 3.1 MB | 672 | 0.830 ms | **1697** |
+| Q4_0 欠填 | 3584 | 1024 | 2.1 MB | 64 | 1.118 ms | 841 |
+| Q8_0 原生 | 3584 | 10752 | 21.7 MB | 672 | 32.954 ms | 299 |
+| Q8_0 转置 | 3584 | 10752 | 21.7 MB | 672 | 18.298 ms | 539 |
+
+第二行和第一行只差权重大小（21.7 MB → 3.1 MB，进了 cache），workgroup 数一样，
+**速率只差 2.5%**。⇒ **访存完全不是瓶颈**，转置布局是访存优化，对 Q4_0 帮不上忙。
+第三行是另一个极端：64 个 workgroup 只填 2.3 个 SM，速率掉一半 —— 占用率有影响，
+但真实形状（672 个 workgroup，24/SM）本来就填得满。
+
+所以 Q4_0 tiled kernel 的 1740 GMAC/s（dp4a 峰值的 12%）是 **kernel 自身** 的性质：
+每个 block 每 lane 要 8 次 dp4a 之外还有几十条 unpack 的 ALU 指令，而 dp4a 在这张
+消费卡上只有 FP32 的 1/4 速率。**要再快只能改 unpack 的实现（改 shader）。**
+
+**结论**：FLUNG 的设备时间 ≈ 算术量 / 1740 GMAC/s，已经到这个 kernel 的上限；
+下一步要提速就得改 shader，而改 shader 在本机做不了（工具链，见下）。
+
 ### 数值契约的差异（已量化，但不改变 token）
 
 设备图和逐算子路径的数值契约确实不同：
@@ -180,6 +251,53 @@ CPU BF16 路径上同一个 prompt 换 `--stable-stop 4`（6 步收敛）也会�
 更快、也不占显存的 host 实现。
 
 要复现逐算子路径的行为：`RMI_FLUNG_DEVICE_GRAPH=0`。
+
+## 待办：Q4_0 tiled kernel 的 unpack（要改 shader）
+
+访存不是瓶颈（见上），所以能动的只有 unpack：每个 block 每 lane 要 8 次 dp4a 之外还有
+几十条 ALU 指令，而 dp4a 在消费卡上只有 FP32 的 1/4 速率。让 8 个 lane 合作 unpack 一个
+block（warp shuffle 后再分发）能把 ALU 摊薄，理论上能往 dp4a 峰值走。
+
+**这条已登记为 TODO**（`docs/develop/TODO.md` 的「Q4_0 tiled matmul 的 unpack
+摊薄」）。
+
+**前置条件**：本机没有 shader 工具链（`glslangValidator` / `spirv-dis` / `spirv-val` /
+`spirv-opt` 全缺），而 CI 会逐字节比对重编的 SPIR-V（`scripts/vulkan-shaders.sh
+check`，CI 用 Ubuntu 24.04 的 glslang 15.1.0）。本机 WSL 只有 22.04（glslang 11.8.0），
+版本对不上，逐字节比对必然失败。**所以这一项要在那台 Ubuntu 机器上做**，先跑一遍
+`check` 确认工具链对齐（98 个 shader 全部逐字节重建成功），再动 shader。
+
+预期收益上限：matmul 747.6 ms → 理论下限 ~90 ms（dp4a 峰值），实际能拿多少要看
+unpack 能摊薄多少。
+
+## host 侧的 top-p 排序（已并行化）
+
+一步 1.23 s 里，host 侧有 0.38 s：top-p 的 radix sort 0.15–0.26 s、expected-state 的
+稀疏累加 0.16 s、modulation 0.07 s。**top-p 那段是单线程的**（每行 151,936 个 logit 各自
+排序，128 行串行做），而 expected-state 的累加已经是并行的。
+
+每一行彼此独立，所以排序按行分给线程池：每个 worker 一份暂存（排序在行与行之间复用同一
+组缓冲），行内顺序不变，结果与串行版逐位相同。
+
+| | 串行 | 并行 |
+|---|---|---|
+| top-p（128 行） | 0.258 s | **0.028 s** |
+| expected_state（128 行，含 top-p） | 0.275 s | **0.038 s** |
+
+64 步端到端从 78.03 s 降到 **61.80 s**，reply token 不变。
+
+剩下的 host 侧：modulation 的 0.064 s（68 次单行 Q4_0 投影，一次一步）。
+
+**这 68 次投影不搬上设备。** 它们是 GEMV：每次读 21.7 MB 的权重，68 次共 1.47 GB，
+在 CPU 上是 23 GB/s（已经接近本机的内存带宽上限），而设备的**单行**路径是 dispatch
+受限的——仓库里 lm_head 的实测是设备 ~70 ms 对 CPU ~8 ms（`2048×184704` 的 GEMV）。
+把 68 个投影堆成一个 68 行的 GEMM 也不行：分组 kernel 每个权重算一份输出，堆 68 行
+只是把同一行算 68 遍。搬上设备还要多占 1.47 GB 显存（把 KV cache 从 2048 砍到
+1024），换来 6.6%。**留在 CPU 上。**
+
+argmax 也是每行独立的，一样按行分给线程池：128 行 × 151,936 个值的比较从单线程变成
+**0.005 s**。串行与并行的每行结果**逐位相同**（`row_probabilities` 是两者共用的函数，
+`the_parallel_top_p_rows_match_the_serial_ones` 钉住了这一点）。
 
 ## 环境变量
 
@@ -208,6 +326,9 @@ CPU BF16 路径上同一个 prompt 换 `--stable-stop 4`（6 步收敛）也会�
 
 - 8 GB 卡上设备图的权重就占 3.3 GB，KV cache 是唯一的线性增长项；上下文超过
   1024 token 时要重新算预算。
+- **设备步的 94% 在 Q4_0 matmul 上，而 matmul 只跑到 dp4a 峰值的 12–15%**；缺的是
+  Q4_0 的转置权重布局（Q8_0 有，Q4_0 没有）。这一项要新 shader，因此要先把本机的
+  shader 工具链对齐到 CI 的 glslang 15.1.0（见下）。
 - 设备图和逐算子路径的数值契约不同（见上）。当前 64 步的 token 一致，但换一个
   prompt 或换一个 `--steps` 就未必——FLUNG 的回复对噪声水平很敏感，对比时必须固定
   prompt 和步数。

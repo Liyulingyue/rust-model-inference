@@ -63,7 +63,7 @@ BF16 autocast 会产生 BF16 张量的边界做 BF16 round（投影输出、QK n
 | 文本生成 | GGUF BF16 | BF16 存储，F32 激活/累加，BF16 KV cache | `cpu` | 2-step/128-token 真实权重通过；同一 prompt 的 9 个 reply IDs 与 safetensors/官方完全相同 | 未实现 | CPU；`models/FLUNG-8B-BF16.gguf`，SHA-256 `23102cb6…94e75` | 已实现 / 通过 |
 | 文本生成 | GGUF Q4_0 | Q4_0 存储，F32 激活/累加，BF16 KV cache | `cpu` | 2-step/128-token 通过；首 token 由 “Hello” 变为 “Hi”，其余 8 个 reply IDs 相同；4-step 与 BF16 输出完全相同 | 未实现 | CPU；`models/FLUNG-8B-Q4_0.gguf`，SHA-256 `a6ea8fd7…c0dd3` | 已实现 / 通过（量化质量边界已记录） |
 | 文本生成 | GGUF Q4_0 | Q4_0 存储，F32 激活/累加，BF16 KV cache | `vulkan`（逐算子路径） | 严格 Vulkan 2-step/32、4-step/32、64-step/128 通过；输出与 BF16 相同 | 未实现 | 实际 backend=Vulkan；Q4_0 权重常驻，linear/attention/expected-state embedding 在设备；2-step ~7.1 s、4-step 11–18 s、64-step 213.8 s | 已实现 / 通过（Q4 常驻 + 预热/radix） |
-| 文本生成 | GGUF Q4_0 | Q4_0 存储，F32 激活/累加，**F32 KV cache** | `vulkan`（**持久设备图**） | 64-step/128 通过；reply IDs 与逐算子路径、BF16 CPU 参考完全相同（`[9707, 0, 2585, 646, 358, 7789, 498, 3351, 30]`） | `POST /v1/chat/completions` 通过（Q4_0 GGUF + `--compute vulkan`） | 实际 backend=Vulkan；34 层 + output head 录进一条 command buffer；64-step **78.6 s**（逐算子路径 258.6 s，3.29×）；数值契约是 F32 激活而非 BF16，64 步实测未改变 token | 已实现 / 通过（数值契约差异已记录，见 [FLUNG_GPU_GRAPH.md](FLUNG_GPU_GRAPH.md)） |
+| 文本生成 | GGUF Q4_0 | Q4_0 存储，F32 激活/累加，**F32 KV cache** | `vulkan`（**持久设备图**） | 64-step/128 通过；reply IDs 与逐算子路径、BF16 CPU 参考完全相同（`[9707, 0, 2585, 646, 358, 7789, 498, 3351, 30]`） | `POST /v1/chat/completions` 通过（Q4_0 GGUF + `--compute vulkan`） | 实际 backend=Vulkan；34 层 + output head 录进一条 command buffer；64-step **63.0 s**（逐算子路径 258.6 s，4.1×；同权重 CPU 路径 612.5 s，9.7×；CPU BF16 路径 729.8 s）；数值契约是 F32 激活而非 BF16，64 步实测未改变 token | 已实现 / 通过（数值契约差异已记录，见 [FLUNG_GPU_GRAPH.md](FLUNG_GPU_GRAPH.md)） |
 | 文本生成 | GGUF BF16 | BF16 存储，F32 激活/累加，BF16 KV cache | `vulkan` | 严格 Vulkan 2-step/32-token 运行通过 | 未实现 | 实际 backend=Vulkan；linear、attention、`expected_state` embedding 投影在设备；9 个 reply IDs 与 CPU 相同；约 535 s | 已实现 / 通过（性能未优化） |
 | HTTP 文本生成 | GGUF BF16 | BF16 存储，F32 激活/累加，BF16 KV cache | `cpu` | `POST /v1/chat/completions` 返回 `Hello! How can I help you today?`；`usage.prompt_tokens=13` | `/v1/chat/completions`；非流式，`stream=true` 明确 400 | CPU；响应 JSON 见下 | 已实现 / 通过 |
 | HTTP 文本生成 | GGUF Q4_0 / Vulkan | Q4_0 存储，F32 激活/累加，F32 KV cache | `vulkan` | `POST /v1/chat/completions` 返回 `Hello! How can I help you today?`；`usage.prompt_tokens=13`、`completion_tokens=9` | `/v1/chat/completions`；非流式，`stream=true` 返回 400 | 实际 backend=Vulkan，设备图 2048 token KV cache；响应 JSON 见下 | 已实现 / 通过 |
@@ -137,6 +137,26 @@ Hi! How can I help you today?
 只有首 token `Hello`（9707）变成 `Hi`（13048），其余 8 个 reply IDs 相同。4-step
 “capital of France” 的 7 个 reply IDs 与 BF16 完全相同。这说明 Q4_0 路径已经真实
 接线并可运行；首 token 的差异是量化对 2-step 决策的影响，不是加载/路由错误。
+
+### CPU 与 Vulkan 的对照（2026-12-10，RTX 3060 Ti 8 GB）
+
+同一份 Q4_0 GGUF、同一 prompt（`"Hello! Reply briefly."`）、同一 seed（1973）、
+同一 128-token 块：
+
+| 路径 | 64 步（`--stable-stop 0`） | 默认配方（`--stable-stop 4`） | reply IDs |
+|---|---|---|---|
+| CPU（8 线程） | 612.5 s | 38.7 s（5 次前向） | `[9707, 0, 2585, 646, 358, 7789, 498, 3351, 30]` |
+| Vulkan 逐算子 | 258.6 s | — | 同上 |
+| Vulkan 持久设备图 | **63.0 s** | **7.2 s**（6 次前向） | 同上 |
+
+**9.7×**（64 步）与 **5.4×**（默认配方），token 逐个相同。
+
+长 prompt 会越过设备图的 KV cache（8 GB 卡上 2048 token），这时整次生成回落到逐算子
+路径：2869 token 的 prompt 在逐算子路径上正常出文（11 个 reply token，2 次前向
+162.6 s），不会报错。
+设备图内部的时间分布（`RMI_FLUNG_PROFILE=1`）：设备 submit 0.765 s、top-p 0.028 s、
+expected-state 0.038 s、argmax 0.005 s、modulation 0.064 s。归因见
+[FLUNG_GPU_GRAPH.md](FLUNG_GPU_GRAPH.md) 的「设备步的时间都在哪」。
 
 ### HTTP
 
