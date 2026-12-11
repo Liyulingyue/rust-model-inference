@@ -217,6 +217,44 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
 
 ## Medium Priority
 
+- [ ] **`_ggml` 的 SiLU 只在 aarch64 上逐位，x86 上的口径没写清楚** —
+      ops/ 层的 `silu_ggml`（`src/ops/activation/silu.rs`）是 ggml 的**多项式** `exp`。
+      实测它与上游的 **ARM NEON** 和 **x86 AVX2+FMA** 路径**逐位相同**
+      （3.19M lane 随机样本 + `|x| = 86..130` 边界扫描 + 整组溢出 + 单 lane 溢出，
+      全部 0 差异）—— 上游这几个变体的系数与结合顺序其实一样，先前文档里"x86 用的是
+      不同的多项式"那句是**错的**，已改。
+
+      但"逐位"**只在 aarch64 上成立**。上游在 x86 上有四种互不相同的实现，仓库对的是
+      其中两种的**主体**。真实激活分布（N(0,3)，200 万样本）上测 silu **值**的逐位
+      不同比例：
+
+      | 上游构建 | 上游的 SiLU | 与仓库 `silu_ggml` 的差异 |
+      | --- | --- | --- |
+      | aarch64（NEON） | NEON 4-lane 组 + libm 尾巴 | 主体逐位相同；尾巴 1–3 个元素不同 |
+      | x86 AVX2 + FMA | AVX2 8-lane 组 + libm 尾巴 | 主体逐位相同；尾巴同理 |
+      | x86 SSE2（**无** FMA） | `MADD128` 未融合 | **0.46%** 的元素差 1 ULP |
+      | x86 纯标量（`-U__SSE2__`） | 整个落到 libm `expf` | **26.6%** 的元素不同，最大相对差 3.3e-7 |
+      | x86 AVX512 | `_mm512_scalef_ps` | 结构不同，仓库无对应实现 |
+
+      ⇒ **"x86 上还没有一份逐位 ggml SiLU"这个说法本身是错的** —— x86 上没有一个
+      "逐位 ggml SiLU"可对。要做的是把口径写清楚，三件事：
+
+      1. **修 `tools/oracle/nemotron3_nano/build_oracle.sh` 的那句注释** —— 它写着
+         "On x86 the build is scalar-only ... so the reference matches this
+         repository's scalar path bit for bit"，但它只关了 `GGML_SSE42`（那是 SSE4.2），
+         **SSE2 是 x86-64 基线、cmake 关不掉** ⇒ 那个构建在 x86 上走的是上游的 **SSE2**
+         路径，仓库走融合多项式，两侧**本就不逐位**。要么加 `-U__SSE2__`（照
+         `tools/oracle/shared/build_llama_oracle.sh` 那样），要么把那句注释改对。
+      2. **在 `SUPPORTED_MODELS.md` 里把 nemotron 的逐位口径限定为 aarch64**
+         （30B 那条 oracle 要求两侧都在 `-march=armv8.2-a+dotprod` 下编译，是
+         aarch64；4B 写的是"Q8_0 标量路径"）。
+      3. **尾巴那 1–3 个元素**（上游用 libm、仓库用多项式）在 aarch64 上也存在 ——
+         当初逐位过了是因为那些长度恰好都能被 4 整除、没有尾巴。**这是巧合不是保证**，
+         换个维度就会露出。
+
+      这条属于 ops/ 层（`silu_ggml_inplace` 已经在那里），不属于任何模型目录。
+      详见 [`GGML_PARITY_BOUNDARY.md`](GGML_PARITY_BOUNDARY.md) 的「口径：`_ggml` 的
+      SiLU 只在 aarch64 上是「逐位」的，x86 上没有这个说法」。
 - [ ] **Iris 的默认画布窗口淘汰、长交互会话数值对照与非方形参考图仍未覆盖** — 2026-12-09
       从上一条拆出。上一条覆盖的是「固定输入的短 rollout 数值对照、请求处理与传输」，
       以下三项是它明确留下的边界（见 `tools/oracle/abot_world_iris/validation.md` 的
