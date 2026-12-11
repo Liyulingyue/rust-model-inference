@@ -78,7 +78,7 @@ copies that the official model class ignores.
 `--compute auto` lets the shared linear-projection path use Vulkan when the
 binary is built with `--features vulkan`; mel, convolutions, attention and
 decoding remain on the CPU. Strict `--compute vulkan` is rejected because
-the model has no complete device path. On a 2× NVIDIA L20 host the device
+the model has no complete device path. On the local NVIDIA GPU the device
 path reproduces the CPU transcript exactly. The first request is slower than
 the CPU (5.47 s against 4.88 s per HTTP request, because the weights still
 have to be transposed on the host and copied over), and the steady state is

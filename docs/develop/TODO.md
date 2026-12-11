@@ -4007,10 +4007,10 @@ DSpark 行与 `tools/oracle/dspark/README.md`。若结论是「设备更快」�
 `src/models/cohere_asr_v2/` 与
 `tools/converter/cohere_transcribe/` 已合进本仓库（PR #351）：BF16/F16/F32/Q8_0/
 Q4_0/Q4_K 六格式真权重 CPU CLI + JSON HTTP 通过，官方 28 样本 × 2 模式 56/56；
-Auto 的 Vulkan 共享投影在 2× NVIDIA L20 上真的跑起来且文本与 CPU 一致。
+Auto 的 Vulkan 共享投影在本机 NVIDIA GPU 上真的跑起来且文本与 CPU 一致。
 剩下四块。
 
-**已知的数**（本机 2× NVIDIA L20 / 48 核 / Linux，`release-fast --features vulkan`，
+**已知的数**（本机 NVIDIA GPU / 48 核 / Linux，`release-fast --features vulkan`，
 `artifacts/jfk.wav`，16 线程）：
 
 | 档 | GGUF 大小 | CLI transcribe | 文本 |

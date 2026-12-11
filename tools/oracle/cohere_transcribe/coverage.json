@@ -37,7 +37,7 @@
       "auto",
       "F32",
       "implemented (shared linear projections on the device, the rest on the CPU)",
-      "pass on this host (NVIDIA L20, int8 dot product: supported; text identical to the CPU run; 5.14 s cold against 3.93 s on the CPU)",
+      "pass on this host (NVIDIA GPU, int8 dot product: supported; text identical to the CPU run; 5.14 s cold against 3.93 s on the CPU)",
       "pass on this host (multipart 200 and base64 JSON 200, text identical to the CPU server; 5.47 s cold, then 2.65 s and 2.29 s against 4.26 s and 3.48 s on the CPU)",
       "same text as the CPU run; the device path is slower on the first request and faster in the steady state",
       "validation.md#device-path-after-the-weight-upload-rework"

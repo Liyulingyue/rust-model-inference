@@ -4,7 +4,7 @@ Status: **Experimental / partial adaptation**. BF16, F16, F32, Q8_0, Q4_0
 and Q4_K exports all reproduce the fixed 35-token sample through the CLI and
 the JSON HTTP endpoint. BF16 multipart HTTP also passes. The checkpoint's
 28-sample × 2-mode matrix is 56/56 exact with the production dither. Auto's
-Vulkan projection path has now run on a real device (2× NVIDIA L20) and
+Vulkan projection path has now run on a real device (the local NVIDIA GPUs) and
 reproduces the CPU text exactly. After the weight-upload rework described
 below, the device path costs 5.14 s on the cold CLI run against 3.93 s on
 the CPU, and it wins in steady state (2.3 s against 3.5 s per HTTP request);
@@ -55,10 +55,10 @@ The device rows were measured on a second host, see
 Measured CLI/HTTP timings and peak RSS are in
 [`performance.json`](performance.json).
 
-## Re-verification on a Linux host (2× NVIDIA L20)
+## Re-verification on a Linux host (NVIDIA GPUs)
 
 The author host had no Vulkan device, so the device rows were measured on a
-second machine: 2× NVIDIA L20 (AD102GL), 48 threads, Linux, Rust 1.99.1,
+second machine: 2× NVIDIA GPUs, 48 threads, Linux, Rust 1.99.1,
 `release-fast` build with `--features vulkan`.
 
 The checkpoint in `models/cohere-transcribe-2.0` carries the pinned SHA256
@@ -72,13 +72,13 @@ The checkpoint in `models/cohere-transcribe-2.0` carries the pinned SHA256
 | CLI, `artifacts/jfk.wav` (11.0 s), 16 threads | BF16 transcribe 5.04 s, Q8_0 4.32 s, Q4_K 3.69 s; the text matches the CPU reference run |
 | HTTP multipart `/v1/audio/transcriptions` | 200, exact text |
 | HTTP base64 JSON `/v1/audio/transcriptions_json` | 200, exact text |
-| `--compute auto` on the device | `[GPU] Vulkan device: NVIDIA L20 (int8 dot product: supported, shader f16: supported)`; the text matches the CPU run; load 5.52 s, transcribe 15.03 s against 5.04 s on the CPU |
+| `--compute auto` on the device | the device is picked up as an NVIDIA GPU (int8 dot product: supported, shader f16: supported); the text matches the CPU run; load 5.52 s, transcribe 15.03 s against 5.04 s on the CPU |
 | `cargo test --profile release-fast --lib` | 2172 passed, 0 failed, 157 ignored |
 | `cargo clippy --features vulkan` | no new error; the 9 errors are pre-existing in untouched files |
 
 Two things this host settles and the author host could not:
 
-- The device path really runs. The shared linear projections go to the L20,
+- The device path really runs. The shared linear projections go to the device,
   the mel front end, the convolutions, the attention and the greedy loop stay
   on the CPU, and the transcript is identical to the CPU run.
 - The device path is **slower** for this model: 15.03 s against 5.04 s on the
