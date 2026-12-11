@@ -1159,6 +1159,19 @@ impl DenseVulkanSession {
         }
     }
 
+    /// Read back the last row's post-`output_norm` hidden state.
+    ///
+    /// `forward_chunk` records the output norm into `layout.normed` even
+    /// when the LM head is skipped, so the hidden state is available after
+    /// a `project_logits = false` chunk. The result is copied out of the
+    /// arena mapping because the caller owns it beyond the next dispatch.
+    pub(crate) fn read_hidden(&self) -> Result<Vec<f32>, VulkanError> {
+        Ok(self
+            .ops
+            .read_f32(self.layout.normed, self.config.n_embd)?
+            .to_vec())
+    }
+
     fn record_weights(
         &self,
         commands: &TokenCommands<'_>,
