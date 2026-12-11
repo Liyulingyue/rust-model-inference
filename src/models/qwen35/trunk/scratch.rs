@@ -208,7 +208,9 @@ impl Qwen35Scratchpad {
                 vulkan_output: None,
                 #[cfg(feature = "vulkan")]
                 vulkan_layers: None,
+                #[cfg(feature = "vulkan")]
                 vulkan_moe: None,
+                #[cfg(feature = "vulkan")]
                 vulkan_attn: None,
             }
         });
