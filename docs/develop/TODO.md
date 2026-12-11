@@ -16,6 +16,50 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
 
 ## High Priority
 
+- [ ] **Qwen4 的设备路径只搬了一部分，而只搬一部分在统一内存上是亏的** —
+      2026-12-11 实测（aarch64 20 核，NVIDIA GB10 统一内存，91.3 GB 单一 heap）：
+      设备路由专家让 MoE 段 30.1 → **22.9 ms/token**（−24%），但设备每 token 读
+      1.09 GB 专家权重**把 host 的权重挤出缓存**，host 的注意力慢 4.9 ms、
+      hyper-connection 慢 4.1 ms → 端到端持平或更慢。设备注意力档 70.4 ms/token
+      对 CPU 档 71.5 ms/token（min 值）。
+      **推论：要么整层上设备，要么不搬。** 整层的方案与步骤见
+      [整层上设备](../../tools/oracle/qwen4/vulkan-whole-layer.md)：一次提交覆盖多层，
+      中间结果留在设备上（专家权重 1.09 GB/token 一次读完是 3 ms，现在是 22 ms；
+      一次提交读 855 MB 能跑 365 GB/s，每层 26.7 MB 只有 49 GB/s）。
+      **前提是先共享 arena**：HC、路由专家、recurrent 层、注意力投影现在各有自己的
+      runtime 与 arena，中间结果无法从一个传给下一个，这是当前最大的一块。
+      另有一处数值前提：Qwen4 的 QSA 稀疏注意力的数学（归一化、RoPE、KV cache、
+      块选择、cache 上的归约）还在 host，块数每个 token 不同，host 与设备要按同样的
+      规则算。
+- [ ] **Qwen4 的 recurrent（GDN）层已在设备上，但还没有接进 forward** —
+      2026-12-11：设备跑投影、卷积、delta rule 与输出投影，状态留在设备（状态
+      85 MB/token，来回搬比层本身还贵），合成夹具里与 host **逐位相同**
+      （worst_max_abs = 0.0）。Qwen4 的 GDN 与 Qwen3.5 的差两处，已在 kernel 上处理：
+      输出门是 **sigmoid**（Qwen3.5 是 silu，kernel 加了门模式作为 push constant）、
+      query/key 用 **legacy L2 归一化**（`x / sqrt(sum(x^2) + eps)`，等于 kernel 的
+      第二相位）。
+      **不接进去的理由**：recurrent 层现在完全在 host 上，单独搬上设备而不同专家合并到
+      同一次提交，只是多一次往返，收益是负的 → 等共享 arena（上一条）。
+      **另一个缺口**：draft block 会把 recurrent 层再跑一遍，状态要能退回去；host 有
+      shadow state，设备没有。
+- [ ] **Qwen4 的设备路径的验收只能走统计口径** —
+      设备 MoE 输出与 host 的最大绝对差 2.6e-06（int8 dot 的归约顺序），760 步里
+      311 步 top-8 完全相同；文本与 host 前十余 token 相同、之后分叉（残差经 PLE 的
+      符号门放大）。**不能要求整段文本逐字相同**，门禁要用统计口径
+      （`tools/oracle/qwen4/compare_moe_routing.py` 按 `(name, layer, step)` 对拍）。
+      设备注意力投影与设备 recurrent 层是逐位相同的（夹具 worst_max_abs = 0.0）。
+- [ ] **保活默认关闭：它让设备每层快 50–90 µs，但墙钟不动** —
+      2026-12-11：设备有 **16 条 compute queue**，保活可以用自己的 queue 与真实工作
+      真正并行。夹具上重复读从 39.7 涨到 41.0 GB/s；真模型上设备每层快 50–90 µs，
+      但保活排队与等待的开销正好抵消。
+      **它证明了一件有用的事**：设备空着会掉频（轮间空转 1 ms 后从 220 GB/s 掉到
+      16.9 GB/s），但**填满设备本身要花时间**，所以「让设备别闲下来」不是解法，
+      颗粒度才是。代码保留（`RMI_QWEN4_KEEPALIVE_ROUNDS`，默认 0）；设备的第二条
+      queue 是将来真并行的基础。
+- [ ] **等 fence 的自旋等待在这个驱动上不可用** —
+      2026-12-11：`get_fence_status` 轮询与零超时 `wait_for_fences` 轮询**都会把暖机
+      搞坏**（读到脏数据，期望 32 差 32）；暖机一坏整个 Vulkan 设备被禁用，进程静默
+      退回 CPU。这个驱动上 fence 的状态查询不可信。改动已回退，**不要重试这条路**。
 - [ ] **Idol 设备路径的投影 CPU 复核把校验成本全压在 CPU 上** —
       2026-11-27 实测：一步 / 32768 高斯 / seed 42，设备路径比无复核的旧 head
       **慢 47%**（148.8 s → 218.5 s），全部落在 conditioning（73.6 s → 138.4 s）。

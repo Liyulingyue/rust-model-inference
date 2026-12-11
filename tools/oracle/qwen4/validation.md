@@ -253,6 +253,63 @@ Oracle 32+32 image ubatch 下存在两行 PLE hash 差异；单一 64 行 image 
 - 测量的一个坑：两个推理进程同时跑会把数字抬高 38%（forward wall 74.1 → 102.8 ms），
   计时必须串行。
 
+## aarch64 + NVIDIA：设备路由专家、设备注意力与设备 recurrent 层（2026-12-11）
+
+同一台机器（aarch64 20 核，NVIDIA GB10 统一内存，91.3 GB 单一 heap，compute family 16 条
+queue），Qwen4-35B-A3B 官方 FP8 → Q8_0（41 层，10 层稠密注意力 + 31 层 GDN）。
+
+### 设备路由专家（`RMI_QWEN4_VULKAN_MOE=1`）
+
+- 专家表整表常驻设备（每层 855 MB，41 层 34.2 GB），router 与 top-8 全在设备上，
+  host 看不到一个 token 选了哪些专家；shared expert 由 host 算，**用 host 路径同一段代码**
+  （`add_shared_expert`），两边是同一个数。
+- **路径曾经是错的，两处**：归约只算了第 0 行（prefill 17 行读脏数据 → 同 build 同提示两次
+  跑出的文本不同）；以及少了 shared expert（第一层后残差差 0.47 → 文本从第一个 token 分叉）。
+  修好后同 build 同提示两次跑的文本确定相同。
+- 数值：设备与 host 的 MoE 输出最大绝对差 **2.6e-06**（int8 dot 的归约顺序，不是逐位相同）；
+  760 步里 311 步 top-8 完全相同。文本与 host 前十余 token 相同、之后分叉（残差经 PLE 的
+  符号门放大）→ 这条路径只能走统计口径的门禁，不能要求整段文本逐字相同。
+- 性能（16 token，串行跑）：MoE 段 30.1 → **22.9 ms/token**（−24%），但 host 的注意力慢了
+  4.9 ms、hyper-connection 慢了 4.1 ms，**端到端持平或更慢**。原因不是抢带宽（host 线程
+  狂读内存只让设备掉 13%），而是**缓存**：设备每 token 读 1.09 GB 专家权重，把 host 的权重
+  挤出缓存。**在统一内存的机器上，只搬一部分是亏的。**
+
+### 设备注意力投影（`RMI_QWEN4_VULKAN_ATTN=1`）
+
+- 只搬 Q/K/V 的投影；归一化、RoPE、KV cache 与 cache 上的归约留在 host。
+- **合成夹具里设备的 q/k/v 与 host 逐位相同**（worst_max_abs = 0.0，rows = 1 与 2）。
+- 真模型（min 值）：设备注意力档 **70.4 ms/token**，CPU 档 71.5 ms/token。原因不是算子，
+  是每层一次设备往返（452 µs）比 host 侧同样的投影（340 µs）贵。
+
+### 设备 recurrent 层（GDN）
+
+- 41 层里 31 层是 GDN。设备跑投影、卷积、delta rule 与输出投影，状态留在设备
+  （状态 85 MB/token，来回搬比层本身还贵）。
+- Qwen4 的 GDN 与 Qwen3.5 的差两处：输出门是 **sigmoid**（Qwen3.5 是 silu，kernel 加了门
+  模式作为 push constant）、query/key 用 **legacy L2 归一化**（`x / sqrt(sum(x^2) + eps)`，
+  等于 kernel 的第二相位）。输出归一化、delta rule、beta 的 sigmoid、alpha 的 softplus 相同。
+- **合成夹具里与 host 逐位相同**（worst_max_abs = 0.0）。**但还没有接进 forward**：单独接
+  进去只是多一次往返，它要与专家合并到同一次提交才有收益。
+
+### 试过但没有走通的路
+
+- **自旋等 fence**：`get_fence_status` 轮询与零超时 `wait_for_fences` 轮询**都会把暖机
+  搞坏**（读到脏数据，期望 32 差 32），而暖机一坏整个 Vulkan 设备被禁用、进程静默退回
+  CPU。这个驱动上 fence 的状态查询不可信，改动已回退。
+- **保活**（设备 16 条 queue，保活用自己的 queue 与真实工作并行）：夹具上重复读从
+  39.7 涨到 41.0 GB/s，真模型上设备每层快 50–90 µs 但**墙钟不动** → 默认关闭
+  （`RMI_QWEN4_KEEPALIVE_ROUNDS=0`）。它证明设备空着会掉频，但填满设备本身要花时间。
+- **颗粒度**：一次提交读 855 MB 能跑 365 GB/s，每轮一次提交 220 GB/s，空转 1 ms 后
+  16.9 GB/s。真模型每层只读 26.7 MB → 49 GB/s，每层 0.54 ms 里只有 0.11 ms 是真的读，
+  **0.43 ms 是唤醒与调度**。所以下一步是「一次提交覆盖多层」。
+
+### 回归
+
+- 全量单测：改动前后 **2273 passed / 7 failed**，失败名单**逐条一致**（那 7 项是 rope 的
+  1 ulp、nemotron 的 SSM 差 6144 ulp，与 Qwen4 无关；基线 038157fb 上同样失败）。
+- **host 路径逐位无回归**：共享代码里的 shared expert 被提取成函数后，用基线与当前的
+  二进制跑同提示同 seed 的 24 token greedy，**文本完全相同**。
+
 ## 未验证
 
 - 本仓库转换器输出的 F32/F16/Q4_K/Q5_K/Q6_K 真实主模型推理（目前只有合成夹具）；
