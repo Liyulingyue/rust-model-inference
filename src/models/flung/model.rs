@@ -1101,12 +1101,18 @@ impl<'a> FlungModel<'a> {
                     .context()
                     .map_err(|error| format!("FLUNG Vulkan context: {error}"))?
                 {
-                    let runtime = AttentionRuntime::new(
-                        context,
-                        (BLOCK_SIZE * d, MAX_CONTEXT * d),
-                    )
-                    .map_err(|error| format!("FLUNG Vulkan attention: {error}"))?;
-                    *slot = Some(runtime);
+                    // The strict policy has to fail loudly; the automatic one
+                    // falls back to the host, which is what it did when the
+                    // runtime was built at load.
+                    match AttentionRuntime::new(context, (BLOCK_SIZE * d, MAX_CONTEXT * d)) {
+                        Ok(runtime) => *slot = Some(runtime),
+                        Err(error) if self.policy == ComputePolicy::Auto => {
+                            eprintln!("[flung] Vulkan attention unavailable: {error}");
+                        }
+                        Err(error) => {
+                            return Err(format!("FLUNG Vulkan attention: {error}"))
+                        }
+                    }
                 }
             }
             match slot.as_mut() {
