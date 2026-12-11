@@ -235,6 +235,27 @@ mod tests {
     }
 
     #[test]
+    fn q4_1_float_entry_points_use_the_q8_1_offset_sum() {
+        let weight = q4_1_uniform_block(0.0, 1.0, 0);
+        let kernel = Q4_1Kernel::new(&weight, 32, 1);
+        let input = [1.0; 32];
+        let mut levels = [0; 32];
+        let mut scales = [0.0; 1];
+        crate::ops::quant::q8_0::quantize_q8_0_into(&input, 32, &mut levels, &mut scales);
+        let mut direct = [0.0];
+        kernel.forward(&input, &mut direct, 32, 1);
+        let mut prepared = [0.0];
+        kernel.forward_prepared(&input, &levels, &scales, None, &mut prepared, 32, 1, 0, 1);
+        let mut raw_q8 = [0.0];
+        kernel.forward_prequantized(&levels, &scales, &mut raw_q8, 32, 1, 0, 1);
+        // Q8_1 stores F16(unrounded_scale * sum(levels)), not
+        // F16(scale) * sum(levels) as in the raw Q8_0 API.
+        assert!((direct[0] - 32.0).abs() < 1e-6);
+        assert!((prepared[0] - 32.0).abs() < 1e-6);
+        assert!((raw_q8[0] - 31.998_047).abs() < 1e-6);
+    }
+
+    #[test]
     fn q4_1_embedding_row_reads_the_scale_and_the_minimum() {
         // Two blocks: the first carries a nibble pattern, the second a
         // constant one. The lookup dequantizes as `d * q + m`.

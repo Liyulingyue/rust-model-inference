@@ -1234,7 +1234,7 @@ pub fn run_qwen35_family_multimodal_logits(
     let mut llm = HybridTextModel::from_source(llm_source)
         .map_err(|error| format!("Failed to parse Qwen3.5 model: {error}"))?;
     let max_seq = (prompt_tokens.len() + 1)
-        .min(llm.trunk().config.n_ctx)
+        .min(llm.trunk().config.context_limit())
         .min(max_context);
     let prompt_embd = inject_vision_embeddings(
         llm.trunk(),
@@ -1244,6 +1244,12 @@ pub fn run_qwen35_family_multimodal_logits(
         n_vis_tokens,
         llm.trunk().config.n_embd,
     )?;
+    let ple_media_token = llm
+        .trunk()
+        .config
+        .qwen4
+        .as_ref()
+        .map(|q4| q4.ple_media_token());
     let t0 = std::time::Instant::now();
     let mut session = HybridSession::new_with_prefill_batch_size(
         &mut llm,
@@ -1251,6 +1257,14 @@ pub fn run_qwen35_family_multimodal_logits(
         prefill_batch_size,
         std::sync::Arc::clone(&pool),
     )?;
+    if let Some(media_token) = ple_media_token {
+        for id in &mut prompt_ids {
+            if *id == image_token_id_u32 {
+                *id = media_token;
+            }
+        }
+        session.set_forward_tokens(&prompt_ids);
+    }
     let logits = session.step(&prompt_embd, prompt_tokens.len(), &prompt_positions)?;
     Ok((logits, t0.elapsed()))
 }
@@ -1504,6 +1518,7 @@ pub(super) fn run_multimodal_with_video_ref(
     }
     if arch != "qwen35"
         && arch != "qwen35moe"
+        && arch != "qwen4exp"
         && arch != "qwen3vl"
         && arch != "edge0"
         && arch != "sensenova_loop"
@@ -1520,6 +1535,18 @@ pub(super) fn run_multimodal_with_video_ref(
         && (mtp_draft > 0 || dspark_model.is_some() || ngram_draft > 0)
     {
         return Err("speculative decoding requires a text-only prompt".into());
+    }
+
+    if arch == "qwen4exp" && mtp_draft > 0 {
+        if crate::compute::ComputePolicy::legacy() == crate::compute::ComputePolicy::Vulkan {
+            return Err(
+                "Qwen4 --mtp-draft requires --compute cpu or auto; strict Vulkan is unsupported"
+                    .into(),
+            );
+        }
+        if temperature != 0.0 {
+            return Err("--mtp-draft needs greedy decoding (--temp 0)".into());
+        }
     }
 
     let is_video = video_path.is_some();
@@ -2027,19 +2054,26 @@ pub(super) fn run_multimodal_with_video_ref(
     } else {
         0
     };
-    let max_seq = (prompt_rows + max_tokens + mtp_overhead)
-        .min(config.n_ctx)
-        .min(max_context);
+    let context_limit = config.context_limit().min(max_context);
+    let requested = prompt_rows
+        .checked_add(max_tokens)
+        .and_then(|rows| rows.checked_add(mtp_overhead))
+        .ok_or("generation context length overflow")?;
+    if config.qwen4.is_some() && requested > context_limit {
+        return Err(format!(
+            "Qwen4 needs {requested} tokens, exceeds context limit {context_limit}"
+        ));
+    }
+    let max_seq = requested.min(context_limit);
+    let ple_media_token = config.qwen4.as_ref().map(|q4| q4.ple_media_token());
     let mut all_tokens = prompt_tokens.clone();
 
     if mtp_draft > 0 && dspark_drafts == 0 {
         // The draft head embeds the prompt tokens itself, so it needs the
         // token ids: the vision path, whose prompt rows are projected
         // embeddings, cannot use it.
-        if llm.trunk().mtp.is_none() {
-            return Err(
-                "--mtp-draft needs a checkpoint with an MTP draft head (Qwen3.5 dense)".into(),
-            );
+        if !llm.trunk().has_mtp_head() {
+            return Err("--mtp-draft needs a checkpoint with an MTP draft head".into());
         }
         if temperature > 0.0 {
             return Err("--mtp-draft needs greedy decoding (--temp 0)".into());
@@ -2108,10 +2142,26 @@ pub(super) fn run_multimodal_with_video_ref(
 
         let decode_embedding;
         let embeddings = if step == 0 {
+            // Qwen4's PLE hash reads the prompt's token ids; vision rows use
+            // the image placeholder that the model hashes in their place.
+            if let Some(media_token) = ple_media_token {
+                let ids: Vec<_> = prompt_tokens
+                    .iter()
+                    .map(|&token| {
+                        if image_token_id == Some(token) {
+                            media_token
+                        } else {
+                            token as u32
+                        }
+                    })
+                    .collect();
+                session.set_forward_tokens(&ids);
+            }
             prompt_embd.as_slice()
         } else {
             let token_id = u32::try_from(tokens[0])
                 .map_err(|_| format!("invalid negative token id {}", tokens[0]))?;
+            session.set_forward_tokens(&[token_id]);
             decode_embedding = session.embed_tokens(&[token_id])?;
             decode_embedding.as_slice()
         };
@@ -2465,32 +2515,35 @@ mod tests {
 
     #[test]
     fn mtp_cannot_prefill_from_image_pad_ids() {
-        let source = MetadataOnly(crate::core::tensor::MetaValue::String("qwen35".into()));
-        let result = run_multimodal_with_video_ref(
-            &source,
-            Path::new("model.gguf"),
-            None,
-            Some(Path::new("image.png")),
-            None,
-            None,
-            "describe",
-            4,
-            0.0,
-            1,
-            4,
-            64,
-            1.0,
-            Some(false),
-            None,
-            2,
-            None,
-            0,
-            crate::core::ngram::NGRAM_SIMPLE_SIZE_N,
-            &crate::prompt::jinja::Options::default(),
-        );
-        assert_eq!(
-            result.unwrap_err(),
-            "speculative decoding requires a text-only prompt"
-        );
+        for arch in ["qwen35", "qwen4exp"] {
+            let source = MetadataOnly(crate::core::tensor::MetaValue::String(arch.into()));
+            let result = run_multimodal_with_video_ref(
+                &source,
+                Path::new("model.gguf"),
+                None,
+                Some(Path::new("image.png")),
+                None,
+                None,
+                "describe",
+                4,
+                0.0,
+                1,
+                4,
+                64,
+                1.0,
+                Some(false),
+                None,
+                2,
+                None,
+                0,
+                crate::core::ngram::NGRAM_SIMPLE_SIZE_N,
+                &crate::prompt::jinja::Options::default(),
+            );
+            assert_eq!(
+                result.unwrap_err(),
+                "speculative decoding requires a text-only prompt",
+                "{arch}"
+            );
+        }
     }
 }

@@ -380,6 +380,13 @@ impl UploadedBuffers {
         Ok(buffer)
     }
 
+    /// An upload that is worth splitting over threads.
+    pub(crate) fn upload_parallel(&mut self, bytes: &[u8]) -> Result<GpuBuffer, VulkanError> {
+        let buffer = unsafe { self.context.upload_device_static_parallel(bytes)? };
+        self.values.push(buffer);
+        Ok(buffer)
+    }
+
     pub(crate) fn upload_f32_transposed(
         &mut self,
         values: &[f32],

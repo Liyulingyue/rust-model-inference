@@ -1,0 +1,47 @@
+#version 450
+
+// The read bandwidth of the device.
+//
+// Every other number in this repository is a rate against a ceiling that
+// nobody has measured on this machine: the host peaks at 121 GB/s, and
+// the projections reach 90-100 GB/s, but nothing says whether the link
+// itself goes faster than that. Without the ceiling the operators cannot
+// be told apart from the hardware.
+//
+// The probe reads a buffer and sums it. The reads are coalesced and the
+// sum is a tree reduction, so the only thing that limits the rate is
+// the memory system.
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) buffer Arena { uint data[]; } arena;
+layout(std430, binding = 1) readonly buffer W0 { uint data[]; } w0;
+
+layout(push_constant) uniform PC {
+    uint words;
+    uint output_word;
+    uint groups;
+} pc;
+
+shared uint partial[64];
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint group = gl_WorkGroupID.x;
+    // A grid-stride loop: the warp reads 32 consecutive words, so every
+    // load is 128 bytes.
+    uint stride = pc.groups * 64u;
+    uint sum = 0u;
+    for (uint index = group * 64u + lane; index < pc.words; index += stride) {
+        sum += w0.data[index];
+    }
+    partial[lane] = sum;
+    barrier();
+    for (uint step = 32u; step > 0u; step >>= 1u) {
+        if (lane < step) partial[lane] += partial[lane + step];
+        barrier();
+    }
+    if (lane == 0u) {
+        arena.data[pc.output_word + group] = partial[0];
+    }
+}

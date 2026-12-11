@@ -25,6 +25,9 @@ layout(push_constant) uniform PC {
     uint reduction_lanes;
     uint exp_mode;
     uint repeat_interleave;
+    // The output gate: 0 is Qwen3.5's silu gate, 1 is Qwen4's sigmoid
+    // gate. Qwen4's GDN differs from Qwen3.5's in exactly that gate.
+    uint gate_sigmoid;
 } pc;
 
 shared float output_values[128];
@@ -147,7 +150,14 @@ void main() {
             float gate = uintBitsToFloat(
                 arena.data[pc.z_word + (token * pc.v_heads + value_head) * pc.head_dim + row]
             );
-            precise float activated = divide_finite_normal(gate, 1.0 + silu_exponential(-gate, pc.exp_mode, value_head * pc.head_dim + row, pc.v_heads * pc.head_dim));
+            // The gate: Qwen3.5 gates the output with a silu, Qwen4 with a
+            // sigmoid. Both need the same exponential.
+            precise float activated;
+            if (pc.gate_sigmoid != 0u) {
+                activated = divide_finite_normal(1.0, 1.0 + silu_exponential(-gate, pc.exp_mode, value_head * pc.head_dim + row, pc.v_heads * pc.head_dim));
+            } else {
+                activated = divide_finite_normal(gate, 1.0 + silu_exponential(-gate, pc.exp_mode, value_head * pc.head_dim + row, pc.v_heads * pc.head_dim));
+            }
             arena.data[pc.output_word + (token * pc.v_heads + value_head) * pc.head_dim + row] =
                 floatBitsToUint(normalized * activated);
         }

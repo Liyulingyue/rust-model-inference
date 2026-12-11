@@ -4,7 +4,9 @@
 //!
 //! Depends on [`crate::core::tensor`] for the value types it produces.
 
+use std::collections::HashMap;
 use std::fs::File;
+use std::path::Path;
 
 use memmap2::Mmap;
 
@@ -215,6 +217,24 @@ impl GGUFLoader {
         Self::from_mmap(mmap)
     }
 
+    pub(crate) fn open_model_source(path: &Path) -> Result<Box<dyn TensorSource>, String> {
+        let first = Self::from_file(path)?;
+        let count = split_u16(&first, "split.count")?;
+        let no = split_u16(&first, "split.no")?;
+        match (count, no) {
+            (None, Some(_)) => Err("missing split.count".into()),
+            (Some(2..), None) => Err("missing split.no".into()),
+            (_, Some(no)) if no != 0 => {
+                Err(format!("first GGUF shard must have split.no=0, found {no}"))
+            }
+            (Some(count @ 2..), Some(0)) => {
+                Ok(Box::new(SplitGgufLoader::open(path, first, count)?))
+            }
+            // llama.cpp sets split.count to zero when merging a split set.
+            _ => Ok(Box::new(first)),
+        }
+    }
+
     pub fn from_mmap(mmap: Mmap) -> Result<Self, String> {
         let mut reader = ByteReader::new(&mmap);
 
@@ -396,7 +416,10 @@ impl GGUFLoader {
     }
 
     pub fn tensor_slice(&self, name: &str) -> Option<&[u8]> {
-        let tensor = self.tensor_info(name)?;
+        self.tensor_slice_for_info(self.tensor_info(name)?)
+    }
+
+    fn tensor_slice_for_info(&self, tensor: &TensorInfo) -> Option<&[u8]> {
         let abs_offset = self
             .data_offset
             .checked_add(usize::try_from(tensor.offset).ok()?)?;
@@ -434,6 +457,7 @@ pub fn model_config_from_source<S: TensorSource + ?Sized>(
             | "qwen3vlmoe"
             | "qwen35"
             | "qwen35moe"
+            | "qwen4exp"
             | "thx02"
             | "edge0"
             | "sensenova_loop"
@@ -682,6 +706,7 @@ pub fn model_config_from_source<S: TensorSource + ?Sized>(
     };
     let n_embd_head = if arch == "qwen35"
         || arch == "qwen35moe"
+        || arch == "qwen4exp"
         || arch == "thx02"
         || arch == "edge0"
         || arch == "sensenova_loop"
@@ -2295,4 +2320,120 @@ mod tests {
         let err = parse_temp(&b).unwrap_err();
         assert!(err.contains("Unsupported GGUF version"), "got: {}", err);
     }
+}
+
+/// A llama.cpp split GGUF set with a single namespace for the tensors.
+struct SplitGgufLoader {
+    shards: Vec<GGUFLoader>,
+    tensors: HashMap<String, (usize, usize)>,
+}
+
+impl SplitGgufLoader {
+    fn open(first_path: &Path, first: GGUFLoader, count: u16) -> Result<Self, String> {
+        let file_name = first_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| "split GGUF path has no UTF-8 file name".to_string())?;
+        let suffix = format!("-00001-of-{count:05}.gguf");
+        let base = file_name.strip_suffix(&suffix).ok_or_else(|| {
+            format!("split GGUF first shard name must end in {suffix}: {file_name}")
+        })?;
+
+        let mut shards = vec![first];
+        for index in 1..count {
+            // The file-name ordinal is 1-based; split.no is 0-based.
+            let path =
+                first_path.with_file_name(format!("{base}-{:05}-of-{count:05}.gguf", index + 1));
+            let shard = GGUFLoader::from_file(&path)
+                .and_then(|shard| {
+                    check_split_u16(&shard, "split.no", index)?;
+                    check_split_u16(&shard, "split.count", count)?;
+                    Ok(shard)
+                })
+                .map_err(|error| {
+                    format!("failed to open GGUF shard {}: {error}", path.display())
+                })?;
+            shards.push(shard);
+        }
+
+        let mut tensors = HashMap::new();
+        for (shard_index, shard) in shards.iter().enumerate() {
+            for (tensor_index, tensor) in shard.tensors().iter().enumerate() {
+                if tensors
+                    .insert(tensor.name.clone(), (shard_index, tensor_index))
+                    .is_some()
+                {
+                    return Err(format!("duplicate tensor in GGUF shards: {}", tensor.name));
+                }
+            }
+        }
+        // llama.cpp declares an INT32 total, not a per-shard tensor count.
+        for (shard_index, shard) in shards.iter().enumerate() {
+            let expected = match split_metadata(shard, "split.tensors.count")? {
+                None => continue,
+                Some(MetaValue::Int32(expected)) if *expected >= 0 => *expected as usize,
+                Some(_) => {
+                    return Err(format!(
+                        "GGUF shard {shard_index}: split.tensors.count must be a nonnegative INT32"
+                    ));
+                }
+            };
+            if expected != tensors.len() {
+                return Err(format!(
+                    "GGUF shard {shard_index} reports split.tensors.count={expected}, found {} tensors",
+                    tensors.len()
+                ));
+            }
+        }
+        Ok(Self { shards, tensors })
+    }
+
+    fn resolve(&self, name: &str) -> Option<(&GGUFLoader, &TensorInfo)> {
+        let &(shard_index, tensor_index) = self.tensors.get(name)?;
+        let shard = &self.shards[shard_index];
+        Some((shard, &shard.tensors()[tensor_index]))
+    }
+}
+
+impl TensorSource for SplitGgufLoader {
+    fn metadata(&self, key: &str) -> Option<&MetaValue> {
+        self.shards[0].metadata(key)
+    }
+
+    fn tensor_info(&self, name: &str) -> Option<&TensorInfo> {
+        self.resolve(name).map(|(_, info)| info)
+    }
+
+    fn tensor_slice(&self, name: &str) -> Option<&[u8]> {
+        let (shard, info) = self.resolve(name)?;
+        shard.tensor_slice_for_info(info)
+    }
+}
+
+fn split_metadata<'a>(shard: &'a GGUFLoader, key: &str) -> Result<Option<&'a MetaValue>, String> {
+    let mut values = shard
+        .metadata_entries()
+        .iter()
+        .filter_map(|(name, value)| (name == key).then_some(value));
+    let value = values.next();
+    if values.next().is_some() {
+        return Err(format!("duplicate GGUF metadata key: {key}"));
+    }
+    Ok(value)
+}
+
+fn split_u16(shard: &GGUFLoader, key: &str) -> Result<Option<u16>, String> {
+    match split_metadata(shard, key)? {
+        None => Ok(None),
+        Some(MetaValue::Uint16(value)) => Ok(Some(*value)),
+        Some(_) => Err(format!("{key} must be UINT16")),
+    }
+}
+
+fn check_split_u16(shard: &GGUFLoader, key: &str, expected: u16) -> Result<(), String> {
+    let value = split_u16(shard, key)?.ok_or_else(|| format!("missing {key}"))?;
+    if value != expected {
+        return Err(format!("reports {key}={value}, expected {expected}"));
+    }
+    Ok(())
 }

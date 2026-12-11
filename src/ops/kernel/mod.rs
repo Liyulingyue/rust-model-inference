@@ -52,7 +52,7 @@ mod weight_only;
 /// Whether `RMI_F32_ACTIVATIONS` asks for f32 (unquantised) activations.
 ///
 /// Read once per process, like [`crate::ops::scalar_mode`].
-fn f32_activations() -> bool {
+pub(crate) fn f32_activations() -> bool {
     static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *FLAG.get_or_init(|| std::env::var_os("RMI_F32_ACTIVATIONS").is_some())
 }
