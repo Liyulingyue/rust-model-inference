@@ -12,15 +12,78 @@ from tools.converter.utils.gguf import GGML_F32, GgufWriter, gguf_dims, open_saf
 
 CONFIG = Path(__file__).resolve().parents[3] / 'src/models/timestral/config.json'
 
+# The **shape** fields: the converter reads them, and the official Timestral
+# sizes differ in exactly these, so their values are free.
+_SHAPE_FIELDS = ('d_model', 'num_heads', 'mlp_hidden_dim', 'block_schedule',
+                 'patch_size', 'quantile_knots')
+
+# The **semantic** fields: the upstream config carries them, the converter
+# copies the whole config into the GGUF metadata, and the runtime reads only
+# the shape fields (`src/models/timestral/mod.rs`). A checkpoint whose config
+# says anything else would be exported with behaviour that differs from its
+# own config -- silently, because nothing downstream looks at those fields.
+# Each value below is the one the implementation assumes:
+#
+#   * `use_asinh` -- the runtime always uses `asinh` (`forecast.rs`), never
+#     `log1p`, so a checkpoint that says `false` would be exported as `true`;
+#   * `rope_theta` -- the runtime hardcodes 10000 (`network.rs`);
+#   * `norm_eps` -- the runtime hardcodes 1e-6 (`network.rs`);
+#   * `block_size` / `context_length` -- the runtime's defaults are 32 and
+#     32768 (`forecast.rs`);
+#   * `attn_bias` / `mlp_bias` -- the checkpoint carries no attention or MLP
+#     bias tensors (only `representation.patch_proj` has one);
+#   * the rest -- `rope_partial_factor`, `time_attn_gate`,
+#     `variate_attn_gate`, `minimum_scale`, `stabilize_with_global`,
+#     `covariate_enabled`, `split_context_horizon_attn`,
+#     `attend_missing_patches`, `quantile_width_factor` -- have no
+#     implementation at all, so the validated checkpoint's values are the
+#     only ones that mean anything here.
+#
+# `src/models/timestral/config.json` is the copy of the validated
+# checkpoint's config, and the test compares it against these pins, so the
+# two cannot drift apart unnoticed.
+_IMPLEMENTED = {
+    'attn_bias': False,
+    'attend_missing_patches': True,
+    'block_size': 32,
+    'context_length': 32768,
+    'covariate_enabled': True,
+    'mlp_bias': False,
+    'minimum_scale': 1e-06,
+    'norm_eps': 1e-06,
+    'quantile_width_factor': 3.0,
+    'rope_partial_factor': 0.5,
+    'rope_theta': 10000.0,
+    'split_context_horizon_attn': True,
+    'stabilize_with_global': False,
+    'time_attn_gate': 'sdpa_sigmoid',
+    'use_asinh': True,
+    'variate_attn_gate': 'sdpa_sigmoid',
+}
+
 
 def validate_config(config):
-    """Validate that the config has all required Timestral fields."""
-    required = ['d_model', 'num_heads', 'mlp_hidden_dim', 'block_schedule', 'patch_size', 'quantile_knots']
-    for key in required:
+    """Validate the Timestral config against what this converter implements.
+
+    The shape fields are free (the official sizes differ in them), the
+    semantic ones are pinned to `_IMPLEMENTED`, and a field nobody knows
+    about is rejected rather than carried into the GGUF unnoticed.
+    """
+    for key in _SHAPE_FIELDS:
         if key not in config:
-            raise ValueError(f'Missing required config field: {key}')
+            raise ValueError(f'configuration is missing the field {key}')
+    unknown = sorted(set(config) - set(_SHAPE_FIELDS) - set(_IMPLEMENTED))
+    if unknown:
+        raise ValueError(f'unsupported configuration field(s): {", ".join(unknown)}')
+    for key, value in _IMPLEMENTED.items():
+        if key in config and config[key] != value:
+            raise ValueError(
+                f'configuration field {key} is {config[key]!r}, but this converter '
+                f'implements {value!r}')
+    if config['num_heads'] <= 0:
+        raise ValueError('configuration: num_heads must be positive')
     if config['d_model'] % config['num_heads'] != 0:
-        raise ValueError('d_model must be divisible by num_heads')
+        raise ValueError('configuration: d_model must be divisible by num_heads')
 
 
 def tensor_contracts(config):
