@@ -13,7 +13,7 @@
 | （无） | `Text` | 兜底：生成模型 |
 | `--embedding` | `Embedding` | 同一个 qwen3 GGUF 既能聊天也能 embedding |
 | `--tts` | `Tts` | |
-| `--audio <wav>` | `Asr` | Qwen3-ASR；Fun-ASR / VibeVoice 由 mmproj 探测 |
+| `--audio <wav>` | `Asr` | Qwen3-ASR；Fun-ASR / VibeVoice 由 mmproj 探测（VibeVoice 只有 CLI 入口，HTTP 服务端没有这个 backend） |
 | `--audio <wav>` + `hy_v3` 架构 | `HySimulMt` | 内置音频塔，**拒绝额外 `--mmproj`** |
 | `--clm-head <gguf>` | `Clm` | 头在第二个 GGUF 里 |
 | `--gliner2-decide` | `Gliner2` | 分类模式 |
