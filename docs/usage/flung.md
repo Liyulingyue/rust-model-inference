@@ -102,8 +102,8 @@ layers, the final LayerNorm and the output head, so the activations never
 leave VRAM. Measured on an RTX 3060 Ti 8 GB (128-token block, `--steps 64
 --stable-stop 0`, prompt `"Hello! Reply briefly."`, seed 1973): **60.9 s** end
 to end against **198.8 s** for the per-operator path
-(`RMI_FLUNG_DEVICE_GRAPH=0`), a 3.3x speedup, and **8x** against the CPU
-path on the same weights. Both paths produce the same
+(`RMI_FLUNG_DEVICE_GRAPH=0`), a 3.3x speedup, and **7.4x** against the CPU
+path on the same weights (451.6 s). Both paths produce the same
 token IDs, `[9707, 0, 2585, 646, 358, 7789, 498, 3351, 30]`, which is also
 what the BF16 CPU reference produces.
 
