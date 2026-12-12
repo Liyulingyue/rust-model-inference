@@ -1181,6 +1181,31 @@ mod prepared_rows_dequant_tests {
     /// shape, so whether grouping pays depends entirely on how big the
     /// projections are -- this measures both ends.
     ///
+    /// **The F32 half does not measure a dispatch.** `prepare_f32` selects
+    /// the dequant branch of `PreparedRows::matmul_group`, and that branch
+    /// returns before it reaches `pool.compute` -- it runs the reference
+    /// arithmetic sequentially on purpose. The F32 numbers below are the cost
+    /// of a sequential matmul, and their "saved" column is zero by
+    /// construction. (The 2026-12-06 commit read the smallest F32 case,
+    /// 109 ns, as "a dispatch costs about 0.1 us" -- it is the cost of a
+    /// 32x8 sequential matmul.)
+    ///
+    /// The Q8_0 half is the real decode path: the weight is quantised, the
+    /// activation is prepared as Q8_0, and every projection enters the pool.
+    /// On this host (Windows x86_64, 8 threads) it puts a dispatch at about
+    /// 0.5 us, and grouping four projections saves 64% of a negligible
+    /// projection, 5% at 1024x1024 and 1% at 2048x2048 -- the grouping pays
+    /// exactly as much as the dispatch's share of the projection.
+    ///
+    /// The dispatch's cost is what the thread count decides, not the shape:
+    /// `examples/pool_dispatch_bench` measures 0.5 us at 8 threads and 12 us
+    /// at 16 on the same machine, so the grouping argument is strongest in
+    /// the oversubscribed regime the thread sweep documents as regressing.
+    ///
+    /// Both halves report the **minimum** over the repetitions: the mean
+    /// swings by an order of magnitude on the smallest shape, because the
+    /// noise is one-sided.
+    ///
     /// Run with `cargo test --profile release-fast --lib dispatch_overhead
     /// -- --ignored --nocapture`.
     #[test]
@@ -1209,13 +1234,14 @@ mod prepared_rows_dequant_tests {
                     .unwrap();
             }
             let reps = 300u32;
-            let t = std::time::Instant::now();
+            let mut one = f64::INFINITY;
             for _ in 0..reps {
+                let t = std::time::Instant::now();
                 prepared
                     .matmul_group(&input, [(&weight, &mut single[..])], &pool)
                     .unwrap();
+                one = one.min(t.elapsed().as_secs_f64());
             }
-            let one = t.elapsed() / reps;
 
             let mut a = vec![0.0f32; rows * n_out];
             let mut b = vec![0.0f32; rows * n_out];
@@ -1235,8 +1261,80 @@ mod prepared_rows_dequant_tests {
                     )
                     .unwrap();
             }
-            let t = std::time::Instant::now();
+            let mut four = f64::INFINITY;
             for _ in 0..reps {
+                let t = std::time::Instant::now();
+                prepared
+                    .matmul_group(
+                        &input,
+                        [
+                            (&weight, &mut a[..]),
+                            (&weight, &mut b[..]),
+                            (&weight, &mut c[..]),
+                            (&weight, &mut d[..]),
+                        ],
+                        &pool,
+                    )
+                    .unwrap();
+                four = four.min(t.elapsed().as_secs_f64());
+            }
+
+            let separate = one * 4.0;
+            eprintln!(
+                "PROBE f32 {n_in}x{n_out}: one={:.3}us four_grouped={:.3}us \
+                 four_separate~={:.3}us saved={:.0}% (no dispatch on this path)",
+                one * 1e6,
+                four * 1e6,
+                separate * 1e6,
+                100.0 * (separate - four) / separate,
+            );
+        }
+
+        // The Q8_0 half: the real decode path, where every projection enters
+        // the pool. This is the number that says what a dispatch costs.
+        for (n_in, n_out) in [(32usize, 8usize), (1024, 1024), (2048, 2048)] {
+            let rows = 1usize;
+            let blocks = n_in * n_out / 32;
+            let mut bytes = Vec::with_capacity(blocks * 34);
+            for block in 0..blocks {
+                bytes.extend_from_slice(&crate::ops::f32_to_f16(0.01).to_le_bytes());
+                for lane in 0..32 {
+                    bytes.push((((block * 32 + lane) * 7 % 127) as i8) as u8);
+                }
+            }
+            let weight = Weight::from_quantized(QuantizedTensor::from_bytes(
+                &bytes,
+                GGMLType::Q8_0,
+                n_in,
+                n_out,
+            ));
+            let input: Vec<f32> = (0..rows * n_in).map(|i| (i as f32 * 0.011).cos()).collect();
+            let mut prepared = PreparedRows::new(rows, n_in);
+            prepared
+                .prepare(&input, rows, n_in, true, false)
+                .expect("prepare");
+
+            let mut single = vec![0.0f32; rows * n_out];
+            for _ in 0..8 {
+                prepared
+                    .matmul_group(&input, [(&weight, &mut single[..])], &pool)
+                    .unwrap();
+            }
+            let reps = 300u32;
+            let mut one = f64::INFINITY;
+            for _ in 0..reps {
+                let t = std::time::Instant::now();
+                prepared
+                    .matmul_group(&input, [(&weight, &mut single[..])], &pool)
+                    .unwrap();
+                one = one.min(t.elapsed().as_secs_f64());
+            }
+
+            let mut a = vec![0.0f32; rows * n_out];
+            let mut b = vec![0.0f32; rows * n_out];
+            let mut c = vec![0.0f32; rows * n_out];
+            let mut d = vec![0.0f32; rows * n_out];
+            for _ in 0..8 {
                 prepared
                     .matmul_group(
                         &input,
@@ -1250,14 +1348,33 @@ mod prepared_rows_dequant_tests {
                     )
                     .unwrap();
             }
-            let four = t.elapsed() / reps;
+            let mut four = f64::INFINITY;
+            for _ in 0..reps {
+                let t = std::time::Instant::now();
+                prepared
+                    .matmul_group(
+                        &input,
+                        [
+                            (&weight, &mut a[..]),
+                            (&weight, &mut b[..]),
+                            (&weight, &mut c[..]),
+                            (&weight, &mut d[..]),
+                        ],
+                        &pool,
+                    )
+                    .unwrap();
+                four = four.min(t.elapsed().as_secs_f64());
+            }
 
-            let separate = one.as_secs_f64() * 4.0;
+            let separate = one * 4.0;
             eprintln!(
-                "PROBE {n_in}x{n_out}: one={one:?} four_grouped={four:?} \
-                 four_separate~={separate:.6}s saved={:.0}% per_projection_work~={:?}",
-                100.0 * (separate - four.as_secs_f64()) / separate,
-                one.saturating_sub(four / 4),
+                "PROBE q8_0 {n_in}x{n_out}: one={:.3}us four_grouped={:.3}us \
+                 four_separate~={:.3}us saved={:.0}% dispatch~={:.3}us",
+                one * 1e6,
+                four * 1e6,
+                separate * 1e6,
+                100.0 * (separate - four) / separate,
+                (one - four / 4.0).max(0.0) * 1e6,
             );
         }
     }
