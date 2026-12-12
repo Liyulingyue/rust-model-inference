@@ -1819,6 +1819,43 @@ fn silu_inplace_checked(values: &mut [f32], pool: &Arc<ComputePool>) -> Result<(
     Ok(())
 }
 
+/// Transpose a `[channel][position]` feature map into `[position][channel]`.
+///
+/// The VAE's spatial attention reads one key row per (query, key) pair. With
+/// the channel-major layout that read steps `positions` floats per element --
+/// 16 KiB apart at the decoder's 64x64 latent -- so the gather costs a TLB
+/// entry per element and the working set does not fit the page table. The
+/// transposed rows are contiguous, so the same values arrive in the same
+/// order with one sequential read.
+fn transpose_features(
+    input: &[f32],
+    channels: usize,
+    positions: usize,
+    pool: &Arc<ComputePool>,
+) -> Vec<f32> {
+    let mut output = vec![0.0f32; channels * positions];
+    let input_ptr = input.as_ptr() as usize;
+    let output_ptr = output.as_mut_ptr() as usize;
+    pool.compute(move |ith, nth| {
+        let (start, end) = worker_range(positions, ith, nth);
+        if start >= end {
+            return;
+        }
+        // SAFETY: the worker owns the positions `start..end`, and each one
+        // writes its own run of the output.
+        let input =
+            unsafe { std::slice::from_raw_parts(input_ptr as *const f32, channels * positions) };
+        let output =
+            unsafe { std::slice::from_raw_parts_mut(output_ptr as *mut f32, channels * positions) };
+        for position in start..end {
+            for channel in 0..channels {
+                output[position * channels + channel] = input[channel * positions + position];
+            }
+        }
+    });
+    output
+}
+
 /// `destination[index] += source[index]` for every element, in parallel.
 fn add_residual_into(
     destination: &mut [f32],
@@ -1904,6 +1941,7 @@ fn one_head_spatial_attention_into(
     spatial: usize,
     output: &mut [f32],
     scores: &mut [f32],
+    pool: &Arc<ComputePool>,
 ) -> Result<(), String> {
     let feature_len = checked_feature_len(channels, spatial, "VAE attention")?;
     if channels == 0
@@ -1922,25 +1960,20 @@ fn one_head_spatial_attention_into(
     output.fill(0.0);
     let scale = 1.0 / (channels as f32).sqrt();
     let scalar = crate::ops::scalar_mode();
-    let mut query = vec![0.; channels];
-    let mut key = vec![0.; channels];
+    let q_rows = transpose_features(q, channels, spatial, pool);
+    let k_rows = transpose_features(k, channels, spatial, pool);
     for query_position in 0..spatial {
-        for channel in 0..channels {
-            query[channel] = q[channel * spatial + query_position];
-        }
+        let query = &q_rows[query_position * channels..(query_position + 1) * channels];
         for key_position in 0..spatial {
-            for channel in 0..channels {
-                key[channel] = k[channel * spatial + key_position];
-            }
+            let key = &k_rows[key_position * channels..(key_position + 1) * channels];
             let score = if scalar {
                 let mut sum = 0.0f64;
                 for channel in 0..channels {
-                    sum += (q[channel * spatial + query_position]
-                        * k[channel * spatial + key_position]) as f64;
+                    sum += (query[channel] * key[channel]) as f64;
                 }
                 sum as f32 * scale
             } else {
-                crate::ops::dot_f32(&query, &key, channels) * scale
+                crate::ops::dot_f32(query, key, channels) * scale
             };
             if !score.is_finite() {
                 return Err("Non-finite VAE attention score".into());
@@ -1991,7 +2024,7 @@ fn one_head_spatial_attention_parallel_into(
     pool: &Arc<ComputePool>,
 ) -> Result<(), String> {
     if pool.n_threads() <= 1 {
-        return one_head_spatial_attention_into(q, k, v, channels, spatial, output, scores);
+        return one_head_spatial_attention_into(q, k, v, channels, spatial, output, scores, pool);
     }
     let feature_len = checked_feature_len(channels, spatial, "VAE attention")?;
     if channels == 0
@@ -2013,29 +2046,26 @@ fn one_head_spatial_attention_parallel_into(
     let failure = AtomicBool::new(false);
     let worker_failure = &failure;
 
+    // The transposed rows are read-only for the workers below, so they can be
+    // shared without another partition: every worker reads every row.
+    let q_rows = transpose_features(q, channels, spatial, pool);
+    let k_rows = transpose_features(k, channels, spatial, pool);
+
     // SAFETY: each worker receives a disjoint query-position range. It only
     // reads q/k/v and writes output[channel * spatial + query_position] for
     // positions in that range. The source slices and output outlive compute.
     pool.compute(move |ith, nth| {
-        let per_thread = spatial.div_ceil(nth);
-        let start = ith * per_thread;
-        let end = (start + per_thread).min(spatial);
+        let (start, end) = worker_range(spatial, ith, nth);
         if start >= end {
             return;
         }
         let mut local_scores = vec![0.0f32; spatial];
-        let mut query = vec![0.; channels];
-        let mut key = vec![0.; channels];
 
         for query_position in start..end {
-            for channel in 0..channels {
-                query[channel] = q[channel * spatial + query_position];
-            }
+            let query = &q_rows[query_position * channels..(query_position + 1) * channels];
             for key_position in 0..spatial {
-                for channel in 0..channels {
-                    key[channel] = k[channel * spatial + key_position];
-                }
-                let score = crate::ops::dot_f32(&query, &key, channels) * scale;
+                let key = &k_rows[key_position * channels..(key_position + 1) * channels];
+                let score = crate::ops::dot_f32(query, key, channels) * scale;
                 if !score.is_finite() {
                     worker_failure.store(true, Ordering::Relaxed);
                     return;
@@ -3174,7 +3204,17 @@ mod tests {
         let v = [3.0, 7.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
         let mut output = [0.0; 8];
         let mut scores = [0.0; 2];
-        one_head_spatial_attention_into(&q, &k, &v, 4, 2, &mut output, &mut scores).unwrap();
+        one_head_spatial_attention_into(
+            &q,
+            &k,
+            &v,
+            4,
+            2,
+            &mut output,
+            &mut scores,
+            &Arc::new(ComputePool::new(1)),
+        )
+        .unwrap();
         assert!((output[0] - 4.0757656).abs() < 1e-6);
         assert!((output[1] - 3.4768117).abs() < 1e-6);
         assert_eq!(&output[2..], &[0.0; 6]);
@@ -3202,6 +3242,7 @@ mod tests {
                 spatial,
                 &mut expected,
                 &mut scalar_scores,
+                &Arc::new(ComputePool::new(1)),
             )
             .unwrap();
             let expected_bits = expected
