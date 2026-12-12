@@ -117,6 +117,37 @@ jobs:
       - name: The integration tests that need no checkpoint
         run: scripts/ci-integration-suite.sh
 
+  python:
+    name: Python tool tests
+    # `tools/` holds 107 test files and the CI named 54 of them. The other
+    # 53 were never run, and four of them were red -- nobody knew, because
+    # nothing had run them since they were written. The list is frozen in
+    # `scripts/ci-python-suite.sh`.
+    #
+    # The runner is **pytest**, not unittest: three of the files are pytest
+    # style (`@pytest.mark.parametrize`, `tmp_path`), and under unittest
+    # they either collected nothing at all or ran one case out of many.
+    # pytest runs the unittest style classes as well, so one runner covers
+    # both -- and it finds 442 tests where unittest found 371.
+    #
+    # The dependencies are the ones the list needs: numpy (30 of the
+    # files), torch's **CPU** wheel (9 files -- it builds synthetic
+    # fixtures, nothing runs on a device), gguf, safetensors, pytest, and
+    # onnx + tokenizers (one file each). The CPU wheel is the reason for the
+    # explicit index: the default PyPI torch pulls the CUDA build, which is
+    # several gigabytes. The whole venv is 1.1 GB.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: The converter tests that no job ran
+        run: |
+          python3 -m venv target/python-ci-venv
+          target/python-ci-venv/bin/pip install --no-cache-dir --upgrade pip
+          target/python-ci-venv/bin/pip install --no-cache-dir numpy==2.3.4 pytest gguf safetensors
+          target/python-ci-venv/bin/pip install --no-cache-dir onnx==1.23.2 tokenizers==0.23.2
+          target/python-ci-venv/bin/pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch
+          CI_PYTHON=target/python-ci-venv/bin/python scripts/ci-python-suite.sh
+
   fmt:
     name: Rustfmt
     runs-on: ubuntu-latest

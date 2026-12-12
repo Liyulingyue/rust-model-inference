@@ -1323,6 +1323,12 @@ CI 任何过滤器里，所以从没在 CI 上红过；现在按仓库惯例在�
   `cargo check --locked --features parity-trace --test inference_parity` 那一步
   仍然保留：它编的是**带 feature** 的那份，比清单里的那份多一层类型检查。
 
+**Python 侧是同一个缺口，同一轮补掉**（2026-12-12）：`tools/` 下有 **107 个**
+`test_*.py`，CI 只点名了 **54 个** ⇒ 另外 **53 个**从来没跑过，其中 **4 个是红的**
+（成因见 [`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) 的 §4.21）。清单固化在
+`scripts/ci-python-suite.sh`（**52 个**文件），CI 的 `python` job 跑它，**442 passed /
+13 skipped / 12.8 s**。
+
 **余留**：第二步（flaky 的根因）仍悬空 —— 全量套件在 CI 上跑起来之后，第一件
 该做的事是盯着它，而不是把它当成已经解决。
 
