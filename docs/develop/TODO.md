@@ -220,13 +220,23 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       host 路由/归约。Holo4 在 M3 Max / RADV NAVI31 的 MoE 分层和 batch/reset 检查通过，
       整模 logits 的 0.02 CPU/GPU 门槛仍失败；此 MiniCPM 权重尚未验证 GPU。
       见 [Holo4 验证](../../tools/oracle/holo4/README.md)。
-- [ ] **decode 每个投影一次 pool dispatch，784 次里 26 次的开销大于活** — Mellum 12B Q8_0
-      在 aarch64 上 44 ms/token 里约 21 ms（48%）是 dispatch 固定开销（每次 ~26 µs：唤醒 7 个
-      worker + 同步 + 尾部效应），而每个投影每 worker 的活只有 12–98 µs。线程曲线印证：
-      1→8 线程只有 3.17× 加速，16/20 线程直接倒退。把一层里能并行的投影合并进一次
-      dispatch（每层 4 次而不是 28 次）→ 44 → 26.5 ms/token（1.66×）。不需要新的 pool
-      原语，现有 `compute` 就够（closure 里顺序做多个投影，各自按 `ith/nth` 切分）。
-      风险是位序和 DRAM 局部性；收益的绝对值与机器无关，相对值随 CPU 带宽上升。
+- [~] **decode 每个投影一次 pool dispatch：机制已就位且逐位一致，收益待 aarch64 复测** —
+      2026-12-12：共享算子层加了两个分组入口（`quantize_and_matmul_group` 共享一份输入、
+      `quantize_and_matmul_group_per_input` 每个投影各读各的输入），Mellum 的**解码**路径
+      按层收成 **4 次 dispatch**（q/k/v 一组、wo、16 个专家 up+gate 一组、8 个专家 down
+      一组），原来是 28 次 → 113 次/token（原 785，含输出头那 1 次）。逐位一致由两条合成夹具守住
+      （kernel 层分组 vs 逐投影；MoE 层分组 vs 逐投影的专家序列 + 五个 trace checkpoint）。
+      **同时更正了本条 2026-12-05 的那把尺子**：那把尺子走 F32 权重，而 F32 走
+      `matmul_group` 的 dequant 分支，**那一支在 `pool.compute` 之前就返回了** ——
+      它量的不是 dispatch。**「一次 dispatch 0.1 µs」不成立**：用 Q8_0 真实解码路径
+      重测（本机 Windows x86_64，重复取最小值）是 **8 线程 0.5 µs、16 线程 12 µs**。
+      ⇒ 收益分档：**本机 8 线程约 0.8%**（44 → 43.7 ms/token）、**本机 16 线程约 18%**
+      （44 → 36 ms）、**aarch64 按记录值 1.66×**（44 → 26.5 ms）。分组的价值正比于
+      dispatch 的代价，而 dispatch 的代价恰好在池子超订时爆炸 —— 也就是线程曲线里
+      8→16 线程倒退的那一段。**aarch64 上必须在 aarch64 上重测**，代码就绪不等于结案。
+      **未覆盖**：Qwen3.5 / Qwen4 / Dory / Spark 的解码路径还在逐投影 dispatch（专家投影
+      形状与 Mellum 相同，机制已就位，逐个接入即可）；Mellum 的批量 prefill 走另一条
+      路径（`batch.rs`），未改。
       详见 [TODO-052](#todo-052-decode-每个投影一次-pool-dispatch784-次里-26-次的开销大于活)。
 - [~] **Nemotron-3-Nano 30B-A3B（`nemotron_h_moe`）已可用，剩按类型家族抽样复验** —
       B1–B7 全部完成：Q5_1 dequant kernel、arch/config、MoE 层、共享专家、oracle 对拍
@@ -2393,7 +2403,7 @@ Mellum 12B Q8_0（8 线程）在 aarch64 上 decode 44 ms/token（22.7 tok/s）�
 {8 专家的 down}     8 个投影，彼此独立 ✓ 同组
 ```
 
-→ 每层 **4 次** dispatch（现在 28 次）→ 112 次/token（现在 785）→ 开销
+→ 每层 **4 次** dispatch（现在 28 次）→ 113 次/token（现在 785，含输出头那 1 次）→ 开销
 20.4 → 2.9 ms/token → **44 → 26.5 ms/token（1.66×，22.7 → 39 tok/s）**。
 
 实现上**不需要新的 pool 原语**：现有的 `compute` 就够，closure 里让每个 worker 顺序做
@@ -2462,12 +2472,130 @@ dispatch 对比，三种尺度：
 条目原来的 26 µs / 48% 是 aarch64（20 核）上测的，机制可能不同（尾效应、唤醒 19 个
 线程）；**如果要继续这条，得在 aarch64 上重新量**，不能把 x86 的结论直接反过来用。
 
+**2026-12-12 更正：那把尺子量的不是 dispatch。** 上表三行走的是 **F32 权重**，
+而 `prepare_f32` 选的是 `PreparedRows::matmul_group` 的 **dequant 分支** —— 那一支
+在 `pool.compute` **之前**就 `return` 了（它按设计顺序算参考算术）。所以那三行量的
+是**顺序 matmul**，里面一次 dispatch 都没有；103 ns 是一个 32×8 顺序 matmul 的价
+钱，不是 dispatch 的钱。**「热循环里一次 dispatch 只要 0.1 µs」这个数字不成立**。
+
+**2026-12-12 用 Q8_0 真实解码路径重测（本机，Windows x86_64，8 线程，重复取最小值）**：
+
+| 投影形状（Q8_0） | 单独 dispatch | 四个合并 | 四个分开 | 合并省下 | dispatch 占比 |
+|---|---|---|---|---|---|
+| 32×8（活可忽略） | **0.70 µs** | 0.90 µs | 2.80 µs | **64–68%** | ~0.5 µs |
+| 1024×1024 | 10.3 µs | 39.3 µs | 41.2 µs | **5%** | ~0.5 µs |
+| 2048×2048 | 39.0 µs | 153.9 µs | 156.0 µs | **1%** | ~0.5 µs |
+
+⇒ **一次 dispatch 的固定开销是 ~0.5 µs**（8 线程），不是 0.1 µs。分组省下的正好是
+dispatch 的份额：投影越小，省得越多。
+
+**但真正决定这笔账的是线程数**（`examples/pool_dispatch_bench`，同机、同法）：
+
+| 线程 | 空 dispatch | 32×8 投影 |
+|---|---|---|
+| 1 | ~0 | 0.1 µs |
+| 2 | 0.3 µs | 0.4 µs |
+| 4 | 0.4 µs | 0.5 µs |
+| **8** | **0.5–0.6 µs** | 0.7–0.8 µs |
+| **16** | **11.9–12.0 µs** | 11.7–11.9 µs |
+
+⇒ **dispatch 的代价随 worker 数爆炸**（8→16 线程 20×），这与线程曲线（8→16 线程
+倒退）和「默认上限 8 是护栏」是同一件事。于是 Mellum 12B 的账按线程数分档
+（每 token 省 672 次 dispatch，44 ms/token）：
+
+| 场景 | dispatch 代价 | 省下 | 端到端 |
+|---|---|---|---|
+| 本机 x86，8 线程 | 0.5 µs | 0.34 ms | 44 → 43.7 ms（**0.8%**） |
+| 本机 x86，16 线程 | 12 µs | 8.1 ms | 44 → 36 ms（**~18%**） |
+| aarch64 记录，8 线程 | 26 µs | 17.5 ms | 44 → 26.5 ms（**1.66×**） |
+
+⇒ **分组的价值正比于 dispatch 的代价，而 dispatch 的代价恰好在「池子超订」时爆炸**
+—— 也就是线程曲线里 8→16 线程倒退的那一段。**x86 的 8 线程默认配置上这条几乎不值
+（0.8%），aarch64 上按记录值是 1.66×，本机 16 线程上是 ~18%。**
+
 **2026-12-05 补测（本机，Qwen3.5-0.8B Q8_0 + 核显，`--compute vulkan`，32 token）**：
 GPU 模式下 `compute()` 的固定开销同样按 worker 数线性增长，每 worker 约 0.21 s 的
 `sys` 时间（每次 12 s 的运行）：1 线程 0.45 s、2 线程 0.66 s、4 线程 1.08 s、
 8 线程 1.93 s。`user` 时间不变、GPU 提交耗时也不变（`wait_for_fences` 8.6 ms/次对
 9.0 ms），所以它在这台 16 核机器上不拖慢设备——但它是同一条账：**每个小任务都把
 N-1 个 worker 全部叫醒**。CPU 侧同一现象的可观测后果见上面的线程曲线（8→16 线程倒退）。
+
+#### 已实现（2026-12-12）：分组机制 + Mellum 解码路径
+
+**共享算子层**（`src/ops/kernel/mod.rs`）加了两个分组入口，都是一次
+`ComputePool::compute` 覆盖整组：
+
+| 入口 | 形状 | 用途 |
+| --- | --- | --- |
+| `quantize_and_matmul_group` | 一份输入 + N 个权重 | q/k/v、16 个专家的 up+gate |
+| `quantize_and_matmul_group_per_input` | N 个输入 + N 个权重 | 8 个专家的 down（各读各的 SwiGLU） |
+
+两条入口的算术与逐投影路径**逐位相同**：同一份激活量化（`quantize_q8_0_into` /
+`quantize_row_q8_k_into`）、同一个 kernel、同一个 `(ith, nth)` 分区。分组只改「进池子
+几次」，不改「算什么」。
+
+**两类拒绝要分清**（两条入口都先查形状，再查激活格式）：
+
+| 拒绝原因 | 性质 | 调用方能退回逐投影吗 |
+|---|---|---|
+| 激活格式不统一（Q8_K 与 Q8_0 舍入不同，混组就得量化两次） | 算术细节 | **能** —— 逐投影算的是同一个东西 |
+| 形状不符（成员宽度不同 / 输出长度与权重不符） | **调用方的 bug** | **不能** —— 组只有一份输入，回退拿不到成员要的那份 |
+
+顺序反过来就会出事：回退路径传的是权重声明的宽度，而 `project` 的断言拿它跟共享
+输入的长度比 —— debug 版 panic，release 版断言被编译掉、内核用错的宽度去读权重。
+Mellum 的三组按构造宽度一致，今天走不到；但这是共享算子的入口，下一个调用方可能
+走到，所以形状先查、回退传缓冲区真实长度。
+
+**Mellum 解码路径**（`src/models/mellum/trunk/forward.rs`）按层收成 **4 次 dispatch**：
+
+```
+{8 专家的 down}     8 个投影，各读各的输入 → per-input 分组
+```
+
+即 28 → 4 次/层，113 次/token（原 785，含输出头那 1 次）。MoE 的执行顺序因此变了（先全部 up、全部
+gate、再 SwiGLU、再全部 down），专家的折叠顺序与五个 trace checkpoint 不变。
+
+**逐位一致由两条合成夹具守住**（不需要真权重）：
+
+- `ops::kernel::grouped_matmul_tests` —— 分组 vs 逐投影，Q8_0 与 Q4_K 两种激活格式、
+  1 与 4 线程；外加「激活格式混组必须被拒」。
+- `models::mellum::trunk::forward::grouped_projection_tests` —— MoE 分组 vs 逐投影的
+  专家序列，连输出与五个 trace checkpoint（up / gate / swiglu / down / weighted）一起比。
+
+**一个踩过的坑**：分组持有一份激活时，Q8_K 的槽位步长要用 `div_ceil(QK_K)` 而不是
+整除 —— 量化器把宽度**向上**取整到整个 super-block，整除会少给一个 block（调试版
+`debug_assert`，发布版越界写）。共享层的 `PreparedRows::prepare` 早有「宽度必须是
+256 的倍数」这条检查，两个分组入口都跟它对齐。
+
+**本机实测的 dispatch 开销**（`examples/pool_dispatch_bench`，Windows x86_64，
+重复取最小值；表格与推导见上一节「2026-12-12 更正」）：8 线程 **0.5 µs**，
+16 线程 **12 µs**。所以这条改动的收益是**分档**的：本机 8 线程约 **0.8%**、
+本机 16 线程约 **18%**、aarch64 按记录值 **1.66×**。
+**aarch64 上是否仍是 44 → 26.5 ms/token（1.66×），必须在 aarch64 上重测** ——
+这条不因代码就绪而结案。
+
+**复测清单**（PR #371 的评论里有同一份，方便安排）：
+
+| # | 要量的 | 在哪台 | 期望 |
+| --- | --- | --- | --- |
+| 1 | Mellum 12B 的 decode 墙钟（分组前后各一次） | aarch64 + NVIDIA GB10 统一内存 | 44 → 26.5 ms/token（1.66×，22.7 → 39 tok/s） |
+| 2 | 一次 dispatch 的固定代价（`examples/pool_dispatch_bench 8` / `16`） | 同上 | aarch64 上 8 线程约 26 µs；**代价由线程数决定，不由投影形状决定** |
+| 3 | 真权重的逐位（logits 与 greedy token，分组前后） | 同上 | 与分组前逐位一致 |
+
+第 2 项是地基：aarch64 那个 26 µs 撑起了整条账，若实际不是 26 µs，整条要重算。
+第 3 项把「机制正确」推到「这个模型正确」——本 PR 的夹具已经守住前者（合成权重），
+但那是合成夹具。
+
+量的时候：**取最小值不要取均值**（这类测量的噪声是单边的，均值会把「机器当时在干什么」
+一起测进去 —— `scripts/thread-sweep.sh` 写明了这条，本 PR 的探针照它改了），
+并且**空 dispatch 与真实投影交错测**（别让先测的那组吃亏于时钟爬坡）。
+
+**顺带可以一起验**：#342（TODO-049，`HOLD ON`）的 hold 条件正是「需要一个 runtime 创建
+代价高的机器」，那台 aarch64 正好是 —— 两件事合成一次远端测量。
+
+**未覆盖**：Qwen3.5 / Qwen4 / Dory / Spark 的解码路径还在逐投影 dispatch（它们的专家
+投影形状与 Mellum 相同，机制已就位，逐个接入即可）；Mellum 的批量 prefill 走
+`batch.rs` 的另一条路径，未改。
 
 ### TODO-053: Nemotron-3-Nano 30B-A3B（`nemotron_h_moe`）—— 剩按类型家族抽样复验
 
