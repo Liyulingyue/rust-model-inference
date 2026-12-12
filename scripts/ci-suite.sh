@@ -1,5 +1,15 @@
 #!/usr/bin/env bash
-# Run the whole lib suite and rerun the tests that failed once.
+# Run a set of test targets and rerun the tests that failed once.
+#
+# Usage: scripts/ci-suite.sh [extra test binary arguments]
+#   CI_SUITE_FEATURES  features to build with (default: none)
+#   CI_LOG_DIR         where the logs go (default: target/ci-suite)
+#
+# The default target set is the package's **unit** tests: the library and
+# every binary. `cargo test --lib` alone leaves the binaries' own
+# `#[cfg(test)]` modules unrun, and that is not a small gap -- `src/main.rs`
+# carries the CLI's dispatch tests (the architecture gates, the mode
+# routing), and a broken one of them would reach main unnoticed.
 #
 # TODO-026: the suite has flaky tests -- they pass in isolation and only
 # fail under the full parallel load -- so one failing run cannot be
@@ -8,15 +18,12 @@
 # test in isolation: a test that fails twice in a row fails the job, a
 # test that passes the second time is reported as flaky and does not block
 # the merge.
-#
-# Usage: scripts/ci-lib-suite.sh [extra test binary arguments]
-#   CI_SUITE_FEATURES   features to build with (default: none)
 set -uo pipefail
 
 root_dir=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root_dir"
 
-log_dir=${CI_LOG_DIR:-target/ci-lib-suite}
+log_dir=${CI_LOG_DIR:-target/ci-suite}
 mkdir -p "$log_dir"
 
 features=()
@@ -24,12 +31,15 @@ if [[ -n "${CI_SUITE_FEATURES:-}" ]]; then
   features=(--features "${CI_SUITE_FEATURES}")
 fi
 
+# The targets under test: the library's own test binary and every binary's.
+targets=(--lib --bins)
+
 suite_log="$log_dir/suite.log"
-echo "::group::the whole lib suite"
+echo "::group::the whole suite"
 # The extra arguments belong to the test binary, so they go behind the
 # `--` that separates them from cargo's own options.
 # shellcheck disable=SC2086
-cargo test --locked --lib "${features[@]}" -- "$@" 2>&1 | tee "$suite_log"
+cargo test --locked "${targets[@]}" "${features[@]}" -- "$@" 2>&1 | tee "$suite_log"
 suite_status=${PIPESTATUS[0]}
 echo "::endgroup::"
 if [[ $suite_status -eq 0 ]]; then
@@ -53,7 +63,7 @@ echo "::warning::${#failed[@]} test(s) failed in the suite; rerunning them in is
 status=0
 for test_name in "${failed[@]}"; do
   # `--exact` is a libtest flag, so it has to sit behind the `--`.
-  cargo test --locked --lib "${features[@]}" -- --exact "$test_name" "$@" 2>&1 |
+  cargo test --locked "${targets[@]}" "${features[@]}" -- --exact "$test_name" "$@" 2>&1 |
     tee "$log_dir/retry.log"
   if [[ ${PIPESTATUS[0]} -eq 0 ]]; then
     echo "::warning::$test_name is flaky: it failed in the suite and passed in isolation"

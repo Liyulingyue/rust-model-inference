@@ -1258,12 +1258,16 @@ chunk 边界的 prefill。满负载时线程调度/分块顺序变化可能触�
 
 **第四步（CI 补测试 job）已做**：
 
-- `scripts/ci-lib-suite.sh`：先跑一次全量；失败时从 libtest 的 `failures:` 名单
+- `scripts/ci-suite.sh`：先跑一次全量（lib + bin 两个目标）；失败时从 libtest 的 `failures:` 名单
   里取出失败测试**逐个隔离复跑**——隔离跑过 = flaky（`::warning::`，不挡合并），
   连续两次都失败 = `::error::` 并让 job 失败。套件若崩在 summary 之后（名单为空）
   直接判失败，不当 flaky 处理。
 - `.github/workflows/ci.yml` 新增 `suite` job（不带 vulkan feature），并在已有的
   `vulkan` job 末尾加一步「全量套件跑在 Lavapipe 上」（带 `--features vulkan`）。
+- 2026-12-12：套件的目标从 `--lib` 扩到 `--lib --bins`。`src/main.rs` 自带的
+  CLI 分发单测（架构白名单、模式路由）原先**从来没在 CI 上跑过**，`ggufrs` 与
+  `micro-bench` 两个 bin 的单测同理 —— 上一轮加的 qwen2vl 豁免名单测试就在
+  `src/main.rs` 里，也就是说它只在本机跑过。
 - 本机在**无 `models/` 目录**（= CI 的真实环境）下实测两个变体：不带 vulkan
   `2108 passed / 0 failed / 153 ignored`（195s）；带 vulkan + Lavapipe
   `2264 passed / 0 failed / 342 ignored`（190s）。
@@ -1274,7 +1278,7 @@ chunk 边界的 prefill。满负载时线程调度/分块顺序变化可能触�
 CI 任何过滤器里，所以从没在 CI 上红过；现在按仓库惯例在软件 ICD 上跳过。
 
 **第五步（方法论）**：单轮全量回归**不作为**回归判定——至少 3 轮、失败集合稳定
-才可下结论；CI 侧由 `scripts/ci-lib-suite.sh` 的逐测试重试把「已知 flaky」与
+才可下结论；CI 侧由 `scripts/ci-suite.sh` 的逐测试重试把「已知 flaky」与
 「真回归」分开。
 
 **余留**：第二步（根因）仍悬空——需要一台能复现 flaky 的机器，或用更小的轮次
@@ -1300,7 +1304,7 @@ CI 任何过滤器里，所以从没在 CI 上红过；现在按仓库惯例在�
 
 **第六步（集成测试还没进 CI）**（2026-12-08 查证，2026-12-11 复核数字）：
 `ci.yml` 的 `suite` job 跑的是
-**lib 目标**（`scripts/ci-lib-suite.sh` ⇒ `cargo test --locked --lib`），**集成测试
+**单元目标**（`scripts/ci-suite.sh` ⇒ `cargo test --locked --lib --bins`），**集成测试
 （`tests/*.rs`）基本没进 CI** —— 仓库有 **192 个**集成测试文件，`ci.yml` 里显式用
 `--test <name>` 跑的只有 **9 个**（`todo003_loader_diff` / `system_one_cli` /
 `nemotron_reuse_cli` / `pivo_cli` / `ocria_cli` / `unlimited_ocr_cli` /
