@@ -1302,30 +1302,29 @@ CI 任何过滤器里，所以从没在 CI 上红过；现在按仓库惯例在�
 都在 1 ULP 内，更远的会被拒），并把三条轴写进注释。这类隐患此前没人看见，正是
 因为全量套件从来没在 CI 上跑过。
 
-**第六步（集成测试还没进 CI）**（2026-12-08 查证，2026-12-11 复核数字）：
-`ci.yml` 的 `suite` job 跑的是
-**单元目标**（`scripts/ci-suite.sh` ⇒ `cargo test --locked --lib --bins`），**集成测试
-（`tests/*.rs`）基本没进 CI** —— 仓库有 **192 个**集成测试文件，`ci.yml` 里显式用
-`--test <name>` 跑的只有 **9 个**（`todo003_loader_diff` / `system_one_cli` /
-`nemotron_reuse_cli` / `pivo_cli` / `ocria_cli` / `unlimited_ocr_cli` /
-`unlimited_svg_cli` / `qwen_image_2_1_unit` / `qwen_image_2_1_pipeline`）。
-抽查 4 个**一条 `#[ignore]` 都没有**的集成测试（`auk_dsp_unit` 7 条、
-`auk_di_t_q4_k_m` 6 条、`attn_probe` 1 条、`audio8_gguf` 1 条）在本机**无权重**的情况
-下全过 ⇒ 这部分是**能跑的覆盖率**，不是跑不得。
-**但不要把 192 个全跑**：集成测试里大量是 weight-gated 的（要 GGUF/权重文件），
-全跑要么白等、要么靠 skip 糊过去，算力也浪费 ⇒ **要跑就跑一份「无权重可跑」的清单**：
-先自动挑出「文件里没有 `#[ignore]`、且本机无权重也过」的那批，再固化成 `ci.yml` 里
-的显式 `--test` 列表。
-**特别要加进去的是 `tests/inference_parity.rs`**（诊断工具的宿主）—— 它此前三处过时、
-跑不起来（见下面 TODO-098，2026-12-08 已修好并实测通过）。但它是 **weight-gated** 的（要
-GGUF + 一个标量 oracle 二进制 + `--features parity-trace`），所以**进不了「无权重可跑」
-那份清单** ⇒ 已经做的另一半是**编译它**：`ci.yml` 的 `suite` job 里加了一步
-`cargo check --locked --features parity-trace --test inference_parity`（2026-12-08），
-不需要权重也不需要 oracle，本机约 20 s（依赖已热时）。**这一步只守住「形状」**：宿主测试
-与 trace 代码的类型检查。它**守不住** checkpoint 词汇漂移和 CLI 契约变更 —— 那两条只能靠
-带权重的运行发现，而权重跑不进 CI ⇒ 所以「改了 trace 的 dump 名或 CLI 契约」这件事，
-**责任落在改的人身上**：改完必须自己按 TODO-098 的命令跑一遍带权重的对照。
-（这次烂掉的方式正是「没人发现它跑不起来」。）
+**第六步（集成测试还没进 CI）已做**（2026-12-08 查证 → 2026-12-12 做完）：
+
+- **清单**：`scripts/ci-integration-suite.sh` 固化了 **191 个**集成测试文件，CI 的
+  `integration` job 跑它。192 个文件里唯一不在清单里的是 `nemotron3_nano_moe.rs`
+  —— 它要 `parity-trace` feature，没有这个 feature 时根本不产生测试二进制。
+- **清单是实测出来的，不是猜的**：把 `models/` 目录整体挪走（= CI 的真实环境）
+  跑 `cargo test --locked --tests`，**191 个二进制里有 12 个是红的** —— 它们
+  从来没在 CI 上跑过，所以没人知道。逐个的成因与修法见
+  [`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) 的 §4.17（12 个红文件的分类）与
+  §4.18（那个过时的数值契约）。
+- **清单跑的是全部文件**，不只是「无 `#[ignore]`」的那 132 个：另外 59 个里的
+  非 `#[ignore]` 测试也会跑（93 条断言），而且**每个文件都被编译一遍** ——
+  这正是 `tests/inference_parity.rs` 当年烂掉而没人发现的原因（TODO-098）。
+- **CI 的磁盘是这个清单的约束**：本仓库一个 debug 集成测试二进制带调试信息是
+  ~400 MB，191 个就是 80 GB —— 比 runner 的磁盘还大。所以 `integration` job 带
+  `CARGO_PROFILE_DEV_STRIP=debuginfo`（同样一个二进制 strip 后 6 MB，全套 1.2 GB）。
+- **`tests/inference_parity.rs` 现在在清单里**（它是 weight-gated 的，3 条测试
+  全是 `#[ignore]`，所以清单里它只贡献「编译过」这一件事）。`suite` job 里
+  `cargo check --locked --features parity-trace --test inference_parity` 那一步
+  仍然保留：它编的是**带 feature** 的那份，比清单里的那份多一层类型检查。
+
+**余留**：第二步（flaky 的根因）仍悬空 —— 全量套件在 CI 上跑起来之后，第一件
+该做的事是盯着它，而不是把它当成已经解决。
 
 ### TODO-027: FFN 尾部的 norm/gate/residual 融合上设备 — ❌ 未完成，实现已丢弃，但四个坑要记住
 

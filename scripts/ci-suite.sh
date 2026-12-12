@@ -2,6 +2,7 @@
 # Run a set of test targets and rerun the tests that failed once.
 #
 # Usage: scripts/ci-suite.sh [extra test binary arguments]
+#   CI_SUITE_TARGETS   the cargo target flags to test (default: "--lib --bins")
 #   CI_SUITE_FEATURES  features to build with (default: none)
 #   CI_LOG_DIR         where the logs go (default: target/ci-suite)
 #
@@ -32,7 +33,9 @@ if [[ -n "${CI_SUITE_FEATURES:-}" ]]; then
 fi
 
 # The targets under test: the library's own test binary and every binary's.
-targets=(--lib --bins)
+# `CI_SUITE_TARGETS` overrides it -- the integration suite passes a long
+# `--test <name>` list this way.
+read -r -a targets <<< "${CI_SUITE_TARGETS:---lib --bins}"
 
 suite_log="$log_dir/suite.log"
 echo "::group::the whole suite"
@@ -47,11 +50,20 @@ if [[ $suite_status -eq 0 ]]; then
 fi
 
 # libtest lists the failed tests in its "failures:" section, one name per
-# line, indented by four spaces.
+# line, indented by four spaces. There are two "failures:" sections per
+# binary: the first one is followed by the failing tests' stdout (which
+# must not be read as names), the second one by the names themselves. The
+# awk below therefore keeps a list only while the lines are indented by
+# four spaces, and stops at the first line that is not -- the blank line
+# that ends the list, or the stdout of a failing test.
+#
+# The names are not filtered by shape: a library test is `module::path::name`
+# and an integration test is a plain function name, and both have to be
+# rerunnable with `--exact`.
 mapfile -t failed < <(
-  sed -n '/^failures:$/,$p' "$suite_log" |
-    grep -E '^    [a-zA-Z_][a-zA-Z0-9_:]*::' |
-    sed 's/^    //' |
+  awk '/^failures:$/ { inlist=1; next }
+       inlist && /^    [^ ]/ { print $1; next }
+       inlist { inlist=0 }' "$suite_log" |
     sort -u
 )
 if [[ ${#failed[@]} -eq 0 ]]; then

@@ -1232,6 +1232,32 @@ PR #213 落地起就没实现过：模型先打开，请求后校验。
 - **两个参考并存时，测试要写清楚它对的是哪一个**。仓库里 K-quant 有两个参考
   （共享顺序 / llama.cpp 标量），差几个 ULP 是**设计**，不是 bug。
 
+### 4.19 集成测试进 CI 的约束是**磁盘**，不是时间
+
+把 191 个集成测试二进制放进 CI 的清单之前，先量了一个数：本仓库一个 debug
+集成测试二进制**带调试信息是 ~400 MB**，191 个就是 **80 GB** —— 比 GitHub
+runner 的磁盘还大。`CARGO_PROFILE_DEV_STRIP=debuginfo` 之后同一个二进制是
+**6 MB**，全套 1.2 GB。
+
+⇒ 「跑全量集成测试」这个决定，卡住的不是时间，是**产物的体积**。量一个二进制
+再决定，比按感觉估准得多。
+
+**PR #367 在 GitHub runner 上的实测**（2026-12-12，7 个 job 全绿）：
+
+| job | 耗时 | 内容 |
+|---|---|---|
+| `Full unit suite` | 9.8 min | lib 2211 + bin 目标（`src/main.rs` 9 条等） |
+| **`Weight-free integration tests`** | **3.5 min** | **191 个集成测试二进制，628 条断言** |
+| `Vulkan compile and shaders` | 20.6 min | 带 `--features vulkan` 的全量套件（Lavapipe） |
+| `x86 dispatch regressions` | 4.7 min | x86 SIMD 分支 |
+| `aarch64 NEON kernels` | 4.3 min | aarch64 交叉编译 + QEMU |
+| `big-endian compile gate` | 1.4 min | s390x 交叉编译 |
+| `Rustfmt` | 0.2 min | 格式 |
+
+集成测试那一栏是最便宜的（3.5 min，却覆盖了 191 个文件、628 条断言），
+而它**之前根本不在 CI 里**。本机（18 核）跑同一个 job 是 15 分钟，按核数
+折算到 runner 的 4 核正好是 3.3 分钟 —— 与实测的 3.5 分钟吻合。
+
 ---
 
 ## 5. 相关文档

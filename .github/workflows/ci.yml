@@ -41,6 +41,30 @@ jobs:
       - name: The parity instrument's host still compiles
         run: cargo check --locked --features parity-trace --test inference_parity
 
+  integration:
+    name: Weight-free integration tests
+    # TODO-026: the `suite` job above only runs the package's own unit
+    # tests. The 192 files under `tests/` are integration tests, and until
+    # now CI named nine of them explicitly -- the rest were never compiled,
+    # let alone run. That is how `tests/inference_parity.rs` rotted, and it
+    # is how twelve of them sat red in a clean checkout: nothing had run
+    # them since they were written.
+    #
+    # The list in `scripts/ci-integration-suite.sh` is every integration
+    # test file except the one that needs the `parity-trace` feature. The
+    # checkpoint-gated ones skip at runtime -- a runner has no `models/`
+    # directory -- so what this job costs is the build, and that is why the
+    # debug info is stripped: an unstripped integration-test binary of this
+    # crate is ~400 MB, and 191 of them would fill the runner's disk.
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_STRIP: debuginfo
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: The integration tests that need no checkpoint
+        run: scripts/ci-integration-suite.sh
+
   fmt:
     name: Rustfmt
     runs-on: ubuntu-latest

@@ -293,8 +293,7 @@ fn q4_k_prepared_path_is_the_dispatched_dot_product_and_stays_close_to_the_scala
         .collect();
     let quantized = rust_model_inference::ops::quant::quantize_row_q8_k(&input);
     let dispatched = rust_model_inference::ops::quant::vec_dot_q4k_q8k(&weight, &quantized);
-    let scalar =
-        rust_model_inference::ops::quant::vec_dot_q4k_q8k_scalar(&weight, &quantized);
+    let scalar = rust_model_inference::ops::quant::vec_dot_q4k_q8k_scalar(&weight, &quantized);
     let kernel = Q4_KKernel::new(&weight, 256, 1);
     let mut actual = [0.0f32];
 
@@ -320,8 +319,7 @@ fn q6_k_prepared_path_is_the_dispatched_dot_product_and_stays_close_to_the_scala
         .collect();
     let quantized = rust_model_inference::ops::quant::quantize_row_q8_k(&input);
     let dispatched = rust_model_inference::ops::quant::vec_dot_q6k_q8k(&weight, &quantized);
-    let scalar =
-        rust_model_inference::ops::quant::vec_dot_q6k_q8k_scalar(&weight, &quantized);
+    let scalar = rust_model_inference::ops::quant::vec_dot_q6k_q8k_scalar(&weight, &quantized);
     let kernel = Q6_KKernel::new(&weight, 256, 1);
     let mut actual = [0.0f32];
 
