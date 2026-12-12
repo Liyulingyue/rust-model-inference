@@ -1306,6 +1306,140 @@ PR 自己那些文件的**内容**」与「PR 分支上的内容」：
   已经跟上 main 时，它才和 PR 那次跑等价。所以「删掉它」不是配置改动，是一条
   **流程规则**（先 rebase 再合）—— 两件事要一起改，只改一半就少了一道关卡。
 
+### 4.21 「CI 跑测试」在 Python 侧也只对一半成立，而那一半里有红的
+
+Rust 侧补完（§4.17），同一个问题在 Python 侧原样存在：`tools/` 下有 **106 个**
+`test_*.py`，CI 只点名了 **10 个**（2026-12-12 逐条读 `ci.yml` 数出来的：六个点名的
+模块 + 三个 `unittest discover` 目录里的 4 个文件）⇒ 另外 **96 个**从来没被跑过。
+把它们逐个在本地跑一遍（`.venv`，仓库自己的环境）：**大部分是绿的，但有 11 处不是** ——
+4 处在 converter 侧（下面①②③④），7 处在 oracle 侧（§4.22 的表）。
+成因各不相同，**没有一个是「测试过时」**：
+
+**① `tools/converter/timestral/test_convert_timestral.py` —— 转换器会静默忽略它不
+实现的配置字段。** 测试要求：配置里出现 `use_asinh: false`、
+`rope_partial_factor: 1.`、`split_context_horizon_attn: false` 或一个不认识的字段
+`extra` 时，转换器必须报错（消息里带 "configuration"）。而实现只检查了「必需字段在
+不在」和「d_model 能不能被 num_heads 整除」。
+
+⇒ **这是真的产品缺口，不是过时的测试**：上游 Timestral 的 config 有 **22 个**字段，
+转换器只读 **6 个**（形状），但它把**整个 config** 原样写进 GGUF 的
+`timestral.config` 元数据，而运行时只读 5 个（`src/models/timestral/mod.rs`）。
+其余 17 个字段**被静默忽略**——包括 `use_asinh`（运行时永远用 `asinh`，
+`forecast.rs`）、`rope_theta`（运行时写死 10000）、`norm_eps`（写死 1e-6）、
+`attn_bias` / `mlp_bias`（checkpoint 里根本没有这两个 bias）。
+
+⇒ 也就是说：checkpoint 自带的 config 若写着 `use_asinh: false`，导出的模型**行为
+与它的 config 不符，而且没有任何地方会报错**。这正是仓库原则里最贵的那一类
+（「明确报错」换成「静默走错路」）。
+
+修法：`validate_config` 把字段分成两类 —— **形状字段**（6 个，官方几个尺寸就是靠
+它们不同，所以取值自由）与**语义字段**（16 个，运行时的实现是固定的，取值钉死；
+每个钉死值的依据都写在代码注释里）。不认识的字段直接拒。
+再加一条测试：仓库里 `src/models/timestral/config.json`（验证过的 checkpoint 的
+config 副本）必须与这些钉值一致 —— 两个方向都不会漂。
+
+**② `tools/converter/astronex_world/test_convert_astronex_world.py` —— 缺本地
+checkout 就该 skip。** 它要 `references/astronex-world-contract/`（**不在 git 里**，
+是本地 checkout），缺了就抛 `FileNotFoundError`。⇒ 改成 skip。
+
+**③ `tools/converter/clm/test_convert_clm.py` —— 根本不是 unittest 风格。** 它是
+一个 pytest 函数（还要 `tmp_path` 这个 fixture），用 `python -m unittest` 收集到
+**0 条测试** —— 也就是说它「绿」得毫无意义。⇒ 换 pytest 跑。
+
+**④ `tools/scripts/test_api.py` —— 它不是测试。** 那是「用官方 SDK 打本地服务器」
+的验收脚本（README 里有），但文件名叫 `test_api.py`，于是**每个收集器都会收它**，
+而它在**模块导入时**就 `raise SystemExit` ⇒ pytest 收集整个 `tools/` 时直接
+**INTERNALERROR** 崩掉，一个文件废掉整次运行。⇒ 改名 `tools/scripts/acceptance_api.py`
+（它从来就不是测试），README 同步。
+
+**运行器也换了**：三个文件是 pytest 风格（`@pytest.mark.parametrize`、`tmp_path`），
+在 unittest 下要么收集不到、要么只跑了一条。pytest 连 unittest 风格的类一起跑，
+**442 条测试 vs unittest 的 371 条**。另外 `--import-mode=importlib` 是必须的：
+好几个目录里都有一个 `test_convert.py`，默认的 import 模式同名模块冲突。
+
+**`tools/oracle/` 下的 50 个（32 个目录）是另一套机制**：它们按**裸名** import 同目录
+的兄弟（`import check`、`from verify import ...`），那需要目录在 `sys.path` 上 ——
+正是 `unittest discover -s <dir>` 给的东西。它们按**目录**跑（不是按文件）。
+
+⇒ 三个目录的导入方式又不一样，**runner 也就跟着分**：
+
+| 导入方式 | 目录 | runner |
+|---|---|---|
+| 裸名（`import compare`） | 26 个 | `unittest discover -s <dir>` |
+| 相对（`from .oracle import ...`） | `sophon_realtime`、`thx02` | **pytest** —— 相对导入需要包，pytest 把它导成 `tools.oracle.<dir>.<module>`（命名空间包），`unittest discover` 只会把它当顶层模块，于是报 "attempted relative import with no known parent package" |
+| 包路径（`from tools.oracle.bge.compare import ...`） | 6 个 | 两个都行 |
+
+⚠️ **统计错了两次**：第一遍按正则数 `discover -s tools/oracle/vela3` 时，正则把目录
+截断成了 `tools/oracle`，于是 `tools/oracle/` 下的文件**全被当成已覆盖**（说好的
+54 个其实是 25 个）；第二遍把 25 写进了文档，而逐条读 `ci.yml` 数出来的**真实值是
+10**（6 个点名模块 + 3 个 `unittest discover` 目录里的 4 个文件）。教训有两条：
+**统计「谁被覆盖」要从 `ci.yml` 的语义出发，不是从文本正则出发** —— 正则数的是
+「字符串出现过」，要数的是「那个测试真的跑了」；而且**要用集合运算**
+（点名集合 ∪ 清单集合）去重并核对全集，别把两边的数字相加。
+
+**依赖是逐个真导入量出来的**，不是按名字猜的：第一版清单漏了 `onnx` 与
+`tokenizers`（各一个文件要），真跑一遍立刻就暴露了。
+
+**教训**：
+
+- **「CI 跑测试」要问的是「哪个 runner、哪份清单」**。Python 侧连 runner 都选错
+  （unittest 收集不到 pytest 风格的文件），而选错的表现是**绿**——比红更坏。
+- **一个文件可以让整次收集崩掉**。`raise SystemExit` 在模块顶层 ⇒ pytest 的
+  INTERNALERROR ⇒ 整棵树都不跑。名字带 `test_` 的东西必须真的是测试。
+- **「缺依赖就 panic」在 Python 侧同样要改成 skip**：本地 checkout
+  （`references/`）不是 git 的一部分，CI 上必然没有。
+
+### 4.22 `tools/oracle/` 的 7 个红目录：成因各不相同，没有一个是「测试过时」
+
+（§4.21 里的清单已经把它们全收进来了，这里逐条记成因与修法。）
+
+| 目录 | 现象 | 成因 | 修法 |
+|---|---|---|---|
+| `astronex_world` | `missing official checkout: references/astronex-world`；另一条 `FileNotFoundError: 'clang'` | **本地 checkout 缺失**（`references/` 不在 git 里）+ 要 `clang` 现场编 `scalar.c` | 两条都改成 **skip**：`shutil.which("clang")` 与 `_guard_reference()` 的 `RuntimeError` |
+| `laya` | `FileNotFoundError: 'clang'` | 同上 | skip |
+| `nemotron_reuse` | `No module named 'pesq'` | `quality.py` 在**模块级** import `pesq` / `pystoi` / `soundfile`，而那个测试只是要用配对语音生成器 | 三个重依赖**改成在使用处 import**（它们只在 corpus sweep 与 `scores()` 里用）；测试本身只要 `scipy` + `einops` |
+| `qwen35` | `Ran 0 tests / NO TESTS RAN` | `test_check_moe.py` **根本不是框架测试**：它自己有一个 `case` 注册表和 `main()`，用例函数全叫 `_` ⇒ unittest 收到 0 条（0 条还会返回非零，于是「红」），pytest 也收不到 | 加一个 `unittest.TestCase` 包装，用 `subTest` 逐条跑；原来的 `main()` 保留给手动跑 |
+| `kandinsky-imagesr` | `cannot import name 'resolve_revision' from 'huggingface_hub'` | `kandinsky_image_sr` 是**参考实现的 wheel**（不在 PyPI、不在仓库里）；顺带发现 `diffusers` 0.43 要 `huggingface_hub>=1.32`，与 `transformers` 的要求互斥 | 用 `importlib.util.find_spec` 判断 wheel 在不在，把 `kandinsky_image_sr` / `diffusers` 的 import **挪进测试体**，缺了就 skip ⇒ CI **不必装 `diffusers`** |
+| `sophon_realtime` | `attempted relative import with no known parent package` | **相对导入** ⇒ 需要包 | 改用 **pytest** 跑（它把目录导成命名空间包） |
+| `thx02` | 同上 | 同上 | 同上 |
+
+#### 版本考古：`sophon_realtime` 与 `thx02` 对 transformers 的要求是对立的
+
+两个家族卡在同一个包的**两个不同的**要求上：
+
+- `tools/oracle/sophon_realtime/oracle.py:216` 调
+  `Qwen3VLModel.get_rope_index(vision, ids, **{key: vision.grid})` ⇒ **旧签名**
+  （没有 `mm_token_type_ids`）⇒ 需要 **≤ 5.2.0**；
+- `tools/oracle/thx02/test_oracle.py:360` 要 `transformers.models.qwen3_5` ⇒ 需要
+  **≥ 5.2.0**；
+- `mm_token_type_ids` 是 **5.3.0** 加进那个签名的。
+
+⇒ **5.2.0 是唯一同时满足两者的版本**（把 4.57.6 / 5.1.0 / 5.2.0 / 5.3.0 / 5.5.4 /
+5.27.1 的 wheel 逐个解开查了 `models/qwen3_vl`、`models/qwen3_5` 与签名）：
+5.2.0 下 sophon **36 passed / 8 skipped**、thx02 **38 passed**；4.57.6 下 thx02 挂 1 条；
+5.3.0 之后 sophon 的 `get_rope_index` 对不上。
+
+⇒ 顺带一个发现：仓库里 `tools/oracle/wevisone_vl/backbone.py:32` 用的是**新签名**
+（带 `mm_token_type_ids`）⇒ **仓库自己的两个脚本对 transformers 的要求本来就不一样**，
+只是 wevisone 那个是手动跑的脚本、不在测试里，所以没人撞上。
+
+⇒ **教训**：版本冲突不要靠「pin 一个新的」糊过去。先量出**哪两个约束在打架**，
+再找**同时满足**的那个版本；找不到才分两个 venv。这里找到了 ⇒ 省下 1.2 GB
+磁盘和一次安装。（分两个 venv 也是可行解：sophon 要 4.57.x、thx02 要 5.5.4+。）
+
+#### 结果（2026-12-12 本机实测，venv 严格按 CI 的步骤重建）
+
+- **pytest 部分**（52 个 converter 文件 + `sophon_realtime` + `thx02`）：
+  **516 passed / 21 skipped / 1020 subtests / 15.5 s**
+- **unittest discover 部分**（26 个目录）：**全部 OK**
+- 退出码 0；venv 1.4 GB
+- ⇒ **`tools/` 的 106 个 `test_*.py` 现在 100% 被 CI 覆盖**
+  （本 job 97 个 + 别的 job 10 个 − 重叠 1 个）
+
+**跳过的那几条都有理由**（不是「跑不动」）：sophon 的 8 条要「先拉官方源码」，
+astronex/laya 要 `clang` 与本地 checkout，kandinsky 要参考实现的 wheel —— 三样都是
+**验证机**的准备工作，CI 上本来就没有。
+
 ---
 
 ## 5. 相关文档

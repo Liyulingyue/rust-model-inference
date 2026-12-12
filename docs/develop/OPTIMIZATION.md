@@ -436,6 +436,7 @@ CPU 逐位一致。详见 `src/ops/quant/kquant_i32_first.rs` 与 git history �
 | `cargo bench` / `cargo run --release --bin micro_bench` | `src/bin/micro_bench.rs` | 单算子 / 模型微基准 |
 | `scripts/ci-suite.sh` | `scripts/ci-suite.sh` | 全量**单元**套件（lib + bin 目标）+ 逐测试重试（CI 的 `suite` job 与 Lavapipe 步骤） |
 | `scripts/ci-integration-suite.sh` | `scripts/ci-integration-suite.sh` | 191 个**无权重可跑**的集成测试（CI 的 `integration` job） |
+| `scripts/ci-python-suite.sh` | `scripts/ci-python-suite.sh` | **没被任何 job 跑过**的 `tools/` Python 测试：52 个 converter 文件 + 2 个相对导入的 oracle 目录（pytest）+ 26 个 oracle 目录（unittest discover）（CI 的 `python` job） |
 | `parity_trace` feature | `src/parity_trace.rs` | SIMD/GPU vs scalar 运行时对照 |
 | `tests/quantized_inference.rs` | `tests/quantized_inference.rs` | 量化 dtype E2E 推理门禁 |
 | `tests/{qwen35,gemma4,nemotron_h,z_image,qwen_drive_vlm,...}_reference.rs` | `tests/` | 跨模型 Oracle 对齐 |
