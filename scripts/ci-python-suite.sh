@@ -1,29 +1,36 @@
 #!/usr/bin/env bash
 # The Python tests under `tools/` that no CI job ran.
 #
-# Why an explicit list: `tools/` holds 107 test files and the CI named 54
-# of them. The other 53 were never compiled, let alone run -- and they are
-# not all green: four of them were red on this host when the list was
-# measured (2026-12-12), and one of them (`tools/scripts/test_api.py`) is
-# not a test at all: it is the acceptance script that drives the local
-# server with the official SDKs, its module level `raise SystemExit` made
-# pytest's collection of the whole tree die with an INTERNALERROR, and it
-# is now `tools/scripts/acceptance_api.py`.
+# Why an explicit list: `tools/` holds 106 test files and the CI named
+# **25** of them (measured 2026-12-12 by reading `ci.yml`: six modules
+# named outright, plus three `unittest discover` directories). The other
+# **81** were never run, and they are not all green.
 #
-# The runner is **pytest**, not unittest: three of the files are pytest
-# style (`@pytest.mark.parametrize`, `tmp_path`), and under unittest they
-# either collected nothing at all or ran one case out of many. pytest runs
-# the unittest style classes as well, so one runner covers both -- and it
-# finds 442 tests where unittest found 371.
+# Two runners, because the two halves import each other differently:
 #
-# `--import-mode=importlib` is required: several directories hold a
-# `test_convert.py`, and the default import mode cannot import two modules
-# with the same basename.
+# * the **converter** files import each other as `tools.converter....`, so
+#   they are collected by **pytest**. Three of them are pytest style
+#   (`@pytest.mark.parametrize`, `tmp_path`), and under unittest they
+#   either collected nothing at all or ran one case out of many; pytest
+#   runs the unittest style classes as well, and finds **442** tests where
+#   unittest found 371. `--import-mode=importlib` is required: several
+#   directories hold a `test_convert.py`, and the default import mode
+#   cannot import two modules with the same basename.
+# * the **oracle** files import their siblings by bare name (`import
+#   check`), which needs the directory on `sys.path` -- that is what
+#   `unittest discover -s <dir>` does.
 #
-# The runner is invoked as `python -m pytest` **from the repository root**:
-# that is what puts the root on `sys.path`, and the tests import each other
-# as `tools.converter....`. (`--import-mode=importlib` deliberately does
-# not touch `sys.path`, so the `python -m` form is the load-bearing part.)
+# The pytest runner is invoked as `python -m pytest` **from the repository
+# root**: that is what puts the root on `sys.path`, and the converter
+# tests import each other as `tools.converter....`. (`--import-mode=importlib`
+# deliberately does not touch `sys.path`, so the `python -m` form is the
+# load-bearing part.)
+#
+# `tools/scripts/test_api.py` is **not** in either list: it is the
+# acceptance script that drives the local server with the official SDKs,
+# not a test. Its module level `raise SystemExit` made pytest's collection
+# of the whole tree die with an INTERNALERROR, so it is now
+# `tools/scripts/acceptance_api.py`.
 #
 # A new test file under `tools/` has to be added here, or it is never run.
 #
@@ -94,4 +101,30 @@ tools/converter/wevisone_vl/test_convert_wevisone_vl.py
 tools/converter/yue2/test_convert_yue2.py
 LIST
 
-"$python_bin" -m pytest -q --import-mode=importlib "${files[@]}" "$@"
+# The oracle directories whose tests are green without a checkpoint. The
+# seven that are not are listed in docs/develop/TODO.md with the reason
+# each one fails.
+dirs=()
+while read -r name; do
+  dirs+=("$name")
+done <<'DIRS'
+tools/oracle/arktts
+tools/oracle/breeze
+tools/oracle/dory
+tools/oracle/fastframes_l
+tools/oracle/intern_decision
+tools/oracle/ming_image
+tools/oracle/physbrain
+tools/oracle/pjit
+tools/oracle/pr169
+tools/oracle/sensenova_loop
+tools/oracle/timestral
+tools/oracle/unlimited_ocr
+DIRS
+
+status=0
+"$python_bin" -m pytest -q --import-mode=importlib "${files[@]}" "$@" || status=1
+for dir in "${dirs[@]}"; do
+  "$python_bin" -m unittest discover -s "$dir" -p 'test_*.py' || status=1
+done
+exit $status

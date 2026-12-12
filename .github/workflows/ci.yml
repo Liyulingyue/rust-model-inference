@@ -119,32 +119,35 @@ jobs:
 
   python:
     name: Python tool tests
-    # `tools/` holds 107 test files and the CI named 54 of them. The other
-    # 53 were never run, and four of them were red -- nobody knew, because
+    # `tools/` holds 106 test files and the CI named 25 of them. The other
+    # 81 were never run, and some of them were red -- nobody knew, because
     # nothing had run them since they were written. The list is frozen in
     # `scripts/ci-python-suite.sh`.
     #
-    # The runner is **pytest**, not unittest: three of the files are pytest
-    # style (`@pytest.mark.parametrize`, `tmp_path`), and under unittest
-    # they either collected nothing at all or ran one case out of many.
-    # pytest runs the unittest style classes as well, so one runner covers
-    # both -- and it finds 442 tests where unittest found 371.
+    # The converter files are collected by **pytest**: three of them are
+    # pytest style (`@pytest.mark.parametrize`, `tmp_path`), and under
+    # unittest they either collected nothing or ran one case out of many.
+    # pytest runs the unittest style classes as well, and finds 442 tests
+    # where unittest found 371.
     #
-    # The dependencies are the ones the list needs: numpy (30 of the
-    # files), torch's **CPU** wheel (9 files -- it builds synthetic
-    # fixtures, nothing runs on a device), gguf, safetensors, pytest, and
-    # onnx + tokenizers (one file each). The CPU wheel is the reason for the
-    # explicit index: the default PyPI torch pulls the CUDA build, which is
-    # several gigabytes. The whole venv is 1.1 GB.
+    # The dependencies are the ones the list needs, measured by importing
+    # every file rather than by guessing from their names: numpy (30 of
+    # the files), torch's **CPU** wheel (9 files -- it builds synthetic
+    # fixtures, nothing runs on a device), gguf, safetensors, pytest,
+    # onnx, pillow, and transformers. The CPU wheel is the reason for the
+    # explicit index: PyPI's default torch pulls the CUDA build, which is
+    # several gigabytes. `transformers` is pinned to the version the
+    # repository's own oracle requirements use: a newer one changes
+    # `get_rope_index`'s signature and the Sophon oracle stops matching.
+    # The whole venv is 1.2 GB.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: The converter tests that no job ran
+      - name: The converter and oracle tests that no job ran
         run: |
           python3 -m venv target/python-ci-venv
           target/python-ci-venv/bin/pip install --no-cache-dir --upgrade pip
-          target/python-ci-venv/bin/pip install --no-cache-dir numpy==2.3.4 pytest gguf safetensors
-          target/python-ci-venv/bin/pip install --no-cache-dir onnx==1.23.2 tokenizers==0.23.2
+          target/python-ci-venv/bin/pip install --no-cache-dir numpy==2.3.4 pytest gguf safetensors onnx==1.23.2 pillow transformers==4.52.1
           target/python-ci-venv/bin/pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch
           CI_PYTHON=target/python-ci-venv/bin/python scripts/ci-python-suite.sh
 

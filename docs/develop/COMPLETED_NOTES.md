@@ -1308,8 +1308,9 @@ PR 自己那些文件的**内容**」与「PR 分支上的内容」：
 
 ### 4.21 「CI 跑测试」在 Python 侧也只对一半成立，而那一半里有红的
 
-Rust 侧补完（§4.17），同一个问题在 Python 侧原样存在：`tools/` 下有 **107 个**
-`test_*.py`，CI 只点名了 54 个** ⇒ 另外 **53 个**从来没被跑过。把它们逐个在本地
+Rust 侧补完（§4.17），同一个问题在 Python 侧原样存在：`tools/` 下有 **106 个**
+`test_*.py`，CI 只点名了 **25 个**（2026-12-12 逐条读 `ci.yml` 数出来的：六个点名的
+模块 + 三个 `unittest discover` 目录）⇒ 另外 **81 个**从来没被跑过。把它们逐个在本地
 跑一遍（`.venv`，仓库自己的环境）：
 
 | 结果 | 个数 |
@@ -1361,6 +1362,17 @@ checkout 就该 skip。** 它要 `references/astronex-world-contract/`（**不�
 在 unittest 下要么收集不到、要么只跑了一条。pytest 连 unittest 风格的类一起跑，
 **442 条测试 vs unittest 的 371 条**。另外 `--import-mode=importlib` 是必须的：
 好几个目录里都有一个 `test_convert.py`，默认的 import 模式同名模块冲突。
+
+**`tools/oracle/` 下的 29 个是另一套机制**：它们按**裸名** import 同目录的兄弟
+（`import check`、`from verify import ...`），那需要目录在 `sys.path` 上 ——
+正是 `unittest discover -s <dir>` 给的东西。它们按**目录**跑（不是按文件），
+其中 **12 个目录是绿的**（50 条测试，本轮一并进 CI），**7 个目录是红的**，
+成因逐条记在 [`TODO.md`](TODO.md) 的「Python 侧的测试缺口」一节。
+
+⚠️ **第一遍的统计是错的**：按正则数 `discover -s tools/oracle/vela3` 时，
+正则把目录截断成了 `tools/oracle`，于是 `tools/oracle/` 下的文件**全被当成已覆盖**
+（说好的 54 个其实是 25 个）。教训：**统计「谁被覆盖」要从 `ci.yml` 的语义出发，
+不是从文本正则出发** —— 正则数的是「字符串出现过」，要数的是「那个测试真的跑了」。
 
 **依赖是逐个真导入量出来的**，不是按名字猜的：第一版清单漏了 `onnx` 与
 `tokenizers`（各一个文件要），真跑一遍立刻就暴露了。

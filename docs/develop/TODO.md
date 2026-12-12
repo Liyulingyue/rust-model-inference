@@ -1323,11 +1323,33 @@ CI 任何过滤器里，所以从没在 CI 上红过；现在按仓库惯例在�
   `cargo check --locked --features parity-trace --test inference_parity` 那一步
   仍然保留：它编的是**带 feature** 的那份，比清单里的那份多一层类型检查。
 
-**Python 侧是同一个缺口，同一轮补掉**（2026-12-12）：`tools/` 下有 **107 个**
-`test_*.py`，CI 只点名了 **54 个** ⇒ 另外 **53 个**从来没跑过，其中 **4 个是红的**
+**Python 侧是同一个缺口，同一轮补掉**（2026-12-12）：`tools/` 下有 **106 个**
+`test_*.py`，CI 只点名了 **25 个** ⇒ 另外 **81 个**从来没跑过，其中 **4 个是红的**
 （成因见 [`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) 的 §4.21）。清单固化在
-`scripts/ci-python-suite.sh`（**52 个**文件），CI 的 `python` job 跑它，**442 passed /
-13 skipped / 12.8 s**。
+`scripts/ci-python-suite.sh`（**52 个** converter 文件 + **12 个** oracle 目录），
+CI 的 `python` job 跑它，**442 passed / 13 skipped / 12.8 s** + 12 个目录 50 条全过。
+
+#### Python 侧的测试缺口：`tools/oracle/` 下 7 个目录还是红的（2026-12-12）
+
+`tools/oracle/` 下的测试按**裸名** import 同目录的兄弟（`import check`、
+`from verify import ...`），那需要目录在 `sys.path` 上 ⇒ 它们只能按**目录**跑
+（`python -m unittest discover -s <dir>`），不能按文件跑。19 个目录里 12 个是绿的
+（已进 CI），**7 个是红的**，成因逐条如下（每条都实测过）：
+
+| 目录 | 现象 | 性质 |
+|---|---|---|
+| `tools/oracle/astronex_world` | `missing official checkout: references/astronex-world`；另一条要 `clang` | **本地 checkout 缺失**（`references/` 不在 git 里）⇒ 该 skip 而不该报错；`clang` 那条要看有没有编译器 |
+| `tools/oracle/kandinsky-imagesr` | `cannot import name 'resolve_revision' from 'huggingface_hub'` | **版本冲突**：`diffusers` 0.43 要 `huggingface_hub>=1.32`，`transformers==4.52.1` 要 `hub<0.37` ⇒ 这两个包不能同装 |
+| `tools/oracle/laya` | `FileNotFoundError: 'clang'` | 该测试要现场编 C++ ⇒ 没编译器时该 skip |
+| `tools/oracle/nemotron_reuse` | `No module named 'pesq'` | **可选依赖**（音频质量指标）⇒ 该 skip 或把依赖列出来 |
+| `tools/oracle/qwen35` | `Ran 0 tests / NO TESTS RAN` | **pytest 风格** ⇒ `unittest` 收集到 0 条；而且 unittest 遇到 0 条会返回非零 |
+| `tools/oracle/sophon_realtime` | `attempted relative import with no known parent package` | **相对导入** ⇒ 需要目录里有 `__init__.py`，或用 `discover -s tools -t tools` 那种以包为根的发现方式 |
+| `tools/oracle/thx02` | 同上 | 同上 |
+
+⇒ 共 **14 个文件**。三件事要一起做：① 缺本地 checkout / 缺编译器 / 缺可选依赖的
+改成 **skip**（仓库的 Python 侧还没有这个约定，要先立起来）；② 相对导入的两个目录
+要定一种发现方式（加 `__init__.py` 还是改 `-t` 根目录）；③ Kandinsky 那条要么放弃
+`diffusers`（只用它的一个常量 `GGUFParameter`），要么让 CI 装一组自洽的版本。
 
 **余留**：第二步（flaky 的根因）仍悬空 —— 全量套件在 CI 上跑起来之后，第一件
 该做的事是盯着它，而不是把它当成已经解决。
