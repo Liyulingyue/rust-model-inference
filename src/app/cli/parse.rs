@@ -485,6 +485,8 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
                 );
             }
             "--kv-cache" => {
+                options.invalid_kv_cache =
+                    !matches!(args.get(i + 1).map(String::as_str), Some("f16" | "f32"));
                 if i + 1 < args.len() {
                     options.kv_format = match args[i + 1].get(0..) {
                         Some("f32") => KvFormat::F32,

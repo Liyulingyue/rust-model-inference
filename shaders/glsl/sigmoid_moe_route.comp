@@ -1,0 +1,74 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "host_libm.glsl"
+#include "f32_divide.glsl"
+#include "f32_dot.glsl"
+
+// Route with sigmoid probabilities. Correction bias ranks candidates, and
+// the reducer receives the unbiased probabilities of the chosen experts.
+layout(local_size_x = 1) in;
+layout(std430, binding = 0) buffer Arena { uint data[]; } arena;
+layout(push_constant) uniform PC {
+    uint logits;
+    uint probs;
+    uint selection;
+    uint ids;
+    uint weights;
+    uint bias;
+    uint experts;
+    uint used;
+    float scale;
+    uint normalize;
+    uint status;
+} pc;
+
+void main() {
+    uint row = gl_WorkGroupID.z;
+    uint logits = pc.logits + row * pc.experts;
+    uint probs = pc.probs + row * pc.experts;
+    uint selection = pc.selection + row * pc.experts;
+    uint ids = pc.ids + row * pc.used;
+    uint weights = pc.weights + row * pc.used;
+    bool valid = true;
+    for (uint expert = 0u; expert < pc.experts; ++expert) {
+        float logit = uintBitsToFloat(arena.data[logits + expert]);
+        float prob = divide_finite_normal(1.0, 1.0 + exp_reference(-logit));
+        float score = prob + uintBitsToFloat(arena.data[pc.bias + expert]);
+        valid = valid && !isnan(logit) && !isinf(logit) && !isnan(score) && !isinf(score);
+        arena.data[probs + expert] = floatBitsToUint(prob);
+        arena.data[selection + expert] = floatBitsToUint(score);
+    }
+    if (!valid) atomicOr(arena.data[pc.status], 1u);
+
+    // Keep the first candidate on a tie and order +0 before -0. A
+    // compensated positive sum keeps the F32 result close to a wide sum.
+    vec2 sum = vec2(0.0);
+    for (uint slot = 0u; slot < pc.used; ++slot) {
+        float best = -1.0 / 0.0;
+        uint chosen = 0u;
+        for (uint expert = 0u; expert < pc.experts; ++expert) {
+            bool taken = false;
+            for (uint rank = 0u; rank < slot; ++rank) {
+                taken = taken || arena.data[ids + rank] == expert;
+            }
+            float score = uintBitsToFloat(arena.data[selection + expert]);
+            if (!taken && (score > best
+                || (score == best && floatBitsToUint(score) < floatBitsToUint(best)))) {
+                best = score;
+                chosen = expert;
+            }
+        }
+        arena.data[ids + slot] = chosen;
+        uint prob = arena.data[probs + chosen];
+        arena.data[weights + slot] = prob;
+        sum = add_f32_wide(sum, uintBitsToFloat(prob));
+    }
+
+    const float sum_floor = 6.103515625e-5;
+    float divisor = pc.normalize != 0u ? max(sum.x + sum.y, sum_floor) : 1.0;
+    for (uint slot = 0u; slot < pc.used; ++slot) {
+        float prob = uintBitsToFloat(arena.data[weights + slot]);
+        float weight = divide_finite_normal(prob, divisor) * pc.scale;
+        arena.data[weights + slot] = valid ? floatBitsToUint(weight) : 0x7fc00000u;
+    }
+}

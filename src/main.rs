@@ -198,9 +198,24 @@ fn main() {
         eprintln!("{error}");
         std::process::exit(2);
     });
+    let source = if options.model.is_file() {
+        open_model_source(&options.model, ComponentRole::Llm).ok()
+    } else {
+        None
+    };
     if options.transcript_mode.is_some() && options.audio.is_none() {
         eprintln!("--transcript-mode requires --audio");
         std::process::exit(2);
+    }
+    if source.as_deref().is_some_and(|source| {
+        source
+            .metadata("general.architecture")
+            .and_then(MetaValue::to_string_val)
+            .is_some_and(app::text::is_template_text_arch)
+    }) {
+        let source = Arc::from(source.expect("text source was just checked"));
+        app::run_or_exit(app::text::run_template_text_cli(source, &options));
+        return;
     }
     if options.image_upscale {
         app::run_or_exit(app::image_upscale::run_cli(&options));
@@ -215,11 +230,6 @@ fn main() {
         app::run_or_exit(app::flung::run_cli(&options, threads));
         return;
     }
-    let source = if options.model.is_file() {
-        open_model_source(&options.model, ComponentRole::Llm).ok()
-    } else {
-        None
-    };
     if source
         .as_deref()
         .is_some_and(rust_model_inference::models::flung::matches_source)

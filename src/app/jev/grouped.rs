@@ -861,7 +861,10 @@ pub fn run_jev_grouped_image_decision(
     print_grouped_results(&results, output_json)
 }
 
-fn print_grouped_results(results: &[JevGroupedResult], output_json: bool) -> Result<(), String> {
+pub(crate) fn print_grouped_results(
+    results: &[JevGroupedResult],
+    output_json: bool,
+) -> Result<(), String> {
     if output_json {
         for r in results {
             let line = serde_json::to_string(r).map_err(|e| format!("json encode: {e}"))?;

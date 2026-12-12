@@ -162,6 +162,9 @@ pub struct CliOptions {
     /// asked for it. Without this flag the guard would also reject the
     /// default and block plain-text Qwen3-VL entirely.
     pub kv_format_explicit: bool,
+    /// The legacy parser falls back to F16 for unknown values. Entry points
+    /// that validate all their options can reject that fallback explicitly.
+    pub invalid_kv_cache: bool,
     /// True when `--serve` was passed. The server owns the WeVisOne
     /// prediction route, so it accepts `--wevisone-decoder` without a
     /// `--wevisone-request` file.

@@ -237,6 +237,12 @@ pub(super) fn python_method(
 ) -> Result<Value, Error> {
     match value.kind() {
         ValueKind::Map => {
+            if method == "items" {
+                if !args.is_empty() {
+                    return Err(Error::from(ErrorKind::InvalidOperation));
+                }
+                return minijinja::filters::items(value);
+            }
             if method != "get" {
                 return Err(Error::from(ErrorKind::UnknownMethod));
             }
@@ -434,6 +440,18 @@ mod tests {
         assert_eq!(
             render("{{ m.get('k', 'fallback') }}", r#"{"m":{"k":"real"}}"#).unwrap(),
             "real"
+        );
+    }
+
+    #[test]
+    fn map_items_unpacks_ordered_tool_call_arguments() {
+        assert_eq!(
+            render(
+                "{% for name, value in arguments.items() %}{{ name }}={{ value }};{% endfor %}",
+                r#"{"arguments":{"item":"苹果","count":2,"available":true}}"#
+            )
+            .unwrap(),
+            "item=苹果;count=2;available=True;"
         );
     }
 

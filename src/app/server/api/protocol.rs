@@ -106,6 +106,26 @@ pub struct WireEvent {
 
 impl Protocol {
     pub fn parse(&self, body: &Value) -> Result<Request, String> {
+        self.parse_with_image_input(body, true)
+    }
+
+    pub(super) fn parse_text_only(&self, body: &Value) -> Result<Request, String> {
+        if body.get("audio").is_some_and(|v| !v.is_null())
+            || body
+                .get("modalities")
+                .is_some_and(|v| !v.is_null() && *v != json!(["text"]))
+        {
+            return Err("This model only supports the text modality".into());
+        }
+        for key in ["prediction", "functions", "function_call"] {
+            if body.get(key).is_some_and(|value| !value.is_null()) {
+                return Err(format!("This model does not support {key}"));
+            }
+        }
+        self.parse_with_image_input(body, false)
+    }
+
+    fn parse_with_image_input(&self, body: &Value, image_input: bool) -> Result<Request, String> {
         if !body.is_object() {
             return Err("request must be a JSON object".into());
         }
@@ -117,9 +137,9 @@ impl Protocol {
         }
         let instructions = optional_string(body, "instructions")?;
         let mut messages = match self {
-            Self::Chat => chat_messages(body)?,
-            Self::Anthropic => anthropic_messages(body)?,
-            Self::Responses => response_messages(body)?,
+            Self::Chat => chat_messages(body, image_input)?,
+            Self::Anthropic => anthropic_messages(body, image_input)?,
+            Self::Responses => response_messages(body, image_input)?,
         };
         if messages.is_empty() {
             return Err("at least one input message is required".into());
@@ -466,6 +486,7 @@ fn content_parts(
     content: &Value,
     nullable: bool,
     allow_remote: bool,
+    allow_images: bool,
 ) -> Result<(String, Vec<ImageRef>), String> {
     match content {
         Value::Null if nullable => Ok((String::new(), Vec::new())),
@@ -476,6 +497,9 @@ fn content_parts(
             for b in blocks {
                 let before = images.len();
                 match b.get("type").and_then(Value::as_str) {
+                    Some("image_url" | "input_image" | "image") if !allow_images => {
+                        return Err("This model does not support image input".into());
+                    }
                     Some("text" | "input_text" | "output_text") => {
                         if b.get("cache_control").is_some() {
                             return Err("prompt cache_control is unsupported".into());
@@ -548,8 +572,8 @@ fn content_parts(
 
 /// Text-only view of `content`, for call sites that cannot carry images
 /// (system turns, tool results, the Anthropic top-level `system`).
-fn text_content(content: &Value, nullable: bool) -> Result<String, String> {
-    let (text, images) = content_parts(content, nullable, false)?;
+fn text_content(content: &Value, nullable: bool, image_input: bool) -> Result<String, String> {
+    let (text, images) = content_parts(content, nullable, false, image_input)?;
     if !images.is_empty() {
         return Err("images are not allowed in this message position".into());
     }
@@ -586,7 +610,7 @@ fn json_arguments(value: &Value) -> Result<Value, String> {
     }
     Ok(arguments)
 }
-fn chat_messages(body: &Value) -> Result<Vec<Message>, String> {
+fn chat_messages(body: &Value, image_input: bool) -> Result<Vec<Message>, String> {
     let mut result = Vec::new();
     for m in array(body, "messages")? {
         let role = required_string(m, "role")?;
@@ -606,6 +630,7 @@ fn chat_messages(body: &Value) -> Result<Vec<Message>, String> {
             m.get("content").unwrap_or(&Value::Null),
             nullable,
             allow_remote_images(),
+            image_input,
         )?;
         if !images.is_empty() && role != "user" {
             return Err(format!(
@@ -640,10 +665,10 @@ fn chat_messages(body: &Value) -> Result<Vec<Message>, String> {
     }
     Ok(result)
 }
-fn anthropic_messages(body: &Value) -> Result<Vec<Message>, String> {
+fn anthropic_messages(body: &Value, image_input: bool) -> Result<Vec<Message>, String> {
     let mut result = Vec::new();
     if let Some(system) = body.get("system").filter(|v| !v.is_null()) {
-        result.push(message("system", text_content(system, false)?));
+        result.push(message("system", text_content(system, false, image_input)?));
     }
     for m in array(body, "messages")? {
         let role = required_string(m, "role")?;
@@ -654,7 +679,7 @@ fn anthropic_messages(body: &Value) -> Result<Vec<Message>, String> {
         }
         let content = m.get("content").ok_or("message requires content")?;
         if !content.is_array() {
-            let (text, images) = content_parts(content, false, allow_remote_images())?;
+            let (text, images) = content_parts(content, false, allow_remote_images(), image_input)?;
             if !images.is_empty() && role != "user" {
                 return Err(format!(
                     "images are only supported on user turns, not {role}"
@@ -680,6 +705,9 @@ fn anthropic_messages(body: &Value) -> Result<Vec<Message>, String> {
                     )?,
                 }),
                 Some("image") if role == "user" => {
+                    if !image_input {
+                        return Err("This model does not support image input".into());
+                    }
                     // Anthropic's image block: {"source": {"type": "base64", "data": ...}}
                     // or {"source": {"type": "url", "url": ...}}.
                     let source = block
@@ -712,7 +740,11 @@ fn anthropic_messages(body: &Value) -> Result<Vec<Message>, String> {
                     let is_error = optional_bool(block, "is_error", false)?;
                     let mut tool = message(
                         "tool",
-                        text_content(block.get("content").unwrap_or(&json!("")), false)?,
+                        text_content(
+                            block.get("content").unwrap_or(&json!("")),
+                            false,
+                            image_input,
+                        )?,
                     );
                     if is_error {
                         tool.text = format!("Tool error: {}", tool.text);
@@ -735,10 +767,13 @@ fn anthropic_messages(body: &Value) -> Result<Vec<Message>, String> {
     }
     Ok(result)
 }
-fn response_messages(body: &Value) -> Result<Vec<Message>, String> {
+fn response_messages(body: &Value, image_input: bool) -> Result<Vec<Message>, String> {
     let input = body.get("input").ok_or("Responses requires input")?;
     if input.is_string() {
-        return Ok(vec![message("user", text_content(input, false)?)]);
+        return Ok(vec![message(
+            "user",
+            text_content(input, false, image_input)?,
+        )]);
     }
     let mut result: Vec<Message> = Vec::new();
     for item in input
@@ -749,7 +784,7 @@ fn response_messages(body: &Value) -> Result<Vec<Message>, String> {
             "message"=>{
                 let role=required_string(item,"role")?;
                 if !matches!(role.as_str(),"user"|"assistant"|"system"|"developer"){return Err(format!("unsupported Responses message role {role}"));}
-                let (text,images)=content_parts(item.get("content").ok_or("message requires content")?,false,allow_remote_images())?;
+                let (text,images)=content_parts(item.get("content").ok_or("message requires content")?,false,allow_remote_images(),image_input)?;
                 if !images.is_empty() && role!="user" {return Err(format!("images are only supported on user turns, not {role}"));}
                 if role=="assistant"&&result.last().is_some_and(|m|m.role=="assistant"&&m.call_id.is_none()) {result.last_mut().unwrap().text.push_str(&text);} else {result.push(message_with_images(&role,text,images));}
             }
@@ -757,7 +792,7 @@ fn response_messages(body: &Value) -> Result<Vec<Message>, String> {
                 let call=ToolCall{id:required_string(item,"call_id")?,name:required_string(item,"name")?,arguments:json_arguments(item.get("arguments").ok_or("function_call requires arguments")?)?};
                 if result.last().is_some_and(|m|m.role=="assistant"&&m.call_id.is_none()){result.last_mut().unwrap().calls.push(call);}else{let mut m=message("assistant",String::new());m.calls.push(call);result.push(m);}
             }
-            "function_call_output"=>{let mut m=message("tool",text_content(item.get("output").ok_or("function_call_output requires output")?,false)?);m.call_id=Some(required_string(item,"call_id")?);result.push(m);}
+            "function_call_output"=>{let mut m=message("tool",text_content(item.get("output").ok_or("function_call_output requires output")?,false,image_input)?);m.call_id=Some(required_string(item,"call_id")?);result.push(m);}
             other=>return Err(format!("unsupported Responses input item {other}; item references and media are unsupported")),
         }
     }
@@ -1734,6 +1769,36 @@ mod tests {
         assert!(Protocol::Responses
             .parse(&json!({"input":"Hi","max_tokens":1}))
             .is_err());
+    }
+
+    #[test]
+    fn text_only_protocols_reject_image_parts_before_loading() {
+        let not_an_image = "missing/fixture.png";
+        let requests = [
+            (
+                Protocol::Chat,
+                json!({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":not_an_image}}]}]}),
+            ),
+            (
+                Protocol::Anthropic,
+                json!({"messages":[{"role":"user","content":[{"type":"image","source":{"type":"url","url":not_an_image}}]}]}),
+            ),
+            (
+                Protocol::Anthropic,
+                json!({"system":[{"type":"image","source":{"type":"url","url":not_an_image}}],"messages":[{"role":"user","content":"hello"}]}),
+            ),
+            (
+                Protocol::Responses,
+                json!({"input":[{"role":"user","content":[{"type":"input_image","image_url":not_an_image}]}]}),
+            ),
+        ];
+        for (protocol, request) in requests {
+            let error = protocol.parse_text_only(&request).unwrap_err();
+            assert!(
+                error.contains("does not support image input"),
+                "{protocol:?}: {error}"
+            );
+        }
     }
 
     #[test]
