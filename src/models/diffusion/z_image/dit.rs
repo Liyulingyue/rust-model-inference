@@ -443,8 +443,8 @@ pub(crate) fn scale_modulated_branch(
 ///
 /// The gate is per-channel: every token in a block sees the same `HIDDEN`
 /// values. Evaluating `tanh` inside the residual add therefore cost
-/// `rows * HIDDEN` transcendental calls for `HIDDEN` distinct ones -- 3.9M
-/// calls per block at 512x512 against 1024 distinct values, and `tanh` is the
+/// `rows * HIDDEN` transcendental calls for `HIDDEN` distinct ones -- 14.7M
+/// calls per block at 512x512 against 3840 distinct values, and `tanh` is the
 /// scalar libm call on aarch64.
 ///
 /// `tanh` is a pure function, so hoisting it changes the number of calls and
@@ -3770,12 +3770,8 @@ mod tests {
         for row in 0..rows {
             let begin = row * HIDDEN;
             let end = begin + HIDDEN;
-            add_modulated_residual(
-                &mut per_row[begin..end],
-                &residual[begin..end],
-                Some(&gate),
-            )
-            .unwrap();
+            add_modulated_residual(&mut per_row[begin..end], &residual[begin..end], Some(&gate))
+                .unwrap();
         }
 
         let tanh = tanh_gate(&gate);
@@ -3787,11 +3783,7 @@ mod tests {
         for row in 0..rows {
             let begin = row * HIDDEN;
             let end = begin + HIDDEN;
-            add_scaled_residual_into(
-                &mut hoisted[begin..end],
-                &residual[begin..end],
-                Some(&tanh),
-            );
+            add_scaled_residual_into(&mut hoisted[begin..end], &residual[begin..end], Some(&tanh));
         }
 
         assert_eq!(per_row, hoisted);
