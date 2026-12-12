@@ -150,6 +150,51 @@ denoise 105.0 s → 102.3 s（**−2.6%**），PNG md5 同样逐字节一致。
 > 每次 `wait_for_fences` 占 32.3 ms（`queue_submit` 只有 0.022 ms），设备是满负荷的，
 > 所以剩余的瓶颈在 FFN 主栈与 attention 的设备算力上，不在同步开销。
 
+### VAE decode 的 CPU 段（2026-12-13）
+
+VAE decode 在端到端里占 12%（512×512 / 8 步：denoise 39.2 s、vae_decode 5.4 s、
+text_encode 0.7 s）。它内部的构成，和 DiT 那边是两回事：
+
+| 段 | 耗时 | 占比 | 在哪跑 |
+|---|---:|---:|---|
+| mid 空间注意力 | 1543.8 ms | 28.6% | CPU（已按 query 行并行） |
+| conv | 1179.7 ms | 21.9% | GPU |
+| silu | 854.8 ms | 15.9% | CPU（**单线程**） |
+| group_norm | 732.4 ms | 13.6% | CPU（**单线程**） |
+| residual add | 214.6 ms | 4.0% | CPU（**单线程**） |
+| resize | 190.0 ms | 3.5% | CPU（**单线程**） |
+| 其它（host↔device 往返等） | ~676 ms | 12.5% | — |
+
+两处改动，都保持算术逐位不变：
+
+**一、CPU 段的 elementwise 上 pool。** `group_norm`、`silu`、残差加、nearest
+upsample 原本在调用线程上串行跑，而设备在两次卷积之间是闲的。GroupNorm 的 32 个
+group 互不相干（各自归约自己的通道、写自己的输出片），upsample 的每个通道占一块
+输出平面，silu 与残差加是逐元素的——四者都能按索引区间切开，交给 `ComputePool`。
+**group 内部的算术一个字没动**（同样的 f64 归约、同样的顺序、同样的值）。
+
+**二、注意力的 key 行改成连续读。** mid 空间注意力是 4096 个位置 × 512 通道的
+单头注意力，score 要对每个 (query, key) 对取一次 key 行：
+`k[channel * spatial + key_position]`。这个步长是 16 KiB，于是 gather 里的每个
+元素都是独立的 TLB entry，而 8 MiB 的 key 工作集装不进页表。现在 Q 和 K 先转置成
+`[position][channel]` 的连续行再算。`dot_f32` 看到的仍然是同样的值、同样的顺序
+（转置只改变值住在哪里，不改变它是什么、它在归约里的位置）。
+
+同会话交替 A/B（同一台 aarch64 GB10 主机，NVIDIA 驱动 580.173.02，Vulkan 1.4.312，
+`release-fast`，512×512 / 8 步 / seed 42 / `--threads 8` / `--gpu`；base 与优化版
+两个二进制逐轮交替，五轮）：
+
+| 指标 | base（中位） | 优化后（中位） | 变化 |
+|---|---:|---:|---:|
+| **vae_decode** | 6.35 s | **2.75 s** | **−56.6%** |
+| vae mid（注意力） | 2.56 s | **0.46 s** | **−82%** |
+| vae up | 3.58 s | **2.24 s** | −37% |
+| denoise | 39.70 s | 39.75 s | 不变（改动只碰 VAE） |
+| **端到端** | **46.58 s** | **43.33 s** | **−7.0%** |
+
+**输出逐字节一致**：十次运行（base 五次、优化版五次）的 PNG md5 全部相同
+（`e00a8c9c644fd0b8d5ef3bf920a72291`）。
+
 ### ⚠️ 绝对值不可信，只有 A/B 差值可信
 
 历史表格（GPU 150 s / 单步 16.8 s、CPU 466 s、PyTorch 1.89 s/forward）已全部作废，
