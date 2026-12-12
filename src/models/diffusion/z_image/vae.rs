@@ -10,6 +10,19 @@ const LATENT_CHANNELS: usize = 16;
 const GROUPS: usize = 32;
 const GROUP_NORM_EPSILON: f32 = 1e-6;
 
+/// Half-open range of `len` items owned by worker `ith` when the work is split
+/// across `nth` workers.
+///
+/// The split is a pure partition of the index space: worker `ith` gets
+/// `[start, end)` and no other worker touches it. Every caller below derives
+/// its mutable slices from this range, so the writes stay disjoint.
+fn worker_range(len: usize, ith: usize, nth: usize) -> (usize, usize) {
+    let per_thread = len.div_ceil(nth);
+    let start = (ith * per_thread).min(len);
+    let end = (start + per_thread).min(len);
+    (start, end)
+}
+
 struct VaeConv {
     weight: String,
     bias: Vec<f32>,
@@ -480,8 +493,9 @@ impl FluxVae {
             &encoder.norm_out.weight,
             &encoder.norm_out.bias,
             &mut scratch.first,
+            &self.pool,
         )?;
-        silu_inplace_checked(&mut scratch.first)?;
+        silu_inplace_checked(&mut scratch.first, &self.pool)?;
         let latent_spatial = checked_spatial(feature_side, "LongCat VAE latent")?;
         let mut moments = reserve_f32(
             "VAE moments",
@@ -661,7 +675,13 @@ impl FluxVae {
                 let next_len =
                     checked_feature_len(stage.output_channels, next_spatial, "VAE upsample")?;
                 scratch.prepare_features(next_len)?;
-                upsample_nearest_into(&current, stage.output_channels, side, &mut scratch.first)?;
+                upsample_nearest_into(
+                    &current,
+                    stage.output_channels,
+                    side,
+                    &mut scratch.first,
+                    &self.pool,
+                )?;
                 run_conv(
                     self.source.as_ref(),
                     &self.pool,
@@ -698,8 +718,9 @@ impl FluxVae {
             &self.norm_out.weight,
             &self.norm_out.bias,
             &mut scratch.first,
+            &self.pool,
         )?;
-        silu_inplace_checked(&mut scratch.first)?;
+        silu_inplace_checked(&mut scratch.first, &self.pool)?;
         let rgb_len = checked_feature_len(3, output_spatial, "VAE RGB output")?;
         resize_f32(&mut scratch.second, "VAE RGB channels", rgb_len)?;
         run_conv(
@@ -768,8 +789,9 @@ impl FluxVae {
             &block.norm1.weight,
             &block.norm1.bias,
             &mut scratch.first,
+            &self.pool,
         )?;
-        silu_inplace_checked(&mut scratch.first)?;
+        silu_inplace_checked(&mut scratch.first, &self.pool)?;
         resize_f32(&mut scratch.second, "VAE first convolution", output_len)?;
         run_conv(
             self.source.as_ref(),
@@ -793,8 +815,9 @@ impl FluxVae {
             &block.norm2.weight,
             &block.norm2.bias,
             &mut scratch.first,
+            &self.pool,
         )?;
-        silu_inplace_checked(&mut scratch.first)?;
+        silu_inplace_checked(&mut scratch.first, &self.pool)?;
         run_conv(
             self.source.as_ref(),
             &self.pool,
@@ -818,23 +841,23 @@ impl FluxVae {
                 #[cfg(feature = "vulkan")]
                 Some(&self.gpu_conv),
             )?;
-            for (output, branch) in scratch.first.iter_mut().zip(&scratch.second) {
-                *output += branch;
-                if !output.is_finite() {
-                    return Err("Non-finite VAE shortcut residual".into());
-                }
-            }
+            add_residual_into(
+                &mut scratch.first,
+                &scratch.second,
+                &self.pool,
+                "Non-finite VAE shortcut residual",
+            )?;
             std::mem::swap(current, &mut scratch.first);
         } else {
             if current.len() != scratch.second.len() {
                 return Err("Invalid VAE identity residual length".into());
             }
-            for (branch, residual) in scratch.second.iter_mut().zip(current.iter()) {
-                *branch += residual;
-                if !branch.is_finite() {
-                    return Err("Non-finite VAE residual output".into());
-                }
-            }
+            add_residual_into(
+                &mut scratch.second,
+                current,
+                &self.pool,
+                "Non-finite VAE residual output",
+            )?;
             std::mem::swap(current, &mut scratch.second);
         }
         Ok(())
@@ -859,6 +882,7 @@ impl FluxVae {
             &attention.norm.weight,
             &attention.norm.bias,
             &mut scratch.first,
+            &self.pool,
         )?;
         run_attention_projection(
             self.source.as_ref(),
@@ -1635,6 +1659,7 @@ fn group_norm_32_into(
     weight: &[f32],
     bias: &[f32],
     output: &mut [f32],
+    pool: &Arc<ComputePool>,
 ) -> Result<(), String> {
     if channels == 0 || channels % GROUPS != 0 || side == 0 {
         return Err("Invalid VAE GroupNorm shape".into());
@@ -1648,9 +1673,7 @@ fn group_norm_32_into(
     {
         return Err("Invalid VAE GroupNorm buffer length".into());
     }
-    if input.iter().any(|value| !value.is_finite())
-        || weight.iter().any(|value| !value.is_finite())
-        || bias.iter().any(|value| !value.is_finite())
+    if weight.iter().any(|value| !value.is_finite()) || bias.iter().any(|value| !value.is_finite())
     {
         return Err("Non-finite VAE GroupNorm input".into());
     }
@@ -1658,68 +1681,179 @@ fn group_norm_32_into(
     let values_per_group = channels_per_group
         .checked_mul(spatial)
         .ok_or_else(|| "VAE GroupNorm group size overflow".to_string())?;
-    for group in 0..GROUPS {
-        let channel_start = group * channels_per_group;
-        let channel_end = channel_start + channels_per_group;
-        let mut sum = 0.0f64;
-        for channel in channel_start..channel_end {
-            let channel_values = &input[channel * spatial..(channel + 1) * spatial];
-            for row in channel_values.chunks_exact(side) {
-                let mut row_sum = 0.0f64;
-                for &value in row {
-                    row_sum += f64::from(value);
+
+    // The 32 groups are independent: a group reduces only its own channels and
+    // writes only its own slice of the output. The decoder runs five passes
+    // over hundreds of megabytes of features per call, and one thread cannot
+    // saturate the memory system, so the groups go to the pool.
+    //
+    // The arithmetic inside a group is untouched -- the same f64 reductions in
+    // the same order over the same values -- so the result is bit-identical to
+    // the serial loop. Only the order in which the groups finish changes, and
+    // no two groups ever touch the same value.
+    let input_ptr = input.as_ptr() as usize;
+    let input_len = input.len();
+    let output_ptr = output.as_mut_ptr() as usize;
+    let input_failure = AtomicBool::new(false);
+    let statistics_failure = AtomicBool::new(false);
+    let output_failure = AtomicBool::new(false);
+    let worker_input_failure = &input_failure;
+    let worker_statistics_failure = &statistics_failure;
+    let worker_output_failure = &output_failure;
+    pool.compute(move |ith, nth| {
+        let (group_start, group_end) = worker_range(GROUPS, ith, nth);
+        if group_start >= group_end {
+            return;
+        }
+        let input = unsafe { std::slice::from_raw_parts(input_ptr as *const f32, input_len) };
+        for group in group_start..group_end {
+            let channel_start = group * channels_per_group;
+            let channel_end = channel_start + channels_per_group;
+            let group_input = &input[channel_start * spatial..channel_end * spatial];
+            if group_input.iter().any(|value| !value.is_finite()) {
+                worker_input_failure.store(true, Ordering::Relaxed);
+                return;
+            }
+            // SAFETY: the worker owns the channels `channel_start..channel_end`,
+            // so this slice is disjoint from every other worker's slice.
+            let group_output = unsafe {
+                std::slice::from_raw_parts_mut(
+                    (output_ptr as *mut f32).add(channel_start * spatial),
+                    channels_per_group * spatial,
+                )
+            };
+            let mut sum = 0.0f64;
+            for channel in 0..channels_per_group {
+                let channel_values = &group_input[channel * spatial..(channel + 1) * spatial];
+                for row in channel_values.chunks_exact(side) {
+                    let mut row_sum = 0.0f64;
+                    for &value in row {
+                        row_sum += f64::from(value);
+                    }
+                    sum += row_sum;
                 }
-                sum += row_sum;
             }
-        }
-        let mean = (sum / values_per_group as f64) as f32;
-        let mut sum_squared = 0.0f64;
-        for channel in channel_start..channel_end {
-            for row in 0..side {
-                let row_start = channel * spatial + row * side;
-                let mut row_sum_squared = 0.0f64;
-                for position in 0..side {
-                    let index = row_start + position;
-                    let centered = input[index] - mean;
-                    output[index] = centered;
-                    row_sum_squared += f64::from(centered * centered);
-                }
-                sum_squared += row_sum_squared;
-            }
-        }
-        let variance = (sum_squared / values_per_group as f64) as f32;
-        let inverse_std = (variance + GROUP_NORM_EPSILON).sqrt().recip();
-        if !inverse_std.is_finite() {
-            return Err("Non-finite VAE GroupNorm statistics".into());
-        }
-        for channel in channel_start..channel_end {
-            for position in 0..spatial {
-                let index = channel * spatial + position;
-                output[index] *= inverse_std;
-            }
-        }
-        for channel in channel_start..channel_end {
-            for position in 0..spatial {
-                output[channel * spatial + position] *= weight[channel];
-            }
-        }
-        for channel in channel_start..channel_end {
-            for position in 0..spatial {
-                let value = &mut output[channel * spatial + position];
-                *value += bias[channel];
-                if !value.is_finite() {
-                    return Err("Non-finite VAE GroupNorm output".into());
+            let mean = (sum / values_per_group as f64) as f32;
+            let mut sum_squared = 0.0f64;
+            for channel in 0..channels_per_group {
+                for row in 0..side {
+                    let row_start = channel * spatial + row * side;
+                    let mut row_sum_squared = 0.0f64;
+                    for position in 0..side {
+                        let index = row_start + position;
+                        let centered = group_input[index] - mean;
+                        group_output[index] = centered;
+                        row_sum_squared += f64::from(centered * centered);
+                    }
+                    sum_squared += row_sum_squared;
                 }
             }
+            let variance = (sum_squared / values_per_group as f64) as f32;
+            let inverse_std = (variance + GROUP_NORM_EPSILON).sqrt().recip();
+            if !inverse_std.is_finite() {
+                worker_statistics_failure.store(true, Ordering::Relaxed);
+                return;
+            }
+            for channel in 0..channels_per_group {
+                for position in 0..spatial {
+                    let index = channel * spatial + position;
+                    group_output[index] *= inverse_std;
+                }
+            }
+            for channel in 0..channels_per_group {
+                let scale = weight[channel_start + channel];
+                for position in 0..spatial {
+                    let index = channel * spatial + position;
+                    group_output[index] *= scale;
+                }
+            }
+            for channel in 0..channels_per_group {
+                let offset = bias[channel_start + channel];
+                for position in 0..spatial {
+                    let value = &mut group_output[channel * spatial + position];
+                    *value += offset;
+                    if !value.is_finite() {
+                        worker_output_failure.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                }
+            }
         }
+    });
+    if input_failure.load(Ordering::Relaxed) {
+        return Err("Non-finite VAE GroupNorm input".into());
+    }
+    if statistics_failure.load(Ordering::Relaxed) {
+        return Err("Non-finite VAE GroupNorm statistics".into());
+    }
+    if output_failure.load(Ordering::Relaxed) {
+        return Err("Non-finite VAE GroupNorm output".into());
     }
     Ok(())
 }
 
-fn silu_inplace_checked(values: &mut [f32]) -> Result<(), String> {
-    silu_inplace(values);
-    if values.iter().any(|value| !value.is_finite()) {
+fn silu_inplace_checked(values: &mut [f32], pool: &Arc<ComputePool>) -> Result<(), String> {
+    // SiLU is element-wise, so splitting the buffer across the pool changes
+    // nothing about the result: every element keeps its own `x / (1 + exp(-x))`
+    // with the exact per-lane `exp` the serial path used.
+    let len = values.len();
+    let values_ptr = values.as_mut_ptr() as usize;
+    let failure = AtomicBool::new(false);
+    let worker_failure = &failure;
+    pool.compute(move |ith, nth| {
+        let (start, end) = worker_range(len, ith, nth);
+        if start >= end {
+            return;
+        }
+        // SAFETY: the worker owns `[start, end)` and no other worker writes
+        // into it.
+        let values = unsafe { std::slice::from_raw_parts_mut(values_ptr as *mut f32, len) };
+        silu_inplace(&mut values[start..end]);
+        if values[start..end].iter().any(|value| !value.is_finite()) {
+            worker_failure.store(true, Ordering::Relaxed);
+        }
+    });
+    if failure.load(Ordering::Relaxed) {
         return Err("Non-finite VAE SiLU output".into());
+    }
+    Ok(())
+}
+
+/// `destination[index] += source[index]` for every element, in parallel.
+fn add_residual_into(
+    destination: &mut [f32],
+    source: &[f32],
+    pool: &Arc<ComputePool>,
+    message: &str,
+) -> Result<(), String> {
+    if destination.len() != source.len() {
+        return Err("Invalid VAE residual length".into());
+    }
+    let len = destination.len();
+    let destination_ptr = destination.as_mut_ptr() as usize;
+    let source_ptr = source.as_ptr() as usize;
+    let failure = AtomicBool::new(false);
+    let worker_failure = &failure;
+    pool.compute(move |ith, nth| {
+        let (start, end) = worker_range(len, ith, nth);
+        if start >= end {
+            return;
+        }
+        // SAFETY: the worker owns `[start, end)` of both buffers and no other
+        // worker writes into it.
+        let destination =
+            unsafe { std::slice::from_raw_parts_mut(destination_ptr as *mut f32, len) };
+        let source = unsafe { std::slice::from_raw_parts(source_ptr as *const f32, len) };
+        for index in start..end {
+            destination[index] += source[index];
+            if !destination[index].is_finite() {
+                worker_failure.store(true, Ordering::Relaxed);
+                return;
+            }
+        }
+    });
+    if failure.load(Ordering::Relaxed) {
+        return Err(message.into());
     }
     Ok(())
 }
@@ -1949,6 +2083,7 @@ fn upsample_nearest_into(
     channels: usize,
     side: usize,
     output: &mut [f32],
+    pool: &Arc<ComputePool>,
 ) -> Result<(), String> {
     if side == 0 {
         return Err("Invalid VAE upsample shape".into());
@@ -1963,16 +2098,41 @@ fn upsample_nearest_into(
     if input.len() != input_len || output.len() != output_len {
         return Err("Invalid VAE upsample buffer length".into());
     }
-    if input.iter().any(|value| !value.is_finite()) {
-        return Err("Non-finite VAE upsample input".into());
-    }
-    for channel in 0..channels {
-        for y in 0..output_side {
-            for x in 0..output_side {
-                output[channel * output_spatial + y * output_side + x] =
-                    input[channel * input_spatial + (y / 2) * side + x / 2];
+    // Each channel owns one output plane, so the planes go to the pool. The
+    // nearest-neighbour pick is unchanged, so the output is bit-identical.
+    let input_ptr = input.as_ptr() as usize;
+    let input_len = input.len();
+    let output_ptr = output.as_mut_ptr() as usize;
+    let failure = AtomicBool::new(false);
+    let worker_failure = &failure;
+    pool.compute(move |ith, nth| {
+        let (channel_start, channel_end) = worker_range(channels, ith, nth);
+        if channel_start >= channel_end {
+            return;
+        }
+        let input = unsafe { std::slice::from_raw_parts(input_ptr as *const f32, input_len) };
+        for channel in channel_start..channel_end {
+            let plane = &input[channel * input_spatial..(channel + 1) * input_spatial];
+            if plane.iter().any(|value| !value.is_finite()) {
+                worker_failure.store(true, Ordering::Relaxed);
+                return;
+            }
+            // SAFETY: the worker owns this channel's output plane.
+            let plane_out = unsafe {
+                std::slice::from_raw_parts_mut(
+                    (output_ptr as *mut f32).add(channel * output_spatial),
+                    output_spatial,
+                )
+            };
+            for y in 0..output_side {
+                for x in 0..output_side {
+                    plane_out[y * output_side + x] = plane[(y / 2) * side + x / 2];
+                }
             }
         }
+    });
+    if failure.load(Ordering::Relaxed) {
+        return Err("Non-finite VAE upsample input".into());
     }
     Ok(())
 }
@@ -1991,7 +2151,7 @@ pub(crate) fn upsample_nearest_then_conv(
     let output_spatial = checked_spatial(output_side, "VAE upsample")?;
     let output_len = checked_feature_len(channels, output_spatial, "VAE upsample")?;
     let mut nearest = reserve_f32("VAE nearest upsample", output_len)?;
-    upsample_nearest_into(input, channels, side, &mut nearest)?;
+    upsample_nearest_into(input, channels, side, &mut nearest, pool)?;
     let mut output = reserve_f32("VAE learned upsample", output_len)?;
     padded_conv_f16_into(
         &nearest,
@@ -2036,6 +2196,13 @@ mod tests {
     use half::f16;
     use std::collections::HashMap;
     use std::sync::Arc;
+
+    /// A single-worker pool: the tests check the arithmetic, not the
+    /// scheduling, and one worker keeps the expected values independent of
+    /// how the work is split.
+    fn pool() -> Arc<ComputePool> {
+        Arc::new(ComputePool::new(1))
+    }
 
     #[cfg(feature = "vulkan")]
     #[test]
@@ -2871,7 +3038,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let mut output = vec![0.0; input.len()];
-        group_norm_32_into(&input, 32, 2, &[1.0; 32], &[0.0; 32], &mut output).unwrap();
+        group_norm_32_into(&input, 32, 2, &[1.0; 32], &[0.0; 32], &mut output, &pool()).unwrap();
         let expected = [-1.3416402, -0.4472134, 0.4472134, 1.3416402];
         for channel in 0..32 {
             for spatial in 0..4 {
@@ -2890,7 +3057,7 @@ mod tests {
             input[second..second + 4].copy_from_slice(&[5.0, 5.0, 7.0, 7.0]);
         }
         let mut output = [0.0; 64 * 4];
-        group_norm_32_into(&input, 64, 2, &[1.0; 64], &[0.0; 64], &mut output).unwrap();
+        group_norm_32_into(&input, 64, 2, &[1.0; 64], &[0.0; 64], &mut output, &pool()).unwrap();
 
         let expected_first = [-1.3416407, -1.3416407, -0.44721356, -0.44721356];
         let expected_second = [0.44721356, 0.44721356, 1.3416407, 1.3416407];
@@ -2920,7 +3087,7 @@ mod tests {
         let input = (0..32).flat_map(|_| group).collect::<Vec<_>>();
         let mut output = vec![0.0; input.len()];
 
-        group_norm_32_into(&input, 64, 2, &[1.0; 64], &[0.0; 64], &mut output).unwrap();
+        group_norm_32_into(&input, 64, 2, &[1.0; 64], &[0.0; 64], &mut output, &pool()).unwrap();
 
         let actual = output[..8]
             .iter()
@@ -2958,7 +3125,7 @@ mod tests {
         .map(f32::from_bits);
         let expected = values.map(crate::ops::silu);
 
-        silu_inplace_checked(&mut values).unwrap();
+        silu_inplace_checked(&mut values, &pool()).unwrap();
 
         for (&actual, &expected) in values.iter().zip(expected.iter()) {
             assert!((actual - expected).abs() <= 1e-7, "{actual} != {expected}");
@@ -2971,7 +3138,7 @@ mod tests {
             .flat_map(|_| [0.0, 0.0, 0.002, 0.002])
             .collect::<Vec<_>>();
         let mut output = vec![0.0; input.len()];
-        group_norm_32_into(&input, 32, 2, &[1.0; 32], &[0.0; 32], &mut output).unwrap();
+        group_norm_32_into(&input, 32, 2, &[1.0; 32], &[0.0; 32], &mut output, &pool()).unwrap();
         for channel in 0..32 {
             assert!((output[channel * 4] + 0.7071068).abs() < 1e-6);
             assert!((output[channel * 4 + 1] + 0.7071068).abs() < 1e-6);
