@@ -1,4 +1,5 @@
 """Small independent arithmetic contracts; no real weights or Rust code."""
+import shutil
 import tempfile
 from pathlib import Path
 import unittest
@@ -10,6 +11,11 @@ from scalar import Scalar
 class ScalarContract(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        # The scalar interpreter is a C library compiled at set-up time, and
+        # the compiler is `clang` by name: a different compiler would be a
+        # different oracle, so the test skips instead of silently using one.
+        if shutil.which("clang") is None:
+            raise unittest.SkipTest("clang is not installed; the scalar oracle needs it")
         cls.temp = tempfile.TemporaryDirectory()
         cls.scalar = Scalar(Path(cls.temp.name))
 

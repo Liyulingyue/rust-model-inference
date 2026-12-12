@@ -13,12 +13,15 @@ import urllib.request
 import wave
 
 import numpy as np
-from pesq import pesq
-from pystoi import stoi
 from scipy.signal import resample_poly
-import soundfile as sf
 import torch
 import torch.nn.functional as F
+
+# `pesq`, `pystoi` and `soundfile` are imported where they are used, not at
+# the top: they are only needed by the corpus sweep (`main`) and by
+# `scores`, and they are not always installed. The module-level import made
+# `tools/oracle/nemotron_reuse/test_quality.py` -- which checks the
+# paired-speech generator, and needs neither -- fail to import at all.
 
 from reference import HASHES, MAMBA, REVISION, load_oracle, verify
 
@@ -80,6 +83,9 @@ def oracle_pair(model, stft, istft, samples, rate):
 
 
 def scores(clean, actual, rate):
+    from pesq import pesq
+    from pystoi import stoi
+
     assert clean.shape == actual.shape and np.isfinite(actual).all()
     return dict(pesq=float(pesq(rate, clean, actual, 'nb' if rate == 8000 else 'wb')),
                 stoi=float(stoi(clean, actual, rate, extended=False)))
@@ -125,6 +131,8 @@ def main():
                 with urllib.request.urlopen('https://librosa.org/data/audio/' + path.name, timeout=60) as response:
                     path.write_bytes(response.read())
             verify(path, sha)
+        import soundfile as sf
+
         speech, source_rate = sf.read(args.corpus / f'{speaker}.ogg')
         for rate in [8000, 16000]:
             for snr in [0, 10]:

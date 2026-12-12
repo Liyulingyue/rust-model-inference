@@ -1,4 +1,5 @@
 """Small scalar-contract check, without model weights or a test framework."""
+import shutil
 import tempfile
 from pathlib import Path
 import unittest
@@ -9,6 +10,11 @@ from scalar import Scalar
 
 class ScalarContract(unittest.TestCase):
     def test_sequential_f32_and_fail_closed(self):
+        # The scalar interpreter is a C library compiled at run time, and the
+        # compiler is `clang` by name: a different compiler would be a
+        # different oracle, so the test skips instead of silently using one.
+        if shutil.which("clang") is None:
+            self.skipTest("clang is not installed; the scalar oracle needs it")
         with tempfile.TemporaryDirectory() as tmp:
             scalar = Scalar(Path(tmp))
             with torch.inference_mode(), scalar:

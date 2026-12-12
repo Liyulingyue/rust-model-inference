@@ -6,7 +6,7 @@
 # named outright, plus three `unittest discover` directories). The other
 # **81** were never run, and they are not all green.
 #
-# Two runners, because the two halves import each other differently:
+# Two runners, because the three groups import each other differently:
 #
 # * the **converter** files import each other as `tools.converter....`, so
 #   they are collected by **pytest**. Three of them are pytest style
@@ -16,9 +16,14 @@
 #   unittest found 371. `--import-mode=importlib` is required: several
 #   directories hold a `test_convert.py`, and the default import mode
 #   cannot import two modules with the same basename.
-# * the **oracle** files import their siblings by bare name (`import
-#   check`), which needs the directory on `sys.path` -- that is what
-#   `unittest discover -s <dir>` does.
+# * the two **oracle** directories whose helpers use relative imports
+#   (`from .oracle import ...`) also go to pytest: a relative import needs
+#   a package, and pytest imports them as `tools.oracle.<dir>.<module>`.
+# * the other **oracle** directories import their siblings by bare name
+#   (`import check`), which needs the directory on `sys.path` -- that is
+#   what `unittest discover -s <dir>` does, and pytest cannot do it
+#   without putting every directory on `sys.path` at once (which would
+#   make the same basename in two directories collide).
 #
 # The pytest runner is invoked as `python -m pytest` **from the repository
 # root**: that is what puts the root on `sys.path`, and the converter
@@ -101,30 +106,58 @@ tools/converter/wevisone_vl/test_convert_wevisone_vl.py
 tools/converter/yue2/test_convert_yue2.py
 LIST
 
-# The oracle directories whose tests are green without a checkpoint. The
-# seven that are not are listed in docs/develop/TODO.md with the reason
-# each one fails.
-dirs=()
+# The oracle directories whose helpers use **relative** imports (`from
+# .oracle import ...`). Those only resolve when the directory is imported as
+# a package, and `unittest discover -s <dir>` imports it as a *top level*
+# module -- so it fails with "attempted relative import with no known
+# parent package". pytest imports it as `tools.oracle.<dir>.<module>`, which
+# is a package, so it works.
+pytest_dirs=()
 while read -r name; do
-  dirs+=("$name")
-done <<'DIRS'
+  pytest_dirs+=("$name")
+done <<'PYTEST_DIRS'
+tools/oracle/sophon_realtime
+tools/oracle/thx02
+PYTEST_DIRS
+
+# The oracle directories whose tests import their siblings by **bare** name
+# (`import check`, `from verify import ...`). That needs the directory on
+# `sys.path`, which is what `unittest discover -s <dir>` gives.
+unittest_dirs=()
+while read -r name; do
+  unittest_dirs+=("$name")
+done <<'UNITTEST_DIRS'
 tools/oracle/arktts
+tools/oracle/astronex_world
+tools/oracle/bge
 tools/oracle/breeze
+tools/oracle/d3_turbo
 tools/oracle/dory
 tools/oracle/fastframes_l
+tools/oracle/flux3
+tools/oracle/holo4
+tools/oracle/hy_simulmt
 tools/oracle/intern_decision
+tools/oracle/kandinsky-imagesr
+tools/oracle/laya
+tools/oracle/lfm3
+tools/oracle/mage_vl
 tools/oracle/ming_image
+tools/oracle/nemotron_reuse
 tools/oracle/physbrain
 tools/oracle/pjit
 tools/oracle/pr169
+tools/oracle/qwen35
+tools/oracle/qwen_image_2_1
+tools/oracle/sage_a15
 tools/oracle/sensenova_loop
 tools/oracle/timestral
 tools/oracle/unlimited_ocr
-DIRS
+UNITTEST_DIRS
 
 status=0
-"$python_bin" -m pytest -q --import-mode=importlib "${files[@]}" "$@" || status=1
-for dir in "${dirs[@]}"; do
+"$python_bin" -m pytest -q --import-mode=importlib "${files[@]}" "${pytest_dirs[@]}" "$@" || status=1
+for dir in "${unittest_dirs[@]}"; do
   "$python_bin" -m unittest discover -s "$dir" -p 'test_*.py' || status=1
 done
 exit $status
