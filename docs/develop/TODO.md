@@ -220,13 +220,20 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       host 路由/归约。Holo4 在 M3 Max / RADV NAVI31 的 MoE 分层和 batch/reset 检查通过，
       整模 logits 的 0.02 CPU/GPU 门槛仍失败；此 MiniCPM 权重尚未验证 GPU。
       见 [Holo4 验证](../../tools/oracle/holo4/README.md)。
-- [ ] **decode 每个投影一次 pool dispatch，784 次里 26 次的开销大于活** — Mellum 12B Q8_0
-      在 aarch64 上 44 ms/token 里约 21 ms（48%）是 dispatch 固定开销（每次 ~26 µs：唤醒 7 个
-      worker + 同步 + 尾部效应），而每个投影每 worker 的活只有 12–98 µs。线程曲线印证：
-      1→8 线程只有 3.17× 加速，16/20 线程直接倒退。把一层里能并行的投影合并进一次
-      dispatch（每层 4 次而不是 28 次）→ 44 → 26.5 ms/token（1.66×）。不需要新的 pool
-      原语，现有 `compute` 就够（closure 里顺序做多个投影，各自按 `ith/nth` 切分）。
-      风险是位序和 DRAM 局部性；收益的绝对值与机器无关，相对值随 CPU 带宽上升。
+- [~] **decode 每个投影一次 pool dispatch：机制已就位且逐位一致，收益待 aarch64 复测** —
+      2026-12-12：共享算子层加了两个分组入口（`quantize_and_matmul_group` 共享一份输入、
+      `quantize_and_matmul_group_per_input` 每个投影各读各的输入），Mellum 的**解码**路径
+      按层收成 **4 次 dispatch**（q/k/v 一组、wo、16 个专家 up+gate 一组、8 个专家 down
+      一组），原来是 28 次 → 112 次/token（原 785）。逐位一致由两条合成夹具守住
+      （kernel 层分组 vs 逐投影；MoE 层分组 vs 逐投影的专家序列 + 五个 trace checkpoint）。
+      **收益本机量不出来**：本机（Windows x86_64）的 dispatch 固定开销是 **2.1 µs**
+      （8 线程，`examples/pool_dispatch_bench`），比 aarch64 记录的 26 µs 小一个数量级
+      → x86 上省 672 × 2.1 µs ≈ 1.4 ms/token（44 → 42.6，约 3%），与本条 2026-12-05
+      补测的 x86 结论一致；**aarch64 上是否仍是 44 → 26.5 ms/token（1.66×）必须在
+      aarch64 上重测**，代码就绪不等于结案。
+      **未覆盖**：Qwen3.5 / Qwen4 / Dory / Spark 的解码路径还在逐投影 dispatch（专家投影
+      形状与 Mellum 相同，机制已就位，逐个接入即可）；Mellum 的批量 prefill 走另一条
+      路径（`batch.rs`），未改。
       详见 [TODO-052](#todo-052-decode-每个投影一次-pool-dispatch784-次里-26-次的开销大于活)。
 - [~] **Nemotron-3-Nano 30B-A3B（`nemotron_h_moe`）已可用，剩按类型家族抽样复验** —
       B1–B7 全部完成：Q5_1 dequant kernel、arch/config、MoE 层、共享专家、oracle 对拍
@@ -2465,6 +2472,58 @@ GPU 模式下 `compute()` 的固定开销同样按 worker 数线性增长，每 
 8 线程 1.93 s。`user` 时间不变、GPU 提交耗时也不变（`wait_for_fences` 8.6 ms/次对
 9.0 ms），所以它在这台 16 核机器上不拖慢设备——但它是同一条账：**每个小任务都把
 N-1 个 worker 全部叫醒**。CPU 侧同一现象的可观测后果见上面的线程曲线（8→16 线程倒退）。
+
+#### 已实现（2026-12-12）：分组机制 + Mellum 解码路径
+
+**共享算子层**（`src/ops/kernel/mod.rs`）加了两个分组入口，都是一次
+`ComputePool::compute` 覆盖整组：
+
+| 入口 | 形状 | 用途 |
+| --- | --- | --- |
+| `quantize_and_matmul_group` | 一份输入 + N 个权重 | q/k/v、16 个专家的 up+gate |
+| `quantize_and_matmul_group_per_input` | N 个输入 + N 个权重 | 8 个专家的 down（各读各的 SwiGLU） |
+
+两条入口的算术与逐投影路径**逐位相同**：同一份激活量化（`quantize_q8_0_into` /
+`quantize_row_q8_k_into`）、同一个 kernel、同一个 `(ith, nth)` 分区。分组只改「进池子
+几次」，不改「算什么」。激活格式不统一的一组会被**拒绝**（Q8_K 与 Q8_0 的舍入不同，
+混组就得量化两次），调用方退回逐投影。
+
+**Mellum 解码路径**（`src/models/mellum/trunk/forward.rs`）按层收成 **4 次 dispatch**：
+
+```
+{8 专家的 down}     8 个投影，各读各的输入 → per-input 分组
+```
+
+即 28 → 4 次/层，112 次/token（原 785）。MoE 的执行顺序因此变了（先全部 up、全部
+gate、再 SwiGLU、再全部 down），专家的折叠顺序与五个 trace checkpoint 不变。
+
+**逐位一致由两条合成夹具守住**（不需要真权重）：
+
+- `ops::kernel::grouped_matmul_tests` —— 分组 vs 逐投影，Q8_0 与 Q4_K 两种激活格式、
+  1 与 4 线程；外加「激活格式混组必须被拒」。
+- `models::mellum::trunk::forward::grouped_projection_tests` —— MoE 分组 vs 逐投影的
+  专家序列，连输出与五个 trace checkpoint（up / gate / swiglu / down / weighted）一起比。
+
+**一个踩过的坑**：分组持有一份激活时，Q8_K 的槽位步长要用 `div_ceil(QK_K)` 而不是
+整除 —— 量化器把宽度**向上**取整到整个 super-block，整除会少给一个 block（调试版
+`debug_assert`，发布版越界写）。共享层的 `PreparedRows::prepare` 早有「宽度必须是
+256 的倍数」这条检查，两个分组入口都跟它对齐。
+
+**本机实测的 dispatch 开销**（`examples/pool_dispatch_bench`，Windows x86_64）：
+
+| 线程 | 一次 dispatch | 八次合一次 |
+| --- | ---: | ---: |
+| 4 | 0.64 µs | 0.54 µs |
+| 8 | **2.13 µs** | 8.99 µs |
+
+比 aarch64 记录的 26 µs 小一个数量级 ⇒ **x86 上这次改动的收益约 3%**
+（672 次 × 2.1 µs ≈ 1.4 ms/token，44 → 42.6 ms/token），与本节 2026-12-05 补测的
+x86 结论一致。**aarch64 上是否仍是 44 → 26.5 ms/token（1.66×），必须在 aarch64 上
+重测**——这条不因代码就绪而结案。
+
+**未覆盖**：Qwen3.5 / Qwen4 / Dory / Spark 的解码路径还在逐投影 dispatch（它们的专家
+投影形状与 Mellum 相同，机制已就位，逐个接入即可）；Mellum 的批量 prefill 走
+`batch.rs` 的另一条路径，未改。
 
 ### TODO-053: Nemotron-3-Nano 30B-A3B（`nemotron_h_moe`）—— 剩按类型家族抽样复验
 

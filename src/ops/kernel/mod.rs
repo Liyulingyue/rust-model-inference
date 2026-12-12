@@ -57,6 +57,22 @@ pub(crate) fn f32_activations() -> bool {
     *FLAG.get_or_init(|| std::env::var_os("RMI_F32_ACTIVATIONS").is_some())
 }
 
+/// The activation quantisation a weight's kernel reads.
+///
+/// A group of projections may only mix weights that agree here: the Q8_K
+/// family and the Q8_0 family round the activation differently, so a group
+/// that mixed them would have to quantise the input twice to keep each
+/// weight's arithmetic.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ActivationFormat {
+    /// The kernel reads the f32 input directly.
+    Direct,
+    /// The kernel reads a Q8_0-quantised activation.
+    Q8_0,
+    /// The kernel reads a Q8_K-quantised activation.
+    Q8K,
+}
+
 pub(crate) struct PreparedRows {
     max_rows: usize,
     max_n_in: usize,
@@ -572,6 +588,39 @@ impl<'a> Weight<'a> {
         )
     }
 
+    /// The activation quantisation this weight's prepared matmul reads.
+    ///
+    /// `None` for the types that have no prepared-matmul path at all -- the
+    /// same types [`Self::quantize_and_matmul_with_scratch`] rejects.
+    pub(crate) fn activation_format(&self) -> Option<ActivationFormat> {
+        use crate::core::tensor::GGMLType;
+
+        match self.ggml_type {
+            ty if ty.trellis_bits().is_some() => Some(ActivationFormat::Direct),
+            GGMLType::F32 | GGMLType::F16 | GGMLType::BF16 | GGMLType::I32 => {
+                Some(ActivationFormat::Direct)
+            }
+            GGMLType::Q4_0 | GGMLType::Q4_1 | GGMLType::Q8_0 | GGMLType::Q1_0 => {
+                Some(ActivationFormat::Q8_0)
+            }
+            GGMLType::Q2K
+            | GGMLType::Q3K
+            | GGMLType::Q4K
+            | GGMLType::Q5K
+            | GGMLType::Q6K
+            | GGMLType::IQ1_S
+            | GGMLType::IQ1_M
+            | GGMLType::IQ2_XXS
+            | GGMLType::IQ2_XS
+            | GGMLType::IQ2_S
+            | GGMLType::IQ3_XXS
+            | GGMLType::IQ3_S
+            | GGMLType::IQ4_NL
+            | GGMLType::IQ4_XS => Some(ActivationFormat::Q8K),
+            _ => None,
+        }
+    }
+
     /// Quantize-then-matmul using caller-provided scratch buffers.
     ///
     /// Parallel path partitions `output` rows across workers. Each worker
@@ -724,6 +773,289 @@ impl<'a> Weight<'a> {
         );
         self.kernel.embedding_lookup(token_id, self.n_in, out);
     }
+}
+
+/// Quantize-then-matmul for a group of weights that share one activation.
+///
+/// One [`ComputePool::compute`] covers the whole group, so the group pays the
+/// dispatch's fixed cost once instead of once per projection. That fixed cost
+/// is what TODO-052 is about: a decode step that dispatches per projection
+/// pays it hundreds of times per token, and on the Mellum 12B measurement it
+/// was about half of the step.
+///
+/// The arithmetic is the per-projection arithmetic: the same activation
+/// quantisation, the same kernel, the same `(ith, nth)` partition. Grouping
+/// changes how often the pool is entered, not what is computed.
+///
+/// Every weight in the group must read the same activation format
+/// ([`Weight::activation_format`]) and take the same input width, because the
+/// activation is quantised once for the group.
+pub(crate) fn quantize_and_matmul_group(
+    group: &mut [(&Weight<'_>, &mut [f32])],
+    input: &[f32],
+    q8k_buf: &mut [crate::ops::quant::BlockQ8K],
+    q8_buf: &mut [u8],
+    scale_buf: &mut [f32],
+    pool: &crate::core::thread_pool::ComputePool,
+) -> Result<(), String> {
+    if group.is_empty() {
+        return Ok(());
+    }
+    let n_in = input.len();
+    // First pass: check that the group can be computed as one group. Nothing
+    // is written here, so a group that is refused leaves the caller's buffers
+    // untouched and the caller can fall back to one dispatch per projection.
+    let mut format = None;
+    for entry in group.iter() {
+        let weight = entry.0;
+        let output_len = entry.1.len();
+        let weight_format = weight
+            .activation_format()
+            .ok_or_else(|| format!("grouped matmul does not support {:?}", weight.ggml_type))?;
+        match format {
+            None => format = Some(weight_format),
+            Some(current) if current == weight_format => {}
+            Some(_) => return Err("grouped projections must share one activation format".into()),
+        }
+        if weight.n_in != n_in {
+            return Err("grouped projection input width mismatch".into());
+        }
+        if output_len != weight.n_out {
+            return Err("grouped projection output length mismatch".into());
+        }
+    }
+    let format = format.expect("a non-empty group has a format");
+    if format == ActivationFormat::Q8K && !n_in.is_multiple_of(crate::ops::quant::QK_K) {
+        return Err(format!(
+            "Q8_K activation width {n_in} must be divisible by {}",
+            crate::ops::quant::QK_K
+        ));
+    }
+    // Second pass: the device attempt comes first, exactly as in the
+    // single-projection path -- a weight the device takes never reaches the
+    // CPU dispatch.
+    let mut entries: Vec<(&Weight<'_>, *mut f32, bool)> = Vec::with_capacity(group.len());
+    for entry in group.iter_mut() {
+        let weight = entry.0;
+        let output: &mut [f32] = entry.1;
+        #[cfg(feature = "vulkan")]
+        let on_device = weight.try_vulkan_rows(input, output, 1, Some(pool));
+        #[cfg(not(feature = "vulkan"))]
+        let on_device = false;
+        entries.push((weight, output.as_mut_ptr(), on_device));
+    }
+
+    let (input_q8, input_scales, q8_k): (&[u8], &[f32], Option<&[crate::ops::quant::BlockQ8K]>) =
+        match format {
+            ActivationFormat::Direct => (&[][..], &[][..], None),
+            ActivationFormat::Q8_0 => {
+                let blocks = n_in.div_ceil(32);
+                crate::ops::quantize_q8_0_into(
+                    input,
+                    n_in,
+                    &mut q8_buf[..n_in],
+                    &mut scale_buf[..blocks],
+                );
+                (&q8_buf[..n_in], &scale_buf[..blocks], None)
+            }
+            ActivationFormat::Q8K => {
+                // The Q8_K quantiser rounds the width *up* to whole
+                // super-blocks, so the slice has to be that long -- a floor
+                // count would be one block short.
+                let blocks = n_in.div_ceil(crate::ops::quant::QK_K);
+                crate::ops::quant::quantize_row_q8_k_into(input, &mut q8k_buf[..blocks]);
+                (&[][..], &[][..], Some(&q8k_buf[..blocks]))
+            }
+        };
+
+    #[cfg(feature = "vulkan")]
+    let _cpu_scope = crate::core::thread_pool::ComputePool::disable_gpu_matmul_for_scope();
+    pool.compute(|ith, nth| {
+        for (weight, output_ptr, on_device) in &entries {
+            if *on_device {
+                continue;
+            }
+            // SAFETY: the output lengths were checked above, so the slice
+            // stays inside the caller's allocation. Every worker writes the
+            // same `*output_ptr`, but each kernel partitions it by
+            // `(ith, nth)` and writes only its own `[start, end)` range --
+            // the audited alias pattern of
+            // `docs/develop/PARALLEL_MATMUL_SAFETY.md` §1.
+            let output = unsafe { std::slice::from_raw_parts_mut(*output_ptr, weight.n_out) };
+            weight.kernel.forward_prepared(
+                input,
+                input_q8,
+                input_scales,
+                q8_k,
+                output,
+                n_in,
+                weight.n_out,
+                ith,
+                nth,
+            );
+        }
+    });
+    Ok(())
+}
+
+/// Quantize-then-matmul for a group of weights that each take their own
+/// activation.
+///
+/// The experts' down projections are the case this exists for: each expert
+/// reads its own SwiGLU product, so the group cannot share one input the way
+/// the attention projections do. The activations are still quantised once
+/// each -- on the host, before the dispatch -- and the dispatch itself still
+/// covers the whole group.
+///
+/// The scratch buffers hold one activation per projection: the Q8_0 bytes
+/// start at `index * n_in`, the scales at `index * blocks` and the Q8_K
+/// blocks at `index * q8k_blocks`. The buffers therefore have to be big
+/// enough for the whole group.
+pub(crate) fn quantize_and_matmul_group_per_input(
+    group: &mut [(&Weight<'_>, &mut [f32], &[f32])],
+    q8k_buf: &mut [crate::ops::quant::BlockQ8K],
+    q8_buf: &mut [u8],
+    scale_buf: &mut [f32],
+    pool: &crate::core::thread_pool::ComputePool,
+) -> Result<(), String> {
+    if group.is_empty() {
+        return Ok(());
+    }
+    // First pass: the group has to be computable as one group. Nothing is
+    // written here, so a group that is refused leaves the caller's buffers
+    // untouched and the caller can fall back to one dispatch per projection.
+    let mut format = None;
+    let mut width = None;
+    for (weight, output, input) in group.iter() {
+        let weight_format = weight
+            .activation_format()
+            .ok_or_else(|| format!("grouped matmul does not support {:?}", weight.ggml_type))?;
+        match format {
+            None => format = Some(weight_format),
+            Some(current) if current == weight_format => {}
+            Some(_) => return Err("grouped projections must share one activation format".into()),
+        }
+        if weight.n_in != input.len() {
+            return Err("grouped projection input width mismatch".into());
+        }
+        if output.len() != weight.n_out {
+            return Err("grouped projection output length mismatch".into());
+        }
+        match width {
+            None => width = Some(input.len()),
+            Some(current) if current == input.len() => {}
+            Some(_) => return Err("grouped projections must share one input width".into()),
+        }
+    }
+    let n_in = width.expect("a non-empty group has a width");
+    let format = format.expect("a non-empty group has a format");
+    let blocks = n_in.div_ceil(32);
+    // The Q8_K quantiser rounds the width *up* to whole super-blocks, so the
+    // stride has to be the rounded count -- a floor count would hand it a
+    // slice that is one block short.
+    let q8k_blocks = n_in.div_ceil(crate::ops::quant::QK_K);
+    if format == ActivationFormat::Q8K && !n_in.is_multiple_of(crate::ops::quant::QK_K) {
+        return Err(format!(
+            "Q8_K activation width {n_in} must be divisible by {}",
+            crate::ops::quant::QK_K
+        ));
+    }
+
+    // Second pass: the device attempt comes first, exactly as in the
+    // single-projection path.
+    let mut weights: Vec<(&Weight<'_>, *mut f32, bool)> = Vec::with_capacity(group.len());
+    for entry in group.iter_mut() {
+        let weight = entry.0;
+        let output: &mut [f32] = entry.1;
+        let input: &[f32] = entry.2;
+        #[cfg(feature = "vulkan")]
+        let on_device = weight.try_vulkan_rows(input, output, 1, Some(pool));
+        #[cfg(not(feature = "vulkan"))]
+        let on_device = false;
+        weights.push((weight, output.as_mut_ptr(), on_device));
+    }
+
+    // Third pass: quantise every activation on the host, before the
+    // dispatch. A projection the device took needs no activation.
+    for (index, entry) in group.iter_mut().enumerate() {
+        if weights[index].2 {
+            continue;
+        }
+        let input: &[f32] = entry.2;
+        match format {
+            ActivationFormat::Direct => {}
+            ActivationFormat::Q8_0 => {
+                crate::ops::quantize_q8_0_into(
+                    input,
+                    n_in,
+                    &mut q8_buf[index * n_in..(index + 1) * n_in],
+                    &mut scale_buf[index * blocks..(index + 1) * blocks],
+                );
+            }
+            ActivationFormat::Q8K => {
+                crate::ops::quant::quantize_row_q8_k_into(
+                    input,
+                    &mut q8k_buf[index * q8k_blocks..(index + 1) * q8k_blocks],
+                );
+            }
+        }
+    }
+
+    // Fourth pass: the views the dispatch reads.
+    let mut entries: Vec<(
+        &[f32],
+        &[u8],
+        &[f32],
+        Option<&[crate::ops::quant::BlockQ8K]>,
+    )> = Vec::with_capacity(group.len());
+    for (index, entry) in group.iter_mut().enumerate() {
+        let input: &[f32] = entry.2;
+        let (input_q8, input_scales, q8_k) = match format {
+            ActivationFormat::Direct => (&[][..], &[][..], None),
+            ActivationFormat::Q8_0 => (
+                &q8_buf[index * n_in..(index + 1) * n_in],
+                &scale_buf[index * blocks..(index + 1) * blocks],
+                None,
+            ),
+            ActivationFormat::Q8K => (
+                &[][..],
+                &[][..],
+                Some(&q8k_buf[index * q8k_blocks..(index + 1) * q8k_blocks]),
+            ),
+        };
+        entries.push((input, input_q8, input_scales, q8_k));
+    }
+
+    #[cfg(feature = "vulkan")]
+    let _cpu_scope = crate::core::thread_pool::ComputePool::disable_gpu_matmul_for_scope();
+    pool.compute(|ith, nth| {
+        for ((weight, output_ptr, on_device), (input, input_q8, input_scales, q8_k)) in
+            weights.iter().zip(&entries)
+        {
+            if *on_device {
+                continue;
+            }
+            // SAFETY: the output lengths were checked above, so the slice
+            // stays inside the caller's allocation. Every worker writes the
+            // same `*output_ptr`, but each kernel partitions it by
+            // `(ith, nth)` and writes only its own `[start, end)` range --
+            // the audited alias pattern of
+            // `docs/develop/PARALLEL_MATMUL_SAFETY.md` §1.
+            let output = unsafe { std::slice::from_raw_parts_mut(*output_ptr, weight.n_out) };
+            weight.kernel.forward_prepared(
+                input,
+                input_q8,
+                input_scales,
+                *q8_k,
+                output,
+                n_in,
+                weight.n_out,
+                ith,
+                nth,
+            );
+        }
+    });
+    Ok(())
 }
 
 // Re-exports for convenient access from `ops::kernel::*`.
@@ -984,6 +1316,302 @@ mod prepared_rows_dequant_tests {
         assert_eq!(
             quantised, f32_act,
             "F32 weights must not depend on the activation mode"
+        );
+    }
+}
+
+#[cfg(test)]
+mod grouped_matmul_tests {
+    use super::*;
+    use crate::core::tensor::GGMLType;
+    use crate::core::thread_pool::ComputePool;
+
+    /// The activation buffers a grouped matmul writes into.
+    struct Scratch {
+        q8k: Vec<crate::ops::quant::BlockQ8K>,
+        q8: Vec<u8>,
+        scales: Vec<f32>,
+    }
+
+    impl Scratch {
+        fn new(max_n_in: usize) -> Self {
+            Self {
+                q8k: vec![
+                    crate::ops::quant::BlockQ8K {
+                        d: 0.0,
+                        qs: [0; crate::ops::quant::QK_K],
+                        bsums: [0; crate::ops::quant::QK_K / 16]
+                    };
+                    max_n_in / crate::ops::quant::QK_K
+                ],
+                q8: vec![0u8; max_n_in],
+                scales: vec![0.0f32; max_n_in.div_ceil(32)],
+            }
+        }
+    }
+
+    /// A synthetic Q8_0 weight: one f16 scale plus 32 i8 per 32 values.
+    fn q8_0_bytes(n_in: usize, n_out: usize) -> Vec<u8> {
+        let blocks = n_in * n_out / 32;
+        let mut bytes = Vec::with_capacity(blocks * 34);
+        for block in 0..blocks {
+            bytes.extend_from_slice(&crate::ops::f32_to_f16(0.01).to_le_bytes());
+            for lane in 0..32 {
+                bytes.push((((block * 32 + lane) * 7 % 127) as i8) as u8);
+            }
+        }
+        bytes
+    }
+
+    /// A synthetic Q4_K weight: the ggml block is two f16 (`d`, `dmin`),
+    /// twelve scale bytes and 128 packed nibbles.
+    fn q4_k_bytes(n_in: usize, n_out: usize) -> Vec<u8> {
+        let blocks = n_in * n_out / crate::ops::quant::QK_K;
+        let mut bytes = Vec::with_capacity(blocks * crate::ops::quant::BLOCK_Q4K_SIZE);
+        for block in 0..blocks {
+            bytes.extend_from_slice(&crate::ops::f32_to_f16(0.01).to_le_bytes());
+            bytes.extend_from_slice(&crate::ops::f32_to_f16(0.0).to_le_bytes());
+            for lane in 0..12 {
+                bytes.push((lane as u8).wrapping_mul(31));
+            }
+            for lane in 0..128 {
+                bytes.push(((block * 128 + lane) * 13 % 255) as u8);
+            }
+        }
+        bytes
+    }
+
+    /// The grouped path must produce the single-projection path's bits.
+    ///
+    /// Grouping changes how often the pool is entered, not what is computed:
+    /// the same activation quantisation, the same kernel, the same
+    /// `(ith, nth)` partition. TODO-052 rests on that, so it is pinned here
+    /// for both activation formats, for several output widths, and for more
+    /// than one thread count.
+    #[test]
+    fn grouped_projections_match_the_single_projection_path_bit_for_bit() {
+        let n_in = 256usize;
+        let n_outs = [64usize, 32, 96];
+        let input: Vec<f32> = (0..n_in).map(|i| (i as f32 * 0.031).cos()).collect();
+
+        let cases: [(&str, fn(usize, usize) -> Vec<u8>, GGMLType); 2] = [
+            ("q8_0", q8_0_bytes, GGMLType::Q8_0),
+            ("q4_k", q4_k_bytes, GGMLType::Q4K),
+        ];
+
+        for (label, bytes_for, ggml_type) in cases {
+            for threads in [1usize, 4] {
+                let pool = ComputePool::new(threads);
+                let byte_sets: Vec<Vec<u8>> = n_outs.iter().map(|n| bytes_for(n_in, *n)).collect();
+                let weights: Vec<Weight<'_>> = byte_sets
+                    .iter()
+                    .zip(&n_outs)
+                    .map(|(bytes, n_out)| {
+                        Weight::from_quantized(QuantizedTensor::from_bytes(
+                            bytes, ggml_type, n_in, *n_out,
+                        ))
+                    })
+                    .collect();
+
+                // The single-projection path: one dispatch per weight.
+                let mut scratch = Scratch::new(n_in);
+                let mut single: Vec<Vec<f32>> = n_outs.iter().map(|n| vec![0.0f32; *n]).collect();
+                for (weight, output) in weights.iter().zip(single.iter_mut()) {
+                    weight.quantize_and_matmul_with_scratch(
+                        &input,
+                        &mut scratch.q8k,
+                        &mut scratch.q8,
+                        &mut scratch.scales,
+                        output,
+                        &pool,
+                    );
+                }
+
+                // The grouped path: one dispatch for the whole group.
+                let mut grouped: Vec<Vec<f32>> = n_outs.iter().map(|n| vec![0.0f32; *n]).collect();
+                {
+                    let mut group: Vec<(&Weight<'_>, &mut [f32])> = Vec::new();
+                    for (weight, output) in weights.iter().zip(grouped.iter_mut()) {
+                        group.push((weight, output.as_mut_slice()));
+                    }
+                    quantize_and_matmul_group(
+                        &mut group,
+                        &input,
+                        &mut scratch.q8k,
+                        &mut scratch.q8,
+                        &mut scratch.scales,
+                        &pool,
+                    )
+                    .expect("the group shares one activation format");
+                }
+
+                for (index, (one, many)) in single.iter().zip(&grouped).enumerate() {
+                    assert_eq!(one.len(), many.len());
+                    for (lane, (a, b)) in one.iter().zip(many).enumerate() {
+                        assert_eq!(
+                            a.to_bits(),
+                            b.to_bits(),
+                            "{label}: grouped projection {index} differs at lane {lane}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The per-input group must produce the single-projection path's bits.
+    ///
+    /// The experts' down projections each read their own activation, so the
+    /// group cannot share one input. The activations are still quantised the
+    /// same way, once per projection, and the dispatch still covers the whole
+    /// group -- so the bits have to be the single-projection path's bits.
+    #[test]
+    fn grouped_projections_with_their_own_inputs_match_the_single_projection_path() {
+        // Both activation formats: the Q8_K family rounds the activation into
+        // super-blocks, and the grouped path has to hand the quantiser a
+        // slice that is long enough for the rounded count.
+        for (label, bytes_for, ggml_type) in [
+            (
+                "q8_0",
+                q8_0_bytes as fn(usize, usize) -> Vec<u8>,
+                GGMLType::Q8_0,
+            ),
+            (
+                "q4_k",
+                q4_k_bytes as fn(usize, usize) -> Vec<u8>,
+                GGMLType::Q4K,
+            ),
+        ] {
+            grouped_projections_with_their_own_inputs(label, bytes_for, ggml_type);
+        }
+    }
+
+    fn grouped_projections_with_their_own_inputs(
+        label: &str,
+        bytes_for: fn(usize, usize) -> Vec<u8>,
+        ggml_type: GGMLType,
+    ) {
+        let n_in = 256usize;
+        let n_outs = [64usize, 32];
+        let pool = ComputePool::new(4);
+        let inputs: Vec<Vec<f32>> = (0..n_outs.len())
+            .map(|index| {
+                (0..n_in)
+                    .map(|i| (i as f32 * 0.017 * (index as f32 + 1.0)).cos())
+                    .collect()
+            })
+            .collect();
+        let byte_sets: Vec<Vec<u8>> = n_outs.iter().map(|n| bytes_for(n_in, *n)).collect();
+        let weights: Vec<Weight<'_>> = byte_sets
+            .iter()
+            .zip(&n_outs)
+            .map(|(bytes, n_out)| {
+                Weight::from_quantized(QuantizedTensor::from_bytes(bytes, ggml_type, n_in, *n_out))
+            })
+            .collect();
+
+        // The single-projection path: one dispatch per weight.
+        let mut scratch = Scratch::new(n_in);
+        let mut single: Vec<Vec<f32>> = n_outs.iter().map(|n| vec![0.0f32; *n]).collect();
+        for ((weight, output), input) in weights.iter().zip(single.iter_mut()).zip(&inputs) {
+            weight.quantize_and_matmul_with_scratch(
+                input,
+                &mut scratch.q8k,
+                &mut scratch.q8,
+                &mut scratch.scales,
+                output,
+                &pool,
+            );
+        }
+
+        // The grouped path: one dispatch, one activation per projection.
+        let group_len = n_outs.len();
+        let blocks = n_in.div_ceil(32);
+        let q8k_blocks = n_in.div_ceil(crate::ops::quant::QK_K);
+        let mut group_scratch = Scratch::new(n_in);
+        // The per-input group holds one activation per projection.
+        group_scratch.q8 = vec![0u8; group_len * n_in];
+        group_scratch.scales = vec![0.0f32; group_len * blocks];
+        group_scratch.q8k = vec![
+            crate::ops::quant::BlockQ8K {
+                d: 0.0,
+                qs: [0; crate::ops::quant::QK_K],
+                bsums: [0; crate::ops::quant::QK_K / 16]
+            };
+            group_len * q8k_blocks
+        ];
+        let mut grouped: Vec<Vec<f32>> = n_outs.iter().map(|n| vec![0.0f32; *n]).collect();
+        {
+            let mut group: Vec<(&Weight<'_>, &mut [f32], &[f32])> = Vec::new();
+            for ((weight, output), input) in weights.iter().zip(grouped.iter_mut()).zip(&inputs) {
+                group.push((weight, output.as_mut_slice(), input.as_slice()));
+            }
+            quantize_and_matmul_group_per_input(
+                &mut group,
+                &mut group_scratch.q8k,
+                &mut group_scratch.q8,
+                &mut group_scratch.scales,
+                &pool,
+            )
+            .expect("the group shares one activation format");
+        }
+
+        for (index, (one, many)) in single.iter().zip(&grouped).enumerate() {
+            for (lane, (a, b)) in one.iter().zip(many).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "{label}: grouped projection {index} differs at lane {lane}"
+                );
+            }
+        }
+    }
+
+    /// A group that mixes activation formats is refused.
+    ///
+    /// The Q8_K and the Q8_0 families round the activation differently, so a
+    /// group that mixed them would have to quantise the input twice to keep
+    /// each weight's arithmetic. The caller falls back to one dispatch per
+    /// projection instead.
+    #[test]
+    fn a_group_may_not_mix_activation_formats() {
+        let n_in = 256usize;
+        let n_out = 32usize;
+        let pool = ComputePool::new(2);
+        let input: Vec<f32> = (0..n_in).map(|i| (i as f32 * 0.031).cos()).collect();
+
+        let q8_0 = q8_0_bytes(n_in, n_out);
+        let q4_k = q4_k_bytes(n_in, n_out);
+        let first = Weight::from_quantized(QuantizedTensor::from_bytes(
+            &q8_0,
+            GGMLType::Q8_0,
+            n_in,
+            n_out,
+        ));
+        let second = Weight::from_quantized(QuantizedTensor::from_bytes(
+            &q4_k,
+            GGMLType::Q4K,
+            n_in,
+            n_out,
+        ));
+
+        let mut scratch = Scratch::new(n_in);
+        let mut first_output = vec![0.0f32; n_out];
+        let mut second_output = vec![0.0f32; n_out];
+        let mut group: Vec<(&Weight<'_>, &mut [f32])> = Vec::new();
+        group.push((&first, &mut first_output));
+        group.push((&second, &mut second_output));
+        assert!(
+            quantize_and_matmul_group(
+                &mut group,
+                &input,
+                &mut scratch.q8k,
+                &mut scratch.q8,
+                &mut scratch.scales,
+                &pool,
+            )
+            .is_err(),
+            "a group that mixes activation formats must be refused"
         );
     }
 }
