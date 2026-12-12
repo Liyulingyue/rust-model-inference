@@ -450,7 +450,13 @@ CPU 逐位一致。详见 `src/ops/quant/kquant_i32_first.rs` 与 git history �
 `scripts/ci-suite.sh` 跑全量单元套件（CI 的 `suite` job 与 `vulkan` job 的
 Lavapipe 步骤都用它）：套件是 **lib + bin** 两个目标——`src/main.rs` 自带的
 CLI 分发单测（架构白名单、模式路由）只在 `--bins` 下才跑得到，
-`cargo test --lib` 的门禁覆盖不到它。先跑一次，失败时把 libtest 的 `failures:` 名单逐个隔离
+`cargo test --lib` 的门禁覆盖不到它。
+
+**触发**：CI 不是无条件触发的。`on:` 上挂了 `paths-ignore: ['**.md',
+'.agents/**', 'LICENSE']`（**没有任何 job 读**的文件），`concurrency` 按 PR 号
+分组且 PR 的运行 `cancel-in-progress`（再推一次就把上一次作废）。一次全量跑
+≈ **40 runner-minutes**（7 个 job），这三笔浪费的量与修法见
+[`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) 的 §4.20。先跑一次，失败时把 libtest 的 `failures:` 名单逐个隔离
 复跑——隔离跑过 = flaky（警告，不挡合并），连续两次都失败 = 报错并让 job 失败；
 套件崩在 summary 之后（名单为空）直接判失败，不当 flaky。
 

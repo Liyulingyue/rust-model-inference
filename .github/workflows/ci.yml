@@ -3,10 +3,62 @@ name: CI
 on:
   push:
     branches: [main]
+    # The trigger used to be unconditional, so every push ran the whole
+    # seven-job suite (~40 runner-minutes) even when the change could not
+    # possibly affect it. The list below is everything **no** job in this
+    # workflow reads:
+    #
+    # * `**.md` -- every markdown file in the repository (the whole of
+    #   `docs/` is markdown, and no job reads a document);
+    # * `.agents/**` -- the agent skills: markdown plus one Python helper
+    #   that no job runs;
+    # * `LICENSE`.
+    #
+    # Everything else -- `src/`, `tests/`, `examples/`, `tools/`,
+    # `shaders/`, `scripts/`, the workflow itself, `Cargo.toml` -- still
+    # triggers the suite, because a job does read it. A new top-level
+    # directory therefore triggers CI by default, which is the safe side
+    # to err on: a path filter that silently ignores a new directory is
+    # how a test file rots without anybody noticing (TODO-098).
+    paths-ignore:
+      - '**.md'
+      - '.agents/**'
+      - 'LICENSE'
   pull_request:
     branches: [main]
+    paths-ignore:
+      - '**.md'
+      - '.agents/**'
+      - 'LICENSE'
   # A branch that is not a pull request can still be checked on its own.
   workflow_dispatch:
+
+# A pull request that is pushed again makes the previous run's result
+# worthless: it tested a commit that no longer exists, and it costs a full
+# suite either way. Cancelling it is the difference between paying for one
+# run and paying for two (2026-12-12: two of the twelve runs in this
+# repository's recent history were superseded this way, ~40 runner-minutes
+# each).
+#
+# The main pushes are deliberately **not** cancelled: each commit on main
+# gets its own check, because that run is the only place the merged tree
+# is tested (see the note in the `integration` job).
+concurrency:
+  # A pull request is one group by its number: a new push supersedes the
+  # previous run, and the previous run tested a commit that no longer
+  # exists, so cancelling it is the difference between paying for one run
+  # and paying for two (2026-12-12: two of the twelve runs in this
+  # repository's recent history were superseded this way, ~40 runner-minutes
+  # each).
+  #
+  # A push is one group by its **commit**, not by the branch: every commit on
+  # main gets its own check, because that run is the only place the merged
+  # tree is tested (see the note in the `integration` job). Grouping pushes
+  # by the branch instead would make them queue behind each other, and
+  # GitHub drops a queued run when a newer one arrives -- so the commit in
+  # the middle would never be checked.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   suite:
