@@ -1,6 +1,6 @@
 ---
 name: amd-cloud-gpu-test
-description: Use 仅当且仅当用户**明确要求**在 AMD Radeon Cloud（48GB Radeon PRO W7900）上跑 rust-model-inference 的测试/benchmark 时。默认不在云端跑——本机或既有 Linux box 优先。云端机器**TCP 出网被墙**（apt / rustup / HF 都走不通），**默认 workflow 是「本机拉资源（Rust 离线包 / 模型权重）→ scp → 云端 `cargo build` + 跑」**，资源走本地、算力走远程；起步验证建议用 0.6B 量级的 GGUF。
+description: Use 仅当且仅当用户**明确要求**在 AMD Radeon Cloud（48GB Radeon PRO W7900）上跑 rust-model-inference 的测试/benchmark 时。默认不在云端跑——本机或既有 Linux box 优先。云端机器**TCP 出网被墙**（apt / rustup / HF 都走不通），**默认 workflow 是「本机拉资源（Rust 离线包 / 模型权重）→ scp → 云端 `cargo build` + 跑」**，资源走本地、算力走远程；起步验证建议用 0.6B 量级的 GGUF。**Windows 本机优先用 skill 自带的 paramiko 助手 `scripts/amd_cloud.py`**（避免 Win32-OpenSSH / PowerShell 引号与编码坑），Linux/麒麟直接用 ssh/scp。
 ---
 
 # AMD Cloud GPU 远程测试
@@ -15,6 +15,92 @@ description: Use 仅当且仅当用户**明确要求**在 AMD Radeon Cloud（48G
 - 云端机器**没有公网出口/受限**：很多 apt 包、conda 包、HF 直连都失败。
 - 杀进程/重启不会保留文件——重要产物（权重、二进制、结果）必须 `scp` 回本地。
 
+## 客户端选型：Windows 用 paramiko，Linux / 麒麟用原生 ssh
+
+**先选客户端，再谈命令。** 本 skill 的远端永远是 Linux（Ubuntu 镜像），所以选型只取决于**你本机是什么系统**。
+
+| 本机 | 推荐客户端 | 理由 |
+| --- | --- | --- |
+| **Windows** | **`scripts/amd_cloud.py`（paramiko）** | 原生 `ssh`/`scp` 在 Windows 上有一串系统级坑（见下表）；paramiko 走纯 Python，行为跨平台一致，且自带续传 / 哈希校验 / 长任务管理 |
+| **Linux / 麒麟 / macOS** | 原生 `ssh` / `scp` | openssh-client 本来就在，零依赖、诊断信息最全；paramiko 只是可选项 |
+| 麒麟（LoongArch 离线） | 原生 `ssh` | `cryptography` 没有 LoongArch wheel，paramiko 装不上，别试 |
+| 任何机器但只想跑一条命令 | 原生 `ssh` | 一条命令不值得起脚本 |
+
+### Windows 上的原生 ssh 为什么难受（本 skill 真实踩过的）
+
+| 症状 | 根因 | paramiko 助手的解法 |
+| --- | --- | --- |
+| PowerShell 里 `ssh host "cmd with 'quotes'"` 结果诡异 | PS5.1 的引号/转义规则 ≠ bash，嵌套三层必炸 | 命令以 **base64 传递**（`bg` 子命令），或用 `exec --file` 把本地脚本喂给远端 `bash -s` |
+| `ssh host 'cmd'` 的退出码取不到，判断「进程是否还活着」经常误判 | PS 的 `$LASTEXITCODE` + 字符串匹配不可靠（skill 里记过） | 每个子命令都返回**结构化退出码**，后台任务用 `status`/`wait` 读 `.rc` 文件，不猜 |
+| `scp` 传 11 GB 传到一半被 SSH wrapper 超时砍掉，**远端残留半截文件且无提示** | scp 无续传、无完整性校验 | `push`/`pull` 支持 `--resume` 续传 + **两端 sha256 比对**，不一致直接报错 |
+| Windows 自带 `ssh-keyscan` 在这台云主机上做不了 KEX 协商 | 客户端不支持 `sntrup761x25519-sha512@openssh.com` | 助手自带 **TOFU 主机密钥登记簿**，首连登记、指纹变更直接拒绝 |
+| Win32-OpenSSH 与 Git Bash 的 MSYS2 OpenSSH 行为不一致（前者不支持 ControlMaster） | 两套客户端并存 | 助手不依赖系统 ssh 二进制，Windows / Linux 行为一致 |
+| 远端输出是 UTF-8，本地按 GBK 解码炸 `UnicodeEncodeError` | Windows 控制台默认 GBK | 助手统一 `encoding="utf-8", errors="replace"` 重配 stdout/stderr |
+| 想让长任务在本地断开后继续跑 | ssh 断了远端进程可能被收掉 | `bg` 用 `nohup` + 独立会话（`setsid`）拉起，落 `<name>.log / .pid / .rc` 三件套 |
+
+### 安装（别装进系统 Python）
+
+见 `env-hygiene` skill：依赖必须落仓库内的 `.venv`：
+
+```powershell
+# Windows（仓库根）
+python -m venv .venv
+./.venv/Scripts/python.exe -m pip install paramiko
+```
+
+```bash
+# Linux / 麒麟
+python3 -m venv .venv
+./.venv/bin/python -m pip install paramiko
+```
+
+自检（不连网，只看本机配置解析对不对）：
+
+```powershell
+./.venv/Scripts/python.exe .agents/skills/amd-cloud-gpu-test/scripts/amd_cloud.py config
+./.venv/Scripts/python.exe .agents/skills/amd-cloud-gpu-test/scripts/amd_cloud.py doctor
+```
+
+`doctor` 会打印 paramiko 版本、`~/.ssh/config` 解析出的 hostname/port/user、身份密钥是否存在、**端口 TCP 是否可达**——端口轮换后先跑它，比 `ssh -v` 更快定位「是端口过期还是密钥问题」。
+
+### 助手命令速查
+
+```powershell
+$PY = ./.venv/Scripts/python.exe          # Windows
+# Linux / 麒麟（bash）用：PY=./.venv/bin/python
+$AMDC = .agents/skills/amd-cloud-gpu-test/scripts/amd_cloud.py
+
+$PY $AMDC config                          # 解析出的连接参数（host/port/user/密钥），不连网
+$PY $AMDC doctor                          # 自检 + TCP 可达性
+$PY $AMDC doctor --connect                # 再进一步真连一次，打印 uname/rocm-smi
+
+$PY $AMDC exec "rocm-smi | head -20"      # 跑命令，实时回显，退出码透传
+$PY $AMDC exec --workdir /root/rust-model-inference "cargo build --offline"
+$PY $AMDC exec --file ./build.sh          # 本地脚本 → 远端 bash -s（无引号地狱）
+
+$PY $AMDC push ./models/Qwen3-0.6B-GGUF/Q8_0.gguf /root/models/Q8_0.gguf --resume
+$PY $AMDC pull /root/out.png ./results/out.png --resume
+
+$PY $AMDC bg build -- "cd /root/rust-model-inference && CARGO_TARGET_DIR=/root/target-amd cargo build --offline --profile release-fast"
+$PY $AMDC status build                    # 已结束(退出码) / RUNNING(pid 存活)
+$PY $AMDC log build --tail 80
+$PY $AMDC wait build --timeout 1800       # 等结束，返回真实退出码
+$PY $AMDC kill build                      # 结束进程组
+```
+
+常用开关：`-a/--alias`（默认 `radeon-cloud`）、`--connect-timeout`、`--no-save-host-key`（不写主机密钥登记簿）。
+
+> **后台任务的 log / pid / rc 落在远端 `<workdir>/<name>.{log,pid,rc}`**（默认 workdir `/root`）。这套三件套替代了「用 `pgrep -f` 猜进程还在不在」——后者在 skill 里就翻过车（cmdline 不含关键字就匹配不到）。
+
+### 什么时候仍然用原生 ssh
+
+- Linux / 麒麟本机（openssh 现成的，没有理由绕）；
+- 需要 `ssh -v` / `ssh-keyscan` / 端口转发（`-L`/`-R`）/ TTY 交互（`rocm-smi` 实时刷）——paramiko 助手目前没覆盖这些；
+- 远端 sshd 只提供 `ssh-rsa`（SHA-1）这类老算法而现代 OpenSSH 默认拒绝时（paramiko 默认算法集更宽松，老麒麟 sshd 能连）；
+- 一次性调试，一两条命令，不值得起脚本。
+
+**混用没问题**：助手建的连接和原生 ssh 用同一份 `~/.ssh/config` 与同一把密钥，两边交替用不会打架。
+
 ## 硬件 & SSH 入口
 
 - GPU：AMD Radeon PRO W7900，48GB VRAM（ROCm/HIP 后端）。
@@ -22,6 +108,8 @@ description: Use 仅当且仅当用户**明确要求**在 AMD Radeon Cloud（48G
 - 主机端口：每次启动 Template 会变，**连接前先确认**。`~/.ssh/config` 里写的端口是最近一次的值，过期就连不上。
 
 ## 接入
+
+**Windows 本机建议走上面的 paramiko 助手**（`$AMDC exec "rocm-smi"`、`$AMDC doctor`）；下面这条原生 ssh 是 Linux / 麒麟路径，也是助手装不上时的兜底。
 
 下面这条命令在 PowerShell 里直接连，无需记 IP/port/user/key：
 
@@ -73,6 +161,8 @@ ssh radeon-cloud
     ```
 
     之后无 flags 的 `ssh radeon-cloud` 就行。
+
+> **paramiko 助手不用改任何东西**：`amd_cloud.py` 每次调用都重新 `SSHConfig().lookup("radeon-cloud")`，所以你改完 `~/.ssh/config` 的 Port 后，下一条 `$AMDC ...` 命令立刻用新端口，不用重启什么。用 `$AMDC config` 确认解析到的端口对不对，`$AMDC doctor` 确认 TCP 通不通。
 
 已知坑：Windows 自带 `ssh-keyscan` 在这套 Radeon Cloud OpenSSH 上做不了 KEX 协商（`sntrup761x25519-sha512@openssh.com` 客户端不支持），所以「先 ssh-keyscan 预热 known_hosts」走不通——靠第 3 步的 `accept-new` 自然落地。`accept-new` 模式只会新增 fingerprint、不会覆盖；不同端口的 key 各管各的，安全。
 
@@ -293,6 +383,13 @@ CARGO_TARGET_DIR=target-fast-amd cargo test --profile release-fast --lib --no-ru
 
 ### 1. 拉资源 + scp 到云端
 
+> **Windows 上用助手代替 scp**（自动续传 + 两端 sha256 + 进度条）：
+> ```powershell
+> $PY $AMDC push "$env:TEMP\opencode\rust-bootstrap\rust-1.99.1-x86_64-unknown-linux-gnu.tar.xz" /root/ --resume
+> $PY $AMDC push ./models/Qwen3-0.6B-GGUF/Q8_0.gguf /root/rust-model-inference/models/Qwen3-0.6B-GGUF/ --resume
+> ```
+> 下面 scp / tar 写法是 Linux / 麒麟路径，也是助手不可用时的兜底。
+
 拉两种东西：(a) Rust 离线工具链（首次会话或升级时），(b) 项目源码 + 模型权重。
 
 **(a) Rust 工具链**（每个 Template 都要重推一次，详见「离线工具链」节）：
@@ -403,6 +500,14 @@ ldd /root/target-amd/release-fast/<your-bin>     # ash 是运行时 dlopen libvu
 
 `/root/target-amd/` 是云端的 build target dir；别用 `target-fast-amd/`（那是本机 smoke test 用的）。
 
+> **Windows 上别把 build 挂在交互 ssh 里**：编译几十分钟，SSH 一断就前功尽弃，而且本地 wrapper 超时会把远端进程一起砍掉。用助手的后台任务，断了也不怕：
+> ```powershell
+> $PY $AMDC bg build -- 'export PATH=/opt/rust-1.99.1-root/bin:$PATH; cd /root/rust-model-inference && CARGO_TARGET_DIR=/root/target-amd cargo build --offline --profile release-fast --bin rust-model-inference'
+> $PY $AMDC status build          # RUNNING / 已结束(退出码 N)
+> $PY $AMDC log build --tail 40
+> $PY $AMDC wait build --timeout 3600
+> ```
+
 ### 3. 云端跑
 
 ```bash
@@ -411,6 +516,12 @@ rocm-smi                                # 看 W7900 上线、显存空闲
 HIP_VISIBLE_DEVICES=0 /root/target-amd/release/<your-bin> \
   --model /root/rust-model-inference/models/<repo>/*.gguf \
   --prompt "..."
+```
+
+```powershell
+# Windows：一条命令跑完（实时回显 + 退出码透传）
+$PY $AMDC exec "rocm-smi | head -20"
+$PY $AMDC exec "cd /root/rust-model-inference && HIP_VISIBLE_DEVICES=0 /root/target-amd/release/rust-model-inference --model models/Qwen3-0.6B-GGUF/Q8_0.gguf --prompt 'hi'"
 ```
 
 第一次跑先只跑 **tokenizer + 一次 forward**，确认：
@@ -425,6 +536,11 @@ HIP_VISIBLE_DEVICES=0 /root/target-amd/release/<your-bin> \
 scp radeon-cloud:/root/<result-file> ./results/
 ```
 
+```powershell
+# Windows：助手版（自动续传 + 哈希校验）
+$PY $AMDC pull /root/<result-file> ./results/<result-file> --resume
+```
+
 云端可以留 `/root/target-amd/`（在同一会话内复用，省得二次 build）；别的缓存（`~/.cargo`、`/tmp/cargo-install`）别在云端留——每次 Template 重启都从零起。
 
 ## 调试要点
@@ -435,8 +551,28 @@ scp radeon-cloud:/root/<result-file> ./results/
 - `cargo build` 报「找不到 gcc / cc」 → 先 `which gcc && gcc --version`；云端 `cc-rs` 可能挂着老的 build-essential 版本够用就别动。
 - ssh 上去发现 `id_ed25519_radeon_cloud` 没带过来 → 本机 `ssh-add` 一下，或 `~/.ssh/config` 里 `IdentityFile` 路径对不对。
 
+## paramiko 实现要点（改 `scripts/amd_cloud.py` 前先读）
+
+paramiko 和 OpenSSH 不是「换个壳」，下面几条是它的行为差异，踩了就是挂起/静默失败：
+
+| 坑 | 现象 | 正确写法 |
+| --- | --- | --- |
+| **paramiko 不读 `~/.ssh/config`** | 脚本连不上，但 `ssh alias` 明明能用（多半是端口还是旧的） | 必须 `SSHConfig().parse()` + `lookup(alias)`，每次调用都重新 lookup（端口轮换才能自动跟上） |
+| **只读 stdout 会死锁** | 远端 stderr 写满 channel 窗口 → 双端互等，永久挂起 | `chan.set_combine_stderr(True)` + **边跑边收**（`recv_ready()` 循环），不要 `exec_command` 完再 `stdout.read()` |
+| **`recv_exit_status()` 取早了** | 退出码永远是 -1 或调用本身挂住 | 先把输出 drain 干净，再取 exit status |
+| **stdin 同步发送会死锁** | 远端不读完就不回输出，本地被 send 卡住 | stdin 单独开线程送，主线程持续收输出；送完 `shutdown_write()` 让远端 `bash -s` 看到 EOF |
+| **`AutoAddPolicy` 裸奔** | 中间人攻击无从察觉 | 用助手自带的 **TOFU 登记簿**（`~/.ssh/known_hosts.amd-cloud`）：首连登记指纹，指纹变更直接拒绝并给出 `ssh-keygen -R` 指引 |
+| **SFTP 续传别用 `'w'`** | 续传时把已有内容截断，等于从头再来 | 续传用 `'r+b'` + `seek(offset)` 追加；新文件才用 `'wb'` |
+| **远端路径是 POSIX** | 传 `/root/x` 时别写成 `C:\root\x` | 远端一律 `/root/...`；本地路径（Windows 反斜杠）只在本地用 |
+| **输出编码** | 远端 UTF-8 撞上 Windows GBK 控制台 → `UnicodeEncodeError` | 统一 `stdout.reconfigure(encoding="utf-8", errors="replace")`，远端字节用 `decode("utf-8", errors="replace")` |
+| **空闲连接被掐** | 长任务中途断连 | `transport.set_keepalive(30)` |
+
+> 助手用 **base64 传命令**（`bg` 子命令）也是为了绕开这个坑：命令里的 `$` `'` `"` `|` 不会在「本地 shell → paramiko → 远端 shell」三层传递中被吃掉。
+
 ## 反模式
 
+- **不要在 Windows 上用 PowerShell 拼 `ssh host 'cmd'`**——引号、编码、退出码三重坑，且没有续传。改用 `$AMDC exec` / `$AMDC push`；实在要手搓，用 `ssh host 'bash -s' <<'EOF'` 把脚本从 stdin 喂进去（同样零引号）。
+- **不要用 paramiko 的 `exec_command` + 只读 stdout 的写法**——那是这个库最经典的死锁。要么用助手的 `exec`，要么自己 `combine_stderr` + 边跑边收。
 - **不要默认把跟 ROCm/GPU 无关的纯 CPU 验证搬到 Radeon Cloud**——本地 Linux box + `release-fast` 已经够用，且不烧云端流量费。
 - **`cargo build` 烧券的是「无限增量」（每次都重新拉 + 重编），不是 build 本身**。把源码 release-fast 编一次缓存到 `/root/target-amd/` 内复用的成本可控；反复 wipe 重 build 才是浪费。
 - 不要把模型权重从 HF 直连拉到云端——先在本机 `modelscope download` 拉到 `models/`，再 `scp -r` 过去。
@@ -463,6 +599,7 @@ echo "wall=$(( (end_ns - start_ns) / 1000000 ))ms"
 ### 2. 大文件 scp / 11 GB 级 tarball
 
 - **`-C` 不要用**：GGUF / 权重里是随机浮点，compression 纯浪费 CPU。本网络实测 ~33 MB/s 上限，**11 GB ≈ 35 min wall**。Opencode shell `timeout` 上限给 2700000 ms（45 min）。
+- **助手版更省心**：`$AMDC push <file> /root/ --resume` 中断后重跑会**从断点接着传**，传完自动比两端 sha256——下面这两条「手动校验」的人工流程可以省掉。
 - **scp 静默半截失败**：第一次传到 5.5 GB 时 SSH wrapper timeout，cloud 残留 5.5 GB 错误文件——下次重传覆盖前**始终 SHA256 校验两端**：
   ```powershell
   # local:
@@ -501,6 +638,8 @@ top -bn 2 -d 2 -p <PID> | tail -10
 ```
 
 PowerShell 端串行「string not match 'foo'」判定 ssh 输出「process 消失」**不可靠**——直接 `LASTEXITCODE` 或 `pgrep` 返回空数组。
+
+> **助手版不用猜**：`$AMDC bg <name> -- "<cmd>"` 会落 `<name>.pid` / `<name>.rc` / `<name>.log` 三件套，`$AMDC status <name>` 直接给「已结束(退出码 N) / RUNNING / UNKNOWN」，`$AMDC wait <name>` 等到结束并返回真实退出码。
 
 ### 5. CPU vs GPU backend 一致性验证（构图守恒）
 
