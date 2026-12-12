@@ -192,6 +192,7 @@ mod tests {
     /// descriptor before anything is built on the answer.
     #[test]
     #[ignore = "requires a physical Vulkan device"]
+    #[cfg(unix)]
     fn the_driver_takes_a_files_descriptor() {
         use std::os::unix::io::AsRawFd;
         let context = context();
