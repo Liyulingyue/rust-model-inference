@@ -244,8 +244,8 @@ aarch64 上 `tanh` 是标量 libm 调用（`tanh_inplace_avx2` 与 `tanh_approx_
 （`e00a8c9c644fd0b8d5ef3bf920a72291`）。
 
 CPU 路径走同一个残差加、同样逐行调用，但那里 denoise 以矩阵乘为主，尾段占比小：
-同会话对照（2 步 / 512×512 / seed 42 / `--threads 20`）denoise 105.8 s → 103.1 s
-（**−2.6%**），PNG md5 同样逐字节一致。
+同会话对照（2 步 / 512×512 / seed 42 / `--threads 20`，空载）denoise 105.0 s →
+102.3 s（**−2.6%**），PNG md5 同样逐字节一致。
 
 ### 7.4 剩下的瓶颈在设备侧
 

@@ -144,7 +144,7 @@ AdaLN 的 gate 是 **per-channel** 的——一个 block 里所有 token 看到�
 
 CPU 路径走的是同一个残差加、同样逐行调用，但那里的 denoise 以矩阵乘为主，尾段
 占比小得多，所以收益也小：同会话对照（2 步 / 512×512 / seed 42 / `--threads 20`）
-denoise 105.8 s → 103.1 s（**−2.6%**），PNG md5 同样逐字节一致。
+denoise 105.0 s → 102.3 s（**−2.6%**），PNG md5 同样逐字节一致。
 
 > 这条改动只动 host 尾段。GPU 执行时间没有变化：`[GPU-TRACE]` 显示 273 次提交里
 > 每次 `wait_for_fences` 占 32.3 ms（`queue_submit` 只有 0.022 ms），设备是满负荷的，
