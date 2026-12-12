@@ -785,16 +785,16 @@ fn project_group(
     )
     .is_err()
     {
+        // The fallback projects one weight at a time, exactly as the
+        // single-projection path did. The lengths are the ones the buffers
+        // actually have, not the weights' declared widths: the group shares
+        // one input, so a member that wants a different width has nothing
+        // else to read, and the single-projection path trusted the config in
+        // exactly the same way.
         for (weight, output) in group.iter_mut() {
-            project(
-                pool,
-                weight,
-                input,
-                weight.n_in,
-                weight.n_out,
-                output,
-                scratch,
-            );
+            let n_in = input.len();
+            let n_out = output.len();
+            project(pool, weight, input, n_in, n_out, output, scratch);
         }
     }
 }
@@ -939,16 +939,13 @@ fn moe_forward(
         )
         .is_err()
         {
+            // The fallback projects one weight at a time, with the lengths the
+            // buffers actually have -- the same reasoning as the shared-input
+            // fallback above.
             for (weight, output, input) in group[..n_used].iter_mut() {
-                project(
-                    pool,
-                    weight,
-                    input,
-                    weight.n_in,
-                    weight.n_out,
-                    output,
-                    project_scratch,
-                );
+                let n_in = input.len();
+                let n_out = output.len();
+                project(pool, weight, input, n_in, n_out, output, project_scratch);
             }
         }
     }

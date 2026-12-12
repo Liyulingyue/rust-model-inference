@@ -805,10 +805,26 @@ pub(crate) fn quantize_and_matmul_group(
     // First pass: check that the group can be computed as one group. Nothing
     // is written here, so a group that is refused leaves the caller's buffers
     // untouched and the caller can fall back to one dispatch per projection.
+    //
+    // The shapes are checked **first**, before the activation format. The
+    // shapes are what the caller controls -- a group whose members disagree
+    // on the input width is a malformed group, and a malformed group is not
+    // something a fallback can repair: the fallback has one shared input, so
+    // a member that wants a different width has nothing to read. The format
+    // is the other way round: a group that disagrees on it can still be
+    // computed one projection at a time with the same arithmetic.
+    for entry in group.iter() {
+        let weight = entry.0;
+        if weight.n_in != n_in {
+            return Err("grouped projection input width mismatch".into());
+        }
+        if entry.1.len() != weight.n_out {
+            return Err("grouped projection output length mismatch".into());
+        }
+    }
     let mut format = None;
     for entry in group.iter() {
         let weight = entry.0;
-        let output_len = entry.1.len();
         let weight_format = weight
             .activation_format()
             .ok_or_else(|| format!("grouped matmul does not support {:?}", weight.ggml_type))?;
@@ -816,12 +832,6 @@ pub(crate) fn quantize_and_matmul_group(
             None => format = Some(weight_format),
             Some(current) if current == weight_format => {}
             Some(_) => return Err("grouped projections must share one activation format".into()),
-        }
-        if weight.n_in != n_in {
-            return Err("grouped projection input width mismatch".into());
-        }
-        if output_len != weight.n_out {
-            return Err("grouped projection output length mismatch".into());
         }
     }
     let format = format.expect("a non-empty group has a format");
@@ -924,17 +934,13 @@ pub(crate) fn quantize_and_matmul_group_per_input(
     // First pass: the group has to be computable as one group. Nothing is
     // written here, so a group that is refused leaves the caller's buffers
     // untouched and the caller can fall back to one dispatch per projection.
-    let mut format = None;
+    //
+    // The shapes are checked first, for the same reason as in the
+    // shared-input entry: a malformed group is not something a fallback can
+    // repair, while a group that disagrees on the activation format still
+    // computes the same arithmetic one projection at a time.
     let mut width = None;
     for (weight, output, input) in group.iter() {
-        let weight_format = weight
-            .activation_format()
-            .ok_or_else(|| format!("grouped matmul does not support {:?}", weight.ggml_type))?;
-        match format {
-            None => format = Some(weight_format),
-            Some(current) if current == weight_format => {}
-            Some(_) => return Err("grouped projections must share one activation format".into()),
-        }
         if weight.n_in != input.len() {
             return Err("grouped projection input width mismatch".into());
         }
@@ -945,6 +951,17 @@ pub(crate) fn quantize_and_matmul_group_per_input(
             None => width = Some(input.len()),
             Some(current) if current == input.len() => {}
             Some(_) => return Err("grouped projections must share one input width".into()),
+        }
+    }
+    let mut format = None;
+    for (weight, _, _) in group.iter() {
+        let weight_format = weight
+            .activation_format()
+            .ok_or_else(|| format!("grouped matmul does not support {:?}", weight.ggml_type))?;
+        match format {
+            None => format = Some(weight_format),
+            Some(current) if current == weight_format => {}
+            Some(_) => return Err("grouped projections must share one activation format".into()),
         }
     }
     let n_in = width.expect("a non-empty group has a width");
@@ -1682,6 +1699,51 @@ mod grouped_matmul_tests {
                 );
             }
         }
+    }
+
+    /// A group whose members disagree on the shape is refused.
+    ///
+    /// The shared-input entry has one input for the whole group, so a member
+    /// that wants a different width has nothing to read -- and the caller
+    /// cannot repair that by falling back to one dispatch per projection,
+    /// because the fallback has the same single input. The shapes are
+    /// therefore checked before the activation format: a malformed group is
+    /// a caller bug, while a format mismatch is an arithmetic detail that a
+    /// fallback handles unchanged.
+    #[test]
+    fn a_group_whose_members_disagree_on_the_shape_is_refused() {
+        let pool = ComputePool::new(2);
+        // The first weight reads 256 values; the second reads 128.
+        let wide = q8_0_bytes(256, 32);
+        let narrow = q8_0_bytes(128, 32);
+        let first =
+            Weight::from_quantized(QuantizedTensor::from_bytes(&wide, GGMLType::Q8_0, 256, 32));
+        let second = Weight::from_quantized(QuantizedTensor::from_bytes(
+            &narrow,
+            GGMLType::Q8_0,
+            128,
+            32,
+        ));
+
+        let input: Vec<f32> = (0..256).map(|i| (i as f32 * 0.031).cos()).collect();
+        let mut scratch = Scratch::new(256);
+        let mut first_output = vec![0.0f32; 32];
+        let mut second_output = vec![0.0f32; 32];
+        let mut group: Vec<(&Weight<'_>, &mut [f32])> = Vec::new();
+        group.push((&first, &mut first_output));
+        group.push((&second, &mut second_output));
+        assert!(
+            quantize_and_matmul_group(
+                &mut group,
+                &input,
+                &mut scratch.q8k,
+                &mut scratch.q8,
+                &mut scratch.scales,
+                &pool,
+            )
+            .is_err(),
+            "a group whose members disagree on the width must be refused"
+        );
     }
 
     /// A group that mixes activation formats is refused.
