@@ -112,7 +112,10 @@ fn positions_from(value: &Value) -> Vec<Vec<usize>> {
 fn matches_the_reference_stack() {
     let path = std::path::Path::new(GGUF);
     if !path.exists() {
-        panic!("missing {GGUF}; run tools/converter/gliner/convert_gliner.py first");
+        eprintln!(
+            "skipping: {GGUF} does not exist (run tools/converter/gliner/convert_gliner.py first)"
+        );
+        return;
     }
     let source = open_model_source(path, ComponentRole::Llm).expect("open gliner2 gguf");
     let model = GlinerModel::from_source(source.as_ref()).expect("load gliner2 base-v1");

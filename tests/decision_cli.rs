@@ -195,8 +195,11 @@ fn decision_server_selects_explicit_arch_and_rejects_generation_flags() {
     std::fs::remove_file(model).unwrap();
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
+    // The message names the *mode*, not the protocol: the two decision
+    // protocols (THX-02 and d3-turbo) share this check, and the arch is not
+    // known when the flags are validated.
     assert!(
-        stderr.contains("THX-02 decisions cannot be combined with --prompt"),
+        stderr.contains("native decisions cannot be combined with --prompt"),
         "{stderr}"
     );
 }
@@ -230,8 +233,10 @@ fn decision_jev_selects_explicit_arch_before_generation_or_projector_loading() {
             .unwrap();
         assert!(!output.status.success());
         let stderr = String::from_utf8_lossy(&output.stderr);
+        // "native decisions", not "THX-02 decisions": the check is shared
+        // with the d3-turbo protocol and runs before the arch is known.
         assert!(
-            stderr.contains(&format!("THX-02 decisions cannot be combined with {flag}")),
+            stderr.contains(&format!("native decisions cannot be combined with {flag}")),
             "{stderr}"
         );
     }
