@@ -4,11 +4,17 @@
 //! cannot: route dispatch, the raw `schema` body, the JSON response shape, and
 //! the error paths.
 //!
-//! Set `RMI_GLINER2_5_BASE_V1_GGUF` to the F32 GGUF.
+//! Set `RMI_GLINER2_5_BASE_V1_GGUF` to the F32 GGUF. Without it the tests
+//! skip: a checkout that has no checkpoint has a green suite, not a red one.
 
 use std::net::SocketAddr;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
+
+/// The boundary GGUF this suite runs against, if the environment names one.
+fn gguf_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("RMI_GLINER2_5_BASE_V1_GGUF").map(std::path::PathBuf::from)
+}
 
 fn pick_free_port() -> u16 {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -143,9 +149,10 @@ fn entity_body(fields: &[&str]) -> String {
 
 #[test]
 fn boundary_http_extracts_spans_and_classifies() {
-    let path = std::env::var_os("RMI_GLINER2_5_BASE_V1_GGUF")
-        .map(std::path::PathBuf::from)
-        .expect("set RMI_GLINER2_5_BASE_V1_GGUF to the F32 boundary GGUF");
+    let Some(path) = gguf_path() else {
+        eprintln!("skipping: set RMI_GLINER2_5_BASE_V1_GGUF to enable this test");
+        return;
+    };
     let server = spawn_server(&path);
 
     let body = entity_body(&["person", "location"]);
@@ -264,9 +271,10 @@ fn boundary_http_extracts_spans_and_classifies() {
 
 #[test]
 fn boundary_http_threshold_override_reaches_the_decoder() {
-    let path = std::env::var_os("RMI_GLINER2_5_BASE_V1_GGUF")
-        .map(std::path::PathBuf::from)
-        .expect("set RMI_GLINER2_5_BASE_V1_GGUF to the F32 boundary GGUF");
+    let Some(path) = gguf_path() else {
+        eprintln!("skipping: set RMI_GLINER2_5_BASE_V1_GGUF to enable this test");
+        return;
+    };
     let server = spawn_server(&path);
 
     // At the default threshold this model is confident enough that no two
@@ -302,9 +310,10 @@ fn boundary_http_threshold_override_reaches_the_decoder() {
 
 #[test]
 fn boundary_http_rejects_bad_requests() {
-    let path = std::env::var_os("RMI_GLINER2_5_BASE_V1_GGUF")
-        .map(std::path::PathBuf::from)
-        .expect("set RMI_GLINER2_5_BASE_V1_GGUF to the F32 boundary GGUF");
+    let Some(path) = gguf_path() else {
+        eprintln!("skipping: set RMI_GLINER2_5_BASE_V1_GGUF to enable this test");
+        return;
+    };
     let server = spawn_server(&path);
 
     // A schema with neither group is a 400, not an empty 200: the reference
@@ -431,9 +440,10 @@ const VALIDATION_CASES: &[(&str, u16, &str)] = &[
 
 #[test]
 fn boundary_http_validates_request_shape() {
-    let path = std::env::var_os("RMI_GLINER2_5_BASE_V1_GGUF")
-        .map(std::path::PathBuf::from)
-        .expect("set RMI_GLINER2_5_BASE_V1_GGUF to the F32 boundary GGUF");
+    let Some(path) = gguf_path() else {
+        eprintln!("skipping: set RMI_GLINER2_5_BASE_V1_GGUF to enable this test");
+        return;
+    };
     let server = spawn_server(&path);
 
     for (body, expected_code, needle) in VALIDATION_CASES {
