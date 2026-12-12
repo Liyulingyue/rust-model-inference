@@ -135,6 +135,25 @@ fn normalize_cli_images(request: &mut Value) -> Result<(), String> {
     Ok(())
 }
 
+/// A request that **neither** decision protocol accepts is invalid whatever
+/// the model turns out to be, so the CLI can say so before it opens a
+/// checkpoint.
+///
+/// Which protocol applies is only known once the model is open -- a GGUF's
+/// architecture is in the file -- so a request that only *one* protocol
+/// rejects is left to the architecture-specific pass that follows the open.
+/// The message is the THX-02 one: it is the older of the two protocols, and
+/// the other one's wording would name the wrong model.
+fn reject_if_no_protocol_accepts(request: &Value) -> Result<(), String> {
+    let thx02 = crate::models::thx02::validate_request(request);
+    let d3 = crate::models::d3_turbo::validate_request(request);
+    match (thx02, d3) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Err(_)) => Err(error),
+        _ => Ok(()),
+    }
+}
+
 pub fn run_cli(options: &CliOptions, n_threads: usize) -> Result<(), String> {
     validate_options(options)?;
     let path = options
@@ -153,6 +172,13 @@ pub fn run_cli(options: &CliOptions, n_threads: usize) -> Result<(), String> {
     };
     let mut request: Value =
         serde_json::from_str(&text).map_err(|error| format!("decision request JSON: {error}"))?;
+    // The request is checked and the images are decoded before the model is
+    // opened. Both are user errors that no checkpoint can fix, and both are
+    // cheap -- so they are reported before a multi-gigabyte model is read,
+    // instead of behind a "file not found" that hides them. The schema goes
+    // first: it costs a walk over the JSON, while the images cost a decode.
+    reject_if_no_protocol_accepts(&request)?;
+    normalize_cli_images(&mut request)?;
     let source: Option<Arc<dyn TensorSource>> =
         if crate::models::decision::is_model_directory(&options.model) {
             None
@@ -164,7 +190,6 @@ pub fn run_cli(options: &CliOptions, n_threads: usize) -> Result<(), String> {
             ))
         };
     crate::models::decision::validate_request(&options.model, source.as_deref(), &request)?;
-    normalize_cli_images(&mut request)?;
     let engine = if let Some(source) = source {
         from_source(options, source, n_threads)?
     } else {

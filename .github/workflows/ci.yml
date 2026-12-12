@@ -10,7 +10,7 @@ on:
 
 jobs:
   suite:
-    name: Full lib suite
+    name: Full unit suite
     # TODO-026: the filtered jobs below cover the modules they name, but
     # they never run the suite as a whole, so a regression that only shows
     # up in the full parallel load has nowhere to show up. The suite had
@@ -18,12 +18,16 @@ jobs:
     # once and reruns each failed test in isolation -- a test that fails
     # twice in a row fails the job, a test that passes the second time is
     # reported as flaky and does not block the merge.
+    #
+    # The suite is the lib target **and** the bin targets: `src/main.rs`
+    # carries the CLI's own dispatch tests (the architecture gates, the mode
+    # routing), and a `cargo test --lib` gate never ran them.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: The whole lib suite, with one retry per test
-        run: scripts/ci-lib-suite.sh
+      - name: The whole unit suite, with one retry per test
+        run: scripts/ci-suite.sh
       # TODO-098: `tests/inference_parity.rs` hosts the diagnostic instrument
       # -- the per-layer trace comparison against a scalar llama.cpp oracle.
       # It rotted once because nothing compiled it: the CLI contract moved
@@ -36,6 +40,30 @@ jobs:
       # this step does not claim to cover them.
       - name: The parity instrument's host still compiles
         run: cargo check --locked --features parity-trace --test inference_parity
+
+  integration:
+    name: Weight-free integration tests
+    # TODO-026: the `suite` job above only runs the package's own unit
+    # tests. The 192 files under `tests/` are integration tests, and until
+    # now CI named nine of them explicitly -- the rest were never compiled,
+    # let alone run. That is how `tests/inference_parity.rs` rotted, and it
+    # is how twelve of them sat red in a clean checkout: nothing had run
+    # them since they were written.
+    #
+    # The list in `scripts/ci-integration-suite.sh` is every integration
+    # test file except the one that needs the `parity-trace` feature. The
+    # checkpoint-gated ones skip at runtime -- a runner has no `models/`
+    # directory -- so what this job costs is the build, and that is why the
+    # debug info is stripped: an unstripped integration-test binary of this
+    # crate is ~400 MB, and 191 of them would fill the runner's disk.
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_STRIP: debuginfo
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: The integration tests that need no checkpoint
+        run: scripts/ci-integration-suite.sh
 
   fmt:
     name: Rustfmt
@@ -434,8 +462,8 @@ jobs:
       # the suite as a whole, which is where the regressions that only show
       # up under the full parallel load live (TODO-026). The device tests
       # that need a real accelerator skip themselves on a software ICD.
-      - name: The whole lib suite on Lavapipe
+      - name: The whole unit suite on Lavapipe
         run: |
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
           test -n "$VK_DRIVER_FILES"
-          CI_SUITE_FEATURES=vulkan scripts/ci-lib-suite.sh
+          CI_SUITE_FEATURES=vulkan scripts/ci-suite.sh
