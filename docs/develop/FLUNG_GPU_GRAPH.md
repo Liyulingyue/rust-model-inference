@@ -252,23 +252,39 @@ losing to its own access pattern, not to the memory system."* **Q4_0 没有孪�
 
 要复现逐算子路径的行为：`RMI_FLUNG_DEVICE_GRAPH=0`。
 
-## 待办：Q4_0 tiled kernel 的 unpack（要改 shader）
+## Q4_0 tiled kernel：unpack 不是杠杆（已结案）
 
-访存不是瓶颈（见上），所以能动的只有 unpack：每个 block 每 lane 要 8 次 dp4a 之外还有
-几十条 ALU 指令，而 dp4a 在消费卡上只有 FP32 的 1/4 速率。让 8 个 lane 合作 unpack 一个
-block（warp shuffle 后再分发）能把 ALU 摊薄，理论上能往 dp4a 峰值走。
+访存不是瓶颈（见上），所以能动的只有 kernel 本身。当时的假设是 unpack：每个 block
+每 lane 要 8 次 dp4a 之外还有几十条 nibble 提取指令，而 dp4a 在消费卡上只有 FP32 的
+1/4 速率，让 8 个 lane 合作 unpack 一个 block（warp shuffle 后再分发）能把 ALU 摊薄。
 
-**这条已登记为 TODO**（`docs/develop/TODO.md` 的「Q4_0 tiled matmul 的 unpack
-摊薄」）。
+**测了，假设不成立**（QKV 形状 3584→10752、128 行，RTX 3060 Ti）：
 
-**前置条件**：本机没有 shader 工具链（`glslangValidator` / `spirv-dis` / `spirv-val` /
+| kernel | 每次 | GMAC/s |
+|---|---|---|
+| Q4_0 现状 | 5.396 ms | 1828 |
+| Q4_0 把 accumulate 的 `reduction_mode` 分支折进 shader | 5.396 ms | 1828 |
+| **Q4_0 把 unpack 整个删掉（结果错，只量时间）** | **4.209 ms** | **2344** |
+
+**unpack 最多占 kernel 的 22%**，剩下 ~78% 是 dp4a 和累加——那是这张卡的 dp4a 速率上限
+（实测约 dp4a 峰值的 26%）。**更便宜的 unpack 最多换来十几个百分点，不划算** ⇒ 这条
+结案，剩下的杠杆只有减少 MAC 数。已登记在 `docs/develop/TODO.md`。
+
+### 顺手做完的：把 accumulate 的分支折进 shader
+
+Q8_0 那条路早就有这对孪生（`q8_matmul_tiled_dp4a` / `..._wide_add`），注释说在
+aarch64 上测到那个 `reduction_mode` 分支值 ~40% 的 kernel。**Q4_0 原来只有一个
+shader，分支还在 token 循环里。** 改成两个（`q4_0_matmul_tiled_dp4a` 是 FMA 形，
+`..._add` 是两次乘法相加形），算术逐位不变——Q4_0 的两个设备 parity 测试和 FLUNG 的
+设备 oracle 都照过。本机 +5%，aarch64 上可能更多。
+
+### 工具链：已经对齐了
+
+本机没有 shader 工具链（`glslangValidator` / `spirv-dis` / `spirv-val` /
 `spirv-opt` 全缺），而 CI 会逐字节比对重编的 SPIR-V（`scripts/vulkan-shaders.sh
-check`，CI 用 Ubuntu 24.04 的 glslang 15.1.0）。本机 WSL 只有 22.04（glslang 11.8.0），
-版本对不上，逐字节比对必然失败。**所以这一项要在那台 Ubuntu 机器上做**，先跑一遍
-`check` 确认工具链对齐（98 个 shader 全部逐字节重建成功），再动 shader。
-
-预期收益上限：matmul 747.6 ms → 理论下限 ~90 ms（dp4a 峰值），实际能拿多少要看
-unpack 能摊薄多少。
+check`，CI 用 Ubuntu 24.04 的 glslang 15.1.0）。在 Ubuntu 26.04 的远程主机上用
+glslang 16.2.0 跑同一个 `check`，**98 个 shader 全部逐字节重建成功**（`exit=0`）——
+两个版本的 glslang 对这些 shader 的产物一致，所以新 shader 在 CI 上也会过。
 
 ## host 侧的 top-p 排序（已并行化）
 
