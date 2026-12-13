@@ -309,6 +309,35 @@
     },
     "note": "Includes concurrent host workloads. These timings use different thread counts."
   },
+  "default_steps_replay": {
+    "revision": "1e42b1d",
+    "storage": "Q4_0 GGUF",
+    "model_sha256": "58f65d9be8fc5194ea50ad975623f1be7b091bded94a9cadf96ee90fe1ce44e5",
+    "input": "same encoded three-camera fixture and noise as observation_replay, steps omitted",
+    "request_sha256": "19b262e2d8fb4dfffb70329a6ac885914f5501d0f4e48744e99acbab397b58ca",
+    "request_bytes": 228723128,
+    "official_request_sha256": "55acd481af4c49014a46921cbe20e5a76ac92ccd2742c84b877e04937f2b07e4",
+    "reference_sha256": "6bd2fa31190190babeb82f82e9ea07e25a2c721e6da674fc44159307e6c4b8ca",
+    "official_steps": 30,
+    "official_threads": 4,
+    "rust_threads": 4,
+    "official_cpu_wall_seconds_including_trace": 2873.320,
+    "policy": "vulkan",
+    "backend": "Vulkan projections and attention, CPU updates",
+    "cli_seconds": 3265.658,
+    "http_seconds": 3327.856,
+    "http_status": 200,
+    "device_linears_per_transport": 153480,
+    "device_attention_per_transport": 1440,
+    "submissions_per_transport": 162811,
+    "static_upload_bytes_per_transport": 329229674048,
+    "cli_and_http": {
+      "generated_video": {"compared": 95904, "relative_rmse": 6.0341146e-6, "max_abs": 2.5458701e-4},
+      "valid_action": {"compared": 1248, "relative_rmse": 1.5709867e-6, "max_abs": 5.9877805e-6},
+      "transport_max_abs": 0,
+      "passed": true
+    }
+  },
   "native_observation_replay": {
     "revision": "1e42b1d",
     "storage": "Q4_0 GGUF",

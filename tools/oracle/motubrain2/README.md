@@ -57,6 +57,7 @@ uses exactly widened BF16 weights. Use it separately to measure storage loss.
 ## CLI, HTTP and block checkpoints
 
 ```bash
+CARGO_PROFILE_RELEASE_FAST_LTO=off \
 cargo build --locked --profile release-fast --features vulkan,parity-trace \
   --bin rust-model-inference --bin rust-model-server
 
@@ -196,6 +197,8 @@ documents both Rust entry points.
 Use the same encoded fixture, weights and explicit noise. Remove the step
 override so both implementations read the released sampling default (30).
 Keep the original numeric JSON spelling to avoid rounding the input again.
+The recorded run reused an official prediction with `steps=30` set explicitly.
+The command below generates the same reference from the default in the GGUF.
 
 ```bash
 .venv/bin/python - "$P/observation-request.json" "$P/default-request.json" <<'PY'

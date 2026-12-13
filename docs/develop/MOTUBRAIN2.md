@@ -146,6 +146,9 @@ Python bridge, asset hashes, a synthetic observation and parity commands.
   includes the other formats and the full observation replay.
 
 The three-camera fixture is synthetic and uses the published robot profile.
+Q4_0 passed the default 30-step replay with encoded inputs on strict Vulkan
+and a separate one-step native camera replay with PNG decoding on Auto.
+Both checks covered the CLI and HTTP server.
 Validation measures continuous model outputs and image reconstruction.
 Operation on a recorded, synchronized S1 sequence remains unverified.
 See the [validation matrix](../../tools/oracle/motubrain2/validation.md)
