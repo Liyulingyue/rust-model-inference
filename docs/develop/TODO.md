@@ -594,6 +594,41 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       不依赖 `is_software_icd()` 的等价检查，或者明确写下「这条守卫只在真加速器上
       有效，CI 不覆盖」）。
 
+- [x] **TODO-050：`AukOptions` 的 recipe 字段没有默认值，容易漏填** — **已结案
+      （2026-12-13）**。原条目记的是「`AukOptions` derive 了 `Default`，但 derive 出来的
+      值不是任何一条合法 recipe」：`sway_sampling_coef` derive 出 `None` ⇒ **均匀网格**，
+      而上游 `infer_auk.py` 的入口默认是 **`Some(-1.0)`**（时间网格被扭一下）⇒ 谁写
+      `..Default::default()` 谁就悄悄换成**另一条时间网格**；`steps` / `sample_rate` /
+      `duration_sec` derive 出 `0` ⇒ 不是任何一条合法 recipe。
+      **选了「构造期必填」这条路**（原条目的选项 ②）：**删掉 `Default` derive** ——
+      字段是 `pub` 的，外部能写字面量，所以删掉 derive **不会**把 `new()` 请回来
+      （这正是 [`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) §4.2 的那条判据），而
+      **漏填从此是编译错误**（Rust 的结构体字面量必须写满所有字段，除非有
+      `..Default::default()` 或 `..某个实例`）。
+      顺带做的三件事：
+      - **`-1.0` 收进一个常量** `AukOptions::UPSTREAM_SWAY_SAMPLING_COEF`
+        （`src/models/diffusion/auk/mod.rs`），CLI（`src/app/diffusion.rs`）与 HTTP
+        （`src/app/server/auk.rs`）两处硬编码改成用它 ⇒ 「与 pipeline 默认一致」这件事
+        **有了一个地址**。
+      - **加了一个编译期守卫**：结构体文档里放一条 `compile_fail` doctest
+        （`AukOptions::default()` 不许编译）＋ 一条正例（完整配方）⇒ **谁把
+        `Default` 加回去，谁就把 CI 弄红**。负对照已验：把 `Default` 加回去，那条
+        doctest 立刻以 “Test compiled successfully, but it's marked `compile_fail`”
+        失败。
+      - **CI 第一次跑 doctest**（`.github/workflows/ci.yml` 的 `suite` job）：doctest 是
+        **另一个 cargo target**，`cargo test --lib` 从来不跑它，而本 crate 在加这条守卫
+        之前**一条 doctest 都没有** ⇒ 不加这一步，守卫只是文档。
+      顺带清掉两处东西：**一条钉住 bug 的测试**，和一处**说谎的文件头**。原
+      `tests/auk_dsp_unit.rs` 里的 `auK_options_default_is_instruct_none` 钉的是 derive
+      的副产品（`steps == 0` / `sample_rate == 0`）—— 那是**这个 bug 本身**，不能留；
+      而那个文件的文件头声称测了「Instruct TTS plumbing：模板插入 `<instruct=…>\n`」，
+      它**从没测过模板**（模板建在 `AukTextEncoder::encode_with_audio` 里，要真 tokenizer
+      与权重 ⇒ 没有脱权重的测法）⇒ 文件头照实改了。
+      替换上去的那条测试有内容：把两个公开的配方常量**互相对齐**钉住 —— AuK-Flash 的
+      钉死网格**就是**上游 sway 在 4 步上的扭曲（`dit.rs` 里那条测试本来就钉了这个
+      关系，现在它也改用常量 ⇒ 两个事实由构造保证一致）。
+      完整记录与教训见 [`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) §4.26。
+
 ## Low Priority
 
 - [ ] **Ternary Bonsai 2.5 的视频输入未纳入支持范围** — `MODEL_LIST` /
@@ -2152,63 +2187,6 @@ if state.as_ref().is_none_or(|cached| {
 
 ---
 
-### TODO-050: `AukOptions` 的 recipe 字段没有默认值，容易漏填 — ❌ 未做（构建断裂那部分已修）
-
-**原现象**（已修）：
-
-```
-error[E0063]: missing fields `sway_sampling_coef` and `time_grid` in initializer of `AukOptions`
-error: could not compile `rust-model-inference` (test "auk_flash_smoke") due to 1 previous error
-```
-
-`cargo build --all-targets` 退出码 101 → **不带 `--lib` 的 `cargo test` 会先在编译期
-失败**，整套集成测试（`tests/*.rs`）跑不到。
-
-**已修（AukOptions 那条）**：`tests/auk_*` 的构造补回了 recipe（AuK-Base 用
-`sway_sampling_coef: Some(-1.0)`，AuK-Flash 用 `time_grid: Some(FLASH_TIME_GRID)`）。
-
-**复发**（2026-11-09，PR #217 修）：AukOptions 修好后，`--all-targets` 又被**新落地的目标**打断 ——
-5 个 example 与 1 个集成测试用了 feature-gated 的 API，却没声明 `required-features`：
-
-```
-error[E0433]: cannot find `parity_trace` in `rust_model_inference`          (test "nemotron3_nano_moe")
-error[E0601]: `main` function not found in crate `astronex_text_determinism`
-error[E0432]: unresolved import `rust_model_inference::ops::get_vulkan_context`  (example "vk_mem_info")
-```
-
-**已修（PR #217）**：`Cargo.toml` 给这 6 个目标补上 `required-features`
-（5 个 example 要 `vulkan` —— 其中 4 个文件顶部虽有 `#![cfg(feature = "vulkan")]`，
-但那样整个 crate 会被 cfg 空、`main` 消失，反而报 E0601；`nemotron3_nano_moe`
-要 `parity-trace`，它在不带 cfg 门的地方调 `parity_trace::token_ids`）。
-`.github/workflows/ci.yml` 的 Vulkan job 加了两条
-`cargo check --locked --all-targets`（默认特性 + 全特性各一条），这类断裂从此当场变红。
-
-**仍待办**：`AukOptions` 的 recipe 字段没有默认值，容易漏填 —— 考虑给
-`sway_sampling_coef` / `time_grid` 一个与 pipeline 默认一致的 `Default`，
-或改成构造期必填的 builder。
-
-**2026-12-09 清理**：标题里那半条（构建在 main 上就失败）**已经不成立** ——
-`cargo check --locked --all-targets` 与 `cargo check --locked --all-targets
---features vulkan,parity-trace`（CI 的 Vulkan job 用的那两条）现在都干净通过，
-构建断裂已由 `Cargo.toml` 的 `required-features` + CI 的两条 `cargo check` 兜住。
-⇒ 只剩上面那条「recipe 字段要不要默认值」还开着，把它说准一点：
-
-**这条的准确形状**（2026-12-09 核对代码）：`AukOptions` **已经** derive 了
-`Default`（`src/models/diffusion/auk/mod.rs:126`），所以「没有默认值」不准确；
-准确的问题是**derive 出来的默认值不是 pipeline 的默认值**：
-- `sway_sampling_coef` derive 出 `None` ⇒ 均匀网格，而上游 `infer_auk.py` 的入口
-  默认是 **`Some(-1.0)`**（`src/app/diffusion.rs:982` 与
-  `src/app/server/auk.rs:279` 都是 `auk_sway.or(Some(-1.0))`）⇒ 谁写
-  `..Default::default()` 谁就悄悄换成**另一条时间网格**；
-- `steps` / `sample_rate` / `duration_sec` derive 出 `0` ⇒ 不是任何一条合法 recipe。
-⇒ 待办是两个选项之一：① 手写一个 `Default`（`sway_sampling_coef: Some(-1.0)`，
-  其余字段取 pipeline 真实默认），或 ② 改成构造期必填的 builder，让漏填**编译不过**
-  而不是**跑出别的数值**。选项 ① 的风险是 `AukOptions::default()` 的语义从「零值」
-  变成「AuK-Base 的 recipe」，而 `tests/auk_dsp_unit.rs:120` 现在断言的正是零值
-  （`steps == 0`、`sample_rate == 0`）⇒ 选 ① 的话那条断言要一起改。
-
-**关联**：`tests/auk_flash_smoke.rs`、`src/models/auk*` 的 `AukOptions`、
-`Cargo.toml` 的 `[[example]]`/`[[test]]`、`.github/workflows/ci.yml`。
 ### TODO-051: Mellum 的 GPU 路径能跑但打不过 CPU——decode 是单行投影，设备带宽只有 NEON 的一半
 
 Mellum 12B-A2.5B（Q8_0，12.9 GB）在 aarch64 上接 Vulkan device 路径，

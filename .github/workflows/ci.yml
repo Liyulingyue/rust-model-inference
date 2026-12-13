@@ -81,6 +81,18 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: The whole unit suite, with one retry per test
         run: scripts/ci-suite.sh
+      # The doc examples are a **separate cargo target**: `cargo test --lib`
+      # never runs them, and this crate had none at all until the AuK
+      # recipe guard was added. The `compile_fail` example on `AukOptions`
+      # is what keeps `Default` off that struct -- with a `derive(Default)`
+      # a `..Default::default()` would silently switch a render to the
+      # *uniform* time grid instead of the upstream sway warp, and no
+      # runtime test would notice (the recipe only shows up in the
+      # numbers). A negative control was run: putting `Default` back makes
+      # this step fail with "Test compiled successfully, but it's marked
+      # `compile_fail`".
+      - name: The doc examples compile and run
+        run: cargo test --locked --doc
       # TODO-098: `tests/inference_parity.rs` hosts the diagnostic instrument
       # -- the per-layer trace comparison against a scalar llama.cpp oracle.
       # It rotted once because nothing compiled it: the CLI contract moved

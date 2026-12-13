@@ -827,6 +827,9 @@ FARGAN 循环。
 derive，只删 `new()`：零值仍然只有一个名字（`::default()`），而 `new(args)` 这个位置
 空着留给以后真需要参数的构造器。
 
+（这条判据后来被真的用上了：**字段是 `pub` 时，删掉 `Default` 不会把 `new()` 请回来**
+——见 §4.26 的 `AukOptions`。）
+
 ### 4.3 `AukOptions` 的 derive `Default` **不是** pipeline 的默认值
 
 `AukOptions` derive 了 `Default`，但 derive 出来的值不是任何一条合法 recipe：
@@ -1819,6 +1822,86 @@ host 链差 1 ULP，而它在 CI 上从未被真正执行」）。
 >   刻意做成可精确表示 ⇒ 设备与 CPU 逐位相同。⇒ **写「根因」之前，先把那条链的
 >   最后一环测出来**（本例是「最后几位差多少」），并且**要照实写「这一条没解释掉」**。
 >   一个诚实的「解释了一半」比一个完整的错故事有用得多。
+
+### 4.26 零值不成立的 `Default`：删掉它比改写它便宜
+
+§4.2 说「`Default` 的零值不成立」时才该用 `new()` 或**干脆不给 `Default`**。这条
+（TODO-050）就是那个「干脆不给」的实例，而且它比 §4.2 里的 `KvFormat` 更极端：
+`KvFormat::default() = F32` 至少还是**一条合法的**取值，只是与 CLI 想要的相反；而
+`AukOptions` 的 derive `Default` **不是任何一条合法 recipe**：
+
+- `sway_sampling_coef` derive 出 `None` ⇒ **均匀网格**；上游 `infer_auk.py` 的入口默认
+  是 **`Some(-1.0)`**（时间网格被扭一下）⇒ 谁写 `..Default::default()` 谁就悄悄换成
+  **另一条时间网格**；
+- `steps` / `sample_rate` / `duration_sec` derive 出 `0` ⇒ 不是任何一条合法 recipe。
+
+#### 为什么不是「手写一个与 pipeline 一致的 `Default`」
+
+因为**没有一条「与 pipeline 一致的默认值」存在**：pipeline 至少有两条 recipe
+（AuK-Base 与 AuK-Flash），而 `Default` 只能代表其中一条 ⇒ 手写 `Default` 等于把
+「`Default`」这个词绑死在一条 recipe 上，而**另一条 recipe 的调用者**照样会写
+`..Default::default()` ⇒ 它从「跑出别的数值」变成「跑出**另一条 recipe**的数值」，
+**还是静默的**。⇒ 既然两条都得显式写，那 `Default` 就没有存在价值。
+
+#### 判据：先看字段可见性（§4.2 的那条）
+
+删 `Default` 会不会把 `new()` 请回来？**只有字段私有时才会** —— 字段私有 ⇒ 模块外
+写不出结构体字面量 ⇒ 只能走构造器。`AukOptions` 的字段是 **`pub`** ⇒ 外部本来就能写
+字面量 ⇒ 删掉 derive **不会**多出 `new()`，而**漏填从此是编译错误**：Rust 的结构体
+字面量必须写满所有字段，除非写 `..Default::default()`（没了）或 `..某个实例`（显式的）。
+
+⇒ 于是「构造期必填」这件事，**没有引入任何新 API**：`Default` 一删，构造点就**必须**
+把配方写全。仓库里 8 个构造点**本来就写全了**（没有一个用 `..Default::default()`）⇒
+零改动。
+
+#### 守卫要放在**编译期**，而且要**真跑**
+
+「这个结构体不许有 `Default`」是**编译期**的事实 ⇒ 运行时测试测不到它。做法是结构体
+文档里放一条 **`compile_fail` doctest**：
+
+````rust
+/// ```compile_fail
+/// // There is no `Default`: a half-filled recipe must not compile.
+/// let options = rust_model_inference::models::diffusion::auk::AukOptions::default();
+/// ```
+````
+
+再配一条**正例** doctest（完整配方写一遍）—— 正例保证「失败的原因确实是 `Default`
+不存在」，而不是路径写错或类型改了。
+
+**但 doctest 是另一个 cargo target**：`cargo test --lib` **从不跑它**。本 crate 在加这条
+守卫之前**一条 doctest 都没有**（`cargo test --doc` ⇒ `0 passed`）⇒ 不给 CI 加一步
+`cargo test --locked --doc`（2.7 s），这条守卫就只是**文档**。加完之后：
+
+- 正常：`2 passed`；
+- **负对照**（把 `Default` 加回去）：那条 doctest 立刻以
+  “Test compiled successfully, but it's marked `compile_fail`” 失败 ⇒ 守卫是真的。
+
+#### 顺带清掉的三件事
+
+1. **`-1.0` 写在了两个地方**（CLI 的 `src/app/diffusion.rs` 与 HTTP 的
+   `src/app/server/auk.rs`）⇒ 收进 `AukOptions::UPSTREAM_SWAY_SAMPLING_COEF`。
+   **「与 pipeline 默认一致」这件事需要有一个地址**，否则它只是两处巧合。
+2. **一条钉住 bug 的测试**：`tests/auk_dsp_unit.rs` 的 `auK_options_default_is_instruct_none`
+   断言 `steps == 0` / `sample_rate == 0` ⇒ 那是 derive 的副产品，也就是**这个 bug
+   本身** ⇒ 不能留。
+3. **一处说谎的文件头**：那个文件的文件头声称测了「Instruct TTS plumbing：模板插入
+   `<instruct=…>\n`」，而它**从没测过模板** —— 模板建在
+   `AukTextEncoder::encode_with_audio` 里，要真 tokenizer 与权重 ⇒ 没有脱权重的测法。
+   ⇒ 文件头照实改了。替换上去的测试有内容：把两个公开的配方常量**互相对齐**钉住 ——
+   **AuK-Flash 的钉死网格就是上游 sway 在 4 步上的扭曲**（`dit.rs` 本来就钉了这个
+   关系，现在它也改用常量 ⇒ 两个事实由构造保证一致）。
+
+> **教训**：
+>
+> - **「零值不成立的 `Default`」有两个修法，「改写成 pipeline 默认」与「删掉」不是等价
+>   的**：只要 pipeline 有**多于一条** recipe，前者就必然把 `Default` 绑死在一条上，
+>   另一条 recipe 的调用者照样会被静默地换配方 ⇒ **该删的是 `Default` 本身**。
+> - **守卫要放在能真正失败的那一层**：「这个类型不许有 `Default`」是编译期事实 ⇒
+>   守卫必须是**编译期**的（`compile_fail` doctest），而且**必须真的被 CI 跑**
+>   （doctest 是另一个 target；`cargo test --lib` 不跑它）。
+> - **负对照是守卫的一部分**：「守卫会不会一直绿」要自己验一次 —— 把违规改回去，
+>   看它是否真的红。
 
 ---
 
