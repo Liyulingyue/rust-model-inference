@@ -93,7 +93,21 @@ for filter in "${filters[@]}"; do
   code=${PIPESTATUS[0]}
   echo "::endgroup::"
   if [[ $code -ne 0 ]]; then
-    echo "::error::$filter failed under the emulator"
+    # The annotation is the only part of a failed run that can be read
+    # without the log, so it has to carry the names of the tests that
+    # failed and the first panic: the log itself needs a token to fetch.
+    failed_tests=$(
+      awk '/^failures:$/ { inlist = 1; next }
+           inlist && /^    [^ ]/ { print $1; next }
+           inlist { inlist = 0 }' "$log" | sort -u | head -8 | paste -sd', '
+    )
+    panic=$(
+      grep -A 1 -m1 -E "panicked at" "$log" |
+        tr '\n' ' ' | tr -s ' ' |
+        sed -E "s/thread '[^']*' panicked at/panicked at/" |
+        cut -c1-240 | sed 's/^ *//; s/ *$//'
+    )
+    echo "::error::$filter failed under the emulator: ${failed_tests:-see the log}${panic:+ | $panic}"
     status=1
     continue
   fi
