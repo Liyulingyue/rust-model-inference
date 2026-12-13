@@ -109,6 +109,29 @@ The first real Q3_K_S run selected `[62,571]` while llama.cpp selected `[16660,3
 
 After rebuilding with the fix, both final Q3_K_S runs matched the prompt and greedy IDs `[16660,33]`. CPU RMSE is `0.319244` and `0.280818`. Host Vulkan RMSE is `0.406496` and `0.311945`. The full-vocabulary lossy gate still fails, so this is an ID and backend-dispatch success rather than a numerical-tolerance pass. Red and green receipts are under `target/minicpm5-oracle/q3-embedding-test/`.
 
+### Q3_K cross-model regression
+
+The shared row decoder feeds embeddings and projections with F32 activations. The prepared Q3_K × Q8_K kernel reads the packed planes directly. To isolate those paths, the review compared CLI builds `5653eda` and `0ce4d93` against the pinned llama.cpp revision. The source was Qwen3-0.6B Q8_0 (SHA-256 `9465e63a22add5354d9bb4b99e90117043c7124007664907259bd16d043bb031`). Each fixture re-encoded one real tensor. The other 309 tensor payloads retained their hashes.
+
+| Q3_K tensor and activation | Result |
+| --- | --- |
+| `token_embd.weight` | The old decoder differed in 2,965 of 5,120 prompt values (relative L2 `0.709252`). All 7,168 fixed embedding values matched the reference. Greedy IDs changed from `[9625,11,323]` to the reference `[12095,11,323]`. Last-prefill logit relative L2 fell from `0.395858` to `0.040925`. |
+| `blk.0.attn_q.weight`, prepared Q8_K | Both Rust builds produced identical 14,336 Q values and 1,063,552 logit values. Both builds and llama.cpp selected `[12095,13,576]`. |
+| Same Q tensor, weight-only F32 | Replaying identical normalized activations against GGML row decoding with F32 products and F64 accumulation reduced Q relative L2 from `0.402562` to zero over 14,336 values. |
+
+To reproduce, set `quant` to the pinned `llama-quantize`, `source_gguf` to the Qwen3 file and `cli` to each `parity-trace` executable and `build` to its commit ID. Run in a fresh directory and give each build and fixture its own `RMI_PARITY_TRACE` prefix. Compare `model.input_embed` to GGML-decoded rows for the traced IDs. For the weight-only projection use the traced `attn_norm-0` as input and decode each `blk.0.attn_q.weight` row with GGML. Local measurements are in `target/minicpm5-oracle/review-q3k/summary.json`.
+
+```sh
+"$quant" --allow-requantize --pure --max-buffer-size 8 --token-embedding-type q3_k "$source_gguf" embed.gguf Q8_0 2
+"$quant" --allow-requantize --pure --max-buffer-size 8 --tensor-type 'blk\.0\.attn_q\.weight=q3_k' "$source_gguf" attn.gguf Q8_0 2
+"$quant" --max-buffer-size 8 --override-kv qwen3vl.weight_only_projections=bool:true attn.gguf weight-only.gguf COPY 2
+for fixture in embed attn weight-only; do
+  RMI_PARITY_TRACE="$build-$fixture.jsonl" RMI_PARITY_FILTER=prompt_ids,generated_ids,model.input_embed,result_output,attn_norm-0,Qcur_raw-0 \
+    "$cli" --model "$fixture.gguf" --compute cpu --kv-cache f32 --prefill-batch-size 1 --max-context 128 \
+    --max-tokens 3 --temp 0 --threads 2 --bench --repetition-penalty 1 --prompt 'The capital of France is'
+done
+```
+
 ### Packed and BF16 weights
 
 In the first Q8_0 raw prefill block, layer 0 attention differed by at most `2.38e-7` and the sigmoid-gated result by `1.49e-8`. With the shared ggml softmax, both prefill blocks then matched bit for bit at the attention output projection and layer 0 residual. Relative L2 error in the first block was `1.11e-6` after layer 1, `1.58e-5` after layer 2 and `0.02821` after layer 26. The final prefill row reached `0.09301` after layer 27. The earlier Q8_0 chat run diverged at the initial greedy token and exercised teacher-forced replay. The final run matched all four greedy IDs without replay. Layer 0 diagnostics locate where the changed softmax removes the first quantized projection difference. Later layers still diverge.
@@ -135,7 +158,7 @@ The cooperative Q4_K and Q5_K pipelines now take 26 push-constant words (104 byt
 
 `LinearExecutor::new_with_prepared_lowbit_device` opts MiniCPM5 into the prepared Q8_K activation contract for Q2_K, Q3_K and supported IQ projection weights. The standard constructor preserves the existing eligibility rules. The synthetic prepared projection test compares CPU and Vulkan at one and five rows, including mixed formats. The real Q2_K host run above matched the fixture's IDs on MoltenVK and exceeded the full-vocabulary tolerance. The remaining checks include Q2_K shape and device selection under Auto, per-format numerical coverage and CPU/device performance on other GPUs.
 
-The GitHub `0ce4d93` Vulkan job reached `scripts/vulkan-shaders.sh check` on Ubuntu 26.04, where glslang 16.2.0 emitted a different `sigmoid_moe_route` module body. The review rebuild uses glslang 16.2.0 for that module. The complete script now passes locally with glslang 16.2.0 and SPIRV-Tools 2026.1, covering 131 rebuilt modules and 287 manifest entries. The earlier glslang 16.7.0 check reported a compiler-dependent `nemotron_moe_route` difference. Evidence is `target/minicpm5-oracle/review-7639023164/shaders-ci-matched.log`.
+The GitHub `0ce4d93` Vulkan job reached `scripts/vulkan-shaders.sh check` on Ubuntu 26.04, where glslang 16.2.0 emitted a different `sigmoid_moe_route` module body. The review rebuild uses glslang 16.2.0 for that module. The complete script now passes locally with glslang 16.2.0 and SPIRV-Tools 2026.1, covering 132 rebuilt modules and 289 manifest entries after merging `8565a61`. The earlier glslang 16.7.0 check reported a compiler-dependent `nemotron_moe_route` difference. Evidence is `target/minicpm5-oracle/review-7639023164/merged-shaders.log`.
 
 ## Resident Vulkan
 
@@ -207,11 +230,19 @@ The 17-format Vulkan coverage below is an operator and dispatch matrix. It does 
 
 The self-review fixed the template's trailing newline, digit isolation before whitespace splitting, and the nucleus sampler's probability normalization and temperature order. It added explicit errors for unsupported attention layouts, `I2_S` projection weights, and unsupported CLI modes and HTTP input. Later review fixed XML control-token passthrough, Q3_K packed bit-plane decoding, batch F16 activation precision and resident-graph device scopes. The performance review added shared Q8_K activation quantization, Q4_K/Q5_K/Q6_K all-slot selected-expert dispatch, Q4_K/Q5_K cooperative kernels, Q6_K workgroup-grid correction, Q8_0/block-format per-projection activation, cross-session expert weight reuse and Auto fallback to CPU experts. Tests exercise causal chunking and decode with each KV storage type, F16 projection input precision, expert selection at tied cutoffs, tokenizer and sampling regressions, XML fragments split across SSE chunks and tool-result continuation.
 
-The final default `cargo test --locked --profile release-fast --lib` run passed 2,235 tests with 156 ignored and zero failures. The Vulkan-feature suite passed 2,407 tests with 377 ignored and six failures. All six failures reproduce at clean baseline `127a815`: two Z-Image NEON bit-pattern checks, one Gemma4 chunk-state test and three Nemotron-H Vulkan scalar checks. The Python harness passed 24 tests with the official Q8_0 vocabulary-only probe enabled. The Rust XML prompt/parser regressions and the all-dense strict-Vulkan startup regression are included in the library suite, and the real Q4_K_M HTTP tool fixture passed 4 of 4 cases. The final two existing binaries built with `parity-trace,vulkan`. `cargo metadata` still reports the same nine binary targets.
+The final default `cargo test --locked --profile release-fast --lib` run passed 2,251 tests with 156 ignored and zero failures. The Vulkan-feature suite passed 2,423 tests with 380 ignored and six failures. All six failures reproduce at clean baseline `127a815`: two Z-Image NEON bit-pattern checks, one Gemma4 chunk-state test and three Nemotron-H Vulkan scalar checks. The Python harness passed 24 tests with the official Q8_0 vocabulary-only probe enabled. The Rust XML prompt/parser regressions and the all-dense strict-Vulkan startup regression are included in the library suite, and the real Q4_K_M HTTP tool fixture passed 4 of 4 cases. The final two existing binaries built with `parity-trace,vulkan`. `cargo metadata` still reports the same nine binary targets.
 
-The tokenizer opt-in is selected only for `minicpm5_moe`. The F16 kernel mode for unrounded activations across a batch is explicit. The text-only request policy is selected by the new architecture. The before/after CLI regression used the [MiniCPM5-1B F16 GGUF](https://www.modelscope.cn/models/OpenBMB/MiniCPM5-1B-GGUF) (`20b64e81d1ea0e6a225c729057a84f6086162471`, SHA-256 `68c40b08b1242754a107b9510af89aa75b10c75843ca7844643c70956b7f1e3d`). On CPU with F32 KV, the base and adapted builds produced identical prompt and generated IDs with zero logit error across 48 rows for `hi  123456\n  café\t你好` in benchmark and chat modes. After the final upstream sync, a fresh raw and chat rerun compared 44 logit rows and again found zero differences.
+The tokenizer opt-in is selected only for `minicpm5_moe`. The F16 kernel mode for unrounded activations across a batch is explicit. The text-only request policy is selected by the new architecture. The before/after CLI regression used the [MiniCPM5-1B F16 GGUF](https://www.modelscope.cn/models/OpenBMB/MiniCPM5-1B-GGUF) (`20b64e81d1ea0e6a225c729057a84f6086162471`, SHA-256 `68c40b08b1242754a107b9510af89aa75b10c75843ca7844643c70956b7f1e3d`). On CPU with F32 KV, the base and adapted builds produced identical prompt and generated IDs with zero logit error across 48 rows for `hi  123456\n  café\t你好` in benchmark and chat modes. In the pre-review regression, a fresh raw and chat rerun compared 44 logit rows and again found zero differences.
 
-The shared-kernel Qwen3-0.6B Q8_0 regression matched prompt and generated token IDs on CPU and on host Vulkan with F16 KV. After the final upstream sync it again produced 24 byte-identical full-logit rows on CPU and four on Vulkan. The captured prompt and output text also match. CLI stdout is not byte-identical only because its model-load and elapsed-time lines differ. Evidence is `target/minicpm5-oracle/postmerge-qwen3-regression/summary.json`.
+The shared-kernel Qwen3-0.6B Q8_0 regression matched prompt and generated token IDs on CPU and on host Vulkan with F16 KV. In the pre-review regression it again produced 24 byte-identical full-logit rows on CPU and four on Vulkan. The captured prompt and output text also match. CLI stdout is not byte-identical only because its model-load and elapsed-time lines differ. Evidence is `target/minicpm5-oracle/postmerge-qwen3-regression/summary.json`.
+
+### PR review and upstream merge
+
+After merging `8565a61`, `operator_indices_match_shader_modules` verified the Q4_0 tiled accumulate kernel at index 98 and sigmoid MoE routing at 99. All 11 focused MoltenVK tests passed, including Q4_0 tiled prefill, Q4_K and Q5_K decode, prepared low-bit dispatch, selected experts and resident attention. With the Vulkan loader and ICD set explicitly, the full suite produced the same six failures as `0ce4d93`. Local logs are under `target/minicpm5-oracle/review-7639023164/` in `vk-focused.log`, `vk-molten.log` and `baseline-vulkan.log`.
+
+The official Q4_K_M HTTP run covered automatic and four-thread execution. Responses returned the GGUF F32 value `0.949999988079071` for omitted and null `top_p`, and `1.0` for explicit `1` over SSE. Chat, Messages and Responses rejected zero, `1.00000001` and a numeric string respectively before generation. Legacy MiniCPM5-1B kept its warning and ignore behavior. Across this sampling regression, 14 full-vocabulary rows matched the prior build exactly. The JSON and SSE tool tests passed both the initial call and the follow-up containing the tool result. See `sampling.log` and `xml-tools/summary.json` in the same directory.
+
+The merged CPU/F32 KV chat run matched llama.cpp prompt IDs and greedy IDs `[531,33,6093,33]` across CLI, HTTP JSON and SSE. The maximum RMSE was `0.310684` across all three entry points. Both JEV transports agreed on the single and grouped choices. The full-vocabulary comparison still exceeded the preset tolerances. See `merged-chat/summary.json` in the review directory.
 
 ## Coverage and limitations
 

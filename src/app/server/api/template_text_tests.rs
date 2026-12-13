@@ -100,11 +100,17 @@ fn fixture(reply: &'static str, sampling: Arc<Mutex<Vec<Option<f64>>>>) -> AppSt
 async fn post(url: &str, path: &str, body: &Value) -> reqwest::Response {
     Client::new()
         .post(format!("{url}{path}"))
-        .json(body)
+        .header("content-type", "application/json")
+        .body(body.to_string())
         .timeout(Duration::from_secs(5))
         .send()
         .await
         .unwrap()
+}
+
+async fn post_json(url: &str, path: &str, body: &Value) -> Value {
+    let response = post(url, path, body).await.error_for_status().unwrap();
+    serde_json::from_slice(&response.bytes().await.unwrap()).unwrap()
 }
 
 #[tokio::test]
@@ -113,20 +119,8 @@ async fn minicpm5_routes_count_text_and_use_runtime_for_jev() {
     let slot = Arc::clone(&state.generation_slot);
     let (url, server) = serve(state).await;
     let body = json!({"messages":[{"role":"user","content":"hello"}]});
-    let count = post(&url, "/v1/messages/count_tokens", &body)
-        .await
-        .error_for_status()
-        .unwrap()
-        .json::<Value>()
-        .await
-        .unwrap();
-    let chat = post(&url, "/v1/chat/completions", &body)
-        .await
-        .error_for_status()
-        .unwrap()
-        .json::<Value>()
-        .await
-        .unwrap();
+    let count = post_json(&url, "/v1/messages/count_tokens", &body).await;
+    let chat = post_json(&url, "/v1/chat/completions", &body).await;
     assert_eq!(chat["choices"][0]["message"]["content"], "plain answer");
     assert_eq!(count["input_tokens"], chat["usage"]["prompt_tokens"]);
 
@@ -161,13 +155,7 @@ async fn minicpm5_routes_count_text_and_use_runtime_for_jev() {
             "D",
         ),
     ] {
-        let value = post(&url, path, &body)
-            .await
-            .error_for_status()
-            .unwrap()
-            .json::<Value>()
-            .await
-            .unwrap();
+        let value = post_json(&url, path, &body).await;
         assert_eq!(value.pointer(result).unwrap()["choice"], choice);
         {
             let _permit = slot.clone().try_acquire_owned().unwrap();
@@ -202,13 +190,7 @@ async fn minicpm5_fragmented_xml_has_the_same_arguments_in_json_and_sse() {
     let sampling = Arc::default();
     let (url, server) = serve(fixture(raw, Arc::clone(&sampling))).await;
     let mut body = chat_request();
-    let value = post(&url, "/v1/chat/completions", &body)
-        .await
-        .error_for_status()
-        .unwrap()
-        .json::<Value>()
-        .await
-        .unwrap();
+    let value = post_json(&url, "/v1/chat/completions", &body).await;
     let choice = &value["choices"][0];
     let args = &choice["message"]["tool_calls"][0]["function"];
     let expected = json!({"name":"猫 </param> </think><think>","count":2});
@@ -231,7 +213,12 @@ async fn minicpm5_fragmented_xml_has_the_same_arguments_in_json_and_sse() {
         .unwrap();
     let mut fragments = String::new();
     let mut names = Vec::new();
-    let events = sse.lines().filter_map(|line| line.strip_prefix("data: "));
+    let mut events = sse.lines().filter_map(|line| line.strip_prefix("data: "));
+    let first: Value = serde_json::from_str(events.next().unwrap()).unwrap();
+    assert_eq!(
+        first["choices"][0]["delta"],
+        json!({"role":"assistant","content":""})
+    );
     let mut finished = false;
     for event in events {
         if event == "[DONE]" {
@@ -278,13 +265,7 @@ async fn minicpm5_incomplete_xml_is_private_with_tools_and_literal_without_them(
     let response = post(&url, "/v1/chat/completions", &body).await;
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     body.as_object_mut().unwrap().remove("tools");
-    let value = post(&url, "/v1/chat/completions", &body)
-        .await
-        .error_for_status()
-        .unwrap()
-        .json::<Value>()
-        .await
-        .unwrap();
+    let value = post_json(&url, "/v1/chat/completions", &body).await;
     assert_eq!(value["choices"][0]["message"]["content"], raw);
     assert!(value["choices"][0]["message"]["tool_calls"].is_null());
     server.abort();
