@@ -14,6 +14,12 @@ The reference checkout must be clean at
 it must be clean at `dec4ec502f7113a1ab07b78ae40a7ac1b88b2eeb`. The runner does
 not edit either checkout.
 
+The Python tests under this directory run in CI (`scripts/ci-python-suite.sh`).
+They need `clang` and the official checkout, and they **skip** -- rather than
+fail -- when either is missing: the compiler is named in the oracle's flags, so
+a different one would be a different oracle, and `references/` is not tracked
+by this repository.
+
 ## Commands
 
 ```sh

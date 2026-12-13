@@ -434,7 +434,12 @@ CPU 逐位一致。详见 `src/ops/quant/kquant_i32_first.rs` 与 git history �
 | 工具 | 路径 | 用途 |
 |---|---|---|
 | `cargo bench` / `cargo run --release --bin micro_bench` | `src/bin/micro_bench.rs` | 单算子 / 模型微基准 |
-| `scripts/ci-lib-suite.sh` | `scripts/ci-lib-suite.sh` | 全量 lib 套件 + 逐测试重试（CI 的 `suite` job 与 Lavapipe 步骤） |
+| `scripts/ci-suite.sh` | `scripts/ci-suite.sh` | 全量**单元**套件（lib + bin 目标）+ 逐测试重试（CI 的 `suite` job 与 Lavapipe 步骤） |
+| `scripts/ci-integration-suite.sh` | `scripts/ci-integration-suite.sh` | 191 个**无权重可跑**的集成测试（CI 的 `integration` job） |
+| `scripts/ci-python-suite.sh` | `scripts/ci-python-suite.sh` | **没被任何 job 跑过**的 `tools/` Python 测试：52 个 converter 文件 + 2 个相对导入的 oracle 目录（pytest）+ 26 个 oracle 目录（unittest discover）（CI 的 `python` job） |
+| `scripts/ci-examples-suite.sh` | `scripts/ci-examples-suite.sh` | 4 个 example 里的 **15 条测试**（`cargo test` 不跑 example 的测试）+ 清单对树的自查（CI 的 `vulkan` job） |
+| `scripts/ci-aarch64-suite.sh` | `scripts/ci-aarch64-suite.sh` | **只在 aarch64 上存在的测试**在 QEMU 下跑（11 个模块 / 44 条，其中 25 条原先一次没跑过）+ 清单对树的自查（CI 的 `aarch64` job） |
+| `scripts/aarch64_only_tests.py` | `scripts/aarch64_only_tests.py` | 列出「只在 aarch64 上存在」的测试模块（上表的自查用） |
 | `parity_trace` feature | `src/parity_trace.rs` | SIMD/GPU vs scalar 运行时对照 |
 | `tests/quantized_inference.rs` | `tests/quantized_inference.rs` | 量化 dtype E2E 推理门禁 |
 | `tests/{qwen35,gemma4,nemotron_h,z_image,qwen_drive_vlm,...}_reference.rs` | `tests/` | 跨模型 Oracle 对齐 |
@@ -446,8 +451,16 @@ CPU 逐位一致。详见 `src/ops/quant/kquant_i32_first.rs` 与 git history �
 
 ### 9.1 全量回归的判定规则
 
-`scripts/ci-lib-suite.sh` 跑全量 lib 套件（CI 的 `suite` job 与 `vulkan` job 的
-Lavapipe 步骤都用它）：先跑一次，失败时把 libtest 的 `failures:` 名单逐个隔离
+`scripts/ci-suite.sh` 跑全量单元套件（CI 的 `suite` job 与 `vulkan` job 的
+Lavapipe 步骤都用它）：套件是 **lib + bin** 两个目标——`src/main.rs` 自带的
+CLI 分发单测（架构白名单、模式路由）只在 `--bins` 下才跑得到，
+`cargo test --lib` 的门禁覆盖不到它。
+
+**触发**：CI 不是无条件触发的。`on:` 上挂了 `paths-ignore: ['**.md',
+'.agents/**', 'LICENSE']`（**没有任何 job 读**的文件），`concurrency` 按 PR 号
+分组且 PR 的运行 `cancel-in-progress`（再推一次就把上一次作废）。一次全量跑
+≈ **40 runner-minutes**（7 个 job），这三笔浪费的量与修法见
+[`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) 的 §4.20。先跑一次，失败时把 libtest 的 `failures:` 名单逐个隔离
 复跑——隔离跑过 = flaky（警告，不挡合并），连续两次都失败 = 报错并让 job 失败；
 套件崩在 summary 之后（名单为空）直接判失败，不当 flaky。
 

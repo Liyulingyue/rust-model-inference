@@ -10,6 +10,7 @@
 //! token batch) plus `n_ctx` (used for padded attention buffers).
 
 use super::config::Qwen35Config;
+use super::qwen4_qsa::QsaCache;
 use crate::core::scratchpad::KvCache;
 use crate::ops::kernel::PreparedRows;
 use crate::ops::quant;
@@ -27,6 +28,51 @@ pub struct RecurrentReplay {
     pub beta: Vec<f32>,
     /// The `alpha` rows after the softplus, `rows * num_v_heads` values.
     pub alpha: Vec<f32>,
+}
+
+/// Scratch owned only by the Qwen4 hyper-connection / PLE / QSA graph.
+pub struct Qwen4Scratch {
+    /// Hyper-connection residual streams, `[tokens, hc, n_embd]`.
+    pub hc_res: Vec<f32>,
+    /// Grouped RMS-normalised streams, `[tokens, hc, n_embd]`.
+    pub hc_norm: Vec<f32>,
+    /// Per-stream gate output of the low-rank mixer, `[tokens, hc, n_embd]`.
+    pub hc_gate: Vec<f32>,
+    /// Per-stream injection weights, `[tokens, hc]`.
+    pub hc_inject: Vec<f32>,
+    /// The mixed single-stream row, `[tokens, n_embd]`.
+    pub hc_mixed: Vec<f32>,
+    /// The low-rank + inject output of one mixer, `[tokens, hc_low_rank + hc]`.
+    pub hc_down: Vec<f32>,
+    /// Gathered PLE n-gram embeddings, `[tokens, ple_total_width]`.
+    pub ple_emb: Vec<f32>,
+    /// PLE key projection, `[tokens, hc, n_embd]`.
+    pub ple_key: Vec<f32>,
+    /// PLE value projection, `[tokens, n_embd]`.
+    pub ple_value: Vec<f32>,
+    /// Normalized PLE query (the hyper-connection stream), `[tokens, hc, n_embd]`.
+    pub ple_query: Vec<f32>,
+    /// PLE value broadcast across streams before the conv, `[tokens, hc, n_embd]`.
+    pub ple_gated: Vec<f32>,
+    /// PLE depthwise conv output, `[tokens, hc, n_embd]`.
+    pub ple_conv: Vec<f32>,
+    /// Causal conv history, `[(ple_conv_kernel - 1) * ple_ngram_size, hc * n_embd]`.
+    pub ple_conv_state: Vec<f32>,
+    /// Token IDs committed to this session (plus the chunk being evaluated).
+    pub ple_tokens: Vec<u32>,
+    /// QSA state indexed by trunk layer; backing buffers are allocated on use.
+    pub(crate) qsa: Vec<QsaCache>,
+    #[cfg(feature = "vulkan")]
+    pub(crate) vulkan_output: Option<crate::vulkan::qwen4::VulkanOutput>,
+    /// The in-layer hyper-connection adapter, when the opt-in asks for it.
+    #[cfg(feature = "vulkan")]
+    pub(crate) vulkan_layers: Option<crate::vulkan::qwen4::VulkanLayers>,
+    /// The routed expert adapter, when the opt-in asks for it.
+    #[cfg(feature = "vulkan")]
+    pub(crate) vulkan_moe: Option<crate::vulkan::qwen4::VulkanMoe>,
+    /// The attention projection adapter, when the opt-in asks for it.
+    #[cfg(feature = "vulkan")]
+    pub(crate) vulkan_attn: Option<crate::vulkan::qwen4::VulkanAttention>,
 }
 
 pub struct Qwen35Scratchpad {
@@ -106,6 +152,8 @@ pub struct Qwen35Scratchpad {
     pub q8_buf: Vec<u8>,
     pub scale_buf: Vec<f32>,
     pub(crate) prepared: PreparedRows,
+    /// Qwen4-only buffers; `None` for every other architecture.
+    pub qwen4: Option<Qwen4Scratch>,
 }
 
 impl Qwen35Scratchpad {
@@ -125,7 +173,47 @@ impl Qwen35Scratchpad {
         let head_v_dim = d_inner / num_v_heads;
         let q_dim = n_embd_head * n_head * 2;
         let dense_attn_out_dim = n_embd_head * n_head;
-        let max_matmul_input = n_embd.max(n_ff).max(value_dim).max(dense_attn_out_dim);
+        let max_matmul_input = n_embd.max(n_ff).max(value_dim).max(dense_attn_out_dim).max(
+            config
+                .qwen4
+                .as_ref()
+                .map(|params| params.hc.max(if config.n_nextn > 0 { 2 } else { 1 }) * n_embd)
+                .unwrap_or(0),
+        );
+        let qwen4 = config.qwen4.as_ref().map(|params| {
+            let hc_dim = params.hc * n_embd;
+            let ple_width = params.ple_total_width();
+            let conv_hist = params
+                .ple_conv_kernel
+                .saturating_sub(1)
+                .saturating_mul(params.ple_ngram_size)
+                * hc_dim;
+            Qwen4Scratch {
+                hc_res: vec![0.0; max_tokens * hc_dim],
+                hc_norm: vec![0.0; max_tokens * hc_dim],
+                hc_gate: vec![0.0; max_tokens * hc_dim],
+                hc_inject: vec![0.0; max_tokens * params.hc],
+                hc_mixed: vec![0.0; max_tokens * n_embd],
+                hc_down: vec![0.0; max_tokens * (params.hc_low_rank + params.hc)],
+                ple_emb: vec![0.0; max_tokens * ple_width],
+                ple_key: vec![0.0; max_tokens * hc_dim],
+                ple_value: vec![0.0; max_tokens * n_embd],
+                ple_query: vec![0.0; max_tokens * hc_dim],
+                ple_gated: vec![0.0; max_tokens * hc_dim],
+                ple_conv: vec![0.0; max_tokens * hc_dim],
+                ple_conv_state: vec![0.0; conv_hist],
+                ple_tokens: Vec::new(),
+                qsa: (0..n_layer).map(|_| QsaCache::default()).collect(),
+                #[cfg(feature = "vulkan")]
+                vulkan_output: None,
+                #[cfg(feature = "vulkan")]
+                vulkan_layers: None,
+                #[cfg(feature = "vulkan")]
+                vulkan_moe: None,
+                #[cfg(feature = "vulkan")]
+                vulkan_attn: None,
+            }
+        });
 
         Self {
             x: vec![0.0; max_tokens * n_embd],
@@ -176,6 +264,7 @@ impl Qwen35Scratchpad {
             q8_buf: vec![0u8; max_matmul_input],
             scale_buf: vec![0.0; (max_matmul_input + 31) / 32],
             prepared: PreparedRows::new(max_tokens, max_matmul_input),
+            qwen4,
         }
     }
 

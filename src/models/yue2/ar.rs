@@ -262,7 +262,8 @@ impl YuE2Weight {
             return Ok(());
         }
         #[cfg(feature = "vulkan")]
-        if self.fast.ggml_type != GGMLType::F16 && self.fast.try_vulkan_rows(input, output, n_rows)
+        if self.fast.ggml_type != GGMLType::F16
+            && self.fast.try_vulkan_rows(input, output, n_rows, Some(pool))
         {
             if let Some(bias) = bias {
                 for row in output.chunks_exact_mut(self.n_out) {
@@ -400,6 +401,7 @@ impl YuE2Weight {
             self.n_in,
             self.n_out,
             n_rows,
+            Some(pool),
         ) {
             for row in output.chunks_exact_mut(self.n_out) {
                 for (column, value) in row.iter_mut().enumerate() {
@@ -3138,10 +3140,16 @@ mod performance_tests {
                 ),
             ] {
                 let spec = format.with_mode(mode);
-                if !weight
-                    .gpu_bf16
-                    .try_matmul(bytes, spec, &input, &mut output, n_in, n_out, rows)
-                {
+                if !weight.gpu_bf16.try_matmul(
+                    bytes,
+                    spec,
+                    &input,
+                    &mut output,
+                    n_in,
+                    n_out,
+                    rows,
+                    None,
+                ) {
                     eprintln!("n_in={n_in} n_out={n_out} rows={rows} {label}: declined");
                     continue;
                 }
@@ -3157,9 +3165,16 @@ mod performance_tests {
                 let calls = 20u32;
                 let started = Instant::now();
                 for _ in 0..calls {
-                    weight
-                        .gpu_bf16
-                        .try_matmul(bytes, spec, &input, &mut output, n_in, n_out, rows);
+                    weight.gpu_bf16.try_matmul(
+                        bytes,
+                        spec,
+                        &input,
+                        &mut output,
+                        n_in,
+                        n_out,
+                        rows,
+                        None,
+                    );
                 }
                 let each = started.elapsed() / calls;
                 let macs = (n_in * n_out * rows) as f64;
@@ -3229,6 +3244,7 @@ mod performance_tests {
                         &input,
                         rows,
                         &mut slots,
+                        None,
                     )
                     .expect("group matmul");
             }
@@ -3321,6 +3337,7 @@ mod performance_tests {
                     n_in,
                     n_out,
                     rows,
+                    None,
                 );
                 if !accepted {
                     eprintln!("n_in={n_in} n_out={n_out} rows={rows} {label}: declined");
@@ -3390,7 +3407,7 @@ mod performance_tests {
         assert!(
             weight
                 .gpu_bf16
-                .try_matmul(bytes, spec, &input, &mut output, n_in, n_out, 1),
+                .try_matmul(bytes, spec, &input, &mut output, n_in, n_out, 1, None),
             "device declined"
         );
         let calls = 60u32;
@@ -3406,7 +3423,8 @@ mod performance_tests {
                 &mut output,
                 n_in,
                 n_out,
-                rows as usize
+                rows as usize,
+                None
             ));
             let started = Instant::now();
             for _ in 0..calls {
@@ -3418,6 +3436,7 @@ mod performance_tests {
                     n_in,
                     n_out,
                     rows as usize,
+                    None,
                 );
             }
             eprintln!("rows={rows}: device {:?}", started.elapsed() / calls);
@@ -3427,7 +3446,7 @@ mod performance_tests {
         for _ in 0..calls {
             weight
                 .gpu_bf16
-                .try_matmul(bytes, spec, &input, &mut output, n_in, n_out, 1);
+                .try_matmul(bytes, spec, &input, &mut output, n_in, n_out, 1, None);
         }
         let device = started.elapsed() / calls;
         let bias = [0.001953125f32, -0.001953125f32];
@@ -3483,7 +3502,8 @@ mod performance_tests {
                 &mut actual,
                 2,
                 2,
-                65
+                65,
+                None
             ),
             "GPU BF16 projection declined"
         );
@@ -3535,7 +3555,8 @@ mod performance_tests {
                 &mut actual,
                 width,
                 n_out,
-                token_rows
+                token_rows,
+                None
             ));
             let before = context.submission_count();
             weight.matmul_bf16(&input, Some(&bias), &mut actual, &ComputePool::new(2));

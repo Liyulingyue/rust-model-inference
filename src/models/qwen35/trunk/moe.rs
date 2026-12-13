@@ -51,27 +51,31 @@ pub(crate) fn forward_qwen35moe_token(
     let n_embd = input.len();
     let mut logits = vec![0.0f32; moe.n_expert];
     let mut shared_gate = [0.0f32];
-    let shared_gate_weight =
-        crate::ops::kernel::Weight::from_quantized(crate::ops::kernel::QuantizedTensor::F32 {
-            data: moe.gate_inp_shexp.clone().unwrap_or_default(),
-            n_in: n_embd,
-            n_out: 1,
-        });
     prepared.prepare(
         input,
         1,
         n_embd,
-        moe.gate_inp.needs_q8_0_activation() || shared_gate_weight.needs_q8_0_activation(),
-        moe.gate_inp.uses_q8_k() || shared_gate_weight.uses_q8_k(),
+        moe.gate_inp.needs_q8_0_activation(),
+        moe.gate_inp.uses_q8_k(),
     )?;
-    prepared.matmul_group(
-        input,
-        [
-            (&moe.gate_inp, &mut logits[..]),
-            (&shared_gate_weight, &mut shared_gate[..]),
-        ],
-        pool,
-    )?;
+    if let Some(gate) = &moe.gate_inp_shexp {
+        let shared_gate_weight =
+            crate::ops::kernel::Weight::from_quantized(crate::ops::kernel::QuantizedTensor::F32 {
+                data: gate.clone(),
+                n_in: n_embd,
+                n_out: 1,
+            });
+        prepared.matmul_group(
+            input,
+            [
+                (&moe.gate_inp, &mut logits[..]),
+                (&shared_gate_weight, &mut shared_gate[..]),
+            ],
+            pool,
+        )?;
+    } else {
+        prepared.matmul(&moe.gate_inp, input, &mut logits, pool)?;
+    }
     let (chosen, scaled) = route_experts(&logits, cfg.n_expert_used, weights_scale, layer, step)?;
 
     // Rust-only, no oracle counterpart: the block input both expert paths read.
@@ -121,7 +125,70 @@ pub(crate) fn forward_qwen35moe_token(
     // Shared expert. With LLM_FFN_PAR the gate projection reads `input`
     // directly, so this is `silu(gate @ input) * (up @ input)`.
     out.copy_from_slice(&routed);
-    let mut shared_acc = vec![0.0f32; n_embd];
+    add_shared_expert(
+        moe,
+        cfg,
+        input,
+        out,
+        prepared,
+        pool,
+        shared_gate[0],
+        layer,
+        step,
+    )?;
+    Ok(())
+}
+
+/// The shared expert's gate: `gate_inp_shexp . input`.
+///
+/// The host path computes it next to the router logits, in one pass over
+/// the prepared rows. The device path has the router on the device, so it
+/// asks for the gate on its own. The weight is F32, so the dot is over the
+/// f32 activation either way and the two agree.
+pub(crate) fn shared_expert_gate(
+    moe: &Qwen35MoeWeights<'_>,
+    input: &[f32],
+    prepared: &mut PreparedRows,
+    pool: &ComputePool,
+) -> Result<f32, String> {
+    let Some(gate) = &moe.gate_inp_shexp else {
+        return Ok(0.0);
+    };
+    let n_embd = input.len();
+    // The gate weight is F32, so the activation stays f32: preparing the
+    // rows for a quantized weight would only cost a quantization pass.
+    prepared.prepare(input, 1, n_embd, false, false)?;
+    let weight =
+        crate::ops::kernel::Weight::from_quantized(crate::ops::kernel::QuantizedTensor::F32 {
+            data: gate.clone(),
+            n_in: n_embd,
+            n_out: 1,
+        });
+    let mut value = [0.0f32; 1];
+    prepared.matmul(&weight, input, &mut value, pool)?;
+    Ok(value[0])
+}
+
+/// The shared expert, added to the routed output.
+///
+/// The gate and the up read the block input, the down reads their product,
+/// and the shared gate scales the result. Both the host path and the device
+/// path call this, so the shared term is the same number in both: a tower
+/// whose shared expert is missing on one side only is not a rounding
+/// difference but a different model.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn add_shared_expert(
+    moe: &Qwen35MoeWeights<'_>,
+    cfg: &Qwen35Moe,
+    input: &[f32],
+    out: &mut [f32],
+    prepared: &mut PreparedRows,
+    pool: &ComputePool,
+    shared_gate: f32,
+    layer: usize,
+    step: usize,
+) -> Result<(), String> {
+    let n_embd = input.len();
     let (Some(up_shexp), Some(gate_shexp), Some(down_shexp)) = (
         moe.up_shexp.as_ref(),
         moe.gate_shexp.as_ref(),
@@ -131,7 +198,6 @@ pub(crate) fn forward_qwen35moe_token(
         // already checkpointed above, so the routed path stays fully observable;
         // only the shexp checkpoints are unavailable, and saying so in the trace
         // beats letting them silently go missing.
-        out.copy_from_slice(&routed);
         trace::layer_1d("ffn_shexp_gated", layer, step, &[]);
         return Ok(());
     };
@@ -139,6 +205,7 @@ pub(crate) fn forward_qwen35moe_token(
     // width: `ffn_{up,gate}_shexp` are [n_embd, n_ff_shexp] and only
     // `ffn_down_shexp` is [n_ff_shexp, n_embd].
     let n_ff_shexp = cfg.n_ff_shexp;
+    let mut shared_acc = vec![0.0f32; n_embd];
     let mut gate = vec![0.0f32; n_ff_shexp];
     let mut up = vec![0.0f32; n_ff_shexp];
     prepared.prepare(
@@ -171,8 +238,8 @@ pub(crate) fn forward_qwen35moe_token(
     // The oracle's gate is `build_lora_mm(ffn_gate_inp_shexp, cur)` then a
     // sigmoid, emitted as two nodes. `sigmoid(x)` here is the algebraically
     // equal `1/(1+exp(-x))`; keep it as ggml writes it so the bits match.
-    trace::layer_1d("shared_expert_gate", layer, step, &shared_gate);
-    let scale = 1.0 / (1.0 + (-shared_gate[0]).exp());
+    trace::layer_1d("shared_expert_gate", layer, step, &[shared_gate]);
+    let scale = 1.0 / (1.0 + (-shared_gate).exp());
     trace::layer_1d("shared_expert_gate_sigmoid", layer, step, &[scale]);
 
     // cur = moe_out + ffn_shexp * sigmoid(gate_inp_shexp . cur).
@@ -367,6 +434,7 @@ mod tests {
                 up_type: GGMLType::F32,
                 gate_type: GGMLType::F32,
                 down_type: GGMLType::F32,
+                round_bf16_expert_input: false,
                 n_expert: logits.len(),
                 n_ff_exp: 1,
                 n_embd: WIDTH,

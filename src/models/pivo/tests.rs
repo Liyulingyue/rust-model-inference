@@ -591,3 +591,171 @@ fn device_encoder_keeps_the_host_frame_durations() {
         "the device and the host disagree on the frame durations"
     );
 }
+
+/// Split the acoustic encoder's cost into a fixed part and a marginal part.
+///
+/// The device path is compared with the host's SIMD path over a range of
+/// token counts. The two parts matter differently: the fixed cost is the
+/// per-dispatch overhead, and it only goes down if fewer operators are
+/// recorded, while the marginal cost is the per-token work, and it goes down
+/// when the operators read their inputs better.
+///
+/// The token stream is cycled to reach the target lengths. The encoder's
+/// arithmetic does not depend on the token values, so a repeated stream is a
+/// fair stand-in for a longer utterance.
+///
+/// Run it with:
+///
+/// ```text
+/// cargo test --profile release-fast --features vulkan --lib \
+///     pivo::tests::device_encoder_cost -- --ignored --nocapture
+/// ```
+#[cfg(feature = "vulkan")]
+#[test]
+#[ignore = "requires a Vulkan device and the PiVo weights"]
+fn device_encoder_cost() {
+    let path = std::path::Path::new("models/PiVo-1.4M/pivo-F32.gguf");
+    if !path.exists() {
+        eprintln!("the PiVo model file is missing, the measurement is skipped");
+        return;
+    }
+    // The strict policy brings the device up and keeps it in the legacy
+    // scope for the rest of the test.
+    let _scope = match ComputePolicy::Vulkan.configure_cli() {
+        Ok(scope) => scope,
+        Err(error) => {
+            eprintln!("no Vulkan device, the measurement is skipped: {error}");
+            return;
+        }
+    };
+    let source = crate::core::loader::GGUFLoader::from_file(path).unwrap();
+    let host = Model::from_source(&source, ComputePolicy::Cpu).unwrap();
+    let device = Model::from_source(&source, ComputePolicy::Vulkan).unwrap();
+    let text = "NASA is ready for the next mission.";
+    let front = host.frontend.phonemize(text, &HashMap::new()).unwrap();
+
+    /// The fastest of the timings, in milliseconds.
+    fn min_ms(samples: &[f64]) -> f64 {
+        samples.iter().copied().fold(f64::INFINITY, f64::min)
+    }
+
+    const RUNS: usize = 7;
+    const REPEATS: usize = 5;
+    let sizes = [1usize, 21, 34, 100, 200, 400];
+    // The device's clock moves with the load, and a single sweep can land on
+    // a hot or a cold device. Every size is measured once per repeat, and
+    // the fastest sample over all of them is the one that counts.
+    let mut host_best = vec![f64::INFINITY; sizes.len()];
+    let mut device_best = vec![f64::INFINITY; sizes.len()];
+    let mut dispatches = 0usize;
+    println!("tokens | host ms | device ms | device dispatches");
+
+    // The device clocks up under load, and the first point would otherwise
+    // carry the wake-up cost. A long warmup moves the sweep out of that.
+    let mut warm = Vec::with_capacity(400);
+    while warm.len() < 400 {
+        warm.extend(front.tokens.iter().copied());
+    }
+    for _ in 0..8 {
+        device.encode_on_device(&warm, 0).unwrap();
+    }
+
+    for _ in 0..REPEATS {
+        for (index, rows) in sizes.iter().enumerate() {
+            let mut stream = Vec::with_capacity(*rows);
+            while stream.len() < *rows {
+                stream.extend(front.tokens.iter().copied());
+            }
+            stream.truncate(*rows);
+
+            // The counter is cumulative, so one call gives the per-call count.
+            let before = gpu::session_dispatch_count(&device).unwrap();
+            device.encode_on_device(&stream, 0).unwrap();
+            dispatches = (gpu::session_dispatch_count(&device).unwrap() - before) as usize;
+
+            // The host and the device are measured in the same loop, so a
+            // clock or a power change moves both and the comparison stays
+            // fair.
+            for _ in 0..RUNS {
+                let start = std::time::Instant::now();
+                host.encode(&stream, 0);
+                host_best[index] = host_best[index].min(start.elapsed().as_secs_f64() * 1000.0);
+
+                let start = std::time::Instant::now();
+                device.encode_on_device(&stream, 0).unwrap();
+                device_best[index] = device_best[index].min(start.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+    }
+
+    let mut points: Vec<(f64, f64, f64)> = Vec::new();
+    for (index, rows) in sizes.iter().enumerate() {
+        println!(
+            "{rows:6} | {:9.3} | {:9.3} | {dispatches:17}",
+            host_best[index], device_best[index]
+        );
+        points.push((*rows as f64, host_best[index], device_best[index]));
+    }
+
+    // The least squares slope of the cost against the token count is the
+    // marginal cost per token, and the intercept is the fixed cost.
+    let fit = |pick: fn(&(f64, f64, f64)) -> f64| -> (f64, f64) {
+        let n = points.len() as f64;
+        let mean_x = points.iter().map(|p| p.0).sum::<f64>() / n;
+        let mean_y = points.iter().map(pick).sum::<f64>() / n;
+        let covariance = points
+            .iter()
+            .map(|p| (p.0 - mean_x) * (pick(p) - mean_y))
+            .sum::<f64>();
+        let variance = points.iter().map(|p| (p.0 - mean_x).powi(2)).sum::<f64>();
+        let slope = covariance / variance;
+        (slope, mean_y - slope * mean_x)
+    };
+    let (host_marginal, host_fixed) = fit(|p| p.1);
+    let (device_marginal, device_fixed) = fit(|p| p.2);
+    println!("host:   marginal {host_marginal:.4} ms/token, fixed {host_fixed:.3} ms");
+    println!("device: marginal {device_marginal:.4} ms/token, fixed {device_fixed:.3} ms");
+    println!(
+        "marginal ratio device/host = {:.2}, fixed ratio = {:.2}",
+        device_marginal / host_marginal,
+        device_fixed / host_fixed
+    );
+
+    // The encoder is a few percent of an utterance: the vocoder's FARGAN
+    // loop is the rest and it cannot move to the device. The end-to-end
+    // numbers say how much of the request the encoder can still explain.
+    println!("\nend-to-end synthesis");
+    let long = "The quick brown fox jumps over the lazy dog. \
+                NASA is ready for the next mission. \
+                The weather is fine today and the sea is calm. \
+                We should leave before the storm reaches the coast.";
+    let request = SpeechRequest {
+        input: long.to_string(),
+        voice: "Pi".to_string(),
+        speed: 1.0,
+        overrides: HashMap::new(),
+    };
+    let short_request = SpeechRequest {
+        input: "NASA is ready for the next mission.".to_string(),
+        voice: "Pi".to_string(),
+        speed: 1.0,
+        overrides: HashMap::new(),
+    };
+    for (label, request) in [("short", &short_request), ("long", &request)] {
+        let samples = |model: &Model| -> Vec<f64> {
+            (0..RUNS)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    model.synthesize(request).unwrap();
+                    start.elapsed().as_secs_f64() * 1000.0
+                })
+                .collect()
+        };
+        let host_ms = min_ms(&samples(&host));
+        let device_ms = min_ms(&samples(&device));
+        println!(
+            "{label:5}: host {host_ms:8.3} ms, device {device_ms:8.3} ms, ratio {:.3}",
+            device_ms / host_ms
+        );
+    }
+}

@@ -70,7 +70,7 @@ impl ErnieGpuProjections {
         output: &mut [f32],
     ) -> Result<(), String> {
         self.runtime
-            .matmul_rows(weight, spec, input, rows, n_in, n_out, output)
+            .matmul_rows(weight, spec, input, rows, n_in, n_out, output, None)
             .map_err(|e| e.to_string())
     }
 }

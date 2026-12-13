@@ -14,10 +14,11 @@ use std::time::Instant;
 /// as `qwen35` and its text tower loads through the same `Qwen35Model`, so it
 /// needs no separate scorer. It was missing here while the plain multimodal
 /// gate already accepted it, which left 35B-A3B able to chat but not score.
-const IMAGE_JEV_ARCHES: [&str; 7] = [
+const IMAGE_JEV_ARCHES: [&str; 8] = [
     "sensenova_loop",
     "qwen35",
     "qwen35moe",
+    "qwen4exp",
     "qwen3",
     "qwen3vl",
     "qwen3vlmoe",
@@ -109,7 +110,7 @@ fn run_jev_decision_data_with_image(
         // a `Qwen35Model` with `moe` set, so `run_forward_logits_qwen35_with_batch`
         // and the `minicpmv4_7` projector path are identical. Only the arch
         // string differs.
-        "qwen35" | "qwen35moe" | "sensenova_loop" => qwen35::run_jev_decision_qwen35(
+        "qwen35" | "qwen35moe" | "qwen4exp" | "sensenova_loop" => qwen35::run_jev_decision_qwen35(
             source.clone(),
             context,
             &prepared,

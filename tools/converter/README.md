@@ -19,6 +19,7 @@ converter/
 ├── minimind/     ← MiniMind-3 safetensors → `qwen3`/`qwen3moe`、MiniMind2-MoE `.pth` → `minimind2moe` 转换器和测试
 ├── neohorse/     ← NeoHorse 转换器和测试
 ├── ovisocr3/     ← OvisOCR3 Qwen3.5 主模型/mmproj 转换器和测试
+├── qwen4exp/     ← Qwen4-35B-A3B-FP8 → `qwen4exp`（HC/QSA/PLE/MTP、九种格式、mmproj）
 ├── qwen_drive/    ← Qwen-Drive 转换器、测试和 source-tensors.json
 ├── sensenova_u1/  ← SenseNova-U1.6-8B-MoT BF16 safetensors → F16 GGUF 转换器和测试
 ├── vibevoice/     ← 原版与扩展精度转换器
@@ -45,6 +46,7 @@ converter/
 | `minimind/convert_minimind2moe.py` | [MiniMind2-MoE](minimind/README.md)：`.pth` → `minimind2moe`；支持 `--quant f16/f32/bf16/q8_0/q4_0`，校验 routed/shared expert、tied `lm_head` 和 tokenizer；K-quant 因 640/1728 行宽不支持 |
 | `neohorse/convert_neohorse.py` | 使用固定 llama.cpp 版本导出 |
 | `ovisocr3/convert_ovisocr3.py` | 校验 ModelScope OvisOCR3 的 473 个 BF16 张量，并用固定 llama.cpp `b96806d96061049a5b574269b049bf6241d63d46` 导出 `qwen35` 主模型和 `qwen3vl` mmproj |
+| `qwen4exp/convert.py` | Qwen4 FP8 → `qwen4exp`：FP8 block 反量化、HC 合并/拆分、GDN/indexer 合并、PLE shard、MTP、mmproj；九种格式 |
 | `qwen_drive/convert_qwen_drive.py` | `inspect`、`export`、`verify` |
 | `sensenova_u1/convert_sensenova_u1.py` | [SenseNova-U1.6-8B-MoT](sensenova_u1/README.md)：原始 BF16 分片 safetensors → 单文件 GGUF，`--quant f16/f32`（默认 `f16`，589 个线性槽位 BF16→F16 lossless；`f32` 全 F32 走参考算术快路径）；527 个 F32 槽位（norm/视觉塔/embedder/ConvDecoder/embed_tokens）精确升 F32；校验 1116 张量契约、`source_config_sha256`、分片 payload 连续性与 F16 值域，支持与已发布 GGUF 对拍 |
 | `vibevoice/convert_vibevoice_asr_original.py` | 原版导出 |

@@ -1,6 +1,11 @@
 import json
 import unittest
-from tools.converter.timestral.convert_timestral import CONFIG, tensor_contracts, validate_config
+from tools.converter.timestral.convert_timestral import (
+    CONFIG,
+    _IMPLEMENTED,
+    tensor_contracts,
+    validate_config,
+)
 
 
 class ContractTest(unittest.TestCase):
@@ -15,6 +20,17 @@ class ContractTest(unittest.TestCase):
                            ('split_context_horizon_attn', False), ('extra', True)]:
             with self.assertRaisesRegex(ValueError, 'configuration'):
                 validate_config(dict(config, **{key: value}))
+
+    def test_the_pinned_copy_agrees_with_the_converters_pins(self):
+        """The repo's config copy and the converter's pins must not drift.
+
+        The two directions are covered by the two tests: the first one
+        rejects a config the pins disagree with, this one rejects a pinned
+        copy that the pins disagree with.
+        """
+        config = json.loads(CONFIG.read_text(encoding="utf-8"))
+        for key, value in _IMPLEMENTED.items():
+            self.assertEqual(config.get(key), value, f'config field {key} drifted')
 
 
 if __name__ == '__main__':

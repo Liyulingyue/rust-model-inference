@@ -88,7 +88,7 @@ pub(super) fn compute(
             session.forward_embedding(&row)?;
         }
     }
-    let mut embedding = session.scratch.normed[..width].to_vec();
+    let mut embedding = session.last_hidden().to_vec();
     super::trace("embedding.pooled", &embedding)?;
     l2_normalize_embedding(&mut embedding)?;
     super::trace("embedding.final", &embedding)?;

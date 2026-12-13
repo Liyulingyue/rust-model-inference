@@ -53,6 +53,12 @@ class AstronexMappingTest(unittest.TestCase):
                 read_safetensor_sources("denoiser", (path,))
 
     def test_contract_catalog_has_exact_released_counts(self):
+        # The contract headers live in `references/`, which is a local
+        # checkout (the repository does not track it), so this test skips
+        # when the checkout is not there instead of failing.
+        contract = Path(__file__).resolve().parents[3] / "references" / "astronex-world-contract"
+        if not contract.is_dir():
+            self.skipTest(f"missing {contract}; the Astronex contract checkout is not there")
         self.assertEqual(len(_contract_shapes("denoiser")), 898)
         self.assertEqual(len(_contract_shapes("text")), 242)
         self.assertEqual(len(_contract_shapes("vae")), 196)

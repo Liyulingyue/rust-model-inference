@@ -8,8 +8,13 @@ argmax 提交整块。
 本次适配的范围是**官方 BF16 safetensors + GGUF BF16/Q4_0 + CPU CLI/HTTP + Q4_0 的
 Vulkan 持久设备图**。它验证了权重契约、tokenizer、34 层前向、块采样、GGUF 转换、
 CLI/HTTP 入口和真实权重端到端输出；官方 PyTorch 的 2-step token 级 oracle 逐个相同，
-状态为 `Verified`。未覆盖的是官方对照的 64 步（官方要 8–9 小时）、Q4_K_M 导出
-（转换器已实现但参考量化太慢）和逐 logit oracle；JEV/embedding 不适用。
+状态为 `Verified`。未覆盖的是官方对照的 64 步、Q4_K_M 导出（转换器已实现但参考量化太慢）
+和逐 logit oracle；JEV/embedding 不适用。
+
+**官方的 64 步对照是有意不跑的**：它要 8–9 小时 CPU，换来的结论可以推出来——官方实现
+就是这套 sampler，它的 2 步输出我们已经逐 token 验证过，而 64 步时 CPU BF16、Q4_0 CPU 和
+Q4_0 Vulkan 三条路径的 9 个 reply token 完全相同。这个格子留白，不是不做，是投入产出
+不成立。
 
 ## 固定输入
 
@@ -63,7 +68,7 @@ BF16 autocast 会产生 BF16 张量的边界做 BF16 round（投影输出、QK n
 | 文本生成 | GGUF BF16 | BF16 存储，F32 激活/累加，BF16 KV cache | `cpu` | 2-step/128-token 真实权重通过；同一 prompt 的 9 个 reply IDs 与 safetensors/官方完全相同 | 未实现 | CPU；`models/FLUNG-8B-BF16.gguf`，SHA-256 `23102cb6…94e75` | 已实现 / 通过 |
 | 文本生成 | GGUF Q4_0 | Q4_0 存储，F32 激活/累加，BF16 KV cache | `cpu` | 2-step/128-token 通过；首 token 由 “Hello” 变为 “Hi”，其余 8 个 reply IDs 相同；4-step 与 BF16 输出完全相同 | 未实现 | CPU；`models/FLUNG-8B-Q4_0.gguf`，SHA-256 `a6ea8fd7…c0dd3` | 已实现 / 通过（量化质量边界已记录） |
 | 文本生成 | GGUF Q4_0 | Q4_0 存储，F32 激活/累加，BF16 KV cache | `vulkan`（逐算子路径） | 严格 Vulkan 2-step/32、4-step/32、64-step/128 通过；输出与 BF16 相同 | 未实现 | 实际 backend=Vulkan；Q4_0 权重常驻，linear/attention/expected-state embedding 在设备；2-step ~7.1 s、4-step 11–18 s、64-step 213.8 s | 已实现 / 通过（Q4 常驻 + 预热/radix） |
-| 文本生成 | GGUF Q4_0 | Q4_0 存储，F32 激活/累加，**F32 KV cache** | `vulkan`（**持久设备图**） | 64-step/128 通过；reply IDs 与逐算子路径、BF16 CPU 参考完全相同（`[9707, 0, 2585, 646, 358, 7789, 498, 3351, 30]`） | `POST /v1/chat/completions` 通过（Q4_0 GGUF + `--compute vulkan`） | 实际 backend=Vulkan；34 层 + output head 录进一条 command buffer；64-step **78.6 s**（逐算子路径 258.6 s，3.29×）；数值契约是 F32 激活而非 BF16，64 步实测未改变 token | 已实现 / 通过（数值契约差异已记录，见 [FLUNG_GPU_GRAPH.md](FLUNG_GPU_GRAPH.md)） |
+| 文本生成 | GGUF Q4_0 | Q4_0 存储，F32 激活/累加，**F32 KV cache** | `vulkan`（**持久设备图**） | 64-step/128 通过；reply IDs 与逐算子路径、BF16 CPU 参考完全相同（`[9707, 0, 2585, 646, 358, 7789, 498, 3351, 30]`） | `POST /v1/chat/completions` 通过（Q4_0 GGUF + `--compute vulkan`） | 实际 backend=Vulkan；34 层 + output head 录进一条 command buffer；64-step **60.9 s**（逐算子路径 198.8 s，3.3×；同权重 CPU 路径 451.6 s，7.4×）；数值契约是 F32 激活而非 BF16，64 步实测未改变 token | 已实现 / 通过（数值契约差异已记录，见 [FLUNG_GPU_GRAPH.md](FLUNG_GPU_GRAPH.md)） |
 | 文本生成 | GGUF BF16 | BF16 存储，F32 激活/累加，BF16 KV cache | `vulkan` | 严格 Vulkan 2-step/32-token 运行通过 | 未实现 | 实际 backend=Vulkan；linear、attention、`expected_state` embedding 投影在设备；9 个 reply IDs 与 CPU 相同；约 535 s | 已实现 / 通过（性能未优化） |
 | HTTP 文本生成 | GGUF BF16 | BF16 存储，F32 激活/累加，BF16 KV cache | `cpu` | `POST /v1/chat/completions` 返回 `Hello! How can I help you today?`；`usage.prompt_tokens=13` | `/v1/chat/completions`；非流式，`stream=true` 明确 400 | CPU；响应 JSON 见下 | 已实现 / 通过 |
 | HTTP 文本生成 | GGUF Q4_0 / Vulkan | Q4_0 存储，F32 激活/累加，F32 KV cache | `vulkan` | `POST /v1/chat/completions` 返回 `Hello! How can I help you today?`；`usage.prompt_tokens=13`、`completion_tokens=9` | `/v1/chat/completions`；非流式，`stream=true` 返回 400 | 实际 backend=Vulkan，设备图 2048 token KV cache；响应 JSON 见下 | 已实现 / 通过 |
@@ -137,6 +142,26 @@ Hi! How can I help you today?
 只有首 token `Hello`（9707）变成 `Hi`（13048），其余 8 个 reply IDs 相同。4-step
 “capital of France” 的 7 个 reply IDs 与 BF16 完全相同。这说明 Q4_0 路径已经真实
 接线并可运行；首 token 的差异是量化对 2-step 决策的影响，不是加载/路由错误。
+
+### CPU 与 Vulkan 的对照（2026-12-10，RTX 3060 Ti 8 GB）
+
+同一份 Q4_0 GGUF、同一 prompt（`"Hello! Reply briefly."`）、同一 seed（1973）、
+同一 128-token 块：
+
+| 路径 | 64 步（`--stable-stop 0`） | 默认配方（`--stable-stop 4`） | reply IDs |
+|---|---|---|---|
+| CPU（8 线程） | 451.6 s | 38.7 s（5 次前向） | `[9707, 0, 2585, 646, 358, 7789, 498, 3351, 30]` |
+| Vulkan 逐算子 | 198.8 s | — | 同上 |
+| Vulkan 持久设备图 | **60.9 s** | **7.2 s**（6 次前向） | 同上 |
+
+**7.4×**（64 步）与 **5.4×**（默认配方），token 逐个相同。
+
+长 prompt 会越过设备图的 KV cache（8 GB 卡上 2048 token），这时整次生成回落到逐算子
+路径：2869 token 的 prompt 在逐算子路径上正常出文（11 个 reply token，2 次前向
+162.6 s），不会报错。
+设备图内部的时间分布（`RMI_FLUNG_PROFILE=1`）：设备 submit 0.765 s、top-p 0.028 s、
+expected-state 0.038 s、argmax 0.005 s、modulation 0.064 s。归因见
+[FLUNG_GPU_GRAPH.md](FLUNG_GPU_GRAPH.md) 的「设备步的时间都在哪」。
 
 ### HTTP
 

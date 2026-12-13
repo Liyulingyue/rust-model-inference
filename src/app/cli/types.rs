@@ -76,6 +76,8 @@ pub struct CliOptions {
     /// Override the chat template with a Jinja2 file. Implies `--jinja`.
     pub chat_template_file: Option<PathBuf>,
     pub language: Option<String>,
+    /// Cohere Transcribe 2 transcript style: `verbatim` (default) or `clean`.
+    pub transcript_mode: Option<String>,
     pub max_tokens: Option<usize>,
     pub max_context: Option<usize>,
     /// First token or context budget flag without a positive integer value.

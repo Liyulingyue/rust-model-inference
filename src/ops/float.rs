@@ -214,6 +214,7 @@ fn reset_gpu_globals_for_test() {
     let _ = crate::ops::kernel::vulkan::release_shared_runtimes();
     let _ = crate::vulkan::matmul_q4k::release_shared_runtime();
     let _ = crate::vulkan::matmul_iq::release_shared_runtime();
+    let _ = crate::vulkan::matmul_iq4_xs::release_shared_runtime();
     if let Some(Ok(context)) = VULKAN_CONTEXT.get() {
         context.reset_uncertain_for_test();
     }
@@ -234,6 +235,7 @@ extern "C" fn shutdown_vulkan() {
         crate::ops::kernel::vulkan::release_shared_runtimes()?;
         crate::vulkan::matmul_q4k::release_shared_runtime()?;
         crate::vulkan::matmul_iq::release_shared_runtime()?;
+        crate::vulkan::matmul_iq4_xs::release_shared_runtime()?;
         if let Some(Ok(context)) = VULKAN_CONTEXT.get() {
             context.shutdown()?;
         }
