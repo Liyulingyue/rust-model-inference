@@ -125,6 +125,13 @@ python3 -m tools.converter.minicpm5_moe.convert "$assets/MiniCPM5-15B-A2.5B-BF16
     --outfile models/MiniCPM5-15B-A2.5B-local-Q4_K_M.gguf --format Q4_K_M
 ```
 
-The output directory must exist and have space for the output and any intermediate BF16 GGUF. A packed preset that needs calibration accepts `--imatrix PATH`. For a dense GGUF source, `--dry-run` checks llama.cpp's quantization plan and output size. The [validation report](validation.md#export-coverage) lists the full exports, hashes and remaining formats.
+The output directory must exist and have space for the output and any intermediate BF16 GGUF. A packed preset that needs calibration accepts `--imatrix PATH`. For a dense GGUF source, `--dry-run` checks llama.cpp's quantization plan and output size. The [validation report](validation.md#export-coverage) lists the full exports, hashes and CPU comparisons.
 
-Full conversion and 418-tensor readback succeeded for 25 of 31 presets, including Q6_K and Q1_0. Outstanding presets are IQ1_S, IQ1_M, IQ2_XS, IQ2_S, IQ2_M, IQ3_XXS. Export checks cover names, shapes, storage types and tokenizer fixtures. Real-weight inference coverage is listed separately.
+All 31 presets passed full conversion, readback of 418 tensors per file and raw and chat tokenizer checks. The export table records SHA-256 hashes for each file. The additional two-step CPU chat sweep matched all 24 prompts and 22 greedy sequences. Q5_K_M and IQ1_M differed at the first step. All 24 exceeded the full-vocabulary tolerances. [Per-format results](validation.md#additional-cpu-chat-sweep)
+
+Run the sweep fixture for one local GGUF with the existing verifier.
+
+```sh
+python tools/oracle/minicpm5_moe/verify.py "$GGUF" "$ORACLE" "$OUT" \
+  --case chat --compute cpu --cli-only --kv f32 --steps 2
+```

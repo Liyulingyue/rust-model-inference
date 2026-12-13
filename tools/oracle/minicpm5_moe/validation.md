@@ -218,7 +218,7 @@ The final long-context Q4_K_M CPU/F16 run used 2,048-token context and 64-token 
 
 All 31 wrapper presets now have a metadata-only dense-GGUF conversion dry-run on the publisher BF16 source. The earlier batch covered 30 presets, and `Q1_0` was added after the review with its own 418-tensor dry-run. Each visited 418 tensor records. The Q4_K_M plan estimated 8688.67 MiB of tensor data. The quantizer reported that Q2_K_S, IQ1_S/M, IQ2_XXS/XS/S/M and IQ3_XXS/XS need an importance matrix to export.
 
-Full conversion and 418-tensor readback succeeded for 25 of 31 presets, including Q6_K and Q1_0. Outstanding presets are IQ1_S, IQ1_M, IQ2_XS, IQ2_S, IQ2_M, IQ3_XXS. Export checks cover names, shapes, storage types and tokenizer fixtures. Real-weight inference coverage is listed separately. See `target/minicpm5-oracle/full-export/export-summary.json`.
+All 31 presets passed full conversion, readback of 418 tensors per file and raw and chat tokenizer checks. The export table records SHA-256 hashes for each file. See `target/minicpm5-oracle/full-export/export-summary.json`.
 
 | Verified export | Bytes | SHA-256 |
 | --- | ---: | --- |
@@ -247,6 +247,49 @@ Full conversion and 418-tensor readback succeeded for 25 of 31 presets, includin
 | IQ3_S | 6,589,978,656 | `135352bbab1566271bcfdef77c6a952679d97af558892546b9e8cb01fc914ab8` |
 | IQ3_M | 6,668,245,024 | `72b20197a232fb8264dd458b62b513a34d33bba017a1b4dc04a030e9ec5c609f` |
 | IQ4_NL | 8,589,989,920 | `c9adedd95f8324c66b61098e64ceac5d4236251a0452010ff6ae975b99075a5d` |
+| IQ1_S | 3,181,295,904 | `e67d5df22c6972e4423cb2490ae309043c73e3948c6ec25292b17d43fee95eda` |
+| IQ1_M | 3,509,975,328 | `7cd54cf5a71e5805779a1eb7055f92d5192c6544b040ba309e21176954b3db9c` |
+| IQ2_XS | 4,503,353,632 | `9a3ee6d437d2fe536c4cf0e321047f258ee05748351ccbed2e1ba4755c0dc868` |
+| IQ2_S | 4,582,390,048 | `426d850a531c5dcdfe5384a5548e4ec3291014333b9a0502574c3234f4bf5f13` |
+| IQ2_M | 5,020,629,280 | `227f32f4be7e29eb58ae3a6c50e9d5a2aa0374d3ab2afe4d0e2538b66508ab1f` |
+| IQ3_XXS | 5,872,810,272 | `7db9aa2cfaea46c988dbf101e97498fe2d863611ea5e5781d6093a698df06e8a` |
+
+## Additional CPU chat sweep
+
+The additional two-step CPU chat sweep matched all 24 prompts and 22 greedy sequences. Q5_K_M and IQ1_M differed at the first step. All 24 exceeded the full-vocabulary tolerances. The CLI ran with four threads, prefill batch 8, F32 KV and a 512-token context. Each row compares Rust with the pinned llama.cpp build on the same local export. Greedy columns show free-running IDs. After a divergence the logit comparison uses the Rust prefix for both implementations. The seven presets covered by earlier fixtures use their original settings above.
+
+| Export | Rust IDs | llama.cpp IDs | Peak absolute error | Peak RMSE | Lowest cosine |
+| --- | --- | --- | ---: | ---: | ---: |
+| Q4_1 | `[16660, 33]` | `[16660, 33]` | 1.000105 | 0.218472 | 0.994006 |
+| Q5_0 | `[16660, 33]` | `[16660, 33]` | 0.868755 | 0.176994 | 0.996611 |
+| Q5_1 | `[531, 33]` | `[531, 33]` | 0.750932 | 0.149728 | 0.997517 |
+| Q2_K | `[608, 1688]` | `[608, 1688]` | 2.613398 | 0.526598 | 0.968588 |
+| Q2_K_S | `[16660, 33]` | `[16660, 33]` | 2.291574 | 0.460717 | 0.982877 |
+| Q3_K_M | `[16660, 33]` | `[16660, 33]` | 1.928962 | 0.304877 | 0.984959 |
+| Q3_K_L | `[16660, 33]` | `[16660, 33]` | 1.572487 | 0.281426 | 0.987828 |
+| Q4_K_S | `[16660, 33]` | `[16660, 33]` | 1.509110 | 0.276302 | 0.991343 |
+| Q4_K_M | `[531, 33]` | `[531, 33]` | 2.354042 | 0.328304 | 0.985805 |
+| Q5_K_S | `[16660, 33]` | `[16660, 33]` | 1.750758 | 0.420921 | 0.981180 |
+| Q5_K_M | `[16660, 33]` | `[531, 33]` | 1.368801 | 0.237148 | 0.990630 |
+| Q6_K | `[531, 33]` | `[531, 33]` | 1.651189 | 0.250041 | 0.992690 |
+| Q1_0 | `[15760, 15760]` | `[15760, 15760]` | 1.537532 | 0.328564 | 0.988202 |
+| IQ1_S | `[574, 1861]` | `[574, 1861]` | 4.300880 | 0.944341 | 0.955338 |
+| IQ1_M | `[2510, 33]` | `[34, 458]` | 4.938366 | 0.992517 | 0.954780 |
+| IQ2_XXS | `[8122, 457]` | `[8122, 457]` | 4.677464 | 1.467520 | 0.930394 |
+| IQ2_XS | `[21144, 5641]` | `[21144, 5641]` | 2.348768 | 0.477212 | 0.985639 |
+| IQ2_S | `[16660, 33]` | `[16660, 33]` | 1.833966 | 0.399508 | 0.964765 |
+| IQ2_M | `[531, 33]` | `[531, 33]` | 1.679956 | 0.346711 | 0.975939 |
+| IQ3_XXS | `[16660, 33]` | `[16660, 33]` | 1.546481 | 0.302586 | 0.984801 |
+| IQ3_XS | `[16660, 33]` | `[16660, 33]` | 1.731464 | 0.375529 | 0.984733 |
+| IQ3_S | `[16660, 33]` | `[16660, 33]` | 1.844386 | 0.379340 | 0.974996 |
+| IQ3_M | `[531, 33]` | `[531, 33]` | 1.675936 | 0.373783 | 0.973027 |
+| IQ4_NL | `[16660, 33]` | `[16660, 33]` | 1.602235 | 0.300463 | 0.988686 |
+
+On AArch64, Q5_0 had advertised its 22-byte blocks to the Q4_0 batch path, which advances by 18 bytes. The first attention projections produced non-finite values. The fix uses the prepared Q5_0 kernel and supplies Q8_0 activations for both Q5 formats in the single-row scratch path. A 17-row regression with valid nibbles that look like a NaN at offset 18 reproduced the failure. The real Q5_0 rerun returned `[16660, 33]` with RMSE 0.176994 and 0.148768.
+
+The first-step reference margin was 0.0035 for Q5_K_M and 0.9867 for IQ1_M. Rust ranked the respective reference choices second and third. A same-input replay checked the gate projections of experts 0, 43, 103 and 159 in layers 1–3. For each expert the input at index `i` was `(((i * 131 + expert * 41 + layer * 13) % 2017) - 1008) / 511` in F32. Against the pinned ggml CPU quantizer and dot kernels, peak absolute error across 6,144 values per preset was 7.16e-7 or less for Q5_K_M and zero for IQ1_M. The cause of the end-to-end divergence remains open.
+
+Local receipts are in `target/minicpm5-oracle/resident-perf/matrix/<preset>/summary.json` with the corrected run under `Q5_0-fixed`. The projection replay is in `resident-perf/projection_check.log`.
 
 ## Verification and regressions
 
@@ -281,6 +324,6 @@ The merged CPU/F32 KV chat run matched llama.cpp prompt IDs and greedy IDs `[531
 | MiniCPM5 XML tools | CPU / F32 KV | Chat JSON, SSE and tool-result continuation | 4/4 real HTTP cases and focused Rust prompt/parser regressions pass. 231-token first prompt and 70-token continuation match llama.cpp |
 | Prepared selected-expert Vulkan | MoltenVK | Focused operator and server tests | 19 packed formats. Q8_K is quantized once per heterogeneous group. Q4_K/Q5_K/Q6_K use one all-slot dispatch. Mixed formats fall back to per-projection activation. CPU remains faster on the 16 GiB M4 |
 | Experimental resident Vulkan | Explicit `RMI_MINICPM5_DEVICE_GRAPH=1` | CLI, JSON and SSE for Q4_K_M, CLI for IQ2_XXS | Q4_K_M matches four IDs. IQ2_XXS diverges at step two. Both exceed logit tolerances |
-| Other real-weight formats | CPU or Vulkan | Not run | Shared kernels exist for the 19 packed formats, but full export or inference coverage is incomplete |
+| Additional 24 local exports | CPU / F32 KV | Chat CLI | All prompts and 22 greedy sequences match. All exceed logit tolerances |
 
 The model remains `Experimental`. Stock llama.cpp full-vocabulary comparisons exceed preset tolerances. Resident execution requires explicit opt-in. Hardware results cover MoltenVK 1.4.2 on Apple M4. Legacy GLM-4 and Sophon real-weight checks remain open.
