@@ -20,8 +20,8 @@
 use std::collections::HashMap;
 
 use crate::vulkan::ops::{
-    tiled_matmul_enabled, ArenaRegion, GpuMatmulMode, GpuWeightFormat, OperatorBindings, Qwen3Ops,
-    TokenCommands,
+    tiled_matmul_enabled, ArenaRegion, GpuMatmulMode, GpuWeightFormat, GpuWeightLayout,
+    OperatorBindings, Qwen3Ops, TokenCommands,
 };
 use crate::vulkan::{GpuBuffer, VulkanContext, VulkanError};
 
@@ -352,24 +352,58 @@ impl DitGpuSession {
         if self.weights.contains_key(&(layer, projection)) {
             return Ok(());
         }
-        let buffer = unsafe { self.context.upload_device_static(bytes) }?;
+        // The Q8_0 main-stack weights go into the layout the device kernels
+        // read. That is ggml's own layout unless the transposed layout is
+        // turned on, and the decision is the shared one, so this path and the
+        // generic weight storage agree on it.
+        //
+        // The transposed layout groups the Q8_0 blocks of a tile of 64 output
+        // rows, so a warp reads one contiguous run instead of 32 sectors one
+        // row apart. It moves bytes and computes nothing -- the device result
+        // is bit-for-bit the native one -- so the choice only affects speed.
+        let n_in = projection.n_in();
+        let n_out = projection.n_out();
+        let native_bytes = n_out
+            .checked_mul(n_in / 32)
+            .and_then(|blocks| blocks.checked_mul(34));
+        let layout = match format.device_layout(self.context) {
+            GpuWeightLayout::Transposed if native_bytes == Some(bytes.len()) => {
+                GpuWeightLayout::Transposed
+            }
+            _ => GpuWeightLayout::Native,
+        };
+        let buffer = if layout == GpuWeightLayout::Transposed {
+            let size = crate::vulkan::q8_layout::transposed_size(n_in, n_out);
+            // SAFETY: the size is the layout's own size for this shape.
+            unsafe {
+                self.context.upload_device_static_filled(size, |packed| {
+                    crate::vulkan::q8_layout::transpose_q8_0_weight_into(
+                        packed, bytes, n_in, n_out,
+                    );
+                })?
+            }
+        } else {
+            // SAFETY: the caller owns the bytes for the duration of the upload.
+            unsafe { self.context.upload_device_static(bytes)? }
+        };
         // Refiner projections retain their F16 input rounding and F32 reduction.
         let mode = if format == GpuWeightFormat::F16 {
             GpuMatmulMode::RoundedInputF32
         } else {
             GpuMatmulMode::Prepared
         };
-        let bindings =
-            match self
-                .ops
-                .bind_weight_buffers_mode(std::slice::from_ref(&buffer), &[format], mode)
-            {
-                Ok(bindings) => bindings,
-                Err(error) => {
-                    unsafe { self.context.destroy_buffer(&buffer) };
-                    return Err(error);
-                }
-            };
+        let bindings = match self.ops.bind_weight_buffers_mode_layout(
+            std::slice::from_ref(&buffer),
+            &[format],
+            mode,
+            layout,
+        ) {
+            Ok(bindings) => bindings,
+            Err(error) => {
+                unsafe { self.context.destroy_buffer(&buffer) };
+                return Err(error);
+            }
+        };
         self.weights.insert(
             (layer, projection),
             BoundWeight {
