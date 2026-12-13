@@ -402,7 +402,7 @@ cargo run --release --bin server -- \
 | ASR + 图像 | 拒绝（CLI 在推理前检查） |
 | ASR 非 greedy 解码（`--temp > 0`） | 拒绝 |
 | Qwen3-VL 不匹配的维度（除 1024-dim 与 2048-dim 两组白名单外） | 配置阶段拒绝 |
-| GPU 后端（`--features vulkan`） | 可跑。对齐档（f64）在实测的 Qwen3-0.6B / 4B Q8_0 上与 CPU 逐位一致；快速档（f32）只保证相对 L2 ≤ 0.05，不保证逐位 |
+| GPU 后端（`--features vulkan`） | 可跑。对齐档（f64）在实测的 Qwen3-0.6B / 4B Q8_0 上与 CPU 逐位一致；快速档（f32）只保证相对 L2 ≤ 0.05，不保证逐位。**F32 KV（CLI 默认）下设备不再逐位一致**：注意力归约与 CPU 不同，实测相对 L2 ≈ 1.3e-2（KV）/ 1.5e-2（logits），长 greedy 生成可能与 CPU 分叉；这是归约顺序不同（浮点加法不满足结合律）带来的舍入差，不是算错 —— `auto` 与 `vulkan` 都接管 F32 KV；要逐位一致就显式 `--kv-cache f16` |
 
 ### 9.1 Vulkan（GPU）后端的适用范围
 
@@ -414,6 +414,10 @@ cargo run --release --bin server -- \
   - **对齐层（只报告、不拦）**：逐元素 abs 2e-3 + rel 2e-3 的偏离会被打印出来（元素数、最大绝对偏离、相对 L2），但不因此拒绝。逐位对齐由 CI 的算子探针与 CPU 侧的顺序守卫守住，不靠运行时。
   - 量纲取仓库 oracle 的既有惯例（`tools/oracle/physbrain` ≤ 0.05、`tools/oracle/intern_decision` ≤ 0.03）。
 - **两个档位**：**对齐档（f64）**转录 CPU 的 F64 归约顺序，与 CPU 逐位一致，需要设备支持 `shaderFloat64`；**快速档（f32）**用 F32 归约树与近似 `exp_accurate`，不需要 `shaderFloat64`，但与 CPU 参考有末位差异（4B Q8_0 实测 relative L2 2.6e-2）。档位是**静态**的：模型在加入时声明（Qwen3 声明对齐档），运行时按设备能力解析一次，不做运行时评估。`RMI_GPU_PRECISION=exact|fast` 可显式钉死档位（诊断与 A-B 测量用，性质同 `RUST_GPU_DP4A=0`）。
+- **KV cache 精度**：设备实现与 CPU **相同的 KV 契约** —— F16 KV 与 F32 KV（CLI 默认）都能跑，设备不再要求 F16，`auto` 与 `vulkan` 两个档位都接管。
+  - **F16 KV 下设备与 CPU 逐位一致**：注意力归约按主机 CPU 能力选 8/16/32 通道，CI 的算子探针 `operator=attention_score_reduction` / `operator=attention_value_reduction` 守着这条。
+  - **F32 KV 下是舍入差，不是算错**：设备的 F32 注意力用补偿求和（`shaders/glsl/attention_scores_f32.comp` 的 Kahan 加法），CPU 用 AVX2/NEON 的 FMA 累加 —— 浮点加法不满足结合律，换一种归约顺序末位就该不同。末位差异经 28 层残差放大，实测（RTX 3060 Ti，Qwen3-0.6B Q8_0，`RMI_MODEL_CONTRACT=1`）**KV 相对 L2 ≈ 1.3e-2、logits 相对 L2 ≈ 1.0–1.9e-2**，在 0.05 的质量门内，16 步 greedy 探针的 token 仍相同；短生成与 CPU 文本一致，**长 greedy 生成可能分叉**（实测 128 token 的打印机史回答在第 ~90 token 后与 CPU 不同）。要逐位一致就显式 `--kv-cache f16`。
+  - F32 KV 的设备路径反而更快（实测 0.6B Q8_0：设备 58.9 t/s vs CPU 33.8 t/s，比设备 F16 的 52.3 t/s 还快 —— F16 路径要多付一次 KV 舍入与主机影子缓存的 F16 转换）。
 - **auto 模式屏蔽未验证的档位**：设备没有 `shaderFloat64` ⇒ 对齐档跑不了，快速档对 Qwen3 未经验证 ⇒ GPU 路径默认不启用（留在 CPU）；显式 `--compute vulkan` 才启用快速档，并打印偏差说明。
 - **图像路径**：视觉塔的**注意力在设备上**（融合双向 kernel，无 mask，单位 scale 之外的常规 `1/sqrt(head_dim)`），投影、norm、FFN、rope 仍在主机；投影出的 embedding 与 DeepStack 平面交给 GPU 解码器。Qwen3-VL 的 M-RoPE 用 4D 位置（图像 token 共享 T、H/W 递增），GPU 侧按调用方给的逐行位置旋转，不按 cache slot 猜。视觉塔的注意力占整层成本的 94%（实测 5.08 s / 5.38 s），上设备后一张 768×768 图的视觉塔从 131 s 降到 11 s。
 - **DeepStack**：只在**带 DeepStack 平面**的分块里注入（prefill 有、decode 没有）。若 decode 步也注入，arena 里上一分块残留的平面会被加到生成 token 的残差流上，结果与 CPU 不一致。
@@ -421,7 +425,7 @@ cargo run --release --bin server -- \
 - **只有 qwen3vl / qwen3vlmoe / qwen2vl 放行图像**，其余 arch 仍是"仅文本"。
 - CLI 与 HTTP 都可用：CLI 图像路径走 `run_qwen3_family_multimodal`（直接驱动 session），HTTP 走 `Qwen3TextRuntime::generate`（经过 runtime 包装）。两边的 Vulkan 门禁是**分开**的，改一处不会自动改另一处 —— 服务端另有一道 gate 挡在 runtime 里。
 - 2B 级别模型上 GPU 未必更快（28 层 dispatch 开销摊不开），大模型才划算。
-- 服务端起 Vulkan 后端必须带 `--kv-cache f16`（Qwen3 的 Vulkan 路径只接受 F16 KV）。
+- 服务端的 Vulkan 后端**不再**需要 `--kv-cache f16`：默认的 F32 KV 现在直接走设备路径（此前 `--compute vulkan` 会报 `Qwen3 Vulkan currently requires F16 KV`，`--compute auto` 则留在 CPU）。注意 F32 KV 的设备输出与 CPU 有末位差（见上面的「KV cache 精度」一条）；要逐位一致就两端都用 `--kv-cache f16`。
 
 ## 10. 相关源码索引
 

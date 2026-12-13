@@ -1,3 +1,4 @@
+import importlib.util
 import tempfile
 import unittest
 from pathlib import Path
@@ -6,16 +7,25 @@ from unittest.mock import Mock, patch
 
 import gguf
 import torch
-from diffusers.quantizers.gguf.utils import GGUFParameter
-from kandinsky_image_sr import KandinskyImageSRBakedTransformer3DModel, KandinskyImageSRPipeline
-from kandinsky_image_sr.quantization import gguf_config
 
-from reference import load_quantized_pipeline
 from tools.converter.utils.gguf import GGML_BF16, GGML_F32, GGML_Q8_0, GgufWriter
 
 
 class GgufReferenceTest(unittest.TestCase):
     def test_preserved_bf16_tables_and_packed_projection_load_together(self):
+        # The official implementation is a wheel the validation host installs
+        # (`kandinsky_image_sr`); it is neither on PyPI nor in this
+        # repository, so the test skips when it is absent. Only this one
+        # import is checked for presence: anything else that fails to import
+        # is a real error and has to keep failing loudly.
+        if importlib.util.find_spec("kandinsky_image_sr") is None:
+            self.skipTest("the reference wheel `kandinsky_image_sr` is not installed")
+        from diffusers.quantizers.gguf.utils import GGUFParameter
+        from kandinsky_image_sr import KandinskyImageSRBakedTransformer3DModel, KandinskyImageSRPipeline
+        from kandinsky_image_sr.quantization import gguf_config
+
+        from reference import load_quantized_pipeline
+
         model = KandinskyImageSRBakedTransformer3DModel(
             in_visual_dim=2, out_visual_dim=2, model_dim=32, ff_dim=32,
             time_dim=8, num_visual_blocks=1, axes_dims=(8, 8, 16),

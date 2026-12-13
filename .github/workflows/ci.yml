@@ -3,14 +3,66 @@ name: CI
 on:
   push:
     branches: [main]
+    # The trigger used to be unconditional, so every push ran the whole
+    # seven-job suite (~40 runner-minutes) even when the change could not
+    # possibly affect it. The list below is everything **no** job in this
+    # workflow reads:
+    #
+    # * `**.md` -- every markdown file in the repository (the whole of
+    #   `docs/` is markdown, and no job reads a document);
+    # * `.agents/**` -- the agent skills: markdown plus one Python helper
+    #   that no job runs;
+    # * `LICENSE`.
+    #
+    # Everything else -- `src/`, `tests/`, `examples/`, `tools/`,
+    # `shaders/`, `scripts/`, the workflow itself, `Cargo.toml` -- still
+    # triggers the suite, because a job does read it. A new top-level
+    # directory therefore triggers CI by default, which is the safe side
+    # to err on: a path filter that silently ignores a new directory is
+    # how a test file rots without anybody noticing (TODO-098).
+    paths-ignore:
+      - '**.md'
+      - '.agents/**'
+      - 'LICENSE'
   pull_request:
     branches: [main]
+    paths-ignore:
+      - '**.md'
+      - '.agents/**'
+      - 'LICENSE'
   # A branch that is not a pull request can still be checked on its own.
   workflow_dispatch:
 
+# A pull request that is pushed again makes the previous run's result
+# worthless: it tested a commit that no longer exists, and it costs a full
+# suite either way. Cancelling it is the difference between paying for one
+# run and paying for two (2026-12-12: two of the twelve runs in this
+# repository's recent history were superseded this way, ~40 runner-minutes
+# each).
+#
+# The main pushes are deliberately **not** cancelled: each commit on main
+# gets its own check, because that run is the only place the merged tree
+# is tested (see the note in the `integration` job).
+concurrency:
+  # A pull request is one group by its number: a new push supersedes the
+  # previous run, and the previous run tested a commit that no longer
+  # exists, so cancelling it is the difference between paying for one run
+  # and paying for two (2026-12-12: two of the twelve runs in this
+  # repository's recent history were superseded this way, ~40 runner-minutes
+  # each).
+  #
+  # A push is one group by its **commit**, not by the branch: every commit on
+  # main gets its own check, because that run is the only place the merged
+  # tree is tested (see the note in the `integration` job). Grouping pushes
+  # by the branch instead would make them queue behind each other, and
+  # GitHub drops a queued run when a newer one arrives -- so the commit in
+  # the middle would never be checked.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   suite:
-    name: Full lib suite
+    name: Full unit suite
     # TODO-026: the filtered jobs below cover the modules they name, but
     # they never run the suite as a whole, so a regression that only shows
     # up in the full parallel load has nowhere to show up. The suite had
@@ -18,12 +70,16 @@ jobs:
     # once and reruns each failed test in isolation -- a test that fails
     # twice in a row fails the job, a test that passes the second time is
     # reported as flaky and does not block the merge.
+    #
+    # The suite is the lib target **and** the bin targets: `src/main.rs`
+    # carries the CLI's own dispatch tests (the architecture gates, the mode
+    # routing), and a `cargo test --lib` gate never ran them.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: The whole lib suite, with one retry per test
-        run: scripts/ci-lib-suite.sh
+      - name: The whole unit suite, with one retry per test
+        run: scripts/ci-suite.sh
       # TODO-098: `tests/inference_parity.rs` hosts the diagnostic instrument
       # -- the per-layer trace comparison against a scalar llama.cpp oracle.
       # It rotted once because nothing compiled it: the CLI contract moved
@@ -36,6 +92,80 @@ jobs:
       # this step does not claim to cover them.
       - name: The parity instrument's host still compiles
         run: cargo check --locked --features parity-trace --test inference_parity
+      # The one integration test file that is not in the integration
+      # suite's list: it is gated on the `parity-trace` feature, so
+      # without the feature it produces no test binary at all -- which
+      # means it was never compiled *or* run anywhere. With the feature
+      # its contract check runs without a checkpoint; only its two
+      # weighted reference traces stay ignored.
+      - name: The integration test that needs the parity-trace feature
+        env:
+          CI_SUITE_TARGETS: "--test nemotron3_nano_moe"
+          CI_SUITE_FEATURES: parity-trace
+        run: scripts/ci-suite.sh
+
+  integration:
+    name: Weight-free integration tests
+    # TODO-026: the `suite` job above only runs the package's own unit
+    # tests. The 192 files under `tests/` are integration tests, and until
+    # now CI named nine of them explicitly -- the rest were never compiled,
+    # let alone run. That is how `tests/inference_parity.rs` rotted, and it
+    # is how twelve of them sat red in a clean checkout: nothing had run
+    # them since they were written.
+    #
+    # The list in `scripts/ci-integration-suite.sh` is every integration
+    # test file except the one that needs the `parity-trace` feature. The
+    # checkpoint-gated ones skip at runtime -- a runner has no `models/`
+    # directory -- so what this job costs is the build, and that is why the
+    # debug info is stripped: an unstripped integration-test binary of this
+    # crate is ~400 MB, and 191 of them would fill the runner's disk.
+    runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_STRIP: debuginfo
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: The integration tests that need no checkpoint
+        run: scripts/ci-integration-suite.sh
+
+  python:
+    name: Python tool tests
+    # `tools/` holds 106 test files and the CI named 25 of them. The other
+    # 81 were never run, and some of them were red -- nobody knew, because
+    # nothing had run them since they were written. The list is frozen in
+    # `scripts/ci-python-suite.sh`, which now covers all 81.
+    #
+    # The converter files are collected by **pytest**: three of them are
+    # pytest style (`@pytest.mark.parametrize`, `tmp_path`), and under
+    # unittest they either collected nothing or ran one case out of many.
+    # pytest runs the unittest style classes as well, and finds 442 tests
+    # where unittest found 371.
+    #
+    # The dependencies are the ones the list needs, measured by importing
+    # every file rather than by guessing from their names: numpy, torch's
+    # **CPU** wheel (it builds synthetic fixtures, nothing runs on a
+    # device), gguf, safetensors, pytest, onnx, pillow, scipy, einops and
+    # transformers. The CPU wheel is the reason for the explicit index:
+    # PyPI's default torch pulls the CUDA build, which is several
+    # gigabytes.
+    #
+    # `transformers` is pinned to **5.2.0**, and the pin is load bearing:
+    # the Qwen3-VL oracle calls `get_rope_index(input_ids, image_grid_thw)`
+    # -- 5.3.0 added `mm_token_type_ids` to that signature and the oracle
+    # stops matching -- while the THX-02 oracle needs the `qwen3_5` config
+    # class, which only exists from 5.2.0 on. 5.2.0 is the one version
+    # that satisfies both. `diffusers` is deliberately absent: the only
+    # test that needs it also needs the reference wheel, so it skips.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: The converter and oracle tests that no job ran
+        run: |
+          python3 -m venv target/python-ci-venv
+          target/python-ci-venv/bin/pip install --no-cache-dir --upgrade pip
+          target/python-ci-venv/bin/pip install --no-cache-dir numpy==2.3.4 pytest gguf safetensors onnx==1.23.2 pillow scipy einops transformers==5.2.0
+          target/python-ci-venv/bin/pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch
+          CI_PYTHON=target/python-ci-venv/bin/python scripts/ci-python-suite.sh
 
   fmt:
     name: Rustfmt
@@ -237,21 +367,10 @@ jobs:
             exit 1
           fi
           test_bin=$(python3 -c 'import json; print(next(r["executable"] for line in open("target/aarch64-test-build.jsonl") if (r := json.loads(line)).get("executable") and r["target"]["kind"] == ["lib"]))')
-          RMI_REQUIRE_DOTPROD=1 qemu-aarch64 -L /usr/aarch64-linux-gnu -cpu max "$test_bin" ops::quant::neon_parity --test-threads=1
-          RMI_REQUIRE_DOTPROD=1 qemu-aarch64 -L /usr/aarch64-linux-gnu -cpu max "$test_bin" ops::quant::iq_tables --test-threads=1
-          # The F32 NEON kernels (per-token and the token-tiled batched one)
-          # are bit-comparison tests against the scalar reference and against
-          # the per-token loop, so they run the same way on the emulator.
-          RMI_REQUIRE_DOTPROD=1 qemu-aarch64 -L /usr/aarch64-linux-gnu -cpu max "$test_bin" ops::kernel::f32::neon --test-threads=1
-          # The F32 x Q8_0 NEON kernel has its own module, and it was the one
-          # F32 kernel the emulator job never ran: the `f32::neon` filter
-          # above does not match `f32::neon_q8`.
-          RMI_REQUIRE_DOTPROD=1 qemu-aarch64 -L /usr/aarch64-linux-gnu -cpu max "$test_bin" ops::kernel::f32::neon_q8 --test-threads=1
-          # The ggml-parity F32 reductions (four accumulators plus a pairwise
-          # tree) are a different arithmetic contract from the default F32
-          # path, and only the aarch64 build has the NEON variant of them.
-          RMI_REQUIRE_DOTPROD=1 qemu-aarch64 -L /usr/aarch64-linux-gnu -cpu max "$test_bin" ops::matmul::neon_tests::neon_dot_f32_matches_ggml_four_accumulator_reduction --test-threads=1
-          RMI_REQUIRE_DOTPROD=1 qemu-aarch64 -L /usr/aarch64-linux-gnu -cpu max "$test_bin" ops::matmul::neon_tests::neon_f16_attention_dot --test-threads=1
+          # The list of filters, and the check that every test module which
+          # only exists on aarch64 is covered by one of them, live in the
+          # script: `scripts/ci-aarch64-suite.sh`.
+          scripts/ci-aarch64-suite.sh "$test_bin"
 
   bigendian:
     name: big-endian compile gate
@@ -440,8 +559,16 @@ jobs:
       # the suite as a whole, which is where the regressions that only show
       # up under the full parallel load live (TODO-026). The device tests
       # that need a real accelerator skip themselves on a software ICD.
-      - name: The whole lib suite on Lavapipe
+      - name: The whole unit suite on Lavapipe
         run: |
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
           test -n "$VK_DRIVER_FILES"
-          CI_SUITE_FEATURES=vulkan scripts/ci-lib-suite.sh
+          CI_SUITE_FEATURES=vulkan scripts/ci-suite.sh
+      # The examples' own tests. `cargo test` does not run an example's
+      # tests -- an example is a different kind of target -- so the 15
+      # tests inside four examples were never compiled, let alone run.
+      # They are the checkers' own logic (a tolerance comparison, a
+      # benchmark summary, an argument parser), so a broken one of them
+      # means the tool the device work is measured with is wrong.
+      - name: The examples' own tests
+        run: scripts/ci-examples-suite.sh

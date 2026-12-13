@@ -24,6 +24,7 @@ shader_names=(
     cached_attention
     q4_0_matmul
     q4_0_matmul_tiled_dp4a
+    q4_0_matmul_tiled_dp4a_add
     q4_0_matvec_dp4a
     q4_0_folded_matmul
     q4_0_folded_matmul_dp4a

@@ -12,7 +12,6 @@
 use crate::core::tensor::{GGMLType, MetaValue, TensorSource};
 use crate::core::thread_pool::ComputePool;
 use crate::core::tokenizer::BPETokenizer;
-use crate::ops::bf16_to_f32;
 use crate::ops::kernel::{Kernel, QuantizedTensor, Weight};
 use std::sync::Arc;
 
@@ -74,31 +73,16 @@ pub fn get_f32_tensor<S: TensorSource + ?Sized>(
     name: &str,
     expected_len: usize,
 ) -> Vec<f32> {
-    let info = source
-        .tensor_info(name)
-        .unwrap_or_else(|| panic!("tensor {name} not found"));
-    let bytes = source
-        .tensor_slice(name)
-        .unwrap_or_else(|| panic!("slice {name} not found"));
-    let mut output = vec![0.0; expected_len];
-    match info.ggml_type {
-        GGMLType::F32 => {
-            for (value, chunk) in output.iter_mut().zip(bytes.chunks_exact(4)) {
-                *value = f32::from_le_bytes(chunk.try_into().unwrap());
-            }
-        }
-        GGMLType::BF16 => {
-            for (value, chunk) in output.iter_mut().zip(bytes.chunks_exact(2)) {
-                *value = bf16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
-            }
-        }
-        other => panic!(
-            "qwen3::get_f32_tensor {name}: unsupported ggml_type {other:?}; \
-             expected F32/BF16 (F16 is reserved for BitNet-only paths \
-             under crate::models::bitnet::*)"
-        ),
-    }
-    output
+    // F32/BF16 only. F16 stays reserved for the BitNet-only paths under
+    // `crate::models::bitnet::*`, so the note belongs in the message the
+    // user sees.
+    crate::core::tensor::load_f32_tensor_as_or_panic(
+        source,
+        name,
+        expected_len,
+        crate::core::tensor::F32Storage::F32_BF16_BITNET,
+        "qwen3::get_f32_tensor",
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

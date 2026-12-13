@@ -5,8 +5,9 @@
 //! against the f32 input. 4-wide per inner loop, hsum via `vaddvq_f32`
 //! at row end.
 //!
-//! TODO-005: validate against the scalar reference in `super::scalar`
-//! once a CI target exposes aarch64.
+//! The scalar reference is checked on aarch64: the CI's aarch64 job runs
+//! this module's tests on the emulator (`scripts/ci-aarch64-suite.sh`), so
+//! the comparison against `super::scalar` happens on every push.
 
 #![cfg(target_arch = "aarch64")]
 

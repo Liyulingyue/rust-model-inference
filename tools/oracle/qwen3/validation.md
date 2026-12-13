@@ -135,6 +135,68 @@ cargo test --locked --features parity-trace --test inference_parity -- \
     --ignored --test-threads=1 --nocapture
 ```
 
+## The resident Vulkan decoder under the default KV format (2026-12-13)
+
+The resident decoder used to require an F16 KV cache, so the CLI default
+(`--kv-cache` is F32) could not reach it at all: `--compute vulkan` failed with
+`Qwen3 Vulkan currently requires F16 KV` and `--compute auto` fell back to the
+CPU. The device already implements the F32 KV contract
+(`kv_write_f32` + `attention_scores_f32` + `attention_values_f32_kv`), so both
+tiers now take it: `--compute vulkan` and `--compute auto` both run the F32
+cache on the device, and the session prints the size of the difference once.
+
+The difference is a rounding difference, not a wrong answer: float addition is
+not associative, so the device's compensated F32 attention and the CPU's
+AVX2/NEON FMA accumulation differ in the last bits. The acceptance criterion
+is the declared error metric (the model contract: relative L2 <= 0.05 plus the
+16-step greedy probe), not bit identity.
+
+Host: Windows, i7-13700K, **NVIDIA GeForce RTX 3060 Ti** (driver 32.0.16.1088).
+Model: `models/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q8_0.gguf`. Greedy (`--temp 0`),
+`--threads 8`, prompt *"Explain in a few sentences why the sky is blue."*,
+`--max-tokens 128`.
+
+| Path | Generation | End to end | Text vs the CPU |
+|---|---|---|---|
+| CPU, F32 KV (the default) | 33.8 t/s | 30.6 tok/s | reference |
+| CPU, F16 KV | 35.2 t/s | 32.0 tok/s | same text (49 tokens) |
+| Vulkan, F16 KV | 52.3 t/s | 46.6 tok/s | same text, **bitwise** (the F16 attention reduction is the CPU's) |
+| Vulkan, F32 KV | **58.9 t/s** | **51.9 tok/s** | same text (49 tokens); a 128-token generation diverges after ~90 tokens |
+
+The contract probe (`RMI_MODEL_CONTRACT=1`) reports, for the F32 KV path:
+
+```text
+[contract] KV alignment: ... relative_l2=1.269211e-2
+[contract] logits alignment: ... relative_l2=1.865879e-2
+```
+
+Both stay inside the repository's model contract (`relative L2 <= 0.05`) and the
+16-step greedy probe keeps the same tokens. The deviation is not a defect in
+the KV write: the cache holds the same values, but the device reduces the F32
+attention with a Kahan sum while the CPU reduces it with an AVX2/NEON FMA
+accumulation. The F16 path has the same reduction-mode plumbing as the CPU
+(`attention_dot_mode` picks 8/16/32 lanes from the host capability), which is
+why it stays bitwise identical. `docs/develop/TODO.md` TODO-101 tracks the F32
+side of that.
+
+Reproduce with:
+
+```sh
+cargo build --profile release-fast --features vulkan --bin rust-model-inference
+for kv in f32 f16; do
+  for compute in cpu vulkan; do
+    ./target/release-fast/rust-model-inference.exe \
+      --model models/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q8_0.gguf \
+      --prompt "Explain in a few sentences why the sky is blue." \
+      --max-tokens 128 --temp 0 --threads 8 --compute "$compute" --kv-cache "$kv"
+  done
+done
+RMI_MODEL_CONTRACT=1 ./target/release-fast/rust-model-inference.exe \
+  --model models/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q8_0.gguf \
+  --prompt "Explain in a few sentences why the sky is blue." \
+  --max-tokens 128 --temp 0 --threads 8 --compute vulkan --kv-cache f32
+```
+
 ## Limits
 
 * Only `Qwen3-0.6B` is covered; the other Qwen3 sizes do not inherit this
@@ -148,3 +210,11 @@ cargo test --locked --features parity-trace --test inference_parity -- \
 * The per-layer trace comparison covers layers 0-2 of the engine side
   (`RMI_QWEN3_TRACE_LAYERS=0,1,2`); the first divergence is in layer 0, so the
   later numbers are propagation, not new divergences.
+* The Vulkan numbers cover the 0.6B Q8_0 on one RTX 3060 Ti. They are not a
+  property of the model: on the aarch64 host in `docs/develop/TODO.md`
+  TODO-031 the resident decoder loses to the CPU, so the speedup is a
+  device-and-host fact.
+* The F32 KV device path is inside the model contract but not bitwise equal
+  to the CPU, so a long greedy generation can diverge from the CPU answer
+  (measured: after ~90 tokens). The F16 KV path is bitwise equal and is the
+  one to use when the answer has to match the CPU exactly.
