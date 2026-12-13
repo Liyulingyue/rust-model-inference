@@ -1,5 +1,7 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_control_flow_attributes : require
+#include "f16_rounding.glsl"
 // One warp; each staged key serves sixteen queries.
 layout(local_size_x = 32) in;
 layout(std430, binding = 0) buffer Arena { uint data[]; } arena;
@@ -11,6 +13,14 @@ layout(push_constant) uniform PC {
     // `window x window` block of the `grid`-wide patch grid matches its own,
     // which is the vit_merger's block-diagonal mask.
     uint window; uint grid;
+    /// Stride of one query row in the Q source. The DiT keeps Q interleaved
+    /// with K and V in one projection, so its rows are further apart than
+    /// `q_heads * dim`.
+    uint q_stride;
+    /// Nonzero when the query and key values are rounded to F16 before the
+    /// dot product. The CPU path does that, so a device path that claims to
+    /// match it has to.
+    uint round_f16;
 } pc;
 const uint QUERIES = 16u;
 shared float query_stage[QUERIES][128];
@@ -27,8 +37,13 @@ void main() {
     for (uint i = lane; i < QUERIES * 128u; i += 32u) {
         uint row = query_base + i / 128u;
         uint d = i % 128u;
-        query_stage[i / 128u][d] = row < pc.queries && d < pc.dim
-            ? uintBitsToFloat(arena.data[pc.q_word + (row * pc.q_heads + head) * pc.dim + d]) : 0.0;
+        float query_value = 0.0;
+        if (row < pc.queries && d < pc.dim) {
+            query_value =
+                uintBitsToFloat(arena.data[pc.q_word + row * pc.q_stride + head * pc.dim + d]);
+            if (pc.round_f16 != 0u) query_value = round_f16_rte(query_value);
+        }
+        query_stage[i / 128u][d] = query_value;
     }
     if (lane < QUERIES) { maximum[lane] = -3.402823466e38; normalizer[lane] = 0.0; }
     vec4 output_value[QUERIES];
@@ -42,7 +57,11 @@ void main() {
             vec4 value = vec4(0.0);
             for (uint j = 0u; j < 4u; j++) {
                 if (key + j < pc.keys && d < pc.dim) {
-                    value[j] = uintBitsToFloat(arena.data[pc.k_word + ((key + j) * pc.kv_heads + kv_head) * pc.dim + d]);
+                    float key_value = uintBitsToFloat(
+                        arena.data[pc.k_word + ((key + j) * pc.kv_heads + kv_head) * pc.dim + d]
+                    );
+                    if (pc.round_f16 != 0u) key_value = round_f16_rte(key_value);
+                    value[j] = key_value;
                 }
             }
             stage[i] = value;

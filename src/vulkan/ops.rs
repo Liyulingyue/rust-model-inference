@@ -4212,6 +4212,8 @@ impl AttentionRuntime {
             spec,
             window,
             grid,
+            spec.query_heads * spec.head_dim,
+            false,
         )?;
         commands.submit_and_wait()?;
         output.copy_from_slice(self.ops.read_f32(self.output, output.len())?);
@@ -4232,6 +4234,8 @@ impl Qwen3Ops<'_> {
         spec: crate::ops::nn::AttentionSpec,
         window: u32,
         grid: u32,
+        q_stride: usize,
+        round_f16: bool,
     ) -> Result<(), VulkanError> {
         require_online_attention(self.context)?;
         if spec.query_tokens == 0
@@ -4271,6 +4275,8 @@ impl Qwen3Ops<'_> {
             u32::from(spec.causal),
             window,
             if window == 0 { 1 } else { grid },
+            as_u32(q_stride, "attention Q stride")?,
+            u32::from(round_f16),
         ];
         let dispatch = row_dispatch(
             spec.query_tokens
@@ -7460,7 +7466,49 @@ impl<'a> Qwen3Ops<'a> {
         Ok(())
     }
 
+    /// Copy the DiT's K and V halves of the interleaved QKV projection into
+    /// the K and V caches.
+    ///
+    /// The projection holds `[q | k | v]` per row, with the rows `source_stride`
+    /// apart, and the caches are laid out `[position][head][dim]`. Both the
+    /// two-pass attention and the online one read the caches, so both need
+    /// this first.
     #[allow(clippy::too_many_arguments)]
+    fn record_dit_kv_write(
+        &self,
+        commands: &TokenCommands<'_>,
+        kv_source: ArenaRegion,
+        cache_k: ArenaRegion,
+        cache_v: ArenaRegion,
+        scratch: ArenaRegion,
+        source_stride: usize,
+        q_heads: usize,
+        head_dim: usize,
+        rows: usize,
+    ) -> Result<(), VulkanError> {
+        let kv_count = q_heads
+            .checked_mul(head_dim)
+            .ok_or(VulkanError::OutOfMemory)?;
+        let k = kv_source.shifted(q_heads * head_dim * 4);
+        let v = kv_source.shifted(2 * q_heads * head_dim * 4);
+        self.record_kv_write_rows(
+            commands,
+            k,
+            v,
+            cache_k,
+            cache_v,
+            scratch,
+            scratch,
+            0,
+            0,
+            1,
+            rows,
+            kv_count,
+            rows,
+            source_stride,
+        )
+    }
+
     /// Scores for the DiT, which keeps q, k and v interleaved in one
     /// projection output and needs the cooperative kernel.
     ///
@@ -7483,28 +7531,52 @@ impl<'a> Qwen3Ops<'a> {
         head_dim: usize,
         rows: usize,
     ) -> Result<(), VulkanError> {
+        self.record_dit_kv_write(
+            commands,
+            kv_source,
+            cache_k,
+            cache_v,
+            scratch,
+            source_stride,
+            q_heads,
+            head_dim,
+            rows,
+        )?;
+        self.record_dit_scores(
+            commands,
+            kv_source,
+            cache_k,
+            cache_v,
+            scores,
+            source_stride,
+            q_heads,
+            kv_heads,
+            head_dim,
+            rows,
+        )
+    }
+
+    /// Record the DiT's score matrix.
+    ///
+    /// The K cache has to be filled first; `record_dit_kv_write` does that.
+    #[allow(clippy::too_many_arguments)]
+    fn record_dit_scores(
+        &self,
+        commands: &TokenCommands<'_>,
+        kv_source: ArenaRegion,
+        cache_k: ArenaRegion,
+        cache_v: ArenaRegion,
+        scores: ArenaRegion,
+        source_stride: usize,
+        q_heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        rows: usize,
+    ) -> Result<(), VulkanError> {
         require_tiled_attention(self.context)?;
         let kv_count = q_heads
             .checked_mul(head_dim)
             .ok_or(VulkanError::OutOfMemory)?;
-        let k = kv_source.shifted(q_heads * head_dim * 4);
-        let v = kv_source.shifted(2 * q_heads * head_dim * 4);
-        self.record_kv_write_rows(
-            commands,
-            k,
-            v,
-            cache_k,
-            cache_v,
-            scratch,
-            scratch,
-            0,
-            0,
-            1,
-            rows,
-            kv_count,
-            rows,
-            source_stride,
-        )?;
         let sequence_length = rows;
         let score_count = q_heads
             .checked_mul(sequence_length)
@@ -7717,12 +7789,60 @@ impl<'a> Qwen3Ops<'a> {
         head_dim: usize,
         rows: usize,
     ) -> Result<(), VulkanError> {
-        self.record_diy_attention_scores(
+        // The K and V caches have to be filled from the interleaved QKV
+        // projection before either path reads them.
+        self.record_dit_kv_write(
             commands,
             kv_source,
             cache_k,
             cache_v,
             scratch,
+            source_stride,
+            q_heads,
+            head_dim,
+            rows,
+        )?;
+        // The online-softmax kernel never materialises the score matrix, so
+        // the attention stops moving two gigabytes per block through DRAM --
+        // the single largest cost left on the device path. Its running max
+        // and rescale change the reduction order, so the device path's output
+        // changes: that is a numerical contract change rather than a
+        // speedup, and it stays behind a flag.
+        if zimage_online_attention_enabled() {
+            let spec = crate::ops::nn::AttentionSpec {
+                query_tokens: rows,
+                key_tokens: rows,
+                query_heads: q_heads,
+                key_value_heads: kv_heads,
+                head_dim,
+                causal: false,
+                scale: 1.0 / (head_dim as f32).sqrt(),
+            };
+            // A device that cannot run the kernel falls back to the two-pass
+            // path rather than failing the whole step.
+            if self
+                .record_online_attention(
+                    commands,
+                    kv_source,
+                    cache_k,
+                    cache_v,
+                    output,
+                    spec,
+                    0,
+                    0,
+                    source_stride,
+                    true,
+                )
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
+        self.record_dit_scores(
+            commands,
+            kv_source,
+            cache_k,
+            cache_v,
             scores,
             source_stride,
             q_heads,
@@ -9196,6 +9316,25 @@ fn kquant_tiled_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
         std::env::var("RMI_GPU_KQUANT_TILED")
+            .ok()
+            .map(|value| value != "0")
+            .unwrap_or(false)
+    })
+}
+
+/// Whether the DiT's attention runs the online-softmax kernel.
+///
+/// The kernel never materialises the score matrix, which is where the
+/// attention's time goes: the matrix is `rows x heads x rows` floats -- two
+/// gigabytes at 4096 rows -- and the scores, the softmax and the value
+/// reduction walk it four times per block. The kernel's running max and
+/// rescale change the reduction order, so the device path's output changes.
+/// It is a numerical contract change, not a speedup, and it is off by
+/// default.
+pub(crate) fn zimage_online_attention_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("RMI_ZIMAGE_ONLINE_ATTENTION")
             .ok()
             .map(|value| value != "0")
             .unwrap_or(false)

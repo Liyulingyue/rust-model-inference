@@ -591,6 +591,103 @@ attention 都是 kernel 级的工作（改 tile 结构会改归约顺序，上 t
 
 ---
 
+## 11. 在线 softmax 的 attention（2026-12-13，数值契约变更）
+
+> 第 10.6 节说「剩下唯一的大赢法要改数值契约」，这一节是它的评估。
+> **它不是性能优化，是数值契约变更**，所以按画质门限验收而不是按 md5 门限。
+
+### 11.1 为什么是它
+
+第 10.5 节量出来的：attention 的 score 矩阵是 `rows × heads × rows` 的 f32，
+4096 token 时 2.01 GiB，每个 block 走四趟，240 个 block 合计 1.92 TiB，
+跑在 183 GB/s = DRAM 上限的 80%，算术只占约 1 s。
+
+仓库里**已经有**这个 kernel（`shaders/glsl/attention_online.comp`，
+`AttentionMode::OnlineF32`），它一次 dispatch 里把「算分数 → softmax → 取 value」
+做完，**不物化 score 矩阵** ⇒ 那 1.92 TiB 直接消失。它此前没有任何模型选用。
+
+### 11.2 接线：三个契约差异
+
+把它接到 DiT 上要改三处，每一处都是**契约**而不是调度：
+
+1. **Q 的行步长**。在线 kernel 原先按 `(row * q_heads + head) * dim` 读 Q，
+   而 DiT 的 Q 交错在 QKV 投影里（行步长 11520 = QKV_WIDTH）。加了 `q_stride`
+   push 槽，与 DiT 已有的 tiled scores kernel 做法一致。
+2. **F16 舍入**。两趟路径把 Q 与 K 舍入到 F16 再做点积（`round_f16_rte`），
+   CPU 路径也是（`sum += round_f16(q[d]) * round_f16(k[d])`）。在线 kernel
+   直接读 F32 ⇒ 加了可选的 `round_f16` 开关，DiT 这一路打开。
+3. **K/V 缓存要先写**。两趟路径的 `record_diy_attention_scores` 顺带把 K/V
+   从 QKV 投影写进缓存（`record_kv_write_rows`）。**在线分支一开始漏了这一步**，
+   读的是垃圾缓存 ⇒ PSNR 只有 8.50 dB（整张图完全不一样）。把 KV 写抽成
+   `record_dit_kv_write`，两条路径共用，问题消失。
+
+另外把 `record_diy_attention_scores` 拆成 `record_dit_kv_write` +
+`record_dit_scores`，这样在线路径失败时可以**回退**到两趟路径而不是让整步失败
+（设备共享内存不足 27 KiB 时 `require_online_attention` 会拒绝）。
+
+### 11.3 数值契约的完整对照
+
+| | 两趟路径 | 在线 kernel |
+|---|---|---|
+| Q / K | 舍入到 F16 | 舍入到 F16（DiT 这一路打开 `round_f16`）|
+| 分数 | F32 的点积 × scale | 同 |
+| softmax | 先求最大值，再 `exp_accurate(score - max)`，补偿求和 | running max + rescale，GLSL 的 `exp`，朴素 f32 累加 |
+| 概率 | 归一化后**舍入到 F16** 写回 | 保持 F32 |
+| V | 舍入到 F16 | 保持 F32 |
+| 归约顺序 | 树形 + 补偿求和 | running max 的 rescale |
+
+四处差异（`exp` vs `exp_accurate`、概率与 V 的舍入、归约顺序）都是小量，
+实测出来也就是下面那张表的量级。
+
+### 11.4 画质门限与结果
+
+门限沿用仓库既有的那条：**A↔D 没有比 A↔B 更差**（设备 attention 的偏差仍然
+落在 GPU 路径本来就有偏差之内）。A = 纯 CPU 渲染，B = GPU 路径 + CPU attention，
+C = GPU 路径 + 两趟 attention，D = GPU 路径 + 在线 attention。
+
+| 对比 | mean\|Δ\| | PSNR |
+|---|---:|---:|
+| A↔B | 2.5546 | 33.89 dB |
+| A↔C | 2.4666 | 34.47 dB |
+| **A↔D** | **2.6455** | **34.21 dB** |
+| C↔D | 3.2576 | 32.38 dB |
+| B↔D | 2.5104 | 33.69 dB |
+
+**A↔D（34.21 dB）> A↔B（33.89 dB）** ⇒ 门限通过。相对现状的 A↔C 低 0.26 dB。
+
+### 11.5 速度
+
+同一个二进制切开关、交替 A/B 各三轮（aarch64 GB10，512×512 / 8 步 / seed 42）：
+
+| | attention | denoise | 端到端 |
+|---|---:|---:|---:|
+| 两趟（`RMI_ZIMAGE_ONLINE_ATTENTION=0`） | 10 577 / 10 586 / 10 578 ms | 39 586 / 39 606 / 39 861 ms | 43 261 / 43 088 / 43 529 ms |
+| 在线（`=1`） | 7 093 / 7 039 / 7 045 ms | 36 199 / 36 251 / 36 206 ms | 39 797 / 39 718 / 39 729 ms |
+| **差** | **−33.3%** | **−8.7%** | **−8.2%** |
+
+PNG 的 md5：两趟与开关未设时都是 `e00a8c9c644f`（逐位不变），在线是
+`7a810c48fc44`（三轮一致）。单测 2390 passed / 9 failed / 375 ignored，
+9 个是既有的 aarch64 失败，零新增。
+
+### 11.6 结论与代价
+
+**收益**：attention −33.3%，端到端 −8.2%（在已有三笔提速的基线上再 −8.2%）。
+
+**代价**：设备路径的输出变了。这是**数值契约变更**，不是性能开关，所以：
+
+- **默认关**（`RMI_ZIMAGE_ONLINE_ATTENTION=0`）。仓库的规矩是「设备路径要 opt-in、
+  默认关闭，验收走统计口径」。
+- 设备不支持时**自动回退**到两趟路径。
+- 需要与 CPU 输出逐位对拍时，用 `RUST_GPU_ATTENTION=0`（把 attention 放回 CPU），
+  在线 kernel 不参与。
+
+**没有达到第 10.6 节的乐观估计**（当时估 2–3 s，实测 7.1 s）。原因是在线 kernel
+此时是**算术受限**的：它把 1.92 TiB 的搬运换成了 64.4 G FMA/block 的实打实计算
+（4096 query × 4096 key × 128 dim × 30 head），这台机器上约 4.5 TFLOP/s。
+要再往下走就得改 kernel 的分块结构（那是改归约顺序），或者改 tile 形状。
+
+---
+
 ## 附：与本轮相关但属于其它模型的结论
 
 - **YuE2 GPU**：AR session 已实现（`362d5fa`）但比 CPU 慢 20×，根因是 k-quant

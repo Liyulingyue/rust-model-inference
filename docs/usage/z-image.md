@@ -447,6 +447,7 @@ Q8 主栈、F16 refiner 与 QKV），**GPU 路径从来就不是逐位精确的*
 | `RUST_GPU_F16_REF` | `1` | `0` 把 refiner 栈放回 CPU |
 | `RUST_GPU_TILED` | `1` | `0` 关掉 Q8_0 tiled matmul |
 | `RMI_GPU_Q8_TRANSPOSED` | `0` | `1` 把 DiT 主干的 Q8_0 权重换成 transposed 设备布局（**默认关，见下**）|
+| `RMI_ZIMAGE_ONLINE_ATTENTION` | `0` | `1` 让 DiT attention 走在线 softmax 的融合 kernel（**默认关，见下**）|
 | `RUST_GPU_DIAG` | 关 | 打印每步 GPU 上的 block / dispatch 数 |
 | `RUST_GPU_TEXT` | `0` | `1` 把 Qwen3 文本编码器的投影放回 GPU（**默认关，见下**）|
 
@@ -466,6 +467,50 @@ Q8 主栈、F16 refiner 与 QKV），**GPU 路径从来就不是逐位精确的*
   逐位相同。证据与推导见本文件的「Q8_0 权重的 transposed 布局（2026-12-13）」。
 - 换布局要多花一次上传时间（约 9 GB/s 的 gather+scatter），对 8 步的短跑是
   划算的，对长跑更划算。
+
+#### ⚠️ 在线 softmax 的 attention 默认关（这是数值契约变更，不是性能开关）
+
+`RMI_ZIMAGE_ONLINE_ATTENTION=1` 让 DiT 的 attention 走**在线 softmax** 的融合
+kernel（`shaders/glsl/attention_online.comp`）：它**不物化 score 矩阵**，一次
+dispatch 里把「算分数 → softmax → 取 value」做完。
+
+为什么值得做：score 矩阵是 `rows × heads × rows` 的 f32 —— 4096 token 时
+**2.01 GiB**，每个 block 要走四趟（写分数、softmax 读+写、values 再读），
+240 个 block 合计 **1.92 TiB**，跑在 183 GB/s = 这台机器 DRAM 上限的 80%。
+attention 的算术只占其中约 1 s，剩下全是搬矩阵。
+
+**它会改变设备路径的输出**，所以默认关：
+
+| 对比（同 seed，512×512，8 步） | mean\|Δ\| | PSNR |
+|---|---|---|
+| A↔B（CPU vs GPU+CPU attention） | 2.55 | 33.89 dB |
+| A↔C（CPU vs GPU+两趟 attention，即现状） | 2.47 | **34.47 dB** |
+| **A↔D（CPU vs GPU+在线 attention）** | **2.65** | **34.21 dB** |
+| C↔D（两趟 vs 在线） | 3.26 | 32.38 dB |
+
+（A = 纯 CPU 渲染，B = GPU 路径 + CPU attention，C = GPU 路径 + 两趟 attention，
+D = GPU 路径 + 在线 attention。）
+
+**门限用的是「A↔D 没有比 A↔B 更差」** —— 也就是设备 attention 的偏差仍然落在
+GPU 路径本来就有偏差之内，没有新增代价。实测 **34.21 dB > 33.89 dB** ✓ 通过；
+相对现状的 A↔C 只低 0.26 dB。
+
+速度（同一个二进制切开关、交替 A/B 各三轮，aarch64 GB10）：
+
+| | attention | denoise | 端到端 |
+|---|---:|---:|---:|
+| 两趟（`=0`） | 10 580 ms | 39 684 ms | 43 293 ms |
+| **在线（`=1`）** | **7 059 ms** | **36 219 ms** | **39 748 ms** |
+| | **−33.3%** | **−8.7%** | **−8.2%** |
+
+开关未设时 PNG 的 md5 与历史一致（`e00a8c9c644f`），**默认路径逐位不变**。
+
+差异的来源：在线 kernel 用 running max + rescale 的归约顺序，用 GLSL 的 `exp`
+而不是两趟路径的 `exp_accurate`，概率与 V 不再舍入到 F16。数值上都不大，
+但它们是**数值契约变更**，所以这一项按画质门限验收而不是按 md5 门限。
+
+设备不支持这个 kernel（共享内存不足 27 KiB）时会**自动回退到两趟路径**，
+不会让整步失败。证据与推导见 [状态与性能](../develop/ZIMAGE_STATUS.md) 第 11 节。
 
 #### ⚠️ Qwen3 文本编码器默认在 CPU 上跑
 
