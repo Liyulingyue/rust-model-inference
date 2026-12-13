@@ -84,6 +84,12 @@ const Q4_0_FOLDED_MATMUL_DP4A_SHADER: &[u8] =
 /// k-block) and reused across a tile of tokens.
 const Q4_0_MATMUL_TILED_SHADER: &[u8] =
     include_bytes!("../../shaders/bin/q4_0_matmul_tiled_dp4a.spv");
+/// The same kernel with the unfused accumulate, for the hosts whose CPU
+/// reduction does not contract. The accumulate is a uniform branch inside the
+/// token loop, and the Q8_0 path measures that branch at about 40% of the
+/// kernel, so the two reductions are two shaders here as well.
+const Q4_0_MATMUL_TILED_ADD_SHADER: &[u8] =
+    include_bytes!("../../shaders/bin/q4_0_matmul_tiled_dp4a_add.spv");
 const Q4_1_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/q4_1_matmul.spv");
 const Q4_K_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/q4_k_matmul.spv");
 const IQ4_XS_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/iq4_xs_matmul.spv");
@@ -406,6 +412,9 @@ const IQ4_NL_MATMUL: usize = 94;
 const Q4_0_MATVEC_DP4A: usize = 95;
 const QWEN35_ATTENTION_ONLINE: usize = 96;
 const Q4_0_FOLDED_MATMUL: usize = 97;
+/// The unfused Q4_0 accumulate. It is appended to the operator table, so it
+/// takes the next index.
+const Q4_0_MATMUL_TILED_ADD: usize = 98;
 
 fn silu_exp_mode(approximate: bool) -> u32 {
     if !approximate {
@@ -599,6 +608,7 @@ const OPERATOR_SHADER_NAMES: [&str; OPERATOR_SHADERS.len()] = [
     "q4_0_matvec_dp4a",
     "qwen35_attention_online",
     "q4_0_folded_matmul",
+    "q4_0_matmul_tiled_dp4a_add",
 ];
 
 /// True when the ordered dispatch log is being collected.
@@ -724,7 +734,7 @@ pub fn dump_dispatch_trace() {
     }
 }
 
-const OPERATOR_SHADERS: [&[u8]; 98] = [
+const OPERATOR_SHADERS: [&[u8]; 99] = [
     QUANTIZE_Q8_0_SHADER,
     QUANTIZE_Q8_K_SHADER,
     Q8_MATMUL_GROUPED_SHADER,
@@ -823,6 +833,7 @@ const OPERATOR_SHADERS: [&[u8]; 98] = [
     Q4_0_MATVEC_DP4A_SHADER,
     QWEN35_ATTENTION_ONLINE_SHADER,
     Q4_0_FOLDED_MATMUL_SHADER,
+    Q4_0_MATMUL_TILED_ADD_SHADER,
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -6058,7 +6069,15 @@ impl<'a> Qwen3Ops<'a> {
         // The transposed layout has its own twin of every tiled kernel:
         // the arithmetic is the same, only the weight bytes sit elsewhere.
         let tiled_pipeline = if format == GpuWeightFormat::Q4_0 {
-            Q4_0_MATMUL_TILED
+            // The accumulate is a uniform branch inside the token loop, and
+            // the mode is known on the host: the two reductions are two
+            // shaders, so the branch never runs. The Q8_0 path measures the
+            // branch at about 40% of its kernel.
+            if q8_dot_mode() == 8 {
+                Q4_0_MATMUL_TILED
+            } else {
+                Q4_0_MATMUL_TILED_ADD
+            }
         } else {
             match (
                 q8_dot_mode(),
@@ -13088,6 +13107,11 @@ mod tests {
                 Q4_0_FOLDED_MATMUL,
                 "q4_0_folded_matmul",
                 Q4_0_FOLDED_MATMUL_SHADER,
+            ),
+            (
+                Q4_0_MATMUL_TILED_ADD,
+                "q4_0_matmul_tiled_dp4a_add",
+                Q4_0_MATMUL_TILED_ADD_SHADER,
             ),
         ];
 
