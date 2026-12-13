@@ -8,8 +8,13 @@ argmax 提交整块。
 本次适配的范围是**官方 BF16 safetensors + GGUF BF16/Q4_0 + CPU CLI/HTTP + Q4_0 的
 Vulkan 持久设备图**。它验证了权重契约、tokenizer、34 层前向、块采样、GGUF 转换、
 CLI/HTTP 入口和真实权重端到端输出；官方 PyTorch 的 2-step token 级 oracle 逐个相同，
-状态为 `Verified`。未覆盖的是官方对照的 64 步（官方要 8–9 小时）、Q4_K_M 导出
-（转换器已实现但参考量化太慢）和逐 logit oracle；JEV/embedding 不适用。
+状态为 `Verified`。未覆盖的是官方对照的 64 步、Q4_K_M 导出（转换器已实现但参考量化太慢）
+和逐 logit oracle；JEV/embedding 不适用。
+
+**官方的 64 步对照是有意不跑的**：它要 8–9 小时 CPU，换来的结论可以推出来——官方实现
+就是这套 sampler，它的 2 步输出我们已经逐 token 验证过，而 64 步时 CPU BF16、Q4_0 CPU 和
+Q4_0 Vulkan 三条路径的 9 个 reply token 完全相同。这个格子留白，不是不做，是投入产出
+不成立。
 
 ## 固定输入
 
