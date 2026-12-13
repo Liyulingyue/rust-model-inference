@@ -790,6 +790,14 @@ fn run_moe(
             }
         }
     }
+    #[cfg(feature = "parity-trace")]
+    trace_rows(
+        "minicpm5_moe.expert_rows",
+        layer,
+        base,
+        rows,
+        &work.routed[..rows * cfg.selected * h],
+    );
     for (row, dst) in output.chunks_exact_mut(h).enumerate() {
         dst.fill(0.0);
         let experts = &ids[row * cfg.experts..][..cfg.selected];

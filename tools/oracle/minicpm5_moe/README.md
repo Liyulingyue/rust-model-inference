@@ -91,6 +91,19 @@ RMI_MINICPM5_GGML_ORDER=1 python3 tools/oracle/minicpm5_moe/verify.py \
 
 The stock run exits 1 on the recorded M4. See [Q4_K_M diagnostics](validation.md#q4_k_m-reference-arithmetic) and [server timings](validation.md#current-server-performance).
 
+To reproduce the IQ2_XXS [expert comparison](validation.md#iq2_xxs-same-history-replay), build with `parity-trace,vulkan` and configure the Vulkan loader as above. The `expert_rows` checkpoint contains the selected projections before weighting, flattened in rank order for each token. Tracing reads back device buffers and adds submission boundaries. Run benchmarks with tracing disabled.
+
+```sh
+for backend in cpu vulkan; do
+    RMI_MINICPM5_DEVICE_GRAPH=1 RMI_PARITY_TRACE="$work/isolate-$backend.jsonl" \
+    RMI_PARITY_FILTER='minicpm5_moe.attn_gated,minicpm5_moe.ffn_inp,minicpm5_moe.ffn_norm,minicpm5_moe.ffn_moe_logits,minicpm5_moe.expert_rows,minicpm5_moe.hidden,minicpm5_moe.logits' \
+    target/release-fast/rust-model-inference \
+        --model "$assets/local-conversions/MiniCPM5-15B-A2.5B-IQ2_XXS.local.gguf" \
+        --compute "$backend" --kv-cache f16 --threads 4 --prefill-batch-size 8 \
+        --max-context 128 --prompt A --bench --max-tokens 2 --temp 0 --seed 42 --repetition-penalty 1
+done
+```
+
 Use `--case long --context 2048 --batch-size 64 --steps 2 --cli-only` to compare multi-chunk raw prefill and a decode step over a longer history.
 
 The retained Q4_K_M long-context run used 1,068 prompt tokens, selected `[129968,1497]`, and reached RMSE `0.242536` and `0.261934`. Rust took `699.123 s` and llama.cpp took `441.021 s`. The full-vocabulary gate still fails.

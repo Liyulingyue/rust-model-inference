@@ -178,13 +178,17 @@ On the F32 KV chat fixture the resident CLI used 79 submissions. CLI, JSON and S
 
 On IQ2_XXS with F16 KV, matching the ARM dot-product accumulation order reduced GPU versus CPU relative L2 from `0.1287/0.1404` to `0.1197/0.1218`. Against llama.cpp RMSE changed from `0.268260/0.431784` to `0.378772/0.360596`. The second greedy choice still differs, `[80942,12149]` versus `[80942,7614]`. A SIMD SiLU experiment changed the first CPU token and was reverted. Local receipts are under `target/minicpm5-oracle/resident-perf/` in `cold-check/summary.json`, `cold-iq.jsonl`, `ref-cpu.jsonl` and `cold-all.json`.
 
-The final resident F32 KV run with hidden-state tracing completed CLI, JSON and SSE with matching greedy IDs `[531,33,6093,33]`. All three stayed above tolerance. CLI reached worst RMSE 0.344900 and recorded 202 submissions including per-layer trace boundaries. See `resident-perf/verified-resident/summary.json` under the local oracle directory.
+Before adding the fine-grained expert checkpoints, the resident F32 KV run with hidden-state tracing completed CLI, JSON and SSE with matching greedy IDs `[531,33,6093,33]`. All three stayed above tolerance. CLI reached worst RMSE 0.344900 and recorded 202 submissions including per-layer trace boundaries. See `resident-perf/verified-resident/summary.json` under the local oracle directory.
 
 ### IQ2_XXS same-history replay
 
 On the IQ2_XXS F16 KV prompt `A` with IDs `[0,54]`, CPU and llama.cpp generated `[80942,7614]`. The host Vulkan scheduler generated `[7829,7069]`. Replaying 7829 in llama.cpp also yielded 7069. Host RMSE was 0.322752 and 0.310029 on the matching histories. Resident Vulkan generated `[80942,12149]` with RMSE 0.378772 and 0.360596. All four rows exceeded the lossy gate.
 
-On the last prefill row, hidden-state relative L2 against CPU first exceeded `1e-5` at zero-based layer 1 for resident Vulkan (0.001742) and layer 8 for host Vulkan (0.004167). Switching both Vulkan SwiGLU paths to the reference exponential moved the host discrepancy to layer 5 and changed the resident first token to 7829. That experiment was reverted. The layer traces locate the divergence within the model. The specific projection or reduction responsible remains unresolved.
+On the last prefill row, hidden-state relative L2 against CPU first exceeded `1e-5` at zero-based layer 1 for resident Vulkan (0.001742) and layer 8 for host Vulkan (0.004167). Switching both Vulkan SwiGLU paths to the reference exponential moved the host discrepancy to layer 5 and changed the resident first token to 7829. That experiment was reverted. The layer traces locate the divergence within the model.
+
+The first routed layer amplified a rounding difference on the second prompt token. Requantizing the two captured FFN inputs changed one Q8_K code out of 2,048. At zero-based index 205 the scaled CPU value was 13.5000782 and the resident value was 13.4999752, producing codes 14 and 13. Relative L2 against CPU was `3.12e-6` at FFN normalization, `9.91e-7` at router logits and `0.005248` across the 16 expert outputs before reduction.
+
+Replaying the 16 CPU-selected experts with the resident codes and CPU scales reduced relative L2 against resident output to `2.04e-6`. Using both resident codes and scales reduced it to `7.08e-8`. Changing only the scales left it at `0.005247`. This isolates the amplification to the input quantization boundary. A four-lane packed KV dot experiment still rounded the input to 13 and increased second-step logit relative L2 against CPU from 0.122 to 0.157. The experiment was reverted. The upstream source of the small FFN input difference remains open.
 
 Local receipts in `target/minicpm5-oracle/resident-perf/` include `verified-iq2.jsonl`, `verified-iq2-host.jsonl`, `ref-cpu.jsonl`, `iq2-replay-host.request.json` and `iq2-replay-metrics.json`.
 
@@ -194,16 +198,16 @@ On Apple M4 with 16 GiB and MoltenVK 1.4.2, the release-fast server used officia
 
 | Policy | Cold 1 token (s) | Warm 1 token (s) | Warm 64 tokens (s) | Completion tok/s | Estimated decode tok/s |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| CPU | 13.493 | 1.092 | 4.632 | 13.818 | 17.798 |
-| Resident Vulkan | 33.256 | 4.303 | 14.389 | 4.448 | 6.246 |
-| Host Vulkan | 31.106 | 6.679 | 19.848 | 3.225 | 4.784 |
-| Auto | 33.379 | 4.470 | 13.582 | 4.712 | 6.914 |
+| CPU | 13.318 | 0.722 | 3.613 | 17.712 | 21.788 |
+| Resident Vulkan | 23.291 | 2.606 | 6.606 | 9.688 | 15.749 |
+| Host Vulkan | 23.161 | 2.729 | 7.649 | 8.367 | 12.804 |
+| Auto | 22.943 | 2.423 | 5.627 | 11.373 | 19.659 |
 
-Both series completed without a fence timeout. The final run put resident throughput 38% above host Vulkan, with CPU 3.11 times as fast as resident Vulkan. The preceding series measured 2.440, 4.552, 3.135 and 4.732 tok/s respectively. External load varied substantially. Each policy reproduced its text on all three trials in both series. CPU and Auto agreed. Both Vulkan policies diverged from CPU at character offset 185.
+All four policies completed the three measured requests without a fence timeout. Resident throughput exceeded host Vulkan by 15.8%. CPU achieved 1.83 times the resident throughput. The gap on the one-token request accounted for 1.884 s of the 2.993 s gap on the full request. CPU and Auto produced the same text. Both Vulkan paths diverged from CPU at character 185. Each policy repeated its output over the three trials. The final server ran with tracing disabled. The two earlier runs measured 13.818 and 2.440 tok/s on CPU and 4.448 and 4.552 tok/s on resident Vulkan. Concurrent system activity varied between runs.
 
 Cold expert dispatch now gives the down projection a separate fence for all-slot kernels. Host routing reuses compact IDs and reads directly into the existing routed scratch. A staged hidden-state read during resident tracing now uses the live command buffer to avoid reacquiring its submission lock. The staged read test ran on MoltenVK using an explicit staging buffer. Discrete GPU hardware remains untested.
 
-The two local series are `resident-perf/verified-all.json` and `resident-perf/aligned-all.json`. The corresponding model hashes, binary hashes and samples are in [performance.json](performance.json).
+The local series are `resident-perf/tracefinal-all.json`, `resident-perf/verified-all.json` and `resident-perf/aligned-all.json`. The corresponding model hashes, binary hashes and samples are in [performance.json](performance.json).
 
 ### Earlier adaptive submission run on `f6ac71d`
 

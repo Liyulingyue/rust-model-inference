@@ -535,6 +535,20 @@ impl DeviceSession {
         for (index, (layer, &attention)) in
             self.layers.iter().zip(&layout.attention_layers).enumerate()
         {
+            #[cfg(feature = "parity-trace")]
+            let checkpoint = |commands: &mut TokenCommands<'_>,
+                              name,
+                              region,
+                              width|
+             -> Result<(), VulkanError> {
+                if index < 3 && crate::parity_trace::enabled(name) {
+                    commands.submit_and_reopen()?;
+                    let mut values = vec![0.0; rows * width];
+                    commands.read_f32_region(&self.ops, region, &mut values)?;
+                    super::session::trace(name, Some(index), base, &[rows, width], &values);
+                }
+                Ok(())
+            };
             self.ops.record_rms_norm_rows(
                 &commands,
                 layer.attn_norm,
@@ -577,6 +591,13 @@ impl DeviceSession {
             )?;
             self.ops
                 .record_cached_attention(&commands, layout.attention, attention, base, rows)?;
+            #[cfg(feature = "parity-trace")]
+            checkpoint(
+                &mut commands,
+                "minicpm5_moe.attn_gated",
+                attention.output,
+                q,
+            )?;
             self.project(
                 &commands,
                 layer.attn_output,
@@ -588,6 +609,8 @@ impl DeviceSession {
             )?;
             self.ops
                 .record_add_rows(&commands, layout.hidden, layout.projected, h, rows)?;
+            #[cfg(feature = "parity-trace")]
+            checkpoint(&mut commands, "minicpm5_moe.ffn_inp", layout.hidden, h)?;
             self.ops.record_rms_norm_rows(
                 &commands,
                 layer.ffn_norm,
@@ -599,6 +622,8 @@ impl DeviceSession {
                 h,
                 h,
             )?;
+            #[cfg(feature = "parity-trace")]
+            checkpoint(&mut commands, "minicpm5_moe.ffn_norm", layout.norm, h)?;
             match layer.ffn {
                 FfnBindings::Dense(mlp) => {
                     self.mlp(&commands, mlp, layout.projected, cfg.dense_width, h, rows)?;
@@ -629,6 +654,13 @@ impl DeviceSession {
                         rows,
                         h,
                     )?;
+                    #[cfg(feature = "parity-trace")]
+                    checkpoint(
+                        &mut commands,
+                        "minicpm5_moe.ffn_moe_logits",
+                        regions.logits,
+                        cfg.experts,
+                    )?;
                     self.ops.record_sigmoid_moe_route(
                         &commands,
                         regions,
@@ -655,6 +687,13 @@ impl DeviceSession {
                         cfg,
                         rows,
                         base == 0,
+                    )?;
+                    #[cfg(feature = "parity-trace")]
+                    checkpoint(
+                        &mut commands,
+                        "minicpm5_moe.expert_rows",
+                        layout.routed,
+                        h * cfg.selected,
                     )?;
                     if let Some(shared) = shared {
                         self.mlp(&commands, shared, layout.shared, cfg.shared_width, h, rows)?;
