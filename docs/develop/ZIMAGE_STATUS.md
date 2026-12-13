@@ -381,6 +381,102 @@ conv 与 host↔device 往返上，不在线程数上。两种设置的 PNG md5 
 
 ---
 
+## 9. Q8_0 权重的 transposed 布局（2026-12-13）
+
+> 本节接第 7、8 节。机器与配置相同（aarch64 GB10，NVIDIA 驱动 580.173.02，
+> Vulkan 1.4.312，`release-fast`，512×512 / 8 步 / seed 42 / `--threads 8` / `--gpu`）。
+
+### 9.1 仓库里已经有这个布局，Z-Image 只是没接上
+
+`src/vulkan/q8_layout.rs` 写得很清楚：ggml 把 Q8_0 矩阵按输出行存，每行是
+`n_in / 32` 个 34 字节的块。设备 kernel 让每条 lane 走自己那一行的块，于是
+**一个 warp 读的是 32 个相隔一整行的扇区**——32 块 32 字节，散在 78 KB 上，
+而且每个 4 字节的 payload 读都跨在 34 字节的块边界上，要从两个字里拼出来。
+该文件自己的实测：
+
+| 布局 | one-row kernel | 说明 |
+|---|---:|---|
+| native | 55–59 GB/s | 32 个分散扇区 |
+| transposed | 138–162 GB/s | 每 warp 一段连续 1 KB |
+| 设备裸读带宽 | 171 GB/s | 同一批字节的顺序读 |
+
+transposed 布局把「64 个输出行的块」分组，让 payload 落在 32 字节边界上、
+scales 跟着同一个块的 payload 走。**它只搬字节、不做计算**：每块还是自己的
+scale 和 32 个 payload 字节，kernel 的归约顺序不变，所以设备结果与 native
+**逐位相同**（`vulkan_q8_reduction_modes_match_golden_bits` 用写死的
+IEEE-754 位模式验过三种归约模式）。
+
+仓库里配套的东西也都有：布局写入器 `transpose_q8_0_weight_into`、每个 tiled
+kernel 的 transposed 孪生（由 `scripts/transposed-tiled-shader.py` 从同一份
+源码生成）、以及按 `bindings.weight_layout` 选孪生 kernel 的分发逻辑。
+
+**问题是 Z-Image 根本没走这条路。** `bind_weight_as` 直接把 GGUF 原始字节传
+给 `bind_weight_buffers_mode`，而后者把布局写死成 `GpuWeightLayout::Native`。
+于是共享开关 `RMI_GPU_Q8_TRANSPOSED=1` 对 DiT **完全没有效果**——它只影响
+走通用 `ensure_weight` 的 LLM 主干。
+
+### 9.2 改了什么
+
+上传改成问共享的 `device_layout` 要布局：是 transposed 就把字节转置进设备
+缓冲，然后按该布局绑定。分发侧不用动——`record_weight_matmul_tiled_rows` 本来
+就按 `bindings.weight_layout` 在 transposed 孪生之间选。
+
+开关仍留在仓库给它的位置：`RMI_GPU_Q8_TRANSPOSED=1`，**默认关闭**。理由也是
+仓库自己写的——「transposed 的寻址一旦写错就会读过权重的末尾、把设备搞挂」，
+所以在这个架构上跑通之前不许默认开。
+
+### 9.3 同会话交替 A/B
+
+**同一个二进制**，只切开关，逐轮交替，各五轮：
+
+| 指标 | 关（中位） | 开（中位） | 变化 |
+|---|---:|---:|---:|
+| ffn: main stack | 15 597 ms | **11 797 ms** | **−24.4%** |
+| norm+adaln+qkv | 6 912 ms | **5 234 ms** | **−24.3%** |
+| out proj | 2 618 ms | 2 363 ms | −9.7% |
+| attention (gpu) | 10 599 ms | 10 645 ms | 不变（不用 Q8_0 权重） |
+| **denoise** | **39 640 ms** | **34 001 ms** | **−14.2%** |
+| **端到端** | **43 043 ms** | **37 452 ms** | **−13.0%** |
+
+**输出逐字节一致**：十次运行（开关开五次、关五次）的 PNG md5 全部相同
+（`e00a8c9c644fd0b8d5ef3bf920a72291`）。
+
+单元测试：`cargo test --locked --profile release-fast --features vulkan,parity-trace --lib`
+在开关关时是 **2390 passed / 9 failed / 375 ignored**，**开关开时完全相同**——
+9 个失败还是那批既有的 aarch64 逐位失败，说明 transposed 的 kernel 在这个
+架构上跑得干净，没有设备故障。
+
+### 9.4 本分支的累计效果
+
+第 7 节（每 block 一次的 AdaLN gate）在前，本分支的两笔 VAE 改动和这一笔
+transposed 布局在后：
+
+| 口径 | `ac69987a` | 本分支 HEAD | 变化 |
+|---|---:|---:|---:|
+| vae_decode | 6.35 s | **2.75 s** | **−56.6%** |
+| denoise | 39.40 s | **34.00 s** | **−13.7%** |
+| **端到端** | **46.58 s** | **37.45 s** | **−19.6%** |
+
+（denoise 与端到端的这一行是「本分支 HEAD 且开关打开」的口径；开关默认关闭，
+所以不开开关时端到端是 43.04 s，即 −7.6%。）
+
+### 9.5 剩下的空间
+
+开开关之后的 denoise 8-slot 分布大致是：ffn 主栈 ~11.8 s、attention ~10.6 s、
+QKV ~5.2 s、out proj ~2.4 s、refiner ~1.8 s。
+
+- **attention (gpu) ~10.6 s** 现在是最大单项。它走
+  `attention_scores_tiled.comp` + `attention_values.comp`，不读 Q8_0 权重，
+  所以上一笔的 transposed 布局对它无效。它要提速只能改 kernel 内部的分块
+  或换 f16 累加契约，后者会破坏逐位一致。
+- **ffn 主栈 ~11.8 s**：transposed 布局已经吃掉 24%，剩下的要么换更宽的
+  token tile（会改寄存器压力），要么上 tensor core（会改归约顺序）。
+- **VAE decode 2.75 s**：最大单项是 GPU conv ~1.18 s，其权重在
+  `F16_MATMUL_TILED` 的卷积分支里是 `[out_channel][patch]` 排的，**该分支
+  没有 transposed 版本**；要转置得给 F16 权重补一套同样的布局。
+
+---
+
 ## 附：与本轮相关但属于其它模型的结论
 
 - **YuE2 GPU**：AR session 已实现（`362d5fa`）但比 CPU 慢 20×，根因是 k-quant
