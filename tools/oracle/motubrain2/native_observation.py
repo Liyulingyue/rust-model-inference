@@ -494,7 +494,7 @@ def main():
         if args.output == args.reuse_dir:
             raise ValueError("Use a separate output directory when grading saved artifacts")
         args.request = args.output / "request.json"
-        artifacts = [args.request, args.output / "report.json"]
+        artifacts = [args.request, args.output / "report.json", args.output / "transports.json"]
         for side, log in (("cli", "cli.log"), ("http", "server.log")):
             artifacts.append(args.output / f"{side}-bridge-decoded.json")
             if args.reuse_dir is None:
@@ -524,8 +524,17 @@ def main():
         parser.error(str(error))
 
     sides = [side for side in ("cli", "http") if not getattr(args, f"skip_{side}")]
-    results = {side: exercise(args, side, request, encoded, reference, token_ids, bundle, report)
-               for side in sides}
+    results = {}
+    transports = {"request_sha256": report["request_sha256"], "compute": args.compute}
+    for side in sides:
+        results[side] = exercise(args, side, request, encoded, reference, token_ids, bundle, report)
+        # Preserve the transport evidence even if a later process (e.g. the
+        # full-size CPU VAE) is interrupted. Only report.json grades the run.
+        transports[side] = {k: v for k, v in report[side].items() if k in (
+            "command", "source", "seconds", "startup_seconds", "status", "content_type",
+            "checks", "execution_trace", "output", "metadata_path", "log", "error",
+        )}
+        write(args.output / "transports.json", transports)
     if args.decode_video and any(pixels is not None for _, pixels in results.values()):
         try:
             compare_previews(args, encoded, results, report)

@@ -1,5 +1,5 @@
 {
-  "measurement_dates": ["2026-12-10", "2026-12-11"],
+  "measurement_dates": ["2026-12-10", "2026-12-11", "2026-12-13", "2026-12-14"],
   "host": "Apple M4, arm64, 16 GiB, macOS, MoltenVK 1.4.2",
   "profile": "release-fast",
   "oracle": "PyTorch 2.9.1 CPU, Motubrain-2.0@4480684c46293bd875de448d42e8efa349e16699",
@@ -23,13 +23,42 @@
       "rust_auto_http_seconds": 288.825,
       "rust_auto_device_linears_per_transport": 642,
       "rust_auto_device_attention_per_transport": 96,
-      "rust_vulkan_cli_seconds": 277.892,
-      "rust_vulkan_http_seconds": 275.453,
+      "rust_vulkan_cli_seconds": 172.772,
+      "rust_vulkan_http_seconds": 195.089,
       "rust_vulkan_submissions_per_transport": 861,
       "rust_vulkan_device_linears_per_transport": 764,
       "rust_vulkan_device_attention_per_transport": 96,
       "rust_vulkan_static_upload_bytes_per_transport": 78033011776,
-      "vulkan_gate": "both transports failed the 0.03 video relative RMSE limit with 0.031788",
+      "previous_strict_vulkan": {
+        "cli_seconds": 277.892,
+        "http_seconds": 275.453,
+        "video_relative_rmse": 0.031787671,
+        "passed": false
+      },
+      "strict_vulkan_recheck": {
+        "revision": "1e42b1d",
+        "date": "2026-12-14",
+        "policy": "vulkan",
+        "backend": "Vulkan",
+        "lto": "off",
+        "reference_sha256": "ae3df6251005e6127d4003eb2bfbb725ebf94ed953e83f17180b327c7e369fa1",
+        "cli_and_http": {
+          "video": {
+            "max_abs": 0.0914459261,
+            "relative_rmse": 0.0214796648,
+            "cosine": 0.9997713859,
+            "compared": 144
+          },
+          "action": {
+            "max_abs": 0.0585937497,
+            "relative_rmse": 0.0149355118,
+            "cosine": 0.9998885094,
+            "compared": 204
+          }
+        },
+        "transport_passed": true,
+        "passed": true
+      },
       "previous_external_drive_vulkan_cli_seconds": 573.8,
       "discarded_cpu_dot_contract": {
         "video_relative_rmse": 0.048324,
@@ -46,11 +75,42 @@
       "rust_auto_http_seconds": 280.811,
       "rust_auto_device_linears_per_transport": 642,
       "rust_auto_device_attention_per_transport": 96,
-      "rust_vulkan_cli_seconds": 284.034,
-      "rust_vulkan_http_seconds": 284.985,
+      "rust_vulkan_cli_seconds": 243.645,
+      "rust_vulkan_http_seconds": 220.49,
+      "rust_vulkan_submissions_per_transport": 861,
+      "rust_vulkan_static_upload_bytes_per_transport": 78033011776,
       "rust_vulkan_device_linears_per_transport": 764,
       "rust_vulkan_device_attention_per_transport": 96,
-      "vulkan_gate": "both transports failed the 0.03 video relative RMSE limit with 0.031788"
+      "previous_strict_vulkan": {
+        "cli_seconds": 284.034,
+        "http_seconds": 284.985,
+        "video_relative_rmse": 0.031787671,
+        "passed": false
+      },
+      "strict_vulkan_recheck": {
+        "revision": "1e42b1d",
+        "date": "2026-12-13",
+        "policy": "vulkan",
+        "backend": "Vulkan",
+        "lto": "off",
+        "reference_sha256": "ae3df6251005e6127d4003eb2bfbb725ebf94ed953e83f17180b327c7e369fa1",
+        "cli_and_http": {
+          "video": {
+            "max_abs": 0.0914459261,
+            "relative_rmse": 0.0214796648,
+            "cosine": 0.9997713859,
+            "compared": 144
+          },
+          "action": {
+            "max_abs": 0.0585937497,
+            "relative_rmse": 0.0149355118,
+            "cosine": 0.9998885094,
+            "compared": 204
+          }
+        },
+        "transport_passed": true,
+        "passed": true
+      }
     },
     {
       "storage": "F16 GGUF",
@@ -231,6 +291,51 @@
     "official_cpu_sample_seconds": 130.655,
     "rust_cpu_cli_seconds": 1168.3,
     "rust_cpu_http_seconds": 1360.684,
+    "vulkan": {
+      "revision": "1e42b1d",
+      "policy": "vulkan",
+      "backend": "Vulkan",
+      "reference_sha256": "889a7c8320ed159e0c80827eb60f9ce6ff002891b460835aa72438fc40266e1a",
+      "device_linears_per_transport": 5116,
+      "device_attention_per_transport": 48,
+      "submissions_per_transport": 5428,
+      "cli_seconds": 329.045,
+      "http_seconds": 289.403,
+      "video_relative_rmse": 2.7746838e-6,
+      "video_max_abs": 3.4114392e-5,
+      "action_relative_rmse": 3.3911979e-6,
+      "action_max_abs": 6.9460052e-6,
+      "both_transports_passed": true
+    },
     "note": "Includes concurrent host workloads. These timings use different thread counts."
+  },
+  "native_observation_replay": {
+    "revision": "1e42b1d",
+    "storage": "Q4_0 GGUF",
+    "input": "synthetic Astribot S1, three inline PNGs, released encoders, explicit PyTorch noise seed 42",
+    "request_sha256": "4f4efd26275a91a1eda9ebdc64251f68966d860403a3f9549c534e6e8048ad86",
+    "request_bytes": 1583179,
+    "steps": 1,
+    "threads": 4,
+    "policy": "auto",
+    "backend": "Vulkan and CPU",
+    "cli_and_http": {
+      "device_linears": {"text": 882, "da3": 873, "wam": 5069},
+      "device_attention": {"text": 42, "da3": 56, "wam": 48},
+      "observed_relative_rmse": 9.5362251e-7,
+      "generated_relative_rmse": 1.1317657e-5,
+      "generated_max_abs": 7.0571899e-5,
+      "action_relative_rmse": 5.9249824e-6,
+      "action_max_abs": 1.6331673e-5,
+      "decoded_action_values": 600,
+      "decoded_action_max_abs": 0,
+      "decoded_rgb_values": 6649344,
+      "decoded_rgb_max_abs": 1,
+      "decoded_rgb_rmse": 0.0079381191,
+      "passed": true
+    },
+    "cli_approx_seconds": 698,
+    "server_start_to_response_approx_seconds": 618,
+    "timing_source": "Log creation to output modification time. Server time includes startup and admission checks. Original outputs regraded after the CPU VAE oracle process exited with SIGBUS."
   }
 }

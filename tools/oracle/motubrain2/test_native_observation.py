@@ -3,13 +3,17 @@
 import base64
 import hashlib
 import json
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
 from PIL import Image
 
+from tools.oracle.motubrain2 import video_reference
 from tools.oracle.motubrain2.native_observation import (
     admission_cases,
     check_metadata,
+    compare_previews,
     difference,
     make_request,
     prediction_comparison,
@@ -30,6 +34,31 @@ def test_pixel_gate_measures_rounding_and_does_not_broadcast():
     for expected, actual in (([], []), ([1], [1, 1])):
         with pytest.raises(ValueError, match="equal, nonempty"):
             difference(expected, actual, limits)
+
+
+def test_shared_latent_still_grades_each_transports_pixels(tmp_path, monkeypatch):
+    manifest = tmp_path / "components.json"
+    manifest.write_text(json.dumps({"wan_vae": "vae"}))
+    args = SimpleNamespace(components=manifest, official=tmp_path, threads=1)
+    encoded = {"video_positions": [[0, 0, 0]] * 3, "view_ids": [0, 1, 2]}
+    prediction = {"video": [[float(i)] * 48 for i in range(3)]}
+    calls = []
+
+    def decode_view(_encoder, rows, shape):
+        assert shape == (1, 1, 1)
+        color = int(rows[0, 0])
+        calls.append(color)
+        return [Image.new("RGB", (16, 16), (color,) * 3)]
+
+    monkeypatch.setattr(video_reference, "load_encoder", lambda *_: object())
+    monkeypatch.setattr(video_reference, "decode_view", decode_view)
+    pixels = np.repeat(np.arange(3, dtype=np.uint8), 16 * 16 * 3)
+    results = {"cli": (prediction, pixels), "http": (prediction, pixels[::-1])}
+    report = {side: {"passed": True, "decoded_video": {"passed": True}} for side in results}
+    compare_previews(args, encoded, results, report)
+    assert calls == [0, 1, 2]
+    assert report["cli"]["passed"]
+    assert not report["http"]["passed"]
 
 
 def test_native_trace_cannot_credit_encoder_work_to_the_sampler(tmp_path):

@@ -167,15 +167,15 @@ PYTHONPATH="$P/depth-anything-3/src${PYTHONPATH:+:$PYTHONPATH}" \
   "$P/observation/observation.json" "$P/observation-request.json" \
   --official "$P/official" --bundle "$MODEL" \
   --wan /path/to/wan2.2-diffusers/vae --text-encoder /path/to/t5gemma \
-  --da3 /path/to/DA3-LARGE-1.1 --device cpu --seed 42 --steps 1
+  --da3 /path/to/DA3-LARGE-1.1 --device cpu --noise-seed 42 --steps 1
 
 GGUF="$MODEL/gguf/Motubrain2.0-Base-q4_0.gguf"
 .venv/bin/python -m tools.oracle.motubrain2.compare reference \
   "$GGUF" "$P/observation-request.json" "$P/observation-reference.json" \
-  --official "$P/official" --threads 2
+  --official "$P/official" --threads 4
 .venv/bin/python tools/oracle/motubrain2/smoke.py \
   "$GGUF" "$P/observation-request.json" "$P/observation-cpu" \
-  --compute cpu --threads 4 --reference "$P/observation-reference.json" --gate quant
+  --compute cpu --threads 4 --timeout 7200 --reference "$P/observation-reference.json" --gate quant
 
 .venv/bin/python tools/oracle/motubrain2/observation.py decode \
   "$P/observation/observation.json" "$P/observation-cpu/cli.json" \
@@ -184,9 +184,74 @@ GGUF="$MODEL/gguf/Motubrain2.0-Base-q4_0.gguf"
 
 The `encode` command applies the release's prompt template and preserves the
 official feature positions and masks. The recorded replay serialized explicit
-noise from the CPU PyTorch generator at seed 42. The command above uses the
-Rust sampler's seed input. Repeat `decode` with `http.json` to compare the
+noise from the CPU PyTorch generator at seed 42. The command above embeds
+both noise arrays. Repeat `decode` with `http.json` to compare the
 two transports. `decode` saves `decoded_action` and
 `decoded_valid` in the original profile's 25-channel coordinates. Video remains
 in the model's latent space. The [usage guide](../../../docs/develop/MOTUBRAIN2.md)
 documents both Rust entry points.
+
+## Default sampler replay
+
+Use the same encoded fixture, weights and explicit noise. Remove the step
+override so both implementations read the released sampling default (30).
+Keep the original numeric JSON spelling to avoid rounding the input again.
+
+```bash
+.venv/bin/python - "$P/observation-request.json" "$P/default-request.json" <<'PY'
+from pathlib import Path
+import json, re, sys
+source = Path(sys.argv[1]).read_bytes()
+output, count = re.subn(rb',\s*"steps"\s*:\s*1(?=\s*[,}])', b'', source)
+assert count == 1 and "steps" not in json.loads(output)
+Path(sys.argv[2]).write_bytes(output)
+PY
+.venv/bin/python -m tools.oracle.motubrain2.compare reference \
+  "$GGUF" "$P/default-request.json" "$P/default-reference.json" \
+  --official "$P/official" --threads 4
+.venv/bin/python tools/oracle/motubrain2/smoke.py \
+  "$GGUF" "$P/default-request.json" "$P/default-vulkan" \
+  --reference "$P/default-reference.json" --gate quant --compute vulkan --threads 4 --timeout 28800
+```
+
+## Native cameras, action decoding and pixels
+
+Prepare the `components.json` manifest in the [usage guide](../../../docs/develop/MOTUBRAIN2.md).
+Use the `vulkan,parity-trace` binaries above. The following command checks the
+one-step fixture using the official tokenizer and encoders as the reference.
+
+```bash
+.venv/bin/python - "$MODEL" "$P" <<'PY'
+from pathlib import Path
+from transformers import AutoTokenizer
+import json, sys
+model, root = map(Path, sys.argv[1:])
+spec = json.loads((model / 'sampling.json').read_bytes())['io_contract']['embodiments']['astribot_s1']
+instruction = json.loads((root / 'observation/observation.json').read_bytes())['instruction']
+text = spec['prompt_template'].format(instruction=instruction)
+tokenizer = AutoTokenizer.from_pretrained(json.loads(Path('components.json').read_bytes())['text_encoder'],
+                                          local_files_only=True)
+ids = tokenizer(text, truncation=True, max_length=4096)['input_ids']
+(root / 'text-token-ids.json').write_text(json.dumps(ids))
+PY
+.venv/bin/python tools/oracle/motubrain2/native_observation.py smoke \
+  "$GGUF" components.json "$P/observation/observation.json" \
+  "$P/observation-request.json" "$P/observation-reference.json" "$P/native-auto" \
+  --official "$P/official" --token-ids "$P/text-token-ids.json" --compute auto \
+  --gate quant --threads 4 --timeout 7200 --decode-video
+```
+
+The driver embeds the three PNGs and the saved noise arrays. It checks HTTP
+admission, token IDs, coordinates, masks, the observed prefix and the masked
+prediction. Each side's own predicted action is decoded by the pinned S1
+codec. Each distinct set of predicted video latents is decoded on CPU with
+the pinned Diffusers Wan2.2 VAE. PNG comparisons use decoded RGB values.
+The CLI and HTTP outputs are also compared with each other. The driver writes
+`transports.json` after each side so timing and HTTP status survive an
+interrupted reference decode. Inspect `report.json` for the final decision,
+measured device counters and errors.
+
+To regrade saved outputs, select a new output directory and add
+`--reuse-dir "$P/native-auto"`. The driver checks the saved request SHA256.
+To prepare only the raw payload for the server, use
+`native_observation.py input OBSERVATION ENCODED OUTPUT --decode-video`.

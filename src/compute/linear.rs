@@ -1445,6 +1445,10 @@ mod tests {
                 }
             }
         }
+        // With RUST_GPU_DISPATCH_TRACE=1 and this test run in isolation, two
+        // short batches use the ordinary kernel and three use the tiled one.
+        // Each batch records one grouped and two single projections.
+        crate::vulkan::dump_dispatch_trace();
     }
 
     #[cfg(feature = "vulkan")]
