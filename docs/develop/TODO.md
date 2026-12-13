@@ -1344,7 +1344,9 @@ CI 任何过滤器里，所以从没在 CI 上红过；现在按仓库惯例在�
 
 - **清单**：`scripts/ci-integration-suite.sh` 固化了 **191 个**集成测试文件，CI 的
   `integration` job 跑它。192 个文件里唯一不在清单里的是 `nemotron3_nano_moe.rs`
-  —— 它要 `parity-trace` feature，没有这个 feature 时根本不产生测试二进制。
+  —— 它要 `parity-trace` feature，没有这个 feature 时根本不产生测试二进制；
+  **它由 `suite` job 单独跑**（带 feature，实测 1 passed / 2 ignored，那两个
+  ignored 是要真权重的轨迹）⇒ 192 个集成测试文件现在**全部**在 CI 上被编译并运行。
 - **清单是实测出来的，不是猜的**：把 `models/` 目录整体挪走（= CI 的真实环境）
   跑 `cargo test --locked --tests`，**191 个二进制里有 12 个是红的** —— 它们
   从来没在 CI 上跑过，所以没人知道。逐个的成因与修法见
@@ -1360,6 +1362,13 @@ CI 任何过滤器里，所以从没在 CI 上红过；现在按仓库惯例在�
   全是 `#[ignore]`，所以清单里它只贡献「编译过」这一件事）。`suite` job 里
   `cargo check --locked --features parity-trace --test inference_parity` 那一步
   仍然保留：它编的是**带 feature** 的那份，比清单里的那份多一层类型检查。
+
+**Rust 侧最后两个目标也在同一天补上**（2026-12-13）：cargo 有五种测试目标，
+前两轮补了 lib / bin / 集成，剩下两种是 **examples**（4 个文件里的 15 条测试，
+`cargo test` 不跑 example 的测试 ⇒ 从来没被编译过）与 **doctest**（实测 0 条，
+那些代码块全在私有模块的文档里）。⇒ 新增 `scripts/ci-examples-suite.sh`
+（清单 + **对着树自查漂移**，两个方向都查），放在 Vulkan job 里。
+详见 [`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) 的 §4.23。
 
 **Python 侧是同一个缺口，同一轮补掉**（2026-12-12）：`tools/` 下有 **106 个**
 `test_*.py`，CI 只点名了 **10 个**（别的 job 里 6 个点名模块 + 3 个
