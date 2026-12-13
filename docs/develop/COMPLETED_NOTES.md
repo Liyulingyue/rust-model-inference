@@ -819,8 +819,18 @@ FARGAN 循环。
 仓库的分工应是 `new(args)` = 真构造函数（可带参、可 `Result`），
 `::default()` = derive-`Default` 类型的零值，两者不互换。
 
-反例：`KvFormat::default() = F32`（与 CLI 实际想要的 F16 相反）——**`Default` 的零值
-不成立**时才真该用 `new()` 或干脆不给 `Default`。
+反例：`AukOptions` 的 derive `Default`（`sway_sampling_coef` derive 出 `None` ⇒ 均匀
+网格，而上游默认是 `Some(-1.0)` ⇒ **另一条时间网格**；`steps` / `sample_rate` /
+`duration_sec` derive 出 `0`）—— **「`Default` 的零值不成立」时才真该用 `new()` 或
+干脆不给 `Default`**（那条的处理见 §4.26）。
+
+> **2026-12-13 更正**：本节原来举的反例是 `KvFormat::default() = F32`（「与 CLI 实际
+> 想要的 F16 相反」）。**那条前提已经过期** —— #374（`e8dc3a67`，2026-12-11）把默认
+> 改成了 **F32 KV**（现在是「F32 KV（CLI 默认）」）⇒ `KvFormat::default()` 现在
+> **与** CLI 的默认**一致**，不再是反例。而且 `KvFormat::default()` **一个调用点都没有**
+> ⇒ 那个 derive 是**死的**，风险只是「下一个人写了 `..Default::default()`」。
+> ⇒ 本节现在的反例换成了 `AukOptions`（§4.26），`KvFormat` 只作为「`#[default]` 的
+> 变体要与 CLI 的默认一致」这一条的**正面例子**留下。
 
 **但删 `new()` 之前要看字段可见性**：`DacState` 与 `Lfm2MoeSampler` 的字段都是私有的，
 模块外**写不出**结构体字面量 ⇒ 删掉 derive 就等于把 `new()` 原样请回来。故保留
@@ -1922,6 +1932,79 @@ host 链差 1 ULP，而它在 CI 上从未被真正执行」）。
   `cargo test --locked --doc` 一步在 PR #375 的那次运行里**绿了**（8 个 job 全绿）⇒
   守卫确实在 CI 上跑，不再只是文档。**这条之后的常态**：CI 此前从没有跑过 doctest ⇒
   任何新增的 doctest 都要确认落进了那一步，否则它仍然只在本机跑。
+
+### 4.27 全仓 `Default` 体检：只有一个 `AukOptions`
+
+TODO-050（§4.26）修的是 `AukOptions`。**那一类到底还有没有别的？** ⇒ 2026-12-13
+全仓扫了一遍，结论：**没有**。
+
+**扫的是两类实现**（缺一不可）：
+
+- `#[derive(… Default …)]` —— **94 个**；
+- 手写的 `impl Default for X` —— **42 个**；
+- 合计 **136 个**有 `Default` 的类型。
+
+**判据不是「零值是不是 0」，是「零值是不是这个类型的合法取值」** —— 因为
+`AukOptions` 的零值里 `steps` / `sample_rate` 确实是 0（一眼可疑），但真正致命的
+是 `sway_sampling_coef: Option<f32>` 的 **`None` 不是「未设置」，而是「另一条时间
+网格」**（均匀网格）。⇒ 于是第二遍只查**带 `Option<…>` 字段**的类型：
+**28 个类型、197 个字段**，逐类确认 `None` 的含义：
+
+| 一类 | 例子 | `None` 的含义 | 判定 |
+|---|---|---|---|
+| **CLI / HTTP 的开关** | `CliOptions.compute`、`AukKnobs.auk_sway`、`TranscribeOptions.context_info`、`*_path: Option<PathBuf>` | 「**没给**」⇒ 由**边界**（CLI 标志 / 服务端配置）解析成真正的默认 | ✓ 正确写法 |
+| **设备 / 权重槽位** | `BitLinearSlot.attn_k`、`MiniCpmV47Scratch.device` | 「还没装 / 还没拿到」 | ✓ |
+| **运行状态** | `Playback.played`、`VadEvents.end_ms`、`IoState.output` | 「还没发生」 | ✓ |
+| **文件缺失** | `Normalizer.charsmap`、`Bias.values` | 「这个 GGUF 没有它」（有文档） | ✓ |
+| **显式语义** | `SamplingParams.seed` | 「不固定种子 ⇒ 随机」 | ✓ |
+| **serde DTO** | `ExtraSettings.*`、`Settings.voice` | 「没给」 | ✓ |
+
+**值得单独记的一对**：
+
+- `AukKnobs.auk_sway: Option<f32>` —— **同一个语义，正确写法**：HTTP 的
+  `None` 在 `AukDefaults` 那里被解析成上游默认（`-1.0`），**没有藏进类型里** ⇒
+  与 `AukOptions` 那个「`None` = 均匀网格」正好相反。
+- `CliOptions.compute: Option<ComputePolicy>` —— `ComputePolicy::default()` 是
+  **`Cpu`**，而 CLI 实际想要的是 **`Auto`** ⇒ **看着像同类**。但 `None` 的含义是
+  「没指定」，由 `compute_policy()` 用 `gpu` 标志在边界上解析（`src/app/cli/types.rs:250`）
+  ⇒ **derive 的默认从没被当成 CLI 的默认用** ⇒ 无害。
+
+⇒ **没有第二个「`None` 藏着另一条配方」的类型。**
+
+#### 把结论变成**可执行**的：一份基线 + 一个漂移检查
+
+「扫过了」这种结论过两个月就没人信了。⇒ 做成仓库里已有的那个形状（清单 + 对树自查
+漂移，同 `scripts/aarch64_only_tests.py` 与 `scripts/ci-examples-suite.sh` 的做法）：
+
+- `scripts/default_audit.py` —— 列出所有有 `Default` 的类型及其 `Option` 字段；
+  `--check` 模式把当前集合与**基线**比对，不一致就**报错并列出差集**。
+- 基线在脚本里（**136 条**），CI 的 `Rustfmt` job 多跑一步
+  `python3 scripts/default_audit.py --check` ⇒ **新增一个带 `Default` 的类型 ⇒ CI 红**
+  ⇒ 下一个人必须先看一眼它的零值、再把判定写进基线。
+
+**负对照**：往 `src/` 里塞一个假的 `#[derive(Debug, Clone, Default)]` 类型 ⇒ `--check`
+立刻失败并点名它 ⇒ 检查是真的。
+
+> **这个脚本自己先出过一次错，值得记下来**：第一版用
+> `attrs.split(",")` 判断 derive 里有没有 `Default`，而**逗号后面的空格也在切分结果里**
+> ⇒ `" Default" != "Default"` ⇒ **所有写成 `#[derive(Debug, Default)]` 的类型都被漏掉**
+> （`AukOptions` 正好是这种写法 ⇒ **它自己没出现在基线里**）。⇒ **没有负对照，
+> 这个脚本会一直绿着骗人。** 修法只有一行：`part.strip()`。
+> ⇒ 这也是为什么「先写负对照，再写基线」的顺序不能反。
+
+**顺带清掉一处过期前提**：§4.2 原来拿 `KvFormat::default() = F32` 当反例
+（「与 CLI 实际想要的 F16 相反」）。**那条前提在 #374（`e8dc3a67`，2026-12-11）之后
+已过期** —— 默认现在是 **F32 KV** ⇒ `KvFormat::default()` 与 CLI 的默认**一致**，
+而且它**一个调用点都没有**（那个 derive 是死的）。§4.2 已更正，并把反例换成
+`AukOptions`。
+
+**需要复核**：
+
+- **需要在 CI 上复核这个漂移检查真的在跑** —— 本机跑过（负对照也过了），但 CI 的
+  `Rustfmt` job 是本 PR 才多跑这一步 ⇒ 需要看一次 CI 结果确认它绿。
+- **需要在 `references/` 那份参考副本上确认它没有自己的 `Default` 清单** —— 本次扫描
+  **跳过了 `references/`**（它是 gitignore 的参考 checkout，不是我们的代码）
+  ⇒ 若将来把它并入主线，这个基线要跟着重算。
 
 ---
 

@@ -187,6 +187,15 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo fmt --check
+      # The cheapest job, so it also carries the cheapest static check: the
+      # set of types with a `Default` has to match the recorded baseline.
+      # A `Default` whose zero value is not a legal value of its type is
+      # invisible to the compiler and to a passing test suite -- `AukOptions`
+      # had one (TODO-050) and it silently switched a render to a different
+      # time grid. The baseline forces every new `Default` to be looked at
+      # before it lands. See docs/develop/COMPLETED_NOTES.md 4.27.
+      - name: Every type with a `Default` has a recorded judgement
+        run: python3 scripts/default_audit.py --check
 
   x86:
     name: x86 dispatch regressions
