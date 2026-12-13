@@ -1,9 +1,9 @@
 use super::weights::Matrix;
-use super::PredictError;
+use super::{Precision, PredictError};
 use crate::compute::linear::LinearExecutor;
 use crate::compute::{ComputePolicy, UsedBackend};
 use crate::core::thread_pool::ComputePool;
-use crate::ops::nn::{attention_online, AttentionSpec};
+use crate::ops::nn::{attention_on_cpu_with_math, attention_online, AttentionMath, AttentionSpec};
 use crate::ops::vec_add_into;
 use rayon::prelude::*;
 use std::sync::Arc;
@@ -16,6 +16,7 @@ pub(super) struct Execution<'a> {
     attention_pool: &'a rayon::ThreadPool,
     #[cfg(feature = "vulkan")]
     attention: Option<crate::vulkan::ops::AttentionRuntime>,
+    pub attention_math: Option<AttentionMath>,
     pub device_linears: usize,
     pub device_attention: usize,
 }
@@ -29,21 +30,39 @@ impl<'a> Execution<'a> {
         query_rows: usize,
         key_rows: usize,
     ) -> Result<Self, PredictError> {
+        Self::new_with_widths(
+            policy,
+            pool,
+            attention_pool,
+            (width, width),
+            query_rows,
+            key_rows,
+        )
+    }
+
+    pub fn new_with_widths(
+        policy: ComputePolicy,
+        pool: Arc<ComputePool>,
+        attention_pool: &'a rayon::ThreadPool,
+        (query_width, kv_width): (usize, usize),
+        query_rows: usize,
+        key_rows: usize,
+    ) -> Result<Self, PredictError> {
         let policy = if crate::ops::scalar_mode() || !cfg!(feature = "vulkan") {
             ComputePolicy::Cpu
         } else {
             policy
         };
         #[cfg(not(feature = "vulkan"))]
-        let _ = (width, query_rows, key_rows);
+        let _ = (query_width, kv_width, query_rows, key_rows);
         #[cfg(feature = "vulkan")]
         let (policy, attention) = match policy
             .context()
             .map_err(|e| PredictError::Execution(e.to_string()))?
         {
             Some(context) => {
-                let q = query_rows.min(256) * width;
-                let kv = key_rows * width;
+                let q = query_rows.min(256) * query_width;
+                let kv = key_rows * kv_width;
                 // The shared arena places Q, K, V and output at 16-byte boundaries.
                 let required =
                     (q.next_multiple_of(4) + 2 * kv.next_multiple_of(4) + q) * size_of::<f32>();
@@ -81,6 +100,7 @@ impl<'a> Execution<'a> {
             attention_pool,
             #[cfg(feature = "vulkan")]
             attention,
+            attention_math: None,
             device_linears: 0,
             device_attention: 0,
         })
@@ -99,6 +119,8 @@ impl<'a> Execution<'a> {
         let bindings = matrices.into_iter().map(Matrix::binding).collect();
         let executor = LinearExecutor::new(self.policy, bindings, LINEAR_TILE, self.pool.clone())
             .map_err(|e| format!("Motubrain projections: {e}"))?;
+        #[cfg(feature = "vulkan")]
+        let executor = executor.with_tiled_weight_only();
         Ok(Projections {
             executor,
             device_calls: 0,
@@ -116,26 +138,31 @@ impl<'a> Execution<'a> {
         if let Some(runtime) = &mut self.attention {
             let mut output = vec![0.0; q.len()];
             let check_rows = [0, spec.query_tokens / 2, spec.query_tokens - 1];
-            let run = runtime
-                .forward_noncausal_tiled(q, k, v, &mut output, spec)
-                .and_then(|()| {
-                    if output.iter().all(|x| x.is_finite())
-                        && crate::ops::nn::attention_matches_cpu_sampled(
-                            q,
-                            k,
-                            v,
-                            &output,
-                            spec,
-                            &check_rows,
-                        )
-                    {
-                        Ok(())
-                    } else {
-                        Err(crate::vulkan::VulkanError::InitFailed(
-                            "attention output failed CPU sample check".into(),
-                        ))
-                    }
-                });
+            let run = match self.attention_math {
+                Some(math) => {
+                    runtime.forward_noncausal_tiled_with_math(q, k, v, &mut output, spec, math)
+                }
+                None => runtime.forward_noncausal_tiled(q, k, v, &mut output, spec),
+            };
+            let run = run.and_then(|()| {
+                if output.iter().all(|x| x.is_finite())
+                    && crate::ops::nn::attention_matches_cpu_sampled_with_math(
+                        q,
+                        k,
+                        v,
+                        &output,
+                        spec,
+                        &check_rows,
+                        self.attention_math,
+                    )
+                {
+                    Ok(())
+                } else {
+                    Err(crate::vulkan::VulkanError::InitFailed(
+                        "attention output failed CPU sample check".into(),
+                    ))
+                }
+            });
             match run {
                 Ok(()) => {
                     self.device_attention += 1;
@@ -163,15 +190,14 @@ impl<'a> Execution<'a> {
                 .try_for_each(|(out, query)| {
                     let _numerics = crate::ops::ScalarDispatchScope::new(scalar);
                     let _scope = ComputePolicy::Cpu.cpu_scope();
-                    let values = attention_online(
-                        query,
-                        k,
-                        v,
-                        AttentionSpec {
-                            query_tokens: query.len() / width,
-                            ..spec
-                        },
-                    )?;
+                    let spec = AttentionSpec {
+                        query_tokens: query.len() / width,
+                        ..spec
+                    };
+                    let values = match self.attention_math {
+                        Some(math) => attention_on_cpu_with_math(query, k, v, spec, math),
+                        None => attention_online(query, k, v, spec),
+                    }?;
                     out.copy_from_slice(&values);
                     Ok::<(), String>(())
                 })
@@ -186,7 +212,12 @@ pub(super) struct Projections<'m, 'w> {
 }
 
 impl<'m, 'w> Projections<'m, 'w> {
-    pub fn run(&mut self, matrix: &Matrix<'w>, input: &[f32]) -> Result<Vec<f32>, String> {
+    pub fn run(
+        &mut self,
+        matrix: &Matrix<'w>,
+        input: &[f32],
+        precision: Precision,
+    ) -> Result<Vec<f32>, String> {
         let layer = &matrix.linear;
         let columns = layer.n_out();
         let width = layer.n_in();
@@ -196,6 +227,13 @@ impl<'m, 'w> Projections<'m, 'w> {
             .map_err(|e| e.to_string())?;
         debug_assert!(input.len().is_multiple_of(width));
         let mut output = vec![0.0; input.len() / width * columns];
+        // Small BF16 projections are particularly sensitive to reassociation
+        // before the next activation rounding boundary. Each stage uses each
+        // matrix once, and all its tiles share the same device reduction.
+        #[cfg(feature = "vulkan")]
+        if matches!(precision, Precision::Bf16) {
+            self.executor.select_small_bf16_dot(output.len());
+        }
         for (input, output) in input
             .chunks(LINEAR_TILE * width)
             .zip(output.chunks_mut(LINEAR_TILE * columns))
@@ -213,6 +251,7 @@ impl<'m, 'w> Projections<'m, 'w> {
                 }
             }
         }
+        precision.round(&mut output);
         Ok(output)
     }
 }

@@ -2529,7 +2529,7 @@ pub fn run_server() {
     {
         println!("{USAGE}");
         println!("\nImage super-resolution: --image-upscale --model <ImageSR directory|GGUF> [--vae <VAE directory>] serves POST /v1/images/upscale with an inline base64 image");
-        println!("Motubrain Base directory or motubrain2 GGUF exposes POST /v1/world/actions for pre-encoded features");
+        println!("Motubrain Base directory or motubrain2 GGUF exposes POST /v1/world/actions. Add --world-action-components <manifest.json> for native observations with --compute cpu|auto.");
         println!("Unlimited-SVG exposes POST /v1/images/vectorizations with image_base64 and optional max_tokens.");
         println!("Cohere Transcribe 2: --model <cohere-transcribe-2.0-bf16.gguf> --audio <speech.wav> [--language auto|ar|de|el|en|es|fr|it|ja|ko|nl|pl|pt|vi|zh] [--transcript-mode verbatim|clean] serves POST /v1/audio/transcriptions and /v1/audio/transcriptions_json");
         return;
@@ -2619,6 +2619,12 @@ pub fn run_server() {
         .as_deref()
         .is_some_and(motubrain2::matches_source)
         || motubrain2::matches_directory(&options.model);
+    if !world_invocation && options.world_action_components.is_some() {
+        eprintln!(
+            "--world-action-components requires a Motubrain Base directory or motubrain2 GGUF"
+        );
+        std::process::exit(2);
+    }
     let source = candidate_source.filter(|_| world_invocation || !options.image_upscale);
     let image_arch = source.as_deref().map(crate::app::arch_of);
     let iris_invocation = source
@@ -2690,7 +2696,10 @@ pub fn run_server() {
             None => motubrain2::Engine::open(&options.model, threads),
         }
         .and_then(|model| {
-            model.validate_backend(options.compute_policy())?;
+            let policy = options.compute_policy();
+            model.validate_backend(policy)?;
+            let model = model
+                .with_observation_components(options.world_action_components.as_deref(), policy)?;
             Ok(Arc::new(Backend::WorldAction(model)))
         })
     } else if let Some(defaults) = ming_defaults {

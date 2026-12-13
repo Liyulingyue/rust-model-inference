@@ -178,7 +178,7 @@ fn main() {
         println!("\nUnlimited-SVG: --model <safetensors directory or GGUF> --image raster.png [--out result.svg --overwrite] [--max-tokens N] [--compute cpu|auto|vulkan]");
         println!("\nCohere Transcribe 2: --model <cohere-transcribe-2.0-bf16.gguf> --audio speech.wav [--language auto|ar|de|el|en|es|fr|it|ja|ko|nl|pl|pt|vi|zh] [--transcript-mode verbatim|clean] [--max-tokens N] [--threads N] | 16 kHz mono PCM16 WAV; self-contained GGUF, no --mmproj; greedy only; see docs/usage/cohere-transcribe.md");
         println!("\nImage super-resolution: --image-upscale --model <ImageSR directory|GGUF> [--vae <VAE directory>] --image <path|-> --out result.png [--upscale-factor 1|2|4] [--creativity 0..8 | --one-step-t T] [--compute cpu|auto|vulkan]");
-        println!("World/action: --model <Motubrain Base directory|motubrain2.gguf> --world-action-request <file.json|-> [--compute cpu|auto|vulkan] (encoded features in, latent and action arrays out)");
+        println!("World/action: --model <Motubrain Base directory|motubrain2.gguf> --world-action-request <file.json|-> [--compute cpu|auto|vulkan]. Add --world-action-components <manifest.json> for native observations with --compute cpu|auto.");
         println!("ABot-World Iris: --model <iris.gguf> --mmproj <components.gguf> --video-request <file.json|-> --out <video.mp4> [--compute cpu|auto|vulkan]");
         return;
     }
@@ -221,6 +221,12 @@ fn main() {
     if source.as_deref().is_some_and(motubrain2::matches_source) {
         app::run_or_exit(app::world_action::validate_flags(&options, false));
         return;
+    }
+    if options.world_action_components.is_some() {
+        eprintln!(
+            "--world-action-components requires a Motubrain Base directory or motubrain2 GGUF"
+        );
+        std::process::exit(2);
     }
     if options.image_upscale {
         app::run_or_exit(app::image_upscale::run_cli(&options));

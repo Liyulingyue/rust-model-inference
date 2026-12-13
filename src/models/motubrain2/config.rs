@@ -107,6 +107,7 @@ pub(super) struct Sampling {
     pub steps: usize,
     pub video_shift: f64,
     pub action_shift: f64,
+    pub io_contract: Option<serde_json::Value>,
 }
 
 impl Sampling {

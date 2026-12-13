@@ -196,6 +196,7 @@ pub struct CliOptions {
     pub wevisone_decoder: Option<PathBuf>,
     pub video_request: Option<PathBuf>,
     pub world_action_request: Option<PathBuf>,
+    pub world_action_components: Option<PathBuf>,
     pub timestral_request: Option<PathBuf>,
     pub system_one_request: Option<PathBuf>,
     pub decision_request: Option<PathBuf>,

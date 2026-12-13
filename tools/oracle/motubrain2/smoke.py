@@ -14,7 +14,10 @@ from pathlib import Path
 
 import numpy as np
 
-from compare import GATES, metrics, read
+if __package__:
+    from .compare import GATES, metrics, read
+else:
+    from compare import GATES, metrics, read
 
 
 BIN_DIR = Path(__file__).resolve().parents[3] / "target/release-fast"

@@ -1,10 +1,11 @@
-//! HTTP transport for world/action prediction from pre-encoded features.
+//! HTTP transport for world/action prediction.
 
 use super::{compute_task, AppState, Backend};
-use crate::models::motubrain2::{PredictError, Prediction, Request};
+use crate::models::motubrain2::{PredictError, Request};
 use axum::{
     extract::{rejection::JsonRejection, FromRequest, Request as HttpRequest, State},
     http::StatusCode,
+    response::{IntoResponse, Response},
     Json,
 };
 use std::time::Duration;
@@ -15,7 +16,7 @@ const BODY_TIMEOUT: Duration = Duration::from_secs(120);
 pub(super) async fn predict(
     State(state): State<AppState>,
     request: HttpRequest,
-) -> Result<Json<Prediction>, ApiError> {
+) -> Result<Response, ApiError> {
     if !matches!(state.model.as_ref(), Backend::WorldAction(_)) {
         return Err(error(
             StatusCode::NOT_FOUND,
@@ -60,7 +61,7 @@ pub(super) async fn predict(
         };
         engine
             .predict(request, policy)
-            .map(Json)
+            .map(|result| Json(result).into_response())
             .map_err(|e| match e {
                 PredictError::Input(message) => error(StatusCode::BAD_REQUEST, &message),
                 PredictError::Execution(message) => {

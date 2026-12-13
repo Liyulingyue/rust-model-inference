@@ -1,9 +1,15 @@
 //! Motubrain2.0-Base world/action transformer and Euler sampler.
 
+mod camera;
 mod config;
 mod dit;
 mod execution;
+mod geometry;
+mod observation;
 mod request;
+mod robot;
+mod text;
+mod video;
 mod weights;
 
 use crate::compute::{ComputePolicy, UsedBackend};
@@ -14,10 +20,13 @@ use crate::format::safetensors::SafetensorSource;
 use config::{Config, Sampling};
 use dit::Dit;
 use execution::Execution;
+use observation::ObservationStack;
+use request::Example;
 use std::{fmt, path::Path, sync::Arc};
 use weights::{Storage, Weights};
 
 pub use request::{Prediction, Request};
+pub use text::TextEncoder;
 
 pub const ARCH: &str = "motubrain2";
 
@@ -37,7 +46,7 @@ pub fn matches_directory(path: &Path) -> bool {
             })
 }
 
-fn read_metadata(path: &Path, name: &str) -> Result<String, String> {
+fn read_metadata(path: &Path, name: impl AsRef<Path>) -> Result<String, String> {
     use std::io::Read;
     const LIMIT: usize = 128 * 1024;
     let path = path.join(name);
@@ -46,7 +55,10 @@ fn read_metadata(path: &Path, name: &str) -> Result<String, String> {
         .and_then(|file| file.take(LIMIT as u64 + 1).read_to_string(&mut raw))
         .map_err(|e| format!("Read Motubrain {}: {e}", path.display()))?;
     if raw.len() > LIMIT {
-        return Err(format!("Motubrain {name} exceeds {LIMIT} bytes"));
+        return Err(format!(
+            "Motubrain {} exceeds {LIMIT} bytes",
+            path.display()
+        ));
     }
     Ok(raw)
 }
@@ -86,6 +98,7 @@ pub struct Engine {
     weights: yoke::Yoke<Weights<'static>, Box<dyn TensorSource>>,
     pool: Arc<ComputePool>,
     attention_pool: rayon::ThreadPool,
+    observation: Option<ObservationStack>,
 }
 
 impl Engine {
@@ -154,6 +167,7 @@ impl Engine {
             weights,
             pool: Arc::new(ComputePool::new(threads)),
             attention_pool,
+            observation: None,
         })
     }
 
@@ -197,15 +211,60 @@ impl Engine {
         Ok(())
     }
 
+    pub fn validate_observation_compute(policy: ComputePolicy) -> Result<(), String> {
+        if policy == ComputePolicy::Vulkan {
+            return Err("Native world-action observation requires --compute cpu or auto: the Wan2.2 VAE uses CPU operators".into());
+        }
+        Ok(())
+    }
+
+    pub fn with_observation_components(
+        mut self,
+        manifest: Option<&Path>,
+        policy: ComputePolicy,
+    ) -> Result<Self, String> {
+        if let Some(path) = manifest {
+            Self::validate_observation_compute(policy)?;
+            self.observation = Some(ObservationStack::open(
+                path,
+                &self.config,
+                &self.sampling,
+                self.pool.clone(),
+                policy,
+            )?);
+        }
+        Ok(self)
+    }
+
     pub fn predict(
         &self,
         request: Request,
         policy: ComputePolicy,
     ) -> Result<Prediction, PredictError> {
-        let input = request
-            .prepare(&self.config, &self.sampling)
-            .map_err(PredictError::Input)?;
-        self.sample(input, policy)
+        let (example, controls) = request.split().map_err(PredictError::Input)?;
+        let prepare = |encoded: request::Encoded, controls| {
+            encoded
+                .prepare(&self.config, &self.sampling, controls)
+                .map_err(PredictError::Input)
+        };
+        match example {
+            Example::Encoded(encoded) => self.sample(prepare(encoded, controls)?, policy),
+            Example::Observed(observation) => {
+                let stack = self.observation.as_ref().ok_or_else(|| {
+                    PredictError::Input(
+                        "Native observation requires local --world-action-components at startup"
+                            .into(),
+                    )
+                })?;
+                stack.check_policy(policy)?;
+                // Validate before moving the controls into the sampler input.
+                let (encoded, metadata) =
+                    stack.encode(observation, &self.config, &self.sampling, &controls)?;
+                let mut prediction = self.sample(prepare(encoded, controls)?, policy)?;
+                prediction.decoded = Some(stack.decode(&prediction, metadata)?);
+                Ok(prediction)
+            }
+        }
     }
 
     fn sample(
@@ -291,6 +350,7 @@ impl Engine {
             );
         }
         Ok(Prediction {
+            decoded: None,
             video: video
                 .chunks_exact(cfg.video_dim)
                 .map(<[f32]>::to_vec)

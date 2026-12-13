@@ -122,13 +122,23 @@ def trace_diff(reference_path, runtime_path):
         return differences
 
 
+def sample_noise(video, view_ids, action_shape, seed):
+    import torch
+    from motubrain2.model.noise import video_noise
+
+    generator = torch.Generator(device="cpu").manual_seed(seed)
+    nv = video_noise(video.cpu(), None if view_ids is None else view_ids.cpu(), generator)
+    rows, channels = action_shape
+    na = torch.randn(channels, rows, generator=generator, dtype=torch.float32).T
+    return nv, na
+
+
 def reference(model_path, request_path, oracle, threads, trace=None):
     import torch
 
     use_official(oracle)
     from motubrain2.checkpoints.io import load_model
     from motubrain2.inference.sampling import sample, sampling_options
-    from motubrain2.model.noise import video_noise
 
     torch.set_num_threads(threads)
     t_load = time.perf_counter()
@@ -154,9 +164,9 @@ def reference(model_path, request_path, oracle, threads, trace=None):
         nv = torch.tensor(req["video_noise"], dtype=torch.float32)[None]
         na = torch.tensor(req["action_noise"], dtype=torch.float32)[None]
     else:
-        seed = torch.Generator().manual_seed(req.get("seed", 0))
-        nv = video_noise(b["video"][0], (b["view_ids"][0] if "view_ids" in b else None), seed)[None]
-        na = torch.randn(model.config.action_dim, b["action_valid"].shape[1], generator=seed).T[None]
+        views = b["view_ids"][0] if "view_ids" in b else None
+        video, action = sample_noise(b["video"][0], views, b["action_valid"][0].shape, req.get("seed", 0))
+        nv, na = video[None], action[None]
     settings["steps"] = req.get("steps", settings["steps"])
     checkpoints, handles = trace_blocks(model, b) if trace else (None, [])
     t = time.perf_counter()

@@ -2,32 +2,145 @@ use super::config::{Config, Sampling, MAX_ACTIONS, MAX_TOKENS};
 use crate::core::rng::TorchMt19937;
 use serde::{Deserialize, Serialize};
 
-/// One pre-encoded example in the ordered token layout of the Base checkpoint.
+use super::observation::{DecodedObservation, Observation};
+
+/// One pre-encoded example or a raw Astribot observation, using one sampler.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
-    video: Vec<Vec<f32>>,
-    video_positions: Vec<[u32; 3]>,
-    observed: Vec<bool>,
-    #[serde(default)]
-    view_ids: Vec<usize>,
-    text: Vec<Vec<f32>>,
-    text_valid: Vec<bool>,
-    #[serde(default)]
-    features: Vec<Vec<Vec<f32>>>,
-    #[serde(default)]
-    features_valid: Vec<bool>,
-    action_valid: Vec<Vec<bool>>,
+    #[serde(default, deserialize_with = "present")]
+    video: Option<Vec<Vec<f32>>>,
+    #[serde(default, deserialize_with = "present")]
+    video_positions: Option<Vec<[u32; 3]>>,
+    #[serde(default, deserialize_with = "present")]
+    observed: Option<Vec<bool>>,
+    #[serde(default, deserialize_with = "present")]
+    view_ids: Option<Vec<usize>>,
+    #[serde(default, deserialize_with = "present")]
+    text: Option<Vec<Vec<f32>>>,
+    #[serde(default, deserialize_with = "present")]
+    text_valid: Option<Vec<bool>>,
+    #[serde(default, deserialize_with = "present")]
+    features: Option<Vec<Vec<Vec<f32>>>>,
+    #[serde(default, deserialize_with = "present")]
+    features_valid: Option<Vec<bool>>,
+    #[serde(default, deserialize_with = "present")]
+    action_valid: Option<Vec<Vec<bool>>>,
+    #[serde(default, deserialize_with = "present")]
+    observation: Option<Observation>,
     video_noise: Option<Vec<Vec<f32>>>,
     action_noise: Option<Vec<Vec<f32>>>,
     seed: Option<u64>,
     steps: Option<usize>,
 }
 
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
+pub(super) enum Example {
+    Encoded(Encoded),
+    Observed(Observation),
+}
+
+pub(super) struct Encoded {
+    pub video: Vec<Vec<f32>>,
+    pub video_positions: Vec<[u32; 3]>,
+    pub observed: Vec<bool>,
+    pub view_ids: Vec<usize>,
+    pub text: Vec<Vec<f32>>,
+    pub text_valid: Vec<bool>,
+    pub features: Vec<Vec<Vec<f32>>>,
+    pub features_valid: Vec<bool>,
+    pub action_valid: Vec<Vec<bool>>,
+}
+
+pub(super) struct Controls {
+    video_noise: Option<Vec<Vec<f32>>>,
+    action_noise: Option<Vec<Vec<f32>>>,
+    seed: Option<u64>,
+    steps: Option<usize>,
+}
+
+impl Request {
+    pub(super) fn split(self) -> Result<(Example, Controls), String> {
+        let controls = Controls {
+            video_noise: self.video_noise,
+            action_noise: self.action_noise,
+            seed: self.seed,
+            steps: self.steps,
+        };
+        if let Some(observation) = self.observation {
+            if self.video.is_some()
+                || self.video_positions.is_some()
+                || self.observed.is_some()
+                || self.view_ids.is_some()
+                || self.text.is_some()
+                || self.text_valid.is_some()
+                || self.features.is_some()
+                || self.features_valid.is_some()
+                || self.action_valid.is_some()
+            {
+                return Err("World-action cannot combine observation and encoded fields".into());
+            }
+            return Ok((Example::Observed(observation), controls));
+        }
+        Ok((
+            Example::Encoded(Encoded {
+                video: self.video.ok_or("Missing encoded field video")?,
+                video_positions: self
+                    .video_positions
+                    .ok_or("Missing encoded field video_positions")?,
+                observed: self.observed.ok_or("Missing encoded field observed")?,
+                view_ids: self.view_ids.unwrap_or_default(),
+                text: self.text.ok_or("Missing encoded field text")?,
+                text_valid: self.text_valid.ok_or("Missing encoded field text_valid")?,
+                features: self.features.unwrap_or_default(),
+                features_valid: self.features_valid.unwrap_or_default(),
+                action_valid: self
+                    .action_valid
+                    .ok_or("Missing encoded field action_valid")?,
+            }),
+            controls,
+        ))
+    }
+}
+
+impl Controls {
+    pub fn steps(&self, sampling: &Sampling) -> Result<usize, String> {
+        let steps = self.steps.unwrap_or(sampling.steps);
+        Sampling::validate_steps(steps)?;
+        Ok(steps)
+    }
+
+    pub fn validate_noise(
+        &self,
+        video_rows: usize,
+        action_rows: usize,
+        cfg: &Config,
+    ) -> Result<(), String> {
+        match (&self.video_noise, &self.action_noise) {
+            (Some(video), Some(action)) if self.seed.is_none() => {
+                if video.len() != video_rows || action.len() != action_rows {
+                    return Err("Noise row counts must match video and action_valid".into());
+                }
+                rows(video, cfg.video_dim, "video_noise")?;
+                rows(action, cfg.action_dim, "action_noise")
+            }
+            (None, None) => Ok(()),
+            _ => Err("Supply both noise arrays or use seed".into()),
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct Prediction {
     pub video: Vec<Vec<f32>>,
     pub action: Vec<Vec<f32>>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub(super) decoded: Option<DecodedObservation>,
 }
 
 pub(super) struct Input {
@@ -54,12 +167,16 @@ fn rows(values: &[Vec<f32>], width: usize, name: &str) -> Result<(), String> {
     Ok(())
 }
 
-impl Request {
-    pub(super) fn prepare(self, cfg: &Config, sampling: &Sampling) -> Result<Input, String> {
+impl Encoded {
+    pub(super) fn prepare(
+        self,
+        cfg: &Config,
+        sampling: &Sampling,
+        controls: Controls,
+    ) -> Result<Input, String> {
         let nv = self.video.len();
         let na = self.action_valid.len();
-        let steps = self.steps.unwrap_or(sampling.steps);
-        Sampling::validate_steps(steps)?;
+        let steps = controls.steps(sampling)?;
         if !(1..=MAX_TOKENS).contains(&nv)
             || self.observed.len() != nv
             || self.video_positions.len() != nv
@@ -109,20 +226,14 @@ impl Request {
         for layer in &self.features {
             rows(layer, cfg.feature_dim, "features")?;
         }
-        let (video_noise, action_noise) = match (self.video_noise, self.action_noise) {
-            (Some(video), Some(action)) if self.seed.is_none() => {
-                if video.len() != nv || action.len() != na {
-                    return Err("Noise row counts must match video and action_valid".into());
-                }
-                rows(&video, cfg.video_dim, "video_noise")?;
-                rows(&action, cfg.action_dim, "action_noise")?;
-                (
-                    video.into_iter().flatten().collect(),
-                    action.into_iter().flatten().collect(),
-                )
-            }
+        controls.validate_noise(nv, na, cfg)?;
+        let (video_noise, action_noise) = match (controls.video_noise, controls.action_noise) {
+            (Some(video), Some(action)) => (
+                video.into_iter().flatten().collect(),
+                action.into_iter().flatten().collect(),
+            ),
             (None, None) => {
-                let mut generator = TorchMt19937::new(self.seed.unwrap_or(0));
+                let mut generator = TorchMt19937::new(controls.seed.unwrap_or(0));
                 let mut by_camera = vec![Vec::new(); cfg.view_count.max(1)];
                 let mut cameras = Vec::new();
                 for row in 0..nv {
@@ -150,7 +261,7 @@ impl Request {
                 );
                 (video, action)
             }
-            _ => return Err("Supply both noise arrays or use seed".into()),
+            _ => unreachable!("validated sampler noise"),
         };
         Ok(Input {
             video: self.video.into_iter().flatten().collect(),
@@ -218,7 +329,10 @@ mod tests {
                 "features": features, "features_valid": mask,
             }))
             .unwrap();
-            request.prepare(cfg, &sampling)
+            let (Example::Encoded(encoded), controls) = request.split().unwrap() else {
+                panic!("expected encoded request");
+            };
+            encoded.prepare(cfg, &sampling, controls)
         };
         use serde_json::json;
         let input = prepare(&config, json!([[], []]), json!([])).unwrap();
@@ -227,5 +341,29 @@ mod tests {
         assert!(prepare(&config, json!([[], []]), json!([true])).is_err());
         config.feature_layers.clear();
         assert!(prepare(&config, json!([]), json!([false])).is_err());
+    }
+
+    #[test]
+    fn separates_raw_and_encoded_fields_without_treating_null_as_omitted() {
+        use serde_json::json;
+        let raw = json!({"observation": {
+            "instruction": "打开",
+            "cameras": {"head_camera": "AAAA", "left_camera": "AAAA", "right_camera": "AAAA"},
+            "state": vec![0.0; 25],
+            "camera_extrinsic": vec![[0.0; 4]; 4],
+        }});
+        let request: Request = serde_json::from_value(raw.clone()).unwrap();
+        assert!(matches!(request.split(), Ok((Example::Observed(_), _))));
+        let mut mixed = raw;
+        mixed["features"] = json!([]);
+        let request: Request = serde_json::from_value(mixed).unwrap();
+        assert!(request.split().err().unwrap().contains("cannot combine"));
+        assert!(serde_json::from_value::<Request>(json!({"video": null})).is_err());
+        let empty: Request = serde_json::from_value(json!({})).unwrap();
+        assert!(empty
+            .split()
+            .err()
+            .unwrap()
+            .contains("Missing encoded field"));
     }
 }

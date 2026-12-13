@@ -219,6 +219,7 @@ pub struct VulkanContext {
     /// wake-up costs more than the work itself, so the host gives it
     /// something to do while the host computes the rest of a layer.
     keepalive: Mutex<Option<Keepalive>>,
+    q4_0_weight_only_tiled: OnceLock<Option<vk::Pipeline>>,
     /// Persistent I/O buffers, grown on demand.
     io_state: Mutex<IoState>,
     mutex: Mutex<CommandSubmission>,
@@ -588,6 +589,7 @@ impl VulkanContext {
                             weight_cache: Mutex::new(HashMap::new()),
                             operator_pipelines: Mutex::new(None),
                             keepalive: Mutex::new(None),
+                            q4_0_weight_only_tiled: OnceLock::new(),
                             io_state: Mutex::new(IoState::default()),
                             mutex: Mutex::new(CommandSubmission::default()),
                             #[cfg(test)]
@@ -2929,6 +2931,9 @@ impl VulkanContext {
             self.device.destroy_command_pool(self.command_pool, None);
             for pipeline in pipelines.take().into_iter().flatten() {
                 self.device.destroy_pipeline(pipeline, None);
+            }
+            if let Some(Some(pipeline)) = self.q4_0_weight_only_tiled.get() {
+                self.device.destroy_pipeline(*pipeline, None);
             }
             self.device.destroy_pipeline(self.pipeline, None);
             self.device

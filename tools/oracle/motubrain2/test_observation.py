@@ -141,6 +141,18 @@ class ObservationTests(unittest.TestCase):
         expected = text.encode("move the red block right")
         self.assertEqual(request["text_valid"], [True] * 5)
         torch.testing.assert_close(torch.tensor(request["text"]), expected["text"])
+        result = self.run_bridge("encode", "observation.json", "output.json",
+                                 "--wan", "wan", "--text-encoder", "text", "--noise-seed", "42")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        request = self.output()
+        self.assertNotIn("steps", request)
+        self.assertNotIn("seed", request)
+        from motubrain2.model.noise import video_noise
+        generator = torch.Generator().manual_seed(42)
+        video = video_noise(torch.tensor(request["video"]), torch.tensor(request["view_ids"]), generator)
+        action = torch.randn(6, 2, generator=generator).T
+        torch.testing.assert_close(torch.tensor(request["video_noise"]), video)
+        torch.testing.assert_close(torch.tensor(request["action_noise"]), action)
 
 
 class RequestWriterTests(unittest.TestCase):

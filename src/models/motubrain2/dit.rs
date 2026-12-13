@@ -43,9 +43,7 @@ impl<'a> Dit<'a> {
         matrix: &Matrix<'w>,
         x: &[f32],
     ) -> Result<Vec<f32>, String> {
-        let mut y = ex.run(matrix, x)?;
-        self.precision.round(&mut y);
-        Ok(y)
+        ex.run(matrix, x, self.precision)
     }
 
     fn affine_rms(&self, x: &mut [f32], weight: &[f32]) {

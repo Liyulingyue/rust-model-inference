@@ -7,6 +7,9 @@ pub fn validate_cli_options(options: &CliOptions) -> Result<(), String> {
     if options.world_action_request.is_some() {
         return crate::app::world_action::validate_flags(options, options.serve);
     }
+    if options.world_action_components.is_some() {
+        return Err("--world-action-components requires Motubrain world-action inference".into());
+    }
     if options.image_upscale {
         return crate::app::image_upscale::validate(options);
     }

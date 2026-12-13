@@ -116,6 +116,7 @@ pytest_dirs=()
 while read -r name; do
   pytest_dirs+=("$name")
 done <<'PYTEST_DIRS'
+tools/oracle/motubrain2
 tools/oracle/sophon_realtime
 tools/oracle/thx02
 PYTEST_DIRS

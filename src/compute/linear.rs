@@ -266,6 +266,28 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
         self
     }
 
+    /// Keep the default Auto reduction on the device for small BF16 outputs.
+    /// Decide for the full projection before splitting it into tiles. A cached
+    /// weight must use the same layout for the final, possibly shorter tile.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn select_small_bf16_dot(&mut self, output_elements: usize) {
+        self.dot_contract = output_elements < crate::ops::kernel::vulkan::DEFAULT_MIN_GPU_OUTPUTS;
+    }
+
+    /// Opt in to the tiled Q4_0/F32 device kernel for large weight-only batches.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn with_tiled_weight_only(mut self) -> Self {
+        if self.bindings.iter().any(|binding| {
+            binding.mode == LinearMode::WeightOnly
+                && binding.weight.ggml_type == crate::GGMLType::Q4_0
+        }) {
+            if let Some(runtime) = &mut self.runtime {
+                runtime.prefer_tiled_q4_0_weight_only();
+            }
+        }
+        self
+    }
+
     pub(crate) fn id(&self, index: usize) -> Result<LinearId, ComputeError> {
         if index >= self.bindings.len() {
             return Err(invalid("linear binding index out of range"));
@@ -1363,6 +1385,90 @@ mod tests {
             .iter()
             .zip(&expected)
             .any(|(a, b)| a.to_bits() != b.to_bits()));
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn tiled_q4_0_weight_only_handles_grouped_and_partial_tiles() {
+        const WIDTH: usize = 96;
+        let columns = [67, 79];
+        let bytes = columns.map(|count| {
+            let mut data = Vec::new();
+            for block in 0..count * (WIDTH / 32) {
+                let scale = (block % 11 + 1) as f32 / 128.0;
+                data.extend(crate::ops::f32_to_f16(scale).to_le_bytes());
+                data.extend((0..16).map(|i| (block * 43 + i * 23) as u8));
+            }
+            data
+        });
+        let weights = [0, 1].map(|i| {
+            Weight::from_quantized(QuantizedTensor::from_bytes(
+                &bytes[i],
+                crate::GGMLType::Q4_0,
+                WIDTH,
+                columns[i],
+            ))
+        });
+        let bindings = weights.each_ref().map(LinearBinding::weight_only).to_vec();
+        let mut cpu =
+            LinearExecutor::new(ComputePolicy::Cpu, bindings.clone(), 64, pool()).unwrap();
+        let mut gpu = LinearExecutor::new(ComputePolicy::Vulkan, bindings, 64, pool())
+            .unwrap()
+            .with_tiled_weight_only();
+        let ids = [gpu.id(0).unwrap(), gpu.id(1).unwrap()];
+        for rows in [1, 31, 32, 39, 64] {
+            let input: Vec<_> = (0..rows * WIDTH)
+                .map(|i| ((i * 137 % 263) as f32 - 130.0) / 83.0)
+                .collect();
+            let mut grouped = columns.map(|cols| vec![f32::NAN; rows * cols]);
+            let used = gpu
+                .run_group(ids, &input, rows, grouped.each_mut().map(Vec::as_mut_slice))
+                .unwrap();
+            assert_eq!(used, [UsedBackend::Vulkan; 2]);
+            for (i, group) in grouped.iter().enumerate() {
+                let mut expected = vec![0.0; group.len()];
+                let mut single = vec![f32::NAN; group.len()];
+                cpu.run(cpu.id(i).unwrap(), &input, rows, &mut expected)
+                    .unwrap();
+                assert_eq!(
+                    gpu.run(ids[i], &input, rows, &mut single).unwrap(),
+                    UsedBackend::Vulkan
+                );
+                for (index, &reference) in expected.iter().enumerate() {
+                    for actual in [single[index], group[index]] {
+                        assert!(
+                            (actual - reference).abs() <= 2e-5,
+                            "rows={rows} weight={i} index={index}: {actual} vs {reference}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn small_bf16_dot_selection_resets_between_projections() {
+        use crate::ops::kernel::vulkan::DEFAULT_MIN_GPU_OUTPUTS;
+
+        let bytes = crate::ops::f32_to_bf16(1.0).to_le_bytes().repeat(4);
+        let weight = weight_for(crate::GGMLType::BF16, 4, &bytes);
+        let mut executor = LinearExecutor::new(
+            ComputePolicy::Cpu,
+            vec![LinearBinding {
+                weight: &weight,
+                mode: LinearMode::Prepared,
+            }],
+            1,
+            pool(),
+        )
+        .unwrap();
+        assert!(!executor.dot_contract);
+        executor.select_small_bf16_dot(DEFAULT_MIN_GPU_OUTPUTS - 1);
+        assert!(executor.dot_contract);
+        executor.select_small_bf16_dot(DEFAULT_MIN_GPU_OUTPUTS);
+        assert!(!executor.dot_contract);
     }
 
     #[test]

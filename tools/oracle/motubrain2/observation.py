@@ -147,6 +147,14 @@ def encode(args, record, config, profile, spec):
         raise ValueError("Encoded observation exceeds the Rust request row limits")
     if args.seed is not None:
         tensors["seed"] = args.seed
+    if args.noise_seed is not None:
+        if __package__:
+            from .compare import sample_noise
+        else:
+            from compare import sample_noise
+        tensors["video_noise"], tensors["action_noise"] = sample_noise(
+            tensors["video"], tensors.get("view_ids"), tensors["action_valid"].shape, args.noise_seed,
+        )
     if args.steps is not None:
         tensors["steps"] = args.steps
     return tensors
@@ -238,7 +246,9 @@ def main():
     enc.add_argument("--text-encoder", type=Path, required=True, help="Local T5Gemma tokenizer and safetensors")
     enc.add_argument("--da3", type=Path, help="Local DA3 geometry encoder directory")
     enc.add_argument("--device", default="cpu", help="Torch device for the frozen encoders")
-    enc.add_argument("--seed", type=int, help="Optional Rust sampler seed")
+    noise = enc.add_mutually_exclusive_group()
+    noise.add_argument("--seed", type=int, help="Optional Rust sampler seed")
+    noise.add_argument("--noise-seed", type=int, help="Embed both official CPU noise arrays for exact replay inputs")
     enc.add_argument("--steps", type=int, help="Optional Rust sampler step count")
     args = parser.parse_args()
 
@@ -257,8 +267,9 @@ def main():
         record = read(args.observation)
         pose = observation_pose(record, profile, actions.wire_dim)
         if args.mode == "encode":
-            if args.seed is not None and not 0 <= args.seed < 2**64:
-                raise ValueError("--seed must fit an unsigned 64-bit integer")
+            for seed in (args.seed, args.noise_seed):
+                if seed is not None and not 0 <= seed < 2**64:
+                    raise ValueError("Noise seed must fit an unsigned 64-bit integer")
             if args.steps is not None and not 1 <= args.steps <= 128:
                 raise ValueError("--steps must be between 1 and 128")
             write_request(args.output, encode(args, record, config, profile, spec))

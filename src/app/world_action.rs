@@ -1,4 +1,4 @@
-//! File/stdin transport for pre-encoded world/action inference.
+//! File/stdin transport for world/action inference.
 
 use super::CliOptions;
 use crate::models::motubrain2::{Engine, Request};
@@ -18,7 +18,7 @@ pub fn validate_flags(options: &CliOptions, serving: bool) -> Result<(), String>
     }
     for flag in &options.supplied_flags {
         match flag.as_str() {
-            "--model" | "--threads" | "--compute" | "--gpu" => {}
+            "--model" | "--threads" | "--compute" | "--gpu" | "--world-action-components" => {}
             "--serve" if serving => {}
             "--world-action-request" if !serving => {}
             _ => return Err(format!("World-action prediction does not support {flag}")),
@@ -30,7 +30,11 @@ pub fn validate_flags(options: &CliOptions, serving: bool) -> Result<(), String>
     if !serving && options.world_action_request.is_none() {
         return Err("World-action prediction requires --world-action-request <file.json|->".into());
     }
-    options.validate_compute_mode()
+    options.validate_compute_mode()?;
+    if options.world_action_components.is_some() {
+        Engine::validate_observation_compute(options.compute_policy())?;
+    }
+    Ok(())
 }
 
 pub fn run_cli(options: &CliOptions, threads: usize) -> Result<(), String> {
@@ -56,6 +60,7 @@ pub fn run_cli(options: &CliOptions, threads: usize) -> Result<(), String> {
     Engine::validate_compute(policy)?;
     let _scope = policy.configure_cli()?;
     let prediction = Engine::open(&options.model, threads)?
+        .with_observation_components(options.world_action_components.as_deref(), policy)?
         .predict(request, policy)
         .map_err(|e| e.to_string())?;
     let mut stdout = io::stdout().lock();
