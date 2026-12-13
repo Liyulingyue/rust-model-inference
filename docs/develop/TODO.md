@@ -263,6 +263,24 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
 
 ## Medium Priority
 
+- [ ] **三条「设备路径比 CPU 慢」的修复一起放到大算力机器上做** — 2026-12-13
+      归并。Idol（设备路径比无复核的旧 head 慢 47%，复核发起 5.10 亿次 `dot_f32`
+      调用、算术量只占 6.44%，且在 14 次 aarch64 + NVIDIA 与 1,273 次 AMD 提交里
+      **一次都没判定过** ⇒ 它是掩码不是验证）、Audio8 的 fused layer（每层 8 次
+      submit，32K 次提交的固定开销主导，GPU 13.5 s 反而慢过 CPU 的 10.5 s）、
+      YuE2 的 AR/NAR（AR 逐 token 一次 lm_head，rows=1 的 GEMV 设备 ~70 ms 对 CPU
+      ~8 ms）。**三者是同一个病**：设备路径里的 host 侧开销（每次投影一次 submit、
+      每次投影一次 CPU 复核、host↔device 往返）把 GPU 的优势吃掉了。
+      **为什么放到大算力机器上做**：这三条的验收都要长时运行——Idol 一步 32768 高斯
+      就要 148–218 s、Audio8 是 36 层 × 116 步、YuE2 的整链 277.9 s 对 CPU 315.6 s
+      ——而且「GPU 比 CPU 慢」这个结论只有在**弱 CPU + 强 GPU** 的组合上才最明显，
+      也就是 GPU 云实例。本机是 13700K + 3060 Ti，CPU 不弱，量出来的差距会小得多，
+      改完也验不出收益。**⇒ 先记着，等有那台机器时一起做**（三条都会改共享层
+      `BatchedLinearRuntime`/`LinearExecutor`，一起做比分开做省事）。
+      参考：FLUNG 的设备图是同一类问题的另一种形状（34 层录进一条 command buffer，
+      64 步 258.6 s → 60.9 s），它的经验（per-op submit 的固定开销、设备侧要贴着
+      dp4a 速率上限）见 [`docs/develop/FLUNG_GPU_GRAPH.md`](../develop/FLUNG_GPU_GRAPH.md)。
+
 - [ ] **Iris 的默认画布窗口淘汰、长交互会话数值对照与非方形参考图仍未覆盖** — 2026-12-09
       从上一条拆出。上一条覆盖的是「固定输入的短 rollout 数值对照、请求处理与传输」，
       以下三项是它明确留下的边界（见 `tools/oracle/abot_world_iris/validation.md` 的
@@ -1581,6 +1599,18 @@ Qwen3 唯一的 GPU 路径是常驻 Vulkan 解码器 `Qwen3VulkanSession`
 
 `a66705f` 改成明确提示并给出正确 flag。**在此之前，本文件之前所有关于
 「Qwen3 GPU 加速」的结论都是无效的** —— 那些数字测的是 CPU。
+
+> **后续（x86 + 独显实测）**：F16 KV 这个限制**本身**是历史的 —— 设备侧的 F32 KV
+> 契约（`kv_write_f32` + `attention_scores_f32` + `attention_values_f32_kv`）早就
+> 实现了，只是 Qwen3 这道门没跟着放开。现在门已放开（见
+> [TODO-101](#todo-101-qwen3-的-f32-kv-设备路径与-cpu-不逐位一致)）：
+> `--compute vulkan` 在**默认配置**下直接可用。RTX 3060 Ti 上实测默认 F32 KV：
+> 设备 **58.9 t/s** vs CPU **33.8 t/s**（1.74×）。
+>
+> **`auto` 与 `vulkan` 都接管 F32 KV**：设备的 F32 注意力归约与 CPU 不同，但浮点
+> 加法不满足结合律，换一种归约顺序末位就该不同 —— 这是舍入差不是算错，仓库的验收
+> 标准也是「结果正确合理，不是逐位相同」。实测相对 L2 ≈ 1.3e-2，在 0.05 的质量门
+> 内，16 步 greedy 探针的 token 仍相同。
 
 #### 2. 即使显式 `--kv-cache f16`，GPU 也赢不了
 
@@ -3925,3 +3955,84 @@ Auto 的 Vulkan 共享投影在本机 NVIDIA GPU 上真的跑起来且文本与 
 **关联**：PR #351、`docs/usage/cohere-transcribe.md`、`docs/develop/COHERE_TRANSCRIBE.md`、
 `tools/oracle/cohere_transcribe/{validation.md,coverage.json}`、
 `tools/converter/cohere_transcribe/`。
+
+### TODO-101: Qwen3 的 F32 KV 设备路径与 CPU 不逐位一致 —— 缺 F32 注意力归约的对齐档
+
+把 Qwen3 常驻 Vulkan 解码器的 F16 KV 限制放开之后（默认 F32 KV 现在能上设备），
+设备与 CPU **不再逐位一致**：F16 KV 下两者逐位相同（CI 的算子探针守着），
+F32 KV 下差了相对 L2 ≈ 1.3e-2（KV）/ 1.0–1.9e-2（logits）。
+
+这**不是缺陷**：浮点加法不满足结合律，换一种归约顺序末位就该不同，仓库的验收标准
+也是「结果正确合理，不是逐位相同」。这一条记的是**能不能也逐位一致**（像 F16 那样，
+CI 的算子探针守着），以及探针的缺口 —— 不是「F32 路径不该上设备」。
+
+#### 实测（RTX 3060 Ti，Qwen3-0.6B Q8_0，`--temp 0`，`RMI_MODEL_CONTRACT=1`）
+
+| 路径 | 生成 | 端到端 | 与 CPU 的文本 |
+|---|---|---|---|
+| CPU，F32 KV（默认） | 33.8 t/s | 30.6 tok/s | 参考 |
+| CPU，F16 KV | 35.2 t/s | 32.0 tok/s | 与 F32 相同（49 token 内） |
+| 设备，F16 KV | 52.3 t/s | 46.6 tok/s | 与 CPU F16 **逐位一致** |
+| 设备，F32 KV | **58.9 t/s** | **51.9 tok/s** | 短生成一致；128 token 的长生成在第 ~90 token 后分叉 |
+
+契约探针打印的偏离（`[contract] KV alignment` / `logits alignment`）：
+`relative_l2` 落在 1.0e-2 ~ 1.9e-2，仍在 0.05 的质量门内；16 步 greedy token 相同。
+
+**两个档位都接管 F32 KV**（`auto` 与 `vulkan`）：归约顺序不同是浮点加法不满足结合律
+的必然结果，仓库的验收标准是「结果正确合理，不是逐位相同」，所以判据是**声明过的
+误差指标**（模型契约：relative L2 ≤ 0.05 + 16 步 greedy token 相同），不是逐位。
+F32 路径过得了这道门（1.3e-2，token 相同），所以它进得来。
+
+#### 根因：F32 注意力只有一种归约
+
+`AttentionMode::reduction()` 给了三种模式：
+
+- `PreparedF16` → `attention_dot_mode(width)`：按**主机 CPU 能力**选 8/16/32 通道，
+  与 CPU 的 `dot_f16` 同一套顺序 ⇒ 逐位一致，探针
+  `operator=attention_score_reduction` / `operator=attention_value_reduction` 守着。
+- `F32Kv` → **恒为 0**：`shaders/glsl/attention_scores_f32.comp` 用一条 Kahan 补偿
+  求和（单累加器 + 修正项），CPU 的 `dot_f32` 走 AVX2/NEON 的 FMA 累加。两者精度
+  都在 1 ulp 量级，但**顺序不同**，末位差异经 28 层残差放大成 1e-2。
+
+F32 这条路是给 Nemotron-3 Nano 写的（F32 KV + F32 attention），当时没有对齐要求，
+也没有探针。
+
+#### 待做
+
+1. **给 F32 注意力补归约模式**：在 `attention_scores_f32.comp` 与
+   `attention_values_f32_kv.comp` 里加与 CPU `dot_f32` 同序的 8 通道 FMA 累加，
+   再按 `attention_dot_mode` 的做法按主机 CPU 能力选通道数（x86 AVX2 / aarch64
+   NEON / 标量），而不是固定 Kahan。
+2. **补探针**：CI 的 `check_attention_score_reduction` / `check_attention_value_reduction`
+   只走 `PreparedF16`；F32 档要有自己的探针，否则对齐会悄悄回退。
+3. **工具链**：新 SPIR-V 必须用仓库锁定的 glslang（Ubuntu 24.04 / 15.1.0）编译，
+   `scripts/vulkan-shaders.sh update` 重新生成 `shaders/manifest.sha256`，
+   `scripts/vulkan-shaders.sh check` 过 CI。
+
+**在那之前的做法**：要逐位一致就跑 `--kv-cache f16`（设备与 CPU 逐位相同），
+或者接受 F32 KV 的 1e-2 级偏离（短生成文本一致，长 greedy 生成会分叉）。
+
+**关联**：`src/vulkan/ops.rs`（`AttentionMode::reduction`）、
+`shaders/glsl/attention_scores_f32.comp`、`shaders/glsl/attention_values_f32_kv.comp`、
+`src/models/qwen3/trunk/session.rs`（门禁）、`docs/usage/qwen3.md` §9.1。
+
+### TODO-102: llama 的 dense Vulkan 路径仍要求 F16 KV —— 与 Qwen3 同源的限制
+
+Qwen3 放开 F16 KV 限制后（TODO-031 §1 的后续、TODO-101 的前提），同族的 llama
+dense 路径还留着同一道门：`src/models/llama/trunk/session.rs` 里
+`kv_format != KvFormat::F16` ⇒ `dense Vulkan currently requires F16 KV`。
+
+但 llama 的设备形状（`src/models/llama/trunk/dense.rs`）用的
+`AttentionMode::OnlineF32` 本身就是 F32 算子的路径 —— 它读的是 F32 的 KV 区，
+只是 KV **写入**仍然走 `record_kv_write_rows`（F16 舍入）。所以这道门更像是
+「写入端还没切」而不是「设备端算不了」。
+
+**待做**：给 `AttentionMode::OnlineF32` 配一个 F32 的 KV 写入（复用
+`record_kv_write_rows_f32`），再把门放开；之后 llama 与 Qwen3 的默认 KV 语义
+一致，CLI 默认（F32）在 llama 上也能直接用设备路径。
+
+**前置**：先把 Qwen3 这条路（TODO-101）的 F32 归约对齐做完，别把两个模型各自的
+偏差混在一起比。
+
+**关联**：`src/models/llama/trunk/session.rs`、`src/models/llama/trunk/dense.rs`、
+`src/vulkan/dense.rs`（`DenseOp::AppendKv` 的 `AttentionMode` 分派）。
