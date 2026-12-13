@@ -107,6 +107,112 @@ pub(crate) fn pivo_request(
     })
 }
 
+pub(crate) const DRAMA3_REFERENCE_BYTES: usize = 16 * 1024 * 1024;
+
+pub(crate) fn drama3_reference(bytes: &[u8]) -> Result<Vec<f32>, String> {
+    if bytes.len() > DRAMA3_REFERENCE_BYTES {
+        return Err("Drama 3 reference WAV must be at most 16 MiB".into());
+    }
+    reference_wav_at_rate(bytes, crate::models::drama3::SAMPLE_RATE)
+}
+
+fn read_drama3_reference(path: &Path) -> Result<Vec<f32>, String> {
+    use std::io::Read;
+    let metadata = std::fs::metadata(path).map_err(|e| format!("Drama 3 --ref-audio: {e}"))?;
+    if !metadata.is_file() || metadata.len() > DRAMA3_REFERENCE_BYTES as u64 {
+        return Err("Drama 3 --ref-audio must be a regular WAV file of at most 16 MiB".into());
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| {
+            f.take(DRAMA3_REFERENCE_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+        })
+        .map_err(|e| format!("Drama 3 --ref-audio: {e}"))?;
+    drama3_reference(&bytes)
+}
+
+pub(crate) fn drama3_options(
+    options: &crate::app::cli::CliOptions,
+) -> Result<crate::models::drama3::Options, String> {
+    use crate::models::drama3;
+    if !options.tts {
+        return Err("Fish Audio Drama 3 requires --tts".into());
+    }
+    options.validate_compute_flags()?;
+    options
+        .compute_policy()
+        .check_build()
+        .map_err(|e| format!("Drama 3: {e}"))?;
+    for flag in &options.supplied_flags {
+        let allowed = matches!(
+            flag.as_str(),
+            "--tts"
+                | "--model"
+                | "--max-tokens"
+                | "--n-gen"
+                | "--temperature"
+                | "--temp"
+                | "--top-k"
+                | "--top-p"
+                | "--seed"
+                | "--threads"
+                | "--compute"
+                | "--gpu"
+        ) || (options.serve && flag == "--serve")
+            || (!options.serve
+                && matches!(
+                    flag.as_str(),
+                    "--prompt" | "--out" | "--overwrite" | "--ref-audio" | "--ref-text"
+                ));
+        if !allowed {
+            return Err(format!("Drama 3 --tts does not support {flag}"));
+        }
+    }
+    if let Some(flag) = &options.invalid_budget_flag {
+        return Err(format!("Drama 3 requires a positive integer for {flag}"));
+    }
+    if options.ref_audio.is_some() != options.ref_text.is_some() {
+        return Err("Drama 3 requires both --ref-audio and --ref-text for a reference".into());
+    }
+    if let Some(transcript) = &options.ref_text {
+        if options.serve {
+            return Err("Drama 3 references belong in the HTTP speech request".into());
+        }
+        drama3::validate_text(transcript)?;
+    }
+    if !options.serve {
+        drama3::validate_text(
+            options
+                .prompt
+                .as_deref()
+                .ok_or("Drama 3 --tts requires --prompt")?,
+        )?;
+        if options
+            .out
+            .as_deref()
+            .is_none_or(|path| path.as_os_str().is_empty())
+        {
+            return Err("Drama 3 --tts requires --out".into());
+        }
+    }
+    let defaults = drama3::Options::default();
+    let sampling = drama3::Options {
+        max_frames: options.max_tokens.unwrap_or(defaults.max_frames),
+        temperature: options.temperature.unwrap_or(defaults.temperature),
+        top_k: options.top_k.unwrap_or(defaults.top_k),
+        top_p: options.top_p.unwrap_or(defaults.top_p),
+        seed: options
+            .seed
+            .map(u64::try_from)
+            .transpose()
+            .map_err(|_| "Drama 3 --seed must be nonnegative")?
+            .unwrap_or(defaults.seed),
+    };
+    sampling.validate()?;
+    Ok(sampling)
+}
+
 pub(crate) fn is_underdog_woof_model(path: &Path) -> bool {
     crate::format::ggufrs::open_model_source(path, ComponentRole::Llm)
         .ok()
@@ -247,6 +353,53 @@ pub(crate) fn validate_tag_speech_options(options: &crate::app::CliOptions) -> R
 
 pub fn run_tts_cli(options: &crate::app::cli::CliOptions) -> Result<(), String> {
     let started = Instant::now();
+    if options.model.is_dir() && crate::models::drama3::is_model(&options.model) {
+        use crate::models::drama3;
+        let sampling = drama3_options(options)?;
+        let prompt = options
+            .prompt
+            .as_deref()
+            .ok_or("Drama 3 --tts requires --prompt")?;
+        let output = options
+            .out
+            .as_deref()
+            .ok_or("Drama 3 --tts requires --out")?;
+        if !options.overwrite && output.exists() {
+            return Err(format!(
+                "{} already exists. Use --overwrite to replace it.",
+                output.display()
+            ));
+        }
+        options.report_tts_device_path("drama3");
+        let _scope = options.compute_policy().configure_cli()?;
+        eprintln!(
+            "Drama 3: requested={:?} scope=backbone+mtp backend=Cpu max_frames={} temperature={} seed={}",
+            options.compute_policy(),
+            sampling.max_frames,
+            sampling.temperature,
+            sampling.seed
+        );
+        let reference = options
+            .ref_audio
+            .as_deref()
+            .map(read_drama3_reference)
+            .transpose()?;
+        let model = drama3::Model::load_with_compute(&options.model, options.compute_policy())?;
+        let waveform = match options.ref_text.as_deref().zip(reference.as_deref()) {
+            Some((text, samples)) => {
+                model.synthesize_with_reference(prompt, &sampling, text, samples)?
+            }
+            None => model.synthesize(prompt, &sampling)?,
+        };
+        let bytes = encode_wav_pcm16_channels(&waveform, drama3::SAMPLE_RATE, 1)?;
+        crate::app::write_output_atomically(output, &bytes, options.overwrite)?;
+        eprintln!(
+            "Drama 3: samples={} elapsed={:.3}s",
+            waveform.len(),
+            started.elapsed().as_secs_f64()
+        );
+        return Ok(());
+    }
     let source: Arc<dyn TensorSource> = Arc::from(open_or_exit(&options.model, ComponentRole::Llm));
     let arch = source
         .metadata("general.architecture")

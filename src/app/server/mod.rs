@@ -127,6 +127,7 @@ enum Backend {
     /// text frontend, the acoustic decoder and the bundled vocoder.
     Pivo(speech::PivoBackend),
     UnderdogWoof(speech::UnderdogWoofBackend),
+    Drama3(speech::Drama3Backend),
     /// The AuK flow-matching audio DiT: a DiT GGUF, a BigVGANFlow VAE GGUF
     /// and an optional Qwen2.5-Omni text encoder. It serves the audio
     /// speech routes.
@@ -157,7 +158,11 @@ impl Backend {
             Self::Audio8(_) => "audio8",
             Self::CohereAsr(_) => "cohere-asr-v2",
             Self::AudioEnhancement(_) => "audio-enhancement",
-            Self::Tts(_) | Self::TagSpeech(_) | Self::Pivo(_) | Self::UnderdogWoof(_) => "tts",
+            Self::Tts(_)
+            | Self::TagSpeech(_)
+            | Self::Pivo(_)
+            | Self::UnderdogWoof(_)
+            | Self::Drama3(_) => "tts",
             Self::ArkTts(_) => "arktts",
             Self::Auk(_) => "auk",
             Self::Pjit(_) => "pjit",
@@ -1396,6 +1401,17 @@ fn build_backend(
     options: &CliOptions,
     auk_source: Option<Arc<dyn TensorSource>>,
 ) -> Result<Arc<Backend>, String> {
+    if options.model.is_dir() && crate::models::drama3::is_model(&options.model) {
+        let defaults = crate::app::tts::drama3_options(options)?;
+        let model = Arc::new(crate::models::drama3::Model::load_with_compute(
+            &options.model,
+            options.compute_policy(),
+        )?);
+        return Ok(Arc::new(Backend::Drama3(speech::Drama3Backend {
+            model,
+            defaults,
+        })));
+    }
     if options.image_upscale {
         return Ok(Arc::new(Backend::ImageUpscale(Arc::new(
             crate::app::image_upscale::load(options)?,
@@ -2518,6 +2534,7 @@ pub fn run_server() {
         .any(|argument| argument == "--help" || argument == "-h")
     {
         println!("{USAGE}");
+        println!("Fish Audio Drama 3: --tts --model <drama-3 directory> [--compute cpu|auto|vulkan] (device path covers DAC) serves POST /v1/audio/speech on 127.0.0.1 by default. See tools/oracle/drama3/README.md.");
         println!("\nImage super-resolution: --image-upscale --model <ImageSR directory|GGUF> [--vae <VAE directory>] serves POST /v1/images/upscale with an inline base64 image");
         println!("Unlimited-SVG exposes POST /v1/images/vectorizations with image_base64 and optional max_tokens.");
         println!("Cohere Transcribe 2: --model <cohere-transcribe-2.0-bf16.gguf> --audio <speech.wav> [--language auto|ar|de|el|en|es|fr|it|ja|ko|nl|pl|pt|vi|zh] [--transcript-mode verbatim|clean] serves POST /v1/audio/transcriptions and /v1/audio/transcriptions_json");
@@ -2527,7 +2544,7 @@ pub fn run_server() {
     // Pre-parse --host/--port (server-only) before passing the rest to the
     // shared CLI parser so the rest of the surface stays in lockstep with
     // the main `rust-model-inference` binary.
-    let mut host = "0.0.0.0".to_string();
+    let mut host = None;
     let mut port: u16 = 8080;
     // Off by default: fetching remote URLs from an inference server is an SSRF
     // surface (internal-network probing, request amplification). When enabled,
@@ -2546,7 +2563,7 @@ pub fn run_server() {
             }
             "--host" => {
                 if i + 1 < raw_args.len() {
-                    host = raw_args[i + 1].clone();
+                    host = Some(raw_args[i + 1].clone());
                     i += 2;
                     continue;
                 }
@@ -2580,10 +2597,14 @@ pub fn run_server() {
         eprintln!("{error}");
         std::process::exit(2);
     }
+    let drama3 = options.model.is_dir() && crate::models::drama3::is_model(&options.model);
+    // Keep Drama 3 local by default. Providing hosted speech generation
+    // to third parties is separately licensed by Fish Audio.
+    let host = host.unwrap_or_else(|| if drama3 { "127.0.0.1" } else { "0.0.0.0" }.to_owned());
     // `--tts` validation requires non-empty `--prompt` and `--out`, but the
     // server receives both over HTTP. Inject placeholders so validation
     // passes; the real values come from `/v1/audio/speech` requests.
-    if options.tts {
+    if options.tts && !drama3 {
         if options.prompt.as_deref().is_none_or(str::is_empty) {
             options.prompt = Some("placeholder".to_string());
         }
@@ -2598,8 +2619,8 @@ pub fn run_server() {
         }
     }
     let ming_directory =
-        !options.image_upscale && ming_image::is_checkpoint_directory(&options.model);
-    let source = if options.image_upscale || ming_directory {
+        !drama3 && !options.image_upscale && ming_image::is_checkpoint_directory(&options.model);
+    let source = if options.image_upscale || ming_directory || drama3 {
         None
     } else {
         crate::format::ggufrs::open_model_source(&options.model, ComponentRole::Llm).ok()
@@ -2651,6 +2672,13 @@ pub fn run_server() {
         std::process::exit(1);
     }
 
+    if drama3 {
+        options.report_tts_device_path("drama3");
+        eprintln!(
+            "Drama 3: requested={:?} scope=backbone+mtp backend=Cpu",
+            options.compute_policy()
+        );
+    }
     let _compute_scope = configure_gpu(&options).unwrap_or_else(|error| {
         eprintln!("{error}");
         std::process::exit(2);
@@ -2684,7 +2712,8 @@ pub fn run_server() {
         );
         std::process::exit(2);
     }
-    let model_name = if matches!(backend.as_ref(), Backend::MingImage(_)) && options.model.is_dir()
+    let model_name = if matches!(backend.as_ref(), Backend::MingImage(_) | Backend::Drama3(_))
+        && options.model.is_dir()
     {
         options.model.file_name()
     } else {
@@ -2803,6 +2832,11 @@ pub fn run_server() {
             post(audio::enhance).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
         ),
         Backend::Pivo(_) => router.route("/v1/audio/speech", post(speech::synthesize)),
+        Backend::Drama3(_) => router.route(
+            "/v1/audio/speech",
+            // 16 MiB of base64-encoded PCM16 WAV plus the textual request.
+            post(speech::synthesize_drama3).layer(DefaultBodyLimit::max(24 * 1024 * 1024)),
+        ),
         Backend::UnderdogWoof(_) => {
             router.route("/v1/audio/speech", post(speech::synthesize_underdog_woof))
         }
@@ -2940,6 +2974,101 @@ mod server_mode_tests {
             model: PathBuf::from(model),
             ..CliOptions::default()
         }
+    }
+
+    #[test]
+    fn drama3_directory_routes_to_the_same_loader_and_checks_flags_before_loading() {
+        use crate::app::cli::{parse_cli_options, validate_cli_options};
+        let path = std::env::temp_dir().join(format!(
+            "drama3-entry-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("config.json"), r#"{"model_type":"fish_omni"}"#).unwrap();
+        let options = |flags: &[&str]| {
+            let mut args = vec!["rmi", "--model", path.to_str().unwrap()];
+            args.extend_from_slice(flags);
+            parse_cli_options(&args.into_iter().map(str::to_owned).collect::<Vec<_>>())
+        };
+        let output = path.join("speech.wav");
+        let cli = options(&[
+            "--tts",
+            "--prompt",
+            "你好。",
+            "--out",
+            output.to_str().unwrap(),
+            "--max-tokens",
+            "2",
+            "--temp",
+            "0",
+            "--top-k",
+            "1",
+            "--top-p",
+            "0.7",
+            "--seed",
+            "12",
+            "--compute",
+            "auto",
+            "--threads",
+            "1",
+        ])
+        .unwrap();
+        validate_cli_options(&cli).unwrap();
+        let sampling = crate::app::tts::drama3_options(&cli).unwrap();
+        assert_eq!(
+            (sampling.max_frames, sampling.temperature, sampling.seed),
+            (2, 0.0, 12)
+        );
+        assert_eq!((sampling.top_k, sampling.top_p, cli.threads), (1, 0.7, 1));
+        let mut paired = cli;
+        paired.ref_audio = Some(path.join("ref.wav"));
+        assert!(validate_cli_options(&paired).is_err());
+        paired.ref_text = Some("<|im_end|>".into());
+        assert!(validate_cli_options(&paired).is_err());
+        paired.ref_text = Some("Test.".into());
+        validate_cli_options(&paired).unwrap();
+        let wav =
+            crate::format::wav::encode_wav_pcm16_channels(&[0.25, 0.0, -0.25, 0.0], 44_100, 2)
+                .unwrap();
+        std::fs::write(path.join("ref.wav"), wav).unwrap();
+        let server = options(&["--tts", "--serve"]).unwrap();
+        validate_cli_options(&server).unwrap();
+        let expected = crate::models::drama3::Model::load(&path).err().unwrap();
+        assert_eq!(crate::app::run_tts_cli(&paired).unwrap_err(), expected);
+        std::fs::remove_file(path.join("ref.wav")).unwrap();
+        assert_eq!(super::build_backend(&server, None).err().unwrap(), expected);
+        assert!(validate_cli_options(&options(&["--serve"]).unwrap()).is_err());
+        assert!(validate_cli_options(&options(&["--tts"]).unwrap()).is_err());
+        let strict = options(&["--tts", "--serve", "--compute", "vulkan"]).unwrap();
+        assert_eq!(
+            validate_cli_options(&strict).is_ok(),
+            cfg!(feature = "vulkan")
+        );
+        for extra in [
+            vec!["--jev"],
+            vec!["--audio", "a.wav"],
+            vec!["--mmproj", "codec.gguf"],
+            vec!["--ref-audio", "ref.wav"],
+            vec!["--ref-audio", "ref.wav", "--ref-text", "Hello."],
+            vec!["--max-tokens", "bad"],
+            vec!["--temp", "bad"],
+            vec!["--seed", "-1"],
+            vec!["--threads", "bad"],
+            vec!["--kv-cache", "f16"],
+            vec!["--out", "unused.wav"],
+        ] {
+            let mut flags = vec!["--tts", "--serve"];
+            flags.extend_from_slice(&extra);
+            assert!(
+                options(&flags)
+                    .and_then(|o| validate_cli_options(&o))
+                    .is_err(),
+                "{flags:?}"
+            );
+        }
+        std::fs::remove_file(path.join("config.json")).unwrap();
+        std::fs::remove_dir(path).unwrap();
     }
 
     #[test]

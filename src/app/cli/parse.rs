@@ -822,6 +822,23 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
         }
         i += 1;
     }
+    // The legacy --temp and --threads parsers silently use a default for
+    // malformed numbers. Don't turn a requested greedy/low-thread Drama 3
+    // run into a sampled or multi-threaded one.
+    if options.tts && options.model.is_dir() && crate::models::drama3::is_model(&options.model) {
+        for &i in &parsed_flags {
+            let value = args.get(i + 1);
+            match args[i].as_str() {
+                "--temp" if value.and_then(|s| s.parse::<f32>().ok()).is_none() => {
+                    return Err("Invalid --temp value".into());
+                }
+                "--threads" if value.and_then(|s| s.parse::<usize>().ok()).is_none() => {
+                    return Err("Invalid --threads value".into());
+                }
+                _ => {}
+            }
+        }
+    }
     options.supplied_flags = parsed_flags
         .iter()
         .map(|index| args[*index].clone())
