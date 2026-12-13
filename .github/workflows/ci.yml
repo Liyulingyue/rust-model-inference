@@ -63,7 +63,8 @@ concurrency:
 jobs:
   suite:
     name: Full unit suite
-    # TODO-026: the filtered jobs below cover the modules they name, but
+    # TODO-026 (closed 2026-12-13, see docs/develop/COMPLETED_NOTES.md
+    # 4.25): the filtered jobs below cover the modules they name, but
     # they never run the suite as a whole, so a regression that only shows
     # up in the full parallel load has nowhere to show up. The suite had
     # flaky tests, which is why it was never a gate; the script runs it
@@ -106,12 +107,12 @@ jobs:
 
   integration:
     name: Weight-free integration tests
-    # TODO-026: the `suite` job above only runs the package's own unit
-    # tests. The 192 files under `tests/` are integration tests, and until
-    # now CI named nine of them explicitly -- the rest were never compiled,
-    # let alone run. That is how `tests/inference_parity.rs` rotted, and it
-    # is how twelve of them sat red in a clean checkout: nothing had run
-    # them since they were written.
+    # TODO-026 (closed 2026-12-13): the `suite` job above only runs the
+    # package's own unit tests. The 192 files under `tests/` are integration
+    # tests, and until now CI named nine of them explicitly -- the rest were
+    # never compiled, let alone run. That is how `tests/inference_parity.rs`
+    # rotted, and it is how twelve of them sat red in a clean checkout:
+    # nothing had run them since they were written.
     #
     # The list in `scripts/ci-integration-suite.sh` is every integration
     # test file except the one that needs the `parity-trace` feature. The
@@ -551,7 +552,8 @@ jobs:
       # The whole suite with the device path compiled in, on the software
       # ICD. The filtered steps above each cover one area; this one covers
       # the suite as a whole, which is where the regressions that only show
-      # up under the full parallel load live (TODO-026). The device tests
+      # up under the full parallel load live (TODO-026, closed 2026-12-13:
+      # docs/develop/COMPLETED_NOTES.md 4.25). The device tests
       # that need a real accelerator skip themselves on a software ICD.
       - name: The whole unit suite on Lavapipe
         run: |

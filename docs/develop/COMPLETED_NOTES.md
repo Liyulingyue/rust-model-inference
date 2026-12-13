@@ -1642,6 +1642,184 @@ libtest 的过滤器是**子串**匹配（本机实测：`ops::kernel::q8_0` 会
 - **过滤器是子串匹配**。靠「这个过滤器会不会匹配到那个模块」做推理时，先把
   语义验了再下结论（本机一条 `cargo test -- --list` 就能验）。
 
+### 4.25 进程级 GPU 请求 ⇒ 邻居开了 GPU，CPU 逐位平价测试就失败（解释了两个里的一个）
+
+`TODO.md` 的 TODO-026 从 2026-10-13 起记了一个**从没定位过**的现象：同一个未改动的
+提交，重复跑全量 `cargo test --lib --features vulkan`，**失败集合每轮都变**；记录在案的
+两个是
+
+- `models::dots::vocoder::tests::q8_convolution_matches_scalar_layout_bias_stride_dilation_and_batch_tail`
+- `models::qwen3::trunk::tests::qwen3_cpu_prefill_matches_batch_one_at_chunk_boundaries`
+
+两者**单独跑 13/13 全过**，只在全量并行时偶发。§3.4 记的是同一族问题的另一面
+（GPU 测试共享 `VulkanContext` ⇒ 结果非确定），但那一条只说了「GPU 测试互相干扰」，
+**没有解释「CPU 逐位平价测试为什么会失败」**。2026-12-13 补上了这一半 ——
+**但只解释掉了两个里的一个**（另一个被实测证伪，见下）。
+
+#### 根因：GPU 请求是**进程级**的
+
+当时（`dbe8ba21`，2026-10-13）的代码就是两行：
+
+```rust
+// src/ops/float.rs
+pub fn gpu_requested() -> bool {
+    GPU_ENABLED.load(Ordering::Relaxed)
+}
+
+pub fn get_vulkan_context() -> Option<&'static VulkanContext> {
+    if !GPU_ENABLED.load(Ordering::Relaxed) {
+        return None;
+    }
+    // …
+}
+```
+
+`GPU_ENABLED` 由 `enable_gpu()` 置位，而 `enable_gpu()` 是**任何一个** GPU 测试都会调的
+公共入口 ⇒ **任何一个测试开了 GPU，同进程里所有并发跑的测试的 matmul 都改走设备路径**。
+于是 **CPU 逐位平价测试拿设备数值去和 CPU 参考值比**。
+
+#### 两个记录在案的测试：**一个被这个机制解释，另一个实测被证伪**
+
+| 测试 | 结论 | 依据 |
+|---|---|---|
+| `qwen3_cpu_prefill_…` | **机制成立**（历史上） | 2026-10-13 当时的 prefill **没有 CPU 作用域** —— `self.compute_policy.cpu_scope()` 是 `9ddf79f1`（**2026-10-21**）才加的（`src/models/qwen3/trunk/prefill.rs:172`）；而 Q8_0 投影走 `qtensor_owned.rs` 的 `matmul_q8_0_quantized_parallel_rows`，那正是带设备分支的入口 ⇒ 邻居开了 GPU，prefill 就上了设备 ⇒ 「batch=1 与 batch=N 逐位相同」这条 **CPU** 契约不再成立 |
+| `dots::vocoder::q8_convolution_…` | **机制被证伪** ❌ | 见下 |
+
+**dots 那条的链确实通到设备 —— 但结果与 CPU 逐位相同。** 链要跨五层才看得到：
+
+1. `Weight::from_quantized` 在 `--features vulkan` 下把内核包成 `VulkanKernel`
+   （`src/ops/kernel/mod.rs:530-531`，2026-10-08 起）；
+2. `VulkanKernel::forward_batched` 只是委派给内层 CPU kernel
+   （`src/ops/kernel/vulkan.rs:1998-2000`）—— **看起来像不上设备**；
+3. 但 Q8_0 内核**没有**自己的 `forward_batched` ⇒ 走 trait 默认实现
+   （`src/ops/kernel/trait_.rs:255-280`），它调 `forward_prepared(…, 0, 1)`；
+4. `forward_prepared` 的默认实现转调 `forward_prequantized`
+   （`src/ops/kernel/trait_.rs:137-152`）；
+5. Q8_0 的 `forward_prequantized` 委派给 `matmul_q8_0_quantized_parallel_rows`
+   （`src/ops/kernel/q8_0/mod.rs:44-66`），而那个函数的**设备分支排在
+   `nth <= 1` 早退之前**、只看 `ith == 0` ⇒ **默认实现传的 `ith=0` 正好命中**。
+
+⇒ 那个只有 32×3 大小的卷积，在「邻居开了 GPU」时**确实被提交给了设备**
+（实测：`RUST_GPU_TRACE=1` 打出 `[GPU] dispatch #N n_in=32 n_out=3`）。
+
+**但这不足以让它失败。** 实测（2026-12-13，本机 Intel 核显，临时探针，跑完已撤）：
+同一份 fixture，CPU 路径与设备路径的结果 **201 个元素里 0 个不同**（逐位相同）。
+原因就在 fixture 的构造上：**激活是整数 {-127, 0, 127}、权重是小整数 × scale**
+⇒ 每个乘积与部分和都**可精确表示** ⇒ **累加顺序不影响结果** ⇒ 设备与 CPU 必然一致。
+（该 fixture 自 **2026-09-09** 起一字未改 ⇒ 2026-10-13 当时也是这个结论。）
+
+⇒ **结论**：这个机制**不能**解释 `dots::vocoder::q8_convolution_…` 的那次失败。
+**它的成因至今未知。** 本节最初写的是「必然不等」——那是**从代码推断**，被随后的
+实测**否证**了。⇒ TODO-026 的第二步**只关掉了一半**：qwen3 那条有机制，
+**dots 那条没有**。
+
+> **教训**：**「机制能解释这类现象」不等于「机制就是这一次的原因」。**
+> 本节第一版把「设备路径可达」直接写成了「结果必然不等」，而**可达 ≠ 不等**。
+> 同一个 fixture 上跑一遍 CPU 与设备两遍、比对位，是一条命令的事 —— 而它恰好否证了
+> 自己。⇒ **写「根因」之前，先把那条链的最后一环测出来**（本例是「最后几位差多少」）。
+
+#### 为什么「单独跑必过」「失败集合每轮都变」
+
+- **单独跑必过**：隔离跑时没有邻居开 GPU，`GPU_ENABLED` 保持 false ⇒ 测试在
+  CPU 上 ⇒ 通过。
+- **失败集合每轮都变**：哪个邻居先开 GPU、哪些测试恰好与它重叠，**由调度决定**。
+
+⇒ 这就是 TODO-026 里「同一提交，重复跑，失败集合会变」的机制。
+顺带解释了 §3.4 那条为什么必须分两层修：**光有设备锁不够**——并发的 CPU 平价测试
+仍然看得见别的 GPU 测试设的全局 flag（#313 当时的 TODO 条目里点名过
+`qwen3_cpu_prefill_…` / `qwen35_dense_prefill_…` 「在两次全量跑里交替失败」）。
+
+#### 修法（2026-12-06/07，`11fa565d` / #313）
+
+两层隔离，缺一不可：
+
+1. **设备锁** `GPU_TEST_LOCK`（`src/ops/float.rs:160`）：lib 测试构建里 `enable_gpu()`
+   先取这把进程级锁，guard 存进**测试线程的 TLS** ⇒ 所有 GPU 测试被串行化；
+   进入/退出时 `reset_gpu_globals_for_test()` 清 `GPU_BROKEN`、共享 runtime 与
+   `CommandSubmission::uncertain`。
+2. **线程级策略**：`cfg(test)` 下 `gpu_requested()` 读**线程级** `GPU_ENABLED_TLS`
+   （`src/ops/float.rs:68-87`）；`ComputePool` 在每次派发时把发起线程的请求快照给
+   worker（`src/core/thread_pool.rs:416-423`、`:642-645`）⇒ **邻居开 GPU 不再传染**，
+   且 session 与 worker 看到的后端一致。
+
+回归测试两条，就摆在 `src/ops/float.rs` 里：
+`gpu_request_is_scoped_to_the_test_thread`（邻居线程必须看不到 GPU 请求）与
+`compute_pool_copies_the_test_gpu_request_to_workers`（worker 与发起线程必须同后端）。
+
+#### 验证（2026-12-13，本机 x86_64 / 18 核 / 无独显 / Intel 核显 + lavapipe）
+
+`cargo test --locked --features vulkan --lib` **连跑 5 轮**，逐轮记录失败集合并两两比对：
+
+| 轮次 | 用时 | 结果 | 失败集合 |
+|---|---|---|---|
+| 1 | 158.18 s | 2379 passed / 1 failed / 371 ignored | {`models::diffusion::z_image::dit::tests::gpu_interleaved_qk_norm_rope_matches_the_host_chain`} |
+| 2 | 166.85 s | 同上 | 同上 |
+| 3 | 164.68 s | 同上 | 同上 |
+| 4 | 167.59 s | 同上 | 同上 |
+| 5 | 167.11 s | 同上 | 同上 |
+
+**失败集合逐轮相同**（01 对 02/03/04/05 全部 `IDENTICAL`）⇒ 满负载下的失败集合是
+**稳定的**，这正是「机制已消失」的判据。TODO-026 记的那两个 flaky
+（`models::dots::vocoder::tests::q8_convolution_…`、
+`models::qwen3::trunk::tests::qwen3_cpu_prefill_…`）与两条回归测试
+（`gpu_request_is_scoped_to_the_test_thread`、
+`compute_pool_copies_the_test_gpu_request_to_workers`）**5/5 轮全绿**。
+
+**那唯一的一条失败不是 flaky，是本轮顺带挖出来的新问题。** 本机默认的 Vulkan ICD 是
+**Intel 核显**（不是软件 ICD），而这条测试只在 `is_software_icd()` 时跳过
+（`src/models/diffusion/z_image/dit.rs:2808`）⇒ 它**真跑了**，并与 host 链出现
+**1 ULP 级**发散（`rows=3840 heads=30 dim=128`，发散行
+`[768, 771, 772, 773, 774, 775, 776, 778]`，got `-1.2289251` vs expected `-1.2289249`）。
+A/B 实测：`VK_DRIVER_FILES=<lavapipe>` ⇒ 打印 `skipped: software ICD` 并**通过**；
+不设 ⇒ **失败**。
+
+⇒ 而 **CI 的 vulkan job 强制 lavapipe**（`.github/workflows/ci.yml:560-561`）⇒
+**这条守卫在 CI 上从来没有真正执行过**；[`VULKAN.md`](VULKAN.md) 记的是
+「在生产规模下与 host 逐位一致」。⇒ 另立一条 TODO 记这件事（见
+[`TODO.md`](TODO.md) 的「Intel 核显上，Z-Image 的 interleaved Q/K norm+RoPE 守卫与
+host 链差 1 ULP，而它在 CI 上从未被真正执行」）。
+
+⇒ 与 2026-10-13 那次的对照：本机**没有独显**（只有 Intel 核显与软件 ICD），设备分支即使被
+打开也走不到独显；但**闸门逻辑与真机完全相同**（`gpu_requested()` 决定闸门，不决定
+设备），所以「邻居开 GPU ⇒ CPU 平价测试被带走」这条链在两台机器上是同一条。
+
+#### 直接测量：这条链的最后一环差多少
+
+「设备路径可达」不等于「结果会不同」。⇒ 临时探针（跑完已撤）在**同一个 fixture** 上
+分别跑 CPU 与设备两遍、逐位比对：
+
+| 形状 | 设备是否被走到 | 与 CPU 的差异 |
+|---|---|---|
+| `dots::vocoder` 的 Q8_0 卷积（`in_ch=16, out_ch=3, length=67, kernel=2`） | **走到了**（`[GPU] dispatch #N n_in=32 n_out=3`） | **0 / 201 个元素不同**（逐位相同） |
+| `qwen3` 的 prefill fixture（`len=64`） | **没走到**（fixture 的形状太小） | 0 / 8 —— 但这条**不能**当证据：今天的 prefill 有 `cpu_scope()`，历史上没有 |
+
+#### 残余限制
+
+① **集成测试（`tests/`）里的 `enable_gpu()` 走非 `cfg(test)` 路径** ⇒ 仍是**全局 flag、
+无设备锁**。同一二进制里 GPU 测试与 CPU 逐位测试并发时，后者可能被带到设备上。
+当前 CI 的 `integration` job 不带 `--features vulkan`（`.github/workflows/ci.yml:108-130`），
+所以**不触发**；但这是一个**同族**的隐患，记在 TODO.md 的开放条目里。
+
+② `--test-threads=1` 时 libtest 复用主线程，TLS 策略会留到下一个测试（下一个
+`enable_gpu`/`gpu_test_guard` 会重置）⇒ 串行模式仍建议只跑 GPU 过滤集。
+
+> **教训**：
+>
+> - **「测试跑在 CPU 上」不是测试的属性，是**那一刻**的属性**。任何进程级的后端开关
+>   （GPU、SIMD、精度模式）都会让 CPU 逐位平价测试**在有邻居时**失去可比性 ⇒
+>   这类开关在测试构建里必须**线程级**。
+> - **「设备分支在早退之后」和「在早退之前」是两种语义**。`nth <= 1` 的早退看着像
+>   「单线程就不上设备」，但设备分支排在它前面时，`ith=0, nth=1` 的调用**照样上设备**。
+>   判断「某个测试会不会用设备」，要顺着**委派链**看，不是看入口函数。
+> - **flaky 的「根因」要落到「谁在什么时候被改掉了」**。本条的现象记录于 10-13，
+>   机制却是在 12-06 才被另一条（GPU 测试互相干扰）顺带发现并修掉的 —— 两条 TODO
+>   说的是同一个开关的两面。
+> - **「机制能解释这类现象」不等于「机制就是这一次的原因」。** 本节第一版把
+>   「设备路径可达」直接写成「结果必然不等」，**被随后的实测否证**：那个 fixture 被
+>   刻意做成可精确表示 ⇒ 设备与 CPU 逐位相同。⇒ **写「根因」之前，先把那条链的
+>   最后一环测出来**（本例是「最后几位差多少」），并且**要照实写「这一条没解释掉」**。
+>   一个诚实的「解释了一半」比一个完整的错故事有用得多。
+
 ---
 
 ## 5. 相关文档

@@ -498,6 +498,102 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       BitNet 权重。Trellis 不在此列：`record_trellis` 已经是 F32 输入的专用设备
       路径。详见 [TODO-089](#todo-089-bitnet-i2_s-的-gpu-路径w158a8-契约---未做)。
 
+- [ ] **TODO-026：满负载下的 flaky —— 根因定位到了一半，集成测试已进 CI** —
+      **2026-12-13：一半结案，一半仍开放。** 原条目记的是「同一个未改动的提交，重复跑
+      全量 `cargo test --lib --features vulkan`，失败集合每轮都变；两个测试单独跑 13/13
+      全过，只在全量并行时偶发」，五步待办里的第二步（定位根因）悬了两个月。
+      **找到的根因是「GPU 请求是进程级的」**：2026-10-13 当时的 `src/ops/float.rs` 里
+      `gpu_requested()` 与 `get_vulkan_context()` 读**同一个进程级 flag**
+      `GPU_ENABLED`，而 `enable_gpu()` 是任何 GPU 测试都会调的公共入口 ⇒
+      **邻居开了 GPU，同进程里所有并发跑的测试的 matmul 都改走设备** ⇒
+      **CPU 逐位平价测试拿设备数值和 CPU 参考值比**；谁失败由调度决定
+      ⇒ 「失败集合每轮都变」，隔离跑时没有邻居开 GPU ⇒ 「单独跑必过」。
+      **但这条机制只解释了记录在案的两个里的一个**：
+      - `models::qwen3::trunk::tests::qwen3_cpu_prefill_matches_batch_one_at_chunk_boundaries`
+        —— **成立**。2026-10-13 当时的 prefill **没有 CPU 作用域**
+        （`self.compute_policy.cpu_scope()` 是 `9ddf79f1`，**2026-10-21** 才加的，
+        `src/models/qwen3/trunk/prefill.rs:172`），而 Q8_0 投影走
+        `qtensor_owned.rs` 的 `matmul_q8_0_quantized_parallel_rows`（带设备分支）
+        ⇒ 邻居开 GPU 就会把 prefill 送上设备 ⇒ 「batch=1 与 batch=N 逐位相同」这条
+        **CPU** 契约不成立。#313 当时的 TODO 条目也点名过它。
+      - `models::dots::vocoder::tests::q8_convolution_matches_scalar_layout_bias_stride_dilation_and_batch_tail`
+        —— **实测证伪** ❌。设备路径**确实通到**（五层委派：
+        `src/ops/kernel/mod.rs:530-531` → `src/ops/kernel/trait_.rs:255-280` →
+        `:137-152` → `src/ops/kernel/q8_0/mod.rs:44-66` →
+        `src/ops/kernel/q8_0/parallel.rs:43-88`；实测打出
+        `[GPU] dispatch #N n_in=32 n_out=3`），**但结果与 CPU 逐位相同**
+        （201 个元素 **0 个不同**）—— 因为那个 fixture 被刻意做成**可精确表示**
+        （激活是整数、权重是小整数 × scale）⇒ 累加顺序不影响结果。该 fixture 自
+        **2026-09-09** 起未改 ⇒ 当时同样成立 ⇒ **这个机制不可能让它失败**。
+        ⇒ **它的成因仍然未知** —— 这就是本条剩下的全部内容。
+      **修法（对已解释的那一半）**：`11fa565d`（#313，2026-12-06/07）两层隔离 ——
+      ① lib 测试构建里 `enable_gpu()` 取进程级设备锁 `GPU_TEST_LOCK`（guard 存测试线程
+      TLS）；② `cfg(test)` 下 `gpu_requested()` 改读**线程级** `GPU_ENABLED_TLS`，
+      `ComputePool` 每次派发把发起线程的请求快照给 worker ⇒ **邻居开 GPU 不再传染**。
+      回归测试两条：`src/ops/float.rs` 的 `gpu_request_is_scoped_to_the_test_thread`
+      与 `compute_pool_copies_the_test_gpu_request_to_workers`。
+      **验证**：2026-12-13 本机（x86_64 / 18 核 / 无独显，只有 Intel 核显与 lavapipe）
+      `cargo test --locked --features vulkan --lib` 连跑 5 轮（每轮 ~160 s，
+      2379 passed / 1 failed / 371 ignored），**失败集合逐轮完全相同**；
+      两个记录在案的测试与两条回归测试 **5/5 轮全绿**。那唯一一条失败是
+      `z_image::dit::gpu_interleaved_qk_norm_rope_…` —— 在 Intel 核显上它真跑了并差
+      1 ULP，是**另一条**新问题（见下面那条），不是 flaky。CI 侧：vulkan job 里
+      「全量 vulkan 套件」那一步是 2026-12-12 的 #367（`539d7ccf`）加的
+      （`.github/workflows/ci.yml:558`），从那以后 **6 轮该 job 全绿**。
+      其余四步：① 枚举结果是**空的**（空枚举 ≠ 没有 flaky）；④ CI 现在有 8 个 job，
+      lib / bin / 集成 / examples / Python 全在跑；⑤「单轮全量回归不作回归判定」已写进
+      [`OPTIMIZATION.md`](OPTIMIZATION.md)。完整记录与教训见
+      [`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) §4.25。
+      **下一步要什么**：一条**可复现**的样本 —— 或者一台当年的机器（48 核 + NVIDIA L20）。
+      本机（无独显）与 CI（lavapipe）都复现不出来；作者本机 2026-12-08 连跑 8 轮也没
+      复现。⇒ 在拿到样本之前，这一条**不能算结案**。
+
+- [ ] **集成测试里的 `enable_gpu()` 没有设备锁 —— 与 §4.25 同一族的隐患** —
+      2026-12-13 查证。lib 测试构建里的 GPU 请求是**线程级**的
+      （`src/ops/float.rs:68-87` 的 `GPU_ENABLED_TLS`），但**集成测试链接的是不带
+      `cfg(test)` 的 lib** ⇒ `enable_gpu()` 走 `src/ops/float.rs:59` 的
+      `GPU_ENABLED.store(true, ...)` ⇒ **进程级全局 flag，且没有设备锁**。
+      后果与 §4.25 记的完全一样：同一二进制里 GPU 测试与 CPU 逐位测试并发时，
+      后者可能被带到设备上 ⇒ 逐位平价失败，且「单独跑必过」。
+      受影响的文件（`tests/` 下 **12 个文件、18 处调用**）：`dory_q5_k_m.rs`（7 测试 /
+      4 处）、`qwen35_reference.rs`（15 / 2）、`qwen3_vl_vision_device_parity.rs`
+      （2 / 2）、`nemotron_h_nano_4b.rs`（4 / 2）、`gemma4_reference.rs`（15 / 1）、
+      `auk_end_to_end.rs`、`auk_cfmedit_e2e_smoke.rs`、`auk_cfmedit_smoke.rs`、
+      `auk_flash_smoke.rs`、`zdt_oracle.rs`、`nemotron3_nano_30b_device.rs`、
+      `embeddinggemma_2_device_parity.rs`（各 1 处）。
+      **当前不触发**：CI 的 `integration` job 不带 `--features vulkan`
+      （`.github/workflows/ci.yml:108-130`），没有设备路径可走。
+      **待办**：给集成测试一条与 lib 侧等价的隔离（公开的设备锁 + 线程级请求），
+      或者在集成 job 上加一条「带 vulkan feature 时，GPU 测试与 CPU 逐位测试分进程跑」
+      的约束。**先别在集成 job 上加 `--features vulkan`**，否则这一族问题会立刻在 CI 上
+      复现。
+
+- [ ] **Intel 核显上，Z-Image 的 interleaved Q/K norm+RoPE 守卫与 host 链差 1 ULP，
+      而它在 CI 上从未被真正执行** — 2026-12-13 实测。守卫
+      `models::diffusion::z_image::dit::tests::gpu_interleaved_qk_norm_rope_matches_the_host_chain`
+      断言设备上的交错 Q/K norm+RoPE 与 host 链**逐位相同**（并断言 V 未被触碰——
+      V 被写坏是 K 基址算错的唯一可观测信号，见
+      [`VULKAN.md`](VULKAN.md) 的「行跨度与行内 span 是两个数」）。
+      **它只在 `context.is_software_icd()` 时跳过**
+      （`src/models/diffusion/z_image/dit.rs:2808`），而 **CI 的 vulkan job 强制
+      lavapipe**（`.github/workflows/ci.yml:560-561`）⇒ **这条守卫在 CI 上每次都走的是
+      「跳过」分支，从来没被真正执行过**；它也不在任何 CI 过滤器里（`ci.yml` 全文无
+      `interleaved_qk_norm_rope`）。
+      本机（Core Ultra 5 125H，**Intel 核显**，非软件 ICD）实测**失败**：
+      `rows=3840 heads=30 dim=128`，发散行 `[768, 771, 772, 773, 774, 775, 776, 778]`，
+      got `-1.2289251` vs expected `-1.2289249`（**1 ULP 级**，相对误差 ~2e-7）。
+      A/B 实测：`VK_DRIVER_FILES=<lavapipe>` ⇒ 打印 `skipped: software ICD` 且**通过**；
+      不设 ⇒ **失败**。
+      ⇒ [`VULKAN.md`](VULKAN.md) 记的「在生产规模下与 host 逐位一致」目前只在作者的
+      NVIDIA L20 上成立过，在 Intel 核显上**不成立**；这 1 ULP 的**来源**待查
+      （候选：shader 的 fused multiply-add 与 host 链的舍入顺序不同——与
+      `VULKAN.md` 里「数学等价写法差 1 ulp 也会破坏位对齐」那条同类）。
+      **待办**：① 定位这 1 ULP 的来源（先对 host 链与 shader 的 FMA / 除法写法）；
+      ② 定契约：要么把守卫放宽成 ULP 窗口并在注释里写明依据，要么把 shader 改到逐位；
+      ③ 给这条守卫一个**在 CI 上真会执行**的位置（软件 ICD 上它必然跳过 ⇒ 需要一条
+      不依赖 `is_software_icd()` 的等价检查，或者明确写下「这条守卫只在真加速器上
+      有效，CI 不覆盖」）。
+
 ## Low Priority
 
 - [ ] **Ternary Bonsai 2.5 的视频输入未纳入支持范围** — `MODEL_LIST` /
@@ -1240,170 +1336,6 @@ standard gemma3-270m-it，两条 forward 共享 `text_encode`、`cfg.is_bitnet` 
 
 ---
 
-### TODO-026: 测试套件在满负载下有 flaky，且集成测试还没进 CI
-
-#### 现象
-
-同一个未改动的提交，重复跑全量 `cargo test --lib --features vulkan`，失败集合会变。
-2026-10-13 在 `ZImage3`（`8297e19`）上实测三次：
-
-| 轮次 | 相对首次基线多出的失败 |
-|---|---|
-| 1 | 无 |
-| 2 | `models::dots::vocoder::q8_convolution_matches_scalar_layout_bias_stride_dilation_and_batch_tail` |
-| 3 | `models::qwen3::trunk::qwen3_cpu_prefill_matches_batch_one_at_chunk_boundaries` |
-
-两个测试**单独跑时 13/13 全过**（改动前后各 8 次与 5 次），只有全量并行时才偶发。
-已确认至少这两个，**完整 flaky 集合尚未枚举**。
-
-#### 为什么这条比看起来严重
-
-全量回归目前只能给出「与基线比对」这种相对结论，而这个基线本身在漂。于是：
-
-- 任何一次单轮全量回归的结论都不可靠 —— 改坏了分不清是真回归还是 flaky，没坏也可能是 flaky 抵消了真回归
-- 已经在实践中造成误判：本次差点把 `--features vulkan` 的结果（1220 passed / 39 failed）
-  去比**不带** vulkan 的基线（1137 / 29），把 10 个正常差异当成回归；之后又差点把
-  `qwen3_cpu_prefill` 的偶发失败归到自己的改动上，实际它在基线上同样会飘
-- 新增测试的通过率也不可信：`silu_probe_uses_the_production_ffn_width` 这类断言，
-  理论上「一次通过」不构成证据
-
-#### 为什么一直没被发现
-
-写这条时（2026-10-13）`.github/workflows/ci.yml` 只有两个 job：`fmt`
-（`cargo fmt --check`）和 `vulkan`（shader 校验 + `cargo check` 若干 target），
-**没有任何 job 跑测试**，所以这类问题只能靠本地人工回归撞上，而人工回归恰恰是
-最容易漏判的场景。
-
-**这一段已被下面的「进展」推翻**：CI 现在有 `suite` job 跑全量 lib 套件
-（2026-12-08 上线，见下方第四步），**lib 目标已经在 CI 里跑**。仍然没进 CI 的是
-**集成测试**（`tests/*.rs`）：仓库有 **192 个**集成测试文件，`ci.yml` 里显式用
-`--test <name>` 跑的只有 **9 个**（`todo003_loader_diff` / `system_one_cli` /
-`nemotron_reuse_cli` / `pivo_cli` / `ocria_cli` / `unlimited_ocr_cli` /
-`unlimited_svg_cli` / `qwen_image_2_1_unit` / `qwen_image_2_1_pipeline`），
-`inference_parity` 只被 `cargo check`（不执行）。也就是说：**「CI 跑测试」这件事
-只对 lib 目标成立**，下面第六步是这件事剩下的部分。
-
-#### 推测成因（未验证）
-
-两者都涉及线程池与分块边界：一个是 `ComputePool` 下的分块量化卷积，一个是
-chunk 边界的 prefill。满负载时线程调度/分块顺序变化可能触发只在特定顺序下
-才成立的假设。需要看代码确认，暂不下结论。
-
-#### 待办
-
-1. **枚举 flaky 集合**：对全量套件连续跑 N 轮（如 10），统计每个测试的失败频次，
-   产出「偶发失败」名单
-2. **定位根因**：逐个看名单上的测试是否依赖线程调度/分块顺序；能修则修
-3. **暂时隔离**：修不了的先用 `#[ignore]` 或加显式注释说明已知偶发，
-   并在名字/注释里写清触发条件，避免下一个人当回归查
-4. **CI 补测试 job**：`cargo test --lib`（带/不带 `--features vulkan` 各一），
-   失败重跑一次再判定——先把「有测试」这件事建立起来，重试策略随后再加
-5. **方法论固化**：在 `docs/develop/OPTIMIZATION.md` 或本文档里写明
-   **禁止用单轮全量回归做回归判定**，需要至少 3 轮且失败集合稳定才可下结论
-
-#### 进展（2026-12-08，main `c329f77e`）
-
-**第一步（枚举 flaky 集合）已做完，但枚举结果是空的**：本机 48 核 + NVIDIA L20，
-对**同一个未改动的提交**连跑 8 轮全量 `cargo test --lib --features vulkan`，
-8/8 全绿，每轮 `2264 passed / 0 failed / 342 ignored`、~190s、exit 0。历史上记的
-两个 flaky（`models::dots::vocoder::q8_convolution_...`、
-`models::qwen3::trunk::qwen3_cpu_prefill_...`）**8 轮都没复现**。
-
-⇒ 结论要写清楚：**空枚举不等于没有 flaky**。这两个 flaky 从来没被定位到代码
-（本条目只记了现象），main 在 2026-10-13 之后动过 ComputePool、音频/视觉迁移
-等，它们的触发条件可能已经不在当前代码里，也可能与机器（48 核 + 真 GPU）有关。
-第二步「定位根因」因此仍然悬着——没有可复现的样本就无从定位。
-
-另外，**退出时段错误这一类已经单独收掉**（TODO-090 / #329）：它不是「测试失败」，
-而是进程在 summary 之后崩；修复前本机 ~50% 概率 exit 139，修复后 8/8 轮 exit 0。
-
-**第四步（CI 补测试 job）已做**：
-
-- `scripts/ci-suite.sh`：先跑一次全量（lib + bin 两个目标）；失败时从 libtest 的 `failures:` 名单
-  里取出失败测试**逐个隔离复跑**——隔离跑过 = flaky（`::warning::`，不挡合并），
-  连续两次都失败 = `::error::` 并让 job 失败。套件若崩在 summary 之后（名单为空）
-  直接判失败，不当 flaky 处理。
-- `.github/workflows/ci.yml` 新增 `suite` job（不带 vulkan feature），并在已有的
-  `vulkan` job 末尾加一步「全量套件跑在 Lavapipe 上」（带 `--features vulkan`）。
-- 2026-12-12：套件的目标从 `--lib` 扩到 `--lib --bins`。`src/main.rs` 自带的
-  CLI 分发单测（架构白名单、模式路由）原先**从来没在 CI 上跑过**，`ggufrs` 与
-  `micro-bench` 两个 bin 的单测同理 —— 上一轮加的 qwen2vl 豁免名单测试就在
-  `src/main.rs` 里，也就是说它只在本机跑过。
-- 本机在**无 `models/` 目录**（= CI 的真实环境）下实测两个变体：不带 vulkan
-  `2108 passed / 0 failed / 153 ignored`（195s）；带 vulkan + Lavapipe
-  `2264 passed / 0 failed / 342 ignored`（190s）。
-
-**顺带修掉一个 CI 才暴露的缺口**：`models::diffusion::z_image::dit::tests::gpu_interleaved_qk_norm_rope_matches_the_host_chain`
-在软件 ICD 上失败（`Vulkan arena exceeds max_storage_buffer_range`——Lavapipe 的
-`maxStorageBufferRange` 比真 GPU 小，生产形状的 arena 装不下）。这条测试不在
-CI 任何过滤器里，所以从没在 CI 上红过；现在按仓库惯例在软件 ICD 上跳过。
-
-**第五步（方法论）**：单轮全量回归**不作为**回归判定——至少 3 轮、失败集合稳定
-才可下结论；CI 侧由 `scripts/ci-suite.sh` 的逐测试重试把「已知 flaky」与
-「真回归」分开。
-
-**余留**：第二步（根因）仍悬空——需要一台能复现 flaky 的机器，或用更小的轮次
-反复跑（例如对可疑模块 100 轮）来造样本；CI 的 runner 是 4 核，与本机 48 核
-的调度形态不同，flaky 可能以别的面貌出现，`suite` job 上线后要盯一段时间。
-
-**全量 job 上线后第一轮就抓到一个真问题**（2026-12-08，`Full lib suite` job
-红了）：`models::gemma4::trunk::tests::softcap_matches_pinned_reciprocal_scale_bits`
-失败——**不是 flaky**（隔离复跑同样失败，脚本正确判成 "failed twice"），而是
-**工具链相关**：该测试把 `softcap` 的结果逐位钉死，而 `std::tanh` 自 Rust 1.85
-起是 core 里的**纯 Rust 实现**，最后一位随三条轴变：
-
-| 构建 | 倒数形式 `cap*(v*(1/cap)).tanh()` | 除法形式 `cap*(v/cap).tanh()` |
-|---|---|---|
-| 1.99.1 debug | `0x4167_507e` | `0x4167_507e` |
-| 1.99.1 release（opt-level 3） | `0x4167_507f` | `0x4167_507d` |
-| CI 的 1.100.1 debug | `0x4167_507f` | — |
-
-即这个 pin 只在「debug + 特定工具链」下成立，**release 构建同样会挂**。断言改成
-「离 llama.cpp 的钉值不超过 1 ULP」（实测三条轴的三个取值 `…7d/…7e/…7f` 恰好
-都在 1 ULP 内，更远的会被拒），并把三条轴写进注释。这类隐患此前没人看见，正是
-因为全量套件从来没在 CI 上跑过。
-
-**第六步（集成测试还没进 CI）已做**（2026-12-08 查证 → 2026-12-12 做完）：
-
-- **清单**：`scripts/ci-integration-suite.sh` 固化了 **191 个**集成测试文件，CI 的
-  `integration` job 跑它。192 个文件里唯一不在清单里的是 `nemotron3_nano_moe.rs`
-  —— 它要 `parity-trace` feature，没有这个 feature 时根本不产生测试二进制；
-  **它由 `suite` job 单独跑**（带 feature，实测 1 passed / 2 ignored，那两个
-  ignored 是要真权重的轨迹）⇒ 192 个集成测试文件现在**全部**在 CI 上被编译并运行。
-- **清单是实测出来的，不是猜的**：把 `models/` 目录整体挪走（= CI 的真实环境）
-  跑 `cargo test --locked --tests`，**191 个二进制里有 12 个是红的** —— 它们
-  从来没在 CI 上跑过，所以没人知道。逐个的成因与修法见
-  [`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) 的 §4.17（12 个红文件的分类）与
-  §4.18（那个过时的数值契约）。
-- **清单跑的是全部文件**，不只是「无 `#[ignore]`」的那 132 个：另外 59 个里的
-  非 `#[ignore]` 测试也会跑（93 条断言），而且**每个文件都被编译一遍** ——
-  这正是 `tests/inference_parity.rs` 当年烂掉而没人发现的原因（TODO-098）。
-- **CI 的磁盘是这个清单的约束**：本仓库一个 debug 集成测试二进制带调试信息是
-  ~400 MB，191 个就是 80 GB —— 比 runner 的磁盘还大。所以 `integration` job 带
-  `CARGO_PROFILE_DEV_STRIP=debuginfo`（同样一个二进制 strip 后 6 MB，全套 1.2 GB）。
-- **`tests/inference_parity.rs` 现在在清单里**（它是 weight-gated 的，3 条测试
-  全是 `#[ignore]`，所以清单里它只贡献「编译过」这一件事）。`suite` job 里
-  `cargo check --locked --features parity-trace --test inference_parity` 那一步
-  仍然保留：它编的是**带 feature** 的那份，比清单里的那份多一层类型检查。
-
-**Rust 侧最后两个目标也在同一天补上**（2026-12-13）：cargo 有五种测试目标，
-前两轮补了 lib / bin / 集成，剩下两种是 **examples**（4 个文件里的 15 条测试，
-`cargo test` 不跑 example 的测试 ⇒ 从来没被编译过）与 **doctest**（实测 0 条，
-那些代码块全在私有模块的文档里）。⇒ 新增 `scripts/ci-examples-suite.sh`
-（清单 + **对着树自查漂移**，两个方向都查），放在 Vulkan job 里。
-详见 [`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) 的 §4.23。
-
-**Python 侧是同一个缺口，同一轮补掉**（2026-12-12）：`tools/` 下有 **106 个**
-`test_*.py`，CI 只点名了 **10 个**（别的 job 里 6 个点名模块 + 3 个
-`unittest discover` 目录里的 4 个文件）⇒ 另外 **96 个**从来没跑过，其中 **7 个
-目录是红的**（成因与修法见 [`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) 的 §4.21）。
-清单固化在 `scripts/ci-python-suite.sh`（**52 个** converter 文件 + **28 个**
-oracle 目录 = **97 个文件**），CI 的 `python` job 跑它 ⇒ **`tools/` 的 106 个
-测试文件现在 100% 被 CI 覆盖**（本 job 97 + 别的 job 10 − 重叠 1）。
-
-**余留**：第二步（flaky 的根因）仍悬空 —— 全量套件在 CI 上跑起来之后，第一件
-该做的事是盯着它，而不是把它当成已经解决。
-
 ### TODO-027: FFN 尾部的 norm/gate/residual 融合上设备 — ❌ 未完成，实现已丢弃，但四个坑要记住
 
 目标：`readback_norm_and_residual_rows` 在每个 block 末尾把投影结果下载到 host、
@@ -1550,7 +1482,7 @@ total += vget_lane_f32(vget_high_f32(product), 1);
 
 > `TODO-005: once a CI target exposes aarch64, validate against the scalar reference`
 
-而本仓库 CI（见 TODO-026）**没有任何 aarch64 runner**，所以这个 kernel 从未被验证过。
+而本仓库 CI **没有任何 aarch64 runner**，所以这个 kernel 从未被验证过。
 
 **2026-12-13 更正**：仓库**现在有** aarch64 CI 作业（交叉编译 + QEMU），那句
 「validate against the scalar reference」**已经做了** —— `f32/neon.rs` 的
