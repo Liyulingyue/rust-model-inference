@@ -171,13 +171,30 @@ The contract probe (`RMI_MODEL_CONTRACT=1`) reports, for the F32 KV path:
 ```
 
 Both stay inside the repository's model contract (`relative L2 <= 0.05`) and the
-16-step greedy probe keeps the same tokens. The deviation is not a defect in
-the KV write: the cache holds the same values, but the device reduces the F32
-attention with a Kahan sum while the CPU reduces it with an AVX2/NEON FMA
-accumulation. The F16 path has the same reduction-mode plumbing as the CPU
-(`attention_dot_mode` picks 8/16/32 lanes from the host capability), which is
-why it stays bitwise identical. `docs/develop/TODO.md` TODO-101 tracks the F32
-side of that.
+16-step greedy probe keeps the same tokens.
+
+### The F32 operators, measured against the CPU
+
+The F32 path has four operator probes (`check_qwen3_f32_kv_contract`), and
+they say where the difference is **not**:
+
+| probe | criterion | measured |
+|---|---|---|
+| `kv_write_f32` | exact (the write is a copy) | `exact=true` |
+| `attention_score_reduction_f32` | vs the CPU's `dot_f32`, 1e-5 / 1e-4 | `max_abs=0` over 128 terms |
+| `attention_value_reduction_f32` | same | `max_abs=3.6e-7`, `max_rel=3.9e-7` |
+| `softmax_f32`, `softmax_f32_exact` | vs the CPU's `softmax_inplace` | `max_abs=0` in both tiers |
+
+The same numbers come out on an RTX 3060 Ti and on lavapipe (llvmpipe), so
+the F32 device path reproduces the CPU's attention to the last bit on both.
+
+So the F32 attention and softmax are essentially bitwise equal to the CPU's,
+and the end-to-end 1.3e-2 comes from elsewhere in the K/V path. The F16 cache
+hides a last-bit difference in two places -- the score shader rounds the query
+and the key to F16, and the F16 KV write rounds K and V on the way in -- while
+the F32 cache rounds in neither, so the difference survives into the residual
+stream. Where it enters is still open; `docs/develop/TODO.md` TODO-101 tracks
+it.
 
 Reproduce with:
 

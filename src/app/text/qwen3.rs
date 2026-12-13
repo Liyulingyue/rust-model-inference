@@ -258,6 +258,15 @@ fn run_qwen3_inference_tokens(
             io::stdout().flush().unwrap();
         },
     )?;
+    // The device path is measurable from the CLI: the dispatch and submit
+    // traces are what attribute a decode step to a pipeline or to the
+    // per-dispatch overhead. The multimodal and Z-Image paths already print
+    // them; the Qwen3 text path did not.
+    #[cfg(feature = "vulkan")]
+    {
+        crate::vulkan::ops::dump_dispatch_trace();
+        crate::vulkan::dump_submit_trace();
+    }
     let decode_time = t_infer.elapsed().saturating_sub(prefill_time);
     let prompt_len = input_tokens.len();
     let decode_count = generation.token_ids.len();

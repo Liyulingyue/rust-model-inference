@@ -3995,37 +3995,48 @@ CI 的算子探针守着），以及探针的缺口 —— 不是「F32 路径�
 误差指标**（模型契约：relative L2 ≤ 0.05 + 16 步 greedy token 相同），不是逐位。
 F32 路径过得了这道门（1.3e-2，token 相同），所以它进得来。
 
-#### 根因：F32 注意力只有一种归约
+#### 探针测出来的真相：差异**不在**注意力（原判断已更正）
 
-`AttentionMode::reduction()` 给了三种模式：
+原判断写的是「F32 注意力只有 Kahan 一种归约，所以与 CPU 不逐位一致」。**探针测出来
+不是这样**：F32 档的四个算子现在都有探针（`check_qwen3_f32_kv_contract`），
+RTX 3060 Ti 上与 CPU 对拍的结果是：
 
-- `PreparedF16` → `attention_dot_mode(width)`：按**主机 CPU 能力**选 8/16/32 通道，
-  与 CPU 的 `dot_f16` 同一套顺序 ⇒ 逐位一致，探针
-  `operator=attention_score_reduction` / `operator=attention_value_reduction` 守着。
-- `F32Kv` → **恒为 0**：`shaders/glsl/attention_scores_f32.comp` 用一条 Kahan 补偿
-  求和（单累加器 + 修正项），CPU 的 `dot_f32` 走 AVX2/NEON 的 FMA 累加。两者精度
-  都在 1 ulp 量级，但**顺序不同**，末位差异经 28 层残差放大成 1e-2。
+| 探针 | 判据 | 实测 |
+|---|---|---|
+| `kv_write_f32` | **逐位**（写就是拷贝，不是舍入） | `exact=true` |
+| `attention_score_reduction_f32` | 与 CPU 的 `dot_f32` 比，容差 1e-5 / 1e-4 | `max_abs=0`（128 项，**逐位相同**） |
+| `attention_value_reduction_f32` | 同上 | `max_abs=3.6e-7`、`max_rel=3.9e-7`（128 项，约 1 ulp） |
+| `softmax_f32` / `softmax_f32_exact` | 与 CPU 的 `softmax_inplace` 比 | `max_abs=0`（两个档位都**逐位相同**） |
 
-F32 这条路是给 Nemotron-3 Nano 写的（F32 KV + F32 attention），当时没有对齐要求，
-也没有探针。
+⇒ **F32 档的注意力与 softmax 几乎就是逐位一致的**（最多差 1 ulp）。1e-2 的端到端差异
+**不是**从这里来的。
+
+那它从哪来？**F16 档的整条前向是逐位一致的**，而 F16 档在两处把末位差**抹掉**了：
+`attention_scores.comp` 在点积前把 query 与 key 舍入到 F16，`kv_write.comp` 在写进
+cache 时把 K/V 舍入到 F16。F32 档两处都不舍入 ⇒ 末位差**活着**穿过残差流。
+
+F32 档的 K/V 路径上还剩一个算子既没有 CPU 对照探针、又能把末位差传下去：
+**融合的 QK norm + RoPE**（`record_qk_norm_rope_layout_rows` 对 CPU 的
+`rms_norm_inplace` + `rope_neox_inplace`）。CPU 的 rope 是 SIMD 多路累加，设备的
+shader 是另一套顺序 ⇒ 末位差 1 ulp。**这是下一个要查的候选，不是已证实的结论。**
 
 #### 待做
 
-1. **给 F32 注意力补归约模式**：在 `attention_scores_f32.comp` 与
-   `attention_values_f32_kv.comp` 里加与 CPU `dot_f32` 同序的 8 通道 FMA 累加，
-   再按 `attention_dot_mode` 的做法按主机 CPU 能力选通道数（x86 AVX2 / aarch64
-   NEON / 标量），而不是固定 Kahan。
-2. **补探针**：CI 的 `check_attention_score_reduction` / `check_attention_value_reduction`
-   只走 `PreparedF16`；F32 档要有自己的探针，否则对齐会悄悄回退。
-3. **工具链**：新 SPIR-V 必须用仓库锁定的 glslang（Ubuntu 24.04 / 15.1.0）编译，
-   `scripts/vulkan-shaders.sh update` 重新生成 `shaders/manifest.sha256`，
-   `scripts/vulkan-shaders.sh check` 过 CI。
+1. **给融合的 QK norm + RoPE 补 CPU 对照探针**（F16 与 F32 两条路共用它），
+   确认那 1 ulp 在哪；这是当前唯一已知能把末位差带进 F32 cache 的算子。
+2. **value 归约的 1 ulp**：`attention_values_f32_kv.comp` 用 Kahan 补偿求和，
+   CPU 的 F32 路径是顺序累加。若第 1 条查完仍有差，再考虑像 `attention_dot_mode`
+   那样按主机 CPU 能力选通道数 —— 但探针显示差距只有 1 ulp，优先级低。
+3. **探针本身**（已完成，2026-12-13）：F32 档的四个探针进了
+   `check_qwen3_f32_kv_contract`，CI 用 lavapipe 跑（容差判据，软件 Vulkan 也能过；
+   F16 探针要求逐位相等，软件 Vulkan 未必复现，所以分开）。
 
 **在那之前的做法**：要逐位一致就跑 `--kv-cache f16`（设备与 CPU 逐位相同），
 或者接受 F32 KV 的 1e-2 级偏离（短生成文本一致，长 greedy 生成会分叉）。
 
-**关联**：`src/vulkan/ops.rs`（`AttentionMode::reduction`）、
-`shaders/glsl/attention_scores_f32.comp`、`shaders/glsl/attention_values_f32_kv.comp`、
+**关联**：`src/vulkan/ops.rs`（`check_qwen3_f32_kv_contract`、
+`AttentionMode::reduction`）、`shaders/glsl/attention_scores_f32.comp`、
+`shaders/glsl/attention_values_f32_kv.comp`、
 `src/models/qwen3/trunk/session.rs`（门禁）、`docs/usage/qwen3.md` §9.1。
 
 ### TODO-102: llama 的 dense Vulkan 路径仍要求 F16 KV —— 与 Qwen3 同源的限制
