@@ -419,10 +419,26 @@ Q8 主栈、F16 refiner 与 QKV），**GPU 路径从来就不是逐位精确的*
 | `RUST_GPU_ATTENTION` | `1` | `0` 把 DiT attention 放回 CPU 逐行路径 |
 | `RUST_GPU_F16_REF` | `1` | `0` 把 refiner 栈放回 CPU |
 | `RUST_GPU_TILED` | `1` | `0` 关掉 Q8_0 tiled matmul |
+| `RMI_GPU_Q8_TRANSPOSED` | `0` | `1` 把 DiT 主干的 Q8_0 权重换成 transposed 设备布局（**默认关，见下**）|
 | `RUST_GPU_DIAG` | 关 | 打印每步 GPU 上的 block / dispatch 数 |
 | `RUST_GPU_TEXT` | `0` | `1` 把 Qwen3 文本编码器的投影放回 GPU（**默认关，见下**）|
 
 在重建绝对基线之前，不要用这些数字与 PyTorch 的 1.89 s/forward 算比值。
+
+#### ⚠️ Q8_0 权重的 transposed 布局默认关
+
+`RMI_GPU_Q8_TRANSPOSED=1` 让 DiT 主干的 Q8_0 权重用 **transposed 设备布局**
+（把 64 个输出行的块分组，warp 读一段连续 1 KB 而不是 32 个相隔一整行的扇区）。
+它是**共享开关**，对走通用权重上传的模型同样生效。
+
+- **默认关**。仓库的规矩是「transposed 的寻址一旦写错会读过权重的末尾、把设备
+  搞挂，所以在这个架构上跑通之前不许默认开」。目前**只在 aarch64 GB10 上验过**
+  （512×512 / 8 步 / seed 42，开关开与关各五轮：denoise 39.64 s → 34.00 s，
+  端到端 43.04 s → 37.45 s；十次 PNG 的 md5 全同）。
+- **它不改算术**：布局只搬字节，kernel 的归约顺序不变，设备结果与 native
+  逐位相同。证据与推导见本文件的「Q8_0 权重的 transposed 布局（2026-12-13）」。
+- 换布局要多花一次上传时间（约 9 GB/s 的 gather+scatter），对 8 步的短跑是
+  划算的，对长跑更划算。
 
 #### ⚠️ Qwen3 文本编码器默认在 CPU 上跑
 
