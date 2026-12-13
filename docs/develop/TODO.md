@@ -3995,11 +3995,13 @@ CI 的算子探针守着），以及探针的缺口 —— 不是「F32 路径�
 误差指标**（模型契约：relative L2 ≤ 0.05 + 16 步 greedy token 相同），不是逐位。
 F32 路径过得了这道门（1.3e-2，token 相同），所以它进得来。
 
-#### 探针测出来的真相：差异**不在**注意力（原判断已更正）
+#### 探针测出来的真相：差异在 **F32 attention 的 value 归约**，不在别处
 
-原判断写的是「F32 注意力只有 Kahan 一种归约，所以与 CPU 不逐位一致」。**探针测出来
-不是这样**：F32 档的四个算子现在都有探针（`check_qwen3_f32_kv_contract`），
-RTX 3060 Ti 上与 CPU 对拍的结果是：
+原判断写的是「F32 注意力只有 Kahan 一种归约，所以与 CPU 不逐位一致」。**方向对，
+位置错**：逐算子对拍下来，F32 档只有**一个**算子与 CPU 不同。
+
+2026-12-13 给 F32 档补了算子探针（`check_qwen3_f32_kv_contract`），RTX 3060 Ti 与
+lavapipe 上的数字一致：
 
 | 探针 | 判据 | 实测 |
 |---|---|---|
@@ -4007,29 +4009,33 @@ RTX 3060 Ti 上与 CPU 对拍的结果是：
 | `attention_score_reduction_f32` | 与 CPU 的 `dot_f32` 比，容差 1e-5 / 1e-4 | `max_abs=0`（128 项，**逐位相同**） |
 | `attention_value_reduction_f32` | 同上 | `max_abs=3.6e-7`、`max_rel=3.9e-7`（128 项，约 1 ulp） |
 | `softmax_f32` / `softmax_f32_exact` | 与 CPU 的 `softmax_inplace` 比 | `max_abs=0`（两个档位都**逐位相同**） |
+| `qk_norm_rope_q` / `_k`（融合的 QK norm + RoPE） | 与 CPU 的 `rms_norm_inplace` + `rope_neox_inplace` 比 | `max_abs=0`（**逐位相同**） |
+| `vulkan_q8_cooperative_matches_cpu_reduction_bits` | 解码档的 Q8_0 核（`q8_matmul_cooperative`）与 CPU 的生产核逐位比 | 逐位相同 |
 
-⇒ **F32 档的注意力与 softmax 几乎就是逐位一致的**（最多差 1 ulp）。1e-2 的端到端差异
-**不是**从这里来的。
+⇒ **value 归约是唯一的 1 ulp 来源**：设备用 Kahan 补偿求和
+（`shaders/glsl/attention_values_f32_kv.comp`），CPU 的 F32 路径是**顺序累加**
+（`value += product`）。score 归约两边恰好逐位相同，但那是这组数据的巧合
+（CPU 的 `dot_f32` 是 AVX2 的 FMA 树，设备是 Kahan），不是保证。
 
-那它从哪来？**F16 档的整条前向是逐位一致的**，而 F16 档在两处把末位差**抹掉**了：
-`attention_scores.comp` 在点积前把 query 与 key 舍入到 F16，`kv_write.comp` 在写进
-cache 时把 K/V 舍入到 F16。F32 档两处都不舍入 ⇒ 末位差**活着**穿过残差流。
-
-F32 档的 K/V 路径上还剩一个算子既没有 CPU 对照探针、又能把末位差传下去：
-**融合的 QK norm + RoPE**（`record_qk_norm_rope_layout_rows` 对 CPU 的
-`rms_norm_inplace` + `rope_neox_inplace`）。CPU 的 rope 是 SIMD 多路累加，设备的
-shader 是另一套顺序 ⇒ 末位差 1 ulp。**这是下一个要查的候选，不是已证实的结论。**
+**放大机制**：逐层对拍（临时探针）显示 **layer 0/1/2 的 K/V 逐位相同，layer 3 起
+不同**（最坏绝对差 0.4）。也就是说 1 ulp 的 attention 差经残差流放大：残差流里
+各层贡献相加时 RMS norm 的 `mean_sq` 可能发生严重抵消，1 ulp 的输入差会让
+`1/sqrt(mean_sq + eps)` 差出几个百分点。**F16 档整条前向逐位一致**正是因为它的
+value 归约逐位相同（`operator=attention_value_reduction exact=true`）⇒ 没有 1 ulp
+⇒ 没有放大。
 
 #### 待做
 
-1. **给融合的 QK norm + RoPE 补 CPU 对照探针**（F16 与 F32 两条路共用它），
-   确认那 1 ulp 在哪；这是当前唯一已知能把末位差带进 F32 cache 的算子。
-2. **value 归约的 1 ulp**：`attention_values_f32_kv.comp` 用 Kahan 补偿求和，
-   CPU 的 F32 路径是顺序累加。若第 1 条查完仍有差，再考虑像 `attention_dot_mode`
-   那样按主机 CPU 能力选通道数 —— 但探针显示差距只有 1 ulp，优先级低。
-3. **探针本身**（已完成，2026-12-13）：F32 档的四个探针进了
-   `check_qwen3_f32_kv_contract`，CI 用 lavapipe 跑（容差判据，软件 Vulkan 也能过；
-   F16 探针要求逐位相等，软件 Vulkan 未必复现，所以分开）。
+1. **让 F32 value 归约与 CPU 同序**：设备改成顺序累加（与 CPU 的
+   `value += product` 一样），F32 路径就能逐位一致，1e-2 的端到端差异消失。
+   这是**改 SPIR-V** ⇒ 需要仓库锁定的 glslang（Ubuntu 24.04 / 15.1.0）重新生成
+   `shaders/manifest.sha256`。
+2. **score 归约的对齐档**：CPU 的 `dot_f32` 是 AVX2/NEON 的 FMA 树，设备是 Kahan，
+   现在这组数据上碰巧相同；要做成「保证相同」，得像 `attention_dot_mode` 那样按
+   主机 CPU 能力选通道数（x86 AVX2 / aarch64 NEON / 标量）。
+3. **探针**（已完成，2026-12-13）：F32 档的探针进了 `check_qwen3_f32_kv_contract`，
+   CI 用 lavapipe 跑（容差判据，软件 Vulkan 也能过；F16 探针要求逐位相等，软件
+   Vulkan 未必复现，所以分开）。解码档的 Q8_0 核也补了逐位对照测试。
 
 **在那之前的做法**：要逐位一致就跑 `--kv-cache f16`（设备与 CPU 逐位相同），
 或者接受 F32 KV 的 1e-2 级偏离（短生成文本一致，长 greedy 生成会分叉）。

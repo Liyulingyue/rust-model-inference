@@ -184,17 +184,19 @@ they say where the difference is **not**:
 | `attention_score_reduction_f32` | vs the CPU's `dot_f32`, 1e-5 / 1e-4 | `max_abs=0` over 128 terms |
 | `attention_value_reduction_f32` | same | `max_abs=3.6e-7`, `max_rel=3.9e-7` |
 | `softmax_f32`, `softmax_f32_exact` | vs the CPU's `softmax_inplace` | `max_abs=0` in both tiers |
+| `qk_norm_rope_q`, `qk_norm_rope_k` | vs the CPU's `rms_norm_inplace` + `rope_neox_inplace` | `max_abs=0` |
 
 The same numbers come out on an RTX 3060 Ti and on lavapipe (llvmpipe), so
 the F32 device path reproduces the CPU's attention to the last bit on both.
 
-So the F32 attention and softmax are essentially bitwise equal to the CPU's,
-and the end-to-end 1.3e-2 comes from elsewhere in the K/V path. The F16 cache
-hides a last-bit difference in two places -- the score shader rounds the query
-and the key to F16, and the F16 KV write rounds K and V on the way in -- while
-the F32 cache rounds in neither, so the difference survives into the residual
-stream. Where it enters is still open; `docs/develop/TODO.md` TODO-101 tracks
-it.
+So only the **value reduction** differs, by one ulp: the device sums the
+products with a compensated pair and the CPU adds them in order. A per-layer
+probe puts the divergence at layer 3 -- layers 0, 1 and 2 have bitwise equal
+K/V -- so the last bit enters through the attention output and the residual
+stream amplifies it (the RMS norm's `mean_sq` can cancel badly). The F16 path
+is bitwise identical end to end precisely because *its* value reduction is
+bitwise identical, so there is no last bit to amplify.
+`docs/develop/TODO.md` TODO-101 tracks the fix.
 
 Reproduce with:
 

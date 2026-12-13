@@ -10203,6 +10203,9 @@ pub(crate) fn check_qwen3_f32_kv_contract(
     check_attention_scores_f32_match_the_cpu_reduction(context, report)?;
     check_attention_values_f32_match_the_cpu(context, report)?;
     check_softmax_f32_matches_the_cpu(context, report)?;
+    // The K/V path's other half: the fused QK norm + RoPE, which the F16
+    // cache's rounding hides and the F32 cache keeps.
+    check_qk_norm_rope_matches_the_cpu(context, report)?;
     Ok(())
 }
 
@@ -12856,6 +12859,145 @@ fn check_softmax_f32_matches_the_cpu(
     Ok(())
 }
 
+/// The fused QK norm + RoPE against the CPU's two ops.
+///
+/// The device fuses the RMS norm and the rotation into one shader; the CPU
+/// runs `rms_norm_inplace` and then the rotation, per head. The rotation
+/// matches: the CPU's x86 kernel deliberately avoids FMA ("FMA would fuse
+/// the mul+add and produce 1-ULP differences on some inputs"), and the
+/// shader avoids it too unless the host has NEON.
+///
+/// The norm is where the two can differ. The shader refines the square root
+/// and the reciprocal (`sqrt_f32` and `divide_finite_normal` in
+/// `f32_norm.glsl`), so its scale is not always the correctly rounded
+/// `1 / sqrt(mean + eps)` the CPU computes -- a last-bit difference in the
+/// scale, and then in every rotated value.
+///
+/// That last bit is what the F32 cache exposes: the F16 cache rounds the
+/// difference away (the score shader rounds the query and the key to F16,
+/// and the F16 KV write rounds the key on the way into the cache), while
+/// the F32 cache keeps it and 28 residual layers amplify it.
+fn check_qk_norm_rope_matches_the_cpu(
+    context: &VulkanContext,
+    report: &mut dyn std::io::Write,
+) -> Result<(), String> {
+    const HEAD_DIM: usize = 128;
+    const HEADS: usize = 2;
+    const ROWS: usize = 2;
+    const CAPACITY: usize = 8;
+    const EPS: f32 = 1e-6;
+    const FREQ_BASE: f32 = 10000.0;
+    const POSITION: usize = 7;
+    let layout = ArenaLayout::build_rows(
+        HEADS * HEAD_DIM,
+        HEADS * HEAD_DIM,
+        HEADS,
+        HEADS,
+        HEAD_DIM,
+        1,
+        1,
+        CAPACITY,
+        ROWS,
+        0,
+    )
+    .map_err(|error| error.to_string())?;
+    let mut ops = Qwen3Ops::new(context, layout, 2).map_err(|error| error.to_string())?;
+    let mut q_norm = vec![0.0f32; HEAD_DIM];
+    let mut k_norm = vec![0.0f32; HEAD_DIM];
+    for index in 0..HEAD_DIM {
+        q_norm[index] = 0.75 + (index % 7) as f32 * 0.03125;
+        k_norm[index] = 0.5 + (index % 5) as f32 * 0.0625;
+    }
+    let q_norm_buffer = unsafe { context.upload_static(bytemuck::cast_slice(&q_norm)) }
+        .map_err(|error| error.to_string())?;
+    let k_norm_buffer = unsafe { context.upload_static(bytemuck::cast_slice(&k_norm)) }
+        .map_err(|error| error.to_string())?;
+    let bindings = ops
+        .bind_buffers(&[q_norm_buffer, k_norm_buffer])
+        .map_err(|error| error.to_string())?;
+
+    let mut q = vec![0.0f32; ROWS * HEADS * HEAD_DIM];
+    let mut k = vec![0.0f32; ROWS * HEADS * HEAD_DIM];
+    for index in 0..q.len() {
+        q[index] = ((index * 31 + 7) % 47) as f32 * 0.0174533 - 0.41;
+        k[index] = ((index * 19 + 3) % 53) as f32 * 0.0316228 + 0.23;
+    }
+    // One table per row, as the decoder builds it.
+    let mut table = vec![0.0f32; ROWS * HEAD_DIM];
+    for row in 0..ROWS {
+        fill_rope_coefficients(
+            &mut table[row * HEAD_DIM..(row + 1) * HEAD_DIM],
+            POSITION + row,
+            FREQ_BASE,
+            RopeLayout::Neox,
+        );
+    }
+    ops.write_f32(layout.q, &q)
+        .map_err(|error| error.to_string())?;
+    ops.write_f32(layout.k, &k)
+        .map_err(|error| error.to_string())?;
+    ops.write_f32(layout.rope, &table)
+        .map_err(|error| error.to_string())?;
+
+    let commands = TokenCommands::begin(context).map_err(|error| error.to_string())?;
+    ops.record_qk_norm_rope_layout_rows(
+        &commands,
+        bindings,
+        layout.q,
+        layout.k,
+        HEADS,
+        HEADS,
+        HEAD_DIM,
+        layout.rope,
+        EPS,
+        true,
+        true,
+        ROWS,
+        RopeLayout::Neox,
+    )
+    .map_err(|error| error.to_string())?;
+    commands
+        .submit_and_wait()
+        .map_err(|error| error.to_string())?;
+
+    let actual_q = ops
+        .read_f32(layout.q, ROWS * HEADS * HEAD_DIM)
+        .map_err(|error| error.to_string())?;
+    let actual_k = ops
+        .read_f32(layout.k, ROWS * HEADS * HEAD_DIM)
+        .map_err(|error| error.to_string())?;
+
+    // The CPU's two ops, in the order the model runs them: the norm per head,
+    // then the rotation per head.
+    let mut expected_q = q.clone();
+    let mut expected_k = k.clone();
+    for row in 0..ROWS {
+        for head in 0..HEADS {
+            let start = row * HEADS * HEAD_DIM + head * HEAD_DIM;
+            let end = start + HEAD_DIM;
+            crate::ops::rms_norm_inplace(&mut expected_q[start..end], &q_norm, EPS);
+            crate::ops::rms_norm_inplace(&mut expected_k[start..end], &k_norm, EPS);
+            crate::ops::rope::rope_neox_inplace(
+                &mut expected_q[start..end],
+                POSITION + row,
+                HEAD_DIM,
+                FREQ_BASE,
+            );
+            crate::ops::rope::rope_neox_inplace(
+                &mut expected_k[start..end],
+                POSITION + row,
+                HEAD_DIM,
+                FREQ_BASE,
+            );
+        }
+    }
+
+    check_close_to(report, "qk_norm_rope_q", &actual_q, &expected_q, 1e-5, 1e-4)?;
+    check_close_to(report, "qk_norm_rope_k", &actual_k, &expected_k, 1e-5, 1e-4)?;
+    unsafe { context.destroy_completed_buffers(&[q_norm_buffer, k_norm_buffer]) }
+        .map_err(|error| error.to_string())
+}
+
 fn synthetic_q8_weight(n_in: usize, n_out: usize, salt: usize) -> Vec<u8> {
     let blocks_per_row = n_in / 32;
     let mut bytes = vec![0u8; n_out * blocks_per_row * 34];
@@ -14745,6 +14887,94 @@ mod tests {
         let mut report = Vec::new();
         check_qwen3_f32_kv_contract(&context, &mut report).unwrap();
         eprint!("{}", String::from_utf8_lossy(&report));
+    }
+
+    /// The decode path's Q8_0 kernel, against the CPU's.
+    ///
+    /// A one-row matmul with a narrow output takes the cooperative kernel
+    /// (`q8_matmul_cooperative`). The bit-parity test above cannot reach it:
+    /// that test caps the work-group count at one, which stops the
+    /// cooperative dispatch from being selected. The production decoder runs
+    /// with the normal limits, so its one-row projections land on the
+    /// cooperative kernel -- and the F32 KV cache keeps whatever last-bit
+    /// difference that kernel has, where the F16 cache's rounding would hide
+    /// it.
+    #[test]
+    #[ignore = "requires a Vulkan device and RUST_GPU_DISPATCH_TRACE=2; run in isolation"]
+    fn vulkan_q8_cooperative_matches_cpu_reduction_bits() {
+        use super::GpuWeightFormat;
+        use super::*;
+        use std::sync::atomic::Ordering::Relaxed;
+        assert!(dispatch_log_enabled());
+        const WIDTH: usize = 1024;
+        const OUTPUTS: usize = 65;
+        const ROWS: usize = 1;
+        let context = crate::vulkan::leaked_test_context();
+        let weight = super::synthetic_weight(GpuWeightFormat::Q8_0, WIDTH, OUTPUTS);
+        let input: Vec<_> = (0..WIDTH)
+            .map(|i| ((i * 29 % 251) as f32 - 125.0) / 97.0)
+            .collect();
+        let mut q8 = vec![0; WIDTH];
+        let mut scales = vec![0.0; WIDTH / 32];
+        crate::ops::quantize_q8_0_into(&input, WIDTH, &mut q8, &mut scales);
+        let mut expected = vec![0.0; OUTPUTS];
+        crate::ops::kernel::q8_0::dispatch::matmul_q8_0_quantized_range(
+            &weight,
+            &q8,
+            &scales,
+            &mut expected,
+            WIDTH,
+            0,
+            OUTPUTS,
+        );
+
+        let layout = BatchedLinearLayout::new(ROWS, WIDTH, OUTPUTS).unwrap();
+        let mut ops = Qwen3Ops::new_with_size(context, layout.size, 2).unwrap();
+        let buffer = unsafe { context.upload_static(&weight) }.unwrap();
+        let bindings = ops
+            .bind_weight_buffers(&[buffer], &[GpuWeightFormat::Q8_0])
+            .unwrap();
+        // The quantized activation goes into the arena as bytes, four to a
+        // word, the way the kernel reads it.
+        let packed: Vec<f32> = q8
+            .chunks_exact(4)
+            .map(|word| f32::from_bits(u32::from_ne_bytes(word.try_into().unwrap())))
+            .collect();
+        ops.write_f32(layout.q8, &packed).unwrap();
+        ops.write_f32(layout.scales, &scales).unwrap();
+        ops.write_f32(layout.output, &vec![f32::NAN; ROWS * OUTPUTS])
+            .unwrap();
+        let (push, grid) = matmul_rows_push(
+            layout.size,
+            &context.limits,
+            bindings,
+            layout.q8,
+            layout.scales,
+            None,
+            &[(layout.output, OUTPUTS, OUTPUTS * 4)],
+            WIDTH,
+            ROWS,
+            WIDTH,
+        )
+        .unwrap();
+        dispatch_log_reset();
+        let commands = TokenCommands::begin(context).unwrap();
+        ops.record_linear_dispatch(&commands, Q8_MATMUL_GROUPED, bindings, &push, grid);
+        commands.submit_and_wait().unwrap();
+        assert_eq!(DISPATCH_LOG_LEN.load(Relaxed), 1);
+        assert_eq!(
+            DISPATCH_LOG[0].load(Relaxed),
+            Q8_MATMUL_COOPERATIVE as u64,
+            "the decode shape must select the cooperative kernel"
+        );
+        let actual = ops.read_f32(layout.output, OUTPUTS).unwrap();
+        for (index, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+            assert_eq!(
+                actual.to_bits(),
+                expected.to_bits(),
+                "cooperative Q8 width={WIDTH} at {index}"
+            );
+        }
     }
 
     #[test]
