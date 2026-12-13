@@ -1,0 +1,105 @@
+{
+  "date": "2026-12-13",
+  "device": "Apple M4, 16 GiB unified memory",
+  "base": "436435674d228995abd3593a05aed19efe254018",
+  "model": "fishaudio/drama-3",
+  "revision": "586587e3e0fced3c9ab9a3c64453b1535b3591ec",
+  "oracle": "fish-speech@0f8a12e8a651062fdee9c33a894bdccd3a8513f1",
+  "build": {
+    "profile": "release-fast",
+    "opt_level": 1,
+    "lto": false,
+    "debug": 0,
+    "threads": 1,
+    "concurrent_model_jobs": 1
+  },
+  "input": {
+    "prompt": "你好。",
+    "prompt_rows": 24,
+    "batch": 1,
+    "seed": 42,
+    "sampling": "greedy",
+    "max_frames": 2,
+    "samples": 4096,
+    "sample_rate": 44100
+  },
+  "weights": {
+    "experts": "FP8 E4M3FN + F32 inverse scale per 128x128 block",
+    "dense": "BF16",
+    "accumulation": "F32",
+    "dac": "F32"
+  },
+  "measurements": {
+    "runs": 1,
+    "unit": "seconds",
+    "cli": "fresh process, loading and WAV output included",
+    "http": "first valid loopback request after server startup",
+    "dac": "first decode after model construction, includes transfers and required setup"
+  },
+  "pytorch_2_8_cpu": {
+    "streamed_generation_process": 64.05,
+    "prefill": 44.86,
+    "dac_reference_process": 4.34,
+    "dac_only": 0.173757,
+    "streamed_generation_max_rss_bytes": 1046544384
+  },
+  "cpu": {
+    "cli": 79.702,
+    "http_auto": 76.969,
+    "cli_dac_only": 1.741279,
+    "http_dac_only": 1.766396
+  },
+  "cpu_with_vulkan_dac": {
+    "cli": 80.388,
+    "http_auto": 77.029,
+    "cli_dac_only": 1.677839,
+    "http_dac_only": 1.547218,
+    "graph_ops": 230,
+    "submissions": 30,
+    "static_upload_bytes": 737575236,
+    "peak_allocation_bytes": 746954452
+  },
+  "reference_comparison": {
+    "max_abs_pcm16_normalized": 3.0518509e-05,
+    "rmse_pcm16_normalized": 4.7685171e-07,
+    "pcm_identical_across_rust_backends": true,
+    "wav_sha256": "04a15231ac09d36fb5784bca47f892dd1e3c2879c5093a73ea4453eff507aa25"
+  },
+  "greedy_48": {
+    "reason": "length",
+    "samples": 98304,
+    "semantic_code_from_frame_3": 1939,
+    "reference_peak": 8.128173067234457e-05,
+    "reference_rms": 1.4632771535210831e-05,
+    "reference_generation_process_seconds": 752.21,
+    "rust_generation_test_seconds": 737.67,
+    "reference_dac_seconds": 1.229242,
+    "code_ids_identical": 480,
+    "max_relative_l2_hidden": 1.1767034249820492e-06,
+    "max_relative_l2_semantic": 6.90099897717939e-07,
+    "max_relative_l2_residual": 4.203679111982374e-06,
+    "pcm_float_max_abs": 1.1053691650886321e-07,
+    "pcm_float_rmse": 2.4330127799914848e-08
+  },
+  "sampled_cpu": {
+    "prompt": "你好。",
+    "max_frames": 48,
+    "temperature": 0.7,
+    "top_k": 30,
+    "top_p": 0.7,
+    "seed": 42,
+    "finish_reason": "eos",
+    "frames": 26,
+    "samples": 53248,
+    "duration_seconds": 1.207437641723356,
+    "peak": 0.9581896420178838,
+    "rms_dbfs": -13.622409640487376,
+    "clipped_samples": 0,
+    "cli": 446.303,
+    "http_auto": 440.541,
+    "cli_dac_only": 7.981552,
+    "max_rss_bytes": 4191518720,
+    "wav_identical": true,
+    "wav_sha256": "24295e74c1cf3e0ff65a57c942ff423423f2b9da8c03673368e107e7934c1694"
+  }
+}

@@ -4,6 +4,9 @@ use super::options::{
 use super::types::{normalize_tts_language, CliOptions};
 
 pub fn validate_cli_options(options: &CliOptions) -> Result<(), String> {
+    if options.model.is_dir() && crate::models::drama3::is_model(&options.model) {
+        return crate::app::tts::drama3_options(options).map(|_| ());
+    }
     if options.image_upscale {
         return crate::app::image_upscale::validate(options);
     }

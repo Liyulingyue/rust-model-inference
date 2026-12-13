@@ -23,6 +23,7 @@ pub mod dflash;
 pub mod diffusion;
 pub mod dory;
 pub mod dots;
+pub mod drama3;
 pub mod edge0;
 pub mod embeddinggemma2;
 pub mod falcon_h1;
