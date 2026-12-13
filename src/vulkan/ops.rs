@@ -10182,6 +10182,27 @@ pub(crate) fn check_qwen3_core_contract(
     check_attention_scores_match_cpu_reduction(context, report)?;
     check_softmax_f16_rounding(context)?;
     check_attention_value_reduction(context, report)?;
+    // The F32 KV path is the CLI's default KV format, so its shaders need
+    // the same coverage as the F16 ones.
+    check_qwen3_f32_kv_contract(context, report)?;
+    Ok(())
+}
+
+/// The F32 KV contract on its own.
+///
+/// The F16 probes above demand bit equality with the CPU's F16 dot. The F32
+/// probes compare against the CPU with a declared tolerance instead -- the
+/// device reduces in another order, and float addition is not associative --
+/// so they hold on any implementation, a software Vulkan included. That is
+/// what makes them runnable in CI, which has lavapipe but no Qwen3 weights.
+pub(crate) fn check_qwen3_f32_kv_contract(
+    context: &VulkanContext,
+    report: &mut dyn std::io::Write,
+) -> Result<(), String> {
+    check_kv_write_f32_keeps_the_values(context, report)?;
+    check_attention_scores_f32_match_the_cpu_reduction(context, report)?;
+    check_attention_values_f32_match_the_cpu(context, report)?;
+    check_softmax_f32_matches_the_cpu(context, report)?;
     Ok(())
 }
 
@@ -12551,6 +12572,290 @@ fn check_softmax_f16_rounding(context: &VulkanContext) -> Result<(), String> {
     Ok(())
 }
 
+/// The F32 KV contract, part one: the cache keeps the values the CPU path
+/// would have kept.
+///
+/// The F32 write is a copy, so this check is exact: a difference here means
+/// the wrong source region or a wrong layout, not rounding. (The F16 write
+/// rounds on the way in -- `kv_write.comp` -- so it has no equivalent.)
+fn check_kv_write_f32_keeps_the_values(
+    context: &VulkanContext,
+    report: &mut dyn std::io::Write,
+) -> Result<(), String> {
+    const CAPACITY: usize = 8;
+    const WIDTH: usize = 16;
+    const ROWS: usize = 2;
+    const POSITION: usize = 3;
+    let layout = ArenaLayout::build_rows(WIDTH, WIDTH, 1, 1, WIDTH, 1, 1, CAPACITY, ROWS, 0)
+        .map_err(|error| error.to_string())?;
+    let ops = Qwen3Ops::new(context, layout, 1).map_err(|error| error.to_string())?;
+    let mut key = vec![0.0f32; ROWS * WIDTH];
+    let mut value = vec![0.0f32; ROWS * WIDTH];
+    for index in 0..key.len() {
+        key[index] = (index as f32) * 0.0625 - 0.5;
+        value[index] = 0.25 - (index as f32) * 0.03125;
+    }
+    ops.write_f32(layout.k, &key)
+        .map_err(|error| error.to_string())?;
+    ops.write_f32(layout.v, &value)
+        .map_err(|error| error.to_string())?;
+
+    let commands = TokenCommands::begin(context).map_err(|error| error.to_string())?;
+    ops.record_kv_write_rows_f32(
+        &commands,
+        layout.k,
+        layout.v,
+        layout.kv_k,
+        layout.kv_v,
+        layout.kv_delta_k,
+        layout.kv_delta_v,
+        0,
+        POSITION,
+        1,
+        CAPACITY,
+        WIDTH,
+        ROWS,
+        WIDTH,
+    )
+    .map_err(|error| error.to_string())?;
+    commands
+        .submit_and_wait()
+        .map_err(|error| error.to_string())?;
+
+    let cached_key = ops
+        .read_f32(layout.kv_k, CAPACITY * WIDTH)
+        .map_err(|error| error.to_string())?;
+    let cached_value = ops
+        .read_f32(layout.kv_v, CAPACITY * WIDTH)
+        .map_err(|error| error.to_string())?;
+    let delta_key = ops
+        .read_f32(layout.kv_delta_k, ROWS * WIDTH)
+        .map_err(|error| error.to_string())?;
+    let delta_value = ops
+        .read_f32(layout.kv_delta_v, ROWS * WIDTH)
+        .map_err(|error| error.to_string())?;
+    let start = POSITION * WIDTH;
+    for (name, cached, source) in [
+        ("K cache", &cached_key[start..start + ROWS * WIDTH], &key),
+        (
+            "V cache",
+            &cached_value[start..start + ROWS * WIDTH],
+            &value,
+        ),
+        ("K delta", &delta_key, &key),
+        ("V delta", &delta_value, &value),
+    ] {
+        if let Some(index) = cached
+            .iter()
+            .zip(source)
+            .position(|(cached, source)| cached.to_bits() != source.to_bits())
+        {
+            return Err(format!(
+                "F32 KV write mismatch in the {name} at {index}: gpu={} cpu={} \
+                 gpu_bits={:#010x} cpu_bits={:#010x}",
+                cached[index],
+                source[index],
+                cached[index].to_bits(),
+                source[index].to_bits()
+            ));
+        }
+    }
+    let _ = writeln!(report, "operator=kv_write_f32 exact=true");
+    Ok(())
+}
+
+/// The F32 attention score reduction against the CPU's `dot_f32`.
+///
+/// The device reduces with a compensated accumulator and the CPU with an
+/// AVX2/NEON FMA, so the two differ in the last bits: float addition is not
+/// associative, and the reduction order is part of the answer. The probe
+/// therefore checks the size of the difference rather than bit equality --
+/// a wrong layout, a missing scale or a transposed head is orders of
+/// magnitude away from the CPU.
+fn check_attention_scores_f32_match_the_cpu_reduction(
+    context: &VulkanContext,
+    report: &mut dyn std::io::Write,
+) -> Result<(), String> {
+    // The model's own head width, and values that are not binary fractions:
+    // the reduction order has to matter for the probe to measure anything.
+    const HEAD_DIM: usize = 128;
+    let layout = ArenaLayout::build(HEAD_DIM, HEAD_DIM, 1, 1, HEAD_DIM, 1, 1, 1)
+        .map_err(|error| error.to_string())?;
+    let ops = Qwen3Ops::new(context, layout, 1).map_err(|error| error.to_string())?;
+    let mut query = vec![0.0f32; HEAD_DIM];
+    let mut key = vec![0.0f32; HEAD_DIM];
+    for index in 0..HEAD_DIM {
+        query[index] = ((index * 37 + 11) % 29) as f32 * 0.0174533 - 0.317;
+        key[index] = ((index * 53 + 7) % 31) as f32 * 0.0316228 + 0.113;
+    }
+    // Two entries that pull the other way, like the F16 probe's, so the sum
+    // cannot pass by being all-positive.
+    query[5] = -0.91552734375;
+    key[5] = 1.0;
+    query[37] = -1.5693359375;
+    key[37] = 0.05413818359375;
+    ops.write_f32(layout.q, &query)
+        .map_err(|error| error.to_string())?;
+    ops.write_f32(layout.kv_k, &key)
+        .map_err(|error| error.to_string())?;
+
+    let commands = TokenCommands::begin(context).map_err(|error| error.to_string())?;
+    ops.record_attention_scores_rows(
+        &commands,
+        layout.q,
+        layout.kv_k,
+        layout.scores,
+        0,
+        1,
+        0,
+        1,
+        1,
+        1,
+        HEAD_DIM,
+        1,
+        AttentionMode::F32Kv,
+    )
+    .map_err(|error| error.to_string())?;
+    commands
+        .submit_and_wait()
+        .map_err(|error| error.to_string())?;
+
+    let actual = ops
+        .read_f32(layout.scores, 1)
+        .map_err(|error| error.to_string())?[0];
+    let scale = 1.0 / (HEAD_DIM as f32).sqrt();
+    let expected = crate::ops::dot_f32(&query, &key, HEAD_DIM) * scale;
+    check_close_to(
+        report,
+        "attention_score_reduction_f32",
+        &[actual],
+        &[expected],
+        1e-5,
+        1e-4,
+    )
+}
+
+/// The F32 attention value reduction against the CPU's sequential F32 sum.
+///
+/// The device accumulates the products with a compensated pair and the CPU
+/// adds them in order, so the last bits differ for the same reason the score
+/// reduction does.
+fn check_attention_values_f32_match_the_cpu(
+    context: &VulkanContext,
+    report: &mut dyn std::io::Write,
+) -> Result<(), String> {
+    // A long sequence, so the accumulation has as many terms as a real
+    // decode sees, and values that are not binary fractions.
+    const SEQUENCE: usize = 128;
+    const HEAD_DIM: usize = 128;
+    let layout = ArenaLayout::build(HEAD_DIM, HEAD_DIM, 1, 1, HEAD_DIM, 1, 1, SEQUENCE)
+        .map_err(|error| error.to_string())?;
+    let ops = Qwen3Ops::new(context, layout, 1).map_err(|error| error.to_string())?;
+    let mut scores = vec![0.0f32; SEQUENCE];
+    let mut values = vec![0.0f32; SEQUENCE * HEAD_DIM];
+    for index in 0..SEQUENCE {
+        scores[index] = ((index * 17 + 5) % 23) as f32 * 0.0174533 - 0.21;
+    }
+    for index in 0..values.len() {
+        values[index] = ((index * 29 + 3) % 19) as f32 * 0.0316228 + 0.17;
+    }
+    ops.write_f32(layout.scores, &scores)
+        .map_err(|error| error.to_string())?;
+    ops.write_f32(layout.kv_v, &values)
+        .map_err(|error| error.to_string())?;
+
+    let commands = TokenCommands::begin(context).map_err(|error| error.to_string())?;
+    // The last position of a sequence sees every token, which is the decode
+    // case the F32 path exists for.
+    ops.record_attention_values_rows(
+        &commands,
+        layout.scores,
+        layout.kv_v,
+        layout.attn,
+        0,
+        1,
+        SEQUENCE - 1,
+        SEQUENCE,
+        1,
+        1,
+        HEAD_DIM,
+        1,
+        AttentionMode::F32Kv,
+        false,
+    )
+    .map_err(|error| error.to_string())?;
+    commands
+        .submit_and_wait()
+        .map_err(|error| error.to_string())?;
+
+    let actual = ops
+        .read_f32(layout.attn, HEAD_DIM)
+        .map_err(|error| error.to_string())?;
+    // The CPU's F32 path multiplies and accumulates in order.
+    let mut expected = vec![0.0f32; HEAD_DIM];
+    for dimension in 0..HEAD_DIM {
+        let mut sum = 0.0f32;
+        for token in 0..SEQUENCE {
+            sum += scores[token] * values[token * HEAD_DIM + dimension];
+        }
+        expected[dimension] = sum;
+    }
+    check_close_to(
+        report,
+        "attention_value_reduction_f32",
+        &actual,
+        &expected,
+        1e-5,
+        1e-4,
+    )
+}
+
+/// The F32 softmax against the CPU's `softmax_inplace`.
+///
+/// The F32 softmax has one shader per tier -- `softmax_f32.comp` for the
+/// fast tier and `softmax_f32_exact.comp` for the aligned one -- so both are
+/// checked: a session runs the aligned tier wherever the device has
+/// `shaderFloat64`.
+fn check_softmax_f32_matches_the_cpu(
+    context: &VulkanContext,
+    report: &mut dyn std::io::Write,
+) -> Result<(), String> {
+    const SEQUENCE: usize = 128;
+    for precision in [GpuPrecision::Fast, GpuPrecision::Exact] {
+        if precision.needs_float64() && !context.shader_float64 {
+            continue;
+        }
+        let layout = ArenaLayout::build(32, 32, 1, 1, 1, 1, 1, SEQUENCE)
+            .map_err(|error| error.to_string())?;
+        let ops = Qwen3Ops::new_with_precision(context, layout, 1, precision)
+            .map_err(|error| error.to_string())?;
+        let scores = (0..SEQUENCE)
+            .map(|index| ((index * 13 + 7) % 37) as f32 * 0.0913 - 1.1)
+            .collect::<Vec<f32>>();
+        ops.write_f32(layout.scores, &scores)
+            .map_err(|error| error.to_string())?;
+
+        let commands = TokenCommands::begin(context).map_err(|error| error.to_string())?;
+        ops.record_softmax_f32_rows(&commands, layout.scores, 1, SEQUENCE - 1, 1, false)
+            .map_err(|error| error.to_string())?;
+        commands
+            .submit_and_wait()
+            .map_err(|error| error.to_string())?;
+
+        let actual = ops
+            .read_f32(layout.scores, SEQUENCE)
+            .map_err(|error| error.to_string())?;
+        let mut expected = scores;
+        crate::ops::softmax_inplace(&mut expected);
+        let name = match precision {
+            GpuPrecision::Exact => "softmax_f32_exact",
+            GpuPrecision::Fast => "softmax_f32",
+        };
+        check_close_to(report, name, &actual, &expected, 1e-5, 1e-4)?;
+    }
+    Ok(())
+}
+
 fn synthetic_q8_weight(n_in: usize, n_out: usize, salt: usize) -> Vec<u8> {
     let blocks_per_row = n_in / 32;
     let mut bytes = vec![0u8; n_out * blocks_per_row * 34];
@@ -14423,6 +14728,23 @@ mod tests {
             assert_eq!(actual.to_bits(), expected.to_bits());
         }
         unsafe { context.destroy_completed_buffers(&[buffer]) }.unwrap();
+    }
+
+    /// The F32 KV device contract, as a standalone check.
+    ///
+    /// The contract runs when a Qwen3 Vulkan session is created, so a broken
+    /// operator fails that session. This test runs the F32 half on its own,
+    /// which is what CI needs: it has no Qwen3 weights, but it does have a
+    /// device (lavapipe), and the F32 probes compare against the CPU with a
+    /// tolerance rather than demanding the same bits.
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn qwen3_f32_kv_contract_probes_pass_on_this_device() {
+        use super::*;
+        let context = VulkanContext::new().unwrap();
+        let mut report = Vec::new();
+        check_qwen3_f32_kv_contract(&context, &mut report).unwrap();
+        eprint!("{}", String::from_utf8_lossy(&report));
     }
 
     #[test]
