@@ -65,30 +65,26 @@ impl<'a> Kernel for Q6_KKernel<'a> {
         ith: usize,
         nth: usize,
     ) {
-        let per_thread = n_out.div_ceil(nth);
-        let start = ith * per_thread;
-        let end = (start + per_thread).min(n_out);
-        if start >= end {
-            return;
-        }
+        self.prepared::<false>(input_f32, q8_k, output, n_in, n_out, ith, nth);
+    }
 
-        let owned_q8k;
-        let input_q8_k: &[crate::ops::quant::BlockQ8K] = match q8_k {
-            Some(buf) => buf,
-            None => {
-                owned_q8k = crate::ops::quant::quantize_row_q8_k(&input_f32[..n_in]);
-                &owned_q8k
-            }
-        };
-        let row_bytes = n_in / crate::ops::quant::QK_K * crate::ops::quant::BLOCK_Q6K_SIZE;
-        for out_idx in start..end {
-            let offset = out_idx * row_bytes;
-            let dot = if self.scalar_reference {
-                crate::ops::quant::vec_dot_q6k_q8k_scalar
-            } else {
-                crate::ops::quant::vec_dot_q6k_q8k
-            };
-            output[out_idx] = dot(&self.weight[offset..offset + row_bytes], input_q8_k);
+    fn forward_prepared_ggml(
+        &self,
+        input_f32: &[f32],
+        _input_q8: &[u8],
+        _input_scales: &[f32],
+        q8_k: Option<&[crate::ops::quant::BlockQ8K]>,
+        output: &mut [f32],
+        n_in: usize,
+        n_out: usize,
+        ith: usize,
+        nth: usize,
+    ) {
+        // Legacy callers prepare only Q8_0 and rely on the ordinary K dot.
+        if q8_k.is_some() {
+            self.prepared::<true>(input_f32, q8_k, output, n_in, n_out, ith, nth);
+        } else {
+            self.prepared::<false>(input_f32, q8_k, output, n_in, n_out, ith, nth);
         }
     }
 
@@ -134,7 +130,43 @@ pub fn matmul_q6_k_scalar_range(
     }
 }
 
-// Phase 2.7-final cleanup: Q6_KWeight was removed in favor of inlining
-// the (data: &[u8], n_in, n_out) triple directly into the kernel constructor.
-// This `pub use` is kept as a no-op for downstream callers that previously
-// imported it; it will be deleted in the next cleanup pass.
+impl Q6_KKernel<'_> {
+    fn prepared<const GGML: bool>(
+        &self,
+        input_f32: &[f32],
+        q8_k: Option<&[crate::ops::quant::BlockQ8K]>,
+        output: &mut [f32],
+        n_in: usize,
+        n_out: usize,
+        ith: usize,
+        nth: usize,
+    ) {
+        let per_thread = n_out.div_ceil(nth);
+        let start = ith * per_thread;
+        let end = (start + per_thread).min(n_out);
+        if start >= end {
+            return;
+        }
+
+        let owned_q8k;
+        let input_q8_k: &[crate::ops::quant::BlockQ8K] = match q8_k {
+            Some(buf) => buf,
+            None => {
+                owned_q8k = crate::ops::quant::quantize_row_q8_k(&input_f32[..n_in]);
+                &owned_q8k
+            }
+        };
+        let row_bytes = n_in / crate::ops::quant::QK_K * crate::ops::quant::BLOCK_Q6K_SIZE;
+        for out_idx in start..end {
+            let offset = out_idx * row_bytes;
+            let dot = if self.scalar_reference {
+                crate::ops::quant::vec_dot_q6k_q8k_scalar
+            } else if GGML {
+                crate::ops::quant::vec_dot_q6k_q8k_ggml
+            } else {
+                crate::ops::quant::vec_dot_q6k_q8k
+            };
+            output[out_idx] = dot(&self.weight[offset..offset + row_bytes], input_q8_k);
+        }
+    }
+}

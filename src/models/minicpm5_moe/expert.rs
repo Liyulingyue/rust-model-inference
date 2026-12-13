@@ -244,6 +244,8 @@ pub(super) struct ExpertExecutor {
     _weights: Arc<ExpertDeviceWeights>,
     layout: Layout,
     layers: Vec<Option<ExpertLayerBindings>>,
+    compact_ids: Vec<f32>,
+    cold: bool,
     rows: usize,
     hidden: usize,
     selected: usize,
@@ -359,6 +361,8 @@ impl ExpertExecutor {
             rows,
             hidden: cfg.hidden,
             selected: cfg.selected,
+            compact_ids: vec![0.0; rows * cfg.selected],
+            cold: true,
         })
     }
 
@@ -369,11 +373,13 @@ impl ExpertExecutor {
         rows: usize,
         cfg: &Config,
         ids: &[usize],
-    ) -> Result<Vec<f32>, VulkanError> {
+        output: &mut [f32],
+    ) -> Result<(), VulkanError> {
         if rows == 0
             || rows > self.rows
             || input.len() != rows * self.hidden
             || ids.len() != rows * cfg.experts
+            || output.len() != rows * self.selected * self.hidden
         {
             return Err(VulkanError::UnsupportedShape(
                 "MiniCPM5 expert input or routing shape mismatch".into(),
@@ -388,7 +394,7 @@ impl ExpertExecutor {
                     "MiniCPM5 layer {layer} has no routed expert bindings"
                 ))
             })?;
-        let mut compact_ids = vec![f32::NAN; rows * self.selected];
+        let compact_ids = &mut self.compact_ids[..rows * self.selected];
         for row in 0..rows {
             for slot in 0..self.selected {
                 compact_ids[row * self.selected + slot] =
@@ -396,21 +402,28 @@ impl ExpertExecutor {
             }
         }
         self.ops.write_f32(self.layout.input, input)?;
-        self.ops.write_f32(self.layout.ids, &compact_ids)?;
+        self.ops.write_f32(self.layout.ids, compact_ids)?;
 
         let mut commands = TokenCommands::begin(self.ops.context())?;
-        self.layout
-            .record(&self.ops, &mut commands, layer_bindings, cfg, rows)?;
+        self.layout.record(
+            &self.ops,
+            &mut commands,
+            layer_bindings,
+            cfg,
+            rows,
+            self.cold,
+        )?;
         commands.submit_and_wait()?;
-        let output = self
-            .ops
-            .read_f32(self.layout.routed, rows * self.selected * self.hidden)?;
+        if layer + 1 == self.layers.len() {
+            self.cold = false;
+        }
+        self.ops.read_f32_into(self.layout.routed, output)?;
         if output.iter().any(|value| !value.is_finite()) {
             return Err(VulkanError::InitFailed(
                 "MiniCPM5 expert executor produced non-finite output".into(),
             ));
         }
-        Ok(output.to_vec())
+        Ok(())
     }
 }
 
@@ -450,6 +463,7 @@ impl Layout {
         layer_bindings: &ExpertLayerBindings,
         cfg: &Config,
         rows: usize,
+        split_cold_projections: bool,
     ) -> Result<(), VulkanError> {
         let activation = layer_bindings.activation;
         if matches!(activation, Activation::Q8K) {
@@ -535,6 +549,11 @@ impl Layout {
                 project(g, &mut [gate], layer_bindings.gate_all_slots)?;
                 project(u, &mut [up], layer_bindings.up_all_slots)?;
             }
+        }
+        // Cold prefill can fault in every selected expert page. Give down a
+        // separate fence on the first pass, then batch the warm projections.
+        if split_cold_projections && layer_bindings.down_all_slots {
+            commands.submit_and_reopen()?;
         }
         ops.record_silu_mul_rows(
             commands,

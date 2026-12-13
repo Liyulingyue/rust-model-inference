@@ -1024,6 +1024,14 @@ pub(crate) unsafe fn vec_dot_iq4_nl_q8k_neon(iq4nl_data: &[u8], q8k: &[BlockQ8K]
 /// apply to 8 groups of 32 values each.
 #[target_feature(enable = "neon,dotprod")]
 pub(crate) unsafe fn vec_dot_q4k_q8k_neon(q4k_data: &[u8], q8k: &[BlockQ8K]) -> f32 {
+    vec_dot_q4k_q8k_neon_ordered::<false>(q4k_data, q8k)
+}
+
+#[target_feature(enable = "neon,dotprod")]
+pub(super) unsafe fn vec_dot_q4k_q8k_neon_ordered<const GGML: bool>(
+    q4k_data: &[u8],
+    q8k: &[BlockQ8K],
+) -> f32 {
     use std::arch::aarch64::*;
 
     let kmask1: u32 = 0x3f3f3f3f;
@@ -1101,7 +1109,11 @@ pub(crate) unsafe fn vec_dot_q4k_q8k_neon(q4k_data: &[u8], q8k: &[BlockQ8K]) -> 
         // the same but rounds differently, and a one-ULP difference in
         // the SSM branch's out projection is enough to change the
         // quantized output.
-        total -= dmin * min_sum as f32;
+        total = if GGML {
+            (-dmin).mul_add(min_sum as f32, total)
+        } else {
+            total - dmin * min_sum as f32
+        };
 
         // --- Main dot product: 8 groups of 32 values ---
         let q4_ptr = q4k_data.as_ptr().add(boff + 16);
@@ -1151,7 +1163,11 @@ pub(crate) unsafe fn vec_dot_q4k_q8k_neon(q4k_data: &[u8], q8k: &[BlockQ8K]) -> 
         let prod_lo = vmulq_s32(scales_i32_lo, group_lo);
         let prod_hi = vmulq_s32(scales_i32_hi, group_hi);
         let main_sum = vaddvq_s32(prod_lo) + vaddvq_s32(prod_hi);
-        total += d * main_sum as f32;
+        total = if GGML {
+            d.mul_add(main_sum as f32, total)
+        } else {
+            total + d * main_sum as f32
+        };
     }
 
     total
@@ -1483,6 +1499,14 @@ pub(crate) unsafe fn vec_dot_q6k_q8k_neon_bits(q6k_data: &[u8], q8k: &[BlockQ8K]
 /// GPU agrees with this kernel bit for bit.
 #[target_feature(enable = "neon,dotprod")]
 pub(crate) unsafe fn vec_dot_q6k_q8k_neon(q6k_data: &[u8], q8k: &[BlockQ8K]) -> f32 {
+    vec_dot_q6k_q8k_neon_ordered::<false>(q6k_data, q8k)
+}
+
+#[target_feature(enable = "neon,dotprod")]
+pub(super) unsafe fn vec_dot_q6k_q8k_neon_ordered<const GGML: bool>(
+    q6k_data: &[u8],
+    q8k: &[BlockQ8K],
+) -> f32 {
     use std::arch::aarch64::*;
 
     let nibble_mask = vdupq_n_u8(0x0F);
@@ -1490,6 +1514,7 @@ pub(crate) unsafe fn vec_dot_q6k_q8k_neon(q6k_data: &[u8], q8k: &[BlockQ8K]) -> 
     let zero32 = vdupq_n_s32(0);
 
     let mut sums = vdupq_n_f32(0.0);
+    let mut block_sum = 0.0f32;
 
     for (i, q8_block) in q8k.iter().enumerate() {
         let boff = i * BLOCK_Q6K_SIZE;
@@ -1559,10 +1584,20 @@ pub(crate) unsafe fn vec_dot_q6k_q8k_neon(q6k_data: &[u8], q8k: &[BlockQ8K]) -> 
             group!(2, 4);
             group!(3, 6);
         }
-        sums = vfmaq_n_f32(sums, vcvtq_f32_s32(vaddq_s32(acc_even, acc_odd)), d);
+        let lanes = vaddq_s32(acc_even, acc_odd);
+        if GGML {
+            // The ARM ggml kernel rounds once per super-block.
+            block_sum = d.mul_add(vaddvq_s32(lanes) as f32, block_sum);
+        } else {
+            sums = vfmaq_n_f32(sums, vcvtq_f32_s32(lanes), d);
+        }
     }
 
-    vaddvq_f32(sums)
+    if GGML {
+        block_sum
+    } else {
+        vaddvq_f32(sums)
+    }
 }
 
 #[cfg(test)]
@@ -1616,6 +1651,8 @@ mod tests {
                     "blocks={blocks}: {neon} != {expected}"
                 );
                 assert!((dispatched - expected).abs() <= tolerance);
+                let ordered = unsafe { vec_dot_q6k_q8k_neon_ordered::<true>(weights, input) };
+                assert!((ordered - expected).abs() <= tolerance);
             }
         }
         let weights = &bytes[..bytes.len() - 1];
@@ -1706,6 +1743,8 @@ mod tests {
         }
         let neon = unsafe { vec_dot_q4k_q8k_neon(&block, &q8k) };
         let scalar = vec_dot_q4k_q8k_scalar(&block, &q8k);
+        let ordered = unsafe { vec_dot_q4k_q8k_neon_ordered::<true>(&block, &q8k) };
+        assert!((ordered - scalar).abs() <= 1e-3 * scalar.abs().max(1.0));
         let diff = (neon - scalar).abs();
         let rel = if scalar.abs() > 1e-3 {
             diff / scalar.abs()

@@ -57,13 +57,13 @@ The host scheduler can offload regular projections and routed-expert gate, up an
 
 The focused selected-expert Vulkan suite covers 19 packed formats on MoltenVK. Q8_K activation quantization is shared across a heterogeneous gate/up group. Q4_K, Q5_K and Q6_K execute all selected slots in one dispatch, with Q4_K/Q5_K using cooperative kernels. Q8_0 and the other block formats use their projection-specific activation contract. Auto falls back to CPU experts when the selected device path is unavailable, while strict Vulkan reports the error. The focused suite exercises changing selected-expert IDs, multiple row groups, shared and per-slot activation layouts, mixed-format fallback, descriptor capacity and arena bounds.
 
-The Q4_K_M benchmark at `0ce4d93` uses `target/minicpm5-oracle/perf-final-audit/run_benchmark.py` and stores receipts under `target/minicpm5-oracle/perf-final-audit/`. It runs that server with four threads, F16 KV, prefill batch 8, temperature zero and three measured 64-token requests per policy. The server receives the highest throughput and latency tiers with `taskpolicy`, and `ToDesk_Session` is temporarily moved to background QoS and restored after the run. Other system activity is not controlled, so the measurements are not claimed to be absolutely noise-free. CPU/Auto/Vulkan medians are `4.007015 s`, `10.590031 s` and `11.529232 s`, or `15.971988`, `6.043419` and `5.551107` completion tokens per second. CPU remains `2.643x` faster than Auto and `2.877x` faster than strict Vulkan in this run. The receipt records the benchmark binary SHA-256 and a deterministic hash of the source tree used to build it. See [Host Vulkan performance](validation.md#host-vulkan-performance) for the samples, cold upload timings and trace counters.
+The Q4_K_M benchmark at `0ce4d93` uses `target/minicpm5-oracle/perf-final-audit/run_benchmark.py` and stores receipts under `target/minicpm5-oracle/perf-final-audit/`. It runs that server with four threads, F16 KV, prefill batch 8, temperature zero and three measured 64-token requests per policy. The server receives the highest throughput and latency tiers with `taskpolicy`, and `ToDesk_Session` is temporarily moved to background QoS and restored after the run. Other system activity is not controlled, so the measurements are not claimed to be absolutely noise-free. CPU/Auto/Vulkan medians are `4.007015 s`, `10.590031 s` and `11.529232 s`, or `15.971988`, `6.043419` and `5.551107` completion tokens per second. CPU remains `2.643x` faster than Auto and `2.877x` faster than strict Vulkan in this run. The receipt records the benchmark binary SHA-256 and a deterministic hash of the source tree used to build it. See [Host Vulkan performance](validation.md#historical-host-vulkan-performance) for the samples, cold upload timings and trace counters.
 
 Set `RMI_MINICPM5_DEVICE_GRAPH=1` and use `--expect-graph resident --expect-backend Vulkan` to check the experimental resident path. It uploads and reuses weights across server requests, keeps attention/KV and routed experts on the device, and reads back final-row logits for sampling. It requires device memory for the packed weights and session KV. Q4_K_M completed CLI, JSON and SSE with the expected four IDs. IQ2_XXS still differs on the second token. Both exceed the logit tolerances. The focused tests exercise the stages and reuse on synthetic weights. [Device results](validation.md#resident-vulkan)
 
 Use `--oracle-only` to capture llama.cpp before the Rust binaries are ready. Pass its output as `--reference-dir` to a later run with the same model and settings. A request with `steps: 0` and `manifest: true` sent directly to the probe reports all GGUF tensor names, shapes and types without reading the weight payload.
 
-`--dump-hidden` records relative L2 and maximum absolute error at block outputs and at attention and FFN checkpoints in the first three layers. It also records selected expert IDs and the reference score gap at the top-k cutoff. `--stable-router-ties` is an optional diagnostic for raw CLI runs. The probe orders exact score ties by ascending expert ID, matching the Rust tie rule. The receipt labels the diagnostic with `router_tie_break: expert_id`. The default probe uses llama.cpp's native order.
+`--dump-hidden` records relative L2 and maximum absolute error at block outputs and at attention and FFN checkpoints in the first three layers. It also records selected expert IDs and the reference score gap at the top-k cutoff. `--stable-router-ties` is an optional diagnostic for CLI runs including chat and raw prompts. The probe orders exact score ties by ascending expert ID, matching the Rust tie rule. The receipt labels the diagnostic with `router_tie_break: expert_id`. The default probe uses llama.cpp's native order.
 
 ```sh
 python3 tools/oracle/minicpm5_moe/verify.py \
@@ -76,6 +76,20 @@ for format in F32 F16; do
         --compute cpu --kv f32 --case raw --cli-only --steps 2 --dump-hidden --stable-router-ties
 done
 ```
+
+On ARM with NEON dotprod, `RMI_MINICPM5_GGML_ORDER=1` selects the CPU reference arithmetic for F32 KV and packed activations. It changes F32 router batching, Q4_K and Q6_K reductions, attention value accumulation, K-quant SwiGLU and expert reduction. It incurs extra work, especially for long histories. The environment switch and the probe's tie policy are independent. The summary records both. Run each with a fresh output directory.
+
+```sh
+model="$assets/MiniCPM5-15B-A2.5B-Q4_K_M.gguf"
+RMI_MINICPM5_GGML_ORDER=1 python3 tools/oracle/minicpm5_moe/verify.py \
+    "$model" "$oracle" "$work/q4-ordered-id-ties" --compute cpu --kv f32 \
+    --case raw --case chat --cli-only --dump-hidden --stable-router-ties
+RMI_MINICPM5_GGML_ORDER=1 python3 tools/oracle/minicpm5_moe/verify.py \
+    "$model" "$oracle" "$work/q4-ordered-stock" --compute cpu --kv f32 \
+    --case raw --case chat --cli-only --dump-hidden
+```
+
+The stock run exits 1 on the recorded M4. See [Q4_K_M diagnostics](validation.md#q4_k_m-reference-arithmetic) and [server timings](validation.md#current-server-performance).
 
 Use `--case long --context 2048 --batch-size 64 --steps 2 --cli-only` to compare multi-chunk raw prefill and a decode step over a longer history.
 

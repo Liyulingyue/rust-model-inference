@@ -231,9 +231,8 @@ impl Kernel for F32Kernel<'_> {
     }
 
     /// ggml-parity path: same input as `forward_prepared`, but the F32 dot
-    /// uses `ggml_vec_dot_f32`'s four-accumulator NEON reduction. Only the
-    /// Nemotron trunk opts in; every other caller keeps the default F32
-    /// contract (single scalar accumulator, left-to-right).
+    /// uses `ggml_vec_dot_f32`'s four-accumulator NEON reduction. The Nemotron
+    /// trunk and MiniCPM5 reference mode opt in explicitly.
     fn forward_prepared_ggml(
         &self,
         input_f32: &[f32],

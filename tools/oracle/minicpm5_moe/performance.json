@@ -7,6 +7,190 @@
   "llama_commit": "e18d1b21505423004e48b85403e3c699407e97c1",
   "scope": "The warm HTTP comparisons include the opt-in resident graph. System load varied between policies and runs.",
   "benchmark_suites": {
+    "q4_k_m_m4_server_verified": {
+      "kind": "server_warm_http",
+      "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+      "server_sha256": "d130d61866ac042be7f13e29bf418c5f49119c8186102e442e1ba3c2c94cb735",
+      "entrypoint": "/v1/chat/completions",
+      "prompt": "Explain photosynthesis in one short paragraph.",
+      "device": "Apple M4 via MoltenVK 1.4.2",
+      "kv": "f16",
+      "prefill_batch_size": 8,
+      "max_context": 512,
+      "prompt_tokens": 20,
+      "completion_tokens": 64,
+      "temperature": 0,
+      "seed": 42,
+      "enable_thinking": false,
+      "receipt": "target/minicpm5-oracle/resident-perf/verified-all.json",
+      "warmup": "One cold 1-token and one discarded 64-token request per process. Three alternating 1/64 pairs, median per length. External workload uncontrolled.",
+      "policies": {
+        "cpu": {
+          "warmup_one_seconds_including_upload": 13.493261208001059,
+          "one_seconds": 1.091801000002306,
+          "full_seconds": 4.631512374966405,
+          "completion_tps": 13.818380437872461,
+          "decode_tps": 17.798061289852754,
+          "one_seconds_samples": [
+            1.091801000002306,
+            1.216873332974501,
+            0.9418827500194311
+          ],
+          "full_seconds_samples": [
+            4.47397049999563,
+            4.631512374966405,
+            4.8130571670481
+          ],
+          "first_difference_from_cpu": null
+        },
+        "resident": {
+          "warmup_one_seconds_including_upload": 33.25550770800328,
+          "one_seconds": 4.302826125000138,
+          "full_seconds": 14.389111750002485,
+          "completion_tps": 4.447807558377532,
+          "decode_tps": 6.246105091832093,
+          "one_seconds_samples": [
+            4.209813540976029,
+            4.302826125000138,
+            4.344181541004218
+          ],
+          "full_seconds_samples": [
+            15.295978749985807,
+            14.389111750002485,
+            13.624205750005785
+          ],
+          "first_difference_from_cpu": 185
+        },
+        "vulkan": {
+          "warmup_one_seconds_including_upload": 31.106388250016607,
+          "one_seconds": 6.679199250007514,
+          "full_seconds": 19.847887166019063,
+          "completion_tps": 3.22452457859456,
+          "decode_tps": 4.78407571064081,
+          "one_seconds_samples": [
+            6.679199250007514,
+            6.813491541019175,
+            6.29359158402076
+          ],
+          "full_seconds_samples": [
+            21.063265207980294,
+            19.847887166019063,
+            19.774967207980808
+          ],
+          "first_difference_from_cpu": 185
+        },
+        "auto": {
+          "warmup_one_seconds_including_upload": 33.379133792012,
+          "one_seconds": 4.469855917035602,
+          "full_seconds": 13.582180957950186,
+          "completion_tps": 4.712056200557266,
+          "decode_tps": 6.913712989509078,
+          "one_seconds_samples": [
+            4.196849084051792,
+            4.469855917035602,
+            4.541599957970902
+          ],
+          "full_seconds_samples": [
+            15.99045208300231,
+            12.185751665965654,
+            13.582180957950186
+          ],
+          "first_difference_from_cpu": null
+        }
+      }
+    },
+    "q4_k_m_m4_server_cold_split": {
+      "kind": "server_warm_http",
+      "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+      "server_sha256": "ab3ad8d16de6fee28438b2e3c57ba65b8a5482c84166091436a4a2126f922427",
+      "entrypoint": "/v1/chat/completions",
+      "prompt": "Explain photosynthesis in one short paragraph.",
+      "device": "Apple M4 via MoltenVK 1.4.2",
+      "kv": "f16",
+      "prefill_batch_size": 8,
+      "max_context": 512,
+      "prompt_tokens": 20,
+      "completion_tokens": 64,
+      "temperature": 0,
+      "seed": 42,
+      "enable_thinking": false,
+      "receipt": "target/minicpm5-oracle/resident-perf/aligned-all.json",
+      "warmup": "One cold 1-token and one discarded 64-token request per process. Three alternating 1/64 pairs, median per length. External workload uncontrolled.",
+      "policies": {
+        "cpu": {
+          "warmup_one_seconds_including_upload": 14.944240166980308,
+          "one_seconds": 9.298268167010974,
+          "full_seconds": 26.229789417004213,
+          "completion_tps": 2.4399738397636606,
+          "decode_tps": 3.720870621712456,
+          "one_seconds_samples": [
+            9.234805957996286,
+            9.298268167010974,
+            12.53766483295476
+          ],
+          "full_seconds_samples": [
+            26.229789417004213,
+            27.731858999992255,
+            22.55723204201786
+          ],
+          "first_difference_from_cpu": null
+        },
+        "resident": {
+          "warmup_one_seconds_including_upload": 35.70470770797692,
+          "one_seconds": 3.8171772090136074,
+          "full_seconds": 14.059410499990918,
+          "completion_tps": 4.552111199828851,
+          "decode_tps": 6.151002248259526,
+          "one_seconds_samples": [
+            4.160595541005023,
+            3.8171772090136074,
+            3.6442097080289386
+          ],
+          "full_seconds_samples": [
+            15.068292249983642,
+            13.682162875018548,
+            14.059410499990918
+          ],
+          "first_difference_from_cpu": 185
+        },
+        "vulkan": {
+          "warmup_one_seconds_including_upload": 32.686924708017614,
+          "one_seconds": 6.920280750025995,
+          "full_seconds": 20.414446707989555,
+          "completion_tps": 3.1350347582505123,
+          "decode_tps": 4.668684244454593,
+          "one_seconds_samples": [
+            6.9670038340264,
+            6.591053124982864,
+            6.920280750025995
+          ],
+          "full_seconds_samples": [
+            20.925552875036374,
+            20.414446707989555,
+            20.360148249950726
+          ],
+          "first_difference_from_cpu": 185
+        },
+        "auto": {
+          "warmup_one_seconds_including_upload": 29.482241499994416,
+          "one_seconds": 4.4430719160009176,
+          "full_seconds": 13.523677499964833,
+          "completion_tps": 4.7324405658273365,
+          "decode_tps": 6.937863275468781,
+          "one_seconds_samples": [
+            4.4430719160009176,
+            5.204478624975309,
+            4.43153787497431
+          ],
+          "full_seconds_samples": [
+            13.131827958044596,
+            13.626435541023966,
+            13.523677499964833
+          ],
+          "first_difference_from_cpu": null
+        }
+      }
+    },
     "q4_k_m_m4_server_adaptive": {
       "kind": "server_warm_http",
       "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",

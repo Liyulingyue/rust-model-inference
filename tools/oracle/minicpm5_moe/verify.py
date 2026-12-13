@@ -628,7 +628,9 @@ def verify(opts):
     weights = weight_receipt(opts.model)
     summary = {"llama_commit": LLAMA_COMMIT, "weights": weights, "system": platform.platform(),
                "settings": {**params, "compute": opts.compute, "expected_linear_backend": opts.expect_backend,
-                            "expected_graph": opts.expect_graph},
+                            "expected_graph": opts.expect_graph,
+                            "native_ggml_order": os.getenv("RMI_MINICPM5_GGML_ORDER") == "1",
+                            "reference_stable_router_ties": opts.stable_router_ties},
                "cases": {}}
     if opts.cpu_dir:
         cpu_summary = json.loads((opts.cpu_dir / "summary.json").read_text(encoding="utf-8"))
@@ -762,8 +764,8 @@ def main():
         parser.error("--jev requires a chat run with both native entry points")
     if opts.cpu_dir and (opts.oracle_only or opts.compute == "cpu"):
         parser.error("--cpu-dir requires a native Auto or Vulkan run")
-    if opts.stable_router_ties and (not opts.dump_hidden or not opts.cli_only or opts.case != ["raw"]):
-        parser.error("--stable-router-ties requires --dump-hidden --cli-only --case raw")
+    if opts.stable_router_ties and (not opts.dump_hidden or not opts.cli_only):
+        parser.error("--stable-router-ties requires --dump-hidden --cli-only")
     opts.model = opts.model.resolve(strict=True)
     opts.oracle = opts.oracle.resolve(strict=True)
     opts.output = opts.output.resolve()

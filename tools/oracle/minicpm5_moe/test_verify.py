@@ -10,7 +10,7 @@ import unittest
 from tools.converter.minicpm5_moe.convert import probe
 from tools.oracle.minicpm5_moe.hf_reference import cpu_reference
 from tools.oracle.minicpm5_moe.verify import (
-    LLAMA_COMMIT, OFFICIAL, compare_checkpoints, compare_experts, compare_native, compare_jev_groups,
+    LLAMA_COMMIT, OFFICIAL, check_reference_ties, compare_checkpoints, compare_experts, compare_native, compare_jev_groups,
     metrics, read_sse, receipt, save, uses_lossy_gate,
 )
 
@@ -135,6 +135,15 @@ class MetricsTests(unittest.TestCase):
 
 
 class ProbeTests(unittest.TestCase):
+    def test_chat_tie_diagnostic_cannot_be_reused_as_stock(self):
+        chat = {"messages": [{"role": "user", "content": "hi"}]}
+        diagnostic = {"router_tie_break": "expert_id"}
+        check_reference_ties(dict(chat, stable_router_ties=True), diagnostic, "chat")
+        with self.assertRaises(ValueError):
+            check_reference_ties(chat, diagnostic, "chat")
+        with self.assertRaises(ValueError):
+            check_reference_ties(dict(chat, stable_router_ties=True), {}, "chat")
+
     @unittest.skipUnless(os.environ.get("MINICPM5_ORACLE_TEST_Q8"), "set the official Q8_0 GGUF path")
     def test_vocab_only_probe_retains_the_gguf_file_type(self):
         work = Path(os.environ.get("MINICPM5_ORACLE_WORK", "target/minicpm5-oracle"))

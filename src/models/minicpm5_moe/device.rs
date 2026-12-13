@@ -648,7 +648,14 @@ impl DeviceSession {
                         scales: layout.scales,
                         sums: layout.sums,
                     }
-                    .record(&self.ops, &mut commands, &routed, cfg, rows)?;
+                    .record(
+                        &self.ops,
+                        &mut commands,
+                        &routed,
+                        cfg,
+                        rows,
+                        base == 0,
+                    )?;
                     if let Some(shared) = shared {
                         self.mlp(&commands, shared, layout.shared, cfg.shared_width, h, rows)?;
                     }
@@ -670,7 +677,8 @@ impl DeviceSession {
             if crate::parity_trace::enabled("minicpm5_moe.hidden") {
                 commands.submit_and_reopen()?;
                 let mut values = vec![0.0; rows * h];
-                self.ops.read_f32_into(layout.hidden, &mut values)?;
+                // Staged copies must reuse the submission guard held here.
+                commands.read_f32_region(&self.ops, layout.hidden, &mut values)?;
                 super::session::trace(
                     "minicpm5_moe.hidden",
                     Some(index),

@@ -281,6 +281,25 @@ unsafe fn quantize_row_q8_k_avx2_into(x: &[f32], buf: &mut [BlockQ8K]) {
     }
 }
 
+pub(crate) fn has_ggml_k_dot() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        crate::ops::has_neon() && std::arch::is_aarch64_feature_detected!("dotprod")
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        false
+    }
+}
+
+pub(crate) fn vec_dot_q4k_q8k_ggml(data: &[u8], q8k: &[BlockQ8K]) -> f32 {
+    #[cfg(target_arch = "aarch64")]
+    if has_ggml_k_dot() {
+        return unsafe { neon_k::vec_dot_q4k_q8k_neon_ordered::<true>(data, q8k) };
+    }
+    vec_dot_q4k_q8k(data, q8k)
+}
+
 pub fn vec_dot_q4k_q8k(q4k_data: &[u8], q8k: &[BlockQ8K]) -> f32 {
     #[cfg(target_arch = "x86_64")]
     if crate::ops::has_avx2_fma() {
@@ -2657,6 +2676,14 @@ unsafe fn vec_dot_q5k_q8k_avx2(q5k_data: &[u8], q8k: &[BlockQ8K]) -> f32 {
 
     // The pairwise tree `vaddvq_f32` performs over the four classes.
     correction + ((sums[0] + sums[1]) + (sums[2] + sums[3]))
+}
+
+pub(crate) fn vec_dot_q6k_q8k_ggml(data: &[u8], q8k: &[BlockQ8K]) -> f32 {
+    #[cfg(target_arch = "aarch64")]
+    if has_ggml_k_dot() {
+        return unsafe { neon_k::vec_dot_q6k_q8k_neon_ordered::<true>(data, q8k) };
+    }
+    vec_dot_q6k_q8k(data, q8k)
 }
 
 pub fn vec_dot_q6k_q8k(q6k_data: &[u8], q8k: &[BlockQ8K]) -> f32 {

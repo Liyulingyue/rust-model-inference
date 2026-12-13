@@ -92,6 +92,14 @@ The parser and prompt regressions cover CDATA parameter values, declared paramet
 
 ## Numerical diagnosis
 
+### Q4_K_M reference arithmetic
+
+The opt-in `RMI_MINICPM5_GGML_ORDER=1` CPU path follows ggml's ARM accumulation order for F32 router projections, Q4_K and Q6_K dots, F32 KV value reduction, K-quant SwiGLU and routed expert summation. On M4 with official Q4_K_M, both four-step CLI fixtures passed the existing lossy gate with `--stable-router-ties`. All eight rows of 130,560 logits had zero observed RMSE and maximum absolute error.
+
+The stock llama.cpp run with the same arithmetic exceeded tolerance. Chat matched `[531,33,6093,33]` with worst RMSE 0.306231. Raw diverged at step three, `[242,42,51478,1309]` versus `[242,42,130063,242]`, with worst RMSE 0.461264. At layer 3, position 5, experts 92 and 143 tied at 221.92269897460938. Rust chose 92 by ascending ID and the stock sort chose 143. The diagnostic changes how the reference resolves exact ties. Default CPU arithmetic still matches both short greedy sequences on the recorded fixtures and exceeds the stock logit tolerances.
+
+The local receipts under `target/minicpm5-oracle/resident-perf/` are `verified-chat/summary.json` and `verified-raw/summary.json` for the final diagnostic and `router-e2e/summary.json` for the stock comparison during development. The stable reference comes from `router-tie-chat` and `router-tie-diag`. The first-layer replay showed that a change of accumulation order could move a SwiGLU value across a Q8_K code boundary.
+
 ### F32 and F16 router ties
 
 In F32 raw prefill, the first material difference appears at layer 21, position 9 (zero-based). The hidden-state relative L2 error at that position rises from `1.18e-6` to `2.68e-3`. This is the only difference in the selected expert sets across 417 comparable prefill token-layer pairs. Experts `11` and `152` both have a biased F32 score of `227.720703125` at the cutoff. Rust orders tied experts by ascending ID. The pinned llama.cpp `std::sort` compares scores alone and selected `152`. Later attention carries the difference to the final prompt position.
@@ -170,7 +178,26 @@ On the F32 KV chat fixture the resident CLI used 79 submissions. CLI, JSON and S
 
 On IQ2_XXS with F16 KV, matching the ARM dot-product accumulation order reduced GPU versus CPU relative L2 from `0.1287/0.1404` to `0.1197/0.1218`. Against llama.cpp RMSE changed from `0.268260/0.431784` to `0.378772/0.360596`. The second greedy choice still differs, `[80942,12149]` versus `[80942,7614]`. A SIMD SiLU experiment changed the first CPU token and was reverted. Local receipts are under `target/minicpm5-oracle/resident-perf/` in `cold-check/summary.json`, `cold-iq.jsonl`, `ref-cpu.jsonl` and `cold-all.json`.
 
+The final resident F32 KV run with hidden-state tracing completed CLI, JSON and SSE with matching greedy IDs `[531,33,6093,33]`. All three stayed above tolerance. CLI reached worst RMSE 0.344900 and recorded 202 submissions including per-layer trace boundaries. See `resident-perf/verified-resident/summary.json` under the local oracle directory.
+
 ## Current server performance
+
+On Apple M4 with 16 GiB and MoltenVK 1.4.2, the release-fast server used official Q4_K_M, four threads, F16 KV, batch 8, 20 prompt tokens and 64 generated tokens. Each policy ran a cold one-token request, a 64-token warmup and three measured one-token and 64-token pairs. Completion throughput includes prefill. Estimated decode divides 63 by the difference between the two warm medians.
+
+| Policy | Cold 1 token (s) | Warm 1 token (s) | Warm 64 tokens (s) | Completion tok/s | Estimated decode tok/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| CPU | 13.493 | 1.092 | 4.632 | 13.818 | 17.798 |
+| Resident Vulkan | 33.256 | 4.303 | 14.389 | 4.448 | 6.246 |
+| Host Vulkan | 31.106 | 6.679 | 19.848 | 3.225 | 4.784 |
+| Auto | 33.379 | 4.470 | 13.582 | 4.712 | 6.914 |
+
+Both series completed without a fence timeout. The final run put resident throughput 38% above host Vulkan, with CPU 3.11 times as fast as resident Vulkan. The preceding series measured 2.440, 4.552, 3.135 and 4.732 tok/s respectively. External load varied substantially. Each policy reproduced its text on all three trials in both series. CPU and Auto agreed. Both Vulkan policies diverged from CPU at character offset 185.
+
+Cold expert dispatch now gives the down projection a separate fence for all-slot kernels. Host routing reuses compact IDs and reads directly into the existing routed scratch. A staged hidden-state read during resident tracing now uses the live command buffer to avoid reacquiring its submission lock. The staged read test ran on MoltenVK using an explicit staging buffer. Discrete GPU hardware remains untested.
+
+The two local series are `resident-perf/verified-all.json` and `resident-perf/aligned-all.json`. The corresponding model hashes, binary hashes and samples are in [performance.json](performance.json).
+
+### Earlier adaptive submission run on `f6ac71d`
 
 The adaptive scheduler was tested with the official Q4_K_M, four threads, F16 KV, prefill batch 8 and the same 20-token prompt on a 16 GiB Apple M4 with MoltenVK 1.4.2. Each server warmed up with one token and then 64 tokens. Three pairs of 1-token and 64-token requests followed. Throughput includes prefill. The rows follow execution order.
 
@@ -312,7 +339,7 @@ Local receipts are in `target/minicpm5-oracle/resident-perf/matrix/<preset>/summ
 
 The self-review fixed the template's trailing newline, digit isolation before whitespace splitting, and the nucleus sampler's probability normalization and temperature order. It added explicit errors for unsupported attention layouts, `I2_S` projection weights, and unsupported CLI modes and HTTP input. Later review fixed XML control-token passthrough, Q3_K packed bit-plane decoding, batch F16 activation precision and resident-graph device scopes. The performance review added shared Q8_K activation quantization, Q4_K/Q5_K/Q6_K all-slot selected-expert dispatch, Q4_K/Q5_K cooperative kernels, Q6_K workgroup-grid correction, Q8_0/block-format per-projection activation, cross-session expert weight reuse and Auto fallback to CPU experts. Tests exercise causal chunking and decode with each KV storage type, F16 projection input precision, expert selection at tied cutoffs, tokenizer and sampling regressions, XML fragments split across SSE chunks and tool-result continuation.
 
-The final default `cargo test --locked --profile release-fast --lib` run passed 2,251 tests with 156 ignored and zero failures. The Vulkan-feature suite passed 2,426 tests with 382 ignored and six failures. All six failures reproduce at clean baseline `127a815`: two Z-Image NEON bit-pattern checks, one Gemma4 chunk-state test and three Nemotron-H Vulkan scalar checks. All twelve focused Vulkan checks passed, including the submission budget and fence failure regressions. The Python harness passed 24 tests with the official Q8_0 vocabulary-only probe enabled. The Rust XML prompt/parser regressions and the all-dense strict-Vulkan startup regression are included in the library suite, and the real Q4_K_M HTTP tool fixture passed 4 of 4 cases. The final two existing binaries built with `parity-trace,vulkan`. `cargo metadata` still reports the same nine binary targets.
+The final default `cargo test --locked --profile release-fast --lib` run passed 2,252 tests with 156 ignored and zero failures. The Vulkan-feature suite passed 2,427 tests with 382 ignored and six failures. All six failures reproduce at clean baseline `127a815`: two Z-Image NEON bit-pattern checks, one Gemma4 chunk-state test and three Nemotron-H Vulkan scalar checks. All thirteen focused Vulkan checks passed, including the submission budget and fence failure regressions. The Python harness passed 25 tests with the official Q8_0 vocabulary-only probe enabled. The Rust XML prompt/parser regressions and the all-dense strict-Vulkan startup regression are included in the library suite, and the real Q4_K_M HTTP tool fixture passed 4 of 4 cases. The final two existing binaries built with `parity-trace,vulkan`. `cargo metadata` still reports the same nine binary targets.
 
 The tokenizer opt-in is selected only for `minicpm5_moe`. The F16 kernel mode for unrounded activations across a batch is explicit. The text-only request policy is selected by the new architecture. The before/after CLI regression used the [MiniCPM5-1B F16 GGUF](https://www.modelscope.cn/models/OpenBMB/MiniCPM5-1B-GGUF) (`20b64e81d1ea0e6a225c729057a84f6086162471`, SHA-256 `68c40b08b1242754a107b9510af89aa75b10c75843ca7844643c70956b7f1e3d`). On CPU with F32 KV, the base and adapted builds produced identical prompt and generated IDs with zero logit error across 48 rows for `hi  123456\n  café\t你好` in benchmark and chat modes. In the pre-review regression, a fresh raw and chat rerun compared 44 logit rows and again found zero differences.
 

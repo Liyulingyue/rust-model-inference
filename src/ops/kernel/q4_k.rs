@@ -102,6 +102,41 @@ impl<'a> Kernel for Q4_KKernel<'a> {
         ith: usize,
         nth: usize,
     ) {
+        self.prepared::<false>(input_f32, q8_k, output, n_in, n_out, ith, nth);
+    }
+
+    fn forward_prepared_ggml(
+        &self,
+        input_f32: &[f32],
+        _input_q8: &[u8],
+        _input_scales: &[f32],
+        q8_k: Option<&[crate::ops::quant::BlockQ8K]>,
+        output: &mut [f32],
+        n_in: usize,
+        n_out: usize,
+        ith: usize,
+        nth: usize,
+    ) {
+        // Legacy callers prepare only Q8_0 and rely on the ordinary K dot.
+        if q8_k.is_some() {
+            self.prepared::<true>(input_f32, q8_k, output, n_in, n_out, ith, nth);
+        } else {
+            self.prepared::<false>(input_f32, q8_k, output, n_in, n_out, ith, nth);
+        }
+    }
+}
+
+impl Q4_KKernel<'_> {
+    fn prepared<const GGML: bool>(
+        &self,
+        input_f32: &[f32],
+        q8_k: Option<&[crate::ops::quant::BlockQ8K]>,
+        output: &mut [f32],
+        n_in: usize,
+        n_out: usize,
+        ith: usize,
+        nth: usize,
+    ) {
         // GPU path: thread 0 submits one fenced dispatch that covers all
         // rows; the rest of the pool returns. Mirrors the Q8_0 path in
         // `ops::kernel::q8_0::parallel::matmul_q8_0_quantized_parallel_rows`.
@@ -164,10 +199,12 @@ impl<'a> Kernel for Q4_KKernel<'a> {
         let row_bytes = n_in / crate::ops::quant::QK_K * crate::ops::quant::BLOCK_Q4K_SIZE;
         for out_idx in start..end {
             let offset = out_idx * row_bytes;
-            output[out_idx] = crate::ops::quant::vec_dot_q4k_q8k(
-                &self.weight[offset..offset + row_bytes],
-                input_q8_k,
-            );
+            let dot = if GGML {
+                crate::ops::quant::vec_dot_q4k_q8k_ggml
+            } else {
+                crate::ops::quant::vec_dot_q4k_q8k
+            };
+            output[out_idx] = dot(&self.weight[offset..offset + row_bytes], input_q8_k);
         }
     }
 }

@@ -144,6 +144,18 @@ impl<'m> Session<'m> {
             return Err("invalid MiniCPM5 session capacity or batch size".into());
         }
         shape_len(&[cfg.layers, capacity, cfg.kv_width()])?;
+        let ggml_order = std::env::var("RMI_MINICPM5_GGML_ORDER").as_deref() == Ok("1");
+        if ggml_order
+            && (policy != ComputePolicy::Cpu
+                || kv_format != KvFormat::F32
+                || crate::ops::kernel::f32_activations()
+                || !crate::ops::quant::has_ggml_k_dot())
+        {
+            return Err(
+                "MiniCPM5 GGML order requires CPU, F32 KV, packed activations and ARM NEON dotprod"
+                    .into(),
+            );
+        }
         #[cfg(feature = "vulkan")]
         if let Some(context) = device {
             match super::device::DeviceSession::new(
@@ -166,7 +178,12 @@ impl<'m> Session<'m> {
                 Err(error) => return Err(error.to_string()),
             }
         }
-        let linear = trunk_linear(&model.weights, pool.clone(), policy, batch)?;
+        let mut linear = trunk_linear(&model.weights, pool.clone(), policy, batch)?;
+        let mut prepared = PreparedRows::new(batch, cfg.hidden.max(cfg.expert_width));
+        if ggml_order {
+            linear.use_ggml_projection_order();
+            prepared.use_ggml_projection_order();
+        }
         #[cfg(feature = "vulkan")]
         let expert = if cfg.dense_layers < cfg.layers
             && policy != ComputePolicy::Cpu
@@ -186,10 +203,7 @@ impl<'m> Session<'m> {
         } else {
             None
         };
-        let cpu = CpuProjection {
-            pool,
-            prepared: PreparedRows::new(batch, cfg.hidden.max(cfg.expert_width)),
-        };
+        let cpu = CpuProjection { pool, prepared };
         let cache = match kv_format {
             KvFormat::F16 => KvCache::new_f16(cfg.layers, capacity, cfg.kv_width()),
             KvFormat::F32 => KvCache::new_f32(cfg.layers, capacity, cfg.kv_width()),
@@ -333,6 +347,7 @@ impl HostSession<'_> {
                 v,
                 cfg,
                 layer.attn_out.needs_q8_0_activation() || layer.attn_out.uses_q8_k(),
+                self.linear.ggml_projection_order(),
                 &mut work.scores,
                 attn,
             );
@@ -500,6 +515,7 @@ fn attend(
     value: &[f32],
     cfg: &Config,
     quantized_output_projection: bool,
+    ggml_order: bool,
     scores: &mut Vec<f32>,
     output: &mut [f32],
 ) {
@@ -532,7 +548,7 @@ fn attend(
         let head = (i % cfg.heads) / group;
         let head_start = offset + head * hd;
         let padded = if quantized_output_projection {
-            visible.next_multiple_of(4)
+            visible.next_multiple_of(if ggml_order { 16 } else { 4 })
         } else {
             visible
         };
@@ -555,6 +571,19 @@ fn attend(
             softmax_ggml_inplace(scores);
         } else {
             softmax_inplace(scores);
+        }
+        if ggml_order && quantized_output_projection {
+            if let KvCache::F32(cache) = cache {
+                for (d, result) in out.iter_mut().enumerate() {
+                    *result = crate::ops::kernel::f32::ggml::dot_f32_ggml_stride_padded(
+                        &cache.v[head_start + d..],
+                        row_width,
+                        scores,
+                        visible,
+                    );
+                }
+                continue;
+            }
         }
         out.fill(0.0);
         for (j, &score) in scores[..visible].iter().enumerate() {
@@ -607,8 +636,21 @@ fn run_mlp(
     let gate = &mut gate[..count];
     let up = &mut up[..count];
     run_group(linear, input, rows, [(&mlp.gate, gate), (&mlp.up, up)])?;
-    silu_mul_inplace(gate, up);
+    swiglu(
+        linear.ggml_projection_order() && mlp.down.uses_q8_k(),
+        gate,
+        up,
+    );
     run_group(linear, up, rows, [(&mlp.down, output)])
+}
+
+fn swiglu(ggml_order: bool, gate: &mut [f32], up: &mut [f32]) {
+    if ggml_order {
+        crate::ops::silu_ggml_inplace(gate);
+        crate::ops::vec_mul_inplace(gate, up);
+    } else {
+        silu_mul_inplace(gate, up);
+    }
 }
 
 struct MoeScratch<'a> {
@@ -708,9 +750,9 @@ fn run_moe(
     let mut device_experts = false;
     #[cfg(feature = "vulkan")]
     if let Some(expert) = expert.as_mut() {
-        match expert.forward(layer, input, rows, cfg, ids) {
-            Ok(output) => {
-                work.routed[..output.len()].copy_from_slice(&output);
+        let routed = &mut work.routed[..rows * cfg.selected * h];
+        match expert.forward(layer, input, rows, cfg, ids, routed) {
+            Ok(()) => {
                 device_experts = true;
             }
             Err(error) if linear.policy() == ComputePolicy::Auto => {
@@ -735,7 +777,11 @@ fn run_moe(
             let gate = &mut work.gate[..count * cfg.expert_width];
             let up = &mut work.up[..count * cfg.expert_width];
             cpu.run_group(gathered, count, [(&mlp.gate, gate), (&mlp.up, up)])?;
-            silu_mul_inplace(gate, up);
+            swiglu(
+                linear.ggml_projection_order() && mlp.down.uses_q8_k(),
+                gate,
+                up,
+            );
             let down = &mut work.expert_output[..count * h];
             cpu.run_group(up, count, [(&mlp.down, down)])?;
             for (&(row, rank), src) in selected.iter().zip(down.chunks_exact(h)) {
@@ -749,11 +795,16 @@ fn run_moe(
         let experts = &ids[row * cfg.experts..][..cfg.selected];
         for (rank, &expert) in experts.iter().enumerate() {
             let start = (row * cfg.selected + rank) * h;
-            vec_mad_f32(
-                dst,
-                &work.routed[start..start + h],
-                router[row * cfg.experts + expert],
-            );
+            let scale = router[row * cfg.experts + expert];
+            let routed = &work.routed[start..start + h];
+            if linear.ggml_projection_order() {
+                // ggml scales the expert output before its separate rank-order sum.
+                for (value, &projection) in dst.iter_mut().zip(routed) {
+                    *value += projection * scale;
+                }
+            } else {
+                vec_mad_f32(dst, routed, scale);
+            }
         }
     }
     trace_rows("minicpm5_moe.ffn_moe_out", layer, base, rows, output);
