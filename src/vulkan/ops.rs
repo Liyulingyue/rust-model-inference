@@ -1076,7 +1076,7 @@ impl GpuWeightFormat {
         true
     }
 
-    fn uses_q8k_activation(self) -> bool {
+    pub(crate) fn uses_q8k_activation(self) -> bool {
         matches!(
             self,
             Self::Q4_K
@@ -9988,6 +9988,13 @@ fn matmul_rows_push(
             "min-term input sums",
         )?;
     }
+    #[cfg(target_arch = "aarch64")]
+    if format == GpuWeightFormat::IQ2_XXS
+        && crate::ops::has_neon()
+        && std::arch::is_aarch64_feature_detected!("dotprod")
+    {
+        push[14] = 4;
+    }
     if format == GpuWeightFormat::Q8_0 {
         push[14] = q8_dot_mode();
     }
@@ -14409,6 +14416,44 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn parallel_q8_k_keeps_first_signed_maximum_and_zero_blocks() {
+        use super::*;
+        let context = crate::vulkan::leaked_test_context();
+        let mut input = [0.0f32; 3 * 256];
+        // Opposite signs in different halves of a workgroup. A reduction
+        // pairing lane 0 with 32 first would keep the later maximum.
+        input[7] = -127.0;
+        input[128] = 127.0;
+        input[512 + 127] = 127.0;
+        input[512 + 252] = -127.0;
+        let layout = ArenaLayout::for_dims(input.len(), input.len(), 1, 1, input.len()).unwrap();
+        let ops = Qwen3Ops::new(context, layout, 1).unwrap();
+        ops.write_f32(layout.x, &input).unwrap();
+        let commands = TokenCommands::begin(context).unwrap();
+        ops.record_quantize_q8_k_rows(
+            &commands,
+            layout.x,
+            layout.q8k,
+            layout.q8k_scales,
+            256,
+            3,
+            256,
+        )
+        .unwrap();
+        commands.submit_and_wait().unwrap();
+        let scales = ops.read_f32(layout.q8k_scales, 3).unwrap();
+        let packed = ops.read_bytes(layout.q8k, input.len()).unwrap();
+        for (i, expected) in crate::ops::quant::quantize_row_q8_k(&input)
+            .iter()
+            .enumerate()
+        {
+            assert!((scales[i] - expected.d).abs() < 1e-6);
+            assert_eq!(packed[i * 256..(i + 1) * 256], expected.qs.map(|v| v as u8));
+        }
+    }
+
+    #[test]
     #[ignore = "requires a Vulkan device with online attention support"]
     fn qwen35_online_attention_respects_cache_layer_causal_rows_and_gate() {
         use super::*;
@@ -17457,6 +17502,55 @@ mod tests {
 
     #[test]
     #[ignore = "requires a Vulkan device"]
+    fn sigmoid_moe_route_handles_ties_and_sticky_invalid_rows() {
+        use super::*;
+        const EXPERTS: usize = 160;
+        const SELECTED: usize = 16;
+        let mut cursor = 0;
+        let regions = SigmoidMoeRegions {
+            logits: f32_region(&mut cursor, 2 * EXPERTS).unwrap(),
+            probs: f32_region(&mut cursor, 2 * EXPERTS).unwrap(),
+            selection: f32_region(&mut cursor, 2 * EXPERTS).unwrap(),
+            ids: f32_region(&mut cursor, 2 * SELECTED).unwrap(),
+            weights: f32_region(&mut cursor, 2 * SELECTED).unwrap(),
+            bias: f32_region(&mut cursor, EXPERTS).unwrap(),
+            status: f32_region(&mut cursor, 1).unwrap(),
+        };
+        let context = crate::vulkan::leaked_test_context();
+        let mut ops = Qwen3Ops::new_with_size(context, cursor, 1).unwrap();
+        let mut logits = [0.0; 2 * EXPERTS];
+        let mut bias = [-3.0; EXPERTS];
+        bias[159] = -1.0;
+        logits[EXPERTS + 130] = 1.0;
+        ops.write_f32(regions.status, &[0.0]).unwrap();
+        ops.write_f32(regions.bias, &bias).unwrap();
+        for pass in 0..3 {
+            logits[100] = if pass == 1 { f32::INFINITY } else { 0.0 };
+            ops.write_f32(regions.logits, &logits).unwrap();
+            let commands = TokenCommands::begin(context).unwrap();
+            ops.record_sigmoid_moe_route(&commands, regions, EXPERTS, SELECTED, 1.0, true, 2)
+                .unwrap();
+            commands.submit_and_wait().unwrap();
+            assert_eq!(
+                ops.read_f32(regions.status, 1).unwrap()[0].to_bits(),
+                u32::from(pass > 0)
+            );
+            let ids = ops.read_f32(regions.ids, 2 * SELECTED).unwrap();
+            assert_eq!(ids[SELECTED].to_bits(), 159);
+            assert_eq!(ids[SELECTED + 1].to_bits(), 130);
+            if pass != 1 {
+                assert_eq!(ids[0].to_bits(), 159);
+                for rank in 1..SELECTED {
+                    assert_eq!(ids[rank].to_bits(), (rank - 1) as u32);
+                }
+                let weights = ops.read_f32(regions.weights, SELECTED).unwrap();
+                assert!(weights.iter().all(|w| (w - 1.0 / 16.0).abs() < 1e-6));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan device"]
     fn selected_lowbit_expert_matmul_matches_cpu_with_strided_rows() {
         use super::*;
         use crate::compute::linear::{LinearBinding, LinearExecutor, LinearMode};
@@ -17485,6 +17579,8 @@ mod tests {
             GGMLType::Q3K,
             GGMLType::Q4_0,
             GGMLType::Q4_1,
+            GGMLType::Q5_0,
+            GGMLType::Q5_1,
             GGMLType::Q4K,
             GGMLType::Q5K,
             GGMLType::Q6K,

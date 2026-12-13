@@ -32,6 +32,10 @@ void main() {
     uint rows = slot == 0u ? pc.rows0 : (slot == 1u ? pc.rows1 : pc.rows2);
     uint weight_row = routed_weight_row(row, rows, token_row);
     bool valid_row = slot < pc.group_count && row < rows;
+    // NEON dotprod reduces pairs of 32-element groups within each block.
+    // The AVX path instead carries eight independent sums across blocks.
+    bool paired = pc.input_sum_word == 4u;
+    precise float sum = 0.0;
     precise float acc_lane[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
     
     for (uint block = 0u; block < pc.blocks_per_row; ++block) {
@@ -44,11 +48,13 @@ void main() {
 
             precise float q8_scale = uintBitsToFloat(arena.data[pc.scales_word + token_row * pc.scales_stride + block]);
             precise float d = f16_decode(wshort(slot, rb) & 0xffffu) * q8_scale;
+            precise vec2 pair_sum = vec2(0.0);
             int lane[8] = int[8](0, 0, 0, 0, 0, 0, 0, 0);
             for (uint g = 0u; g < 8u; ++g) {
                 uint a0 = wword4(slot, rb + 2u + 8u * g);
                 uint a1 = wword4(slot, rb + 6u + 8u * g);
                 uint ls = 2u * ((a1 >> 28u) & 0xfu) + 1u;
+                int group_dot = 0;
                 for (uint k = 0u; k < 8u; ++k) {
                     uint l = k / 2u;
                     uint gidx = (a0 >> (8u * l)) & 0xffu;
@@ -61,11 +67,20 @@ void main() {
                         int sgn = ((sb >> j) & 1u) == 1u ? -1 : 1;
                         dot += i8v(b) * sgn * input_q8[32u * g + 4u * k + m];
                     }
-                    lane[k] += dot * int(ls);
+                    if (paired) group_dot += dot;
+                    else lane[k] += dot * int(ls);
+                }
+                if (paired) {
+                    uint side = g & 1u;
+                    pair_sum[side] = fma(float(group_dot), 0.5 * float(ls), pair_sum[side]);
                 }
             }
-            for (uint k = 0u; k < 8u; ++k) {
-                acc_lane[k] = fma(d, float(lane[k]), acc_lane[k]);
+            if (paired) {
+                sum = fma(d, pair_sum.x + pair_sum.y, sum);
+            } else {
+                for (uint k = 0u; k < 8u; ++k) {
+                    acc_lane[k] = fma(d, float(lane[k]), acc_lane[k]);
+                }
             }
 
         }
@@ -74,5 +89,5 @@ void main() {
     if (!valid_row) return;
     uint output_word = slot == 0u ? pc.output0_word : (slot == 1u ? pc.output1_word : pc.output2_word);
     uint out_stride = slot == 0u ? pc.output0_stride : (slot == 1u ? pc.output1_stride : pc.output2_stride);
-    arena.data[output_word + token_row * out_stride + row] = floatBitsToUint(0.125f * (((acc_lane[4] + acc_lane[0]) + (acc_lane[6] + acc_lane[2])) + ((acc_lane[5] + acc_lane[1]) + (acc_lane[7] + acc_lane[3]))));
+    arena.data[output_word + token_row * out_stride + row] = floatBitsToUint(paired ? 0.25 * sum : 0.125f * (((acc_lane[4] + acc_lane[0]) + (acc_lane[6] + acc_lane[2])) + ((acc_lane[5] + acc_lane[1]) + (acc_lane[7] + acc_lane[3]))));
 }

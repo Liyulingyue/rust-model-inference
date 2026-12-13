@@ -152,7 +152,7 @@ The official Transformers BF16 reference used the publisher safetensors, Transfo
 
 The default Vulkan path is the tested host scheduler. Regular projections and routed-expert gate/up/down can run on Vulkan while attention, KV, expert routing, rank-order weighted reduction and the LM head run on CPU. This is the behavior used by the Q2_K, Q3_K_S, IQ4_XS and Q4_K_M host receipts above.
 
-Prepared selected-expert dispatch covers 17 packed formats: Q2_K, Q3_K, Q4_K, Q4_0, Q4_1, Q5_K, Q6_K, Q8_0, IQ1_S, IQ1_M, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_NL and IQ4_XS. Q8_K activation quantization is shared across a heterogeneous gate/up group. Q4_K, Q5_K and Q6_K execute all selected slots in one dispatch, with Q4_K/Q5_K using the cooperative kernel. Q8_0 and the other block formats use their projection-specific activation contract. The focused performance regression suite passed on MoltenVK and exercises changing selected-expert IDs, multiple row groups, shared and per-slot activation layouts, mixed-format fallback, descriptor capacity and arena bounds.
+Prepared selected-expert dispatch covers 19 packed formats: Q2_K, Q3_K, Q4_K, Q4_0, Q4_1, Q5_0, Q5_1, Q5_K, Q6_K, Q8_0, IQ1_S, IQ1_M, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_NL and IQ4_XS. Q8_K activation quantization is shared across a heterogeneous gate/up group. Q4_K, Q5_K and Q6_K execute all selected slots in one dispatch, with Q4_K/Q5_K using the cooperative kernel. Q8_0 and the other block formats use their projection-specific activation contract. The focused performance regression suite passed on MoltenVK and exercises changing selected-expert IDs, multiple row groups, shared and per-slot activation layouts, mixed-format fallback, descriptor capacity and arena bounds.
 
 The cooperative Q4_K and Q5_K pipelines now take 26 push-constant words (104 bytes within the shared 128-byte layout). The first 22 words retain the ordinary projection layout. `matmul_rows_push` zeroes the four additional expert words for ordinary decode. An all-slot expert projection supplies the count, ID offset, slots per token and a slot sentinel. This dispatch is shared with legacy single-token Q4_K/Q5_K decode. Cross-model latency on real weights and coverage on other drivers are tracked in the [roadmap](../../../docs/develop/TODO.md#medium-priority).
 
@@ -164,11 +164,26 @@ The GitHub `0ce4d93` Vulkan job reached `scripts/vulkan-shaders.sh check` on Ubu
 
 The resident graph is experimental and requires the explicit `RMI_MINICPM5_DEVICE_GRAPH=1` opt-in. It uploads immutable weights once and keeps attention, KV, sigmoid routing, selected experts and the LM head on Vulkan. It is separate from the default host scheduler and has no default or automatic enablement.
 
-IQ2_XXS completed a two-step real-weight run with 275 Vulkan submissions. All attention, KV, route, routed-expert and LM-head scopes reported Vulkan. Initialization took `29.248 s`, inference took `105.826 s` and total wall time was `109.999 s`. The run selected `[80942,12149]` while llama.cpp and Rust CPU selected `[80942,7614]`. Resident-versus-CPU RMSE is `0.342883` and `0.444832`, so the full-vocabulary gate fails.
+The early Q4_K_M run timed out after a 58.32 s upload. The `95dbdf4` rerun already finished the 23-token prompt and four-token decode in 49.785 s using 821 submissions. During this round the first eight-row prefill again hit the device timeout under memory pressure. The scheduler now bounds first-chunk submissions to one layer, batches later chunks and reuses packed expert activations. The 60 s fence limit applies throughout. The same cold HTTP request then completed in 48.184 s and all three measured 64-token requests completed. Other system activity varied between runs.
 
-Q4_K_M completed the weight upload in `58.320 s` and initialized in `58.395 s`, then failed with `GPU dispatch timed out`. The total command wall time was `341.02 s`. No Q4_K_M resident parity result is claimed. Synthetic F32/F16 KV tests cover chunked prefill, decode and cross-request weight reuse.
+On the F32 KV chat fixture the resident CLI used 79 submissions. CLI, JSON and SSE matched the prompt and generated `[531,33,6093,33]`. Their full-vocabulary RMSE values were `0.238138`, `0.344900`, `0.236989` and `0.272281`. All exceed the preset tolerance. The host and resident paths now share the expert recorder, including per-slot scratch reuse for strided down projections. The 64-lane Q8_K reduction preserves the first maximum by merging adjacent ranges. Sigmoid routing computes probabilities in parallel and retires each winner in scratch. The two-row routing test checks 160 candidates, 16 selections, equal negative scores and sticky invalid status.
 
-## Host Vulkan performance
+On IQ2_XXS with F16 KV, matching the ARM dot-product accumulation order reduced GPU versus CPU relative L2 from `0.1287/0.1404` to `0.1197/0.1218`. Against llama.cpp RMSE changed from `0.268260/0.431784` to `0.378772/0.360596`. The second greedy choice still differs, `[80942,12149]` versus `[80942,7614]`. A SIMD SiLU experiment changed the first CPU token and was reverted. Local receipts are under `target/minicpm5-oracle/resident-perf/` in `cold-check/summary.json`, `cold-iq.jsonl`, `ref-cpu.jsonl` and `cold-all.json`.
+
+## Current server performance
+
+The 2026-12-13 comparison used the official Q4_K_M on Apple M4 with 16 GiB unified memory, MoltenVK 1.4.2, four threads, F16 KV and prefill batch 8. Each server processed a cold one-token request, a 64-token warmup, then three pairs of one-token and 64-token requests. The prompt had 20 tokens. All measured full requests produced 64 tokens. The table reports medians. Estimated decode uses 63 divided by the difference between the two warm medians.
+
+| Policy | Cold 1 token (s) | Warm 1 token (s) | Warm 64 tokens (s) | Completion tok/s | Estimated decode tok/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| CPU | 7.143 | 0.573 | 3.253 | 19.673 | 23.505 |
+| Auto | 35.582 | 4.219 | 12.163 | 5.262 | 7.930 |
+| Host Vulkan | 42.525 | 6.165 | 11.715 | 5.463 | 11.352 |
+| Resident Vulkan | 48.184 | 3.694 | 9.021 | 7.095 | 11.827 |
+
+Resident throughput exceeded host Vulkan by 30%. CPU achieved 2.77 times the resident throughput. The resident graph saved 2.47 s on the warm one-token request. Estimated decode rates were close for the two Vulkan paths. Auto varied from 9.84 to 20.87 s. Each policy repeated its own output across all three trials. CPU and Auto agreed. Both Vulkan outputs first differed from CPU at character offset 185. System load varied, with CPU medians ranging from 3.25 to 17.21 s across attempts. Use the within-run comparison for these settings. The raw timings are in `performance.json`.
+
+## Historical host Vulkan performance
 
 The performance audit at `0ce4d93` used the official Q4_K_M GGUF, four threads, F16 KV, prefill batch 8, 20 prompt tokens, temperature zero, seed 42, thinking disabled and greedy 64-token completion with three measured requests per policy. Each policy completed a one-token request including upload and one discarded 64-token warmup before measurement. The table reports medians. The benchmark binary has SHA-256 `58992d7a3655ba6fe0fa063fd1993c7e8d57fec0f117e7ca5934d3211043d0bc`. Its `Cargo.toml`, `Cargo.lock`, `build.rs`, `src/` and `shaders/` tree has a combined SHA-256 of `3a192d3bb49c3f8aa702d61e0e0521d20fdea9aa23d4f1ffd2ae5664a133f045`. The host scheduler keeps routing and rank-order reduction on CPU while selected-expert gate/up/down run on Vulkan.
 
@@ -203,7 +218,7 @@ The final long-context Q4_K_M CPU/F16 run used 2,048-token context and 64-token 
 
 All 31 wrapper presets now have a metadata-only dense-GGUF conversion dry-run on the publisher BF16 source. The earlier batch covered 30 presets, and `Q1_0` was added after the review with its own 418-tensor dry-run. Each visited 418 tensor records. The Q4_K_M plan estimated 8688.67 MiB of tensor data. The quantizer reported that Q2_K_S, IQ1_S/M, IQ2_XXS/XS/S/M and IQ3_XXS/XS need an importance matrix to export.
 
-`target/minicpm5-oracle/full-export/export-summary.json` records 12 verified full exports and 18 not run from the original 30-preset queue. Every verified export read back 418 tensors with the expected GGUF type. Its historical Q3_K_S inference links predate the packed-bit-plane fix; the final Q3_K_S receipts above supersede them. `Q1_0` is now exposed by the converter and has a 418-tensor dry-run, but it has not completed a full export or real-weight inference.
+Full conversion and 418-tensor readback succeeded for 25 of 31 presets, including Q6_K and Q1_0. Outstanding presets are IQ1_S, IQ1_M, IQ2_XS, IQ2_S, IQ2_M, IQ3_XXS. Export checks cover names, shapes, storage types and tokenizer fixtures. Real-weight inference coverage is listed separately. See `target/minicpm5-oracle/full-export/export-summary.json`.
 
 | Verified export | Bytes | SHA-256 |
 | --- | ---: | --- |
@@ -219,18 +234,25 @@ All 31 wrapper presets now have a metadata-only dense-GGUF conversion dry-run on
 | Q5_K_M | 10,679,310,368 | `bfa3f622f244bffd7b5146408c4c67e9614b1c70884c247f184749b117246eb9` |
 | IQ2_XXS | 4,057,774,368 | `5da107b3d1ce6b01438b4d32d56ef55060cc827de0e877b107a43c678185e91a` |
 | IQ4_XS | 8,141,330,464 | `2972377124d658c73b295ed552f1e19e1b990a3d4d1f98bec9da0afd57c99dad` |
-
-The 18 presets without a completed export are Q4_1, Q5_0, Q5_1, Q3_K_M, Q3_K_L, Q4_K_S, Q5_K_S, Q6_K, IQ1_S, IQ1_M, IQ2_XS, IQ2_S, IQ2_M, IQ3_XXS, IQ3_XS, IQ3_S, IQ3_M and IQ4_NL. Q6_K is incomplete rather than merely unstarted. Its log stopped while converting tensor 246 of 418 (`blk.16.ffn_down_exps.weight`) and has no exit receipt. It is not counted as verified.
-
-Q1_0 is supported by the pinned quantizer as file type 40 and is now exposed by the MiniCPM5 converter's `FILE_TYPES` table. Its dry-run visited all 418 tensors; it is not counted among the 12 verified exports because no full export or real-weight inference was completed. The dry-run evidence is `target/minicpm5-oracle/full-export/q1_0-dry-run.log`.
-
-The 17-format Vulkan coverage below is an operator and dispatch matrix. It does not imply that those presets have completed full-model exports.
+| Q4_1 | 9,464,240,160 | `4a91d192800027417c96e60de25db3de0c73a0affe05800a57b3001ed88a5877` |
+| Q5_0 | 10,384,627,744 | `299344853c5964c185a193935dc2848108d1f794cc88934585e4a8426ccb7b5f` |
+| Q5_1 | 11,305,015,328 | `359e4709a33efadfcf97ea945df5eb2bbca658c643a49f02368c4ec42436e4c8` |
+| Q3_K_M | 7,231,010,848 | `99672a413c5b48e3a1e0ce928bdebb2a21f97f289f796d543181c7b3a9366a20` |
+| Q3_K_L | 7,831,844,896 | `5dae1098e85ed1844ca58db684e88083d72720847eec22371da2c3cbe8083c81` |
+| Q4_K_S | 8,588,417,056 | `4bf64f11f037923bbfdd6e42f319ec340bb837fa09519e28f04b0994c747e4f4` |
+| Q5_K_S | 10,384,627,744 | `bcfb3d992f4af26b46e4b79ff295f77cb66883ce77fcc032f26700271826f131` |
+| Q6_K | 12,340,451,360 | `d3605da360ab3455acd2ce1ba7a9addaa0a20787b8c0390f5966336f3e5d160a` |
+| Q1_0 | 2,331,236,384 | `8da443701a9852581f5581b71543994a7026638d262fbf5913df8aa0e0158ea5` |
+| IQ3_XS | 6,245,914,912 | `6bc3e3d15c5869e1ae3d543c15798359a076bf8e66e767966cb3e28c64a62169` |
+| IQ3_S | 6,589,978,656 | `135352bbab1566271bcfdef77c6a952679d97af558892546b9e8cb01fc914ab8` |
+| IQ3_M | 6,668,245,024 | `72b20197a232fb8264dd458b62b513a34d33bba017a1b4dc04a030e9ec5c609f` |
+| IQ4_NL | 8,589,989,920 | `c9adedd95f8324c66b61098e64ceac5d4236251a0452010ff6ae975b99075a5d` |
 
 ## Verification and regressions
 
 The self-review fixed the template's trailing newline, digit isolation before whitespace splitting, and the nucleus sampler's probability normalization and temperature order. It added explicit errors for unsupported attention layouts, `I2_S` projection weights, and unsupported CLI modes and HTTP input. Later review fixed XML control-token passthrough, Q3_K packed bit-plane decoding, batch F16 activation precision and resident-graph device scopes. The performance review added shared Q8_K activation quantization, Q4_K/Q5_K/Q6_K all-slot selected-expert dispatch, Q4_K/Q5_K cooperative kernels, Q6_K workgroup-grid correction, Q8_0/block-format per-projection activation, cross-session expert weight reuse and Auto fallback to CPU experts. Tests exercise causal chunking and decode with each KV storage type, F16 projection input precision, expert selection at tied cutoffs, tokenizer and sampling regressions, XML fragments split across SSE chunks and tool-result continuation.
 
-The final default `cargo test --locked --profile release-fast --lib` run passed 2,251 tests with 156 ignored and zero failures. The Vulkan-feature suite passed 2,423 tests with 380 ignored and six failures. All six failures reproduce at clean baseline `127a815`: two Z-Image NEON bit-pattern checks, one Gemma4 chunk-state test and three Nemotron-H Vulkan scalar checks. The Python harness passed 24 tests with the official Q8_0 vocabulary-only probe enabled. The Rust XML prompt/parser regressions and the all-dense strict-Vulkan startup regression are included in the library suite, and the real Q4_K_M HTTP tool fixture passed 4 of 4 cases. The final two existing binaries built with `parity-trace,vulkan`. `cargo metadata` still reports the same nine binary targets.
+The final default `cargo test --locked --profile release-fast --lib` run passed 2,251 tests with 156 ignored and zero failures. The Vulkan-feature suite passed 2,424 tests with 382 ignored and six failures. All six failures reproduce at clean baseline `127a815`: two Z-Image NEON bit-pattern checks, one Gemma4 chunk-state test and three Nemotron-H Vulkan scalar checks. All ten focused MoltenVK checks passed. The Python harness passed 24 tests with the official Q8_0 vocabulary-only probe enabled. The Rust XML prompt/parser regressions and the all-dense strict-Vulkan startup regression are included in the library suite, and the real Q4_K_M HTTP tool fixture passed 4 of 4 cases. The final two existing binaries built with `parity-trace,vulkan`. `cargo metadata` still reports the same nine binary targets.
 
 The tokenizer opt-in is selected only for `minicpm5_moe`. The F16 kernel mode for unrounded activations across a batch is explicit. The text-only request policy is selected by the new architecture. The before/after CLI regression used the [MiniCPM5-1B F16 GGUF](https://www.modelscope.cn/models/OpenBMB/MiniCPM5-1B-GGUF) (`20b64e81d1ea0e6a225c729057a84f6086162471`, SHA-256 `68c40b08b1242754a107b9510af89aa75b10c75843ca7844643c70956b7f1e3d`). On CPU with F32 KV, the base and adapted builds produced identical prompt and generated IDs with zero logit error across 48 rows for `hi  123456\n  café\t你好` in benchmark and chat modes. In the pre-review regression, a fresh raw and chat rerun compared 44 logit rows and again found zero differences.
 
@@ -257,10 +279,8 @@ The merged CPU/F32 KV chat run matched llama.cpp prompt IDs and greedy IDs `[531
 | F32 and F16 dense exports | CPU / F32 KV | Raw CLI | Exact IDs. Stock llama.cpp fails RMSE. The expert-ID tie diagnostic passes |
 | Official HF BF16 | CPU, Transformers 5.25.0 | Raw CLI comparison | Exact IDs. Full-logit gates fail |
 | MiniCPM5 XML tools | CPU / F32 KV | Chat JSON, SSE and tool-result continuation | 4/4 real HTTP cases and focused Rust prompt/parser regressions pass. 231-token first prompt and 70-token continuation match llama.cpp |
-| Prepared selected-expert Vulkan | MoltenVK | Focused operator and server tests | 17 packed formats. Q8_K is quantized once per heterogeneous group. Q4_K/Q5_K/Q6_K use one all-slot dispatch. Mixed formats fall back to per-projection activation. CPU remains faster on the 16 GiB M4 |
-| Experimental resident Vulkan | Explicit `RMI_MINICPM5_DEVICE_GRAPH=1` | CLI | IQ2_XXS completes but fails IDs and numerical gates. Q4_K_M times out |
-| Other real-weight formats | CPU or Vulkan | Not run | Shared kernels exist for the 17 packed formats, but full export or inference coverage is incomplete |
+| Prepared selected-expert Vulkan | MoltenVK | Focused operator and server tests | 19 packed formats. Q8_K is quantized once per heterogeneous group. Q4_K/Q5_K/Q6_K use one all-slot dispatch. Mixed formats fall back to per-projection activation. CPU remains faster on the 16 GiB M4 |
+| Experimental resident Vulkan | Explicit `RMI_MINICPM5_DEVICE_GRAPH=1` | CLI, JSON and SSE for Q4_K_M, CLI for IQ2_XXS | Q4_K_M matches four IDs. IQ2_XXS diverges at step two. Both exceed logit tolerances |
+| Other real-weight formats | CPU or Vulkan | Not run | Shared kernels exist for the 19 packed formats, but full export or inference coverage is incomplete |
 
-The model remains `Experimental`. Stock llama.cpp full-vocabulary tolerances fail for the real-weight cases reported above. The resident graph is opt-in and has no production parity claim. Q4_K_M resident prefill timed out on MoltenVK after `58.320 s` upload and `58.395 s` initialization. IQ2_XXS resident completed but selected `[80942,12149]` instead of `[80942,7614]`. On this 16 GiB M4, Auto and strict Vulkan are `2.643x` and `2.877x` slower than CPU for the final hot-server comparison.
-
-Full export is 12 verified and 18 not run in the original queue. Q6_K is incomplete at tensor 246 of 418. `Q1_0` is now exposed by the converter wrapper but has only a dry-run and is not counted as a full export. Real-weight inference is still absent for many of the unexported presets. Device validation is limited to MoltenVK 1.4.2 on Apple M4. Q5_0 and Q5_1 are accepted by the shared prepared-selection gate but are not in the current 17-format focused execution matrix. Legacy GLM-4 and Sophon real-weight regressions remain unverified, while Qwen3 and MiniCPM5-1B are covered above.
+The model remains `Experimental`. Stock llama.cpp full-vocabulary comparisons exceed preset tolerances. Resident execution requires explicit opt-in. Hardware results cover MoltenVK 1.4.2 on Apple M4. Legacy GLM-4 and Sophon real-weight checks remain open.

@@ -1,9 +1,7 @@
-//! Host-routed MiniCPM5 expert projections on Vulkan.
+//! Shared MiniCPM5 expert projections for host and device routing.
 //!
-//! Routing stays on the host, including the correction bias and expert-ID
-//! tie-break. The device computes every selected expert in one command batch,
-//! then the host reduces the rank-ordered outputs with the same arithmetic as
-//! the CPU path.
+//! Both routes consume compact, rank-ordered expert IDs. Their reducers read
+//! [row, slot, hidden] in the same order.
 
 use super::{
     config::Config,
@@ -18,7 +16,7 @@ use crate::vulkan::{GpuBuffer, VulkanContext, VulkanError};
 use std::sync::Arc;
 
 #[derive(Clone, Copy)]
-enum GateUp {
+pub(super) enum GateUp {
     Group(OperatorBindings),
     Separate(OperatorBindings, OperatorBindings),
 }
@@ -26,14 +24,14 @@ enum GateUp {
 #[derive(Clone, Copy)]
 enum Activation {
     Q8K,
-    Float,
     /// Formats with their own Q8_0/Q8_K activation contract. Each projection
     /// quantizes its own input; this keeps the shared selected-expert executor
     /// available for Q8_0 and the other block formats.
     PerProjection,
 }
 
-struct ExpertLayerBindings {
+#[derive(Clone, Copy)]
+pub(super) struct ExpertLayerBindings {
     gate_up: GateUp,
     down: OperatorBindings,
     activation: Activation,
@@ -178,20 +176,19 @@ fn validate_expert_layers(model: &Model) -> Result<usize, VulkanError> {
     Ok(descriptor_capacity)
 }
 
-struct Layout {
-    input: ArenaRegion,
-    ids: ArenaRegion,
-    gate: ArenaRegion,
-    up: ArenaRegion,
-    routed: ArenaRegion,
-    q8: ArenaRegion,
-    scales: ArenaRegion,
-    sums: ArenaRegion,
-    size: usize,
+pub(super) struct Layout {
+    pub(super) input: ArenaRegion,
+    pub(super) ids: ArenaRegion,
+    pub(super) gate: ArenaRegion,
+    pub(super) up: ArenaRegion,
+    pub(super) routed: ArenaRegion,
+    pub(super) q8: ArenaRegion,
+    pub(super) scales: ArenaRegion,
+    pub(super) sums: ArenaRegion,
 }
 
 impl Layout {
-    fn new(cfg: &Config, rows: usize) -> Result<Self, VulkanError> {
+    fn new(cfg: &Config, rows: usize) -> Result<(Self, usize), VulkanError> {
         let h = cfg.hidden;
         let width = cfg.expert_width;
         let selected_rows = rows
@@ -207,35 +204,34 @@ impl Layout {
         let q8_elements = hidden_elements.max(expert_elements);
         let scale_blocks = rows
             .checked_mul(h.div_ceil(32))
-            .into_iter()
-            .chain(
+            .ok_or(VulkanError::OutOfMemory)?
+            .max(
                 selected_rows
-                    .checked_mul(width.max(h).div_ceil(32))
-                    .into_iter(),
-            )
-            .max()
-            .ok_or(VulkanError::OutOfMemory)?;
-
+                    .checked_mul(width.div_ceil(32))
+                    .ok_or(VulkanError::OutOfMemory)?,
+            );
         let mut cursor = 0;
         let input = f32_region(&mut cursor, hidden_elements)?;
-        let ids = region(&mut cursor, selected_rows * size_of::<u32>())?;
+        let ids = f32_region(&mut cursor, selected_rows)?;
         let gate = f32_region(&mut cursor, expert_elements)?;
         let up = f32_region(&mut cursor, expert_elements)?;
         let routed = f32_region(&mut cursor, routed_elements)?;
         let q8 = region(&mut cursor, q8_elements)?;
         let scales = f32_region(&mut cursor, scale_blocks)?;
         let sums = f32_region(&mut cursor, scale_blocks)?;
-        Ok(Self {
-            input,
-            ids,
-            gate,
-            up,
-            routed,
-            q8,
-            scales,
-            sums,
-            size: cursor,
-        })
+        Ok((
+            Self {
+                input,
+                ids,
+                gate,
+                up,
+                routed,
+                q8,
+                scales,
+                sums,
+            },
+            cursor,
+        ))
     }
 
     fn slot_column(&self, region: ArenaRegion, width: usize, slot: usize) -> ArenaRegion {
@@ -250,7 +246,6 @@ pub(super) struct ExpertExecutor {
     layers: Vec<Option<ExpertLayerBindings>>,
     rows: usize,
     hidden: usize,
-    width: usize,
     selected: usize,
 }
 
@@ -266,18 +261,18 @@ impl ExpertExecutor {
                 "MiniCPM5 expert executor requires routed experts and nonzero rows".into(),
             ));
         }
-        let layout = Layout::new(cfg, rows)?;
-        if layout.size > context.max_storage_buffer_range() {
+        let (layout, arena_size) = Layout::new(cfg, rows)?;
+        if arena_size > context.max_storage_buffer_range() {
             return Err(VulkanError::UnsupportedShape(
                 "MiniCPM5 expert arena exceeds max_storage_buffer_range".into(),
             ));
         }
         let heap = context.device_heap_bytes();
         let live = context.compute_stats().live_allocation_bytes;
-        if layout.size as u64 > available_device_bytes(heap, live) {
+        if arena_size as u64 > available_device_bytes(heap, live) {
             return Err(VulkanError::UnsupportedShape(format!(
                 "MiniCPM5 expert arena needs {} bytes, device budget is {} bytes",
-                layout.size,
+                arena_size,
                 available_device_bytes(heap, live)
             )));
         }
@@ -308,7 +303,7 @@ impl ExpertExecutor {
         };
 
         let mut ops =
-            Qwen3Ops::new_device_local_with_size(context, layout.size, descriptor_capacity)?;
+            Qwen3Ops::new_device_local_with_size(context, arena_size, descriptor_capacity)?;
         let mut layers = Vec::with_capacity(cfg.layers);
         for (index, layer_weights) in weights.layers.iter().enumerate() {
             let Some(layer_weights) = layer_weights else {
@@ -319,19 +314,6 @@ impl ExpertExecutor {
             let Ffn::Moe(experts) = &layer.ffn else {
                 layers.push(None);
                 continue;
-            };
-            let activation = if uses_q8k_format(layer_weights.gate.spec.format)
-                && uses_q8k_format(layer_weights.up.spec.format)
-                && uses_q8k_format(layer_weights.down.spec.format)
-            {
-                Activation::Q8K
-            } else if uses_float_format(layer_weights.gate.spec.format)
-                && uses_float_format(layer_weights.up.spec.format)
-                && uses_float_format(layer_weights.down.spec.format)
-            {
-                Activation::Float
-            } else {
-                Activation::PerProjection
             };
             let gate_up = if layer_weights.gate.spec == layer_weights.up.spec {
                 GateUp::Group(ops.bind_weight_buffers_mode(
@@ -358,14 +340,15 @@ impl ExpertExecutor {
                 &[layer_weights.down.spec.format],
                 layer_weights.down.spec.mode,
             )?;
-            layers.push(Some(ExpertLayerBindings {
+            layers.push(Some(ExpertLayerBindings::new(
                 gate_up,
                 down,
-                activation,
-                gate_all_slots: supports_all_slots(layer_weights.gate.spec.format),
-                up_all_slots: supports_all_slots(layer_weights.up.spec.format),
-                down_all_slots: supports_all_slots(layer_weights.down.spec.format),
-            }));
+                [
+                    layer_weights.gate.spec,
+                    layer_weights.up.spec,
+                    layer_weights.down.spec,
+                ],
+            )));
         }
         cached.get_or_insert_with(|| Arc::clone(&weights));
         Ok(Self {
@@ -375,7 +358,6 @@ impl ExpertExecutor {
             layers,
             rows,
             hidden: cfg.hidden,
-            width: cfg.expert_width,
             selected: cfg.selected,
         })
     }
@@ -385,13 +367,13 @@ impl ExpertExecutor {
         layer: usize,
         input: &[f32],
         rows: usize,
-        experts: usize,
+        cfg: &Config,
         ids: &[usize],
     ) -> Result<Vec<f32>, VulkanError> {
         if rows == 0
             || rows > self.rows
             || input.len() != rows * self.hidden
-            || ids.len() != rows * experts
+            || ids.len() != rows * cfg.experts
         {
             return Err(VulkanError::UnsupportedShape(
                 "MiniCPM5 expert input or routing shape mismatch".into(),
@@ -406,176 +388,19 @@ impl ExpertExecutor {
                     "MiniCPM5 layer {layer} has no routed expert bindings"
                 ))
             })?;
-        let activation = layer_bindings.activation;
         let mut compact_ids = vec![f32::NAN; rows * self.selected];
         for row in 0..rows {
             for slot in 0..self.selected {
                 compact_ids[row * self.selected + slot] =
-                    f32::from_bits(ids[row * experts + slot] as u32);
+                    f32::from_bits(ids[row * cfg.experts + slot] as u32);
             }
         }
         self.ops.write_f32(self.layout.input, input)?;
         self.ops.write_f32(self.layout.ids, &compact_ids)?;
 
-        let commands = TokenCommands::begin(self.ops.context())?;
-        if matches!(activation, Activation::Q8K) {
-            self.ops.record_quantize_q8_k_rows(
-                &commands,
-                self.layout.input,
-                self.layout.q8,
-                self.layout.scales,
-                self.hidden,
-                rows,
-                self.hidden,
-            )?;
-        }
-        let selection = ExpertSelection {
-            ids: self.layout.ids,
-            count: experts,
-            used: self.selected,
-            slot: 0,
-        };
-        match layer_bindings.gate_up {
-            GateUp::Group(bindings)
-                if gate_up_can_run_all_slots(
-                    activation,
-                    layer_bindings.gate_all_slots,
-                    layer_bindings.up_all_slots,
-                ) =>
-            {
-                self.record_gate_up_all_slots(&commands, bindings, rows, selection, activation)?;
-            }
-            GateUp::Group(bindings) => {
-                for slot in 0..self.selected {
-                    let slot_selection = ExpertSelection { slot, ..selection };
-                    let gate = self.layout.slot_column(self.layout.gate, self.width, slot);
-                    let up = self.layout.slot_column(self.layout.up, self.width, slot);
-                    let stride = self.selected * self.width * size_of::<f32>();
-                    let outputs = [(gate, self.width, stride), (up, self.width, stride)];
-                    self.record_gate_up_group(
-                        &commands,
-                        bindings,
-                        &outputs,
-                        rows,
-                        slot_selection,
-                        activation,
-                    )?;
-                }
-            }
-            GateUp::Separate(gate_bindings, up_bindings) => {
-                self.record_gate_up_separate(
-                    &commands,
-                    gate_bindings,
-                    up_bindings,
-                    rows,
-                    selection,
-                    activation,
-                    layer_bindings.gate_all_slots,
-                    layer_bindings.up_all_slots,
-                )?;
-            }
-        }
-        self.ops.record_silu_mul_rows(
-            &commands,
-            self.layout.gate,
-            self.layout.up,
-            self.width,
-            rows * self.selected,
-        )?;
-
-        if matches!(activation, Activation::Q8K) && layer_bindings.down_all_slots {
-            self.ops.record_quantize_q8_k_rows(
-                &commands,
-                self.layout.gate,
-                self.layout.q8,
-                self.layout.scales,
-                self.width,
-                rows * self.selected,
-                self.width,
-            )?;
-            let outputs = [(
-                self.layout.routed,
-                self.hidden,
-                self.selected * self.hidden * size_of::<f32>(),
-            )];
-            self.ops
-                .record_selected_all_slots_prequantized_q8k_matmul_rows(
-                    &commands,
-                    layer_bindings.down,
-                    self.layout.q8,
-                    self.layout.scales,
-                    &outputs,
-                    self.width,
-                    rows,
-                    selection,
-                    ExpertActivationLayout::PerSlot,
-                )?;
-        } else {
-            let activation_stride = self.selected * self.width;
-            let scale_columns = self.width / 256;
-            let q8_slot_stride = rows * self.width * size_of::<f32>();
-            let scale_slot_stride = rows * scale_columns * size_of::<f32>();
-            let output_stride = self.selected * self.hidden * size_of::<f32>();
-            for slot in 0..self.selected {
-                let slot_selection = ExpertSelection { slot, ..selection };
-                let input = match activation {
-                    Activation::Q8K => self.layout.q8.shifted(slot * q8_slot_stride),
-                    Activation::Float | Activation::PerProjection => {
-                        self.layout.slot_column(self.layout.gate, self.width, slot)
-                    }
-                };
-                let scales = match activation {
-                    Activation::Q8K => self.layout.scales.shifted(slot * scale_slot_stride),
-                    Activation::Float | Activation::PerProjection => self.layout.scales,
-                };
-                if matches!(activation, Activation::Q8K) {
-                    let gate = self.layout.slot_column(self.layout.gate, self.width, slot);
-                    self.ops.record_quantize_q8_k_rows(
-                        &commands,
-                        gate,
-                        input,
-                        scales,
-                        self.width,
-                        rows,
-                        activation_stride,
-                    )?;
-                }
-                let routed = self
-                    .layout
-                    .slot_column(self.layout.routed, self.hidden, slot);
-                let outputs = [(routed, self.hidden, output_stride)];
-                match activation {
-                    Activation::Q8K => self.ops.record_selected_prequantized_q8k_matmul_rows(
-                        &commands,
-                        layer_bindings.down,
-                        input,
-                        scales,
-                        &outputs,
-                        self.width,
-                        rows,
-                        self.width,
-                        slot_selection,
-                    )?,
-                    Activation::Float | Activation::PerProjection => {
-                        self.ops.record_selected_weight_matmul_rows(
-                            &commands,
-                            layer_bindings.down,
-                            input,
-                            self.layout.q8,
-                            self.layout.scales,
-                            self.layout.sums,
-                            self.layout.q8,
-                            self.layout.scales,
-                            &outputs,
-                            self.width,
-                            rows,
-                            activation_stride,
-                            Some(slot_selection),
-                        )?
-                    }
-                }
-            }
-        }
+        let mut commands = TokenCommands::begin(self.ops.context())?;
+        self.layout
+            .record(&self.ops, &mut commands, layer_bindings, cfg, rows)?;
         commands.submit_and_wait()?;
         let output = self
             .ops
@@ -587,230 +412,210 @@ impl ExpertExecutor {
         }
         Ok(output.to_vec())
     }
+}
 
-    fn record_gate_up_group(
+impl Activation {
+    fn for_formats(formats: [GpuWeightFormat; 3]) -> Self {
+        if formats
+            .into_iter()
+            .all(GpuWeightFormat::uses_q8k_activation)
+        {
+            Self::Q8K
+        } else {
+            Self::PerProjection
+        }
+    }
+}
+
+impl ExpertLayerBindings {
+    pub(super) fn new(gate_up: GateUp, down: OperatorBindings, specs: [GpuMatmulSpec; 3]) -> Self {
+        let formats = specs.map(|spec| spec.format);
+        let activation = Activation::for_formats(formats);
+        Self {
+            gate_up,
+            down,
+            activation,
+            gate_all_slots: supports_all_slots(formats[0]),
+            up_all_slots: supports_all_slots(formats[1]),
+            down_all_slots: supports_all_slots(formats[2]),
+        }
+    }
+}
+
+impl Layout {
+    pub(super) fn record(
         &self,
-        commands: &TokenCommands<'_>,
-        bindings: OperatorBindings,
-        outputs: &[(ArenaRegion, usize, usize); 2],
+        ops: &Qwen3Ops<'_>,
+        commands: &mut TokenCommands<'_>,
+        layer_bindings: &ExpertLayerBindings,
+        cfg: &Config,
         rows: usize,
-        selection: ExpertSelection,
-        activation: Activation,
     ) -> Result<(), VulkanError> {
-        match activation {
-            Activation::Q8K => self.ops.record_selected_prequantized_q8k_matmul_rows(
+        let activation = layer_bindings.activation;
+        if matches!(activation, Activation::Q8K) {
+            ops.record_quantize_q8_k_rows(
                 commands,
-                bindings,
-                self.layout.q8,
-                self.layout.scales,
-                outputs,
-                self.hidden,
+                self.input,
+                self.q8,
+                self.scales,
+                cfg.hidden,
                 rows,
-                self.hidden,
-                selection,
-            ),
-            Activation::Float | Activation::PerProjection => {
-                self.ops.record_selected_weight_matmul_rows(
+                cfg.hidden,
+            )?;
+        }
+        let selection = ExpertSelection {
+            ids: self.ids,
+            count: cfg.experts,
+            used: cfg.selected,
+            slot: 0,
+        };
+        let width = cfg.expert_width;
+        let stride = cfg.selected * width * size_of::<f32>();
+        let gate = (self.gate, width, stride);
+        let up = (self.up, width, stride);
+        let mut start = ops.recorded_dispatch_count();
+        let mut project = |bindings, outputs: &mut [(ArenaRegion, usize, usize)], all_slots| {
+            if matches!(activation, Activation::Q8K) && all_slots {
+                return ops.record_selected_all_slots_prequantized_q8k_matmul_rows(
                     commands,
                     bindings,
-                    self.layout.input,
-                    self.layout.q8,
-                    self.layout.scales,
-                    self.layout.sums,
-                    self.layout.q8,
-                    self.layout.scales,
+                    self.q8,
+                    self.scales,
                     outputs,
-                    self.hidden,
+                    cfg.hidden,
                     rows,
-                    self.hidden,
-                    Some(selection),
-                )
+                    selection,
+                    ExpertActivationLayout::Shared,
+                );
+            }
+            for slot in 0..cfg.selected {
+                flush_if_needed(ops, commands, &mut start)?;
+                if slot != 0 {
+                    for (region, _, _) in outputs.iter_mut() {
+                        *region = region.shifted(width * size_of::<f32>());
+                    }
+                }
+                let selection = ExpertSelection { slot, ..selection };
+                match activation {
+                    Activation::Q8K => ops.record_selected_prequantized_q8k_matmul_rows(
+                        commands,
+                        bindings,
+                        self.q8,
+                        self.scales,
+                        outputs,
+                        cfg.hidden,
+                        rows,
+                        cfg.hidden,
+                        selection,
+                    )?,
+                    Activation::PerProjection => ops.record_selected_weight_matmul_rows(
+                        commands,
+                        bindings,
+                        self.input,
+                        self.q8,
+                        self.scales,
+                        self.sums,
+                        self.q8,
+                        self.scales,
+                        outputs,
+                        cfg.hidden,
+                        rows,
+                        cfg.hidden,
+                        Some(selection),
+                    )?,
+                }
+            }
+            Ok(())
+        };
+        match layer_bindings.gate_up {
+            GateUp::Group(bindings) => {
+                project(bindings, &mut [gate, up], layer_bindings.gate_all_slots)?
+            }
+            GateUp::Separate(g, u) => {
+                project(g, &mut [gate], layer_bindings.gate_all_slots)?;
+                project(u, &mut [up], layer_bindings.up_all_slots)?;
             }
         }
-    }
+        ops.record_silu_mul_rows(
+            commands,
+            self.gate,
+            self.up,
+            cfg.expert_width,
+            rows * cfg.selected,
+        )?;
 
-    fn record_gate_up_all_slots(
-        &self,
-        commands: &TokenCommands<'_>,
-        bindings: OperatorBindings,
-        rows: usize,
-        selection: ExpertSelection,
-        activation: Activation,
-    ) -> Result<(), VulkanError> {
-        if !matches!(activation, Activation::Q8K) {
-            return Err(VulkanError::UnsupportedShape(
-                "all-slots expert gate/up requires Q8_K activation".into(),
-            ));
-        }
-        let stride = self.selected * self.width * size_of::<f32>();
-        let outputs = [
-            (self.layout.gate, self.width, stride),
-            (self.layout.up, self.width, stride),
-        ];
-        self.ops
-            .record_selected_all_slots_prequantized_q8k_matmul_rows(
+        if matches!(activation, Activation::Q8K) && layer_bindings.down_all_slots {
+            ops.record_quantize_q8_k_rows(
                 commands,
-                bindings,
-                self.layout.q8,
-                self.layout.scales,
+                self.gate,
+                self.q8,
+                self.scales,
+                cfg.expert_width,
+                rows * cfg.selected,
+                cfg.expert_width,
+            )?;
+            let outputs = [(
+                self.routed,
+                cfg.hidden,
+                cfg.selected * cfg.hidden * size_of::<f32>(),
+            )];
+            ops.record_selected_all_slots_prequantized_q8k_matmul_rows(
+                commands,
+                layer_bindings.down,
+                self.q8,
+                self.scales,
                 &outputs,
-                self.hidden,
+                cfg.expert_width,
                 rows,
                 selection,
-                ExpertActivationLayout::Shared,
-            )
-    }
-
-    fn record_gate_up_separate(
-        &self,
-        commands: &TokenCommands<'_>,
-        gate: OperatorBindings,
-        up: OperatorBindings,
-        rows: usize,
-        selection: ExpertSelection,
-        activation: Activation,
-        gate_all_slots: bool,
-        up_all_slots: bool,
-    ) -> Result<(), VulkanError> {
-        let stride = self.selected * self.width * size_of::<f32>();
-        if matches!(activation, Activation::Q8K) && gate_all_slots {
-            self.ops
-                .record_selected_all_slots_prequantized_q8k_matmul_rows(
-                    commands,
-                    gate,
-                    self.layout.q8,
-                    self.layout.scales,
-                    &[(self.layout.gate, self.width, stride)],
-                    self.hidden,
-                    rows,
-                    selection,
-                    ExpertActivationLayout::Shared,
-                )?;
+                ExpertActivationLayout::PerSlot,
+            )?;
         } else {
-            for slot in 0..self.selected {
+            let activation_stride = cfg.selected * cfg.expert_width;
+            let output_stride = cfg.selected * cfg.hidden * size_of::<f32>();
+            for slot in 0..cfg.selected {
                 let slot_selection = ExpertSelection { slot, ..selection };
-                let output = self.layout.slot_column(self.layout.gate, self.width, slot);
-                self.record_selected_projection(
+                flush_if_needed(ops, commands, &mut start)?;
+                // Each dispatch consumes its quantized input before the next slot
+                // writes this scratch space. The original F32 gate remains strided.
+                let input = self.slot_column(self.gate, cfg.expert_width, slot);
+                let routed = self.slot_column(self.routed, cfg.hidden, slot);
+                let outputs = [(routed, cfg.hidden, output_stride)];
+                ops.record_selected_weight_matmul_rows(
                     commands,
-                    gate,
-                    self.layout.input,
-                    output,
+                    layer_bindings.down,
+                    input,
+                    self.q8,
+                    self.scales,
+                    self.sums,
+                    self.q8,
+                    self.scales,
+                    &outputs,
+                    width,
                     rows,
-                    self.hidden,
-                    self.selected * self.width * size_of::<f32>(),
-                    slot_selection,
-                    activation,
-                )?;
-            }
-        }
-        if matches!(activation, Activation::Q8K) && up_all_slots {
-            self.ops
-                .record_selected_all_slots_prequantized_q8k_matmul_rows(
-                    commands,
-                    up,
-                    self.layout.q8,
-                    self.layout.scales,
-                    &[(self.layout.up, self.width, stride)],
-                    self.hidden,
-                    rows,
-                    selection,
-                    ExpertActivationLayout::Shared,
-                )?;
-        } else {
-            for slot in 0..self.selected {
-                let slot_selection = ExpertSelection { slot, ..selection };
-                let output = self.layout.slot_column(self.layout.up, self.width, slot);
-                self.record_selected_projection(
-                    commands,
-                    up,
-                    self.layout.input,
-                    output,
-                    rows,
-                    self.hidden,
-                    self.selected * self.width * size_of::<f32>(),
-                    slot_selection,
-                    activation,
+                    activation_stride,
+                    Some(slot_selection),
                 )?;
             }
         }
         Ok(())
     }
+}
 
-    fn record_selected_projection(
-        &self,
-        commands: &TokenCommands<'_>,
-        bindings: OperatorBindings,
-        input: ArenaRegion,
-        output: ArenaRegion,
-        rows: usize,
-        input_stride: usize,
-        output_stride: usize,
-        selection: ExpertSelection,
-        activation: Activation,
-    ) -> Result<(), VulkanError> {
-        let outputs = [(output, self.width, output_stride)];
-        match activation {
-            Activation::Q8K => self.ops.record_selected_prequantized_q8k_matmul_rows(
-                commands,
-                bindings,
-                self.layout.q8,
-                self.layout.scales,
-                &outputs,
-                self.hidden,
-                rows,
-                input_stride,
-                selection,
-            ),
-            Activation::Float | Activation::PerProjection => {
-                self.ops.record_selected_weight_matmul_rows(
-                    commands,
-                    bindings,
-                    input,
-                    self.layout.q8,
-                    self.layout.scales,
-                    self.layout.sums,
-                    self.layout.q8,
-                    self.layout.scales,
-                    &outputs,
-                    self.hidden,
-                    rows,
-                    input_stride,
-                    Some(selection),
-                )
-            }
-        }
+fn flush_if_needed(
+    ops: &Qwen3Ops<'_>,
+    commands: &mut TokenCommands<'_>,
+    start: &mut usize,
+) -> Result<(), VulkanError> {
+    if ops.recorded_dispatch_count() - *start >= 16 {
+        commands.submit_and_reopen()?;
+        *start = ops.recorded_dispatch_count();
     }
+    Ok(())
 }
 
 fn available_device_bytes(heap: u64, live: u64) -> u64 {
     heap.saturating_sub(heap / 8).saturating_sub(live)
-}
-
-fn uses_q8k_format(format: GpuWeightFormat) -> bool {
-    matches!(
-        format,
-        GpuWeightFormat::Q2_K
-            | GpuWeightFormat::Q3_K
-            | GpuWeightFormat::Q4_K
-            | GpuWeightFormat::Q5_K
-            | GpuWeightFormat::Q6_K
-            | GpuWeightFormat::IQ1_S
-            | GpuWeightFormat::IQ1_M
-            | GpuWeightFormat::IQ2_XXS
-            | GpuWeightFormat::IQ2_XS
-            | GpuWeightFormat::IQ2_S
-            | GpuWeightFormat::IQ3_XXS
-            | GpuWeightFormat::IQ3_S
-            | GpuWeightFormat::IQ4_NL
-            | GpuWeightFormat::IQ4_XS
-    )
-}
-
-fn uses_float_format(format: GpuWeightFormat) -> bool {
-    matches!(
-        format,
-        GpuWeightFormat::F32 | GpuWeightFormat::F16 | GpuWeightFormat::BF16
-    )
 }
 
 fn supports_all_slots(format: GpuWeightFormat) -> bool {
@@ -818,14 +623,6 @@ fn supports_all_slots(format: GpuWeightFormat) -> bool {
         format,
         GpuWeightFormat::Q4_K | GpuWeightFormat::Q5_K | GpuWeightFormat::Q6_K
     )
-}
-
-fn gate_up_can_run_all_slots(
-    activation: Activation,
-    gate_all_slots: bool,
-    up_all_slots: bool,
-) -> bool {
-    matches!(activation, Activation::Q8K) && gate_all_slots && up_all_slots
 }
 
 pub(super) fn expert_plan_fits(required: u64, heap: u64, live: u64) -> bool {
@@ -837,8 +634,8 @@ fn expert_memory_required(
     rows: usize,
     layers: &[super::weights::Layer<'_>],
 ) -> Result<u64, VulkanError> {
-    let layout = Layout::new(cfg, rows)?;
-    let mut bytes = layout.size as u64;
+    let (_, arena_size) = Layout::new(cfg, rows)?;
+    let mut bytes = arena_size as u64;
     for layer in layers {
         let Ffn::Moe(experts) = &layer.ffn else {
             continue;
@@ -856,10 +653,22 @@ fn expert_memory_required(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        expert_layer_descriptor_count, expert_plan_fits, gate_up_can_run_all_slots, Activation,
-    };
+    use super::{expert_layer_descriptor_count, expert_plan_fits, supports_all_slots};
     use crate::vulkan::ops::{GpuMatmulSpec, GpuWeightFormat};
+
+    #[test]
+    fn mixed_activation_cannot_enter_the_shared_q8k_all_slot_path() {
+        use super::Activation;
+        use GpuWeightFormat::*;
+        assert!(matches!(
+            Activation::for_formats([Q4_K, Q8_0, Q6_K]),
+            Activation::PerProjection
+        ));
+        assert!(matches!(
+            Activation::for_formats([IQ2_XXS, Q5_K, Q6_K]),
+            Activation::Q8K
+        ));
+    }
 
     #[test]
     fn reserves_one_eighth_of_the_device_heap() {
@@ -868,14 +677,16 @@ mod tests {
     }
 
     #[test]
-    fn mixed_activation_cannot_enter_the_shared_q8k_all_slot_path() {
-        assert!(gate_up_can_run_all_slots(Activation::Q8K, true, true));
-        assert!(!gate_up_can_run_all_slots(
-            Activation::PerProjection,
-            true,
-            true
-        ));
-        assert!(!gate_up_can_run_all_slots(Activation::Float, true, true));
+    fn all_slot_kernels_require_the_expert_slot_sentinel() {
+        for format in [
+            GpuWeightFormat::Q4_K,
+            GpuWeightFormat::Q5_K,
+            GpuWeightFormat::Q6_K,
+        ] {
+            assert!(supports_all_slots(format));
+        }
+        assert!(!supports_all_slots(GpuWeightFormat::IQ2_XXS));
+        assert!(!supports_all_slots(GpuWeightFormat::Q8_0));
     }
 
     #[test]

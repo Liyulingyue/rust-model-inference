@@ -6,8 +6,8 @@
 
 // Route with sigmoid probabilities. Correction bias ranks candidates, and
 // the reducer receives the unbiased probabilities of the chosen experts.
-layout(local_size_x = 1) in;
-layout(std430, binding = 0) buffer Arena { uint data[]; } arena;
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) coherent buffer Arena { uint data[]; } arena;
 layout(push_constant) uniform PC {
     uint logits;
     uint probs;
@@ -22,22 +22,32 @@ layout(push_constant) uniform PC {
     uint status;
 } pc;
 
+shared uint invalid;
+
 void main() {
+    uint lane = gl_LocalInvocationIndex;
+    if (lane == 0u) invalid = 0u;
+    barrier();
     uint row = gl_WorkGroupID.z;
     uint logits = pc.logits + row * pc.experts;
     uint probs = pc.probs + row * pc.experts;
     uint selection = pc.selection + row * pc.experts;
     uint ids = pc.ids + row * pc.used;
     uint weights = pc.weights + row * pc.used;
-    bool valid = true;
-    for (uint expert = 0u; expert < pc.experts; ++expert) {
+    for (uint expert = lane; expert < pc.experts; expert += gl_WorkGroupSize.x) {
         float logit = uintBitsToFloat(arena.data[logits + expert]);
         float prob = divide_finite_normal(1.0, 1.0 + exp_reference(-logit));
         float score = prob + uintBitsToFloat(arena.data[pc.bias + expert]);
-        valid = valid && !isnan(logit) && !isinf(logit) && !isnan(score) && !isinf(score);
+        if (isnan(logit) || isinf(logit) || isnan(score) || isinf(score)) {
+            atomicOr(invalid, 1u);
+        }
         arena.data[probs + expert] = floatBitsToUint(prob);
         arena.data[selection + expert] = floatBitsToUint(score);
     }
+    memoryBarrierBuffer();
+    barrier();
+    if (lane != 0u) return;
+    bool valid = invalid == 0u;
     if (!valid) atomicOr(arena.data[pc.status], 1u);
 
     // Keep the first candidate on a tie and order +0 before -0. A
@@ -47,17 +57,15 @@ void main() {
         float best = -1.0 / 0.0;
         uint chosen = 0u;
         for (uint expert = 0u; expert < pc.experts; ++expert) {
-            bool taken = false;
-            for (uint rank = 0u; rank < slot; ++rank) {
-                taken = taken || arena.data[ids + rank] == expert;
-            }
             float score = uintBitsToFloat(arena.data[selection + expert]);
-            if (!taken && (score > best
-                || (score == best && floatBitsToUint(score) < floatBitsToUint(best)))) {
+            if (score > best
+                || (score == best && floatBitsToUint(score) < floatBitsToUint(best))) {
                 best = score;
                 chosen = expert;
             }
         }
+        // Valid scores are finite. Retire the winner in the selection scratch.
+        arena.data[selection + chosen] = 0xff800000u;
         arena.data[ids + slot] = chosen;
         uint prob = arena.data[probs + chosen];
         arena.data[weights + slot] = prob;

@@ -1,12 +1,104 @@
 {
   "schema_version": 2,
-  "date": "2026-12-12",
+  "date": "2026-12-13",
   "host": "Apple M4, 16 GiB RAM, macOS 27.2.1",
   "threads": 4,
   "rust_profile": "release-fast",
   "llama_commit": "e18d1b21505423004e48b85403e3c699407e97c1",
-  "scope": "Historical single-run wall times are retained separately from the final three-sample warm-server benchmark.",
+  "scope": "The 2026-12-13 warm HTTP comparison includes the opt-in resident graph. Older runs document prior builds and machine load.",
   "benchmark_suites": {
+    "q4_k_m_m4_server_20261213": {
+      "kind": "server_warm_http",
+      "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+      "server_sha256": "bfea35995b56be126552b3016bb4caf246cf45315f5c742d3736ed88aa019030",
+      "entrypoint": "/v1/chat/completions",
+      "prompt": "Explain photosynthesis in one short paragraph.",
+      "device": "Apple M4 via MoltenVK 1.4.2",
+      "kv": "f16",
+      "prefill_batch_size": 8,
+      "max_context": 512,
+      "prompt_tokens": 20,
+      "completion_tokens": 64,
+      "temperature": 0,
+      "seed": 42,
+      "enable_thinking": false,
+      "receipt": "target/minicpm5-oracle/resident-perf/cold-all.json",
+      "warmup": "One cold 1-token and one discarded 64-token request per process. Three alternating 1/64 pairs, median per length. External workload uncontrolled.",
+      "policies": {
+        "cpu": {
+          "warmup_one_seconds_including_upload": 7.142521957983263,
+          "one_seconds": 0.5729035409749486,
+          "full_seconds": 3.253173417004291,
+          "completion_tps": 19.673098170996024,
+          "decode_tps": 23.50509572317049,
+          "one_seconds_samples": [
+            0.5729035409749486,
+            0.5637120829778723,
+            0.5964620829909109
+          ],
+          "full_seconds_samples": [
+            3.080020790977869,
+            3.4672561670304276,
+            3.253173417004291
+          ],
+          "first_difference_from_cpu": null
+        },
+        "auto": {
+          "warmup_one_seconds_including_upload": 35.58248383295722,
+          "one_seconds": 4.218624874949455,
+          "full_seconds": 12.16279916698113,
+          "completion_tps": 5.26194662275963,
+          "decode_tps": 7.930339602844756,
+          "one_seconds_samples": [
+            5.179151874966919,
+            3.6819821250392124,
+            4.218624874949455
+          ],
+          "full_seconds_samples": [
+            12.16279916698113,
+            20.874341999995522,
+            9.837265082984231
+          ],
+          "first_difference_from_cpu": null
+        },
+        "vulkan": {
+          "warmup_one_seconds_including_upload": 42.52543749997858,
+          "one_seconds": 6.164749874966219,
+          "full_seconds": 11.714655000017956,
+          "completion_tps": 5.463242408752277,
+          "decode_tps": 11.35154540131219,
+          "one_seconds_samples": [
+            6.39314437500434,
+            6.164749874966219,
+            5.840383458009455
+          ],
+          "full_seconds_samples": [
+            11.714655000017956,
+            11.690629667020403,
+            12.191568791982718
+          ],
+          "first_difference_from_cpu": 185
+        },
+        "resident": {
+          "warmup_one_seconds_including_upload": 48.18375687499065,
+          "one_seconds": 3.694283665972762,
+          "full_seconds": 9.020903582975734,
+          "completion_tps": 7.0946329723311665,
+          "decode_tps": 11.827387908587067,
+          "one_seconds_samples": [
+            3.7710357909672894,
+            3.694283665972762,
+            3.4938612499972805
+          ],
+          "full_seconds_samples": [
+            8.890139875002205,
+            9.02272924996214,
+            9.020903582975734
+          ],
+          "first_difference_from_cpu": 185
+        }
+      }
+    },
     "q4_k_m_m4_server_hot_final_20261212": {
       "kind": "server_warm_http",
       "entrypoint": "/v1/chat/completions",

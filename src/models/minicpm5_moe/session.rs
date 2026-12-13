@@ -708,7 +708,7 @@ fn run_moe(
     let mut device_experts = false;
     #[cfg(feature = "vulkan")]
     if let Some(expert) = expert.as_mut() {
-        match expert.forward(layer, input, rows, cfg.experts, ids) {
+        match expert.forward(layer, input, rows, cfg, ids) {
             Ok(output) => {
                 work.routed[..output.len()].copy_from_slice(&output);
                 device_experts = true;
@@ -818,7 +818,13 @@ pub(super) fn select_experts(
     Ok(())
 }
 
-fn trace(name: &str, layer: Option<usize>, step: usize, shape: &[usize], values: &[f32]) {
+pub(super) fn trace(
+    name: &str,
+    layer: Option<usize>,
+    step: usize,
+    shape: &[usize],
+    values: &[f32],
+) {
     #[cfg(feature = "parity-trace")]
     if crate::parity_trace::enabled(name) {
         crate::parity_trace::report(crate::parity_trace::checkpoint_at(

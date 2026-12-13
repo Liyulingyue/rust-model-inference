@@ -2,6 +2,7 @@
 
 use super::{
     config::Config,
+    expert::{self, ExpertLayerBindings, GateUp},
     weights::{Ffn, Mlp, Model},
 };
 use crate::compute::{ComputePolicy, UsedBackend};
@@ -10,7 +11,7 @@ use crate::ops::kernel::Weight;
 use crate::vulkan::dense::UploadedBuffers;
 use crate::vulkan::ops::{
     f32_region, fill_rope_neox, region, ArenaRegion, CachedAttentionRegions, CachedAttentionShape,
-    ExpertSelection, GpuMatmulSpec, OperatorBindings, Qwen3Ops, SigmoidMoeRegions, TokenCommands,
+    GpuMatmulSpec, OperatorBindings, Qwen3Ops, SigmoidMoeRegions, TokenCommands,
 };
 use crate::vulkan::{GpuBuffer, VulkanContext, VulkanError};
 use std::{collections::HashMap, sync::Arc, time::Instant};
@@ -45,7 +46,7 @@ impl DeviceWeights {
             if let std::collections::hash_map::Entry::Vacant(slot) =
                 by_storage.entry(Self::key(bytes))
             {
-                slot.insert(buffers.upload(bytes)?);
+                slot.insert(buffers.upload_parallel(bytes)?);
             }
         }
         Ok(Self {
@@ -75,12 +76,6 @@ impl DeviceWeights {
 }
 
 #[derive(Clone, Copy)]
-enum GateUp {
-    Group(OperatorBindings),
-    Separate(OperatorBindings, OperatorBindings),
-}
-
-#[derive(Clone, Copy)]
 struct MlpBindings {
     gate_up: GateUp,
     down: OperatorBindings,
@@ -92,7 +87,7 @@ enum FfnBindings {
     Moe {
         router: OperatorBindings,
         bias: ArenaRegion,
-        routed: MlpBindings,
+        routed: ExpertLayerBindings,
         shared: Option<MlpBindings>,
     },
 }
@@ -169,11 +164,7 @@ impl Layout {
             .dense_width
             .max(cfg.shared_width)
             .max(multiply(cfg.selected, cfg.expert_width)?);
-        let widest_in = h
-            .max(cfg.query_width())
-            .max(cfg.dense_width)
-            .max(cfg.shared_width)
-            .max(cfg.expert_width);
+        let widest_in = h.max(cfg.query_width()).max(ff);
         // Keep a sticky router status word after the logits, so decoding
         // reads both in one transfer even after an unprojected prefill chunk.
         let logits = f32_region(
@@ -430,7 +421,11 @@ impl DeviceSession {
                     FfnBindings::Moe {
                         router: router.bind(&mut ops, &weights)?,
                         bias,
-                        routed: mlp,
+                        routed: ExpertLayerBindings::new(
+                            mlp.gate_up,
+                            mlp.down,
+                            plan.ffn.map(|m| m.spec),
+                        ),
                         shared: plan
                             .shared
                             .map(|mlp| bind_mlp(&mut ops, &weights, mlp))
@@ -448,6 +443,7 @@ impl DeviceSession {
             });
         }
         ops.write_f32(layout.router.bias, &biases)?;
+        ops.write_f32(layout.router.status, &[0.0])?;
         let output_norm = weights.norm(&mut ops, &model.weights.output_norm)?;
         let head = head.bind(&mut ops, &weights)?;
         let reused = cached.is_some();
@@ -494,8 +490,17 @@ impl DeviceSession {
         let mut commands = TokenCommands::begin(self.ops.context())?;
         let mut chunk_start = self.ops.recorded_dispatch_count();
         let mut has_routed_experts = false;
-        for (layer, &attention) in self.layers.iter().zip(&layout.attention_layers) {
-            self.maybe_flush(&mut commands, &mut chunk_start)?;
+        for (index, (layer, &attention)) in
+            self.layers.iter().zip(&layout.attention_layers).enumerate()
+        {
+            // The first chunk can fault in every expert buffer on a unified
+            // memory device. Bound each fence to one layer during first use.
+            if base == 0 && index > 0 {
+                commands.submit_and_reopen()?;
+                chunk_start = self.ops.recorded_dispatch_count();
+            } else {
+                self.maybe_flush(&mut commands, &mut chunk_start)?;
+            }
             self.ops.record_rms_norm_rows(
                 &commands,
                 layer.attn_norm,
@@ -524,7 +529,6 @@ impl DeviceSession {
                     h,
                     rows,
                     h,
-                    None,
                 )?;
             }
             self.ops.record_rope_neox_rows(
@@ -547,7 +551,6 @@ impl DeviceSession {
                 q,
                 rows,
                 q,
-                None,
             )?;
             self.ops
                 .record_add_rows(&commands, layout.hidden, layout.projected, h, rows)?;
@@ -591,7 +594,6 @@ impl DeviceSession {
                         h,
                         rows,
                         h,
-                        None,
                     )?;
                     self.ops.record_sigmoid_moe_route(
                         &commands,
@@ -602,7 +604,17 @@ impl DeviceSession {
                         cfg.normalize,
                         rows,
                     )?;
-                    self.record_experts(&mut commands, &mut chunk_start, routed, cfg, rows)?;
+                    expert::Layout {
+                        input: layout.norm,
+                        ids: regions.ids,
+                        gate: layout.gate,
+                        up: layout.up,
+                        routed: layout.routed,
+                        q8: layout.q8,
+                        scales: layout.scales,
+                        sums: layout.sums,
+                    }
+                    .record(&self.ops, &mut commands, &routed, cfg, rows)?;
                     if let Some(shared) = shared {
                         self.mlp(&commands, shared, layout.shared, cfg.shared_width, h, rows)?;
                     }
@@ -619,6 +631,20 @@ impl DeviceSession {
                     )?;
                     has_routed_experts = true;
                 }
+            }
+            #[cfg(feature = "parity-trace")]
+            if crate::parity_trace::enabled("minicpm5_moe.hidden") {
+                commands.submit_and_reopen()?;
+                let mut values = vec![0.0; rows * h];
+                self.ops.read_f32_into(layout.hidden, &mut values)?;
+                super::session::trace(
+                    "minicpm5_moe.hidden",
+                    Some(index),
+                    base,
+                    &[rows, h],
+                    &values,
+                );
+                chunk_start = self.ops.recorded_dispatch_count();
             }
         }
         let vocab = model.weights.head().n_out;
@@ -644,7 +670,6 @@ impl DeviceSession {
                 h,
                 1,
                 h,
-                None,
             )?;
         }
         commands.submit_and_wait()?;
@@ -687,7 +712,7 @@ impl DeviceSession {
         start: &mut usize,
     ) -> Result<(), VulkanError> {
         // Bound command batches on drivers that drop trailing dispatches.
-        if self.ops.recorded_dispatch_count() - *start >= 16 {
+        if self.ops.recorded_dispatch_count() - *start >= 48 {
             commands.submit_and_reopen()?;
             *start = self.ops.recorded_dispatch_count();
         }
@@ -704,26 +729,9 @@ impl DeviceSession {
         input_width: usize,
         rows: usize,
         input_stride: usize,
-        selection: Option<ExpertSelection>,
     ) -> Result<(), VulkanError> {
         let l = &self.layout;
-        if selection.is_none() {
-            return self.ops.record_weight_matmul_rows(
-                commands,
-                bindings,
-                input,
-                l.q8,
-                l.scales,
-                l.sums,
-                l.q8,
-                l.scales,
-                outputs,
-                input_width,
-                rows,
-                input_stride,
-            );
-        }
-        self.ops.record_selected_weight_matmul_rows(
+        self.ops.record_weight_matmul_rows(
             commands,
             bindings,
             input,
@@ -736,7 +744,6 @@ impl DeviceSession {
             input_width,
             rows,
             input_stride,
-            selection,
         )
     }
 
@@ -748,7 +755,6 @@ impl DeviceSession {
         outputs: [(ArenaRegion, usize, usize); 2],
         hidden: usize,
         rows: usize,
-        selection: Option<ExpertSelection>,
     ) -> Result<(), VulkanError> {
         match bindings {
             GateUp::Group(group) => self.project(
@@ -759,7 +765,6 @@ impl DeviceSession {
                 hidden,
                 rows,
                 hidden,
-                selection,
             ),
             GateUp::Separate(gate, up) => {
                 for (bindings, output) in [(gate, outputs[0]), (up, outputs[1])] {
@@ -771,7 +776,6 @@ impl DeviceSession {
                         hidden,
                         rows,
                         hidden,
-                        selection,
                     )?;
                 }
                 Ok(())
@@ -795,7 +799,6 @@ impl DeviceSession {
             [(l.gate, ffn, ffn * 4), (l.up, ffn, ffn * 4)],
             hidden,
             rows,
-            None,
         )?;
         self.ops
             .record_silu_mul_rows(commands, l.gate, l.up, ffn, rows)?;
@@ -807,60 +810,6 @@ impl DeviceSession {
             ffn,
             rows,
             ffn,
-            None,
         )
-    }
-
-    fn record_experts(
-        &self,
-        commands: &mut TokenCommands<'_>,
-        start: &mut usize,
-        bindings: MlpBindings,
-        cfg: &Config,
-        rows: usize,
-    ) -> Result<(), VulkanError> {
-        let l = &self.layout;
-        let h = cfg.hidden;
-        let width = cfg.expert_width;
-        let stride = cfg.selected * width;
-        let selection = |slot| {
-            Some(ExpertSelection {
-                ids: l.router.ids,
-                count: cfg.experts,
-                used: cfg.selected,
-                slot,
-            })
-        };
-        for slot in 0..cfg.selected {
-            self.maybe_flush(commands, start)?;
-            let offset = slot * width * 4;
-            self.gate_up(
-                commands,
-                bindings.gate_up,
-                [
-                    (l.gate.shifted(offset), width, stride * 4),
-                    (l.up.shifted(offset), width, stride * 4),
-                ],
-                h,
-                rows,
-                selection(slot),
-            )?;
-        }
-        self.ops
-            .record_silu_mul_rows(commands, l.gate, l.up, stride, rows)?;
-        for slot in 0..cfg.selected {
-            self.maybe_flush(commands, start)?;
-            self.project(
-                commands,
-                bindings.down,
-                l.gate.shifted(slot * width * 4),
-                &[(l.routed.shifted(slot * h * 4), h, cfg.selected * h * 4)],
-                width,
-                rows,
-                stride,
-                selection(slot),
-            )?;
-        }
-        Ok(())
     }
 }
