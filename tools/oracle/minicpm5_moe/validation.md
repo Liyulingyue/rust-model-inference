@@ -180,6 +180,14 @@ On IQ2_XXS with F16 KV, matching the ARM dot-product accumulation order reduced 
 
 The final resident F32 KV run with hidden-state tracing completed CLI, JSON and SSE with matching greedy IDs `[531,33,6093,33]`. All three stayed above tolerance. CLI reached worst RMSE 0.344900 and recorded 202 submissions including per-layer trace boundaries. See `resident-perf/verified-resident/summary.json` under the local oracle directory.
 
+### IQ2_XXS same-history replay
+
+On the IQ2_XXS F16 KV prompt `A` with IDs `[0,54]`, CPU and llama.cpp generated `[80942,7614]`. The host Vulkan scheduler generated `[7829,7069]`. Replaying 7829 in llama.cpp also yielded 7069. Host RMSE was 0.322752 and 0.310029 on the matching histories. Resident Vulkan generated `[80942,12149]` with RMSE 0.378772 and 0.360596. All four rows exceeded the lossy gate.
+
+On the last prefill row, hidden-state relative L2 against CPU first exceeded `1e-5` at zero-based layer 1 for resident Vulkan (0.001742) and layer 8 for host Vulkan (0.004167). Switching both Vulkan SwiGLU paths to the reference exponential moved the host discrepancy to layer 5 and changed the resident first token to 7829. That experiment was reverted. The layer traces locate the divergence within the model. The specific projection or reduction responsible remains unresolved.
+
+Local receipts in `target/minicpm5-oracle/resident-perf/` include `verified-iq2.jsonl`, `verified-iq2-host.jsonl`, `ref-cpu.jsonl`, `iq2-replay-host.request.json` and `iq2-replay-metrics.json`.
+
 ## Current server performance
 
 On Apple M4 with 16 GiB and MoltenVK 1.4.2, the release-fast server used official Q4_K_M, four threads, F16 KV, batch 8, 20 prompt tokens and 64 generated tokens. Each policy ran a cold one-token request, a 64-token warmup and three measured one-token and 64-token pairs. Completion throughput includes prefill. Estimated decode divides 63 by the difference between the two warm medians.
