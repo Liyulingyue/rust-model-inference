@@ -92,6 +92,17 @@ jobs:
       # this step does not claim to cover them.
       - name: The parity instrument's host still compiles
         run: cargo check --locked --features parity-trace --test inference_parity
+      # The one integration test file that is not in the integration
+      # suite's list: it is gated on the `parity-trace` feature, so
+      # without the feature it produces no test binary at all -- which
+      # means it was never compiled *or* run anywhere. With the feature
+      # its contract check runs without a checkpoint; only its two
+      # weighted reference traces stay ignored.
+      - name: The integration test that needs the parity-trace feature
+        env:
+          CI_SUITE_TARGETS: "--test nemotron3_nano_moe"
+          CI_SUITE_FEATURES: parity-trace
+        run: scripts/ci-suite.sh
 
   integration:
     name: Weight-free integration tests
@@ -558,3 +569,11 @@ jobs:
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
           test -n "$VK_DRIVER_FILES"
           CI_SUITE_FEATURES=vulkan scripts/ci-suite.sh
+      # The examples' own tests. `cargo test` does not run an example's
+      # tests -- an example is a different kind of target -- so the 15
+      # tests inside four examples were never compiled, let alone run.
+      # They are the checkers' own logic (a tolerance comparison, a
+      # benchmark summary, an argument parser), so a broken one of them
+      # means the tool the device work is measured with is wrong.
+      - name: The examples' own tests
+        run: scripts/ci-examples-suite.sh

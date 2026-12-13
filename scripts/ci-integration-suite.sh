@@ -21,7 +21,9 @@
 #
 # `tests/nemotron3_nano_moe.rs` is the one file that is not in the list:
 # it is gated on the `parity-trace` feature and produces no test binary
-# without it. CI compiles it separately, with the feature on.
+# without it. The suite job runs it separately, with the feature on: its
+# contract check needs no checkpoint, and only its two weighted reference
+# traces stay ignored.
 #
 # The list is the one the tests directory holds on 2026-12-12; a new file
 # under `tests/` has to be added here, or it is never compiled.

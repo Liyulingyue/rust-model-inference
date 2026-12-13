@@ -437,6 +437,7 @@ CPU 逐位一致。详见 `src/ops/quant/kquant_i32_first.rs` 与 git history �
 | `scripts/ci-suite.sh` | `scripts/ci-suite.sh` | 全量**单元**套件（lib + bin 目标）+ 逐测试重试（CI 的 `suite` job 与 Lavapipe 步骤） |
 | `scripts/ci-integration-suite.sh` | `scripts/ci-integration-suite.sh` | 191 个**无权重可跑**的集成测试（CI 的 `integration` job） |
 | `scripts/ci-python-suite.sh` | `scripts/ci-python-suite.sh` | **没被任何 job 跑过**的 `tools/` Python 测试：52 个 converter 文件 + 2 个相对导入的 oracle 目录（pytest）+ 26 个 oracle 目录（unittest discover）（CI 的 `python` job） |
+| `scripts/ci-examples-suite.sh` | `scripts/ci-examples-suite.sh` | 4 个 example 里的 **15 条测试**（`cargo test` 不跑 example 的测试）+ 清单对树的自查（CI 的 `vulkan` job） |
 | `parity_trace` feature | `src/parity_trace.rs` | SIMD/GPU vs scalar 运行时对照 |
 | `tests/quantized_inference.rs` | `tests/quantized_inference.rs` | 量化 dtype E2E 推理门禁 |
 | `tests/{qwen35,gemma4,nemotron_h,z_image,qwen_drive_vlm,...}_reference.rs` | `tests/` | 跨模型 Oracle 对齐 |
