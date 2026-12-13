@@ -2,19 +2,30 @@
 //! (optionally CDATA) or JSON, depending on the declared parameter type.
 
 use crate::core::tokenizer::{BPETokenizer, StreamingDecoder, Tokenizer};
-use crate::prompt::jinja::{encode_rendered_tokens, special_token_literals, JinjaChatTemplate};
+use crate::models::template_text::{TextTurn, ToolOutput, ToolOutputParser};
+use crate::prompt::{
+    jinja::{
+        encode_rendered_tokens, render_tokens, special_token_literals, ChatMessage,
+        JinjaChatTemplate,
+    },
+    tool::{validate_tools, Tool, ToolChoice},
+};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::ops::Range;
 
-pub(crate) const OPEN: &str = "<function name=\"";
+const OPEN: &str = "<function name=\"";
 const CLOSE: &str = "</function>";
 const PARAM_OPEN: &str = "<param name=\"";
 const PARAM_CLOSE: &str = "</param>";
 const CDATA_OPEN: &str = "<![CDATA[";
 const CDATA_CLOSE: &str = "]]>";
 const ATTRIBUTE_END: &str = "\">";
+const MAX_CALL_BYTES: usize = 1024 * 1024;
 
+/// Decode UTF-8 and retain the grammar's CONTROL pieces from the GGUF.
+/// No syntax is interpreted here; the same decoded text can be printed by
+/// the CLI or fed to [`Parser`] when the caller has tool declarations.
 pub(super) struct OutputDecoder<'a> {
     stream: StreamingDecoder<'a>,
     xml_controls: [Option<u32>; 4],
@@ -24,8 +35,17 @@ impl<'a> OutputDecoder<'a> {
     pub(super) fn new(tokenizer: &'a BPETokenizer) -> Self {
         // llama.cpp's MiniCPM5 grammar marks these pieces as preserved.
         // The official GGUF labels them CONTROL, so ordinary decoding drops them.
-        let xml_controls =
-            ["<function", CLOSE, "<param", PARAM_CLOSE].map(|literal| tokenizer.token_id(literal));
+        let opening_token = |tag: &str| {
+            tag.split_ascii_whitespace()
+                .next()
+                .and_then(|literal| tokenizer.token_id(literal))
+        };
+        let xml_controls = [
+            opening_token(OPEN),
+            tokenizer.token_id(CLOSE),
+            opening_token(PARAM_OPEN),
+            tokenizer.token_id(PARAM_CLOSE),
+        ];
         Self {
             stream: tokenizer.streaming_decoder(false),
             xml_controls,
@@ -42,16 +62,90 @@ impl<'a> OutputDecoder<'a> {
     }
 }
 
-pub(crate) fn render_prompt(
+pub(super) fn render_prompt(
     tokenizer: &dyn Tokenizer,
     template: &JinjaChatTemplate,
-    messages: &[Value],
-    tools: &[Value],
+    messages: &[TextTurn<'_>],
+    tools: &[Tool],
+    choice: &ToolChoice,
     thinking: bool,
 ) -> Result<Vec<u32>, String> {
+    if messages.is_empty() {
+        return Err("No messages provided".into());
+    }
+    if tools.is_empty()
+        && matches!(choice, ToolChoice::Auto | ToolChoice::None)
+        && !messages
+            .iter()
+            .any(|m| m.role == "tool" || m.call_id.is_some() || !m.calls.is_empty())
+    {
+        let turns = messages
+            .iter()
+            .map(|message| Ok(ChatMessage::text(role(message.role)?, message.text)))
+            .collect::<Result<Vec<_>, String>>()?;
+        return render_tokens(tokenizer, template, &turns, true, Some(thinking));
+    }
+
+    validate_tools(tools, choice, validate_name)?;
+    let mut turns = Vec::with_capacity(messages.len());
+    for message in messages {
+        let role = role(message.role)?;
+        if role != "assistant" && !message.calls.is_empty() {
+            return Err("Only assistant messages may contain tool calls".into());
+        }
+        if (role == "tool") != message.call_id.is_some() {
+            return Err("Only tool result messages must carry a call ID".into());
+        }
+        let mut turn = json!({"role":role, "content":message.text});
+        if !message.calls.is_empty() {
+            let mut calls = Vec::with_capacity(message.calls.len());
+            for call in message.calls {
+                validate_name(&call.name)?;
+                let tool = tools
+                    .iter()
+                    .find(|tool| tool.name == call.name)
+                    .ok_or_else(|| format!("Unknown tool function: {}", call.name))?;
+                let arguments = history_arguments(&call.arguments, &tool.parameters)?;
+                calls.push(json!({"type":"function", "id":call.id,
+                    "function":{"name":call.name,"arguments":arguments}}));
+            }
+            turn["tool_calls"] = json!(calls);
+        }
+        if let Some(id) = message.call_id {
+            turn["tool_call_id"] = json!(id);
+        }
+        turns.push(turn);
+    }
+    // The template handles auto selection. Other choices are guided through
+    // the prompt and checked against the generated calls.
+    if matches!(choice, ToolChoice::Required | ToolChoice::Named(_)) {
+        let instruction = "You must call at least one of the provided tools.";
+        if turns[0]["role"] == "system" {
+            let content = turns[0]["content"].as_str().unwrap_or_default();
+            turns[0]["content"] = json!(format!("{content}\n\n{instruction}"));
+        } else {
+            turns.insert(0, json!({"role":"system","content":instruction}));
+        }
+    }
+    let tools: Vec<_> = tools
+        .iter()
+        .filter(|tool| match choice {
+            ToolChoice::None => false,
+            ToolChoice::Named(name) => &tool.name == name,
+            _ => true,
+        })
+        .map(|tool| {
+            let mut function = json!({"name":tool.name});
+            if let Some(description) = &tool.description {
+                function["description"] = json!(description);
+            }
+            function["parameters"] = tool.parameters.clone();
+            json!({"type":"function","function":function})
+        })
+        .collect();
     let special = special_token_literals(tokenizer);
     let text = template.render_context(&json!({
-        "messages": messages,
+        "messages": turns,
         "tools": tools,
         "add_generation_prompt": true,
         "enable_thinking": thinking,
@@ -62,7 +156,15 @@ pub(crate) fn render_prompt(
     Ok(encode_rendered_tokens(tokenizer, &text))
 }
 
-pub(crate) fn validate_name(name: &str) -> Result<(), String> {
+fn role(name: &str) -> Result<&str, String> {
+    match name {
+        "developer" => Ok("system"),
+        "system" | "user" | "assistant" | "tool" => Ok(name),
+        _ => Err(format!("Unsupported message role: {name}")),
+    }
+}
+
+fn validate_name(name: &str) -> Result<(), String> {
     // The published template inserts names verbatim into quoted attributes.
     if name.is_empty()
         || name
@@ -74,17 +176,7 @@ pub(crate) fn validate_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn validate_attribute_names(name: &str, schema: &Value) -> Result<(), String> {
-    validate_name(name)?;
-    if let Some(fields) = schema.get("properties").and_then(Value::as_object) {
-        for name in fields.keys() {
-            validate_name(name)?;
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn history_arguments(
+fn history_arguments(
     arguments: &Value,
     schema: &Value,
 ) -> Result<serde_json::Map<String, Value>, String> {
@@ -206,16 +298,93 @@ fn parse_argument_value(raw: &str, schema: &Value) -> Result<Value, String> {
     }
 }
 
-pub(crate) struct ParsedCall {
-    pub(crate) name: String,
-    pub(crate) arguments: Value,
-    pub(crate) consumed: usize,
+/// Recognize model output as ordinary text or a bounded, complete call.
+#[derive(Default)]
+pub(super) struct Parser {
+    pending: String,
+    scanner: Option<Scanner>,
+}
+
+impl Parser {
+    pub(super) fn new(tools: &[Tool], choice: &ToolChoice) -> Result<Self, String> {
+        validate_tools(tools, choice, validate_name)?;
+        Ok(Self::default())
+    }
+}
+
+impl ToolOutputParser for Parser {
+    fn answer_prefix(&self) -> Option<&'static str> {
+        Some(OPEN)
+    }
+
+    fn push(
+        &mut self,
+        text: &str,
+        tools: &HashMap<String, Value>,
+        tools_enabled: bool,
+    ) -> Result<Vec<ToolOutput>, String> {
+        if tools.is_empty() {
+            return Ok(vec![ToolOutput::Text(text.to_owned())]);
+        }
+        self.pending.push_str(text);
+        let mut output = Vec::new();
+        loop {
+            if let Some(scanner) = &mut self.scanner {
+                let Some(call) = scanner.read_call(&self.pending, tools, MAX_CALL_BYTES)? else {
+                    break;
+                };
+                output.push(ToolOutput::Call {
+                    name: call.name,
+                    arguments: call.arguments,
+                });
+                self.pending.drain(..call.consumed);
+                self.scanner = None;
+            } else if let Some(start) = self.pending.find(OPEN) {
+                if !tools_enabled {
+                    return Err("Model generated a tool call while tools are disabled".into());
+                }
+                if start > 0 {
+                    output.push(ToolOutput::Text(self.pending[..start].to_owned()));
+                }
+                self.pending.drain(..start + OPEN.len());
+                self.scanner = Some(Scanner::default());
+            } else {
+                // A split opener stays private until it becomes a call or
+                // diverges from the grammar and can be emitted verbatim.
+                let keep = (1..OPEN.len())
+                    .rev()
+                    .find(|&n| self.pending.ends_with(&OPEN[..n]))
+                    .unwrap_or(0);
+                let end = self.pending.len() - keep;
+                if end > 0 {
+                    output.push(ToolOutput::Text(self.pending.drain(..end).collect()));
+                }
+                break;
+            }
+        }
+        Ok(output)
+    }
+
+    fn finish(&mut self) -> Result<String, String> {
+        if self.scanner.is_some() || self.pending.len() > 1 {
+            return Err("truncated tool call or delimiter at end of generation".into());
+        }
+        // A single '<' can end ordinary text. Longer pending prefixes can
+        // only be partial delimiters while tools are declared.
+        Ok(std::mem::take(&mut self.pending))
+    }
+}
+
+struct ParsedCall {
+    name: String,
+    arguments: Value,
+    consumed: usize,
 }
 
 /// Scan the buffered body of a call after [`OPEN`]. The cursor advances
 /// across chunks, with at most a delimiter-sized lookahead when one is split.
 #[derive(Default)]
-pub(crate) struct Scanner {
+struct Scanner {
     phase: Phase,
     cursor: usize,
     start: usize,
@@ -247,7 +416,7 @@ struct Call<'a> {
 }
 
 impl Scanner {
-    pub(crate) fn read_call(
+    fn read_call(
         &mut self,
         body: &str,
         tools: &HashMap<String, Value>,
@@ -280,7 +449,6 @@ impl Scanner {
                 .map_err(|error| format!("Tool parameter {key}: {error}"))?;
             arguments.insert(key.to_owned(), value);
         }
-        *self = Self::default();
         Ok(Some(ParsedCall {
             name: call.name.to_owned(),
             arguments: Value::Object(arguments),

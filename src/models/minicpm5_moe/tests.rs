@@ -227,6 +227,77 @@ fn tiny_model() -> Source {
     source
 }
 
+#[cfg(target_endian = "little")]
+pub(super) fn runtime_options(
+    threads: usize,
+    top_p: Option<f64>,
+) -> crate::app::text::RuntimeOptions {
+    use crate::core::tensor::MetaValueType;
+    use crate::core::tokenizer::BPETokenizer;
+
+    let mut source = tiny_model();
+    source.metadata.extend([
+        (
+            "tokenizer.ggml.model".into(),
+            MetaValue::String("gpt2".into()),
+        ),
+        (
+            "tokenizer.ggml.pre".into(),
+            MetaValue::String("minicpm5".into()),
+        ),
+        (
+            "tokenizer.ggml.tokens".into(),
+            MetaValue::Array(
+                MetaValueType::String,
+                [
+                    "a",
+                    "b",
+                    "c",
+                    "d",
+                    "e",
+                    "f",
+                    "g",
+                    "h",
+                    "i",
+                    "j",
+                    "</s>",
+                    "<|im_end|>",
+                ]
+                .map(|s| MetaValue::String(s.into()))
+                .to_vec(),
+            ),
+        ),
+        (
+            "tokenizer.ggml.token_type".into(),
+            MetaValue::Array(
+                MetaValueType::Uint32,
+                [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 3, 3]
+                    .map(MetaValue::Uint32)
+                    .to_vec(),
+            ),
+        ),
+        (
+            "tokenizer.ggml.merges".into(),
+            MetaValue::Array(MetaValueType::String, vec![]),
+        ),
+        ("tokenizer.ggml.eos_token_id".into(), MetaValue::Uint32(10)),
+    ]);
+    if let Some(top_p) = top_p {
+        source
+            .metadata
+            .insert("general.sampling.top_p".into(), MetaValue::Float64(top_p));
+    }
+    // Uniform logits make the retained nucleus size and the greedy tie deterministic.
+    source.add("output.weight", &[8, 12], |_| 0.0);
+    let tokenizer = BPETokenizer::from_gguf_metadata(|key| source.metadata(key).cloned()).unwrap();
+    crate::app::text::RuntimeOptions::from_model(
+        Arc::new(source),
+        Arc::new(ComputePool::new(threads)),
+        Arc::new(tokenizer),
+    )
+    .with_threads(threads)
+}
+
 fn all_dense_tiny_model() -> Source {
     let mut source = tiny_model();
     source.metadata.insert(

@@ -261,6 +261,20 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
 
 ## Medium Priority
 
+- [ ] **确定纯文本 HTTP 的请求体上限**。MiniCPM5-15B-A2.5B 使用 Axum 默认的 2 MiB 上限。
+      通用文本和媒体路由共用 32 MiB 上限，为 base64 媒体预留空间。根据长文本和工具历史的实际
+      负载确定纯文本上限，再补 `/v1/chat/completions`、`/v1/messages`、`/v1/responses` 和 JEV
+      的临界值回归。见 [PR #359 review](https://github.com/Liyulingyue/rust-model-inference/pull/359#issuecomment-7639023164)。
+- [ ] **复核 Q4_K/Q5_K 协作 kernel 的共享 decode 路径**。为一次提交处理所有选定专家，
+      push constants 由 22 个 `u32` 扩为 26 个，使用共享 pipeline layout 的 128 字节中的 104 字节。
+      常规单 token decode 由同一 recorder 写 26 个字，新增的专家字段清零。还需在真实 Q4_K/Q5_K
+      权重上跨旧模型和设备测数值及单 token 延迟，再评估是否沿用同一协作 kernel。
+      [契约和测试](../../tools/oracle/minicpm5_moe/validation.md#host-vulkan)
+- [ ] **复核低位量化 `Prepared` 的 Vulkan 分发**。MiniCPM5 显式为 Q2_K、Q3_K 和 IQ 权重
+      启用此路径，其他调用方仍使用原设备资格判定。已有 MoltenVK 算子夹具和 MiniCPM5 Q2_K
+      整模短样例，后者的全词表误差超限。还缺跨设备的真实模型数值和性能对照，尤其是 Q2_K 的
+      prefill/decode 形状下是否适合由 Auto 上设备。[覆盖范围](../../tools/oracle/minicpm5_moe/validation.md#host-vulkan)
+
 - [ ] **`_ggml` 的 SiLU 只在 aarch64 上逐位，x86 上的口径没写清楚** —
       ops/ 层的 `silu_ggml`（`src/ops/activation/silu.rs`）是 ggml 的**多项式** `exp`。
       实测它与上游的 **ARM NEON** 和 **x86 AVX2+FMA** 路径**逐位相同**

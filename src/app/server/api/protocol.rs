@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+pub use crate::prompt::tool::{Tool, ToolCall, ToolChoice};
+
 #[derive(Clone, Copy, Debug)]
 pub enum Protocol {
     Chat,
@@ -17,25 +19,6 @@ pub struct Message {
     pub images: Vec<crate::app::server::api::image_input::ImageRef>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Tool {
-    pub name: String,
-    pub description: Option<String>,
-    pub parameters: Value,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ToolCall {
-    pub id: String,
-    pub name: String,
-    pub arguments: Value,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub enum ToolChoice {
-    Auto,
-    None,
-    Required,
-    Named(String),
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Request {
     pub model: Option<String>,
     pub messages: Vec<Message>,
@@ -43,6 +26,7 @@ pub struct Request {
     pub choice: ToolChoice,
     pub max_tokens: usize,
     pub temperature: f32,
+    pub top_p: Option<f64>,
     pub stream: bool,
     pub include_usage: bool,
     pub stop: Vec<String>,
@@ -106,30 +90,46 @@ pub struct WireEvent {
 
 impl Protocol {
     pub fn parse(&self, body: &Value) -> Result<Request, String> {
-        self.parse_with_image_input(body, true)
+        self.parse_for_backend(body, false, false)
     }
 
-    pub(super) fn parse_text_only(&self, body: &Value) -> Result<Request, String> {
-        if body.get("audio").is_some_and(|v| !v.is_null())
-            || body
-                .get("modalities")
-                .is_some_and(|v| !v.is_null() && *v != json!(["text"]))
-        {
-            return Err("This model only supports the text modality".into());
-        }
-        for key in ["prediction", "functions", "function_call"] {
-            if body.get(key).is_some_and(|value| !value.is_null()) {
-                return Err(format!("This model does not support {key}"));
-            }
-        }
-        self.parse_with_image_input(body, false)
-    }
-
-    fn parse_with_image_input(&self, body: &Value, image_input: bool) -> Result<Request, String> {
+    pub(super) fn parse_for_backend(
+        &self,
+        body: &Value,
+        text_only: bool,
+        supports_top_p: bool,
+    ) -> Result<Request, String> {
         if !body.is_object() {
             return Err("request must be a JSON object".into());
         }
-        validate_options(body, *self)?;
+        if text_only {
+            if body.get("audio").is_some_and(|v| !v.is_null())
+                || body
+                    .get("modalities")
+                    .is_some_and(|v| !v.is_null() && *v != json!(["text"]))
+            {
+                return Err("This model only supports the text modality".into());
+            }
+            for key in ["prediction", "functions", "function_call"] {
+                if body.get(key).is_some_and(|value| !value.is_null()) {
+                    return Err(format!("This model does not support {key}"));
+                }
+            }
+        }
+        validate_options(body, *self, supports_top_p)?;
+        let top_p = if supports_top_p {
+            body.get("top_p")
+                .filter(|v| !v.is_null())
+                .map(|v| {
+                    v.as_f64()
+                        .filter(|&p| p > 0.0 && p <= 1.0)
+                        .ok_or("top_p must be a finite number in (0, 1]")
+                })
+                .transpose()?
+        } else {
+            None
+        };
+        let image_input = !text_only;
         let model = optional_string(body, "model")?;
         let previous_response_id = optional_string(body, "previous_response_id")?;
         if previous_response_id.is_some() && !matches!(self, Self::Responses) {
@@ -215,6 +215,7 @@ impl Protocol {
             choice,
             max_tokens,
             temperature: temperature as f32,
+            top_p,
             stream,
             include_usage,
             stop,
@@ -330,7 +331,7 @@ fn parse_stop(value: Option<&Value>) -> Result<Vec<String>, String> {
     }
     Ok(result)
 }
-fn validate_options(body: &Value, protocol: Protocol) -> Result<(), String> {
+fn validate_options(body: &Value, protocol: Protocol, supports_top_p: bool) -> Result<(), String> {
     // Permissive pass: log unsupported fields and keep going instead of
     // returning 400. Two tiers so the default log stays useful but a
     // `RUST_LOG=debug` operator can see everything.
@@ -347,6 +348,9 @@ fn validate_options(body: &Value, protocol: Protocol) -> Result<(), String> {
         ("frequency_penalty", 0.0),
         ("presence_penalty", 0.0),
     ] {
+        if key == "top_p" && supports_top_p {
+            continue;
+        }
         if let Some(v) = body.get(key).filter(|v| !v.is_null()) {
             if v.as_f64() != Some(default) {
                 log::warn!(
@@ -1509,6 +1513,47 @@ mod tests {
         assert!(Protocol::Chat.parse(&body).is_ok());
     }
     #[test]
+    fn top_p_is_optional_and_validated_only_for_supporting_backends() {
+        let messages = json!({"messages":[{"role":"user","content":"Hi"}]});
+        for (protocol, mut body) in [
+            (Protocol::Chat, messages.clone()),
+            (Protocol::Anthropic, messages),
+            (Protocol::Responses, json!({"input":"Hi"})),
+        ] {
+            assert_eq!(
+                protocol.parse_for_backend(&body, true, true).unwrap().top_p,
+                None
+            );
+            for (value, expected) in [
+                (Value::Null, None),
+                (json!(0.25), Some(0.25)),
+                (json!(1.0), Some(1.0)),
+                (json!(1e-100), Some(1e-100)),
+            ] {
+                body["top_p"] = value;
+                assert_eq!(
+                    protocol.parse_for_backend(&body, true, true).unwrap().top_p,
+                    expected
+                );
+                assert_eq!(protocol.parse(&body).unwrap().top_p, None);
+            }
+            for value in [
+                json!(0),
+                json!(-0.1),
+                json!(1.000_000_01),
+                json!("0.5"),
+                json!(true),
+            ] {
+                body["top_p"] = value;
+                assert!(protocol
+                    .parse_for_backend(&body, true, true)
+                    .unwrap_err()
+                    .starts_with("top_p"));
+                assert_eq!(protocol.parse(&body).unwrap().top_p, None);
+            }
+        }
+    }
+    #[test]
     fn chat_stream_has_role_tool_fragments_usage_and_done() {
         let e = events(Protocol::Chat, Finish::Tools);
         let first: Value = serde_json::from_str(&e[0].data).unwrap();
@@ -1793,7 +1838,9 @@ mod tests {
             ),
         ];
         for (protocol, request) in requests {
-            let error = protocol.parse_text_only(&request).unwrap_err();
+            let error = protocol
+                .parse_for_backend(&request, true, false)
+                .unwrap_err();
             assert!(
                 error.contains("does not support image input"),
                 "{protocol:?}: {error}"

@@ -309,6 +309,8 @@ struct TextBackend {
     /// Per-arch generation adapter. `None` = arch has no adapter yet; those
     /// models still load but `/v1/chat/completions` answers 501.
     runtime: Option<crate::ops::TextRuntimeHandle>,
+    /// Immutable sampling capability read at startup without locking the runtime per request.
+    default_top_p: Option<f64>,
     /// Input capabilities validated with the model's projectors at startup.
     media: Option<MediaCapabilities>,
     /// `TensorSource` for the loaded LLM. Used by the JEV scoring
@@ -2105,15 +2107,7 @@ fn build_text_from_source(
         source.metadata(k).cloned()
     })?);
     let template_text = crate::app::text::is_template_text_arch(&arch);
-    let threads = if template_text {
-        resolve_thread_count(
-            options.threads,
-            std::thread::available_parallelism().map_or(1, usize::from),
-        )
-    } else {
-        options.threads
-    };
-    let pool = Arc::new(ComputePool::new(threads));
+    let pool = Arc::new(ComputePool::new(options.threads));
     // Optional CLIP / Omni vision encoder. Only loaded when the user
     // passed `--mmproj`; the multimodal JEV endpoints
     // (`/v1/jev/image`, `/v1/jev/image_grouped`) refuse to operate
@@ -2168,7 +2162,7 @@ fn build_text_from_source(
     )
     .with_compute(options.compute_policy())
     .with_kv_format(options.kv_format)
-    .with_threads(threads)
+    .with_threads(options.threads)
     .with_max_context(options.effective_max_context())
     .with_prefill_batch_size(prefill_batch_size)
     .with_mtp_draft(options.effective_mtp_draft())
@@ -2179,14 +2173,13 @@ fn build_text_from_source(
     .with_audio_mmproj(audio_mmproj);
     // A requested draft that the runtime cannot build is a startup error.
     let ngram_requested = options.effective_ngram_draft() > 0;
-    let (runtime, context_length) = match crate::app::text::runtime::build_text_runtime_with_media(
-        &arch,
-        runtime_options,
-        media,
-    ) {
+    let runtime =
+        crate::app::text::runtime::build_text_runtime_with_media(&arch, runtime_options, media);
+    let (runtime, context_length, default_top_p) = match runtime {
         Ok(runtime) => {
             let context = runtime.context_length();
-            (Some(std::sync::Mutex::new(runtime)), context)
+            let default_top_p = runtime.default_top_p();
+            (Some(std::sync::Mutex::new(runtime)), context, default_top_p)
         }
         Err(error)
             if options.compute_policy() == crate::compute::ComputePolicy::Vulkan
@@ -2204,7 +2197,7 @@ fn build_text_from_source(
         }
         Err(error) => {
             log::info!("text runtime unavailable: {error}");
-            (None, 0)
+            (None, 0, None)
         }
     };
     // Built once: the `Options` and the compiled template below must always
@@ -2277,6 +2270,7 @@ fn build_text_from_source(
         prefill_batch_size,
         context_length,
         runtime,
+        default_top_p,
         media,
         source,
         model_path: Some(model_path),
@@ -2760,10 +2754,7 @@ pub fn run_server() {
         .route("/health", get(health))
         .route("/v1/models", get(list_models));
     router = match state.model.as_ref() {
-        Backend::Text(text) if crate::app::text::is_template_text_arch(&text.arch) => {
-            router.merge(api::text_routes())
-        }
-        Backend::Text(_) => router.merge(api::routes()),
+        Backend::Text(text) => router.merge(api::text_backend_routes(text)),
         Backend::Flung(_) => router.merge(flung::routes()),
         Backend::Video(_) => router.route(
             // 256 KiB covers the documented 65,536-byte prompt limit even in

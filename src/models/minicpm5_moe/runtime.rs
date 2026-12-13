@@ -38,7 +38,7 @@ pub(crate) struct MiniCpm5Runtime {
     policy: ComputePolicy,
     context: usize,
     batch: usize,
-    top_p: f32,
+    default_top_p: f32,
 }
 
 impl MiniCpm5Runtime {
@@ -59,7 +59,8 @@ impl MiniCpm5Runtime {
             return Err("MiniCPM5 requires EOS and <|im_end|> in its GGUF tokenizer".into());
         }
         let batch = checked_prefill_batch_size(Some(options.prefill_batch_size))?;
-        let top_p = options
+        // Keep the original f32 threshold for the model's default sampler.
+        let default_top_p = options
             .source
             .metadata("general.sampling.top_p")
             .and_then(MetaValue::to_f64)
@@ -67,19 +68,30 @@ impl MiniCpm5Runtime {
             .unwrap_or(0.95) as f32;
         let model = Model::load(options.source, options.tokenizer.vocab_size())?;
         let context = model.config.context.min(options.max_context);
+        // A shared pool built from --threads 0 is serial. Resolve MiniCPM5's
+        // automatic thread count here and reuse a suitably sized pool.
+        let threads = crate::app::cli::resolve_thread_count(
+            options.threads,
+            std::thread::available_parallelism().map_or(1, usize::from),
+        );
+        let pool = if options.pool.n_threads() == threads {
+            options.pool
+        } else {
+            Arc::new(ComputePool::new(threads))
+        };
         if options.compute == ComputePolicy::Vulkan {
             // Check eligibility at startup, without uploading the weights.
-            Session::check_vulkan(&model, options.pool.clone())?;
+            Session::check_vulkan(&model, pool.clone())?;
         }
         Ok(Self {
             model,
             tokenizer: options.tokenizer,
-            pool: options.pool,
+            pool,
             kv_format: options.kv_format,
             policy: options.compute,
             context,
             batch,
-            top_p,
+            default_top_p,
         })
     }
 
@@ -102,6 +114,10 @@ impl TextRuntime for MiniCpm5Runtime {
 
     fn context_length(&self) -> usize {
         self.context
+    }
+
+    fn default_top_p(&self) -> Option<f64> {
+        Some(f64::from(self.default_top_p))
     }
 
     fn validate_request(
@@ -157,6 +173,11 @@ impl TextRuntime for MiniCpm5Runtime {
         {
             return Err("invalid MiniCPM5 sampling parameters".into());
         }
+        let top_p = match sampling.top_p {
+            Some(p) if p > 0.0 && p <= 1.0 => p,
+            Some(_) => return Err("top_p must be a finite number in (0, 1]".into()),
+            None => f64::from(self.default_top_p),
+        };
         let mut generated = GeneratedText {
             text: String::new(),
             token_ids: Vec::new(),
@@ -176,11 +197,9 @@ impl TextRuntime for MiniCpm5Runtime {
         let mut stream = OutputDecoder::new(&self.tokenizer);
         let mut counts = HashMap::new();
         let mut rng = StdRng::seed_from_u64(sampling.seed.unwrap_or_else(rand::random));
-        // The shared request defaults use top_k=1/top_p=1 as placeholders.
-        // MiniCPM5 uses its published nucleus setting for temperature sampling.
         for step in 0..request.max_new_tokens {
             apply_repetition_penalty(&mut logits, &counts, sampling.repetition_penalty);
-            let id = sample(&logits, sampling.temperature, self.top_p, rng.gen())?;
+            let id = sample(&logits, sampling.temperature, top_p, rng.gen())?;
             trace_ids("minicpm5_moe.generated_id", &[id]);
             if stop_after_sample(id, step, request.max_new_tokens, false, eos_id, im_end)
                 == StepAction::StopEos
@@ -218,7 +237,7 @@ impl TextRuntime for MiniCpm5Runtime {
 pub(super) fn sample(
     logits: &[f32],
     temperature: f32,
-    top_p: f32,
+    top_p: f64,
     draw: f64,
 ) -> Result<u32, String> {
     let best = greedy_checked(logits)?;
@@ -230,7 +249,7 @@ pub(super) fn sample(
     if top_p < 1.0 {
         candidates.sort_unstable_by(|(i, a), (j, b)| b.total_cmp(a).then(i.cmp(j)));
         let mass = |logit: f32| (f64::from(logit) - peak).exp();
-        let target = f64::from(top_p) * logits.iter().copied().map(mass).sum::<f64>();
+        let target = top_p * logits.iter().copied().map(mass).sum::<f64>();
         let mut cumulative = 0.0;
         if let Some(last) = candidates.iter().position(|&(_, logit)| {
             cumulative += mass(logit);
@@ -262,4 +281,70 @@ fn trace_ids(name: &str, values: &[u32]) {
     }
     #[cfg(not(feature = "parity-trace"))]
     let _ = (name, values);
+}
+
+#[cfg(all(test, target_endian = "little"))]
+mod tests {
+    use super::super::tests::runtime_options;
+    use super::*;
+    use crate::ops::generation_runtime::CollectSink;
+
+    #[test]
+    fn runtime_resolves_zero_threads_and_reuses_an_explicit_pool() {
+        let available = std::thread::available_parallelism().map_or(1, usize::from);
+        let options = runtime_options(0, None);
+        assert_eq!(options.pool.n_threads(), 1);
+        let runtime = MiniCpm5Runtime::new(options).unwrap();
+        assert_eq!(
+            runtime.pool.n_threads(),
+            crate::app::resolve_thread_count(0, available)
+        );
+        drop(runtime);
+
+        let explicit = crate::app::cli::DEFAULT_THREAD_CAP + 1;
+        let options = runtime_options(explicit, None);
+        let pool = options.pool.clone();
+        let runtime = MiniCpm5Runtime::new(options).unwrap();
+        assert!(Arc::ptr_eq(&runtime.pool, &pool));
+        assert_eq!(runtime.pool.n_threads(), explicit);
+    }
+
+    #[test]
+    fn runtime_uses_explicit_nucleus_or_gguf_default_and_preserves_greedy_tokens() {
+        let options = runtime_options(1, Some(0.25));
+        let mut runtime = MiniCpm5Runtime::new(options).unwrap();
+        assert_eq!(runtime.default_top_p(), Some(0.25));
+        let mut request = GenerationRequest::new(vec![0], 1);
+        let seed = (0..1000)
+            .find(|&seed| (0.7..0.75).contains(&StdRng::seed_from_u64(seed).gen::<f64>()))
+            .unwrap();
+        request.sampling.seed = Some(seed);
+        let mut run = |temperature, top_p| {
+            request.sampling.temperature = temperature;
+            request.sampling.top_p = top_p;
+            runtime.generate(&request, &mut CollectSink::default())
+        };
+
+        for (top_p, token) in [(None, 2), (Some(0.01), 0), (Some(1.0), 8)] {
+            assert_eq!(run(1.0, top_p).unwrap().token_ids, [token]);
+            assert_eq!(run(0.0, top_p).unwrap().token_ids, [0]);
+        }
+        for invalid in [0.0, -0.1, 1.01, f64::INFINITY, f64::NAN] {
+            assert!(run(1.0, Some(invalid)).unwrap_err().starts_with("top_p"));
+        }
+
+        for metadata in [None, Some(-0.1)] {
+            let options = runtime_options(1, metadata);
+            let mut runtime = MiniCpm5Runtime::new(options).unwrap();
+            assert_eq!(runtime.default_top_p(), Some(f64::from(0.95_f32)));
+            request.sampling.top_p = None;
+            assert_eq!(
+                runtime
+                    .generate(&request, &mut CollectSink::default())
+                    .unwrap()
+                    .token_ids,
+                [8]
+            );
+        }
+    }
 }

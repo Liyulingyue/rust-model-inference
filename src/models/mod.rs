@@ -62,6 +62,7 @@ pub mod qwen_drive;
 pub mod sensenova_loop;
 pub mod sophon_realtime;
 pub mod spark;
+pub(crate) mod template_text;
 pub mod tessera;
 pub mod thx02;
 pub mod timestral;

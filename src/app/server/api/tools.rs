@@ -1,6 +1,6 @@
 use super::protocol::{Delta, Message, Tool, ToolCall, ToolChoice};
 use crate::core::tensor::TensorSource;
-use crate::models::minicpm5_moe::tool_xml;
+use crate::models::template_text::{self, TextTurn, ToolOutput, ToolOutputParser};
 use crate::{
     prompt::{build_qwen_chat_prompt, QwenMessage},
     BPETokenizer,
@@ -96,107 +96,7 @@ fn tag_name(name: &str) -> Result<(), String> {
 }
 
 fn validate_tools(tools: &[Tool], choice: &ToolChoice) -> Result<(), String> {
-    let mut names = std::collections::HashSet::new();
-    for tool in tools {
-        tag_name(&tool.name)?;
-        if !names.insert(tool.name.as_str()) {
-            return Err(format!("Duplicate tool definition: {}", tool.name));
-        }
-        if let Some(properties) = tool.parameters.get("properties").and_then(Value::as_object) {
-            for name in properties.keys() {
-                tag_name(name)?;
-            }
-        }
-    }
-    match choice {
-        ToolChoice::Required if tools.is_empty() => {
-            Err("Required tool choice needs a tool definition".into())
-        }
-        ToolChoice::Named(name) if !names.contains(name.as_str()) => {
-            Err(format!("Unknown named tool: {name}"))
-        }
-        _ => Ok(()),
-    }
-}
-
-fn validate_xml_tools(tools: &[Tool], choice: &ToolChoice) -> Result<(), String> {
-    validate_tools(tools, choice)?;
-    for tool in tools {
-        tool_xml::validate_attribute_names(&tool.name, &tool.parameters)?;
-    }
-    Ok(())
-}
-
-fn build_xml_prompt(
-    tokenizer: &BPETokenizer,
-    template: &crate::prompt::jinja::JinjaChatTemplate,
-    messages: &[Message],
-    tools: &[Tool],
-    choice: &ToolChoice,
-    thinking: bool,
-) -> Result<Vec<u32>, String> {
-    validate_xml_tools(tools, choice)?;
-    let mut turns = Vec::with_capacity(messages.len());
-    for message in messages {
-        let role = match message.role.as_str() {
-            "developer" => "system",
-            role @ ("system" | "user" | "assistant" | "tool") => role,
-            role => return Err(format!("Unsupported message role: {role}")),
-        };
-        if role != "assistant" && !message.calls.is_empty() {
-            return Err("Only assistant messages may contain tool calls".into());
-        }
-        if (role == "tool") != message.call_id.is_some() {
-            return Err("Only tool result messages must carry a call ID".into());
-        }
-        let mut turn = json!({"role":role, "content":message.text});
-        if !message.calls.is_empty() {
-            let mut calls = Vec::with_capacity(message.calls.len());
-            for call in &message.calls {
-                tool_xml::validate_name(&call.name)?;
-                let tool = tools
-                    .iter()
-                    .find(|tool| tool.name == call.name)
-                    .ok_or_else(|| format!("Unknown tool function: {}", call.name))?;
-                let arguments = tool_xml::history_arguments(&call.arguments, &tool.parameters)?;
-                calls.push(json!({"type":"function", "id":call.id,
-                    "function":{"name":call.name,"arguments":arguments}}));
-            }
-            turn["tool_calls"] = json!(calls);
-        }
-        if let Some(id) = &message.call_id {
-            turn["tool_call_id"] = json!(id);
-        }
-        turns.push(turn);
-    }
-    // The official template handles auto selection. Required/named choices
-    // also need an instruction because this API has no sampling grammar.
-    if matches!(choice, ToolChoice::Required | ToolChoice::Named(_)) {
-        let instruction = "You must call at least one of the provided tools.";
-        if turns[0]["role"] == "system" {
-            let content = turns[0]["content"].as_str().unwrap_or_default();
-            turns[0]["content"] = json!(format!("{content}\n\n{instruction}"));
-        } else {
-            turns.insert(0, json!({"role":"system","content":instruction}));
-        }
-    }
-    let tools: Vec<_> = tools
-        .iter()
-        .filter(|tool| match choice {
-            ToolChoice::None => false,
-            ToolChoice::Named(name) => &tool.name == name,
-            _ => true,
-        })
-        .map(|tool| {
-            let mut function = json!({"name":tool.name});
-            if let Some(description) = &tool.description {
-                function["description"] = json!(description);
-            }
-            function["parameters"] = tool.parameters.clone();
-            json!({"type":"function","function":function})
-        })
-        .collect();
-    tool_xml::render_prompt(tokenizer, template, &turns, &tools, thinking)
+    crate::prompt::tool::validate_tools(tools, choice, tag_name)
 }
 
 pub fn build_prompt(
@@ -212,7 +112,7 @@ pub fn build_prompt(
     // re-resolving keeps a server request from recompiling the template.
     compiled_jinja: Option<&crate::prompt::jinja::JinjaChatTemplate>,
 ) -> Result<(Vec<u32>, Vec<Vec<u8>>), String> {
-    if arch == crate::models::minicpm5_moe::ARCH {
+    if let Some(model) = template_text::for_arch(arch) {
         if messages.iter().any(|m| !m.images.is_empty()) {
             return Err(format!("Architecture {arch} does not support image input"));
         }
@@ -220,41 +120,17 @@ pub fn build_prompt(
             return Err("No messages provided".into());
         }
         let template = compiled_jinja.ok_or("Text runtime requires a compiled chat template")?;
-        if !tools.is_empty()
-            || !matches!(choice, ToolChoice::Auto | ToolChoice::None)
-            || messages
-                .iter()
-                .any(|m| m.role == "tool" || m.call_id.is_some() || !m.calls.is_empty())
-        {
-            let ids = build_xml_prompt(
-                tokenizer,
-                template,
-                messages,
-                tools,
-                choice,
-                enable_thinking.unwrap_or(false),
-            )?;
-            return Ok((ids, Vec::new()));
-        }
         let turns: Vec<_> = messages
             .iter()
-            .map(|message| {
-                let role = match message.role.as_str() {
-                    "developer" => "system",
-                    role @ ("system" | "user" | "assistant") => role,
-                    role => return Err(format!("Unsupported message role: {role}")),
-                };
-                Ok(crate::prompt::jinja::ChatMessage::text(role, &message.text))
+            .map(|message| TextTurn {
+                role: &message.role,
+                text: &message.text,
+                calls: &message.calls,
+                call_id: message.call_id.as_deref(),
             })
-            .collect::<Result<_, String>>()?;
-        // Keep direct-answer mode the default on both CLI and HTTP.
-        let ids = crate::prompt::jinja::render_tokens(
-            tokenizer,
-            template,
-            &turns,
-            true,
-            Some(enable_thinking.unwrap_or(false)),
-        )?;
+            .collect();
+        let ids =
+            model.render_prompt(tokenizer, template, &turns, tools, choice, enable_thinking)?;
         return Ok((ids, Vec::new()));
     }
     if arch == "aion_instruct" {
@@ -1075,7 +951,7 @@ pub struct OutputParser {
     open: &'static str,
     close: &'static str,
     markers: &'static [&'static str],
-    xml: Option<tool_xml::Scanner>,
+    model_parser: Option<Box<dyn ToolOutputParser>>,
     qwen35: bool,
     tools: HashMap<String, Value>,
     choice: ToolChoice,
@@ -1094,43 +970,44 @@ pub struct OutputParser {
 impl OutputParser {
     pub fn new(arch: &str, tools: &[Tool], choice: &ToolChoice) -> Self {
         let ocr = arch == crate::models::unlimited_ocr::MODEL_TYPE;
-        let uses_xml = arch == crate::models::minicpm5_moe::ARCH;
-        let plain_text = ocr || (uses_xml && tools.is_empty());
+        let model = template_text::for_arch(arch);
         // Inkling 2 spells a tool call out with its own markers, so the
         // runtime reports the call instead of the text carrying it: nothing
         // has to be scanned out of the stream.
         let structured_calls = crate::models::inkling2::is_arch(arch);
-        let (open, close, markers): (_, _, &'static [&'static str]) = if uses_xml {
-            (tool_xml::OPEN, "", &[tool_xml::OPEN])
-        } else if arch == "aion_instruct" {
+        let (open, close, markers) = if arch == "aion_instruct" {
             (AION_OPEN, AION_CLOSE, AION_MARKERS)
         } else {
             (OPEN, CLOSE, MARKERS)
         };
-        let arch_kind = if ocr || uses_xml {
+        let arch_kind = if ocr || model.is_some() {
             Ok(false)
         } else {
             is_qwen35(arch)
         };
-        let error = arch_kind.as_ref().err().cloned().or_else(|| {
-            if uses_xml {
-                validate_xml_tools(tools, choice)
-            } else {
-                validate_tools(tools, choice)
-            }
-            .err()
-        });
-        let error = error.or_else(|| {
-            (ocr && (!tools.is_empty() || !matches!(choice, ToolChoice::Auto | ToolChoice::None)))
-                .then(|| "Unlimited-OCR does not support tools".into())
-        });
+        let parser = match model {
+            Some(model) => model.tool_parser(tools, choice).map(Some),
+            None => arch_kind.clone().and_then(|_| {
+                validate_tools(tools, choice)?;
+                if ocr
+                    && (!tools.is_empty() || !matches!(choice, ToolChoice::Auto | ToolChoice::None))
+                {
+                    return Err("Unlimited-OCR does not support tools".into());
+                }
+                Ok(None)
+            }),
+        };
+        let (model_parser, error) = match parser {
+            Ok(parser) => (parser, None),
+            Err(error) => (None, Some(error)),
+        };
         Self {
-            plain_text,
+            plain_text: ocr,
             structured_calls,
             open,
             close,
             markers,
-            xml: uses_xml.then(tool_xml::Scanner::default),
+            model_parser,
             qwen35: arch_kind.unwrap_or(false),
             tools: tools
                 .iter()
@@ -1210,24 +1087,38 @@ impl OutputParser {
         if self.finished {
             return Err("Output parser already finished".into());
         }
-        if self.plain_text {
-            let mut deltas = Vec::new();
-            self.emit_text(text.to_owned(), &mut deltas)?;
-            return Ok(deltas);
-        }
-        if self.structured_calls {
+        if self.plain_text || self.structured_calls {
             // The tool call never travels through the text: the runtime
             // reports it through `push_tool_call`.
             let mut deltas = Vec::new();
             self.emit_text(text.to_owned(), &mut deltas)?;
             return Ok(deltas);
         }
-        self.pending.push_str(text);
-        let result = self.drain();
+        let result = if self.model_parser.is_some() {
+            self.push_model_text(text)
+        } else {
+            self.pending.push_str(text);
+            self.drain()
+        };
         if let Err(error) = &result {
             self.error = Some(error.clone());
         }
         result
+    }
+
+    fn push_model_text(&mut self, text: &str) -> Result<Vec<Delta>, String> {
+        let parser = self.model_parser.as_mut().expect("model parser selected");
+        let tools_enabled = !matches!(self.choice, ToolChoice::None);
+        let mut deltas = Vec::new();
+        for output in parser.push(text, &self.tools, tools_enabled)? {
+            match output {
+                ToolOutput::Text(text) => self.emit_text(text, &mut deltas)?,
+                ToolOutput::Call { name, arguments } => {
+                    deltas.extend(self.push_tool_call(&name, &arguments)?);
+                }
+            }
+        }
+        Ok(deltas)
     }
 
     pub fn finish(&mut self) -> Result<Vec<Delta>, String> {
@@ -1238,20 +1129,23 @@ impl OutputParser {
             return Ok(vec![]);
         }
         let result = (|| {
-            let mut deltas = self.drain()?;
-            if !self.structured_calls
-                && (self.in_call
+            let mut deltas = Vec::new();
+            if let Some(parser) = &mut self.model_parser {
+                let tail = parser.finish()?;
+                self.emit_text(tail, &mut deltas)?;
+            } else if !self.plain_text && !self.structured_calls {
+                deltas = self.drain()?;
+                if self.in_call
                     || (self.pending.len() > 1
                         && self
                             .markers
                             .iter()
-                            .any(|tag| tag.starts_with(self.pending.as_str()))))
-            {
-                return Err("truncated tool call or delimiter at end of generation".into());
-            }
-            if !self.pending.is_empty() {
-                let text = std::mem::take(&mut self.pending);
-                self.emit_text(text, &mut deltas)?;
+                            .any(|tag| tag.starts_with(self.pending.as_str())))
+                {
+                    return Err("truncated tool call or delimiter at end of generation".into());
+                }
+                let tail = std::mem::take(&mut self.pending);
+                self.emit_text(tail, &mut deltas)?;
             }
             match &self.choice {
                 ToolChoice::Required if self.calls.is_empty() => {
@@ -1284,7 +1178,7 @@ impl OutputParser {
     }
 
     pub(super) fn answer_prefix(&self) -> Option<&'static str> {
-        self.xml.as_ref().map(|_| self.open)
+        self.model_parser.as_ref()?.answer_prefix()
     }
 
     fn emit_text(&mut self, text: String, deltas: &mut Vec<Delta>) -> Result<(), String> {
@@ -1307,16 +1201,6 @@ impl OutputParser {
         let mut deltas = vec![];
         loop {
             if self.in_call {
-                if let Some(xml) = self.xml.as_mut() {
-                    let Some(call) = xml.read_call(&self.pending, &self.tools, MAX_CALL_BYTES)?
-                    else {
-                        break;
-                    };
-                    deltas.extend(self.push_tool_call(&call.name, &call.arguments)?);
-                    self.pending.drain(..call.consumed);
-                    self.in_call = false;
-                    continue;
-                }
                 if let Some(end) = self.call_close() {
                     if end > MAX_CALL_BYTES {
                         return Err("Tool call exceeds the 1 MiB parse limit".into());

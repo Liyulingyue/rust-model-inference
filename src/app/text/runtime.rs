@@ -251,7 +251,7 @@ pub fn validate_dspark_arch(arch: &str) -> Result<(), String> {
 /// The architectures that use the plain-text Jinja transport and the shared
 /// runtime-backed JEV scorer.
 pub fn is_template_text_arch(arch: &str) -> bool {
-    arch == crate::models::minicpm5_moe::ARCH
+    crate::models::template_text::for_arch(arch).is_some()
 }
 
 pub(crate) fn resolve_text_template(
@@ -259,7 +259,7 @@ pub(crate) fn resolve_text_template(
     source: &dyn TensorSource,
     options: &crate::prompt::jinja::Options,
 ) -> Result<Option<crate::prompt::jinja::JinjaChatTemplate>, String> {
-    if is_template_text_arch(arch) {
+    if let Some(model) = crate::models::template_text::for_arch(arch) {
         let template_override = options
             .file
             .as_deref()
@@ -270,13 +270,14 @@ pub(crate) fn resolve_text_template(
                     .map_err(|error| format!("cannot read chat template {origin}: {error}"))
             })
             .transpose()?;
-        return crate::models::minicpm5_moe::load_template(
-            source,
-            template_override
-                .as_ref()
-                .map(|(template, origin)| (template.as_str(), origin.as_str())),
-        )
-        .map(Some);
+        return model
+            .load_template(
+                source,
+                template_override
+                    .as_ref()
+                    .map(|(template, origin)| (template.as_str(), origin.as_str())),
+            )
+            .map(Some);
     }
     options.resolve(&|key| source.metadata(key).cloned())
 }
@@ -379,8 +380,8 @@ pub(crate) fn build_text_runtime_with_media(
         Box::new(Lfm2MoeTextRuntime::new(options)?)
     } else if arch == "aion_instruct" {
         Box::new(crate::models::aion::runtime::AionTextRuntime::new(options)?)
-    } else if arch == crate::models::minicpm5_moe::ARCH {
-        Box::new(crate::models::minicpm5_moe::MiniCpm5Runtime::new(options)?)
+    } else if let Some(model) = crate::models::template_text::for_arch(arch) {
+        model.build_runtime(options)?
     } else if crate::models::inkling2::is_arch(arch) {
         Box::new(crate::models::inkling2::runtime::InklingTextRuntime::new(
             options,
@@ -426,6 +427,9 @@ impl TextRuntime for ComputeTextRuntime {
     }
     fn context_length(&self) -> usize {
         self.inner.context_length()
+    }
+    fn default_top_p(&self) -> Option<f64> {
+        self.inner.default_top_p()
     }
     fn validate_temperature(&self, temperature: f32) -> Result<(), String> {
         self.inner.validate_temperature(temperature)
