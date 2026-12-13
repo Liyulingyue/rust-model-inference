@@ -102,10 +102,10 @@ for filter in "${filters[@]}"; do
            inlist { inlist = 0 }' "$log" | sort -u | head -8 | paste -sd', '
     )
     panic=$(
-      grep -A 1 -m1 -E "panicked at" "$log" |
+      grep -A 4 -m1 -E "panicked at" "$log" |
         tr '\n' ' ' | tr -s ' ' |
         sed -E "s/thread '[^']*' panicked at/panicked at/" |
-        cut -c1-240 | sed 's/^ *//; s/ *$//'
+        cut -c1-300 | sed 's/^ *//; s/ *$//'
     )
     echo "::error::$filter failed under the emulator: ${failed_tests:-see the log}${panic:+ | $panic}"
     status=1
