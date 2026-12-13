@@ -43,6 +43,9 @@ const Q8_MATMUL_GROUPED_TILED_WIDE_ADD_SHADER: &[u8] =
 const F16_MATMUL_TILED_SHADER: &[u8] = include_bytes!("../../shaders/bin/f16_matmul_tiled.spv");
 const FLOAT_MATMUL_TILED_SHADER: &[u8] = include_bytes!("../../shaders/bin/float_matmul_tiled.spv");
 const ATTENTION_ONLINE_SHADER: &[u8] = include_bytes!("../../shaders/bin/attention_online.spv");
+/// The variant whose warps share one staged copy of the keys and values.
+const ATTENTION_ONLINE_MULTI_SHADER: &[u8] =
+    include_bytes!("../../shaders/bin/attention_online_multi.spv");
 const ATTENTION_ONLINE_WIDE_SHADER: &[u8] =
     include_bytes!("../../shaders/bin/attention_online_wide.spv");
 const CONV3D_TILED_SHADER: &[u8] = include_bytes!("../../shaders/bin/conv3d_tiled.spv");
@@ -415,6 +418,7 @@ const Q4_0_FOLDED_MATMUL: usize = 97;
 /// The unfused Q4_0 accumulate. It is appended to the operator table, so it
 /// takes the next index.
 const Q4_0_MATMUL_TILED_ADD: usize = 98;
+const ATTENTION_ONLINE_MULTI: usize = 99;
 
 fn silu_exp_mode(approximate: bool) -> u32 {
     if !approximate {
@@ -449,6 +453,29 @@ pub(crate) fn require_tiled_attention(context: &VulkanContext) -> Result<(), Vul
         ));
     }
     Ok(())
+}
+
+/// The narrow online attention kernel's workgroup shapes.
+///
+/// `ONLINE_WARPS` and `ONLINE_QUERIES` describe the plain kernel, whose one
+/// warp owns sixteen queries. `ONLINE_MULTI_WARPS` and `ONLINE_MULTI_QUERIES`
+/// describe the variant whose warps share one staged copy of the keys and
+/// values, which reads the history once for forty-eight queries instead of
+/// sixteen. Keep both in step with the entry points in `shaders/glsl/`: the
+/// shader bakes them in, and the dispatch has to cover the same number of
+/// queries per workgroup.
+pub(crate) const ONLINE_WARPS: usize = 1;
+pub(crate) const ONLINE_QUERIES: usize = 16;
+pub(crate) const ONLINE_MULTI_WARPS: usize = 6;
+pub(crate) const ONLINE_MULTI_QUERIES: usize = 8;
+
+/// The workgroup memory the online kernel needs.
+///
+/// The query stage and the scores are per warp; the staged keys and values
+/// are shared by every warp of the workgroup.
+pub(crate) fn online_shared_bytes(warps: usize, queries: usize) -> usize {
+    let group = warps * queries;
+    group * 128 * 4 + 1024 * 16 + group * 32 * 4 + group * 3 * 4
 }
 
 pub(crate) fn require_online_attention(context: &VulkanContext) -> Result<(), VulkanError> {
@@ -609,6 +636,7 @@ const OPERATOR_SHADER_NAMES: [&str; OPERATOR_SHADERS.len()] = [
     "qwen35_attention_online",
     "q4_0_folded_matmul",
     "q4_0_matmul_tiled_dp4a_add",
+    "attention_online_multi",
 ];
 
 /// True when the ordered dispatch log is being collected.
@@ -734,7 +762,7 @@ pub fn dump_dispatch_trace() {
     }
 }
 
-const OPERATOR_SHADERS: [&[u8]; 99] = [
+const OPERATOR_SHADERS: [&[u8]; 100] = [
     QUANTIZE_Q8_0_SHADER,
     QUANTIZE_Q8_K_SHADER,
     Q8_MATMUL_GROUPED_SHADER,
@@ -834,6 +862,7 @@ const OPERATOR_SHADERS: [&[u8]; 99] = [
     QWEN35_ATTENTION_ONLINE_SHADER,
     Q4_0_FOLDED_MATMUL_SHADER,
     Q4_0_MATMUL_TILED_ADD_SHADER,
+    ATTENTION_ONLINE_MULTI_SHADER,
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -4238,6 +4267,40 @@ impl Qwen3Ops<'_> {
         round_f16: bool,
     ) -> Result<(), VulkanError> {
         require_online_attention(self.context)?;
+        // The narrow kernel's workgroup shape. The shader bakes it in as a
+        // compile-time constant, so the dispatch has to agree with it.
+        //
+        // The multi-warp variant reads the key and value history once for
+        // forty-eight queries instead of sixteen, which is where its speed
+        // comes from, but it needs more workgroup memory. A device that
+        // cannot afford it takes the plain kernel.
+        let (pipeline, queries_per_group, shared_bytes) = if spec.head_dim <= 128 {
+            let multi = online_shared_bytes(ONLINE_MULTI_WARPS, ONLINE_MULTI_QUERIES);
+            if self.context.limits.max_compute_shared_memory_size >= multi as u32 {
+                (
+                    ATTENTION_ONLINE_MULTI,
+                    ONLINE_MULTI_WARPS * ONLINE_MULTI_QUERIES,
+                    multi,
+                )
+            } else {
+                (
+                    ATTENTION_ONLINE,
+                    ONLINE_WARPS * ONLINE_QUERIES,
+                    online_shared_bytes(ONLINE_WARPS, ONLINE_QUERIES),
+                )
+            }
+        } else {
+            (
+                ATTENTION_ONLINE_WIDE,
+                8,
+                online_shared_bytes(1, 8) + 32 * 129 * 4,
+            )
+        };
+        if self.context.limits.max_compute_shared_memory_size < shared_bytes as u32 {
+            return Err(VulkanError::UnsupportedShape(format!(
+                "online attention needs {shared_bytes} bytes of workgroup memory"
+            )));
+        }
         if spec.query_tokens == 0
             || spec.key_tokens == 0
             || spec.head_dim == 0
@@ -4279,22 +4342,11 @@ impl Qwen3Ops<'_> {
             u32::from(round_f16),
         ];
         let dispatch = row_dispatch(
-            spec.query_tokens
-                .div_ceil(if spec.head_dim <= 128 { 16 } else { 8 }),
+            spec.query_tokens.div_ceil(queries_per_group),
             spec.query_heads,
             &self.context.limits,
         )?;
-        self.record_linear_dispatch(
-            commands,
-            if spec.head_dim <= 128 {
-                ATTENTION_ONLINE
-            } else {
-                ATTENTION_ONLINE_WIDE
-            },
-            self.arena_bindings,
-            &push,
-            dispatch,
-        );
+        self.record_linear_dispatch(commands, pipeline, self.arena_bindings, &push, dispatch);
         Ok(())
     }
 }
@@ -4562,6 +4614,9 @@ pub(crate) fn build_operator_pipelines(
                     index,
                     ATTENTION_ONLINE | ATTENTION_ONLINE_WIDE | QWEN35_ATTENTION_ONLINE
                 ) && require_online_attention(context).is_err())
+                || (index == ATTENTION_ONLINE_MULTI
+                    && context.limits.max_compute_shared_memory_size
+                        < online_shared_bytes(ONLINE_MULTI_WARPS, ONLINE_MULTI_QUERIES) as u32)
             {
                 // Callers check the device limits before recording these slots.
                 ATTENTION_SCORES_SHADER
@@ -13659,6 +13714,11 @@ mod tests {
                 ATTENTION_ONLINE,
                 "attention_online",
                 ATTENTION_ONLINE_SHADER,
+            ),
+            (
+                ATTENTION_ONLINE_MULTI,
+                "attention_online_multi",
+                ATTENTION_ONLINE_MULTI_SHADER,
             ),
             (CONV3D_TILED, "conv3d_tiled", CONV3D_TILED_SHADER),
             (

@@ -471,8 +471,9 @@ Q8 主栈、F16 refiner 与 QKV），**GPU 路径从来就不是逐位精确的*
 #### ⚠️ 在线 softmax 的 attention 默认关（这是数值契约变更，不是性能开关）
 
 `RMI_ZIMAGE_ONLINE_ATTENTION=1` 让 DiT 的 attention 走**在线 softmax** 的融合
-kernel（`shaders/glsl/attention_online.comp`）：它**不物化 score 矩阵**，一次
-dispatch 里把「算分数 → softmax → 取 value」做完。
+kernel（`shaders/glsl/attention_online.comp` 及其多 warp 变体
+`attention_online_multi.comp`）：它**不物化 score 矩阵**，一次 dispatch 里把
+「算分数 → softmax → 取 value」做完。
 
 为什么值得做：score 矩阵是 `rows × heads × rows` 的 f32 —— 4096 token 时
 **2.01 GiB**，每个 block 要走四趟（写分数、softmax 读+写、values 再读），
@@ -500,17 +501,24 @@ GPU 路径本来就有偏差之内，没有新增代价。实测 **34.21 dB > 33
 | | attention | denoise | 端到端 |
 |---|---:|---:|---:|
 | 两趟（`=0`） | 10 580 ms | 39 684 ms | 43 293 ms |
-| **在线（`=1`）** | **7 059 ms** | **36 219 ms** | **39 748 ms** |
-| | **−33.3%** | **−8.7%** | **−8.2%** |
+| **在线（`=1`）** | **1 951 ms** | **30 759 ms** | **34 267 ms** |
+| | **−81.6%** | **−22.5%** | **−20.9%** |
 
 开关未设时 PNG 的 md5 与历史一致（`e00a8c9c644f`），**默认路径逐位不变**。
+
+在线 kernel 的快慢取决于设备给多少**共享内存**：它把 K/V 缓存搬进共享内存给
+整个 workgroup 的 warp 共用，共享得越多，K/V 的流量摊得越薄。设备至少给
+47 KiB 时用多 warp 的变体（attention 再快 3.6 倍），给得更少时用单 warp 的变体
+（与上一版一样快），再少就自动回退到两趟路径。**两个变体的输出逐位相同。**
 
 差异的来源：在线 kernel 用 running max + rescale 的归约顺序，用 GLSL 的 `exp`
 而不是两趟路径的 `exp_accurate`，概率与 V 不再舍入到 F16。数值上都不大，
 但它们是**数值契约变更**，所以这一项按画质门限验收而不是按 md5 门限。
 
-设备不支持这个 kernel（共享内存不足 27 KiB）时会**自动回退到两趟路径**，
-不会让整步失败。证据与推导见 [状态与性能](../develop/ZIMAGE_STATUS.md) 第 11 节。
+设备给不出足够的共享内存（单 warp 变体要 27 KiB，多 warp 变体要 47 KiB）时，
+DiT 会**自动回退到两趟路径**，不会让整步失败；其它默认使用这个 kernel 的模型
+（tessera、unlimited_svg）会拿到单 warp 变体，输出与从前逐位相同。证据与推导见
+[状态与性能](../develop/ZIMAGE_STATUS.md) 第 11、12 节。
 
 #### ⚠️ Qwen3 文本编码器默认在 CPU 上跑
 
