@@ -432,6 +432,7 @@ impl<'m, 'w> Device<'m, 'w> {
             0,
             HEADS * HEAD_DIM,
             false,
+            false,
         )?;
         self.project(cmd, b.proj, s.tmp, s.norm, rows)?;
         self.gate(cmd, x, s.norm, b.mod_bias, 2, rows)?;

@@ -1529,6 +1529,7 @@ impl NemotronHVulkanSession {
             n_attn_kv,
             rows,
             n_attn_kv,
+            false,
         )?;
         // Scores, softmax and values all stay in F32, matching the CPU path.
         self.ops.record_attention_scores_f32_rows(

@@ -249,6 +249,7 @@ impl Device {
                 0,
                 HEADS * (WIDTH / HEADS),
                 false,
+                false,
             )?;
             graph.project(&cmd, &b.out.matrix, s.attn, s.projection, CONTEXT)?;
             self.residual(&cmd, &b.out)?;

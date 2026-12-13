@@ -259,6 +259,7 @@ pub(crate) fn record_dense_layer(
                         kv_count,
                         rows,
                         kv_count,
+                        false,
                     )?;
                 }
                 DenseOp::Attention => {

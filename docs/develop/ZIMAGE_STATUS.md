@@ -815,6 +815,105 @@ decoder），它们不需要更快，只需要不坏。
 
 ---
 
+## 13. F16 的 K/V 缓存：不是「改成 F16」，是「按它本来的宽度存」（2026-12-13）
+
+> 这一节的结论先说：**这一笔一个数字都没改**（两条路径的 PNG md5 都与改动前
+> 逐位相同），但两趟路径的 attention 快了 18%，在线路径又快了 15%。
+
+### 13.1 先把契约摆出来
+
+Z-Image 的 CPU 路径（`src/models/diffusion/z_image/dit.rs` 的
+`attention_head_block` + `src/ops/softmax.rs` + `src/ops/attention_value.rs`）
+与设备路径在各个量上的处理并不一致：
+
+| 量 | CPU 路径 | 设备两趟路径 | 设备在线路径（改动前） |
+|---|---|---|---|
+| Q, K | F16（投影输出即 F16） | 用时舍入 ✓ | 用时舍入 ✓ |
+| V | F16（同上） | 用时舍入 ✓ | F32 ✗ |
+| 分数 = dot×scale | F32 | F32 ✓ | F32 ✓ |
+| softmax 分母 | F64 | F32+Kahan | F32 朴素 ✗ |
+| 概率 | F32 | F16 ✗ | F32 ✓ |
+| 输出累加 | F32 | F32 ✓ | F32 ✓ |
+
+**CPU 路径本身就已经精确实现了「F32/16」契约**：只有投影边界上的激活是 F16，
+其余全是 F32。设备路径是它的近似。
+
+### 13.2 关键的一步：K/V 缓存里存的本来就是 F16 值
+
+`shaders/glsl/kv_write.comp` 在**写入时**就舍入了：
+
+```glsl
+uint key = floatBitsToUint(round_f16_rte(key_f32));
+```
+
+所以 K/V 缓存里存的**就是 F16 值，只是用 F32 的容器装着**；后面 kernel 里再
+`round_f16_rte` 一次是幂等的空操作。仓库自己的注释也这么写：
+「The shared `record_kv_write_rows` stores F16, which is what llama.cpp's
+default KV cache type does」。
+
+⇒ **把缓存改成 F16 存储不是「改成 F16」，是把契约已经规定好的那个值按它本来的
+宽度存** ⇒ 逐位等价。
+
+### 13.3 做了什么
+
+- **arena**：DiT 的 K/V 缓存从 `rows × HIDDEN × 4` 字节变成 `× 2`（每个 word 两个
+  F16）⇒ 4096 行时省 63 MB。
+- **`kv_write.comp`**：一个线程写一个 F16 对（两个线程抢半个 word 会竞争）⇒
+  dispatch 的每组线程数从 64 变 128。
+- **三个 reader**（`attention_scores_tiled.comp`、`attention_values.comp`、
+  `attention_values_f32.comp`）与在线 kernel：各加一个 `kv_is_f16` push 槽，
+  非零时按 F16 对读。
+- **其它模型不受影响**：共享 shader 用标志而不是复制孪生，标志默认关 ⇒ FLUNG、
+  dense、yue2、nemotron 的 KV 缓存仍是 F32 容器。
+
+### 13.4 一个差点漏掉的坑
+
+DiT 的两趟路径**不用** `attention_values.comp`，而是 `attention_values_f32.comp`
+（pipeline 由 `push[12] == 0` 决定）。只改了前者 ⇒ 两趟路径读到垃圾 ⇒ 整张图
+NaN。
+
+定位靠三个探针（都在 `src/vulkan/zimage_probe.rs`，`RUST_ZIMAGE_VK_PROBE=1`）：
+K 缓存逐位比对（0/368640 不符 ✓）、V 缓存逐位比对（✓）、scores 与 CPU 约定
+比对（worst |Δ| = 8.3e-7 ✓）—— 三项都过，才把范围缩到 values kernel 的读取 ✓。
+
+仓库里还有一个正好对照 CPU 参考的 ignored 测试
+（`gpu_diy_attention_chain_matches_the_cpu_reference`）：改动前后都是
+**max|Δ| = 7.646531e-5**（逐位相同）✓。
+
+### 13.5 结果
+
+| | attention | denoise | 端到端 | PNG md5 |
+|---|---:|---:|---:|---|
+| 两趟，改动前 | 10 525 ms | 39 868 ms | 43 245 ms | `e00a8c9c644f` |
+| **两趟，packed** | **8 627 ms** | **37 543 ms** | **40 900 ms** | **`e00a8c9c644f`（不变）** |
+| 在线，改动前 | 1 967 ms | 30 976 ms | 34 501 ms | `7a810c48fc44` |
+| **在线，packed** | **1 662 ms** | **30 617 ms** | **34 125 ms** | **`7a810c48fc44`（不变）** |
+
+（同一个二进制切开关、交替 A/B 各三轮，aarch64，512×512 / 8 步 / seed 42。）
+
+**两条路径的输出一个字节都没变** ⇒ 第 11.4 节的画质门限结论原样成立：
+对 CPU 参考的 PSNR 仍是 34.21 dB（在线）/ 34.47 dB（两趟）/ 33.89 dB（CPU
+attention 参照）。
+
+单测 2391 passed / 9 failed / 375 ignored（9 个是既有的 aarch64 失败，多出来的
+1 个是这一节加的缓存探针）。
+
+### 13.6 契约还剩什么没统一
+
+| 量 | CPU 路径 | 两趟路径 | 在线路径 |
+|---|---|---|---|
+| softmax 分母 | F64 | F32+Kahan | F32 朴素 ✗ |
+| 概率 | F32 | F16 ✗ | F32 ✓ |
+
+两处都还差着：
+
+- **在线路径的分母**可以用补偿求和（两趟路径已经这么做了）拉齐 ⇒ 更接近 CPU
+  的 F64 分母。
+- **两趟路径的概率**被舍入到 F16，CPU 路径没有 ⇒ 改它会动**默认路径**的输出
+  （md5 `e00a8c9c644f`），那是另一个决定，不该顺手做。
+
+---
+
 ## 附：与本轮相关但属于其它模型的结论
 
 - **YuE2 GPU**：AR session 已实现（`362d5fa`）但比 CPU 慢 20×，根因是 k-quant

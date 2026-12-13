@@ -439,6 +439,7 @@ impl<'model> YuE2VulkanSession<'model> {
                 kv_count,
                 rows,
                 kv_count,
+                false,
             )?;
             self.ops.record_attention_rows(
                 &commands,
