@@ -867,7 +867,7 @@ impl VulkanContext {
                                 true,
                                 60_000_000_000,
                             )
-                            .map_err(|_| VulkanError::Timeout)?;
+                            .map_err(fence_wait_error)?;
                     }
                     let t3 = std::time::Instant::now();
                     if SUBMIT_TRACE_ENABLED.load(Ordering::Relaxed) {
@@ -1030,7 +1030,7 @@ impl VulkanContext {
                                 true,
                                 60_000_000_000,
                             )
-                            .map_err(|_| VulkanError::Timeout)?;
+                            .map_err(fence_wait_error)?;
                     }
                     Err(error) => {
                         return Err(VulkanError::InitFailed(format!(
@@ -1069,7 +1069,7 @@ impl VulkanContext {
         unsafe {
             self.device
                 .wait_for_fences(std::slice::from_ref(&keepalive.fence), true, 60_000_000_000)
-                .map_err(|_| VulkanError::Timeout)?;
+                .map_err(fence_wait_error)?;
         }
         Ok(())
     }
@@ -3143,6 +3143,14 @@ fn extension_available(properties: &[vk::ExtensionProperties], name: &CStr) -> b
         .any(|property| unsafe { CStr::from_ptr(property.extension_name.as_ptr()) == name })
 }
 
+fn fence_wait_error(error: vk::Result) -> VulkanError {
+    match error {
+        vk::Result::TIMEOUT => VulkanError::Timeout,
+        vk::Result::ERROR_OUT_OF_DEVICE_MEMORY => VulkanError::OutOfMemory,
+        other => VulkanError::FenceWaitFailed(other),
+    }
+}
+
 #[derive(Debug)]
 pub enum VulkanError {
     InitFailed(String),
@@ -3152,6 +3160,7 @@ pub enum VulkanError {
     /// Shape the shader cannot execute (e.g. n_in beyond shared-memory
     /// capacity) — the caller should fall back to CPU for this matmul only.
     UnsupportedShape(String),
+    FenceWaitFailed(vk::Result),
     /// The GPU did not complete the dispatch within the timeout.
     Timeout,
 }
@@ -3165,6 +3174,7 @@ impl std::fmt::Display for VulkanError {
             VulkanError::OutOfMemory => write!(f, "Out of GPU memory"),
             VulkanError::UnsupportedShape(s) => write!(f, "Unsupported shape: {}", s),
             VulkanError::Timeout => write!(f, "GPU dispatch timed out"),
+            VulkanError::FenceWaitFailed(error) => write!(f, "GPU fence wait failed ({error:?})"),
         }
     }
 }
@@ -3185,6 +3195,23 @@ mod tests {
     };
     use ash::vk;
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn fence_wait_distinguishes_device_loss_from_timeout() {
+        use super::{fence_wait_error, VulkanError};
+        assert!(matches!(
+            fence_wait_error(vk::Result::TIMEOUT),
+            VulkanError::Timeout
+        ));
+        assert!(matches!(
+            fence_wait_error(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY),
+            VulkanError::OutOfMemory
+        ));
+        assert!(matches!(
+            fence_wait_error(vk::Result::ERROR_DEVICE_LOST),
+            VulkanError::FenceWaitFailed(vk::Result::ERROR_DEVICE_LOST)
+        ));
+    }
 
     #[test]
     fn mapped_ranges_align_subregions_and_clip_to_the_mapped_allocation() {

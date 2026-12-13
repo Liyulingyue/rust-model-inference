@@ -14,7 +14,11 @@ use crate::vulkan::ops::{
     GpuMatmulSpec, OperatorBindings, Qwen3Ops, SigmoidMoeRegions, TokenCommands,
 };
 use crate::vulkan::{GpuBuffer, VulkanContext, VulkanError};
-use std::{collections::HashMap, sync::Arc, time::Instant};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 pub(super) struct DeviceSession {
     ops: Qwen3Ops<'static>,
@@ -26,6 +30,43 @@ pub(super) struct DeviceSession {
     embedding: Vec<f32>,
     rope: Vec<f32>,
     policy: ComputePolicy,
+    submission_budget: SubmissionBudget,
+}
+
+// Expert pages may be evicted even during decode. After a slow submission,
+// isolate layers for one model pass before trying larger batches again.
+#[derive(Default)]
+struct SubmissionBudget {
+    single_layer_remaining: usize,
+}
+
+impl SubmissionBudget {
+    fn should_flush(&self, pending: usize, first_chunk: bool) -> bool {
+        pending >= 48 || (pending > 0 && (first_chunk || self.single_layer_remaining > 0))
+    }
+
+    fn observe(&mut self, elapsed: Duration, layers: usize) {
+        if elapsed >= Duration::from_millis(250) {
+            self.single_layer_remaining = layers;
+        } else {
+            self.single_layer_remaining = self.single_layer_remaining.saturating_sub(1);
+        }
+    }
+}
+
+#[test]
+fn slow_decode_submission_temporarily_isolates_layers() {
+    let mut budget = SubmissionBudget::default();
+    assert!(!budget.should_flush(0, true));
+    assert!(budget.should_flush(1, true));
+    assert!(!budget.should_flush(47, false));
+    assert!(budget.should_flush(48, false));
+    budget.observe(Duration::from_secs(1), 28);
+    for _ in 0..28 {
+        assert!(budget.should_flush(1, false));
+        budget.observe(Duration::from_millis(2), 28);
+    }
+    assert!(!budget.should_flush(1, false));
 }
 
 /// Device allocations shared by every request for this immutable model.
@@ -462,6 +503,7 @@ impl DeviceSession {
             embedding: vec![0.0; multiply(max_rows, cfg.hidden)?],
             rope: vec![0.0; multiply(max_rows, cfg.head_dim)?],
             policy,
+            submission_budget: SubmissionBudget::default(),
         })
     }
 
@@ -493,14 +535,6 @@ impl DeviceSession {
         for (index, (layer, &attention)) in
             self.layers.iter().zip(&layout.attention_layers).enumerate()
         {
-            // The first chunk can fault in every expert buffer on a unified
-            // memory device. Bound each fence to one layer during first use.
-            if base == 0 && index > 0 {
-                commands.submit_and_reopen()?;
-                chunk_start = self.ops.recorded_dispatch_count();
-            } else {
-                self.maybe_flush(&mut commands, &mut chunk_start)?;
-            }
             self.ops.record_rms_norm_rows(
                 &commands,
                 layer.attn_norm,
@@ -645,11 +679,21 @@ impl DeviceSession {
                     &values,
                 );
                 chunk_start = self.ops.recorded_dispatch_count();
+                continue;
+            }
+            let pending = self.ops.recorded_dispatch_count() - chunk_start;
+            if (index + 1 < self.layers.len() || project_logits)
+                && self.submission_budget.should_flush(pending, base == 0)
+            {
+                let started = Instant::now();
+                commands.submit_and_reopen()?;
+                self.submission_budget
+                    .observe(started.elapsed(), self.layers.len());
+                chunk_start = self.ops.recorded_dispatch_count();
             }
         }
         let vocab = model.weights.head().n_out;
         if project_logits {
-            self.maybe_flush(&mut commands, &mut chunk_start)?;
             let last = layout.hidden.shifted((rows - 1) * h * 4);
             self.ops.record_rms_norm_rows(
                 &commands,
@@ -672,7 +716,10 @@ impl DeviceSession {
                 h,
             )?;
         }
+        let started = Instant::now();
         commands.submit_and_wait()?;
+        self.submission_budget
+            .observe(started.elapsed(), self.layers.len());
 
         self.policy
             .trace("device_linear", UsedBackend::Vulkan, rows);
@@ -704,19 +751,6 @@ impl DeviceSession {
         self.policy
             .trace("minicpm5_moe.lm_head", UsedBackend::Vulkan, 1);
         Ok(Some(logits))
-    }
-
-    fn maybe_flush(
-        &self,
-        commands: &mut TokenCommands<'_>,
-        start: &mut usize,
-    ) -> Result<(), VulkanError> {
-        // Bound command batches on drivers that drop trailing dispatches.
-        if self.ops.recorded_dispatch_count() - *start >= 48 {
-            commands.submit_and_reopen()?;
-            *start = self.ops.recorded_dispatch_count();
-        }
-        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]

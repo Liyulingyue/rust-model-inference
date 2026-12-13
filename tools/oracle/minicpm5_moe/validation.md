@@ -172,6 +172,23 @@ On IQ2_XXS with F16 KV, matching the ARM dot-product accumulation order reduced 
 
 ## Current server performance
 
+The adaptive scheduler was tested with the official Q4_K_M, four threads, F16 KV, prefill batch 8 and the same 20-token prompt on a 16 GiB Apple M4 with MoltenVK 1.4.2. Each server warmed up with one token and then 64 tokens. Three pairs of 1-token and 64-token requests followed. Throughput includes prefill. The rows follow execution order.
+
+| Mode | Three 64-token requests (s) | Median (s) | Completion tok/s |
+| --- | --- | ---: | ---: |
+| CPU | 24.843, 32.963, 19.670 | 24.843 | 2.576 |
+| Resident Vulkan | 7.349, 7.563, 7.411 | 7.411 | 8.636 |
+| Host Vulkan | 22.050, 20.785, 22.607 | 22.050 | 2.902 |
+| Auto | 23.720, 14.772, 15.457 | 15.457 | 4.141 |
+
+All four modes completed the repeat run. Output was stable within each mode. CPU and Auto produced the same text. Both Vulkan modes diverged from CPU at character offset 185. CPU times ranged from 19.67 to 32.96 s during this run and reached 3.25 s in the earlier comparison. External load varied between processes, so the observed ranking is sensitive to memory pressure.
+
+On `bac6ce6`, the third measured resident request failed during single-row decode at position 70. The first prefill chunk already used one layer per submission. A completed submission taking at least 250 ms now also triggers single-layer batches for the next model-depth count of submissions. Each additional slow wait refreshes that count. The fence limit is 60 seconds. Fence errors now distinguish timeout, device memory exhaustion and driver errors such as device loss.
+
+The updated resident graph completed both series of three 64-token requests. The first series took 28.487, 12.283 and 10.191 s. The host Vulkan scheduler hit the fence timeout on its first cold request and Auto was interrupted during warmup. Both completed on retry. The host path can still time out under pressure. The local receipts are `target/minicpm5-oracle/resident-perf/budget-all.json` and `recheck-all.json`.
+
+### Earlier comparison on `da4a081`
+
 The 2026-12-13 comparison used the official Q4_K_M on Apple M4 with 16 GiB unified memory, MoltenVK 1.4.2, four threads, F16 KV and prefill batch 8. Each server processed a cold one-token request, a 64-token warmup, then three pairs of one-token and 64-token requests. The prompt had 20 tokens. All measured full requests produced 64 tokens. The table reports medians. Estimated decode uses 63 divided by the difference between the two warm medians.
 
 | Policy | Cold 1 token (s) | Warm 1 token (s) | Warm 64 tokens (s) | Completion tok/s | Estimated decode tok/s |
@@ -295,7 +312,7 @@ Local receipts are in `target/minicpm5-oracle/resident-perf/matrix/<preset>/summ
 
 The self-review fixed the template's trailing newline, digit isolation before whitespace splitting, and the nucleus sampler's probability normalization and temperature order. It added explicit errors for unsupported attention layouts, `I2_S` projection weights, and unsupported CLI modes and HTTP input. Later review fixed XML control-token passthrough, Q3_K packed bit-plane decoding, batch F16 activation precision and resident-graph device scopes. The performance review added shared Q8_K activation quantization, Q4_K/Q5_K/Q6_K all-slot selected-expert dispatch, Q4_K/Q5_K cooperative kernels, Q6_K workgroup-grid correction, Q8_0/block-format per-projection activation, cross-session expert weight reuse and Auto fallback to CPU experts. Tests exercise causal chunking and decode with each KV storage type, F16 projection input precision, expert selection at tied cutoffs, tokenizer and sampling regressions, XML fragments split across SSE chunks and tool-result continuation.
 
-The final default `cargo test --locked --profile release-fast --lib` run passed 2,251 tests with 156 ignored and zero failures. The Vulkan-feature suite passed 2,424 tests with 382 ignored and six failures. All six failures reproduce at clean baseline `127a815`: two Z-Image NEON bit-pattern checks, one Gemma4 chunk-state test and three Nemotron-H Vulkan scalar checks. All ten focused MoltenVK checks passed. The Python harness passed 24 tests with the official Q8_0 vocabulary-only probe enabled. The Rust XML prompt/parser regressions and the all-dense strict-Vulkan startup regression are included in the library suite, and the real Q4_K_M HTTP tool fixture passed 4 of 4 cases. The final two existing binaries built with `parity-trace,vulkan`. `cargo metadata` still reports the same nine binary targets.
+The final default `cargo test --locked --profile release-fast --lib` run passed 2,251 tests with 156 ignored and zero failures. The Vulkan-feature suite passed 2,426 tests with 382 ignored and six failures. All six failures reproduce at clean baseline `127a815`: two Z-Image NEON bit-pattern checks, one Gemma4 chunk-state test and three Nemotron-H Vulkan scalar checks. All twelve focused Vulkan checks passed, including the submission budget and fence failure regressions. The Python harness passed 24 tests with the official Q8_0 vocabulary-only probe enabled. The Rust XML prompt/parser regressions and the all-dense strict-Vulkan startup regression are included in the library suite, and the real Q4_K_M HTTP tool fixture passed 4 of 4 cases. The final two existing binaries built with `parity-trace,vulkan`. `cargo metadata` still reports the same nine binary targets.
 
 The tokenizer opt-in is selected only for `minicpm5_moe`. The F16 kernel mode for unrounded activations across a batch is explicit. The text-only request policy is selected by the new architecture. The before/after CLI regression used the [MiniCPM5-1B F16 GGUF](https://www.modelscope.cn/models/OpenBMB/MiniCPM5-1B-GGUF) (`20b64e81d1ea0e6a225c729057a84f6086162471`, SHA-256 `68c40b08b1242754a107b9510af89aa75b10c75843ca7844643c70956b7f1e3d`). On CPU with F32 KV, the base and adapted builds produced identical prompt and generated IDs with zero logit error across 48 rows for `hi  123456\n  café\t你好` in benchmark and chat modes. In the pre-review regression, a fresh raw and chat rerun compared 44 logit rows and again found zero differences.
 
@@ -322,7 +339,7 @@ The merged CPU/F32 KV chat run matched llama.cpp prompt IDs and greedy IDs `[531
 | F32 and F16 dense exports | CPU / F32 KV | Raw CLI | Exact IDs. Stock llama.cpp fails RMSE. The expert-ID tie diagnostic passes |
 | Official HF BF16 | CPU, Transformers 5.25.0 | Raw CLI comparison | Exact IDs. Full-logit gates fail |
 | MiniCPM5 XML tools | CPU / F32 KV | Chat JSON, SSE and tool-result continuation | 4/4 real HTTP cases and focused Rust prompt/parser regressions pass. 231-token first prompt and 70-token continuation match llama.cpp |
-| Prepared selected-expert Vulkan | MoltenVK | Focused operator and server tests | 19 packed formats. Q8_K is quantized once per heterogeneous group. Q4_K/Q5_K/Q6_K use one all-slot dispatch. Mixed formats fall back to per-projection activation. CPU remains faster on the 16 GiB M4 |
+| Prepared selected-expert Vulkan | MoltenVK | Focused operator and server tests | 19 packed formats. Q8_K is quantized once per heterogeneous group. Q4_K/Q5_K/Q6_K use one all-slot dispatch. Mixed formats fall back to per-projection activation. Throughput varies with memory pressure on the 16 GiB M4 |
 | Experimental resident Vulkan | Explicit `RMI_MINICPM5_DEVICE_GRAPH=1` | CLI, JSON and SSE for Q4_K_M, CLI for IQ2_XXS | Q4_K_M matches four IDs. IQ2_XXS diverges at step two. Both exceed logit tolerances |
 | Additional 24 local exports | CPU / F32 KV | Chat CLI | All prompts and 22 greedy sequences match. All exceed logit tolerances |
 
