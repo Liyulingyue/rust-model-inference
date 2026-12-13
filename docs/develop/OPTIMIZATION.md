@@ -438,6 +438,8 @@ CPU 逐位一致。详见 `src/ops/quant/kquant_i32_first.rs` 与 git history �
 | `scripts/ci-integration-suite.sh` | `scripts/ci-integration-suite.sh` | 191 个**无权重可跑**的集成测试（CI 的 `integration` job） |
 | `scripts/ci-python-suite.sh` | `scripts/ci-python-suite.sh` | **没被任何 job 跑过**的 `tools/` Python 测试：52 个 converter 文件 + 2 个相对导入的 oracle 目录（pytest）+ 26 个 oracle 目录（unittest discover）（CI 的 `python` job） |
 | `scripts/ci-examples-suite.sh` | `scripts/ci-examples-suite.sh` | 4 个 example 里的 **15 条测试**（`cargo test` 不跑 example 的测试）+ 清单对树的自查（CI 的 `vulkan` job） |
+| `scripts/ci-aarch64-suite.sh` | `scripts/ci-aarch64-suite.sh` | **只在 aarch64 上存在的测试**在 QEMU 下跑（11 个模块 / 44 条，其中 25 条原先一次没跑过）+ 清单对树的自查（CI 的 `aarch64` job） |
+| `scripts/aarch64_only_tests.py` | `scripts/aarch64_only_tests.py` | 列出「只在 aarch64 上存在」的测试模块（上表的自查用） |
 | `parity_trace` feature | `src/parity_trace.rs` | SIMD/GPU vs scalar 运行时对照 |
 | `tests/quantized_inference.rs` | `tests/quantized_inference.rs` | 量化 dtype E2E 推理门禁 |
 | `tests/{qwen35,gemma4,nemotron_h,z_image,qwen_drive_vlm,...}_reference.rs` | `tests/` | 跨模型 Oracle 对齐 |

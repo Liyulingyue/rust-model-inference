@@ -719,14 +719,19 @@ kernel 完成，AVX2 matmul macro 共享代码；BF16 / F16 / F32 三档精度�
 `--quant f16` 47s → 31s（1.5×）；F32 与 BF16 md5 bit-exact（a7c5e3f5...），三档精度
 md5 都已记录 baseline。
 
-**仍开放的三条**：
+**仍开放的两条**：
 
 1. **三档精度共用一个 kernel**。BF16 / F16 / F32 各自的 matmul 仍是一份宏实例化，
    计划收敛到单个 `matmul_f32_vs_f32_simd` 核心（`ops/kernel/simd_avx2.rs`、
    `f16/mod.rs`、`f32/mod.rs`）。
-2. **aarch64 的标量参考校验**。F16 / F32 的 NEON kernel 没有在 aarch64 上与
-   `super::scalar` 对拍过 —— 仓库没有 aarch64 CI runner；见 **TODO-028**。
-3. **rope 的 aarch64 NEON 变体**。`ops/rope/neox.rs` 的 aarch64 分支仍回落到标量。
+2. **rope 的 aarch64 NEON 变体**。`ops/rope/neox.rs` 的 aarch64 分支仍回落到标量
+   —— 但它的测试现在**在 CI 的 aarch64 作业里跑**（QEMU），所以这条一旦动了，
+   回落分支的数值会被当场对拍出来。
+
+（原第 2 条「aarch64 的标量参考校验」**已闭合**，2026-12-13：仓库现在**有**
+aarch64 CI 作业，F16 / F32 的 NEON 与 `super::scalar` 的对拍在模拟器上每次 push
+都跑；连同 BF16 / Q1_0 / K-quant 一共 **25 条只在 aarch64 上存在的测试**原先
+一次都没跑过。清单与自查见 [`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) 的 §4.24。）
 
 **2026-11-23 补充：AVX-512（zmm）接线（Sapphire Rapids 实测）**。新增
 `src/ops/kernel/simd_avx512.rs`（`avx512_matmul_packed!` / `avx512_matmul_packed_tiled!`
@@ -1523,11 +1528,18 @@ total += vget_lane_f32(vget_high_f32(product), 1);
 | `bf16/neon.rs` | `vdupq_n_f32` + `vfmaq_f32` + `vaddvq_f32` |
 | **`f32/neon.rs`** | **无**，逐 lane 抽回标量 |
 
-`f32/neon.rs` 自己写着：
+`f32/neon.rs` 的文件头原来写着：
 
 > `TODO-005: once a CI target exposes aarch64, validate against the scalar reference`
 
 而本仓库 CI（见 TODO-026）**没有任何 aarch64 runner**，所以这个 kernel 从未被验证过。
+
+**2026-12-13 更正**：仓库**现在有** aarch64 CI 作业（交叉编译 + QEMU），那句
+「validate against the scalar reference」**已经做了** —— `f32/neon.rs` 的
+`neon_matches_scalar_with_tail`（与 `forward_f32_rows` 对拍）与
+`neon_tiled_matches_per_token_loop_bits`（逐位）现在每次 push 都在模拟器上跑。
+⇒ **本条剩下的只是性能那一半**：这个 kernel 仍然没有向量累加器，所以 BGE 在
+ARM 上拿不到 SIMD 收益；**不是「没被验证」**了。
 
 #### 为什么写成这样（不能直接当 bug 改）
 

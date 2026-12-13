@@ -1518,6 +1518,90 @@ job 跑的是 `--lib --bins`：
 - **清单要能发现自己的漂移**，否则它只是把「没人跑」这件事推迟到下一次改动。
 - **文本匹配会被注释骗过**：匹配测试属性要认行首，别认「出现过」。
 
+### 4.24 只在 aarch64 上存在的测试，**在 aarch64 上也从来没跑过**
+
+`#[cfg(target_arch = "aarch64")]` 的代码在 x86 runner 上**根本不存在** —— 不只是
+测试没跑，是代码没被编译。仓库的 aarch64 作业（交叉编译 + QEMU）本来就是为了
+关掉这个洞，但它的 QEMU 步骤里只有**几条**手写的过滤器：
+
+| 只在 aarch64 上存在的测试模块 | 条数 | 在 QEMU 清单里？ |
+|---|---|---|
+| `ops::quant::neon_parity` | 10 | ✓ |
+| `ops::kernel::f32::neon`（+ `::microbench`） | 4 + 1 | ✓ |
+| `ops::kernel::f32::neon_q8` | 4 | ✓（见下面那条注释的错误） |
+| **`ops::kernel::f16::neon`** | 2 | ✗ |
+| **`ops::kernel::f16::neon_q8`** | 4 | ✗ |
+| **`ops::kernel::bf16::neon`** | 4 | ✗ |
+| **`ops::kernel::bf16::neon_q8`** | 4 | ✗ |
+| **`ops::kernel::q1_0::neon`** | 1 | ✗ |
+| **`ops::quant::neon_k`** | 9 | ✗ |
+| **`ops::rope::neox`** | 1 | ✗ |
+
+⇒ **25 条测试一次都没跑过**，而它们正好是 F16 / BF16 / Q1_0 / K-quant 这几个 NEON
+kernel 的**唯一**测试 —— 也就是说「这些 kernel 在它们自己那个架构上没有被验证过」
+这件事，一直没人知道。
+
+**查法**：写一个解析器列出所有「被文件级或模块级的 `target_arch = "aarch64"`
+关住、且里面有测试」的模块，再和 QEMU 步骤的过滤器对表
+（`scripts/aarch64_only_tests.py`）。
+
+⇒ ⚠️ 解析器自己错了两轮，都记在这里：
+
+1. 第一版拿「文件前 400 个字符里有没有 `target_arch = "aarch64"`」当文件级门的
+   判据 ⇒ **把 `src/ops/dot.rs` 判成了 aarch64 专属**（它第 5 行有一条**条目级**
+   的 aarch64 cfg，测试模块本身不是）⇒ **条目级 cfg 与文件级 cfg 不是一回事**，
+   前者只关住那一个条目。
+2. 第二版把文件级门当成「第一个空行之前的内容」⇒ **`src/ops/kernel/f16/neon.rs`
+   的门在文档注释之后，被漏掉** ⇒ 内联属性 `#![cfg(...)]` 可能**跨行**，要按
+   括号配对取，不能按行切。
+
+⇒ 修好之后的清单是 11 个模块、44 条测试，其中 **7 个模块（25 条）不在清单里**。
+
+**改法**：`scripts/ci-aarch64-suite.sh` 接管 QEMU 那一步 —— 过滤器清单连同**对着树
+的自查**都在脚本里：解析器列出 aarch64 专属的模块，脚本要求每一个都被某个过滤器
+覆盖，否则作业失败 ⇒ 与前几轮同一套做法。
+
+⚠️ **自查只能单向**：libtest 的过滤器是**子串**匹配，所以
+`ops::kernel::f16::neon` **也匹配** `ops::kernel::f16::neon_q8` ⇒ 一个过滤器
+覆盖两个模块 ⇒ 反过来「每个过滤器都得匹配上东西」这条做不到（清单里还有指着
+单个测试的过滤器）⇒ 只查「每个 aarch64 专属模块都被覆盖」这一边。
+
+⇒ 顺带发现 CI 里那条注释**是错的**：
+
+> The F32 x Q8_0 NEON kernel has its own module, and it was the one F32 kernel
+> the emulator job never ran: the `f32::neon` filter above does not match `f32::neon_q8`.
+
+libtest 的过滤器是**子串**匹配（本机实测：`ops::kernel::q8_0` 会匹配
+`ops::kernel::q8_0::dispatch::tests::*`）⇒ **`f32::neon` 一直匹配 `f32::neon_q8`**
+⇒ 那个 kernel 在模拟器上**跑了两遍**（一次在 `f32::neon` 那条过滤器里，一次在
+显式的 `f32::neon_q8` 那条里）⇒ 那条注释描述的是一个**不存在**的行为。
+
+⇒ 反方向的坑同样要堵：libtest 对「过滤器匹配到 0 条」**不报错** ⇒ 一条过期的
+过滤器会让作业**什么都没测却照样绿** ⇒ 脚本因此加了一条
+「`0 passed; 0 failed; 0 ignored` ⇒ 报错」。
+
+**顺带清掉四处过期前提**（仓库最近有了 aarch64 作业，这些前提都失效了）：
+
+| 位置 | 原文 | 实际 |
+|---|---|---|
+| `src/ops/kernel/f32/neon.rs` 文件头 | 「once a CI target exposes aarch64, validate against the scalar reference」 | **已经做了** |
+| `src/ops/kernel/f16/neon.rs` 文件头 | 同上 | 同上 |
+| **TODO-005 第 2 条** | 「F16 / F32 的 NEON kernel 没有在 aarch64 上与 scalar 对拍过 —— 仓库没有 aarch64 CI runner」 | F32 早已在跑，F16 这次补上 ⇒ **本条闭合** |
+| **TODO-028** | 「本仓库 CI 没有任何 aarch64 runner，所以这个 kernel 从未被验证过」 | 前提过期 ⇒ 本条剩下的**只是性能那一半**（没有向量累加器） |
+
+**验证的边界**：本机**没有** `qemu-aarch64`，也没有 aarch64 交叉 gcc ⇒ 这一轮
+**不动 Rust 代码**（只改 CI 的 YAML + 两个脚本 + 文档）⇒ 证据由 CI 的 aarch64
+作业给出（它就是仓库自己的 aarch64 runner）。漂移检查本机验了两端：删掉
+`ops::kernel::f16::neon` 一条 ⇒ 报错并**同时点名两个模块**
+（`f16::neon` 与 `f16::neon_q8`）⇒ 正好证明「一个过滤器覆盖两个模块」这件事。
+
+**教训**：
+
+- **「某个架构专属」的测试，比「普通测试没跑」更隐蔽**：它不在 x86 的清单里，
+  也不在 aarch64 的清单里 —— 两边都没有，因为两边都以为对方在跑。
+- **过滤器是子串匹配**。靠「这个过滤器会不会匹配到那个模块」做推理时，先把
+  语义验了再下结论（本机一条 `cargo test -- --list` 就能验）。
+
 ---
 
 ## 5. 相关文档
