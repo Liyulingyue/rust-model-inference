@@ -752,6 +752,16 @@ impl FluxVae {
             return Err("Invalid Z-Image VAE RGB byte length".into());
         }
         let t_out = t_out.elapsed();
+        // TEMPORARY DIAGNOSTIC: the GPU convolution's own breakdown.
+        eprintln!(
+            "[conv-detail] up={:.1}ms dispatch={:.1}ms down={:.1}ms bytes={:.1}MB",
+            crate::vulkan::ops::CONV_UP_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6,
+            crate::vulkan::ops::CONV_DISPATCH_NS.load(std::sync::atomic::Ordering::Relaxed) as f64
+                / 1e6,
+            crate::vulkan::ops::CONV_DOWN_NS.load(std::sync::atomic::Ordering::Relaxed) as f64
+                / 1e6,
+            crate::vulkan::ops::CONV_BYTES.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6,
+        );
         eprintln!(
             "[vae-profile] conv_in={:.1}ms mid={:.1}ms up={:.1}ms out={:.1}ms total={:.1}ms",
             t_conv_in.as_secs_f64() * 1000.0,

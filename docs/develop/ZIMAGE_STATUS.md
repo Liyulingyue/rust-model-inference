@@ -467,13 +467,127 @@ QKV ~5.2 s、out proj ~2.4 s、refiner ~1.8 s。
 
 - **attention (gpu) ~10.6 s** 现在是最大单项。它走
   `attention_scores_tiled.comp` + `attention_values.comp`，不读 Q8_0 权重，
-  所以上一笔的 transposed 布局对它无效。它要提速只能改 kernel 内部的分块
-  或换 f16 累加契约，后者会破坏逐位一致。
+  所以上一笔的 transposed 布局对它无效。第 10 节查清了它卡在哪。
 - **ffn 主栈 ~11.8 s**：transposed 布局已经吃掉 24%，剩下的要么换更宽的
   token tile（会改寄存器压力），要么上 tensor core（会改归约顺序）。
 - **VAE decode 2.75 s**：最大单项是 GPU conv ~1.18 s，其权重在
   `F16_MATMUL_TILED` 的卷积分支里是 `[out_channel][patch]` 排的，**该分支
   没有 transposed 版本**；要转置得给 F16 权重补一套同样的布局。
+
+> 上面这三条里，第二条（换更宽的 token tile）后来被实测否掉了：token tile 的
+> 扫描早就写在 `src/vulkan/ops.rs` 的注释里（8 → 64.4 ms、16 → 32.0 ms、
+> **32 → 20.6 ms**、64 → 48.9 ms），64 个累加器超出了寄存器文件。第三条
+> （给卷积补 transposed 布局）也被第 10 节否掉了。
+
+---
+
+## 10. 这一轮否掉了什么（2026-12-13）
+
+> 本节是**否证记录**，不是加速。机器与配置同前（aarch64 GB10，
+> `release-fast`，512×512 / 8 步 / seed 42 / `--threads 8` / `--gpu`）。
+
+这一轮的题目是「给 VAE 的 GPU 卷积补一套 transposed F16 权重布局」。做完
+之后要记下来的是：**这条路不存在**，以及真正的大鱼在哪。
+
+### 10.1 卷积是 FMA 受限的，不是权重读取受限的
+
+先给卷积的内部计时（`[conv-detail]`，临时加的）：
+
+| 段 | 耗时 | 占比 |
+|---|---:|---:|
+| 上传输入 | 95.3 ms | 7% |
+| **GPU kernel（含 wait）** | **1105.9 ms** | 86% |
+| 下载输出 | 86.7 ms | 7% |
+| （搬运总量） | 4877 MB | — |
+
+host↔device 只占 14%，所以瓶颈在 kernel 内部。接着把 kernel 内部拆开：
+按卷积的形状算两个候选成本——**gather 数**（im2col 的取数次数，∝
+spatial×patch_len）和 **FMA 数**（∝ spatial×patch_len×out_ch）——再看实测：
+
+| shape | gather | FMA | 耗时 |
+|---|---:|---:|---:|
+| 23 | 3.02e8 | 7.73e10 | 65.2 ms |
+| 31 | **6.04e8（2×）** | 7.73e10（相同） | 62.5 ms |
+
+**gather 翻倍、耗时不变** ⇒ 卷积是 **FMA 受限**的，im2col 的散射取数被完全
+掩盖在计算后面。
+
+### 10.2 为什么 F16 的权重布局没有可转置的收益
+
+Q8_0 之所以吃 2.5–2.7× 的带宽，是因为**每个 34 字节的块不对齐**：payload
+跨字，每 32 字节扇区只用到 4 字节。F16 的权重行是**连续的**，同一条 lane
+顺序读完 8 次就把整个扇区用掉了，**没有扇区浪费**。所以「给卷积也补一份
+transposed 布局」省不到东西——瓶颈根本不在权重怎么读。
+
+### 10.3 token tile 已经是最优点
+
+卷积的权重每个 token tile 重读一遍，流量 ∝ FMA/token_tile。实测扫：
+
+| token tile | 8 | 16 | **32** | 64 |
+|---|---:|---:|---:|---:|
+| conv dispatch | 2757 ms | 1658 ms | **1103 ms** | 10334 ms |
+
+64 直接崩掉：共享内存从 16 KiB 涨到 32 KiB，占用率塌了（denoise 也从
+39.2 s 涨到 61.4 s）。**32 是最优点**，而且这不是新发现——`src/vulkan/ops.rs`
+里早就记着 Q8_0 那边的同样扫描（8 → 64.4 ms、16 → 32.0 ms、**32 → 20.6 ms**、
+64 → 48.9 ms，「64 个累加器超出了寄存器文件」）。
+
+从 32→16 的 555 ms 差值可以分离出：权重重读约占卷积时间的 **50%**，其余是
+算术。两者都已经到顶。
+
+### 10.4 这台机器的内存特性（后面任何 kernel 工作都要用这个基线）
+
+仓库自带的 `the_device_reads_at_what_rate` 探针（`src/vulkan/ops/bandwidth.rs`，
+`#[ignore]`，要真设备）：
+
+| 缓冲 | 读带宽 |
+|---|---:|
+| 16 MiB | **612 GB/s** |
+| 20 MiB | 345 GB/s |
+| 24 MiB | 360 GB/s |
+| 32 MiB | 203 GB/s |
+| 48 MiB–1 GiB | 230–249 GB/s |
+
+所以：**DRAM 上限约 230 GB/s**（`src/vulkan/q8_layout.rs` 里记的 171 GB/s 是
+更早的测量），**有效缓存约 24 MiB**，16 MiB 的缓冲能跑到 612 GB/s。
+
+### 10.5 真正的大鱼：attention 的 score 矩阵
+
+attention 10.6 s 里的 score 矩阵是 `[row][head][token]` 的 f32：
+4096 × 30 × 4096 × 4 B = **2.01 GiB**。每个 block 写它一遍、softmax 读一遍
+写一遍、values 再读一遍 = 8 GiB；240 个 block = **1.92 TiB**。除以 10.5 s =
+**183 GB/s = DRAM 上限的 80%** ⇒ attention 几乎全部时间在搬这个矩阵，算术只占
+约 1 s。
+
+**分块让它留在缓存里？实现并实测了，结论是不行。**（三个 kernel 加一个
+`row_base` push 槽，纯调度改动，PNG md5 十次全同 `e00a8c9c644f`——实现是
+对的。）同一二进制切 `RMI_ATTENTION_CHUNK_BYTES`：
+
+| chunk | attention |
+|---|---:|
+| 不分块 | 10 845 ms |
+| 16 MiB | 12 605 ms |
+| 4 MiB | 18 375 ms |
+| 32 MiB | 11 675 ms |
+| 128 MiB | 10 868 ms |
+
+两个原因：(1) chunk 把并行度打塌了——16 MiB 时每次 dispatch 只剩
+30 head × 4 个 query tile = **120 个 workgroup**（原本 15 360），GPU 大部分
+时间在等；(2) K/V cache 的 63 MiB 流式读会把 score 块从缓存里冲掉，就算
+放得下也留不住。**这条路实测否决，实现已回退。**
+
+### 10.6 剩下唯一的大赢法要改数值契约
+
+仓库里有一个**在线 softmax** 的融合 kernel（`shaders/glsl/attention_online.comp`），
+它不物化 score 矩阵 ⇒ 能省掉那 1.92 TiB 的 DRAM 往返，attention 大概能从
+10.6 s 掉到 2–3 s（**端到端 −19%**）。但它用 running max + rescale，
+**归约顺序与两趟 softmax 不同，设备路径的输出会变**。这不是性能优化而是数值
+契约变更（`AttentionMode::OnlineF32` 目前没有任何模型选用），要单独评估。
+
+**结论：在保持设备路径逐位一致的前提下，剩下的空间已经基本榨干。** FFN 与
+attention 都是 kernel 级的工作（改 tile 结构会改归约顺序，上 tensor core 一定
+改），而布局级的三个候选（Q8_0 的 transposed 布局已用、F16 卷积的权重行本来就
+连续、token tile 已是 32）全部排除或已由前人排除。
 
 ---
 

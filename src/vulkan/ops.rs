@@ -4303,6 +4303,15 @@ pub(crate) struct Conv2dRuntime {
     weights: HashMap<(usize, usize), (GpuBuffer, OperatorBindings)>,
 }
 
+// Where the F16 convolution's time goes. The decoder's convolutions move
+// hundreds of megabytes each way and run a tiled kernel, and the three
+// costs are not the same size: `[conv-detail]` prints them.
+pub(crate) static CONV_UP_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static CONV_DISPATCH_NS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+pub(crate) static CONV_DOWN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static CONV_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl Conv2dRuntime {
     pub(crate) fn new(
         context: &'static VulkanContext,
@@ -4411,16 +4420,29 @@ impl Conv2dRuntime {
             self.weights.insert(key, (buffer, bindings));
             bindings
         };
+        let t_up = std::time::Instant::now();
         self.ops.write_f32(self.input, input)?;
         if let Some(bias) = bias {
             self.ops.write_f32(self.bias, bias)?;
         } else {
             self.ops.write_f32(self.bias, &vec![0.0; output_channels])?;
         }
+        let up_ns = t_up.elapsed().as_nanos() as u64;
+        let t_dispatch = std::time::Instant::now();
         self.ops
             .record_linear_dispatch(&commands, F16_MATMUL_TILED, bindings, &push, dispatch);
         commands.submit_and_wait()?;
+        let dispatch_ns = t_dispatch.elapsed().as_nanos() as u64;
+        let t_down = std::time::Instant::now();
         output.copy_from_slice(self.ops.read_f32(self.output, output.len())?);
+        let down_ns = t_down.elapsed().as_nanos() as u64;
+        CONV_UP_NS.fetch_add(up_ns, std::sync::atomic::Ordering::Relaxed);
+        CONV_DISPATCH_NS.fetch_add(dispatch_ns, std::sync::atomic::Ordering::Relaxed);
+        CONV_DOWN_NS.fetch_add(down_ns, std::sync::atomic::Ordering::Relaxed);
+        CONV_BYTES.fetch_add(
+            ((input.len() + output.len()) * 4) as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         Ok(())
     }
 }
