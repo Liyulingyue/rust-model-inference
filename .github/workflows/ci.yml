@@ -367,21 +367,10 @@ jobs:
             exit 1
           fi
           test_bin=$(python3 -c 'import json; print(next(r["executable"] for line in open("target/aarch64-test-build.jsonl") if (r := json.loads(line)).get("executable") and r["target"]["kind"] == ["lib"]))')
-          RMI_REQUIRE_DOTPROD=1 qemu-aarch64 -L /usr/aarch64-linux-gnu -cpu max "$test_bin" ops::quant::neon_parity --test-threads=1
-          RMI_REQUIRE_DOTPROD=1 qemu-aarch64 -L /usr/aarch64-linux-gnu -cpu max "$test_bin" ops::quant::iq_tables --test-threads=1
-          # The F32 NEON kernels (per-token and the token-tiled batched one)
-          # are bit-comparison tests against the scalar reference and against
-          # the per-token loop, so they run the same way on the emulator.
-          RMI_REQUIRE_DOTPROD=1 qemu-aarch64 -L /usr/aarch64-linux-gnu -cpu max "$test_bin" ops::kernel::f32::neon --test-threads=1
-          # The F32 x Q8_0 NEON kernel has its own module, and it was the one
-          # F32 kernel the emulator job never ran: the `f32::neon` filter
-          # above does not match `f32::neon_q8`.
-          RMI_REQUIRE_DOTPROD=1 qemu-aarch64 -L /usr/aarch64-linux-gnu -cpu max "$test_bin" ops::kernel::f32::neon_q8 --test-threads=1
-          # The ggml-parity F32 reductions (four accumulators plus a pairwise
-          # tree) are a different arithmetic contract from the default F32
-          # path, and only the aarch64 build has the NEON variant of them.
-          RMI_REQUIRE_DOTPROD=1 qemu-aarch64 -L /usr/aarch64-linux-gnu -cpu max "$test_bin" ops::matmul::neon_tests::neon_dot_f32_matches_ggml_four_accumulator_reduction --test-threads=1
-          RMI_REQUIRE_DOTPROD=1 qemu-aarch64 -L /usr/aarch64-linux-gnu -cpu max "$test_bin" ops::matmul::neon_tests::neon_f16_attention_dot --test-threads=1
+          # The list of filters, and the check that every test module which
+          # only exists on aarch64 is covered by one of them, live in the
+          # script: `scripts/ci-aarch64-suite.sh`.
+          scripts/ci-aarch64-suite.sh "$test_bin"
 
   bigendian:
     name: big-endian compile gate

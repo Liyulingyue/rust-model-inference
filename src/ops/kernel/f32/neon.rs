@@ -3,8 +3,9 @@
 //! Mirrors `bf16/neon.rs` minus the BF16→F32 unpack step. 4-wide FMA
 //! per inner iteration, hsum via `vaddvq_f32` at row end.
 //!
-//! TODO-005: once a CI target exposes aarch64, validate against the
-//! scalar reference in `super::scalar`.
+//! The scalar reference is checked on aarch64: the CI's aarch64 job runs
+//! this module's tests on the emulator (`scripts/ci-aarch64-suite.sh`), so
+//! the comparison against `super::scalar` happens on every push.
 
 #![cfg(all(target_arch = "aarch64", target_endian = "little"))]
 
