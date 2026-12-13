@@ -147,10 +147,20 @@ fn reference_prompt() {
 #[test]
 #[ignore = "requires real weights and stream_oracle.py output"]
 fn real_two_frames() {
+    check_generation("target/drama3/real.json", 2);
+}
+
+#[test]
+#[ignore = "requires real weights and stream_oracle.py --frames 48"]
+fn short_speech() {
+    check_generation("target/drama3/speech.json", 48);
+}
+
+fn check_generation(path: &str, budget: usize) {
     // Real BF16 weights can produce large outliers. Use a per-vector
     // relative L2 tolerance (1e-3); greedy codes are compared exactly.
     let expected: serde_json::Value =
-        serde_json::from_slice(&std::fs::read("target/drama3/real.json").unwrap()).unwrap();
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     let model = Generator::load(std::path::Path::new("models/drama-3")).unwrap();
     let ids = model.prompt("你好。", None).unwrap();
     assert_eq!(
@@ -160,7 +170,7 @@ fn real_two_frames() {
     let opts = Options {
         temperature: 0.,
         top_k: 1,
-        max_frames: 2,
+        max_frames: budget,
         seed: 42,
         ..Default::default()
     };
@@ -208,7 +218,20 @@ fn real_two_frames() {
         )
         .unwrap();
     eprintln!("real frames={frames:?} max_main={max_main:e} max_residual={max_residual:e}");
-    assert_eq!(frames.len(), 2);
+    assert_eq!(expected["max_frames"], budget);
+    let reason = if frames.len() < budget {
+        "eos"
+    } else {
+        "length"
+    };
+    assert_eq!(expected["finish_reason"], reason);
+    assert_eq!(n, frames.len() + usize::from(reason == "eos"));
+    assert_eq!(k, frames.len() * 9);
+    assert_eq!(expected["hidden"].as_array().unwrap().len(), n);
+    assert_eq!(
+        expected["residual_logits"].as_array().unwrap().len(),
+        frames.len()
+    );
     assert_eq!(serde_json::json!(frames), expected["frames"]);
     assert!(max_main <= 1e-3 && max_residual <= 1e-3);
 }

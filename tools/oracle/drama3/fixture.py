@@ -123,7 +123,7 @@ def create_weights(config):
     })
 
 
-def run_reference(model):
+def run_reference(model, max_frames=2):
     import torch
     from fish_speech.models.text2semantic.fish_omni.generate import (
         build_drama3_prompt,
@@ -151,19 +151,28 @@ def run_reference(model):
     # upstream masks residual codes outside the codec's legal range [0, 1024).
     model.audio_decoder.reference_sampling = "argmax"
     frames, reason = generate_drama3(
-        model, prompt, max_new_tokens=2, temperature=1.0,
+        model, prompt, max_new_tokens=max_frames, temperature=1.0,
         top_k=1, top_p=1.0, epsilon_cutoff=0.0,
     )
-    if reason != "length" or len(frames) != 2 or len(hidden) != 2:
-        raise RuntimeError(f"expected two greedy frames, got {reason}: {frames}")
-    if not torch.equal(frames[:, 1], torch.tensor(logits).argmax(-1) - 1):
+    steps = len(frames) + int(reason == "eos")
+    if not len(frames) or len(hidden) != steps or (reason == "length" and steps != max_frames):
+        raise RuntimeError(f"unexpected {reason}: {len(frames)} frames, {len(hidden)} steps")
+    if max_frames == 2 and len(frames) != 2:
+        raise RuntimeError("expected two greedy frames")
+    winners = torch.tensor(logits).argmax(-1)
+    if not torch.equal(frames[:, 1], winners[:len(frames)] - 1):
         raise RuntimeError("semantic code does not match greedy logits")
-    residuals = torch.tensor(residual_logits).reshape(2, 9, 1024)
+    if reason == "eos" and winners[-1].item() != 0:
+        raise RuntimeError("EOS does not match greedy logits")
+    # The official decode step may still run residual heads on the EOS
+    # row. There is no frame for that row and no corresponding Rust logits.
+    residuals = torch.tensor(residual_logits).reshape(-1, 9, 1024)[:len(frames)]
     if not torch.equal(frames[:, 2:], residuals.argmax(-1)):
         raise RuntimeError("residual code does not match legal greedy logits")
     expected = {
         "seed": SEED, "text": TEXT, "oracle": PIN, "torch": str(torch.__version__),
         "input_ids": prompt[:, 0].tolist(), "frames": frames[:, 1:].tolist(),
+        "max_frames": max_frames, "finish_reason": reason,
         "hidden": hidden, "logits": logits, "residual_logits": residuals.tolist(),
     }
     reference = build_drama3_prompt(

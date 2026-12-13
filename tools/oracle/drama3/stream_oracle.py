@@ -193,7 +193,7 @@ def run(args):
             for i, layer in enumerate(group):
                 stream_layer(layer, store, f"{key}{i}.")
     model = FishOmniModel(cfg, backbone, tower, tokenizer).eval()
-    result = fixture.run_reference(model)
+    result = fixture.run_reference(model, args.frames)
     if trace is not None:
         result["trace"] = trace
     return result
@@ -216,9 +216,12 @@ def main():
     parser.add_argument("checkpoint", nargs="?", type=Path, default=fixture.OUT)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--layers", type=int)
+    parser.add_argument("--frames", type=int, default=2, help="greedy generation budget, stop at EOS")
     parser.add_argument("--trace", action="store_true")
     args = parser.parse_args()
-    if (args.layers or args.trace or args.checkpoint.resolve() != fixture.OUT) and not args.output:
+    if not 1 <= args.frames <= 2048:
+        parser.error("--frames must be 1..2048")
+    if (args.layers or args.trace or args.frames != 2 or args.checkpoint.resolve() != fixture.OUT) and not args.output:
         parser.error("supply --output for a trace or external checkpoint")
     if args.output and args.output.resolve() == fixture.OUT / "expected.json":
         parser.error("do not overwrite the reference output")
@@ -229,11 +232,11 @@ def main():
         data = run(args)
     if args.output:
         args.output.write_text(json.dumps(data, ensure_ascii=False, allow_nan=False) + "\n")
-    if not args.layers and args.checkpoint.resolve() == fixture.OUT:
+    if not args.layers and args.frames == 2 and args.checkpoint.resolve() == fixture.OUT:
         check(data, json.loads((fixture.OUT / "expected.json").read_text()))
     print("input_ids", data["input_ids"])
     if "frames" in data:
-        print("frames", data["frames"])
+        print("finish", data["finish_reason"], "frames", data["frames"])
 
 
 if __name__ == "__main__":

@@ -158,6 +158,17 @@ mod tests {
     #[test]
     #[ignore = "requires Drama 3 codec and RMI_DRAMA3_CODEC_ORACLE"]
     fn fish_dac_parity() {
+        check_dac(ComputePolicy::Cpu);
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    #[ignore = "requires a Vulkan device, Drama 3 codec and RMI_DRAMA3_CODEC_ORACLE"]
+    fn fish_dac_vulkan_parity() {
+        check_dac(ComputePolicy::Vulkan);
+    }
+
+    fn check_dac(compute: ComputePolicy) {
         #[derive(serde::Deserialize)]
         struct Fixture {
             input: Option<Vec<f32>>,
@@ -167,7 +178,12 @@ mod tests {
         let dir = std::env::var("RMI_DRAMA3_DIR").unwrap();
         let path = std::env::var("RMI_DRAMA3_CODEC_ORACLE").unwrap();
         let fixture: Fixture = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        let codec = Codec::load(Path::new(&dir)).unwrap();
+        let codec = if compute == ComputePolicy::Cpu {
+            Codec::load(Path::new(&dir))
+        } else {
+            Codec::load_with_compute(Path::new(&dir), 1, compute)
+        }
+        .unwrap();
         if let Some(input) = fixture.input {
             assert_eq!(codec.encode(&input).unwrap(), fixture.codes);
         }

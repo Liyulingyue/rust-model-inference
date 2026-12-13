@@ -38,7 +38,7 @@ def exercise(args, directory, name, *, lossless=False, reference=False, limits=(
         entrypoints.run(Namespace(
             bin=binaries, model=directory, out=out, hybrid=hybrid, frames=2, reference=reference,
             oracle=ROOT / "tiny-pcm.json" if lossless else None, swap=args.swap,
-            baseline=None, repeat=False,
+            baseline=None, repeat=False, prompt="你好。", temperature=0.0, seed=42,
         ))
         outputs.append(out / "cli.wav")
     if len(outputs) == 2:

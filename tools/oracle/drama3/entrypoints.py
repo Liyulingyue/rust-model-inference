@@ -46,11 +46,11 @@ def run(args):
     args.out.mkdir(exist_ok=True, parents=True)
     cli = args.bin / "rust-model-inference"
     server = args.bin / "rust-model-server"
-    text = "你好。"
+    text = args.prompt
     common = ["--tts", "--model", str(args.model), "--threads", "1"]
     options = ["--prompt", text, "--out", str(args.out / "cli.wav"), "--overwrite",
-               "--max-tokens", str(args.frames), "--temp", "0", "--seed", "42"]
-    request = dict(input=text, temperature=0, seed=42, max_tokens=args.frames)
+               "--max-tokens", str(args.frames), "--temp", str(args.temperature), "--seed", str(args.seed)]
+    request = dict(input=text, temperature=args.temperature, seed=args.seed, max_tokens=args.frames)
     if args.reference:
         # Deliberately use only a generated tone, no microphone or private recording.
         path = args.out / "tone.wav"
@@ -150,6 +150,9 @@ if __name__ == "__main__":
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--oracle", type=Path)
     parser.add_argument("--frames", type=int, default=2)
+    parser.add_argument("--prompt", default="你好。")
+    parser.add_argument("--temperature", type=float, default=0.0)
+    parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--repeat", action="store_true")
     parser.add_argument("--hybrid", action="store_true",
                         help="use Vulkan CLI + Auto HTTP, require real DAC graph operations in both")
