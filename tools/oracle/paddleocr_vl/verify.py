@@ -33,8 +33,11 @@ def trace_arrays(path):
         if not row["finite"]:
             raise ValueError(f"non-finite {name}")
         array = np.fromfile(row["binary_path"], dtype="<f4").reshape(row["shape"])
-        arrays.setdefault(name, []).append(array)
-    return arrays
+        arrays.setdefault(name, []).append((int(row.get("occurrence", 0)), array))
+    return {
+        name: [array for _, array in sorted(rows, key=lambda item: item[0])]
+        for name, rows in arrays.items()
+    }
 
 
 def metrics(actual, expected):
