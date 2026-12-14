@@ -102,6 +102,54 @@ command buffer 的尝试**仍未完成**；注意那次失败与本文档另一�
 > `RUST_GPU_ATTENTION=0` 后 slot 3 从 10.8 s 涨到 **27.0 s**（单步 3.4 s），确认
 > 默认走的是 GPU。标签已改为按 `gpu_attention_enabled()` 动态取值。
 
+### 每 block 一次的 AdaLN gate（2026-12-12）
+
+上面那张分段表里的「host silu」和「w1 readback」在今天的代码里已经不是同一笔账：
+FFN 早已合批成单个 command buffer，`host silu` 这一项归零，而 slot 7 实际统计的
+是 **FFN 之后那段 host 尾段**（`readback_norm_and_residual_rows`：回读 W2 的输出，
+再逐行做 `rms_norm_inplace` 加一次门控残差加）。所以本节把 slot 7 的标签改成了
+`host norm+residual (of ffn)`。
+
+这条尾段真正的开销不在残差加本身，而在它里面的 `tanh`：
+
+```rust
+for ((token, residual), gate) in tokens.iter_mut().zip(residual).zip(gates) {
+    *token += *residual * gate.tanh();
+}
+```
+
+AdaLN 的 gate 是 **per-channel** 的——一个 block 里所有 token 看到的是同一组
+`HIDDEN = 3840` 个 gate 值。但上面这行是**逐行**调的，于是每个 block 要算
+`rows * HIDDEN = 3840 * 3840 ≈ 1470 万` 次 `tanh`，而其中只有 3840 个不同的值；
+`tanh` 在 aarch64 上是标量 libm 调用（`tanh_inplace_avx2` / `tanh_approx_avx2`
+都是 x86 only），单次约 20 ns。
+
+改法是把 `tanh` 提到 block 级：每个 block 算一次 `tanh(gate)`（3840 个），行循环
+直接用结果。**`tanh` 是纯函数，所以这只改变调用次数、不改变结果**——算术逐位不变，
+单元测试 `the_hoisted_gate_matches_the_per_row_form_for_every_row` 断言了这一点。
+
+同会话交替 A/B（同一台主机，NVIDIA 驱动 580.173.02，Vulkan 1.4.312，
+`release-fast`，512×512 / 8 步 / seed 42 / `--threads 8` / `--gpu`；base 与优化版
+两个二进制逐轮交替，四轮）：
+
+| 指标 | base（中位） | 每 block 一次（中位） | 变化 |
+|---|---:|---:|---:|
+| denoise | 44.35 s | **39.95 s** | **−9.9%** |
+| `[gpu-block-profile]` 合计 | 42.24 s | **37.92 s** | **−10.2%** |
+| out proj（含尾段） | 4.68 s | **2.64 s** | −43.6% |
+| host norm+residual 尾段（FFN 后） | 2.36 s | **0.28 s** | **−88.0%** |
+
+**输出逐字节一致**：八次运行（base 四次、优化版四次）的 PNG md5 全部相同
+（`e00a8c9c644fd0b8d5ef3bf920a72291`）。
+
+CPU 路径走的是同一个残差加、同样逐行调用，但那里的 denoise 以矩阵乘为主，尾段
+占比小得多，所以收益也小：同会话对照（2 步 / 512×512 / seed 42 / `--threads 20`）
+denoise 105.0 s → 102.3 s（**−2.6%**），PNG md5 同样逐字节一致。
+
+> 这条改动只动 host 尾段。GPU 执行时间没有变化：`[GPU-TRACE]` 显示 273 次提交里
+> 每次 `wait_for_fences` 占 32.3 ms（`queue_submit` 只有 0.022 ms），设备是满负荷的，
+> 所以剩余的瓶颈在 FFN 主栈与 attention 的设备算力上，不在同步开销。
+
 ### ⚠️ 绝对值不可信，只有 A/B 差值可信
 
 历史表格（GPU 150 s / 单步 16.8 s、CPU 466 s、PyTorch 1.89 s/forward）已全部作废，

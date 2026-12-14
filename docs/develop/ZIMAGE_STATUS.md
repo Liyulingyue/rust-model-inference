@@ -153,7 +153,7 @@ dispatch 出问题。**顺序上本该先写 trace 再改，这里搞反了。**
 2. **out proj 查因**（20.4%，277 ms/call）
    远超此前测到的 Q8 投影流式上限（5320 GOP/s 对应约 55 ms），同样值得查。
 3. **attention + RoPE 彻底上 GPU**（10.1% + 1.6%，全在 host）
-   QKV 每 block 往返 177 MB，8 步合计约 80 GB PCIe。`qk_norm_rope.comp` shader 已存在
+   QKV 每 block 往返 177 MB，8 步合计约 80  PCIe。`qk_norm_rope.comp` shader 已存在
    （YuE2 AR 在用）。RoPE 上 GPU 可消掉一次同步 + 一次大往返。
 4. **减少每 block 同步次数**（5 readback → 尽量 1）
    需要重构 `run_block_gpu` 数据流，工程量最大，但天花板最高（6.0 s/步里大部分是
@@ -187,6 +187,84 @@ PyTorch 用 int8 tensor core（mma），而本机 `GL_KHR_cooperative_matrix` gl
    本轮两次"改完直接测速、发现 -inf 才发现错了"，其中一次其实前 3 步都对
 3. 单次前后对比一律不可信；用**同会话交错 A/B**（after/before/after/before）
 4. 排除法猜测有上限；造工具（trace）比猜第 7 轮快
+
+---
+
+## 7. 每 block 一次的 AdaLN gate（2026-12-12）
+
+> 本节记录的是 **2026-12-12** 在主机（NVIDIA 驱动 580.173.02，
+> Vulkan 1.4.312）上的实测，与上文 2026-10-06 的快照不是同一条基线：
+> 第 1 节的 13.9 s/forward 早被后续 commit 改写（FFN 合批、attention 上设备、
+> Q/K norm 与交错 RoPE 上设备），今天同配置是 **4.99 s/forward**。
+
+### 7.1 现状：host 只剩残差尾段
+
+`[gpu-block-profile]` 的 8 步合计（512×512 / 8 步 / seed 42 / `--threads 8` / `--gpu`）：
+
+| slot | 8 步 | 占比 |
+|---|---:|---:|
+| ffn: main stack (gpu) | 17.6 s | 42.4% |
+| attention (gpu) | 10.4 s | 25.0% |
+| norm+adaln+qkv (gpu) | 6.9 s | 16.6% |
+| out proj (gpu) | 4.6 s | 11.1% |
+| ffn: refiner | 1.9 s | 4.5% |
+| **host norm+residual 尾段（FFN 后）** | **2.5 s** | **5.9%** |
+| modulation (host) | 0.13 s | 0.3% |
+
+slot 7 的标签原先写 `w1 readback (of ffn)`，但在合批路径下它统计的是
+`readback_norm_and_residual_rows`——回读 W2 的输出后逐行做 `rms_norm_inplace` 加
+门控残差加。标签已改成 `host norm+residual (of ffn)`；`host silu` 那一项在合批后
+恒为 0，profile 会自动跳过。
+
+### 7.2 改了什么
+
+AdaLN 的 gate 是 **per-channel** 的：一个 block 里所有 token 看到同一组
+`HIDDEN = 3840` 个 gate 值。残差加却是**逐行**调的，于是每个 block 要做
+`rows * HIDDEN = 3840 × 3840 ≈ 1470 万` 次 `tanh`，而只有 3840 个不同的值；
+aarch64 上 `tanh` 是标量 libm 调用（`tanh_inplace_avx2` 与 `tanh_approx_avx2`
+都是 x86 only），单次约 20 ns。
+
+改法：每 block 算一次 `tanh(gate)`，行循环直接用结果。**`tanh` 是纯函数**，
+所以只改调用次数、不改结果——算术逐位不变，由
+`the_hoisted_gate_matches_the_per_row_form_for_every_row` 断言。CPU 路径的
+`run_block` 是同一个调用形状，一并受益。
+
+### 7.3 同会话交替 A/B
+
+两个二进制（base 与本节改动）逐轮交替，各四轮，其余参数完全一致：
+
+| 指标 | base（中位） | 改动后（中位） | 变化 |
+|---|---:|---:|---:|
+| denoise | 44.35 s | **39.95 s** | **−9.9%** |
+| `[gpu-block-profile]` 合计 | 42.24 s | **37.92 s** | **−10.2%** |
+| out proj（含尾段） | 4.68 s | **2.64 s** | −43.6% |
+| host norm+residual 尾段 | 2.36 s | **0.28 s** | **−88.0%** |
+
+**输出逐字节一致**：八次运行的 PNG md5 全部相同
+（`e00a8c9c644fd0b8d5ef3bf920a72291`）。
+
+CPU 路径走同一个残差加、同样逐行调用，但那里 denoise 以矩阵乘为主，尾段占比小：
+同会话对照（2 步 / 512×512 / seed 42 / `--threads 20`，空载）denoise 105.0 s →
+102.3 s（**−2.6%**），PNG md5 同样逐字节一致。
+
+### 7.4 剩下的瓶颈在设备侧
+
+`[GPU-TRACE]`（2 步）：
+
+```
+record (end+reset_fences+submit+wait): 8831.4 ms, 32.350 ms/submission
+  queue_submit: 6.1 ms, 0.022 ms/submission
+  wait_for_fences (GPU executes): 8823.7 ms, 32.321 ms/submission
+```
+
+273 次提交、每次 32.3 ms 几乎全在 `wait_for_fences` 上——**设备是满负荷的**，
+`queue_submit` 只占 0.022 ms。提交数已是每步 136 次（34 blocks × 4 阶段），
+比 2026-10-06 的 1103 次/步降了 8 倍（本节 §4 记的那次 FFN 合批已经完成）。
+继续减少同步次数不会更快：**要再提速只能让设备算得更快**。
+
+按当前分段，FFN 主栈（42.4%）已经是 Q8_0 tiled 的流式量级，attention（25.0%）
+走的是 Z-Image 专有的 `attention_scores_tiled` + 交错 RoPE 链。第 5 节那份优先级
+表里第 1、3、4 项都已在后续 commit 完成，第 5 项（FFN 主栈）仍不建议动。
 
 ---
 
