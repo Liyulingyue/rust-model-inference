@@ -2077,15 +2077,105 @@ rayon worker 与调用线程看到的是同一个值 ⇒ 没有「看不见请�
   所以这条**要不要加由人决定**）。
 - **需要复核这次改动没有误伤现行路径** —— 全套 vulkan lib 套件在本机跑过，结果见上。
 
+### 4.29 EG2 文本塔的注意力是串行 O(n²)：池化 + 窗口化后 2000 token 从 46.9 s 到 14.9 s
 
----
+**症状**：EG2 的**文本塔**（`src/models/embeddinggemma2/text.rs`）的注意力是**串行**的
+`for i in 0..n_tokens { for h in 0..n_head { … } }`，每个 (i, h) 还 `vec![0.0; n_tokens]`
+**重新分配一次** ⇒ ⇒ 输入越长，**CPU 利用率越低**。
 
-## 5. 相关文档
+**实测**（本机 x86_64 / 18 核 / Intel 核显 + lavapipe，`--compute cpu`，
+真实权重 `models/embeddinggemma-2-GGUF/embeddinggemma-2-F16.gguf`）：
 
-- [`TODO.md`](TODO.md) — 当前待办（只保留**未完成**的条目）
-- [`GGML_PARITY_BOUNDARY.md`](GGML_PARITY_BOUNDARY.md) — 判据（验收 vs 诊断）、权威顺序、`_ggml` 清单
-- [`REFERENCE_IMPLEMENTATIONS.md`](REFERENCE_IMPLEMENTATIONS.md) — 参考实现清单与本地 checkout 约定
-- [`OPTIMIZATION.md`](OPTIMIZATION.md) — 优化档案（经验教训、已验证无效方向、kernel 矩阵）
-- [`ARCHITECTURE.md`](ARCHITECTURE.md) — 三大设计法则、模块拓扑
-- [`VULKAN.md`](VULKAN.md) — Vulkan 后端
-- [`docs/usage/jev.md`](../usage/jev.md) — JEV 用法（含 §3.4 分组多趟）
+| token 数 | Embedding 耗时 | wall | **CPU%** |
+|---|---|---|---|
+| ~280 | 2.46 s | 2.84 s | **243%** |
+| ~560 | 6.61 s | 7.00 s | 199% |
+| ~1000 | 16.52 s | 16.91 s | 161% |
+| ~2000 | **46.12 s** | 46.54 s | **139%** |
+
+⇒ ⇒ **加线程几乎没用**：2000 token 时 threads 1 → 8 只从 53.9 s 买到 48.0 s（**11%**）⇒
+**这段工作基本不可并行**。而媒体路径（280 个 soft token）反而是 **552% CPU** ⇒
+**视觉塔的注意力本来就是并行的**（`src/models/embeddinggemma2/vision.rs:639` 的
+`pool.compute`）⇒ ⇒ **真凶是文本塔**。
+
+**修法**（`src/models/embeddinggemma2/text.rs` 的 Step e）：
+
+1. **把 (token, head) 派发到 `ComputePool`** —— 每个 (i, h) 写自己的
+   `attn_out[i * attn_dim + h * head_dim ..]` ⇒ **不重叠** ⇒ 可并行；
+2. **滑窗层只算窗口内的 key**（原来虽然不点积窗口外的 key，但**仍然扫全部 j**，
+   而且 V 加权求和**也遍历全部 j**）⇒ ⇒ 滑窗层从 O(n²) 降到 O(n · window)；
+3. **每个 worker 一条 scores 行**（不再每个 (i, h) 重新分配）。
+
+**为什么能逐位一致**（这一条是本条能成立的前提）：
+
+- `softmax_inplace`（`src/ops/softmax.rs:64`）的求和是 **f64 顺序累加**
+  ⇒ 窗口外的 `-inf` 项贡献的是**精确 0** ⇒ ⇒ **把满长度的 scores 行换成窗口长度的，
+  结果一位都不变**（max 不受影响，sum 只多了几个精确 0）。
+- V 加权求和同理：窗口外的项权重是 0，累加 `±0.0` 不改变累加器（累加器从 `+0.0`
+  起且只会加上非负乘积 ⇒ 不会出现 `-0.0` 的符号翻转）。
+- 并行不改变数值：每个 (i, h) 由**一个** worker 算完，归约顺序与串行版完全一致。
+
+**三重验证**：
+
+| 验证 | 做法 | 结果 |
+|---|---|---|
+| 单元 | 新增 `attention_is_bit_identical_across_pool_widths`（合成模型，池宽 1/2/8） | **逐位相同** ✓ |
+| 真实权重 A/B | 改动前后的 release-fast 二进制跑同一提示，比 768 维输出的**位模式** | 短提示 / 2000 token / 媒体路径 **三处全部逐位相同** ✓ |
+| HF 参考 | `tests/embeddinggemma_2{,_text_oracle,_multimodal_oracle,_smoke,_vision_smoke,_audio_smoke}` | **21 条全绿** ✓（文本/视觉/音频都对上仓库里已提交的 HF 参考） |
+
+**改完的数字**（新旧二进制对照，同一台机器）：
+
+| token | 线程 | 旧 | 新 | 加速 |
+|---|---|---|---|---|
+| 280 | 1 | 2926 ms | 2948 ms | 0.99×（无回归） |
+| 280 | 8 | 2500 ms | 1635 ms | **1.53×** |
+| 1000 | 8 | 16235 ms | 6364 ms | **2.55×** |
+| 2000 | 1 | 56828 ms | 47885 ms | 1.19×（窗口化本身就有收益） |
+| 2000 | 8 | 46947 ms | **14887 ms** | **3.15×** |
+
+⇒ **2000 token：46.9 s → 14.9 s**；单线程也有 1.19× ⇒ 窗口化是**算法层面**的收益，
+并行化是**常数因子**的收益。媒体路径**没变**（15.9 s → 16.4 s，在 ±15% 的run-to-run
+波动内）⇒ ⇒ **媒体路径的成本在视觉塔**（见 TODO-059 的更正）。
+
+**顺带一：本机那份 EG2 的 GGUF 是过期的，重转就好了。**
+
+`models/embeddinggemma-2-GGUF/embeddinggemma-2-F16.gguf` 是 **2026-10-12** 的产物，
+比 #211（2026-11-06 落地）早 ⇒ 它的 **tokenizer 块**是旧 converter 写的
+（`tokenizer.ggml.model = "gpt2"` / `pre = "gpt2"` / `bos_token_id = 1` /
+`add_bos_token = False`）⇒ ⇒ 仓库的 tokenizer **直接拒绝这个文件**
+（`Unsupported tokenizer.ggml.pre "gpt2"`）⇒ ⇒ **EG2 在本机一直跑不起来**。
+
+用仓库自己的 converter（`tools/converter/embeddinggemma2/convert_embeddinggemma2.py`）
+对着同一份 HF 权重重转 ⇒ **新旧两个 GGUF 的 1376 个张量逐字节相同**，
+差别**只有** tokenizer 那 5 个键（+ epsilon 的字面量写法，同一个 f32）⇒
+⇒ 「本机文件唯一的缺陷就是 tokenizer 块」这件事，是**逐张量比对**出来的，不是推断的。
+
+⇒ ⇒ **仓库的契约（`tests/embeddinggemma_2.rs:50-62` 钉死
+`model == "gemma4"` + `add_bos/add_eos == true`）是对的**，
+**unsloth 那个 GGUF 也符合同一个 tokenizer 契约**（它只是 arch 名与张量布局不同，
+喂不进本仓库的 EG2 路径 ⇒ 不是替代品）。
+
+**顺带二：仓库的两个 venv 全是坏的，症状很像「依赖没装」。**
+
+`.venv` 与 `models/.venv` 的 `pyvenv.cfg` 都写着 `version = 3.12.3`，
+但 `bin/python` 是指向 `/usr/bin/python` 的软链 —— **系统的 `python` 从 3.12 升到 3.14
+之后，这个软链被带跑了** ⇒ ⇒ venv 的解释器变成 3.14，site-packages 还是 3.12 的
+⇒ ⇒ **numpy / safetensors / gguf / torch / transformers / modelscope 全部 import 失败**。
+
+⇒ ⇒ **修法一行**：`ln -sf /usr/bin/python3.12 .venv/bin/python`（两个 venv 各一次）⇒
+**不用重装、不用下载**，torch/transformers 立刻可用。
+⇒ ⇒ **教训**：venv 的 `bin/python` 指向的是**系统的 `python`**而不是 `pyvenv.cfg` 里
+记的那个版本 ⇒ **系统换 Python 大版本时，所有 venv 会在同一天全哑** ⇒
+⇒ 症状是「依赖没装」，但根因是**软链漂移** ⇒ 先查 `pyvenv.cfg` 与
+`readlink .venv/bin/python` 的差，别急着重装。
+
+**需要复核**：
+
+- **需要在 aarch64 真机上复核 TODO-059 那条原始记录**（媒体路径 50.8 s、
+  `user ≈ real`）—— 本机（x86_64）测到的是 15.9 s / 552% CPU ⇒ **不成立** ⇒
+  那台机器上到底发生了什么，需要复核。
+- **需要复核「视觉塔」这条新结论在 aarch64 上是否也成立** —— 本机的成本拆分是
+  视觉塔 ≈ 14.8 s / 文本塔 ≈ 1.6 s ⇒ 复核方式：在那台机器上跑
+  `--embedding --image` 并对比 `--embedding --prompt`（同 token 数）。
+- **需要复核 `--compute vulkan` 下 EG2 的设备路径**（TODO-059 的第三条）——
+  本机只有 lavapipe ⇒ 「设备为什么没接活」判不了。

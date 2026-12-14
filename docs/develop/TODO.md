@@ -2743,7 +2743,55 @@ PhysBrain1.5-2B、Qwen-Drive、LongCat 图像、Omni、BGE-VL-Screenshot，≥12
 
 ---
 
-### TODO-059: EmbeddingGemma-2 的文本塔 forward 不走线程池 —— 媒体 embedding 比文本慢 50 倍
+### TODO-059: EmbeddingGemma-2 的媒体路径慢在**视觉塔**，不在文本塔（2026-12-14 更正）
+
+> **2026-12-14 更正**：本条原先的标题与「根因」**与现行代码不符**，实测已否证。
+> 原文保留在下面（「原记录」），更正与新证据在前面。
+
+**更正一：文本塔一直走线程池。** 原记录说 `forward_inputs`「从不通过它分发」、
+`per_layer_model_proj` / `text_embproj`「逐 token 直接调 `Weight::forward`」——
+**这在 #211（`3f798030`，2026-11-06）之后的代码里不成立**：`src/models/embeddinggemma2/text.rs`
+的 Step 2/3/4 全部走 `forward_rows(&self.pool, …)`，而 `forward_rows` 用
+`pool.compute` 按行分区。原记录那几条测量是在**合并前的分支**上做的
+（`65b8ca11` 那版确实没有 `forward_rows`）。
+
+**更正二：媒体路径不是单核。** 本机（x86_64 / 18 核 / Intel 核显 + lavapipe，
+768×768 图，`--compute cpu`）实测：
+
+| 线程 | Embedding 耗时 | CPU% |
+|---|---|---|
+| 1 | 60.6 s | 99% |
+| 8 | 15.9 s | **551%** |
+
+⇒ 8 线程快 **3.8×** ⇒ 「`user ≈ real` ⇒ 只用一个核」在本机不成立。
+
+**更正三：「比文本慢 50 倍」的两个数不可比。** 原记录比的是**文本 ~5 token（1.0 s）**
+与**媒体 ~280 soft token（50.8 s）** ⇒ 媒体路径的 token 数是文本的 56 倍；
+而且媒体路径还要跑**视觉塔**（768×768 ⇒ 48×48 = **2304 个 patch**），
+文本路径根本没有这一段 ⇒ 两者本来就不是同一件事。
+
+**现在的真实成本结构**（本机实测，768×768 图）：
+
+| 段 | 耗时 |
+|---|---|
+| 视觉塔（2304 patch，27 层，含 O(n²) 双向注意力） | **≈ 14.8 s** |
+| 文本塔（≈ 280 soft token） | ≈ 1.6 s |
+
+⇒ ⇒ **媒体路径的成本在视觉塔**。它的注意力**已经是并行的**
+（`src/models/embeddinggemma2/vision.rs:639` 用 `pool.compute` 分发 (patch, head) 任务），
+慢的原因是**算法量本身**：每个 (patch, head) 要扫全部 2304 个 key ⇒
+27 层 × 2304² × 8 head × 64 dim ⇒ **O(n²) 的算子量**，
+而 `dot_f32` 被调用 2304 × 8 × 2304 × 27 ≈ **11 亿次**（调用开销本身就很可观）。
+
+**待做**（**需要另开一条**，本条只更正事实）：
+
+1. 视觉塔注意力的**分块/tiled** 实现，把 O(n²) 的访存变成 O(n) —— 但要**逐位一致**
+   的话，tiled 的归约顺序会变 ⇒ 得先定判据（逐位 vs 声明过的误差界）。
+2. `dot_f32` 的**调用开销**：11 亿次小函数调用 ⇒ 换成内联/批量 kernel 是一条低风险的路。
+3. 视觉塔里剩下的串行段（RMSNorm + 轴向 RoPE，逐 patch 逐 head，31M 次超越函数）
+   也可以分发到池上。
+
+**原记录（2026-10，已否证的根因）**：
 
 **实测**（aarch64，8 线程可用，`--embedding`，同一个 1.29 GB GGUF）：
 
@@ -2755,7 +2803,7 @@ PhysBrain1.5-2B、Qwen-Drive、LongCat 图像、Omni、BGE-VL-Screenshot，≥12
 `user ≈ real` → **只用了一个核** ✗。视觉塔本身不慢
 （`tests/embeddinggemma_2_vision_smoke` 48×48 输入 0.76 s ✓）。
 
-**根因**：`src/models/embeddinggemma2/text.rs` 的 `EmbeddingGemmaTextModel` 持有
+**根因（已否证）**：`src/models/embeddinggemma2/text.rs` 的 `EmbeddingGemmaTextModel` 持有
 `pool: Arc<ComputePool>`（第 295 行 ✓、构造于第 306 行 ✓），但 `forward_inputs`
 **从不通过它分发** ✓ —— 全文只有字段、构造和一句 "mean pool" 注释引用 `pool` ✓：
 
@@ -2766,15 +2814,16 @@ PhysBrain1.5-2B、Qwen-Drive、LongCat 图像、Omni、BGE-VL-Screenshot，≥12
 
 其它模型（qwen35 / llama / gemma4 …）都在这些循环里用 `ComputePool` ✓。
 
-**待办**：
+**待办（已由 2026-12-14 的改动部分完成）**：
 
 1. 把 `forward_inputs` 的逐 token 循环按 token 分块交给 `ComputePool::compute` ✓
-   （每线程一个输出切片 ✓，照 `src/models/qwen35/trunk/weights.rs` 的
-   `matmul_weight_batch_pooled` 写法 ✓）。
+   —— **这条本来就已经满足**（`forward_rows`），无需改动 ✓。
 2. Step 2 的 `per_layer_model_proj` 是逐 token 独立的 ✓，可以**一次算完整批**
-   （`PreparedRows::matmul_group` 或批量 kernel ✓）。
-3. 改完复测：媒体路径应从 50 s 降到个位数秒 ✓，并用
-   `tests/embeddinggemma_2_multimodal_oracle`（2 passed ✓）确认数值不变 ✓。
+   （`PreparedRows::matmul_group` 或批量 kernel ✓）—— **也已满足** ✓。
+3. 改完复测：媒体路径应从 50 s 降到个位数秒 ✓ —— **媒体路径没降**
+   （本机 15.9 s，瓶颈在视觉塔 ⇒ 见上）✓；但**文本塔的注意力被并行化 + 窗口化**了
+   （2000 token：46.9 s → 14.9 s）⇒ 详见
+   [`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) §4.29 ✓。
 
 **同一处的第三个后果：`--compute vulkan` 下 EG2 一个算子都不上设备。**
 
@@ -2785,12 +2834,18 @@ PhysBrain1.5-2B、Qwen-Drive、LongCat 图像、Omni、BGE-VL-Screenshot，≥12
 | CPU | 779 ms | — |
 | Vulkan | 762 ms | **没有任何 `scope=` 行** ✓ |
 
-CLI 接受 `--compute vulkan` 并如实报 `backend=partial mode=embedding` ✓，但耗时与 CPU 一样 ✓ →
-塔的 matmul 直接调 `Weight::forward` ✗，没有 `try_vulkan_rows` 分支 ✗（与 TODO-058 的
-qwen35 CLIP 塔同一类缺口 ✓）。权重是 Q8_0/BF16/F32 ✓，设备侧格式都支持 ✓ → 补分支即可 ✓。
+CLI 接受 `--compute vulkan` 并如实报 `backend=partial mode=embedding` ✓，但耗时与 CPU 一样 ✓。
 
-**收益预估**：文本路径本来就快（0.8 s ✓ → 收益小 ✓）；媒体路径 50.8 s ✗ → 收益大 ✓，
-但要先做上面的批量化 ✓（否则单线程 + 设备提交开销会互相拖累 ✓）。
+> **2026-12-14 更正**：原文把原因判成「塔的 matmul 直接调 `Weight::forward` ✗，
+> 没有 `try_vulkan_rows` 分支 ✗」—— **这条已过期**：`forward_rows` 现在**有**
+> `try_vulkan_rows` 分支（`src/models/embeddinggemma2/text.rs`，
+> `#[cfg(feature = "vulkan")]` 块内）⇒ 设备不接活的原因在别处。
+> **需要复核**：本机没有独显（只有 lavapipe），**「设备为什么没接活」这条要在有独显的
+> 机器上重新测**；复核方式：`--compute vulkan` + `RMI_PARITY_TRACE_NODES=1`，
+> 看文本塔的投影有没有进 `scope=`。
+
+**收益预估**：文本路径本来就快（0.8 s ✓ → 收益小 ✓）；媒体路径的收益取决于
+**视觉塔**能不能上设备（那才是 15 s 的大头 ✓）⇒ 见上面的待办 ✓。
 
 **关联**：`src/models/embeddinggemma2/text.rs`、`src/models/embeddinggemma2/mod.rs`
 （`compute_media_embedding`）、`tests/embeddinggemma_2_vision_smoke.rs`、TODO-058。
