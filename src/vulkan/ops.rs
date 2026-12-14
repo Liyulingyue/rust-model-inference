@@ -4786,6 +4786,7 @@ pub(crate) struct Qwen3Ops<'a> {
     rms_norm_fast_pipeline: usize,
     q8_tiled: bool,
     paired_k: bool,
+    cooperative_q5_expert_matvec: bool,
     /// Which reduction order the F32 KV attention's value kernel uses.
     ///
     /// 0 is the compensated sum, 1 the CPU's sequential sum. The mode is a
@@ -5118,6 +5119,7 @@ impl<'a> Qwen3Ops<'a> {
             f32_kv_value_reduction: 0,
             f32_kv_score_reduction: 0,
             paired_k: false,
+            cooperative_q5_expert_matvec: false,
             q8_tiled: std::env::var("RUST_GPU_DP4A")
                 .map(|value| value != "0")
                 .unwrap_or(context.supports_integer_dot_product())
@@ -5702,6 +5704,7 @@ impl<'a> Qwen3Ops<'a> {
     /// where packed 8-bit dot products would be emulated.
     pub(crate) fn enable_paired_k_quants(&mut self) {
         self.paired_k = tiled_matmul_enabled();
+        self.cooperative_q5_expert_matvec = self.paired_k && self.context.is_apple_integrated();
     }
 
     fn paired_k_pipeline(&self, ordinary: usize) -> Option<usize> {
@@ -5711,6 +5714,19 @@ impl<'a> Qwen3Ops<'a> {
             Q6_K_MATMUL if self.paired_k => Some(Q6_K_PAIRS),
             _ => None,
         }
+    }
+
+    fn paired_expert_pipeline(&self, format: GpuWeightFormat, rows: usize) -> Option<usize> {
+        // One token selects distinct experts, so no weights can be shared
+        // between rows. On Apple GPUs the eight-lane Q5_K reduction was
+        // faster in both projections. Keep the paired prefill path.
+        if rows == 1
+            && (format == GpuWeightFormat::Q6_K
+                || (format == GpuWeightFormat::Q5_K && self.cooperative_q5_expert_matvec))
+        {
+            return None;
+        }
+        self.paired_k_pipeline(format.layout().2)
     }
 
     fn record_linear_dispatch(
@@ -6426,10 +6442,7 @@ impl<'a> Qwen3Ops<'a> {
         )?;
         // The packed kernels share the row ABI. For these formats only,
         // the otherwise unused Q8_0 sum fields carry the optional pair table.
-        if let Some(pipeline) = self
-            .paired_k_pipeline(format.layout().2)
-            .filter(|_| token_rows > 1 || format != GpuWeightFormat::Q6_K)
-        {
+        if let Some(pipeline) = self.paired_expert_pipeline(format, token_rows) {
             push[18] = u32::from(pairs.is_some());
             if let Some(pairs) = pairs {
                 if pairs.ids != push[23] || pairs.rows != token_rows || pairs.used != selection.used
@@ -19390,6 +19403,19 @@ mod tests {
         let scratch = f32_region(&mut cursor, N).unwrap();
         let mut ops = Qwen3Ops::new_with_size(context, cursor, 4).unwrap();
         ops.enable_paired_k_quants();
+        assert_eq!(
+            ops.paired_expert_pipeline(GpuWeightFormat::Q5_K, 1),
+            (ops.paired_k && !context.is_apple_integrated()).then_some(Q5_K_PAIRS)
+        );
+        assert_eq!(
+            ops.paired_expert_pipeline(GpuWeightFormat::Q5_K, 2),
+            ops.paired_k.then_some(Q5_K_PAIRS)
+        );
+        assert_eq!(
+            ops.paired_expert_pipeline(GpuWeightFormat::Q4_K, 1),
+            ops.paired_k.then_some(Q4_K_PAIRS)
+        );
+        assert_eq!(ops.paired_expert_pipeline(GpuWeightFormat::Q6_K, 1), None);
         let selection = ExpertSelection {
             ids,
             count: 11,
