@@ -19,6 +19,8 @@ layout(push_constant) uniform PC {
     /// Nonzero when every token is visible; see `softmax.comp`.
     uint full_attention;
     uint reduction_mode;
+    /// Nonzero when the V cache holds F16 values packed two per word.
+    uint kv_is_f16;
 } pc;
 
 void add_pair(inout float high, inout float low, float value) {
@@ -53,10 +55,11 @@ void main() {
         float score = round_f16_rte(uintBitsToFloat(
             arena.data[pc.scores_word + (row * pc.q_heads + head) * pc.sequence_length + token]
         ));
-        uint value_index = pc.cache_v_word
-            + (pc.layer * pc.capacity + token) * (pc.kv_heads * pc.head_dim)
+        uint element = (pc.layer * pc.capacity + token) * (pc.kv_heads * pc.head_dim)
             + kv_head * pc.head_dim + dimension;
-        float value = round_f16_rte(uintBitsToFloat(arena.data[value_index]));
+        float value = pc.kv_is_f16 != 0u
+            ? f16_half(arena.data[pc.cache_v_word + element / 2u], element)
+            : round_f16_rte(uintBitsToFloat(arena.data[pc.cache_v_word + element]));
         // Keep the product out of `add_pair` as a named `precise` temporary:
         // passing the expression inline lets glslang contract it into an FMA
         // inside the pair, which moves the image by up to one 8-bit level.

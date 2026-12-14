@@ -7,12 +7,10 @@
 
 use crate::app::cli::{EmbeddingOutput, KvFormat};
 use crate::core::loader::model_config_from_source;
-use crate::core::prefill::ChunkedPrefill;
 use crate::core::tensor::TensorSource;
 use crate::core::tokenizer::{load_tokenizer, EncodeOptions};
 use crate::models::llama::trunk::LlamaSession;
 use crate::models::qwen3::embedding::l2_normalize_embedding as normalize;
-use crate::ops::rms_norm_grouped;
 use std::time::Instant;
 
 pub fn compute_embedding(
@@ -73,28 +71,24 @@ fn compute_embedding_with_kv(
         1,
     )
     .map_err(|error| format!("Decoder embedding session init failed: {error}"))?;
-    session
-        .prefill(&tokens, 1)
+    // The embedding contract needs the last hidden state after the
+    // model's output RMSNorm — not a vocabulary distribution. Asking the
+    // session for it directly skips the LM head (an `n_embd × vocab`
+    // matmul whose result was thrown away) and keeps the output norm
+    // inside the session, where it is computed once.
+    let mut pooled = session
+        .forward_hidden_state(&tokens, 1)
         .map_err(|error| format!("Decoder embedding prefill failed: {error}"))?;
 
-    let n_embd = config.n_embd;
-    let mut pooled = vec![0.0f32; n_embd];
-    rms_norm_grouped(
-        &session.scratch.x[..n_embd],
-        &session.weights.output_norm,
-        &mut pooled,
-        session.norm_groups,
-        config.norm_eps,
-    );
     #[cfg(feature = "parity-trace")]
     if crate::parity_trace::enabled("embedding.pooled") {
-        crate::parity_trace::checkpoint("embedding.pooled", None, &[n_embd], &pooled)
+        crate::parity_trace::checkpoint("embedding.pooled", None, &[pooled.len()], &pooled)
             .map_err(|e| e.to_string())?;
     }
     normalize(&mut pooled)?;
     #[cfg(feature = "parity-trace")]
     if crate::parity_trace::enabled("embedding.final") {
-        crate::parity_trace::checkpoint("embedding.final", None, &[n_embd], &pooled)
+        crate::parity_trace::checkpoint("embedding.final", None, &[pooled.len()], &pooled)
             .map_err(|e| e.to_string())?;
     }
     Ok(pooled)

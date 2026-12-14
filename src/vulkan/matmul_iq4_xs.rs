@@ -165,6 +165,7 @@ pub fn matmul_iq4_xs(
         n_in,
         n_out,
         output,
+        None,
     ) {
         Ok(()) => Ok(()),
         Err(error) => {

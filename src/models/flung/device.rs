@@ -181,10 +181,7 @@ impl FlungDeviceRuntime {
         }
         // The final LayerNorm has no modulation: its weight is one and its
         // shift is zero.
-        let zeros = vec![0.0f32; d];
-        let head_norm = graph
-            .upload_modulated_norm(&zeros, &zeros)
-            .map_err(|error| error.to_string())?;
+        let head_norm = graph.bind_head_norm().map_err(|error| error.to_string())?;
         Ok(Self {
             graph,
             weights: FlungBlockWeights {

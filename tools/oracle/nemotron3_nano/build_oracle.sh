@@ -4,8 +4,21 @@
 #
 # The source tree is read-only: only the example harness is replaced.
 #
-# On x86 the build is scalar-only (no AVX2 / FMA auto-vectorization) so
-# the reference matches this repository's scalar path bit for bit.
+# On x86 this build is **not** scalar: SSE2 is the x86-64 baseline and
+# cmake cannot switch it off, so `ggml_vec_silu_f32` still runs upstream's
+# 4-lane SSE2 kernel with an unfused `MADD128`. The repository uses the
+# fused polynomial (`silu_ggml`), so the two differ by up to one ULP on
+# ~0.46% of the values -- the x86 side of this comparison is therefore
+# expected to be red on the SSM branch. The bit-exact claim recorded for
+# nemotron is an **aarch64** one (both sides built for
+# armv8.2-a+dotprod, see below); the x86 build exists to run the
+# comparison at all, not to be bit-exact.
+#
+# Note that `-U__SSE2__` would not make it bit-exact either: it drops the
+# whole vector onto libm's `expf`, which differs from the polynomial on
+# ~26% of the values. There is no x86 build of upstream that matches the
+# repository's polynomial bit for bit -- see the "口径" section in
+# docs/develop/GGML_PARITY_BOUNDARY.md.
 #
 # On aarch64 that is not enough: NEON is part of the base ISA and cannot
 # be switched off, so ggml always takes its ARM kernels. The repository

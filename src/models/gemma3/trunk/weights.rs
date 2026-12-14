@@ -26,7 +26,7 @@
 
 use crate::core::loader::GGUFLoader;
 use crate::core::tensor::{GGMLType, TensorSource};
-use crate::ops::float::{bf16_to_f32, f16_to_f32};
+use crate::ops::float::f16_to_f32;
 use crate::ops::kernel::{F16Weight, QuantizedTensor};
 
 pub use crate::models::bitnet::{BitLinearSlot, BitLinearWeights};
@@ -114,45 +114,21 @@ pub struct Gemma3Model {
     pub token_embedding_rows: Vec<f32>,
 }
 
-/// Helper: load an F16 / F32 / BF16 tensor as `Vec<f32>`. Mirrors
-/// `qwen3::trunk::weights::get_f32_tensor` — see that function's
-/// doc-comment for the BitNet F16-arm history.
+/// Helper: load an F16 / F32 / BF16 tensor as `Vec<f32>`. The F16 arm is
+/// required because the BitNet checkpoints ship every RMSNorm gain as
+/// F16 — see `qwen3::trunk::weights::get_f32_tensor` for the history.
 pub fn get_f32_tensor<S: TensorSource + ?Sized>(
     source: &S,
     name: &str,
     expected_len: usize,
 ) -> Vec<f32> {
-    let info = source
-        .tensor_info(name)
-        .unwrap_or_else(|| panic!("tensor {name} not found"));
-    let bytes = source
-        .tensor_slice(name)
-        .unwrap_or_else(|| panic!("slice {name} not found"));
-    let mut output = vec![0.0; expected_len];
-    match info.ggml_type {
-        GGMLType::F32 => {
-            for (value, chunk) in output.iter_mut().zip(bytes.chunks_exact(4)) {
-                *value = f32::from_le_bytes(chunk.try_into().unwrap());
-            }
-        }
-        GGMLType::BF16 => {
-            for (value, chunk) in output.iter_mut().zip(bytes.chunks_exact(2)) {
-                let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
-                *value = bf16_to_f32(bits);
-            }
-        }
-        GGMLType::F16 => {
-            for (value, chunk) in output.iter_mut().zip(bytes.chunks_exact(2)) {
-                let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
-                *value = f16_to_f32(bits);
-            }
-        }
-        other => panic!(
-            "gemma3::get_f32_tensor {name}: unsupported ggml_type {other:?}; \
-             expected F32/F16/BF16"
-        ),
-    }
-    output
+    crate::core::tensor::load_f32_tensor_as_or_panic(
+        source,
+        name,
+        expected_len,
+        crate::core::tensor::F32Storage::F32_BF16_F16,
+        "gemma3::get_f32_tensor",
+    )
 }
 
 /// Helper: load one BitLinear slot (RMSNorm gain + I2_S payload)

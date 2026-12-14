@@ -11,7 +11,7 @@ use super::util::{
 };
 use super::weights::Qwen3Model;
 use crate::core::prefill::{checked_prefill_batch_size, prefill_chunks};
-use crate::core::scratchpad::{KvCache, KvFormat, KvLifecycle};
+use crate::core::scratchpad::{KvCache, KvLifecycle};
 use crate::ops::kernel::{PreparedRows, Weight};
 use crate::ops::rope::rope_neox_inplace;
 use crate::ops::*;
@@ -441,7 +441,11 @@ impl Qwen3Session<'_> {
         let mut cpu = Qwen3Session::new_with_compute(
             self.model,
             self.capacity,
-            KvFormat::F16,
+            // The reference must keep the session's own cache format: the
+            // resident decoder writes F32 into an F32 cache and F16-rounded
+            // values into an F16 one, and `validate_model_kv` compares the
+            // two caches element by element.
+            self.kv_state.format,
             KvLifecycle::Ephemeral,
             crate::compute::ComputePolicy::Cpu,
         )?;

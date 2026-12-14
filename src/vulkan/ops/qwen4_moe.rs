@@ -326,6 +326,7 @@ impl MoeRuntime {
                 router_spec,
                 layer.router_n_in,
                 layer.router_n_out,
+                None,
             )?;
             let router = runtime.weights[&key].1;
             // The gate and the up projection read rows of `width`

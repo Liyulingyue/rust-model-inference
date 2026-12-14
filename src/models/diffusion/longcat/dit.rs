@@ -115,7 +115,7 @@ impl<'a> Linear<'a> {
         if let Some(weight) = &self.gpu {
             let rows = x.len() / self.input;
             let mut out = vec![0.0; rows * self.output];
-            if weight.try_vulkan_rows(x, &mut out, rows) {
+            if weight.try_vulkan_rows(x, &mut out, rows, None) {
                 for chunk in out.chunks_exact_mut(self.output) {
                     for (value, bias) in chunk.iter_mut().zip(&self.bias) {
                         *value += bias;

@@ -35,6 +35,12 @@ pub(crate) struct DenseShape {
     pub approximate_silu_multiline: bool,
     pub attention_mode: AttentionMode,
     pub compensated_rms_norm: bool,
+    /// Whether the F32 KV attention sums in the CPU's order.
+    ///
+    /// The compensated sums are the more accurate ones, but the models that
+    /// compare against the CPU need the CPU's order to agree with it bit
+    /// for bit. False keeps the compensated sums.
+    pub f32_kv_cpu_reductions: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -253,6 +259,7 @@ pub(crate) fn record_dense_layer(
                         kv_count,
                         rows,
                         kv_count,
+                        false,
                     )?;
                 }
                 DenseOp::Attention => {
@@ -966,6 +973,9 @@ impl DenseVulkanSession {
         if config.compensated_rms_norm {
             ops.enable_compensated_rms_norm()?;
         }
+        if config.f32_kv_cpu_reductions {
+            ops.enable_f32_kv_cpu_reductions();
+        }
         let mut buffers = UploadedBuffers::new(context);
         let mut layers = Vec::with_capacity(config.n_layer);
         let bind = |ops: &mut Qwen3Ops<'_>, buffers: &[GpuBuffer], kinds: &[GGMLType]| {
@@ -1164,6 +1174,19 @@ impl DenseVulkanSession {
                 Err(error)
             }
         }
+    }
+
+    /// Read back the last row's post-`output_norm` hidden state.
+    ///
+    /// `forward_chunk` records the output norm into `layout.normed` even
+    /// when the LM head is skipped, so the hidden state is available after
+    /// a `project_logits = false` chunk. The result is copied out of the
+    /// arena mapping because the caller owns it beyond the next dispatch.
+    pub(crate) fn read_hidden(&self) -> Result<Vec<f32>, VulkanError> {
+        Ok(self
+            .ops
+            .read_f32(self.layout.normed, self.config.n_embd)?
+            .to_vec())
     }
 
     fn record_weights(
@@ -1420,6 +1443,7 @@ fn weight_only_dense_batches_layer_submissions() {
         approximate_silu_multiline: true,
         attention_mode: super::ops::AttentionMode::PreparedF16,
         compensated_rms_norm: false,
+        f32_kv_cpu_reductions: false,
     };
     let norm = [1.0; WIDTH];
     let values = [1.0_f32 / 64.0; WIDTH * WIDTH];

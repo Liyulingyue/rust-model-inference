@@ -74,7 +74,7 @@ impl Projection {
             output_width,
             rows * output_width,
         )?;
-        let (key, _) = runtime.ensure_weight(bytes, spec, input_width, output_width)?;
+        let (key, _) = runtime.ensure_weight(bytes, spec, input_width, output_width, None)?;
         Ok(Self {
             bindings: runtime.weights[&key].1,
             spec,
@@ -195,6 +195,7 @@ impl HcRuntime {
                 GpuWeightFormat::F32.with_mode(GpuMatmulMode::Dot),
                 width,
                 1,
+                None,
             )?;
             norm.push(runtime.weights[&key].1);
         }
@@ -478,6 +479,7 @@ impl HcLayerRuntime {
                     GpuWeightFormat::F32.with_mode(GpuMatmulMode::Dot),
                     width,
                     1,
+                    None,
                 )?;
                 norm.push(runtime.weights[&key].1);
             }

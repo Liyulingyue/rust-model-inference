@@ -535,19 +535,34 @@ impl<'model> Qwen3Session<'model> {
                 model.source.metadata("qwen3vl.vulkan_f32_kv"),
                 Some(crate::core::tensor::MetaValue::Bool(true))
             )
+            // The resident decoder implements the F32 KV contract: the
+            // cache keeps the values the CPU path would have kept, and the
+            // attention reads them back in F32. It used to require an F16
+            // cache, which put the device out of reach of the CLI default
+            // (`--kv-cache` is F32) and made `--compute vulkan` fail on
+            // every default invocation.
+            //
+            // The F32 attention reduces in the CPU's own order (the ops
+            // picks the mode from the host's CPU), so on a host that has
+            // the CPU's tree the device's forward is the CPU's bit for
+            // bit. Where the host reduces differently the two differ in
+            // the last bits, which the model contract measures (relative
+            // L2 <= 0.05) and the greedy probe bounds.
+            || !crate::models::qwen3::is_wevisone(model.source.as_ref())
         {
             compute_policy
                 .context()
                 .map_err(|error| error.to_string())?
         } else if compute_policy == ComputePolicy::Vulkan {
-            return Err("Qwen3 Vulkan currently requires F16 KV".into());
+            // WeVisOne's reference harness pins F32 KV *and* F32 attention on
+            // the host. The device keeps its attention in F32 too, but the
+            // harness pins its own reduction order, so the model keeps its
+            // own opt-in (`qwen3vl.vulkan_f32_kv`) instead of inheriting the
+            // decoder's default.
+            return Err("WeVisOne Vulkan requires F16 KV".into());
         } else {
             if compute_policy != ComputePolicy::Cpu {
-                if crate::models::qwen3::is_wevisone(model.source.as_ref()) {
-                    eprintln!("[GPU] WeVisOne retains F32 KV/attention on CPU; dense projections use Auto offload.");
-                } else {
-                    eprintln!("[GPU] Qwen3 resident Vulkan decode requires F16 KV but got {kv_format:?}; text generation runs on the CPU. Pass --kv-cache f16 to enable the GPU path.");
-                }
+                eprintln!("[GPU] WeVisOne retains F32 KV/attention on CPU; dense projections use Auto offload.");
             }
             None
         };
@@ -577,7 +592,13 @@ impl<'model> Qwen3Session<'model> {
                                         .into(),
                                 );
                             }
-                            Ok(Some(gpu)) => (Some(gpu), false),
+                            Ok(Some(gpu)) => {
+                                // The F32 attention reduces in the CPU's order on a host that
+                                // has the CPU's tree, so the device's logits and its KV cache
+                                // are the CPU's bit for bit. The ops says so when it enables
+                                // that order; the cache format is the session's business.
+                                (Some(gpu), false)
+                            }
                             Ok(None) => (None, false),
                             Err(error) if compute_policy == ComputePolicy::Vulkan => {
                                 return Err(error.to_string())
@@ -1156,22 +1177,36 @@ mod vulkan_tests {
     use crate::vulkan::VulkanContext;
     use std::collections::HashMap;
 
-    struct FixtureSource(HashMap<String, (TensorInfo, &'static [u8])>);
+    struct FixtureSource {
+        tensors: HashMap<String, (TensorInfo, &'static [u8])>,
+        /// Whether the source carries the `qwen3vl.vulkan_f32_kv` opt-in.
+        /// A plain Qwen3 source does not: the F32 KV path is the decoder's
+        /// own contract, not a per-model exception.
+        f32_kv_opt_in: bool,
+    }
 
     impl TensorSource for FixtureSource {
         fn metadata(&self, key: &str) -> Option<&MetaValue> {
             static ENABLED: MetaValue = MetaValue::Bool(true);
-            (key == "qwen3vl.vulkan_f32_kv").then_some(&ENABLED)
+            (self.f32_kv_opt_in && key == "qwen3vl.vulkan_f32_kv").then_some(&ENABLED)
         }
         fn tensor_info(&self, name: &str) -> Option<&TensorInfo> {
-            self.0.get(name).map(|value| &value.0)
+            self.tensors.get(name).map(|value| &value.0)
         }
         fn tensor_slice(&self, name: &str) -> Option<&[u8]> {
-            self.0.get(name).map(|value| value.1)
+            self.tensors.get(name).map(|value| value.1)
         }
     }
 
     fn fixture_model() -> Qwen3Model {
+        fixture_model_with_opt_in(true)
+    }
+
+    fn fixture_model_without_opt_in() -> Qwen3Model {
+        fixture_model_with_opt_in(false)
+    }
+
+    fn fixture_model_with_opt_in(f32_kv_opt_in: bool) -> Qwen3Model {
         let mut model = super::super::tests::deterministic_session_model(160);
         let mut tensors = HashMap::new();
         let layer = &mut model.layers[0];
@@ -1217,7 +1252,10 @@ mod vulkan_tests {
                 ),
             );
         }
-        model.source = Arc::new(FixtureSource(tensors));
+        model.source = Arc::new(FixtureSource {
+            tensors,
+            f32_kv_opt_in,
+        });
         model
     }
 
@@ -1312,6 +1350,46 @@ mod vulkan_tests {
 
     fn run_qwen3_cpu_only(prompt_len: usize) -> (Vec<u32>, (usize, Vec<u32>), Vec<u32>) {
         run_failure_fixture(prompt_len, None)
+    }
+
+    /// The F32 KV path is the decoder's own contract, not a per-model
+    /// exception: a plain Qwen3 source, without the `qwen3vl.vulkan_f32_kv`
+    /// opt-in, must still reach the resident device decoder under the
+    /// default KV format. Before this, `--compute vulkan` failed outright on
+    /// the default configuration and `--compute auto` fell back to the CPU.
+    ///
+    /// Both tiers take it: the device's F32 attention reduces in another
+    /// order than the CPU's, which float addition makes legitimate, and the
+    /// model contract measures the difference instead of demanding the same
+    /// bits.
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn vulkan_f32_kv_needs_no_model_opt_in() {
+        let model = fixture_model_without_opt_in();
+        let ids = [0, 1, 2, 3];
+        let positions = [[0, 0, 0, 0], [1, 0, 0, 0], [2, 0, 0, 0], [3, 0, 0, 0]];
+        let input = Qwen3Input {
+            token_ids: &ids,
+            positions: &positions,
+            embeddings: None,
+            deepstack_embeddings: None,
+        };
+        for policy in [ComputePolicy::Vulkan, ComputePolicy::Auto] {
+            let mut session = Qwen3Session::new_with_compute(
+                &model,
+                9,
+                KvFormat::F32,
+                KvLifecycle::Ephemeral,
+                policy,
+            )
+            .unwrap();
+            assert!(
+                session.gpu.is_some(),
+                "the {policy:?} tier must take the F32 KV path without a model opt-in"
+            );
+            session.prefill(&input, 3, true).unwrap();
+            assert!(session.gpu.is_some());
+        }
     }
 
     #[test]

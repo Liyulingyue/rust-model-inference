@@ -52,7 +52,7 @@ impl GpuProjections {
         let spec = spec.into();
         for (x, y) in input.chunks(64 * n_in).zip(output.chunks_mut(64 * n_out)) {
             self.runtime
-                .matmul_rows(weight, spec, x, x.len() / n_in, n_in, n_out, y)
+                .matmul_rows(weight, spec, x, x.len() / n_in, n_in, n_out, y, None)
                 .map_err(|e| e.to_string())?;
         }
         if output.iter().any(|v| !v.is_finite()) {

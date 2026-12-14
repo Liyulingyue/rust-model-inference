@@ -18,7 +18,9 @@ RMI_COMPUTE_TRACE=1 cargo run --release --features vulkan -- --model model.gguf 
 
 强制模型 Vulkan 当前声明范围为 plain-text decoder：标准 Llama、Qwen3、
 受支持的 Qwen3.5。embedding lookup、tokenizer 和采样仍在主机。
-Qwen3/Llama 需 F16 KV；不静默更改默认 F32 KV。Gemma4/AuK 局部 projection
+Qwen3 的设备路径支持 F16 与 F32 两种 KV（默认 F32 直接可跑；F32 档用 CPU 的归约
+顺序，x86 + AVX2/FMA 主机上与 CPU 逐位一致，见 `docs/usage/qwen3.md`），Llama 仍需 F16 KV；两者都
+不静默更改默认 KV 格式。Gemma4/AuK 局部 projection
 不满足强制完整 decoder；多模态、JEV、embedding、交互 CLI 等未迁移模式明确拒绝。
 强制模式的任何设备失败都返回错误，Auto 才能重算并回 CPU。
 

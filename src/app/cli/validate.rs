@@ -123,6 +123,7 @@ pub fn validate_cli_options(options: &CliOptions) -> Result<(), String> {
             || options.rerank_instruction.is_some()
             || options.rerank_max_tokens.is_some()
             || options.language.is_some()
+            || options.transcript_mode.is_some()
         {
             return Err("--enhance cannot be combined with generation, JEV, other task modes or server-side --audio/--out".into());
         }
@@ -357,6 +358,9 @@ pub fn validate_cli_options(options: &CliOptions) -> Result<(), String> {
     if options.laya_request.is_some() {
         if options.model.as_os_str().is_empty() {
             return Err("--laya-request requires --model".into());
+        }
+        if options.transcript_mode.is_some() {
+            return Err("--transcript-mode is only supported by Cohere Transcribe 2".into());
         }
         if options.jev
             || options.prompt.is_some()
@@ -623,6 +627,8 @@ pub fn validate_cli_options(options: &CliOptions) -> Result<(), String> {
     if options.audio.is_none() || (options.embedding && media_count == 1) {
         return if options.language.is_some() {
             Err("--language requires --audio".into())
+        } else if options.transcript_mode.is_some() {
+            Err("--transcript-mode requires --audio".into())
         } else {
             Ok(())
         };
