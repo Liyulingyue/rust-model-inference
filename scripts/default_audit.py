@@ -82,6 +82,7 @@ BASELINE = [
     "src/models/bitnet/slot.rs::BitLinearSlotPacked",
     "src/models/breeze/tests.rs::Source",
     "src/models/breeze/transformer.rs::Cache",
+    "src/models/cohere_asr_v2/alignment.rs::Alignment",
     "src/models/cohere_asr_v2/mod.rs::TranscribeOptions",
     "src/models/dflash/trunk/session.rs::DsparkDraft",
     "src/models/diffusion/abot_world_iris/dit.rs::Kv",
