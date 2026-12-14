@@ -4087,8 +4087,9 @@ dense 路径还留着同一道门：`src/models/llama/trunk/session.rs` 里
 `record_kv_write_rows_f32`），再把门放开；之后 llama 与 Qwen3 的默认 KV 语义
 一致，CLI 默认（F32）在 llama 上也能直接用设备路径。
 
-**前置**：先把 Qwen3 这条路（TODO-101）的 F32 归约对齐做完，别把两个模型各自的
-偏差混在一起比。
+**前置**：已满足 —— TODO-101（2026-12-14）把 Qwen3 的 F32 归约对齐做完了，设备侧
+也有了 CPU 归约的档（`f32_kv_cpu_reductions`）。llama 走的是
+`AttentionMode::OnlineF32`，那是另一套归约，两者的偏差别混在一起比。
 
 **关联**：`src/models/llama/trunk/session.rs`、`src/models/llama/trunk/dense.rs`、
 `src/vulkan/dense.rs`（`DenseOp::AppendKv` 的 `AttentionMode` 分派）。

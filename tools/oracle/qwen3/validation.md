@@ -185,6 +185,10 @@ device's own reduction order, once with the CPU's.
 | `softmax_f32`, `softmax_f32_exact` | vs the CPU's `softmax_inplace` | `max_abs=0` in both tiers | `max_abs=0` |
 | `qk_norm_rope_q`, `qk_norm_rope_k` | vs the CPU's `rms_norm_inplace` + `rope_neox_inplace` | `max_abs=0` | `max_abs=0` |
 
+The numbers are the same on the RTX 3060 Ti and on lavapipe (llvmpipe) on a
+different host (Intel Core Ultra 5 125H, AVX2 + FMA), so the CPU-order modes
+reproduce the host's `dot_f32` bit for bit on a software Vulkan too.
+
 So the two reductions were the whole difference: the device summed the value
 products with a compensated pair while the CPU adds them in order, and the
 device's score reduction was a plain sum while the CPU's is an AVX2 FMA tree.
