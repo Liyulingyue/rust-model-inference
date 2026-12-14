@@ -3829,14 +3829,17 @@ DSpark 行与 `tools/oracle/dspark/README.md`。若结论是「设备更快」�
 **关联**：PR #346、TODO-069、`docs/usage/qwen35.md`、
 `tools/oracle/dspark/README.md`（2B 的数字与运行注意已记在那里）。
 
-### TODO-100: Cohere Transcribe 2 —— 六档 GGUF 与设备投影已通，但 nano、时间戳、三档量化与 Auto 策略还开着 — ❌ 未做
+### TODO-100: Cohere Transcribe 2 —— 六档 GGUF、设备投影与 nano 档已通，但时间戳、三档量化与 Auto 策略还开着 — ❌ 未做
 
-**状态**：❌ 未做（2026-12-10 记下，2026-12-11 更新设备路径的数字）。
+**状态**：❌ 未做（2026-12-10 记下，2026-12-11 更新设备路径的数字，2026-12-11
+补上 nano 档）。
 `src/models/cohere_asr_v2/` 与
 `tools/converter/cohere_transcribe/` 已合进本仓库（PR #351）：BF16/F16/F32/Q8_0/
 Q4_0/Q4_K 六格式真权重 CPU CLI + JSON HTTP 通过，官方 28 样本 × 2 模式 56/56；
 Auto 的 Vulkan 共享投影在本机 NVIDIA GPU 上真的跑起来且文本与 CPU 一致。
-剩下四块。
+nano 档（PR #385）也已接通：转换器按 `config.json` 哈希识别档位并写进
+`cohere_asr_v2.profile`，运行时按档位校验形状。
+剩下三块。
 
 **已知的数**（本机 NVIDIA GPU / 48 核 / Linux，`release-fast --features vulkan`，
 `artifacts/jfk.wav`，16 线程）：
@@ -3865,15 +3868,13 @@ Auto 的 Vulkan 共享投影在本机 NVIDIA GPU 上真的跑起来且文本与 
 设备冷路径 15.03 s → 5.14 s、提交次数 2145 → 891，稳态 HTTP 比 CPU 快约 1.3～1.4×；
 但首请求仍比 CPU 慢（权重上传 + 转置在 CPU 上更划算），文本两边一致。
 
-**四块缺口**：
+**三块缺口**：
 
-1. **2.0-nano 不支持**：运行时按 2.0 的契约校验（48 enc 层 / 1280 宽 / 8 dec 层），
-   转换器也只钉 2.0 的 `model.safetensors` SHA256 ⇒ 体积小 4～8 倍的 nano 档用不了。
-2. **词级时间戳与强制对齐未实现**：两个 `aux_ctc.*` 头（14965 类）在转换器里被跳过，
+1. **词级时间戳与强制对齐未实现**：两个 `aux_ctc.*` 头（14965 类）在转换器里被跳过，
    GGUF 里写 `timestamp_heads=unimplemented`。
-3. **缺 Q4_1 / Q5_K / Q6_K 三档**：共享量化器 `tools/converter/utils/quantize_gguf.py`
+2. **缺 Q4_1 / Q5_K / Q6_K 三档**：共享量化器 `tools/converter/utils/quantize_gguf.py`
    本来就支持，转换器的 `--outtype` 列表没有。
-4. **Auto 不是加速**：本机实测设备冷路径（首请求 5.47 s）比 CPU 慢（4.88 s），
+3. **Auto 不是加速**：本机实测设备冷路径（首请求 5.47 s）比 CPU 慢（4.88 s），
    稳态才反超（2.3 s 对 3.5 s）；`Auto` 仍无条件选设备 ⇒ 默认路径的首个请求拿到的
    不是更快的结果，用户只能自己加 `--compute cpu` 才回到首请求更快的那条。
 
@@ -3881,12 +3882,15 @@ Auto 的 Vulkan 共享投影在本机 NVIDIA GPU 上真的跑起来且文本与 
 （投影少、算子碎、每行都过 PCIe）。若 Auto 继续无条件选设备，别的 ASR/多模态档也会
 照抄这个判断 ⇒ 缺一条「设备不比 CPU 快就走 CPU」的规则。
 
-**待做**（四层各一个 PR，不要混在一起）：
+**待做**（各一个 PR，不要混在一起）：
 
-1. **nano profile**：转换器读 nano 的 `config.json`（enc 24 层 / 768 宽 / FFN 2304、
-   dec 4 层 / 1024 宽）并把档位写进 GGUF metadata；运行时的契约校验从「写死 2.0」
-   改成「按 metadata 里的档位校验」，两个 checkpoint 的 token 序列与文本都要有
-   CLI/HTTP 证据。
+1. ~~**nano profile**~~ ✅（PR #385）：转换器按 `config.json` 哈希识别 nano
+   （enc 24 层 / 768 宽 / FFN 2304、dec 4 层 / 1024 宽）并把档位写进 GGUF metadata
+   `cohere_asr_v2.profile`；运行时的契约校验从「写死 2.0」改成「按 metadata 里的
+   档位校验」。nano 档 BF16 973,663,552 B，CPU CLI 与 multipart / base64 JSON HTTP
+   都给出与 2.0 档一致的文本（16 线程 transcribe 1.66 s vs 4.57 s），nano 自己的
+   官方 samples 55/56（唯一差异是中文样本 clean 模式的一个全角/半角逗号）。
+   代价：旧 GGUF 没有 `profile` 键，运行时按契约拒绝 ⇒ 需要重新转换。
 2. **词级时间戳**：把 `aux_ctc.*` 两个头保留进 GGUF，补 CTC 强制对齐与
    帧率 → 毫秒换算，并让 HTTP 返回时间戳字段；需要能说清 CTC 头与
    `encoder.decoder_*` 的对应关系。
@@ -3900,7 +3904,7 @@ Auto 的 Vulkan 共享投影在本机 NVIDIA GPU 上真的跑起来且文本与 
 各有一次 CLI + HTTP 记录；Auto 的选择规则写进文档与代码注释，并有本机 CPU/设备对照
 数字支撑。
 
-**关联**：PR #351、`docs/usage/cohere-transcribe.md`、`docs/develop/COHERE_TRANSCRIBE.md`、
+**关联**：PR #351、PR #385、`docs/usage/cohere-transcribe.md`、`docs/develop/COHERE_TRANSCRIBE.md`、
 `tools/oracle/cohere_transcribe/{validation.md,coverage.json}`、
 `tools/converter/cohere_transcribe/`。
 
