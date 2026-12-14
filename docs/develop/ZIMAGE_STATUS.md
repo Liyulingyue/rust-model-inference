@@ -688,6 +688,133 @@ PNG 的 md5：两趟与开关未设时都是 `e00a8c9c644f`（逐位不变），
 
 ---
 
+## 12. 在线 kernel 的分块结构（2026-12-13，纯性能改动）
+
+> 第 11 节把在线 kernel 接上了，但速度只到 attention 7.1 s，而第 10.5 节算出
+> 它应该是算术受限的、约 2–3 s。这一节找出差在哪，并把差距补上。
+> **这一节是纯性能改动**：每个 query 的算术一个字没改，PNG 的 md5 不变。
+
+### 12.1 先量：瓶颈不在算术
+
+把 kernel 的四段分别掐掉重编（临时 `#ifdef`，测完撤掉），同一个二进制、同样
+的提示词，只换 `.spv`：
+
+| 变体 | attention | 差值 |
+|---|---:|---:|
+| 完整 | 7026 ms | — |
+| 去掉 K 点积 | 6762 ms | 点积只占 **264 ms（3.8%）** |
+| 再去掉 V 累加 | 6637 ms | V 累加 125 ms |
+| 再去掉 K/V 装载 | **1044 ms** | **装载占 5459 ms（78%）** |
+
+**94% 的时间不在点积里**，而在把 K/V 从 global 搬进 shared。
+
+### 12.2 为什么装载这么贵
+
+DiT 的 K/V 缓存是 `[token][head][dim]` 的 f32，一个 workgroup 的 16 个 query
+共用一份 K/V。算总账：
+
+- 每 block：7680 个 workgroup × 4 MiB（K 2 MiB + V 2 MiB）= **30 GiB**
+- 整个 8 步的 240 个 block：**7.2 TiB**
+- 5.46 s 搬完 ⇒ **1.32 TB/s**，就是这台机器的 L2 带宽
+
+也就是说：**K/V 的复用率只有 16**。K/V 每个字节只服务 16 个 query，就只能这样。
+
+### 12.3 办法：让一个 workgroup 的多个 warp 共用一份 staging
+
+一个 warp 独占 16 个 query 时，它要把整份 K/V 历史读一遍。让一个 workgroup 里的
+多个 warp **各自管 16 个 query、共用同一份 staged K/V**，K/V 的流量就按 warp 数
+分摊，而**每个 warp 内部的算术一个字没改** ⇒ 每个 query 的结果逐位相同。
+
+```
+shaders/glsl/attention_online_base.glsl   主体（ONLINE_WARPS / ONLINE_QUERIES 是编译期常量）
+shaders/glsl/attention_online.comp        入口：1 warp × 16 query（26.2 KiB 共享内存）
+shaders/glsl/attention_online_multi.comp  入口：6 warp × 8 query（46.6 KiB 共享内存）
+```
+
+**每个 warp 的 16 个 query 变成 8 个**（`ONLINE_QUERIES`），是为了让 6 个 warp
+的共享内存（query stage + scores）装进设备的 48 KiB 上限。
+
+### 12.4 扫描：两个约束同时在起作用
+
+同一个二进制切 `ONLINE_WARPS`/`ONLINE_QUERIES`（shader 重编 + Rust 常量同步）：
+
+| warps | queries | query/workgroup | 共享内存 | attention |
+|---|---:|---:|---:|---:|
+| 1 | 16 | 16 | 26.2 KiB | 6992 ms |
+| 2 | 16 | 32 | 36.4 KiB | 5166 ms |
+| 4 | 8 | 32 | 36.4 KiB | **3013 ms** |
+| 3 | 16 | 48 | 46.6 KiB | 2487 ms |
+| 4 | 12 | 48 | 46.6 KiB | 2292 ms |
+| 5 | 8 | 40 | 41.5 KiB | 2201 ms |
+| **6** | **8** | **48** | **46.6 KiB** | **1979 ms** |
+| 12 | 4 | 48 | 46.6 KiB | 1986 ms |
+| 6 | 4 | 24 | 30.5 KiB | 2626 ms |
+| 2 | 32 | 64 | 56.8 KiB | 超限 → 自动回退 |
+
+两个约束同时在起作用：
+
+1. **流量**随 query/workgroup 增大而下降（K/V 的复用率上升）。
+2. **占用率**随 warp 数增大而上升——`4:8` 与 `2:16` 的流量完全相同（32 个
+   query/workgroup），但 3013 ms vs 5166 ms，差的是同一份 staging 能不能被更多
+   的 warp 同时等着。
+
+最优在 `6 warp × 8 query`（48 个 query/workgroup，共享内存 46.6 KiB，正好卡在
+设备的 48 KiB 上限内）。正式 A/B 各三轮交替：attention 1978 / 2003 / 1957 ms。
+
+### 12.5 这一步是逐位的
+
+**所有变体的 PNG md5 都是 `7a810c48fc44`**（单 warp 版本、多 warp 版本、回退到
+两趟路径的版本都一样）。每个 warp 算自己那 16（或 8）个 query 的方式与从前完全
+一致，K/V 的 staging 值也只取决于下标 ⇒ 结果逐位相同。
+
+⇒ **画质门限的结论直接沿用第 11.4 节**：对 CPU 参考的 PSNR **34.21 dB**
+（在线路径）、34.47 dB（两趟路径）、33.89 dB（CPU attention 参照），
+门限「A↔D 不比 A↔B 更差」仍然通过。
+
+### 12.6 可移植性：两个变体，按设备的共享内存选
+
+多 warp 变体要 46.6 KiB 的共享内存，而 Vulkan 只保证 16 KiB，常见的是 32–48 KiB。
+窄版 kernel 有三个**默认**调用方（tessera 的 denoiser 与 text、unlimited_svg 的
+decoder），它们不需要更快，只需要不坏。
+
+所以编译了**两个变体**，运行时按 `maxComputeSharedMemorySize` 选：
+
+- ≥ 46.6 KiB → 多 warp 变体（快 3.6 倍）
+- 否则 → 单 warp 变体（26.2 KiB，与从前一样）
+- 都不够 → 报错，DiT 自动回退到两趟路径
+
+实测（临时把门槛抬到设备给不出的高度）：单 warp 变体 attention 7006 ms、
+**md5 仍是 `7a810c48fc44`** —— 两个变体数值上完全等价 ✓。
+
+### 12.7 收益
+
+| | attention | denoise | 端到端 |
+|---|---:|---:|---:|
+| 两趟路径（默认） | 10 580 ms | 39 684 ms | 43 293 ms |
+| 在线，单 warp | 6992 ms | 36 219 ms | 39 748 ms |
+| **在线，6 warp** | **1951 ms** | **30 759 ms** | **34 267 ms** |
+| | **−81.6%** | **−22.5%** | **−20.9%**（对两趟路径）|
+
+相对上一笔（单 warp 的在线 kernel）：attention **−72.4%**、端到端 **−13.8%**。
+
+### 12.8 剩下的
+
+重新剖析 6 warp 版本：K 装载 714 ms（36%）、V 装载 150 ms（7%）、点积与累加
+318 ms（16%）、**softmax 与 barrier 820 ms（41%）**。
+
+再往下有两条路，都还没做：
+
+- **K/V 缓存存 F16**：两趟路径本来就把 K 与 V 舍入到 F16 再用（CPU 路径也是
+  `sum += round_f16(q[d]) * round_f16(k[d])`），所以存 F16 **与两趟路径逐位相同**，
+  还能把装载字节数减半 ⇒ 预计再省 ~20%。要改的是 arena 布局、KV 写入 shader 与
+  在线 kernel 的读法。
+- **少一次 barrier**：现在每个 chunk 5 次 barrier，把「softmax」与「V 装载」合并
+  可以省一次。
+
+两者都会再动 kernel 的结构，属于下一层改动。
+
+---
+
 ## 附：与本轮相关但属于其它模型的结论
 
 - **YuE2 GPU**：AR session 已实现（`362d5fa`）但比 CPU 慢 20×，根因是 k-quant
