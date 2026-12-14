@@ -153,7 +153,7 @@ dispatch 出问题。**顺序上本该先写 trace 再改，这里搞反了。**
 2. **out proj 查因**（20.4%，277 ms/call）
    远超此前测到的 Q8 投影流式上限（5320 GOP/s 对应约 55 ms），同样值得查。
 3. **attention + RoPE 彻底上 GPU**（10.1% + 1.6%，全在 host）
-   QKV 每 block 往返 177 MB，8 步合计约 80 GB PCIe。`qk_norm_rope.comp` shader 已存在
+   QKV 每 block 往返 177 MB，8 步合计约 80  PCIe。`qk_norm_rope.comp` shader 已存在
    （YuE2 AR 在用）。RoPE 上 GPU 可消掉一次同步 + 一次大往返。
 4. **减少每 block 同步次数**（5 readback → 尽量 1）
    需要重构 `run_block_gpu` 数据流，工程量最大，但天花板最高（6.0 s/步里大部分是
@@ -192,7 +192,7 @@ PyTorch 用 int8 tensor core（mma），而本机 `GL_KHR_cooperative_matrix` gl
 
 ## 7. 每 block 一次的 AdaLN gate（2026-12-12）
 
-> 本节记录的是 **2026-12-12** 在 aarch64 GB10 主机（NVIDIA 驱动 580.173.02，
+> 本节记录的是 **2026-12-12** 在主机（NVIDIA 驱动 580.173.02，
 > Vulkan 1.4.312）上的实测，与上文 2026-10-06 的快照不是同一条基线：
 > 第 1 节的 13.9 s/forward 早被后续 commit 改写（FFN 合批、attention 上设备、
 > Q/K norm 与交错 RoPE 上设备），今天同配置是 **4.99 s/forward**。
