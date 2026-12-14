@@ -19428,10 +19428,14 @@ mod tests {
     #[test]
     #[ignore = "requires a Vulkan device"]
     fn selected_packed_experts_run_all_slots_in_one_dispatch() {
+        check_shared_expert_slots::<1>();
+        check_shared_expert_slots::<3>();
+    }
+
+    fn check_shared_expert_slots<const ROWS: usize>() {
         use super::*;
         use crate::vulkan::dense::UploadedBuffers;
 
-        const ROWS: usize = 3;
         const INPUT: usize = 512;
         const OUTPUT: usize = 39;
         const EXPERTS: usize = 17;
@@ -19591,15 +19595,19 @@ mod tests {
     #[test]
     #[ignore = "requires a Vulkan device"]
     fn selected_packed_experts_read_per_slot_activation() {
+        check_per_slot_expert_inputs::<1>();
+        check_per_slot_expert_inputs::<2>();
+    }
+
+    fn check_per_slot_expert_inputs<const ROWS: usize>() {
         use super::*;
         use crate::vulkan::dense::UploadedBuffers;
 
-        const ROWS: usize = 2;
         const INPUT: usize = 512;
         const OUTPUT: usize = 39;
         const EXPERTS: usize = 3;
         const USED: usize = 2;
-        const IDS: [u32; ROWS * USED] = [0, 2, 1, 0];
+        const IDS: [u32; 2 * USED] = [0, 2, 1, 0];
         let context = crate::vulkan::leaked_test_context();
 
         for format in [
@@ -19643,7 +19651,11 @@ mod tests {
             let values: Vec<_> = (0..ROWS * USED * INPUT)
                 .map(|index| ((index * 37 % 257) as f32 - 128.0) / 89.0)
                 .collect();
-            let id_values: Vec<_> = IDS.into_iter().map(f32::from_bits).collect();
+            let id_values: Vec<_> = IDS
+                .into_iter()
+                .take(ROWS * USED)
+                .map(f32::from_bits)
+                .collect();
             ops.write_f32(input, &values).unwrap();
             ops.write_f32(ids, &id_values).unwrap();
             let selection = ExpertSelection {

@@ -107,7 +107,7 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
         self.prepared.use_ggml_projection_order();
     }
 
-    /// Opt in to device execution for prepared Q2_K, Q3_K and IQ projections.
+    /// Opt in to device execution for prepared Q1_0, Q2_K, Q3_K and IQ projections.
     pub(crate) fn new_with_prepared_lowbit_device(
         policy: ComputePolicy,
         bindings: Vec<LinearBinding<'model, 'weights>>,
@@ -759,8 +759,10 @@ fn gpu_compatible(
         ));
     }
     let additional_contract = match binding.weight.ggml_type {
-        // These shaders share Q8_K activation preparation with Q4_K.
-        GGMLType::Q2K
+        // Q1_0 consumes four Q8_0 sub-blocks. The K and IQ formats share
+        // Q8_K preparation with Q4_K.
+        GGMLType::Q1_0
+        | GGMLType::Q2K
         | GGMLType::Q3K
         | GGMLType::IQ2_XXS
         | GGMLType::IQ3_XXS
@@ -774,7 +776,7 @@ fn gpu_compatible(
             binding.mode == LinearMode::WeightOnly
                 || (binding.mode == LinearMode::Prepared && prepared_lowbit_device)
         }
-        GGMLType::Q1_0 | GGMLType::NVFP4 => binding.mode == LinearMode::WeightOnly,
+        GGMLType::NVFP4 => binding.mode == LinearMode::WeightOnly,
         _ => false,
     };
     if !additional_contract
@@ -823,7 +825,7 @@ mod tests {
     }
 
     #[test]
-    fn gpu_compatible_allows_lowbit_prepared_with_q8k_activations() {
+    fn gpu_compatible_allows_opted_in_lowbit_prepared_activations() {
         use crate::GGMLType;
         for kind in [
             GGMLType::Q2K,
@@ -863,7 +865,7 @@ mod tests {
             );
             assert_eq!(
                 eligible(LinearMode::Prepared, true),
-                weight.uses_q8_k(),
+                weight.uses_q8_k() || kind == GGMLType::Q1_0,
                 "{kind:?} opt-in prepared"
             );
             assert!(!eligible(LinearMode::Forward, true), "{kind:?} forward");
