@@ -128,7 +128,7 @@ AdaLN 的 gate 是 **per-channel** 的——一个 block 里所有 token 看到�
 直接用结果。**`tanh` 是纯函数，所以这只改变调用次数、不改变结果**——算术逐位不变，
 单元测试 `the_hoisted_gate_matches_the_per_row_form_for_every_row` 断言了这一点。
 
-同会话交替 A/B（同一台主机，NVIDIA 驱动 580.173.02，Vulkan 1.4.312，
+同会话交替 A/B（同一台 aarch64 主机，NVIDIA 驱动 580.173.02，Vulkan 1.4.312，
 `release-fast`，512×512 / 8 步 / seed 42 / `--threads 8` / `--gpu`；base 与优化版
 两个二进制逐轮交替，四轮）：
 
@@ -149,6 +149,95 @@ denoise 105.0 s → 102.3 s（**−2.6%**），PNG md5 同样逐字节一致。
 > 这条改动只动 host 尾段。GPU 执行时间没有变化：`[GPU-TRACE]` 显示 273 次提交里
 > 每次 `wait_for_fences` 占 32.3 ms（`queue_submit` 只有 0.022 ms），设备是满负荷的，
 > 所以剩余的瓶颈在 FFN 主栈与 attention 的设备算力上，不在同步开销。
+
+### VAE decode 的 CPU 段（2026-12-13）
+
+VAE decode 在端到端里占 12%（512×512 / 8 步：denoise 39.2 s、vae_decode 5.4 s、
+text_encode 0.7 s）。它内部的构成，和 DiT 那边是两回事：
+
+| 段 | 耗时 | 占比 | 在哪跑 |
+|---|---:|---:|---|
+| mid 空间注意力 | 1543.8 ms | 28.6% | CPU（已按 query 行并行） |
+| conv | 1179.7 ms | 21.9% | GPU |
+| silu | 854.8 ms | 15.9% | CPU（**单线程**） |
+| group_norm | 732.4 ms | 13.6% | CPU（**单线程**） |
+| residual add | 214.6 ms | 4.0% | CPU（**单线程**） |
+| resize | 190.0 ms | 3.5% | CPU（**单线程**） |
+| 其它（host↔device 往返等） | ~676 ms | 12.5% | — |
+
+两处改动，都保持算术逐位不变：
+
+**一、CPU 段的 elementwise 上 pool。** `group_norm`、`silu`、残差加、nearest
+upsample 原本在调用线程上串行跑，而设备在两次卷积之间是闲的。GroupNorm 的 32 个
+group 互不相干（各自归约自己的通道、写自己的输出片），upsample 的每个通道占一块
+输出平面，silu 与残差加是逐元素的——四者都能按索引区间切开，交给 `ComputePool`。
+**group 内部的算术一个字没动**（同样的 f64 归约、同样的顺序、同样的值）。
+
+**二、注意力的 key 行改成连续读。** mid 空间注意力是 4096 个位置 × 512 通道的
+单头注意力，score 要对每个 (query, key) 对取一次 key 行：
+`k[channel * spatial + key_position]`。这个步长是 16 KiB，于是 gather 里的每个
+元素都是独立的 TLB entry，而 8 MiB 的 key 工作集装不进页表。现在 Q 和 K 先转置成
+`[position][channel]` 的连续行再算。`dot_f32` 看到的仍然是同样的值、同样的顺序
+（转置只改变值住在哪里，不改变它是什么、它在归约里的位置）。
+
+同会话交替 A/B（同一台 aarch64 主机，NVIDIA 驱动 580.173.02，Vulkan 1.4.312，
+`release-fast`，512×512 / 8 步 / seed 42 / `--threads 8` / `--gpu`；base 与优化版
+两个二进制逐轮交替，五轮）：
+
+| 指标 | base（中位） | 优化后（中位） | 变化 |
+|---|---:|---:|---:|
+| **vae_decode** | 6.35 s | **2.75 s** | **−56.6%** |
+| vae mid（注意力） | 2.56 s | **0.46 s** | **−82%** |
+| vae up | 3.58 s | **2.24 s** | −37% |
+| denoise | 39.70 s | 39.75 s | 不变（改动只碰 VAE） |
+| **端到端** | **46.58 s** | **43.33 s** | **−7.0%** |
+
+**输出逐字节一致**：十次运行（base 五次、优化版五次）的 PNG md5 全部相同
+（`e00a8c9c644fd0b8d5ef3bf920a72291`）。
+
+### Q8_0 权重的 transposed 布局（2026-12-13）
+
+DiT 主干的权重是 Q8_0。仓库里早就有一种 **transposed Q8_0 设备布局**：把
+「64 个输出行」的块分组，于是 warp 读的是**一段连续 1 KB**，而不是 32 个相隔
+一整行的扇区。该文件自己的实测（同一台 aarch64）：
+
+| 布局 | 带宽 |
+|---|---:|
+| native（ggml 原生） | 55–59 GB/s |
+| **transposed** | **138–162 GB/s** |
+| 设备裸读带宽 | 171 GB/s |
+
+**它只搬字节、不做计算**：每块还是自己的 scale 和 32 个 payload 字节，kernel
+的归约顺序不变，所以设备结果与 native **逐位相同**。
+
+以前这个布局对 Z-Image 是**无效的**——权重上传走的是写死 native 的路径，共享
+开关 `RMI_GPU_Q8_TRANSPOSED=1` 只对 LLM 主干有效果。现在上传改成问共享的
+`device_layout` 要布局，是 transposed 就把字节转置进设备缓冲并按该布局绑定，
+分发侧自动选 transposed 孪生 kernel。
+
+开关**默认关闭**（`RMI_GPU_Q8_TRANSPOSED=1` 打开）——仓库的规矩是「transposed
+的寻址一旦写错会读过权重的末尾、把设备搞挂」，所以在这个架构上跑通之前不许
+默认开。
+
+同会话交替 A/B（**同一个二进制**，只切开关；aarch64，NVIDIA 驱动
+580.173.02，Vulkan 1.4.312，`release-fast`，512×512 / 8 步 / seed 42 /
+`--threads 8` / `--gpu`，逐轮交替，各五轮）：
+
+| 指标 | 关（中位） | 开（中位） | 变化 |
+|---|---:|---:|---:|
+| ffn: main stack | 15 597 ms | **11 797 ms** | **−24.4%** |
+| norm+adaln+qkv | 6 912 ms | **5 234 ms** | **−24.3%** |
+| out proj | 2 618 ms | 2 363 ms | −9.7% |
+| attention (gpu) | 10 599 ms | 10 645 ms | 不变（不用 Q8_0 权重） |
+| **denoise** | **39 640 ms** | **34 001 ms** | **−14.2%** |
+| **端到端** | **43 043 ms** | **37 452 ms** | **−13.0%** |
+
+**输出逐字节一致**：十次运行的 PNG md5 全部相同
+（`e00a8c9c644fd0b8d5ef3bf920a72291`）。
+
+开关开与关，全量单测的结果也完全相同（2390 passed / 9 failed / 375 ignored，
+9 个失败是既有的 aarch64 逐位失败），即 transposed 的 kernel 在这个架构上跑得
+干净。
 
 ### ⚠️ 绝对值不可信，只有 A/B 差值可信
 
@@ -330,10 +419,26 @@ Q8 主栈、F16 refiner 与 QKV），**GPU 路径从来就不是逐位精确的*
 | `RUST_GPU_ATTENTION` | `1` | `0` 把 DiT attention 放回 CPU 逐行路径 |
 | `RUST_GPU_F16_REF` | `1` | `0` 把 refiner 栈放回 CPU |
 | `RUST_GPU_TILED` | `1` | `0` 关掉 Q8_0 tiled matmul |
+| `RMI_GPU_Q8_TRANSPOSED` | `0` | `1` 把 DiT 主干的 Q8_0 权重换成 transposed 设备布局（**默认关，见下**）|
 | `RUST_GPU_DIAG` | 关 | 打印每步 GPU 上的 block / dispatch 数 |
 | `RUST_GPU_TEXT` | `0` | `1` 把 Qwen3 文本编码器的投影放回 GPU（**默认关，见下**）|
 
 在重建绝对基线之前，不要用这些数字与 PyTorch 的 1.89 s/forward 算比值。
+
+#### ⚠️ Q8_0 权重的 transposed 布局默认关
+
+`RMI_GPU_Q8_TRANSPOSED=1` 让 DiT 主干的 Q8_0 权重用 **transposed 设备布局**
+（把 64 个输出行的块分组，warp 读一段连续 1 KB 而不是 32 个相隔一整行的扇区）。
+它是**共享开关**，对走通用权重上传的模型同样生效。
+
+- **默认关**。仓库的规矩是「transposed 的寻址一旦写错会读过权重的末尾、把设备
+  搞挂，所以在这个架构上跑通之前不许默认开」。目前**只在 aarch64 上验过**
+  （512×512 / 8 步 / seed 42，开关开与关各五轮：denoise 39.64 s → 34.00 s，
+  端到端 43.04 s → 37.45 s；十次 PNG 的 md5 全同）。
+- **它不改算术**：布局只搬字节，kernel 的归约顺序不变，设备结果与 native
+  逐位相同。证据与推导见本文件的「Q8_0 权重的 transposed 布局（2026-12-13）」。
+- 换布局要多花一次上传时间（约 9 GB/s 的 gather+scatter），对 8 步的短跑是
+  划算的，对长跑更划算。
 
 #### ⚠️ Qwen3 文本编码器默认在 CPU 上跑
 

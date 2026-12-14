@@ -153,7 +153,7 @@ dispatch 出问题。**顺序上本该先写 trace 再改，这里搞反了。**
 2. **out proj 查因**（20.4%，277 ms/call）
    远超此前测到的 Q8 投影流式上限（5320 GOP/s 对应约 55 ms），同样值得查。
 3. **attention + RoPE 彻底上 GPU**（10.1% + 1.6%，全在 host）
-   QKV 每 block 往返 177 MB，8 步合计约 80  PCIe。`qk_norm_rope.comp` shader 已存在
+   QKV 每 block 往返 177 MB，8 步合计约 80 GB PCIe。`qk_norm_rope.comp` shader 已存在
    （YuE2 AR 在用）。RoPE 上 GPU 可消掉一次同步 + 一次大往返。
 4. **减少每 block 同步次数**（5 readback → 尽量 1）
    需要重构 `run_block_gpu` 数据流，工程量最大，但天花板最高（6.0 s/步里大部分是
@@ -192,7 +192,7 @@ PyTorch 用 int8 tensor core（mma），而本机 `GL_KHR_cooperative_matrix` gl
 
 ## 7. 每 block 一次的 AdaLN gate（2026-12-12）
 
-> 本节记录的是 **2026-12-12** 在主机（NVIDIA 驱动 580.173.02，
+> 本节记录的是 **2026-12-12** 在 aarch64 主机（NVIDIA 驱动 580.173.02，
 > Vulkan 1.4.312）上的实测，与上文 2026-10-06 的快照不是同一条基线：
 > 第 1 节的 13.9 s/forward 早被后续 commit 改写（FFN 合批、attention 上设备、
 > Q/K norm 与交错 RoPE 上设备），今天同配置是 **4.99 s/forward**。
@@ -265,6 +265,215 @@ record (end+reset_fences+submit+wait): 8831.4 ms, 32.350 ms/submission
 按当前分段，FFN 主栈（42.4%）已经是 Q8_0 tiled 的流式量级，attention（25.0%）
 走的是 Z-Image 专有的 `attention_scores_tiled` + 交错 RoPE 链。第 5 节那份优先级
 表里第 1、3、4 项都已在后续 commit 完成，第 5 项（FFN 主栈）仍不建议动。
+
+---
+
+## 8. VAE decode 的 CPU 段（2026-12-13）
+
+> 本节接第 7 节。机器与配置相同（aarch64，NVIDIA 驱动 580.173.02，
+> Vulkan 1.4.312，`release-fast`，512×512 / 8 步 / seed 42 / `--threads 8` / `--gpu`）。
+
+### 8.1 端到端已经由 denoise 主导，第二根柱子是 VAE
+
+第 7 节压掉 host 尾段之后，8 步 denoise 的 8-slot 分布是：
+
+| slot | 8 步 | 占比 |
+|---|---:|---:|
+| ffn: main stack (gpu) | 15.49 s | 41.5% |
+| attention (gpu) | 10.50 s | 28.1% |
+| norm+adaln+qkv (gpu) | 6.85 s | 18.4% |
+| out proj (gpu) | 2.61 s | 7.0% |
+| ffn: refiner | 1.81 s | 4.9% |
+| modulation (host) | 0.05 s | 0.1% |
+
+端到端 `[stage-profile]`：denoise 39.2 s（86%）、vae_decode 5.4 s（12%）、
+text_encode 0.7 s（2%）。
+
+设备侧那两个大头查过了：FFN 走 `Q8_MATMUL_TRANSPOSED`（权重按 `[n_in][n_out]`
+存放，64 条 lane 读连续地址，已经是合并访问），attention 走
+`attention_scores_tiled.comp` + `attention_values.comp`。这两条路再提速等于重写
+kernel，不是能保持逐位一致地做的。所以本轮的可做空间全在 VAE decode 的 CPU 段。
+
+### 8.2 VAE decode 的构成（加临时分段计时测得）
+
+| 段 | 耗时 | 占比 | 在哪跑 |
+|---|---:|---:|---|
+| mid 空间注意力 | 1543.8 ms | 28.6% | CPU（已按 query 行并行） |
+| conv | 1179.7 ms | 21.9% | GPU |
+| silu | 854.8 ms | 15.9% | CPU（**单线程**） |
+| group_norm | 732.4 ms | 13.6% | CPU（**单线程**） |
+| residual add | 214.6 ms | 4.0% | CPU（**单线程**） |
+| resize | 190.0 ms | 3.5% | CPU（**单线程**） |
+| 其它（host↔device 往返等） | ~676 ms | 12.5% | — |
+
+两个发现：
+
+1. **CPU 段的 elementwise 全是单线程。** `group_norm_32_into`、
+   `silu_inplace_checked`、残差加、nearest upsample 都在调用线程上串行跑，而设备
+   在两次卷积之间是闲的。decoder 的后段 stage 是 512 通道 @ 512×512，单次
+   `group_norm` 要把特征图走五遍（均值、方差+中心化、×inverse_std、×weight、
+   +bias）。
+2. **mid 空间注意力的取数模式极差。** 4096 个位置 × 512 通道，score 要对每个
+   (query, key) 对取一次 key 行：`k[channel * spatial + key_position]`，步长
+   16 KiB。于是 gather 里的每个元素都是独立的 TLB entry，而 8 MiB 的 key 工作集
+   装不进页表——这一段被 gather 吃了 1.5 s。
+
+### 8.3 改了什么
+
+两个 commit：
+
+- `f7241e2d` —— 把 `group_norm` / `silu` / 残差加 / nearest upsample 放到
+  `ComputePool` 上。GroupNorm 的 32 个 group 互不相干（各自归约自己的通道、写
+  自己的输出片），upsample 的每个通道占一块输出平面，silu 与残差加是逐元素的，
+  所以四者都能按索引区间切开。**group 内部的算术一个字没动**（同样的 f64 归约、
+  同样的顺序、同样的值），结果逐位不变。
+- `b35b09ca` —— 把 Q 和 K 转置成 `[position][channel]` 的连续行。`dot_f32` 看到的
+  仍然是同样的值、同样的顺序（转置只改变值住在哪里，不改变它是什么、它在归约里
+  的位置），结果逐位不变。
+
+### 8.4 同会话交替 A/B
+
+两个二进制逐轮交替，各五轮，其余参数完全一致：
+
+| 指标 | base（中位） | 本节改动（中位） | 变化 |
+|---|---:|---:|---:|
+| vae_decode | 6.35 s | **2.75 s** | **−56.6%** |
+| vae mid（注意力） | 2.56 s | **0.46 s** | **−82%** |
+| vae up | 3.58 s | **2.24 s** | −37% |
+| denoise | 39.70 s | 39.75 s | 不变（改动只碰 VAE） |
+| **端到端** | **46.58 s** | **43.33 s** | **−7.0%** |
+
+**输出逐字节一致**：十次运行的 PNG md5 全部相同
+（`e00a8c9c644fd0b8d5ef3bf920a72291`）。
+
+两次改动之间的分界（同样交替 A/B，各四轮）：
+
+| 指标 | 并行 CPU 之前 | 并行 CPU 之后 | 再加转置注意力 |
+|---|---:|---:|---:|
+| vae_decode | 6.32 s | 3.94 s | **2.80 s** |
+| vae mid | 1.66 s | 1.66 s | **0.51 s** |
+| 端到端 | 46.47 s | 44.53 s | **43.39 s** |
+
+单元测试：`cargo test --locked --profile release-fast --features vulkan,parity-trace --lib`
+= **2390 passed / 9 failed / 375 ignored**，9 个失败与第 7 节记录的 aarch64 既有失败
+集合完全一致，**零新增**。其中
+`mid_attention_parallel_matches_scalar_query_partitioning` 直接断言并行路径与串行
+路径逐位相同（多种通道数、空间尺寸、线程数），转置改动后仍然通过。
+
+### 8.5 剩下的空间
+
+VAE decode 从 6.35 s 降到 2.75 s 之后，它的构成变成：GPU conv ~1.18 s（42%）、
+CPU elementwise ~0.3 s、mid 注意力 ~0.45 s、host↔device 往返与其它 ~0.7 s。
+
+- **GPU conv**：走 `F16_MATMUL_TILED` 的卷积分支，权重按 `[out_channel][patch]`
+  排（该分支没有转置版）。要转置就得预处理 F16 权重，属于新增的一条改动。
+- **mid 注意力**：还可以做 query 分块（一次算多行 score，复用 key 行与 v 行），
+  预计再省 0.2–0.3 s，但会动到 `dot_f32` 的调用形状，需要再论证一遍逐位一致。
+- **host↔device 往返**：每次卷积后把 134 MiB 的特征图搬回主机再搬回去，
+  是 CPU 段与 GPU 段之间的固有代价。
+
+顺带确认 CPU 段已经不再是线程受限：把 `--threads` 从 8 提到 20，vae_decode 是
+2618–2670 ms，而 `--threads 8` 是 2613–2731 ms——没有额外收益，剩下的时间在 GPU
+conv 与 host↔device 往返上，不在线程数上。两种设置的 PNG md5 相同。
+
+端到端剩下的 91% 在 denoise，而 denoise 的两个大头（FFN 主栈 41.5%、attention
+28.1%）都在设备侧的 tiled kernel 里——那里再动就是重写 kernel 了。
+
+---
+
+## 9. Q8_0 权重的 transposed 布局（2026-12-13）
+
+> 本节接第 7、8 节。机器与配置相同（aarch64，NVIDIA 驱动 580.173.02，
+> Vulkan 1.4.312，`release-fast`，512×512 / 8 步 / seed 42 / `--threads 8` / `--gpu`）。
+
+### 9.1 仓库里已经有这个布局，Z-Image 只是没接上
+
+`src/vulkan/q8_layout.rs` 写得很清楚：ggml 把 Q8_0 矩阵按输出行存，每行是
+`n_in / 32` 个 34 字节的块。设备 kernel 让每条 lane 走自己那一行的块，于是
+**一个 warp 读的是 32 个相隔一整行的扇区**——32 块 32 字节，散在 78 KB 上，
+而且每个 4 字节的 payload 读都跨在 34 字节的块边界上，要从两个字里拼出来。
+该文件自己的实测：
+
+| 布局 | one-row kernel | 说明 |
+|---|---:|---|
+| native | 55–59 GB/s | 32 个分散扇区 |
+| transposed | 138–162 GB/s | 每 warp 一段连续 1 KB |
+| 设备裸读带宽 | 171 GB/s | 同一批字节的顺序读 |
+
+transposed 布局把「64 个输出行的块」分组，让 payload 落在 32 字节边界上、
+scales 跟着同一个块的 payload 走。**它只搬字节、不做计算**：每块还是自己的
+scale 和 32 个 payload 字节，kernel 的归约顺序不变，所以设备结果与 native
+**逐位相同**（`vulkan_q8_reduction_modes_match_golden_bits` 用写死的
+IEEE-754 位模式验过三种归约模式）。
+
+仓库里配套的东西也都有：布局写入器 `transpose_q8_0_weight_into`、每个 tiled
+kernel 的 transposed 孪生（由 `scripts/transposed-tiled-shader.py` 从同一份
+源码生成）、以及按 `bindings.weight_layout` 选孪生 kernel 的分发逻辑。
+
+**问题是 Z-Image 根本没走这条路。** `bind_weight_as` 直接把 GGUF 原始字节传
+给 `bind_weight_buffers_mode`，而后者把布局写死成 `GpuWeightLayout::Native`。
+于是共享开关 `RMI_GPU_Q8_TRANSPOSED=1` 对 DiT **完全没有效果**——它只影响
+走通用 `ensure_weight` 的 LLM 主干。
+
+### 9.2 改了什么
+
+上传改成问共享的 `device_layout` 要布局：是 transposed 就把字节转置进设备
+缓冲，然后按该布局绑定。分发侧不用动——`record_weight_matmul_tiled_rows` 本来
+就按 `bindings.weight_layout` 在 transposed 孪生之间选。
+
+开关仍留在仓库给它的位置：`RMI_GPU_Q8_TRANSPOSED=1`，**默认关闭**。理由也是
+仓库自己写的——「transposed 的寻址一旦写错就会读过权重的末尾、把设备搞挂」，
+所以在这个架构上跑通之前不许默认开。
+
+### 9.3 同会话交替 A/B
+
+**同一个二进制**，只切开关，逐轮交替，各五轮：
+
+| 指标 | 关（中位） | 开（中位） | 变化 |
+|---|---:|---:|---:|
+| ffn: main stack | 15 597 ms | **11 797 ms** | **−24.4%** |
+| norm+adaln+qkv | 6 912 ms | **5 234 ms** | **−24.3%** |
+| out proj | 2 618 ms | 2 363 ms | −9.7% |
+| attention (gpu) | 10 599 ms | 10 645 ms | 不变（不用 Q8_0 权重） |
+| **denoise** | **39 640 ms** | **34 001 ms** | **−14.2%** |
+| **端到端** | **43 043 ms** | **37 452 ms** | **−13.0%** |
+
+**输出逐字节一致**：十次运行（开关开五次、关五次）的 PNG md5 全部相同
+（`e00a8c9c644fd0b8d5ef3bf920a72291`）。
+
+单元测试：`cargo test --locked --profile release-fast --features vulkan,parity-trace --lib`
+在开关关时是 **2390 passed / 9 failed / 375 ignored**，**开关开时完全相同**——
+9 个失败还是那批既有的 aarch64 逐位失败，说明 transposed 的 kernel 在这个
+架构上跑得干净，没有设备故障。
+
+### 9.4 本分支的累计效果
+
+第 7 节（每 block 一次的 AdaLN gate）在前，本分支的两笔 VAE 改动和这一笔
+transposed 布局在后：
+
+| 口径 | `ac69987a` | 本分支 HEAD | 变化 |
+|---|---:|---:|---:|
+| vae_decode | 6.35 s | **2.75 s** | **−56.6%** |
+| denoise | 39.40 s | **34.00 s** | **−13.7%** |
+| **端到端** | **46.58 s** | **37.45 s** | **−19.6%** |
+
+（denoise 与端到端的这一行是「本分支 HEAD 且开关打开」的口径；开关默认关闭，
+所以不开开关时端到端是 43.04 s，即 −7.6%。）
+
+### 9.5 剩下的空间
+
+开开关之后的 denoise 8-slot 分布大致是：ffn 主栈 ~11.8 s、attention ~10.6 s、
+QKV ~5.2 s、out proj ~2.4 s、refiner ~1.8 s。
+
+- **attention (gpu) ~10.6 s** 现在是最大单项。它走
+  `attention_scores_tiled.comp` + `attention_values.comp`，不读 Q8_0 权重，
+  所以上一笔的 transposed 布局对它无效。它要提速只能改 kernel 内部的分块
+  或换 f16 累加契约，后者会破坏逐位一致。
+- **ffn 主栈 ~11.8 s**：transposed 布局已经吃掉 24%，剩下的要么换更宽的
+  token tile（会改寄存器压力），要么上 tensor core（会改归约顺序）。
+- **VAE decode 2.75 s**：最大单项是 GPU conv ~1.18 s，其权重在
+  `F16_MATMUL_TILED` 的卷积分支里是 `[out_channel][patch]` 排的，**该分支
+  没有 transposed 版本**；要转置得给 F16 权重补一套同样的布局。
 
 ---
 
