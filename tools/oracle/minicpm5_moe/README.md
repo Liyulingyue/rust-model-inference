@@ -86,13 +86,24 @@ done
 
 ### Performance reproduction
 
-Build both existing programs in the same profile. Run each measurement separately. Only the first measures throughput. The trace runs record per-token submission, upload, write and read counters. A fresh server per policy receives a cold one-token call, a warmup and three measured pairs of one-token and full requests. The output includes usage counts and decoded text. Keep other model loads and compilations idle while measuring.
+Build both existing programs in the same profile. Run throughput and transfer measurements separately. A fresh server per policy receives a cold one-token call, a warmup and three measured pairs of one-token and full requests. The output includes usage counts and decoded text. Keep other model loads and compilations idle while measuring.
 
 ```sh
 cargo build --locked --release --features parity-trace,vulkan \
     --bin rust-model-inference --bin rust-model-server
 "$VULKAN_PYTHON" tools/oracle/minicpm5_moe/benchmark.py "$model" "$work/throughput" \
-    --mode cpu --mode vulkan --mode host --mode auto --repeat 3 --tokens 64
+    --mode vulkan --mode cpu --repeat 3 --tokens 64
+"$VULKAN_PYTHON" tools/oracle/minicpm5_moe/benchmark.py "$model" "$work/reversed" \
+    --mode cpu --mode vulkan --repeat 3 --tokens 64
+"$VULKAN_PYTHON" tools/oracle/minicpm5_moe/benchmark.py "$model" "$work/short" \
+    --mode cpu --mode vulkan --repeat 3 --tokens 32
+"$VULKAN_PYTHON" tools/oracle/minicpm5_moe/benchmark.py "$model" "$work/stream" \
+    --mode cpu --mode vulkan --repeat 3 --tokens 64 --stream
+RUST_GPU_TILED=0 "$VULKAN_PYTHON" tools/oracle/minicpm5_moe/benchmark.py "$model" "$work/short-untiled" \
+    --mode vulkan --repeat 3 --tokens 32
+"$VULKAN_PYTHON" tools/oracle/minicpm5_moe/benchmark.py "$model" "$work/host-and-auto" \
+    --mode host --mode auto --repeat 3 --tokens 64
+
 "$VULKAN_PYTHON" tools/oracle/minicpm5_moe/benchmark.py "$model" "$work/counters" \
     --mode vulkan --repeat 1 --tokens 4 --trace
 "$VULKAN_PYTHON" tools/oracle/minicpm5_moe/benchmark.py "$model" "$work/copied" \
@@ -101,7 +112,20 @@ cargo build --locked --release --features parity-trace,vulkan \
     --mode vulkan --repeat 1 --tokens 16 --trace --temperature 0.7 --top-k 32 --top-p 0.9 --seed 42
 ```
 
-`--mode vulkan` exercises the default strict Vulkan path, `--mode resident` explicitly requires residency, and `--mode host` selects Vulkan with host scheduling. The script creates a new output directory. It rejects incomplete generations and changed prompt lengths within a series. A host fallback in either Vulkan series is reported as an error even when tracing is off. Use `--prompt` with a suitable fixture when testing another model variant. [Timings and transfer counts](validation.md#current-server-performance)
+Compare the text in `summary.json` as well as the token counts. Different greedy choices change later expert assignments. The short run stops before the first observed text difference on the M4. Reversing the order of the longer runs helps detect sensitivity to the file cache. On macOS, add `--process-io` to record server disk reads and page-ins outside each timed HTTP call. The per-request `process_io` object in `summary.json` reports the changes in `ri_diskio_bytesread` and `ri_pageins` from `proc_pid_rusage` with `RUSAGE_INFO_V2`, plus the resident size and physical footprint after the request. All sizes are in bytes. Each policy's `task_usage_medians` excludes cold start and warmup. These counters describe the server process. Use `--trace` in a separate run to measure host-to-device transfers.
+
+With `--stream`, the Rust server reports token counts in the final SSE usage event. The client timestamps nonempty text deltas. Empty role changes, the finish marker and usage do not count as text. `median_first_text_seconds` measures time to visible text on the full requests. `median_post_first_text_tps` divides the remaining token count by the time between the first and last visible deltas. It is omitted from comparisons if any measured response has fewer than two deltas or its delta count differs from the completion token count. These are client-side timings and include HTTP delivery.
+
+To exercise longer attention windows, send the long fixture as a user message. The HTTP template adds tokens to the raw sequence in the numerical comparison. The single pair below is a latency check.
+
+```sh
+long_prompt=$("$VULKAN_PYTHON" -c 'from tools.oracle.minicpm5_moe.verify import PROMPTS; print(PROMPTS["long"]["prompt"], end="")')
+"$VULKAN_PYTHON" tools/oracle/minicpm5_moe/benchmark.py "$model" "$work/long-stream" \
+    --mode vulkan --mode cpu --repeat 1 --tokens 2 --context 2048 --batch 64 \
+    --prompt "$long_prompt" --stream
+```
+
+`--mode vulkan` exercises the default strict Vulkan path, `--mode resident` explicitly requires residency, and `--mode host` selects Vulkan with host scheduling. Add `--mode auto` to measure the automatic policy. The script creates a new output directory. It rejects incomplete generations and changed prompt lengths within a series. A host fallback in either Vulkan series is reported as an error even when tracing is off. Use `--prompt` with a suitable fixture when testing another model variant. [Timings and transfer counts](validation.md#current-server-performance)
 
 The first request includes weight setup and faults in pages for the model's first forward pass. Later requests start with fresh KV. With `--trace`, compare `weight_reused`, `mapped_weight_bytes` and the first step's `static_upload_bytes` separately. The mapped byte count is the size of the live views, so it can remain nonzero when a request copies no static data. A zero count indicates the ordinary upload path. `--resident-weights mapped` allows imports when supported and `--resident-weights copy` disables them. Use a fresh process for each comparison.
 

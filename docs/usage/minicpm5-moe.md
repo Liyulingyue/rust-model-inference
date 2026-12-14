@@ -60,6 +60,8 @@ F32 和 F16 KV 都可选。省略 `--threads` 或传 `--threads 0` 时使用可�
 
 可用 `RMI_MINICPM5_DEVICE_GRAPH=1` 强制 `--compute vulkan` 使用常驻图，初始化失败会报错。设为 `0` 可对照主机调度的 Vulkan 路径。设 `RMI_COMPUTE_TRACE=1` 可查看权重复用、各阶段后端、提交次数和传输字节数。性能与首请求延迟见[实测记录](../../tools/oracle/minicpm5_moe/validation.md#current-server-performance)。
 
+排查生成差异时，可以单独启动一个设置了 `RUST_GPU_TILED=0` 的进程。该开关会同时改变多个投影和路由的计算方式。在 M4 上，官方 Q4_K_M 使用 F32 KV 时，默认 Vulkan 路径的短聊天样例与 llama.cpp 一致，原始文本样例从第 3 个 token 开始分叉。关闭分块后，这两个样例的贪心序列都匹配，但全词表误差仍超过容差。详见[逐步对照](../../tools/oracle/minicpm5_moe/validation.md#release-alignment-on-q4_k_m)。
+
 ## HTTP 工具调用
 
 `POST /v1/chat/completions` 接受 OpenAI 格式的 `tools`。服务端使用模型的 Jinja 模板渲染工具定义，把生成的 XML 转成 `tool_calls`，并检查函数名、声明的参数类型及必填参数。函数由客户端执行。
