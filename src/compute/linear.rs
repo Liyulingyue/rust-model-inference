@@ -23,6 +23,19 @@ pub(crate) struct LinearBinding<'model, 'weights> {
 }
 
 impl<'model, 'weights> LinearBinding<'model, 'weights> {
+    /// Apply the same numerical contract as the host-driven executor
+    /// before batching projections from several steps in a device graph.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn graph_spec(
+        self,
+        rows_per_step: usize,
+        round_bf16: bool,
+    ) -> Result<crate::vulkan::ops::GpuMatmulSpec, ComputeError> {
+        gpu_compatible(self)?;
+        let outputs = checked_elements(rows_per_step, self.weight.n_out)?;
+        gpu_spec(self, round_bf16 && small_bf16_dot(outputs))
+    }
+
     pub(crate) fn weight_only(weight: &'model Weight<'weights>) -> Self {
         let mode = if weight.ggml_type.type_traits().0 > 1 {
             LinearMode::WeightOnly
@@ -46,6 +59,7 @@ pub(crate) struct LinearExecutor<'model, 'weights> {
     max_rows: usize,
     pool: Arc<ComputePool>,
     prepared: PreparedRows,
+    tiled_weight_only: bool,
     #[cfg(feature = "vulkan")]
     runtime: Option<crate::vulkan::ops::BatchedLinearRuntime>,
     #[cfg(feature = "vulkan")]
@@ -229,6 +243,7 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
             max_rows,
             pool,
             prepared: PreparedRows::new(max_rows, max_n_in),
+            tiled_weight_only: false,
             #[cfg(feature = "vulkan")]
             runtime,
             #[cfg(feature = "vulkan")]
@@ -271,12 +286,14 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
     /// weight must use the same layout for the final, possibly shorter tile.
     #[cfg(feature = "vulkan")]
     pub(crate) fn select_small_bf16_dot(&mut self, output_elements: usize) {
-        self.dot_contract = output_elements < crate::ops::kernel::vulkan::DEFAULT_MIN_GPU_OUTPUTS;
+        self.dot_contract = small_bf16_dot(output_elements);
     }
 
-    /// Opt in to the tiled Q4_0/F32 device kernel for large weight-only batches.
-    #[cfg(feature = "vulkan")]
+    /// Opt in to Q4_0/F32 panel reuse on both backends. The CPU kernel widens
+    /// block sums, so callers requiring the original product order stay off.
     pub(crate) fn with_tiled_weight_only(mut self) -> Self {
+        self.tiled_weight_only = true;
+        #[cfg(feature = "vulkan")]
         if self.bindings.iter().any(|binding| {
             binding.mode == LinearMode::WeightOnly
                 && binding.weight.ggml_type == crate::GGMLType::Q4_0
@@ -419,6 +436,9 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
                         .prepared
                         .matmul(weight, input, output, &self.pool)
                         .map_err(ComputeError::InvalidInput)?,
+                    LinearMode::WeightOnly if self.tiled_weight_only => weight
+                        .matmul_weight_only_tiled(input, output, &self.pool)
+                        .map_err(ComputeError::Unsupported)?,
                     LinearMode::WeightOnly => weight
                         .matmul_weight_only(input, output, &self.pool)
                         .map_err(ComputeError::Unsupported)?,
@@ -678,6 +698,11 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
         }
         Ok(())
     }
+}
+
+#[cfg(feature = "vulkan")]
+fn small_bf16_dot(outputs: usize) -> bool {
+    outputs < crate::ops::kernel::vulkan::DEFAULT_MIN_GPU_OUTPUTS
 }
 
 #[cfg(feature = "vulkan")]
@@ -1417,7 +1442,7 @@ mod tests {
             .unwrap()
             .with_tiled_weight_only();
         let ids = [gpu.id(0).unwrap(), gpu.id(1).unwrap()];
-        for rows in [1, 31, 32, 39, 64] {
+        for rows in [1, 6, 8, 9, 31, 32, 39, 64] {
             let input: Vec<_> = (0..rows * WIDTH)
                 .map(|i| ((i * 137 % 263) as f32 - 130.0) / 83.0)
                 .collect();
@@ -1446,7 +1471,7 @@ mod tests {
             }
         }
         // With RUST_GPU_DISPATCH_TRACE=1 and this test run in isolation, two
-        // short batches use the ordinary kernel and three use the tiled one.
+        // sizes of tile cover three short batches and five longer ones.
         // Each batch records one grouped and two single projections.
         crate::vulkan::dump_dispatch_trace();
     }

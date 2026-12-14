@@ -1,0 +1,56 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "f32_divide.glsl"
+
+// The sampler keeps F32 state even when the transformer takes BF16 inputs.
+// The clean prefix and invalid actions are initialized once and never updated.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer Arena { uint data[]; } arena;
+layout(push_constant) uniform PC {
+    uint state_word;
+    uint active_word;
+    uint velocity_word;
+    uint input_word;
+    uint count;
+    uint video_count;
+    uint video_dim;
+    uint action_dim;
+    uint mask_embedding;
+    uint bf16;
+    uint initial;
+    uint uniform_steps;
+    float video_delta;
+    float action_delta;
+} pc;
+#include "motubrain_precision.glsl"
+
+void main() {
+    uint group = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    uint i = group * 64u + gl_LocalInvocationID.x;
+    if (i >= pc.count) return;
+
+    bool video = i < pc.video_count;
+    uint mask = video ? i / pc.video_dim
+                      : pc.video_count / pc.video_dim + (i - pc.video_count);
+    float enabled = load_value(pc.active_word + mask);
+    precise float value = load_value(pc.state_word + i);
+    if (pc.initial == 0u && enabled != 0.0) {
+        float velocity = load_value(pc.velocity_word + i);
+        if (pc.uniform_steps != 0u) {
+            value -= divide_finite_normal(velocity, float(pc.uniform_steps));
+        } else {
+            value += velocity * (video ? pc.video_delta : pc.action_delta);
+        }
+        arena.data[pc.state_word + i] = floatBitsToUint(value);
+    }
+
+    // The action input may append one row of validity bits after each row.
+    uint target = pc.input_word + i;
+    if (!video && pc.mask_embedding != 0u) {
+        target += ((i - pc.video_count) / pc.action_dim) * pc.action_dim;
+        if (pc.initial != 0u) {
+            arena.data[target + pc.action_dim] = floatBitsToUint(enabled);
+        }
+    }
+    arena.data[target] = floatBitsToUint(activation(value));
+}

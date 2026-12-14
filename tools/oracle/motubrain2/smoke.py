@@ -48,7 +48,27 @@ def compute_trace(path, policy):
         raise ValueError(f"Compute trace requested {requested}, expected {policy} in {path}")
     if (backend == "Vulkan") != (linears + attention > 0):
         raise ValueError(f"Backend and device counters disagree in {path}")
-    return dict(backend=backend, device_linears=linears, device_attention=attention)
+    info = dict(backend=backend, device_linears=linears, device_attention=attention)
+    # Counters are cumulative over this fresh CLI/server process. Keep
+    # transfer submissions separate from mapped-memory traffic on UMA.
+    stats = re.findall(r"^compute counters=device_cumulative ComputeStats \{ ([^}]+) \}", log, re.MULTILINE)
+    if stats:
+        info["device_cumulative"] = {
+            name: int(value) for name, value in re.findall(r"(\w+): (\d+)", stats[-1])
+        }
+    graph = re.findall(r"^motubrain2 graph (.*)$", log, re.MULTILINE)
+    if graph and backend == "Vulkan":
+        def fields(row):
+            return {
+                key: int(value) if value.isdigit() else value == "true"
+                for key, value in re.findall(r"(\w+)=(\d+|true|false)\b", row)
+            }
+
+        plans = [fields(row) for row in graph if row.startswith("available_bytes=")]
+        steps = [fields(row) for row in graph if row.startswith("step=")]
+        if steps:
+            info["graph"] = {"plan": plans[-1] if plans else None, "steps": steps}
+    return info
 
 
 def validate_prediction(request, result):

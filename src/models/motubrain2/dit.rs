@@ -9,6 +9,9 @@ use crate::ops::{
     rms_norm_inplace, rms_unit_inplace, silu_inplace, silu_mul_inplace, vec_add_into,
 };
 
+#[cfg(feature = "vulkan")]
+pub(super) mod device;
+
 const EPS: f32 = 1e-6;
 const VIDEO: usize = 0;
 const ACTION: usize = 1;
@@ -67,6 +70,41 @@ impl<'a> Dit<'a> {
         self.precision.round(x);
     }
 
+    fn action_input(&self, input: &Input, action: &[f32]) -> Vec<f32> {
+        let cfg = self.cfg;
+        let mut a = Vec::with_capacity(action.len() * if cfg.mask_embedding { 2 } else { 1 });
+        for (row, valid) in action
+            .chunks_exact(cfg.action_dim)
+            .zip(input.action_valid.chunks_exact(cfg.action_dim))
+        {
+            a.extend(
+                row.iter()
+                    .zip(valid)
+                    .map(|(&x, &ok)| if ok { x } else { 0.0 }),
+            );
+            if cfg.mask_embedding {
+                a.extend(valid.iter().map(|&ok| f32::from(ok)));
+            }
+        }
+        self.precision.round(&mut a);
+        a
+    }
+
+    fn time_features(&self, times: [f32; 2]) -> Vec<f32> {
+        let half = self.cfg.time_dim / 2;
+        let mut features = Vec::with_capacity(2 * self.cfg.time_dim);
+        for time in times {
+            let t = self.precision.value(self.precision.value(time) * 1000.0);
+            let phases: Vec<_> = (0..half)
+                .map(|i| (-10000.0_f32.ln() * i as f32 / half as f32).exp() * t)
+                .collect();
+            features.extend(phases.iter().map(|x| x.cos()));
+            features.extend(phases.iter().map(|x| x.sin()));
+        }
+        self.precision.round(&mut features);
+        features
+    }
+
     pub fn forward(
         &self,
         ex: &mut Execution,
@@ -90,21 +128,7 @@ impl<'a> Dit<'a> {
         }
         self.precision.round(&mut v);
 
-        let mut a = Vec::with_capacity(action.len() * if cfg.mask_embedding { 2 } else { 1 });
-        for (row, valid) in action
-            .chunks_exact(cfg.action_dim)
-            .zip(input.action_valid.chunks_exact(cfg.action_dim))
-        {
-            a.extend(
-                row.iter()
-                    .zip(valid)
-                    .map(|(&x, &ok)| if ok { x } else { 0.0 }),
-            );
-            if cfg.mask_embedding {
-                a.extend(valid.iter().map(|&ok| f32::from(ok)));
-            }
-        }
-        self.precision.round(&mut a);
+        let a = self.action_input(input, action);
         let mut a = self.linear(&mut proj, &w.input.action, &a)?;
         self.affine_rms(&mut a, &w.input.action_norm);
 
@@ -157,17 +181,7 @@ impl<'a> Dit<'a> {
         w: &Weights<'w>,
         times: [f32; 2],
     ) -> Result<Vec<f32>, String> {
-        let half = self.cfg.time_dim / 2;
-        let mut features = Vec::with_capacity(2 * self.cfg.time_dim);
-        for time in times {
-            let t = self.precision.value(self.precision.value(time) * 1000.0);
-            let phases: Vec<_> = (0..half)
-                .map(|i| (-10000.0_f32.ln() * i as f32 / half as f32).exp() * t)
-                .collect();
-            features.extend(phases.iter().map(|x| x.cos()));
-            features.extend(phases.iter().map(|x| x.sin()));
-        }
-        self.precision.round(&mut features);
+        let features = self.time_features(times);
         let mut hidden = self.linear(ex, &w.input.time_in, &features)?;
         silu_inplace(&mut hidden);
         self.precision.round(&mut hidden);

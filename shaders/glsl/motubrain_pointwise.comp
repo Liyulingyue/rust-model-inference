@@ -1,0 +1,51 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "f32_divide.glsl"
+#include "host_libm.glsl"
+
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer Arena { uint data[]; } arena;
+layout(push_constant) uniform PC {
+    uint input_word;
+    uint output_word;
+    uint count;
+    uint width;
+    uint bias;
+    uint mode;
+    uint bf16;
+} pc;
+#include "motubrain_precision.glsl"
+
+float silu(float x) {
+    precise float denominator = 1.0 + exp_reference(-x);
+    return divide_finite_normal(x, denominator);
+}
+
+void main() {
+    uint group = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    uint i = group * 64u + gl_LocalInvocationID.x;
+    if (i >= pc.count) return;
+    uint column = i % pc.width;
+    precise float value;
+    if (pc.mode == 5u) {
+        // Packed FFN rows contain two adjacent width-wide projections.
+        uint gate = pc.input_word + (i / pc.width) * (2u * pc.width) + column;
+        value = silu(activation(load_value(gate)))
+              * activation(load_value(gate + pc.width));
+    } else {
+        value = load_value(pc.input_word + i);
+        if (pc.mode != 0u) {
+            value = activation(value + load_value(pc.bias + column));
+        }
+        if (pc.mode == 2u) {
+            value = silu(value);
+        } else if (pc.mode == 3u) {
+            // Each scale and tanh gate is shared by every row of a stream.
+            bool gate = ((column / (pc.width / 4u)) & 1u) != 0u;
+            value = gate ? tanh(value) : 1.0 + value;
+        } else if (pc.mode == 4u) {
+            value = 1.0 + value;
+        }
+    }
+    arena.data[pc.output_word + i] = floatBitsToUint(activation(value));
+}

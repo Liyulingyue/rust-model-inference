@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod bandwidth;
 mod cached_attention;
+pub(crate) mod linear_graph;
 pub(crate) mod qwen4_attn;
 pub(crate) mod qwen4_flat;
 pub(crate) mod qwen4_gdn;
@@ -84,6 +85,8 @@ const ATTENTION_SCORES_TILED_SHADER: &[u8] =
 const Q4_0_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/q4_0_matmul.spv");
 const Q4_0_WEIGHT_ONLY_TILED_SHADER: &[u8] =
     include_bytes!("../../shaders/bin/q4_0_weight_only_tiled.spv");
+const Q4_0_WEIGHT_ONLY_SMALL_SHADER: &[u8] =
+    include_bytes!("../../shaders/bin/q4_0_weight_only_small.spv");
 const Q4_0_MATVEC_DP4A_SHADER: &[u8] = include_bytes!("../../shaders/bin/q4_0_matvec_dp4a.spv");
 const Q4_0_FOLDED_MATMUL_SHADER: &[u8] = include_bytes!("../../shaders/bin/q4_0_folded_matmul.spv");
 const Q4_0_FOLDED_MATMUL_DP4A_SHADER: &[u8] =
@@ -427,6 +430,9 @@ const ATTENTION_ONLINE_MULTI: usize = 99;
 // Optional pipelines have trace IDs after all shared operator slots.
 const ATTENTION_NONCAUSAL_MATH: usize = OPERATOR_SHADERS.len();
 const Q4_0_WEIGHT_ONLY_TILED: usize = ATTENTION_NONCAUSAL_MATH + 1;
+const Q4_0_WEIGHT_ONLY_SMALL: usize = Q4_0_WEIGHT_ONLY_TILED + 1;
+const ATTENTION_ONLINE_SEQUENTIAL: usize = Q4_0_WEIGHT_ONLY_SMALL + 1;
+const ATTENTION_ONLINE_MULTI_SEQUENTIAL: usize = ATTENTION_ONLINE_SEQUENTIAL + 1;
 
 fn silu_exp_mode(approximate: bool) -> u32 {
     if !approximate {
@@ -551,7 +557,7 @@ static DISPATCH_LOG_EPOCH: std::sync::atomic::AtomicU32 = std::sync::atomic::Ato
 
 /// Shader names indexed by trace ID.
 #[cfg(feature = "vulkan")]
-const OPERATOR_SHADER_NAMES: [&str; Q4_0_WEIGHT_ONLY_TILED + 1] = [
+const OPERATOR_SHADER_NAMES: [&str; ATTENTION_ONLINE_MULTI_SEQUENTIAL + 1] = [
     "quantize_q8_0",
     "quantize_q8_k",
     "q8_matmul_grouped",
@@ -654,6 +660,9 @@ const OPERATOR_SHADER_NAMES: [&str; Q4_0_WEIGHT_ONLY_TILED + 1] = [
     "attention_online_multi",
     "attention_noncausal_math",
     "q4_0_weight_only_tiled",
+    "q4_0_weight_only_small",
+    "attention_online_sequential",
+    "attention_online_multi_sequential",
 ];
 
 /// True when the ordered dispatch log is being collected.
@@ -1101,6 +1110,19 @@ impl GpuMatmulSpec {
 
     fn uses_f32_input(self) -> bool {
         self.mode == GpuMatmulMode::WeightOnly || self.format.uses_f32_input()
+    }
+
+    // The tiled float kernel consumes a transposed matrix. Dot and
+    // rounded-input contracts must preserve the native layout.
+    fn transpose_element_bytes(self, n_in: usize) -> Option<usize> {
+        if self.mode != GpuMatmulMode::Prepared || !n_in.is_multiple_of(2) {
+            return None;
+        }
+        match self.format {
+            GpuWeightFormat::BF16 => Some(2),
+            GpuWeightFormat::F32 => Some(4),
+            _ => None,
+        }
     }
 
     fn device_layout(self, context: &VulkanContext) -> GpuWeightLayout {
@@ -2217,15 +2239,20 @@ pub(crate) struct BatchedLinearRuntime {
 }
 
 impl VulkanContext {
-    fn tiled_q4_0_weight_only_pipeline(&self) -> Option<vk::Pipeline> {
+    fn tiled_q4_0_weight_only_pipeline(&self, small: bool) -> Option<vk::Pipeline> {
         if self.limits.max_compute_work_group_invocations < 64
             || self.limits.max_compute_work_group_size[0] < 64
-            || self.limits.max_compute_shared_memory_size < 12 * 1024
+            || self.limits.max_compute_shared_memory_size < if small { 1024 } else { 4096 }
         {
             return None;
         }
-        *self.q4_0_weight_only_tiled.get_or_init(|| {
-            match self.create_pipeline(self.pipeline_layout, Q4_0_WEIGHT_ONLY_TILED_SHADER) {
+        *self.q4_0_weight_only_tiled[usize::from(small)].get_or_init(|| {
+            let shader = if small {
+                Q4_0_WEIGHT_ONLY_SMALL_SHADER
+            } else {
+                Q4_0_WEIGHT_ONLY_TILED_SHADER
+            };
+            match self.create_pipeline(self.pipeline_layout, shader) {
                 Ok(pipeline) => Some(pipeline),
                 Err(error) => {
                     log::info!("Vulkan tiled Q4_0 weight-only projection unavailable: {error}");
@@ -2243,9 +2270,7 @@ impl BatchedLinearRuntime {
     }
 
     pub(crate) fn prefer_tiled_q4_0_weight_only(&mut self) {
-        if self.layout.max_rows >= 32 {
-            self.ops.q4_0_weight_only_tiled = self.ops.context.tiled_q4_0_weight_only_pipeline();
-        }
+        self.ops.q4_0_weight_only_tiled = true;
     }
 
     pub(crate) fn extend_weight_only_accumulation(&mut self) -> Result<(), VulkanError> {
@@ -2335,7 +2360,15 @@ impl BatchedLinearRuntime {
     ) -> Result<Self, VulkanError> {
         matmul_dispatch(layout.max_n_out, layout.max_rows, 1, &context.limits)?;
         let ops = Qwen3Ops::new_with_size(context, layout.size, descriptor_capacity)?;
-        Ok(Self {
+        Ok(Self::from_ops(ops, layout, descriptor_capacity))
+    }
+
+    fn from_ops(
+        ops: Qwen3Ops<'static>,
+        layout: BatchedLinearLayout,
+        descriptor_capacity: usize,
+    ) -> Self {
+        Self {
             ops: std::mem::ManuallyDrop::new(ops),
             layout,
             weights: HashMap::new(),
@@ -2345,17 +2378,16 @@ impl BatchedLinearRuntime {
             staging: None,
             #[cfg(test)]
             begin_commands: TokenCommands::begin,
-        })
+        }
     }
 
-    fn ensure_weight(
+    fn weight_slot(
         &mut self,
         weight_bytes: &[u8],
         spec: GpuMatmulSpec,
         n_in: usize,
         n_out: usize,
-        pool: Option<&crate::core::thread_pool::ComputePool>,
-    ) -> Result<(WeightCacheKey, GpuBuffer), VulkanError> {
+    ) -> Result<(WeightCacheKey, GpuWeightLayout, Option<GpuBuffer>), VulkanError> {
         let format = spec.format;
         let layout = spec.device_layout(self.ops.context);
         // The layout is part of the cache key: the same weight bytes can
@@ -2375,23 +2407,25 @@ impl BatchedLinearRuntime {
                     "cached batched linear weight storage or numerical mode changed".into(),
                 ));
             }
-            return Ok((key, *buffer));
+            return Ok((key, layout, Some(*buffer)));
         }
         self.reserve_descriptor()?;
-        // BF16 and F32 weights are uploaded transposed so the tiled float
-        // kernel can walk the reduction axis with unit stride. Only the
-        // prepared mode uses that kernel: the dot and rounded modes keep
-        // their own reduction, which the tiled float kernel does not
-        // implement.
-        let transposed = if n_in % 2 == 0
-            && matches!(format, GpuWeightFormat::BF16 | GpuWeightFormat::F32)
-            && spec.mode == GpuMatmulMode::Prepared
-        {
-            let bytes = if format == GpuWeightFormat::BF16 {
-                2
-            } else {
-                4
-            };
+        Ok((key, layout, None))
+    }
+
+    fn ensure_weight(
+        &mut self,
+        weight_bytes: &[u8],
+        spec: GpuMatmulSpec,
+        n_in: usize,
+        n_out: usize,
+        pool: Option<&crate::core::thread_pool::ComputePool>,
+    ) -> Result<(WeightCacheKey, GpuBuffer), VulkanError> {
+        let (key, layout, cached) = self.weight_slot(weight_bytes, spec, n_in, n_out)?;
+        if let Some(buffer) = cached {
+            return Ok((key, buffer));
+        }
+        let transposed = if let Some(bytes) = spec.transpose_element_bytes(n_in) {
             // The scratch buffer is reused across weights: a fresh
             // allocation per weight paid the page faults of a cold buffer.
             if self.transpose_scratch.len() < weight_bytes.len() {
@@ -2449,19 +2483,32 @@ impl BatchedLinearRuntime {
                     .upload_device_static_staged(&mut self.staging, source)?
             }
         };
-        let bindings =
-            match self
-                .ops
-                .bind_weight_buffers_mode_layout(&[buffer], &[format], spec.mode, layout)
-            {
-                Ok(bindings) => bindings,
-                Err(error) => {
-                    unsafe { self.ops.context.destroy_buffer(&buffer) };
-                    return Err(error);
-                }
-            };
-        self.weights.insert(key, (buffer, bindings));
+        self.install_weight(key, buffer, spec, layout)?;
         Ok((key, buffer))
+    }
+
+    /// Takes ownership of the allocation, including on descriptor failure.
+    fn install_weight(
+        &mut self,
+        key: WeightCacheKey,
+        buffer: GpuBuffer,
+        spec: GpuMatmulSpec,
+        layout: GpuWeightLayout,
+    ) -> Result<(), VulkanError> {
+        let bindings = match self.ops.bind_weight_buffers_mode_layout(
+            &[buffer],
+            &[spec.format],
+            spec.mode,
+            layout,
+        ) {
+            Ok(bindings) => bindings,
+            Err(error) => {
+                unsafe { self.ops.context.destroy_buffer(&buffer) };
+                return Err(error);
+            }
+        };
+        self.weights.insert(key, (buffer, bindings));
+        Ok(())
     }
 
     fn reserve_descriptor(&mut self) -> Result<(), VulkanError> {
@@ -2799,10 +2846,7 @@ impl BatchedLinearRuntime {
         n_out: usize,
     ) -> Result<(), VulkanError> {
         let outputs = [(output, n_out, f32_bytes(n_out)?)];
-        if n_in % 2 == 0
-            && matches!(spec.format, GpuWeightFormat::BF16 | GpuWeightFormat::F32)
-            && spec.mode == GpuMatmulMode::Prepared
-        {
+        if spec.transpose_element_bytes(n_in).is_some() {
             return self.ops.record_transposed_float_matmul_rows(
                 commands, bindings, input, &outputs, n_in, rows, n_in,
             );
@@ -4277,6 +4321,10 @@ mod video_gpu_tests {
 }
 
 impl AttentionRuntime {
+    pub(crate) fn enable_sequential_online_sum(&mut self) -> Result<(), VulkanError> {
+        self.ops.enable_sequential_online_sum()
+    }
+
     pub(crate) fn new(
         context: &'static VulkanContext,
         capacity: (usize, usize),
@@ -4523,6 +4571,24 @@ impl Qwen3Ops<'_> {
         Ok(())
     }
 
+    /// Preserve sequential F32 normalization for graphs which round the
+    /// result to BF16. The compensated default and its binaries stay shared.
+    fn enable_sequential_online_sum(&mut self) -> Result<(), VulkanError> {
+        require_online_attention(self.context)?;
+        let shader: &[u8] = if self.use_multi_online() {
+            include_bytes!("../../shaders/bin/attention_online_multi_sequential.spv")
+        } else {
+            include_bytes!("../../shaders/bin/attention_online_sequential.spv")
+        };
+        self.sequential_online = Some(self.shared_shader(shader)?);
+        Ok(())
+    }
+
+    fn use_multi_online(&self) -> bool {
+        self.context.limits.max_compute_shared_memory_size
+            >= online_shared_bytes(ONLINE_MULTI_WARPS, ONLINE_MULTI_QUERIES) as u32
+    }
+
     /// Record online softmax attention on F32 regions in the same arena.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_online_attention(
@@ -4549,7 +4615,7 @@ impl Qwen3Ops<'_> {
         // cannot afford it takes the plain kernel.
         let (pipeline, queries_per_group, shared_bytes) = if spec.head_dim <= 128 {
             let multi = online_shared_bytes(ONLINE_MULTI_WARPS, ONLINE_MULTI_QUERIES);
-            if self.context.limits.max_compute_shared_memory_size >= multi as u32 {
+            if self.use_multi_online() {
                 (
                     ATTENTION_ONLINE_MULTI,
                     ONLINE_MULTI_WARPS * ONLINE_MULTI_QUERIES,
@@ -4628,6 +4694,22 @@ impl Qwen3Ops<'_> {
             spec.query_heads,
             &self.context.limits,
         )?;
+        if let Some(index) = self.sequential_online.filter(|_| spec.head_dim <= 128) {
+            let id = if pipeline == ATTENTION_ONLINE_MULTI {
+                ATTENTION_ONLINE_MULTI_SEQUENTIAL
+            } else {
+                ATTENTION_ONLINE_SEQUENTIAL
+            };
+            self.record_bound_pipeline(
+                commands,
+                id,
+                self.pipelines[index],
+                self.arena_bindings,
+                &push,
+                dispatch,
+            );
+            return Ok(());
+        }
         self.record_linear_dispatch(commands, pipeline, self.arena_bindings, &push, dispatch);
         Ok(())
     }
@@ -4801,7 +4883,8 @@ pub(crate) struct Qwen3Ops<'a> {
     /// shader's bytes.
     shared_shaders: HashMap<Vec<u8>, usize>,
     weight_only_pipeline: usize,
-    q4_0_weight_only_tiled: Option<vk::Pipeline>,
+    q4_0_weight_only_tiled: bool,
+    sequential_online: Option<usize>,
     rms_norm_fast_pipeline: usize,
     q8_tiled: bool,
     /// Which reduction order the F32 KV attention's value kernel uses.
@@ -5132,7 +5215,8 @@ impl<'a> Qwen3Ops<'a> {
             pipelines,
             shared_shaders: HashMap::new(),
             weight_only_pipeline: WEIGHT_ONLY_MATMUL,
-            q4_0_weight_only_tiled: None,
+            q4_0_weight_only_tiled: false,
+            sequential_online: None,
             rms_norm_fast_pipeline: RMS_NORM,
             f32_kv_value_reduction: 0,
             f32_kv_score_reduction: 0,
@@ -6204,27 +6288,32 @@ impl<'a> Qwen3Ops<'a> {
                 as_u32(span, "expert weight byte span")?;
             }
         }
-        if let Some(shader) = self.q4_0_weight_only_tiled {
-            if weight_only
-                && format == GpuWeightFormat::Q4_0
-                && selection.is_none()
-                && token_rows >= 32
-            {
-                let columns = outputs
-                    .iter()
-                    .map(|(_, width, _)| *width)
-                    .max()
-                    .unwrap_or(0);
-                if columns >= 64 {
+        if self.q4_0_weight_only_tiled
+            && weight_only
+            && format == GpuWeightFormat::Q4_0
+            && selection.is_none()
+        {
+            let columns = outputs
+                .iter()
+                .map(|(_, width, _)| *width)
+                .max()
+                .unwrap_or(0);
+            if columns >= 64 {
+                let small = token_rows <= 8;
+                if let Some(shader) = self.context.tiled_q4_0_weight_only_pipeline(small) {
                     let dispatch = matmul_dispatch(
                         columns.div_ceil(64),
-                        token_rows.div_ceil(32),
+                        token_rows.div_ceil(if small { 8 } else { 32 }),
                         outputs.len(),
                         &self.context.limits,
                     )?;
                     self.record_bound_pipeline(
                         commands,
-                        Q4_0_WEIGHT_ONLY_TILED,
+                        if small {
+                            Q4_0_WEIGHT_ONLY_SMALL
+                        } else {
+                            Q4_0_WEIGHT_ONLY_TILED
+                        },
                         shader,
                         bindings,
                         &push,
@@ -14315,6 +14404,18 @@ mod tests {
         assert_eq!(
             OPERATOR_SHADER_NAMES[Q4_0_WEIGHT_ONLY_TILED],
             "q4_0_weight_only_tiled"
+        );
+        assert_eq!(
+            OPERATOR_SHADER_NAMES[Q4_0_WEIGHT_ONLY_SMALL],
+            "q4_0_weight_only_small"
+        );
+        assert_eq!(
+            OPERATOR_SHADER_NAMES[ATTENTION_ONLINE_SEQUENTIAL],
+            "attention_online_sequential"
+        );
+        assert_eq!(
+            OPERATOR_SHADER_NAMES[ATTENTION_ONLINE_MULTI_SEQUENTIAL],
+            "attention_online_multi_sequential"
         );
     }
 

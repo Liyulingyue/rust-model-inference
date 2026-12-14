@@ -31,6 +31,8 @@ pub(crate) mod matmul_q4k;
 #[cfg(all(test, feature = "vulkan"))]
 pub(crate) mod kquant_parity;
 #[cfg(feature = "vulkan")]
+mod memory_budget;
+#[cfg(feature = "vulkan")]
 pub(crate) mod nemotron_h;
 #[cfg(feature = "vulkan")]
 pub(crate) mod ops;
@@ -190,6 +192,9 @@ pub struct VulkanContext {
     instance: ash::Instance,
     device: ash::Device,
     _physical_device: vk::PhysicalDevice,
+    memory_properties: vk::PhysicalDeviceMemoryProperties,
+    memory_budget: bool,
+    storage_memory_types: OnceLock<u32>,
     queue: vk::Queue,
     /// The queue the keep-alive runs on.
     keepalive_queue: vk::Queue,
@@ -221,7 +226,7 @@ pub struct VulkanContext {
     /// wake-up costs more than the work itself, so the host gives it
     /// something to do while the host computes the rest of a layer.
     keepalive: Mutex<Option<Keepalive>>,
-    q4_0_weight_only_tiled: OnceLock<Option<vk::Pipeline>>,
+    q4_0_weight_only_tiled: [OnceLock<Option<vk::Pipeline>>; 2],
     /// Persistent I/O buffers, grown on demand.
     io_state: Mutex<IoState>,
     mutex: Mutex<CommandSubmission>,
@@ -363,6 +368,7 @@ struct ComputeCounters {
     host_read_bytes: AtomicU64,
     transfer_submissions: AtomicU64,
     live_allocation_bytes: AtomicU64,
+    live_heap_bytes: [AtomicU64; vk::MAX_MEMORY_HEAPS],
     peak_allocation_bytes: AtomicU64,
 }
 
@@ -430,6 +436,7 @@ pub(crate) struct GpuBuffer {
     pub(crate) memory: vk::DeviceMemory,
     pub(crate) size: u64,
     allocation_bytes: u64,
+    heap: usize,
     pub(crate) mapped: *mut u8,
 }
 
@@ -474,6 +481,7 @@ struct DeviceCandidate {
     api_version: u32,
     limits: vk::PhysicalDeviceLimits,
     portability_subset: bool,
+    memory_budget: bool,
     integer_dot_product: bool,
     shader_float16: bool,
     shader_float64: bool,
@@ -573,6 +581,10 @@ impl VulkanContext {
                         );
                         return Ok(Self {
                             entry: std::mem::ManuallyDrop::new(entry),
+                            memory_properties: instance
+                                .get_physical_device_memory_properties(candidate.physical_device),
+                            memory_budget: candidate.memory_budget,
+                            storage_memory_types: OnceLock::new(),
                             instance,
                             device: resources.device,
                             _physical_device: candidate.physical_device,
@@ -591,7 +603,7 @@ impl VulkanContext {
                             weight_cache: Mutex::new(HashMap::new()),
                             operator_pipelines: Mutex::new(None),
                             keepalive: Mutex::new(None),
-                            q4_0_weight_only_tiled: OnceLock::new(),
+                            q4_0_weight_only_tiled: std::array::from_fn(|_| OnceLock::new()),
                             io_state: Mutex::new(IoState::default()),
                             mutex: Mutex::new(CommandSubmission::default()),
                             #[cfg(test)]
@@ -1501,6 +1513,8 @@ impl VulkanContext {
             .map_err(|e| VulkanError::InitFailed(e.to_string()))?;
 
         let mem_reqs = self.device.get_buffer_memory_requirements(buffer);
+        self.storage_memory_types
+            .get_or_init(|| mem_reqs.memory_type_bits);
         let Some(mem_type) = self
             .find_memory_type(mem_reqs.memory_type_bits, required | preferred)
             .or_else(|| self.find_memory_type(mem_reqs.memory_type_bits, required))
@@ -1555,16 +1569,20 @@ impl VulkanContext {
         self.counters
             .peak_allocation_bytes
             .fetch_max(live, Ordering::Relaxed);
+        let heap = self.memory_properties.memory_types[mem_type as usize].heap_index as usize;
+        self.counters.live_heap_bytes[heap].fetch_add(mem_reqs.size, Ordering::Relaxed);
         Ok(GpuBuffer {
             buffer,
             memory,
             size,
             allocation_bytes: mem_reqs.size,
+            heap,
             mapped,
         })
     }
 
     pub(crate) unsafe fn destroy_buffer(&self, buf: &GpuBuffer) {
+        self.counters.live_heap_bytes[buf.heap].fetch_sub(buf.allocation_bytes, Ordering::Relaxed);
         self.counters
             .live_allocation_bytes
             .fetch_sub(buf.allocation_bytes, Ordering::Relaxed);
@@ -1687,7 +1705,10 @@ impl VulkanContext {
         // in use yet.
         fill(std::slice::from_raw_parts_mut(mapped, size));
         std::ptr::write_bytes(mapped.add(size), 0, padded as usize - size);
-        self.flush_mapped(buffer, 0, size as u64)?;
+        if let Err(error) = self.flush_mapped(buffer, 0, padded) {
+            self.destroy_buffer(&buffer);
+            return Err(error);
+        }
         self.count_upload(size);
         Ok(buffer)
     }
@@ -2331,6 +2352,8 @@ impl VulkanContext {
                     api_version,
                     limits: props.limits,
                     portability_subset,
+                    memory_budget: instance_api_version >= vk::API_VERSION_1_1
+                        && extension_available(&extensions, vk::ExtMemoryBudgetFn::name()),
                     integer_dot_product,
                     shader_float16,
                     shader_float64: instance.get_physical_device_features(device).shader_float64
@@ -2844,21 +2867,12 @@ impl VulkanContext {
         type_filter: u32,
         properties: vk::MemoryPropertyFlags,
     ) -> Option<u32> {
-        unsafe {
-            let mem_props = self
-                .instance
-                .get_physical_device_memory_properties(self._physical_device);
-            for i in 0..mem_props.memory_type_count {
-                if (type_filter & (1 << i)) != 0
-                    && mem_props.memory_types[i as usize]
-                        .property_flags
-                        .contains(properties)
-                {
-                    return Some(i);
-                }
-            }
-            None
-        }
+        (0..self.memory_properties.memory_type_count).find(|&i| {
+            (type_filter & (1 << i)) != 0
+                && self.memory_properties.memory_types[i as usize]
+                    .property_flags
+                    .contains(properties)
+        })
     }
 }
 
@@ -2934,8 +2948,10 @@ impl VulkanContext {
             for pipeline in pipelines.take().into_iter().flatten() {
                 self.device.destroy_pipeline(pipeline, None);
             }
-            if let Some(Some(pipeline)) = self.q4_0_weight_only_tiled.get() {
-                self.device.destroy_pipeline(*pipeline, None);
+            for entry in &self.q4_0_weight_only_tiled {
+                if let Some(Some(pipeline)) = entry.get() {
+                    self.device.destroy_pipeline(*pipeline, None);
+                }
             }
             self.device.destroy_pipeline(self.pipeline, None);
             self.device
@@ -3200,6 +3216,7 @@ mod tests {
             memory: vk::DeviceMemory::null(),
             size: 3700,
             allocation_bytes: 3712,
+            heap: 0,
             mapped: std::ptr::null_mut(),
         };
         for (offset, size, expected) in [
@@ -3398,6 +3415,7 @@ mod tests {
             api_version: vk::API_VERSION_1_1,
             limits,
             portability_subset: false,
+            memory_budget: false,
             integer_dot_product,
             shader_float16: false,
             shader_float64: false,

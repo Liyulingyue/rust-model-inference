@@ -1,0 +1,8 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#include "f16_rounding.glsl"
+#define ONLINE_WARPS 6
+#define ONLINE_QUERIES 8
+#define ONLINE_SEQUENTIAL_SUM
+#include "attention_online_base.glsl"

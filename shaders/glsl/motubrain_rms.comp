@@ -1,0 +1,80 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "f32_divide.glsl"
+#include "f32_norm.glsl"
+
+// One row or packed head per group. The weights here are activations
+// (adaptive scales and gates) or constant vectors in the same arena.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer Arena { uint data[]; } arena;
+layout(push_constant) uniform PC {
+    uint input_word;
+    uint scale_word;
+    uint output_word;
+    uint count;
+    uint vectors;
+    float eps;
+    uint input_stride;
+    uint bf16;
+    uint residual;
+    uint cameras;
+    uint views;
+    uint rope;
+    uint heads;
+    uint value_word;
+    uint fused_rope;
+} pc;
+#include "motubrain_precision.glsl"
+
+const uint NONE = 0xffffffffu;
+shared float partial[64];
+shared float partial_correction[64];
+shared float inverse_rms;
+
+float normalized(uint start, uint index) {
+    precise float value = load_value(start + index) * inverse_rms
+        * load_value(pc.scale_word + index);
+    return value;
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    if (row >= pc.vectors) return;
+    uint lane = gl_LocalInvocationID.x;
+    uint base = row * pc.input_stride;
+#define RMS_NORM_DIVIDE_RESIDUAL
+#include "rms_norm_reduce.glsl"
+
+    uint start = pc.input_word + base;
+    for (uint i = lane; i < pc.count; i += 64u) {
+        uint index = row * pc.count + i;
+        precise float y = normalized(start, i);
+        if (pc.rope != NONE) {
+            // Each axis pairs its own two halves. A partial action RoPE
+            // leaves the remaining lanes as identities.
+            uint coeff = pc.rope + ((row / pc.heads) * pc.count + i) * 3u;
+            float c = load_value(coeff);
+            float s = load_value(coeff + 1u);
+            uint pair = uint(load_value(coeff + 2u));
+            precise float other = normalized(start, pair);
+            if (pc.fused_rope != 0u) {
+                y = pair < i ? fma(other, s, y * c) : fma(y, c, other * s);
+            } else {
+                y = y * c + other * s;
+            }
+        }
+        y = activation(y);
+        if (pc.cameras != NONE) {
+            uint camera = uint(load_value(pc.cameras + row));
+            y = activation(y + load_value(pc.views + camera * pc.count + i));
+        }
+        if (pc.residual != 0u) {
+            y = activation(y + load_value(pc.output_word + index));
+        }
+        arena.data[pc.output_word + index] = floatBitsToUint(y);
+        // In both head-interleaved QKV and feature KV, V follows K.
+        if (pc.value_word != NONE) {
+            arena.data[pc.value_word + index] = arena.data[start + pc.count + i];
+        }
+    }
+}

@@ -64,6 +64,48 @@ def tiny(path, oracle):
     write(path / "sampling.json", SAMPLING)
 
 
+def layer_fixture(config, request, layers):
+    """Retain original block roles, the asymmetric final block and its geometry slots."""
+    if (not layers or layers != sorted(set(layers)) or layers[0] < 0
+            or layers[-1] != config["depth"] - 1):
+        raise ValueError("Choose increasing zero-based layers including the original last layer")
+    remap = {index: i for i, index in enumerate(layers)}
+    bridge = [i for i, layer in enumerate(layers) if config["bridge_start"] <= layer < config["bridge_end"]]
+    if not bridge:
+        raise ValueError("The selection needs at least one bridge block")
+    slots = [(slot, remap[layer]) for slot, layer in enumerate(config["feature_layers"]) if layer in remap]
+    cfg = dict(config, depth=len(layers), bridge_start=bridge[0], bridge_end=bridge[-1] + 1,
+               feature_layers=[layer for _, layer in slots], feature_dim=config["feature_dim"] if slots else 0)
+    sample = dict(request, features=[request["features"][slot] for slot, _ in slots],
+                  features_valid=request.get("features_valid", []) if slots else [])
+    return cfg, sample
+
+
+def save_layers(model, request, directory, layers):
+    """Make an isolated test bundle. The production graph always runs all model layers."""
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+
+    cfg, sample = layer_fixture(read(model / "config.json"), read(request), layers)
+    directory.mkdir(parents=True, exist_ok=False)
+    remap = {index: i for i, index in enumerate(layers)}
+    weights = {}
+    with safe_open(model / "model.safetensors", framework="pt", device="cpu") as source:
+        for name in source.keys():
+            target = name
+            if name.startswith("blocks."):
+                _, index, parameter = name.split(".", 2)
+                if int(index) not in remap:
+                    continue
+                target = f"blocks.{remap[int(index)]}.{parameter}"
+            weights[target] = source.get_tensor(name)
+        save_file(weights, directory / "model.safetensors")
+    write(directory / "config.json", cfg)
+    write(directory / "sampling.json", read(model / "sampling.json"))
+    write(directory / "request.json", sample)
+    write(directory / "layers.json", layers)
+
+
 def fixture(config, steps=3, seed=42, empty_text=False):
     rng = np.random.default_rng(seed)
     normal = lambda shape: rng.standard_normal(shape, dtype=np.float32).tolist()
@@ -271,6 +313,11 @@ def main():
     gen = commands.add_parser("tiny")
     gen.add_argument("directory", type=Path)
     gen.add_argument("--official", type=Path, required=True)
+    layers = commands.add_parser("layers", help="Select original blocks for a bounded cache test")
+    layers.add_argument("model", type=Path)
+    layers.add_argument("request", type=Path)
+    layers.add_argument("directory", type=Path)
+    layers.add_argument("layers", type=int, nargs="+", help="Ascending block IDs ending with the final block")
     inp = commands.add_parser("input")
     inp.add_argument("config", type=Path)
     inp.add_argument("output", type=Path)
@@ -294,6 +341,8 @@ def main():
     args = parser.parse_args()
     if args.mode == "tiny":
         tiny(args.directory, args.official)
+    elif args.mode == "layers":
+        save_layers(args.model, args.request, args.directory, args.layers)
     elif args.mode == "input":
         write(args.output, fixture(read(args.config), args.steps, empty_text=args.empty_text))
     elif args.mode == "reference":

@@ -9,6 +9,7 @@ use rayon::prelude::*;
 use std::sync::Arc;
 
 const LINEAR_TILE: usize = 64;
+const CPU_TILE: usize = 256;
 
 pub(super) struct Execution<'a> {
     policy: ComputePolicy,
@@ -106,6 +107,20 @@ impl<'a> Execution<'a> {
         })
     }
 
+    #[cfg(feature = "vulkan")]
+    pub fn enable_sequential_online_sum(&mut self) -> Result<(), PredictError> {
+        if let Some(runtime) = &mut self.attention {
+            if let Err(e) = runtime.enable_sequential_online_sum() {
+                if self.policy == ComputePolicy::Vulkan {
+                    return Err(PredictError::Execution(e.to_string()));
+                }
+                log::info!("Motubrain attention on CPU: {e}");
+                self.attention = None;
+            }
+        }
+        Ok(())
+    }
+
     pub fn projections<'m, 'w>(
         &self,
         matrices: impl IntoIterator<Item = &'m Matrix<'w>>,
@@ -113,14 +128,18 @@ impl<'a> Execution<'a> {
     where
         'w: 'm,
     {
-        // Keep only the projections for this stage resident. The BF16 bundle
-        // by itself is 39 GB. A new runtime per block also bounds staging on
-        // shared-memory devices and ties the device cache to the mapped weights.
+        // Host orchestration is also used by the encoders and devices whose
+        // storage-buffer range cannot hold the transformer's activation arena.
+        // In this path a projection group owns its scratch and descriptors.
         let bindings = matrices.into_iter().map(Matrix::binding).collect();
-        let executor = LinearExecutor::new(self.policy, bindings, LINEAR_TILE, self.pool.clone())
-            .map_err(|e| format!("Motubrain projections: {e}"))?;
-        #[cfg(feature = "vulkan")]
-        let executor = executor.with_tiled_weight_only();
+        let rows = if self.policy == ComputePolicy::Cpu {
+            CPU_TILE
+        } else {
+            LINEAR_TILE
+        };
+        let executor = LinearExecutor::new(self.policy, bindings, rows, self.pool.clone())
+            .map_err(|e| format!("Motubrain projections: {e}"))?
+            .with_tiled_weight_only();
         Ok(Projections {
             executor,
             device_calls: 0,
@@ -234,9 +253,10 @@ impl<'m, 'w> Projections<'m, 'w> {
         if matches!(precision, Precision::Bf16) {
             self.executor.select_small_bf16_dot(output.len());
         }
+        let tile = self.executor.max_rows();
         for (input, output) in input
-            .chunks(LINEAR_TILE * width)
-            .zip(output.chunks_mut(LINEAR_TILE * columns))
+            .chunks(tile * width)
+            .zip(output.chunks_mut(tile * columns))
         {
             let backend = self
                 .executor

@@ -191,6 +191,13 @@ fn build_cos_sin_table_and_apply(
     rope_neox_apply_coefficients(x, head_dim, &cos_table, &sin_table);
 }
 
+/// The NEON rotation fuses the low component's product with the sum.
+/// Device recorders use the same order before rounding a rotated head.
+#[cfg(feature = "vulkan")]
+pub(crate) fn coefficients_use_fma() -> bool {
+    crate::ops::has_neon()
+}
+
 /// Apply an F32 cosine/sine table using the existing SIMD rotation kernels.
 pub(crate) fn rope_neox_apply_coefficients(
     x: &mut [f32],

@@ -92,6 +92,11 @@ impl Precision {
 }
 
 pub struct Engine {
+    // The arena may retain immutable weight descriptors between compatible
+    // requests. It is dropped before the backing model and never shared
+    // between models, even when they have identical tensor shapes.
+    #[cfg(feature = "vulkan")]
+    device: std::sync::Mutex<Option<dit::device::Workspace>>,
     config: Config,
     sampling: Sampling,
     precision: Precision,
@@ -157,6 +162,8 @@ impl Engine {
             .build()
             .map_err(|e| format!("Motubrain CPU attention pool: {e}"))?;
         Ok(Self {
+            #[cfg(feature = "vulkan")]
+            device: std::sync::Mutex::new(None),
             config,
             sampling,
             precision: if matches!(storage, Storage::Bf16) {
@@ -287,6 +294,72 @@ impl Engine {
                 .features
                 .first()
                 .map_or(0, |f| f.len() / cfg.feature_dim);
+        let dit = Dit::new(cfg, self.precision, &input);
+        let uniform = self.sampling.video_shift == 1.0 && self.sampling.action_shift == 1.0;
+        let vg = Grid::new(input.steps, self.sampling.video_shift, uniform);
+        let ag = Grid::new(input.steps, self.sampling.action_shift, uniform);
+        #[cfg(feature = "vulkan")]
+        if !crate::ops::scalar_mode() && policy != ComputePolicy::Cpu {
+            if let Some(context) = policy
+                .context()
+                .map_err(|e| PredictError::Execution(e.to_string()))?
+            {
+                let mut slot = self.device.lock().map_err(|_| {
+                    PredictError::Execution("Motubrain device workspace mutex poisoned".into())
+                })?;
+                if slot
+                    .as_ref()
+                    .is_some_and(|ws| !ws.matches(cfg, &input, text_rows))
+                {
+                    *slot = None;
+                }
+                if slot.is_none() {
+                    match dit::device::Workspace::new(
+                        context,
+                        &dit,
+                        self.weights.get(),
+                        &input,
+                        text_rows,
+                    ) {
+                        Ok(ws) => *slot = ws,
+                        Err(e)
+                            if policy == ComputePolicy::Auto
+                                || matches!(e, crate::vulkan::VulkanError::OutOfMemory) =>
+                        {
+                            log::info!("Motubrain using tiled executor: {e}");
+                        }
+                        Err(e) => {
+                            return Err(PredictError::Execution(format!(
+                                "Motubrain Vulkan graph: {e}"
+                            )))
+                        }
+                    }
+                }
+                if let Some(ws) = slot.as_mut() {
+                    let result = ws
+                        .sample(&dit, self.weights.get(), &self.pool, &input, [&vg, &ag])
+                        .map_err(|e| {
+                            PredictError::Execution(format!("Motubrain Vulkan graph: {e}"))
+                        });
+                    match result {
+                        Ok(prediction) => {
+                            let (linears, attention) = ws.counts();
+                            Self::trace_backend(policy, query_rows, linears, attention);
+                            return Ok(prediction);
+                        }
+                        Err(e) => {
+                            // A failed stage can have incomplete bindings and
+                            // partially written activations. Restart from noise.
+                            *slot = None;
+                            if policy == ComputePolicy::Vulkan {
+                                return Err(e);
+                            }
+                            log::info!("Motubrain retrying with tiled executor: {e}");
+                        }
+                    }
+                }
+            }
+        }
         let mut ex = Execution::new(
             policy,
             self.pool.clone(),
@@ -295,25 +368,55 @@ impl Engine {
             query_rows,
             key_rows,
         )?;
-        let dit = Dit::new(cfg, self.precision, &input);
-        let uniform = self.sampling.video_shift == 1.0 && self.sampling.action_shift == 1.0;
-        let vg = Grid::new(input.steps, self.sampling.video_shift, uniform);
-        let ag = Grid::new(input.steps, self.sampling.action_shift, uniform);
-        let mut video = input.video_noise.clone();
-        let mut action = input.action_noise.clone();
-        constrain(&input, cfg.video_dim, &mut video, &mut action);
+        #[cfg(feature = "vulkan")]
+        if matches!(self.precision, Precision::Bf16) && cfg.head_width() <= 128 {
+            ex.enable_sequential_online_sum()?;
+        }
+        let prediction = self.euler(&input, &vg, &ag, uniform, |step, video, action| {
+            dit.forward(
+                &mut ex,
+                self.weights.get(),
+                &input,
+                video,
+                action,
+                [vg.levels[step], ag.levels[step]],
+            )
+        })?;
+        Self::trace_backend(policy, query_rows, ex.device_linears, ex.device_attention);
+        Ok(prediction)
+    }
+
+    fn trace_backend(policy: ComputePolicy, query_rows: usize, linears: usize, attention: usize) {
+        policy.trace(
+            "motubrain2.sample",
+            if linears + attention != 0 {
+                UsedBackend::Vulkan
+            } else {
+                UsedBackend::Cpu
+            },
+            query_rows,
+        );
+        if std::env::var_os("RMI_COMPUTE_TRACE").is_some() {
+            eprintln!(
+                "motubrain2 device_linears={} device_attention={}",
+                linears, attention
+            );
+        }
+    }
+
+    fn euler(
+        &self,
+        input: &request::Input,
+        vg: &Grid,
+        ag: &Grid,
+        uniform: bool,
+        mut forward: impl FnMut(usize, &[f32], &[f32]) -> Result<[Vec<f32>; 2], String>,
+    ) -> Result<Prediction, PredictError> {
+        let cfg = &self.config;
+        let [mut video, mut action] = initial_state(input, cfg.video_dim);
         for step in 0..input.steps {
-            let [dv, da] = dit
-                .forward(
-                    &mut ex,
-                    self.weights.get(),
-                    &input,
-                    &video,
-                    &action,
-                    [vg.levels[step], ag.levels[step]],
-                )
-                .map_err(PredictError::Execution)?;
-            for (state, velocity, grid) in [(&mut video, dv, &vg), (&mut action, da, &ag)] {
+            let [dv, da] = forward(step, &video, &action).map_err(PredictError::Execution)?;
+            for (state, velocity, grid) in [(&mut video, dv, vg), (&mut action, da, ag)] {
                 if uniform {
                     for (cell, v) in state.iter_mut().zip(velocity) {
                         *cell -= v / input.steps as f32;
@@ -324,42 +427,43 @@ impl Engine {
                     }
                 }
             }
-            constrain(&input, cfg.video_dim, &mut video, &mut action);
-            if video.iter().chain(&action).any(|x| !x.is_finite()) {
-                return Err(PredictError::Execution(format!(
-                    "Motubrain returned non-finite values at step {}",
-                    step + 1
-                )));
-            }
-            trace("motubrain2.sample.video", None, cfg.video_dim, &video);
-            trace("motubrain2.sample.action", None, cfg.action_dim, &action);
+            constrain(input, cfg.video_dim, &mut video, &mut action);
+            check_state(cfg, step, &video, &action).map_err(PredictError::Execution)?;
         }
-        policy.trace(
-            "motubrain2.sample",
-            if ex.device_linears + ex.device_attention != 0 {
-                UsedBackend::Vulkan
-            } else {
-                UsedBackend::Cpu
-            },
-            query_rows,
-        );
-        if std::env::var_os("RMI_COMPUTE_TRACE").is_some() {
-            eprintln!(
-                "motubrain2 device_linears={} device_attention={}",
-                ex.device_linears, ex.device_attention
-            );
-        }
-        Ok(Prediction {
-            decoded: None,
-            video: video
-                .chunks_exact(cfg.video_dim)
-                .map(<[f32]>::to_vec)
-                .collect(),
-            action: action
-                .chunks_exact(cfg.action_dim)
-                .map(<[f32]>::to_vec)
-                .collect(),
-        })
+        Ok(prediction(cfg, &video, &action))
+    }
+}
+
+fn initial_state(input: &request::Input, video_dim: usize) -> [Vec<f32>; 2] {
+    let mut video = input.video_noise.clone();
+    let mut action = input.action_noise.clone();
+    constrain(input, video_dim, &mut video, &mut action);
+    [video, action]
+}
+
+fn check_state(cfg: &Config, step: usize, video: &[f32], action: &[f32]) -> Result<(), String> {
+    if video.iter().chain(action).any(|x| !x.is_finite()) {
+        return Err(format!(
+            "Motubrain returned non-finite values at step {}",
+            step + 1
+        ));
+    }
+    trace("motubrain2.sample.video", None, cfg.video_dim, video);
+    trace("motubrain2.sample.action", None, cfg.action_dim, action);
+    Ok(())
+}
+
+fn prediction(cfg: &Config, video: &[f32], action: &[f32]) -> Prediction {
+    Prediction {
+        decoded: None,
+        video: video
+            .chunks_exact(cfg.video_dim)
+            .map(<[f32]>::to_vec)
+            .collect(),
+        action: action
+            .chunks_exact(cfg.action_dim)
+            .map(<[f32]>::to_vec)
+            .collect(),
     }
 }
 
