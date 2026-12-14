@@ -1192,11 +1192,18 @@ mod prepared_rows_dequant_tests {
     /// What one `compute()` dispatch costs on this machine, and what grouping
     /// four projections into it buys, at three projection sizes.
     ///
-    /// TODO-052's argument is that a decode step is dispatch-bound: 785
-    /// dispatches per token, ~26 us of fixed cost each, against 12-98 us of
-    /// work per projection per worker. The fixed cost does not depend on the
-    /// shape, so whether grouping pays depends entirely on how big the
-    /// projections are -- this measures both ends.
+    /// TODO-052's argument was that a decode step is dispatch-bound: 785
+    /// dispatches per token against 12-98 us of work per projection per
+    /// worker. The fixed cost does not depend on the shape, so whether
+    /// grouping pays depends entirely on how big the projections are -- this
+    /// measures both ends.
+    ///
+    /// The fixed cost that argument rested on, ~26 us per dispatch, was
+    /// subtracted out of a measured total rather than measured: on
+    /// 2026-12-14 the same probe on an aarch64 GB10 host put an empty
+    /// dispatch at 0.82 us (8 threads), and the end-to-end Mellum decode at
+    /// 32.08 -> 30.82 ms/token with grouping -- 4.1%, not the 1.66x the
+    /// subtraction had predicted. See TODO-052.
     ///
     /// **The F32 half does not measure a dispatch.** `prepare_f32` selects
     /// the dequant branch of `PreparedRows::matmul_group`, and that branch
