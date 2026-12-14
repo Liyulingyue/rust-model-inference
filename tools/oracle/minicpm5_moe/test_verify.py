@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import struct
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -12,7 +13,7 @@ from tools.converter.minicpm5_moe.convert import probe
 from tools.oracle.minicpm5_moe.hf_reference import cpu_reference
 from tools.oracle.minicpm5_moe.benchmark import (
     check_prompt_lengths, check_reference_prefill, check_scheduler, delta, generation_request, graph_counters,
-    summary, weight_counters,
+    macos_usage_reader, request_usage, summary, weight_counters,
 )
 from tools.oracle.minicpm5_moe.verify import (
     LLAMA_COMMIT, OFFICIAL, check_reference_ties, compare_checkpoints, compare_experts, compare_native, compare_jev_groups,
@@ -158,6 +159,21 @@ class ProbeTests(unittest.TestCase):
 
 
 class BenchmarkTests(unittest.TestCase):
+    def test_server_page_ins_are_request_deltas_and_resident_size_is_a_snapshot(self):
+        before = dict(pageins=30, read_bytes=91000, resident=2048, footprint=3000)
+        after = dict(pageins=32, read_bytes=95096, resident=1024, footprint=2500)
+        self.assertEqual(request_usage(before, after), {
+            "pageins": 2, "read_bytes": 4096, "resident": 1024, "footprint": 2500,
+        })
+
+    @unittest.skipUnless(sys.platform == "darwin", "uses the macOS libproc interface")
+    def test_macos_process_usage_reader(self):
+        snapshot = macos_usage_reader(os.getpid())
+        result = request_usage(snapshot(), snapshot())
+        self.assertGreater(result["resident"], 0)
+        self.assertGreaterEqual(result["read_bytes"], 0)
+        self.assertGreaterEqual(result["pageins"], 0)
+
     def test_reference_requests_disable_thinking_and_prefix_reuse(self):
         opts = SimpleNamespace(prompt="hello", temperature=0, top_k=None, top_p=None, seed=None)
         payload = generation_request(opts, 4, reference=True)

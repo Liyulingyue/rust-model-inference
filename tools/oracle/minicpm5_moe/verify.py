@@ -420,7 +420,7 @@ def server(opts, directory, *, env=None, executable=None):
                     time.sleep(0.25)
             else:
                 raise RuntimeError(f"{command[0]} failed to start (exit={child.poll()}). See {prefix}.log")
-            yield base, time.monotonic() - start
+            yield base, time.monotonic() - start, child.pid
         finally:
             if child.poll() is None:
                 child.terminate()
@@ -574,7 +574,7 @@ def jev_cli(opts, directory):
 def run_http(opts, directory, jev):
     request = {**PROMPTS["chat"], "temperature": 0, "max_tokens": opts.steps, "seed": 42}
     endpoint = "/v1/chat/completions"
-    with server(opts, directory) as (base, startup_seconds):
+    with server(opts, directory) as (base, startup_seconds, _):
         start = time.monotonic()
         save(directory / "chat-http.request.json", request)
         with post(base, endpoint, request) as response:

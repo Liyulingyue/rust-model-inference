@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 from statistics import median
+import sys
 import time
 from types import SimpleNamespace
 
@@ -19,6 +20,38 @@ else:
 
 PROMPT = "Explain photosynthesis in one short paragraph."
 COUNTERS = ("submissions", "static_upload_bytes", "host_write_bytes", "host_read_bytes")
+
+
+def macos_usage_reader(pid):
+    """Read only the benchmark child. Match rusage_info_v2 in sys/resource.h."""
+    import ctypes as c
+
+    class Usage(c.Structure):
+        _fields_ = [("uuid", c.c_uint8 * 16)] + [(name, c.c_uint64) for name in (
+            "user_time", "system_time", "pkg_idle_wkups", "interrupt_wkups", "pageins",
+            "wired_size", "resident", "footprint", "proc_start", "proc_exit",
+            "child_user", "child_system", "child_idle", "child_interrupts", "child_pageins",
+            "child_elapsed", "read_bytes", "written_bytes",
+        )]
+
+    proc_pid_rusage = c.CDLL("/usr/lib/libproc.dylib", use_errno=True).proc_pid_rusage
+    proc_pid_rusage.argtypes = [c.c_int, c.c_int, c.POINTER(Usage)]
+    proc_pid_rusage.restype = c.c_int
+    rusage_info_v2 = 2
+
+    def snapshot():
+        u = Usage()
+        if proc_pid_rusage(pid, rusage_info_v2, c.byref(u)) != 0:
+            error = c.get_errno()
+            raise OSError(error, os.strerror(error))
+        return {name: getattr(u, name) for name in ("pageins", "read_bytes", "resident", "footprint")}
+
+    return snapshot
+
+
+def request_usage(before, after):
+    """I/O counters accumulate across requests. Sizes can shrink between calls."""
+    return {**after, **{k: after[k] - before[k] for k in ("pageins", "read_bytes")}}
 
 
 def graph_counters(log):
@@ -138,15 +171,19 @@ def measure(opts, mode):
     runtime = SimpleNamespace(bin_dir=opts.bin_dir, runtime_args=args)
     log = directory / "server.log"
     previous = {}
-    with server(runtime, directory, env=env, executable=opts.llama_server) as (base, startup):
+    with server(runtime, directory, env=env, executable=opts.llama_server) as (base, startup, pid):
+        snapshot = macos_usage_reader(pid) if opts.process_io else None
+
         def request(label, n):
             nonlocal previous
             payload = generation_request(opts, n, reference=reference)
             offset = log.stat().st_size
+            before = snapshot() if snapshot else None
             start = time.perf_counter()
             with post(base, "/v1/chat/completions", payload) as response:
                 data = json.load(response)
             elapsed = time.perf_counter() - start
+            after = snapshot() if snapshot else None
             save(directory / f"{label}.json", data)
             usage = data["usage"]
             if usage["completion_tokens"] != n:
@@ -155,6 +192,8 @@ def measure(opts, mode):
                 check_reference_prefill(data.get("timings", {}), usage["prompt_tokens"])
             result = {"seconds": elapsed, "prompt_tokens": usage["prompt_tokens"],
                       "completion_tokens": n, "text": data["choices"][0]["message"]["content"]}
+            if snapshot:
+                result["process_io"] = request_usage(before, after)
             if opts.trace:
                 with log.open("rb") as stream:
                     stream.seek(offset)
@@ -176,6 +215,12 @@ def measure(opts, mode):
         samples = [{"one": request(f"{i}-one", 1), "full": request(f"{i}-full", opts.tokens)}
                    for i in range(opts.repeat)]
     results = {"startup_seconds": startup, "cold": cold, "warmup": warmup, "samples": samples}
+    if opts.process_io:
+        results["task_usage_medians"] = {
+            phase: {key: median(pair[phase]["process_io"][key] for pair in samples)
+                    for key in cold["process_io"]}
+            for phase in ("one", "full")
+        }
     if mode in ("vulkan", "resident"):
         log_text = log.read_text(encoding="utf-8", errors="replace")
         check_scheduler(mode, log_text)
@@ -207,8 +252,12 @@ def main():
     parser.add_argument("--seed", type=int)
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--trace", action="store_true", help="Collect counters separately from timings")
+    parser.add_argument("--process-io", action="store_true",
+                        help="On macOS, measure server reads, page-ins and memory outside each timed call")
     parser.add_argument("--prompt", default=PROMPT)
     opts = parser.parse_args()
+    if opts.process_io and sys.platform != "darwin":
+        parser.error("--process-io requires macOS libproc")
     if min(opts.repeat, opts.batch, opts.context, opts.threads) < 1 or opts.tokens < 2:
         parser.error("positive parameters and at least two generated tokens required")
     if not math.isfinite(opts.temperature) or opts.temperature < 0:
