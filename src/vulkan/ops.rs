@@ -4459,6 +4459,12 @@ pub(crate) struct Qwen3Ops<'a> {
     weight_only_pipeline: usize,
     rms_norm_fast_pipeline: usize,
     q8_tiled: bool,
+    /// Which reduction order the F32 KV attention's value kernel uses.
+    ///
+    /// 0 is the compensated sum, 1 the CPU's sequential sum. The mode is a
+    /// model's declaration, like the numeric tier: it is decided when the
+    /// model is added and never re-evaluated at runtime.
+    f32_kv_value_reduction: u32,
     /// The numeric tier this arena's reduction kernels run in.
     ///
     /// Decided when the model was added and resolved against the device once,
@@ -4765,6 +4771,7 @@ impl<'a> Qwen3Ops<'a> {
             pipelines,
             weight_only_pipeline: WEIGHT_ONLY_MATMUL,
             rms_norm_fast_pipeline: RMS_NORM,
+            f32_kv_value_reduction: 0,
             q8_tiled: std::env::var("RUST_GPU_DP4A")
                 .map(|value| value != "0")
                 .unwrap_or(context.supports_integer_dot_product())
@@ -4783,6 +4790,17 @@ impl<'a> Qwen3Ops<'a> {
             .create_pipeline(self.context.pipeline_layout, shader)?;
         self.pipelines.push(pipeline);
         Ok(self.pipelines.len() - 1)
+    }
+
+    /// Ask the F32 KV attention's value kernel for the CPU's reduction
+    /// order.
+    ///
+    /// The compensated sum is more accurate than the CPU's sequential sum,
+    /// but "more accurate" is not the same as "the same number": the models
+    /// that compare against the CPU need the CPU's order, and the ones that
+    /// pinned the compensated sum keep it.
+    pub(crate) fn enable_f32_kv_cpu_value_reduction(&mut self) {
+        self.f32_kv_value_reduction = 1;
     }
 
     pub(crate) fn enable_compensated_rms_norm(&mut self) -> Result<(), VulkanError> {
@@ -7422,7 +7440,7 @@ impl<'a> Qwen3Ops<'a> {
             as_u32(base_position, "attention base position")?,
             as_u32(rows, "attention rows")?,
             u32::from(full_attention),
-            0,
+            self.f32_kv_value_reduction,
         ];
         let [x, y, z] = row_dispatch(output_count.div_ceil(64), rows, &self.context.limits)?;
         unsafe {
