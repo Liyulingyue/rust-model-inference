@@ -35,12 +35,12 @@ pub(crate) struct DenseShape {
     pub approximate_silu_multiline: bool,
     pub attention_mode: AttentionMode,
     pub compensated_rms_norm: bool,
-    /// Whether the F32 KV attention's value kernel sums in the CPU's order.
+    /// Whether the F32 KV attention sums in the CPU's order.
     ///
-    /// The compensated sum is the more accurate one, but the models that
+    /// The compensated sums are the more accurate ones, but the models that
     /// compare against the CPU need the CPU's order to agree with it bit
-    /// for bit. False keeps the compensated sum.
-    pub f32_kv_cpu_value_reduction: bool,
+    /// for bit. False keeps the compensated sums.
+    pub f32_kv_cpu_reductions: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -972,8 +972,8 @@ impl DenseVulkanSession {
         if config.compensated_rms_norm {
             ops.enable_compensated_rms_norm()?;
         }
-        if config.f32_kv_cpu_value_reduction {
-            ops.enable_f32_kv_cpu_value_reduction();
+        if config.f32_kv_cpu_reductions {
+            ops.enable_f32_kv_cpu_reductions();
         }
         let mut buffers = UploadedBuffers::new(context);
         let mut layers = Vec::with_capacity(config.n_layer);
@@ -1442,7 +1442,7 @@ fn weight_only_dense_batches_layer_submissions() {
         approximate_silu_multiline: true,
         attention_mode: super::ops::AttentionMode::PreparedF16,
         compensated_rms_norm: false,
-        f32_kv_cpu_value_reduction: false,
+        f32_kv_cpu_reductions: false,
     };
     let norm = [1.0; WIDTH];
     let values = [1.0_f32 / 64.0; WIDTH * WIDTH];

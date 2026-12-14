@@ -4465,6 +4465,10 @@ pub(crate) struct Qwen3Ops<'a> {
     /// model's declaration, like the numeric tier: it is decided when the
     /// model is added and never re-evaluated at runtime.
     f32_kv_value_reduction: u32,
+    /// Which reduction order the F32 KV attention's score kernel uses.
+    ///
+    /// 0 is the compensated sum, 8 the CPU's eight-lane AVX2 FMA tree.
+    f32_kv_score_reduction: u32,
     /// The numeric tier this arena's reduction kernels run in.
     ///
     /// Decided when the model was added and resolved against the device once,
@@ -4772,6 +4776,7 @@ impl<'a> Qwen3Ops<'a> {
             weight_only_pipeline: WEIGHT_ONLY_MATMUL,
             rms_norm_fast_pipeline: RMS_NORM,
             f32_kv_value_reduction: 0,
+            f32_kv_score_reduction: 0,
             q8_tiled: std::env::var("RUST_GPU_DP4A")
                 .map(|value| value != "0")
                 .unwrap_or(context.supports_integer_dot_product())
@@ -4792,15 +4797,26 @@ impl<'a> Qwen3Ops<'a> {
         Ok(self.pipelines.len() - 1)
     }
 
-    /// Ask the F32 KV attention's value kernel for the CPU's reduction
-    /// order.
+    /// Ask the F32 KV attention for the CPU's reduction orders.
     ///
-    /// The compensated sum is more accurate than the CPU's sequential sum,
-    /// but "more accurate" is not the same as "the same number": the models
-    /// that compare against the CPU need the CPU's order, and the ones that
-    /// pinned the compensated sum keep it.
-    pub(crate) fn enable_f32_kv_cpu_value_reduction(&mut self) {
-        self.f32_kv_value_reduction = 1;
+    /// The compensated sums are more accurate than the CPU's, but "more
+    /// accurate" is not the same as "the same number": the models that
+    /// compare against the CPU need the CPU's order, and the ones that
+    /// pinned the compensated sums keep them.
+    ///
+    /// The CPU's F32 dot is an eight-lane AVX2 FMA tree, so only an x86 host
+    /// with AVX2 and FMA has that tree to reproduce -- on aarch64 the CPU
+    /// reduces differently and the tree mode would not match.
+    pub(crate) fn enable_f32_kv_cpu_reductions(&mut self) {
+        if cfg!(target_arch = "x86_64") && crate::ops::has_avx2_fma() && !crate::ops::scalar_mode()
+        {
+            self.f32_kv_score_reduction = 8;
+        }
+        // The CPU's F32 value reduction is a plain sequential sum on every
+        // architecture; only the scalar mode sums in F64 instead.
+        if !crate::ops::scalar_mode() {
+            self.f32_kv_value_reduction = 1;
+        }
     }
 
     pub(crate) fn enable_compensated_rms_norm(&mut self) -> Result<(), VulkanError> {
@@ -6886,8 +6902,8 @@ impl<'a> Qwen3Ops<'a> {
             as_u32(rows, "attention rows")?,
             // 0 keeps the decoder's causal limit; the DiT path passes 1.
             0,
-            // The F32 kernel always uses the compensated single accumulator.
-            0,
+            // 0 is the compensated single accumulator, 8 the CPU's AVX2 tree.
+            self.f32_kv_score_reduction,
         ];
         let [x, y, z] = row_dispatch(score_count.div_ceil(64), rows, &self.context.limits)?;
         unsafe {
@@ -12697,17 +12713,45 @@ fn check_attention_scores_f32_match_the_cpu_reduction(
     context: &VulkanContext,
     report: &mut dyn std::io::Write,
 ) -> Result<(), String> {
-    // The model's own head width, and values that are not binary fractions:
-    // the reduction order has to matter for the probe to measure anything.
+    // Both reduction orders are checked: the compensated one (the models that
+    // pinned it) and the CPU's AVX2 tree (the Qwen3 F32 KV path).
+    for cpu_order in [false, true] {
+        let mut ops =
+            Qwen3Ops::new(context, score_probe_layout()?, 1).map_err(|error| error.to_string())?;
+        if cpu_order {
+            ops.enable_f32_kv_cpu_reductions();
+        }
+        check_attention_scores_f32_one_order(context, &mut ops, report, cpu_order)?;
+    }
+    Ok(())
+}
+
+/// The model's own head width, and values that are not binary fractions:
+/// the reduction order has to matter for the probe to measure anything.
+fn score_probe_layout() -> Result<ArenaLayout, String> {
     const HEAD_DIM: usize = 128;
-    let layout = ArenaLayout::build(HEAD_DIM, HEAD_DIM, 1, 1, HEAD_DIM, 1, 1, 1)
-        .map_err(|error| error.to_string())?;
-    let ops = Qwen3Ops::new(context, layout, 1).map_err(|error| error.to_string())?;
+    ArenaLayout::build(HEAD_DIM, HEAD_DIM, 1, 1, HEAD_DIM, 1, 1, 1)
+        .map_err(|error| error.to_string())
+}
+
+fn check_attention_scores_f32_one_order(
+    context: &VulkanContext,
+    ops: &mut Qwen3Ops<'_>,
+    report: &mut dyn std::io::Write,
+    cpu_order: bool,
+) -> Result<(), String> {
+    const HEAD_DIM: usize = 128;
+    let layout = score_probe_layout()?;
     let mut query = vec![0.0f32; HEAD_DIM];
     let mut key = vec![0.0f32; HEAD_DIM];
     for index in 0..HEAD_DIM {
+        // Cancellation on purpose: the products add up to nearly nothing, so
+        // the two reduction orders cannot both be right by luck.
         query[index] = ((index * 37 + 11) % 29) as f32 * 0.0174533 - 0.317;
         key[index] = ((index * 53 + 7) % 31) as f32 * 0.0316228 + 0.113;
+        if index % 2 == 0 {
+            key[index] = -key[index];
+        }
     }
     // Two entries that pull the other way, like the F16 probe's, so the sum
     // cannot pass by being all-positive.
@@ -12746,14 +12790,12 @@ fn check_attention_scores_f32_match_the_cpu_reduction(
         .map_err(|error| error.to_string())?[0];
     let scale = 1.0 / (HEAD_DIM as f32).sqrt();
     let expected = crate::ops::dot_f32(&query, &key, HEAD_DIM) * scale;
-    check_close_to(
-        report,
-        "attention_score_reduction_f32",
-        &[actual],
-        &[expected],
-        1e-5,
-        1e-4,
-    )
+    let name = if cpu_order {
+        "attention_score_reduction_f32_cpu_order"
+    } else {
+        "attention_score_reduction_f32"
+    };
+    check_close_to(report, name, &[actual], &[expected], 1e-5, 1e-4)
 }
 
 /// The F32 attention value reduction against the CPU's sequential F32 sum.
@@ -12771,7 +12813,27 @@ fn check_attention_values_f32_match_the_cpu(
     const HEAD_DIM: usize = 128;
     let layout = ArenaLayout::build(HEAD_DIM, HEAD_DIM, 1, 1, HEAD_DIM, 1, 1, SEQUENCE)
         .map_err(|error| error.to_string())?;
-    let ops = Qwen3Ops::new(context, layout, 1).map_err(|error| error.to_string())?;
+    // Both reduction orders are checked: the compensated one (the models that
+    // pinned it) and the CPU's (the Qwen3 F32 KV path).
+    for cpu_order in [false, true] {
+        let mut ops = Qwen3Ops::new(context, layout, 1).map_err(|error| error.to_string())?;
+        if cpu_order {
+            ops.enable_f32_kv_cpu_reductions();
+        }
+        check_attention_values_f32_one_order(context, &mut ops, &layout, report, cpu_order)?;
+    }
+    Ok(())
+}
+
+fn check_attention_values_f32_one_order(
+    context: &VulkanContext,
+    ops: &mut Qwen3Ops<'_>,
+    layout: &ArenaLayout,
+    report: &mut dyn std::io::Write,
+    cpu_order: bool,
+) -> Result<(), String> {
+    const SEQUENCE: usize = 128;
+    const HEAD_DIM: usize = 128;
     let mut scores = vec![0.0f32; SEQUENCE];
     let mut values = vec![0.0f32; SEQUENCE * HEAD_DIM];
     for index in 0..SEQUENCE {
@@ -12821,14 +12883,12 @@ fn check_attention_values_f32_match_the_cpu(
         }
         expected[dimension] = sum;
     }
-    check_close_to(
-        report,
-        "attention_value_reduction_f32",
-        &actual,
-        &expected,
-        1e-5,
-        1e-4,
-    )
+    let name = if cpu_order {
+        "attention_value_reduction_f32_cpu_order"
+    } else {
+        "attention_value_reduction_f32"
+    };
+    check_close_to(report, name, &actual, &expected, 1e-5, 1e-4)
 }
 
 /// The F32 softmax against the CPU's `softmax_inplace`.
