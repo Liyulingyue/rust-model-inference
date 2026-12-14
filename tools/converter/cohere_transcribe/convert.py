@@ -108,7 +108,6 @@ FILE_TYPES = {"f32": 0, "f16": 1, "bf16": 32, "q8_0": 7, "q4_0": 2, "q4_k": 14}
 QUANT_TYPES = {"q8_0": GGML_Q8_0, "q4_0": GGML_Q4_0, "q4_k": GGML_Q4K}
 
 SKIPPED = [re.compile(r"encoder\.layers\.\d+\.conv\.batch_norm\.num_batches_tracked")]
-UNIMPLEMENTED = [re.compile(r"aux_ctc\..*")]
 CHUNK_BYTES = 8 * 1024 * 1024
 
 
@@ -343,6 +342,7 @@ def tensor_payload(
     expected_shape: tuple[int, ...],
     *,
     outtype: str,
+    dims: tuple[int, ...] | None = None,
 ) -> tuple[int, tuple[int, ...], bytes]:
     info = source.header[key]
     require(info["dtype"] == "BF16", f"{key}: expected BF16 source, got {info['dtype']}")
@@ -350,17 +350,18 @@ def tensor_payload(
     tensor = source.get(key)
     raw = tensor.raw
     require(len(raw) == math.prod(expected_shape) * 2, f"{key}: truncated payload")
+    shape = gguf_dims(expected_shape) if dims is None else dims
     if outtype == "bf16":
-        return GGML_BF16, gguf_dims(expected_shape), raw
+        return GGML_BF16, shape, raw
     f32 = np.frombuffer(bf16_to_f32_bytes(raw), dtype="<f4")
     if outtype == "f32":
-        return GGML_F32, gguf_dims(expected_shape), f32.astype("<f4").tobytes()
+        return GGML_F32, shape, f32.astype("<f4").tobytes()
     require(outtype == "f16", f"{key}: unsupported matrix type {outtype}")
     require(
         np.isfinite(f32).all() and float(np.abs(f32).max(initial=0.0)) <= 65504.0,
         f"{key}: values do not fit F16",
     )
-    return GGML_F16, gguf_dims(expected_shape), f32.astype("<f2").tobytes()
+    return GGML_F16, shape, f32.astype("<f2").tobytes()
 
 
 def convert(model_dir: Path, output: Path, outtype: str) -> dict[str, tuple[int, tuple[int, ...], int]]:
@@ -433,10 +434,45 @@ def convert(model_dir: Path, output: Path, outtype: str) -> dict[str, tuple[int,
         f"{KP}.auto_language_token", "<|" + proc["prompt_slots"]["language"]["auto"] + "|>"
     )
     writer.add_meta(f"{KP}.prompt_template", proc["prompt_template"])
-    writer.add_meta(f"{KP}.timestamp_heads", "unimplemented")
+    writer.add_meta(f"{KP}.timestamp_heads", "word_ctc_boundary")
+    align_cfg = cfg["alignment_head_config"]
+    writer.add_meta(
+        f"{KP}.alignment.word_timestamp_layer", int(align_cfg["word_timestamp_layer"])
+    )
+    writer.add_meta(
+        f"{KP}.alignment.word_boundary_layer", int(align_cfg["word_boundary_layer"])
+    )
+    writer.add_meta(f"{KP}.alignment.vocab_size", int(align_cfg["vocab_size"]))
+    writer.add_meta(f"{KP}.alignment.hidden_size", int(align_cfg["hidden_size"]))
+    writer.add_meta(f"{KP}.alignment.kernel_size", int(align_cfg["kernel_size"]))
+    writer.add_meta(
+        f"{KP}.alignment.dilations", [int(value) for value in align_cfg["word_boundary_dilations"]]
+    )
+    alignment_bytes = (model_dir / "alignment_tokenizer" / "tokenizer.json").read_bytes()
+    alignment_json = json.loads(alignment_bytes)
+    alignment_vocab = alignment_json["model"]["vocab"]
+    require("▁" in alignment_vocab, "the alignment tokenizer has no word-start token")
+    blank_id = int(alignment_vocab["▁"])
+    require(
+        blank_id == int(align_cfg["vocab_size"]) - 1,
+        "the alignment tokenizer's blank is not the last class",
+    )
+    writer.add_meta(f"{KP}.alignment.blank_id", blank_id)
+    writer.add_meta(
+        f"{KP}.alignment.boundary_window_frames",
+        int(proc["word_boundary_window_frames"]),
+    )
+    writer.add_meta(
+        f"{KP}.alignment.boundary_penalty", float(proc["word_boundary_penalty"])
+    )
+    writer.add_meta(
+        f"{KP}.alignment.boundary_min_duration_frames",
+        int(proc["word_boundary_min_duration_frames"]),
+    )
 
     writer.add_meta("tokenizer.ggml.model", "huggingface")
     writer.add_meta("tokenizer.huggingface.json", tokenizer_bytes.decode("utf-8"))
+    writer.add_meta("tokenizer.huggingface.alignment_json", alignment_bytes.decode("utf-8"))
     writer.add_meta("tokenizer.ggml.bos_token_id", dec["bos_token_id"])
     writer.add_meta("tokenizer.ggml.eos_token_id", dec["eos_token_id"])
     writer.add_meta("tokenizer.ggml.padding_token_id", dec["pad_token_id"])
@@ -468,8 +504,17 @@ def convert(model_dir: Path, output: Path, outtype: str) -> dict[str, tuple[int,
             inventory[name] = (GGML_F32, dims, nbytes)
             counts["f32"] += 1
             return
-        require(len(shape) == 2, f"{key}: a projection must be 2-D, got {shape}")
-        dims = gguf_dims(shape)
+        if kind == "conv1x1":
+            # A 1x1 convolution kernel is a projection with a trailing axis
+            # of one; the GGUF keeps the two matrix dimensions.
+            require(
+                len(shape) == 3 and shape[2] == 1,
+                f"{key}: expected a 1x1 kernel, got {shape}",
+            )
+            dims = gguf_dims(shape[:2])
+        else:
+            require(len(shape) == 2, f"{key}: a projection must be 2-D, got {shape}")
+            dims = gguf_dims(shape)
         ggml_type = {
             "bf16": GGML_BF16,
             "f16": GGML_F16,
@@ -479,7 +524,7 @@ def convert(model_dir: Path, output: Path, outtype: str) -> dict[str, tuple[int,
 
         def chunks() -> Iterator[bytes]:
             actual_type, actual_dims, raw = tensor_payload(
-                source, key, shape, outtype=matrix_type
+                source, key, shape, outtype=matrix_type, dims=dims
             )
             require(actual_type == ggml_type, f"{key}: unexpected output type")
             require(actual_dims == dims, f"{key}: unexpected output dims")
@@ -583,16 +628,42 @@ def convert(model_dir: Path, output: Path, outtype: str) -> dict[str, tuple[int,
             add(f"{dst}.ffn_{projection}.weight", f"{src}.ffn.{projection}_proj.weight")
     add("dec.out_norm.weight", f"{dp}.final_norm.weight", "f32")
 
+    # The word timestamp (CTC) head and the word boundary head. The CTC head
+    # is a 1x1 convolution over the encoder's block 8 output, so its weight
+    # is a plain projection; the boundary head is a small dilated CNN over
+    # the spectrogram frames.
+    alignment_hidden = enc["hidden_size"]
+    alignment_width = 256
+    add("align.ts.head.weight", "aux_ctc.heads.8.net.1.weight", "conv1x1")
+    add("align.ts.head.bias", "aux_ctc.heads.8.net.1.bias", "f32")
+    add("align.bnd.proj.weight", "aux_ctc.boundary_head.enc_proj.weight")
+    add("align.bnd.proj.bias", "aux_ctc.boundary_head.enc_proj.bias", "f32")
+    add("align.bnd.sub", "aux_ctc.boundary_head.sub", "f32")
+    add("align.bnd.mel.weight", "aux_ctc.boundary_head.mel_proj.weight", "f32")
+    add("align.bnd.mel.bias", "aux_ctc.boundary_head.mel_proj.bias", "f32")
+    for block in range(4):
+        src = f"aux_ctc.boundary_head.blocks.{block}"
+        dst = f"align.bnd.blk.{block}"
+        add(f"{dst}.norm.weight", f"{src}.norm.weight", "f32")
+        add(f"{dst}.norm.bias", f"{src}.norm.bias", "f32")
+        add(f"{dst}.conv.weight", f"{src}.conv.weight", "f32")
+        add(f"{dst}.conv.bias", f"{src}.conv.bias", "f32")
+        add(f"{dst}.pw.weight", f"{src}.pw.weight", "f32")
+        add(f"{dst}.pw.bias", f"{src}.pw.bias", "f32")
+    add("align.bnd.out.weight", "aux_ctc.boundary_head.out.weight", "f32")
+    add("align.bnd.out.bias", "aux_ctc.boundary_head.out.bias", "f32")
+    require(alignment_hidden == enc["hidden_size"], "unexpected encoder width")
+    require(alignment_width == 256, "unexpected alignment head width")
+
     leftover = [
         name
         for name in header
-        if name not in used
-        and not any(pattern.fullmatch(name) for pattern in SKIPPED + UNIMPLEMENTED)
+        if name not in used and not any(pattern.fullmatch(name) for pattern in SKIPPED)
     ]
     require(not leftover, f"{len(leftover)} tensors were not converted: {leftover[:8]}")
     skipped = [name for name in header if name not in used]
     if skipped:
-        print(f"skipped {len(skipped)} training/timestamp tensors (timestamps are unimplemented)")
+        print(f"skipped {len(skipped)} training tensors (batch-norm counters)")
 
     partial.touch(exist_ok=False)
     try:
@@ -656,7 +727,14 @@ def verify(
         metadata.get(f"{KP}.source_sha256") == profile["source_sha256"],
         "wrong source SHA256",
     )
-    require(metadata.get(f"{KP}.timestamp_heads") == "unimplemented", "unexpected timestamp heads")
+    require(
+        metadata.get(f"{KP}.timestamp_heads") == "word_ctc_boundary",
+        "unexpected timestamp heads",
+    )
+    require(
+        "tokenizer.huggingface.alignment_json" in metadata,
+        "missing embedded alignment tokenizer",
+    )
     require("tokenizer.huggingface.json" in metadata, "missing embedded tokenizer")
     expected = expected_quantized_inventory(inventory, outtype)
     require(set(tensors) == set(expected), "GGUF tensor inventory differs from the contract")

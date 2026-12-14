@@ -1,5 +1,5 @@
 {
-  "status": "partial adaptation: the six GGUF tiers, the shared-projection device path and the 2.0-nano profile run; the word timestamps and three quantization tiers are still open",
+  "status": "partial adaptation: the six GGUF tiers, the shared-projection device path, the 2.0-nano profile and the word timestamps run; three quantization tiers are still open",
   "source_revision": "CohereLabs/cohere-transcribe-2.0 (ModelScope), model.safetensors SHA256 fa297096a0ca09110b7d21c89a8987ed5e8bfbd377809221dd45f0da11319e30; CohereLabs/cohere-transcribe-2.0-nano (ModelScope), model.safetensors SHA256 4b59b6cec716eb988ac7e2e519293d42c5ddd6c615f58914849508f6d2bedc14",
   "columns": [
     "capability",
@@ -146,11 +146,11 @@
       "cohere-transcribe GGUF",
       "cpu",
       "F32",
-      "not implemented (the aux_ctc heads are skipped by the converter; the GGUF records timestamp_heads=unimplemented)",
-      "not run",
-      "not run",
-      "not applicable",
-      "TODO-100"
+      "implemented (the CTC and word boundary heads are kept in the GGUF; the words are force-aligned on the CTC head's 80 ms frames and refined on the 10 ms spectrogram frames)",
+      "pass on this host (21 SRT entries for the fixed sample; every start and end equal to the released word times of both checkpoints, max difference 8.9e-13 ms)",
+      "pass on this host (response_format=verbose_json returns the same 21 words with their times)",
+      "the released tests/samples.json word times of both checkpoints, compared word by word",
+      "validation.md#the-word-timestamps"
     ]
   ]
 }

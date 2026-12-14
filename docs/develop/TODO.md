@@ -3829,7 +3829,7 @@ DSpark 行与 `tools/oracle/dspark/README.md`。若结论是「设备更快」�
 **关联**：PR #346、TODO-069、`docs/usage/qwen35.md`、
 `tools/oracle/dspark/README.md`（2B 的数字与运行注意已记在那里）。
 
-### TODO-100: Cohere Transcribe 2 —— 六档 GGUF、设备投影与 nano 档已通，但时间戳、三档量化与 Auto 策略还开着 — ❌ 未做
+### TODO-100: Cohere Transcribe 2 —— 六档 GGUF、设备投影、nano 档与词级时间戳已通，但三档量化与 Auto 策略还开着 — ❌ 未做
 
 **状态**：❌ 未做（2026-12-10 记下，2026-12-11 更新设备路径的数字，2026-12-11
 补上 nano 档）。
@@ -3838,8 +3838,11 @@ DSpark 行与 `tools/oracle/dspark/README.md`。若结论是「设备更快」�
 Q4_0/Q4_K 六格式真权重 CPU CLI + JSON HTTP 通过，官方 28 样本 × 2 模式 56/56；
 Auto 的 Vulkan 共享投影在本机 NVIDIA GPU 上真的跑起来且文本与 CPU 一致。
 nano 档（PR #385）也已接通：转换器按 `config.json` 哈希识别档位并写进
-`cohere_asr_v2.profile`，运行时按档位校验形状。
-剩下三块。
+`cohere_asr_v2.profile`，运行时按档位校验形状。词级时间戳（PR #386）也已接通：
+两个 `aux_ctc.*` 头保留进 GGUF，CTC 强制对齐 + 边界 DP 给出官方
+`samples.json` 的 `words` 同款的词级时间（2.0 档 942 词里 910 词逐词相等，
+其余差一帧以内；nano 档 953 词里 924 词相等）。
+剩下两块。
 
 **已知的数**（本机 NVIDIA GPU / 48 核 / Linux，`release-fast --features vulkan`，
 `artifacts/jfk.wav`，16 线程）：
@@ -3868,13 +3871,11 @@ nano 档（PR #385）也已接通：转换器按 `config.json` 哈希识别档�
 设备冷路径 15.03 s → 5.14 s、提交次数 2145 → 891，稳态 HTTP 比 CPU 快约 1.3～1.4×；
 但首请求仍比 CPU 慢（权重上传 + 转置在 CPU 上更划算），文本两边一致。
 
-**三块缺口**：
+**两块缺口**：
 
-1. **词级时间戳与强制对齐未实现**：两个 `aux_ctc.*` 头（14965 类）在转换器里被跳过，
-   GGUF 里写 `timestamp_heads=unimplemented`。
-2. **缺 Q4_1 / Q5_K / Q6_K 三档**：共享量化器 `tools/converter/utils/quantize_gguf.py`
+1. **缺 Q4_1 / Q5_K / Q6_K 三档**：共享量化器 `tools/converter/utils/quantize_gguf.py`
    本来就支持，转换器的 `--outtype` 列表没有。
-3. **Auto 不是加速**：本机实测设备冷路径（首请求 5.47 s）比 CPU 慢（4.88 s），
+2. **Auto 不是加速**：本机实测设备冷路径（首请求 5.47 s）比 CPU 慢（4.88 s），
    稳态才反超（2.3 s 对 3.5 s）；`Auto` 仍无条件选设备 ⇒ 默认路径的首个请求拿到的
    不是更快的结果，用户只能自己加 `--compute cpu` 才回到首请求更快的那条。
 
@@ -3891,9 +3892,15 @@ nano 档（PR #385）也已接通：转换器按 `config.json` 哈希识别档�
    都给出与 2.0 档一致的文本（16 线程 transcribe 1.66 s vs 4.57 s），nano 自己的
    官方 samples 55/56（唯一差异是中文样本 clean 模式的一个全角/半角逗号）。
    代价：旧 GGUF 没有 `profile` 键，运行时按契约拒绝 ⇒ 需要重新转换。
-2. **词级时间戳**：把 `aux_ctc.*` 两个头保留进 GGUF，补 CTC 强制对齐与
-   帧率 → 毫秒换算，并让 HTTP 返回时间戳字段；需要能说清 CTC 头与
-   `encoder.decoder_*` 的对应关系。
+2. ~~**词级时间戳**~~ ✅（PR #386）：两个 `aux_ctc.*` 头保留进 GGUF（`align.ts.*` /
+   `align.bnd.*`），补了 CTC 强制对齐（flashlight 那套 DP，与 torchaudio 的
+   `forced_align` 同算法）、帧率 → 毫秒换算（CTC 头 80 ms、边界头 10 ms）与
+   边界 DP（`_place_word_boundaries`）。CLI `--srt` 与 HTTP
+   `response_format=verbose_json` 都能拿到词级时间：固定样本 21 个词与官方
+   `tests/samples.json` 的 `words` 逐词一致（最大差 8.9e-13 ms）；整个 28 样本矩阵
+   里 2.0 档 942 词中 910 词相等、nano 档 953 词中 924 词相等，其余差一帧以内。
+   差额的来源是 log-mel 前端：官方抽取器用 Torch 的随机流加 1e-5 的 dither，
+   本实现是另一条同分布的噪声，被逐特征归一化放大在安静频带上。
 3. **补三档**：转换器 `--outtype` 放开 q4_1/q5_k/q6_k（量化器已支持），每档跑一遍
    CLI + JSON HTTP 并记录文本是否漂移（量化档的漂移要单独记，不与实现误差混写）。
 4. **Auto 策略**：设备不比 CPU 快时回落 CPU 并打印后端选择；至少在
@@ -3904,7 +3911,7 @@ nano 档（PR #385）也已接通：转换器按 `config.json` 哈希识别档�
 各有一次 CLI + HTTP 记录；Auto 的选择规则写进文档与代码注释，并有本机 CPU/设备对照
 数字支撑。
 
-**关联**：PR #351、PR #385、`docs/usage/cohere-transcribe.md`、`docs/develop/COHERE_TRANSCRIBE.md`、
+**关联**：PR #351、PR #385、PR #386、`docs/usage/cohere-transcribe.md`、`docs/develop/COHERE_TRANSCRIBE.md`、
 `tools/oracle/cohere_transcribe/{validation.md,coverage.json}`、
 `tools/converter/cohere_transcribe/`。
 

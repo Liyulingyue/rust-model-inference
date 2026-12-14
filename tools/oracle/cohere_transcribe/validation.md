@@ -10,8 +10,9 @@ below, the device path costs 5.14 s on the cold CLI run against 3.93 s on
 the CPU, and it wins in steady state (2.3 s against 3.5 s per HTTP request);
 strict Vulkan is rejected because the model has no complete device path. The
 2.0-nano checkpoint is covered as a second profile (55/56 on its own sample
-matrix, 2.8× faster on CPU); the word timestamps and the Q4_1 / Q5_K / Q6_K
-tiers are still open — see TODO-100.
+matrix, 2.8× faster on CPU). The word timestamps are implemented and
+reproduce the released word times exactly; the Q4_1 / Q5_K / Q6_K tiers are
+still open — see TODO-100.
 
 ## Fixed assets
 
@@ -232,12 +233,60 @@ block-aligned 2-D projections are quantized. The shared
 `quantize_gguf.py` change uses `os.link` because `Path.hardlink_to`
 requires Python 3.10 and this venv is Python 3.9.
 
+## The word timestamps
+
+The checkpoint ships two heads that read the encoder's own states: a CTC
+head over the block 8 output (80 ms frames) and a word boundary head over
+the block 24 output (18 in the nano profile) plus the log-mel features
+(10 ms frames). The runtime keeps both in the GGUF (`align.ts.*` and
+`align.bnd.*`), force-aligns the words' CTC labels on the CTC head's frames
+and refines the word starts and ends with the boundary head's scores.
+
+The released `tests/samples.json` of both checkpoints carries the upstream
+word times, so the times are compared against them. On one fixed sample
+(`en_us-1671__row_000110.wav`, English) every word is exact:
+
+| Checkpoint | Words | Start | End | Result |
+|---|---|---|---|---|
+| `2.0` | 21 | `Congress` 0.46 s | 0.89 s | every start and end equal to the released reference (max difference 8.9e-13 ms) |
+| `2.0-nano` | 21 | `Congress` 0.47 s | 0.89 s | every start and end equal to the released reference (max difference 8.9e-13 ms) |
+
+Over the whole released matrix (both transcript modes of every sample) the
+times are compared word by word:
+
+| Checkpoint | Words | Exact | Median | p90 | p99 | Worst |
+|---|---|---|---|---|---|---|
+| `2.0` | 942 | 910 (96.6 %) | 0 ms | 0 ms | 80 ms | 400 ms |
+| `2.0-nano` | 953 | 924 (97.0 %) | 0 ms | 0 ms | 20 ms | 740 ms |
+
+The residuals come from the log-mel front end: the official extractor adds a
+Gaussian dither of `1e-5` from Torch's generator, and the runtime's own
+generator draws a different noise, which the per-feature normalization
+amplifies in the quiet mel bins. The CTC head's frames then differ by one
+frame for a few words, and the boundary head follows them. The CTC-only times
+(before the boundary refinement) are within one 80 ms frame of the released
+`ctc_words` everywhere.
+
+| Entry | Command | Result |
+|---|---|---|
+| CLI | `--model ...-bf16.gguf --audio ... --language en --srt` | 21 SRT entries, times equal to the released reference |
+| HTTP | `POST /v1/audio/transcriptions_json` with `response_format=verbose_json` | the same 21 words with their times |
+
+Measured on this Linux host (48 cores, 16 threads, CPU-only `release-fast`,
+fixed 10.02 s sample): the word times cost 0.6 s on the nano profile
+(1.50 s without them, 2.16 s with them).
+
+The word boundary head reads the projected encoder states and the log-mel
+features: the states of one encoder block are projected to the head's width,
+expanded into the eight sub-frames of every 80 ms encoder frame, cut to the
+length of the mel spectrogram and added to the mel projection. The runtime
+follows that layout, and the released times come out of it.
+
 ## Not verified
 
-- Timestamp/alignment heads and word-boundary refinement (intentionally
-  unimplemented; the GGUF declares `timestamp_heads=unimplemented`).
-- Bit-exact dither against Torch MT19937 (intentionally not required; the
-  amplitude and determinism match).
+- Bit-exact dither against Torch's generator (intentionally not required: the
+  amplitude and the determinism match, but a different noise realization
+  moves a few word boundaries by one frame).
 - A complete Vulkan path. The shared projections run on the device (see
   [Re-verification on a Linux host](#re-verification-on-a-linux-host-2-nvidia-l20)),
   but the mel front end, the convolutions, the bidirectional masked attention

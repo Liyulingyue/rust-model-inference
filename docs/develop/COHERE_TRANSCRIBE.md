@@ -27,11 +27,27 @@ the shapes against that profile instead of against a hard-coded release.
   `<|verbatim|>` or `<|clean|>`, `<|language|>` or `<|unklang|>`.
   The released IDs are `[13764, 7, 4, 5, 221/222, language]`.
 
-The converter skips `aux_ctc.*` (14965-class timestamp vocabulary and word
-boundary head) and the batch-norm counters. The runtime rejects a GGUF that
-does not declare `cohere_asr_v2.timestamp_heads = "unimplemented"`, so a
-checkpoint with a different timestamp layout cannot be mistaken for this
-transcription path.
+The converter keeps `aux_ctc.*`: the word timestamp head (a 14965-class CTC
+head over the encoder's block 8) and the word boundary head (a dilated CNN
+over the block 24 states and the log-mel features). The runtime rejects a
+GGUF that does not declare `cohere_asr_v2.timestamp_heads =
+"word_ctc_boundary"`, so a checkpoint with a different timestamp layout
+cannot be mistaken for this transcription path.
+
+The word times follow the upstream processor: the transcript is split at the
+word-start marker, every word is encoded with the alignment tokenizer's
+vocabulary (the second BPE, embedded as `tokenizer.huggingface.alignment_json`),
+the labels are force-aligned on the CTC head's 80 ms frames, and the word
+boundary head places the word starts and ends on the 10 ms spectrogram
+frames. Chinese and Japanese are timed token by token, like the upstream:
+every token of the transcript becomes a word, and the tokens the tokenizer
+cannot encode (punctuation, the bytes of a character outside the basic
+plane) carry no label and stay untimed.
+
+The boundary head reads the projected encoder states and the log-mel
+features: the states of one encoder block are projected to the head's width,
+expanded into the eight sub-frames of every 80 ms encoder frame, cut to the
+length of the mel spectrogram and added to the mel projection.
 
 ## Runtime layout
 
@@ -96,11 +112,14 @@ released transcripts must be compared with dither enabled.
 
 ## Limits
 
-- Timestamp/alignment heads and word-boundary refinement are not
-  implemented. The route returns `{"text": ...}` only.
-- CLI timestamp/output, VAD/chunk, KV-cache and sampling flags are
-  rejected; only `--language`, `--transcript-mode`, `--max-tokens`,
-  `--threads` and `--compute` are meaningful.
+- The word times are the upstream's own, but the log-mel front end is not
+  bit-aligned: over the released 28-sample matrix of the `2.0` checkpoint,
+  910 of 942 words are equal to the released reference and the rest differ
+  by one 80 ms CTC frame or less (the worst is 400 ms, on the word whose CTC
+  frame shifted); the nano profile is at 924 of 953 words.
+- CLI output, VAD/chunk, KV-cache and sampling flags are rejected; only
+  `--language`, `--transcript-mode`, `--max-tokens`, `--threads`, `--compute`
+  and `--srt` are meaningful.
 - Dither is deterministic but uses a different Gaussian stream from Torch;
   it is a lossy preprocessing step and is not bit-aligned.
 - The HTTP route is non-streaming. JEV, chat and text generation are not
