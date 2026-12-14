@@ -21,6 +21,12 @@ pub(super) struct Session<'m> {
     position: usize,
 }
 
+pub(super) enum Prediction {
+    Logits(Vec<f32>),
+    #[cfg(feature = "vulkan")]
+    Token(u32),
+}
+
 enum SessionBackend<'m> {
     Host(Box<HostSession<'m>>),
     #[cfg(feature = "vulkan")]
@@ -96,6 +102,30 @@ impl Scratch {
     }
 }
 
+#[cfg(feature = "vulkan")]
+fn use_device_graph(policy: ComputePolicy, setting: Option<&str>) -> bool {
+    match policy {
+        ComputePolicy::Cpu => false,
+        ComputePolicy::Auto => setting == Some("1"),
+        ComputePolicy::Vulkan => setting.is_none_or(|value| value == "1"),
+    }
+}
+
+#[cfg(feature = "vulkan")]
+#[test]
+fn minicpm5_device_graph_default_and_overrides() {
+    use ComputePolicy::*;
+    for (policy, default, off, on) in [
+        (Cpu, false, false, false),
+        (Auto, false, false, true),
+        (Vulkan, true, false, true),
+    ] {
+        assert_eq!(use_device_graph(policy, None), default);
+        assert_eq!(use_device_graph(policy, Some("0")), off);
+        assert_eq!(use_device_graph(policy, Some("1")), on);
+    }
+}
+
 impl<'m> Session<'m> {
     pub(super) fn check_vulkan(model: &Model, pool: Arc<ComputePool>) -> Result<(), String> {
         trunk_linear(&model.weights, pool, ComputePolicy::Vulkan, 1).map(|_| ())
@@ -110,10 +140,11 @@ impl<'m> Session<'m> {
         batch: usize,
     ) -> Result<Self, String> {
         #[cfg(feature = "vulkan")]
-        let device = if policy != ComputePolicy::Cpu
-            && !crate::ops::scalar_mode()
-            && std::env::var("RMI_MINICPM5_DEVICE_GRAPH").as_deref() == Ok("1")
-        {
+        let device = if !crate::ops::scalar_mode()
+            && use_device_graph(
+                policy,
+                std::env::var("RMI_MINICPM5_DEVICE_GRAPH").ok().as_deref(),
+            ) {
             policy.context().map_err(|e| e.to_string())?
         } else {
             None
@@ -170,13 +201,24 @@ impl<'m> Session<'m> {
                         position: 0,
                     })
                 }
-                Err(error) if policy == ComputePolicy::Auto => {
+                // Keep the existing host scheduler available for shapes
+                // that cannot fit the resident graph. A forced graph and
+                // execution errors never silently switch paths in Vulkan.
+                Err(error)
+                    if policy == ComputePolicy::Auto
+                        || (matches!(error, crate::vulkan::VulkanError::UnsupportedShape(_))
+                            && std::env::var_os("RMI_MINICPM5_DEVICE_GRAPH").is_none()) =>
+                {
                     eprintln!(
                         "MiniCPM5 resident Vulkan unavailable ({error}). Using host scheduler."
                     );
                 }
                 Err(error) => return Err(error.to_string()),
             }
+        }
+        #[cfg(feature = "vulkan")]
+        if policy == ComputePolicy::Vulkan {
+            eprintln!("compute requested=Vulkan backend=partial arch=minicpm5_moe graph=host");
         }
         let mut linear = trunk_linear(&model.weights, pool.clone(), policy, batch)?;
         let mut prepared = PreparedRows::new(batch, cfg.hidden.max(cfg.expert_width));
@@ -225,10 +267,31 @@ impl<'m> Session<'m> {
     }
 
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>, String> {
+        match self.predict(
+            tokens,
+            #[cfg(feature = "vulkan")]
+            None,
+        )? {
+            Prediction::Logits(logits) => Ok(logits),
+            #[cfg(feature = "vulkan")]
+            Prediction::Token(_) => Err("MiniCPM5 logits request returned a sampled token".into()),
+        }
+    }
+
+    pub(super) fn predict(
+        &mut self,
+        tokens: &[u32],
+        #[cfg(feature = "vulkan")] sample: Option<crate::vulkan::ops::DeviceSampling>,
+    ) -> Result<Prediction, String> {
         let mut logits = None;
         for chunk in prefill_chunks(tokens.len(), self.batch) {
             let last = chunk.end == tokens.len();
-            logits = self.forward_chunk(&tokens[chunk], last)?;
+            logits = self.forward_chunk(
+                &tokens[chunk],
+                last,
+                #[cfg(feature = "vulkan")]
+                sample.filter(|_| last),
+            )?;
         }
         logits.ok_or_else(|| "MiniCPM5 requires at least one input token".into())
     }
@@ -237,7 +300,8 @@ impl<'m> Session<'m> {
         &mut self,
         tokens: &[u32],
         project_logits: bool,
-    ) -> Result<Option<Vec<f32>>, String> {
+        #[cfg(feature = "vulkan")] sample: Option<crate::vulkan::ops::DeviceSampling>,
+    ) -> Result<Option<Prediction>, String> {
         let base = self.position;
         let rows = tokens.len();
         if rows == 0 || rows > self.batch || rows > self.capacity - base {
@@ -250,12 +314,12 @@ impl<'m> Session<'m> {
             return Err("MiniCPM5 prompt contains an invalid token ID".into());
         }
         let logits = match &mut self.backend {
-            SessionBackend::Host(host) => {
-                host.forward_chunk(self.model, tokens, base, self.capacity, project_logits)?
-            }
+            SessionBackend::Host(host) => host
+                .forward_chunk(self.model, tokens, base, self.capacity, project_logits)?
+                .map(Prediction::Logits),
             #[cfg(feature = "vulkan")]
             SessionBackend::Device(device) => {
-                match device.forward(self.model, tokens, base, project_logits) {
+                match device.forward(self.model, tokens, base, project_logits, sample) {
                     Ok(logits) => logits,
                     Err(error) => {
                         eprintln!("MiniCPM5 resident Vulkan failed at token {base} with {rows} rows ({error})");
@@ -268,7 +332,7 @@ impl<'m> Session<'m> {
             #[cfg(feature = "vulkan")]
             SessionBackend::Failed => return Err("MiniCPM5 Vulkan session failed".into()),
         };
-        if let Some(logits) = &logits {
+        if let Some(Prediction::Logits(logits)) = &logits {
             trace(
                 "minicpm5_moe.logits",
                 None,

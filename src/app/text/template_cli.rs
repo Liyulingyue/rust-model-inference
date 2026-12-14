@@ -54,7 +54,8 @@ pub fn validate_template_text_options(arch: &str, options: &CliOptions) -> Resul
                     | "--no-thinking"
                     | "--bench"
                     | "--profile"
-            )
+            ) || (arch == crate::models::minicpm5_moe::ARCH
+                && matches!(flag.as_str(), "--top-k" | "--top-p"))
         };
         if !common && !for_mode {
             let mode = if options.serve {
@@ -83,6 +84,9 @@ pub fn validate_template_text_options(arch: &str, options: &CliOptions) -> Resul
         .is_some_and(|temp| !temp.is_finite() || temp < 0.0)
     {
         return Err("--temperature must be finite and nonnegative".into());
+    }
+    if options.top_p.is_some_and(|p| !(p > 0.0 && p <= 1.0)) {
+        return Err("--top-p must be finite and in (0, 1]".into());
     }
     if !options.effective_repetition_penalty().is_finite() {
         return Err("--repetition-penalty must be finite".into());
@@ -210,6 +214,10 @@ pub fn run_template_text_cli(
     let (max_tokens, temperature) = resolve_cli_generation_options(options);
     let mut request = GenerationRequest::new(tokens, max_tokens);
     request.sampling.temperature = temperature;
+    if arch == crate::models::minicpm5_moe::ARCH {
+        request.sampling.top_k = options.top_k.unwrap_or(0);
+        request.sampling.top_p = options.top_p.map(f64::from);
+    }
     request.sampling.repetition_penalty = options.effective_repetition_penalty();
     request.sampling.seed = options
         .seed
@@ -232,6 +240,34 @@ pub fn run_template_text_cli(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn minicpm5_ranked_sampling_is_only_for_generation() {
+        for (args, ok) in [
+            (
+                &["--prompt", "A", "--top-k", "25", "--top-p", "0.94"][..],
+                true,
+            ),
+            (&["--prompt", "A", "--top-k", "0"][..], true),
+            (&["--prompt", "A", "--top-p", "NaN"][..], false),
+            (&["--prompt", "A", "--top-p", "0"][..], false),
+            (&["--jev", "--top-k", "32"][..], false),
+            (&["--serve", "--top-k", "32"][..], false),
+        ] {
+            let argv = ["rmi", "--model", "model.gguf"]
+                .into_iter()
+                .chain(args.iter().copied())
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            let options = crate::app::parse_cli_options(&argv).unwrap();
+            assert_eq!(
+                validate_template_text_options(crate::models::minicpm5_moe::ARCH, &options).is_ok(),
+                ok,
+                "{args:?}"
+            );
+            assert!(validate_template_text_options("other", &options).is_err());
+        }
+    }
 
     #[test]
     fn minicpm5_text_cli_rejects_unhandled_options() {

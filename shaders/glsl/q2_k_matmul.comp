@@ -14,7 +14,7 @@ float f16_decode(uint bits) { uint sign = (bits >> 15u) & 1u; int exponent = int
 uint weight_word(uint slot, uint index) { return slot == 0u ? w0.data[index] : (slot == 1u ? w1.data[index] : w2.data[index]); }
 uint wbyte(uint slot, uint abs_byte) { return (weight_word(slot, abs_byte >> 2u) >> ((abs_byte & 3u) * 8u)) & 0xffu; }
 uint wshort(uint slot, uint abs_byte) { return wbyte(slot, abs_byte) | (wbyte(slot, abs_byte + 1u) << 8u); }
-int q8(uint index) { uint value = (arena.data[pc.q8_word + (gl_WorkGroupID.z / pc.group_count) * pc.q8_stride + (index >> 2u)] >> ((index & 3u) * 8u)) & 0xffu; return value >= 128u ? int(value) - 256 : int(value); }
+int q8(uint index) { uint value = (arena.data[pc.q8_word + routed_activation_row() * pc.q8_stride + (index >> 2u)] >> ((index & 3u) * 8u)) & 0xffu; return value >= 128u ? int(value) - 256 : int(value); }
 
 // Q2_K block layout (84 bytes): scales+mins [0..16] (low nibble = sub-block
 // scale, high nibble = sub-block min), qs [16..80], d (f16) at 80, dmin (f16)
@@ -35,7 +35,7 @@ int q8(uint index) { uint value = (arena.data[pc.q8_word + (gl_WorkGroupID.z / p
 shared int input_q8[256];
 
 void main() {
-    uint token_row = gl_WorkGroupID.z / pc.group_count; uint slot = gl_WorkGroupID.z % pc.group_count;
+    uint token_row = routed_activation_row(); uint slot = gl_WorkGroupID.z % pc.group_count;
     uint row = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * 64u + gl_LocalInvocationID.x;
     uint rows = slot == 0u ? pc.rows0 : (slot == 1u ? pc.rows1 : pc.rows2);
     uint weight_row = routed_weight_row(row, rows, token_row);
@@ -112,5 +112,5 @@ void main() {
     if (!valid_row) return;
     uint output_word = slot == 0u ? pc.output0_word : (slot == 1u ? pc.output1_word : pc.output2_word);
     uint out_stride = slot == 0u ? pc.output0_stride : (slot == 1u ? pc.output1_stride : pc.output2_stride);
-    arena.data[output_word + token_row * out_stride + row] = floatBitsToUint(total);
+    arena.data[output_word + routed_output_offset(rows, out_stride) + row] = floatBitsToUint(total);
 }

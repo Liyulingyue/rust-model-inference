@@ -15,7 +15,7 @@ uint weight_word(uint slot, uint index) { return slot == 0u ? w0.data[index] : (
 uint wbyte(uint slot, uint abs_byte) { return (weight_word(slot, abs_byte >> 2u) >> ((abs_byte & 3u) * 8u)) & 0xffu; }
 uint wshort(uint slot, uint abs_byte) { return wbyte(slot, abs_byte) | (wbyte(slot, abs_byte + 1u) << 8u); }
 uint wword4(uint slot, uint abs_byte) { return wbyte(slot, abs_byte) | (wbyte(slot, abs_byte + 1u) << 8u) | (wbyte(slot, abs_byte + 2u) << 16u) | (wbyte(slot, abs_byte + 3u) << 24u); }
-int q8(uint index) { uint value = (arena.data[pc.q8_word + (gl_WorkGroupID.z / pc.group_count) * pc.q8_stride + (index >> 2u)] >> ((index & 3u) * 8u)) & 0xffu; return value >= 128u ? int(value) - 256 : int(value); }
+int q8(uint index) { uint value = (arena.data[pc.q8_word + routed_activation_row() * pc.q8_stride + (index >> 2u)] >> ((index & 3u) * 8u)) & 0xffu; return value >= 128u ? int(value) - 256 : int(value); }
 int i8v(uint b) { return b >= 128u ? int(b) - 256 : int(b); }
 
 shared int input_q8[256];
@@ -27,7 +27,7 @@ const uint KSIGNS_WORDS[32] = uint[32](0x03828100u, 0x87060584u, 0x8b0a0988u, 0x
 uint ksigns(uint index) { uint w = KSIGNS_WORDS[index >> 2u]; return (w >> ((index & 3u) * 8u)) & 0xffu; }
 
 void main() {
-    uint token_row = gl_WorkGroupID.z / pc.group_count; uint slot = gl_WorkGroupID.z % pc.group_count;
+    uint token_row = routed_activation_row(); uint slot = gl_WorkGroupID.z % pc.group_count;
     uint row = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * 64u + gl_LocalInvocationID.x;
     uint rows = slot == 0u ? pc.rows0 : (slot == 1u ? pc.rows1 : pc.rows2);
     uint weight_row = routed_weight_row(row, rows, token_row);
@@ -75,5 +75,5 @@ void main() {
     if (!valid_row) return;
     uint output_word = slot == 0u ? pc.output0_word : (slot == 1u ? pc.output1_word : pc.output2_word);
     uint out_stride = slot == 0u ? pc.output0_stride : (slot == 1u ? pc.output1_stride : pc.output2_stride);
-    arena.data[output_word + token_row * out_stride + row] = floatBitsToUint(0.125f * (((acc_lane[4] + acc_lane[0]) + (acc_lane[6] + acc_lane[2])) + ((acc_lane[5] + acc_lane[1]) + (acc_lane[7] + acc_lane[3]))));
+    arena.data[output_word + routed_output_offset(rows, out_stride) + row] = floatBitsToUint(0.125f * (((acc_lane[4] + acc_lane[0]) + (acc_lane[6] + acc_lane[2])) + ((acc_lane[5] + acc_lane[1]) + (acc_lane[7] + acc_lane[3]))));
 }

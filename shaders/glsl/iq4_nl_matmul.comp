@@ -42,13 +42,13 @@ uint weight_byte(uint slot, uint index) {
 }
 
 int q8(uint index) {
-    uint value = (arena.data[pc.q8_word + (gl_WorkGroupID.z / pc.group_count) * pc.q8_stride + (index >> 2u)]
+    uint value = (arena.data[pc.q8_word + routed_activation_row() * pc.q8_stride + (index >> 2u)]
         >> ((index & 3u) * 8u)) & 0xffu;
     return value >= 128u ? int(value) - 256 : int(value);
 }
 
 void main() {
-    uint token_row = gl_WorkGroupID.z / pc.group_count;
+    uint token_row = routed_activation_row();
     uint slot = gl_WorkGroupID.z % pc.group_count;
     uint row = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * 64u
         + gl_LocalInvocationID.x;
@@ -80,5 +80,5 @@ void main() {
     uint output_word = slot == 0u ? pc.output0_word : (slot == 1u ? pc.output1_word : pc.output2_word);
     uint output_stride = slot == 0u ? pc.output0_stride
         : (slot == 1u ? pc.output1_stride : pc.output2_stride);
-    arena.data[output_word + token_row * output_stride + row] = floatBitsToUint(sum);
+    arena.data[output_word + routed_output_offset(rows, output_stride) + row] = floatBitsToUint(sum);
 }

@@ -1,0 +1,115 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+#include "exp_ggml.glsl"
+#include "f32_dot.glsl"
+
+// One workgroup per query head. When the whole causal span fits in
+// shared memory, normalize scores before accumulating values. Each lane
+// computes up to four independent dot products and four output channels.
+layout(local_size_x = 32) in;
+layout(std430, binding = 0) buffer Arena { uint data[]; } arena;
+layout(push_constant) uniform PC {
+    uint q_word; uint new_k_word; uint new_v_word; uint out_word;
+    uint k_word; uint v_word; uint position; uint slots;
+    uint rows; uint heads; uint kv_heads; uint dim;
+    uint window; uint packed; float scale; uint append;
+    uint gate_word;
+} pc;
+
+shared float query[128];
+shared float scores[128];
+shared float groups[32];
+shared float peak;
+shared float inverse_sum;
+
+float key_dot(uint base) {
+    if (pc.packed != 0u) {
+        precise vec4 acc = vec4(0.0);
+        for (uint i = 0u; i < 128u; i += 4u) {
+            uint word = pc.k_word + (base + i) / 2u;
+            vec4 key = vec4(unpackHalf2x16(arena.data[word]), unpackHalf2x16(arena.data[word + 1u]));
+            acc = fma(vec4(query[i], query[i + 1u], query[i + 2u], query[i + 3u]), key, acc);
+        }
+        precise float result = (acc.x + acc.y) + (acc.z + acc.w);
+        return result;
+    }
+    precise float acc[16];
+    for (uint j = 0u; j < 16u; ++j) acc[j] = 0.0;
+    for (uint i = 0u; i < 128u; i += 16u) {
+        for (uint j = 0u; j < 16u; ++j) {
+            float key = uintBitsToFloat(arena.data[pc.k_word + base + i + j]);
+            acc[j] = fma(query[i + j], key, acc[j]);
+        }
+    }
+    return reduce_f32_dot(acc, 16u);
+}
+
+float cached_value(uint index) {
+    if (pc.packed == 0u) return uintBitsToFloat(arena.data[pc.v_word + index]);
+    return unpackHalf2x16(arena.data[pc.v_word + index / 2u])[index % 2u];
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    if (row >= pc.rows) return;
+    uint head = gl_WorkGroupID.z;
+    uint kv_head = head / (pc.heads / pc.kv_heads);
+    uint q_offset = (row * pc.heads + head) * 128u;
+    for (uint d = lane; d < 128u; d += 32u)
+        query[d] = uintBitsToFloat(arena.data[pc.q_word + q_offset + d]);
+    barrier();
+
+    uint end = pc.position + row + 1u;
+    uint n = min(pc.window, end);
+    uint start = end - n;
+    for (uint t = lane; t < n; t += 32u) {
+        uint base = (((start + t) % pc.slots) * pc.kv_heads + kv_head) * 128u;
+        scores[t] = key_dot(base) * pc.scale;
+    }
+    barrier();
+    if (lane == 0u) {
+        float maximum = scores[0];
+        for (uint i = 1u; i < n; ++i) maximum = max(maximum, scores[i]);
+        peak = maximum;
+    }
+    barrier();
+    if (lane * 4u < n) {
+        float x[4], e[4];
+        for (uint j = 0u; j < 4u; ++j) {
+            uint i = lane * 4u + j;
+            x[j] = i < n ? scores[i] - peak : -1.0 / 0.0;
+        }
+        exp_ggml4(x, e);
+        for (uint j = 0u; j < 4u; ++j) {
+            uint i = lane * 4u + j;
+            if (i >= n) e[j] = 0.0;
+            scores[i] = e[j];
+        }
+        precise float sum = (e[0] + e[1]) + (e[2] + e[3]);
+        groups[lane] = sum;
+    }
+    barrier();
+    if (lane == 0u) {
+        vec2 sum = vec2(0.0);
+        for (uint i = 0u; i * 4u < n; ++i) sum = add_f32_wide(sum, groups[i]);
+        inverse_sum = divide_finite_normal(1.0, sum.x + sum.y);
+    }
+    barrier();
+    for (uint i = lane; i < n; i += 32u) scores[i] *= inverse_sum;
+    barrier();
+
+    precise vec4 acc = vec4(0.0);
+    for (uint i = 0u; i < n; ++i) {
+        uint base = (((start + i) % pc.slots) * pc.kv_heads + kv_head) * 128u;
+        for (uint j = 0u; j < 4u; ++j)
+            acc[j] = fma(scores[i], cached_value(base + j * 32u + lane), acc[j]);
+    }
+    for (uint j = 0u; j < 4u; ++j) {
+        uint offset = q_offset + j * 32u + lane;
+        float gate = uintBitsToFloat(arena.data[pc.gate_word + offset]);
+        float sigmoid = 1.0 / (1.0 + exp(-gate));
+        arena.data[pc.out_word + offset] = floatBitsToUint(acc[j] * sigmoid);
+    }
+}

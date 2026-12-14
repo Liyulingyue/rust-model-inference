@@ -3,50 +3,76 @@
 use super::{
     config::Config,
     expert::{self, ExpertLayerBindings, GateUp},
+    session::Prediction,
     weights::{Ffn, Mlp, Model},
 };
 use crate::compute::{ComputePolicy, UsedBackend};
 use crate::core::scratchpad::KvFormat;
 use crate::ops::kernel::Weight;
 use crate::vulkan::dense::UploadedBuffers;
+use crate::vulkan::file_weights::{FileWeights, WeightRange};
 use crate::vulkan::ops::{
-    f32_region, fill_rope_neox, region, ArenaRegion, CachedAttentionRegions, CachedAttentionShape,
-    GpuMatmulSpec, OperatorBindings, Qwen3Ops, SigmoidMoeRegions, TokenCommands,
+    f32_region, region, ArenaRegion, CachedAttentionRegions, CachedAttentionShape, DeviceSampling,
+    GpuMatmulSpec, MoeAccumulation, OperatorBindings, Qwen3Ops, SamplingRegions, SigmoidMoeRegions,
+    TokenCommands,
 };
-use crate::vulkan::{GpuBuffer, VulkanContext, VulkanError};
+use crate::vulkan::{VulkanContext, VulkanError};
 use std::{
     collections::HashMap,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
 pub(super) struct DeviceSession {
     ops: Qwen3Ops<'static>,
-    _weights: Arc<DeviceWeights>,
+    weights: Arc<DeviceWeights>,
     layout: Layout,
     layers: Vec<LayerBindings>,
     output_norm: OperatorBindings,
     head: OperatorBindings,
-    embedding: Vec<f32>,
-    rope: Vec<f32>,
+    embedding: OperatorBindings,
+    theta_step: f32,
     policy: ComputePolicy,
     submission_budget: SubmissionBudget,
 }
 
 // Expert pages may be evicted even during decode. After a slow submission,
 // isolate layers for one model pass before trying larger batches again.
-#[derive(Default)]
 struct SubmissionBudget {
     single_layer_remaining: usize,
+    dispatch_limit: usize,
 }
 
 impl SubmissionBudget {
-    fn should_flush(&self, pending: usize, first_chunk: bool) -> bool {
-        pending >= 48 || (pending > 0 && (first_chunk || self.single_layer_remaining > 0))
+    fn new(long_recordings: bool) -> Self {
+        Self {
+            single_layer_remaining: 0,
+            // Some drivers silently drop the tail of a long recording.
+            // Keep a margin below their observed ~230 dispatch boundary.
+            dispatch_limit: if long_recordings { 1024 } else { 128 },
+        }
     }
 
-    fn observe(&mut self, elapsed: Duration, layers: usize) {
-        if elapsed >= Duration::from_millis(250) {
+    fn should_flush(&self, pending: usize, cold: bool, rows: usize) -> bool {
+        // A prefill dispatch touches more experts than a decode dispatch.
+        // Keep even a warm prefill bounded when the working set has paged out.
+        let limit = match rows {
+            0 | 1 => self.dispatch_limit,
+            2..=8 => self.dispatch_limit.min(224),
+            _ => self.dispatch_limit.min((224 * 8 / rows).max(32)),
+        };
+        pending > 0 && (pending >= limit || cold || self.single_layer_remaining > 0)
+    }
+
+    fn observe(&mut self, elapsed: Duration, layers: usize, recorded_layers: usize, rows: usize) {
+        // A normal multi-layer prefill can take longer than an entire
+        // decode pass. Keep the 250 ms trigger for decode and individual
+        // layers, and never give a prefill recording more than one second.
+        let units = recorded_layers.min(rows).clamp(1, 4);
+        if elapsed >= Duration::from_millis(250 * units as u64) {
             self.single_layer_remaining = layers;
         } else {
             self.single_layer_remaining = self.single_layer_remaining.saturating_sub(1);
@@ -55,24 +81,36 @@ impl SubmissionBudget {
 }
 
 #[test]
-fn slow_decode_submission_temporarily_isolates_layers() {
-    let mut budget = SubmissionBudget::default();
-    assert!(!budget.should_flush(0, true));
-    assert!(budget.should_flush(1, true));
-    assert!(!budget.should_flush(47, false));
-    assert!(budget.should_flush(48, false));
-    budget.observe(Duration::from_secs(1), 28);
+fn cold_and_slow_submissions_are_bounded_but_warm_requests_can_batch() {
+    let mut budget = SubmissionBudget::new(true);
+    assert!(!budget.should_flush(0, true, 8));
+    assert!(budget.should_flush(1, true, 8));
+    assert!(!budget.should_flush(128, false, 8));
+    assert!(budget.should_flush(224, false, 8));
+    assert!(!budget.should_flush(800, false, 1));
+    assert!(budget.should_flush(1024, false, 1));
+    assert!(SubmissionBudget::new(false).should_flush(128, false, 1));
+    assert!(budget.should_flush(32, false, 64));
+    budget.observe(Duration::from_millis(400), 28, 10, 8);
+    assert!(!budget.should_flush(1, false, 8));
+    budget.observe(Duration::from_millis(250), 28, 28, 1);
     for _ in 0..28 {
-        assert!(budget.should_flush(1, false));
-        budget.observe(Duration::from_millis(2), 28);
+        assert!(budget.should_flush(1, false, 1));
+        budget.observe(Duration::from_millis(2), 28, 1, 1);
     }
-    assert!(!budget.should_flush(1, false));
+    assert!(!budget.should_flush(1, false, 1));
+    budget.observe(Duration::from_secs(1), 28, 10, 8);
+    assert!(budget.should_flush(1, false, 8));
 }
 
 /// Device allocations shared by every request for this immutable model.
 pub(super) struct DeviceWeights {
+    // Upload alone does not fault in the expert pages. Only a completed
+    // forward pass makes subsequent sessions eligible for wider submissions.
+    warm: AtomicBool,
     buffers: UploadedBuffers,
-    by_storage: HashMap<(usize, usize), GpuBuffer>,
+    file: FileWeights,
+    by_storage: HashMap<(usize, usize), WeightRange>,
 }
 
 impl DeviceWeights {
@@ -80,23 +118,40 @@ impl DeviceWeights {
         (bytes.as_ptr() as usize, bytes.len())
     }
 
-    fn upload(context: &'static VulkanContext, storage: &[&[u8]]) -> Result<Self, VulkanError> {
+    fn upload(
+        model: &Model,
+        context: &'static VulkanContext,
+        storage: &[&[u8]],
+    ) -> Result<Self, VulkanError> {
         let mut buffers = UploadedBuffers::new(context);
+        let mapping = model.mapped_file().filter(|_| {
+            std::env::var("RMI_MINICPM5_MAPPED_WEIGHTS")
+                .ok()
+                .is_none_or(|value| value == "1")
+        });
+        let file = FileWeights::new(context, mapping, storage)?;
         let mut by_storage = HashMap::new();
         for bytes in storage {
             if let std::collections::hash_map::Entry::Vacant(slot) =
                 by_storage.entry(Self::key(bytes))
             {
-                slot.insert(buffers.upload_parallel(bytes)?);
+                slot.insert(if let Some(view) = file.range(bytes) {
+                    view
+                } else {
+                    let buffer = buffers.upload_parallel(bytes)?;
+                    (buffer, 0, buffer.size)
+                });
             }
         }
         Ok(Self {
+            warm: AtomicBool::new(false),
             buffers,
+            file,
             by_storage,
         })
     }
 
-    fn get(&self, bytes: &[u8]) -> Result<GpuBuffer, VulkanError> {
+    fn get(&self, bytes: &[u8]) -> Result<WeightRange, VulkanError> {
         self.by_storage
             .get(&Self::key(bytes))
             .copied()
@@ -112,7 +167,10 @@ impl DeviceWeights {
         ops: &mut Qwen3Ops<'_>,
         values: &[f32],
     ) -> Result<OperatorBindings, VulkanError> {
-        ops.bind_buffers(&[self.get(bytemuck::cast_slice(values))?])
+        // Norms are decoded F32 vectors owned separately from the file.
+        let (buffer, offset, _) = self.get(bytemuck::cast_slice(values))?;
+        debug_assert_eq!(offset, 0);
+        ops.bind_buffers(&[buffer])
     }
 }
 
@@ -133,9 +191,15 @@ enum FfnBindings {
     },
 }
 
+struct Projection {
+    bindings: OperatorBindings,
+    outputs: [(ArenaRegion, usize, usize); 2],
+    count: usize,
+}
+
 struct LayerBindings {
     attn_norm: OperatorBindings,
-    qkvg: [OperatorBindings; 4],
+    qkvg: Vec<Projection>,
     attn_output: OperatorBindings,
     ffn_norm: OperatorBindings,
     ffn: FfnBindings,
@@ -154,6 +218,7 @@ struct Layout {
     router: SigmoidMoeRegions,
     routed: ArenaRegion,
     logits: ArenaRegion,
+    sampling: SamplingRegions,
     q8: ArenaRegion,
     scales: ArenaRegion,
     sums: ArenaRegion,
@@ -189,6 +254,10 @@ impl Layout {
         let new_v = rows(&mut cursor, cfg.kv_width())?;
         let output = rows(&mut cursor, cfg.query_width())?;
         let gate = Some(rows(&mut cursor, cfg.query_width())?);
+        let routed = f32_region(
+            &mut cursor,
+            multiply(max_rows, multiply(cfg.selected, h)?)?.max(attention.partial_words()?),
+        )?;
         let mut attention_layers = Vec::with_capacity(cfg.layers);
         for _ in 0..cfg.layers {
             attention_layers.push(CachedAttentionRegions {
@@ -197,6 +266,7 @@ impl Layout {
                 new_v,
                 output,
                 gate,
+                partials: Some(routed),
                 k: f32_region(&mut cursor, attention.cache_words())?,
                 v: f32_region(&mut cursor, attention.cache_words())?,
             });
@@ -210,7 +280,7 @@ impl Layout {
         // reads both in one transfer even after an unprojected prefill chunk.
         let logits = f32_region(
             &mut cursor,
-            vocab.checked_add(1).ok_or(VulkanError::OutOfMemory)?,
+            vocab.checked_add(2).ok_or(VulkanError::OutOfMemory)?,
         )?;
         let status = logits.shifted(multiply(vocab, 4)?);
         let router = SigmoidMoeRegions {
@@ -236,8 +306,9 @@ impl Layout {
             up: rows(&mut cursor, ff)?,
             shared: rows(&mut cursor, h)?,
             router,
-            routed: rows(&mut cursor, multiply(cfg.selected, h)?)?,
+            routed,
             logits,
+            sampling: SamplingRegions::new(&mut cursor, vocab)?,
             q8: region(&mut cursor, multiply(max_rows, widest_in)?)?,
             scales: rows(&mut cursor, widest_in.div_ceil(32))?,
             sums: rows(&mut cursor, widest_in.div_ceil(32))?,
@@ -278,7 +349,7 @@ impl<'w> Matrix<'w> {
         ops: &mut Qwen3Ops<'_>,
         weights: &DeviceWeights,
     ) -> Result<OperatorBindings, VulkanError> {
-        ops.bind_weight_buffers_mode(
+        ops.bind_weight_ranges_mode(
             &[weights.get(self.bytes)?],
             &[self.spec.format],
             self.spec.mode,
@@ -301,7 +372,7 @@ fn bind_mlp(
 ) -> Result<MlpBindings, VulkanError> {
     let gate_up = if gate.spec == up.spec {
         let buffers = [weights.get(gate.bytes)?, weights.get(up.bytes)?];
-        GateUp::Group(ops.bind_weight_buffers_mode(
+        GateUp::Group(ops.bind_weight_ranges_mode(
             &buffers,
             &[gate.spec.format; 2],
             gate.spec.mode,
@@ -336,6 +407,7 @@ impl DeviceSession {
         let cfg = &model.config;
         let vocab = model.weights.head().n_out;
         let head = Matrix::new(model.weights.head())?;
+        let embedding = Matrix::new(&model.weights.embedding)?;
         let layout = Layout::new(cfg, capacity, max_rows, vocab, kv_format)?;
         let plans: Vec<_> = model
             .weights
@@ -352,9 +424,11 @@ impl DeviceSession {
                             Matrix::selected(&first.up, up)?,
                             Matrix::selected(&first.down, down)?,
                         ];
+                        let mut router = Matrix::new(&experts.router)?;
+                        router.spec = router.spec.for_router(cfg.hidden);
                         (
                             routed,
-                            Some(Matrix::new(&experts.router)?),
+                            Some(router),
                             experts.shared.as_ref().map(mlp_matrices).transpose()?,
                         )
                     }
@@ -386,6 +460,9 @@ impl DeviceSession {
         let mut storage = Vec::new();
         if cached.is_none() {
             storage.push(head.bytes);
+            if embedding.bytes.as_ptr() != head.bytes.as_ptr() {
+                storage.push(embedding.bytes);
+            }
             storage.push(bytemuck::cast_slice(&model.weights.output_norm));
             for (layer, plan) in model.weights.layers.iter().zip(&plans) {
                 storage.push(bytemuck::cast_slice(&layer.attn_norm));
@@ -425,9 +502,10 @@ impl DeviceSession {
             )));
         }
         let descriptors = multiply(cfg.layers, 14)?
-            .checked_add(3)
+            .checked_add(4)
             .ok_or(VulkanError::OutOfMemory)?;
         let mut ops = Qwen3Ops::new_device_local_with_size(context, layout.size, descriptors)?;
+        ops.enable_paired_k_quants();
         let upload_started = Instant::now();
         let weights = match cached.as_ref() {
             Some(weights) if std::ptr::eq(weights.buffers.context(), context) => {
@@ -438,7 +516,7 @@ impl DeviceSession {
                     "MiniCPM5 weights are resident on a different device".into(),
                 ))
             }
-            None => Arc::new(DeviceWeights::upload(context, &storage)?),
+            None => Arc::new(DeviceWeights::upload(model, context, &storage)?),
         };
         let upload_ms = upload_started.elapsed().as_secs_f64() * 1000.0;
         let mut layers = Vec::with_capacity(cfg.layers);
@@ -447,12 +525,41 @@ impl DeviceSession {
             let attn_norm = weights.norm(&mut ops, &layer.attn_norm)?;
             let ffn_norm = weights.norm(&mut ops, &layer.ffn_norm)?;
             let [q, k, v, gate] = plan.qkvg;
-            let qkvg = [
-                q.bind(&mut ops, &weights)?,
-                k.bind(&mut ops, &weights)?,
-                v.bind(&mut ops, &weights)?,
-                gate.bind(&mut ops, &weights)?,
-            ];
+            let attention = layout.attention_layers[layers.len()];
+            let mut qkvg = Vec::with_capacity(4);
+            // Pair equal-width outputs to avoid dispatching Q-sized grids
+            // for the much narrower K/V projections. Mixed formats still
+            // reuse the normalized activation in the shared recorder.
+            for ([a, b], [x, y], width) in [
+                (
+                    [q, gate],
+                    [attention.q, attention.gate.unwrap()],
+                    cfg.query_width(),
+                ),
+                ([k, v], [attention.new_k, attention.new_v], cfg.kv_width()),
+            ] {
+                let pair = [(x, width, width * 4), (y, width, width * 4)];
+                if a.spec == b.spec {
+                    let buffers = [weights.get(a.bytes)?, weights.get(b.bytes)?];
+                    qkvg.push(Projection {
+                        bindings: ops.bind_weight_ranges_mode(
+                            &buffers,
+                            &[a.spec.format; 2],
+                            a.spec.mode,
+                        )?,
+                        outputs: pair,
+                        count: 2,
+                    });
+                } else {
+                    for (matrix, output) in [(a, pair[0]), (b, pair[1])] {
+                        qkvg.push(Projection {
+                            bindings: matrix.bind(&mut ops, &weights)?,
+                            outputs: [output; 2],
+                            count: 1,
+                        });
+                    }
+                }
+            }
             let attn_output = plan.attn_output.bind(&mut ops, &weights)?;
             let mlp = bind_mlp(&mut ops, &weights, plan.ffn)?;
             let ffn = match (&layer.ffn, plan.router) {
@@ -487,23 +594,25 @@ impl DeviceSession {
         ops.write_f32(layout.router.status, &[0.0])?;
         let output_norm = weights.norm(&mut ops, &model.weights.output_norm)?;
         let head = head.bind(&mut ops, &weights)?;
+        let embedding = embedding.bind(&mut ops, &weights)?;
         let reused = cached.is_some();
         cached.get_or_insert_with(|| Arc::clone(&weights));
         if std::env::var_os("RMI_COMPUTE_TRACE").is_some() {
             let init_ms = started.elapsed().as_secs_f64() * 1000.0;
-            eprintln!("compute requested={policy:?} graph=resident weight_reused={reused} upload_ms={upload_ms:.3} init_ms={init_ms:.3}");
+            let mapped_bytes = weights.file.bytes();
+            eprintln!("compute requested={policy:?} graph=resident weight_reused={reused} upload_ms={upload_ms:.3} init_ms={init_ms:.3} mapped_bytes={mapped_bytes}");
         }
         Ok(Self {
             ops,
-            _weights: weights,
+            weights,
             layout,
             layers,
             output_norm,
             head,
-            embedding: vec![0.0; multiply(max_rows, cfg.hidden)?],
-            rope: vec![0.0; multiply(max_rows, cfg.head_dim)?],
+            embedding,
+            theta_step: cfg.rope_base.powf(-2.0 / cfg.head_dim as f32),
             policy,
-            submission_budget: SubmissionBudget::default(),
+            submission_budget: SubmissionBudget::new(context.supports_long_recordings()),
         })
     }
 
@@ -513,38 +622,67 @@ impl DeviceSession {
         tokens: &[u32],
         base: usize,
         project_logits: bool,
-    ) -> Result<Option<Vec<f32>>, VulkanError> {
+        sample: Option<DeviceSampling>,
+    ) -> Result<Option<Prediction>, VulkanError> {
         let cfg = &model.config;
         let h = cfg.hidden;
         let rows = tokens.len();
         let layout = &self.layout;
-        let input = &mut self.embedding[..rows * h];
-        for (&token, row) in tokens.iter().zip(input.chunks_exact_mut(h)) {
-            model.weights.embedding.embedding_lookup(token, row);
+        // The normalization scratch is free until the first layer.
+        if rows > 1 {
+            self.ops
+                .write_f32(layout.norm, bytemuck::cast_slice(tokens))?;
         }
-        let rope = &mut self.rope[..rows * cfg.head_dim];
-        for (i, coefficients) in rope.chunks_exact_mut(cfg.head_dim).enumerate() {
-            fill_rope_neox(coefficients, base + i, cfg.rope_base);
-        }
-        self.ops.write_f32(layout.hidden, input)?;
-        self.ops.write_f32(layout.rope, rope)?;
-
         let mut commands = TokenCommands::begin(self.ops.context())?;
+        let cold = !self.weights.warm.load(Ordering::Relaxed);
+        self.ops.record_embedding_rope(
+            &commands,
+            self.embedding,
+            layout.norm,
+            tokens[0],
+            layout.hidden,
+            layout.rope,
+            model.weights.embedding.n_out,
+            h,
+            cfg.head_dim,
+            self.theta_step,
+            base,
+            rows,
+        )?;
         let mut chunk_start = self.ops.recorded_dispatch_count();
+        let mut first_layer = 0;
         let mut has_routed_experts = false;
         for (index, (layer, &attention)) in
             self.layers.iter().zip(&layout.attention_layers).enumerate()
         {
             #[cfg(feature = "parity-trace")]
             let checkpoint = |commands: &mut TokenCommands<'_>,
-                              name,
-                              region,
-                              width|
+                              fields: &[(&'static str, ArenaRegion, usize)]|
              -> Result<(), VulkanError> {
-                if index < 3 && crate::parity_trace::enabled(name) {
-                    commands.submit_and_reopen()?;
+                let mut submitted = false;
+                for &(name, region, width) in fields {
+                    // Early attention checkpoints mirror the host path. Keep
+                    // router values at every layer to locate a top-k divergence.
+                    let router = matches!(
+                        name,
+                        "minicpm5_moe.ffn_moe_probs"
+                            | "minicpm5_moe.ffn_moe_probs_biased"
+                            | "minicpm5_moe.ffn_moe_topk"
+                    );
+                    if (index >= 3 && !router) || !crate::parity_trace::enabled(name) {
+                        continue;
+                    }
+                    if !submitted {
+                        commands.submit_and_reopen()?;
+                        submitted = true;
+                    }
                     let mut values = vec![0.0; rows * width];
                     commands.read_f32_region(&self.ops, region, &mut values)?;
+                    if name == "minicpm5_moe.ffn_moe_topk" {
+                        for id in &mut values {
+                            *id = id.to_bits() as f32;
+                        }
+                    }
                     super::session::trace(name, Some(index), base, &[rows, width], &values);
                 }
                 Ok(())
@@ -561,24 +699,29 @@ impl DeviceSession {
                 h,
             )?;
             let q = cfg.query_width();
-            let kv = cfg.kv_width();
-            let outputs = [
-                (attention.q, q),
-                (attention.new_k, kv),
-                (attention.new_v, kv),
-                (attention.gate.unwrap(), q),
-            ];
-            for (&weight, (output, width)) in layer.qkvg.iter().zip(outputs) {
-                self.project(
-                    &commands,
-                    weight,
-                    layout.norm,
-                    &[(output, width, width * 4)],
-                    h,
-                    rows,
-                    h,
-                )?;
-            }
+            self.ops.record_shared_input_projections(
+                &commands,
+                layout.norm,
+                layout.q8,
+                layout.scales,
+                layout.sums,
+                h,
+                rows,
+                layer.qkvg.iter().map(|projection| {
+                    (projection.bindings, &projection.outputs[..projection.count])
+                }),
+            )?;
+            #[cfg(feature = "parity-trace")]
+            checkpoint(
+                &mut commands,
+                &[
+                    ("minicpm5_moe.attn_norm", layout.norm, h),
+                    ("minicpm5_moe.Qcur", attention.q, q),
+                    ("minicpm5_moe.Kcur", attention.new_k, cfg.kv_width()),
+                    ("minicpm5_moe.Vcur", attention.new_v, cfg.kv_width()),
+                    ("minicpm5_moe.attn_gate_proj", attention.gate.unwrap(), q),
+                ],
+            )?;
             self.ops.record_rope_neox_rows(
                 &commands,
                 attention.q,
@@ -594,9 +737,11 @@ impl DeviceSession {
             #[cfg(feature = "parity-trace")]
             checkpoint(
                 &mut commands,
-                "minicpm5_moe.attn_gated",
-                attention.output,
-                q,
+                &[
+                    ("minicpm5_moe.Qcur_rope", attention.q, q),
+                    ("minicpm5_moe.Kcur_rope", attention.new_k, cfg.kv_width()),
+                    ("minicpm5_moe.attn_gated", attention.output, q),
+                ],
             )?;
             self.project(
                 &commands,
@@ -610,7 +755,13 @@ impl DeviceSession {
             self.ops
                 .record_add_rows(&commands, layout.hidden, layout.projected, h, rows)?;
             #[cfg(feature = "parity-trace")]
-            checkpoint(&mut commands, "minicpm5_moe.ffn_inp", layout.hidden, h)?;
+            checkpoint(
+                &mut commands,
+                &[
+                    ("minicpm5_moe.attn_o_proj", layout.projected, h),
+                    ("minicpm5_moe.ffn_inp", layout.hidden, h),
+                ],
+            )?;
             self.ops.record_rms_norm_rows(
                 &commands,
                 layer.ffn_norm,
@@ -623,7 +774,7 @@ impl DeviceSession {
                 h,
             )?;
             #[cfg(feature = "parity-trace")]
-            checkpoint(&mut commands, "minicpm5_moe.ffn_norm", layout.norm, h)?;
+            checkpoint(&mut commands, &[("minicpm5_moe.ffn_norm", layout.norm, h)])?;
             match layer.ffn {
                 FfnBindings::Dense(mlp) => {
                     self.mlp(&commands, mlp, layout.projected, cfg.dense_width, h, rows)?;
@@ -654,13 +805,6 @@ impl DeviceSession {
                         rows,
                         h,
                     )?;
-                    #[cfg(feature = "parity-trace")]
-                    checkpoint(
-                        &mut commands,
-                        "minicpm5_moe.ffn_moe_logits",
-                        regions.logits,
-                        cfg.experts,
-                    )?;
                     self.ops.record_sigmoid_moe_route(
                         &commands,
                         regions,
@@ -669,6 +813,20 @@ impl DeviceSession {
                         cfg.scale,
                         cfg.normalize,
                         rows,
+                    )?;
+                    #[cfg(feature = "parity-trace")]
+                    checkpoint(
+                        &mut commands,
+                        &[
+                            ("minicpm5_moe.ffn_moe_logits", regions.logits, cfg.experts),
+                            ("minicpm5_moe.ffn_moe_probs", regions.probs, cfg.experts),
+                            (
+                                "minicpm5_moe.ffn_moe_probs_biased",
+                                regions.selection,
+                                cfg.experts,
+                            ),
+                            ("minicpm5_moe.ffn_moe_topk", regions.ids, cfg.selected),
+                        ],
                     )?;
                     expert::Layout {
                         input: layout.norm,
@@ -686,28 +844,26 @@ impl DeviceSession {
                         &routed,
                         cfg,
                         rows,
-                        base == 0,
+                        cold,
                     )?;
                     #[cfg(feature = "parity-trace")]
                     checkpoint(
                         &mut commands,
-                        "minicpm5_moe.expert_rows",
-                        layout.routed,
-                        h * cfg.selected,
+                        &[("minicpm5_moe.expert_rows", layout.routed, h * cfg.selected)],
                     )?;
                     if let Some(shared) = shared {
                         self.mlp(&commands, shared, layout.shared, cfg.shared_width, h, rows)?;
                     }
-                    self.ops.record_nemotron_moe_reduce(
+                    self.ops.record_weighted_moe_reduce(
                         &commands,
                         layout.hidden,
                         layout.routed,
                         regions.weights,
-                        layout.shared,
+                        shared.map(|_| layout.shared),
                         h,
                         cfg.selected,
                         rows,
-                        shared.is_some(),
+                        MoeAccumulation::Fused,
                     )?;
                     has_routed_experts = true;
                 }
@@ -726,16 +882,22 @@ impl DeviceSession {
                     &values,
                 );
                 chunk_start = self.ops.recorded_dispatch_count();
+                first_layer = index + 1;
                 continue;
             }
             let pending = self.ops.recorded_dispatch_count() - chunk_start;
             if (index + 1 < self.layers.len() || project_logits)
-                && self.submission_budget.should_flush(pending, base == 0)
+                && self.submission_budget.should_flush(pending, cold, rows)
             {
                 let started = Instant::now();
                 commands.submit_and_reopen()?;
-                self.submission_budget
-                    .observe(started.elapsed(), self.layers.len());
+                self.submission_budget.observe(
+                    started.elapsed(),
+                    self.layers.len(),
+                    index + 1 - first_layer,
+                    rows,
+                );
+                first_layer = index + 1;
                 chunk_start = self.ops.recorded_dispatch_count();
             }
         }
@@ -763,11 +925,28 @@ impl DeviceSession {
                 h,
             )?;
         }
+        if let Some(step) = sample {
+            self.ops.record_sampling(
+                &commands,
+                layout.sampling,
+                layout.logits,
+                layout.router.status,
+                vocab,
+                step,
+            )?;
+        }
         let started = Instant::now();
         commands.submit_and_wait()?;
-        self.submission_budget
-            .observe(started.elapsed(), self.layers.len());
+        self.weights.warm.store(true, Ordering::Relaxed);
+        self.submission_budget.observe(
+            started.elapsed(),
+            self.layers.len(),
+            self.layers.len() - first_layer,
+            rows,
+        );
 
+        self.policy
+            .trace("minicpm5_moe.embedding_rope", UsedBackend::Vulkan, rows);
         self.policy
             .trace("device_linear", UsedBackend::Vulkan, rows);
         self.policy
@@ -783,21 +962,51 @@ impl DeviceSession {
         if !project_logits {
             return Ok(None);
         }
+        self.policy
+            .trace("minicpm5_moe.lm_head", UsedBackend::Vulkan, 1);
+        if sample.is_some() {
+            let mut result = [0.0; 2];
+            self.ops.read_f32_into(layout.router.status, &mut result)?;
+            check_status(result[0])?;
+            let id = result[1].to_bits();
+            if id != u32::MAX {
+                if id as usize >= vocab {
+                    return Err(VulkanError::InitFailed(
+                        "MiniCPM5 sampled an invalid token".into(),
+                    ));
+                }
+                self.policy
+                    .trace("minicpm5_moe.sample", UsedBackend::Vulkan, 1);
+                #[cfg(feature = "parity-trace")]
+                if crate::parity_trace::enabled("minicpm5_moe.logits") {
+                    let mut raw = vec![0.0; vocab];
+                    self.ops.read_f32_into(layout.logits, &mut raw)?;
+                    super::session::trace(
+                        "minicpm5_moe.logits",
+                        None,
+                        base + rows - 1,
+                        &[vocab],
+                        &raw,
+                    );
+                }
+                return Ok(Some(Prediction::Token(id)));
+            }
+        }
         let mut logits = vec![0.0; vocab + 1];
         self.ops.read_f32_into(layout.logits, &mut logits)?;
-        if logits.pop().unwrap().to_bits() != 0 {
-            return Err(VulkanError::InitFailed(
-                "MiniCPM5 produced non-finite router scores".into(),
-            ));
+        check_status(logits.pop().unwrap())?;
+        if sample.is_some() {
+            self.policy
+                .trace("minicpm5_moe.sample_readback", UsedBackend::Vulkan, 1);
+            self.policy
+                .trace("minicpm5_moe.sample_boundary", UsedBackend::Cpu, 1);
         }
         if logits.iter().any(|value| !value.is_finite()) {
             return Err(VulkanError::InitFailed(
                 "MiniCPM5 produced non-finite logits".into(),
             ));
         }
-        self.policy
-            .trace("minicpm5_moe.lm_head", UsedBackend::Vulkan, 1);
-        Ok(Some(logits))
+        Ok(Some(Prediction::Logits(logits)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -882,7 +1091,7 @@ impl DeviceSession {
             rows,
         )?;
         self.ops
-            .record_silu_mul_rows(commands, l.gate, l.up, ffn, rows)?;
+            .record_silu_mul_rows_into(commands, l.gate, l.up, l.gate, ffn, rows, false)?;
         self.project(
             commands,
             bindings.down,
@@ -892,5 +1101,17 @@ impl DeviceSession {
             rows,
             ffn,
         )
+    }
+}
+
+fn check_status(status: f32) -> Result<(), VulkanError> {
+    match status.to_bits() {
+        0 => Ok(()),
+        bits if bits & 1 != 0 => Err(VulkanError::InitFailed(
+            "MiniCPM5 produced non-finite router scores".into(),
+        )),
+        _ => Err(VulkanError::InitFailed(
+            "MiniCPM5 produced non-finite logits".into(),
+        )),
     }
 }

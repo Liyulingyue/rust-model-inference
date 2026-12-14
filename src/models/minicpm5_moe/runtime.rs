@@ -1,4 +1,9 @@
-use super::{session::Session, tool_xml::OutputDecoder, weights::Model, ARCH};
+use super::{
+    session::{Prediction, Session},
+    tool_xml::OutputDecoder,
+    weights::Model,
+    ARCH,
+};
 use crate::app::text::RuntimeOptions;
 use crate::compute::ComputePolicy;
 use crate::core::prefill::checked_prefill_batch_size;
@@ -191,15 +196,53 @@ impl TextRuntime for MiniCpm5Runtime {
             request.token_ids.len(),
         )?;
         trace_ids("minicpm5_moe.prompt_ids", &request.token_ids);
-        let mut logits = session.prefill(&request.token_ids)?;
         let eos_id = self.tokenizer.eos_id();
         let im_end = self.tokenizer.token_id("<|im_end|>");
         let mut stream = OutputDecoder::new(&self.tokenizer);
         let mut counts = HashMap::new();
         let mut rng = StdRng::seed_from_u64(sampling.seed.unwrap_or_else(rand::random));
         for step in 0..request.max_new_tokens {
-            apply_repetition_penalty(&mut logits, &counts, sampling.repetition_penalty);
-            let id = sample(&logits, sampling.temperature, top_p, rng.gen())?;
+            let tokens = if step == 0 {
+                &request.token_ids[..]
+            } else {
+                &generated.token_ids[step - 1..]
+            };
+            let draw = rng.gen();
+            #[cfg(feature = "vulkan")]
+            let device_sample = {
+                use crate::vulkan::ops::{DeviceSampling, RepetitionUpdate};
+                let repetition = if sampling.repetition_penalty == 1.0 {
+                    RepetitionUpdate::Disabled
+                } else if step == 0 {
+                    RepetitionUpdate::Initialize
+                } else {
+                    let id = tokens[0];
+                    RepetitionUpdate::Token {
+                        id,
+                        factor: sampling.repetition_penalty.powi(counts[&id] as i32),
+                    }
+                };
+                DeviceSampling {
+                    temperature: sampling.temperature,
+                    top_k: sampling.top_k,
+                    top_p,
+                    draw,
+                    repetition,
+                }
+            };
+            let prediction = session.predict(
+                tokens,
+                #[cfg(feature = "vulkan")]
+                Some(device_sample),
+            )?;
+            let id = match prediction {
+                #[cfg(feature = "vulkan")]
+                Prediction::Token(id) => id,
+                Prediction::Logits(mut logits) => {
+                    apply_repetition_penalty(&mut logits, &counts, sampling.repetition_penalty);
+                    sample(&logits, sampling.temperature, sampling.top_k, top_p, draw)?
+                }
+            };
             trace_ids("minicpm5_moe.generated_id", &[id]);
             if stop_after_sample(id, step, request.max_new_tokens, false, eos_id, im_end)
                 == StepAction::StopEos
@@ -216,9 +259,6 @@ impl TextRuntime for MiniCpm5Runtime {
                     generated.finish = Finish::Cancelled;
                     break;
                 }
-            }
-            if step + 1 < request.max_new_tokens {
-                logits = session.prefill(&[id])?;
             }
         }
         if generated.finish != Finish::Cancelled {
@@ -237,19 +277,34 @@ impl TextRuntime for MiniCpm5Runtime {
 pub(super) fn sample(
     logits: &[f32],
     temperature: f32,
+    top_k: usize,
     top_p: f64,
     draw: f64,
 ) -> Result<u32, String> {
     let best = greedy_checked(logits)?;
-    if temperature == 0.0 {
+    if temperature == 0.0 || top_k == 1 {
         return Ok(best);
     }
     let peak = f64::from(logits[best as usize]);
     let mut candidates: Vec<_> = logits.iter().copied().enumerate().collect();
-    if top_p < 1.0 {
+    let truncate = top_k > 0 && top_k < logits.len();
+    if top_p < 1.0 || truncate {
         candidates.sort_unstable_by(|(i, a), (j, b)| b.total_cmp(a).then(i.cmp(j)));
+        if truncate {
+            candidates.truncate(top_k);
+        }
+    }
+    if top_p < 1.0 {
         let mass = |logit: f32| (f64::from(logit) - peak).exp();
-        let target = top_p * logits.iter().copied().map(mass).sum::<f64>();
+        let total = if truncate {
+            candidates
+                .iter()
+                .map(|&(_, value)| mass(value))
+                .sum::<f64>()
+        } else {
+            logits.iter().copied().map(mass).sum::<f64>()
+        };
+        let target = top_p * total;
         let mut cumulative = 0.0;
         if let Some(last) = candidates.iter().position(|&(_, logit)| {
             cumulative += mass(logit);
@@ -319,6 +374,16 @@ mod tests {
             .find(|&seed| (0.7..0.75).contains(&StdRng::seed_from_u64(seed).gen::<f64>()))
             .unwrap();
         request.sampling.seed = Some(seed);
+        // The generic request defaults to top_k=1. Exercise both that
+        // greedy contract and the unrestricted CLI/HTTP default below.
+        assert_eq!(
+            runtime
+                .generate(&request, &mut CollectSink::default())
+                .unwrap()
+                .token_ids,
+            [0]
+        );
+        request.sampling.top_k = 0;
         let mut run = |temperature, top_p| {
             request.sampling.temperature = temperature;
             request.sampling.top_p = top_p;

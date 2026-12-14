@@ -10,7 +10,7 @@ mod template_text_tests;
 mod think;
 pub mod tools;
 
-use protocol::{Message, Request};
+use protocol::{Message, Request, SamplingSupport};
 use serde_json::{json, Value};
 use std::{
     collections::VecDeque,
@@ -370,8 +370,16 @@ fn parse_request(
 ) -> Result<Request, String> {
     let text = state.model.text_backend();
     let text_only = text.is_some_and(|text| crate::app::text::is_template_text_arch(&text.arch));
-    let supports_top_p = generates && text.is_some_and(|text| text.default_top_p.is_some());
-    let mut request = protocol.parse_for_backend(body, text_only, supports_top_p)?;
+    let sampling = match text.filter(|_| generates) {
+        Some(t) if t.arch == crate::models::minicpm5_moe::ARCH => SamplingSupport::Ranked,
+        Some(t) if t.default_top_p.is_some() => SamplingSupport::Nucleus,
+        _ => SamplingSupport::Temperature,
+    };
+    let mut request = protocol.parse_for_backend(body, text_only, sampling)?;
+    // MiniCPM5 uses the complete distribution unless the caller opts in.
+    if sampling == SamplingSupport::Ranked {
+        request.top_k.get_or_insert(0);
+    }
     if matches!(state.model.as_ref(), Backend::UnlimitedOcr(_)) {
         ocr::options(body, &mut request)?;
     }
@@ -503,6 +511,9 @@ fn apply_response_request(value: &mut Value, request: &Request, state: &AppState
             .and_then(|text| text.default_top_p)
     }) {
         value["top_p"] = Value::from(top_p);
+    }
+    if let Some(top_k) = request.top_k {
+        value["top_k"] = Value::from(top_k);
     }
     value["store"] = Value::Bool(request.store);
     value["previous_response_id"] =
@@ -911,8 +922,11 @@ fn generate(
         sampling: SamplingParams {
             temperature: request.temperature,
             top_p: request.top_p,
+            top_k: request
+                .top_k
+                .unwrap_or_else(|| SamplingParams::default().top_k),
             repetition_penalty: 1.0,
-            ..SamplingParams::default()
+            seed: request.seed,
         },
         images: prompt.images.clone(),
         video: None,
@@ -1174,6 +1188,8 @@ mod http_tests {
             max_tokens: 77,
             temperature: 0.25,
             top_p: None,
+            top_k: None,
+            seed: None,
             stream: false,
             include_usage: false,
             stop: vec![],
@@ -1209,6 +1225,8 @@ mod http_tests {
             max_tokens: 1,
             temperature: 0.0,
             top_p: None,
+            top_k: None,
+            seed: None,
             stream: true,
             include_usage: false,
             stop: vec![],

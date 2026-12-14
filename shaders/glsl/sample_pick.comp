@@ -1,0 +1,110 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "sample.glsl"
+
+shared uint winners[64];
+shared float masses[64];
+shared uint count;
+shared float peak;
+shared bool ambiguous;
+
+uint candidate(uint i) {
+    return pc.mode == SORTED ? arena.data[pc.ids + i] : i;
+}
+
+float weight(uint i, float temperature) {
+    float delta = score(candidate(i)) - peak;
+    return delta == 0.0 ? 1.0 : exp(delta / temperature);
+}
+
+// Partition the ordered CDF into 64 contiguous intervals. Sum each with
+// compensation, then examine only the interval containing the threshold.
+// An ambiguous F32 boundary asks the caller to repeat the draw in F64.
+void locate(float fraction, float temperature, bool nucleus) {
+    uint lane = gl_LocalInvocationID.x;
+    uint width = (count + 63u) / 64u;
+    precise float mass = 0.0, residual = 0.0;
+    for (uint i = lane * width; i < min(count, (lane + 1u) * width); ++i) {
+        precise float term = weight(i, temperature) - residual;
+        precise float next = mass + term;
+        residual = (next - mass) - term;
+        mass = next;
+    }
+    masses[lane] = mass;
+    barrier();
+    if (lane == 0u) {
+        precise float total = 0.0;
+        residual = 0.0;
+        for (uint i = 0u; i < 64u; ++i) {
+            precise float term = masses[i] - residual;
+            precise float next = total + term;
+            residual = (next - total) - term;
+            total = next;
+        }
+        precise float target = total * fraction;
+        uint interval = 0u;
+        for (; interval < 63u && target > masses[interval]; ++interval)
+            target -= masses[interval];
+        uint end = min(count, (interval + 1u) * width);
+        uint pick = NONE;
+        for (uint i = interval * width; i < end; ++i) {
+            float w = weight(i, temperature);
+            if (nucleus ? target <= w : target < w) {
+                if (min(target, w - target) < total * 0.000002)
+                    ambiguous = true;
+                pick = i;
+                break;
+            }
+            target -= w;
+        }
+        if (pick == NONE) ambiguous = true;
+        if (nucleus) {
+            if (pick != NONE) count = pick + 1u;
+        } else {
+            arena.data[pc.status + 1u] = ambiguous ? NONE : candidate(pick);
+        }
+    }
+    barrier();
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    if (pc.mode != SORTED) {
+        uint best = NONE;
+        float value = 0.0;
+        for (uint i = lane; i < (pc.vocab + 511u) / 512u; i += 64u) {
+            uint id = arena.data[pc.ids + i];
+            float x = score(id);
+            if (better(id, x, best, value)) { best = id; value = x; }
+        }
+        winners[lane] = best;
+        masses[lane] = value;
+        barrier();
+        for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+            if (lane < stride && better(winners[lane + stride], masses[lane + stride],
+                                       winners[lane], masses[lane])) {
+                winners[lane] = winners[lane + stride];
+                masses[lane] = masses[lane + stride];
+            }
+            barrier();
+        }
+        if (pc.mode == GREEDY) {
+            if (lane == 0u) arena.data[pc.status + 1u] = winners[0];
+            return;
+        }
+    }
+    // F64 values close to an endpoint can become exactly zero or one.
+    // The host retains the original draw and unmodified scores.
+    if (pc.top_p == 0.0 || pc.draw == 0.0 || pc.draw >= 1.0) {
+        if (lane == 0u) arena.data[pc.status + 1u] = NONE;
+        return;
+    }
+    if (lane == 0u) {
+        count = pc.limit;
+        peak = pc.mode == SORTED ? score(candidate(0u)) : masses[0];
+        ambiguous = false;
+    }
+    barrier();
+    if (pc.top_p < 1.0) locate(pc.top_p, 1.0, true);
+    locate(pc.draw, pc.temperature, false);
+}

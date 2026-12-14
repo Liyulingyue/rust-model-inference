@@ -54,6 +54,11 @@ pub(super) struct Model {
 }
 
 impl Model {
+    #[cfg(feature = "vulkan")]
+    pub(super) fn mapped_file(&self) -> Option<Arc<memmap2::Mmap>> {
+        self._source.mapped_file()
+    }
+
     pub fn load(source: Arc<dyn TensorSource>, vocab: usize) -> Result<Self, String> {
         let config = Config::load(source.as_ref())?;
         let weights = Weights::load(source.as_ref(), &config, vocab)?;

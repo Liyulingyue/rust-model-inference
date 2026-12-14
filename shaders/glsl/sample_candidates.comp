@@ -1,0 +1,72 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "sample.glsl"
+
+#define RANKED_CAPACITY 128u
+#include "ranked_tile.glsl"
+
+float adjusted(uint id) {
+    float value = uintBitsToFloat(arena.data[pc.raw + id]);
+    if (pc.penalty != 0u) {
+        // Only the most recently generated token changed count. Its F32
+        // powi factor comes from the same host code as the CPU sampler.
+        float factor = 1.0;
+        if (pc.penalty == 1u) {
+            arena.data[pc.factors + id] = floatBitsToUint(factor);
+        } else if (id == pc.last) {
+            factor = pc.factor;
+            arena.data[pc.factors + id] = floatBitsToUint(factor);
+        } else {
+            factor = uintBitsToFloat(arena.data[pc.factors + id]);
+        }
+        value = value > 0.0 ? value / factor : value * factor;
+    }
+    if ((floatBitsToUint(value) & 0x7fffffffu) >= 0x7f800000u) {
+        atomicOr(arena.data[pc.status], 2u);
+        value = 0.0;
+    }
+    if (pc.scores != pc.raw) arena.data[pc.scores + id] = floatBitsToUint(value);
+    return value;
+}
+
+void main() {
+    uint group = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    uint lane = gl_LocalInvocationID.x;
+    if (pc.mode != SORTED) {
+        // Greedy and unrestricted temperature sampling need a maximum,
+        // without sorting or writing a vocabulary-sized permutation.
+        uint base = 512u * group;
+        if (base >= pc.vocab) return;
+        uint best = NONE;
+        float peak = 0.0;
+        for (uint i = lane; i < min(512u, pc.vocab - base); i += 64u) {
+            uint id = base + i;
+            float x = adjusted(id);
+            if (better(id, x, best, peak)) { best = id; peak = x; }
+        }
+        indices[lane] = best;
+        values[lane] = peak;
+        barrier();
+        for (uint stride = 32u; stride != 0u; stride >>= 1u) {
+            if (lane < stride && better(indices[lane + stride], values[lane + stride],
+                                         indices[lane], values[lane])) {
+                indices[lane] = indices[lane + stride];
+                values[lane] = values[lane + stride];
+            }
+            barrier();
+        }
+        if (lane == 0u) arena.data[pc.ids + group] = indices[0];
+        return;
+    }
+    uint base = 128u * group;
+    if (base >= pc.vocab) return;
+    for (uint i = lane; i < 128u; i += 64u) {
+        uint id = base + i;
+        indices[i] = id < pc.vocab ? id : NONE;
+        values[i] = id < pc.vocab ? adjusted(id) : 0.0;
+    }
+    sort_ranked_tile();
+    uint stride = min(pc.limit, 128u);
+    for (uint i = lane; i < min(stride, pc.vocab - base); i += 64u)
+        arena.data[pc.ids + group * stride + i] = indices[i];
+}

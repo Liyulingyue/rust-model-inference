@@ -13,7 +13,10 @@ use crate::vulkan::ops::{
     GpuWeightFormat, OperatorBindings, Qwen3Ops, TokenCommands,
 };
 use crate::vulkan::{GpuBuffer, VulkanContext, VulkanError};
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 #[derive(Clone, Copy)]
 pub(super) enum GateUp {
@@ -35,9 +38,7 @@ pub(super) struct ExpertLayerBindings {
     gate_up: GateUp,
     down: OperatorBindings,
     activation: Activation,
-    gate_all_slots: bool,
-    up_all_slots: bool,
-    down_all_slots: bool,
+    formats: [GpuWeightFormat; 3],
 }
 
 struct ExpertMatrix {
@@ -53,6 +54,7 @@ struct ExpertLayerWeights {
 
 /// Immutable routed-expert storage shared by host sessions for this model.
 pub(super) struct ExpertDeviceWeights {
+    warm: AtomicBool,
     context: &'static VulkanContext,
     _buffers: UploadedBuffers,
     layers: Vec<Option<ExpertLayerWeights>>,
@@ -63,10 +65,7 @@ impl ExpertDeviceWeights {
         let mut buffers = UploadedBuffers::new(context);
         let mut layers = Vec::with_capacity(model.weights.layers.len());
         for layer in &model.weights.layers {
-            let Some(experts) = (match &layer.ffn {
-                Ffn::Moe(experts) => Some(experts),
-                Ffn::Dense(_) => None,
-            }) else {
+            let Ffn::Moe(experts) = &layer.ffn else {
                 layers.push(None);
                 continue;
             };
@@ -97,6 +96,7 @@ impl ExpertDeviceWeights {
         }
         Ok(Self {
             context,
+            warm: AtomicBool::new(false),
             _buffers: buffers,
             layers,
         })
@@ -241,11 +241,10 @@ impl Layout {
 
 pub(super) struct ExpertExecutor {
     ops: Qwen3Ops<'static>,
-    _weights: Arc<ExpertDeviceWeights>,
+    weights: Arc<ExpertDeviceWeights>,
     layout: Layout,
     layers: Vec<Option<ExpertLayerBindings>>,
     compact_ids: Vec<f32>,
-    cold: bool,
     rows: usize,
     hidden: usize,
     selected: usize,
@@ -306,14 +305,10 @@ impl ExpertExecutor {
 
         let mut ops =
             Qwen3Ops::new_device_local_with_size(context, arena_size, descriptor_capacity)?;
+        ops.enable_paired_k_quants();
         let mut layers = Vec::with_capacity(cfg.layers);
-        for (index, layer_weights) in weights.layers.iter().enumerate() {
+        for layer_weights in &weights.layers {
             let Some(layer_weights) = layer_weights else {
-                layers.push(None);
-                continue;
-            };
-            let layer = &model.weights.layers[index];
-            let Ffn::Moe(experts) = &layer.ffn else {
                 layers.push(None);
                 continue;
             };
@@ -355,14 +350,13 @@ impl ExpertExecutor {
         cached.get_or_insert_with(|| Arc::clone(&weights));
         Ok(Self {
             ops,
-            _weights: weights,
+            weights,
             layout,
             layers,
             rows,
             hidden: cfg.hidden,
             selected: cfg.selected,
             compact_ids: vec![0.0; rows * cfg.selected],
-            cold: true,
         })
     }
 
@@ -411,11 +405,11 @@ impl ExpertExecutor {
             layer_bindings,
             cfg,
             rows,
-            self.cold,
+            !self.weights.warm.load(Ordering::Relaxed),
         )?;
         commands.submit_and_wait()?;
         if layer + 1 == self.layers.len() {
-            self.cold = false;
+            self.weights.warm.store(true, Ordering::Relaxed);
         }
         self.ops.read_f32_into(self.layout.routed, output)?;
         if output.iter().any(|value| !value.is_finite()) {
@@ -448,9 +442,7 @@ impl ExpertLayerBindings {
             gate_up,
             down,
             activation,
-            gate_all_slots: supports_all_slots(formats[0]),
-            up_all_slots: supports_all_slots(formats[1]),
-            down_all_slots: supports_all_slots(formats[2]),
+            formats,
         }
     }
 }
@@ -483,13 +475,20 @@ impl Layout {
             used: cfg.selected,
             slot: 0,
         };
+        // K and IQ projections do not need Q8_0 block sums. Reuse that
+        // scratch until all three projections finish.
+        let pairs = if matches!(activation, Activation::Q8K) {
+            ops.record_expert_pairs(commands, selection, rows, self.sums, layer_bindings.formats)?
+        } else {
+            None
+        };
         let width = cfg.expert_width;
         let stride = cfg.selected * width * size_of::<f32>();
         let gate = (self.gate, width, stride);
         let up = (self.up, width, stride);
         let mut start = ops.recorded_dispatch_count();
-        let mut project = |bindings, outputs: &mut [(ArenaRegion, usize, usize)], all_slots| {
-            if matches!(activation, Activation::Q8K) && all_slots {
+        let mut project = |bindings, outputs: &mut [(ArenaRegion, usize, usize)]| {
+            if matches!(activation, Activation::Q8K) {
                 return ops.record_selected_all_slots_prequantized_q8k_matmul_rows(
                     commands,
                     bindings,
@@ -500,6 +499,7 @@ impl Layout {
                     rows,
                     selection,
                     ExpertActivationLayout::Shared,
+                    pairs,
                 );
             }
             for slot in 0..cfg.selected {
@@ -510,60 +510,47 @@ impl Layout {
                     }
                 }
                 let selection = ExpertSelection { slot, ..selection };
-                match activation {
-                    Activation::Q8K => ops.record_selected_prequantized_q8k_matmul_rows(
-                        commands,
-                        bindings,
-                        self.q8,
-                        self.scales,
-                        outputs,
-                        cfg.hidden,
-                        rows,
-                        cfg.hidden,
-                        selection,
-                    )?,
-                    Activation::PerProjection => ops.record_selected_weight_matmul_rows(
-                        commands,
-                        bindings,
-                        self.input,
-                        self.q8,
-                        self.scales,
-                        self.sums,
-                        self.q8,
-                        self.scales,
-                        outputs,
-                        cfg.hidden,
-                        rows,
-                        cfg.hidden,
-                        Some(selection),
-                    )?,
-                }
+                ops.record_selected_weight_matmul_rows(
+                    commands,
+                    bindings,
+                    self.input,
+                    self.q8,
+                    self.scales,
+                    self.sums,
+                    self.q8,
+                    self.scales,
+                    outputs,
+                    cfg.hidden,
+                    rows,
+                    cfg.hidden,
+                    Some(selection),
+                )?;
             }
             Ok(())
         };
         match layer_bindings.gate_up {
-            GateUp::Group(bindings) => {
-                project(bindings, &mut [gate, up], layer_bindings.gate_all_slots)?
-            }
+            GateUp::Group(bindings) => project(bindings, &mut [gate, up])?,
             GateUp::Separate(g, u) => {
-                project(g, &mut [gate], layer_bindings.gate_all_slots)?;
-                project(u, &mut [up], layer_bindings.up_all_slots)?;
+                project(g, &mut [gate])?;
+                project(u, &mut [up])?;
             }
         }
         // Cold prefill can fault in every selected expert page. Give down a
         // separate fence on the first pass, then batch the warm projections.
-        if split_cold_projections && layer_bindings.down_all_slots {
+        if split_cold_projections && matches!(activation, Activation::Q8K) {
             commands.submit_and_reopen()?;
         }
-        ops.record_silu_mul_rows(
+        ops.record_silu_mul_rows_into(
             commands,
             self.gate,
             self.up,
+            self.gate,
             cfg.expert_width,
             rows * cfg.selected,
+            false,
         )?;
 
-        if matches!(activation, Activation::Q8K) && layer_bindings.down_all_slots {
+        if matches!(activation, Activation::Q8K) {
             ops.record_quantize_q8_k_rows(
                 commands,
                 self.gate,
@@ -588,6 +575,7 @@ impl Layout {
                 rows,
                 selection,
                 ExpertActivationLayout::PerSlot,
+                pairs,
             )?;
         } else {
             let activation_stride = cfg.selected * cfg.expert_width;
@@ -637,13 +625,6 @@ fn available_device_bytes(heap: u64, live: u64) -> u64 {
     heap.saturating_sub(heap / 8).saturating_sub(live)
 }
 
-fn supports_all_slots(format: GpuWeightFormat) -> bool {
-    matches!(
-        format,
-        GpuWeightFormat::Q4_K | GpuWeightFormat::Q5_K | GpuWeightFormat::Q6_K
-    )
-}
-
 pub(super) fn expert_plan_fits(required: u64, heap: u64, live: u64) -> bool {
     required <= available_device_bytes(heap, live)
 }
@@ -672,7 +653,7 @@ fn expert_memory_required(
 
 #[cfg(test)]
 mod tests {
-    use super::{expert_layer_descriptor_count, expert_plan_fits, supports_all_slots};
+    use super::{expert_layer_descriptor_count, expert_plan_fits};
     use crate::vulkan::ops::{GpuMatmulSpec, GpuWeightFormat};
 
     #[test]
@@ -693,19 +674,6 @@ mod tests {
     fn reserves_one_eighth_of_the_device_heap() {
         assert!(expert_plan_fits(8, 10, 1));
         assert!(!expert_plan_fits(9, 10, 1));
-    }
-
-    #[test]
-    fn all_slot_kernels_require_the_expert_slot_sentinel() {
-        for format in [
-            GpuWeightFormat::Q4_K,
-            GpuWeightFormat::Q5_K,
-            GpuWeightFormat::Q6_K,
-        ] {
-            assert!(supports_all_slots(format));
-        }
-        assert!(!supports_all_slots(GpuWeightFormat::IQ2_XXS));
-        assert!(!supports_all_slots(GpuWeightFormat::Q8_0));
     }
 
     #[test]

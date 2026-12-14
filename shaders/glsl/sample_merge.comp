@@ -1,0 +1,41 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "sample.glsl"
+
+uint candidate(uint offset) { return arena.data[pc.ids + offset]; }
+
+// Each invocation finds the two list prefixes whose combined length equals
+// its output rank. Lists contain distinct IDs, so ties have a unique order.
+void main() {
+    uint item = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * 64u
+              + gl_LocalInvocationID.x;
+    uint stride = min(pc.limit, pc.width);
+    uint next_stride = min(pc.limit, 2u * pc.width);
+    uint group = item / next_stride;
+    if (group > (pc.vocab - 1u) / (2u * pc.width)) return;
+    uint rank = item % next_stride;
+    uint base = group * (2u * pc.width);
+    if (base >= pc.vocab || rank >= pc.vocab - base) return;
+    uint na = min(stride, pc.vocab - base);
+    uint nb = min(stride, (pc.vocab - base) - min(pc.vocab - base, pc.width));
+    uint a = group * 2u * stride;
+    uint b = a + stride;
+    uint low = rank - min(rank, nb);
+    uint high = min(rank, na);
+    while (low < high) {
+        uint i = (low + high) >> 1u;
+        uint x = candidate(a + i);
+        uint y = candidate(b + rank - i - 1u);
+        if (better(x, score(x), y, score(y))) low = i + 1u;
+        else high = i;
+    }
+    uint j = rank - low;
+    uint id;
+    if (low == na) id = candidate(b + j);
+    else if (j == nb) id = candidate(a + low);
+    else {
+        uint x = candidate(a + low), y = candidate(b + j);
+        id = better(x, score(x), y, score(y)) ? x : y;
+    }
+    arena.data[pc.dest + item] = id;
+}

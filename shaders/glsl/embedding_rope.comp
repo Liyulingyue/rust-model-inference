@@ -1,0 +1,36 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define WEIGHT_ONLY_LOOKUP
+#include "weight_only_matmul.glsl"
+
+// Reuse the packed decoder and its layout tags. PC output 0 receives
+// the token embeddings, output 1 the NeoX [cos, sin] coefficients.
+// A decode token fits directly in the push constants.
+void main() {
+    uint row = gl_WorkGroupID.z;
+    uint i = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * 64u
+           + gl_LocalInvocationID.x;
+    uint half_dim = pc.rows1 / 2u;
+    if (i < half_dim) {
+        // Follow the F32 frequency recurrence, including its rounding at
+        // each multiplication. Independent powers drift at long positions.
+        precise float theta = float(pc.reserved[2] + row);
+        float step = uintBitsToFloat(pc.reserved[3]);
+        for (uint k = 0u; k < i; ++k) theta *= step;
+        uint dest = pc.output1_word + row * pc.rows1 + i;
+        arena.data[dest] = floatBitsToUint(cos(theta));
+        arena.data[dest + half_dim] = floatBitsToUint(sin(theta));
+    }
+    if (i >= pc.n_in) return;
+    uint token = pc.token_rows == 1u ? pc.input_word : arena.data[pc.input_word + row];
+    uint width = pc.reserved[1];
+    uint base = (min(token, pc.rows0 - 1u) * pc.blocks_per_row + i / width) * pc.block_bytes;
+    uint dest = pc.output0_word + row * pc.n_in + i;
+    if (pc.block_bytes == 4u) {
+        arena.data[dest] = w0.data[base >> 2u];
+    } else if (pc.reserved[4] != 0u) {
+        arena.data[dest] = wshort(0u, base) << 16u; // BF16
+    } else {
+        arena.data[dest] = floatBitsToUint(decode(0u, base, i % width));
+    }
+}

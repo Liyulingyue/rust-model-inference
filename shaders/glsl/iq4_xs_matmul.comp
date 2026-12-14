@@ -40,7 +40,7 @@ layout(push_constant) uniform PC { uint q8_word; uint scales_word; uint n_in; ui
 
 float f16_decode(uint bits) { uint sign = (bits >> 15u) & 1u; int exponent = int((bits >> 10u) & 0x1fu); uint mantissa = bits & 0x3ffu; float value = exponent == 0 ? float(mantissa) * exp2(-24.0) : (exponent == 31 ? 0.0 : (1.0 + float(mantissa) / 1024.0) * exp2(float(exponent - 15))); return sign == 0u ? value : -value; }
 uint weight_word(uint slot, uint index) { return slot == 0u ? w0.data[index] : (slot == 1u ? w1.data[index] : w2.data[index]); }
-int q8(uint index) { uint value = (arena.data[pc.q8_word + (gl_WorkGroupID.z / pc.group_count) * pc.q8_stride + (index >> 2u)] >> ((index & 3u) * 8u)) & 0xffu; return value >= 128u ? int(value) - 256 : int(value); }
+int q8(uint index) { uint value = (arena.data[pc.q8_word + routed_activation_row() * pc.q8_stride + (index >> 2u)] >> ((index & 3u) * 8u)) & 0xffu; return value >= 128u ? int(value) - 256 : int(value); }
 
 // kvalues_iq4nl: the 16-entry non-linear LUT shared with IQ4_NL. Same table
 // as `KVALUES_IQ4NL` in `ops::quant` and llama.cpp's `kvalues_iq4nl`.
@@ -49,7 +49,7 @@ const int KVALUES[16] = int[16](-127, -104, -83, -65, -49, -35, -22, -10, 1, 13,
 shared int input_q8[256];
 
 void main() {
-    uint token_row = gl_WorkGroupID.z / pc.group_count; uint slot = gl_WorkGroupID.z % pc.group_count;
+    uint token_row = routed_activation_row(); uint slot = gl_WorkGroupID.z % pc.group_count;
     uint row = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * 64u + gl_LocalInvocationID.x;
     uint rows = slot == 0u ? pc.rows0 : (slot == 1u ? pc.rows1 : pc.rows2);
     uint weight_row = routed_weight_row(row, rows, token_row);
@@ -97,5 +97,5 @@ void main() {
     if (!valid_row) return;
     uint output_word = slot == 0u ? pc.output0_word : (slot == 1u ? pc.output1_word : pc.output2_word);
     uint out_stride = slot == 0u ? pc.output0_stride : (slot == 1u ? pc.output1_stride : pc.output2_stride);
-    arena.data[output_word + token_row * out_stride + row] = floatBitsToUint(acc);
+    arena.data[output_word + routed_output_offset(rows, out_stride) + row] = floatBitsToUint(acc);
 }

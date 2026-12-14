@@ -11,10 +11,12 @@ use std::time::Duration;
 
 const ARCH: &str = crate::models::minicpm5_moe::ARCH;
 
+type SamplingLog = Arc<Mutex<Vec<(usize, Option<f64>, Option<u64>)>>>;
+
 struct FixtureRuntime {
     tokenizer: Arc<BPETokenizer>,
     reply: &'static str,
-    sampling: Arc<Mutex<Vec<Option<f64>>>>,
+    sampling: SamplingLog,
 }
 
 impl TextRuntime for FixtureRuntime {
@@ -31,7 +33,11 @@ impl TextRuntime for FixtureRuntime {
         request: &GenerationRequest,
         sink: &mut dyn TokenSink,
     ) -> Result<GeneratedText, String> {
-        self.sampling.lock().unwrap().push(request.sampling.top_p);
+        self.sampling.lock().unwrap().push((
+            request.sampling.top_k,
+            request.sampling.top_p,
+            request.sampling.seed,
+        ));
         let mut reply = GeneratedText {
             text: String::new(),
             token_ids: Vec::new(),
@@ -75,7 +81,7 @@ async fn serve(state: AppState) -> (String, tokio::task::JoinHandle<()>) {
     (url, server)
 }
 
-fn fixture(reply: &'static str, sampling: Arc<Mutex<Vec<Option<f64>>>>) -> AppState {
+fn fixture(reply: &'static str, sampling: SamplingLog) -> AppState {
     let mut state = state();
     let Backend::Text(text) = Arc::get_mut(&mut state.model).unwrap() else {
         unreachable!();
@@ -203,6 +209,8 @@ async fn minicpm5_fragmented_xml_has_the_same_arguments_in_json_and_sse() {
     );
 
     body["top_p"] = json!(0.25);
+    body["top_k"] = json!(32);
+    body["seed"] = json!(42);
     body["stream"] = json!(true);
     let sse = post(&url, "/v1/chat/completions", &body)
         .await
@@ -243,7 +251,10 @@ async fn minicpm5_fragmented_xml_has_the_same_arguments_in_json_and_sse() {
     assert!(sse.contains("data: [DONE]"));
     assert_eq!(names, ["lookup"]);
     assert_eq!(serde_json::from_str::<Value>(&fragments).unwrap(), expected);
-    assert_eq!(*sampling.lock().unwrap(), [None, Some(0.25)]);
+    assert_eq!(
+        *sampling.lock().unwrap(),
+        [(0, None, None), (32, Some(0.25), Some(42))]
+    );
     server.abort();
 }
 

@@ -9,6 +9,16 @@ pub enum Protocol {
     Anthropic,
     Responses,
 }
+
+/// Additional sampling fields accepted by the selected text runtime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SamplingSupport {
+    Temperature,
+    Nucleus,
+    /// Accept top_k, top_p and an optional seed.
+    Ranked,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Message {
     pub role: String,
@@ -27,6 +37,8 @@ pub struct Request {
     pub max_tokens: usize,
     pub temperature: f32,
     pub top_p: Option<f64>,
+    pub top_k: Option<usize>,
+    pub seed: Option<u64>,
     pub stream: bool,
     pub include_usage: bool,
     pub stop: Vec<String>,
@@ -90,14 +102,14 @@ pub struct WireEvent {
 
 impl Protocol {
     pub fn parse(&self, body: &Value) -> Result<Request, String> {
-        self.parse_for_backend(body, false, false)
+        self.parse_for_backend(body, false, SamplingSupport::Temperature)
     }
 
     pub(super) fn parse_for_backend(
         &self,
         body: &Value,
         text_only: bool,
-        supports_top_p: bool,
+        sampling: SamplingSupport,
     ) -> Result<Request, String> {
         if !body.is_object() {
             return Err("request must be a JSON object".into());
@@ -116,8 +128,29 @@ impl Protocol {
                 }
             }
         }
-        validate_options(body, *self, supports_top_p)?;
-        let top_p = if supports_top_p {
+        validate_options(body, *self, sampling)?;
+        let top_k = if sampling == SamplingSupport::Ranked {
+            body.get("top_k")
+                .filter(|v| !v.is_null())
+                .map(|value| {
+                    value
+                        .as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .ok_or("top_k must be a nonnegative integer")
+                })
+                .transpose()?
+        } else {
+            None
+        };
+        let seed = if sampling == SamplingSupport::Ranked {
+            body.get("seed")
+                .filter(|v| !v.is_null())
+                .map(|v| v.as_u64().ok_or("seed must be a nonnegative integer"))
+                .transpose()?
+        } else {
+            None
+        };
+        let top_p = if sampling != SamplingSupport::Temperature {
             body.get("top_p")
                 .filter(|v| !v.is_null())
                 .map(|v| {
@@ -203,7 +236,6 @@ impl Protocol {
                 },
                 _ => None,
             },
-            _ => None,
         };
         // System instructions are already messages for Anthropic; Responses instructions
         // remain separate so the continuation layer can apply the current instruction.
@@ -216,6 +248,8 @@ impl Protocol {
             max_tokens,
             temperature: temperature as f32,
             top_p,
+            top_k,
+            seed,
             stream,
             include_usage,
             stop,
@@ -331,7 +365,11 @@ fn parse_stop(value: Option<&Value>) -> Result<Vec<String>, String> {
     }
     Ok(result)
 }
-fn validate_options(body: &Value, protocol: Protocol, supports_top_p: bool) -> Result<(), String> {
+fn validate_options(
+    body: &Value,
+    protocol: Protocol,
+    sampling: SamplingSupport,
+) -> Result<(), String> {
     // Permissive pass: log unsupported fields and keep going instead of
     // returning 400. Two tiers so the default log stays useful but a
     // `RUST_LOG=debug` operator can see everything.
@@ -348,7 +386,9 @@ fn validate_options(body: &Value, protocol: Protocol, supports_top_p: bool) -> R
         ("frequency_penalty", 0.0),
         ("presence_penalty", 0.0),
     ] {
-        if key == "top_p" && supports_top_p {
+        if (key == "top_p" && sampling != SamplingSupport::Temperature)
+            || (key == "top_k" && sampling == SamplingSupport::Ranked)
+        {
             continue;
         }
         if let Some(v) = body.get(key).filter(|v| !v.is_null()) {
@@ -436,6 +476,9 @@ fn validate_options(body: &Value, protocol: Protocol, supports_top_p: bool) -> R
         "parallel_tool_calls",
         "store",
     ] {
+        if key == "seed" && sampling == SamplingSupport::Ranked {
+            continue;
+        }
         if body.get(key).filter(|v| !v.is_null()).is_some() {
             log::debug!("{key} is unsupported by the local text server; field ignored");
         }
@@ -1513,6 +1556,38 @@ mod tests {
         assert!(Protocol::Chat.parse(&body).is_ok());
     }
     #[test]
+    fn top_k_is_optional_and_validated_only_for_supporting_backends() {
+        let mut body = json!({"model":"model", "messages":[{"role":"user","content":"test"}]});
+        for (value, expected) in [
+            (json!(40), Some(40)),
+            (json!(0), Some(0)),
+            (Value::Null, None),
+        ] {
+            body["top_k"] = value;
+            body["seed"] = json!(42);
+            let parsed = Protocol::Chat
+                .parse_for_backend(&body, true, SamplingSupport::Ranked)
+                .unwrap();
+            assert_eq!(parsed.top_k, expected);
+            assert_eq!(parsed.seed, Some(42));
+        }
+        for value in [json!(-1), json!(1.5), json!("40")] {
+            body["top_k"] = value;
+            assert!(Protocol::Chat
+                .parse_for_backend(&body, true, SamplingSupport::Ranked)
+                .unwrap_err()
+                .starts_with("top_k"));
+            assert_eq!(Protocol::Chat.parse(&body).unwrap().top_k, None);
+            body["seed"] = body["top_k"].take();
+            assert!(Protocol::Chat
+                .parse_for_backend(&body, true, SamplingSupport::Ranked)
+                .unwrap_err()
+                .starts_with("seed"));
+            assert_eq!(Protocol::Chat.parse(&body).unwrap().seed, None);
+        }
+    }
+
+    #[test]
     fn top_p_is_optional_and_validated_only_for_supporting_backends() {
         let messages = json!({"messages":[{"role":"user","content":"Hi"}]});
         for (protocol, mut body) in [
@@ -1521,7 +1596,10 @@ mod tests {
             (Protocol::Responses, json!({"input":"Hi"})),
         ] {
             assert_eq!(
-                protocol.parse_for_backend(&body, true, true).unwrap().top_p,
+                protocol
+                    .parse_for_backend(&body, true, SamplingSupport::Nucleus)
+                    .unwrap()
+                    .top_p,
                 None
             );
             for (value, expected) in [
@@ -1532,7 +1610,10 @@ mod tests {
             ] {
                 body["top_p"] = value;
                 assert_eq!(
-                    protocol.parse_for_backend(&body, true, true).unwrap().top_p,
+                    protocol
+                        .parse_for_backend(&body, true, SamplingSupport::Nucleus)
+                        .unwrap()
+                        .top_p,
                     expected
                 );
                 assert_eq!(protocol.parse(&body).unwrap().top_p, None);
@@ -1546,7 +1627,7 @@ mod tests {
             ] {
                 body["top_p"] = value;
                 assert!(protocol
-                    .parse_for_backend(&body, true, true)
+                    .parse_for_backend(&body, true, SamplingSupport::Nucleus)
                     .unwrap_err()
                     .starts_with("top_p"));
                 assert_eq!(protocol.parse(&body).unwrap().top_p, None);
@@ -1839,7 +1920,7 @@ mod tests {
         ];
         for (protocol, request) in requests {
             let error = protocol
-                .parse_for_backend(&request, true, false)
+                .parse_for_backend(&request, true, SamplingSupport::Temperature)
                 .unwrap_err();
             assert!(
                 error.contains("does not support image input"),

@@ -15,6 +15,8 @@
 pub(crate) mod dense;
 #[cfg(feature = "vulkan")]
 pub(crate) mod dory;
+#[cfg(feature = "vulkan")]
+pub(crate) mod file_weights;
 pub(crate) mod flung;
 #[cfg(feature = "vulkan")]
 pub(crate) mod hy;
@@ -235,6 +237,7 @@ pub struct VulkanContext {
     device_name: String,
     /// The device can import memory from a file descriptor.
     external_memory_fd: bool,
+    external_memory_host: bool,
     shader_float16: bool,
     shader_float64: bool,
     /// Device reports `VK_KHR_shader_integer_dot_product`, so the packed 4x int8
@@ -478,6 +481,7 @@ struct DeviceCandidate {
     shader_float64: bool,
     /// The device can import memory from a file descriptor.
     external_memory_fd: bool,
+    external_memory_host: bool,
 }
 
 #[cfg(feature = "vulkan")]
@@ -602,6 +606,7 @@ impl VulkanContext {
                             idle_waits: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                             device_name: candidate.name,
                             external_memory_fd: candidate.external_memory_fd,
+                            external_memory_host: candidate.external_memory_host,
                             shader_float16: candidate.shader_float16,
                             shader_float64: candidate.shader_float64,
                             integer_dot_product: candidate.integer_dot_product,
@@ -732,6 +737,16 @@ impl VulkanContext {
             ));
         }
         lines.join("\n")
+    }
+
+    /// Restrict large command buffers to the driver family validated with
+    /// full decoder recordings. Other devices keep the short chunk limit.
+    pub(crate) fn supports_long_recordings(&self) -> bool {
+        let properties = unsafe {
+            self.instance
+                .get_physical_device_properties(self._physical_device)
+        };
+        properties.vendor_id == 0x106b
     }
 
     pub(crate) fn supports_integer_dot_product(&self) -> bool {
@@ -1545,14 +1560,7 @@ impl VulkanContext {
             std::ptr::null_mut()
         };
 
-        let live = self
-            .counters
-            .live_allocation_bytes
-            .fetch_add(mem_reqs.size, Ordering::Relaxed)
-            + mem_reqs.size;
-        self.counters
-            .peak_allocation_bytes
-            .fetch_max(live, Ordering::Relaxed);
+        self.count_allocation(mem_reqs.size);
         Ok(GpuBuffer {
             buffer,
             memory,
@@ -1560,6 +1568,17 @@ impl VulkanContext {
             allocation_bytes: mem_reqs.size,
             mapped,
         })
+    }
+
+    fn count_allocation(&self, bytes: u64) {
+        let live = self
+            .counters
+            .live_allocation_bytes
+            .fetch_add(bytes, Ordering::Relaxed)
+            + bytes;
+        self.counters
+            .peak_allocation_bytes
+            .fetch_max(live, Ordering::Relaxed);
     }
 
     pub(crate) unsafe fn destroy_buffer(&self, buf: &GpuBuffer) {
@@ -2334,6 +2353,13 @@ impl VulkanContext {
                     shader_float64: instance.get_physical_device_features(device).shader_float64
                         != 0,
                     external_memory_fd,
+                    // Activate host imports only on the integrated Apple
+                    // configuration where file-backed buffers are tested.
+                    external_memory_host: cfg!(target_os = "macos")
+                        && props.vendor_id == 0x106b
+                        && props.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU
+                        && api_version >= vk::API_VERSION_1_1
+                        && extension_available(&extensions, vk::ExtExternalMemoryHostFn::name()),
                 });
             }
             Ok(candidates)
@@ -2518,6 +2544,9 @@ impl VulkanContext {
         }
         if candidate.external_memory_fd {
             extension_names.push(vk::KhrExternalMemoryFdFn::name().as_ptr());
+        }
+        if candidate.external_memory_host {
+            extension_names.push(vk::ExtExternalMemoryHostFn::name().as_ptr());
         }
         // `VK_KHR_shader_integer_dot_product` is never promoted to core in any
         // Vulkan version, so the extension name must be requested whenever the
@@ -3424,6 +3453,7 @@ mod tests {
             shader_float16: false,
             shader_float64: false,
             external_memory_fd: false,
+            external_memory_host: false,
         }
     }
 

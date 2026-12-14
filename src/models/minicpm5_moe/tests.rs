@@ -170,9 +170,12 @@ fn routing_breaks_rounded_score_ties_by_expert_id() {
 #[test]
 fn nucleus_retains_logits_and_applies_temperature_after_filtering() {
     let logits = [9.0f32.ln(), 0.0, -100.0];
-    assert_eq!(sample(&logits, 1.0, 0.95, 0.8).unwrap(), 0);
-    assert_eq!(sample(&logits, 0.5, 0.95, 0.995).unwrap(), 1);
-    assert_eq!(sample(&logits, f32::MIN_POSITIVE, 0.95, 0.999).unwrap(), 0);
+    assert_eq!(sample(&logits, 1.0, 0, 0.95, 0.8).unwrap(), 0);
+    assert_eq!(sample(&logits, 0.5, 0, 0.95, 0.995).unwrap(), 1);
+    assert_eq!(
+        sample(&logits, f32::MIN_POSITIVE, 0, 0.95, 0.999).unwrap(),
+        0
+    );
 }
 
 #[cfg(feature = "vulkan")]
@@ -493,5 +496,229 @@ fn all_dense_strict_vulkan_skips_expert_executor() {
             (actual - expected).abs() <= 1e-4 + 1e-5 * expected.abs(),
             "{actual} vs {expected}"
         );
+    }
+}
+
+#[test]
+fn top_k_precedes_nucleus_and_temperature() {
+    // ID order and descending score order differ. K=0 disables truncation.
+    let logits = [0.0, 2.0, 1.0];
+    assert_eq!(sample(&logits, 1.0, 0, 1.0, 0.04).unwrap(), 0);
+    assert_eq!(sample(&logits, 1.0, 1, 1.0, 0.99).unwrap(), 1);
+    assert_eq!(sample(&logits, 1.0, 2, 1.0, 0.99).unwrap(), 2);
+    assert_eq!(sample(&logits, 1.0, 2, 0.7, 0.99).unwrap(), 1);
+    assert_eq!(sample(&logits, 1.0, 0, 0.7, 0.99).unwrap(), 2);
+}
+
+#[cfg(all(feature = "vulkan", target_endian = "little"))]
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn device_sampling_handles_ranked_tails_repetition_and_invalid_scores() {
+    use crate::vulkan::ops::{
+        f32_region, DeviceSampling, Qwen3Ops, RepetitionUpdate, SamplingRegions, TokenCommands,
+    };
+    let context = crate::vulkan::leaked_test_context();
+    for vocab in [1, 19, 129, 513, 2051, 130_560] {
+        let mut cursor = 0;
+        let logits = f32_region(&mut cursor, vocab).unwrap();
+        let output = f32_region(&mut cursor, 2).unwrap();
+        let scratch = SamplingRegions::new(&mut cursor, vocab).unwrap();
+        let ops = Qwen3Ops::new_with_size(context, cursor, 1).unwrap();
+        let run = |values: &[f32], step: DeviceSampling, sticky: u32| {
+            ops.write_f32(logits, values).unwrap();
+            ops.write_f32(output, &[f32::from_bits(sticky), f32::NAN])
+                .unwrap();
+            let commands = TokenCommands::begin(context).unwrap();
+            ops.record_sampling(&commands, scratch, logits, output, vocab, step)
+                .unwrap();
+            commands.submit_and_wait().unwrap();
+            let result = ops.read_f32(output, 2).unwrap();
+            (result[0].to_bits(), result[1].to_bits())
+        };
+        let mut values: Vec<f32> = (0..vocab)
+            .map(|i| ((i * 173 % 997) as f32 - 498.0) * 0.025)
+            .collect();
+        values[vocab - 1] = 13.0;
+        let greedy = DeviceSampling {
+            temperature: 0.0,
+            top_k: 0,
+            top_p: 1.0,
+            draw: 0.55,
+            repetition: RepetitionUpdate::Disabled,
+        };
+        for (temperature, top_k, top_p, draw) in [
+            (0.0, 0, 0.95, 0.51),
+            (0.8, 1, 1.0, 0.99),
+            (1.0, 0, 1.0, 0.4321),
+            (0.7, 0, 0.88, 0.3467),
+            (1.8, 15, 0.86, 0.5917),
+            (0.6, 127, 1.0, 0.7103),
+            (0.9, 138, 0.97, 0.9876),
+            (1.2, 1027, 0.75, 0.8412),
+        ] {
+            let step = DeviceSampling {
+                temperature,
+                top_k,
+                top_p,
+                draw,
+                ..greedy
+            };
+            let (status, id) = run(&values, step, 0);
+            assert_eq!(status, 0);
+            let expected = sample(&values, temperature, top_k, top_p, draw).unwrap();
+            assert_eq!(
+                id, expected,
+                "{vocab} temp={temperature} k={top_k} p={top_p} draw={draw}"
+            );
+        }
+        if vocab == 130_560 {
+            // The nucleus boundary lies within 1.35e-7 of this CDF.
+            // The GPU must preserve the raw scores for a same-draw replay.
+            let step = DeviceSampling {
+                temperature: 0.7,
+                top_k: 0,
+                top_p: 0.93,
+                draw: 0.3467,
+                ..greedy
+            };
+            assert_eq!(run(&values, step, 0), (0, u32::MAX));
+            let replay = ops.read_f32(logits, vocab).unwrap();
+            assert_eq!(
+                sample(&replay, step.temperature, step.top_k, step.top_p, step.draw).unwrap(),
+                sample(&values, step.temperature, step.top_k, step.top_p, step.draw).unwrap()
+            );
+        }
+        if vocab == 19 {
+            for (draw, top_p) in [
+                (0.0, 1.0),
+                (1.0 - f64::EPSILON, 1.0),
+                (0.4, 1.0 - f64::EPSILON),
+                (0.4, f64::MIN_POSITIVE),
+            ] {
+                let step = DeviceSampling {
+                    temperature: 1.0,
+                    draw,
+                    top_p,
+                    ..greedy
+                };
+                assert_eq!(run(&values, step, 0), (0, u32::MAX));
+            }
+            values.fill(-1.0);
+            values[1] = -0.0;
+            values[3] = 0.0;
+            assert_eq!(run(&values, greedy, 0), (0, 1));
+            assert_eq!(
+                run(
+                    &values,
+                    DeviceSampling {
+                        temperature: 1.0,
+                        top_k: 2,
+                        draw: 0.3,
+                        ..greedy
+                    },
+                    0
+                ),
+                (0, 3)
+            );
+            // The two equal weights put this draw on the F32 CDF boundary.
+            assert_eq!(
+                run(
+                    &values,
+                    DeviceSampling {
+                        temperature: 1.0,
+                        top_k: 2,
+                        draw: 0.5,
+                        ..greedy
+                    },
+                    0
+                ),
+                (0, u32::MAX)
+            );
+            values[0] = 5.0;
+            values[3] = 4.0;
+            let penalty = |repetition| {
+                run(
+                    &values,
+                    DeviceSampling {
+                        repetition,
+                        ..greedy
+                    },
+                    0,
+                )
+            };
+            assert_eq!(penalty(RepetitionUpdate::Initialize), (0, 0));
+            assert_eq!(
+                penalty(RepetitionUpdate::Token { id: 0, factor: 2.0 }),
+                (0, 3)
+            );
+            assert_eq!(
+                penalty(RepetitionUpdate::Token { id: 3, factor: 2.0 }),
+                (0, 0)
+            );
+            assert_eq!(
+                penalty(RepetitionUpdate::Token { id: 0, factor: 4.0 }),
+                (0, 3)
+            );
+            assert_eq!(penalty(RepetitionUpdate::Initialize), (0, 0));
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                values[18] = bad;
+                assert_eq!(run(&values, greedy, 1).0, 3);
+            }
+        }
+    }
+}
+
+#[cfg(all(feature = "vulkan", target_endian = "little"))]
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn device_sampling_keeps_logits_resident_and_reuses_the_warm_graph() {
+    use super::session::Prediction;
+    use crate::vulkan::ops::{DeviceSampling, RepetitionUpdate};
+    let model = Model::load(Arc::new(tiny_model()), 12).unwrap();
+    let context = crate::vulkan::leaked_test_context();
+    let pool = Arc::new(ComputePool::new(2));
+    let mut cold_submissions = 0;
+    for warm in [false, true] {
+        let mut session = Session::with_device(
+            &model,
+            pool.clone(),
+            ComputePolicy::Vulkan,
+            KvFormat::F16,
+            6,
+            3,
+            Some(context),
+        )
+        .unwrap();
+        let step = DeviceSampling {
+            temperature: 0.0,
+            top_k: 0,
+            top_p: 0.95,
+            draw: 0.8,
+            repetition: RepetitionUpdate::Disabled,
+        };
+        for (index, tokens) in [&[0, 3, 1][..], &[4]].into_iter().enumerate() {
+            let before = context.compute_stats();
+            let prediction = session.predict(tokens, Some(step)).unwrap();
+            let Prediction::Token(id) = prediction else {
+                panic!("GPU returned the full logits");
+            };
+            assert!(id < 12);
+            let after = context.compute_stats();
+            assert_eq!(after.host_read_bytes - before.host_read_bytes, 8);
+            let submitted = after.submissions - before.submissions;
+            if index == 0 {
+                if warm {
+                    assert!(
+                        submitted < cold_submissions,
+                        "warm={submitted} cold={cold_submissions}"
+                    );
+                } else {
+                    cold_submissions = submitted;
+                }
+            } else if !context.is_discrete() {
+                assert_eq!(after.host_write_bytes - before.host_write_bytes, 0);
+                assert_eq!(submitted, 1);
+            }
+        }
     }
 }

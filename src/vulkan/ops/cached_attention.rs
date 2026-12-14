@@ -1,6 +1,6 @@
 use super::{
     as_u32, f32_region, product, row_dispatch, ArenaRegion, Qwen3Ops, TokenCommands, VulkanContext,
-    VulkanError, CACHED_ATTENTION,
+    VulkanError, CACHED_ATTENTION, GATED_CACHED_ATTENTION, GATED_SHORT_ATTENTION,
 };
 use crate::core::scratchpad::KvFormat;
 
@@ -66,6 +66,21 @@ impl CachedAttentionShape {
         self.slots * self.kv_heads * self.dim / (1 + usize::from(self.packed))
     }
 
+    fn paired_heads(self) -> bool {
+        self.dim == 128 && (self.heads / self.kv_heads).is_multiple_of(2)
+    }
+
+    /// A maximum of 32 query/partition pairs, each with a value vector,
+    /// maximum and denominator per head. Layers can alias this with FFN
+    /// scratch because attention has finished before the next projection.
+    pub(crate) fn partial_words(self) -> Result<usize, VulkanError> {
+        if self.paired_heads() && self.window >= 256 {
+            product("partitioned attention", &[32, self.heads, self.dim + 2])
+        } else {
+            Ok(0)
+        }
+    }
+
     fn grids(self, rows: usize, context: &VulkanContext) -> Result<[[u32; 3]; 2], VulkanError> {
         let width = self.kv_heads * self.dim;
         let per_word = 1 + usize::from(self.packed);
@@ -85,6 +100,7 @@ pub(crate) struct CachedAttentionRegions {
     pub(crate) k: ArenaRegion,
     pub(crate) v: ArenaRegion,
     pub(crate) gate: Option<ArenaRegion>,
+    pub(crate) partials: Option<ArenaRegion>,
 }
 
 impl Qwen3Ops<'_> {
@@ -131,6 +147,8 @@ impl Qwen3Ops<'_> {
             (1.0 / (shape.dim as f32).sqrt()).to_bits(),
             1,
             gate_word,
+            0,
+            1,
         ];
         let [append_grid, attention_grid] = shape.grids(rows, self.context)?;
         self.record_linear_dispatch(
@@ -141,6 +159,72 @@ impl Qwen3Ops<'_> {
             append_grid,
         );
         push[15] = 0;
+        if let Some(scratch) = regions
+            .partials
+            .filter(|_| regions.gate.is_some() && shape.paired_heads())
+        {
+            // Pick the algorithm by the visible span of each query, so
+            // crossing the short-window boundary in a batch gives the same
+            // result as appending those rows individually. KV is appended once.
+            const SHORT: usize = 128;
+            let short = if shape.window <= SHORT {
+                rows
+            } else {
+                SHORT.saturating_sub(position).min(rows)
+            };
+            if short > 0 {
+                push[8] = as_u32(short, "short attention rows")?;
+                self.record_linear_dispatch(
+                    commands,
+                    GATED_SHORT_ATTENTION,
+                    self.arena_bindings,
+                    &push,
+                    row_dispatch(short, shape.heads, &self.context.limits)?,
+                );
+                if short == rows {
+                    return Ok(());
+                }
+                let offset = as_u32(short * shape.heads * shape.dim, "attention prefix")?;
+                for i in [0, 3, 16] {
+                    // query, output, gate
+                    push[i] = push[i]
+                        .checked_add(offset)
+                        .ok_or(VulkanError::OutOfMemory)?;
+                }
+                push[6] += push[8];
+                push[8] = as_u32(rows - short, "remaining attention rows")?;
+            }
+            let rows = rows - short;
+            let visible = (position + short + 1).min(shape.window);
+            let parts = (visible / SHORT).min(32 / rows).max(1);
+            if parts > 1 {
+                let words = product(
+                    "attention partitions",
+                    &[rows, parts, shape.heads, shape.dim + 2],
+                )?;
+                push[17] = self.f32_word(scratch, words, "gated attention partials")?;
+                push[18] = parts as u32;
+            }
+            let grid = row_dispatch(rows * parts, shape.heads / 2, &self.context.limits)?;
+            self.record_linear_dispatch(
+                commands,
+                GATED_CACHED_ATTENTION,
+                self.arena_bindings,
+                &push,
+                grid,
+            );
+            if parts > 1 {
+                push[15] = 1;
+                self.record_linear_dispatch(
+                    commands,
+                    GATED_CACHED_ATTENTION,
+                    self.arena_bindings,
+                    &push,
+                    row_dispatch(rows, shape.heads, &self.context.limits)?,
+                );
+            }
+            return Ok(());
+        }
         self.record_linear_dispatch(
             commands,
             CACHED_ATTENTION,
@@ -189,6 +273,7 @@ impl CachedAttention {
             k: f32_region(&mut cursor, shape.cache_words())?,
             v: f32_region(&mut cursor, shape.cache_words())?,
             gate: None,
+            partials: None,
         };
         Ok(Self {
             ops: Qwen3Ops::new_with_size(context, cursor, 1)?,
@@ -236,5 +321,96 @@ impl CachedAttention {
         self.last_start = position;
         self.position = position + rows;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn gated_cached_attention_handles_causal_tails_partitions_and_wrapped_kv() {
+        const DIM: usize = 128;
+        const HEADS: usize = 4;
+        const KV: usize = 2;
+        const BATCH: usize = 7;
+        let context = crate::vulkan::leaked_test_context();
+        for format in [KvFormat::F32, KvFormat::F16] {
+            let shape =
+                CachedAttentionShape::new(2048, BATCH, Some(519), HEADS, KV, DIM, format).unwrap();
+            let mut size = 0;
+            let mut regions = CachedAttentionRegions {
+                q: f32_region(&mut size, HEADS * DIM * BATCH).unwrap(),
+                new_k: f32_region(&mut size, KV * DIM * BATCH).unwrap(),
+                new_v: f32_region(&mut size, KV * DIM * BATCH).unwrap(),
+                output: f32_region(&mut size, HEADS * DIM * BATCH).unwrap(),
+                k: f32_region(&mut size, shape.cache_words()).unwrap(),
+                v: f32_region(&mut size, shape.cache_words()).unwrap(),
+                gate: Some(f32_region(&mut size, HEADS * DIM * BATCH).unwrap()),
+                partials: None,
+            };
+            let scratch = f32_region(&mut size, shape.partial_words().unwrap()).unwrap();
+            let ops = Qwen3Ops::new_with_size(context, size, 1).unwrap();
+            let values = |n: usize, seed: usize| -> Vec<f32> {
+                (0..n)
+                    .map(|i| ((i * seed % 257) as f32 - 128.0) / 79.0)
+                    .collect()
+            };
+            let cache = |seed| -> Vec<f32> {
+                let data = values(shape.slots * KV * DIM, seed);
+                if shape.packed {
+                    data.chunks_exact(2)
+                        .map(|pair| {
+                            let lo = crate::ops::f32_to_f16(pair[0]) as u32;
+                            let hi = crate::ops::f32_to_f16(pair[1]) as u32;
+                            f32::from_bits(lo | hi << 16)
+                        })
+                        .collect()
+                } else {
+                    data
+                }
+            };
+            ops.write_f32(regions.k, &cache(37)).unwrap();
+            ops.write_f32(regions.v, &cache(11)).unwrap();
+            ops.write_f32(regions.q, &values(BATCH * HEADS * DIM, 53))
+                .unwrap();
+            ops.write_f32(regions.gate.unwrap(), &values(BATCH * HEADS * DIM, 5))
+                .unwrap();
+            ops.write_f32(regions.new_k, &values(BATCH * KV * DIM, 47))
+                .unwrap();
+            ops.write_f32(regions.new_v, &values(BATCH * KV * DIM, 3))
+                .unwrap();
+            for (position, rows) in [
+                (0, 1),
+                (0, 7),
+                (124, 7),
+                (127, 1),
+                (128, 1),
+                (190, 7),
+                (255, 1),
+                (522, 7),
+                (1051, 1),
+            ] {
+                let n = rows * HEADS * DIM;
+                let mut run = |partials| {
+                    regions.partials = partials;
+                    ops.write_f32(regions.output, &vec![f32::NAN; n]).unwrap();
+                    let commands = TokenCommands::begin(context).unwrap();
+                    ops.record_cached_attention(&commands, shape, regions, position, rows)
+                        .unwrap();
+                    commands.submit_and_wait().unwrap();
+                    ops.read_f32(regions.output, n).unwrap().to_vec()
+                };
+                let reference = run(None);
+                let actual = run(Some(scratch));
+                for (i, (a, b)) in actual.iter().zip(reference).enumerate() {
+                    assert!(
+                        (a - b).abs() < 5e-6,
+                        "{format:?} at {position}, value {i}: {a} vs {b}"
+                    );
+                }
+            }
+        }
     }
 }
