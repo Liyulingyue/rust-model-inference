@@ -128,7 +128,7 @@ AdaLN 的 gate 是 **per-channel** 的——一个 block 里所有 token 看到�
 直接用结果。**`tanh` 是纯函数，所以这只改变调用次数、不改变结果**——算术逐位不变，
 单元测试 `the_hoisted_gate_matches_the_per_row_form_for_every_row` 断言了这一点。
 
-同会话交替 A/B（同一台 aarch64 GB10 主机，NVIDIA 驱动 580.173.02，Vulkan 1.4.312，
+同会话交替 A/B（同一台主机，NVIDIA 驱动 580.173.02，Vulkan 1.4.312，
 `release-fast`，512×512 / 8 步 / seed 42 / `--threads 8` / `--gpu`；base 与优化版
 两个二进制逐轮交替，四轮）：
 
