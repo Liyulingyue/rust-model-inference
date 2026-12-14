@@ -595,19 +595,10 @@ impl<'model> Qwen3Session<'model> {
                             }
                             Ok(Some(gpu)) => {
                                 if kv_format == KvFormat::F32 {
-                                    // The device reduces the F32 attention in
-                                    // another order than the CPU's, so its
-                                    // logits differ in the last bits. Say so
-                                    // once, with the measured size of the
-                                    // difference.
-                                    eprintln!(
-                                        "[GPU] Qwen3 Vulkan: F32 KV cache on the device. The device \
-                                         reduces the F32 attention in another order than the CPU \
-                                         (float addition is not associative), so the logits differ \
-                                         in the last bits: measured relative L2 ~1.3e-2 against \
-                                         the CPU reference, inside the model contract. \
-                                         --kv-cache f16 is the bitwise identical device path."
-                                    );
+                                    // The device reduces the F32 attention in the CPU's order, so
+                                    // its logits and its KV cache are the CPU's bit for bit. The ops
+                                    // says so when it enables that order; the cache format is the
+                                    // session's business.
                                 }
                                 (Some(gpu), false)
                             }
