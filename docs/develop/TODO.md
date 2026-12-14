@@ -4009,7 +4009,7 @@ DSpark 行与 `tools/oracle/dspark/README.md`。若结论是「设备更快」�
 `tools/converter/cohere_transcribe/` 已合进本仓库（PR #351）：BF16/F16/F32/Q8_0/
 Q4_0/Q4_K 六格式真权重 CPU CLI + JSON HTTP 通过，官方 28 样本 × 2 模式 56/56；
 Auto 的 Vulkan 共享投影在本机 NVIDIA GPU 上真的跑起来且文本与 CPU 一致。
-nano 档（PR #356）也已接通：转换器按 `config.json` 哈希识别档位并写进
+nano 档（PR #385）也已接通：转换器按 `config.json` 哈希识别档位并写进
 `cohere_asr_v2.profile`，运行时按档位校验形状。
 剩下三块。
 
@@ -4056,7 +4056,7 @@ nano 档（PR #356）也已接通：转换器按 `config.json` 哈希识别档�
 
 **待做**（各一个 PR，不要混在一起）：
 
-1. ~~**nano profile**~~ ✅（PR #356）：转换器按 `config.json` 哈希识别 nano
+1. ~~**nano profile**~~ ✅（PR #385）：转换器按 `config.json` 哈希识别 nano
    （enc 24 层 / 768 宽 / FFN 2304、dec 4 层 / 1024 宽）并把档位写进 GGUF metadata
    `cohere_asr_v2.profile`；运行时的契约校验从「写死 2.0」改成「按 metadata 里的
    档位校验」。nano 档 BF16 973,663,552 B，CPU CLI 与 multipart / base64 JSON HTTP
@@ -4076,6 +4076,6 @@ nano 档（PR #356）也已接通：转换器按 `config.json` 哈希识别档�
 各有一次 CLI + HTTP 记录；Auto 的选择规则写进文档与代码注释，并有本机 CPU/设备对照
 数字支撑。
 
-**关联**：PR #351、PR #356、`docs/usage/cohere-transcribe.md`、`docs/develop/COHERE_TRANSCRIBE.md`、
+**关联**：PR #351、PR #385、`docs/usage/cohere-transcribe.md`、`docs/develop/COHERE_TRANSCRIBE.md`、
 `tools/oracle/cohere_transcribe/{validation.md,coverage.json}`、
 `tools/converter/cohere_transcribe/`。
