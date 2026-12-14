@@ -24,13 +24,16 @@ done < "$source_checks"
 
 python3.12 -m venv "$work/venv"
 py="$work/venv/bin/python"
-"$py" -m pip install 'transformers==5.25.0' 'torch==2.15.0' 'torchvision==0.29.2' \
-  'gguf==0.19.0' 'numpy==2.5.5' 'pillow==13.0.0' 'tokenizers==0.23.3' \
-  'safetensors==0.8.0' 'sentencepiece==0.2.3'
+"$py" -m pip install --index-url https://download.pytorch.org/whl/cpu \
+  'torch==2.15.0' 'torchvision==0.29.2'
+"$py" -m pip install 'transformers==5.25.0' 'gguf==0.19.0' 'numpy==2.5.5' \
+  'pillow==13.0.0' 'tokenizers==0.23.3' 'safetensors==0.8.0' 'sentencepiece==0.2.3'
 
 cargo build --locked --profile release-fast --features vulkan,parity-trace \
   --bin rust-model-inference --bin rust-model-server
 ```
+
+`torch` and `torchvision` must come from the same index. Installing `torch` from the CPU wheel and `torchvision` from PyPI mixes two libtorch builds and the `torchvision::nms` operator goes missing, which makes `transformers` fail to import `AutoProcessor`.
 
 For CPU-only validation use `--features parity-trace` and loop over `cpu` below. The macOS device test used the Vulkan Loader 1.4.363 and the MoltenVK 1.4.2 hardware driver. Install or unpack them in the workspace and point these variables at their locations. Run the binaries directly or launch them from the Python harness so macOS preserves the library search path.
 
@@ -41,7 +44,16 @@ export VK_DRIVER_FILES="$work/vulkan/molten-vk/1.4.2/etc/vulkan/icd.d/MoltenVK_i
 
 ## Run the matrix
 
-Generate small synthetic documents. The recorded fixtures were rendered with Pillow 13.0.0 / FreeType 2.14.3 and Menlo Regular (face 0 of `Menlo.ttc`, SHA-256 `f2d400484a6aace67980730ec0a9ef24ce9e535a2604f118e6fdc2510021b85f`). Another font can be used to compare new runs against freshly generated references. The recorded `ocr.png` SHA-256 is `da61b2133f7839a0079f81a855a282e94f8767637b14d2ab29308a0552ea21d2`.
+Generate small synthetic documents. The recorded fixtures were rendered with Pillow 13.0.0 / FreeType 2.14.3 and Menlo Regular (face 0 of `Menlo.ttc`, SHA-256 `f2d400484a6aace67980730ec0a9ef24ce9e535a2604f118e6fdc2510021b85f`). Another font can be used to compare new runs against freshly generated references. The recorded `ocr.png` SHA-256 is `da61b2133f7839a0079f81a855a282e94f8767637b14d2ab29308a0552ea21d2`; it identifies that Menlo, Pillow and FreeType combination only, so it will not match a Linux render. `Menlo.ttc` ships with macOS only.
+
+When a different font is used, the acceptance gates still apply, but the recorded values split into two groups:
+
+| Quantity | Depends on the font | Recorded value |
+| --- | --- | --- |
+| Normalized pixel max-abs error, `spotting` fixture | no | `5.92e-8` |
+| Normalized pixel max-abs error, `resize` fixture | no | `0.00784319` |
+| Logit rRMSE, `resize` fixture | yes | `7.05e-5` on the M4 |
+| Logit rRMSE, model-card image | no, the image is downloaded | `1.13e-4` on the M4 |
 
 ```bash
 "$py" "$oracle/fixtures.py" "$work/fixtures" /System/Library/Fonts/Menlo.ttc

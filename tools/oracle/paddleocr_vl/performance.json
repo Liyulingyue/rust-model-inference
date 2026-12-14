@@ -497,5 +497,61 @@
       "control": {"cli_total_submissions": 596, "bytes_per_greedy_decision": 413696},
       "after": {"cli_total_submissions": 29, "vision_submissions": 9, "decoder_submissions": 19, "device_initialization_submissions": 1, "bytes_per_greedy_decision": 4, "bytes_for_intermediate_prefill_chunk": 0, "prefill_chunk_rows": [128, 29]}
     }
+  },
+  "second_vendor_nvidia_gb10": {
+    "date": "2026-12-12",
+    "host": {
+      "cpu": "20 aarch64 cores",
+      "ram_gib": 121,
+      "gpu": "NVIDIA GB10",
+      "arch": "aarch64",
+      "driver": "580.173.02",
+      "vulkan": "1.4.312"
+    },
+    "runtime": {"rust_profile": "release-fast", "features": "vulkan,parity-trace", "checkpoint": "original BF16 safetensors"},
+    "case": {
+      "small_image": "448x252 invoice crop",
+      "large_image": "1200x900 model-card page",
+      "prompt": "OCR:",
+      "threads": 4
+    },
+    "method": "Whole-process CLI wall clock in seconds including startup, weight loading, image preprocessing and greedy generation; medians over three trials. Warm HTTP figures are medians over three serial requests after the first, with one resident server per policy; the server handles one request at a time and answers 429 while busy. The trial lists were not retained, so only the medians and, for the noisy CPU rows, the observed range are recorded. The host was shared with an unrelated service holding 81.6 GiB of the unified memory, which makes the large-image CPU rows noisy; the Vulkan rows are unaffected. The CLI Vulkan path does not depend on the host thread count, so its 4-thread and 10-thread figures differ only by run-to-run noise.",
+    "cli_seconds": {
+      "small_image_448x252": {
+        "cpu_4_threads": 5.54,
+        "cpu_10_threads": 3.23,
+        "vulkan_4_threads": 2.70,
+        "vulkan_10_threads": 2.71
+      },
+      "large_image_1200x900": {
+        "cpu_4_threads": 119.7,
+        "cpu_10_threads": 72.0,
+        "cpu_20_threads": 89.0,
+        "vulkan_4_threads": 10.77
+      }
+    },
+    "warm_http_seconds": {
+      "small_image_448x252": {
+        "cpu_json": 5.22,
+        "cpu_sse": 4.81,
+        "vulkan_json": 0.96,
+        "vulkan_sse": 0.956
+      },
+      "large_image_1200x900": {
+        "cpu_json": 143.8,
+        "cpu_sse": 134.4,
+        "vulkan_json": 10.18,
+        "vulkan_sse": 9.03
+      }
+    },
+    "warm_http_seconds_range": {
+      "large_image_1200x900": {
+        "cpu_json": [110.9, 153.8],
+        "cpu_sse": [119.7, 147.0]
+      }
+    },
+    "peak_rss_gib": {"cpu": 1.73, "vulkan": 3.67},
+    "strict_vulkan_submissions": {"invoice": 67, "model_card": 142},
+    "notes": "Submission counts differ from the Apple M4 rows above because dense_resident_batch_layers in src/vulkan.rs gives the Apple vendor id one submission per chunk for floating-point projections and every other vendor three. The prompt IDs, positions, logits and generated IDs are identical."
   }
 }
