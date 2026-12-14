@@ -119,31 +119,56 @@ Python bridge, asset hashes, a synthetic observation and parity commands.
   and keep activations in F32. BF16 rounds activations at the model's graph
   boundaries. For BF16 projections below 16,384 output elements, strict
   Vulkan uses the device dot reduction on hosts with NEON or AVX2/FMA.
-  The Q4_0 path can tile across 32 tokens and 64 output channels. Smaller
-  inputs continue to use the shared weight-only kernel.
-- CPU uses the shared SIMD and thread pools. Vulkan dispatches projections
-  and noncausal attention. The host handles rotary embedding, normalization,
-  elementwise updates, and Euler state. Vulkan stages one block at a time.
-  Auto uses the CPU for small projections, when the device is unavailable, or
-  for attention that exceeds the device's capacity.
-- Strict Vulkan requires enough device storage-buffer range for the largest
-  projection (340 MiB in F32 or 170 MiB in BF16/F16) and support for the shared
-  online attention kernel. The transient attention buffer depends on the
-  number of valid tokens and can reach 400 MiB at the Base row limits.
-  The runtime reports the required and available capacity when exceeded.
-  Weight transfers limit GPU throughput on the measured 16 GiB M4 host.
-  The same-host native BF16 two-step CLI took 205.5 s on CPU with the
-  external drive. The official PyTorch CPU sample took 184.6 s excluding
-  model load. After staging the BF16 GGUF on internal SSD, strict Vulkan
-  took 243.6 s on CLI and 220.5 s over HTTP.
-  With Q4_0 storage, the Rust CLI took 77.4 s on CPU, 148.6 s in Auto and 256.3 s
-  in strict Vulkan. The official CPU graph using independently decoded Q4_0
-  weights took 245.8 s. These timings include concurrent host workloads.
-  The F32 GGUF passed CPU, Auto and strict Vulkan on two-step requests when
-  staged on the internal SSD. The first external-drive run hit device and
-  HTTP timeouts.
-  The [performance record](../../tools/oracle/motubrain2/performance.json)
-  includes the other formats and the full observation replay.
+  For these projections the choice is made before splitting the input into
+  tiles or combining several timesteps. BF16 WAM attention retains sequential
+  F32 normalization for heads up to 128 channels.
+- Q4_0 keeps F32 activations. The CPU uses direct register decoding for one
+  to eight rows and reuses panels for larger batches on NEON and AVX2/FMA.
+  It widens each 32-element partial sum to F64 before combining blocks.
+  Vulkan uses 8- or 32-row tiles across 64 output channels on supported
+  devices, with a generic weight-only kernel available as a fallback.
+
+## Device memory and execution
+
+With a compatible Vulkan device, Auto and strict Vulkan use the same WAM
+graph. It uploads the conditioning, masks, initial F32 state and RoPE
+coefficients once per request. Projections, attention, RMSNorm, RoPE,
+SiLU, residuals, gates and Euler steps operate in a shared device arena.
+Only the final state is read back, except when a parity trace requests
+intermediate outputs. Time projections, modulation and geometry K/V can
+be reused within a request. They are recomputed for the next request.
+
+The runtime chooses a tile up to the full input length, subject to the
+available heap and storage-buffer range. It can shrink scratch space and
+drop optional tables. The weight budget is sampled again at each step
+using `VK_EXT_memory_budget` where available. Without the extension,
+the planner uses 75% of the relevant heap less live allocations. It
+reserves 5% of the remaining space and, when needed, room for a streaming
+stage. The cache can hold every projection on a sufficiently large device.
+With less memory, a stable subset of reused matrices stays pinned while
+the rest stream through reusable staging buffers. The HTTP service retains
+the cache for requests with the same input shape and step count.
+
+The first pass measures the input, transformer blocks and output stages.
+Later passes combine short resident stages. A stage with transient weights
+or pending device copies ends a batch. Layer traces force a boundary after
+each block. Discrete devices record weight copies together with compute.
+On unified memory the host writes into mapped allocations.
+
+Set `RMI_COMPUTE_TRACE=1` to inspect the selected plan, per-step cumulative
+uploads, hits, resident bytes, command submissions and fence times.
+`RMI_MOTUBRAIN_CACHE_MIB` optionally caps pinned weights for experiments.
+Unset it for automatic sizing. Zero disables retention of projection weights
+while keeping the device activations and packed constants.
+
+If the arena cannot fit, the runtime can still run tiled projections and
+attention with host updates. Strict Vulkan requires storage-buffer range
+for the largest projection (340 MiB in F32 or 170 MiB in BF16/F16) and
+the shared online attention kernel. Tiled attention can require up to
+400 MiB at the Base row limits. The runtime reports the required and
+available capacity when a request exceeds that limit. Auto also permits
+CPU fallback. The [performance record](../../tools/oracle/motubrain2/performance.json)
+separates short tests from the full observation replay.
 
 The three-camera fixture is synthetic and uses the published robot profile.
 Q4_0 passed the default 30-step replay with encoded inputs on strict Vulkan

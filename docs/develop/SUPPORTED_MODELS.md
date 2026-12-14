@@ -198,6 +198,8 @@ AuK Base/Flash 的 F16/Q8_0 投影与原生 Qwen 文本入口见 [AuK 实机记�
 
 `motubrain2` 使用 `src/models/motubrain2/` 的 WAM 主干和采样器。专用 CLI 与服务端入口接收预编码观测或 Astribot S1 图像、指令、相机外参与状态。两种输入均返回视频 latent 和动作数组，原生观测另返回解码动作和可选的 PNG 视频帧。配置和采样参数来自原始模型目录或 GGUF 元数据。
 
+Vulkan 可在同一设备缓冲区中完成 WAM 的各层计算和 Euler 更新。每步重新查询权重所在堆的可用预算，够用时保留全部投影权重，空间紧张时保留可反复使用的一部分。相同形状和步数的 HTTP 请求可共用权重缓存。原始观测的 Wan 编解码仍需 CPU 支持。详见[执行策略](MOTUBRAIN2.md#device-memory-and-execution)。
+
 `aion_instruct` 由 `src/models/aion/` 实现，接入通用文本生成和 JEV。GGUF 内嵌官方 ByteLevel tokenizer 与 chat template，保留逐层注意力类型和两套 RoPE 参数。
 
 `timestral` 使用独立的 `src/models/timestral/` 配置、张量契约和概率预测图，由主 CLI 的 `--timestral-request` 入口分发，不进入文本模型/Tokenizer 路径。

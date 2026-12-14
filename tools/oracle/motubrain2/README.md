@@ -127,8 +127,87 @@ for format in f32 f16 bf16 q8_0 q4_0 q4_1 q4_k q5_k q6_k native; do
       --compute "$policy" --threads 2 --reference "$P/tiny-ref-$format.json" --gate "$gate"
   done
 done
-.venv/bin/python -m pytest -q tools/oracle/motubrain2
+.venv/bin/python -m pytest -q --import-mode=importlib tools/oracle/motubrain2
 ```
+
+## Cache, batching and precision checks
+
+Run the optional device tests after creating the tiny bundle and all references
+above. The tests change the conditioning on a warm server, resize the arena,
+enable per-block traces and exercise both uniform and shifted Euler updates.
+
+```bash
+RMI_MOTUBRAIN_TEST_VULKAN=1 .venv/bin/python -m pytest -q \
+  --import-mode=importlib tools/oracle/motubrain2
+CARGO_PROFILE_RELEASE_FAST_LTO=off cargo test --locked --profile release-fast \
+  --features vulkan,parity-trace --lib -- --ignored --test-threads=1 --nocapture \
+  tiled_q4_0_weight_only_handles_grouped_and_partial_tiles \
+  two_device_projections_share_a_fence_and_recycle_full_descriptors \
+  streaming_rewrites_mapped_buffers_and_batches_device_copies \
+  tiled_q4_0_projection_cost
+```
+
+To test full residency with less device memory, extract original BF16 blocks
+0 and 23 plus the input and output modules. Use a new directory. The fixture
+remaps the bridge and geometry inputs, preserving the asymmetric last block.
+The reference must use this same slice. The production loader has no layer
+selection option.
+
+```bash
+SLICE="$P/blocks-0-23"
+.venv/bin/python -m tools.oracle.motubrain2.compare layers \
+  "$MODEL" "$P/base-request.json" "$SLICE" 0 23
+.venv/bin/python -m tools.oracle.motubrain2.compare reference \
+  "$SLICE" "$SLICE/request.json" "$P/layers-reference.json" \
+  --official "$P/official" --threads 4 --trace "$P/layers-reference.npz"
+for limit in default 512 0; do
+  (
+    unset RMI_MOTUBRAIN_CACHE_MIB
+    if [ "$limit" != default ]; then export RMI_MOTUBRAIN_CACHE_MIB="$limit"; fi
+    .venv/bin/python tools/oracle/motubrain2/smoke.py \
+      "$SLICE" "$SLICE/request.json" "$P/layers-$limit" --compute vulkan \
+      --threads 4 --reference "$P/layers-reference.json" --gate bf16
+  )
+done
+RMI_PARITY_TRACE="$P/layers.jsonl" \
+RMI_PARITY_FILTER=motubrain2.block.video,motubrain2.block.action,motubrain2.block.text \
+  target/release-fast/rust-model-inference --model "$SLICE" --compute vulkan \
+  --threads 4 --world-action-request "$SLICE/request.json" > "$P/layers.json"
+.venv/bin/python -m tools.oracle.motubrain2.compare trace-diff \
+  "$P/layers-reference.npz" "$P/layers.jsonl"
+```
+
+Read `cli.graph` and `http.graph` in the smoke reports. The plan shows the
+chosen tile, initial budget and whether all weights are expected to fit. Step
+counters accumulate within a request. Verify full retention with zero streamed
+weights and no increase in uploads after the first step. A warm request of
+the same shape should need no new projection uploads in this case. Device
+counters include startup and other work in the process. The byte counts
+measure writes to buffers, including mapped memory on unified devices.
+
+To compare two HTTP requests without restarting the service, start
+`RMI_COMPUTE_TRACE=1 target/release-fast/rust-model-server --model "$SLICE" --compute vulkan --threads 4 --host 127.0.0.1 --port 8091`.
+In a second terminal, set the same `P` and `SLICE` variables and run
+
+```bash
+for run in cold warm; do
+  curl --fail --silent --show-error -H 'Content-Type: application/json' \
+    --data-binary "@$SLICE/request.json" -o "$P/$run.json" -w '%{time_total}\n' \
+    http://127.0.0.1:8091/v1/world/actions
+  .venv/bin/python tools/oracle/motubrain2/smoke.py \
+    "$SLICE" "$SLICE/request.json" "$P/layers-$run" --compute vulkan \
+    --skip-cli --http-output "$P/$run.json" --reference "$P/layers-reference.json" --gate bf16
+done
+```
+
+Inspect the server's two sets of counters separately. The output-only scoring
+commands validate predictions and cannot infer the backend from the JSON.
+
+On a host sharing memory with other tasks, the full 24-block measurements
+can use `RMI_MOTUBRAIN_CACHE_MIB=512` in front of each smoke command.
+This only caps the retained projection weights. A zero cap still permits
+in-flight buffers, constant vectors and a resident activation arena.
+Leave the variable unset for normal inference and large-device tests.
 
 ## Offline Astribot S1 bridge
 
