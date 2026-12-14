@@ -556,12 +556,17 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       **第二步（再优化）仍在**：dispatch 开销、批量、权重常驻与上传、文本塔 GPU 效率；
       本机 GPU 对 9B 文本塔慢 2 倍，GPU 的真正收益在批量与长上下文。
       顺带：改用 `Weight` 后 `qwen3::vision::matmul_f32_weight` 已退回私有。
-      **第二步（优化）仍在，且第一步不是"激活常驻"**：trace 把 27.6s 全部解释掉了 ——
+      **第二步（优化）仍在，且第一步不是"激活常驻"**：trace 曾把 27.6s 全部解释成
       `GpuLinear` 的 runtime 缓存按**权重指针**分桶（`src/ops/kernel/vulkan.rs`），每个权重
       都要重建一次管线，实测 **213ms/次 × 131 个权重 = 27.9s**（≈100%）；fence 只有
       2.5ms × 229 = 0.57s，host↔device 传输 2.7GB ≈ 30ms，都不是瓶颈。
       塔的权重只有约 6 种形状 → 把缓存键改成 `(format, n_in, n_out, tile_rows)` 共享，
-      创建次数从 131 降到个位数，预期 27.6s → ~2s。详见 **TODO-049**。之后才轮到 fence 批处理
+      创建次数从 131 降到个位数，预期 27.6s → ~2s。详见 **TODO-049**。
+      ⚠ **2026-12-14：这个预期没有兑现，理由见 TODO-049** —— 共享 runtime 在 aarch64
+      GB10 上实测**时间不变**（稳态 25.43 vs 25.44 s），因为那 26 s 的主体是
+      **host↔device 的 2.76 GB 来回**（塔被劈成「线性投影在设备、注意力在 CPU」），
+      不是 runtime 创建。共享 runtime 剩下的价值是**显存**（3.89 → 1.75 GB）。
+      之后才轮到 fence 批处理
       （`BatchedLinearRuntime::with_output_slots` + `run_group_gpu` 已支持一层的多个 matmul
       进一个 command buffer）与激活常驻。另外本机 GPU 对 9B 文本塔反而慢 2 倍
       （dispatch 开销占比高），批量/长上下文才是 GPU 的强项。
@@ -3051,10 +3056,45 @@ arch 的**文本路**真的可用：
 
 ### TODO-049: `GpuLinear` 的 runtime 缓存按**权重指针**分桶，多权重模型按权重数付管线创建费
 
-**状态：HOLD ON（2026-12-09）**：形状共享 runtime 已实现、测试通过；RTX 3060 Ti 上
+**状态：HOLD ON（2026-12-09 起）**：形状共享 runtime 已实现、测试通过；RTX 3060 Ti 上
 ZDT Q4_K_M 的真实 old-main/PR A/B 没有可测收益（旧/新 prefill、decode 均在噪声内）。
 保留为 aarch64 / EG2 等 runtime 创建昂贵平台的参考实现；只有目标平台真实测到
 首请求/prefill 收益后再合并。fence 批处理、EG2/aarch64 计时仍待。
+
+**2026-12-14：aarch64 上也测了（`.12`，20 核 NVIDIA GB10 统一内存，驱动 580.173.02，
+Vulkan 1.4.312），结论是「也没有速度收益」，所以 hold 的条件没有满足。**
+
+| 测量（ZDT Q4_K_M + BF16 mmproj，512×512，`release-fast --features vulkan`） | main（per-weight） | PR #342（按形状共享） |
+| --- | ---: | ---: |
+| oracle 测试的 vision projection（首投影） | 26.78 s | 27.16 s（**慢 1.4%**） |
+| 同进程内第二、第三次投影（稳态） | 25.43 s | 25.44 s（**相同**） |
+| CLI 端到端 42 token（ABBA 顺序，各 6 次，device） | 12.94 s | 13.08 s（**慢 1.1%**） |
+| CLI 端到端 42 token（同上，CPU） | 10.70 s | 10.63 s（噪声内） |
+| **设备显存 live / peak** | **3.89 GB** | **1.75 GB** |
+| `static_upload_bytes` / `host_write` / `host_read` | 1.64 / 1.21 / 1.55 GB | 相同 |
+| submissions | 229 | 229 |
+
+⇒ **没有速度收益，但有 2.14 GB 的显存收益**（131 个 ~21 MB 的 per-weight arena
+塌成几个共享的）。这条价值是**容量**，不是速度 —— 3060 Ti（8 GB）上 ZDT 的设备占用
+本来就在上限附近。**PR 的正文应该按这个口径说，而不是按「省时间」说。**
+
+⇒ **本条记的那个账是错的，而且被 PR 自己证伪。** 「runtime 创建 213ms × 131 个权重
+= 27.9s（~100%）」这个说法，PR 做的正是**把那 131 次创建压成个位数** ——
+而时间**纹丝不动**（稳态 25.43 vs 25.44 s）。创建从来不是那 26 s。
+同一张表里另两行也站不住：「权重上传 1.64GB ≈ 1.3ms」是 1.26 TB/s，
+「host/device 流量 2.76 GB ≈ 30ms」是 90 GB/s。
+
+⇒ **那 26 s 到底在哪**（`RUST_GPU_SUBMIT_TRACE=1` + `ComputeStats`）：
+**GPU 只执行了 0.70 s** —— 229 次提交、`wait_for_fences` 合计 701ms（3.06ms/次），
+占稳态 25.45 s 的 **2.7%**。其余 97% 在 host 侧：每次投影 1.21 GB 激活暂存 +
+1.55 GB 结果读回（合计 2.76 GB，正是本条自己记的那个数），加上第一次的 1.64 GB
+权重上传。**根源是塔被劈成两半**：线性投影在设备上，注意力/归一化/softmax 仍在 CPU
+（`backend=partial mode=mmproj`），于是每一块的中间结果都在 host↔device 之间来回。
+CPU 路径同样要 28.9 s（它没有上传，也没有跨边界）—— **两条路径卡在同一个地方**。
+
+⇒ **下一步的杠杆不是「少几次 dispatch / 少几个 runtime」，而是别把塔劈开**：
+整座塔留在设备上（或把中间的归约也搬上去），把 2.76 GB 的来回消掉。
+在那之前，共享 runtime 值得保留的理由是**显存**（3.89 → 1.75 GB），不是时间。
 
 > **2026-11-06 补充（EmbeddingGemma-2）**：同一根因在 EG2 上更明显。EG2 的文本塔
 > 有 24 层 × 约 6 个权重 = 约 145 个投影，每个都重建一次 `BatchedLinearRuntime`，
@@ -3075,6 +3115,14 @@ ZDT Q4_K_M 的真实 old-main/PR A/B 没有可测收益（旧/新 prefill、deco
 | fence 延迟 | 2.5ms × 229 次 submission = 0.57s | 2% |
 | host↔device 传输 | 写 1.21GB + 读 1.55GB ≈ 30ms | 0.1% |
 | 权重上传 | 1.64GB ≈ 1.3ms | ~0% |
+
+> **2026-12-14 更正：这张表的三行都不对（aarch64 GB10 上实测）。**
+> 「runtime 创建」那行被 **PR #342 自己证伪** —— 它做的正是把 131 次创建压成个位数，
+> 而时间**一点没变**（稳态 25.43 vs 25.44 s）；同一台机器上 GPU 只执行了
+> **0.70 s**（229 次提交，`wait_for_fences` 701ms），**97% 在 host 侧**。
+> 「权重上传 1.64GB ≈ 1.3ms」是 1.26 TB/s，不成立。
+> 「host/device 流量 2.76 GB ≈ 30ms」是 90 GB/s，也不成立 —— 那 2.76 GB 的来回
+> 就是那 26 s 的主体。**账要重做，方向是「别把塔劈开」，不是「少建 runtime」。**
 
 `BatchedLinearRuntime::new` → `Qwen3Ops::new_with_size` 每次都要建管线/描述符，
 **实测 213ms/次**（`BatchedLinearRuntime::new(ctx, 1034, 1280, 3840, 2)` 连建 10 次 = 2.13s）。
@@ -3139,8 +3187,10 @@ if state.as_ref().is_none_or(|cached| {
 **待办**：
 
 1. 把 runtime 缓存的键从权重指针改成 `(format, n_in, n_out, tile_rows)`，进程级共享
-   （管线与权重无关，权重是 dispatch 时绑定的 buffer）。预计 ZDT 视觉投影
-   27.6s → **~2s**，创建次数 131 → 个位数。**已完成**。
+   （管线与权重无关，权重是 dispatch 时绑定的 buffer）。原预期是 ZDT 视觉投影
+   27.6s → **~2s**，创建次数 131 → 个位数。**机制已完成，但预期没有兑现**：
+   2026-12-14 在 aarch64 GB10 上实测，时间**不变**（稳态 25.43 vs 25.44 s），
+   因为那 26 s 不是 runtime 创建。实测到的收益是**显存 3.89 → 1.75 GB**。
 2. 缓存要挂在比 `GpuLinear` 更外层的地方（`GpuLinear` 是 per-weight 的），且要考虑
    `descriptor_capacity` / `output_slots` 也进键。**已完成**。
 3. 改完要复核：共享 runtime 的并发安全性（多个 `Weight` 同时用同一 runtime）、显存
