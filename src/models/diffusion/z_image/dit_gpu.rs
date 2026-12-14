@@ -191,13 +191,17 @@ impl Layout {
             q4_1_input_sums: take((rows * (FFN_WIDTH / 32) as f64) as usize * 4)?,
             q8k: take((rows * FFN_WIDTH as f64) as usize)?,
             q8k_scales: take((rows * (FFN_WIDTH / 32) as f64) as usize * 4)?,
+            // The keys and the values are F16 values -- the projection that
+            // produced them was an F16 one, so they were rounded when they
+            // were written -- and the cache keeps them in that width. Two per
+            // word.
             kv_cache_k: take(if with_attention {
-                (rows * HIDDEN as f64) as usize * 4
+                (rows * HIDDEN as f64) as usize * 2
             } else {
                 0
             })?,
             kv_cache_v: take(if with_attention {
-                (rows * HIDDEN as f64) as usize * 4
+                (rows * HIDDEN as f64) as usize * 2
             } else {
                 0
             })?,

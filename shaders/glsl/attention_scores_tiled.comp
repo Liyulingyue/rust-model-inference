@@ -43,6 +43,8 @@ layout(push_constant) uniform PC {
     /// Row stride of the q source: `q_heads * head_dim` when q is in its own
     /// region, wider when q is the head of an interleaved QKV projection.
     uint q_stride;
+    /// Nonzero when the K cache holds F16 values packed two per word.
+    uint kv_is_f16;
 } pc;
 
 /// Queries per workgroup, one per warp. Must match QUERY_TILE in ops.rs.
@@ -100,12 +102,14 @@ void main() {
         for (uint i = tid; i < KEY_STAGE * 128u; i += 256u) {
             uint token = token_base + i / 128u;
             uint dimension = i % 128u;
-            uint value = 0u;
+            float key = 0.0;
             if (token < pc.sequence_length && dimension < dims) {
-                value = floatBitsToUint(round_f16_rte(uintBitsToFloat(arena.data[
-                    pc.cache_k_word + token * token_stride + head_offset + dimension])));
+                uint element = token * token_stride + head_offset + dimension;
+                key = pc.kv_is_f16 != 0u
+                    ? f16_half(arena.data[pc.cache_k_word + element / 2u], element)
+                    : round_f16_rte(uintBitsToFloat(arena.data[pc.cache_k_word + element]));
             }
-            k_stage[i / 128u][i % 128u] = uintBitsToFloat(value);
+            k_stage[i / 128u][i % 128u] = key;
         }
         barrier();
         // Each warp reduces its own key, keeping the partial in its lane.

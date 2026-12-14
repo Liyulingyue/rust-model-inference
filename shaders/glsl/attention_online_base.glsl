@@ -28,6 +28,8 @@ layout(push_constant) uniform PC {
     /// dot product. The CPU path does that, so a device path that claims to
     /// match it has to.
     uint round_f16;
+    /// Nonzero when the K and V caches hold F16 values packed two per word.
+    uint kv_is_f16;
 } pc;
 const uint WARPS = uint(ONLINE_WARPS);
 const uint QUERIES = uint(ONLINE_QUERIES);
@@ -76,10 +78,15 @@ void main() {
             vec4 value = vec4(0.0);
             for (uint j = 0u; j < 4u; j++) {
                 if (key + j < pc.keys && d < pc.dim) {
-                    float key_value = uintBitsToFloat(
-                        arena.data[pc.k_word + ((key + j) * pc.kv_heads + kv_head) * pc.dim + d]
-                    );
-                    if (pc.round_f16 != 0u) key_value = round_f16_rte(key_value);
+                    uint element = ((key + j) * pc.kv_heads + kv_head) * pc.dim + d;
+                    float key_value = pc.kv_is_f16 != 0u
+                        ? f16_half(arena.data[pc.k_word + element / 2u], element)
+                        : uintBitsToFloat(arena.data[pc.k_word + element]);
+                    // A packed cache already holds the rounded value, so the
+                    // rounding is only needed on the F32 path.
+                    if (pc.round_f16 != 0u && pc.kv_is_f16 == 0u) {
+                        key_value = round_f16_rte(key_value);
+                    }
                     value[j] = key_value;
                 }
             }
@@ -133,7 +140,10 @@ void main() {
             vec4 value = vec4(0.0);
             for (uint j = 0u; j < 4u; j++) {
                 if (key < pc.keys && d + j < pc.dim) {
-                    value[j] = uintBitsToFloat(arena.data[pc.v_word + (key * pc.kv_heads + kv_head) * pc.dim + d + j]);
+                    uint element = (key * pc.kv_heads + kv_head) * pc.dim + d + j;
+                    value[j] = pc.kv_is_f16 != 0u
+                        ? f16_half(arena.data[pc.v_word + element / 2u], element)
+                        : uintBitsToFloat(arena.data[pc.v_word + element]);
                 }
             }
             stage[i] = value;

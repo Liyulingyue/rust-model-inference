@@ -644,6 +644,7 @@ impl DeviceDecoder {
                 0,
                 HEADS * HEAD_DIM,
                 false,
+                false,
             )
         }
     }

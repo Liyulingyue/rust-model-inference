@@ -4243,6 +4243,7 @@ impl AttentionRuntime {
             grid,
             spec.query_heads * spec.head_dim,
             false,
+            false,
         )?;
         commands.submit_and_wait()?;
         output.copy_from_slice(self.ops.read_f32(self.output, output.len())?);
@@ -4265,6 +4266,7 @@ impl Qwen3Ops<'_> {
         grid: u32,
         q_stride: usize,
         round_f16: bool,
+        kv_is_f16: bool,
     ) -> Result<(), VulkanError> {
         require_online_attention(self.context)?;
         // The narrow kernel's workgroup shape. The shader bakes it in as a
@@ -4326,8 +4328,16 @@ impl Qwen3Ops<'_> {
         )?;
         let push = [
             self.f32_word(q, q_len, "attention Q")?,
-            self.f32_word(k, kv_len, "attention K")?,
-            self.f32_word(v, kv_len, "attention V")?,
+            if kv_is_f16 {
+                self.f16_word(k, kv_len, "attention K")?
+            } else {
+                self.f32_word(k, kv_len, "attention K")?
+            },
+            if kv_is_f16 {
+                self.f16_word(v, kv_len, "attention V")?
+            } else {
+                self.f32_word(v, kv_len, "attention V")?
+            },
             self.f32_word(output, q_len, "attention output")?,
             as_u32(spec.query_tokens, "attention queries")?,
             as_u32(spec.key_tokens, "attention keys")?,
@@ -4340,6 +4350,7 @@ impl Qwen3Ops<'_> {
             if window == 0 { 1 } else { grid },
             as_u32(q_stride, "attention Q stride")?,
             u32::from(round_f16),
+            u32::from(kv_is_f16),
         ];
         let dispatch = row_dispatch(
             spec.query_tokens.div_ceil(queries_per_group),
@@ -6373,6 +6384,7 @@ impl<'a> Qwen3Ops<'a> {
             kv_count,
             1,
             kv_count,
+            false,
         )
     }
 
@@ -6455,6 +6467,7 @@ impl<'a> Qwen3Ops<'a> {
             kv_heads,
             head_dim,
             1,
+            false,
             AttentionMode::PreparedF16,
             false,
         )
@@ -6724,6 +6737,7 @@ impl<'a> Qwen3Ops<'a> {
         kv_count: usize,
         rows: usize,
         source_stride: usize,
+        kv_is_f16: bool,
     ) -> Result<(), VulkanError> {
         self.record_kv_write_rows_with(
             commands,
@@ -6741,6 +6755,7 @@ impl<'a> Qwen3Ops<'a> {
             kv_count,
             rows,
             source_stride,
+            kv_is_f16,
         )
     }
 
@@ -6768,6 +6783,7 @@ impl<'a> Qwen3Ops<'a> {
         kv_count: usize,
         rows: usize,
         source_stride: usize,
+        kv_is_f16: bool,
     ) -> Result<(), VulkanError> {
         self.record_kv_write_rows_with(
             commands,
@@ -6785,6 +6801,7 @@ impl<'a> Qwen3Ops<'a> {
             kv_count,
             rows,
             source_stride,
+            kv_is_f16,
         )
     }
 
@@ -6806,6 +6823,7 @@ impl<'a> Qwen3Ops<'a> {
         kv_count: usize,
         rows: usize,
         source_stride: usize,
+        kv_is_f16: bool,
     ) -> Result<(), VulkanError> {
         if layer >= layer_count
             || rows == 0
@@ -6827,18 +6845,38 @@ impl<'a> Qwen3Ops<'a> {
         let push = [
             self.f32_rows_word(k, rows, kv_count, kv_count, "new K")?,
             self.f32_rows_word(v, rows, kv_count, kv_count, "new V")?,
-            self.f32_rows_word(cache_k, 1, cache_count, cache_count, "K cache")?,
-            self.f32_rows_word(cache_v, 1, cache_count, cache_count, "V cache")?,
-            self.f32_rows_word(delta_k, 1, delta_count, delta_count, "K delta")?,
-            self.f32_rows_word(delta_v, 1, delta_count, delta_count, "V delta")?,
+            if kv_is_f16 {
+                self.f16_rows_word(cache_k, 1, cache_count, cache_count, "K cache")?
+            } else {
+                self.f32_rows_word(cache_k, 1, cache_count, cache_count, "K cache")?
+            },
+            if kv_is_f16 {
+                self.f16_rows_word(cache_v, 1, cache_count, cache_count, "V cache")?
+            } else {
+                self.f32_rows_word(cache_v, 1, cache_count, cache_count, "V cache")?
+            },
+            if kv_is_f16 {
+                self.f16_rows_word(delta_k, 1, delta_count, delta_count, "K delta")?
+            } else {
+                self.f32_rows_word(delta_k, 1, delta_count, delta_count, "K delta")?
+            },
+            if kv_is_f16 {
+                self.f16_rows_word(delta_v, 1, delta_count, delta_count, "V delta")?
+            } else {
+                self.f32_rows_word(delta_v, 1, delta_count, delta_count, "V delta")?
+            },
             as_u32(layer, "KV layer")?,
             as_u32(position, "KV position")?,
             as_u32(capacity, "KV capacity")?,
             as_u32(kv_count, "KV width")?,
             as_u32(rows, "KV rows")?,
             as_u32(source_stride, "KV source stride")?,
+            u32::from(kv_is_f16),
         ];
-        let [x, y, z] = row_dispatch(kv_count.div_ceil(64), rows, &self.context.limits)?;
+        // A packed cache holds two values per word, so half as many threads
+        // are needed and each of them writes a whole word.
+        let per_group = if kv_is_f16 { 128 } else { 64 };
+        let [x, y, z] = row_dispatch(kv_count.div_ceil(per_group), rows, &self.context.limits)?;
         unsafe {
             commands.bind(
                 self.pipelines[pipeline],
@@ -7397,6 +7435,7 @@ impl<'a> Qwen3Ops<'a> {
         kv_heads: usize,
         head_dim: usize,
         rows: usize,
+        kv_is_f16: bool,
         mode: AttentionMode,
         full_attention: bool,
     ) -> Result<(), VulkanError> {
@@ -7455,7 +7494,11 @@ impl<'a> Qwen3Ops<'a> {
                 score_count,
                 "attention probabilities",
             )?,
-            self.f32_rows_word(cache_v, 1, cache_count, cache_count, "attention V cache")?,
+            if kv_is_f16 {
+                self.f16_rows_word(cache_v, 1, cache_count, cache_count, "attention V cache")?
+            } else {
+                self.f32_rows_word(cache_v, 1, cache_count, cache_count, "attention V cache")?
+            },
             self.f32_rows_word(output, rows, output_count, output_count, "attention output")?,
             as_u32(layer, "attention layer")?,
             as_u32(sequence_length, "attention sequence length")?,
@@ -7472,6 +7515,7 @@ impl<'a> Qwen3Ops<'a> {
             } else {
                 mode.reduction(256)
             },
+            u32::from(kv_is_f16),
         ];
         // Mode 0 is a plain compensated F32 sum. The other modes stream into
         // 8, 16 or 32 accumulators, and reading that kernel for a mode that
@@ -7623,6 +7667,7 @@ impl<'a> Qwen3Ops<'a> {
             kv_count,
             rows,
             source_stride,
+            true,
         )
     }
 
@@ -7670,6 +7715,7 @@ impl<'a> Qwen3Ops<'a> {
             kv_heads,
             head_dim,
             rows,
+            true,
         )
     }
 
@@ -7689,6 +7735,7 @@ impl<'a> Qwen3Ops<'a> {
         kv_heads: usize,
         head_dim: usize,
         rows: usize,
+        kv_is_f16: bool,
     ) -> Result<(), VulkanError> {
         require_tiled_attention(self.context)?;
         let kv_count = q_heads
@@ -7705,7 +7752,7 @@ impl<'a> Qwen3Ops<'a> {
             score_count,
             "DiT attention scores",
         )?;
-        self.f32_rows_word(cache_k, 1, kv_count, kv_count, "DiT K cache")?;
+        self.f16_rows_word(cache_k, 1, kv_count, kv_count, "DiT K cache")?;
         // The strided kv source reaches past what the shifted regions validated.
         let span = (rows - 1)
             .checked_mul(source_stride)
@@ -7732,6 +7779,7 @@ impl<'a> Qwen3Ops<'a> {
             0,
             as_u32(rows, "DiT rows")?,
             as_u32(source_stride, "DiT q stride")?,
+            u32::from(kv_is_f16),
         ];
         let _ = kv_heads;
         // The K cache was just written by the copy above; the scores read it.
@@ -7812,6 +7860,7 @@ impl<'a> Qwen3Ops<'a> {
             kv_count,
             rows,
             source_stride,
+            false,
         )?;
         // The scores kernel reads one layer's slot, so it gets the layer's
         // slice of the shared cache.
@@ -7841,6 +7890,8 @@ impl<'a> Qwen3Ops<'a> {
             0,
             as_u32(rows, "FLUNG rows")?,
             as_u32(source_stride, "FLUNG q stride")?,
+            // The FLUNG cache holds F32 values.
+            0,
         ];
         let _ = kv_heads;
         // The K cache was just written by the copy above; the scores read it.
@@ -7949,6 +8000,7 @@ impl<'a> Qwen3Ops<'a> {
                     0,
                     source_stride,
                     true,
+                    true,
                 )
                 .is_ok()
             {
@@ -7966,6 +8018,7 @@ impl<'a> Qwen3Ops<'a> {
             kv_heads,
             head_dim,
             rows,
+            true,
         )?;
         // base_position 0 with `rows` rows makes the sequence exactly one block,
         // and full_attention lifts the causal limit the decoder path relies on.
@@ -7983,6 +8036,7 @@ impl<'a> Qwen3Ops<'a> {
             kv_heads,
             head_dim,
             rows,
+            true,
             AttentionMode::PreparedF16,
             true,
         )
@@ -8060,6 +8114,7 @@ impl<'a> Qwen3Ops<'a> {
             kv_heads,
             head_dim,
             rows,
+            false,
             mode,
             false,
         )
@@ -9123,6 +9178,29 @@ impl<'a> Qwen3Ops<'a> {
         self.byte_word(region, f32_bytes(count)?, label)
     }
 
+    /// The same check for a region that holds F16 values.
+    fn f16_rows_word(
+        &self,
+        region: ArenaRegion,
+        rows: usize,
+        stride: usize,
+        width: usize,
+        label: &str,
+    ) -> Result<u32, VulkanError> {
+        row_word(
+            self.arena.size as usize,
+            region,
+            rows,
+            f16_bytes(stride)?,
+            f16_bytes(width)?,
+            label,
+        )
+    }
+
+    fn f16_word(&self, region: ArenaRegion, count: usize, label: &str) -> Result<u32, VulkanError> {
+        self.byte_word(region, f16_bytes(count)?, label)
+    }
+
     fn byte_word(
         &self,
         region: ArenaRegion,
@@ -9297,6 +9375,11 @@ fn pack_u16_pair(low: usize, high: usize, label: &str) -> Result<u32, VulkanErro
 
 fn f32_bytes(count: usize) -> Result<usize, VulkanError> {
     count.checked_mul(4).ok_or(VulkanError::OutOfMemory)
+}
+
+/// The size of `count` F16 values.
+fn f16_bytes(count: usize) -> Result<usize, VulkanError> {
+    count.checked_mul(2).ok_or(VulkanError::OutOfMemory)
 }
 
 fn mhc_push(
@@ -15953,7 +16036,8 @@ mod tests {
                 5,
                 16,
                 3,
-                16
+                16,
+                false
             )
             .is_err());
         let short = ArenaRegion {
