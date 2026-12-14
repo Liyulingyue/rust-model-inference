@@ -1978,7 +1978,7 @@ TODO-050（§4.26）修的是 `AukOptions`。**那一类到底还有没有别的
 
 - `scripts/default_audit.py` —— 列出所有有 `Default` 的类型及其 `Option` 字段；
   `--check` 模式把当前集合与**基线**比对，不一致就**报错并列出差集**。
-- 基线在脚本里（**137 条**），CI 的 `Rustfmt` job 多跑一步
+- 基线在脚本里（**140 条**），CI 的 `Rustfmt` job 多跑一步
   `python3 scripts/default_audit.py --check` ⇒ **新增一个带 `Default` 的类型 ⇒ CI 红**
   ⇒ 下一个人必须先看一眼它的零值、再把判定写进基线。
 
@@ -2000,6 +2000,15 @@ cohere-asr-v2 的接入（#385 / #386）带来了一个新的带 `Default` 的�
 | `cohere_asr_v2::alignment::Alignment` | `words: []`、`unaligned: []`、`error: None` | **合法** —— 一条**空的对齐结果**（「没有词、没有未对齐项、没有出错」）。`error: None` 的含义是「没出错」，不是「未设置」⇒ 与 `AukOptions` 那一类无关 ✓ |
 
 ⇒ **判定必须写在文档里，不能只写进基线** —— 基线只是名单，它证明不了「有人看过」。
+
+#### MiniCPM5 的流式工具调用和采样
+
+| 类型或字段 | 默认值 | 判定 |
+|---|---|---|
+| `minicpm5_moe::tool_xml::Parser` | `pending` 为空，`scanner` 为 `None` | 合法。工具声明经 `Parser::new` 校验后，解析器还没有收到任何输出。读到完整的调用起始标记才创建扫描器。 |
+| `minicpm5_moe::tool_xml::Phase` | `Name` | 合法。解析器已消费 `<function name="`，接下来要读函数名。 |
+| `minicpm5_moe::tool_xml::Scanner` | 阶段为 `Name`，游标和起点为 0，区间和参数列表为空，三个状态标记均为 `false` | 合法。每次调用都从函数名首字节开始，此时还没有参数、JSON 字符串或转义字符。 |
+| `SamplingParams.top_p` | `None` | 合法。请求未指定核采样阈值时，MiniCPM5 使用模型的默认值。显式传入 `Some(1.0)` 才会覆盖默认值并关闭核采样。 |
 
 > **这个脚本自己先出过一次错，值得记下来**：第一版用
 > `attrs.split(",")` 判断 derive 里有没有 `Default`，而**逗号后面的空格也在切分结果里**
