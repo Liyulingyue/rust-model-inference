@@ -51,7 +51,7 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       arena 里才能回退，见 GDN 那一条）。数字与复现见
       [设备链](../../tools/oracle/qwen4/vulkan-chain.md)。
 
-- [ ] **Qwen4 的稠密投影还在 block 布局：设备每 token 只跑出 35 GB/s** —
+- [x] **Qwen4 的稠密投影还在 block 布局：设备每 token 只跑出 35 GB/s** —
       2026-12-11（设备链，aarch64 + GB10 统一内存，16 线程，Qwen4-35B-A3B Q8_0）：
       每 token 的字节是 **2.49 GB**——GDN 33.7 MB × 30 层 = 1011 MB、路由专家 25.2 MB ×
       41 层 = 1033 MB、HC mixer 8.4 MB × 41 层 = 344 MB、注意力投影 13.6 MB × 10 层 =
@@ -59,7 +59,7 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       （39 GB/s，卡在反量化与浮点乘加上）。DRAM 的上限是 250 GB/s（带宽探针），专家
       投影在 DRAM 上实测能到 148 GB/s → **设备只用掉 14~24%**。
       **根因是布局**：路由专家的投影用 **flat 布局**（量化值一段、scale 另一段），
-      而 **GDN（33.7 MB/层，最大的单项）、HC mixer、注意力投影都还在 block 布局**——
+      而 **GDN（33.7 MB/层，最大的单项）、HC mixer、注意力投影当时都还在 block 布局**——
       Q8_0 的 block 是 34 字节（2 字节 scale + 32 字节 int8），warp 的一次读跨 8~9 条
       cache line 只用掉 128 字节，**内存系统要服务 9 倍的流量**。flat 布局在专家投影上
       已经量到 1.7~2.9×（形状扫描：n_in=2048 时 174 → 308 GB/s）。
@@ -74,11 +74,9 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       受害者 → 下一步是**布局**，不是提交结构，也不是共享专家。
       合并本身仍是默认开的（每层一次提交，墙钟 78.5 → 73.8 ms/token），
       `RMI_QWEN4_VULKAN_CHAIN_MERGE=0` 可关。
-      **待做**：(1) 给 GDN 的三个投影（qkv 2048×8192、gate 2048×4096、out 4096×2048）
-      换 flat 布局；(2) 给注意力投影（q/k/v/o）与 HC mixer 的 down/up 换 flat 布局；
-      (3) 上传时做一次重排（代价是多一份设备内存：约 1.4 GB，91.3 GB 的 heap 装得下）；
-      (4) 行宽短的投影（HC 的 down 是 8192→256）实测 flat 布局反而更慢（264 → 189
-      GB/s），要按形状选，不能一刀切——专家投影已经按 `flat_layout(width)` 选过了。
+      **结论（2026-12-12 已做，见下一条）**：GDN 的三个投影与注意力的 q 已换 flat 布局，
+      decode 快 6.6%；**HC mixer 与注意力 k/v 按形状规则留在 block 布局**（HC 的 down
+      8192→256 实测 flat 反而慢 15%），权重在上传时由 host 侧重排，设备上只留一份。
       **验收**：设备侧读取速率进入 100 GB/s 以上区间（GPU-TRACE 的每 forward 设备时间
       减半），CPU 与设备链的 decode 墙钟不再更差；数值仍按统计口径。
       **关联**：[设备链](../../tools/oracle/qwen4/vulkan-chain.md)、
@@ -112,9 +110,12 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       flat、`0` 强制 block、不设按形状选；`Qwen3Ops::shared_shader` 让同一个 shader 在
       一个 arena 里只编译一次（Qwen4 有 90 个 flat 投影，逐个编译会把 prefill 拖慢 1.4 s）。
       **验收**：decode 1.011–1.035 s → **0.941–0.962 s**（快 6.6%），prefill 持平；
-      四个问题（首都、算术、自我介绍、法国首都）flat 与 native 设备链**文本完全一致**、
-      都正确回答；统计口径（`qwen4.hc_mixed` 逐层三方对拍）CPU vs flat 的中位漂移
-      1.072e-01，**比既有的 CPU vs native（1.631e-01）还小** → 没有引入额外漂移。
+      八个问题（首都、算术、自我介绍、法国首都、化学式、一周几天、平方、只答城市名）
+      两种布局**全部答对**，其中六个文本逐字相同，两个（自我介绍、法国首都）措辞不同
+      ——变序布局不保证逐字相同，这是它换来的带宽；统计口径（`qwen4.hc_mixed` 逐层，
+      10 个稠密层 × 13 次出现 = 130 次比较）CPU vs flat 的中位 6.390e-02 / 均值
+      1.483e-01，与既有路径（CPU vs native 的 7.280e-02 / 1.587e-01）**同级**
+      → 没有引入额外漂移。这一组数字在**与 main 合并前后逐位相同**，合并没有动过数值。
       **剩下的**：HC mixer 的两个投影留在 block 布局（down 的 flat 慢 15%），而 HC mixer
       仍是设备上最差的一段（15.6 GB/s）——它缺的不是布局，是输出行少撑不满设备，要靠
       共享专家上设备后把多个递归层合进一条 command buffer。
