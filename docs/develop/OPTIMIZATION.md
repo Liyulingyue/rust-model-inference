@@ -494,6 +494,24 @@ CLI 分发单测（架构白名单、模式路由）只在 `--bins` 下才跑得
 >   复核方式：在那台机器上对未改动的提交连跑 ≥ 10 轮，逐轮记录失败集合。
 > - **需要对照上游 `infer_auk.py` 复核那个 `-1.0`** —— 本机没有上游源码可对照。
 
+### 9.3 守卫要满足的四条
+
+仓库里已经有好几道守卫（`Default` 的编译期 doctest、`Default` 的基线漂移检查、
+GPU 策略的线程作用域检查）。它们能真的拦人，靠的是四条：
+
+1. **放在能真正失败的那一层** —— 守卫要挂在「错了会被看见」的地方。
+   §4.26 的 `compile_fail` doctest：那条事实是**编译期**的，守卫也必须是编译期的。
+2. **真被 CI 跑** —— doctest 是另一个 target，`cargo test --lib` 跑不到它；
+   `scripts/default_audit.py --check` 挂在 `Rustfmt` job 上，而不是「谁想起来跑」。
+3. **与 build profile 无关** —— `debug_assert!` 在 `debug-assertions` 关闭的构建里
+   **不存在**。仓库跑真实权重用的 profile 是 `release-fast`（`debug-assertions = false`）
+   ⇒ 写在 `debug_assert!` 里的守卫在**那一档**等于没有 ⇒ 能藏住静默错误的也正是
+   那一档。要恒定编译，就用 `cfg(test)` / `cfg(feature = ...)` 这类**与 profile 无关**的
+   条件，并把拒绝写成**函数调用 + `panic!`**，而不是断言宏。
+4. **要有负对照** —— 「守卫会不会一直绿」要自己验一次：把违规改回去，看它是否真的红。
+   §4.26 的负对照是塞一个假的 `Default`；§4.28 的负对照是把守卫降级回
+   `debug_assert!`，在 `release-fast` 下看它是否真的不再拦人。
+
 ---
 
 ## 10. 关联文档

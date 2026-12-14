@@ -2006,6 +2006,78 @@ TODO-050（§4.26）修的是 `AukOptions`。**那一类到底还有没有别的
   **跳过了 `references/`**（它是 gitignore 的参考 checkout，不是我们的代码）
   ⇒ 若将来把它并入主线，这个基线要跟着重算。
 
+### 4.28 「GPU 策略在 rayon worker 上被查询」这道门，在 release 构建里原本**不存在**
+
+**症状**：测试构建里 GPU 请求是**线程级**的（`GPU_ENABLED_TLS`，`src/ops/float.rs:98`
+起），只有测试线程和 `ComputePool` worker 继承；rayon worker 看不到 ⇒ 在那里查策略会
+**静默**拿到 `false` ⇒ 调用方直接走 CPU 路径 ⇒ **一个设备平价测试可以在根本没碰过
+设备的情况下通过**。
+
+**为什么这是洞而不只是「不好看」**：仓库本来有一道门（`gpu_requested()` 里的
+`debug_assert!`），但 **`debug_assert!` 在 `debug-assertions` 关闭的构建里不存在**
+⇒ `release-fast`（**真实权重跑用的那一档**：`tools/oracle/*/README.md` 与 TODO-026
+条目都写着 `cargo test --profile release-fast`，而 `Cargo.toml` 的 `release-fast`
+继承 `release` ⇒ `debug-assertions = false`）里**这道门等于没有**
+⇒ 静默回落照旧。
+
+**修法**：门改成**恒定编译**的函数 + `panic!`：
+
+- `cfg(test)` 与 `cfg(feature = "vulkan")` 都**与 build profile 无关** ⇒ 这道门在
+  **每个** test+vulkan 构建里都在，包括 `release-fast`；
+- 门是**函数调用**而不是断言宏 ⇒ 结构上没有「被 `debug_assert!` 化」的那条路。
+
+**实测**（本机 x86_64 / 18 核 / Intel 核显 + lavapipe；`ops::float::tests::` 9 条）：
+
+| 实验 | 构建 | 新测试 |
+|---|---|---|
+| 门 = `panic!`（修好后） | `release-fast`（`debug-assertions` 关） | **通过**（门在） |
+| 门降级成 `debug_assert!` | 同上 | **失败**（门没了 ⇒ 静默回落） |
+| 门整个删掉 | dev（`debug-assertions` 开） | **失败**（负对照） |
+
+⇒ **第二行就是改动前的状态**：`release-fast` 下那道门等于没有。
+⇒ 这三行也说明**一条测试能同时守住两种 profile**：负对照是「删掉门 ⇒ 红」，
+而「降级成 `debug_assert!` ⇒ 在 `release-fast` 下红」只有**关掉 debug assertions**
+的构建才看得出来 ⇒ **CI 跑的那一档（默认 `test` profile）看不出这个区别**。
+
+**回归测试**：`ops::float::tests::gpu_policy_from_a_rayon_worker_fails_loudly`
+（`src/ops/float.rs:913`）—— rayon worker 里查策略必须**炸**，且消息要指名 rayon。
+已有的两条继续覆盖另外两面：`gpu_request_is_scoped_to_the_test_thread`（邻居线程
+看不到 GPU 请求）与 `compute_pool_copies_the_test_gpu_request_to_workers`
+（worker 与发起线程同后端）⇒ **三面合起来才是完整的不变量**。
+
+**顺带**：`enable_gpu()` 里那两条 `debug_assert!` 也改成 `assert!`。它们挡的是
+「在 ComputePool worker / rayon worker 上调用 `enable_gpu()`」——那会**持有设备锁
+直到池销毁**，把整个套件**死锁**。死锁在 `release-fast` 里是**挂起**而不是失败 ⇒
+比静默回落更难查。
+
+**没有改的**：生产构建**不需要**这道门 —— 非 test 构建里 `gpu_requested()` 读的是
+**进程级** flag（`src/ops/float.rs:98` 的 `not(all(test, feature = "vulkan"))` 分支），
+rayon worker 与调用线程看到的是同一个值 ⇒ 没有「看不见请求」这回事。
+⇒ **这道门只在 test+vulkan 构建里存在**，范围就是它该在的范围。
+
+**全套套件（2026-12-14，本机 x86_64 / 18 核 / 无独显 / Intel 核显 + lavapipe）**：
+
+| 套件 | 结果 |
+|---|---|
+| `cargo test --locked --features vulkan --lib` | 2391 passed / **1 failed** / 373 ignored，170.77 s |
+| `cargo test --locked --lib`（不带 vulkan） | 2221 passed / 0 failed / 157 ignored，166.88 s |
+
+唯一那条失败是 §4.25 记着的**已知**那条（Intel 核显上 z_image 的 1 ULP 分歧）
+⇒ **没有新失败** ⇒ 这道门没有误伤任何现行路径（今天没有任何路径在 rayon worker
+里查策略）。
+
+**需要复核**：
+
+- **需要在 CI 上用 `release-fast` 复核这道门** —— 本机跑过上面三行，但 **CI 没有任何
+  job 用 `release-fast` 或任何关掉 `debug-assertions` 的 profile** ⇒「门在每个
+  test+vulkan 构建里都在」这句结论目前**只由代码结构保证**（门是函数调用，不是断言），
+  **没有被 CI 实测**。复核方式：给 `vulkan` job 加一步
+  `cargo test --locked --profile release-fast --features vulkan --lib ops::float::tests::`
+  （本机实测：该 profile 的 lib 构建 ≈ 1 min，测试二进制链接 ≈ 2.5 min；CI 冷构建更贵，
+  所以这条**要不要加由人决定**）。
+- **需要复核这次改动没有误伤现行路径** —— 全套 vulkan lib 套件在本机跑过，结果见上。
+
+
 ---
 
 ## 5. 相关文档

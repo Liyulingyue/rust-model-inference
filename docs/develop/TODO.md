@@ -1254,7 +1254,11 @@ FunASR VAD 部分关闭。
 
 **与 GPU 测试隔离契约的关系（2026-12-06）**：测试构建的 GPU 请求是线程级的
 （`GPU_ENABLED_TLS`），只有测试线程和 ComputePool worker 会继承；rayon worker
-看不到，查询 GPU 策略会静默退回 CPU（现在有 test-only `debug_assert` 兜底）。
+看不到，查询 GPU 策略会静默退回 CPU。**这道门现在恒定编译**（2026-12-14，
+`src/ops/float.rs` 的 `refuse_gpu_policy_from_rayon`）：原先它是 `debug_assert!`
+⇒ 在 `debug-assertions` 关闭的 `release-fast` 构建里**根本不存在** ⇒ 而
+`release-fast` 恰好是真实权重跑用的那一档 ⇒ 静默回落能藏住的也正是那一档。
+详见 [`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) §4.28。
 所以剩余 rayon 路径不只是“两池统一”问题，也是“GPU 后端选择可预测”的前置条件。
 优先级：① 与 GPU 分支共存的 CPU 回退（`idol/*`、`yue2/vae.rs`、`thx02/forward.rs`、
 `qwen_image_2_1/{dit,vae}.rs`、`longcat/dit.rs`、`timestral/*`、`arktts/*`）——
@@ -4040,3 +4044,27 @@ dense 路径还留着同一道门：`src/models/llama/trunk/session.rs` 里
 
 **关联**：`src/models/llama/trunk/session.rs`、`src/models/llama/trunk/dense.rs`、
 `src/vulkan/dense.rs`（`DenseOp::AppendKv` 的 `AttentionMode` 分派）。
+
+### TODO-103: 「GPU 策略守卫在非 debug 构建里也在」这句话，CI 还没实测
+
+§4.28 把那道门从 `debug_assert!` 改成**恒定编译**的 `panic!`
+（`cfg(test)` / `cfg(feature = "vulkan")` 都与 build profile 无关）⇒ **结构上**它
+不依赖 `debug-assertions`。
+
+本机在 `--profile release-fast`（`debug-assertions` 关）下实测过：新测试**通过**；
+把门降级回 `debug_assert!` 则**失败** ⇒ **那一档以前是没有门的**（静默回落 CPU）。
+
+**但 CI 没有任何 job 用非 debug-assertions 的 profile** ⇒「门在每个 test+vulkan
+构建里都在」这句结论目前**只由代码结构保证**，**没有被 CI 实测**。
+
+**待做**：给 `vulkan` job 加一步
+
+```
+cargo test --locked --profile release-fast --features vulkan --lib ops::float::tests::
+```
+
+本机实测成本：该 profile 的 lib 构建 ≈ 1 min，测试二进制链接 ≈ 2.5 min（依赖已有
+缓存）；CI 冷构建更贵 ⇒ **2026-12-14 由人决定先不加**。
+
+**关联**：`src/ops/float.rs`（`refuse_gpu_policy_from_rayon`）、
+[`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) §4.28。
