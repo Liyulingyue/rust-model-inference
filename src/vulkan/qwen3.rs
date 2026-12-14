@@ -209,6 +209,11 @@ fn dense_shape(model: &Qwen3Model, kv_format: KvFormat) -> DenseShape {
             model.source.metadata("qwen3vl.compensated_rms_norm"),
             Some(crate::MetaValue::Bool(true))
         ),
+        // The F32 KV path sums the attention scores and values in the
+        // CPU's order, so the whole forward agrees with the CPU bit for
+        // bit. The F16 path does not need it: its reductions are already the
+        // CPU's.
+        f32_kv_cpu_reductions: kv_format == KvFormat::F32,
     }
 }
 fn dense_weights(model: &Qwen3Model) -> Result<DenseWeights<'_>, VulkanError> {

@@ -211,6 +211,9 @@ pub(super) fn gpu_shape(s: &LlamaSession<'_>) -> crate::vulkan::dense::DenseShap
         approximate_silu_multiline: false,
         attention_mode: crate::vulkan::ops::AttentionMode::OnlineF32,
         compensated_rms_norm: false,
+        // The llama path runs the online F32 attention, whose reductions
+        // are not the F32 KV ones; the flag does not apply to it.
+        f32_kv_cpu_reductions: false,
     }
 }
 
