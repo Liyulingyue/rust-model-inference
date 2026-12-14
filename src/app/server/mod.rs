@@ -115,6 +115,11 @@ enum Backend {
     Asr(AsrBackend),
     HySimulMt(HySimulMtBackend),
     Audio8(Audio8Backend),
+    /// The VibeVoice ASR checkpoints: a `qwen2` decoder with a `clip` mmproj
+    /// carrying the `vibevoice_asr` projector. The streaming checkpoint
+    /// transcribes chunk by chunk and the offline one in a single pass; the
+    /// mmproj metadata says which.
+    VibeVoice(VibeVoiceBackend),
     CohereAsr(CohereAsrBackend),
     AudioEnhancement(Arc<crate::models::nemotron_reuse::Model>),
     Tts(TtsBackend),
@@ -155,6 +160,7 @@ impl Backend {
             Self::Asr(_) => "asr",
             Self::HySimulMt(_) => "hy-simulmt",
             Self::Audio8(_) => "audio8",
+            Self::VibeVoice(_) => "vibevoice",
             Self::CohereAsr(_) => "cohere-asr-v2",
             Self::AudioEnhancement(_) => "audio-enhancement",
             Self::Tts(_) | Self::TagSpeech(_) | Self::Pivo(_) | Self::UnderdogWoof(_) => "tts",
@@ -349,6 +355,18 @@ struct EmbeddingBackend {
 
 struct AsrBackend {
     runtime: Arc<AsrRuntime>,
+}
+
+/// The VibeVoice ASR backend: a `qwen2` decoder plus a `clip` mmproj that
+/// carries the `vibevoice_asr` projector. The model is kept resident and the
+/// requests borrow it, so the weights are uploaded once.
+struct VibeVoiceBackend {
+    model: Arc<crate::models::vibevoice_asr::generate::VibeVoiceAsrModel>,
+    options: crate::models::vibevoice_asr::generate::TranscribeOptions,
+    /// The streaming checkpoint transcribes chunk by chunk; the offline one
+    /// makes a single pass over the utterance. The mmproj metadata says
+    /// which, so the backend does not have to be told.
+    streaming: bool,
 }
 
 struct HySimulMtBackend {
@@ -1278,6 +1296,67 @@ async fn do_transcribe(
                     .into_response(),
             }
         }
+        Backend::VibeVoice(backend) => {
+            let model = backend.model.clone();
+            let mut transcribe_options = backend.options.clone();
+            // The request's `prompt` is the hotwords line, the same field the
+            // CLI's `--prompt` fills.
+            if let Some(prompt) = prompt.filter(|value| !value.trim().is_empty()) {
+                transcribe_options.context_info = Some(prompt);
+            }
+            let streaming = backend.streaming;
+            let result = compute_task(state.compute, move || {
+                let decoded = crate::ops::audio::frontend::decode_pcm16_wav_any(&wav)
+                    .map_err(|error| format!("VibeVoice WAV: {error:?}"))?;
+                let mono: Vec<f32> = if decoded.channels == 1 {
+                    decoded.samples
+                } else {
+                    decoded
+                        .samples
+                        .chunks_exact(decoded.channels as usize)
+                        .map(|frame| {
+                            frame.iter().map(|&sample| f64::from(sample)).sum::<f64>()
+                                / frame.len() as f64
+                        })
+                        .map(|value| value as f32)
+                        .collect()
+                };
+                if streaming {
+                    crate::models::vibevoice_asr::generate::transcribe_streaming(
+                        &model,
+                        &mono,
+                        decoded.sample_rate as usize,
+                        &transcribe_options,
+                        |_, _, _| {},
+                    )
+                } else {
+                    crate::models::vibevoice_asr::generate::transcribe_offline(
+                        &model,
+                        &mono,
+                        decoded.sample_rate as usize,
+                        &transcribe_options,
+                    )
+                }
+            })
+            .await;
+            match result {
+                Ok(Ok(text)) => {
+                    (StatusCode::OK, Json(TranscriptionResponse { text })).into_response()
+                }
+                Ok(Err(error)) => (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(ErrorResponse { error }),
+                )
+                    .into_response(),
+                Err(error) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorResponse {
+                        error: format!("vibevoice worker failed: {error}"),
+                    }),
+                )
+                    .into_response(),
+            }
+        }
         _ => (
             StatusCode::BAD_REQUEST,
             Json(ErrorResponse {
@@ -1673,6 +1752,16 @@ fn build_backend(
         // Bundled audio models are selected by their explicit architecture.
         if is_audio8_gguf(&options.model) {
             return Ok(Arc::new(Backend::Audio8(build_audio8(options)?)));
+        }
+        // The VibeVoice frontend is a `clip` mmproj with its own projector
+        // type, so the mmproj is what identifies it.
+        if options
+            .mmproj
+            .as_deref()
+            .filter(|path| !path.as_os_str().is_empty())
+            .is_some_and(is_vibevoice_mmproj)
+        {
+            return Ok(Arc::new(Backend::VibeVoice(build_vibevoice(options)?)));
         }
         return Ok(Arc::new(Backend::Asr(build_asr(options)?)));
     }
@@ -2517,6 +2606,63 @@ fn build_cohere_asr(options: &CliOptions) -> Result<CohereAsrBackend, String> {
     })
 }
 
+fn is_vibevoice_mmproj(path: &std::path::Path) -> bool {
+    let Ok(source) = crate::format::ggufrs::open_model_source(path, ComponentRole::Mmproj) else {
+        return false;
+    };
+    crate::models::vibevoice_asr::is_vibevoice_asr_mmproj(source.as_ref())
+}
+
+/// Build the VibeVoice ASR backend and keep it resident.
+///
+/// The weights are uploaded once and the requests borrow the model, so the
+/// backend holds it behind an `Arc`.
+fn build_vibevoice(options: &CliOptions) -> Result<VibeVoiceBackend, String> {
+    let mmproj_path = options
+        .mmproj
+        .as_deref()
+        .filter(|path| !path.as_os_str().is_empty())
+        .ok_or("VibeVoice ASR requires --mmproj".to_string())?;
+    let llm_source: Arc<dyn TensorSource> =
+        Arc::from(open_or_exit(&options.model, ComponentRole::Llm));
+    let tokenizer = Arc::new(BPETokenizer::from_gguf_metadata(|key| {
+        llm_source.metadata(key).cloned()
+    })?);
+    let pool = Arc::new(ComputePool::new(resolve_thread_count(
+        options.threads,
+        std::thread::available_parallelism()
+            .map(|value| value.get())
+            .unwrap_or(1),
+    )));
+    let mmproj_source: Arc<dyn TensorSource> =
+        Arc::from(open_or_exit(mmproj_path, ComponentRole::Mmproj));
+    let model = crate::models::vibevoice_asr::generate::VibeVoiceAsrModel::from_sources(
+        llm_source,
+        mmproj_source,
+        pool,
+        tokenizer,
+    )?;
+    let streaming = model.config.is_streaming();
+    // The two checkpoints get different decode caps: the streaming one
+    // decodes a chunk at a time and the offline one the whole utterance.
+    let default_max_tokens = if streaming {
+        crate::models::vibevoice_asr::generate::DEFAULT_MAX_NEW_TOKENS_PER_CHUNK
+    } else {
+        crate::models::vibevoice_asr::generate::DEFAULT_MAX_NEW_TOKENS_OFFLINE
+    };
+    let transcribe_options = crate::models::vibevoice_asr::generate::TranscribeOptions {
+        max_new_tokens_per_chunk: options.max_tokens.unwrap_or(default_max_tokens),
+        context_info: options.prompt.clone(),
+        deterministic_latents: std::env::var_os("VIBEVOICE_ASR_DETERMINISTIC").is_some(),
+        seed: options.seed.map(|seed| u64::try_from(seed).unwrap_or(0)),
+    };
+    Ok(VibeVoiceBackend {
+        model: Arc::new(model),
+        options: transcribe_options,
+        streaming,
+    })
+}
+
 fn build_tts(options: &CliOptions) -> Result<TtsBackend, String> {
     let source: Arc<dyn TensorSource> = Arc::from(open_or_exit(&options.model, ComponentRole::Llm));
     let tokenizer = Arc::new(BPETokenizer::from_gguf_metadata(|k| {
@@ -2862,17 +3008,19 @@ pub fn run_server() {
             "/v1/embeddings",
             post(embeddings).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
         ),
-        Backend::Asr(_) | Backend::Audio8(_) | Backend::CohereAsr(_) | Backend::HySimulMt(_) => {
-            router
-                .route(
-                    "/v1/audio/transcriptions",
-                    post(transcriptions).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
-                )
-                .route(
-                    "/v1/audio/transcriptions_json",
-                    post(transcriptions_json).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
-                )
-        }
+        Backend::Asr(_)
+        | Backend::Audio8(_)
+        | Backend::CohereAsr(_)
+        | Backend::HySimulMt(_)
+        | Backend::VibeVoice(_) => router
+            .route(
+                "/v1/audio/transcriptions",
+                post(transcriptions).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+            )
+            .route(
+                "/v1/audio/transcriptions_json",
+                post(transcriptions_json).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+            ),
         Backend::Tts(_) => router.route("/v1/audio/speech", post(speech)),
         Backend::TagSpeech(_) => router.route("/v1/audio/speech", post(speech_output::handle)),
         Backend::ArkTts(_) => router.route(
@@ -3008,6 +3156,58 @@ mod tests {
         let _scope = configure_gpu(&options).unwrap();
 
         assert!(crate::ops::float::gpu_requested());
+    }
+
+    /// The VibeVoice frontend is identified by the mmproj's projector type,
+    /// not by the LLM's architecture: the LLM is a plain `qwen2` decoder, and
+    /// the server has to tell a VibeVoice mmproj from a Qwen3-VL one.
+    #[test]
+    fn the_vibevoice_frontend_is_identified_by_its_projector() {
+        use crate::core::tensor::{TensorInfo, TensorSource};
+        use crate::MetaValue;
+        use std::collections::HashMap;
+
+        struct Source {
+            metadata: HashMap<String, MetaValue>,
+        }
+
+        impl TensorSource for Source {
+            fn metadata(&self, key: &str) -> Option<&MetaValue> {
+                self.metadata.get(key)
+            }
+            fn tensor_info(&self, _name: &str) -> Option<&TensorInfo> {
+                None
+            }
+            fn tensor_slice(&self, _name: &str) -> Option<&[u8]> {
+                None
+            }
+        }
+
+        fn source_with(projector: &str) -> Source {
+            Source {
+                metadata: HashMap::from([
+                    (
+                        "general.architecture".into(),
+                        MetaValue::String("clip".into()),
+                    ),
+                    ("clip.has_vision_encoder".into(), MetaValue::Bool(false)),
+                    ("clip.has_audio_encoder".into(), MetaValue::Bool(true)),
+                    ("clip.has_gen_audio_encoder".into(), MetaValue::Bool(false)),
+                    (
+                        "clip.audio.projector_type".into(),
+                        MetaValue::String(projector.into()),
+                    ),
+                ]),
+            }
+        }
+
+        assert!(crate::models::vibevoice_asr::is_vibevoice_asr_mmproj(
+            &source_with("vibevoice_asr")
+        ));
+        // Another audio projector in the same `clip` container is not ours.
+        assert!(!crate::models::vibevoice_asr::is_vibevoice_asr_mmproj(
+            &source_with("qwen2vl")
+        ));
     }
 }
 
