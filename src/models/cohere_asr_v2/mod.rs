@@ -12,11 +12,14 @@
 //! 1280-wide encoder and an 8-layer decoder, the nano release a 24-layer
 //! 768-wide encoder and a 4-layer decoder.
 //!
-//! Timestamp/alignment heads are intentionally not loaded: their separate
-//! 14965-class vocabulary and word-boundary refinement are outside the
-//! transcription path. The converter records that as
-//! `cohere_asr_v2.timestamp_heads = "unimplemented"`.
+//! The word timestamp heads are loaded when the checkpoint declares them:
+//! `cohere_asr_v2.timestamp_heads = "word_ctc_boundary"` keeps the CTC head
+//! and the word boundary head in the GGUF, and the word times are computed
+//! on request (`--srt`, `response_format=verbose_json`). A GGUF without
+//! that key is rejected, so a checkpoint with a different timestamp layout
+//! cannot be mistaken for this transcription path.
 
+mod alignment;
 mod decoder;
 mod encoder;
 mod linear;
@@ -26,13 +29,15 @@ use crate::compute::ComputePolicy;
 use crate::core::tensor::{MetaValue, TensorSource};
 use crate::core::thread_pool::ComputePool;
 use crate::ops::audio::frontend::decode_pcm16_wav;
+pub use alignment::WordTiming;
+use alignment::{AlignmentConfig, AlignmentHeads};
 use std::sync::Arc;
 
 pub const ARCH: &str = "cohere_asr_v2";
 
 const ENCODER_HEADS: usize = 8;
 const ENCODER_CONV_KERNEL: usize = 9;
-const RMS_NORM_EPS: f32 = 2.441_406_25e-10;
+const RMS_NORM_EPS: f32 = 2.4414062e-10;
 const ROPE_THETA: f32 = 10_000.0;
 const FF_RESIDUAL_SCALE: f32 = 0.5;
 const SUBSAMPLING_CHANNELS: usize = 256;
@@ -108,6 +113,7 @@ struct Profile {
     encoder_ffn: usize,
     decoder_layers: usize,
     decoder_encoder_hidden_size: usize,
+    word_boundary_layer: usize,
 }
 
 const PROFILES: &[Profile] = &[
@@ -118,6 +124,7 @@ const PROFILES: &[Profile] = &[
         encoder_ffn: 3840,
         decoder_layers: 8,
         decoder_encoder_hidden_size: 1280,
+        word_boundary_layer: 24,
     },
     Profile {
         id: "2.0-nano",
@@ -126,6 +133,7 @@ const PROFILES: &[Profile] = &[
         encoder_ffn: 2304,
         decoder_layers: 4,
         decoder_encoder_hidden_size: 768,
+        word_boundary_layer: 18,
     },
 ];
 
@@ -158,6 +166,9 @@ pub struct TranscribeOptions {
     pub language: Option<String>,
     pub transcript_mode: String,
     pub max_tokens: Option<usize>,
+    /// Also compute the word times. They cost a second pass over the
+    /// encoder's states, so they are opt-in.
+    pub timestamps: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -176,6 +187,10 @@ pub struct Transcription {
     pub token_ids: Vec<u32>,
     pub prompt_ids: Vec<u32>,
     pub chunks: Vec<ChunkTranscription>,
+    /// The word times, when they were asked for.
+    pub words: Vec<WordTiming>,
+    /// Why the word times are partial, if they are.
+    pub alignment_error: Option<String>,
 }
 
 /// Validate request options before entering the model. Both entries call
@@ -200,6 +215,9 @@ pub struct Model {
     decoder_config: DecoderConfig,
     audio: AudioConfig,
     tokenizer: tokenizers::Tokenizer,
+    /// The vocabulary of the word timestamp head.
+    alignment_tokenizer: tokenizers::Tokenizer,
+    alignment: AlignmentHeads,
     mel: mel::MelFrontend,
     encoder: encoder::Encoder,
     decoder: decoder::Decoder,
@@ -259,6 +277,23 @@ fn meta_string_array(source: &dyn TensorSource, key: &str) -> Result<Vec<String>
             value
                 .to_string_val()
                 .map(str::to_string)
+                .ok_or_else(|| format!("invalid Cohere ASR v2 metadata element: {key}"))
+        })
+        .collect()
+}
+
+fn meta_usize_array(source: &dyn TensorSource, key: &str) -> Result<Vec<usize>, String> {
+    let Some(MetaValue::Array(_, values)) = source.metadata(key) else {
+        return Err(format!(
+            "missing or invalid Cohere ASR v2 metadata: {key}; expected an integer array"
+        ));
+    };
+    values
+        .iter()
+        .map(|value| {
+            value
+                .to_u64()
+                .and_then(|value| usize::try_from(value).ok())
                 .ok_or_else(|| format!("invalid Cohere ASR v2 metadata element: {key}"))
         })
         .collect()
@@ -404,7 +439,7 @@ fn read_contract(
         DECODER_START_TOKEN_ID as usize,
     )?;
     expect_f64(source, "cohere_asr_v2.residual_stream_scale", 64.0)?;
-    if meta_string(source, "cohere_asr_v2.timestamp_heads")? != "unimplemented" {
+    if meta_string(source, "cohere_asr_v2.timestamp_heads")? != "word_ctc_boundary" {
         return Err("unsupported Cohere ASR v2 timestamp-head layout".into());
     }
     let audio = AudioConfig {
@@ -428,7 +463,7 @@ fn read_contract(
     expect_f64(source, "cohere_asr_v2.audio.dither", f64::from(DITHER))?;
     if enc.d_model != enc.n_heads * enc.head_dim
         || dec.d_model != dec.n_heads * dec.head_dim
-        || dec.n_heads % dec.n_kv_heads != 0
+        || !dec.n_heads.is_multiple_of(dec.n_kv_heads)
     {
         return Err("inconsistent Cohere ASR v2 head dimensions".into());
     }
@@ -458,6 +493,61 @@ fn read_contract(
         return Err("unsupported Cohere ASR v2 prompt template".into());
     }
     Ok((enc, dec, audio))
+}
+
+/// The contract of the two alignment heads of the checkpoint.
+fn read_alignment_config(
+    source: &dyn TensorSource,
+    profile: &Profile,
+) -> Result<AlignmentConfig, String> {
+    Ok(AlignmentConfig {
+        word_timestamp_layer: expect_usize(
+            source,
+            "cohere_asr_v2.alignment.word_timestamp_layer",
+            8,
+        )?,
+        word_boundary_layer: expect_usize(
+            source,
+            "cohere_asr_v2.alignment.word_boundary_layer",
+            profile.word_boundary_layer,
+        )?,
+        vocab_size: expect_usize(source, "cohere_asr_v2.alignment.vocab_size", 14965)?,
+        hidden_size: expect_usize(source, "cohere_asr_v2.alignment.hidden_size", 256)?,
+        kernel_size: expect_usize(source, "cohere_asr_v2.alignment.kernel_size", 5)?,
+        dilations: meta_usize_array(source, "cohere_asr_v2.alignment.dilations")?,
+        blank_id: u32::try_from(expect_usize(
+            source,
+            "cohere_asr_v2.alignment.blank_id",
+            14964,
+        )?)
+        .map_err(|_| "Cohere ASR v2 alignment blank token overflow".to_string())?,
+        boundary_window_frames: expect_usize(
+            source,
+            "cohere_asr_v2.alignment.boundary_window_frames",
+            48,
+        )?,
+        boundary_penalty: expect_f64(source, "cohere_asr_v2.alignment.boundary_penalty", 0.05)?,
+        boundary_min_duration_frames: expect_usize(
+            source,
+            "cohere_asr_v2.alignment.boundary_min_duration_frames",
+            6,
+        )?,
+        subsampling_factor: 8,
+    })
+}
+
+/// The vocabulary of the word timestamp head, the alignment tokenizer.
+///
+/// It is a separate BPE over the folded words of a transcript, with the
+/// word-start marker as its blank.
+fn load_alignment_tokenizer(source: &dyn TensorSource) -> Result<tokenizers::Tokenizer, String> {
+    let json = meta_string(source, "tokenizer.huggingface.alignment_json")?;
+    let tokenizer = tokenizers::Tokenizer::from_bytes(json.as_bytes())
+        .map_err(|error| format!("invalid Cohere ASR v2 alignment tokenizer: {error}"))?;
+    if tokenizer.token_to_id("\u{2581}").is_none() {
+        return Err("Cohere ASR v2 alignment tokenizer has no word-start token".into());
+    }
+    Ok(tokenizer)
 }
 
 fn load_tokenizer(source: &dyn TensorSource) -> Result<tokenizers::Tokenizer, String> {
@@ -567,6 +657,7 @@ impl Model {
     ) -> Result<Self, String> {
         policy.check_build()?;
         let (encoder_config, decoder_config, audio) = read_contract(source.as_ref())?;
+        let profile = read_profile(source.as_ref())?;
         let tokenizer = load_tokenizer(source.as_ref())?;
         if policy == ComputePolicy::Vulkan {
             return Err(
@@ -575,6 +666,15 @@ impl Model {
                     .into(),
             );
         }
+        let alignment_tokenizer = load_alignment_tokenizer(source.as_ref())?;
+        let alignment_config = read_alignment_config(source.as_ref(), &profile)?;
+        let alignment = AlignmentHeads::load(
+            source.as_ref(),
+            alignment_config,
+            encoder_config.d_model,
+            policy,
+            Arc::clone(&pool),
+        )?;
         let mel = mel::MelFrontend::load(source.as_ref())?;
         let encoder =
             encoder::Encoder::load(source.as_ref(), &encoder_config, policy, Arc::clone(&pool))?;
@@ -584,6 +684,8 @@ impl Model {
             decoder_config,
             audio,
             tokenizer,
+            alignment_tokenizer,
+            alignment,
             mel,
             encoder,
             decoder,
@@ -640,9 +742,21 @@ impl Model {
         );
         let mut chunks = Vec::with_capacity(ranges.len());
         let mut token_ids = Vec::new();
+        let mut words: Vec<WordTiming> = Vec::new();
+        let mut alignment_error: Option<String> = None;
+        let capture_layers = if options.timestamps {
+            let config = self.alignment.config();
+            let mut layers = vec![config.word_timestamp_layer, config.word_boundary_layer];
+            layers.sort_unstable();
+            layers
+        } else {
+            Vec::new()
+        };
         for (start_sample, end_sample) in ranges {
             let (features, mel_frames) = self.mel.log_mel(&samples[start_sample..end_sample])?;
-            let (encoded, encoder_frames) = self.encoder.forward(&features, mel_frames)?;
+            let (encoded, encoder_frames, captures) =
+                self.encoder
+                    .forward_captured(&features, mel_frames, &capture_layers)?;
             let mut session = self.decoder.session(&encoded, encoder_frames)?;
             let generated = greedy_decode(
                 &mut session,
@@ -654,6 +768,25 @@ impl Model {
             #[cfg(feature = "parity-trace")]
             crate::parity_trace::report(crate::parity_trace::token_ids("ids", &generated));
             token_ids.extend_from_slice(&generated);
+            if options.timestamps {
+                let chunk_words = self.align_chunk(
+                    &text,
+                    language,
+                    &captures,
+                    &features,
+                    mel_frames,
+                    encoder_frames,
+                );
+                let offset = start_sample as f32 / self.audio.sample_rate as f32;
+                for mut word in chunk_words.words {
+                    word.start += offset;
+                    word.end += offset;
+                    words.push(word);
+                }
+                if chunk_words.error.is_some() && alignment_error.is_none() {
+                    alignment_error = chunk_words.error;
+                }
+            }
             chunks.push(ChunkTranscription {
                 text,
                 token_ids: generated,
@@ -669,7 +802,79 @@ impl Model {
             token_ids,
             prompt_ids,
             chunks,
+            words,
+            alignment_error,
         })
+    }
+
+    /// The word times of one chunk's transcript.
+    fn align_chunk(
+        &self,
+        text: &str,
+        language: Option<&str>,
+        captures: &[(usize, Vec<f32>)],
+        features: &[f32],
+        mel_frames: usize,
+        encoder_frames: usize,
+    ) -> alignment::Alignment {
+        let config = self.alignment.config();
+        let timestamp_states = captures
+            .iter()
+            .find(|(layer, _)| *layer == config.word_timestamp_layer)
+            .map(|(_, states)| states.as_slice())
+            .unwrap_or(&[]);
+        let boundary_states = captures
+            .iter()
+            .find(|(layer, _)| *layer == config.word_boundary_layer)
+            .map(|(_, states)| states.as_slice())
+            .unwrap_or(&[]);
+        if timestamp_states.is_empty() || boundary_states.is_empty() {
+            return alignment::Alignment {
+                error: Some("the encoder states of the alignment heads are missing".into()),
+                ..alignment::Alignment::default()
+            };
+        }
+        let ctc_logits = match self
+            .alignment
+            .word_timestamp_logits(timestamp_states, encoder_frames)
+        {
+            Ok(logits) => logits,
+            Err(error) => {
+                return alignment::Alignment {
+                    error: Some(error),
+                    ..alignment::Alignment::default()
+                }
+            }
+        };
+        let boundary_logits = match self.alignment.word_boundary_logits(
+            boundary_states,
+            encoder_frames,
+            features,
+            mel_frames,
+        ) {
+            Ok(logits) => logits,
+            Err(error) => {
+                return alignment::Alignment {
+                    error: Some(error),
+                    ..alignment::Alignment::default()
+                }
+            }
+        };
+        alignment::align_words(
+            config,
+            text,
+            language,
+            &alignment::Tokenizers {
+                transcript: &self.tokenizer,
+                alignment: &self.alignment_tokenizer,
+            },
+            &alignment::HeadLogits {
+                ctc: &ctc_logits,
+                ctc_frames: encoder_frames,
+                boundary: Some(&boundary_logits),
+                mel_frames,
+            },
+        )
     }
 
     fn prompt_ids(&self, language: Option<&str>, mode: &str) -> Vec<u32> {
@@ -1048,7 +1253,51 @@ mod tests {
             );
             put(
                 "cohere_asr_v2.timestamp_heads",
-                MetaValue::String("unimplemented".to_string()),
+                MetaValue::String("word_ctc_boundary".to_string()),
+            );
+            put(
+                "cohere_asr_v2.alignment.word_timestamp_layer",
+                MetaValue::Uint64(8),
+            );
+            put(
+                "cohere_asr_v2.alignment.word_boundary_layer",
+                MetaValue::Uint64(profile.word_boundary_layer as u64),
+            );
+            put(
+                "cohere_asr_v2.alignment.vocab_size",
+                MetaValue::Uint64(14965),
+            );
+            put(
+                "cohere_asr_v2.alignment.hidden_size",
+                MetaValue::Uint64(256),
+            );
+            put("cohere_asr_v2.alignment.kernel_size", MetaValue::Uint64(5));
+            put(
+                "cohere_asr_v2.alignment.dilations",
+                MetaValue::Array(
+                    MetaValueType::Uint64,
+                    [1u64, 2, 4, 8]
+                        .iter()
+                        .map(|value| MetaValue::Uint64(*value))
+                        .collect(),
+                ),
+            );
+            put("cohere_asr_v2.alignment.blank_id", MetaValue::Uint64(14964));
+            put(
+                "cohere_asr_v2.alignment.boundary_window_frames",
+                MetaValue::Uint64(48),
+            );
+            put(
+                "cohere_asr_v2.alignment.boundary_penalty",
+                MetaValue::Float64(0.05),
+            );
+            put(
+                "cohere_asr_v2.alignment.boundary_min_duration_frames",
+                MetaValue::Uint64(6),
+            );
+            put(
+                "tokenizer.huggingface.alignment_json",
+                MetaValue::String("{}".to_string()),
             );
             put(
                 "cohere_asr_v2.audio.sample_rate",
@@ -1329,6 +1578,7 @@ mod tests {
                     language: Some("en".into()),
                     transcript_mode: "verbatim".into(),
                     max_tokens: Some(64),
+                    timestamps: false,
                 },
             )
             .unwrap();

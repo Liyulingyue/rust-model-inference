@@ -33,6 +33,10 @@ tokenizer and request contract, so no `--mmproj` is needed.
   generation budget is rejected instead of silently clamped.
 - `--temp` may be omitted or `0`; a non-zero value is rejected. `--prompt`
   and `--mmproj` are rejected.
+- `--srt` writes the word times as SRT entries instead of the transcript.
+  The times come from the checkpoint's own word timestamp (CTC) head and
+  word boundary head, refined to the 10 ms spectrogram frames. Chinese and
+  Japanese are timed token by token, like the upstream.
 
 Long audio follows the checkpoint's own chunker: clips up to 30 s take the
 fast path, longer clips are split into up to 35 s chunks at the quietest
@@ -64,8 +68,14 @@ curl -H 'Content-Type: application/json' \
     http://127.0.0.1:8080/v1/audio/transcriptions_json
 ```
 
-`response_format` must be `json` (or omitted) and `temperature` must be `0`.
-`max_tokens` is optional and applies only to Cohere Transcribe 2.
+`response_format` must be `json` (or omitted) or `verbose_json`, and
+`temperature` must be `0`. `max_tokens` is optional and applies only to
+Cohere Transcribe 2. `verbose_json` adds the word times:
+
+```json
+{"text": "Congress began ...", "words": [{"word": "Congress", "start": 0.46, "end": 0.89}]}
+```
+
 The server serializes transcriptions because the encoder and decoder share
 one compute pool.
 
@@ -102,11 +112,16 @@ for the measured times.
 
 ## Limits
 
-- Timestamp/alignment heads and word-boundary refinement are not
-  implemented; the runtime returns plain text only.
-- Timestamp/output flags (`--srt`, `--out`, `--output`), VAD/chunk flags,
-  KV-cache selection and sampling controls are rejected instead of being
-  silently ignored. The transcript is written to stdout.
+- The word times are computed only when they are asked for: `--srt` on the
+  command line, `response_format=verbose_json` over HTTP.
+- The word times are the upstream's own: over the released 28-sample matrix
+  of the `2.0` checkpoint, 910 of 942 words are equal to the released
+  reference and the rest differ by one 80 ms CTC frame or less (the worst
+  difference is 400 ms, on the word whose CTC frame shifted). The nano
+  profile is at 924 of 953 words.
+- Output flags (`--out`, `--output`), VAD/chunk flags, KV-cache selection
+  and sampling controls are rejected instead of being silently ignored. The
+  transcript is written to stdout.
 - The official dither uses a Torch MT19937 stream. This runtime uses its own
   deterministic Gaussian dither at the same 1e-5 amplitude; it is not
   bit-identical. Set `RMI_COHERE_ASR_DITHER=0` for checkpoint-level

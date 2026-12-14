@@ -80,19 +80,23 @@ Two details matter when reading the tensors:
 - The tied embedding is stored once as `dec.emb.weight`; the runtime uses
   the same rows for token lookup and the transposed output projection.
 
-## Skipped tensors
+## Timestamp heads
 
-The auxiliary CTC/timestamp heads (`aux_ctc.*`, 14965 classes) and the
-batch-norm `num_batches_tracked` counters are not part of transcription
-and are not written. The converter records
-`cohere_asr_v2.timestamp_heads = "unimplemented"`, which the runtime
+The auxiliary heads (`aux_ctc.*`) are written: the word timestamp (CTC) head
+(`align.ts.head.*`, 14965 classes) and the word boundary head
+(`align.bnd.*`, a dilated CNN over the encoder states and the log-mel
+features). The alignment tokenizer, the vocabulary of the CTC head, is
+embedded as `tokenizer.huggingface.alignment_json`. The converter records
+`cohere_asr_v2.timestamp_heads = "word_ctc_boundary"`, which the runtime
 requires.
+
+Only the batch-norm `num_batches_tracked` counters are skipped.
 
 ## Verification
 
 `--verify` re-reads the finished GGUF and checks the architecture, file
-type, profile, source hash, timestamp-head marker, embedded tokenizer, and
-the exact tensor inventory (1746 tensors for the `2.0` profile, 882 for
+type, profile, source hash, timestamp-head marker, embedded tokenizers, and
+the exact tensor inventory (1779 tensors for the `2.0` profile, 915 for
 `2.0-nano`) including each tensor's GGML type and shape.
 The initial write streams tensor payloads instead of retaining the whole output
 in memory, so F32 export does not need an 8.5 GB heap. All six export
