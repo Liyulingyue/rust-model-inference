@@ -227,24 +227,46 @@ VibeVoice ASR: 60.00s audio, 21 chunks in 956.76s (transcribe 955.91s, RTF 15.93
 
 默认路径（带噪声）因为 CLI 拿不到 `--seed`（见 §8 问题 2），两次跑可能差一个空格。
 
-## 6. HTTP 入口：**未接入**
+## 6. HTTP 入口
 
-HTTP 服务端的 `Backend` 枚举里没有 VibeVoice；`/v1/audio/transcriptions` 只对
-`Backend::Asr | Audio8 | HySimulMt` 注册（`src/app/server/mod.rs` 的路由分支）。
-用同一对权重起服务端：
-
-```text
-text runtime unavailable: No TextRuntime adapter for architecture qwen2
-Model 'VibeVoice-ASR-Streaming-7B-Q8_0' loaded (mode=text, host=0.0.0.0, port=18099)
-```
+服务端按 mmproj 的 `clip.audio.projector_type` = `vibevoice_asr` 认出这个前端
+（`src/app/server/mod.rs` 的 `is_vibevoice_mmproj` → `Backend::VibeVoice`），
+`/v1/audio/transcriptions` 与 `/v1/audio/transcriptions_json` 都为它注册。
+起服务时和 CLI 一样要带 `--mmproj` 与 `--audio`（后者选的是 ASR backend，
+音频本身从请求里上传）：
 
 ```text
-POST /v1/audio/transcriptions  → HTTP 404（路由未注册）
-POST /v1/chat/completions      → HTTP 404（arch=qwen2 没有 TextRuntime）
+Model 'VibeVoice-ASR-Streaming-1.5B-Q8_0' loaded (mode=vibevoice, host=127.0.0.1, port=18099)
+Server listening on http://127.0.0.1:18099
 ```
 
-即：**VibeVoice ASR 只有 CLI 入口**，HTTP 侧未实现（`do_transcribe` 的兜底分支会回
-`Server is not running an ASR model`，但那条路由对这个后端根本不会注册）。
+请求：
+
+```text
+POST /v1/audio/transcriptions  → HTTP 200
+{"text":" \n Speaker 0:Y-voice 发布了新模型，Y-voice ASR 可以端到端同时实现 division 和 transcription 的功能。 …"}
+```
+
+`POST /v1/audio/transcriptions_json`（`{"input":"<base64 WAV>"}`）同样返回
+`{"text":"..."}`；`/v1/chat/completions` 仍然是 404（`arch=qwen2` 没有
+TextRuntime）。
+
+**CLI 与 HTTP 的转写逐字节相同。** 两条路径调的是同一套模型层 API
+（`transcribe_streaming` / `transcribe_offline`），流式与离线的分流同样看
+mmproj 元数据。三个 checkpoint 各测一遍，比对的是 CLI 的完整 stdout 与 HTTP
+返回的 `text`：
+
+| checkpoint | 协议 | CLI | HTTP | 逐字节 |
+|---|---|---:|---:|---|
+| `VibeVoice-ASR-Streaming-1.5B` | 流式 | 132 字符 | 132 字符 | ✓ |
+| `VibeVoice-ASR-Streaming-7B` | 流式 | 142 字符 | 142 字符 | ✓ |
+| `VibeVoice-ASR` | 离线 | 177 字符 | 177 字符 | ✓ |
+
+比对时必须设 `VIBEVOICE_ASR_DETERMINISTIC=1`：默认路径的声学 latent 带高斯
+噪声而种子取熵（§8 问题 2），所以两次运行本来就会差一个字（实测一次是
+`division`，一次是 `dilation`）——那是噪声，不是两条路径的差异。
+
+> 这一节记录的是 **2026-12-14** 在本机（x86_64）用真权重的端到端实测。
 
 ## 7. `--language` 被静默忽略
 
@@ -527,7 +549,7 @@ RTF 13.1（226.99 s / 17.28 s）。
 
 ## 11. 未覆盖
 
-- **HTTP**：见 §6。三个 checkpoint 都只有 CLI 入口。
+- **HTTP**：已接入并实测（§6）。三个 checkpoint 的 CLI 与 HTTP 转写逐字节相同。
 - **设备路径**：`--compute vulkan` 对本模型无意义（没有设备算子），本轮未测。
 - **长音频**：官方主打 60 分钟单遍；本轮只跑到 60 s。`transcribe_streaming` 的
   session 容量按 `windows × (audio_rows + max_new_tokens + 3) + prompt` 估算，

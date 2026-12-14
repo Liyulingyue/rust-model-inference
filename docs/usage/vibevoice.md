@@ -21,9 +21,9 @@ VibeVoice ASR 是一族 `arch=qwen2` LLM + `vibevoice_asr` mmproj 的 ASR 配对
 > 必须**同时**传 `--mmproj`（含 `vibevoice_asr` projector 元数据）和
 > `--audio`（WAV）。
 >
-> **只有 CLI 入口**：HTTP 服务端的 `Backend` 枚举里没有 VibeVoice，
-> `/v1/audio/transcriptions` 只对 `Asr | Audio8 | HySimulMt` 注册，所以用这对权重
-> 起服务端会得到 404（详见[验证文档 §6](../../tools/oracle/vibevoice/validation.md)）。
+> CLI 与 HTTP 两个入口都接了：HTTP 端服务端按 mmproj 的
+> `clip.audio.projector_type` 认出 VibeVoice 前端，起服务时同样要带
+> `--audio`（它选的是 ASR backend，音频本身从请求里上传）。
 
 ## 1. 从 checkpoint 导出
 
@@ -94,6 +94,40 @@ VibeVoice ASR 的 mmproj 通过 `general.architecture` = `clip` +
 > （`src/app/cli/options.rs:656-668`），所以声学 latent 的高斯噪声永远取熵种子，
 > 同一段音频两次跑可能差一个空格。要可复现请设 `VIBEVOICE_ASR_DETERMINISTIC=1`
 > （不加噪声）。
+
+### HTTP
+
+服务端按 mmproj 的 `clip.audio.projector_type` = `vibevoice_asr` 认出这个前端
+（`src/app/server/mod.rs` 的 `is_vibevoice_mmproj`），所以起服务时带
+`--mmproj` 与 `--audio`（后者选的是 ASR backend，音频本身从请求里上传）：
+
+```sh
+target/release/rust-model-inference --serve \
+  --model models/VibeVoice-ASR-Streaming-7B/VibeVoice-ASR-Streaming-7B-Q8_0.gguf \
+  --mmproj models/VibeVoice-ASR-Streaming-7B/mmproj-VibeVoice-ASR-Streaming-7B-BF16.gguf \
+  --audio speech.wav --host 127.0.0.1 --port 8080
+
+curl http://127.0.0.1:8080/v1/audio/transcriptions \
+  -F file=@speech.wav
+```
+
+`POST /v1/audio/transcriptions_json` 也接（`{"input":"<base64 WAV>"}`），
+两个路由都返回 `{"text":"..."}`。
+
+服务端与 CLI 用的是同一套模型层 API（`transcribe_streaming` /
+`transcribe_offline`），流式/离线的分流同样看 mmproj 元数据，不需要额外开关。
+请求的 `prompt` 字段是 hotwords 行，对应 CLI 的 `--prompt`（`context_info`）；
+`language` 字段对这个模型无效（见上面那段说明）。
+
+解码上限按 checkpoint 分档，与 CLI 一致：流式 256 token/chunk、离线 512 token
+（`--max-tokens` 可覆盖）。
+
+三个 checkpoint 都实测过（真权重，x86_64，2026-12-14）：CLI 的完整 stdout 与
+HTTP 返回的 `text` **逐字节相同**（流式 1.5B 132 字符、流式 7B 142 字符、
+离线 7B 177 字符）。
+
+> 比对时要设 `VIBEVOICE_ASR_DETERMINISTIC=1`：默认路径的声学 latent 带高斯
+> 噪声而种子取熵，两次运行本来就会差一个字，那是噪声而不是两条路径的差异。
 
 ## 3. mmproj 元数据约定
 
@@ -186,7 +220,7 @@ processor 的输出逐位一致（f32 舍入级）。详见
 | `--audio` 格式 | 只支持 RIFF/WAVE（PCM16）；MP3 需先转 WAV |
 | `--language` | 被静默忽略（见 §2） |
 | `--seed` | 被 CLI 校验挡掉（见 §2） |
-| HTTP | 未接入（见页首） |
+| HTTP | 已接入 `/v1/audio/transcriptions[_json]`（见 §2 的 HTTP 段） |
 | 非流式 checkpoint | **已支持**（本轮新加，见 §4、§5） |
 | 流式 | `transcribe_streaming` 是流式；chunk window + lookahead 由 metadata 决定 |
 | 离线上限 | 默认 512 个新 token（`--max-tokens` 可调），流式是每 chunk 256 |
