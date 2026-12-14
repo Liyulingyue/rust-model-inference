@@ -11386,6 +11386,47 @@ fn check_min_term_input_sums(context: &VulkanContext, input: &[f32]) -> Result<(
     Ok(())
 }
 
+/// The Q8_0 block: an F16 scale and 32 values.
+const Q8_0_BLOCK_BYTES: usize = 34;
+
+/// The Q8_0 block in the split layout: 32 values and a 4-byte scale word.
+///
+/// The data comes first, so a block is 32-byte aligned and a lane can read
+/// it with two 16-byte loads; the scale follows in its own array, one
+/// 4-byte word each, so a block's scale is one aligned load.
+const Q8_0_SPLIT_BLOCK_BYTES: usize = 36;
+
+/// Repack a Q8_0 weight matrix into the split layout.
+///
+/// The GGUF layout puts each block's scale in front of its 32 values, so
+/// the values start two bytes into the block and the blocks are 34 bytes
+/// apart. A warp that reads four bytes per lane then touches 32 different
+/// 32-byte sectors -- the values are 2-byte aligned, so half the blocks
+/// need two loads and a shift to get their four bytes back -- and the
+/// kernel ends up bound by its own load stream instead of by the memory.
+///
+/// The split layout keeps the same bytes: the scale and the 32 values of
+/// every block, in a different order. The data is `n_out * blocks * 32`
+/// bytes and the scales follow it, `n_out * blocks * 4`.
+///
+/// `docs/develop/TODO.md` TODO-103 has the measurement that asks for this
+/// and the shader half that reads it.
+pub(crate) fn split_q8_0_blocks(bytes: &[u8], n_in: usize, n_out: usize) -> Vec<u8> {
+    let blocks = n_in / 32;
+    let data_bytes = n_out * blocks * 32;
+    let mut split = vec![0u8; data_bytes + n_out * blocks * 4];
+    for column in 0..n_out {
+        for block in 0..blocks {
+            let source = (column * blocks + block) * Q8_0_BLOCK_BYTES;
+            let data = (column * blocks + block) * 32;
+            split[data..data + 32].copy_from_slice(&bytes[source + 2..source + 34]);
+            let scale = data_bytes + (column * blocks + block) * 4;
+            split[scale..scale + 2].copy_from_slice(&bytes[source..source + 2]);
+        }
+    }
+    split
+}
+
 fn synthetic_weight(format: GpuWeightFormat, n_in: usize, n_out: usize) -> Vec<u8> {
     let (elements, bytes, _) = format.layout();
     let blocks = n_in / elements;
@@ -15326,6 +15367,202 @@ mod tests {
     ///
     /// The numbers decide whether narrowing the barrier is worth doing or
     /// whether the cost is the drain itself.
+    /// The Q8_0 projection kernels, timed on the decode's own shapes.
+    ///
+    /// The decode runs one row at a time, and the shared layer picks the
+    /// kernel: the cooperative one for a narrow output, the row kernel for a
+    /// wide one, and the tiled one only when there is more than one row. This
+    /// times all three at one row, so the choice can be made on a
+    /// measurement instead of on the shape of the API.
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn vulkan_q8_projection_kernels_on_the_decode_shapes() {
+        use super::*;
+        for (width, outputs) in [
+            (1024usize, 1024usize),
+            (1024, 2048),
+            (1024, 3072),
+            (1024, 4096),
+            (3072, 1024),
+            // The discriminating pairs: the same column count with a smaller
+            // working set, and the same working set with fewer columns.
+            (256, 4096),
+            (512, 4096),
+            (2048, 2048),
+        ] {
+            q8_projection_kernels(width, outputs, 1);
+        }
+    }
+
+    /// The same shapes with F16 weights, as the reference for what the
+    /// hardware can do on a contiguous, aligned weight layout.
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn vulkan_f16_projection_kernels_on_the_decode_shapes() {
+        use super::*;
+        for (width, outputs) in [
+            (1024usize, 1024usize),
+            (1024, 2048),
+            (1024, 3072),
+            (1024, 4096),
+        ] {
+            f16_projection_kernels(width, outputs);
+        }
+    }
+
+    /// Time the F16 projection kernels on one shape.
+    fn f16_projection_kernels(width: usize, outputs: usize) {
+        use super::*;
+        const DISPATCHES: usize = 64;
+        const REPEATS: usize = 3;
+        let context = crate::vulkan::leaked_test_context();
+        let weight = super::synthetic_weight(GpuWeightFormat::F16, width, outputs);
+        let layout = BatchedLinearLayout::new(1, width, outputs).unwrap();
+        let mut ops = Qwen3Ops::new_with_size(context, layout.size, 2).unwrap();
+        let buffer = unsafe { context.upload_static(&weight) }.unwrap();
+        let bindings = ops
+            .bind_weight_buffers(&[buffer], &[GpuWeightFormat::F16])
+            .unwrap();
+        let input: Vec<f32> = (0..width)
+            .map(|i| ((i * 29 % 251) as f32 - 125.0) / 97.0)
+            .collect();
+        ops.write_f32(layout.input, &input).unwrap();
+        let (push, _) = matmul_rows_push(
+            layout.size,
+            &context.limits,
+            bindings,
+            layout.input,
+            layout.scales,
+            None,
+            &[(layout.output, outputs, outputs * 4)],
+            width,
+            1,
+            width,
+        )
+        .unwrap();
+        let grid = row_dispatch(outputs.div_ceil(64), 1, &context.limits).unwrap();
+        let bytes = width * outputs * 2;
+        let mut best = f64::MAX;
+        for _ in 0..REPEATS {
+            let started = std::time::Instant::now();
+            let commands = TokenCommands::begin(context).unwrap();
+            for _ in 0..DISPATCHES {
+                unsafe {
+                    commands.bind(
+                        ops.pipelines[F16_MATMUL],
+                        context.pipeline_layout,
+                        &[bindings.descriptor_set],
+                        bytemuck::cast_slice(&push),
+                    );
+                    commands.dispatch(grid[0], grid[1], grid[2]);
+                    ops.barrier(&commands);
+                }
+            }
+            commands.submit_and_wait().unwrap();
+            best = best.min(started.elapsed().as_secs_f64() * 1.0e6);
+        }
+        eprintln!(
+            "[f16-kernel] {width}x{outputs}: {:.1}us ({:.0} GB/s)",
+            best / DISPATCHES as f64,
+            bytes as f64 / (best / DISPATCHES as f64) / 1.0e3
+        );
+        unsafe { context.destroy_completed_buffers(&[buffer]) }.unwrap();
+    }
+
+    /// Time the three Q8_0 projection kernels on one shape.
+    fn q8_projection_kernels(width: usize, outputs: usize, rows: usize) {
+        use super::*;
+        const DISPATCHES: usize = 64;
+        const REPEATS: usize = 3;
+        let context = crate::vulkan::leaked_test_context();
+        let weight = super::synthetic_weight(GpuWeightFormat::Q8_0, width, outputs);
+        let layout = BatchedLinearLayout::new(rows, width, outputs).unwrap();
+        let mut ops = Qwen3Ops::new_with_size(context, layout.size, 2).unwrap();
+        let buffer = unsafe { context.upload_static(&weight) }.unwrap();
+        let bindings = ops
+            .bind_weight_buffers(&[buffer], &[GpuWeightFormat::Q8_0])
+            .unwrap();
+        let mut q8 = vec![0; rows * width];
+        let mut scales = vec![0.0; rows * width / 32];
+        crate::ops::quantize_q8_0_into(
+            &(0..rows * width)
+                .map(|i| ((i * 29 % 251) as f32 - 125.0) / 97.0)
+                .collect::<Vec<_>>(),
+            rows * width,
+            &mut q8,
+            &mut scales,
+        );
+        let packed: Vec<f32> = q8
+            .chunks_exact(4)
+            .map(|word| f32::from_bits(u32::from_ne_bytes(word.try_into().unwrap())))
+            .collect();
+        ops.write_f32(layout.q8, &packed).unwrap();
+        ops.write_f32(layout.scales, &scales).unwrap();
+        let (push, _) = matmul_rows_push(
+            layout.size,
+            &context.limits,
+            bindings,
+            layout.q8,
+            layout.scales,
+            None,
+            &[(layout.output, outputs, outputs * 4)],
+            width,
+            rows,
+            width,
+        )
+        .unwrap();
+
+        // The three grids: the cooperative kernel splits the input across
+        // eight lanes (columns/2 workgroups), the row kernel gives one lane
+        // per output column (columns/64), and the tiled kernel is the row
+        // kernel with the token tile.
+        let cooperative_grid =
+            matmul_dispatch(outputs.div_ceil(2), 1, push[13] as usize, &context.limits).unwrap();
+        let row_grid = row_dispatch(outputs.div_ceil(64), rows, &context.limits).unwrap();
+        let tiled_grid = row_dispatch(outputs.div_ceil(64), rows, &context.limits).unwrap();
+
+        let bytes = width * outputs * 34 / 32;
+        let mut times = Vec::new();
+        for (name, pipeline, grid) in [
+            ("cooperative", Q8_MATMUL_COOPERATIVE, cooperative_grid),
+            ("row", Q8_MATMUL_GROUPED, row_grid),
+            ("tiled", Q8_MATMUL_GROUPED_TILED, tiled_grid),
+        ] {
+            let mut best = f64::MAX;
+            for _ in 0..REPEATS {
+                let started = std::time::Instant::now();
+                let commands = TokenCommands::begin(context).unwrap();
+                for _ in 0..DISPATCHES {
+                    unsafe {
+                        commands.bind(
+                            ops.pipelines[pipeline],
+                            context.pipeline_layout,
+                            &[bindings.descriptor_set],
+                            bytemuck::cast_slice(&push),
+                        );
+                        commands.dispatch(grid[0], grid[1], grid[2]);
+                        ops.barrier(&commands);
+                    }
+                }
+                commands.submit_and_wait().unwrap();
+                best = best.min(started.elapsed().as_secs_f64() * 1.0e6);
+            }
+            times.push((name, best / DISPATCHES as f64));
+        }
+        eprintln!(
+            "[q8-kernel] {width}x{outputs} rows={rows}: {}",
+            times
+                .iter()
+                .map(|(name, micros)| format!(
+                    "{name} {micros:.1}us ({:.0} GB/s)",
+                    bytes as f64 / micros / 1.0e3
+                ))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        unsafe { context.destroy_completed_buffers(&[buffer]) }.unwrap();
+    }
+
     #[test]
     #[ignore = "requires a Vulkan device"]
     fn vulkan_barrier_forms_cost_per_dispatch() {
@@ -15506,6 +15743,58 @@ mod tests {
         let mut report = Vec::new();
         check_qwen3_f32_kv_contract(&context, &mut report).unwrap();
         eprint!("{}", String::from_utf8_lossy(&report));
+    }
+
+    /// The split Q8_0 layout keeps every byte the GGUF layout has.
+    ///
+    /// The layout is what TODO-103's projection fix needs on the host side:
+    /// the data first, 32 bytes per block so a lane can read it with two
+    /// 16-byte loads, and the scales in their own array so a block's scale
+    /// is one aligned load. This checks that the repack moves the bytes and
+    /// nothing else -- a block read back out of the split layout has to be
+    /// the block that went in.
+    #[test]
+    fn q8_0_split_layout_keeps_every_byte() {
+        use super::*;
+        const N_IN: usize = 256;
+        const N_OUT: usize = 5;
+        let weight = synthetic_weight(GpuWeightFormat::Q8_0, N_IN, N_OUT);
+        let split = split_q8_0_blocks(&weight, N_IN, N_OUT);
+        let blocks = N_IN / 32;
+        assert_eq!(
+            split.len(),
+            N_OUT * blocks * 32 + N_OUT * blocks * 4,
+            "the split layout is the data plus the scales"
+        );
+        for column in 0..N_OUT {
+            for block in 0..blocks {
+                let source = (column * blocks + block) * Q8_0_BLOCK_BYTES;
+                let data = (column * blocks + block) * 32;
+                let scale = N_OUT * blocks * 32 + (column * blocks + block) * 4;
+                assert_eq!(
+                    &split[data..data + 32],
+                    &weight[source + 2..source + 34],
+                    "the values of column {column} block {block}"
+                );
+                assert_eq!(
+                    &split[scale..scale + 2],
+                    &weight[source..source + 2],
+                    "the scale of column {column} block {block}"
+                );
+                assert_eq!(
+                    &split[scale + 2..scale + 4],
+                    &[0, 0],
+                    "the scale word's high half is padding"
+                );
+            }
+        }
+        // The data is 32-byte aligned, so a lane can read a block with two
+        // 16-byte loads; that is the whole point of the layout.
+        assert_eq!(N_OUT * blocks * 32 % 32, 0);
+        for column in 0..N_OUT {
+            let data = (column * blocks) * 32;
+            assert_eq!(data % 16, 0, "column {column} starts 16-byte aligned");
+        }
     }
 
     /// The decode path's Q8_0 kernel, against the CPU's.

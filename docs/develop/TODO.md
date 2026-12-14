@@ -4116,49 +4116,107 @@ RTX 3060 Ti 上实测 GPU 时间 **15.1 ms/token** ⇒ **31 GB/s**。
 
 #### 事实二：越宽的投影，字节率越差（同一个核）
 
-微基准（`vulkan_barrier_forms_cost_per_dispatch`，屏障关掉，只量核）：
-RTX 3060 Ti，Q8_0，rows=1，每形状 256 次 dispatch 取最小：
+微基准（`vulkan_q8_projection_kernels_on_the_decode_shapes`，rows=1，64 次
+dispatch 取最小；三个核各量一遍）：
 
-| 形状 | 权重 | 每次 | 字节率 |
+| 形状 | 权重 | cooperative（decode 用的） | row | tiled（prefill 用的） |
+|---|---|---|---|---|
+| 1024 × 1024 | 1.11 MB | 13.0 µs（86 GB/s） | 44.8（25） | 48.3（23） |
+| 1024 × 2048 | 2.23 MB | 19.7 µs（113 GB/s） | 63.9（35） | 77.0（29） |
+| 1024 × 3072 | 3.34 MB | 160.6 µs（**21 GB/s**） | 502.4（7） | 615.0（5） |
+| 1024 × 4096（QKV） | 4.45 MB | 365.1 µs（**12 GB/s**） | 967.6（5） | 952.8（5） |
+| 3072 × 1024 | 3.34 MB | 165.1 µs（20 GB/s） | 365.1（9） | 460.4（7） |
+
+**cooperative 是三个核里最快的，decode 已经用它了** ⇒ 换核不是答案。
+按模型算：**QKV 那一次投影 365 µs × 28 层 ≈ 10.2 ms，就是 15.1 ms 里的 68%。**
+
+#### 事实三：断崖在**工作集**，不在列数
+
+| 形状 | 列数 | 权重 | 字节率 |
 |---|---|---|---|
-| 1024 × 1024 | 1.11 MB | **5.2 µs** | **214 GB/s** |
-| 3072 × 1024 | 3.34 MB | 140 µs | 24 GB/s |
-| 1024 × 3072 | 3.34 MB | 200 µs | 17 GB/s |
-| **1024 × 4096（QKV）** | 4.45 MB | **380 µs** | **12 GB/s** |
+| 256 × 4096 | 4096 | 0.35 MB | 73 GB/s |
+| 512 × 4096 | 4096 | 0.70 MB | 118 GB/s |
+| 1024 × 2048 | 2048 | 2.23 MB | 113 GB/s |
+| 1024 × 3072 | 3072 | 3.34 MB | **21 GB/s** |
+| 2048 × 2048 | 2048 | 4.45 MB | **9 GB/s** |
+| 3072 × 1024 | 1024 | 3.34 MB | **20 GB/s** |
 
-**输出越宽，字节率越差**：同一个核、同样 32 个 block/列，输出 1024 列时
-214 GB/s，输出 4096 列时 12 GB/s —— **差 18 倍**。
-按模型算：**QKV 那一次投影 380 µs × 28 层 ≈ 10.6 ms，就是 15.1 ms 里的 68%。**
+列数一样（4096）而工作集小 ⇒ 快；工作集一样而列数不同 ⇒ 一样慢。
+断崖在 **2.2 MB 与 3.3 MB** 之间 —— 那是 L2 装不装得下权重的地方。
+装得下时是 113–118 GB/s（**这已经是核自己的天花板，不是 L2 的**）；
+装不下时掉到 9–21 GB/s（DRAM + 扇区浪费）。
 
-#### 事实三：不是同步的问题
+⇒ 两个独立的损失：**核的天花板只有 ~120 GB/s**（离 L2 能给的差一个量级），
+**装不进 L2 时再掉一个量级**。
 
-同一张表里，屏障开与关对宽投影**没有差别**（380 µs vs 389 µs）⇒ 宽投影慢在
-核自己，不在排空。（屏障对**窄**投影才有明显占比：1024×1024 上 9.7 µs 里有
-4.5 µs 是屏障。）
+#### 事实四：不是同步的问题
 
-#### 待查：为什么宽投影的字节率会塌
+宽投影开不开屏障**没有差别**（365 µs vs 389 µs）⇒ 宽投影慢在核自己。
+（屏障对**窄**投影才有明显占比：1024×1024 上 9.7 µs 里有 4.5 µs 是屏障。）
 
-`shaders/glsl/q8_matmul_grouped.comp`（与它的 dp4a 孪生）每个 lane 负责一个
-输出列，内层循环按 **4 字节**取权重（`weight_word()` 一次一个 `uint`），而
-Q8_0 的块布局是 **34 字节**（32 字节数据 + 2 字节 F16 scale）⇒
-① 每条 4 字节的取指都跨在一个 32 字节扇区的中间，靠 L1 兜住复用；
-② 34 的步长让每个 block 的数据只有 2 字节对齐，**用不了 16 字节的宽取**。
-候选方向：
-- **换权重布局**：把 scale 从块里挪出来（单独的 scale 数组），数据块变成
-  32 字节对齐 ⇒ 可以用 `uint4`/`int4` 一次取 16 字节，取指数降到 1/4；
-  这要动主机侧的权重上传（`bind_weight_buffers` 那一路）。
-- **换归约方向**：把 K 维切到不同 workgroup（现在只切到 lane），换并行度。
-- **换核**：dp4a 的那条路（`q8_matmul_grouped_dp4a.comp`）在宽形状上是不是已经
-  更好？本条只测了非 dp4a 的那条。
+#### 核里的机制（读 `shaders/glsl/q8_matmul_cooperative_dp4a.comp`）
 
-**前置**：先确认 Qwen3 的 decode 走的是哪条核（`RUST_GPU_DISPATCH_TRACE=2` 的
-有序 dispatch 日志能看 kernel 与 grid），再动手。
+Q8_0 的块是 **34 字节**：2 字节 F16 scale + 32 字节 int8。核的内层循环是：
 
-**顺带记下**：head（1024 × 151936 = 155 MB）**不在设备上** —— 模型在 CPU 上算
-它（dispatch trace 每 token 113 次量化 = 112 次层内投影 + 1 次 head 的输入
-量化，但投影只有 112 次）。设备上跑 head 的形状实测 **254 ms/次**（0.6 GB/s），
-所以 head 上设备是另一件事，得先修核。
+```glsl
+uint byte_offset = offset + 2u + part * 4u;
+uint a = weight_word(slot, byte_offset >> 2u);
+uint b = weight_word(slot, (byte_offset >> 2u) + 1u);   // 无条件取，shift==0 时也取
+uint shift = (byte_offset & 3u) * 8u;
+uint packed = shift == 0u ? a : (a >> shift) | (b << (32u - shift));
+```
 
-**关联**：`shaders/glsl/q8_matmul_grouped.comp`、
-`shaders/glsl/q8_matmul_grouped_dp4a.comp`、`src/vulkan/ops.rs`
-（`vulkan_barrier_forms_cost_per_dispatch` 探针）、`src/vulkan/ops.rs::record_linear_dispatch`。
+⇒ **每个块 17 次 4 字节取**（1 次 scale + 8 组 × 2 次），而一个 warp 的 64 个 lane
+各自读**不同的列**（列间距 = blocks_per_row × 34 字节）⇒ **每次取指令都碰 32 个
+不同的 32 字节扇区**，一个 warp-load 只用掉 128 字节里的 128，但 L1 要搬 32 个
+扇区（1024 字节）⇒ **L1 带宽被浪费 8 倍**。
+而且数据在块内偏移 2（34 不是 4 的倍数）⇒ 一半的块还要两次取加移位才能凑出
+4 个字节。
+
+还有一处：`dots[shared_block * 8u + part]` 与 `input_words[block * 8u + part]`
+的**跨 lane 步长是 8 个 int** ⇒ 一个 warp 的 32 个 lane 只落在 8 个 bank 上 ⇒
+**4 路 bank 冲突**（每块约 26 次共享访问 × 4）。
+
+⇒ 两个候选机制（L1 的扇区浪费、共享内存的 bank 冲突）都指向**同一个核的同一个
+内层循环**，量级也相当（每 warp 每块各约 100 周期）。
+
+#### 待做：两个修法，都要改 shader
+
+**修法 A（便宜，只改 shader，数值不变）：把共享数组的步长从 8 改成 9。**
+9 与 32 互质 ⇒ 32 个 lane 落在 32 个 bank 上，无冲突。共享内存多占 384 B，
+**取指的顺序与数值一个字都不改** ⇒ 逐位一致不受影响。改动约 6 行
+（`dots` 的写与读、`input_words` 的读与 staging 的落点）。
+**但收益不确定**：如果主导的是 L1 的扇区浪费，A 只能给 1.2–1.5×。
+
+**修法 B（大，host + shader，收益大）：把权重换成「数据与 scale 分开」的布局。**
+数据在前（每块 32 字节 ⇒ 16 字节对齐 ⇒ 一个 lane 两次 16 字节取），scale 单独
+一个数组（每块 4 字节字，低 2 字节是 F16 ⇒ 一次对齐取）。取指令从 17 次降到
+3 次/块，扇区利用率从 8 倍浪费变成不浪费。代价：**每个块 34 → 36 字节（+5.9%）**
+的显存与带宽，以及**所有读 Q8_0 权重的 shader 都要改**
+（`q8_matmul_grouped{,_dp4a}.comp`、`q8_matmul_cooperative_dp4a.comp`、
+`q8_matmul_tiled_dp4a*.comp`、`q8_matmul_transposed.comp`、MoE 的
+`q8_expert_*`），外加 **push constant 要多带 scale 数组的偏移**（每 slot 一项）。
+
+**host 那一半已经写好了（2026-12-14）**：`src/vulkan/ops.rs::split_q8_0_blocks`
+把 GGUF 的 34 字节块重排成「32 字节数据 + 4 字节 scale 字」的分裂布局，
+`q8_0_split_layout_keeps_every_byte` 证明**每一个字节都还在**（数据 16 字节对齐）。
+**shader 那一半要 SPIR-V 重编** ⇒ 需要仓库锁定的 glslang（Ubuntu 24.04 / 15.1.0）
+或等价的机器（192.168.0.193 上的 16.2.0 已验过与 15.1.0 字节相同）。
+
+**⇒ 下一步的顺序**：先做 A（6 行，重编一次就能量）⇒ 若不够再做 B。
+A 与 B 的顺序也可以反过来，但 A 便宜得多，值得先试。
+
+#### 顺带记下
+
+- **head（1024 × 151936 = 155 MB）不在设备上**：模型在 CPU 上算它（dispatch trace
+  每 token 113 次量化 = 112 次层内投影 + 1 次 head 的输入量化，但投影只有 112 次）。
+  设备上跑 head 的形状实测 **254 ms/次**（0.6 GB/s）⇒ head 上设备是另一件事，
+  得先修核。
+- **换 F16 权重**（设备上存 F16，用连续对齐的 F16 核）是另一个方向：内存 ×2，
+  数值不再是 CPU 的整数点积（**逐位一致会丢**），属于取舍不是纯性能改动。
+
+**关联**：`shaders/glsl/q8_matmul_cooperative_dp4a.comp`、
+`shaders/glsl/q8_matmul_grouped{,_dp4a}.comp`、
+`shaders/glsl/q8_matmul_tiled_dp4a.comp`、`src/vulkan/ops.rs`
+（`split_q8_0_blocks`、`vulkan_q8_projection_kernels_on_the_decode_shapes`、
+`vulkan_f16_projection_kernels_on_the_decode_shapes`）。
