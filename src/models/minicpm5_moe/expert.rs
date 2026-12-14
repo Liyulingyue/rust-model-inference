@@ -9,8 +9,8 @@ use super::{
 };
 use crate::vulkan::dense::UploadedBuffers;
 use crate::vulkan::ops::{
-    f32_region, region, ArenaRegion, ExpertActivationLayout, ExpertSelection, GpuMatmulSpec,
-    GpuWeightFormat, OperatorBindings, Qwen3Ops, TokenCommands,
+    f32_region, region, ArenaRegion, ExpertActivationLayout, ExpertQ8, ExpertSelection,
+    GpuMatmulMode, GpuMatmulSpec, GpuWeightFormat, OperatorBindings, Qwen3Ops, TokenCommands,
 };
 use crate::vulkan::{GpuBuffer, VulkanContext, VulkanError};
 use std::sync::{
@@ -27,9 +27,8 @@ pub(super) enum GateUp {
 #[derive(Clone, Copy)]
 enum Activation {
     Q8K,
-    /// Formats with their own Q8_0/Q8_K activation contract. Each projection
-    /// quantizes its own input; this keeps the shared selected-expert executor
-    /// available for Q8_0 and the other block formats.
+    BlockQ8,
+    /// Float weights, mixed activation families and specialized input modes.
     PerProjection,
 }
 
@@ -422,12 +421,17 @@ impl ExpertExecutor {
 }
 
 impl Activation {
-    fn for_formats(formats: [GpuWeightFormat; 3]) -> Self {
-        if formats
-            .into_iter()
-            .all(GpuWeightFormat::uses_q8k_activation)
+    fn for_specs(specs: [GpuMatmulSpec; 3]) -> Self {
+        if specs
+            .iter()
+            .any(|spec| spec.mode != GpuMatmulMode::Prepared)
         {
+            return Self::PerProjection;
+        }
+        if specs.iter().all(|s| s.format.uses_q8k_activation()) {
             Self::Q8K
+        } else if specs.iter().all(|s| s.format.uses_block_q8_activation()) {
+            Self::BlockQ8
         } else {
             Self::PerProjection
         }
@@ -437,7 +441,7 @@ impl Activation {
 impl ExpertLayerBindings {
     pub(super) fn new(gate_up: GateUp, down: OperatorBindings, specs: [GpuMatmulSpec; 3]) -> Self {
         let formats = specs.map(|spec| spec.format);
-        let activation = Activation::for_formats(formats);
+        let activation = Activation::for_specs(specs);
         Self {
             gate_up,
             down,
@@ -458,16 +462,16 @@ impl Layout {
         split_cold_projections: bool,
     ) -> Result<(), VulkanError> {
         let activation = layer_bindings.activation;
-        if matches!(activation, Activation::Q8K) {
-            ops.record_quantize_q8_k_rows(
-                commands,
-                self.input,
-                self.q8,
-                self.scales,
-                cfg.hidden,
-                rows,
-                cfg.hidden,
-            )?;
+        let scratch = match activation {
+            Activation::Q8K | Activation::BlockQ8 => Some(ExpertQ8 {
+                codes: self.q8,
+                scales: self.scales,
+                sums: matches!(activation, Activation::BlockQ8).then_some(self.sums),
+            }),
+            Activation::PerProjection => None,
+        };
+        if let Some(input) = scratch {
+            ops.record_quantize_experts(commands, self.input, input, cfg.hidden, rows)?;
         }
         let selection = ExpertSelection {
             ids: self.ids,
@@ -488,12 +492,11 @@ impl Layout {
         let up = (self.up, width, stride);
         let mut start = ops.recorded_dispatch_count();
         let mut project = |bindings, outputs: &mut [(ArenaRegion, usize, usize)]| {
-            if matches!(activation, Activation::Q8K) {
-                return ops.record_selected_all_slots_prequantized_q8k_matmul_rows(
+            if let Some(input) = scratch {
+                return ops.record_selected_all_slots_prequantized_matmul_rows(
                     commands,
                     bindings,
-                    self.q8,
-                    self.scales,
+                    input,
                     outputs,
                     cfg.hidden,
                     rows,
@@ -537,7 +540,7 @@ impl Layout {
         }
         // Cold prefill can fault in every selected expert page. Give down a
         // separate fence on the first pass, then batch the warm projections.
-        if split_cold_projections && matches!(activation, Activation::Q8K) {
+        if split_cold_projections && scratch.is_some() {
             commands.submit_and_reopen()?;
         }
         ops.record_silu_mul_rows_into(
@@ -550,26 +553,17 @@ impl Layout {
             false,
         )?;
 
-        if matches!(activation, Activation::Q8K) {
-            ops.record_quantize_q8_k_rows(
-                commands,
-                self.gate,
-                self.q8,
-                self.scales,
-                cfg.expert_width,
-                rows * cfg.selected,
-                cfg.expert_width,
-            )?;
+        if let Some(input) = scratch {
+            ops.record_quantize_experts(commands, self.gate, input, width, rows * cfg.selected)?;
             let outputs = [(
                 self.routed,
                 cfg.hidden,
                 cfg.selected * cfg.hidden * size_of::<f32>(),
             )];
-            ops.record_selected_all_slots_prequantized_q8k_matmul_rows(
+            ops.record_selected_all_slots_prequantized_matmul_rows(
                 commands,
                 layer_bindings.down,
-                self.q8,
-                self.scales,
+                input,
                 &outputs,
                 cfg.expert_width,
                 rows,
@@ -661,12 +655,19 @@ mod tests {
         use super::Activation;
         use GpuWeightFormat::*;
         assert!(matches!(
-            Activation::for_formats([Q4_K, Q8_0, Q6_K]),
+            Activation::for_specs([Q4_K, Q8_0, Q6_K].map(GpuMatmulSpec::from)),
             Activation::PerProjection
         ));
         assert!(matches!(
-            Activation::for_formats([IQ2_XXS, Q5_K, Q6_K]),
+            Activation::for_specs([IQ2_XXS, Q5_K, Q6_K].map(GpuMatmulSpec::from)),
             Activation::Q8K
+        ));
+        let mut specs = [Q4_0, Q5_1, Q8_0].map(GpuMatmulSpec::from);
+        assert!(matches!(Activation::for_specs(specs), Activation::BlockQ8));
+        specs[0].mode = super::GpuMatmulMode::Q8KInput;
+        assert!(matches!(
+            Activation::for_specs(specs),
+            Activation::PerProjection
         ));
     }
 

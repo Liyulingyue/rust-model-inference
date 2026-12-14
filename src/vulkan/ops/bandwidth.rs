@@ -326,9 +326,20 @@ fn packed_expert_projection_timings() {
                         } else {
                             None
                         };
-                        ops.record_selected_all_slots_prequantized_q8k_matmul_rows(
-                            commands, bindings, codes, scales, &outputs, width, rows, selected,
-                            activation, pairs,
+                        ops.record_selected_all_slots_prequantized_matmul_rows(
+                            commands,
+                            bindings,
+                            super::ExpertQ8 {
+                                codes,
+                                scales,
+                                sums: None,
+                            },
+                            &outputs,
+                            width,
+                            rows,
+                            selected,
+                            activation,
+                            pairs,
                         )
                         .unwrap();
                     });

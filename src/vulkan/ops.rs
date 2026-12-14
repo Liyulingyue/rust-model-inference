@@ -1205,19 +1205,17 @@ impl GpuWeightFormat {
         )
     }
 
+    pub(crate) fn uses_block_q8_activation(self) -> bool {
+        matches!(
+            self,
+            Self::Q8_0 | Self::Q1_0 | Self::Q4_0 | Self::Q4_1 | Self::Q5_0 | Self::Q5_1
+        )
+    }
+
     pub(crate) fn supports_prepared_expert_selection(self) -> bool {
         self.uses_q8k_activation()
-            || matches!(
-                self,
-                Self::Q8_0
-                    | Self::Q4_0
-                    | Self::Q4_1
-                    | Self::Q5_0
-                    | Self::Q5_1
-                    | Self::F32
-                    | Self::F16
-                    | Self::BF16
-            )
+            || self.uses_block_q8_activation()
+            || matches!(self, Self::F32 | Self::F16 | Self::BF16)
     }
 
     pub(crate) fn with_mode(self, mode: GpuMatmulMode) -> GpuMatmulSpec {
@@ -1466,6 +1464,15 @@ pub(crate) struct ExpertSelection {
     pub count: usize,
     pub used: usize,
     pub slot: usize,
+}
+
+/// K and IQ weights use one scale per 256 values. The original block
+/// formats use one scale per 32 values plus sums for the affine formats.
+#[derive(Clone, Copy)]
+pub(crate) struct ExpertQ8 {
+    pub(crate) codes: ArenaRegion,
+    pub(crate) scales: ArenaRegion,
+    pub(crate) sums: Option<ArenaRegion>,
 }
 
 /// Pair table generated from the current router result. Only the shared
@@ -6133,15 +6140,12 @@ impl<'a> Qwen3Ops<'a> {
         groups: impl IntoIterator<Item = (OperatorBindings, &'b [(ArenaRegion, usize, usize)])>,
     ) -> Result<(), VulkanError> {
         let mut has_q8k = false;
-        let mut has_q8_0 = false;
-        for (mut bindings, outputs) in groups {
+        let mut has_block_q8 = false;
+        for (bindings, outputs) in groups {
             let format = bindings.weight_format(outputs.len())?;
             let prepared = bindings.weight_mode == GpuMatmulMode::Prepared;
             let q8k = prepared && format.uses_q8k_activation();
-            let q8_0 = prepared && format == GpuWeightFormat::Q8_0;
-            if q8_0 && has_q8_0 {
-                bindings.weight_mode = GpuMatmulMode::PreQuantized;
-            }
+            let block_q8 = prepared && format.uses_block_q8_activation();
             self.record_selected_weight_matmul_rows_inner(
                 commands,
                 bindings,
@@ -6156,10 +6160,10 @@ impl<'a> Qwen3Ops<'a> {
                 rows,
                 width,
                 None,
-                q8k && has_q8k,
+                (q8k && has_q8k) || (block_q8 && has_block_q8),
             )?;
             has_q8k = q8k;
-            has_q8_0 = q8_0;
+            has_block_q8 = block_q8;
         }
         Ok(())
     }
@@ -6290,16 +6294,48 @@ impl<'a> Qwen3Ops<'a> {
         }))
     }
 
-    /// Record all selected-expert slots for a K-quant projection in one
+    pub(crate) fn record_quantize_experts(
+        &self,
+        commands: &TokenCommands<'_>,
+        input: ArenaRegion,
+        scratch: ExpertQ8,
+        width: usize,
+        rows: usize,
+    ) -> Result<(), VulkanError> {
+        let Some(sums) = scratch.sums else {
+            return self.record_quantize_q8_k_rows(
+                commands,
+                input,
+                scratch.codes,
+                scratch.scales,
+                width,
+                rows,
+                width,
+            );
+        };
+        let (pipeline, push, dispatch) = self.block_q8_quantization(
+            GpuMatmulMode::Prepared,
+            input,
+            scratch.codes,
+            scratch.scales,
+            sums,
+            width,
+            rows,
+            width,
+        )?;
+        self.record_linear_dispatch(commands, pipeline, self.arena_bindings, &push, dispatch);
+        Ok(())
+    }
+
+    /// Record all selected-expert slots for a packed projection in one
     /// dispatch. The shader derives the slot from the dispatch z coordinate
     /// and writes `[token][slot][row]` into the supplied output slabs.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn record_selected_all_slots_prequantized_q8k_matmul_rows(
+    pub(crate) fn record_selected_all_slots_prequantized_matmul_rows(
         &self,
         commands: &TokenCommands<'_>,
         bindings: OperatorBindings,
-        q8k: ArenaRegion,
-        q8k_scales: ArenaRegion,
+        input: ExpertQ8,
         outputs: &[(ArenaRegion, usize, usize)],
         n_in: usize,
         token_rows: usize,
@@ -6308,21 +6344,24 @@ impl<'a> Qwen3Ops<'a> {
         pairs: Option<ExpertPairs>,
     ) -> Result<(), VulkanError> {
         let format = bindings.weight_format(outputs.len())?;
-        if bindings.weight_mode == GpuMatmulMode::WeightOnly
-            || !format.uses_q8k_activation()
+        let compatible = match input.sums {
+            Some(_) => format.uses_block_q8_activation() && pairs.is_none(),
+            None => format.uses_q8k_activation(),
+        };
+        if bindings.weight_mode != GpuMatmulMode::Prepared
+            || !compatible
             || selection.count == 0
             || selection.used == 0
             || selection.used > selection.count
             || token_rows == 0
         {
             return Err(VulkanError::UnsupportedShape(
-                "all-slots selected Q8_K matmul requires prepared K-quant or IQ experts".into(),
+                "all-slot expert matmul requires compatible packed weights and activations".into(),
             ));
         }
         validate_all_slot_activation_regions(
             self.arena.size as usize,
-            q8k,
-            q8k_scales,
+            input,
             n_in,
             token_rows,
             selection.used,
@@ -6348,9 +6387,9 @@ impl<'a> Qwen3Ops<'a> {
             self.arena.size as usize,
             &self.context.limits,
             bindings,
-            q8k,
-            q8k_scales,
-            None,
+            input.codes,
+            input.scales,
+            input.sums,
             outputs,
             n_in,
             token_rows,
@@ -6473,17 +6512,21 @@ impl<'a> Qwen3Ops<'a> {
         token_rows: usize,
         input_stride: usize,
         selection: Option<ExpertSelection>,
-        q8k_prequantized: bool,
+        shared_activation: bool,
     ) -> Result<(), VulkanError> {
         let format = bindings.weight_format(outputs.len())?;
         let weight_only = bindings.weight_mode == GpuMatmulMode::WeightOnly;
-        if q8k_prequantized && (weight_only || !format.uses_q8k_activation()) {
+        if shared_activation
+            && (bindings.weight_mode != GpuMatmulMode::Prepared
+                || !(format.uses_q8k_activation() || format.uses_block_q8_activation()))
+        {
             return Err(VulkanError::UnsupportedShape(
-                "prequantized Q8_K activation requires prepared K-quant weights".into(),
+                "shared activation requires prepared packed weights".into(),
             ));
         }
         let (activation, scales, quantize) = match format {
             _ if weight_only => (input, q8_scales, None),
+            _ if shared_activation && format.uses_block_q8_activation() => (q8, q8_scales, None),
             GpuWeightFormat::Q8_0 if bindings.weight_mode == GpuMatmulMode::PreQuantized => {
                 // The caller quantized the activation already: read the Q8_0
                 // region and skip the quantization dispatch.
@@ -6508,7 +6551,7 @@ impl<'a> Qwen3Ops<'a> {
             | GpuWeightFormat::IQ3_S
             | GpuWeightFormat::IQ1_S
             | GpuWeightFormat::IQ1_M => {
-                if q8k_prequantized {
+                if shared_activation {
                     (q8k, q8k_scales, None)
                 } else {
                     let push = quantize_rows_push(
@@ -10014,52 +10057,43 @@ impl<'a> Qwen3Ops<'a> {
 
 fn validate_all_slot_activation_regions(
     arena_size: usize,
-    q8k: ArenaRegion,
-    q8k_scales: ArenaRegion,
+    input: ExpertQ8,
     n_in: usize,
     token_rows: usize,
     selected: usize,
     activation_layout: ExpertActivationLayout,
 ) -> Result<(), VulkanError> {
-    if n_in == 0 || !n_in.is_multiple_of(256) {
-        return Err(VulkanError::UnsupportedShape(
-            "all-slots Q8_K activation width must be a nonzero multiple of 256".into(),
-        ));
+    let block = if input.sums.is_some() { 32 } else { 256 };
+    if n_in == 0 || !n_in.is_multiple_of(block) {
+        return Err(VulkanError::UnsupportedShape(format!(
+            "all-slot activation width must be a nonzero multiple of {block}"
+        )));
     }
-    let activation_rows = match activation_layout {
+    let rows = match activation_layout {
         ExpertActivationLayout::Shared => token_rows,
         ExpertActivationLayout::PerSlot => token_rows
             .checked_mul(selected)
             .ok_or(VulkanError::OutOfMemory)?,
     };
-    let q8_bytes = activation_rows
-        .checked_mul(n_in)
-        .ok_or(VulkanError::OutOfMemory)?;
-    let scale_bytes = activation_rows
-        .checked_mul(n_in / 256)
-        .and_then(|count| count.checked_mul(size_of::<f32>()))
-        .ok_or(VulkanError::OutOfMemory)?;
-    let q8_end = q8k
-        .offset
-        .checked_add(q8_bytes)
-        .ok_or(VulkanError::OutOfMemory)?;
-    let scales_end = q8k_scales
-        .offset
-        .checked_add(scale_bytes)
-        .ok_or(VulkanError::OutOfMemory)?;
-    if q8k.offset % 4 != 0
-        || q8k_scales.offset % 4 != 0
-        || q8k.size < q8_bytes
-        || q8k_scales.size < scale_bytes
-        || q8_end > arena_size
-        || scales_end > arena_size
-    {
-        return Err(VulkanError::UnsupportedShape(format!(
-            "all-slots Q8_K activation storage is invalid: arena={arena_size} bytes, \
-             q8 offset={} size={} bytes, scales offset={} size={} bytes, \
-             need q8={q8_bytes} bytes, scales={scale_bytes} bytes",
-            q8k.offset, q8k.size, q8k_scales.offset, q8k_scales.size
-        )));
+    let stride = f32_bytes(n_in / block)?;
+    row_word(
+        arena_size,
+        input.codes,
+        rows,
+        n_in,
+        n_in,
+        "expert activation codes",
+    )?;
+    row_word(
+        arena_size,
+        input.scales,
+        rows,
+        stride,
+        stride,
+        "expert activation scales",
+    )?;
+    if let Some(sums) = input.sums {
+        row_word(arena_size, sums, rows, stride, stride, "expert input sums")?;
     }
     Ok(())
 }
@@ -18782,9 +18816,16 @@ mod tests {
 
     #[test]
     fn all_slot_activation_validation_covers_every_per_slot_row() {
-        use super::{validate_all_slot_activation_regions, ArenaRegion, ExpertActivationLayout};
+        use super::{
+            validate_all_slot_activation_regions, ArenaRegion, ExpertActivationLayout, ExpertQ8,
+        };
 
         let region = |offset, size| ArenaRegion { offset, size };
+        let activated = |codes, scales| ExpertQ8 {
+            codes,
+            scales,
+            sums: None,
+        };
         let rows = 2;
         let selected = 3;
         let width = 512;
@@ -18795,8 +18836,7 @@ mod tests {
 
         assert!(validate_all_slot_activation_regions(
             arena_size,
-            q8,
-            scales,
+            activated(q8, scales),
             width,
             rows,
             selected,
@@ -18805,8 +18845,7 @@ mod tests {
         .is_ok());
         assert!(validate_all_slot_activation_regions(
             arena_size,
-            region(q8.offset, q8.size - 1),
-            scales,
+            activated(region(q8.offset, q8.size - 1), scales),
             width,
             rows,
             selected,
@@ -18815,8 +18854,7 @@ mod tests {
         .is_err());
         assert!(validate_all_slot_activation_regions(
             arena_size,
-            q8,
-            region(scales.offset, scales.size - size_of::<f32>()),
+            activated(q8, region(scales.offset, scales.size - size_of::<f32>())),
             width,
             rows,
             selected,
@@ -18827,8 +18865,7 @@ mod tests {
         let shared_scales = region(shared_q8.size, rows * (width / 256) * size_of::<f32>());
         assert!(validate_all_slot_activation_regions(
             shared_scales.offset + shared_scales.size,
-            shared_q8,
-            shared_scales,
+            activated(shared_q8, shared_scales),
             width,
             rows,
             selected,
@@ -18837,14 +18874,32 @@ mod tests {
         .is_ok());
         assert!(validate_all_slot_activation_regions(
             q8.size - 1,
-            q8,
-            scales,
+            activated(q8, scales),
             width,
             rows,
             selected,
             ExpertActivationLayout::PerSlot,
         )
         .is_err());
+        let bytes = rows * selected * width / 32 * size_of::<f32>();
+        let scales = region(q8.end(), bytes);
+        let sums = region(scales.end(), bytes);
+        let check = |sums| {
+            validate_all_slot_activation_regions(
+                scales.end() + bytes,
+                ExpertQ8 {
+                    codes: q8,
+                    scales,
+                    sums: Some(sums),
+                },
+                width,
+                rows,
+                selected,
+                ExpertActivationLayout::PerSlot,
+            )
+        };
+        assert!(check(sums).is_ok());
+        assert!(check(sums.shifted(4)).is_err());
     }
 
     #[test]
@@ -19015,6 +19070,7 @@ mod tests {
             .collect();
 
         for dtype in [
+            GGMLType::Q1_0,
             GGMLType::Q2K,
             GGMLType::Q3K,
             GGMLType::Q4_0,
@@ -19255,6 +19311,10 @@ mod tests {
             ([Q4_K, Q4_K, Q6_K], 4),
             ([Q5_K, Q6_K, Q4_K], 4),
             ([Q8_0; 3], 4),
+            ([Q4_0, Q4_1, Q5_1], 4),
+            ([Q1_0, Q5_0, Q8_0], 4),
+            ([Q5_0, Q8_0, Q5_1], 4),
+            ([Q5_1, Q4_K, Q4_1], 6),
             ([Q4_K, Q8_0, Q6_K], 6),
         ] {
             let mut cursor = 0;
@@ -19367,7 +19427,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires a Vulkan device"]
-    fn selected_kquant_experts_run_all_slots_in_one_dispatch() {
+    fn selected_packed_experts_run_all_slots_in_one_dispatch() {
         use super::*;
         use crate::vulkan::dense::UploadedBuffers;
 
@@ -19380,6 +19440,12 @@ mod tests {
         let context = crate::vulkan::leaked_test_context();
 
         for format in [
+            GpuWeightFormat::Q8_0,
+            GpuWeightFormat::Q1_0,
+            GpuWeightFormat::Q4_0,
+            GpuWeightFormat::Q4_1,
+            GpuWeightFormat::Q5_0,
+            GpuWeightFormat::Q5_1,
             GpuWeightFormat::Q4_K,
             GpuWeightFormat::Q5_K,
             GpuWeightFormat::Q6_K,
@@ -19434,17 +19500,21 @@ mod tests {
             ];
 
             let commands = TokenCommands::begin(context).unwrap();
-            ops.record_quantize_q8_k_rows(&commands, input, q8k, q8k_scales, INPUT, ROWS, INPUT)
+            let prepared = ExpertQ8 {
+                codes: q8k,
+                scales: q8k_scales,
+                sums: format.uses_block_q8_activation().then_some(sums),
+            };
+            ops.record_quantize_experts(&commands, input, prepared, INPUT, ROWS)
                 .unwrap();
             let pairs = ops
                 .record_expert_pairs(&commands, selection, ROWS, pair_scratch, [format; 3])
                 .unwrap();
             let before = ops.recorded_dispatch_count();
-            ops.record_selected_all_slots_prequantized_q8k_matmul_rows(
+            ops.record_selected_all_slots_prequantized_matmul_rows(
                 &commands,
                 bindings,
-                q8k,
-                q8k_scales,
+                prepared,
                 &combined_outputs,
                 INPUT,
                 ROWS,
@@ -19520,7 +19590,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires a Vulkan device"]
-    fn selected_kquant_experts_read_per_slot_activation() {
+    fn selected_packed_experts_read_per_slot_activation() {
         use super::*;
         use crate::vulkan::dense::UploadedBuffers;
 
@@ -19533,6 +19603,12 @@ mod tests {
         let context = crate::vulkan::leaked_test_context();
 
         for format in [
+            GpuWeightFormat::Q8_0,
+            GpuWeightFormat::Q1_0,
+            GpuWeightFormat::Q4_0,
+            GpuWeightFormat::Q4_1,
+            GpuWeightFormat::Q5_0,
+            GpuWeightFormat::Q5_1,
             GpuWeightFormat::Q4_K,
             GpuWeightFormat::Q5_K,
             GpuWeightFormat::Q6_K,
@@ -19555,6 +19631,7 @@ mod tests {
             let input = f32_region(&mut cursor, ROWS * USED * INPUT).unwrap();
             let q8k = region(&mut cursor, ROWS * USED * INPUT).unwrap();
             let q8k_scales = f32_region(&mut cursor, ROWS * USED * (INPUT / 32)).unwrap();
+            let sums = f32_region(&mut cursor, ROWS * USED * (INPUT / 32)).unwrap();
             let reference_q8 = region(&mut cursor, ROWS * INPUT).unwrap();
             let reference_scales = f32_region(&mut cursor, ROWS * (INPUT / 32)).unwrap();
             let ids = f32_region(&mut cursor, ROWS * USED).unwrap();
@@ -19578,25 +19655,21 @@ mod tests {
             let output_stride = USED * OUTPUT * 4;
 
             let commands = TokenCommands::begin(context).unwrap();
-            ops.record_quantize_q8_k_rows(
-                &commands,
-                input,
-                q8k,
-                q8k_scales,
-                INPUT,
-                ROWS * USED,
-                INPUT,
-            )
-            .unwrap();
+            let prepared = ExpertQ8 {
+                codes: q8k,
+                scales: q8k_scales,
+                sums: format.uses_block_q8_activation().then_some(sums),
+            };
+            ops.record_quantize_experts(&commands, input, prepared, INPUT, ROWS * USED)
+                .unwrap();
             let pairs = ops
                 .record_expert_pairs(&commands, selection, ROWS, pair_scratch, [format; 3])
                 .unwrap();
             let before = ops.recorded_dispatch_count();
-            ops.record_selected_all_slots_prequantized_q8k_matmul_rows(
+            ops.record_selected_all_slots_prequantized_matmul_rows(
                 &commands,
                 bindings,
-                q8k,
-                q8k_scales,
+                prepared,
                 &[(output, OUTPUT, output_stride)],
                 INPUT,
                 ROWS,
@@ -19614,26 +19687,20 @@ mod tests {
             let commands = TokenCommands::begin(context).unwrap();
             for slot in 0..USED {
                 let input = input.shifted(slot * INPUT * 4);
-                ops.record_quantize_q8_k_rows(
+                ops.record_selected_weight_matmul_rows(
                     &commands,
+                    bindings,
                     input,
                     reference_q8,
                     reference_scales,
-                    INPUT,
-                    ROWS,
-                    USED * INPUT,
-                )
-                .unwrap();
-                ops.record_selected_prequantized_q8k_matmul_rows(
-                    &commands,
-                    bindings,
+                    sums,
                     reference_q8,
                     reference_scales,
                     &[(output.shifted(slot * OUTPUT * 4), OUTPUT, output_stride)],
                     INPUT,
                     ROWS,
-                    INPUT,
-                    ExpertSelection { slot, ..selection },
+                    USED * INPUT,
+                    Some(ExpertSelection { slot, ..selection }),
                 )
                 .unwrap();
             }
