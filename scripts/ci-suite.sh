@@ -12,9 +12,16 @@
 # carries the CLI's dispatch tests (the architecture gates, the mode
 # routing), and a broken one of them would reach main unnoticed.
 #
-# TODO-026: the suite has flaky tests -- they pass in isolation and only
-# fail under the full parallel load -- so one failing run cannot be
-# trusted. But a suite that is never run cannot catch a regression either.
+# TODO-026 (closed 2026-12-13, see docs/develop/COMPLETED_NOTES.md 4.25):
+# the suite used to have flaky tests -- they passed in isolation and only
+# failed under the full parallel load -- so one failing run could not be
+# trusted. The root cause was the *process-wide* GPU request: one test
+# calling `enable_gpu()` moved every other concurrently running test onto
+# the device, and the CPU bit-parity tests then compared device numerics
+# against CPU references. It is fixed (thread-scoped request + a device
+# lock), but the retry stays: a suite that is never run cannot catch a
+# regression either, and a flaky test that comes back is worth seeing
+# rather than silently retrying forever.
 # This script runs the suite once and, when it fails, reruns each failed
 # test in isolation: a test that fails twice in a row fails the job, a
 # test that passes the second time is reported as flaky and does not block
