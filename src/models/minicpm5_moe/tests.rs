@@ -190,12 +190,20 @@ fn expert_plan_rejects_heap_overcommit() {
 }
 
 fn tiny_model() -> Source {
+    tiny_model_layers(2)
+}
+
+fn tiny_model_layers(layers: usize) -> Source {
     let mut source = source();
     source.add("token_embd.weight", &[8, 12], |i| {
         ((i * 43 % 37) as f32 - 18.0) / 29.0
     });
     source.add("output_norm.weight", &[8], |i| 0.9 + i as f32 / 25.0);
-    for layer in 0..2 {
+    source.metadata.insert(
+        "minicpm5_moe.block_count".into(),
+        MetaValue::Uint32(layers as u32),
+    );
+    for layer in 0..layers {
         let prefix = format!("blk.{layer}");
         for name in ["attn_norm", "ffn_norm"] {
             source.add(&format!("{prefix}.{name}.weight"), &[8], |_| 1.0);
@@ -414,6 +422,59 @@ fn resident_gated_moe_matches_cpu_for_chunked_prefill_and_decode() {
             }
         }
         assert!(gpu.prefill(&[6]).is_err());
+    }
+}
+
+#[cfg(all(feature = "vulkan", target_endian = "little"))]
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn expert_window_reuses_one_layer_without_leaking_ranks_or_kv() {
+    use super::{device::DeviceSession, session::Prediction};
+
+    let context = crate::vulkan::leaked_test_context();
+    if context.is_discrete() {
+        return;
+    }
+    let model = Model::load(Arc::new(tiny_model_layers(3)), 12).unwrap();
+    let pool = Arc::new(ComputePool::new(2));
+    // Two routed layers share the same window. The second session inherits
+    // the first cache's storage policy but has its own scratch and KV.
+    for (kv, budget) in [(KvFormat::F32, 0), (KvFormat::F16, u64::MAX)] {
+        let mut cpu = Session::new(&model, pool.clone(), ComputePolicy::Cpu, kv, 6, 3).unwrap();
+        let mut gpu = DeviceSession::with_cache_limit(
+            &model,
+            context,
+            ComputePolicy::Vulkan,
+            kv,
+            6,
+            3,
+            budget,
+        )
+        .unwrap();
+        let mut base = 0;
+        for chunk in [&[0, 3, 1][..], &[4, 2][..], &[6][..]] {
+            let expected = cpu.prefill(chunk).unwrap();
+            let before = context.compute_stats();
+            let Some(Prediction::Logits(actual)) =
+                gpu.forward(&model, chunk, base, true, None).unwrap()
+            else {
+                panic!("expected logits");
+            };
+            let after = context.compute_stats();
+            assert_eq!(
+                after.host_read_bytes - before.host_read_bytes,
+                ((13 + 2 * 2 * chunk.len()) * size_of::<f32>()) as u64
+            );
+            assert_eq!(after.static_uploads, before.static_uploads);
+            assert_eq!(actual.len(), expected.len());
+            for (x, y) in actual.iter().zip(expected) {
+                assert!(
+                    (x - y).abs() <= 1e-4 + 1e-5 * y.abs(),
+                    "{kv:?} {chunk:?}: {x} vs {y}"
+                );
+            }
+            base += chunk.len();
+        }
     }
 }
 

@@ -739,14 +739,13 @@ impl VulkanContext {
         lines.join("\n")
     }
 
-    /// Restrict large command buffers to the driver family validated with
-    /// full decoder recordings. Other devices keep the short chunk limit.
-    pub(crate) fn supports_long_recordings(&self) -> bool {
+    pub(crate) fn is_apple_integrated(&self) -> bool {
         let properties = unsafe {
             self.instance
                 .get_physical_device_properties(self._physical_device)
         };
         properties.vendor_id == 0x106b
+            && properties.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU
     }
 
     pub(crate) fn supports_integer_dot_product(&self) -> bool {

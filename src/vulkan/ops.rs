@@ -2,6 +2,7 @@
 mod bandwidth;
 mod cached_attention;
 mod embedding;
+mod expert_window;
 pub(crate) mod qwen4_attn;
 pub(crate) mod qwen4_flat;
 pub(crate) mod qwen4_gdn;
@@ -10,6 +11,7 @@ pub(crate) mod qwen4_moe;
 mod sampling;
 mod trellis;
 pub(crate) use cached_attention::{CachedAttention, CachedAttentionRegions, CachedAttentionShape};
+pub(crate) use expert_window::ExpertWindow;
 pub(crate) use sampling::{DeviceSampling, RepetitionUpdate, SamplingRegions};
 
 use super::{GpuBuffer, VulkanContext, VulkanError};
@@ -5399,23 +5401,40 @@ impl<'a> Qwen3Ops<'a> {
                 .fetch_add((values.len() * 4) as u64, Ordering::Relaxed);
             return Ok(());
         }
+        self.write_mapped_bytes(region, bytemuck::cast_slice(values))
+    }
+
+    /// The caller has finished any previous GPU reads of this range. Unlike
+    /// a staged transfer, an in-place write can run under the submission guard.
+    fn write_mapped_bytes(&self, region: ArenaRegion, data: &[u8]) -> Result<(), VulkanError> {
+        if self.staging.is_some()
+            || self.arena.mapped.is_null()
+            || data.len() > region.size
+            || region
+                .offset
+                .checked_add(data.len())
+                .is_none_or(|end| end as u64 > self.arena.size)
+        {
+            return Err(VulkanError::UnsupportedShape(
+                "invalid host-mapped arena write".into(),
+            ));
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
         unsafe {
             std::ptr::copy_nonoverlapping(
-                values.as_ptr(),
-                self.arena.mapped.add(region.offset).cast::<f32>(),
-                values.len(),
+                data.as_ptr(),
+                self.arena.mapped.add(region.offset),
+                data.len(),
             );
-            // The shader reads the activation region microseconds later.
-            self.context.flush_mapped(
-                self.arena,
-                region.offset as u64,
-                f32_bytes(values.len())? as u64,
-            )?;
+            self.context
+                .flush_mapped(self.arena, region.offset as u64, data.len() as u64)?;
         }
         self.context
             .counters
             .host_write_bytes
-            .fetch_add((values.len() * 4) as u64, Ordering::Relaxed);
+            .fetch_add(data.len() as u64, Ordering::Relaxed);
         Ok(())
     }
 

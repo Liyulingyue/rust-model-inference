@@ -13,8 +13,8 @@ use crate::vulkan::dense::UploadedBuffers;
 use crate::vulkan::file_weights::{FileWeights, WeightRange};
 use crate::vulkan::ops::{
     f32_region, region, ArenaRegion, CachedAttentionRegions, CachedAttentionShape, DeviceSampling,
-    GpuMatmulSpec, MoeAccumulation, OperatorBindings, Qwen3Ops, SamplingRegions, SigmoidMoeRegions,
-    TokenCommands,
+    ExpertWindow, GpuMatmulSpec, MoeAccumulation, OperatorBindings, Qwen3Ops, SamplingRegions,
+    SigmoidMoeRegions, TokenCommands,
 };
 use crate::vulkan::{VulkanContext, VulkanError};
 use std::{
@@ -29,6 +29,7 @@ use std::{
 pub(super) struct DeviceSession {
     ops: Qwen3Ops<'static>,
     weights: Arc<DeviceWeights>,
+    expert_window: Option<ExpertWindow>,
     layout: Layout,
     layers: Vec<LayerBindings>,
     output_norm: OperatorBindings,
@@ -108,6 +109,7 @@ pub(super) struct DeviceWeights {
     // Upload alone does not fault in the expert pages. Only a completed
     // forward pass makes subsequent sessions eligible for wider submissions.
     warm: AtomicBool,
+    windowed: bool,
     buffers: UploadedBuffers,
     file: FileWeights,
     by_storage: HashMap<(usize, usize), WeightRange>,
@@ -122,6 +124,7 @@ impl DeviceWeights {
         model: &Model,
         context: &'static VulkanContext,
         storage: &[&[u8]],
+        windowed: bool,
     ) -> Result<Self, VulkanError> {
         let mut buffers = UploadedBuffers::new(context);
         let mapping = model.mapped_file().filter(|_| {
@@ -145,6 +148,7 @@ impl DeviceWeights {
         }
         Ok(Self {
             warm: AtomicBool::new(false),
+            windowed,
             buffers,
             file,
             by_storage,
@@ -369,20 +373,31 @@ fn bind_mlp(
     ops: &mut Qwen3Ops<'_>,
     weights: &DeviceWeights,
     [gate, up, down]: [Matrix<'_>; 3],
+    window: Option<&ExpertWindow>,
 ) -> Result<MlpBindings, VulkanError> {
+    let [g, u, d] = match window {
+        Some(window) => window.ranges(ops)?,
+        None => [
+            weights.get(gate.bytes)?,
+            weights.get(up.bytes)?,
+            weights.get(down.bytes)?,
+        ],
+    };
     let gate_up = if gate.spec == up.spec {
-        let buffers = [weights.get(gate.bytes)?, weights.get(up.bytes)?];
         GateUp::Group(ops.bind_weight_ranges_mode(
-            &buffers,
+            &[g, u],
             &[gate.spec.format; 2],
             gate.spec.mode,
         )?)
     } else {
-        GateUp::Separate(gate.bind(ops, weights)?, up.bind(ops, weights)?)
+        GateUp::Separate(
+            ops.bind_weight_ranges_mode(&[g], &[gate.spec.format], gate.spec.mode)?,
+            ops.bind_weight_ranges_mode(&[u], &[up.spec.format], up.spec.mode)?,
+        )
     };
     Ok(MlpBindings {
         gate_up,
-        down: down.bind(ops, weights)?,
+        down: ops.bind_weight_ranges_mode(&[d], &[down.spec.format], down.spec.mode)?,
     })
 }
 
@@ -403,12 +418,41 @@ impl DeviceSession {
         capacity: usize,
         max_rows: usize,
     ) -> Result<Self, VulkanError> {
+        // The unified heap includes the memory needed by macOS and other
+        // processes. On a 16 GiB M4, keeping 11.3 GB of expert and trunk
+        // weights pinned together timed out even with per-layer submissions.
+        // Leave room for reclaimable file pages as well as the active window.
+        let cache_limit = if context.is_apple_integrated() {
+            context.device_heap_bytes() / 5 * 3
+        } else {
+            u64::MAX
+        };
+        Self::with_cache_limit(
+            model,
+            context,
+            policy,
+            kv_format,
+            capacity,
+            max_rows,
+            cache_limit,
+        )
+    }
+
+    pub(super) fn with_cache_limit(
+        model: &Model,
+        context: &'static VulkanContext,
+        policy: ComputePolicy,
+        kv_format: KvFormat,
+        capacity: usize,
+        max_rows: usize,
+        cache_limit: u64,
+    ) -> Result<Self, VulkanError> {
         let started = Instant::now();
         let cfg = &model.config;
         let vocab = model.weights.head().n_out;
         let head = Matrix::new(model.weights.head())?;
         let embedding = Matrix::new(&model.weights.embedding)?;
-        let layout = Layout::new(cfg, capacity, max_rows, vocab, kv_format)?;
+        let mut layout = Layout::new(cfg, capacity, max_rows, vocab, kv_format)?;
         let plans: Vec<_> = model
             .weights
             .layers
@@ -449,16 +493,13 @@ impl DeviceSession {
             .collect::<Result<_, VulkanError>>()?;
 
         let limit = context.max_storage_buffer_range();
-        if layout.size > limit {
-            return Err(VulkanError::UnsupportedShape(
-                "MiniCPM5 resident arena exceeds device storage buffer range".into(),
-            ));
-        }
         let mut cached = model.device_weights.lock().map_err(|_| {
             VulkanError::InitFailed("MiniCPM5 device weight cache was poisoned".into())
         })?;
         let mut storage = Vec::new();
-        if cached.is_none() {
+        let windowed = if let Some(weights) = cached.as_ref() {
+            weights.windowed
+        } else {
             storage.push(head.bytes);
             if embedding.bytes.as_ptr() != head.bytes.as_ptr() {
                 storage.push(embedding.bytes);
@@ -471,12 +512,47 @@ impl DeviceSession {
                     plan.qkvg
                         .into_iter()
                         .chain([plan.attn_output])
-                        .chain(plan.ffn)
+                        .chain(plan.ffn.into_iter().filter(|_| plan.router.is_none()))
                         .chain(plan.router)
                         .chain(plan.shared.into_iter().flatten())
                         .map(|matrix| matrix.bytes),
                 );
             }
+            let fixed = storage.len();
+            for plan in plans.iter().filter(|p| p.router.is_some()) {
+                storage.extend(plan.ffn.map(|m| m.bytes));
+            }
+            let total = storage.iter().try_fold(layout.size as u64, |sum, data| {
+                sum.checked_add(data.len() as u64)
+                    .ok_or(VulkanError::OutOfMemory)
+            })?;
+            let windowed = storage.len() > fixed && total > cache_limit;
+            if windowed {
+                storage.truncate(fixed);
+            }
+            windowed
+        };
+        let expert_window = if windowed {
+            let mut capacities = [0; 3];
+            for plan in plans.iter().filter(|p| p.router.is_some()) {
+                for (size, matrix) in capacities.iter_mut().zip(plan.ffn) {
+                    *size = (*size).max(matrix.bytes.len());
+                }
+            }
+            Some(ExpertWindow::new(
+                context,
+                &mut layout.size,
+                capacities,
+                cfg.experts,
+                multiply(max_rows, cfg.selected)?,
+            )?)
+        } else {
+            None
+        };
+        if layout.size > limit {
+            return Err(VulkanError::UnsupportedShape(
+                "MiniCPM5 resident arena exceeds device storage buffer range".into(),
+            ));
         }
         let arena_copies = if context.is_discrete() { 2 } else { 1 };
         let mut bytes = multiply(layout.size, arena_copies)? as u64;
@@ -516,7 +592,7 @@ impl DeviceSession {
                     "MiniCPM5 weights are resident on a different device".into(),
                 ))
             }
-            None => Arc::new(DeviceWeights::upload(model, context, &storage)?),
+            None => Arc::new(DeviceWeights::upload(model, context, &storage, windowed)?),
         };
         let upload_ms = upload_started.elapsed().as_secs_f64() * 1000.0;
         let mut layers = Vec::with_capacity(cfg.layers);
@@ -561,7 +637,8 @@ impl DeviceSession {
                 }
             }
             let attn_output = plan.attn_output.bind(&mut ops, &weights)?;
-            let mlp = bind_mlp(&mut ops, &weights, plan.ffn)?;
+            let window = expert_window.as_ref().filter(|_| plan.router.is_some());
+            let mlp = bind_mlp(&mut ops, &weights, plan.ffn, window)?;
             let ffn = match (&layer.ffn, plan.router) {
                 (Ffn::Moe(experts), Some(router)) => {
                     let bias = layout.router.bias.shifted(multiply(biases.len(), 4)?);
@@ -576,7 +653,7 @@ impl DeviceSession {
                         ),
                         shared: plan
                             .shared
-                            .map(|mlp| bind_mlp(&mut ops, &weights, mlp))
+                            .map(|mlp| bind_mlp(&mut ops, &weights, mlp, None))
                             .transpose()?,
                     }
                 }
@@ -597,14 +674,20 @@ impl DeviceSession {
         let embedding = embedding.bind(&mut ops, &weights)?;
         let reused = cached.is_some();
         cached.get_or_insert_with(|| Arc::clone(&weights));
+        if windowed && !reused {
+            eprintln!(
+                "[GPU] MiniCPM5 expert_window=true, staging selected weights per layer to bound unified memory"
+            );
+        }
         if std::env::var_os("RMI_COMPUTE_TRACE").is_some() {
             let init_ms = started.elapsed().as_secs_f64() * 1000.0;
             let mapped_bytes = weights.file.bytes();
-            eprintln!("compute requested={policy:?} graph=resident weight_reused={reused} upload_ms={upload_ms:.3} init_ms={init_ms:.3} mapped_bytes={mapped_bytes}");
+            eprintln!("compute requested={policy:?} graph=resident weight_reused={reused} upload_ms={upload_ms:.3} init_ms={init_ms:.3} mapped_bytes={mapped_bytes} expert_window={windowed}");
         }
         Ok(Self {
             ops,
             weights,
+            expert_window,
             layout,
             layers,
             output_norm,
@@ -612,7 +695,7 @@ impl DeviceSession {
             embedding,
             theta_step: cfg.rope_base.powf(-2.0 / cfg.head_dim as f32),
             policy,
-            submission_budget: SubmissionBudget::new(context.supports_long_recordings()),
+            submission_budget: SubmissionBudget::new(context.is_apple_integrated()),
         })
     }
 
@@ -828,6 +911,22 @@ impl DeviceSession {
                             ("minicpm5_moe.ffn_moe_topk", regions.ids, cfg.selected),
                         ],
                     )?;
+                    if let Some(window) = &mut self.expert_window {
+                        let Ffn::Moe(experts) = &model.weights.layers[index].ffn else {
+                            return Err(VulkanError::InitFailed(
+                                "missing routed expert storage".into(),
+                            ));
+                        };
+                        window.stage(
+                            &mut commands,
+                            &self.ops,
+                            regions.ids,
+                            multiply(rows, cfg.selected)?,
+                            experts.routed_storage,
+                        )?;
+                        first_layer = index;
+                        chunk_start = self.ops.recorded_dispatch_count();
+                    }
                     expert::Layout {
                         input: layout.norm,
                         ids: regions.ids,
