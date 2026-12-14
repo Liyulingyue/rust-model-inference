@@ -1622,7 +1622,7 @@ Qwen3 唯一的 GPU 路径是常驻 Vulkan 解码器 `Qwen3VulkanSession`
 > **`auto` 与 `vulkan` 都接管 F32 KV**：设备后来补了两个归约档（score 用 CPU 的
 > AVX2 FMA 树、value 用 CPU 的顺序累加），x86 + AVX2/FMA 主机上整条前向与 CPU
 > **逐位一致**（logits、KV cache、16 步 greedy token、128 token 的长生成全都相同）；
-> 其它主机 ≤ 1 ulp，仍在 0.05 的质量门内。
+> 其它主机的归约顺序不同，差在末位，仍在 0.05 的质量门内。
 
 #### 2. 即使显式 `--kv-cache f16`，GPU 也赢不了
 
@@ -3973,7 +3973,7 @@ Auto 的 Vulkan 共享投影在本机 NVIDIA GPU 上真的跑起来且文本与 
 **状态：已关闭。** F32 KV 的设备路径现在在 x86 + AVX2/FMA 的主机上与 CPU
 **逐位一致**：logits、KV cache、16 步 greedy token、128 token 的长 greedy 生成
 全都相同。其它主机（aarch64 的 4 累加器 NEON 树、`RMI_SCALAR=1` 的 F64 累加）
-最多差 1 ulp，仍在模型契约（relative L2 ≤ 0.05）内。
+在别的归约顺序上差在末位，仍在模型契约（relative L2 ≤ 0.05）内。
 
 #### 当时的问题
 
@@ -4061,10 +4061,10 @@ value 归约逐位相同（`operator=attention_value_reduction exact=true`）⇒
 #### 留下的事
 
 - **aarch64 的 score 档**：NEON 的 `dot_f32_neon` 是 4 个累加器 + `vaddvq_f32` 的
-  横向求和，与 AVX2 的 8 通道树不同 ⇒ aarch64 主机上 F32 路径差 ≤ 1 ulp。要逐位就
+  横向求和，与 AVX2 的 8 通道树不同 ⇒ aarch64 主机上 F32 路径差在末位。要逐位就
   再加一个 NEON 档（4 累加器 + 同样的横向折叠）。
 - **标量模式**（`RMI_SCALAR=1`）：CPU 用 F64 累加（`dot_f32_f64_acc`），设备没有
-  对应的档 ⇒ 标量模式下 F32 路径差 ≤ 1 ulp（而且 CPU 自己也不是 SIMD 档）。
+  对应的档 ⇒ 标量模式下 F32 路径差在末位（而且 CPU 自己也不是 SIMD 档）。
 - **F32 KV 的显存是 F16 的 2 倍**：8 GB 卡上要留出余量。
 
 **关联**：`src/vulkan/ops.rs`（`check_qwen3_f32_kv_contract`、

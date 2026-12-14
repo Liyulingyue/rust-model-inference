@@ -403,7 +403,7 @@ cargo run --release --bin server -- \
 | ASR + 图像 | 拒绝（CLI 在推理前检查） |
 | ASR 非 greedy 解码（`--temp > 0`） | 拒绝 |
 | Qwen3-VL 不匹配的维度（除 1024-dim 与 2048-dim 两组白名单外） | 配置阶段拒绝 |
-| GPU 后端（`--features vulkan`） | 可跑。对齐档（f64）在实测的 Qwen3-0.6B / 4B Q8_0 上与 CPU 逐位一致；快速档（f32）只保证相对 L2 ≤ 0.05，不保证逐位。**F32 KV（CLI 默认）下设备与 CPU 逐位一致**（x86 + AVX2/FMA 主机；其它主机 ≤ 1 ulp）：F32 注意力用 CPU 的归约顺序，logits、KV cache、16 步 greedy token 与 128 token 的长 greedy 生成都与 CPU 相同 —— `auto` 与 `vulkan` 都接管 F32 KV |
+| GPU 后端（`--features vulkan`） | 可跑。对齐档（f64）在实测的 Qwen3-0.6B / 4B Q8_0 上与 CPU 逐位一致；快速档（f32）只保证相对 L2 ≤ 0.05，不保证逐位。**F32 KV（CLI 默认）下设备与 CPU 逐位一致**（x86 + AVX2/FMA 主机；其它主机的归约顺序不同，差在末位）：F32 注意力用 CPU 的归约顺序，logits、KV cache、16 步 greedy token 与 128 token 的长 greedy 生成都与 CPU 相同 —— `auto` 与 `vulkan` 都接管 F32 KV |
 
 ### 9.1 Vulkan（GPU）后端的适用范围
 
@@ -417,7 +417,7 @@ cargo run --release --bin server -- \
 - **两个档位**：**对齐档（f64）**转录 CPU 的 F64 归约顺序，与 CPU 逐位一致，需要设备支持 `shaderFloat64`；**快速档（f32）**用 F32 归约树与近似 `exp_accurate`，不需要 `shaderFloat64`，但与 CPU 参考有末位差异（4B Q8_0 实测 relative L2 2.6e-2）。档位是**静态**的：模型在加入时声明（Qwen3 声明对齐档），运行时按设备能力解析一次，不做运行时评估。`RMI_GPU_PRECISION=exact|fast` 可显式钉死档位（诊断与 A-B 测量用，性质同 `RUST_GPU_DP4A=0`）。
 - **KV cache 精度**：设备实现与 CPU **相同的 KV 契约** —— F16 KV 与 F32 KV（CLI 默认）都能跑，设备不再要求 F16，`auto` 与 `vulkan` 两个档位都接管。
   - **F16 KV 下设备与 CPU 逐位一致**：注意力归约按主机 CPU 能力选 8/16/32 通道，CI 的算子探针 `operator=attention_score_reduction` / `operator=attention_value_reduction` 守着这条。
-  - **F32 KV 下设备与 CPU 逐位一致**（x86 + AVX2/FMA 主机）：F32 注意力用 CPU 的归约顺序 —— score 用 CPU 的 8 通道 AVX2 FMA 树（含 `hsum_ps` 的折叠顺序），value 用 CPU 的顺序累加。实测（RTX 3060 Ti，Qwen3-0.6B Q8_0，`RMI_MODEL_CONTRACT=1`）契约探针**不再打印任何 alignment 行**（logits 与 KV cache 都逐位相同），16 步 greedy token 相同，128 token 的长 greedy 生成与 CPU 逐 token 相同。其它主机（aarch64 的 4 累加器 NEON 树、`RMI_SCALAR=1` 的 F64 累加）最多差 1 ulp，仍在 0.05 的质量门内。
+  - **F32 KV 下设备与 CPU 逐位一致**（x86 + AVX2/FMA 主机）：F32 注意力用 CPU 的归约顺序 —— score 用 CPU 的 8 通道 AVX2 FMA 树（含 `hsum_ps` 的折叠顺序），value 用 CPU 的顺序累加。实测（RTX 3060 Ti，Qwen3-0.6B Q8_0，`RMI_MODEL_CONTRACT=1`）契约探针**不再打印任何 alignment 行**（logits 与 KV cache 都逐位相同），16 步 greedy token 相同，128 token 的长 greedy 生成与 CPU 逐 token 相同。其它主机（aarch64 的 4 累加器 NEON 树、`RMI_SCALAR=1` 的 F64 累加）归约顺序不同，差在末位（未在 aarch64 上实测），仍在 0.05 的质量门内。
     - **两个新归约档是模型的声明**：`shaders/glsl/attention_scores_f32.comp` 加了档 8（CPU 的 AVX2 树）、`shaders/glsl/attention_values_f32_kv.comp` 加了档 1（CPU 的顺序累加）。旧档 0（Kahan 补偿求和）**保留** —— 那两个 shader 被 Nemotron-H、HY、Unlimited-SVG 共用。档位按主机 CPU 能力在模型加入时声明、运行时解析一次，不做运行时评估；主机 CPU 的归约顺序对不上时 CLI 打印一行说明。算子探针（`check_qwen3_f32_kv_contract`）两个档各测一遍：KV 写入、softmax 两个档、融合的 QK norm + RoPE、解码档的 Q8_0 核**逐位**相同，score 归约在 CPU 档下**逐位**相同（默认档下 1.5e-8），value 归约在 CPU 档下**逐位**相同（默认档下 3.6e-7）。见 `docs/develop/TODO.md` TODO-101。
   - F32 KV 的设备路径反而更快（实测 0.6B Q8_0，128 token 生成：设备 F32 57.6 t/s vs 设备 F16 51.8 t/s vs CPU F32 39.4 t/s —— F16 路径要多付一次 KV 舍入与主机影子缓存的 F16 转换）。
 - **auto 模式屏蔽未验证的档位**：设备没有 `shaderFloat64` ⇒ 对齐档跑不了，快速档对 Qwen3 未经验证 ⇒ GPU 路径默认不启用（留在 CPU）；显式 `--compute vulkan` 才启用快速档，并打印偏差说明。
