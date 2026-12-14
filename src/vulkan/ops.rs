@@ -477,14 +477,21 @@ pub(crate) const ONLINE_QUERIES: usize = 16;
 pub(crate) const ONLINE_MULTI_WARPS: usize = 6;
 pub(crate) const ONLINE_MULTI_QUERIES: usize = 8;
 
-/// The workgroup memory the online kernel needs.
+/// The workgroup memory the narrow online kernel needs.
 ///
-/// The query stage and the scores are per warp; the staged keys and values
-/// are shared by every warp of the workgroup.
+/// In attention_online_base.glsl, each query has a 128-float row, 32
+/// scores, maximum, normalizer, correction and rescale. All warps share
+/// one staging array of 1024 vec4 values.
 pub(crate) fn online_shared_bytes(warps: usize, queries: usize) -> usize {
     let group = warps * queries;
-    group * 128 * 4 + 1024 * 16 + group * 32 * 4 + group * 3 * 4
+    (group * (128 + 32 + 4) + 1024 * 4) * std::mem::size_of::<f32>()
 }
+
+// The wide shader in attention_online.glsl uses a single padded [32][129]
+// stage for both K and V and has no per-query correction array.
+const ONLINE_WIDE_QUERIES: usize = 8;
+const ONLINE_WIDE_SHARED_BYTES: usize =
+    (ONLINE_WIDE_QUERIES * (128 + 32 + 3) + 32 * 129) * std::mem::size_of::<f32>();
 
 pub(crate) fn require_online_attention(context: &VulkanContext) -> Result<(), VulkanError> {
     require_tiled_attention(context)?;
@@ -3876,6 +3883,16 @@ mod video_gpu_tests {
     use crate::ops::nn::{attention_scalar_f32, AttentionSpec};
 
     #[test]
+    fn online_attention_workspace_matches_shader_layouts() {
+        assert_eq!(online_shared_bytes(ONLINE_WARPS, ONLINE_QUERIES), 26_880);
+        assert_eq!(
+            online_shared_bytes(ONLINE_MULTI_WARPS, ONLINE_MULTI_QUERIES),
+            47_872
+        );
+        assert_eq!(ONLINE_WIDE_SHARED_BYTES, 21_728);
+    }
+
+    #[test]
     #[ignore = "requires a Vulkan device"]
     fn video_gpu_online_attention_memory_gate_keeps_baseline_operators_available() {
         let mut context = Box::new(VulkanContext::new().unwrap());
@@ -4548,8 +4565,8 @@ impl Qwen3Ops<'_> {
         } else {
             (
                 ATTENTION_ONLINE_WIDE,
-                8,
-                online_shared_bytes(1, 8) + 32 * 129 * 4,
+                ONLINE_WIDE_QUERIES,
+                ONLINE_WIDE_SHARED_BYTES,
             )
         };
         if self.context.limits.max_compute_shared_memory_size < shared_bytes as u32 {
