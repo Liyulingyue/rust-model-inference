@@ -819,13 +819,26 @@ FARGAN 循环。
 仓库的分工应是 `new(args)` = 真构造函数（可带参、可 `Result`），
 `::default()` = derive-`Default` 类型的零值，两者不互换。
 
-反例：`KvFormat::default() = F32`（与 CLI 实际想要的 F16 相反）——**`Default` 的零值
-不成立**时才真该用 `new()` 或干脆不给 `Default`。
+反例：`AukOptions` 的 derive `Default`（`sway_sampling_coef` derive 出 `None` ⇒ 均匀
+网格，而上游默认是 `Some(-1.0)` ⇒ **另一条时间网格**；`steps` / `sample_rate` /
+`duration_sec` derive 出 `0`）—— **「`Default` 的零值不成立」时才真该用 `new()` 或
+干脆不给 `Default`**（那条的处理见 §4.26）。
+
+> **2026-12-13 更正**：本节原来举的反例是 `KvFormat::default() = F32`（「与 CLI 实际
+> 想要的 F16 相反」）。**那条前提已经过期** —— #374（`e8dc3a67`，2026-12-11）把默认
+> 改成了 **F32 KV**（现在是「F32 KV（CLI 默认）」）⇒ `KvFormat::default()` 现在
+> **与** CLI 的默认**一致**，不再是反例。而且 `KvFormat::default()` **一个调用点都没有**
+> ⇒ 那个 derive 是**死的**，风险只是「下一个人写了 `..Default::default()`」。
+> ⇒ 本节现在的反例换成了 `AukOptions`（§4.26），`KvFormat` 只作为「`#[default]` 的
+> 变体要与 CLI 的默认一致」这一条的**正面例子**留下。
 
 **但删 `new()` 之前要看字段可见性**：`DacState` 与 `Lfm2MoeSampler` 的字段都是私有的，
 模块外**写不出**结构体字面量 ⇒ 删掉 derive 就等于把 `new()` 原样请回来。故保留
 derive，只删 `new()`：零值仍然只有一个名字（`::default()`），而 `new(args)` 这个位置
 空着留给以后真需要参数的构造器。
+
+（这条判据后来被真的用上了：**字段是 `pub` 时，删掉 `Default` 不会把 `new()` 请回来**
+——见 §4.26 的 `AukOptions`。）
 
 ### 4.3 `AukOptions` 的 derive `Default` **不是** pipeline 的默认值
 
@@ -1641,6 +1654,357 @@ libtest 的过滤器是**子串**匹配（本机实测：`ops::kernel::q8_0` 会
   也不在 aarch64 的清单里 —— 两边都没有，因为两边都以为对方在跑。
 - **过滤器是子串匹配**。靠「这个过滤器会不会匹配到那个模块」做推理时，先把
   语义验了再下结论（本机一条 `cargo test -- --list` 就能验）。
+
+### 4.25 进程级 GPU 请求 ⇒ 邻居开了 GPU，CPU 逐位平价测试就失败（解释了两个里的一个）
+
+`TODO.md` 的 TODO-026 从 2026-10-13 起记了一个**从没定位过**的现象：同一个未改动的
+提交，重复跑全量 `cargo test --lib --features vulkan`，**失败集合每轮都变**；记录在案的
+两个是
+
+- `models::dots::vocoder::tests::q8_convolution_matches_scalar_layout_bias_stride_dilation_and_batch_tail`
+- `models::qwen3::trunk::tests::qwen3_cpu_prefill_matches_batch_one_at_chunk_boundaries`
+
+两者**单独跑 13/13 全过**，只在全量并行时偶发。§3.4 记的是同一族问题的另一面
+（GPU 测试共享 `VulkanContext` ⇒ 结果非确定），但那一条只说了「GPU 测试互相干扰」，
+**没有解释「CPU 逐位平价测试为什么会失败」**。2026-12-13 补上了这一半 ——
+**但只解释掉了两个里的一个**（另一个被实测证伪，见下）。
+
+#### 根因：GPU 请求是**进程级**的
+
+当时（`dbe8ba21`，2026-10-13）的代码就是两行：
+
+```rust
+// src/ops/float.rs
+pub fn gpu_requested() -> bool {
+    GPU_ENABLED.load(Ordering::Relaxed)
+}
+
+pub fn get_vulkan_context() -> Option<&'static VulkanContext> {
+    if !GPU_ENABLED.load(Ordering::Relaxed) {
+        return None;
+    }
+    // …
+}
+```
+
+`GPU_ENABLED` 由 `enable_gpu()` 置位，而 `enable_gpu()` 是**任何一个** GPU 测试都会调的
+公共入口 ⇒ **任何一个测试开了 GPU，同进程里所有并发跑的测试的 matmul 都改走设备路径**。
+于是 **CPU 逐位平价测试拿设备数值去和 CPU 参考值比**。
+
+#### 两个记录在案的测试：**一个被这个机制解释，另一个实测被证伪**
+
+| 测试 | 结论 | 依据 |
+|---|---|---|
+| `qwen3_cpu_prefill_…` | **机制成立**（历史上） | 2026-10-13 当时的 prefill **没有 CPU 作用域** —— `self.compute_policy.cpu_scope()` 是 `9ddf79f1`（**2026-10-21**）才加的（`src/models/qwen3/trunk/prefill.rs:172`）；而 Q8_0 投影走 `qtensor_owned.rs` 的 `matmul_q8_0_quantized_parallel_rows`，那正是带设备分支的入口 ⇒ 邻居开了 GPU，prefill 就上了设备 ⇒ 「batch=1 与 batch=N 逐位相同」这条 **CPU** 契约不再成立 |
+| `dots::vocoder::q8_convolution_…` | **机制被证伪** ❌ | 见下 |
+
+**dots 那条的链确实通到设备 —— 但结果与 CPU 逐位相同。** 链要跨五层才看得到：
+
+1. `Weight::from_quantized` 在 `--features vulkan` 下把内核包成 `VulkanKernel`
+   （`src/ops/kernel/mod.rs:530-531`，2026-10-08 起）；
+2. `VulkanKernel::forward_batched` 只是委派给内层 CPU kernel
+   （`src/ops/kernel/vulkan.rs:1998-2000`）—— **看起来像不上设备**；
+3. 但 Q8_0 内核**没有**自己的 `forward_batched` ⇒ 走 trait 默认实现
+   （`src/ops/kernel/trait_.rs:255-280`），它调 `forward_prepared(…, 0, 1)`；
+4. `forward_prepared` 的默认实现转调 `forward_prequantized`
+   （`src/ops/kernel/trait_.rs:137-152`）；
+5. Q8_0 的 `forward_prequantized` 委派给 `matmul_q8_0_quantized_parallel_rows`
+   （`src/ops/kernel/q8_0/mod.rs:44-66`），而那个函数的**设备分支排在
+   `nth <= 1` 早退之前**、只看 `ith == 0` ⇒ **默认实现传的 `ith=0` 正好命中**。
+
+⇒ 那个只有 32×3 大小的卷积，在「邻居开了 GPU」时**确实被提交给了设备**
+（实测：`RUST_GPU_TRACE=1` 打出 `[GPU] dispatch #N n_in=32 n_out=3`）。
+
+**但这不足以让它失败。** 实测（2026-12-13，本机 Intel 核显，临时探针，跑完已撤）：
+同一份 fixture，CPU 路径与设备路径的结果 **201 个元素里 0 个不同**（逐位相同）。
+原因就在 fixture 的构造上：**激活是整数 {-127, 0, 127}、权重是小整数 × scale**
+⇒ 每个乘积与部分和都**可精确表示** ⇒ **累加顺序不影响结果** ⇒ 设备与 CPU 必然一致。
+（该 fixture 自 **2026-09-09** 起一字未改 ⇒ 2026-10-13 当时也是这个结论。）
+
+⇒ **结论**：这个机制**不能**解释 `dots::vocoder::q8_convolution_…` 的那次失败。
+**它的成因至今未知。** 本节最初写的是「必然不等」——那是**从代码推断**，被随后的
+实测**否证**了。⇒ TODO-026 的第二步**只关掉了一半**：qwen3 那条有机制，
+**dots 那条没有**。
+
+**需要复核**（逐条列在 [`TODO.md`](TODO.md) 的 TODO-026 条目里，这里只列结论）：
+
+- **对 qwen3 那条的结论来自 git 考古，没有在真机上复现过它的失败** ⇒ 需要一台
+  **有独显**的机器，分别对 `11fa565d^`（#313 之前）与 `11fa565d`（#313 之后）复核。
+- **对 dots 那条，「成因未知」这个结论本身也只覆盖本机（无独显）与 CI（lavapipe）**
+  ⇒ 需要一台 **有独显**的机器复核；在此之前它只是「本机未复现」。
+- **本节所有关于「设备与 CPU 差多少」的结论都只在本机（Intel 核显）测过** ⇒ 需要在
+  别的设备上复核。
+
+> **教训**：**「机制能解释这类现象」不等于「机制就是这一次的原因」。**
+> 本节第一版把「设备路径可达」直接写成了「结果必然不等」，而**可达 ≠ 不等**。
+> 同一个 fixture 上跑一遍 CPU 与设备两遍、比对位，是一条命令的事 —— 而它恰好否证了
+> 自己。⇒ **写「根因」之前，先把那条链的最后一环测出来**（本例是「最后几位差多少」）。
+
+#### 为什么「单独跑必过」「失败集合每轮都变」
+
+- **单独跑必过**：隔离跑时没有邻居开 GPU，`GPU_ENABLED` 保持 false ⇒ 测试在
+  CPU 上 ⇒ 通过。
+- **失败集合每轮都变**：哪个邻居先开 GPU、哪些测试恰好与它重叠，**由调度决定**。
+
+⇒ 这就是 TODO-026 里「同一提交，重复跑，失败集合会变」的机制。
+顺带解释了 §3.4 那条为什么必须分两层修：**光有设备锁不够**——并发的 CPU 平价测试
+仍然看得见别的 GPU 测试设的全局 flag（#313 当时的 TODO 条目里点名过
+`qwen3_cpu_prefill_…` / `qwen35_dense_prefill_…` 「在两次全量跑里交替失败」）。
+
+#### 修法（2026-12-06/07，`11fa565d` / #313）
+
+两层隔离，缺一不可：
+
+1. **设备锁** `GPU_TEST_LOCK`（`src/ops/float.rs:160`）：lib 测试构建里 `enable_gpu()`
+   先取这把进程级锁，guard 存进**测试线程的 TLS** ⇒ 所有 GPU 测试被串行化；
+   进入/退出时 `reset_gpu_globals_for_test()` 清 `GPU_BROKEN`、共享 runtime 与
+   `CommandSubmission::uncertain`。
+2. **线程级策略**：`cfg(test)` 下 `gpu_requested()` 读**线程级** `GPU_ENABLED_TLS`
+   （`src/ops/float.rs:68-87`）；`ComputePool` 在每次派发时把发起线程的请求快照给
+   worker（`src/core/thread_pool.rs:416-423`、`:642-645`）⇒ **邻居开 GPU 不再传染**，
+   且 session 与 worker 看到的后端一致。
+
+回归测试两条，就摆在 `src/ops/float.rs` 里：
+`gpu_request_is_scoped_to_the_test_thread`（邻居线程必须看不到 GPU 请求）与
+`compute_pool_copies_the_test_gpu_request_to_workers`（worker 与发起线程必须同后端）。
+
+#### 验证（2026-12-13，本机 x86_64 / 18 核 / 无独显 / Intel 核显 + lavapipe）
+
+`cargo test --locked --features vulkan --lib` **连跑 5 轮**，逐轮记录失败集合并两两比对：
+
+| 轮次 | 用时 | 结果 | 失败集合 |
+|---|---|---|---|
+| 1 | 158.18 s | 2379 passed / 1 failed / 371 ignored | {`models::diffusion::z_image::dit::tests::gpu_interleaved_qk_norm_rope_matches_the_host_chain`} |
+| 2 | 166.85 s | 同上 | 同上 |
+| 3 | 164.68 s | 同上 | 同上 |
+| 4 | 167.59 s | 同上 | 同上 |
+| 5 | 167.11 s | 同上 | 同上 |
+
+**失败集合逐轮相同**（01 对 02/03/04/05 全部 `IDENTICAL`）⇒ 满负载下的失败集合是
+**稳定的**，这正是「机制已消失」的判据。TODO-026 记的那两个 flaky
+（`models::dots::vocoder::tests::q8_convolution_…`、
+`models::qwen3::trunk::tests::qwen3_cpu_prefill_…`）与两条回归测试
+（`gpu_request_is_scoped_to_the_test_thread`、
+`compute_pool_copies_the_test_gpu_request_to_workers`）**5/5 轮全绿**。
+
+**那唯一的一条失败不是 flaky，是本轮顺带挖出来的新问题。** 本机默认的 Vulkan ICD 是
+**Intel 核显**（不是软件 ICD），而这条测试只在 `is_software_icd()` 时跳过
+（`src/models/diffusion/z_image/dit.rs:2808`）⇒ 它**真跑了**，并与 host 链出现
+**1 ULP 级**发散（`rows=3840 heads=30 dim=128`，发散行
+`[768, 771, 772, 773, 774, 775, 776, 778]`，got `-1.2289251` vs expected `-1.2289249`）。
+A/B 实测：`VK_DRIVER_FILES=<lavapipe>` ⇒ 打印 `skipped: software ICD` 并**通过**；
+不设 ⇒ **失败**。
+
+⇒ 而 **CI 的 vulkan job 强制 lavapipe**（`.github/workflows/ci.yml:560-561`）⇒
+**这条守卫在 CI 上从来没有真正执行过**；[`VULKAN.md`](VULKAN.md) 记的是
+「在生产规模下与 host 逐位一致」。⇒ 另立一条 TODO 记这件事（见
+[`TODO.md`](TODO.md) 的「Intel 核显上，Z-Image 的 interleaved Q/K norm+RoPE 守卫与
+host 链差 1 ULP，而它在 CI 上从未被真正执行」）。
+
+⇒ 与 2026-10-13 那次的对照：本机**没有独显**（只有 Intel 核显与软件 ICD），设备分支即使被
+打开也走不到独显；但**闸门逻辑与真机完全相同**（`gpu_requested()` 决定闸门，不决定
+设备），所以「邻居开 GPU ⇒ CPU 平价测试被带走」这条链在两台机器上是同一条。
+
+#### 直接测量：这条链的最后一环差多少
+
+「设备路径可达」不等于「结果会不同」。⇒ 临时探针（跑完已撤）在**同一个 fixture** 上
+分别跑 CPU 与设备两遍、逐位比对：
+
+| 形状 | 设备是否被走到 | 与 CPU 的差异 |
+|---|---|---|
+| `dots::vocoder` 的 Q8_0 卷积（`in_ch=16, out_ch=3, length=67, kernel=2`） | **走到了**（`[GPU] dispatch #N n_in=32 n_out=3`） | **0 / 201 个元素不同**（逐位相同） |
+| `qwen3` 的 prefill fixture（`len=64`） | **没走到**（fixture 的形状太小） | 0 / 8 —— 但这条**不能**当证据：今天的 prefill 有 `cpu_scope()`，历史上没有 |
+
+#### 残余限制
+
+① **集成测试（`tests/`）里的 `enable_gpu()` 走非 `cfg(test)` 路径** ⇒ 仍是**全局 flag、
+无设备锁**。同一二进制里 GPU 测试与 CPU 逐位测试并发时，后者可能被带到设备上。
+当前 CI 的 `integration` job 不带 `--features vulkan`（`.github/workflows/ci.yml:108-130`），
+所以**不触发**；但这是一个**同族**的隐患，记在 TODO.md 的开放条目里。
+
+② `--test-threads=1` 时 libtest 复用主线程，TLS 策略会留到下一个测试（下一个
+`enable_gpu`/`gpu_test_guard` 会重置）⇒ 串行模式仍建议只跑 GPU 过滤集。
+
+> **教训**：
+>
+> - **「测试跑在 CPU 上」不是测试的属性，是**那一刻**的属性**。任何进程级的后端开关
+>   （GPU、SIMD、精度模式）都会让 CPU 逐位平价测试**在有邻居时**失去可比性 ⇒
+>   这类开关在测试构建里必须**线程级**。
+> - **「设备分支在早退之后」和「在早退之前」是两种语义**。`nth <= 1` 的早退看着像
+>   「单线程就不上设备」，但设备分支排在它前面时，`ith=0, nth=1` 的调用**照样上设备**。
+>   判断「某个测试会不会用设备」，要顺着**委派链**看，不是看入口函数。
+> - **flaky 的「根因」要落到「谁在什么时候被改掉了」**。本条的现象记录于 10-13，
+>   机制却是在 12-06 才被另一条（GPU 测试互相干扰）顺带发现并修掉的 —— 两条 TODO
+>   说的是同一个开关的两面。
+> - **「机制能解释这类现象」不等于「机制就是这一次的原因」。** 本节第一版把
+>   「设备路径可达」直接写成「结果必然不等」，**被随后的实测否证**：那个 fixture 被
+>   刻意做成可精确表示 ⇒ 设备与 CPU 逐位相同。⇒ **写「根因」之前，先把那条链的
+>   最后一环测出来**（本例是「最后几位差多少」），并且**要照实写「这一条没解释掉」**。
+>   一个诚实的「解释了一半」比一个完整的错故事有用得多。
+
+### 4.26 零值不成立的 `Default`：删掉它比改写它便宜
+
+§4.2 说「`Default` 的零值不成立」时才该用 `new()` 或**干脆不给 `Default`**。这条
+（TODO-050）就是那个「干脆不给」的实例，而且它比 §4.2 里的 `KvFormat` 更极端：
+`KvFormat::default() = F32` 至少还是**一条合法的**取值，只是与 CLI 想要的相反；而
+`AukOptions` 的 derive `Default` **不是任何一条合法 recipe**：
+
+- `sway_sampling_coef` derive 出 `None` ⇒ **均匀网格**；上游 `infer_auk.py` 的入口默认
+  是 **`Some(-1.0)`**（时间网格被扭一下）⇒ 谁写 `..Default::default()` 谁就悄悄换成
+  **另一条时间网格**；
+- `steps` / `sample_rate` / `duration_sec` derive 出 `0` ⇒ 不是任何一条合法 recipe。
+
+#### 为什么不是「手写一个与 pipeline 一致的 `Default`」
+
+因为**没有一条「与 pipeline 一致的默认值」存在**：pipeline 至少有两条 recipe
+（AuK-Base 与 AuK-Flash），而 `Default` 只能代表其中一条 ⇒ 手写 `Default` 等于把
+「`Default`」这个词绑死在一条 recipe 上，而**另一条 recipe 的调用者**照样会写
+`..Default::default()` ⇒ 它从「跑出别的数值」变成「跑出**另一条 recipe**的数值」，
+**还是静默的**。⇒ 既然两条都得显式写，那 `Default` 就没有存在价值。
+
+#### 判据：先看字段可见性（§4.2 的那条）
+
+删 `Default` 会不会把 `new()` 请回来？**只有字段私有时才会** —— 字段私有 ⇒ 模块外
+写不出结构体字面量 ⇒ 只能走构造器。`AukOptions` 的字段是 **`pub`** ⇒ 外部本来就能写
+字面量 ⇒ 删掉 derive **不会**多出 `new()`，而**漏填从此是编译错误**：Rust 的结构体
+字面量必须写满所有字段，除非写 `..Default::default()`（没了）或 `..某个实例`（显式的）。
+
+⇒ 于是「构造期必填」这件事，**没有引入任何新 API**：`Default` 一删，构造点就**必须**
+把配方写全。仓库里 8 个构造点**本来就写全了**（没有一个用 `..Default::default()`）⇒
+零改动。
+
+#### 守卫要放在**编译期**，而且要**真跑**
+
+「这个结构体不许有 `Default`」是**编译期**的事实 ⇒ 运行时测试测不到它。做法是结构体
+文档里放一条 **`compile_fail` doctest**：
+
+````rust
+/// ```compile_fail
+/// // There is no `Default`: a half-filled recipe must not compile.
+/// let options = rust_model_inference::models::diffusion::auk::AukOptions::default();
+/// ```
+````
+
+再配一条**正例** doctest（完整配方写一遍）—— 正例保证「失败的原因确实是 `Default`
+不存在」，而不是路径写错或类型改了。
+
+**但 doctest 是另一个 cargo target**：`cargo test --lib` **从不跑它**。本 crate 在加这条
+守卫之前**一条 doctest 都没有**（`cargo test --doc` ⇒ `0 passed`）⇒ 不给 CI 加一步
+`cargo test --locked --doc`（2.7 s），这条守卫就只是**文档**。加完之后：
+
+- 正常：`2 passed`；
+- **负对照**（把 `Default` 加回去）：那条 doctest 立刻以
+  “Test compiled successfully, but it's marked `compile_fail`” 失败 ⇒ 守卫是真的。
+
+#### 顺带清掉的三件事
+
+1. **`-1.0` 写在了两个地方**（CLI 的 `src/app/diffusion.rs` 与 HTTP 的
+   `src/app/server/auk.rs`）⇒ 收进 `AukOptions::UPSTREAM_SWAY_SAMPLING_COEF`。
+   **「与 pipeline 默认一致」这件事需要有一个地址**，否则它只是两处巧合。
+2. **一条钉住 bug 的测试**：`tests/auk_dsp_unit.rs` 的 `auK_options_default_is_instruct_none`
+   断言 `steps == 0` / `sample_rate == 0` ⇒ 那是 derive 的副产品，也就是**这个 bug
+   本身** ⇒ 不能留。
+3. **一处说谎的文件头**：那个文件的文件头声称测了「Instruct TTS plumbing：模板插入
+   `<instruct=…>\n`」，而它**从没测过模板** —— 模板建在
+   `AukTextEncoder::encode_with_audio` 里，要真 tokenizer 与权重 ⇒ 没有脱权重的测法。
+   ⇒ 文件头照实改了。替换上去的测试有内容：把两个公开的配方常量**互相对齐**钉住 ——
+   **AuK-Flash 的钉死网格就是上游 sway 在 4 步上的扭曲**（`dit.rs` 本来就钉了这个
+   关系，现在它也改用常量 ⇒ 两个事实由构造保证一致）。
+
+> **教训**：
+>
+> - **「零值不成立的 `Default`」有两个修法，「改写成 pipeline 默认」与「删掉」不是等价
+>   的**：只要 pipeline 有**多于一条** recipe，前者就必然把 `Default` 绑死在一条上，
+>   另一条 recipe 的调用者照样会被静默地换配方 ⇒ **该删的是 `Default` 本身**。
+> - **守卫要放在能真正失败的那一层**：「这个类型不许有 `Default`」是编译期事实 ⇒
+>   守卫必须是**编译期**的（`compile_fail` doctest），而且**必须真的被 CI 跑**
+>   （doctest 是另一个 target；`cargo test --lib` 不跑它）。
+> - **负对照是守卫的一部分**：「守卫会不会一直绿」要自己验一次 —— 把违规改回去，
+>   看它是否真的红。
+
+**需要复核**：
+
+- **需要对照上游 `infer_auk.py` 复核那个 `-1.0`** ——
+  `AukOptions::UPSTREAM_SWAY_SAMPLING_COEF` 的值来自上游入口的默认（§4.3 记的
+  `infer_auk.py` 默认 `sway_sampling_coef = -1.0`），**本机没有上游源码可对照**
+  ⇒ 需要拿到上游 `infer_auk.py` 确认默认仍是 `-1.0`；上游若改了默认值，这一条得跟着改。
+- **CI 上那条 `compile_fail` 守卫已复核（2026-12-13）** —— CI 的 `suite` job 里新增的
+  `cargo test --locked --doc` 一步在 PR #375 的那次运行里**绿了**（8 个 job 全绿）⇒
+  守卫确实在 CI 上跑，不再只是文档。**这条之后的常态**：CI 此前从没有跑过 doctest ⇒
+  任何新增的 doctest 都要确认落进了那一步，否则它仍然只在本机跑。
+
+### 4.27 全仓 `Default` 体检：只有一个 `AukOptions`
+
+TODO-050（§4.26）修的是 `AukOptions`。**那一类到底还有没有别的？** ⇒ 2026-12-13
+全仓扫了一遍，结论：**没有**。
+
+**扫的是两类实现**（缺一不可）：
+
+- `#[derive(… Default …)]` —— **94 个**；
+- 手写的 `impl Default for X` —— **42 个**；
+- 合计 **136 个**有 `Default` 的类型。
+
+**判据不是「零值是不是 0」，是「零值是不是这个类型的合法取值」** —— 因为
+`AukOptions` 的零值里 `steps` / `sample_rate` 确实是 0（一眼可疑），但真正致命的
+是 `sway_sampling_coef: Option<f32>` 的 **`None` 不是「未设置」，而是「另一条时间
+网格」**（均匀网格）。⇒ 于是第二遍只查**带 `Option<…>` 字段**的类型：
+**28 个类型、197 个字段**，逐类确认 `None` 的含义：
+
+| 一类 | 例子 | `None` 的含义 | 判定 |
+|---|---|---|---|
+| **CLI / HTTP 的开关** | `CliOptions.compute`、`AukKnobs.auk_sway`、`TranscribeOptions.context_info`、`*_path: Option<PathBuf>` | 「**没给**」⇒ 由**边界**（CLI 标志 / 服务端配置）解析成真正的默认 | ✓ 正确写法 |
+| **设备 / 权重槽位** | `BitLinearSlot.attn_k`、`MiniCpmV47Scratch.device` | 「还没装 / 还没拿到」 | ✓ |
+| **运行状态** | `Playback.played`、`VadEvents.end_ms`、`IoState.output` | 「还没发生」 | ✓ |
+| **文件缺失** | `Normalizer.charsmap`、`Bias.values` | 「这个 GGUF 没有它」（有文档） | ✓ |
+| **显式语义** | `SamplingParams.seed` | 「不固定种子 ⇒ 随机」 | ✓ |
+| **serde DTO** | `ExtraSettings.*`、`Settings.voice` | 「没给」 | ✓ |
+
+**值得单独记的一对**：
+
+- `AukKnobs.auk_sway: Option<f32>` —— **同一个语义，正确写法**：HTTP 的
+  `None` 在 `AukDefaults` 那里被解析成上游默认（`-1.0`），**没有藏进类型里** ⇒
+  与 `AukOptions` 那个「`None` = 均匀网格」正好相反。
+- `CliOptions.compute: Option<ComputePolicy>` —— `ComputePolicy::default()` 是
+  **`Cpu`**，而 CLI 实际想要的是 **`Auto`** ⇒ **看着像同类**。但 `None` 的含义是
+  「没指定」，由 `compute_policy()` 用 `gpu` 标志在边界上解析（`src/app/cli/types.rs:250`）
+  ⇒ **derive 的默认从没被当成 CLI 的默认用** ⇒ 无害。
+
+⇒ **没有第二个「`None` 藏着另一条配方」的类型。**
+
+#### 把结论变成**可执行**的：一份基线 + 一个漂移检查
+
+「扫过了」这种结论过两个月就没人信了。⇒ 做成仓库里已有的那个形状（清单 + 对树自查
+漂移，同 `scripts/aarch64_only_tests.py` 与 `scripts/ci-examples-suite.sh` 的做法）：
+
+- `scripts/default_audit.py` —— 列出所有有 `Default` 的类型及其 `Option` 字段；
+  `--check` 模式把当前集合与**基线**比对，不一致就**报错并列出差集**。
+- 基线在脚本里（**136 条**），CI 的 `Rustfmt` job 多跑一步
+  `python3 scripts/default_audit.py --check` ⇒ **新增一个带 `Default` 的类型 ⇒ CI 红**
+  ⇒ 下一个人必须先看一眼它的零值、再把判定写进基线。
+
+**负对照**：往 `src/` 里塞一个假的 `#[derive(Debug, Clone, Default)]` 类型 ⇒ `--check`
+立刻失败并点名它 ⇒ 检查是真的。
+
+> **这个脚本自己先出过一次错，值得记下来**：第一版用
+> `attrs.split(",")` 判断 derive 里有没有 `Default`，而**逗号后面的空格也在切分结果里**
+> ⇒ `" Default" != "Default"` ⇒ **所有写成 `#[derive(Debug, Default)]` 的类型都被漏掉**
+> （`AukOptions` 正好是这种写法 ⇒ **它自己没出现在基线里**）。⇒ **没有负对照，
+> 这个脚本会一直绿着骗人。** 修法只有一行：`part.strip()`。
+> ⇒ 这也是为什么「先写负对照，再写基线」的顺序不能反。
+
+**顺带清掉一处过期前提**：§4.2 原来拿 `KvFormat::default() = F32` 当反例
+（「与 CLI 实际想要的 F16 相反」）。**那条前提在 #374（`e8dc3a67`，2026-12-11）之后
+已过期** —— 默认现在是 **F32 KV** ⇒ `KvFormat::default()` 与 CLI 的默认**一致**，
+而且它**一个调用点都没有**（那个 derive 是死的）。§4.2 已更正，并把反例换成
+`AukOptions`。
+
+**需要复核**：
+
+- **需要在 CI 上复核这个漂移检查真的在跑** —— 本机跑过（负对照也过了），但 CI 的
+  `Rustfmt` job 是本 PR 才多跑这一步 ⇒ 需要看一次 CI 结果确认它绿。
+- **需要在 `references/` 那份参考副本上确认它没有自己的 `Default` 清单** —— 本次扫描
+  **跳过了 `references/`**（它是 gitignore 的参考 checkout，不是我们的代码）
+  ⇒ 若将来把它并入主线，这个基线要跟着重算。
 
 ---
 
