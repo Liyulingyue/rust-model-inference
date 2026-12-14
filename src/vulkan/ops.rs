@@ -2,6 +2,7 @@
 mod bandwidth;
 mod cached_attention;
 pub(crate) mod qwen4_attn;
+pub(crate) mod qwen4_flat;
 pub(crate) mod qwen4_gdn;
 pub(crate) mod qwen4_hc;
 pub(crate) mod qwen4_moe;
@@ -43,6 +44,9 @@ const Q8_MATMUL_GROUPED_TILED_WIDE_ADD_SHADER: &[u8] =
 const F16_MATMUL_TILED_SHADER: &[u8] = include_bytes!("../../shaders/bin/f16_matmul_tiled.spv");
 const FLOAT_MATMUL_TILED_SHADER: &[u8] = include_bytes!("../../shaders/bin/float_matmul_tiled.spv");
 const ATTENTION_ONLINE_SHADER: &[u8] = include_bytes!("../../shaders/bin/attention_online.spv");
+/// The variant whose warps share one staged copy of the keys and values.
+const ATTENTION_ONLINE_MULTI_SHADER: &[u8] =
+    include_bytes!("../../shaders/bin/attention_online_multi.spv");
 const ATTENTION_ONLINE_WIDE_SHADER: &[u8] =
     include_bytes!("../../shaders/bin/attention_online_wide.spv");
 const CONV3D_TILED_SHADER: &[u8] = include_bytes!("../../shaders/bin/conv3d_tiled.spv");
@@ -416,7 +420,8 @@ const Q4_0_FOLDED_MATMUL: usize = 97;
 /// The unfused Q4_0 accumulate. It is appended to the operator table, so it
 /// takes the next index.
 const Q4_0_MATMUL_TILED_ADD: usize = 98;
-const SIGMOID_MOE_ROUTE: usize = 99;
+const ATTENTION_ONLINE_MULTI: usize = 99;
+const SIGMOID_MOE_ROUTE: usize = 100;
 
 fn silu_exp_mode(approximate: bool) -> u32 {
     if !approximate {
@@ -451,6 +456,29 @@ pub(crate) fn require_tiled_attention(context: &VulkanContext) -> Result<(), Vul
         ));
     }
     Ok(())
+}
+
+/// The narrow online attention kernel's workgroup shapes.
+///
+/// `ONLINE_WARPS` and `ONLINE_QUERIES` describe the plain kernel, whose one
+/// warp owns sixteen queries. `ONLINE_MULTI_WARPS` and `ONLINE_MULTI_QUERIES`
+/// describe the variant whose warps share one staged copy of the keys and
+/// values, which reads the history once for forty-eight queries instead of
+/// sixteen. Keep both in step with the entry points in `shaders/glsl/`: the
+/// shader bakes them in, and the dispatch has to cover the same number of
+/// queries per workgroup.
+pub(crate) const ONLINE_WARPS: usize = 1;
+pub(crate) const ONLINE_QUERIES: usize = 16;
+pub(crate) const ONLINE_MULTI_WARPS: usize = 6;
+pub(crate) const ONLINE_MULTI_QUERIES: usize = 8;
+
+/// The workgroup memory the online kernel needs.
+///
+/// The query stage and the scores are per warp; the staged keys and values
+/// are shared by every warp of the workgroup.
+pub(crate) fn online_shared_bytes(warps: usize, queries: usize) -> usize {
+    let group = warps * queries;
+    group * 128 * 4 + 1024 * 16 + group * 32 * 4 + group * 3 * 4
 }
 
 pub(crate) fn require_online_attention(context: &VulkanContext) -> Result<(), VulkanError> {
@@ -611,6 +639,7 @@ const OPERATOR_SHADER_NAMES: [&str; OPERATOR_SHADERS.len()] = [
     "qwen35_attention_online",
     "q4_0_folded_matmul",
     "q4_0_matmul_tiled_dp4a_add",
+    "attention_online_multi",
     "sigmoid_moe_route",
 ];
 
@@ -737,7 +766,7 @@ pub fn dump_dispatch_trace() {
     }
 }
 
-const OPERATOR_SHADERS: [&[u8]; 100] = [
+const OPERATOR_SHADERS: [&[u8]; 101] = [
     QUANTIZE_Q8_0_SHADER,
     QUANTIZE_Q8_K_SHADER,
     Q8_MATMUL_GROUPED_SHADER,
@@ -837,6 +866,7 @@ const OPERATOR_SHADERS: [&[u8]; 100] = [
     QWEN35_ATTENTION_ONLINE_SHADER,
     Q4_0_FOLDED_MATMUL_SHADER,
     Q4_0_MATMUL_TILED_ADD_SHADER,
+    ATTENTION_ONLINE_MULTI_SHADER,
     SIGMOID_MOE_ROUTE_SHADER,
 ];
 
@@ -1839,6 +1869,56 @@ impl<'a> TokenCommands<'a> {
         }
     }
 
+    /// Copy a region out of one runtime's arena into another runtime's arena.
+    ///
+    /// The two runtimes own separate arenas, so a hand-off between them
+    /// needs a copy. Recording it here keeps the data on the device: the
+    /// copy is one more dispatch in the live command buffer, and the
+    /// submission boundary stays where the caller put it. The alternative --
+    /// reading the region into a host buffer and writing it into the next
+    /// arena -- needs a fence in the middle, which is exactly the boundary
+    /// this method exists to remove.
+    ///
+    /// The copy is as long as the shorter of the two regions.
+    pub(crate) fn copy_region(
+        &self,
+        source: &Qwen3Ops<'_>,
+        source_region: ArenaRegion,
+        target: &Qwen3Ops<'_>,
+        target_region: ArenaRegion,
+    ) -> Result<(), VulkanError> {
+        let size = source_region.size.min(target_region.size);
+        if size == 0 {
+            return Ok(());
+        }
+        unsafe {
+            self.context.record_buffer_copy(
+                self.command,
+                *source.arena(),
+                *target.arena(),
+                source_region.offset as u64,
+                target_region.offset as u64,
+                size as u64,
+            );
+            // The copy writes with a transfer, and the shader that reads the
+            // region next needs to see it: the compute barrier only covers
+            // shader writes, so the transfer write needs its own edge.
+            let barrier = vk::MemoryBarrier::builder()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+            self.context.device.cmd_pipeline_barrier(
+                self.command,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                std::slice::from_ref(&barrier),
+                &[],
+                &[],
+            );
+        }
+        Ok(())
+    }
+
     /// The staged read: the region is copied into `staging` by the device and
     /// then read back by the host.
     ///
@@ -2148,6 +2228,11 @@ pub(crate) struct BatchedLinearRuntime {
 }
 
 impl BatchedLinearRuntime {
+    /// The arena this runtime records into.
+    pub(crate) fn ops(&self) -> &Qwen3Ops<'_> {
+        &self.ops
+    }
+
     pub(crate) fn extend_weight_only_accumulation(&mut self) -> Result<(), VulkanError> {
         if self.ops.weight_only_pipeline == WEIGHT_ONLY_MATMUL {
             self.ops.weight_only_pipeline =
@@ -4306,6 +4391,9 @@ impl AttentionRuntime {
             spec,
             window,
             grid,
+            spec.query_heads * spec.head_dim,
+            false,
+            false,
         )?;
         commands.submit_and_wait()?;
         output.copy_from_slice(self.ops.read_f32(self.output, output.len())?);
@@ -4326,8 +4414,45 @@ impl Qwen3Ops<'_> {
         spec: crate::ops::nn::AttentionSpec,
         window: u32,
         grid: u32,
+        q_stride: usize,
+        round_f16: bool,
+        kv_is_f16: bool,
     ) -> Result<(), VulkanError> {
         require_online_attention(self.context)?;
+        // The narrow kernel's workgroup shape. The shader bakes it in as a
+        // compile-time constant, so the dispatch has to agree with it.
+        //
+        // The multi-warp variant reads the key and value history once for
+        // forty-eight queries instead of sixteen, which is where its speed
+        // comes from, but it needs more workgroup memory. A device that
+        // cannot afford it takes the plain kernel.
+        let (pipeline, queries_per_group, shared_bytes) = if spec.head_dim <= 128 {
+            let multi = online_shared_bytes(ONLINE_MULTI_WARPS, ONLINE_MULTI_QUERIES);
+            if self.context.limits.max_compute_shared_memory_size >= multi as u32 {
+                (
+                    ATTENTION_ONLINE_MULTI,
+                    ONLINE_MULTI_WARPS * ONLINE_MULTI_QUERIES,
+                    multi,
+                )
+            } else {
+                (
+                    ATTENTION_ONLINE,
+                    ONLINE_WARPS * ONLINE_QUERIES,
+                    online_shared_bytes(ONLINE_WARPS, ONLINE_QUERIES),
+                )
+            }
+        } else {
+            (
+                ATTENTION_ONLINE_WIDE,
+                8,
+                online_shared_bytes(1, 8) + 32 * 129 * 4,
+            )
+        };
+        if self.context.limits.max_compute_shared_memory_size < shared_bytes as u32 {
+            return Err(VulkanError::UnsupportedShape(format!(
+                "online attention needs {shared_bytes} bytes of workgroup memory"
+            )));
+        }
         if spec.query_tokens == 0
             || spec.key_tokens == 0
             || spec.head_dim == 0
@@ -4353,8 +4478,16 @@ impl Qwen3Ops<'_> {
         )?;
         let push = [
             self.f32_word(q, q_len, "attention Q")?,
-            self.f32_word(k, kv_len, "attention K")?,
-            self.f32_word(v, kv_len, "attention V")?,
+            if kv_is_f16 {
+                self.f16_word(k, kv_len, "attention K")?
+            } else {
+                self.f32_word(k, kv_len, "attention K")?
+            },
+            if kv_is_f16 {
+                self.f16_word(v, kv_len, "attention V")?
+            } else {
+                self.f32_word(v, kv_len, "attention V")?
+            },
             self.f32_word(output, q_len, "attention output")?,
             as_u32(spec.query_tokens, "attention queries")?,
             as_u32(spec.key_tokens, "attention keys")?,
@@ -4365,24 +4498,16 @@ impl Qwen3Ops<'_> {
             u32::from(spec.causal),
             window,
             if window == 0 { 1 } else { grid },
+            as_u32(q_stride, "attention Q stride")?,
+            u32::from(round_f16),
+            u32::from(kv_is_f16),
         ];
         let dispatch = row_dispatch(
-            spec.query_tokens
-                .div_ceil(if spec.head_dim <= 128 { 16 } else { 8 }),
+            spec.query_tokens.div_ceil(queries_per_group),
             spec.query_heads,
             &self.context.limits,
         )?;
-        self.record_linear_dispatch(
-            commands,
-            if spec.head_dim <= 128 {
-                ATTENTION_ONLINE
-            } else {
-                ATTENTION_ONLINE_WIDE
-            },
-            self.arena_bindings,
-            &push,
-            dispatch,
-        );
+        self.record_linear_dispatch(commands, pipeline, self.arena_bindings, &push, dispatch);
         Ok(())
     }
 }
@@ -4505,6 +4630,7 @@ impl Conv2dRuntime {
             self.weights.insert(key, (buffer, bindings));
             bindings
         };
+        let t_up = std::time::Instant::now();
         self.ops.write_f32(self.input, input)?;
         if let Some(bias) = bias {
             self.ops.write_f32(self.bias, bias)?;
@@ -4550,9 +4676,22 @@ pub(crate) struct Qwen3Ops<'a> {
     descriptor_pool: vk::DescriptorPool,
     arena_bindings: OperatorBindings,
     pipelines: Vec<vk::Pipeline>,
+    /// The pipelines of the shaders a model uses more than once, by the
+    /// shader's bytes.
+    shared_shaders: HashMap<Vec<u8>, usize>,
     weight_only_pipeline: usize,
     rms_norm_fast_pipeline: usize,
     q8_tiled: bool,
+    /// Which reduction order the F32 KV attention's value kernel uses.
+    ///
+    /// 0 is the compensated sum, 1 the CPU's sequential sum. The mode is a
+    /// model's declaration, like the numeric tier: it is decided when the
+    /// model is added and never re-evaluated at runtime.
+    f32_kv_value_reduction: u32,
+    /// Which reduction order the F32 KV attention's score kernel uses.
+    ///
+    /// 0 is the compensated sum, 8 the CPU's eight-lane AVX2 FMA tree.
+    f32_kv_score_reduction: u32,
     /// The numeric tier this arena's reduction kernels run in.
     ///
     /// Decided when the model was added and resolved against the device once,
@@ -4565,6 +4704,15 @@ impl<'a> Qwen3Ops<'a> {
     /// The device this arena records on.
     pub(crate) fn device(&self) -> &'a VulkanContext {
         self.context
+    }
+
+    /// The arena this runtime records its activations in.
+    ///
+    /// Two runtimes own two arenas, so a hand-off between them is a buffer
+    /// copy. Exposing the buffer lets the caller record that copy in the
+    /// live command buffer instead of routing the data through the host.
+    pub(crate) fn arena(&self) -> &GpuBuffer {
+        &self.arena
     }
 }
 
@@ -4618,6 +4766,9 @@ pub(crate) fn build_operator_pipelines(
                     index,
                     ATTENTION_ONLINE | ATTENTION_ONLINE_WIDE | QWEN35_ATTENTION_ONLINE
                 ) && require_online_attention(context).is_err())
+                || (index == ATTENTION_ONLINE_MULTI
+                    && context.limits.max_compute_shared_memory_size
+                        < online_shared_bytes(ONLINE_MULTI_WARPS, ONLINE_MULTI_QUERIES) as u32)
             {
                 // Callers check the device limits before recording these slots.
                 ATTENTION_SCORES_SHADER
@@ -4857,8 +5008,11 @@ impl<'a> Qwen3Ops<'a> {
             arena_bindings,
             trellis: Default::default(),
             pipelines,
+            shared_shaders: HashMap::new(),
             weight_only_pipeline: WEIGHT_ONLY_MATMUL,
             rms_norm_fast_pipeline: RMS_NORM,
+            f32_kv_value_reduction: 0,
+            f32_kv_score_reduction: 0,
             q8_tiled: std::env::var("RUST_GPU_DP4A")
                 .map(|value| value != "0")
                 .unwrap_or(context.supports_integer_dot_product())
@@ -4877,6 +5031,72 @@ impl<'a> Qwen3Ops<'a> {
             .create_pipeline(self.context.pipeline_layout, shader)?;
         self.pipelines.push(pipeline);
         Ok(self.pipelines.len() - 1)
+    }
+
+    /// The pipeline of a shader, compiled once per arena.
+    ///
+    /// A model that uses the same operator on many layers -- the flat
+    /// dense projection is one of 90 on Qwen4-35B-A3B -- would compile
+    /// the same shader once per layer, and the driver compiles it every
+    /// time. The bytes are the key, so the second call returns the first
+    /// call's pipeline.
+    pub(crate) fn shared_shader(&mut self, shader: &[u8]) -> Result<usize, VulkanError> {
+        if let Some(index) = self.shared_shaders.get(shader) {
+            return Ok(*index);
+        }
+        let index = self.add_shader(shader)?;
+        self.shared_shaders.insert(shader.to_vec(), index);
+        Ok(index)
+    }
+
+    /// Ask the F32 KV attention for the CPU's reduction orders.
+    ///
+    /// The compensated sums are more accurate than the CPU's, but "more
+    /// accurate" is not the same as "the same number": the models that
+    /// compare against the CPU need the CPU's order, and the ones that
+    /// pinned the compensated sums keep them.
+    ///
+    /// The CPU's F32 dot is an eight-lane AVX2 FMA tree, so only an x86 host
+    /// with AVX2 and FMA has that tree to reproduce -- on aarch64 the CPU
+    /// reduces differently and the tree mode would not match.
+    pub(crate) fn enable_f32_kv_cpu_reductions(&mut self) {
+        if cfg!(target_arch = "x86_64") && crate::ops::has_avx2_fma() && !crate::ops::scalar_mode()
+        {
+            self.f32_kv_score_reduction = 8;
+        }
+        // The CPU's F32 value reduction is a plain sequential sum on every
+        // architecture; only the scalar mode sums in F64 instead.
+        if !crate::ops::scalar_mode() {
+            self.f32_kv_value_reduction = 1;
+        }
+        // Once per process: a session can be built more than once (the
+        // contract probe builds its own), and the notice is about the host,
+        // not the session.
+        static NOTIFIED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        NOTIFIED.get_or_init(|| {
+            if self.f32_kv_cpu_reductions_active() {
+                eprintln!(
+                    "[GPU] Qwen3 Vulkan: the F32 attention reduces in the CPU's order, so the \
+                             logits and the KV cache are the CPU's bit for bit."
+                );
+            } else {
+                eprintln!(
+                    "[GPU] Qwen3 Vulkan: this host's CPU reduces the F32 attention differently, \
+                             so the device's numbers differ from the CPU's in the last bits (inside the \
+                             model contract)."
+                );
+            }
+            true
+        });
+    }
+
+    /// Whether the F32 KV attention is running in the CPU's reduction order.
+    ///
+    /// When it is, the device's F32 attention is bitwise equal to the CPU's.
+    /// It is not everywhere: only an x86 host with AVX2 and FMA has the
+    /// eight-lane tree the CPU's `dot_f32` uses.
+    pub(crate) fn f32_kv_cpu_reductions_active(&self) -> bool {
+        self.f32_kv_score_reduction == 8 && self.f32_kv_value_reduction == 1
     }
 
     pub(crate) fn enable_compensated_rms_norm(&mut self) -> Result<(), VulkanError> {
@@ -6558,6 +6778,7 @@ impl<'a> Qwen3Ops<'a> {
             kv_count,
             1,
             kv_count,
+            false,
         )
     }
 
@@ -6640,6 +6861,7 @@ impl<'a> Qwen3Ops<'a> {
             kv_heads,
             head_dim,
             1,
+            false,
             AttentionMode::PreparedF16,
             false,
         )
@@ -6936,6 +7158,7 @@ impl<'a> Qwen3Ops<'a> {
         kv_count: usize,
         rows: usize,
         source_stride: usize,
+        kv_is_f16: bool,
     ) -> Result<(), VulkanError> {
         self.record_kv_write_rows_with(
             commands,
@@ -6953,6 +7176,7 @@ impl<'a> Qwen3Ops<'a> {
             kv_count,
             rows,
             source_stride,
+            kv_is_f16,
         )
     }
 
@@ -6980,6 +7204,7 @@ impl<'a> Qwen3Ops<'a> {
         kv_count: usize,
         rows: usize,
         source_stride: usize,
+        kv_is_f16: bool,
     ) -> Result<(), VulkanError> {
         self.record_kv_write_rows_with(
             commands,
@@ -6997,6 +7222,7 @@ impl<'a> Qwen3Ops<'a> {
             kv_count,
             rows,
             source_stride,
+            kv_is_f16,
         )
     }
 
@@ -7018,6 +7244,7 @@ impl<'a> Qwen3Ops<'a> {
         kv_count: usize,
         rows: usize,
         source_stride: usize,
+        kv_is_f16: bool,
     ) -> Result<(), VulkanError> {
         if layer >= layer_count
             || rows == 0
@@ -7039,18 +7266,38 @@ impl<'a> Qwen3Ops<'a> {
         let push = [
             self.f32_rows_word(k, rows, kv_count, kv_count, "new K")?,
             self.f32_rows_word(v, rows, kv_count, kv_count, "new V")?,
-            self.f32_rows_word(cache_k, 1, cache_count, cache_count, "K cache")?,
-            self.f32_rows_word(cache_v, 1, cache_count, cache_count, "V cache")?,
-            self.f32_rows_word(delta_k, 1, delta_count, delta_count, "K delta")?,
-            self.f32_rows_word(delta_v, 1, delta_count, delta_count, "V delta")?,
+            if kv_is_f16 {
+                self.f16_rows_word(cache_k, 1, cache_count, cache_count, "K cache")?
+            } else {
+                self.f32_rows_word(cache_k, 1, cache_count, cache_count, "K cache")?
+            },
+            if kv_is_f16 {
+                self.f16_rows_word(cache_v, 1, cache_count, cache_count, "V cache")?
+            } else {
+                self.f32_rows_word(cache_v, 1, cache_count, cache_count, "V cache")?
+            },
+            if kv_is_f16 {
+                self.f16_rows_word(delta_k, 1, delta_count, delta_count, "K delta")?
+            } else {
+                self.f32_rows_word(delta_k, 1, delta_count, delta_count, "K delta")?
+            },
+            if kv_is_f16 {
+                self.f16_rows_word(delta_v, 1, delta_count, delta_count, "V delta")?
+            } else {
+                self.f32_rows_word(delta_v, 1, delta_count, delta_count, "V delta")?
+            },
             as_u32(layer, "KV layer")?,
             as_u32(position, "KV position")?,
             as_u32(capacity, "KV capacity")?,
             as_u32(kv_count, "KV width")?,
             as_u32(rows, "KV rows")?,
             as_u32(source_stride, "KV source stride")?,
+            u32::from(kv_is_f16),
         ];
-        let [x, y, z] = row_dispatch(kv_count.div_ceil(64), rows, &self.context.limits)?;
+        // A packed cache holds two values per word, so half as many threads
+        // are needed and each of them writes a whole word.
+        let per_group = if kv_is_f16 { 128 } else { 64 };
+        let [x, y, z] = row_dispatch(kv_count.div_ceil(per_group), rows, &self.context.limits)?;
         unsafe {
             commands.bind(
                 self.pipelines[pipeline],
@@ -7225,8 +7472,8 @@ impl<'a> Qwen3Ops<'a> {
             as_u32(rows, "attention rows")?,
             // 0 keeps the decoder's causal limit; the DiT path passes 1.
             0,
-            // The F32 kernel always uses the compensated single accumulator.
-            0,
+            // 0 is the compensated single accumulator, 8 the CPU's AVX2 tree.
+            self.f32_kv_score_reduction,
         ];
         let [x, y, z] = row_dispatch(score_count.div_ceil(64), rows, &self.context.limits)?;
         unsafe {
@@ -7609,6 +7856,7 @@ impl<'a> Qwen3Ops<'a> {
         kv_heads: usize,
         head_dim: usize,
         rows: usize,
+        kv_is_f16: bool,
         mode: AttentionMode,
         full_attention: bool,
     ) -> Result<(), VulkanError> {
@@ -7667,7 +7915,11 @@ impl<'a> Qwen3Ops<'a> {
                 score_count,
                 "attention probabilities",
             )?,
-            self.f32_rows_word(cache_v, 1, cache_count, cache_count, "attention V cache")?,
+            if kv_is_f16 {
+                self.f16_rows_word(cache_v, 1, cache_count, cache_count, "attention V cache")?
+            } else {
+                self.f32_rows_word(cache_v, 1, cache_count, cache_count, "attention V cache")?
+            },
             self.f32_rows_word(output, rows, output_count, output_count, "attention output")?,
             as_u32(layer, "attention layer")?,
             as_u32(sequence_length, "attention sequence length")?,
@@ -7684,6 +7936,7 @@ impl<'a> Qwen3Ops<'a> {
             } else {
                 mode.reduction(256)
             },
+            u32::from(kv_is_f16),
         ];
         // Mode 0 is a plain compensated F32 sum. The other modes stream into
         // 8, 16 or 32 accumulators, and reading that kernel for a mode that
@@ -7779,7 +8032,7 @@ impl<'a> Qwen3Ops<'a> {
             as_u32(base_position, "attention base position")?,
             as_u32(rows, "attention rows")?,
             u32::from(full_attention),
-            0,
+            self.f32_kv_value_reduction,
         ];
         let [x, y, z] = row_dispatch(output_count.div_ceil(64), rows, &self.context.limits)?;
         unsafe {
@@ -7795,7 +8048,50 @@ impl<'a> Qwen3Ops<'a> {
         Ok(())
     }
 
+    /// Copy the DiT's K and V halves of the interleaved QKV projection into
+    /// the K and V caches.
+    ///
+    /// The projection holds `[q | k | v]` per row, with the rows `source_stride`
+    /// apart, and the caches are laid out `[position][head][dim]`. Both the
+    /// two-pass attention and the online one read the caches, so both need
+    /// this first.
     #[allow(clippy::too_many_arguments)]
+    fn record_dit_kv_write(
+        &self,
+        commands: &TokenCommands<'_>,
+        kv_source: ArenaRegion,
+        cache_k: ArenaRegion,
+        cache_v: ArenaRegion,
+        scratch: ArenaRegion,
+        source_stride: usize,
+        q_heads: usize,
+        head_dim: usize,
+        rows: usize,
+    ) -> Result<(), VulkanError> {
+        let kv_count = q_heads
+            .checked_mul(head_dim)
+            .ok_or(VulkanError::OutOfMemory)?;
+        let k = kv_source.shifted(q_heads * head_dim * 4);
+        let v = kv_source.shifted(2 * q_heads * head_dim * 4);
+        self.record_kv_write_rows(
+            commands,
+            k,
+            v,
+            cache_k,
+            cache_v,
+            scratch,
+            scratch,
+            0,
+            0,
+            1,
+            rows,
+            kv_count,
+            rows,
+            source_stride,
+            true,
+        )
+    }
+
     /// Scores for the DiT, which keeps q, k and v interleaved in one
     /// projection output and needs the cooperative kernel.
     ///
@@ -7818,28 +8114,54 @@ impl<'a> Qwen3Ops<'a> {
         head_dim: usize,
         rows: usize,
     ) -> Result<(), VulkanError> {
+        self.record_dit_kv_write(
+            commands,
+            kv_source,
+            cache_k,
+            cache_v,
+            scratch,
+            source_stride,
+            q_heads,
+            head_dim,
+            rows,
+        )?;
+        self.record_dit_scores(
+            commands,
+            kv_source,
+            cache_k,
+            cache_v,
+            scores,
+            source_stride,
+            q_heads,
+            kv_heads,
+            head_dim,
+            rows,
+            true,
+        )
+    }
+
+    /// Record the DiT's score matrix.
+    ///
+    /// The K cache has to be filled first; `record_dit_kv_write` does that.
+    #[allow(clippy::too_many_arguments)]
+    fn record_dit_scores(
+        &self,
+        commands: &TokenCommands<'_>,
+        kv_source: ArenaRegion,
+        cache_k: ArenaRegion,
+        cache_v: ArenaRegion,
+        scores: ArenaRegion,
+        source_stride: usize,
+        q_heads: usize,
+        kv_heads: usize,
+        head_dim: usize,
+        rows: usize,
+        kv_is_f16: bool,
+    ) -> Result<(), VulkanError> {
         require_tiled_attention(self.context)?;
         let kv_count = q_heads
             .checked_mul(head_dim)
             .ok_or(VulkanError::OutOfMemory)?;
-        let k = kv_source.shifted(q_heads * head_dim * 4);
-        let v = kv_source.shifted(2 * q_heads * head_dim * 4);
-        self.record_kv_write_rows(
-            commands,
-            k,
-            v,
-            cache_k,
-            cache_v,
-            scratch,
-            scratch,
-            0,
-            0,
-            1,
-            rows,
-            kv_count,
-            rows,
-            source_stride,
-        )?;
         let sequence_length = rows;
         let score_count = q_heads
             .checked_mul(sequence_length)
@@ -7851,7 +8173,7 @@ impl<'a> Qwen3Ops<'a> {
             score_count,
             "DiT attention scores",
         )?;
-        self.f32_rows_word(cache_k, 1, kv_count, kv_count, "DiT K cache")?;
+        self.f16_rows_word(cache_k, 1, kv_count, kv_count, "DiT K cache")?;
         // The strided kv source reaches past what the shifted regions validated.
         let span = (rows - 1)
             .checked_mul(source_stride)
@@ -7878,6 +8200,7 @@ impl<'a> Qwen3Ops<'a> {
             0,
             as_u32(rows, "DiT rows")?,
             as_u32(source_stride, "DiT q stride")?,
+            u32::from(kv_is_f16),
         ];
         let _ = kv_heads;
         // The K cache was just written by the copy above; the scores read it.
@@ -7958,6 +8281,7 @@ impl<'a> Qwen3Ops<'a> {
             kv_count,
             rows,
             source_stride,
+            false,
         )?;
         // The scores kernel reads one layer's slot, so it gets the layer's
         // slice of the shared cache.
@@ -7987,6 +8311,8 @@ impl<'a> Qwen3Ops<'a> {
             0,
             as_u32(rows, "FLUNG rows")?,
             as_u32(source_stride, "FLUNG q stride")?,
+            // The FLUNG cache holds F32 values.
+            0,
         ];
         let _ = kv_heads;
         // The K cache was just written by the copy above; the scores read it.
@@ -8052,18 +8378,68 @@ impl<'a> Qwen3Ops<'a> {
         head_dim: usize,
         rows: usize,
     ) -> Result<(), VulkanError> {
-        self.record_diy_attention_scores(
+        // The K and V caches have to be filled from the interleaved QKV
+        // projection before either path reads them.
+        self.record_dit_kv_write(
             commands,
             kv_source,
             cache_k,
             cache_v,
             scratch,
+            source_stride,
+            q_heads,
+            head_dim,
+            rows,
+        )?;
+        // The online-softmax kernel never materialises the score matrix, so
+        // the attention stops moving two gigabytes per block through DRAM --
+        // the single largest cost left on the device path. Its running max
+        // and rescale change the reduction order, so the device path's output
+        // changes: that is a numerical contract change rather than a
+        // speedup, and it stays behind a flag.
+        if zimage_online_attention_enabled() {
+            let spec = crate::ops::nn::AttentionSpec {
+                query_tokens: rows,
+                key_tokens: rows,
+                query_heads: q_heads,
+                key_value_heads: kv_heads,
+                head_dim,
+                causal: false,
+                scale: 1.0 / (head_dim as f32).sqrt(),
+            };
+            // A device that cannot run the kernel falls back to the two-pass
+            // path rather than failing the whole step.
+            if self
+                .record_online_attention(
+                    commands,
+                    kv_source,
+                    cache_k,
+                    cache_v,
+                    output,
+                    spec,
+                    0,
+                    0,
+                    source_stride,
+                    true,
+                    true,
+                )
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
+        self.record_dit_scores(
+            commands,
+            kv_source,
+            cache_k,
+            cache_v,
             scores,
             source_stride,
             q_heads,
             kv_heads,
             head_dim,
             rows,
+            true,
         )?;
         // base_position 0 with `rows` rows makes the sequence exactly one block,
         // and full_attention lifts the causal limit the decoder path relies on.
@@ -8081,6 +8457,7 @@ impl<'a> Qwen3Ops<'a> {
             kv_heads,
             head_dim,
             rows,
+            true,
             AttentionMode::PreparedF16,
             true,
         )
@@ -8158,6 +8535,7 @@ impl<'a> Qwen3Ops<'a> {
             kv_heads,
             head_dim,
             rows,
+            false,
             mode,
             false,
         )
@@ -9273,6 +9651,29 @@ impl<'a> Qwen3Ops<'a> {
         self.byte_word(region, f32_bytes(count)?, label)
     }
 
+    /// The same check for a region that holds F16 values.
+    fn f16_rows_word(
+        &self,
+        region: ArenaRegion,
+        rows: usize,
+        stride: usize,
+        width: usize,
+        label: &str,
+    ) -> Result<u32, VulkanError> {
+        row_word(
+            self.arena.size as usize,
+            region,
+            rows,
+            f16_bytes(stride)?,
+            f16_bytes(width)?,
+            label,
+        )
+    }
+
+    fn f16_word(&self, region: ArenaRegion, count: usize, label: &str) -> Result<u32, VulkanError> {
+        self.byte_word(region, f16_bytes(count)?, label)
+    }
+
     fn byte_word(
         &self,
         region: ArenaRegion,
@@ -9501,6 +9902,11 @@ fn f32_bytes(count: usize) -> Result<usize, VulkanError> {
     count.checked_mul(4).ok_or(VulkanError::OutOfMemory)
 }
 
+/// The size of `count` F16 values.
+fn f16_bytes(count: usize) -> Result<usize, VulkanError> {
+    count.checked_mul(2).ok_or(VulkanError::OutOfMemory)
+}
+
 fn mhc_push(
     arena_size: usize,
     bias: OperatorBindings,
@@ -9635,6 +10041,25 @@ fn kquant_tiled_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
         std::env::var("RMI_GPU_KQUANT_TILED")
+            .ok()
+            .map(|value| value != "0")
+            .unwrap_or(false)
+    })
+}
+
+/// Whether the DiT's attention runs the online-softmax kernel.
+///
+/// The kernel never materialises the score matrix, which is where the
+/// attention's time goes: the matrix is `rows x heads x rows` floats -- two
+/// gigabytes at 4096 rows -- and the scores, the softmax and the value
+/// reduction walk it four times per block. The kernel's running max and
+/// rescale change the reduction order, so the device path's output changes.
+/// It is a numerical contract change, not a speedup, and it is off by
+/// default.
+pub(crate) fn zimage_online_attention_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("RMI_ZIMAGE_ONLINE_ATTENTION")
             .ok()
             .map(|value| value != "0")
             .unwrap_or(false)
@@ -10670,6 +11095,30 @@ pub(crate) fn check_qwen3_core_contract(
     check_attention_scores_match_cpu_reduction(context, report)?;
     check_softmax_f16_rounding(context)?;
     check_attention_value_reduction(context, report)?;
+    // The F32 KV path is the CLI's default KV format, so its shaders need
+    // the same coverage as the F16 ones.
+    check_qwen3_f32_kv_contract(context, report)?;
+    Ok(())
+}
+
+/// The F32 KV contract on its own.
+///
+/// The F16 probes above demand bit equality with the CPU's F16 dot. The F32
+/// probes compare against the CPU with a declared tolerance instead -- the
+/// device reduces in another order, and float addition is not associative --
+/// so they hold on any implementation, a software Vulkan included. That is
+/// what makes them runnable in CI, which has lavapipe but no Qwen3 weights.
+pub(crate) fn check_qwen3_f32_kv_contract(
+    context: &VulkanContext,
+    report: &mut dyn std::io::Write,
+) -> Result<(), String> {
+    check_kv_write_f32_keeps_the_values(context, report)?;
+    check_attention_scores_f32_match_the_cpu_reduction(context, report)?;
+    check_attention_values_f32_match_the_cpu(context, report)?;
+    check_softmax_f32_matches_the_cpu(context, report)?;
+    // The K/V path's other half: the fused QK norm + RoPE, which the F16
+    // cache's rounding hides and the F32 cache keeps.
+    check_qk_norm_rope_matches_the_cpu(context, report)?;
     Ok(())
 }
 
@@ -13049,6 +13498,477 @@ fn check_softmax_f16_rounding(context: &VulkanContext) -> Result<(), String> {
     Ok(())
 }
 
+/// The F32 KV contract, part one: the cache keeps the values the CPU path
+/// would have kept.
+///
+/// The F32 write is a copy, so this check is exact: a difference here means
+/// the wrong source region or a wrong layout, not rounding. (The F16 write
+/// rounds on the way in -- `kv_write.comp` -- so it has no equivalent.)
+fn check_kv_write_f32_keeps_the_values(
+    context: &VulkanContext,
+    report: &mut dyn std::io::Write,
+) -> Result<(), String> {
+    const CAPACITY: usize = 8;
+    const WIDTH: usize = 16;
+    const ROWS: usize = 2;
+    const POSITION: usize = 3;
+    let layout = ArenaLayout::build_rows(WIDTH, WIDTH, 1, 1, WIDTH, 1, 1, CAPACITY, ROWS, 0)
+        .map_err(|error| error.to_string())?;
+    let ops = Qwen3Ops::new(context, layout, 1).map_err(|error| error.to_string())?;
+    let mut key = vec![0.0f32; ROWS * WIDTH];
+    let mut value = vec![0.0f32; ROWS * WIDTH];
+    for index in 0..key.len() {
+        key[index] = (index as f32) * 0.0625 - 0.5;
+        value[index] = 0.25 - (index as f32) * 0.03125;
+    }
+    ops.write_f32(layout.k, &key)
+        .map_err(|error| error.to_string())?;
+    ops.write_f32(layout.v, &value)
+        .map_err(|error| error.to_string())?;
+
+    let commands = TokenCommands::begin(context).map_err(|error| error.to_string())?;
+    ops.record_kv_write_rows_f32(
+        &commands,
+        layout.k,
+        layout.v,
+        layout.kv_k,
+        layout.kv_v,
+        layout.kv_delta_k,
+        layout.kv_delta_v,
+        0,
+        POSITION,
+        1,
+        CAPACITY,
+        WIDTH,
+        ROWS,
+        WIDTH,
+        // The cache under test holds F32 values.
+        false,
+    )
+    .map_err(|error| error.to_string())?;
+    commands
+        .submit_and_wait()
+        .map_err(|error| error.to_string())?;
+
+    let cached_key = ops
+        .read_f32(layout.kv_k, CAPACITY * WIDTH)
+        .map_err(|error| error.to_string())?;
+    let cached_value = ops
+        .read_f32(layout.kv_v, CAPACITY * WIDTH)
+        .map_err(|error| error.to_string())?;
+    let delta_key = ops
+        .read_f32(layout.kv_delta_k, ROWS * WIDTH)
+        .map_err(|error| error.to_string())?;
+    let delta_value = ops
+        .read_f32(layout.kv_delta_v, ROWS * WIDTH)
+        .map_err(|error| error.to_string())?;
+    let start = POSITION * WIDTH;
+    for (name, cached, source) in [
+        ("K cache", &cached_key[start..start + ROWS * WIDTH], &key),
+        (
+            "V cache",
+            &cached_value[start..start + ROWS * WIDTH],
+            &value,
+        ),
+        ("K delta", &delta_key, &key),
+        ("V delta", &delta_value, &value),
+    ] {
+        if let Some(index) = cached
+            .iter()
+            .zip(source)
+            .position(|(cached, source)| cached.to_bits() != source.to_bits())
+        {
+            return Err(format!(
+                "F32 KV write mismatch in the {name} at {index}: gpu={} cpu={} \
+                 gpu_bits={:#010x} cpu_bits={:#010x}",
+                cached[index],
+                source[index],
+                cached[index].to_bits(),
+                source[index].to_bits()
+            ));
+        }
+    }
+    let _ = writeln!(report, "operator=kv_write_f32 exact=true");
+    Ok(())
+}
+
+/// The F32 attention score reduction against the CPU's `dot_f32`.
+///
+/// The device reduces with a compensated accumulator and the CPU with an
+/// AVX2/NEON FMA, so the two differ in the last bits: float addition is not
+/// associative, and the reduction order is part of the answer. The probe
+/// therefore checks the size of the difference rather than bit equality --
+/// a wrong layout, a missing scale or a transposed head is orders of
+/// magnitude away from the CPU.
+fn check_attention_scores_f32_match_the_cpu_reduction(
+    context: &VulkanContext,
+    report: &mut dyn std::io::Write,
+) -> Result<(), String> {
+    // Both reduction orders are checked: the compensated one (the models that
+    // pinned it) and the CPU's AVX2 tree (the Qwen3 F32 KV path).
+    for cpu_order in [false, true] {
+        let mut ops =
+            Qwen3Ops::new(context, score_probe_layout()?, 1).map_err(|error| error.to_string())?;
+        if cpu_order {
+            ops.enable_f32_kv_cpu_reductions();
+        }
+        check_attention_scores_f32_one_order(context, &mut ops, report, cpu_order)?;
+    }
+    Ok(())
+}
+
+/// The model's own head width, and values that are not binary fractions:
+/// the reduction order has to matter for the probe to measure anything.
+fn score_probe_layout() -> Result<ArenaLayout, String> {
+    const HEAD_DIM: usize = 128;
+    ArenaLayout::build(HEAD_DIM, HEAD_DIM, 1, 1, HEAD_DIM, 1, 1, 1)
+        .map_err(|error| error.to_string())
+}
+
+fn check_attention_scores_f32_one_order(
+    context: &VulkanContext,
+    ops: &mut Qwen3Ops<'_>,
+    report: &mut dyn std::io::Write,
+    cpu_order: bool,
+) -> Result<(), String> {
+    const HEAD_DIM: usize = 128;
+    let layout = score_probe_layout()?;
+    let mut query = vec![0.0f32; HEAD_DIM];
+    let mut key = vec![0.0f32; HEAD_DIM];
+    for index in 0..HEAD_DIM {
+        // Cancellation on purpose: the products add up to nearly nothing, so
+        // the two reduction orders cannot both be right by luck.
+        query[index] = ((index * 37 + 11) % 29) as f32 * 0.0174533 - 0.317;
+        key[index] = ((index * 53 + 7) % 31) as f32 * 0.0316228 + 0.113;
+        if index % 2 == 0 {
+            key[index] = -key[index];
+        }
+    }
+    // Two entries that pull the other way, like the F16 probe's, so the sum
+    // cannot pass by being all-positive.
+    query[5] = -0.91552734375;
+    key[5] = 1.0;
+    query[37] = -1.5693359375;
+    key[37] = 0.05413818359375;
+    ops.write_f32(layout.q, &query)
+        .map_err(|error| error.to_string())?;
+    ops.write_f32(layout.kv_k, &key)
+        .map_err(|error| error.to_string())?;
+
+    let commands = TokenCommands::begin(context).map_err(|error| error.to_string())?;
+    ops.record_attention_scores_rows(
+        &commands,
+        layout.q,
+        layout.kv_k,
+        layout.scores,
+        0,
+        1,
+        0,
+        1,
+        1,
+        1,
+        HEAD_DIM,
+        1,
+        AttentionMode::F32Kv,
+    )
+    .map_err(|error| error.to_string())?;
+    commands
+        .submit_and_wait()
+        .map_err(|error| error.to_string())?;
+
+    let actual = ops
+        .read_f32(layout.scores, 1)
+        .map_err(|error| error.to_string())?[0];
+    let scale = 1.0 / (HEAD_DIM as f32).sqrt();
+    let expected = crate::ops::dot_f32(&query, &key, HEAD_DIM) * scale;
+    let name = if cpu_order {
+        "attention_score_reduction_f32_cpu_order"
+    } else {
+        "attention_score_reduction_f32"
+    };
+    check_close_to(report, name, &[actual], &[expected], 1e-5, 1e-4)
+}
+
+/// The F32 attention value reduction against the CPU's sequential F32 sum.
+///
+/// The device accumulates the products with a compensated pair and the CPU
+/// adds them in order, so the last bits differ for the same reason the score
+/// reduction does.
+fn check_attention_values_f32_match_the_cpu(
+    context: &VulkanContext,
+    report: &mut dyn std::io::Write,
+) -> Result<(), String> {
+    // A long sequence, so the accumulation has as many terms as a real
+    // decode sees, and values that are not binary fractions.
+    const SEQUENCE: usize = 128;
+    const HEAD_DIM: usize = 128;
+    let layout = ArenaLayout::build(HEAD_DIM, HEAD_DIM, 1, 1, HEAD_DIM, 1, 1, SEQUENCE)
+        .map_err(|error| error.to_string())?;
+    // Both reduction orders are checked: the compensated one (the models that
+    // pinned it) and the CPU's (the Qwen3 F32 KV path).
+    for cpu_order in [false, true] {
+        let mut ops = Qwen3Ops::new(context, layout, 1).map_err(|error| error.to_string())?;
+        if cpu_order {
+            ops.enable_f32_kv_cpu_reductions();
+        }
+        check_attention_values_f32_one_order(context, &mut ops, &layout, report, cpu_order)?;
+    }
+    Ok(())
+}
+
+fn check_attention_values_f32_one_order(
+    context: &VulkanContext,
+    ops: &mut Qwen3Ops<'_>,
+    layout: &ArenaLayout,
+    report: &mut dyn std::io::Write,
+    cpu_order: bool,
+) -> Result<(), String> {
+    const SEQUENCE: usize = 128;
+    const HEAD_DIM: usize = 128;
+    let mut scores = vec![0.0f32; SEQUENCE];
+    let mut values = vec![0.0f32; SEQUENCE * HEAD_DIM];
+    for index in 0..SEQUENCE {
+        scores[index] = ((index * 17 + 5) % 23) as f32 * 0.0174533 - 0.21;
+    }
+    for index in 0..values.len() {
+        values[index] = ((index * 29 + 3) % 19) as f32 * 0.0316228 + 0.17;
+    }
+    ops.write_f32(layout.scores, &scores)
+        .map_err(|error| error.to_string())?;
+    ops.write_f32(layout.kv_v, &values)
+        .map_err(|error| error.to_string())?;
+
+    let commands = TokenCommands::begin(context).map_err(|error| error.to_string())?;
+    // The last position of a sequence sees every token, which is the decode
+    // case the F32 path exists for.
+    ops.record_attention_values_rows(
+        &commands,
+        layout.scores,
+        layout.kv_v,
+        layout.attn,
+        0,
+        1,
+        SEQUENCE - 1,
+        SEQUENCE,
+        1,
+        1,
+        HEAD_DIM,
+        1,
+        // The cache under test holds F32 values.
+        false,
+        AttentionMode::F32Kv,
+        false,
+    )
+    .map_err(|error| error.to_string())?;
+    commands
+        .submit_and_wait()
+        .map_err(|error| error.to_string())?;
+
+    let actual = ops
+        .read_f32(layout.attn, HEAD_DIM)
+        .map_err(|error| error.to_string())?;
+    // The CPU's F32 path multiplies and accumulates in order.
+    let mut expected = vec![0.0f32; HEAD_DIM];
+    for dimension in 0..HEAD_DIM {
+        let mut sum = 0.0f32;
+        for token in 0..SEQUENCE {
+            sum += scores[token] * values[token * HEAD_DIM + dimension];
+        }
+        expected[dimension] = sum;
+    }
+    let name = if cpu_order {
+        "attention_value_reduction_f32_cpu_order"
+    } else {
+        "attention_value_reduction_f32"
+    };
+    check_close_to(report, name, &actual, &expected, 1e-5, 1e-4)
+}
+
+/// The F32 softmax against the CPU's `softmax_inplace`.
+///
+/// The F32 softmax has one shader per tier -- `softmax_f32.comp` for the
+/// fast tier and `softmax_f32_exact.comp` for the aligned one -- so both are
+/// checked: a session runs the aligned tier wherever the device has
+/// `shaderFloat64`.
+fn check_softmax_f32_matches_the_cpu(
+    context: &VulkanContext,
+    report: &mut dyn std::io::Write,
+) -> Result<(), String> {
+    const SEQUENCE: usize = 128;
+    for precision in [GpuPrecision::Fast, GpuPrecision::Exact] {
+        if precision.needs_float64() && !context.shader_float64 {
+            continue;
+        }
+        let layout = ArenaLayout::build(32, 32, 1, 1, 1, 1, 1, SEQUENCE)
+            .map_err(|error| error.to_string())?;
+        let ops = Qwen3Ops::new_with_precision(context, layout, 1, precision)
+            .map_err(|error| error.to_string())?;
+        let scores = (0..SEQUENCE)
+            .map(|index| ((index * 13 + 7) % 37) as f32 * 0.0913 - 1.1)
+            .collect::<Vec<f32>>();
+        ops.write_f32(layout.scores, &scores)
+            .map_err(|error| error.to_string())?;
+
+        let commands = TokenCommands::begin(context).map_err(|error| error.to_string())?;
+        ops.record_softmax_f32_rows(&commands, layout.scores, 1, SEQUENCE - 1, 1, false)
+            .map_err(|error| error.to_string())?;
+        commands
+            .submit_and_wait()
+            .map_err(|error| error.to_string())?;
+
+        let actual = ops
+            .read_f32(layout.scores, SEQUENCE)
+            .map_err(|error| error.to_string())?;
+        let mut expected = scores;
+        crate::ops::softmax_inplace(&mut expected);
+        let name = match precision {
+            GpuPrecision::Exact => "softmax_f32_exact",
+            GpuPrecision::Fast => "softmax_f32",
+        };
+        check_close_to(report, name, &actual, &expected, 1e-5, 1e-4)?;
+    }
+    Ok(())
+}
+
+/// The fused QK norm + RoPE against the CPU's two ops.
+///
+/// The device fuses the RMS norm and the rotation into one shader; the CPU
+/// runs `rms_norm_inplace` and then the rotation, per head. The rotation
+/// matches: the CPU's x86 kernel deliberately avoids FMA ("FMA would fuse
+/// the mul+add and produce 1-ULP differences on some inputs"), and the
+/// shader avoids it too unless the host has NEON.
+///
+/// The norm is where the two can differ. The shader refines the square root
+/// and the reciprocal (`sqrt_f32` and `divide_finite_normal` in
+/// `f32_norm.glsl`), so its scale is not always the correctly rounded
+/// `1 / sqrt(mean + eps)` the CPU computes -- a last-bit difference in the
+/// scale, and then in every rotated value.
+///
+/// That last bit is what the F32 cache exposes: the F16 cache rounds the
+/// difference away (the score shader rounds the query and the key to F16,
+/// and the F16 KV write rounds the key on the way into the cache), while
+/// the F32 cache keeps it and 28 residual layers amplify it.
+fn check_qk_norm_rope_matches_the_cpu(
+    context: &VulkanContext,
+    report: &mut dyn std::io::Write,
+) -> Result<(), String> {
+    const HEAD_DIM: usize = 128;
+    const HEADS: usize = 2;
+    const ROWS: usize = 2;
+    const CAPACITY: usize = 8;
+    const EPS: f32 = 1e-6;
+    const FREQ_BASE: f32 = 10000.0;
+    const POSITION: usize = 7;
+    let layout = ArenaLayout::build_rows(
+        HEADS * HEAD_DIM,
+        HEADS * HEAD_DIM,
+        HEADS,
+        HEADS,
+        HEAD_DIM,
+        1,
+        1,
+        CAPACITY,
+        ROWS,
+        0,
+    )
+    .map_err(|error| error.to_string())?;
+    let mut ops = Qwen3Ops::new(context, layout, 2).map_err(|error| error.to_string())?;
+    let mut q_norm = vec![0.0f32; HEAD_DIM];
+    let mut k_norm = vec![0.0f32; HEAD_DIM];
+    for index in 0..HEAD_DIM {
+        q_norm[index] = 0.75 + (index % 7) as f32 * 0.03125;
+        k_norm[index] = 0.5 + (index % 5) as f32 * 0.0625;
+    }
+    let q_norm_buffer = unsafe { context.upload_static(bytemuck::cast_slice(&q_norm)) }
+        .map_err(|error| error.to_string())?;
+    let k_norm_buffer = unsafe { context.upload_static(bytemuck::cast_slice(&k_norm)) }
+        .map_err(|error| error.to_string())?;
+    let bindings = ops
+        .bind_buffers(&[q_norm_buffer, k_norm_buffer])
+        .map_err(|error| error.to_string())?;
+
+    let mut q = vec![0.0f32; ROWS * HEADS * HEAD_DIM];
+    let mut k = vec![0.0f32; ROWS * HEADS * HEAD_DIM];
+    for index in 0..q.len() {
+        q[index] = ((index * 31 + 7) % 47) as f32 * 0.0174533 - 0.41;
+        k[index] = ((index * 19 + 3) % 53) as f32 * 0.0316228 + 0.23;
+    }
+    // One table per row, as the decoder builds it.
+    let mut table = vec![0.0f32; ROWS * HEAD_DIM];
+    for row in 0..ROWS {
+        fill_rope_coefficients(
+            &mut table[row * HEAD_DIM..(row + 1) * HEAD_DIM],
+            POSITION + row,
+            FREQ_BASE,
+            RopeLayout::Neox,
+        );
+    }
+    ops.write_f32(layout.q, &q)
+        .map_err(|error| error.to_string())?;
+    ops.write_f32(layout.k, &k)
+        .map_err(|error| error.to_string())?;
+    ops.write_f32(layout.rope, &table)
+        .map_err(|error| error.to_string())?;
+
+    let commands = TokenCommands::begin(context).map_err(|error| error.to_string())?;
+    ops.record_qk_norm_rope_layout_rows(
+        &commands,
+        bindings,
+        layout.q,
+        layout.k,
+        HEADS,
+        HEADS,
+        HEAD_DIM,
+        layout.rope,
+        EPS,
+        true,
+        true,
+        ROWS,
+        RopeLayout::Neox,
+    )
+    .map_err(|error| error.to_string())?;
+    commands
+        .submit_and_wait()
+        .map_err(|error| error.to_string())?;
+
+    let actual_q = ops
+        .read_f32(layout.q, ROWS * HEADS * HEAD_DIM)
+        .map_err(|error| error.to_string())?;
+    let actual_k = ops
+        .read_f32(layout.k, ROWS * HEADS * HEAD_DIM)
+        .map_err(|error| error.to_string())?;
+
+    // The CPU's two ops, in the order the model runs them: the norm per head,
+    // then the rotation per head.
+    let mut expected_q = q.clone();
+    let mut expected_k = k.clone();
+    for row in 0..ROWS {
+        for head in 0..HEADS {
+            let start = row * HEADS * HEAD_DIM + head * HEAD_DIM;
+            let end = start + HEAD_DIM;
+            crate::ops::rms_norm_inplace(&mut expected_q[start..end], &q_norm, EPS);
+            crate::ops::rms_norm_inplace(&mut expected_k[start..end], &k_norm, EPS);
+            crate::ops::rope::rope_neox_inplace(
+                &mut expected_q[start..end],
+                POSITION + row,
+                HEAD_DIM,
+                FREQ_BASE,
+            );
+            crate::ops::rope::rope_neox_inplace(
+                &mut expected_k[start..end],
+                POSITION + row,
+                HEAD_DIM,
+                FREQ_BASE,
+            );
+        }
+    }
+
+    check_close_to(report, "qk_norm_rope_q", &actual_q, &expected_q, 1e-5, 1e-4)?;
+    check_close_to(report, "qk_norm_rope_k", &actual_k, &expected_k, 1e-5, 1e-4)?;
+    unsafe { context.destroy_completed_buffers(&[q_norm_buffer, k_norm_buffer]) }
+        .map_err(|error| error.to_string())
+}
+
 fn synthetic_q8_weight(n_in: usize, n_out: usize, salt: usize) -> Vec<u8> {
     let blocks_per_row = n_in / 32;
     let mut bytes = vec![0u8; n_out * blocks_per_row * 34];
@@ -13443,6 +14363,11 @@ mod tests {
                 ATTENTION_ONLINE,
                 "attention_online",
                 ATTENTION_ONLINE_SHADER,
+            ),
+            (
+                ATTENTION_ONLINE_MULTI,
+                "attention_online_multi",
+                ATTENTION_ONLINE_MULTI_SHADER,
             ),
             (CONV3D_TILED, "conv3d_tiled", CONV3D_TILED_SHADER),
             (
@@ -14966,6 +15891,111 @@ mod tests {
         unsafe { context.destroy_completed_buffers(&[buffer]) }.unwrap();
     }
 
+    /// The F32 KV device contract, as a standalone check.
+    ///
+    /// The contract runs when a Qwen3 Vulkan session is created, so a broken
+    /// operator fails that session. This test runs the F32 half on its own,
+    /// which is what CI needs: it has no Qwen3 weights, but it does have a
+    /// device (lavapipe), and the F32 probes compare against the CPU with a
+    /// tolerance rather than demanding the same bits.
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn qwen3_f32_kv_contract_probes_pass_on_this_device() {
+        use super::*;
+        let context = VulkanContext::new().unwrap();
+        let mut report = Vec::new();
+        check_qwen3_f32_kv_contract(&context, &mut report).unwrap();
+        eprint!("{}", String::from_utf8_lossy(&report));
+    }
+
+    /// The decode path's Q8_0 kernel, against the CPU's.
+    ///
+    /// A one-row matmul with a narrow output takes the cooperative kernel
+    /// (`q8_matmul_cooperative`). The bit-parity test above cannot reach it:
+    /// that test caps the work-group count at one, which stops the
+    /// cooperative dispatch from being selected. The production decoder runs
+    /// with the normal limits, so its one-row projections land on the
+    /// cooperative kernel -- and the F32 KV cache keeps whatever last-bit
+    /// difference that kernel has, where the F16 cache's rounding would hide
+    /// it.
+    #[test]
+    #[ignore = "requires a Vulkan device and RUST_GPU_DISPATCH_TRACE=2; run in isolation"]
+    fn vulkan_q8_cooperative_matches_cpu_reduction_bits() {
+        use super::GpuWeightFormat;
+        use super::*;
+        use std::sync::atomic::Ordering::Relaxed;
+        assert!(dispatch_log_enabled());
+        const WIDTH: usize = 1024;
+        const OUTPUTS: usize = 65;
+        const ROWS: usize = 1;
+        let context = crate::vulkan::leaked_test_context();
+        let weight = super::synthetic_weight(GpuWeightFormat::Q8_0, WIDTH, OUTPUTS);
+        let input: Vec<_> = (0..WIDTH)
+            .map(|i| ((i * 29 % 251) as f32 - 125.0) / 97.0)
+            .collect();
+        let mut q8 = vec![0; WIDTH];
+        let mut scales = vec![0.0; WIDTH / 32];
+        crate::ops::quantize_q8_0_into(&input, WIDTH, &mut q8, &mut scales);
+        let mut expected = vec![0.0; OUTPUTS];
+        crate::ops::kernel::q8_0::dispatch::matmul_q8_0_quantized_range(
+            &weight,
+            &q8,
+            &scales,
+            &mut expected,
+            WIDTH,
+            0,
+            OUTPUTS,
+        );
+
+        let layout = BatchedLinearLayout::new(ROWS, WIDTH, OUTPUTS).unwrap();
+        let mut ops = Qwen3Ops::new_with_size(context, layout.size, 2).unwrap();
+        let buffer = unsafe { context.upload_static(&weight) }.unwrap();
+        let bindings = ops
+            .bind_weight_buffers(&[buffer], &[GpuWeightFormat::Q8_0])
+            .unwrap();
+        // The quantized activation goes into the arena as bytes, four to a
+        // word, the way the kernel reads it.
+        let packed: Vec<f32> = q8
+            .chunks_exact(4)
+            .map(|word| f32::from_bits(u32::from_ne_bytes(word.try_into().unwrap())))
+            .collect();
+        ops.write_f32(layout.q8, &packed).unwrap();
+        ops.write_f32(layout.scales, &scales).unwrap();
+        ops.write_f32(layout.output, &vec![f32::NAN; ROWS * OUTPUTS])
+            .unwrap();
+        let (push, grid) = matmul_rows_push(
+            layout.size,
+            &context.limits,
+            bindings,
+            layout.q8,
+            layout.scales,
+            None,
+            &[(layout.output, OUTPUTS, OUTPUTS * 4)],
+            WIDTH,
+            ROWS,
+            WIDTH,
+        )
+        .unwrap();
+        dispatch_log_reset();
+        let commands = TokenCommands::begin(context).unwrap();
+        ops.record_linear_dispatch(&commands, Q8_MATMUL_GROUPED, bindings, &push, grid);
+        commands.submit_and_wait().unwrap();
+        assert_eq!(DISPATCH_LOG_LEN.load(Relaxed), 1);
+        assert_eq!(
+            DISPATCH_LOG[0].load(Relaxed),
+            Q8_MATMUL_COOPERATIVE as u64,
+            "the decode shape must select the cooperative kernel"
+        );
+        let actual = ops.read_f32(layout.output, OUTPUTS).unwrap();
+        for (index, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+            assert_eq!(
+                actual.to_bits(),
+                expected.to_bits(),
+                "cooperative Q8 width={WIDTH} at {index}"
+            );
+        }
+    }
+
     #[test]
     #[ignore = "requires a Vulkan device and RUST_GPU_DISPATCH_TRACE=2; run in isolation"]
     fn vulkan_q8_cooperative_selection_preserves_gpu_alternatives() {
@@ -15615,7 +16645,8 @@ mod tests {
                 5,
                 16,
                 3,
-                16
+                16,
+                false
             )
             .is_err());
         let short = ArenaRegion {

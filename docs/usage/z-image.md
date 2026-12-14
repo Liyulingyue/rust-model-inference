@@ -102,6 +102,170 @@ command buffer 的尝试**仍未完成**；注意那次失败与本文档另一�
 > `RUST_GPU_ATTENTION=0` 后 slot 3 从 10.8 s 涨到 **27.0 s**（单步 3.4 s），确认
 > 默认走的是 GPU。标签已改为按 `gpu_attention_enabled()` 动态取值。
 
+### 每 block 一次的 AdaLN gate（2026-12-12）
+
+上面那张分段表里的「host silu」和「w1 readback」在今天的代码里已经不是同一笔账：
+FFN 早已合批成单个 command buffer，`host silu` 这一项归零，而 slot 7 实际统计的
+是 **FFN 之后那段 host 尾段**（`readback_norm_and_residual_rows`：回读 W2 的输出，
+再逐行做 `rms_norm_inplace` 加一次门控残差加）。所以本节把 slot 7 的标签改成了
+`host norm+residual (of ffn)`。
+
+这条尾段真正的开销不在残差加本身，而在它里面的 `tanh`：
+
+```rust
+for ((token, residual), gate) in tokens.iter_mut().zip(residual).zip(gates) {
+    *token += *residual * gate.tanh();
+}
+```
+
+AdaLN 的 gate 是 **per-channel** 的——一个 block 里所有 token 看到的是同一组
+`HIDDEN = 3840` 个 gate 值。但上面这行是**逐行**调的，于是每个 block 要算
+`rows * HIDDEN = 3840 * 3840 ≈ 1470 万` 次 `tanh`，而其中只有 3840 个不同的值；
+`tanh` 在 aarch64 上是标量 libm 调用（`tanh_inplace_avx2` / `tanh_approx_avx2`
+都是 x86 only），单次约 20 ns。
+
+改法是把 `tanh` 提到 block 级：每个 block 算一次 `tanh(gate)`（3840 个），行循环
+直接用结果。**`tanh` 是纯函数，所以这只改变调用次数、不改变结果**——算术逐位不变，
+单元测试 `the_hoisted_gate_matches_the_per_row_form_for_every_row` 断言了这一点。
+
+同会话交替 A/B（同一台 aarch64 主机，NVIDIA 驱动 580.173.02，Vulkan 1.4.312，
+`release-fast`，512×512 / 8 步 / seed 42 / `--threads 8` / `--gpu`；base 与优化版
+两个二进制逐轮交替，四轮）：
+
+| 指标 | base（中位） | 每 block 一次（中位） | 变化 |
+|---|---:|---:|---:|
+| denoise | 44.35 s | **39.95 s** | **−9.9%** |
+| `[gpu-block-profile]` 合计 | 42.24 s | **37.92 s** | **−10.2%** |
+| out proj（含尾段） | 4.68 s | **2.64 s** | −43.6% |
+| host norm+residual 尾段（FFN 后） | 2.36 s | **0.28 s** | **−88.0%** |
+
+**输出逐字节一致**：八次运行（base 四次、优化版四次）的 PNG md5 全部相同
+（`e00a8c9c644fd0b8d5ef3bf920a72291`）。
+
+CPU 路径走的是同一个残差加、同样逐行调用，但那里的 denoise 以矩阵乘为主，尾段
+占比小得多，所以收益也小：同会话对照（2 步 / 512×512 / seed 42 / `--threads 20`）
+denoise 105.0 s → 102.3 s（**−2.6%**），PNG md5 同样逐字节一致。
+
+> 这条改动只动 host 尾段。GPU 执行时间没有变化：`[GPU-TRACE]` 显示 273 次提交里
+> 每次 `wait_for_fences` 占 32.3 ms（`queue_submit` 只有 0.022 ms），设备是满负荷的，
+> 所以剩余的瓶颈在 FFN 主栈与 attention 的设备算力上，不在同步开销。
+
+### VAE decode 的 CPU 段（2026-12-13）
+
+VAE decode 在端到端里占 12%（512×512 / 8 步：denoise 39.2 s、vae_decode 5.4 s、
+text_encode 0.7 s）。它内部的构成，和 DiT 那边是两回事：
+
+| 段 | 耗时 | 占比 | 在哪跑 |
+|---|---:|---:|---|
+| mid 空间注意力 | 1543.8 ms | 28.6% | CPU（已按 query 行并行） |
+| conv | 1179.7 ms | 21.9% | GPU |
+| silu | 854.8 ms | 15.9% | CPU（**单线程**） |
+| group_norm | 732.4 ms | 13.6% | CPU（**单线程**） |
+| residual add | 214.6 ms | 4.0% | CPU（**单线程**） |
+| resize | 190.0 ms | 3.5% | CPU（**单线程**） |
+| 其它（host↔device 往返等） | ~676 ms | 12.5% | — |
+
+两处改动，都保持算术逐位不变：
+
+**一、CPU 段的 elementwise 上 pool。** `group_norm`、`silu`、残差加、nearest
+upsample 原本在调用线程上串行跑，而设备在两次卷积之间是闲的。GroupNorm 的 32 个
+group 互不相干（各自归约自己的通道、写自己的输出片），upsample 的每个通道占一块
+输出平面，silu 与残差加是逐元素的——四者都能按索引区间切开，交给 `ComputePool`。
+**group 内部的算术一个字没动**（同样的 f64 归约、同样的顺序、同样的值）。
+
+**二、注意力的 key 行改成连续读。** mid 空间注意力是 4096 个位置 × 512 通道的
+单头注意力，score 要对每个 (query, key) 对取一次 key 行：
+`k[channel * spatial + key_position]`。这个步长是 16 KiB，于是 gather 里的每个
+元素都是独立的 TLB entry，而 8 MiB 的 key 工作集装不进页表。现在 Q 和 K 先转置成
+`[position][channel]` 的连续行再算。`dot_f32` 看到的仍然是同样的值、同样的顺序
+（转置只改变值住在哪里，不改变它是什么、它在归约里的位置）。
+
+同会话交替 A/B（同一台 aarch64 主机，NVIDIA 驱动 580.173.02，Vulkan 1.4.312，
+`release-fast`，512×512 / 8 步 / seed 42 / `--threads 8` / `--gpu`；base 与优化版
+两个二进制逐轮交替，五轮）：
+
+| 指标 | base（中位） | 优化后（中位） | 变化 |
+|---|---:|---:|---:|
+| **vae_decode** | 6.35 s | **2.75 s** | **−56.6%** |
+| vae mid（注意力） | 2.56 s | **0.46 s** | **−82%** |
+| vae up | 3.58 s | **2.24 s** | −37% |
+| denoise | 39.70 s | 39.75 s | 不变（改动只碰 VAE） |
+| **端到端** | **46.58 s** | **43.33 s** | **−7.0%** |
+
+**输出逐字节一致**：十次运行（base 五次、优化版五次）的 PNG md5 全部相同
+（`e00a8c9c644fd0b8d5ef3bf920a72291`）。
+
+### Q8_0 权重的 transposed 布局（2026-12-13）
+
+DiT 主干的权重是 Q8_0。仓库里早就有一种 **transposed Q8_0 设备布局**：把
+「64 个输出行」的块分组，于是 warp 读的是**一段连续 1 KB**，而不是 32 个相隔
+一整行的扇区。该文件自己的实测（同一台 aarch64）：
+
+| 布局 | 带宽 |
+|---|---:|
+| native（ggml 原生） | 55–59 GB/s |
+| **transposed** | **138–162 GB/s** |
+| 设备裸读带宽 | 171 GB/s |
+
+**它只搬字节、不做计算**：每块还是自己的 scale 和 32 个 payload 字节，kernel
+的归约顺序不变，所以设备结果与 native **逐位相同**。
+
+以前这个布局对 Z-Image 是**无效的**——权重上传走的是写死 native 的路径，共享
+开关 `RMI_GPU_Q8_TRANSPOSED=1` 只对 LLM 主干有效果。现在上传改成问共享的
+`device_layout` 要布局，是 transposed 就把字节转置进设备缓冲并按该布局绑定，
+分发侧自动选 transposed 孪生 kernel。
+
+开关**默认关闭**（`RMI_GPU_Q8_TRANSPOSED=1` 打开）——仓库的规矩是「transposed
+的寻址一旦写错会读过权重的末尾、把设备搞挂」，所以在这个架构上跑通之前不许
+默认开。
+
+同会话交替 A/B（**同一个二进制**，只切开关；aarch64，NVIDIA 驱动
+580.173.02，Vulkan 1.4.312，`release-fast`，512×512 / 8 步 / seed 42 /
+`--threads 8` / `--gpu`，逐轮交替，各五轮）：
+
+| 指标 | 关（中位） | 开（中位） | 变化 |
+|---|---:|---:|---:|
+| ffn: main stack | 15 597 ms | **11 797 ms** | **−24.4%** |
+| norm+adaln+qkv | 6 912 ms | **5 234 ms** | **−24.3%** |
+| out proj | 2 618 ms | 2 363 ms | −9.7% |
+| attention (gpu) | 10 599 ms | 10 645 ms | 不变（不用 Q8_0 权重） |
+| **denoise** | **39 640 ms** | **34 001 ms** | **−14.2%** |
+| **端到端** | **43 043 ms** | **37 452 ms** | **−13.0%** |
+
+**输出逐字节一致**：十次运行的 PNG md5 全部相同
+（`e00a8c9c644fd0b8d5ef3bf920a72291`）。
+
+开关开与关，全量单测的结果也完全相同（2390 passed / 9 failed / 375 ignored，
+9 个失败是既有的 aarch64 逐位失败），即 transposed 的 kernel 在这个架构上跑得
+干净。
+
+### VAE 卷积与 attention 的剩余空间（2026-12-13，否证记录）
+
+这一轮试的是「给 VAE 的 GPU 卷积补一套 transposed F16 权重布局」。结论是
+**这条路不存在**，而真正的大鱼在别处。详细的推导与数据见
+[状态与性能](../develop/ZIMAGE_STATUS.md) 第 10 节，这里只列结论：
+
+- **VAE 的 GPU 卷积（~1.1 s）是 FMA 受限的，不是权重读取受限的。** 同一 FMA
+  数、不同 gather 数的两个卷积耗时相同 ⇒ im2col 的散射取数被掩盖在计算后面。
+- **F16 的权重行本来就是连续的**，没有 Q8_0 那种「34 字节块不对齐、每个扇区
+  只用到 4 字节」的问题，所以没有可转置的收益。
+- **token tile 32 已经是最优点**（8 → 2757 ms、16 → 1658 ms、**32 → 1103 ms**、
+  64 → 10334 ms，64 因为共享内存涨到 32 KiB 而占用率塌掉）。Q8_0 那边的同样
+  扫描仓库里早就记着。
+- **这台机器的内存基线**：DRAM 约 **230 GB/s**，有效缓存约 **24 MiB**（16 MiB
+  的缓冲能跑 612 GB/s）。
+- **真正的大鱼是 attention 的 score 矩阵**：4096 × 30 × 4096 的 f32 = 2.01 GiB，
+  每个 block 走四趟、240 个 block 合计 1.92 TiB，跑在 183 GB/s = DRAM 上限的
+  80%。**把它分块让它留在缓存里，实现并实测了，更慢**（16 MiB 的 chunk 让
+  attention 从 10.8 s 涨到 12.6 s：每次 dispatch 只剩 120 个 workgroup，而且
+  K/V cache 的 63 MiB 流式读会把 score 块冲掉）。
+- **剩下唯一的大赢法要改数值契约**：仓库里的在线 softmax 融合 kernel
+  （`attention_online.comp`）不物化 score 矩阵，能省掉那 1.92 TiB（attention
+  大概 10.6 s → 2–3 s，端到端 −19%），但它用 running max + rescale，
+  **设备路径的输出会变**。这不是性能优化而是数值契约变更，要单独评估。
+
+**结论：在保持设备路径逐位一致的前提下，剩余空间已经基本榨干。**
+
 ### ⚠️ 绝对值不可信，只有 A/B 差值可信
 
 历史表格（GPU 150 s / 单步 16.8 s、CPU 466 s、PyTorch 1.89 s/forward）已全部作废，
@@ -282,10 +446,85 @@ Q8 主栈、F16 refiner 与 QKV），**GPU 路径从来就不是逐位精确的*
 | `RUST_GPU_ATTENTION` | `1` | `0` 把 DiT attention 放回 CPU 逐行路径 |
 | `RUST_GPU_F16_REF` | `1` | `0` 把 refiner 栈放回 CPU |
 | `RUST_GPU_TILED` | `1` | `0` 关掉 Q8_0 tiled matmul |
+| `RMI_GPU_Q8_TRANSPOSED` | `0` | `1` 把 DiT 主干的 Q8_0 权重换成 transposed 设备布局（**默认关，见下**）|
+| `RMI_ZIMAGE_ONLINE_ATTENTION` | `0` | `1` 让 DiT attention 走在线 softmax 的融合 kernel（**默认关，见下**）|
 | `RUST_GPU_DIAG` | 关 | 打印每步 GPU 上的 block / dispatch 数 |
 | `RUST_GPU_TEXT` | `0` | `1` 把 Qwen3 文本编码器的投影放回 GPU（**默认关，见下**）|
 
 在重建绝对基线之前，不要用这些数字与 PyTorch 的 1.89 s/forward 算比值。
+
+#### ⚠️ Q8_0 权重的 transposed 布局默认关
+
+`RMI_GPU_Q8_TRANSPOSED=1` 让 DiT 主干的 Q8_0 权重用 **transposed 设备布局**
+（把 64 个输出行的块分组，warp 读一段连续 1 KB 而不是 32 个相隔一整行的扇区）。
+它是**共享开关**，对走通用权重上传的模型同样生效。
+
+- **默认关**。仓库的规矩是「transposed 的寻址一旦写错会读过权重的末尾、把设备
+  搞挂，所以在这个架构上跑通之前不许默认开」。目前**只在 aarch64 上验过**
+  （512×512 / 8 步 / seed 42，开关开与关各五轮：denoise 39.64 s → 34.00 s，
+  端到端 43.04 s → 37.45 s；十次 PNG 的 md5 全同）。
+- **它不改算术**：布局只搬字节，kernel 的归约顺序不变，设备结果与 native
+  逐位相同。证据与推导见本文件的「Q8_0 权重的 transposed 布局（2026-12-13）」。
+- 换布局要多花一次上传时间（约 9 GB/s 的 gather+scatter），对 8 步的短跑是
+  划算的，对长跑更划算。
+
+#### ⚠️ 在线 softmax 的 attention 默认关（这是数值契约变更，不是性能开关）
+
+`RMI_ZIMAGE_ONLINE_ATTENTION=1` 让 DiT 的 attention 走**在线 softmax** 的融合
+kernel（`shaders/glsl/attention_online.comp` 及其多 warp 变体
+`attention_online_multi.comp`）：它**不物化 score 矩阵**，一次 dispatch 里把
+「算分数 → softmax → 取 value」做完。
+
+为什么值得做：score 矩阵是 `rows × heads × rows` 的 f32 —— 4096 token 时
+**2.01 GiB**，每个 block 要走四趟（写分数、softmax 读+写、values 再读），
+240 个 block 合计 **1.92 TiB**，跑在 183 GB/s = 这台机器 DRAM 上限的 80%。
+attention 的算术只占其中约 1 s，剩下全是搬矩阵。
+
+**它会改变设备路径的输出**，所以默认关：
+
+| 对比（同 seed，512×512，8 步） | mean\|Δ\| | PSNR |
+|---|---|---|
+| A↔B（CPU vs GPU+CPU attention） | 2.55 | 33.89 dB |
+| A↔C（CPU vs GPU+两趟 attention，即现状） | 2.47 | **34.47 dB** |
+| **A↔D（CPU vs GPU+在线 attention）** | **2.51** | **34.67 dB** |
+| C↔D（两趟 vs 在线） | 2.81 | 33.16 dB |
+
+（A = 纯 CPU 渲染，B = GPU 路径 + CPU attention，C = GPU 路径 + 两趟 attention，
+D = GPU 路径 + 在线 attention。）
+
+**门限用的是「A↔D 没有比 A↔B 更差」** —— 也就是设备 attention 的偏差仍然落在
+GPU 路径本来就有偏差之内，没有新增代价。实测 **34.67 dB > 33.89 dB** ✓ 通过；
+而且**比现状的两趟路径（34.47 dB）还准一点** —— 在线路径的分母用补偿求和、
+归一化用倒数相乘，与 CPU 路径的写法对齐了（CPU 的分母是 F64）。
+
+速度（同一个二进制切开关、交替 A/B 各三轮，aarch64）：
+
+| | attention | denoise | 端到端 |
+|---|---:|---:|---:|
+| 两趟（`=0`） | 8 637 ms | 37 863 ms | 41 497 ms |
+| **在线（`=1`）** | **1 650 ms** | **30 699 ms** | **34 216 ms** |
+| | **−80.9%** | **−18.9%** | **−17.6%** |
+
+开关未设时 PNG 的 md5 与历史一致（`e00a8c9c644f`），**默认路径逐位不变**。
+
+K/V 缓存按 **F16** 存（每个 word 两个值）：这个模型本来就是 F16 的——投影输出
+就是 F16 值——所以缓存里存的本来就是 F16 值，只是用 F32 的容器装着；换成 F16
+容器**不改任何数字**（两条路径的 PNG md5 都与改动前逐位相同），只是搬的字节少
+了一半 ⇒ 两趟路径的 attention 也快了 18%。
+
+在线 kernel 的快慢取决于设备给多少**共享内存**：它把 K/V 缓存搬进共享内存给
+整个 workgroup 的 warp 共用，共享得越多，K/V 的流量摊得越薄。设备至少给
+47 KiB 时用多 warp 的变体（attention 再快 3.6 倍），给得更少时用单 warp 的变体
+（与上一版一样快），再少就自动回退到两趟路径。**两个变体的输出逐位相同。**
+
+差异的来源：在线 kernel 用 running max + rescale 的归约顺序，用 GLSL 的 `exp`
+而不是两趟路径的 `exp_accurate`，概率与 V 不再舍入到 F16。数值上都不大，
+但它们是**数值契约变更**，所以这一项按画质门限验收而不是按 md5 门限。
+
+设备给不出足够的共享内存（单 warp 变体要 27 KiB，多 warp 变体要 47 KiB）时，
+DiT 会**自动回退到两趟路径**，不会让整步失败；其它默认使用这个 kernel 的模型
+（tessera、unlimited_svg）会拿到单 warp 变体，输出与从前逐位相同。证据与推导见
+[状态与性能](../develop/ZIMAGE_STATUS.md) 第 11、12 节。
 
 #### ⚠️ Qwen3 文本编码器默认在 CPU 上跑
 

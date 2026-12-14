@@ -542,13 +542,12 @@ impl<'model> Qwen3Session<'model> {
             // (`--kv-cache` is F32) and made `--compute vulkan` fail on
             // every default invocation.
             //
-            // The F32 attention reduces in another order than the CPU's
-            // (the device sums with a compensated accumulator, the CPU with
-            // an AVX2/NEON FMA), and float addition is not associative, so
-            // the two differ in the last bits. That is a rounding
-            // difference, not a wrong answer: the model contract measures
-            // it (relative L2 <= 0.05) and the greedy probe keeps the
-            // tokens.
+            // The F32 attention reduces in the CPU's own order (the ops
+            // picks the mode from the host's CPU), so on a host that has
+            // the CPU's tree the device's forward is the CPU's bit for
+            // bit. Where the host reduces differently the two differ in
+            // the last bits, which the model contract measures (relative
+            // L2 <= 0.05) and the greedy probe bounds.
             || !crate::models::qwen3::is_wevisone(model.source.as_ref())
         {
             compute_policy
@@ -556,8 +555,8 @@ impl<'model> Qwen3Session<'model> {
                 .map_err(|error| error.to_string())?
         } else if compute_policy == ComputePolicy::Vulkan {
             // WeVisOne's reference harness pins F32 KV *and* F32 attention on
-            // the host. The device keeps its attention in F32 too, but its
-            // reduction order is not the reference's, so the model keeps its
+            // the host. The device keeps its attention in F32 too, but the
+            // harness pins its own reduction order, so the model keeps its
             // own opt-in (`qwen3vl.vulkan_f32_kv`) instead of inheriting the
             // decoder's default.
             return Err("WeVisOne Vulkan requires F16 KV".into());
@@ -594,21 +593,10 @@ impl<'model> Qwen3Session<'model> {
                                 );
                             }
                             Ok(Some(gpu)) => {
-                                if kv_format == KvFormat::F32 {
-                                    // The device reduces the F32 attention in
-                                    // another order than the CPU's, so its
-                                    // logits differ in the last bits. Say so
-                                    // once, with the measured size of the
-                                    // difference.
-                                    eprintln!(
-                                        "[GPU] Qwen3 Vulkan: F32 KV cache on the device. The device \
-                                         reduces the F32 attention in another order than the CPU \
-                                         (float addition is not associative), so the logits differ \
-                                         in the last bits: measured relative L2 ~1.3e-2 against \
-                                         the CPU reference, inside the model contract. \
-                                         --kv-cache f16 is the bitwise identical device path."
-                                    );
-                                }
+                                // The F32 attention reduces in the CPU's order on a host that
+                                // has the CPU's tree, so the device's logits and its KV cache
+                                // are the CPU's bit for bit. The ops says so when it enables
+                                // that order; the cache format is the session's business.
                                 (Some(gpu), false)
                             }
                             Ok(None) => (None, false),

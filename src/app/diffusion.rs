@@ -979,7 +979,9 @@ pub fn run_auk_cli(
         .max(1);
     // The upstream AuK inference entry point defaults to
     // `sway_sampling_coef = -1.0`, which warps the flow-matching time grid.
-    let sway_sampling_coef = auk_sway.or(Some(-1.0));
+    let sway_sampling_coef = auk_sway.or(Some(
+        crate::models::diffusion::auk::AukOptions::UPSTREAM_SWAY_SAMPLING_COEF,
+    ));
     // AuK-Flash is a distilled release that only works under a fixed recipe:
     // 4 steps, CFG off, and the explicit 4-step time grid. The official
     // `infer_auk.py` pins the grid and disables sway entirely for Flash.

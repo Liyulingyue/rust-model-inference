@@ -388,11 +388,18 @@ impl<'a, 'm, M: HybridTrunkModel<'m>> HybridSession<'a, 'm, M> {
                     compute_policy,
                     &model.trunk().output_weight,
                 );
-                qwen4.vulkan_layers =
-                    crate::vulkan::qwen4::VulkanLayers::for_session(compute_policy);
-                qwen4.vulkan_moe = crate::vulkan::qwen4::VulkanMoe::for_session(compute_policy);
-                qwen4.vulkan_attn =
-                    crate::vulkan::qwen4::VulkanAttention::for_session(compute_policy);
+                qwen4.vulkan_chain =
+                    crate::vulkan::qwen4_chain::Qwen4DeviceChain::for_session(compute_policy);
+                // The chain owns the mixers, the projections and the experts,
+                // so the segment adapters stay off when it is on: two copies
+                // of the expert table would not fit in the device heap.
+                if qwen4.vulkan_chain.is_none() {
+                    qwen4.vulkan_layers =
+                        crate::vulkan::qwen4::VulkanLayers::for_session(compute_policy);
+                    qwen4.vulkan_moe = crate::vulkan::qwen4::VulkanMoe::for_session(compute_policy);
+                    qwen4.vulkan_attn =
+                        crate::vulkan::qwen4::VulkanAttention::for_session(compute_policy);
+                }
             }
             scratch
         };

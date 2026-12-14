@@ -22,6 +22,12 @@ layout(push_constant) uniform PC {
     /// halves sit `q_heads * head_dim` apart in memory rather than `kv_count`
     /// apart. Equal to `kv_count` for the contiguous KV projections.
     uint source_stride;
+    /// Nonzero when the caches hold F16 values packed two per word.
+    ///
+    /// The keys and the values are F16 either way -- they are rounded here,
+    /// because the projection that produced them was an F16 one -- so packing
+    /// them changes nothing about the numbers, only how many bytes move.
+    uint kv_is_f16;
 } pc;
 
 void main() {
@@ -29,6 +35,27 @@ void main() {
     if (row >= pc.rows) return;
     uint group = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
     uint index = group * 64u + gl_LocalInvocationID.x;
+    if (pc.kv_is_f16 != 0u) {
+        // Two values share a word, so one thread writes a whole word rather
+        // than racing for half of it.
+        uint pair = index * 2u;
+        if (pair >= pc.kv_count) return;
+        uint cache_index = (pc.layer * pc.capacity + pc.base_position + row) * (pc.kv_count / 2u)
+            + pair / 2u;
+        uint delta_index = (pc.layer * pc.rows + row) * (pc.kv_count / 2u) + pair / 2u;
+        uint source_index = row * pc.source_stride + pair;
+        uint key = f32_to_f16_rte(uintBitsToFloat(arena.data[pc.k_word + source_index]));
+        uint value = f32_to_f16_rte(uintBitsToFloat(arena.data[pc.v_word + source_index]));
+        uint key_next =
+            f32_to_f16_rte(uintBitsToFloat(arena.data[pc.k_word + source_index + 1u]));
+        uint value_next =
+            f32_to_f16_rte(uintBitsToFloat(arena.data[pc.v_word + source_index + 1u]));
+        arena.data[pc.cache_k_word + cache_index] = key | (key_next << 16u);
+        arena.data[pc.cache_v_word + cache_index] = value | (value_next << 16u);
+        arena.data[pc.delta_k_word + delta_index] = key | (key_next << 16u);
+        arena.data[pc.delta_v_word + delta_index] = value | (value_next << 16u);
+        return;
+    }
     if (index >= pc.kv_count) return;
     uint cache_index = (pc.layer * pc.capacity + pc.base_position + row) * pc.kv_count + index;
     uint delta_index = (pc.layer * pc.rows + row) * pc.kv_count + index;
