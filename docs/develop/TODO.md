@@ -817,6 +817,15 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       `f32_slice` 在 BE 上解码一次的说明已经在 `src/ops/kernel/f32/mod.rs` 的
       `f32_slice` 文档注释里（BE 分支走 `decoded` 的一次性解码，matmul 路径不调用它）。
 
+- [ ] **VibeVoice ASR 没有设备路径，全 CPU** — 声学/语义编码器（ConvNeXt 风格的
+      causal ConvNet）、两个 connector、Qwen2 decoder 三段都得自己写：仓库没有对应
+      的设备 kernel，而设备资格门 `src/vulkan/qwen3.rs` 放行的是 `qwen3` /
+      `qwen3vl` / `qwen3vlmoe`，`qwen2` 不在列（`VibeVoiceAsrLlm` 也与 `Qwen3Model`
+      是两套实现）。**大头在 decoder**（逐 chunk 自回归，RTF 13–16），编码器整段
+      只跑一遍。但收益不确定：host↔device 往返很可能把 GPU 的优势吃掉（见上面
+      「设备路径比 CPU 慢」那条），且本机 CPU 不弱、验不出差距。
+      详见 [TODO-103](#todo-103-vibevoice-asr-没有设备路径--全-cpu且不是忘了接)。
+
 ---
 
 ## Detailed TODOs (merged from legacy docs/TODO.md)
@@ -4040,3 +4049,51 @@ dense 路径还留着同一道门：`src/models/llama/trunk/session.rs` 里
 
 **关联**：`src/models/llama/trunk/session.rs`、`src/models/llama/trunk/dense.rs`、
 `src/vulkan/dense.rs`（`DenseOp::AppendKv` 的 `AttentionMode` 分派）。
+
+### TODO-103: VibeVoice ASR 没有设备路径 —— 全 CPU，且不是「忘了接」
+
+**状态：未做。** VibeVoice ASR（`src/models/vibevoice_asr/`）**没有任何设备算子**：
+模型层与 CLI 层里 `vulkan` / `gpu` / `device` 零处命中，`--compute vulkan` 对它
+无意义。文档里已经这么写了（`docs/usage/vibevoice.md` §2、
+`tools/oracle/vibevoice/validation.md` §11）。
+
+**这不是「忘了接」，是三段都得自己写：**
+
+| 段 | 是什么 | 能不能复用仓库现成的东西 |
+|---|---|---|
+| 声学/语义编码器 | ConvNeXt 风格的 causal ConvNet（im2col + row-major matmul + depthwise mixer 的 kernel-tap FIR），两个 | **不能**：仓库没有对应的设备 kernel。`shaders/glsl/conv1d_tiled.comp` 与 `pivo_conv1d.comp` 是先例，但形状与语义都不匹配 |
+| 两个 connector | `SpeechConnector`（线性投影 + 标准化） | 可能能复用 `weight_only_matmul` 一类的通用 kernel，要逐个看 |
+| Qwen2 decoder | 自回归逐 chunk 解码 | **不能**：设备路径的资格检查 `src/vulkan/qwen3.rs:20` 的 `check_eligibility` 放行的是 `qwen3` / `qwen3vl` / `qwen3vlmoe`，**`qwen2` 不在列**（那里有 `unsupported_architecture_stays_on_cpu` 这个测试守着）。而且 VibeVoice 的 decoder 不是 `Qwen3Model`，是 `src/models/vibevoice_asr/llm.rs` 里自己的 `VibeVoiceAsrLlm`（只复用了 `Qwen3Config` 解析配置）；两者都带 Q/K/V bias，差别在输出头：7B 的 `lm_head` 与输入 embedding **不绑**，而 1.5B 是 `tie_word_embeddings = true` |
+
+**代价多大，先看时间都花在哪。** 2026-12-11 的真权重实测（aarch64 + GB10）：
+流式 7B 的 RTF 15.8、流式 1.5B 14.7、离线 7B 13.1 —— 也就是比实时慢十几倍。
+分段看：编码器每个 window 跑一次（整段音频只跑一遍），**decoder 是逐 chunk
+自回归的**，每 chunk 要解码到 EOS 或上限。所以**大头在 decoder，不在编码器**；
+把编码器搬上设备能省的是小头。
+
+**待做**（按收益从大到小）：
+
+1. **decoder 上设备**：要么给 `qwen2` 解开资格门（`src/vulkan/qwen3.rs:20` 的
+   `check_eligibility`，它现在只放行 `qwen3` / `qwen3vl` / `qwen3vlmoe`），要么给
+   VibeVoice 单独写一条设备路径（`VibeVoiceAsrLlm` 与 `Qwen3Model` 是两套实现，
+   输出头的绑定关系也不同：7B 不绑、1.5B 绑）。这是大头。
+2. **connector 上设备**：线性投影，可能能复用通用 kernel。
+3. **编码器上设备**：最贵，要新写 conv1d / depthwise / mixer 的设备 kernel。
+
+**为什么先记着、别急着做**：
+
+- **收益不确定**。上设备要过 host↔device 往返这一关，而 Medium Priority 那条
+  「三条『设备路径比 CPU 慢』的修复」记的就是同一个病：**host 侧开销把 GPU 的
+  优势吃掉了**（Idol 慢 47%、Audio8 的 fused layer 13.5 s 慢过 CPU 的 10.5 s、
+  YuE2 的 GEMV 设备 ~70 ms 对 CPU ~8 ms）。VibeVoice 的 decoder 每 chunk 一次
+  投影，如果照搬那个形状，很可能也变成「设备比 CPU 慢」。
+- **本机的验收条件不够**。同一条 TODO 已经写明：这三类结论只有在**弱 CPU + 强
+  GPU** 的组合上才最明显，本机 CPU 不弱，量出来的差距会小得多，也验不出收益。
+- **要占的机器时间不小**：一段 17 s 的音频在 CPU 上就要跑 3–4 分钟。
+
+**前置**：无（不依赖别的 TODO）。**关联**：
+`src/models/vibevoice_asr/`（`encoder.rs` 的 `TokenizerEncoder` /
+`SpeechConnector`、`generate.rs` 的 `VibeVoiceAsrLlm`）、
+`src/vulkan/qwen3.rs`（`check_eligibility` 的架构门）、
+`src/app/asr/vibevoice.rs`、`docs/usage/vibevoice.md`、
+`tools/oracle/vibevoice/validation.md`（§11「未覆盖」的设备路径那条）。
