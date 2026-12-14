@@ -811,20 +811,22 @@ fn run_moe(
             &selected,
         );
     }
-    let mut device_experts = false;
+    #[cfg(not(feature = "vulkan"))]
+    let device_experts = false;
     #[cfg(feature = "vulkan")]
-    if let Some(expert) = expert.as_mut() {
+    let device_experts = if let Some(expert) = expert.as_mut() {
         let routed = &mut work.routed[..rows * cfg.selected * h];
         match expert.forward(layer, input, rows, cfg, ids, routed) {
-            Ok(()) => {
-                device_experts = true;
-            }
+            Ok(()) => true,
             Err(error) if linear.policy() == ComputePolicy::Auto => {
                 eprintln!("MiniCPM5 expert Vulkan failed ({error}). Using CPU experts.");
+                false
             }
             Err(error) => return Err(error.to_string()),
         }
-    }
+    } else {
+        false
+    };
     if !device_experts {
         // Group prefill rows by expert so the same packed weights stay hot.
         // Every output is stored row-major with the selection rank beside the
