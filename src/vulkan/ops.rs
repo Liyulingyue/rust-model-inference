@@ -516,6 +516,64 @@ static DISPATCH_TRACE_ENABLED: std::sync::atomic::AtomicBool =
 static DISPATCH_TRACE_COUNTS: [std::sync::atomic::AtomicU64; OPERATOR_SHADERS.len()] =
     [const { std::sync::atomic::AtomicU64::new(0) }; OPERATOR_SHADERS.len()];
 
+/// How much host time the barriers cost, and how many there were.
+///
+/// The dispatch trace only counts the *linear* dispatches, so it cannot say
+/// how many barriers a token paid. These two counters can: one per barrier
+/// (`BARRIER_COUNT`) and the nanoseconds the host spent inside the driver's
+/// barrier call (`BARRIER_NS`). The difference between the host time and the
+/// wall time is the device's drain, and telling those two apart is what
+/// decides whether a cheaper barrier can help.
+#[cfg(feature = "vulkan")]
+static BARRIER_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(feature = "vulkan")]
+static BARRIER_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Which barrier orders the dispatches of one arena's ops.
+#[cfg(feature = "vulkan")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum BarrierForm {
+    /// The compute-to-compute memory barrier the shared layer has always
+    /// used: it waits for every shader write on the device.
+    Global,
+    /// A barrier over the arena's address range: it waits only for the
+    /// writes to the arena, which is where the activations and the KV cache
+    /// live. The weights are written by the host and ordered by the host
+    /// barrier, so they are not in the scope.
+    Arena,
+    /// No barrier at all. The dispatches then run concurrently and the
+    /// results are wrong; it exists to measure what the barrier costs.
+    None,
+}
+
+#[cfg(feature = "vulkan")]
+impl BarrierForm {
+    /// The form `RMI_VULKAN_BARRIER` asks for.
+    ///
+    /// The env var is a measurement tool, not a configuration: the default
+    /// is the form the shared layer has always used, because the narrower
+    /// one measured no cheaper (see
+    /// `docs/develop/TODO.md`, the barrier entry).
+    pub(crate) fn from_env() -> Self {
+        static FORM: std::sync::OnceLock<BarrierForm> = std::sync::OnceLock::new();
+        *FORM.get_or_init(|| match std::env::var("RMI_VULKAN_BARRIER").as_deref() {
+            Ok("arena") | Ok("scoped") => BarrierForm::Arena,
+            Ok("none") => {
+                // The device then runs the dispatches concurrently, and the
+                // results are wrong. Say so, loudly: this is a way to
+                // measure what the barrier costs, not a mode to use.
+                eprintln!(
+                    "[GPU] RMI_VULKAN_BARRIER=none: the dispatches are not ordered, so the \
+                     results are wrong. This is a measurement of what the barrier costs."
+                );
+                BarrierForm::None
+            }
+            _ => BarrierForm::Global,
+        })
+    }
+}
+
 /// Per-dispatch trace: what was bound and how big the grid was, in order.
 ///
 /// `RUST_GPU_DISPATCH_TRACE=1` only counts, which is enough to attribute time
@@ -759,6 +817,15 @@ pub fn dump_dispatch_trace() {
         if count > 0 {
             eprintln!("[GPU-DISPATCH] shader[{index}] = {count}");
         }
+    }
+    let count = BARRIER_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+    if count > 0 {
+        let nanos = BARRIER_NS.load(std::sync::atomic::Ordering::Relaxed);
+        eprintln!(
+            "[GPU-BARRIER] count={count} host_total={:.3}ms host_avg={:.3}us",
+            nanos as f64 / 1.0e6,
+            nanos as f64 / 1.0e3 / count as f64
+        );
     }
 }
 
@@ -1767,7 +1834,33 @@ impl<'a> TokenCommands<'a> {
     }
 
     pub(crate) unsafe fn barrier(&self) {
+        let started = std::time::Instant::now();
         self.context.compute_barrier(self.command);
+        BARRIER_NS.fetch_add(
+            started.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        BARRIER_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// A barrier over one range of one buffer.
+    ///
+    /// The global barrier waits for every shader write on the device; this
+    /// one waits only for the writes to `offset..offset+size` of `buffer`.
+    pub(crate) unsafe fn barrier_range(
+        &self,
+        buffer: vk::Buffer,
+        offset: vk::DeviceSize,
+        size: vk::DeviceSize,
+    ) {
+        let started = std::time::Instant::now();
+        self.context
+            .compute_barrier_range(self.command, buffer, offset, size);
+        BARRIER_NS.fetch_add(
+            started.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        BARRIER_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub(crate) unsafe fn dispatch(&self, x: u32, y: u32, z: u32) {
@@ -4544,6 +4637,13 @@ pub(crate) struct Qwen3Ops<'a> {
     /// Decided when the model was added and resolved against the device once,
     /// when the arena was created. It is never re-evaluated at runtime.
     precision: GpuPrecision,
+    /// Which barrier orders this arena's dispatches.
+    ///
+    /// The global barrier waits for every shader write on the device; the
+    /// arena's waits only for the writes to the arena. The form is a
+    /// property of the path, not a runtime decision: it is resolved when the
+    /// arena is created and never re-evaluated.
+    barrier_form: BarrierForm,
     recorded_dispatches: std::sync::atomic::AtomicUsize,
 }
 
@@ -4551,6 +4651,21 @@ impl<'a> Qwen3Ops<'a> {
     /// The device this arena records on.
     pub(crate) fn device(&self) -> &'a VulkanContext {
         self.context
+    }
+
+    /// Order this arena's dispatches against each other.
+    ///
+    /// Every recorder ends with one of these: the dispatches of a layer are
+    /// a chain (a projection reads what the norm before it wrote), and the
+    /// barrier is what keeps the device from running them out of order.
+    pub(crate) fn barrier(&self, commands: &TokenCommands<'_>) {
+        match self.barrier_form {
+            BarrierForm::None => {}
+            BarrierForm::Global => unsafe { commands.barrier() },
+            BarrierForm::Arena => unsafe {
+                commands.barrier_range(self.arena.buffer, 0, self.arena.size)
+            },
+        }
     }
 }
 
@@ -4856,6 +4971,7 @@ impl<'a> Qwen3Ops<'a> {
                 && context.supports_integer_dot_product()
                 && context.limits.max_compute_shared_memory_size >= 18_432,
             precision,
+            barrier_form: BarrierForm::from_env(),
             recorded_dispatches: std::sync::atomic::AtomicUsize::new(0),
         })
     }
@@ -4957,7 +5073,7 @@ impl<'a> Qwen3Ops<'a> {
                 std::slice::from_raw_parts(push.as_ptr().cast(), push.len() * 4),
             );
             commands.dispatch(dispatch[0], dispatch[1], dispatch[2]);
-            commands.barrier();
+            self.barrier(commands);
         }
         Ok(())
     }
@@ -5467,7 +5583,7 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(push),
             );
             commands.dispatch(dispatch[0], dispatch[1], dispatch[2]);
-            commands.barrier();
+            self.barrier(commands);
             self.recorded_dispatches
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if dispatch_log_enabled() {
@@ -5550,7 +5666,7 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(&push),
             );
             commands.dispatch(x, y, 1);
-            commands.barrier();
+            self.barrier(commands);
         }
         Ok(())
     }
@@ -6582,7 +6698,7 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(&push),
             );
             commands.dispatch(q_heads.max(k_heads) as u32, 2, z);
-            commands.barrier();
+            self.barrier(commands);
         }
         Ok(())
     }
@@ -6694,7 +6810,7 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(&push),
             );
             commands.dispatch(q_heads.max(k_heads) as u32, 2, z);
-            commands.barrier();
+            self.barrier(commands);
         }
         Ok(())
     }
@@ -6864,7 +6980,7 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(&push),
             );
             commands.dispatch(x, y, z);
-            commands.barrier();
+            self.barrier(commands);
         }
         Ok(())
     }
@@ -6958,7 +7074,7 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(&push),
             );
             commands.dispatch(x, y, z);
-            commands.barrier();
+            self.barrier(commands);
         }
         Ok(())
     }
@@ -7042,7 +7158,7 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(&push),
             );
             commands.dispatch(x, y, z);
-            commands.barrier();
+            self.barrier(commands);
         }
         Ok(())
     }
@@ -7095,7 +7211,7 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(&push),
             );
             commands.dispatch(x, y, z);
-            commands.barrier();
+            self.barrier(commands);
         }
         Ok(())
     }
@@ -7151,7 +7267,7 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(&push),
             );
             commands.dispatch(x, y, z);
-            commands.barrier();
+            self.barrier(commands);
         }
         Ok(())
     }
@@ -7206,7 +7322,7 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(&push),
             );
             commands.dispatch(x, y, z);
-            commands.barrier();
+            self.barrier(commands);
         }
         Ok(())
     }
@@ -7250,7 +7366,7 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(&push),
             );
             commands.dispatch(x, y, z);
-            commands.barrier();
+            self.barrier(commands);
         }
         Ok(())
     }
@@ -7305,7 +7421,7 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(&push),
             );
             commands.dispatch(x, y, z);
-            commands.barrier();
+            self.barrier(commands);
         }
         Ok(())
     }
@@ -7341,7 +7457,7 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(&push),
             );
             commands.dispatch(x, y, z);
-            commands.barrier();
+            self.barrier(commands);
         }
         Ok(())
     }
@@ -7394,7 +7510,7 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(&push),
             );
             commands.dispatch(x, y, z);
-            commands.barrier();
+            self.barrier(commands);
         }
         Ok(())
     }
@@ -7513,7 +7629,7 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(&push),
             );
             commands.dispatch(x, y, z);
-            commands.barrier();
+            self.barrier(commands);
         }
         Ok(())
     }
@@ -7601,7 +7717,7 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(&push),
             );
             commands.dispatch(x, y, z);
-            commands.barrier();
+            self.barrier(commands);
         }
         Ok(())
     }
@@ -7762,7 +7878,7 @@ impl<'a> Qwen3Ops<'a> {
         ];
         let _ = kv_heads;
         // The K cache was just written by the copy above; the scores read it.
-        unsafe { commands.barrier() };
+        self.barrier(commands);
         // The kernel gives each workgroup QUERY_TILE queries, so it needs one
         // group per tile rather than one per row. Keep in step with QUERY_TILE in
         // attention_scores_tiled.comp.
@@ -7776,7 +7892,7 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(&push),
             );
             commands.dispatch(x, y, z);
-            commands.barrier();
+            self.barrier(commands);
         }
         Ok(())
     }
@@ -7874,7 +7990,7 @@ impl<'a> Qwen3Ops<'a> {
         ];
         let _ = kv_heads;
         // The K cache was just written by the copy above; the scores read it.
-        unsafe { commands.barrier() };
+        self.barrier(commands);
         const QUERY_TILE: usize = 8;
         let [x, y, z] = row_dispatch(q_heads, rows.div_ceil(QUERY_TILE), &self.context.limits)?;
         unsafe {
@@ -7885,7 +8001,7 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(&push),
             );
             commands.dispatch(x, y, z);
-            commands.barrier();
+            self.barrier(commands);
         }
         // The probabilities and the value reduction read the same cache slot
         // the scores used, so the whole block stays on the device.
@@ -8219,7 +8335,7 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(&push),
             );
             commands.dispatch(group_count as u32, 2, rows as u32);
-            commands.barrier();
+            self.barrier(commands);
         }
         Ok(())
     }
@@ -8351,7 +8467,7 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(&push),
             );
             commands.dispatch(q_heads as u32, rows as u32, 1);
-            commands.barrier();
+            self.barrier(commands);
         }
         Ok(())
     }
@@ -8457,7 +8573,7 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(&push),
             );
             commands.dispatch(x, y, 1);
-            commands.barrier();
+            self.barrier(commands);
         }
         push[14] = if add_norm_epsilon { 2 } else { 1 };
         let (x, y) = super::dispatch_grid(k_heads.max(v_heads), &self.context.limits)?;
@@ -8469,7 +8585,7 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(&push),
             );
             commands.dispatch(x, y, 1);
-            commands.barrier();
+            self.barrier(commands);
         }
         Ok(())
     }
@@ -8640,7 +8756,7 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(&push),
             );
             commands.dispatch(x, y, 1);
-            commands.barrier();
+            self.barrier(commands);
         }
         Ok(())
     }
@@ -8957,7 +9073,7 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(&push),
             );
             commands.dispatch(x, y, z);
-            commands.barrier();
+            self.barrier(commands);
         }
         if dispatch_log_enabled() {
             dispatch_log_push(
@@ -9023,7 +9139,7 @@ impl<'a> Qwen3Ops<'a> {
             // K-walk left the writes time to land, and showed up as a
             // run-to-run difference of ~11/255 as soon as the tiled kernel made
             // that dispatch an order of magnitude faster.
-            commands.barrier();
+            self.barrier(commands);
         }
         Ok(())
     }
@@ -9062,7 +9178,7 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(&push),
             );
             commands.dispatch(x, y, z);
-            commands.barrier();
+            self.barrier(commands);
         }
         Ok(())
     }
@@ -15192,6 +15308,116 @@ mod tests {
             )
             .unwrap();
         }
+    }
+
+    /// What the barrier after every dispatch costs, and whether a narrower
+    /// one costs less.
+    ///
+    /// The shared layer ends every dispatch with a compute-to-compute memory
+    /// barrier, and the resident decoder pays it 507 times per token
+    /// (measured on Qwen3-0.6B). This records the decode's own projection
+    /// shape many times over and times the three forms:
+    ///
+    /// * `Global` is the barrier the shared layer uses;
+    /// * `Arena` waits only for the writes to the arena;
+    /// * `None` has no barrier at all, which lets the device run the
+    ///   dispatches concurrently. The results are then wrong -- it is the
+    ///   upper bound of what a barrier can cost, not a mode to ship.
+    ///
+    /// The numbers decide whether narrowing the barrier is worth doing or
+    /// whether the cost is the drain itself.
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn vulkan_barrier_forms_cost_per_dispatch() {
+        use super::*;
+        // The decode's own projection shapes, so the numbers say something
+        // about the model: a layer's output projection, the FFN's gate and
+        // up, the FFN's down, and the grouped QKV projection. The head is
+        // not here: the model runs it on the CPU.
+        for (width, outputs) in [
+            (1024usize, 1024usize),
+            (1024, 3072),
+            (3072, 1024),
+            (1024, 4096),
+        ] {
+            barrier_forms_cost(width, outputs);
+        }
+    }
+
+    /// Time the three barrier forms on one projection shape.
+    ///
+    /// The dispatches are identical and independent, so what the barrier
+    /// costs here is what it costs in the model: the device cannot start
+    /// the next dispatch until the previous one has retired.
+    fn barrier_forms_cost(width: usize, outputs: usize) {
+        use super::*;
+        const ROWS: usize = 1;
+        const REPEATS: usize = 3;
+        let dispatches = 256;
+        let context = crate::vulkan::leaked_test_context();
+        let weight = super::synthetic_weight(GpuWeightFormat::Q8_0, width, outputs);
+        let layout = BatchedLinearLayout::new(ROWS, width, outputs).unwrap();
+        let mut ops = Qwen3Ops::new_with_size(context, layout.size, 2).unwrap();
+        let buffer = unsafe { context.upload_static(&weight) }.unwrap();
+        let bindings = ops
+            .bind_weight_buffers(&[buffer], &[GpuWeightFormat::Q8_0])
+            .unwrap();
+        let mut q8 = vec![0; width];
+        let mut scales = vec![0.0; width / 32];
+        crate::ops::quantize_q8_0_into(
+            &(0..width)
+                .map(|i| ((i * 29 % 251) as f32 - 125.0) / 97.0)
+                .collect::<Vec<_>>(),
+            width,
+            &mut q8,
+            &mut scales,
+        );
+        let packed: Vec<f32> = q8
+            .chunks_exact(4)
+            .map(|word| f32::from_bits(u32::from_ne_bytes(word.try_into().unwrap())))
+            .collect();
+        ops.write_f32(layout.q8, &packed).unwrap();
+        ops.write_f32(layout.scales, &scales).unwrap();
+        let (push, grid) = matmul_rows_push(
+            layout.size,
+            &context.limits,
+            bindings,
+            layout.q8,
+            layout.scales,
+            None,
+            &[(layout.output, outputs, outputs * 4)],
+            width,
+            ROWS,
+            width,
+        )
+        .unwrap();
+
+        let mut best = [f64::MAX; 3];
+        for (index, form) in [BarrierForm::Global, BarrierForm::Arena, BarrierForm::None]
+            .into_iter()
+            .enumerate()
+        {
+            for _ in 0..REPEATS {
+                ops.barrier_form = form;
+                let started = std::time::Instant::now();
+                let commands = TokenCommands::begin(context).unwrap();
+                for _ in 0..dispatches {
+                    ops.record_linear_dispatch(&commands, Q8_MATMUL_GROUPED, bindings, &push, grid);
+                }
+                commands.submit_and_wait().unwrap();
+                let micros = started.elapsed().as_secs_f64() * 1.0e6;
+                best[index] = best[index].min(micros);
+            }
+        }
+        eprintln!(
+            "[barrier] {width}x{outputs}: global {:.2}us/dispatch, arena {:.2}us/dispatch,              none {:.2}us/dispatch -- the global barrier costs {:.2}us and the arena one {:.2}us",
+            best[0] / dispatches as f64,
+            best[1] / dispatches as f64,
+            best[2] / dispatches as f64,
+            (best[0] - best[2]) / dispatches as f64,
+            (best[0] - best[1]) / dispatches as f64,
+        );
+        unsafe { context.destroy_completed_buffers(&[buffer]) }.unwrap();
     }
 
     #[test]

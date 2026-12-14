@@ -484,13 +484,63 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       gate/up 彼此独立，可以合成一次 dispatch 或至少省掉中间的屏障）；
       ② 换成 execution barrier + 精确的 access scope，而不是全局屏障；
       ③ ~~先在别的模型上量一遍，确认这不是核显特有的~~ —— **2026-12-10 已做**
-      （上面的 Qwen3-0.6B 跨模型实测）。剩下 ①②。
+      （上面的 Qwen3-0.6B 跨模型实测）。
       **风险**：屏障不能整体删 —— 实测去掉后结果会错（端到端从 1.009× 变成 1.431×，
       帧数分叉），所以只能按依赖关系收窄。
+
+      #### 2026-12-14 实测结案：② 的收益是零，屏障的贵处在**排空**本身
+
+      宿主侧 vs 设备侧分开量（`TokenCommands::barrier` 加了 host 计时，
+      `[GPU-BARRIER] count=… host_avg=…us` 随 dispatch trace 一起打印）：
+
+      | | 每个屏障 | 每 token |
+      |---|---|---|
+      | 宿主侧（驱动里的 `cmd_pipeline_barrier` 调用） | **0.21 µs** | 0.107 ms（507 次屏障） |
+      | 设备侧（差值） | **≈5.2 µs** | ≈2.6 ms（占 15.1 ms GPU 时间的 17%） |
+
+      屏障数比 dispatch trace 显示的多得多：**trace 只数线性 dispatch**，
+      非线性的（norm / rope / kv 写 / scores / softmax / values / add / silu）
+      不进计数器。Qwen3-0.6B 的 decode 每 token 是 **507 次屏障**
+      （113 次 Q8_0 量化 + 112 次投影 + 280 次非线性 + 2 次 head）。
+
+      **收窄范围没有用**：把全局 `vk::MemoryBarrier` 换成覆盖 arena 地址范围的
+      `vk::BufferMemoryBarrier`（dst=SHADER_READ、`BY_REGION`），实测每 dispatch
+      **11.23 µs → 11.52 µs**（噪声范围内，甚至更慢）。原因是结构性的：计算着色器
+      只写 arena（权重由主机写、由 host barrier 排），所以「收窄到 arena」覆盖的
+      写集合与全局屏障**完全相同**，区别只剩驱动实现 —— 而驱动的代价是**排空**
+      （等前一个 dispatch 的全部 workgroup 退休），不是内存范围。端到端也是：
+      global 54.5/55.0/55.0 t/s vs arena 55.7/55.3/54.5 t/s（噪声）。
+
+      逐条依赖边也检查过：Qwen3 每层的 dispatch 链
+      （norm → 量化 → 投影 → rope → kv 写 → scores → softmax → values →
+      量化 → 投影 → add → norm → 量化 → gate/up → silu → 量化 → down → add）
+      **每一对相邻 dispatch 都是一条真实依赖边**（scores 读的是 kv 写刚写的
+      KV cache，values 读的是 softmax 刚写的 scores），而且 q/k/v 与 gate/up
+      已经是 Grouped（各一次 dispatch）⇒ **① 对 Qwen3 也是零**。
+
+      ⇒ **这条的收益上限是 17% 的 GPU 时间（≈10% 的 token）**，而且只能靠
+      **减少 dispatch 数**拿到（融合算子），不能靠改屏障的形态拿到。
+      剩下的 dispatch 数问题记在下面那条。
+
+      **留下的仪器**（都是测量工具，默认行为不变）：
+      `BarrierForm`（global / arena / none，`RMI_VULKAN_BARRIER` 选，none 会打印
+      一行「结果会错」的告警）、`[GPU-BARRIER]` 计数与 host 计时、
+      `vulkan_barrier_forms_cost_per_dispatch` 探针（三个形态各量一遍，
+      在 `src/vulkan/ops.rs` 的测试里）。arena 形态虽然不更快，但它是**正确的**：
+      `RMI_VULKAN_BARRIER=arena` 下 `RMI_MODEL_CONTRACT=1` 连跑 20 次，
+      每次都与 CPU **逐位一致**（0/20 分叉）—— 这同时证明了「计算着色器只写
+      arena」这个前提。
+
       关联：`src/vulkan/ops.rs::record_linear_dispatch`、
       `src/vulkan.rs::compute_barrier`、
       `src/models/pivo/tests.rs::device_encoder_cost`、
       [`tools/oracle/pivo/validation.md`](../../tools/oracle/pivo/validation.md)。
+- [ ] **Qwen3 的设备 decode 只跑到显存的 10%** — 2026-12-14 实测：每 token 要读
+      468 MB 的 Q8_0 权重，GPU 用 15.1 ms ⇒ **31 GB/s**（这张卡能到 ~300 GB/s）。
+      同一个投影核，**输出越宽字节率越差**：1024×1024 是 214 GB/s，1024×4096
+      （QKV）只有 12 GB/s —— 差 18 倍；QKV 那一次就是 15.1 ms 里的 68%。
+      屏障不是原因（宽投影开不开屏障一样慢）。详见
+      [TODO-103](#todo-103-qwen3-的设备-decode-只跑到显存的-10--q8_0-投影核在宽输出上塌了)。
 - [ ] **BitNet I2_S 的 GPU 路径（W1.58A8 契约）** — I2_S 是量化格式，但走 BitNet
       自己的 per-token absmax BitLinear 前向，不是共享的 Q8_0/Q8_K prepared 契约；
       通用 I2_S kernel 是 noop，BitNet trunk 目前 CPU-only、没有 `ComputePolicy`/
@@ -4040,3 +4090,75 @@ dense 路径还留着同一道门：`src/models/llama/trunk/session.rs` 里
 
 **关联**：`src/models/llama/trunk/session.rs`、`src/models/llama/trunk/dense.rs`、
 `src/vulkan/dense.rs`（`DenseOp::AppendKv` 的 `AttentionMode` 分派）。
+
+### TODO-103: Qwen3 的设备 decode 只跑到显存的 10% —— Q8_0 投影核在宽输出上塌了
+
+量屏障的时候量出来的东西比屏障本身大得多。
+
+#### 事实一：decode 的字节率只有显存的 10%
+
+Qwen3-0.6B（1024 宽 / 28 层 / n_ff 3072 / Q8_0 权重）的 decode 每 token 要读
+**整份权重**：
+
+| 每层 | 权重个数 |
+|---|---|
+| QKV（1024 → 16×128 + 8×128 + 8×128） | 4.19 M |
+| AttnOut（2048 → 1024） | 2.10 M |
+| GateUp（1024 → 2×3072） | 6.29 M |
+| Down（3072 → 1024） | 3.15 M |
+| **每层合计** | **15.73 M** |
+
+28 层 = 440 M 个 Q8_0 权重 = **468 MB**（head 不在设备上，见下）。
+RTX 3060 Ti 上实测 GPU 时间 **15.1 ms/token** ⇒ **31 GB/s**。
+这张卡的峰值是 448 GB/s，一次普通顺序读能拿到 ~300 GB/s ⇒ **设备 decode 只跑到
+可达到的 10%**。CPU 那边同样这些字节要 25.4 ms/token（18 GB/s，走系统内存），
+所以设备只有 CPU 的 **1.7 倍**字节率，而显存的带宽是主机内存的十几倍。
+
+#### 事实二：越宽的投影，字节率越差（同一个核）
+
+微基准（`vulkan_barrier_forms_cost_per_dispatch`，屏障关掉，只量核）：
+RTX 3060 Ti，Q8_0，rows=1，每形状 256 次 dispatch 取最小：
+
+| 形状 | 权重 | 每次 | 字节率 |
+|---|---|---|---|
+| 1024 × 1024 | 1.11 MB | **5.2 µs** | **214 GB/s** |
+| 3072 × 1024 | 3.34 MB | 140 µs | 24 GB/s |
+| 1024 × 3072 | 3.34 MB | 200 µs | 17 GB/s |
+| **1024 × 4096（QKV）** | 4.45 MB | **380 µs** | **12 GB/s** |
+
+**输出越宽，字节率越差**：同一个核、同样 32 个 block/列，输出 1024 列时
+214 GB/s，输出 4096 列时 12 GB/s —— **差 18 倍**。
+按模型算：**QKV 那一次投影 380 µs × 28 层 ≈ 10.6 ms，就是 15.1 ms 里的 68%。**
+
+#### 事实三：不是同步的问题
+
+同一张表里，屏障开与关对宽投影**没有差别**（380 µs vs 389 µs）⇒ 宽投影慢在
+核自己，不在排空。（屏障对**窄**投影才有明显占比：1024×1024 上 9.7 µs 里有
+4.5 µs 是屏障。）
+
+#### 待查：为什么宽投影的字节率会塌
+
+`shaders/glsl/q8_matmul_grouped.comp`（与它的 dp4a 孪生）每个 lane 负责一个
+输出列，内层循环按 **4 字节**取权重（`weight_word()` 一次一个 `uint`），而
+Q8_0 的块布局是 **34 字节**（32 字节数据 + 2 字节 F16 scale）⇒
+① 每条 4 字节的取指都跨在一个 32 字节扇区的中间，靠 L1 兜住复用；
+② 34 的步长让每个 block 的数据只有 2 字节对齐，**用不了 16 字节的宽取**。
+候选方向：
+- **换权重布局**：把 scale 从块里挪出来（单独的 scale 数组），数据块变成
+  32 字节对齐 ⇒ 可以用 `uint4`/`int4` 一次取 16 字节，取指数降到 1/4；
+  这要动主机侧的权重上传（`bind_weight_buffers` 那一路）。
+- **换归约方向**：把 K 维切到不同 workgroup（现在只切到 lane），换并行度。
+- **换核**：dp4a 的那条路（`q8_matmul_grouped_dp4a.comp`）在宽形状上是不是已经
+  更好？本条只测了非 dp4a 的那条。
+
+**前置**：先确认 Qwen3 的 decode 走的是哪条核（`RUST_GPU_DISPATCH_TRACE=2` 的
+有序 dispatch 日志能看 kernel 与 grid），再动手。
+
+**顺带记下**：head（1024 × 151936 = 155 MB）**不在设备上** —— 模型在 CPU 上算
+它（dispatch trace 每 token 113 次量化 = 112 次层内投影 + 1 次 head 的输入
+量化，但投影只有 112 次）。设备上跑 head 的形状实测 **254 ms/次**（0.6 GB/s），
+所以 head 上设备是另一件事，得先修核。
+
+**关联**：`shaders/glsl/q8_matmul_grouped.comp`、
+`shaders/glsl/q8_matmul_grouped_dp4a.comp`、`src/vulkan/ops.rs`
+（`vulkan_barrier_forms_cost_per_dispatch` 探针）、`src/vulkan/ops.rs::record_linear_dispatch`。

@@ -209,6 +209,43 @@ tree, or the scalar mode's F64 accumulation).
 
 `docs/develop/TODO.md` TODO-101 records the whole thing.
 
+### What the per-dispatch barrier costs (2026-12-14)
+
+The shared layer ends every Vulkan dispatch with a compute-to-compute memory
+barrier. This is what it costs on this host, measured with the barrier
+counters (`[GPU-BARRIER]`, printed with `RUST_GPU_DISPATCH_TRACE=1`) and the
+`vulkan_barrier_forms_cost_per_dispatch` probe:
+
+| | per barrier | per token (507 barriers) |
+|---|---|---|
+| host side (the driver's `cmd_pipeline_barrier` call) | 0.21 us | 0.107 ms |
+| device side (the difference) | 4.5 - 25 us | 1.8 - 4.6 ms |
+
+The dispatch trace counts only the *linear* dispatches, so it understates the
+count: Qwen3-0.6B's decode pays **507 barriers per token** (113 Q8_0
+quantizations, 112 projections, 280 non-linear ops, 2 head).
+
+Narrowing the barrier does not help. Replacing the global
+`vk::MemoryBarrier` with a `vk::BufferMemoryBarrier` over the arena's address
+range (`BY_REGION`, `dst=SHADER_READ`) measures the same per dispatch
+(11.2 us against 11.5 us -- noise), and the end-to-end generation rate is the
+same too (global 54.5/55.0/55.0 t/s, arena 55.7/55.3/54.5 t/s). The reason is
+structural: the compute shaders write nothing but the arena, so a barrier
+scoped to the arena covers exactly the same writes as the global one, and what
+the driver charges for is the **drain**, not the memory scope.
+
+The scoped form is nevertheless *correct*: with `RMI_VULKAN_BARRIER=arena`,
+`RMI_MODEL_CONTRACT=1` runs 20 times and every run stays bitwise identical to
+the CPU (0/20 diverged), which also proves the "the shaders only write the
+arena" premise.
+
+What the same measurement found is bigger than the barrier: the device decode
+reads 468 MB of Q8_0 weights per token in 15.1 ms of GPU time -- **31 GB/s**,
+about a tenth of what this card sustains on a plain read. The Q8_0 projection
+kernel's bandwidth collapses as the output gets wider (1024x1024: 214 GB/s;
+1024x4096: 12 GB/s), and the QKV projection alone is 68% of the GPU time. That
+is `docs/develop/TODO.md` TODO-103.
+
 Reproduce with:
 
 ```sh
