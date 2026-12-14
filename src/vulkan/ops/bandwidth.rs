@@ -41,7 +41,7 @@ mod tests {
         let context = context();
         // Four sizes: the small ones fit in the cache, the large ones do
         // not, and the difference between them is the cache's share.
-        for megabytes in [16usize, 64, 256, 1024] {
+        for megabytes in [16usize, 20, 24, 28, 32, 40, 48, 64, 96, 128] {
             let bytes = megabytes << 20;
             let words = bytes / 4;
             let mut layout = BatchedLinearLayout::new(1, 64, 64).unwrap();
