@@ -41,7 +41,22 @@ shared vec4 stage[1024];
 shared float scores[GROUP][32];
 shared float maximum[GROUP];
 shared float normalizer[GROUP];
+/// The low part of the denominator's compensated sum.
+shared float correction[GROUP];
 shared float rescale[GROUP];
+/// Add a value to a compensated sum.
+///
+/// The same pair the two-pass softmax keeps: `high` is the sum and `low` the
+/// part of it that a single addition would lose. The CPU path sums the
+/// denominator in F64, and this is the closest an F32 shader gets.
+void add_pair(inout float high, inout float low, float value) {
+    precise float sum = high + value;
+    precise float value_virtual = sum - high;
+    precise float error = (high - (sum - value_virtual)) + (value - value_virtual) + low;
+    high = sum + error;
+    low = error - (high - sum);
+}
+
 void main() {
     uint tid = gl_LocalInvocationID.x;
     uint warp = tid / 32u;
@@ -66,6 +81,7 @@ void main() {
     if (lane < QUERIES) {
         maximum[slice + lane] = -3.402823466e38;
         normalizer[slice + lane] = 0.0;
+        correction[slice + lane] = 0.0;
     }
     vec4 output_value[QUERIES];
     for (uint q = 0u; q < QUERIES; q++) output_value[q] = vec4(0.0);
@@ -115,25 +131,10 @@ void main() {
             scores[slice + query][key] = visible ? score[q][d] * pc.scale : -3.402823466e38;
         }
         barrier();
-        if (lane < QUERIES) {
-            float next_max = maximum[slice + lane];
-            for (uint k = 0u; k < live; k++) {
-                next_max = max(next_max, scores[slice + lane][k]);
-            }
-            float old_scale = exp(maximum[slice + lane] - next_max);
-            float sum = normalizer[slice + lane] * old_scale;
-            for (uint k = 0u; k < live; k++) {
-                float p = scores[slice + lane][k] == -3.402823466e38
-                    ? 0.0
-                    : exp(scores[slice + lane][k] - next_max);
-                scores[slice + lane][k] = p;
-                sum += p;
-            }
-            maximum[slice + lane] = next_max;
-            normalizer[slice + lane] = sum;
-            rescale[slice + lane] = old_scale;
-        }
-        barrier();
+        // The values are staged while the softmax runs: the staging writes
+        // the staged keys and values and the softmax reads and writes the
+        // scores, so they touch nothing in common and one barrier covers
+        // both.
         for (uint i = tid; i < 1024u; i += LOCAL) {
             uint key = start + i / 32u;
             uint d = (i % 32u) * 4u;
@@ -147,6 +148,28 @@ void main() {
                 }
             }
             stage[i] = value;
+        }
+        if (lane < QUERIES) {
+            float next_max = maximum[slice + lane];
+            for (uint k = 0u; k < live; k++) {
+                next_max = max(next_max, scores[slice + lane][k]);
+            }
+            float old_scale = exp(maximum[slice + lane] - next_max);
+            // A new maximum rescales the sum that is already there, and the
+            // low part with it.
+            float sum = normalizer[slice + lane] * old_scale;
+            float low = correction[slice + lane] * old_scale;
+            for (uint k = 0u; k < live; k++) {
+                float p = scores[slice + lane][k] == -3.402823466e38
+                    ? 0.0
+                    : exp(scores[slice + lane][k] - next_max);
+                scores[slice + lane][k] = p;
+                add_pair(sum, low, p);
+            }
+            maximum[slice + lane] = next_max;
+            normalizer[slice + lane] = sum;
+            correction[slice + lane] = low;
+            rescale[slice + lane] = old_scale;
         }
         barrier();
         for (uint q = 0u; q < QUERIES; q++) output_value[q] *= rescale[slice + q];
@@ -163,7 +186,7 @@ void main() {
             for (uint d = 0u; d < 4u; d++) {
                 uint dimension = lane * 4u + d;
                 if (dimension < pc.dim) arena.data[pc.output_word + ((query_base + q) * pc.q_heads + head) * pc.dim + dimension]
-                    = floatBitsToUint(output_value[q][d] / normalizer[slice + q]);
+                    = floatBitsToUint(output_value[q][d] * (1.0 / normalizer[slice + q]));
             }
         }
     }
