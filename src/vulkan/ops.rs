@@ -2,6 +2,7 @@
 mod bandwidth;
 mod cached_attention;
 pub(crate) mod qwen4_attn;
+pub(crate) mod qwen4_flat;
 pub(crate) mod qwen4_gdn;
 pub(crate) mod qwen4_hc;
 pub(crate) mod qwen4_moe;
@@ -1832,6 +1833,56 @@ impl<'a> TokenCommands<'a> {
         }
     }
 
+    /// Copy a region out of one runtime's arena into another runtime's arena.
+    ///
+    /// The two runtimes own separate arenas, so a hand-off between them
+    /// needs a copy. Recording it here keeps the data on the device: the
+    /// copy is one more dispatch in the live command buffer, and the
+    /// submission boundary stays where the caller put it. The alternative --
+    /// reading the region into a host buffer and writing it into the next
+    /// arena -- needs a fence in the middle, which is exactly the boundary
+    /// this method exists to remove.
+    ///
+    /// The copy is as long as the shorter of the two regions.
+    pub(crate) fn copy_region(
+        &self,
+        source: &Qwen3Ops<'_>,
+        source_region: ArenaRegion,
+        target: &Qwen3Ops<'_>,
+        target_region: ArenaRegion,
+    ) -> Result<(), VulkanError> {
+        let size = source_region.size.min(target_region.size);
+        if size == 0 {
+            return Ok(());
+        }
+        unsafe {
+            self.context.record_buffer_copy(
+                self.command,
+                *source.arena(),
+                *target.arena(),
+                source_region.offset as u64,
+                target_region.offset as u64,
+                size as u64,
+            );
+            // The copy writes with a transfer, and the shader that reads the
+            // region next needs to see it: the compute barrier only covers
+            // shader writes, so the transfer write needs its own edge.
+            let barrier = vk::MemoryBarrier::builder()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+            self.context.device.cmd_pipeline_barrier(
+                self.command,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                std::slice::from_ref(&barrier),
+                &[],
+                &[],
+            );
+        }
+        Ok(())
+    }
+
     /// The staged read: the region is copied into `staging` by the device and
     /// then read back by the host.
     ///
@@ -2141,6 +2192,11 @@ pub(crate) struct BatchedLinearRuntime {
 }
 
 impl BatchedLinearRuntime {
+    /// The arena this runtime records into.
+    pub(crate) fn ops(&self) -> &Qwen3Ops<'_> {
+        &self.ops
+    }
+
     pub(crate) fn extend_weight_only_accumulation(&mut self) -> Result<(), VulkanError> {
         if self.ops.weight_only_pipeline == WEIGHT_ONLY_MATMUL {
             self.ops.weight_only_pipeline =
@@ -4526,6 +4582,9 @@ pub(crate) struct Qwen3Ops<'a> {
     descriptor_pool: vk::DescriptorPool,
     arena_bindings: OperatorBindings,
     pipelines: Vec<vk::Pipeline>,
+    /// The pipelines of the shaders a model uses more than once, by the
+    /// shader's bytes.
+    shared_shaders: HashMap<Vec<u8>, usize>,
     weight_only_pipeline: usize,
     rms_norm_fast_pipeline: usize,
     q8_tiled: bool,
@@ -4551,6 +4610,15 @@ impl<'a> Qwen3Ops<'a> {
     /// The device this arena records on.
     pub(crate) fn device(&self) -> &'a VulkanContext {
         self.context
+    }
+
+    /// The arena this runtime records its activations in.
+    ///
+    /// Two runtimes own two arenas, so a hand-off between them is a buffer
+    /// copy. Exposing the buffer lets the caller record that copy in the
+    /// live command buffer instead of routing the data through the host.
+    pub(crate) fn arena(&self) -> &GpuBuffer {
+        &self.arena
     }
 }
 
@@ -4846,6 +4914,7 @@ impl<'a> Qwen3Ops<'a> {
             arena_bindings,
             trellis: Default::default(),
             pipelines,
+            shared_shaders: HashMap::new(),
             weight_only_pipeline: WEIGHT_ONLY_MATMUL,
             rms_norm_fast_pipeline: RMS_NORM,
             f32_kv_value_reduction: 0,
@@ -4868,6 +4937,22 @@ impl<'a> Qwen3Ops<'a> {
             .create_pipeline(self.context.pipeline_layout, shader)?;
         self.pipelines.push(pipeline);
         Ok(self.pipelines.len() - 1)
+    }
+
+    /// The pipeline of a shader, compiled once per arena.
+    ///
+    /// A model that uses the same operator on many layers -- the flat
+    /// dense projection is one of 90 on Qwen4-35B-A3B -- would compile
+    /// the same shader once per layer, and the driver compiles it every
+    /// time. The bytes are the key, so the second call returns the first
+    /// call's pipeline.
+    pub(crate) fn shared_shader(&mut self, shader: &[u8]) -> Result<usize, VulkanError> {
+        if let Some(index) = self.shared_shaders.get(shader) {
+            return Ok(*index);
+        }
+        let index = self.add_shader(shader)?;
+        self.shared_shaders.insert(shader.to_vec(), index);
+        Ok(index)
     }
 
     /// Ask the F32 KV attention for the CPU's reduction orders.

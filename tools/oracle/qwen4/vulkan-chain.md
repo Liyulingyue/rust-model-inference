@@ -1,0 +1,289 @@
+# Qwen4 Vulkan：设备链（一次提交覆盖一层）
+
+本文记录 Qwen4 的**设备链**：hyper-connection 的 mixer、稠密注意力的投影、递归（GDN）层
+和路由专家在**同一条 command buffer** 里记录，**一层两次提交**，层间的中间结果留在设备上。
+
+[整层上设备](vulkan-whole-layer.md)是方案；[层内 hyper-connection 设备化](vulkan-hc-layers.md)、
+[路由专家上设备](vulkan-moe.md)、[注意力投影上设备](vulkan-moe.md#注意力投影也搬上设备)是它的零件。
+本路径是 opt-in（`RMI_QWEN4_VULKAN_CHAIN=1`，`--compute auto`），默认仍是 CPU 权威路径。
+
+## 为什么要有它
+
+设备上的每段工作各自提交、各自等一次栅栏，而栅栏这一侧的代价与工作本身同量级：
+
+| 读什么 | 速率 |
+| --- | ---: |
+| 一次提交读 855 MB 的专家表 | 365 GB/s |
+| 每轮一次提交读 855 MB，轮间不空转 | 220 GB/s |
+| 每轮一次提交读 855 MB，轮间空转 1 ms | 16.9 GB/s |
+| 真模型：每层读 8 MB（8 个专家 × 1 MB） | ~11 GB/s |
+
+真模型每层只有 8 MB，读不满 DRAM 的流水线，于是每层 0.54 ms 里只有 0.11 ms 是真的读，
+**0.43 ms 是唤醒与调度**。颗粒度小是根因。
+
+既有分段路径（`RMI_QWEN4_VULKAN_HC_LAYERS` + `_MOE` + `_ATTN`）实测 **171 次提交 / forward**
+（4.2 次/层）；设备链是 **82 次 / forward（2 次/层）**：
+
+| 路径 | 每次 forward 的提交数 | 每次提交的 record 时间 | 设备侧总时间 |
+| --- | ---: | ---: | ---: |
+| 设备链 | 82 | 1.98 ms | 162 ms |
+| 既有分段（HC 层内 + MoE + 投影） | 171 | 0.711 ms | 121 ms |
+
+设备链的提交数少一半，每次提交里装的东西更多（多出来的 41 ms/forward 是设备上的 GDN，
+既有分段路径的 GDN 在 host 上）。
+
+## 路径长什么样
+
+```
+layer head: 折回上一层的 block → mix 出注意力的 block input →
+            交给投影（稠密层）或递归层（GDN）→ 投影 Q/K/V 或跑 GDN
+            [host: 稀疏注意力 / 什么都不做]
+layer tail: 折回注意力的输出 → mix 出专家的 block input →
+            交给专家 → 跑专家
+            [host: 共享专家]
+```
+
+- **残差常驻设备**：4 条 HC 残差流在设备的 HC arena 里，forward 开始时用 token embedding
+  播种一次，之后不再回 host（PLE 层除外，它要在 host 上读写残差，前后同步一次）。
+- **GDN 在设备上，状态也在设备上**：卷积状态与扫描状态留在 arena 里，来回搬比层本身还贵。
+  递归层的输出不回 host，直接交给 HC 的折回。
+- **跨 arena 的 hand-off 走设备**：三个 runtime 各有自己的 arena（`BatchedLinearRuntime`
+  各自持有 `Qwen3Ops`），交接用 `TokenCommands::copy_region` 记录一次 buffer copy，
+  数据不经 host，提交边界留在 host 真正需要数值的地方。
+  这不是[整层上设备](vulkan-whole-layer.md)里说的「共享 arena」，是它的等价但更小的做法：
+  共享 arena 仍然更干净，代价是要改四个 op 的区域分配。
+- **MTP 与本路径互斥**：draft 需要 host 侧的残差，而且要把递归状态退回去；设备上的状态
+  还不能回退，所以启用 MTP 时本路径被关闭（`session/qwen4_mtp.rs`）。
+
+## 数值边界
+
+设备链把递归层**合并成一次提交**之后，mixed 行与不合并时**逐位相同**
+（`qwen4.hc_mixed` 逐层对拍：10 个稠密层 × 13 次出现 = 130 次比较，max_abs = 0）——
+合并提交只是把两段录进同一条 command buffer，不动数字。
+
+设备链与「既有设备路径」（HC、注意力、MoE 都上设备，但没有整层提交）**并不逐位相同**
+（同一组比较，最大 max_abs = 5.145e-01，130 次里有 108 次不同）：两条路径在专家路由的
+边界上换掉了不同的专家，属于上面那条已知的分叉，不是链引入的新差异。
+
+与 host 的差异是既有的那一份：设备 HC 的 mix 是量化 GEMV、host 的是浮点 matmul，块输入差
+约 1 ulp；设备 MoE 的 int8 dot 的归约顺序也不同（2.6e-06）。逐层漂移：
+
+| 层 | CPU vs 设备链（max_abs） | CPU vs 仅设备 HC |
+| ---: | ---: | ---: |
+| 0 | 2.4e-07 | 2.4e-07 |
+| 1 | 1.7e-06 | 4.8e-07 |
+| 3 | 2.7e-06 | 4.8e-07 |
+| 4 | **4.0e-03** | 9.5e-07 |
+| 9 | 2.2e-02 | 3.2e-06 |
+
+第 4 层的跳变是 MoE 的 top-k 边界换掉了专家（量化边界上的不连续），与既有设备路径同源：
+设备链 = 设备 HC + 设备 MoE 的叠加，所以比「仅设备 HC」早几层翻转。
+
+**因此验收走统计口径**（`tools/oracle/qwen4/compare_moe_routing.py` 按 `(name, layer, step)`
+对拍），不要求整段文本逐字相同。
+
+## 真模型实测
+
+Qwen4-35B-A3B（ModelScope `unsloth` 的 Q8_0，两个分片 59,993,231,392 B），aarch64 +
+NVIDIA GB10 统一内存，16 线程，18 token 提示 + 32 token greedy。
+
+| 指标 | CPU | 设备链 | 差 |
+| --- | ---: | ---: | ---: |
+| prefill（18 行） | 0.90 s | 3.94 s | +338%（含 34.2 GB 权重上传 3–5 s） |
+| decode（31 次） | 2.72 s | 3.13 s | **+15%** |
+| 生成速度 | 11.4 t/s | 9.9 t/s | −13% |
+
+分段计时（每 token）：
+
+| 段 | CPU | 设备链 |
+| --- | ---: | ---: |
+| 注意力（host） | 24.9 ms | **3.5 ms** |
+| MoE（含设备尾提交 + host 共享专家） | 27.0 ms | 30.0 ms |
+| HC mix（host） | 11.4 ms | 0（设备） |
+| 词表投影（host） | 6.6 ms | 6.3 ms |
+| 其它（含每层的 head/tail 提交） | 0.8 ms | 39.2 ms |
+| forward wall | ~72 ms | 79–88 ms |
+
+**设备链把 host 的注意力段从 24.9 ms 压到 3.5 ms**（30/40 层是 GDN 递归层，现在在设备上，
+host 只剩 10 层稠密注意力的稀疏部分），但**端到端仍比 CPU 慢 15%**，账在三处：
+
+1. **设备做同样的活更慢**：设备侧 162 ms/forward，host 侧同样的活约 120 ms。差在
+   hyper-connection 的 mixer：单行 GEMV 撑不满设备，权重带宽只有 10.9 GB/s，而 host 的
+   16 线程浮点 matmul 是 27.2 GB/s（[层内 HC 设备化](vulkan-hc-layers.md)）。
+2. **每层两次提交的固定开销**：82 次提交 × ~0.2 ms ≈ 16 ms/token。
+3. **设备的读取仍在「空转」区间**：host 只在 10 层稠密注意力上做事，其余 30 层 host 全闲，
+   设备与 host 仍然交替。
+
+### 判决实验：合并提交不是瓶颈，布局才是
+
+递归层在 head 与 tail 之间 host 什么都不做，所以这两段可以进同一条 command buffer。
+实测（每层，aarch64 + GB10，16 线程）：
+
+| | 每层设备时间 | 提交数 |
+| --- | ---: | ---: |
+| 不合并（head + tail 两次提交） | ~1700 µs | 2 |
+| 合并（一次提交） | ~1650 µs | 1 |
+
+**合并只省了约 50 µs 一层（3%）**：提交开销不是主因，设备那 1.65 ms 是真活。
+（墙钟仍有 6% 的差别：78.5 → 73.8 ms/token，decode 1.063 → 1.025 s，因为整条 forward
+的提交数少了。合并因此是默认开的，`RMI_QWEN4_VULKAN_CHAIN_MERGE=0` 可以关掉。）
+
+分层速率（每层的字节 ÷ 设备时间）：
+
+| 段 | 字节/层 | 设备 | host |
+| --- | ---: | ---: | ---: |
+| HC mixer（两次 mix） | 8.4 MB | **15.6 GB/s** | 27.2 GB/s |
+| GDN 的三个投影 | 33.7 MB | ~47 GB/s | ~40 GB/s |
+| 路由专家（已经 flat 布局） | 25.2 MB | ~63 GB/s | 12.5 GB/s |
+
+**设备最差的一段是 HC mixer**：它比 host 还慢一倍，而它正是 block 布局的受害者
+（见上面的「设备的账」）。专家投影已经用 flat 布局拿到了 63 GB/s，HC mixer 与 GDN 还在
+block 布局里 → 下一步是布局，不是提交结构，也不是共享专家。
+
+### 设备的账：每 token 2.49 GB，只跑出 35 GB/s
+
+| 读什么 | 每层 | 层数 | 每 token |
+| --- | ---: | ---: | ---: |
+| GDN 的三个投影（qkv 2048×8192、gate 2048×4096、out 4096×2048） | 33.7 MB | 30 | 1011 MB |
+| 路由专家（8 个专家 × 3 个投影，width 2048、expert_ff 512） | 25.2 MB | 41 | 1033 MB |
+| HC mixer（down/up/inject，两次 mix） | 8.4 MB | 41 | 344 MB |
+| 注意力投影（q/k/v/o） | 13.6 MB | 10 | 136 MB |
+| **合计** | | | **2.49 GB** |
+
+设备约 70 ms/token → **35 GB/s**；host 读同样的字节用 63.4 ms → 39 GB/s（host 卡在
+反量化与浮点乘加上）。DRAM 的上限是 250 GB/s（带宽探针），专家投影在 DRAM 上实测 148 GB/s
+→ **设备只用掉 14~24%**。
+
+GPU-TRACE 说这不是唤醒：`queue_submit` 只有 15 µs，`wait_for_fences`（设备在跑）是
+1.64 ms/submission。
+
+**根因是布局**：路由专家的投影用 **flat 布局**（量化值一段、scale 另一段），而 **GDN
+（最大的单项）、HC mixer、注意力投影都还在 block 布局**——Q8_0 的 block 是 34 字节
+（2 字节 scale + 32 字节 int8），warp 的一次读跨 8~9 条 cache line 只用掉 128 字节，
+内存系统要服务 9 倍的流量。flat 布局在专家投影上已经量到 1.7~2.9×。
+下一步见 [TODO](../../docs/develop/TODO.md) 的「稠密投影还在 block 布局」那一条。
+
+### 判决实验：稠密投影的 flat 布局
+
+仓库里已经有三种 Q8_0 布局，稠密投影的判决就是在它们之间选：
+
+| 布局 | 读取分解 | 归约顺序 | 状态 |
+| --- | --- | --- | --- |
+| native（ggml 的） | 一 lane 一行 | 保序 | 稠密投影在用 |
+| transposed（`q8_layout`） | 一 lane 一行 | **保序**（与 host 逐位相同） | 已有，`RMI_GPU_Q8_TRANSPOSED=1` |
+| flat（`q8_layout`） | 一 warp 一行 | **变序** | 专家在用，稠密投影新接 |
+
+三种布局在同一份权重、同一份激活、同一个量化 kernel 上量（`qwen4_dense_layouts_on_the_model_shapes`，
+GB10，16 线程，rows=1）：
+
+| 形状 | 用在哪 | native | transposed | **flat** | flat 的优势 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 2048→8192 | GDN qkv | 148.7 | 224.1 | **345.7 GB/s** | 2.3× |
+| 2048→4096 | GDN gate | 108.3 | 155.4 | **304.2** | 2.8× |
+| 4096→2048 | GDN out | 96.9 | 88.6 | **294.1** | 3.0× |
+| 2048→4096 | 注意力 q | 107.1 | 154.8 | **292.8** | 2.7× |
+| 2048→512 | 注意力 k/v | **61.9** | 19.6 | 60.6 | 0.98× |
+| 8192→256 | HC mixer 的 down | **73.9** | 11.7 | 64.1 | 0.87× |
+| 256→8192 | HC mixer 的 up | 104.8 | 124.5 | **122.6** | 1.17× |
+
+三件事由此确定：
+
+1. **flat 赢在行够长、输出够多的地方**（GDN 的三个投影与注意力的 q），输在输出行少的
+   地方（HC 的 low-rank 投影只有 256 行、注意力 k/v 只有 512 行）→ **按形状选**，不是
+   一刀切。规则写在 `qwen4_flat::flat_layout`：`n_in >= 2048 && n_out >= 1024`。
+2. **保序的那条路（transposed）不够快**：0.66~1.13×，在 8192→256 上塌到 11.7 GB/s。
+   它逐位相同，但稠密投影要的不是逐位相同，是带宽。
+3. **变序的代价是 1.2e-6**（与 host 的 max_abs，专家路径的 2.6e-06 同级）。
+
+#### 接进去的东西
+
+- 新文件 `src/vulkan/ops/qwen4_flat.rs`：**flat 变体函数** `FlatProjection::record`，
+  独立于共用的 `q8_matmul`（`q8_matmul` / `record_weight_matmul_rows` 被 8 个模块
+  引用，语义一个字没动）。
+- 权重在**上传时**由 host 侧重排（`flatten_q8_0_rows_into`），设备上**只留一份**
+  （flat 版替掉 block 版，不是两份并存）；GGUF 一个字节不动。
+- 开关：`RMI_QWEN4_VULKAN_FLAT=1` 强制 flat、`0` 强制 block，不设则按形状选。
+- `Qwen3Ops::shared_shader`：同一个 shader 在一个 arena 里只编译一次。Qwen4 有 90 个
+  flat 投影，逐个编译会把 prefill 拖慢 1.4 s。
+
+#### 验收
+
+| | prefill | decode |
+| --- | ---: | ---: |
+| native 布局 | 3.65–4.36 s | 1.011–1.035 s |
+| **flat 布局** | 3.67–3.69 s | **0.941–0.962 s** |
+
+decode 快 6.6%（每层设备时间 1535–1595 µs → 1242–1389 µs），prefill 持平。
+
+（与 main 合并之后重测：block 1.027–1.032 s，flat 0.959–0.966 s，prefill 3.63–3.69 s。）
+
+- **行为口径**：八个问题（首都、算术、自我介绍、法国首都、化学式、一周几天、平方、
+  只答城市名），两种布局**全部答对**。其中六个的文本逐字相同；自我介绍与法国首都两个
+  的**措辞不同**（变序布局不保证逐字相同，这是它换来的带宽），但答案都对。
+  CPU 路径的文本与两条设备路径都不同——那是设备链**既有**的分叉（HC 1 ulp + MoE top-k
+  翻转），与布局无关。
+- **统计口径**（`qwen4.hc_mixed` 逐层，10 个稠密层 × 13 次出现 = 130 次比较，每次取
+  max_abs）：
+
+  | 对比 | 中位 | 均值 | 最大 |
+  | --- | ---: | ---: | ---: |
+  | CPU vs native（设备链**既有**漂移） | 7.280e-02 | 1.587e-01 | 1.688e+00 |
+  | CPU vs flat | **6.390e-02** | **1.483e-01** | 1.262e+00 |
+  | native vs flat | 6.401e-02 | 1.288e-01 | 7.937e-01 |
+
+  flat 与 CPU 的偏差与 block 路径**同级**（中位与均值都略小，最大也小）——flat 没有引入
+  额外的数值漂移。这一组数字在**与 main 合并前后逐位相同**，说明合并没有动过数值。
+
+#### 还没接的
+
+HC mixer 的两个投影（down 8192→256、up 256→8192）按形状规则留在 block 布局：down 的
+flat 慢 15%，up 快 17% 但行太短。HC mixer 仍是设备上最差的一段（15.6 GB/s），它要的
+不是布局而是别的东西 —— 256 行输出撑不满设备，共享专家上设备后可以让多个递归层进同
+一条 command buffer。
+
+## 还没做到的
+
+1. **一次提交覆盖多层**。现在的两次提交是 host 的稀疏注意力切出来的：Q/K/V 要回 host 做
+   归一化、RoPE、KV cache 与选块后的归约，专家的输出要回 host 加共享专家。
+   把这两块搬到设备上（[整层上设备](vulkan-whole-layer.md)的第 3、4 步）之后，连续多层才能
+   进同一条 command buffer，设备的读取才能离开「空转」区间。
+   **这是下一步，也是唯一能兑现「一次提交覆盖多层」的那一步。**
+2. **共享 arena**。现在三个 runtime 各有一块 arena，交接用设备内的 buffer copy。
+   共享 arena（像 Qwen3.5 的 `Qwen35ArenaLayout`）更干净，但要改四个 op 的区域分配。
+3. **递归状态的回退**，也就是与 MTP 的互斥。两条硬约束：
+   (1) 残差在设备上，而 MTP 的草稿要从 host 残差取上一行的 hidden
+   （`session/qwen4_mtp.rs` 读 `scratch.qwen4.hc_res`，链式路径下 host 那份是陈旧的）；
+   (2) 设备的 `conv_state` / `ssm_state` 随 `record` 就地推进，没有影子也没有回退路径，
+   而投机验证失败要能退回去。host 侧有 `scratch.conv_states` / `ssm_states` 且每 chunk
+   clone 一份快照。
+   另有一条设计约束（不阻塞解锁，但决定实现形态）：专家选择也在设备上，回退时的重放
+   必须留在设备上做。
+   Qwen3.5 侧零件现成：`commit_shadow_recurrent_state`（`src/vulkan/qwen35.rs:191`）、
+   `restore_recurrent_state`（同文件 3048）、`TokenCommitState`（`src/compute/state.rs:3`）、
+   recurrent capture（qwen35.rs 的 `capture_qkv/z/beta/alpha`）。
+   **前提**：MTP 的验证本质是在设备上重放若干层，所以链式必须支持「从某个状态重放」，
+   而这要求状态、投影捕获与回放缓冲在同一块 arena 里 —— 也就是共享 arena。
+   解锁顺序与验收见 [TODO-069](../../docs/develop/TODO.md)。
+4. **稀疏注意力的块选择**仍在 host，块数每个 token 不同，host 与设备要按同样的规则算。
+
+## 复现入口
+
+```bash
+# 设备链（一次提交覆盖一层）
+RMI_QWEN4_VULKAN_CHAIN=1 <cli> --model <gguf> --prompt '你好，请介绍一下你自己。' \
+  --max-tokens 32 --temp 0 --compute auto --max-context 128 --threads 16
+
+# 提交数与每次提交的分解
+RUST_GPU_SUBMIT_TRACE=1 <cli> --model <gguf> --max-tokens 2 --compute auto
+
+# host 侧的分账（注意力 / MoE / HC / 词表投影）
+RMI_QWEN4_STAGE_TRACE=1 <cli> --model <gguf> --prompt '你好' --max-tokens 32 --compute cpu
+
+# 逐层 mixed 行对拍（CPU vs 设备链）
+RMI_PARITY_TRACE=$OUT/cpu.jsonl RMI_PARITY_FILTER=qwen4.hc_mixed \
+  <cli> --model <gguf> --prompt '你好' --max-tokens 1 --compute cpu
+RMI_QWEN4_VULKAN_CHAIN=1 RMI_PARITY_TRACE=$OUT/chain.jsonl RMI_PARITY_FILTER=qwen4.hc_mixed \
+  <cli> --model <gguf> --prompt '你好' --max-tokens 1 --compute auto
+```
+
+trace 文件是追加写的，多轮对照前先删掉输出目录。

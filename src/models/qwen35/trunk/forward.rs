@@ -714,28 +714,38 @@ impl<'a> super::weights::HybridTrunk<'a> {
         // dot product.
         #[cfg(feature = "vulkan")]
         let projected_on_device = {
-            let attention = scratch
+            // The device chain projects the layer as part of the layer's
+            // head submission, so the values are already in the buffers.
+            if scratch
                 .qwen4
-                .as_mut()
-                .and_then(|qwen4| qwen4.vulkan_attn.as_mut());
-            match attention {
-                Some(attention) => match attention.project(
-                    il,
-                    n_tokens,
-                    input,
-                    &mut scratch.q_buf[..n_tokens * q_dim],
-                    &mut scratch.k_buf[..n_tokens * k_dim],
-                    &mut scratch.v_buf[..n_tokens * v_dim],
-                ) {
-                    Ok(()) => true,
-                    Err(error) => {
-                        // The host can always do the projection, so a
-                        // device failure is a fallback, not an error.
-                        attention.disable(&error);
-                        false
-                    }
-                },
-                None => false,
+                .as_ref()
+                .is_some_and(|qwen4| qwen4.chain_projected)
+            {
+                true
+            } else {
+                let attention = scratch
+                    .qwen4
+                    .as_mut()
+                    .and_then(|qwen4| qwen4.vulkan_attn.as_mut());
+                match attention {
+                    Some(attention) => match attention.project(
+                        il,
+                        n_tokens,
+                        input,
+                        &mut scratch.q_buf[..n_tokens * q_dim],
+                        &mut scratch.k_buf[..n_tokens * k_dim],
+                        &mut scratch.v_buf[..n_tokens * v_dim],
+                    ) {
+                        Ok(()) => true,
+                        Err(error) => {
+                            // The host can always do the projection, so a
+                            // device failure is a fallback, not an error.
+                            attention.disable(&error);
+                            false
+                        }
+                    },
+                    None => false,
+                }
             }
         };
         #[cfg(not(feature = "vulkan"))]
