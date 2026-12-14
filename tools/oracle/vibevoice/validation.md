@@ -225,7 +225,7 @@ VibeVoice ASR: 60.00s audio, 21 chunks in 956.76s (transcribe 955.91s, RTF 15.93
  Speaker 0:Why Voice 发布了新模型？ Why Voice ASR 可以端到端同时实现 diarization 和 transcription 的功能。 Why Voice 这
 ```
 
-默认路径（带噪声）因为 CLI 拿不到 `--seed`（见 §8 问题 2），两次跑可能差一个空格。
+默认路径（带噪声）因为两个入口都拿不到 `--seed`（见 §8 问题 2），两次跑可能差一个空格。
 
 ## 6. HTTP 入口
 
@@ -286,7 +286,7 @@ Please transcribe the following audios streamingly with these keys: speaker, con
 | # | 问题 | 证据 | 处理 |
 |---|---|---|---|
 | 1 | `vibevoice_llm_oracle.py` 的 `sys.path` 指向 `tools/` 而非仓库根，oracle 根本 import 不了 | `ModuleNotFoundError: No module named 'tools'` | 已修（parents[2] → parents[3]） |
-| 2 | CLI 的 `--seed` 被 Z-Image 的校验规则挡掉（`z_image_cli_options`），所以 `TranscribeOptions.seed` 从 CLI 永远走不到，latent 噪声的 RNG 永远是熵种子 | `--seed 7` → `--seed requires Z-Image components, --tts or --tts-model` | 记录在案；噪声采样本身与官方同分布（`fix_std/0.8` 的 per-window 标量 × per-element 正态），不影响对拍结论；可复现走 `VIBEVOICE_ASR_DETERMINISTIC=1` |
+| 2 | CLI 的 `--seed` 被 Z-Image 的校验规则挡掉（`z_image_cli_options`），HTTP 端也没有这个字段，所以 `TranscribeOptions.seed` 从两个入口都永远走不到，latent 噪声的 RNG 永远是熵种子 | `--seed 7` → `--seed requires Z-Image components, --tts or --tts-model` | 记录在案；噪声采样本身与官方同分布（`fix_std/0.8` 的 per-window 标量 × per-element 正态），不影响对拍结论；可复现走 `VIBEVOICE_ASR_DETERMINISTIC=1` |
 | 3 | `--language` 被静默忽略 | 见 §7 | 文档修正 |
 | 4 | MODEL_LIST 指向 `microsoft/VibeVoice-ASR`（非流式），但仓库实现只适配 `VibeVoice-ASR-Streaming-7B` | 见 §10 | 本轮**已适配非流式**（§10），MODEL_LIST 三个仓库都列 |
 | 5 | `docs/usage/vibevoice.md` 里的 mmproj 精度写成 F16（转换器出的是 BF16）、入口路径写成 `src/app/vibevoice.rs`（实际是 `src/app/asr/vibevoice.rs`）、`docs/REFERENCE_IMPLEMENTATIONS.md` 少了 `develop/` | 逐条比对 | 文档修正 |

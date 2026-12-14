@@ -91,9 +91,9 @@ VibeVoice ASR 的 mmproj 通过 `general.architecture` = `clip` +
 > （见 §4）。官方实现也没有语言开关，多语种靠模型自身能力。
 >
 > `--seed` 也用不上：CLI 的 `--seed` 被 Z-Image 的校验规则挡掉
-> （`src/app/cli/options.rs:656-668`），所以声学 latent 的高斯噪声永远取熵种子，
-> 同一段音频两次跑可能差一个空格。要可复现请设 `VIBEVOICE_ASR_DETERMINISTIC=1`
-> （不加噪声）。
+> （`src/app/cli/options.rs:665`），HTTP 端没有这个字段，所以**两个入口都拿不到
+> seed**，声学 latent 的高斯噪声永远取熵种子，同一段音频两次跑可能差一个空格。
+> 要可复现请设 `VIBEVOICE_ASR_DETERMINISTIC=1`（不加噪声）。
 
 ### HTTP
 
@@ -219,7 +219,7 @@ processor 的输出逐位一致（f32 舍入级）。详见
 | 缺 `--audio` | 推理前报错：`VibeVoice ASR requires --audio` |
 | `--audio` 格式 | 只支持 RIFF/WAVE（PCM16）；MP3 需先转 WAV |
 | `--language` | 被静默忽略（见 §2） |
-| `--seed` | 被 CLI 校验挡掉（见 §2） |
+| `--seed` | CLI 被校验挡掉、HTTP 没有该字段，两个入口都拿不到（见 §2） |
 | HTTP | 已接入 `/v1/audio/transcriptions[_json]`（见 §2 的 HTTP 段） |
 | 非流式 checkpoint | **已支持**（本轮新加，见 §4、§5） |
 | 流式 | `transcribe_streaming` 是流式；chunk window + lookahead 由 metadata 决定 |
