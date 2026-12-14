@@ -12790,6 +12790,36 @@ fn check_attention_scores_f32_one_order(
         .map_err(|error| error.to_string())?[0];
     let scale = 1.0 / (HEAD_DIM as f32).sqrt();
     let expected = crate::ops::dot_f32(&query, &key, HEAD_DIM) * scale;
+    // TEMPORARY: the CPU's tree, spelled out on the host.
+    {
+        let mut lanes = [0.0f32; 8];
+        let mut index = 0;
+        while index + 8 <= HEAD_DIM {
+            for lane in 0..8 {
+                lanes[lane] = query[index + lane].mul_add(key[index + lane], lanes[lane]);
+            }
+            index += 8;
+        }
+        let low = lanes[4] + lanes[0];
+        let middle = lanes[5] + lanes[1];
+        let upper_low = lanes[6] + lanes[2];
+        let upper_high = lanes[7] + lanes[3];
+        let tree = ((low + middle) + (upper_low + upper_high)) * scale;
+        eprintln!(
+            "[tree] gpu={} cpu_dot={} host_tree={} cpu_bits={:#010x} scalar={} avx2fma={}",
+            actual,
+            expected,
+            tree,
+            expected.to_bits(),
+            crate::ops::scalar_mode(),
+            crate::ops::has_avx2_fma()
+        );
+        eprintln!(
+            "[tree] cpu_dot_raw={} host_tree_raw={}",
+            expected / scale,
+            tree / scale
+        );
+    }
     let name = if cpu_order {
         "attention_score_reduction_f32_cpu_order"
     } else {

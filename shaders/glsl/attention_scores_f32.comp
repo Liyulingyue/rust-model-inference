@@ -69,10 +69,10 @@ void main() {
         //
         // The CPU's `dot_f32_avx2` keeps eight `__m256` accumulators, folds
         // them with `_mm256_fmadd_ps`, and reduces them with `hsum_ps`, whose
-        // order is `((L4 + L0) + (L5 + L1)) + (L7 + L3)`. Reproducing that
-        // order is what makes the score bitwise equal to the CPU's: the
-        // compensated sum below is the more accurate of the two, but "more
-        // accurate" is not "the same number".
+        // order is `((L4 + L0) + (L5 + L1)) + ((L6 + L2) + (L7 + L3))`.
+        // Reproducing that order is what makes the score bitwise equal to
+        // the CPU's: the compensated sum below is the more accurate of the
+        // two, but "more accurate" is not "the same number".
         float lanes[8];
         for (uint lane = 0u; lane < 8u; lane++) {
             lanes[lane] = 0.0;
@@ -87,10 +87,13 @@ void main() {
                 }
             }
         }
+        // `hsum_ps` folds the upper half onto the lower one lane by lane,
+        // then adds the two pairs: `((L4+L0) + (L5+L1)) + ((L6+L2) + (L7+L3))`.
         precise float low = lanes[4] + lanes[0];
         precise float middle = lanes[5] + lanes[1];
-        precise float high = lanes[7] + lanes[3];
-        precise float sum = (low + middle) + high;
+        precise float upper_low = lanes[6] + lanes[2];
+        precise float upper_high = lanes[7] + lanes[3];
+        precise float sum = (low + middle) + (upper_low + upper_high);
         // The CPU adds the elements past the last full vector to the reduced
         // sum, not to a lane.
         for (uint dimension = pc.head_dim & ~7u; dimension < pc.head_dim; dimension++) {
