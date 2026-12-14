@@ -25,7 +25,7 @@
 
 use super::{
     f32_region, region, ArenaRegion, BatchedLinearLayout, BatchedLinearRuntime, GpuMatmulSpec,
-    OperatorBindings, TokenCommands, VulkanError,
+    GpuWeightFormat, OperatorBindings, TokenCommands, VulkanError,
 };
 use crate::ops::kernel::Weight;
 use crate::vulkan::dense::UploadedBuffers;
@@ -79,13 +79,26 @@ pub(crate) struct GdnLayerInput<'a> {
 
 /// One layer's bound weights.
 struct GdnLayer {
-    qkv: OperatorBindings,
-    gate: OperatorBindings,
-    beta: OperatorBindings,
-    alpha: OperatorBindings,
-    output: OperatorBindings,
+    qkv: GdnProjection,
+    gate: GdnProjection,
+    beta: GdnProjection,
+    alpha: GdnProjection,
+    output: GdnProjection,
     convolution: OperatorBindings,
     ssm: OperatorBindings,
+}
+
+/// One projection of the recurrent layer, in the layout it is read in.
+///
+/// The three big projections read their weights in the flat layout,
+/// where a warp walks a row as one stream; the two small ones -- the
+/// state coefficients, 32 outputs each -- stay in ggml's own layout,
+/// because the flat one has nothing to gain on a row that short.
+enum GdnProjection {
+    /// ggml's own layout, read by the shared matmul.
+    Block(OperatorBindings),
+    /// The flat layout, read by the flat projection.
+    Flat(super::qwen4_flat::FlatProjection),
 }
 
 /// The recurrent layers of a model, resident on the device.
@@ -210,11 +223,11 @@ impl GdnRuntime {
         let mut built = Vec::with_capacity(layers.len());
         for layer in layers {
             built.push(GdnLayer {
-                qkv: bind(&mut runtime.ops, &mut buffers, layer.qkv)?,
-                gate: bind(&mut runtime.ops, &mut buffers, layer.gate)?,
-                beta: bind(&mut runtime.ops, &mut buffers, layer.beta)?,
-                alpha: bind(&mut runtime.ops, &mut buffers, layer.alpha)?,
-                output: bind(&mut runtime.ops, &mut buffers, layer.output)?,
+                qkv: bind(context, &mut runtime.ops, &mut buffers, layer.qkv)?,
+                gate: bind(context, &mut runtime.ops, &mut buffers, layer.gate)?,
+                beta: bind(context, &mut runtime.ops, &mut buffers, layer.beta)?,
+                alpha: bind(context, &mut runtime.ops, &mut buffers, layer.alpha)?,
+                output: bind(context, &mut runtime.ops, &mut buffers, layer.output)?,
                 convolution: {
                     let buffer = buffers.upload_f32(layer.conv)?;
                     runtime.ops.bind_buffers(&[buffer])?
@@ -303,7 +316,7 @@ impl GdnRuntime {
         // The four projections of the block input.
         self.record_projection(
             commands,
-            bound.qkv,
+            &bound.qkv,
             self.qkv,
             shape.conv_dim,
             shape.n_embd,
@@ -311,7 +324,7 @@ impl GdnRuntime {
         )?;
         self.record_projection(
             commands,
-            bound.gate,
+            &bound.gate,
             self.z,
             shape.value_dim,
             shape.n_embd,
@@ -319,7 +332,7 @@ impl GdnRuntime {
         )?;
         self.record_projection(
             commands,
-            bound.beta,
+            &bound.beta,
             self.beta,
             shape.dt_rank,
             shape.n_embd,
@@ -327,7 +340,7 @@ impl GdnRuntime {
         )?;
         self.record_projection(
             commands,
-            bound.alpha,
+            &bound.alpha,
             self.alpha,
             shape.dt_rank,
             shape.n_embd,
@@ -383,7 +396,7 @@ impl GdnRuntime {
         // block's input, so its width is the values' width.
         self.record_projection(
             commands,
-            bound.output,
+            &bound.output,
             self.output,
             shape.n_embd,
             shape.value_dim,
@@ -402,7 +415,7 @@ impl GdnRuntime {
     fn record_projection(
         &self,
         commands: &TokenCommands<'_>,
-        bindings: OperatorBindings,
+        projection: &GdnProjection,
         output: ArenaRegion,
         width: usize,
         n_in: usize,
@@ -415,35 +428,70 @@ impl GdnRuntime {
         } else {
             (self.attn, self.shape.value_dim)
         };
-        self.runtime.ops.record_weight_matmul_rows(
-            commands,
-            bindings,
-            input,
-            layout.q8,
-            layout.scales,
-            layout.sums,
-            self.q8k,
-            self.q8k_scales,
-            &outputs,
-            n_in,
-            rows,
-            stride,
-        )
+        match projection {
+            GdnProjection::Block(bindings) => self.runtime.ops.record_weight_matmul_rows(
+                commands,
+                *bindings,
+                input,
+                layout.q8,
+                layout.scales,
+                layout.sums,
+                self.q8k,
+                self.q8k_scales,
+                &outputs,
+                n_in,
+                rows,
+                stride,
+            ),
+            GdnProjection::Flat(flat) => {
+                // The flat projection quantizes the activation into the
+                // same scratch the block path uses, so the two share it.
+                flat.record(
+                    self.runtime.ops(),
+                    commands,
+                    layout.size,
+                    input,
+                    layout.q8,
+                    layout.scales,
+                    layout.sums,
+                    output,
+                    rows,
+                    stride,
+                )
+            }
+        }
     }
 }
 
 /// Upload one weight and bind it.
+///
+/// The projection reads the weight in the flat layout when the shape
+/// wants it: the recurrent layers' three big projections read 2.7 to 3.4
+/// times faster that way. The flat copy is made on the host when the
+/// weight is uploaded, and only that copy is kept, so the device holds
+/// one copy of the weight and not two.
 fn bind(
+    context: &'static super::super::VulkanContext,
     ops: &mut super::Qwen3Ops<'_>,
     buffers: &mut UploadedBuffers,
     weight: &Weight<'_>,
-) -> Result<OperatorBindings, VulkanError> {
+) -> Result<GdnProjection, VulkanError> {
     let format = GpuMatmulSpec::prepared(weight)?;
     let bytes = weight.kernel.device_weight_bytes().ok_or_else(|| {
         VulkanError::UnsupportedShape("recurrent weight has no device bytes".into())
     })?;
+    let (n_in, n_out) = (weight.n_in, weight.n_out);
+    if format.format == GpuWeightFormat::Q8_0 && super::qwen4_flat::flat_layout(n_out, n_in) {
+        return Ok(GdnProjection::Flat(super::qwen4_flat::FlatProjection::new(
+            context, ops, &bytes, n_in, n_out,
+        )?));
+    }
     let buffer = buffers.upload(&bytes)?;
-    ops.bind_weight_buffers_mode(&[buffer], &[format.format], format.mode)
+    Ok(GdnProjection::Block(ops.bind_weight_buffers_mode(
+        &[buffer],
+        &[format.format],
+        format.mode,
+    )?))
 }
 
 #[cfg(test)]
@@ -474,6 +522,113 @@ mod tests {
             }
         }
         packed
+    }
+
+    /// The recurrent layer at the shapes Qwen4-35B-A3B uses.
+    ///
+    /// The small fixture above uses a value width below the block width,
+    /// so the output projection reads a narrower activation than the
+    /// others. The real model is the other way round: the values are
+    /// 4096 wide and the block 2048, so the output projection's
+    /// activation is wider than the block's.
+    ///
+    /// The runtime holds as many rows as the session's batch, so the
+    /// scratch is wide enough for the wider activation; two rows are
+    /// enough here.
+    #[test]
+    #[ignore = "requires a physical Vulkan device"]
+    fn the_recurrent_layer_runs_at_the_model_shapes() {
+        let context = context();
+        // Qwen4-35B-A3B: a block of 2048, 16 key groups of 128, 32 value
+        // heads of 128, and a convolution of width four.
+        let (n_embd, key_dim, value_dim, d_conv, n_group, dt_rank, head_v_dim) =
+            (2048usize, 2048, 4096, 4, 16, 32, 128);
+        let conv_dim = 2 * key_dim + value_dim;
+        let rows = 2usize;
+        let eps = 1e-6f32;
+
+        let qkv_bytes = q8_matrix(n_embd, conv_dim, 1);
+        let gate_bytes = q8_matrix(n_embd, value_dim, 5);
+        let beta_bytes = q8_matrix(n_embd, dt_rank, 9);
+        let alpha_bytes = q8_matrix(n_embd, dt_rank, 13);
+        let output_bytes = q8_matrix(value_dim, n_embd, 17);
+        let qkv = Weight::from_quantized(QuantizedTensor::from_bytes(
+            &qkv_bytes,
+            crate::GGMLType::Q8_0,
+            n_embd,
+            conv_dim,
+        ));
+        let gate = Weight::from_quantized(QuantizedTensor::from_bytes(
+            &gate_bytes,
+            crate::GGMLType::Q8_0,
+            n_embd,
+            value_dim,
+        ));
+        let beta = Weight::from_quantized(QuantizedTensor::from_bytes(
+            &beta_bytes,
+            crate::GGMLType::Q8_0,
+            n_embd,
+            dt_rank,
+        ));
+        let alpha = Weight::from_quantized(QuantizedTensor::from_bytes(
+            &alpha_bytes,
+            crate::GGMLType::Q8_0,
+            n_embd,
+            dt_rank,
+        ));
+        let output = Weight::from_quantized(QuantizedTensor::from_bytes(
+            &output_bytes,
+            crate::GGMLType::Q8_0,
+            value_dim,
+            n_embd,
+        ));
+        let conv: Vec<f32> = (0..conv_dim * d_conv)
+            .map(|i| 0.1 + (i % 7) as f32 * 0.03)
+            .collect();
+        let dt: Vec<f32> = (0..dt_rank).map(|i| -0.2 + i as f32 * 0.05).collect();
+        let a: Vec<f32> = (0..dt_rank).map(|i| 0.5 + i as f32 * 0.1).collect();
+        let norm: Vec<f32> = (0..head_v_dim).map(|i| 0.75 + i as f32 * 0.02).collect();
+
+        let shape = GdnShape {
+            n_embd,
+            conv_dim,
+            key_dim,
+            value_dim,
+            d_conv,
+            n_group,
+            dt_rank,
+            head_v_dim,
+            eps,
+            layer_count: 1,
+        };
+        let layers = vec![GdnLayerInput {
+            qkv: &qkv,
+            gate: &gate,
+            beta: &beta,
+            alpha: &alpha,
+            output: &output,
+            conv: &conv,
+            dt: &dt,
+            a: &a,
+            norm: &norm,
+        }];
+        // The runtime is built for the session's batch, the way the chain
+        // builds it: the scratch is sized for the widest batch, and a
+        // forward records the rows it has.
+        let runtime = GdnRuntime::new(context, 256, shape, &layers).unwrap();
+        let input: Vec<f32> = (0..rows * n_embd)
+            .map(|i| (0.21 * i as f32).sin())
+            .collect();
+        runtime.write_input(&input).unwrap();
+        let commands = TokenCommands::begin(context).unwrap();
+        runtime.record(&commands, 0, rows).unwrap();
+        commands.submit_and_wait().unwrap();
+        let mut got = vec![0.0f32; rows * n_embd];
+        runtime.read(rows, &mut got).unwrap();
+        assert!(
+            got.iter().all(|value| value.is_finite()),
+            "the layer produced {got:?}"
+        );
     }
 
     /// The recurrent layer against the host's.

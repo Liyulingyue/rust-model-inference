@@ -84,6 +84,42 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       **关联**：[设备链](../../tools/oracle/qwen4/vulkan-chain.md)、
       [路由专家上设备](../../tools/oracle/qwen4/vulkan-moe.md#算子还差多少)。
 
+- [x] **Qwen4 的稠密投影换 flat 布局：GDN 的三个投影与注意力的 q 快 2.3~3.0×** —
+      2026-12-12（设备链，aarch64 + GB10 统一内存，16 线程，Qwen4-35B-A3B Q8_0）。
+      **判决实验**：仓库里本来就有三种 Q8_0 布局 —— native（保序）、transposed
+      （**保序**，与 host 逐位相同，`RMI_GPU_Q8_TRANSPOSED=1`）、flat（**变序**，
+      一 warp 一行，专家在用）。同一份权重、同一份激活、同一个量化 kernel 上量：
+
+      | 形状 | 用在哪 | native | transposed | flat |
+      | --- | --- | ---: | ---: | ---: |
+      | 2048→8192 | GDN qkv | 148.7 | 224.1 | **345.7 GB/s** |
+      | 2048→4096 | GDN gate | 108.3 | 155.4 | **304.2** |
+      | 4096→2048 | GDN out | 96.9 | 88.6 | **294.1** |
+      | 2048→4096 | 注意力 q | 107.1 | 154.8 | **292.8** |
+      | 2048→512 | 注意力 k/v | **61.9** | 19.6 | 60.6 |
+      | 8192→256 | HC mixer 的 down | **73.9** | 11.7 | 64.1 |
+      | 256→8192 | HC mixer 的 up | 104.8 | 124.5 | **122.6** |
+
+      三个结论：(1) flat 赢在行够长、输出行够多的地方，输在输出行少的地方 → **按形状
+      选**（`qwen4_flat::flat_layout`：`n_in >= 2048 && n_out >= 1024`），HC mixer 与
+      注意力 k/v 留在 block 布局；(2) **保序的那条路（transposed）不够快**（0.66~1.13×，
+      在 8192→256 上塌到 11.7 GB/s）—— 稠密投影要的不是逐位相同，是带宽；(3) 变序的
+      代价是 **1.2e-6**（与 host 的 max_abs，与专家路径的 2.6e-06 同级）。
+      **做了什么**：新增 `src/vulkan/ops/qwen4_flat.rs` 的**隔离变体函数**
+      `FlatProjection::record`（共用的 `q8_matmul` / `record_weight_matmul_rows` 被 8 个
+      模块引用，语义一个字没动）；权重在**上传时**由 host 侧重排，设备上**只留一份**
+      （flat 版替掉 block 版），GGUF 一个字节不动；开关 `RMI_QWEN4_VULKAN_FLAT=1` 强制
+      flat、`0` 强制 block、不设按形状选；`Qwen3Ops::shared_shader` 让同一个 shader 在
+      一个 arena 里只编译一次（Qwen4 有 90 个 flat 投影，逐个编译会把 prefill 拖慢 1.4 s）。
+      **验收**：decode 1.011–1.035 s → **0.941–0.962 s**（快 6.6%），prefill 持平；
+      四个问题（首都、算术、自我介绍、法国首都）flat 与 native 设备链**文本完全一致**、
+      都正确回答；统计口径（`qwen4.hc_mixed` 逐层三方对拍）CPU vs flat 的中位漂移
+      1.072e-01，**比既有的 CPU vs native（1.631e-01）还小** → 没有引入额外漂移。
+      **剩下的**：HC mixer 的两个投影留在 block 布局（down 的 flat 慢 15%），而 HC mixer
+      仍是设备上最差的一段（15.6 GB/s）——它缺的不是布局，是输出行少撑不满设备，要靠
+      共享专家上设备后把多个递归层合进一条 command buffer。
+      **关联**：[设备链](../../tools/oracle/qwen4/vulkan-chain.md#判决实验稠密投影的-flat-布局)。
+
 - [ ] **把 Qwen4 的稀疏注意力搬上设备：这是「一次提交覆盖多层」的前提** —
       设备链已经是每层两次提交，而这两次是 host 的稀疏注意力切出来的：Q/K/V 要回
       host 做归一化、RoPE、KV cache 与选块后的归约，专家的输出要回 host 加共享专家。

@@ -2,6 +2,7 @@
 mod bandwidth;
 mod cached_attention;
 pub(crate) mod qwen4_attn;
+pub(crate) mod qwen4_flat;
 pub(crate) mod qwen4_gdn;
 pub(crate) mod qwen4_hc;
 pub(crate) mod qwen4_moe;
@@ -4451,6 +4452,9 @@ pub(crate) struct Qwen3Ops<'a> {
     descriptor_pool: vk::DescriptorPool,
     arena_bindings: OperatorBindings,
     pipelines: Vec<vk::Pipeline>,
+    /// The pipelines of the shaders a model uses more than once, by the
+    /// shader's bytes.
+    shared_shaders: HashMap<Vec<u8>, usize>,
     weight_only_pipeline: usize,
     rms_norm_fast_pipeline: usize,
     q8_tiled: bool,
@@ -4767,6 +4771,7 @@ impl<'a> Qwen3Ops<'a> {
             arena_bindings,
             trellis: Default::default(),
             pipelines,
+            shared_shaders: HashMap::new(),
             weight_only_pipeline: WEIGHT_ONLY_MATMUL,
             rms_norm_fast_pipeline: RMS_NORM,
             q8_tiled: std::env::var("RUST_GPU_DP4A")
@@ -4787,6 +4792,22 @@ impl<'a> Qwen3Ops<'a> {
             .create_pipeline(self.context.pipeline_layout, shader)?;
         self.pipelines.push(pipeline);
         Ok(self.pipelines.len() - 1)
+    }
+
+    /// The pipeline of a shader, compiled once per arena.
+    ///
+    /// A model that uses the same operator on many layers -- the flat
+    /// dense projection is one of 90 on Qwen4-35B-A3B -- would compile
+    /// the same shader once per layer, and the driver compiles it every
+    /// time. The bytes are the key, so the second call returns the first
+    /// call's pipeline.
+    pub(crate) fn shared_shader(&mut self, shader: &[u8]) -> Result<usize, VulkanError> {
+        if let Some(index) = self.shared_shaders.get(shader) {
+            return Ok(*index);
+        }
+        let index = self.add_shader(shader)?;
+        self.shared_shaders.insert(shader.to_vec(), index);
+        Ok(index)
     }
 
     pub(crate) fn enable_compensated_rms_norm(&mut self) -> Result<(), VulkanError> {
