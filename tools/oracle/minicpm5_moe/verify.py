@@ -431,11 +431,13 @@ def server(opts, directory, *, env=None, executable=None):
                     child.wait()
 
 
-def read_sse(path):
+def parse_sse(lines, on_text=None):
     text = []
     finished = []
     done = False
-    for line in path.read_bytes().splitlines():
+    usage = None
+    for line in lines:
+        line = line.rstrip(b"\r\n")
         if not line.startswith(b"data: "):
             continue
         if done:
@@ -446,13 +448,27 @@ def read_sse(path):
         value = json.loads(line[6:])
         if "error" in value:
             raise ValueError(value["error"])
+        if value.get("usage") is not None:
+            if usage is not None:
+                raise ValueError("Duplicate SSE usage")
+            usage = value["usage"]
         for choice in value["choices"]:
-            text.append(choice["delta"].get("content") or "")
+            content = choice["delta"].get("content")
+            if content:
+                if on_text:
+                    on_text()
+                text.append(content)
             if reason := choice.get("finish_reason"):
                 finished.append(reason)
     if not done or len(finished) != 1:
         raise ValueError("Incomplete SSE completion")
-    return "".join(text), finished[0]
+    return "".join(text), finished[0], usage
+
+
+def read_sse(path):
+    with path.open("rb") as lines:
+        text, reason, _ = parse_sse(lines)
+    return text, reason
 
 
 def json_equal(a, b):

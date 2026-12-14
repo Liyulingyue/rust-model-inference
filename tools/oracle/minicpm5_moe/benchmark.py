@@ -13,9 +13,9 @@ import time
 from types import SimpleNamespace
 
 if __package__:
-    from .verify import post, save, server, sha256
+    from .verify import parse_sse, post, save, server, sha256
 else:
-    from verify import post, save, server, sha256
+    from verify import parse_sse, post, save, server, sha256
 
 
 PROMPT = "Explain photosynthesis in one short paragraph."
@@ -52,6 +52,20 @@ def macos_usage_reader(pid):
 def request_usage(before, after):
     """I/O counters accumulate across requests. Sizes can shrink between calls."""
     return {**after, **{k: after[k] - before[k] for k in ("pageins", "read_bytes")}}
+
+
+def stream_response(lines, start, *, clock=time.perf_counter):
+    """Observe the client's first and last visible deltas, excluding role and usage events."""
+    stamps = []
+    text, reason, usage = parse_sse(lines, on_text=lambda: stamps.append(clock() - start))
+    if not usage:
+        raise ValueError("Missing SSE usage")
+    rate = None
+    if len(stamps) == usage["completion_tokens"] and len(stamps) > 1 and stamps[-1] > stamps[0]:
+        rate = (len(stamps) - 1) / (stamps[-1] - stamps[0])
+    timing = {"first_text_seconds": stamps[0] if stamps else None, "text_deltas": len(stamps),
+              "last_text_seconds": stamps[-1] if stamps else None, "post_first_text_tps": rate}
+    return {"usage": usage, "choices": [{"message": {"content": text}, "finish_reason": reason}]}, timing
 
 
 def graph_counters(log):
@@ -177,11 +191,17 @@ def measure(opts, mode):
         def request(label, n):
             nonlocal previous
             payload = generation_request(opts, n, reference=reference)
+            stream_timing = {}
+            if opts.stream:
+                payload.update(stream=True, stream_options={"include_usage": True})
             offset = log.stat().st_size
             before = snapshot() if snapshot else None
             start = time.perf_counter()
             with post(base, "/v1/chat/completions", payload) as response:
-                data = json.load(response)
+                if opts.stream:
+                    data, stream_timing = stream_response(response, start)
+                else:
+                    data = json.load(response)
             elapsed = time.perf_counter() - start
             after = snapshot() if snapshot else None
             save(directory / f"{label}.json", data)
@@ -192,6 +212,7 @@ def measure(opts, mode):
                 check_reference_prefill(data.get("timings", {}), usage["prompt_tokens"])
             result = {"seconds": elapsed, "prompt_tokens": usage["prompt_tokens"],
                       "completion_tokens": n, "text": data["choices"][0]["message"]["content"]}
+            result.update(stream_timing)
             if snapshot:
                 result["process_io"] = request_usage(before, after)
             if opts.trace:
@@ -227,6 +248,10 @@ def measure(opts, mode):
         results["expert_window"] = "expert_window=true" in log_text
     if not opts.trace:
         results.update(summary(samples))
+        if opts.stream:
+            for key in ("first_text_seconds", "post_first_text_tps"):
+                values = [pair["full"][key] for pair in samples]
+                results[f"median_{key}"] = median(values) if None not in values else None
     save(directory / "measurements.json", results)
     return results
 
@@ -252,6 +277,8 @@ def main():
     parser.add_argument("--seed", type=int)
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--trace", action="store_true", help="Collect counters separately from timings")
+    parser.add_argument("--stream", action="store_true",
+                        help="Request Rust SSE with usage and time the first and last visible text deltas")
     parser.add_argument("--process-io", action="store_true",
                         help="On macOS, measure server reads, page-ins and memory outside each timed call")
     parser.add_argument("--prompt", default=PROMPT)
@@ -268,10 +295,10 @@ def main():
         parser.error("--top-p must be in (0, 1]")
     if opts.seed is not None and not 0 <= opts.seed < 2**64:
         parser.error("--seed must fit in an unsigned 64-bit integer")
-    if opts.llama_server and (opts.mode or opts.trace or opts.resident_weights != "default"
+    if opts.llama_server and (opts.mode or opts.trace or opts.stream or opts.resident_weights != "default"
                               or opts.temperature != 0 or opts.top_k is not None
                               or opts.top_p is not None or opts.seed is not None):
-        parser.error("--llama-server is a separate greedy CPU series without Vulkan flags or traces")
+        parser.error("--llama-server is a separate greedy JSON series without Vulkan flags or traces")
     opts.output.mkdir(parents=True, exist_ok=False)
     results = {"options": {k: str(v) if isinstance(v, Path) else v for k, v in vars(opts).items()},
                "server_sha256": sha256(opts.llama_server or opts.bin_dir / "rust-model-server"), "policies": {}}

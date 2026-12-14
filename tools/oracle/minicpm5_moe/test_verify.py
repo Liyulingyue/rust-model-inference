@@ -13,7 +13,7 @@ from tools.converter.minicpm5_moe.convert import probe
 from tools.oracle.minicpm5_moe.hf_reference import cpu_reference
 from tools.oracle.minicpm5_moe.benchmark import (
     check_prompt_lengths, check_reference_prefill, check_scheduler, delta, generation_request, graph_counters,
-    macos_usage_reader, request_usage, summary, weight_counters,
+    macos_usage_reader, request_usage, stream_response, summary, weight_counters,
 )
 from tools.oracle.minicpm5_moe.verify import (
     LLAMA_COMMIT, OFFICIAL, check_reference_ties, compare_checkpoints, compare_experts, compare_native, compare_jev_groups,
@@ -159,6 +159,27 @@ class ProbeTests(unittest.TestCase):
 
 
 class BenchmarkTests(unittest.TestCase):
+    def test_stream_latency_uses_only_nonempty_text_and_checks_usage(self):
+        # Empty role deltas, the finish marker and usage arrive separately.
+        def part(content, finish=None):
+            value = {"choices": [{"delta": {"content": content}, "finish_reason": finish}]}
+            return b"data: " + json.dumps(value).encode() + b"\r\n"
+
+        records = [part(""), part("blue"), b"\n", part(" sky"), part(None, "length"),
+                   b'data: {"choices":[],"usage":{"prompt_tokens":20,"completion_tokens":2}}\n',
+                   b"data: [DONE]\n"]
+        stamps = iter([11.0, 11.125])
+        response, timing = stream_response(records, 10.0, clock=lambda: next(stamps))
+        self.assertEqual(response["choices"][0]["message"]["content"], "blue sky")
+        self.assertEqual(timing["first_text_seconds"], 1.0)
+        self.assertEqual(timing["text_deltas"], 2)
+        self.assertEqual(timing["post_first_text_tps"], 8.0)
+        with self.assertRaisesRegex(ValueError, "usage"):
+            stream_response(records[:-2] + records[-1:], 0)
+        records.remove(part("blue"))
+        _, coalesced = stream_response(records, 0)
+        self.assertIsNone(coalesced["post_first_text_tps"])
+
     def test_server_page_ins_are_request_deltas_and_resident_size_is_a_snapshot(self):
         before = dict(pageins=30, read_bytes=91000, resident=2048, footprint=3000)
         after = dict(pageins=32, read_bytes=95096, resident=1024, footprint=2500)
