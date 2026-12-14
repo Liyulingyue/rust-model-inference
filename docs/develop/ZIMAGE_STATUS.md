@@ -192,7 +192,7 @@ PyTorch 用 int8 tensor core（mma），而本机 `GL_KHR_cooperative_matrix` gl
 
 ## 7. 每 block 一次的 AdaLN gate（2026-12-12）
 
-> 本节记录的是 **2026-12-12** 在 aarch64 GB10 主机（NVIDIA 驱动 580.173.02，
+> 本节记录的是 **2026-12-12** 在 aarch64 主机（NVIDIA 驱动 580.173.02，
 > Vulkan 1.4.312）上的实测，与上文 2026-10-06 的快照不是同一条基线：
 > 第 1 节的 13.9 s/forward 早被后续 commit 改写（FFN 合批、attention 上设备、
 > Q/K norm 与交错 RoPE 上设备），今天同配置是 **4.99 s/forward**。
@@ -270,7 +270,7 @@ record (end+reset_fences+submit+wait): 8831.4 ms, 32.350 ms/submission
 
 ## 8. VAE decode 的 CPU 段（2026-12-13）
 
-> 本节接第 7 节。机器与配置相同（aarch64 GB10，NVIDIA 驱动 580.173.02，
+> 本节接第 7 节。机器与配置相同（aarch64，NVIDIA 驱动 580.173.02，
 > Vulkan 1.4.312，`release-fast`，512×512 / 8 步 / seed 42 / `--threads 8` / `--gpu`）。
 
 ### 8.1 端到端已经由 denoise 主导，第二根柱子是 VAE
@@ -383,7 +383,7 @@ conv 与 host↔device 往返上，不在线程数上。两种设置的 PNG md5 
 
 ## 9. Q8_0 权重的 transposed 布局（2026-12-13）
 
-> 本节接第 7、8 节。机器与配置相同（aarch64 GB10，NVIDIA 驱动 580.173.02，
+> 本节接第 7、8 节。机器与配置相同（aarch64，NVIDIA 驱动 580.173.02，
 > Vulkan 1.4.312，`release-fast`，512×512 / 8 步 / seed 42 / `--threads 8` / `--gpu`）。
 
 ### 9.1 仓库里已经有这个布局，Z-Image 只是没接上
@@ -483,7 +483,7 @@ QKV ~5.2 s、out proj ~2.4 s、refiner ~1.8 s。
 
 ## 10. 这一轮否掉了什么（2026-12-13）
 
-> 本节是**否证记录**，不是加速。机器与配置同前（aarch64 GB10，
+> 本节是**否证记录**，不是加速。机器与配置同前（aarch64，
 > `release-fast`，512×512 / 8 步 / seed 42 / `--threads 8` / `--gpu`）。
 
 这一轮的题目是「给 VAE 的 GPU 卷积补一套 transposed F16 权重布局」。做完
