@@ -501,6 +501,23 @@ struct TranscriptionResponse {
     text: String,
 }
 
+/// The response of a transcription with the word times.
+#[derive(Serialize)]
+struct VerboseTranscriptionResponse {
+    text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    words: Option<Vec<TranscriptionWord>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    alignment_error: Option<String>,
+}
+
+#[derive(Serialize)]
+struct TranscriptionWord {
+    word: String,
+    start: f32,
+    end: f32,
+}
+
 #[derive(Deserialize)]
 struct SpeechRequest {
     model: String,
@@ -923,7 +940,16 @@ async fn transcriptions(
         )
             .into_response();
     }
-    do_transcribe(&state, wav, language, prompt, transcript_mode, max_tokens).await
+    do_transcribe(
+        &state,
+        wav,
+        language,
+        prompt,
+        transcript_mode,
+        max_tokens,
+        response_format,
+    )
+    .await
 }
 
 async fn transcriptions_json(
@@ -995,6 +1021,7 @@ async fn transcriptions_json(
         req.prompt,
         req.transcript_mode,
         req.max_tokens,
+        req.response_format,
     )
     .await
 }
@@ -1017,8 +1044,10 @@ fn cohere_transcription_options(
     temperature: Option<f32>,
     prompt: Option<&str>,
 ) -> Result<(), String> {
-    if response_format.is_some_and(|format| format != "json") {
-        return Err("Cohere Transcribe 2 supports response_format=json only".into());
+    if response_format.is_some_and(|format| format != "json" && format != "verbose_json") {
+        return Err(
+            "Cohere Transcribe 2 supports response_format=json or verbose_json only".into(),
+        );
     }
     if temperature.is_some_and(|value| value != 0.0) {
         return Err("Cohere Transcribe 2 requires greedy decoding (temperature 0)".into());
@@ -1040,6 +1069,7 @@ async fn do_transcribe(
     prompt: Option<String>,
     transcript_mode: Option<String>,
     max_tokens: Option<usize>,
+    response_format: Option<String>,
 ) -> axum::response::Response {
     match state.model.as_ref() {
         Backend::Asr(backend) => {
@@ -1192,10 +1222,12 @@ async fn do_transcribe(
                     .into_response();
             }
             let model = Arc::clone(&backend.model);
+            let verbose = response_format.as_deref() == Some("verbose_json");
             let options = crate::models::cohere_asr_v2::TranscribeOptions {
                 language: language.or_else(|| backend.language.clone()),
                 transcript_mode: transcript_mode.unwrap_or_else(|| backend.transcript_mode.clone()),
                 max_tokens: max_tokens.or(backend.max_tokens),
+                timestamps: verbose,
             };
             if let Err(error) = crate::models::cohere_asr_v2::validate_transcribe_options(&options)
             {
@@ -1212,11 +1244,28 @@ async fn do_transcribe(
             })
             .await;
             match result {
-                Ok(Ok(value)) => (
-                    StatusCode::OK,
-                    Json(TranscriptionResponse { text: value.text }),
-                )
-                    .into_response(),
+                Ok(Ok(value)) => {
+                    let words = verbose.then(|| {
+                        value
+                            .words
+                            .iter()
+                            .map(|word| TranscriptionWord {
+                                word: word.text.clone(),
+                                start: word.start,
+                                end: word.end,
+                            })
+                            .collect()
+                    });
+                    (
+                        StatusCode::OK,
+                        Json(VerboseTranscriptionResponse {
+                            text: value.text,
+                            words,
+                            alignment_error: value.alignment_error,
+                        }),
+                    )
+                        .into_response()
+                }
                 Ok(Err(error)) => (
                     StatusCode::UNPROCESSABLE_ENTITY,
                     Json(ErrorResponse { error }),
@@ -2436,6 +2485,7 @@ fn build_cohere_asr(options: &CliOptions) -> Result<CohereAsrBackend, String> {
         language: options.language.clone(),
         transcript_mode: transcript_mode.clone(),
         max_tokens: options.max_tokens,
+        timestamps: false,
     };
     crate::models::cohere_asr_v2::validate_transcribe_options(&request_options)?;
     let source: Arc<dyn TensorSource> = Arc::from(open_or_exit(&options.model, ComponentRole::Llm));
@@ -2531,7 +2581,7 @@ pub fn run_server() {
         println!("\nImage super-resolution: --image-upscale --model <ImageSR directory|GGUF> [--vae <VAE directory>] serves POST /v1/images/upscale with an inline base64 image");
         println!("Motubrain Base directory or motubrain2 GGUF exposes POST /v1/world/actions. Add --world-action-components <manifest.json> for native observations with --compute cpu|auto.");
         println!("Unlimited-SVG exposes POST /v1/images/vectorizations with image_base64 and optional max_tokens.");
-        println!("Cohere Transcribe 2: --model <cohere-transcribe-2.0-bf16.gguf> --audio <speech.wav> [--language auto|ar|de|el|en|es|fr|it|ja|ko|nl|pl|pt|vi|zh] [--transcript-mode verbatim|clean] serves POST /v1/audio/transcriptions and /v1/audio/transcriptions_json");
+        println!("Cohere Transcribe 2: --model <cohere-transcribe-2.0-bf16.gguf|cohere-transcribe-2.0-nano-bf16.gguf> --audio <speech.wav> [--language auto|ar|de|el|en|es|fr|it|ja|ko|nl|pl|pt|vi|zh] [--transcript-mode verbatim|clean] serves POST /v1/audio/transcriptions and /v1/audio/transcriptions_json");
         return;
     }
 
@@ -3067,7 +3117,8 @@ mod server_mode_tests {
     fn cohere_transcription_rejects_formats_prompts_and_non_greedy_options() {
         assert!(super::cohere_transcription_options(None, None, None).is_ok());
         assert!(super::cohere_transcription_options(Some("json"), Some(0.0), Some("")).is_ok());
-        for format in ["text", "srt", "vtt", "verbose_json", ""] {
+        assert!(super::cohere_transcription_options(Some("verbose_json"), None, None).is_ok());
+        for format in ["text", "srt", "vtt", ""] {
             assert!(super::cohere_transcription_options(Some(format), None, None).is_err());
         }
         for temperature in [0.5, f32::NAN, f32::INFINITY] {

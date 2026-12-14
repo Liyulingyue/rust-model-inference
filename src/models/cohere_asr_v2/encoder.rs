@@ -153,6 +153,9 @@ struct EncoderLayer {
     ff2_down_bias: Vec<f32>,
 }
 
+/// The states of the encoder blocks the alignment heads read.
+pub(crate) type CapturedStates = Vec<(usize, Vec<f32>)>;
+
 pub(crate) struct Encoder {
     config: EncoderConfig,
     subsampling: Subsampling,
@@ -308,11 +311,17 @@ impl Encoder {
         })
     }
 
-    pub(crate) fn forward(
+    /// The encoder's forward pass, keeping the states of the given layers.
+    ///
+    /// The alignment heads read the states of two blocks before the
+    /// encoder's final norm, so the captures are the states as the layer
+    /// leaves them.
+    pub(crate) fn forward_captured(
         &self,
         features: &[f32],
         frames: usize,
-    ) -> Result<(Vec<f32>, usize), String> {
+        capture_layers: &[usize],
+    ) -> Result<(Vec<f32>, usize, CapturedStates), String> {
         let d = self.config.d_model;
         let (mut x, t, f) = self.subsampling.conv0.forward(features, frames, 128);
         silu_inplace(&mut x);
@@ -395,9 +404,9 @@ impl Encoder {
                 *value += bias;
             }
         }
-        let mut x = x;
         #[cfg(feature = "parity-trace")]
         crate::parity_trace::report(crate::parity_trace::checkpoint("pre", None, &[t5, d], &x));
+        let mut captured: CapturedStates = Vec::new();
         for (layer_index, layer) in self.layers.iter().enumerate() {
             self.forward_layer(layer, &mut x, t5)?;
             #[cfg(feature = "parity-trace")]
@@ -407,6 +416,9 @@ impl Encoder {
                 &[t5, d],
                 &x,
             ));
+            if capture_layers.contains(&layer_index) {
+                captured.push((layer_index, x.clone()));
+            }
         }
         let mut normed = vec![0.0f32; t5 * d];
         for row in 0..t5 {
@@ -424,7 +436,7 @@ impl Encoder {
             &[t5, d],
             &normed,
         ));
-        Ok((normed, t5))
+        Ok((normed, t5, captured))
     }
 
     fn forward_layer(&self, layer: &EncoderLayer, x: &mut [f32], t: usize) -> Result<(), String> {

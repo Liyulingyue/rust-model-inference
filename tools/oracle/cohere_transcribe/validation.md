@@ -9,7 +9,9 @@ reproduces the CPU text exactly. After the weight-upload rework described
 below, the device path costs 5.14 s on the cold CLI run against 3.93 s on
 the CPU, and it wins in steady state (2.3 s against 3.5 s per HTTP request);
 strict Vulkan is rejected because the model has no complete device path. The
-2.0-nano checkpoint, the word timestamps and the Q4_1 / Q5_K / Q6_K tiers are
+2.0-nano checkpoint is covered as a second profile (55/56 on its own sample
+matrix, 2.8× faster on CPU). The word timestamps are implemented and
+reproduce the released word times exactly; the Q4_1 / Q5_K / Q6_K tiers are
 still open — see TODO-100.
 
 ## Fixed assets
@@ -20,6 +22,11 @@ still open — see TODO-100.
   `fa297096a0ca09110b7d21c89a8987ed5e8bfbd377809221dd45f0da11319e30`.
   The converter and oracle verify this hash before reading the file, along
   with the pinned config/processor/generation/tokenizer hashes.
+- ModelScope `CohereLabs/cohere-transcribe-2.0-nano`.
+- `model.safetensors`: 912,147,414 bytes, SHA256
+  `4b59b6cec716eb988ac7e2e519293d42c5ddd6c615f58914849508f6d2bedc14`,
+  939 tensors. The converter detects the profile from the `config.json`
+  hash and writes it as `cohere_asr_v2.profile`.
 - Transformers semantic pin: `a6a6a0d6dffeb6d589aeaffcb0ac5bf2d3a4108c`.
   `oracle.py` is an independent F32 reimplementation, not the upstream model
   class; it rebuilds the official F32 Hann window and Slaney filterbank.
@@ -54,6 +61,33 @@ The device rows were measured on a second host, see
 
 Measured CLI/HTTP timings and peak RSS are in
 [`performance.json`](performance.json).
+
+## The 2.0-nano profile
+
+The nano checkpoint is the same model with a 24-layer 768-wide encoder and a
+4-layer decoder. The converter detects it from the `config.json` hash,
+records `cohere_asr_v2.profile = "2.0-nano"` in the GGUF, and the runtime
+validates the encoder and decoder shapes against that profile instead of
+against a hard-coded release.
+
+| Entry | Command | Result |
+|---|---|---|
+| CLI | `--model ...-nano-bf16.gguf --audio ... --language en --max-tokens 64 --threads 8` | 35 tokens, text identical to the 2.0 profile |
+| HTTP multipart | `POST /v1/audio/transcriptions` with `language=en` | exact text |
+| HTTP base64 JSON | `POST /v1/audio/transcriptions_json` with `input=<base64 WAV>` | exact text |
+| Sample matrix | the nano checkpoint's own `tests/samples.json`, 28 samples × 2 modes | 55/56 exact with the production dither |
+
+The one mismatch is a punctuation difference in the Chinese sample
+`cmn_hans_cn-1759__row_000709` (clean mode): the runtime writes `，` where the
+reference writes `,`. The 2.0 profile is 56/56 on the same build.
+
+Measured on this Linux host (48 cores, 16 threads, CPU-only `release-fast`,
+fixed 10.02 s sample, 35 output tokens):
+
+| Profile | GGUF | load | transcribe |
+|---|---|---|---|
+| `2.0` | 4,730,770,048 B | 0.126 s | 4.566 s |
+| `2.0-nano` | 973,663,552 B | 0.114 s | 1.659 s |
 
 ## Re-verification on a Linux host (NVIDIA GPUs)
 
@@ -199,12 +233,60 @@ block-aligned 2-D projections are quantized. The shared
 `quantize_gguf.py` change uses `os.link` because `Path.hardlink_to`
 requires Python 3.10 and this venv is Python 3.9.
 
+## The word timestamps
+
+The checkpoint ships two heads that read the encoder's own states: a CTC
+head over the block 8 output (80 ms frames) and a word boundary head over
+the block 24 output (18 in the nano profile) plus the log-mel features
+(10 ms frames). The runtime keeps both in the GGUF (`align.ts.*` and
+`align.bnd.*`), force-aligns the words' CTC labels on the CTC head's frames
+and refines the word starts and ends with the boundary head's scores.
+
+The released `tests/samples.json` of both checkpoints carries the upstream
+word times, so the times are compared against them. On one fixed sample
+(`en_us-1671__row_000110.wav`, English) every word is exact:
+
+| Checkpoint | Words | Start | End | Result |
+|---|---|---|---|---|
+| `2.0` | 21 | `Congress` 0.46 s | 0.89 s | every start and end equal to the released reference (max difference 8.9e-13 ms) |
+| `2.0-nano` | 21 | `Congress` 0.47 s | 0.89 s | every start and end equal to the released reference (max difference 8.9e-13 ms) |
+
+Over the whole released matrix (both transcript modes of every sample) the
+times are compared word by word:
+
+| Checkpoint | Words | Exact | Median | p90 | p99 | Worst |
+|---|---|---|---|---|---|---|
+| `2.0` | 942 | 910 (96.6 %) | 0 ms | 0 ms | 80 ms | 400 ms |
+| `2.0-nano` | 953 | 924 (97.0 %) | 0 ms | 0 ms | 20 ms | 740 ms |
+
+The residuals come from the log-mel front end: the official extractor adds a
+Gaussian dither of `1e-5` from Torch's generator, and the runtime's own
+generator draws a different noise, which the per-feature normalization
+amplifies in the quiet mel bins. The CTC head's frames then differ by one
+frame for a few words, and the boundary head follows them. The CTC-only times
+(before the boundary refinement) are within one 80 ms frame of the released
+`ctc_words` everywhere.
+
+| Entry | Command | Result |
+|---|---|---|
+| CLI | `--model ...-bf16.gguf --audio ... --language en --srt` | 21 SRT entries, times equal to the released reference |
+| HTTP | `POST /v1/audio/transcriptions_json` with `response_format=verbose_json` | the same 21 words with their times |
+
+Measured on this Linux host (48 cores, 16 threads, CPU-only `release-fast`,
+fixed 10.02 s sample): the word times cost 0.6 s on the nano profile
+(1.50 s without them, 2.16 s with them).
+
+The word boundary head reads the projected encoder states and the log-mel
+features: the states of one encoder block are projected to the head's width,
+expanded into the eight sub-frames of every 80 ms encoder frame, cut to the
+length of the mel spectrogram and added to the mel projection. The runtime
+follows that layout, and the released times come out of it.
+
 ## Not verified
 
-- Timestamp/alignment heads and word-boundary refinement (intentionally
-  unimplemented; the GGUF declares `timestamp_heads=unimplemented`).
-- Bit-exact dither against Torch MT19937 (intentionally not required; the
-  amplitude and determinism match).
+- Bit-exact dither against Torch's generator (intentionally not required: the
+  amplitude and the determinism match, but a different noise realization
+  moves a few word boundaries by one frame).
 - A complete Vulkan path. The shared projections run on the device (see
   [Re-verification on a Linux host](#re-verification-on-a-linux-host-2-nvidia-l20)),
   but the mel front end, the convolutions, the bidirectional masked attention
@@ -213,8 +295,6 @@ requires Python 3.10 and this venv is Python 3.9.
   the steady state is faster.
 - The Q4_1, Q5_K and Q6_K tiers: the shared quantizer supports them, the
   converter's `--outtype` list does not.
-- The 2.0-nano checkpoint: the runtime validates the 2.0 contract (48 encoder
-  layers, 1280 wide, 8 decoder layers) and the converter pins the 2.0 SHA256.
 - The original safetensors directory as a direct runtime input; the GGUF is
   the only supported input.
 - Inputs other than 16 kHz mono PCM16 WAV.

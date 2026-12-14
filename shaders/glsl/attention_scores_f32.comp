@@ -8,12 +8,17 @@
 // the cache actually holds; rounding them here would put the F16 error back
 // into the scores even with an F32 cache.
 //
-// The reduction is the mode-0 compensated F32 sum of
-// `attention_scores.comp`: a single accumulator with a Kahan-style
-// correction term, which is both more accurate and more reproducible than the
-// 8/16/32-lane accumulator modes.
-//
 // The push constant block is identical to `attention_scores.comp`.
+//
+// The reduction comes in two orders, selected by `reduction_mode`:
+//
+// * 0 is the compensated sum: a single accumulator with a Kahan-style
+//   correction term. It is the more accurate of the two, and the models that
+//   pinned it (Nemotron-H, HY, Unlimited-SVG) keep it.
+// * 8 is the CPU's order: the eight-lane AVX2 FMA tree of `dot_f32_avx2`,
+//   with the CPU's horizontal sum. Only an x86 host has that tree, so only
+//   that host asks for it. The Qwen3 F32 KV path does, so that its whole
+//   forward agrees with the CPU bit for bit.
 
 layout(local_size_x = 64) in;
 
@@ -58,6 +63,48 @@ void main() {
     uint key_base = pc.cache_k_word
         + (pc.layer * pc.capacity + token) * (pc.kv_heads * pc.head_dim)
         + kv_head * pc.head_dim;
+    if (pc.reduction_mode == 8u) {
+        // The CPU's AVX2 tree: eight lanes, each accumulating every eighth
+        // element with one FMA, then the CPU's horizontal sum.
+        //
+        // The CPU's `dot_f32_avx2` keeps eight `__m256` accumulators, folds
+        // them with `_mm256_fmadd_ps`, and reduces them with `hsum_ps`, whose
+        // order is `((L4 + L0) + (L5 + L1)) + ((L6 + L2) + (L7 + L3))`.
+        // Reproducing that order is what makes the score bitwise equal to
+        // the CPU's: the compensated sum below is the more accurate of the
+        // two, but "more accurate" is not "the same number".
+        float lanes[8];
+        for (uint lane = 0u; lane < 8u; lane++) {
+            lanes[lane] = 0.0;
+        }
+        for (uint dimension = 0u; dimension < pc.head_dim; dimension += 8u) {
+            for (uint lane = 0u; lane < 8u; lane++) {
+                uint index = dimension + lane;
+                if (index < pc.head_dim) {
+                    float query = uintBitsToFloat(arena.data[q_base + index]);
+                    float key = uintBitsToFloat(arena.data[key_base + index]);
+                    lanes[lane] = fma(query, key, lanes[lane]);
+                }
+            }
+        }
+        // `hsum_ps` folds the upper half onto the lower one lane by lane,
+        // then adds the two pairs: `((L4+L0) + (L5+L1)) + ((L6+L2) + (L7+L3))`.
+        precise float low = lanes[4] + lanes[0];
+        precise float middle = lanes[5] + lanes[1];
+        precise float upper_low = lanes[6] + lanes[2];
+        precise float upper_high = lanes[7] + lanes[3];
+        precise float sum = (low + middle) + (upper_low + upper_high);
+        // The CPU adds the elements past the last full vector to the reduced
+        // sum, not to a lane.
+        for (uint dimension = pc.head_dim & ~7u; dimension < pc.head_dim; dimension++) {
+            float query = uintBitsToFloat(arena.data[q_base + dimension]);
+            float key = uintBitsToFloat(arena.data[key_base + dimension]);
+            sum = sum + query * key;
+        }
+        arena.data[pc.scores_word + row * total + index] = floatBitsToUint(sum * pc.scale);
+        return;
+    }
+
     precise float sum = 0.0;
     precise float correction = 0.0;
     for (uint dimension = 0u; dimension < pc.head_dim; dimension++) {
