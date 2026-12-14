@@ -58,6 +58,8 @@ for policy in vulkan auto; do
 done
 ```
 
+## Resident Vulkan
+
 `--compute vulkan` first attempts a resident graph. If the device cannot accommodate the graph shape or estimated allocation, the default policy reports why and tries the Vulkan host scheduler. Set `RMI_MINICPM5_DEVICE_GRAPH=1` with strict Vulkan to require residency or `0` to select the host scheduler. Auto uses host scheduling by default. The examples expect the mix of CPU and Vulkan projections observed on Apple M4. Other devices may make different Auto decisions. `--cpu-dir` compares Rust CPU and device logits only over identical token histories.
 
 The resident graph keeps embeddings, rotary coefficients, attention, KV, routing, expert projections, reduction, the output head and ordinary sampling on the device. The host supplies token IDs and seeded draws. Top-K filtering precedes nucleus filtering and temperature. A draw too close to an F32 probability boundary is replayed in F64 on the host with the original draw. JEV and explicit logit traces also read the vocabulary. The host scheduler offloads regular projections and routed experts while keeping attention, KV, routing, reduction, output head and sampling on CPU. [Device verification](validation.md#resident-vulkan)
@@ -83,6 +85,25 @@ for fmt in IQ1_M IQ1_S IQ2_M IQ2_S IQ2_XS IQ2_XXS IQ3_M IQ3_S IQ3_XS IQ3_XXS IQ4
     }
 done
 ```
+
+For the [floating-point exports](validation.md#floating-point-exports), run the two-step raw prompt with F32 KV. The local ModelScope BF16 conversion and the official BF16 GGUF are different files. The loop checks the original llama.cpp reference first. Keep the optional expert-ID tie diagnostic in a separate directory.
+
+```sh
+for variant in F16.local F32.local BF16.modelscope BF16; do
+    folder="$assets/local-conversions"
+    if [ "$variant" = BF16 ]; then folder="$assets"; fi
+    file="$folder/MiniCPM5-15B-A2.5B-$variant.gguf"
+    out="$work/resident-float/$variant"
+    RMI_MINICPM5_DEVICE_GRAPH=1 "$VULKAN_PYTHON" tools/oracle/minicpm5_moe/verify.py \
+        "$file" "$oracle" "$out" --bin-dir target/release --compute vulkan --expect-graph resident \
+        --case raw --cli-only --steps 2 --kv f32 --threads 4 --context 512 --batch-size 8 || {
+        test -s "$out/summary.json" || exit 1
+        printf 'Review numerical gates in %s/summary.json\n' "$out"
+    }
+done
+```
+
+For F16 and F32, repeat with `--dump-hidden --stable-router-ties` and a fresh output directory to compare against a probe that orders equal expert scores by ID. This option changes only the reference. To compare Vulkan logits directly with Rust CPU, add `--cpu-dir` pointing to a matching CPU run of the same GGUF, KV format, prompt and steps.
 
 ### Performance reproduction
 

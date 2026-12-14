@@ -478,26 +478,26 @@
         "window_release": {
           "server_sha256": "27bd6936b994df266351a61799bc51144f169065bca5c34d1406899f6e5b11b9",
           "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
-          "receipt": "vk-opt/loaded-throughput/summary.json",
+          "receipt": "vk-opt/deliver-throughput/summary.json",
           "policies": {
             "vulkan": {
-              "startup_seconds": 0.540379,
-              "median_one_seconds": 0.43002,
-              "median_seconds": 6.022095,
-              "completion_tps": 10.627531,
-              "estimated_decode_tps": 11.265942,
+              "startup_seconds": 0.53594,
+              "median_one_seconds": 0.448109,
+              "median_seconds": 6.281983,
+              "completion_tps": 10.187865,
+              "estimated_decode_tps": 10.798999,
               "repeatable_text": true,
-              "cold_one_seconds": 14.145523,
-              "warmup_seconds": 5.868914,
+              "cold_one_seconds": 12.441237,
+              "warmup_seconds": 6.410113,
               "one_seconds": [
-                0.448716,
-                0.407369,
-                0.43002
+                0.448109,
+                0.459252,
+                0.444119
               ],
               "full_seconds": [
-                6.009915,
-                6.02795,
-                6.022095
+                6.281983,
+                6.291606,
+                6.216908
               ],
               "prompt_tokens": 20,
               "completion_tokens": 64,
@@ -505,23 +505,23 @@
               "completion_text_sha256": "36cfefc189ad8d04111e6f05410eddfab04ad44da5ce37fa3e946395843f08d5"
             },
             "cpu": {
-              "startup_seconds": 0.267744,
-              "median_one_seconds": 1.083082,
-              "median_seconds": 5.509463,
-              "completion_tps": 11.616376,
-              "estimated_decode_tps": 14.232846,
+              "startup_seconds": 0.267937,
+              "median_one_seconds": 0.756385,
+              "median_seconds": 3.954737,
+              "completion_tps": 16.183126,
+              "estimated_decode_tps": 19.697644,
               "repeatable_text": true,
-              "cold_one_seconds": 2.284046,
-              "warmup_seconds": 6.45643,
+              "cold_one_seconds": 2.077873,
+              "warmup_seconds": 4.59074,
               "one_seconds": [
-                1.280504,
-                1.020868,
-                1.083082
+                1.255799,
+                0.740078,
+                0.756385
               ],
               "full_seconds": [
-                5.509463,
-                5.442087,
-                5.576891
+                4.343434,
+                3.947053,
+                3.954737
               ],
               "prompt_tokens": 20,
               "completion_tokens": 64,
@@ -532,30 +532,30 @@
           "task_usage_medians": {
             "cpu": {
               "one": {
-                "resident": 6856785920,
-                "read_bytes": 16384,
-                "pageins": 1,
-                "footprint": 111893416
-              },
-              "full": {
-                "resident": 6858342400,
+                "resident": 6851903488,
                 "read_bytes": 0,
                 "pageins": 0,
-                "footprint": 114072488
+                "footprint": 108420008
+              },
+              "full": {
+                "resident": 6852919296,
+                "read_bytes": 0,
+                "pageins": 0,
+                "footprint": 108436392
               }
             },
             "vulkan": {
               "one": {
-                "resident": 51412992,
-                "read_bytes": 2506752,
-                "pageins": 103,
-                "footprint": 712822432
+                "resident": 95125504,
+                "read_bytes": 1835008,
+                "pageins": 113,
+                "footprint": 710708872
               },
               "full": {
-                "resident": 44630016,
-                "read_bytes": 3309568,
-                "pageins": 77,
-                "footprint": 715378336
+                "resident": 90275840,
+                "read_bytes": 0,
+                "pageins": 0,
+                "footprint": 712511112
               }
             }
           }
@@ -563,26 +563,26 @@
         "window_reversed": {
           "server_sha256": "27bd6936b994df266351a61799bc51144f169065bca5c34d1406899f6e5b11b9",
           "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
-          "receipt": "vk-opt/loaded-reversed/summary.json",
+          "receipt": "vk-opt/deliver-reversed/summary.json",
           "policies": {
             "cpu": {
-              "startup_seconds": 0.280203,
-              "median_one_seconds": 0.908783,
-              "median_seconds": 5.289741,
-              "completion_tps": 12.098892,
-              "estimated_decode_tps": 14.380417,
+              "startup_seconds": 0.283147,
+              "median_one_seconds": 0.744476,
+              "median_seconds": 3.953992,
+              "completion_tps": 16.186171,
+              "estimated_decode_tps": 19.629124,
               "repeatable_text": true,
-              "cold_one_seconds": 1.591538,
-              "warmup_seconds": 5.381235,
+              "cold_one_seconds": 1.752485,
+              "warmup_seconds": 4.564941,
               "one_seconds": [
-                0.908783,
-                0.898669,
-                1.012867
+                0.744476,
+                0.737802,
+                0.774439
               ],
               "full_seconds": [
-                4.70782,
-                5.289741,
-                5.461611
+                4.208145,
+                3.953992,
+                3.896953
               ],
               "prompt_tokens": 20,
               "completion_tokens": 64,
@@ -590,23 +590,23 @@
               "completion_text_sha256": "6998845f962d358eb969291c928045916952f86281ab78a0e52da29f73c969f9"
             },
             "vulkan": {
-              "startup_seconds": 0.778765,
-              "median_one_seconds": 0.436977,
-              "median_seconds": 5.89934,
-              "completion_tps": 10.848671,
-              "estimated_decode_tps": 11.533469,
+              "startup_seconds": 0.517294,
+              "median_one_seconds": 0.488456,
+              "median_seconds": 6.140783,
+              "completion_tps": 10.422123,
+              "estimated_decode_tps": 11.145853,
               "repeatable_text": true,
-              "cold_one_seconds": 6.678167,
-              "warmup_seconds": 6.118127,
+              "cold_one_seconds": 5.99099,
+              "warmup_seconds": 6.082806,
               "one_seconds": [
-                0.602536,
-                0.436977,
-                0.428459
+                0.488456,
+                0.573345,
+                0.46689
               ],
               "full_seconds": [
-                5.955449,
-                5.895099,
-                5.89934
+                6.044951,
+                6.140783,
+                6.275681
               ],
               "prompt_tokens": 20,
               "completion_tokens": 64,
@@ -617,30 +617,30 @@
           "task_usage_medians": {
             "cpu": {
               "one": {
-                "resident": 6859866112,
+                "resident": 6860488704,
                 "read_bytes": 0,
                 "pageins": 0,
-                "footprint": 108436392
+                "footprint": 109599656
               },
               "full": {
-                "resident": 6860308480,
+                "resident": 6860521472,
                 "read_bytes": 0,
                 "pageins": 0,
-                "footprint": 108518312
+                "footprint": 109632424
               }
             },
             "vulkan": {
               "one": {
-                "resident": 71958528,
-                "read_bytes": 0,
-                "pageins": 0,
-                "footprint": 705023648
+                "resident": 241205248,
+                "read_bytes": 2506752,
+                "pageins": 113,
+                "footprint": 711839368
               },
               "full": {
-                "resident": 67026944,
-                "read_bytes": 0,
-                "pageins": 0,
-                "footprint": 706825888
+                "resident": 235520000,
+                "read_bytes": 3047424,
+                "pageins": 77,
+                "footprint": 706219656
               }
             }
           }
@@ -648,26 +648,26 @@
         "window_hybrid": {
           "server_sha256": "27bd6936b994df266351a61799bc51144f169065bca5c34d1406899f6e5b11b9",
           "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
-          "receipt": "vk-opt/loaded-hybrid/summary.json",
+          "receipt": "vk-opt/deliver-hybrid/summary.json",
           "policies": {
             "host": {
-              "startup_seconds": 0.781181,
-              "median_one_seconds": 7.770485,
-              "median_seconds": 27.975632,
-              "completion_tps": 2.287705,
-              "estimated_decode_tps": 3.118018,
+              "startup_seconds": 0.639644,
+              "median_one_seconds": 6.493956,
+              "median_seconds": 24.59696,
+              "completion_tps": 2.601948,
+              "estimated_decode_tps": 3.480085,
               "repeatable_text": true,
-              "cold_one_seconds": 24.982738,
-              "warmup_seconds": 30.207728,
+              "cold_one_seconds": 26.046176,
+              "warmup_seconds": 24.316464,
               "one_seconds": [
-                7.770485,
-                7.906776,
-                7.747075
+                6.632012,
+                6.493956,
+                6.434828
               ],
               "full_seconds": [
-                31.325837,
-                27.975632,
-                27.607388
+                24.59696,
+                25.198809,
+                23.8063
               ],
               "prompt_tokens": 20,
               "completion_tokens": 64,
@@ -675,23 +675,23 @@
               "completion_text_sha256": "6998845f962d358eb969291c928045916952f86281ab78a0e52da29f73c969f9"
             },
             "auto": {
-              "startup_seconds": 0.269568,
-              "median_one_seconds": 4.193556,
-              "median_seconds": 10.997322,
-              "completion_tps": 5.819598,
-              "estimated_decode_tps": 9.259577,
+              "startup_seconds": 0.262281,
+              "median_one_seconds": 3.96505,
+              "median_seconds": 9.480166,
+              "completion_tps": 6.750937,
+              "estimated_decode_tps": 11.423151,
               "repeatable_text": true,
-              "cold_one_seconds": 28.996352,
-              "warmup_seconds": 11.671828,
+              "cold_one_seconds": 29.557994,
+              "warmup_seconds": 10.20661,
               "one_seconds": [
-                4.990069,
-                4.104232,
-                4.193556
+                3.886425,
+                4.216447,
+                3.96505
               ],
               "full_seconds": [
-                11.637741,
-                10.720042,
-                10.997322
+                9.480166,
+                9.540007,
+                9.473153
               ],
               "prompt_tokens": 20,
               "completion_tokens": 64,
@@ -702,30 +702,30 @@
           "task_usage_medians": {
             "auto": {
               "one": {
-                "resident": 1008533504,
-                "read_bytes": 3514368,
-                "pageins": 90,
-                "footprint": 8661415352
+                "resident": 1105133568,
+                "read_bytes": 0,
+                "pageins": 0,
+                "footprint": 8751740320
               },
               "full": {
-                "resident": 811909120,
-                "read_bytes": 46645248,
-                "pageins": 2604,
-                "footprint": 8467952936
+                "resident": 1097416704,
+                "read_bytes": 16384,
+                "pageins": 1,
+                "footprint": 8748397984
               }
             },
             "host": {
               "one": {
-                "resident": 303972352,
-                "read_bytes": 767150592,
-                "pageins": 47610,
-                "footprint": 8505832864
+                "resident": 785203200,
+                "read_bytes": 568551936,
+                "pageins": 35307,
+                "footprint": 8500508040
               },
               "full": {
-                "resident": 299991040,
-                "read_bytes": 1448405504,
-                "pageins": 88782,
-                "footprint": 8494839224
+                "resident": 309870592,
+                "read_bytes": 361376256,
+                "pageins": 21948,
+                "footprint": 8495773064
               }
             }
           }
@@ -1247,14 +1247,14 @@
           }
         }
       },
-      "task_usage_method": "benchmark.py --process-io on macOS samples proc_pid_rusage RUSAGE_INFO_V2 outside each timed request. read_bytes and pageins are per-request differences. resident and footprint are end values. Report medians over three trials.",
-      "json_benchmark_commit": "d95843e",
+      "task_usage_method": "benchmark.py --process-io on macOS samples proc_pid_rusage RUSAGE_INFO_V2 outside each timed request. read_bytes and pageins are per-request differences. resident and footprint are end values. Report medians over measured trials, excluding warmup.",
+      "json_benchmark_commit": "587eae3",
       "sse_benchmark_commit": "587eae3",
       "trace_runtime_commit": "81113587373f4dc8ff4e970868500f4af13a6a3e",
       "pre_cooperative_cli_sha256": "4aa53f83825da008826a1202852e9eed514eda3d9cbca6680e366c530ad68e66",
-      "latest_runtime_commit": "0472cc0760a2084b377d0b957fa9772c625c1266",
-      "latest_cli_sha256": "494ae909565aaf1abe7771a79a2788075bad652fcc6f0dfd573d741a85e02305",
-      "latest_server_sha256": "27bd6936b994df266351a61799bc51144f169065bca5c34d1406899f6e5b11b9",
+      "latest_runtime_commit": "81113587373f4dc8ff4e970868500f4af13a6a3e",
+      "latest_cli_sha256": "4aa53f83825da008826a1202852e9eed514eda3d9cbca6680e366c530ad68e66",
+      "latest_server_sha256": "5c5fce36044f5fbd7090a654baa3c8f58080719fd27c518617675981ce896ed9",
       "release_series": {
         "current_release": "9bf699f",
         "reversed_order": "9bf699f",
@@ -1267,26 +1267,26 @@
       "short_generation": {
         "server_sha256": "27bd6936b994df266351a61799bc51144f169065bca5c34d1406899f6e5b11b9",
         "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
-        "receipt": "vk-opt/loaded-common-prefix/summary.json",
+        "receipt": "vk-opt/deliver-common-prefix/summary.json",
         "policies": {
           "cpu": {
-            "startup_seconds": 0.280872,
-            "median_one_seconds": 1.068915,
-            "median_seconds": 3.38288,
-            "completion_tps": 9.459396,
-            "estimated_decode_tps": 13.396916,
+            "startup_seconds": 0.282849,
+            "median_one_seconds": 0.770713,
+            "median_seconds": 2.28274,
+            "completion_tps": 14.018244,
+            "estimated_decode_tps": 20.502292,
             "repeatable_text": true,
-            "cold_one_seconds": 2.198634,
-            "warmup_seconds": 4.206336,
+            "cold_one_seconds": 3.077716,
+            "warmup_seconds": 3.162056,
             "one_seconds": [
-              1.306063,
-              1.022078,
-              1.068915
+              0.841111,
+              0.770713,
+              0.740732
             ],
             "full_seconds": [
-              3.625461,
-              3.38288,
-              3.36063
+              2.373332,
+              2.248525,
+              2.28274
             ],
             "prompt_tokens": 20,
             "completion_tokens": 32,
@@ -1294,23 +1294,23 @@
             "completion_text_sha256": "8ebb4c42ed404b1186fc640a1de29eabde69896e0138575beaeb8b0e9f61898a"
           },
           "vulkan": {
-            "startup_seconds": 0.776703,
-            "median_one_seconds": 0.431258,
-            "median_seconds": 3.033375,
-            "completion_tps": 10.549305,
-            "estimated_decode_tps": 11.913374,
+            "startup_seconds": 0.616992,
+            "median_one_seconds": 0.451215,
+            "median_seconds": 3.220366,
+            "completion_tps": 9.936758,
+            "estimated_decode_tps": 11.194768,
             "repeatable_text": true,
-            "cold_one_seconds": 7.490723,
-            "warmup_seconds": 3.178595,
+            "cold_one_seconds": 5.396232,
+            "warmup_seconds": 3.209129,
             "one_seconds": [
-              0.421135,
-              0.431258,
-              0.543685
+              0.452969,
+              0.420624,
+              0.451215
             ],
             "full_seconds": [
-              3.057571,
-              3.033375,
-              2.984616
+              3.108062,
+              3.220366,
+              3.284791
             ],
             "prompt_tokens": 20,
             "completion_tokens": 32,
@@ -1321,30 +1321,30 @@
         "task_usage_medians": {
           "cpu": {
             "one": {
-              "resident": 6527631360,
+              "resident": 6528679936,
               "read_bytes": 0,
               "pageins": 0,
-              "footprint": 106601360
+              "footprint": 103521192
             },
             "full": {
-              "resident": 6526763008,
-              "read_bytes": 16384,
-              "pageins": 1,
-              "footprint": 107289488
+              "resident": 6528679936,
+              "read_bytes": 0,
+              "pageins": 0,
+              "footprint": 103537576
             }
           },
           "vulkan": {
             "one": {
-              "resident": 453181440,
-              "read_bytes": 3227648,
-              "pageins": 114,
-              "footprint": 716607136
+              "resident": 97320960,
+              "read_bytes": 0,
+              "pageins": 0,
+              "footprint": 710577848
             },
             "full": {
-              "resident": 452231168,
-              "read_bytes": 3014656,
-              "pageins": 77,
-              "footprint": 717491872
+              "resident": 94273536,
+              "read_bytes": 0,
+              "pageins": 0,
+              "footprint": 711446176
             }
           }
         },
@@ -1353,26 +1353,26 @@
       "short_generation_untiled": {
         "server_sha256": "27bd6936b994df266351a61799bc51144f169065bca5c34d1406899f6e5b11b9",
         "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
-        "receipt": "vk-opt/loaded-untiled-prefix/summary.json",
+        "receipt": "vk-opt/deliver-untiled-prefix/summary.json",
         "policies": {
           "vulkan": {
-            "startup_seconds": 0.799753,
-            "median_one_seconds": 4.343756,
-            "median_seconds": 7.751004,
-            "completion_tps": 4.128497,
-            "estimated_decode_tps": 9.098252,
+            "startup_seconds": 0.539612,
+            "median_one_seconds": 4.127227,
+            "median_seconds": 7.63949,
+            "completion_tps": 4.188761,
+            "estimated_decode_tps": 8.82622,
             "repeatable_text": true,
-            "cold_one_seconds": 6.651754,
-            "warmup_seconds": 7.662226,
+            "cold_one_seconds": 11.159166,
+            "warmup_seconds": 7.577788,
             "one_seconds": [
-              4.343756,
-              4.39853,
-              4.334567
+              4.127227,
+              4.114289,
+              4.394398
             ],
             "full_seconds": [
-              7.619176,
-              7.751004,
-              7.776611
+              7.518216,
+              7.63949,
+              7.849814
             ],
             "prompt_tokens": 20,
             "completion_tokens": 32,
@@ -1383,16 +1383,16 @@
         "task_usage_medians": {
           "vulkan": {
             "one": {
-              "resident": 125222912,
-              "read_bytes": 229376,
-              "pageins": 6,
-              "footprint": 745885368
+              "resident": 31227904,
+              "read_bytes": 32768,
+              "pageins": 2,
+              "footprint": 747261624
             },
             "full": {
-              "resident": 131645440,
-              "read_bytes": 3883008,
-              "pageins": 101,
-              "footprint": 765300408
+              "resident": 37060608,
+              "read_bytes": 3485696,
+              "pageins": 78,
+              "footprint": 766676664
             }
           }
         },
@@ -2726,6 +2726,345 @@
               }
             }
           ]
+        },
+        "quiet_expert_recheck": {
+          "runtime_commit": "0472cc0760a2084b377d0b957fa9772c625c1266",
+          "receipt": "vk-opt/paired-operator-clean",
+          "method": "Five repeats of the same expert timing test without other model or compiler processes. The test forces both single-row paths.",
+          "observations": [
+            {
+              "format": "Q4_K",
+              "width": 2048,
+              "rows": 1,
+              "median_us": {
+                "ordinary": 803.12,
+                "packed": 899.68
+              },
+              "samples_us": {
+                "ordinary": [
+                  803.12,
+                  727.77,
+                  1133.1,
+                  635.92,
+                  1087.7
+                ],
+                "packed": [
+                  899.68,
+                  1024.94,
+                  929.16,
+                  385.07,
+                  426.34
+                ]
+              }
+            },
+            {
+              "format": "Q4_K",
+              "width": 2048,
+              "rows": 8,
+              "median_us": {
+                "ordinary": 4563.17,
+                "packed": 3303.71,
+                "grouped": 2162.66
+              },
+              "samples_us": {
+                "ordinary": [
+                  4657.56,
+                  4635.33,
+                  4426.8,
+                  4563.17,
+                  4212.54
+                ],
+                "packed": [
+                  3070.55,
+                  3469.97,
+                  3556.81,
+                  3303.71,
+                  3282.07
+                ],
+                "grouped": [
+                  2283.49,
+                  1992.61,
+                  2162.66,
+                  1909.18,
+                  2603.44
+                ]
+              }
+            },
+            {
+              "format": "Q4_K",
+              "width": 512,
+              "rows": 1,
+              "median_us": {
+                "ordinary": 763.75,
+                "packed": 387.89
+              },
+              "samples_us": {
+                "ordinary": [
+                  883.16,
+                  425.35,
+                  570.98,
+                  763.75,
+                  848.54
+                ],
+                "packed": [
+                  323.01,
+                  510.39,
+                  839.07,
+                  387.89,
+                  231.71
+                ]
+              }
+            },
+            {
+              "format": "Q4_K",
+              "width": 512,
+              "rows": 8,
+              "median_us": {
+                "ordinary": 2554.17,
+                "packed": 1675.45,
+                "grouped": 1464.71
+              },
+              "samples_us": {
+                "ordinary": [
+                  3190.55,
+                  2554.17,
+                  2599.91,
+                  2529.83,
+                  2284.2
+                ],
+                "packed": [
+                  1572.69,
+                  1634.95,
+                  1787.77,
+                  1934.27,
+                  1675.45
+                ],
+                "grouped": [
+                  1209.17,
+                  1519.44,
+                  1464.71,
+                  1506.82,
+                  1362.66
+                ]
+              }
+            },
+            {
+              "format": "Q5_K",
+              "width": 2048,
+              "rows": 1,
+              "median_us": {
+                "ordinary": 927.65,
+                "packed": 738.6
+              },
+              "samples_us": {
+                "ordinary": [
+                  933.69,
+                  862.81,
+                  1175.17,
+                  586.09,
+                  927.65
+                ],
+                "packed": [
+                  690.96,
+                  669.34,
+                  798.0,
+                  1037.69,
+                  738.6
+                ]
+              }
+            },
+            {
+              "format": "Q5_K",
+              "width": 2048,
+              "rows": 8,
+              "median_us": {
+                "ordinary": 4134.48,
+                "packed": 3352.59,
+                "grouped": 2858.31
+              },
+              "samples_us": {
+                "ordinary": [
+                  4431.69,
+                  4134.48,
+                  4133.26,
+                  4008.32,
+                  4467.42
+                ],
+                "packed": [
+                  3366.7,
+                  3273.6,
+                  3249.09,
+                  3379.64,
+                  3352.59
+                ],
+                "grouped": [
+                  2858.31,
+                  2851.32,
+                  2661.11,
+                  2923.34,
+                  3107.83
+                ]
+              }
+            },
+            {
+              "format": "Q5_K",
+              "width": 512,
+              "rows": 1,
+              "median_us": {
+                "ordinary": 279.28,
+                "packed": 263.2
+              },
+              "samples_us": {
+                "ordinary": [
+                  249.51,
+                  279.28,
+                  1127.71,
+                  261.79,
+                  412.57
+                ],
+                "packed": [
+                  746.92,
+                  255.38,
+                  433.49,
+                  243.1,
+                  263.2
+                ]
+              }
+            },
+            {
+              "format": "Q5_K",
+              "width": 512,
+              "rows": 8,
+              "median_us": {
+                "ordinary": 2791.88,
+                "packed": 2141.84,
+                "grouped": 1361.8
+              },
+              "samples_us": {
+                "ordinary": [
+                  3059.25,
+                  2864.47,
+                  2702.58,
+                  2762.34,
+                  2791.88
+                ],
+                "packed": [
+                  2383.74,
+                  2125.53,
+                  2141.84,
+                  1961.02,
+                  2428.88
+                ],
+                "grouped": [
+                  2183.53,
+                  1361.8,
+                  1664.41,
+                  1354.75,
+                  1316.31
+                ]
+              }
+            },
+            {
+              "format": "Q6_K",
+              "width": 2048,
+              "rows": 1,
+              "median_us": {
+                "ordinary": 689.5
+              },
+              "samples_us": {
+                "ordinary": [
+                  689.5,
+                  765.44,
+                  1410.02,
+                  625.6,
+                  572.82
+                ]
+              }
+            },
+            {
+              "format": "Q6_K",
+              "width": 2048,
+              "rows": 8,
+              "median_us": {
+                "ordinary": 3608.85,
+                "packed": 3440.48,
+                "grouped": 3367.71
+              },
+              "samples_us": {
+                "ordinary": [
+                  3769.97,
+                  3707.88,
+                  3608.85,
+                  3592.3,
+                  3534.65
+                ],
+                "packed": [
+                  3392.08,
+                  3737.81,
+                  3337.35,
+                  3709.83,
+                  3440.48
+                ],
+                "grouped": [
+                  3390.28,
+                  3454.73,
+                  2592.91,
+                  3367.71,
+                  3223.23
+                ]
+              }
+            },
+            {
+              "format": "Q6_K",
+              "width": 512,
+              "rows": 1,
+              "median_us": {
+                "ordinary": 410.04
+              },
+              "samples_us": {
+                "ordinary": [
+                  410.04,
+                  431.62,
+                  319.26,
+                  511.8,
+                  258.91
+                ]
+              }
+            },
+            {
+              "format": "Q6_K",
+              "width": 512,
+              "rows": 8,
+              "median_us": {
+                "ordinary": 2107.66,
+                "packed": 2487.05,
+                "grouped": 1907.67
+              },
+              "samples_us": {
+                "ordinary": [
+                  1833.08,
+                  2107.66,
+                  1473.52,
+                  2711.74,
+                  2581.96
+                ],
+                "packed": [
+                  2487.05,
+                  2790.92,
+                  2202.02,
+                  2499.18,
+                  2312.3
+                ],
+                "grouped": [
+                  2099.35,
+                  1399.92,
+                  1368.5,
+                  1907.67,
+                  2181.08
+                ]
+              }
+            }
+          ]
         }
       },
       "apple_q5_expert_decode": {
@@ -3450,9 +3789,192 @@
             "same_text": true
           }
         },
-        "observations": "Both sets of server comparisons ran alongside a CPU inference workload. The 16-token completion rates changed by -4.7% to +2.4%. The microbenchmark gain did not translate to a consistent end-to-end improvement."
+        "observations": "Both sets of server comparisons ran alongside a CPU inference workload. The 16-token completion rates changed by -4.7% to +2.4%. The microbenchmark gain did not translate to a consistent end-to-end improvement.",
+        "quiet_streaming_32_tokens": {
+          "method": "Five SSE trials per binary order. Medians pool ten post-first-text rates per variant. deliver is the packed single-row path, coop the cooperative single-row path.",
+          "results": {
+            "Q5_K_S": {
+              "deliver_first": {
+                "deliver": {
+                  "receipt": "vk-opt/q5-clean/Q5_K_S-deliver/summary.json",
+                  "median_post_first_text_tps": 6.133032498197476,
+                  "rates": [
+                    6.096160840761512,
+                    6.1906574213786,
+                    6.181951945837873,
+                    6.0847314068459095,
+                    6.133032498197476
+                  ],
+                  "median_full_request_reads": 49152
+                },
+                "coop": {
+                  "receipt": "vk-opt/q5-clean/Q5_K_S-coop/summary.json",
+                  "median_post_first_text_tps": 5.529739411181364,
+                  "rates": [
+                    5.529739411181364,
+                    5.395381614222545,
+                    5.455893308834461,
+                    6.172194366867338,
+                    6.074204093310501
+                  ],
+                  "median_full_request_reads": 27607040
+                }
+              },
+              "coop_first": {
+                "deliver": {
+                  "receipt": "vk-opt/q5-reverse/Q5_K_S-deliver/summary.json",
+                  "median_post_first_text_tps": 6.091610003452479,
+                  "rates": [
+                    6.3602161784168265,
+                    5.2996914618335484,
+                    6.091610003452479,
+                    5.98714304527183,
+                    6.170757858386655
+                  ],
+                  "median_full_request_reads": 0
+                },
+                "coop": {
+                  "receipt": "vk-opt/q5-reverse/Q5_K_S-coop/summary.json",
+                  "median_post_first_text_tps": 6.017848745252879,
+                  "rates": [
+                    6.0849866033807265,
+                    6.017848745252879,
+                    6.071049789069482,
+                    5.997379435382876,
+                    5.979788315483555
+                  ],
+                  "median_full_request_reads": 0
+                }
+              },
+              "pooled_post_first_text_tps": {
+                "deliver": 6.114596669479495,
+                "coop": 6.007614090317878
+              },
+              "text_sha256": "a25fecb77c0a7ee063f0505e38a69bf5860be8eae45dda058bddc0450b0af4f9"
+            },
+            "Q5_K_M": {
+              "deliver_first": {
+                "deliver": {
+                  "receipt": "vk-opt/q5-reverse/Q5_K_M-deliver/summary.json",
+                  "median_post_first_text_tps": 5.833017091178778,
+                  "rates": [
+                    5.865521241418006,
+                    5.54973285245706,
+                    6.062671152224935,
+                    5.562711024282811,
+                    5.833017091178778
+                  ],
+                  "median_full_request_reads": 84377600
+                },
+                "coop": {
+                  "receipt": "vk-opt/q5-reverse/Q5_K_M-coop/summary.json",
+                  "median_post_first_text_tps": 5.459708802038175,
+                  "rates": [
+                    5.21029029280876,
+                    5.459708802038175,
+                    5.910182104616255,
+                    5.665555583481858,
+                    5.345004255230453
+                  ],
+                  "median_full_request_reads": 770048
+                }
+              },
+              "coop_first": {
+                "deliver": {
+                  "receipt": "vk-opt/q5-clean/Q5_K_M-deliver/summary.json",
+                  "median_post_first_text_tps": 5.315162982543181,
+                  "rates": [
+                    5.184722824260251,
+                    5.263159272599034,
+                    5.315162982543181,
+                    5.403274165667241,
+                    5.709384326236388
+                  ],
+                  "median_full_request_reads": 116555776
+                },
+                "coop": {
+                  "receipt": "vk-opt/q5-clean/Q5_K_M-coop/summary.json",
+                  "median_post_first_text_tps": 5.855443824679437,
+                  "rates": [
+                    5.7319740494346725,
+                    5.855443824679437,
+                    5.865126867675888,
+                    5.72039608106104,
+                    5.856113036533514
+                  ],
+                  "median_full_request_reads": 86425600
+                }
+              },
+              "pooled_post_first_text_tps": {
+                "deliver": 5.556221938369935,
+                "coop": 5.726185065247856
+              },
+              "text_sha256": "de6c9ad5b7cacbd71d1fc3f60f878f7f0e2543f7074277a57bc0f54fbfc7476f"
+            },
+            "Q3_K_L": {
+              "deliver_first": {
+                "deliver": {
+                  "receipt": "vk-opt/q5-clean/Q3_K_L-deliver/summary.json",
+                  "median_post_first_text_tps": 7.157384861312772,
+                  "rates": [
+                    7.134209859126665,
+                    7.13772025880499,
+                    7.278524692294959,
+                    7.157384861312772,
+                    7.314791112362966
+                  ],
+                  "median_full_request_reads": 0
+                },
+                "coop": {
+                  "receipt": "vk-opt/q5-clean/Q3_K_L-coop/summary.json",
+                  "median_post_first_text_tps": 7.042204262521523,
+                  "rates": [
+                    6.998155365284339,
+                    7.0609290126510835,
+                    6.997244853117713,
+                    7.042204262521523,
+                    7.105646299232113
+                  ],
+                  "median_full_request_reads": 0
+                }
+              },
+              "coop_first": {
+                "deliver": {
+                  "receipt": "vk-opt/q5-reverse/Q3_K_L-deliver/summary.json",
+                  "median_post_first_text_tps": 7.0095480685356515,
+                  "rates": [
+                    6.967642800567222,
+                    7.0095480685356515,
+                    6.909215094907492,
+                    7.172419964083645,
+                    7.1551223810694085
+                  ],
+                  "median_full_request_reads": 0
+                },
+                "coop": {
+                  "receipt": "vk-opt/q5-reverse/Q3_K_L-coop/summary.json",
+                  "median_post_first_text_tps": 7.093955164070133,
+                  "rates": [
+                    7.112472830968894,
+                    7.102795425832287,
+                    7.093955164070133,
+                    7.0926139124682495,
+                    6.9319445443188705
+                  ],
+                  "median_full_request_reads": 0
+                }
+              },
+              "pooled_post_first_text_tps": {
+                "deliver": 7.146421319937199,
+                "coop": 7.076771462559666
+              },
+              "text_sha256": "6bdb14f8b1e2bb9eb14b3779245a157e0dcd9e3062bed5d61d8703f72fbdfec5"
+            }
+          },
+          "decision": "The final runtime retains the packed Q5_K single-token kernel and grouped prefill. Across ten SSE trials per binary and file, the Apple-specific cooperative variant changed median post-first-text throughput by −1.7% on Q5_K_S, +3.1% on Q5_K_M and −1.0% on Q3_K_L. The direction changed with binary order on the last two files. This did not justify a separate Apple dispatch rule."
+        }
       },
-      "timing_conditions": "A separate process was running CPU inference throughout both ordering tests and both 32-token controls. These are observations under load. They do not measure uncontended CPU throughput. For 64 generated tokens the Vulkan completion rate was 8.5% lower than CPU with Vulkan first and 10.3% lower with CPU first. For 32 tokens on the same text it was 11.5% higher than CPU. Default Vulkan processed the 32-token response at 2.56× the rate with tiling disabled. The switch changes multiple projection and routing kernels.\n\nIn separate 64-token measurements, host-scheduled Vulkan served 2.29 tokens/s, with 1,448.4 MB of median server reads and 88,782 page-ins. Its text matched CPU. Auto served 5.82 tokens/s, with 46.6 MB of median server reads and 2,604 page-ins. Its text differed from both primary policies. These measurements include any paging costs.",
+      "timing_conditions": "Each timing series began after a quiet interval with no other model server, model CLI or Rust compiler detected. This check cannot exclude ordinary OS noise. In the 0472cc0 ordering control for 64 generated tokens the Vulkan completion rate was 37.0% lower than CPU with Vulkan first and 35.6% lower with CPU first. For 32 tokens on the same text it was 29.1% lower than CPU. Default Vulkan processed the 32-token response at 2.37× the rate with tiling disabled. The switch changes multiple projection and routing kernels.\n\nIn separate 64-token measurements, host-scheduled Vulkan served 2.60 tokens/s, with 361.4 MB of median server reads and 21,948 page-ins. Its text matched CPU. Auto served 6.75 tokens/s, with 0.0 MB of median server reads and 1 page-in. Its text differed from both primary policies. These measurements include any paging costs.",
       "sse": {
         "method": "Read nonempty text deltas over HTTP with usage enabled. Report post-first rates only when delta counts equal actual completion token counts. stream-control ran with concurrent CPU inference.",
         "harness": "587eae3",
@@ -3562,6 +4084,111 @@
               }
             }
           },
+          "stream-clean": {
+            "receipt": "vk-opt/stream-clean/summary.json",
+            "options": {
+              "context": 512,
+              "threads": 4,
+              "batch": 8,
+              "kv": "f16",
+              "tokens": 64,
+              "repeat": 3
+            },
+            "policies": {
+              "cpu": {
+                "completion_tps": 15.904259,
+                "median_seconds": 4.024079,
+                "median_first_text_seconds": 0.751411,
+                "median_post_first_text_tps": 19.532732,
+                "task_usage_medians": {
+                  "one": {
+                    "pageins": 0,
+                    "read_bytes": 0,
+                    "resident": 6934249472,
+                    "footprint": 106601384
+                  },
+                  "full": {
+                    "pageins": 0,
+                    "read_bytes": 0,
+                    "resident": 6863552512,
+                    "footprint": 111319976
+                  }
+                },
+                "cold_one_seconds": 2.472068,
+                "text_sha256": "6998845f962d358eb969291c928045916952f86281ab78a0e52da29f73c969f9",
+                "prompt_tokens": 20,
+                "samples": [
+                  {
+                    "seconds": 4.024079,
+                    "first_text_seconds": 0.745734,
+                    "last_text_seconds": 4.024023,
+                    "text_deltas": 64,
+                    "post_first_text_tps": 19.217338
+                  },
+                  {
+                    "seconds": 4.113121,
+                    "first_text_seconds": 0.88765,
+                    "last_text_seconds": 4.113005,
+                    "text_deltas": 64,
+                    "post_first_text_tps": 19.532732
+                  },
+                  {
+                    "seconds": 3.862163,
+                    "first_text_seconds": 0.751411,
+                    "last_text_seconds": 3.862091,
+                    "text_deltas": 64,
+                    "post_first_text_tps": 20.252805
+                  }
+                ]
+              },
+              "vulkan": {
+                "completion_tps": 10.032371,
+                "median_seconds": 6.37935,
+                "median_first_text_seconds": 0.4403,
+                "median_post_first_text_tps": 10.553567,
+                "task_usage_medians": {
+                  "one": {
+                    "pageins": 0,
+                    "read_bytes": 0,
+                    "resident": 300482560,
+                    "footprint": 714854072
+                  },
+                  "full": {
+                    "pageins": 0,
+                    "read_bytes": 0,
+                    "resident": 301826048,
+                    "footprint": 716672696
+                  }
+                },
+                "cold_one_seconds": 4.84909,
+                "text_sha256": "36cfefc189ad8d04111e6f05410eddfab04ad44da5ce37fa3e946395843f08d5",
+                "prompt_tokens": 20,
+                "samples": [
+                  {
+                    "seconds": 6.530785,
+                    "first_text_seconds": 0.451727,
+                    "last_text_seconds": 6.530738,
+                    "text_deltas": 64,
+                    "post_first_text_tps": 10.363527
+                  },
+                  {
+                    "seconds": 6.308187,
+                    "first_text_seconds": 0.4403,
+                    "last_text_seconds": 6.307732,
+                    "text_deltas": 64,
+                    "post_first_text_tps": 10.737236
+                  },
+                  {
+                    "seconds": 6.37935,
+                    "first_text_seconds": 0.409485,
+                    "last_text_seconds": 6.379031,
+                    "text_deltas": 64,
+                    "post_first_text_tps": 10.553567
+                  }
+                ]
+              }
+            }
+          },
           "long-server": {
             "receipt": "vk-opt/long-server/summary.json",
             "options": {
@@ -3638,9 +4265,792 @@
                 ]
               }
             }
+          },
+          "long-clean": {
+            "receipt": "vk-opt/long-clean/summary.json",
+            "options": {
+              "context": 2048,
+              "threads": 4,
+              "batch": 64,
+              "kv": "f16",
+              "tokens": 2,
+              "repeat": 1
+            },
+            "policies": {
+              "vulkan": {
+                "completion_tps": 0.13147,
+                "median_seconds": 15.212614,
+                "median_first_text_seconds": 15.128003,
+                "median_post_first_text_tps": 12.639642,
+                "task_usage_medians": {
+                  "one": {
+                    "pageins": 217,
+                    "read_bytes": 5750784,
+                    "resident": 186597376,
+                    "footprint": 729009896
+                  },
+                  "full": {
+                    "pageins": 216,
+                    "read_bytes": 5767168,
+                    "resident": 146604032,
+                    "footprint": 710102712
+                  }
+                },
+                "cold_one_seconds": 17.542024,
+                "text_sha256": "6a411b670e4767ee65bd26cdfed76a7f0991f4df523c8567794421e31df78f47",
+                "prompt_tokens": 1080,
+                "samples": [
+                  {
+                    "seconds": 15.212614,
+                    "first_text_seconds": 15.128003,
+                    "last_text_seconds": 15.207119,
+                    "text_deltas": 2,
+                    "post_first_text_tps": 12.639642
+                  }
+                ]
+              },
+              "cpu": {
+                "completion_tps": 0.040667,
+                "median_seconds": 49.179428,
+                "median_first_text_seconds": 49.065176,
+                "median_post_first_text_tps": 8.765077,
+                "task_usage_medians": {
+                  "one": {
+                    "pageins": 4109,
+                    "read_bytes": 67944448,
+                    "resident": 8305033216,
+                    "footprint": 182426536
+                  },
+                  "full": {
+                    "pageins": 18040,
+                    "read_bytes": 299941888,
+                    "resident": 8001273856,
+                    "footprint": 182426536
+                  }
+                },
+                "cold_one_seconds": 54.62328,
+                "text_sha256": "6a411b670e4767ee65bd26cdfed76a7f0991f4df523c8567794421e31df78f47",
+                "prompt_tokens": 1080,
+                "samples": [
+                  {
+                    "seconds": 49.179428,
+                    "first_text_seconds": 49.065176,
+                    "last_text_seconds": 49.179265,
+                    "text_deltas": 2,
+                    "post_first_text_tps": 8.765077
+                  }
+                ]
+              }
+            }
           }
         }
-      }
+      },
+      "background_cpu_control": {
+        "notes": "Paired requests on the same binaries and device with one concurrent CPU inference job. The untiled prefix disables tiling. No process priorities were changed.",
+        "cases": {
+          "throughput": {
+            "server_sha256": "27bd6936b994df266351a61799bc51144f169065bca5c34d1406899f6e5b11b9",
+            "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+            "receipt": "vk-opt/loaded-throughput/summary.json",
+            "policies": {
+              "vulkan": {
+                "startup_seconds": 0.540379,
+                "median_one_seconds": 0.43002,
+                "median_seconds": 6.022095,
+                "completion_tps": 10.627531,
+                "estimated_decode_tps": 11.265942,
+                "repeatable_text": true,
+                "cold_one_seconds": 14.145523,
+                "warmup_seconds": 5.868914,
+                "one_seconds": [
+                  0.448716,
+                  0.407369,
+                  0.43002
+                ],
+                "full_seconds": [
+                  6.009915,
+                  6.02795,
+                  6.022095
+                ],
+                "prompt_tokens": 20,
+                "completion_tokens": 64,
+                "first_difference_from_first_policy_chars": null,
+                "completion_text_sha256": "36cfefc189ad8d04111e6f05410eddfab04ad44da5ce37fa3e946395843f08d5"
+              },
+              "cpu": {
+                "startup_seconds": 0.267744,
+                "median_one_seconds": 1.083082,
+                "median_seconds": 5.509463,
+                "completion_tps": 11.616376,
+                "estimated_decode_tps": 14.232846,
+                "repeatable_text": true,
+                "cold_one_seconds": 2.284046,
+                "warmup_seconds": 6.45643,
+                "one_seconds": [
+                  1.280504,
+                  1.020868,
+                  1.083082
+                ],
+                "full_seconds": [
+                  5.509463,
+                  5.442087,
+                  5.576891
+                ],
+                "prompt_tokens": 20,
+                "completion_tokens": 64,
+                "first_difference_from_first_policy_chars": 185,
+                "completion_text_sha256": "6998845f962d358eb969291c928045916952f86281ab78a0e52da29f73c969f9"
+              }
+            },
+            "task_usage_medians": {
+              "cpu": {
+                "one": {
+                  "resident": 6856785920,
+                  "read_bytes": 16384,
+                  "pageins": 1,
+                  "footprint": 111893416
+                },
+                "full": {
+                  "resident": 6858342400,
+                  "read_bytes": 0,
+                  "pageins": 0,
+                  "footprint": 114072488
+                }
+              },
+              "vulkan": {
+                "one": {
+                  "resident": 51412992,
+                  "read_bytes": 2506752,
+                  "pageins": 103,
+                  "footprint": 712822432
+                },
+                "full": {
+                  "resident": 44630016,
+                  "read_bytes": 3309568,
+                  "pageins": 77,
+                  "footprint": 715378336
+                }
+              }
+            }
+          },
+          "reversed": {
+            "server_sha256": "27bd6936b994df266351a61799bc51144f169065bca5c34d1406899f6e5b11b9",
+            "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+            "receipt": "vk-opt/loaded-reversed/summary.json",
+            "policies": {
+              "cpu": {
+                "startup_seconds": 0.280203,
+                "median_one_seconds": 0.908783,
+                "median_seconds": 5.289741,
+                "completion_tps": 12.098892,
+                "estimated_decode_tps": 14.380417,
+                "repeatable_text": true,
+                "cold_one_seconds": 1.591538,
+                "warmup_seconds": 5.381235,
+                "one_seconds": [
+                  0.908783,
+                  0.898669,
+                  1.012867
+                ],
+                "full_seconds": [
+                  4.70782,
+                  5.289741,
+                  5.461611
+                ],
+                "prompt_tokens": 20,
+                "completion_tokens": 64,
+                "first_difference_from_first_policy_chars": null,
+                "completion_text_sha256": "6998845f962d358eb969291c928045916952f86281ab78a0e52da29f73c969f9"
+              },
+              "vulkan": {
+                "startup_seconds": 0.778765,
+                "median_one_seconds": 0.436977,
+                "median_seconds": 5.89934,
+                "completion_tps": 10.848671,
+                "estimated_decode_tps": 11.533469,
+                "repeatable_text": true,
+                "cold_one_seconds": 6.678167,
+                "warmup_seconds": 6.118127,
+                "one_seconds": [
+                  0.602536,
+                  0.436977,
+                  0.428459
+                ],
+                "full_seconds": [
+                  5.955449,
+                  5.895099,
+                  5.89934
+                ],
+                "prompt_tokens": 20,
+                "completion_tokens": 64,
+                "first_difference_from_first_policy_chars": 185,
+                "completion_text_sha256": "36cfefc189ad8d04111e6f05410eddfab04ad44da5ce37fa3e946395843f08d5"
+              }
+            },
+            "task_usage_medians": {
+              "cpu": {
+                "one": {
+                  "resident": 6859866112,
+                  "read_bytes": 0,
+                  "pageins": 0,
+                  "footprint": 108436392
+                },
+                "full": {
+                  "resident": 6860308480,
+                  "read_bytes": 0,
+                  "pageins": 0,
+                  "footprint": 108518312
+                }
+              },
+              "vulkan": {
+                "one": {
+                  "resident": 71958528,
+                  "read_bytes": 0,
+                  "pageins": 0,
+                  "footprint": 705023648
+                },
+                "full": {
+                  "resident": 67026944,
+                  "read_bytes": 0,
+                  "pageins": 0,
+                  "footprint": 706825888
+                }
+              }
+            }
+          },
+          "common-prefix": {
+            "server_sha256": "27bd6936b994df266351a61799bc51144f169065bca5c34d1406899f6e5b11b9",
+            "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+            "receipt": "vk-opt/loaded-common-prefix/summary.json",
+            "policies": {
+              "cpu": {
+                "startup_seconds": 0.280872,
+                "median_one_seconds": 1.068915,
+                "median_seconds": 3.38288,
+                "completion_tps": 9.459396,
+                "estimated_decode_tps": 13.396916,
+                "repeatable_text": true,
+                "cold_one_seconds": 2.198634,
+                "warmup_seconds": 4.206336,
+                "one_seconds": [
+                  1.306063,
+                  1.022078,
+                  1.068915
+                ],
+                "full_seconds": [
+                  3.625461,
+                  3.38288,
+                  3.36063
+                ],
+                "prompt_tokens": 20,
+                "completion_tokens": 32,
+                "first_difference_from_first_policy_chars": null,
+                "completion_text_sha256": "8ebb4c42ed404b1186fc640a1de29eabde69896e0138575beaeb8b0e9f61898a"
+              },
+              "vulkan": {
+                "startup_seconds": 0.776703,
+                "median_one_seconds": 0.431258,
+                "median_seconds": 3.033375,
+                "completion_tps": 10.549305,
+                "estimated_decode_tps": 11.913374,
+                "repeatable_text": true,
+                "cold_one_seconds": 7.490723,
+                "warmup_seconds": 3.178595,
+                "one_seconds": [
+                  0.421135,
+                  0.431258,
+                  0.543685
+                ],
+                "full_seconds": [
+                  3.057571,
+                  3.033375,
+                  2.984616
+                ],
+                "prompt_tokens": 20,
+                "completion_tokens": 32,
+                "first_difference_from_first_policy_chars": null,
+                "completion_text_sha256": "8ebb4c42ed404b1186fc640a1de29eabde69896e0138575beaeb8b0e9f61898a"
+              }
+            },
+            "task_usage_medians": {
+              "cpu": {
+                "one": {
+                  "resident": 6527631360,
+                  "read_bytes": 0,
+                  "pageins": 0,
+                  "footprint": 106601360
+                },
+                "full": {
+                  "resident": 6526763008,
+                  "read_bytes": 16384,
+                  "pageins": 1,
+                  "footprint": 107289488
+                }
+              },
+              "vulkan": {
+                "one": {
+                  "resident": 453181440,
+                  "read_bytes": 3227648,
+                  "pageins": 114,
+                  "footprint": 716607136
+                },
+                "full": {
+                  "resident": 452231168,
+                  "read_bytes": 3014656,
+                  "pageins": 77,
+                  "footprint": 717491872
+                }
+              }
+            }
+          },
+          "untiled-prefix": {
+            "server_sha256": "27bd6936b994df266351a61799bc51144f169065bca5c34d1406899f6e5b11b9",
+            "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+            "receipt": "vk-opt/loaded-untiled-prefix/summary.json",
+            "policies": {
+              "vulkan": {
+                "startup_seconds": 0.799753,
+                "median_one_seconds": 4.343756,
+                "median_seconds": 7.751004,
+                "completion_tps": 4.128497,
+                "estimated_decode_tps": 9.098252,
+                "repeatable_text": true,
+                "cold_one_seconds": 6.651754,
+                "warmup_seconds": 7.662226,
+                "one_seconds": [
+                  4.343756,
+                  4.39853,
+                  4.334567
+                ],
+                "full_seconds": [
+                  7.619176,
+                  7.751004,
+                  7.776611
+                ],
+                "prompt_tokens": 20,
+                "completion_tokens": 32,
+                "first_difference_from_first_policy_chars": null,
+                "completion_text_sha256": "8ebb4c42ed404b1186fc640a1de29eabde69896e0138575beaeb8b0e9f61898a"
+              }
+            },
+            "task_usage_medians": {
+              "vulkan": {
+                "one": {
+                  "resident": 125222912,
+                  "read_bytes": 229376,
+                  "pageins": 6,
+                  "footprint": 745885368
+                },
+                "full": {
+                  "resident": 131645440,
+                  "read_bytes": 3883008,
+                  "pageins": 101,
+                  "footprint": 765300408
+                }
+              }
+            }
+          },
+          "hybrid": {
+            "server_sha256": "27bd6936b994df266351a61799bc51144f169065bca5c34d1406899f6e5b11b9",
+            "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+            "receipt": "vk-opt/loaded-hybrid/summary.json",
+            "policies": {
+              "host": {
+                "startup_seconds": 0.781181,
+                "median_one_seconds": 7.770485,
+                "median_seconds": 27.975632,
+                "completion_tps": 2.287705,
+                "estimated_decode_tps": 3.118018,
+                "repeatable_text": true,
+                "cold_one_seconds": 24.982738,
+                "warmup_seconds": 30.207728,
+                "one_seconds": [
+                  7.770485,
+                  7.906776,
+                  7.747075
+                ],
+                "full_seconds": [
+                  31.325837,
+                  27.975632,
+                  27.607388
+                ],
+                "prompt_tokens": 20,
+                "completion_tokens": 64,
+                "first_difference_from_first_policy_chars": null,
+                "completion_text_sha256": "6998845f962d358eb969291c928045916952f86281ab78a0e52da29f73c969f9"
+              },
+              "auto": {
+                "startup_seconds": 0.269568,
+                "median_one_seconds": 4.193556,
+                "median_seconds": 10.997322,
+                "completion_tps": 5.819598,
+                "estimated_decode_tps": 9.259577,
+                "repeatable_text": true,
+                "cold_one_seconds": 28.996352,
+                "warmup_seconds": 11.671828,
+                "one_seconds": [
+                  4.990069,
+                  4.104232,
+                  4.193556
+                ],
+                "full_seconds": [
+                  11.637741,
+                  10.720042,
+                  10.997322
+                ],
+                "prompt_tokens": 20,
+                "completion_tokens": 64,
+                "first_difference_from_first_policy_chars": 308,
+                "completion_text_sha256": "6c9cabd13a2d8501c032352d8f0a1ecd29609642eadc265e7e511f4443a3fb44"
+              }
+            },
+            "task_usage_medians": {
+              "auto": {
+                "one": {
+                  "resident": 1008533504,
+                  "read_bytes": 3514368,
+                  "pageins": 90,
+                  "footprint": 8661415352
+                },
+                "full": {
+                  "resident": 811909120,
+                  "read_bytes": 46645248,
+                  "pageins": 2604,
+                  "footprint": 8467952936
+                }
+              },
+              "host": {
+                "one": {
+                  "resident": 303972352,
+                  "read_bytes": 767150592,
+                  "pageins": 47610,
+                  "footprint": 8505832864
+                },
+                "full": {
+                  "resident": 299991040,
+                  "read_bytes": 1448405504,
+                  "pageins": 88782,
+                  "footprint": 8494839224
+                }
+              }
+            }
+          }
+        }
+      },
+      "shipped_runtime": {
+        "runtime_source_commit": "81113587373f4dc8ff4e970868500f4af13a6a3e",
+        "series": {
+          "json": {
+            "server_sha256": "5c5fce36044f5fbd7090a654baa3c8f58080719fd27c518617675981ce896ed9",
+            "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+            "receipt": "vk-opt/shipped-json/summary.json",
+            "policies": {
+              "cpu": {
+                "completion_tps": 16.459199671987495,
+                "median_seconds": 3.8884029160253704,
+                "median_one_seconds": 0.7561127499793656,
+                "estimated_decode_tps": 20.1130791402787,
+                "task_usage_medians": {
+                  "one": {
+                    "pageins": 0,
+                    "read_bytes": 0,
+                    "resident": 6937329664,
+                    "footprint": 111549328
+                  },
+                  "full": {
+                    "pageins": 0,
+                    "read_bytes": 0,
+                    "resident": 6937362432,
+                    "footprint": 111582096
+                  }
+                },
+                "cold_seconds": 9.867045916966163,
+                "completion_text_sha256": "6998845f962d358eb969291c928045916952f86281ab78a0e52da29f73c969f9",
+                "full_seconds": [
+                  3.8884029160253704,
+                  3.8342115829582326,
+                  3.9341882090084255
+                ],
+                "startup_seconds": 0.28000670799519867,
+                "prompt_tokens": 20,
+                "completion_tokens": 64
+              },
+              "vulkan": {
+                "completion_tps": 9.966610428562843,
+                "median_seconds": 6.421440916019492,
+                "median_one_seconds": 0.43387312500271946,
+                "estimated_decode_tps": 10.521801539269374,
+                "task_usage_medians": {
+                  "one": {
+                    "pageins": 10,
+                    "read_bytes": 409600,
+                    "resident": 64339968,
+                    "footprint": 712724128
+                  },
+                  "full": {
+                    "pageins": 5,
+                    "read_bytes": 344064,
+                    "resident": 57393152,
+                    "footprint": 714509984
+                  }
+                },
+                "cold_seconds": 7.217142416979186,
+                "completion_text_sha256": "36cfefc189ad8d04111e6f05410eddfab04ad44da5ce37fa3e946395843f08d5",
+                "full_seconds": [
+                  6.486006833030842,
+                  6.391094874998089,
+                  6.421440916019492
+                ],
+                "startup_seconds": 0.5195335000171326,
+                "prompt_tokens": 20,
+                "completion_tokens": 64
+              }
+            },
+            "first_text_difference": 185
+          },
+          "sse": {
+            "server_sha256": "5c5fce36044f5fbd7090a654baa3c8f58080719fd27c518617675981ce896ed9",
+            "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+            "receipt": "vk-opt/shipped-sse/summary.json",
+            "policies": {
+              "vulkan": {
+                "completion_tps": 10.164697413779246,
+                "median_seconds": 6.296301541966386,
+                "median_one_seconds": 0.46086670801742,
+                "estimated_decode_tps": 10.796110622893638,
+                "median_first_text_seconds": 0.43400012503843755,
+                "median_post_first_text_tps": 10.783259144222482,
+                "task_usage_medians": {
+                  "one": {
+                    "pageins": 5,
+                    "read_bytes": 147456,
+                    "resident": 49954816,
+                    "footprint": 712511112
+                  },
+                  "full": {
+                    "pageins": 0,
+                    "read_bytes": 0,
+                    "resident": 44941312,
+                    "footprint": 714313352
+                  }
+                },
+                "cold_seconds": 4.249839291034732,
+                "completion_text_sha256": "36cfefc189ad8d04111e6f05410eddfab04ad44da5ce37fa3e946395843f08d5",
+                "full_seconds": [
+                  6.339604415989015,
+                  6.296301541966386,
+                  6.276812625001185
+                ],
+                "first_text_seconds": [
+                  0.4380743330111727,
+                  0.4313033340149559,
+                  0.43400012503843755
+                ],
+                "post_first_text_tps": [
+                  10.876701801320383,
+                  10.742290650503476,
+                  10.783259144222482
+                ],
+                "startup_seconds": 0.5358565830392763,
+                "prompt_tokens": 20,
+                "completion_tokens": 64
+              },
+              "cpu": {
+                "completion_tps": 15.741078444135246,
+                "median_seconds": 4.065795124974102,
+                "median_one_seconds": 0.7597470830078237,
+                "estimated_decode_tps": 19.055984426206532,
+                "median_first_text_seconds": 0.743401832995005,
+                "median_post_first_text_tps": 19.007166206459953,
+                "task_usage_medians": {
+                  "one": {
+                    "pageins": 0,
+                    "read_bytes": 0,
+                    "resident": 6855524352,
+                    "footprint": 108321680
+                  },
+                  "full": {
+                    "pageins": 3,
+                    "read_bytes": 49152,
+                    "resident": 6854983680,
+                    "footprint": 108354448
+                  }
+                },
+                "cold_seconds": 2.214480083959643,
+                "completion_text_sha256": "6998845f962d358eb969291c928045916952f86281ab78a0e52da29f73c969f9",
+                "full_seconds": [
+                  4.065795124974102,
+                  3.8811157909804024,
+                  4.235866250004619
+                ],
+                "first_text_seconds": [
+                  0.751205459004268,
+                  0.7427192499744706,
+                  0.743401832995005
+                ],
+                "post_first_text_tps": [
+                  19.007166206459953,
+                  20.07438569332241,
+                  18.039309154284773
+                ],
+                "startup_seconds": 0.26260341599117965,
+                "prompt_tokens": 20,
+                "completion_tokens": 64
+              }
+            },
+            "first_text_difference": 185
+          }
+        },
+        "conditions": "JSON measured CPU first and SSE measured Vulkan first. No other model jobs or Rust builds were detected at either start. Each policy ran with fresh KV. The runtime sources and shader files match the source commit named here."
+      },
+      "float_window_checks": {
+        "settings": "Two CLI rows with F32 KV and eight-row prefill. Includes trace reads. Four independent GGUF files with their own references.",
+        "runtime_commit": "0472cc0760a2084b377d0b957fa9772c625c1266",
+        "cases": {
+          "F16": {
+            "receipt": "vk-opt/float-matrix/F16/summary.json",
+            "sha256": "014047f1e0a7ca0cd69f6fa498b7ba322b04fded8c2160a58010b6a6df782e78",
+            "expert_window": true,
+            "stats": {
+              "submissions": 194,
+              "static_uploads": 223,
+              "static_upload_bytes": 799220800,
+              "host_write_bytes": 24096293864,
+              "host_read_bytes": 551760,
+              "transfer_submissions": 0,
+              "live_allocation_bytes": 3860666784,
+              "peak_allocation_bytes": 3860666784
+            },
+            "greedy": [
+              242,
+              42
+            ],
+            "reference": [
+              242,
+              42
+            ],
+            "rmse": [
+              0.0004465061021733507,
+              0.0003952760558325574
+            ],
+            "passed": false,
+            "hidden_trace": false,
+            "rust_cpu_rmse": [
+              6.023867276072773e-06,
+              7.001038869565822e-06
+            ],
+            "diagnostic_ties_rmse": [
+              1.0706579528886301e-05,
+              1.3256584603616548e-05
+            ],
+            "diagnostic_ties_passed": true
+          },
+          "BF16": {
+            "receipt": "vk-opt/float-matrix/BF16/summary.json",
+            "sha256": "73ca715f7bf2b702f5bb59fc03983725c61f12ce5a4c8df02b52c1adf4003fc0",
+            "expert_window": true,
+            "stats": {
+              "submissions": 193,
+              "static_uploads": 223,
+              "static_upload_bytes": 799220800,
+              "host_write_bytes": 24134042600,
+              "host_read_bytes": 551760,
+              "transfer_submissions": 0,
+              "live_allocation_bytes": 3860224416,
+              "peak_allocation_bytes": 3860224416
+            },
+            "greedy": [
+              242,
+              42
+            ],
+            "reference": [
+              242,
+              42
+            ],
+            "rmse": [
+              0.062056199006826615,
+              0.1543759405283624
+            ],
+            "passed": false,
+            "hidden_trace": false
+          },
+          "F32": {
+            "receipt": "vk-opt/float-matrix/F32/summary.json",
+            "sha256": "080291efc5fcd2fcc4ace10c7ba3eef1babfa99de4fc8d3d80439c9d9d2291d7",
+            "expert_window": true,
+            "stats": {
+              "submissions": 194,
+              "static_uploads": 224,
+              "static_upload_bytes": 2632131648,
+              "host_write_bytes": 48192570344,
+              "host_read_bytes": 551760,
+              "transfer_submissions": 0,
+              "live_allocation_bytes": 7675369904,
+              "peak_allocation_bytes": 7675369904
+            },
+            "greedy": [
+              242,
+              42
+            ],
+            "reference": [
+              242,
+              42
+            ],
+            "rmse": [
+              0.0004395455930707904,
+              0.00039467058718016795
+            ],
+            "passed": false,
+            "hidden_trace": false,
+            "rust_cpu_rmse": [
+              6.865213352494262e-06,
+              1.3071658813396138e-05
+            ],
+            "diagnostic_ties_rmse": [
+              1.3228673382899789e-05,
+              1.7474001328005244e-05
+            ],
+            "diagnostic_ties_passed": true
+          },
+          "BF16-official": {
+            "receipt": "vk-opt/float-matrix/BF16-official/summary.json",
+            "sha256": "46fafffe4cfa5349e07837399509bcf513628f97df231a13f6815ed9ffceb018",
+            "expert_window": true,
+            "stats": {
+              "submissions": 367,
+              "static_uploads": 223,
+              "static_upload_bytes": 799220800,
+              "host_write_bytes": 24134042600,
+              "host_read_bytes": 10259984,
+              "transfer_submissions": 0,
+              "live_allocation_bytes": 3860224416,
+              "peak_allocation_bytes": 3860224416
+            },
+            "greedy": [
+              242,
+              42
+            ],
+            "reference": [
+              242,
+              42
+            ],
+            "rmse": [
+              0.062056199006826615,
+              0.1543759405283624
+            ],
+            "passed": false,
+            "hidden_trace": true,
+            "rust_cpu_rmse": [
+              0.17152099678834826,
+              0.12155167845774836
+            ]
+          }
+        }
+      },
+      "ordering_control_runtime_commit": "0472cc0760a2084b377d0b957fa9772c625c1266",
+      "ordering_control_cli_sha256": "494ae909565aaf1abe7771a79a2788075bad652fcc6f0dfd573d741a85e02305",
+      "ordering_control_server_sha256": "27bd6936b994df266351a61799bc51144f169065bca5c34d1406899f6e5b11b9",
+      "scope": "The shipped_runtime object holds the final JSON and SSE measurements. The 0472cc0 ordering controls used the same Q4_K_M implementation and include additional runs with a concurrent CPU job. The two builds differ only for single-token Q5_K experts."
     },
     "q4_k_m_m4_server_tracefinal": {
       "kind": "server_warm_http",

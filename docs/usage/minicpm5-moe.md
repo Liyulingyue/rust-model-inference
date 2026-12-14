@@ -52,6 +52,8 @@ F32 和 F16 KV 都可选。省略 `--threads` 或传 `--threads 0` 时使用可�
 
 常驻图为每次请求单独建立 KV。HTTP 服务复用模型权重，首次推理对权重分页和上传做额外同步。后续请求直接使用已就绪的权重。常规采样每步只回读状态和一个 token ID。JEV、显式 logits 跟踪和接近概率边界的高精度复算需要回读 logits。
 
+在 16 GiB 的 Apple M4 上使用官方 Q4_K_M 时，短提示、长回复可以先试 `--compute cpu`。如果常驻服务处理较长的输入，或更看重首段文字出现的时间，可以先试 `--compute vulkan`。在[同一段 32 token 回复的对照](../../tools/oracle/minicpm5_moe/validation.md#current-server-performance)中，CPU 为 14.02 token/s，Vulkan 为 9.94 token/s。另一次 1,080 token 输入的[热请求](../../tools/oracle/minicpm5_moe/validation.md#longer-prompt)中，Vulkan 在 15.13 秒后返回首段文字，CPU 用了 49.07 秒。后一次比较包含读盘时间。
+
 预填充时，多个 token 选中同一专家，可以成对计算并复用权重。逐 token 解码时，每层选出的 16 个专家互不相同。按官方 Q4_K_M 的张量大小计算，每生成一个 token 约需读取 1.57 GB 权重，实际内存流量取决于缓存。因此即使每步只提交一次，短请求的 GPU 吞吐也可能低于 CPU。比较后端时建议使用[同一套 HTTP 测速命令](../../tools/oracle/minicpm5_moe/README.md#performance-reproduction)，分别看首次请求、后续请求和解码速度。
 
 在 Apple 集成 GPU 上，若权重和会话缓冲的估算总量超过设备堆的 60%，首次加载会打印 `expert_window=true`。此时注意力、KV、路由和专家计算都在 GPU 上。每个 MoE 层需要读回所选专家 ID，主机将去重后的专家权重复制到可复用的单层缓冲区。这会增加提交和传输次数，避免一次常驻过多权重。
