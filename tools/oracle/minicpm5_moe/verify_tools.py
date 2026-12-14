@@ -38,7 +38,7 @@ def server(args):
         port = reservation.getsockname()[1]
     base = f"http://127.0.0.1:{port}"
     command = [args.server, "--model", args.model, "--host", "127.0.0.1", "--port", str(port),
-               "--threads", str(args.threads), "--compute", "cpu", "--kv-cache", "f32",
+               "--threads", str(args.threads), "--compute", args.compute, "--kv-cache", args.kv,
                "--max-context", "512"]
     save(args.output / "server-command.json", list(map(str, command)))
     trace = args.output / "server-trace.jsonl"
@@ -203,7 +203,7 @@ def smoke(args):
         if streamed != choice["message"] or usage != followup["usage"]:
             raise ValueError("SSE continuation differs from non-streaming output")
         print(f"SSE tool-result round trip passed: {usage}", flush=True)
-    save(args.output / "summary.json", {"model": args.model.name, "compute": "cpu", "kv": "f32",
+    save(args.output / "summary.json", {"model": args.model.name, "compute": args.compute, "kv": args.kv,
          "chat_json": "pass", "chat_sse": "pass", "tool_result_json": "pass", "tool_result_sse": "pass",
          "first_turn_from": str(args.resume_from) if args.resume_from else None})
 
@@ -214,6 +214,8 @@ def main():
     parser.add_argument("output", type=Path, help="New directory for HTTP requests, responses and logs")
     parser.add_argument("--server", type=Path, default=Path("target/release-fast/rust-model-server"))
     parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument("--compute", choices=["cpu", "auto", "vulkan"], default="cpu")
+    parser.add_argument("--kv", choices=["f32", "f16"], default="f32")
     parser.add_argument("--resume-from", type=Path, help="Reuse first-turn JSON and SSE from a previous run")
     args = parser.parse_args()
     args.output.mkdir(parents=True)

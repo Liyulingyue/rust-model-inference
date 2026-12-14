@@ -5,10 +5,15 @@ import os
 from pathlib import Path
 import struct
 import tempfile
+from types import SimpleNamespace
 import unittest
 
 from tools.converter.minicpm5_moe.convert import probe
 from tools.oracle.minicpm5_moe.hf_reference import cpu_reference
+from tools.oracle.minicpm5_moe.benchmark import (
+    check_prompt_lengths, check_reference_prefill, check_scheduler, delta, generation_request, graph_counters,
+    summary, weight_counters,
+)
 from tools.oracle.minicpm5_moe.verify import (
     LLAMA_COMMIT, OFFICIAL, check_reference_ties, compare_checkpoints, compare_experts, compare_native, compare_jev_groups,
     metrics, read_sse, receipt, save, uses_lossy_gate,
@@ -152,12 +157,123 @@ class ProbeTests(unittest.TestCase):
             self.assertEqual(probe(work, model, Path(tmp))["file_type"], 7)
 
 
+class BenchmarkTests(unittest.TestCase):
+    def test_reference_requests_disable_thinking_and_prefix_reuse(self):
+        opts = SimpleNamespace(prompt="hello", temperature=0, top_k=None, top_p=None, seed=None)
+        payload = generation_request(opts, 4, reference=True)
+        self.assertEqual(payload["chat_template_kwargs"], {"enable_thinking": False})
+        self.assertNotIn("enable_thinking", payload)
+        self.assertFalse(payload["cache_prompt"])
+        check_reference_prefill({"prompt_n": 20, "cache_n": 0}, 20)
+        for timing in ({"prompt_n": 19, "cache_n": 1}, {"prompt_n": 19, "cache_n": 0}, {}):
+            with self.assertRaisesRegex(ValueError, "prefill"):
+                check_reference_prefill(timing, 20)
+
+    def test_request_preserves_model_defaults_and_explicit_sampling_options(self):
+        opts = SimpleNamespace(prompt="hello", temperature=0, top_k=None, top_p=None, seed=None)
+        request = generation_request(opts, 4)
+        self.assertEqual(set(request), {"messages", "temperature", "enable_thinking", "max_tokens"})
+        opts.temperature, opts.top_k, opts.top_p, opts.seed = 0.7, 32, 0.9, 0
+        self.assertEqual(generation_request(opts, 4),
+                         {**request, "temperature": 0.7, "top_k": 32, "top_p": 0.9, "seed": 0})
+
+    def test_resident_trace_keeps_one_snapshot_per_token(self):
+        def stage(name, submits, read):
+            return (f"compute requested=Vulkan scope=minicpm5_moe.{name} backend=Vulkan rows=1\n"
+                    f"compute counters=device_cumulative ComputeStats {{ submissions: {submits}, "
+                    f"host_write_bytes: 16, host_read_bytes: {read}, static_upload_bytes: 320 }}\n")
+        log = (stage("lm_head", 9, 0) + stage("sample", 9, 8) +
+               stage("lm_head", 10, 8) + stage("sample", 10, 16))
+        snapshots = graph_counters(log)
+        self.assertEqual(len(snapshots), 2)
+        self.assertEqual(delta(snapshots[1], snapshots[0]),
+                         {"submissions": 1, "host_write_bytes": 0, "host_read_bytes": 8,
+                          "static_upload_bytes": 0})
+        self.assertEqual(graph_counters(stage("lm_head", 75, 522244))[0]["host_read_bytes"], 522244)
+        # Keep a boundary replay in the same sequence, including its full readback.
+        replay = stage("lm_head", 11, 16) + stage("sample_readback", 11, 522268)
+        self.assertEqual(graph_counters(log + replay)[2]["host_read_bytes"], 522268)
+        self.assertEqual(graph_counters(replay)[0]["host_read_bytes"], 522268)
+
+    def test_weight_pages_are_distinct_from_upload_and_session_reuse(self):
+        old = "compute requested=Vulkan graph=resident weight_reused=false upload_ms=28.125 init_ms=30.0"
+        self.assertEqual(weight_counters(old), {
+            "weight_reused": False, "upload_ms": 28.125, "init_ms": 30.0, "mapped_weight_bytes": 0,
+        })
+        warm = old.replace("false", "true") + " mapped_bytes=8608800768"
+        self.assertTrue(weight_counters(warm)["weight_reused"])
+        self.assertEqual(weight_counters(warm)["mapped_weight_bytes"], 8608800768)
+        self.assertTrue(weight_counters(warm + " expert_window=true")["expert_window"])
+        self.assertFalse(weight_counters(warm + " expert_window=false")["expert_window"])
+        self.assertEqual(weight_counters("host"), {"weight_reused": False})
+
+    def test_throughput_uses_actual_counts_and_untraced_medians(self):
+        pairs = [{"one": {"seconds": one, "prompt_tokens": 20},
+                  "full": {"seconds": full, "completion_tokens": 64, "prompt_tokens": 20, "text": "A"}}
+                 for one, full in [(1, 4), (2, 6), (0.5, 3)]]
+        result = summary(pairs)
+        self.assertEqual(result["completion_tps"], 16)
+        self.assertEqual(result["estimated_decode_tps"], 21)
+        for key in ("one", "full"):
+            pairs[1][key]["prompt_tokens"] = 12
+        with self.assertRaisesRegex(ValueError, "Inconsistent"):
+            summary(pairs)
+        for key in ("one", "full"):
+            pairs[1][key]["prompt_tokens"] = 20
+        pairs[1]["full"]["completion_tokens"] = 10
+        with self.assertRaisesRegex(ValueError, "Inconsistent"):
+            summary(pairs)
+
+    def test_resident_benchmark_rejects_host_fallback_without_enabling_traces(self):
+        startup = "compute requested=Vulkan backend=partial mode=jev\n"
+        host = startup + "compute requested=Vulkan backend=partial arch=minicpm5_moe graph=host\n"
+        check_scheduler("vulkan", startup)
+        check_scheduler("host", host)
+        for policy in ("resident", "vulkan"):
+            with self.assertRaisesRegex(ValueError, "host scheduler"):
+                check_scheduler(policy, host)
+
+    def test_cold_warm_and_traced_runs_compare_the_same_input_size(self):
+        def series(length):
+            def request():
+                return {"prompt_tokens": length}
+            return {"cold": request(), "warmup": request(),
+                    "samples": [{"one": request(), "full": request()}]}
+
+        cpu = series(20)
+        check_prompt_lengths({"cpu": cpu, "vulkan": series(20)})
+        for phase in ("cold", "warmup", "one", "full"):
+            gpu = series(20)
+            row = gpu[phase] if phase in gpu else gpu["samples"][0][phase]
+            row["prompt_tokens"] = 17
+            with self.assertRaisesRegex(ValueError, "prompt length"):
+                check_prompt_lengths({"vulkan": gpu})
+        with self.assertRaisesRegex(ValueError, "prompt length"):
+            check_prompt_lengths({"cpu": cpu, "vulkan": series(19)})
+
+
 class ReceiptTests(unittest.TestCase):
+    def test_host_routing_can_submit_selected_experts_to_vulkan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "host.log"
+            trace = ("compute requested=Vulkan scope=host_linear backend=Vulkan rows=8\n"
+                     "compute requested=Vulkan scope=minicpm5_moe.route backend=Cpu rows=8\n"
+                     "compute requested=Vulkan scope=minicpm5_moe.routed_experts backend=Vulkan rows=8\n"
+                     "compute counters=device_cumulative ComputeStats { submissions: 4 }\n")
+            log.write_text(trace, encoding="utf-8")
+            result = receipt(log, "Vulkan", "host")
+            self.assertEqual(result["component_calls"]["route"], {"Cpu": 1})
+            self.assertEqual(result["component_calls"]["routed_experts"], {"Vulkan": 1})
+            log.write_text(trace.replace("routed_experts backend=Vulkan", "routed_experts backend=Cpu"),
+                           encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "routed experts"):
+                receipt(log, "Vulkan", "host")
+
     def test_resident_receipt_requires_completed_device_stages(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "resident.log"
             linear = "compute requested=Auto scope=device_linear backend=Vulkan rows=8\n"
-            stages = ("attention", "kv", "route", "routed_experts", "lm_head")
+            stages = ("embedding_rope", "attention", "kv", "route", "routed_experts", "lm_head")
             resident = linear + "".join(
                 f"compute requested=Auto scope=minicpm5_moe.{stage} backend=Vulkan rows=1\n"
                 for stage in stages
@@ -169,6 +285,10 @@ class ReceiptTests(unittest.TestCase):
             path.write_text(resident + counters, encoding="utf-8")
             result = receipt(path, "Vulkan", "resident")
             self.assertEqual(result["execution_graph"], "resident")
+            self.assertFalse(result["expert_window"])
+            path.write_text("compute graph=resident expert_window=true\n" + resident + counters,
+                            encoding="utf-8")
+            self.assertTrue(receipt(path, "Vulkan", "resident")["expert_window"])
             self.assertEqual(result["linear_calls"], {"Vulkan": 1})
             self.assertEqual(result["component_calls"], {stage: {"Vulkan": 1} for stage in stages})
             with self.assertRaisesRegex(ValueError, "Expected host"):

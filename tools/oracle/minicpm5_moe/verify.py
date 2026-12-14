@@ -352,10 +352,12 @@ def receipt(logfile, expected, expected_graph=None):
     components = {name.removeprefix(PREFIX): dict(counts) for name, counts in scopes.items()
                   if name.startswith(PREFIX)}
     routed = components.get("routed_experts", {})
-    if host and "Cpu" not in routed:
-        raise ValueError(f"No CPU routed experts recorded by the host graph in {logfile}")
+    if host and not routed:
+        raise ValueError(f"No routed experts recorded by the host graph in {logfile}")
+    if host and "compute requested=Vulkan " in log_text and set(routed) != {"Vulkan"}:
+        raise ValueError(f"Expected Vulkan routed experts in {logfile}, got {routed}")
     if device:
-        stages = ("attention", "kv", "route", "routed_experts", "lm_head")
+        stages = ("embedding_rope", "attention", "kv", "route", "routed_experts", "lm_head")
         if set(device) != {"Vulkan"} or any(
                 "Vulkan" not in components.get(stage, {}) or (not host and "Cpu" in components[stage])
                 for stage in stages):
@@ -363,10 +365,11 @@ def receipt(logfile, expected, expected_graph=None):
     submissions = max((int(count) for count in re.findall(
         r"device_cumulative[^\n]*\bsubmissions: (\d+)", log_text,
     )), default=0)
-    if "Vulkan" in backends and submissions == 0:
+    if ("Vulkan" in backends or "Vulkan" in routed) and submissions == 0:
         raise ValueError(f"No Vulkan submissions recorded in {logfile}")
     native_inference = re.search(r"minicpm5_moe: \d+ prompt, \d+ generated tokens in ([0-9.]+)s", log_text)
     return {"linear_calls": dict(backends), "execution_graph": graph, "component_calls": components,
+            "expert_window": "expert_window=true" in log_text,
             "vulkan_submissions": submissions,
             "cli_inference_seconds": float(native_inference[1]) if native_inference else None}
 
@@ -392,17 +395,19 @@ def post(base, endpoint, body):
 
 
 @contextmanager
-def server(opts, directory):
+def server(opts, directory, *, env=None, executable=None):
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
     prefix = directory / "server"
-    command = [opts.bin_dir / "rust-model-server", *opts.runtime_args, "--host", "127.0.0.1", "--port", str(port)]
+    command = [executable or opts.bin_dir / "rust-model-server", *opts.runtime_args,
+               "--host", "127.0.0.1", "--port", str(port)]
     save(prefix.with_suffix(".command.json"), list(map(str, command)))
     base = f"http://127.0.0.1:{port}"
     start = time.monotonic()
     with prefix.with_suffix(".log").open("w", encoding="utf-8") as log_file, subprocess.Popen(
-        command, stdout=log_file, stderr=subprocess.STDOUT, env=trace_env(prefix.with_suffix(".jsonl"))
+        command, stdout=log_file, stderr=subprocess.STDOUT,
+        env=trace_env(prefix.with_suffix(".jsonl")) if env is None else env
     ) as child:
         try:
             while child.poll() is None and time.monotonic() - start < 180:
@@ -414,7 +419,7 @@ def server(opts, directory):
                 except (URLError, TimeoutError):
                     time.sleep(0.25)
             else:
-                raise RuntimeError(f"Rust server failed to start (exit={child.poll()}). See {prefix}.log")
+                raise RuntimeError(f"{command[0]} failed to start (exit={child.poll()}). See {prefix}.log")
             yield base, time.monotonic() - start
         finally:
             if child.poll() is None:
