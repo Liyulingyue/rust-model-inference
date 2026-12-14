@@ -1615,14 +1615,14 @@ Qwen3 唯一的 GPU 路径是常驻 Vulkan 解码器 `Qwen3VulkanSession`
 > **后续（x86 + 独显实测）**：F16 KV 这个限制**本身**是历史的 —— 设备侧的 F32 KV
 > 契约（`kv_write_f32` + `attention_scores_f32` + `attention_values_f32_kv`）早就
 > 实现了，只是 Qwen3 这道门没跟着放开。现在门已放开（见
-> [TODO-101](#todo-101-qwen3-的-f32-kv-设备路径与-cpu-不逐位一致)）：
+> [TODO-101](#todo-101-qwen3-的-f32-kv-设备路径与-cpu-逐位一致--已完成2026-12-14)）：
 > `--compute vulkan` 在**默认配置**下直接可用。RTX 3060 Ti 上实测默认 F32 KV：
-> 设备 **58.9 t/s** vs CPU **33.8 t/s**（1.74×）。
+> 设备 **57.6 t/s** vs CPU **39.4 t/s**（1.46×）。
 >
-> **`auto` 与 `vulkan` 都接管 F32 KV**：设备的 F32 注意力归约与 CPU 不同，但浮点
-> 加法不满足结合律，换一种归约顺序末位就该不同 —— 这是舍入差不是算错，仓库的验收
-> 标准也是「结果正确合理，不是逐位相同」。实测相对 L2 ≈ 1.3e-2，在 0.05 的质量门
-> 内，16 步 greedy 探针的 token 仍相同。
+> **`auto` 与 `vulkan` 都接管 F32 KV**：设备后来补了两个归约档（score 用 CPU 的
+> AVX2 FMA 树、value 用 CPU 的顺序累加），x86 + AVX2/FMA 主机上整条前向与 CPU
+> **逐位一致**（logits、KV cache、16 步 greedy token、128 token 的长生成全都相同）；
+> 其它主机 ≤ 1 ulp，仍在 0.05 的质量门内。
 
 #### 2. 即使显式 `--kv-cache f16`，GPU 也赢不了
 
@@ -3968,7 +3968,14 @@ Auto 的 Vulkan 共享投影在本机 NVIDIA GPU 上真的跑起来且文本与 
 `tools/oracle/cohere_transcribe/{validation.md,coverage.json}`、
 `tools/converter/cohere_transcribe/`。
 
-### TODO-101: Qwen3 的 F32 KV 设备路径与 CPU 不逐位一致 —— 缺 F32 注意力归约的对齐档
+### TODO-101: Qwen3 的 F32 KV 设备路径与 CPU 逐位一致 —— 已完成（2026-12-14）
+
+**状态：已关闭。** F32 KV 的设备路径现在在 x86 + AVX2/FMA 的主机上与 CPU
+**逐位一致**：logits、KV cache、16 步 greedy token、128 token 的长 greedy 生成
+全都相同。其它主机（aarch64 的 4 累加器 NEON 树、`RMI_SCALAR=1` 的 F64 累加）
+最多差 1 ulp，仍在模型契约（relative L2 ≤ 0.05）内。
+
+#### 当时的问题
 
 把 Qwen3 常驻 Vulkan 解码器的 F16 KV 限制放开之后（默认 F32 KV 现在能上设备），
 设备与 CPU **不再逐位一致**：F16 KV 下两者逐位相同（CI 的算子探针守着），
@@ -3977,23 +3984,6 @@ F32 KV 下差了相对 L2 ≈ 1.3e-2（KV）/ 1.0–1.9e-2（logits）。
 这**不是缺陷**：浮点加法不满足结合律，换一种归约顺序末位就该不同，仓库的验收标准
 也是「结果正确合理，不是逐位相同」。这一条记的是**能不能也逐位一致**（像 F16 那样，
 CI 的算子探针守着），以及探针的缺口 —— 不是「F32 路径不该上设备」。
-
-#### 实测（RTX 3060 Ti，Qwen3-0.6B Q8_0，`--temp 0`，`RMI_MODEL_CONTRACT=1`）
-
-| 路径 | 生成 | 端到端 | 与 CPU 的文本 |
-|---|---|---|---|
-| CPU，F32 KV（默认） | 33.8 t/s | 30.6 tok/s | 参考 |
-| CPU，F16 KV | 35.2 t/s | 32.0 tok/s | 与 F32 相同（49 token 内） |
-| 设备，F16 KV | 52.3 t/s | 46.6 tok/s | 与 CPU F16 **逐位一致** |
-| 设备，F32 KV | **58.9 t/s** | **51.9 tok/s** | 短生成一致；128 token 的长生成在第 ~90 token 后分叉 |
-
-契约探针打印的偏离（`[contract] KV alignment` / `logits alignment`）：
-`relative_l2` 落在 1.0e-2 ~ 1.9e-2，仍在 0.05 的质量门内；16 步 greedy token 相同。
-
-**两个档位都接管 F32 KV**（`auto` 与 `vulkan`）：归约顺序不同是浮点加法不满足结合律
-的必然结果，仓库的验收标准是「结果正确合理，不是逐位相同」，所以判据是**声明过的
-误差指标**（模型契约：relative L2 ≤ 0.05 + 16 步 greedy token 相同），不是逐位。
-F32 路径过得了这道门（1.3e-2，token 相同），所以它进得来。
 
 #### 探针测出来的真相：差异在 **F32 attention 的 value 归约**，不在别处
 
@@ -4024,24 +4014,61 @@ lavapipe 上的数字一致：
 value 归约逐位相同（`operator=attention_value_reduction exact=true`）⇒ 没有 1 ulp
 ⇒ 没有放大。
 
-#### 待做
+#### 修法：给 F32 注意力两个新归约档（2026-12-14）
 
-1. **让 F32 value 归约与 CPU 同序**：设备改成顺序累加（与 CPU 的
-   `value += product` 一样），F32 路径就能逐位一致，1e-2 的端到端差异消失。
-   这是**改 SPIR-V** ⇒ 需要仓库锁定的 glslang（Ubuntu 24.04 / 15.1.0）重新生成
-   `shaders/manifest.sha256`。
-2. **score 归约的对齐档**：CPU 的 `dot_f32` 是 AVX2/NEON 的 FMA 树，设备是 Kahan，
-   现在这组数据上碰巧相同；要做成「保证相同」，得像 `attention_dot_mode` 那样按
-   主机 CPU 能力选通道数（x86 AVX2 / aarch64 NEON / 标量）。
-3. **探针**（已完成，2026-12-13）：F32 档的探针进了 `check_qwen3_f32_kv_contract`，
-   CI 用 lavapipe 跑（容差判据，软件 Vulkan 也能过；F16 探针要求逐位相等，软件
-   Vulkan 未必复现，所以分开）。解码档的 Q8_0 核也补了逐位对照测试。
+两个 SPIR-V 都**加**了新档，不是替换旧档 —— 旧档被 Nemotron-H、HY、Unlimited-SVG
+共用（`src/vulkan/nemotron_h.rs`、`src/vulkan/hy.rs`、
+`src/models/unlimited_svg/decoder/device.rs`）。
 
-**在那之前的做法**：要逐位一致就跑 `--kv-cache f16`（设备与 CPU 逐位相同），
-或者接受 F32 KV 的 1e-2 级偏离（短生成文本一致，长 greedy 生成会分叉）。
+| shader | 档 | 内容 | 谁在用 |
+|---|---|---|---|
+| `attention_scores_f32.comp` | 8 | CPU 的 8 通道 AVX2 FMA 树 + `hsum_ps` 的折叠顺序 | Qwen3 F32 KV（x86 + AVX2/FMA） |
+| `attention_values_f32_kv.comp` | 1 | CPU 的顺序累加（`value += product`） | Qwen3 F32 KV（所有非标量主机） |
+
+**`hsum_ps` 的折叠顺序不是「逐对相加」**：`_mm_movehl_ps(shuf, s2)` 取的是**源**的
+高半，所以真实的顺序是
+`((L4+L0) + (L5+L1)) + ((L6+L2) + (L7+L3))`。
+第一次写成直线顺序时，探针在抵消数据上差了 0.14 的绝对值 —— 归约顺序的细节就是
+这个问题的全部。
+
+档位是**模型的声明**，性质同 numeric 档位：模型在加入时声明，运行时按主机 CPU
+能力解析一次，不做运行时评估。主机 CPU 的归约顺序对不上时（aarch64 的 4 累加器、
+标量模式的 F64 累加），设备用不到 score 档 8，CLI 打印一行说明
+（`[GPU] Qwen3 Vulkan: this host's CPU reduces the F32 attention differently, …`）。
+
+#### 实测（RTX 3060 Ti，Qwen3-0.6B Q8_0，`--temp 0`，`RMI_MODEL_CONTRACT=1`）
+
+| 路径 | 生成 | 端到端 | 与 CPU 的文本 |
+|---|---|---|---|
+| CPU，F32 KV（默认） | 39.4 t/s | 36.1 tok/s | 参考 |
+| CPU，F16 KV | 38.4 t/s | 35.1 tok/s | 与 F32 相同（128 token 内） |
+| 设备，F16 KV | 51.8 t/s | 46.3 tok/s | 与 CPU F16 **逐位一致** |
+| 设备，F32 KV | **57.6 t/s** | **50.9 tok/s** | 与 CPU F32 **逐位一致**（128 token 也相同） |
+
+契约探针现在**不再打印任何 alignment 行**（`report_alignment` 只在有偏离时打印），
+即 logits 与 KV cache 都逐位相同；16 步 greedy token 相同。
+
+算子探针（`check_qwen3_f32_kv_contract`）两个归约档各测一遍：
+
+| 探针 | 判据 | 默认档 / CPU 档 |
+|---|---|---|
+| `kv_write_f32` | 逐位 | `exact=true` / `exact=true` |
+| `attention_score_reduction_f32` | vs CPU 的 `dot_f32`，1e-5 / 1e-4 | `max_abs=1.5e-8` / `max_abs=0` |
+| `attention_value_reduction_f32` | 同上 | `max_abs=3.6e-7` / `max_abs=0` |
+| `softmax_f32` / `softmax_f32_exact` | vs CPU 的 `softmax_inplace` | `max_abs=0` / `max_abs=0` |
+| `qk_norm_rope_q` / `_k` | vs CPU 的 `rms_norm_inplace` + `rope_neox_inplace` | `max_abs=0` / `max_abs=0` |
+
+#### 留下的事
+
+- **aarch64 的 score 档**：NEON 的 `dot_f32_neon` 是 4 个累加器 + `vaddvq_f32` 的
+  横向求和，与 AVX2 的 8 通道树不同 ⇒ aarch64 主机上 F32 路径差 ≤ 1 ulp。要逐位就
+  再加一个 NEON 档（4 累加器 + 同样的横向折叠）。
+- **标量模式**（`RMI_SCALAR=1`）：CPU 用 F64 累加（`dot_f32_f64_acc`），设备没有
+  对应的档 ⇒ 标量模式下 F32 路径差 ≤ 1 ulp（而且 CPU 自己也不是 SIMD 档）。
+- **F32 KV 的显存是 F16 的 2 倍**：8 GB 卡上要留出余量。
 
 **关联**：`src/vulkan/ops.rs`（`check_qwen3_f32_kv_contract`、
-`AttentionMode::reduction`）、`shaders/glsl/attention_scores_f32.comp`、
+`enable_f32_kv_cpu_reductions`）、`shaders/glsl/attention_scores_f32.comp`、
 `shaders/glsl/attention_values_f32_kv.comp`、
 `src/models/qwen3/trunk/session.rs`（门禁）、`docs/usage/qwen3.md` §9.1。
 

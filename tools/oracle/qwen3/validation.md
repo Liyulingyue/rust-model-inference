@@ -135,7 +135,7 @@ cargo test --locked --features parity-trace --test inference_parity -- \
     --ignored --test-threads=1 --nocapture
 ```
 
-## The resident Vulkan decoder under the default KV format (2026-12-13)
+## The resident Vulkan decoder under the default KV format (2026-12-13, revised 2026-12-14)
 
 The resident decoder used to require an F16 KV cache, so the CLI default
 (`--kv-cache` is F32) could not reach it at all: `--compute vulkan` failed with
@@ -143,13 +143,16 @@ The resident decoder used to require an F16 KV cache, so the CLI default
 CPU. The device already implements the F32 KV contract
 (`kv_write_f32` + `attention_scores_f32` + `attention_values_f32_kv`), so both
 tiers now take it: `--compute vulkan` and `--compute auto` both run the F32
-cache on the device, and the session prints the size of the difference once.
+cache on the device.
 
-The difference is a rounding difference, not a wrong answer: float addition is
-not associative, so the device's compensated F32 attention and the CPU's
-AVX2/NEON FMA accumulation differ in the last bits. The acceptance criterion
-is the declared error metric (the model contract: relative L2 <= 0.05 plus the
-16-step greedy probe), not bit identity.
+On 2026-12-13 the two paths still differed by a rounding difference -- float
+addition is not associative, so the device's compensated F32 attention and the
+CPU's AVX2/NEON FMA accumulation differed in the last bits -- which the
+acceptance criterion (the declared error metric: the model contract's relative
+L2 <= 0.05 plus the 16-step greedy probe) accepted. On 2026-12-14 the F32
+attention gained the CPU's own reduction orders (the AVX2 FMA tree for the
+scores, the sequential sum for the values), so on an x86 host with AVX2 + FMA
+the device path is now **bitwise identical** to the CPU.
 
 Host: Windows, i7-13700K, **NVIDIA GeForce RTX 3060 Ti** (driver 32.0.16.1088).
 Model: `models/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q8_0.gguf`. Greedy (`--temp 0`),
@@ -158,45 +161,49 @@ Model: `models/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q8_0.gguf`. Greedy (`--temp 0`),
 
 | Path | Generation | End to end | Text vs the CPU |
 |---|---|---|---|
-| CPU, F32 KV (the default) | 33.8 t/s | 30.6 tok/s | reference |
-| CPU, F16 KV | 35.2 t/s | 32.0 tok/s | same text (49 tokens) |
-| Vulkan, F16 KV | 52.3 t/s | 46.6 tok/s | same text, **bitwise** (the F16 attention reduction is the CPU's) |
-| Vulkan, F32 KV | **58.9 t/s** | **51.9 tok/s** | same text (49 tokens); a 128-token generation diverges after ~90 tokens |
+| CPU, F32 KV (the default) | 39.4 t/s | 36.1 tok/s | reference |
+| CPU, F16 KV | 38.4 t/s | 35.1 tok/s | same text |
+| Vulkan, F16 KV | 51.8 t/s | 46.3 tok/s | same text, **bitwise** |
+| Vulkan, F32 KV | **57.6 t/s** | **50.9 tok/s** | same text, **bitwise** (all 128 tokens) |
 
-The contract probe (`RMI_MODEL_CONTRACT=1`) reports, for the F32 KV path:
-
-```text
-[contract] KV alignment: ... relative_l2=1.269211e-2
-[contract] logits alignment: ... relative_l2=1.865879e-2
-```
-
-Both stay inside the repository's model contract (`relative L2 <= 0.05`) and the
-16-step greedy probe keeps the same tokens.
+The contract probe (`RMI_MODEL_CONTRACT=1`) prints **no alignment line** for the
+F32 KV path: `report_alignment` only reports when something is off, so the
+logits and the KV cache are bitwise equal to the CPU's, and the 16-step greedy
+probe keeps the same tokens.
 
 ### The F32 operators, measured against the CPU
 
-The F32 path has four operator probes (`check_qwen3_f32_kv_contract`), and
-they say where the difference is **not**:
+The F32 path has operator probes (`check_qwen3_f32_kv_contract`), and they say
+where the difference is **not**. Each probe runs twice: once with the
+device's own reduction order, once with the CPU's.
 
-| probe | criterion | measured |
-|---|---|---|
-| `kv_write_f32` | exact (the write is a copy) | `exact=true` |
-| `attention_score_reduction_f32` | vs the CPU's `dot_f32`, 1e-5 / 1e-4 | `max_abs=0` over 128 terms |
-| `attention_value_reduction_f32` | same | `max_abs=3.6e-7`, `max_rel=3.9e-7` |
-| `softmax_f32`, `softmax_f32_exact` | vs the CPU's `softmax_inplace` | `max_abs=0` in both tiers |
-| `qk_norm_rope_q`, `qk_norm_rope_k` | vs the CPU's `rms_norm_inplace` + `rope_neox_inplace` | `max_abs=0` |
+| probe | criterion | device order | CPU order |
+|---|---|---|---|
+| `kv_write_f32` | exact (the write is a copy) | `exact=true` | `exact=true` |
+| `attention_score_reduction_f32` | vs the CPU's `dot_f32`, 1e-5 / 1e-4 | `max_abs=1.5e-8` | `max_abs=0` over 128 terms |
+| `attention_value_reduction_f32` | same | `max_abs=3.6e-7`, `max_rel=3.9e-7` | `max_abs=0` |
+| `softmax_f32`, `softmax_f32_exact` | vs the CPU's `softmax_inplace` | `max_abs=0` in both tiers | `max_abs=0` |
+| `qk_norm_rope_q`, `qk_norm_rope_k` | vs the CPU's `rms_norm_inplace` + `rope_neox_inplace` | `max_abs=0` | `max_abs=0` |
 
-The same numbers come out on an RTX 3060 Ti and on lavapipe (llvmpipe), so
-the F32 device path reproduces the CPU's attention to the last bit on both.
+So the two reductions were the whole difference: the device summed the value
+products with a compensated pair while the CPU adds them in order, and the
+device's score reduction was a plain sum while the CPU's is an AVX2 FMA tree.
+One ulp in the value reduction was enough to move the residual stream (a
+per-layer probe put the divergence at layer 3 -- layers 0, 1 and 2 had bitwise
+equal K/V -- because the RMS norm's `mean_sq` can cancel badly).
 
-So only the **value reduction** differs, by one ulp: the device sums the
-products with a compensated pair and the CPU adds them in order. A per-layer
-probe puts the divergence at layer 3 -- layers 0, 1 and 2 have bitwise equal
-K/V -- so the last bit enters through the attention output and the residual
-stream amplifies it (the RMS norm's `mean_sq` can cancel badly). The F16 path
-is bitwise identical end to end precisely because *its* value reduction is
-bitwise identical, so there is no last bit to amplify.
-`docs/develop/TODO.md` TODO-101 tracks the fix.
+The fix is two new reduction modes, one per shader:
+`attention_scores_f32.comp` mode 8 is the CPU's eight-lane AVX2 FMA tree with
+`hsum_ps`'s exact fold order
+(`((L4+L0) + (L5+L1)) + ((L6+L2) + (L7+L3))`), and
+`attention_values_f32_kv.comp` mode 1 is the CPU's sequential sum. The old
+modes are kept: the two shaders are shared with Nemotron-H, HY and
+Unlimited-SVG, which stay on the compensated sum. The mode is a model's
+declaration, resolved once from the host CPU's capabilities, and the CLI says
+so when the host's CPU reduces differently (aarch64's four-accumulator NEON
+tree, or the scalar mode's F64 accumulation).
+
+`docs/develop/TODO.md` TODO-101 records the whole thing.
 
 Reproduce with:
 
@@ -214,6 +221,8 @@ RMI_MODEL_CONTRACT=1 ./target/release-fast/rust-model-inference.exe \
   --model models/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q8_0.gguf \
   --prompt "Explain in a few sentences why the sky is blue." \
   --max-tokens 128 --temp 0 --threads 8 --compute vulkan --kv-cache f32
+cargo test --profile release-fast --features vulkan --lib qwen3_f32_kv_contract \
+  -- --ignored --nocapture
 ```
 
 ## Limits
