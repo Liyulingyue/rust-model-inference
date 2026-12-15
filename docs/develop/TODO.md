@@ -970,6 +970,18 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       「设备路径比 CPU 慢」那条），且本机 CPU 不弱、验不出差距。
       详见 [TODO-103](#todo-103-vibevoice-asr-没有设备路径--全-cpu且不是忘了接)。
 
+- [ ] **逐投影路径的 scratch 容量没有被检查（分组路径已经查了）** ——
+      `Weight::quantize_and_matmul_with_scratch` 直接索引 `q8_buf[..n_in]` /
+      `scale_buf[..blocks]` / `q8k_buf[..blocks]`：**scratch 不够就是越界 panic**，
+      不是一次可回退的拒绝。分组路径（`quantize_and_matmul_group` /
+      `quantize_and_matmul_group_per_input`）已经在 2026-12-15 补上容量检查
+      （不够就 `Err` → 调用方退回逐投影），因为**分组给调用方加了一条新约束**：
+      各读各的输入的组要在 scratch 里给每个成员留一份激活，scratch 要按
+      「组长度 × 宽度」备，而调用方沿用的是逐投影路径那块。
+      **逐投影路径没有这条新约束**（只要容得下一次投影），但它同样没有检查 ——
+      差别是分组那条是**新引入的风险**，逐投影这条是**既有**的。
+      详见 [TODO-105](#todo-105-逐投影路径的-scratch-容量没有被检查分组路径已经查了)。
+
 ---
 
 ## Detailed TODOs (merged from legacy docs/TODO.md)
@@ -4560,3 +4572,39 @@ cargo test --locked --profile release-fast --features vulkan --lib ops::float::t
 
 **关联**：`src/ops/float.rs`（`refuse_gpu_policy_from_rayon`）、
 [`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) §4.28。
+
+### TODO-105: 逐投影路径的 scratch 容量没有被检查（分组路径已经查了）
+
+**状态：未做**（分组路径的同名问题已在 2026-12-15 补掉，见下；剩的是逐投影路径。）
+
+**背景**：算子层的 scratch 是「调用方给一块缓冲，入口往里写量化结果」的手写契约，
+**Rust 的类型系统管不了它**：切片的长度是运行时的值。
+
+- 分组路径（`quantize_and_matmul_group` / `quantize_and_matmul_group_per_input`）
+  在 2026-12-15 加了 `check_group_scratch`：容量不够就返回 `Err`，调用方退回逐投影。
+  **必须这么做** —— 分组给调用方加了一条新约束：各读各的输入的组要在 scratch 里
+  给**每个成员**留一份激活（Q8_0 字节在 `index * n_in`、scale 在 `index * blocks`、
+  Q8_K 块在 `index * q8k_blocks`），scratch 要按「组长度 × 宽度」备，而调用方
+  沿用的是逐投影路径那块。⇒ **拒绝（`Err`）而不是越界 panic**：拒绝能回退，
+  panic 回退不了。
+- 逐投影路径（`Weight::quantize_and_matmul_with_scratch`）**仍然是直接索引**
+  `q8_buf[..n_in]` / `scale_buf[..blocks]` / `q8k_buf[..blocks]`。
+
+**为什么现在不一起修**：逐投影路径的签名返回 `()`，改成 `Result` 要动**每一个**
+调用方（每个模型的 trunk 都有），代价与收益不成比例；而它不像分组路径那样引入
+「新风险」—— 逐投影的 scratch 只要容得下一次投影，调用方历来按模型的最大宽度备。
+
+**待做**（三选一）：
+1. 改签名成 `Result`（大改：所有模型的 trunk 都要改）；
+2. 在入口加 `assert!`（每层一次分支，但至少崩溃信息说得清是 scratch 不够，
+   而不是「index out of bounds」）；
+3. 保持现状，只把契约写进文档注释（**已做**：两个分组入口的文档注释里写了
+   scratch 需要多大）。
+
+**验收**：若选 2，加一条测试：scratch 小于 `n_in` 时，报错信息指向 scratch 而不是
+索引越界；且**其它形状的投影不受影响**（scratch 是调用方给的，不共享）。
+
+**关联**：`src/ops/kernel/mod.rs`（`check_group_scratch`、
+`quantize_and_matmul_group`、`quantize_and_matmul_group_per_input`、
+`Weight::quantize_and_matmul_with_scratch`）、
+[COMPLETED_NOTES.md](COMPLETED_NOTES.md) §3.14。
