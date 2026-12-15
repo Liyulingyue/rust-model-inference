@@ -330,7 +330,8 @@ float decode(uint slot, uint base, uint i) {
         int scale = i8v((scale_word >> (8u * (is % 4u))) & 0xffu) - 32;
 
         uint q_off = n * 32u + sub * 16u + l;
-        uint q_low = byte_at(slot, base + 32u + q_off) & 3u;
+        // Each byte holds one two-bit code per 32-value plane.
+        uint q_low = (byte_at(slot, base + 32u + q_off) >> (2u * j)) & 3u;
         uint hmask = byte_at(slot, base + sub * 16u + l);
         int q_signed = int(q_low) - ((hmask & (1u << (n * 4u + j))) != 0u ? 0 : 4);
         return half_at(slot, base + 108u) * float(scale * q_signed);
@@ -393,6 +394,7 @@ float decode(uint slot, uint base, uint i) {
     return half_at(slot, base) * float(scale * code) - half_at(slot, base + 2u) * float(minimum);
 }
 
+#ifndef WEIGHT_ONLY_LOOKUP
 #ifdef WEIGHT_ONLY_EXTENDED_ACCUMULATION
 // Keep the residual of the low sum to resolve close rounding midpoints.
 vec3 accumulate(vec3 sum, float term) {
@@ -505,3 +507,4 @@ void main() {
 #endif
     }
 }
+#endif // WEIGHT_ONLY_LOOKUP
