@@ -283,6 +283,56 @@ Numbers:
 The device path is unchanged, so the automatic policy still takes the vision
 tower's attention to the device; the CPU path is the one that got faster.
 
+### The vision tower's CPU FFN activation (2026-12-15)
+
+The FFN was the tower's largest cost after the attention, and the first
+attribution of it was wrong. The arithmetic is 3 x 2304 x 768 x 3072 x 2 =
+32.6 GFLOP per layer, which ran in ~400 ms, so it was recorded as 81 GFLOPS --
+21% of this box's AVX2 peak -- and filed as "the kernel is already near the
+limit, speed it up by changing the algorithm". Measured in isolation, in one
+process, back to back, over the tower's real shapes and BF16 weights:
+
+| projection | time | GFLOPS |
+| --- | --- | --- |
+| gate [768 -> 3072] | 93.8 ms | **115.9** |
+| down [3072 -> 768] | 108.0 ms | **100.7** |
+| fused gate+up [768 -> 6144] | 173.4 ms | 125.4 |
+
+The kernels are at 100-125 GFLOPS; 62 ms of the 400 ms was not a matmul at all.
+It was the activation, which was a serial scalar loop over 2304 x 3072 =
+7.1 million elements per layer (1.13e8 `gelu` calls over the 16 layers) that
+never went to the pool -- so 7.4% of the whole image ran on one of the eight
+cores.
+
+The activation now runs over the pool, through the shared `gelu_mul_inplace`,
+which writes the product into the `up` buffer, so the down projection reads
+`up_buf` instead of `gate_buf` -- the convention llama's Gemma-2 branch uses.
+The values are bit-for-bit the ones the serial loop produced (`gelu(gate) * up`
+and `up *= gelu(gate)` are the same product, and IEEE multiplication is
+commutative), and `the_pooled_activation_matches_the_serial_one_bitwise` pins
+that over pool widths 1, 2 and 8.
+
+| form | per layer | 16 layers |
+| --- | --- | --- |
+| serial scalar (before) | 62.1 ms | **993 ms** |
+| over the pool, exact `gelu` (shipped) | 14.3 ms | 229 ms |
+| over the pool, shared SIMD `gelu_mul_approx_inplace` | 3.4 ms | 54 ms |
+
+The SIMD form is faster still, but its tanh is a polynomial approximation, so
+it would make the tower's output differ from the reference (about 1e-8
+relative here) -- and the extra 10.9 ms per layer cannot be measured on this
+host at all: removing the activation outright moves the end-to-end time by
+0.3-0.65 s, while the run-to-run swing is +-0.7 s. So the exact form ships.
+
+The fixture numbers are unchanged, bit for bit:
+
+| check | result |
+| --- | --- |
+| vision tower vs the HF fixture | relative L2 **1.07e-5** (bound 1e-4), cosine **1.00000000** |
+| vision text vs the HF fixture | relative L2 **9.3e-6** |
+| audio tower / audio text vs the HF fixture | relative L2 **1.7e-6** / **1.6e-6** |
+| `cargo test --profile release-fast --lib` | 2231 passed, 0 failed, 157 ignored |
+
 The automatic policy keeps the text tower's and the audio tower's projections
 on the host: the batched linear runtime is rebuilt for every weight
 (TODO-049), so the setup costs more than the projections save (the media path
