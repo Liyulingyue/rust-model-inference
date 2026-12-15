@@ -89,7 +89,9 @@ pub(super) fn run_cohere_asr_cli(options: &CliOptions) -> Result<(), String> {
         .map_err(|error| format!("Failed to read {}: {error}", path.display()))?;
     let samples =
         decode_pcm16_wav(&wav).map_err(|error| format!("Cohere ASR v2 WAV: {error:?}"))?;
-    let compute = options.compute_policy();
+    let compute = options
+        .compute_policy()
+        .resolve_for_one_shot(crate::models::cohere_asr_v2::ARCH);
     let _scope = compute.enter_legacy_scope();
     let source: Arc<dyn TensorSource> = Arc::from(open_or_exit(&options.model, ComponentRole::Llm));
     let available = std::thread::available_parallelism()

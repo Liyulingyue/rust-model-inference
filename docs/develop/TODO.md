@@ -4293,10 +4293,10 @@ DSpark 行与 `tools/oracle/dspark/README.md`。若结论是「设备更快」�
 **关联**：PR #346、TODO-069、`docs/usage/qwen35.md`、
 `tools/oracle/dspark/README.md`（2B 的数字与运行注意已记在那里）。
 
-### TODO-100: Cohere Transcribe 2 —— 六档 GGUF、设备投影、nano 档与词级时间戳已通，但三档量化与 Auto 策略还开着 — ❌ 未做
+### TODO-100: Cohere Transcribe 2 —— 六档 GGUF、设备投影、nano 档与词级时间戳已通，Auto 策略已定，只剩三档量化 — ❌ 未做
 
 **状态**：❌ 未做（2026-12-10 记下，2026-12-11 更新设备路径的数字，2026-12-11
-补上 nano 档）。
+补上 nano 档；2026-12-15 补上 CPU encoder 优化与 Auto 策略）。
 `src/models/cohere_asr_v2/` 与
 `tools/converter/cohere_transcribe/` 已合进本仓库（PR #351）：BF16/F16/F32/Q8_0/
 Q4_0/Q4_K 六格式真权重 CPU CLI + JSON HTTP 通过，官方 28 样本 × 2 模式 56/56；
@@ -4306,7 +4306,9 @@ nano 档（PR #385）也已接通：转换器按 `config.json` 哈希识别档�
 两个 `aux_ctc.*` 头保留进 GGUF，CTC 强制对齐 + 边界 DP 给出官方
 `samples.json` 的 `words` 同款的词级时间（2.0 档 942 词里 910 词逐词相等，
 其余差一帧以内；nano 档 953 词里 924 词相等）。
-剩下两块。
+CPU encoder 也已并行化并重写了 subsampling 卷积（固定样本的 CLI transcribe 快约
+1.4× / 1.8×，文本与词级时间逐位不变）。
+剩下三档量化这一块。
 
 **已知的数**（本机 NVIDIA GPU / 48 核 / Linux，`release-fast --features vulkan`，
 `artifacts/jfk.wav`，16 线程）：
@@ -4375,9 +4377,16 @@ kernel）。这台机器上单核实测该 kernel 22.6 GFLOPS，而机器的 FMA
 
 1. **缺 Q4_1 / Q5_K / Q6_K 三档**：共享量化器 `tools/converter/utils/quantize_gguf.py`
    本来就支持，转换器的 `--outtype` 列表没有。
-2. **Auto 不是加速**：本机实测设备冷路径（首请求 5.47 s）比 CPU 慢（4.88 s），
-   稳态才反超（2.3 s 对 3.5 s）；`Auto` 仍无条件选设备 ⇒ 默认路径的首个请求拿到的
-   不是更快的结果，用户只能自己加 `--compute cpu` 才回到首请求更快的那条。
+2. ~~**Auto 不是加速**~~ ✅（本轮）：一次性的 CLI 请求现在留在 CPU 上。设备路径要在
+   第一个 token 之前在主机上转置权重并拷过去，本档这笔开销比整趟还贵（本机 NVIDIA GPU
+   + 48 线程 Xeon：设备 3.10–3.29 s 对 CPU 2.30–2.50 s，16 线程、固定样本）⇒
+   `ComputePolicy::resolve_for_one_shot` 在 `Auto` 下把这一档落到 CPU 并打印
+   `compute requested=Auto backend=Cpu reason=device_setup_costs_more_than_the_run`。
+   常驻的 server 仍用设备：权重上传只付一次，稳态设备比 CPU 快（2.3 s 对 3.5 s）。
+   **`--compute vulkan` 同时放开了**：这一档不再硬拒绝严格 Vulkan，而是按仓库通用规则
+   把能卸载的共享投影交给设备、其余留在 CPU，并打印 `backend=partial` 的提示
+   （en/ko/zh 三个样本上设备文本与 CPU 逐字一致；一次性跑仍比 CPU 慢：4.07 s 对
+   2.25–2.29 s）。
 
 **为什么这条要紧**：仓库的默认约定是「Auto = 有设备就用设备」，本档是第一个反例
 （投影少、算子碎、每行都过 PCIe）。若 Auto 继续无条件选设备，别的 ASR/多模态档也会
@@ -4403,9 +4412,11 @@ kernel）。这台机器上单核实测该 kernel 22.6 GFLOPS，而机器的 FMA
    本实现是另一条同分布的噪声，被逐特征归一化放大在安静频带上。
 3. **补三档**：转换器 `--outtype` 放开 q4_1/q5_k/q6_k（量化器已支持），每档跑一遍
    CLI + JSON HTTP 并记录文本是否漂移（量化档的漂移要单独记，不与实现误差混写）。
-4. **Auto 策略**：设备不比 CPU 快时回落 CPU 并打印后端选择；至少在
-   `docs/usage/cohere-transcribe.md` 与 `tools/oracle/cohere_transcribe/validation.md`
-   写明「本档 Auto 不比 CPU 快」。
+4. ~~**Auto 策略**~~ ✅（本轮）：规则落在 `ComputePolicy::one_shot_device_path_pays_off`
+   与 `ComputePolicy::resolve_for_one_shot`（共享层，别档照抄即可），一次性请求回落
+   CPU 并打印后端选择，常驻 server 保留设备，严格 `--compute vulkan` 按通用规则卸载
+   共享投影；`docs/usage/cohere-transcribe.md` 与
+   `tools/oracle/cohere_transcribe/validation.md` 写明「本档一次性的 Auto 不比 CPU 快」。
 
 **验收**：nano 档有 CLI + HTTP 的转写证据；时间戳有对齐后的词级边界样本；三档量化
 各有一次 CLI + HTTP 记录；Auto 的选择规则写进文档与代码注释，并有本机 CPU/设备对照
