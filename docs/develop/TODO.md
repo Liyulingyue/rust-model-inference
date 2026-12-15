@@ -743,6 +743,31 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       **下一步要什么**：一条**可复现**的样本 —— 或者一台当年的机器（48 核 + NVIDIA L20）。
       本机（无独显）与 CI（lavapipe）都复现不出来；作者本机 2026-12-08 连跑 8 轮也没
       复现。⇒ 在拿到样本之前，这一条**不能算结案**。
+
+      **2026-12-15 补充：CI 的 vulkan job 里有一条**在 main 上也反复红**的步骤** ——
+      「Idol device attention agrees with the CPU kernel on Lavapipe」
+      （`models::idol::gpu::tests::device_attention_agrees_with_the_cpu_kernel_on_the_idol_shapes`）。
+      逐个 run 查（GitHub Actions API，`actions/runs?branch=main` + 每个 run 的 jobs）：
+
+      | main 的提交 | run | 该步骤 |
+      |---|---|---|
+      | #389 `90d8406` | 49305632095 | **failure** |
+      | #364 `d1e76ca` | 49243638810 | **failure** |
+      | #371 `82a4051` | 49433990151 | **failure** |
+      | #392 `c84f141` | 49437436677 | **failure** |
+      | #393 `4d314ef` | 49452979953 | success |
+      | #394 `e451414` | 49484642448 | success |
+      | #395 `4cd6a66` | 49485598367 | success |
+
+      ⇒ ⇒ **它在 main 上也红**，而且是**同一处**失败（该 job 后面的 17 步被跳过）⇒
+      ⇒ **不是某条分支的锅**，是这条步骤在 lavapipe 上**时绿时红**。
+      本机（x86_64 / lavapipe / 同一台机器）跑 CI 的那条命令
+      （`cargo test --locked --features vulkan --lib models::idol::gpu::tests::device_attention_agrees_with_the_cpu_kernel_on_the_idol_shapes -- --ignored --test-threads=1`）
+      ⇒ **2.52 s 通过**；CI 上同一步要 ~30 s ⇒ ⇒ **机器差异（CI runner 的 lavapipe 慢一个量级）**
+      是最可能的来源，但**成因未定**。
+      ⇒ **待做**：① 在 CI 上重跑该步骤，确认它会绿（绿 ⇒ 记为 flaky，红 ⇒ 要查它到底在比什么）；
+      ② 本条 TODO 的「满负载下 flaky」的清单里**点名它**（之前没点名，所以第一次撞上的人
+      会以为是自己那条分支的锅 —— 2026-12-15 的 #391 就是这样）。
       **需要复核**：
       - **需要在有独显的机器上复核 `dots::vocoder::tests::q8_convolution_…` 那次失败** ——
         本机（Intel 核显 + lavapipe，**无独显**）与 CI（lavapipe）都复现不出来；当年的
@@ -3231,7 +3256,7 @@ PhysBrain1.5-2B、Qwen-Drive、LongCat 图像、Omni、BGE-VL-Screenshot，≥12
 
 | 段 | 耗时 |
 |---|---|
-| 视觉塔（2304 patch，27 层，含 O(n²) 双向注意力） | **≈ 14.8 s** |
+| 视觉塔（2304 patch，16 层，含 O(n²) 双向注意力） | **≈ 14.8 s** |
 | 文本塔（≈ 280 soft token） | ≈ 1.6 s |
 
 ⇒ ⇒ **媒体路径的成本在视觉塔**。它的注意力**已经是并行的**
@@ -3240,13 +3265,24 @@ PhysBrain1.5-2B、Qwen-Drive、LongCat 图像、Omni、BGE-VL-Screenshot，≥12
 27 层 × 2304² × 8 head × 64 dim ⇒ **O(n²) 的算子量**，
 而 `dot_f32` 被调用 2304 × 8 × 2304 × 27 ≈ **11 亿次**（调用开销本身就很可观）。
 
+> **2026-12-15 补充**：上面的「27 层 / 8 head」是旧记录，实际是 **16 层 / 12 head**
+> （`gemma4-embedding.vision.depth=16`、`attention.head_count=12`）。
+> 而「慢的原因是算法量本身」**这个归因是错的**：16 层 × 2304² × 12 head × 64 dim
+> ≈ **130 GFLOP**，在本机上不到 1 s ⇒ ⇒ **瓶颈是实现，不是算子量**
+> （每个任务重新分配一条 scores 行、11 亿次 64 宽的 `dot_f32`、手写的标量 V 归约）。
+> 分块 + SIMD 归约之后视觉塔注意力 8.5 s → 4.5 s ⇒ 详见
+> [COMPLETED_NOTES.md](COMPLETED_NOTES.md) §4.30 ✓。
+
 **待做**（**需要另开一条**，本条只更正事实）：
 
-1. 视觉塔注意力的**分块/tiled** 实现，把 O(n²) 的访存变成 O(n) —— 但要**逐位一致**
-   的话，tiled 的归约顺序会变 ⇒ 得先定判据（逐位 vs 声明过的误差界）。
+1. ~~视觉塔注意力的**分块/tiled** 实现~~ ⇒ **已完成（2026-12-15）**：判据取
+   **声明过的误差界**（不是逐位），视觉塔注意力 8.5 s → 4.5 s，整图 18.5 s → 14.5 s
+   ⇒ 详见 [COMPLETED_NOTES.md](COMPLETED_NOTES.md) §4.30 ✓。
 2. `dot_f32` 的**调用开销**：11 亿次小函数调用 ⇒ 换成内联/批量 kernel 是一条低风险的路。
+   ⇒ **部分完成（2026-12-15）**：分块后调用次数不变（分块省的是 K 的访存，不是调用数）
+   ⇒ 要真正减少调用数，得把 QK^T 写成一次 GEMM ⇒ **仍未做** ✓。
 3. 视觉塔里剩下的串行段（RMSNorm + 轴向 RoPE，逐 patch 逐 head，31M 次超越函数）
-   也可以分发到池上。
+   也可以分发到池上。⇒ **实测不是瓶颈**（每层 6.5 ms / 16 层 0.1 s，占比 1%）✓。
 
 **原记录（2026-10，已否证的根因）**：
 
@@ -4790,3 +4826,179 @@ Q8_K：`div_ceil(QK_K)` 个 super-block；Direct 不需要 scratch），不够�
 `shaders/glsl/attention_online_base.glsl`、`shaders/glsl/attention_online.glsl`、
 `shaders/glsl/qwen35_attention.comp`、`shaders/glsl/q8_matmul_tiled_dp4a.comp`、
 [COMPLETED_NOTES.md](COMPLETED_NOTES.md) §3.15 与 §3.17。
+
+### TODO-107: EG2 的设备路径缺的不是视觉塔注意力（它已经在设备上），而是文本/音频塔 —— 且所有设备数字都得在有独显的机器上重测
+
+> **2026-12-15 补充**：视觉塔的 CPU 注意力刚被重做（分块 + 共享归约改序，
+> 8.50 s → 4.54 s ⇒ 整图 18.5 s → 13.4 s，
+> 见 [COMPLETED_NOTES.md](COMPLETED_NOTES.md) §4.30）⇒ ⇒ **CPU 那条变快了，
+> 设备路径的相对优势需要重新复核**，而本机只有 lavapipe ⇒ **复核做不了**。
+
+**现状（2026-12-15 的 trace 实测，`--compute auto` 与 `--compute vulkan`，768×768 图）**：
+
+| 段 | `--compute auto` | `--compute vulkan` | 证据 |
+|---|---|---|---|
+| 视觉塔的线性投影（patch embed + 16 层 × 7 个投影） | **设备** | 设备 | trace 里 **113** 次 `scope=linear backend=Vulkan rows=2304` |
+| `vision_embed`（3×3 空间池化后的 256 行） | **设备** | 设备 | 1 次 `rows=256` |
+| 视觉塔的注意力 | **设备** | 设备 | `AttentionRuntime` + `attention_online.comp`（F32、双向、单位 scale） |
+| 视觉塔的 RMSNorm / 轴向 RoPE / 激活 / 残差 | CPU | CPU | 实测占比 **1%**（rope 每层 6.5 ms / 16 层 0.1 s）⇒ **不值得上** |
+| **文本塔**（媒体路径 260 个 soft token）的投影 | **CPU** | **设备** | auto 下 0 次；严格模式下 **218** 次 `rows=260` |
+| **音频塔**的投影 | **CPU** | 设备 | `src/models/embeddinggemma2/audio.rs` 同样的门 |
+
+⇒ ⇒ **「视觉塔上设备」这件事早就做完了**（2026-11-06）⇒ 剩下的是
+**文本塔与音频塔**，而它们在 auto 模式下**是被代码显式挡住的**，不是「试了不行」：
+
+```rust
+// src/models/embeddinggemma2/text.rs:260
+#[cfg(feature = "vulkan")]
+if crate::compute::ComputePolicy::legacy() == crate::compute::ComputePolicy::Vulkan
+    && self.weight.try_vulkan_rows(input, output, rows, Some(pool))
+```
+
+⇒ 门上的注释写着「批量的线性 runtime 每个权重重建一次（TODO-049），
+所以在这个塔看到的尺寸下，setup 比投影本身更贵」⇒ ⇒ **修 TODO-049 时，
+这道门也要一起改**（否则修好了也不会走）。
+
+⇒ **权重上传本身不是问题**：trace 的累计计数是 **115 个权重上传 115 次**
+（`static_uploads=115`、`static_upload_bytes=304 MB`）⇒ **每个权重只上传一次**
+⇒ 真正的固定成本是 **runtime/管线创建**（TODO-049 实测 213 ms/个），
+不是 PCIe 传输（304 MB 在真 GPU 上 ≈ 30 ms）。
+
+**为什么还是该上设备**：
+
+| | CPU | 设备（pr169 记录，真 GPU） |
+|---|---|---|
+| 改前（2026-11-06 记录） | 14.3 s | **6.3 s**（自动策略）/ 6.8 s（`--compute vulkan`） |
+| 改后（本机 2026-12-15 实测） | **13.4 s** | 未复测（设备注意力没动 ⇒ 仍应是 ≈6.3 s） |
+
+⇒ 设备仍然是媒体路径的**主战场**（快一倍以上），而且**视觉塔注意力在 CPU 上
+现在只要 4.5 s** ⇒ ⇒ **设备注意力的相对收益比改前更大**，不是更小。
+
+**待做**：
+
+1. **在有独显的机器上复核**（本机只有 lavapipe ⇒ 设备的一切数字都不可信：
+   本机 `--compute vulkan` 整图 **24 s**，比 CPU 的 13.4 s 还慢）：
+   - 复核 `--compute cpu / auto / vulkan` 三档在 768×768 图上的耗时；
+   - 复核**自动策略的取舍还成不成立**：pr169 记录「自动 6.3 s vs CPU 14.3 s」，
+     现在 CPU 降到 13.4 s ⇒ 差距从 2.27× 变成 2.13× ⇒ **结论不变，但数字要更新**；
+   - 复核设备注意力的**归约契约**（shaders 的 `add_pair` 补偿求和 vs CPU 的 f64）
+     ⇒ 现有差值 6.31e-6 是 **lavapipe 上**测的（真 GPU 的记录是 8.58e-6）。
+   - ⇒ **一条命令跑完**：`tools/oracle/pr169/device_recheck.sh <GGUF> [IMAGE] [ROUNDS]`
+     ⇒ 它建 `release-fast` + `vulkan` 的二进制、逐档计时（每轮换顺序，取最小与中位）、
+     打印三档的最终媒体 embedding 的相对 L2，并跑设备平价测试拿视觉塔的
+     CPU↔设备相对 L2 ⇒ **只报本机数字**，不引用别机的记录。
+     （2026-12-15 在本机 lavapipe 上试过：三档 12.4 / 18.6 / 34.6 s，
+     媒体 embedding 的 CPU↔设备相对 L2 0.00628 / 0.00686，
+     视觉塔 6.31e-6 ⇒ 脚本本身可用，只是本机不是有独显的机器。）
+2. **TODO-049 修好后，把文本塔与音频塔上设备**（TODO-049 的原文已写明「修好后
+   文本塔与音频塔就能一起上设备」）⇒ 届时**还要把 `text.rs:260` / `audio.rs`
+   那道显式策略门改掉**（它是「auto 下留主机」的真正原因，不是运行时判断）
+   ⇒ 自动策略应按段实测选后端，而不是现在的「文本/音频一律留主机」。
+3. **严格 `--compute vulkan` 下的文本塔已经在设备上**（trace：218 次
+   `rows=260`）⇒ ⇒ **那条路径的数值要单独验**（本机 lavapipe 下整图 24 s，
+   比 CPU 的 13.4 s 还慢 ⇒ 在真 GPU 上大概率不是这个结论，但**没测过**）。
+4. **TODO-060**（设备与 CPU 在媒体路径整体差 0.0064，来源是设备 F16 matmul 舍入
+   激活而 CPU 不舍入）**未动** ⇒ 本次改动也没有动它。
+
+**判据**（沿用仓库惯例，不变）：
+
+- 数值：CPU ↔ 设备用**相对 L2** 对比（本例的界是 1e-4 量级，设备注意力自身的
+  差值是 6e-6 量级）；
+- 性能：**同一台机器**实测 CPU / 自动 / 严格设备三档，**不得引用官方 README 或
+  他人机器的数字** ⇒ 上面的 6.3 s / 14.3 s 是 pr169 在**另一台真 GPU** 上记录的，
+  **本机复核前不得当作本机数字用**；
+- 差距要归因到具体算子（哪个 kernel 没实现、哪段回退 CPU）。
+
+**关联**：`src/models/embeddinggemma2/{vision,text,audio}.rs`、
+`src/vulkan/ops.rs`（`AttentionRuntime`）、`shaders/glsl/attention_online*.comp`、
+TODO-049、TODO-060、`tools/oracle/pr169/README.md`、
+`tools/oracle/pr169/device_recheck.sh`（上面第 1 条那条命令）、
+[`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) §4.30。
+
+---
+
+### TODO-108: EG2 视觉塔的 FFN —— 「81 GFLOPS 已经到顶」的结论是错的，病根是**串行的激活**
+
+> **2026-12-15 更正**：本条原先的结论（「FFN 已经跑到 81 GFLOPS，要提速得换算法
+> 而不是调循环」）**是错的**，而且它自己的第 1 条待办就写着「先测清楚那 21% 去哪了」
+> ⇒ 测完的结果推翻了它 ⇒ **更正记录在下面，数字全部重测**。
+
+**原记录（错的）**：按「FFN ≈ 400 ms/层」反推，FFN 的算子量 32.6 GFLOP/层 ⇒
+**81 GFLOPS**；8 线程 AVX2 FMA 的理论峰值 ~384 GFLOPS ⇒ 只到 21% ⇒ 「已经接近上限，
+要换算法」。
+
+**实测（隔离测量，**同一进程内背靠背**，8 线程，`release-fast`，
+权重与激活都按视觉塔的真实形状 2304×768 / 2304×3072 / BF16 权重）：
+
+| 投影 | 耗时 | GFLOPS |
+|---|---|---|
+| gate [768 → 3072] | 93.8 ms | **115.9** |
+| down [3072 → 768] | 108.0 ms | **100.7** |
+| qk [768 → 768] | 25.0 ms | 104.4 |
+| **fused gate+up [768 → 6144]** | 173.4 ms | 125.4 |
+
+⇒ ⇒ **kernel 本身在 100–125 GFLOPS**，不是 81 ⇒ **「81 GFLOPS 到顶」是错的**：
+那 400 ms 里有 **62 ms 是激活**，不是 matmul。
+
+**融合 gate+up 不值得做**：两次 gate（187.6 ms）对比一次融合（173.4 ms）⇒
+**省 14 ms/层**（实测两次 fused 的结果在 ±5% 内抖动）⇒ 收益在噪声里，
+而它要改权重布局（GGUF 里 gate/up 是两个张量）⇒ **不做**。
+
+**真正的病根：激活是串行的**。
+
+```rust
+// 改前（src/models/embeddinggemma2/vision.rs，Step h）
+for j in 0..gate_buf.len() {
+    gate_buf[j] = crate::ops::activation::gelu(gate_buf[j]) * up_buf[j];
+}
+```
+
+`gate_buf.len()` = 2304 × 3072 = **708 万个元素/层** ⇒ 16 层 = **1.13 亿次
+`gelu`**（`tanh` 形式，每次一个 libm `tanhf`）⇒ 而这个循环**完全没上池**
+⇒ ⇒ **7.4% 的整图时间花在 8 个核里的 1 个上**。
+
+| 形式 | 每层 | 16 层 |
+|---|---|---|
+| 串行标量（改前） | 62.1 ms | **993 ms** |
+| 池并行 + 精确 `gelu`（**已落地**） | 14.3 ms | 229 ms |
+| 池并行 + 共享 SIMD `gelu_mul_approx_inplace` | 3.4 ms | 54 ms |
+
+**已落地的是中间那行**（`gelu_mul_inplace` 上池）：**逐位不变**
+（`gelu(gate) * up` 与 `up *= gelu(gate)` 是同一个乘积，IEEE 乘法可交换）
+⇒ 新测试 `the_pooled_activation_matches_the_serial_one_bitwise` 用三种池宽钉住
+⇒ HF fixture 的数字也**一位没变**（视觉塔 relative L2 1.07e-5 前后相同）。
+
+**为什么不用最快的那行（SIMD tanh）**：它的 tanh 是多项式近似 ⇒ 数值会变
+（实测相对 ~1e-8，比声明的界小得多）⇒ 属于判据 2 的改动；**而它多出来的那
+10.9 ms/层在这台机器上根本测不出来**（见下）⇒ ⇒ **不值得引入一个有损改动**。
+
+**这台机器分辨不出这个效应（2026-12-15 实测的灵敏度标定）**：
+
+| 做法 | 结果 |
+|---|---|
+| 隔离测量（同进程、同数据、背靠背） | 62.1 ms → 14.3 ms，**4.3×** ✓ |
+| 就地分层计时（两种形式交替） | 每层少 ~30 ms ⇒ 整塔 ~0.5 s |
+| 端到端（12 轮同二进制配对） | 中位差 **-0.10 s**（噪音内） |
+| **标定：把激活整个去掉**（结果错，只为计时） | 端到端只差 **0.3–0.65 s** |
+
+⇒ ⇒ 最后一行的意思是：**这台机器的分辨率就是 ~0.5 s**，而 run-to-run 的波动是
+±0.7 s ⇒ ⇒ **「端到端没变化」不是「没收益」，是「测不出来」** ⇒
+**任何小于 0.5 s 的效应在这台机器上都不能用端到端数字宣称**。
+
+**待做**（按性价比）：
+
+1. **在安静机器上复核**（或等 CI/别的机器）：把 §4.30 的注意力数字和这里的激活数字
+   一起用**同机三档**（CPU / auto / vulkan）重测一遍 ⇒ 这台机器上媒体的端到端数字
+   （13.4–14.6 s）本身就带 ±12% 的不确定度，不该再往下拆。
+2. **文本塔与音频塔的激活也是串行的**（`text.rs` / `audio.rs` 的 FFN 各有一份
+   `for j in 0..gate.len() { gate[j] = gelu(gate[j]) * up[j]; }`）：
+   文本塔只有 280 token × 2048 ≈ 57 万元素/层 ⇒ **不值得**；
+   音频塔的帧数待测 ⇒ **先测再决定**。
+3. **视觉塔的 FFN 剩下的 279.7 ms/层**（三个 matmul）⇒ 100–125 GFLOPS，
+   离 AVX2 的理论峰值还有距离，但**在没有 AVX-512 的机器上这已经接近该 kernel
+   的上限** ⇒ 要再快只能换 kernel（AVX-512 路径这台机器没有）⇒ **低优先级**。
+
+**关联**：`src/models/embeddinggemma2/vision.rs`（Step h 的 GeGLU）、
+`src/ops/activation/gelu.rs`（`gelu_mul_inplace` / `gelu_mul_approx_inplace`）、
+`src/ops/kernel/bf16/`、
+[`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) §4.30、§4.31。
