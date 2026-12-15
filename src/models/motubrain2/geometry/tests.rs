@@ -107,6 +107,7 @@ fn da3_released_checkpoint_matches_official_geometry_features() {
         let mut oracle_sq = 0.0;
         let mut max_abs = 0.0f64;
         for (actual, expected) in patches.into_iter().flatten().zip(expected) {
+            assert!(actual.is_finite() && expected.is_finite());
             let error = (f64::from(actual) - f64::from(*expected)).abs();
             max_abs = max_abs.max(error);
             errors_sq += error * error;
@@ -115,7 +116,7 @@ fn da3_released_checkpoint_matches_official_geometry_features() {
         let relative_rmse = (errors_sq / oracle_sq).sqrt();
         eprintln!("layer {layer}: max abs {max_abs:.8}, relative RMSE {relative_rmse:.8}");
         assert!(
-            max_abs < 0.03 && relative_rmse < 4e-4,
+            max_abs < 0.003 && relative_rmse < 4e-4,
             "DA3 layer {layer} outside F32 gate"
         );
     }

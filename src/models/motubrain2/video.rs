@@ -553,6 +553,7 @@ mod tests {
         for (got, reference) in encoded.video.iter().zip(expected.video) {
             assert_eq!(got.len(), reference.len());
             for (&actual, target) in got.iter().zip(reference) {
+                assert!(actual.is_finite() && target.is_finite());
                 let error = f64::from(actual) - f64::from(target);
                 abs_max = abs_max.max(error.abs());
                 sum_error += error * error;
