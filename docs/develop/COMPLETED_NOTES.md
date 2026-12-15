@@ -865,6 +865,54 @@ aarch64 那一档 2026-12-14 复测过：一次 dispatch **8 线程 0.82 µs**�
 有「Q8_K 的宽度必须是 256 的倍数」这条检查，分组入口要跟它对齐（宽度不整除就
 **拒绝**这一组，调用方退回逐投影）。
 
+⇒ **分组给调用方加了一条新约束：scratch 的容量按「组」算，不按「投影」算。**
+各读各的输入的组（`quantize_and_matmul_group_per_input`）在 scratch 里给**每个成员**
+留一份激活（Q8_0 字节在 `index * n_in`、scale 在 `index * blocks`、Q8_K 块在
+`index * q8k_blocks`），所以 scratch 要按「组长度 × 宽度」备 —— 比逐投影路径大
+那么多倍，而**调用方沿用的是逐投影路径的那块 scratch**。
+⇒ 入口**必须先查容量再索引**：不够就返回 `Err`（调用方退回逐投影），而不是越界
+panic。**「拒绝」这个动作的价值就在于它能回退** —— panic 回退不了，形状不符和
+格式不统一那两类拒绝也是同一个道理。
+今天 Mellum 的 scratch 是**精确装满**的（8 个专家 × 896 = 7168 字节，正好），
+所以这条检查走不到；但下一个接这个机制的模型（Qwen3.5 / Qwen4 的专家投影）只要
+宽度或专家数变了就可能踩到 —— 而踩到的形态是**崩溃**，不是变慢。
+⇒ 顺带暴露一件事：**逐投影路径自己也没有查容量**（`q8_buf[..n_in]` 直接索引），
+见 [TODO-105](TODO.md#todo-105-逐投影路径的-scratch-容量没有被检查分组路径已经查了)。
+
+### 3.15 主机侧对 kernel 工作组内存的**估算**要和 shader 的声明对齐
+
+主机在派发一个 attention kernel 之前会看设备的 `maxComputeSharedMemorySize`：
+装不下就**拒绝**（走 CPU 回退），装得下才派发。所以这个数是**能不能用设备**的开关，
+不是性能参数。
+
+⇒ **估多了：在有空间的设备上误拒。** 宽的 online attention kernel
+（`attention_online.glsl`，head_dim > 128 用它）被按**窄 kernel 的公式**估算 ——
+`online_shared_bytes(1, 8)` 里含着一个 `stage[1024]` vec4 数组（16 KiB），而宽
+shader 里**根本没有**这个数组（它自己的 staged keys 是 `stage[32][129]`）。
+⇒ shader 的实际用量 **21728** 字节，主机却要 **38112**。
+差出来的 16384 字节正好把 32 KiB 的设备挡在外面：Lavapipe（CI 用的软件 Vulkan
+设备）只有 32768，于是 idol 的设备注意力回归在 CI 上挂了
+（`UnsupportedShape("online attention needs 38112 bytes of workgroup memory")`），
+而**产品路径是好的** —— 它把 `UnsupportedShape` 当成「这台设备做不了」，退回 CPU。
+⇒ **估少了：在设备上直接失败**（派发时驱动报 workgroup memory 不足）。
+本次顺带补上窄 kernel 漏算的 `correction[GROUP]`（每个 group 4 字节）。
+
+⇒ **修法不是把数调小，是把数变成 shader 的声明。** 新测试
+`the_online_kernels_shared_memory_matches_their_shaders` 直接读
+`shaders/glsl/attention_online_base.glsl` 与 `attention_online.glsl` 里的 `shared`
+声明，把它们加起来，和主机侧的估算对比 ⇒ **shader 加了共享数组，估算就红**；
+主机改了数而 shader 没改，也红。
+
+⇒ **同样的账要对着 SPIR-V 核一遍**（`spirv-dis` 能看到 Workgroup 变量和它们的
+数组类型）：GLSL 里的 `GROUP` 是编译期常量，读源码时得自己代进去。
+本条的三个数字（21728 / 26880 / 47872）是从**编译产物**里读出来的，不是从 GLSL
+算出来的 —— 两边一致，才算数。
+
+⇒ **测试 panic 这次是对的**：它把估算的漂移暴露了出来。如果当时把「设备做不了」
+当成 skip 放过，这个 bug 会在 CI 上静悄悄地留着（宽 kernel 在 32 KiB 设备上一直
+不跑，没人知道）。⇒ **估算错的时候先怀疑估算，别给测试加 skip。**
+
+
 ## 4. 流程与工具
 
 ### 4.1 默认线程数上限 8 是**护栏**，不是调优常数

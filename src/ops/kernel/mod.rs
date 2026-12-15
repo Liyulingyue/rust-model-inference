@@ -775,6 +775,58 @@ impl<'a> Weight<'a> {
     }
 }
 
+/// Whether the caller's scratch can hold a group's activations.
+///
+/// The group entries index the scratch directly -- the Q8_0 bytes at
+/// `index * n_in`, the scales at `index * blocks`, the Q8_K blocks at
+/// `index * q8k_blocks` -- so a scratch that is too small would be indexed
+/// past its end: a panic, not a fallback. The group's *shape* is checked
+/// before anything is computed, but the capacity of the scratch was not, and
+/// the capacity is the one requirement the grouping adds: the per-input
+/// group needs one activation per projection, where the single-projection
+/// path needs one.
+///
+/// A group that does not fit is refused, so the caller falls back to one
+/// dispatch per projection -- which needs the smaller scratch and computes
+/// the same thing.
+fn check_group_scratch(
+    format: ActivationFormat,
+    n_in: usize,
+    count: usize,
+    q8k_buf: &[crate::ops::quant::BlockQ8K],
+    q8_buf: &[u8],
+    scale_buf: &[f32],
+) -> Result<(), String> {
+    let fits = match format {
+        ActivationFormat::Direct => true,
+        ActivationFormat::Q8_0 => {
+            let blocks = n_in.div_ceil(32);
+            count
+                .checked_mul(n_in)
+                .is_some_and(|need| q8_buf.len() >= need)
+                && count
+                    .checked_mul(blocks)
+                    .is_some_and(|need| scale_buf.len() >= need)
+        }
+        ActivationFormat::Q8K => {
+            let blocks = n_in.div_ceil(crate::ops::quant::QK_K);
+            count
+                .checked_mul(blocks)
+                .is_some_and(|need| q8k_buf.len() >= need)
+        }
+    };
+    if fits {
+        return Ok(());
+    }
+    Err(format!(
+        "grouped projection scratch is too small for {count} activation(s) of width {n_in} \
+         (q8: {} bytes, scales: {}, q8_k: {} blocks)",
+        q8_buf.len(),
+        scale_buf.len(),
+        q8k_buf.len(),
+    ))
+}
+
 /// Quantize-then-matmul for a group of weights that share one activation.
 ///
 /// One [`ComputePool::compute`] covers the whole group, so the group pays the
@@ -790,6 +842,12 @@ impl<'a> Weight<'a> {
 /// Every weight in the group must read the same activation format
 /// ([`Weight::activation_format`]) and take the same input width, because the
 /// activation is quantised once for the group.
+///
+/// The scratch has to hold that one activation: `q8_buf` needs `input.len()`
+/// bytes, `scale_buf` needs `input.len().div_ceil(32)` scales, and `q8k_buf`
+/// needs `input.len().div_ceil(QK_K)` blocks. A scratch that is too small is
+/// refused (`Err`), not indexed past its end -- the caller falls back to one
+/// dispatch per projection.
 pub(crate) fn quantize_and_matmul_group(
     group: &mut [(&Weight<'_>, &mut [f32])],
     input: &[f32],
@@ -841,6 +899,11 @@ pub(crate) fn quantize_and_matmul_group(
             crate::ops::quant::QK_K
         ));
     }
+    // The scratch has to hold the group's activation. A scratch that is too
+    // small would be indexed past its end -- a panic, not a fallback -- so
+    // the group is refused here and the caller projects one weight at a
+    // time.
+    check_group_scratch(format, n_in, 1, q8k_buf, q8_buf, scale_buf)?;
     // Second pass: the device attempt comes first, exactly as in the
     // single-projection path -- a weight the device takes never reaches the
     // CPU dispatch.
@@ -920,7 +983,10 @@ pub(crate) fn quantize_and_matmul_group(
 /// The scratch buffers hold one activation per projection: the Q8_0 bytes
 /// start at `index * n_in`, the scales at `index * blocks` and the Q8_K
 /// blocks at `index * q8k_blocks`. The buffers therefore have to be big
-/// enough for the whole group.
+/// enough for the whole group -- `group.len()` activations, where the
+/// single-projection path needs one. A scratch that is too small is refused
+/// (`Err`), not indexed past its end -- the caller falls back to one dispatch
+/// per projection.
 pub(crate) fn quantize_and_matmul_group_per_input(
     group: &mut [(&Weight<'_>, &mut [f32], &[f32])],
     q8k_buf: &mut [crate::ops::quant::BlockQ8K],
@@ -977,6 +1043,10 @@ pub(crate) fn quantize_and_matmul_group_per_input(
             crate::ops::quant::QK_K
         ));
     }
+    // The scratch holds one activation per projection, so it has to hold the
+    // whole group -- see `check_group_scratch`. A scratch that is not big
+    // enough is refused rather than indexed past its end.
+    check_group_scratch(format, n_in, group.len(), q8k_buf, q8_buf, scale_buf)?;
 
     // Second pass: the device attempt comes first, exactly as in the
     // single-projection path.
@@ -1799,5 +1869,170 @@ mod grouped_matmul_tests {
             .is_err(),
             "a group that mixes activation formats must be refused"
         );
+    }
+
+    /// A group whose scratch cannot hold the activation is refused.
+    ///
+    /// The group entries index the scratch directly, so a scratch that is
+    /// too small would be indexed past its end -- a panic, not a fallback.
+    /// The refusal is what lets the caller fall back to one projection at a
+    /// time, so the bits have to survive that fallback.
+    #[test]
+    fn a_group_whose_scratch_is_too_small_is_refused() {
+        let n_in = 256usize;
+        let n_out = 32usize;
+        let pool = ComputePool::new(2);
+        let input: Vec<f32> = (0..n_in).map(|i| (i as f32 * 0.031).cos()).collect();
+
+        let bytes = q8_0_bytes(n_in, n_out);
+        let weight = Weight::from_quantized(QuantizedTensor::from_bytes(
+            &bytes,
+            GGMLType::Q8_0,
+            n_in,
+            n_out,
+        ));
+
+        // A scratch sized for a narrower projection: 128 of the 256 bytes
+        // the activation needs.
+        let mut small = Scratch::new(128);
+        let mut refused_output = vec![0.0f32; n_out];
+        let mut refused: Vec<(&Weight<'_>, &mut [f32])> = Vec::new();
+        refused.push((&weight, &mut refused_output));
+        assert!(
+            quantize_and_matmul_group(
+                &mut refused,
+                &input,
+                &mut small.q8k,
+                &mut small.q8,
+                &mut small.scales,
+                &pool,
+            )
+            .is_err(),
+            "a group whose scratch cannot hold the activation must be refused"
+        );
+
+        // The fallback the refusal invites: one projection at a time, with a
+        // scratch that fits.
+        let mut scratch = Scratch::new(n_in);
+        let mut fallback = vec![0.0f32; n_out];
+        weight.quantize_and_matmul_with_scratch(
+            &input,
+            &mut scratch.q8k,
+            &mut scratch.q8,
+            &mut scratch.scales,
+            &mut fallback,
+            &pool,
+        );
+
+        // The grouped path with a scratch that fits has to agree with it.
+        let mut grouped = vec![0.0f32; n_out];
+        let mut group: Vec<(&Weight<'_>, &mut [f32])> = Vec::new();
+        group.push((&weight, &mut grouped));
+        quantize_and_matmul_group(
+            &mut group,
+            &input,
+            &mut scratch.q8k,
+            &mut scratch.q8,
+            &mut scratch.scales,
+            &pool,
+        )
+        .expect("a scratch that fits holds the group");
+        for (lane, (a, b)) in fallback.iter().zip(&grouped).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "the fallback differs from the grouped path at lane {lane}"
+            );
+        }
+    }
+
+    /// A per-input group whose scratch cannot hold every activation is
+    /// refused.
+    ///
+    /// The per-input group holds one activation per projection, so the
+    /// scratch has to be that much larger than the single-projection path's
+    /// -- a requirement the grouping adds, and one the caller can get wrong.
+    /// A scratch that is not large enough is refused rather than indexed
+    /// past its end.
+    #[test]
+    fn a_per_input_group_whose_scratch_is_too_small_is_refused() {
+        let n_in = 256usize;
+        let n_out = 32usize;
+        let pool = ComputePool::new(2);
+        let input: Vec<f32> = (0..n_in).map(|i| (i as f32 * 0.031).cos()).collect();
+
+        let first_bytes = q8_0_bytes(n_in, n_out);
+        let second_bytes = q8_0_bytes(n_in, n_out);
+        let first = Weight::from_quantized(QuantizedTensor::from_bytes(
+            &first_bytes,
+            GGMLType::Q8_0,
+            n_in,
+            n_out,
+        ));
+        let second = Weight::from_quantized(QuantizedTensor::from_bytes(
+            &second_bytes,
+            GGMLType::Q8_0,
+            n_in,
+            n_out,
+        ));
+
+        // The group holds two activations of 256 values: the scratch needs
+        // 512 bytes, this one holds 256.
+        let mut small = Scratch::new(n_in);
+        let mut first_output = vec![0.0f32; n_out];
+        let mut second_output = vec![0.0f32; n_out];
+        let mut group: Vec<(&Weight<'_>, &mut [f32], &[f32])> = Vec::new();
+        group.push((&first, &mut first_output, &input));
+        group.push((&second, &mut second_output, &input));
+        assert!(
+            quantize_and_matmul_group_per_input(
+                &mut group,
+                &mut small.q8k,
+                &mut small.q8,
+                &mut small.scales,
+                &pool,
+            )
+            .is_err(),
+            "a per-input group whose scratch cannot hold every activation must be refused"
+        );
+
+        // With a scratch that fits, the group computes -- and the bits are
+        // the single-projection path's bits.
+        let mut scratch = Scratch::new(n_in * 2);
+        let mut grouped_first = vec![0.0f32; n_out];
+        let mut grouped_second = vec![0.0f32; n_out];
+        let mut group: Vec<(&Weight<'_>, &mut [f32], &[f32])> = Vec::new();
+        group.push((&first, &mut grouped_first, &input));
+        group.push((&second, &mut grouped_second, &input));
+        quantize_and_matmul_group_per_input(
+            &mut group,
+            &mut scratch.q8k,
+            &mut scratch.q8,
+            &mut scratch.scales,
+            &pool,
+        )
+        .expect("a scratch that fits holds the group");
+
+        for (index, (weight, grouped)) in [(&first, &grouped_first), (&second, &grouped_second)]
+            .into_iter()
+            .enumerate()
+        {
+            let mut single = vec![0.0f32; n_out];
+            weight.quantize_and_matmul_with_scratch(
+                &input,
+                &mut scratch.q8k,
+                &mut scratch.q8,
+                &mut scratch.scales,
+                &mut single,
+                &pool,
+            );
+            for (lane, (a, b)) in single.iter().zip(grouped).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "grouped projection {index} differs at lane {lane}"
+                );
+            }
+        }
     }
 }
