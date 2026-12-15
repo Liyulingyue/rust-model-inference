@@ -588,6 +588,53 @@ impl<'a> Weight<'a> {
         )
     }
 
+    /// Whether the caller's scratch can hold the activation this kernel
+    /// reads.
+    ///
+    /// The scratch is a hand-written contract: the caller hands over three
+    /// buffers and the entry writes the quantised activation into them. The
+    /// lengths are runtime values, so nothing but a check stops a caller
+    /// that sized the scratch for a narrower projection -- and the check has
+    /// to be here, because the alternative is an "index out of bounds" that
+    /// says nothing about the cause.
+    ///
+    /// The grouped entries have the same contract with a second dimension:
+    /// they need one activation per member, not one per group.
+    fn check_scratch_holds_the_activation(
+        &self,
+        n_in: usize,
+        q8k_buf: &[crate::ops::quant::BlockQ8K],
+        q8_buf: &[u8],
+        scale_buf: &[f32],
+    ) {
+        match self.activation_format() {
+            // A type with no prepared-matmul path is rejected by the match
+            // in the caller, with its own message.
+            None => {}
+            // The kernel reads the f32 activation directly.
+            Some(ActivationFormat::Direct) => {}
+            Some(ActivationFormat::Q8_0) => {
+                let scales = n_in.div_ceil(32);
+                assert!(
+                    q8_buf.len() >= n_in && scale_buf.len() >= scales,
+                    "the projection scratch is too small: a {n_in}-wide Q8_0 activation needs \
+                     {n_in} bytes and {scales} scales, the scratch has {} bytes and {} scales",
+                    q8_buf.len(),
+                    scale_buf.len(),
+                );
+            }
+            Some(ActivationFormat::Q8K) => {
+                let blocks = n_in.div_ceil(crate::ops::quant::QK_K);
+                assert!(
+                    q8k_buf.len() >= blocks,
+                    "the projection scratch is too small: a {n_in}-wide Q8_K activation needs \
+                     {blocks} super-blocks, the scratch has {}",
+                    q8k_buf.len(),
+                );
+            }
+        }
+    }
+
     /// The activation quantisation this weight's prepared matmul reads.
     ///
     /// `None` for the types that have no prepared-matmul path at all -- the
@@ -651,6 +698,11 @@ impl<'a> Weight<'a> {
         }
         #[cfg(feature = "vulkan")]
         let _cpu_scope = crate::core::thread_pool::ComputePool::disable_gpu_matmul_for_scope();
+        // The scratch has to hold the activation this kernel reads. A
+        // scratch that is too small would be indexed past its end, and the
+        // panic would say "index out of bounds" -- which names the symptom,
+        // not the cause. The check names the cause.
+        self.check_scratch_holds_the_activation(n_in, q8k_buf, q8_buf, scale_buf);
         let (input_q8, input_scales, q8_k) = match self.ggml_type {
             ty if ty.trellis_bits().is_some() => (&[][..], &[][..], None),
             GGMLType::F32 | GGMLType::F16 | GGMLType::BF16 | GGMLType::I32 => {
@@ -680,7 +732,22 @@ impl<'a> Weight<'a> {
             | GGMLType::IQ3_S
             | GGMLType::IQ4_NL
             | GGMLType::IQ4_XS => {
-                let blocks = n_in / crate::ops::quant::QK_K;
+                // The K-quant kernel reads the weight's row in whole
+                // super-blocks, so a width that is not a multiple of 256
+                // would lose its tail: the dot product would be missing
+                // the last `n_in % 256` terms. The shared layer refuses
+                // such a width (`PreparedRows::prepare`) and so does the
+                // grouped entry; this path has to refuse it too rather
+                // than compute a number that is quietly wrong.
+                assert!(
+                    n_in.is_multiple_of(crate::ops::quant::QK_K),
+                    "K-quant projection width {n_in} is not a multiple of {}: the kernel reads \
+                     whole super-blocks and would drop the tail",
+                    crate::ops::quant::QK_K
+                );
+                // The quantiser rounds the width *up* to whole super-blocks,
+                // so the slice has to be long enough for the rounded count.
+                let blocks = n_in.div_ceil(crate::ops::quant::QK_K);
                 crate::ops::quant::quantize_row_q8_k_into(input, &mut q8k_buf[..blocks]);
                 (&[][..], &[][..], Some(&q8k_buf[..blocks]))
             }
@@ -2033,6 +2100,183 @@ mod grouped_matmul_tests {
                     "grouped projection {index} differs at lane {lane}"
                 );
             }
+        }
+    }
+}
+
+/// The single-projection path's contract with the caller's scratch.
+///
+/// The scratch is hand-written: the caller hands over three buffers and the
+/// entry writes the quantised activation into them. The lengths are runtime
+/// values, so the only thing that keeps a caller honest is a check -- and
+/// the check has to name the cause, because "index out of bounds" does not.
+#[cfg(test)]
+mod single_projection_scratch_tests {
+    use super::*;
+    use crate::core::tensor::GGMLType;
+    use crate::core::thread_pool::ComputePool;
+
+    /// A synthetic Q8_0 weight: one f16 scale plus 32 i8 per 32 values.
+    fn q8_0_bytes(n_in: usize, n_out: usize) -> Vec<u8> {
+        let blocks = n_in * n_out / 32;
+        let mut bytes = Vec::with_capacity(blocks * 34);
+        for block in 0..blocks {
+            bytes.extend_from_slice(&crate::ops::f32_to_f16(0.01).to_le_bytes());
+            for lane in 0..32 {
+                bytes.push((((block * 32 + lane) * 7 % 127) as i8) as u8);
+            }
+        }
+        bytes
+    }
+
+    /// A synthetic Q4_K weight: the ggml block is two f16 (`d`, `dmin`),
+    /// twelve scale bytes and 128 packed nibbles.
+    fn q4_k_bytes(n_in: usize, n_out: usize) -> Vec<u8> {
+        let blocks = n_in * n_out / crate::ops::quant::QK_K;
+        let mut bytes = Vec::with_capacity(blocks * crate::ops::quant::BLOCK_Q4K_SIZE);
+        for block in 0..blocks {
+            bytes.extend_from_slice(&crate::ops::f32_to_f16(0.01).to_le_bytes());
+            bytes.extend_from_slice(&crate::ops::f32_to_f16(0.0).to_le_bytes());
+            for lane in 0..12 {
+                bytes.push((lane as u8).wrapping_mul(31));
+            }
+            for lane in 0..128 {
+                bytes.push(((block * 128 + lane) * 13 % 255) as u8);
+            }
+        }
+        bytes
+    }
+
+    /// A scratch with room for one activation of `n_in` values.
+    fn scratch_for(n_in: usize) -> (Vec<crate::ops::quant::BlockQ8K>, Vec<u8>, Vec<f32>) {
+        (
+            vec![
+                crate::ops::quant::BlockQ8K {
+                    d: 0.0,
+                    qs: [0; crate::ops::quant::QK_K],
+                    bsums: [0; crate::ops::quant::QK_K / 16]
+                };
+                n_in.div_ceil(crate::ops::quant::QK_K)
+            ],
+            vec![0u8; n_in],
+            vec![0.0f32; n_in.div_ceil(32)],
+        )
+    }
+
+    /// A scratch that cannot hold the activation has to say so.
+    ///
+    /// The check exists because the alternative is an "index out of bounds"
+    /// that names the symptom and not the cause -- and because the grouped
+    /// entry refuses a group it cannot hold, so the caller's fallback lands
+    /// here.
+    #[test]
+    #[should_panic(expected = "the projection scratch is too small")]
+    fn a_scratch_that_cannot_hold_the_activation_says_so() {
+        let n_in = 256usize;
+        let n_out = 32usize;
+        let pool = ComputePool::new(1);
+        let bytes = q8_0_bytes(n_in, n_out);
+        let weight = Weight::from_quantized(QuantizedTensor::from_bytes(
+            &bytes,
+            GGMLType::Q8_0,
+            n_in,
+            n_out,
+        ));
+        let input: Vec<f32> = (0..n_in).map(|i| (i as f32 * 0.031).cos()).collect();
+
+        // A scratch sized for half the activation.
+        let (mut q8k, mut q8, mut scales) = scratch_for(n_in / 2);
+        let mut output = vec![0.0f32; n_out];
+        weight.quantize_and_matmul_with_scratch(
+            &input,
+            &mut q8k,
+            &mut q8,
+            &mut scales,
+            &mut output,
+            &pool,
+        );
+    }
+
+    /// A K-quant width that is not a whole number of super-blocks is
+    /// refused.
+    ///
+    /// The kernel reads the weight's row in whole super-blocks, so the tail
+    /// of a 384-wide row would be dropped and the dot product would be
+    /// missing its last 128 terms. The shared layer refuses such a width
+    /// (`PreparedRows::prepare`), and so does the grouped entry.
+    #[test]
+    #[should_panic(expected = "is not a multiple of")]
+    fn a_k_quant_width_that_is_not_whole_super_blocks_is_refused() {
+        let n_in = 384usize;
+        let n_out = 32usize;
+        let pool = ComputePool::new(1);
+        let bytes = q4_k_bytes(n_in, n_out);
+        let weight = Weight::from_quantized(QuantizedTensor::from_bytes(
+            &bytes,
+            GGMLType::Q4K,
+            n_in,
+            n_out,
+        ));
+        let input: Vec<f32> = (0..n_in).map(|i| (i as f32 * 0.031).cos()).collect();
+
+        // The scratch is big enough; the width is what is refused.
+        let (mut q8k, mut q8, mut scales) = scratch_for(n_in);
+        let mut output = vec![0.0f32; n_out];
+        weight.quantize_and_matmul_with_scratch(
+            &input,
+            &mut q8k,
+            &mut q8,
+            &mut scales,
+            &mut output,
+            &pool,
+        );
+    }
+
+    /// An aligned K-quant projection still computes what the grouped path
+    /// computes.
+    ///
+    /// The grouped entry rounds the super-block count up (the quantiser
+    /// rounds the width up too), and the single path now does the same; the
+    /// two have to agree bit for bit.
+    #[test]
+    fn an_aligned_k_quant_projection_agrees_with_the_grouped_path() {
+        let n_in = 512usize;
+        let n_out = 32usize;
+        let pool = ComputePool::new(2);
+        let bytes = q4_k_bytes(n_in, n_out);
+        let weight = Weight::from_quantized(QuantizedTensor::from_bytes(
+            &bytes,
+            GGMLType::Q4K,
+            n_in,
+            n_out,
+        ));
+        let input: Vec<f32> = (0..n_in).map(|i| (i as f32 * 0.031).cos()).collect();
+
+        let (mut q8k, mut q8, mut scales) = scratch_for(n_in);
+        let mut single = vec![0.0f32; n_out];
+        weight.quantize_and_matmul_with_scratch(
+            &input,
+            &mut q8k,
+            &mut q8,
+            &mut scales,
+            &mut single,
+            &pool,
+        );
+
+        let mut grouped = vec![0.0f32; n_out];
+        {
+            let mut group: Vec<(&Weight<'_>, &mut [f32])> = Vec::new();
+            group.push((&weight, &mut grouped));
+            quantize_and_matmul_group(&mut group, &input, &mut q8k, &mut q8, &mut scales, &pool)
+                .expect("the group shares one activation format");
+        }
+
+        for (lane, (a, b)) in single.iter().zip(&grouped).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "the single and grouped paths differ at lane {lane}"
+            );
         }
     }
 }
