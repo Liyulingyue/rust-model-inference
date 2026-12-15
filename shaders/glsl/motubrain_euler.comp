@@ -1,6 +1,5 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
-#include "f32_divide.glsl"
 
 // The sampler keeps F32 state even when the transformer takes BF16 inputs.
 // The clean prefix and invalid actions are initialized once and never updated.
@@ -33,11 +32,11 @@ void main() {
     uint mask = video ? i / pc.video_dim
                       : pc.video_count / pc.video_dim + (i - pc.video_count);
     float enabled = load_value(pc.active_word + mask);
-    precise float value = load_value(pc.state_word + i);
+    float value = load_value(pc.state_word + i);
     if (pc.initial == 0u && enabled != 0.0) {
         float velocity = load_value(pc.velocity_word + i);
         if (pc.uniform_steps != 0u) {
-            value -= divide_finite_normal(velocity, float(pc.uniform_steps));
+            value -= velocity / float(pc.uniform_steps);
         } else {
             value += velocity * (video ? pc.video_delta : pc.action_delta);
         }

@@ -1,7 +1,5 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
-#include "f32_divide.glsl"
-#include "host_libm.glsl"
 
 layout(local_size_x = 64) in;
 layout(std430, binding = 0) buffer Arena { uint data[]; } arena;
@@ -17,8 +15,7 @@ layout(push_constant) uniform PC {
 #include "motubrain_precision.glsl"
 
 float silu(float x) {
-    precise float denominator = 1.0 + exp_reference(-x);
-    return divide_finite_normal(x, denominator);
+    return x / (1.0 + exp(-x));
 }
 
 void main() {
@@ -26,7 +23,7 @@ void main() {
     uint i = group * 64u + gl_LocalInvocationID.x;
     if (i >= pc.count) return;
     uint column = i % pc.width;
-    precise float value;
+    float value;
     if (pc.mode == 5u) {
         // Packed FFN rows contain two adjacent width-wide projections.
         uint gate = pc.input_word + (i / pc.width) * (2u * pc.width) + column;

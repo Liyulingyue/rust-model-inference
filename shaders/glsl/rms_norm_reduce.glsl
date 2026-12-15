@@ -54,7 +54,11 @@
 #else
         precise float mean_square = (partial[0] + partial_correction[0]) / float(pc.count)
             + pc.eps;
+#ifdef RMS_NORM_NATIVE_RSQRT
+        inverse_rms = inversesqrt(mean_square);
+#else
         inverse_rms = inverse_sqrt_f32(mean_square);
+#endif
 #endif
     }
     barrier();

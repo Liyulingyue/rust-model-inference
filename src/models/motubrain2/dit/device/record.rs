@@ -139,7 +139,6 @@ impl Recording<'_> {
             rope,
             self.cfg.heads as u32,
             value,
-            crate::ops::rope::neox::coefficients_use_fma() as u32,
         ];
         self.workspace
             .graph

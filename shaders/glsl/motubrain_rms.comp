@@ -1,7 +1,5 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
-#include "f32_divide.glsl"
-#include "f32_norm.glsl"
 
 // One row or packed head per group. The weights here are activations
 // (adaptive scales and gates) or constant vectors in the same arena.
@@ -22,7 +20,6 @@ layout(push_constant) uniform PC {
     uint rope;
     uint heads;
     uint value_word;
-    uint fused_rope;
 } pc;
 #include "motubrain_precision.glsl"
 
@@ -32,9 +29,7 @@ shared float partial_correction[64];
 shared float inverse_rms;
 
 float normalized(uint start, uint index) {
-    precise float value = load_value(start + index) * inverse_rms
-        * load_value(pc.scale_word + index);
-    return value;
+    return load_value(start + index) * inverse_rms * load_value(pc.scale_word + index);
 }
 
 void main() {
@@ -42,13 +37,13 @@ void main() {
     if (row >= pc.vectors) return;
     uint lane = gl_LocalInvocationID.x;
     uint base = row * pc.input_stride;
-#define RMS_NORM_DIVIDE_RESIDUAL
+#define RMS_NORM_NATIVE_RSQRT
 #include "rms_norm_reduce.glsl"
 
     uint start = pc.input_word + base;
     for (uint i = lane; i < pc.count; i += 64u) {
         uint index = row * pc.count + i;
-        precise float y = normalized(start, i);
+        float y = normalized(start, i);
         if (pc.rope != NONE) {
             // Each axis pairs its own two halves. A partial action RoPE
             // leaves the remaining lanes as identities.
@@ -56,12 +51,7 @@ void main() {
             float c = load_value(coeff);
             float s = load_value(coeff + 1u);
             uint pair = uint(load_value(coeff + 2u));
-            precise float other = normalized(start, pair);
-            if (pc.fused_rope != 0u) {
-                y = pair < i ? fma(other, s, y * c) : fma(y, c, other * s);
-            } else {
-                y = y * c + other * s;
-            }
+            y = fma(y, c, normalized(start, pair) * s);
         }
         y = activation(y);
         if (pc.cameras != NONE) {
