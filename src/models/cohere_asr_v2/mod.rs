@@ -656,16 +656,15 @@ impl Model {
         policy: ComputePolicy,
     ) -> Result<Self, String> {
         policy.check_build()?;
+        // The model has no complete device path: the shared linear
+        // projections are the only device-capable part, so the rest stays
+        // on the host. `--compute vulkan` still asks for a real device and
+        // gets the projections offloaded, like the other partial
+        // architectures.
+        policy.validate_text_arch(ARCH)?;
         let (encoder_config, decoder_config, audio) = read_contract(source.as_ref())?;
         let profile = read_profile(source.as_ref())?;
         let tokenizer = load_tokenizer(source.as_ref())?;
-        if policy == ComputePolicy::Vulkan {
-            return Err(
-                "Cohere ASR v2 has no complete Vulkan path: only shared linear projections are \
-                 device-capable; use --compute auto to offload those projections"
-                    .into(),
-            );
-        }
         let alignment_tokenizer = load_alignment_tokenizer(source.as_ref())?;
         let alignment_config = read_alignment_config(source.as_ref(), &profile)?;
         let alignment = AlignmentHeads::load(
