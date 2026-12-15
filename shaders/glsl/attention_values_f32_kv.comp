@@ -8,6 +8,19 @@
 // CPU path's F32 softmax output, so both roundings only add error.
 //
 // The push constant block is identical to `attention_values_f32.comp`.
+//
+// The reduction comes in two orders, selected by `reduction_mode`:
+//
+// * 0 is the compensated sum: a single accumulator with a Kahan-style
+//   correction term. It is the more accurate of the two, and the models that
+//   pinned it (Nemotron-H, HY, Unlimited-SVG) keep it.
+// * 1 is the CPU's order: a sequential F32 sum, one product added at a
+//   time. The CPU's F32 attention does exactly that, so a device that sums
+//   in another order differs in the last bit -- and one last bit in the
+//   attention output is enough to move the residual stream, because the RMS
+//   norm's mean square can cancel badly enough that the scale moves by
+//   percent. The Qwen3 F32 KV path asks for this order so that its whole
+//   forward agrees with the CPU bit for bit.
 
 layout(local_size_x = 64) in;
 
@@ -48,6 +61,27 @@ void main() {
     uint head = index / pc.head_dim;
     uint dimension = index - head * pc.head_dim;
     uint kv_head = head / (pc.q_heads / pc.kv_heads);
+
+    if (pc.reduction_mode == 1u) {
+        // The CPU's order: a sequential F32 sum. The product stays in a
+        // named `precise` temporary for the same reason as below, so the
+        // multiply rounds to F32 before the add, exactly as `value +=
+        // product` does on the host.
+        precise float sum = 0.0;
+        for (uint token = 0u; token < visible; token++) {
+            float score = uintBitsToFloat(arena.data[
+                pc.scores_word + (row * pc.q_heads + head) * pc.sequence_length + token]);
+            uint value_index = pc.cache_v_word
+                + (pc.layer * pc.capacity + token) * (pc.kv_heads * pc.head_dim)
+                + kv_head * pc.head_dim + dimension;
+            float value = uintBitsToFloat(arena.data[value_index]);
+            precise float product = score * value;
+            sum = sum + product;
+        }
+        arena.data[pc.output_word + row * total + index] = floatBitsToUint(sum);
+        return;
+    }
+
     precise float sum = 0.0;
     precise float correction = 0.0;
     for (uint token = 0u; token < visible; token++) {

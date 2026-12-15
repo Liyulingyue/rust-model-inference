@@ -439,6 +439,35 @@ pub(crate) fn scale_modulated_branch(
     Ok(())
 }
 
+/// `tanh` of an AdaLN gate, evaluated once per block.
+///
+/// The gate is per-channel: every token in a block sees the same `HIDDEN`
+/// values. Evaluating `tanh` inside the residual add therefore cost
+/// `rows * HIDDEN` transcendental calls for `HIDDEN` distinct ones -- 14.7M
+/// calls per block at 512x512 against 3840 distinct values, and `tanh` is the
+/// scalar libm call on aarch64.
+///
+/// `tanh` is a pure function, so hoisting it changes the number of calls and
+/// never the result: the arithmetic stays bit-for-bit what it was.
+pub(crate) fn tanh_gate(gate: &[f32]) -> Vec<f32> {
+    gate.iter().map(|value| value.tanh()).collect()
+}
+
+/// `tokens[i] += residual[i] * gate[i]`, with `gate` already `tanh`'d.
+fn add_scaled_residual_into(tokens: &mut [f32], residual: &[f32], gate: Option<&[f32]>) {
+    match gate {
+        Some(gate) => {
+            for ((token, residual), gate) in tokens.iter_mut().zip(residual).zip(gate) {
+                *token += *residual * gate;
+            }
+        }
+        None => {
+            // tokens[i] += residual[i]  (无门控残差加，无 tanh，AVX2/NEON SIMD)
+            vec_add_into(residual, tokens);
+        }
+    }
+}
+
 pub(crate) fn add_modulated_residual(
     tokens: &mut [f32],
     residual: &[f32],
@@ -449,14 +478,10 @@ pub(crate) fn add_modulated_residual(
     }
     match gates {
         Some(gates) => {
-            for ((token, residual), gate) in tokens.iter_mut().zip(residual).zip(gates) {
-                *token += *residual * gate.tanh();
-            }
+            let gate = tanh_gate(gates);
+            add_scaled_residual_into(tokens, residual, Some(&gate));
         }
-        None => {
-            // tokens[i] += residual[i]  (无门控残差加，无 tanh，AVX2/NEON SIMD)
-            vec_add_into(residual, tokens);
-        }
+        None => add_scaled_residual_into(tokens, residual, None),
     }
     Ok(())
 }
@@ -493,13 +518,17 @@ fn readback_norm_and_residual_rows(
     {
         return Err("Invalid Z-Image readback residual shapes".into());
     }
+    // The gate is per-channel, so one `tanh` pass covers every row.
+    let gates_tanh = gates.map(tanh_gate);
     // Raw pointers keep the closure independent of the borrow checker: each
     // worker only touches the rows it owns.
     let tokens_ptr = tokens.as_mut_ptr() as usize;
     let normed_ptr = normed.as_mut_ptr() as usize;
     let projected_ptr = projected.as_ptr() as usize;
     let weight_ptr = weight.as_ptr() as usize;
-    let gates_ptr = gates.map_or(0, |values| values.as_ptr() as usize);
+    let gates_ptr = gates_tanh
+        .as_ref()
+        .map_or(0, |values| values.as_ptr() as usize);
     pool.compute(move |ith, nth| {
         let per_worker = rows.div_ceil(nth);
         let start = (ith * per_worker).min(rows);
@@ -525,8 +554,9 @@ fn readback_norm_and_residual_rows(
             let out = &mut normed[begin..end];
             out.copy_from_slice(&projected[begin..end]);
             rms_norm_inplace(out, weight, RMS_EPSILON);
-            add_modulated_residual(&mut tokens[begin..end], out, gates)
-                .expect("row shapes checked above");
+            // The row shapes were checked above, and the gate is already
+            // `tanh`'d, so this cannot fail.
+            add_scaled_residual_into(&mut tokens[begin..end], out, gates);
         }
     });
     Ok(())
@@ -1551,6 +1581,11 @@ fn run_block(
         None
     };
 
+    // The AdaLN gate is per-channel, so `tanh` is evaluated once per block
+    // instead of once per row.
+    let tanh_msa = modulations.map(|values| tanh_gate(values.gate_msa));
+    let tanh_mlp = modulations.map(|values| tanh_gate(values.gate_mlp));
+
     for row in 0..rows {
         {
             let token = &tokens[row * HIDDEN..(row + 1) * HIDDEN];
@@ -1621,11 +1656,11 @@ fn run_block(
         t_linear_out += t.elapsed();
         let projected = &mut qkv[row * HIDDEN..(row + 1) * HIDDEN];
         rms_norm_inplace(projected, &block.attention_norm2, RMS_EPSILON);
-        add_modulated_residual(
+        add_scaled_residual_into(
             &mut tokens[row * HIDDEN..(row + 1) * HIDDEN],
             projected,
-            modulations.map(|values| values.gate_msa),
-        )?;
+            tanh_msa.as_deref(),
+        );
     }
 
     for row in 0..rows {
@@ -1686,11 +1721,11 @@ fn run_block(
         let normalized = &mut attention[row * HIDDEN..(row + 1) * HIDDEN];
         rms_norm_inplace(normalized, &block.ffn_norm2, RMS_EPSILON);
         let t = std::time::Instant::now();
-        add_modulated_residual(
+        add_scaled_residual_into(
             &mut tokens[row * HIDDEN..(row + 1) * HIDDEN],
             normalized,
-            modulations.map(|values| values.gate_mlp),
-        )?;
+            tanh_mlp.as_deref(),
+        );
         t_residual += t.elapsed();
     }
 
@@ -1761,7 +1796,7 @@ const GPU_PHASE_LABELS: [&str; 9] = [
     "out proj (gpu)",
     "ffn: main stack (gpu)",
     "ffn: refiner",
-    "  w1 readback (of ffn)",
+    "  host norm+residual (of ffn)",
     "  host silu (of ffn)",
 ];
 
@@ -2378,6 +2413,11 @@ fn run_block_gpu(
         None
     };
 
+    // The AdaLN gate is per-channel, so `tanh` is evaluated once per block
+    // instead of once per row.
+    let tanh_msa = modulations.map(|values| tanh_gate(values.gate_msa));
+    let tanh_mlp = modulations.map(|values| tanh_gate(values.gate_mlp));
+
     gpu_profile_add(0, t_phase);
     let t_phase = std::time::Instant::now();
 
@@ -2541,11 +2581,11 @@ fn run_block_gpu(
                 pool,
             )?;
             rms_norm_inplace(out, &block.attention_norm2, RMS_EPSILON);
-            add_modulated_residual(
+            add_scaled_residual_into(
                 &mut tokens[row * HIDDEN..(row + 1) * HIDDEN],
                 out,
-                modulations.map(|values| values.gate_msa),
-            )?;
+                tanh_msa.as_deref(),
+            );
         }
     }
 
@@ -2697,11 +2737,11 @@ fn run_block_gpu(
                     1.0 / 128.0,
                 )?;
                 rms_norm_inplace(out, &block.ffn_norm2, RMS_EPSILON);
-                add_modulated_residual(
+                add_scaled_residual_into(
                     &mut tokens[row * HIDDEN..(row + 1) * HIDDEN],
                     out,
-                    modulations.map(|values| values.gate_mlp),
-                )?;
+                    tanh_mlp.as_deref(),
+                );
             }
         }
     } else {
@@ -2745,11 +2785,11 @@ fn run_block_gpu(
                 1.0 / 128.0,
             )?;
             rms_norm_inplace(out, &block.ffn_norm2, RMS_EPSILON);
-            add_modulated_residual(
+            add_scaled_residual_into(
                 &mut tokens[row * HIDDEN..(row + 1) * HIDDEN],
                 out,
-                modulations.map(|values| values.gate_mlp),
-            )?;
+                tanh_mlp.as_deref(),
+            );
         }
     }
 
@@ -3714,6 +3754,39 @@ mod tests {
         assert!(split_adaln_modulation(&[0.0; 7], 2).is_err());
         assert!(scale_modulated_branch(&mut [1.0, 2.0], Some(&[1.0])).is_err());
         assert!(add_modulated_residual(&mut [1.0, 2.0], &[1.0], Some(&[0.0, 0.0])).is_err());
+    }
+
+    /// The AdaLN gate is per-channel, so the hot paths `tanh` it once per
+    /// block instead of once per row. `tanh` is a pure function, so the hoisted
+    /// form has to be bit-for-bit the per-row one.
+    #[test]
+    fn the_hoisted_gate_matches_the_per_row_form_for_every_row() {
+        let rows = 3;
+        let gate: Vec<f32> = (0..HIDDEN).map(|i| (i as f32) * 0.001 - 0.5).collect();
+        let residual: Vec<f32> = (0..rows * HIDDEN).map(|i| (i as f32) * 0.37).collect();
+        let tokens: Vec<f32> = (0..rows * HIDDEN).map(|i| (i as f32) * -0.11).collect();
+
+        let mut per_row = tokens.clone();
+        for row in 0..rows {
+            let begin = row * HIDDEN;
+            let end = begin + HIDDEN;
+            add_modulated_residual(&mut per_row[begin..end], &residual[begin..end], Some(&gate))
+                .unwrap();
+        }
+
+        let tanh = tanh_gate(&gate);
+        for (value, expected) in tanh.iter().zip(&gate) {
+            assert_eq!(*value, expected.tanh());
+        }
+
+        let mut hoisted = tokens.clone();
+        for row in 0..rows {
+            let begin = row * HIDDEN;
+            let end = begin + HIDDEN;
+            add_scaled_residual_into(&mut hoisted[begin..end], &residual[begin..end], Some(&tanh));
+        }
+
+        assert_eq!(per_row, hoisted);
     }
 
     /// `add_modulated_residual` 无 gates 路径走 `vec_add_into`（AVX2/NEON SIMD），

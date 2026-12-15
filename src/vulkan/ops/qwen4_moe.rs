@@ -326,6 +326,7 @@ impl MoeRuntime {
                 router_spec,
                 layer.router_n_in,
                 layer.router_n_out,
+                None,
             )?;
             let router = runtime.weights[&key].1;
             // The gate and the up projection read rows of `width`
@@ -430,6 +431,11 @@ impl MoeRuntime {
     /// The routed output of the layer: `[rows, n_embd]`.
     pub(crate) fn output(&self) -> ArenaRegion {
         self.output
+    }
+
+    /// The arena this runtime records into.
+    pub(crate) fn arena(&self) -> &super::Qwen3Ops<'_> {
+        self.runtime.ops()
     }
 
     /// Write the block input of the layer into the arena.

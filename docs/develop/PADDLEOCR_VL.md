@@ -22,3 +22,5 @@ Vulkan 按网格大小将视觉塔分为每批一到三层，投影器在最后�
 ## 上下文容量
 
 当 F32 KV 超出单个缓冲区的范围时，解码器将每层 K、V 分开分配。131,072 槽位的理论空间为 36 个 128 MiB 缓冲区，共 4.5 GiB，另需模型权重和工作空间。原始 BF16 实测分配了 131,071 个槽位并在短样例执行 174 行。另一个长输入实测了 2,079 token 预填充和 5 个后续解码步。实机范围为 Apple M4，接近满长度的实际推理和独立显卡仍待验证。[容量和对齐记录](../../tools/oracle/paddleocr_vl/validation.md#resident-vision-compact-readback-and-layer-local-kv-2026-12-11)
+
+外接 KV 走的是单独的注意力 kernel（`attention_online_external.spv`），它的工作组共享内存是 **26,816 字节**（窄 kernel 的 `stage[1024]` 加每查询三个标量）—— Vulkan 只保证 16 KiB，设备给不出这个数时装不下它的 pipeline，会话在建立时明确拒绝而不是让驱动失败。门槛在 `online_external_shared_bytes`（`src/vulkan/ops.rs`），检查点在建 pipeline 之前。

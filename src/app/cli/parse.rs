@@ -686,6 +686,10 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
                 options.language = Some(value.clone());
                 i += 1;
             }
+            "--transcript-mode" => {
+                options.transcript_mode =
+                    Some(required_string_value(args, &mut i, "--transcript-mode")?);
+            }
             "--tts" => options.tts = true,
             "--voice" => options.voice = Some(required_string_value(args, &mut i, "--voice")?),
             "--speed" => {

@@ -39,6 +39,15 @@ impl ExternalKv {
     ) -> Result<Self, VulkanError> {
         let context = ops.context();
         let bytes = buffer_bytes(capacity, width, context.max_storage_buffer_range())?;
+        // The external attention kernel stages the key and value history in
+        // its own shared arrays. A device that cannot hold them cannot
+        // create the pipeline, so the check comes before the pipeline does.
+        let shared = super::online_external_shared_bytes();
+        if context.limits.max_compute_shared_memory_size < shared as u32 {
+            return Err(VulkanError::UnsupportedShape(format!(
+                "external F32 KV attention needs {shared} bytes of workgroup memory"
+            )));
+        }
         let mut cache = Self {
             context,
             buffers: Vec::new(),
@@ -130,6 +139,11 @@ impl ExternalKv {
             spec,
             0,
             0,
+            // The external kernel reads neither the Q stride nor the F16
+            // flags; its push block stops at the grid.
+            0,
+            false,
+            false,
             Some((self.attention, self.layers[layer])),
         )
     }
@@ -213,8 +227,20 @@ fn external_kv_matches_in_arena_attention_at_last_slot_and_after_reset() {
         ops.submit_read_f32(commands, output, &mut actual).unwrap();
 
         let commands = TokenCommands::begin(context).unwrap();
-        ops.record_online_attention(&commands, q, cache_k, cache_v, output, spec, 0, 0)
-            .unwrap();
+        ops.record_online_attention(
+            &commands,
+            q,
+            cache_k,
+            cache_v,
+            output,
+            spec,
+            0,
+            0,
+            spec.query_heads * spec.head_dim,
+            false,
+            false,
+        )
+        .unwrap();
         let mut expected = [0.0; Q_WIDTH];
         ops.submit_read_f32(commands, output, &mut expected)
             .unwrap();

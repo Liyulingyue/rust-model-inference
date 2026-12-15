@@ -258,7 +258,7 @@ impl Linear<'_> {
         // policy still asks for the device.
         #[cfg(feature = "vulkan")]
         if crate::compute::ComputePolicy::legacy() == crate::compute::ComputePolicy::Vulkan
-            && self.weight.try_vulkan_rows(input, output, rows)
+            && self.weight.try_vulkan_rows(input, output, rows, Some(pool))
         {
             return;
         }
@@ -796,42 +796,81 @@ impl<'a> EmbeddingGemmaTextModel<'a> {
         let gqa_ratio = n_head / n_kv;
         // Gemma4 uses scaling=1.0 (no pre-attn scaling, per llama.cpp/src/models/gemma4.cpp).
         let scale = 1.0f32;
-        for i in 0..n_tokens {
-            for h in 0..n_head {
-                let kv_h = h / gqa_ratio;
-                let q_off = i * n_head * head_dim + h * head_dim;
-                let q_vec = &q[q_off..q_off + head_dim];
-                // Scores for ALL key positions (bidirectional).
-                let mut scores = vec![0.0f32; n_tokens];
-                for j in 0..n_tokens {
-                    if !full_attn && i.abs_diff(j) > sliding_window {
-                        scores[j] = f32::NEG_INFINITY;
-                        continue;
+        // The query rows go to the pool: every (token, head) pair writes its
+        // own slice of `attn_out`, so the workers never overlap. One scores
+        // row per worker holds only the in-window keys -- `softmax_inplace`
+        // sums in f64, so the -inf entries a full-length row would carry
+        // contribute exact zeros and cannot move the result, and the
+        // out-of-window V terms contribute exact zeros as well. The window
+        // keeps the sliding layers at O(n * window) instead of O(n^2).
+        let window = if full_attn {
+            n_tokens
+        } else {
+            n_tokens.min(sliding_window.saturating_mul(2).saturating_add(1))
+        };
+        let mut scores_rows = vec![0.0f32; window * self.pool.n_threads()];
+        let q_ptr = q.as_ptr();
+        let k_ptr = k.as_ptr();
+        let v_ptr = v.as_ptr();
+        let out_ptr = attn_out.as_mut_ptr();
+        let scores_ptr = scores_rows.as_mut_ptr();
+        self.pool.compute(move |ith, nth| {
+            let (i_start, i_end) = crate::ops::kernel::f32::scalar::row_range(n_tokens, ith, nth);
+            // SAFETY: the pool runs one dispatch at a time and every worker
+            // owns the row at its own index.
+            let scores =
+                unsafe { std::slice::from_raw_parts_mut(scores_ptr.add(ith * window), window) };
+            let mut out_vec = vec![0.0f32; head_dim];
+            for i in i_start..i_end {
+                for h in 0..n_head {
+                    let kv_h = h / gqa_ratio;
+                    let q_off = i * n_head * head_dim + h * head_dim;
+                    // SAFETY: q holds n_tokens * n_head * head_dim elements.
+                    let q_vec = unsafe { std::slice::from_raw_parts(q_ptr.add(q_off), head_dim) };
+                    // The in-window key range; the boundary is inclusive, so
+                    // the distance `sliding_window` still contributes.
+                    let (j_start, j_end) = if full_attn {
+                        (0, n_tokens)
+                    } else {
+                        (
+                            i.saturating_sub(sliding_window),
+                            i.saturating_add(sliding_window)
+                                .saturating_add(1)
+                                .min(n_tokens),
+                        )
+                    };
+                    for (slot, j) in (j_start..j_end).enumerate() {
+                        let k_off = j * n_kv * head_dim + kv_h * head_dim;
+                        // SAFETY: k holds n_tokens * n_kv * head_dim elements.
+                        let k_vec =
+                            unsafe { std::slice::from_raw_parts(k_ptr.add(k_off), head_dim) };
+                        let mut s = 0.0f32;
+                        for d in 0..head_dim {
+                            s += q_vec[d] * k_vec[d];
+                        }
+                        scores[slot] = s * scale;
                     }
-                    let k_off = j * n_kv * head_dim + kv_h * head_dim;
-                    let k_vec = &k[k_off..k_off + head_dim];
-                    let mut s = 0.0f32;
-                    for d in 0..head_dim {
-                        s += q_vec[d] * k_vec[d];
+                    // Softmax in fp32 (HF upcasts for stability).
+                    crate::ops::softmax::softmax_inplace(&mut scores[..j_end - j_start]);
+                    // Weighted V sum over the same window.
+                    out_vec.fill(0.0);
+                    for (slot, j) in (j_start..j_end).enumerate() {
+                        let v_off = j * n_kv * head_dim + kv_h * head_dim;
+                        // SAFETY: v holds n_tokens * n_kv * head_dim elements.
+                        let v_vec =
+                            unsafe { std::slice::from_raw_parts(v_ptr.add(v_off), head_dim) };
+                        let s = scores[slot];
+                        for d in 0..head_dim {
+                            out_vec[d] += s * v_vec[d];
+                        }
                     }
-                    scores[j] = s * scale;
+                    let dst_off = i * attn_dim + h * head_dim;
+                    // SAFETY: every (token, head) owns this slice.
+                    unsafe { std::slice::from_raw_parts_mut(out_ptr.add(dst_off), head_dim) }
+                        .copy_from_slice(&out_vec);
                 }
-                // Softmax in fp32 (HF upcasts for stability).
-                crate::ops::softmax::softmax_inplace(&mut scores);
-                // Weighted V sum.
-                let mut out_vec = vec![0.0f32; head_dim];
-                for j in 0..n_tokens {
-                    let v_off = j * n_kv * head_dim + kv_h * head_dim;
-                    let v_vec = &v[v_off..v_off + head_dim];
-                    let s = scores[j];
-                    for d in 0..head_dim {
-                        out_vec[d] += s * v_vec[d];
-                    }
-                }
-                let dst_off = i * attn_dim + h * head_dim;
-                attn_out[dst_off..dst_off + head_dim].copy_from_slice(&out_vec);
             }
-        }
+        });
 
         // Step f: output projection.
         let mut proj_out = vec![0.0f32; n_tokens * n_embd];
@@ -956,22 +995,24 @@ mod tests {
         }
     }
 
-    #[test]
-    fn sliding_attention_keeps_inclusive_boundary_and_masks_distant_token() {
-        // The tower's projections are [n_out, n_in] rows of F32 weights, and
-        // the weights borrow their bytes, so the bytes outlive the model.
-        let f32_bytes = |rows: [f32; 4]| {
-            let mut bytes = Vec::new();
-            for value in rows {
-                bytes.extend_from_slice(&value.to_le_bytes());
-            }
-            bytes
-        };
-        let zero_bytes = f32_bytes([0.0; 4]);
-        let identity_bytes = f32_bytes([1.0, 0.0, 0.0, 1.0]);
-        let zero = || f32_linear(&zero_bytes);
-        let identity = || f32_linear(&identity_bytes);
-        let model = EmbeddingGemmaTextModel {
+    /// Four F32 weights as bytes; the bytes stay owned by the caller.
+    fn f32_bytes(rows: [f32; 4]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for value in rows {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes
+    }
+
+    /// A one-layer tower whose weights borrow the caller's bytes.
+    fn synthetic_model<'a>(
+        zero_bytes: &'a [u8],
+        identity_bytes: &'a [u8],
+        pool: Arc<ComputePool>,
+    ) -> EmbeddingGemmaTextModel<'a> {
+        let zero = || f32_linear(zero_bytes);
+        let identity = || f32_linear(identity_bytes);
+        EmbeddingGemmaTextModel {
             config: EmbeddingGemmaTextConfig {
                 n_embd: 2,
                 n_layer: 1,
@@ -985,7 +1026,7 @@ mod tests {
                 per_layer_width: 2,
                 n_ctx: 1024,
             },
-            pool: Arc::new(ComputePool::new(8)),
+            pool,
             token_embd: vec![],
             text_embproj: zero(),
             per_layer_model_proj: zero(),
@@ -1010,18 +1051,78 @@ mod tests {
                 ffn_up: zero(),
                 ffn_down: zero(),
             }],
-        };
+        }
+    }
+
+    /// 514 tokens, past the 512-wide window, so the boundary is exercised.
+    const WINDOW_PROBE_TOKENS: usize = 514;
+
+    fn window_probe_input() -> Vec<f32> {
+        let mut hidden = vec![0.0f32; WINDOW_PROBE_TOKENS * 2];
+        for token in 0..WINDOW_PROBE_TOKENS {
+            hidden[token * 2] = (token as f32) * 0.01;
+            hidden[token * 2 + 1] = 1.0 - (token as f32) * 0.002;
+        }
+        hidden
+    }
+
+    #[test]
+    fn sliding_attention_keeps_inclusive_boundary_and_masks_distant_token() {
+        // The tower's projections are [n_out, n_in] rows of F32 weights, and
+        // the weights borrow their bytes, so the bytes outlive the model.
+        let zero_bytes = f32_bytes([0.0; 4]);
+        let identity_bytes = f32_bytes([1.0, 0.0, 0.0, 1.0]);
+        let model = synthetic_model(&zero_bytes, &identity_bytes, Arc::new(ComputePool::new(8)));
         // Uniform QK scores make a distant nonzero value directly observable.
-        let mut hidden = [1.0, 0.0].repeat(514);
+        let mut hidden = [1.0, 0.0].repeat(WINDOW_PROBE_TOKENS);
         hidden[1026..].copy_from_slice(&[0.0, 1.0]);
         model
-            .forward_layer(0, &mut hidden, &vec![0.0; 1028])
+            .forward_layer(0, &mut hidden, &vec![0.0; WINDOW_PROBE_TOKENS * 2])
             .unwrap();
         assert_eq!(hidden[1], 0.0, "position 0 must exclude position 513");
         assert!(
             hidden[3] > 0.0,
             "position 1 must include position 513 at distance 512"
         );
+    }
+
+    #[test]
+    fn attention_is_bit_identical_across_pool_widths() {
+        // The query rows go to the pool, so the same forward must produce the
+        // same bits at any pool width: every (token, head) pair is computed
+        // by one worker, and the window keeps the reduction order.
+        let zero_bytes = f32_bytes([0.0; 4]);
+        let identity_bytes = f32_bytes([1.0, 0.0, 0.0, 1.0]);
+        let mut reference: Option<Vec<u32>> = None;
+        for threads in [1usize, 2, 8] {
+            let mut model = synthetic_model(
+                &zero_bytes,
+                &identity_bytes,
+                Arc::new(ComputePool::new(threads)),
+            );
+            // Q and K become the identity, so the scores depend on the hidden
+            // state instead of being uniform.
+            model.layers[0].attn_q = f32_linear(&identity_bytes);
+            model.layers[0].attn_k = f32_linear(&identity_bytes);
+            let mut hidden = window_probe_input();
+            model
+                .forward_layer(0, &mut hidden, &vec![0.0; WINDOW_PROBE_TOKENS * 2])
+                .unwrap();
+            let bits: Vec<u32> = hidden.iter().map(|value| value.to_bits()).collect();
+            match &reference {
+                None => {
+                    assert!(
+                        bits.iter().any(|value| *value != 0),
+                        "the probe must not be all zeros"
+                    );
+                    reference = Some(bits);
+                }
+                Some(expected) => assert_eq!(
+                    &bits, expected,
+                    "pool width {threads} changed the attention bits"
+                ),
+            }
+        }
     }
 
     #[test]

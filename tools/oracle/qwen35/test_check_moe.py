@@ -13,6 +13,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CHECK = os.path.join(HERE, "check_moe.py")
@@ -192,6 +193,23 @@ _token_case(
 _token_case(
     "flipped argmax is a failure",
     [1.0, 5.0, 4.0], [1.0, 4.0, 5.0], "DIFFERENT TOKEN")
+
+
+class CheckMoeSelfTest(unittest.TestCase):
+    """The cases above, as a test the CI runner can collect.
+
+    The file used to be a script with its own `main`, so every runner
+    collected **zero** tests from it -- `unittest` reported "NO TESTS RAN"
+    (and exited non-zero) and pytest found nothing. The cases are the same;
+    this wrapper only exposes them as subtests.
+    """
+
+    def test_cases(self):
+        self.assertTrue(CASES, "the case registry is empty")
+        for name, fn in CASES:
+            with self.subTest(case=name):
+                with tempfile.TemporaryDirectory() as tmp:
+                    fn(tmp)
 
 
 def main():

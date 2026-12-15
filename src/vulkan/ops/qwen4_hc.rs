@@ -74,7 +74,7 @@ impl Projection {
             output_width,
             rows * output_width,
         )?;
-        let (key, _) = runtime.ensure_weight(bytes, spec, input_width, output_width)?;
+        let (key, _) = runtime.ensure_weight(bytes, spec, input_width, output_width, None)?;
         Ok(Self {
             bindings: runtime.weights[&key].1,
             spec,
@@ -195,6 +195,7 @@ impl HcRuntime {
                 GpuWeightFormat::F32.with_mode(GpuMatmulMode::Dot),
                 width,
                 1,
+                None,
             )?;
             norm.push(runtime.weights[&key].1);
         }
@@ -478,6 +479,7 @@ impl HcLayerRuntime {
                     GpuWeightFormat::F32.with_mode(GpuMatmulMode::Dot),
                     width,
                     1,
+                    None,
                 )?;
                 norm.push(runtime.weights[&key].1);
             }
@@ -519,6 +521,29 @@ impl HcLayerRuntime {
     /// The number of mixers this runtime holds.
     pub(crate) fn mixers(&self) -> usize {
         self.mixers.len()
+    }
+
+    /// The mixed block input, as the device sees it.
+    ///
+    /// The chain hands this region to the attention and expert runtimes,
+    /// which own their own arenas.
+    pub(crate) fn mixed_region(&self) -> ArenaRegion {
+        self.mixed
+    }
+
+    /// The block output the host hands to the device.
+    pub(crate) fn block_region(&self) -> ArenaRegion {
+        self.block
+    }
+
+    /// The arena this runtime records into.
+    pub(crate) fn arena(&self) -> &super::Qwen3Ops<'_> {
+        self.runtime.ops()
+    }
+
+    /// The width of one residual stream.
+    pub(crate) fn width(&self) -> usize {
+        self.width
     }
 
     /// Time the stages of one mix on their own: the residual normalisation,
@@ -773,7 +798,7 @@ impl HcLayerRuntime {
     }
 
     /// Record the fold of the block output into the residual.
-    fn record_combine(
+    pub(crate) fn record_combine(
         &self,
         commands: &super::TokenCommands<'_>,
         rows: usize,
@@ -925,7 +950,7 @@ impl HcLayerRuntime {
     }
 
     /// Record the mix of the residual into a block input.
-    fn record_mix(
+    pub(crate) fn record_mix(
         &self,
         commands: &super::TokenCommands<'_>,
         rows: usize,

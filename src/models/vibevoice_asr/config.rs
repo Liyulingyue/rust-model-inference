@@ -42,6 +42,14 @@ pub struct VibeVoiceAsrConfig {
     pub acoustic_fix_std: f32,
     /// Acoustic sampling mode ("gaussian" adds `randn·(fix_std/0.8)` noise).
     pub acoustic_std_dist_type: String,
+    /// Whether the audio is level-normalized before encoding.
+    ///
+    /// The upstream `VibeVoiceASRProcessor` normalizes the audio when its
+    /// `preprocessor_config.json` says so. The streaming checkpoints publish
+    /// `normalize_audio: false`; the offline checkpoint ships no
+    /// `preprocessor_config.json` at all, so the processor falls back to its
+    /// default of `true`.
+    pub normalize_audio: bool,
 }
 
 pub fn is_vibevoice_asr_mmproj(source: &dyn TensorSource) -> bool {
@@ -127,14 +135,22 @@ impl VibeVoiceAsrConfig {
             "vibevoice.compress_ratio",
             meta_u64(source, "vibevoice.compress_ratio")?,
         )?;
-        let chunk_frames = positive(
-            "vibevoice.chunk_frames",
-            meta_u64(source, "vibevoice.chunk_frames")?,
-        )?;
-        let lookahead_frames = positive(
-            "vibevoice.lookahead_frames",
-            meta_u64(source, "vibevoice.lookahead_frames")?,
-        )?;
+        let chunk_frames = usize::try_from(meta_u64(source, "vibevoice.chunk_frames")?)
+            .map_err(|_| "Invalid metadata: vibevoice.chunk_frames; value overflow".to_string())?;
+        let lookahead_frames = usize::try_from(meta_u64(source, "vibevoice.lookahead_frames")?)
+            .map_err(|_| {
+                "Invalid metadata: vibevoice.lookahead_frames; value overflow".to_string()
+            })?;
+        // The streaming checkpoints publish a chunk/lookahead pair; the
+        // offline (non-streaming) checkpoint has neither and transcribes the
+        // whole audio in one pass. Zero on both sides marks that mode.
+        if (chunk_frames == 0) != (lookahead_frames == 0) {
+            return Err(format!(
+                "Invalid metadata: vibevoice.chunk_frames {chunk_frames} and \
+                 vibevoice.lookahead_frames {lookahead_frames} must both be zero \
+                 (offline) or both be positive (streaming)"
+            ));
+        }
         let llm_hidden_size = positive(
             "vibevoice.llm_hidden_size",
             meta_u64(source, "vibevoice.llm_hidden_size")?,
@@ -203,6 +219,16 @@ impl VibeVoiceAsrConfig {
                 "Unsupported metadata: vibevoice.acoustic.std_dist_type {std_dist_type:?}"
             ));
         }
+        // The upstream processor normalizes the audio only when the
+        // checkpoint's preprocessor_config.json asks for it; the converter
+        // records that decision here.
+        let normalize_audio = match source.metadata("vibevoice.normalize_audio") {
+            Some(MetaValue::Bool(value)) => *value,
+            Some(_) => {
+                return Err("Invalid metadata: vibevoice.normalize_audio; expected Bool".into())
+            }
+            None => false,
+        };
         Ok(Self {
             sample_rate,
             compress_ratio,
@@ -223,6 +249,7 @@ impl VibeVoiceAsrConfig {
             connector_eps: connector_eps as f32,
             acoustic_fix_std: fix_std as f32,
             acoustic_std_dist_type: std_dist_type,
+            normalize_audio,
         })
     }
 
@@ -253,6 +280,19 @@ impl VibeVoiceAsrConfig {
     /// Committed samples per streaming chunk (advance step between windows).
     pub fn chunk_samples(&self) -> usize {
         self.chunk_frames * self.compress_ratio
+    }
+
+    /// True when the checkpoint is a streaming one (chunk/lookahead present).
+    /// The offline checkpoint publishes neither and is transcribed in one pass.
+    pub fn is_streaming(&self) -> bool {
+        self.chunk_frames > 0
+    }
+
+    /// Latent frames the encoder emits for `samples` audio frames. The
+    /// official encoder pads the tail, so the count is the ceiling, not the
+    /// floor: `ceil(samples / compress_ratio)`.
+    pub fn latent_frames_ceil(&self, samples: usize) -> usize {
+        samples.div_ceil(self.compress_ratio)
     }
 }
 
@@ -394,5 +434,50 @@ mod tests {
             MetaValue::Array(MetaValueType::Uint32, vec![MetaValue::Uint32(3)]),
         );
         assert!(VibeVoiceAsrConfig::from_source(&source).is_err());
+    }
+
+    #[test]
+    fn zero_chunk_frames_marks_the_offline_checkpoint() {
+        let mut metadata = valid_metadata();
+        metadata.insert("vibevoice.chunk_frames".into(), MetaValue::Uint64(0));
+        metadata.insert("vibevoice.lookahead_frames".into(), MetaValue::Uint64(0));
+        let source = Source { metadata };
+        let config = VibeVoiceAsrConfig::from_source(&source).unwrap();
+        assert!(!config.is_streaming());
+        assert_eq!(config.window_samples(), 0);
+        assert_eq!(config.chunk_samples(), 0);
+        // the frame count is the ceiling: the encoder pads the tail
+        assert_eq!(config.latent_frames_ceil(83200), 26);
+        assert_eq!(config.latent_frames_ceil(100000), 32);
+        assert_eq!(config.latent_frames_ceil(3200), 1);
+    }
+
+    #[test]
+    fn a_half_zero_chunk_pair_is_rejected() {
+        let mut metadata = valid_metadata();
+        metadata.insert("vibevoice.chunk_frames".into(), MetaValue::Uint64(0));
+        let source = Source { metadata };
+        assert!(VibeVoiceAsrConfig::from_source(&source).is_err());
+    }
+
+    #[test]
+    fn the_normalization_flag_defaults_to_off_and_is_read_from_the_metadata() {
+        let source = Source {
+            metadata: valid_metadata(),
+        };
+        assert!(
+            !VibeVoiceAsrConfig::from_source(&source)
+                .unwrap()
+                .normalize_audio
+        );
+
+        let mut metadata = valid_metadata();
+        metadata.insert("vibevoice.normalize_audio".into(), MetaValue::Bool(true));
+        let source = Source { metadata };
+        assert!(
+            VibeVoiceAsrConfig::from_source(&source)
+                .unwrap()
+                .normalize_audio
+        );
     }
 }

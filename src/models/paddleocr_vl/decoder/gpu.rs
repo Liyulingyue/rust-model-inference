@@ -179,6 +179,10 @@ fn shape() -> DenseShape {
         approximate_silu_multiline: true,
         attention_mode: AttentionMode::F32Kv,
         compensated_rms_norm: false,
+        // The F32 KV attention keeps the compensated sums. The CPU's
+        // order is the one the oracle does not need here, and the
+        // compensated sums are the more accurate ones.
+        f32_kv_cpu_reductions: false,
     }
 }
 

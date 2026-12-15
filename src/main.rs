@@ -56,6 +56,31 @@ fn dispatch_mode(options: &app::CliOptions) -> DispatchMode {
     }
 }
 
+/// Architectures whose **text** path serves a bare `--mmproj`.
+///
+/// A projector with no image has no vision tower to run: the Qwen3-VL
+/// multimodal path requires media, and without media the request belongs to
+/// the text path. `qwen3vl` has been routed that way since TODO-056;
+/// `qwen2vl` joins it after its text path was verified on real weights
+/// (TODO-048).
+///
+/// `qwen3vlmoe` is deliberately absent: its MoE text path has never been
+/// verified, and routing it there would turn a clear error into a silent
+/// wrong answer (TODO-048).
+///
+/// `has_prompt` keeps the interactive entry out of it. Without a prompt the
+/// REPL has no image to expand, so the projector still has to be reported
+/// (TODO-056) rather than dropped. `qwen3vl` is the exception: its own
+/// decoder validator already rejects the interactive entry with a message
+/// that names the architecture.
+fn mmproj_without_media_uses_text_path(arch: &str, has_prompt: bool) -> bool {
+    match arch {
+        "qwen3vl" => true,
+        "qwen2vl" => has_prompt,
+        _ => false,
+    }
+}
+
 /// `--mmproj` without a prompt or media is the interactive entry, but the
 /// REPL only reads text lines: it has no way to attach an image per turn.
 /// Before this check the generic multimodal branch caught the bare
@@ -71,7 +96,11 @@ fn validate_interactive_mmproj(
 ) -> Result<(), String> {
     // qwen3vl already rejects interactive mode in its own decoder validator,
     // with a message that names the architecture rather than the projector.
-    if !has_mmproj || !prompt.is_empty() || has_media || arch == "qwen3vl" {
+    if !has_mmproj
+        || !prompt.is_empty()
+        || has_media
+        || mmproj_without_media_uses_text_path(arch, false)
+    {
         return Ok(());
     }
     Err(
@@ -99,6 +128,7 @@ fn dispatch_audio_arch(arch: &str) -> Result<AudioRoute, String> {
         | "sensevoice-small"
         | "paraformer"
         | "audio8_asr_infinite"
+        | "cohere_asr_v2"
         | "hy_v3" => Ok(AudioRoute::Asr),
         "qwen2vl" | "qwen3vlmoe" => Ok(AudioRoute::Multimodal),
         "gemma4" => Ok(AudioRoute::Gemma4),
@@ -147,6 +177,7 @@ fn main() {
         println!("{USAGE}\n\nMing Image Design: --model <checkpoint directory or GGUF> --prompt TEXT --out image.png [--width N --height N | --resolution N] [--image reference.png] [--steps N --cfg V --seed N] [--compute cpu|auto|vulkan]\n\nIdol image-to-3D: --image-to-3d --model <Idol directory|self-contained GGUF> [--components <models root, directory only>] --image object.png --out object.ply [--geometry-mode synthetic|real --num-gaussians 262144 --steps 50 --cfg 3 --seed 42]; --compute cpu|auto|vulkan; --serve exposes /v1/3d/generations\n\nAudio enhancement: --enhance --model <RE-USE directory or model.safetensors> --audio input.wav --out output.wav [--compute cpu|auto] [--overwrite] | PCM16 WAV, 8-48 kHz\n\nWeVisOne-VL: --model text.gguf --mmproj vision.gguf --wevisone-decoder decoder.gguf --wevisone-request request.json [--output result.json]\n\nTimestral-209M: --model <timestral-F32.gguf> --timestral-request <series.json> [--threads N] [--compute cpu|auto|vulkan] | time-series forecasting; JSON context and prediction_length in, 21 quantiles out\n\nSystem One (Vela3): --model <base-directory> --system-one-request <request.json|-> [--adapter <vela3-package>] [--threads N] [--compute cpu] | JSON request from a file or stdin; one JSON response to stdout\n\nTHX-02 decisions: --model <thx02.gguf> --decision-request <request.json|-> [--decision-thinker <thinker.gguf>] [--max-context N] [--compute cpu|auto|vulkan] | joint choice/noul/score JSON decisions; --jev supports text and --image; server exposes /v1/decide and /v1/decide/batch\n\nTessera pixel art: --model <tessera.gguf> --prompt TEXT --out sprite.png [--steps 16] [--cfg 3] [--temperature 1] [--input pixel-options.json] [--seed 0] [--num-samples N] [--preview-dir DIR] [--overwrite] | 16x16 RGBA sprite; a preview is the per-pixel argmax of that step, while the final PNG keeps the confidence-committed sampled colors; outputs and previews are not overwritten unless --overwrite is given; F32/F16/BF16 weights match the official reference exactly, quantized weights change some pixels and how much also depends on the host ISA");
         println!("\nPaddleOCR-VL: --model <safetensors directory or GGUF> --image <path|-> [--prompt OCR:] [--max-tokens N] [--out result.txt --overwrite] [--compute cpu|auto|vulkan]. Use the official task prompt for tables, formulas, charts, seals or spotting.");
         println!("\nUnlimited-SVG: --model <safetensors directory or GGUF> --image raster.png [--out result.svg --overwrite] [--max-tokens N] [--compute cpu|auto|vulkan]");
+        println!("\nCohere Transcribe 2: --model <cohere-transcribe-2.0-bf16.gguf|cohere-transcribe-2.0-nano-bf16.gguf> --audio speech.wav [--language auto|ar|de|el|en|es|fr|it|ja|ko|nl|pl|pt|vi|zh] [--transcript-mode verbatim|clean] [--max-tokens N] [--threads N] | 16 kHz mono PCM16 WAV; self-contained GGUF, no --mmproj; greedy only; see docs/usage/cohere-transcribe.md");
         println!("\nImage super-resolution: --image-upscale --model <ImageSR directory|GGUF> [--vae <VAE directory>] --image <path|-> --out result.png [--upscale-factor 1|2|4] [--creativity 0..8 | --one-step-t T] [--compute cpu|auto|vulkan]");
         println!("ABot-World Iris: --model <iris.gguf> --mmproj <components.gguf> --video-request <file.json|-> --out <video.mp4> [--compute cpu|auto|vulkan]");
         return;
@@ -168,6 +199,10 @@ fn main() {
         eprintln!("{error}");
         std::process::exit(2);
     });
+    if options.transcript_mode.is_some() && options.audio.is_none() {
+        eprintln!("--transcript-mode requires --audio");
+        std::process::exit(2);
+    }
     let source = if options.model.is_file() {
         open_model_source(&options.model, ComponentRole::Llm).ok()
     } else {
@@ -1067,6 +1102,11 @@ fn main() {
     }
 
     if options.embedding && (image.is_some() || video.is_some() || audio.is_some()) {
+        if options.transcript_mode.is_some() {
+            app::run_or_exit(Err(
+                "--transcript-mode is only supported by Cohere Transcribe 2".into(),
+            ));
+        }
         let started = std::time::Instant::now();
         let result = if app::arch_of(source.as_ref()) == "gemma4-embedding" {
             if video.is_some() {
@@ -1219,6 +1259,11 @@ fn main() {
             eprintln!("Inference error: {error}");
             std::process::exit(1);
         });
+        if options.transcript_mode.is_some() && route != AudioRoute::Asr {
+            app::run_or_exit(Err(
+                "--transcript-mode is only supported by Cohere Transcribe 2".into(),
+            ));
+        }
         app::run_or_exit(validate_audio_route(route, image.is_some()));
         app::run_or_exit(validate_audio_temperature(route, options.temperature));
         if route == AudioRoute::Asr {
@@ -1295,7 +1340,8 @@ fn main() {
             // multimodal path requires media, and without media this branch
             // falls through to the hybrid trunk, which does not know
             // qwen3vl. Route those models to the text path instead.
-            || (explicit_mmproj.is_some() && arch != "qwen3vl"))
+            || (explicit_mmproj.is_some()
+                && !mmproj_without_media_uses_text_path(&arch, !prompt.is_empty())))
     {
         app::run_or_exit(validate_interactive_mmproj(
             &arch,
@@ -1819,6 +1865,10 @@ mod tests {
             dispatch_audio_arch("audio8_asr_infinite").unwrap(),
             AudioRoute::Asr
         );
+        assert_eq!(
+            dispatch_audio_arch("cohere_asr_v2").unwrap(),
+            AudioRoute::Asr
+        );
         assert_eq!(dispatch_audio_arch("gemma4").unwrap(), AudioRoute::Gemma4);
         assert!(dispatch_audio_arch("llama").is_err());
     }
@@ -1880,5 +1930,25 @@ mod tests {
         // qwen3vl has its own interactive-mode rejection, so keep that path's
         // existing error rather than shadowing it with this one.
         assert!(validate_interactive_mmproj("qwen3vl", "", false, true).is_ok());
+    }
+
+    #[test]
+    fn a_bare_mmproj_routes_the_verified_archs_to_the_text_path() {
+        // TODO-048: qwen2vl's text path was verified on real weights
+        // (Qwen2.5-VL-3B-Instruct-Q8_0), so a projector with no media must
+        // not send it into the multimodal branch, which does not know it.
+        assert!(mmproj_without_media_uses_text_path("qwen2vl", true));
+        assert!(mmproj_without_media_uses_text_path("qwen3vl", true));
+        // qwen3vlmoe's MoE text path was never verified: keep the clear
+        // error instead of a silent wrong answer.
+        assert!(!mmproj_without_media_uses_text_path("qwen3vlmoe", true));
+        assert!(!mmproj_without_media_uses_text_path("qwen35", true));
+        // The interactive entry still reports the projector (TODO-056);
+        // only qwen3vl keeps its own rejection for that case.
+        assert!(!mmproj_without_media_uses_text_path("qwen2vl", false));
+        assert!(mmproj_without_media_uses_text_path("qwen3vl", false));
+        let error = validate_interactive_mmproj("qwen2vl", "", false, true).unwrap_err();
+        assert!(error.contains("--mmproj"), "{error}");
+        assert!(error.contains("interactive"), "{error}");
     }
 }

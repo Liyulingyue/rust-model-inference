@@ -1,0 +1,131 @@
+{
+  "model": "CohereLabs/cohere-transcribe-2.0",
+  "model_sha256": "fa297096a0ca09110b7d21c89a8987ed5e8bfbd377809221dd45f0da11319e30",
+  "transformers_pin": "a6a6a0d6dffeb6d589aeaffcb0ac5bf2d3a4108c",
+  "date": "2026-12-10",
+  "host": {
+    "machine": "Apple M4",
+    "memory": "16 GiB",
+    "os": "macOS 27.2.1",
+    "rust": "1.100.1",
+    "threads": 8
+  },
+  "build": "cargo build --profile release-fast --bin rust-model-inference (no vulkan feature)",
+  "fixed_sample": {
+    "audio": "tests/audio/en_us-1671__row_000110.wav",
+    "samples": 160320,
+    "language": "en",
+    "transcript_mode": "verbatim",
+    "dither": "default (1e-5)",
+    "max_tokens": 64,
+    "output_tokens": 35,
+    "text": "Congress began funding the Obscenity Initiative in fiscal 2005 and specified that the FBI must devote 10 agents to adult pornography.",
+    "text_exact": true
+  },
+  "formats": {
+    "bf16": {
+      "load_s": 0.035,
+      "transcribe_s": 5.343,
+      "wall_s": 5.41,
+      "max_rss_bytes": 4935876608,
+      "cli_rc": 0,
+      "http_multipart_status": 200,
+      "http_json_status": 200,
+      "http_text_exact": true
+    },
+    "f16": {
+      "load_s": 0.249,
+      "transcribe_s": 8.603,
+      "wall_s": 8.88,
+      "max_rss_bytes": 4825104384,
+      "cli_rc": 0,
+      "http_json_status": 200,
+      "http_text_exact": true
+    },
+    "f32": {
+      "load_s": 0.293,
+      "transcribe_s": 15.985,
+      "wall_s": 16.32,
+      "max_rss_bytes": 8602533888,
+      "cli_rc": 0,
+      "http_json_status": 200,
+      "http_text_exact": true
+    },
+    "q8_0": {
+      "load_s": 0.26,
+      "transcribe_s": 5.356,
+      "wall_s": 5.64,
+      "max_rss_bytes": 3076407296,
+      "cli_rc": 0,
+      "http_json_status": 200,
+      "http_text_exact": true
+    },
+    "q4_0": {
+      "load_s": 0.261,
+      "transcribe_s": 12.12,
+      "wall_s": 12.4,
+      "max_rss_bytes": 2250522624,
+      "cli_rc": 0,
+      "http_json_status": 200,
+      "http_text_exact": true
+    },
+    "q4_k": {
+      "load_s": 0.223,
+      "transcribe_s": 4.651,
+      "wall_s": 4.89,
+      "max_rss_bytes": 2249752576,
+      "cli_rc": 0,
+      "http_json_status": 200,
+      "http_text_exact": true
+    }
+  },
+  "stage_metrics_bf16": {
+    "command": "RMI_COHERE_ASR_DITHER=0 RMI_PARITY_TRACE=... compare_trace.py",
+    "mel": {"max_abs": 0.000116169, "rmse": 5.44614e-06, "relative_l2": 5.44895e-06, "cosine": 1.0},
+    "pre": {"max_abs": 3.93391e-06, "rmse": 3.43038e-07, "relative_l2": 4.52805e-06, "cosine": 1.0},
+    "blk_0": {"max_abs": 1.14441e-05, "rmse": 6.38222e-07, "relative_l2": 2.21312e-06, "cosine": 1.0},
+    "blk_1": {"max_abs": 8.10623e-05, "rmse": 9.48059e-07, "relative_l2": 2.61188e-06, "cosine": 1.0},
+    "blk_2": {"max_abs": 8.96454e-05, "rmse": 1.11368e-06, "relative_l2": 2.59183e-06, "cosine": 1.0},
+    "enc": {"max_abs": 0.000596404, "rmse": 1.80623e-05, "relative_l2": 0.000148783, "cosine": 0.999999989},
+    "logits0": {"max_abs": 5.49555e-05, "rmse": 1.28867e-05, "relative_l2": 3.85468e-06, "cosine": 1.0},
+    "argmax": 10994,
+    "prompt_ids": [13764, 7, 4, 5, 221, 62],
+    "generated_ids_exact": true
+  },
+  "sample_matrix_bf16": {
+    "samples": 28,
+    "modes": 2,
+    "dither_on_exact": "56/56",
+    "dither_off_exact": "54/56",
+    "dither_off_failure": "en_us-1852__row_000300 verbatim and clean (near-tie: Eroctive 2002 vs (RockTiv, 2002))"
+  },
+  "long_audio": {
+    "audio": "/private/tmp/cohere_long_50s.wav",
+    "duration_s": 50.1,
+    "chunks": 2,
+    "output_tokens": 175,
+    "load_s": 0.162,
+    "transcribe_s": 28.989,
+    "text": "fixed sample repeated five times, joined with spaces"
+  },
+  "compute": {
+    "auto": {
+      "rc": 0,
+      "backend": "Cpu",
+      "reason": "build_without_vulkan",
+      "output_tokens": 35,
+      "text_exact": true
+    },
+    "vulkan": {
+      "rc": 2,
+      "message": "Vulkan requires a build with --features vulkan",
+      "note": "no Vulkan-capable host was available; Auto's device execution is implemented only for shared linear projections and was not run; strict Vulkan is rejected because the model has no complete device path"
+    }
+  },
+  "notes": [
+    "transcribe_s is the CLI-reported inference time; wall_s includes model load and process startup.",
+    "max_rss_bytes is the macOS /usr/bin/time -l maximum resident set size.",
+    "The fixed-sample transcript is exact in all six formats and both HTTP forms (BF16 multipart; JSON for all six).",
+    "Dither is a lossy preprocessing step and is not bit-aligned with Torch MT19937."
+  ]
+}

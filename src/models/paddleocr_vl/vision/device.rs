@@ -441,6 +441,9 @@ impl Graph {
             },
             0,
             0,
+            HEADS * DIM,
+            false,
+            false,
         )?;
         layer
             .out
