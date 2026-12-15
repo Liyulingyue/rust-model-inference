@@ -121,6 +121,33 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       共享专家上设备后把多个递归层合进一条 command buffer。
       **关联**：[设备链](../../tools/oracle/qwen4/vulkan-chain.md#判决实验稠密投影的-flat-布局)。
 
+- [ ] **共享专家上设备：算子本身在设备上几乎免费，端到端却慢 20%** —
+      2026-12-15（设备链，aarch64 + GB10 统一内存，16 线程，Qwen4-35B-A3B Q8_0）。
+      **为什么做**：共享专家在 host 上每层 438 µs（每 token 17.5 ms）——它把
+      3.3 MB 的 Q8_0 权重每个 token 重新反量化一遍。搬上设备后 MoE 的输出就不出
+      设备，连续的递归层才能进同一条 command buffer（「一次提交覆盖多层」的前提）。
+      **做了什么**：MoE 运行时多带共享专家的四份权重（gate/up/down 的 Q8_0 与
+      `gate_inp_shexp` 的 F32），新 shader `sigmoid_scale_add.comp`
+      （`out += sigmoid(gate) * addition`），开关 `RMI_QWEN4_VULKAN_SHARED=1`；
+      夹具 `qwen4_shared_expert_matches_the_host` 证明设备端与 host 的公式一致
+      （≤1e-3）。
+      **测到的**：设备的共享专家只多 **100 µs/层**（host 的 438 → 设备的 100），
+      **算子本身划算**；但 decode **慢 20%**（32 token greedy 3.14–3.24 s vs
+      2.61–2.64 s，五次测量都稳）。
+      **根因不是共享专家，是末位数字**：设备端的归约顺序与 host 不同（gate 的 F32
+      点积差 1e-7、三个投影的 int8 树差 ~1e-4），共享项差一点 → **MoE 的路由换了
+      专家**（设备从 35 GB 的表里散读选中的 8 个，换一组就是换一种散读）→ moe 段
+      +18 ms/token；**稀疏注意力的选块也变了** → attention 段 +4 ms/token。host
+      那份共享专家算出的数与 CPU 更接近，反而落在「快」的分支上。
+      **结论**：设备链的速度**对模型的末位数字敏感**（同一个末位差，在 dense 投影
+      上让 decode 快 6.6%，在共享专家上让它慢 20%）→ 这条路径**默认关**，实现
+      留在树里（它是「一次提交覆盖多层」的前提）。
+      **待做**：要让这条路径划算，需要设备端的共享项与 host **逐位相同**：gate 的
+      F32 点积复刻 host 的归约（现在是 tiled float kernel），三个投影复刻 host 的
+      int8 归约树。夹具已证明差的是**顺序**不是**算法**。
+      **验收**：`RMI_QWEN4_VULKAN_SHARED=1` 的 decode 不慢于默认路径。
+      **关联**：[设备链](../../tools/oracle/qwen4/vulkan-chain.md#判决实验共享专家上设备--算子免费端到端不划算)。
+
 - [ ] **把 Qwen4 的稀疏注意力搬上设备：这是「一次提交覆盖多层」的前提** —
       设备链已经是每层两次提交，而这两次是 host 的稀疏注意力切出来的：Q/K/V 要回
       host 做归一化、RoPE、KV cache 与选块后的归约，专家的输出要回 host 加共享专家。

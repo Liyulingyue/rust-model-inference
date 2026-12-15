@@ -1179,16 +1179,19 @@ impl<'a> HybridTrunk<'a> {
             device_chain_layer_merged(scratch, n_tokens, il, &block)?;
             let expert_input = device_chain_read_experts(scratch, n_tokens, n_embd)?
                 .ok_or("the device chain disappeared")?;
-            device_chain_shared_expert(
-                scratch,
-                n_tokens,
-                il,
-                base,
-                &expert_input,
-                moe,
-                moe_cfg,
-                pool,
-            )?;
+
+            if !crate::vulkan::qwen4_chain::shared_expert_on_device() {
+                device_chain_shared_expert(
+                    scratch,
+                    n_tokens,
+                    il,
+                    base,
+                    &expert_input,
+                    moe,
+                    moe_cfg,
+                    pool,
+                )?;
+            }
             add_stage_time(|t| &mut t.moe_us, moe_started);
             return Ok(());
         }
@@ -1289,19 +1292,22 @@ impl<'a> HybridTrunk<'a> {
             .ok_or("Qwen4 requires qwen35moe expert parameters")?;
         let expert_input = device_chain_read_experts(scratch, n_tokens, n_embd)?
             .ok_or("the device chain disappeared")?;
-        // The shared expert is the host's: the device's routed output is the
-        // routed term, and the shared term is added to it here with the same
-        // code the host path uses, so both paths see the same number.
-        device_chain_shared_expert(
-            scratch,
-            n_tokens,
-            il,
-            base,
-            &expert_input,
-            moe,
-            moe_cfg,
-            pool,
-        )?;
+        // The shared expert is the host's unless the device ran it: the
+        // device's routed output is the routed term, and the shared term is
+        // added to it here with the same code the host path uses, so both
+        // paths see the same number.
+        if !crate::vulkan::qwen4_chain::shared_expert_on_device() {
+            device_chain_shared_expert(
+                scratch,
+                n_tokens,
+                il,
+                base,
+                &expert_input,
+                moe,
+                moe_cfg,
+                pool,
+            )?;
+        }
         add_stage_time(|t| &mut t.moe_us, moe_started);
         Ok(())
     }
