@@ -4749,3 +4749,93 @@ Q8_K：`div_ceil(QK_K)` 个 super-block；Direct 不需要 scratch），不够�
 `shaders/glsl/attention_online_base.glsl`、`shaders/glsl/attention_online.glsl`、
 `shaders/glsl/qwen35_attention.comp`、`shaders/glsl/q8_matmul_tiled_dp4a.comp`、
 [COMPLETED_NOTES.md](COMPLETED_NOTES.md) §3.15 与 §3.17。
+
+### TODO-107: EG2 的设备路径缺的不是视觉塔注意力（它已经在设备上），而是文本/音频塔 —— 且所有设备数字都得在有独显的机器上重测
+
+> **2026-12-15 补充**：视觉塔的 CPU 注意力刚被重做（分块 + 共享归约改序，
+> 8.50 s → 4.54 s ⇒ 整图 18.5 s → 13.4 s，
+> 见 [COMPLETED_NOTES.md](COMPLETED_NOTES.md) §4.30）⇒ ⇒ **CPU 那条变快了，
+> 设备路径的相对优势需要重新复核**，而本机只有 lavapipe ⇒ **复核做不了**。
+
+**现状（2026-12-15 的 trace 实测，`--compute auto` 与 `--compute vulkan`，768×768 图）**：
+
+| 段 | `--compute auto` | `--compute vulkan` | 证据 |
+|---|---|---|---|
+| 视觉塔的线性投影（patch embed + 16 层 × 7 个投影） | **设备** | 设备 | trace 里 **113** 次 `scope=linear backend=Vulkan rows=2304` |
+| `vision_embed`（3×3 空间池化后的 256 行） | **设备** | 设备 | 1 次 `rows=256` |
+| 视觉塔的注意力 | **设备** | 设备 | `AttentionRuntime` + `attention_online.comp`（F32、双向、单位 scale） |
+| 视觉塔的 RMSNorm / 轴向 RoPE / 激活 / 残差 | CPU | CPU | 实测占比 **1%**（rope 每层 6.5 ms / 16 层 0.1 s）⇒ **不值得上** |
+| **文本塔**（媒体路径 260 个 soft token）的投影 | **CPU** | **设备** | auto 下 0 次；严格模式下 **218** 次 `rows=260` |
+| **音频塔**的投影 | **CPU** | 设备 | `src/models/embeddinggemma2/audio.rs` 同样的门 |
+
+⇒ ⇒ **「视觉塔上设备」这件事早就做完了**（2026-11-06）⇒ 剩下的是
+**文本塔与音频塔**，而它们在 auto 模式下**是被代码显式挡住的**，不是「试了不行」：
+
+```rust
+// src/models/embeddinggemma2/text.rs:260
+#[cfg(feature = "vulkan")]
+if crate::compute::ComputePolicy::legacy() == crate::compute::ComputePolicy::Vulkan
+    && self.weight.try_vulkan_rows(input, output, rows, Some(pool))
+```
+
+⇒ 门上的注释写着「批量的线性 runtime 每个权重重建一次（TODO-049），
+所以在这个塔看到的尺寸下，setup 比投影本身更贵」⇒ ⇒ **修 TODO-049 时，
+这道门也要一起改**（否则修好了也不会走）。
+
+⇒ **权重上传本身不是问题**：trace 的累计计数是 **115 个权重上传 115 次**
+（`static_uploads=115`、`static_upload_bytes=304 MB`）⇒ **每个权重只上传一次**
+⇒ 真正的固定成本是 **runtime/管线创建**（TODO-049 实测 213 ms/个），
+不是 PCIe 传输（304 MB 在真 GPU 上 ≈ 30 ms）。
+
+**为什么还是该上设备**：
+
+| | CPU | 设备（pr169 记录，真 GPU） |
+|---|---|---|
+| 改前（2026-11-06 记录） | 14.3 s | **6.3 s**（自动策略）/ 6.8 s（`--compute vulkan`） |
+| 改后（本机 2026-12-15 实测） | **13.4 s** | 未复测（设备注意力没动 ⇒ 仍应是 ≈6.3 s） |
+
+⇒ 设备仍然是媒体路径的**主战场**（快一倍以上），而且**视觉塔注意力在 CPU 上
+现在只要 4.5 s** ⇒ ⇒ **设备注意力的相对收益比改前更大**，不是更小。
+
+**待做**：
+
+1. **在有独显的机器上复核**（本机只有 lavapipe ⇒ 设备的一切数字都不可信：
+   本机 `--compute vulkan` 整图 **24 s**，比 CPU 的 13.4 s 还慢）：
+   - 复核 `--compute cpu / auto / vulkan` 三档在 768×768 图上的耗时；
+   - 复核**自动策略的取舍还成不成立**：pr169 记录「自动 6.3 s vs CPU 14.3 s」，
+     现在 CPU 降到 13.4 s ⇒ 差距从 2.27× 变成 2.13× ⇒ **结论不变，但数字要更新**；
+   - 复核设备注意力的**归约契约**（shaders 的 `add_pair` 补偿求和 vs CPU 的 f64）
+     ⇒ 现有差值 6.31e-6 是 **lavapipe 上**测的（真 GPU 的记录是 8.58e-6）。
+   - ⇒ **一条命令跑完**：`tools/oracle/pr169/device_recheck.sh <GGUF> [IMAGE] [ROUNDS]`
+     ⇒ 它建 `release-fast` + `vulkan` 的二进制、逐档计时（每轮换顺序，取最小与中位）、
+     打印三档的最终媒体 embedding 的相对 L2，并跑设备平价测试拿视觉塔的
+     CPU↔设备相对 L2 ⇒ **只报本机数字**，不引用别机的记录。
+     （2026-12-15 在本机 lavapipe 上试过：三档 12.4 / 18.6 / 34.6 s，
+     媒体 embedding 的 CPU↔设备相对 L2 0.00628 / 0.00686，
+     视觉塔 6.31e-6 ⇒ 脚本本身可用，只是本机不是有独显的机器。）
+2. **TODO-049 修好后，把文本塔与音频塔上设备**（TODO-049 的原文已写明「修好后
+   文本塔与音频塔就能一起上设备」）⇒ 届时**还要把 `text.rs:260` / `audio.rs`
+   那道显式策略门改掉**（它是「auto 下留主机」的真正原因，不是运行时判断）
+   ⇒ 自动策略应按段实测选后端，而不是现在的「文本/音频一律留主机」。
+3. **严格 `--compute vulkan` 下的文本塔已经在设备上**（trace：218 次
+   `rows=260`）⇒ ⇒ **那条路径的数值要单独验**（本机 lavapipe 下整图 24 s，
+   比 CPU 的 13.4 s 还慢 ⇒ 在真 GPU 上大概率不是这个结论，但**没测过**）。
+4. **TODO-060**（设备与 CPU 在媒体路径整体差 0.0064，来源是设备 F16 matmul 舍入
+   激活而 CPU 不舍入）**未动** ⇒ 本次改动也没有动它。
+
+**判据**（沿用仓库惯例，不变）：
+
+- 数值：CPU ↔ 设备用**相对 L2** 对比（本例的界是 1e-4 量级，设备注意力自身的
+  差值是 6e-6 量级）；
+- 性能：**同一台机器**实测 CPU / 自动 / 严格设备三档，**不得引用官方 README 或
+  他人机器的数字** ⇒ 上面的 6.3 s / 14.3 s 是 pr169 在**另一台真 GPU** 上记录的，
+  **本机复核前不得当作本机数字用**；
+- 差距要归因到具体算子（哪个 kernel 没实现、哪段回退 CPU）。
+
+**关联**：`src/models/embeddinggemma2/{vision,text,audio}.rs`、
+`src/vulkan/ops.rs`（`AttentionRuntime`）、`shaders/glsl/attention_online*.comp`、
+TODO-049、TODO-060、`tools/oracle/pr169/README.md`、
+`tools/oracle/pr169/device_recheck.sh`（上面第 1 条那条命令）、
+[`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) §4.30。
+
+---
