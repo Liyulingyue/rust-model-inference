@@ -982,6 +982,16 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       差别是分组那条是**新引入的风险**，逐投影这条是**既有**的。
       详见 [TODO-105](#todo-105-逐投影路径的-scratch-容量没有被检查分组路径已经查了)。
 
+- [ ] **只有两个 kernel 的共享内存门槛对着 shader 核过，其余的没有** ——
+      主机在派发前看 `maxComputeSharedMemorySize`，装不下就**拒绝**（走 CPU 回退），
+      所以这个门槛是**能不能用设备**的开关。**有门槛的只有两处**，2026-12-15 都核过：
+      在线注意力的三个变体（本次修好：宽 kernel 之前多算 16 KiB，在 32 KiB 的设备上
+      被误拒，CI 红灯）、`q8_matmul_tiled_dp4a` 的 18432 字节（= shader 的实际用量 ✓）。
+      **没核的**：仓库里 **86 个**带 `shared` 数组的 shader，其余的**没有门槛** ——
+      它们在只有 16 KiB 共享内存的设备上会**派发失败**（驱动报错），而不是优雅 decline。
+      今天没踩到，是因为这些路径要么不在设备上跑，要么用的设备都有 32–64 KiB。
+      详见 [TODO-106](#todo-106-只有两个-kernel-的共享内存门槛对着-shader-核过其余的没有)。
+
 ---
 
 ## Detailed TODOs (merged from legacy docs/TODO.md)
@@ -4608,3 +4618,43 @@ cargo test --locked --profile release-fast --features vulkan --lib ops::float::t
 `quantize_and_matmul_group`、`quantize_and_matmul_group_per_input`、
 `Weight::quantize_and_matmul_with_scratch`）、
 [COMPLETED_NOTES.md](COMPLETED_NOTES.md) §3.14。
+
+### TODO-106: 只有两个 kernel 的共享内存门槛对着 shader 核过，其余的没有
+
+**状态：未做**（在线注意力那三个已在 2026-12-15 核过并修好，见
+[COMPLETED_NOTES.md](COMPLETED_NOTES.md) §3.15。）
+
+**背景**：主机在派发 kernel 之前会看设备的 `maxComputeSharedMemorySize`：
+装不下就**拒绝**这一组，让调用方退回 CPU。所以这个门槛是**能不能用设备**的开关，
+不是性能参数 —— **估多了就是在有空间的设备上误拒**（宽 online attention kernel
+多算了 16 KiB，把 32 KiB 的 Lavapipe 挡在外面，CI 因此红灯），
+**估少了就是在设备上直接派发失败**。
+
+**已核的两处**（2026-12-15）：
+
+| kernel | 门槛 | shader 的实际用量 |
+|---|---|---|
+| 在线注意力 plain（`ONLINE_WARPS`×`ONLINE_QUERIES`） | 26880 | 26880 ✓ |
+| 在线注意力 multi（6×8） | 47872 | 47872 ✓ |
+| 在线注意力 wide（head_dim > 128） | 21728 | 21728 ✓（**之前是 38112，多算 16 KiB**） |
+| `q8_matmul_tiled_dp4a` | 18432 | 18432 ✓（`input_stage` 16384 + `scale_stage` 2048） |
+
+**没核的**：仓库里 **86 个**带 `shared` 数组的 shader，其中只有上面这些有主机侧门槛。
+其余的**没有门槛** —— 它们在只有 16 KiB 共享内存（Vulkan 保证的最小值）的设备上会
+**派发失败**（驱动报 workgroup memory 不足），而不是优雅 decline。
+今天没踩到，是因为这些路径要么不在设备上跑，要么用的设备都有 32–64 KiB。
+
+**待做**（二选一）：
+1. **逐个核**：先核「设备路径默认会走的那几个」（attention / matmul 家族），其余按需；
+2. **做成机制**：每个带 shared 的 shader 声明自己的用量，编译进 shader 表，
+   运行时按声明值设门槛 —— 与 `the_online_kernels_shared_memory_matches_their_shaders`
+   同一个思路（那个测试已经示范了怎么把 GLSL 的 `shared` 声明读出来加起来）。
+
+**验收**：每个有门槛的 kernel 都有一个**对着 shader 声明算出来**的门槛；
+没有门槛的 kernel 也有一条测试说明它**装得下 16 KiB**。
+
+**关联**：`src/vulkan/ops.rs`（`online_shared_bytes`、`online_wide_shared_bytes`、
+`require_online_attention`、`shader_shared_bytes`）、
+`shaders/glsl/attention_online_base.glsl`、`shaders/glsl/attention_online.glsl`、
+`shaders/glsl/q8_matmul_tiled_dp4a.comp`、
+[COMPLETED_NOTES.md](COMPLETED_NOTES.md) §3.15。

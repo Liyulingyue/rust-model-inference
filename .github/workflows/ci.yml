@@ -510,6 +510,12 @@ jobs:
       # filter never matched it under `vulkan::ops::tests::`.
       - name: Shader index constants match the shader table
         run: cargo test --locked --features vulkan --lib vulkan::ops::tests::operator_indices_match_shader_modules
+      # The host refuses an attention kernel whose workgroup memory the
+      # device cannot afford, so the estimate has to be the shader's usage.
+      # When it drifts, the kernel is refused on a device that had the room
+      # for it -- which is how the wide kernel lost the Lavapipe run.
+      - name: The online kernels' shared memory matches their shaders
+        run: cargo test --locked --features vulkan --lib vulkan::ops::tests::the_online_kernels_shared_memory_matches_their_shaders
       # The K-quant shaders have no reduction-mode switch, and their barriers
       # are in uniform control flow. Both are properties of the shader source
       # that a device test only catches indirectly -- a barrier in

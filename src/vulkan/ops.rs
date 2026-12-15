@@ -476,7 +476,18 @@ pub(crate) const ONLINE_MULTI_QUERIES: usize = 8;
 /// are shared by every warp of the workgroup.
 pub(crate) fn online_shared_bytes(warps: usize, queries: usize) -> usize {
     let group = warps * queries;
-    group * 128 * 4 + 1024 * 16 + group * 32 * 4 + group * 3 * 4
+    group * 128 * 4 + 1024 * 16 + group * 32 * 4 + group * 4 * 4
+}
+
+/// The workgroup memory the wide online kernel needs.
+///
+/// The wide kernel stages the keys once for eight queries
+/// (`stage[32][129]`) and holds the queries in `queries[8][128]`. It has
+/// none of the narrow kernel's `stage[1024]` array, so the narrow formula
+/// overstates its need by 16 KiB -- enough to refuse the kernel on a device
+/// that has the room for it.
+pub(crate) fn online_wide_shared_bytes() -> usize {
+    8 * 128 * 4 + 32 * 129 * 4 + 8 * 32 * 4 + 3 * 8 * 4
 }
 
 pub(crate) fn require_online_attention(context: &VulkanContext) -> Result<(), VulkanError> {
@@ -4348,11 +4359,7 @@ impl Qwen3Ops<'_> {
                 )
             }
         } else {
-            (
-                ATTENTION_ONLINE_WIDE,
-                8,
-                online_shared_bytes(1, 8) + 32 * 129 * 4,
-            )
+            (ATTENTION_ONLINE_WIDE, 8, online_wide_shared_bytes())
         };
         if self.context.limits.max_compute_shared_memory_size < shared_bytes as u32 {
             return Err(VulkanError::UnsupportedShape(format!(
@@ -13654,6 +13661,83 @@ fn silu_probe_uses_the_production_ffn_width() {
 
 #[cfg(test)]
 mod tests {
+    /// The bytes of shared memory a shader declares.
+    ///
+    /// The declarations are `shared <type> <name>[<dims>];`: the type is
+    /// `float` (four bytes) or `vec4` (sixteen), and a dimension is either a
+    /// number or `GROUP`, which the shader's compile-time constants decide.
+    /// A declaration in any other shape stops the walk -- a parser that
+    /// quietly skipped what it did not understand would under-count, and the
+    /// count is what the host refuses a kernel on.
+    fn shader_shared_bytes(source: &str, group: usize) -> usize {
+        let mut total = 0usize;
+        for line in source.lines() {
+            let line = line.trim();
+            let Some(rest) = line.strip_prefix("shared ") else {
+                continue;
+            };
+            let Some((kind, rest)) = rest.split_once(char::is_whitespace) else {
+                panic!("a shared declaration the parser does not understand: {line}");
+            };
+            let element = match kind {
+                "float" => 4,
+                "vec4" => 16,
+                other => panic!("a shared declaration of an unknown type {other}: {line}"),
+            };
+            let mut elements = 1usize;
+            for dimension in rest.trim_end_matches(';').split('[').skip(1) {
+                let dimension = dimension.trim_end_matches(']').trim();
+                elements *= match dimension {
+                    "GROUP" => group,
+                    number => number
+                        .parse::<usize>()
+                        .expect("a shared dimension that is not a number"),
+                };
+            }
+            total += elements * element;
+        }
+        total
+    }
+
+    /// The online attention kernels' workgroup memory has to be what their
+    /// shaders declare.
+    ///
+    /// The host refuses a kernel whose workgroup memory the device cannot
+    /// afford, so the estimate has to be the shader's usage -- and the two
+    /// drift apart quietly: the wide kernel was estimated with the narrow
+    /// kernel's `stage[1024]` array, which it does not have, so it asked for
+    /// 16 KiB more than it uses and was refused on a 32 KiB device that had
+    /// the room for it. Estimating too much refuses a kernel that would
+    /// have run; estimating too little dispatches one the device cannot
+    /// hold.
+    ///
+    /// The shader source is the ground truth, so the test reads the
+    /// declarations out of it instead of repeating the numbers.
+    #[test]
+    fn the_online_kernels_shared_memory_matches_their_shaders() {
+        use super::*;
+        const NARROW: &str = include_str!("../../shaders/glsl/attention_online_base.glsl");
+        const WIDE: &str = include_str!("../../shaders/glsl/attention_online.glsl");
+
+        // The plain kernel and the multi-warp one share the source and
+        // differ in the group they stage.
+        assert_eq!(
+            shader_shared_bytes(NARROW, ONLINE_WARPS * ONLINE_QUERIES),
+            online_shared_bytes(ONLINE_WARPS, ONLINE_QUERIES),
+            "the plain online kernel's shared memory does not match its shader"
+        );
+        assert_eq!(
+            shader_shared_bytes(NARROW, ONLINE_MULTI_WARPS * ONLINE_MULTI_QUERIES),
+            online_shared_bytes(ONLINE_MULTI_WARPS, ONLINE_MULTI_QUERIES),
+            "the multi-warp online kernel's shared memory does not match its shader"
+        );
+        assert_eq!(
+            shader_shared_bytes(WIDE, 1),
+            online_wide_shared_bytes(),
+            "the wide online kernel's shared memory does not match its shader"
+        );
+    }
+
     /// The K-quant shaders have no architecture switch, and their barriers
     /// have to be in uniform control flow.
     ///

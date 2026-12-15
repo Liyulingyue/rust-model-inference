@@ -879,6 +879,40 @@ panic。**「拒绝」这个动作的价值就在于它能回退** —— panic 
 ⇒ 顺带暴露一件事：**逐投影路径自己也没有查容量**（`q8_buf[..n_in]` 直接索引），
 见 [TODO-105](TODO.md#todo-105-逐投影路径的-scratch-容量没有被检查分组路径已经查了)。
 
+### 3.15 主机侧对 kernel 工作组内存的**估算**要和 shader 的声明对齐
+
+主机在派发一个 attention kernel 之前会看设备的 `maxComputeSharedMemorySize`：
+装不下就**拒绝**（走 CPU 回退），装得下才派发。所以这个数是**能不能用设备**的开关，
+不是性能参数。
+
+⇒ **估多了：在有空间的设备上误拒。** 宽的 online attention kernel
+（`attention_online.glsl`，head_dim > 128 用它）被按**窄 kernel 的公式**估算 ——
+`online_shared_bytes(1, 8)` 里含着一个 `stage[1024]` vec4 数组（16 KiB），而宽
+shader 里**根本没有**这个数组（它自己的 staged keys 是 `stage[32][129]`）。
+⇒ shader 的实际用量 **21728** 字节，主机却要 **38112**。
+差出来的 16384 字节正好把 32 KiB 的设备挡在外面：Lavapipe（CI 用的软件 Vulkan
+设备）只有 32768，于是 idol 的设备注意力回归在 CI 上挂了
+（`UnsupportedShape("online attention needs 38112 bytes of workgroup memory")`），
+而**产品路径是好的** —— 它把 `UnsupportedShape` 当成「这台设备做不了」，退回 CPU。
+⇒ **估少了：在设备上直接失败**（派发时驱动报 workgroup memory 不足）。
+本次顺带补上窄 kernel 漏算的 `correction[GROUP]`（每个 group 4 字节）。
+
+⇒ **修法不是把数调小，是把数变成 shader 的声明。** 新测试
+`the_online_kernels_shared_memory_matches_their_shaders` 直接读
+`shaders/glsl/attention_online_base.glsl` 与 `attention_online.glsl` 里的 `shared`
+声明，把它们加起来，和主机侧的估算对比 ⇒ **shader 加了共享数组，估算就红**；
+主机改了数而 shader 没改，也红。
+
+⇒ **同样的账要对着 SPIR-V 核一遍**（`spirv-dis` 能看到 Workgroup 变量和它们的
+数组类型）：GLSL 里的 `GROUP` 是编译期常量，读源码时得自己代进去。
+本条的三个数字（21728 / 26880 / 47872）是从**编译产物**里读出来的，不是从 GLSL
+算出来的 —— 两边一致，才算数。
+
+⇒ **测试 panic 这次是对的**：它把估算的漂移暴露了出来。如果当时把「设备做不了」
+当成 skip 放过，这个 bug 会在 CI 上静悄悄地留着（宽 kernel 在 32 KiB 设备上一直
+不跑，没人知道）。⇒ **估算错的时候先怀疑估算，别给测试加 skip。**
+
+
 ## 4. 流程与工具
 
 ### 4.1 默认线程数上限 8 是**护栏**，不是调优常数
