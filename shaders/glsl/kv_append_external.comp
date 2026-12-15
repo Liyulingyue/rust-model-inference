@@ -1,0 +1,20 @@
+#version 450
+
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Arena { uint data[]; } arena;
+layout(std430, binding = 1) writeonly buffer Keys { uint data[]; } keys;
+layout(std430, binding = 2) writeonly buffer Values { uint data[]; } values;
+layout(push_constant) uniform PC {
+    uint source_k;
+    uint source_v;
+    uint destination;
+    uint count;
+} pc;
+
+void main() {
+    uint group = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    uint i = group * 64u + gl_LocalInvocationID.x;
+    if (i >= pc.count) return;
+    keys.data[pc.destination + i] = arena.data[pc.source_k + i];
+    values.data[pc.destination + i] = arena.data[pc.source_v + i];
+}
