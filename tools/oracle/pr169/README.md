@@ -333,6 +333,25 @@ The fixture numbers are unchanged, bit for bit:
 | audio tower / audio text vs the HF fixture | relative L2 **1.7e-6** / **1.6e-6** |
 | `cargo test --profile release-fast --lib` | 2231 passed, 0 failed, 157 ignored |
 
+The device path needs a re-measurement on a host with a real GPU, because the
+CPU path is the one that got faster here and every device number recorded so
+far comes from either lavapipe or another machine. `device_recheck.sh` does
+that in one command:
+
+```
+tools/oracle/pr169/device_recheck.sh <embeddinggemma-2 GGUF> [IMAGE] [ROUNDS]
+```
+
+It builds `release-fast` + `vulkan`, times one 768x768 image under
+`--compute cpu / auto / vulkan` (the order rotates every round, and it reports
+the minimum and the median), prints the final media embedding's CPU-vs-device
+relative L2 for each device mode, and runs the device parity test for the
+vision tower's CPU-vs-device relative L2 -- the attention's reduction contract
+delta, the shader's compensated `add_pair` sum against the CPU's F32 FMA
+accumulation. On this repository's box (lavapipe) it reports 12.4 / 18.6 /
+34.6 s for the three modes, 0.00628 and 0.00686 for the media embedding, and
+6.31e-6 for the tower; the timings are the software rasteriser, not a GPU.
+
 The automatic policy keeps the text tower's and the audio tower's projections
 on the host: the batched linear runtime is rebuilt for every weight
 (TODO-049), so the setup costs more than the projections save (the media path
