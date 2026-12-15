@@ -941,6 +941,32 @@ K-quant kernel 按**整块**读权重的行（`row_bytes = n_in / QK_K * BLOCK_Q
 ⇒ 今天没有模型踩到（GLM-4 的 `n_ff=13696` 走的是 prepared 路径），但下一个走这条路的
 K-quant 模型就会踩到 —— 而且踩到的是**错的数**。
 
+### 3.17 共享内存的门槛要**按算子**列，而且**没门槛的也要有交代**
+
+Vulkan 只保证 **16 KiB** 的 workgroup 内存（`maxComputeSharedMemorySize`），常见设备是
+32–48 KiB。主机在派发前会看这个上限：装不下就**拒绝**，让调用方退回 CPU。
+
+⇒ **门槛要按算子列，不能按家族估。** 仓库里 132 个 shader 模块，**11 个**超过 16 KiB：
+在线注意力的四个变体（21728 / 26880 / 47872 / 21728）、Qwen3.5 的 plain attention
+（16896）、Q8_0 tiled matmul 的六个变体（18432）。
+⇒ **算子的 pipeline 是统一创建的**（`build_operator_pipelines` 一次性建全部），
+设备装不下某个 shader ⇒ **创建失败** ⇒ **整个设备路径死掉**，而不是那个算子优雅退回。
+⇒ **共享数组是「声明」的**：shader 的 `shared float scores[4096]` 不管这次派发用不用
+那么多，**每次派发都要** ⇒ 门槛不能只看「这条路径用多少」。
+
+⇒ **没门槛的 shader 也要有交代**，否则「今天没踩到」会一直成立到有人踩到。
+新脚本 `scripts/shader-workgroup-memory.py` 从 SPIR-V 量出全表
+（`spirv-dis` 能看到 Workgroup 变量和它们的数组类型），
+`scripts/vulkan-shaders.sh check` 对**每个** shader 核：超过 16 KiB 又不在门槛名单里的
+⇒ **CI 失败**，并说明该给算子加门槛还是把 shader 改小。
+⇒ **反向对照是必须的**：把 `qwen35_attention.spv` 从名单里去掉，检查立刻红。
+
+⇒ **解析 SPIR-V 时小心 `OpTypeInt`**：`OpTypeInt 32 0` 的第一个数是**位宽**，第二个是
+有符号标志 —— 取错了，整数共享数组会算成 **0 字节**（我第一次就取错了，
+`q8_matmul_tiled_dp4a` 的 18432 被算成 2048）。
+⇒ **交叉核对的两个来源**：GLSL 源码的 `shared` 声明（要能算常量表达式）与
+SPIR-V（编译后的真相）—— 两条路给出的数必须一致。
+
 
 ## 4. 流程与工具
 
