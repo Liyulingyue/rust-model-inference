@@ -216,6 +216,14 @@ fn main() {
         app::run_or_exit(app::element_recognition::run_cli(&options, source));
         return;
     }
+    if source
+        .as_deref()
+        .is_some_and(rust_model_inference::models::voxcpm2::matches_source)
+    {
+        let source = source.expect("VoxCPM2 source was just checked");
+        app::run_or_exit(app::run_voxcpm2_cli(&options, Arc::from(source)));
+        return;
+    }
     if options.image_upscale {
         app::run_or_exit(app::image_upscale::run_cli(&options));
         return;
