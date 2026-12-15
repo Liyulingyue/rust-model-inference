@@ -2,6 +2,8 @@
 use super::{ComputeError, ComputePolicy, UsedBackend};
 use crate::core::thread_pool::ComputePool;
 use crate::ops::kernel::{PreparedRows, Weight};
+#[cfg(feature = "vulkan")]
+use crate::vulkan::ops::GpuMatmulMode;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc,
@@ -23,6 +25,14 @@ pub(crate) struct LinearBinding<'model, 'weights> {
 }
 
 impl<'model, 'weights> LinearBinding<'model, 'weights> {
+    /// Device graphs use the same prepared or weight-only kernel as an
+    /// ordinary projection, independent of the number of rows in a tile.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn graph_spec(self) -> Result<crate::vulkan::ops::GpuMatmulSpec, ComputeError> {
+        gpu_compatible(self)?;
+        gpu_spec(self, GpuMatmulMode::Prepared)
+    }
+
     pub(crate) fn weight_only(weight: &'model Weight<'weights>) -> Self {
         let mode = if weight.ggml_type.type_traits().0 > 1 {
             LinearMode::WeightOnly
@@ -46,14 +56,13 @@ pub(crate) struct LinearExecutor<'model, 'weights> {
     max_rows: usize,
     pool: Arc<ComputePool>,
     prepared: PreparedRows,
+    tiled_weight_only: bool,
     #[cfg(feature = "vulkan")]
     runtime: Option<crate::vulkan::ops::BatchedLinearRuntime>,
     #[cfg(feature = "vulkan")]
     staging: Vec<f32>,
-    /// Ask the device for the CPU's BF16 dot reduction instead of the
-    /// prepared kernel's own accumulation order.
     #[cfg(feature = "vulkan")]
-    dot_contract: bool,
+    bf16_mode: GpuMatmulMode,
     /// Cross-check a device projection against the CPU kernel before the
     /// caller uses it. Some devices hand back the numbers of an earlier call
     /// (TODO-044), and the host-driven group path has no per-projection
@@ -229,12 +238,13 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
             max_rows,
             pool,
             prepared: PreparedRows::new(max_rows, max_n_in),
+            tiled_weight_only: false,
             #[cfg(feature = "vulkan")]
             runtime,
             #[cfg(feature = "vulkan")]
             staging: Vec::new(),
             #[cfg(feature = "vulkan")]
-            dot_contract: false,
+            bf16_mode: GpuMatmulMode::Prepared,
             #[cfg(feature = "vulkan")]
             device_check,
         })
@@ -262,7 +272,30 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
 
     #[cfg(feature = "vulkan")]
     pub(crate) fn with_cpu_dot_contract(mut self) -> Self {
-        self.dot_contract = true;
+        self.bf16_mode = GpuMatmulMode::Dot;
+        self
+    }
+
+    /// Use a tree reduction on native BF16 weights and F32 activations.
+    #[cfg(feature = "vulkan")]
+    pub(crate) fn with_parallel_bf16(mut self) -> Self {
+        self.bf16_mode = GpuMatmulMode::F32Activation;
+        self
+    }
+
+    /// Opt in to Q4_0/F32 panel reuse on both backends. The CPU kernel widens
+    /// block sums, so callers requiring the original product order stay off.
+    pub(crate) fn with_tiled_weight_only(mut self) -> Self {
+        self.tiled_weight_only = true;
+        #[cfg(feature = "vulkan")]
+        if self.bindings.iter().any(|binding| {
+            binding.mode == LinearMode::WeightOnly
+                && binding.weight.ggml_type == crate::GGMLType::Q4_0
+        }) {
+            if let Some(runtime) = &mut self.runtime {
+                runtime.prefer_tiled_q4_0_weight_only();
+            }
+        }
         self
     }
 
@@ -397,6 +430,9 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
                         .prepared
                         .matmul(weight, input, output, &self.pool)
                         .map_err(ComputeError::InvalidInput)?,
+                    LinearMode::WeightOnly if self.tiled_weight_only => weight
+                        .matmul_weight_only_tiled(input, output, &self.pool)
+                        .map_err(ComputeError::Unsupported)?,
                     LinearMode::WeightOnly => weight
                         .matmul_weight_only(input, output, &self.pool)
                         .map_err(ComputeError::Unsupported)?,
@@ -544,7 +580,7 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
             }
             runtime.validate(
                 bytes,
-                gpu_spec(*binding, self.dot_contract)?,
+                gpu_spec(*binding, self.bf16_mode)?,
                 input.len(),
                 rows,
                 w.n_in,
@@ -564,7 +600,7 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
                         binding.weight.kernel.weight_bytes().ok_or_else(|| {
                             ComputeError::Unsupported("kernel has no immutable storage view".into())
                         })?,
-                        gpu_spec(*binding, self.dot_contract)?,
+                        gpu_spec(*binding, self.bf16_mode)?,
                         binding.weight.n_in,
                         binding.weight.n_out,
                     ))
@@ -599,7 +635,7 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
             let w = binding.weight;
             group.push((
                 w.kernel.weight_bytes().unwrap(),
-                gpu_spec(*binding, self.dot_contract)?,
+                gpu_spec(*binding, self.bf16_mode)?,
                 rows,
                 w.n_out,
             ));
@@ -661,18 +697,27 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
 #[cfg(feature = "vulkan")]
 fn gpu_spec(
     binding: LinearBinding<'_, '_>,
-    dot_contract: bool,
+    bf16_mode: GpuMatmulMode,
 ) -> Result<crate::vulkan::ops::GpuMatmulSpec, ComputeError> {
-    use crate::vulkan::ops::{GpuMatmulMode, GpuMatmulSpec, GpuWeightFormat};
+    use crate::vulkan::ops::{GpuMatmulSpec, GpuWeightFormat};
     let weight = binding.weight;
     if binding.mode == LinearMode::WeightOnly {
         let format = GpuWeightFormat::from_ggml_type(weight.ggml_type)?;
         return Ok(format.with_mode(GpuMatmulMode::WeightOnly));
     }
-    let dot_capable = (crate::ops::has_avx2_fma() && weight.n_in >= 8)
-        || (crate::ops::has_neon() && weight.n_in >= 4);
-    if dot_contract && dot_capable && weight.ggml_type == crate::GGMLType::BF16 {
-        return Ok(GpuWeightFormat::BF16.with_mode(GpuMatmulMode::Dot));
+    if weight.ggml_type == crate::GGMLType::BF16 {
+        match bf16_mode {
+            GpuMatmulMode::Dot
+                if (crate::ops::has_avx2_fma() && weight.n_in >= 8)
+                    || (crate::ops::has_neon() && weight.n_in >= 4) =>
+            {
+                return Ok(GpuWeightFormat::BF16.with_mode(bf16_mode));
+            }
+            GpuMatmulMode::F32Activation if !weight.kernel.rounds_bf16_input() => {
+                return Ok(GpuWeightFormat::BF16.with_mode(bf16_mode));
+            }
+            _ => {}
+        }
     }
     Ok(GpuMatmulSpec::prepared(weight)?)
 }
@@ -1363,6 +1408,135 @@ mod tests {
             .iter()
             .zip(&expected)
             .any(|(a, b)| a.to_bits() != b.to_bits()));
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn parallel_bf16_projections_cover_uneven_groups_and_tails() {
+        crate::ops::enable_gpu();
+        let widths = [3, 7, 4];
+        let k = 67;
+        let storage = widths.map(|n| {
+            (0..n * k)
+                .flat_map(|i| {
+                    let w = ((i * 79 + n) % 173) as f32 / 64.0 - 1.0;
+                    crate::ops::f32_to_bf16(w).to_le_bytes()
+                })
+                .collect::<Vec<_>>()
+        });
+        let weights = [0, 1, 2].map(|i| {
+            Weight::from_quantized(QuantizedTensor::from_bytes(
+                &storage[i],
+                crate::GGMLType::BF16,
+                k,
+                widths[i],
+            ))
+        });
+        let bindings = weights.each_ref().map(LinearBinding::weight_only).to_vec();
+        let mut gpu = LinearExecutor::new(ComputePolicy::Vulkan, bindings, 9, pool())
+            .unwrap()
+            .with_parallel_bf16();
+        let ids = std::array::from_fn(|i| gpu.id(i).unwrap());
+        for rows in [1, 3, 4, 5, 9] {
+            let input: Vec<_> = (0..rows * k).map(|i| (i as f32 * 0.137).sin()).collect();
+            let mut group = widths.map(|n| vec![f32::NAN; n * rows]);
+            assert_eq!(
+                gpu.run_group(ids, &input, rows, group.each_mut().map(Vec::as_mut_slice))
+                    .unwrap(),
+                [UsedBackend::Vulkan; 3]
+            );
+            for (i, n) in widths.into_iter().enumerate() {
+                let mut single = vec![f32::NAN; n * rows];
+                assert_eq!(
+                    gpu.run(ids[i], &input, rows, &mut single).unwrap(),
+                    UsedBackend::Vulkan
+                );
+                for (row, x) in input.chunks_exact(k).enumerate() {
+                    for (col, w) in storage[i].chunks_exact(2 * k).enumerate() {
+                        let expected: f64 = x
+                            .iter()
+                            .zip(w.chunks_exact(2))
+                            .map(|(&v, bytes)| {
+                                let bits = u16::from_le_bytes([bytes[0], bytes[1]]);
+                                f64::from(v) * f64::from(f32::from_bits(u32::from(bits) << 16))
+                            })
+                            .sum();
+                        let index = row * n + col;
+                        for value in [group[i][index], single[index]] {
+                            assert!(
+                                (f64::from(value) - expected).abs() < 1e-4,
+                                "{value} vs {expected}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn tiled_q4_0_weight_only_handles_grouped_and_partial_tiles() {
+        const WIDTH: usize = 96;
+        let columns = [67, 79];
+        let bytes = columns.map(|count| {
+            let mut data = Vec::new();
+            for block in 0..count * (WIDTH / 32) {
+                let scale = (block % 11 + 1) as f32 / 128.0;
+                data.extend(crate::ops::f32_to_f16(scale).to_le_bytes());
+                data.extend((0..16).map(|i| (block * 43 + i * 23) as u8));
+            }
+            data
+        });
+        let weights = [0, 1].map(|i| {
+            Weight::from_quantized(QuantizedTensor::from_bytes(
+                &bytes[i],
+                crate::GGMLType::Q4_0,
+                WIDTH,
+                columns[i],
+            ))
+        });
+        let bindings = weights.each_ref().map(LinearBinding::weight_only).to_vec();
+        let mut cpu =
+            LinearExecutor::new(ComputePolicy::Cpu, bindings.clone(), 64, pool()).unwrap();
+        let mut gpu = LinearExecutor::new(ComputePolicy::Vulkan, bindings, 64, pool())
+            .unwrap()
+            .with_tiled_weight_only();
+        let ids = [gpu.id(0).unwrap(), gpu.id(1).unwrap()];
+        for rows in [1, 6, 8, 9, 31, 32, 39, 64] {
+            let input: Vec<_> = (0..rows * WIDTH)
+                .map(|i| ((i * 137 % 263) as f32 - 130.0) / 83.0)
+                .collect();
+            let mut grouped = columns.map(|cols| vec![f32::NAN; rows * cols]);
+            let used = gpu
+                .run_group(ids, &input, rows, grouped.each_mut().map(Vec::as_mut_slice))
+                .unwrap();
+            assert_eq!(used, [UsedBackend::Vulkan; 2]);
+            for (i, group) in grouped.iter().enumerate() {
+                let mut expected = vec![0.0; group.len()];
+                let mut single = vec![f32::NAN; group.len()];
+                cpu.run(cpu.id(i).unwrap(), &input, rows, &mut expected)
+                    .unwrap();
+                assert_eq!(
+                    gpu.run(ids[i], &input, rows, &mut single).unwrap(),
+                    UsedBackend::Vulkan
+                );
+                for (index, &reference) in expected.iter().enumerate() {
+                    for actual in [single[index], group[index]] {
+                        assert!(
+                            (actual - reference).abs() <= 2e-5,
+                            "rows={rows} weight={i} index={index}: {actual} vs {reference}"
+                        );
+                    }
+                }
+            }
+        }
+        // With RUST_GPU_DISPATCH_TRACE=1 and this test run in isolation, two
+        // sizes of tile cover three short batches and five longer ones.
+        // Each batch records one grouped and two single projections.
+        crate::vulkan::dump_dispatch_trace();
     }
 
     #[test]

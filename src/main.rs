@@ -6,7 +6,7 @@ use rust_model_inference::format::ggufrs::ComponentRole;
 use rust_model_inference::models::diffusion::ming_image;
 use rust_model_inference::models::diffusion::qwen_image_2_1::matches_signature;
 use rust_model_inference::models::qwen3::embedding::print_embedding;
-use rust_model_inference::models::unlimited_svg;
+use rust_model_inference::models::{motubrain2, unlimited_svg};
 use rust_model_inference::open_model_source;
 use rust_model_inference::ops;
 use rust_model_inference::DreamXConfig;
@@ -179,6 +179,7 @@ fn main() {
         println!("\nUnlimited-SVG: --model <safetensors directory or GGUF> --image raster.png [--out result.svg --overwrite] [--max-tokens N] [--compute cpu|auto|vulkan]");
         println!("\nCohere Transcribe 2: --model <cohere-transcribe-2.0-bf16.gguf|cohere-transcribe-2.0-nano-bf16.gguf> --audio speech.wav [--language auto|ar|de|el|en|es|fr|it|ja|ko|nl|pl|pt|vi|zh] [--transcript-mode verbatim|clean] [--max-tokens N] [--threads N] | 16 kHz mono PCM16 WAV; self-contained GGUF, no --mmproj; greedy only; see docs/usage/cohere-transcribe.md");
         println!("\nImage super-resolution: --image-upscale --model <ImageSR directory|GGUF> [--vae <VAE directory>] --image <path|-> --out result.png [--upscale-factor 1|2|4] [--creativity 0..8 | --one-step-t T] [--compute cpu|auto|vulkan]");
+        println!("World/action: --model <Motubrain Base directory|motubrain2.gguf> --world-action-request <file.json|-> [--compute cpu|auto|vulkan]. Add --world-action-components <manifest.json> for native observations with --compute cpu|auto.");
         println!("ABot-World Iris: --model <iris.gguf> --mmproj <components.gguf> --video-request <file.json|-> --out <video.mp4> [--compute cpu|auto|vulkan]");
         return;
     }
@@ -203,11 +204,31 @@ fn main() {
         eprintln!("--transcript-mode requires --audio");
         std::process::exit(2);
     }
+    if options.world_action_request.is_some() || motubrain2::matches_directory(&options.model) {
+        let available = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1);
+        app::run_or_exit(app::world_action::run_cli(
+            &options,
+            app::resolve_thread_count(options.threads, available),
+        ));
+        return;
+    }
     let source = if options.model.is_file() {
         open_model_source(&options.model, ComponentRole::Llm).ok()
     } else {
         None
     };
+    if source.as_deref().is_some_and(motubrain2::matches_source) {
+        app::run_or_exit(app::world_action::validate_flags(&options, false));
+        return;
+    }
+    if options.world_action_components.is_some() {
+        eprintln!(
+            "--world-action-components requires a Motubrain Base directory or motubrain2 GGUF"
+        );
+        std::process::exit(2);
+    }
     if rust_model_inference::models::paddleocr_vl::matches_directory(&options.model)
         || source
             .as_deref()

@@ -2155,7 +2155,7 @@ TODO-050（§4.26）修的是 `AukOptions`。**那一类到底还有没有别的
 
 - `scripts/default_audit.py` —— 列出所有有 `Default` 的类型及其 `Option` 字段；
   `--check` 模式把当前集合与**基线**比对，不一致就**报错并列出差集**。
-- 基线在脚本里（**137 条**），CI 的 `Rustfmt` job 多跑一步
+- 基线在脚本里，CI 的 `Rustfmt` job 多跑一步
   `python3 scripts/default_audit.py --check` ⇒ **新增一个带 `Default` 的类型 ⇒ CI 红**
   ⇒ 下一个人必须先看一眼它的零值、再把判定写进基线。
 
@@ -2177,6 +2177,19 @@ cohere-asr-v2 的接入（#385 / #386）带来了一个新的带 `Default` 的�
 | `cohere_asr_v2::alignment::Alignment` | `words: []`、`unaligned: []`、`error: None` | **合法** —— 一条**空的对齐结果**（「没有词、没有未对齐项、没有出错」）。`error: None` 的含义是「没出错」，不是「未设置」⇒ 与 `AukOptions` 那一类无关 ✓ |
 
 ⇒ **判定必须写在文档里，不能只写进基线** —— 基线只是名单，它证明不了「有人看过」。
+
+Motubrain2 和 PaddleOCR-VL 的新增类型在创建时还没有处理请求。以下零值都能直接用于各自的初始化路径。
+
+| 类型 | 零值合法的原因 |
+|---|---|
+| `motubrain2::dit::{Kv, Qkv}` | Q、K、V 数组均为空，表示这一路没有输入行。空流直接返回空投影。 |
+| `motubrain2::dit::device::layout::{Inventory, Memory}` | 开始遍历投影前，矩阵个数、最大宽度、总字节和阶段峰值都为零，常量和偏移表为空。遍历完才据此分配缓冲区。 |
+| `motubrain2::dit::device::Profile`、`motubrain2::dit::device::record::Counts`、`vulkan::ops::linear_graph::GraphStats` | 首次绑定和提交前，耗时、调用数、缓存占用和命中数均为零。 |
+| `motubrain2::dit::device::record::Rms` | 默认只做普通 RMSNorm。`stride=0` 由行宽补齐，残差关闭，相机、RoPE 和 V 输出均为 `None`。各调用点按需启用。 |
+| `motubrain2::dit::device::schedule::Cost` | 零次调度代表尚未测量。首次单独执行该阶段，得到耗时后再决定是否合批。 |
+| `paddleocr_vl::decoder::Cache` | 请求开始时没有历史 token，K 和 V 都从空向量开始追加。 |
+| `paddleocr_vl::decoder::DeviceCache`、`paddleocr_vl::vision::DeviceCache` | Vulkan 的解码器和视觉图在第一次使用时才创建，`None` 表示还没有可复用的实例。 |
+| `paddleocr_vl::RequestCache` | 初始状态组合两个空设备缓存，首次请求无需已有的视觉图或解码器。 |
 
 > **这个脚本自己先出过一次错，值得记下来**：第一版用
 > `attrs.split(",")` 判断 derive 里有没有 `Default`，而**逗号后面的空格也在切分结果里**

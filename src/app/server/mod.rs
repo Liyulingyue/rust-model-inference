@@ -21,6 +21,7 @@ mod rerank;
 mod speech;
 mod speech_output;
 mod video_generation;
+mod world_action;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -47,6 +48,7 @@ use crate::format::ggufrs::ComponentRole;
 use crate::format::wav::encode_wav_pcm16_channels;
 use crate::models::audio8::streaming as audio8_streaming;
 use crate::models::diffusion::ming_image;
+use crate::models::motubrain2;
 use crate::models::qwen3::asr::model::{
     open_bundled_audio_source, AsrRuntime, TranscriptionOptions,
 };
@@ -101,6 +103,7 @@ enum Backend {
     MingImage(image_generation::MingBackend),
     Video(video_generation::VideoBackend),
     Iris(iris_video::IrisBackend),
+    WorldAction(motubrain2::Engine),
     /// The text-to-image diffusion models: Z-Image, ERNIE-Image and Tessera. They
     /// share the image-generation route with P-JiT and differ only in the
     /// pipeline behind it.
@@ -173,6 +176,7 @@ impl Backend {
             Self::ImageUpscale(_) => "image-upscale",
             Self::MingImage(_) => "ming-image",
             Self::Video(_) | Self::Iris(_) => "video-generation",
+            Self::WorldAction(_) => "world-action",
             Self::Diffusion(backend) => backend.label(),
             Self::Rerank(_) => "rerank",
             Self::Clm(_) => "clm",
@@ -2722,6 +2726,12 @@ fn configure_gpu(options: &CliOptions) -> Result<crate::compute::LegacyComputeSc
 }
 
 fn reject_unsupported_server_modes(options: &CliOptions) -> Result<(), String> {
+    if options.world_action_request.is_some() {
+        return Err(
+            "--world-action-request is for the CLI. Send HTTP inputs to POST /v1/world/actions"
+                .into(),
+        );
+    }
     if options.preview_dir.is_some() {
         return Err("HTTP previews are returned with stream=true".into());
     }
@@ -2755,6 +2765,7 @@ pub fn run_server() {
     {
         println!("{USAGE}");
         println!("\nImage super-resolution: --image-upscale --model <ImageSR directory|GGUF> [--vae <VAE directory>] serves POST /v1/images/upscale with an inline base64 image");
+        println!("Motubrain Base directory or motubrain2 GGUF exposes POST /v1/world/actions. Add --world-action-components <manifest.json> for native observations with --compute cpu|auto.");
         println!(
             "PaddleOCR-VL exposes POST /v1/ocr/elements with image, task and optional stream."
         );
@@ -2821,7 +2832,8 @@ pub fn run_server() {
     }
     let ming_directory =
         !options.image_upscale && ming_image::is_checkpoint_directory(&options.model);
-    let source = if ming_directory {
+    let world_directory = motubrain2::matches_directory(&options.model);
+    let source = if ming_directory || world_directory {
         None
     } else {
         crate::format::ggufrs::open_model_source(&options.model, ComponentRole::Llm).ok()
@@ -2830,11 +2842,20 @@ pub fn run_server() {
         || source
             .as_deref()
             .is_some_and(crate::models::paddleocr_vl::matches_source);
-    let source = source.filter(|_| element_invocation || !options.image_upscale);
+    let world_invocation =
+        world_directory || source.as_deref().is_some_and(motubrain2::matches_source);
+    if !world_invocation && options.world_action_components.is_some() {
+        eprintln!(
+            "--world-action-components requires a Motubrain Base directory or motubrain2 GGUF"
+        );
+        std::process::exit(2);
+    }
+    let source =
+        source.filter(|_| world_invocation || element_invocation || !options.image_upscale);
     // `--tts` validation requires non-empty `--prompt` and `--out`, but the
     // server receives both over HTTP. Inject placeholders so validation
     // passes; the real values come from `/v1/audio/speech` requests.
-    if options.tts && !element_invocation {
+    if options.tts && !element_invocation && !world_invocation {
         if options.prompt.as_deref().is_none_or(str::is_empty) {
             options.prompt = Some("placeholder".to_string());
         }
@@ -2867,7 +2888,10 @@ pub fn run_server() {
             }),
         )
     } else {
-        let validation = if element_invocation {
+        let validation = if world_invocation {
+            crate::app::world_action::validate_flags(&options, true)
+                .and_then(|()| motubrain2::Engine::validate_compute(options.compute_policy()))
+        } else if element_invocation {
             crate::app::element_recognition::validate_options(&options)
         } else if iris_invocation {
             crate::app::iris_video::validate_iris_flags(&options, true)
@@ -2897,22 +2921,32 @@ pub fn run_server() {
         std::process::exit(1);
     }
 
+    let available = std::thread::available_parallelism()
+        .map(|value| value.get())
+        .unwrap_or(1);
+    let threads = resolve_thread_count(options.threads, available);
     // Element recognition owns its compute policy and pools.
     let _compute_scope = (!element_invocation).then(|| {
         let scope = configure_gpu(&options).unwrap_or_else(|error| {
             eprintln!("{error}");
             std::process::exit(2);
         });
-        let available = std::thread::available_parallelism()
-            .map(|value| value.get())
-            .unwrap_or(1);
-        crate::app::cli::init_rayon_global_pool(crate::app::resolve_thread_count(
-            options.threads,
-            available,
-        ));
+        crate::app::cli::init_rayon_global_pool(threads);
         scope
     });
-    let backend = if element_invocation {
+    let backend = if world_invocation {
+        match source {
+            Some(source) => motubrain2::Engine::from_gguf(source, threads),
+            None => motubrain2::Engine::open(&options.model, threads),
+        }
+        .and_then(|model| {
+            let policy = options.compute_policy();
+            model.validate_backend(policy)?;
+            let model = model
+                .with_observation_components(options.world_action_components.as_deref(), policy)?;
+            Ok(Arc::new(Backend::WorldAction(model)))
+        })
+    } else if element_invocation {
         crate::app::element_recognition::load(&options, source)
             .map(|model| Arc::new(Backend::PaddleOcrVl(Arc::new(model))))
     } else if let Some(defaults) = ming_defaults {
@@ -2937,7 +2971,7 @@ pub fn run_server() {
     }
     let model_name = if matches!(
         backend.as_ref(),
-        Backend::MingImage(_) | Backend::PaddleOcrVl(_)
+        Backend::MingImage(_) | Backend::WorldAction(_) | Backend::PaddleOcrVl(_)
     ) && options.model.is_dir()
     {
         options.model.file_name()
@@ -2986,6 +3020,12 @@ pub fn run_server() {
             // have rejected such prompts with 413 before validation ran.
             "/v1/videos/generations",
             post(video_generation::generate).layer(DefaultBodyLimit::max(256 * 1024)),
+        ),
+        Backend::WorldAction(_) => router.route(
+            "/v1/world/actions",
+            post(world_action::predict).layer(DefaultBodyLimit::max(
+                crate::app::world_action::MAX_REQUEST_BYTES,
+            )),
         ),
         Backend::Iris(_) => router.route(
             "/v1/videos/generations",

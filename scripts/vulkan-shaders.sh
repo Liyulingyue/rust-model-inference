@@ -25,6 +25,8 @@ shader_names=(
     q4_0_matmul
     q4_0_matmul_tiled_dp4a
     q4_0_matmul_tiled_dp4a_add
+    q4_0_weight_only_tiled
+    q4_0_weight_only_small
     q4_0_matvec_dp4a
     q4_0_folded_matmul
     q4_0_folded_matmul_dp4a
@@ -50,6 +52,9 @@ shader_names=(
     rms_norm
     rms_norm_compensated
     rms_norm_exact
+    motubrain_rms
+    motubrain_pointwise
+    motubrain_euler
     qk_norm_rope
     qk_norm_rope_interleaved
     kv_write
@@ -92,6 +97,7 @@ shader_names=(
     attention_online_external
     attention_online_multi
     attention_online_wide
+    attention_noncausal_math
     kv_append_external
     paddleocr_vl_vision
     usvg_vision_attention
