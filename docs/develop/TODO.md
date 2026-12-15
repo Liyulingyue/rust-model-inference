@@ -970,16 +970,11 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       「设备路径比 CPU 慢」那条），且本机 CPU 不弱、验不出差距。
       详见 [TODO-103](#todo-103-vibevoice-asr-没有设备路径--全-cpu且不是忘了接)。
 
-- [ ] **逐投影路径的 scratch 容量没有被检查（分组路径已经查了）** ——
-      `Weight::quantize_and_matmul_with_scratch` 直接索引 `q8_buf[..n_in]` /
-      `scale_buf[..blocks]` / `q8k_buf[..blocks]`：**scratch 不够就是越界 panic**，
-      不是一次可回退的拒绝。分组路径（`quantize_and_matmul_group` /
-      `quantize_and_matmul_group_per_input`）已经在 2026-12-15 补上容量检查
-      （不够就 `Err` → 调用方退回逐投影），因为**分组给调用方加了一条新约束**：
-      各读各的输入的组要在 scratch 里给每个成员留一份激活，scratch 要按
-      「组长度 × 宽度」备，而调用方沿用的是逐投影路径那块。
-      **逐投影路径没有这条新约束**（只要容得下一次投影），但它同样没有检查 ——
-      差别是分组那条是**新引入的风险**，逐投影这条是**既有**的。
+- [x] **逐投影路径的 scratch 容量没有被检查（分组路径已经查了）** ——
+      **2026-12-15 已结案**：逐投影路径（`Weight::quantize_and_matmul_with_scratch`）
+      加了容量检查，不够就 `assert!` 出一条**指向 scratch 本身**的消息；
+      顺带修掉 K-quant 分支的**块数整除**（量化器要向上取整的块数）与
+      **非对齐宽度丢尾巴**（kernel 按整块读权重的行）。
       详见 [TODO-105](#todo-105-逐投影路径的-scratch-容量没有被检查分组路径已经查了)。
 
 - [ ] **只有两个 kernel 的共享内存门槛对着 shader 核过，其余的没有** ——
@@ -4621,7 +4616,8 @@ cargo test --locked --profile release-fast --features vulkan --lib ops::float::t
 
 ### TODO-105: 逐投影路径的 scratch 容量没有被检查（分组路径已经查了）
 
-**状态：未做**（分组路径的同名问题已在 2026-12-15 补掉，见下；剩的是逐投影路径。）
+**状态：已结案（2026-12-15）** —— 选了「待做」的第 2 项：入口加 `assert!`。
+分组路径的同名问题已在 2026-12-15 补掉（见下）。
 
 **背景**：算子层的 scratch 是「调用方给一块缓冲，入口往里写量化结果」的手写契约，
 **Rust 的类型系统管不了它**：切片的长度是运行时的值。
@@ -4640,20 +4636,34 @@ cargo test --locked --profile release-fast --features vulkan --lib ops::float::t
 调用方（每个模型的 trunk 都有），代价与收益不成比例；而它不像分组路径那样引入
 「新风险」—— 逐投影的 scratch 只要容得下一次投影，调用方历来按模型的最大宽度备。
 
-**待做**（三选一）：
-1. 改签名成 `Result`（大改：所有模型的 trunk 都要改）；
-2. 在入口加 `assert!`（每层一次分支，但至少崩溃信息说得清是 scratch 不够，
-   而不是「index out of bounds」）；
-3. 保持现状，只把契约写进文档注释（**已做**：两个分组入口的文档注释里写了
-   scratch 需要多大）。
+**做法**（2026-12-15）：逐投影路径加了 `check_scratch_holds_the_activation` ——
+按激活格式算出需要多少（Q8_0：`n_in` 字节 + `div_ceil(32)` 个 scale；
+Q8_K：`div_ceil(QK_K)` 个 super-block；Direct 不需要 scratch），不够就 `assert!`
+出一条**指向 scratch 本身**的消息（不是 "index out of bounds"）。
+签名保持 `()`：改成 `Result` 要动**约 60 个调用点**（每个模型的 trunk 都有），
+而这条路径**没有「拒绝之后还能算什么」的退路** —— scratch 不够就是算不出来。
 
-**验收**：若选 2，加一条测试：scratch 小于 `n_in` 时，报错信息指向 scratch 而不是
-索引越界；且**其它形状的投影不受影响**（scratch 是调用方给的，不共享）。
+**顺带修掉一个真问题**：K-quant 分支原来用**整除** `n_in / QK_K` 取块数，
+而量化器要的是**向上取整**的块数（它把宽度向上取整到整个 super-block）
+⇒ 非 256 对齐的宽度会在量化器里 panic（消息是 "buf too small"，指向缓冲区而不是宽度）。
+现在：**宽度不对齐直接拒绝**（消息指向宽度），块数用 `div_ceil`。
+**为什么宽度不对齐必须拒绝**：K-quant kernel 按**整块**读权重的行
+（`row_bytes = n_in / QK_K * BLOCK_Q4K_SIZE`）⇒ 非对齐的宽度会**丢掉尾巴**，
+点积少掉最后 `n_in % 256` 项 ⇒ 算出来是**错的数**，不是报错。
+共享层（`PreparedRows::prepare`）与分组入口本来就拒绝这种宽度。
+今天没有模型踩到（GLM-4 的 `n_ff=13696` 走的是 prepared 路径），
+但下一个走这条路的 K-quant 模型就会踩到。
+
+**验收**（三条测试，`src/ops/kernel/mod.rs` 的 `single_projection_scratch_tests`）：
+- `a_scratch_that_cannot_hold_the_activation_says_so` —— scratch 不够时的消息指向 scratch；
+- `a_k_quant_width_that_is_not_whole_super_blocks_is_refused` —— 宽度不对齐时的消息指向宽度；
+- `an_aligned_k_quant_projection_agrees_with_the_grouped_path` —— 对齐宽度上，单投影与
+  分组路径**逐位一致**。
 
 **关联**：`src/ops/kernel/mod.rs`（`check_group_scratch`、
-`quantize_and_matmul_group`、`quantize_and_matmul_group_per_input`、
-`Weight::quantize_and_matmul_with_scratch`）、
-[COMPLETED_NOTES.md](COMPLETED_NOTES.md) §3.14。
+`check_scratch_holds_the_activation`、`quantize_and_matmul_group`、
+`quantize_and_matmul_group_per_input`、`Weight::quantize_and_matmul_with_scratch`）、
+[COMPLETED_NOTES.md](COMPLETED_NOTES.md) §3.14 与 §3.16。
 
 ### TODO-106: 只有两个 kernel 的共享内存门槛对着 shader 核过，其余的没有
 
