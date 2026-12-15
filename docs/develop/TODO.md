@@ -4319,6 +4319,42 @@ nano 档（PR #385）也已接通：转换器按 `config.json` 哈希识别档�
 设备冷路径 15.03 s → 5.14 s、提交次数 2145 → 891，稳态 HTTP 比 CPU 快约 1.3～1.4×；
 但首请求仍比 CPU 慢（权重上传 + 转置在 CPU 上更划算），文本两边一致。
 
+#### CPU encoder 优化（2026-12-15）
+
+encoder 占 transcribe 的 87–93%，encoder 内部又是「57% 共享 GEMM + 逐行 elementwise +
+attention 分数 + subsampling 卷积」。这次只动模型侧与共享算子的排布，不换 GEMM 实现，
+也不改任何累加顺序：
+
+1. `src/models/cohere_asr_v2/encoder.rs`：encoder 的逐行工作改为按行切给
+   `ComputePool` 的 worker（`RowBuffer` / `ConstRows` / `parallel_range`）——FFN 的
+   bias+SiLU+乘 up、FFN 与 attention 的残差相加、q/k 的 RMS norm + RoPE、attention 的
+   score/softmax/加权累加、conv 模块的 pointwise 偏置与 depthwise 卷积 + BN、
+   subsampling 的三个卷积。
+2. subsampling 的 `Conv2d` 重写：权重在 load 时置换成 `[tap][channel]`（depthwise）或
+   `[group][tap][input][channel]`，kernel 按输出通道成块算，边界判断从输出通道循环里
+   提到 tap 循环外；累加顺序（ic → ky → kx → scalar tail）逐字保持。
+3. `src/ops/kernel/simd_avx512.rs`：token-tiled 的 AVX-512 kernel 把权重行解包一次放进
+   scratch 行（原来每个 token 都重解一遍），并把 4 个 token 交错计算以打散 FMA 依赖链；
+   每个 (row, token) 的累加顺序与 per-token kernel 逐位相同
+   （`avx512_tiled_matches_per_token_bits` 守着）。
+
+**本机数字**（Xeon Silver 4410Y / 24 核 48 线程 / Linux，`release-fast --features
+vulkan`，固定样本 `en_us-1671__row_000110.wav`，16 线程，各 7 次，CLI 的 transcribe）：
+
+| 档 | 改前 | 改后 | 倍数 |
+|---|---|---|---|
+| 2.0 BF16 | 3.37–3.93 s | 2.23–2.68 s | 约 1.4× |
+| 2.0-nano BF16 | 1.21–1.67 s | 0.68–0.91 s | 约 1.8× |
+
+文本与时间戳逐位不变：2.0 档官方 28 样本 × 2 模式仍是 56/56，nano 档仍是 55/56；
+词级时间戳矩阵仍是 2.0 档 942 词中 910 词相等、nano 档 953 词中 924 词相等
+（p99 80 ms / 20 ms，与改前逐项一致）。
+
+**剩下的杠杆**：encoder 现在约 88% 是共享 GEMM（`LinearExecutor` → AVX-512 token-tiled
+kernel）。这台机器上单核实测该 kernel 22.6 GFLOPS，而机器的 FMA 峰值约 64 GFLOPS
+（约 35%）；再往上要靠 AMX（`amx_bf16` 可用），但 AMX 要权重按 tile 重排后常驻，而
+现在的 `Weight` 只持有一份借用字节 ⇒ 得改共享权重层，模型层单独做不完。
+
 **两块缺口**：
 
 1. **缺 Q4_1 / Q5_K / Q6_K 三档**：共享量化器 `tools/converter/utils/quantize_gguf.py`
