@@ -1,0 +1,34 @@
+#version 450
+
+// The shared expert's term, scaled by its gate and added to the routed
+// output. The gate is one value per token, so the scale is one value per
+// row: `target[row][i] += sigmoid(gate[row]) * addition[row][i]`.
+//
+// The host's scale is `1 / (1 + exp(-gate))`, the same expression the
+// hyper-connection's fold uses, so the two paths scale the same way.
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) buffer Arena { uint data[]; } arena;
+layout(push_constant) uniform PC {
+    uint target_word;
+    uint addition_word;
+    uint gate_word;
+    uint count;
+    uint rows;
+    uint row_stride;
+} pc;
+
+void main() {
+    uint row = gl_WorkGroupID.z;
+    if (row >= pc.rows) return;
+    uint group = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    uint index = group * 64u + gl_LocalInvocationID.x;
+    if (index >= pc.count) return;
+    uint offset = index + row * pc.row_stride;
+    float target = uintBitsToFloat(arena.data[pc.target_word + offset]);
+    float addition = uintBitsToFloat(arena.data[pc.addition_word + offset]);
+    float gate = uintBitsToFloat(arena.data[pc.gate_word + row]);
+    float scale = 1.0 / (1.0 + exp(-gate));
+    arena.data[pc.target_word + offset] = floatBitsToUint(target + scale * addition);
+}

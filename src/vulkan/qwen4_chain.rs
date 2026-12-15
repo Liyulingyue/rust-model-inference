@@ -37,6 +37,27 @@ use crate::vulkan::ops::{
 };
 use crate::vulkan::VulkanContext;
 
+/// Whether the shared expert runs on the device.
+///
+/// The device path is **off by default**: it is slower end to end on
+/// this model, and the reason is worth writing down. The shared term
+/// itself is cheap on the device (100 us a layer against the host's
+/// 438 us), but the device's reduction order is not the host's, so the
+/// model's last bits move. That moves the MoE's routing -- the device
+/// reads the selected experts from scattered tables, and a different
+/// selection is a different scatter -- and it moves the sparse
+/// attention's block selection. Measured on Qwen4-35B-A3B (32 greedy
+/// tokens): the decode goes from 2.63 s with the host's shared expert
+/// to 3.16 s with the device's, 20% slower, even though 17.5 ms a
+/// token of host work moved onto the device.
+///
+/// `RMI_QWEN4_VULKAN_SHARED=1` turns it on; the device's shared expert
+/// is the enabler for "two recurrent layers in one submission", so it
+/// stays in the tree while the routing sensitivity is understood.
+pub(crate) fn shared_expert_on_device() -> bool {
+    matches!(std::env::var("RMI_QWEN4_VULKAN_SHARED").as_deref(), Ok("1"))
+}
+
 /// The device chain of one Qwen4 session.
 pub(crate) struct Qwen4DeviceChain {
     context: &'static VulkanContext,
@@ -294,6 +315,10 @@ impl Qwen4DeviceChain {
             .map_err(|e| e.to_string())?;
         moe.record_moe(&commands, layer, rows)
             .map_err(|e| e.to_string())?;
+        if shared_expert_on_device() {
+            moe.record_shared_expert(&commands, layer, rows)
+                .map_err(|e| e.to_string())?;
+        }
         commands.submit_and_wait().map_err(|e| e.to_string())?;
         if moe.read_status().map_err(|e| e.to_string())? {
             return Err("the device experts produced a non-finite output".into());
@@ -467,6 +492,10 @@ impl Qwen4DeviceChain {
             .map_err(|e| e.to_string())?;
         moe.record_moe(&commands, layer, rows)
             .map_err(|e| e.to_string())?;
+        if shared_expert_on_device() {
+            moe.record_shared_expert(&commands, layer, rows)
+                .map_err(|e| e.to_string())?;
+        }
         commands.submit_and_wait().map_err(|e| e.to_string())?;
         // The reduction raises a flag when a routed output is not finite.
         if moe.read_status().map_err(|e| e.to_string())? {

@@ -61,9 +61,20 @@ pub(crate) fn attention_inputs<'a>(
 /// The routed expert tables of every layer.
 pub(crate) fn moe_inputs<'a>(trunk: &'a HybridTrunk<'a>) -> Result<Vec<MoeLayerInput<'a>>, String> {
     let mut layers = Vec::with_capacity(trunk.layers.len());
+    // The shared expert's weights stay off the device while the host owns
+    // the shared term: 137 MB and 164 descriptor sets for a path that is
+    // not taken.
+    let shared = crate::vulkan::qwen4_chain::shared_expert_on_device();
     for layer in &trunk.layers {
         let moe = layer.moe.as_ref().ok_or("missing Qwen4 routed experts")?;
-        layers.push(MoeLayerInput::from_weights(moe).map_err(|e| e.to_string())?);
+        let mut input = MoeLayerInput::from_weights(moe).map_err(|e| e.to_string())?;
+        if !shared {
+            input.shared_gate = None;
+            input.shared_up = None;
+            input.shared_down = None;
+            input.shared_gate_inp = None;
+        }
+        layers.push(input);
     }
     Ok(layers)
 }

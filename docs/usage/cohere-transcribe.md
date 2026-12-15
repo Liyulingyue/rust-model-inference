@@ -93,13 +93,29 @@ copies that the official model class ignores.
 
 `--compute auto` lets the shared linear-projection path use Vulkan when the
 binary is built with `--features vulkan`; mel, convolutions, attention and
-decoding remain on the CPU. Strict `--compute vulkan` is rejected because
-the model has no complete device path. On the local NVIDIA GPU the device
-path reproduces the CPU transcript exactly. The first request is slower than
-the CPU (5.47 s against 4.88 s per HTTP request, because the weights still
-have to be transposed on the host and copied over), and the steady state is
-faster (2.3 s against 3.5 s), so Auto pays for the device path once.
-See
+decoding remain on the CPU. Strict `--compute vulkan` asks for the device
+explicitly: the shared projections go to it and the rest stays on the CPU,
+which is reported as a partial device path. On the local NVIDIA GPU the
+device path reproduces the CPU transcript exactly.
+
+**A one-shot CLI run stays on the CPU.** The device path has to transpose
+the weights on the host and copy them over before the first token, and for
+this model that setup costs more than the whole run: on a 48-thread Xeon
+with an NVIDIA GPU the device run takes 3.10–3.29 s against 2.30–2.50 s on
+the CPU (16 threads, the fixed sample). `--compute auto` therefore falls
+back to the CPU for a one-shot request and says so:
+
+```
+compute requested=Auto backend=Cpu reason=device_setup_costs_more_than_the_run arch=cohere_asr_v2
+```
+
+`--compute vulkan` still reaches the device when it is asked for explicitly
+(the same 3.10–3.29 s one-shot cost, plus the strict policy: a device
+failure is an error instead of a silent fallback).
+
+A resident server keeps the device: it reuses the uploaded weights, so the
+steady state is faster on the device than on the CPU (2.3 s against 3.5 s
+per HTTP request, against 5.47 s against 4.88 s for the first one). See
 [`tools/oracle/cohere_transcribe/validation.md`](../../tools/oracle/cohere_transcribe/validation.md)
 for measured CPU and device results and the coverage matrix.
 

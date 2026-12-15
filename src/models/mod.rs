@@ -53,6 +53,7 @@ pub mod nemotron_h;
 pub mod nemotron_reuse;
 pub mod occamy;
 pub mod ocria;
+pub mod paddleocr_vl;
 pub mod phi3;
 pub mod pivo;
 pub mod qwen3;
