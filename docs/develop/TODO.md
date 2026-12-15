@@ -977,14 +977,13 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       **非对齐宽度丢尾巴**（kernel 按整块读权重的行）。
       详见 [TODO-105](#todo-105-逐投影路径的-scratch-容量没有被检查分组路径已经查了)。
 
-- [ ] **只有两个 kernel 的共享内存门槛对着 shader 核过，其余的没有** ——
-      主机在派发前看 `maxComputeSharedMemorySize`，装不下就**拒绝**（走 CPU 回退），
-      所以这个门槛是**能不能用设备**的开关。**有门槛的只有两处**，2026-12-15 都核过：
-      在线注意力的三个变体（本次修好：宽 kernel 之前多算 16 KiB，在 32 KiB 的设备上
-      被误拒，CI 红灯）、`q8_matmul_tiled_dp4a` 的 18432 字节（= shader 的实际用量 ✓）。
-      **没核的**：仓库里 **86 个**带 `shared` 数组的 shader，其余的**没有门槛** ——
-      它们在只有 16 KiB 共享内存的设备上会**派发失败**（驱动报错），而不是优雅 decline。
-      今天没踩到，是因为这些路径要么不在设备上跑，要么用的设备都有 32–64 KiB。
+- [x] **只有两个 kernel 的共享内存门槛对着 shader 核过，其余的没有** ——
+      **2026-12-15 已结案**：走「做成机制」那条路 ——
+      ① 新脚本 `scripts/shader-workgroup-memory.py` 从 SPIR-V **量出全表**
+      （132 个模块，11 个超过 16 KiB）；② 补上唯一缺门槛的 `qwen35_attention`
+      （16896 字节，两条路径都查）；③ `operator_workgroup_bytes` 把门槛和 shader 的
+      声明钉在一起（测试直接读 shader 源码）；④ `scripts/vulkan-shaders.sh check`
+      现在核**每个** shader 的共享内存，没门槛又超 16 KiB 的 ⇒ **CI 失败**。
       详见 [TODO-106](#todo-106-只有两个-kernel-的共享内存门槛对着-shader-核过其余的没有)。
 
 ---
@@ -4667,8 +4666,7 @@ Q8_K：`div_ceil(QK_K)` 个 super-block；Direct 不需要 scratch），不够�
 
 ### TODO-106: 只有两个 kernel 的共享内存门槛对着 shader 核过，其余的没有
 
-**状态：未做**（在线注意力那三个已在 2026-12-15 核过并修好，见
-[COMPLETED_NOTES.md](COMPLETED_NOTES.md) §3.15。）
+**状态：已结案（2026-12-15）** —— 走的是「待做」的第 2 项：做成机制。
 
 **背景**：主机在派发 kernel 之前会看设备的 `maxComputeSharedMemorySize`：
 装不下就**拒绝**这一组，让调用方退回 CPU。所以这个门槛是**能不能用设备**的开关，
@@ -4685,22 +4683,47 @@ Q8_K：`div_ceil(QK_K)` 个 super-block；Direct 不需要 scratch），不够�
 | 在线注意力 wide（head_dim > 128） | 21728 | 21728 ✓（**之前是 38112，多算 16 KiB**） |
 | `q8_matmul_tiled_dp4a` | 18432 | 18432 ✓（`input_stage` 16384 + `scale_stage` 2048） |
 
-**没核的**：仓库里 **86 个**带 `shared` 数组的 shader，其中只有上面这些有主机侧门槛。
-其余的**没有门槛** —— 它们在只有 16 KiB 共享内存（Vulkan 保证的最小值）的设备上会
-**派发失败**（驱动报 workgroup memory 不足），而不是优雅 decline。
+**没核的**：仓库里 132 个 shader 模块（其中 86 个带 `shared` 数组），只有上面这些有
+主机侧门槛。其余的**没有门槛** —— 它们在只有 16 KiB 共享内存（Vulkan 保证的最小值）的
+设备上会**派发失败**（驱动报 workgroup memory 不足），而不是优雅 decline。
 今天没踩到，是因为这些路径要么不在设备上跑，要么用的设备都有 32–64 KiB。
+⇒ 「11 个超过 16 KiB」这个数是 2026-12-15 从 SPIR-V 量出来的（见下面的第 1 条）。
 
-**待做**（二选一）：
-1. **逐个核**：先核「设备路径默认会走的那几个」（attention / matmul 家族），其余按需；
-2. **做成机制**：每个带 shared 的 shader 声明自己的用量，编译进 shader 表，
-   运行时按声明值设门槛 —— 与 `the_online_kernels_shared_memory_matches_their_shaders`
-   同一个思路（那个测试已经示范了怎么把 GLSL 的 `shared` 声明读出来加起来）。
+**做法**（2026-12-15）：
 
-**验收**：每个有门槛的 kernel 都有一个**对着 shader 声明算出来**的门槛；
-没有门槛的 kernel 也有一条测试说明它**装得下 16 KiB**。
+1. **量出全表**：新脚本 `scripts/shader-workgroup-memory.py` 用 `spirv-dis` 读每个
+   SPIR-V 的 Workgroup 变量和它们的类型，把共享内存加起来 ⇒ **132 个模块里有 11 个
+   超过 16 KiB**（Vulkan 保证的最小值），其余 121 个在任何合规设备上都装得下。
+   ⇒ 这张表把「哪些 shader 需要门槛」从**记忆**变成了**可复算的事实**。
+2. **补上唯一缺的那个门槛**：`qwen35_attention` 需要 **16896** 字节，之前**没有门槛**
+   —— 它的共享数组是**声明**的（`scores[4096]` / `lane_max[64]` / `lane_sum[64]`），
+   每次派发都要，**不管路径长短** ⇒ 现在 `require_qwen35_attention` **两条路径都查**，
+   算子选择里也给它加了门槛（装不下就换成占位 shader）。
+   ⇒ **为什么这条要紧**：算子的 pipeline 是**在 context 初始化时一次性创建的**，
+   设备装不下某个 shader ⇒ 创建失败 ⇒ **整个设备路径死掉**，而不是那个算子优雅退回。
+3. **把门槛和 shader 钉在一起**：`operator_workgroup_bytes` 给出每个算子的用量；
+   新的测试 `the_gated_operators_shared_memory_matches_their_shaders` 直接读 shader
+   源码里的 `shared` 声明（解析器会算常量表达式）⇒ **shader 加了共享数组，门槛就红**。
+4. **没门槛的也要有交代**：`scripts/vulkan-shaders.sh check` 现在对**每个** shader
+   核共享内存：超过 16 KiB 又不在门槛名单里的 ⇒ **CI 失败**，并说明该给算子加门槛
+   还是把 shader 改小。**反向对照做过**：把 `qwen35_attention.spv` 从名单里去掉，
+   检查立刻报「needs 16896 bytes of workgroup memory」并退出 1。
 
-**关联**：`src/vulkan/ops.rs`（`online_shared_bytes`、`online_wide_shared_bytes`、
-`require_online_attention`、`shader_shared_bytes`）、
+**诚实之处**：第 2 条的后果（设备路径整体死掉）**本地复现不了** —— 测试只改了结构体里
+的 limit 字段，而**驱动实际的限制**仍是 Lavapipe 的 32768 ⇒ 要看到它需要一台**实际**
+只有 16 KiB 共享内存的设备（Vulkan 保证的最小值）。今天没有这样的设备，所以这条是
+**按规范防的**，不是**实测到的故障**。
+
+**验收**（对照原条目）：
+- 每个有门槛的 kernel 都有一个**对着 shader 声明算出来**的门槛 ✓（第 3 条）；
+- 没有门槛的 kernel 也有一条检查说明它**装得下 16 KiB** ✓（第 1 + 第 4 条：从
+  SPIR-V 量出全表，超过 16 KiB 的必须在门槛名单里）。
+
+**关联**：`src/vulkan/ops.rs`（`operator_workgroup_bytes`、
+`qwen35_attention_shared_bytes`、`q8_tiled_matmul_shared_bytes`、
+`online_shared_bytes`、`online_wide_shared_bytes`、`require_online_attention`、
+`require_qwen35_attention`、`shader_shared_bytes`）、
+`scripts/shader-workgroup-memory.py`、`scripts/vulkan-shaders.sh`、
 `shaders/glsl/attention_online_base.glsl`、`shaders/glsl/attention_online.glsl`、
-`shaders/glsl/q8_matmul_tiled_dp4a.comp`、
-[COMPLETED_NOTES.md](COMPLETED_NOTES.md) §3.15。
+`shaders/glsl/qwen35_attention.comp`、`shaders/glsl/q8_matmul_tiled_dp4a.comp`、
+[COMPLETED_NOTES.md](COMPLETED_NOTES.md) §3.15 与 §3.17。
