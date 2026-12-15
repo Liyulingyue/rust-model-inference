@@ -164,13 +164,7 @@ void main() {
                     ? 0.0
                     : exp(scores[slice + lane][k] - next_max);
                 scores[slice + lane][k] = p;
-#ifdef ONLINE_SEQUENTIAL_SUM
-                // Some graphs round attention output to BF16 before the
-                // next projection. Retain the original F32 sum for them.
-                sum += p;
-#else
                 add_pair(sum, low, p);
-#endif
             }
             maximum[slice + lane] = next_max;
             normalizer[slice + lane] = sum;
@@ -192,11 +186,7 @@ void main() {
             for (uint d = 0u; d < 4u; d++) {
                 uint dimension = lane * 4u + d;
                 if (dimension < pc.dim) arena.data[pc.output_word + ((query_base + q) * pc.q_heads + head) * pc.dim + dimension]
-#ifdef ONLINE_SEQUENTIAL_SUM
-                    = floatBitsToUint(output_value[q][d] / normalizer[slice + q]);
-#else
                     = floatBitsToUint(output_value[q][d] * (1.0 / normalizer[slice + q]));
-#endif
             }
         }
     }

@@ -105,10 +105,6 @@ impl LinearGraph {
         self.runtime.ops.add_shader(shader)
     }
 
-    pub(crate) fn enable_sequential_online_sum(&mut self) -> Result<(), VulkanError> {
-        self.runtime.ops.enable_sequential_online_sum()
-    }
-
     pub(crate) fn dispatch(
         &self,
         commands: &TokenCommands<'_>,

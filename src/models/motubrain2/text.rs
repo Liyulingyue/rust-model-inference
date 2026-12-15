@@ -676,11 +676,9 @@ fn projection_executor<'model, 'weights: 'model>(
     let bindings = layers.into_iter().map(Linear::binding).collect();
     let executor = LinearExecutor::new(policy, bindings, rows.min(LINEAR_TILE), pool)
         .map_err(|err| format!("T5Gemma projections: {err}"))?;
-    // Matching the CPU's BF16 reduction avoids error from a serial sum of
-    // thousands of F32 products. Released text missed its feature tolerance
-    // with the default tiled GPU projection even with correct softcap math.
+    // Long serial sums lose small contributions in the released text encoder.
     #[cfg(feature = "vulkan")]
-    let executor = executor.with_cpu_dot_contract();
+    let executor = executor.with_parallel_bf16();
     Ok(executor)
 }
 
@@ -955,20 +953,27 @@ mod tests {
             None,
         )
         .unwrap();
-        let mut input = std::array::from_fn::<_, 32, _>(|i| if i % 4 == 0 { 0.0 } else { 1.0 });
+        let mut input = std::array::from_fn::<_, 32, _>(|i| if i % 4 == 0 { 0.0 } else { 0.1 });
         input[0] = 16_777_216.0;
         input[16] = -input[0];
+        // Both weight rows are all ones. Measure the surviving signal against
+        // a wider sum, independently of the host's SIMD reduction order.
+        let expected: f64 = input.iter().map(|&v| f64::from(v)).sum();
         let rows = 5;
         let input = input.repeat(rows);
-        let mut cpu =
-            projection_executor(ComputePolicy::Cpu, [&projection], rows, pool.clone()).unwrap();
-        let [expected] = project(&mut cpu, [&projection], &input, rows, &mut 0).unwrap();
         let mut gpu =
             projection_executor(ComputePolicy::Vulkan, [&projection], rows, pool).unwrap();
         let mut device_calls = 0;
         let [actual] = project(&mut gpu, [&projection], &input, rows, &mut device_calls).unwrap();
         assert_eq!(device_calls, 1);
-        assert_eq!(actual, expected);
+        assert_eq!(actual.len(), rows * 2);
+        for value in actual {
+            let error = (f64::from(value) - expected).abs();
+            assert!(
+                error < 0.003 && error < 5e-4 * expected.abs(),
+                "{value} vs {expected}"
+            );
+        }
     }
 
     #[test]

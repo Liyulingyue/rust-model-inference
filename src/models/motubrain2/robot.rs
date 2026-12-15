@@ -527,8 +527,11 @@ mod tests {
         assert_eq!(valid, vec![vec![true; 25]; 2]);
         assert_eq!(decoded[0].len(), 25);
         // Camera +90 degrees about z maps the x displacement to base y.
-        assert_eq!(decoded[0][..3], [2.0, 4.0, 3.5]);
-        assert_eq!(decoded[1][..3], [2.0, 5.0, 3.5]);
+        for (row, expected_y) in decoded.iter().zip([4.0, 5.0]) {
+            for (actual, expected) in row[..3].iter().zip([2.0, expected_y, 3.5]) {
+                assert!((actual - expected).abs() < 1e-6);
+            }
+        }
         // R_y(+90 degrees) @ R_x(+45 degrees), in XYZW order.
         for (actual, expected) in
             decoded[0][3..7]
@@ -537,10 +540,10 @@ mod tests {
         {
             assert!((actual - expected).abs() < 1e-6);
         }
-        assert_eq!(decoded[0][7], 0.5);
+        assert!((decoded[0][7] - 0.5).abs() < 1e-6);
         assert!((decoded[0][8] - 0.1).abs() < 1e-6);
-        assert_eq!(decoded[0][16], 9.0);
-        assert_eq!(decoded[1][16], 4.0);
+        assert!((decoded[0][16] - 9.0).abs() < 1e-6);
+        assert!((decoded[1][16] - 4.0).abs() < 1e-6);
     }
 
     #[test]
@@ -618,6 +621,7 @@ mod tests {
         for (actual, expected) in decoded.into_iter().zip(expected.decoded_action) {
             assert_eq!(actual.len(), expected.len());
             for (actual, expected) in actual.into_iter().zip(expected) {
+                assert!(actual.is_finite() && expected.is_finite());
                 max_error = max_error.max((actual - expected).abs());
             }
         }

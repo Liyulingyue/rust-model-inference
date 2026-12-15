@@ -107,20 +107,6 @@ impl<'a> Execution<'a> {
         })
     }
 
-    #[cfg(feature = "vulkan")]
-    pub fn enable_sequential_online_sum(&mut self) -> Result<(), PredictError> {
-        if let Some(runtime) = &mut self.attention {
-            if let Err(e) = runtime.enable_sequential_online_sum() {
-                if self.policy == ComputePolicy::Vulkan {
-                    return Err(PredictError::Execution(e.to_string()));
-                }
-                log::info!("Motubrain attention on CPU: {e}");
-                self.attention = None;
-            }
-        }
-        Ok(())
-    }
-
     pub fn projections<'m, 'w>(
         &self,
         matrices: impl IntoIterator<Item = &'m Matrix<'w>>,
@@ -246,13 +232,6 @@ impl<'m, 'w> Projections<'m, 'w> {
             .map_err(|e| e.to_string())?;
         debug_assert!(input.len().is_multiple_of(width));
         let mut output = vec![0.0; input.len() / width * columns];
-        // Small BF16 projections are particularly sensitive to reassociation
-        // before the next activation rounding boundary. Each stage uses each
-        // matrix once, and all its tiles share the same device reduction.
-        #[cfg(feature = "vulkan")]
-        if matches!(precision, Precision::Bf16) {
-            self.executor.select_small_bf16_dot(output.len());
-        }
         let tile = self.executor.max_rows();
         for (input, output) in input
             .chunks(tile * width)

@@ -368,10 +368,6 @@ impl Engine {
             query_rows,
             key_rows,
         )?;
-        #[cfg(feature = "vulkan")]
-        if matches!(self.precision, Precision::Bf16) && cfg.head_width() <= 128 {
-            ex.enable_sequential_online_sum()?;
-        }
         let prediction = self.euler(&input, &vg, &ag, uniform, |step, video, action| {
             dit.forward(
                 &mut ex,

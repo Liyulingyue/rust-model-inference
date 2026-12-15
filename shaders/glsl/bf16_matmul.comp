@@ -76,12 +76,13 @@ void main() {
     precise vec4 sum = vec4(0.0);
     uint index = 0u;
     if (pc.reduction_lanes != 0u) {
-        // Match dot_bf16_f32's FMA streams and horizontal sum, before the tail.
-        // Pack independent output rows without changing any row's reduction.
+        // Each lane walks a slice of the reduction dimension. The parallel
+        // variant masks the tail in the loop and shares the final tree.
         uint invocation = gl_LocalInvocationID.x;
         uint lane = invocation % pc.reduction_lanes;
         row = row * (64u / pc.reduction_lanes) + invocation / pc.reduction_lanes;
-        uint vector_end = pc.n_in / pc.reduction_lanes * pc.reduction_lanes;
+        uint vector_end = pc.reduction_lanes == 32u
+            ? pc.n_in : pc.n_in / pc.reduction_lanes * pc.reduction_lanes;
         precise vec4 acc = vec4(0.0);
         if (row < rows) {
             uint row_base = expert_base + row * pc.elements_per_row;
@@ -109,11 +110,21 @@ void main() {
         // Inactive rows still participate in the workgroup barrier.
         partial[invocation] = acc;
         barrier();
-        if (lane != 0u || row >= rows) return;
-        sum = pc.reduction_lanes == 8u
-            ? ((partial[invocation] + partial[invocation + 4u]) + (partial[invocation + 1u] + partial[invocation + 5u]))
-                + ((partial[invocation + 2u] + partial[invocation + 6u]) + (partial[invocation + 3u] + partial[invocation + 7u]))
-            : (partial[invocation] + partial[invocation + 1u]) + (partial[invocation + 2u] + partial[invocation + 3u]);
+        if (pc.reduction_lanes == 32u) {
+            for (uint stride = 16u; stride > 0u; stride >>= 1u) {
+                if (lane < stride) partial[invocation] += partial[invocation + stride];
+                barrier();
+            }
+            if (lane != 0u || row >= rows) return;
+            sum = partial[invocation];
+        } else {
+            // The existing 4/8-lane dot modes preserve their own ordering.
+            if (lane != 0u || row >= rows) return;
+            sum = pc.reduction_lanes == 8u
+                ? ((partial[invocation] + partial[invocation + 4u]) + (partial[invocation + 1u] + partial[invocation + 5u]))
+                    + ((partial[invocation + 2u] + partial[invocation + 6u]) + (partial[invocation + 3u] + partial[invocation + 7u]))
+                : (partial[invocation] + partial[invocation + 1u]) + (partial[invocation + 2u] + partial[invocation + 3u]);
+        }
         index = vector_end;
     } else if (gl_LocalInvocationID.x != 0u || row >= rows) {
         return;

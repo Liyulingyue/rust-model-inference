@@ -42,8 +42,6 @@ struct LinearState {
     runtime: BatchedLinearRuntime,
 }
 
-pub(crate) const DEFAULT_MIN_GPU_OUTPUTS: usize = 16 * 1024;
-
 /// Smallest number of output elements worth a GPU submission.
 ///
 /// Every `BatchedLinearRuntime::matmul_rows` call ends in its own
@@ -64,7 +62,7 @@ pub(crate) fn min_gpu_matmul_outputs() -> usize {
     std::env::var("RUST_GPU_MIN_OUTPUTS")
         .ok()
         .and_then(|value| value.parse().ok())
-        .unwrap_or(DEFAULT_MIN_GPU_OUTPUTS)
+        .unwrap_or(16 * 1024)
 }
 
 pub(crate) fn offload_enabled() -> bool {

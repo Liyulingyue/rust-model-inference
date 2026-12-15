@@ -431,8 +431,6 @@ const ATTENTION_ONLINE_MULTI: usize = 99;
 const ATTENTION_NONCAUSAL_MATH: usize = OPERATOR_SHADERS.len();
 const Q4_0_WEIGHT_ONLY_TILED: usize = ATTENTION_NONCAUSAL_MATH + 1;
 const Q4_0_WEIGHT_ONLY_SMALL: usize = Q4_0_WEIGHT_ONLY_TILED + 1;
-const ATTENTION_ONLINE_SEQUENTIAL: usize = Q4_0_WEIGHT_ONLY_SMALL + 1;
-const ATTENTION_ONLINE_MULTI_SEQUENTIAL: usize = ATTENTION_ONLINE_SEQUENTIAL + 1;
 
 fn silu_exp_mode(approximate: bool) -> u32 {
     if !approximate {
@@ -557,7 +555,7 @@ static DISPATCH_LOG_EPOCH: std::sync::atomic::AtomicU32 = std::sync::atomic::Ato
 
 /// Shader names indexed by trace ID.
 #[cfg(feature = "vulkan")]
-const OPERATOR_SHADER_NAMES: [&str; ATTENTION_ONLINE_MULTI_SEQUENTIAL + 1] = [
+const OPERATOR_SHADER_NAMES: [&str; Q4_0_WEIGHT_ONLY_SMALL + 1] = [
     "quantize_q8_0",
     "quantize_q8_k",
     "q8_matmul_grouped",
@@ -661,8 +659,6 @@ const OPERATOR_SHADER_NAMES: [&str; ATTENTION_ONLINE_MULTI_SEQUENTIAL + 1] = [
     "attention_noncausal_math",
     "q4_0_weight_only_tiled",
     "q4_0_weight_only_small",
-    "attention_online_sequential",
-    "attention_online_multi_sequential",
 ];
 
 /// True when the ordered dispatch log is being collected.
@@ -1027,7 +1023,7 @@ pub(crate) enum GpuMatmulMode {
     PreQuantized,
     /// Keep the CPU dot reduction instead of using transposed float tiling.
     Dot,
-    /// F16 storage with F32 activations and accumulation, without input rounding.
+    /// F16 or BF16 storage with F32 activations and accumulation, without input rounding.
     F32Activation,
 }
 
@@ -1099,7 +1095,10 @@ impl GpuMatmulSpec {
                 GpuWeightFormat::F16,
                 GpuMatmulMode::RoundedInputF32 | GpuMatmulMode::Dot | GpuMatmulMode::F32Activation,
             )
-            | (GpuWeightFormat::BF16, GpuMatmulMode::Dot | GpuMatmulMode::RoundedBf16)
+            | (
+                GpuWeightFormat::BF16,
+                GpuMatmulMode::Dot | GpuMatmulMode::RoundedBf16 | GpuMatmulMode::F32Activation,
+            )
             | (GpuWeightFormat::F32, GpuMatmulMode::Dot)
             | (GpuWeightFormat::Q8_0, GpuMatmulMode::PreQuantized) => Ok(()),
             _ => Err(VulkanError::UnsupportedShape(
@@ -4321,10 +4320,6 @@ mod video_gpu_tests {
 }
 
 impl AttentionRuntime {
-    pub(crate) fn enable_sequential_online_sum(&mut self) -> Result<(), VulkanError> {
-        self.ops.enable_sequential_online_sum()
-    }
-
     pub(crate) fn new(
         context: &'static VulkanContext,
         capacity: (usize, usize),
@@ -4571,19 +4566,6 @@ impl Qwen3Ops<'_> {
         Ok(())
     }
 
-    /// Preserve sequential F32 normalization for graphs which round the
-    /// result to BF16. The compensated default and its binaries stay shared.
-    fn enable_sequential_online_sum(&mut self) -> Result<(), VulkanError> {
-        require_online_attention(self.context)?;
-        let shader: &[u8] = if self.use_multi_online() {
-            include_bytes!("../../shaders/bin/attention_online_multi_sequential.spv")
-        } else {
-            include_bytes!("../../shaders/bin/attention_online_sequential.spv")
-        };
-        self.sequential_online = Some(self.shared_shader(shader)?);
-        Ok(())
-    }
-
     fn use_multi_online(&self) -> bool {
         self.context.limits.max_compute_shared_memory_size
             >= online_shared_bytes(ONLINE_MULTI_WARPS, ONLINE_MULTI_QUERIES) as u32
@@ -4694,22 +4676,6 @@ impl Qwen3Ops<'_> {
             spec.query_heads,
             &self.context.limits,
         )?;
-        if let Some(index) = self.sequential_online.filter(|_| spec.head_dim <= 128) {
-            let id = if pipeline == ATTENTION_ONLINE_MULTI {
-                ATTENTION_ONLINE_MULTI_SEQUENTIAL
-            } else {
-                ATTENTION_ONLINE_SEQUENTIAL
-            };
-            self.record_bound_pipeline(
-                commands,
-                id,
-                self.pipelines[index],
-                self.arena_bindings,
-                &push,
-                dispatch,
-            );
-            return Ok(());
-        }
         self.record_linear_dispatch(commands, pipeline, self.arena_bindings, &push, dispatch);
         Ok(())
     }
@@ -4884,7 +4850,6 @@ pub(crate) struct Qwen3Ops<'a> {
     shared_shaders: HashMap<Vec<u8>, usize>,
     weight_only_pipeline: usize,
     q4_0_weight_only_tiled: bool,
-    sequential_online: Option<usize>,
     rms_norm_fast_pipeline: usize,
     q8_tiled: bool,
     /// Which reduction order the F32 KV attention's value kernel uses.
@@ -5216,7 +5181,6 @@ impl<'a> Qwen3Ops<'a> {
             shared_shaders: HashMap::new(),
             weight_only_pipeline: WEIGHT_ONLY_MATMUL,
             q4_0_weight_only_tiled: false,
-            sequential_online: None,
             rms_norm_fast_pipeline: RMS_NORM,
             f32_kv_value_reduction: 0,
             f32_kv_score_reduction: 0,
@@ -10248,17 +10212,16 @@ fn matmul_rows_push(
                 32
             };
     }
-    if format == GpuWeightFormat::BF16 && bindings.weight_mode != GpuMatmulMode::RoundedBf16 {
-        push[1] = if crate::ops::has_avx2_fma() && n_in >= 8 {
-            8
-        } else if crate::ops::has_neon() && n_in >= 4 {
-            4
-        } else {
-            0
+    if format == GpuWeightFormat::BF16 {
+        push[1] = match bindings.weight_mode {
+            GpuMatmulMode::RoundedBf16 => 1,
+            // Two independent outputs per workgroup, each with a parallel
+            // tree over 32 lanes. No host SIMD requirement.
+            GpuMatmulMode::F32Activation => 32,
+            _ if crate::ops::has_avx2_fma() && n_in >= 8 => 8,
+            _ if crate::ops::has_neon() && n_in >= 4 => 4,
+            _ => 0,
         };
-    }
-    if format == GpuWeightFormat::BF16 && bindings.weight_mode == GpuMatmulMode::RoundedBf16 {
-        push[1] = 1;
     }
     // Raw-F32 affine input does not use Q8 stride; this slot carries code width.
     match format {
@@ -14409,14 +14372,6 @@ mod tests {
             OPERATOR_SHADER_NAMES[Q4_0_WEIGHT_ONLY_SMALL],
             "q4_0_weight_only_small"
         );
-        assert_eq!(
-            OPERATOR_SHADER_NAMES[ATTENTION_ONLINE_SEQUENTIAL],
-            "attention_online_sequential"
-        );
-        assert_eq!(
-            OPERATOR_SHADER_NAMES[ATTENTION_ONLINE_MULTI_SEQUENTIAL],
-            "attention_online_multi_sequential"
-        );
     }
 
     /// The aligned tier has to reproduce the CPU bit for bit, and no test
@@ -17991,6 +17946,8 @@ mod tests {
             (GpuMatmulMode::Dot, 5),
             (GpuMatmulMode::RoundedBf16, 3),
             (GpuMatmulMode::RoundedBf16, 5),
+            (GpuMatmulMode::F32Activation, 3),
+            (GpuMatmulMode::F32Activation, 5),
         ] {
             let format = BF16;
             let region = |offset, size| ArenaRegion { offset, size };
@@ -18019,6 +17976,8 @@ mod tests {
             )
             .unwrap();
             let expected = match (push[1], rows) {
+                (32, 3) => [8, 5, 9],
+                (32, 5) => [8, 5, 6],
                 (8, 3) => [8, 2, 9],
                 (4, 3) => [5, 1, 9],
                 (8, 5) => [8, 2, 6],

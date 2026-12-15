@@ -82,9 +82,6 @@ impl Workspace {
         };
         let mut graph = LinearGraph::new(context, layout.size, inv.count, inv.max_in, inv.max_out)?;
         let bf16 = matches!(dit.precision, Precision::Bf16);
-        if bf16 && dit.cfg.head_width() <= 128 {
-            graph.enable_sequential_online_sum()?;
-        }
         let rms = graph.add_shader(include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/shaders/bin/motubrain_rms.spv"
@@ -201,8 +198,6 @@ impl Workspace {
         Ok(())
     }
 
-    // The dot contract is decided for one original, untiled projection
-    // before batching invariant conditioning across sampling steps.
     fn bind(
         &mut self,
         m: &Matrix<'_>,
@@ -215,7 +210,7 @@ impl Workspace {
         }
         let binding = m.binding();
         let spec = binding
-            .graph_spec(rows, self.bf16)
+            .graph_spec()
             .map_err(|e| VulkanError::UnsupportedShape(e.to_string()))?;
         let start = self.profile.as_ref().map(|_| Instant::now());
         self.graph
