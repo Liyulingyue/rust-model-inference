@@ -691,6 +691,31 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
       **下一步要什么**：一条**可复现**的样本 —— 或者一台当年的机器（48 核 + NVIDIA L20）。
       本机（无独显）与 CI（lavapipe）都复现不出来；作者本机 2026-12-08 连跑 8 轮也没
       复现。⇒ 在拿到样本之前，这一条**不能算结案**。
+
+      **2026-12-15 补充：CI 的 vulkan job 里有一条**在 main 上也反复红**的步骤** ——
+      「Idol device attention agrees with the CPU kernel on Lavapipe」
+      （`models::idol::gpu::tests::device_attention_agrees_with_the_cpu_kernel_on_the_idol_shapes`）。
+      逐个 run 查（GitHub Actions API，`actions/runs?branch=main` + 每个 run 的 jobs）：
+
+      | main 的提交 | run | 该步骤 |
+      |---|---|---|
+      | #389 `90d8406` | 49305632095 | **failure** |
+      | #364 `d1e76ca` | 49243638810 | **failure** |
+      | #371 `82a4051` | 49433990151 | **failure** |
+      | #392 `c84f141` | 49437436677 | **failure** |
+      | #393 `4d314ef` | 49452979953 | success |
+      | #394 `e451414` | 49484642448 | success |
+      | #395 `4cd6a66` | 49485598367 | success |
+
+      ⇒ ⇒ **它在 main 上也红**，而且是**同一处**失败（该 job 后面的 17 步被跳过）⇒
+      ⇒ **不是某条分支的锅**，是这条步骤在 lavapipe 上**时绿时红**。
+      本机（x86_64 / lavapipe / 同一台机器）跑 CI 的那条命令
+      （`cargo test --locked --features vulkan --lib models::idol::gpu::tests::device_attention_agrees_with_the_cpu_kernel_on_the_idol_shapes -- --ignored --test-threads=1`）
+      ⇒ **2.52 s 通过**；CI 上同一步要 ~30 s ⇒ ⇒ **机器差异（CI runner 的 lavapipe 慢一个量级）**
+      是最可能的来源，但**成因未定**。
+      ⇒ **待做**：① 在 CI 上重跑该步骤，确认它会绿（绿 ⇒ 记为 flaky，红 ⇒ 要查它到底在比什么）；
+      ② 本条 TODO 的「满负载下 flaky」的清单里**点名它**（之前没点名，所以第一次撞上的人
+      会以为是自己那条分支的锅 —— 2026-12-15 的 #391 就是这样）。
       **需要复核**：
       - **需要在有独显的机器上复核 `dots::vocoder::tests::q8_convolution_…` 那次失败** ——
         本机（Intel 核显 + lavapipe，**无独显**）与 CI（lavapipe）都复现不出来；当年的

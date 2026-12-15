@@ -2457,7 +2457,7 @@ Idol、YuE2 都调它）⇒ ⇒ 修共享算子比在 EG2 里另写一份好。
 ### 4.31 EG2 视觉塔的 FFN：「81 GFLOPS 已经到顶」是错的 —— 病根是**串行的激活**
 
 **症状**：§4.30 之后，注意力不再是 CPU 侧最大头，剩下的是 FFN（每层 ~400 ms）。
-TODO-106 当时按算子量反推：3 × 2304 × 768 × 3072 × 2 ≈ **32.6 GFLOP/层**，
+TODO-108 当时按算子量反推：3 × 2304 × 768 × 3072 × 2 ≈ **32.6 GFLOP/层**，
 在 ~400 ms 里跑完 ⇒ **81 GFLOPS** ⇒ 相对 8 线程 AVX2 FMA 的理论峰值
 （8 lane × 2 flops × 8 核 × ~3 GHz ≈ 384 GFLOPS）只有 **21%** ⇒
 「已经接近上限，要提速得换算法而不是调循环」。
@@ -2535,7 +2535,7 @@ down 投影改读 `up_buf` —— llama 的 Gemma-2 分支也是这个约定）�
 
 **关联**：`src/models/embeddinggemma2/vision.rs`（Step h 的 GeGLU）、
 `src/ops/activation/gelu.rs`（`gelu_mul_inplace` / `gelu_mul_approx_inplace`）、
-[`TODO.md`](TODO.md) TODO-106（已更正）。
+[`TODO.md`](TODO.md) TODO-108（已更正）。
 
 ---
 

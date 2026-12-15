@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Re-check the EmbeddingGemma-2 device path on a host with a real GPU.
 #
-# TODO-105 asks for exactly this: the CPU path got faster (the vision tower's
+# TODO-107 asks for exactly this: the CPU path got faster (the vision tower's
 # attention 8.50 s -> 4.54 s, the FFN activation onto the pool), so the
 # device path's advantage has to be re-measured on a host with a real GPU.
 # Every device number recorded so far comes from either lavapipe (this
@@ -23,7 +23,7 @@
 #   IMAGE       a 768x768 PNG; if omitted, one is synthesised
 #   ROUNDS      timing rounds per mode (default 3)
 #
-# The numbers to compare against are in docs/develop/TODO.md (TODO-105) and
+# The numbers to compare against are in docs/develop/TODO.md (TODO-107) and
 # tools/oracle/pr169/README.md.
 set -euo pipefail
 
@@ -182,7 +182,7 @@ RMI_EMBEDDINGGEMMA_2="$model" cargo test --profile release-fast --features vulka
 cat <<'EOF'
 
 == what to compare this against ==
-  docs/develop/TODO.md (TODO-105) and tools/oracle/pr169/README.md hold the
+  docs/develop/TODO.md (TODO-107) and tools/oracle/pr169/README.md hold the
   recorded numbers; they were measured on a *different* host, so they are not
   this host's numbers. What this host's numbers have to reproduce is the
   *ordering* and the *ratios*:
