@@ -276,9 +276,7 @@ mod tests {
             let values: Vec<f32> = (0..n_tokens * row_stride)
                 .map(|i| ((i as f32) * 0.37).sin() * 3.0)
                 .collect();
-            let scores: Vec<f32> = (0..n_tokens)
-                .map(|i| (i as f32 * 0.11).cos())
-                .collect();
+            let scores: Vec<f32> = (0..n_tokens).map(|i| (i as f32 * 0.11).cos()).collect();
             let mut actual = vec![0.0f32; head_width];
             let mut expected = vec![0.0f32; head_width];
             attention_value_reduce(
