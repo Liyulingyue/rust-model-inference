@@ -946,13 +946,19 @@ K-quant 模型就会踩到 —— 而且踩到的是**错的数**。
 Vulkan 只保证 **16 KiB** 的 workgroup 内存（`maxComputeSharedMemorySize`），常见设备是
 32–48 KiB。主机在派发前会看这个上限：装不下就**拒绝**，让调用方退回 CPU。
 
-⇒ **门槛要按算子列，不能按家族估。** 仓库里 132 个 shader 模块，**11 个**超过 16 KiB：
-在线注意力的四个变体（21728 / 26880 / 47872 / 21728）、Qwen3.5 的 plain attention
-（16896）、Q8_0 tiled matmul 的六个变体（18432）。
+⇒ **门槛要按算子列，不能按家族估。** 仓库里 135 个 shader 模块，**12 个**超过 16 KiB：
+在线注意力的四个变体（21728 / 26880 / 47872 / 21728）、外接 KV 那一支（26816）、
+Qwen3.5 的 plain attention（16896）、Q8_0 tiled matmul 的六个变体（18432）。
 ⇒ **算子的 pipeline 是统一创建的**（`build_operator_pipelines` 一次性建全部），
 设备装不下某个 shader ⇒ **创建失败** ⇒ **整个设备路径死掉**，而不是那个算子优雅退回。
 ⇒ **共享数组是「声明」的**：shader 的 `shared float scores[4096]` 不管这次派发用不用
 那么多，**每次派发都要** ⇒ 门槛不能只看「这条路径用多少」。
+⇒ **不在算子表里的 shader 也要有门槛**：外接 F32 KV 的注意力走的是
+`attention_online_external.spv`，它是**按需加进 pipeline 表**的，不在
+`OPERATOR_SHADERS` 里 ⇒ `operator_workgroup_bytes` 按下标查不到它。
+它的门槛是 `online_external_shared_bytes`（`src/vulkan/ops.rs`），
+检查点在**建 pipeline 之前**（`ExternalKv::new`）—— 装不下就在建会话时明确拒绝，
+而不是让驱动的 pipeline 创建失败。
 
 ⇒ **没门槛的 shader 也要有交代**，否则「今天没踩到」会一直成立到有人踩到。
 新脚本 `scripts/shader-workgroup-memory.py` 从 SPIR-V 量出全表
