@@ -2155,7 +2155,7 @@ TODO-050（§4.26）修的是 `AukOptions`。**那一类到底还有没有别的
 
 - `scripts/default_audit.py` —— 列出所有有 `Default` 的类型及其 `Option` 字段；
   `--check` 模式把当前集合与**基线**比对，不一致就**报错并列出差集**。
-- 基线在脚本里（**137 条**），CI 的 `Rustfmt` job 多跑一步
+- 基线在脚本里（**141 条**，2026-12-15 起），CI 的 `Rustfmt` job 多跑一步
   `python3 scripts/default_audit.py --check` ⇒ **新增一个带 `Default` 的类型 ⇒ CI 红**
   ⇒ 下一个人必须先看一眼它的零值、再把判定写进基线。
 
@@ -2177,6 +2177,29 @@ cohere-asr-v2 的接入（#385 / #386）带来了一个新的带 `Default` 的�
 | `cohere_asr_v2::alignment::Alignment` | `words: []`、`unaligned: []`、`error: None` | **合法** —— 一条**空的对齐结果**（「没有词、没有未对齐项、没有出错」）。`error: None` 的含义是「没出错」，不是「未设置」⇒ 与 `AukOptions` 那一类无关 ✓ |
 
 ⇒ **判定必须写在文档里，不能只写进基线** —— 基线只是名单，它证明不了「有人看过」。
+
+#### 它又真红过一次（2026-12-15）：PaddleOCR-VL 的四个缓存类型
+
+#357（`1682de31`，PaddleOCR-VL-1.8 的元素识别）带来了**四个**带 `Default` 的类型
+⇒ **`main` 自己就把这个检查弄红了** ⇒ ⇒ **所有还开着的 PR 的 `Rustfmt` job 都跟着红**
+（CI 跑的是 PR 与 main 的**合并结果**）⇒ ⇒ 那四个类型的判定：
+
+| 类型 | 零值 | 判定 |
+|---|---|---|
+| `paddleocr_vl::decoder::Cache` | `k: []`、`v: []` | **合法** —— 一条**空的 KV 缓存**（「这一层还没写入任何 key/value」）⇒ 零值就是「还没有」 ✓ |
+| `paddleocr_vl::decoder::DeviceCache` | `decoder: None` | **合法** —— 「**还没建设备端的解码器**」⇒ `None` 的含义是「没建」，不是「未设置」⇒ 与 `AukOptions` 那一类无关 ✓ |
+| `paddleocr_vl::mod::RequestCache` | 两个设备缓存都空 | **合法** —— 「**这次请求还没占设备**」✓ |
+| `paddleocr_vl::vision::DeviceCache` | `graph: None` | **合法** —— 「**还没建设备端的图**」✓ |
+
+⇒ 四条都是「**还没建 / 还没有**」那一类 ⇒ 零值就是这一类的正确值 ✓
+⇒ 基线从 137 条变成 **141 条**。
+
+⇒ **顺带一条流程上的教训**：#357 合并时**它自己的 PR 是绿的**（CI 跑的是「PR 头 × 当时的
+main」的合并结果，那时 main 还没有 paddleocr 的类型 ⇒ 检查看不到它们）⇒ **检查只看得见
+「合并结果」** ⇒ **一个 PR 把新类型带进 main 的那一刻，检查才变红** ⇒ ⇒
+**「CI 绿」不等于「检查过了」**：带着 `Default` 的新类型合进 main 之后，
+**下一个 PR 会替它红** ⇒ 所以那一步必须自己先跑一遍
+`python3 scripts/default_audit.py --check`。
 
 > **这个脚本自己先出过一次错，值得记下来**：第一版用
 > `attrs.split(",")` 判断 derive 里有没有 `Default`，而**逗号后面的空格也在切分结果里**
