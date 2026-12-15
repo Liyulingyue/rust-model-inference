@@ -305,6 +305,19 @@ impl GpuLinear {
                 Arc::clone(&state.as_ref().unwrap().runtime)
             };
             self.remember_weight(&runtime, weight, spec, n_in, n_out);
+            // The lock covers the **whole** matmul, and it has to: the
+            // runtime has one arena, and the activation, the scratch and
+            // the output all live in it. Two projections of the same shape
+            // that ran at once would write into the same output region and
+            // read each other's numbers back -- a silent wrong answer, not
+            // a failure.
+            //
+            // Narrowing the lock would need the arena to have a slot per
+            // concurrent projection: not only the output but the
+            // activation and the scratch as well. That is the recipe if
+            // the concurrency is ever needed; today nothing asks for it
+            // (the server serializes whole requests and a layer's
+            // projections run one after another on the calling thread).
             let mut runtime = runtime.lock().map_err(|_| {
                 crate::vulkan::VulkanError::InitFailed("shared linear runtime poisoned".into())
             })?;
@@ -2020,6 +2033,100 @@ mod tests {
         let second = GpuLinear::default();
         assert!(second.try_matmul(&weight_b, spec, &input, &mut output_b, n_in, n_out, rows));
         assert_eq!(shared_linear_creations_for_test(), 1);
+    }
+
+    /// Two projections of the same shape share one runtime, and the runtime
+    /// has one arena. The lock over the runtime therefore covers the whole
+    /// matmul, and that lock is what keeps the two apart: the activation,
+    /// the scratch and the output all live in the shared arena, so a lock
+    /// that covered only the dispatch would let the two write into the
+    /// same output region and read each other's numbers back.
+    ///
+    /// The failure is a **silent wrong answer**, not an error, so the test
+    /// checks the numbers rather than the status: each thread projects
+    /// with its own weight and has to get its own product. The two
+    /// threads start together on purpose -- without the overlap the test
+    /// would pass even with a lock that covered nothing.
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn same_shape_projections_from_two_threads_keep_their_own_numbers() {
+        crate::ops::float::enable_gpu();
+        if crate::ops::get_vulkan_context().is_none() {
+            eprintln!("no vulkan context; skip");
+            return;
+        }
+        reset_shared_linear_runtimes_for_test();
+        let (n_in, n_out, rows) = (128, 512, 64);
+        // The two weights differ, so a projection that read the other's
+        // numbers would show it.
+        let spec = GpuMatmulSpec {
+            format: GpuWeightFormat::F32,
+            mode: crate::vulkan::ops::GpuMatmulMode::Prepared,
+        };
+        // F32 weights of a constant value: the product is the input sum
+        // times that value, and a constant matrix is its own transpose, so
+        // the prepared path's transposed upload does not change it.
+        let input = vec![1.0f32; rows * n_in];
+        let weight_one: Vec<u8> = bytemuck::cast_slice(&vec![1.0f32; n_in * n_out]).to_vec();
+        let weight_two: Vec<u8> = bytemuck::cast_slice(&vec![2.0f32; n_in * n_out]).to_vec();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let run = |weight: Vec<u8>| {
+            let input = input.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                // The unit-test GPU request is thread-scoped, so a thread
+                // that does not ask for the device falls back to the CPU
+                // and the projection never reaches the device at all.
+                // The scope itself is not taken here: it belongs to the
+                // test thread, and taking it in a worker would block
+                // every later GPU test.
+                crate::ops::float::set_thread_gpu_requested(true);
+                let mut output = vec![0.0f32; rows * n_out];
+                let linear = GpuLinear::default();
+                barrier.wait();
+                assert!(linear.try_matmul(&weight, spec, &input, &mut output, n_in, n_out, rows));
+                output
+            })
+        };
+        // A few rounds: the two only corrupt each other if they really
+        // overlap, and a lock that covered nothing would overlap only
+        // sometimes.
+        const ROUNDS: usize = 4;
+        for round in 0..ROUNDS {
+            let first = run(weight_one.clone());
+            let second = run(weight_two.clone());
+            let output_one = first.join().expect("the first thread finished");
+            let output_two = second.join().expect("the second thread finished");
+            // One times the input sum, two times it: the two must not have
+            // mixed, and neither may have read the other's numbers.
+            for value in &output_one {
+                assert!(
+                    (*value - n_in as f32).abs() <= 1e-3,
+                    "round {round}: the first projection got {value} instead of {}",
+                    n_in as f32
+                );
+            }
+            for value in &output_two {
+                assert!(
+                    (*value - 2.0 * n_in as f32).abs() <= 1e-3,
+                    "round {round}: the second projection got {value} instead of {}",
+                    2.0 * n_in as f32
+                );
+            }
+        }
+        // The hazard is only there when the two share one runtime and one
+        // arena. If they had separate runtimes the test would pass without
+        // anything being at stake: two creations per round would mean the
+        // two did not share.
+        //
+        // The count is one per round, not one overall: the cache holds a
+        // weak reference, so the runtime dies with the last user and the
+        // next round builds a new one.
+        assert_eq!(
+            shared_linear_creations_for_test(),
+            ROUNDS,
+            "the two projections did not share one runtime per round, so the test proved nothing"
+        );
     }
 }
 

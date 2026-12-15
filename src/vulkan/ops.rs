@@ -4642,12 +4642,7 @@ impl<'a> Qwen3Ops<'a> {
                 "Vulkan arena exceeds max_storage_buffer_range".into(),
             ));
         }
-        let descriptor_capacity = descriptor_capacity.max(1);
-        let descriptor_count = descriptor_capacity
-            .checked_mul(4)
-            .and_then(|count| u32::try_from(count).ok())
-            .ok_or(VulkanError::OutOfMemory)?;
-        let max_sets = u32::try_from(descriptor_capacity).map_err(|_| VulkanError::OutOfMemory)?;
+        let (max_sets, descriptor_count) = descriptor_pool_counts(descriptor_capacity)?;
         // The operator pipelines belong to the device, not to one arena, and
         // every projection used to build a fresh set. That put a freshly
         // compiled pipeline in front of the very first dispatch, and a
@@ -4668,6 +4663,12 @@ impl<'a> Qwen3Ops<'a> {
                 }
             };
 
+        // Every descriptor set of the operator layout takes one storage
+        // buffer descriptor per binding, so the pool needs that many per
+        // set. Sizing it any lower does not fail loudly: the allocation
+        // succeeds and the **write** of the descriptors is what runs out,
+        // which ash does not report -- the set would then be read with
+        // stale buffers and the projection would return wrong numbers.
         let pool_sizes = [vk::DescriptorPoolSize {
             ty: vk::DescriptorType::STORAGE_BUFFER,
             descriptor_count,
@@ -8742,6 +8743,44 @@ fn allocate_bindings(
     allocate_bindings_ranges(context, descriptor_pool, arena, &ranges, formats)
 }
 
+/// The counts a descriptor pool of `capacity` sets needs.
+///
+/// Every set of the operator layout takes one storage buffer descriptor
+/// per binding, so the pool needs that many per set. The layout and the
+/// pool are sized from the same constant
+/// (`crate::vulkan::DESCRIPTOR_BINDINGS_PER_SET`), so they cannot drift.
+fn descriptor_pool_counts(capacity: usize) -> Result<(u32, u32), VulkanError> {
+    let capacity = capacity.max(1);
+    let descriptors = capacity
+        .checked_mul(crate::vulkan::DESCRIPTOR_BINDINGS_PER_SET)
+        .and_then(|count| u32::try_from(count).ok())
+        .ok_or(VulkanError::OutOfMemory)?;
+    let sets = u32::try_from(capacity).map_err(|_| VulkanError::OutOfMemory)?;
+    Ok((sets, descriptors))
+}
+
+/// The error a failed descriptor allocation carries.
+///
+/// A pool with no set left is a **capacity** problem, not a broken device:
+/// the operator that needed the set can fall back to the CPU while the
+/// rest of the device path keeps running. Reporting it as an init
+/// failure instead took the whole device path down -- the caller treats
+/// anything that is not an unsupported shape as a device that has to be
+/// switched off for the rest of the process.
+///
+/// The shared linear runtime is what makes the difference visible: it
+/// puts one pool behind every weight of a shape, so the pool is the
+/// first thing that runs out when a model has many weights of one shape.
+/// The per-weight runtimes it replaced had a pool of their own, sized
+/// for the one weight they held.
+fn descriptor_allocation_error(error: vk::Result) -> VulkanError {
+    if error == vk::Result::ERROR_OUT_OF_POOL_MEMORY || error == vk::Result::ERROR_FRAGMENTED_POOL {
+        VulkanError::UnsupportedShape(format!("the descriptor pool is exhausted ({error})"))
+    } else {
+        VulkanError::InitFailed(error.to_string())
+    }
+}
+
 fn allocate_bindings_ranges(
     context: &VulkanContext,
     descriptor_pool: vk::DescriptorPool,
@@ -8772,7 +8811,7 @@ fn allocate_bindings_ranges(
                     .descriptor_pool(descriptor_pool)
                     .set_layouts(&layouts),
             )
-            .map_err(|error| VulkanError::InitFailed(error.to_string()))?[0]
+            .map_err(descriptor_allocation_error)?[0]
     };
     let mut infos = [vk::DescriptorBufferInfo {
         buffer: arena.buffer,
@@ -18137,5 +18176,76 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0f32, f32::max);
         assert!(error < 1e-5, "swiglu drifted by {error:e}");
+    }
+    /// A descriptor pool that runs out has to stay a local problem.
+    ///
+    /// The shared linear runtime puts one pool behind every weight of a
+    /// shape, so the pool is what runs out when a model has many weights
+    /// of one shape. When that happened the caller saw an init failure,
+    /// and the caller treats anything that is not an unsupported shape as
+    /// a device that has to be switched off: one shape's pool ran out and
+    /// the whole device path went down for the rest of the process.
+    ///
+    /// The pool is sized so that this cannot happen -- see
+    /// `the_descriptor_pool_covers_every_binding_of_a_set` -- but the
+    /// mapping is still the right one: a pool that has no set left is a
+    /// capacity problem, and the operator that needed the set can fall
+    /// back to the CPU while the rest of the device path keeps running.
+    #[test]
+    fn a_descriptor_pool_without_a_set_declines_the_operator_not_the_device() {
+        use super::*;
+        assert!(
+            matches!(
+                descriptor_allocation_error(vk::Result::ERROR_OUT_OF_POOL_MEMORY),
+                VulkanError::UnsupportedShape(_)
+            ),
+            "an exhausted descriptor pool has to decline the operator"
+        );
+        assert!(
+            matches!(
+                descriptor_allocation_error(vk::Result::ERROR_FRAGMENTED_POOL),
+                VulkanError::UnsupportedShape(_)
+            ),
+            "a fragmented descriptor pool has to decline the operator"
+        );
+        // A device that is really broken still has to be reported as one.
+        assert!(matches!(
+            descriptor_allocation_error(vk::Result::ERROR_DEVICE_LOST),
+            VulkanError::InitFailed(_)
+        ));
+        assert!(matches!(
+            descriptor_allocation_error(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY),
+            VulkanError::InitFailed(_)
+        ));
+    }
+
+    /// The descriptor pool has to hold one descriptor per binding per set.
+    ///
+    /// The operator layout has four storage buffer bindings, so a set
+    /// takes four descriptors and the pool needs four per set. Sizing it
+    /// lower does not fail loudly: the allocation succeeds and the
+    /// **write** of the descriptors is what runs out -- and ash does not
+    /// report the write's error, so the set would be read with stale
+    /// buffers and the projection would return wrong numbers.
+    ///
+    /// The layout is generated from the same constant, so the two cannot
+    /// drift; the test pins the number the shaders use.
+    #[test]
+    fn the_descriptor_pool_covers_every_binding_of_a_set() {
+        use super::*;
+        assert_eq!(
+            crate::vulkan::DESCRIPTOR_BINDINGS_PER_SET,
+            4,
+            "the operator descriptor set layout has four bindings"
+        );
+        for capacity in [1usize, 2, 8, 256] {
+            let (sets, descriptors) = descriptor_pool_counts(capacity).expect("pool counts");
+            assert_eq!(sets as usize, capacity);
+            assert_eq!(
+                descriptors as usize,
+                capacity * crate::vulkan::DESCRIPTOR_BINDINGS_PER_SET,
+                "a pool of {capacity} sets does not cover the layout's bindings"
+            );
+        }
     }
 }

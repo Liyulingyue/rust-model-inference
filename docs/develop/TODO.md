@@ -570,14 +570,20 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       （`BatchedLinearRuntime::with_output_slots` + `run_group_gpu` 已支持一层的多个 matmul
       进一个 command buffer）与激活常驻。另外本机 GPU 对 9B 文本塔反而慢 2 倍
       （dispatch 开销占比高），批量/长上下文才是 GPU 的强项。
-- [~] **共享 linear runtime 的两个口子：描述符池耗尽会关掉整个设备路径，同形状并发被串行化** —
-      TODO-049 把 `GpuLinear` 的 runtime 缓存从「按权重指针」改成「按形状」进程级共享之后，
-      **新出现**两个约束，现在没人管：① 描述符容量写死 256，同形状权重超过它时
-      `allocate_descriptor_sets` 失败 → `mark_gpu_broken` ⇒ **整个进程的设备路径被关掉**
-      （而不只是那个形状退回 CPU）；② 同形状的投影共用一个 runtime，并发时被串行化
-      （正确性没问题，锁持有到 matmul 结束，但并发度没了）。
-      今天的模型离第一个口子还远（视觉塔约 32 个/形状、EG2 约 6 个/形状），但这是共享算子的
-      入口。PR #342 在这两个口子补上之前按 draft 留着。
+- [x] **共享 linear runtime 的两个口子：描述符池耗尽会关掉整个设备路径，同形状并发被串行化** —
+      2026-12-15 结案。①「池满」与「设备坏了」按 Vulkan 错误码分开：池错误走局部的
+      decline（该形状退回 CPU，设备无恙），其余仍 `mark_gpu_broken`；operator layout 的
+      binding 数与池的 descriptor 数由**同一个常量**生成（漂移不可能），测试钉住。
+      **原条目写的触发条件不成立** —— 自家的容量检查先返回 `UnsupportedShape`，
+      而池是算准的（`descriptor_count = 容量 × binding 数`），抽不干。顺带查出更隐蔽的
+      一条：ash 的 `update_descriptor_sets` 丢弃 VkResult ⇒ 池不足若发生在**写**阶段，
+      错误会被静默吞掉、投影返回错数。
+      ②**接受串行，不恢复并发**：今天没有并发调用者（12 个调用点都在请求的调用线程上、
+      同层投影顺序跑、pool 只并行 CPU 兜底），服务端每个 GPU 路由都拿
+      `Semaphore::new(1)` 的闸门，而设备侧本来就是全局串行的（一个命令缓冲、
+      `context.mutex`）。恢复它要给**整个 arena** 按 slot 切（激活与 scratch 也共享，
+      不只输出区），以 ZDT 的形状算是每个 slot 约 21.8 MB，收益为零。改为把「锁是承重的」
+      钉住：并发压力测试（两个线程同形状投影，各自的数必须是自己那份）+ 代码注释。
       详见 [TODO-104](#todo-104-共享-linear-runtime-的两个口子描述符池耗尽会关掉整个设备路径同形状并发被串行化)。
 - [ ] **讨论：MemoryArena 与 BlockAllocator 组合**
 - [ ] **讨论：GPU 后端架构设计** — Vulkan / wgpu / CUDA 等多后端抽象
@@ -3190,8 +3196,9 @@ if state.as_ref().is_none_or(|cached| {
   在这块 NVIDIA 卡上远没有 aarch64 的 213 ms/次那么贵，runtime 创建不是这里的瓶颈。
   `27.6 s → ~2 s` 是 aarch64 的观察，不能外推到这张卡。
 - 未做：第 4 条 fence 批处理；EG2 的 before/after 和 aarch64 复测仍未做。
-  共享 runtime 在并发 `Weight` 上的压力测试和 descriptor capacity 耗尽的回退策略
-  仍需补。
+- 2026-12-15：共享 runtime 的两个口子（并发 `Weight` 的压力测试、descriptor
+  capacity 耗尽的回退策略）已收，见 [TODO-104](#todo-104-共享-linear-runtime-的两个口子描述符池耗尽会关掉整个设备路径同形状并发被串行化)
+  —— **并发那条决定的是「接受串行」而不是恢复并发**，依据与配方都在那条里。
 
 **待办**：
 
@@ -5734,41 +5741,78 @@ CLI/HTTP 结果；没有“只有 attention 测过”的空白。
 
 ### TODO-104: 共享 linear runtime 的两个口子：描述符池耗尽会关掉整个设备路径，同形状并发被串行化
 
-**状态：未做**（TODO-049 的收尾项；PR #342 在这两个口子补上之前按 draft 留着。）
-
-**背景**：TODO-049 把 `GpuLinear` 的 runtime 缓存从「按权重指针」改成「按形状」进程级共享
-（`LinearRuntimeKey` + `Weak<Mutex<BatchedLinearRuntime>>`）。这条记的是共享之后**新出现**
-的两个口子 —— 不是实现错了，是共享本身带来的约束，现在没人管。
+**状态：已结案（2026-12-15）** —— 两个口子都收了，但**收的方式与原条目写的不同**，而且
+原条目对其中一个的事实判断是错的，先更正：
 
 #### 口子 1：描述符池耗尽会把整个进程的设备路径关掉
 
-共享 runtime 的描述符容量是写死的 `SHARED_LINEAR_DESCRIPTOR_CAPACITY = 256`
-（`src/ops/kernel/vulkan.rs`）。同一个形状的权重超过这个数时，`allocate_descriptor_sets`
-失败 → `VulkanError::InitFailed` → `try_vulkan_rows` 的 `Err(error)` 分支 →
-`mark_gpu_broken(...)` ⇒ **设备路径对整个进程失效**（之后所有投影都退回 CPU），
-而不是只让那个形状退回。
+**原条目写的触发条件不成立**：同形状的权重超过容量时**先**撞上仓库自己的容量检查，
+不是驱动的池耗尽。`reserve_descriptor()`（`src/vulkan/ops.rs`）在容量满时先回收
+grouped 的 set，再返回 `UnsupportedShape` ⇒ **已经是局部的 decline**（那个形状退回
+CPU，设备无恙）。
 
-今天的模型都离得远（视觉塔约 32 个/形状、EG2 约 6 个/形状），但这是**共享算子的入口**，
-下一个调用方就可能踩到；而「整台设备的路径被一个形状拖死」这个后果，比「这个形状退回
-CPU」严重得多。
+而且**池是算准的**：`descriptor_count = 容量 × 每个 set 的 binding 数`、
+`max_sets = 容量`（`descriptor_pool_counts`），每个 set 正好 4 个 storage buffer
+binding ⇒ 自家容量检查先触发，池本身不会被抽干。
 
-**待做**：把「池子满了」与「设备真的坏了」分开 —— 前者走已有的 decline 分支
-（`UnsupportedShape` → 退回 CPU 并打一行 trace），后者才 `mark_gpu_broken`。
-补一条夹具：同形状权重超过容量时，投影退回 CPU 且**结果不变**，且**其它形状仍在设备上**
-（这是现在做不到的）。
+**但那条后果链是真的**：`allocate_descriptor_sets` 失败 ⇒ `VulkanError::InitFailed`
+⇒ `try_vulkan_rows` 的 `Err(error)` 分支 ⇒ `mark_gpu_broken` ⇒ 设备路径对整个进程
+失效。触发条件不可达，不等于后果不成立 —— 换个调用方、或者哪天把容量检查改松了，
+它就是活的。
+
+**还挖出一条更隐蔽的**：ash 0.37 的 `update_descriptor_sets` **丢弃 VkResult**
+（返回 `()`）。Vulkan 规范允许「分配成功、**写**描述符时才发现池不足」
+（`VK_ERROR_OUT_OF_POOL_MEMORY` / `VK_ERROR_FRAGMENTED_POOL`），而这个错误在本层
+**根本看不见** ⇒ set 会带着旧 buffer 被读 ⇒ **投影返回错的数，且没有任何报错**。
+比「杀掉设备路径」更危险。
+
+**做了什么**：
+
+* 「池子满了」与「设备真的坏了」分开：按 **Vulkan 错误码**（不是消息）把两个池错误
+  映射成 `UnsupportedShape`（局部的 decline），其余仍是 `InitFailed`
+  （`descriptor_allocation_error`）。复用 `UnsupportedShape` 而不是加新变体：
+  仓库里已有十几处特判它，加变体漏一处就正好复现要修的那个 bug。
+* **单一真相源**：operator layout 的 binding 数由 `DESCRIPTOR_BINDINGS_PER_SET`
+  生成，池的 descriptor 数按同一个常量算 ⇒ 两者不可能漂移。测试
+  `the_descriptor_pool_covers_every_binding_of_a_set` 钉住这个数。
+* 测试 `a_descriptor_pool_without_a_set_declines_the_operator_not_the_device`：
+  池错误 ⇒ 局部 decline；`ERROR_DEVICE_LOST` / `ERROR_OUT_OF_DEVICE_MEMORY`
+  ⇒ 仍然是设备坏了。
+
+**没法做的**：一条「同形状权重超过容量 ⇒ 退回 CPU 且结果不变、其它形状仍在设备上」
+的端到端夹具。**两个驱动都不 enforcing 池的容量** —— Lavapipe 与 NVIDIA 都在
+`max_sets(1)` 的池上发出了三个 set，在 `descriptor_count: 1` 而 layout 有 4 个
+binding 的池上也照样发 ⇒ 这条路径在本机与 CI 上都造不出来。端到端的那一半由上面
+的「池算准了 + layout 与池同源」来保证。
 
 #### 口子 2：同形状的并发投影被串行化
 
-共享 runtime 是进程级的，同形状的权重共用一个 arena 与一个描述符池。
-**正确性没问题** —— `runtime.lock()` 在整个 matmul 期间持有，所以并发调用不会串数据。
-但**并发度没了**：旧代码每个权重一份 runtime，两个权重可以同时投影；现在同形状的两个
-投影排队。HTTP 服务端并发处理两个同形状请求时会撞上。
+**决定：接受串行，不恢复并发。** 依据是三条：
 
-**待做**：补并发压测（多线程同时投影同形状的多个权重）：结果逐位不变、无死锁，
-并量化串行化对服务端并发的代价。若代价不可接受，再想分池（按形状分几个 runtime，
-而不是全进程一个）。
+1. **今天没有并发调用者**。12 个 `try_vulkan_rows` 调用点全在请求的调用线程上；
+   同一层的多个投影（`src/ops/kernel/mod.rs` 的 `map`）是**顺序**跑的 ——
+   `pool.compute` 在它外面，pool 只并行 CPU 兜底。
+2. **服务端本来就不并发**：每个 GPU 路由都拿 `generation_slot`
+   （`Semaphore::new(1)`），PaddleOCR-VL 的元素识别路由
+   （`src/app/server/element_recognition.rs`）也在内 ⇒ 两个同形状请求不会同时在飞。
+3. **设备侧本来就是全局串行的**：全仓库一个命令缓冲、一个队列，
+   `TokenCommands::begin` 持有 `context.mutex` 到录制结束，且同一线程不能持两个
+   ⇒ 就算有并发，丢掉的也只是 host 侧 memcpy 与设备计算的重叠。
 
-**验收**：两条都有 `#[ignore]` 的测试；描述符耗尽的那条还要断言**其它形状仍在设备上**。
+**恢复并发的代价**：要恢复得把**整个 arena** 按 slot 切 —— 激活、q8 scratch、
+scales、sums、输出**五个区都共享**，不是只加一个 output slot。以 ZDT 那组形状
+（1034×1280×3840）算，**每个 slot 约 21.8 MB**（6 个形状加一个 slot ≈ +131 MB，
+是 2.14 GB 显存收益的 6%），还要改 layout、加 slot 预留机制；风险是 slot 分配错了
+**静默算错数**。收益是零（今天没有并发调用者）⇒ 不做。
 
-**关联**：TODO-049、PR #342、`src/ops/kernel/vulkan.rs`（`GpuLinear` / `shared_linear_runtime`）、
-`src/vulkan/ops.rs`（`BatchedLinearRuntime::matmul_rows` → `allocate_bindings`）。
+**做了什么**：把「锁是承重的」这件事钉住 ——
+`same_shape_projections_from_two_threads_keep_their_own_numbers`：两个线程各拿一个
+**同形状**权重同时投影（barrier 同步起跑），各自的数必须是自己那份
+（错了是**静默的错数**，不是报错）；并断言两线程**确实共享一个 runtime**
+（每轮一个；不共享时计数翻倍 ⇒ 断言变红 ⇒ 灵敏度已验）。
+锁的范围（整个 matmul）与原因写在代码注释里。
+
+**关联**：TODO-049、PR #342、`src/ops/kernel/vulkan.rs`（`GpuLinear` /
+`shared_linear_runtime`）、`src/vulkan/ops.rs`（`BatchedLinearRuntime::matmul_rows`
+→ `allocate_bindings_ranges`）。
+
