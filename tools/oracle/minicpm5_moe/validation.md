@@ -2,9 +2,89 @@
 
 The real-weight runs used an Apple M4 with 16 GiB RAM, macOS 27.2.1, and model files on external storage. The CPU reference used llama.cpp `e18d1b21505423004e48b85403e3c699407e97c1` built with Apple Clang 21. The build enabled native CPU SIMD and disabled Accelerate, BLAS, Metal and weight repacking. The [current HTTP measurements](#current-server-performance) and [resident coverage](#resident-vulkan) use `release` with `parity-trace,vulkan`. Earlier runs use `release-fast` unless otherwise indicated. [Reproduction commands](README.md)
 
-**Experimental.** All 31 local exports completed the resident Vulkan CLI run without a timeout. The [packed chat tests](#resident-weight-sweep) matched 24 of 28 greedy sequences. All three [floating-point exports](#floating-point-exports) matched both raw token IDs. The full-vocabulary comparisons against stock llama.cpp exceeded the original tolerances. The [diagnostic runs](#numerical-diagnosis) report the effect of a common expert tie rule separately.
+**Experimental.** All 31 local exports completed the resident Vulkan CLI run without a timeout. The [packed chat tests](#packed-exports-with-native-activations) matched 26 of 28 greedy sequences. All three [floating-point exports](#floating-point-results-with-native-activations) matched both raw token IDs. The full-vocabulary comparisons against stock llama.cpp exceeded the original tolerances. The [diagnostic runs](#numerical-diagnosis) report the effect of a common expert tie rule separately.
 
-On the [final Q4_K_M server run](#final-runtime), Vulkan delivered the first text sooner and CPU finished the 64-token response sooner. The [submission counts](#submissions-and-traffic) and [expert reuse figures](#weight-reuse-in-a-prompt-and-in-decode) explain why the prefill and decode results differ.
+On the [Q4_K_M run with native activations](#native-activation-timings), Vulkan delivered the first text sooner and CPU finished the 64-token response sooner. The [submission counts](#submissions-and-traffic) and [expert reuse figures](#weight-reuse-in-a-prompt-and-in-decode) explain why the prefill and decode results differ.
+
+## Native activation checks
+
+The MiniCPM5 Vulkan graph and host-scheduled GPU expert executor opt into native Q8 scale arithmetic and SwiGLU. The short attention kernel uses native exponentials, a maximum shift, and F32 normalization before value accumulation. The router uses native sigmoid and F32 sums. Its bias affects ranking only. Paired K projections allow fused multiply-add. IQ2_XXS no longer selects a GPU reduction by looking for an ARM dot-product instruction. The CPU uses the ordinary visible-length softmax for all projection formats.
+
+[Operator tests and their acceptance criteria](README.md#what-the-checks-measure) compare results on identical inputs. The checker now rejects non-finite values on either side. Additional tests cover the sign of the first maximum, all-zero blocks, Q8 reconstruction, near-halfway inputs, SiLU saturation, attention with large finite values and normalized expert weights. Packed IDs and status flags remain integer data even where the transfer buffer is typed as F32. The common sampler still handles a draw close to a probability boundary by replaying that draw on the host.
+
+The MoltenVK tests passed all 39 focused checks with the default settings and all 39 with `RUST_GPU_TILED=0 RUST_GPU_DP4A=0`. On the default run, the native SwiGLU fixture had maximum absolute error 5.96e-8. The 20-format selected projection tests measured up to 1.221e-4 absolute error. Across shared-input projection groups, the largest absolute error was 0.003906 and the largest relative error was 1.518e-5. Those maxima can occur at different elements. Each element passed its combined absolute and relative bound.
+
+The default library passed 2,271 tests with 156 ignored. Removing the ARM-only diagnostic also removed its batch-order test. The Vulkan library passed 2,454 with 400 ignored. Its six failures matched the names on upstream `b8317e4` (two Z-Image, one Gemma4 and three Nemotron-H tests). All 38 Python oracle and converter checks passed, including malformed logit rows and a JEV answer inconsistent with its own scores. All 11 rebuilt SPIR-V modules passed `spirv-val` and all 315 manifest entries verified. Logs under `target/minicpm5-oracle/lossy/` include `normal.log`, `untiled.log`, `full-cpu.log`, `full-vk.log`, `python.log` and `shaders.log`.
+
+### Release results on 5ad83f5
+
+Official Q4_K_M with stock llama.cpp, four threads, batch 8 and F32 KV unless stated. The unmodified full-vocabulary bounds are independent of the operator tests. All prompts matched. The reference top token ranked first on every row below.
+
+| Backend | Fixture | Greedy IDs on both sides | Max RMSE | Min cosine |
+| --- | --- | --- | ---: | ---: |
+| CPU | Chat | 531, 33, 6093, 33 | 0.276899 | 0.986963 |
+| CPU | Raw | 242, 42, 130063, 242 | 0.304931 | 0.991551 |
+| Resident Vulkan | Chat | 531, 33, 6093, 33 | 0.305732 | 0.984663 |
+| Resident Vulkan | Raw | 242, 42, 130063, 242 | 0.369703 | 0.986184 |
+| Resident Vulkan | 1,068-token prompt, F16 KV, batch 64 | 129968, 1497 | 0.244905 | 0.996229 |
+
+The earlier raw Vulkan divergence at the third token did not recur. All five full-logit comparisons still exceeded tolerance. On CPU and Vulkan, CLI, JSON and SSE agreed on chat, the overflow request returned HTTP 400, and single and grouped JEV choices matched the reference and the native scores. The largest JEV probability differences on CLI were 0.031091 on CPU and 0.001385 on Vulkan. The XML call and continuation passed over both JSON and SSE on both backends with F16 KV. Receipts under `target/minicpm5-oracle/lossy/` are `cpu`, `vulkan`, `long`, `tools-cpu` and `tools-vulkan`.
+
+On the separate IQ2_XXS prompt `A` with F16 KV, resident Vulkan matched both reference IDs `[80942,7614]`. CPU now chose `[80942,455]` where the earlier build matched. At step two the CPU top-two margin was 0.0160 and token 7614 ranked fourth. Host-scheduled Vulkan chose `[7829,7069]`. The first reference token ranked second there. The second step was compared with a replay of the actual prefix. All three runs exceeded the numerical bounds. See `lossy/release-iq2-raw/summary.json`.
+
+The IQ2_XXS CPU replay compared releases `8111358` and `5ad83f5` with identical weights, prompt and F16 KV. On the second prompt token the first observed change was layer 0 attention, maximum absolute error 1.192e-7. The layer 2 FFN output reached relative L2 1.038e-4. At layer 6 expert 138 replaced 55, the first change in the selected set. This is consistent with small changes in softmax growing across quantized projections and routing. On the new release, batch sizes 1 and 8 gave the same 236 captured rows across three input positions. See `lossy/iq2-cpu-diag`. These observations leave the model-level discrepancy open.
+
+The same releases also ran Qwen3-0.6B Q8_0 (24 CPU and 4 Vulkan rows) and MiniCPM5-1B F16 (22 CPU chat and 26 CPU raw rows). All text and token IDs agreed. All 76 logit rows passed `1e-5 + 1e-4 × abs(reference)` with maximum observed absolute error zero. See `lossy/release-regression/summary.json`.
+
+### Floating-point results with native activations
+
+All four resident runs used F32 KV and the two-step raw fixture. Both IDs `[242,42]` agreed with stock llama.cpp. None passed all the stock logit limits. Local BF16 and publisher BF16 had the same worst RMSE. The last column uses an extra reference probe with expert-ID ordering for exact score ties. This diagnostic never changes native execution.
+
+| Weight file | Worst RMSE vs stock | Worst RMSE vs Rust CPU | Worst RMSE vs tie diagnostic |
+| --- | ---: | ---: | ---: |
+| F16 | 0.00044433 | 5.1316e-06 | 1.0974e-05 |
+| F32 | 0.00044144 | 1.1255e-05 | 2.1895e-05 |
+| BF16 | 0.14815 | — | — |
+| BF16-official | 0.14815 | 0.24184 | — |
+
+F16 and F32 passed both supplementary comparisons. Publisher BF16 exceeded the Rust CPU comparison bounds. Receipts are in `lossy/float-matrix/<format>/summary.json` and `lossy/float-matrix/ties.json`. See also the [earlier floating-point runs](#floating-point-exports).
+
+### Packed exports with native activations
+
+All 28 local packed exports completed resident CLI inference on `5ad83f5`. The files, pinned reference and settings match the [earlier sweep](#resident-weight-sweep). The CPU and host scheduler were outside this sweep. The prompt IDs matched for all files. Q4_0 used four decode steps and the other files used two. Each row compares the same history, including replay of the actual first token when it differed.
+
+Greedy agreement increased from 24 to 26 files. Q4_K_M and Q5_K_M now agree on both tokens. IQ1_M and IQ1_S still differ. All 58 reference winners were in the native top five. None of the 28 exports met all full-logit bounds. Error did not uniformly improve. For example, the worst IQ2_XXS chat RMSE rose from 0.913994 to 2.026957 despite unchanged greedy tokens. The local receipts are `lossy/release-matrix/<format>/summary.json`.
+
+| Local export | KV | Native IDs | Reference IDs | Worst RMSE | Lowest cosine | Worst reference rank |
+| --- | --- | --- | --- | ---: | ---: | ---: |
+| IQ1_M | F32 | `2510,33` | `34,458` | 0.925190 | 0.958581 | 2 |
+| IQ1_S | F32 | `458,458` | `574,1861` | 1.090492 | 0.949498 | 5 |
+| IQ2_M | F32 | `531,33` | `531,33` | 0.303856 | 0.988341 | 1 |
+| IQ2_S | F32 | `16660,33` | `16660,33` | 0.488124 | 0.973744 | 1 |
+| IQ2_XS | F32 | `21144,5641` | `21144,5641` | 0.450541 | 0.986813 | 1 |
+| IQ2_XXS | F32 | `8122,457` | `8122,457` | 2.026957 | 0.877259 | 1 |
+| IQ3_M | F32 | `531,33` | `531,33` | 0.303722 | 0.982274 | 1 |
+| IQ3_S | F32 | `16660,33` | `16660,33` | 0.346203 | 0.979052 | 1 |
+| IQ3_XS | F32 | `16660,33` | `16660,33` | 0.342737 | 0.982517 | 1 |
+| IQ3_XXS | F32 | `16660,33` | `16660,33` | 0.262835 | 0.988573 | 1 |
+| IQ4_NL | F32 | `16660,33` | `16660,33` | 0.302782 | 0.989693 | 1 |
+| IQ4_XS | F32 | `16660,33` | `16660,33` | 0.281602 | 0.984720 | 1 |
+| Q1_0 | F32 | `15760,15760` | `15760,15760` | 0.352766 | 0.986490 | 1 |
+| Q2_K | F32 | `608,1688` | `608,1688` | 0.621187 | 0.974244 | 1 |
+| Q2_K_S | F32 | `16660,33` | `16660,33` | 0.432939 | 0.982617 | 1 |
+| Q3_K_L | F32 | `16660,33` | `16660,33` | 0.289601 | 0.988453 | 1 |
+| Q3_K_M | F32 | `16660,33` | `16660,33` | 0.322777 | 0.985036 | 1 |
+| Q3_K_S | F16 | `16660,33` | `16660,33` | 0.361943 | 0.979053 | 1 |
+| Q4_0 | F32 | `531,33,6093,33` | `531,33,6093,33` | 0.186708 | 0.995112 | 1 |
+| Q4_1 | F32 | `16660,33` | `16660,33` | 0.222903 | 0.990576 | 1 |
+| Q4_K_M | F32 | `531,33` | `531,33` | 0.296768 | 0.988294 | 1 |
+| Q4_K_S | F32 | `16660,33` | `16660,33` | 0.267788 | 0.990407 | 1 |
+| Q5_0 | F32 | `16660,33` | `16660,33` | 0.215801 | 0.995261 | 1 |
+| Q5_1 | F32 | `531,33` | `531,33` | 0.175724 | 0.996685 | 1 |
+| Q5_K_M | F32 | `531,33` | `531,33` | 0.315923 | 0.985906 | 1 |
+| Q5_K_S | F32 | `16660,33` | `16660,33` | 0.385913 | 0.984200 | 1 |
+| Q6_K | F32 | `531,33` | `531,33` | 0.288639 | 0.988564 | 1 |
+| Q8_0 | F32 | `16660,33` | `16660,33` | 0.215815 | 0.995205 | 1 |
 
 ## Assets and model contract
 
@@ -30,7 +110,7 @@ The `minicpm5` GPT-2 BPE vocabulary has 130,560 IDs and 129,794 merges. The inpu
 
 ## Real-weight comparison
 
-The table below records earlier CPU and host-scheduled runs. For the current Vulkan default, see [release alignment](#release-alignment-on-q4_k_m) and [the packed-weight sweep](#resident-weight-sweep).
+The table below records earlier CPU and host-scheduled runs. For the current Vulkan default, see [native activation checks](#native-activation-checks).
 
 The comparison records all 130,560 vocabulary logits at the last prefill position and up to three decode positions. The Q4_K_M chat fixtures use three decode rows, while the final Q3_K_S, Q2_K, IQ4_XS and long-context runs use one. The floating-point cases also use one decode position. Each comparison uses the same weight file, KV format and token history. The prompt and greedy token IDs in this table matched llama.cpp. The [preset numerical tolerance](README.md) is evaluated separately. Vulkan and Auto in this table used the host scheduler.
 
@@ -100,9 +180,9 @@ The parser and prompt regressions cover CDATA parameter values, declared paramet
 
 ### Q4_K_M reference arithmetic
 
-The opt-in `RMI_MINICPM5_GGML_ORDER=1` CPU path follows ggml's ARM accumulation order for F32 router projections, Q4_K and Q6_K dots, F32 KV value reduction, K-quant SwiGLU and routed expert summation. On M4 with official Q4_K_M, both four-step CLI fixtures passed the existing lossy gate with `--stable-router-ties`. All eight rows of 130,560 logits had zero observed RMSE and maximum absolute error.
+Historical diagnostic on `8111358`. The removed `RMI_MINICPM5_GGML_ORDER=1` CPU path followed ggml's ARM accumulation order for F32 router projections, Q4_K and Q6_K dots, F32 KV value reduction, K-quant SwiGLU and routed expert summation. On M4 with official Q4_K_M, both four-step CLI fixtures passed the existing lossy gate with `--stable-router-ties`. All eight rows of 130,560 logits had zero observed RMSE and maximum absolute error.
 
-The stock llama.cpp run with the same arithmetic exceeded tolerance. Chat matched `[531,33,6093,33]` with worst RMSE 0.306231. Raw diverged at step three, `[242,42,51478,1309]` versus `[242,42,130063,242]`, with worst RMSE 0.461264. At layer 3, position 5, experts 92 and 143 tied at 221.92269897460938. Rust chose 92 by ascending ID and the stock sort chose 143. The diagnostic changes how the reference resolves exact ties. Default CPU arithmetic still matches both short greedy sequences on the recorded fixtures and exceeds the stock logit tolerances.
+The stock llama.cpp run with the same arithmetic exceeded tolerance. Chat matched `[531,33,6093,33]` with worst RMSE 0.306231. Raw diverged at step three, `[242,42,51478,1309]` versus `[242,42,130063,242]`, with worst RMSE 0.461264. At layer 3, position 5, experts 92 and 143 tied at 221.92269897460938. Rust chose 92 by ascending ID and the stock sort chose 143. The diagnostic changes how the reference resolves exact ties. The default CPU build at that revision matched both short greedy sequences and exceeded the stock logit tolerances.
 
 The `8111358` release reran both reference modes after fixing unaligned F32 tail reads. The results above held for all eight token positions. See `vk-opt/deliver-cpu-tie-raw`, `vk-opt/deliver-cpu-tie-chat` and `vk-opt/deliver-cpu-ordered-stock`.
 
@@ -189,7 +269,7 @@ Strict Vulkan tries the resident graph by default. `RMI_MINICPM5_DEVICE_GRAPH=1`
 | Cold and warm requests | The model owns immutable weight buffers. The first complete pass marks those buffers warm. The next HTTP request starts fresh KV and reuses the weights. A cold pass fences each layer and separates packed expert down projections. Slow submissions cause temporary isolation. |
 | Mapped weights | Integrated Apple GPUs with `VK_EXT_external_memory_host` can import full pages from a single GGUF mapping. Eligible tensors start at 8 MiB. The importer merges shared boundary pages into nonoverlapping spans up to 512 MiB and binds tensor offsets within them. The cache retains the immutable mapping until the device buffers are released. Other tensors use the normal upload path. |
 | Large expert sets | On integrated Apple GPUs, models with routed experts use a per-session window if the estimated weight and scratch total exceeds 60% of the device heap. The device still computes routing, all projections and reduction. After each router fence the host reads the IDs, copies distinct expert ranges in contiguous runs, and reuses the same locations in the next layer. This policy is cached with the fixed weights. The window needs a directly mapped arena. |
-| Router | The ARM F32 router projects with 16 lanes per output when the width is a multiple of 16. The device merges the lanes in the same order as four NEON vectors, then ranks biased sigmoid scores and normalizes the selected probabilities in rank order. |
+| Router | The tiled F32 router uses 16 lanes for widths divisible by 16. The device uses the ordinary parallel dot reduction, ranks sigmoid scores with correction bias, then normalizes the selected unbiased probabilities. |
 | Expert projections | Q4_K, Q5_K and Q6_K use specialized two-row kernels when eligible. The GPU groups by expert in tiles of 256 token/rank assignments and scatters to the original ranks. Unpaired rows still run. The same pair table serves gate, up and down. The [single-token tests](#single-token-q5_k-dispatch) retained the packed Q5_K kernel. Q6_K keeps its ordinary matvec for a single token on all devices. |
 | Submission budget | On Apple, a warm decode may record up to 1,024 counted dispatches before the next layer boundary. Other drivers keep a conservative 128-dispatch budget. Multi-row prefill lowers the limit as row count grows. |
 | Attention projections | Compatible query/gate and key/value matrices share a dispatch per pair. Consecutive compatible projection groups reuse one Q8_K or Q8_0 activation. Different quantization contracts refresh scratch. |
@@ -198,6 +278,8 @@ Strict Vulkan tries the resident graph by default. `RMI_MINICPM5_DEVICE_GRAPH=1`
 | Packed embeddings and RoPE | A single kernel reads the selected packed embedding rows and creates NeoX coefficients at absolute positions. Decode supplies one ID in push constants. JEV and requested parity traces still read logits. |
 
 ### Release alignment on Q4_K_M
+
+These measurements predate the native activation changes. See the [current operator and model checks](#native-activation-checks).
 
 The default Vulkan runs in `9bf699f` and `8111358` used the official Q4_K_M GGUF and F32 KV. All prompt IDs matched the pinned llama.cpp probe. The chat fixture produced `[531,33,6093,33]` through the CLI, HTTP JSON and SSE. All three returned the same logits. The server rejected the context overflow. Single JEV picked A and grouped JEV picked A and C, matching the reference in the CLI and HTTP. The largest candidate probability differences were 0.000023 for single JEV and 0.011387 for grouped JEV.
 
@@ -223,6 +305,8 @@ Disabling tiling with `RUST_GPU_TILED=0` retained device execution. With F32 KV 
 A separate arithmetic experiment replayed the first three layers of the raw Q4_K_M prompt with F32 KV, ordered K-quant block sums, a compensated softmax reciprocal, 16-stream value products and a higher-precision sigmoid. It covered five eight-row blocks with matching inputs to the attention gate. For each block, the reference attention output was multiplied by the sigmoid computed two ways. The native macOS `expf` reproduced the CPU result. Evaluating the exponential in F64 and rounding to F32 before the sigmoid reproduced the experimental device result. The methods differed on 767 of 163,840 values, with a maximum absolute difference of 1.49e-8. The experiment isolated this source of rounding on the five blocks. Other operations and changed routing decisions also contribute to end-to-end error. The more expensive arithmetic did not close the full-vocabulary gap and is excluded from the release timings. See `vk-opt/shader-lab/exponential_check.json` and `vk-opt/order3-adegrt3ukzvf`.
 
 ### Resident weight sweep
+
+For the latest measurements see [packed exports with native activations](#packed-exports-with-native-activations).
 
 On `8111358`, all 28 packed exports completed the chat CLI with strict Vulkan and the resident graph. All prompt IDs matched. Native greedy sequences matched on 24 exports. The differences occurred on `IQ1_M`, `IQ1_S`, `Q4_K_M`, `Q5_K_M`. 0 passed the original full-vocabulary gates. After a token divergence the comparison replays the native history in llama.cpp. The reference ID column gives its free-running choices. A preset name here refers to the local conversion. In particular, the local Q4_K_M and the official release have different weights. The Q8_0 file matches the official SHA-256. The [floating-point tests](#floating-point-exports) use the raw prompt.
 
@@ -304,6 +388,8 @@ The measurements are under `vk-opt/deliver-matrix/<preset>`. Earlier runs are un
 
 #### Floating-point exports
 
+For the rerun on `5ad83f5`, see [floating-point results with native activations](#floating-point-results-with-native-activations).
+
 The two-step raw fixture used F32 KV, batch 8 and the resident CLI on the same M4 with the `0472cc0` build. The Q5_K single-row experiment in that binary does not apply to floating-point weights. Each file used its own llama.cpp reference. The [BF16 payloads](#assets-and-model-contract) match, but the template metadata and file hashes differ. The GPU selected the expert window in all four runs. Counts below cover the entire CLI generation, including numerical traces. Allocation and host writes are in decimal GB. See [commands](README.md#resident-vulkan) and `vk-opt/float-matrix/<variant>/summary.json`.
 
 | Weights | SHA-256 prefix | Rust / llama.cpp IDs | Stock RMSE by step | GPU peak (GB) | Host writes (GB) | Submits |
@@ -336,7 +422,7 @@ Before adding the fine-grained expert checkpoints, the resident F32 KV run with 
 
 ### IQ2_XXS same-history replay
 
-The two-step raw prompt `A` with F16 KV now gives the same tokens as the CPU probe on the resident graph. The host scheduler still chooses a different first token. For its second step the reference was replayed with that first token. All comparisons use the original limits. The numbers below come from `vk-opt/iq-debug/iq-results.json` and the corresponding trace files.
+In these earlier runs, the two-step raw prompt `A` with F16 KV gave the same tokens as the CPU probe on the resident graph. See [current release results](#release-results-on-5ad83f5) for the new CPU divergence. The host scheduler still chooses a different first token. For its second step the reference was replayed with that first token. All comparisons use the original limits. The numbers below come from `vk-opt/iq-debug/iq-results.json` and the corresponding trace files.
 
 | Run | IDs | Step 1 RMSE | Step 2 RMSE | Reference rank in step 2 |
 | --- | --- | ---: | ---: | ---: |
@@ -352,7 +438,7 @@ The first-step limit is 0.072204. The second-step limit is 0.083642 on the origi
 
 #### Earlier layer analysis
 
-The current short-window attention, SiLU and rank-order fused multiply-add path selects `[80942,7614]` on the IQ2_XXS F16 KV fixture. It agrees with CPU and llama.cpp on the two IDs. It still misses the original full-vocabulary tolerance. The earlier measurements below describe how the previous divergence was localized.
+The earlier short-window attention, SiLU and rank-order fused multiply-add path selected `[80942,7614]` on the IQ2_XXS F16 KV fixture. At that revision it agreed with CPU and llama.cpp on the two IDs and missed the original full-vocabulary tolerance. The earlier measurements below describe how the previous divergence was localized.
 
 On the IQ2_XXS F16 KV prompt `A` with IDs `[0,54]`, CPU and llama.cpp generated `[80942,7614]`. The host Vulkan scheduler generated `[7829,7069]`. Replaying 7829 in llama.cpp also yielded 7069. Host RMSE was 0.322752 and 0.310029 on the matching histories. Resident Vulkan generated `[80942,12149]` with RMSE 0.378772 and 0.360596. All four rows exceeded the lossy gate.
 
@@ -368,7 +454,29 @@ Local receipts in `target/minicpm5-oracle/resident-perf/` include `verified-iq2.
 
 The HTTP measurements use the official Q4_K_M file on an Apple M4 with 16 GiB and MoltenVK 1.4.2. The programs were built with `--release --features parity-trace,vulkan`. Trace output was disabled during timing. All requests used four CPU threads, F16 KV, context 512, prefill batch 8, a 20-token prompt and greedy generation. Each policy starts a new server. First-token latency includes the first use of the weights after the server starts. OS file pages can already be cached. After a 64-token warmup the server processes three pairs of fresh requests at one and 64 generated tokens. Times are medians in seconds. Throughput includes prefill. Estimated decode throughput divides the remaining 63 tokens by the difference between the warm latency medians. Actual step intervals vary. See [reproduction](README.md#performance-reproduction) and [samples, process counters and hashes](performance.json).
 
+### Native activation timings
+
+Release `5ad83f5`, four threads, F16 KV, context 512, prefill batch 8, 20 prompt tokens and 64 generated tokens. Each backend used its own process and fresh KV per request. After one cold request and warmup, each result is the median of three warm measurements. JSON ran CPU first and SSE ran Vulkan first. The first one-token request includes weight access, which depends on the OS file cache.
+
+| Backend | First 1 token (s) | Warm 1 token (s) | Warm 64 tokens (s) | JSON tok/s | SSE first text (s) | SSE subsequent tok/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| CPU | 7.088 | 0.568 | 3.200 | 20.00 | 0.581 | 23.09 |
+| Vulkan | 4.690 | 0.305 | 3.432 | 18.65 | 0.306 | 20.39 |
+
+CPU completed the 64-token JSON request about 7% faster. Vulkan returned the first visible text about 47% sooner. Each backend repeated its text and JSON matched SSE. The CPU and Vulkan replies first differed at zero-based character offset 308, so their later expert assignments can differ.
+
+| Same 32-token reply | CPU seconds | CPU tok/s | Vulkan seconds | Vulkan tok/s |
+| --- | ---: | ---: | ---: | ---: |
+| Earlier release `8111358` | 1.896 | 16.88 | 1.853 | 17.27 |
+| Native activations `5ad83f5` | 1.840 | 17.39 | 1.830 | 17.49 |
+
+All twelve 32-token texts matched. The older binary ran Vulkan first, the new binary CPU first. The warm time ranges overlap, so this measurement does not establish a repeatable speedup. In the separate 8-token trace, warm prefill used nine submissions. Each of 21 subsequent decode steps used one submission, read eight bytes and wrote no host activation or static weight bytes.
+
+The [timing data](performance.json) include model and server hashes, per-run wall times and text hashes under `benchmark_suites.native_activations_m4`. Receipts under `target/minicpm5-oracle/lossy/` are `bench64`, `stream64`, `old32`, `new32` and `trace`.
+
 ### Final runtime
+
+The following historical results use the runtime before native activation math. For the latest measurements see [native activation timings](#native-activation-timings).
 
 | Policy | First 1 token (s) | Warm 1 token (s) | Warm 64 tokens (s) | JSON tok/s | SSE first text (s) | SSE subsequent tok/s |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -743,12 +851,12 @@ The merged CPU/F32 KV chat run matched llama.cpp prompt IDs and greedy IDs `[531
 | IQ4_XS | CPU and strict host Vulkan / F32 KV | CLI, JSON and SSE | Exact IDs. Full-logit gates fail |
 | F32 and F16 dense exports | CPU / F32 KV | Raw CLI | Exact IDs. Stock llama.cpp fails RMSE. The expert-ID tie diagnostic passes |
 | Official HF BF16 | CPU, Transformers 5.25.0 | Raw CLI comparison | Exact IDs. Full-logit gates fail |
-| MiniCPM5 XML tools | CPU and resident Vulkan / F32 KV | Chat JSON, SSE and tool-result continuation | 4/4 real HTTP cases and focused Rust prompt/parser regressions pass. 231-token first prompt and 70-token continuation match llama.cpp |
+| MiniCPM5 XML tools | CPU and resident Vulkan / F32 and F16 KV | Chat JSON, SSE and tool-result continuation | 4/4 real HTTP cases and focused Rust prompt/parser regressions pass. 231-token first prompt and 70-token continuation match llama.cpp |
 | Prepared selected-expert Vulkan | MoltenVK | Focused operator and server tests | 20 packed formats. Shared-input and per-slot dispatches cover single-token decode and multi-row prefill. Compatible projections share a quantized activation. Mixed activation contracts use individual projections. |
-| Resident Vulkan | Strict Vulkan, default graph | CLI, JSON and SSE for Q4_K_M, CLI for IQ2_XXS | Q4_K_M matches all four chat IDs and two initial raw IDs against stock llama.cpp. IQ2_XXS matches both IDs on the two-step F16 KV case. Both exceed logit tolerances |
+| Resident Vulkan | Strict Vulkan, default graph | CLI, JSON and SSE for Q4_K_M, CLI for IQ2_XXS | Q4_K_M matches all four chat and four raw IDs against stock llama.cpp on `5ad83f5`. IQ2_XXS matches both IDs on the two-step F16 KV case. Both exceed logit tolerances |
 | Device sampling | Resident Vulkan / F16 KV | CLI, JSON and SSE | Seeded top-k and nucleus agree across transports. Unrestricted JSON and SSE agree. No boundary replays in 144 draws |
-| [28 local packed exports](#resident-weight-sweep) | Resident Vulkan, including windowed weights | Chat CLI | All prompts matched. 24 greedy sequences agreed. 0 passed the full-vocabulary gate |
-| [F32, F16, local and publisher BF16](#floating-point-exports) | Resident Vulkan / F32 KV | Raw CLI | All eight greedy IDs matched. The stock full-logit gates failed. F32 and F16 passed the native Rust CPU comparison and the common tie diagnostic |
+| [28 local packed exports](#packed-exports-with-native-activations) | Resident Vulkan, including windowed weights | Chat CLI | All prompts matched. 26 greedy sequences agreed. 0 passed the full-vocabulary gate |
+| [F32, F16, local and publisher BF16](#floating-point-results-with-native-activations) | Resident Vulkan / F32 KV | Raw CLI | All eight greedy IDs matched. The stock full-logit gates failed. F32 and F16 passed the native Rust CPU comparison and the common tie diagnostic |
 | Additional 24 local exports | CPU / F32 KV | Chat CLI | All prompts and 22 greedy sequences match. All exceed logit tolerances |
 
 The model remains `Experimental`. Stock llama.cpp full-vocabulary comparisons exceed preset tolerances. Hardware results cover MoltenVK 1.4.2 on Apple M4. Legacy GLM-4 and Sophon real-weight checks remain open.

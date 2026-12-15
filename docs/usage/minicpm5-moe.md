@@ -52,7 +52,7 @@ F32 和 F16 KV 都可选。省略 `--threads` 或传 `--threads 0` 时使用可�
 
 常驻图为每次请求单独建立 KV。HTTP 服务复用模型权重，首次推理对权重分页和上传做额外同步。后续请求直接使用已就绪的权重。常规采样每步只回读状态和一个 token ID。JEV、显式 logits 跟踪和接近概率边界的高精度复算需要回读 logits。
 
-在 16 GiB 的 Apple M4 上使用官方 Q4_K_M 时，短提示、长回复可以先试 `--compute cpu`。如果常驻服务处理较长的输入，或更看重首段文字出现的时间，可以先试 `--compute vulkan`。在[同一段 32 token 回复的对照](../../tools/oracle/minicpm5_moe/validation.md#current-server-performance)中，CPU 为 14.02 token/s，Vulkan 为 9.94 token/s。另一次 1,080 token 输入的[热请求](../../tools/oracle/minicpm5_moe/validation.md#longer-prompt)中，Vulkan 在 15.13 秒后返回首段文字，CPU 用了 49.07 秒。后一次比较包含读盘时间。
+在 16 GiB 的 Apple M4 上，官方 Q4_K_M 的[同一段 32 token 回复](../../tools/oracle/minicpm5_moe/validation.md#native-activation-timings)实测 CPU 为 17.39 token/s，常驻 Vulkan 为 17.49 token/s。生成 64 token 时，两者的回复在后段出现差异。Vulkan 更早返回首段文字（0.306 秒，CPU 为 0.581 秒），CPU 后续解码较快（23.09 token/s，Vulkan 为 20.39 token/s）。运行时负载和文件缓存会影响结果。
 
 预填充时，多个 token 选中同一专家，可以成对计算并复用权重。逐 token 解码时，每层选出的 16 个专家互不相同。按官方 Q4_K_M 的张量大小计算，每生成一个 token 约需读取 1.57 GB 权重，实际内存流量取决于缓存。因此即使每步只提交一次，短请求的 GPU 吞吐也可能低于 CPU。比较后端时建议使用[同一套 HTTP 测速命令](../../tools/oracle/minicpm5_moe/README.md#performance-reproduction)，分别看首次请求、后续请求和解码速度。
 
@@ -62,7 +62,7 @@ F32 和 F16 KV 都可选。省略 `--threads` 或传 `--threads 0` 时使用可�
 
 可用 `RMI_MINICPM5_DEVICE_GRAPH=1` 强制 `--compute vulkan` 使用常驻图，初始化失败会报错。设为 `0` 可对照主机调度的 Vulkan 路径。设 `RMI_COMPUTE_TRACE=1` 可查看权重复用、各阶段后端、提交次数和传输字节数。性能与首请求延迟见[实测记录](../../tools/oracle/minicpm5_moe/validation.md#current-server-performance)。
 
-排查生成差异时，可以单独启动一个设置了 `RUST_GPU_TILED=0` 的进程。该开关会同时改变多个投影和路由的计算方式。在 M4 上，官方 Q4_K_M 使用 F32 KV 时，默认 Vulkan 路径的短聊天样例与 llama.cpp 一致，原始文本样例从第 3 个 token 开始分叉。关闭分块后，这两个样例的贪心序列都匹配，但全词表误差仍超过容差。详见[逐步对照](../../tools/oracle/minicpm5_moe/validation.md#release-alignment-on-q4_k_m)。
+量化激活、F16 KV 和浮点归约按[数值容差](../../tools/oracle/minicpm5_moe/README.md#what-the-checks-measure)验收。Vulkan 使用设备原生运算。专家分数接近时，舍入误差可能改变入选专家和后续生成。排查差异时可在单独进程设置 `RUST_GPU_TILED=0`，这会同时影响分块投影和路由。请对照[相同输入历史的逐步结果](../../tools/oracle/minicpm5_moe/validation.md#native-activation-checks)。
 
 ## HTTP 工具调用
 

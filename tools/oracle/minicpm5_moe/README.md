@@ -32,9 +32,16 @@ CMAKE="$PWD/target/minicpm5-oracle/build-venv/bin/cmake" \
 
 `verify.py` uses Python 3.9 or newer and the standard library. It writes a fresh output directory with exact subprocess commands, HTTP bodies, model SHA-256, prompt IDs, sampled IDs, little-endian F32 logits and `summary.json`. The two default fixtures cover a no-thinking chat turn and a raw prompt with Unicode, whitespace and a special token. Both use the same GGUF, KV format, prefill chunk size and threads on both sides. The comparison covers the last prefill row and up to three single-token decode rows. Each row compares the full vocabulary. A different native greedy continuation triggers a llama.cpp replay on the native prefix so that every numerical comparison uses the same input history.
 
-The gates are fixed from the SenseNova Loop oracle. With `peak` and `rms` measured over the reference vocabulary logits, the strict gate requires exact greedy IDs, finite logits, max absolute error at most `0.001 + 0.0001 × peak`, and RMSE at most `0.00001 + 0.0001 × rms`. Packed weights, BF16 activations and F16 KV use the lossy gate. The reference argmax must rank in the first five native IDs, cosine must be at least `0.995`, max absolute error must be at most `0.1 + 0.05 × peak`, and RMSE must be at most `0.02 + 0.02 × rms`. The summary also records exact sequence agreement, top-1 margins, relative L2 and KL. [Loop oracle](../sensenova_loop/compare.py)
+### What the checks measure
 
-The chat case exercises CLI, `/v1/chat/completions` JSON and SSE, and a context overflow rejection. `--jev` tests the single-choice and grouped CLI and HTTP routes, compares their exact prompt IDs, and checks the reported probabilities against the candidate logits. It records the choices, probability deltas and full-logit metrics against llama.cpp. The command exits with status 1 when a gate fails and writes `summary.json` with the results.
+- Compare lossy operators on the same input. The shared K-quant projection tests use `abs(actual - reference) <= 0.003 + 0.003 × abs(reference)`. More specific tests retain their tighter bounds. Both sides must be finite and shapes must match.
+- For native Q8_K and Q8_0, check sign, scale, zero blocks, code range and reconstructed values. Allow half a quantization step plus the error in storing the scale and a 0.0001-step rounding allowance. The native SwiGLU fixture uses `1e-5 + 1e-4 × abs(reference)`. A different packed code at a rounding boundary can still satisfy this bound.
+- Check tokenization, row offsets, causal histories, expert indices on unambiguous inputs, and token/status encoding exactly. Correction bias ranks experts. Only the unbiased probabilities enter the normalized weighted sum. For JEV the selected label must maximize the native candidate scores. Equal maxima are allowed.
+- Run the stock end-to-end logit comparison separately. When a greedy token differs, replay the native prefix in llama.cpp. A later logit row with different input tokens cannot establish a numerical error.
+
+The full-vocabulary gates come from the SenseNova Loop oracle. With `peak` and `rms` measured over the reference vocabulary logits, the strict gate requires exact greedy IDs, finite logits, max absolute error at most `0.001 + 0.0001 × peak`, and RMSE at most `0.00001 + 0.0001 × rms`. Packed weights, BF16 activations and F16 KV use the lossy gate. The reference argmax must rank in the first five native IDs, cosine must be at least `0.995`, max absolute error must be at most `0.1 + 0.05 × peak`, and RMSE must be at most `0.02 + 0.02 × rms`. The summary also records exact sequence agreement, top-1 margins, relative L2 and KL. [Loop oracle](../sensenova_loop/compare.py)
+
+The chat case exercises CLI, `/v1/chat/completions` JSON and SSE, and a context overflow rejection. `--jev` tests the single-choice and grouped CLI and HTTP routes, compares their exact prompt IDs, and checks the reported choices and probabilities against the candidate logits. It records the choices, probability deltas and full-logit metrics against llama.cpp. The command exits with status 1 when a gate fails and writes `summary.json` with the results.
 
 `--compute auto --expect-backend Cpu` checks fallback on a CPU-only build or host. For Vulkan and Auto device runs, build with `--features parity-trace,vulkan`. On macOS with a local Vulkan loader, use a Python executable that preserves `DYLD_LIBRARY_PATH` for child processes and set `VK_DRIVER_FILES` to the MoltenVK ICD. The recorded runs used a standalone CPython 3.12.16, Vulkan loader 1.4.363.0 and MoltenVK 1.4.2. Set `VULKAN_PYTHON`, `VULKAN_LOADER_DIR` and `VULKAN_ICD` to the paths for that setup.
 
@@ -86,7 +93,7 @@ for fmt in IQ1_M IQ1_S IQ2_M IQ2_S IQ2_XS IQ2_XXS IQ3_M IQ3_S IQ3_XS IQ3_XXS IQ4
 done
 ```
 
-For the [floating-point exports](validation.md#floating-point-exports), run the two-step raw prompt with F32 KV. The local ModelScope BF16 conversion and the official BF16 GGUF are different files. The loop checks the original llama.cpp reference first. Keep the optional expert-ID tie diagnostic in a separate directory.
+For the [floating-point exports](validation.md#floating-point-results-with-native-activations), run the two-step raw prompt with F32 KV. The local ModelScope BF16 conversion and the official BF16 GGUF are different files. The loop checks the original llama.cpp reference first. Keep the optional expert-ID tie diagnostic in a separate directory.
 
 ```sh
 for variant in F16.local F32.local BF16.modelscope BF16; do
@@ -119,7 +126,7 @@ cargo build --locked --release --features parity-trace,vulkan \
 "$VULKAN_PYTHON" tools/oracle/minicpm5_moe/benchmark.py "$model" "$work/short" \
     --mode cpu --mode vulkan --repeat 3 --tokens 32
 "$VULKAN_PYTHON" tools/oracle/minicpm5_moe/benchmark.py "$model" "$work/stream" \
-    --mode cpu --mode vulkan --repeat 3 --tokens 64 --stream
+    --mode vulkan --mode cpu --repeat 3 --tokens 64 --stream
 RUST_GPU_TILED=0 "$VULKAN_PYTHON" tools/oracle/minicpm5_moe/benchmark.py "$model" "$work/short-untiled" \
     --mode vulkan --repeat 3 --tokens 32
 "$VULKAN_PYTHON" tools/oracle/minicpm5_moe/benchmark.py "$model" "$work/host-and-auto" \
@@ -133,7 +140,7 @@ RUST_GPU_TILED=0 "$VULKAN_PYTHON" tools/oracle/minicpm5_moe/benchmark.py "$model
     --mode vulkan --repeat 1 --tokens 16 --trace --temperature 0.7 --top-k 32 --top-p 0.9 --seed 42
 ```
 
-Compare the text in `summary.json` as well as the token counts. Different greedy choices change later expert assignments. The short run stops before the first observed text difference on the M4. Reversing the order of the longer runs helps detect sensitivity to the file cache. On macOS, add `--process-io` to record server disk reads and page-ins outside each timed HTTP call. The per-request `process_io` object in `summary.json` reports the changes in `ri_diskio_bytesread` and `ri_pageins` from `proc_pid_rusage` with `RUSAGE_INFO_V2`, plus the resident size and physical footprint after the request. All sizes are in bytes. Each policy's `task_usage_medians` excludes cold start and warmup. These counters describe the server process. Use `--trace` in a separate run to measure host-to-device transfers.
+Compare the text in `summary.json` as well as the token counts. Different greedy choices change later expert assignments. Check that the short replies match before interpreting them as a same-output comparison. Reversing the order of the longer runs helps detect sensitivity to the file cache. On macOS, add `--process-io` to record server disk reads and page-ins outside each timed HTTP call. The per-request `process_io` object in `summary.json` reports the changes in `ri_diskio_bytesread` and `ri_pageins` from `proc_pid_rusage` with `RUSAGE_INFO_V2`, plus the resident size and physical footprint after the request. All sizes are in bytes. Each policy's `task_usage_medians` excludes cold start and warmup. These counters describe the server process. Use `--trace` in a separate run to measure host-to-device transfers.
 
 With `--stream`, the Rust server reports token counts in the final SSE usage event. The client timestamps nonempty text deltas. Empty role changes, the finish marker and usage do not count as text. `median_first_text_seconds` measures time to visible text on the full requests. `median_post_first_text_tps` divides the remaining token count by the time between the first and last visible deltas. It is omitted from comparisons if any measured response has fewer than two deltas or its delta count differs from the completion token count. These are client-side timings and include HTTP delivery.
 
@@ -180,19 +187,7 @@ for format in F32 F16; do
 done
 ```
 
-On ARM with NEON dotprod, `RMI_MINICPM5_GGML_ORDER=1` selects the CPU reference arithmetic for F32 KV and packed activations. It changes F32 router batching, Q4_K and Q6_K reductions, attention value accumulation, K-quant SwiGLU and expert reduction. It incurs extra work, especially for long histories. The environment switch and the probe's tie policy are independent. The summary records both. Run each with a fresh output directory.
-
-```sh
-model="$assets/MiniCPM5-15B-A2.5B-Q4_K_M.gguf"
-RMI_MINICPM5_GGML_ORDER=1 python3 tools/oracle/minicpm5_moe/verify.py \
-    "$model" "$oracle" "$work/q4-ordered-id-ties" --compute cpu --kv f32 \
-    --case raw --case chat --cli-only --dump-hidden --stable-router-ties
-RMI_MINICPM5_GGML_ORDER=1 python3 tools/oracle/minicpm5_moe/verify.py \
-    "$model" "$oracle" "$work/q4-ordered-stock" --compute cpu --kv f32 \
-    --case raw --case chat --cli-only --dump-hidden
-```
-
-The stock run exits 1 on the recorded M4. See [Q4_K_M diagnostics](validation.md#q4_k_m-reference-arithmetic) and [server timings](validation.md#current-server-performance).
+The [earlier ARM arithmetic experiment](validation.md#q4_k_m-reference-arithmetic) is historical. The current CPU path uses the regular prepared projections, softmax over visible positions, SwiGLU and vector multiply-add. The tie diagnostic still operates on the llama.cpp probe only.
 
 To reproduce the IQ2_XXS [expert comparison](validation.md#iq2_xxs-same-history-replay), build with `parity-trace,vulkan` and configure the Vulkan loader as above. The `expert_rows` checkpoint contains the selected projections before weighting, flattened in rank order for each token. Tracing reads back device buffers and adds submission boundaries. Run benchmarks with tracing disabled.
 
