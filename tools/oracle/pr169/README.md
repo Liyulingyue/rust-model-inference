@@ -183,6 +183,36 @@ Fixture generators are in `tests/oracle/run_embeddinggemma2_*_oracle.py`.
 CLI supports `--embedding --image ...` or `--embedding --audio ...` with the single
 GGUF; simultaneous image/audio and video are explicitly rejected.
 
+### The embedding endpoint over HTTP (2026-12-15)
+
+The CLI could embed a text, an image and an audio clip out of the single GGUF,
+but the server refused every media request with `Multimodal embedding requires
+--mmproj on server startup`: the endpoint routed by "is there an mmproj", and
+EmbeddingGemma-2 -- whose three towers live in one file -- was not in that
+routing. The endpoint now takes the model's own branch, and the thread count
+is resolved once at startup instead of being passed as `0` (which
+`ComputePool::new(n.max(1))` turned into a single thread).
+
+| request | before | after |
+| --- | --- | --- |
+| text `/v1/embeddings` | 200 (single-threaded) | 200 |
+| image `/v1/embeddings` | **400 "requires --mmproj"** | **200**, relative L2 **1.5e-8** against the CLI |
+| audio `/v1/embeddings` | **400** | **200**, relative L2 **2.1e-8** against the CLI |
+| video `/v1/embeddings` | 400 | 400 "EmbeddingGemma video embedding is not implemented" |
+
+The 1e-8 is the CLI's nine-decimal print, not a difference in the model. The
+thread count is what the media path runs on: one 768x768 image over HTTP takes
+41.8 s with `--threads 1` and 11.6 s with `--threads 8`.
+
+`tests/embeddinggemma_2_http.rs` pins this (real weights; it skips without
+them). It needs the server binary:
+
+```sh
+cargo build --profile release-fast --bin rust-model-server
+RMI_EMBEDDINGGEMMA_2=/path/to/embeddinggemma-2-F16.gguf \
+  cargo test --profile release-fast --test embeddinggemma_2_http
+```
+
 ### The vision tower's device attention (2026-11-06)
 
 The vision tower's attention runs on the device. Gemma4's vision tower attends

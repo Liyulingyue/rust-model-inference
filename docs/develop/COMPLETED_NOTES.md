@@ -2366,3 +2366,59 @@ rayon worker 与调用线程看到的是同一个值 ⇒ 没有「看不见请�
   `--embedding --image` 并对比 `--embedding --prompt`（同 token 数）。
 - **需要复核 `--compute vulkan` 下 EG2 的设备路径**（TODO-059 的第三条）——
   本机只有 lavapipe ⇒ 「设备为什么没接活」判不了。
+
+### 4.32 EG2 的媒体路径在 HTTP 上是断的：CLI 能嵌图/音频，服务端却只要 mmproj
+
+**症状**：CLI 的 `--embedding --image/--audio` 走的是
+`models::embeddinggemma2::compute_media_embedding`（EG2 的文本/视觉/音频三个塔
+在**同一个 GGUF** 里，本来就不需要投影器）；而服务端的 `/v1/embeddings` 的媒体
+分支只有两条路：BGE visual，或者 `run_omni_embedding`（**要 mmproj**）
+⇒ ⇒ **EG2 的每一个媒体请求都被拒**：
+
+```
+HTTP 400 {"error":"Multimodal embedding requires --mmproj on server startup"}
+```
+
+**病根**：`src/app/server/mod.rs` 的 `embeddings` 处理函数按「有没有 mmproj」
+分流，而 EG2 的分流条件根本不在那里 —— CLI 那边有
+（`app::arch_of(source) == "gemma4-embedding"`），服务端漏了。
+
+**顺带发现的第二个洞**：文本分支调的是 `compute_embedding(source, prompt, 0)`，
+而 **`0` 不是「默认」**：EG2 的 `EmbeddingGemmaTextModel::from_source` 把它交给
+`ComputePool::new(n.max(1))` ⇒ ⇒ **HTTP 上的 EG2 文本嵌入一直是单核跑的**
+（别的模型自己会 `resolve_thread_count(0, available)`，EG2 不会）。
+
+**修法**：
+
+1. 服务端的媒体分支加上 EG2：`arch_of == "gemma4-embedding"` ⇒ 不要求 mmproj；
+   视频按模型自己的话说「not implemented」（400）；图像/音频走
+   `compute_media_embedding`。
+2. 线程数在服务端启动时解析一次（`resolve_thread_count(options.threads, available)`），
+   存进 `EmbeddingBackend`，每个请求都带上 ⇒ 不再传 `0`。
+
+**实测**（本机 x86_64 / 768×768 图 / `--threads 8`）：
+
+| 请求 | 改前 | 改后 |
+|---|---|---|
+| 文本 `/v1/embeddings` | 200（但单核） | 200 |
+| 图像 `/v1/embeddings` | **400 "requires --mmproj"** | **200**，与 CLI 的相对 L2 **1.5e-8** |
+| 音频 `/v1/embeddings` | **400** | **200**，与 CLI 的相对 L2 **2.1e-8** |
+| 视频 `/v1/embeddings` | 400 | 400 "EmbeddingGemma video embedding is not implemented" |
+
+⇒ 那 1e-8 是 CLI 打印时 9 位小数的舍入，不是模型的差。
+
+**线程数确实起作用**（同一台机器，同一张图）：
+
+| `--threads` | 图像请求 |
+|---|---|
+| 1 | 41.8 / 42.4 s |
+| 8 | 11.6 / 12.3 s |
+
+⇒ ⇒ **不修线程数的话，HTTP 上的媒体路径会比 CLI 慢 3.6×**。
+
+**新测试**：`tests/embeddinggemma_2_http.rs`（真实权重；没有权重时跳过）：
+文本 768 维、图像与 CLI 一致、视频按模型自己的话被拒。
+
+**关联**：`src/app/server/mod.rs`（`embeddings`）、
+`src/models/embeddinggemma2/mod.rs`（`compute_media_embedding`）、
+`tests/embeddinggemma_2_http.rs`。
