@@ -133,6 +133,48 @@ impl ComputePolicy {
         )
     }
 
+    /// The architectures whose device path loses to the CPU on a one-shot
+    /// request.
+    ///
+    /// A device path has to upload the weight set — and, for some of them,
+    /// transpose it on the host — before the first token. For these
+    /// architectures that setup costs more than the whole CPU run, so a
+    /// one-shot request stays on the CPU. A resident session reuses the
+    /// uploaded weights and keeps the device.
+    ///
+    /// `cohere_asr_v2` is the measured case: its encoder has few
+    /// projections and every row crosses the bus, so on a 48-thread Xeon
+    /// with an NVIDIA GPU the device run takes 3.10–3.29 s against
+    /// 2.30–2.50 s on the CPU (16 threads, the fixed sample). The same
+    /// model in a resident session is faster on the device after the
+    /// first request (2.29 s against 3.48 s), so the rule is about the
+    /// one-shot run, not about the architecture's device path.
+    pub fn one_shot_device_path_pays_off(arch: &str) -> bool {
+        !matches!(arch, "cohere_asr_v2")
+    }
+
+    /// The policy a one-shot request runs under.
+    ///
+    /// `Auto` keeps the device for the architectures whose device path
+    /// pays off and falls back to the CPU for the others, saying which
+    /// backend was taken.
+    pub fn resolve_for_one_shot(self, arch: &str) -> Self {
+        if self == Self::Auto && !Self::one_shot_device_path_pays_off(arch) {
+            // One line per process: the caller may resolve more than once.
+            static WARNED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!(
+                    "compute requested=Auto backend=Cpu \
+                     reason=device_setup_costs_more_than_the_run arch={arch}"
+                );
+            }
+            Self::Cpu
+        } else {
+            self
+        }
+    }
+
     pub fn validate_text_arch(self, arch: &str) -> Result<(), String> {
         if self == Self::Vulkan && !Self::has_complete_device_path(arch) {
             // One line per process: the arch is checked at more than one
@@ -336,6 +378,33 @@ mod tests {
             pool.compute(|_, _| assert!(gpu_matmul_disabled()));
         }
         pool.compute(|_, _| assert!(!gpu_matmul_disabled()));
+    }
+
+    #[test]
+    fn one_shot_auto_falls_back_where_the_device_path_loses() {
+        // The cohere encoder's device path costs more to set up than the
+        // CPU run it replaces, so a one-shot request stays on the CPU.
+        assert!(!ComputePolicy::one_shot_device_path_pays_off(
+            "cohere_asr_v2"
+        ));
+        assert!(ComputePolicy::one_shot_device_path_pays_off("qwen3"));
+        assert_eq!(
+            ComputePolicy::Auto.resolve_for_one_shot("cohere_asr_v2"),
+            ComputePolicy::Cpu
+        );
+        assert_eq!(
+            ComputePolicy::Auto.resolve_for_one_shot("qwen3"),
+            ComputePolicy::Auto
+        );
+        // The other policies are the user's explicit choice and stay.
+        assert_eq!(
+            ComputePolicy::Cpu.resolve_for_one_shot("cohere_asr_v2"),
+            ComputePolicy::Cpu
+        );
+        assert_eq!(
+            ComputePolicy::Vulkan.resolve_for_one_shot("cohere_asr_v2"),
+            ComputePolicy::Vulkan
+        );
     }
 
     #[test]

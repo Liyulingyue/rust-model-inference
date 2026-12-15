@@ -5,6 +5,7 @@ mod audio_speech;
 mod auk;
 mod decision;
 mod diffusion;
+mod element_recognition;
 mod encoding;
 mod flung;
 mod forecast;
@@ -109,6 +110,7 @@ enum Backend {
     /// text routes and adds the image prediction route.
     WeVisOne(WeVisOneBackend),
     UnlimitedOcr(UnlimitedOcrBackend),
+    PaddleOcrVl(Arc<crate::models::paddleocr_vl::Model>),
     UnlimitedSvg(Arc<crate::models::unlimited_svg::Model>),
     Idol(IdolBackend),
     Embedding(EmbeddingBackend),
@@ -155,6 +157,7 @@ impl Backend {
             Self::Text(_) | Self::WeVisOne(_) | Self::AudioChat(_) => "text",
             Self::Flung(_) => "flung",
             Self::UnlimitedOcr(_) => "unlimited-ocr",
+            Self::PaddleOcrVl(_) => "paddleocr_vl",
             Self::UnlimitedSvg(_) => "unlimited-svg",
             Self::Embedding(_) => "embedding",
             Self::Asr(_) => "asr",
@@ -351,6 +354,12 @@ unsafe impl Sync for TextBackend {}
 struct EmbeddingBackend {
     source: Arc<dyn TensorSource>,
     mmproj_path: Option<PathBuf>,
+    /// The thread count the embedding models run with. The server resolves
+    /// `--threads` once at startup and hands it to every request: a model
+    /// that clamps the count it is given (`ComputePool::new(n.max(1))`) would
+    /// run single-threaded on a `0`, and the EmbeddingGemma-2 towers are the
+    /// ones that clamp.
+    n_threads: usize,
 }
 
 struct AsrBackend {
@@ -591,6 +600,12 @@ async fn embeddings(
     let has_media = req.audio.is_some() || req.image.is_some() || req.video.is_some();
     if has_media {
         let bge_visual = crate::models::bge_vl::is_visual(backend.source.as_ref());
+        // EmbeddingGemma-2 keeps its text, vision and audio towers in one
+        // GGUF, so a media request needs no mmproj: it goes straight to the
+        // model's own vision or audio tower. The CLI has had that branch
+        // since the model was adapted; the server did not, so every media
+        // request was refused with "requires --mmproj".
+        let eg2 = crate::app::arch_of(backend.source.as_ref()) == "gemma4-embedding";
         if bge_visual && (req.audio.is_some() || req.video.is_some()) {
             return (
                 StatusCode::BAD_REQUEST,
@@ -600,8 +615,17 @@ async fn embeddings(
             )
                 .into_response();
         }
+        if eg2 && req.video.is_some() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    error: "EmbeddingGemma video embedding is not implemented".into(),
+                }),
+            )
+                .into_response();
+        }
         let mmproj_path = backend.mmproj_path.clone();
-        if !bge_visual && mmproj_path.is_none() {
+        if !bge_visual && !eg2 && mmproj_path.is_none() {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(ErrorResponse {
@@ -638,6 +662,7 @@ async fn embeddings(
         };
         let prompt = req.prompt.unwrap_or_default();
         let source = backend.source.clone();
+        let n_threads = backend.n_threads;
         let result = match compute_task(state.compute, move || {
             let temp_path = std::env::temp_dir().join(format!(
                 "rmi-media-{}.{}",
@@ -667,7 +692,15 @@ async fn embeddings(
             } else {
                 None
             };
-            let result = if bge_visual {
+            let result = if eg2 {
+                crate::models::embeddinggemma2::compute_media_embedding(
+                    source.clone(),
+                    image_path,
+                    audio_path,
+                    &prompt,
+                    n_threads,
+                )
+            } else if bge_visual {
                 crate::models::bge_vl::compute_embedding(source.as_ref(), &prompt, image_path, 0)
             } else {
                 crate::app::run_omni_embedding(
@@ -742,10 +775,11 @@ async fn embeddings(
         }
     };
     let source = backend.source.clone();
+    let backend_n_threads = backend.n_threads;
     let result = match compute_task(state.compute, move || {
         let mut data = Vec::with_capacity(inputs.len());
         for (index, prompt) in inputs.iter().enumerate() {
-            let embedding = compute_embedding(source.as_ref(), prompt, 0)?;
+            let embedding = compute_embedding(source.as_ref(), prompt, backend_n_threads)?;
             data.push(EmbeddingObject {
                 object: "embedding".to_string(),
                 embedding,
@@ -1777,6 +1811,12 @@ fn build_backend(
         return Ok(Arc::new(Backend::Embedding(EmbeddingBackend {
             source: Arc::from(source),
             mmproj_path: options.mmproj.clone(),
+            n_threads: crate::app::resolve_thread_count(
+                options.threads,
+                std::thread::available_parallelism()
+                    .map(|value| value.get())
+                    .unwrap_or(4),
+            ),
         })));
     }
     // Cross-encoder rerank detection: a GGUF that carries
@@ -2728,6 +2768,9 @@ pub fn run_server() {
     {
         println!("{USAGE}");
         println!("\nImage super-resolution: --image-upscale --model <ImageSR directory|GGUF> [--vae <VAE directory>] serves POST /v1/images/upscale with an inline base64 image");
+        println!(
+            "PaddleOCR-VL exposes POST /v1/ocr/elements with image, task and optional stream."
+        );
         println!("Unlimited-SVG exposes POST /v1/images/vectorizations with image_base64 and optional max_tokens.");
         println!("Cohere Transcribe 2: --model <cohere-transcribe-2.0-bf16.gguf|cohere-transcribe-2.0-nano-bf16.gguf> --audio <speech.wav> [--language auto|ar|de|el|en|es|fr|it|ja|ko|nl|pl|pt|vi|zh] [--transcript-mode verbatim|clean] serves POST /v1/audio/transcriptions and /v1/audio/transcriptions_json");
         return;
@@ -2786,10 +2829,28 @@ pub fn run_server() {
         eprintln!("{error}");
         std::process::exit(2);
     }
+    let ming_directory =
+        !options.image_upscale && ming_image::is_checkpoint_directory(&options.model);
+    let source = if ming_directory {
+        None
+    } else {
+        crate::format::ggufrs::open_model_source(&options.model, ComponentRole::Llm).ok()
+    };
+    let element_invocation = crate::models::paddleocr_vl::matches_directory(&options.model)
+        || source
+            .as_deref()
+            .is_some_and(crate::models::paddleocr_vl::matches_source);
+    // Keep the source for architecture-specific flag validation even when
+    // --image-upscale was supplied for a text or element-recognition model.
+    let source = source.filter(|source| {
+        element_invocation
+            || !options.image_upscale
+            || crate::app::text::is_template_text_arch(&crate::app::arch_of(source.as_ref()))
+    });
     // `--tts` validation requires non-empty `--prompt` and `--out`, but the
     // server receives both over HTTP. Inject placeholders so validation
     // passes; the real values come from `/v1/audio/speech` requests.
-    if options.tts {
+    if options.tts && !element_invocation {
         if options.prompt.as_deref().is_none_or(str::is_empty) {
             options.prompt = Some("placeholder".to_string());
         }
@@ -2803,13 +2864,6 @@ pub fn run_server() {
             options.max_tokens = Some(128);
         }
     }
-    let ming_directory =
-        !options.image_upscale && ming_image::is_checkpoint_directory(&options.model);
-    let source = if (options.image_upscale && !options.model.is_file()) || ming_directory {
-        None
-    } else {
-        crate::format::ggufrs::open_model_source(&options.model, ComponentRole::Llm).ok()
-    };
     let image_arch = source.as_deref().map(crate::app::arch_of);
     let template_text = image_arch
         .as_deref()
@@ -2844,7 +2898,9 @@ pub fn run_server() {
             }),
         )
     } else {
-        let validation = if iris_invocation {
+        let validation = if element_invocation {
+            crate::app::element_recognition::validate_options(&options)
+        } else if iris_invocation {
             crate::app::iris_video::validate_iris_flags(&options, true)
         } else if video_invocation {
             crate::app::video_generation::options(&options, true).map(|_| ())
@@ -2872,20 +2928,25 @@ pub fn run_server() {
         std::process::exit(1);
     }
 
-    let _compute_scope = configure_gpu(&options).unwrap_or_else(|error| {
-        eprintln!("{error}");
-        std::process::exit(2);
+    // Element recognition owns its compute policy and pools.
+    let _compute_scope = (!element_invocation).then(|| {
+        let scope = configure_gpu(&options).unwrap_or_else(|error| {
+            eprintln!("{error}");
+            std::process::exit(2);
+        });
+        let available = std::thread::available_parallelism()
+            .map(|value| value.get())
+            .unwrap_or(1);
+        crate::app::cli::init_rayon_global_pool(crate::app::resolve_thread_count(
+            options.threads,
+            available,
+        ));
+        scope
     });
-    // The forecaster's CPU projections run on the rayon global pool, so
-    // the requested thread count has to reach it.
-    let available = std::thread::available_parallelism()
-        .map(|value| value.get())
-        .unwrap_or(1);
-    crate::app::cli::init_rayon_global_pool(crate::app::resolve_thread_count(
-        options.threads,
-        available,
-    ));
-    let backend = if let Some(defaults) = ming_defaults {
+    let backend = if element_invocation {
+        crate::app::element_recognition::load(&options, source)
+            .map(|model| Arc::new(Backend::PaddleOcrVl(Arc::new(model))))
+    } else if let Some(defaults) = ming_defaults {
         image_generation::build_ming(&options, source, defaults)
             .map(|model| Arc::new(Backend::MingImage(model)))
     } else if template_text {
@@ -2911,7 +2972,10 @@ pub fn run_server() {
         );
         std::process::exit(2);
     }
-    let model_name = if matches!(backend.as_ref(), Backend::MingImage(_)) && options.model.is_dir()
+    let model_name = if matches!(
+        backend.as_ref(),
+        Backend::MingImage(_) | Backend::PaddleOcrVl(_)
+    ) && options.model.is_dir()
     {
         options.model.file_name()
     } else {
@@ -3000,6 +3064,7 @@ pub fn run_server() {
             post(prediction::prediction).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
         ),
         Backend::UnlimitedOcr(_) => router.merge(api::routes()),
+        Backend::PaddleOcrVl(_) => router.merge(element_recognition::routes()),
         Backend::UnlimitedSvg(_) => router.route(
             "/v1/images/vectorizations",
             post(image_vectorization::generate).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),

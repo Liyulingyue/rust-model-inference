@@ -1640,6 +1640,7 @@ mod http_tests {
             super::super::EmbeddingBackend {
                 source: std::sync::Arc::new(UnimplementedSource),
                 mmproj_path: None,
+                n_threads: 1,
             },
         ));
         let body: JevScoreRequest = serde_json::from_value(json!({

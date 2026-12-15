@@ -32,6 +32,10 @@ const MOE_ROUTE: &[u8] = include_bytes!("../../../shaders/bin/qwen4_moe_route.sp
 /// The reduction of the selected experts, one row per token.
 const MOE_REDUCE: &[u8] = include_bytes!("../../../shaders/bin/qwen4_moe_reduce.spv");
 
+/// The shared expert's term, scaled by its gate and added to the routed
+/// output.
+const SIGMOID_SCALE_ADD: &[u8] = include_bytes!("../../../shaders/bin/sigmoid_scale_add.spv");
+
 /// One stage of the routed experts, for the benchmarks that time the parts.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MoeStage {
@@ -74,6 +78,18 @@ pub(crate) struct MoeLayerInput<'a> {
     pub(crate) stride_gate: usize,
     pub(crate) stride_up: usize,
     pub(crate) stride_down: usize,
+    /// The shared expert's gate projection, `[n_embd, n_ff_shexp]`.
+    pub(crate) shared_gate: Option<&'a [u8]>,
+    /// The shared expert's up projection.
+    pub(crate) shared_up: Option<&'a [u8]>,
+    /// The shared expert's down projection, `[n_ff_shexp, n_embd]`.
+    pub(crate) shared_down: Option<&'a [u8]>,
+    /// The shared expert's gate: `gate_inp_shexp`, an F32 vector.
+    pub(crate) shared_gate_inp: Option<Vec<f32>>,
+    /// The format of the three shared projections.
+    pub(crate) shared_format: GpuWeightFormat,
+    /// The width of the shared expert's intermediate.
+    pub(crate) n_ff_shexp: usize,
 }
 
 /// One projection of the routed experts, or of the router.
@@ -139,6 +155,65 @@ impl<'a> MoeLayerInput<'a> {
                 VulkanError::UnsupportedShape("the router has no packed weights".into())
             })?
             .to_vec();
+        // The shared expert is a dense gated FFN: three projections and a
+        // gate. A checkpoint without one is fine -- the host then owns the
+        // shared term -- but a checkpoint with half of one is not.
+        let (shared_gate, shared_up, shared_down, shared_gate_inp, shared_format, n_ff_shexp) =
+            match (
+                weights.gate_shexp.as_ref(),
+                weights.up_shexp.as_ref(),
+                weights.down_shexp.as_ref(),
+            ) {
+                (Some(gate), Some(up), Some(down)) => {
+                    let (Some(gate_bytes), Some(up_bytes), Some(down_bytes)) = (
+                        gate.kernel.weight_bytes(),
+                        up.kernel.weight_bytes(),
+                        down.kernel.weight_bytes(),
+                    ) else {
+                        return Err(VulkanError::UnsupportedShape(
+                            "Qwen4 shared expert: a projection has no packed weights".into(),
+                        ));
+                    };
+                    if up.ggml_type != gate.ggml_type || down.ggml_type != gate.ggml_type {
+                        return Err(VulkanError::UnsupportedShape(
+                            "Qwen4 shared expert: the three projections disagree on their format"
+                                .into(),
+                        ));
+                    }
+                    let shared_format = GpuWeightFormat::from_ggml_type(gate.ggml_type)?;
+                    if gate.n_in != weights.n_embd || up.n_in != weights.n_embd {
+                        return Err(VulkanError::UnsupportedShape(
+                            "Qwen4 shared expert: the gate and the up read a different width"
+                                .into(),
+                        ));
+                    }
+                    if gate.n_out != up.n_out
+                        || down.n_in != gate.n_out
+                        || down.n_out != weights.n_embd
+                    {
+                        return Err(VulkanError::UnsupportedShape(
+                            "Qwen4 shared expert: the projections disagree on their widths".into(),
+                        ));
+                    }
+                    // The gate is F32: the host's dot is over the f32
+                    // activation, and the device keeps the same input.
+                    let shared_gate_inp = weights.gate_inp_shexp.clone();
+                    (
+                        Some(gate_bytes),
+                        Some(up_bytes),
+                        Some(down_bytes),
+                        shared_gate_inp,
+                        shared_format,
+                        gate.n_out,
+                    )
+                }
+                (None, None, None) => (None, None, None, None, GpuWeightFormat::F32, 0),
+                _ => {
+                    return Err(VulkanError::UnsupportedShape(
+                        "Qwen4 shared expert: only some of its projections are there".into(),
+                    ))
+                }
+            };
         Ok(Self {
             router,
             router_n_in: weights.gate_inp.n_in,
@@ -153,8 +228,32 @@ impl<'a> MoeLayerInput<'a> {
             stride_gate: weights.stride_gate,
             stride_up: weights.stride_up,
             stride_down: weights.stride_down,
+            shared_gate,
+            shared_up,
+            shared_down,
+            shared_gate_inp,
+            shared_format,
+            n_ff_shexp,
         })
     }
+}
+
+/// The shared expert of one layer: a dense gated FFN.
+///
+/// The routed experts are a scatter over the router's selection; the
+/// shared expert is one dense projection set that every token goes
+/// through. On the device it reads the same block input as the routed
+/// experts and adds its term to their output, so the layer's output is
+/// complete on the device.
+struct SharedLayer {
+    /// The gate and the up projection.
+    gate_up: OperatorBindings,
+    /// The down projection.
+    down: OperatorBindings,
+    /// The gate: `gate_inp_shexp`, an F32 vector of the input width.
+    gate_inp: OperatorBindings,
+    /// The width of the shared expert's intermediate.
+    n_ff: usize,
 }
 
 /// One layer's device-side expert weights.
@@ -170,6 +269,8 @@ struct MoeLayer {
     gate_up_flat: bool,
     /// The down projection is in the flat layout.
     down_flat: bool,
+    /// The shared expert, when the model has one.
+    shared: Option<SharedLayer>,
 }
 
 /// The routed experts of a model, resident on the device.
@@ -226,6 +327,16 @@ pub(crate) struct MoeRuntime {
     q8: ArenaRegion,
     scales: ArenaRegion,
     sums: ArenaRegion,
+    /// The shared expert's gate projection, `[rows, n_ff_shexp]`.
+    shared_gate: ArenaRegion,
+    /// The shared expert's up projection.
+    shared_up: ArenaRegion,
+    /// The shared expert's term, before the gate scales it.
+    shared_term: ArenaRegion,
+    /// The shared expert's gate: one value per token.
+    shared_gate_value: ArenaRegion,
+    /// The kernel that scales the shared term and adds it to the output.
+    scale_add: usize,
 }
 
 impl MoeRuntime {
@@ -299,12 +410,25 @@ impl MoeRuntime {
         let down_out = f32_region(&mut layout.size, rows * used * width)?;
         let output = f32_region(&mut layout.size, rows * width)?;
         let status = f32_region(&mut layout.size, 1)?;
-        // One descriptor per weight buffer of every layer, and a few
-        // spare for the callers that bind their own.
+        // The shared expert's scratch: its two projections, the term they
+        // produce and the gate that scales it.
+        let n_ff_shexp = layers
+            .iter()
+            .map(|layer| layer.n_ff_shexp)
+            .max()
+            .unwrap_or(0);
+        let shared_gate = f32_region(&mut layout.size, rows * n_ff_shexp.max(1))?;
+        let shared_up = f32_region(&mut layout.size, rows * n_ff_shexp.max(1))?;
+        let shared_term = f32_region(&mut layout.size, rows * width)?;
+        let shared_gate_value = f32_region(&mut layout.size, rows)?;
+        // One descriptor set per weight group of every layer, and a few
+        // spare for the callers that bind their own. A layer has six
+        // groups: the router, the routed gate and up, the routed down,
+        // and the shared expert's gate and up, down and gate.
         let capacity = layers
             .len()
-            .checked_mul(3)
-            .and_then(|slots| slots.checked_add(40))
+            .checked_mul(6)
+            .and_then(|slots| slots.checked_add(41))
             .ok_or(VulkanError::OutOfMemory)?;
         #[cfg(test)]
         let test_output = f32_region(&mut layout.size, 65536)?;
@@ -355,6 +479,44 @@ impl MoeRuntime {
             let down = runtime
                 .ops
                 .bind_weight_buffers(&[down_buffer], &[layer.format])?;
+            // The shared expert, when the model has one: a dense gated FFN
+            // that every token goes through.
+            let shared = match (
+                layer.shared_gate,
+                layer.shared_up,
+                layer.shared_down,
+                layer.shared_gate_inp.as_ref(),
+            ) {
+                (Some(gate_bytes), Some(up_bytes), Some(down_bytes), Some(gate_inp)) => {
+                    let gate_buffer = buffers.upload_parallel(gate_bytes)?;
+                    let up_buffer = buffers.upload_parallel(up_bytes)?;
+                    let gate_up = runtime.ops.bind_weight_buffers(
+                        &[gate_buffer, up_buffer],
+                        &[layer.shared_format; 2],
+                    )?;
+                    let down_buffer = buffers.upload_parallel(down_bytes)?;
+                    let down = runtime
+                        .ops
+                        .bind_weight_buffers(&[down_buffer], &[layer.shared_format])?;
+                    // The gate is F32: the host's dot is over the f32
+                    // activation, and the device reads the same row. It is
+                    // one output row, so the sequential F32 kernel would
+                    // spend the whole dot in a single lane; the tiled
+                    // float kernel spreads it over 32.
+                    let gate_buffer = buffers.upload_f32_transposed(gate_inp, width)?;
+                    let gate_inp = runtime
+                        .ops
+                        .bind_weight_buffers(&[gate_buffer], &[GpuWeightFormat::F32])?;
+                    Some(SharedLayer {
+                        gate_up,
+                        down,
+                        gate_inp,
+                        n_ff: layer.n_ff_shexp,
+                    })
+                }
+                (None, None, None, None) => None,
+                _ => return Err(shape("the shared expert's weights do not agree")),
+            };
             built.push(MoeLayer {
                 router,
                 router_spec,
@@ -363,12 +525,14 @@ impl MoeRuntime {
                 down_flat,
                 gate_up,
                 down,
+                shared,
             });
         }
         let gemv = runtime.ops.add_shader(EXPERT_GEMV)?;
         let flat = runtime.ops.add_shader(EXPERT_FLAT)?;
         let route = runtime.ops.add_shader(MOE_ROUTE)?;
         let reduce = runtime.ops.add_shader(MOE_REDUCE)?;
+        let scale_add = runtime.ops.add_shader(SIGMOID_SCALE_ADD)?;
         // The flag the reduction raises when a routed output is not finite.
         // It starts at zero, and it is sticky: the first failure is the one
         // that matters, so the flag is never cleared.
@@ -408,6 +572,11 @@ impl MoeRuntime {
             scales,
             sums,
             reduce,
+            shared_gate,
+            shared_up,
+            shared_term,
+            shared_gate_value,
+            scale_add,
         })
     }
 
@@ -781,6 +950,126 @@ impl MoeRuntime {
         // the residual streams, so the reduction does not touch a residual
         // of its own.
         self.record_reduce(commands, rows)?;
+        Ok(())
+    }
+
+    /// Record the shared expert of one layer.
+    ///
+    /// The shared expert is a dense gated FFN that every token goes
+    /// through: the gate projection reads the block input, the gate and
+    /// the up projections read it as well, and the down projection reads
+    /// their product. The term is scaled by the sigmoid of the gate and
+    /// added to the routed output, so the layer's output is complete on
+    /// the device and the host never carries it.
+    pub(crate) fn record_shared_expert(
+        &self,
+        commands: &super::TokenCommands<'_>,
+        layer: usize,
+        rows: usize,
+    ) -> Result<(), VulkanError> {
+        let layer = self
+            .layers
+            .get(layer)
+            .ok_or_else(|| shape("no such expert layer"))?;
+        let Some(shared) = layer.shared.as_ref() else {
+            // A checkpoint without a shared expert has nothing to add.
+            return Ok(());
+        };
+        if rows == 0 || rows > self.rows {
+            return Err(shape("invalid shared expert row count"));
+        }
+        let op = &self.runtime.ops;
+        let n_ff = shared.n_ff;
+        // The gate: an F32 dot of the block input with the gate weight.
+        // The host computes the same dot over the same row, so the two
+        // scale alike.
+        op.record_transposed_float_matmul_rows(
+            commands,
+            shared.gate_inp,
+            self.input,
+            &[(self.shared_gate_value, 1, 4)],
+            self.width,
+            rows,
+            self.width,
+        )?;
+        // The gate and the up projection of the shared expert.
+        {
+            let outputs = [
+                (self.shared_gate, n_ff, n_ff * 4),
+                (self.shared_up, n_ff, n_ff * 4),
+            ];
+            op.record_weight_matmul_rows(
+                commands,
+                shared.gate_up,
+                self.input,
+                self.q8,
+                self.scales,
+                self.q4_1_input_sums,
+                self.q8k,
+                self.q8k_scales,
+                &outputs,
+                self.width,
+                rows,
+                self.width,
+            )?;
+        }
+        // The SwiGLU intermediate: `silu(gate) * up`.
+        op.record_silu_mul_rows_into(
+            commands,
+            self.shared_gate,
+            self.shared_up,
+            self.shared_gate,
+            n_ff,
+            rows,
+            false,
+        )?;
+        // The down projection: the shared term, before the gate scales it.
+        {
+            let outputs = [(self.shared_term, self.width, self.width * 4)];
+            op.record_weight_matmul_rows(
+                commands,
+                shared.down,
+                self.shared_gate,
+                self.q8,
+                self.scales,
+                self.q4_1_input_sums,
+                self.q8k,
+                self.q8k_scales,
+                &outputs,
+                n_ff,
+                rows,
+                n_ff,
+            )?;
+        }
+        // The routed output plus the scaled shared term.
+        let push = [
+            op.f32_rows_word(
+                self.output,
+                rows,
+                self.width,
+                self.width,
+                "Qwen4 MoE output",
+            )?,
+            op.f32_rows_word(
+                self.shared_term,
+                rows,
+                self.width,
+                self.width,
+                "Qwen4 shared expert term",
+            )?,
+            op.f32_rows_word(
+                self.shared_gate_value,
+                rows,
+                1,
+                1,
+                "Qwen4 shared expert gate",
+            )?,
+            super::as_u32(self.width, "Qwen4 MoE width")?,
+            super::as_u32(rows, "Qwen4 shared expert rows")?,
+            super::as_u32(self.width, "Qwen4 shared expert stride")?,
+        ];
+        let grid = super::row_dispatch(self.width.div_ceil(64), rows, &op.context.limits)?;
+        op.record_linear_dispatch(commands, self.scale_add, op.arena_bindings, &push, grid);
         Ok(())
     }
 
@@ -1269,6 +1558,12 @@ mod tests {
             stride_gate: expert_rows(width, expert_ff),
             stride_up: expert_rows(width, expert_ff),
             stride_down: expert_rows(expert_ff, width),
+            shared_gate: None,
+            shared_up: None,
+            shared_down: None,
+            shared_gate_inp: None,
+            shared_format: GpuWeightFormat::Q8_0,
+            n_ff_shexp: 0,
         }];
         let runtime =
             MoeRuntime::new(context, rows, width, experts, used, expert_ff, 1.0, &layers).unwrap();
@@ -1414,6 +1709,130 @@ mod tests {
         assert!(worst <= 1e-3, "device and host disagree: {worst}");
     }
 
+    /// The shared expert on the device, against the host's formula.
+    ///
+    /// The device reads the same block input as the routed experts, runs
+    /// the gate and the up projection, multiplies them by the sigmoid of
+    /// the gate and adds the result to the routed output. The host does
+    /// the same with its own kernels, and the two agree to the last bits
+    /// the quantization allows.
+    #[test]
+    #[ignore = "requires a physical Vulkan device"]
+    fn qwen4_shared_expert_matches_the_host() {
+        let context = context();
+        let (width, expert_ff, experts, used, n_ff) =
+            (2048usize, 512usize, 4usize, 2usize, 512usize);
+        let rows = 1usize;
+        let gate_bytes = q8_experts(experts, width, expert_ff, 1);
+        let up_bytes = q8_experts(experts, width, expert_ff, 5);
+        let down_bytes = q8_experts(experts, expert_ff, width, 11);
+        let router_bytes = q8_experts(1, width, experts, 3);
+        // The shared expert: one gate and up pair, one down, and the F32
+        // gate that scales the term.
+        let shared_gate = q8_experts(1, width, n_ff, 7);
+        let shared_up = q8_experts(1, width, n_ff, 9);
+        let shared_down = q8_experts(1, n_ff, width, 13);
+        let shared_gate_inp: Vec<f32> = (0..width).map(|i| 0.5 * (0.17 * i as f32).sin()).collect();
+        let layers = vec![MoeLayerInput {
+            router: router_bytes.clone(),
+            router_n_in: width,
+            router_n_out: experts,
+            router_type: crate::GGMLType::Q8_0,
+            gate_exps: &gate_bytes,
+            up_exps: &up_bytes,
+            down_exps: &down_bytes,
+            format: GpuWeightFormat::Q8_0,
+            n_expert: experts,
+            n_ff_exp: expert_ff,
+            stride_gate: expert_rows(width, expert_ff),
+            stride_up: expert_rows(width, expert_ff),
+            stride_down: expert_rows(expert_ff, width),
+            shared_gate: Some(&shared_gate),
+            shared_up: Some(&shared_up),
+            shared_down: Some(&shared_down),
+            shared_gate_inp: Some(shared_gate_inp.clone()),
+            shared_format: GpuWeightFormat::Q8_0,
+            n_ff_shexp: n_ff,
+        }];
+        let runtime =
+            MoeRuntime::new(context, rows, width, experts, used, expert_ff, 1.0, &layers).unwrap();
+        let input: Vec<f32> = (0..rows * width).map(|i| (0.31 * i as f32).sin()).collect();
+        runtime.write_input(&input).unwrap();
+
+        // The routed output first: the shared term is added to it.
+        let commands = super::super::TokenCommands::begin(context).unwrap();
+        runtime.record_moe(&commands, 0, rows).unwrap();
+        commands.submit_and_wait().unwrap();
+        let mut routed = vec![0.0f32; rows * width];
+        runtime.read_output(&mut routed).unwrap();
+
+        // Then the shared expert, in the same arena.
+        let commands = super::super::TokenCommands::begin(context).unwrap();
+        runtime.record_shared_expert(&commands, 0, rows).unwrap();
+        commands.submit_and_wait().unwrap();
+        let mut combined = vec![0.0f32; rows * width];
+        runtime.read_output(&mut combined).unwrap();
+
+        // The host's formula: the gate is an F32 dot, the two projections
+        // are Q8_0 dots over the quantized block input, and the term is
+        // scaled by the sigmoid of the gate.
+        let mut q8 = vec![0u8; width];
+        let mut scales = vec![0.0f32; width / 32];
+        crate::ops::quantize_q8_0_into(&input, width, &mut q8, &mut scales);
+        let mut gate_proj = vec![0.0f32; n_ff];
+        let mut up_proj = vec![0.0f32; n_ff];
+        crate::ops::kernel::q8_0::dispatch::matmul_q8_0_quantized_range(
+            &shared_gate,
+            &q8,
+            &scales,
+            &mut gate_proj,
+            width,
+            0,
+            n_ff,
+        );
+        crate::ops::kernel::q8_0::dispatch::matmul_q8_0_quantized_range(
+            &shared_up,
+            &q8,
+            &scales,
+            &mut up_proj,
+            width,
+            0,
+            n_ff,
+        );
+        for (gate, up) in gate_proj.iter_mut().zip(up_proj.iter()) {
+            *gate = *gate / (1.0 + (-*gate).exp()) * *up;
+        }
+        let mut swiglu_q8 = vec![0u8; n_ff];
+        let mut swiglu_scales = vec![0.0f32; n_ff / 32];
+        crate::ops::quantize_q8_0_into(&gate_proj, n_ff, &mut swiglu_q8, &mut swiglu_scales);
+        let mut term = vec![0.0f32; width];
+        crate::ops::kernel::q8_0::dispatch::matmul_q8_0_quantized_range(
+            &shared_down,
+            &swiglu_q8,
+            &swiglu_scales,
+            &mut term,
+            n_ff,
+            0,
+            width,
+        );
+        let gate_value: f32 = input
+            .iter()
+            .zip(shared_gate_inp.iter())
+            .map(|(x, w)| x * w)
+            .sum();
+        let scale = 1.0 / (1.0 + (-gate_value).exp());
+
+        let mut worst = 0.0f32;
+        for (index, (actual, routed)) in combined.iter().zip(routed.iter()).enumerate() {
+            let expected = routed + scale * term[index];
+            worst = worst.max((actual - expected).abs());
+        }
+        eprintln!(
+            "qwen4 shared expert: gate={gate_value:.6} scale={scale:.6} worst_max_abs={worst:.3e}"
+        );
+        assert!(worst <= 1e-3, "the device and the host disagree: {worst}");
+    }
+
     /// The parts of the MoE, one at a time, against the host.
     #[test]
     #[ignore = "requires a physical Vulkan device"]
@@ -1445,6 +1864,12 @@ mod tests {
             stride_gate: expert_rows(width, expert_ff),
             stride_up: expert_rows(width, expert_ff),
             stride_down: expert_rows(expert_ff, width),
+            shared_gate: None,
+            shared_up: None,
+            shared_down: None,
+            shared_gate_inp: None,
+            shared_format: GpuWeightFormat::Q8_0,
+            n_ff_shexp: 0,
         }];
         let runtime =
             MoeRuntime::new(context, rows, width, experts, used, expert_ff, 1.0, &layers).unwrap();
@@ -1671,6 +2096,12 @@ mod tests {
             stride_gate: expert_rows(width, expert_ff),
             stride_up: expert_rows(width, expert_ff),
             stride_down: expert_rows(expert_ff, width),
+            shared_gate: None,
+            shared_up: None,
+            shared_down: None,
+            shared_gate_inp: None,
+            shared_format: GpuWeightFormat::Q8_0,
+            n_ff_shexp: 0,
         }];
         let mut runtime =
             MoeRuntime::new(context, rows, width, experts, used, expert_ff, 1.0, &layers).unwrap();
@@ -1788,6 +2219,12 @@ mod tests {
             stride_gate: expert_rows(width, expert_ff),
             stride_up: expert_rows(width, expert_ff),
             stride_down: expert_rows(expert_ff, width),
+            shared_gate: None,
+            shared_up: None,
+            shared_down: None,
+            shared_gate_inp: None,
+            shared_format: GpuWeightFormat::Q8_0,
+            n_ff_shexp: 0,
         }];
         let runtime =
             MoeRuntime::new(context, rows, width, experts, used, expert_ff, 1.0, &layers).unwrap();
@@ -1905,6 +2342,12 @@ mod tests {
                 stride_gate: expert_rows(width, expert_ff),
                 stride_up: expert_rows(width, expert_ff),
                 stride_down: expert_rows(expert_ff, width),
+                shared_gate: None,
+                shared_up: None,
+                shared_down: None,
+                shared_gate_inp: None,
+                shared_format: GpuWeightFormat::Q8_0,
+                n_ff_shexp: 0,
             }];
             // The bigger tables can run into the device's storage buffer
             // range, so a table the device refuses is reported and
@@ -2002,6 +2445,12 @@ mod tests {
             stride_gate: expert_rows(width, expert_ff),
             stride_up: expert_rows(width, expert_ff),
             stride_down: expert_rows(expert_ff, width),
+            shared_gate: None,
+            shared_up: None,
+            shared_down: None,
+            shared_gate_inp: None,
+            shared_format: GpuWeightFormat::Q8_0,
+            n_ff_shexp: 0,
         }];
         let runtime =
             MoeRuntime::new(context, rows, width, experts, used, expert_ff, 1.0, &layers).unwrap();

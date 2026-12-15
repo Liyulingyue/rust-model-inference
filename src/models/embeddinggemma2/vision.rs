@@ -27,6 +27,16 @@ use std::sync::Arc;
 
 pub const RMS_NORM_EPS: f32 = 1e-6;
 
+/// Queries per attention task. A block of queries shares each K vector, so
+/// the key traffic is divided by the block size; the score rows stay one per
+/// query, which is what keeps a single (query, head) pair's reduction order.
+///
+/// 16 measured as good as 8 and 32 on the tower's 768x768 shape (2304
+/// patches): the block's score rows are 16 x 2304 floats, which stays in L2,
+/// and the K traffic is already divided enough that a wider block only
+/// costs score-row traffic.
+const ATTENTION_QUERY_BLOCK: usize = 16;
+
 #[derive(Debug, Clone)]
 pub struct EmbeddingGemmaVisionConfig {
     pub depth: usize,
@@ -131,7 +141,14 @@ fn dequant_bf16_to_f32_linear(raw: &[u8], n_in: usize, n_out: usize) -> Vec<f32>
 
 #[cfg(test)]
 mod tests {
-    use super::dequant_bf16_to_f32_linear;
+    use super::{
+        dequant_bf16_to_f32_linear, EmbeddingGemmaVisionConfig, EmbeddingGemmaVisionModel, Linear,
+        VisionLayer,
+    };
+    use crate::core::tensor::{GGMLType, MetaValue, TensorInfo, TensorSource};
+    use crate::core::thread_pool::ComputePool;
+    use crate::ops::kernel::{QuantizedTensor, Weight};
+    use std::sync::Arc;
 
     #[test]
     fn linear_bf16_payload_keeps_pytorch_row_order() {
@@ -141,6 +158,265 @@ mod tests {
             .flat_map(|value| half::bf16::from_f32(*value).to_bits().to_le_bytes())
             .collect();
         assert_eq!(dequant_bf16_to_f32_linear(&raw, 3, 2), values);
+    }
+
+    /// An empty source: the attention test never reads a tensor.
+    struct EmptySource;
+
+    impl TensorSource for EmptySource {
+        fn metadata(&self, _: &str) -> Option<&MetaValue> {
+            None
+        }
+        fn tensor_info(&self, _: &str) -> Option<&TensorInfo> {
+            None
+        }
+        fn tensor_slice(&self, _: &str) -> Option<&[u8]> {
+            None
+        }
+    }
+
+    static EMPTY_SOURCE: std::sync::OnceLock<Arc<dyn TensorSource>> = std::sync::OnceLock::new();
+
+    fn empty_source<'a>() -> &'a Arc<dyn TensorSource> {
+        EMPTY_SOURCE.get_or_init(|| Arc::new(EmptySource))
+    }
+
+    /// The pre-blocking attention, kept as the A/B reference. It is one
+    /// (query, head) task at a time with a scalar value reduction -- the form
+    /// `cpu_attention` had before the query blocks.
+    fn reference_attention(
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        n_patches: usize,
+        embd: usize,
+        n_head: usize,
+        head_dim: usize,
+        attn_out: &mut [f32],
+    ) {
+        for task in 0..n_patches * n_head {
+            let i = task / n_head;
+            let head_off = (task % n_head) * head_dim;
+            let q_i = &q[i * embd + head_off..][..head_dim];
+            let mut scores = vec![0.0f32; n_patches];
+            for j in 0..n_patches {
+                let k_j = &k[j * embd + head_off..][..head_dim];
+                scores[j] = crate::ops::dot_f32(q_i, k_j, head_dim);
+            }
+            crate::ops::softmax::softmax_inplace(&mut scores);
+            let out_i = &mut attn_out[i * embd + head_off..][..head_dim];
+            for value in out_i.iter_mut() {
+                *value = 0.0;
+            }
+            for j in 0..n_patches {
+                let v_j = &v[j * embd + head_off..][..head_dim];
+                for d in 0..head_dim {
+                    out_i[d] += scores[j] * v_j[d];
+                }
+            }
+        }
+    }
+
+    /// A one-layer tower whose weights borrow the caller's bytes. Only the
+    /// attention is exercised, so the projections are zero and the attention
+    /// output is the identity projection.
+    fn synthetic_model<'a>(
+        zero_bytes: &'a [u8],
+        identity_bytes: &'a [u8],
+        pool: Arc<ComputePool>,
+    ) -> EmbeddingGemmaVisionModel<'a> {
+        let zero = || Linear {
+            weight: Weight::from_quantized(QuantizedTensor::from_bytes(
+                zero_bytes,
+                GGMLType::F32,
+                2,
+                2,
+            )),
+        };
+        let identity = || Linear {
+            weight: Weight::from_quantized(QuantizedTensor::from_bytes(
+                identity_bytes,
+                GGMLType::F32,
+                2,
+                2,
+            )),
+        };
+        EmbeddingGemmaVisionModel {
+            config: EmbeddingGemmaVisionConfig {
+                depth: 1,
+                embd: 2,
+                intermediate_size: 2,
+                head_count: 1,
+                head_dim: 2,
+                patch_size: 16,
+                spatial_merge_size: 3,
+                projection_dim: 2,
+                position_embedding_size: 8,
+                default_output_length: 1,
+                rope_theta: 100.0,
+                image_mean: [0.5; 3],
+                image_std: [0.5; 3],
+            },
+            source: empty_source(),
+            pool,
+            #[cfg(feature = "vulkan")]
+            device: std::cell::RefCell::new(None),
+            patch_input_proj: zero(),
+            position_embedding_table: vec![0.0; 2 * 8 * 2],
+            layers: vec![VisionLayer {
+                input_layernorm: vec![1.0; 2],
+                attn_q_w: zero(),
+                attn_k_w: zero(),
+                attn_v_w: identity(),
+                attn_out: identity(),
+                attn_q_norm: vec![1.0; 2],
+                attn_k_norm: vec![1.0; 2],
+                post_attention_layernorm: vec![1.0; 2],
+                pre_ffn_norm: vec![1.0; 2],
+                ffn_gate: zero(),
+                ffn_up: zero(),
+                ffn_down: zero(),
+                post_ffn_norm: vec![1.0; 2],
+            }],
+            vision_embed: zero(),
+        }
+    }
+
+    fn f32_bytes(rows: [f32; 4]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for value in rows {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        bytes
+    }
+
+    /// The FFN activation over the pool must produce the bits the serial
+    /// scalar loop produced.
+    ///
+    /// The old form was `gate[j] = gelu(gate[j]) * up[j]`; the new one is
+    /// `up[j] *= gelu(gate[j])`. The product is the same and IEEE
+    /// multiplication is commutative, so the two agree bit for bit -- and
+    /// the pool width cannot move a bit either, because every element is
+    /// independent of every other.
+    #[test]
+    fn the_pooled_activation_matches_the_serial_one_bitwise() {
+        let len = 4099usize;
+        let mut state = 0x1234_5678u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let gate: Vec<f32> = (0..len)
+            .map(|_| (next() as f32 / u64::MAX as f32) * 12.0 - 6.0)
+            .collect();
+        let up: Vec<f32> = (0..len)
+            .map(|_| (next() as f32 / u64::MAX as f32) * 4.0 - 2.0)
+            .collect();
+
+        // The serial form.
+        let mut expected = gate.clone();
+        for index in 0..len {
+            expected[index] = crate::ops::activation::gelu(expected[index]) * up[index];
+        }
+
+        for threads in [1usize, 2, 8] {
+            let pool = ComputePool::new(threads);
+            let mut actual = up.clone();
+            let gate_ptr = gate.as_ptr();
+            let up_ptr = actual.as_mut_ptr();
+            pool.compute(move |ith, nth| {
+                let (start, end) = crate::ops::kernel::f32::scalar::row_range(len, ith, nth);
+                if start >= end {
+                    return;
+                }
+                unsafe {
+                    let gate = std::slice::from_raw_parts(gate_ptr.add(start), end - start);
+                    let up = std::slice::from_raw_parts_mut(up_ptr.add(start), end - start);
+                    crate::ops::activation::gelu_mul_inplace(gate, up);
+                }
+            });
+            for (index, (a, b)) in actual.iter().zip(&expected).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "pool width {threads} moved element {index}"
+                );
+            }
+        }
+    }
+
+    /// The blocked attention must stay within the declared error bound of the
+    /// old one, and the pool width must not move it at all.
+    ///
+    /// The QK products and the softmax are produced in the same order, so the
+    /// only difference is the value reduction: the shared
+    /// `attention_value_reduce` accumulates with FMA on AVX2, the old form
+    /// accumulated `out[d] += score * v[d]`. The bound is the one the device
+    /// attention check uses, scaled by the number of keys.
+    #[test]
+    fn vision_attention_matches_the_reference_order() {
+        // 19 patches is one full block of 16 plus a partial one, so the
+        // block's tail is exercised too.
+        let n_patches = 19usize;
+        let embd = 2usize;
+        let n_head = 1usize;
+        let head_dim = 2usize;
+        let mut state = 0x1234_5678u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let q: Vec<f32> = (0..n_patches * embd)
+            .map(|_| (next() as f32 / u64::MAX as f32) * 2.0 - 1.0)
+            .collect();
+        let k = q.clone();
+        let v = q.clone();
+        let mut expected = vec![0.0f32; n_patches * embd];
+        reference_attention(&q, &k, &v, n_patches, embd, n_head, head_dim, &mut expected);
+        let scale = expected
+            .iter()
+            .fold(0.0f32, |peak, value| peak.max(value.abs()))
+            .max(1.0e-6);
+        let keys = (n_patches as f32 / 64.0).sqrt().max(1.0);
+        let limit = 1.0e-4 * scale * keys;
+
+        let zero_bytes = f32_bytes([0.0; 4]);
+        let identity_bytes = f32_bytes([1.0, 0.0, 0.0, 1.0]);
+        let mut first: Option<Vec<f32>> = None;
+        for threads in [1usize, 2, 8] {
+            let model = synthetic_model(
+                &zero_bytes,
+                &identity_bytes,
+                Arc::new(ComputePool::new(threads)),
+            );
+            let mut actual = vec![0.0f32; n_patches * embd];
+            model.cpu_attention(&q, &k, &v, n_patches, &mut actual);
+            for (index, (a, b)) in actual.iter().zip(&expected).enumerate() {
+                let difference = (a - b).abs();
+                assert!(
+                    difference <= limit,
+                    "pool width {threads} moved element {index} by {difference} (limit {limit})"
+                );
+            }
+            // The tasks partition (head, query block), so one worker owns a
+            // whole block and the pool width cannot move a bit.
+            match &first {
+                None => first = Some(actual),
+                Some(first) => {
+                    for (index, (a, b)) in actual.iter().zip(first).enumerate() {
+                        assert_eq!(
+                            a.to_bits(),
+                            b.to_bits(),
+                            "pool width {threads} moved element {index}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -618,8 +894,25 @@ impl<'a> EmbeddingGemmaVisionModel<'a> {
         }
     }
 
-    /// The CPU attention: one task per (query patch, head), each worker with
-    /// its own score buffer.
+    /// The CPU attention, blocked over query patches.
+    ///
+    /// The tower attends in both directions over every patch, so the work is
+    /// O(n^2) in the patch count. The arithmetic is not the bottleneck -- 16
+    /// layers of 2304^2 x 12 heads x 64 dims is ~130 GFLOP, a fraction of a
+    /// second on this box -- but the first implementation paid for it three
+    /// times over: one `vec![0.0; n_patches]` allocation per (patch, head)
+    /// task, 11 billion `dot_f32` calls of 64 elements each, and a scalar
+    /// value reduction. This form keeps the reduction order of one
+    /// (query, head) pair (the scores are still produced key-major and the
+    /// softmax is the same `softmax_inplace`), so the result is the old one
+    /// up to the value reduction's summation order, and it is checked against
+    /// the old one in `vision_attention_matches_the_reference_order`.
+    ///
+    /// The value reduction is the shared `attention_value_reduce`, which is
+    /// SIMD (AVX2/NEON) and is what Z-Image, Ming Image and SenseNova already
+    /// use. Its AVX2 form accumulates with FMA, so the last-bit rounding
+    /// differs from the old `out[d] += score * v[d]`; that is the declared
+    /// error bound, not a regression.
     fn cpu_attention(
         &self,
         q: &[f32],
@@ -631,44 +924,72 @@ impl<'a> EmbeddingGemmaVisionModel<'a> {
         let embd = self.config.embd;
         let n_head = self.config.head_count;
         let head_dim = self.config.head_dim;
-        let tasks = n_patches * n_head;
+        // One query block per (head, block) task. A block of queries shares
+        // each K vector, so the key traffic is divided by the block size; the
+        // score rows stay one per query, which is what keeps the softmax
+        // reduction order of a single (query, head) pair.
+        let query_blocks = n_patches.div_ceil(ATTENTION_QUERY_BLOCK);
+        let tasks = query_blocks * n_head;
         let q_ptr = q.as_ptr();
         let k_ptr = k.as_ptr();
-        let v_ptr = v.as_ptr();
         let out_ptr = attn_out.as_mut_ptr();
+        let threads = self.pool.n_threads().max(1);
+        // `threads` score rows, each `ATTENTION_QUERY_BLOCK * n_patches`.
+        let mut scores = vec![0.0f32; threads * ATTENTION_QUERY_BLOCK * n_patches];
+        let scores_ptr = scores.as_mut_ptr();
         self.pool.compute(move |ith, nth| {
             let (start, end) = crate::ops::kernel::f32::scalar::row_range(tasks, ith, nth);
             if start >= end {
                 return;
             }
-            let mut scores = vec![0.0f32; n_patches];
+            // SAFETY: `ith` indexes only this worker's score rows, and the
+            // tasks partition (head, query block), so no two workers write
+            // the same output run.
+            let rows = unsafe {
+                std::slice::from_raw_parts_mut(
+                    scores_ptr.add(ith * ATTENTION_QUERY_BLOCK * n_patches),
+                    ATTENTION_QUERY_BLOCK * n_patches,
+                )
+            };
             for task in start..end {
-                let i = task / n_head;
-                let head_off = (task % n_head) * head_dim;
-                // SAFETY: the pointers come from slices the caller checked; each
-                // task reads only its own head column and writes only its own
-                // output rows.
+                let head = task / query_blocks;
+                let block = task % query_blocks;
+                let query_base = block * ATTENTION_QUERY_BLOCK;
+                let query_count = (n_patches - query_base).min(ATTENTION_QUERY_BLOCK);
+                let head_off = head * head_dim;
+                // SAFETY: the pointers come from slices the caller checked.
                 unsafe {
-                    let q_i = std::slice::from_raw_parts(q_ptr.add(i * embd + head_off), head_dim);
+                    // Key-major: each K vector is read once for the whole
+                    // query block. The products, and their order, are the
+                    // same as one query at a time.
                     for j in 0..n_patches {
                         let k_j =
                             std::slice::from_raw_parts(k_ptr.add(j * embd + head_off), head_dim);
-                        scores[j] = crate::ops::dot_f32(q_i, k_j, head_dim);
-                    }
-                    crate::ops::softmax::softmax_inplace(&mut scores);
-                    let out_i =
-                        std::slice::from_raw_parts_mut(out_ptr.add(i * embd + head_off), head_dim);
-                    // The reduction below accumulates, so the slice starts at
-                    // zero: the device path may have written it before failing.
-                    for value in out_i.iter_mut() {
-                        *value = 0.0;
-                    }
-                    for j in 0..n_patches {
-                        let v_j =
-                            std::slice::from_raw_parts(v_ptr.add(j * embd + head_off), head_dim);
-                        for d in 0..head_dim {
-                            out_i[d] += scores[j] * v_j[d];
+                        for local in 0..query_count {
+                            let query = query_base + local;
+                            let q_q = std::slice::from_raw_parts(
+                                q_ptr.add(query * embd + head_off),
+                                head_dim,
+                            );
+                            rows[local * n_patches + j] = crate::ops::dot_f32(q_q, k_j, head_dim);
                         }
+                    }
+                    for local in 0..query_count {
+                        let query = query_base + local;
+                        let row = &mut rows[local * n_patches..(local + 1) * n_patches];
+                        crate::ops::softmax::softmax_inplace(row);
+                        let out_q = std::slice::from_raw_parts_mut(
+                            out_ptr.add(query * embd + head_off),
+                            head_dim,
+                        );
+                        // The reduction accumulates, so the slice starts at
+                        // zero: the device path may have written it first.
+                        for value in out_q.iter_mut() {
+                            *value = 0.0;
+                        }
+                        crate::ops::attention_value_reduce(
+                            v, row, out_q, 0, embd, head_off, n_patches, head_dim,
+                        );
                     }
                 }
             }
@@ -806,7 +1127,7 @@ impl<'a> EmbeddingGemmaVisionModel<'a> {
             crate::ops::norm::rms_norm_inplace(row, &layer.pre_ffn_norm, RMS_NORM_EPS);
         }
 
-        // Step h: SwiGLU FFN.
+        // Step h: GeGLU FFN.
         let mut gate_buf = vec![0.0f32; n_patches * cfg.intermediate_size];
         let mut up_buf = vec![0.0f32; n_patches * cfg.intermediate_size];
         let mut ffn_out = vec![0.0f32; n_patches * embd];
@@ -816,12 +1137,45 @@ impl<'a> EmbeddingGemmaVisionModel<'a> {
         layer
             .ffn_up
             .forward_rows(&self.pool, &ff_x, &mut up_buf, n_patches);
-        for j in 0..gate_buf.len() {
-            gate_buf[j] = crate::ops::activation::gelu(gate_buf[j]) * up_buf[j];
-        }
+        // The activation is `up *= gelu(gate)` over n_patches *
+        // intermediate_size elements -- 7.1 million of them at the tower's
+        // default 768x768 shape. It was a serial scalar loop, so one core
+        // spent 7% of the whole image on it; over the pool it is 4.3x
+        // faster, and the values are bit-for-bit the ones the serial loop
+        // produced (the product is the same, and IEEE multiplication is
+        // commutative).
+        //
+        // The shared `gelu_mul_inplace` writes the product into the `up`
+        // buffer, so the down projection reads `up_buf` instead of
+        // `gate_buf` -- the same convention llama's Gemma-2 branch uses.
+        //
+        // The shared `gelu_mul_approx_inplace` would be faster still (it
+        // runs a vectorised tanh: 3.4 ms against 14.3 ms for this form),
+        // but its tanh is a polynomial approximation, so it would make the
+        // tower's output differ from the reference. The difference is
+        // small (about 1e-8 relative here) but it is a change, and the
+        // end-to-end gain does not show on a host whose wall time swings
+        // by 12% -- so the exact form is the one that ships.
+        let activation_len = gate_buf.len();
+        let gate_ptr = gate_buf.as_ptr();
+        let up_ptr = up_buf.as_mut_ptr();
+        self.pool.compute(move |ith, nth| {
+            let (start, end) = crate::ops::kernel::f32::scalar::row_range(activation_len, ith, nth);
+            if start >= end {
+                return;
+            }
+            // SAFETY: the pool runs one dispatch at a time, the two buffers
+            // hold `activation_len` elements each, and the workers' ranges
+            // are disjoint.
+            unsafe {
+                let gate = std::slice::from_raw_parts(gate_ptr.add(start), end - start);
+                let up = std::slice::from_raw_parts_mut(up_ptr.add(start), end - start);
+                crate::ops::activation::gelu_mul_inplace(gate, up);
+            }
+        });
         layer
             .ffn_down
-            .forward_rows(&self.pool, &gate_buf, &mut ffn_out, n_patches);
+            .forward_rows(&self.pool, &up_buf, &mut ffn_out, n_patches);
 
         // Step i: post_ffn_norm + residual.
         for p in 0..n_patches {

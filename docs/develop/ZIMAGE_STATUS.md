@@ -786,6 +786,14 @@ decoder），它们不需要更快，只需要不坏。
 实测（临时把门槛抬到设备给不出的高度）：单 warp 变体 attention 7006 ms、
 **md5 仍是 `7a810c48fc44`** —— 两个变体数值上完全等价 ✓。
 
+> **同一类账也会算错，而且错在「估多了」那一侧。** 2026-12-15 查出：在线注意力的
+> **宽 kernel** 被按窄 kernel 的公式估算，多算了 16 KiB（窄 shader 有的
+> `stage[1024]` vec4 数组，宽 shader 没有）⇒ 主机要 38112 字节而 shader 只用
+> 21728 ⇒ 32 KiB 的设备（Lavapipe）被误拒，CI 的设备回归因此红灯。
+> 修法是让估算等于 shader 的声明，并加一条测试把两者钉在一起
+> （`the_online_kernels_shared_memory_matches_their_shaders`）——
+> 见 [COMPLETED_NOTES.md](COMPLETED_NOTES.md) §3.15。
+
 ### 12.7 收益
 
 | | attention | denoise | 端到端 |

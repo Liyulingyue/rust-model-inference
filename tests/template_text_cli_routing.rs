@@ -17,6 +17,29 @@ fn write_template_text_header(path: &Path) {
 }
 
 #[test]
+fn server_validates_template_text_flags_before_upscale_dispatch() {
+    let model = std::env::temp_dir().join(format!(
+        "rmi-template-text-server-routing-{}.gguf",
+        std::process::id()
+    ));
+    write_template_text_header(&model);
+    let output = Command::new(env!("CARGO_BIN_EXE_rust-model-server"))
+        .arg("--model")
+        .arg(&model)
+        .arg("--image-upscale")
+        .output()
+        .unwrap();
+    fs::remove_file(model).unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr
+            .contains("Architecture minicpm5_moe does not support --image-upscale in server mode"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn early_cli_modes_validate_before_template_text_dispatch() {
     let model = std::env::temp_dir().join(format!(
         "rmi-template-text-cli-routing-{}.gguf",

@@ -303,6 +303,13 @@ jobs:
           target/inkling2-ci-venv/bin/python -m unittest tools.converter.inkling2_dspark.test_convert_inkling2_dspark
       - run: 'cargo test --locked --lib models::diffusion::dreamx::kernels::tests::'
       - run: cargo test --locked --test unlimited_ocr_cli
+      - name: PaddleOCR-VL model, CLI and converter regressions
+        run: |
+          cargo test --locked --lib models::paddleocr_vl::
+          cargo test --locked --test paddleocr_vl_cli
+          python3 -m venv target/paddleocr-vl-ci-venv
+          target/paddleocr-vl-ci-venv/bin/python -m pip install numpy
+          target/paddleocr-vl-ci-venv/bin/python -m unittest tools.converter.paddleocr_vl.test_convert
       - run: cargo test --locked --test unlimited_svg_cli
       - run: cargo test --locked --test qwen_image_2_1_unit --test qwen_image_2_1_pipeline
       - name: Q8 dispatch without F16C
@@ -525,6 +532,12 @@ jobs:
       # filter never matched it under `vulkan::ops::tests::`.
       - name: Shader index constants match the shader table
         run: cargo test --locked --features vulkan --lib vulkan::ops::tests::operator_indices_match_shader_modules
+      # The host refuses an attention kernel whose workgroup memory the
+      # device cannot afford, so the estimate has to be the shader's usage.
+      # When it drifts, the kernel is refused on a device that had the room
+      # for it -- which is how the wide kernel lost the Lavapipe run.
+      - name: The online kernels' shared memory matches their shaders
+        run: cargo test --locked --features vulkan --lib vulkan::ops::tests::the_online_kernels_shared_memory_matches_their_shaders
       # The K-quant shaders have no reduction-mode switch, and their barriers
       # are in uniform control flow. Both are properties of the shader source
       # that a device test only catches indirectly -- a barrier in
