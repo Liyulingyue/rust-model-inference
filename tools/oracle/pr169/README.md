@@ -232,6 +232,57 @@ policy and **6.8 s** with `--compute vulkan`. A short text prompt (0.08 s CPU)
 and a 2 s mono clip (1.24 s CPU) stay on the host under the automatic policy,
 where they are faster; `--compute vulkan` offloads them as asked.
 
+### The vision tower's CPU attention (2026-12-15)
+
+The CPU attention was the tower's largest single cost, and not because of its
+arithmetic: 16 layers of 2304x2304x12 heads x 64 dims is ~130 GFLOP, a
+fraction of a second on this box. The implementation paid for it three times
+over -- one `vec![0.0; n_patches]` allocation per (patch, head) task, 11
+billion `dot_f32` calls of 64 elements each, and a hand-written scalar value
+reduction.
+
+Two changes, both measured on an x86_64 Core Ultra 5 125H (8 threads,
+`release-fast`, 768x768 image):
+
+| | before | after |
+| --- | --- | --- |
+| the tower's attention, 16 layers | **8.50 s** | **4.54 s** (1.87x) |
+| the whole image, CPU, end to end | **18.5 s** | **14.5 s** (1.27x) |
+
+1. **The query block** (`src/models/embeddinggemma2/vision.rs`). The tower now
+   walks 16 queries at a time, so each K vector is read once for the block
+   instead of once per query, and the score rows come from one per-worker
+   buffer instead of one allocation per task. The score row of a (query, head)
+   pair is still produced in the same order and goes through the same
+   `softmax_inplace`, so only the value reduction's rounding differs.
+2. **The shared value reduction** (`src/ops/attention_value.rs`). Its AVX2 and
+   NEON forms were dimension-outer: for each dimension block they walked every
+   token, which read 32 of every 64-byte line and streamed the whole value
+   matrix once per block -- a 64-wide head was walked eight times. The forms
+   are now token-outer, so each token's value vector is read once and the
+   score is broadcast once for the whole width. **The accumulation order per
+   element is unchanged**, so the result is bit-for-bit the one the old form
+   produced; `the_token_outer_form_matches_the_dimension_outer_one_bitwise`
+   pins that over ten shapes.
+
+The second change is a shared-operator fix, so it touches every caller of
+`attention_value_reduce` (Unlimited-OCR, Ming Image, SenseNova-U1, Z-Image's
+DiT and text tower, AuK, Aion, Idol and YuE2). Because the output is
+bit-identical, their results are bit-identical too.
+
+Numbers:
+
+| check | result |
+| --- | --- |
+| vision tower vs the HF fixture | relative L2 **1.07e-5** (bound 1e-4), cosine **1.00000000** |
+| vision text vs the HF fixture | relative L2 **9.3e-6** |
+| final image embedding vs the HF fixture | relative L2 **0.0164** (bound 0.022) |
+| device tower vs the CPU tower | relative L2 **6.31e-6** (the same run before the change: 6.22e-6) |
+| `cargo test --profile release-fast --lib` | 2230 passed, 0 failed, 157 ignored |
+
+The device path is unchanged, so the automatic policy still takes the vision
+tower's attention to the device; the CPU path is the one that got faster.
+
 The automatic policy keeps the text tower's and the audio tower's projections
 on the host: the batched linear runtime is rebuilt for every weight
 (TODO-049), so the setup costs more than the projections save (the media path

@@ -123,17 +123,30 @@ unsafe fn attention_value_reduce_neon(
     head_width: usize,
 ) {
     use std::arch::aarch64::*;
+    // The token loop is outermost so each token's value vector is read once,
+    // contiguously, and the score is broadcast once for the whole width
+    // instead of once per dimension block.
+    //
+    // The accumulation order per element is unchanged: for a fixed dimension
+    // the terms still arrive in token order, so the result is the one the
+    // dimension-outer form produced.
     let mut dim = 0;
     while dim + 4 <= head_width {
-        let mut acc = vdupq_n_f32(0.0);
+        // Up to eight 4-wide accumulators (32 dimensions) are held at once.
+        let blocks = (head_width - dim).min(32) / 4;
+        let mut acc = [vdupq_n_f32(0.0); 8];
         for token in 0..n_tokens {
             let start = base + token * row_stride + head_offset + dim;
             let weight = vdupq_n_f32(scores[token]);
-            let v = vld1q_f32(values.as_ptr().add(start));
-            acc = vfmaq_f32(acc, weight, v);
+            for block in 0..blocks {
+                let v = vld1q_f32(values.as_ptr().add(start + block * 4));
+                acc[block] = vfmaq_f32(acc[block], weight, v);
+            }
         }
-        vst1q_f32(output.as_mut_ptr().add(dim), acc);
-        dim += 4;
+        for block in 0..blocks {
+            vst1q_f32(output.as_mut_ptr().add(dim + block * 4), acc[block]);
+        }
+        dim += blocks * 4;
     }
     while dim < head_width {
         let mut sum = 0.0f32;
@@ -158,17 +171,33 @@ unsafe fn attention_value_reduce_avx2(
     head_width: usize,
 ) {
     use std::arch::x86_64::*;
+    // The token loop is outermost so each token's value vector is read once,
+    // contiguously, and the score is broadcast once for the whole width
+    // instead of once per dimension block.
+    //
+    // The dimension-outer form this replaces read 32 of every 64-byte line
+    // and streamed the whole value matrix once per dimension block, so a
+    // 64-wide head was walked eight times. The accumulation order per element
+    // is unchanged: for a fixed dimension the terms still arrive in token
+    // order, so the result is bit-for-bit the one the dimension-outer form
+    // produced.
     let mut dim = 0;
     while dim + 8 <= head_width {
-        let mut acc = _mm256_setzero_ps();
+        // Up to eight 8-wide accumulators (64 dimensions) are held at once.
+        let blocks = (head_width - dim).min(64) / 8;
+        let mut acc = [_mm256_setzero_ps(); 8];
         for token in 0..n_tokens {
             let start = base + token * row_stride + head_offset + dim;
             let weight = _mm256_set1_ps(scores[token]);
-            let v = _mm256_loadu_ps(values.as_ptr().add(start));
-            acc = _mm256_fmadd_ps(weight, v, acc);
+            for block in 0..blocks {
+                let v = _mm256_loadu_ps(values.as_ptr().add(start + block * 8));
+                acc[block] = _mm256_fmadd_ps(weight, v, acc[block]);
+            }
         }
-        _mm256_storeu_ps(output.as_mut_ptr().add(dim), acc);
-        dim += 8;
+        for block in 0..blocks {
+            _mm256_storeu_ps(output.as_mut_ptr().add(dim + block * 8), acc[block]);
+        }
+        dim += blocks * 8;
     }
     while dim < head_width {
         let mut sum = 0.0f32;
@@ -184,6 +213,104 @@ unsafe fn attention_value_reduce_avx2(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The dimension-outer form the token-outer one replaced: for each
+    /// dimension block, walk every token. It reads 32 of every 64-byte line
+    /// and streams the whole value matrix once per block, but it is the
+    /// reference the current form has to agree with bit for bit.
+    fn reference_dimension_outer(
+        values: &[f32],
+        scores: &[f32],
+        output: &mut [f32],
+        base: usize,
+        row_stride: usize,
+        head_offset: usize,
+        n_tokens: usize,
+        head_width: usize,
+    ) {
+        output[..head_width].fill(0.0);
+        let mut dim = 0;
+        while dim + 8 <= head_width {
+            // One accumulator per lane, each taking the terms in token
+            // order -- the same sequence the vector form used.
+            let mut acc = [0.0f32; 8];
+            for token in 0..n_tokens {
+                let start = base + token * row_stride + head_offset + dim;
+                let weight = scores[token];
+                for lane in 0..8 {
+                    acc[lane] = weight.mul_add(values[start + lane], acc[lane]);
+                }
+            }
+            for lane in 0..8 {
+                output[dim + lane] = acc[lane];
+            }
+            dim += 8;
+        }
+        while dim < head_width {
+            let mut sum = 0.0f32;
+            for token in 0..n_tokens {
+                let start = base + token * row_stride + head_offset + dim;
+                sum += scores[token] * values[start];
+            }
+            output[dim] = sum;
+            dim += 1;
+        }
+    }
+
+    /// The token-outer form must agree with the dimension-outer one bit for
+    /// bit: for a fixed dimension the terms still arrive in token order.
+    #[test]
+    fn the_token_outer_form_matches_the_dimension_outer_one_bitwise() {
+        for (n_tokens, head_width, row_stride, head_offset) in [
+            (1usize, 8usize, 8usize, 0usize),
+            (7, 64, 96, 16),
+            (33, 64, 64, 0),
+            (16, 24, 40, 8),
+            (5, 12, 16, 4),
+            (64, 128, 192, 64),
+            (8, 72, 80, 0),
+            (3, 130, 136, 0),
+            (9, 96, 128, 32),
+            (11, 40, 48, 8),
+        ] {
+            let values: Vec<f32> = (0..n_tokens * row_stride)
+                .map(|i| ((i as f32) * 0.37).sin() * 3.0)
+                .collect();
+            let scores: Vec<f32> = (0..n_tokens)
+                .map(|i| (i as f32 * 0.11).cos())
+                .collect();
+            let mut actual = vec![0.0f32; head_width];
+            let mut expected = vec![0.0f32; head_width];
+            attention_value_reduce(
+                &values,
+                &scores,
+                &mut actual,
+                0,
+                row_stride,
+                head_offset,
+                n_tokens,
+                head_width,
+            );
+            reference_dimension_outer(
+                &values,
+                &scores,
+                &mut expected,
+                0,
+                row_stride,
+                head_offset,
+                n_tokens,
+                head_width,
+            );
+            for (index, (a, b)) in actual.iter().zip(&expected).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "tokens={n_tokens} width={head_width} stride={row_stride} \
+                     offset={head_offset}: element {index} moved"
+                );
+            }
+        }
+    }
 
     #[test]
     fn scalar_and_simd_match_single_token() {

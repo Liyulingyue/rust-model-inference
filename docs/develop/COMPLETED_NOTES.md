@@ -2367,6 +2367,93 @@ rayon worker 与调用线程看到的是同一个值 ⇒ 没有「看不见请�
 - **需要复核 `--compute vulkan` 下 EG2 的设备路径**（TODO-059 的第三条）——
   本机只有 lavapipe ⇒ 「设备为什么没接活」判不了。
 
+---
+
+### 4.30 EG2 视觉塔的注意力：瓶颈是实现不是算子量 —— 分块 + 共享归约改序后 8.5 s → 4.5 s
+
+**症状**：EG2 的媒体路径（768×768 图）在 CPU 上要 14.5 s，视觉塔占其中 14.8 s
+（TODO-059 的更正三）。TODO-059 当时把原因记成「**O(n²) 的算子量本身**」——
+16 层 × 2304² × 12 head × 64 dim ≈ **130 GFLOP**，在本机（18 核 / AVX2）不到 1 s
+⇒ ⇒ **那个归因是错的**：慢的是**实现**。
+
+**实测**（本机 x86_64 / Intel Core Ultra 5 125H / 18 线程 / `release-fast`）：
+
+| 项 | 值 |
+|---|---|
+| `has_avx512_fma()` | **false**（这机器没有 AVX-512，AVX2 是最快的向量宽度） |
+| L1d / L2 / L3 | 48 KiB / 2 MiB / 18 MiB |
+
+**分相归因**（`ATTENTION_QUERY_BLOCK=16`，一次调用的墙钟；把某一相去掉再测差值）：
+
+| 相 | 耗时 | 占比 |
+|---|---|---|
+| QK（11 亿次 64 宽 `dot_f32`） | 0.081 s | 39% |
+| softmax | 0.028 s | 14% |
+| **V 归约** | **0.097 s** | **47%** |
+
+⇒ ⇒ 归因和「算子量」的猜测完全不同。
+
+**病根（一）**：原 `cpu_attention` 每个 (patch, head) 任务**重新分配一条
+`vec![0.0; n_patches]`**（每层 27648 次分配），并且 V 归约是**手写的标量循环**。
+
+**病根（二）**：共享的 `attention_value_reduce`（`src/ops/attention_value.rs`）
+的 AVX2/NEON 实现是**维度在外**的：先遍历每个维度块，再遍历每个 token ⇒
+**每条 64 B 的 cache line 只用了 32 B**，而且**整张 value 矩阵每个维度块重流一遍**
+⇒ 一个 64 宽的 head 被走了 8 遍。
+
+**修法**：
+
+1. **query 分块**（`src/models/embeddinggemma2/vision.rs`）：一次走 16 个 query，
+   每个 K 向量对整块只读一次；scores 行来自**每个 worker 一条**缓冲，而不是每任务一次分配。
+   ⇒ **每个 (query, head) 的分数行仍然按同样的顺序产生、仍然过同一个
+   `softmax_inplace`** ⇒ 只有 V 归约的舍入不同。
+2. **共享归约改成 token 在外**（`src/ops/attention_value.rs`）：每个 token 的 value
+   向量连续读一次，score 对整个宽度只广播一次。
+   ⇒ **每个元素的累加顺序没变**（固定维度上项仍按 token 顺序来）
+   ⇒ ⇒ **结果与旧形式逐位相同** ⇒ 新测试
+   `the_token_outer_form_matches_the_dimension_outer_one_bitwise`（十种形状）钉住这一点。
+
+**为什么第 2 条要改共享算子**：那个循环顺序对**所有**调用方都是病态的
+（Unlimited-OCR、Ming Image、SenseNova-U1、Z-Image 的 DiT 与文本塔、AuK、Aion、
+Idol、YuE2 都调它）⇒ ⇒ 修共享算子比在 EG2 里另写一份好。
+因为输出**逐位不变**，这些调用方的结果也逐位不变 ⇒ 回归证据是「全量 lib 绿 +
+逐位测试」，不需要每个模型重跑一遍 oracle。
+
+**改完的数字**（同一台机器）：
+
+| 指标 | 改前 | 改后 |
+|---|---|---|
+| 视觉塔注意力，16 层合计 | **8.50 s** | **4.54 s**（1.87×） |
+| 整图 CPU，端到端 | **18.5 s** | **14.5 s**（1.27×） |
+| 注意力的一次调用（同进程内背靠背，旧 vs 新） | 0.376–0.452 s | **0.193–0.227 s** |
+
+**数值验收**（判据取「声明过的误差界」，不是逐位）：
+
+| 检查 | 结果 |
+|---|---|
+| 视觉塔 vs HF fixture | relative L2 **1.07e-5**（界 1e-4），cosine 1.00000000 |
+| 视觉文本 vs HF fixture | relative L2 **9.3e-6** |
+| 最终图像 embedding vs HF fixture | relative L2 **0.0164**（界 0.022） |
+| 设备塔 vs CPU 塔 | relative L2 **6.31e-6**（改前同一次跑：6.22e-6） |
+| `cargo test --profile release-fast --lib` | **2230 passed / 0 failed / 157 ignored** |
+
+**误差界的来源**：唯一与旧实现不同的是 **V 归约的 FMA**（旧的 `out[d] += score * v[d]`
+是「先乘后加」两次舍入，新的 `attention_value_reduce` 用 FMA 一次舍入）
+⇒ 单元测试 `vision_attention_matches_the_reference_order` 把新实现与旧顺序的参考
+实现对比，门限取仓库既有的那套（`1e-4 * scale * sqrt(keys/64)`，与设备注意力检查同源）。
+
+**测量方法上的两个坑**（这台机器噪音很大，load average 常在 7–11）：
+
+1. **位置偏差**：每轮固定先跑 A 再跑 B，会系统性地让第二个吃亏
+   （同一二进制两遍相差 6.9%）⇒ 必须**每轮交替顺序**。
+2. **内层计时污染**：在每个 query 上打 `Instant::now()`（每层 27 万次）会把
+   「softmax 占 45%」这种结论整个带偏 ⇒ 归因要用「**去掉某一相再测差值**」，
+   或者在**同一进程内**背靠背跑旧/新两种实现取最小值。
+
+**顺带**：TODO-059 的「视觉塔里剩下的串行段（RMSN
+
+---
+
 ### 4.32 EG2 的媒体路径在 HTTP 上是断的：CLI 能嵌图/音频，服务端却只要 mmproj
 
 **症状**：CLI 的 `--embedding --image/--audio` 走的是
