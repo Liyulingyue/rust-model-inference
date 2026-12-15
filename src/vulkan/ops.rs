@@ -167,6 +167,15 @@ const QWEN35_ATTENTION_ONLINE_SHADER: &[u8] =
     include_bytes!("../../shaders/bin/qwen35_attention_online.spv");
 // Number of scores held in workgroup memory by qwen35_attention.comp.
 const QWEN35_SHARED_SCORES: usize = 4096;
+
+/// The workgroup memory `qwen35_attention` needs.
+///
+/// The shader holds `scores[4096]`, `lane_max[64]` and `lane_sum[64]`. The
+/// arrays are **declared**, not sized by the call, so every dispatch needs
+/// them -- including the short path, which keeps fewer scores.
+pub(crate) fn qwen35_attention_shared_bytes() -> usize {
+    4096 * 4 + 64 * 4 + 64 * 4
+}
 const QWEN35_RECURRENT_CONV_SHADER: &[u8] =
     include_bytes!("../../shaders/bin/qwen35_recurrent_conv.spv");
 const QWEN35_RECURRENT_SSM_SHADER: &[u8] =
@@ -476,15 +485,63 @@ pub(crate) const ONLINE_MULTI_QUERIES: usize = 8;
 /// are shared by every warp of the workgroup.
 pub(crate) fn online_shared_bytes(warps: usize, queries: usize) -> usize {
     let group = warps * queries;
-    group * 128 * 4 + 1024 * 16 + group * 32 * 4 + group * 3 * 4
+    group * 128 * 4 + 1024 * 16 + group * 32 * 4 + group * 4 * 4
+}
+
+/// The workgroup memory an operator's shader needs.
+///
+/// Only the operators whose shader needs more than the 16 KiB Vulkan
+/// guarantees are listed; the rest fit everywhere.
+///
+/// A device that cannot afford a shader cannot create its pipeline, and the
+/// operator pipelines are all created up front -- so a shader the device
+/// cannot hold would take the **whole device path** down, instead of the one
+/// operator declining. The numbers are the shaders' own shared arrays, and
+/// `the_online_kernels_shared_memory_matches_their_shaders` pins them to the
+/// shader source.
+/// The workgroup memory `q8_matmul_tiled_dp4a` needs.
+///
+/// The shader stages `input_stage[MAX_TOKENS * CHUNK_BLOCKS * INPUT_WORDS_PER_BLOCK]`
+/// and `scale_stage[MAX_TOKENS * CHUNK_BLOCKS]`.
+pub(crate) fn q8_tiled_matmul_shared_bytes() -> usize {
+    32 * 16 * 8 * 4 + 32 * 16 * 4
+}
+
+pub(crate) fn operator_workgroup_bytes(index: usize) -> u32 {
+    match index {
+        ATTENTION_ONLINE => online_shared_bytes(ONLINE_WARPS, ONLINE_QUERIES) as u32,
+        ATTENTION_ONLINE_MULTI => {
+            online_shared_bytes(ONLINE_MULTI_WARPS, ONLINE_MULTI_QUERIES) as u32
+        }
+        // The wide kernel and the Qwen3.5 one are the same shader source.
+        ATTENTION_ONLINE_WIDE | QWEN35_ATTENTION_ONLINE => online_wide_shared_bytes() as u32,
+        QWEN35_ATTENTION => qwen35_attention_shared_bytes() as u32,
+        _ => 0,
+    }
+}
+
+/// The workgroup memory the wide online kernel needs.
+///
+/// The wide kernel stages the keys once for eight queries
+/// (`stage[32][129]`) and holds the queries in `queries[8][128]`. It has
+/// none of the narrow kernel's `stage[1024]` array, so the narrow formula
+/// overstates its need by 16 KiB -- enough to refuse the kernel on a device
+/// that has the room for it.
+pub(crate) fn online_wide_shared_bytes() -> usize {
+    8 * 128 * 4 + 32 * 129 * 4 + 8 * 32 * 4 + 3 * 8 * 4
 }
 
 pub(crate) fn require_online_attention(context: &VulkanContext) -> Result<(), VulkanError> {
     require_tiled_attention(context)?;
-    // Sixteen queries plus 32 staged keys/values and their online softmax state.
-    if context.limits.max_compute_shared_memory_size < 27 * 1024 {
+    // The cheapest of the online kernels: the wide one and the Qwen3.5 one
+    // both need 21728 bytes. The per-pipeline check in
+    // `record_online_attention` compares the device against the pipeline it
+    // picked, so this only has to be the floor the family shares -- the
+    // narrow kernel needs more than this and is refused by its own check.
+    let cheapest = online_wide_shared_bytes();
+    if context.limits.max_compute_shared_memory_size < cheapest as u32 {
         return Err(VulkanError::UnsupportedShape(
-            "online attention requires 27 KiB of workgroup memory".into(),
+            format!("online attention requires {cheapest} bytes of workgroup memory").into(),
         ));
     }
     Ok(())
@@ -495,6 +552,15 @@ pub(super) fn require_qwen35_attention(
     length: usize,
     head_dim: usize,
 ) -> Result<(), VulkanError> {
+    // The shader's shared arrays are declared, not sized by the call, so
+    // every dispatch needs them -- the short path too. A device that cannot
+    // afford them cannot run this kernel at all.
+    let needed = qwen35_attention_shared_bytes();
+    if context.limits.max_compute_shared_memory_size < needed as u32 {
+        return Err(VulkanError::UnsupportedShape(format!(
+            "Qwen3.5 attention needs {needed} bytes of workgroup memory"
+        )));
+    }
     if length <= QWEN35_SHARED_SCORES {
         return Ok(());
     }
@@ -3834,11 +3900,22 @@ mod video_gpu_tests {
     #[ignore = "requires a Vulkan device"]
     fn video_gpu_online_attention_memory_gate_keeps_baseline_operators_available() {
         let mut context = Box::new(VulkanContext::new().unwrap());
+        // Enough for every online kernel.
         context.limits.max_compute_shared_memory_size = 27 * 1024;
         assert!(require_online_attention(&context).is_ok());
         assert!(require_qwen35_attention(&context, 8192, 256).is_ok());
         assert!(require_qwen35_attention(&context, 8192, 1025).is_err());
-        context.limits.max_compute_shared_memory_size = 16 * 1024 + 256;
+        // One byte less than the Qwen3.5 attention shader needs. The shader
+        // declares its shared arrays, so **every** dispatch needs them --
+        // the short path included, even though it keeps fewer scores. The
+        // short path used to pass the gate here, and the operator pipeline
+        // then failed to be created, which took the whole device path down.
+        context.limits.max_compute_shared_memory_size = qwen35_attention_shared_bytes() as u32 - 1;
+        assert!(require_qwen35_attention(&context, 4096, 256).is_err());
+        assert!(require_qwen35_attention(&context, 4097, 256).is_err());
+        // Exactly what the shader needs: the short path runs, the long one
+        // needs the online kernel, which needs more.
+        context.limits.max_compute_shared_memory_size = qwen35_attention_shared_bytes() as u32;
         assert!(require_qwen35_attention(&context, 4096, 256).is_ok());
         assert!(require_qwen35_attention(&context, 4097, 256).is_err());
         let context = Box::leak(context);
@@ -4348,11 +4425,7 @@ impl Qwen3Ops<'_> {
                 )
             }
         } else {
-            (
-                ATTENTION_ONLINE_WIDE,
-                8,
-                online_shared_bytes(1, 8) + 32 * 129 * 4,
-            )
+            (ATTENTION_ONLINE_WIDE, 8, online_wide_shared_bytes())
         };
         if self.context.limits.max_compute_shared_memory_size < shared_bytes as u32 {
             return Err(VulkanError::UnsupportedShape(format!(
@@ -4638,7 +4711,7 @@ pub(crate) fn build_operator_pipelines(
         .unwrap_or(context.supports_integer_dot_product());
     let q8_tiled = force_dp4a
         && context.supports_integer_dot_product()
-        && context.limits.max_compute_shared_memory_size >= 18_432;
+        && context.limits.max_compute_shared_memory_size >= q8_tiled_matmul_shared_bytes() as u32;
     let operators: Vec<&[u8]> = OPERATOR_SHADERS
         .iter()
         .enumerate()
@@ -4677,6 +4750,16 @@ pub(crate) fn build_operator_pipelines(
                         < online_shared_bytes(ONLINE_MULTI_WARPS, ONLINE_MULTI_QUERIES) as u32)
             {
                 // Callers check the device limits before recording these slots.
+                ATTENTION_SCORES_SHADER
+            } else if operator_workgroup_bytes(index)
+                > context.limits.max_compute_shared_memory_size
+            {
+                // The pipelines are created for every operator up front, and a
+                // shader the device cannot hold fails the creation -- which
+                // would take the whole device path down instead of the one
+                // operator declining. The slot gets a placeholder; the
+                // recorder declines the shape anyway
+                // (`require_qwen35_attention`, `record_online_attention`).
                 ATTENTION_SCORES_SHADER
             } else if matches!(
                 index,
@@ -13654,6 +13737,182 @@ fn silu_probe_uses_the_production_ffn_width() {
 
 #[cfg(test)]
 mod tests {
+    /// The bytes of shared memory a shader declares.
+    ///
+    /// The declarations are `shared <type> <name>[<dims>];`: the type is a
+    /// scalar (`float`, `int`, `uint` -- four bytes) or a vector, and a
+    /// dimension is a number, a compile-time constant, or a product of them.
+    /// `GROUP` is the shader's own name for its group size, which the
+    /// caller's compile-time constants decide.
+    ///
+    /// A declaration in any other shape stops the walk -- a parser that
+    /// quietly skipped what it did not understand would under-count, and the
+    /// count is what the host refuses a kernel on.
+    fn shader_shared_bytes(source: &str, group: usize) -> usize {
+        let constants = shader_constants(source);
+        let mut total = 0usize;
+        for line in source.lines() {
+            let line = line.trim();
+            let Some(rest) = line.strip_prefix("shared ") else {
+                continue;
+            };
+            let Some((kind, rest)) = rest.split_once(char::is_whitespace) else {
+                panic!("a shared declaration the parser does not understand: {line}");
+            };
+            let element = match kind {
+                "float" | "int" | "uint" => 4,
+                "vec2" => 8,
+                "vec3" => 12,
+                "vec4" => 16,
+                other => panic!("a shared declaration of an unknown type {other}: {line}"),
+            };
+            let mut elements = 1usize;
+            for dimension in rest.trim_end_matches(';').split('[').skip(1) {
+                let dimension = dimension.trim_end_matches(']').trim();
+                elements *= if dimension == "GROUP" {
+                    group
+                } else {
+                    shader_product(dimension, &constants).unwrap_or_else(|| {
+                        panic!("a shared dimension the parser does not understand: {dimension}")
+                    })
+                };
+            }
+            total += elements * element;
+        }
+        total
+    }
+
+    /// The compile-time constants a shader declares that the source alone
+    /// can evaluate.
+    ///
+    /// A constant built from a `#define` (the online kernels' `WARPS` and
+    /// `QUERIES`) cannot be evaluated here; those are left out rather than
+    /// guessed at, and the dimension that needs them (`GROUP`) is the
+    /// caller's to say.
+    fn shader_constants(source: &str) -> std::collections::HashMap<String, usize> {
+        let mut constants = std::collections::HashMap::new();
+        // A constant can be built from other constants, so the pass repeats
+        // until it stops making progress.
+        for _ in 0..8 {
+            let mut progress = false;
+            for line in source.lines() {
+                let line = line.trim();
+                let Some(rest) = line.strip_prefix("const uint ") else {
+                    continue;
+                };
+                let Some((name, value)) = rest.split_once('=') else {
+                    continue;
+                };
+                let name = name.trim().to_string();
+                if constants.contains_key(&name) {
+                    continue;
+                }
+                let Some(value) = shader_product(value.trim().trim_end_matches(';'), &constants)
+                else {
+                    continue;
+                };
+                constants.insert(name, value);
+                progress = true;
+            }
+            if !progress {
+                break;
+            }
+        }
+        constants
+    }
+
+    /// The value of a product of literals and known constants.
+    fn shader_product(
+        expression: &str,
+        constants: &std::collections::HashMap<String, usize>,
+    ) -> Option<usize> {
+        let mut product: usize = 1;
+        for factor in expression.split('*') {
+            let factor = factor.trim().trim_end_matches('u');
+            let value = match factor.parse::<usize>() {
+                Ok(value) => value,
+                Err(_) => *constants.get(factor)?,
+            };
+            product = product.checked_mul(value)?;
+        }
+        Some(product)
+    }
+
+    /// The online attention kernels' workgroup memory has to be what their
+    /// shaders declare.
+    ///
+    /// The host refuses a kernel whose workgroup memory the device cannot
+    /// afford, so the estimate has to be the shader's usage -- and the two
+    /// drift apart quietly: the wide kernel was estimated with the narrow
+    /// kernel's `stage[1024]` array, which it does not have, so it asked for
+    /// 16 KiB more than it uses and was refused on a 32 KiB device that had
+    /// the room for it. Estimating too much refuses a kernel that would
+    /// have run; estimating too little dispatches one the device cannot
+    /// hold.
+    ///
+    /// The shader source is the ground truth, so the test reads the
+    /// declarations out of it instead of repeating the numbers.
+    #[test]
+    fn the_online_kernels_shared_memory_matches_their_shaders() {
+        use super::*;
+        const NARROW: &str = include_str!("../../shaders/glsl/attention_online_base.glsl");
+        const WIDE: &str = include_str!("../../shaders/glsl/attention_online.glsl");
+
+        // The plain kernel and the multi-warp one share the source and
+        // differ in the group they stage.
+        assert_eq!(
+            shader_shared_bytes(NARROW, ONLINE_WARPS * ONLINE_QUERIES),
+            online_shared_bytes(ONLINE_WARPS, ONLINE_QUERIES),
+            "the plain online kernel's shared memory does not match its shader"
+        );
+        assert_eq!(
+            shader_shared_bytes(NARROW, ONLINE_MULTI_WARPS * ONLINE_MULTI_QUERIES),
+            online_shared_bytes(ONLINE_MULTI_WARPS, ONLINE_MULTI_QUERIES),
+            "the multi-warp online kernel's shared memory does not match its shader"
+        );
+        assert_eq!(
+            shader_shared_bytes(WIDE, 1),
+            online_wide_shared_bytes(),
+            "the wide online kernel's shared memory does not match its shader"
+        );
+    }
+
+    /// Every gated operator's workgroup memory has to be what its shader
+    /// declares.
+    ///
+    /// The gate is what the host refuses a kernel on, and the shader is what
+    /// the device has to hold. When the two drift apart, the kernel is
+    /// refused on a device that had the room for it -- which is how the wide
+    /// kernel ended up asking for 16 KiB it does not use.
+    ///
+    /// The operators whose shader fits in the 16 KiB Vulkan guarantees need
+    /// no gate at all; `scripts/vulkan-shaders.sh check` is what keeps that
+    /// true for the rest of the table.
+    #[test]
+    fn the_gated_operators_shared_memory_matches_their_shaders() {
+        use super::*;
+        const QWEN35: &str = include_str!("../../shaders/glsl/qwen35_attention.comp");
+        // The Qwen3.5 online kernel is the wide kernel's source.
+        const WIDE: &str = include_str!("../../shaders/glsl/attention_online.glsl");
+        const Q8_TILED: &str = include_str!("../../shaders/glsl/q8_matmul_tiled_dp4a.comp");
+
+        assert_eq!(
+            operator_workgroup_bytes(QWEN35_ATTENTION) as usize,
+            shader_shared_bytes(QWEN35, 1),
+            "the Qwen3.5 attention operator's gate does not match its shader"
+        );
+        assert_eq!(
+            operator_workgroup_bytes(QWEN35_ATTENTION_ONLINE) as usize,
+            shader_shared_bytes(WIDE, 1),
+            "the Qwen3.5 online attention operator's gate does not match its shader"
+        );
+        assert_eq!(
+            q8_tiled_matmul_shared_bytes(),
+            shader_shared_bytes(Q8_TILED, 1),
+            "the tiled Q8_0 matmul's gate does not match its shader"
+        );
+    }
+
     /// The K-quant shaders have no architecture switch, and their barriers
     /// have to be in uniform control flow.
     ///

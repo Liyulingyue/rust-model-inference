@@ -12,7 +12,11 @@ strict Vulkan is rejected because the model has no complete device path. The
 2.0-nano checkpoint is covered as a second profile (55/56 on its own sample
 matrix, 2.8× faster on CPU). The word timestamps are implemented and
 reproduce the released word times exactly; the Q4_1 / Q5_K / Q6_K tiers are
-still open — see TODO-100.
+still open — see TODO-100. The CPU encoder was parallelised and its
+subsampling convolutions rewritten (2026-12-15): the fixed sample transcribes
+in 2.23–2.68 s for the 2.0 profile and 0.68–0.91 s for the nano profile at 16
+threads, against 3.37–3.93 s and 1.21–1.67 s before. The transcripts and the
+word times are unchanged bit for bit.
 
 ## Fixed assets
 
