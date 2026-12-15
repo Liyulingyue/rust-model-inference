@@ -2560,7 +2560,14 @@ down 投影改读 `up_buf` —— llama 的 Gemma-2 分支也是这个约定）�
 - **剩下的 279.7 ms/层**（三个 matmul）在 100–125 GFLOPS，离 AVX2 理论峰值还有距离，
   但这台机器没有 AVX-512 ⇒ 要再快只能换 kernel ⇒ **低优先级**。
 - **文本塔的激活也是串行的**（`text.rs`），但只有 280 token × 2048 ≈ 57 万元素/层
-  ⇒ **不值得**；音频塔的帧数待测 ⇒ **先测再决定**。
+  ⇒ **不值得**。
+- **音频塔的激活也是串行的**（`audio.rs`，**两处**：conformer FFN 的 SiLU 与
+  lconv1d 后的 SiLU）⇒ **2026-12-15 实测**：2 s 单声道片段 ⇒ 32000 采样 ⇒ 199 个
+  mel 帧 ⇒ 两层 stride-2 下采样 ⇒ **50 行** ⇒ conformer FFN 的 SiLU 是
+  50 × 4096 × 12 = **246 万**个元素（**4.60 ms** 串行，**1.63 ms** 上池），
+  lconv1d 的是 61 万个（≈ 1.2 ms）⇒ ⇒ **上池只省 ~4 ms**，而**整条音频路径本机
+  1.28 s** ⇒ ⇒ **0.3%** ⇒ ⇒ **不做** ⇒ ⇒ **EG2 三个塔里只有视觉塔的 FFN 激活值得
+  上池**（因为它的行数是 2304 而不是 50）。
 
 **关联**：`src/models/embeddinggemma2/vision.rs`（Step h 的 GeGLU）、
 `src/ops/activation/gelu.rs`（`gelu_mul_inplace` / `gelu_mul_approx_inplace`）、
