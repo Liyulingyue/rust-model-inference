@@ -570,6 +570,15 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       （`BatchedLinearRuntime::with_output_slots` + `run_group_gpu` 已支持一层的多个 matmul
       进一个 command buffer）与激活常驻。另外本机 GPU 对 9B 文本塔反而慢 2 倍
       （dispatch 开销占比高），批量/长上下文才是 GPU 的强项。
+- [~] **共享 linear runtime 的两个口子：描述符池耗尽会关掉整个设备路径，同形状并发被串行化** —
+      TODO-049 把 `GpuLinear` 的 runtime 缓存从「按权重指针」改成「按形状」进程级共享之后，
+      **新出现**两个约束，现在没人管：① 描述符容量写死 256，同形状权重超过它时
+      `allocate_descriptor_sets` 失败 → `mark_gpu_broken` ⇒ **整个进程的设备路径被关掉**
+      （而不只是那个形状退回 CPU）；② 同形状的投影共用一个 runtime，并发时被串行化
+      （正确性没问题，锁持有到 matmul 结束，但并发度没了）。
+      今天的模型离第一个口子还远（视觉塔约 32 个/形状、EG2 约 6 个/形状），但这是共享算子的
+      入口。PR #342 在这两个口子补上之前按 draft 留着。
+      详见 [TODO-104](#todo-104-共享-linear-runtime-的两个口子描述符池耗尽会关掉整个设备路径同形状并发被串行化)。
 - [ ] **讨论：MemoryArena 与 BlockAllocator 组合**
 - [ ] **讨论：GPU 后端架构设计** — Vulkan / wgpu / CUDA 等多后端抽象
 - [ ] **讨论：SIMD 扩展路线** — 当前 AVX2+FMA、NEON。后续可考虑 AVX-512 (高端 CPU)、ARM SVE、AVX-VNNI (int8 dot)
@@ -3061,8 +3070,8 @@ ZDT Q4_K_M 的真实 old-main/PR A/B 没有可测收益（旧/新 prefill、deco
 保留为 aarch64 / EG2 等 runtime 创建昂贵平台的参考实现；只有目标平台真实测到
 首请求/prefill 收益后再合并。fence 批处理、EG2/aarch64 计时仍待。
 
-**2026-12-14：aarch64 上也测了（`.12`，20 核 NVIDIA GB10 统一内存，驱动 580.173.02，
-Vulkan 1.4.312），结论是「也没有速度收益」，所以 hold 的条件没有满足。**
+**2026-12-14：在共享内存的 aarch64 NVIDIA GB10 那台上也测了（TODO-038/039 记的那台机器，
+驱动 580.173.02，Vulkan 1.4.312），结论是「也没有速度收益」，所以 hold 的条件没有满足。**
 
 | 测量（ZDT Q4_K_M + BF16 mmproj，512×512，`release-fast --features vulkan`） | main（per-weight） | PR #342（按形状共享） |
 | --- | ---: | ---: |
@@ -5722,3 +5731,44 @@ ComputePool 迁移。
 
 **验收**：helper 与三个调用点都有多线程测试；`validation.md` 记录新 build 的
 CLI/HTTP 结果；没有“只有 attention 测过”的空白。
+
+### TODO-104: 共享 linear runtime 的两个口子：描述符池耗尽会关掉整个设备路径，同形状并发被串行化
+
+**状态：未做**（TODO-049 的收尾项；PR #342 在这两个口子补上之前按 draft 留着。）
+
+**背景**：TODO-049 把 `GpuLinear` 的 runtime 缓存从「按权重指针」改成「按形状」进程级共享
+（`LinearRuntimeKey` + `Weak<Mutex<BatchedLinearRuntime>>`）。这条记的是共享之后**新出现**
+的两个口子 —— 不是实现错了，是共享本身带来的约束，现在没人管。
+
+#### 口子 1：描述符池耗尽会把整个进程的设备路径关掉
+
+共享 runtime 的描述符容量是写死的 `SHARED_LINEAR_DESCRIPTOR_CAPACITY = 256`
+（`src/ops/kernel/vulkan.rs`）。同一个形状的权重超过这个数时，`allocate_descriptor_sets`
+失败 → `VulkanError::InitFailed` → `try_vulkan_rows` 的 `Err(error)` 分支 →
+`mark_gpu_broken(...)` ⇒ **设备路径对整个进程失效**（之后所有投影都退回 CPU），
+而不是只让那个形状退回。
+
+今天的模型都离得远（视觉塔约 32 个/形状、EG2 约 6 个/形状），但这是**共享算子的入口**，
+下一个调用方就可能踩到；而「整台设备的路径被一个形状拖死」这个后果，比「这个形状退回
+CPU」严重得多。
+
+**待做**：把「池子满了」与「设备真的坏了」分开 —— 前者走已有的 decline 分支
+（`UnsupportedShape` → 退回 CPU 并打一行 trace），后者才 `mark_gpu_broken`。
+补一条夹具：同形状权重超过容量时，投影退回 CPU 且**结果不变**，且**其它形状仍在设备上**
+（这是现在做不到的）。
+
+#### 口子 2：同形状的并发投影被串行化
+
+共享 runtime 是进程级的，同形状的权重共用一个 arena 与一个描述符池。
+**正确性没问题** —— `runtime.lock()` 在整个 matmul 期间持有，所以并发调用不会串数据。
+但**并发度没了**：旧代码每个权重一份 runtime，两个权重可以同时投影；现在同形状的两个
+投影排队。HTTP 服务端并发处理两个同形状请求时会撞上。
+
+**待做**：补并发压测（多线程同时投影同形状的多个权重）：结果逐位不变、无死锁，
+并量化串行化对服务端并发的代价。若代价不可接受，再想分池（按形状分几个 runtime，
+而不是全进程一个）。
+
+**验收**：两条都有 `#[ignore]` 的测试；描述符耗尽的那条还要断言**其它形状仍在设备上**。
+
+**关联**：TODO-049、PR #342、`src/ops/kernel/vulkan.rs`（`GpuLinear` / `shared_linear_runtime`）、
+`src/vulkan/ops.rs`（`BatchedLinearRuntime::matmul_rows` → `allocate_bindings`）。
