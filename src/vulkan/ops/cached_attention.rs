@@ -411,6 +411,21 @@ mod tests {
                     );
                 }
             }
+            if !shape.packed {
+                // Two equally weighted large finite values must not overflow
+                // before normalization. A zero gate halves their average.
+                regions.partials = Some(scratch);
+                ops.write_f32(regions.q, &[0.0; 2 * HEADS * DIM]).unwrap();
+                ops.write_f32(regions.gate.unwrap(), &[0.0; 2 * HEADS * DIM])
+                    .unwrap();
+                ops.write_f32(regions.new_v, &[2e38; 2 * KV * DIM]).unwrap();
+                let commands = TokenCommands::begin(context).unwrap();
+                ops.record_cached_attention(&commands, shape, regions, 0, 2)
+                    .unwrap();
+                commands.submit_and_wait().unwrap();
+                let out = ops.read_f32(regions.output, 2 * HEADS * DIM).unwrap();
+                assert!(out.iter().all(|&x| (x / 1e38 - 1.0).abs() < 1e-5));
+            }
         }
     }
 }

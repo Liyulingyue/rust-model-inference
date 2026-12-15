@@ -71,10 +71,7 @@ void main() {
         }
         partial[invocation] = acc;
         barrier();
-        // F32Dot16 uses the same number of lanes as AVX2 but folds
-        // channels 8..15 first, like four NEON vectors in ggml.
-        bool four_vectors = lanes == 16u && pc.input_sum_word == 16u;
-        if (stream_width == 16u || four_vectors) {
+        if (stream_width == 16u) {
             if (lane % 16u < 8u) {
                 precise float merged = partial[invocation] + partial[invocation + 8u];
                 partial[invocation] = merged;
@@ -82,8 +79,7 @@ void main() {
             barrier();
         }
         if (lane != 0u || row >= rows) return;
-        precise float sum = reduce_stream(invocation);
-        if (!four_vectors) sum += reduce_stream(invocation + stream_width);
+        precise float sum = reduce_stream(invocation) + reduce_stream(invocation + stream_width);
         arena.data[output_word + token_row * output_stride + row] = floatBitsToUint(sum);
         return;
     }

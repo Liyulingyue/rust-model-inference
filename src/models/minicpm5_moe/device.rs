@@ -582,6 +582,7 @@ impl DeviceSession {
             .ok_or(VulkanError::OutOfMemory)?;
         let mut ops = Qwen3Ops::new_device_local_with_size(context, layout.size, descriptors)?;
         ops.enable_paired_k_quants();
+        ops.enable_native_activations();
         let upload_started = Instant::now();
         let weights = match cached.as_ref() {
             Some(weights) if std::ptr::eq(weights.buffers.context(), context) => {

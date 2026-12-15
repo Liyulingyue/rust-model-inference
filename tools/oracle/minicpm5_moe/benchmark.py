@@ -162,7 +162,7 @@ def measure(opts, mode):
     directory.mkdir()
     env = os.environ.copy()
     for name in ("RMI_PARITY_TRACE", "RMI_PARITY_FILTER", "RMI_COMPUTE_TRACE",
-                 "RMI_MINICPM5_DEVICE_GRAPH", "RMI_MINICPM5_MAPPED_WEIGHTS", "RMI_MINICPM5_GGML_ORDER"):
+                 "RMI_MINICPM5_DEVICE_GRAPH", "RMI_MINICPM5_MAPPED_WEIGHTS"):
         env.pop(name, None)
     if mode in ("resident", "host"):
         env["RMI_MINICPM5_DEVICE_GRAPH"] = "1" if mode == "resident" else "0"

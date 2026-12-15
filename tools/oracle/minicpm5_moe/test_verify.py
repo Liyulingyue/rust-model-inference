@@ -76,6 +76,22 @@ class MetricsTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "one logit row per generated ID"):
                 compare_native({**cpu, "logits": [*cpu["logits"], cpu["logits"][-1]]}, cpu, lossy=True)
 
+    def test_lossy_metrics_require_comparable_finite_rows(self):
+        for actual in ([0.0, 1.0, 2.0], [0.0, float("nan")], [float("inf"), 1.0]):
+            with self.assertRaises(ValueError):
+                metrics(actual, [0.0, 1.0], lossy=True)
+            with self.assertRaises(ValueError):
+                metrics([0.0, 1.0], actual, lossy=True)
+
+    def test_jev_checks_the_reported_choice_against_native_logits(self):
+        ids = {"A": 0, "B": 1}
+        reported = {"choice": "A", "probabilities": {"A": 0.119202922, "B": 0.880797078}}
+        with self.assertRaisesRegex(ValueError, "choice"):
+            compare_jev_groups([reported], [["A", "B"]], [1.0, 3.0], [3.0, 1.0], ids)
+        tied = {"choice": "B", "probabilities": {"A": 0.5, "B": 0.5}}
+        row, = compare_jev_groups([tied], [["A", "B"]], [1.0, 1.0], [1.0, 1.0], ids)
+        self.assertTrue(row["reference_choice_matches"])
+
     def test_jev_rejects_missing_candidate_labels_and_groups(self):
         ids = {"A": 0, "B": 1}
         logits = [3.0, 1.0]

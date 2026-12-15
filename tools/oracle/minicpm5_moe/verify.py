@@ -91,6 +91,10 @@ def greedy(values):
 
 def metrics(actual, reference, *, lossy):
     """The scaled tolerances and stable top-5 rule are from the Loop oracle."""
+    if len(actual) != len(reference) or len(actual) < 2:
+        raise ValueError("Expected matching logit row widths and at least two candidates")
+    if not all(map(isfinite, actual)) or not all(map(isfinite, reference)):
+        raise ValueError("Expected finite native and reference logits")
     actual_id = greedy(actual)
     ref_id = greedy(reference)
     actual_max = actual[actual_id]
@@ -523,11 +527,14 @@ def compare_jev_groups(choices, groups, actual, reference_logits, label_ids):
             raise ValueError("Unexpected JEV probability labels")
         computed = candidate_probs(actual, label_ids, labels)
         reference = candidate_probs(reference_logits, label_ids, labels)
+        selected = choice["choice"]
+        if selected not in computed or computed[selected] < max(computed.values()):
+            raise ValueError("Reported JEV choice is inconsistent with native logits")
         reports.append({
             "reference_probabilities": reference, "native_probabilities": native,
             "max_probability_delta": max(abs(native[label] - value) for label, value in reference.items()),
             "reported_candidate_probs_match_trace": json_equal(native, computed),
-            "reference_choice_matches": choice["choice"] == max(reference, key=reference.__getitem__),
+            "reference_choice_matches": reference[selected] == max(reference.values()),
         })
     return reports
 
@@ -650,7 +657,6 @@ def verify(opts):
     summary = {"llama_commit": LLAMA_COMMIT, "weights": weights, "system": platform.platform(),
                "settings": {**params, "compute": opts.compute, "expected_linear_backend": opts.expect_backend,
                             "expected_graph": opts.expect_graph,
-                            "native_ggml_order": os.getenv("RMI_MINICPM5_GGML_ORDER") == "1",
                             "reference_stable_router_ties": opts.stable_router_ties},
                "cases": {}}
     if opts.cpu_dir:

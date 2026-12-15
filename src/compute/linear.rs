@@ -99,14 +99,6 @@ impl<'model, 'weights> LinearExecutor<'model, 'weights> {
         Self::new_inner(policy, bindings, max_rows, pool, false)
     }
 
-    pub(crate) fn ggml_projection_order(&self) -> bool {
-        self.prepared.ggml_projection_order()
-    }
-
-    pub(crate) fn use_ggml_projection_order(&mut self) {
-        self.prepared.use_ggml_projection_order();
-    }
-
     /// Opt in to device execution for prepared Q1_0, Q2_K, Q3_K and IQ projections.
     pub(crate) fn new_with_prepared_lowbit_device(
         policy: ComputePolicy,

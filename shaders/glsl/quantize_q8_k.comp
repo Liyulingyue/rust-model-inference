@@ -12,7 +12,7 @@ layout(push_constant) uniform PC {
     uint output_stride;
     uint scales_stride;
     uint token_rows;
-    uint signed_scale;
+    uint signed_scale; // 0 unsigned, 1 signed, 2 signed with native division
     uint scale_copies;
 } pc;
 
@@ -70,7 +70,10 @@ void main() {
         precise float scale = 0.0;
         precise float inv = 0.0;
         if (maximum != 0.0) {
-            if (pc.signed_scale != 0u) {
+            if (pc.signed_scale == 2u) {
+                scale = maximum / -127.0;
+                inv = -127.0 / maximum;
+            } else if (pc.signed_scale != 0u) {
                 inv = divide_finite_normal(-127.0, maximum);
                 scale = divide_finite_normal(1.0, inv);
             } else {
@@ -86,7 +89,8 @@ void main() {
     if (maxima[0] != 0.0) {
         for (uint i = 0u; i < 4u; ++i) {
             precise float scaled = inverse_scale * values[i];
-            int quantized = pc.signed_scale != 0u ? nearest_int(scaled) : round_away(scaled);
+            int quantized = pc.signed_scale == 2u ? int(roundEven(scaled))
+                : pc.signed_scale != 0u ? nearest_int(scaled) : round_away(scaled);
             packed |= uint(clamp(quantized, -127, 127) & 255) << (i * 8u);
         }
     }

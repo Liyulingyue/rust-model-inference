@@ -16,7 +16,7 @@
 //!
 //! # The shaders
 //!
-//! Five formats, four paths:
+//! Five formats, three paths:
 //!
 //! * **row** -- `q4_k_matmul.comp`, `q5_k_matmul.comp`, `q2_k_matmul.comp`,
 //!   `q3_k_matmul.comp`, `q6_k_matmul.comp`. The default path for two or
@@ -26,8 +26,9 @@
 //!   the path a one-row dispatch takes.
 //! * **tiled DP4A** -- `q4_k_matmul_tiled_dp4a.comp`,
 //!   `q5_k_matmul_tiled_dp4a.comp`. Behind `RMI_GPU_KQUANT_TILED=1`.
-//! * **paired** -- `k_pairs.glsl`. Two activation bytes occupy one word.
-//!   The two integer products are separated before applying group scales.
+//!
+//! The paired kernels in `k_pairs.glsl` use native FMA. Their integer
+//! packing is tested below and device projections use numeric tolerances.
 //!
 //! Q4_K keeps one F32 accumulator per row and, per super-block, adds the
 //! minimum correction and then the main term, each a separately rounded

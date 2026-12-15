@@ -12,9 +12,9 @@ void main() {
            + gl_LocalInvocationID.x;
     uint half_dim = pc.rows1 / 2u;
     if (i < half_dim) {
-        // Follow the F32 frequency recurrence, including its rounding at
-        // each multiplication. Independent powers drift at long positions.
-        precise float theta = float(pc.reserved[2] + row);
+        // Keep the position recurrence. Raising the rounded step to a
+        // power amplifies phase error near the end of the context.
+        float theta = float(pc.reserved[2] + row);
         float step = uintBitsToFloat(pc.reserved[3]);
         for (uint k = 0u; k < i; ++k) theta *= step;
         uint dest = pc.output1_word + row * pc.rows1 + i;

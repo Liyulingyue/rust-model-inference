@@ -305,6 +305,7 @@ impl ExpertExecutor {
         let mut ops =
             Qwen3Ops::new_device_local_with_size(context, arena_size, descriptor_capacity)?;
         ops.enable_paired_k_quants();
+        ops.enable_native_activations();
         let mut layers = Vec::with_capacity(cfg.layers);
         for layer_weights in &weights.layers {
             let Some(layer_weights) = layer_weights else {

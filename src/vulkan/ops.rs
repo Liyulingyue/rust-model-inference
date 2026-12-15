@@ -1044,7 +1044,7 @@ pub(crate) enum GpuMatmulMode {
     PreQuantized,
     /// Keep the CPU dot reduction instead of using transposed float tiling.
     Dot,
-    /// Sixteen independent F32 FMA streams, reduced as four NEON vectors.
+    /// Sixteen parallel F32 FMA streams for narrow router projections.
     F32Dot16,
     /// F16 storage with F32 activations and accumulation, without input rounding.
     F32Activation,
@@ -1089,7 +1089,6 @@ impl GpuMatmulSpec {
         if self.format == GpuWeightFormat::F32
             && self.mode == GpuMatmulMode::Prepared
             && width.is_multiple_of(16)
-            && crate::ops::has_neon()
             && !crate::ops::scalar_mode()
             && tiled_matmul_enabled()
         {
@@ -4786,6 +4785,7 @@ pub(crate) struct Qwen3Ops<'a> {
     rms_norm_fast_pipeline: usize,
     q8_tiled: bool,
     paired_k: bool,
+    native_activations: bool,
     /// Which reduction order the F32 KV attention's value kernel uses.
     ///
     /// 0 is the compensated sum, 1 the CPU's sequential sum. The mode is a
@@ -5118,6 +5118,7 @@ impl<'a> Qwen3Ops<'a> {
             f32_kv_value_reduction: 0,
             f32_kv_score_reduction: 0,
             paired_k: false,
+            native_activations: false,
             q8_tiled: std::env::var("RUST_GPU_DP4A")
                 .map(|value| value != "0")
                 .unwrap_or(context.supports_integer_dot_product())
@@ -5697,6 +5698,12 @@ impl<'a> Qwen3Ops<'a> {
         Ok(())
     }
 
+    /// Use native exp, products and division for SiLU and Q8 activations.
+    /// Other models retain their existing host arithmetic contracts.
+    pub(crate) fn enable_native_activations(&mut self) {
+        self.native_activations = true;
+    }
+
     /// Keep other models on their current K-quant kernels until validated.
     /// The paired integer kernels use core Vulkan 1.1, including on devices
     /// where packed 8-bit dot products would be emulated.
@@ -5721,6 +5728,19 @@ impl<'a> Qwen3Ops<'a> {
         push: &[u32],
         mut dispatch: [u32; 3],
     ) {
+        // Both quantizers use the 11-word quantize_rows_push layout.
+        let mut native;
+        let push = if self.native_activations && matches!(pipeline, QUANTIZE | QUANTIZE_K) {
+            native = <[u32; 11]>::try_from(push).expect("quantizer push layout");
+            if pipeline == QUANTIZE {
+                native[10] |= 1 << 31; // Keep the Q8_0 rounding convention.
+            } else if native[8] == 1 {
+                native[8] = 2; // Signed Q8_K with native scale arithmetic.
+            }
+            &native[..]
+        } else {
+            push
+        };
         // Consecutive prompt rows use the same matrix. The paired kernel
         // reuses each weight for both, with a singleton for the odd tail.
         // Narrow single-row projections and Q6_K matvecs are faster
@@ -9619,7 +9639,7 @@ impl<'a> Qwen3Ops<'a> {
     }
 
     /// Accumulate routed experts in rank order and optionally add the shared
-    /// expert. Match the CPU reduction's FMA contract before the residual.
+    /// expert. The caller chooses whether to fuse the weighted sum.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_weighted_moe_reduce(
         &self,
@@ -9801,7 +9821,11 @@ impl<'a> Qwen3Ops<'a> {
             as_u32(rows, "silu_mul rows")?,
             as_u32(count, "silu_mul row stride")?,
             self.f32_rows_word(output, rows, count, count, "SiLU output")?,
-            silu_exp_mode(approximate),
+            if self.native_activations {
+                3
+            } else {
+                silu_exp_mode(approximate)
+            },
         ];
         let [x, y, z] = row_dispatch(count.div_ceil(64), rows, &self.context.limits)?;
         unsafe {
@@ -10653,9 +10677,6 @@ fn matmul_rows_push(
                     "16-stream F32 projection requires a multiple of 16 inputs".into(),
                 ));
             }
-            // No activation sums for F32. Distinguish the four-vector
-            // reduction from AVX2's two streams with the same grid.
-            push[14] = 16;
             16
         } else if bindings.weight_mode == GpuMatmulMode::Dot
             && n_in.is_multiple_of(16)
@@ -10774,13 +10795,6 @@ fn matmul_rows_push(
             f32_bytes(blocks)?,
             "min-term input sums",
         )?;
-    }
-    #[cfg(target_arch = "aarch64")]
-    if format == GpuWeightFormat::IQ2_XXS
-        && crate::ops::has_neon()
-        && std::arch::is_aarch64_feature_detected!("dotprod")
-    {
-        push[14] = 4;
     }
     if format == GpuWeightFormat::Q8_0 {
         push[14] = q8_dot_mode();
@@ -14463,7 +14477,7 @@ fn check_close_to(
     let mut max_relative = 0.0f32;
     let mut first_bad = None;
     for (index, (&gpu, &cpu)) in gpu.iter().zip(cpu).enumerate() {
-        let absolute = if gpu.is_finite() {
+        let absolute = if gpu.is_finite() && cpu.is_finite() {
             (gpu - cpu).abs()
         } else {
             f32::INFINITY
@@ -14472,7 +14486,9 @@ fn check_close_to(
         max_absolute = max_absolute.max(absolute);
         max_relative = max_relative.max(relative);
         if first_bad.is_none()
-            && (!gpu.is_finite() || absolute > absolute_tolerance + relative_tolerance * cpu.abs())
+            && (!gpu.is_finite()
+                || !cpu.is_finite()
+                || absolute > absolute_tolerance + relative_tolerance * cpu.abs())
         {
             first_bad = Some((index, gpu, cpu, absolute, relative));
         }
@@ -15711,6 +15727,101 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn numerical_tolerance_rejects_bad_references_and_large_errors() {
+        let compare =
+            |x, y| super::check_close_to(&mut std::io::sink(), "fixture", &[x], &[y], 3e-3, 3e-3);
+        assert!(compare(100.2, 100.0).is_ok());
+        assert!(compare(0.002, 0.0).is_ok());
+        assert!(compare(100.4, 100.0).is_err());
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(compare(value, 0.0).is_err());
+            assert!(compare(0.0, value).is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn native_activations_bound_q8_reconstruction_and_swiglu_error() {
+        use super::*;
+        const COUNT: usize = 3 * 256;
+        let context = crate::vulkan::leaked_test_context();
+        let layout = ArenaLayout::for_dims(COUNT, COUNT, 1, 1, COUNT).unwrap();
+        let mut ops = Qwen3Ops::new(context, layout, 1).unwrap();
+        ops.enable_native_activations();
+        let mut x = [0.0_f32; COUNT];
+        // Include halfway cases, signed maxima, a zero block and saturated SiLU.
+        for (i, value) in x[..512].iter_mut().enumerate() {
+            *value = ((i * 37 % 251) as f32 - 125.5) * if i < 256 { 1.0 } else { 0.0317 };
+        }
+        x[0] = -127.0;
+        x[255] = 127.0;
+        x[256] = 127.0 * 0.0317;
+        let up = x.map(|v| 0.25 - v / 32.0);
+        ops.write_f32(layout.x, &x).unwrap();
+        ops.write_f32(layout.up, &up).unwrap();
+        let commands = TokenCommands::begin(context).unwrap();
+        ops.record_quantize_q8_k(&commands, layout.x, layout.q8k, layout.q8k_scales, COUNT)
+            .unwrap();
+        ops.record_quantize_q8_0(
+            &commands,
+            layout.x,
+            layout.q8,
+            layout.q8_scales,
+            layout.q4_1_input_sums,
+            COUNT,
+        )
+        .unwrap();
+        ops.record_silu_mul_rows_into(&commands, layout.x, layout.up, layout.down, 256, 3, false)
+            .unwrap();
+        commands.submit_and_wait().unwrap();
+        for (block, codes, scales) in [
+            (256, layout.q8k, layout.q8k_scales),
+            (32, layout.q8, layout.q8_scales),
+        ] {
+            let packed = ops.read_bytes(codes, COUNT).unwrap();
+            let scales = ops.read_f32(scales, COUNT / block).unwrap();
+            for (b, values) in x.chunks_exact(block).enumerate() {
+                let peak =
+                    values
+                        .iter()
+                        .copied()
+                        .fold(0.0_f32, |a, v| if v.abs() > a.abs() { v } else { a });
+                let step = if block == 256 {
+                    peak / -127.0
+                } else {
+                    peak.abs() / 127.0
+                };
+                let stored = if block == 32 {
+                    half::f16::from_f32(step).to_f32()
+                } else {
+                    step
+                };
+                assert!((scales[b] - stored).abs() <= 1e-6 * stored.abs());
+                for (j, &v) in values.iter().enumerate() {
+                    let q = packed[b * block + j] as i8;
+                    assert!((-127..=127).contains(&q));
+                    if step == 0.0 {
+                        assert_eq!(q, 0);
+                    }
+                    // Half a quantization step plus the scale storage error.
+                    let slack = 0.5001 * step.abs() + (q as f32 * (scales[b] - step)).abs();
+                    assert!(
+                        (q as f32 * scales[b] - v).abs() <= slack,
+                        "block {block} at {b}:{j}"
+                    );
+                }
+            }
+        }
+        let expected: Vec<_> = x
+            .into_iter()
+            .zip(up)
+            .map(|(g, u)| g / (1.0 + (-g).exp()) * u)
+            .collect();
+        let result = ops.read_f32(layout.down, COUNT).unwrap();
+        check_close("native SwiGLU", &result, &expected, 1e-5, 1e-4).unwrap();
     }
 
     #[test]
@@ -17446,7 +17557,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires Vulkan"]
-    fn f32_router_projection_reduces_four_vectors_before_adding_channels() {
+    fn f32_router_projection_handles_multiple_rows_and_partial_groups() {
         use super::*;
         use crate::vulkan::dense::UploadedBuffers;
 
@@ -17464,9 +17575,9 @@ mod tests {
             .unwrap();
         let mut input = [0.0; ROWS * WIDTH];
         for (i, row) in input.chunks_exact_mut(WIDTH).enumerate() {
-            row[0] = 1e8;
-            row[1] = (i + 1) as f32;
-            row[8] = -1e8;
+            for (j, x) in row.iter_mut().enumerate() {
+                *x = (((j * 17 + i) % 23) as f32 - 11.0) / 19.0;
+            }
         }
         ops.write_f32(layout.input, &input).unwrap();
         let plan = |width| {
@@ -17494,7 +17605,11 @@ mod tests {
             .iter()
             .enumerate()
         {
-            let expected = (1 + i / EXPERTS) as f32;
+            let offset = (i / EXPERTS) * WIDTH;
+            let expected = input[offset..offset + WIDTH]
+                .iter()
+                .map(|&x| x as f64)
+                .sum::<f64>() as f32;
             assert!(
                 (value - expected).abs() < 1e-5,
                 "{i}: {value} != {expected}"
@@ -18170,17 +18285,14 @@ mod tests {
         );
         for ((region, expected), n_out) in regions.into_iter().zip(expected).zip(widths) {
             let actual = runtime.read_output(region, expected.len()).unwrap();
-            assert_eq!(
-                actual
-                    .iter()
-                    .map(|value| value.to_bits())
-                    .collect::<Vec<_>>(),
-                expected
-                    .iter()
-                    .map(|value| value.to_bits())
-                    .collect::<Vec<_>>(),
-                "{n_out}-column grouped Q8_K projection changed numerical output"
-            );
+            super::check_close(
+                &format!("{n_out}-column grouped Q8_K"),
+                &actual,
+                &expected,
+                3e-3,
+                3e-3,
+            )
+            .unwrap();
         }
     }
 
@@ -19028,6 +19140,15 @@ mod tests {
                 let ids = ops.read_f32(regions.ids, 2 * SELECTED).unwrap();
                 assert_eq!(ids[SELECTED].to_bits(), (experts - 1) as u32);
                 assert_eq!(ids[SELECTED + 1].to_bits(), 130);
+                // Bias promotes the last expert, but the unbiased sigmoid
+                // still gives expert 130 more weight than the winner.
+                let all = ops.read_f32(regions.weights, 2 * SELECTED).unwrap();
+                let second = &all[SELECTED..];
+                let prob = 1.0 / (1.0 + (-1.0_f32).exp());
+                let divisor = 0.5 * (SELECTED - 1) as f32 + prob;
+                assert!((second[1] - prob / divisor).abs() < 1e-6);
+                assert!((second.iter().sum::<f32>() - 1.0).abs() < 1e-6);
+                assert!(second[1] > second[0]);
                 if pass != 1 {
                     assert_eq!(ids[0].to_bits(), (experts - 1) as u32);
                     for rank in 1..SELECTED {
@@ -19291,10 +19412,7 @@ mod tests {
         commands.submit_and_wait().unwrap();
         assert_eq!(dispatches, 1 + USED);
         let actual = ops.read_f32(output, expected.len()).unwrap();
-        assert_eq!(
-            actual.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
-            expected.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
-        );
+        check_close("shared Q8_K experts", &actual, &expected, 3e-3, 3e-3).unwrap();
     }
 
     #[test]
@@ -19360,6 +19478,7 @@ mod tests {
                 .unwrap();
             let commands = TokenCommands::begin(context).unwrap();
             ops.enable_paired_k_quants();
+            ops.enable_native_activations();
             let start = ops.recorded_dispatch_count();
             ops.record_shared_input_projections(
                 &commands, input, q8, scales, sums, WIDTH, ROWS, groups,
@@ -19482,6 +19601,7 @@ mod tests {
             let second_output = f32_region(&mut cursor, ROWS * USED * OUTPUT).unwrap();
             let mut ops = Qwen3Ops::new_with_size(context, cursor, 8).unwrap();
             ops.enable_paired_k_quants();
+            ops.enable_native_activations();
             let bindings = ops
                 .bind_weight_buffers(&[weight0, weight1], &[format, format])
                 .unwrap();
@@ -19647,6 +19767,7 @@ mod tests {
             let output = f32_region(&mut cursor, ROWS * USED * OUTPUT).unwrap();
             let mut ops = Qwen3Ops::new_with_size(context, cursor, 8).unwrap();
             ops.enable_paired_k_quants();
+            ops.enable_native_activations();
             let bindings = ops.bind_weight_buffers(&[weight], &[format]).unwrap();
             let values: Vec<_> = (0..ROWS * USED * INPUT)
                 .map(|index| ((index * 37 % 257) as f32 - 128.0) / 89.0)

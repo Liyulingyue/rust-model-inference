@@ -3,7 +3,7 @@
 // modulo 2^32. We can take both integer dot products with one multiply-add
 // until the low sum no longer fits in signed 16 bits. Eight Q4/Q5 products
 // (8*31*128) or four Q6 products (4*32*128) fit. Unpack *before* applying the
-// group scale. The reductions follow the ordinary K-quant kernels.
+// group scale. Floating-point accumulation can use native FMA.
 layout(local_size_x = 64) in;
 layout(std430, binding = 0) buffer Arena { uint data[]; } arena;
 layout(std430, binding = 1) readonly buffer W0 { uint data[]; } w0;
@@ -89,13 +89,13 @@ void main() {
     uint rows = slot == 0u ? pc.rows0 : (slot == 1u ? pc.rows1 : pc.rows2);
     bool valid = column < rows;
     uint row = (valid ? column : 0u) + expert * rows;
-    precise vec2 total = vec2(0);
+    vec2 total = vec2(0);
 #if K_BITS == 5
-    precise vec2 correction = vec2(0);
+    vec2 correction = vec2(0);
 #endif
     for (uint b = 0u; b < pc.blocks; ++b) {
         uvec2 q8 = pc.q8_word + inputs * pc.q8_stride + b * 64u;
-        precise vec2 scale = uintBitsToFloat(load_pair(
+        vec2 scale = uintBitsToFloat(load_pair(
             pc.scales_word + inputs * pc.scales_stride, b, paired));
         ivec2 x = ivec2(load_pair(q8, invocation, paired));
         uint subsum = 0u;
@@ -187,12 +187,11 @@ void main() {
                 main_sum += main_parts[invocation + i];
 #endif
             }
-            precise vec2 term = (-factors.y * scale) * vec2(minimum);
 #if K_BITS == 4
-            total += term;
-            total += (factors.x * scale) * vec2(main_sum);
+            total = fma(-factors.y * scale, vec2(minimum), total);
+            total = fma(factors.x * scale, vec2(main_sum), total);
 #else
-            correction += term;
+            correction = fma(-factors.y * scale, vec2(minimum), correction);
 #endif
         }
 #endif

@@ -58,7 +58,6 @@ pub(crate) fn f32_activations() -> bool {
 }
 
 pub(crate) struct PreparedRows {
-    ggml_projection_order: bool,
     max_rows: usize,
     max_n_in: usize,
     rows: usize,
@@ -82,7 +81,6 @@ pub(crate) struct PreparedRows {
 impl PreparedRows {
     pub(crate) fn new(max_rows: usize, max_n_in: usize) -> Self {
         Self {
-            ggml_projection_order: false,
             max_rows,
             max_n_in,
             rows: 0,
@@ -94,15 +92,6 @@ impl PreparedRows {
             scales: Vec::new(),
             q8k: Vec::new(),
         }
-    }
-
-    pub(crate) fn ggml_projection_order(&self) -> bool {
-        self.ggml_projection_order
-    }
-
-    /// Match ggml's ARM router and K-quant reduction order for prepared rows.
-    pub(crate) fn use_ggml_projection_order(&mut self) {
-        self.ggml_projection_order = true;
     }
 
     /// Largest `rows` chunk the buffer can hold.
@@ -390,12 +379,7 @@ impl PreparedRows {
             // token) values are bit-identical to the per-token loop below —
             // only the loop order changes. Single-token calls (decode) keep
             // the generic loop.
-            // Tiled F32 uses a different reduction from forward_prepared_ggml.
             let tiled_batched = !batched_q4
-                && !(self.ggml_projection_order
-                    && projections
-                        .iter()
-                        .any(|(w, _, _)| w.ggml_type == crate::GGMLType::F32))
                 && !batched_q8
                 && self.rows >= 2
                 && projections
@@ -468,36 +452,17 @@ impl PreparedRows {
                     // `docs/develop/PARALLEL_MATMUL_SAFETY.md` §4.
                     let output_row =
                         unsafe { std::slice::from_raw_parts_mut(*output_ptr, weight.n_out) };
-                    if self.ggml_projection_order
-                        && matches!(
-                            weight.ggml_type,
-                            crate::GGMLType::F32 | crate::GGMLType::Q4K | crate::GGMLType::Q6K
-                        )
-                    {
-                        weight.kernel.forward_prepared_ggml(
-                            input_row,
-                            q8,
-                            scales,
-                            q8k,
-                            output_row,
-                            self.n_in,
-                            weight.n_out,
-                            ith,
-                            nth,
-                        );
-                    } else {
-                        weight.kernel.forward_prepared(
-                            input_row,
-                            q8,
-                            scales,
-                            q8k,
-                            output_row,
-                            self.n_in,
-                            weight.n_out,
-                            ith,
-                            nth,
-                        );
-                    }
+                    weight.kernel.forward_prepared(
+                        input_row,
+                        q8,
+                        scales,
+                        q8k,
+                        output_row,
+                        self.n_in,
+                        weight.n_out,
+                        ith,
+                        nth,
+                    );
                     // SAFETY: output lengths were checked above, so advancing
                     // one row stays within each output allocation.
                     *output_ptr = unsafe { output_ptr.add(weight.n_out) };
@@ -1004,27 +969,6 @@ mod prepared_rows_dequant_tests {
             .matmul_group(input, [(weight, &mut output)], &pool)
             .expect("matmul");
         output
-    }
-
-    #[test]
-    fn ggml_order_preserves_router_reduction_for_batched_rows() {
-        let (width, rows) = (256, 4);
-        let data: Vec<f32> = (0..width).map(|i| (i as f32 * 0.17).sin()).collect();
-        let bytes = f32_weight(&data, width, 1);
-        let weight = Weight::from_f32_bytes(&bytes, width, 1).unwrap();
-        let input: Vec<f32> = (0..rows * width).map(|i| (i as f32 * 0.11).cos()).collect();
-        let mut prepared = PreparedRows::new(rows, width);
-        assert!(!prepared.ggml_projection_order());
-        prepared.use_ggml_projection_order();
-        prepared.prepare(&input, rows, width, false, false).unwrap();
-        let mut output = vec![0.0; rows];
-        prepared
-            .matmul(&weight, &input, &mut output, &ComputePool::new(1))
-            .unwrap();
-        for (row, actual) in input.chunks_exact(width).zip(output) {
-            let expected = crate::ops::kernel::f32::ggml::dot_f32_ggml(&data, row);
-            assert_eq!(actual, expected);
-        }
     }
 
     /// With an F32 weight nothing is quantised either way, so both activation

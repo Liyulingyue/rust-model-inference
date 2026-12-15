@@ -8,8 +8,7 @@ use crate::core::thread_pool::ComputePool;
 use crate::ops::kernel::{PreparedRows, Weight};
 use crate::ops::{
     dot_f16_f32, dot_f32, f32_to_f16, rms_norm, rms_norm_inplace, rope_neox_inplace,
-    sigmoid_inplace, silu_mul_inplace, softmax_ggml_inplace, softmax_inplace, vec_mad_f16_f32,
-    vec_mad_f32,
+    sigmoid_inplace, silu_mul_inplace, softmax_inplace, vec_mad_f16_f32, vec_mad_f32,
 };
 use std::sync::Arc;
 
@@ -175,18 +174,6 @@ impl<'m> Session<'m> {
             return Err("invalid MiniCPM5 session capacity or batch size".into());
         }
         shape_len(&[cfg.layers, capacity, cfg.kv_width()])?;
-        let ggml_order = std::env::var("RMI_MINICPM5_GGML_ORDER").as_deref() == Ok("1");
-        if ggml_order
-            && (policy != ComputePolicy::Cpu
-                || kv_format != KvFormat::F32
-                || crate::ops::kernel::f32_activations()
-                || !crate::ops::quant::has_ggml_k_dot())
-        {
-            return Err(
-                "MiniCPM5 GGML order requires CPU, F32 KV, packed activations and ARM NEON dotprod"
-                    .into(),
-            );
-        }
         #[cfg(feature = "vulkan")]
         if let Some(context) = device {
             match super::device::DeviceSession::new(
@@ -220,12 +207,8 @@ impl<'m> Session<'m> {
         if policy == ComputePolicy::Vulkan {
             eprintln!("compute requested=Vulkan backend=partial arch=minicpm5_moe graph=host");
         }
-        let mut linear = trunk_linear(&model.weights, pool.clone(), policy, batch)?;
-        let mut prepared = PreparedRows::new(batch, cfg.hidden.max(cfg.expert_width));
-        if ggml_order {
-            linear.use_ggml_projection_order();
-            prepared.use_ggml_projection_order();
-        }
+        let linear = trunk_linear(&model.weights, pool.clone(), policy, batch)?;
+        let prepared = PreparedRows::new(batch, cfg.hidden.max(cfg.expert_width));
         #[cfg(feature = "vulkan")]
         let expert = if cfg.dense_layers < cfg.layers
             && policy != ComputePolicy::Cpu
@@ -410,8 +393,6 @@ impl HostSession<'_> {
                 k,
                 v,
                 cfg,
-                layer.attn_out.needs_q8_0_activation() || layer.attn_out.uses_q8_k(),
-                self.linear.ggml_projection_order(),
                 &mut work.scores,
                 attn,
             );
@@ -578,8 +559,6 @@ fn attend(
     key: &[f32],
     value: &[f32],
     cfg: &Config,
-    quantized_output_projection: bool,
-    ggml_order: bool,
     scores: &mut Vec<f32>,
     output: &mut [f32],
 ) {
@@ -611,14 +590,8 @@ fn attend(
         let visible = base + i / cfg.heads + 1;
         let head = (i % cfg.heads) / group;
         let head_start = offset + head * hd;
-        let padded = if quantized_output_projection {
-            visible.next_multiple_of(if ggml_order { 16 } else { 4 })
-        } else {
-            visible
-        };
-        scores.resize(padded, f32::NEG_INFINITY);
-        scores[visible..].fill(f32::NEG_INFINITY);
-        for (j, score) in scores[..visible].iter_mut().enumerate() {
+        scores.resize(visible, 0.0);
+        for (j, score) in scores.iter_mut().enumerate() {
             let begin = head_start + j * row_width;
             let kv = begin..begin + hd;
             let dot = match cache {
@@ -627,30 +600,9 @@ fn attend(
             };
             *score = dot * scale;
         }
-        if quantized_output_projection {
-            // One Q8_0 activation code in the released model changes when a
-            // single-ULP softmax difference crosses the rounding boundary.
-            // Mask out the padding before the shared ggml vector softmax so
-            // partial head histories use the same exponential as full lanes.
-            softmax_ggml_inplace(scores);
-        } else {
-            softmax_inplace(scores);
-        }
-        if ggml_order && quantized_output_projection {
-            if let KvCache::F32(cache) = cache {
-                for (d, result) in out.iter_mut().enumerate() {
-                    *result = crate::ops::kernel::f32::ggml::dot_f32_ggml_stride_padded(
-                        &cache.v[head_start + d..],
-                        row_width,
-                        scores,
-                        visible,
-                    );
-                }
-                continue;
-            }
-        }
+        softmax_inplace(scores);
         out.fill(0.0);
-        for (j, &score) in scores[..visible].iter().enumerate() {
+        for (j, &score) in scores.iter().enumerate() {
             let begin = head_start + j * row_width;
             let kv = begin..begin + hd;
             match cache {
@@ -700,21 +652,8 @@ fn run_mlp(
     let gate = &mut gate[..count];
     let up = &mut up[..count];
     run_group(linear, input, rows, [(&mlp.gate, gate), (&mlp.up, up)])?;
-    swiglu(
-        linear.ggml_projection_order() && mlp.down.uses_q8_k(),
-        gate,
-        up,
-    );
+    silu_mul_inplace(gate, up);
     run_group(linear, up, rows, [(&mlp.down, output)])
-}
-
-fn swiglu(ggml_order: bool, gate: &mut [f32], up: &mut [f32]) {
-    if ggml_order {
-        crate::ops::silu_ggml_inplace(gate);
-        crate::ops::vec_mul_inplace(gate, up);
-    } else {
-        silu_mul_inplace(gate, up);
-    }
 }
 
 struct MoeScratch<'a> {
@@ -843,11 +782,7 @@ fn run_moe(
             let gate = &mut work.gate[..count * cfg.expert_width];
             let up = &mut work.up[..count * cfg.expert_width];
             cpu.run_group(gathered, count, [(&mlp.gate, gate), (&mlp.up, up)])?;
-            swiglu(
-                linear.ggml_projection_order() && mlp.down.uses_q8_k(),
-                gate,
-                up,
-            );
+            silu_mul_inplace(gate, up);
             let down = &mut work.expert_output[..count * h];
             cpu.run_group(up, count, [(&mlp.down, down)])?;
             for (&(row, rank), src) in selected.iter().zip(down.chunks_exact(h)) {
@@ -871,14 +806,7 @@ fn run_moe(
             let start = (row * cfg.selected + rank) * h;
             let scale = router[row * cfg.experts + expert];
             let routed = &work.routed[start..start + h];
-            if linear.ggml_projection_order() {
-                // ggml scales the expert output before its separate rank-order sum.
-                for (value, &projection) in dst.iter_mut().zip(routed) {
-                    *value += projection * scale;
-                }
-            } else {
-                vec_mad_f32(dst, routed, scale);
-            }
+            vec_mad_f32(dst, routed, scale);
         }
     }
     trace_rows("minicpm5_moe.ffn_moe_out", layer, base, rows, output);
