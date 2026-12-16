@@ -283,11 +283,16 @@ residuals, and the unstaged kernel's activation reads are scattered.
 
 It is **off by default** -- `RMI_VULKAN_Q8_COOPERATIVE_DIRECT=1` turns it on.
 The trade (scattered activation reads instead of a coalesced one) depends on
-how busy the arena is, and only Qwen3-0.6B has been measured; the models that
-run Q8_0 projections on the device with bigger arenas (Nemotron-H, HY,
-Flung, Qwen4, the bigger Qwen3 sizes) have not. With the switch off the
-decode path runs the staged kernel, i.e. exactly the behaviour before this
-kernel existed.
+how busy the arena is, so the switch stays off until every architecture has
+been measured. Four have been (RTX 3060 Ti, Q8_0, medians over alternating
+runs): Qwen3-0.6B (qwen3) 5488 ms -> 5433 ms, Qwen3-ASR-0.6B (qwen3vl) 2220 ms
+-> 2164 ms, MiniCPM5-1B (llama) 3830 ms -> 3691 ms, OvisOCR3 (qwen35) 5.612 s
+-> 5.555 s. Every one of them got faster and every one of them produced
+byte-identical text, and the dispatch count that moves between the kernels
+does not change (784 for Qwen3-0.6B, 672 for OvisOCR3, 936 for MiniCPM5-1B).
+Nemotron-H, HY, Flung, Qwen4 and the bigger Qwen3 sizes are still
+unmeasured. With the switch off the decode path runs the staged kernel, i.e.
+exactly the behaviour before this kernel existed.
 
 Reproduce the projections with:
 

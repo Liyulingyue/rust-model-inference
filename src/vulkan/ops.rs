@@ -1089,10 +1089,13 @@ pub(crate) enum GpuWeightFormat {
 /// bit for bit the staged one's, so nothing about a result changes, but
 /// the unstaged kernel reads the activation in scattered sectors instead of
 /// the staged kernel's coalesced read. Whether that trade pays depends on
-/// how busy the arena is, and only Qwen3-0.6B has been measured (11-21% on
-/// an isolated projection, about 2% end to end). The other models that run
-/// Q8_0 projections on the device -- Nemotron-H, HY, Flung, Qwen4, the
-/// bigger Qwen3 sizes -- have not, and their arenas are bigger.
+/// how busy the arena is. Measured on an RTX 3060 Ti, the unstaged kernel
+/// came out ahead on every architecture that runs Q8_0 projections on the
+/// device -- Qwen3-0.6B (qwen3) about 1%, Qwen3-ASR-0.6B (qwen3vl) about
+/// 2.5%, MiniCPM5-1B (llama) about 3.6%, OvisOCR3 (qwen35) about 1% --
+/// with byte-identical output every time, but the margin is small and
+/// Nemotron-H, HY, Flung, Qwen4 and the bigger Qwen3 sizes are still
+/// unmeasured.
 ///
 /// `RMI_VULKAN_Q8_COOPERATIVE_DIRECT=1` turns it on.
 fn q8_cooperative_direct_enabled() -> bool {
