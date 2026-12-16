@@ -2861,6 +2861,11 @@ if crate::compute::ComputePolicy::legacy() == crate::compute::ComputePolicy::Vul
    （新测试 `the_forced_policy_takes_the_text_tower_even_when_it_is_small`
    数的就是那 24 次提交）⇒ ⇒ 这道门不是「赚不赚」的判断，是 kernel 的形状问题。
 
+   ⇒ ⇒ **这条规则本身要重新讨论**：`auto` 的判据（现在按形状）与这次改动
+   对**全仓库**「什么时候上设备」规则的影响，都记在
+   [TODO.md](TODO.md) TODO-109 ⇒ **当前合进去的版本没有恶劣影响**
+   （默认的 CPU 路径逐位不变），但那条规则每个模型都在吃，值得单独评估一次。
+
 **为什么音频塔的注意力没上设备**（实测，不是拍脑袋）：
 conformer 注意力每层 **1.1 ms**（12 层 ≈ 13 ms），而整条音频路径 ≈ 1.28 s
 ⇒ ⇒ **占 1%** ⇒ ⇒ 音频塔的算术量 **99% 在投影上**，而投影已经在设备上。
