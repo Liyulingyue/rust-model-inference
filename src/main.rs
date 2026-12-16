@@ -205,7 +205,13 @@ fn main() {
         std::process::exit(2);
     }
     let source = if options.model.is_file() {
-        open_model_source(&options.model, ComponentRole::Llm).ok()
+        // A video model is selected by its GGUF architecture. Preserve split
+        // loader errors before the generic Astronex flag validation runs.
+        if options.astronex_frames.is_some() && !options.astronex {
+            Some(open_or_exit(&options.model, ComponentRole::Llm))
+        } else {
+            open_model_source(&options.model, ComponentRole::Llm).ok()
+        }
     } else {
         None
     };
