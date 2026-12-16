@@ -207,7 +207,7 @@ declaration, resolved once from the host CPU's capabilities, and the CLI says
 so when the host's CPU reduces differently (aarch64's four-accumulator NEON
 tree, or the scalar mode's F64 accumulation).
 
-`docs/develop/TODO.md` TODO-101 records the whole thing.
+`docs/develop/COMPLETED_NOTES.md` 4.34 records the whole thing.
 
 Reproduce with:
 

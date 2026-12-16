@@ -877,7 +877,7 @@ panic。**「拒绝」这个动作的价值就在于它能回退** —— panic 
 所以这条检查走不到；但下一个接这个机制的模型（Qwen3.5 / Qwen4 的专家投影）只要
 宽度或专家数变了就可能踩到 —— 而踩到的形态是**崩溃**，不是变慢。
 ⇒ 顺带暴露一件事：**逐投影路径自己也没有查容量**（`q8_buf[..n_in]` 直接索引），
-见 [TODO-105](TODO.md#todo-105-逐投影路径的-scratch-容量没有被检查分组路径已经查了)。
+见本文件 4.35。
 
 ### 3.15 主机侧对 kernel 工作组内存的**估算**要和 shader 的声明对齐
 
@@ -973,6 +973,45 @@ Qwen3.5 的 plain attention（16896）、Q8_0 tiled matmul 的六个变体（184
 ⇒ **交叉核对的两个来源**：GLSL 源码的 `shared` 声明（要能算常量表达式）与
 SPIR-V（编译后的真相）—— 两条路给出的数必须一致。
 
+
+### 3.18 标量尾部被**广播**进向量累加器 ⇒ 那一段被算 8 次
+
+AVX2 的 Q8 内核（F32 / F16 / BF16 权重 × Q8_0 激活）逐列处理最后不足 8 列的
+尾巴，而写法是：
+
+```rust
+acc = _mm256_fmadd_ps(_mm256_set1_ps(v), _mm256_set1_ps(1.0), acc);
+```
+
+`_mm256_set1_ps(v)` 把这一列的乘积**广播到 8 个 lane**，末尾的 `hsum256` 于是把它
+数了 **8 遍**。19 列的回归上正确值 38、当时给出 80（差 42 = 尾部和 6 的 7 倍）。
+修法是**先归约、再逐列加**：`let mut total = hsum256(acc);` 之后每个尾部列只加一次。
+
+⇒ 触发要三件事同时成立：**浮点权重** + **Q8 激活** + **`n_in % 8 != 0`**。通用层
+`quantize_and_matmul_with_scratch` 里 F32/F16/BF16 走的是「不用 Q8 激活」那一支
+⇒ 只有 `matmul_prepared` 那条路（LFM2 / LFM2-MoE 的 trunk、qwen35 bonsai、
+yue2/ar 的 AR 段）能碰到这三个内核。
+⇒ **今天仓库里没有模型踩到**：能枚举的维度全是 8 的倍数（LFM2 n_embd 2048、
+MiniCPM5 896/4864/1216、LongCat 1280、EG2 768…）。唯一「非 8 倍数」的真维度是
+Omni 的 `ffn_down`（`n_in = 3420`），但那条走 **BF16 × F32** 的路（尾巴逐列处理，
+本来就对）⇒ **两条路别混**。**无尾巴时逐位相同**（`hsum256` 的位置等价）⇒ 修它不影响
+任何现有模型的数字。
+
+⇒ **夹具的零值会把 bug 藏住** —— 这条比 bug 本身更值钱。旧夹具
+`quantize_q8_0_into(input, n_in, …)` **只写完整的 32 元素块** ⇒ 尾巴那几列的码是 0、
+scale 也是 0 ⇒ `0 × 8 = 0` ⇒ AVX2 与标量参考**相等**，测试一直是绿的。新的夹具
+（`quantize_test_input`）先把输入补齐到 32 的倍数再量化，尾巴才拿到真码真 scale，
+bug 才显形 ⇒ **写回归夹具时要想清楚「这条路径上被测的值是不是真的非零」**。
+
+⇒ 同一条改动里还有一处 **UB**：`*(ptr as *const f32)` 在 2 字节偏移处是未对齐解
+引用。走 GGUF 不可达（加载器强制 `tensor_alignment = alignment.max(32)`），但
+`F32Kernel::from_le_bytes` 是公开 API，能喂任意偏移的切片 ⇒ 这一条是**去掉潜在
+UB**（防御性），不是修一个用户可见的 bug ⇒ **两条的口径不一样，别混着说**。
+
+⇒ AVX2 的这些测试只有 **x86** 能跑（aarch64 上那三个文件根本不编译）⇒ 靠 CI 的
+"Full unit suite" 作业（ubuntu-latest = x86_64，跑整份 lib 套件）覆盖；x86 那个
+作业自己跑的是**指定过滤器**（`ops::kernel::q8_0::` 等），**不含**
+`ops::kernel::f32::` ⇒ 新测试是随整份套件跑的，不是随过滤器跑的。
 
 ### 3.19 反量化路径要和**点积路径**对拍；两个实现「一致地错」⇒ 对拍抓不到
 
@@ -2665,3 +2704,120 @@ HTTP 400 {"error":"Multimodal embedding requires --mmproj on server startup"}
 **关联**：`src/app/server/mod.rs`（`embeddings`）、
 `src/models/embeddinggemma2/mod.rs`（`compute_media_embedding`）、
 `tests/embeddinggemma_2_http.rs`。
+
+### 4.33 Cohere Transcribe 2 的 CPU 侧收尾：并行化、卷积重写、Auto 策略与三档量化
+
+2026-12-15 收尾。契约（九档格式、张量名、复现命令、逐档数字）在
+[`tools/oracle/cohere_transcribe/validation.md`](../../tools/oracle/cohere_transcribe/validation.md)
+与 [`docs/usage/cohere-transcribe.md`](../../docs/usage/cohere-transcribe.md)；
+下面是**踩过的坑与定下来的口径**。
+
+**1. 逐行工作切给 `ComputePool` 是干净的，但别名要先想清楚。**
+encoder 的逐行工作（FFN 的 bias+SiLU+乘 up、残差、q/k 的 RMS norm + RoPE、
+attention 的 score/softmax/加权累加、conv 模块、subsampling 卷积）都能按行切开
+（`RowBuffer` / `ConstRows` / `parallel_range`，`pool.is_dispatching_here()` 时串行回落）。
+固定样本的 transcribe 快约 1.4×（2.0 档）与 1.8×（nano 档），文本与词级时间戳逐位不变。
+⚠ **但「同一个 buffer 上写回更早的行」是别名，不是并行**：conv 模块的 gated 值写的是
+**紧凑布局** `[time, channel]`（depthwise 卷积按 channel 步长读它），而它的源在同一个
+buffer 的 `[time, 2*channel]` 里 ⇒ 原地写会盖掉更早行的源。第一版就踩了这个坑
+（transcript 从 35 个 token 塌成 1 个）。修法是把 gated 值算进**另一个** buffer
+（`gated[t*d]`），depthwise 卷积改读它 —— 数值与原来逐字相同，但别名没了。
+
+**2. 共享 kernel 的加速要保持「每个输出的累加顺序」不变。**
+token-tiled 的 BF16/F32 AVX-512 kernel 原来**每个 token 都重解一遍权重行**；
+改成「权重行解包一次放进 scratch、四个 token 交错算」后单核快约 20%。
+逐 (row, token) 的累加顺序不动（`acc0` 收偶数 16 块、`acc1` 收奇数 16 块，
+再 `hsum(acc0)+hsum(acc1)+tail`）⇒ 结果与 per-token kernel **逐位相同**
+（`avx512_tiled_matches_per_token_bits` 守着）。交错只是为了打散 FMA 的依赖链，
+不是为了改归约。
+
+**3. 「Auto = 有设备就用设备」不等于「Auto = 更快」。**
+这一档的设备路径要在第一个 token 之前在主机上转置权重并拷过去，这笔 setup
+**比整趟还贵**：设备 3.10–3.29 s 对 CPU 2.30–2.50 s（16 线程、固定样本）。
+⇒ 规则要按**一次性 vs 常驻**分：一次性的 CLI 请求留在 CPU 并打印
+`compute requested=Auto backend=Cpu reason=device_setup_costs_more_than_the_run`；
+常驻 server 复用已上传的权重 ⇒ 稳态设备更快（2.29 s 对 3.48 s）。
+规则落在共享层（`ComputePolicy::one_shot_device_path_pays_off` /
+`resolve_for_one_shot`），默认只有明确列出的档才回落 ⇒ 别档照抄即可。
+**推论**：`--compute vulkan` 该按仓库通用规则走（能卸多少卸多少 + `backend=partial`
+提示），不该比别的 partial 档更严 —— 一旦某档开始拒绝严格 Vulkan，用户就没有
+「强制走设备」的选项了。
+
+**4. 量化漂移不按位宽排序；小而关键的权重别量化。**
+q6_k 51/56、q4_1 48/56、q5_k 47/56 —— K-quant 的 scale 搜索有时比 legacy 4-bit
+块落得更差。差的都是漂移（标点、一个假名、一个 near-tie），不是实现误差。
+词级时间戳的头（`align.*`）只有几 KB 却决定词边界 ⇒ **保持浮点不量化**
+（共享量化器默认会把 2 维矩阵都量化掉，转换器要用 `keep` 把它们摘出来）。
+
+**5. CPU 再提速的下一个杠杆被工具链挡住了。**
+encoder 现在约 88% 是共享 GEMM；该 kernel 单核 22.6 GFLOPS，机器的 FMA 峰值约
+64 GFLOPS（约 35%）。再往上是 AMX（`amx_bf16` 可用），但 **stable Rust 1.99 的 AMX
+intrinsics 与 `#[target_feature(enable = "amx-tile")]` 都还 unstable**
+（rust#126622），inline asm 的整块汇编器也不认那些助记符 ⇒ 要么 nightly，
+要么给纯 Rust 仓库加 clang 的 C shim；而 AMX 还要求权重按 tile 重排后常驻，
+现在的 `Weight` 只持有一份借用字节 ⇒ 得改共享权重层。
+
+**关联**：`src/models/cohere_asr_v2/encoder.rs`、
+`src/ops/kernel/simd_avx512.rs`、`src/compute/mod.rs`、
+`src/app/asr/cohere_asr_v2.rs`、`tools/converter/cohere_transcribe/convert.py`、
+`src/models/cohere_asr_v2/linear.rs`。
+
+### 4.34 F32 KV 的设备路径与 CPU 逐位一致：差的那 1 ulp 来自 value 归约
+
+2026-12-14 结案（Qwen3）。契约见
+[`docs/usage/qwen3.md`](../../docs/usage/qwen3.md) §9.1 与
+[`tools/oracle/qwen3/validation.md`](../../tools/oracle/qwen3/validation.md)。
+
+**1. 逐算子探针比「整体对齐差」更能定位。** 原判断写的是「F32 注意力只有 Kahan
+一种归约，所以与 CPU 不逐位一致」—— **方向对、位置错**：逐算子对拍下来，F32 档
+只有**一个**算子与 CPU 不同（value 归约，3.6e-7 ≈ 1 ulp）；score 归约、softmax、
+融合的 QK norm + RoPE 都是**逐位相同**。
+
+**2. 1 ulp 会被残差流放大。** 逐层对拍显示 layer 0/1/2 的 K/V 逐位相同、layer 3
+起不同（最坏绝对差 0.4）：残差流里各层贡献相加时 RMS norm 的 `mean_sq` 可能发生
+严重抵消，1 ulp 的输入差会让 `1/sqrt(mean_sq + eps)` 差出几个百分点。
+⇒ **F16 档整条前向逐位一致**，正因为它的 value 归约逐位相同。
+
+**3. 归约顺序是「模型的声明」，性质同 numeric 档位。**
+设备要复刻 CPU 的 AVX2 8 通道树：`((L4+L0)+(L5+L1)) + ((L6+L2)+(L7+L3))`。
+第一次写成直线顺序时，探针在抵消数据上差了 0.14 的绝对值 —— 归约顺序的细节就是
+这个问题的全部。档位由模型在加入时声明、运行时按主机 CPU 能力解析一次；
+主机对不上时设备用不到 score 档 8，CLI 打印一行说明。
+
+**4. 留下的缺口**：aarch64 的 NEON `dot_f32_neon` 是 4 累加器 + `vaddvq_f32`，
+与 AVX2 的 8 通道树不同 ⇒ aarch64 主机上 F32 路径差在末位（要逐位就再加一个
+NEON 档）；`RMI_SCALAR=1` 的 F64 累加同理；F32 KV 的显存是 F16 的 2 倍。
+
+**关联**：`src/vulkan/ops.rs`（`check_qwen3_f32_kv_contract`、
+`enable_f32_kv_cpu_reductions`）、`shaders/glsl/attention_scores_f32.comp`、
+`shaders/glsl/attention_values_f32_kv.comp`、
+`src/models/qwen3/trunk/session.rs`。
+
+### 4.35 两处设备 kernel 的门禁「做成机制」，而不是写进检查单
+
+2026-12-15 结案（PR #393 / #394）。
+
+**逐投影路径的 scratch 容量**（`Weight::quantize_and_matmul_with_scratch`）：
+不够时 `assert!` 出一条**指向 scratch 本身**的消息（不是「形状非法」）；
+顺带修掉 K-quant 分支的**块数整除**（量化器要向上取整的块数）与**非对齐宽度
+丢尾巴**（kernel 按整块读权重的行）。
+
+**共享内存门槛**：`scripts/shader-workgroup-memory.py` 从 SPIR-V **量出全表**
+（132 个模块，11 个超过 16 KiB）；补上唯一缺门槛的 `qwen35_attention`（16896 字节，
+两条路径都查）；`operator_workgroup_bytes` 把门槛与 shader 的声明钉在一起
+（测试直接读 shader 源码）；`scripts/vulkan-shaders.sh check` 现在核**每个** shader
+的共享内存 —— 没门槛又超 16 KiB 的 ⇒ **CI 失败**。
+
+⇒ **教训**：一个「已核对过」的清单会过期；把它变成**每次 CI 都重算的机制**
+（从 SPIR-V 量，而不是从清单读），缺口才不会回来。
+
+**这一批已结案条目的结论在别处**（本文件不重复）：
+
+- Qwen4 的稠密投影换 flat 布局（2.3~3.0×，native / transposed / flat 的判决实验）
+  → [`tools/oracle/qwen4/vulkan-chain.md`](../../tools/oracle/qwen4/vulkan-chain.md)；
+- PiVo 编码器的投影改用共享 F32 分块 GEMM —— **前提被实测否证**（设备的边际成本
+  0.050 ms/token 对宿主 0.113 ms/token，设备反而快 2.2×；瓶颈是每次 dispatch 的
+  固定开销）→ `src/models/pivo/tests.rs::device_encoder_cost`；
+- Q4_0 tiled matmul 的 unpack 不是杠杆（FLUNG 设备步 94.4% 在 5 个 Q4_0 投影上，
+  但三个测量把选项排清了）→ `docs/develop/FLUNG_GPU_GRAPH.md`；
+- `AukOptions` 的 derive 出来的 `Default` 不是合法 recipe → 本文 4.26 / 4.27。

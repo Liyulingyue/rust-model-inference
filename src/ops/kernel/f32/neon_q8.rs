@@ -74,7 +74,10 @@ pub unsafe fn matmul_f32_vs_q8_neon(
 
         let mut total = vaddvq_f32(vaddq_f32(acc0, acc1));
         while col < n_in {
-            let w_val = *(w_ptr.add((row_off + col) * 4) as *const f32);
+            let w_val = w_ptr
+                .add((row_off + col) * 4)
+                .cast::<f32>()
+                .read_unaligned();
             let q_val = *q_ptr.add(col) as i8 as f32;
             let scale = *s_ptr.add(col / Q8_BLOCK);
             total += w_val * q_val * scale;
