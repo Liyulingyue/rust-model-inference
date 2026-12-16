@@ -23,6 +23,23 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
 
 ## High Priority
 
+- [ ] **设备采样的 top_p nucleus 与 CPU 侧口径不同** ——
+      CPU 侧 `src/ops/sampling.rs` 的 `sample_llama_cpp`（llama.cpp 口径）**先**把
+      logits 除以温度，第 4 步的 top_p nucleus 因此是对**已加温**的分布做 softmax；
+      设备侧 `shaders/glsl/sample_pick.comp` 是 `locate(pc.top_p, 1.0, true)` ⇒
+      **用未加温的分布**算 nucleus。
+      ⇒ **top_p < 1 且 temperature 明显偏离 1 时，nucleus 的大小会不同** ⇒ 同一模型
+      在 `--compute vulkan` 与 `--compute cpu` 下**可能输出不同文本**。例：
+      logits = [10, 9.5, 9.4]、temperature = 0.1、top_p = 0.8 ⇒ CPU 的 nucleus 是
+      **2** 个，设备的是 **3** 个。
+      **为什么没被发现**：设备采样的测试**全部用 `temperature = 1.0`** ⇒ 两个口径在
+      temperature = 1 时**恰好等价** ⇒ 测试绕开了差异（与「夹具的零值把 bug 藏住」
+      同族）。
+      **好消息**：随机数由 host 提供（push constant 的 `pc.draw`）⇒ RNG 仍在 host ⇒
+      两侧可以共用同一个 draw ⇒ 这条差异**可修**。
+      **要做什么**：① 把设备侧的 top_p 改成与 CPU 同口径（用加温后的权重）；② 或者
+      在测试里加一个 `temperature ≠ 1` 的 top_p 用例，把口径钉住。
+      **触发时机**：part 8 把设备采样接进模型会话之前。详见 TODO-117。
 - [ ] **绑权重时只校验「format + mode 的组合」，不校验「数据布局」** ——
       #403 新增的 `Qwen3Ops::bind_weight_ranges_mode` 用 `GpuMatmulSpec::validate()`
       放行 format+mode 的组合，但 `allocate_bindings_ranges` **从不按 mode 重排数据**
@@ -461,6 +478,14 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
 
 ## Medium Priority
 
+- [ ] **#404 与 #405 的 pipeline 编号必撞，只有合并时才暴露** ——
+      #404 用 `SIGMOID_MOE_ROUTE = ATTENTION_ONLINE_MULTI + 1`（100）与
+      `PACK_EXPERT_PAIRS = + 2`（101）；#405 则把 `ATTENTION_ONLINE_MULTI` 从 99 挪到
+      **105**，自己占 99~104。⇒ 两边各自基于旧 main 编号 ⇒ **合 #404 后再合 #405，
+      100/101 双重占用** ⇒ 必须重编号。
+      两边**单独都能编译** ⇒ 这个冲突只有真合并时才炸（两边各自的 CI 都是绿的）。
+      **要做什么**：把 pipeline 编号改成一张**显式的连续编号表**（别再用 `+ 1` 派生），
+      或者在合 #405 之前先统一编号。详见 TODO-118。
 - [ ] **导入 GGUF 页的覆盖面没有实测，门槛对 MoE 不友好** ——
       `FileWeights` 只导入 ≥ `MIN_WEIGHT`（8 MiB）且单个 span ≤ `MAX_SPAN`
       （512 MiB）的张量，且要**同时**满足两个对齐条件（host pointer 对齐 + 页内余量是
@@ -4850,3 +4875,64 @@ timeout ⇒ `Timeout`，host/device 两侧的分配失败 ⇒ `OutOfMemory`，�
 **顺带**：这次改动把 host 侧的 `ERROR_OUT_OF_HOST_MEMORY` 也归进了 `OutOfMemory`
 （原来只有 device 侧），两侧现在对称。
 ---
+
+### TODO-117: 设备采样的 top_p nucleus 与 CPU 侧口径不同
+
+**现状**（2026-12-16 审阅 #405 时查证）：
+
+- CPU 侧 `src/ops/sampling.rs` 的 `sample_llama_cpp`（llama.cpp 口径）：
+  第 2 步**先**做 `logits *= 1.0 / temperature`，第 4 步的 top_p nucleus 因此是对
+  **已加温**的 logits 做 softmax 得到的；
+- 设备侧 `shaders/glsl/sample_pick.comp`：
+  `if (pc.top_p < 1.0) locate(pc.top_p, 1.0, true);` —— `locate` 的权重是
+  `exp((score - peak) / temperature)`，这里传的是 **1.0** ⇒ nucleus 用的是
+  **未加温**的分布。
+
+⇒ **两边口径不同**。top_p < 1 且 temperature 明显偏离 1 时，nucleus 的大小会不同：
+
+| logits | temperature | top_p | CPU 的 nucleus | 设备的 nucleus |
+|---|---|---|---|---|
+| [10, 9.5, 9.4] | 0.1 | 0.8 | **2** 个 | **3** 个 |
+
+⇒ 后果：**同一个模型在 `--compute vulkan` 与 `--compute cpu` 下可能输出不同文本**。
+仓库对设备路径的验收惯例是「与 CPU 一致」，这条属于该口径的偏离。
+
+**为什么没被发现**：设备采样的测试（`device_sampling_handles_tail_tokens_and_repetition`）
+**所有 top_p 用例的 `temperature` 都是 1.0** ⇒ 两个口径在 temperature = 1 时
+**恰好等价** ⇒ 测试恰好绕开了差异。（与 #401 的「夹具的零值把 bug 藏住」同族：
+夹具把差异所在的那一维固定住了。）
+
+**可修**：随机数由 host 提供 —— push constant 的 `pc.draw` 就是那个随机数 ⇒ RNG 仍在
+host ⇒ 设备与 CPU 可以共用同一个 draw ⇒ 只要把设备侧的 top_p 权重改成加温后的，
+两侧就能对齐。
+
+**要做什么**（二选一）：
+1. 把设备侧的 top_p 改成与 CPU 同口径（用 temperature 加权后的累积分布），并加一个
+   `temperature ≠ 1` 的 top_p 用例把口径钉住；
+2. 或者明确声明「设备采样的 top_p 口径与 CPU 不同」并写清后果 —— 但那会破坏
+   「设备与 CPU 同结果」这条验收惯例，不推荐。
+
+**触发时机**：part 8 把设备采样接进模型会话之前。
+
+### TODO-118: #404 与 #405 的 pipeline 编号必撞，只有合并时才暴露
+
+**现状**（2026-12-16 审阅 #405 时查证）：
+
+- **#404**：`const SIGMOID_MOE_ROUTE: usize = ATTENTION_ONLINE_MULTI + 1;`（= 100）、
+  `const PACK_EXPERT_PAIRS: usize = SIGMOID_MOE_ROUTE + 1;`（= 101）；
+- **#405**：把 `ATTENTION_ONLINE_MULTI` 从 99 挪到 **105**，自己占
+  `EMBEDDING_ROPE` 99、`GATED_CACHED_ATTENTION` 100、`SAMPLE_CANDIDATES` 101、
+  `SAMPLE_MERGE` 102、`SAMPLE_PICK` 103、`GATED_SHORT_ATTENTION` 104。
+
+⇒ 两边各自基于**旧 main** 编号 ⇒ 合 #404 后再合 #405，**100 与 101 双重占用** ⇒
+必须重编号才能编译。
+
+⇒ 危险之处：**两边单独都能编译，各自的 CI 都是绿的** ⇒ 这个冲突只在真合并时才炸 ⇒
+八连 PR 里逐层合并时必然踩到。
+
+**要做什么**：把 pipeline 编号改成一张**显式的连续编号表**（每个算子一个独占的行，
+不用 `+ 1` 派生）—— 这样每一层新增算子时，冲突在**同一层内**就能看见（同一个
+diff 里两个新增行撞号），而不是等到跨层合并才炸。或者在合 #405 之前先统一编号。
+
+**触发时机**：合 #405 之前。
+
