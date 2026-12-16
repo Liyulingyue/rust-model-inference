@@ -1,8 +1,8 @@
 pub mod api;
 mod audio;
 mod audio_chat;
-mod audio_video;
 mod audio_speech;
+mod audio_video;
 mod auk;
 mod decision;
 mod diffusion;
