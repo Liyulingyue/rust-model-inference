@@ -84,6 +84,7 @@ for mode in with-image mixed; do
     "$PY" -m tools.oracle.minimax_h3.media --out "$H3_FIXTURES" --resampling
     probe cpu mixed_reference_files_match_processor_inputs
     probe cpu native_rate_audio_matches_diffusers
+    probe cpu native_frame_rates_match_diffusers
   else
     test=image_conditioner_matches_transformers
   fi
@@ -143,7 +144,7 @@ done
 
 ## 判据
 
-`compare.py` 要求检查点完整、有序、元素数一致、数值有限。离散 token、标签、索引、形状、分片哈希按精确值检查。浮点和有损路径报告最大绝对差、RMSE、相对 RMSE 和余弦相似度。相对 RMSE 为差值 L2 范数除以参考 L2 范数，分母下限 `1e-12`。
+`compare.py` 要求检查点完整、有序、元素数一致、数值有限。拼接 RGB 前根据请求的尺寸和帧数校验每个解码窗口，前面的窗口各输出 17 帧，最后一个窗口输出 22 帧。离散 token、标签、索引、形状、分片哈希按精确值检查。浮点和有损路径报告最大绝对差、RMSE、相对 RMSE 和余弦相似度。相对 RMSE 为差值 L2 范数除以参考 L2 范数，分母下限 `1e-12`。
 
 | 检查点 | 同存储精度参考下的门槛 |
 |---|---|

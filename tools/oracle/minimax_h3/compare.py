@@ -22,9 +22,14 @@ NAMES = {
 }
 
 
-def records(path, steps):
+def records(path, steps, *, width=32, height=32, frames=22):
     if steps < 2:
         raise ValueError("the H3 grid includes a terminal sigma")
+    if width <= 0 or height <= 0 or frames < 22 or (frames - 5) % 17:
+        raise ValueError("invalid video window geometry")
+    # Each overlapping VAE window contributes 17 frames. Only the final
+    # window emits its five tail frames. Check the cut before concatenation.
+    windows = (frames - 5) // 17
     streams = {n: [] for n in NAMES.values()}
     order = []
     for line in path.read_text().splitlines():
@@ -38,6 +43,10 @@ def records(path, steps):
         if key == "pixels" or key.startswith("latents."):
             if entry["layer"] != number:
                 raise ValueError(f"{key} index {entry['layer']} != {number}")
+        if key == "pixels":
+            count = 22 if number == windows - 1 else 17
+            if number >= windows or entry["len"] != count * width * height * 3:
+                raise ValueError(f"unexpected size or index for video window {number}")
         binary = Path(entry["binary_path"])
         if binary.stat().st_size != entry["len"] * 4 or entry["shape"] != [entry["len"]]:
             raise ValueError(f"{key} trace length mismatch")
@@ -45,7 +54,7 @@ def records(path, steps):
         streams[key].append(values)
         order.append(key)
     expected = list(streams)[:7] + ["latents.video", "latents.audio"] * (steps - 1)
-    expected += ["pixels"] * max(1, len(streams["pixels"])) + ["pcm"]
+    expected += ["pixels"] * windows + ["pcm"]
     if order != expected:
         raise ValueError(f"incomplete, repeated or out-of-order trace, expected {expected}, got {order}")
     result = {}
@@ -170,7 +179,7 @@ def main():
     parser.add_argument("--height", type=int, default=32)
     parser.add_argument("--frames", type=int, default=22)
     args = parser.parse_args()
-    arrays = records(args.trace, args.steps)
+    arrays = records(args.trace, args.steps, width=args.width, height=args.height, frames=args.frames)
     results = measurements(arrays, args.oracle, args.source)
     passed = all(item["ok"] for item in results.values())
     if args.mp4:

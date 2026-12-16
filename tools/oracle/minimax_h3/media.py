@@ -37,6 +37,38 @@ def write_wav(path, audio, rate=32000):
         stream.writeframes((audio.T.numpy() * 32768).astype("<i2").tobytes())
 
 
+def write_video(path, frames, rate, soundtrack=None):
+    audio_input = ["-i", str(soundtrack)] if soundtrack else []
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-s",
+            f"{frames.shape[2]}x{frames.shape[1]}",
+            "-r",
+            rate,
+            "-i",
+            "pipe:0",
+            *audio_input,
+            "-c:v",
+            "ffv1",
+            "-pix_fmt",
+            "bgr0",
+            "-c:a",
+            "copy",
+            str(path),
+        ],
+        input=frames.tobytes(),
+        check=True,
+    )
+
+
 def resampling(out):
     from diffusers.modular_pipelines.minimax_h3.before_encoder import MiniMaxH3Ref2VASetupStep
 
@@ -46,6 +78,16 @@ def resampling(out):
         write_wav(out / f"ref-{rate}.wav", pcm, rate)
         stereo = MiniMaxH3Ref2VASetupStep._normalize_audio_condition(pcm, rate, 32000, 22 / 24)
         stereo.T.numpy().astype("<f4").tofile(out / f"ref-{rate}.f32")
+
+    # Each lossless frame encodes its source ordinal. A millisecond Matroska
+    # time base rounds some 48 fps timestamps across a 24 fps half-frame.
+    for name, rate, fps in [("48", "48", 48), ("ntsc", "30000/1001", 30000 / 1001), ("12", "12", 12)]:
+        frames = np.broadcast_to(np.arange(61, dtype=np.uint8)[:, None, None, None], (61, 32, 32, 3))
+        write_video(out / f"rate-{name}.mkv", frames, rate)
+        normalized = MiniMaxH3Ref2VASetupStep._normalize_video_condition(
+            frames, fps, 39, 32, 32, 768 * 1344, 24
+        )
+        normalized[:, 0, 0, 0].tofile(out / f"rate-{name}.indices")
 
 
 def main():
@@ -61,35 +103,7 @@ def main():
     picture.image.save(out / "reference.png")
     write_wav(out / "audio.wav", audio.audio)
     write_wav(out / "soundtrack.wav", video.audio)
-    subprocess.run(
-        [
-            "ffmpeg",
-            "-y",
-            "-v",
-            "error",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgb24",
-            "-s",
-            "64x32",
-            "-r",
-            "24",
-            "-i",
-            "pipe:0",
-            "-i",
-            str(out / "soundtrack.wav"),
-            "-c:v",
-            "ffv1",
-            "-pix_fmt",
-            "bgr0",
-            "-c:a",
-            "copy",
-            str(out / "clip.mkv"),
-        ],
-        input=video.frames.tobytes(),
-        check=True,
-    )
+    write_video(out / "clip.mkv", video.frames, "24", out / "soundtrack.wav")
 
 
 if __name__ == "__main__":

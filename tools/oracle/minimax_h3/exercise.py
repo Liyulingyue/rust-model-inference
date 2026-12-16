@@ -157,7 +157,9 @@ def run(args):
         or (args.compute == "vulkan" and (set(backends) != {"Vulkan"} or not submissions))
     ):
         raise RuntimeError(f"unexpected dispatch: {backends}, {submissions} submissions")
-    arrays = records(trace, case["steps"])
+    arrays = records(
+        trace, case["steps"], width=case["width"], height=case["height"], frames=case["frames"]
+    )
     result.update(check_mp4(clip, arrays, case["width"], case["height"], case["frames"]))
     result.update(
         compute=args.compute,

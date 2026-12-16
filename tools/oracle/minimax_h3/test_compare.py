@@ -81,9 +81,9 @@ class ComparisonTest(unittest.TestCase):
             trace = root / "trace.jsonl"
             rows = []
 
-            def sample(name, value, occurrence=0, layer=None):
+            def sample(name, value, occurrence=0, layer=None, size=1):
                 data = root / str(len(rows))
-                np.array([value], dtype="<f4").tofile(data)
+                np.full(size, value, dtype="<f4").tofile(data)
                 rows.append(
                     dict(
                         name=name,
@@ -91,8 +91,8 @@ class ComparisonTest(unittest.TestCase):
                         layer=layer,
                         occurrence=occurrence,
                         finite=True,
-                        len=1,
-                        shape=[1],
+                        len=size,
+                        shape=[size],
                     )
                 )
 
@@ -101,15 +101,27 @@ class ComparisonTest(unittest.TestCase):
             for i in range(2):
                 sample("h3.latents.video", i, i, i)
                 sample("h3.latents.audio", i + 2, i, i)
-            sample("h3.video.rgb", 0.25, 0, 0)
-            sample("h3.video.rgb", 0.75, 1, 1)
+            sample("h3.video.rgb", 0.25, 0, 0, 17 * 3)
+            sample("h3.video.rgb", 0.75, 1, 1, 22 * 3)
             sample("h3.audio.pcm", 0)
             trace.write_text("".join(json.dumps(row) + "\n" for row in rows))
-            arrays = records(trace, 3)
-            np.testing.assert_allclose(arrays["pixels"], [0.25, 0.75])
+            geometry = dict(width=1, height=1, frames=39)
+            arrays = records(trace, 3, **geometry)
+            np.testing.assert_allclose(arrays["pixels"], [0.25] * 51 + [0.75] * 66)
             np.testing.assert_allclose(arrays["latents.audio.1"], [3])
             with self.assertRaises(ValueError):
-                records(trace, 2)
-            Path(rows[-1]["binary_path"]).write_bytes(bytes(5))
+                records(trace, 2, **geometry)
+            with self.assertRaisesRegex(ValueError, "video window"):
+                records(trace, 3, width=1, height=1, frames=22)
+            # The concatenated length still matches, but the cut falls inside a frame.
+            for entry, count in zip(rows[-3:-1], (52, 65), strict=True):
+                values = np.full(count, 0.75, dtype="<f4")
+                values[: 51 if count == 52 else 0] = 0.25
+                values.tofile(entry["binary_path"])
+                entry.update(len=count, shape=[count])
+            trace.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            with self.assertRaisesRegex(ValueError, "video window"):
+                records(trace, 3, **geometry)
+            Path(rows[0]["binary_path"]).write_bytes(bytes(5))
             with self.assertRaisesRegex(ValueError, "length mismatch"):
-                records(trace, 3)
+                records(trace, 3, **geometry)
