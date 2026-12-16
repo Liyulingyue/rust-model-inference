@@ -535,15 +535,35 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       **第二步（再优化）仍在**：dispatch 开销、批量、权重常驻与上传、文本塔 GPU 效率；
       本机 GPU 对 9B 文本塔慢 2 倍，GPU 的真正收益在批量与长上下文。
       顺带：改用 `Weight` 后 `qwen3::vision::matmul_f32_weight` 已退回私有。
-      **第二步（优化）仍在，且第一步不是"激活常驻"**：trace 把 27.6s 全部解释掉了 ——
+      **第二步（优化）仍在，且第一步不是"激活常驻"**：trace 曾把 27.6s 全部解释成
       `GpuLinear` 的 runtime 缓存按**权重指针**分桶（`src/ops/kernel/vulkan.rs`），每个权重
       都要重建一次管线，实测 **213ms/次 × 131 个权重 = 27.9s**（≈100%）；fence 只有
       2.5ms × 229 = 0.57s，host↔device 传输 2.7GB ≈ 30ms，都不是瓶颈。
       塔的权重只有约 6 种形状 → 把缓存键改成 `(format, n_in, n_out, tile_rows)` 共享，
-      创建次数从 131 降到个位数，预期 27.6s → ~2s。详见 **TODO-049**。之后才轮到 fence 批处理
+      创建次数从 131 降到个位数，预期 27.6s → ~2s。详见 **TODO-049**。
+      ⚠ **2026-12-14：这个预期没有兑现，理由见 TODO-049** —— 共享 runtime 在 aarch64
+      GB10 上实测**时间不变**（稳态 25.43 vs 25.44 s），因为那 26 s 的主体是
+      **host↔device 的 2.76 GB 来回**（塔被劈成「线性投影在设备、注意力在 CPU」），
+      不是 runtime 创建。共享 runtime 剩下的价值是**显存**（3.89 → 1.75 GB）。
+      之后才轮到 fence 批处理
       （`BatchedLinearRuntime::with_output_slots` + `run_group_gpu` 已支持一层的多个 matmul
       进一个 command buffer）与激活常驻。另外本机 GPU 对 9B 文本塔反而慢 2 倍
       （dispatch 开销占比高），批量/长上下文才是 GPU 的强项。
+- [x] **共享 linear runtime 的两个口子：描述符池耗尽会关掉整个设备路径，同形状并发被串行化** —
+      2026-12-15 结案。①「池满」与「设备坏了」按 Vulkan 错误码分开：池错误走局部的
+      decline（该形状退回 CPU，设备无恙），其余仍 `mark_gpu_broken`；operator layout 的
+      binding 数与池的 descriptor 数由**同一个常量**生成（漂移不可能），测试钉住。
+      **原条目写的触发条件不成立** —— 自家的容量检查先返回 `UnsupportedShape`，
+      而池是算准的（`descriptor_count = 容量 × binding 数`），抽不干。顺带查出更隐蔽的
+      一条：ash 的 `update_descriptor_sets` 丢弃 VkResult ⇒ 池不足若发生在**写**阶段，
+      错误会被静默吞掉、投影返回错数。
+      ②**接受串行，不恢复并发**：今天没有并发调用者（12 个调用点都在请求的调用线程上、
+      同层投影顺序跑、pool 只并行 CPU 兜底），服务端每个 GPU 路由都拿
+      `Semaphore::new(1)` 的闸门，而设备侧本来就是全局串行的（一个命令缓冲、
+      `context.mutex`）。恢复它要给**整个 arena** 按 slot 切（激活与 scratch 也共享，
+      不只输出区），以 ZDT 的形状算是每个 slot 约 21.8 MB，收益为零。改为把「锁是承重的」
+      钉住：并发压力测试（两个线程同形状投影，各自的数必须是自己那份）+ 代码注释。
+      详见 [TODO-109](#todo-109-共享-linear-runtime-的两个口子描述符池耗尽会关掉整个设备路径同形状并发被串行化)。
 - [ ] **讨论：MemoryArena 与 BlockAllocator 组合**
 - [ ] **讨论：GPU 后端架构设计** — Vulkan / wgpu / CUDA 等多后端抽象
 - [ ] **讨论：SIMD 扩展路线** — 当前 AVX2+FMA、NEON。后续可考虑 AVX-512 (高端 CPU)、ARM SVE、AVX-VNNI (int8 dot)
@@ -2403,6 +2423,46 @@ Mage-Flow 缺的仍然是根因，不是证据。
 
 ### TODO-049: `GpuLinear` 的 runtime 缓存按**权重指针**分桶，多权重模型按权重数付管线创建费
 
+**状态：HOLD ON（2026-12-09 起）**：形状共享 runtime 已实现、测试通过；RTX 3060 Ti 上
+ZDT Q4_K_M 的真实 old-main/PR A/B 没有可测收益（旧/新 prefill、decode 均在噪声内）。
+保留为 aarch64 / EG2 等 runtime 创建昂贵平台的参考实现；只有目标平台真实测到
+首请求/prefill 收益后再合并。fence 批处理、EG2/aarch64 计时仍待。
+
+**2026-12-14：在共享内存的 aarch64 NVIDIA GB10 那台上也测了（TODO-038/039 记的那台机器，
+驱动 580.173.02，Vulkan 1.4.312），结论是「也没有速度收益」，所以 hold 的条件没有满足。**
+
+| 测量（ZDT Q4_K_M + BF16 mmproj，512×512，`release-fast --features vulkan`） | main（per-weight） | PR #342（按形状共享） |
+| --- | ---: | ---: |
+| oracle 测试的 vision projection（首投影） | 26.78 s | 27.16 s（**慢 1.4%**） |
+| 同进程内第二、第三次投影（稳态） | 25.43 s | 25.44 s（**相同**） |
+| CLI 端到端 42 token（ABBA 顺序，各 6 次，device） | 12.94 s | 13.08 s（**慢 1.1%**） |
+| CLI 端到端 42 token（同上，CPU） | 10.70 s | 10.63 s（噪声内） |
+| **设备显存 live / peak** | **3.89 GB** | **1.75 GB** |
+| `static_upload_bytes` / `host_write` / `host_read` | 1.64 / 1.21 / 1.55 GB | 相同 |
+| submissions | 229 | 229 |
+
+⇒ **没有速度收益，但有 2.14 GB 的显存收益**（131 个 ~21 MB 的 per-weight arena
+塌成几个共享的）。这条价值是**容量**，不是速度 —— 3060 Ti（8 GB）上 ZDT 的设备占用
+本来就在上限附近。**PR 的正文应该按这个口径说，而不是按「省时间」说。**
+
+⇒ **本条记的那个账是错的，而且被 PR 自己证伪。** 「runtime 创建 213ms × 131 个权重
+= 27.9s（~100%）」这个说法，PR 做的正是**把那 131 次创建压成个位数** ——
+而时间**纹丝不动**（稳态 25.43 vs 25.44 s）。创建从来不是那 26 s。
+同一张表里另两行也站不住：「权重上传 1.64GB ≈ 1.3ms」是 1.26 TB/s，
+「host/device 流量 2.76 GB ≈ 30ms」是 90 GB/s。
+
+⇒ **那 26 s 到底在哪**（`RUST_GPU_SUBMIT_TRACE=1` + `ComputeStats`）：
+**GPU 只执行了 0.70 s** —— 229 次提交、`wait_for_fences` 合计 701ms（3.06ms/次），
+占稳态 25.45 s 的 **2.7%**。其余 97% 在 host 侧：每次投影 1.21 GB 激活暂存 +
+1.55 GB 结果读回（合计 2.76 GB，正是本条自己记的那个数），加上第一次的 1.64 GB
+权重上传。**根源是塔被劈成两半**：线性投影在设备上，注意力/归一化/softmax 仍在 CPU
+（`backend=partial mode=mmproj`），于是每一块的中间结果都在 host↔device 之间来回。
+CPU 路径同样要 28.9 s（它没有上传，也没有跨边界）—— **两条路径卡在同一个地方**。
+
+⇒ **下一步的杠杆不是「少几次 dispatch / 少几个 runtime」，而是别把塔劈开**：
+整座塔留在设备上（或把中间的归约也搬上去），把 2.76 GB 的来回消掉。
+在那之前，共享 runtime 值得保留的理由是**显存**（3.89 → 1.75 GB），不是时间。
+
 > **2026-11-06 补充（EmbeddingGemma-2）**：同一根因在 EG2 上更明显。EG2 的文本塔
 > 有 24 层 × 约 6 个权重 = 约 145 个投影，每个都重建一次 `BatchedLinearRuntime`，
 > 于是**文本塔上设备一律是亏的**：媒体路径（260 token）慢约 0.7 s（6.97 s vs
@@ -2422,6 +2482,14 @@ Mage-Flow 缺的仍然是根因，不是证据。
 | fence 延迟 | 2.5ms × 229 次 submission = 0.57s | 2% |
 | host↔device 传输 | 写 1.21GB + 读 1.55GB ≈ 30ms | 0.1% |
 | 权重上传 | 1.64GB ≈ 1.3ms | ~0% |
+
+> **2026-12-14 更正：这张表的三行都不对（aarch64 GB10 上实测）。**
+> 「runtime 创建」那行被 **PR #342 自己证伪** —— 它做的正是把 131 次创建压成个位数，
+> 而时间**一点没变**（稳态 25.43 vs 25.44 s）；同一台机器上 GPU 只执行了
+> **0.70 s**（229 次提交，`wait_for_fences` 701ms），**97% 在 host 侧**。
+> 「权重上传 1.64GB ≈ 1.3ms」是 1.26 TB/s，不成立。
+> 「host/device 流量 2.76 GB ≈ 30ms」是 90 GB/s，也不成立 —— 那 2.76 GB 的来回
+> 就是那 26 s 的主体。**账要重做，方向是「别把塔劈开」，不是「少建 runtime」。**
 
 `BatchedLinearRuntime::new` → `Qwen3Ops::new_with_size` 每次都要建管线/描述符，
 **实测 213ms/次**（`BatchedLinearRuntime::new(ctx, 1034, 1280, 3840, 2)` 连建 10 次 = 2.13s）。
@@ -2443,17 +2511,61 @@ if state.as_ref().is_none_or(|cached| {
 权重少但复用多的模型（LLM 的每层权重被很多 token 复用）看不出来，因为第一次创建后
 命中缓存了。
 
+**2026-12-08 进展（1–3 已实现，4 未做）**：
+
+- `GpuLinear` 不再持有 per-weight `BatchedLinearRuntime`。新增进程级
+  `LinearRuntimeKey { context, max_rows, n_in, n_out, descriptor_capacity,
+  output_slots, spec }` 和 `Weak<Mutex<BatchedLinearRuntime>>` 缓存；同一形状的
+  不同权重共享一个 runtime。
+- 共享 runtime 的 descriptor capacity 固定为 256（每个权重一个 set；目标模型的
+  同形状权重远低于这个数）。`GpuLinear` 在 Drop 时调用
+  `BatchedLinearRuntime::release_weight` 删除自己的上传并释放 descriptor set，
+  避免“旧权重已释放、新权重复用同一地址”读到旧 buffer。
+- 新增 GPU 测试 `gpu_linear_shares_one_runtime_per_shape`：两个同形状权重
+  只创建 1 个 runtime，通过。
+- 现有 `bf16_prepared_dimension_sweep_matches_cpu` 也通过（0 错误）。
+- 2026-12-09 用真实 Kandinsky ImageSR Q8_0 + FLUX VAE 在 RTX 3060 Ti（8 GB）上跑通
+  ×2：157×113 → 314×226，约 433 s（含加载；Auto 后端），峰值约 7.8 GB 显存，
+  PNG SHA-256 `820413e6f7e11ff86c630f089c0ae529be09d29574af6ec0ac7b7ed9ed5b2266`。
+  这是一次功能/稳定性验证，不是 per-weight runtime 与共享 runtime 的 before/after
+  计时；8 GB 已接近上限，CPU 路径仍是更稳的选择。
+- 2026-12-09 同机 Q4_0（由 7.93 GB BF16 transformer 本地转换，2.28 GB，SHA-256
+  `b908a4d7562f373251868afe864af222a58411d80abd870d8c2f07f642b93ee0`）也跑通
+  ×2：314×226，约 365 s（含加载；Auto），观察到显存约 2.1 GB；相对 Q8_0 输出
+  PSNR `44.15 dB`、max RGB error `22`。Q4_0 明显更省显存/更快，但这是 Q4-vs-Q8
+  差异，不是官方参考验收。
+- 2026-12-09 真实 **ZDTaichu5.0 Q4_K_M + BF16 mmproj**（SHA-256 `83bda0ff…a4ac2f0`
+  / `96f58047…6b9684`）在 RTX 3060 Ti 上也跑通：275 prompt（256 vision
+  placeholders），prefill `14.40 s`、42 decode `3.99 s`（`10.5 t/s`），
+  session init `2.65 s`，观察到显存约 5.8 GB；输出正常描述。这个才是 TODO-049
+  目标形状的真实多权重模型验证；仍不是 before/after 计时。
+- 2026-12-09 做了真正的 before/after：用同一台机器、同一 ZDT Q4_K_M 输入，
+  对比 `b333f80e`（旧 main）与 PR 分支各 2 次：
+  - 旧：prefill `14.494/14.542 s`，decode `3.937/3.969 s`，total `18.443/18.519 s`
+  - 新：prefill `14.492/14.500 s`，decode `4.005/3.973 s`，total `18.505/18.481 s`
+  - 输出文本一致，130 个 GPU 投影都实际走了设备。
+  **在 RTX 3060 Ti 上没有可测收益**；差异在噪声内。说明 `BatchedLinearRuntime::new`
+  在这块 NVIDIA 卡上远没有 aarch64 的 213 ms/次那么贵，runtime 创建不是这里的瓶颈。
+  `27.6 s → ~2 s` 是 aarch64 的观察，不能外推到这张卡。
+- 未做：第 4 条 fence 批处理；EG2 的 before/after 和 aarch64 复测仍未做。
+- 2026-12-15：共享 runtime 的两个口子（并发 `Weight` 的压力测试、descriptor
+  capacity 耗尽的回退策略）已收，见 [TODO-109](#todo-109-共享-linear-runtime-的两个口子描述符池耗尽会关掉整个设备路径同形状并发被串行化)
+  —— **并发那条决定的是「接受串行」而不是恢复并发**，依据与配方都在那条里。
+
 **待办**：
 
 1. 把 runtime 缓存的键从权重指针改成 `(format, n_in, n_out, tile_rows)`，进程级共享
-   （管线与权重无关，权重是 dispatch 时绑定的 buffer）。预计 ZDT 视觉投影
-   27.6s → **~2s**，创建次数 131 → 个位数。
+   （管线与权重无关，权重是 dispatch 时绑定的 buffer）。原预期是 ZDT 视觉投影
+   27.6s → **~2s**，创建次数 131 → 个位数。**机制已完成，但预期没有兑现**：
+   2026-12-14 在 aarch64 GB10 上实测，时间**不变**（稳态 25.43 vs 25.44 s），
+   因为那 26 s 不是 runtime 创建。实测到的收益是**显存 3.89 → 1.75 GB**。
 2. 缓存要挂在比 `GpuLinear` 更外层的地方（`GpuLinear` 是 per-weight 的），且要考虑
-   `descriptor_capacity` / `output_slots` 也进键。
+   `descriptor_capacity` / `output_slots` 也进键。**已完成**。
 3. 改完要复核：共享 runtime 的并发安全性（多个 `Weight` 同时用同一 runtime）、显存
-   里权重 buffer 的生命周期、以及现有 GPU 路径的数值不变。
+   里权重 buffer 的生命周期、以及现有 GPU 路径的数值不变。**基本完成**：Drop
+   释放权重；共享 runtime 有 Mutex；数值测试通过；并发压力测试仍缺。
 4. 之后再看 fence 批处理（229 次 × 2.5ms = 0.57s）：`BatchedLinearRuntime::with_output_slots`
-   + `run_group_gpu` 已支持把一层的多个 matmul 记进同一个 command buffer。
+   + `run_group_gpu` 已支持把一层的多个 matmul 记进同一个 command buffer。**仍待**。
 
 **不做**：激活常驻。当前传输只有 ~30ms，**不是瓶颈**；等 1、4 做完再谈。
 
@@ -3425,7 +3537,8 @@ F16 契约缺口一致 ✓。
 ### TODO-062: Q8_0 权重的 transposed layout（共用 kernel，影响所有模型）
 
 **状态**：⚠️ 已实现（`RMI_GPU_Q8_TRANSPOSED=1` 开启），默认关闭；逐位一致已验证。
-x86/AVX2 + NVIDIA 的硬件验收已完成（2026-12-08）；标量主机与全量测试 flake 仍待处理。
+x86/AVX2 + NVIDIA 的硬件验收已完成（2026-12-08）；dispatch log 已区分
+native/transposed；标量主机与全量测试 flake 仍待处理。
 
 **问题**：单 token 生成慢，瓶颈在**权重访存模式**，不在 int8 算力。
 `q8_matmul_grouped.comp` 给每个 lane 一行权重，一个 warp 于是读 32 个
@@ -3483,12 +3596,23 @@ layout 只是把字节换个位置，kernel 的归约顺序不变。
   end-to-end `35.7` vs `37.2 tok/s`，差异在噪声内。
 - 这次覆盖的是 **x86 AVX2 主机 + NVIDIA 独显**；纯标量主机仍未验收。
 
+**2026-12-08 补充：cooperative 与 transposed 的关系**：
+`record_selected_weight_matmul_rows` 在 `bindings.weight_layout == Transposed`
+时直接选 `Q8_MATMUL_TRANSPOSED`，不会进入 `Q8_MATMUL_COOPERATIVE` 的选择分支。
+窄的单行投影因此走 transposed one-row kernel；这是有意的——cooperative kernel
+没有转置寻址实现。**这不是正确性缺口**，只是少了一个窄投影的并行度来源；如果
+以后要补 cooperative-transposed，需要新增 shader，而不是改现有分支。
+
 **待办**：
 
 1. 转置 layout 还没有覆盖 `q8_matmul_cooperative_dp4a`（窄投影的单行路径会
    退回 transposed 的 one-row kernel，实测没有变慢，但少了一个并行度来源）。
+   2026-12-08：已确认这是有意的 fallback；新增 cooperative-transposed shader
+   才是可选项。
 2. `RUST_GPU_DISPATCH_TRACE` 的日志里还没有区分 native / transposed 的
-   一行 matmul，只能靠 shader 名看。
+   一行 matmul，只能靠 shader 名看。**2026-12-08 已完成**：dispatch log 增加
+   `layout` 字段，`=2` 的输出带 `layout=native/transposed`；
+   `dispatch_log_preserves_grid_epoch_and_capacity` 已覆盖。
 3. ~~在 AVX2 与标量主机上还没有硬件验收~~：x86/AVX2 + NVIDIA 已完成（见上），
    纯标量主机仍未验收。
 4. **开启 flag 后跑全量 `cargo test --lib`，偶尔会多出 1 个失败，而且每次
@@ -5002,3 +5126,81 @@ for j in 0..gate_buf.len() {
 `src/ops/activation/gelu.rs`（`gelu_mul_inplace` / `gelu_mul_approx_inplace`）、
 `src/ops/kernel/bf16/`、
 [`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) §4.30、§4.31。
+
+### TODO-109: 共享 linear runtime 的两个口子：描述符池耗尽会关掉整个设备路径，同形状并发被串行化
+
+**状态：已结案（2026-12-15）** —— 两个口子都收了，但**收的方式与原条目写的不同**，而且
+原条目对其中一个的事实判断是错的，先更正：
+
+#### 口子 1：描述符池耗尽会把整个进程的设备路径关掉
+
+**原条目写的触发条件不成立**：同形状的权重超过容量时**先**撞上仓库自己的容量检查，
+不是驱动的池耗尽。`reserve_descriptor()`（`src/vulkan/ops.rs`）在容量满时先回收
+grouped 的 set，再返回 `UnsupportedShape` ⇒ **已经是局部的 decline**（那个形状退回
+CPU，设备无恙）。
+
+而且**池是算准的**：`descriptor_count = 容量 × 每个 set 的 binding 数`、
+`max_sets = 容量`（`descriptor_pool_counts`），每个 set 正好 4 个 storage buffer
+binding ⇒ 自家容量检查先触发，池本身不会被抽干。
+
+**但那条后果链是真的**：`allocate_descriptor_sets` 失败 ⇒ `VulkanError::InitFailed`
+⇒ `try_vulkan_rows` 的 `Err(error)` 分支 ⇒ `mark_gpu_broken` ⇒ 设备路径对整个进程
+失效。触发条件不可达，不等于后果不成立 —— 换个调用方、或者哪天把容量检查改松了，
+它就是活的。
+
+**还挖出一条更隐蔽的**：ash 0.37 的 `update_descriptor_sets` **丢弃 VkResult**
+（返回 `()`）。Vulkan 规范允许「分配成功、**写**描述符时才发现池不足」
+（`VK_ERROR_OUT_OF_POOL_MEMORY` / `VK_ERROR_FRAGMENTED_POOL`），而这个错误在本层
+**根本看不见** ⇒ set 会带着旧 buffer 被读 ⇒ **投影返回错的数，且没有任何报错**。
+比「杀掉设备路径」更危险。
+
+**做了什么**：
+
+* 「池子满了」与「设备真的坏了」分开：按 **Vulkan 错误码**（不是消息）把两个池错误
+  映射成 `UnsupportedShape`（局部的 decline），其余仍是 `InitFailed`
+  （`descriptor_allocation_error`）。复用 `UnsupportedShape` 而不是加新变体：
+  仓库里已有十几处特判它，加变体漏一处就正好复现要修的那个 bug。
+* **单一真相源**：operator layout 的 binding 数由 `DESCRIPTOR_BINDINGS_PER_SET`
+  生成，池的 descriptor 数按同一个常量算 ⇒ 两者不可能漂移。测试
+  `the_descriptor_pool_covers_every_binding_of_a_set` 钉住这个数。
+* 测试 `a_descriptor_pool_without_a_set_declines_the_operator_not_the_device`：
+  池错误 ⇒ 局部 decline；`ERROR_DEVICE_LOST` / `ERROR_OUT_OF_DEVICE_MEMORY`
+  ⇒ 仍然是设备坏了。
+
+**没法做的**：一条「同形状权重超过容量 ⇒ 退回 CPU 且结果不变、其它形状仍在设备上」
+的端到端夹具。**两个驱动都不 enforcing 池的容量** —— Lavapipe 与 NVIDIA 都在
+`max_sets(1)` 的池上发出了三个 set，在 `descriptor_count: 1` 而 layout 有 4 个
+binding 的池上也照样发 ⇒ 这条路径在本机与 CI 上都造不出来。端到端的那一半由上面
+的「池算准了 + layout 与池同源」来保证。
+
+#### 口子 2：同形状的并发投影被串行化
+
+**决定：接受串行，不恢复并发。** 依据是三条：
+
+1. **今天没有并发调用者**。12 个 `try_vulkan_rows` 调用点全在请求的调用线程上；
+   同一层的多个投影（`src/ops/kernel/mod.rs` 的 `map`）是**顺序**跑的 ——
+   `pool.compute` 在它外面，pool 只并行 CPU 兜底。
+2. **服务端本来就不并发**：每个 GPU 路由都拿 `generation_slot`
+   （`Semaphore::new(1)`），PaddleOCR-VL 的元素识别路由
+   （`src/app/server/element_recognition.rs`）也在内 ⇒ 两个同形状请求不会同时在飞。
+3. **设备侧本来就是全局串行的**：全仓库一个命令缓冲、一个队列，
+   `TokenCommands::begin` 持有 `context.mutex` 到录制结束，且同一线程不能持两个
+   ⇒ 就算有并发，丢掉的也只是 host 侧 memcpy 与设备计算的重叠。
+
+**恢复并发的代价**：要恢复得把**整个 arena** 按 slot 切 —— 激活、q8 scratch、
+scales、sums、输出**五个区都共享**，不是只加一个 output slot。以 ZDT 那组形状
+（1034×1280×3840）算，**每个 slot 约 21.8 MB**（6 个形状加一个 slot ≈ +131 MB，
+是 2.14 GB 显存收益的 6%），还要改 layout、加 slot 预留机制；风险是 slot 分配错了
+**静默算错数**。收益是零（今天没有并发调用者）⇒ 不做。
+
+**做了什么**：把「锁是承重的」这件事钉住 ——
+`same_shape_projections_from_two_threads_keep_their_own_numbers`：两个线程各拿一个
+**同形状**权重同时投影（barrier 同步起跑），各自的数必须是自己那份
+（错了是**静默的错数**，不是报错）；并断言两线程**确实共享一个 runtime**
+（每轮一个；不共享时计数翻倍 ⇒ 断言变红 ⇒ 灵敏度已验）。
+锁的范围（整个 matmul）与原因写在代码注释里。
+
+**关联**：TODO-049、PR #342、`src/ops/kernel/vulkan.rs`（`GpuLinear` /
+`shared_linear_runtime`）、`src/vulkan/ops.rs`（`BatchedLinearRuntime::matmul_rows`
+→ `allocate_bindings_ranges`）。
+

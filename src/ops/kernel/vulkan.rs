@@ -7,14 +7,88 @@ use crate::vulkan::ops::{
     AttentionRuntime, BatchedLinearRuntime, Conv2dRuntime, Conv3dRuntime, GpuMatmulSpec,
     GpuWeightFormat,
 };
-use std::sync::Mutex;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-static ATTENTION_RUNTIME: std::sync::OnceLock<Mutex<Option<AttentionRuntime>>> =
-    std::sync::OnceLock::new();
-static CONV3D_RUNTIME: std::sync::OnceLock<Mutex<Option<Conv3dRuntime>>> =
-    std::sync::OnceLock::new();
+static ATTENTION_RUNTIME: OnceLock<Mutex<Option<AttentionRuntime>>> = OnceLock::new();
+static CONV3D_RUNTIME: OnceLock<Mutex<Option<Conv3dRuntime>>> = OnceLock::new();
+
+/// Descriptor sets reserved by a shape-shared linear runtime.
+///
+/// Each distinct source weight needs one set. The release runtimes this cache
+/// targets (vision towers, DiTs) have tens of weights per shape, so this leaves
+/// ample headroom while keeping the descriptor pool small.
+const SHARED_LINEAR_DESCRIPTOR_CAPACITY: usize = 256;
+
+type SharedLinearRuntime = Arc<Mutex<BatchedLinearRuntime>>;
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct LinearRuntimeKey {
+    context: usize,
+    max_rows: usize,
+    n_in: usize,
+    n_out: usize,
+    descriptor_capacity: usize,
+    output_slots: usize,
+    spec: GpuMatmulSpec,
+}
+
+static LINEAR_RUNTIMES: OnceLock<
+    Mutex<HashMap<LinearRuntimeKey, Weak<Mutex<BatchedLinearRuntime>>>>,
+> = OnceLock::new();
+
+#[cfg(test)]
+static SHARED_LINEAR_CREATIONS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+fn shared_linear_runtime(
+    context: &'static crate::vulkan::VulkanContext,
+    key: LinearRuntimeKey,
+) -> Result<SharedLinearRuntime, crate::vulkan::VulkanError> {
+    let cache = LINEAR_RUNTIMES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut cache = cache.lock().map_err(|_| {
+        crate::vulkan::VulkanError::InitFailed("linear runtime cache poisoned".into())
+    })?;
+    if let Some(runtime) = cache.get(&key).and_then(Weak::upgrade) {
+        return Ok(runtime);
+    }
+    let runtime = Arc::new(Mutex::new(BatchedLinearRuntime::new(
+        context,
+        key.max_rows,
+        key.n_in,
+        key.n_out,
+        key.descriptor_capacity,
+    )?));
+    cache.insert(key, Arc::downgrade(&runtime));
+    #[cfg(test)]
+    SHARED_LINEAR_CREATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Ok(runtime)
+}
+
+#[cfg(test)]
+fn reset_shared_linear_runtimes_for_test() {
+    LINEAR_RUNTIMES
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap()
+        .clear();
+    SHARED_LINEAR_CREATIONS.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+fn shared_linear_creations_for_test() -> usize {
+    SHARED_LINEAR_CREATIONS.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 pub(crate) fn release_shared_runtimes() -> Result<(), crate::vulkan::VulkanError> {
+    if let Some(cache) = LINEAR_RUNTIMES.get() {
+        cache
+            .lock()
+            .map_err(|_| {
+                crate::vulkan::VulkanError::InitFailed("linear runtime cache poisoned".into())
+            })?
+            .clear();
+    }
     if let Some(slot) = ATTENTION_RUNTIME.get() {
         slot.lock()
             .map_err(|_| crate::vulkan::VulkanError::InitFailed("attention cache poisoned".into()))?
@@ -33,13 +107,75 @@ pub(crate) fn release_shared_runtimes() -> Result<(), crate::vulkan::VulkanError
 #[derive(Default)]
 pub(crate) struct GpuLinear {
     state: Mutex<Option<LinearState>>,
+    used: Mutex<Vec<UsedRuntime>>,
 }
 
 struct LinearState {
-    weight: (usize, usize),
+    key: LinearRuntimeKey,
+    runtime: SharedLinearRuntime,
+}
+
+#[derive(Clone)]
+struct UsedRuntime {
+    runtime: SharedLinearRuntime,
+    weight_ptr: usize,
+    weight_len: usize,
     spec: GpuMatmulSpec,
-    shape: (usize, usize, usize),
-    runtime: BatchedLinearRuntime,
+    n_in: usize,
+    n_out: usize,
+}
+
+impl Drop for GpuLinear {
+    fn drop(&mut self) {
+        let used = match self.used.get_mut() {
+            Ok(used) => std::mem::take(used),
+            Err(poisoned) => std::mem::take(poisoned.into_inner()),
+        };
+        for entry in used {
+            if let Ok(mut runtime) = entry.runtime.lock() {
+                runtime.release_weight(
+                    entry.weight_ptr,
+                    entry.weight_len,
+                    entry.spec,
+                    entry.n_in,
+                    entry.n_out,
+                );
+            }
+        }
+    }
+}
+
+impl GpuLinear {
+    fn remember_weight(
+        &self,
+        runtime: &SharedLinearRuntime,
+        weight: &[u8],
+        spec: GpuMatmulSpec,
+        n_in: usize,
+        n_out: usize,
+    ) {
+        let weight_ptr = weight.as_ptr() as usize;
+        let weight_len = weight.len();
+        let mut used = self.used.lock().unwrap();
+        if used.iter().any(|entry| {
+            Arc::ptr_eq(&entry.runtime, runtime)
+                && entry.weight_ptr == weight_ptr
+                && entry.weight_len == weight_len
+                && entry.spec == spec
+                && entry.n_in == n_in
+                && entry.n_out == n_out
+        }) {
+            return;
+        }
+        used.push(UsedRuntime {
+            runtime: Arc::clone(runtime),
+            weight_ptr,
+            weight_len,
+            spec,
+            n_in,
+            n_out,
+        });
+    }
 }
 
 /// Smallest number of output elements worth a GPU submission.
@@ -145,26 +281,47 @@ impl GpuLinear {
             return false;
         };
         let tile_rows = Self::tile_rows(spec, n_in, n_out, rows);
-        let key = (weight.as_ptr() as usize, weight.len());
-        let mut state = self.state.lock().unwrap();
+        let runtime_key = LinearRuntimeKey {
+            context: context as *const _ as usize,
+            max_rows: tile_rows,
+            n_in,
+            n_out,
+            descriptor_capacity: SHARED_LINEAR_DESCRIPTOR_CAPACITY,
+            output_slots: 1,
+            spec,
+        };
         let result = (|| {
-            if state.as_ref().is_none_or(|cached| {
-                cached.weight != key
-                    || cached.spec != spec
-                    || cached.shape.0 < tile_rows
-                    || cached.shape.1 != n_in
-                    || cached.shape.2 != n_out
-            }) {
-                *state = None;
-                let runtime = BatchedLinearRuntime::new(context, tile_rows, n_in, n_out, 2)?;
-                *state = Some(LinearState {
-                    weight: key,
-                    spec,
-                    shape: (tile_rows, n_in, n_out),
-                    runtime,
-                });
-            }
-            let runtime = &mut state.as_mut().unwrap().runtime;
+            let runtime = {
+                let mut state = self.state.lock().unwrap();
+                if state
+                    .as_ref()
+                    .is_none_or(|cached| cached.key != runtime_key)
+                {
+                    let runtime = shared_linear_runtime(context, runtime_key)?;
+                    *state = Some(LinearState {
+                        key: runtime_key,
+                        runtime: Arc::clone(&runtime),
+                    });
+                }
+                Arc::clone(&state.as_ref().unwrap().runtime)
+            };
+            self.remember_weight(&runtime, weight, spec, n_in, n_out);
+            // The lock covers the **whole** matmul, and it has to: the
+            // runtime has one arena, and the activation, the scratch and
+            // the output all live in it. Two projections of the same shape
+            // that ran at once would write into the same output region and
+            // read each other's numbers back -- a silent wrong answer, not
+            // a failure.
+            //
+            // Narrowing the lock would need the arena to have a slot per
+            // concurrent projection: not only the output but the
+            // activation and the scratch as well. That is the recipe if
+            // the concurrency is ever needed; today nothing asks for it
+            // (the server serializes whole requests and a layer's
+            // projections run one after another on the calling thread).
+            let mut runtime = runtime.lock().map_err(|_| {
+                crate::vulkan::VulkanError::InitFailed("shared linear runtime poisoned".into())
+            })?;
             for (input, output) in input
                 .chunks(tile_rows * n_in)
                 .zip(output.chunks_mut(tile_rows * n_out))
@@ -204,7 +361,7 @@ impl GpuLinear {
             }
             Err(error) => {
                 crate::vulkan::mark_gpu_broken(&error.to_string());
-                *state = None;
+                *self.state.lock().unwrap() = None;
                 false
             }
         }
@@ -1861,6 +2018,153 @@ mod tests {
         ] {
             assert_eq!(GpuLinear::tile_rows(format, 512, 512, 1089), 64);
         }
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn gpu_linear_shares_one_runtime_per_shape() {
+        crate::ops::float::enable_gpu();
+        if crate::ops::get_vulkan_context().is_none() {
+            eprintln!("no vulkan context; skip");
+            return;
+        }
+        reset_shared_linear_runtimes_for_test();
+        let (n_in, n_out, rows) = (128, 4096, 4);
+        let spec = GpuMatmulSpec {
+            format: GpuWeightFormat::BF16,
+            mode: crate::vulkan::ops::GpuMatmulMode::Prepared,
+        };
+        let weight_a = vec![0u8; n_in * n_out * 2];
+        let weight_b = vec![1u8; n_in * n_out * 2];
+        let input = vec![0.0f32; rows * n_in];
+        let mut output_a = vec![0.0f32; rows * n_out];
+        let mut output_b = vec![0.0f32; rows * n_out];
+        let first = GpuLinear::default();
+        assert!(first.try_matmul(
+            &weight_a,
+            spec,
+            &input,
+            &mut output_a,
+            n_in,
+            n_out,
+            rows,
+            None
+        ));
+        let second = GpuLinear::default();
+        assert!(second.try_matmul(
+            &weight_b,
+            spec,
+            &input,
+            &mut output_b,
+            n_in,
+            n_out,
+            rows,
+            None
+        ));
+        assert_eq!(shared_linear_creations_for_test(), 1);
+    }
+
+    /// Two projections of the same shape share one runtime, and the runtime
+    /// has one arena. The lock over the runtime therefore covers the whole
+    /// matmul, and that lock is what keeps the two apart: the activation,
+    /// the scratch and the output all live in the shared arena, so a lock
+    /// that covered only the dispatch would let the two write into the
+    /// same output region and read each other's numbers back.
+    ///
+    /// The failure is a **silent wrong answer**, not an error, so the test
+    /// checks the numbers rather than the status: each thread projects
+    /// with its own weight and has to get its own product. The two
+    /// threads start together on purpose -- without the overlap the test
+    /// would pass even with a lock that covered nothing.
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn same_shape_projections_from_two_threads_keep_their_own_numbers() {
+        crate::ops::float::enable_gpu();
+        if crate::ops::get_vulkan_context().is_none() {
+            eprintln!("no vulkan context; skip");
+            return;
+        }
+        reset_shared_linear_runtimes_for_test();
+        let (n_in, n_out, rows) = (128, 512, 64);
+        // The two weights differ, so a projection that read the other's
+        // numbers would show it.
+        let spec = GpuMatmulSpec {
+            format: GpuWeightFormat::F32,
+            mode: crate::vulkan::ops::GpuMatmulMode::Prepared,
+        };
+        // F32 weights of a constant value: the product is the input sum
+        // times that value, and a constant matrix is its own transpose, so
+        // the prepared path's transposed upload does not change it.
+        let input = vec![1.0f32; rows * n_in];
+        let weight_one: Vec<u8> = bytemuck::cast_slice(&vec![1.0f32; n_in * n_out]).to_vec();
+        let weight_two: Vec<u8> = bytemuck::cast_slice(&vec![2.0f32; n_in * n_out]).to_vec();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let run = |weight: Vec<u8>| {
+            let input = input.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                // The unit-test GPU request is thread-scoped, so a thread
+                // that does not ask for the device falls back to the CPU
+                // and the projection never reaches the device at all.
+                // The scope itself is not taken here: it belongs to the
+                // test thread, and taking it in a worker would block
+                // every later GPU test.
+                crate::ops::float::set_thread_gpu_requested(true);
+                let mut output = vec![0.0f32; rows * n_out];
+                let linear = GpuLinear::default();
+                barrier.wait();
+                assert!(linear.try_matmul(
+                    &weight,
+                    spec,
+                    &input,
+                    &mut output,
+                    n_in,
+                    n_out,
+                    rows,
+                    None
+                ));
+                output
+            })
+        };
+        // A few rounds: the two only corrupt each other if they really
+        // overlap, and a lock that covered nothing would overlap only
+        // sometimes.
+        const ROUNDS: usize = 4;
+        for round in 0..ROUNDS {
+            let first = run(weight_one.clone());
+            let second = run(weight_two.clone());
+            let output_one = first.join().expect("the first thread finished");
+            let output_two = second.join().expect("the second thread finished");
+            // One times the input sum, two times it: the two must not have
+            // mixed, and neither may have read the other's numbers.
+            for value in &output_one {
+                assert!(
+                    (*value - n_in as f32).abs() <= 1e-3,
+                    "round {round}: the first projection got {value} instead of {}",
+                    n_in as f32
+                );
+            }
+            for value in &output_two {
+                assert!(
+                    (*value - 2.0 * n_in as f32).abs() <= 1e-3,
+                    "round {round}: the second projection got {value} instead of {}",
+                    2.0 * n_in as f32
+                );
+            }
+        }
+        // The hazard is only there when the two share one runtime and one
+        // arena. If they had separate runtimes the test would pass without
+        // anything being at stake: two creations per round would mean the
+        // two did not share.
+        //
+        // The count is one per round, not one overall: the cache holds a
+        // weak reference, so the runtime dies with the last user and the
+        // next round builds a new one.
+        assert_eq!(
+            shared_linear_creations_for_test(),
+            ROUNDS,
+            "the two projections did not share one runtime per round, so the test proved nothing"
+        );
     }
 }
 

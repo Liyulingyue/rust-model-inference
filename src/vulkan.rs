@@ -2595,18 +2595,21 @@ impl VulkanContext {
         ),
         VulkanError,
     > {
-        let binding_descs = [
-            storage_binding(0),
-            storage_binding(1),
-            storage_binding(2),
-            storage_binding(3),
-        ];
+        // The layout is generated from the binding count, so the count and
+        // the layout cannot drift apart: the descriptor pool is sized from
+        // the same number, and a layout with a binding the pool has no
+        // descriptor for fails at the **write** of the descriptors, which
+        // ash does not report -- the set would then be read with stale
+        // buffers and the projection would return wrong numbers.
+        let binding_descs: Vec<_> = (0..DESCRIPTOR_BINDINGS_PER_SET as u32)
+            .map(storage_binding)
+            .collect();
 
         let layout_info = vk::DescriptorSetLayoutCreateInfo {
             s_type: vk::StructureType::DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
             p_next: std::ptr::null(),
             flags: Default::default(),
-            binding_count: 4,
+            binding_count: binding_descs.len() as u32,
             p_bindings: binding_descs.as_ptr(),
         };
 
@@ -3155,6 +3158,14 @@ fn dispatch_grid(
     Ok((groups_x as u32, groups_y as u32))
 }
 
+/// The storage buffer bindings one operator descriptor set has.
+///
+/// Every shader of the operator layout reads binding 0 (the arena) and up
+/// to three weight buffers; the pool that hands the sets out has to hold
+/// one descriptor per binding per set.
+#[cfg(feature = "vulkan")]
+pub(crate) const DESCRIPTOR_BINDINGS_PER_SET: usize = 4;
+
 #[cfg(feature = "vulkan")]
 fn storage_binding(binding: u32) -> vk::DescriptorSetLayoutBinding {
     vk::DescriptorSetLayoutBinding {
@@ -3185,7 +3196,9 @@ pub enum VulkanError {
     ShaderCompileFailed(String),
     OutOfMemory,
     /// Shape the shader cannot execute (e.g. n_in beyond shared-memory
-    /// capacity) — the caller should fall back to CPU for this matmul only.
+    /// capacity), or a device resource this operator cannot get right now
+    /// (e.g. an exhausted descriptor pool) — the caller should fall back
+    /// to CPU for this matmul only, and the device stays healthy.
     UnsupportedShape(String),
     /// The GPU did not complete the dispatch within the timeout.
     Timeout,
