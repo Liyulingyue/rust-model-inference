@@ -2782,9 +2782,14 @@ NEON 档）；`RMI_SCALAR=1` 的 F64 累加同理；F32 KV 的显存是 F16 的 
   但三个测量把选项排清了）→ `docs/develop/FLUNG_GPU_GRAPH.md`；
 - `AukOptions` 的 derive 出来的 `Default` 不是合法 recipe → 本文 4.26 / 4.27。
 
-### 4.36 Gemma4 的 GeGLU：SIMD 化不需要 Padé，需要的是 llama.cpp 的 F16 语义
+### 4.36 Gemma4 的 GeGLU：SIMD 化不需要 Padé，对拍的关口是两次 F16 舍入
 
-2026-12-16 结案（原 TODO-002）。
+2026-12-16 结案（原 TODO-002）；当日补 NEON。
+
+**口径先说清**：下文的 llama.cpp 只是**对拍参考**，不是要追求的「语义」——参考
+换成 safetensors 原始权重同样成立。仓库对精度的要求只分两档：pinned Oracle 测试
+要逐位；日常推理「跑通、结果差不多」即可，误差不逐位追。本条讲的两次 F16 舍入，
+恰好就是「差多少」的分界线。
 
 **先纠正一条过期的前提**：TODO-002 写的是「用 Padé [7/6] 近似 tanh」，理由是
 「x86 没有 tanh 指令」。但仓库里早就有 `src/ops/math/tanh.rs::tanh_approx_avx2`，
@@ -2813,10 +2818,21 @@ SIMD 版必须把这两步都带上（F16C 的 `_mm256_cvtps_ph` / `_mm256_cvtph
 移植 SIMD 版时，公式对、但少了两次舍入，照样不逐位。
 
 **落地形态**：只加**一个公共算子** —— `src/ops/activation/gelu.rs` 的
-`gelu_ggml_f16_approx_mul_inplace`（AVX2 + F16C），**不加分发开关、不接线**。
+`gelu_ggml_f16_approx_mul_inplace`（x86_64：AVX2 + F16C；aarch64：NEON），
+**不加分发开关、不接线**。
 哪个模型用不用这条路径，是**那个模型自己的决定**：gemma4 现在**不接**（它的
 pinned Oracle 是逐位对拍，近似档的 ~1e-7 漂移在 pre-softmax logits 上可见）✓；
 只做打分、不做逐位对拍的路径将来更适合接 ✓。
+
+**NEON 是当天补的**：第一版只写了 x86——测量（E2B 上精确/近似交替跑）和被回退的
+原型史都在 x86 机器上，本地又没有 aarch64 硬件与交叉工具链，NEON 侧速度测不了、
+正确性也没人跑过；公共算子留一个架构空洞不该发生。补上的 NEON 版复用
+`tanh_approx_neon` / `exp_approx_neon`——仓库既有但一直没有调用者的代码（tanh.rs
+里那条「待验证」从此有了第一个调用者），结构上与 AVX2 版同构：同一套 Cephes
+多项式 + FMA。两个参考值测试改为双架构，CI 的 aarch64 QEMU 套件加过滤器
+`ops::activation::gelu::tests::gelu_ggml_f16_approx` 跑它们；编译检查走既有的
+`aarch64 NEON kernels` job。**aarch64 没有性能数字**——没有硬件，QEMU 吞吐不是
+数字；精度由同一个「贴参考值」断言在 QEMU 下覆盖。
 
 ⇒ **教训三：算子的「严格 / 近似」是调用方的选择，但别急着给全局开关。** 仓库的
 口径是「kernel 选哪条路由 runtime feature detection 决定，严格/近似是调用方挑」

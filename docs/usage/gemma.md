@@ -110,9 +110,9 @@ E2B 媒体门禁覆盖 attention softmax 前的 token IDs，以及
 ### 7.1 F16 GeGLU 的 SIMD 近似算子（已具备，gemma4 未接线）
 
 共享激活层里有一条 SIMD 的 F16 GeGLU：`crate::ops::gelu_ggml_f16_approx_mul_inplace`
-（AVX2 + F16C）。它保持 llama.cpp 的两次 F16 舍入不变（gate 先过 F16、激活先落
-F16），只把 libm 的 `tanhf` 换成仓库里的 Cephes 式 `tanh_approx`（对 libm 的最大
-绝对误差 1.8e-7）。
+（x86_64：AVX2 + F16C；aarch64：NEON）。它保持两次 F16 舍入不变（gate 先过 F16、
+激活先落 F16），只把 libm 的 `tanhf` 换成仓库里的 Cephes 式 `tanh_approx`（对
+libm 的最大绝对误差 1.8e-7，|x| ≤ 10）。
 
 **gemma4 目前不接这条路径**：它的 pinned Oracle 是逐位对拍，而近似档会带来 ~1e-7
 的漂移（pre-softmax logits 可见）。**哪个模型用不用这条算子，由那个模型自己决定**
@@ -128,7 +128,9 @@ F16），只把 libm 的 `tanhf` 换成仓库里的 Cephes 式 `tanh_approx`（�
 代价：元素级 2.5% 与精确档差 1 个 F16 ULP（集中在激活值可忽略的负尾，最大绝对差
 1.9e-6）；token 级 8 条测试提示里 5 条逐字一致、3 条分叉。同一个 1e-7 量级的扰动
 （`RMI_SCALAR=1` 只改 `polynomial` 的 FMA 与否）也会让其中 2 条分叉 ⇒ gemma4 的
-贪心解码在 1e-7 上本来就不稳。
+贪心解码在 1e-7 上本来就不稳。以上数字为 x86_64 实测；aarch64 的 NEON kernel 与
+AVX2 版同构，精度由同一组参考值测试在 CI 的 aarch64 QEMU 套件里覆盖，性能暂无
+实测（无硬件）。
 
 细节与教训见 [`COMPLETED_NOTES.md` §4.36](../develop/COMPLETED_NOTES.md)。
 

@@ -55,6 +55,7 @@ ops::kernel::f32::neon_q8
 ops::kernel::q1_0::neon
 ops::matmul::neon_tests::neon_dot_f32_matches_ggml_four_accumulator_reduction
 ops::matmul::neon_tests::neon_f16_attention_dot
+ops::activation::gelu::tests::gelu_ggml_f16_approx
 ops::quant::neon_k
 ops::quant::neon_parity
 ops::quant::iq_tables

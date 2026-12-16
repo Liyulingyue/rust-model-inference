@@ -137,8 +137,9 @@ pub fn gelu_mul_approx_inplace(gate: &[f32], up: &mut [f32]) {
 /// (llama.cpp's `ggml_vec_gelu_f32` keeps the F16-rounded gate), evaluates
 /// libm's `tanhf`, and rounds the result back to F16 (the tensor dtype).
 /// This variant keeps every one of those steps and only swaps the `tanhf`
-/// call for the AVX2 Cephes-based approximation, so the two can differ by no
-/// more than the rounding step of the final F16 store.
+/// call for the Cephes-based `tanh_approx` kernels -- AVX2+F16C on x86_64,
+/// NEON on aarch64 -- so the two can differ by no more than the rounding
+/// step of the final F16 store.
 ///
 /// `gate[i] = gelu(gate[i]) * up[i]`, the shape llama.cpp's GEGLU op has.
 #[inline(always)]
@@ -147,6 +148,11 @@ pub fn gelu_ggml_f16_approx_mul_inplace(gate: &mut [f32], up: &[f32]) {
     #[cfg(target_arch = "x86_64")]
     if crate::ops::has_avx2_fma() && crate::ops::has_f16c() {
         unsafe { gelu_ggml_f16_approx_mul_inplace_avx2(gate, up) };
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    if crate::ops::has_neon() {
+        unsafe { gelu_ggml_f16_approx_mul_inplace_neon(gate, up) };
         return;
     }
     for (gate_value, up_value) in gate.iter_mut().zip(up.iter()) {
@@ -186,6 +192,43 @@ unsafe fn gelu_ggml_f16_approx_mul_inplace_avx2(gate: &mut [f32], up: &[f32]) {
         let product = _mm256_mul_ps(gelu16, u);
         _mm256_storeu_ps(gate_ptr.add(i), product);
         i += 8;
+    }
+    while i < gate.len() {
+        *gate_ptr.add(i) = gelu_ggml_f16(*gate_ptr.add(i)) * *up_ptr.add(i);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn gelu_ggml_f16_approx_mul_inplace_neon(gate: &mut [f32], up: &[f32]) {
+    use std::arch::aarch64::*;
+
+    let c = vdupq_n_f32(0.044_715);
+    let a = vdupq_n_f32(0.797_884_6);
+    let half = vdupq_n_f32(0.5);
+    let one = vdupq_n_f32(1.0);
+    let n4 = gate.len() / 4 * 4;
+    let gate_ptr = gate.as_mut_ptr();
+    let up_ptr = up.as_ptr();
+    let mut i = 0;
+    while i < n4 {
+        let g = vld1q_f32(gate_ptr.add(i));
+        let u = vld1q_f32(up_ptr.add(i));
+
+        // llama.cpp keeps the F16-rounded gate: `ggml_vec_gelu_f32` stores the
+        // F16 gate and reads it back before evaluating the activation.
+        let x = vcvt_f32_f16(vcvt_f16_f32(g));
+
+        let polynomial = vfmaq_f32(one, vmulq_f32(c, x), x);
+        let inner = vmulq_f32(vmulq_f32(a, x), polynomial);
+        let activation = super::super::math::tanh::tanh_approx_neon(inner);
+        let gelu = vmulq_f32(half, vmulq_f32(x, vaddq_f32(one, activation)));
+        // The activation is stored as F16 before it multiplies `up`.
+        let gelu16 = vcvt_f32_f16(vcvt_f16_f32(gelu));
+        let product = vmulq_f32(gelu16, u);
+        vst1q_f32(gate_ptr.add(i), product);
+        i += 4;
     }
     while i < gate.len() {
         *gate_ptr.add(i) = gelu_ggml_f16(*gate_ptr.add(i)) * *up_ptr.add(i);
@@ -598,10 +641,15 @@ mod tests {
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn gelu_ggml_f16_approx_mul_stays_on_the_reference_value() {
+        #[cfg(target_arch = "x86_64")]
         if !crate::ops::has_avx2_fma() || !crate::ops::has_f16c() {
+            return;
+        }
+        #[cfg(target_arch = "aarch64")]
+        if !crate::ops::has_neon() {
             return;
         }
         // Gate values with the spread an FFN gate projection produces: mostly
@@ -649,10 +697,15 @@ mod tests {
         );
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn gelu_ggml_f16_approx_mul_tail_lengths() {
+        #[cfg(target_arch = "x86_64")]
         if !crate::ops::has_avx2_fma() || !crate::ops::has_f16c() {
+            return;
+        }
+        #[cfg(target_arch = "aarch64")]
+        if !crate::ops::has_neon() {
             return;
         }
         for &len in &[1usize, 7, 8, 9, 15, 16, 17, 33] {
