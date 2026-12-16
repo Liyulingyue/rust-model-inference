@@ -44,7 +44,9 @@ impl Geometry {
 }
 
 #[derive(Default)]
-pub(super) struct ConvContext(Vec<f32>);
+pub(super) struct ConvContext {
+    history: Vec<f32>,
+}
 
 pub(super) struct Conv {
     geometry: Geometry,
@@ -106,13 +108,13 @@ impl Conv {
             matmul(pool, input, g.input, &self.weight, g.output, &mut output);
         } else {
             let mut padded = Vec::with_capacity(history + input.len());
-            if state.0.is_empty() {
+            if state.history.is_empty() {
                 padded.resize(history, 0.0);
             } else {
-                if state.0.len() != history {
+                if state.history.len() != history {
                     return Err("VoxCPM2 AudioVAE convolution state shape changed".into());
                 }
-                padded.extend_from_slice(&state.0);
+                padded.extend_from_slice(&state.history);
             }
             padded.extend_from_slice(input);
             if g.depthwise() {
@@ -149,8 +151,8 @@ impl Conv {
                     &mut output,
                 );
             }
-            state.0.clear();
-            state.0.extend_from_slice(&padded[input.len()..]);
+            state.history.clear();
+            state.history.extend_from_slice(&padded[input.len()..]);
         }
         parallel_rows(pool, g.output, &mut output, |_, rows| {
             for row in rows.chunks_exact_mut(g.output) {

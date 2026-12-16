@@ -60,7 +60,6 @@ impl Sampling {
     }
 }
 
-#[derive(Default)]
 pub(crate) struct SpeechRequest {
     pub text: String,
     pub instruction: Option<String>,
@@ -524,7 +523,11 @@ mod tests {
         }
         .validate()
         .is_err());
-        assert!(Sampling::default().validate().is_ok());
+        let default = Sampling::default();
+        assert!(default.validate().is_ok());
+        assert_eq!((default.steps, default.max_patches), (10, 4096));
+        assert_eq!(default.cfg, 2.0);
+        assert!(default.seed.is_none());
     }
 
     #[test]
