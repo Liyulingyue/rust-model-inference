@@ -14,10 +14,12 @@ converter/
 ├── dots/         ← dots writer、转换器和测试
 ├── dreamx/       ← DreamX 转换器和测试
 ├── edge0/        ← Edge0-35B MLX-affine 转换器、反量化与测试
+├── flung/        ← FLUNG-8B 官方 safetensors → BF16/Q4 GGUF 转换器和测试
 ├── gliner/       ← GLiNER 转换器和测试
 ├── minimind/     ← MiniMind-3 safetensors → `qwen3`/`qwen3moe`、MiniMind2-MoE `.pth` → `minimind2moe` 转换器和测试
 ├── neohorse/     ← NeoHorse 转换器和测试
 ├── ovisocr3/     ← OvisOCR3 Qwen3.5 主模型/mmproj 转换器和测试
+├── qwen4exp/     ← Qwen4-35B-A3B-FP8 → `qwen4exp`（HC/QSA/PLE/MTP、九种格式、mmproj）
 ├── qwen_drive/    ← Qwen-Drive 转换器、测试和 source-tensors.json
 ├── sensenova_u1/  ← SenseNova-U1.6-8B-MoT BF16 safetensors → F16 GGUF 转换器和测试
 ├── vibevoice/     ← 原版与扩展精度转换器
@@ -39,10 +41,12 @@ converter/
 | `dreamx/convert_dreamx_creator.py` | DreamX 主模型/mmproj 配对导出 |
 | `edge0/convert_edge0.py` | Edge0-35B MLX-affine；支持 `--quant lossless/f32/f16/q8_0/q4_0` |
 | `edge0/mlx_affine.py` | MLX-affine 反量化（与 `MlxAffineKernel::decode_row` 对齐） |
+| `flung/convert.py` | [FLUNG-8B](flung/README.md)：官方 287 张量 BF16 safetensors → 自包含 GGUF；`--type bf16/q4_0/q4_k/q4_k_mixed`，嵌入 config/tokenizer，按张量流式写入 |
 | `minimind/convert_minimind3.py` | [MiniMind-3 dense/MoE](minimind/README.md)：官方 safetensors → `qwen3`/`qwen3moe`；支持 `--quant f16/f32/bf16/q8_0/q4_0`，校验 Q/K norm、routed expert、tied `lm_head`、tokenizer 和全部形状；K-quant 因 2432 行宽不支持 |
 | `minimind/convert_minimind2moe.py` | [MiniMind2-MoE](minimind/README.md)：`.pth` → `minimind2moe`；支持 `--quant f16/f32/bf16/q8_0/q4_0`，校验 routed/shared expert、tied `lm_head` 和 tokenizer；K-quant 因 640/1728 行宽不支持 |
 | `neohorse/convert_neohorse.py` | 使用固定 llama.cpp 版本导出 |
 | `ovisocr3/convert_ovisocr3.py` | 校验 ModelScope OvisOCR3 的 473 个 BF16 张量，并用固定 llama.cpp `b96806d96061049a5b574269b049bf6241d63d46` 导出 `qwen35` 主模型和 `qwen3vl` mmproj |
+| `qwen4exp/convert.py` | Qwen4 FP8 → `qwen4exp`：FP8 block 反量化、HC 合并/拆分、GDN/indexer 合并、PLE shard、MTP、mmproj；九种格式 |
 | `qwen_drive/convert_qwen_drive.py` | `inspect`、`export`、`verify` |
 | `sensenova_u1/convert_sensenova_u1.py` | [SenseNova-U1.6-8B-MoT](sensenova_u1/README.md)：原始 BF16 分片 safetensors → 单文件 GGUF，`--quant f16/f32`（默认 `f16`，589 个线性槽位 BF16→F16 lossless；`f32` 全 F32 走参考算术快路径）；527 个 F32 槽位（norm/视觉塔/embedder/ConvDecoder/embed_tokens）精确升 F32；校验 1116 张量契约、`source_config_sha256`、分片 payload 连续性与 F16 值域，支持与已发布 GGUF 对拍 |
 | `vibevoice/convert_vibevoice_asr_original.py` | 原版导出 |
@@ -264,7 +268,7 @@ python -m pytest -q tools/converter/utils/test_kquants.py \
 | `f16` | `breeze-tts-2-F16.gguf` | BF16 → F16 重编码 | ✅ | 59 frames / 222K wav |
 | `f32` | `breeze-tts-2-F32.gguf` | BF16 → F32 重编码 | ✅ | 44 frames / 166K wav |
 | `q8_0` | `breeze-tts-2-Q8_0.gguf` | learned 2D weight 矩阵量化到 Q8_0 | ✅ | 29 frames / 17s **3.6× speedup**（v3 baseline；md5 `b051f3c1...`） |
-| `q4_0` | `breeze-tts-2-Q4_0.gguf` | learned 2D weight 矩阵量化到 Q4_0 | ⚠️ | 128 frames / 481K wav — **输出退化**；`docs/develop/TODO.md#todo-004-breeze-q4_0-不可用--走-per-tensor-混合精度路径` |
+| `q4_0` | `breeze-tts-2-Q4_0.gguf` | learned 2D weight 矩阵量化到 Q4_0 | ⚠️ | 128 frames / 481K wav — **输出退化**；`docs/develop/COMPLETED_NOTES.md` §1.7 |
 
 `--codec-quant` 默认 `f32`；可设 `q8_0` 把 Mimi codec 的 learned 2D weight 也量化。
 
@@ -346,6 +350,7 @@ PYTHONPATH=. python3 -m unittest \
   tools.converter.breeze.test_convert_breeze \
   tools.converter.dots.test_convert_dots_tts \
   tools.converter.dreamx.test_convert_dreamx_creator \
+  tools.converter.flung.test_convert \
   tools.converter.neohorse.test_convert_neohorse \
   tools.converter.qwen_drive.test_convert_qwen_drive \
   tools.converter.vibevoice.test_convert_vibevoice_asr_original \

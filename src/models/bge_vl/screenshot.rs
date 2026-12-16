@@ -140,7 +140,7 @@ pub(super) fn compute(
     if crate::parity_trace::enabled("embedding.tokens") {
         crate::parity_trace::token_ids("embedding.tokens", &ids).map_err(|e| e.to_string())?;
     }
-    let mut output = session.scratch.normed[..width].to_vec();
+    let mut output = session.last_hidden().to_vec();
     super::trace("embedding.pooled", &output)?;
     crate::models::qwen3::embedding::l2_normalize_embedding(&mut output)?;
     super::trace("embedding.final", &output)?;

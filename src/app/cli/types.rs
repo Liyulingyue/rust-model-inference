@@ -76,6 +76,8 @@ pub struct CliOptions {
     /// Override the chat template with a Jinja2 file. Implies `--jinja`.
     pub chat_template_file: Option<PathBuf>,
     pub language: Option<String>,
+    /// Cohere Transcribe 2 transcript style: `verbatim` (default) or `clean`.
+    pub transcript_mode: Option<String>,
     pub max_tokens: Option<usize>,
     pub max_context: Option<usize>,
     /// First token or context budget flag without a positive integer value.
@@ -97,6 +99,8 @@ pub struct CliOptions {
     pub ngram_lookup: Option<usize>,
     pub repetition_penalty: Option<f32>,
     pub steps: Option<usize>,
+    /// FLUNG: stop a denoising block after this many unchanged argmax reads.
+    pub stable_stop: Option<usize>,
     /// Astronex output latent-frame count. `--frames` remains reserved for
     /// Qwen-Drive's frame manifest, so the video path uses `--video-frames`.
     pub astronex_frames: Option<usize>,

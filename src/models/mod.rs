@@ -15,6 +15,7 @@ pub mod chat_template {
 }
 
 pub mod clm;
+pub mod cohere_asr_v2;
 pub mod d3_turbo;
 pub mod decision;
 pub mod decoder_embedding;
@@ -25,6 +26,7 @@ pub mod dots;
 pub mod edge0;
 pub mod embeddinggemma2;
 pub mod falcon_h1;
+pub mod flung;
 pub mod funasr;
 pub mod gemma2;
 pub mod gemma3;
@@ -50,10 +52,12 @@ pub mod nemotron_h;
 pub mod nemotron_reuse;
 pub mod occamy;
 pub mod ocria;
+pub mod paddleocr_vl;
 pub mod phi3;
 pub mod pivo;
 pub mod qwen3;
 pub mod qwen35;
+pub mod qwen4;
 pub mod qwen_drive;
 pub mod sensenova_loop;
 pub mod sophon_realtime;

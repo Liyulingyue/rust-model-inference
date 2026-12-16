@@ -29,10 +29,10 @@ KEYS = ("W", "IJ", "A", "S", "D", "K", "L", "WA", "WS")
 
 
 def create_inputs(directory, blocks=2, slots=("head",), reference_size=REFERENCE,
-                  first_size=None):
+                  first_size=None, width=WIDTH, height=HEIGHT):
     directory.mkdir(parents=True, exist_ok=True)
     if first_size is None:
-        first_size = (WIDTH, HEIGHT)
+        first_size = (width, height)
     y, x = np.indices(first_size[::-1])
     frame = np.stack(((19 * x + 3 * y) % 256, (3 * x + 13 * y) % 256, (x + 9 * y) % 256), axis=-1)
     Image.fromarray(frame.astype(np.uint8)).save(directory / "first.png")
@@ -43,7 +43,7 @@ def create_inputs(directory, blocks=2, slots=("head",), reference_size=REFERENCE
         ref = np.stack((((x * 11 + y * 5 + index * 37) % 256), x * 6, y * 7), axis=-1)
         Image.fromarray(ref.astype(np.uint8)).save(directory / f"{name}.png")
     rng = torch.Generator(device="cpu").manual_seed(42)
-    shape = (1, 3, 48, HEIGHT // 16, WIDTH // 16)
+    shape = (1, 3, 48, height // 16, width // 16)
     steps = 4
     samples = blocks * steps
     noise = torch.stack([torch.randn(shape, generator=rng) for _ in range(samples)]).reshape(blocks, steps, *shape)
@@ -51,7 +51,7 @@ def create_inputs(directory, blocks=2, slots=("head",), reference_size=REFERENCE
     request = dict(prompt=PROMPT, first_frame=str(directory / "first.png"), keys=KEYS[0],
                    references={name: str(directory / f"{name}.png") for name in slots},
                    local_prompt=LOCALS[0],
-                   width=WIDTH, height=HEIGHT, blocks=blocks, fps=16, seed=42,
+                   width=width, height=height, blocks=blocks, fps=16, seed=42,
                    reference_size=reference_size,
                    changes=[dict(block=b, keys=KEYS[b], local_prompt=LOCALS[b])
                             for b in range(1, blocks)])
@@ -107,7 +107,8 @@ def official_text(root, device, dtype, trace, blocks=2):
             for p in LOCALS[:blocks]]
 
 
-def official_images(root, inputs, device, dtype, trace, reference_size=32):
+def official_images(root, inputs, device, dtype, trace, reference_size=32,
+                    width=WIDTH, height=HEIGHT):
     from abot_world.iris.utils.wan_wrapper import WanVAEWrapper
 
     encoder = WanVAEWrapper(pretrained_path=str(root / "Wan2.2_VAE.pth")).to(device, dtype)
@@ -117,7 +118,7 @@ def official_images(root, inputs, device, dtype, trace, reference_size=32):
         if first:
             # The released pipeline fits the first frame onto the canvas, so
             # the aspect ratio is kept and the overflow is cropped away.
-            image = ImageOps.fit(image, (WIDTH, HEIGHT), method=Image.BICUBIC,
+            image = ImageOps.fit(image, (width, height), method=Image.BICUBIC,
                                  centering=(0.5, 0.5))
         pixels = torch.from_numpy(np.array(image)).permute(2, 0, 1)[None, :, None]
         if first:
@@ -242,14 +243,15 @@ def run(args):
     trace = Trace(args.output)
     noise = create_inputs(args.inputs, args.blocks, args.slots,
                           args.reference_size,
-                          args.first_size).to(device=device, dtype=dtype)
+                          args.first_size,
+                          args.width, args.height).to(device=device, dtype=dtype)
     torch.set_num_threads(4)
     if device.type == "cuda":
         torch.cuda.synchronize(device)
     started = time.perf_counter()
     texts = official_text(args.weights, device, dtype, trace, args.blocks)
     first, refs = official_images(args.weights, args.inputs, device, dtype, trace,
-                                  args.reference_size)
+                                  args.reference_size, args.width, args.height)
     generator = official_generator(args.weights, device, dtype, args.gguf, args.match_f16_inputs)
     pipeline = CausalInferencePipeline.__new__(CausalInferencePipeline)
     torch.nn.Module.__init__(pipeline)
@@ -258,7 +260,7 @@ def run(args):
     pipeline.generator = generator
     pipeline.scheduler = generator.scheduler
     pipeline.device, pipeline.torch_dtype = device, dtype
-    pipeline.frame_seq_length = WIDTH * HEIGHT // (32 * 32)
+    pipeline.frame_seq_length = args.width * args.height // (32 * 32)
     pipeline.num_transformer_blocks, pipeline.local_attn_size = 30, 21
     pipeline.independent_first_frame, pipeline.pyramid_sample_ratio = True, None
     pipeline.vae = None
@@ -338,7 +340,7 @@ def run(args):
         pipeline.set_prompt_embeddings(texts[block], device)
         if block:
             pipeline.conditional_dict["first_frame_latents"] = None
-        pipeline.set_act(dict.fromkeys(keys, True), HEIGHT, WIDTH, 3, device)
+        pipeline.set_act(dict.fromkeys(keys, True), args.height, args.width, 3, device)
         pipeline.conditional_dict["act_context"] = pipeline.conditional_dict["act_context"].to(dtype)
         # Only the timing barrier at the end of the official block is CUDA-specific.
         barrier = (nullcontext() if device.type == "cuda" else
@@ -375,6 +377,10 @@ def main():
     parser.add_argument("--first-size", default=None,
                         help="the size of the first frame, as WIDTHxHEIGHT; the "
                              "default matches the canvas")
+    parser.add_argument("--width", type=int, default=WIDTH,
+                        help="the canvas width; the default canvas is 64 x 32")
+    parser.add_argument("--height", type=int, default=HEIGHT,
+                        help="the canvas height; the default canvas is 64 x 32")
     parser.add_argument("--blocks", type=int, default=2, choices=range(1, len(KEYS) + 1),
                         help="rollout length; the 21-latent attention window only "
                              "evicts from block 6 on")

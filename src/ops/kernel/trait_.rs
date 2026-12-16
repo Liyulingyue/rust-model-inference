@@ -42,6 +42,10 @@ pub trait Kernel: Send + Sync {
 
     /// Opt in to synchronous projection offload before entering ComputePool.
     /// A false result requires the caller to recompute the entire output on CPU.
+    ///
+    /// The pool is the caller's worker pool. A projection that has to
+    /// prepare a weight on the host -- the device weight transpose -- spreads
+    /// that work over the same pool instead of adding threads of its own.
     #[cfg(feature = "vulkan")]
     fn try_forward_vulkan_rows(
         &self,
@@ -50,6 +54,7 @@ pub trait Kernel: Send + Sync {
         _n_in: usize,
         _n_out: usize,
         _rows: usize,
+        _pool: Option<&crate::core::thread_pool::ComputePool>,
     ) -> bool {
         false
     }

@@ -7,9 +7,11 @@ use crate::models::edge0::Edge0Model;
 use crate::models::qwen35::trunk::session::HybridTrunkModel;
 use crate::models::qwen35::trunk::HybridTrunk;
 use crate::models::qwen35::{Qwen35Model, Qwen35Scratchpad};
+use crate::models::qwen4::Qwen4Model;
 
 pub enum HybridTextModel<'a> {
     Qwen35(Qwen35Model<'a>),
+    Qwen4(Qwen4Model<'a>),
     Edge0(Edge0Model<'a>),
     SenseNova(crate::models::sensenova_loop::SenseNovaLoopModel<'a>),
 }
@@ -24,6 +26,7 @@ impl<'a> HybridTextModel<'a> {
             // match `qwen35` and only the FFN differs, which the trunk's MoE
             // hook carries.
             Some("qwen35" | "qwen35moe") => Ok(Self::Qwen35(Qwen35Model::from_source(source)?)),
+            Some("qwen4exp") => Ok(Self::Qwen4(Qwen4Model::from_qwen4_source(source)?)),
             Some("sensenova_loop") => Ok(Self::SenseNova(
                 crate::models::sensenova_loop::SenseNovaLoopModel::from_source(source)?,
             )),
@@ -35,6 +38,7 @@ impl<'a> HybridTextModel<'a> {
     pub fn trunk(&self) -> &HybridTrunk<'a> {
         match self {
             Self::Qwen35(model) => model,
+            Self::Qwen4(model) => model,
             Self::Edge0(model) => &model.trunk,
             Self::SenseNova(model) => &model.trunk,
         }
@@ -57,6 +61,9 @@ impl<'m> HybridTrunkModel<'m> for HybridTextModel<'m> {
     ) -> Result<Vec<f32>, String> {
         match self {
             Self::Qwen35(model) => {
+                model.forward_at(n_tokens, base_position, kv_cache, scratch, pool, positions)
+            }
+            Self::Qwen4(model) => {
                 model.forward_at(n_tokens, base_position, kv_cache, scratch, pool, positions)
             }
             Self::SenseNova(model) => {

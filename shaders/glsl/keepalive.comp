@@ -1,0 +1,38 @@
+#version 450
+
+// The keep-alive: the work the device does while the host is busy.
+//
+// The device drops to a low clock when it has nothing to do, and the
+// wake-up costs more than the work itself. A layer's projections take
+// 60 microseconds at full clock and 450 after the device has been idle
+// for a millisecond, and the model has 41 layers, so the idle periods
+// cost the model more than the projections do.
+//
+// The keep-alive gives the device something to do while the host
+// computes the rest of the layer. It writes into a scratch buffer, so
+// the compiler cannot drop the loop, and the buffer is small, so the
+// traffic is nothing.
+//
+// The loop count is the length of the keep-alive. It is not a time:
+// the host measures how long its own work takes and asks for a
+// keep-alive that covers it.
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) buffer Scratch { uint data[]; } scratch;
+
+layout(push_constant) uniform PC {
+    uint iterations;
+    uint words;
+} pc;
+
+void main() {
+    uint slot = gl_GlobalInvocationID.x % pc.words;
+    uint index = gl_GlobalInvocationID.x;
+    for (uint i = 0u; i < pc.iterations; ++i) {
+        // The write is the point: a loop with no effect is dropped by
+        // the compiler, and a loop that only reads is a cache hit and
+        // costs nothing.
+        scratch.data[slot] = i + index;
+    }
+}

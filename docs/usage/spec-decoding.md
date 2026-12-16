@@ -54,8 +54,9 @@ cargo run --release --bin rust-model-inference -- \
 `llama-server --spec-draft-model <sidecar> --spec-type draft-dspark
 --spec-draft-n-max 8`（上游 `--spec-draft-n-max` 默认 3）。
 
-**目标必须走 CPU 路径**：非 `qwen35` target、设备路径在**启动时报错**；temp > 0 或
-带图请求在**请求时**报错。flag 不会静默降级。
+**目标路径**（CPU 或设备都行）：非 `qwen35` target 在**启动时报错**；temp > 0 或
+带图请求在**请求时**报错。flag 不会静默降级。设备路径上 sidecar 的编码器读到的是
+设备捕获的每层输入残差流，与 CPU 路径同一批数值。
 
 ### Inkling 2 loop 目标
 
@@ -108,7 +109,7 @@ cargo run --release --bin rust-model-inference -- \
 | 条件 | 结果 |
 |---|---|
 | 非 `qwen35` 架构 | `--mtp-draft` / `--ngram-draft` 启动时报错；`--dspark-model` 只对 `inkling2_loop` / `inkling2` 放行 |
-| 设备路径 | DSpark（`qwen35` 目标）/ n-gram 启动时报错；MTP 支持（见 §2）；DSpark 的 `inkling2` 目标允许 |
+| 设备路径 | MTP 支持（见 §2）；DSpark 的 `qwen35` 目标支持（设备与 CPU 都可跑，见 §6）；n-gram 启动时报错；DSpark 的 `inkling2` 目标允许 |
 | temp > 0 | 请求时报错 |
 | 带图请求 | 请求时报错 |
 | 与 `--mtp-draft` / `--dspark-model` 叠加 | 显式报错 |
@@ -121,6 +122,7 @@ cargo run --release --bin rust-model-inference -- \
 |---|---|
 | DSpark（Qwen3.5-2B Q8_0 + sidecar Q8_0） | 起草 token 与 pinned llama.cpp `b96806d` 的 `--spec-type draft-dspark` **逐 token 相同**；投机输出与 plain greedy **逐 token 相同**；记录的 CLI run 提交 5 轮、14/40 个草稿被接受 |
 | DSpark CLI vs HTTP | 同一 prompt 下输出**逐字节相同**，且都等于 plain greedy（哨兵 `cli_and_http_agree_on_dspark_speculative_decode` 断言） |
+| DSpark 设备路径（Qwen3.5-2B Q8_0 + sidecar Q8_0，`--compute vulkan`） | 投机 token 与**设备自己的** greedy 逐 token 相同（两个后端求和顺序不同，跨后端不要求逐 token 相同）；设备与 CPU 同为 6/80 草稿接受（10 轮）；CLI 与 HTTP 都答 `Hello! 👋 How can I help you today?`，同为 `[dspark] 11 rounds, 13/88 drafts accepted (14.8%)` |
 | n-gram（Qwen3.5-2B，重复 prompt） | `--ngram-draft 8 --ngram-lookup 4`：48 个 token 跑 47 轮，1/8 草稿被接受。接受率本质上是负载相关的——重复文本才容易命中 n-gram |
 | DSpark（LuceLoop 26B Fast IQ4_NL + 导出的 sidecar） | 投机输出与 plain greedy **逐字节相同**（16 / 64 / 160-token 的 prompt，CLI 与 HTTP）；16 token 接受率 `1.00000`（14/14），与上游 llama.cpp master 相同。⚠ 逐 token 前向，无吞吐收益 |
 

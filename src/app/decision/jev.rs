@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use serde_json::{json, Map, Value};
 
-use super::super::jev::single::PreparedQuestion;
+use super::super::jev::single::{PreparedQuestion, JEV_LABELS_PER_PASS};
 use super::super::jev::types::{JevGroupResult, JevGroupedResult};
 use super::super::{CliOptions, JevInputs, JevMode, JevResult};
 use crate::TensorSource;
@@ -45,17 +45,28 @@ impl JevPlan {
                     .into_iter()
                     .enumerate()
                     .map(|(i, question)| {
+                        // This path labels the candidates itself and asks the
+                        // native backend for one probability per label, so it
+                        // cannot use the grouped scoring the local scorers
+                        // use for a longer candidate set.
+                        if question.descriptions.len() > JEV_LABELS_PER_PASS {
+                            return Err(format!(
+                                "question {i:?} has {} candidates; the native decision path \
+                                 supports at most {JEV_LABELS_PER_PASS}",
+                                question.descriptions.len()
+                            ));
+                        }
                         let labels = (0..question.descriptions.len())
                             .map(|j| (b'A' + j as u8) as char)
                             .collect();
-                        vec![Readout {
+                        Ok(vec![Readout {
                             id: format!("q{i}"),
                             question,
                             labels,
                             group: None,
-                        }]
+                        }])
                     })
-                    .collect();
+                    .collect::<Result<Vec<_>, String>>()?;
                 (context, None, readouts)
             }
             JevInputs::Grouped {
@@ -209,10 +220,14 @@ impl JevPlan {
                 readouts.push(JevResult {
                     mode: q.mode,
                     question: q.text.clone(),
-                    labels: readout.labels.clone(),
+                    labels: readout
+                        .labels
+                        .iter()
+                        .map(|label| label.to_string())
+                        .collect(),
                     descriptions: q.descriptions.clone(),
                     values: q.values.clone(),
-                    choice_label: Some(readout.labels[chosen]),
+                    choice_label: Some(readout.labels[chosen].to_string()),
                     positive_label: q.positive_label,
                     probability_positive: positive.map(|i| probabilities[i]),
                     score: (q.mode == JevMode::Score).then(|| {

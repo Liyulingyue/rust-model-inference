@@ -106,13 +106,20 @@ RMI_NANBEIGE_F16=1 RMI_NANBEIGE_PROMPT='你好，世界！' \
 
 ## 5. 与 llama.cpp 的对齐
 
-`docs/REFERENCE_IMPLEMENTATIONS.md` 中**通用 scalar 位级回归**使用
+`docs/REFERENCE_IMPLEMENTATIONS.md` 中**通用 scalar 逐层对照**（诊断用，不是验收门）使用
 `llama.cpp @ 749f688fcaa4c472ec034b08cb8a907c45cfaa02`：
 
 ```bash
 tools/oracle/shared/build_llama_oracle.sh
-cargo test --test inference_parity
+RMI_Q4_0_MODEL=models/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q4_0.gguf \
+RMI_LLAMA_ORACLE=/path/to/llama-eval-callback \
+cargo test --locked --features parity-trace --test inference_parity -- \
+    --ignored --test-threads=1 --nocapture
 ```
+
+两条测试都是 `#[ignore]` 的（要模型 + 标量 oracle）；它报告**第一个**与 oracle 不逐位相同
+的检查点，并断言那个分叉点的量级在舍入范围内（见
+[`docs/develop/COMPLETED_NOTES.md`](../develop/COMPLETED_NOTES.md) §2.2）。
 
 Nanbeige4.2 使用第 3 节中的独立固定版本和 Oracle 构建脚本。
 Granite 尚无专属固定版本与构建脚本。

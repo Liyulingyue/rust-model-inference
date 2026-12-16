@@ -1,15 +1,26 @@
 diff --git a/tools/mtmd/mtmd-cli.cpp b/tools/mtmd/mtmd-cli.cpp
+index 97678c6b2..1de031779 100644
 --- a/tools/mtmd/mtmd-cli.cpp
 +++ b/tools/mtmd/mtmd-cli.cpp
-@@ -16,0 +17,2 @@
+@@ -1,4 +1,6 @@
+ #include "arg.h"
 +#include <cstdio>
 +#include <cstdlib>
-@@ -359,0 +362,17 @@
+ #include "debug.h"
+ #include "log.h"
+ #include "common.h"
+@@ -358,6 +360,27 @@ static int eval_message(mtmd_cli_context & ctx, common_chat_msg & msg) {
+ 
+             GGML_ASSERT(embd != nullptr);
+ 
 +            if (chunk_type == MTMD_INPUT_CHUNK_TYPE_AUDIO) {
 +                if (const char * out = std::getenv("RMI_JINA_AUDIO_EMBD")) {
 +                    const size_t rows = mtmd_input_chunk_get_n_tokens(chunk);
 +                    const size_t width = llama_model_n_embd_inp(ctx.model);
-+                    FILE * file = std::fopen(out, "wb");
++                    // Append, so a second 30 s chunk lands after the first
++                    // instead of truncating it: the cross-chunk comparison
++                    // needs every chunk in one file, in order.
++                    FILE * file = std::fopen(out, "ab");
 +                    if (!file) {
 +                        LOG_ERR("Failed to open audio embedding output\n");
 +                        return 1;
@@ -22,3 +33,7 @@ diff --git a/tools/mtmd/mtmd-cli.cpp b/tools/mtmd/mtmd-cli.cpp
 +                    }
 +                }
 +            }
++
+             llama_pos new_n_past = ctx.n_past;
+             res = mtmd_helper_decode_image_chunk(ctx.ctx_vision.get(),
+                         ctx.lctx,

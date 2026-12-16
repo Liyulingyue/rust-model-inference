@@ -15,11 +15,11 @@ impl Attention {
         Ok(Self {
             relative_bias: ops.add_shader(include_bytes!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/shaders/bin/vision_relative_bias.spv"
+                "/shaders/bin/usvg_vision_relative_bias.spv"
             )))?,
             online: ops.add_shader(include_bytes!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/shaders/bin/vision_attention_online.spv"
+                "/shaders/bin/usvg_vision_attention.spv"
             )))?,
         })
     }

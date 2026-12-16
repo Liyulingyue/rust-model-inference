@@ -1,6 +1,6 @@
 # 参考实现与 Oracle 清单
 
-> 更新于 2026-09-22。这里记录本项目实际参考过的外部实现，以及用于回归对齐的固定 Oracle。
+> 更新于 2026-12-11。这里记录本项目实际参考过的外部实现，以及用于回归对齐的固定 Oracle。
 
 “参考源码”只表示实现时对照过其格式、算子或模型逻辑；“Pinned Oracle”则表示仓库提交已固定，并有构建脚本、补丁或回归测试。二者不能混用：没有 pin 和可执行测试的仓库，不能作为当前结果已经对齐的证据。
 
@@ -8,6 +8,11 @@
 > 只在「无法绕开的精度问题 / 行为对齐问题 / 行为对齐测试 / 精确数值测试」四种情况下引入。
 > 已有 `_ggml` 函数的清单、存在理由与收口方向见
 > [`GGML_PARITY_BOUNDARY.md`](GGML_PARITY_BOUNDARY.md)。
+>
+> **权威顺序**：官方实现 > pinned llama.cpp > 仓库自写参考，口径与理由见
+> [`GGML_PARITY_BOUNDARY.md`](GGML_PARITY_BOUNDARY.md) 的「参考实现的权威顺序」。
+> 本文件是**清单**（谁被 pin 了、在哪、能不能跑），**口径**在那份文档里：一张
+> `Pinned Oracle` 的牌子说明「有这个可执行的对拍」，不说明「与它逐位相同」。
 
 ## 状态分级
 
@@ -33,7 +38,7 @@
 | [studio-dots-ai/dots.tts](https://github.com/studio-dots-ai/dots.tts) | dots.tts-base、dots.tts.edit | 官方 Python 推理链路与逐 checkpoint/PCM Oracle；LLM 部分由 `arch=qwen2` GGUF 驱动，mmproj 由 `arch=dotstts` 驱动 | `32407a55228630475c48ecdb2c4e2c0f9c09e030` | [`tools/oracle/dots/build_dots_tts_oracle.sh`](../../tools/oracle/dots/build_dots_tts_oracle.sh)、[`tools/oracle/dots/run_dots_tts_oracle.py`](../../tools/oracle/dots/run_dots_tts_oracle.py)、[`tools/oracle/dots/dots-tts-oracle-trace.patch`](../../tools/oracle/dots/dots-tts-oracle-trace.patch)、[`tests/dots_tts_reference.rs`](../../tests/dots_tts_reference.rs) | `Pinned Oracle` |
 | [AMAP-ML/DreamX-Creator](https://github.com/AMAP-ML/DreamX-Creator) / [ModelScope weights](https://modelscope.cn/models/GD-ML/DreamX-Creator) | DreamX-Creator base audio-video pipeline、2K refiner | 导出映射、Creator/UMT5/VAE/DAC/SR-DiT/upsampler/LightVAE 行为参考及 CUDA trace 入口 | `215d4cd7fbed7e161ab508ae1f85a8fee0536f62` | [`tools/oracle/dreamx/dreamx_oracle_trace.py`](../../tools/oracle/dreamx/dreamx_oracle_trace.py)、[`tests/dreamx_reference.rs`](../../tests/dreamx_reference.rs) | `Pinned reference; Oracle unrun` |
 | Qwen-Drive-1.0-4B 原始权重（仓库闭源，按 `tools/oracle/qwen_drive/README.md` 表里的 SHA256 + size 锁定；VLM 部分仍是 `arch=qwen2vl/qwen3vl`，planner 是独立 head） | Qwen-Drive-1.0-4B VLM + planner-SFT + planner-RL + perception | VLM（mtmd qwen2vl/qwen3vl mtmd-debug）+ 规划器（PyTorch oracle） | `b96806d96061049a5b574269b049bf6241d63d46`（VLM 同 Qwen3.5） | [`tools/oracle/qwen_drive/build_qwen_drive_vlm_oracle.sh`](../../tools/oracle/qwen_drive/build_qwen_drive_vlm_oracle.sh)、[`tools/oracle/qwen_drive/qwen_drive_vlm_trace.patch`](../../tools/oracle/qwen_drive/qwen_drive_vlm_trace.patch)、[`tools/oracle/qwen_drive/qwen_drive_oracle.py`](../../tools/oracle/qwen_drive/qwen_drive_oracle.py)、[`tools/oracle/qwen_drive/README.md`](../../tools/oracle/qwen_drive/README.md)、[`tests/qwen_drive_vlm_reference.rs`](../../tests/qwen_drive_vlm_reference.rs)、[`tests/qwen_drive_planner_reference.rs`](../../tests/qwen_drive_planner_reference.rs) | `Pinned Oracle` |
-| [microsoft/VibeVoice-ASR-Streaming-7B](https://huggingface.co/microsoft/VibeVoice-ASR-Streaming-7B) 原始 BF16 safetensors | VibeVoice ASR（arch=`qwen2` LLM + `clip` mmproj + `vibevoice_asr` projector） | 语音前端（ConvNeXt + speech connector）+ Qwen2.5 decoder | 未固定 pin；按 SHA 锁定原始权重 | [`tools/oracle/vibevoice/vibevoice_oracle.py`](../../tools/oracle/vibevoice/vibevoice_oracle.py)（speech-frontend）、[`tools/oracle/vibevoice/vibevoice_llm_oracle.py`](../../tools/oracle/vibevoice/vibevoice_llm_oracle.py)（Qwen2.5 decoder）、[`tests/vibevoice_encoder_reference.rs`](../../tests/vibevoice_encoder_reference.rs)、[`tests/vibevoice_llm_reference.rs`](../../tests/vibevoice_llm_reference.rs) | `Pinned numpy oracle` |
+| [microsoft/VibeVoice-ASR-Streaming-7B](https://www.modelscope.cn/models/microsoft/VibeVoice-ASR-Streaming-7B) / [microsoft/VibeVoice-ASR-Streaming-1.5B](https://www.modelscope.cn/models/microsoft/VibeVoice-ASR-Streaming-1.5B) / [microsoft/VibeVoice-ASR](https://www.modelscope.cn/models/microsoft/VibeVoice-ASR) 原始 BF16 safetensors（按 [`tools/oracle/vibevoice/sha256.txt`](../../tools/oracle/vibevoice/sha256.txt) 锁定每个分片） | VibeVoice ASR（arch=`qwen2` LLM + `clip` mmproj + `vibevoice_asr` projector）；流式 7B / 流式 1.5B / 非流式 7B 三条协议 | 语音前端（ConvNeXt + speech connector）+ Qwen2.5 decoder；官方 PyTorch 实现（流式 `streaming_generate` / 离线 `generate()`）的逐块与逐字节转写对照 | 上游 `microsoft/VibeVoice` @ `16fb2cb1217c9934a886e1948ffb06120caa2df5`（2026-10-08）；原始权重按 SHA 锁定 | [`tools/oracle/vibevoice/vibevoice_oracle.py`](../../tools/oracle/vibevoice/vibevoice_oracle.py)（speech-frontend，numpy）、[`tools/oracle/vibevoice/vibevoice_llm_oracle.py`](../../tools/oracle/vibevoice/vibevoice_llm_oracle.py)（Qwen2.5 decoder，numpy）、[`tools/oracle/vibevoice/vibevoice_upstream_streaming.py`](../../tools/oracle/vibevoice/vibevoice_upstream_streaming.py)（官方 `streaming_generate` runner）、[`tools/oracle/vibevoice/vibevoice_upstream_offline.py`](../../tools/oracle/vibevoice/vibevoice_upstream_offline.py)（官方离线 `generate()` runner）、[`tools/oracle/vibevoice/vibevoice_upstream_hidden.py`](../../tools/oracle/vibevoice/vibevoice_upstream_hidden.py)（官方逐层 hidden）、[`tools/oracle/vibevoice/vibevoice_offline_prompt_oracle.py`](../../tools/oracle/vibevoice/vibevoice_offline_prompt_oracle.py)（离线 prompt token id）、[`tools/oracle/vibevoice/vibevoice_q8_0_matmul.py`](../../tools/oracle/vibevoice/vibevoice_q8_0_matmul.py)（Q8_0×Q8_0 整数契约复刻）、[`tools/oracle/vibevoice/validation.md`](../../tools/oracle/vibevoice/validation.md)、[`tests/vibevoice_encoder_reference.rs`](../../tests/vibevoice_encoder_reference.rs)、[`tests/vibevoice_llm_reference.rs`](../../tests/vibevoice_llm_reference.rs)、[`tests/vibevoice_offline_prompt_reference.rs`](../../tests/vibevoice_offline_prompt_reference.rs) | `Pinned numpy oracle`（2026-12-11 端到端跑通：三个 checkpoint 的前端最大绝对偏差均 8e-5；decoder 的 argmax 全一致、top-8 重叠 7–8/8；流式 7B/1.5B 与官方实现 6 块中 5 块逐字相同，非流式与官方输出逐字节相同） |
 | LFM2-8B-A1B Q8_0 GGUF + llama.cpp layer dump | LFM2-MoE 8B-A1B | 与 llama.cpp 前 6 token 对齐（MoE 平局处分叉） | 跟随 llama.cpp 通用 pin `749f688...02`（layer dump） | [`tools/oracle/shared/lfm2moe_reference.py`](../../tools/oracle/shared/lfm2moe_reference.py)（numpy step-by-step F64 ground truth）、[`tools/oracle/shared/lfm2moe_layer_cmp.py`](../../tools/oracle/shared/lfm2moe_layer_cmp.py)（与 llama.cpp layer dump 对比） | `Pinned numpy oracle` |
 | MiniCPM5-1B Q8_0 GGUF（arch=`llama`）+ llama.cpp replay | MiniCPM5-1B | 8/8 greedy token 与 llama.cpp 一致（见 `SUPPORTED_MODELS.md`） | `749f688fcaa4c472ec034b08cb8a907c45cfaa02`（同通用 scalar pin，via `dump_tokens_oracle`） | [`tools/oracle/shared/minicpm5_reference.py`](../../tools/oracle/shared/minicpm5_reference.py)（numpy）、[`tools/oracle/shared/dump_tokens_oracle.cpp`](../../tools/oracle/shared/dump_tokens_oracle.cpp)（llama.cpp replay） | `Pinned numpy oracle` |
 | Breeze-TTS-2 原始 BF16 checkpoint（仓库闭源，按 `tools/oracle/breeze/README.md` SHA + size 锁定） | Breeze-TTS-2（`breeze` + `breeze_audio`） | 基于原 checkpoint 的逐层 F32 bit-level 对比 | 未固定 commit；按 SHA 锁定原始 checkpoint | [`tools/oracle/breeze/compare_breeze_trace.py`](../../tools/oracle/breeze/compare_breeze_trace.py)（逐层 little-endian F32 bits 对比）、[`tools/oracle/breeze/README.md`](../../tools/oracle/breeze/README.md) | `Pinned numpy oracle` |
@@ -81,9 +86,10 @@ oracle。逐位对齐必须显式关掉这组 ISA 开关。实测（同一 commi
 复验时须知：
 
 - `tests/inference_parity.rs` 的 `q4_0` / `q4_k_m`
-  `…_matches_pinned_scalar_oracle_bit_for_bit`（均 `#[ignore]`，`f32::from_bits` 原始位
-  比较）若其 `RMI_LLAMA_ORACLE` 二进制是在补开关之前构建的，结论需重跑；MiniCPM5
-  `dump_tokens_oracle` 与 Falcon-H1 的「遵循共享脚本标志」构建同理。
+  `…_first_divergence_against_the_pinned_scalar_oracle_stays_small`（均 `#[ignore]`，
+  比较用 `f32::from_bits` 原始位，但**断言的是第一个分叉点的量级**而不是逐位相同 ——
+  见 [COMPLETED_NOTES.md](COMPLETED_NOTES.md) §2.2）若其 `RMI_LLAMA_ORACLE` 二进制是在补开关之前构建的，结论需重跑；
+  MiniCPM5 `dump_tokens_oracle` 与 Falcon-H1 的「遵循共享脚本标志」构建同理。
 - **仓库里编 llama.cpp 的 oracle 构建脚本有 ~26 个**（不是 10 个），按「ISA 开关从哪来」
   分四类（2026-12-08 全树复查）：
   1. **委托 `qwen35/build_qwen35_oracle.sh`**：`ernie_image` / `gemma4`（两个）/

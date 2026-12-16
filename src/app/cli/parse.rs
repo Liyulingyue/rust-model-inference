@@ -231,6 +231,15 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
                 );
                 i += 1;
             }
+            "--stable-stop" => {
+                let value = args.get(i + 1).ok_or("Missing value for --stable-stop")?;
+                options.stable_stop = Some(
+                    value
+                        .parse::<usize>()
+                        .map_err(|error| format!("Invalid --stable-stop value: {error}"))?,
+                );
+                i += 1;
+            }
             "--video-frames" => {
                 let value = args.get(i + 1).ok_or("Missing value for --video-frames")?;
                 options.astronex_frames = Some(
@@ -676,6 +685,10 @@ pub fn parse_cli_options(args: &[String]) -> Result<CliOptions, String> {
                     .ok_or("Missing value for --language")?;
                 options.language = Some(value.clone());
                 i += 1;
+            }
+            "--transcript-mode" => {
+                options.transcript_mode =
+                    Some(required_string_value(args, &mut i, "--transcript-mode")?);
             }
             "--tts" => options.tts = true,
             "--voice" => options.voice = Some(required_string_value(args, &mut i, "--voice")?),

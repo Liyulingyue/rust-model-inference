@@ -415,7 +415,7 @@ pub fn run_cli(
                         println!(
                             "{}: {} (confidence {:.6})",
                             result.question,
-                            result.choice_label.unwrap_or('?'),
+                            result.choice_label.as_deref().unwrap_or("?"),
                             result.confidence
                         );
                     }
@@ -576,8 +576,8 @@ mod tests {
             super::super::jev::JevMode::MultiSelect,
         )
         .unwrap();
-        assert_eq!(result[0].groups[0].choice_label, 'B');
-        assert_eq!(result[0].groups[1].choice_label, 'C');
+        assert_eq!(result[0].groups[0].choice_label, "B");
+        assert_eq!(result[0].groups[1].choice_label, "C");
         assert!((result[0].groups[0].probabilities[1] - 0.7310586).abs() < 1e-6);
         assert!((result[0].groups[1].probabilities[0] - 0.8807971).abs() < 1e-6);
     }
@@ -662,7 +662,7 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(result[0].choice_label, Some('B'));
+        assert_eq!(result[0].choice_label.as_deref(), Some("B"));
         assert!((result[0].probabilities[1] - 0.7310586).abs() < 1e-6);
         let image_result = score(
             &mut Mock(&tokenizer, false),

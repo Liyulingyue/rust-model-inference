@@ -323,3 +323,284 @@ The shader `check` command passes with the CI-matching glslang 15.1.0 toolchain
 on the remote host, and repository formatting passes. Mac glslang 16.6.0
 accepts every manifest hash but produces different bytes for the unchanged
 `softmax` shader; existing calibrated binaries were not regenerated with it.
+
+## A second host: aarch64 with a unified-memory NVIDIA device (2026-12-08)
+
+A review of the TODO entry that claimed the device and the CPU produce
+different greedy ids repeated the fixture on an aarch64 host whose NVIDIA
+device shares the host memory. The claim does not reproduce, and the run
+found a different defect: the device parity trace read the arena before the
+recorded commands had been submitted.
+
+### The greedy ids agree
+
+The Q8_0 fixture that the entry refers to is still on this host
+(`target/loop-oracle-q80`, its case2 reference is `34`). Running the fixture
+example on the CPU, on strict Vulkan and against the independent oracle
+reference gives the same greedy ids on all three:
+
+| Backend | Case 0 | Case 1 | Case 2 |
+| --- | --- | --- | --- |
+| CPU | `[9419,0,2500,628,353,7543,488,3242]` | `[109430]` | `[34]` |
+| strict Vulkan | `[9419,0,2500,628,353,7543,488,3242]` | `[109430]` | `[34]` |
+| independent oracle | `[9419,0,2500,628,353,7543,488,3242]` | `[109430]` | `[34]` |
+
+The entry's recorded device sequence differs from the reference in one token
+only (position 5, `1438` against the reference's `7543`). The device path
+produces `7543` here.
+
+### The trace read the previous visit
+
+`VulkanContext::is_discrete()` is false on a device that shares the host
+memory, so the operator arena is mapped host memory and there is no staging
+buffer. `read_f32_region` then reads the mapping with a plain host copy,
+which returns the values of the last submission. The production readbacks
+submit before they read, but the per-visit trace did not, so every
+checkpoint of the device trace showed the previous visit:
+
+- 38 of the 56 visits matched the *previous* visit's reference exactly, and
+  8 of those matched bit for bit;
+- visit 0 and visit 1 held stale data (cosine 0.06 against every reference
+  visit), and visit 4 held zeros;
+- the comparison therefore reported 569 of 570 checkpoints as failures, all
+  of them an artifact of the offset.
+
+The trace now submits the recorded dispatches before it reads, and only when
+the arena is mapped host memory (`submit_before_trace`); the Dory trace had
+the same defect and the same fix. After the fix every visit matches its own
+reference (cosine 1.000000), and the per-checkpoint numbers are the same as
+the ones a discrete GPU archived on the earlier host: visit 48 reports a
+maximum absolute difference of `1.130941390991211` on both.
+
+| Case | Backend | Checks | Failed | Gate |
+| --- | --- | ---: | ---: | --- |
+| Q4_0 | CPU | 570 | 142 | strict |
+| Q4_0 | strict Vulkan | 570 | 109 | lossy |
+| Q8_0 | CPU | 570 | 108 | lossy |
+| Q8_0 | strict Vulkan | 570 | 113 | lossy |
+
+The Q4_0 device numbers are the ones the earlier discrete-GPU host recorded,
+so the unified-memory device now behaves like the discrete one.
+
+What remains is not the format's own drift: the fixture's
+`precision-reference.json` records the reference as the official F32 forward
+with gguf-py independent dequantization and the Q8_0 activation quantization,
+so the failures below are the Rust path's deviation from that reference. They
+sit in the mHC region from visit 47 on, on both backends (104 of the failures
+are common to both), and the two backends agree with each other: the median
+difference of the relative RMSE over the same checkpoint is 6.4e-4, which is
+the size of the device-side Q8_0 activation difference. The greedy ids agree
+with the reference everywhere. The F32 weights do not fit in this device's
+memory (35.8 GB), so that format was not repeated here.
+
+## Q8_0 偏差的来源（2026-12-08，逐层定位）
+
+上一节把偏差描述为「集中在 mHC 区（visit 47 之后）」。逐层复核后这个描述是错的：
+**visit 47 不是偏差的起点，偏差从 visit 0 就存在并逐层单调累积**；失败从 visit 47 起显形，
+是因为 lossy 门槛此时才被越过，而不是那一层出现了新问题。
+
+### 偏差从 visit 0 就在累积
+
+把 Q8_0 的 Rust 运行与 Q8_0 参考按 visit 对齐（本机重生成的夹具
+`target/loop-oracle-q80-local`，case 0 step 0；左列是整张张量的相对 RMS，
+右列是最差的一行）：
+
+| visit | 0 | 3 | 12 | 24 | 27 | 40 | 47 | 55 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 相对 RMS（整张） | 7.3e-04 | 3.8e-03 | 8.8e-03 | 2.1e-02 | 2.9e-02 | 2.4e-02 | 2.6e-02 | 4.8e-02 |
+| 相对 RMS（行 13） | 1.1e-03 | 9.6e-03 | 2.3e-02 | 5.2e-02 | 4.3e-02 | 5.0e-02 | 6.2e-02 | 1.0e-01 |
+
+失败检查点的分布也印证这一点：lossy 门槛下 CPU 的 127 条失败里，最早的失败在
+**visit 23**（case 0 step 2），不是 visit 47；按检查点顺序的第一个失败是 `loop.visit.48`。
+（这些数字随机器与夹具漂移，见下面的「限制与待办」：同一份代码在 x86_64 主机上是 108 条。）
+
+### 不是 Rust 实现的问题
+
+* CPU 与严格 Vulkan 的 Q8_0 输出**逐位相同**（visit 0 的 max_abs 为 `0.0`），偏差不在
+  Rust 实现内部。
+* 同样的 Q8_0 夹具下，F32 档走严格门禁 **570/570 全过**（最差 relative_rmse 1.47e-05
+  在 logits 上），说明 Rust 的数学本身与官方 F32 前向一致。
+* 把 host 的激活量化逆 scale 临时换成夹具生成主机（x86_64）的 `127 / max` 形式重跑，
+  偏差**没有改善**（visit 0 行 0 仍是 2.364e-04），所以也不是跨架构的公式差异。
+
+### 偏差只出现在「激活被块量化」的档位
+
+同一批夹具、同一口径（case 0 行 0，visit 0）：
+
+| 档位 | 激活表示 | Rust vs 官方参考 |
+| --- | --- | ---: |
+| F32 | F32 | 2.7e-07 |
+| BF16 | F32（权重 BF16） | 7.4e-07 |
+| F16 | F16 | 6.1e-05 |
+| Q4_0 | Q8_0 块 | 4.7e-04 |
+| Q4_1 | Q8_0 块 | 1.1e-05 |
+| Q4_K | Q8_K 块（F32 scale） | 3.6e-05 |
+| Q8_0 | Q8_0 块 | 2.4e-04 |
+
+激活保持 F32 的档位只有 1e-07 量级；一旦激活进入块量化，偏差跳到 1e-04 量级。
+Q4_K 的块 scale 存 F32（没有台阶）所以偏差最小，与「偏差来自块量化台阶」的判断一致。
+
+### 放大链（真实权重实测）
+
+参考侧把激活 QDQ 成 F32 再做 F32 matmul；host 侧把激活量化成 Q8_0 块后做**精确 i32 点积**。
+两者只在舍入上有别，而这个 1e-07 量级的差在**下一次激活量化**处被放大：
+
+1. 同一输入下，host 与参考的 Q8_0 码几乎全同（实测 4096 个元素里差 0～2 个）；
+2. 但投影输出已经差了 5e-07（相对）—— F32 累加与精确 i32 累加之差；
+3. 这个差进入 FFN 中间激活（`silu(gate) * up`）后，再量化时**翻掉 313 个码和 239 个块 scale**
+   （实测第 13 行，12288 个元素）；
+4. 经 down 投影后，相对差放大到 **1.0e-02**。
+
+关键量级：**1 个激活码翻转 ≈ 2.5e-04 的相对差**（实测第 12 行的 attn_qkv 投影），
+与 visit 0 的整体相对 RMS（行 0 2.4e-04、行 13 1.1e-03）同量级。
+块 scale 存 F16，F16 的相对 ULP 是 4.88e-04 —— 一次 scale 翻转就是 ~4.9e-04 的跳变，
+同样落在观测区间内。
+
+### 逐层归属
+
+Loop 执行计划是 `range(0,4) + range(4,28)*2 + range(28,32)`，56 个 visit 覆盖物理层
+0..3 一遍、4..27 两遍、28..31 一遍。按区域分组（case 0，行 0..13 的几何平均）：
+
+| 区域 | visit 数 | 每 visit 相对增长 |
+| --- | ---: | ---: |
+| 物理层 0..3（非 mHC，第 1 遍） | 4 | 1.89× |
+| 物理层 4..27（mHC，第 1 遍） | 24 | 1.051× |
+| 物理层 4..27（mHC，第 2 遍） | 24 | 1.017× |
+| 物理层 28..31（非 mHC） | 4 | 1.055× |
+
+mHC 区不是偏差的源头，也不是增长最快的地方：稳态下每个 visit 的相对增长约 1.05×，
+而非 mHC 的前 4 层因为从 visit 0 的极小起点（2.4e-04）起步、只有 4 个 visit，
+几何平均看起来最大（1.89×/visit）。**visit 3 → 4**（物理层 4，宽度 4096 → 8192，
+进入 mHC）时相对偏差的中位数只涨了 1.25 倍（14 行范围 1.03～1.32；行 0 是 1.05 倍），
+没有出现跳变。
+
+同一物理层被 Loop 访问两次时，第二次的偏差比第一次高（物理层 4：6.1e-03 → 2.1e-02，
+物理层 27：2.2e-02 → 3.7e-02），增量与稳态增长一致 —— 这正是「每 visit 累积一次」
+的预期表现，而不是 mHC 特有的放大。
+
+### 一次块量化就把 1e-07 放大成 1e-04
+
+拿 F32 档的两条轨迹（Rust `target/loop-native-cpu` vs 官方参考 `target/loop-oracle`）
+逐 visit 做「先 F32、后 Q8_0」的对照：先量 F32 档的差，再把同一对张量各自过一遍
+host 的块 QDQ（`src/ops/quant/q8_0.rs` 的语义：F32 scale → inv → rint → clip ±127，
+scale 存 F16），看差被放大多少。
+
+| visit | F32 差（相对 RMS） | 翻掉的码 | 翻掉的块 scale | 过 QDQ 之后 | 放大 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 2.6e-07 | 2 | 0 | 5.0e-05 | 190× |
+| 1 | 4.2e-07 | 1 | 0 | 1.3e-05 | 32× |
+| 2 | 4.9e-07 | 3 | 3 | 3.3e-05 | 66× |
+| 3 | 6.8e-07 | 6 | 1 | 6.3e-05 | 92× |
+| 12 | 1.5e-06 | 14 | 8 | 8.6e-05 | 59× |
+| 24 | 3.4e-06 | 23 | 9 | 1.5e-04 | 45× |
+| 40 | 4.1e-06 | 24 | 11 | 1.6e-04 | 40× |
+| 55 | 8.1e-06 | 12 | 7 | 2.2e-04 | 27× |
+
+F32 档的实现噪声底是 1e-07 量级；过**一次**块 QDQ 就变成 1e-04～1e-05 量级。
+56 个 visit 合计翻掉 1135 个码、455 个块 scale。端到端实测的 Q8_0 偏差
+（visit 0 整张张量 7.3e-04、行 13 为 1.1e-03）与这个放大后的量级一致 ——
+偏差不需要「某一层出错」来解释，一次块量化就够。
+
+### 决定性证据：同一份参考自己在两个架构上就分叉
+
+参考侧的激活量化**按架构分支**（`tools/oracle/shared/q8_0_activation.py`）：
+x86_64 用 `127 / max`，其它架构用 `1 / (max / 127)`。两者只差 1 个 F32 ULP，
+各自匹配自己那台 host 的实现。于是同一份参考代码在两台机器上给出的夹具
+**不是同一份数据**：本机（aarch64）重生成的 `target/loop-oracle-q80-local`
+与归档的 x86_64 夹具 `target/loop-oracle-q80`：
+
+* case 0 的 visit 0..16 **逐位相同**；
+* **visit 17 首次分叉**，只有行 7 不同（max_abs `5.211e-03`）；
+* 到 visit 55 增长到 max_abs `1.247`、相对 RMS `2.40e-02`。
+
+把这条曲线和 Rust vs 参考的曲线并排（case 0 step 0，整张张量的相对 RMS）：
+
+| visit | Rust vs 参考 | 参考(x86_64) vs 参考(aarch64) | 比值 |
+| ---: | ---: | ---: | ---: |
+| 0 | 7.3e-04 | 0（逐位相同） | — |
+| 12 | 8.8e-03 | 0（逐位相同） | — |
+| 16 | 1.3e-02 | 0（逐位相同） | — |
+| 17 | 1.3e-02 | 2.3e-04 | 0.02 |
+| 18 | 1.3e-02 | 1.3e-03 | 0.10 |
+| 24 | 2.1e-02 | 7.8e-03 | 0.37 |
+| 40 | 2.4e-02 | 1.1e-02 | 0.47 |
+| 55 | 4.8e-02 | 2.4e-02 | 0.50 |
+
+**同一份参考、只差一个 ULP 的倒数写法，到 visit 55 就分叉到 Rust vs 参考偏差的一半，
+形状也一模一样。** 这条证据不涉及 Rust：它说明块量化路径对 ULP 级差异是混沌放大的，
+任何两份独立实现都不可能逐位对上，除非整条前向逐位相同。
+
+1 ULP 的倒数写法到底翻掉多少：在参考自己的 2339 万个元素上实测，翻掉 **14 个码、
+0 个块 scale**（每元素 6.0e-07）。频率极低，但每一次都值 ~2.5e-04 的相对差。
+
+### 参考侧复刻 host 的整数点积也救不了这条门禁
+
+用真实权重（`blk.0.attn_qkv.weight`，4096→8192 的 Q8_0）实测同一输入上两种投影写法的差：
+
+| 写法 | 与 host 整数点积写法的差（相对） |
+| --- | ---: |
+| host：精确 i32 点积 + 逐块 FMA | 0（基准） |
+| 参考：反量化后一次 F32 GEMM | 2.1e-07 |
+
+也就是说，参考的 F32 累加写法与 host 的整数点积写法只差 **2.1e-07**
+（放大链一节在另一组张量上量到 5e-07，同一量级），
+和 F32 档的实现噪声底（2.7e-07）同量级 —— 都远小于「一次块量化」的台阶。
+所以把参考改成复刻 host 的整数路径，**最多**把一个 2e-07 量级的贡献消掉，
+消不掉那次已经跨过取整边界的码翻转：visit 0 的 2.364e-04 产生在**第一次**量化点，
+而那一点的输入差在换写法之前就已经是 1e-07 了（过完 QDQ 就是 1e-04 量级，见上表）。
+结论：这类档位的门禁只能是 lossy 口径，逐位相等不可能达成；
+「参考侧复刻 host 整数算法」不是通往 1e-07 门禁的路径。
+
+### 结论
+
+偏差的来源是**块激活量化的离散台阶**，而不是某一层的后端分歧或实现缺陷：
+两侧实现的舍入差（~1e-07）在下一次块量化处跨过取整边界，把一整 LSB 的误差注入状态；
+Loop 把同一批物理层跑两遍，偏差随之累积。官方参考的 `precision-reference.json`
+声明它是「官方 F32 前向 + 独立反量化 + 激活 QDQ」，**按定义就不与整数点积的 host 逐位一致**，
+所以这类档位的门禁只能用 lossy 口径，不能用逐位相等来要求。
+
+偏差量级也不需要「实现有错」来解释：一次块 QDQ 就把 1e-07 放大成 1e-04，
+同一份参考在两个架构上只差一个 ULP 就能分叉出同量级的偏差。
+
+### 限制与待办
+
+* **夹具不可跨架构移植**：参考的激活量化按架构分支（`127 / max` vs `1 / (max / 127)`），
+  所以必须在**被测的那台机器上**重生成 Q8_0 夹具，否则 visit 17 之后比的是两条
+  不相干的轨迹。本机的重生成产物在 `target/loop-oracle-q80-local`，
+  归档的 x86_64 夹具在 `target/loop-oracle-q80`。
+* 本机（aarch64）重生成 Q8_0 夹具后：greedy 与归档夹具完全一致
+  （`[[9419,0,2500,628,353,7543,488,3242],[109430],[34]]`）；
+  lossy 门槛下 CPU **127/570** 失败（归档夹具在同一次构建下是 148/570，
+  归档那次在 x86_64 主机上是 108/570），首个失败仍是 `loop.visit.48`；
+  严格门槛 570/570 失败。失败条数本身就随机器与夹具漂移 —— 与上面的混沌放大一致。
+* 未验证：把 host 的激活量化改成与参考一致的 F32 matmul 语义（而不是整数点积）后，
+  偏差的具体数值会落在哪一档。上面的推论是「不会回到 1e-07」，因为 visit 0 的偏差
+  产生在第一次量化点，与投影写法无关；但没有实跑这一路径。
+
+## 门禁口径（2026-12-09 定案）
+
+前面的结论把「块量化档相对官方量化参考的偏差」定性为**格式与参考之间的固有差异**，
+而不是实现缺陷。这个定性要落到可执行的门禁上，否则条目没法结案。口径如下：
+
+| 门禁 | 适用对象 | 判据 | 可达性 |
+| --- | --- | --- | --- |
+| **后端门禁** | 同一夹具下的 CPU 与设备路径 | 逐 visit 输出**逐位相同** | 可达（统一内存设备必须先提交再读回，见 `submit_before_trace`） |
+| **格式门禁** | 块量化档 vs 官方量化参考 | token 序列一致；argmax 可能是近似平局，所以判据是「参考的选择仍在 native 的 top-5 内」，并报告 top-1 命中率、最差 rank、最小 logit 间距 | 可达 |
+| **逐 visit 数值对照** | 块量化档 vs 官方量化参考 | 相对 RMSE / max_abs | **不可达**，只作记录：偏差是块量化台阶的固有放大（一次 QDQ 把 1e-07 放大成 1e-04），visit 55 达 1e-01 量级，任何阈值要么松到没有意义、要么不可达 |
+| **严格逐 visit 门禁** | 浮点档（F32 / BF16 / F16，激活不块量化） | 现有严格门槛 | 可达（F32 档 570/570 全过） |
+| **夹具来源** | 全部 | 必须在**被测机器上**重生成 | 参考的激活 QDQ 按架构分支（差 1 个 ULP），跨架构的夹具在 visit 17 之后是两条不相干的轨迹 |
+
+top-k 判据由 `tools/oracle/sensenova_loop/compare.py` 计算（`token_topk`）：参考的
+argmax 在 native 自己排序里的名次，以及 native 的 top-2 logit 间距。两份块量化夹具的实测：
+
+| 夹具 | 步数 | top-1 命中 | top-5 命中 | 最差名次 | 最小 logit 间距 | 逐 visit 失败（lossy） |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Q8_0（本机重生成） | 10 | 10/10 | 10/10 | 0 | 0.382 | 127/570 |
+| Q4_0（归档） | 10 | 10/10 | 10/10 | 0 | 0.155 | 142/570 |
+
+token 判据在这两份夹具上都是「全中且名次为 0」，最小间距 0.155 也远大于这些档位的
+logits 漂移（末期 visit 的 max_abs 约 1.0），所以**近似平局在这批夹具上并没有发生**；
+top-k 是给「会翻转」的情况留的判据，不是用来放宽现状的。
+
+严格门槛下的 token 判据不变（要求逐 token 相同）；lossy 门槛才允许「参考的选择在
+top-5 内」代替逐 token 相同。

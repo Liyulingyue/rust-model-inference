@@ -60,6 +60,7 @@ impl Projection {
                 n_in,
                 n_out,
                 input.len() / n_in,
+                None,
             )
         {
             return Ok(false);
@@ -78,6 +79,7 @@ impl Projection {
                         n_in,
                         n_out,
                         input.len() / n_in,
+                        None,
                     )
                 {
                     // A projection that stays wrong is a numerical difference,

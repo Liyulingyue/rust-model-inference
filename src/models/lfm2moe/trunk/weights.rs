@@ -44,8 +44,7 @@ pub fn get_f32_tensor<S: TensorSource + ?Sized>(
     name: &str,
     expected_len: usize,
 ) -> Vec<f32> {
-    crate::core::tensor::load_f32_tensor(source, name, &[expected_len as u64])
-        .unwrap_or_else(|e| panic!("{e}"))
+    crate::core::tensor::load_f32_tensor_or_panic(source, name, expected_len)
 }
 
 fn get_f32_tensor_checked<S: TensorSource + ?Sized>(

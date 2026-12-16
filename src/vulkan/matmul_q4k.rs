@@ -165,6 +165,7 @@ pub fn matmul_q4_k(
         n_in,
         n_out,
         output,
+        None,
     ) {
         Ok(()) => Ok(()),
         Err(error) => {

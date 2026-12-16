@@ -242,6 +242,7 @@ impl GpuLinear {
         n_in: usize,
         n_out: usize,
         rows: usize,
+        pool: Option<&crate::core::thread_pool::ComputePool>,
     ) -> bool {
         let spec = spec.into();
         // A single row is a GEMV, and the device's per-workgroup dispatch costs far
@@ -333,6 +334,7 @@ impl GpuLinear {
                     n_in,
                     n_out,
                     output,
+                    pool,
                 )?;
             }
             if output.iter().any(|value| !value.is_finite()) {
@@ -803,8 +805,16 @@ mod tests {
                 };
                 let linear = GpuLinear::default();
                 let mut gpu = vec![0.0f32; rows * n_out];
-                let ok =
-                    linear.try_matmul(bytes, spec, &inputs[index], &mut gpu, n_in, n_out, rows);
+                let ok = linear.try_matmul(
+                    bytes,
+                    spec,
+                    &inputs[index],
+                    &mut gpu,
+                    n_in,
+                    n_out,
+                    rows,
+                    None,
+                );
                 if !ok {
                     eprintln!("PROBE round {round} projection {index}: 退回 CPU");
                     break;
@@ -891,7 +901,7 @@ mod tests {
             // Mage-Flow rebuilds the projection for every call, so each round
             // gets a fresh runtime and a freshly JIT-compiled pipeline.
             let linear = GpuLinear::default();
-            let ok = linear.try_matmul(bytes, spec, &input, &mut out, n_in, n_out, rows);
+            let ok = linear.try_matmul(bytes, spec, &input, &mut out, n_in, n_out, rows, None);
             if !ok {
                 eprintln!("PROBE round {round}: 退回 CPU");
                 return;
@@ -987,8 +997,8 @@ mod tests {
                 return;
             }
             let mut out = vec![0.0f32; rows * n_out];
-            let ok =
-                GpuLinear::default().try_matmul(bytes, spec, &input, &mut out, n_in, n_out, rows);
+            let ok = GpuLinear::default()
+                .try_matmul(bytes, spec, &input, &mut out, n_in, n_out, rows, None);
             if !ok {
                 eprintln!("PROBE round {round}: 投影退回 CPU");
                 return;
@@ -1079,8 +1089,8 @@ mod tests {
             };
             let rows = tokens;
             let mut out = vec![0.0f32; rows * n_out];
-            let ok =
-                GpuLinear::default().try_matmul(bytes, spec, &context, &mut out, n_in, n_out, rows);
+            let ok = GpuLinear::default()
+                .try_matmul(bytes, spec, &context, &mut out, n_in, n_out, rows, None);
             if !ok {
                 eprintln!("PROBE round {round}: 投影退回 CPU");
                 return;
@@ -1165,7 +1175,7 @@ mod tests {
             for round in 0..8 {
                 let mut out = vec![0.0f32; rows * n_out];
                 let ok = GpuLinear::default()
-                    .try_matmul(bytes, spec, &input, &mut out, n_in, n_out, rows);
+                    .try_matmul(bytes, spec, &input, &mut out, n_in, n_out, rows, None);
                 if !ok {
                     fallback = true;
                     break;
@@ -1246,8 +1256,8 @@ mod tests {
             }
             let input = vec![1.0f32; rows * n_in];
             let mut gpu = vec![0.0f32; rows * n_out];
-            let ok =
-                GpuLinear::default().try_matmul(&weight, spec, &input, &mut gpu, n_in, n_out, rows);
+            let ok = GpuLinear::default()
+                .try_matmul(&weight, spec, &input, &mut gpu, n_in, n_out, rows, None);
             if !ok {
                 eprintln!("PROBE n_in={n_in} n_out={n_out} rows={rows}: 回退 CPU");
                 continue;
@@ -1317,7 +1327,8 @@ mod tests {
             mode: GpuMatmulMode::Prepared,
         };
         let mut gpu = vec![0.0f32; rows * n_out];
-        if !GpuLinear::default().try_matmul(bytes, spec, &input, &mut gpu, n_in, n_out, rows) {
+        if !GpuLinear::default().try_matmul(bytes, spec, &input, &mut gpu, n_in, n_out, rows, None)
+        {
             eprintln!("回退 CPU");
             return;
         }
@@ -1437,7 +1448,7 @@ mod tests {
         let mut linear = GpuLinear::default();
         for round in 0..rounds {
             let mut out = vec![0.0f32; rows * n_out];
-            let ok = linear.try_matmul(bytes, spec, &input, &mut out, n_in, n_out, rows);
+            let ok = linear.try_matmul(bytes, spec, &input, &mut out, n_in, n_out, rows, None);
             if !ok {
                 eprintln!("PROBE round {round}: 回退 CPU");
                 return;
@@ -1595,7 +1606,7 @@ mod tests {
                 .map(|(base, step)| base + round as f32 * step)
                 .collect();
             let mut out = vec![0.0f32; rows * n_out];
-            if !linear.try_matmul(bytes, spec, &input, &mut out, n_in, n_out, rows) {
+            if !linear.try_matmul(bytes, spec, &input, &mut out, n_in, n_out, rows, None) {
                 eprintln!("PROBE round {round}: fell back to the CPU");
                 return;
             }
@@ -1748,7 +1759,7 @@ mod tests {
             let tile = GpuLinear::tile_rows(spec, n_in, n_out, rows);
             let linear = GpuLinear::default();
             let mut gpu = vec![0.0f32; rows * n_out];
-            let ok = linear.try_matmul(&weight, spec, &input, &mut gpu, n_in, n_out, rows);
+            let ok = linear.try_matmul(&weight, spec, &input, &mut gpu, n_in, n_out, rows, None);
             if !ok {
                 eprintln!("PROBE {n_in}x{n_out} rows={rows} tile={tile}: fell back (no GPU)");
                 continue;
@@ -1825,7 +1836,7 @@ mod tests {
         let tile = GpuLinear::tile_rows(spec, n_in, n_out, rows);
         let linear = GpuLinear::default();
         let mut gpu = vec![0.0f32; rows * n_out];
-        let ok = linear.try_matmul(bytes, spec, &input, &mut gpu, n_in, n_out, rows);
+        let ok = linear.try_matmul(bytes, spec, &input, &mut gpu, n_in, n_out, rows, None);
         eprintln!("PROBE real 3072x3072 rows={rows} tile={tile} dispatched={ok}");
         if !ok {
             return;
@@ -1927,7 +1938,7 @@ mod tests {
         for round in 0..64usize {
             let linear = GpuLinear::default();
             let mut gpu = vec![0.0f32; rows * n_out];
-            let ok = linear.try_matmul(bytes, spec, &input, &mut gpu, n_in, n_out, rows);
+            let ok = linear.try_matmul(bytes, spec, &input, &mut gpu, n_in, n_out, rows, None);
             if !ok {
                 eprintln!("PROBE churn round {round}: 退回 CPU");
                 return;
@@ -2029,9 +2040,27 @@ mod tests {
         let mut output_a = vec![0.0f32; rows * n_out];
         let mut output_b = vec![0.0f32; rows * n_out];
         let first = GpuLinear::default();
-        assert!(first.try_matmul(&weight_a, spec, &input, &mut output_a, n_in, n_out, rows));
+        assert!(first.try_matmul(
+            &weight_a,
+            spec,
+            &input,
+            &mut output_a,
+            n_in,
+            n_out,
+            rows,
+            None
+        ));
         let second = GpuLinear::default();
-        assert!(second.try_matmul(&weight_b, spec, &input, &mut output_b, n_in, n_out, rows));
+        assert!(second.try_matmul(
+            &weight_b,
+            spec,
+            &input,
+            &mut output_b,
+            n_in,
+            n_out,
+            rows,
+            None
+        ));
         assert_eq!(shared_linear_creations_for_test(), 1);
     }
 
@@ -2084,7 +2113,16 @@ mod tests {
                 let mut output = vec![0.0f32; rows * n_out];
                 let linear = GpuLinear::default();
                 barrier.wait();
-                assert!(linear.try_matmul(&weight, spec, &input, &mut output, n_in, n_out, rows));
+                assert!(linear.try_matmul(
+                    &weight,
+                    spec,
+                    &input,
+                    &mut output,
+                    n_in,
+                    n_out,
+                    rows,
+                    None
+                ));
                 output
             })
         };
@@ -2179,13 +2217,14 @@ impl Kernel for VulkanKernel<'_> {
         n_in: usize,
         n_out: usize,
         rows: usize,
+        pool: Option<&crate::core::thread_pool::ComputePool>,
     ) -> bool {
         if self.scalar_reference {
             return false;
         }
         self.inner.weight_bytes().is_some_and(|bytes| {
             self.gpu
-                .try_matmul(bytes, self.format, input, output, n_in, n_out, rows)
+                .try_matmul(bytes, self.format, input, output, n_in, n_out, rows, pool)
         })
     }
 

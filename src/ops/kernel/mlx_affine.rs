@@ -121,6 +121,7 @@ impl Kernel for MlxAffineKernel<'_> {
         n_in: usize,
         n_out: usize,
         rows: usize,
+        _pool: Option<&crate::core::thread_pool::ComputePool>,
     ) -> bool {
         if (n_in, n_out) != (self.n_in, self.n_out)
             || !super::vulkan::offload_enabled()
@@ -138,7 +139,7 @@ impl Kernel for MlxAffineKernel<'_> {
         };
         if !self
             .gpu
-            .try_matmul(payload, format, input, output, n_in, n_out, rows)
+            .try_matmul(payload, format, input, output, n_in, n_out, rows, None)
         {
             return false;
         }
@@ -305,7 +306,7 @@ mod tests {
                 kernel.forward_batched(&input, &mut expected, n_in, n_out);
                 let mut actual = vec![f32::NAN; expected.len()];
                 assert!(
-                    kernel.try_forward_vulkan_rows(&input, &mut actual, n_in, n_out, 65),
+                    kernel.try_forward_vulkan_rows(&input, &mut actual, n_in, n_out, 65, None),
                     "GPU affine projection declined"
                 );
                 for (actual, expected) in actual.into_iter().zip(expected) {

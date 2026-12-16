@@ -7,6 +7,10 @@ use crate::ops::{
     dot_f16_f32, dot_f32, gelu_ggml_f16_inplace, gelu_ggml_f32, rope_vision, softmax_inplace,
     vec_add, vec_add_into,
 };
+// The attention value accumulation falls back to this helper on the
+// architectures that have neither the AVX2 nor the NEON path.
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+use crate::ops::vec_mad_f32;
 use clip_config::ClipVisionConfig;
 use std::sync::Arc;
 

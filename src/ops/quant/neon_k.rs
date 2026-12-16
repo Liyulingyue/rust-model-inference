@@ -1627,6 +1627,12 @@ mod tests {
     /// Deterministic Q4_K block fixture: random-ish but reproducible
     /// weights with known scales/mins, so a NEON vs scalar mismatch
     /// shows up as a non-zero relative diff.
+    /// The block fixtures multiply the byte index by a constant. The
+    /// product is taken modulo 256 by the `& 0xff` at the end, so the
+    /// wrapping is what the value was always meant to be -- but an `u8`
+    /// multiplication panics in a debug build when it overflows, and this
+    /// file's tests only ever ran in a release build (the CI runs them in
+    /// debug, on the emulator). Hence `wrapping_mul` rather than `*`.
     fn make_block(seed: u8) -> Vec<u8> {
         let mut v = vec![0u8; BLOCK_Q4K_SIZE];
         // d=f16(0.7), dmin=f16(0.05)
@@ -1635,11 +1641,14 @@ mod tests {
         // 12 bytes packed scales/mins: use a deterministic pattern that
         // exercises the 6-bit unpacking.
         for i in 0..12 {
-            v[4 + i] = (seed.wrapping_mul(7).wrapping_add(i as u8 * 3)) & 0x7f;
+            v[4 + i] = (seed.wrapping_mul(7).wrapping_add((i as u8).wrapping_mul(3))) & 0x7f;
         }
         // 128 bytes of nibbles
         for i in 0..128 {
-            v[16 + i] = (seed.wrapping_mul(13).wrapping_add(i as u8 * 5)) & 0xff;
+            v[16 + i] = (seed
+                .wrapping_mul(13)
+                .wrapping_add((i as u8).wrapping_mul(5)))
+                & 0xff;
         }
         v
     }
@@ -1719,15 +1728,21 @@ mod tests {
         // 12 bytes packed scales/mins: the six-bit unpacking has to be
         // exercised on both the low and the high halves.
         for i in 0..12 {
-            v[4 + i] = (seed.wrapping_mul(7).wrapping_add(i as u8 * 3)) & 0xff;
+            v[4 + i] = (seed.wrapping_mul(7).wrapping_add((i as u8).wrapping_mul(3))) & 0xff;
         }
         // 32 bytes of high bits: one bit per group.
         for i in 0..32 {
-            v[16 + i] = (seed.wrapping_mul(11).wrapping_add(i as u8 * 5)) & 0xff;
+            v[16 + i] = (seed
+                .wrapping_mul(11)
+                .wrapping_add((i as u8).wrapping_mul(5)))
+                & 0xff;
         }
         // 128 bytes of packed nibbles.
         for i in 0..128 {
-            v[48 + i] = (seed.wrapping_mul(13).wrapping_add(i as u8 * 7)) & 0xff;
+            v[48 + i] = (seed
+                .wrapping_mul(13)
+                .wrapping_add((i as u8).wrapping_mul(7)))
+                & 0xff;
         }
         v
     }
@@ -1787,13 +1802,18 @@ mod tests {
     fn make_q6k_block(seed: u8) -> Vec<u8> {
         let mut v = vec![0u8; BLOCK_Q6K_SIZE];
         for i in 0..128 {
-            v[i] = (seed.wrapping_mul(7).wrapping_add(i as u8 * 3)) & 0xff;
+            v[i] = (seed.wrapping_mul(7).wrapping_add((i as u8).wrapping_mul(3))) & 0xff;
         }
         for i in 0..64 {
-            v[128 + i] = (seed.wrapping_mul(11).wrapping_add(i as u8 * 5)) & 0xff;
+            v[128 + i] = (seed
+                .wrapping_mul(11)
+                .wrapping_add((i as u8).wrapping_mul(5)))
+                & 0xff;
         }
         for i in 0..16 {
-            v[192 + i] = (seed.wrapping_mul(13).wrapping_add(i as u8 * 7)) as i8 as u8;
+            v[192 + i] = (seed
+                .wrapping_mul(13)
+                .wrapping_add((i as u8).wrapping_mul(7))) as i8 as u8;
         }
         v[208..210].copy_from_slice(&crate::ops::f32_to_f16(0.9).to_le_bytes());
         v

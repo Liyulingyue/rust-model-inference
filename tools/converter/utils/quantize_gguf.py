@@ -53,6 +53,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
@@ -245,7 +246,9 @@ def quantize_gguf(
     temporary.touch(exist_ok=False)
     try:
         writer.write()
-        output.hardlink_to(temporary)
+        # `Path.hardlink_to` is Python 3.10+; `os.link` has the same
+        # destination-from-source argument order on every supported version.
+        os.link(temporary, output)
     finally:
         temporary.unlink(missing_ok=True)
     print(

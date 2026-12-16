@@ -41,12 +41,19 @@ pub fn enable_gpu() {
         // Both guards would otherwise deadlock the suite instead of failing:
         // the lock is held by the test thread's TLS scope, so a worker that
         // takes it would block every later GPU test.
-        debug_assert!(
+        //
+        // `assert!`, not `debug_assert!`: `cfg(test)` and `cfg(feature =
+        // "vulkan")` do not depend on the build profile, so this guard is
+        // compiled into every test+vulkan build -- including `release-fast`,
+        // the profile the repository's real-weight recipes use. A
+        // `debug_assert!` is compiled out there, and a deadlock in that
+        // configuration would hang the run instead of failing it.
+        assert!(
             !COMPUTE_POOL_WORKER.with(|worker| worker.get()),
             "enable_gpu() called on a ComputePool worker; it would hold the \
              GPU test lock until the pool drops"
         );
-        debug_assert!(
+        assert!(
             rayon::current_thread_index().is_none(),
             "enable_gpu() called on a rayon worker; it would hold the GPU \
              test lock for the rayon pool's lifetime"
@@ -65,6 +72,29 @@ pub(crate) fn mark_compute_pool_worker() {
     COMPUTE_POOL_WORKER.with(|worker| worker.set(true));
 }
 
+/// Refuse a GPU-policy query from a thread that cannot see the request.
+///
+/// The test-scoped GPU request lives in thread-local storage, and only the
+/// test thread and the `ComputePool` workers inherit it. A rayon worker that
+/// reads the policy would get `false` and silently take the CPU path, so a
+/// device-parity test could pass without ever touching the device.
+///
+/// This is a `panic!` and not a `debug_assert!`: `cfg(test)` and
+/// `cfg(feature = "vulkan")` do not depend on the build profile, so the guard
+/// is compiled into every test+vulkan build. `debug-assertions` is off in
+/// `release-fast` -- the profile the repository's real-weight recipes use --
+/// and that is exactly the configuration where a silent CPU fallback would
+/// hide a device path that never ran.
+#[cfg(all(test, feature = "vulkan"))]
+fn refuse_gpu_policy_from_rayon() {
+    if rayon::current_thread_index().is_some() {
+        panic!(
+            "GPU policy queried from a rayon worker; GPU-capable work must run \
+             on the test thread or ComputePool (see core/thread_pool.rs)"
+        );
+    }
+}
+
 pub fn gpu_requested() -> bool {
     #[cfg(all(test, feature = "vulkan"))]
     {
@@ -73,11 +103,7 @@ pub fn gpu_requested() -> bool {
         // backend decision on a thread that cannot see the request, which
         // silently falls back to the CPU. Fail loudly in tests; production
         // keeps the process-wide flag.
-        debug_assert!(
-            rayon::current_thread_index().is_none(),
-            "GPU policy queried from a rayon worker; GPU-capable work must run \
-             on the test thread or ComputePool (see core/thread_pool.rs)"
-        );
+        refuse_gpu_policy_from_rayon();
         GPU_ENABLED_TLS.with(|enabled| enabled.get())
     }
     #[cfg(not(all(test, feature = "vulkan")))]
@@ -214,6 +240,7 @@ fn reset_gpu_globals_for_test() {
     let _ = crate::ops::kernel::vulkan::release_shared_runtimes();
     let _ = crate::vulkan::matmul_q4k::release_shared_runtime();
     let _ = crate::vulkan::matmul_iq::release_shared_runtime();
+    let _ = crate::vulkan::matmul_iq4_xs::release_shared_runtime();
     if let Some(Ok(context)) = VULKAN_CONTEXT.get() {
         context.reset_uncertain_for_test();
     }
@@ -234,6 +261,7 @@ extern "C" fn shutdown_vulkan() {
         crate::ops::kernel::vulkan::release_shared_runtimes()?;
         crate::vulkan::matmul_q4k::release_shared_runtime()?;
         crate::vulkan::matmul_iq::release_shared_runtime()?;
+        crate::vulkan::matmul_iq4_xs::release_shared_runtime()?;
         if let Some(Ok(context)) = VULKAN_CONTEXT.get() {
             context.shutdown()?;
         }
@@ -877,6 +905,38 @@ mod tests {
             "{}\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn gpu_policy_from_a_rayon_worker_fails_loudly() {
+        // A rayon worker cannot see the test thread's GPU request, so a
+        // policy query there would answer "no GPU" and the caller would
+        // silently take the CPU path -- a device-parity test could then pass
+        // without ever touching the device. The guard turns that into a
+        // failure.
+        //
+        // This is the negative control: drop `refuse_gpu_policy_from_rayon`
+        // and this test fails. The panic message it prints is expected.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .expect("build a one-thread rayon pool");
+        let outcome = pool.install(|| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(super::gpu_requested))
+        });
+        let payload = outcome
+            .err()
+            .expect("a rayon worker must not be able to read the GPU policy");
+        let message = payload
+            .downcast_ref::<&str>()
+            .map(|text| (*text).to_string())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        assert!(
+            message.contains("rayon worker"),
+            "the guard must name the rayon worker, got: {message}"
         );
     }
 

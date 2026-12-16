@@ -5,7 +5,9 @@ mod audio_speech;
 mod auk;
 mod decision;
 mod diffusion;
+mod element_recognition;
 mod encoding;
+mod flung;
 mod forecast;
 mod geometry;
 mod image_generation;
@@ -54,7 +56,7 @@ use crate::models::qwen3::tts::{predictor_top_k, Qwen3TtsTalker, TtsPrompt, TtsS
 use crate::models::qwen3::Qwen3Model;
 use crate::models::sophon_realtime::MediaCapabilities;
 
-const USAGE: &str = "Usage: rust-model-server --model <path.gguf-or-ggufrs> [--mmproj ...] [--audio ...] [--image ...] [--tts] [--enhance (RE-USE safetensors; POST /v1/audio/enhancements)] [--embedding] [--host 0.0.0.0] [--port 8080] [--threads 4] [--compute cpu|auto|vulkan (default cpu); --gpu aliases auto] [--kv-cache f16|f32] [--prefill-batch-size N (default 64)] [--allow-remote-images] [--vae ... --text-encoder ... selects the AuK audio backend: /v1/audio/speech and /v1/audio/generations] [Ming Image Design checkpoint directory or GGUF serves /v1/images/generations and /v1/images/edits] [--model <dit.gguf> --text-encoder <text.gguf> --vae <vae.gguf> selects the image-generation backend (P-JiT, Z-Image, ERNIE-Image): POST /v1/images/generations] [--components <models root> with --model <Idol directory> selects the image-to-3D backend: POST /v1/3d/generations with {\"image\":\"object.png\",\"options\":{...}} returns a binary Gaussian PLY and an x-camera header]\nSophon live voice uses --realtime-vad <silero.gguf> with --audio-mmproj <audio-projector.gguf>, --tts-model and --tts-mmproj.\nTHX-02: --model <thx02.gguf> [--decision-thinker thinker.gguf] [--max-context N] selects /v1/decide, /v1/decide/batch and applicable /v1/jev/* routes; generation options are unsupported";
+const USAGE: &str = "Usage: rust-model-server --model <path.gguf-or-ggufrs> [--mmproj ...] [--audio ...] [--image ...] [--tts] [--enhance (RE-USE safetensors; POST /v1/audio/enhancements)] [--embedding] [--host 0.0.0.0] [--port 8080] [--threads 4] [--compute cpu|auto|vulkan (default cpu); --gpu aliases auto] [--kv-cache f16|f32] [--prefill-batch-size N (default 64)] [--allow-remote-images] [--vae ... --text-encoder ... selects the AuK audio backend: /v1/audio/speech and /v1/audio/generations] [Ming Image Design checkpoint directory or GGUF serves /v1/images/generations and /v1/images/edits] [--model <dit.gguf> --text-encoder <text.gguf> --vae <vae.gguf> selects the image-generation backend (P-JiT, Z-Image, ERNIE-Image): POST /v1/images/generations] [--components <models root> with --model <Idol directory> selects the image-to-3D backend: POST /v1/3d/generations with {\"image\":\"object.png\",\"options\":{...}} returns a binary Gaussian PLY and an x-camera header]\nSophon live voice uses --realtime-vad <silero.gguf> with --audio-mmproj <audio-projector.gguf>, --tts-model and --tts-mmproj.\nTHX-02: --model <thx02.gguf> [--decision-thinker thinker.gguf] [--max-context N] selects /v1/decide, /v1/decide/batch and applicable /v1/jev/* routes; generation options are unsupported\nFLUNG-8B: --model <safetensors-directory|flung.gguf> serves non-streaming POST /v1/chat/completions; --compute cpu|auto|vulkan applies to linear projections (attention stays on CPU); a Q4_0 GGUF on a Vulkan device also uses the persistent device graph (all 34 layers in one command buffer)";
 
 // =============================================================================
 // Backend types
@@ -108,16 +110,25 @@ enum Backend {
     /// text routes and adds the image prediction route.
     WeVisOne(WeVisOneBackend),
     UnlimitedOcr(UnlimitedOcrBackend),
+    PaddleOcrVl(Arc<crate::models::paddleocr_vl::Model>),
     UnlimitedSvg(Arc<crate::models::unlimited_svg::Model>),
     Idol(IdolBackend),
     Embedding(EmbeddingBackend),
     Asr(AsrBackend),
     HySimulMt(HySimulMtBackend),
     Audio8(Audio8Backend),
+    /// The VibeVoice ASR checkpoints: a `qwen2` decoder with a `clip` mmproj
+    /// carrying the `vibevoice_asr` projector. The streaming checkpoint
+    /// transcribes chunk by chunk and the offline one in a single pass; the
+    /// mmproj metadata says which.
+    VibeVoice(VibeVoiceBackend),
+    CohereAsr(CohereAsrBackend),
     AudioEnhancement(Arc<crate::models::nemotron_reuse::Model>),
     Tts(TtsBackend),
     TagSpeech(speech_output::SpeechBackend),
     AudioChat(audio_chat::AudioChatBackend),
+    /// FLUNG-8B: a semi-autoregressive flow LM with a block sampler.
+    Flung(flung::FlungBackend),
     ArkTts(audio_speech::Backend),
     /// The PiVo-1.4M speech synthesis model: a single GGUF holding the
     /// text frontend, the acoustic decoder and the bundled vocoder.
@@ -144,12 +155,16 @@ impl Backend {
     pub(crate) fn label(&self) -> &'static str {
         match self {
             Self::Text(_) | Self::WeVisOne(_) | Self::AudioChat(_) => "text",
+            Self::Flung(_) => "flung",
             Self::UnlimitedOcr(_) => "unlimited-ocr",
+            Self::PaddleOcrVl(_) => "paddleocr_vl",
             Self::UnlimitedSvg(_) => "unlimited-svg",
             Self::Embedding(_) => "embedding",
             Self::Asr(_) => "asr",
             Self::HySimulMt(_) => "hy-simulmt",
             Self::Audio8(_) => "audio8",
+            Self::VibeVoice(_) => "vibevoice",
+            Self::CohereAsr(_) => "cohere-asr-v2",
             Self::AudioEnhancement(_) => "audio-enhancement",
             Self::Tts(_) | Self::TagSpeech(_) | Self::Pivo(_) | Self::UnderdogWoof(_) => "tts",
             Self::ArkTts(_) => "arktts",
@@ -337,10 +352,28 @@ unsafe impl Sync for TextBackend {}
 struct EmbeddingBackend {
     source: Arc<dyn TensorSource>,
     mmproj_path: Option<PathBuf>,
+    /// The thread count the embedding models run with. The server resolves
+    /// `--threads` once at startup and hands it to every request: a model
+    /// that clamps the count it is given (`ComputePool::new(n.max(1))`) would
+    /// run single-threaded on a `0`, and the EmbeddingGemma-2 towers are the
+    /// ones that clamp.
+    n_threads: usize,
 }
 
 struct AsrBackend {
     runtime: Arc<AsrRuntime>,
+}
+
+/// The VibeVoice ASR backend: a `qwen2` decoder plus a `clip` mmproj that
+/// carries the `vibevoice_asr` projector. The model is kept resident and the
+/// requests borrow it, so the weights are uploaded once.
+struct VibeVoiceBackend {
+    model: Arc<crate::models::vibevoice_asr::generate::VibeVoiceAsrModel>,
+    options: crate::models::vibevoice_asr::generate::TranscribeOptions,
+    /// The streaming checkpoint transcribes chunk by chunk; the offline one
+    /// makes a single pass over the utterance. The mmproj metadata says
+    /// which, so the backend does not have to be told.
+    streaming: bool,
 }
 
 struct HySimulMtBackend {
@@ -369,6 +402,18 @@ struct Audio8Backend {
     /// so two concurrent transcriptions would overwrite each other's work.
     /// The lock serializes them, which is what lets the pool have more than
     /// one thread.
+    compute_lock: Arc<std::sync::Mutex<()>>,
+}
+
+/// Cohere Transcribe 2: a self-contained FastConformer encoder and
+/// encoder-decoder Transformer. The model owns its tokenizer and audio
+/// front end, so the backend only carries request defaults and the compute
+/// lock that serializes access to the shared compute pool.
+struct CohereAsrBackend {
+    model: Arc<crate::models::cohere_asr_v2::Model>,
+    language: Option<String>,
+    transcript_mode: String,
+    max_tokens: Option<usize>,
     compute_lock: Arc<std::sync::Mutex<()>>,
 }
 
@@ -460,17 +505,40 @@ struct TranscriptionRequest {
     input: Option<String>,
     #[serde(default)]
     language: Option<String>,
+    /// Cohere Transcribe 2 only: `verbatim` (default) or `clean`.
+    #[serde(default)]
+    transcript_mode: Option<String>,
     #[serde(default)]
     prompt: Option<String>,
     #[serde(default)]
     response_format: Option<String>,
     #[serde(default)]
     temperature: Option<f32>,
+    /// Cohere Transcribe 2 only: cap on newly generated tokens.
+    #[serde(default)]
+    max_tokens: Option<usize>,
 }
 
 #[derive(Serialize)]
 struct TranscriptionResponse {
     text: String,
+}
+
+/// The response of a transcription with the word times.
+#[derive(Serialize)]
+struct VerboseTranscriptionResponse {
+    text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    words: Option<Vec<TranscriptionWord>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    alignment_error: Option<String>,
+}
+
+#[derive(Serialize)]
+struct TranscriptionWord {
+    word: String,
+    start: f32,
+    end: f32,
 }
 
 #[derive(Deserialize)]
@@ -530,6 +598,12 @@ async fn embeddings(
     let has_media = req.audio.is_some() || req.image.is_some() || req.video.is_some();
     if has_media {
         let bge_visual = crate::models::bge_vl::is_visual(backend.source.as_ref());
+        // EmbeddingGemma-2 keeps its text, vision and audio towers in one
+        // GGUF, so a media request needs no mmproj: it goes straight to the
+        // model's own vision or audio tower. The CLI has had that branch
+        // since the model was adapted; the server did not, so every media
+        // request was refused with "requires --mmproj".
+        let eg2 = crate::app::arch_of(backend.source.as_ref()) == "gemma4-embedding";
         if bge_visual && (req.audio.is_some() || req.video.is_some()) {
             return (
                 StatusCode::BAD_REQUEST,
@@ -539,8 +613,17 @@ async fn embeddings(
             )
                 .into_response();
         }
+        if eg2 && req.video.is_some() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    error: "EmbeddingGemma video embedding is not implemented".into(),
+                }),
+            )
+                .into_response();
+        }
         let mmproj_path = backend.mmproj_path.clone();
-        if !bge_visual && mmproj_path.is_none() {
+        if !bge_visual && !eg2 && mmproj_path.is_none() {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(ErrorResponse {
@@ -577,6 +660,7 @@ async fn embeddings(
         };
         let prompt = req.prompt.unwrap_or_default();
         let source = backend.source.clone();
+        let n_threads = backend.n_threads;
         let result = match compute_task(state.compute, move || {
             let temp_path = std::env::temp_dir().join(format!(
                 "rmi-media-{}.{}",
@@ -606,7 +690,15 @@ async fn embeddings(
             } else {
                 None
             };
-            let result = if bge_visual {
+            let result = if eg2 {
+                crate::models::embeddinggemma2::compute_media_embedding(
+                    source.clone(),
+                    image_path,
+                    audio_path,
+                    &prompt,
+                    n_threads,
+                )
+            } else if bge_visual {
                 crate::models::bge_vl::compute_embedding(source.as_ref(), &prompt, image_path, 0)
             } else {
                 crate::app::run_omni_embedding(
@@ -681,10 +773,11 @@ async fn embeddings(
         }
     };
     let source = backend.source.clone();
+    let backend_n_threads = backend.n_threads;
     let result = match compute_task(state.compute, move || {
         let mut data = Vec::with_capacity(inputs.len());
         for (index, prompt) in inputs.iter().enumerate() {
-            let embedding = compute_embedding(source.as_ref(), prompt, 0)?;
+            let embedding = compute_embedding(source.as_ref(), prompt, backend_n_threads)?;
             data.push(EmbeddingObject {
                 object: "embedding".to_string(),
                 embedding,
@@ -732,9 +825,11 @@ async fn transcriptions(
 ) -> impl IntoResponse {
     let mut file_bytes: Option<Vec<u8>> = None;
     let mut language: Option<String> = None;
+    let mut transcript_mode: Option<String> = None;
     let mut prompt: Option<String> = None;
     let mut response_format: Option<String> = None;
     let mut temperature: Option<f32> = None;
+    let mut max_tokens: Option<usize> = None;
     loop {
         let field = match multipart.next_field().await {
             Ok(Some(value)) => value,
@@ -775,6 +870,18 @@ async fn transcriptions(
                         .into_response();
                 }
             },
+            "transcript_mode" => match field.text().await {
+                Ok(text) => transcript_mode = Some(text),
+                Err(error) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(ErrorResponse {
+                            error: format!("multipart error: {error}"),
+                        }),
+                    )
+                        .into_response();
+                }
+            },
             "prompt" => match field.text().await {
                 Ok(text) => prompt = Some(text),
                 Err(error) => {
@@ -788,7 +895,10 @@ async fn transcriptions(
                 }
             },
             "response_format" | "temperature"
-                if matches!(state.model.as_ref(), Backend::HySimulMt(_)) =>
+                if matches!(
+                    state.model.as_ref(),
+                    Backend::HySimulMt(_) | Backend::CohereAsr(_)
+                ) =>
             {
                 let text = match field.text().await {
                     Ok(text) => text,
@@ -819,6 +929,18 @@ async fn transcriptions(
                     }
                 }
             }
+            "max_tokens" => match field.text().await.ok().and_then(|text| text.parse().ok()) {
+                Some(value) => max_tokens = Some(value),
+                None => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(ErrorResponse {
+                            error: "max_tokens must be a positive integer".into(),
+                        }),
+                    )
+                        .into_response();
+                }
+            },
             _ => {
                 let _ = field.bytes().await;
             }
@@ -841,7 +963,41 @@ async fn transcriptions(
             return (StatusCode::BAD_REQUEST, Json(ErrorResponse { error })).into_response();
         }
     }
-    do_transcribe(&state, wav, language, prompt).await
+    if matches!(state.model.as_ref(), Backend::CohereAsr(_)) {
+        if let Err(error) =
+            cohere_transcription_options(response_format.as_deref(), temperature, prompt.as_deref())
+        {
+            return (StatusCode::BAD_REQUEST, Json(ErrorResponse { error })).into_response();
+        }
+    }
+    if transcript_mode.is_some() && !matches!(state.model.as_ref(), Backend::CohereAsr(_)) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "transcript_mode is only supported by Cohere Transcribe 2".into(),
+            }),
+        )
+            .into_response();
+    }
+    if max_tokens.is_some() && !matches!(state.model.as_ref(), Backend::CohereAsr(_)) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "max_tokens is only supported by Cohere Transcribe 2".into(),
+            }),
+        )
+            .into_response();
+    }
+    do_transcribe(
+        &state,
+        wav,
+        language,
+        prompt,
+        transcript_mode,
+        max_tokens,
+        response_format,
+    )
+    .await
 }
 
 async fn transcriptions_json(
@@ -879,7 +1035,43 @@ async fn transcriptions_json(
             return (StatusCode::BAD_REQUEST, Json(ErrorResponse { error })).into_response();
         }
     }
-    do_transcribe(&state, wav, req.language, req.prompt).await
+    if matches!(state.model.as_ref(), Backend::CohereAsr(_)) {
+        if let Err(error) = cohere_transcription_options(
+            req.response_format.as_deref(),
+            req.temperature,
+            req.prompt.as_deref(),
+        ) {
+            return (StatusCode::BAD_REQUEST, Json(ErrorResponse { error })).into_response();
+        }
+    }
+    if req.transcript_mode.is_some() && !matches!(state.model.as_ref(), Backend::CohereAsr(_)) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "transcript_mode is only supported by Cohere Transcribe 2".into(),
+            }),
+        )
+            .into_response();
+    }
+    if req.max_tokens.is_some() && !matches!(state.model.as_ref(), Backend::CohereAsr(_)) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "max_tokens is only supported by Cohere Transcribe 2".into(),
+            }),
+        )
+            .into_response();
+    }
+    do_transcribe(
+        &state,
+        wav,
+        req.language,
+        req.prompt,
+        req.transcript_mode,
+        req.max_tokens,
+        req.response_format,
+    )
+    .await
 }
 
 fn hy_transcription_options(
@@ -895,6 +1087,27 @@ fn hy_transcription_options(
     Ok(())
 }
 
+fn cohere_transcription_options(
+    response_format: Option<&str>,
+    temperature: Option<f32>,
+    prompt: Option<&str>,
+) -> Result<(), String> {
+    if response_format.is_some_and(|format| format != "json" && format != "verbose_json") {
+        return Err(
+            "Cohere Transcribe 2 supports response_format=json or verbose_json only".into(),
+        );
+    }
+    if temperature.is_some_and(|value| value != 0.0) {
+        return Err("Cohere Transcribe 2 requires greedy decoding (temperature 0)".into());
+    }
+    if prompt.is_some_and(|value| !value.trim().is_empty()) {
+        return Err(
+            "Cohere Transcribe 2 does not accept a prompt; use language and transcript_mode".into(),
+        );
+    }
+    Ok(())
+}
+
 /// Shared transcription worker: branches on backend type so a single
 /// call site covers Qwen3-VL ASR, Voxtral Realtime, and Hy-SimulMT.
 async fn do_transcribe(
@@ -902,6 +1115,9 @@ async fn do_transcribe(
     wav: Vec<u8>,
     language: Option<String>,
     prompt: Option<String>,
+    transcript_mode: Option<String>,
+    max_tokens: Option<usize>,
+    response_format: Option<String>,
 ) -> axum::response::Response {
     match state.model.as_ref() {
         Backend::Asr(backend) => {
@@ -1036,6 +1252,138 @@ async fn do_transcribe(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(ErrorResponse {
                         error: format!("audio8 worker failed: {error}"),
+                    }),
+                )
+                    .into_response(),
+            }
+        }
+        Backend::CohereAsr(backend) => {
+            if prompt.is_some_and(|value| !value.trim().is_empty()) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(ErrorResponse {
+                        error:
+                            "Cohere Transcribe 2 does not accept a prompt; use language and transcript_mode"
+                                .into(),
+                    }),
+                )
+                    .into_response();
+            }
+            let model = Arc::clone(&backend.model);
+            let verbose = response_format.as_deref() == Some("verbose_json");
+            let options = crate::models::cohere_asr_v2::TranscribeOptions {
+                language: language.or_else(|| backend.language.clone()),
+                transcript_mode: transcript_mode.unwrap_or_else(|| backend.transcript_mode.clone()),
+                max_tokens: max_tokens.or(backend.max_tokens),
+                timestamps: verbose,
+            };
+            if let Err(error) = crate::models::cohere_asr_v2::validate_transcribe_options(&options)
+            {
+                return (StatusCode::BAD_REQUEST, Json(ErrorResponse { error })).into_response();
+            }
+            let compute_lock = Arc::clone(&backend.compute_lock);
+            let result = compute_task(state.compute, move || {
+                let _guard = compute_lock
+                    .lock()
+                    .map_err(|_| "Cohere Transcribe 2 compute lock poisoned".to_string())?;
+                let samples = crate::ops::audio::frontend::decode_pcm16_wav(&wav)
+                    .map_err(|error| format!("Cohere Transcribe 2 WAV: {error:?}"))?;
+                model.transcribe(&samples, &options)
+            })
+            .await;
+            match result {
+                Ok(Ok(value)) => {
+                    let words = verbose.then(|| {
+                        value
+                            .words
+                            .iter()
+                            .map(|word| TranscriptionWord {
+                                word: word.text.clone(),
+                                start: word.start,
+                                end: word.end,
+                            })
+                            .collect()
+                    });
+                    (
+                        StatusCode::OK,
+                        Json(VerboseTranscriptionResponse {
+                            text: value.text,
+                            words,
+                            alignment_error: value.alignment_error,
+                        }),
+                    )
+                        .into_response()
+                }
+                Ok(Err(error)) => (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(ErrorResponse { error }),
+                )
+                    .into_response(),
+                Err(error) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorResponse {
+                        error: format!("cohere asr worker failed: {error}"),
+                    }),
+                )
+                    .into_response(),
+            }
+        }
+        Backend::VibeVoice(backend) => {
+            let model = backend.model.clone();
+            let mut transcribe_options = backend.options.clone();
+            // The request's `prompt` is the hotwords line, the same field the
+            // CLI's `--prompt` fills.
+            if let Some(prompt) = prompt.filter(|value| !value.trim().is_empty()) {
+                transcribe_options.context_info = Some(prompt);
+            }
+            let streaming = backend.streaming;
+            let result = compute_task(state.compute, move || {
+                let decoded = crate::ops::audio::frontend::decode_pcm16_wav_any(&wav)
+                    .map_err(|error| format!("VibeVoice WAV: {error:?}"))?;
+                let mono: Vec<f32> = if decoded.channels == 1 {
+                    decoded.samples
+                } else {
+                    decoded
+                        .samples
+                        .chunks_exact(decoded.channels as usize)
+                        .map(|frame| {
+                            frame.iter().map(|&sample| f64::from(sample)).sum::<f64>()
+                                / frame.len() as f64
+                        })
+                        .map(|value| value as f32)
+                        .collect()
+                };
+                if streaming {
+                    crate::models::vibevoice_asr::generate::transcribe_streaming(
+                        &model,
+                        &mono,
+                        decoded.sample_rate as usize,
+                        &transcribe_options,
+                        |_, _, _| {},
+                    )
+                } else {
+                    crate::models::vibevoice_asr::generate::transcribe_offline(
+                        &model,
+                        &mono,
+                        decoded.sample_rate as usize,
+                        &transcribe_options,
+                    )
+                }
+            })
+            .await;
+            match result {
+                Ok(Ok(text)) => {
+                    (StatusCode::OK, Json(TranscriptionResponse { text })).into_response()
+                }
+                Ok(Err(error)) => (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(ErrorResponse { error }),
+                )
+                    .into_response(),
+                Err(error) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorResponse {
+                        error: format!("vibevoice worker failed: {error}"),
                     }),
                 )
                     .into_response(),
@@ -1233,7 +1581,16 @@ fn build_backend(
     }
     options.validate_compute_mode()?;
     options.compute_policy().check_build()?;
+    if options.transcript_mode.is_some() && options.audio.is_none() {
+        return Err("--transcript-mode requires --audio".into());
+    }
+    if options.transcript_mode.is_some() && !is_cohere_asr_v2_gguf(&options.model) {
+        return Err("--transcript-mode is only supported by Cohere Transcribe 2".into());
+    }
     let _scope = options.compute_policy().enter_legacy_scope();
+    if let Some(source) = flung::open_source(options)? {
+        return Ok(Arc::new(Backend::Flung(flung::build(options, source)?)));
+    }
     if crate::models::decision::is_model_directory(&options.model) {
         return Ok(Arc::new(Backend::Decision(
             crate::app::decision::from_path(
@@ -1418,6 +1775,9 @@ fn build_backend(
                 crate::models::sophon_realtime::matches_thinker_arch(source.as_ref())
             });
     if options.audio.is_some() && !audio_chat {
+        if is_cohere_asr_v2_gguf(&options.model) {
+            return Ok(Arc::new(Backend::CohereAsr(build_cohere_asr(options)?)));
+        }
         if is_hy_simulmt_gguf(&options.model) {
             return Ok(Arc::new(Backend::HySimulMt(build_hy_simulmt(options)?)));
         }
@@ -1425,13 +1785,36 @@ fn build_backend(
         if is_audio8_gguf(&options.model) {
             return Ok(Arc::new(Backend::Audio8(build_audio8(options)?)));
         }
+        // The VibeVoice frontend is a `clip` mmproj with its own projector
+        // type, so the mmproj is what identifies it.
+        if options
+            .mmproj
+            .as_deref()
+            .filter(|path| !path.as_os_str().is_empty())
+            .is_some_and(is_vibevoice_mmproj)
+        {
+            return Ok(Arc::new(Backend::VibeVoice(build_vibevoice(options)?)));
+        }
         return Ok(Arc::new(Backend::Asr(build_asr(options)?)));
     }
     if options.embedding {
         let source = open_or_exit(&options.model, ComponentRole::Llm);
+        if source
+            .metadata("general.architecture")
+            .and_then(crate::MetaValue::to_string_val)
+            == Some("qwen4exp")
+        {
+            return Err("Qwen4 does not support --embedding".into());
+        }
         return Ok(Arc::new(Backend::Embedding(EmbeddingBackend {
             source: Arc::from(source),
             mmproj_path: options.mmproj.clone(),
+            n_threads: crate::app::resolve_thread_count(
+                options.threads,
+                std::thread::available_parallelism()
+                    .map(|value| value.get())
+                    .unwrap_or(4),
+            ),
         })));
     }
     // Cross-encoder rerank detection: a GGUF that carries
@@ -1603,6 +1986,15 @@ fn is_audio8_gguf(path: &std::path::Path) -> bool {
         .metadata("general.architecture")
         .and_then(MetaValue::to_string_val)
         .is_some_and(|arch| arch == "audio8_asr_infinite")
+}
+
+/// Returns `true` when the GGUF at `name` is a Cohere Transcribe 2
+/// checkpoint. The probe is also used before the `--audio` branch to
+/// reject `--transcript-mode` on other architectures.
+fn is_cohere_asr_v2_gguf(path: &std::path::Path) -> bool {
+    crate::format::ggufrs::open_model_source(path, ComponentRole::Llm)
+        .ok()
+        .is_some_and(|source| crate::models::cohere_asr_v2::is_cohere_asr_v2(source.as_ref()))
 }
 
 /// True when the file holds a Timestral checkpoint.
@@ -1828,6 +2220,9 @@ fn build_text(options: &CliOptions) -> Result<(TextBackend, Option<WeVisOneExtra
         .and_then(crate::MetaValue::to_string_val)
         .map(str::to_string)
         .unwrap_or_default();
+    if arch == "qwen4exp" && options.kv_format_explicit && options.kv_format != KvFormat::F32 {
+        return Err("Qwen4 supports only --kv-cache f32".into());
+    }
     if crate::models::arktts::is_arktts_arch(&arch) {
         return Err(
             "Audio8 TTS requires --tts with its paired --mmproj; text generation and JEV are unsupported".into(),
@@ -1958,7 +2353,7 @@ fn build_text(options: &CliOptions) -> Result<(TextBackend, Option<WeVisOneExtra
             if options.compute_policy() == crate::compute::ComputePolicy::Vulkan
                 || matches!(
                     arch.as_str(),
-                    crate::models::sensenova_loop::ARCH | "aion_instruct"
+                    crate::models::sensenova_loop::ARCH | "aion_instruct" | "qwen4exp"
                 )
                 || crate::models::inkling2::is_arch(&arch)
                 || dspark_path.is_some()
@@ -2183,6 +2578,118 @@ fn build_audio8(options: &CliOptions) -> Result<Audio8Backend, String> {
     })
 }
 
+fn build_cohere_asr(options: &CliOptions) -> Result<CohereAsrBackend, String> {
+    crate::app::asr::cohere_asr_v2::validate_cli_flags(options)?;
+    if options.mmproj.is_some() {
+        return Err(
+            "Cohere Transcribe 2 carries its audio frontend and encoder in --model; omit --mmproj"
+                .into(),
+        );
+    }
+    if options
+        .prompt
+        .as_deref()
+        .is_some_and(|prompt| !prompt.trim().is_empty())
+    {
+        return Err(
+            "Cohere Transcribe 2 does not accept --prompt; use --language and --transcript-mode"
+                .into(),
+        );
+    }
+    if options
+        .temperature
+        .is_some_and(|temperature| temperature != 0.0)
+    {
+        return Err("Cohere Transcribe 2 requires greedy decoding; --temp must be 0".into());
+    }
+    let transcript_mode = options
+        .transcript_mode
+        .clone()
+        .unwrap_or_else(|| "verbatim".into());
+    let request_options = crate::models::cohere_asr_v2::TranscribeOptions {
+        language: options.language.clone(),
+        transcript_mode: transcript_mode.clone(),
+        max_tokens: options.max_tokens,
+        timestamps: false,
+    };
+    crate::models::cohere_asr_v2::validate_transcribe_options(&request_options)?;
+    let source: Arc<dyn TensorSource> = Arc::from(open_or_exit(&options.model, ComponentRole::Llm));
+    let available = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1);
+    let pool = Arc::new(ComputePool::new(resolve_thread_count(
+        options.threads,
+        available,
+    )));
+    let policy = options.compute_policy();
+    let _scope = policy.enter_legacy_scope();
+    let model = crate::models::cohere_asr_v2::Model::from_source(source, pool, policy)?;
+    Ok(CohereAsrBackend {
+        model: Arc::new(model),
+        language: request_options.language,
+        transcript_mode,
+        max_tokens: request_options.max_tokens,
+        compute_lock: Arc::new(std::sync::Mutex::new(())),
+    })
+}
+
+fn is_vibevoice_mmproj(path: &std::path::Path) -> bool {
+    let Ok(source) = crate::format::ggufrs::open_model_source(path, ComponentRole::Mmproj) else {
+        return false;
+    };
+    crate::models::vibevoice_asr::is_vibevoice_asr_mmproj(source.as_ref())
+}
+
+/// Build the VibeVoice ASR backend and keep it resident.
+///
+/// The weights are uploaded once and the requests borrow the model, so the
+/// backend holds it behind an `Arc`.
+fn build_vibevoice(options: &CliOptions) -> Result<VibeVoiceBackend, String> {
+    let mmproj_path = options
+        .mmproj
+        .as_deref()
+        .filter(|path| !path.as_os_str().is_empty())
+        .ok_or("VibeVoice ASR requires --mmproj".to_string())?;
+    let llm_source: Arc<dyn TensorSource> =
+        Arc::from(open_or_exit(&options.model, ComponentRole::Llm));
+    let tokenizer = Arc::new(BPETokenizer::from_gguf_metadata(|key| {
+        llm_source.metadata(key).cloned()
+    })?);
+    let pool = Arc::new(ComputePool::new(resolve_thread_count(
+        options.threads,
+        std::thread::available_parallelism()
+            .map(|value| value.get())
+            .unwrap_or(1),
+    )));
+    let mmproj_source: Arc<dyn TensorSource> =
+        Arc::from(open_or_exit(mmproj_path, ComponentRole::Mmproj));
+    let model = crate::models::vibevoice_asr::generate::VibeVoiceAsrModel::from_sources(
+        llm_source,
+        mmproj_source,
+        pool,
+        tokenizer,
+    )?;
+    let streaming = model.config.is_streaming();
+    // The two checkpoints get different decode caps: the streaming one
+    // decodes a chunk at a time and the offline one the whole utterance.
+    let default_max_tokens = if streaming {
+        crate::models::vibevoice_asr::generate::DEFAULT_MAX_NEW_TOKENS_PER_CHUNK
+    } else {
+        crate::models::vibevoice_asr::generate::DEFAULT_MAX_NEW_TOKENS_OFFLINE
+    };
+    let transcribe_options = crate::models::vibevoice_asr::generate::TranscribeOptions {
+        max_new_tokens_per_chunk: options.max_tokens.unwrap_or(default_max_tokens),
+        context_info: options.prompt.clone(),
+        deterministic_latents: std::env::var_os("VIBEVOICE_ASR_DETERMINISTIC").is_some(),
+        seed: options.seed.map(|seed| u64::try_from(seed).unwrap_or(0)),
+    };
+    Ok(VibeVoiceBackend {
+        model: Arc::new(model),
+        options: transcribe_options,
+        streaming,
+    })
+}
+
 fn build_tts(options: &CliOptions) -> Result<TtsBackend, String> {
     let source: Arc<dyn TensorSource> = Arc::from(open_or_exit(&options.model, ComponentRole::Llm));
     let tokenizer = Arc::new(BPETokenizer::from_gguf_metadata(|k| {
@@ -2248,7 +2755,11 @@ pub fn run_server() {
     {
         println!("{USAGE}");
         println!("\nImage super-resolution: --image-upscale --model <ImageSR directory|GGUF> [--vae <VAE directory>] serves POST /v1/images/upscale with an inline base64 image");
+        println!(
+            "PaddleOCR-VL exposes POST /v1/ocr/elements with image, task and optional stream."
+        );
         println!("Unlimited-SVG exposes POST /v1/images/vectorizations with image_base64 and optional max_tokens.");
+        println!("Cohere Transcribe 2: --model <cohere-transcribe-2.0-bf16.gguf|cohere-transcribe-2.0-nano-bf16.gguf> --audio <speech.wav> [--language auto|ar|de|el|en|es|fr|it|ja|ko|nl|pl|pt|vi|zh] [--transcript-mode verbatim|clean] serves POST /v1/audio/transcriptions and /v1/audio/transcriptions_json");
         return;
     }
 
@@ -2308,10 +2819,22 @@ pub fn run_server() {
         eprintln!("{error}");
         std::process::exit(2);
     }
+    let ming_directory =
+        !options.image_upscale && ming_image::is_checkpoint_directory(&options.model);
+    let source = if ming_directory {
+        None
+    } else {
+        crate::format::ggufrs::open_model_source(&options.model, ComponentRole::Llm).ok()
+    };
+    let element_invocation = crate::models::paddleocr_vl::matches_directory(&options.model)
+        || source
+            .as_deref()
+            .is_some_and(crate::models::paddleocr_vl::matches_source);
+    let source = source.filter(|_| element_invocation || !options.image_upscale);
     // `--tts` validation requires non-empty `--prompt` and `--out`, but the
     // server receives both over HTTP. Inject placeholders so validation
     // passes; the real values come from `/v1/audio/speech` requests.
-    if options.tts {
+    if options.tts && !element_invocation {
         if options.prompt.as_deref().is_none_or(str::is_empty) {
             options.prompt = Some("placeholder".to_string());
         }
@@ -2325,13 +2848,6 @@ pub fn run_server() {
             options.max_tokens = Some(128);
         }
     }
-    let ming_directory =
-        !options.image_upscale && ming_image::is_checkpoint_directory(&options.model);
-    let source = if options.image_upscale || ming_directory {
-        None
-    } else {
-        crate::format::ggufrs::open_model_source(&options.model, ComponentRole::Llm).ok()
-    };
     let image_arch = source.as_deref().map(crate::app::arch_of);
     let iris_invocation = source
         .as_deref()
@@ -2351,7 +2867,9 @@ pub fn run_server() {
             }),
         )
     } else {
-        let validation = if iris_invocation {
+        let validation = if element_invocation {
+            crate::app::element_recognition::validate_options(&options)
+        } else if iris_invocation {
             crate::app::iris_video::validate_iris_flags(&options, true)
         } else if video_invocation {
             crate::app::video_generation::options(&options, true).map(|_| ())
@@ -2379,20 +2897,25 @@ pub fn run_server() {
         std::process::exit(1);
     }
 
-    let _compute_scope = configure_gpu(&options).unwrap_or_else(|error| {
-        eprintln!("{error}");
-        std::process::exit(2);
+    // Element recognition owns its compute policy and pools.
+    let _compute_scope = (!element_invocation).then(|| {
+        let scope = configure_gpu(&options).unwrap_or_else(|error| {
+            eprintln!("{error}");
+            std::process::exit(2);
+        });
+        let available = std::thread::available_parallelism()
+            .map(|value| value.get())
+            .unwrap_or(1);
+        crate::app::cli::init_rayon_global_pool(crate::app::resolve_thread_count(
+            options.threads,
+            available,
+        ));
+        scope
     });
-    // The forecaster's CPU projections run on the rayon global pool, so
-    // the requested thread count has to reach it.
-    let available = std::thread::available_parallelism()
-        .map(|value| value.get())
-        .unwrap_or(1);
-    crate::app::cli::init_rayon_global_pool(crate::app::resolve_thread_count(
-        options.threads,
-        available,
-    ));
-    let backend = if let Some(defaults) = ming_defaults {
+    let backend = if element_invocation {
+        crate::app::element_recognition::load(&options, source)
+            .map(|model| Arc::new(Backend::PaddleOcrVl(Arc::new(model))))
+    } else if let Some(defaults) = ming_defaults {
         image_generation::build_ming(&options, source, defaults)
             .map(|model| Arc::new(Backend::MingImage(model)))
     } else {
@@ -2412,7 +2935,10 @@ pub fn run_server() {
         );
         std::process::exit(2);
     }
-    let model_name = if matches!(backend.as_ref(), Backend::MingImage(_)) && options.model.is_dir()
+    let model_name = if matches!(
+        backend.as_ref(),
+        Backend::MingImage(_) | Backend::PaddleOcrVl(_)
+    ) && options.model.is_dir()
     {
         options.model.file_name()
     } else {
@@ -2452,6 +2978,7 @@ pub fn run_server() {
         .route("/v1/models", get(list_models));
     router = match state.model.as_ref() {
         Backend::Text(_) => router.merge(api::routes()),
+        Backend::Flung(_) => router.merge(flung::routes()),
         Backend::Video(_) => router.route(
             // 256 KiB covers the documented 65,536-byte prompt limit even in
             // its worst JSON encoding (a prompt of all 4-byte characters
@@ -2500,6 +3027,7 @@ pub fn run_server() {
             post(prediction::prediction).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
         ),
         Backend::UnlimitedOcr(_) => router.merge(api::routes()),
+        Backend::PaddleOcrVl(_) => router.merge(element_recognition::routes()),
         Backend::UnlimitedSvg(_) => router.route(
             "/v1/images/vectorizations",
             post(image_vectorization::generate).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
@@ -2508,12 +3036,19 @@ pub fn run_server() {
             "/v1/embeddings",
             post(embeddings).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
         ),
-        Backend::Asr(_) | Backend::Audio8(_) | Backend::HySimulMt(_) => router
+        Backend::Asr(_)
+        | Backend::Audio8(_)
+        | Backend::CohereAsr(_)
+        | Backend::HySimulMt(_)
+        | Backend::VibeVoice(_) => router
             .route(
                 "/v1/audio/transcriptions",
                 post(transcriptions).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
             )
-            .route("/v1/audio/transcriptions_json", post(transcriptions_json)),
+            .route(
+                "/v1/audio/transcriptions_json",
+                post(transcriptions_json).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+            ),
         Backend::Tts(_) => router.route("/v1/audio/speech", post(speech)),
         Backend::TagSpeech(_) => router.route("/v1/audio/speech", post(speech_output::handle)),
         Backend::ArkTts(_) => router.route(
@@ -2650,6 +3185,58 @@ mod tests {
 
         assert!(crate::ops::float::gpu_requested());
     }
+
+    /// The VibeVoice frontend is identified by the mmproj's projector type,
+    /// not by the LLM's architecture: the LLM is a plain `qwen2` decoder, and
+    /// the server has to tell a VibeVoice mmproj from a Qwen3-VL one.
+    #[test]
+    fn the_vibevoice_frontend_is_identified_by_its_projector() {
+        use crate::core::tensor::{TensorInfo, TensorSource};
+        use crate::MetaValue;
+        use std::collections::HashMap;
+
+        struct Source {
+            metadata: HashMap<String, MetaValue>,
+        }
+
+        impl TensorSource for Source {
+            fn metadata(&self, key: &str) -> Option<&MetaValue> {
+                self.metadata.get(key)
+            }
+            fn tensor_info(&self, _name: &str) -> Option<&TensorInfo> {
+                None
+            }
+            fn tensor_slice(&self, _name: &str) -> Option<&[u8]> {
+                None
+            }
+        }
+
+        fn source_with(projector: &str) -> Source {
+            Source {
+                metadata: HashMap::from([
+                    (
+                        "general.architecture".into(),
+                        MetaValue::String("clip".into()),
+                    ),
+                    ("clip.has_vision_encoder".into(), MetaValue::Bool(false)),
+                    ("clip.has_audio_encoder".into(), MetaValue::Bool(true)),
+                    ("clip.has_gen_audio_encoder".into(), MetaValue::Bool(false)),
+                    (
+                        "clip.audio.projector_type".into(),
+                        MetaValue::String(projector.into()),
+                    ),
+                ]),
+            }
+        }
+
+        assert!(crate::models::vibevoice_asr::is_vibevoice_asr_mmproj(
+            &source_with("vibevoice_asr")
+        ));
+        // Another audio projector in the same `clip` container is not ours.
+        assert!(!crate::models::vibevoice_asr::is_vibevoice_asr_mmproj(
+            &source_with("qwen2vl")
+        ));
+    }
 }
 
 #[cfg(test)]
@@ -2736,6 +3323,21 @@ mod server_mode_tests {
         for temperature in [0.5, f32::NAN, f32::INFINITY] {
             assert!(super::hy_transcription_options(None, Some(temperature)).is_err());
         }
+    }
+
+    #[test]
+    fn cohere_transcription_rejects_formats_prompts_and_non_greedy_options() {
+        assert!(super::cohere_transcription_options(None, None, None).is_ok());
+        assert!(super::cohere_transcription_options(Some("json"), Some(0.0), Some("")).is_ok());
+        assert!(super::cohere_transcription_options(Some("verbose_json"), None, None).is_ok());
+        for format in ["text", "srt", "vtt", ""] {
+            assert!(super::cohere_transcription_options(Some(format), None, None).is_err());
+        }
+        for temperature in [0.5, f32::NAN, f32::INFINITY] {
+            assert!(super::cohere_transcription_options(None, Some(temperature), None).is_err());
+        }
+        assert!(super::cohere_transcription_options(None, None, Some("a prompt")).is_err());
+        assert!(super::cohere_transcription_options(None, None, Some(" ")).is_ok());
     }
 
     /// Minimal `hy_v3` GGUF. `speech` adds the `clip.projector_type` key that

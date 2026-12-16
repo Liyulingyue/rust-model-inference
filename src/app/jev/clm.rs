@@ -25,9 +25,14 @@ use crate::format::ggufrs::{open_model_source, ComponentRole};
 use crate::models::clm::ClmHeads;
 use crate::models::qwen3::trunk::{qwen_text_positions, Qwen3Input, Qwen3Model, Qwen3Session};
 
-/// Labels are `A`, `B`, ... just like the logit-based JEV scorers use.
-fn labels(n: usize) -> Vec<char> {
-    (0..n).map(|i| (b'A' + i as u8) as char).collect()
+/// The display labels of the candidates.
+///
+/// The CLM path scores every candidate with its own head instead of reading
+/// the logit of a label token, so it has no per-pass label limit; the labels
+/// are still the letters `A..Z` while they last and the candidates'
+/// positions above that.
+fn labels(n: usize) -> Vec<String> {
+    super::single::jev_display_labels(n)
 }
 
 fn softmax(scores: &[f32]) -> Vec<f32> {
@@ -164,15 +169,15 @@ pub fn run_clm_scoring(
             .iter()
             .enumerate()
             .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
-            .map(|(i, _)| labels(q.descriptions.len())[i]);
+            .map(|(i, _)| labels(q.descriptions.len())[i].clone());
 
         // The three summary stats match what the logit-based scorers
         // report, so a caller can read either mode the same way.
-        let confidence = match choice_label {
-            Some(c) => {
+        let confidence = match choice_label.as_deref() {
+            Some(choice) => {
                 let i = labels(q.descriptions.len())
                     .iter()
-                    .position(|&l| l == c)
+                    .position(|label| label == choice)
                     .unwrap_or(0);
                 probabilities[i] - probabilities.iter().sum::<f32>() / probabilities.len() as f32
             }
@@ -265,7 +270,7 @@ pub fn run_clm_decision(
         ) {
             println!("  {label}. {desc}  p={p:.4}  score={v:.4}");
         }
-        if let Some(c) = r.choice_label {
+        if let Some(c) = r.choice_label.as_deref() {
             println!("  -> choice: {c}");
         }
         println!("  ({:.0} ms)", t0.elapsed().as_millis());

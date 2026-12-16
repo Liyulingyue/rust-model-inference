@@ -530,6 +530,65 @@ pub(crate) fn compute_log_mel(samples: &[f32]) -> Result<LogMel, AsrAudioError> 
     compute_log_mel_impl(samples, 5.960464477539063e-8, false)
 }
 
+/// llama.cpp's Whisper front end (`mtmd_audio_preprocessor_whisper`), used
+/// by the Qwen2.5-Omni and Jina v5 Omni audio towers.
+///
+/// It differs from the Qwen3-Omni front end in three ways, and all three
+/// change the numbers, not just the last bit:
+///
+/// - the audio is reflected by `n_fft / 2` samples at the start and padded
+///   with 30 s of silence at the end, instead of being reflected at both
+///   ends;
+/// - every frame of the padded buffer becomes a mel frame, so a short clip
+///   still produces 30 s worth of frames;
+/// - the normalization uses the maximum over the whole recording, not over
+///   one 30 s chunk.
+pub(crate) fn compute_log_mel_whisper(samples: &[f32]) -> Result<LogMel, AsrAudioError> {
+    if samples.is_empty() || samples.iter().any(|sample| !sample.is_finite()) {
+        return Err(AsrAudioError::Invalid(
+            "audio samples must be non-empty and finite".into(),
+        ));
+    }
+    let padded = whisper_pad(samples)?;
+    let frames = padded
+        .len()
+        .checked_sub(FFT_SIZE)
+        .and_then(|length| length.checked_div(HOP))
+        .and_then(|frames| frames.checked_add(1))
+        .ok_or_else(|| AsrAudioError::Invalid("STFT frame count overflow".into()))?;
+    compute_log_mel_from_padded(&padded, frames, 5.960464477539063e-08)
+}
+
+/// Build the sample buffer llama.cpp's Whisper front end analyses.
+///
+/// The layout is `reflect(n_fft/2) ++ audio ++ silence(30 s + n_fft/2)`, and
+/// the reflection copies `samples[1 ..= n_fft/2]` backwards, exactly like
+/// `std::reverse_copy(samples + 1, samples + 1 + n_fft / 2, ...)`.
+fn whisper_pad(samples: &[f32]) -> Result<Vec<f32>, AsrAudioError> {
+    // llama.cpp pads audio shorter than one FFT window to `n_fft / 2 + 1`
+    // samples so the reflection below always has something to read.
+    let min_samples = FFT_SIZE / 2 + 1;
+    let owned = if samples.len() < min_samples {
+        let mut buffer = zeroed_f32(min_samples)?;
+        buffer[..samples.len()].copy_from_slice(samples);
+        Some(buffer)
+    } else {
+        None
+    };
+    let source = owned.as_deref().unwrap_or(samples);
+    let tail = 30 * SAMPLE_RATE + FFT_SIZE;
+    let padded_len = source
+        .len()
+        .checked_add(tail)
+        .ok_or_else(|| AsrAudioError::Invalid("padded audio size overflow".into()))?;
+    let mut padded = zeroed_f32(padded_len)?;
+    for i in 0..FFT_SIZE / 2 {
+        padded[i] = source[FFT_SIZE / 2 - i];
+    }
+    padded[FFT_SIZE / 2..FFT_SIZE / 2 + source.len()].copy_from_slice(source);
+    Ok(padded)
+}
+
 fn compute_log_mel_impl(
     samples: &[f32],
     floor: f64,
@@ -555,6 +614,14 @@ fn compute_log_mel_impl(
     let frames = stft_frames
         .min(sample_frames)
         .saturating_sub(usize::from(drop_last));
+    compute_log_mel_from_padded(&padded, frames, floor)
+}
+
+fn compute_log_mel_from_padded(
+    padded: &[f32],
+    frames: usize,
+    floor: f64,
+) -> Result<LogMel, AsrAudioError> {
     let raw_len = MEL_BINS
         .checked_mul(frames)
         .ok_or_else(|| AsrAudioError::Invalid("log-Mel size overflow".into()))?;
@@ -629,6 +696,18 @@ fn compute_log_mel_impl(
 
     #[cfg(feature = "parity-trace")]
     {
+        crate::parity_trace::report(crate::parity_trace::checkpoint(
+            "audio.hann_window",
+            None,
+            &[FFT_SIZE],
+            &hann,
+        ));
+        crate::parity_trace::report(crate::parity_trace::checkpoint(
+            "audio.mel_filters",
+            None,
+            &[MEL_BINS, fft_bins],
+            filters,
+        ));
         crate::parity_trace::report(crate::parity_trace::checkpoint(
             "audio.raw_log_mel",
             None,

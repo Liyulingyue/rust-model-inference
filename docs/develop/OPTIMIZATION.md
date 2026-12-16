@@ -434,7 +434,12 @@ CPU 逐位一致。详见 `src/ops/quant/kquant_i32_first.rs` 与 git history �
 | 工具 | 路径 | 用途 |
 |---|---|---|
 | `cargo bench` / `cargo run --release --bin micro_bench` | `src/bin/micro_bench.rs` | 单算子 / 模型微基准 |
-| `scripts/ci-lib-suite.sh` | `scripts/ci-lib-suite.sh` | 全量 lib 套件 + 逐测试重试（CI 的 `suite` job 与 Lavapipe 步骤） |
+| `scripts/ci-suite.sh` | `scripts/ci-suite.sh` | 全量**单元**套件（lib + bin 目标）+ 逐测试重试（CI 的 `suite` job 与 Lavapipe 步骤） |
+| `scripts/ci-integration-suite.sh` | `scripts/ci-integration-suite.sh` | 191 个**无权重可跑**的集成测试（CI 的 `integration` job） |
+| `scripts/ci-python-suite.sh` | `scripts/ci-python-suite.sh` | **没被任何 job 跑过**的 `tools/` Python 测试：52 个 converter 文件 + 2 个相对导入的 oracle 目录（pytest）+ 26 个 oracle 目录（unittest discover）（CI 的 `python` job） |
+| `scripts/ci-examples-suite.sh` | `scripts/ci-examples-suite.sh` | 4 个 example 里的 **15 条测试**（`cargo test` 不跑 example 的测试）+ 清单对树的自查（CI 的 `vulkan` job） |
+| `scripts/ci-aarch64-suite.sh` | `scripts/ci-aarch64-suite.sh` | **只在 aarch64 上存在的测试**在 QEMU 下跑（11 个模块 / 44 条，其中 25 条原先一次没跑过）+ 清单对树的自查（CI 的 `aarch64` job） |
+| `scripts/aarch64_only_tests.py` | `scripts/aarch64_only_tests.py` | 列出「只在 aarch64 上存在」的测试模块（上表的自查用） |
 | `parity_trace` feature | `src/parity_trace.rs` | SIMD/GPU vs scalar 运行时对照 |
 | `tests/quantized_inference.rs` | `tests/quantized_inference.rs` | 量化 dtype E2E 推理门禁 |
 | `tests/{qwen35,gemma4,nemotron_h,z_image,qwen_drive_vlm,...}_reference.rs` | `tests/` | 跨模型 Oracle 对齐 |
@@ -446,15 +451,66 @@ CPU 逐位一致。详见 `src/ops/quant/kquant_i32_first.rs` 与 git history �
 
 ### 9.1 全量回归的判定规则
 
-`scripts/ci-lib-suite.sh` 跑全量 lib 套件（CI 的 `suite` job 与 `vulkan` job 的
-Lavapipe 步骤都用它）：先跑一次，失败时把 libtest 的 `failures:` 名单逐个隔离
+`scripts/ci-suite.sh` 跑全量单元套件（CI 的 `suite` job 与 `vulkan` job 的
+Lavapipe 步骤都用它）：套件是 **lib + bin** 两个目标——`src/main.rs` 自带的
+CLI 分发单测（架构白名单、模式路由）只在 `--bins` 下才跑得到，
+`cargo test --lib` 的门禁覆盖不到它。
+
+**触发**：CI 不是无条件触发的。`on:` 上挂了 `paths-ignore: ['**.md',
+'.agents/**', 'LICENSE']`（**没有任何 job 读**的文件），`concurrency` 按 PR 号
+分组且 PR 的运行 `cancel-in-progress`（再推一次就把上一次作废）。一次全量跑
+≈ **40 runner-minutes**（7 个 job），这三笔浪费的量与修法见
+[`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) 的 §4.20。先跑一次，失败时把 libtest 的 `failures:` 名单逐个隔离
 复跑——隔离跑过 = flaky（警告，不挡合并），连续两次都失败 = 报错并让 job 失败；
 套件崩在 summary 之后（名单为空）直接判失败，不当 flaky。
 
 **本地判定回归时同理**：单轮全量回归**不作为**结论，至少 3 轮、失败集合稳定
 才可下判断。满负载下的偶发失败是真实存在的（见
-[`TODO.md`](TODO.md) TODO-026），一轮的结果既可能是回归，也可能是 flaky 抵消了
-回归——两种情况在单轮里长得一模一样。
+[`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) §4.25 —— 那条记的是 TODO-026 的根因：
+**进程级的 GPU 请求**让邻居一开 GPU，CPU 逐位平价测试就被带到设备上；同一条也记着
+**另一半至今没有解释**），一轮的结果既可能是回归，也可能是 flaky 抵消了回归——
+两种情况在单轮里长得一模一样。
+
+### 9.2 结论要写「需要谁复核」
+
+**代码级工作照做，但凡结论依赖本机之外的环境（独显、aarch64 真机、上游仓库、
+当年的机器、还没加上的 CI 配置），就必须把它标出来** —— 写法是一条可 grep 的
+`**需要复核**` 块，写清三件事：
+
+1. **哪条结论**（不是泛泛地说「待验证」，而是指出具体那句断言）；
+2. **在什么环境 / 由谁复核**（哪台机器、哪块设备、哪个上游仓库、哪个 CI 配置）；
+3. **怎么复核**（具体命令或动作）。
+
+理由不是谦虚，是**本机测不到的东西容易被写成结论**：§4.25 的第一版就把「设备路径
+可达」写成了「结果必然不等」，而随后的实测把它**否证**了 —— 那条 fixture 被刻意做成
+可精确表示，设备与 CPU 逐位相同。⇒ **写「根因」之前，先把那条链的最后一环测出来**；
+测不出来的，就写「测不出来」并标出**需要谁来测**。
+
+范例（[`TODO.md`](TODO.md) 的 TODO-026 条目、§4.25、§4.26 各有一段）：
+
+> **需要复核**：
+> - **需要在有独显的机器上复核 `dots::vocoder::tests::q8_convolution_…` 那次失败** ——
+>   本机（无独显）与 CI（lavapipe）都复现不出来；当年的环境是 48 核 + NVIDIA L20。
+>   复核方式：在那台机器上对未改动的提交连跑 ≥ 10 轮，逐轮记录失败集合。
+> - **需要对照上游 `infer_auk.py` 复核那个 `-1.0`** —— 本机没有上游源码可对照。
+
+### 9.3 守卫要满足的四条
+
+仓库里已经有好几道守卫（`Default` 的编译期 doctest、`Default` 的基线漂移检查、
+GPU 策略的线程作用域检查）。它们能真的拦人，靠的是四条：
+
+1. **放在能真正失败的那一层** —— 守卫要挂在「错了会被看见」的地方。
+   §4.26 的 `compile_fail` doctest：那条事实是**编译期**的，守卫也必须是编译期的。
+2. **真被 CI 跑** —— doctest 是另一个 target，`cargo test --lib` 跑不到它；
+   `scripts/default_audit.py --check` 挂在 `Rustfmt` job 上，而不是「谁想起来跑」。
+3. **与 build profile 无关** —— `debug_assert!` 在 `debug-assertions` 关闭的构建里
+   **不存在**。仓库跑真实权重用的 profile 是 `release-fast`（`debug-assertions = false`）
+   ⇒ 写在 `debug_assert!` 里的守卫在**那一档**等于没有 ⇒ 能藏住静默错误的也正是
+   那一档。要恒定编译，就用 `cfg(test)` / `cfg(feature = ...)` 这类**与 profile 无关**的
+   条件，并把拒绝写成**函数调用 + `panic!`**，而不是断言宏。
+4. **要有负对照** —— 「守卫会不会一直绿」要自己验一次：把违规改回去，看它是否真的红。
+   §4.26 的负对照是塞一个假的 `Default`；§4.28 的负对照是把守卫降级回
+   `debug_assert!`，在 `release-fast` 下看它是否真的不再拦人。
 
 ---
 

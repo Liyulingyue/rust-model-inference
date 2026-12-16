@@ -106,7 +106,10 @@ mod contract_tests {
     #[test]
     fn flash_time_grid_matches_the_official_pinned_grid() {
         let official = crate::models::diffusion::auk::FLASH_TIME_GRID;
-        let warped = flow_time_grid(4, Some(-1.0), None);
+        // The upstream coefficient, not a literal: the two facts have to
+        // agree by construction, and the Flash grid is derived from it.
+        let upstream = crate::models::diffusion::auk::AukOptions::UPSTREAM_SWAY_SAMPLING_COEF;
+        let warped = flow_time_grid(4, Some(upstream), None);
         assert_eq!(warped.len(), 5);
         for (got, want) in warped.iter().zip(official.iter()) {
             assert!(
@@ -116,7 +119,7 @@ mod contract_tests {
         }
 
         // An explicit grid takes precedence over both steps and sway.
-        let pinned = flow_time_grid(4, Some(-1.0), Some(&official));
+        let pinned = flow_time_grid(4, Some(upstream), Some(&official));
         assert_eq!(pinned, official.to_vec());
     }
 

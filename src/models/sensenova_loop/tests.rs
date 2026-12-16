@@ -326,6 +326,8 @@ mod gpu_tests {
                 routers: &gpu_model.routers,
                 rope: gpu_model.rope.as_ref(),
             }),
+            0,
+            false,
         )
         .unwrap()
         .expect("tiny SenseNova shader graph must be supported");

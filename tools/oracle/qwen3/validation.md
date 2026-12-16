@@ -82,6 +82,153 @@ token-level comparison above, plus the scalar oracle and the trace
 comparison kept around as the instrument that localizes a divergence when
 one shows up.
 
+## Where the two implementations first differ (2026-12-08)
+
+`tests/inference_parity.rs` is the diagnostic half of the criterion: it runs the
+engine and the scalar oracle on the **same token ids**, dumps the anchors both
+sides lay out identically (`attn_norm`, `attn_proj`, and `ffn_out` against
+llama.cpp's `ffn_down`), and reports the **first** checkpoint that is not
+bit-identical. Both sides are scalar (`RMI_SCALAR=1`; the oracle is the build
+from `tools/oracle/shared/build_llama_oracle.sh` at pin `749f688f`), one thread,
+F32 KV.
+
+| model | first divergence | values differing | largest per-row relative L2 |
+|---|---|---:|---:|
+| Q4_0 | layer 0 `attn_proj`, row 0 element 1 (`0x3fcf130e` vs `0x3fcf130d`) | 11397 / 13312 | 1.9e-07 (one row at 3.6e-04) |
+| Q4_K_M | layer 0 `attn_proj`, row 1 element 0 (`0xbf64b491` vs `0xbf64b495`) | 10108 / 13312 | 5.6e-07 |
+
+Layer 0's `attn_norm` is bit-identical in both models -- the walk is in order, so
+reaching `attn_proj` already means `attn_norm` matched -- and in the Q4_0 run
+that also traced layers 0-2, layer 0's `ffn_out` was bit-identical too, which is
+what puts the difference inside layer 0's **attention** path rather than its FFN.
+The later layers only carry it: in that same run layer 1's `attn_norm` reaches
+2e-07 and layer 2's `ffn_out` 1.7e-02 relative L2, because a difference
+accumulates as it passes through 28 layers. The test stops at the first
+divergence, so `ffn_out` is not re-checked on every run; the propagation numbers
+come from one retained trace (Q4_0, prompt `a`, 13 rows).
+
+Two magnitudes show up, and neither is a defect:
+
+* **last-bit**, about 2e-07 relative: a different accumulation order in the
+  quantized `wo` matmul;
+* **one row at 3.6e-04**, about 4.5e-04 absolute: an activation-quantization
+  boundary flip -- a last-bit difference in the attention output moves one
+  value across a Q8_0 step, and that row's dot products shift with it.
+
+That is the shape `docs/develop/GGML_PARITY_BOUNDARY.md` predicts ("换一种累加
+顺序只是换了一种舍入，不是更正确"), and it flips no token: the three-way
+comparison above is unchanged. The test therefore stops at the first divergence
+and asserts only that its magnitude stays below `1e-2` relative -- coarse enough
+for rounding and for a quantization flip, tight enough to catch a wrong norm, a
+wrong RoPE or a transposed layout. Fixing a divergence by changing a shared
+operator or by disabling the default SIMD path to reach bit-equality would be
+the wrong direction.
+
+Reproduce with:
+
+```sh
+RMI_Q4_0_MODEL=models/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q4_0.gguf \
+RMI_Q4_K_M_MODEL=models/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q4_K_M.gguf \
+RMI_LLAMA_ORACLE=/path/to/llama-eval-callback \
+RMI_QWEN3_TRACE_LAYERS=0,1,2 \
+cargo test --locked --features parity-trace --test inference_parity -- \
+    --ignored --test-threads=1 --nocapture
+```
+
+## The resident Vulkan decoder under the default KV format (2026-12-13, revised 2026-12-14)
+
+The resident decoder used to require an F16 KV cache, so the CLI default
+(`--kv-cache` is F32) could not reach it at all: `--compute vulkan` failed with
+`Qwen3 Vulkan currently requires F16 KV` and `--compute auto` fell back to the
+CPU. The device already implements the F32 KV contract
+(`kv_write_f32` + `attention_scores_f32` + `attention_values_f32_kv`), so both
+tiers now take it: `--compute vulkan` and `--compute auto` both run the F32
+cache on the device.
+
+On 2026-12-13 the two paths still differed by a rounding difference -- float
+addition is not associative, so the device's compensated F32 attention and the
+CPU's AVX2/NEON FMA accumulation differed in the last bits -- which the
+acceptance criterion (the declared error metric: the model contract's relative
+L2 <= 0.05 plus the 16-step greedy probe) accepted. On 2026-12-14 the F32
+attention gained the CPU's own reduction orders (the AVX2 FMA tree for the
+scores, the sequential sum for the values), so on an x86 host with AVX2 + FMA
+the device path is now **bitwise identical** to the CPU.
+
+Host: Windows, i7-13700K, **NVIDIA GeForce RTX 3060 Ti** (driver 32.0.16.1088).
+Model: `models/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q8_0.gguf`. Greedy (`--temp 0`),
+`--threads 8`, prompt *"Explain in a few sentences why the sky is blue."*,
+`--max-tokens 128`.
+
+| Path | Generation | End to end | Text vs the CPU |
+|---|---|---|---|
+| CPU, F32 KV (the default) | 39.4 t/s | 36.1 tok/s | reference |
+| CPU, F16 KV | 38.4 t/s | 35.1 tok/s | same text |
+| Vulkan, F16 KV | 51.8 t/s | 46.3 tok/s | same text, **bitwise** |
+| Vulkan, F32 KV | **57.6 t/s** | **50.9 tok/s** | same text, **bitwise** (all 128 tokens) |
+
+The contract probe (`RMI_MODEL_CONTRACT=1`) prints **no alignment line** for the
+F32 KV path: `report_alignment` only reports when something is off, so the
+logits and the KV cache are bitwise equal to the CPU's, and the 16-step greedy
+probe keeps the same tokens.
+
+### The F32 operators, measured against the CPU
+
+The F32 path has operator probes (`check_qwen3_f32_kv_contract`), and they say
+where the difference is **not**. Each probe runs twice: once with the
+device's own reduction order, once with the CPU's.
+
+| probe | criterion | device order | CPU order |
+|---|---|---|---|
+| `kv_write_f32` | exact (the write is a copy) | `exact=true` | `exact=true` |
+| `attention_score_reduction_f32` | vs the CPU's `dot_f32`, 1e-5 / 1e-4 | `max_abs=1.5e-8` | `max_abs=0` over 128 terms |
+| `attention_value_reduction_f32` | same | `max_abs=3.6e-7`, `max_rel=3.9e-7` | `max_abs=0` |
+| `softmax_f32`, `softmax_f32_exact` | vs the CPU's `softmax_inplace` | `max_abs=0` in both tiers | `max_abs=0` |
+| `qk_norm_rope_q`, `qk_norm_rope_k` | vs the CPU's `rms_norm_inplace` + `rope_neox_inplace` | `max_abs=0` | `max_abs=0` |
+
+The numbers are the same on the RTX 3060 Ti and on lavapipe (llvmpipe) on a
+different host (Intel Core Ultra 5 125H, AVX2 + FMA), so the CPU-order modes
+reproduce the host's `dot_f32` bit for bit on a software Vulkan too.
+
+So the two reductions were the whole difference: the device summed the value
+products with a compensated pair while the CPU adds them in order, and the
+device's score reduction was a plain sum while the CPU's is an AVX2 FMA tree.
+One ulp in the value reduction was enough to move the residual stream (a
+per-layer probe put the divergence at layer 3 -- layers 0, 1 and 2 had bitwise
+equal K/V -- because the RMS norm's `mean_sq` can cancel badly).
+
+The fix is two new reduction modes, one per shader:
+`attention_scores_f32.comp` mode 8 is the CPU's eight-lane AVX2 FMA tree with
+`hsum_ps`'s exact fold order
+(`((L4+L0) + (L5+L1)) + ((L6+L2) + (L7+L3))`), and
+`attention_values_f32_kv.comp` mode 1 is the CPU's sequential sum. The old
+modes are kept: the two shaders are shared with Nemotron-H, HY and
+Unlimited-SVG, which stay on the compensated sum. The mode is a model's
+declaration, resolved once from the host CPU's capabilities, and the CLI says
+so when the host's CPU reduces differently (aarch64's four-accumulator NEON
+tree, or the scalar mode's F64 accumulation).
+
+`docs/develop/TODO.md` TODO-101 records the whole thing.
+
+Reproduce with:
+
+```sh
+cargo build --profile release-fast --features vulkan --bin rust-model-inference
+for kv in f32 f16; do
+  for compute in cpu vulkan; do
+    ./target/release-fast/rust-model-inference.exe \
+      --model models/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q8_0.gguf \
+      --prompt "Explain in a few sentences why the sky is blue." \
+      --max-tokens 128 --temp 0 --threads 8 --compute "$compute" --kv-cache "$kv"
+  done
+done
+RMI_MODEL_CONTRACT=1 ./target/release-fast/rust-model-inference.exe \
+  --model models/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q8_0.gguf \
+  --prompt "Explain in a few sentences why the sky is blue." \
+  --max-tokens 128 --temp 0 --threads 8 --compute vulkan --kv-cache f32
+cargo test --profile release-fast --features vulkan --lib qwen3_f32_kv_contract \
+  -- --ignored --nocapture
+```
+
 ## Limits
 
 * Only `Qwen3-0.6B` is covered; the other Qwen3 sizes do not inherit this
@@ -92,3 +239,14 @@ one shows up.
   rather than a sweep.
 * The prompt set is small and hand-picked; a near-tie flip would need a
   larger sweep to surface.
+* The per-layer trace comparison covers layers 0-2 of the engine side
+  (`RMI_QWEN3_TRACE_LAYERS=0,1,2`); the first divergence is in layer 0, so the
+  later numbers are propagation, not new divergences.
+* The Vulkan numbers cover the 0.6B Q8_0 on one RTX 3060 Ti. They are not a
+  property of the model: on the aarch64 host in `docs/develop/TODO.md`
+  TODO-031 the resident decoder loses to the CPU, so the speedup is a
+  device-and-host fact.
+* The F32 KV device path is inside the model contract but not bitwise equal
+  to the CPU, so a long greedy generation can diverge from the CPU answer
+  (measured: after ~90 tokens). The F16 KV path is bitwise equal and is the
+  one to use when the answer has to match the CPU exactly.
