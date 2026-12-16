@@ -4829,12 +4829,48 @@ Q8_K：`div_ceil(QK_K)` 个 super-block；Direct 不需要 scratch），不够�
 
 ### TODO-107: EG2 的设备路径缺的不是视觉塔注意力（它已经在设备上），而是文本/音频塔 —— 且所有设备数字都得在有独显的机器上重测
 
+> **2026-12-16 进展**：**文本塔与音频塔已经接上设备了** ⇒ ⇒ 本条只剩
+> 「在有独显的机器上复核」这一件事：
+>
+> - 那两道**显式策略门**（`text.rs` / `audio.rs` 里的
+>   `ComputePolicy::legacy() == Vulkan`）**删掉了** ⇒ 现在是**按形状判断**：
+>   `try_vulkan_rows` 里面那道共享门（`rows * n_out` 小于
+>   `min_gpu_matmul_outputs()` 就不上设备）说了算 ⇒ **策略只决定「允不允许」，
+>   形状决定「上不上」** ⇒ ⇒ `--compute auto` 现在真的会走设备；
+> - **文本塔的注意力也上了设备** ⇒ 它需要一种新 mask：**token 距离带**
+>   （滑动窗口层看 ±512 个 token，全注意力层看全部）⇒ 现有的
+>   `window`/`grid` 是 vit_merger 的**二维 patch 网格块**，形状不对
+>   ⇒ ⇒ 三个 online kernel 的 push 常量里加了 `band`（第 16 个字）；
+> - **音频塔的 conformer 注意力还在 CPU 上** ⇒ 实测它只占音频路径的
+>   **1%**（每层 1.1 ms × 12 层 ≈ 13 ms / 整条音频路径 1.28 s）
+>   ⇒ ⇒ 设备路径对音频塔的价值在**投影**（占算术量 99%），注意力那 1%
+>   要上设备得写一个**带相对位置偏置 + tanh 门**的新 kernel
+>   ⇒ 记在下面第 5 条；
+> - **数值验过了**（`tests/embeddinggemma_2_device_parity.rs`，4 项）：
+>   视觉塔 6.31e-6、文本塔 7.74e-3（260 token）/ 9.03e-3（1108 token，
+>   跨过窗口）、音频塔 1.14e-6；
+> - **媒体路径整体**：图像 3.21e-2、音频 2.02e-2（CPU ↔ 自动策略）⇒
+>   ⇒ **图像那个数是改动前就有的**（改动前 3.12e-2，来源是视觉塔早就在设备上），
+>   **音频那个数是改动前 `--compute vulkan` 就有的**（改动前 2.02e-2，
+>   改动前 `--compute auto` 是逐位相同的 0.0）⇒ ⇒ **本次改动没有引入新的误差**，
+>   只是让 `auto` 也吃到了设备路径**本来的**误差；
+> - **误差的来源已定位**（2026-12-16 实测）：视觉塔的 soft token 相对 L2
+>   **5.87e-6** ⇒ 同一批 token 喂给**同一个在 CPU 上的**文本塔 ⇒ 最终 embedding
+>   相对 L2 **6.62e-3** ⇒ ⇒ **文本塔把输入的扰动放大了约 1100×**
+>   ⇒ ⇒ 再加文本塔自己设备路径的舍入（7.74e-3）⇒ ⇒ 媒体路径最终是
+>   **百分点级** ⇒ ⇒ **不是设备路径的 bug，是塔的性质**（详见第 6 条）。
+>
+> 细节、逐项数字与「哪些是 lavapipe 上的、哪些必须在真 GPU 上重测」见
+> [COMPLETED_NOTES.md](COMPLETED_NOTES.md) §4.33。
+
 > **2026-12-15 补充**：视觉塔的 CPU 注意力刚被重做（分块 + 共享归约改序，
 > 8.50 s → 4.54 s ⇒ 整图 18.5 s → 13.4 s，
 > 见 [COMPLETED_NOTES.md](COMPLETED_NOTES.md) §4.30）⇒ ⇒ **CPU 那条变快了，
 > 设备路径的相对优势需要重新复核**，而本机只有 lavapipe ⇒ **复核做不了**。
 
-**现状（2026-12-15 的 trace 实测，`--compute auto` 与 `--compute vulkan`，768×768 图）**：
+**现状（2026-12-15 的 trace 实测，`--compute auto` 与 `--compute vulkan`，768×768 图）**
+⇒ ⇒ **下面这张表是改动前（2026-12-15）的状态**；文本/音频那两行在
+2026-12-16 之后**变了**（自动策略也上设备了），其余不变：
 
 | 段 | `--compute auto` | `--compute vulkan` | 证据 |
 |---|---|---|---|
@@ -4842,22 +4878,24 @@ Q8_K：`div_ceil(QK_K)` 个 super-block；Direct 不需要 scratch），不够�
 | `vision_embed`（3×3 空间池化后的 256 行） | **设备** | 设备 | 1 次 `rows=256` |
 | 视觉塔的注意力 | **设备** | 设备 | `AttentionRuntime` + `attention_online.comp`（F32、双向、单位 scale） |
 | 视觉塔的 RMSNorm / 轴向 RoPE / 激活 / 残差 | CPU | CPU | 实测占比 **1%**（rope 每层 6.5 ms / 16 层 0.1 s）⇒ **不值得上** |
-| **文本塔**（媒体路径 260 个 soft token）的投影 | **CPU** | **设备** | auto 下 0 次；严格模式下 **218** 次 `rows=260` |
-| **音频塔**的投影 | **CPU** | 设备 | `src/models/embeddinggemma2/audio.rs` 同样的门 |
+| **文本塔**（媒体路径 260 个 soft token）的投影 | ~~**CPU**~~ → **设备**（2026-12-16） | **设备** | auto 下 0 次 → 2026-12-16 起 **218** 次 `rows=260`；文本塔的注意力也在设备（`scope=attention backend=Vulkan rows=260 band=512`） |
+| **音频塔**的投影 | ~~**CPU**~~ → **设备**（2026-12-16） | 设备 | `src/models/embeddinggemma2/audio.rs` 同样的门；**conformer 注意力仍在 CPU**（占 1%） |
 
 ⇒ ⇒ **「视觉塔上设备」这件事早就做完了**（2026-11-06）⇒ 剩下的是
-**文本塔与音频塔**，而它们在 auto 模式下**是被代码显式挡住的**，不是「试了不行」：
+**文本塔与音频塔**，而它们在 auto 模式下**是被代码显式挡住的**，不是「试了不行」
+（**下面是改动前的代码，2026-12-16 已删**）：
 
 ```rust
-// src/models/embeddinggemma2/text.rs:260
+// src/models/embeddinggemma2/text.rs:260（改前）
 #[cfg(feature = "vulkan")]
 if crate::compute::ComputePolicy::legacy() == crate::compute::ComputePolicy::Vulkan
     && self.weight.try_vulkan_rows(input, output, rows, Some(pool))
 ```
 
 ⇒ 门上的注释写着「批量的线性 runtime 每个权重重建一次（TODO-049），
-所以在这个塔看到的尺寸下，setup 比投影本身更贵」⇒ ⇒ **修 TODO-049 时，
-这道门也要一起改**（否则修好了也不会走）。
+所以在这个塔看到的尺寸下，setup 比投影本身更贵」⇒ ⇒ **那道门的前提是错的**
+（PR #342 实测：共享 runtime 省显存但不省时间）⇒ ⇒ 2026-12-16 直接把门删了，
+改成按形状判断。
 
 ⇒ **权重上传本身不是问题**：trace 的累计计数是 **115 个权重上传 115 次**
 （`static_uploads=115`、`static_upload_bytes=304 MB`）⇒ **每个权重只上传一次**
@@ -4877,7 +4915,8 @@ if crate::compute::ComputePolicy::legacy() == crate::compute::ComputePolicy::Vul
 **待做**：
 
 1. **在有独显的机器上复核**（本机只有 lavapipe ⇒ 设备的一切数字都不可信：
-   本机 `--compute vulkan` 整图 **24 s**，比 CPU 的 13.4 s 还慢）：
+   本机 `--compute auto` 整图 **24.4 s**，比 CPU 的 **12.4 s** 还慢一倍
+   —— 软件光栅化器，没有参考价值）：
    - 复核 `--compute cpu / auto / vulkan` 三档在 768×768 图上的耗时；
    - 复核**自动策略的取舍还成不成立**：pr169 记录「自动 6.3 s vs CPU 14.3 s」，
      现在 CPU 降到 13.4 s ⇒ 差距从 2.27× 变成 2.13× ⇒ **结论不变，但数字要更新**；
@@ -4890,15 +4929,39 @@ if crate::compute::ComputePolicy::legacy() == crate::compute::ComputePolicy::Vul
      （2026-12-15 在本机 lavapipe 上试过：三档 12.4 / 18.6 / 34.6 s，
      媒体 embedding 的 CPU↔设备相对 L2 0.00628 / 0.00686，
      视觉塔 6.31e-6 ⇒ 脚本本身可用，只是本机不是有独显的机器。）
-2. **TODO-049 修好后，把文本塔与音频塔上设备**（TODO-049 的原文已写明「修好后
-   文本塔与音频塔就能一起上设备」）⇒ 届时**还要把 `text.rs:260` / `audio.rs`
-   那道显式策略门改掉**（它是「auto 下留主机」的真正原因，不是运行时判断）
-   ⇒ 自动策略应按段实测选后端，而不是现在的「文本/音频一律留主机」。
-3. **严格 `--compute vulkan` 下的文本塔已经在设备上**（trace：218 次
-   `rows=260`）⇒ ⇒ **那条路径的数值要单独验**（本机 lavapipe 下整图 24 s，
-   比 CPU 的 13.4 s 还慢 ⇒ 在真 GPU 上大概率不是这个结论，但**没测过**）。
+2. ~~**TODO-049 修好后，把文本塔与音频塔上设备**~~ ⇒ **2026-12-16 已做**
+   ⇒ 两道显式策略门删掉，文本塔的注意力也上了设备（token 距离带）
+   ⇒ **注意**：TODO-049 本身仍是 HOLD ON（PR #342 的 aarch64 数据：共享
+   runtime 省了 2.14 GB 显存但没省时间）⇒ ⇒ 也就是说**这次上设备并不依赖
+   TODO-049**：真正的固定成本不是「每个权重重建 runtime」，而是**设备上只跑
+   一段、另一段留在主机**的撕裂。
+3. ~~**严格 `--compute vulkan` 下的文本塔已经在设备上，那条路径的数值要单独验**~~
+   ⇒ **2026-12-16 已做** ⇒ `tests/embeddinggemma_2_device_parity.rs`：
+   文本塔 7.74e-3（260 token）、9.03e-3（1108 token，跨过滑动窗口）、
+   音频塔 1.14e-6 ⇒ ⇒ **把滑动窗口那条带关掉的话，跨窗口的相对 L2 会从
+   9.03e-3 涨到 2.32e-1** ⇒ ⇒ 那个数**确实在测 mask**，不是空跑。
 4. **TODO-060**（设备与 CPU 在媒体路径整体差 0.0064，来源是设备 F16 matmul 舍入
-   激活而 CPU 不舍入）**未动** ⇒ 本次改动也没有动它。
+   激活而 CPU 不舍入）**未动** ⇒ 本次改动也没有动它 ⇒ ⇒ **但它的数要更新**：
+   本机（lavapipe）2026-12-16 实测媒体路径整体相对 L2：**图像 3.21e-2、
+   音频 2.02e-2** ⇒ ⇒ 之前记的 0.0064 是**另一张图**（平滑）的数
+   ⇒ ⇒ **媒体路径的最终 embedding 误差是随输入走的**，不是常数
+   ⇒ ⇒ 「最终媒体 embedding <2%」这个声明**对高频图不成立**（3.2%），
+   要么改成声明「设备路径的最终 embedding 与 CPU 差**几个百分点**」，
+   要么把误差归因查清楚（见第 6 条）。
+5. **音频塔的 conformer 注意力还在 CPU 上**（实测占音频路径 1%）⇒ ⇒ 要上设备
+   得写一个**带相对位置偏置（`q · rel_k[distance]`）+ tanh 门 + 每维 Q 缩放**
+   的新 kernel ⇒ 现有的 online kernel 一个都不支持这三样 ⇒ ⇒
+   **要新写 shader + 新接线**，不是接线问题，是算子问题。
+6. **文本塔会把输入的扰动放大约 1100×**（实测，2026-12-16）：
+   视觉塔的 soft token 相对 L2 **5.87e-6** ⇒ 同一批 token 喂给**同一个在
+   CPU 上的**文本塔 ⇒ 最终 embedding 相对 L2 **6.62e-3**
+   ⇒ ⇒ 加上文本塔自己设备路径的舍入（7.74e-3）⇒ 媒体路径最终落在
+   **1e-2 ~ 3e-2** ⇒ ⇒ **这不是设备路径的 bug，是塔的性质**（24 层双向 +
+   PLE + 均值池化）⇒ ⇒ **任何设备路径的舍入在最终向量上都是百分点级**
+   ⇒ ⇒ 「最终媒体 embedding <2%」这个声明**对高频图不成立**（3.21e-2），
+   要改成「设备路径的最终 embedding 与 CPU 差**几个百分点**」
+   ⇒ ⇒ **放大发生在哪一层还没定位**（是逐层放大还是均值池化那一步的抵消，
+   没查）⇒ 记在这里。
 
 **判据**（沿用仓库惯例，不变）：
 
@@ -4910,10 +4973,12 @@ if crate::compute::ComputePolicy::legacy() == crate::compute::ComputePolicy::Vul
 - 差距要归因到具体算子（哪个 kernel 没实现、哪段回退 CPU）。
 
 **关联**：`src/models/embeddinggemma2/{vision,text,audio}.rs`、
-`src/vulkan/ops.rs`（`AttentionRuntime`）、`shaders/glsl/attention_online*.comp`、
+`src/vulkan/ops.rs`（`AttentionRuntime`、`forward_banded`）、
+`shaders/glsl/attention_online*.glsl`、
 TODO-049、TODO-060、`tools/oracle/pr169/README.md`、
 `tools/oracle/pr169/device_recheck.sh`（上面第 1 条那条命令）、
-[`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) §4.30。
+`tests/embeddinggemma_2_device_parity.rs`、
+[`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) §4.30 与 **§4.33**。
 
 ---
 

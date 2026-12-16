@@ -2632,3 +2632,124 @@ HTTP 400 {"error":"Multimodal embedding requires --mmproj on server startup"}
 **关联**：`src/app/server/mod.rs`（`embeddings`）、
 `src/models/embeddinggemma2/mod.rs`（`compute_media_embedding`）、
 `tests/embeddinggemma_2_http.rs`。
+
+---
+
+### 4.33 EG2 的文本塔与音频塔接上设备：显式策略门换成按形状的判断，文本塔的注意力用新的「token 距离带」
+
+**要解决的问题**（[TODO.md](TODO.md) TODO-107 第 2 条）：
+文本塔与音频塔的投影在 `--compute auto` 下**留在主机**，不是因为「试了不行」，
+而是因为代码里写着
+
+```rust
+// src/models/embeddinggemma2/text.rs:260（改前）
+#[cfg(feature = "vulkan")]
+if crate::compute::ComputePolicy::legacy() == crate::compute::ComputePolicy::Vulkan
+    && self.weight.try_vulkan_rows(input, output, rows, Some(pool))
+{
+    return;
+}
+```
+
+⇒ ⇒ **门是「策略」而不是「运行时判断」** ⇒ `--compute auto` 永远不会走设备
+⇒ ⇒ 而 `--compute vulkan` 下它们**早就在设备上**（trace：218 次 `rows=260`），
+只是**没人验过那条路的数值**。
+
+**三处改动**：
+
+1. **门删掉，形状说了算**（`text.rs` / `audio.rs`）：
+   `try_vulkan_rows` 里面本来就有一道共享门
+   （`rows * n_out` 小于 `min_gpu_matmul_outputs()`（默认 16K）就不上设备，
+   CPU 策略下也拒绝）⇒ ⇒ 把外层那道显式策略门删掉之后，
+   **形状决定「上不上」，策略只决定「允不允许」** ⇒ ⇒ 与视觉塔同一套规则。
+2. **文本塔的注意力上设备**（`text.rs`）：
+   文本塔是**双向**注意力，滑动层只看 **±512 个 token** 以内的 key
+   ⇒ 设备上现有的 online kernel 只有两种 mask：`causal`，
+   以及 vit_merger 用的 **`window` × `window` 的二维 patch 网格块**
+   ⇒ ⇒ **token 距离带不是那个形状** ⇒ ⇒ 新加一种 mask：
+   push 常量第 16 个字 `band`（`0` = 没有带）。
+   - 三个 kernel 都加了：`attention_online_base.glsl`（窄）、
+     `attention_online.glsl`（宽）、`attention_online_narrow.glsl`（外部 KV）；
+   - `band` 用**固定偏移 64 字节**放在 push block 里 ⇒ 因为宽 kernel 的
+     push block 更短（没有 `q_stride` / `round_f16` / `kv_is_f16`），
+     不固定偏移的话两个 kernel 读的不是同一个字；
+   - **带还剪掉了 key 的范围**：一个 workgroup 覆盖 8（或 16）个连续 query，
+     它们能看到的 key 的并集是 `[query_base - band, query_base + GROUP + band]`
+     ⇒ ⇒ 设备上的算术量是 **O(n · band)**，与 CPU 的窗口化注意力同阶
+     ⇒ ⇒ 不是 O(n²)。
+3. **音频塔的 conformer 注意力留在 CPU** ⇒ 见下面「为什么它没上设备」。
+
+**为什么音频塔的注意力没上设备**（实测，不是拍脑袋）：
+conformer 注意力每层 **1.1 ms**（12 层 ≈ 13 ms），而整条音频路径 ≈ 1.28 s
+⇒ ⇒ **占 1%** ⇒ ⇒ 音频塔的算术量 **99% 在投影上**，而投影已经在设备上。
+它要上设备得有一个**带相对位置偏置（`q · rel_k[distance]`）+ tanh 门
++ 每维 Q 缩放**的 kernel ⇒ 现有的 online kernel 一个都不支持这三样
+⇒ ⇒ **那不是接线问题，是缺算子** ⇒ 记成 TODO-107 第 5 条。
+
+**数值**（本机 lavapipe，`tests/embeddinggemma_2_device_parity.rs`，4 项全过）：
+
+| 塔 | 形状 | 相对 L2 | cosine |
+|---|---|---|---|
+| 视觉塔 | 2304 个 patch | **6.31e-6** | 1.00000000 |
+| 文本塔 | 260 个 token（媒体路径） | **7.74e-3** | 0.99997002 |
+| 文本塔 | 1108 个 token（跨过滑动窗口） | **9.03e-3** | 0.99995995 |
+| 音频塔 | 2 s（50 行） | **1.14e-6** | 1.00000000 |
+
+**那个带是真的在起作用**（把 `band` 临时置 0 再跑同一个测试）：
+跨窗口的相对 L2 从 **9.03e-3 涨到 2.32e-1** ⇒ ⇒ 那个 9.03e-3 是在测 mask，
+不是空跑。
+
+**误差是从哪里来的**（同一个探针测的，本机）：视觉塔的 soft token 相对 L2
+**5.87e-6** ⇒ 把这批 soft token 喂给**同一个在 CPU 上的**文本塔 ⇒ 最终 embedding
+的相对 L2 **6.62e-3** ⇒ ⇒ **文本塔把输入的扰动放大了约 1100×**
+⇒ ⇒ 再加上文本塔自己设备路径的舍入（7.74e-3）⇒ ⇒ 媒体路径最终落在
+**1e-2 ~ 3e-2** ⇒ ⇒ **这不是设备路径的 bug，是这个塔的性质**
+（24 层双向 + PLE + 均值池化）⇒ ⇒ 任何设备路径的舍入在最终向量上都是
+**百分点级** ⇒ ⇒ 「最终媒体 embedding <2%」这个声明对高频图不成立
+（3.2e-2），要改成「设备路径的最终 embedding 与 CPU 差**几个百分点**」。
+
+**媒体路径整体**（CPU ↔ `--compute auto`，本机同一张图/同一段音频）：
+
+| 输入 | 改动前 | 改动后 |
+|---|---|---|
+| 768×768 图（高频） | 3.12e-2 | **3.21e-2** |
+| 768×768 图（早先那张平滑图） | 6.28e-3 | 6.89e-3 |
+| 2 s 音频 | **0.0**（逐位相同） | **2.02e-2** |
+
+⇒ ⇒ **改动没有引入新的误差**：图像那两行的误差**改动前就有**
+（视觉塔早就在设备上，误差被文本塔放大了约 5000×——这件事本身还没查清，
+记成 TODO-107 第 6 条），音频那一行是**改动前 `--compute vulkan` 就有的**
+（2.02e-2，改动前 `--compute auto` 是逐位相同的 0.0）⇒ ⇒
+**这次改动的效果是让 `auto` 吃到了设备路径本来的误差**。
+
+**耗时**（本机 lavapipe / 8 线程 / 换顺序取每档 3 次的最小值）：
+
+| 路径 | CPU | `--compute auto`（改动后） |
+|---|---|---|
+| 768×768 图 | 12.33 / 12.44 s | 24.35 / 24.50 s |
+| 2 s 音频 | 1.54 / 1.52 s | 4.00 / 4.01 s |
+
+⇒ ⇒ **本机是 lavapipe（软件 Vulkan）**，设备比 CPU 慢一倍**说明不了真 GPU 上
+是什么** ⇒ ⇒ 「上了设备之后赚不赚」这一条**仍然没测**，留在 TODO-107 第 1 条。
+
+**判据**（沿用仓库惯例）：
+
+- 数值：**声明误差界**，不声称逐位相同 ⇒ 塔级 1e-6 ~ 9e-3，
+  媒体路径整体**几个百分点**（随输入走）；
+- 性能：**同一台机器**实测三档，**不得引用别机的数字**
+  ⇒ 上面的 24 s 是**本机 lavapipe** 的数，真 GPU 的数还没测；
+- 差距要归因到具体算子 ⇒ 音频塔的注意力留 CPU 的理由是**实测占 1%**，
+  不是「没空写」。
+
+**新测试**：`tests/embeddinggemma_2_device_parity.rs`
+（视觉塔 / 文本塔 / 文本塔跨窗口 / 音频塔）、
+`src/vulkan/ops.rs` 的 `video_gpu_banded_attention_matches_the_cpu_window`
+（窄 kernel 与宽 kernel 各一组，参考实现是 CPU 的窗口本身）。
+
+**关联**：`src/models/embeddinggemma2/{text,audio}.rs`、
+`src/vulkan/ops.rs`（`AttentionRuntime::forward_banded`、
+`record_online_attention_banded`）、`src/vulkan/ops/external_kv.rs`、
+`shaders/glsl/attention_online{,_base,_narrow}.glsl`、`shaders/manifest.sha256`、
+`tests/embeddinggemma_2_device_parity.rs`、
+[TODO.md](TODO.md) TODO-107、
+[oracle README](../../tools/oracle/pr169/README.md)。

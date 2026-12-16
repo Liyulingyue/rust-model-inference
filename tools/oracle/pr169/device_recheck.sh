@@ -13,9 +13,10 @@
 #   1. the wall time of one 768x768 image under --compute cpu / auto / vulkan
 #   2. the final media embedding's CPU-vs-device relative L2 (both against the
 #      automatic policy and against the strict device mode)
-#   3. the vision tower's CPU-vs-device relative L2 (the attention's reduction
+#   3. every tower's CPU-vs-device relative L2 (the attention's reduction
 #      contract delta: the shader's compensated `add_pair` sum against the
-#      CPU's F32 FMA accumulation)
+#      CPU's F32 FMA accumulation; the text tower's numbers also carry the
+#      device's F16 matmul rounding the activations)
 #
 # usage: device_recheck.sh MODEL_GGUF [IMAGE] [ROUNDS]
 #
@@ -172,12 +173,13 @@ for mode in ("auto", "vulkan"):
 PY
 
 echo
-echo "== the vision tower's CPU-vs-device relative L2 =="
+echo "== the towers' CPU-vs-device relative L2 =="
 echo "(the attention's reduction contract: the shader's compensated add_pair"
-echo " sum against the CPU's F32 FMA accumulation)"
+echo " sum against the CPU's F32 FMA accumulation; the text tower's numbers"
+echo " also carry the device's F16 matmul rounding the activations, TODO-060)"
 RMI_EMBEDDINGGEMMA_2="$model" cargo test --profile release-fast --features vulkan \
     --test embeddinggemma_2_device_parity -- --nocapture 2>&1 |
-    grep -E "vision tower device vs cpu|test result"
+    grep -E "tower device vs cpu|text tower across the window|test result"
 
 cat <<'EOF'
 
@@ -192,9 +194,13 @@ cat <<'EOF'
       advantage grew, it did not shrink);
     - the tower's CPU-vs-device relative L2 stays in the 1e-5 range (the
       lavapipe measurement is 6.31e-6, the recorded real-GPU one 8.58e-6);
+    - the text tower's stays in the 1e-2 range (7.74e-3 over 260 tokens,
+      9.03e-3 over 1108) and the audio tower's in the 1e-6 range (1.14e-6);
     - the media embedding's CPU-vs-device relative L2 stays around 1e-2 (it is
       dominated by the device's F16 matmul rounding the activations, TODO-060,
-      not by the attention).
+      not by the attention). It is *input dependent*: 6.3e-3 over a smooth
+      image, 3.2e-2 over a high-frequency one, so a single number is not a
+      bound.
 
   If any of the three does not hold, the difference has to be attributed to a
   specific kernel before it is recorded.

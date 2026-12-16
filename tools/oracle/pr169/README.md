@@ -345,25 +345,37 @@ tools/oracle/pr169/device_recheck.sh <embeddinggemma-2 GGUF> [IMAGE] [ROUNDS]
 It builds `release-fast` + `vulkan`, times one 768x768 image under
 `--compute cpu / auto / vulkan` (the order rotates every round, and it reports
 the minimum and the median), prints the final media embedding's CPU-vs-device
-relative L2 for each device mode, and runs the device parity test for the
-vision tower's CPU-vs-device relative L2 -- the attention's reduction contract
-delta, the shader's compensated `add_pair` sum against the CPU's F32 FMA
+relative L2 for each device mode, and runs the device parity test for every
+tower's CPU-vs-device relative L2 -- the attention's reduction contract delta,
+the shader's compensated `add_pair` sum against the CPU's F32 FMA
 accumulation. On this repository's box (lavapipe) it reports 12.4 / 18.6 /
 34.6 s for the three modes, 0.00628 and 0.00686 for the media embedding, and
 6.31e-6 for the tower; the timings are the software rasteriser, not a GPU.
 
-The automatic policy keeps the text tower's and the audio tower's projections
-on the host: the batched linear runtime is rebuilt for every weight
-(TODO-049), so the setup costs more than the projections save (the media path
-runs 260 tokens and is about 0.7 s slower on the device). The vision tower's
-projections and its attention do take the device either way.
+The text tower's and the audio tower's projections now take the device under
+the automatic policy as well (2026-12-16): the explicit policy gate is gone,
+and the shared shape rule inside `try_vulkan_rows` decides -- the shape has to
+be big enough to pay for the dispatch, and the policy only says whether the
+device is allowed at all. The text tower's attention takes the device too, with
+a new token-distance band mask (the sliding layers see the keys within 512
+tokens of the query, in both directions); the audio tower's conformer attention
+stays on the host, because it measures 1% of the audio path's arithmetic
+(1.1 ms per layer over 12 layers) and the kernel it would need -- a relative
+position bias with a tanh gate -- does not exist.
 
-The device and the CPU still differ on the media path as a whole (relative L2
-0.0064, cosine 0.99998, down from 0.0333 before this change). The remainder
-is not in the attention: the device's F16 matmul rounds the activations to F16
-(ggml parity) while the CPU's F16 kernel converts only the weights and keeps
-the activations in F32, so the CPU path is the more precise of the two. See
-TODO-060.
+The towers' measured CPU-vs-device relative L2 (lavapipe, this host): the
+vision tower 6.31e-6, the text tower 7.74e-3 over 260 tokens and 9.03e-3 over
+1108, the audio tower 1.14e-6. The text tower's number is the device's F16
+matmul rounding the activations (TODO-060); the band's own contribution is
+checked by turning the band off, which sends the 1108-token case to 2.32e-1.
+
+The device and the CPU still differ on the media path as a whole. The
+remainder is not in the attention: the device's F16 matmul rounds the
+activations to F16 (ggml parity) while the CPU's F16 kernel converts only the
+weights and keeps the activations in F32, so the CPU path is the more precise
+of the two. See TODO-060. The final media embedding's relative L2 is
+*input dependent*: 6.28e-3 over a smooth image, 3.12e-2 over a high-frequency
+one, so the figure is not a bound.
 
 The focused Qwen3.5 run excludes the previously failing
 `qwen35_config_rejects_invalid_tensor_dimensions`. The NEON LayerNorm stride bug
