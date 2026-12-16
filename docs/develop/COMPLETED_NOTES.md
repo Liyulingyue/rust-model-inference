@@ -2676,7 +2676,14 @@ down 投影改读 `up_buf` —— llama 的 Gemma-2 分支也是这个约定）�
 - **剩下的 279.7 ms/层**（三个 matmul）在 100–125 GFLOPS，离 AVX2 理论峰值还有距离，
   但这台机器没有 AVX-512 ⇒ 要再快只能换 kernel ⇒ **低优先级**。
 - **文本塔的激活也是串行的**（`text.rs`），但只有 280 token × 2048 ≈ 57 万元素/层
-  ⇒ **不值得**；音频塔的帧数待测 ⇒ **先测再决定**。
+  ⇒ **不值得**。
+- **音频塔的激活也是串行的**（`audio.rs`，**两处**：conformer FFN 的 SiLU 与
+  lconv1d 后的 SiLU）⇒ **2026-12-15 实测**：2 s 单声道片段 ⇒ 32000 采样 ⇒ 199 个
+  mel 帧 ⇒ 两层 stride-2 下采样 ⇒ **50 行** ⇒ conformer FFN 的 SiLU 是
+  50 × 4096 × 12 = **246 万**个元素（**4.60 ms** 串行，**1.63 ms** 上池），
+  lconv1d 的是 61 万个（≈ 1.2 ms）⇒ ⇒ **上池只省 ~4 ms**，而**整条音频路径本机
+  1.28 s** ⇒ ⇒ **0.3%** ⇒ ⇒ **不做** ⇒ ⇒ **EG2 三个塔里只有视觉塔的 FFN 激活值得
+  上池**（因为它的行数是 2304 而不是 50）。
 
 **关联**：`src/models/embeddinggemma2/vision.rs`（Step h 的 GeGLU）、
 `src/ops/activation/gelu.rs`（`gelu_mul_inplace` / `gelu_mul_approx_inplace`）、
@@ -2894,3 +2901,179 @@ update 的部分失败**（`sudo apt-get update || true`），并且**装完立�
 ⇒ 同理，**看失败的那几行属于哪个 step**：装包、编译、跑测试，是三种不同的病，
 药也不同（重跑 / 修依赖 / 改代码）。**先定位到 step，再决定改不改代码。**
 
+---
+
+### 4.37 EG2 的文本塔与音频塔接上设备：显式策略门换成按形状的判断，文本塔的注意力用新的「token 距离带」
+
+**测的是哪块卡**：本机（x86_64 / 18 核）**没有独显**，但**有 Intel 核显**
+（`Intel(R) Graphics (MTL)`，Meteor Lake）⇒ ⇒ 本节的数字全部测在**核显**上
+（`lavapipe` 也装着，是 CI 用的那个 ICD；下面的数字**不是**它的）。
+⇒ ⇒ **核显是真实硬件** ⇒ ⇒ 「设备比 CPU 慢」这个结论在这台机器上是**硬件结论**，
+不是软件光栅化器的结论 ⇒ ⇒ 唯一的例外是：**每次 dispatch 的固定成本极高**
+（实测 ≈22 ms，见下），这是核显与独显最大的差别。
+
+**要解决的问题**（[TODO.md](TODO.md) TODO-107 第 2 条）：
+文本塔与音频塔的投影在 `--compute auto` 下**留在主机**，不是因为「试了不行」，
+而是因为代码里写着
+
+```rust
+// src/models/embeddinggemma2/text.rs:260（改前）
+#[cfg(feature = "vulkan")]
+if crate::compute::ComputePolicy::legacy() == crate::compute::ComputePolicy::Vulkan
+    && self.weight.try_vulkan_rows(input, output, rows, Some(pool))
+{
+    return;
+}
+```
+
+⇒ ⇒ **门是「策略」而不是「运行时判断」** ⇒ `--compute auto` 永远不会走设备
+⇒ ⇒ 而 `--compute vulkan` 下它们**早就在设备上**（trace：218 次 `rows=260`），
+只是**没人验过那条路的数值**。
+
+**三处改动**（加上第四处：两种策略的语义）：
+
+1. **门删掉，形状说了算**（`text.rs` / `audio.rs`）：
+   `try_vulkan_rows` 里面本来就有一道共享门
+   （`rows * n_out` 小于 `min_gpu_matmul_outputs()`（默认 16K）就不上设备，
+   CPU 策略下也拒绝）⇒ ⇒ 把外层那道显式策略门删掉之后，
+   **形状决定「上不上」，策略只决定「允不允许」** ⇒ ⇒ 与视觉塔同一套规则。
+2. **文本塔的注意力上设备**（`text.rs`）：
+   文本塔是**双向**注意力，滑动层只看 **±512 个 token** 以内的 key
+   ⇒ 设备上现有的 online kernel 只有两种 mask：`causal`，
+   以及 vit_merger 用的 **`window` × `window` 的二维 patch 网格块**
+   ⇒ ⇒ **token 距离带不是那个形状** ⇒ ⇒ 新加一种 mask：
+   push 常量第 16 个字 `band`（`0` = 没有带）。
+   - 三个 kernel 都加了：`attention_online_base.glsl`（窄）、
+     `attention_online.glsl`（宽）、`attention_online_narrow.glsl`（外部 KV）；
+   - `band` 用**固定偏移 64 字节**放在 push block 里 ⇒ 因为宽 kernel 的
+     push block 更短（没有 `q_stride` / `round_f16` / `kv_is_f16`），
+     不固定偏移的话两个 kernel 读的不是同一个字；
+   - **带还剪掉了 key 的范围**：一个 workgroup 覆盖 8（或 16）个连续 query，
+     它们能看到的 key 的并集是 `[query_base - band, query_base + GROUP + band]`
+     ⇒ ⇒ 设备上的算术量是 **O(n · band)**，与 CPU 的窗口化注意力同阶
+     ⇒ ⇒ 不是 O(n²)。
+3. **音频塔的 conformer 注意力留在 CPU** ⇒ 见下面「为什么它没上设备」。
+4. **两种策略的语义分开**（`src/compute/mod.rs` 的
+   `ComputePolicy::shape_pays_for_dispatch`、`src/ops/kernel/vulkan.rs` 的
+   `try_matmul`、`text.rs` 的注意力门）：
+   - `--compute vulkan`（强制）⇒ **接线的都走 GPU** ⇒ 尺寸门**不适用**
+     （门是「自动策略的判断」，不是强制策略的）；
+   - `--compute auto`（自动）⇒ **按经验一部分走 GPU 一部分走 CPU**
+     ⇒ 尺寸门（`rows * n_out` ≥ `min_gpu_matmul_outputs()`）说了算。
+
+   ⇒ ⇒ 改前这两者是**同一套规则**（尺寸门对谁都适用）⇒ ⇒ 现在
+   **`--compute vulkan` 下 trace 里一次 `gate-rejected` 都没有**
+   （短提示的文本塔：24 层的注意力全部在设备上），
+   而 `--compute auto` 下短提示仍然留在主机 ⇒ ⇒ **这就是两种策略的区别**。
+
+   ⇒ **还留着一道门，那道门两种策略都适用**：kernel 自己的
+   `rows < 4`（一行是 GEMV，设备上那次提交比 CPU 贵一个量级 ——
+   YuE2 的 lm_head 2048×184704 实测设备 ~70 ms vs CPU ~8 ms）
+   ⇒ ⇒ 所以 3 个 token 的提示在强制模式下是**注意力在设备、投影在 CPU**
+   （新测试 `the_forced_policy_takes_the_text_tower_even_when_it_is_small`
+   数的就是那 24 次提交）⇒ ⇒ 这道门不是「赚不赚」的判断，是 kernel 的形状问题。
+
+   ⇒ ⇒ **这条规则本身要重新讨论**：`auto` 的判据（现在按形状）与这次改动
+   对**全仓库**「什么时候上设备」规则的影响，都记在
+   [TODO.md](TODO.md) TODO-109 ⇒ **当前合进去的版本没有恶劣影响**
+   （默认的 CPU 路径逐位不变），但那条规则每个模型都在吃，值得单独评估一次。
+
+**为什么音频塔的注意力没上设备**（实测，不是拍脑袋）：
+conformer 注意力每层 **1.1 ms**（12 层 ≈ 13 ms），而整条音频路径 ≈ 1.28 s
+⇒ ⇒ **占 1%** ⇒ ⇒ 音频塔的算术量 **99% 在投影上**，而投影已经在设备上。
+它要上设备得有一个**带相对位置偏置（`q · rel_k[distance]`）+ tanh 门
++ 每维 Q 缩放**的 kernel ⇒ 现有的 online kernel 一个都不支持这三样
+⇒ ⇒ **那不是接线问题，是缺算子** ⇒ 记成 TODO-107 第 5 条。
+
+**数值**（本机 **Intel 核显**，`tests/embeddinggemma_2_device_parity.rs`，4 项全过）：
+
+| 塔 | 形状 | 相对 L2 | cosine |
+|---|---|---|---|
+| 视觉塔 | 2304 个 patch | **6.31e-6** | 1.00000000 |
+| 文本塔 | 260 个 token（媒体路径） | **7.74e-3** | 0.99997002 |
+| 文本塔 | 1108 个 token（跨过滑动窗口） | **9.03e-3** | 0.99995995 |
+| 音频塔 | 2 s（50 行） | **1.53e-6** | 1.00000000 |
+
+⇒ 音频塔那个数从 1.14e-6 变成 1.53e-6，是因为**强制模式现在连小投影也走设备**
+（13 行 × 1024 的 `relative_k_proj` 以前被尺寸门挡住）⇒ ⇒ 那是「强制 = 都走设备」
+这条语义的直接结果，不是新误差。
+
+**那个带是真的在起作用**（把 `band` 临时置 0 再跑同一个测试）：
+跨窗口的相对 L2 从 **9.03e-3 涨到 2.32e-1** ⇒ ⇒ 那个 9.03e-3 是在测 mask，
+不是空跑。
+
+**误差是从哪里来的**（同一个探针测的，本机）：视觉塔的 soft token 相对 L2
+**5.87e-6** ⇒ 把这批 soft token 喂给**同一个在 CPU 上的**文本塔 ⇒ 最终 embedding
+的相对 L2 **6.62e-3** ⇒ ⇒ **文本塔把输入的扰动放大了约 1100×**
+⇒ ⇒ 再加上文本塔自己设备路径的舍入（7.74e-3）⇒ ⇒ 媒体路径最终落在
+**1e-2 ~ 3e-2** ⇒ ⇒ **这不是设备路径的 bug，是这个塔的性质**
+（24 层双向 + PLE + 均值池化）⇒ ⇒ 任何设备路径的舍入在最终向量上都是
+**百分点级** ⇒ ⇒ 「最终媒体 embedding <2%」这个声明对高频图不成立
+（3.2e-2），要改成「设备路径的最终 embedding 与 CPU 差**几个百分点**」。
+
+**媒体路径整体**（CPU ↔ `--compute auto`，本机同一张图/同一段音频）：
+
+| 输入 | 改动前 | 改动后 |
+|---|---|---|
+| 768×768 图（高频） | 3.12e-2 | **3.21e-2** |
+| 768×768 图（早先那张平滑图） | 6.28e-3 | 6.89e-3 |
+| 2 s 音频 | **0.0**（逐位相同） | **2.02e-2** |
+
+⇒ ⇒ **改动没有引入新的误差**：图像那两行的误差**改动前就有**
+（视觉塔早就在设备上，误差被文本塔放大了约 5000×——这件事本身还没查清，
+记成 TODO-107 第 6 条），音频那一行是**改动前 `--compute vulkan` 就有的**
+（2.02e-2，改动前 `--compute auto` 是逐位相同的 0.0）⇒ ⇒
+**这次改动的效果是让 `auto` 吃到了设备路径本来的误差**。
+
+**耗时**（本机 **Intel 核显** / 8 线程 / 换顺序取每档 3 次的最小值）：
+
+| 路径 | CPU | `--compute auto` | `--compute vulkan` |
+|---|---|---|---|
+| 768×768 图 | **12.42 / 12.76 s** | 22.75 / 23.75 s | 23.36 / 23.68 s |
+| 2 s 音频 | **1.53 / 1.53 s** | 3.94 / 3.94 s | 4.11 / 4.25 s |
+| 文本塔单独（260 token） | **1.89 s** | 6.78 s | 6.69 s |
+
+⇒ ⇒ **核显上设备路径比 CPU 慢 1.8×（媒体路径）/ 3.6×（文本塔单独）**
+⇒ ⇒ 而且**不是启动成本**：常驻服务端（`--compute auto`）连续 4 个请求是
+21.5 / 21.9 / 22.3 / 22.6 s（CPU 服务端是 12.0 / 12.0 / 12.2 s）
+⇒ ⇒ **每次请求都付一遍**。
+
+**为什么慢：每次 dispatch 的固定成本 ≈22 ms**。文本塔的 218 次小投影
+（每次 260×512×512 ≈ 136 MFLOP）在核显上比 CPU 多花 4.9 s
+⇒ ⇒ **4.9 s / 218 ≈ 22 ms 每次 dispatch**，而这 218 次的实际算术量
+在 CPU 上只有 218 × 1.4 ms ≈ 0.3 s
+⇒ ⇒ **核显上的设备路径是「每提交一次要 22 ms」的形状**
+⇒ ⇒ 视觉塔那 113 次**大**投影（每次 2304×768×768 ≈ 2.7 GFLOP）就刚好打平
+⇒ ⇒ ⇒ **门槛该按「每次 dispatch 的工作量」定，不该按「输出元素个数」定**：
+核显上一次 dispatch 要覆盖 22 ms ⇒ 需要 **~2 GFLOP**；
+独显上一次 dispatch 的提交成本约 20 µs ⇒ 需要 **~2 MFLOP**
+⇒ ⇒ **同一条规则在两种卡上差 1000×** ⇒ 记成 TODO-107 第 7 条。
+
+⇒ ⇒ 「上了设备之后赚不赚」这一条现在**在本机核显上有答案了：赚不到**
+⇒ ⇒ **但那是核显的答案**：pr169 在**另一台真独显**上记录的是
+「自动 6.3 s vs CPU 14.3 s」（设备快 2.3×，那时只有视觉塔在设备上）
+⇒ ⇒ **独显上文本塔的设备路径仍然没测** ⇒ 留在 TODO-107 第 1 条。
+
+**判据**（沿用仓库惯例）：
+
+- 数值：**声明误差界**，不声称逐位相同 ⇒ 塔级 1e-6 ~ 9e-3，
+  媒体路径整体**几个百分点**（随输入走）；
+- 性能：**同一台机器**实测三档，**不得引用别机的数字**
+  ⇒ 上面的 12.4 / 22.8 / 23.4 s 是**本机 Intel 核显**的数
+  ⇒ **独显的数还没测**（pr169 在另一台真独显上记的是视觉塔那一半：6.3 s vs 14.3 s）；
+- 差距要归因到具体算子 ⇒ 核显上慢 1.8× 的原因是**每次 dispatch ≈22 ms 的固定
+  成本**（文本塔 218 次小投影），不是算子慢 ⇒ 音频塔的注意力留 CPU 的理由是
+  **实测占 1%**，不是「没空写」。
+
+**新测试**：`tests/embeddinggemma_2_device_parity.rs`
+（视觉塔 / 文本塔 / 文本塔跨窗口 / 音频塔）、
+`src/vulkan/ops.rs` 的 `video_gpu_banded_attention_matches_the_cpu_window`
+（窄 kernel 与宽 kernel 各一组，参考实现是 CPU 的窗口本身）。
+
+**关联**：`src/models/embeddinggemma2/{text,audio}.rs`、
+`src/vulkan/ops.rs`（`AttentionRuntime::forward_banded`、
+`record_online_attention_banded`）、`src/vulkan/ops/external_kv.rs`、
+`shaders/glsl/attention_online{,_base,_narrow}.glsl`、`shaders/manifest.sha256`、
+`tests/embeddinggemma_2_device_parity.rs`、
+[TODO.md](TODO.md) TODO-107、
+[oracle README](../../tools/oracle/pr169/README.md)。

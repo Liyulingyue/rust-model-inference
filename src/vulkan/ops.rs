@@ -4202,6 +4202,102 @@ mod video_gpu_tests {
 
     #[test]
     #[ignore = "requires a Vulkan device"]
+    fn video_gpu_banded_attention_matches_the_cpu_window() {
+        // The band is the mask a sliding-window text tower applies: query
+        // `p` sees the keys within `band` tokens of it, on both sides. The
+        // reference is the CPU window itself -- the same rows, the same
+        // softmax, the same weighted sum -- so the check is against the
+        // result the tower produces, not against another device run.
+        fn banded_reference(
+            query: &[f32],
+            key: &[f32],
+            value: &[f32],
+            spec: AttentionSpec,
+            band: usize,
+        ) -> Vec<f32> {
+            let group = spec.query_heads / spec.key_value_heads;
+            let mut output = vec![0.0f32; query.len()];
+            for query_token in 0..spec.query_tokens {
+                let first = query_token.saturating_sub(band);
+                let last = (query_token + band + 1).min(spec.key_tokens);
+                for query_head in 0..spec.query_heads {
+                    let key_head = query_head / group;
+                    let query_start = (query_token * spec.query_heads + query_head) * spec.head_dim;
+                    let mut scores = Vec::with_capacity(last - first);
+                    for key_token in first..last {
+                        let key_start =
+                            (key_token * spec.key_value_heads + key_head) * spec.head_dim;
+                        let mut score = 0.0f32;
+                        for d in 0..spec.head_dim {
+                            score += query[query_start + d] * key[key_start + d];
+                        }
+                        scores.push(score * spec.scale);
+                    }
+                    let mut maximum = f32::NEG_INFINITY;
+                    for score in &scores {
+                        maximum = maximum.max(*score);
+                    }
+                    let mut total = 0.0f32;
+                    for score in &mut scores {
+                        *score = (*score - maximum).exp();
+                        total += *score;
+                    }
+                    let out_start = (query_token * spec.query_heads + query_head) * spec.head_dim;
+                    for (offset, score) in scores.iter().enumerate() {
+                        let key_start = (first + offset) * spec.key_value_heads * spec.head_dim
+                            + key_head * spec.head_dim;
+                        for d in 0..spec.head_dim {
+                            output[out_start + d] += score / total * value[key_start + d];
+                        }
+                    }
+                }
+            }
+            output
+        }
+
+        let context = crate::vulkan::leaked_test_context();
+        // The narrow kernel (head_dim 128) and the wide one (head_dim 256)
+        // take the band through different code, so both are checked.
+        for (head_dim, band) in [(128usize, 3usize), (256, 5), (256, 64)] {
+            let tokens = 40;
+            let spec = AttentionSpec {
+                query_tokens: tokens,
+                key_tokens: tokens,
+                query_heads: 4,
+                key_value_heads: 2,
+                head_dim,
+                causal: false,
+                scale: 1.0,
+            };
+            let q: Vec<f32> = (0..tokens * 4 * head_dim)
+                .map(|i| (i as f32 * 0.17).sin() * 3.0)
+                .collect();
+            let k: Vec<f32> = (0..tokens * 2 * head_dim)
+                .map(|i| (i as f32 * 0.31).cos() * 3.0)
+                .collect();
+            let v: Vec<f32> = (0..k.len()).map(|i| (i as f32 * 0.13).sin()).collect();
+            let mut runtime = AttentionRuntime::new(context, (q.len(), k.len())).unwrap();
+            let mut actual = vec![0.0; q.len()];
+            runtime
+                .forward_banded(&q, &k, &v, &mut actual, spec, band as u32)
+                .unwrap();
+            let _scope = crate::core::thread_pool::ComputePool::disable_gpu_matmul_for_scope();
+            let expected = banded_reference(&q, &k, &v, spec, band);
+            let error = actual
+                .iter()
+                .zip(&expected)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            eprintln!("banded attention head_dim={head_dim} band={band} max_abs={error}");
+            assert!(
+                error < 1e-4,
+                "head_dim={head_dim} band={band} max_abs={error}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan device"]
     fn video_gpu_wide_vae_attention_matches_cpu() {
         let context = crate::vulkan::leaked_test_context();
         let spec = AttentionSpec {
@@ -4365,7 +4461,7 @@ impl AttentionRuntime {
                 query_tokens: query.len() / row_width,
                 ..spec
             };
-            self.forward_tile(query, k, v, target, spec, (0, 0), index == 0)?;
+            self.forward_tile(query, k, v, target, spec, (0, 0), 0, index == 0)?;
         }
         Ok(())
     }
@@ -4384,7 +4480,34 @@ impl AttentionRuntime {
         window: u32,
         grid: u32,
     ) -> Result<(), VulkanError> {
-        self.forward_tile(q, k, v, output, spec, (window, grid), true)
+        self.forward_tile(q, k, v, output, spec, (window, grid), 0, true)
+    }
+
+    /// Bidirectional attention with a token-distance band: query `p` sees the
+    /// keys within `band` tokens of it, on both sides.
+    ///
+    /// This is the mask a sliding-window text tower applies, and it is not
+    /// the block-diagonal mask of `forward_windowed`: the band follows the
+    /// token distance, not the patch grid. `band == 0` is full attention.
+    ///
+    /// The queries and the keys are the same sequence -- the band is a
+    /// distance between two rows of one sequence -- so the caller has to
+    /// give the same count for both.
+    pub(crate) fn forward_banded(
+        &mut self,
+        q: &[f32],
+        k: &[f32],
+        v: &[f32],
+        output: &mut [f32],
+        spec: crate::ops::nn::AttentionSpec,
+        band: u32,
+    ) -> Result<(), VulkanError> {
+        if spec.query_tokens != spec.key_tokens {
+            return Err(VulkanError::UnsupportedShape(
+                "a banded attention is a distance inside one sequence".into(),
+            ));
+        }
+        self.forward_tile(q, k, v, output, spec, (0, 0), band, true)
     }
 
     fn forward_tile(
@@ -4395,6 +4518,7 @@ impl AttentionRuntime {
         output: &mut [f32],
         spec: crate::ops::nn::AttentionSpec,
         (window, grid): (u32, u32),
+        band: u32,
         upload_kv: bool,
     ) -> Result<(), VulkanError> {
         let q_len = product(
@@ -4422,7 +4546,7 @@ impl AttentionRuntime {
             self.ops.write_f32(self.k, k)?;
             self.ops.write_f32(self.v, v)?;
         }
-        self.ops.record_online_attention(
+        self.ops.record_online_attention_banded(
             &commands,
             self.q,
             self.k,
@@ -4431,6 +4555,7 @@ impl AttentionRuntime {
             spec,
             window,
             grid,
+            band,
             spec.query_heads * spec.head_dim,
             false,
             false,
@@ -4459,7 +4584,32 @@ impl Qwen3Ops<'_> {
         kv_is_f16: bool,
     ) -> Result<(), VulkanError> {
         self.record_online_attention_impl(
-            commands, q, k, v, output, spec, window, grid, q_stride, round_f16, kv_is_f16, None,
+            commands, q, k, v, output, spec, window, grid, 0, q_stride, round_f16, kv_is_f16, None,
+        )
+    }
+
+    /// The same attention with a token-distance band: query `p` sees the keys
+    /// within `band` tokens of it, on both sides. `band == 0` is the full
+    /// mask of `record_online_attention`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_online_attention_banded(
+        &self,
+        commands: &TokenCommands<'_>,
+        q: ArenaRegion,
+        k: ArenaRegion,
+        v: ArenaRegion,
+        output: ArenaRegion,
+        spec: crate::ops::nn::AttentionSpec,
+        window: u32,
+        grid: u32,
+        band: u32,
+        q_stride: usize,
+        round_f16: bool,
+        kv_is_f16: bool,
+    ) -> Result<(), VulkanError> {
+        self.record_online_attention_impl(
+            commands, q, k, v, output, spec, window, grid, band, q_stride, round_f16, kv_is_f16,
+            None,
         )
     }
 
@@ -4474,6 +4624,7 @@ impl Qwen3Ops<'_> {
         spec: crate::ops::nn::AttentionSpec,
         window: u32,
         grid: u32,
+        band: u32,
         q_stride: usize,
         round_f16: bool,
         kv_is_f16: bool,
@@ -4520,6 +4671,10 @@ impl Qwen3Ops<'_> {
             || !spec.scale.is_finite()
             || (spec.causal && spec.query_tokens > spec.key_tokens)
             || (window != 0 && (grid == 0 || grid < window))
+            // The band is a distance between two rows of one sequence, so it
+            // only means something when the queries and the keys are the
+            // same sequence.
+            || (band != 0 && spec.query_tokens != spec.key_tokens)
         {
             return Err(VulkanError::UnsupportedShape(
                 "invalid online attention geometry".into(),
@@ -4579,6 +4734,10 @@ impl Qwen3Ops<'_> {
             as_u32(q_stride, "attention Q stride")?,
             u32::from(round_f16),
             u32::from(kv_is_f16),
+            // The band sits at word 16 in every kernel that shares this push
+            // array: the narrow kernel reaches it after the F16 flags, and
+            // the wide kernel reads it at the same offset.
+            band,
         ];
         // The external kernel is the narrow one: sixteen queries per group,
         // whatever the device could afford for the internal kernels.
@@ -8839,6 +8998,9 @@ impl<'a> Qwen3Ops<'a> {
                 0, // full attention window
                 1, // unused spatial grid width
                 gate_word,
+                // The token-distance band. The gated wide kernel reads it at
+                // word 14, and Qwen3.5's attention is causal without one.
+                0,
             ];
             let grid = row_dispatch(rows.div_ceil(8), q_heads, &self.context.limits)?;
             self.record_linear_dispatch(

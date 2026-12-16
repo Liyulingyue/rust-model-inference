@@ -30,6 +30,14 @@ layout(push_constant) uniform PC {
     uint round_f16;
     /// Nonzero when the K and V caches hold F16 values packed two per word.
     uint kv_is_f16;
+    /// The token-distance band: a query sees the keys within `band` tokens of
+    /// it, in both directions. `0` is no band, and the mask is then the
+    /// `window x window` block of the patch grid above.
+    ///
+    /// The offset is fixed so every kernel that shares this push array reads
+    /// the band from the same word: the wide kernel leaves the words between
+    /// the grid and the band empty.
+    layout(offset = 64) uint band;
 } pc;
 const uint WARPS = uint(ONLINE_WARPS);
 const uint QUERIES = uint(ONLINE_QUERIES);
@@ -65,6 +73,15 @@ void main() {
     uint slice = warp * QUERIES;
     uint query_base = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * GROUP
         + slice;
+    /// The first query of the workgroup. The warps of a workgroup share one
+    /// staged copy of the keys, so the keys a workgroup reads are the union
+    /// of the bands of its queries.
+    uint group_base = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * GROUP;
+    /// The keys a banded workgroup reads. The keys outside the range are
+    /// invisible to every query of the workgroup, so the softmax does not
+    /// see them either.
+    uint key_begin = pc.band == 0u ? 0u : (group_base > pc.band ? group_base - pc.band : 0u);
+    uint key_end = pc.band == 0u ? pc.keys : min(pc.keys, group_base + GROUP + pc.band);
     uint head = gl_WorkGroupID.z;
     uint kv_head = head / (pc.q_heads / pc.kv_heads);
     for (uint i = lane; i < QUERIES * 128u; i += 32u) {
@@ -86,14 +103,14 @@ void main() {
     vec4 output_value[QUERIES];
     for (uint q = 0u; q < QUERIES; q++) output_value[q] = vec4(0.0);
     barrier();
-    for (uint start = 0u; start < pc.keys; start += 32u) {
-        uint live = min(32u, pc.keys - start);
+    for (uint start = key_begin; start < key_end; start += 32u) {
+        uint live = min(32u, key_end - start);
         for (uint i = tid; i < 1024u; i += LOCAL) {
             uint d = i / 8u;
             uint key = start + (i % 8u) * 4u;
             vec4 value = vec4(0.0);
             for (uint j = 0u; j < 4u; j++) {
-                if (key + j < pc.keys && d < pc.dim) {
+                if (key + j < key_end && d < pc.dim) {
                     uint element = ((key + j) * pc.kv_heads + kv_head) * pc.dim + d;
                     float key_value = pc.kv_is_f16 != 0u
                         ? f16_half(arena.data[pc.k_word + element / 2u], element)
@@ -125,9 +142,11 @@ void main() {
             bool in_window = pc.window == 0u
                 || ((query_row / pc.grid) / pc.window == (key_row / pc.grid) / pc.window
                     && ((query_row % pc.grid) / pc.window == (key_row % pc.grid) / pc.window));
+            bool in_band = pc.band == 0u
+                || (query_row > key_row ? query_row - key_row : key_row - query_row) <= pc.band;
             bool visible = key < live && query_row < pc.queries
                 && (pc.causal == 0u || key_row <= query_row + pc.keys - pc.queries)
-                && in_window;
+                && (pc.band != 0u ? in_band : in_window);
             scores[slice + query][key] = visible ? score[q][d] * pc.scale : -3.402823466e38;
         }
         barrier();
@@ -140,7 +159,7 @@ void main() {
             uint d = (i % 32u) * 4u;
             vec4 value = vec4(0.0);
             for (uint j = 0u; j < 4u; j++) {
-                if (key < pc.keys && d + j < pc.dim) {
+                if (key < key_end && d + j < pc.dim) {
                     uint element = (key * pc.kv_heads + kv_head) * pc.dim + d + j;
                     value[j] = pc.kv_is_f16 != 0u
                         ? f16_half(arena.data[pc.v_word + element / 2u], element)
