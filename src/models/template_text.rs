@@ -16,7 +16,10 @@ pub(crate) fn for_arch(arch: &str) -> Option<&'static dyn TemplateText> {
         .find_map(|&(name, model)| (arch == name).then_some(model))
 }
 
-const MODELS: &[(&str, &dyn TemplateText)] = &[];
+const MODELS: &[(&str, &dyn TemplateText)] = &[(
+    super::minicpm5_moe::ARCH,
+    &super::minicpm5_moe::TEMPLATE_TEXT,
+)];
 
 pub(crate) fn supports_ranked_sampling(arch: &str) -> bool {
     for_arch(arch).is_some_and(TemplateText::supports_ranked_sampling)

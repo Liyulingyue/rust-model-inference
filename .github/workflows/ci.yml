@@ -496,6 +496,14 @@ jobs:
             sigmoid_moe_route_handles_ties_and_sticky_invalid_rows \
             parallel_q8_k_keeps_first_signed_maximum_and_zero_blocks \
             native_activations_bound_q8_reconstruction_and_swiglu_error
+      - name: MiniCPM5 resident operators on Lavapipe
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_DRIVER_FILES"
+          cargo test --locked --features vulkan --lib -- --ignored --test-threads=1 \
+            resident_gated_moe_matches_cpu_for_chunked_prefill_and_decode \
+            expert_window_reuses_one_layer_without_leaking_ranks_or_kv \
+            device_sampling_matches_model_sampler_and_preserves_replay_logits
       - name: Idol device attention agrees with the CPU kernel on Lavapipe
         run: |
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
