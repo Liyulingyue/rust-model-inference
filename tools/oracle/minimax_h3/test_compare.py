@@ -58,6 +58,45 @@ class ComparisonTest(unittest.TestCase):
                 with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
                     measurements({key: np.asarray([32, 8251])}, oracle, source)
 
+    def test_source_checks_geometry_and_generated_noise_but_allows_vae_differences(self):
+        with tempfile.TemporaryDirectory() as directory:
+            oracle = Path(directory)
+            source = oracle / "source"
+            source.mkdir()
+            for key, size in (("initial.audio", 37 * 64), ("initial.video", 7 * 96), ("positions", 3)):
+                with self.subTest(key=key):
+                    baseline = np.ones(2 * size, dtype="<f4")
+                    baseline.tofile(oracle / f"{key}.f32")
+                    other = baseline.copy()
+                    if key != "positions":
+                        other[:size] *= -1  # Frozen conditioning can reflect a different VAE precision.
+                    other[-size:] += 1e-6
+                    other.tofile(source / f"{key}.f32")
+                    self.assertTrue(measurements({key: baseline}, oracle, source)[key]["ok"])
+                    other[-size:] *= -1
+                    other.tofile(source / f"{key}.f32")
+                    with self.assertRaisesRegex(ValueError, key):
+                        measurements({key: baseline}, oracle, source)
+
+    def test_generated_storage_loss_is_reported_without_gating_same_weight_parity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            oracle = Path(directory)
+            source = oracle / "source"
+            source.mkdir()
+            key = "latents.video.0"
+            size = 7 * 96
+            baseline = np.ones(8 * size, dtype="<f4")
+            baseline.tofile(oracle / f"{key}.f32")
+            other = baseline.copy()
+            other[-size:] *= -1
+            other.tofile(source / f"{key}.f32")
+            result = measurements({key: baseline}, oracle, source)[key]
+            self.assertTrue(result["ok"])
+            loss = result["storage_delta"]
+            self.assertLess(loss["rel_rmse"], 1)
+            self.assertGreater(loss["generated"]["rel_rmse"], 1.99)
+            self.assertNotIn("ok", loss["generated"])
+
     def test_frozen_references_cannot_mask_an_error_in_the_generated_rows(self):
         with tempfile.TemporaryDirectory() as directory:
             oracle = Path(directory)

@@ -123,12 +123,29 @@ for backend in cpu auto vulkan; do
   for entry in cli http; do
     "$PY" -m tools.oracle.minimax_h3.exercise \
       --model "$H3_DIT" --oracle "$CASE" --entry "$entry" --compute "$backend" \
-      --threads 8 --out "$OUT/t2va-$backend-$entry" || exit 1
+      --threads 8 --out "$OUT/t2va-$FMT-$backend-$entry" || exit 1
   done
 done
 ```
 
 `exercise` 读取 `joint --end-to-end` 产生的 `case.json`，将其中的分区和精度与首片 GGUF 元数据核对，并检查架构、分片序号与总数。然后运行真实 CLI 或只监听本机的临时 HTTP 服务器。每次使用新目录，写入 `out.log`、`trace.jsonl`、各检查点、`clip.mp4` 和 `result.json`。HTTP 每次先验证模型名、尺寸、流式请求和本地路径四项错误，再只发送一次有效请求。混合参考需先运行 `"$PY" -m tools.oracle.minimax_h3.media --out "$CASE"` 补齐无损媒体。两个入口都可以用 `--source 目录` 另报源权重相对 GGUF 的误差。
+
+将 `FMT` 改为目标格式后需要同步更新模型首片和对照目录。默认调度对照将 `--steps 2` 改为 `--steps 30`，执行 29 次联合 DiT。Ref2VA 的单图对照可独立运行以下命令。
+
+```sh
+CASE="$OUT/image-$FMT"
+REF_MODEL="$ROOT/gguf/minimax-h3-ref2va-$FMT-00001-of-00027.gguf"
+ref joint --variant ref2va --reference image --out "$CASE" --steps 2 --end-to-end
+for backend in cpu auto vulkan; do
+  for entry in cli http; do
+    "$PY" -m tools.oracle.minimax_h3.exercise \
+      --model "$REF_MODEL" --oracle "$CASE" --entry "$entry" --compute "$backend" \
+      --threads 8 --out "$OUT/image-$FMT-$backend-$entry" || exit 1
+  done
+done
+```
+
+验证单请求限制时，在一个 FL2VA 请求已进入计算阶段后访问 `GET /health` 和 `GET /v1/models`，再向同一个 `/v1/videos/generations` 提交 `{"prompt":"A cat","references":[{"kind":"first","data":"!!"}]}`。前两项应为 200，重复生成应为 429。故意使用无效的图片数据便于检测请求是否绕过并发限制，空闲时应在解码阶段返回 400。
 
 如需手动运行或复查已有的追踪，设置 `RMI_PARITY_TRACE` 为新的文件路径，`RMI_COMPUTE_TRACE=1`，`RMI_PARITY_FILTER=h3.ids,h3.text,h3.initial.video,h3.initial.audio,h3.positions,h3.tags,h3.refined,h3.latents.video,h3.latents.audio,h3.video.rgb,h3.audio.pcm`。执行 `"$PY" -m tools.oracle.minimax_h3.compare --trace "$TRACE" --oracle "$CASE" --mp4 "$MP4" --steps 2`，按样例设置 `--frames`、`--height` 和 `--width`。工具检查 MP4 两条流的帧数、尺寸、帧率、声道、采样率及音视频时长差，并解码 MP4 单列编解码损失。
 
@@ -155,4 +172,4 @@ done
 
 有参考条件时，视频和音频潜变量在各自流的开头保留冻结的参考行。`measurements` 会按输出时长和尺寸计算实际生成的行数。若流中包含冻结行，除完整张量外，还会按同一阈值比较尾部的生成行，结果写入该步的 `generated` 字段。两项均须通过。
 
-`--source <原始参数参考目录>` 单列存储精度造成的差异。两组参考的 token ID 和模态标签须相同。浮点存储误差不参与同权重实现误差判定。RGB8、H.264、AAC、FP16 后验和量化均有舍入或损失。不要求文件、浮点量或媒体逐位相等。
+`--source <原始参数参考目录>` 单列存储精度造成的差异。两组参考的 token ID 和模态标签须相同。位置与生成部分的初始噪声须满足上表误差限。冻结的参考行可以包含不同精度 VAE 的编码结果。带参考条件的流另报 `storage_delta.generated`，仅比较生成部分。浮点存储误差不参与同权重实现误差判定。RGB8、H.264、AAC、FP16 后验和量化均有舍入或损失。不要求文件、浮点量或媒体逐位相等。
