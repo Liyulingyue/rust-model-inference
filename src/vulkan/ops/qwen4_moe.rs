@@ -2522,7 +2522,7 @@ mod tests {
         // submits per layer, and the device drains between the layers, so
         // the rate with one submission for everything is not the rate the
         // model gets.
-        for idle_us in [0u64, 1000] {
+        for idle_us in [0u64, 25, 50, 100, 200, 500, 1000] {
             let mut best = f64::INFINITY;
             for _ in 0..10 {
                 let start = std::time::Instant::now();
