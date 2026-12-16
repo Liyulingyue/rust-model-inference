@@ -64,11 +64,19 @@ fn dimensions(w: usize, h: usize, short: usize, cap: bool) -> Result<(usize, usi
 
 impl Options {
     pub fn validate(&self) -> Result<(), String> {
-        match (self.width,self.height){
-            (None,None)=>{},
-            (Some(w),Some(h)) if w>0 && h>0 && w.is_multiple_of(MULTIPLE) && h.is_multiple_of(MULTIPLE)
-                && w.checked_mul(h).is_some_and(|n|n<=2048*2048) && w.max(h)<=4*w.min(h)=>{},
-            _=>return Err("H3 width and height must be supplied together, multiples of 32, at most 4 MP and within 1:4 to 4:1".into()),
+        let valid_size = match (self.width, self.height) {
+            (None, None) => true,
+            (Some(w), Some(h)) => {
+                w.min(h) > 0
+                    && w.is_multiple_of(MULTIPLE)
+                    && h.is_multiple_of(MULTIPLE)
+                    && w.checked_mul(h).is_some_and(|n| n <= 2048 * 2048)
+                    && w.max(h) <= 4 * w.min(h)
+            }
+            _ => false,
+        };
+        if !valid_size {
+            return Err("H3 width and height must be supplied together, multiples of 32, at most 4 MP and within 1:4 to 4:1".into());
         }
         if !(22..=345).contains(&self.frames) {
             return Err("H3 frames must be in 22..=345 at 24 fps".into());
@@ -127,6 +135,12 @@ impl Options {
         self.validate()?;
         Self::validate_prompt(prompt)?;
         variant.validate_kinds(&refs.iter().map(|r| r.kind).collect::<Vec<_>>())?;
+        // Trimming to the target happens during media decoding or normalize().
+        // The soundtrack of a video belongs to that video, not the separate
+        // allowance for uploaded audio files.
+        let target = self.aligned_frames();
+        let mut video_frames = 0;
+        let mut audio_samples = 0;
         for (index, r) in refs.iter().enumerate() {
             if (r.kind == Kind::Audio) != r.frames.is_none()
                 || (r.kind == Kind::Audio && r.pcm.is_empty())
@@ -136,9 +150,13 @@ impl Options {
             {
                 return Err(format!("incompatible media for H3 reference {index}"));
             }
+            if r.kind == Kind::Audio {
+                audio_samples += (r.pcm.len() / 2).min(target * 32_000 / 24);
+            }
             if let Some(frames) = &r.frames {
                 let grid = frames.grid()?;
                 if r.kind == Kind::Video {
+                    video_frames += grid.t.min(target);
                     if grid.t < 13 {
                         return Err(
                             "H3 reference video requires at least 13 frames at 24 fps".into()
@@ -157,6 +175,9 @@ impl Options {
                     dimensions(grid.w, grid.h, self.reference_image_short_edge, false)?;
                 }
             }
+        }
+        if video_frames > 15 * 24 || audio_samples > 15 * 32_000 {
+            return Err("Ref2VA accepts up to 15 seconds each of reference video and audio".into());
         }
         Ok(())
     }

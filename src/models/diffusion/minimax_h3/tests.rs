@@ -137,6 +137,12 @@ fn checks_every_storage_class_including_non_k_modulation() {
     ] {
         let dtype = |key: &str| weights::storage(key, &plan[key], format);
         assert_eq!(dtype("text.embed_tokens.weight"), format);
+        let vision = if matches!(format, GGMLType::Q4_0 | GGMLType::Q4_1 | GGMLType::Q4K) {
+            GGMLType::Q8_0
+        } else {
+            format
+        };
+        assert_eq!(dtype("vision.patch_embed.proj.weight"), vision);
         assert_eq!(dtype("vision.pos_embed.weight"), GGMLType::F32);
         assert_eq!(dtype("audio.mean_proj.weight"), GGMLType::F32);
         assert_eq!(
@@ -172,6 +178,10 @@ fn presentation() -> serde_json::Value {
 }
 fn relative(name: &str, actual: &[f32], reference: &[f32], limit: f64) {
     assert_eq!(actual.len(), reference.len(), "{name}");
+    assert!(
+        !actual.is_empty() && actual.iter().chain(reference).all(|v| v.is_finite()),
+        "invalid samples for {name}"
+    );
     let norm = |x: &[f32]| x.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>().sqrt();
     let err: Vec<_> = actual.iter().zip(reference).map(|(a, b)| a - b).collect();
     let rel = norm(&err) / norm(reference).max(1e-12);
@@ -194,7 +204,8 @@ fn device() -> crate::compute::ComputePolicy {
     match std::env::var("H3_COMPUTE").as_deref() {
         Ok("vulkan") => ComputePolicy::Vulkan,
         Ok("auto") => ComputePolicy::Auto,
-        _ => ComputePolicy::Cpu,
+        Ok("cpu") | Err(std::env::VarError::NotPresent) => ComputePolicy::Cpu,
+        _ => panic!("H3_COMPUTE must be cpu, auto or vulkan"),
     }
 }
 
@@ -450,6 +461,21 @@ fn validates_partition_specific_references_and_geometry() {
 #[test]
 #[ignore = "set H3_VIDEO and H3_FIXTURES from tools.oracle.minimax_h3.components --component video"]
 fn video_vae_matches_diffusers() {
+    check_video_vae(
+        32,
+        &[(1, "video.encoded"), (22, "clip.encoded")],
+        &[(7, "video"), (12, "overlap")],
+    );
+}
+
+#[test]
+#[ignore = "set H3_VIDEO and H3_FIXTURES from tools.oracle.minimax_h3.components --component tiles"]
+fn spatial_tiles_match_diffusers() {
+    check_video_vae(288, &[(1, "tiles.encoded")], &[(7, "tiles")]);
+}
+
+fn check_video_vae(size: usize, encode: &[(usize, &str)], decode: &[(usize, &str)]) {
+    let latent = size / 16;
     let policy = device();
     let _guard = policy.configure_cli().unwrap();
     let gguf = crate::GGUFLoader::from_file(std::env::var("H3_VIDEO").unwrap()).unwrap();
@@ -467,11 +493,11 @@ fn video_vae_matches_diffusers() {
         policy,
     )
     .unwrap();
-    for (t, name) in [(1, "video.encoded"), (22, "clip.encoded")] {
+    for &(t, name) in encode {
         let frames = Frames {
-            height: 32,
-            width: 32,
-            rgb: (0..t * 32 * 32 * 3).map(|i| (i % 251) as u8).collect(),
+            height: size,
+            width: size,
+            rgb: (0..t * size * size * 3).map(|i| (i % 251) as u8).collect(),
         };
         let then = std::time::Instant::now();
         let (z, shape) = video::encode(&g, &frames).unwrap();
@@ -480,18 +506,22 @@ fn video_vae_matches_diffusers() {
             shape,
             Grid {
                 t: if t == 1 { 1 } else { 7 },
-                h: 2,
-                w: 2
+                h: latent,
+                w: latent
             }
         );
         relative(name, &z, &fixture(name), 0.005);
     }
-    for (t, name) in [(7, "video"), (12, "overlap")] {
+    for &(t, name) in decode {
         let then = std::time::Instant::now();
         let out = video::decode(
             &g,
             &fixture(&format!("{name}.input")),
-            Grid { t, h: 2, w: 2 },
+            Grid {
+                t,
+                h: latent,
+                w: latent,
+            },
         )
         .unwrap();
         eprintln!("{name}.decoded {:?}", then.elapsed());
@@ -499,8 +529,8 @@ fn video_vae_matches_diffusers() {
             out.grid().unwrap(),
             Grid {
                 t: (t - 2) / 5 * 17 + 5,
-                h: 32,
-                w: 32
+                h: size,
+                w: size
             }
         );
         let actual: Vec<_> = out.rgb.into_iter().map(|v| v as f32 / 255.).collect();
@@ -611,6 +641,43 @@ fn check_conditioner(mixed: bool) {
     let actual = conditioning::encode(&g, &p, layers).unwrap();
     let name = format!("text.{layers}");
     relative(&format!("image.{name}"), &actual, &fixture(&name), 0.005);
+}
+
+#[test]
+fn reference_duration_budgets_apply_per_modality_after_trimming() {
+    let mut opts = Options {
+        frames: 345,
+        ..Options::default()
+    };
+    let video = |frames: usize| Reference {
+        kind: Kind::Video,
+        frames: Some(Frames {
+            width: 32,
+            height: 32,
+            rgb: vec![127; frames * 32 * 32 * 3],
+        }),
+        pcm: Vec::new(),
+    };
+    let audio = |seconds: usize| Reference {
+        kind: Kind::Audio,
+        frames: None,
+        pcm: vec![0.; seconds * 32_000 * 2],
+    };
+    let mut refs = [video(8 * 24), video(7 * 24), audio(7), audio(8)];
+    opts.validate_input(Variant::Ref2va, "camera", &refs)
+        .unwrap();
+    refs[0] = video(8 * 24 + 1);
+    assert!(opts
+        .validate_input(Variant::Ref2va, "camera", &refs)
+        .is_err());
+    refs[0] = video(8 * 24);
+    refs[2] = audio(8);
+    assert!(opts
+        .validate_input(Variant::Ref2va, "camera", &refs)
+        .is_err());
+    opts.frames = 124;
+    opts.validate_input(Variant::Ref2va, "camera", &refs)
+        .unwrap();
 }
 
 #[test]

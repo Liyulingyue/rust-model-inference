@@ -193,13 +193,18 @@ fn still(bytes: &[u8]) -> Result<Frames, String> {
 
 // Pass a seekable descriptor, never an upload-controlled URL or playlist.
 // The format and protocol allowlists apply to the probe and both decoders.
-fn media_command<T>(
+fn media_command<T: Send>(
     path: &Path,
     program: &str,
     args: &[&str],
-    read: impl FnOnce(std::process::ChildStdout) -> Result<T, String>,
+    read: impl FnOnce(std::process::ChildStdout) -> Result<T, String> + Send,
 ) -> Result<T, String> {
-    let mut child = Command::new(program)
+    let mut command = Command::new(program);
+    if program == "ffmpeg" {
+        // stdin is the media descriptor. Do not consume it as keyboard input.
+        command.arg("-nostdin");
+    }
+    let mut child = command
         .args([
             "-v",
             "error",
@@ -214,16 +219,28 @@ fn media_command<T>(
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("start {program}: {e}"))?;
-    let bytes = read(child.stdout.take().unwrap());
-    if bytes.is_err() {
-        let _ = child.kill();
-    }
-    let status = child.wait().map_err(|e| e.to_string())?;
-    let data = bytes?;
-    if !status.success() {
-        return Err(format!("{program} could not decode reference media"));
-    }
-    Ok(data)
+    // A compressed file can exhaust the single generation slot even if its
+    // output never reaches the byte limit. Reap the decoder on all paths.
+    let stdout = child.stdout.take().unwrap();
+    std::thread::scope(|scope| {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        scope.spawn(move || {
+            let _ = sender.send(read(stdout));
+        });
+        let data = receiver
+            .recv_timeout(std::time::Duration::from_secs(300))
+            .map_err(|e| format!("reading {program} output: {e}"))
+            .and_then(|result| result);
+        if data.is_err() {
+            let _ = child.kill();
+        }
+        let status = child.wait().map_err(|e| e.to_string())?;
+        let data = data?;
+        if !status.success() {
+            return Err(format!("{program} could not decode reference media"));
+        }
+        Ok(data)
+    })
 }
 
 // Read at most one full-resolution frame at a time. Only the resized RGB

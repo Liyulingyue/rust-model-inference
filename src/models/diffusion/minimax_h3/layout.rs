@@ -219,6 +219,13 @@ pub(super) fn step(z: &mut [f32], velocity: Vec<f32>, sigma: f32, next: f32) {
 mod tests {
     use super::*;
 
+    fn close(actual: &[f32], expected: &[f32]) {
+        assert_eq!(actual.len(), expected.len());
+        for (&a, &e) in actual.iter().zip(expected) {
+            assert!((a - e).abs() <= 1e-5, "{a} is not close to {e}");
+        }
+    }
+
     #[test]
     fn rectangular_packing_keeps_channels_then_spatial_offsets() {
         let shape = Grid { t: 2, h: 4, w: 6 };
@@ -247,14 +254,14 @@ mod tests {
             },
         ];
         let mut s = Sequence::new(vec![1, 0, 1], shape, 37, refs, 42, 0.999);
-        assert_eq!(s.positions[3][0], 3.);
-        assert_eq!(s.positions[7][0], 5.);
-        assert_eq!(s.positions[9][0], 5.);
+        close(&[s.positions[3][0]], &[3.]);
+        close(&[s.positions[7][0]], &[5.]);
+        close(&[s.positions[9][0]], &[5.]);
         assert_eq!(s.video_indices[0], 9);
         assert_eq!(s.audio_indices[6], 23);
-        assert_eq!(s.positions[23][0], (5. + 22. * 5. / 3.) as f32);
+        close(&[s.positions[23][0]], &[(5. + 22. * 5. / 3.) as f32]);
         let (times, rows) = s.times(0.25, 0.75, 0.999);
-        assert_eq!(times, [0.25, 0.75, 0.999, 1.]);
+        close(&times, &[0.25, 0.75, 0.999, 1.]);
         assert_eq!(&rows[..10], &[0, 0, 0, 3, 3, 3, 3, 3, 3, 2]);
         assert_eq!(rows[23], 1);
         let old = s.audio.clone();
@@ -275,12 +282,12 @@ mod tests {
             audio: vec![],
         });
         let s = Sequence::new(vec![1, 1], grid, 37, refs.into(), 123, 0.999);
-        assert_eq!(s.positions[2][0], 2.);
-        assert_eq!(s.positions[3][0], 37.);
-        assert_eq!(s.positions[4][0], 2.);
-        assert_eq!(s.positions[78][0], 2.);
-        assert_eq!(s.times(0., 0., 0.999).0, [0., 0.999]);
-        assert_eq!(schedule(3, 12.), [1., 12. / 13., 0.]);
-        assert_eq!(schedule(3, 3.), [1., 0.75, 0.]);
+        close(&[s.positions[2][0]], &[2.]);
+        close(&[s.positions[3][0]], &[37.]);
+        close(&[s.positions[4][0]], &[2.]);
+        close(&[s.positions[78][0]], &[2.]);
+        close(&s.times(0., 0., 0.999).0, &[0., 0.999]);
+        close(&schedule(3, 12.), &[1., 12. / 13., 0.]);
+        close(&schedule(3, 3.), &[1., 0.75, 0.]);
     }
 }

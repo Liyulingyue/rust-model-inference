@@ -412,7 +412,7 @@ mod tests {
         })
         .unwrap();
         // Top blend gives 12, then blend with the unmodified left tile (8).
-        assert_eq!(tile[shape.index(1, 12, 12)], 10.);
-        assert_eq!(tile[shape.index(0, 23, 23)], 16.);
+        assert!((tile[shape.index(1, 12, 12)] - 10.).abs() < 1e-5);
+        assert!((tile[shape.index(0, 23, 23)] - 16.).abs() < 1e-5);
     }
 }

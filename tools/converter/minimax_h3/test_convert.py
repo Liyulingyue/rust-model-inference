@@ -56,6 +56,15 @@ class Conversion(unittest.TestCase):
             self.assertEqual(h3.storage("audio.layer.weight", (1024, 1024), fmt), "f32")
             self.assertEqual(h3.storage("vision.pos_embed.weight", (2304, 1152), fmt), "f32")
 
+    def test_four_bit_bundles_protect_the_visual_conditioner(self):
+        values = np.linspace(-1, 1, 2 * 1152, dtype=np.float32).reshape(2, 1152)
+        for fmt in ("q4_0", "q4_1", "q4_k"):
+            kind, raw = h3.encode("vision.blocks.0.attn.qkv.weight", values, fmt)
+            self.assertEqual(kind, h3.BLOCK_FORMATS["q8_0"][1])
+            self.assertEqual(len(raw), h3.gguf._tensor_nbytes(kind, (1152, 2)))
+            self.assertEqual(h3.storage("text.layers.0.mlp.gate_proj.weight", (25600, 5120), fmt), fmt)
+            self.assertEqual(h3.storage("vision.blocks.0.mlp.linear_fc2.weight", (1152, 4304), fmt), "f32")
+
     def test_upsample_kernel_is_scattered_in_time_major_order(self):
         v = np.arange(1, 13, dtype=np.float32).reshape(2, 3, 2)
         g = np.linalg.norm(v, axis=(1, 2), keepdims=True)

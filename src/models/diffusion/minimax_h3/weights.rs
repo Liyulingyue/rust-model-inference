@@ -310,6 +310,13 @@ pub(super) fn storage(name: &str, dims: &[u64], format: GGMLType) -> GGMLType {
     if dims.len() == 1 || name.starts_with("audio.") || name == "vision.pos_embed.weight" {
         return GGMLType::F32;
     }
+    // Keep the shared visual conditioner at Q8_0 for four-bit exports.
+    let format = match format {
+        GGMLType::Q4_0 | GGMLType::Q4_1 | GGMLType::Q4K if name.starts_with("vision.") => {
+            GGMLType::Q8_0
+        }
+        _ => format,
+    };
     let width = dims[0] as usize;
     if width.is_multiple_of(format.type_traits().0) {
         return format;
