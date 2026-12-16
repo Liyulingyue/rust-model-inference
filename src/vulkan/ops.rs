@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod bandwidth;
 mod cached_attention;
+mod expert_window;
 mod external_kv;
 pub(crate) mod qwen4_attn;
 pub(crate) mod qwen4_flat;
@@ -9,6 +10,7 @@ pub(crate) mod qwen4_hc;
 pub(crate) mod qwen4_moe;
 mod trellis;
 pub(crate) use cached_attention::CachedAttention;
+pub(crate) use expert_window::ExpertWindow;
 pub(crate) use external_kv::ExternalKv;
 
 use super::{GpuBuffer, VulkanContext, VulkanError};
@@ -1767,14 +1769,14 @@ fn product(label: &str, values: &[usize]) -> Result<usize, VulkanError> {
     })
 }
 
-fn f32_region(cursor: &mut usize, elements: usize) -> Result<ArenaRegion, VulkanError> {
+pub(crate) fn f32_region(cursor: &mut usize, elements: usize) -> Result<ArenaRegion, VulkanError> {
     let size = elements.checked_mul(4).ok_or_else(|| {
         VulkanError::UnsupportedShape("Vulkan arena byte size overflows usize".into())
     })?;
     region(cursor, size)
 }
 
-fn region(cursor: &mut usize, size: usize) -> Result<ArenaRegion, VulkanError> {
+pub(crate) fn region(cursor: &mut usize, size: usize) -> Result<ArenaRegion, VulkanError> {
     let offset = cursor
         .checked_add(15)
         .map(|value| value & !15)
@@ -5533,6 +5535,22 @@ impl<'a> Qwen3Ops<'a> {
         )
     }
 
+    /// Ranges may be views into a shared read-only file mapping or whole
+    /// uploaded buffers. Both retain the projection's numerical contract.
+    pub(crate) fn bind_weight_ranges_mode(
+        &mut self,
+        ranges: &[(GpuBuffer, u64, u64)],
+        formats: &[GpuWeightFormat],
+        mode: GpuMatmulMode,
+    ) -> Result<OperatorBindings, VulkanError> {
+        for &format in formats {
+            format.with_mode(mode).validate()?;
+        }
+        let mut bindings = self.bind_weight_ranges(ranges, formats)?;
+        bindings.weight_mode = mode;
+        Ok(bindings)
+    }
+
     /// Write host values into the arena.
     ///
     /// A staged arena (a discrete device) needs a command buffer for the
@@ -5571,23 +5589,40 @@ impl<'a> Qwen3Ops<'a> {
                 .fetch_add((values.len() * 4) as u64, Ordering::Relaxed);
             return Ok(());
         }
+        self.write_mapped_bytes(region, bytemuck::cast_slice(values))
+    }
+
+    /// The caller has finished any previous GPU reads of this range. Unlike
+    /// a staged transfer, an in-place write can run under the submission guard.
+    fn write_mapped_bytes(&self, region: ArenaRegion, data: &[u8]) -> Result<(), VulkanError> {
+        if self.staging.is_some()
+            || self.arena.mapped.is_null()
+            || data.len() > region.size
+            || region
+                .offset
+                .checked_add(data.len())
+                .is_none_or(|end| end as u64 > self.arena.size)
+        {
+            return Err(VulkanError::UnsupportedShape(
+                "invalid host-mapped arena write".into(),
+            ));
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
         unsafe {
             std::ptr::copy_nonoverlapping(
-                values.as_ptr(),
-                self.arena.mapped.add(region.offset).cast::<f32>(),
-                values.len(),
+                data.as_ptr(),
+                self.arena.mapped.add(region.offset),
+                data.len(),
             );
-            // The shader reads the activation region microseconds later.
-            self.context.flush_mapped(
-                self.arena,
-                region.offset as u64,
-                f32_bytes(values.len())? as u64,
-            )?;
+            self.context
+                .flush_mapped(self.arena, region.offset as u64, data.len() as u64)?;
         }
         self.context
             .counters
             .host_write_bytes
-            .fetch_add((values.len() * 4) as u64, Ordering::Relaxed);
+            .fetch_add(data.len() as u64, Ordering::Relaxed);
         Ok(())
     }
 

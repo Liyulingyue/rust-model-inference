@@ -346,6 +346,13 @@ pub trait TensorSource: Send + Sync {
     fn tensor_info(&self, name: &str) -> Option<&TensorInfo>;
     fn tensor_slice(&self, name: &str) -> Option<&[u8]>;
 
+    /// An independently owned, immutable mapping for backends that can
+    /// import tensor storage directly. Sources may also provide owned tensors
+    /// outside this range, so consumers must check each slice.
+    fn mapped_file(&self) -> Option<std::sync::Arc<memmap2::Mmap>> {
+        None
+    }
+
     /// Opt in only when every static-weight consumer retains this source for its whole lifetime.
     fn borrowed_static_f32_weights(&self) -> bool {
         false
