@@ -502,14 +502,20 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
       数值都会变**，逐位 oracle 记录随之失效。
       **要做什么**：启用前重跑受影响模型的 oracle，并记下「native activations 与
       逐位参考的差异上限」。详见 TODO-115。
-- [ ] **#404 与 #405 的 pipeline 编号必撞，只有合并时才暴露** ——
-      #404 用 `SIGMOID_MOE_ROUTE = ATTENTION_ONLINE_MULTI + 1`（100）与
-      `PACK_EXPERT_PAIRS = + 2`（101）；#405 则把 `ATTENTION_ONLINE_MULTI` 从 99 挪到
-      **105**，自己占 99~104。⇒ 两边各自基于旧 main 编号 ⇒ **合 #404 后再合 #405，
-      100/101 双重占用** ⇒ 必须重编号。
-      两边**单独都能编译** ⇒ 这个冲突只有真合并时才炸（两边各自的 CI 都是绿的）。
-      **要做什么**：把 pipeline 编号改成一张**显式的连续编号表**（别再用 `+ 1` 派生），
-      或者在合 #405 之前先统一编号。详见 TODO-118。
+- [ ] **pipeline 编号没有单一来源：撞号是静默的** ——
+      `src/vulkan/ops.rs` 里 pipeline 的编号是 `const XXX: usize = N`，而 shader 表是
+      同一文件里一张**按顺序排的数组** ⇒ **编号就是表里的下标**，两张表必须**手工同步**。
+      #404 用**相对**写法（`SIGMOID_MOE_ROUTE = ATTENTION_ONLINE_MULTI + 1`），
+      #405 用**硬编码**（`GATED_CACHED_ATTENTION = 100` …）⇒ 两种风格混用。
+      这次合并 #404 + #405 **恰好没撞**：#405 把 `ATTENTION_ONLINE_MULTI` 挪到 105 ⇒
+      #404 的相对编号自动变成 106、107… ⇒ 已逐条核对：111 项的 shader 表与 107 个
+      pipeline 常量**一一对应，0..110 无重复**。
+      ⇒ 但**机制上没有任何东西保证**：下一个分支新增算子时占了别人的号，或把新项
+      插进表中段 ⇒ **撞号不会编译失败**，只会让某个算子**用错 shader**。
+      现有的 `operator_pipelines_are_shared` 只查「两次拿到的 pipeline 相同」，
+      不查编号与表的一致性。
+      **要做什么**：把编号与 shader 表**绑在一起**（一个宏/一张表同时生成），或加一条
+      测试核对「常量的值 == 它在表里的下标」且「没有两个常量同号」。详见 TODO-118。
 - [ ] **导入 GGUF 页的覆盖面没有实测，门槛对 MoE 不友好** ——
       `FileWeights` 只导入 ≥ `MIN_WEIGHT`（8 MiB）且单个 span ≤ `MAX_SPAN`
       （512 MiB）的张量，且要**同时**满足两个对齐条件（host pointer 对齐 + 页内余量是
@@ -5034,25 +5040,35 @@ host ⇒ 设备与 CPU 可以共用同一个 draw ⇒ 只要把设备侧的 top_
 
 **触发时机**：part 8 把设备采样接进模型会话之前。
 
-### TODO-118: #404 与 #405 的 pipeline 编号必撞，只有合并时才暴露
+### TODO-118: pipeline 编号没有单一来源 —— 撞号是静默的
 
-**现状**（2026-12-16 审阅 #405 时查证）：
+**现状**（2026-12-16 审阅 #405 时查证）：`src/vulkan/ops.rs` 里 pipeline 的编号是
+`const XXX: usize = N`，而 shader 表是同一文件里一张**按顺序排的数组** ⇒ **编号就是
+表里的下标**，两张表必须**手工同步**。
 
-- **#404**：`const SIGMOID_MOE_ROUTE: usize = ATTENTION_ONLINE_MULTI + 1;`（= 100）、
-  `const PACK_EXPERT_PAIRS: usize = SIGMOID_MOE_ROUTE + 1;`（= 101）；
-- **#405**：把 `ATTENTION_ONLINE_MULTI` 从 99 挪到 **105**，自己占
-  `EMBEDDING_ROPE` 99、`GATED_CACHED_ATTENTION` 100、`SAMPLE_CANDIDATES` 101、
-  `SAMPLE_MERGE` 102、`SAMPLE_PICK` 103、`GATED_SHORT_ATTENTION` 104。
+两个分支的写法还**不一致**：
 
-⇒ 两边各自基于**旧 main** 编号 ⇒ 合 #404 后再合 #405，**100 与 101 双重占用** ⇒
-必须重编号才能编译。
+- **#404** 用**相对**表达式：`SIGMOID_MOE_ROUTE = ATTENTION_ONLINE_MULTI + 1`、
+  `PACK_EXPERT_PAIRS = SIGMOID_MOE_ROUTE + 1`…（在 #404 的分支上
+  `ATTENTION_ONLINE_MULTI = 99` ⇒ 100、101…）；
+- **#405** 用**硬编码**：`EMBEDDING_ROPE = 99`、`GATED_CACHED_ATTENTION = 100`、
+  `SAMPLE_CANDIDATES = 101`、`SAMPLE_MERGE = 102`、`SAMPLE_PICK = 103`、
+  `GATED_SHORT_ATTENTION = 104`、`ATTENTION_ONLINE_MULTI = 105`。
 
-⇒ 危险之处：**两边单独都能编译，各自的 CI 都是绿的** ⇒ 这个冲突只在真合并时才炸 ⇒
-八连 PR 里逐层合并时必然踩到。
+**这次合并没有撞号**（2026-12-16 实测）：#405 把 `ATTENTION_ONLINE_MULTI` 挪到 105 ⇒
+#404 的相对编号自动变成 106、107… ⇒ 合并结果的 **111 项 shader 表**与 **107 个
+pipeline 常量**一一对应，`0..110` 无重复，表里的顺序与常量值一致 ⇒ **合并结果是自洽的**。
 
-**要做什么**：把 pipeline 编号改成一张**显式的连续编号表**（每个算子一个独占的行，
-不用 `+ 1` 派生）—— 这样每一层新增算子时，冲突在**同一层内**就能看见（同一个
-diff 里两个新增行撞号），而不是等到跨层合并才炸。或者在合 #405 之前先统一编号。
+⇒ 但**机制上没有任何东西保证**：撞号**不会编译失败**，只会让某个算子**用错 shader**
+（编号是下标，错了不报错）或者越界 panic。
+现有的 `operator_pipelines_are_shared` 只查「两次拿到的 pipeline 相同」，**不查**编号
+与表的一致性 ⇒ 这类错误不会被任何测试抓到。
 
-**触发时机**：合 #405 之前。
+**要做什么**（二选一）：
+1. 把编号与 shader 表**绑在一起**：用一张表（或一个宏）同时生成常量与表项，让
+   「新增一个算子」只有**一个**改动点；
+2. 或者加一条测试：核对「每个 pipeline 常量的值 == 它在 shader 表里的下标」，且
+   「没有两个常量取同一个值」；并约定新算子**一律追加到表尾**（用 `PREV + 1` 派生），
+   不许插段。
 
+**触发时机**：part 8（最后一个算子层）之前 —— 那一层还会再加算子。
