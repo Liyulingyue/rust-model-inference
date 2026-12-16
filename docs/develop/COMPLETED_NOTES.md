@@ -3040,3 +3040,78 @@ conformer 注意力每层 **1.1 ms**（12 层 ≈ 13 ms），而整条音频路�
 `tests/embeddinggemma_2_device_parity.rs`、
 [TODO.md](TODO.md) TODO-107、
 [oracle README](../../tools/oracle/pr169/README.md)。
+### 4.38 Gemma4 的 GeGLU：SIMD 化不需要 Padé，对拍的关口是两次 F16 舍入
+
+2026-12-16 结案（原 TODO-002）；当日补 NEON。
+
+**口径先说清**：下文的 llama.cpp 只是**对拍参考**，不是要追求的「语义」——参考
+换成 safetensors 原始权重同样成立。仓库对精度的要求只分两档：pinned Oracle 测试
+要逐位；日常推理「跑通、结果差不多」即可，误差不逐位追。本条讲的两次 F16 舍入，
+恰好就是「差多少」的分界线。
+
+**先纠正一条过期的前提**：TODO-002 写的是「用 Padé [7/6] 近似 tanh」，理由是
+「x86 没有 tanh 指令」。但仓库里早就有 `src/ops/math/tanh.rs::tanh_approx_avx2`，
+它是 **Cephes 式 exp**（不是当年那个 Schraudolph 原型）——实测对 libm `tanhf`
+的**最大绝对误差 1.8e-7**（|x| ≤ 10）。TODO 里「5-10% 误差 → 必分叉」那句针对的是
+被回退的原型，不是现在这个 kernel。⇒ **Padé 这一层根本不需要写。**
+
+**真正的坑是 F16 语义，不是精度**：llama.cpp 的 F16 GEGLU 之所以能被逐位复现，
+靠的是两处**存储精度**而不是公式：
+1. `ggml_vec_gelu_f32` 先把 gate **舍入到 F16** 再算激活；
+2. 激活算完**先存回 F16**，再乘 `up`。
+
+SIMD 版必须把这两步都带上（F16C 的 `_mm256_cvtps_ph` / `_mm256_cvtph_ps`），
+否则误差是 5e-4 量级（f16 量化本身），而不是 2e-7。带上之后：
+**元素级 2.49% 与精确档差 1 个 F16 ULP，最大绝对差 1.9e-6**——而且这些元素集中在
+**激活本身可忽略的负尾**（gate ≈ -3.8 时激活塌到 ~1.8e-4，F16 间距只有 1.2e-7），
+对 FFN 贡献是噪声量级。
+
+⇒ **教训一：近似路径的「够不够准」，由张量 dtype 的粒度决定，不由近似式自己的误差
+决定。** 这里 f16 的相对粒度 ~5e-4，所以 tanh 只要做到 ~1e-7 就够；做到 1e-3 就
+完全白搭。同理，「逐位一致」的门槛也是 dtype 决定的：f16 的粒度决定了 1 ULP 的
+抖动是常态。
+
+⇒ **教训二：融合激活的逐位一致性来自「存成什么精度」，不是来自公式。** 同一个
+公式，gate 是不是先过 F16、激活是不是先落 F16，决定了它跟 llama.cpp 是否逐位相同。
+移植 SIMD 版时，公式对、但少了两次舍入，照样不逐位。
+
+**落地形态**：只加**一个公共算子** —— `src/ops/activation/gelu.rs` 的
+`gelu_ggml_f16_approx_mul_inplace`（x86_64：AVX2 + F16C；aarch64：NEON），
+**不加分发开关、不接线**。
+哪个模型用不用这条路径，是**那个模型自己的决定**：gemma4 现在**不接**（它的
+pinned Oracle 是逐位对拍，近似档的 ~1e-7 漂移在 pre-softmax logits 上可见）✓；
+只做打分、不做逐位对拍的路径将来更适合接 ✓。
+
+**NEON 是当天补的**：第一版只写了 x86——测量（E2B 上精确/近似交替跑）和被回退的
+原型史都在 x86 机器上，本地又没有 aarch64 硬件与交叉工具链，NEON 侧速度测不了、
+正确性也没人跑过；公共算子留一个架构空洞不该发生。补上的 NEON 版复用
+`tanh_approx_neon` / `exp_approx_neon`——仓库既有但一直没有调用者的代码（tanh.rs
+里那条「待验证」从此有了第一个调用者），结构上与 AVX2 版同构：同一套 Cephes
+多项式 + FMA。两个参考值测试改为双架构，CI 的 aarch64 QEMU 套件加过滤器
+`ops::activation::gelu::tests::gelu_ggml_f16_approx` 跑它们；编译检查走既有的
+`aarch64 NEON kernels` job。**aarch64 没有性能数字**——没有硬件，QEMU 吞吐不是
+数字；精度由同一个「贴参考值」断言在 QEMU 下覆盖。
+
+⇒ **教训三：算子的「严格 / 近似」是调用方的选择，但别急着给全局开关。** 仓库的
+口径是「kernel 选哪条路由 runtime feature detection 决定，严格/近似是调用方挑」
+（见 `.agents/skills/operator-internal-dispatch/SKILL.md`）；而「哪个模型要哪一档」
+是模型自己的事 —— 先把算子和数字做出来，接线时再按模型决定，比先立一个全局
+env var 更干净 ✓。
+
+**实测**（E2B Q8_0，Xeon Silver 4410Y 48 线程，`--temp 0 --max-tokens 128`，
+精确/近似交替跑以抵消机器负载波动，load average ~8.8）：
+
+| 指标 | 精确档 | 近似档 | 变化 |
+|---|---|---|---|
+| Prompt（prefill） | 33.1 t/s | 46.2 t/s | **+37%** |
+| Generation（decode） | 14.8 t/s | 16.2 t/s | **+12%** |
+
+TODO-002 估的是「decode +5-8% ETE」，实测 decode +12%、prefill +37%。
+
+**token 级代价**（8 条提示 × 64 token，temp 0）：**5 条逐字一致，3 条分叉**。
+这个「分叉」不是近似档独有的问题：同一批提示在 `RMI_SCALAR=1`（只改
+`polynomial` 的 FMA 与否，误差 ~1e-7）下也有 2 条分叉 ⇒ **gemma4 的贪心解码在
+1e-7 量级上本来就不稳**，近似档没有引入新的性质，只是多一个可选项。
+
+⇒ 结论：**默认逐位不变**（gemma4 未接线 ✓）；近似档作为公共算子已经就位 ✓，
+要不要用、用在哪条路径上，由各模型自己决定 ✓。
