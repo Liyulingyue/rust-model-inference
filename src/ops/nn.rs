@@ -121,6 +121,20 @@ impl<'a> Linear<'a> {
         self.bias.as_deref()
     }
 
+    /// The weight in its stored GGML bytes.
+    ///
+    /// A caller that keeps a weight resident on the device needs the bytes
+    /// themselves: the kernel owns the copy it dequantizes, and the device
+    /// wants the same layout.
+    pub(crate) fn weight_bytes(&self) -> Option<&[u8]> {
+        self.weight.kernel.weight_bytes()
+    }
+
+    /// The stored type of the weight.
+    pub(crate) fn ggml_type(&self) -> crate::core::tensor::GGMLType {
+        self.weight.ggml_type
+    }
+
     pub fn n_in(&self) -> usize {
         self.weight.n_in
     }
@@ -261,7 +275,10 @@ impl<'a> Linear<'a> {
             return Ok(output);
         }
         #[cfg(feature = "vulkan")]
-        if self.weight.try_vulkan_rows(input, &mut output, rows) {
+        if self
+            .weight
+            .try_vulkan_rows(input, &mut output, rows, Some(pool))
+        {
             // `RMI_GPU_CPU_CHECK=1` compares every GPU projection with the CPU
             // kernel on the same weight and input. The two summation orders
             // differ, so a healthy projection shows a relative difference
@@ -403,7 +420,10 @@ impl<'a> Linear<'a> {
                     }
                     while attempts < GPU_RETRY_LIMIT && !matches {
                         attempts += 1;
-                        if !self.weight.try_vulkan_rows(input, &mut output, rows) {
+                        if !self
+                            .weight
+                            .try_vulkan_rows(input, &mut output, rows, Some(pool))
+                        {
                             break;
                         }
                         matches = projection_matches_cpu(

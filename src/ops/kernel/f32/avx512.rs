@@ -16,7 +16,7 @@ unsafe fn unpack_f32_16(w: *const u8, row_byte: usize, col: usize) -> std::arch:
 
 #[target_feature(enable = "avx512f", enable = "fma")]
 unsafe fn scalar_unpack_f32(w: *const u8, row_byte: usize, col: usize) -> f32 {
-    *(w.add(row_byte + col * 4) as *const f32)
+    w.add(row_byte + col * 4).cast::<f32>().read_unaligned()
 }
 
 avx512_matmul_packed!(

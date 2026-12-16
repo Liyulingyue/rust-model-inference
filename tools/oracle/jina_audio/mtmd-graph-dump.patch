@@ -1,0 +1,61 @@
+diff --git a/tools/mtmd/clip.cpp b/tools/mtmd/clip.cpp
+index 90de19575..4076ec2e3 100644
+--- a/tools/mtmd/clip.cpp
++++ b/tools/mtmd/clip.cpp
+@@ -306,6 +306,11 @@ void clip_graph::cb(ggml_tensor * cur, const char * name, int il) const {
+     } else {
+         ggml_set_name(cur, name);
+     }
++    // RMI: keep the named tensor alive so it can be dumped after the graph
++    // runs, for bit-level comparison against the Rust implementation.
++    if (std::getenv("RMI_JINA_AUDIO_MEL_DIR") != nullptr) {
++        ggml_set_output(cur);
++    }
+ }
+ 
+ // siglip2 naflex
+@@ -5653,6 +5658,44 @@ bool clip_encode(struct clip_ctx * ctx, struct clip_encode_params * params) {
+         return false;
+     }
+ 
++    // RMI: dump the named graph tensors so the Rust implementation can be
++    // compared stage by stage. Format per file: int32 ggml_type, int64 ne[4],
++    // then the raw bytes.
++    if (const char * dump_dir = std::getenv("RMI_JINA_AUDIO_MEL_DIR")) {
++        auto dump_tensor = [&](ggml_tensor * t) -> bool {
++            if (t == nullptr) return false;
++            const char * tname = ggml_get_name(t);
++            if (tname == nullptr || tname[0] == '\0') return false;
++
++            char path[1024];
++            std::snprintf(path, sizeof(path), "%s/graph_%s.bin", dump_dir, tname);
++            FILE * fp = std::fopen(path, "wb");
++            if (fp == nullptr) {
++                LOG_WRN("RMI graph dump: fopen('%s') failed\n", path);
++                return false;
++            }
++            const int32_t gtype = (int32_t) t->type;
++            std::fwrite(&gtype, sizeof(int32_t), 1, fp);
++            int64_t ne[4] = { t->ne[0], t->ne[1], t->ne[2], t->ne[3] };
++            std::fwrite(ne, sizeof(int64_t), 4, fp);
++            const size_t nbytes = ggml_nbytes(t);
++            std::vector<uint8_t> buf(nbytes);
++            ggml_backend_tensor_get(t, buf.data(), 0, nbytes);
++            std::fwrite(buf.data(), 1, nbytes, fp);
++            std::fclose(fp);
++            LOG_INF("RMI graph dump: wrote %s\n", path);
++            return true;
++        };
++
++        const int n_nodes = ggml_graph_n_nodes(gf);
++        for (int i = 0; i < n_nodes; ++i) {
++            ggml_tensor * t = ggml_graph_node(gf, i);
++            if (t == nullptr) continue;
++            if ((t->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) continue;
++            dump_tensor(t);
++        }
++    }
++
+     // the last node is the embedding tensor, code2wav has no out_embd
+     ggml_tensor * embeddings = params->out_embd ? ggml_graph_node(gf, -1) : nullptr;
+ 

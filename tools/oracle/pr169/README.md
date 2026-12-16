@@ -183,6 +183,36 @@ Fixture generators are in `tests/oracle/run_embeddinggemma2_*_oracle.py`.
 CLI supports `--embedding --image ...` or `--embedding --audio ...` with the single
 GGUF; simultaneous image/audio and video are explicitly rejected.
 
+### The embedding endpoint over HTTP (2026-12-15)
+
+The CLI could embed a text, an image and an audio clip out of the single GGUF,
+but the server refused every media request with `Multimodal embedding requires
+--mmproj on server startup`: the endpoint routed by "is there an mmproj", and
+EmbeddingGemma-2 -- whose three towers live in one file -- was not in that
+routing. The endpoint now takes the model's own branch, and the thread count
+is resolved once at startup instead of being passed as `0` (which
+`ComputePool::new(n.max(1))` turned into a single thread).
+
+| request | before | after |
+| --- | --- | --- |
+| text `/v1/embeddings` | 200 (single-threaded) | 200 |
+| image `/v1/embeddings` | **400 "requires --mmproj"** | **200**, relative L2 **1.5e-8** against the CLI |
+| audio `/v1/embeddings` | **400** | **200**, relative L2 **2.1e-8** against the CLI |
+| video `/v1/embeddings` | 400 | 400 "EmbeddingGemma video embedding is not implemented" |
+
+The 1e-8 is the CLI's nine-decimal print, not a difference in the model. The
+thread count is what the media path runs on: one 768x768 image over HTTP takes
+41.8 s with `--threads 1` and 11.6 s with `--threads 8`.
+
+`tests/embeddinggemma_2_http.rs` pins this (real weights; it skips without
+them). It needs the server binary:
+
+```sh
+cargo build --profile release-fast --bin rust-model-server
+RMI_EMBEDDINGGEMMA_2=/path/to/embeddinggemma-2-F16.gguf \
+  cargo test --profile release-fast --test embeddinggemma_2_http
+```
+
 ### The vision tower's device attention (2026-11-06)
 
 The vision tower's attention runs on the device. Gemma4's vision tower attends
@@ -201,6 +231,126 @@ One 768x768 image takes **14.3 s** on the CPU, **6.3 s** with the automatic
 policy and **6.8 s** with `--compute vulkan`. A short text prompt (0.08 s CPU)
 and a 2 s mono clip (1.24 s CPU) stay on the host under the automatic policy,
 where they are faster; `--compute vulkan` offloads them as asked.
+
+### The vision tower's CPU attention (2026-12-15)
+
+The CPU attention was the tower's largest single cost, and not because of its
+arithmetic: 16 layers of 2304x2304x12 heads x 64 dims is ~130 GFLOP, a
+fraction of a second on this box. The implementation paid for it three times
+over -- one `vec![0.0; n_patches]` allocation per (patch, head) task, 11
+billion `dot_f32` calls of 64 elements each, and a hand-written scalar value
+reduction.
+
+Two changes, both measured on an x86_64 Core Ultra 5 125H (8 threads,
+`release-fast`, 768x768 image):
+
+| | before | after |
+| --- | --- | --- |
+| the tower's attention, 16 layers | **8.50 s** | **4.54 s** (1.87x) |
+| the whole image, CPU, end to end | **18.5 s** | **14.5 s** (1.27x) |
+
+1. **The query block** (`src/models/embeddinggemma2/vision.rs`). The tower now
+   walks 16 queries at a time, so each K vector is read once for the block
+   instead of once per query, and the score rows come from one per-worker
+   buffer instead of one allocation per task. The score row of a (query, head)
+   pair is still produced in the same order and goes through the same
+   `softmax_inplace`, so only the value reduction's rounding differs.
+2. **The shared value reduction** (`src/ops/attention_value.rs`). Its AVX2 and
+   NEON forms were dimension-outer: for each dimension block they walked every
+   token, which read 32 of every 64-byte line and streamed the whole value
+   matrix once per block -- a 64-wide head was walked eight times. The forms
+   are now token-outer, so each token's value vector is read once and the
+   score is broadcast once for the whole width. **The accumulation order per
+   element is unchanged**, so the result is bit-for-bit the one the old form
+   produced; `the_token_outer_form_matches_the_dimension_outer_one_bitwise`
+   pins that over ten shapes.
+
+The second change is a shared-operator fix, so it touches every caller of
+`attention_value_reduce` (Unlimited-OCR, Ming Image, SenseNova-U1, Z-Image's
+DiT and text tower, AuK, Aion, Idol and YuE2). Because the output is
+bit-identical, their results are bit-identical too.
+
+Numbers:
+
+| check | result |
+| --- | --- |
+| vision tower vs the HF fixture | relative L2 **1.07e-5** (bound 1e-4), cosine **1.00000000** |
+| vision text vs the HF fixture | relative L2 **9.3e-6** |
+| final image embedding vs the HF fixture | relative L2 **0.0164** (bound 0.022) |
+| device tower vs the CPU tower | relative L2 **6.31e-6** (the same run before the change: 6.22e-6) |
+| `cargo test --profile release-fast --lib` | 2230 passed, 0 failed, 157 ignored |
+
+The device path is unchanged, so the automatic policy still takes the vision
+tower's attention to the device; the CPU path is the one that got faster.
+
+### The vision tower's CPU FFN activation (2026-12-15)
+
+The FFN was the tower's largest cost after the attention, and the first
+attribution of it was wrong. The arithmetic is 3 x 2304 x 768 x 3072 x 2 =
+32.6 GFLOP per layer, which ran in ~400 ms, so it was recorded as 81 GFLOPS --
+21% of this box's AVX2 peak -- and filed as "the kernel is already near the
+limit, speed it up by changing the algorithm". Measured in isolation, in one
+process, back to back, over the tower's real shapes and BF16 weights:
+
+| projection | time | GFLOPS |
+| --- | --- | --- |
+| gate [768 -> 3072] | 93.8 ms | **115.9** |
+| down [3072 -> 768] | 108.0 ms | **100.7** |
+| fused gate+up [768 -> 6144] | 173.4 ms | 125.4 |
+
+The kernels are at 100-125 GFLOPS; 62 ms of the 400 ms was not a matmul at all.
+It was the activation, which was a serial scalar loop over 2304 x 3072 =
+7.1 million elements per layer (1.13e8 `gelu` calls over the 16 layers) that
+never went to the pool -- so 7.4% of the whole image ran on one of the eight
+cores.
+
+The activation now runs over the pool, through the shared `gelu_mul_inplace`,
+which writes the product into the `up` buffer, so the down projection reads
+`up_buf` instead of `gate_buf` -- the convention llama's Gemma-2 branch uses.
+The values are bit-for-bit the ones the serial loop produced (`gelu(gate) * up`
+and `up *= gelu(gate)` are the same product, and IEEE multiplication is
+commutative), and `the_pooled_activation_matches_the_serial_one_bitwise` pins
+that over pool widths 1, 2 and 8.
+
+| form | per layer | 16 layers |
+| --- | --- | --- |
+| serial scalar (before) | 62.1 ms | **993 ms** |
+| over the pool, exact `gelu` (shipped) | 14.3 ms | 229 ms |
+| over the pool, shared SIMD `gelu_mul_approx_inplace` | 3.4 ms | 54 ms |
+
+The SIMD form is faster still, but its tanh is a polynomial approximation, so
+it would make the tower's output differ from the reference (about 1e-8
+relative here) -- and the extra 10.9 ms per layer cannot be measured on this
+host at all: removing the activation outright moves the end-to-end time by
+0.3-0.65 s, while the run-to-run swing is +-0.7 s. So the exact form ships.
+
+The fixture numbers are unchanged, bit for bit:
+
+| check | result |
+| --- | --- |
+| vision tower vs the HF fixture | relative L2 **1.07e-5** (bound 1e-4), cosine **1.00000000** |
+| vision text vs the HF fixture | relative L2 **9.3e-6** |
+| audio tower / audio text vs the HF fixture | relative L2 **1.7e-6** / **1.6e-6** |
+| `cargo test --profile release-fast --lib` | 2231 passed, 0 failed, 157 ignored |
+
+The device path needs a re-measurement on a host with a real GPU, because the
+CPU path is the one that got faster here and every device number recorded so
+far comes from either lavapipe or another machine. `device_recheck.sh` does
+that in one command:
+
+```
+tools/oracle/pr169/device_recheck.sh <embeddinggemma-2 GGUF> [IMAGE] [ROUNDS]
+```
+
+It builds `release-fast` + `vulkan`, times one 768x768 image under
+`--compute cpu / auto / vulkan` (the order rotates every round, and it reports
+the minimum and the median), prints the final media embedding's CPU-vs-device
+relative L2 for each device mode, and runs the device parity test for the
+vision tower's CPU-vs-device relative L2 -- the attention's reduction contract
+delta, the shader's compensated `add_pair` sum against the CPU's F32 FMA
+accumulation. On this repository's box (lavapipe) it reports 12.4 / 18.6 /
+34.6 s for the three modes, 0.00628 and 0.00686 for the media embedding, and
+6.31e-6 for the tower; the timings are the software rasteriser, not a GPU.
 
 The automatic policy keeps the text tower's and the audio tower's projections
 on the host: the batched linear runtime is rebuilt for every weight

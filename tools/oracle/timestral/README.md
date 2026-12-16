@@ -35,6 +35,15 @@ cargo build --profile release-fast --bin rust-model-inference
 
 转换脚本从 `config.json` 读取模型配置，`general.name` 使用目录名，不再硬编码 209M 参数。
 
+配置分两类：**形状字段**（`d_model` / `num_heads` / `mlp_hidden_dim` /
+`block_schedule` / `patch_size` / `quantile_knots`）取值自由——官方四个尺寸就是靠它们
+不同；**语义字段**（`use_asinh` / `rope_theta` / `norm_eps` / `attn_bias` /
+`mlp_bias` / `block_size` / `context_length` 等 16 个）取值被**钉死**：运行时只读形状
+字段（`src/models/timestral/mod.rs`），其余字段被原样写进 GGUF 的 `timestral.config`
+却没人看。checkpoint 自带的 config 若与实现不一致（例如 `use_asinh: false`，而运行时
+永远用 `asinh`），导出的模型**行为会与它的 config 不符而且不报错** ⇒ 转换器直接
+拒绝，报错里带 "configuration"。不认识的字段同样拒绝。
+
 `series.json`：
 
 ```json

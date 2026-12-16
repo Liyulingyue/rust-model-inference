@@ -1,5 +1,5 @@
 //! Standard dense adapter; the shared recipe owns the execution order.
-use super::session::LlamaSession;
+use super::session::{ForwardTail, LlamaSession};
 use crate::compute::dense::{run_dense_layer, DenseCpu, DenseOp};
 use crate::core::scratchpad::KvCache;
 use crate::ops::kernel::{QuantizedTensor, Weight};
@@ -37,7 +37,7 @@ pub(super) fn eligible(s: &LlamaSession<'_>) -> Result<(), String> {
 pub(super) fn forward_cpu(
     s: &mut LlamaSession<'_>,
     tokens: &[u32],
-    project_logits: bool,
+    tail: ForwardTail,
 ) -> Result<(), String> {
     let c = &s.config;
     let rows = tokens.len();
@@ -153,15 +153,22 @@ pub(super) fn forward_cpu(
             false,
         )?;
     }
-    if !project_logits {
+    if tail == ForwardTail::None {
         return Ok(());
     }
+    // Output norm. The LM head and the embedding contract both consume
+    // the final row's normalized hidden state, so it is computed once
+    // here and published to the session.
     crate::ops::rms_norm(
         &scratch.x[(rows - 1) * width..x_len],
         &s.weights.output_norm,
         &mut scratch.normed[..width],
         c.eps,
     );
+    if tail == ForwardTail::Hidden {
+        s.hidden_state.copy_from_slice(&scratch.normed[..width]);
+        return Ok(());
+    }
     let output = Weight::from_quantized(QuantizedTensor::from_bytes(
         s.weights.output_weight,
         s.weights.output_type,
@@ -204,6 +211,9 @@ pub(super) fn gpu_shape(s: &LlamaSession<'_>) -> crate::vulkan::dense::DenseShap
         approximate_silu_multiline: false,
         attention_mode: crate::vulkan::ops::AttentionMode::OnlineF32,
         compensated_rms_norm: false,
+        // The llama path runs the online F32 attention, whose reductions
+        // are not the F32 KV ones; the flag does not apply to it.
+        f32_kv_cpu_reductions: false,
     }
 }
 
@@ -285,7 +295,7 @@ impl LlamaSession<'_> {
     pub(super) fn compute_chunk(
         &mut self,
         tokens: &[u32],
-        project_logits: bool,
+        tail: ForwardTail,
     ) -> Result<(), String> {
         use crate::compute::ComputePolicy;
         let rows = tokens.len();
@@ -333,7 +343,7 @@ impl LlamaSession<'_> {
                             base,
                             crate::vulkan::dense::ChunkExtras::default(),
                             rows,
-                            project_logits,
+                            tail.projects_logits(),
                         )
                         .map_err(|e| e.to_string())?;
                     crate::compute::state::commit_kv_cache(
@@ -347,8 +357,14 @@ impl LlamaSession<'_> {
                         result.k_delta,
                         result.v_delta,
                     )?;
-                    if project_logits {
+                    if tail.projects_logits() {
                         self.scratch.logits.copy_from_slice(result.logits);
+                    }
+                    if tail == ForwardTail::Hidden {
+                        // The Vulkan path records the output norm into its
+                        // own `normed` buffer; read it back so the
+                        // session's hidden state matches the CPU path.
+                        self.hidden_state = gpu.read_hidden().map_err(|e| e.to_string())?;
                     }
                     gpu.commit_token();
                     Ok::<_, String>(())
@@ -380,11 +396,11 @@ impl LlamaSession<'_> {
         // A CPU chunk must never re-enter legacy per-matmul GPU dispatch.
         let _cpu = ComputePolicy::Cpu.cpu_scope();
         let result = if eligible(self).is_ok() {
-            forward_cpu(self, tokens, project_logits)
+            forward_cpu(self, tokens, tail)
         } else if rows == 1 {
-            self.forward_one_token(tokens[0], project_logits)
+            self.forward_one_token(tokens[0], tail)
         } else {
-            self.forward_chunk_batched_real(tokens, rows, base, project_logits)
+            self.forward_chunk_batched_real(tokens, rows, base, tail)
         };
         self.seq_len = base;
         let result = result.and_then(|()| {
@@ -403,7 +419,7 @@ impl LlamaSession<'_> {
             });
             if valid
                 && finite(&self.scratch.x[..rows * self.config.n_embd])
-                && (!project_logits || finite(&self.scratch.logits))
+                && (!tail.projects_logits() || finite(&self.scratch.logits))
             {
                 Ok(())
             } else {

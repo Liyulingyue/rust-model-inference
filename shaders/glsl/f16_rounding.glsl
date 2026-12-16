@@ -40,3 +40,12 @@ uint f32_to_f16_rte(float value) {
 float round_f16_rte(float value) {
     return unpackHalf2x16(f32_to_f16_rte(value)).x;
 }
+
+/// Read one F16 value out of a word that holds two of them.
+///
+/// The even element of a pair sits in the low half, so a word holds
+/// `bits_even | (bits_odd << 16)`.
+float f16_half(uint word, uint index) {
+    vec2 pair = unpackHalf2x16(word);
+    return (index & 1u) == 0u ? pair.x : pair.y;
+}

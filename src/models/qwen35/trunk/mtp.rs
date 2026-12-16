@@ -110,6 +110,8 @@ pub(crate) fn forward_mtp(
         Some(position),
         false,
         None,
+        None,
+        false,
         #[cfg(feature = "parity-trace")]
         false,
     );

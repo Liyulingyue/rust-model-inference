@@ -229,7 +229,7 @@ def _emit_f32_or_bf16_to_f32(
 
 def _emit_f32(gguf: GgufWriter, name: str, raw: bytes, shape: tuple) -> None:
     """Norms / biases stored as F32 in the qwen35 trunk
-    (`src/models/qwen35/trunk/weights.rs::get_f32_tensor`)."""
+    (`src/models/hybrid/trunk/weights.rs::get_f32_tensor`)."""
     n = 1
     for d in shape:
         n *= d
@@ -438,7 +438,7 @@ def write_text_gguf(
         )
     _emit_bf16(gguf, "token_embd.weight", embed.raw, tuple(embed.shape))
     # tie_word_embeddings=true → no `output.weight`; engine constructs output
-    # from `token_embd.weight` (see `src/models/qwen35/trunk/weights.rs`).
+    # from `token_embd.weight` (see `src/models/hybrid/trunk/weights.rs`).
 
     for i in range(p["text_n_layer"]):
         layer = f"model.language_model.layers.{i}"

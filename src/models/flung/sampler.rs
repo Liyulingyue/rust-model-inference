@@ -75,8 +75,21 @@ impl<'a> FlungModel<'a> {
             .unwrap_or_else(|| i64::from(rand::random::<u32>() & 0x7fff_ffff));
         let mut rng = StdRng::seed_from_u64(seed as u64);
         let pad = (BLOCK_SIZE - prompt.len() % BLOCK_SIZE) % BLOCK_SIZE;
+        // The device graph keeps its own KV cache, so a generation either
+        // uses it for every block or for none of them.
+        #[cfg(feature = "vulkan")]
+        let device = self.device_covers(pad + prompt.len() + budget);
+        #[cfg(not(feature = "vulkan"))]
+        let device = false;
+        if std::env::var_os("RMI_FLUNG_PROFILE").is_some() {
+            eprintln!("[flung-profile] device_path={device} context={budget}");
+        }
+        #[cfg(feature = "vulkan")]
+        if device {
+            self.reset_device_context();
+        }
         let mut caches = self.empty_caches();
-        self.prefill(prompt, pad, &mut caches)?;
+        self.prefill(prompt, pad, &mut caches, device)?;
         let mut produced = 0usize;
         let mut forwards = 0usize;
         let mut blocks = 0usize;
@@ -96,6 +109,7 @@ impl<'a> FlungModel<'a> {
                 options.temperature,
                 options.top_p,
                 options.stable_stop,
+                device,
             )?;
             blocks += 1;
             forwards += nfe;
@@ -112,7 +126,7 @@ impl<'a> FlungModel<'a> {
             if produced >= budget {
                 break;
             }
-            self.run_clean(&ids, &positions, &mut caches)?;
+            self.run_clean(&ids, &positions, &mut caches, device)?;
         }
         Ok(GenerationResult {
             reply_ids,
@@ -129,6 +143,7 @@ impl<'a> FlungModel<'a> {
         prompt: &[u32],
         offset: usize,
         caches: &mut [LayerCache],
+        device: bool,
     ) -> Result<(), String> {
         let mut start = 0usize;
         while start < prompt.len() {
@@ -137,7 +152,7 @@ impl<'a> FlungModel<'a> {
             let positions: Vec<u32> = (offset + start..offset + end)
                 .map(|position| position as u32)
                 .collect();
-            self.run_clean(&prompt[start..end], &positions, caches)?;
+            self.run_clean(&prompt[start..end], &positions, caches, device)?;
             start = end;
         }
         Ok(())
@@ -148,6 +163,7 @@ impl<'a> FlungModel<'a> {
         ids: &[u32],
         positions: &[u32],
         caches: &mut [LayerCache],
+        device: bool,
     ) -> Result<(), String> {
         if ids.len() != positions.len() {
             return Err("FLUNG clean block ids and positions differ in length".into());
@@ -163,6 +179,7 @@ impl<'a> FlungModel<'a> {
             true,
             false,
             false,
+            device,
         )?;
         Ok(())
     }
@@ -177,6 +194,7 @@ impl<'a> FlungModel<'a> {
         temperature: f32,
         top_p: f32,
         stable_stop: usize,
+        device: bool,
     ) -> Result<(Vec<u32>, usize), String> {
         let rows = positions.len();
         let width = self.config().d_model;
@@ -185,7 +203,9 @@ impl<'a> FlungModel<'a> {
         let grid = time_grid(steps);
         let mut previous_ids: Option<Vec<u32>> = None;
         let mut unchanged = 0usize;
+        let profile = std::env::var_os("RMI_FLUNG_PROFILE").is_some();
         for step in 0..steps {
+            let forward_started = std::time::Instant::now();
             let mut t = grid[step];
             let t_next = grid[step + 1];
             if t > EPS_MIN {
@@ -201,12 +221,33 @@ impl<'a> FlungModel<'a> {
                 false,
                 true,
                 true,
+                device,
             )?;
             let logits = output
                 .logits
                 .as_ref()
                 .ok_or("FLUNG denoiser did not return logits")?;
-            let ids = argmax_rows(logits, self.config().vocab_size, rows)?;
+            if profile {
+                eprintln!(
+                    "[flung-profile] step={step} forward={:.3}s",
+                    forward_started.elapsed().as_secs_f64()
+                );
+            }
+            let argmax_started = std::time::Instant::now();
+            let ids = argmax_rows(self.pool(), logits, self.config().vocab_size, rows)?;
+            if profile {
+                eprintln!(
+                    "[flung-profile] argmax elapsed={:.3}s",
+                    argmax_started.elapsed().as_secs_f64()
+                );
+            }
+            if profile {
+                eprintln!(
+                    "[flung-profile] step={step} argmax0={} first8={:?}",
+                    ids[0],
+                    &ids[..8.min(ids.len())]
+                );
+            }
             if let Some(previous) = &previous_ids {
                 unchanged = if ids == *previous { unchanged + 1 } else { 0 };
             }
@@ -214,7 +255,14 @@ impl<'a> FlungModel<'a> {
                 return Ok((ids, steps));
             }
             previous_ids = Some(ids.clone());
+            let expected_started = std::time::Instant::now();
             let x0 = self.expected_state(logits, rows, temperature, top_p)?;
+            if profile {
+                eprintln!(
+                    "[flung-profile] step={step} expected_state={:.3}s",
+                    expected_started.elapsed().as_secs_f64()
+                );
+            }
             hint = x0.clone();
             if t_next > EPS_MIN {
                 let noise = random_normal(rows * width, rng);
@@ -272,23 +320,39 @@ fn random_normal(len: usize, rng: &mut StdRng) -> Vec<f32> {
     output
 }
 
-fn argmax_rows(logits: &[f32], vocab: usize, rows: usize) -> Result<Vec<u32>, String> {
+/// The argmax of every row of the logits.
+///
+/// The rows are independent, so they go to the thread pool: a block is 128
+/// rows of 151,936 values, and one thread walks all of them.
+fn argmax_rows(
+    pool: &crate::core::thread_pool::ComputePool,
+    logits: &[f32],
+    vocab: usize,
+    rows: usize,
+) -> Result<Vec<u32>, String> {
     if logits.len() != rows * vocab {
         return Err("Invalid FLUNG logits shape for argmax".into());
     }
-    let mut ids = Vec::with_capacity(rows);
-    for row in 0..rows {
-        let values = &logits[row * vocab..(row + 1) * vocab];
-        let mut best = 0usize;
-        let mut best_value = f32::NEG_INFINITY;
-        for (index, &value) in values.iter().enumerate() {
-            if value > best_value {
-                best = index;
-                best_value = value;
+    let mut ids = vec![0u32; rows];
+    let ids_ptr = ids.as_mut_ptr();
+    let logits_ptr = logits.as_ptr();
+    pool.compute(|worker, threads| {
+        let start = rows * worker / threads;
+        let end = rows * (worker + 1) / threads;
+        for row in start..end {
+            let values = unsafe { std::slice::from_raw_parts(logits_ptr.add(row * vocab), vocab) };
+            let mut best = 0usize;
+            let mut best_value = f32::NEG_INFINITY;
+            for (index, &value) in values.iter().enumerate() {
+                if value > best_value {
+                    best = index;
+                    best_value = value;
+                }
             }
+            // Every worker owns its own rows.
+            unsafe { *ids_ptr.add(row) = best as u32 };
         }
-        ids.push(best as u32);
-    }
+    });
     Ok(ids)
 }
 
@@ -309,7 +373,8 @@ mod tests {
 
     #[test]
     fn argmax_uses_the_first_index_on_ties() {
-        let ids = argmax_rows(&[1.0, 3.0, 3.0, 2.0], 4, 1).unwrap();
+        let pool = crate::core::thread_pool::ComputePool::new(2);
+        let ids = argmax_rows(&pool, &[1.0, 3.0, 3.0, 2.0], 4, 1).unwrap();
         assert_eq!(ids, [1]);
     }
 

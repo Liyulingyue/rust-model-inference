@@ -276,7 +276,9 @@ pub(super) fn build_auk(
                 .max(1),
             sample_rate: options.resolution.unwrap_or(24_000) as u32,
             seed: options.seed.unwrap_or(0),
-            sway_sampling_coef: options.auk_sway.or(Some(-1.0)),
+            sway_sampling_coef: options
+                .auk_sway
+                .or(Some(AukOptions::UPSTREAM_SWAY_SAMPLING_COEF)),
             flash: options.auk_flash,
         },
     })

@@ -97,9 +97,10 @@ PY
   3060 Ti. The 18 GB weights cannot stay resident on 8 GB, so this path took
   535.48 s and is a correctness/reference path.
 - Strict Vulkan Q4_0: **passed**, same 9 reply IDs as BF16; 2-step/32 took
-  8.96 s, 4-step/32 took 11.43 s, and 64-step/128 took 265.22 s. The 4.8 GB
-  weights, expected-state table and attention arena stay resident; this is the
-  target GPU format for 8 GB.
+  about 7.1 s, 4-step/32 took 11–18 s, and 64-step/128 took 213.77 s after
+  expected-state prewarm and BF16 radix top-p. The 4.8 GB weights,
+  expected-state table and attention arena stay resident; this is the target
+  GPU format for 8 GB.
 - 64-step full (`--steps 64 --stable-stop 0`): **passed**, 64 forwards,
   `Hello! How can I assist you today?`, `elapsed=729.83s`.
 - Tokenizer/template: **passed** (13 prompt tokens, IDs above).

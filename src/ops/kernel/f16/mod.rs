@@ -68,6 +68,42 @@ impl<'a> F16Kernel<'a> {
         scalar::forward_f16_rows(self.weight, input, output, n_in, n_out, ith, nth);
     }
 
+    /// ggml-parity path: llama.cpp multiplies an F16 weight by F32
+    /// activations with `ggml_vec_dot_f16`, which rounds the activations to
+    /// F16 and accumulates the products with the F16 dot's own order. The
+    /// default `forward_f32_rows` uses a different vector order, so callers
+    /// that compare raw F32 bits against llama.cpp opt in here.
+    ///
+    /// **Not the default, and no production caller uses it**: the Jina v5
+    /// Omni audio tower used to, and measured what the difference is worth
+    /// — the aligned projection differs from llama.cpp's by a relative L2 of
+    /// 1.6e-3 with a cosine of 0.9999987, which is behaviourally
+    /// indistinguishable, so the tower keeps the repository's own arithmetic
+    /// (`docs/develop/GGML_PARITY_BOUNDARY.md` has the bill). This stays as
+    /// the opt-in entry point for a parity harness or a diagnostic.
+    fn forward_f32_rows_ggml(
+        &self,
+        input: &[f32],
+        output: &mut [f32],
+        n_in: usize,
+        n_out: usize,
+        ith: usize,
+        nth: usize,
+    ) {
+        let (start, end) = scalar::row_range(n_out, ith, nth);
+        if start >= end {
+            return;
+        }
+        let activations: Vec<u16> = input[..n_in]
+            .iter()
+            .map(|value| crate::ops::f32_to_f16(*value))
+            .collect();
+        for row in start..end {
+            let weight = &self.weight[row * n_in * 2..(row + 1) * n_in * 2];
+            output[row] = crate::ops::dot_f16_f16_bytes_ggml(&activations, weight, n_in);
+        }
+    }
+
     pub fn forward_scaled(
         &self,
         input: &[f32],
@@ -219,6 +255,35 @@ impl<'a> Kernel for F16Kernel<'a> {
                     .mul_add(dequant_q8(input_q8, input_scales, k), sum);
             }
             output[i] = sum;
+        }
+    }
+
+    fn forward_prepared_ggml(
+        &self,
+        input_f32: &[f32],
+        input_q8: &[u8],
+        input_scales: &[f32],
+        q8_k: Option<&[crate::ops::quant::BlockQ8K]>,
+        output: &mut [f32],
+        n_in: usize,
+        n_out: usize,
+        ith: usize,
+        nth: usize,
+    ) {
+        if input_f32.len() >= n_in {
+            self.forward_f32_rows_ggml(input_f32, output, n_in, n_out, ith, nth);
+        } else {
+            self.forward_prepared(
+                input_f32,
+                input_q8,
+                input_scales,
+                q8_k,
+                output,
+                n_in,
+                n_out,
+                ith,
+                nth,
+            );
         }
     }
 

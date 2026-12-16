@@ -3,8 +3,9 @@
 //! Mirrors `bf16/neon.rs` minus the BF16→F32 unpack step. 4-wide FMA
 //! per inner iteration, hsum via `vaddvq_f32` at row end.
 //!
-//! TODO-005: once a CI target exposes aarch64, validate against the
-//! scalar reference in `super::scalar`.
+//! The scalar reference is checked on aarch64: the CI's aarch64 job runs
+//! this module's tests on the emulator (`scripts/ci-aarch64-suite.sh`), so
+//! the comparison against `super::scalar` happens on every push.
 
 #![cfg(all(target_arch = "aarch64", target_endian = "little"))]
 
@@ -43,7 +44,11 @@ pub unsafe fn matmul_f32_vs_f32_neon(
             index += 4;
         }
         while index < n_in {
-            total += *(weight_ptr.add((row_off + index) * 4) as *const f32) * *input_ptr.add(index);
+            let w = weight_ptr
+                .add((row_off + index) * 4)
+                .cast::<f32>()
+                .read_unaligned();
+            total += w * *input_ptr.add(index);
             index += 1;
         }
         *output_ptr.add(output_index) = total;
@@ -128,7 +133,10 @@ pub unsafe fn matmul_f32_vs_f32_neon_tiled(
                     }
                     // The scalar tail: the same order as the per-token kernel.
                     while index < n_in {
-                        let w = *(weight_ptr.add((row_off + index) * 4) as *const f32);
+                        let w = weight_ptr
+                            .add((row_off + index) * 4)
+                            .cast::<f32>()
+                            .read_unaligned();
                         for token in 0..group_len {
                             totals[token] +=
                                 w * *input_ptr.add((token_group + token) * n_in + index);

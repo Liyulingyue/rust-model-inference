@@ -119,6 +119,10 @@ cargo +1.98.1 build --locked --profile release-fast \
 
 `quality.py` downloads and verifies three LibriSpeech clean narration clips and their attribution files using the SHA256 entries from [librosa 0.11.0's registry](https://github.com/librosa/librosa/blob/0.11.0/librosa/util/example_data/registry.txt). The clips are Garth Comira (`5703-47212-0000`), Anders Lankford (`3436-172162-0000`) and Heather Barnett (`198-209-0000`); [LibriSpeech SLR12](https://www.openslr.org/12/), CC BY 4.0. Audio remains in the ignored model directory.
 
+`test_quality.py` checks the paired-speech generator, and it needs only `scipy`
+and `einops`: `pesq`, `pystoi` and `soundfile` are imported where the corpus
+sweep uses them, not at the top of the module, so the test does not need them.
+
 Each clean clip is cropped to [1, 4) seconds, resampled to 8/16 kHz, and mixed with seed-17 stationary Gaussian noise at 0/10 dB SNR. Common gain prevents clipping; clean/noisy waveforms are quantized to PCM16 before evaluation. These 12 three-second pairs exercise the 2-second overlap path. PESQ-NB (8 kHz), PESQ-WB (16 kHz) and STOI use the **clean speech** as reference for noisy, official and native outputs. The oracle computes its own STFT and network inputs using the pinned official CPU `selective_scan_ref`; the published CUDA driver was not run. Both oracle variants use the native PCM16 output encoding; no extra time alignment or gain normalization is applied outside the metrics.
 
 The script records per-case quality, native-minus-official deltas, independent waveform errors, input/source/binary hashes, versions and timings. The predeclared quality-delta limits are absolute PESQ <= 0.05 and STOI <= 0.005; these are bounded quality checks, separate from the unchanged strict waveform tolerances. It checks normal-build CPU/Auto WAV identity and rejects a traced binary. Three speakers with stationary synthetic noise cannot establish general perceptual equivalence or remove the Experimental status.

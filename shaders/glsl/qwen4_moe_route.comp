@@ -1,0 +1,167 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "host_libm.glsl"
+#include "f32_divide.glsl"
+
+// The router of a layer: softmax over the experts, then the top-k.
+//
+// The kernel this replaces ran the whole thing on one thread: it walked
+// the experts twice to find the maximum and the exponentials, walked them
+// again to sum them, and then walked them once more per selected slot to
+// find the top-k. Every one of those walks read the probabilities from
+// the arena, so the last one was two thousand dependent global loads --
+// a quarter of a millisecond per layer on a decode-sized batch, with the
+// device idle.
+//
+// Here the work is split across the lanes of a workgroup. The maximum,
+// the exponentials and the normalization are element-wise, so they run in
+// parallel. The sum stays in index order on one thread, because the
+// probabilities are the ones the host computes and a different summation
+// order would move them in the last bits -- and the top-k boundary is
+// decided by the last bits. The top-k itself becomes a parallel argmax
+// per slot, with the tie broken towards the lower expert index, exactly
+// as the serial scan did.
+//
+// The arithmetic is the same as the serial kernel: the same exponential,
+// the same compensated sum, the same reciprocal, the same division. Only
+// the order in which the elements are visited changes, and the only
+// order-sensitive part of that is the sum.
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) buffer Arena { uint data[]; } arena;
+layout(push_constant) uniform PC {
+    uint logits; uint probs; uint ids; uint weights;
+    uint experts; uint used; float scale; uint normalized;
+} pc;
+
+const uint LANES = 64u;
+/// The number of slots the kernel can select. A layer selects a handful.
+const uint MAX_SELECTED = 64u;
+
+shared float s_max[LANES];
+shared float s_prob[LANES];
+shared uint s_index[LANES];
+shared uint s_ids[MAX_SELECTED];
+shared uint s_valid[LANES];
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint token = gl_WorkGroupID.z;
+    uint logits = pc.logits + token * pc.experts;
+    uint probs = pc.probs + token * pc.experts;
+    uint ids = pc.ids + token * pc.used;
+    uint weights = pc.weights + token * pc.used;
+
+    // The maximum of the logits, and whether they are all finite.
+    float local_max = -1.0 / 0.0;
+    bool local_valid = true;
+    for (uint e = lane; e < pc.experts; e += LANES) {
+        float value = uintBitsToFloat(arena.data[logits + e]);
+        local_valid = local_valid && !isnan(value) && !isinf(value);
+        local_max = max(local_max, value);
+    }
+    s_max[lane] = local_max;
+    s_valid[lane] = local_valid ? 1u : 0u;
+    barrier();
+    for (uint step = LANES / 2u; step > 0u; step >>= 1u) {
+        if (lane < step) {
+            s_max[lane] = max(s_max[lane], s_max[lane + step]);
+            s_valid[lane] = s_valid[lane] & s_valid[lane + step];
+        }
+        barrier();
+    }
+    float maximum = s_max[0];
+    bool valid = s_valid[0] != 0u;
+
+    // The exponentials. Element-wise, so every lane takes its own share.
+    for (uint e = lane; e < pc.experts; e += LANES) {
+        float value = exp_reference(uintBitsToFloat(arena.data[logits + e]) - maximum);
+        arena.data[probs + e] = floatBitsToUint(value);
+    }
+    barrier();
+
+    // The sum of the exponentials, in index order, on one thread. The
+    // order is what the host sums in, and the top-k boundary is decided
+    // by the last bits of the result.
+    if (lane == 0u) {
+        precise float total = 0.0;
+        precise float correction = 0.0;
+        for (uint e = 0u; e < pc.experts; e++) {
+            float value = uintBitsToFloat(arena.data[probs + e]);
+            precise float next = total + value;
+            correction += total >= value ? (total - next) + value : (value - next) + total;
+            total = next;
+        }
+        s_max[0] = reciprocal_positive_sum(total, correction);
+    }
+    barrier();
+    float inverse = s_max[0];
+
+    // The normalization. Element-wise again.
+    for (uint e = lane; e < pc.experts; e += LANES) {
+        float value = uintBitsToFloat(arena.data[probs + e]);
+        arena.data[probs + e] = floatBitsToUint(value * inverse);
+    }
+    barrier();
+
+    // The top-k. One parallel argmax per slot.
+    for (uint slot = 0u; slot < pc.used; slot++) {
+        float best = -1.0;
+        uint chosen = 0u;
+        for (uint e = lane; e < pc.experts; e += LANES) {
+            bool selected = false;
+            for (uint previous = 0u; previous < slot; previous++) {
+                selected = selected || s_ids[previous] == e;
+            }
+            float probability = uintBitsToFloat(arena.data[probs + e]);
+            // Strict comparison preserves ascending IDs for equal
+            // probabilities.
+            if (!selected && probability > best) { best = probability; chosen = e; }
+        }
+        s_prob[lane] = best;
+        s_index[lane] = chosen;
+        barrier();
+        for (uint step = LANES / 2u; step > 0u; step >>= 1u) {
+            if (lane < step) {
+                float left = s_prob[lane];
+                uint left_index = s_index[lane];
+                float right = s_prob[lane + step];
+                uint right_index = s_index[lane + step];
+                bool take_left = left > right || (left == right && left_index < right_index);
+                s_prob[lane] = take_left ? left : right;
+                s_index[lane] = take_left ? left_index : right_index;
+            }
+            barrier();
+        }
+        if (lane == 0u) {
+            arena.data[ids + slot] = s_index[0];
+            arena.data[weights + slot] = floatBitsToUint(s_prob[0]);
+            s_ids[slot] = s_index[0];
+        }
+        barrier();
+    }
+
+    // The weights of the selected experts, normalized over the selection.
+    if (lane == 0u) {
+        precise float selected_sum = 0.0;
+        precise float selected_correction = 0.0;
+        for (uint slot = 0u; slot < pc.used; slot++) {
+            float best = uintBitsToFloat(arena.data[weights + slot]);
+            precise float next = selected_sum + best;
+            selected_correction += selected_sum >= best
+                ? (selected_sum - next) + best
+                : (best - next) + selected_sum;
+            selected_sum = next;
+        }
+        selected_sum = max(selected_sum + selected_correction, 6.103515625e-5);
+        for (uint slot = 0u; slot < pc.used; slot++) {
+            precise float normalized =
+                divide_finite_normal(uintBitsToFloat(arena.data[weights + slot]), selected_sum);
+            arena.data[pc.normalized + token * pc.used + slot] =
+                valid ? floatBitsToUint(normalized) : 0x7fc00000u;
+            arena.data[weights + slot] =
+                valid ? floatBitsToUint(normalized * pc.scale) : 0x7fc00000u;
+        }
+    }
+}

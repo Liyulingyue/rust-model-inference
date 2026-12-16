@@ -14,10 +14,11 @@ use std::time::Instant;
 /// as `qwen35` and its text tower loads through the same `Qwen35Model`, so it
 /// needs no separate scorer. It was missing here while the plain multimodal
 /// gate already accepted it, which left 35B-A3B able to chat but not score.
-const IMAGE_JEV_ARCHES: [&str; 7] = [
+const IMAGE_JEV_ARCHES: [&str; 8] = [
     "sensenova_loop",
     "qwen35",
     "qwen35moe",
+    "qwen4exp",
     "qwen3",
     "qwen3vl",
     "qwen3vlmoe",
@@ -109,7 +110,7 @@ fn run_jev_decision_data_with_image(
         // a `Qwen35Model` with `moe` set, so `run_forward_logits_qwen35_with_batch`
         // and the `minicpmv4_7` projector path are identical. Only the arch
         // string differs.
-        "qwen35" | "qwen35moe" | "sensenova_loop" => qwen35::run_jev_decision_qwen35(
+        "qwen35" | "qwen35moe" | "qwen4exp" | "sensenova_loop" => qwen35::run_jev_decision_qwen35(
             source.clone(),
             context,
             &prepared,
@@ -666,14 +667,23 @@ pub(crate) fn compute_jev_result(
                 .unwrap_or(0)
         })
         .collect();
-    let max_logit = label_ids
-        .iter()
-        .map(|&id| logits[id as usize])
-        .fold(f32::NEG_INFINITY, f32::max);
-    let mut exps: Vec<f32> = label_ids
-        .iter()
-        .map(|&id| (logits[id as usize] - max_logit).exp())
+    let label_logits: Vec<_> = label_ids
+        .into_iter()
+        .map(|id| logits[id as usize])
         .collect();
+    compute_jev_result_from_labels(q, labels, &label_logits, prefill_ms)
+}
+
+/// Format JEV results from scores in candidate order. Callers with their own
+/// tokenizer resolve single-token labels before using this readout.
+pub(crate) fn compute_jev_result_from_labels(
+    q: &PreparedQuestion,
+    labels: &[char],
+    logits: &[f32],
+    prefill_ms: u128,
+) -> (JevResult, usize) {
+    let max_logit = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut exps: Vec<f32> = logits.iter().map(|&v| (v - max_logit).exp()).collect();
     let sum: f32 = exps.iter().sum();
     for v in exps.iter_mut() {
         *v /= sum;

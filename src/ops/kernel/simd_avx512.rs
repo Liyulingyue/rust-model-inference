@@ -108,10 +108,14 @@ macro_rules! avx512_matmul_packed {
 }
 
 /// Emit the token-tiled sibling of [`avx512_matmul_packed`]: the dot body
-/// above, verbatim, nested inside `(row-tile × token-tile)` blocking so the
-/// weight panel and the input panel stay resident in L2 across the inner
-/// loops.  Per-(row, token) values are bit-identical to the per-token
-/// kernel; only the loop nesting changes.
+/// above, nested inside `(row-tile × token-tile)` blocking so the weight
+/// panel and the input panel stay resident in L2 across the inner loops.
+/// Per-(row, token) values are bit-identical to the per-token kernel; only
+/// the loop nesting changes.
+///
+/// The weight row is unpacked once into a scratch row that every token of the
+/// tile reads, and four tokens are interleaved so the accumulator chains do
+/// not serialise on the FMA latency.
 #[macro_export]
 macro_rules! avx512_matmul_packed_tiled {
     (
@@ -137,8 +141,14 @@ macro_rules! avx512_matmul_packed_tiled {
             use ::std::arch::x86_64::*;
             const ROW_TILE: usize = 32;
             const TOKEN_TILE: usize = 32;
+            const TOKEN_UNROLL: usize = 4;
             let w_ptr = weight.as_ptr();
             let out_ptr = output.as_mut_ptr();
+            // The unpacked weight row of one output feature. Every token of
+            // the tile reads it, so the weight conversion happens once per
+            // row instead of once per (row, token) pair.
+            let mut scratch = vec![0.0f32; n_in];
+            let scratch_ptr = scratch.as_mut_ptr();
 
             let mut row_tile = row_start;
             while row_tile < row_end {
@@ -148,16 +158,103 @@ macro_rules! avx512_matmul_packed_tiled {
                     let token_stop = (token_tile + TOKEN_TILE).min(n_tokens);
                     for row in row_tile..row_stop {
                         let row_byte = row * n_in * $bytes_per_element;
-                        let out_row = out_ptr.add(row);
-                        for token in token_tile..token_stop {
-                            let i_ptr = input.as_ptr().add(token * n_in);
-                            let mut acc0 = _mm512_setzero_ps();
-                            let mut acc1 = _mm512_setzero_ps();
+                        let mut i = 0;
+                        while i + 16 <= n_in {
+                            let w = $unpack_16(w_ptr, row_byte, i);
+                            _mm512_storeu_ps(scratch_ptr.add(i), w);
+                            i += 16;
+                        }
+                        while i < n_in {
+                            *scratch_ptr.add(i) = $scalar_unpack(w_ptr, row_byte, i);
+                            i += 1;
+                        }
+
+                        let mut token = token_tile;
+                        while token + TOKEN_UNROLL <= token_stop {
+                            let mut acc0_0 = _mm512_setzero_ps();
+                            let mut acc1_0 = _mm512_setzero_ps();
+                            let mut acc0_1 = _mm512_setzero_ps();
+                            let mut acc1_1 = _mm512_setzero_ps();
+                            let mut acc0_2 = _mm512_setzero_ps();
+                            let mut acc1_2 = _mm512_setzero_ps();
+                            let mut acc0_3 = _mm512_setzero_ps();
+                            let mut acc1_3 = _mm512_setzero_ps();
+                            let x0 = input.as_ptr().add(token * n_in);
+                            let x1 = input.as_ptr().add((token + 1) * n_in);
+                            let x2 = input.as_ptr().add((token + 2) * n_in);
+                            let x3 = input.as_ptr().add((token + 3) * n_in);
 
                             let mut i = 0;
                             while i + 32 <= n_in {
-                                let w_lo = $unpack_16(w_ptr, row_byte, i);
-                                let w_hi = $unpack_16(w_ptr, row_byte, i + 16);
+                                let w_lo = _mm512_loadu_ps(scratch_ptr.add(i));
+                                let w_hi = _mm512_loadu_ps(scratch_ptr.add(i + 16));
+                                let v0_lo = _mm512_loadu_ps(x0.add(i));
+                                let v0_hi = _mm512_loadu_ps(x0.add(i + 16));
+                                let v1_lo = _mm512_loadu_ps(x1.add(i));
+                                let v1_hi = _mm512_loadu_ps(x1.add(i + 16));
+                                let v2_lo = _mm512_loadu_ps(x2.add(i));
+                                let v2_hi = _mm512_loadu_ps(x2.add(i + 16));
+                                let v3_lo = _mm512_loadu_ps(x3.add(i));
+                                let v3_hi = _mm512_loadu_ps(x3.add(i + 16));
+                                acc0_0 = _mm512_fmadd_ps(w_lo, v0_lo, acc0_0);
+                                acc1_0 = _mm512_fmadd_ps(w_hi, v0_hi, acc1_0);
+                                acc0_1 = _mm512_fmadd_ps(w_lo, v1_lo, acc0_1);
+                                acc1_1 = _mm512_fmadd_ps(w_hi, v1_hi, acc1_1);
+                                acc0_2 = _mm512_fmadd_ps(w_lo, v2_lo, acc0_2);
+                                acc1_2 = _mm512_fmadd_ps(w_hi, v2_hi, acc1_2);
+                                acc0_3 = _mm512_fmadd_ps(w_lo, v3_lo, acc0_3);
+                                acc1_3 = _mm512_fmadd_ps(w_hi, v3_hi, acc1_3);
+                                i += 32;
+                            }
+                            while i + 16 <= n_in {
+                                let w_f = _mm512_loadu_ps(scratch_ptr.add(i));
+                                acc0_0 = _mm512_fmadd_ps(w_f, _mm512_loadu_ps(x0.add(i)), acc0_0);
+                                acc0_1 = _mm512_fmadd_ps(w_f, _mm512_loadu_ps(x1.add(i)), acc0_1);
+                                acc0_2 = _mm512_fmadd_ps(w_f, _mm512_loadu_ps(x2.add(i)), acc0_2);
+                                acc0_3 = _mm512_fmadd_ps(w_f, _mm512_loadu_ps(x3.add(i)), acc0_3);
+                                i += 16;
+                            }
+                            // Scalar tail: same separate accumulator as the
+                            // per-token kernel (see the comment there).
+                            let mut tail_0 = 0.0f32;
+                            let mut tail_1 = 0.0f32;
+                            let mut tail_2 = 0.0f32;
+                            let mut tail_3 = 0.0f32;
+                            while i < n_in {
+                                let w_val = *scratch_ptr.add(i);
+                                tail_0 = w_val.mul_add(*x0.add(i), tail_0);
+                                tail_1 = w_val.mul_add(*x1.add(i), tail_1);
+                                tail_2 = w_val.mul_add(*x2.add(i), tail_2);
+                                tail_3 = w_val.mul_add(*x3.add(i), tail_3);
+                                i += 1;
+                            }
+                            let base = out_ptr.add(row + token * n_out);
+                            *base = unsafe {
+                                $crate::ops::kernel::simd_avx512::hsum512(acc0_0)
+                                    + $crate::ops::kernel::simd_avx512::hsum512(acc1_0)
+                            } + tail_0;
+                            *base.add(n_out) = unsafe {
+                                $crate::ops::kernel::simd_avx512::hsum512(acc0_1)
+                                    + $crate::ops::kernel::simd_avx512::hsum512(acc1_1)
+                            } + tail_1;
+                            *base.add(2 * n_out) = unsafe {
+                                $crate::ops::kernel::simd_avx512::hsum512(acc0_2)
+                                    + $crate::ops::kernel::simd_avx512::hsum512(acc1_2)
+                            } + tail_2;
+                            *base.add(3 * n_out) = unsafe {
+                                $crate::ops::kernel::simd_avx512::hsum512(acc0_3)
+                                    + $crate::ops::kernel::simd_avx512::hsum512(acc1_3)
+                            } + tail_3;
+                            token += TOKEN_UNROLL;
+                        }
+                        while token < token_stop {
+                            let mut acc0 = _mm512_setzero_ps();
+                            let mut acc1 = _mm512_setzero_ps();
+                            let i_ptr = input.as_ptr().add(token * n_in);
+                            let mut i = 0;
+                            while i + 32 <= n_in {
+                                let w_lo = _mm512_loadu_ps(scratch_ptr.add(i));
+                                let w_hi = _mm512_loadu_ps(scratch_ptr.add(i + 16));
                                 let x_lo = _mm512_loadu_ps(i_ptr.add(i));
                                 let x_hi = _mm512_loadu_ps(i_ptr.add(i + 16));
                                 acc0 = _mm512_fmadd_ps(w_lo, x_lo, acc0);
@@ -165,7 +262,7 @@ macro_rules! avx512_matmul_packed_tiled {
                                 i += 32;
                             }
                             while i + 16 <= n_in {
-                                let w_f = $unpack_16(w_ptr, row_byte, i);
+                                let w_f = _mm512_loadu_ps(scratch_ptr.add(i));
                                 let x_f = _mm512_loadu_ps(i_ptr.add(i));
                                 acc0 = _mm512_fmadd_ps(w_f, x_f, acc0);
                                 i += 16;
@@ -174,17 +271,17 @@ macro_rules! avx512_matmul_packed_tiled {
                             // per-token kernel (see the comment there).
                             let mut tail_sum = 0.0f32;
                             while i < n_in {
-                                let w_val = $scalar_unpack(w_ptr, row_byte, i);
+                                let w_val = *scratch_ptr.add(i);
                                 let x_val = *i_ptr.add(i);
                                 tail_sum = w_val.mul_add(x_val, tail_sum);
                                 i += 1;
                             }
-
                             let total = unsafe {
                                 $crate::ops::kernel::simd_avx512::hsum512(acc0)
                                     + $crate::ops::kernel::simd_avx512::hsum512(acc1)
                             } + tail_sum;
-                            *out_row.add(token * n_out) = total;
+                            *out_ptr.add(row + token * n_out) = total;
+                            token += 1;
                         }
                     }
                     token_tile = token_stop;

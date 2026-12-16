@@ -106,6 +106,9 @@ pub struct BPETokenizer {
     add_eos: bool,
     byte_fallback: bool,
     normalize_nfc: bool,
+    /// llama.cpp's ignore_merges: a pre-token that is already a whole vocab
+    /// token skip BPE merges. Qwen4's tokenizer sets this.
+    ignore_merges: bool,
 }
 
 const QWEN_SEMANTIC_TOKENS: &[(&str, &str)] = &[
@@ -488,6 +491,7 @@ impl BPETokenizer {
             add_eos: false,
             byte_fallback: false,
             normalize_nfc: false,
+            ignore_merges: false,
         };
         if tokenizer.vocab_size() != MODEL_VOCAB_SIZE {
             return Err(format!(
@@ -603,6 +607,7 @@ impl BPETokenizer {
             add_eos: false,
             byte_fallback: true,
             normalize_nfc: false,
+            ignore_merges: false,
         };
         // Sanity check: every QWEN25_OMNI_SPECIAL_TOKENS text must round-trip.
         for (i, text) in QWEN25_OMNI_SPECIAL_TOKENS.iter().enumerate() {
@@ -800,6 +805,7 @@ impl BPETokenizer {
             add_eos: false,
             byte_fallback: false,
             normalize_nfc: false,
+            ignore_merges: false,
         };
         if tokenizer.vocab_size() != QWEN2_HF_VOCAB_ROWS {
             return Err(format!(
@@ -828,6 +834,7 @@ impl BPETokenizer {
         };
 
         let mut forced_add_bos = false;
+        let mut ignore_merges = false;
         let pre = if gemma4 {
             PreTokenizer::Gemma4
         } else {
@@ -853,6 +860,10 @@ impl BPETokenizer {
             let pre = match get_meta("tokenizer.ggml.pre") {
                 Some(MetaValue::String(value)) if value == "qwen2" => PreTokenizer::Qwen2,
                 Some(MetaValue::String(value)) if value == "qwen35" => PreTokenizer::Qwen35,
+                Some(MetaValue::String(value)) if value == "qwen4" => {
+                    ignore_merges = true;
+                    PreTokenizer::Qwen35
+                }
                 Some(MetaValue::String(value)) if value == "spark2_5" => PreTokenizer::Spark2_5,
                 Some(MetaValue::String(value)) if value == "hunyuan-dense" => {
                     PreTokenizer::HunyuanDense
@@ -919,7 +930,7 @@ impl BPETokenizer {
                 Some(MetaValue::String(value)) if value == "mellum2" => PreTokenizer::Mellum2,
                 Some(MetaValue::String(value)) => {
                     return Err(format!(
-                        "Unsupported tokenizer.ggml.pre {value:?}; expected qwen2 or qwen35, hunyuan, hunyuan-dense, lfm2, llama-bpe, pixtral, falcon-h1, exaone, jina-v1-en, jina-v2-code, roberta-bpe, k2-horizon, minicpm5, gpt-4o, inkling2, tekken, mellum2, or glm4"
+                        "Unsupported tokenizer.ggml.pre {value:?}; expected qwen2, qwen35 or qwen4, hunyuan, hunyuan-dense, lfm2, llama-bpe, pixtral, falcon-h1, exaone, jina-v1-en, jina-v2-code, roberta-bpe, k2-horizon, minicpm5, gpt-4o, inkling2, tekken, mellum2, or glm4"
                     ));
                 }
                 _ => return Err("Missing or invalid tokenizer.ggml.pre".into()),
@@ -1102,6 +1113,7 @@ impl BPETokenizer {
                 get_meta("tokenizer.ggml.normalizer.nfc"),
                 "tokenizer.ggml.normalizer.nfc",
             )?,
+            ignore_merges,
         })
     }
 
@@ -1187,6 +1199,7 @@ impl BPETokenizer {
             add_eos: false,
             byte_fallback: false,
             normalize_nfc: false,
+            ignore_merges: false,
         })
     }
 
@@ -1277,6 +1290,18 @@ impl BPETokenizer {
     }
 
     fn encode_bpe_segment(&self, text: &str) -> Vec<u32> {
+        // llama.cpp's ignore_merges: if the whole pre-token is already a
+        // token, do not run BPE on it (Qwen4's tokenizer sets this).
+        if self.ignore_merges && !text.is_empty() {
+            let encoded: String = text
+                .as_bytes()
+                .iter()
+                .map(|byte| self.byte_encoder[*byte as usize].as_str())
+                .collect();
+            if let Some(&id) = self.token_to_id.get(&encoded) {
+                return vec![id];
+            }
+        }
         let mut symbols: Vec<Symbol> = if self.pre == PreTokenizer::Gemma4 {
             text.chars()
                 .map(|value| Symbol {
@@ -2810,6 +2835,18 @@ mod tests {
         BPETokenizer::from_gguf_metadata(|key| metadata.get(key).cloned())
     }
 
+    #[test]
+    fn qwen4_uses_whole_vocab_pretoken_without_a_merge() {
+        for (pre, expected) in [("qwen4", vec![5]), ("qwen35", vec![0, 1])] {
+            let mut tokenizer = tokenizer_with_pre(Some(pre)).unwrap();
+            tokenizer.tokens.push("ab".into());
+            tokenizer.token_types.push(TokenType::Normal);
+            tokenizer.token_to_id.insert("ab".into(), 5);
+            assert_eq!(tokenizer.encode("ab", EncodeOptions::default()), expected);
+            assert_eq!(tokenizer.encode("ba", EncodeOptions::default()), [1, 0]);
+        }
+    }
+
     /// The same fixture, plus a BOS token id and an optional
     /// `tokenizer.ggml.add_bos_token` key.
     fn tokenizer_with_bos_policy(
@@ -2913,7 +2950,7 @@ mod tests {
             .contains("tokenizer.ggml.pre"));
         assert!(tokenizer_with_pre(Some("default"))
             .unwrap_err()
-            .contains("qwen2 or qwen35"));
+            .contains("Unsupported tokenizer.ggml.pre"));
     }
 
     #[test]

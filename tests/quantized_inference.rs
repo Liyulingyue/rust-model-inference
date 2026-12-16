@@ -260,28 +260,56 @@ fn q8_k_quantizer_uses_llama_nearest_even_rounding() {
     assert_eq!(&blocks[0].qs[..5], &[-127, 0, 2, 2, 0]);
 }
 
+/// The prepared (fast) path and the scalar kernel are **two references**,
+/// and the repository keeps both on purpose:
+///
+/// * the **shared K-quant order** (`ops::quant::kquant_i32_first`) is the
+///   canonical one -- the aarch64 production kernel, the AVX2 kernel and
+///   the Vulkan shader all agree with it bit for bit, and that is what
+///   makes `gpu == cpu` hold on every machine;
+/// * the **scalar** kernel is the one that matches llama.cpp, and it keeps
+///   eight F32 accumulators with unfused adds, so it lands a few ULP away
+///   from the shared order.
+///
+/// The prepared path dispatches into the first family on a host that has the
+/// SIMD kernel and into the second on one that has not, so it cannot be
+/// compared against the scalar kernel bit for bit -- that assertion was
+/// written before the shared order existed (PR #3) and it only held by
+/// accident of the input: on the library's own seeds the two differ by up to
+/// 165 ULP for Q4_K and 16 ULP for Q6_K.
+///
+/// What this test pins instead: the prepared path is the dispatched dot
+/// product (the kernel does not do its own arithmetic), and the fast path
+/// does not move the answer. The bit-for-bit half of the contract -- "the
+/// AVX2 kernel is the shared order" -- lives in the library, next to the
+/// order it defines, because only there the dispatch is known.
 #[test]
-fn q4_k_prepared_path_matches_existing_scalar_dot_bits() {
+fn q4_k_prepared_path_is_the_dispatched_dot_product_and_stays_close_to_the_scalar() {
     let weight: Vec<u8> = (0usize..144)
         .map(|index| index.wrapping_mul(29).wrapping_add(7) as u8)
         .collect();
     let input: Vec<f32> = (0..256)
         .map(|index| ((index as i32 % 23) - 11) as f32 / 7.0)
         .collect();
-    let expected = rust_model_inference::ops::quant::vec_dot_q4k_q8k_scalar(
-        &weight,
-        &rust_model_inference::ops::quant::quantize_row_q8_k(&input),
-    );
+    let quantized = rust_model_inference::ops::quant::quantize_row_q8_k(&input);
+    let dispatched = rust_model_inference::ops::quant::vec_dot_q4k_q8k(&weight, &quantized);
+    let scalar = rust_model_inference::ops::quant::vec_dot_q4k_q8k_scalar(&weight, &quantized);
     let kernel = Q4_KKernel::new(&weight, 256, 1);
     let mut actual = [0.0f32];
 
     kernel.forward_prepared(&input, &[], &[], None, &mut actual, 256, 1, 0, 1);
 
-    assert_eq!(actual[0].to_bits(), expected.to_bits());
+    assert_eq!(actual[0].to_bits(), dispatched.to_bits());
+    let relative = (actual[0] - scalar).abs() / scalar.abs().max(1e-3);
+    assert!(
+        relative < 1e-5,
+        "the prepared Q4_K path moved the answer: {actual:?} vs {scalar:?} (relative {relative:e})"
+    );
 }
 
+/// The same contract as the Q4_K one above, for Q6_K.
 #[test]
-fn q6_k_prepared_path_matches_existing_scalar_dot_bits() {
+fn q6_k_prepared_path_is_the_dispatched_dot_product_and_stays_close_to_the_scalar() {
     let mut weight: Vec<u8> = (0usize..210)
         .map(|index| index.wrapping_mul(17).wrapping_add(3) as u8)
         .collect();
@@ -289,16 +317,20 @@ fn q6_k_prepared_path_matches_existing_scalar_dot_bits() {
     let input: Vec<f32> = (0..256)
         .map(|index| ((index as i32 % 19) - 9) as f32 / 5.0)
         .collect();
-    let expected = rust_model_inference::ops::quant::vec_dot_q6k_q8k_scalar(
-        &weight,
-        &rust_model_inference::ops::quant::quantize_row_q8_k(&input),
-    );
+    let quantized = rust_model_inference::ops::quant::quantize_row_q8_k(&input);
+    let dispatched = rust_model_inference::ops::quant::vec_dot_q6k_q8k(&weight, &quantized);
+    let scalar = rust_model_inference::ops::quant::vec_dot_q6k_q8k_scalar(&weight, &quantized);
     let kernel = Q6_KKernel::new(&weight, 256, 1);
     let mut actual = [0.0f32];
 
     kernel.forward_prepared(&input, &[], &[], None, &mut actual, 256, 1, 0, 1);
 
-    assert_eq!(actual[0].to_bits(), expected.to_bits());
+    assert_eq!(actual[0].to_bits(), dispatched.to_bits());
+    let relative = (actual[0] - scalar).abs() / scalar.abs().max(1e-3);
+    assert!(
+        relative < 1e-5,
+        "the prepared Q6_K path moved the answer: {actual:?} vs {scalar:?} (relative {relative:e})"
+    );
 }
 
 #[test]

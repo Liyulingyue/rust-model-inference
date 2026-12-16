@@ -403,3 +403,125 @@ mod tests {
         );
     }
 }
+
+// The flat layout.
+//
+// The transposed layout above serves the kernels that give one lane per
+// output row. The routed experts want the other decomposition: one warp
+// per output row, with the lanes splitting the reduction axis, because a
+// layer of experts has few rows and many independent projections, and the
+// parallelism of the lanes is what fills the device.
+//
+// That decomposition needs a row to be a run of bytes the lanes can walk
+// together. Here the quantized values of a row are one run and the scales
+// of the row are a second run:
+//
+// ```text
+// data   = row * n_in + element        (the 32 int8 of every block)
+// scales = row * blocks * 2 + block * 2 (the f16 of every block)
+// ```
+//
+// A warp then reads 32 consecutive words of the data run, which is 128
+// bytes in one cache line, where the block layout puts the four bytes a
+// lane wants 34 bytes apart from the next lane's four.
+
+/// The length of the flat layout of an `n_in` by `n_out` matrix.
+///
+/// The data run comes first and the scales follow it. The scales start at
+/// a word boundary, so a scale never straddles two words.
+pub(crate) fn flat_size(n_in: usize, n_out: usize) -> usize {
+    let blocks = n_in / PAYLOAD_BYTES;
+    n_out * n_in + n_out * blocks * 2
+}
+
+/// The byte offset of the scales run of the flat layout.
+pub(crate) fn flat_scale_offset(n_in: usize, n_out: usize) -> usize {
+    n_out * n_in
+}
+
+/// Rewrite the rows `first..last` of a Q8_0 matrix into the flat layout.
+///
+/// The rows of the flat layout are contiguous, so a range of rows is a
+/// range of the output as well, and the copy can be split over threads.
+pub(crate) fn flatten_q8_0_rows_into(
+    packed: &mut [u8],
+    weight: &[u8],
+    n_in: usize,
+    n_out: usize,
+    first: usize,
+    last: usize,
+) {
+    let blocks = n_in / PAYLOAD_BYTES;
+    if blocks == 0 || n_out == 0 || first >= last {
+        return;
+    }
+    let scale_base = flat_scale_offset(n_in, n_out);
+    for row in first..last.min(n_out) {
+        let source = row * blocks * BLOCK_BYTES;
+        let data = row * n_in;
+        let scales = scale_base + row * blocks * 2;
+        for block in 0..blocks {
+            let from = source + block * BLOCK_BYTES;
+            let to = data + block * PAYLOAD_BYTES;
+            packed[to..to + PAYLOAD_BYTES].copy_from_slice(&weight[from + 2..from + BLOCK_BYTES]);
+            let to = scales + block * 2;
+            packed[to..to + 2].copy_from_slice(&weight[from..from + 2]);
+        }
+    }
+}
+
+/// Read one weight element out of the flat layout.
+///
+/// The device kernel walks the layout the same way, so this is the host
+/// mirror of its addressing.
+#[cfg(test)]
+fn flat_element(packed: &[u8], n_in: usize, n_out: usize, out: usize, index: usize) -> f32 {
+    let blocks = n_in / PAYLOAD_BYTES;
+    let block = index / PAYLOAD_BYTES;
+    let element = index % PAYLOAD_BYTES;
+    let scale_at = flat_scale_offset(n_in, n_out) + out * blocks * 2 + block * 2;
+    let scale =
+        crate::ops::float::f16_to_f32(u16::from_le_bytes([packed[scale_at], packed[scale_at + 1]]));
+    let value = packed[out * n_in + block * PAYLOAD_BYTES + element] as i8;
+    scale * f32::from(value)
+}
+
+#[cfg(test)]
+mod flat_tests {
+    use super::*;
+
+    #[test]
+    fn the_flat_layout_keeps_every_element() {
+        let (n_in, n_out) = (128usize, 5usize);
+        let blocks = n_in / PAYLOAD_BYTES;
+        let mut weight = vec![0u8; n_out * blocks * BLOCK_BYTES];
+        for (index, byte) in weight.iter_mut().enumerate() {
+            *byte = (index % 251) as u8;
+        }
+        // The scales have to be a real f16, so the values can be checked.
+        for row in 0..n_out {
+            for block in 0..blocks {
+                let at = (row * blocks + block) * BLOCK_BYTES;
+                weight[at..at + 2].copy_from_slice(&0x3400u16.to_le_bytes());
+            }
+        }
+        let mut packed = vec![0u8; flat_size(n_in, n_out)];
+        flatten_q8_0_rows_into(&mut packed, &weight, n_in, n_out, 0, n_out);
+        for row in 0..n_out {
+            for index in 0..n_in {
+                let mut expected = [0u8; 34];
+                let block = index / 32;
+                let element = index % 32;
+                let at = (row * blocks + block) * 34;
+                expected[..2].copy_from_slice(&weight[at..at + 2]);
+                expected[2 + element] = weight[at + 2 + element];
+                let scale =
+                    crate::ops::float::f16_to_f32(u16::from_le_bytes([expected[0], expected[1]]));
+                let value = expected[2 + element] as i8;
+                let expected = scale * f32::from(value);
+                let actual = flat_element(&packed, n_in, n_out, row, index);
+                assert_eq!(actual, expected, "row {row} index {index}");
+            }
+        }
+    }
+}
