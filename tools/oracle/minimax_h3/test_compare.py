@@ -1,0 +1,80 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+from .compare import NAMES, compare, records
+
+
+class ComparisonTest(unittest.TestCase):
+    def test_discrete_and_lossy_contracts_are_distinct(self):
+        x = np.arange(20, dtype=np.float32)
+        y = x + 1e-5
+        self.assertFalse(compare("tags", x, y)["ok"])
+        self.assertTrue(compare("positions", x, y)["ok"])
+        self.assertTrue(compare("latents.audio.0", x, y)["ok"])
+        self.assertFalse(compare("latents.audio.0", x, x * 1.01)["ok"])
+        self.assertTrue(compare("pixels", x * 0, x * 0 + 0.001)["ok"])
+        self.assertFalse(compare("pcm", x, -x)["ok"])
+        for z in [x[:-1], x * np.nan]:
+            with self.assertRaises(ValueError):
+                compare("text.50", x, z)
+
+    def test_missing_or_out_of_order_snapshots_are_not_a_pass(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            path = root / "trace.jsonl"
+            np.ones(32, dtype="<f4").tofile(root / "v")
+            entry = {
+                "binary_path": str(root / "v"),
+                "name": "h3.ids",
+                "occurrence": 0,
+                "len": 32,
+                "shape": [32],
+                "finite": True,
+            }
+            for rows in [[], [entry], [entry, entry], [{**entry, "occurrence": 1}]]:
+                path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+                with self.assertRaises(ValueError):
+                    records(path, steps=2)
+
+    def test_multiple_steps_and_video_windows_keep_their_order(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            trace = root / "trace.jsonl"
+            rows = []
+
+            def sample(name, value, occurrence=0, layer=None):
+                data = root / str(len(rows))
+                np.array([value], dtype="<f4").tofile(data)
+                rows.append(
+                    dict(
+                        name=name,
+                        binary_path=str(data),
+                        layer=layer,
+                        occurrence=occurrence,
+                        finite=True,
+                        len=1,
+                        shape=[1],
+                    )
+                )
+
+            for name in list(NAMES)[:7]:
+                sample(name, 1)
+            for i in range(2):
+                sample("h3.latents.video", i, i, i)
+                sample("h3.latents.audio", i + 2, i, i)
+            sample("h3.video.rgb", 0.25, 0, 0)
+            sample("h3.video.rgb", 0.75, 1, 1)
+            sample("h3.audio.pcm", 0)
+            trace.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            arrays = records(trace, 3)
+            np.testing.assert_allclose(arrays["pixels"], [0.25, 0.75])
+            np.testing.assert_allclose(arrays["latents.audio.1"], [3])
+            with self.assertRaises(ValueError):
+                records(trace, 2)
+            Path(rows[-1]["binary_path"]).write_bytes(bytes(5))
+            with self.assertRaisesRegex(ValueError, "length mismatch"):
+                records(trace, 3)

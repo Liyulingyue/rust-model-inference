@@ -1,0 +1,110 @@
+# MiniMax-H3 音视频生成
+
+[MiniMax-H3](https://huggingface.co/MiniMaxAI/MiniMax-H3) 的两个公开基础模型共用同一套图文编码器和音视频 VAE，各有一套 DiT。按输入选择权重。
+
+| 分区 | 输入 | 生成内容 |
+|---|---|---|
+| `fl2va` | 提示词，可带首帧、尾帧或首尾两帧 | 文生音视频、首尾帧控制 |
+| `ref2va` | 提示词和有序图片、视频、音频，至少一个视觉参考 | 多模态参考生成 |
+
+版本状态和实测范围见[验证记录](../../tools/oracle/minimax_h3/validation.md)。这是本地基础模型推理。提示词按原文编码，可传入自行准备的结构化描述。此入口不会请求云端改写提示词。托管的 Context IR 和 Regenerate 2K 不在此权重包内。
+
+## 准备
+
+按[转换说明](../../tools/converter/minimax_h3/README.md)准备同一目录中的 27 个 GGUF 分片。`--model` 指向第一片。单套 Q8_0 的张量约 66.35 GB，运行时还需激活、工作区、设备上传和媒体缓冲。长视频的注意力计算量增长很快，建议先用下方的小尺寸检查输入与后端。
+
+输出需要 `ffmpeg`，视频或音频参考另需 `ffprobe`。两个工具都应支持 `fd:` 读入，FFmpeg 应支持 H.264 和 AAC 编码。可用 `ffmpeg -protocols` 检查。下面的命令从仓库根目录运行。
+
+```sh
+cargo build --locked --profile release-fast --features vulkan \
+  --bin rust-model-inference --bin rust-model-server
+BIN=target/release-fast
+H3=models/MiniMax-H3/gguf
+FL="$H3/minimax-h3-fl2va-q8_0-00001-of-00027.gguf"
+REF="$H3/minimax-h3-ref2va-q8_0-00001-of-00027.gguf"
+```
+
+仅 CPU 构建可去掉 `--features vulkan` 并选 `--compute cpu`。`auto` 使用仓库设备策略，`vulkan` 要求可用的 Vulkan 计算路径。启用 `RMI_COMPUTE_TRACE=1` 查看实际投影后端。媒体处理、拼接和部分逐元素计算在主机上执行。
+
+## CLI
+
+先验证最小的完整去噪和解码路径。此例只执行一次网络求值，生成 22 帧，适合检查安装和对齐。画面和音质不代表正式生成的效果。
+
+```sh
+"$BIN/rust-model-inference" --model "$FL" --prompt 'A cat' \
+  --width 32 --height 32 --video-frames 22 --steps 2 --seed 42 \
+  --compute cpu --threads 8 --out probe.mp4
+ffprobe -v error -show_entries stream=codec_name,width,height,avg_frame_rate,nb_frames,sample_rate,channels probe.mp4
+```
+
+FL2VA 可省略任意一端。`--image` 提供首帧，单独传 `--reference` 即尾帧。两端都给时，第一张确定默认画布，第二张等比放大后居中裁剪。Ref2VA 的这两个标志都表示图片参考，`--reference` 可重复。已有文件需显式指定 `--overwrite`。
+
+```sh
+"$BIN/rust-model-inference" --model "$FL" \
+  --prompt 'A cat stretches on a windowsill. A bird calls outside.' \
+  --image start.png --reference end.png --video-frames 124 \
+  --steps 30 --compute auto --seed 42 --out keyframes.mp4
+```
+
+有顺序要求的多模态输入用 `--video-request` 指定 JSON 文件或 `-` 从标准输入读取。将生成参数放入同一请求，避免与命令行参数重复。路径相对于当前工作目录。
+
+```sh
+"$BIN/rust-model-inference" --model "$REF" --video-request - \
+  --compute auto --out reference.mp4 <<'JSON'
+{
+  "prompt": "The subject from <Picture 1> walks into the scene from <Video 1>.",
+  "frames": 124,
+  "steps": 30,
+  "seed": 42,
+  "references": [
+    {"kind": "image", "path": "subject.png"},
+    {"kind": "video", "path": "scene.mp4"},
+    {"kind": "audio", "path": "sound.wav"}
+  ]
+}
+JSON
+```
+
+## HTTP
+
+```sh
+"$BIN/rust-model-server" --model "$FL" --host 127.0.0.1 --port 8080 \
+  --compute cpu --threads 8
+```
+
+```sh
+curl --fail-with-body http://127.0.0.1:8080/v1/videos/generations \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":"A cat","width":32,"height":32,"frames":22,"steps":2,"seed":42}' \
+  -o response.mp4
+```
+
+返回单个 `video/mp4`，含 24 fps 视频和 32 kHz 双声道音频。服务器一次接受一个生成任务，占用时返回 429。HTTP 参考文件必须使用标准 Base64 编码的 `data`，不接受本地路径、远程 URL 或 `data:` 前缀。CLI 也能使用相同的请求。以下示例给 FL2VA 提供尾帧。
+
+```sh
+python3 - <<'PY' >last.json
+import base64, json
+from pathlib import Path
+data = base64.b64encode(Path("end.png").read_bytes()).decode()
+print(json.dumps({"prompt": "A cat settles down.", "references": [{"kind": "last", "data": data}]}))
+PY
+curl --fail-with-body http://127.0.0.1:8080/v1/videos/generations \
+  -H 'Content-Type: application/json' --data-binary @last.json -o last.mp4
+```
+
+## 请求约束
+
+| JSON 参数 | 行为 |
+|---|---|
+| `prompt` | 必填，非空，至多 65536 个 UTF-8 字节。请勿手填图像或视频占位 token |
+| `width`、`height` | 同时提供，均为 32 的正倍数，面积不超过 2048²，宽高比在 1:4 到 4:1 之间。默认按首个关键帧或 16:9 计算 |
+| `frames`、`fps` | 默认 124 帧，固定 24 fps。22 至 345 帧，向上对齐为 `17n + 5`。模型卡推荐 4 至 15 秒，固定版本 Diffusers 默认使用至少 5 秒，短序列仅用于诊断 |
+| `steps` | 2 至 1000，默认 30。含终点的 sigma 数量，网络求值次数为 `steps - 1` |
+| `seed` | 非负，默认 42。固定种子可复现实验输入，不保证跨硬件逐位相同 |
+| `flow_shift`、`audio_flow_shift` | 视频和音频噪声调度的正数偏移，默认 12 和 3 |
+| `canvas_short_edge`、`reference_image_short_edge` | 默认 768 和 2048。范围为 32 至 2048 的 32 倍数。前者用于自动画布和参考视频，按 768 × 1344 的面积上限缩放后取整。后者独立控制 Ref2VA 图片 |
+| `references` | FL2VA 接受 `first`、`last` 各至多一个，按此顺序。Ref2VA 按数组顺序接受至多 9 张 `image`、3 个 `video` 和 3 个 `audio`，总计至多 12 项。单项只能给 `path` 或 `data` 之一 |
+
+参考图片支持 PNG、JPEG、WebP。参考视频统一到 24 fps，至少需 13 个有效帧才能构成一对 2 fps 视觉采样。参考音频支持单声道或双声道，统一到 32 kHz 双声道。视频自带的声音先于该视频进入序列。参考媒体按目标时长截断。请遵守[模型卡的输入范围](https://huggingface.co/MiniMaxAI/MiniMax-H3)，参考视频和独立音频每段建议 2 至 15 秒。程序分别检查按目标时长截取后的视频和独立音频总长，每种合计至多 15 秒。内嵌音轨按视频处理。解码单次读取的时限为 5 分钟。请求 JSON 上限 96 MiB，解码 Base64 后的媒体文件合计上限 64 MiB，服务器返回的 MP4 上限 128 MiB。
+
+不支持 `stream`、聊天采样参数、KV 缓存、JEV 或逐 token 输出。底层推理流程见[开发说明](../develop/MINIMAX_H3.md)。

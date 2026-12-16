@@ -1,0 +1,271 @@
+"""Pinned Diffusers H3 DiT, with block-at-a-time parameter materialization."""
+
+import argparse
+import json
+import time
+from pathlib import Path
+
+import torch
+from diffusers.models.transformers.transformer_minimax_h3 import (
+    MiniMaxH3RotaryPosEmbed,
+    MiniMaxH3Transformer3DModel,
+)
+from diffusers.modular_pipelines.minimax_h3.before_denoise import (
+    MiniMaxH3PrepareLayoutStep,
+    MiniMaxH3Ref2VAPrepareLayoutStep,
+    MiniMaxH3SetTimestepsStep,
+    patchify_video_latents,
+)
+from diffusers.schedulers.scheduling_minimax_h3 import MiniMaxH3Scheduler
+from scripts.convert_minimax_h3_to_diffusers import (
+    MINIMAX_H3_TRANSFORMER_CONFIG as CONFIG,
+    convert_transformer_key,
+    reorder_interleaved_qkv,
+)
+
+from .checkpoint import Checkpoint, read, write
+
+
+class PrefixComplete(Exception):
+    """Stop after block 1 for the two-block diagnostic."""
+
+
+def state(checkpoint, prefix, include_heads):
+    result = {}
+    for key in checkpoint.files:
+        if not key.startswith(checkpoint.variant + "."):
+            continue
+        name = key.split(".", 1)[1]
+        if prefix:
+            if not name.startswith(prefix):
+                continue
+        elif name.startswith("blocks.") or (not include_heads and name.startswith("final_layer.")):
+            continue
+        w = checkpoint.get(key)
+        if name.endswith(".attn.qkv_proj.weight"):
+            w = reorder_interleaved_qkv(w, CONFIG["num_attention_heads"], CONFIG["attention_head_dim"])
+        for k, value in convert_transformer_key(name, w, CONFIG):
+            result[k.removeprefix(prefix.replace("blocks.", "transformer_blocks."))] = value
+    return result
+
+
+def model(checkpoint, out, prefix, times):
+    with torch.device("meta"):
+        net = MiniMaxH3Transformer3DModel(**CONFIG).eval()
+    net.rope = MiniMaxH3RotaryPosEmbed()
+    missing, unexpected = net.load_state_dict(state(checkpoint, "", not prefix), strict=False, assign=True)
+    allowed = ("transformer_blocks.",) + (("norm_out.", "proj_out.", "audio_proj_out.") if prefix else ())
+    assert not unexpected and all(k.startswith(allowed) for k in missing), (missing, unexpected)
+
+    def prepare(i):
+        def enter(block, inputs):
+            block.load_state_dict(state(checkpoint, f"blocks.{i}.", False), strict=True, assign=True)
+            times["start"] = time.perf_counter()
+
+        return enter
+
+    def release(i):
+        def leave(block, inputs, output):
+            times["blocks_s"] += time.perf_counter() - times["start"]
+            block.to_empty(device="meta")
+            if prefix or i in (0, 24, 49):
+                write(out, f"block.{i}", output)
+            if prefix and i == 1:
+                raise PrefixComplete()
+
+        return leave
+
+    for i, block in enumerate(net.transformer_blocks):
+        block.register_forward_pre_hook(prepare(i))
+        block.register_forward_hook(release(i))
+    net.token_refiner.register_forward_hook(lambda _, __, x: write(out, "refined", x))
+    return net
+
+
+def mixed_conditions(checkpoint):
+    from diffusers import AutoencoderKLMiniMaxH3Audio
+    from diffusers.modular_pipelines.minimax_h3.encoders import encode_vae_condition
+    from safetensors.torch import load_file
+
+    from .components import MEAN, STD, video_model
+    from .media import references
+
+    import numpy as np
+
+    refs = references()
+    video = torch.from_numpy(refs[1].frames[:22]).permute(3, 0, 1, 2)[None]
+    still = torch.from_numpy(np.array(refs[2].image)).permute(2, 0, 1)[None, :, None]
+    vae = video_model(checkpoint)
+    visual = [encode_vae_condition(vae, pixels, MEAN, STD) for pixels in (video, still)]
+    del vae
+    folder = checkpoint.root / "FL2VA/audio_vae"
+    cfg = json.loads((folder / "config.json").read_text())
+    net = AutoencoderKLMiniMaxH3Audio().eval()
+    net.load_state_dict(load_file(folder / "model.safetensors"))
+    audio = []
+    for ref in refs[:2]:
+        mean = net.encode(ref.audio[:, None]).latent_dist.mode().transpose(1, 2)
+        normalized = (mean - torch.tensor(cfg["latents_mean"])) / torch.tensor(cfg["latents_std"])
+        audio.append(normalized.reshape(-1, 32))
+    return refs, visual, audio
+
+
+def layout_and_latents(checkpoint, args, grid, na, txt, gen):
+    text_dir = args.text or args.out
+    meta = json.loads((text_dir / "tokens.json").read_text())
+    tags = torch.tensor(meta["tags"], dtype=torch.long)
+    if len(tags) != txt.size(1):
+        raise ValueError("presentation does not match text activations")
+    visual, tracks, refs = [], [], []
+    anchors = ()
+    if args.reference == "mixed":
+        refs, visual, tracks = mixed_conditions(checkpoint)
+    elif args.reference:
+        import numpy as np
+        from PIL import Image
+        from diffusers.modular_pipelines.minimax_h3.encoders import encode_vae_condition
+        from diffusers.modular_pipelines.minimax_h3.references import MiniMaxH3ImageReference
+
+        from .components import MEAN, STD, video_model
+
+        anchors = ("first", "last") if args.reference == "both" else (args.reference,)
+        vae = video_model(checkpoint)
+        for name in ("reference.png", "last.png")[: len(anchors)]:
+            picture = Image.open(text_dir / name).convert("RGB")
+            pixels = torch.from_numpy(np.array(picture)).permute(2, 0, 1)[None, :, None]
+            visual.append(encode_vae_condition(vae, pixels, MEAN, STD))
+            refs.append(MiniMaxH3ImageReference(image=picture))
+    if checkpoint.variant == "ref2va":
+        layout = MiniMaxH3Ref2VAPrepareLayoutStep.build_ref2va_packed_sequence(
+            tags, refs, visual, tracks, *grid, na, (1, 2, 2), 2, 2, 0
+        )
+    else:
+        layout = MiniMaxH3PrepareLayoutStep.build_packed_sequence(
+            tags, *grid, na, (1, 2, 2), 2, 2, 0, anchors
+        )
+    scheduler = MiniMaxH3Scheduler(shift=12.0)
+    conditions = []
+    for condition in visual:
+        noised = scheduler.scale_noise(condition, 0.999, torch.randn(condition.shape, generator=gen))
+        conditions.append(patchify_video_latents(noised, (1, 2, 2)))
+    target = patchify_video_latents(torch.randn(1, 24, *grid, generator=gen), (1, 2, 2))
+    video = torch.cat(conditions + [target])
+    audio = torch.cat(tracks + [torch.randn(na * 2, 32, generator=gen)])
+    return layout, video, audio
+
+
+def run(checkpoint, args):
+    out = args.out
+    txt = read(args.text or out, "text.3" if args.prefix else "text.50").view(1, -1, 5120)
+    if args.text and args.text != out:
+        for name in ["tokens.json", "text.3.f32" if args.prefix else "text.50.f32"]:
+            (out / name).write_bytes((args.text / name).read_bytes())
+    grid = ((args.frames - 5) // 17 * 5 + 2, args.height // 16, args.width // 16)
+    na = round(args.frames / 24 * 40)
+    gen = torch.Generator().manual_seed(args.seed)
+    layout, video, audio = layout_and_latents(checkpoint, args, grid, na, txt, gen)
+    positions, tags, vi, ai, ti, nv_cond, na_cond = layout
+    write(out, "positions", positions)
+    write(out, "tags", tags)
+    write(out, "initial.video", video)
+    write(out, "initial.audio", audio)
+    sched_v = MiniMaxH3Scheduler(shift=12.0)
+    sched_a = MiniMaxH3Scheduler(shift=3.0)
+    sched_v.set_timesteps(args.steps)
+    sched_a.set_timesteps(args.steps)
+    times = {"blocks_s": 0.0}
+    net = model(checkpoint, out, args.prefix, times)
+    start = time.perf_counter()
+    for i, (tv, ta) in enumerate(zip(sched_v.timesteps, sched_a.timesteps)):
+        t, indices = MiniMaxH3SetTimestepsStep.build_row_timesteps(
+            vi,
+            ai,
+            nv_cond,
+            na_cond,
+            ti.numel(),
+            0.25 if args.prefix else float(tv),
+            0.75 if args.prefix else float(ta),
+            max(float(tv), 0.999),
+            1.0,
+        )
+        try:
+            pred = net(video[None], audio[None], txt, t, indices, tags, positions, vi, ai, ti)
+        except PrefixComplete:
+            break
+        video[nv_cond:] = sched_v.step(pred.sample[0, nv_cond:], tv, video[nv_cond:]).prev_sample
+        audio[na_cond:] = sched_a.step(pred.audio_sample[0, na_cond:], ta, audio[na_cond:]).prev_sample
+        write(out, f"latents.video.{i}", video)
+        write(out, f"latents.audio.{i}", audio)
+    print({"wall_s": time.perf_counter() - start, "blocks_s": times["blocks_s"]})
+
+
+def complete(checkpoint, args):
+    """Time the entire reference including loading individual weights and writing fixtures."""
+    from transformers import Qwen3VLConfig
+
+    from . import components, conditioning
+
+    start = time.perf_counter()
+    config = Qwen3VLConfig.from_pretrained(checkpoint.root / "FL2VA/text_encoder")
+    mixed = args.reference == "mixed"
+    images = 2 if args.reference == "both" else int(args.reference in ("image", "first", "last"))
+    if images or mixed:
+        conditioning.vision(checkpoint, args.out, config.vision_config, images, mixed)
+    conditioning.text(checkpoint, args.out, config, "A cat", 0, 50, images, mixed)
+    encoded = time.perf_counter()
+    run(checkpoint, args)
+    denoised = time.perf_counter()
+    components.decode_joint(checkpoint, args.out, args.steps, args.frames, args.height, args.width)
+    end = time.perf_counter()
+    timings = {
+        "conditioning_s": encoded - start,
+        "joint_s": denoised - encoded,
+        "decode_s": end - denoised,
+        "total_s": end - start,
+    }
+    (args.out / "timing.json").write_text(json.dumps(timings, indent=2) + "\n")
+    print(timings)
+
+
+@torch.inference_mode()
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model-dir", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--text", type=Path)
+    parser.add_argument("--format", default="q8_0")
+    parser.add_argument("--variant", default="fl2va", choices=["fl2va", "ref2va"])
+    parser.add_argument("--reference", choices=["first", "last", "both", "image", "mixed"])
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--frames", type=int, default=22)
+    parser.add_argument("--height", type=int, default=32)
+    parser.add_argument("--width", type=int, default=32)
+    parser.add_argument("--steps", type=int, default=2)
+    parser.add_argument("--prefix", action="store_true")
+    parser.add_argument("--end-to-end", action="store_true", help="include the conditioner and both VAEs")
+    args = parser.parse_args()
+    if args.end_to_end and (args.prefix or args.text):
+        parser.error("--end-to-end computes its own conditioning and runs all blocks")
+    if args.steps < 2 or args.frames < 22 or (args.frames - 5) % 17:
+        parser.error("expected at least two sigma points and 17*n + 5 frames, n >= 1")
+    if any(x < 32 or x % 32 for x in (args.width, args.height)):
+        parser.error("dimensions must be positive multiples of 32")
+    if args.reference in ("first", "last", "both") and (args.width, args.height) != (32, 32):
+        parser.error("the keyframe fixtures use a 32 x 32 canvas")
+    if args.prefix and args.reference:
+        parser.error("--prefix uses the text-only diagnostic")
+    if not args.prefix and (args.variant == "ref2va") != (args.reference in ("image", "mixed")):
+        parser.error("the Ref2VA full reference case requires --reference image or mixed")
+    if args.reference == "mixed" and (args.frames, args.height, args.width) != (39, 64, 32):
+        parser.error("use --frames 39 --height 64 --width 32 for the fixed mixed case")
+    torch.set_num_threads(8)
+    args.out.mkdir(parents=True, exist_ok=True)
+    checkpoint = Checkpoint(args.model_dir, args.format, args.variant)
+    if args.end_to_end:
+        complete(checkpoint, args)
+    else:
+        run(checkpoint, args)
+
+
+if __name__ == "__main__":
+    main()

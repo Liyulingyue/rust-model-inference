@@ -1,0 +1,179 @@
+"""Compare one Rust parity trace with pinned, independently computed H3 outputs."""
+
+import argparse
+import json
+import subprocess
+from pathlib import Path
+
+import numpy as np
+
+NAMES = {
+    "h3.ids": "ids",
+    "h3.text": "text.50",
+    "h3.initial.video": "initial.video",
+    "h3.initial.audio": "initial.audio",
+    "h3.positions": "positions",
+    "h3.tags": "tags",
+    "h3.refined": "refined",
+    "h3.latents.video": "latents.video",
+    "h3.latents.audio": "latents.audio",
+    "h3.video.rgb": "pixels",
+    "h3.audio.pcm": "pcm",
+}
+
+
+def records(path, steps):
+    if steps < 2:
+        raise ValueError("the H3 grid includes a terminal sigma")
+    streams = {n: [] for n in NAMES.values()}
+    order = []
+    for line in path.read_text().splitlines():
+        entry = json.loads(line)
+        key = NAMES.get(entry["name"])
+        if key is None:
+            continue
+        number = len(streams[key])
+        if entry["occurrence"] != number or not entry["finite"]:
+            raise ValueError(f"invalid occurrence or nonfinite {key}")
+        if key == "pixels" or key.startswith("latents."):
+            if entry["layer"] != number:
+                raise ValueError(f"{key} index {entry['layer']} != {number}")
+        binary = Path(entry["binary_path"])
+        if binary.stat().st_size != entry["len"] * 4 or entry["shape"] != [entry["len"]]:
+            raise ValueError(f"{key} trace length mismatch")
+        values = np.fromfile(binary, dtype="<f4")
+        streams[key].append(values)
+        order.append(key)
+    expected = list(streams)[:7] + ["latents.video", "latents.audio"] * (steps - 1)
+    expected += ["pixels"] * max(1, len(streams["pixels"])) + ["pcm"]
+    if order != expected:
+        raise ValueError(f"incomplete, repeated or out-of-order trace, expected {expected}, got {order}")
+    result = {}
+    for key, chunks in streams.items():
+        if key.startswith("latents."):
+            for i, values in enumerate(chunks):
+                result[f"{key}.{i}"] = values
+        else:
+            result[key] = np.concatenate(chunks)
+    return result
+
+
+def compare(key, actual, reference):
+    if actual.shape != reference.shape or not actual.size:
+        raise ValueError(f"{key} mismatched or empty shapes {actual.shape}, {reference.shape}")
+    x, y = actual.astype(np.float64), reference.astype(np.float64)
+    if not np.isfinite(x).all() or not np.isfinite(y).all():
+        raise ValueError(f"{key} contains nonfinite elements")
+    if key in ("ids", "tags"):
+        different = np.count_nonzero(x != y)
+        return {"n": x.size, "mismatches": int(different), "ok": different == 0}
+    diff = x - y
+    norm = np.linalg.norm(y)
+    denom = norm * np.linalg.norm(x)
+    cosine = float(x.dot(y) / denom) if denom else float(not np.any(x) and not np.any(y))
+    rmse = float(np.sqrt(np.mean(diff * diff)))
+    relative = float(np.linalg.norm(diff) / max(norm, 1e-12))
+    peak = float(np.max(np.abs(diff)))
+    if key == "pixels":
+        ok = rmse <= 0.02
+    elif key == "pcm":
+        ok = relative <= 0.03
+    elif key == "positions":
+        ok = peak <= 2e-4
+    else:
+        ok = relative <= 0.005 and cosine >= 0.9999
+    return dict(n=x.size, rmse=rmse, rel_rmse=relative, cosine=cosine, max_abs=peak, ok=ok)
+
+
+def reference(root, key):
+    if key == "ids":
+        return np.asarray(json.loads((root / "tokens.json").read_text())["ids"], dtype="<f4")
+    return np.fromfile(root / f"{key}.f32", dtype="<f4")
+
+
+def check_mp4(path, arrays, width, height, frames):
+    """Validate the stream contract and report codec loss separately from model parity."""
+    path = path.resolve(strict=True)
+    data = subprocess.check_output(
+        ["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", path]
+    )
+    probe = json.loads(data)
+    streams = probe["streams"]
+    by_kind = {s["codec_type"]: s for s in streams}
+    if len(streams) != 2 or by_kind.keys() != {"audio", "video"}:
+        raise ValueError("expected one video and one audio stream")
+    video, audio = by_kind["video"], by_kind["audio"]
+    if "mp4" not in probe["format"]["format_name"].split(",") or (
+        video["codec_name"],
+        audio["codec_name"],
+    ) != ("h264", "aac"):
+        raise ValueError("expected an MP4 with H.264 video and AAC audio")
+    if (video["width"], video["height"], int(video["nb_frames"]), video["avg_frame_rate"]) != (
+        width,
+        height,
+        frames,
+        "24/1",
+    ):
+        raise ValueError("unexpected video geometry, rate or frame count")
+    if (audio["sample_rate"], audio["channels"]) != ("32000", 2):
+        raise ValueError("expected stereo audio at 32 kHz")
+    if abs(float(video["duration"]) - float(audio["duration"])) > 1 / 24:
+        raise ValueError("audio and video durations differ by more than one frame")
+    deltas = {}
+    for key, options, dtype in [
+        ("pixels", ["-map", "0:v:0", "-pix_fmt", "rgb24", "-f", "rawvideo"], "u1"),
+        ("pcm", ["-map", "0:a:0", "-f", "f32le"], "<f4"),
+    ]:
+        raw = subprocess.check_output(["ffmpeg", "-v", "error", "-i", path, *options, "pipe:1"])
+        x = np.frombuffer(raw, dtype=dtype).astype(np.float32)
+        if key == "pixels":
+            x /= 255
+        y = arrays[key]
+        # The AAC encoder can pad the last frame to 1024 samples per channel.
+        if abs(x.size - y.size) > (2048 if key == "pcm" else 0):
+            raise ValueError(f"unexpected decoded {key} length")
+        n = min(x.size, y.size)
+        delta = compare(key, x[:n], y[:n])
+        del delta["ok"]
+        deltas[key] = delta
+    return {
+        "bytes": path.stat().st_size,
+        "video_codec": video["codec_name"],
+        "audio_codec": audio["codec_name"],
+        "aac_duration": float(audio["duration"]),
+        "codec_delta": deltas,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--trace", type=Path, required=True)
+    parser.add_argument("--oracle", type=Path, required=True)
+    parser.add_argument(
+        "--source", type=Path, help="measure storage loss separately against original parameters"
+    )
+    parser.add_argument("--steps", type=int, default=2)
+    parser.add_argument("--mp4", type=Path, help="also verify the final MP4 and measure codec error")
+    parser.add_argument("--width", type=int, default=32)
+    parser.add_argument("--height", type=int, default=32)
+    parser.add_argument("--frames", type=int, default=22)
+    args = parser.parse_args()
+    results = {}
+    arrays = records(args.trace, args.steps)
+    for key, actual in arrays.items():
+        expected = reference(args.oracle, key)
+        results[key] = compare(key, actual, expected)
+        if args.source:
+            loss = compare(key, expected, reference(args.source, key))
+            del loss["ok"]
+            results[key]["storage_delta"] = loss
+    passed = all(item["ok"] for item in results.values())
+    if args.mp4:
+        results["media"] = check_mp4(args.mp4, arrays, args.width, args.height, args.frames)
+    print(json.dumps(results, indent=2, allow_nan=False))
+    if not passed:
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()
