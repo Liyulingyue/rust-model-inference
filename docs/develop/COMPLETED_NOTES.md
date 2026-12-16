@@ -2821,3 +2821,39 @@ NEON 档）；`RMI_SCALAR=1` 的 F64 累加同理；F32 KV 的显存是 F16 的 
 - Q4_0 tiled matmul 的 unpack 不是杠杆（FLUNG 设备步 94.4% 在 5 个 Q4_0 投影上，
   但三个测量把选项排清了）→ `docs/develop/FLUNG_GPU_GRAPH.md`；
 - `AukOptions` 的 derive 出来的 `Default` 不是合法 recipe → 本文 4.26 / 4.27。
+
+### 4.36 CI 红了先分清「代码红了」和「环境没装上」
+
+x86 dispatch 作业红了，而日志里 `test result: FAILED` 出现 **0 次** —— 一个测试都
+没跑红。作业死在装依赖那一步：
+
+```
+::group::Run sudo apt-get update && sudo apt-get install -y qemu-user
+Err:6 https://packages.microsoft.com/ubuntu/24.04/prod noble InRelease
+  403  Forbidden
+E: The repository '...' is no longer signed.
+...
+qemu-x86_64: command not found
+##[error]Process completed with exit code 127.
+```
+
+runner 预置了一个微软 apt 源，它**时不时 403**；`apt-get update` 只要有**一个**源
+失败就返回非零 ⇒ `&&` 短路 ⇒ **`apt-get install` 根本没执行** ⇒ qemu 没装上 ⇒ 下一条
+命令 `qemu-x86_64` 找不到 ⇒ 退出码 127。**整条链上没有任何一行是关于这个 PR 的代码的。**
+
+⇒ **`update && install` 把「一个源不可达」放大成「包没装」**。装包这一步要**容忍
+update 的部分失败**（`sudo apt-get update || true`），并且**装完立刻校验工具在不在**
+（`qemu-x86_64 --version`）—— 这样失败点落在「装包这一步」，而不是后面某条命令的
+127（那个 127 说的是「有个命令没找到」，读的人要去猜是哪个、为什么没装上）。
+
+⇒ **同一个脆弱点会一次打掉所有作业**：仓库里有 **5 处**
+`apt-get update && sudo apt-get install`（x86 两处、aarch64、s390x、Vulkan）⇒
+同一个源能同时打掉 5 个作业 ⇒ 修法要**一次做完**，别只修红的那一个。
+
+⇒ **CI 红了先数「有没有测试真的跑红」**：日志里 `test result: FAILED` 的出现次数是
+**0** ⇒ 这次红与代码无关 ⇒ 该做的是**重跑**（抖动）或修基础设施，而不是改代码。
+同一份代码的上一轮运行是**绿的**（`60953fd1` 那轮 x86 dispatch = success）⇒ 判据
+是「同样的代码上一轮绿不绿」，不是「这次红不红」。
+⇒ 同理，**看失败的那几行属于哪个 step**：装包、编译、跑测试，是三种不同的病，
+药也不同（重跑 / 修依赖 / 改代码）。**先定位到 step，再决定改不改代码。**
+
