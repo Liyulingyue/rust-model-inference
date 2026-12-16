@@ -2160,6 +2160,37 @@ impl VulkanContext {
         );
     }
 
+    /// A barrier scoped to one range of one buffer.
+    ///
+    /// The global barrier waits for every shader write on the device; this
+    /// one waits only for the writes to `offset..offset+size` of `buffer`.
+    pub(crate) unsafe fn compute_barrier_range(
+        &self,
+        command: vk::CommandBuffer,
+        buffer: vk::Buffer,
+        offset: vk::DeviceSize,
+        size: vk::DeviceSize,
+    ) {
+        let barrier = vk::BufferMemoryBarrier::builder()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .buffer(buffer)
+            .offset(offset)
+            .size(size)
+            .build();
+        self.device.cmd_pipeline_barrier(
+            command,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::DependencyFlags::BY_REGION,
+            &[],
+            std::slice::from_ref(&barrier),
+            &[],
+        );
+    }
+
     fn create_instance(
         entry: &ash::Entry,
     ) -> Result<

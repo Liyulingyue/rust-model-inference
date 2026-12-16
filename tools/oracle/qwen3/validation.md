@@ -209,6 +209,102 @@ tree, or the scalar mode's F64 accumulation).
 
 `docs/develop/COMPLETED_NOTES.md` 4.34 records the whole thing.
 
+### What the per-dispatch barrier costs (2026-12-14)
+
+The shared layer ends every Vulkan dispatch with a compute-to-compute memory
+barrier. This is what it costs on this host, measured with the barrier
+counters (`[GPU-BARRIER]`, printed with `RUST_GPU_DISPATCH_TRACE=1`) and the
+`vulkan_barrier_forms_cost_per_dispatch` probe:
+
+| | per barrier | per token (507 barriers) |
+|---|---|---|
+| host side (the driver's `cmd_pipeline_barrier` call) | 0.21 us | 0.107 ms |
+| device side (the difference) | 4.5 - 25 us | 1.8 - 4.6 ms |
+
+The dispatch trace counts only the *linear* dispatches, so it understates the
+count: Qwen3-0.6B's decode pays **507 barriers per token** (113 Q8_0
+quantizations, 112 projections, 280 non-linear ops, 2 head).
+
+Narrowing the barrier does not help. Replacing the global
+`vk::MemoryBarrier` with a `vk::BufferMemoryBarrier` over the arena's address
+range (`BY_REGION`, `dst=SHADER_READ`) measures the same per dispatch
+(11.2 us against 11.5 us -- noise), and the end-to-end generation rate is the
+same too (global 54.5/55.0/55.0 t/s, arena 55.7/55.3/54.5 t/s). The reason is
+structural: the compute shaders write nothing but the arena, so a barrier
+scoped to the arena covers exactly the same writes as the global one, and what
+the driver charges for is the **drain**, not the memory scope.
+
+The scoped form is nevertheless *correct*: with `RMI_VULKAN_BARRIER=arena`,
+`RMI_MODEL_CONTRACT=1` runs 20 times and every run stays bitwise identical to
+the CPU (0/20 diverged), which also proves the "the shaders only write the
+arena" premise.
+
+What the same measurement found is bigger than the barrier: the device decode
+reads 468 MB of Q8_0 weights per token in 15.1 ms of GPU time -- **31 GB/s**,
+about a tenth of what this card sustains on a plain read. The Q8_0 projection
+kernel's bandwidth collapses as the output gets wider (1024x1024: 92 GB/s;
+1024x4096: 12 GB/s), and the QKV projection alone is 68% of the GPU time. That
+is `docs/develop/TODO.md` TODO-117.
+
+What the collapse *is* was measured on 2026-12-16, and it is not the kernel
+alone and not the barrier alone -- it is the two halves of one thing:
+
+* the row kernels read the weight continuously and reach **96 GB/s** (the
+  transposed layout, 45.7 us for 1024x4096) **but only when nothing drains
+  the memory pipeline between dispatches**; the barrier that the dependency
+  chain needs drains it, and the same dispatch then costs 365 us;
+* the cooperative kernel the decoder uses is unaffected by the barrier
+  (313 us with, 309 us without) because **one dispatch of it cannot fill the
+  DRAM on its own**.
+
+So the fix needs both halves at once: a weight layout the cooperative kernel
+can read continuously, and a way for adjacent dispatches to keep the pipe
+full. Eight candidate mechanisms for the collapse were measured and none of
+them is the cause (the L1's sector waste, the shared memory's bank
+conflicts, the number of concurrent weight streams, splitting the dispatch
+into independent chunks, the split weight layout, the chunk size, the
+transposed layout the repo already has, and a weight prefetch -- the last one
+is blocked by the L2 being smaller than the projections).
+`RMI_GPU_Q8_TRANSPOSED=1` (the layout the repo already has) changes the
+end-to-end speed by nothing: 54.7 t/s against the native 54.0 t/s, because
+the transposed layout is tiled by 64 rows and the cooperative kernel reads
+one row at a time.
+
+What did pay was one thing the kernel did before it read the weight: it
+staged the activation in shared memory and waited for it, so every workgroup
+paid a memory round trip before touching the weight. The unstaged kernel
+`q8_matmul_cooperative_direct` reads the activation where it is used instead.
+The arithmetic is the same, so the result is bit for bit the staged kernel's
+(the golden-bits test runs both). On an isolated projection it is 11-21%
+faster; end to end it is about 1-2% (256 greedy tokens: 5433 ms against
+5488 ms over four alternating runs each; a 49-token run: 60.1 t/s against
+59.0 t/s), because the model's arena also holds the KV cache and the
+residuals, and the unstaged kernel's activation reads are scattered.
+
+It is **off by default** -- `RMI_VULKAN_Q8_COOPERATIVE_DIRECT=1` turns it on.
+The trade (scattered activation reads instead of a coalesced one) depends on
+how busy the arena is, so the switch stays off until every architecture has
+been measured. Four have been (RTX 3060 Ti, Q8_0, medians over alternating
+runs): Qwen3-0.6B (qwen3) 5488 ms -> 5433 ms, Qwen3-ASR-0.6B (qwen3vl) 2220 ms
+-> 2164 ms, MiniCPM5-1B (llama) 3830 ms -> 3691 ms, OvisOCR3 (qwen35) 5.612 s
+-> 5.555 s. Every one of them got faster and every one of them produced
+byte-identical text, and the dispatch count that moves between the kernels
+does not change (784 for Qwen3-0.6B, 672 for OvisOCR3, 936 for MiniCPM5-1B).
+Nemotron-H, HY, Flung, Qwen4 and the bigger Qwen3 sizes are still
+unmeasured. With the switch off the decode path runs the staged kernel, i.e.
+exactly the behaviour before this kernel existed.
+
+Reproduce the projections with:
+
+```sh
+cargo test --profile release-fast --features vulkan --lib   q8_decode_shapes_layouts_and_kernels -- --ignored --nocapture
+cargo test --profile release-fast --features vulkan --lib   q8_decode_shapes_chunked_dispatch -- --ignored --nocapture
+```
+
+Beware the spread: the same probe over two runs differs by 1.5-2x (the GPU's
+clock ramp and the number of dispatches per submission both move it), so
+compare a variant against the current kernel *within one run* and repeat.
+
 Reproduce with:
 
 ```sh

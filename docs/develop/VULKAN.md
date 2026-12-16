@@ -129,6 +129,15 @@ VAE 设备卷积 ≤1 个 PCM16 档位。
   Qwen3.5 保留原有按 dispatch 数分段 flush，规避长 command buffer 的驱动正确性问题，不能承诺每 chunk 只提交一次。
   初始化、扩容及独显 staging 的 transfer 提交单独计数。embedding lookup 和 greedy sampling 仍在 CPU；提交成功后，Qwen3 同步 F16
   shadow KV，Qwen3.5 同步 F32 shadow KV 与 recurrent state。
+- **同步模型**：每个 dispatch 之后都跟一次 compute→compute 的内存屏障
+  （`src/vulkan.rs::compute_barrier`），这是共享层的策略，每个走 Vulkan 的模型都
+  按自己的 dispatch 数付这笔钱。实测（RTX 3060 Ti，Qwen3-0.6B F32 KV）：
+  屏障的**宿主侧**只有 0.21 µs，**设备侧约 4.5～25 µs**（占 decode 的 GPU 时间
+  15～30%）；把它换成只覆盖 arena 地址范围的 `vk::BufferMemoryBarrier`
+  （`BY_REGION`、dst=SHADER_READ）**没有变快**（11.2 vs 11.5 µs/dispatch，噪声），
+  因为计算着色器只写 arena，收窄后覆盖的写集合与全局屏障相同，驱动的代价是
+  **排空**而不是内存范围。`RMI_VULKAN_BARRIER=arena|global` 可复现这个对比，
+  计数器随 `RUST_GPU_DISPATCH_TRACE=1` 打印（`[GPU-BARRIER]`）。
 - hidden-row/text_encode 路径当前使用 CPU scratch；强制 Vulkan 拒绝该模式。
 - Auto 的失败 chunk 从已提交 KV/shadow 前缀重算；CPU 重试也失败时保留两个错误来源。
   强制 Vulkan 失败后丢弃不安全的 GPU session，保留前缀并返回错误。

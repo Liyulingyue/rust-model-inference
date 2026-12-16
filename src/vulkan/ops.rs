@@ -211,6 +211,10 @@ const Q8_MATMUL_GROUPED_TILED_WIDE_TRANSPOSED_SHADER: &[u8] =
     include_bytes!("../../shaders/bin/q8_matmul_tiled_dp4a_wide_transposed.spv");
 const Q8_MATMUL_GROUPED_TILED_WIDE_ADD_TRANSPOSED_SHADER: &[u8] =
     include_bytes!("../../shaders/bin/q8_matmul_tiled_dp4a_wide_add_transposed.spv");
+/// The cooperative Q8_0 kernel reading the activation straight from the
+/// arena, instead of staging it in shared memory first.
+const Q8_MATMUL_COOPERATIVE_DIRECT_SHADER: &[u8] =
+    include_bytes!("../../shaders/bin/q8_matmul_cooperative_direct.spv");
 /// KV cache write that keeps K and V in F32 instead of rounding them to F16.
 /// Used by the Nemotron-3 Nano path, whose reference harness runs with an F32
 /// KV cache.
@@ -413,6 +417,11 @@ const Q2_K_MATMUL: usize = 83;
 const Q3_K_MATMUL: usize = 84;
 const Q4_K_MATMUL_TILED_DP4A: usize = 85;
 const Q5_K_MATMUL_TILED_DP4A: usize = 86;
+/// The cooperative Q8_0 kernel without the shared-memory staging.
+///
+/// Appended at the end of the table, so every existing slot stays where it
+/// is.
+const Q8_MATMUL_COOPERATIVE_DIRECT: usize = Q6_K_PAIRS + 1;
 // The two DP4A shaders above were inserted into `OPERATOR_SHADERS` at 85 and
 // 86, so these two indices have to move with them: they used to be 85 and 86
 // and now point at the DP4A shaders instead of their own. The wrong SPIR-V
@@ -610,6 +619,64 @@ static DISPATCH_TRACE_ENABLED: std::sync::atomic::AtomicBool =
 static DISPATCH_TRACE_COUNTS: [std::sync::atomic::AtomicU64; OPERATOR_SHADERS.len()] =
     [const { std::sync::atomic::AtomicU64::new(0) }; OPERATOR_SHADERS.len()];
 
+/// How much host time the barriers cost, and how many there were.
+///
+/// The dispatch trace only counts the *linear* dispatches, so it cannot say
+/// how many barriers a token paid. These two counters can: one per barrier
+/// (`BARRIER_COUNT`) and the nanoseconds the host spent inside the driver's
+/// barrier call (`BARRIER_NS`). The difference between the host time and the
+/// wall time is the device's drain, and telling those two apart is what
+/// decides whether a cheaper barrier can help.
+#[cfg(feature = "vulkan")]
+static BARRIER_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(feature = "vulkan")]
+static BARRIER_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Which barrier orders the dispatches of one arena's ops.
+#[cfg(feature = "vulkan")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum BarrierForm {
+    /// The compute-to-compute memory barrier the shared layer has always
+    /// used: it waits for every shader write on the device.
+    Global,
+    /// A barrier over the arena's address range: it waits only for the
+    /// writes to the arena, which is where the activations and the KV cache
+    /// live. The weights are written by the host and ordered by the host
+    /// barrier, so they are not in the scope.
+    Arena,
+    /// No barrier at all. The dispatches then run concurrently and the
+    /// results are wrong; it exists to measure what the barrier costs.
+    None,
+}
+
+#[cfg(feature = "vulkan")]
+impl BarrierForm {
+    /// The form `RMI_VULKAN_BARRIER` asks for.
+    ///
+    /// The env var is a measurement tool, not a configuration: the default
+    /// is the form the shared layer has always used, because the narrower
+    /// one measured no cheaper (see
+    /// `docs/develop/TODO.md`, the barrier entry).
+    pub(crate) fn from_env() -> Self {
+        static FORM: std::sync::OnceLock<BarrierForm> = std::sync::OnceLock::new();
+        *FORM.get_or_init(|| match std::env::var("RMI_VULKAN_BARRIER").as_deref() {
+            Ok("arena") | Ok("scoped") => BarrierForm::Arena,
+            Ok("none") => {
+                // The device then runs the dispatches concurrently, and the
+                // results are wrong. Say so, loudly: this is a way to
+                // measure what the barrier costs, not a mode to use.
+                eprintln!(
+                    "[GPU] RMI_VULKAN_BARRIER=none: the dispatches are not ordered, so the \
+                     results are wrong. This is a measurement of what the barrier costs."
+                );
+                BarrierForm::None
+            }
+            _ => BarrierForm::Global,
+        })
+    }
+}
+
 /// Per-dispatch trace: what was bound and how big the grid was, in order.
 ///
 /// `RUST_GPU_DISPATCH_TRACE=1` only counts, which is enough to attribute time
@@ -736,6 +803,7 @@ const OPERATOR_SHADER_NAMES: [&str; OPERATOR_SHADERS.len()] = [
     "q4_k_pairs",
     "q5_k_pairs",
     "q6_k_pairs",
+    "q8_matmul_cooperative_direct",
 ];
 
 /// True when the ordered dispatch log is being collected.
@@ -859,6 +927,15 @@ pub fn dump_dispatch_trace() {
             eprintln!("[GPU-DISPATCH] shader[{index}] = {count}");
         }
     }
+    let count = BARRIER_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+    if count > 0 {
+        let nanos = BARRIER_NS.load(std::sync::atomic::Ordering::Relaxed);
+        eprintln!(
+            "[GPU-BARRIER] count={count} host_total={:.3}ms host_avg={:.3}us",
+            nanos as f64 / 1.0e6,
+            nanos as f64 / 1.0e3 / count as f64
+        );
+    }
 }
 
 const OPERATOR_SHADERS: &[&[u8]] = &[
@@ -967,6 +1044,7 @@ const OPERATOR_SHADERS: &[&[u8]] = &[
     Q4_K_PAIRS_SHADER,
     Q5_K_PAIRS_SHADER,
     Q6_K_PAIRS_SHADER,
+    Q8_MATMUL_COOPERATIVE_DIRECT_SHADER,
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -997,6 +1075,37 @@ pub(crate) enum GpuWeightFormat {
     F32,
     MlxAffine4,
     MlxAffine8,
+}
+
+/// Whether the decode's wide Q8_0 projections read the activation straight
+/// from the arena instead of staging it in shared memory first.
+///
+/// The staged kernel waits for the activation to come back from memory
+/// before it reads the weight, so every workgroup pays a round trip. The
+/// unstaged one reads the activation where it is used, which the L1
+/// serves. The arithmetic is the same either way.
+///
+/// It is **off by default**, like the transposed layout: the kernel is
+/// bit for bit the staged one's, so nothing about a result changes, but
+/// the unstaged kernel reads the activation in scattered sectors instead of
+/// the staged kernel's coalesced read. Whether that trade pays depends on
+/// how busy the arena is. Measured on an RTX 3060 Ti, the unstaged kernel
+/// came out ahead on every architecture that runs Q8_0 projections on the
+/// device -- Qwen3-0.6B (qwen3) about 1%, Qwen3-ASR-0.6B (qwen3vl) about
+/// 2.5%, MiniCPM5-1B (llama) about 3.6%, OvisOCR3 (qwen35) about 1% --
+/// with byte-identical output every time, but the margin is small and
+/// Nemotron-H, HY, Flung, Qwen4 and the bigger Qwen3 sizes are still
+/// unmeasured.
+///
+/// `RMI_VULKAN_Q8_COOPERATIVE_DIRECT=1` turns it on.
+fn q8_cooperative_direct_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("RMI_VULKAN_Q8_COOPERATIVE_DIRECT")
+            .ok()
+            .map(|value| value != "0")
+            .unwrap_or(false)
+    })
 }
 
 /// Whether the Q8_0 device matmul uses the transposed weight layout.
@@ -1985,7 +2094,33 @@ impl<'a> TokenCommands<'a> {
     }
 
     pub(crate) unsafe fn barrier(&self) {
+        let started = std::time::Instant::now();
         self.context.compute_barrier(self.command);
+        BARRIER_NS.fetch_add(
+            started.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        BARRIER_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// A barrier over one range of one buffer.
+    ///
+    /// The global barrier waits for every shader write on the device; this
+    /// one waits only for the writes to `offset..offset+size` of `buffer`.
+    pub(crate) unsafe fn barrier_range(
+        &self,
+        buffer: vk::Buffer,
+        offset: vk::DeviceSize,
+        size: vk::DeviceSize,
+    ) {
+        let started = std::time::Instant::now();
+        self.context
+            .compute_barrier_range(self.command, buffer, offset, size);
+        BARRIER_NS.fetch_add(
+            started.elapsed().as_nanos() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        BARRIER_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub(crate) unsafe fn dispatch(&self, x: u32, y: u32, z: u32) {
@@ -5098,6 +5233,13 @@ pub(crate) struct Qwen3Ops<'a> {
     /// Decided when the model was added and resolved against the device once,
     /// when the arena was created. It is never re-evaluated at runtime.
     precision: GpuPrecision,
+    /// Which barrier orders this arena's dispatches.
+    ///
+    /// The global barrier waits for every shader write on the device; the
+    /// arena's waits only for the writes to the arena. The form is a
+    /// property of the path, not a runtime decision: it is resolved when the
+    /// arena is created and never re-evaluated.
+    barrier_form: BarrierForm,
     recorded_dispatches: std::sync::atomic::AtomicUsize,
 }
 
@@ -5105,6 +5247,21 @@ impl<'a> Qwen3Ops<'a> {
     /// The device this arena records on.
     pub(crate) fn device(&self) -> &'a VulkanContext {
         self.context
+    }
+
+    /// Order this arena's dispatches against each other.
+    ///
+    /// Every recorder ends with one of these: the dispatches of a layer are
+    /// a chain (a projection reads what the norm before it wrote), and the
+    /// barrier is what keeps the device from running them out of order.
+    pub(crate) fn barrier(&self, commands: &TokenCommands<'_>) {
+        match self.barrier_form {
+            BarrierForm::None => {}
+            BarrierForm::Global => unsafe { commands.barrier() },
+            BarrierForm::Arena => unsafe {
+                commands.barrier_range(self.arena.buffer, 0, self.arena.size)
+            },
+        }
     }
 
     /// The arena this runtime records its activations in.
@@ -5461,6 +5618,7 @@ impl<'a> Qwen3Ops<'a> {
                 && context.supports_integer_dot_product()
                 && context.limits.max_compute_shared_memory_size >= 18_432,
             precision,
+            barrier_form: BarrierForm::from_env(),
             recorded_dispatches: std::sync::atomic::AtomicUsize::new(0),
         })
     }
@@ -5578,7 +5736,7 @@ impl<'a> Qwen3Ops<'a> {
                 std::slice::from_raw_parts(push.as_ptr().cast(), push.len() * 4),
             );
             commands.dispatch(dispatch[0], dispatch[1], dispatch[2]);
-            commands.barrier();
+            self.barrier(commands);
         }
         Ok(())
     }
@@ -6320,7 +6478,15 @@ impl<'a> Qwen3Ops<'a> {
                     push[13] as usize,
                     &self.context.limits,
                 ) {
-                    pipeline = Q8_MATMUL_COOPERATIVE;
+                    // The unstaged cooperative kernel: the staged one waits
+                    // for the activation to come back from memory before it
+                    // reads the weight, and that round trip is 15-20% of a
+                    // wide projection. The arithmetic is the same.
+                    pipeline = if q8_cooperative_direct_enabled() {
+                        Q8_MATMUL_COOPERATIVE_DIRECT
+                    } else {
+                        Q8_MATMUL_COOPERATIVE
+                    };
                     dispatch = grid;
                 }
             }
@@ -6338,7 +6504,7 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(push),
             );
             commands.dispatch(dispatch[0], dispatch[1], dispatch[2]);
-            commands.barrier();
+            self.barrier(commands);
             self.recorded_dispatches
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if dispatch_log_enabled() {
@@ -6485,7 +6651,7 @@ impl<'a> Qwen3Ops<'a> {
             );
             commands.dispatch(x, y, 1);
             if barrier {
-                commands.barrier();
+                self.barrier(commands);
             }
         }
         Ok(())
@@ -7886,7 +8052,7 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(&push),
             );
             commands.dispatch(q_heads.max(k_heads) as u32, 2, z);
-            commands.barrier();
+            self.barrier(commands);
         }
         Ok(())
     }
@@ -7998,7 +8164,7 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(&push),
             );
             commands.dispatch(q_heads.max(k_heads) as u32, 2, z);
-            commands.barrier();
+            self.barrier(commands);
         }
         Ok(())
     }
@@ -8168,7 +8334,7 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(&push),
             );
             commands.dispatch(x, y, z);
-            commands.barrier();
+            self.barrier(commands);
         }
         Ok(())
     }
@@ -8262,7 +8428,7 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(&push),
             );
             commands.dispatch(x, y, z);
-            commands.barrier();
+            self.barrier(commands);
         }
         Ok(())
     }
@@ -8346,7 +8512,7 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(&push),
             );
             commands.dispatch(x, y, z);
-            commands.barrier();
+            self.barrier(commands);
         }
         Ok(())
     }
@@ -8399,7 +8565,7 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(&push),
             );
             commands.dispatch(x, y, z);
-            commands.barrier();
+            self.barrier(commands);
         }
         Ok(())
     }
@@ -8455,7 +8621,7 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(&push),
             );
             commands.dispatch(x, y, z);
-            commands.barrier();
+            self.barrier(commands);
         }
         Ok(())
     }
@@ -8510,7 +8676,7 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(&push),
             );
             commands.dispatch(x, y, z);
-            commands.barrier();
+            self.barrier(commands);
         }
         Ok(())
     }
@@ -8554,7 +8720,7 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(&push),
             );
             commands.dispatch(x, y, z);
-            commands.barrier();
+            self.barrier(commands);
         }
         Ok(())
     }
@@ -8609,7 +8775,7 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(&push),
             );
             commands.dispatch(x, y, z);
-            commands.barrier();
+            self.barrier(commands);
         }
         Ok(())
     }
@@ -8645,7 +8811,7 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(&push),
             );
             commands.dispatch(x, y, z);
-            commands.barrier();
+            self.barrier(commands);
         }
         Ok(())
     }
@@ -8698,7 +8864,7 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(&push),
             );
             commands.dispatch(x, y, z);
-            commands.barrier();
+            self.barrier(commands);
         }
         Ok(())
     }
@@ -8817,7 +8983,7 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(&push),
             );
             commands.dispatch(x, y, z);
-            commands.barrier();
+            self.barrier(commands);
         }
         Ok(())
     }
@@ -8905,7 +9071,7 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(&push),
             );
             commands.dispatch(x, y, z);
-            commands.barrier();
+            self.barrier(commands);
         }
         Ok(())
     }
@@ -9066,7 +9232,7 @@ impl<'a> Qwen3Ops<'a> {
         ];
         let _ = kv_heads;
         // The K cache was just written by the copy above; the scores read it.
-        unsafe { commands.barrier() };
+        self.barrier(commands);
         // The kernel gives each workgroup QUERY_TILE queries, so it needs one
         // group per tile rather than one per row. Keep in step with QUERY_TILE in
         // attention_scores_tiled.comp.
@@ -9080,7 +9246,7 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(&push),
             );
             commands.dispatch(x, y, z);
-            commands.barrier();
+            self.barrier(commands);
         }
         Ok(())
     }
@@ -9178,7 +9344,7 @@ impl<'a> Qwen3Ops<'a> {
         ];
         let _ = kv_heads;
         // The K cache was just written by the copy above; the scores read it.
-        unsafe { commands.barrier() };
+        self.barrier(commands);
         const QUERY_TILE: usize = 8;
         let [x, y, z] = row_dispatch(q_heads, rows.div_ceil(QUERY_TILE), &self.context.limits)?;
         unsafe {
@@ -9189,7 +9355,7 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(&push),
             );
             commands.dispatch(x, y, z);
-            commands.barrier();
+            self.barrier(commands);
         }
         // The probabilities and the value reduction read the same cache slot
         // the scores used, so the whole block stays on the device.
@@ -9523,7 +9689,7 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(&push),
             );
             commands.dispatch(group_count as u32, 2, rows as u32);
-            commands.barrier();
+            self.barrier(commands);
         }
         Ok(())
     }
@@ -9658,7 +9824,7 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(&push),
             );
             commands.dispatch(q_heads as u32, rows as u32, 1);
-            commands.barrier();
+            self.barrier(commands);
         }
         Ok(())
     }
@@ -9764,7 +9930,7 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(&push),
             );
             commands.dispatch(x, y, 1);
-            commands.barrier();
+            self.barrier(commands);
         }
         push[14] = if add_norm_epsilon { 2 } else { 1 };
         let (x, y) = super::dispatch_grid(k_heads.max(v_heads), &self.context.limits)?;
@@ -9776,7 +9942,7 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(&push),
             );
             commands.dispatch(x, y, 1);
-            commands.barrier();
+            self.barrier(commands);
         }
         Ok(())
     }
@@ -9947,7 +10113,7 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(&push),
             );
             commands.dispatch(x, y, 1);
-            commands.barrier();
+            self.barrier(commands);
         }
         Ok(())
     }
@@ -10352,7 +10518,7 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(&push),
             );
             commands.dispatch(x, y, z);
-            commands.barrier();
+            self.barrier(commands);
         }
         if dispatch_log_enabled() {
             dispatch_log_push(
@@ -10418,7 +10584,7 @@ impl<'a> Qwen3Ops<'a> {
             // K-walk left the writes time to land, and showed up as a
             // run-to-run difference of ~11/255 as soon as the tiled kernel made
             // that dispatch an order of magnitude faster.
-            commands.barrier();
+            self.barrier(commands);
         }
         Ok(())
     }
@@ -10457,7 +10623,7 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(&push),
             );
             commands.dispatch(x, y, z);
-            commands.barrier();
+            self.barrier(commands);
         }
         Ok(())
     }
@@ -12733,6 +12899,47 @@ fn check_min_term_input_sums(context: &VulkanContext, input: &[f32]) -> Result<(
     }
     println!("operator=q4_1_input_sums exact=true");
     Ok(())
+}
+
+/// The Q8_0 block: an F16 scale and 32 values.
+const Q8_0_BLOCK_BYTES: usize = 34;
+
+/// The Q8_0 block in the split layout: 32 values and a 4-byte scale word.
+///
+/// The data comes first, so a block is 32-byte aligned and a lane can read
+/// it with two 16-byte loads; the scale follows in its own array, one
+/// 4-byte word each, so a block's scale is one aligned load.
+const Q8_0_SPLIT_BLOCK_BYTES: usize = 36;
+
+/// Repack a Q8_0 weight matrix into the split layout.
+///
+/// The GGUF layout puts each block's scale in front of its 32 values, so
+/// the values start two bytes into the block and the blocks are 34 bytes
+/// apart. A warp that reads four bytes per lane then touches 32 different
+/// 32-byte sectors -- the values are 2-byte aligned, so half the blocks
+/// need two loads and a shift to get their four bytes back -- and the
+/// kernel ends up bound by its own load stream instead of by the memory.
+///
+/// The split layout keeps the same bytes: the scale and the 32 values of
+/// every block, in a different order. The data is `n_out * blocks * 32`
+/// bytes and the scales follow it, `n_out * blocks * 4`.
+///
+/// `docs/develop/TODO.md` TODO-103 has the measurement that asks for this
+/// and the shader half that reads it.
+pub(crate) fn split_q8_0_blocks(bytes: &[u8], n_in: usize, n_out: usize) -> Vec<u8> {
+    let blocks = n_in / 32;
+    let data_bytes = n_out * blocks * 32;
+    let mut split = vec![0u8; data_bytes + n_out * blocks * 4];
+    for column in 0..n_out {
+        for block in 0..blocks {
+            let source = (column * blocks + block) * Q8_0_BLOCK_BYTES;
+            let data = (column * blocks + block) * 32;
+            split[data..data + 32].copy_from_slice(&bytes[source + 2..source + 34]);
+            let scale = data_bytes + (column * blocks + block) * 4;
+            split[scale..scale + 2].copy_from_slice(&bytes[source..source + 2]);
+        }
+    }
+    split
 }
 
 fn synthetic_weight(format: GpuWeightFormat, n_in: usize, n_out: usize) -> Vec<u8> {
@@ -15414,6 +15621,11 @@ mod tests {
                 Q8_MATMUL_COOPERATIVE_SHADER,
             ),
             (
+                Q8_MATMUL_COOPERATIVE_DIRECT,
+                "q8_matmul_cooperative_direct",
+                Q8_MATMUL_COOPERATIVE_DIRECT_SHADER,
+            ),
+            (
                 QK_NORM_ROPE_INTERLEAVED,
                 "qk_norm_rope_interleaved",
                 QK_NORM_ROPE_INTERLEAVED_SHADER,
@@ -17002,6 +17214,807 @@ mod tests {
         }
     }
 
+    /// What the barrier after every dispatch costs, and whether a narrower
+    /// one costs less.
+    ///
+    /// The shared layer ends every dispatch with a compute-to-compute memory
+    /// barrier, and the resident decoder pays it 507 times per token
+    /// (measured on Qwen3-0.6B). This records the decode's own projection
+    /// shape many times over and times the three forms:
+    ///
+    /// * `Global` is the barrier the shared layer uses;
+    /// * `Arena` waits only for the writes to the arena;
+    /// * `None` has no barrier at all, which lets the device run the
+    ///   dispatches concurrently. The results are then wrong -- it is the
+    ///   upper bound of what a barrier can cost, not a mode to ship.
+    ///
+    /// The numbers decide whether narrowing the barrier is worth doing or
+    /// whether the cost is the drain itself.
+    /// The Q8_0 projection kernels, timed on the decode's own shapes.
+    ///
+    /// The decode runs one row at a time, and the shared layer picks the
+    /// kernel: the cooperative one for a narrow output, the row kernel for a
+    /// wide one, and the tiled one only when there is more than one row. This
+    /// times all three at one row, so the choice can be made on a
+    /// measurement instead of on the shape of the API.
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn vulkan_q8_projection_kernels_on_the_decode_shapes() {
+        use super::*;
+        for (width, outputs) in [
+            (1024usize, 1024usize),
+            (1024, 2048),
+            (1024, 3072),
+            (1024, 4096),
+            (3072, 1024),
+            // The discriminating pairs: the same column count with a smaller
+            // working set, and the same working set with fewer columns.
+            (256, 4096),
+            (512, 4096),
+            (2048, 2048),
+        ] {
+            q8_projection_kernels(width, outputs, 1);
+        }
+    }
+
+    /// The cooperative kernel with the activation staged in shared memory
+    /// and with it read straight from the arena.
+    ///
+    /// The staged kernel waits for the activation to come back from memory
+    /// before it reads the weight, so every workgroup pays a round trip
+    /// before it touches the weight. The unstaged one reads the activation
+    /// where it is used. The arithmetic is the same, so the two have to
+    /// agree bit for bit.
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn q8_cooperative_activation_staging_variants() {
+        use super::*;
+        for (width, outputs) in [
+            (1024usize, 1024usize),
+            (1024, 3072),
+            (3072, 1024),
+            (1024, 4096),
+        ] {
+            q8_cooperative_staging(width, outputs);
+        }
+    }
+
+    /// Time the cooperative kernel's two ways of reading the activation.
+    fn q8_cooperative_staging(width: usize, outputs: usize) {
+        use super::*;
+        const ROWS: usize = 1;
+        const DISPATCHES: usize = 64;
+        const REPEATS: usize = 3;
+        let context = crate::vulkan::leaked_test_context();
+        let weight = super::synthetic_weight(GpuWeightFormat::Q8_0, width, outputs);
+        let layout = BatchedLinearLayout::new(ROWS, width, outputs).unwrap();
+        let mut ops = Qwen3Ops::new_with_size(context, layout.size, 3).unwrap();
+        let buffer = unsafe { context.upload_static(&weight) }.unwrap();
+        let bindings = ops
+            .bind_weight_buffers(&[buffer], &[GpuWeightFormat::Q8_0])
+            .unwrap();
+        let mut q8 = vec![0; width];
+        let mut scales = vec![0.0; width / 32];
+        crate::ops::quantize_q8_0_into(
+            &(0..width)
+                .map(|i| ((i * 29 % 251) as f32 - 125.0) / 97.0)
+                .collect::<Vec<_>>(),
+            width,
+            &mut q8,
+            &mut scales,
+        );
+        let mut expected = vec![0.0; outputs];
+        crate::ops::kernel::q8_0::dispatch::matmul_q8_0_quantized_range(
+            &weight,
+            &q8,
+            &scales,
+            &mut expected,
+            width,
+            0,
+            outputs,
+        );
+        let packed: Vec<f32> = q8
+            .chunks_exact(4)
+            .map(|word| f32::from_bits(u32::from_ne_bytes(word.try_into().unwrap())))
+            .collect();
+        ops.write_f32(layout.q8, &packed).unwrap();
+        ops.write_f32(layout.scales, &scales).unwrap();
+        ops.write_f32(layout.output, &vec![f32::NAN; outputs])
+            .unwrap();
+        let (push, _) = matmul_rows_push(
+            layout.size,
+            &context.limits,
+            bindings,
+            layout.q8,
+            layout.scales,
+            None,
+            &[(layout.output, outputs, outputs * 4)],
+            width,
+            ROWS,
+            width,
+        )
+        .unwrap();
+        let grid =
+            matmul_dispatch(outputs.div_ceil(2), 1, push[13] as usize, &context.limits).unwrap();
+        let bytes = width * outputs * 34 / 32;
+        let mut report = Vec::new();
+        let mut baseline: Option<Vec<f32>> = None;
+        for (name, pipeline) in [
+            ("staged", Q8_MATMUL_COOPERATIVE),
+            ("direct", Q8_MATMUL_COOPERATIVE_DIRECT),
+        ] {
+            let mut best = f64::MAX;
+            let mut best_free = f64::MAX;
+            for _ in 0..REPEATS {
+                let started = std::time::Instant::now();
+                let commands = TokenCommands::begin(context).unwrap();
+                for _ in 0..DISPATCHES {
+                    unsafe {
+                        commands.bind(
+                            ops.pipelines[pipeline],
+                            context.pipeline_layout,
+                            &[bindings.descriptor_set],
+                            bytemuck::cast_slice(&push),
+                        );
+                        commands.dispatch(grid[0], grid[1], grid[2]);
+                        ops.barrier(&commands);
+                    }
+                }
+                commands.submit_and_wait().unwrap();
+                best = best.min(started.elapsed().as_secs_f64() * 1.0e6);
+            }
+            for _ in 0..REPEATS {
+                let started = std::time::Instant::now();
+                let commands = TokenCommands::begin(context).unwrap();
+                for _ in 0..DISPATCHES {
+                    unsafe {
+                        commands.bind(
+                            ops.pipelines[pipeline],
+                            context.pipeline_layout,
+                            &[bindings.descriptor_set],
+                            bytemuck::cast_slice(&push),
+                        );
+                        commands.dispatch(grid[0], grid[1], grid[2]);
+                    }
+                }
+                commands.submit_and_wait().unwrap();
+                best_free = best_free.min(started.elapsed().as_secs_f64() * 1.0e6);
+            }
+            let actual = ops.read_f32(layout.output, outputs).unwrap().to_vec();
+            let micros = best / DISPATCHES as f64;
+            let free_micros = best_free / DISPATCHES as f64;
+            let identical = match &baseline {
+                None => {
+                    baseline = Some(actual.clone());
+                    true
+                }
+                Some(baseline) => baseline
+                    .iter()
+                    .zip(actual.iter())
+                    .all(|(left, right)| left.to_bits() == right.to_bits()),
+            };
+            let (max_abs, max_rel) = actual.iter().zip(&expected).fold(
+                (0.0f32, 0.0f32),
+                |(max_abs, max_rel), (got, want)| {
+                    let abs = (got - want).abs();
+                    let rel = abs / want.abs().max(1e-3);
+                    (max_abs.max(abs), max_rel.max(rel))
+                },
+            );
+            report.push(format!(
+                "{name} {micros:.1}us ({:.0} GB/s) free={free_micros:.1}us ({:.0} GB/s){}{}",
+                bytes as f64 / micros / 1.0e3,
+                bytes as f64 / free_micros / 1.0e3,
+                if identical { "" } else { " [DIFFERS]" },
+                if max_rel > 1e-4 && max_abs > 1e-3 {
+                    format!(" [CPU MISMATCH max_abs={max_abs:.2e} max_rel={max_rel:.2e}]")
+                } else {
+                    String::new()
+                }
+            ));
+        }
+        eprintln!("[q8-staging] {width}x{outputs}: {}", report.join(", "));
+        unsafe { context.destroy_completed_buffers(&[buffer]) }.unwrap();
+    }
+
+    /// The decode projections, in ggml's native weight layout and in the
+    /// transposed one.
+    ///
+    /// The decoder runs the cooperative kernel on the native layout today.
+    /// The transposed layout is the same bytes in a different order, so
+    /// every combination has to produce the same bits, and the bandwidth
+    /// says which one to keep.
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn q8_decode_shapes_layouts_and_kernels() {
+        use super::*;
+        for (width, outputs) in [
+            (1024usize, 1024usize),
+            (1024, 3072),
+            (3072, 1024),
+            (1024, 4096),
+        ] {
+            q8_layouts_and_kernels(width, outputs);
+        }
+    }
+
+    /// Time the layouts and kernels of one decode projection.
+    fn q8_layouts_and_kernels(width: usize, outputs: usize) {
+        use super::*;
+        const ROWS: usize = 1;
+        const DISPATCHES: usize = 64;
+        const REPEATS: usize = 3;
+        let context = crate::vulkan::leaked_test_context();
+        let native = super::synthetic_weight(GpuWeightFormat::Q8_0, width, outputs);
+        let transposed = crate::vulkan::q8_layout::transpose_q8_0_weight(&native, width, outputs);
+        let layout = BatchedLinearLayout::new(ROWS, width, outputs).unwrap();
+        // The arena, the native weight and the transposed weight.
+        let mut ops = Qwen3Ops::new_with_size(context, layout.size, 3).unwrap();
+        let mut q8 = vec![0; width];
+        let mut scales = vec![0.0; width / 32];
+        crate::ops::quantize_q8_0_into(
+            &(0..width)
+                .map(|i| ((i * 29 % 251) as f32 - 125.0) / 97.0)
+                .collect::<Vec<_>>(),
+            width,
+            &mut q8,
+            &mut scales,
+        );
+        let mut expected = vec![0.0; outputs];
+        crate::ops::kernel::q8_0::dispatch::matmul_q8_0_quantized_range(
+            &native,
+            &q8,
+            &scales,
+            &mut expected,
+            width,
+            0,
+            outputs,
+        );
+        let packed: Vec<f32> = q8
+            .chunks_exact(4)
+            .map(|word| f32::from_bits(u32::from_ne_bytes(word.try_into().unwrap())))
+            .collect();
+        ops.write_f32(layout.q8, &packed).unwrap();
+        ops.write_f32(layout.scales, &scales).unwrap();
+        ops.write_f32(layout.output, &vec![f32::NAN; outputs])
+            .unwrap();
+
+        let bytes = width * outputs * 34 / 32;
+        let mut report = Vec::new();
+        let mut baseline: Option<Vec<f32>> = None;
+        let native_buffer = unsafe { context.upload_static(&native) }.unwrap();
+        let transposed_buffer = unsafe { context.upload_static(&transposed) }.unwrap();
+        let native_bindings = ops
+            .bind_weight_buffers(&[native_buffer], &[GpuWeightFormat::Q8_0])
+            .unwrap();
+        let transposed_bindings = ops
+            .bind_weight_buffers(&[transposed_buffer], &[GpuWeightFormat::Q8_0])
+            .unwrap();
+        for (name, bindings, pipeline) in [
+            ("native+cooperative", native_bindings, Q8_MATMUL_COOPERATIVE),
+            ("native+row", native_bindings, Q8_MATMUL_GROUPED),
+            ("transposed+row", transposed_bindings, Q8_MATMUL_TRANSPOSED),
+        ] {
+            let (push, row_grid) = matmul_rows_push(
+                layout.size,
+                &context.limits,
+                bindings,
+                layout.q8,
+                layout.scales,
+                None,
+                &[(layout.output, outputs, outputs * 4)],
+                width,
+                ROWS,
+                width,
+            )
+            .unwrap();
+            let grid = if pipeline == Q8_MATMUL_COOPERATIVE {
+                matmul_dispatch(outputs.div_ceil(2), 1, push[13] as usize, &context.limits).unwrap()
+            } else {
+                row_grid
+            };
+            let mut best = f64::MAX;
+            let mut best_no_barrier = f64::MAX;
+            let mut best_single = f64::MAX;
+            for _ in 0..REPEATS {
+                let started = std::time::Instant::now();
+                let commands = TokenCommands::begin(context).unwrap();
+                for _ in 0..DISPATCHES {
+                    unsafe {
+                        commands.bind(
+                            ops.pipelines[pipeline],
+                            context.pipeline_layout,
+                            &[bindings.descriptor_set],
+                            bytemuck::cast_slice(&push),
+                        );
+                        commands.dispatch(grid[0], grid[1], grid[2]);
+                        ops.barrier(&commands);
+                    }
+                }
+                commands.submit_and_wait().unwrap();
+                best = best.min(started.elapsed().as_secs_f64() * 1.0e6);
+            }
+            for _ in 0..REPEATS {
+                let started = std::time::Instant::now();
+                let commands = TokenCommands::begin(context).unwrap();
+                for _ in 0..DISPATCHES {
+                    unsafe {
+                        commands.bind(
+                            ops.pipelines[pipeline],
+                            context.pipeline_layout,
+                            &[bindings.descriptor_set],
+                            bytemuck::cast_slice(&push),
+                        );
+                        commands.dispatch(grid[0], grid[1], grid[2]);
+                    }
+                }
+                commands.submit_and_wait().unwrap();
+                best_no_barrier = best_no_barrier.min(started.elapsed().as_secs_f64() * 1.0e6);
+            }
+            for _ in 0..REPEATS {
+                let started = std::time::Instant::now();
+                let commands = TokenCommands::begin(context).unwrap();
+                unsafe {
+                    commands.bind(
+                        ops.pipelines[pipeline],
+                        context.pipeline_layout,
+                        &[bindings.descriptor_set],
+                        bytemuck::cast_slice(&push),
+                    );
+                    commands.dispatch(grid[0], grid[1], grid[2]);
+                    ops.barrier(&commands);
+                }
+                commands.submit_and_wait().unwrap();
+                best_single = best_single.min(started.elapsed().as_secs_f64() * 1.0e6);
+            }
+            let actual = ops.read_f32(layout.output, outputs).unwrap().to_vec();
+            let micros = best / DISPATCHES as f64;
+            let identical = match &baseline {
+                None => {
+                    baseline = Some(actual.clone());
+                    true
+                }
+                Some(baseline) => baseline
+                    .iter()
+                    .zip(actual.iter())
+                    .all(|(left, right)| left.to_bits() == right.to_bits()),
+            };
+            let (max_abs, max_rel) = actual.iter().zip(&expected).fold(
+                (0.0f32, 0.0f32),
+                |(max_abs, max_rel), (got, want)| {
+                    let abs = (got - want).abs();
+                    let rel = abs / want.abs().max(1e-3);
+                    (max_abs.max(abs), max_rel.max(rel))
+                },
+            );
+            report.push(format!(
+                "{name} {micros:.1}us ({:.0} GB/s) [no-barrier {:.1}us, single {:.1}us]{}{}",
+                bytes as f64 / micros / 1.0e3,
+                best_no_barrier / DISPATCHES as f64,
+                best_single,
+                if identical { "" } else { " [DIFFERS]" },
+                if max_rel > 1e-4 && max_abs > 1e-3 {
+                    format!(" [CPU MISMATCH max_abs={max_abs:.2e} max_rel={max_rel:.2e}]")
+                } else {
+                    String::new()
+                }
+            ));
+        }
+        eprintln!("[q8-layout] {width}x{outputs}: {}", report.join(", "));
+        unsafe { context.destroy_completed_buffers(&[native_buffer, transposed_buffer]) }.unwrap();
+    }
+
+    /// The decode projection, dispatched whole and in chunks.
+    ///
+    /// The chunks read disjoint parts of the weight and write disjoint parts
+    /// of the output, so they do not need a barrier between them: the
+    /// memory system can keep the next chunk's reads in flight while the
+    /// current one drains. The barrier comes after the last chunk.
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn q8_decode_shapes_chunked_dispatch() {
+        use super::*;
+        for (width, outputs) in [
+            (1024usize, 1024usize),
+            (1024, 3072),
+            (3072, 1024),
+            (1024, 4096),
+        ] {
+            q8_chunked_dispatch(width, outputs);
+        }
+    }
+
+    /// Time one projection whole and in chunks.
+    fn q8_chunked_dispatch(width: usize, outputs: usize) {
+        use super::*;
+        const ROWS: usize = 1;
+        const REPEATS: usize = 3;
+        const SEQUENCES: usize = 16;
+        let context = crate::vulkan::leaked_test_context();
+        let native = super::synthetic_weight(GpuWeightFormat::Q8_0, width, outputs);
+        let transposed = crate::vulkan::q8_layout::transpose_q8_0_weight(&native, width, outputs);
+        let layout = BatchedLinearLayout::new(ROWS, width, outputs).unwrap();
+        let row_bytes = width / 32 * 34;
+        // The arena, the weight and one descriptor set per chunk.
+        let mut ops = Qwen3Ops::new_with_size(context, layout.size, 64).unwrap();
+        let mut q8 = vec![0; width];
+        let mut scales = vec![0.0; width / 32];
+        crate::ops::quantize_q8_0_into(
+            &(0..width)
+                .map(|i| ((i * 29 % 251) as f32 - 125.0) / 97.0)
+                .collect::<Vec<_>>(),
+            width,
+            &mut q8,
+            &mut scales,
+        );
+        let mut expected = vec![0.0; outputs];
+        crate::ops::kernel::q8_0::dispatch::matmul_q8_0_quantized_range(
+            &native,
+            &q8,
+            &scales,
+            &mut expected,
+            width,
+            0,
+            outputs,
+        );
+        let packed: Vec<f32> = q8
+            .chunks_exact(4)
+            .map(|word| f32::from_bits(u32::from_ne_bytes(word.try_into().unwrap())))
+            .collect();
+        ops.write_f32(layout.q8, &packed).unwrap();
+        ops.write_f32(layout.scales, &scales).unwrap();
+        let buffer = unsafe { context.upload_static(&transposed) }.unwrap();
+        let bytes = width * outputs * 34 / 32;
+        let mut report = Vec::new();
+        for (name, chunk_rows) in [
+            ("whole", outputs),
+            ("chunks-1024", 1024),
+            ("chunks-512", 512),
+            ("chunks-256", 256),
+        ] {
+            let chunks = outputs.div_ceil(chunk_rows);
+            let mut pushes = Vec::new();
+            let mut grids = Vec::new();
+            let mut bindings_list = Vec::new();
+            for chunk in 0..chunks {
+                let first = chunk * chunk_rows;
+                let rows = chunk_rows.min(outputs - first);
+                let bindings = ops
+                    .bind_weight_ranges(
+                        &[(
+                            buffer,
+                            (first * row_bytes) as u64,
+                            (rows * row_bytes) as u64,
+                        )],
+                        &[GpuWeightFormat::Q8_0],
+                    )
+                    .unwrap();
+                let region = ArenaRegion {
+                    offset: layout.output.offset + first * 4,
+                    size: rows * 4,
+                };
+                let (push, grid) = matmul_rows_push(
+                    layout.size,
+                    &context.limits,
+                    bindings,
+                    layout.q8,
+                    layout.scales,
+                    None,
+                    &[(region, rows, outputs * 4)],
+                    width,
+                    ROWS,
+                    width,
+                )
+                .unwrap();
+                pushes.push(push);
+                grids.push(grid);
+                bindings_list.push(bindings);
+            }
+            let mut best = f64::MAX;
+            for _ in 0..REPEATS {
+                let started = std::time::Instant::now();
+                let commands = TokenCommands::begin(context).unwrap();
+                for _ in 0..SEQUENCES {
+                    for (chunk, (push, grid)) in pushes.iter().zip(&grids).enumerate() {
+                        unsafe {
+                            commands.bind(
+                                ops.pipelines[Q8_MATMUL_TRANSPOSED],
+                                context.pipeline_layout,
+                                &[bindings_list[chunk].descriptor_set],
+                                bytemuck::cast_slice(push),
+                            );
+                            commands.dispatch(grid[0], grid[1], grid[2]);
+                        }
+                    }
+                    ops.barrier(&commands);
+                }
+                commands.submit_and_wait().unwrap();
+                best = best.min(started.elapsed().as_secs_f64() * 1.0e6);
+            }
+            let actual = ops.read_f32(layout.output, outputs).unwrap();
+            let max_abs = actual
+                .iter()
+                .zip(&expected)
+                .fold(0.0f32, |worst, (got, want)| worst.max((got - want).abs()));
+            report.push(format!(
+                "{name} ({chunks} dispatch(es)) {:.1}us ({:.0} GB/s) max_abs={max_abs:.2e}",
+                best / SEQUENCES as f64,
+                bytes as f64 / (best / SEQUENCES as f64) / 1.0e3
+            ));
+        }
+        eprintln!("[q8-chunk] {width}x{outputs}: {}", report.join(", "));
+        unsafe { context.destroy_completed_buffers(&[buffer]) }.unwrap();
+    }
+
+    /// The same shapes with F16 weights.
+    ///
+    /// This is **not** a bandwidth reference: the F16 row kernel gives one
+    /// lane per output row and reads the weight column by column, so it
+    /// touches as many scattered sectors per instruction as the Q8_0 one
+    /// does, and it measures 4-8 GB/s on these shapes -- an order of
+    /// magnitude *below* the Q8_0 cooperative kernel. It is here to keep
+    /// the F16 path measured, not to say what the memory system can do.
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn vulkan_f16_projection_kernels_on_the_decode_shapes() {
+        use super::*;
+        for (width, outputs) in [
+            (1024usize, 1024usize),
+            (1024, 2048),
+            (1024, 3072),
+            (1024, 4096),
+        ] {
+            f16_projection_kernels(width, outputs);
+        }
+    }
+
+    /// Time the F16 projection kernels on one shape.
+    fn f16_projection_kernels(width: usize, outputs: usize) {
+        use super::*;
+        const DISPATCHES: usize = 64;
+        const REPEATS: usize = 3;
+        let context = crate::vulkan::leaked_test_context();
+        let weight = super::synthetic_weight(GpuWeightFormat::F16, width, outputs);
+        let layout = BatchedLinearLayout::new(1, width, outputs).unwrap();
+        let mut ops = Qwen3Ops::new_with_size(context, layout.size, 2).unwrap();
+        let buffer = unsafe { context.upload_static(&weight) }.unwrap();
+        let bindings = ops
+            .bind_weight_buffers(&[buffer], &[GpuWeightFormat::F16])
+            .unwrap();
+        let input: Vec<f32> = (0..width)
+            .map(|i| ((i * 29 % 251) as f32 - 125.0) / 97.0)
+            .collect();
+        ops.write_f32(layout.input, &input).unwrap();
+        let (push, _) = matmul_rows_push(
+            layout.size,
+            &context.limits,
+            bindings,
+            layout.input,
+            layout.scales,
+            None,
+            &[(layout.output, outputs, outputs * 4)],
+            width,
+            1,
+            width,
+        )
+        .unwrap();
+        let grid = row_dispatch(outputs.div_ceil(64), 1, &context.limits).unwrap();
+        let bytes = width * outputs * 2;
+        let mut best = f64::MAX;
+        for _ in 0..REPEATS {
+            let started = std::time::Instant::now();
+            let commands = TokenCommands::begin(context).unwrap();
+            for _ in 0..DISPATCHES {
+                unsafe {
+                    commands.bind(
+                        ops.pipelines[F16_MATMUL],
+                        context.pipeline_layout,
+                        &[bindings.descriptor_set],
+                        bytemuck::cast_slice(&push),
+                    );
+                    commands.dispatch(grid[0], grid[1], grid[2]);
+                    ops.barrier(&commands);
+                }
+            }
+            commands.submit_and_wait().unwrap();
+            best = best.min(started.elapsed().as_secs_f64() * 1.0e6);
+        }
+        eprintln!(
+            "[f16-kernel] {width}x{outputs}: {:.1}us ({:.0} GB/s)",
+            best / DISPATCHES as f64,
+            bytes as f64 / (best / DISPATCHES as f64) / 1.0e3
+        );
+        unsafe { context.destroy_completed_buffers(&[buffer]) }.unwrap();
+    }
+
+    /// Time the three Q8_0 projection kernels on one shape.
+    fn q8_projection_kernels(width: usize, outputs: usize, rows: usize) {
+        use super::*;
+        const DISPATCHES: usize = 64;
+        const REPEATS: usize = 3;
+        let context = crate::vulkan::leaked_test_context();
+        let weight = super::synthetic_weight(GpuWeightFormat::Q8_0, width, outputs);
+        let layout = BatchedLinearLayout::new(rows, width, outputs).unwrap();
+        let mut ops = Qwen3Ops::new_with_size(context, layout.size, 2).unwrap();
+        let buffer = unsafe { context.upload_static(&weight) }.unwrap();
+        let bindings = ops
+            .bind_weight_buffers(&[buffer], &[GpuWeightFormat::Q8_0])
+            .unwrap();
+        let mut q8 = vec![0; rows * width];
+        let mut scales = vec![0.0; rows * width / 32];
+        crate::ops::quantize_q8_0_into(
+            &(0..rows * width)
+                .map(|i| ((i * 29 % 251) as f32 - 125.0) / 97.0)
+                .collect::<Vec<_>>(),
+            rows * width,
+            &mut q8,
+            &mut scales,
+        );
+        let packed: Vec<f32> = q8
+            .chunks_exact(4)
+            .map(|word| f32::from_bits(u32::from_ne_bytes(word.try_into().unwrap())))
+            .collect();
+        ops.write_f32(layout.q8, &packed).unwrap();
+        ops.write_f32(layout.scales, &scales).unwrap();
+        let (push, _) = matmul_rows_push(
+            layout.size,
+            &context.limits,
+            bindings,
+            layout.q8,
+            layout.scales,
+            None,
+            &[(layout.output, outputs, outputs * 4)],
+            width,
+            rows,
+            width,
+        )
+        .unwrap();
+
+        // The three grids: the cooperative kernel splits the input across
+        // eight lanes (columns/2 workgroups), the row kernel gives one lane
+        // per output column (columns/64), and the tiled kernel is the row
+        // kernel with the token tile.
+        let cooperative_grid =
+            matmul_dispatch(outputs.div_ceil(2), 1, push[13] as usize, &context.limits).unwrap();
+        let row_grid = row_dispatch(outputs.div_ceil(64), rows, &context.limits).unwrap();
+        let tiled_grid = row_dispatch(outputs.div_ceil(64), rows, &context.limits).unwrap();
+
+        let bytes = width * outputs * 34 / 32;
+        let mut times = Vec::new();
+        for (name, pipeline, grid) in [
+            ("cooperative", Q8_MATMUL_COOPERATIVE, cooperative_grid),
+            ("row", Q8_MATMUL_GROUPED, row_grid),
+            ("tiled", Q8_MATMUL_GROUPED_TILED, tiled_grid),
+        ] {
+            let mut best = f64::MAX;
+            for _ in 0..REPEATS {
+                let started = std::time::Instant::now();
+                let commands = TokenCommands::begin(context).unwrap();
+                for _ in 0..DISPATCHES {
+                    unsafe {
+                        commands.bind(
+                            ops.pipelines[pipeline],
+                            context.pipeline_layout,
+                            &[bindings.descriptor_set],
+                            bytemuck::cast_slice(&push),
+                        );
+                        commands.dispatch(grid[0], grid[1], grid[2]);
+                        ops.barrier(&commands);
+                    }
+                }
+                commands.submit_and_wait().unwrap();
+                best = best.min(started.elapsed().as_secs_f64() * 1.0e6);
+            }
+            times.push((name, best / DISPATCHES as f64));
+        }
+        eprintln!(
+            "[q8-kernel] {width}x{outputs} rows={rows}: {}",
+            times
+                .iter()
+                .map(|(name, micros)| format!(
+                    "{name} {micros:.1}us ({:.0} GB/s)",
+                    bytes as f64 / micros / 1.0e3
+                ))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        unsafe { context.destroy_completed_buffers(&[buffer]) }.unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn vulkan_barrier_forms_cost_per_dispatch() {
+        use super::*;
+        // The decode's own projection shapes, so the numbers say something
+        // about the model: a layer's output projection, the FFN's gate and
+        // up, the FFN's down, and the grouped QKV projection. The head is
+        // not here: the model runs it on the CPU.
+        for (width, outputs) in [
+            (1024usize, 1024usize),
+            (1024, 3072),
+            (3072, 1024),
+            (1024, 4096),
+        ] {
+            barrier_forms_cost(width, outputs);
+        }
+    }
+
+    /// Time the three barrier forms on one projection shape.
+    ///
+    /// The dispatches are identical and independent, so what the barrier
+    /// costs here is what it costs in the model: the device cannot start
+    /// the next dispatch until the previous one has retired.
+    fn barrier_forms_cost(width: usize, outputs: usize) {
+        use super::*;
+        const ROWS: usize = 1;
+        const REPEATS: usize = 3;
+        let dispatches = 256;
+        let context = crate::vulkan::leaked_test_context();
+        let weight = super::synthetic_weight(GpuWeightFormat::Q8_0, width, outputs);
+        let layout = BatchedLinearLayout::new(ROWS, width, outputs).unwrap();
+        let mut ops = Qwen3Ops::new_with_size(context, layout.size, 2).unwrap();
+        let buffer = unsafe { context.upload_static(&weight) }.unwrap();
+        let bindings = ops
+            .bind_weight_buffers(&[buffer], &[GpuWeightFormat::Q8_0])
+            .unwrap();
+        let mut q8 = vec![0; width];
+        let mut scales = vec![0.0; width / 32];
+        crate::ops::quantize_q8_0_into(
+            &(0..width)
+                .map(|i| ((i * 29 % 251) as f32 - 125.0) / 97.0)
+                .collect::<Vec<_>>(),
+            width,
+            &mut q8,
+            &mut scales,
+        );
+        let packed: Vec<f32> = q8
+            .chunks_exact(4)
+            .map(|word| f32::from_bits(u32::from_ne_bytes(word.try_into().unwrap())))
+            .collect();
+        ops.write_f32(layout.q8, &packed).unwrap();
+        ops.write_f32(layout.scales, &scales).unwrap();
+        let (push, grid) = matmul_rows_push(
+            layout.size,
+            &context.limits,
+            bindings,
+            layout.q8,
+            layout.scales,
+            None,
+            &[(layout.output, outputs, outputs * 4)],
+            width,
+            ROWS,
+            width,
+        )
+        .unwrap();
+
+        let mut best = [f64::MAX; 3];
+        for (index, form) in [BarrierForm::Global, BarrierForm::Arena, BarrierForm::None]
+            .into_iter()
+            .enumerate()
+        {
+            for _ in 0..REPEATS {
+                ops.barrier_form = form;
+                let started = std::time::Instant::now();
+                let commands = TokenCommands::begin(context).unwrap();
+                for _ in 0..dispatches {
+                    ops.record_linear_dispatch(&commands, Q8_MATMUL_GROUPED, bindings, &push, grid);
+                }
+                commands.submit_and_wait().unwrap();
+                let micros = started.elapsed().as_secs_f64() * 1.0e6;
+                best[index] = best[index].min(micros);
+            }
+        }
+        eprintln!(
+            "[barrier] {width}x{outputs}: global {:.2}us/dispatch, arena {:.2}us/dispatch,              none {:.2}us/dispatch -- the global barrier costs {:.2}us and the arena one {:.2}us",
+            best[0] / dispatches as f64,
+            best[1] / dispatches as f64,
+            best[2] / dispatches as f64,
+            (best[0] - best[2]) / dispatches as f64,
+            (best[0] - best[1]) / dispatches as f64,
+        );
+        unsafe { context.destroy_completed_buffers(&[buffer]) }.unwrap();
+    }
+
     #[test]
     #[ignore = "requires a Vulkan device; checks ordinary GPU fallback for unavailable tiling"]
     fn vulkan_q8_tiled_falls_back_to_ordinary_gpu() {
@@ -17090,10 +18103,63 @@ mod tests {
         eprint!("{}", String::from_utf8_lossy(&report));
     }
 
+    /// The split Q8_0 layout keeps every byte the GGUF layout has.
+    ///
+    /// The layout is what TODO-103's projection fix needs on the host side:
+    /// the data first, 32 bytes per block so a lane can read it with two
+    /// 16-byte loads, and the scales in their own array so a block's scale
+    /// is one aligned load. This checks that the repack moves the bytes and
+    /// nothing else -- a block read back out of the split layout has to be
+    /// the block that went in.
+    #[test]
+    fn q8_0_split_layout_keeps_every_byte() {
+        use super::*;
+        const N_IN: usize = 256;
+        const N_OUT: usize = 5;
+        let weight = synthetic_weight(GpuWeightFormat::Q8_0, N_IN, N_OUT);
+        let split = split_q8_0_blocks(&weight, N_IN, N_OUT);
+        let blocks = N_IN / 32;
+        assert_eq!(
+            split.len(),
+            N_OUT * blocks * 32 + N_OUT * blocks * 4,
+            "the split layout is the data plus the scales"
+        );
+        for column in 0..N_OUT {
+            for block in 0..blocks {
+                let source = (column * blocks + block) * Q8_0_BLOCK_BYTES;
+                let data = (column * blocks + block) * 32;
+                let scale = N_OUT * blocks * 32 + (column * blocks + block) * 4;
+                assert_eq!(
+                    &split[data..data + 32],
+                    &weight[source + 2..source + 34],
+                    "the values of column {column} block {block}"
+                );
+                assert_eq!(
+                    &split[scale..scale + 2],
+                    &weight[source..source + 2],
+                    "the scale of column {column} block {block}"
+                );
+                assert_eq!(
+                    &split[scale + 2..scale + 4],
+                    &[0, 0],
+                    "the scale word's high half is padding"
+                );
+            }
+        }
+        // The data is 32-byte aligned, so a lane can read a block with two
+        // 16-byte loads; that is the whole point of the layout.
+        assert_eq!(N_OUT * blocks * 32 % 32, 0);
+        for column in 0..N_OUT {
+            let data = (column * blocks) * 32;
+            assert_eq!(data % 16, 0, "column {column} starts 16-byte aligned");
+        }
+    }
+
     /// The decode path's Q8_0 kernel, against the CPU's.
     ///
     /// A one-row matmul with a narrow output takes the cooperative kernel
-    /// (`q8_matmul_cooperative`). The bit-parity test above cannot reach it:
+    /// (`q8_matmul_cooperative_direct`, the one that reads the activation
+    /// instead of staging it). The bit-parity test above cannot reach it:
     /// that test caps the work-group count at one, which stops the
     /// cooperative dispatch from being selected. The production decoder runs
     /// with the normal limits, so its one-row projections land on the
@@ -17163,9 +18229,16 @@ mod tests {
         ops.record_linear_dispatch(&commands, Q8_MATMUL_GROUPED, bindings, &push, grid);
         commands.submit_and_wait().unwrap();
         assert_eq!(DISPATCH_LOG_LEN.load(Relaxed), 1);
+        // The unstaged cooperative kernel is the one the decode path runs
+        // when it is enabled; the switch can turn it off.
+        let expected_pipeline = if q8_cooperative_direct_enabled() {
+            Q8_MATMUL_COOPERATIVE_DIRECT
+        } else {
+            Q8_MATMUL_COOPERATIVE
+        };
         assert_eq!(
             DISPATCH_LOG[0].load(Relaxed),
-            Q8_MATMUL_COOPERATIVE as u64,
+            expected_pipeline as u64,
             "the decode shape must select the cooperative kernel"
         );
         let actual = ops.read_f32(layout.output, OUTPUTS).unwrap();
@@ -17186,7 +18259,14 @@ mod tests {
         assert!(dispatch_log_enabled());
         for (width, outputs, rows, limited_grid, expected_pipeline, expected_grid) in [
             (224, 33, 1, false, Q8_MATMUL_GROUPED, [1, 1, 1]),
-            (256, 4096, 1, false, Q8_MATMUL_COOPERATIVE, [2048, 1, 1]),
+            (
+                256,
+                4096,
+                1,
+                false,
+                Q8_MATMUL_COOPERATIVE_DIRECT,
+                [2048, 1, 1],
+            ),
             (256, 4097, 1, false, Q8_MATMUL_GROUPED, [65, 1, 1]),
             (256, 33, 2, false, Q8_MATMUL_GROUPED, [1, 1, 2]),
             (256, 33, 1, true, Q8_MATMUL_GROUPED, [1, 1, 1]),
@@ -17229,6 +18309,15 @@ mod tests {
                 (expected_pipeline, expected_grid)
             } else {
                 (Q8_MATMUL_GROUPED, grid)
+            };
+            // The unstaged cooperative kernel is the one the decode path
+            // runs; the switch can turn it off.
+            let expected_pipeline = if expected_pipeline == Q8_MATMUL_COOPERATIVE_DIRECT
+                && !q8_cooperative_direct_enabled()
+            {
+                Q8_MATMUL_COOPERATIVE
+            } else {
+                expected_pipeline
             };
             dispatch_log_reset();
             let before = context.submission_count();
@@ -17362,6 +18451,7 @@ mod tests {
                     Q8_MATMUL_GROUPED,
                     Q8_MATMUL_GROUPED_TILED,
                     Q8_MATMUL_COOPERATIVE,
+                    Q8_MATMUL_COOPERATIVE_DIRECT,
                     Q8_MATMUL_GROUPED_TILED_WIDE,
                     Q8_MATMUL_GROUPED_TILED_WIDE_ADD,
                     Q8_MATMUL_TRANSPOSED,
@@ -17408,7 +18498,10 @@ mod tests {
                         Q8_MATMUL_GROUPED_TILED_WIDE | Q8_MATMUL_GROUPED_TILED_WIDE_ADD
                     ) {
                         dispatch = row_dispatch(2, ROWS.div_ceil(32), &context.limits).unwrap();
-                    } else if pipeline == Q8_MATMUL_COOPERATIVE {
+                    } else if matches!(
+                        pipeline,
+                        Q8_MATMUL_COOPERATIVE | Q8_MATMUL_COOPERATIVE_DIRECT
+                    ) {
                         dispatch =
                             matmul_dispatch(OUTPUTS.div_ceil(2), ROWS, 1, &context.limits).unwrap();
                     }
