@@ -10,7 +10,7 @@
 1.50 s）覆盖完整 chunk、1 帧尾部 chunk 和 50 帧尾部 chunk；所有检查点通过
 [`compare_trace.py`](compare_trace.py) 的 `--check` 门禁。
 
-音频塔仅支持 CPU。`Qwen3AudioModel` 的三层 conv2d 没有 Vulkan 实现。
+音频塔支持 CPU 和 Vulkan 混合执行。解码器的 GPU 验证使用缩小版 MoE。
 完整 63 GB 转换和 30B CLI/HTTP 生成尚未验证，Search 工具循环未实现。
 
 ## 固定资产
@@ -115,6 +115,38 @@ stdout 末行和 stderr 均列出相同的两个失败项。
 这些值包含 Q8_0 量化损失。BF16 阈值不能直接用于验收 Q8_0，
 还需同精度参考来分离实现误差。此处保留原阈值，不按这三组结果反推门槛。
 
+## Vulkan 复测（2026-12-16）
+
+Apple M4，MoltenVK，单线程。用上述同一套权重和 WAV，按
+[复现步骤](README.md) 设置 `RMI_SEARCH_ASR_COMPUTE`。1 秒样例在
+`cpu`、`auto`、`vulkan` 三种模式分别运行。Auto 和 Vulkan 各提交 230 次，
+包括 3 次卷积、32 次注意力和 195 次投影。两个尾部样例在 Vulkan 下各提交
+233 次。[耗时记录](performance.json) 仅统计音频塔。
+
+| 音频塔 | Vulkan 投影相对 RMSE，按 1.00 / 1.01 / 1.50 s 与 BF16 参考比较 | 1.00 s Vulkan 与同精度 CPU 的投影相对 RMSE |
+|---|---|---:|
+| BF16 | 0.0002541 / 0.0003547 / 0.0002602 | 0.00003487 |
+| F16 | 0.0002549 / 0.0003555 / 0.0002606 | 0.00003663 |
+| Q8_0 | 0.02134 / 0.04399 / 0.01961 | 0.01810 |
+
+BF16、F16 三组均通过原有门槛。Q8_0 三组均在 Transformer 和投影处
+超出 BF16 门槛。同精度 Q8_0 也有偏差，尚未验证真实语音的字错率。
+
+解码器测试 `search_asr_moe_prefill_and_decode_use_device` 用合成输入和
+两名专家，CPU 和 Vulkan 均生成 token `[4, 7, 7]`，Vulkan 预填充提交
+14 次，后续解码提交 12 次。
+
+另用真实 Q8_0 音频塔和缩小的 Q8_0 decoder 验证进程入口。保留首分片的
+第一层及前两个专家，使用合成词表、词嵌入、最终归一化和输出头。
+CLI 传入 `--audio parity-1s.wav --prompt abc --max-tokens 256`，
+HTTP 向 `/v1/audio/transcriptions` 上传同一 WAV 和 `prompt=abc`。
+三种计算策略各跑两个入口，均输出相同的 256 个字符（重复的 `ab`）。
+这只验证入口和生成流程，不能用于判断转写质量。
+
+用无效的 `VK_ICD_FILENAMES` 模拟驱动不可用时，CLI 的 `--compute auto`
+记录 CPU 回退并完成 3 token 生成，`--compute vulkan` 在加载模型前报告
+缺少可用设备。
+
 ## 覆盖矩阵
 
 | 项目 | 状态 |
@@ -126,7 +158,7 @@ stdout 末行和 stderr 均列出相同的两个失败项。
 | Tokenizer / chat template 契约 | **通过** |
 | F16 mmproj 运行时音频塔 | CPU 通过（3 个 fixture） |
 | Q8_0 mmproj 运行时音频塔 | CPU 运行成功，3 组均超出 BF16 阈值，同精度对齐待验证 |
-| GPU 音频塔 | 未实现，缺少音频 conv2d 的 Vulkan 路径 |
+| Vulkan 音频塔 | Apple M4，三种精度均有提交，Q8_0 超出 BF16 阈值 |
 | 完整 63 GB 主模型转换 | 未跑 |
 | 30B CLI/HTTP 端到端转写 | 未跑 |
 | Search 工具循环 | **未实现**（出现工具标记时明确报错） |

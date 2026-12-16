@@ -42,6 +42,7 @@ pub(super) fn forward_moe_token(
     layer: &Qwen3LayerWeights<'_>,
     config: &Qwen3Config,
     output: &mut [f32],
+    mut device: Option<&mut LinearExecutor<'_, '_>>,
 ) -> Result<(), String> {
     let router = layer.moe_router.as_deref().ok_or("missing MoE router")?;
     let gate = layer
@@ -97,18 +98,39 @@ pub(super) fn forward_moe_token(
     let mut down_buf = vec![0.0; output.len()];
     let expert_ffn = gate_buf.len();
     for ((expert, _), probability) in logits[..used].iter().zip(probs) {
-        gate[*expert]
-            .kernel
-            .forward(input, &mut gate_buf, input.len(), expert_ffn);
-        up[*expert]
-            .kernel
-            .forward(input, &mut up_buf, input.len(), expert_ffn);
+        if let Some(linear) = device.as_deref_mut() {
+            let gate_id = linear
+                .id_for(&gate[*expert])
+                .map_err(|error| error.to_string())?;
+            let up_id = linear
+                .id_for(&up[*expert])
+                .map_err(|error| error.to_string())?;
+            linear
+                .run_group([gate_id, up_id], input, 1, [&mut gate_buf, &mut up_buf])
+                .map_err(|error| error.to_string())?;
+        } else {
+            gate[*expert]
+                .kernel
+                .forward(input, &mut gate_buf, input.len(), expert_ffn);
+            up[*expert]
+                .kernel
+                .forward(input, &mut up_buf, input.len(), expert_ffn);
+        }
         for (gate_value, up_value) in gate_buf.iter_mut().zip(&up_buf) {
             *gate_value = silu(*gate_value) * *up_value;
         }
-        down[*expert]
-            .kernel
-            .forward(&gate_buf, &mut down_buf, expert_ffn, output.len());
+        if let Some(linear) = device.as_deref_mut() {
+            let down_id = linear
+                .id_for(&down[*expert])
+                .map_err(|error| error.to_string())?;
+            linear
+                .run(down_id, &gate_buf, 1, &mut down_buf)
+                .map_err(|error| error.to_string())?;
+        } else {
+            down[*expert]
+                .kernel
+                .forward(&gate_buf, &mut down_buf, expert_ffn, output.len());
+        }
         for (value, expert_value) in output.iter_mut().zip(&down_buf) {
             *value += probability * *expert_value;
         }
@@ -207,12 +229,13 @@ impl Qwen3Model {
             options.max_new_tokens,
             self.config.n_ctx,
         )?;
-        Qwen3Session::new(self, capacity)?.generate_with_asr_trace(
-            input,
-            options,
-            asr_trace,
-            repetition_penalty,
-        )
+        let mut session =
+            if asr_trace && self.config.architecture == "qwen3vlmoe" && self.config.moe.is_some() {
+                Qwen3Session::new_asr_moe(self, capacity)?
+            } else {
+                Qwen3Session::new(self, capacity)?
+            };
+        session.generate_with_asr_trace(input, options, asr_trace, repetition_penalty)
     }
 
     /// Hidden-state extraction entry point. Used by VL/ASR/TTS/Z-Image
@@ -700,7 +723,13 @@ fn text_encode_forward(
             let mut moe_out = vec![0.0; cfg.n_embd];
             for tok in 0..n_tokens {
                 let off = tok * cfg.n_embd;
-                forward_moe_token(&ffn_normed[off..off + cfg.n_embd], layer, cfg, &mut moe_out)?;
+                forward_moe_token(
+                    &ffn_normed[off..off + cfg.n_embd],
+                    layer,
+                    cfg,
+                    &mut moe_out,
+                    None,
+                )?;
                 hidden[off..off + cfg.n_embd]
                     .iter_mut()
                     .zip(&moe_out)

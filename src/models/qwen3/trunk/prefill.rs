@@ -1053,6 +1053,29 @@ impl Qwen3Session<'_> {
                             input: DenseTensor::Normed,
                             output: DenseTensor::Down,
                         } => {
+                            let mut experts = if self.hidden_linear.is_some()
+                                && self.compute_policy == crate::compute::ComputePolicy::Vulkan
+                            {
+                                use crate::compute::linear::{LinearBinding, LinearExecutor};
+                                let bindings =
+                                    [&weights.moe_gate, &weights.moe_up, &weights.moe_down]
+                                        .into_iter()
+                                        .flatten()
+                                        .flatten()
+                                        .map(LinearBinding::forward_projection)
+                                        .collect();
+                                Some(
+                                    LinearExecutor::new(
+                                        self.compute_policy,
+                                        bindings,
+                                        1,
+                                        model.pool.clone(),
+                                    )
+                                    .map_err(|error| error.to_string())?,
+                                )
+                            } else {
+                                None
+                            };
                             for row in 0..rows {
                                 forward_moe_token(
                                     &self.prefill_scratch.normed
@@ -1061,6 +1084,7 @@ impl Qwen3Session<'_> {
                                     config,
                                     &mut self.prefill_scratch.down
                                         [row * config.n_embd..(row + 1) * config.n_embd],
+                                    experts.as_mut(),
                                 )?;
                             }
                         }

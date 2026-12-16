@@ -93,7 +93,22 @@ JSON 入口 `/v1/audio/transcriptions_json` 接受 base64 WAV 的 `input` 字段
 
 ## 5. 对齐与限制
 
-`Qwen3AudioModel` 音频塔仅在 CPU 上运行，三层 conv2d 没有 Vulkan 实现。
+CLI 和 HTTP 使用相同的计算策略。编译时启用 `--features vulkan`，在上述
+命令的 `--` 后加入 `--compute vulkan` 或 `--compute auto`。例如：
+
+```bash
+cargo run --profile release-fast --features vulkan --bin rust-model-inference -- \
+  --model "$MODEL" --mmproj "$MMPROJ" --audio input.wav --compute vulkan
+```
+
+将 `MODEL` 和 `MMPROJ` 分别设为主模型和音频塔 GGUF 的路径。
+`cpu` 为默认值。`auto` 在设备不可用时回退 CPU，解码器按矩阵大小选择
+投影后端，单 token 专家计算保留在 CPU。`vulkan` 要求可用的设备，
+将三层音频卷积、音频注意力、音频线性层、解码器 Q/K/V/O 和选中专家的
+矩阵乘法放到 GPU。音频归一化、GELU、残差、解码器路由、KV、注意力和
+输出头仍在 CPU 上。用 `RMI_COMPUTE_TRACE=1` 可查看实际投影后端及提交次数。
+解码器按层上传选中专家，短请求可能受传输开销限制。
+
 上面的 Q8_0 示例用于转写。复现数值对齐时请使用 BF16 音频塔，Q8_0 在
 Transformer 和最终投影处会超出 BF16 的相对 RMSE 阈值 `1e-3`。
 

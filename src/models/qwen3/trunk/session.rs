@@ -386,6 +386,26 @@ pub struct Qwen3Session<'model> {
 }
 
 impl<'model> Qwen3Session<'model> {
+    pub(super) fn new_asr_moe(model: &'model Qwen3Model, capacity: usize) -> Result<Self, String> {
+        let policy = ComputePolicy::legacy();
+        policy.check_build()?;
+        if policy == ComputePolicy::Vulkan && crate::ops::scalar_mode() {
+            return Err("Search-ASR Vulkan requires non-scalar execution".into());
+        }
+        let mut session = Self::new_with_compute(
+            model,
+            capacity,
+            KvFormat::F16,
+            KvLifecycle::Ephemeral,
+            ComputePolicy::Cpu,
+        )?;
+        if policy != ComputePolicy::Cpu && cfg!(feature = "vulkan") {
+            session.compute_policy = policy;
+            session.enable_projection_offload(policy, 1)?;
+        }
+        Ok(session)
+    }
+
     /// Offload projections while keeping the host decoder's KV, bias and RoPE semantics.
     /// Unlike resident decode, this also supports dense trunks with Q/K/V biases.
     pub(crate) fn new_with_projection_compute(
@@ -893,6 +913,8 @@ impl<'model> Qwen3Session<'model> {
                     &layer.w_up,
                     &layer.w_down,
                 ]
+                .into_iter()
+                .take(if layer.moe_router.is_some() { 4 } else { 7 })
                 .map(|weight| {
                     if weight_only {
                         LinearBinding::weight_only(weight)

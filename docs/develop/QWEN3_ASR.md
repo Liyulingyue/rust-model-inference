@@ -8,6 +8,24 @@ Qwen3-ASR（`models/qwen3/asr/`）是仓库里第一个 ASR pipeline，结合了
 1. **conv2d 权重布局发现**（一个非标准的 GGUF 维度排序，导致现有测试无法捕捉 layout 错误）
 2. **优化路线图**（已做的 + 待做的 SIMD 机会）
 
+## Search-ASR 的 Vulkan 执行路径
+
+音频塔用共享的 `conv3d_tiled` 执行矩形卷积。输入深度和卷积核深度均为 1，
+空间步幅为 2，四周补 1。输入先按 F16 舍入再展开到 F32，卷积核每次
+转写展开一次，输出仍按通道、频率、时间排列。GPU 按顺序处理各 chunk，
+CPU 沿用线程池。窗口间复用投影执行器，attention 按非因果模式执行。
+
+Search-ASR 的 MoE 解码器复用主机 KV 和注意力，Q/K/V/O 通过共享投影执行器
+运行。严格 Vulkan 模式为每层当前批次创建专家执行器，仅上传路由选中的
+gate/up/down 权重，离开该层时释放。这样避免常驻全部专家，但解码新 token
+需要重新上传。Auto 让 CPU 处理逐 token 专家，按原有尺寸门槛分发注意力投影。
+
+Apple M4、单线程、1 秒音频的一次 `release-fast` 测量中，BF16 音频塔
+CPU / Vulkan 为 2014 / 751 ms，F16 为 1561 / 802 ms，Q8_0 为 384 / 445 ms。
+同机 PyTorch BF16 权重展开为 F32 后用时 136 ms。每次转写有 195 次
+静态权重上传和多次主机读回，短音频下 Q8_0 的 CPU 路径更快。
+详见[实测记录](../../tools/oracle/search_asr/performance.json)。
+
 ## 0. 前端与尾部 token 规则（2026-12-10）
 
 Qwen3-ASR / Qwen3-Omni 的音频塔使用 Transformers `WhisperFeatureExtractor`：

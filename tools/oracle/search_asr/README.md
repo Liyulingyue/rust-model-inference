@@ -87,6 +87,16 @@ for name in 1s 1.01s 1.5s; do
 done
 ```
 
+验证 GPU 时，在上面的 Rust 命令前设置 `RMI_SEARCH_ASR_COMPUTE=vulkan`，
+将编译参数改为 `--profile release-fast --features parity-trace,vulkan`。
+测试读取设备计数器，严格模式会检查提交次数。用 `cpu` 和 `auto`
+复测时，给每一组指定独立的 trace 路径。缩小版解码器测试可独立运行：
+
+```bash
+cargo test --locked --features vulkan --lib search_asr_moe_prefill_and_decode_use_device \
+  -- --ignored --nocapture
+```
+
 最后比较并启用门禁：
 
 ```bash
@@ -125,7 +135,7 @@ FFT、GELU、卷积、Q8_0 matmul 和正弦表都是有损/不同累加顺序的
 ## 限制
 
 - 只验证音频塔，不覆盖 30B decoder、tokenizer 生成结果或 Search 工具循环；
-- `Qwen3AudioModel` 仅在 CPU 上执行，音频塔的 conv2d 没有 Vulkan 实现；
+- Vulkan 路径使用 CPU 归一化、激活、残差和解码器 KV，详见[运行分工](../../../docs/usage/search-asr.md)；
 - Q8_0 尚无独立的同精度验收阈值；
 - 没有完整 63 GB 主模型转换或 CLI/HTTP 端到端转写。
 
