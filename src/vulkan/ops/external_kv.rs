@@ -139,6 +139,8 @@ impl ExternalKv {
             spec,
             0,
             0,
+            // The external kernel has no token-distance band.
+            0,
             // The external kernel reads neither the Q stride nor the F16
             // flags; its push block stops at the grid.
             0,

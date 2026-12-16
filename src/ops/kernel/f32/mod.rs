@@ -52,6 +52,8 @@ impl<'a> F32Kernel<'a> {
         }
     }
 
+    /// Borrow packed weights at any byte offset. SIMD tails must also accept
+    /// an address that lacks native F32 alignment.
     pub fn from_le_bytes(bytes: &'a [u8], n_in: usize, n_out: usize) -> Option<Self> {
         if bytes.len() != n_in.checked_mul(n_out)?.checked_mul(4)? {
             return None;
@@ -607,6 +609,34 @@ mod microbench {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn borrowed_unaligned_weights_support_vector_and_scalar_tails() {
+        // A packed file can place the F32 tensor after a two-byte value.
+        // Width 19 exercises the scalar remainder of 4-, 8- and 16-wide dots.
+        const WIDTH: usize = 19;
+        let mut storage = [0u32; WIDTH * 2 + 1];
+        let bytes = &mut bytemuck::cast_slice_mut::<_, u8>(&mut storage)[2..2 + 8 * WIDTH];
+        for (i, cell) in bytes.chunks_exact_mut(4).enumerate() {
+            let weight = if i < WIDTH { 1.0f32 } else { -2.0 };
+            cell.copy_from_slice(&weight.to_le_bytes());
+        }
+        let kernel = F32Kernel::from_le_bytes(bytes, WIDTH, 2).unwrap();
+        let input = [1.0; WIDTH];
+        let mut row = [0.0; 2];
+        kernel.forward(&input, &mut row, WIDTH, 2);
+        assert_eq!(row, [19.0, -38.0]);
+        row.fill(f32::NAN);
+        kernel.forward_prepared_ggml(&input, &[], &[], None, &mut row, WIDTH, 2, 0, 1);
+        assert_eq!(row, [19.0, -38.0]);
+        kernel.forward_prequantized(&[2; WIDTH], &[1.0], &mut row, WIDTH, 2, 0, 1);
+        assert_eq!(row, [38.0, -76.0]);
+        let mut batch = [0.0; 8];
+        kernel.forward_batched(&[1.0; WIDTH * 4], &mut batch, WIDTH, 2);
+        for pair in batch.chunks_exact(2) {
+            assert_eq!(pair, [19.0, -38.0]);
+        }
+    }
 
     #[test]
     fn prepared_f32_uses_the_same_dispatch_as_direct_forward() {
