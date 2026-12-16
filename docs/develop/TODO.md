@@ -23,6 +23,28 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
 
 ## High Priority
 
+- [ ] **绑权重时只校验「format + mode 的组合」，不校验「数据布局」** ——
+      #403 新增的 `Qwen3Ops::bind_weight_ranges_mode` 用 `GpuMatmulSpec::validate()`
+      放行 format+mode 的组合，但 `allocate_bindings_ranges` **从不按 mode 重排数据**
+      —— 绑定进来的 buffer 是什么布局，取决于调用方的上传方。现有生产调用点
+      （`src/vulkan/qwen35/moe.rs`、`nemotron_h.rs`、`hy.rs`）传的是**已经按设备布局
+      备好**的专家权重（`view(gate, weights.stride_gate)`），所以问题还没暴露。
+      危险在于**需要重排**的 mode（`Q4_0 + FoldedQ8_0 / Q8KInput`）：走这个新入口时
+      数据是未折叠的 ⇒ **静默算错**（不报错、数字不对）。
+      **要做什么**：① 把这个入口限制成「不需要重排的组合」，或在 API 上写明「布局由
+      调用方负责」；② 或者给 `GpuMatmulSpec` 加一个「这个 mode 期望什么布局」的字段，
+      由绑定处核对。
+      **触发时机**：part 4~8 第一次用这个入口接专家权重之前。详见 TODO-109。
+- [ ] **专家暂存窗口的稀疏布局，让「只拷选中的专家」省不下空间** ——
+      `ExpertWindow` 把专家按 **expert id × stride** 摆放（与现有 MoE 权重 buffer 的
+      布局一致 ⇒ 现有 shader 的 `chosen * rows` 寻址不用改，这正是它这么设计的原因），
+      但**空间按全量专家算**：30B 级 MoE（128 专家 × 每专家约 9.4 MB F16）⇒ 约
+      1.2 GB/层，52 层不可接受。而它只拷贝被选中的专家 ⇒ **绝大部分 arena 空间是
+      没写过的**。⇒ `capacities` 给不下 ⇒ 这个原语在现有布局下对 30B 级 MoE 不可用。
+      **要做什么**：① 改路由/寻址支持**紧凑 slot**（路由器输出 slot 而不是 id，设备端
+      用 slot 索引）—— 较大改动；② 或者把窗口限制在小模型/少专家，并在 API 上明确
+      「稀疏布局 ⇒ 空间按全量专家算」（现在的 `bounded` 指的是调用方给的 `capacities`
+      上限，不是「只放选中的」）。详见 TODO-110。
 - [ ] **Qwen4 的设备路径只搬了一部分，而只搬一部分在统一内存上是亏的** —
       2026-12-11 实测（aarch64 20 核，NVIDIA GB10 统一内存，91.3 GB 单一 heap）：
       设备路由专家让 MoE 段 30.1 → **22.9 ms/token**（−24%），但设备每 token 读
@@ -439,6 +461,15 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
 
 ## Medium Priority
 
+- [ ] **导入 GGUF 页的覆盖面没有实测，门槛对 MoE 不友好** ——
+      `FileWeights` 只导入 ≥ `MIN_WEIGHT`（8 MiB）且单个 span ≤ `MAX_SPAN`
+      （512 MiB）的张量，且要**同时**满足两个对齐条件（host pointer 对齐 + 页内余量是
+      合法的 storage offset）。⇒ MoE 的单个专家矩阵（典型 `hidden × moe_ff × 3`，
+      Q4_0 档约 1~3 MB）**全部低于 8 MiB 门槛**，专家权重一个都导不进来；超大模型的
+      单个 FFN 矩阵（> 512 MiB）也导不进来。⇒ 实际覆盖的是**密集模型的中等大小权重**，
+      而 #403 的另一半（专家暂存）恰恰是给 MoE 用的 ⇒ **两个原语的覆盖面互补不上**。
+      **要做什么**：在有 Apple 集成 GPU 的机器上量一次命中率（哪些张量真的被导入、
+      多少字节），据此决定门槛是否合理，结果记进 `tools/oracle/`。详见 TODO-111。
 - [ ] **三条「设备路径比 CPU 慢」的修复一起放到大算力机器上做** — 2026-12-13
       归并。Idol（设备路径比无复核的旧 head 慢 47%，复核发起 5.10 亿次 `dot_f32`
       调用、算术量只占 6.44%，且在 14 次 aarch64 + NVIDIA 与 1,273 次 AMD 提交里
@@ -776,6 +807,14 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
         ⇒ 需要在复核上一条的同时把这句话也核一遍，并按结论改写或限定它。
 ## Low Priority
 
+- [ ] **device loss 没有独立的错误变体** ——
+      `fence_wait_error` 把 timeout、分配失败（host 与 device 两侧）、其它分开，
+      但 **device loss 与普通 fence 失败一起落在 `FenceWaitFailed(vk::Result)`**。
+      device lost 之后整条设备路径不可用，与「这次 fence 没等到」的处置完全不同，
+      而调用方要判别得再 match 一次 `vk::Result`。
+      **要做什么**：给 `VulkanError` 加一个 `DeviceLost` 变体（或在 `FenceWaitFailed`
+      上加 `is_device_lost()`），并让「设备没了」这条路径有明确处置（停用整条设备
+      路径，而不是当作单次投影失败重试）。详见 TODO-112。
 - [ ] **Ternary Bonsai 2.5 的视频输入未纳入支持范围** — `MODEL_LIST` /
       `SUPPORTED_MODELS` 只声明文本、图像、JEV 和贪心文本 MTP；`qwen35` 的
       `--video` 路径（`encode_qwen35_frame_pairs` + `expand_qwen35_video`）没有用
@@ -4531,3 +4570,108 @@ for j in 0..gate_buf.len() {
 `src/ops/activation/gelu.rs`（`gelu_mul_inplace` / `gelu_mul_approx_inplace`）、
 `src/ops/kernel/bf16/`、
 [`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) §4.30、§4.31。
+
+### TODO-109: `bind_weight_ranges_mode` 只校验「format + mode 的组合」，不校验「数据布局」
+
+**现状**（2026-12-16 审阅 #403 时查证）：#403 新增了
+`Qwen3Ops::bind_weight_ranges_mode`，它先用 `format.with_mode(mode).validate()` 放行
+format+mode 的组合，再调 `bind_weight_ranges` 绑定，最后把 `bindings.weight_mode`
+改成调用方要的 mode。
+
+问题在绑定这一侧：`allocate_bindings_ranges` 一直把 `weight_mode` 硬编码成
+`Prepared`，**它从不按 mode 重排数据**。⇒ 绑定进去的 buffer 是什么布局，取决于
+**调用方的上传方**。
+
+现有生产调用点（`src/vulkan/qwen35/moe.rs:39-56`、`src/vulkan/nemotron_h.rs:653`、
+`src/vulkan/hy.rs:472`）传的都是**已经按设备布局备好**的专家权重
+（`view(gate, weights.stride_gate)`），mode 也是 `Prepared` ⇒ 没有暴露。
+
+**危险在哪**：`GpuMatmulSpec::validate` 的白名单里有
+`(Q4_0, FoldedQ8_0 | Q8KInput)` 这类**需要重排**的组合。走这个新入口绑定它们时，
+数据是**未折叠**的 ⇒ 设备按折叠布局读 ⇒ **静默算错**：不报错，只是数字不对。
+
+**为什么现在还没出事**：`bind_weight_ranges_mode` 只有测试在用（`F32 + Dot`，
+不需要重排）。它是为 part 4~8 准备的入口。
+
+**要做什么**（二选一）：
+1. 把这个入口限制成「不需要重排的组合」，或者在文档里写明「**布局由调用方负责**」
+   —— 与现有 `bind_weight_ranges` 的实际语义一致；
+2. 给 `GpuMatmulSpec` 加一个「这个 mode 期望什么布局」的字段，由绑定处核对；
+   更彻底的做法是让绑定函数自己按 mode 重排（那它就不能只接受裸 range）。
+
+**触发时机**：part 4~8 第一次用这个入口接专家权重之前。
+
+### TODO-110: 专家暂存窗口的稀疏布局，让「只拷选中的专家」省不下空间
+
+**现状**（2026-12-16 审阅 #403 时查证）：`ExpertWindow::stage` 把选中的专家拷到
+arena 的 **expert id × stride** 处（`matrix.shifted(i * stride)`），也就是**按专家 id
+稀疏摆放**。
+
+这个布局是**有意**的，而且有理由：现有 MoE 的权重 buffer 本来就是「专家 id × stride」
+（`weights.stride_gate` / `stride_up` / `stride_down`），设备端的专家 shader 也按 id
+寻址（`shaders/glsl/q8_expert_flat.comp`：`row_index = chosen * rows`）⇒ 稀疏布局
+让**现有 shader 不用改**就能吃下这个窗口。正文里「keep the router's original IDs as
+sparse offsets … without remapping token ranks」说的就是这件事。
+
+**代价**：空间按**全量专家**算，不是按选中的算。30B 级 MoE（128 专家 × 每专家约
+9.4 MB F16）⇒ 约 **1.2 GB/层**，52 层不可接受。而 `stage` 只拷贝被选中的专家 ⇒
+**绝大部分 arena 空间是没写过的**。
+
+⇒ 结论：这个原语在现有布局下对 30B 级 MoE **不可用**，`capacities` 给不下。
+另外 `bounded` 这个词现在指的是**调用方给的 `capacities` 上限**，不是「只放选中的
+专家」—— 读文档的人容易理解反。
+
+**要做什么**（二选一）：
+1. **紧凑 slot**：路由器输出 slot（0..used）而不是 id，设备端用 slot 索引，
+   窗口只放选中的 ⇒ 空间 = used × stride。代价是要改路由 shader 与专家 shader 的
+   寻址（host 侧还要维护 id→slot 的映射），改动面比 2 大；
+2. **明确限制**：把窗口限定在小模型/少专家，并在 `ExpertWindow` 的 API 文档里写明
+   「稀疏布局 ⇒ 空间按全量专家算」，让 part 8 的策略知道这个约束。
+
+**触发时机**：part 8 决定「哪些层用专家暂存」之前。
+
+### TODO-111: 导入 GGUF 页的覆盖面没有实测，门槛对 MoE 不友好
+
+**现状**（2026-12-16 审阅 #403 时查证）：`FileWeights` 只导入满足**全部**这些条件的
+张量：
+
+- ≥ `MIN_WEIGHT`（8 MiB）；
+- 完整落在该映射内、覆盖的页完整；
+- 起点按 host pointer 对齐 **且** 页内余量是合法的 storage offset
+  （`min_storage_buffer_offset_alignment` 的倍数）；
+- 单个 span ≤ `MAX_SPAN`（512 MiB）。
+
+**推论**：
+- MoE 的单个专家矩阵（典型 `hidden × moe_ff × 3`）在 Q4_0 档约 1~3 MB ⇒
+  **全部低于 8 MiB 门槛** ⇒ 专家权重一个都导不进来；
+- 超大模型的单个 FFN 矩阵（> 512 MiB）⇒ 超过 `MAX_SPAN` ⇒ 导不进来；
+- ⇒ 实际覆盖的是**密集模型的中等大小权重**。而 #403 的另一半（专家暂存）恰恰是给
+  MoE 用的 ⇒ **两个原语的覆盖面互补不上**。
+
+**未验证**：真机（Apple 集成 GPU）上 GGUF 的实际张量对齐与设备的
+`min_storage_buffer_offset_alignment` ⇒ **命中率没有量过**。作者的测试用
+`MmapMut::map_anon` 手工构造了 page 对齐的起点，所以必然命中；真实 GGUF 的布局
+没测过。
+
+**要做什么**：在有 Apple 集成 GPU 的机器上量一次：哪些张量真的被导入、导入多少
+字节、命中率多少；据此决定 `MIN_WEIGHT` / `MAX_SPAN` 是否合理。结果记进
+`tools/oracle/`。顺便记下该设备实际的 `min_storage_buffer_offset_alignment` ——
+它决定「页内余量」那个条件能不能过。
+
+### TODO-112: device loss 没有独立的错误变体
+
+**现状**（2026-12-16 审阅 #403 时查证）：#403 把 fence 等待的错误分了类：
+timeout ⇒ `Timeout`，host/device 两侧的分配失败 ⇒ `OutOfMemory`，其余 ⇒
+`FenceWaitFailed(vk::Result)`。
+
+**缺口**：**device loss 落在 `FenceWaitFailed` 里**，与普通的 fence 失败混在一起。
+两者的处置完全不同：device lost 之后**整条设备路径都不可用**（后续的每一次提交
+都会失败），而「这次 fence 没等到」可能只是慢。调用方要判别得再 match 一次
+`vk::Result`。
+
+**要做什么**：给 `VulkanError` 加一个 `DeviceLost` 变体，或在 `FenceWaitFailed` 上加
+一个 `is_device_lost()`；并让「设备没了」这条路径有明确处置（停用整条设备路径，
+而不是当作单次投影失败重试）。
+
+**顺带**：这次改动把 host 侧的 `ERROR_OUT_OF_HOST_MEMORY` 也归进了 `OutOfMemory`
+（原来只有 device 侧），两侧现在对称。
