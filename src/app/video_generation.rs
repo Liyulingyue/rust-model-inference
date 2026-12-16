@@ -4,13 +4,13 @@ use crate::{
     core::tensor::TensorSource,
     models::diffusion::{
         dreamx::media::FfmpegVideoWriter,
-        fastframes_l::{Engine, Options, Video},
+        video_generation::{Engine, Kind, Options, Sampling, Video, MAX_PROMPT_BYTES},
     },
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-pub fn options(cli: &CliOptions, server: bool) -> Result<Options, String> {
+pub(super) fn options(kind: Kind, cli: &CliOptions, server: bool) -> Result<Options, String> {
     for flag in &cli.supplied_flags {
         let supported = matches!(
             flag.as_str(),
@@ -28,56 +28,67 @@ pub fn options(cli: &CliOptions, server: bool) -> Result<Options, String> {
                 flag.as_str(),
                 "--prompt" | "--out" | "--noise" | "--overwrite"
             ))
-            || (server && flag == "--serve");
+            || (server && flag == "--serve")
+            || (kind.accepts_sampling_controls()
+                && matches!(
+                    flag.as_str(),
+                    "--steps" | "--cfg" | "--negative-prompt" | "--video-solver" | "--video-shift"
+                ));
         if !supported {
-            return Err(format!("FastFrames does not support {flag}"));
+            return Err(format!("video model does not support {flag}"));
         }
     }
     if server && (cli.prompt.is_some() || cli.out.is_some() || cli.noise.is_some() || cli.overwrite)
     {
         return Err("HTTP video generation accepts prompts per request; --prompt/--out/--noise/--overwrite are CLI-only".into());
     }
-    let d = Options::default();
-    let options = Options {
-        width: cli.width.unwrap_or(d.width),
-        height: cli.height.unwrap_or(d.height),
-        frames: cli.astronex_frames.unwrap_or(d.frames),
-        fps: cli.fps.unwrap_or(d.fps),
-        seed: u64::try_from(cli.seed.unwrap_or(0))
-            .map_err(|_| "FastFrames --seed must be non-negative")?,
+    let mut options = kind.defaults();
+    options.width = cli.width.unwrap_or(options.width);
+    options.height = cli.height.unwrap_or(options.height);
+    options.frames = cli.astronex_frames.unwrap_or(options.frames);
+    options.fps = cli.fps.unwrap_or(options.fps);
+    if let Some(seed) = cli.seed {
+        options.seed = u64::try_from(seed).map_err(|_| "video --seed must be non-negative")?;
+    }
+    options.sampling = Sampling {
+        steps: cli.steps,
+        guidance: cli.cfg,
+        shift: cli.video_shift,
+        solver: cli.video_solver.as_deref().map(str::parse).transpose()?,
+        negative_prompt: cli.negative_prompt.clone(),
     };
     options.validate()?;
     Ok(options)
 }
 
 pub fn run_cli(
+    kind: Kind,
     source: Arc<dyn TensorSource>,
     cli: &CliOptions,
     threads: usize,
 ) -> Result<(), String> {
-    let options = options(cli, false)?;
+    let options = options(kind, cli, false)?;
+    cli.validate_compute_mode()?;
     let prompt = cli
         .prompt
         .as_deref()
         .filter(|s| !s.trim().is_empty())
-        .ok_or("FastFrames requires --prompt")?;
+        .ok_or("video generation requires --prompt")?;
     let out = cli
         .out
         .as_deref()
-        .ok_or("FastFrames requires --out video.mp4")?;
+        .ok_or("video generation requires --out video.mp4")?;
     if out.extension().and_then(|s| s.to_str()) != Some("mp4") {
-        return Err("FastFrames --out must end in .mp4".into());
+        return Err("video --out must end in .mp4".into());
     }
     if !cli.overwrite && out.exists() {
         return Err(format!("output already exists: {}", out.display()));
     }
-    if prompt.len() > 65536 {
-        return Err("FastFrames prompt exceeds 64 KiB".into());
+    if prompt.len() > MAX_PROMPT_BYTES {
+        return Err("video prompt exceeds 64 KiB".into());
     }
     if let Some(path) = cli.noise.as_deref() {
-        let expected =
-            crate::models::diffusion::fastframes_l::noise_value_count(source.as_ref(), &options)
-                * 4;
+        let expected = kind.noise_value_count(source.as_ref(), &options) * 4;
         if std::fs::metadata(path).map_err(|e| e.to_string())?.len() != expected as u64 {
             return Err(format!("shared noise must contain {expected} bytes"));
         }
@@ -92,7 +103,8 @@ pub fn run_cli(
     // the run rather than after the whole pipeline (same rule the Astronex
     // and DreamX video paths apply).
     crate::models::diffusion::dreamx::media::require_ffmpeg()?;
-    let video = Engine::load(source, threads)?.generate(
+    let _scope = cli.compute_policy().configure_cli()?;
+    let video = Engine::load(kind, source, threads)?.generate(
         prompt,
         &options,
         cli.compute_policy(),
@@ -211,6 +223,7 @@ mod tests {
             crate::app::parse_cli_options(&args).unwrap()
         };
         assert!(options(
+            Kind::FastFrames,
             &parse(&["--video-frames", "5", "--width", "16", "--height", "16"]),
             false
         )
@@ -221,8 +234,8 @@ mod tests {
             &["--embedding"][..],
             &["--seed", "-1"][..],
         ] {
-            assert!(options(&parse(flags), false).is_err());
+            assert!(options(Kind::FastFrames, &parse(flags), false).is_err());
         }
-        assert!(options(&parse(&["--prompt", "hello"]), true).is_err());
+        assert!(options(Kind::FastFrames, &parse(&["--prompt", "hello"]), true).is_err());
     }
 }

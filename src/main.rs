@@ -180,6 +180,7 @@ fn main() {
         println!("\nCohere Transcribe 2: --model <cohere-transcribe-2.0-bf16.gguf|cohere-transcribe-2.0-nano-bf16.gguf> --audio speech.wav [--language auto|ar|de|el|en|es|fr|it|ja|ko|nl|pl|pt|vi|zh] [--transcript-mode verbatim|clean] [--max-tokens N] [--threads N] | 16 kHz mono PCM16 WAV; self-contained GGUF, no --mmproj; greedy only; see docs/usage/cohere-transcribe.md");
         println!("\nImage super-resolution: --image-upscale --model <ImageSR directory|GGUF> [--vae <VAE directory>] --image <path|-> --out result.png [--upscale-factor 1|2|4] [--creativity 0..8 | --one-step-t T] [--compute cpu|auto|vulkan]");
         println!("ABot-World Iris: --model <iris.gguf> --mmproj <components.gguf> --video-request <file.json|-> --out <video.mp4> [--compute cpu|auto|vulkan]");
+        println!("Wan2.1 T2V: --model <wan21.gguf> --prompt TEXT --out video.mp4 [--width N --height N --video-frames N --fps N --steps N --cfg N --seed N --negative-prompt TEXT --video-solver unipc|dpm++ --video-shift N] [--compute cpu|auto|vulkan]. See docs/usage/wan21.md.");
         return;
     }
     // \n\nWeVisOne-VL: --model text.gguf --mmproj vision.gguf --wevisone-decoder decoder.gguf --wevisone-request request.json [--output result.json]\n\nTimestral-209M: --model <timestral-F32.gguf> --timestral-request <series.json> [--threads N] [--compute cpu|auto|vulkan] | time-series forecasting; JSON context and prediction_length in, 21 quantiles out\n\nSystem One (Vela3): --model <base-directory> --system-one-request <request.json|-> [--adapter <vela3-package>] [--threads N] [--compute cpu] | JSON request from a file or stdin; one JSON response to stdout\n\nTHX-02 decisions: --model <thx02.gguf> --decision-request <request.json|-> [--decision-thinker <thinker.gguf>] [--max-context N] [--compute cpu|auto|vulkan] | joint choice/noul/score JSON decisions; --jev supports text and --image; server exposes /v1/decide and /v1/decide/batch\n\nGLiNER2 boundary mode: --jev --gliner2-boundary --model <gliner2.5-boundary.gguf> --jev-context <text> --gliner2-schema <json> | span extraction; the schema is {\"entities\":[\"person\",\"location\"],\"entity_descriptions\":{...}} (the dict form {\"entities\":{\"person\":[...]}} is also accepted). Output is (start, end) word spans per field; --jev-output json for machine-readable.\n\nServer mode: --serve delegates to app::server::run_server which has its
@@ -208,6 +209,28 @@ fn main() {
     } else {
         None
     };
+    if let Some(kind) = source
+        .as_deref()
+        .and_then(rust_model_inference::models::diffusion::video_generation::Kind::detect)
+    {
+        let available = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1);
+        let threads = app::resolve_thread_count(options.threads, available);
+        app::init_rayon_global_pool(threads);
+        app::run_or_exit(app::video_generation::run_cli(
+            kind,
+            Arc::from(source.expect("text-to-video model was just detected")),
+            &options,
+            threads,
+        ));
+        return;
+    }
+    if options.video_solver.is_some() || options.video_shift.is_some() {
+        app::run_or_exit(Err(
+            "--video-solver and --video-shift require a supported text-to-video model".into(),
+        ));
+    }
     if rust_model_inference::models::paddleocr_vl::matches_directory(&options.model)
         || source
             .as_deref()
@@ -329,15 +352,6 @@ fn main() {
         if rust_model_inference::models::tessera::matches(source.as_ref()) {
             app::init_rayon_global_pool(n_threads);
             app::run_or_exit(app::run_tessera_cli(Arc::from(source), &options, n_threads));
-            return;
-        }
-        if rust_model_inference::models::diffusion::fastframes_l::matches_model(source.as_ref()) {
-            app::init_rayon_global_pool(n_threads);
-            app::run_or_exit(app::video_generation::run_cli(
-                Arc::from(source),
-                &options,
-                n_threads,
-            ));
             return;
         }
     }

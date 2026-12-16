@@ -104,6 +104,8 @@ pub struct CliOptions {
     /// Astronex output latent-frame count. `--frames` remains reserved for
     /// Qwen-Drive's frame manifest, so the video path uses `--video-frames`.
     pub astronex_frames: Option<usize>,
+    pub video_solver: Option<String>,
+    pub video_shift: Option<f64>,
     pub resolution: Option<usize>,
     pub width: Option<usize>,
     pub height: Option<usize>,
