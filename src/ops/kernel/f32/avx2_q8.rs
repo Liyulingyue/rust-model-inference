@@ -76,19 +76,19 @@ pub unsafe fn matmul_f32_vs_q8_avx2(
             col += 8;
         }
 
+        // Reduce first so each remaining column contributes only once.
+        let mut total = hsum256(acc);
         while col < n_in {
-            let w_val = *(w_ptr.add((row_off + col) * 4) as *const f32);
+            let w_val = w_ptr
+                .add((row_off + col) * 4)
+                .cast::<f32>()
+                .read_unaligned();
             let q_val = *q_ptr.add(col) as i8 as f32;
             let scale = *s_ptr.add(col / Q8_BLOCK);
-            acc = _mm256_fmadd_ps(
-                _mm256_set1_ps(w_val * q_val * scale),
-                _mm256_set1_ps(1.0),
-                acc,
-            );
+            total += w_val * q_val * scale;
             col += 1;
         }
 
-        let total = hsum256(acc);
         let output_index = if output.len() >= n_out {
             row
         } else {
@@ -126,9 +126,7 @@ mod tests {
 
         let mut avx2_out = vec![0.0f32; n_out];
         let mut scalar_out = vec![0.0f32; n_out];
-        let mut input_q8 = vec![0u8; n_in];
-        let mut input_scales = vec![0.0f32; n_in.div_ceil(32)];
-        crate::ops::quantize_q8_0_into(input, n_in, &mut input_q8, &mut input_scales);
+        let (input_q8, input_scales) = crate::ops::kernel::simd_avx2::quantize_test_input(input);
         let weight_bytes: Vec<u8> = weight.iter().flat_map(|v| v.to_le_bytes()).collect();
         unsafe {
             matmul_f32_vs_q8_avx2(
@@ -197,12 +195,12 @@ mod tests {
 
     #[test]
     fn avx2_matches_scalar_tail() {
-        let n_in = 41;
         let n_out = 3;
-        let weight: Vec<f32> = (0..n_in * n_out)
-            .map(|i| ((i as f32 * 0.01).sin()))
-            .collect();
-        let input: Vec<f32> = (0..n_in).map(|i| i as f32 * 0.03).collect();
-        assert_avx2_eq_scalar("tail 3x41", &weight, &input, n_in, n_out);
+        // Exercise every remainder both alone and after a change of Q8 scale.
+        for n_in in (1..8).chain(33..=47) {
+            let weight: Vec<f32> = (0..n_in * n_out).map(|i| (i as f32 * 0.01).cos()).collect();
+            let input: Vec<f32> = (0..n_in).map(|i| i as f32 * 0.03 - 0.25).collect();
+            assert_avx2_eq_scalar(&format!("tail 3x{n_in}"), &weight, &input, n_in, n_out);
+        }
     }
 }

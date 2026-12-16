@@ -16,6 +16,20 @@
 
 use std::arch::x86_64::__m256;
 
+/// The Q8 quantizer only writes complete blocks. Pad the fixture so a
+/// partial final block exercises the kernel with real codes and a scale.
+#[cfg(test)]
+pub(super) fn quantize_test_input(input: &[f32]) -> (Vec<u8>, Vec<f32>) {
+    let padded_len = input.len().next_multiple_of(32);
+    let mut padded = input.to_vec();
+    padded.resize(padded_len, 0.0);
+    let mut codes = vec![0; padded_len];
+    let mut scales = vec![0.0; padded_len / 32];
+    crate::ops::quantize_q8_0_into(&padded, padded_len, &mut codes, &mut scales);
+    codes.truncate(input.len());
+    (codes, scales)
+}
+
 #[inline(always)]
 pub unsafe fn hsum256(v: __m256) -> f32 {
     use std::arch::x86_64::*;
