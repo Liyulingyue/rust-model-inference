@@ -13,6 +13,13 @@ layout(push_constant) uniform PC {
 #ifdef ATTENTION_SIGMOID_GATE
     uint gate_word;
 #endif
+    /// The token-distance band: a query sees the keys within `band` tokens of
+    /// it, in both directions. `0` is no band, and the mask is then the
+    /// `window x window` block of the patch grid above.
+    ///
+    /// The offset is fixed so every kernel that shares this push array reads
+    /// the band from the same word.
+    layout(offset = 64) uint band;
 } pc;
 shared float queries[8][128];
 // The extra column prevents every key lane from hitting the same shared bank.
@@ -24,6 +31,11 @@ shared float rescale[8];
 void main() {
     uint tid = gl_LocalInvocationID.x;
     uint query_base = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * 8u;
+    /// The keys a banded workgroup reads. The keys outside the range are
+    /// invisible to every query of the workgroup, so the softmax does not
+    /// see them either.
+    uint key_begin = pc.band == 0u ? 0u : (query_base > pc.band ? query_base - pc.band : 0u);
+    uint key_end = pc.band == 0u ? pc.keys : min(pc.keys, query_base + 8u + pc.band);
     uint head = gl_WorkGroupID.z;
     uint q = tid / 32u;
     uint lane = tid % 32u;
@@ -39,15 +51,17 @@ void main() {
     float out_value[MAX_DIM / 32u];
     for (uint d = 0u; d < MAX_DIM / 32u; d++) out_value[d] = 0.0;
     barrier();
-    for (uint start = 0u; start < pc.keys; start += 32u) {
-        uint live = min(32u, pc.keys - start);
+    for (uint start = key_begin; start < key_end; start += 32u) {
+        uint live = min(32u, key_end - start);
         uint key_row = start + lane;
         bool in_window = pc.window == 0u
             || ((query / pc.grid) / pc.window == (key_row / pc.grid) / pc.window
                 && ((query % pc.grid) / pc.window == (key_row % pc.grid) / pc.window));
+        bool in_band = pc.band == 0u
+            || (query > key_row ? query - key_row : key_row - query) <= pc.band;
         bool visible = lane < live && query < pc.queries
             && (pc.causal == 0u || key_row <= query + pc.keys - pc.queries)
-            && in_window;
+            && (pc.band != 0u ? in_band : in_window);
         float score = 0.0;
         for (uint chunk = 0u; chunk < pc.dim; chunk += 128u) {
             if (pc.dim > 128u) {
@@ -61,7 +75,7 @@ void main() {
             for (uint i = tid; i < 32u * 128u; i += 256u) {
                 uint key = start + i / 128u;
                 uint d = chunk + i % 128u;
-                stage[i / 128u][i % 128u] = key < pc.keys && d < pc.dim
+                stage[i / 128u][i % 128u] = key < key_end && d < pc.dim
                     ? uintBitsToFloat(arena.data[pc.k_word + (key * pc.kv_heads + kv_head) * pc.dim + d]) : 0.0;
             }
             barrier();
@@ -92,7 +106,7 @@ void main() {
             for (uint i = tid; i < 32u * 128u; i += 256u) {
                 uint key = start + i / 128u;
                 uint d = chunk + i % 128u;
-                stage[i / 128u][i % 128u] = key < pc.keys && d < pc.dim
+                stage[i / 128u][i % 128u] = key < key_end && d < pc.dim
                     ? uintBitsToFloat(arena.data[pc.v_word + (key * pc.kv_heads + kv_head) * pc.dim + d]) : 0.0;
             }
             barrier();

@@ -314,7 +314,16 @@ jobs:
       - run: cargo test --locked --test qwen_image_2_1_unit --test qwen_image_2_1_pipeline
       - name: Q8 dispatch without F16C
         run: |
-          sudo apt-get update && sudo apt-get install -y qemu-user
+          # The runner ships a preconfigured Microsoft apt source that
+          # answers 403 from time to time, and `apt-get update` returns
+          # non-zero when any one source fails. With `update && install`
+          # the install never ran, and the step died on the next line with
+          # "qemu-x86_64: command not found" -- the Ubuntu sources were
+          # fetched from the same run, so one source failing does not have
+          # to take the install down with it.
+          sudo apt-get update || true
+          sudo apt-get install -y qemu-user
+          qemu-x86_64 --version
           cargo test --locked --lib --no-run --message-format=json > target/x86-test-build.jsonl
           test_bin=$(python3 -c 'import json; print(next(r["executable"] for line in open("target/x86-test-build.jsonl") if (r := json.loads(line)).get("executable") and r["target"]["kind"] == ["lib"]))')
           qemu-x86_64 -cpu Haswell,-f16c "$test_bin" --exact ops::kernel::q8_0::dispatch::tests::avx2_without_f16c_uses_scalar --ignored
@@ -328,7 +337,12 @@ jobs:
       # trapping.
       - name: The AVX2 test modules skip on a host without AVX2
         run: |
-          sudo apt-get update && sudo apt-get install -y qemu-user
+          # See the note on the step above: the update and the install are
+          # separate commands, because one unreachable apt source must not
+          # keep the packages from being installed.
+          sudo apt-get update || true
+          sudo apt-get install -y qemu-user
+          qemu-x86_64 --version
           cargo test --locked --lib --no-run --message-format=json > target/x86-avx2-test-build.jsonl
           test_bin=$(python3 -c 'import json; print(next(r["executable"] for line in open("target/x86-avx2-test-build.jsonl") if (r := json.loads(line)).get("executable") and r["target"]["kind"] == ["lib"]))')
           for module in ops::kernel::bf16::avx2 ops::kernel::f16::avx2 ops::kernel::f32::avx2 ops::kernel::q4_0::avx2 ops::kernel::q4_1::avx2; do
@@ -368,7 +382,15 @@ jobs:
       # exits 101 -- which is why this job used to die in its first step.
       - name: Install the aarch64 cross toolchain
         run: |
-          sudo apt-get update && sudo apt-get install -y qemu-user gcc-aarch64-linux-gnu libc6-arm64-cross
+          # The update and the install are separate commands: the runner's
+          # preconfigured Microsoft apt source answers 403 from time to
+          # time, and `apt-get update` returns non-zero when any one source
+          # fails -- which used to keep these packages from being installed
+          # at all.
+          sudo apt-get update || true
+          sudo apt-get install -y qemu-user gcc-aarch64-linux-gnu libc6-arm64-cross
+          qemu-x86_64 --version
+          aarch64-linux-gnu-gcc --version
       - name: Cross-compile the aarch64 path
         run: |
           rustup target add aarch64-unknown-linux-gnu
@@ -425,7 +447,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Install the s390x cross toolchain
         run: |
-          sudo apt-get update && sudo apt-get install -y gcc-s390x-linux-gnu
+          # The update and the install are separate commands, because one
+          # unreachable apt source must not keep the packages from being
+          # installed -- see the note in the aarch64 job.
+          sudo apt-get update || true
+          sudo apt-get install -y gcc-s390x-linux-gnu
+          s390x-linux-gnu-gcc --version
       - name: Compile the big-endian path
         run: |
           rustup target add s390x-unknown-linux-gnu
@@ -440,7 +467,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: sudo apt-get update && sudo apt-get install -y glslang-tools spirv-tools mesa-vulkan-drivers libvulkan1
+      - name: Install the shader tools
+        run: |
+          # The update and the install are separate commands, because one
+          # unreachable apt source must not keep the packages from being
+          # installed -- see the note in the aarch64 job.
+          sudo apt-get update || true
+          sudo apt-get install -y glslang-tools spirv-tools mesa-vulkan-drivers libvulkan1
+          glslangValidator --version
       - run: bash scripts/vulkan-shaders.sh check
       - run: cargo check --locked --features vulkan --lib
       - run: cargo check --locked --features vulkan --bin rust-model-inference
