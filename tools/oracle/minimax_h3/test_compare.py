@@ -5,7 +5,8 @@ from pathlib import Path
 
 import numpy as np
 
-from .compare import NAMES, compare, records
+from .compare import NAMES, compare, measurements, records
+from .exercise import inputs
 
 
 class ComparisonTest(unittest.TestCase):
@@ -21,6 +22,33 @@ class ComparisonTest(unittest.TestCase):
         for z in [x[:-1], x * np.nan]:
             with self.assertRaises(ValueError):
                 compare("text.50", x, z)
+
+    def test_storage_loss_is_reported_separately(self):
+        with tempfile.TemporaryDirectory() as directory:
+            oracle = Path(directory)
+            source = oracle / "source"
+            source.mkdir()
+            audio = np.linspace(-0.5, 0.5, 8, dtype="<f4")
+            audio.tofile(oracle / "pcm.f32")
+            (-audio).tofile(source / "pcm.f32")
+            result = measurements({"pcm": audio * 0.99}, oracle, source)["pcm"]
+            self.assertTrue(result["ok"])
+            self.assertGreater(result["storage_delta"]["rel_rmse"], 1.9)
+            self.assertNotIn("ok", result["storage_delta"])
+
+    def test_fixture_uses_ordered_media_and_distinct_anchors(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "tokens.json").write_text(json.dumps({"prompt": "A cat"}))
+            for name in ("audio.wav", "clip.mkv", "reference.png", "last.png"):
+                (root / name).write_text(name)
+            case = dict(width=32, height=32, frames=22, steps=2, seed=42)
+            req, refs = inputs(root, dict(case, reference="both"))
+            self.assertEqual([p.name for p in refs], ["reference.png", "last.png"])
+            self.assertNotEqual(req["references"][0]["data"], req["references"][1]["data"])
+            req, refs = inputs(root, dict(case, reference="mixed"))
+            self.assertEqual([r["kind"] for r in req["references"]], ["audio", "video", "image"])
+            self.assertTrue(all(set(r) == {"kind", "data"} for r in req["references"]))
 
     def test_missing_or_out_of_order_snapshots_are_not_a_pass(self):
         with tempfile.TemporaryDirectory() as d:

@@ -118,20 +118,18 @@ done
 ```sh
 CASE="$OUT/t2va-$FMT"
 ref joint --out "$CASE" --steps 2 --end-to-end
-export RMI_PARITY_FILTER=h3.ids,h3.text,h3.initial.video,h3.initial.audio,h3.positions,h3.tags,h3.refined,h3.latents.video,h3.latents.audio,h3.video.rgb,h3.audio.pcm
 for backend in cpu auto vulkan; do
-  run="$OUT/t2va-$backend-cli"
-  mkdir "$run" || exit 1
-  RMI_PARITY_TRACE="$run/trace.jsonl" RMI_COMPUTE_TRACE=1 \
-    target/release-fast/rust-model-inference --model "$H3_DIT" --compute "$backend" \
-    --threads 8 --prompt 'A cat' --width 32 --height 32 --video-frames 22 \
-    --seed 42 --steps 2 --out "$run/output.mp4" >"$run/cli.log" 2>&1 || exit 1
-  "$PY" -m tools.oracle.minimax_h3.compare --trace "$run/trace.jsonl" \
-    --oracle "$CASE" --steps 2 --mp4 "$run/output.mp4" > "$run/comparison.json" || exit 1
+  for entry in cli http; do
+    "$PY" -m tools.oracle.minimax_h3.exercise \
+      --model "$H3_DIT" --oracle "$CASE" --entry "$entry" --compute "$backend" \
+      --threads 8 --out "$OUT/t2va-$backend-$entry" || exit 1
+  done
 done
 ```
 
-HTTP 每个样例重新启动 server，使用新的 `RMI_PARITY_TRACE` 和相同的 `RMI_PARITY_FILTER`，只发送一次有效请求。服务器端 `--threads`、`--compute`、`--model` 与 CLI 一致。按[HTTP 示例](../../../docs/usage/minimax-h3.md#http)保存 MP4，再对服务器的 trace 运行上方 `compare`。通过 `--mp4` 传入最终文件，并按样例设置 `--frames`、`--height` 和 `--width`。工具使用 `ffprobe` 检查帧数、尺寸、帧率、声道、采样率及音视频时长差，并用 `ffmpeg` 解码 MP4，另列编解码损失。不要复用 trace 文件，重复记录会使比较失败。
+`exercise` 读取 `joint --end-to-end` 产生的 `case.json`，运行真实 CLI 或只监听本机的临时 HTTP 服务器。每次使用新目录，写入 `out.log`、`trace.jsonl`、各检查点、`clip.mp4` 和 `result.json`。HTTP 每次先验证模型名、尺寸、流式请求和本地路径四项错误，再只发送一次有效请求。混合参考需先运行 `"$PY" -m tools.oracle.minimax_h3.media --out "$CASE"` 补齐无损媒体。两个入口都可以用 `--source 目录` 另报源权重相对 GGUF 的误差。
+
+如需手动运行或复查已有的追踪，设置 `RMI_PARITY_TRACE` 为新的文件路径，`RMI_COMPUTE_TRACE=1`，`RMI_PARITY_FILTER=h3.ids,h3.text,h3.initial.video,h3.initial.audio,h3.positions,h3.tags,h3.refined,h3.latents.video,h3.latents.audio,h3.video.rgb,h3.audio.pcm`。执行 `"$PY" -m tools.oracle.minimax_h3.compare --trace "$TRACE" --oracle "$CASE" --mp4 "$MP4" --steps 2`，按样例设置 `--frames`、`--height` 和 `--width`。工具检查 MP4 两条流的帧数、尺寸、帧率、声道、采样率及音视频时长差，并解码 MP4 单列编解码损失。
 
 | 样例 | conditioning | joint | 输入与目标 |
 |---|---|---|---|

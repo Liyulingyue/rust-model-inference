@@ -223,6 +223,11 @@ def complete(checkpoint, args):
         "decode_s": end - denoised,
         "total_s": end - start,
     }
+    case = {
+        k: getattr(args, k)
+        for k in ("variant", "format", "reference", "frames", "width", "height", "steps", "seed")
+    }
+    (args.out / "case.json").write_text(json.dumps(case, indent=2) + "\n")
     (args.out / "timing.json").write_text(json.dumps(timings, indent=2) + "\n")
     print(timings)
 

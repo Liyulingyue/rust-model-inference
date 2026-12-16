@@ -5,6 +5,11 @@
   "tokens": [32, 8251],
   "columns": ["case", "policy", "entry", "wall_s", "startup_s", "oracle_s", "cpu_linear", "vk_linear", "submissions", "mp4_bytes", "text_rel", "refined_rel", "video_latent_rel", "audio_latent_rel", "pixel_rmse", "pcm_rel", "codec_pixel_rmse", "codec_pcm_rel"],
   "end_to_end": [],
+  "cases": [],
+  "trace_columns": ["case", "policy", "entry", "ids", "tags", "position_peak", "initial_video_rel", "initial_audio_rel", "min_latent_or_hidden_cosine", "pixel_peak", "pcm_peak"],
+  "trace_summary": [],
+  "source_columns": ["case", "output", "rel_rmse", "rmse", "max_abs", "cosine"],
+  "source_delta": [],
   "encoder_columns": ["input", "policy", "test_s", "cpu_linear", "vk_linear", "submissions", "tokens", "rel_rmse", "max_abs", "cosine"],
   "encoder_50": [
     ["text", "cpu", 23.38, 200, 0, 0, 2, 1.880176e-06, 0.02832031, 1.0],
@@ -15,7 +20,10 @@
     ["still", "vulkan", 85.57, 0, 317, 395, 74, 2.103626e-05, 0.3505859, 0.9999999997834],
     ["mixed", "cpu", 69.21, 551, 0, 0, 110, 2.348157e-05, 0.1570435, 0.9999999997299],
     ["mixed", "auto", 113.66, 126, 425, 557, 110, 2.367047e-05, 0.1634064, 0.9999999997257],
-    ["mixed", "vulkan", 126.15, 0, 551, 683, 110, 2.369069e-05, 0.1644287, 0.9999999997249]
+    ["mixed", "vulkan", 126.15, 0, 551, 683, 110, 2.369069e-05, 0.1644287, 0.9999999997249],
+    ["extended", "cpu", 121.97, 400, 0, 0, 273, 1.193436e-05, 0.015625, 0.9999999999292],
+    ["extended", "auto", 158.9, 0, 400, 451, 273, 1.181877e-05, 0.015625, 0.9999999999304],
+    ["extended", "vulkan", 161.05, 0, 400, 451, 273, 1.181877e-05, 0.015625, 0.9999999999304]
   ],
   "probe_columns": ["component", "bundle", "policy", "output", "rust_s", "oracle_s", "cpu_linear", "vk_linear", "submissions", "n", "rel_rmse", "max_abs", "cosine"],
   "probes": [

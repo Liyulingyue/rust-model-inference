@@ -145,6 +145,18 @@ def check_mp4(path, arrays, width, height, frames):
     }
 
 
+def measurements(arrays, oracle, source=None):
+    results = {}
+    for key, actual in arrays.items():
+        expected = reference(oracle, key)
+        results[key] = compare(key, actual, expected)
+        if source:
+            loss = compare(key, expected, reference(source, key))
+            del loss["ok"]
+            results[key]["storage_delta"] = loss
+    return results
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--trace", type=Path, required=True)
@@ -158,15 +170,8 @@ def main():
     parser.add_argument("--height", type=int, default=32)
     parser.add_argument("--frames", type=int, default=22)
     args = parser.parse_args()
-    results = {}
     arrays = records(args.trace, args.steps)
-    for key, actual in arrays.items():
-        expected = reference(args.oracle, key)
-        results[key] = compare(key, actual, expected)
-        if args.source:
-            loss = compare(key, expected, reference(args.source, key))
-            del loss["ok"]
-            results[key]["storage_delta"] = loss
+    results = measurements(arrays, args.oracle, args.source)
     passed = all(item["ok"] for item in results.values())
     if args.mp4:
         results["media"] = check_mp4(args.mp4, arrays, args.width, args.height, args.frames)

@@ -45,7 +45,17 @@
 | 音频编码 | 每声道 2401 样本 | 3.72e-6 | 1.64e-5 |
 | 音频解码 | 6400 个交错样本 | 6.57e-7 | 4.33e-7 |
 
-另用 Q8_0 完整执行 50 层 Qwen3-VL，纯文本 2 个 token、单图 74 个 token、音频加带声视频加图片 110 个 token，三后端的最大相对 RMSE 分别为 1.89e-6、2.12e-5、2.37e-5。263 个文本 token 和 344 行联合序列的独立测试跨过了投影分块边界。288×288 四块空间拼接在 CPU、Auto、严格 Vulkan 上比较 5,474,304 个颜色分量，最大绝对差 0.001963。
+另用 Q8_0 完整执行 50 层 Qwen3-VL，纯文本 2 个 token、单图 74 个 token、音频加带声视频加图片 110 个 token，三后端的最大相对 RMSE 分别为 1.89e-6、2.12e-5、2.37e-5。263 个文本 token 和 344 行联合序列的独立测试跨过了投影分块边界。另外用包含中文、英文、表情和音视频特殊标记的 273 个 token 跑完全部 50 层，三后端的 ID 和标签一致，1,397,760 个输出值的相对 RMSE 最高 1.20e-5。`encoder_50` 中的 `extended` 输入为以下 Python 表达式的值。
+
+```python
+prompt = (
+    "风吹过屋檐，橘猫从窗边探出头。🐾\n"
+    + "The camera moves slowly toward the rainy window. " * 27
+    + "<|caption_start|>轻微的雨声，雨滴落在玻璃上。<|caption_end|>"
+)
+```
+
+288×288 四块空间拼接在 CPU、Auto、严格 Vulkan 上比较 5,474,304 个颜色分量，最大绝对差 0.001963。
 
 用 16、22.05 kHz 单声道和 44.1、48 kHz 双声道的确定性 PCM16 WAV，检查官方 `MiniMaxH3Ref2VASetupStep._normalize_audio_condition`。原先由 FFmpeg 重采样时相对 RMSE 分别为 0.03133、0.03577、0.03516 和 0.04008。改为按原采样率截取、复制单声道、用默认 Hann 窗 sinc 滤波后，四项都低于 0.0002。这里使用 torchaudio 2.11.1 的 Torch 实现。
 
@@ -56,3 +66,9 @@
 原先对视觉编码器也作 4 位量化时，`vision.merged` 对原始权重的相对 RMSE 在 Q4_0、Q4_1、Q4_K 上分别约为 0.404、0.409、0.151。转换器和 Rust 现在为这三种格式强制使用与 Q8_0 相同的视觉分片，未对齐矩阵保留 F32。分别重新转换验证了 351 个张量及分片 SHA256 `dc5f4a1aaf08eaed47c1220145a0e4201ffe709164d90b3dac8697cd3d1876fe`。表中这些行复用同一字节序列的 Q8_0 设备实测值。音频卷积在转换时以 F32 折叠 weight norm，直接与官方原始音频网络对照。
 
 `probes` 的时间单位是秒。`cpu_linear`、`vk_linear` 和 `submissions` 按每次完整组件测试计数，同一次测试的多条输出共享计数，不相加。`encoder_50` 是含载入的完整测试时间。模型边界在 MP4 封装前取 RGB 和 PCM。H.264、AAC 的有损误差在解码输出文件后单列。
+
+## 回归和回退
+
+- 同机 `d78c44a08` 干净上游的 `cargo test --locked --lib` 有 2262 项通过、2 项失败、157 项忽略。该分支为 2275 项通过、2 项失败、170 项忽略。相同的失败是 `ops::attention_value::tests::the_token_outer_form_matches_the_dimension_outer_one_bitwise` 和 `ops::rope::tests::mrope_matches_ggml_sincos_bits`。未改动上述共享算子或放宽其断言。`cargo clippy` 的 21 项错误和基线相同。
+- 两个可执行入口、全部 9 个二进制目标名称及路径与基线核对。Qwen3-0.6B 的 Q4_0、Q4_K_M 在 CPU、Auto 和 Vulkan 上用 `Hello`、温度 0、最多 5 个 token、4 线程得到相同的 `Hello! How can I`。
+- 不启用 `vulkan` 构建时，Auto 在 FL2VA Q8_0 前两层 DiT 的 23 次线性投影都走 CPU，末层相对 RMSE 2.27e-6。CLI 和服务器两种入口显式要求 Vulkan 都以退出码 2 拒绝。该检查只验证错误路径和回退。
