@@ -305,9 +305,42 @@ host 那份共享专家算出的数与 CPU 更接近，反而落在「快」的�
 同一把尺子还要量别处：GDN 的四个投影、mixer 的低秩投影与 inject 投影、MoE 的 24 个
 专家投影，都是互不相关却各自带 barrier 的 dispatch。
 
+#### 判决实验：mixer 的低秩投影与 inject 投影并行
+
+mixer 的低秩投影（down，8192→256）与 inject 投影（8192→4）读**同一份**归一化后的激活：
+原来低秩投影自己量化一次（并带 barrier），inject 投影再读那份字节（再带一个 barrier）。
+两个 dispatch 互不相关，却排成两趟。
+
+做法：共享路径加**延迟 barrier 的变体**（`record_weight_matmul_rows_deferred` 等四个
+新函数，既有函数与既有调用点一字未动），HC 的 mixer 改成：
+
+```
+显式量化一次 → inject 投影（不写 barrier）→ 低秩投影（照旧写 barrier）→ SiLU → 门投影 → 逐元素
+```
+
+**计算逐位不变**：量化的字节与原来完全一样（同一个 quantize kernel、同一份输入），低秩
+投影改成读同一份字节（`PreQuantized` 模式），门投影照旧。32 token greedy 的生成结果与
+改前**逐字相同**（金标准门禁 `tools/oracle/qwen4/device_behavior_gate.py` 8/8）。
+
+| | decode（32 token greedy） | 每 token | prefill |
+| --- | ---: | ---: | ---: |
+| 改前 | 2.446 s | 76.4 ms | 3.72 s |
+| 改后 | **2.391 s** | **74.7 ms** | 3.73 s |
+
+3 轮交错 A/B：2.429 / 2.462 / 2.446 vs 2.391 / 2.372 / 2.397，两组无重叠 → **快 2.25%**。
+
+**一条要更正的直觉**：原以为省掉一步 dispatch 值 ~40 µs（mixer 的 8 步去掉 1 步 → 端到端
+~5%），实测只值 ~20 µs。**步数不是等价的**：一步的代价取决于那个 dispatch 有多满 ——
+inject 那个 dispatch 的网格只有 2 个 workgroup，它短。省下的是它的延迟，不是「一整步」。
+所以「把 N 个 dispatch 并成 1 个」的收益要按那个 dispatch 自己的长短估，不能按步数估。
+
+剩下的并行点：GDN 的四个投影、MoE 的 24 个专家投影，以及 mixer 里的两处**融合**
+（elementwise 顺手写出低秩结果的 Q8 字节、norm 顺手写出激活的 Q8 字节，各省一步 ——
+要新 shader，且量化必须与 quantize kernel 逐位一致）。
+
 **设备链的字节账**（每 token）：路由专家 1.03 GB + GDN 的权重与状态 ~1.2 GB +
 mixer ~0.37 GB ≈ 2.6 GB。按设备能跑的 150 GB/s 算，地板在 ~17 ms/token，
-现在是 79 ms —— 差的不是字节，是并行度。
+现在是 74.7 ms —— 差的不是字节，是并行度。
 
 #### 还没接的
 
