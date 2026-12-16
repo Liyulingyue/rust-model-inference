@@ -132,7 +132,7 @@ libm 的最大绝对误差 1.8e-7，|x| ≤ 10）。
 AVX2 版同构，精度由同一组参考值测试在 CI 的 aarch64 QEMU 套件里覆盖，性能暂无
 实测（无硬件）。
 
-细节与教训见 [`COMPLETED_NOTES.md` §4.36](../develop/COMPLETED_NOTES.md)。
+细节与教训见 [`COMPLETED_NOTES.md` §4.38](../develop/COMPLETED_NOTES.md)。
 
 ## 8. 服务端模式
 

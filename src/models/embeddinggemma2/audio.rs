@@ -161,13 +161,15 @@ impl Linear<'_> {
             }
             None => input,
         };
-        // The audio tower's projections are small enough that the device
-        // setup (TODO-049) costs more than they save; the explicit Vulkan
-        // policy still asks for the device.
+        // The device takes the batch when the shape pays for it. The gate
+        // inside `try_vulkan_rows` refuses the shapes whose output is too
+        // small to cover the dispatch (`rows * n_out` under the shared
+        // threshold), and it refuses everything under the CPU policy. So the
+        // shape decides, and the policy only says whether the device is
+        // allowed at all -- a tower that waits for the policy to name the
+        // device never takes it under `--compute auto`.
         #[cfg(feature = "vulkan")]
-        if crate::compute::ComputePolicy::legacy() == crate::compute::ComputePolicy::Vulkan
-            && self.weight.try_vulkan_rows(input, output, rows, Some(pool))
-        {
+        if self.weight.try_vulkan_rows(input, output, rows, Some(pool)) {
             self.apply_output_clamp(output);
             return;
         }

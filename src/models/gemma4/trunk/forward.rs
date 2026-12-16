@@ -1686,7 +1686,7 @@ pub(super) fn ggml_geglu_fp16_inplace(gate: &mut [f32], up: &[f32]) {
     // model takes it is that model's own decision -- gemma4 keeps the
     // scalar path here, because its pinned llama.cpp Oracle is bit-exact
     // and the drift (~1e-7) would show up in the pre-softmax logits.
-    // Measurements and the lessons: `docs/develop/COMPLETED_NOTES.md` §4.36.
+    // Measurements and the lessons: `docs/develop/COMPLETED_NOTES.md` §4.38.
     assert_eq!(gate.len(), up.len());
     for (gate, up) in gate.iter_mut().zip(up) {
         let x = *gate;
