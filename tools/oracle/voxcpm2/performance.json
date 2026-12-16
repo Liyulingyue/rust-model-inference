@@ -18,113 +18,65 @@
     "samples": 30720,
     "seconds": 0.64
   },
-  "scope": "Single observations, seconds on the same machine. CLI includes startup, GGUF loading, tracing and file output. HTTP times exclude server startup but include one synthesis and the response. Official times exclude model load and include hooks. Weight values are identical before computation. Cache warmth and host load differ.",
   "official_seconds": {
     "buffered": 11.869067125022411,
     "stream": 12.588685916969553
   },
-  "native": {
-    "cpu": {
-      "cli": {
-        "seconds": 12.79249633406289,
+  "scope": "Native wall times in seconds without trace logging. One CLI invocation per backend. Each fresh server was health-checked before one WAV, two more WAVs and two streaming responses. First WAV excludes startup. Repeats include response transfer. Trace counters come from separate runs. The older official observations include model execution and diagnostic hooks, excluding model loading.",
+  "baseline": "31c7fb5c11e2bedf03f60bba869d5161cc379552",
+  "before": {
+    "seconds": {
+      "cpu": {
+        "cli": 6.22590870806016,
         "samples": 30720,
-        "cpu": 2630,
-        "vulkan": 0,
-        "submissions_total": 0
+        "startup": 0.5326494999462739,
+        "first_wav": [
+          4.7474775420269
+        ],
+        "warm_wav": [
+          4.411938084056601,
+          4.417783166049048
+        ],
+        "warm_stream": [
+          4.655392457963899,
+          4.488363708020188
+        ]
       },
-      "wav": {
-        "seconds": 5.430569041986018,
+      "auto": {
+        "cli": 5.892972999950871,
         "samples": 30720,
-        "cpu": 2630,
-        "vulkan": 0,
-        "submissions_total": 0
+        "startup": 0.31519012502394617,
+        "first_wav": [
+          5.536043582949787
+        ],
+        "warm_wav": [
+          5.325923125026748,
+          4.928369416971691
+        ],
+        "warm_stream": [
+          5.113112583057955,
+          5.122299917042255
+        ]
       },
-      "pcm": {
-        "seconds": 5.2482913749990985,
+      "vulkan": {
+        "cli": 7.9456918749492615,
         "samples": 30720,
-        "cpu": 2630,
-        "vulkan": 0,
-        "submissions_total": 0
-      },
-      "stream": {
-        "seconds": 5.39194200001657,
-        "samples": 30720,
-        "cpu": 2630,
-        "vulkan": 0,
-        "submissions_total": 0
-      },
-      "cli_gpu_counters": null
-    },
-    "auto": {
-      "cli": {
-        "seconds": 8.014527374994941,
-        "samples": 30720,
-        "cpu": 830,
-        "vulkan": 1800,
-        "submissions_total": 1801
-      },
-      "wav": {
-        "seconds": 7.27772816689685,
-        "samples": 30720,
-        "cpu": 830,
-        "vulkan": 1800,
-        "submissions_total": 1801
-      },
-      "pcm": {
-        "seconds": 6.933444875059649,
-        "samples": 30720,
-        "cpu": 830,
-        "vulkan": 1800,
-        "submissions_total": 3601
-      },
-      "stream": {
-        "seconds": 6.886452250066213,
-        "samples": 30720,
-        "cpu": 830,
-        "vulkan": 1800,
-        "submissions_total": 5401
-      },
-      "cli_gpu_counters": {
-        "submissions": 1801,
-        "static_uploads": 181,
-        "static_upload_bytes": 2428503104,
-        "host_write_bytes": 313638948,
-        "host_read_bytes": 501350528,
-        "transfer_submissions": 0,
-        "live_allocation_bytes": 2438974272,
-        "peak_allocation_bytes": 2438974272
+        "startup": 1.149224124965258,
+        "first_wav": [
+          8.774105458054692
+        ],
+        "warm_wav": [
+          7.609745083027519,
+          6.8938782080076635
+        ],
+        "warm_stream": [
+          7.048289375030436,
+          7.2832634169608355
+        ]
       }
     },
     "vulkan": {
-      "cli": {
-        "seconds": 11.966232207952999,
-        "samples": 30720,
-        "cpu": 0,
-        "vulkan": 2630,
-        "submissions_total": 2631
-      },
-      "wav": {
-        "seconds": 24.078167291008867,
-        "samples": 30720,
-        "cpu": 0,
-        "vulkan": 2630,
-        "submissions_total": 2631
-      },
-      "pcm": {
-        "seconds": 25.133217166992836,
-        "samples": 30720,
-        "cpu": 0,
-        "vulkan": 2630,
-        "submissions_total": 5261
-      },
-      "stream": {
-        "seconds": 22.341617874917574,
-        "samples": 30720,
-        "cpu": 0,
-        "vulkan": 2630,
-        "submissions_total": 7891
-      },
-      "cli_gpu_counters": {
+      "natural_cli_totals": {
         "submissions": 2631,
         "static_uploads": 437,
         "static_upload_bytes": 4278723648,
@@ -133,8 +85,146 @@
         "transfer_submissions": 0,
         "live_allocation_bytes": 4289198912,
         "peak_allocation_bytes": 4289198912
-      }
-    }
+      },
+      "greeting_cli_totals": {
+        "submissions": 10671,
+        "static_uploads": 437,
+        "static_upload_bytes": 4278723648,
+        "host_write_bytes": 1333814308,
+        "host_read_bytes": 2076735744,
+        "transfer_submissions": 0,
+        "live_allocation_bytes": 4289198912,
+        "peak_allocation_bytes": 4289198912
+      },
+      "http_cumulative_static_upload_bytes": [
+        4278723648,
+        8557446208,
+        12836168768,
+        17114891328
+      ]
+    },
+    "http_request_order": [
+      "natural-wav",
+      "natural-stream",
+      "greeting-wav",
+      "greeting-stream"
+    ]
   },
-  "details": "The Vulkan executor runs linear groups. Attention, KV, normalization, patch integration and codec execute on CPU. A request owns its executor. Weight upload, intermediate host transfers and device submissions remain in the measured path. Submission counters are cumulative per process."
+  "after": {
+    "seconds": {
+      "cpu": {
+        "cli": 6.517338083009236,
+        "samples": 30720,
+        "startup": 0.9398465839913115,
+        "first_wav": [
+          4.141481625032611
+        ],
+        "warm_wav": [
+          4.091000917018391,
+          4.101150625036098
+        ],
+        "warm_stream": [
+          4.203713083057664,
+          4.1829680419759825
+        ]
+      },
+      "auto": {
+        "cli": 6.7542787080165,
+        "samples": 30720,
+        "startup": 1.0491926659597084,
+        "first_wav": [
+          7.7894029170274734
+        ],
+        "warm_wav": [
+          3.0832783330697566,
+          3.050050957943313
+        ],
+        "warm_stream": [
+          3.1270997499814257,
+          3.093470333958976
+        ]
+      },
+      "vulkan": {
+        "cli": 9.852463250048459,
+        "samples": 30720,
+        "startup": 6.124653000035323,
+        "first_wav": [
+          4.085552625008859
+        ],
+        "warm_wav": [
+          3.0822140420787036,
+          3.0775158749893308
+        ],
+        "warm_stream": [
+          3.233065416919999,
+          3.1418147499207407
+        ]
+      }
+    },
+    "vulkan": {
+      "natural_cli_totals": {
+        "submissions": 176,
+        "static_uploads": 561,
+        "static_upload_bytes": 4279534656,
+        "host_write_bytes": 5464612,
+        "host_read_bytes": 4483232,
+        "transfer_submissions": 0,
+        "live_allocation_bytes": 4889895680,
+        "peak_allocation_bytes": 4889895680
+      },
+      "greeting_cli_totals": {
+        "submissions": 656,
+        "static_uploads": 561,
+        "static_upload_bytes": 4279534656,
+        "host_write_bytes": 21627940,
+        "host_read_bytes": 17778944,
+        "transfer_submissions": 0,
+        "live_allocation_bytes": 4889895680,
+        "peak_allocation_bytes": 4889895680
+      },
+      "http_cumulative_static_upload_bytes": [
+        4279534656,
+        4279534656,
+        4279534656,
+        4279534656,
+        4279534656,
+        4279534656,
+        4279534656,
+        4279534656,
+        4279534656
+      ],
+      "natural_groups": {
+        "stacks": {
+          "base": 4,
+          "residual": 4,
+          "encoder": 3,
+          "dit": 36
+        },
+        "heads": 128,
+        "submissions_generation": 175
+      },
+      "greeting_groups": {
+        "stacks": {
+          "base": 16,
+          "residual": 16,
+          "encoder": 15,
+          "dit": 144
+        },
+        "heads": 464,
+        "submissions_generation": 655
+      }
+    },
+    "http_request_order": [
+      "greeting-wav",
+      "greeting-pcm",
+      "greeting-stream",
+      "natural-wav",
+      "natural-pcm",
+      "natural-stream",
+      "journey-wav",
+      "journey-pcm",
+      "journey-stream"
+    ]
+  },
+  "implementation": "365cabc"
 }

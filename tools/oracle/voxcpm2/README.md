@@ -40,7 +40,7 @@ python "$o/codec_reference.py" --upstream target/voxcpm-upstream \
     --checkpoint "$m" --output "$w/codec" --threads 4
 ```
 
-`reference.py` imports the unmodified v2 modules directly, avoiding v1 dependencies. It skips random initialization, checks each populated parameter and runs `VoxCPM2Model._generate_with_prompt_cache` on CPU with F32 arithmetic, four threads and batch one. This keeps activation precision consistent with Rust. BF16 and F32 use the original safetensors, verified equivalent by the audit. For every lossy storage type gguf-py independently decodes each stored network matrix into a contiguous F32 parameter. AudioVAE always loads the original `audiovae.pth`. If loading the GGUF reference causes excessive swapping, pass `--mmap-lm` to place the decoded base LM feed-forward matrices in a temporary file mapping. This needs about 4.3 GB in the temporary directory and may increase I/O time.
+`reference.py` imports the unmodified v2 modules directly, avoiding v1 dependencies. It skips random initialization, checks each populated parameter and runs `VoxCPM2Model._generate_with_prompt_cache` on CPU with F32 arithmetic, four threads and batch one. This keeps activation precision consistent with Rust. BF16 and F32 use the original safetensors, verified equivalent by the audit. For every lossy storage type gguf-py independently decodes each stored network matrix into a contiguous F32 parameter. AudioVAE always loads the original `audiovae.pth`. If loading the reference causes excessive swapping, pass `--mmap-lm` to place the decoded base LM feed-forward matrices in a temporary file mapping. This needs about 4.3 GB in the temporary directory and may increase I/O time.
 
 The Python hooks collect the masked prefix, the two LM outputs sent to diffusion, initial noise, generated latent patches and stop logits. The official buffered and streaming calls are recorded independently. Continuation decoding uses previous audio for buffered context only. The codec-only script captures the posterior mean and compares whole and causal incremental decoding with identical latents.
 
@@ -55,12 +55,15 @@ cargo build --locked --profile release-fast --features vulkan,parity-trace \
 cargo test --locked --profile release-fast --features vulkan,parity-trace --test voxcpm2_cli
 cargo test --locked --profile release-fast --lib voxcpm2
 VOXCPM2_CHECKPOINT="$m" VOXCPM2_TEST_MODEL="$m/VoxCPM2-BF16.gguf" \
-    VOXCPM2_CODEC_ORACLE="$w/codec" cargo test --locked --profile release-fast \
-    --lib voxcpm2 -- --ignored --nocapture
+    VOXCPM2_CODEC_ORACLE="$w/codec" VOXCPM2_REPLAY="$w/ref/source/greeting-replay.json" \
+    cargo test --locked --profile release-fast \
+    --lib voxcpm2 -- --ignored --nocapture --test-threads=1
 
 for f in BF16 F32 F16 Q8_0 Q4_0 Q4_1 Q4_K Q5_K Q6_K; do
     for b in cpu auto vulkan; do
-        python "$o/check_interfaces.py" "$m/VoxCPM2-$f.gguf" --compute "$b" \
+        device_check=""
+        if [ "$b" != cpu ]; then device_check="--require-resident"; fi
+        python "$o/check_interfaces.py" "$m/VoxCPM2-$f.gguf" --compute "$b" $device_check \
             --output "$w/native/$f/$b" --cases combined plain reference continuation || exit 1
     done
 done
@@ -68,20 +71,19 @@ python "$o/compare.py" --reference "$w/ref" --native "$w/native" \
     --cases combined plain reference continuation --output "$w/results.json" --matrix "$w/matrix.tsv"
 ```
 
-`check_interfaces.py` invokes the release CLI with `--tts`, then binds a server to loopback and makes real HTTP requests. CLI traces require `RMI_PARITY_TRACE`. `RMI_COMPUTE_TRACE` records per-request projection groups and cumulative device counters. The runner saves WAVs, raw PCM, sampled tensors, process logs and timing reports under each output directory. Retain those files for diagnostics, outside Git. The comparison requires matching token IDs, stop decisions and lengths, then applies [floating point limits](validation.md) to continuous data. It also reports differences to the CPU and the unquantized source separately.
+`check_interfaces.py` invokes the release CLI with `--tts`, then binds a server to loopback and makes real HTTP requests. CLI traces require `RMI_PARITY_TRACE`. `RMI_COMPUTE_TRACE` records completed projection groups or whole transformer stacks and cumulative device counters. The optional `--require-resident` flag rejects the projection-only fallback, checks both LM stacks, the encoder and the number of DiT evaluations, and checks that the server reuses its static uploads. The runner saves WAVs, raw PCM, sampled tensors, process logs and timing reports under each output directory. Retain those files for diagnostics, outside Git. The comparison requires matching token IDs, stop decisions and lengths, then applies [floating point limits](validation.md) to continuous data. It also reports differences to the CPU and the unquantized source separately.
 
-## Natural stop and fallback
+## Natural stop, longer speech and device availability
 
 ```sh
 for b in cpu auto vulkan; do
-    python "$o/check_interfaces.py" "$m/VoxCPM2-BF16.gguf" --compute "$b" \
-        --output "$w/natural/BF16/$b" --cases natural --modes cli wav pcm stream || exit 1
+    device_check=""
+    if [ "$b" != cpu ]; then device_check="--require-resident"; fi
+    python "$o/check_interfaces.py" "$m/VoxCPM2-BF16.gguf" --compute "$b" $device_check \
+        --output "$w/long/BF16/$b" --cases natural greeting journey --modes cli wav pcm stream || exit 1
 done
-python "$o/compare.py" --reference "$w/ref" --native "$w/natural" --pcm \
+python "$o/compare.py" --reference "$w/ref" --native "$w/long" --pcm \
     --formats BF16 --cases natural --output "$w/natural.json"
-python "$o/check_interfaces.py" "$m/VoxCPM2-BF16.gguf" --compute cpu \
-    --output "$w/defaults/BF16/cpu" --cases greeting
-python "$o/history.py" --reference "$w/ref" --native "$w/defaults" --output "$w/greeting-history.json"
 
 mkdir -p "$w/fallback/BF16"
 ln -s "$(pwd)/$w/native/BF16/cpu" "$w/fallback/BF16/cpu"
@@ -94,13 +96,37 @@ python "$o/compare.py" --reference "$w/ref" --native "$w/fallback" \
 
 With the same missing ICD environment, both programs must reject `--compute vulkan`. The CLI needs `--model`, `--tts --prompt Hi --out "$w/unexpected.wav"` and the server needs `--model` and `--tts`. The disconnect check reads a single streaming patch, verifies that a concurrent generation is refused, closes the stream and checks that the next request can use the model.
 
-### Inspecting autoregressive drift
+### Independent generation and replay
 
-The extra greeting runs on the BF16 CPU with only the input and seed supplied. `history.py` checks the independently generated audio, text prefix and stop decisions. It also runs the official model with native patch history. Each prediction is saved **before** the native patch replaces it as the input for the next step. The substituted waveform is discarded. This isolates single-step errors without connecting either production entry point to the reference.
-
-For a separate stress test, apply the short-request intermediate limits to the two freely evolving trajectories. The measured 16-patch fixture fails those two internal limits on this host even though its waveform and stop decisions pass. The command below reproduces that failure and writes the unmodified metrics before exiting nonzero. See [the investigation](validation.md#default-parameter-greeting).
+The greeting supplies only the text and seed to both entry points. The longer riverside sentence uses seed 321. Compare each free-running utterance against its own official generation. A length mismatch fails the independent comparison. Keep the original audio lengths, including any early or late stop. The diagnostics below also isolate single-step drift in both directions.
 
 ```sh
-python "$o/compare.py" --reference "$w/ref" --native "$w/defaults" \
-    --formats BF16 --backends cpu --cases greeting --output "$w/greeting-independent.json"
+python "$o/compare.py" --reference "$w/ref" --native "$w/long" --pcm \
+    --formats BF16 --cases natural greeting --output "$w/greeting.json" --matrix "$w/long.tsv"
+python "$o/history.py" --reference "$w/ref" --native "$w/long" \
+    --backends cpu vulkan --cases greeting journey --pcm --output "$w/history.json"
+```
+
+`history.py` records the official prediction before substituting a native patch as the next input. It discards substituted audio and writes both reports before returning a failure if either trajectory misses its limits. See [the observations](validation.md#longer-speech) for the known failures.
+
+In the opposite direction, `reference.py` saves the official prefix, F32 noise, generated patches and stop logits to local JSON. The opt-in Rust test uses these inputs to check **all** official steps, even if native free generation stopped earlier. The Vulkan build runs both CPU and Vulkan in sequence. The other real-weight test alternates a short, a 39-token and another short prefix in the same arena.
+
+```sh
+export VOXCPM2_TEST_MODEL="$m/VoxCPM2-BF16.gguf"
+for c in greeting journey; do
+    VOXCPM2_REPLAY="$w/ref/source/$c-replay.json" cargo test --locked \
+        --profile release-fast --features vulkan,parity-trace --lib official_history_predicts \
+        -- --ignored --nocapture
+done
+cargo test --locked --profile release-fast --features vulkan,parity-trace \
+    --lib resident_stacks_reuse -- --ignored --nocapture
+```
+
+### Timing
+
+Build each revision with the same flags. Keep both binaries from each in separate directories. Run one set at a time on the same machine without other workloads. The script disables tracing, waits for server health, then measures the first request separately from subsequent WAV and streaming requests. It reads and validates the entire response.
+
+```sh
+python "$o/benchmark.py" "$m/VoxCPM2-BF16.gguf" --case natural --repeat 2 \
+    --bin-dir target/release-fast --output "$w/timing"
 ```
