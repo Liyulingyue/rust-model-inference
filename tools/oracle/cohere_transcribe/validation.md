@@ -13,7 +13,9 @@ the CPU) and reports the partial path. The
 2.0-nano checkpoint is covered as a second profile (55/56 on its own sample
 matrix, 2.8× faster on CPU). The word timestamps are implemented and
 reproduce the released word times exactly; the Q4_1 / Q5_K / Q6_K tiers are
-still open — see TODO-100. `--compute auto` no longer picks the device for a
+still open — see
+[COMPLETED_NOTES 4.33](../../../docs/develop/COMPLETED_NOTES.md#433-cohere-transcribe-2-的-cpu-侧收尾并行化卷积重写auto-策略与三档量化).
+`--compute auto` no longer picks the device for a
 one-shot CLI run: the device path has to transpose the weights on the host
 and copy them over before the first token, which costs more than the run
 itself (3.10–3.29 s against 2.30–2.50 s on the CPU, 16 threads, fixed
@@ -166,7 +168,9 @@ Two things this host settles and the author host could not:
 - The device path is **slower** for this model: 15.03 s against 5.04 s on the
   CPU for the same audio, and the device session adds 5.5 s of load time.
   `--compute auto` still picks the device, so Auto is not a speed-up here;
-  TODO-100 tracks making that policy explicit.
+  The rule now lives in the shared layer
+  (`ComputePolicy::one_shot_device_path_pays_off` / `resolve_for_one_shot`);
+  see COMPLETED_NOTES 4.33.
 
 ## Device path after the weight-upload rework
 
@@ -198,7 +202,8 @@ device server (multipart `/v1/audio/transcriptions` and base64 JSON
 
 The cold run is still slower than the CPU: the projections are few and wide,
 so the host transpose and the PCIe copy cost more than the arithmetic they
-save. The steady state is where the device wins. TODO-100 still tracks the
+save. The steady state is where the device wins; the one-shot rule is
+  settled (COMPLETED_NOTES 4.33), so this tracks the
 Auto policy, because Auto picks the device before the first request and
 cannot know that the cold path is the slower one.
 
