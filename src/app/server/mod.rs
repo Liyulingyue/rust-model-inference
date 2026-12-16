@@ -1,6 +1,7 @@
 pub mod api;
 mod audio;
 mod audio_chat;
+mod audio_video;
 mod audio_speech;
 mod auk;
 mod decision;
@@ -100,6 +101,7 @@ enum Backend {
     ImageUpscale(Arc<crate::models::diffusion::kandinsky_imagesr::Model>),
     MingImage(image_generation::MingBackend),
     Video(video_generation::VideoBackend),
+    AudioVideo(audio_video::AudioVideoBackend),
     Iris(iris_video::IrisBackend),
     /// The text-to-image diffusion models: Z-Image, ERNIE-Image and Tessera. They
     /// share the image-generation route with P-JiT and differ only in the
@@ -172,7 +174,7 @@ impl Backend {
             Self::Pjit(_) => "pjit",
             Self::ImageUpscale(_) => "image-upscale",
             Self::MingImage(_) => "ming-image",
-            Self::Video(_) | Self::Iris(_) => "video-generation",
+            Self::Video(_) | Self::Iris(_) | Self::AudioVideo(_) => "video-generation",
             Self::Diffusion(backend) => backend.label(),
             Self::Rerank(_) => "rerank",
             Self::Clm(_) => "clm",
@@ -1612,6 +1614,12 @@ fn build_backend(
                 Arc::from(source),
             )?)));
         }
+        if crate::models::diffusion::minimax_h3::matches_model(source.as_ref()) {
+            return Ok(Arc::new(Backend::AudioVideo(audio_video::build(
+                options,
+                Arc::from(source),
+            )?)));
+        }
         if crate::models::diffusion::fastframes_l::matches_model(source.as_ref()) {
             return Ok(Arc::new(Backend::Video(video_generation::build(
                 options,
@@ -2759,6 +2767,7 @@ pub fn run_server() {
             "PaddleOCR-VL exposes POST /v1/ocr/elements with image, task and optional stream."
         );
         println!("Unlimited-SVG exposes POST /v1/images/vectorizations with image_base64 and optional max_tokens.");
+        println!("MiniMax-H3 serves POST /v1/videos/generations with a prompt and optional inline base64 references. Returns MP4 with stereo audio.");
         println!("Cohere Transcribe 2: --model <cohere-transcribe-2.0-bf16.gguf|cohere-transcribe-2.0-nano-bf16.gguf> --audio <speech.wav> [--language auto|ar|de|el|en|es|fr|it|ja|ko|nl|pl|pt|vi|zh] [--transcript-mode verbatim|clean] serves POST /v1/audio/transcriptions and /v1/audio/transcriptions_json");
         return;
     }
@@ -2852,6 +2861,9 @@ pub fn run_server() {
     let iris_invocation = source
         .as_deref()
         .is_some_and(crate::models::diffusion::abot_world_iris::matches_model);
+    let joint_video_invocation = source
+        .as_deref()
+        .is_some_and(crate::models::diffusion::minimax_h3::matches_model);
     let video_invocation = source
         .as_deref()
         .is_some_and(crate::models::diffusion::fastframes_l::matches_model);
@@ -2871,6 +2883,8 @@ pub fn run_server() {
             crate::app::element_recognition::validate_options(&options)
         } else if iris_invocation {
             crate::app::iris_video::validate_iris_flags(&options, true)
+        } else if joint_video_invocation {
+            crate::app::audio_video::defaults(&options, true).map(|_| ())
         } else if video_invocation {
             crate::app::video_generation::options(&options, true).map(|_| ())
         } else if image_arch.as_deref() == Some("pjit") {
@@ -2986,6 +3000,11 @@ pub fn run_server() {
             // have rejected such prompts with 413 before validation ran.
             "/v1/videos/generations",
             post(video_generation::generate).layer(DefaultBodyLimit::max(256 * 1024)),
+        ),
+        Backend::AudioVideo(_) => router.route(
+            "/v1/videos/generations",
+            post(audio_video::generate)
+                .layer(DefaultBodyLimit::max(crate::app::audio_video::MAX_JSON)),
         ),
         Backend::Iris(_) => router.route(
             "/v1/videos/generations",
