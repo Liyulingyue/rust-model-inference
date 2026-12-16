@@ -154,11 +154,23 @@ def check_mp4(path, arrays, width, height, frames):
     }
 
 
-def measurements(arrays, oracle, source=None):
+def measurements(arrays, oracle, source=None, *, width=32, height=32, frames=22):
+    # Each stream packs frozen reference rows before the generated suffix.
+    # The latter needs its own check even if the full tensor error is small.
+    video_size = ((frames - 5) // 17 * 5 + 2) * (height // 32) * (width // 32) * 96
+    audio_size = round(frames * 40 / 24) * 2 * 32
     results = {}
     for key, actual in arrays.items():
         expected = reference(oracle, key)
         results[key] = compare(key, actual, expected)
+        if key.startswith("latents."):
+            size = video_size if key.startswith("latents.video.") else audio_size
+            if not 0 < size <= expected.size:
+                raise ValueError(f"{key} does not contain the full generated sequence")
+            if size < expected.size:
+                tail = compare(key, actual[-size:], expected[-size:])
+                results[key]["generated"] = tail
+                results[key]["ok"] = results[key]["ok"] and tail["ok"]
         if source:
             loss = compare(key, expected, reference(source, key))
             if key in ("ids", "tags") and not loss["ok"]:
@@ -182,7 +194,9 @@ def main():
     parser.add_argument("--frames", type=int, default=22)
     args = parser.parse_args()
     arrays = records(args.trace, args.steps, width=args.width, height=args.height, frames=args.frames)
-    results = measurements(arrays, args.oracle, args.source)
+    results = measurements(
+        arrays, args.oracle, args.source, width=args.width, height=args.height, frames=args.frames
+    )
     passed = all(item["ok"] for item in results.values())
     if args.mp4:
         results["media"] = check_mp4(args.mp4, arrays, args.width, args.height, args.frames)

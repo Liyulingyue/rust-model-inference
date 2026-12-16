@@ -58,6 +58,25 @@ class ComparisonTest(unittest.TestCase):
                 with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
                     measurements({key: np.asarray([32, 8251])}, oracle, source)
 
+    def test_frozen_references_cannot_mask_an_error_in_the_generated_rows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            oracle = Path(directory)
+            # 39 frames, 32 x 64: 12 video latent frames, 65 audio rows per channel.
+            for key, size in (("latents.video.0", 12 * 2 * 96), ("latents.audio.0", 65 * 2 * 32)):
+                with self.subTest(key=key):
+                    baseline = np.ones(8 * size, dtype="<f4")
+                    baseline.tofile(oracle / f"{key}.f32")
+                    values = baseline.copy()
+                    values[-size:] += 0.01
+                    self.assertTrue(compare(key, values, baseline)["ok"])
+                    result = measurements({key: values}, oracle, width=32, height=64, frames=39)[key]
+                    self.assertEqual(result["generated"]["n"], size)
+                    self.assertFalse(result["generated"]["ok"])
+                    self.assertFalse(result["ok"])
+                    values[-size:] = 1.001
+                    result = measurements({key: values}, oracle, width=32, height=64, frames=39)[key]
+                    self.assertTrue(result["ok"])
+
     def test_request_label_matches_the_actual_model(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "probe.gguf"

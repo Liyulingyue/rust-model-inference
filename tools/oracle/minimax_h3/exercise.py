@@ -175,9 +175,8 @@ def run(args):
         or (args.compute == "vulkan" and (set(backends) != {"Vulkan"} or not submissions))
     ):
         raise RuntimeError(f"unexpected dispatch: {backends}, {submissions} submissions")
-    arrays = records(
-        trace, case["steps"], width=case["width"], height=case["height"], frames=case["frames"]
-    )
+    geometry = {k: case[k] for k in ("width", "height", "frames")}
+    arrays = records(trace, case["steps"], **geometry)
     result.update(check_mp4(clip, arrays, case["width"], case["height"], case["frames"]))
     result.update(
         compute=args.compute,
@@ -187,7 +186,7 @@ def run(args):
         submissions=submissions,
         **case,
     )
-    result["parity"] = measurements(arrays, args.oracle, args.source)
+    result["parity"] = measurements(arrays, args.oracle, args.source, **geometry)
     result["accepted"] = all(r["ok"] for r in result["parity"].values())
     (args.out / "result.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
     if not result["accepted"]:
