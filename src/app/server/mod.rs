@@ -134,6 +134,7 @@ enum Backend {
     /// text frontend, the acoustic decoder and the bundled vocoder.
     Pivo(speech::PivoBackend),
     UnderdogWoof(speech::UnderdogWoofBackend),
+    VoxCpm2(speech::VoxCpm2Backend),
     /// The AuK flow-matching audio DiT: a DiT GGUF, a BigVGANFlow VAE GGUF
     /// and an optional Qwen2.5-Omni text encoder. It serves the audio
     /// speech routes.
@@ -166,7 +167,11 @@ impl Backend {
             Self::VibeVoice(_) => "vibevoice",
             Self::CohereAsr(_) => "cohere-asr-v2",
             Self::AudioEnhancement(_) => "audio-enhancement",
-            Self::Tts(_) | Self::TagSpeech(_) | Self::Pivo(_) | Self::UnderdogWoof(_) => "tts",
+            Self::Tts(_)
+            | Self::TagSpeech(_)
+            | Self::Pivo(_)
+            | Self::UnderdogWoof(_)
+            | Self::VoxCpm2(_) => "tts",
             Self::ArkTts(_) => "arktts",
             Self::Auk(_) => "auk",
             Self::Pjit(_) => "pjit",
@@ -2759,6 +2764,7 @@ pub fn run_server() {
             "PaddleOCR-VL exposes POST /v1/ocr/elements with image, task and optional stream."
         );
         println!("Unlimited-SVG exposes POST /v1/images/vectorizations with image_base64 and optional max_tokens.");
+        println!("VoxCPM2: --model VoxCPM2-BF16.gguf --tts [--steps N] [--cfg-scale F] [--max-tokens N] [--seed U32] serves POST /v1/audio/speech with input, optional reference_audio_base64 and paired prompt_audio_base64/prompt_text, WAV or streaming PCM at 48 kHz");
         println!("Cohere Transcribe 2: --model <cohere-transcribe-2.0-bf16.gguf|cohere-transcribe-2.0-nano-bf16.gguf> --audio <speech.wav> [--language auto|ar|de|el|en|es|fr|it|ja|ko|nl|pl|pt|vi|zh] [--transcript-mode verbatim|clean] serves POST /v1/audio/transcriptions and /v1/audio/transcriptions_json");
         return;
     }
@@ -2830,11 +2836,14 @@ pub fn run_server() {
         || source
             .as_deref()
             .is_some_and(crate::models::paddleocr_vl::matches_source);
-    let source = source.filter(|_| element_invocation || !options.image_upscale);
+    let voxcpm2 = source
+        .as_deref()
+        .is_some_and(crate::models::voxcpm2::matches_source);
+    let source = source.filter(|_| element_invocation || voxcpm2 || !options.image_upscale);
     // `--tts` validation requires non-empty `--prompt` and `--out`, but the
     // server receives both over HTTP. Inject placeholders so validation
     // passes; the real values come from `/v1/audio/speech` requests.
-    if options.tts && !element_invocation {
+    if options.tts && !element_invocation && !voxcpm2 {
         if options.prompt.as_deref().is_none_or(str::is_empty) {
             options.prompt = Some("placeholder".to_string());
         }
@@ -2869,6 +2878,8 @@ pub fn run_server() {
     } else {
         let validation = if element_invocation {
             crate::app::element_recognition::validate_options(&options)
+        } else if voxcpm2 {
+            crate::app::tts::validate_voxcpm2_options(&options).map(|_| ())
         } else if iris_invocation {
             crate::app::iris_video::validate_iris_flags(&options, true)
         } else if video_invocation {
@@ -2915,6 +2926,10 @@ pub fn run_server() {
     let backend = if element_invocation {
         crate::app::element_recognition::load(&options, source)
             .map(|model| Arc::new(Backend::PaddleOcrVl(Arc::new(model))))
+    } else if voxcpm2 {
+        let source = source.expect("VoxCPM2 source was just checked");
+        speech::build_voxcpm2(&options, Arc::from(source))
+            .map(|backend| Arc::new(Backend::VoxCpm2(backend)))
     } else if let Some(defaults) = ming_defaults {
         image_generation::build_ming(&options, source, defaults)
             .map(|model| Arc::new(Backend::MingImage(model)))
@@ -3063,6 +3078,10 @@ pub fn run_server() {
         Backend::UnderdogWoof(_) => {
             router.route("/v1/audio/speech", post(speech::synthesize_underdog_woof))
         }
+        Backend::VoxCpm2(_) => router.route(
+            "/v1/audio/speech",
+            post(speech::synthesize_voxcpm2).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        ),
         Backend::Auk(_) => router
             .route("/v1/audio/speech", post(auk::speech))
             .route("/v1/audio/generations", post(auk::generations)),

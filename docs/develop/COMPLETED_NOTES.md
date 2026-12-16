@@ -2301,6 +2301,18 @@ main」的合并结果，那时 main 还没有 paddleocr 的类型 ⇒ 检查看
   **跳过了 `references/`**（它是 gitignore 的参考 checkout，不是我们的代码）
   ⇒ 若将来把它并入主线，这个基线要跟着重算。
 
+#### VoxCPM2 的初始状态（2026-12-16）
+
+| 类型 | 初始值与判定 |
+|---|---|
+| `voxcpm2::codec::convolution::ConvContext` | 空历史表示第一段输入，因果卷积在左侧补零。 |
+| `voxcpm2::codec::{EncodeStageState, EncoderState}` | 新的参考或续写片段没有旧卷积上下文，各阶段从空历史开始。 |
+| `voxcpm2::codec::{DecodeStageState, DecodeState}` | 新音频流的卷积历史和转置卷积尾部均为空，后续分块沿用同一个状态。 |
+| `voxcpm2::network::transformer::Kv` | 空的 K 和 V 表示该层尚未处理任何前缀。 |
+| `voxcpm2::Sampling` | 手写默认值与 OpenBMB 的公开生成接口一致，10 步、CFG 2、最多 4,096 块，未传种子时随机选取。 |
+
+`SpeechRequest` 必须包含非空目标文本，构造时要求调用方提供文本，不实现 `Default`。
+
 ### 4.28 「GPU 策略在 rayon worker 上被查询」这道门，在 release 构建里原本**不存在**
 
 **症状**：测试构建里 GPU 请求是**线程级**的（`GPU_ENABLED_TLS`，`src/ops/float.rs:98`

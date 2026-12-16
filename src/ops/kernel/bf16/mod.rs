@@ -20,11 +20,13 @@ pub mod avx512;
 pub mod neon;
 #[cfg(target_arch = "aarch64")]
 pub mod neon_q8;
+mod ordered;
 pub mod scalar;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActivationMode {
     F32,
+    OrderedF32,
     RoundedBf16,
     ScalarReference,
 }
@@ -285,7 +287,16 @@ impl<'a> Kernel for BF16Kernel<'a> {
     }
 
     fn rounds_bf16_input(&self) -> bool {
-        self.activation != ActivationMode::F32
+        matches!(
+            self.activation,
+            ActivationMode::RoundedBf16 | ActivationMode::ScalarReference
+        )
+    }
+
+    fn prefer_ordered_batches(&mut self) {
+        if self.activation == ActivationMode::F32 {
+            self.activation = ActivationMode::OrderedF32;
+        }
     }
     fn bf16_bytes(&self) -> Option<&[u8]> {
         Some(self.weight)
@@ -338,8 +349,8 @@ impl<'a> Kernel for BF16Kernel<'a> {
         let n_tokens = input.len() / n_in;
         debug_assert_eq!(input.len(), n_tokens * n_in);
         debug_assert_eq!(output.len(), n_tokens * n_out);
-        // Token-tiled path when available: identical per-(row, token) values,
-        // weight rows reused from L1/L2 instead of re-streamed per token.
+        // Reuse weight rows across tokens. OrderedF32 explicitly requests
+        // input-order accumulation for batches, independent of the SIMD dot.
         if n_tokens >= 2 && self.supports_token_tiled_batching(n_in) {
             self.forward_batched_rows(input, output, n_in, n_out, n_tokens, 0, n_out);
             return;
@@ -389,6 +400,22 @@ impl<'a> Kernel for BF16Kernel<'a> {
     ) -> bool {
         if self.rounds_bf16_input() {
             return false;
+        }
+        if self.activation == ActivationMode::OrderedF32
+            && n_tokens >= 2
+            && self.supports_token_tiled_batching(n_in)
+        {
+            ordered::ordered_batch(
+                self.weight,
+                input,
+                output,
+                n_in,
+                n_out,
+                n_tokens,
+                row_start,
+                row_end,
+            );
+            return true;
         }
         #[cfg(target_arch = "x86_64")]
         {

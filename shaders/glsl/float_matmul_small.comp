@@ -27,7 +27,56 @@ uint weight_word(uint slot, uint index) {
     if (slot == 1u) return w1.data[index];
     return w2.data[index];
 }
+// Transposed BF16, one token, 16 outputs per workgroup. The dispatcher
+// requires even column counts and a whole number of 64-element input tiles.
+// Each lane loads an adjacent pair and accumulates eight independent FMAs.
+// Keep the 64 streams and the 2048-input panels of a one-row projection.
+shared vec2 streams[64];
+void bf16_vector() {
+    uint lane = gl_LocalInvocationID.x;
+    uint pair = lane % 8u;
+    uint k = lane / 8u;
+    uint group = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    uint column = group * 16u + pair * 2u;
+    precise vec2 result = vec2(0.0);
+    for (uint base = 0u; base < pc.n_in; base += 2048u) {
+        precise vec2 part[8];
+        [[unroll]] for (uint j = 0u; j < 8u; j++) part[j] = vec2(0.0);
+        if (column < pc.rows0) {
+            uint end = min(pc.n_in, base + 2048u);
+            for (uint block = base; block < end; block += 64u) {
+                [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                    uint i = block + k + j * 8u;
+                    uint w = w0.data[(i * pc.rows0 + column) / 2u];
+                    vec2 weight = uintBitsToFloat(uvec2(w << 16u, w & 0xffff0000u));
+                    float x = uintBitsToFloat(arena.data[pc.input_word + i]);
+                    part[j] = fma(weight, vec2(x), part[j]);
+                }
+            }
+        }
+        [[unroll]] for (uint j = 0u; j < 4u; j++) part[j] += part[j + 4u];
+        streams[lane] = (part[0] + part[2]) + (part[1] + part[3]);
+        barrier();
+        if (k == 0u) {
+            precise vec2 a = streams[pair] + streams[pair + 32u];
+            precise vec2 b = streams[pair + 8u] + streams[pair + 40u];
+            precise vec2 c = streams[pair + 16u] + streams[pair + 48u];
+            precise vec2 d = streams[pair + 24u] + streams[pair + 56u];
+            result += ((a + b) + c) + d;
+        }
+        barrier();
+    }
+    if (k == 0u && column < pc.rows0) {
+        arena.data[pc.output0_word + column] = floatBitsToUint(result.x);
+        arena.data[pc.output0_word + column + 1u] = floatBitsToUint(result.y);
+    }
+}
+
 void main() {
+    if (pc.weight_bytes == 2u) {
+        bf16_vector();
+        return;
+    }
     uint lane = gl_LocalInvocationID.x;
     uint slot = gl_WorkGroupID.z % pc.group_count;
     uint token_base = (gl_WorkGroupID.z / pc.group_count) * 4u;

@@ -439,6 +439,11 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
 
 ## Medium Priority
 
+- [ ] **VoxCPM2 降低合成延迟并复核长句停点** — M4 上生成 2.56 秒音频，
+      热请求在 CPU 上用时 21.55 秒，在 Vulkan 上仍需 10.87 秒。先测 DiT 每步
+      三次提交和读回的成本，再评估 AudioVAE 加速。详见
+      [TODO-109](#todo-109-voxcpm2-合成延迟与长句停点)。
+
 - [ ] **三条「设备路径比 CPU 慢」的修复一起放到大算力机器上做** — 2026-12-13
       归并。Idol（设备路径比无复核的旧 head 慢 47%，复核发起 5.10 亿次 `dot_f32`
       调用、算术量只占 6.44%，且在 14 次 aarch64 + NVIDIA 与 1,273 次 AMD 提交里
@@ -4531,3 +4536,37 @@ for j in 0..gate_buf.len() {
 `src/ops/activation/gelu.rs`（`gelu_mul_inplace` / `gelu_mul_approx_inplace`）、
 `src/ops/kernel/bf16/`、
 [`COMPLETED_NOTES.md`](COMPLETED_NOTES.md) §4.30、§4.31。
+
+### TODO-109: VoxCPM2 合成延迟与长句停点
+
+2026-12-16 在 Apple M4（16 GiB，4 线程）用 `3640eac`、BF16、10 步、
+seed 123 跑 `greeting`。关闭跟踪后，16 块音频共 2.56 秒，HTTP WAV 热请求
+两次均值为 CPU 21.55 秒、Vulkan 10.87 秒。按耗时除以音频时长计算，
+实时率分别为 8.42 和 4.25，持续实时合成需要降到 1 以内。
+
+- [ ] **先测扩散循环的同步开销。** 每块的第一个 Euler 步跳过模型求值，余下
+      9 步各调用一次 [`Dit::predict`](../../src/models/voxcpm2/network.rs)，依次执行
+      输入投影、DiT 主干和输出投影。
+      [设备路径](../../src/models/voxcpm2/network/transformer/device.rs)每段都提交并读回，
+      CPU 拼接两路输入、截取输出并做 CFG 和 Euler 更新。仅这三段就有
+      16 × 9 × 3 = 432 次提交，生成阶段共 655 次。主干每次读回 22 行，
+      输出投影只用每路的最后 4 行。先计时区分计算与等待，再试把两次投影、
+      输入拼接和主干放进同一命令缓冲区，只读回两路预测。若同步等待仍占大头，
+      再将 CFG 和 Euler 更新留在设备上。用端到端耗时验证收益，提交次数占比
+      不能直接推算耗时占比。
+- [ ] **分开测解码和冷启动。** [AudioVAE](../../src/models/voxcpm2/mod.rs)
+      在 CPU 上解码，流式路径每块同步调用 `decode_chunk`。测首块延迟和整段
+      解码耗时，再决定是否将卷积移到设备。另测权重转置、上传和 KV 分配，
+      严格 Vulkan 启动需准备约 4.28 GB 静态数据，短句 `natural` 的单次 CLI
+      含加载耗时 9.85 秒，高于 CPU 的 6.52 秒。复用权重只惠及后续请求。
+- [ ] **优化时保留独立生成对照。** `journey` 第 7 块的语义差异与 FSQ 第 243 列
+      （从 0 起）变化一档吻合。生成的音频块会作为下一步输入，舍入误差可能
+      逐步放大。官方在 48 块停止，CPU 为 47 块，Auto 和 Vulkan 为 49 块，
+      每块相差 160 毫秒。先对照量化前的值与舍入边界，再用相同历史逐步
+      重放定位误差。`greeting` 的设备路径也要复查潜变量和停止分数。沿用
+      [原容差和完整长度检查](../../tools/oracle/voxcpm2/validation.md#longer-speech)，
+      单步重放通过后仍须验证独立生成，不能裁剪波形或放宽阈值。
+
+按[计时说明](../../tools/oracle/voxcpm2/README.md#timing)分别跑 `--case natural`
+和 `--case greeting`，对比 CPU、Auto、严格 Vulkan 的单次 CLI、服务首请求、
+后续 WAV 和流式整段耗时。另开跟踪核对[提交与传输计数](../../tools/oracle/voxcpm2/performance.json)。

@@ -1336,6 +1336,8 @@ pub(crate) fn required_activation_contracts(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RopeLayout {
     Neox,
+    /// Split halves with separately rounded products, as in Torch's eager rotation.
+    NeoxUnfused,
     Interleaved,
     /// Qwen3-VL's M-RoPE.
     ///
@@ -4767,6 +4769,7 @@ pub(crate) struct Qwen3Ops<'a> {
     shared_shaders: HashMap<Vec<u8>, usize>,
     weight_only_pipeline: usize,
     rms_norm_fast_pipeline: usize,
+    ordered_bf16_vector: bool,
     q8_tiled: bool,
     /// Which reduction order the F32 KV attention's value kernel uses.
     ///
@@ -5138,6 +5141,7 @@ impl<'a> Qwen3Ops<'a> {
             rms_norm_fast_pipeline: RMS_NORM,
             f32_kv_value_reduction: 0,
             f32_kv_score_reduction: 0,
+            ordered_bf16_vector: false,
             q8_tiled: std::env::var("RUST_GPU_DP4A")
                 .map(|value| value != "0")
                 .unwrap_or(context.supports_integer_dot_product())
@@ -5222,6 +5226,12 @@ impl<'a> Qwen3Ops<'a> {
     /// eight-lane tree the CPU's `dot_f32` uses.
     pub(crate) fn f32_kv_cpu_reductions_active(&self) -> bool {
         self.f32_kv_score_reduction == 8 && self.f32_kv_value_reduction == 1
+    }
+
+    /// Use 64 FMA streams for a single token instead of padding it to
+    /// a 32-token tile. Only transposed BF16 projections opt in.
+    pub(crate) fn enable_ordered_bf16_vector(&mut self) {
+        self.ordered_bf16_vector = true;
     }
 
     pub(crate) fn enable_compensated_rms_norm(&mut self) -> Result<(), VulkanError> {
@@ -6453,6 +6463,18 @@ impl<'a> Qwen3Ops<'a> {
             input_stride,
         )?;
         push[16] = if format == GpuWeightFormat::F32 { 4 } else { 2 };
+        if self.ordered_bf16_vector
+            && format == GpuWeightFormat::BF16
+            && token_rows == 1
+            && outputs.len() == 1
+            && outputs[0].1 >= 4
+            && outputs[0].1.is_multiple_of(2)
+            && n_in.is_multiple_of(64)
+        {
+            let dispatch = row_dispatch(outputs[0].1.div_ceil(16), 1, &self.context.limits)?;
+            self.record_linear_dispatch(commands, FLOAT_MATMUL_SMALL, bindings, &push, dispatch);
+            return Ok(());
+        }
         // Each projection keeps the kernel it would use alone, including mixed widths.
         for small in [false, true] {
             let mut pass = push;
@@ -7177,6 +7199,7 @@ impl<'a> Qwen3Ops<'a> {
                     // The CPU's M-RoPE rotation fuses on every architecture;
                     // the NeoX path only fuses where the CPU does.
                     RopeLayout::MropeInterleaved => true,
+                    RopeLayout::NeoxUnfused => false,
                     _ => crate::ops::has_neon(),
                 }) << 3),
             eps.to_bits(),

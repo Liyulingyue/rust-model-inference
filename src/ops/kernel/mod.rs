@@ -391,10 +391,9 @@ impl PreparedRows {
             // Token-tiled batching: kernels that opt in process their whole
             // row range for ALL activation rows in one call, keeping the
             // weight panel and the input panel resident in L2 instead of
-            // re-streaming the weight matrix once per token. The per-(row,
-            // token) values are bit-identical to the per-token loop below —
-            // only the loop order changes. Single-token calls (decode) keep
-            // the generic loop.
+            // re-streaming the weight matrix once per token. Kernels preserve
+            // the default dot order unless the model explicitly requested
+            // ordered batches. Single-token calls keep the generic loop.
             let tiled_batched = !batched_q4
                 && !batched_q8
                 && self.rows >= 2
