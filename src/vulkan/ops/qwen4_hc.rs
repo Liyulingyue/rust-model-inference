@@ -960,23 +960,41 @@ impl HcLayerRuntime {
         let op = &rt.ops;
         let weights = &self.mixers[mixer];
         let hc_width = self.streams * self.width;
+        // The four streams are disjoint regions, so their normalisations do
+        // not wait for each other: only the last one carries the barrier
+        // the projection below needs.
+        let last = weights.norm.len().saturating_sub(1);
         for (stream, &bindings) in weights.norm.iter().enumerate() {
             let off = f32_bytes(stream * self.width)?;
             let suffix = |region: ArenaRegion| ArenaRegion {
                 offset: region.offset + off,
                 size: region.size - off,
             };
-            op.record_rms_norm_rows(
-                commands,
-                bindings,
-                suffix(rt.layout.input),
-                suffix(self.normalized),
-                self.width,
-                self.eps,
-                rows,
-                hc_width,
-                hc_width,
-            )?;
+            if stream == last {
+                op.record_rms_norm_rows(
+                    commands,
+                    bindings,
+                    suffix(rt.layout.input),
+                    suffix(self.normalized),
+                    self.width,
+                    self.eps,
+                    rows,
+                    hc_width,
+                    hc_width,
+                )?;
+            } else {
+                op.record_rms_norm_rows_deferred(
+                    commands,
+                    bindings,
+                    suffix(rt.layout.input),
+                    suffix(self.normalized),
+                    self.width,
+                    self.eps,
+                    rows,
+                    hc_width,
+                    hc_width,
+                )?;
+            }
         }
         self.record_projection(commands, &weights.down, self.normalized, self.low, rows)?;
         let words = |region, n| op.f32_word(region, n, "Qwen4 HC elementwise region");

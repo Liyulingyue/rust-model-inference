@@ -5962,6 +5962,69 @@ impl<'a> Qwen3Ops<'a> {
         input_stride: usize,
         output_stride: usize,
     ) -> Result<(), VulkanError> {
+        self.record_rms_norm_rows_inner(
+            commands,
+            bindings,
+            input,
+            output,
+            count,
+            eps,
+            rows,
+            input_stride,
+            output_stride,
+            true,
+        )
+    }
+
+    /// The normalisation without the trailing barrier.
+    ///
+    /// The barrier is what makes a dispatch wait for the one before it, and
+    /// on this device that wait costs as much as the work: the
+    /// hyper-connection mixer normalises four residual streams, one
+    /// dispatch each, and the four write disjoint regions, so the barriers
+    /// between them buy nothing. A caller that records independent
+    /// normalisations back to back defers the barrier to the last one.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_rms_norm_rows_deferred(
+        &self,
+        commands: &TokenCommands<'_>,
+        bindings: OperatorBindings,
+        input: ArenaRegion,
+        output: ArenaRegion,
+        count: usize,
+        eps: f32,
+        rows: usize,
+        input_stride: usize,
+        output_stride: usize,
+    ) -> Result<(), VulkanError> {
+        self.record_rms_norm_rows_inner(
+            commands,
+            bindings,
+            input,
+            output,
+            count,
+            eps,
+            rows,
+            input_stride,
+            output_stride,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_rms_norm_rows_inner(
+        &self,
+        commands: &TokenCommands<'_>,
+        bindings: OperatorBindings,
+        input: ArenaRegion,
+        output: ArenaRegion,
+        count: usize,
+        eps: f32,
+        rows: usize,
+        input_stride: usize,
+        output_stride: usize,
+        barrier: bool,
+    ) -> Result<(), VulkanError> {
         if self.precision.needs_float64() && !self.context.shader_float64 {
             return Err(VulkanError::UnsupportedShape(
                 "the aligned rms_norm tier requires shaderFloat64".into(),
@@ -5993,7 +6056,9 @@ impl<'a> Qwen3Ops<'a> {
                 bytemuck::cast_slice(&push),
             );
             commands.dispatch(x, y, 1);
-            commands.barrier();
+            if barrier {
+                commands.barrier();
+            }
         }
         Ok(())
     }
