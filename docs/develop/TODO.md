@@ -23,6 +23,18 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
 
 ## High Priority
 
+- [ ] **K-quant 的成对内核（pairs）不是逐位的，与仓库既有的逐位口径不同** ——
+      #404 新增的 `k_pairs.glsl` 用 **native FMA** ⇒ 浮点累加顺序与逐位参考不同 ⇒
+      设备投影只能按**数值容差**验收（作者在 `src/vulkan/kquant_parity.rs` 的模块
+      文档里写明：「their integer packing is tested below and device projections use
+      numeric tolerances」）。而该模块的既有设计是「同一格式的三条路径共享同一套 F32
+      操作顺序」⇒ **新路径打破了这个口径**，而仓库对 K-quant 设备路径的承诺是逐位。
+      **为什么要紧**：不记的话，后来者会把容差当 bug 去「修」，或者把容差结果当逐位
+      结果去用。整数打包的借位语义本身有纯 CPU 穷举对拍
+      （`k_pair_integer_dots_keep_negative_low_half_borrows_out_of_the_second_row`）✓
+      **要做什么**：① 给 pairs 一条逐位路径（不用 native FMA，按标量顺序累加）——
+      慢一点但守住口径；② 或者在设备路径的精度声明里把 pairs 单列成「容差验收」，
+      并写清哪些模型走 pairs。详见 TODO-114。
 - [ ] **设备采样的 top_p nucleus 与 CPU 侧口径不同** ——
       CPU 侧 `src/ops/sampling.rs` 的 `sample_llama_cpp`（llama.cpp 口径）**先**把
       logits 除以温度，第 4 步的 top_p nucleus 因此是对**已加温**的分布做 softmax；
@@ -478,6 +490,18 @@ LFM2 / LFM2.5 / Spark / Nemotron-H / Hunyuan / LFM2-MoE），每个 scorer 实�
 
 ## Medium Priority
 
+- [ ] **native activations 一旦启用，SiLU 的数值就会变** ——
+      #404 给 `silu_mul.comp` 加了 `exp_mode == 3u` 分支（**真 `exp`**），host 侧
+      只在 `native_activations` 打开时设 3；而 `enable_native_activations()` 当前
+      **只在测试里被调用** ⇒ 这条分支现在**不可达**。
+      数值差异有三处：① 真 exp vs 近似指数；② 量化侧 `signed_scale == 2` 用
+      `roundEven`（最近偶数）而其余模式用 `nearest_int` / `round_away`；③
+      `scale = maximum / -127.0`、`inv = -127.0 / maximum` 用原生除法而不是
+      `divide_finite_normal`。
+      ⇒ **一旦 part 8 在生产启用 native activations，所有走该路径的模型的 SwiGLU
+      数值都会变**，逐位 oracle 记录随之失效。
+      **要做什么**：启用前重跑受影响模型的 oracle，并记下「native activations 与
+      逐位参考的差异上限」。详见 TODO-115。
 - [ ] **#404 与 #405 的 pipeline 编号必撞，只有合并时才暴露** ——
       #404 用 `SIGMOID_MOE_ROUTE = ATTENTION_ONLINE_MULTI + 1`（100）与
       `PACK_EXPERT_PAIRS = + 2`（101）；#405 则把 `ATTENTION_ONLINE_MULTI` 从 99 挪到
@@ -846,6 +870,15 @@ ggml-org/llama.cpp 的一部分**——它们是 `microsoft/BitNet` 私有 fork 
         ⇒ 需要在复核上一条的同时把这句话也核一遍，并按结论改写或限定它。
 ## Low Priority
 
+- [ ] **push constant 用 sentinel 值编码模式，没有类型约束** ——
+      #404 的 `shaders/glsl/routed_weight_row.glsl` 用两个保留值区分模式：
+      `routed_all_slots()` 判 `pc.expert_slot >= 0xfffffffeu`，
+      `routed_activation_row()` 判 `== 0xffffffffu` ⇒ 两个 sentinel 分别控制
+      「索引展平」与「激活行按 token 分组」，**挤在同一批字段里**。
+      危险：任何一条路径误设 `expert_slot = 0xfffffffe` ⇒ 静默走 all-slots 模式
+      ⇒ 结果不对但不报错。
+      **要做什么**：把两个 sentinel 的含义在 include 的注释里写全；或者用两个独立的
+      `uint` 标志位代替（多 4 字节 push constant，但语义自明）。详见 TODO-116。
 - [ ] **device loss 没有独立的错误变体** ——
       `fence_wait_error` 把 timeout、分配失败（host 与 device 两侧）、其它分开，
       但 **device loss 与普通 fence 失败一起落在 `FenceWaitFailed(vk::Result)`**。
@@ -4876,6 +4909,93 @@ timeout ⇒ `Timeout`，host/device 两侧的分配失败 ⇒ `OutOfMemory`，�
 （原来只有 device 侧），两侧现在对称。
 ---
 
+### TODO-114: K-quant 的成对内核（pairs）不是逐位的，与仓库既有的逐位口径不同
+
+**现状**（2026-12-16 审阅 #404 时查证）：#404 新增了 `shaders/glsl/k_pairs.glsl` 与
+`q4_k_pairs` / `q5_k_pairs` / `q6_k_pairs` 三个设备内核。它的做法是把两个激活字节
+打包成 `x + 65536·y`（mod 2³²），用一次 multiply-add 取两个整数点积，**在应用 group
+scale 之前解包**。
+
+**缺口**：这些内核的浮点累加用 **native FMA**，累加顺序与逐位参考不同 ⇒ 设备投影
+**不能逐位相等**，只能按数值容差验收。作者在 `src/vulkan/kquant_parity.rs` 的模块
+文档里写明了这一点：
+
+> The paired kernels in `k_pairs.glsl` use native FMA. Their integer packing is
+> tested below and **device projections use numeric tolerances**.
+
+而这个模块的既有设计是「同一格式的三条路径（row / tiled DP4A / cooperative）共享
+同一套 F32 操作顺序，只有整数和的展开方式不同」⇒ **pairs 是第一条不共享这个顺序的
+路径**。
+
+**为什么必须记**：仓库对 K-quant 设备路径的承诺是**逐位**（见 `SUPPORTED_MODELS.md`
+各 K-quant 档的验收口径）。pairs 是唯一的例外。不写下来的话，两个后果：① 有人看到
+容差会当成 bug 去「修」；② 有人把容差下的结果当成逐位结果去用（比如写进 oracle
+记录）。
+
+**已经有的保障**：整数打包的**借位语义**有纯 CPU 的穷举对拍
+（`k_pair_integer_dots_keep_negative_low_half_borrows_out_of_the_second_row`：覆盖
+完整 i8 范围、正负号相反、块内抵消、负的低半部分借位到第二行）✓。缺的只是浮点
+累加顺序这一层。
+
+**要做什么**（二选一）：
+1. **给 pairs 一条逐位路径**：不用 native FMA，按标量参考的顺序累加 ⇒ 慢一些，但守
+   住「同一格式的所有设备路径逐位」这条口径；
+2. **正式承认容差**：在设备路径的精度声明（`SUPPORTED_MODELS.md` 与各模型的验收段）
+   里把 pairs 单列成「容差验收」，写清哪些模型、哪些档位走 pairs、容差是多少。
+
+**触发时机**：part 8 把 pairs 接进模型会话之前。
+
+### TODO-115: native activations 一旦启用，SiLU 的数值就会变
+
+**现状**（2026-12-16 审阅 #404 时查证）：#404 给 `shaders/glsl/silu_mul.comp` 加了
+一个分支：
+
+```glsl
+if (pc.exp_mode == 3u) {
+    arena.data[pc.output_word + index] = floatBitsToUint((gate / (1.0 + exp(-gate))) * up);
+    return;
+}
+```
+
+host 侧 `silu_exp_mode(approximate)` 只返回 {0, 1, 2}，`3` 只在
+`self.native_activations` 为真时写入（`src/vulkan/ops.rs` 的 SiLU 记录处）⇒ 而
+`enable_native_activations()` **当前只在测试里被调用** ⇒ **这条分支现在不可达**。
+
+**数值差异有三处**（启用后全部生效）：
+1. **真 `exp` 取代近似指数**（`silu_exponential` 的近似与真值有差）；
+2. 量化侧 `signed_scale == 2` 用 `roundEven`（**最近偶数**），而其余模式用
+   `nearest_int` / `round_away`；
+3. `scale = maximum / -127.0`、`inv = -127.0 / maximum` 用**原生除法**，而不是
+   `divide_finite_normal`。
+
+**为什么要紧**：native activations 的卖点是「不再为了量化而损失精度」，但它的实现
+**同时改了激活函数的数值** ⇒ 一旦在生产启用，**所有走该路径的模型的 SwiGLU 数值都会
+变**，逐位 oracle 记录随之失效，而这条变更与「激活不量化」这件事本身绑在一起，容易
+被当成同一件事而漏掉记录。
+
+**要做什么**：启用前重跑受影响模型的 oracle 对拍，并记下「native activations 与逐位
+参考的差异上限」；把这条变更单独写进模型侧的验收记录（它与「激活保持原生」是两件
+事，数值后果不同）。
+
+### TODO-116: push constant 用 sentinel 值编码模式，没有类型约束
+
+**现状**（2026-12-16 审阅 #404 时查证）：`shaders/glsl/routed_weight_row.glsl` 是
+所有 matmul shader 共用的 include，它用两个保留值区分模式：
+
+- `routed_all_slots()`：`pc.expert_count != 0u && pc.expert_slot >= 0xfffffffeu`
+  ⇒ 「所有 slot 一次 dispatch，索引按 [token][rank] 展平」；
+- `routed_activation_row()`：`pc.expert_slot == 0xffffffffu` ⇒ 「激活行按 token
+  分组（`item / expert_used`）」。
+
+两个 sentinel 控制**两种不同的展平**，挤在同一批 push constant 字段里。
+
+**危险**：任何一条路径把 `expert_slot` 设成 `0xfffffffe` / `0xffffffff`（比如把
+「无专家」的初值写成 -1），就会**静默**走 all-slots 模式 ⇒ 索引与激活分组都变 ⇒
+结果不对但不报错。
+
+**要做什么**：把两个 sentinel 的含义在 include 的注释里写全（含「谁负责设这两个
+值」）；或者用两个独立的 `uint` 标志位代替 sentinel —— 多花 4 字节 push constant，
+但语义自明，也不再靠「保留值」表达意图。
 ### TODO-117: 设备采样的 top_p nucleus 与 CPU 侧口径不同
 
 **现状**（2026-12-16 审阅 #405 时查证）：
