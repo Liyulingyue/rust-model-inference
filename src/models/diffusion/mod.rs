@@ -27,6 +27,7 @@ pub(crate) mod common;
 pub mod dreamx;
 pub mod ernie_image;
 pub mod fastframes_l;
+pub mod minimax_h3;
 pub mod flux3;
 pub mod kandinsky_imagesr;
 pub mod longcat;
