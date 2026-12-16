@@ -38,7 +38,8 @@ Converts `CohereLabs/cohere-transcribe-2.0` and
 ```
 
 `--outtype` accepts `bf16` (default, the source dtype), `f16`, `f32`,
-`q8_0`, `q4_0` and `q4_k`. Quantized exports first write a temporary BF16
+`q8_0`, `q4_0`, `q4_1`, `q4_k`, `q5_k` and `q6_k`. Quantized exports first
+write a temporary BF16
 GGUF and then run `tools/converter/utils/quantize_gguf.py`; the tied
 embedding/output tensor `dec.emb.weight` stays BF16 so the embedding row
 lookup remains exact.
