@@ -2,6 +2,35 @@
 
 输入为 [MiniMaxAI/MiniMax-H3](https://huggingface.co/MiniMaxAI/MiniMax-H3/tree/12253298adb81e36757eabebb81d2ba1c0cc70cc) 的原始目录。转换器按 [pins.json](pins.json) 检查 SHA256 和权重索引，使用仓库 GGUF writer 与量化器。需要 Python 3.11+ 和 NumPy。以下示例使用项目的虚拟环境。
 
+### 取回原始分片
+
+已备好源文件可跳至[转换](#转换)。下面用安装了 `huggingface_hub` 的下载环境，仅取所需文件。默认两分区合计约 200.55 GB，单分区约 134.27 GB，另需转换空间。仅需一个分区时将 `variants` 改为 `{"FL2VA"}` 或 `{"Ref2VA"}`。两者都复用 FL2VA 的图文编码器、分词器和 VAE。
+
+```sh
+models/.venv/bin/python - <<'PYTHON'
+import json
+from pathlib import Path
+from huggingface_hub import snapshot_download
+
+pins = json.loads(Path("tools/converter/minimax_h3/pins.json").read_text())
+revision = pins.pop("revision")
+variants = {"FL2VA", "Ref2VA"}
+files = [
+    name for name in pins
+    if name.split("/")[0] in variants
+    or ("/transformer/" not in name and not name.endswith("/model_index.json"))
+]
+snapshot_download(
+    repo_id="MiniMaxAI/MiniMax-H3",
+    revision=revision,
+    local_dir="models/MiniMax-H3",
+    allow_patterns=files + ["FL2VA/processor/*"],
+)
+PYTHON
+```
+
+### 转换
+
 ```sh
 ROOT=models/MiniMax-H3
 PY=.venv/bin/python

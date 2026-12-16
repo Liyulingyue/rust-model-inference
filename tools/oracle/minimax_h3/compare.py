@@ -65,8 +65,8 @@ def compare(key, actual, reference):
     if not np.isfinite(x).all() or not np.isfinite(y).all():
         raise ValueError(f"{key} contains nonfinite elements")
     if key in ("ids", "tags"):
-        different = np.count_nonzero(x != y)
-        return {"n": x.size, "mismatches": int(different), "ok": different == 0}
+        different = int(np.count_nonzero(x != y))
+        return {"n": x.size, "mismatches": different, "ok": different == 0}
     diff = x - y
     norm = np.linalg.norm(y)
     denom = norm * np.linalg.norm(x)

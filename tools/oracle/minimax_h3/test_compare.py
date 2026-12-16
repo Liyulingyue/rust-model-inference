@@ -23,6 +23,13 @@ class ComparisonTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 compare("text.50", x, z)
 
+    def test_discrete_checks_serialize_to_json(self):
+        x = np.asarray([32, 8251], dtype="<f4")
+        for key in ("ids", "tags"):
+            for actual in (x, x + 1):
+                result = json.loads(json.dumps(compare(key, actual, x), allow_nan=False))
+                self.assertIs(result["ok"], actual is x)
+
     def test_storage_loss_is_reported_separately(self):
         with tempfile.TemporaryDirectory() as directory:
             oracle = Path(directory)
