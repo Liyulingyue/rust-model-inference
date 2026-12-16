@@ -143,6 +143,11 @@ impl<'a> Linear<'a> {
         self.weight.n_out
     }
 
+    pub(crate) fn with_ordered_batches(mut self) -> Self {
+        self.weight.kernel.prefer_ordered_batches();
+        self
+    }
+
     pub(crate) fn with_f32_activations(mut self) -> Self {
         self.weight.kernel.use_f32_activation();
         self

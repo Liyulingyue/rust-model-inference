@@ -152,13 +152,14 @@ fn causal_chunking_and_decode_match_full_prefill_with_rope_and_gqa() {
         .iter()
         .map(|linear| linear.weight_only_binding())
         .collect();
-    let mut executor = LinearExecutor::new(
+    let executor = LinearExecutor::new(
         ComputePolicy::Cpu,
         bindings,
         4,
         Arc::new(ComputePool::new(2)),
     )
     .unwrap();
+    let mut executor = Executor::Linear(executor);
     let rope = Rope::build(4, 4, 16.0, &[1.0, 2.0], 1.0);
     let input: Vec<_> = (0..32).map(|i| (i as f32 * 0.871).sin()).collect();
     let mut reference = stack
@@ -227,17 +228,170 @@ fn f16_batched_projection_keeps_small_f32_input_changes() {
     info.ggml_type = GGMLType::F16;
     *bytes = 0x3c00_u16.to_le_bytes().repeat(64);
     let linear = linear(&fixture, "decoder.layers.0.self_attn.q_proj", 8, 8, false).unwrap();
-    let mut exec = LinearExecutor::new(
+    let exec = LinearExecutor::new(
         ComputePolicy::Cpu,
         vec![linear.weight_only_binding()],
         2,
         Arc::new(ComputePool::new(2)),
     )
     .unwrap();
+    let mut exec = Executor::Linear(exec);
     let mut input = [1.0; 16];
     input[8..].fill(1.0003);
     let out = project(&linear, &mut exec, &input, 2).unwrap();
     for (&actual, expected) in out.iter().zip(input) {
         assert!((actual - expected * 8.0).abs() < 1.0e-5);
+    }
+}
+
+#[test]
+fn rotary_and_time_phases_track_the_analytic_functions() {
+    for i in -8192..=8192 {
+        let phase = i as f32 * 0.125;
+        let (s, c) = sin_cos(phase);
+        let (expected_s, expected_c) = (phase as f64).sin_cos();
+        assert!((s as f64 - expected_s).abs() < 3e-7, "sin({phase})");
+        assert!((c as f64 - expected_c).abs() < 3e-7, "cos({phase})");
+    }
+}
+
+#[test]
+fn sway_matches_the_reference_schedule_across_the_step_range() {
+    // Captured from the upstream F32 linspace and cosine at ten steps.
+    let reference = [
+        1., 0.9564344, 0.90901697, 0.8539905, 0.78778523, 0.70710677, 0.60901695, 0.49100655,
+        0.3510565, 0.1876883, 0.,
+    ];
+    for (i, expected) in reference.into_iter().enumerate() {
+        assert!((sway(i, 10) - expected).abs() < 2.0e-7);
+    }
+    for steps in 1..=MAX_FLOW_STEPS {
+        let mut previous = 2.;
+        for index in 0..=steps {
+            let t = (steps - index) as f64 / steps as f64;
+            let ideal = 2. * t + (t * std::f64::consts::FRAC_PI_2).cos() - 1.;
+            let actual = sway(index, steps);
+            assert!(actual < previous && (actual as f64 - ideal).abs() < 4e-7);
+            previous = actual;
+        }
+    }
+}
+
+#[cfg(feature = "vulkan")]
+#[test]
+#[ignore = "requires Vulkan and VOXCPM2_TEST_MODEL"]
+fn resident_stacks_reuse_weights_and_reset_both_caches_after_a_long_prefix() {
+    use crate::format::ggufrs::{open_model_source, ComponentRole};
+    let path = std::path::PathBuf::from(std::env::var_os("VOXCPM2_TEST_MODEL").unwrap());
+    let source = open_model_source(&path, ComponentRole::Llm).unwrap();
+    let network = Network::load(
+        source.as_ref(),
+        super::super::required_metadata(source.as_ref(), "voxcpm2.config.json").unwrap(),
+    )
+    .unwrap();
+    let context = ComputePolicy::Vulkan.context().unwrap().unwrap();
+    let pool = Arc::new(ComputePool::new(4));
+    let run = |tokens: usize| {
+        let mut session = network
+            .session(ComputePolicy::Vulkan, Arc::clone(&pool))
+            .unwrap();
+        assert!(matches!(session.exec, Executor::Resident(_)));
+        let inputs: Vec<_> = (0..tokens).map(|i| Input::Token(1000 + i as u32)).collect();
+        session.prefill(&inputs).unwrap();
+        let patch = vec![0.03; network.patch_width()];
+        session.advance(&patch).unwrap();
+        let (semantic, residual) = session.hidden();
+        (semantic.to_vec(), residual.to_vec())
+    };
+    let first = run(4);
+    let loaded = context.compute_stats();
+    let long = run(PREFILL_ROWS + 7);
+    let second = run(4);
+    let delta = context.compute_stats().since(loaded);
+    assert!(delta.submissions > 0);
+    assert_eq!(delta.static_uploads, 0);
+    for (a, b, other) in [
+        (&first.0, &second.0, &long.0),
+        (&first.1, &second.1, &long.1),
+    ] {
+        assert!(a.iter().zip(other).any(|(x, y)| (x - y).abs() > 1e-3));
+        assert!(a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-5));
+    }
+}
+
+/// Re-evaluate every official step, including any beyond a native early stop.
+/// Feeding the reference back is strictly local to this diagnostic.
+#[test]
+#[ignore = "requires VOXCPM2_TEST_MODEL and VOXCPM2_REPLAY from reference.py"]
+fn official_history_predicts_each_patch_and_stop() {
+    use crate::format::ggufrs::{open_model_source, ComponentRole};
+    #[derive(serde::Deserialize)]
+    struct Trace {
+        prefix: Vec<u32>,
+        noise: Vec<Vec<f32>>,
+        latent: Vec<Vec<f32>>,
+        stop: Vec<[f32; 2]>,
+        steps: usize,
+        cfg: f32,
+    }
+    let path = std::path::PathBuf::from(std::env::var_os("VOXCPM2_TEST_MODEL").unwrap());
+    let source = open_model_source(&path, ComponentRole::Llm).unwrap();
+    let network = Network::load(
+        source.as_ref(),
+        super::super::required_metadata(source.as_ref(), "voxcpm2.config.json").unwrap(),
+    )
+    .unwrap();
+    let file = std::fs::read(std::env::var_os("VOXCPM2_REPLAY").unwrap()).unwrap();
+    let reference: Trace = serde_json::from_slice(&file).unwrap();
+    let count = reference.latent.len();
+    assert!(count > 0 && reference.noise.len() == count && reference.stop.len() == count);
+    let prefix = reference
+        .prefix
+        .into_iter()
+        .map(Input::Token)
+        .collect::<Vec<_>>();
+    let pool = Arc::new(ComputePool::new(4));
+    let mut policies = vec![ComputePolicy::Cpu];
+    if cfg!(feature = "vulkan") {
+        policies.push(ComputePolicy::Vulkan);
+    }
+    for policy in policies {
+        let mut session = network.session(policy, pool.clone()).unwrap();
+        session.prefill(&prefix).unwrap();
+        let zeros = vec![0.0; network.patch_width()];
+        let mut cond = &zeros;
+        let mut worst = 0.0_f64;
+        let mut max_stop = 0.0_f32;
+        let mut disagreements = Vec::new();
+        for (i, expected) in reference.latent.iter().enumerate() {
+            let actual = session
+                .diffuse(&reference.noise[i], cond, reference.steps, reference.cfg)
+                .unwrap();
+            assert_eq!(actual.len(), expected.len());
+            let l2 = |x: f32| f64::from(x).powi(2);
+            let diff = actual
+                .iter()
+                .zip(expected)
+                .map(|(&a, &b)| l2(a - b))
+                .sum::<f64>();
+            let norm = expected.iter().copied().map(l2).sum::<f64>();
+            assert!(diff.is_finite() && norm.is_finite() && norm > 0.0);
+            worst = worst.max((diff / norm).sqrt());
+            let stop = session.stop_logits().unwrap();
+            let oracle = reference.stop[i];
+            if (stop[1] > stop[0]) != (oracle[1] > oracle[0]) {
+                disagreements.push(i + 1);
+            }
+            for (x, y) in stop.into_iter().zip(oracle) {
+                assert!(x.is_finite() && y.is_finite());
+                max_stop = max_stop.max((x - y).abs());
+            }
+            if i + 1 < count {
+                session.advance(expected).unwrap();
+                cond = expected;
+            }
+        }
+        eprintln!("{policy:?} {count} steps, worst latent relRMSE {worst:.6e}, max stop error {max_stop:.6e}, mismatched decisions {disagreements:?}");
+        assert!(worst <= 0.01 && max_stop <= 0.05 && disagreements.is_empty());
     }
 }

@@ -16,6 +16,10 @@ CASES = {
     },
     "natural": {"input": "你好。", "steps": 10, "max_tokens": 28},
     "greeting": {"input": "你好，欢迎使用语音合成。", "steps": 10, "max_tokens": 4096},
+    "journey": {
+        "input": "清晨，我们沿着河边的小路慢慢走，远处的山和桥都笼罩在薄雾中。",
+        "steps": 10, "max_tokens": 4096, "seed": 321,
+    },
 }
 DEFAULTS = {"steps": 3, "max_tokens": 2, "seed": 123, "cfg_scale": 2.0}
 TOKENIZER_CASES = [

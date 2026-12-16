@@ -3,16 +3,20 @@ mod config;
 mod transformer;
 
 use self::config::Config;
+#[cfg(feature = "vulkan")]
+use self::transformer::device;
 use self::transformer::{Kv, Rope, Stack};
 use crate::compute::linear::LinearExecutor;
 use crate::compute::ComputePolicy;
 use crate::core::{tensor::TensorSource, thread_pool::ComputePool};
+use crate::ops::math::torch28_exp;
 use crate::ops::nn::{load_float_values, Linear};
-use crate::ops::{dot_f32, silu_inplace, vec_add_into};
+use crate::ops::{silu_inplace, vec_add_into};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 // These bound the linear executor's staging buffers independently of the
-// context length. The KV caches grow only as far as the current request.
+// context length. CPU KV grows with the request. Device KV reuses storage.
 const PREFILL_ROWS: usize = 32;
 const MAX_FLOW_STEPS: usize = 100;
 
@@ -24,6 +28,8 @@ pub(super) enum Input<'a> {
 
 #[derive(yoke::Yokeable)]
 pub(super) struct Network<'a> {
+    #[cfg(feature = "vulkan")]
+    device: std::sync::Mutex<device::Cache>,
     config: Config,
     rope: Rope,
     embedding: Linear<'a>,
@@ -66,6 +72,8 @@ impl<'a> Network<'a> {
             res_to_dit: dense("res_to_dit_proj", width, dit_width)?,
             stop_proj: dense("stop_proj", width, width)?,
             stop_head: linear(source, "stop_head", width, 2, false)?,
+            #[cfg(feature = "vulkan")]
+            device: std::sync::Mutex::new(device::Cache::Cold),
             config,
             rope,
         })
@@ -91,11 +99,16 @@ impl<'a> Network<'a> {
         self.patch_size() * self.feat_dim()
     }
 
-    pub(super) fn session(
-        &self,
-        policy: ComputePolicy,
-        pool: Arc<ComputePool>,
-    ) -> Result<Session<'_, 'a>, String> {
+    fn stacks(&self) -> [&Stack<'a>; 4] {
+        [
+            &self.base,
+            &self.residual,
+            &self.local.stack,
+            &self.dit.stack,
+        ]
+    }
+
+    fn heads(&self) -> Vec<&Linear<'a>> {
         let mut linears = vec![
             &self.fsq_in,
             &self.fsq_out,
@@ -105,10 +118,26 @@ impl<'a> Network<'a> {
             &self.stop_proj,
             &self.stop_head,
         ];
-        self.base.linears(&mut linears);
-        self.residual.linears(&mut linears);
         self.local.linears(&mut linears);
         self.dit.linears(&mut linears);
+        linears
+    }
+
+    fn executor(
+        &self,
+        policy: ComputePolicy,
+        pool: Arc<ComputePool>,
+    ) -> Result<Executor<'_, 'a>, String> {
+        #[cfg(feature = "vulkan")]
+        if policy != ComputePolicy::Cpu && !crate::ops::scalar_mode() {
+            if let Some(run) = device::Run::acquire(self, policy)? {
+                return Ok(Executor::Resident(run));
+            }
+        }
+        let mut linears = self.heads();
+        for stack in self.stacks() {
+            stack.linears(&mut linears);
+        }
         // Prepared F16 batches round the activations to half. The shared
         // weight-only binding keeps F32 inputs for both one and many rows,
         // including the classifier-free guidance pair.
@@ -121,6 +150,15 @@ impl<'a> Network<'a> {
         if policy == ComputePolicy::Vulkan && !exec.uses_vulkan() {
             return Err("VoxCPM2 requires device linear execution in strict Vulkan mode".into());
         }
+        Ok(Executor::Linear(exec))
+    }
+
+    pub(super) fn session(
+        &self,
+        policy: ComputePolicy,
+        pool: Arc<ComputePool>,
+    ) -> Result<Session<'_, 'a>, String> {
+        let exec = self.executor(policy, pool)?;
         Ok(Session {
             network: self,
             exec,
@@ -130,12 +168,13 @@ impl<'a> Network<'a> {
             residual_hidden: Vec::new(),
             position: 0,
             delta_time: None,
+            times: HashMap::new(),
         })
     }
 
     fn fsq(
         &self,
-        exec: &mut LinearExecutor<'_, 'a>,
+        exec: &mut Executor<'_, 'a>,
         hidden: &[f32],
         rows: usize,
     ) -> Result<Vec<f32>, String> {
@@ -148,9 +187,15 @@ impl<'a> Network<'a> {
     }
 }
 
+enum Executor<'s, 'a> {
+    Linear(LinearExecutor<'s, 'a>),
+    #[cfg(feature = "vulkan")]
+    Resident(device::Run<'s, 'a>),
+}
+
 pub(super) struct Session<'s, 'a> {
     network: &'s Network<'a>,
-    exec: LinearExecutor<'s, 'a>,
+    exec: Executor<'s, 'a>,
     base_kv: Vec<Kv>,
     residual_kv: Vec<Kv>,
     base_hidden: Vec<f32>,
@@ -158,11 +203,18 @@ pub(super) struct Session<'s, 'a> {
     position: usize,
     // The inference checkpoint always conditions the delta-time MLP on zero.
     delta_time: Option<Vec<f32>>,
+    // Independent of the latent, LM output and conditioning. Reuse the
+    // time and delta-time MLP sum at each Euler time across patches.
+    times: HashMap<u32, Vec<f32>>,
 }
 
 impl<'a> Session<'_, 'a> {
     pub(super) fn uses_vulkan(&self) -> bool {
-        self.exec.uses_vulkan()
+        match &self.exec {
+            Executor::Linear(exec) => exec.uses_vulkan(),
+            #[cfg(feature = "vulkan")]
+            Executor::Resident(_) => true,
+        }
     }
 
     pub(super) fn hidden(&self) -> (&[f32], &[f32]) {
@@ -300,13 +352,20 @@ impl<'a> Session<'_, 'a> {
         }
         let delta_time = self.delta_time.as_deref().expect("delta-time initialized");
         euler(noise, steps, cfg, |x, time| {
+            let embedding = match self.times.entry(time.to_bits()) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let mut embedding = dit.time.forward(&mut self.exec, &dit.time_values(time))?;
+                    vec_add_into(delta_time, &mut embedding);
+                    entry.insert(embedding)
+                }
+            };
             dit.predict(
                 &mut self.exec,
                 &net.rope,
                 x,
                 &mu,
-                time,
-                delta_time,
+                embedding,
                 &cond,
                 net.patch_size(),
             )
@@ -404,12 +463,11 @@ impl<'a> PatchEncoder<'a> {
 
     fn linears<'s>(&'s self, linears: &mut Vec<&'s Linear<'a>>) {
         linears.extend([&self.input, &self.output]);
-        self.stack.linears(linears);
     }
 
     fn encode(
         &self,
-        exec: &mut LinearExecutor<'_, 'a>,
+        exec: &mut Executor<'_, 'a>,
         rope: &Rope,
         patches: &[&[f32]],
     ) -> Result<Vec<f32>, String> {
@@ -453,11 +511,7 @@ impl<'a> TimeMlp<'a> {
         })
     }
 
-    fn forward(
-        &self,
-        exec: &mut LinearExecutor<'_, 'a>,
-        input: &[f32],
-    ) -> Result<Vec<f32>, String> {
+    fn forward(&self, exec: &mut Executor<'_, 'a>, input: &[f32]) -> Result<Vec<f32>, String> {
         let mut hidden = project(&self.up, exec, input, 1)?;
         silu_inplace(&mut hidden);
         project(&self.down, exec, &hidden, 1)
@@ -481,7 +535,9 @@ impl<'a> Dit<'a> {
         let prefix = "feat_decoder.estimator";
         let half = width / 2;
         let multiplier = -(10000.0_f64.ln() / (half - 1) as f64) as f32;
-        let time_freqs = (0..half).map(|i| (multiplier * i as f32).exp()).collect();
+        let time_freqs = (0..half)
+            .map(|i| torch28_exp(multiplier * i as f32))
+            .collect();
         Ok(Self {
             input: linear(source, &format!("{prefix}.in_proj"), feat, width, true)?,
             condition: linear(source, &format!("{prefix}.cond_proj"), feat, width, true)?,
@@ -503,7 +559,6 @@ impl<'a> Dit<'a> {
             &self.delta_time.up,
             &self.delta_time.down,
         ]);
-        self.stack.linears(linears);
     }
 
     fn time_values(&self, time: f32) -> Vec<f32> {
@@ -512,7 +567,7 @@ impl<'a> Dit<'a> {
         let (sin, cos) = embedding.split_at_mut(half);
         let time = 1000.0 * time;
         for ((sin, cos), &frequency) in sin.iter_mut().zip(cos).zip(&self.time_freqs) {
-            (*sin, *cos) = (time * frequency).sin_cos();
+            (*sin, *cos) = sin_cos(time * frequency);
         }
         embedding
     }
@@ -520,29 +575,26 @@ impl<'a> Dit<'a> {
     #[allow(clippy::too_many_arguments)]
     fn predict(
         &self,
-        exec: &mut LinearExecutor<'_, 'a>,
+        exec: &mut Executor<'_, 'a>,
         rope: &Rope,
         x: &[f32],
         mu: &[f32],
-        time: f32,
-        delta_time: &[f32],
+        time: &[f32],
         condition: &[f32],
         patch: usize,
     ) -> Result<[Vec<f32>; 2], String> {
         let width = self.input.n_out();
         let x = project(&self.input, exec, x, patch)?;
-        let mut time = self.time.forward(exec, &self.time_values(time))?;
-        vec_add_into(delta_time, &mut time);
         // Both CFG branches get [two LM tokens, time, cond, x]. The
         // unconditional branch zeroes the two projected LM tokens only.
         let tokens = 2 * patch + 3;
         let mut hidden = Vec::with_capacity(2 * tokens * width);
         hidden.extend_from_slice(mu);
-        hidden.extend_from_slice(&time);
+        hidden.extend_from_slice(time);
         hidden.extend_from_slice(condition);
         hidden.extend_from_slice(&x);
         hidden.resize(hidden.len() + 2 * width, 0.0);
-        hidden.extend_from_slice(&time);
+        hidden.extend_from_slice(time);
         hidden.extend_from_slice(condition);
         hidden.extend_from_slice(&x);
         let hidden = self
@@ -612,7 +664,7 @@ fn linear<'a>(
     {
         return Err(format!("Non-finite bias in VoxCPM2 {name}"));
     }
-    Ok(linear)
+    Ok(linear.with_ordered_batches())
 }
 
 fn load_values(source: &dyn TensorSource, name: &str, dims: &[u64]) -> Result<Vec<f32>, String> {
@@ -626,10 +678,15 @@ fn load_values(source: &dyn TensorSource, name: &str, dims: &[u64]) -> Result<Ve
 
 fn project<'a>(
     layer: &Linear<'a>,
-    exec: &mut LinearExecutor<'_, 'a>,
+    exec: &mut Executor<'_, 'a>,
     input: &[f32],
     rows: usize,
 ) -> Result<Vec<f32>, String> {
+    let exec = match exec {
+        Executor::Linear(exec) => exec,
+        #[cfg(feature = "vulkan")]
+        Executor::Resident(run) => return run.project(layer, input, rows),
+    };
     let [output] = Linear::forward_group([layer], exec, input, rows)?;
     Ok(output)
 }
@@ -638,6 +695,68 @@ fn round_fsq_inplace(values: &mut [f32], scale: f32) {
     for value in values {
         *value = (*value * scale).round_ties_even() / scale;
     }
+}
+
+/// F32 phase reduction for flow embeddings, LongRoPE and the sway grid.
+/// Use the split pi and sine polynomial from ops::rope::sleef_math with a
+/// single-precision intermediate, like the upstream tensor sine and cosine.
+/// Beyond the flow embedding range, let libm reduce large rotary angles.
+fn sin_cos(angle: f32) -> (f32, f32) {
+    if angle.abs() > 1000.0 {
+        return angle.sin_cos();
+    }
+    let reduced_sin = |q: f32| {
+        let x = q.mul_add(-3.141_479_5, angle);
+        let x = q.mul_add(-0.000_113_159_42, x);
+        let x = q.mul_add(-1.984_187_3e-9, x);
+        let s = x * x;
+        let u = 2.608_316e-6_f32.mul_add(s, -0.000_198_106_91);
+        let u = u.mul_add(s, 0.008_333_079);
+        let u = u.mul_add(s, -0.166_666_6);
+        x + s * (x * u)
+    };
+    let phase = angle * std::f32::consts::FRAC_1_PI;
+    let i = phase.round_ties_even();
+    let j = (phase - 0.5).round_ties_even();
+    let sin = reduced_sin(i);
+    let cos = reduced_sin(j + 0.5);
+    (
+        if i as i32 & 1 == 0 { sin } else { -sin },
+        if j as i32 & 1 == 0 { -cos } else { cos },
+    )
+}
+
+/// The upstream F32 linspace computes each half from the nearer endpoint.
+/// The time embedding later magnifies the phase error by a factor of 1000.
+fn sway(index: usize, steps: usize) -> f32 {
+    let step = 1.0 / steps as f32;
+    let t = if index < steps.div_ceil(2) {
+        (-step).mul_add(index as f32, 1.0)
+    } else {
+        step * (steps - index) as f32
+    };
+    let angle = std::f32::consts::FRAC_PI_2 * t;
+    let (_, cos) = sin_cos(angle);
+    t + (cos - 1.0 + t)
+}
+
+/// CFG-Zero* flattens [channel, frame]. Keep four partial sums per
+/// frame, in that order, while the rest of the network stays time-major.
+/// This avoids transposing the two predictions for every Euler step.
+fn flow_dot(a: &[f32], b: &[f32]) -> f32 {
+    use super::{CHANNELS, PATCH_SIZE};
+    debug_assert_eq!(a.len(), b.len());
+    let mut sums = [[0.0; PATCH_SIZE]; 4];
+    for (frame, (a, b)) in a.chunks(CHANNELS).zip(b.chunks(CHANNELS)).enumerate() {
+        for (channel, (&x, &y)) in a.iter().zip(b).enumerate() {
+            sums[channel % 4][frame] += x * y;
+        }
+    }
+    let mut dot = 0.;
+    for frame in 0..PATCH_SIZE {
+        dot += sums[0][frame] + sums[1][frame] + sums[2][frame] + sums[3][frame];
+    }
+    dot
 }
 
 /// Integrate the official sway-shifted Euler grid with CFG-Zero* on F32
@@ -651,21 +770,16 @@ fn euler(
     if !(1..=MAX_FLOW_STEPS).contains(&steps) || !cfg.is_finite() || cfg < 0.0 {
         return Err("Invalid VoxCPM2 flow steps or CFG scale".into());
     }
-    let sway = |index: usize| {
-        let t = (steps - index) as f32 / steps as f32;
-        t + ((std::f32::consts::FRAC_PI_2 * t).cos() - 1.0 + t)
-    };
     let skip = ((steps + 1) / 25).max(1);
     let mut x = noise.to_vec();
-    let mut time = sway(0);
+    let mut time = sway(0, steps);
     for n in 0..steps {
-        let dt = time - sway(n + 1);
+        let dt = time - sway(n + 1, steps);
         if n >= skip {
             let [positive, negative] = evaluate(&x, time)?;
             debug_assert_eq!(positive.len(), x.len());
             debug_assert_eq!(negative.len(), x.len());
-            let st = dot_f32(&positive, &negative, x.len())
-                / (dot_f32(&negative, &negative, x.len()) + 1.0e-8);
+            let st = flow_dot(&positive, &negative) / (flow_dot(&negative, &negative) + 1.0e-8);
             for ((x, positive), negative) in x.iter_mut().zip(positive).zip(negative) {
                 let scaled = negative * st;
                 *x -= dt * (scaled + cfg * (positive - scaled));

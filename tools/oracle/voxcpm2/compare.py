@@ -69,7 +69,7 @@ def compare(directory, case, ref, streamed, cpu, modes):
         and checks["waveform"]["cos"] >= 0.99
         and checks["waveform"]["rel_rmse"] <= 0.1
     )
-    if case in ("natural", "greeting"):
+    if case in ("natural", "greeting", "journey"):
         assert len(ref["stop"]) < CASES[case]["max_tokens"] and ref["stop"][-1].argmax() == 1
     for mode in modes:
         actual = data["pcm"] if mode == "cli" else np.load(directory / f"{case}-{mode}.npy")

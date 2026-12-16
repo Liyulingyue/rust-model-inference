@@ -605,14 +605,11 @@ impl ResidentLinear {
                 spec.format,
                 GpuWeightFormat::F32 | GpuWeightFormat::BF16 | GpuWeightFormat::F16
             );
+        // Fill the mapped destination in cache-sized tiles. The validated
+        // matrix already owns the exact storage bytes, including F32 bits.
         let buffer = match (transposed, spec.format) {
-            (true, GpuWeightFormat::F32) => {
-                let values = weight.kernel.f32_slice().ok_or_else(|| {
-                    VulkanError::UnsupportedShape("missing F32 projection weights".into())
-                })?;
-                buffers.upload_f32_transposed(values, dense.n_in)?
-            }
-            (true, _) => buffers.upload_half_transposed(dense.bytes, dense.n_in)?,
+            (true, GpuWeightFormat::F32) => buffers.upload_resident_transposed::<4>(dense)?,
+            (true, _) => buffers.upload_resident_transposed::<2>(dense)?,
             (false, _) => buffers.upload(dense.bytes)?,
         };
         Ok(Self {
@@ -982,6 +979,69 @@ mod transpose_tests {
         }
         check::<2>(GGMLType::BF16);
         check::<4>(GGMLType::F32);
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn ordered_bf16_vector_handles_partial_columns_and_multiple_input_panels() {
+        use super::*;
+        let context = crate::vulkan::leaked_test_context();
+        for (n_in, n_out) in [(64, 18), (2048, 32), (6144, 34)] {
+            let weights: Vec<u16> = (0..n_in * n_out)
+                .map(|i| crate::ops::f32_to_bf16((i as f32 * 0.17).cos() * 0.25))
+                .collect();
+            let values: Vec<_> = (0..n_in).map(|i| (i as f32 * 0.37).sin()).collect();
+            let mut buffers = UploadedBuffers::new(context);
+            let buffer = buffers
+                .upload_resident_transposed::<2>(DenseWeight {
+                    bytes: bytemuck::cast_slice(&weights),
+                    ggml_type: GGMLType::BF16,
+                    n_in,
+                    n_out,
+                })
+                .unwrap();
+            let input = ArenaRegion {
+                offset: 0,
+                size: n_in * 4,
+            };
+            let output = ArenaRegion {
+                offset: input.end(),
+                size: (n_out + 2) * 4,
+            };
+            let mut ops = Qwen3Ops::new_device_local_with_size(context, output.end(), 2).unwrap();
+            ops.enable_ordered_bf16_vector();
+            let binding = ops
+                .bind_weight_buffers(&[buffer], &[GpuWeightFormat::BF16])
+                .unwrap();
+            ops.write_f32(input, &values).unwrap();
+            ops.write_f32(output, &vec![123.0; n_out + 2]).unwrap();
+            let commands = TokenCommands::begin(context).unwrap();
+            ops.record_transposed_float_matmul_rows(
+                &commands,
+                binding,
+                input,
+                &[(output, n_out, output.size)],
+                n_in,
+                1,
+                n_in,
+            )
+            .unwrap();
+            commands.submit_and_wait().unwrap();
+            let mut actual = vec![0.; n_out + 2];
+            ops.read_f32_into(output, &mut actual).unwrap();
+            assert_eq!(&actual[n_out..], &[123., 123.]);
+            for (row, got) in weights.chunks_exact(n_in).zip(actual) {
+                let expected: f64 = row
+                    .iter()
+                    .zip(&values)
+                    .map(|(&w, &x)| f64::from(crate::ops::bf16_to_f32(w)) * f64::from(x))
+                    .sum();
+                assert!(
+                    (f64::from(got) - expected).abs() < 5e-5 * (1. + expected.abs()),
+                    "got {got}, expected {expected}"
+                );
+            }
+        }
     }
 
     #[test]

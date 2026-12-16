@@ -29,18 +29,35 @@ def read_audio(data, pcm):
     return np.frombuffer(data, dtype="<i2").astype(np.float32) / 32767
 
 
-def device(log, expected):
-    # Count actual linear executions, not the executor availability announcement.
-    vulkan = log.count("scope=host_linear backend=Vulkan")
+def device(log, expected, require_resident, samples, case):
+    # Only count completed work. The projection announcement precedes prefill.
+    stacks = {scope: log.count(f"scope=voxcpm2.{scope} backend=Vulkan")
+              for scope in ("base", "residual", "encoder", "dit")}
+    heads = log.count("scope=voxcpm2.head backend=Vulkan")
+    groups = log.count("scope=host_linear backend=Vulkan")
+    vulkan = groups + heads + sum(stacks.values())
     cpu = log.count("scope=host_linear backend=Cpu")
-    submissions = [int(s) for s in re.findall(r"submissions: (\d+)", log)]
+    counters = {}
+    for name in ("submissions", "static_upload_bytes", "host_write_bytes", "host_read_bytes"):
+        values = [int(s) for s in re.findall(rf"\b{name}: (\d+)", log)]
+        counters[f"{name}_total"] = values[-1] if values else 0
+        counters[f"{name}_generation"] = values[-1] - values[0] if values else 0
     if expected == "cpu":
         assert cpu and not vulkan, (cpu, vulkan)
     else:
-        assert vulkan and max(submissions, default=0) > 0, (cpu, vulkan, log[-500:])
+        assert vulkan and counters["submissions_generation"] > 0, (cpu, vulkan, log[-500:])
         if expected == "vulkan":
             assert cpu == 0, (cpu, vulkan)
-    return {"cpu": cpu, "vulkan": vulkan, "submissions_total": max(submissions, default=0)}
+    if require_resident:
+        patches = samples // 7680
+        steps = CASES[case].get("steps", DEFAULTS["steps"])
+        skipped = max(1, (steps + 1) // 25)
+        assert heads and not groups and not cpu, (heads, groups, cpu)
+        assert stacks["base"] == stacks["residual"] >= patches, stacks
+        assert stacks["encoder"] >= patches - 1, stacks
+        assert stacks["dit"] == patches * (steps - skipped), stacks
+        assert counters["static_upload_bytes_total"] > 0 and not counters["static_upload_bytes_generation"], counters
+    return {"cpu": cpu, "vulkan": vulkan, "stacks": stacks, "heads": heads, **counters}
 
 
 def trace_values(path):
@@ -86,7 +103,7 @@ def cli(args, common, inputs, output, case, request):
         raise RuntimeError(f"CLI status {proc.returncode}: {log[-700:]}")
     pcm = read_audio(wav.read_bytes(), False)
     np.savez(output / f"{case}.npz", pcm=pcm, **trace_values(trace))
-    return {"seconds": elapsed, "samples": pcm.size, **device(log, args.expect)}
+    return {"seconds": elapsed, "samples": pcm.size, **device(log, args.expect, args.require_resident, pcm.size, case)}
 
 
 def native_request(case):
@@ -97,7 +114,7 @@ def native_request(case):
 
 
 @contextmanager
-def server(args, common, log):
+def server(args, common, log, *, trace=True):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -105,8 +122,13 @@ def server(args, common, log):
              else [str(args.bin_dir / "rust-model-server")])
     command = [*entry, *common, "--host", "127.0.0.1", "--port", str(port)]
     with log.open("wb") as file:
-        proc = subprocess.Popen(command, stderr=file, stdout=file,
-                                env=dict(os.environ, RMI_COMPUTE_TRACE="1"))
+        env = os.environ.copy()
+        env.pop("RMI_PARITY_TRACE", None)
+        if trace:
+            env["RMI_COMPUTE_TRACE"] = "1"
+        else:
+            env.pop("RMI_COMPUTE_TRACE", None)
+        proc = subprocess.Popen(command, stderr=file, stdout=file, env=env)
         try:
             deadline = time.monotonic() + 180
             while time.monotonic() < deadline:
@@ -195,7 +217,7 @@ def http(args, port, log, inputs, output, case, request, mode):
     np.save(output / f"{case}-{mode}.npy", audio)
     with log.open("rb") as f:
         f.seek(offset)
-        execution = device(f.read().decode(errors="replace"), args.expect)
+        execution = device(f.read().decode(errors="replace"), args.expect, args.require_resident, audio.size, case)
     return {"seconds": elapsed, "samples": audio.size, **execution}
 
 
@@ -209,6 +231,7 @@ def main():
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--serve", action="store_true", help="use the CLI's --serve entry point")
     parser.add_argument("--disconnect", action="store_true", help="also check backpressure and cancellation")
+    parser.add_argument("--require-resident", action="store_true", help="reject host-driven fallback and reuploads")
     parser.add_argument("--cases", nargs="+", choices=CASES, default=["plain", "reference", "continuation", "combined"])
     parser.add_argument("--modes", nargs="+", choices=["cli", "wav", "pcm", "stream"], default=["cli", "wav", "stream"])
     args = parser.parse_args()
@@ -241,7 +264,11 @@ def main():
                 post(port, {"input": "Hello", **bad}, 400)
             for case in args.cases:
                 for mode in modes:
-                    save(f"{case}-{mode}", http(args, port, log, inputs, output, case, native_request(case), mode))
+                    result = http(args, port, log, inputs, output, case, native_request(case), mode)
+                    if args.require_resident and "uploaded" in report:
+                        assert result["static_upload_bytes_total"] == report["uploaded"]
+                    report["uploaded"] = result["static_upload_bytes_total"]
+                    save(f"{case}-{mode}", result)
 
 
 if __name__ == "__main__":

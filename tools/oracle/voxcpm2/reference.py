@@ -65,7 +65,7 @@ def load(args, module, tokenizer):
     # diffusion layers in memory across all Euler evaluations.
     mapped = None
     mapped_names = {k for k in expected if k.startswith("base_lm.layers.") and ".mlp." in k}
-    if args.gguf and args.mmap_lm:
+    if args.mmap_lm:
         size = sum(expected[k].numel() for k in mapped_names)
         with NamedTemporaryFile() as scratch:
             mapped = torch.from_file(scratch.name, shared=True, size=size, dtype=torch.float32)
@@ -142,13 +142,24 @@ def capture(model, request, inputs, stream, output, *, history=None):
     return {"seconds": seconds, "samples": waveform.numel(), "prefix": arrays["prefix"][0].tolist()}
 
 
+def export_replay(directory, case):
+    """Export official plain-text history for the opt-in Rust step test."""
+    request = DEFAULTS | CASES[case]
+    with np.load(directory / f"{case}.npz") as data:
+        report = {"steps": request["steps"], "cfg": request["cfg_scale"],
+                  "prefix": data["prefix"][0].tolist(), "stop": data["stop"].tolist()}
+        for name in ("noise", "latent"):
+            report[name] = data[name].reshape(len(data["stop"]), -1).tolist()
+    (directory / f"{case}-replay.json").write_text(json.dumps(report, allow_nan=False) + "\n")
+
+
 @torch.inference_mode()
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--upstream", type=Path, default=Path("target/voxcpm-upstream"))
     parser.add_argument("--checkpoint", type=Path, default=Path("models/VoxCPM2"))
     parser.add_argument("--gguf", type=Path)
-    parser.add_argument("--mmap-lm", action="store_true", help="use temporary F32 mapping for GGUF base LM MLPs")
+    parser.add_argument("--mmap-lm", action="store_true", help="use temporary F32 mapping for base LM MLPs")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--cases", nargs="+", choices=CASES, default=list(CASES))
     parser.add_argument("--threads", type=int, default=4)
@@ -165,11 +176,13 @@ def main():
     model = load(args, module, tokenizer)
     results = {"upstream": UPSTREAM, "torch": torch.__version__, "threads": args.threads,
                "load_s": perf_counter() - start, "weights": args.gguf.name if args.gguf else "source",
-               "mapped_f32": bool(args.gguf and args.mmap_lm)}
+               "mapped_f32": args.mmap_lm}
     for case in args.cases:
         for stream in [False, True]:
             name = case + ("-stream" if stream else "")
             results[name] = capture(model, DEFAULTS | CASES[case], inputs, stream, args.output / f"{name}.npz")
+            if not stream and case in ("greeting", "journey"):
+                export_replay(args.output, case)
             print(name, results[name], flush=True)
             (args.output / "report.json").write_text(json.dumps(results, indent=2) + "\n")
 

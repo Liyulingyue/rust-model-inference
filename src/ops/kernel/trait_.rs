@@ -21,6 +21,10 @@ pub trait Kernel: Send + Sync {
     /// Kernels without an F16 contract retain their normal path.
     fn use_f32_activation(&mut self) {}
 
+    /// Prefer an input-ordered FMA reduction for batched projections on
+    /// kernels that support it. Single-vector decode keeps the native dot.
+    fn prefer_ordered_batches(&mut self) {}
+
     /// Whether prepared F16 projections keep their input in F32.
     fn keeps_f32_activation(&self) -> bool {
         false
@@ -233,10 +237,9 @@ pub trait Kernel: Send + Sync {
     /// `[row_start, row_end)` in ONE call, reusing each weight row across
     /// tokens (L2 panel blocking) instead of re-streaming the weight matrix
     /// once per token. `input` is token-major `n_tokens × n_in`; `output` is
-    /// `n_tokens × n_out`. The per-(row, token) values must be bit-identical
-    /// to the per-token path — only the loop order changes. Returns false
-    /// when the kernel has no tiled path; the caller keeps its per-token
-    /// loop.
+    /// `n_tokens × n_out`. Default modes preserve the per-token dot order.
+    /// An explicit `prefer_ordered_batches` request can select the batched
+    /// reduction used by the model. Return false for the per-token loop.
     fn forward_batched_rows(
         &self,
         _input: &[f32],

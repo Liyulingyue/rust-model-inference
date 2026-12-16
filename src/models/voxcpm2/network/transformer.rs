@@ -1,9 +1,10 @@
 use super::config::StackShape;
-use super::{linear, load_values, project};
-use crate::compute::linear::LinearExecutor;
+use super::{linear, load_values, Executor};
+#[cfg(feature = "vulkan")]
+pub(super) mod device;
 use crate::core::tensor::TensorSource;
-use crate::ops::nn::{attention_on_cpu, rms_norm_rows, AttentionSpec, Linear};
-use crate::ops::rope::neox::rope_neox_apply_coefficients;
+use crate::ops::nn::{attention_on_cpu, AttentionSpec, Linear};
+use crate::ops::rope::neox::rope_neox_inplace_scalar;
 use crate::ops::{silu_mul_inplace, vec_add_into};
 
 pub(super) struct Rope {
@@ -33,7 +34,7 @@ impl Rope {
         for position in 0..capacity {
             for &(inv_freq, divisor) in &frequencies {
                 let angle = (position as f32 * divisor) * inv_freq;
-                let (s, c) = angle.sin_cos();
+                let (s, c) = super::sin_cos(angle);
                 cos.push(c * magnitude);
                 sin.push(s * magnitude);
             }
@@ -45,8 +46,11 @@ impl Rope {
         let half = head_dim / 2;
         for (token, x) in x.chunks_exact_mut(width).enumerate() {
             let start = (offset + token) * half;
-            rope_neox_apply_coefficients(
+            // Upstream multiplies both halves before adding. The fused
+            // rotation rounds differently near the FSQ decision boundaries.
+            rope_neox_inplace_scalar(
                 x,
+                width / head_dim,
                 head_dim,
                 &self.cos[start..start + half],
                 &self.sin[start..start + half],
@@ -157,13 +161,20 @@ impl<'a> Stack<'a> {
     /// Causal stacks keep one request's append-only, token-major F32 KV.
     pub(super) fn forward(
         &self,
-        exec: &mut LinearExecutor<'_, 'a>,
+        exec: &mut Executor<'_, 'a>,
         mut hidden: Vec<f32>,
         tokens: usize,
         batch: usize,
         rope: Option<&Rope>,
         mut cache: Option<&mut [Kv]>,
     ) -> Result<Vec<f32>, String> {
+        let exec = match exec {
+            Executor::Linear(exec) => exec,
+            #[cfg(feature = "vulkan")]
+            Executor::Resident(run) => {
+                return run.forward(self, hidden, tokens, batch, rope, cache.is_some())
+            }
+        };
         let rows = tokens * batch;
         let shape = self.shape;
         let q_width = shape.q_width();
@@ -214,16 +225,37 @@ impl<'a> Stack<'a> {
                 }
                 attn
             };
-            let out = project(&block.o, exec, &attn, rows)?;
+            let [out] = Linear::forward_group([&block.o], exec, &attn, rows)?;
             vec_add_into(&out, &mut hidden);
 
             let norm = rms_norm_rows(&hidden, rows, &block.ffn_norm, shape.epsilon)?;
             let [gate, mut up] =
                 Linear::forward_group([&block.gate, &block.up], exec, &norm, rows)?;
             silu_mul_inplace(&gate, &mut up);
-            let out = project(&block.down, exec, &up, rows)?;
+            let [out] = Linear::forward_group([&block.down], exec, &up, rows)?;
             vec_add_into(&out, &mut hidden);
         }
         rms_norm_rows(&hidden, rows, &self.norm, shape.epsilon)
     }
+}
+
+// MiniCPM computes the mean of squared F32 values before rsqrt.
+// Reuse the Torch reduction already used by the Dots speech stacks.
+fn rms_norm_rows(
+    input: &[f32],
+    rows: usize,
+    weight: &[f32],
+    epsilon: f32,
+) -> Result<Vec<f32>, String> {
+    if input.len() != rows * weight.len() {
+        return Err("Invalid VoxCPM2 RMSNorm shape".into());
+    }
+    let mut out = vec![0.; input.len()];
+    for (src, dst) in input
+        .chunks_exact(weight.len())
+        .zip(out.chunks_exact_mut(weight.len()))
+    {
+        crate::models::dots::patch_encoder::torch_rms_norm_with_eps(src, weight, dst, epsilon);
+    }
+    Ok(out)
 }
