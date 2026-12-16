@@ -204,24 +204,24 @@ NEON on aarch64; dev box 无 AVX-512，但 F32/BF16/F16 的 zmm matmul 已按运
       2026-12-16（设备链，Nvidia 机器，16 线程，Qwen4-35B-A3B Q8_0）。
       **背景**：GDN 的四个投影读的是**同一个块输入**（n_in 都是 2048），但 beta 与
       alpha 各只有 32 个输出 → 网格只有 **1 个 workgroup** → 成本是 dispatch 的成本。
-      **测到的**（夹具 `the_recurrent_layer_runs_at_the_model_shapes` 新增的分相）：
-      GDN 整体 ~1.0 ms/层；qkv（2048→8192，18.4 MB）~150–310 µs（带宽够用，~120 GB/s）；
-      beta（2048→32，**72 KB**）~185–480 µs。两个小投影合计 ~0.4–1.0 ms/层 =
-      每 token ~12–30 ms（decode 的 15–37%）。**这些字节无处可省** —— 只能换 kernel。
-      **待做**（按可行性排序）：
-      (1) **把 beta 与 alpha 合成一个 grouped dispatch**：仓库的
-      `record_weight_matmul_rows` 已支持多输出 ✓，两个权重合一个 descriptor set ✓，
-      一次 dispatch 而不是两次。**注意**：grouped 与 cooperative 是不同的 kernel，
-      归约顺序不同 → **末位会变** → 必须过行为门禁、重新量端到端（设备链的速度对末位
-      敏感，见上面两条）。
-      (2) 给「输出很少、输入很宽」的投影一个**跨 workgroup 拆归约**的 kernel：
+      **测到的**（夹具 `the_recurrent_layer_runs_at_the_model_shapes` 的分相）：
+      GDN 整体 ~0.9–1.0 ms/层；qkv（2048→8192，18.4 MB）~150–310 µs（带宽够用）；
+      beta（2048→32，**72 KB**）~185–480 µs —— 看起来两个小投影吃掉了大头。
+      **更正（2026-12-16，同日）**：**上面的分相数字是隔离测的，放大了** —— 设备在
+      两段之间是闲的，每一段都多付一次提交，而实战的设备一直有活干、时钟也高。
+      实测证明：把 beta 与 alpha **合成一个 grouped dispatch**（一次 dispatch 而不是
+      两次，归约顺序会变 → 末位会变），端到端只快 **0.5%**（2.460 → 2.447 s，
+      夹具 16/16 通过、生成结果仍正确）—— 远不是分相数字暗示的 15–37%。
+      **所以**：**只有端到端可比**；分相夹具只用来指出「哪一段值得看」，不用来估收益。
+      **待做**：
+      (1) 给「输出很少、输入很宽」的投影一个**跨 workgroup 拆归约**的 kernel：
       HC 那边的 `qwen4_hc_split_k.comp` 只拆到 lane，实测对 HC 的低秩投影只快 5% ✗
-      → 这次要拆到 workgroup ✓。
-      **顺带查清**：把 beta/alpha 改成复用 qkv 的量化结果（共享路径的 `PreQuantized`
-      模式）时，夹具（rows=2）输出 NaN，而 decode（rows=1）与 prefill（rows=24）
-      正常 → 共享路径的 `PreQuantized` 分支在多行下**可疑**（行偏移或量化区的步长），
-      定位并修掉。
-      **验收**：GDN 的投影从 ~0.9 ms/层降到 ~0.4 ms/层；decode 每 token 进 70 ms 档。
+      → 这次要拆到 workgroup ✓。**用端到端量**，别用分相数字估。
+      (2) **顺带查清**：把 beta/alpha 改成复用 qkv 的量化结果（共享路径的
+      `PreQuantized` 模式）时，夹具（rows=2）输出 NaN，而 decode（rows=1）与
+      prefill（rows=24）正常 → 共享路径的 `PreQuantized` 分支在多行下**可疑**
+      （行偏移或量化区的步长），定位并修掉。
+      **验收**：decode 每 token 进 70 ms 档。
       **关联**：[设备链](../../tools/oracle/qwen4/vulkan-chain.md)。
 
 - [ ] **把 Qwen4 的稀疏注意力搬上设备：这是「一次提交覆盖多层」的前提** —
