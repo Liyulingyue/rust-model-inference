@@ -1,0 +1,79 @@
+#version 450
+
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer Arena { float data[]; } arena;
+layout(push_constant) uniform PC {
+    uint op;
+    uint source_word;
+    uint target_word;
+    uint extra_word;
+    uint width;
+    uint rows;
+    uint grid_h;
+    uint grid_w;
+    uint position_side;
+} pc;
+
+const uint ADD_BIAS = 0u;
+const uint ADD_QKV_BIASES = 1u;
+const uint ADD_RESIDUAL = 2u;
+const uint GELU_TANH = 3u;
+const uint ADD_INTERPOLATED_POSITION = 4u;
+const uint MERGE = 5u;
+
+float coordinate(uint index, uint length) {
+    return max(0.0, (float(index) + 0.5) * (float(pc.position_side) / float(length)) - 0.5);
+}
+
+void main() {
+    uint col = gl_GlobalInvocationID.x;
+    uint row = gl_WorkGroupID.z;
+    if (col >= pc.width || row >= pc.rows) return;
+    uint i = row * pc.width + col;
+    uint target = pc.target_word + i;
+    switch (pc.op) {
+        case ADD_BIAS:
+            arena.data[target] += arena.data[pc.extra_word + col];
+            break;
+        case ADD_QKV_BIASES: {
+            // Q, K and V are three contiguous [patches, width] matrices.
+            uint projection = row / (pc.rows / 3u);
+            arena.data[target] += arena.data[pc.extra_word + projection * pc.width + col];
+            break;
+        }
+        case ADD_RESIDUAL:
+            arena.data[target] += arena.data[pc.source_word + i] + arena.data[pc.extra_word + col];
+            break;
+        case GELU_TANH: {
+            float x = arena.data[target] + arena.data[pc.extra_word + col];
+            arena.data[target] = 0.5 * x * (1.0 + tanh(0.7978845608028654 * (x + 0.044715 * x * x * x)));
+            break;
+        }
+        case ADD_INTERPOLATED_POSITION: {
+            float sy = coordinate(row / pc.grid_w, pc.grid_h);
+            float sx = coordinate(row % pc.grid_w, pc.grid_w);
+            uint last = pc.position_side - 1u;
+            uint y0 = min(uint(sy), last), y1 = min(y0 + 1u, last);
+            uint x0 = min(uint(sx), last), x1 = min(x0 + 1u, last);
+            float wy = sy - float(y0), wx = sx - float(x0);
+            uint pos = pc.extra_word + col;
+            float value = arena.data[target];
+            value = fma((1.0 - wx) * (1.0 - wy), arena.data[pos + (y0 * pc.position_side + x0) * pc.width], value);
+            value = fma(wx * (1.0 - wy), arena.data[pos + (y0 * pc.position_side + x1) * pc.width], value);
+            value = fma((1.0 - wx) * wy, arena.data[pos + (y1 * pc.position_side + x0) * pc.width], value);
+            arena.data[target] = fma(wx * wy, arena.data[pos + (y1 * pc.position_side + x1) * pc.width], value);
+            break;
+        }
+        case MERGE: {
+            // Each output row stores TL, TR, BL, BR of one 2×2 patch cell.
+            uint patch_width = pc.width / 4u;
+            uint corner = col / patch_width;
+            uint cell_width = pc.grid_w / 2u;
+            uint y = 2u * (row / cell_width) + corner / 2u;
+            uint x = 2u * (row % cell_width) + corner % 2u;
+            uint source = pc.source_word + (y * pc.grid_w + x) * patch_width;
+            arena.data[target] = arena.data[source + col % patch_width];
+            break;
+        }
+    }
+}

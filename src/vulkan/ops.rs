@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod bandwidth;
 mod cached_attention;
+mod external_kv;
 pub(crate) mod qwen4_attn;
 pub(crate) mod qwen4_flat;
 pub(crate) mod qwen4_gdn;
@@ -8,6 +9,7 @@ pub(crate) mod qwen4_hc;
 pub(crate) mod qwen4_moe;
 mod trellis;
 pub(crate) use cached_attention::CachedAttention;
+pub(crate) use external_kv::ExternalKv;
 
 use super::{GpuBuffer, VulkanContext, VulkanError};
 use crate::models::qwen3::trunk::Qwen3Config;
@@ -486,6 +488,18 @@ pub(crate) const ONLINE_MULTI_QUERIES: usize = 8;
 pub(crate) fn online_shared_bytes(warps: usize, queries: usize) -> usize {
     let group = warps * queries;
     group * 128 * 4 + 1024 * 16 + group * 32 * 4 + group * 4 * 4
+}
+
+/// The workgroup memory the external F32 KV attention needs.
+///
+/// The external kernel is the narrow one -- it is the kernel that reads the
+/// key and value history from their own buffers instead of from the arena.
+/// It has the base kernel's `stage[1024]` array and its per-query scalars,
+/// but it has no `correction` array, so it needs three scalars per query and
+/// not four.
+pub(crate) fn online_external_shared_bytes() -> usize {
+    let group = ONLINE_WARPS * ONLINE_QUERIES;
+    group * 128 * 4 + 1024 * 16 + group * 32 * 4 + group * 3 * 4
 }
 
 /// The workgroup memory an operator's shader needs.
@@ -1589,6 +1603,37 @@ impl ArenaLayout {
         rows: usize,
         n_deepstack_layers: usize,
     ) -> Result<Self, VulkanError> {
+        Self::build_rows_with_attention(
+            n_embd,
+            n_ff,
+            n_head,
+            n_head_kv,
+            head_dim,
+            vocab,
+            n_layer,
+            capacity,
+            rows,
+            n_deepstack_layers,
+            false,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build_rows_with_attention(
+        n_embd: usize,
+        n_ff: usize,
+        n_head: usize,
+        n_head_kv: usize,
+        head_dim: usize,
+        vocab: usize,
+        n_layer: usize,
+        capacity: usize,
+        rows: usize,
+        n_deepstack_layers: usize,
+        online_attention: bool,
+        external_kv: bool,
+    ) -> Result<Self, VulkanError> {
         if [
             n_embd, n_ff, n_head, n_head_kv, head_dim, vocab, n_layer, capacity, rows,
         ]
@@ -1602,9 +1647,19 @@ impl ArenaLayout {
         let q_len = product("Q length", &[n_head, head_dim])?;
         let kv_len = product("KV length", &[n_head_kv, head_dim])?;
         let q8_len = n_embd.max(n_ff).max(q_len);
-        let score_len = product("attention scores", &[rows, n_head, capacity])?;
-        let kv_cache_len = product("KV cache", &[n_layer, capacity, kv_len])?;
-        let kv_delta_len = product("KV delta", &[n_layer, rows, kv_len])?;
+        let score_len = if online_attention {
+            0
+        } else {
+            product("attention scores", &[rows, n_head, capacity])?
+        };
+        let (kv_cache_len, kv_delta_len) = if external_kv {
+            (0, 0)
+        } else {
+            (
+                product("KV cache", &[n_layer, capacity, kv_len])?,
+                product("KV delta", &[n_layer, rows, kv_len])?,
+            )
+        };
         let mut cursor = 0usize;
 
         let x = f32_region(&mut cursor, product("x rows", &[rows, n_embd])?)?;
@@ -4401,6 +4456,27 @@ impl Qwen3Ops<'_> {
         round_f16: bool,
         kv_is_f16: bool,
     ) -> Result<(), VulkanError> {
+        self.record_online_attention_impl(
+            commands, q, k, v, output, spec, window, grid, q_stride, round_f16, kv_is_f16, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_online_attention_impl(
+        &self,
+        commands: &TokenCommands<'_>,
+        q: ArenaRegion,
+        k: ArenaRegion,
+        v: ArenaRegion,
+        output: ArenaRegion,
+        spec: crate::ops::nn::AttentionSpec,
+        window: u32,
+        grid: u32,
+        q_stride: usize,
+        round_f16: bool,
+        kv_is_f16: bool,
+        external: Option<(usize, OperatorBindings)>,
+    ) -> Result<(), VulkanError> {
         require_online_attention(self.context)?;
         // The narrow kernel's workgroup shape. The shader bakes it in as a
         // compile-time constant, so the dispatch has to agree with it.
@@ -4455,18 +4531,39 @@ impl Qwen3Ops<'_> {
             "attention KV",
             &[spec.key_tokens, spec.key_value_heads, spec.head_dim],
         )?;
+        let (key_word, value_word) = if let Some((_, bindings)) = external {
+            if spec.head_dim > 128 {
+                return Err(VulkanError::UnsupportedShape(
+                    "external F32 KV attention requires head_dim <= 128".into(),
+                ));
+            }
+            // The external kernel has its own shared arrays, so it has its
+            // own ceiling: the device has to hold them before the dispatch.
+            let shared = online_external_shared_bytes();
+            if self.context.limits.max_compute_shared_memory_size < shared as u32 {
+                return Err(VulkanError::UnsupportedShape(format!(
+                    "external F32 KV attention needs {shared} bytes of workgroup memory"
+                )));
+            }
+            let bytes = f32_bytes(kv_len)?;
+            bindings.require(0, bytes, "external K")?;
+            bindings.require(1, bytes, "external V")?;
+            (0, 0)
+        } else if kv_is_f16 {
+            (
+                self.f16_word(k, kv_len, "attention K")?,
+                self.f16_word(v, kv_len, "attention V")?,
+            )
+        } else {
+            (
+                self.f32_word(k, kv_len, "attention K")?,
+                self.f32_word(v, kv_len, "attention V")?,
+            )
+        };
         let push = [
             self.f32_word(q, q_len, "attention Q")?,
-            if kv_is_f16 {
-                self.f16_word(k, kv_len, "attention K")?
-            } else {
-                self.f32_word(k, kv_len, "attention K")?
-            },
-            if kv_is_f16 {
-                self.f16_word(v, kv_len, "attention V")?
-            } else {
-                self.f32_word(v, kv_len, "attention V")?
-            },
+            key_word,
+            value_word,
             self.f32_word(output, q_len, "attention output")?,
             as_u32(spec.query_tokens, "attention queries")?,
             as_u32(spec.key_tokens, "attention keys")?,
@@ -4481,11 +4578,21 @@ impl Qwen3Ops<'_> {
             u32::from(round_f16),
             u32::from(kv_is_f16),
         ];
+        // The external kernel is the narrow one: sixteen queries per group,
+        // whatever the device could afford for the internal kernels.
+        let queries_per_group = if external.is_some() {
+            ONLINE_WARPS * ONLINE_QUERIES
+        } else {
+            queries_per_group
+        };
         let dispatch = row_dispatch(
             spec.query_tokens.div_ceil(queries_per_group),
             spec.query_heads,
             &self.context.limits,
         )?;
+        if let Some((pipeline, bindings)) = external {
+            return self.record_custom(commands, pipeline, Some(bindings), &push, dispatch);
+        }
         self.record_linear_dispatch(commands, pipeline, self.arena_bindings, &push, dispatch);
         Ok(())
     }
@@ -4868,7 +4975,14 @@ impl<'a> Qwen3Ops<'a> {
         descriptor_capacity: usize,
         precision: GpuPrecision,
     ) -> Result<Self, VulkanError> {
-        Self::new_with_arena(context, arena_size, descriptor_capacity, false, precision)
+        Self::new_with_arena(
+            context,
+            arena_size,
+            descriptor_capacity,
+            false,
+            None,
+            precision,
+        )
     }
 
     /// Discrete GPU arena with explicit transfers; mapped memory on UMA.
@@ -4897,7 +5011,31 @@ impl<'a> Qwen3Ops<'a> {
                 "device arena size must be word aligned".into(),
             ));
         }
-        Self::new_with_arena(context, arena_size, descriptor_capacity, true, precision)
+        Self::new_with_arena(
+            context,
+            arena_size,
+            descriptor_capacity,
+            true,
+            None,
+            precision,
+        )
+    }
+
+    /// Full device scratch with a staging buffer sized only for the host I/O.
+    pub(crate) fn new_resident(
+        context: &'a VulkanContext,
+        arena_size: usize,
+        descriptor_capacity: usize,
+        staging_size: usize,
+    ) -> Result<Self, VulkanError> {
+        Self::new_with_arena(
+            context,
+            arena_size,
+            descriptor_capacity,
+            true,
+            Some(staging_size),
+            GpuPrecision::Fast,
+        )
     }
 
     fn new_with_arena(
@@ -4905,6 +5043,7 @@ impl<'a> Qwen3Ops<'a> {
         arena_size: usize,
         descriptor_capacity: usize,
         device_local: bool,
+        staging_size: Option<usize>,
         precision: GpuPrecision,
     ) -> Result<Self, VulkanError> {
         DISPATCH_TRACE_ENABLED.store(
@@ -4937,15 +5076,12 @@ impl<'a> Qwen3Ops<'a> {
         // pipeline the driver has already run.
         let pipelines = context.operator_pipelines()?;
 
-        let (arena, staging) =
-            match unsafe { context.allocate_operator_arena(arena_size, device_local) } {
-                Ok(buffers) => buffers,
-                Err(error) => {
-                    // The operator pipelines belong to the device and are
-                    // shared by every arena, so they survive this failure.
-                    return Err(error);
-                }
-            };
+        let (arena, staging) = unsafe {
+            match staging_size {
+                Some(size) => context.allocate_resident_arena(arena_size, size),
+                None => context.allocate_operator_arena(arena_size, device_local),
+            }?
+        };
 
         let pool_sizes = [vk::DescriptorPoolSize {
             ty: vk::DescriptorType::STORAGE_BUFFER,
@@ -5293,6 +5429,145 @@ impl<'a> Qwen3Ops<'a> {
             .counters
             .host_write_bytes
             .fetch_add((values.len() * 4) as u64, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Stage an input in the live submission. Each input uses its own
+    /// staging range so its bytes survive until the recorded copy runs.
+    pub(crate) fn record_host_write_f32(
+        &self,
+        commands: &TokenCommands<'_>,
+        region: ArenaRegion,
+        staging_offset: usize,
+        values: &[f32],
+    ) -> Result<(), VulkanError> {
+        let Some(staging) = self.staging else {
+            return self.write_f32(region, values);
+        };
+        self.f32_word(region, values.len(), "host write")?;
+        let bytes = f32_bytes(values.len())?;
+        if staging_offset % 4 != 0
+            || staging_offset
+                .checked_add(bytes)
+                .is_none_or(|end| end as u64 > staging.size)
+        {
+            return Err(VulkanError::UnsupportedShape(
+                "invalid staging write range".into(),
+            ));
+        }
+        if bytes == 0 {
+            return Ok(());
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                values.as_ptr(),
+                staging.mapped.add(staging_offset).cast(),
+                values.len(),
+            );
+            self.context
+                .flush_mapped(staging, staging_offset as u64, bytes as u64)?;
+            self.context.record_buffer_copy(
+                commands.command,
+                staging,
+                self.arena,
+                staging_offset as u64,
+                region.offset as u64,
+                bytes as u64,
+            );
+        }
+        self.context
+            .counters
+            .host_write_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Submit once and collect the result, including the final copy on a
+    /// discrete GPU. Keep the command guard until the mapped read completes.
+    pub(crate) fn submit_read_f32(
+        &self,
+        mut commands: TokenCommands<'_>,
+        region: ArenaRegion,
+        output: &mut [f32],
+    ) -> Result<(), VulkanError> {
+        self.f32_word(region, output.len(), "host read")?;
+        let Some(staging) = self.staging else {
+            // The fence orders execution, but shader writes must also become
+            // visible to the host before it reads the mapped logits.
+            unsafe {
+                let barrier = vk::MemoryBarrier::builder()
+                    .src_access_mask(
+                        vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE,
+                    )
+                    .dst_access_mask(vk::AccessFlags::HOST_READ);
+                self.context.device.cmd_pipeline_barrier(
+                    commands.command,
+                    vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::HOST,
+                    vk::DependencyFlags::empty(),
+                    std::slice::from_ref(&barrier),
+                    &[],
+                    &[],
+                );
+            }
+            self.context.submit_commands(&mut commands.guard)?;
+            output.copy_from_slice(self.read_f32(region, output.len())?);
+            return Ok(());
+        };
+        let bytes = f32_bytes(output.len())? as u64;
+        if bytes == 0 || bytes > staging.size {
+            return Err(VulkanError::UnsupportedShape(
+                "invalid staging read length".into(),
+            ));
+        }
+        unsafe {
+            self.context.record_buffer_copy(
+                commands.command,
+                self.arena,
+                staging,
+                region.offset as u64,
+                0,
+                bytes,
+            );
+            self.context.submit_commands(&mut commands.guard)?;
+            self.context.invalidate_mapped(staging, 0, bytes)?;
+            std::ptr::copy_nonoverlapping(staging.mapped.cast(), output.as_mut_ptr(), output.len());
+        }
+        self.context
+            .counters
+            .host_read_bytes
+            .fetch_add(bytes, Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub(crate) fn record_clear_logits(
+        &self,
+        commands: &TokenCommands<'_>,
+        output: ArenaRegion,
+    ) -> Result<(), VulkanError> {
+        self.byte_word(output, output.size, "logit sentinel")?;
+        debug_assert!(output.size.is_multiple_of(4));
+        unsafe {
+            self.context.device.cmd_fill_buffer(
+                commands.command,
+                self.arena.buffer,
+                output.offset as u64,
+                output.size as u64,
+                f32::NAN.to_bits(),
+            );
+            let barrier = vk::MemoryBarrier::builder()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+            self.context.device.cmd_pipeline_barrier(
+                commands.command,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                std::slice::from_ref(&barrier),
+                &[],
+                &[],
+            );
+        }
         Ok(())
     }
 
@@ -13922,6 +14197,10 @@ mod tests {
         use super::*;
         const NARROW: &str = include_str!("../../shaders/glsl/attention_online_base.glsl");
         const WIDE: &str = include_str!("../../shaders/glsl/attention_online.glsl");
+        // The external kernel has its own source: the narrow one, which has
+        // no `correction` array and so needs three scalars per query.
+        const NARROW_EXTERNAL: &str =
+            include_str!("../../shaders/glsl/attention_online_narrow.glsl");
 
         // The plain kernel and the multi-warp one share the source and
         // differ in the group they stage.
@@ -13939,6 +14218,11 @@ mod tests {
             shader_shared_bytes(WIDE, 1),
             online_wide_shared_bytes(),
             "the wide online kernel's shared memory does not match its shader"
+        );
+        assert_eq!(
+            shader_shared_bytes(NARROW_EXTERNAL, ONLINE_WARPS * ONLINE_QUERIES),
+            online_external_shared_bytes(),
+            "the external online kernel's shared memory does not match its shader"
         );
     }
 

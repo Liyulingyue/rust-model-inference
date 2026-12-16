@@ -89,8 +89,11 @@ shader_names=(
     float_matmul_tiled
     float_matmul_small
     attention_online
+    attention_online_external
     attention_online_multi
     attention_online_wide
+    kv_append_external
+    paddleocr_vl_vision
     usvg_vision_attention
     usvg_vision_relative_bias
     usvg_vision_layout
@@ -226,9 +229,11 @@ check_workgroup_memory() {
     # The operators whose shader needs more than 16 KiB. Each one has a gate
     # in `operator_workgroup_bytes` (src/vulkan/ops.rs), and the numbers
     # there are pinned to the shader source by
-    # `the_gated_operators_shared_memory_matches_their_shaders`.
+    # `the_gated_operators_shared_memory_matches_their_shaders`. The external
+    # KV kernel is not in the operator table -- it is added on demand -- so
+    # its gate is `online_external_shared_bytes` in the external KV path.
     case "${shader##*/}" in
-        attention_online.spv|attention_online_multi.spv|attention_online_wide.spv|qwen35_attention.spv|qwen35_attention_online.spv|q8_matmul_tiled_dp4a.spv|q8_matmul_tiled_dp4a_transposed.spv|q8_matmul_tiled_dp4a_wide.spv|q8_matmul_tiled_dp4a_wide_add.spv|q8_matmul_tiled_dp4a_wide_add_transposed.spv|q8_matmul_tiled_dp4a_wide_transposed.spv)
+        attention_online.spv|attention_online_external.spv|attention_online_multi.spv|attention_online_wide.spv|qwen35_attention.spv|qwen35_attention_online.spv|q8_matmul_tiled_dp4a.spv|q8_matmul_tiled_dp4a_transposed.spv|q8_matmul_tiled_dp4a_wide.spv|q8_matmul_tiled_dp4a_wide_add.spv|q8_matmul_tiled_dp4a_wide_add_transposed.spv|q8_matmul_tiled_dp4a_wide_transposed.spv)
             return 0
             ;;
     esac
