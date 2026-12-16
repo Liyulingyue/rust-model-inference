@@ -1085,14 +1085,23 @@ pub(crate) enum GpuWeightFormat {
 /// unstaged one reads the activation where it is used, which the L1
 /// serves. The arithmetic is the same either way.
 ///
-/// `RMI_VULKAN_Q8_COOPERATIVE_DIRECT=0` turns it off.
+/// It is **off by default**, like the transposed layout: the kernel is
+/// bit for bit the staged one's, so nothing about a result changes, but
+/// the unstaged kernel reads the activation in scattered sectors instead of
+/// the staged kernel's coalesced read. Whether that trade pays depends on
+/// how busy the arena is, and only Qwen3-0.6B has been measured (11-21% on
+/// an isolated projection, about 2% end to end). The other models that run
+/// Q8_0 projections on the device -- Nemotron-H, HY, Flung, Qwen4, the
+/// bigger Qwen3 sizes -- have not, and their arenas are bigger.
+///
+/// `RMI_VULKAN_Q8_COOPERATIVE_DIRECT=1` turns it on.
 fn q8_cooperative_direct_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
         std::env::var("RMI_VULKAN_Q8_COOPERATIVE_DIRECT")
             .ok()
             .map(|value| value != "0")
-            .unwrap_or(true)
+            .unwrap_or(false)
     })
 }
 
@@ -18217,10 +18226,17 @@ mod tests {
         ops.record_linear_dispatch(&commands, Q8_MATMUL_GROUPED, bindings, &push, grid);
         commands.submit_and_wait().unwrap();
         assert_eq!(DISPATCH_LOG_LEN.load(Relaxed), 1);
+        // The unstaged cooperative kernel is the one the decode path runs
+        // when it is enabled; the switch can turn it off.
+        let expected_pipeline = if q8_cooperative_direct_enabled() {
+            Q8_MATMUL_COOPERATIVE_DIRECT
+        } else {
+            Q8_MATMUL_COOPERATIVE
+        };
         assert_eq!(
             DISPATCH_LOG[0].load(Relaxed),
-            Q8_MATMUL_COOPERATIVE_DIRECT as u64,
-            "the decode shape must select the unstaged cooperative kernel"
+            expected_pipeline as u64,
+            "the decode shape must select the cooperative kernel"
         );
         let actual = ops.read_f32(layout.output, OUTPUTS).unwrap();
         for (index, (actual, expected)) in actual.iter().zip(&expected).enumerate() {

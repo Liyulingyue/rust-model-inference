@@ -272,14 +272,22 @@ one row at a time.
 
 What did pay was one thing the kernel did before it read the weight: it
 staged the activation in shared memory and waited for it, so every workgroup
-paid a memory round trip before touching the weight. The decode path now runs
-`q8_matmul_cooperative_direct`, which reads the activation where it is used.
+paid a memory round trip before touching the weight. The unstaged kernel
+`q8_matmul_cooperative_direct` reads the activation where it is used instead.
 The arithmetic is the same, so the result is bit for bit the staged kernel's
 (the golden-bits test runs both). On an isolated projection it is 11-21%
-faster; end to end it is about 2% (56.6 t/s against 55.2 t/s over four
-alternating pairs), because the model's arena also holds the KV cache and
-the residuals, and the unstaged kernel's activation reads are scattered.
-`RMI_VULKAN_Q8_COOPERATIVE_DIRECT=0` turns it off.
+faster; end to end it is about 1-2% (256 greedy tokens: 5433 ms against
+5488 ms over four alternating runs each; a 49-token run: 60.1 t/s against
+59.0 t/s), because the model's arena also holds the KV cache and the
+residuals, and the unstaged kernel's activation reads are scattered.
+
+It is **off by default** -- `RMI_VULKAN_Q8_COOPERATIVE_DIRECT=1` turns it on.
+The trade (scattered activation reads instead of a coalesced one) depends on
+how busy the arena is, and only Qwen3-0.6B has been measured; the models that
+run Q8_0 projections on the device with bigger arenas (Nemotron-H, HY,
+Flung, Qwen4, the bigger Qwen3 sizes) have not. With the switch off the
+decode path runs the staged kernel, i.e. exactly the behaviour before this
+kernel existed.
 
 Reproduce the projections with:
 
