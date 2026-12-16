@@ -507,6 +507,14 @@ jobs:
       # against the CPU with a declared tolerance rather than demanding the
       # same bits, so they hold on a software ICD; the F16 probes demand bit
       # equality with the CPU's F16 dot, which is why they are not in here.
+      - name: Gated attention, embedding and sampling on Lavapipe
+        run: |
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_DRIVER_FILES"
+          cargo test --locked --features vulkan --lib -- --ignored --test-threads=1 \
+            gated_cached_attention_handles_causal_tails_partitions_and_wrapped_kv \
+            packed_embedding_rope_matches_lookup_and_long_position_recurrence \
+            device_sampling_handles_tail_tokens_and_repetition
       - name: Qwen3 F32 KV device contract on Lavapipe
         run: |
           export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
